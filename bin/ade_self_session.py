@@ -372,7 +372,7 @@ HANDED_OFF_TO_LABEL = 'ade.handed_off_to'
 # cue (avoiding double-prefixing and preserving `Archived: true` if already archived).
 ABANDONED_PREFIX = 'ABANDONED '
 ABANDONED_SUFFIX = ' (never accepted)'
-LEAD_WINDOW = re.compile(r'LEAD [A-Za-z0-9][A-Za-z0-9._-]*')  # the current window name `ade-worker-run rename-lead` gives a lead
+LEAD_WINDOW = re.compile(r'LEAD [A-Za-z0-9][A-Za-z0-9._-]*(?: \(.+\))?')
 LEGACY_LEAD_WINDOW = re.compile(r'LEAD \S+ \(.+\)')  # historical 2026-11-14 lead window format
 # Matches `bin/ade_ws_names.py` (`REPO_RE` and `NAME_LIMIT`) so advised `rename-lead` flags are always accepted.
 WS_REPO_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]*')
@@ -4107,9 +4107,7 @@ class Service:
                     self.repoint_net_resume_plist(record, target)  # idempotent: a re-run after a failed write/reload retries it
                     self.retire_predecessor_name(record, target)  # a re-run after a failed or skipped-too-early rename retries it
                 self.record_repo_lead(record, target, source='finish')  # idempotent: updates repo-keyed lead record
-                if not is_cross_host_ft:
-                    self.advise_lead_window(record, target)
-                self.record_successor_location(record, target)
+                self.record_successor_location(record, target, advise_window=not is_cross_host_ft)
                 return record
             deadline = self.clock() + timeout
             refused_running = 0
@@ -4401,9 +4399,7 @@ class Service:
                 self.repoint_net_resume_plist(record, target)
                 self.retire_predecessor_name(record, target)
             self.record_repo_lead(record, target, source='finish')
-            if not is_cross_host_ft:
-                self.advise_lead_window(record, target)
-            self.record_successor_location(record, target)
+            self.record_successor_location(record, target, advise_window=not is_cross_host_ft)
             return record
 
     def capture_predecessor_transcript(self, record, target, *, refresh=False):
@@ -5083,7 +5079,7 @@ class Service:
         except (OSError, SessionError):
             return location
 
-    def record_successor_location(self, record, target):
+    def record_successor_location(self, record, target, *, advise_window=False):
         location = self.live_successor_location(record['successor'])
         discovery = self.discover_successor_workspace(record, location)
         requested = discovery['title'].get('requested')
@@ -5095,6 +5091,8 @@ class Service:
         record['successor_workspace_discovery'] = discovery
         record['successor_location'] = location
         self.save(target, record)
+        if advise_window:
+            self.advise_lead_window(record, target, location=location)
         if location['status'] == 'verified':
             self.progress(
                 f"Successor on {location['computer']} → workspace {location['workspace_name']} "
@@ -5104,11 +5102,25 @@ class Service:
             self.progress('Successor location unverified. Re-run finish to refresh live Paseo readback.')
 
     def discover_successor_workspace(self, record, location):
-        """Pin the verified successor window and keep discovery advisory after retirement."""
-        workspace = location['workspace_id']
-        skipped = {'status': 'skipped', 'reason': 'location-unverified'}
-        result = {'workspace_id': workspace, 'pin': skipped, 'title': skipped}
-        if location['status'] != 'verified':
+        """Pin the original verified window, respecting a later user unpin or move."""
+        prior = record.get('successor_workspace_discovery')
+        if not isinstance(prior, dict):
+            prior = {}
+        current_workspace = location['workspace_id']
+        workspace = prior.get('workspace_id') or current_workspace
+        prior_pin = prior.get('pin')
+        if not isinstance(prior_pin, dict):
+            prior_pin = {}
+        last_pinned_at = (prior_pin.get('pinned_at') if prior_pin.get('status') == 'verified'
+                          else prior_pin.get('last_verified_pinned_at'))
+        if not isinstance(last_pinned_at, str) or not last_pinned_at.strip():
+            last_pinned_at = None
+        history = {'last_verified_pinned_at': last_pinned_at} if last_pinned_at else {}
+        result = {'workspace_id': workspace}
+        if location['status'] != 'verified' or current_workspace != workspace:
+            reason = 'location-unverified' if location['status'] != 'verified' else 'successor-workspace-moved'
+            result['pin'] = {'status': 'unverified', 'reason': reason, **history}
+            result['title'] = {'status': 'skipped', 'reason': reason}
             return result
         try:
             paseo = _load_sibling('ade_paseo_client')
@@ -5125,17 +5137,20 @@ class Service:
                 raise SessionError('workspace changed or is no longer active')
         except Exception as error:  # noqa: BLE001 - optional discovery must not fail finish
             unavailable = {'status': 'unverified', 'reason': bounded(error, MESSAGE_LIMIT)}
-            return {'workspace_id': workspace, 'pin': unavailable, 'title': unavailable}
+            return {'workspace_id': workspace, 'pin': {**unavailable, **history}, 'title': unavailable}
 
         try:
             pinned_at = row['pinnedAt']
-            if pinned_at is None:
-                pinned_at = client.set_workspace_pinned(workspace)
-            if not isinstance(pinned_at, str) or not pinned_at.strip():
-                raise SessionError('workspace pin readback unavailable')
-            result['pin'] = {'status': 'verified', 'pinned_at': pinned_at}
+            if pinned_at is None and last_pinned_at:
+                result['pin'] = {'status': 'unpinned', **history}
+            else:
+                if pinned_at is None:
+                    pinned_at = client.set_workspace_pinned(workspace)
+                if not isinstance(pinned_at, str) or not pinned_at.strip():
+                    raise SessionError('workspace pin readback unavailable')
+                result['pin'] = {'status': 'verified', 'pinned_at': pinned_at}
         except Exception as error:  # noqa: BLE001 - pin support varies across daemons
-            result['pin'] = {'status': 'unverified', 'reason': bounded(error, MESSAGE_LIMIT)}
+            result['pin'] = {'status': 'unverified', 'reason': bounded(error, MESSAGE_LIMIT), **history}
 
         try:
             result['title'] = self.subtitle_successor_workspace(record, location, row)
@@ -5202,8 +5217,8 @@ class Service:
             pass
         return None
 
-    def advise_lead_window(self, record, target):
-        """Observe the successor's own window name and print the exact `rename-lead` command when it is not `LEAD <repo> (<work>)`.
+    def advise_lead_window(self, record, target, *, location=None):
+        """Advise `rename-lead` when the successor window lacks a valid lead title.
 
         Observe and advise only: `ade-worker-run rename-lead` resolves the window from the calling lead's agent record and holds its own
         lock, and the name is the operator's sidebar. Two deterministic guards prevent advising a rename for non-lead successors
@@ -5216,7 +5231,10 @@ class Service:
         read-only, never fails finish, recomputed on every run."""
         info = {'state': 'unknown'}
         try:
-            workspace = self.successor_workspace(record)
+            if location is not None and location['status'] == 'verified':
+                workspace = location['workspace_id']
+            else:
+                workspace = self.successor_workspace(record)
             rows = self.native('workspace', 'ls') if workspace else None
             row = next((r for r in rows if isinstance(r, dict) and r.get('workspaceId') == workspace), None) \
                 if isinstance(rows, list) else None

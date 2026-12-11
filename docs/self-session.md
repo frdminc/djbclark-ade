@@ -315,12 +315,16 @@ verified, the location reads `unverified`. Re-run `finish` to refresh it without
 
 `finish` pins the verified successor's active workspace when the daemon provides pin state. It keeps
 an existing pin in place and verifies a new pin from the daemon's response for the exact workspace ID.
+A repeated `finish` keeps the original target and retries only while pin confirmation is missing.
+After a verified pin, a manual unpin stays in effect. When the original window cannot be read back
+or the successor moves, the record keeps the last verified pin as history without reporting a current pin.
 It adds a current-work subtitle to a bare `LEAD <repo>` window when the recorded repo lead owns the
 window, the live tab title supplies a usable topic, the daemon proves automation set the generic title,
 and the window has no independent live peers. The native title lock protects operator-titled windows.
 Older daemons without title provenance, custom titles, and shared windows keep their current names.
 The `successor_workspace_discovery` record reports pin and subtitle outcomes. An unavailable pin or
-subtitle is advisory and leaves retirement complete. The location is read again after any subtitle request.
+subtitle is advisory and leaves retirement complete. `finish` reads the new location after a subtitle
+request, then checks the lead window title before printing the final location line.
 
 Once the predecessor is archived, `finish` rebinds every active, unexpired `ade_claims` claim the predecessor owned to the successor (cl-succ, 2026-11-15): same claim id, a `history` line `rebound from <predecessor> by self-handoff <token>`, ids saved as `rebound_claims` in the record (a failure as `claims_rebind_error`; it never fails `finish`, and a re-run retries it). The rebind is `ade_claims.py successor-of` (docs/git-guard.md) and is refused unless the record is `archived` and names this agent as successor. `finish` also records the predecessor's active claim ids just before it archives (`predecessor_claims`, merged on every look, never shrunk; `finish` also scans the claims' own `history` for a plugin rebind away from the predecessor, so an archive done by someone else before `finish` ran, or a re-run after `archive-unknown`, is covered too). A claim in that list that is not the successor's afterwards was rebound to another agent created in its workspace by the ade-claim plugin (operator ruling Q4) between the archive and `finish`: `finish` does not take it back from that live agent and does not hide it, it lists it as `claims_not_rebound` (id, owner) in the record and the progress output; resolve it with that owner (release + new). Released, merged, expired or deleted claims are normal endings and not listed. Never `release` and re-`new` a claim after a self-handoff.
 
@@ -589,8 +593,9 @@ Two steps of `finish` run after the archive is confirmed (and again on a re-run 
    `rename-unarchived-predecessor`, `name-readback-mismatch` (failed, retried by a re-run of `finish`). A record from before st-01
    has no `identity` and is left alone. A later handoff never inherits a `RETIRED ...` name as a title (a revived retired agent
    handing off falls through to the chain record).
-2. **Advise the lead window (updated 2026-12-02).** `finish` reads `paseo workspace ls` and checks the successor's own window name against
-   `LEAD <repo>`. The window is the record's `workspace` for an `existing` placement; for a `new-local` one (the
+2. **Advise the lead window.** After workspace discovery, `finish` reads `paseo workspace ls` and accepts either
+   `LEAD <repo>` or `LEAD <repo> (<work>)`. It uses the live successor workspace ID when verified. The fallback
+   window is the record's `workspace` for an `existing` placement; for a `new-local` one (the
    predecessor's workspace had vanished, so the successor has a window of its own) it is the `workspaceId` in the successor's daemon
    state file `<home>/agents/*/<id>.json`, and when that cannot be read the advice is given anyway (`rename-advised`, `reason`
    `successor-window-unresolved`, no `name`). The result is `lead_window` in the record and in `finish`'s JSON: `state` `ok`;
