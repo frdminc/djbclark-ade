@@ -652,10 +652,8 @@ def guard_target(requester: str, paseo: str, *, remote_host: str | None = None) 
     resolved_host = remote_host
     if d.action == ade_send_guard.REDIRECT:
         print(f"completion-notice: {d.reason}", file=sys.stderr)
-        target_srv = getattr(d, "target_server_id", None)
-        if target_srv:
-            local_srv = ade_send_guard._local_server_id(guard_env)
-            resolved_host = None if (local_srv and target_srv == local_srv) else str(target_srv)
+        if getattr(d, "target_server_id", None):
+            resolved_host = d.target_endpoint
     return _GuardedTarget(d.target, None, remote_host=resolved_host)
 
 
