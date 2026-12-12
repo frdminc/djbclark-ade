@@ -160,8 +160,10 @@ def _upgrade_archive_matcher(hooks: dict, desired: dict, home: Path) -> bool:
     def archived_send(handler):
         return claude_settings.hook_key(handler.get("command", ""), str(home)) == key
 
-    if not any(group.get("matcher") == current and any(map(archived_send, group["hooks"]))
-               for group in _groups(desired, event)):
+    canonical = next((handler for group in _groups(desired, event)
+                      if group.get("matcher") == current
+                      for handler in group["hooks"] if archived_send(handler)), None)
+    if canonical is None:
         return False
     groups = _groups(hooks, event)
     for group in groups:
@@ -169,7 +171,7 @@ def _upgrade_archive_matcher(hooks: dict, desired: dict, home: Path) -> bool:
         matches = [handler for handler in handlers if archived_send(handler)]
         if group.get("matcher") == legacy and len(matches) == 1:
             others = [handler for handler in handlers if handler is not matches[0]]
-            replacement = {**group, "matcher": current, "hooks": matches}
+            replacement = {**group, "matcher": current, "hooks": [canonical]}
             position = groups.index(group)
             groups[position:position + 1] = ([{**group, "hooks": others}] if others else []) + [replacement]
             return True
@@ -177,20 +179,30 @@ def _upgrade_archive_matcher(hooks: dict, desired: dict, home: Path) -> bool:
 
 
 def _hooks_present(hooks: dict, desired: dict, home: Path) -> bool:
+    def normalized(command: str) -> str:
+        return claude_settings.unrender(command, str(home)).replace(
+            claude_settings.HOME_TAG, "$HOME"
+        ).replace("${HOME}", "$HOME")
+
     ready = True
     for event, groups in desired.items():
-        actual = {
-            (group.get("matcher"), claude_settings.hook_key(handler.get("command", ""), str(home)))
+        current = [
+            (group.get("matcher"), handler)
             for group in _groups(hooks, event)
             for handler in group.get("hooks", [])
-        }
+        ]
         for group in groups:
             for handler in group["hooks"]:
-                key = claude_settings.hook_key(handler["command"], str(home))
-                if (group.get("matcher"), key) not in actual:
-                    if any(actual_key == key for _, actual_key in actual):
-                        raise ParityInstallError(f"existing Claude hook has a different matcher for {event}")
+                command = handler["command"]
+                key = claude_settings.hook_key(command, str(home))
+                existing = [item for item in current
+                            if claude_settings.hook_key(item[1].get("command", ""), str(home)) == key]
+                if not existing:
                     ready = False
+                elif not any(matcher == group.get("matcher") and actual.get("type") == "command"
+                             and normalized(actual["command"]) == normalized(command)
+                             for matcher, actual in existing):
+                    raise ParityInstallError(f"existing Claude hook differs from the baseline for {event}")
     return ready
 
 

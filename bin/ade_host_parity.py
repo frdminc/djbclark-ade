@@ -6,12 +6,12 @@ import argparse
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import sys
 import time
-import tomllib
+
+import ade_parity_install as installer
 
 PROVIDERS = ("claude", "codex", "pi")
 TOOLS = ("git-commit-own", "bgrun", "ade-self-session", "python3", "rg", "gsed")
@@ -21,7 +21,6 @@ CLAUDE_HOOKS = {
     "archived_send_gate.py",
     "bash_habits_gate.py",
 }
-CODEX_HOOKS = {"secret_read_gate.py", "upstream_review_gate.py", "post-edit-check"}
 PI_EXTENSIONS = ("dynamic-defaults", "service-context")
 SCHEMA = 1
 MAX_REPORT_AGE = 15 * 60
@@ -34,7 +33,7 @@ def instructions_path(home: Path) -> Path:
 def _load(path: Path):
     try:
         with path.open("rb") as stream:
-            return tomllib.load(stream) if path.suffix == ".toml" else json.load(stream)
+            return json.load(stream)
     except (OSError, ValueError, TypeError):
         return {}
 
@@ -44,23 +43,6 @@ def _targets(path: Path, source: Path) -> bool:
         return source.is_file() and path.is_file() and path.samefile(source)
     except OSError:
         return False
-
-
-def _hook_names(data) -> set[str]:
-    """Find script tokens in command hooks without returning configuration or commands."""
-    hooks = data.get("hooks") if isinstance(data, dict) else None
-    names = set()
-    if isinstance(hooks, dict):
-        for groups in hooks.values():
-            for group in groups if isinstance(groups, list) else ():
-                if not isinstance(group, dict) or not isinstance(group.get("hooks"), list):
-                    continue
-                for hook in group["hooks"]:
-                    if isinstance(hook, dict) and hook.get("type") == "command":
-                        command = hook.get("command")
-                        if isinstance(command, str):
-                            names.update(re.findall(r"(?<![\w.-])([\w-]+(?:\.py)?)(?![\w.-])", command))
-    return names
 
 
 def _pi_extensions(home: Path, repo: Path, pi_home: Path) -> set[str]:
@@ -105,19 +87,34 @@ def check(server_id: str, providers, *, home: Path | None = None,
         for name in CLAUDE_HOOKS:
             if not _targets(default_dir / "hooks" / name, repo / "claude/hooks" / name):
                 missing.add(f"claude:hook-file:{name}")
+        try:
+            desired = installer._selected_claude_hooks(repo, home)
+        except (OSError, ValueError):
+            desired = {}
         # Named accounts can have their own settings and instruction discovery.
         for directory in dict.fromkeys([default_dir, *(p.expanduser() for p in claude_dirs)]):
             label = directory.name.lstrip(".") if directory != default_dir else "claude"
             if not _targets(directory / "CLAUDE.md", instructions):
                 missing.add(f"{label}:instructions")
-            hooks = _hook_names(_load(directory / "settings.json"))
-            missing.update(f"{label}:registered-hook:{name}" for name in CLAUDE_HOOKS - hooks)
+            settings = _load(directory / "settings.json")
+            hooks = settings.get("hooks", {}) if isinstance(settings, dict) else {}
+            try:
+                registered = bool(desired) and isinstance(hooks, dict) and installer._hooks_present(hooks, desired, home)
+            except ValueError:
+                registered = False
+            if not registered:
+                missing.add(f"{label}:hook-registrations")
             if not _targets(directory / "agents/adversary.md", repo / "claude/agents/adversary.md"):
                 missing.add(f"{label}:agent:adversary")
     if "codex" in providers:
         codex = home / ".codex"
-        hooks = _hook_names(_load(codex / "config.toml")) | _hook_names(_load(codex / "hooks.json"))
-        missing.update(f"codex:registered-hook:{name}" for name in CODEX_HOOKS - hooks)
+        try:
+            _, _, pending_hooks = installer._codex_update(repo, home)
+            registered = pending_hooks is None
+        except (OSError, ValueError):
+            registered = False
+        if not registered:
+            missing.add("codex:hook-registrations")
         if not (codex / "AGENTS.md").is_file():
             missing.add("codex:instructions")
     if "pi" in providers:

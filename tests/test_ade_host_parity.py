@@ -38,9 +38,15 @@ def test_parity_checks_shared_sources_and_client_registrations(tmp_path, monkeyp
         link(home / ".claude/hooks" / name, hook)
     agent = write(repo / "claude/agents/adversary.md", "# Adversary")
     link(home / ".claude/agents/adversary.md", agent)
-    write(home / ".claude/settings.json", json.dumps(hook_config(parity.CLAUDE_HOOKS)))
+    claude_hooks = hook_config(parity.CLAUDE_HOOKS)
+    codex_hooks = {"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{
+        "type": "command", "command": f"python3 {repo}/claude/hooks/secret_read_gate.py",
+    }]}]}}
+    monkeypatch.setattr(parity.installer, "_selected_claude_hooks", lambda *_: claude_hooks["hooks"])
+    monkeypatch.setattr(parity.installer, "_codex_groups", lambda *_: codex_hooks["hooks"])
+    claude_settings = write(home / ".claude/settings.json", json.dumps(claude_hooks))
     write(home / ".codex/AGENTS.md", "# Codex instructions")
-    write(home / ".codex/hooks.json", json.dumps(hook_config(parity.CODEX_HOOKS)))
+    write(home / ".codex/hooks.json", json.dumps(codex_hooks))
     pi_paths = []
     for name in parity.PI_EXTENSIONS:
         pi_paths.append(str(write(repo / "pi-extensions" / name / "index.mjs", "// extension").parent))
@@ -50,6 +56,16 @@ def test_parity_checks_shared_sources_and_client_registrations(tmp_path, monkeyp
                         subprocess.CompletedProcess(a[0], 0, "gsed (GNU sed) 4.9", ""))
     report = parity.check("srv_target", parity.PROVIDERS, home=home, repo=repo, clock=lambda: 1000)
     assert report["ok"]
+    # The names appearing on Stop commands do not install the required hooks.
+    claude_settings.write_text(json.dumps({"hooks": {"Stop": [{"hooks": [
+        {"type": "command", "command": f'echo "$HOME/.claude/hooks/{name}"'}
+        for name in parity.CLAUDE_HOOKS
+    ]}]}}))
+    config = write(home / ".codex/config.toml", "[features]\nhooks = false\n")
+    stale = parity.check("srv_target", ["claude", "codex"], home=home, repo=repo)
+    assert {"claude:hook-registrations", "codex:hook-registrations"} <= set(stale["missing"])
+    claude_settings.write_text(json.dumps(claude_hooks))
+    config.unlink()
     named = home / ".claude-accounts/pro"
     link(named / "CLAUDE.md", source)
     link(named / "settings.json", home / ".claude/settings.json")
@@ -63,7 +79,7 @@ def test_parity_checks_shared_sources_and_client_registrations(tmp_path, monkeyp
     assert not report["ok"]
     assert "claude:hook-file:archived_send_gate.py" in report["missing"]
     assert "missing:instructions" in report["missing"]
-    assert "missing:registered-hook:agent_footer_gate.py" in report["missing"]
+    assert "missing:hook-registrations" in report["missing"]
     assert not any(str(home) in finding for finding in report["missing"])
 
 
