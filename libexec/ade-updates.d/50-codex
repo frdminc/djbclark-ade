@@ -7,7 +7,9 @@ installs, and Homebrew installs are never overwritten.
 """
 from __future__ import annotations
 
+import json
 import os
+import re
 import shutil
 from pathlib import Path
 
@@ -51,6 +53,17 @@ def refresh_paseo_catalog() -> int:
     result = run([paseo, "provider", "diagnostic", "codex", "--json"], env=env, timeout=30)
     if result.returncode != 0:
         print(f"FAILED codex-catalog: {ade_fork_guard.first_detail_line(result)}")
+        return 1
+    try:
+        diagnostic = json.loads(result.stdout)
+    except ValueError:
+        diagnostic = None
+    detail = diagnostic.get("diagnostic") if isinstance(diagnostic, dict) and diagnostic.get("provider") == "codex" else None
+    # Paseo returns diagnostic text in a successful JSON reply even when the provider check failed.
+    if not isinstance(detail, str) or not re.search(r"^ +Status: Ready *$", detail, re.MULTILINE) or not re.search(
+        r"^ +Models: [1-9][0-9]* *$", detail, re.MULTILINE
+    ):
+        print("FAILED codex-catalog (Paseo did not report a ready, nonempty Codex catalog)")
         return 1
     print("UPDATED codex-catalog (local Paseo provider diagnostic)")
     return 0

@@ -441,8 +441,19 @@ def test_dropin_50_codex_uses_positive_standalone_allowlist_and_skips_forks_and_
     assert not any("install.sh" in " ".join(c) for c in calls)
 
 
-@pytest.mark.parametrize("install_rc, refresh_rc", [(0, 0), (0, 1), (1, 0)])
-def test_dropin_50_codex_refreshes_local_catalog_after_install(monkeypatch, capsys, install_rc, refresh_rc) -> None:
+@pytest.mark.parametrize(
+    "install_rc, refresh_rc, diagnostic, expected_rc",
+    [
+        (0, 0, "Codex\n  Models: 9\n  Status: Ready", 0),
+        (0, 0, "Codex\n  Models: 9\n  Status: Error", 1),
+        (0, 0, "Codex\n  Models: 0\n  Status: Ready", 1),
+        (0, 1, "", 1),
+        (1, 0, "", 1),
+    ],
+)
+def test_dropin_50_codex_refreshes_local_catalog_after_install(
+    monkeypatch, capsys, install_rc, refresh_rc, diagnostic, expected_rc
+) -> None:
     monkeypatch.setenv("ADE_FORKS_TOML", str(FORKS_TOML))
     monkeypatch.setenv("ADE_DRY_RUN", "0")
     monkeypatch.setenv("PASEO_HOST", "remote.example:7263")
@@ -461,18 +472,19 @@ def test_dropin_50_codex_refreshes_local_catalog_after_install(monkeypatch, caps
         if argv[0] == "/bin/paseo":
             assert "PASEO_HOST" not in env
             assert env["PASEO_HOME"] == "/local/paseo"
-            return _cp(stdout="", rc=refresh_rc)
+            return _cp(stdout=json.dumps({"provider": "codex", "diagnostic": diagnostic}), rc=refresh_rc)
         return _cp(stdout="", rc=0)
 
     monkeypatch.setattr(mod, "run", run)
-    assert mod.main() == max(install_rc, refresh_rc)
+    assert mod.main() == expected_rc
     expected = [["/bin/curl", "-fsSL", mod.CODEX_INSTALL_URL], ["/bin/sh", "-s"]]
     if not install_rc:
         expected.append(["/bin/paseo", "provider", "diagnostic", "codex", "--json"])
     expected.append(["/bin/codex", "plugin", "marketplace", "upgrade"])
     assert calls == expected
-    if refresh_rc:
-        assert "FAILED codex-catalog" in capsys.readouterr().out
+    if not install_rc:
+        status = "FAILED" if expected_rc else "UPDATED"
+        assert f"{status} codex-catalog" in capsys.readouterr().out
 
 
 def test_runner_skips_when_host_updater_lock_is_held(tmp_path: Path) -> None:
