@@ -241,10 +241,15 @@ ambiguous route, partial retirement, or mismatched backlink blocks a verified
 transfer. A destination backlink by itself cannot prove the source was retired.
 
 A full UUID missing on the local daemon can be found by checking the online
-registered servers for the original record. For every remote hop, the guard
-looks up the CLI endpoint in `paseo host ls --json` and checks the authenticated
-`serverId` before using it. The decision retains `target_server_id` as identity
-and reports a separate `target_endpoint` for the CLI's `--host` option.
+registered servers for the original record. The guard prefers read-only
+`paseo inspect --server SERVER UUID --json` over the paired connection. It
+checks both IDs in the response and uses the same `--server` address for the
+queued send. If the CLI does not recognize `--server`, the guard uses the
+unique endpoint from `paseo host ls --json` after checking its authenticated
+`serverId`. An authentication or identity failure on the paired route blocks
+the redirect, and the guard never retries a send over a different transport.
+The decision reports `target_server_id` and either `target_via_registry` or
+the verified legacy `target_endpoint`.
 The PATH shim uses queue behavior when the host-scoped redirect omits a send
 behavior. Explicit steer or interrupt requests still require a fresh target
 decision. The Claude Bash and MCP backstop continues to block redirects into

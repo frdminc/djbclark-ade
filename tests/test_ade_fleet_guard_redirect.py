@@ -70,16 +70,33 @@ if rest[:2] == ["daemon", "status"]:
     print(json.dumps({"serverId": server, "connectedDaemon": "reachable"}))
     sys.exit(0)
 if rest[:2] == ["agent", "inspect"]:
+    routed_server = None
+    if rest[2:3] == ["--server"]:
+        if not os.environ.get("FAKE_NATIVE"):
+            sys.stderr.write("error: unknown option '--server'\n")
+            sys.exit(1)
+        if os.environ.get("FAKE_NATIVE_FAILURE"):
+            print(json.dumps({"error": {"code": os.environ["FAKE_NATIVE_FAILURE"]}}))
+            sys.exit(1)
+        routed_server = rest[3]
+        host = next((endpoint for endpoint, server in defaults.items() if server == routed_server), None)
+        rest = rest[:2] + rest[4:]
     agents = json.load(open(os.environ["FAKE_AGENTS"]))
     if host:
         agents = json.loads(os.environ.get("FAKE_REMOTE_AGENTS", "{}")).get(host, agents)
     hit = [k for k in agents if k == rest[2]] or [k for k in agents if k.startswith(rest[2])]
     if len(hit) == 1:
         v = agents[hit[0]]
-        print(json.dumps({"Id": hit[0], "Status": "idle", "Labels": {}, "ParentAgentId": None,
-                          **(v if isinstance(v, dict) else {"Archived": v})}))
+        row = {"Id": hit[0], "Status": "idle", "Labels": {}, "ParentAgentId": None,
+               **(v if isinstance(v, dict) else {"Archived": v})}
+        if routed_server:
+            row["ServerId"] = os.environ.get("FAKE_NATIVE_OBSERVED", routed_server)
+        print(json.dumps(row))
         sys.exit(0)
-    sys.stderr.write("Agent not found: %s\n" % rest[2:3])
+    if routed_server:
+        print(json.dumps({"error": {"code": "AGENT_NOT_FOUND"}}))
+    else:
+        sys.stderr.write("Agent not found: %s\n" % rest[2:3])
     sys.exit(1)
 print("real paseo ran: " + " ".join(a))
 sys.exit(0)
@@ -758,3 +775,55 @@ def test_transfer_cycle_cannot_wake_either_archived_agent(rsw):
     assert p.returncode == guard.EXIT_REFUSED
     assert "cyclic transfer retirement" in p.stderr
     assert rsw.sends() == []
+
+
+def test_native_registry_takes_precedence_over_legacy_endpoint_auth(rsw):
+    rsw.live(**{A: transfer_source()})
+    env = {"FAKE_NATIVE": "1", "FAKE_UNREACHABLE_HOSTS": VPS_ENDPOINT,
+           "FAKE_REMOTE_AGENTS": json.dumps({VPS_ENDPOINT: {B: transfer_destination()}})}
+    p = rsw.run("send", "--behavior", "queue", A, "use registered route", env=env)
+    assert p.returncode == 0, p.stderr
+    assert rsw.sends() == [["send", "--server", "srv_VPS", "--behavior", "queue", B, "use registered route"]]
+    assert ["agent", "inspect", "--server", "srv_VPS", B, "--json"] in rsw.calls()
+    assert not any("--host" in call for call in rsw.calls())
+
+
+@pytest.mark.parametrize("broken", [
+    {"FAKE_NATIVE_FAILURE": "AUTH_REQUIRED"},
+    {"FAKE_NATIVE_OBSERVED": "srv_WRONG"},
+])
+def test_native_failure_does_not_retry_through_a_legacy_host(rsw, broken):
+    rsw.live(**{A: transfer_source()})
+    env = {"FAKE_NATIVE": "1", "FAKE_REMOTE_AGENTS": json.dumps({VPS_ENDPOINT: {B: transfer_destination()}}),
+           **broken}
+    p = rsw.run("send", A, "do not fall back", env=env)
+    assert p.returncode == guard.EXIT_REFUSED
+    assert rsw.sends() == []
+    assert not any("--host" in call for call in rsw.calls())
+
+
+def test_explicit_registered_source_and_discovery_use_same_verified_relocation(rsw):
+    rsw.live(**{B: transfer_destination("srv_VPS")})
+    env = {"FAKE_NATIVE": "1", "FAKE_UNREACHABLE_HOSTS": VPS_ENDPOINT,
+           "FAKE_HOSTS": json.dumps([{"serverId": "srv_VPS", "status": "online", "enabled": True}]),
+           "FAKE_REMOTE_AGENTS": json.dumps({VPS_ENDPOINT: {A: transfer_source("srv_BIGMAC")}, MAC_ENDPOINT: {}})}
+    for flags in (["--server", "srv_VPS"], ["--server=srv_VPS"], []):
+        rsw.log.unlink(missing_ok=True)
+        p = rsw.run("agent", "send", *flags, "--behavior", "queue", A, "rebind", env=env)
+        assert p.returncode == 0, p.stderr
+        assert rsw.sends() == [["agent", "send", "--behavior", "queue", B, "rebind"]]
+
+
+def test_explicit_registered_send_refuses_conflicting_ambient_host(rsw):
+    p = rsw.run("send", "--server", "srv_VPS", "--behavior", "queue", A, "conflicting host", env={
+        "FAKE_NATIVE": "1", "PASEO_HOST": MAC_ENDPOINT,
+    })
+    assert p.returncode == guard.EXIT_REFUSED
+    assert rsw.sends() == []
+
+
+def test_registered_cli_probe_never_resumes_an_archived_agent(rsw):
+    env = {"FAKE_NATIVE": "1", guard.ALLOW_ENV: A,
+           "FAKE_REMOTE_AGENTS": json.dumps({VPS_ENDPOINT: {A: {"Archived": True}}})}
+    p = rsw.run("send", "--server", "srv_VPS", "--behavior", "queue", A, "must not wake", env=env)
+    assert p.returncode == guard.EXIT_REFUSED and rsw.sends() == []

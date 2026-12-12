@@ -262,7 +262,7 @@ class Hit(tuple):
 
     def __new__(cls, target: str, allow: str | None, replaced: str | None = None,
                 host: str | None = None, *, behavior: str | None = None, opaque: bool = False,
-                alternate_home: bool = False, verb: str = "send"):
+                alternate_home: bool = False, verb: str = "send", server_id: str | None = None):
         self = super().__new__(cls, (target, allow))
         self.replaced = replaced
         self.host = host
@@ -270,6 +270,7 @@ class Hit(tuple):
         self.opaque = opaque
         self.alternate_home = alternate_home
         self.verb = verb
+        self.server_id = server_id
         return self
 
 
@@ -434,7 +435,7 @@ def _one(words: list[str], depth: int, *, controls: bool = False, inherited_rout
         if controls and not _has_shell_prefix(prefix):
             continue
         invocation = parse_paseo_command(words[i + 1:])
-        kind, j, host, behavior, alternate_home = invocation
+        kind, j, host, behavior, alternate_home, server_id = invocation
         if kind != "send" and not (kind == "stop" and controls):
             break
         if alternate_home and not controls:
@@ -446,7 +447,7 @@ def _one(words: list[str], depth: int, *, controls: bool = False, inherited_rout
             opaque = alternate_home or inherited_route or _routing_override(prefix)
             found.append(Hit(target or "", allow, replaced, None if host is None else host.translate(restore),
                              behavior=behavior, opaque=opaque,
-                             alternate_home=alternate_home, verb=kind))
+                             alternate_home=alternate_home, verb=kind, server_id=server_id))
         break
     return found
 
@@ -495,11 +496,12 @@ class PaseoCommand(NamedTuple):
     host: str | None = None
     behavior: str | None = None
     alternate_home: bool = False
+    server_id: str | None = None
 
 
-def _scan(args: list[str], shell: bool = True) -> tuple[int | None, bool, str | None, str | None]:
+def _scan(args: list[str], shell: bool = True) -> tuple[int | None, bool, str | None, str | None, str | None]:
     """Read the target, daemon and explicit behavior without treating option operands as flags."""
-    target, j, host, behavior, other = None, 0, None, None, False
+    target, j, host, behavior, other, server_id = None, 0, None, None, False, None
     while j < len(args):
         a = args[j]
         after = _after_redirect(args, j, shell)
@@ -514,6 +516,14 @@ def _scan(args: list[str], shell: bool = True) -> tuple[int | None, bool, str | 
         if hval is not None:
             host = hval
             j = nxt
+            continue
+        if a == "--server":
+            server_id = args[j + 1] if j + 1 < len(args) else ""
+            j += 2
+            continue
+        if a.startswith("--server="):
+            server_id = a.split("=", 1)[1]
+            j += 1
             continue
         if a == "--":
             k = j + 1
@@ -535,11 +545,11 @@ def _scan(args: list[str], shell: bool = True) -> tuple[int | None, bool, str | 
             if (not a.startswith("-") or a == "-") and target is None:
                 target = j
             j += 1
-    return target, other, host, behavior
+    return target, other, host, behavior, server_id
 
 
 def _target_index(args: list[str]) -> int | None:
-    target, other, _host, _behavior = _scan(args)
+    target, other, _host, _behavior, _server_id = _scan(args)
     return None if other else target
 
 
@@ -558,9 +568,9 @@ def parse_paseo_command(args: list[str], shell: bool = True) -> PaseoCommand:
             i = nxt
             continue
         if word in {"send", "stop"}:
-            target, other, post_host, behavior = _scan(args[i + 1:], shell)
+            target, other, post_host, behavior, server_id = _scan(args[i + 1:], shell)
             return PaseoCommand(word, None if target is None else i + 1 + target,
-                                post_host if post_host is not None else host, behavior, alternate or other)
+                                post_host if post_host is not None else host, behavior, alternate or other, server_id)
         if word == "agent" and not agent:
             agent = True
             i += 1
@@ -626,11 +636,12 @@ def backstop_targets(command: str, found: list[tuple[str, str | None]]) -> list[
 
 
 def judge(target: str, allow: str | None, backstop: bool = False, replaced: str | None = None,
-          remote_host: str | None = None, *, behavior: str | None = None, opaque: bool = False) -> str | None:
+          remote_host: str | None = None, *, behavior: str | None = None, opaque: bool = False,
+          server_id: str | None = None) -> str | None:
     """A denial reason, or None to allow. `backstop`: the id was only found written in a command the parser could not follow,
     so the reason says that (the command may already send to the successor, and `Re-send to X` would loop)."""
     if behavior in CONTROL_ACTIONS:
-        if behavior != "stop" and (opaque or remote_host is not None or os.environ.get("PASEO_HOST")
+        if behavior != "stop" and (opaque or remote_host is not None or server_id is not None or os.environ.get("PASEO_HOST")
                                    or os.environ.get("ADE_PASEO_URL")):
             return "Paseo control requires a verified local daemon. Use queue for ordinary messages."
         if not UUID.fullmatch(target):
@@ -652,7 +663,8 @@ def judge(target: str, allow: str | None, backstop: bool = False, replaced: str 
         ("PASEO_HOME", os.environ.get("PASEO_HOME")),
         ("PASEO_PASSWORD", os.environ.get("PASEO_PASSWORD")),
     ) if v}
-    d = guard.guard(target, env=env, source="hook-precheck", remote_host=remote_host)
+    addressed_server = {"remote_server": server_id} if server_id is not None else {}
+    d = guard.guard(target, env=env, source="hook-precheck", remote_host=remote_host, **addressed_server)
     if d.action == guard.REDIRECT and behavior in CONTROL_ACTIONS:
         return f"{d.reason}. Recheck the successor before any control request. See bin/ade-revive."
     if d.action not in (guard.REDIRECT, guard.REFUSE):
@@ -1082,16 +1094,18 @@ def main() -> int:
             if getattr(hit, "verb", "send") == "stop":
                 behavior = "stop"
             args = (hit[0], hit[1], back, getattr(hit, "replaced", None), getattr(hit, "host", None))
+            server_id = getattr(hit, "server_id", None)
+            route = {"server_id": server_id} if server_id is not None else {}
             if behavior in CONTROL_ACTIONS:
                 try:
-                    reason = judge(*args, behavior=behavior, opaque=getattr(hit, "opaque", False))
+                    reason = judge(*args, behavior=behavior, opaque=getattr(hit, "opaque", False), **route)
                 except Exception as exc:  # noqa: BLE001 - an unverified control must never pass after a probe failure
                     print(f"archived_send_gate: control check {type(exc).__name__}", file=sys.stderr)
                     reason = "Paseo control eligibility could not be verified. Use queue for ordinary messages."
             elif getattr(hit, "alternate_home", False):
                 continue
             else:
-                reason = judge(*args)
+                reason = judge(*args, **route)
             if reason:
                 deny(reason)
                 return 0

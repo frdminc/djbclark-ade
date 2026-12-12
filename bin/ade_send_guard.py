@@ -68,7 +68,8 @@ class Decision:
     resumed: str = ""  # set on a `pass` that un-archives the sender's OWN worker: "owner"
     proof: str = ""  # with resumed == "owner": the evidence (`label:ade.lead=<id>` or `parent:<id>`)
     target_server_id: str | None = None  # Phase 2D: cross-host successor server_id for `--host` rewrite
-    target_endpoint: str | None = None  # verified CLI endpoint, None when the successor is local
+    target_endpoint: str | None = None  # verified legacy CLI endpoint
+    target_via_registry: bool = False  # use native --server routing to the verified target_server_id
 
     def as_dict(self) -> dict:
         out = {"action": self.action, "target": self.target, "reason": self.reason}
@@ -76,6 +77,8 @@ class Decision:
             out["target_server_id"] = self.target_server_id
         if self.target_endpoint:
             out["target_endpoint"] = self.target_endpoint
+        if self.target_via_registry:
+            out["target_via_registry"] = True
         return out
 
 
@@ -733,21 +736,24 @@ def _cli_json(paseo, *args, env, status=False):
     raise OSError("Paseo CLI request failed")
 
 
-def _registered_endpoints(paseo, env) -> dict[str, str]:
+def _online_registered_hosts(paseo, env) -> dict[str, set[str | None]]:
     rows = _cli_json(paseo, "host", "ls", env=env)
     if not isinstance(rows, list):
         raise ValueError("Paseo host inventory is not a list")
-    candidates = set()
+    servers: dict[str, set[str | None]] = {}
     for row in rows:
         if not isinstance(row, dict) or row.get("enabled") is not True or row.get("status") != "online":
             continue
         server = row.get("serverId")
-        endpoint = cli_endpoint(row.get("targetDescription"))
-        if isinstance(server, str) and SERVER_ID_RE.fullmatch(server) and endpoint:
-            candidates.add((server, endpoint))
-    return {server: endpoint for server, endpoint in candidates
-            if sum(server == sid for sid, _ in candidates) == 1
-            and sum(endpoint == url for _, url in candidates) == 1}
+        if isinstance(server, str) and SERVER_ID_RE.fullmatch(server):
+            servers.setdefault(server, set()).add(cli_endpoint(row.get("targetDescription")))
+    return servers
+
+
+def _legacy_endpoints(servers: dict[str, set[str | None]]) -> dict[str, str]:
+    return {server: endpoint for server, routes in servers.items() for endpoint in routes
+            if len(routes) == 1 and endpoint is not None
+            and sum(endpoint in other for other in servers.values()) == 1}
 
 
 def _verified_server(paseo, endpoint, env) -> str:
@@ -761,11 +767,44 @@ def _verified_server(paseo, endpoint, env) -> str:
 
 
 def _verified_endpoint(paseo, server: str, env, endpoints=None) -> str:
-    routes = _registered_endpoints(paseo, env) if endpoints is None else endpoints
+    routes = _legacy_endpoints(_online_registered_hosts(paseo, env)) if endpoints is None else endpoints
     endpoint = routes.get(server)
     if not endpoint or _verified_server(paseo, endpoint, env) != server:
         raise OSError("Paseo server route is offline, ambiguous, or has a different identity")
     return endpoint
+
+
+class _LegacyPaseo(RuntimeError):
+    """This CLI does not recognize the native registered-host option."""
+
+
+def _registered_inspect(paseo, server: str, ident: str, env) -> dict | None:
+    if not SERVER_ID_RE.fullmatch(server) or not succ.UUID_RE.fullmatch(ident):
+        raise ValueError("registered Paseo inspection requires an exact server and agent ID")
+    proc = subprocess.run([paseo, "agent", "inspect", "--server", server, ident, "--json"],
+                          env=_cli_env(env), capture_output=True, text=True, timeout=10, check=False)
+    if proc.returncode and proc.stderr.strip().splitlines()[:1] == ["error: unknown option '--server'"]:
+        raise _LegacyPaseo
+    response = json.loads(proc.stdout or proc.stderr)
+    if isinstance(response, dict):
+        if proc.returncode:
+            error = response.get("error")
+            if isinstance(error, dict) and error.get("code") == "AGENT_NOT_FOUND":
+                return None
+        elif (response.get("ServerId") == server and response.get("Id") == ident
+              and isinstance(response.get("Labels"), dict)):
+            return response
+    raise OSError("native registered Paseo inspection failed or returned different identity")
+
+
+def _inspect_remote(paseo, server: str, ident: str, env, endpoints=None) -> tuple[dict | None, str | None, bool]:
+    """Prefer authenticated registered routing. Fall back only when the CLI lacks the option."""
+    try:
+        return _registered_inspect(paseo, server, ident, env), None, True
+    except _LegacyPaseo:
+        endpoint = _verified_endpoint(paseo, server, env, endpoints)
+        record = _record(paseo_inspect(paseo, env=env, remote_host=endpoint, pinned=True), ident)
+        return record, endpoint, False
 
 
 def _transfer_labels(record: dict, paseo, endpoint, env) -> dict:
@@ -787,15 +826,17 @@ def _retired(labels: dict) -> bool:
     return labels.get("ade.retired") in ("1", "true", "yes")
 
 
-def _transfer_redirect(original: str, source_endpoint, *, paseo, env, fleet_leads) -> Decision | None:
+def _transfer_redirect(original: str, source_endpoint, *, source_server=None, paseo, env, fleet_leads) -> Decision | None:
     """Follow reciprocal transfer labels across verified routes. Only archived retired sources may redirect."""
     try:
         local_server = _verified_server(paseo, None, env)
-        source_server = _verified_server(paseo, source_endpoint, env) if source_endpoint else local_server
-        endpoints = _registered_endpoints(paseo, env)
-        if source_endpoint and endpoints.get(source_server) != source_endpoint:
-            raise OSError("transfer source does not match a registered endpoint")
-        record = _record(paseo_inspect(paseo, env=env, remote_host=source_endpoint, pinned=True), original)
+        if source_server:
+            record, source_endpoint, _ = _inspect_remote(paseo, source_server, original, env)
+        else:
+            source_server = _verified_server(paseo, source_endpoint, env) if source_endpoint else local_server
+            if source_endpoint and _legacy_endpoints(_online_registered_hosts(paseo, env)).get(source_server) != source_endpoint:
+                raise OSError("transfer source does not match a registered endpoint")
+            record = _record(paseo_inspect(paseo, env=env, remote_host=source_endpoint, pinned=True), original)
         if record is None or record.get("Id") != original:
             raise OSError("transfer source is missing")
         labels = _transfer_labels(record, paseo, source_endpoint, env)
@@ -807,8 +848,11 @@ def _transfer_redirect(original: str, source_endpoint, *, paseo, env, fleet_lead
                     or not sep or not SERVER_ID_RE.fullmatch(dest_server) or not succ.UUID_RE.fullmatch(ident)
                     or labels.get("ade.retired_to") != ident or (dest_server, ident) in seen):
                 raise ValueError("incomplete, conflicting, or cyclic transfer retirement")
-            endpoint = None if dest_server == local_server else _verified_endpoint(paseo, dest_server, env, endpoints)
-            candidate = _record(paseo_inspect(paseo, env=env, remote_host=endpoint, pinned=True), ident)
+            if dest_server == local_server:
+                candidate = _record(paseo_inspect(paseo, env=env, pinned=True), ident)
+                endpoint, via_registry = None, False
+            else:
+                candidate, endpoint, via_registry = _inspect_remote(paseo, dest_server, ident, env)
             if candidate is None or candidate.get("Id") != ident:
                 raise OSError("transfer destination is missing")
             labels = _transfer_labels(candidate, paseo, endpoint, env)
@@ -821,9 +865,9 @@ def _transfer_redirect(original: str, source_endpoint, *, paseo, env, fleet_lead
                 if (candidate.get("Archived") is not False or _retired(labels)
                         or candidate.get("Status") not in {"idle", "running", "initializing"}):
                     raise ValueError("transfer destination is not live")
-                where = f" via {endpoint}" if endpoint else " locally"
+                where = f" via {endpoint}" if endpoint else f" via --server {dest_server}" if via_registry else " locally"
                 return Decision(REDIRECT, ident, f"{original} transferred to {ident} on {dest_server}{where}",
-                                target_server_id=dest_server, target_endpoint=endpoint)
+                                target_server_id=dest_server, target_endpoint=endpoint, target_via_registry=via_registry)
             seen.add((dest_server, ident))
             record, source_server = candidate, dest_server
         raise ValueError("transfer redirect chain is too long")
@@ -831,7 +875,7 @@ def _transfer_redirect(original: str, source_endpoint, *, paseo, env, fleet_lead
         return Decision(REFUSE, original, f"cannot verify transfer redirect for {original}: {exc}")
 
 
-def _check_transfer_source(record, endpoint, *, paseo, env, fleet_leads) -> Decision | None:
+def _check_transfer_source(record, endpoint, *, server=None, paseo, env, fleet_leads) -> Decision | None:
     if not isinstance(record, dict) or not isinstance(record.get("Id"), str) or not succ.UUID_RE.fullmatch(record["Id"]):
         return None
     labels = record.get("Labels")
@@ -841,7 +885,7 @@ def _check_transfer_source(record, endpoint, *, paseo, env, fleet_leads) -> Deci
         except (OSError, ValueError, subprocess.SubprocessError):
             return None  # no positive transfer evidence; preserve the existing archive guard
     if isinstance(labels, dict) and "ade.transferred_to" in labels:
-        return _transfer_redirect(record["Id"], endpoint, paseo=paseo, env=env, fleet_leads=fleet_leads)
+        return _transfer_redirect(record["Id"], endpoint, source_server=server, paseo=paseo, env=env, fleet_leads=fleet_leads)
     return None
 
 
@@ -850,24 +894,23 @@ def _find_remote_transfer(target: str, *, paseo, env, fleet_leads) -> Decision |
     if not succ.UUID_RE.fullmatch(target):
         return None
     try:
-        endpoints = _registered_endpoints(paseo, env)
+        registered = _online_registered_hosts(paseo, env)
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
     originals = []
-    for server, endpoint in endpoints.items():
+    endpoints = _legacy_endpoints(registered)
+    for server in registered:
         try:
-            if _verified_server(paseo, endpoint, env) != server:
-                continue
-            found = _record(paseo_inspect(paseo, env=env, remote_host=endpoint, pinned=True), target)
+            found, endpoint, via_registry = _inspect_remote(paseo, server, target, env, endpoints)
         except (OSError, ValueError, subprocess.SubprocessError):
             continue
         if found is not None and found.get("Id") == target:
-            originals.append((found, endpoint))
+            originals.append((found, endpoint, server if via_registry else None))
     if len(originals) > 1:
         return Decision(REFUSE, target, "exact agent ID appears on multiple registered Paseo daemons")
     if originals:
-        record, endpoint = originals[0]
-        return _check_transfer_source(record, endpoint, paseo=paseo, env=env, fleet_leads=fleet_leads)
+        record, endpoint, server = originals[0]
+        return _check_transfer_source(record, endpoint, server=server, paseo=paseo, env=env, fleet_leads=fleet_leads)
     return None
 
 
@@ -894,11 +937,13 @@ def _verify_fleet_redirect(
     is_remote = bool(srv_id and srv_id != local_srv)
     where = f" on {srv_id!r}" if is_remote else " locally"
     try:
-        endpoint = _verified_endpoint(cli_paseo or paseo, srv_id, env) if is_remote else None
-        if srv_id and not is_remote and _verified_server(cli_paseo or paseo, None, env) != srv_id:
-            raise OSError("local Paseo does not match the registered server ID")
-        inspect_fn = paseo_inspect((cli_paseo or paseo) if is_remote else paseo, env=env, remote_host=endpoint, pinned=True)
-        rec = _record(inspect_fn, succ_id)
+        if is_remote:
+            rec, endpoint, via_registry = _inspect_remote(cli_paseo or paseo, srv_id, succ_id, env)
+        else:
+            if srv_id and _verified_server(cli_paseo or paseo, None, env) != srv_id:
+                raise OSError("local Paseo does not match the registered server ID")
+            rec = _record(paseo_inspect(paseo, env=env, pinned=True), succ_id)
+            endpoint, via_registry = None, False
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         return Decision(
             REFUSE,
@@ -920,13 +965,14 @@ def _verify_fleet_redirect(
         )
     if rec.get("Id") != succ_id:
         return Decision(REFUSE, succ_id, "Paseo returned a different fleet redirect successor")
-    return replace(decision, target_endpoint=endpoint)
+    return replace(decision, target_endpoint=endpoint, target_via_registry=via_registry)
 
 
 def _guard_remote(
     target: str,
     *,
-    remote_host: str,
+    remote_host: str | None,
+    remote_server: str | None = None,
     paseo: str,
     env,
     allow: bool | str,
@@ -943,31 +989,40 @@ def _guard_remote(
     exit 4) if `Archived: true` (unless owned by the sender or explicitly allowed) or if remote inspection fails."""
     if target.startswith("-"):
         return Decision(PASS, target, "not an agent id: not guarded")
-    if not remote_host:
+    if not remote_host and not remote_server:
         return Decision(REFUSE, target, "empty --host selector: refusing remote send fail-closed (ls-02)")
     lead_dec = _check_fleet_lead_fence(target, env=env, home=home, fleet_leads=fleet_leads)
     if lead_dec is not None:
         return _verify_fleet_redirect(lead_dec, paseo=paseo, env=env, home=home, cli_paseo=cli_paseo)
+    where = remote_server or remote_host
     remote_inspect = paseo_inspect(paseo, env=env, remote_host=remote_host)
     try:
-        record = _record(remote_inspect, target)
+        if remote_server:
+            record = _registered_inspect(cli_paseo or paseo, remote_server, target, env)
+        else:
+            record = _record(remote_inspect, target)
     except Exception as exc:  # noqa: BLE001 - fail closed for remote daemon sends
         return Decision(
             REFUSE,
             target,
-            f"remote daemon {remote_host!r} inspect failed ({type(exc).__name__}); "
+            f"remote daemon {where!r} inspect failed ({type(exc).__name__}); "
             "cannot verify Archived state (ls-02 fail-closed)",
         )
     if record is None or not isinstance(record.get("Id"), str):
+        if remote_server:
+            return Decision(REFUSE, target, f"exact agent not found on registered server {remote_server}")
         return Decision(PASS, target, f"unknown to remote paseo {remote_host!r}: not guarded")
     ident = record["Id"]
     if ident != target:
         lead_dec2 = _check_fleet_lead_fence(ident, env=env, home=home, fleet_leads=fleet_leads)
         if lead_dec2 is not None:
             return _verify_fleet_redirect(lead_dec2, paseo=paseo, env=env, home=home, cli_paseo=cli_paseo)
-    moved = _check_transfer_source(record, remote_host, paseo=cli_paseo or paseo, env=env, fleet_leads=fleet_leads)
+    moved = _check_transfer_source(record, remote_host, server=remote_server,
+                                   paseo=cli_paseo or paseo, env=env, fleet_leads=fleet_leads)
     if moved is not None:
         return moved
+    if remote_server and record.get("Archived") is not False:
+        return Decision(REFUSE, target, f"{ident} on registered server {remote_server} is archived or unreadable")
     if record.get("Archived") is True and not (allow is True or allow == ident):
         # Check whether the sender owns this remote worker via remote ade.lead=<lineage> label.
         ls_remote = paseo_ls_label(paseo, env=env, remote_host=remote_host)
@@ -1012,12 +1067,15 @@ def _guard_remote(
 
 
 def guard(target: str, paseo: str = "paseo", env=None, log_path: Path | None = None, source: str = "send",
-          remote_host: str | None = None, **kw) -> Decision:
+          remote_host: str | None = None, remote_server: str | None = None, **kw) -> Decision:
     """`decide` over the real paseo CLI, honouring ADE_ALLOW_ARCHIVED_SEND, ADE_ALLOW_REPLACED_SEND and the sender's ownership
     (PASEO_AGENT_ID); a use of the replaced override and every resume of the sender's own archived worker is logged
     (`log_override`, `log_resume`). When `remote_host` is set, checks NATS enrolled authority first and then inspects the
     target on the remote daemon fail-closed (`_guard_remote`, CRITICAL-3 / ls-02)."""
     env = os.environ if env is None else env
+    if remote_server is not None and (remote_host is not None or not SERVER_ID_RE.fullmatch(remote_server)
+                                      or not succ.UUID_RE.fullmatch(target)):
+        return Decision(REFUSE, target, "registered sends require exact server and agent IDs and no --host")
     eff_home = Path(kw["home"]) if kw.get("home") is not None else None
     fleet_leads = kw.pop("fleet_leads", None)
     cli_paseo = kw.pop("cli_paseo", None)
@@ -1044,10 +1102,13 @@ def guard(target: str, paseo: str = "paseo", env=None, log_path: Path | None = N
             if enrolled_fence is not None:
                 return _verify_fleet_redirect(enrolled_fence, paseo=paseo, env=env, home=eff_home, cli_paseo=cli_paseo)
             try:
-                record = paseo_inspect(paseo, env=env, remote_host=remote_host)(enrolled)
+                record = (_registered_inspect(cli_paseo or paseo, remote_server, enrolled, env) if remote_server
+                          else paseo_inspect(paseo, env=env, remote_host=remote_host)(enrolled))
             except LookupError:
                 record = None  # the role's owner is not on this Paseo (another host, or gone): its state cannot be read here
             if record is None:
+                if remote_server:
+                    return Decision(REFUSE, target, f"enrolled owner is unknown on registered server {remote_server}")
                 # The authority itself was read: the owner is authoritative. A closed or remote lead is a resting state, not an
                 # authority failure (2026-12-05: every send to an alias of a vps-hub lead refused as "authority unavailable").
                 return Decision(REDIRECT if enrolled != target else PASS, enrolled,
@@ -1085,10 +1146,11 @@ def guard(target: str, paseo: str = "paseo", env=None, log_path: Path | None = N
         code = f" ({exc})" if type(exc).__name__ == "CoordinationError" and re.fullmatch(r"[A-Z][A-Z_]+", str(exc)) else ""
         return Decision(REFUSE, target, "enrolled authority unavailable; no local fallback" + code + _dead_lead_note(target, paseo, env, kw))
     sender = (env.get(SENDER_ENV) or "").strip()
-    if remote_host is not None:
+    if remote_host is not None or remote_server is not None:
         return _guard_remote(
             target,
             remote_host=remote_host,
+            remote_server=remote_server,
             paseo=paseo,
             env=env,
             allow=allow,
