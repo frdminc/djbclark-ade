@@ -98,8 +98,10 @@ def check(server_id: str, providers, *, home: Path | None = None,
                 missing.add(f"{label}:instructions")
             settings = _load(directory / "settings.json")
             hooks = settings.get("hooks", {}) if isinstance(settings, dict) else {}
+            disabled = isinstance(settings, dict) and settings.get("disableAllHooks") is True
             try:
-                registered = bool(desired) and isinstance(hooks, dict) and installer._hooks_present(hooks, desired, home)
+                registered = (not disabled and bool(desired) and isinstance(hooks, dict)
+                              and installer._hooks_present(hooks, desired, home))
             except ValueError:
                 registered = False
             if not registered:

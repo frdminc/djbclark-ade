@@ -121,6 +121,16 @@ def test_known_archive_gate_matcher_expands_without_changing_other_hooks(seat):
     assert not parity.provision(ROOT, home, prefix, instructions, [], apply=True)["changed"]
 
 
+def test_installer_leaves_disabled_claude_hooks_disabled(seat):
+    home, prefix, instructions = seat
+    settings = write(home / ".claude/settings.json", '{"disableAllHooks": true}')
+    original = settings.read_bytes()
+    with pytest.raises(parity.ParityInstallError, match="Claude hooks are disabled"):
+        parity.provision(ROOT, home, prefix, instructions, [], apply=True)
+    assert settings.read_bytes() == original
+    assert not prefix.exists() and not (home / "AGENTS.md").exists()
+
+
 def test_existing_entry_blocks_provisioning_before_changes(seat):
     home, prefix, instructions = seat
     existing = write(home / ".claude-accounts/pro/settings.json", '{"model":"different"}')

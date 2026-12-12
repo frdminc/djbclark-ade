@@ -56,6 +56,9 @@ def test_parity_checks_shared_sources_and_client_registrations(tmp_path, monkeyp
                         subprocess.CompletedProcess(a[0], 0, "gsed (GNU sed) 4.9", ""))
     report = parity.check("srv_target", parity.PROVIDERS, home=home, repo=repo, clock=lambda: 1000)
     assert report["ok"]
+    claude_settings.write_text(json.dumps(claude_hooks | {"disableAllHooks": True}))
+    disabled = parity.check("srv_target", ["claude"], home=home, repo=repo)
+    assert "claude:hook-registrations" in disabled["missing"]
     # The names appearing on Stop commands do not install the required hooks.
     claude_settings.write_text(json.dumps({"hooks": {"Stop": [{"hooks": [
         {"type": "command", "command": f'echo "$HOME/.claude/hooks/{name}"'}

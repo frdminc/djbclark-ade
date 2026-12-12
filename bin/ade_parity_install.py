@@ -385,6 +385,8 @@ def provision(root: Path, home: Path, prefix: Path, instructions: Path, account_
     settings_path = _destination(home / ".claude/settings.json", home)
     old = _read(settings_path)
     current = _json_object(old, settings_path)
+    if current.get("disableAllHooks") is True:
+        raise ParityInstallError(f"Claude hooks are disabled in {settings_path}")
     installed_hooks = current.get("hooks", {})
     if not isinstance(installed_hooks, dict):
         raise ParityInstallError(f"expected Claude hooks object at {settings_path}")
