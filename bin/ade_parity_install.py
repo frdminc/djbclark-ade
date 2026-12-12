@@ -150,6 +150,32 @@ def _selected_claude_hooks(root: Path, home: Path) -> dict:
     return hooks
 
 
+def _upgrade_archive_matcher(hooks: dict, desired: dict, home: Path) -> bool:
+    """Expand the shipped legacy matcher while preserving unrelated handlers."""
+    legacy = "Bash|mcp__.*send_agent_prompt"
+    current = legacy + "|mcp__paseo__cancel_agent|mcp__.*respond_to_permission"
+    key = ("~/.claude/hooks/archived_send_gate.py", "")
+    event = "PreToolUse"
+
+    def archived_send(handler):
+        return claude_settings.hook_key(handler.get("command", ""), str(home)) == key
+
+    if not any(group.get("matcher") == current and any(map(archived_send, group["hooks"]))
+               for group in _groups(desired, event)):
+        return False
+    groups = _groups(hooks, event)
+    for group in groups:
+        handlers = group.get("hooks", [])
+        matches = [handler for handler in handlers if archived_send(handler)]
+        if group.get("matcher") == legacy and len(matches) == 1:
+            others = [handler for handler in handlers if handler is not matches[0]]
+            replacement = {**group, "matcher": current, "hooks": matches}
+            position = groups.index(group)
+            groups[position:position + 1] = ([{**group, "hooks": others}] if others else []) + [replacement]
+            return True
+    return False
+
+
 def _hooks_present(hooks: dict, desired: dict, home: Path) -> bool:
     ready = True
     for event, groups in desired.items():
@@ -352,7 +378,8 @@ def provision(root: Path, home: Path, prefix: Path, instructions: Path, account_
         raise ParityInstallError(f"expected Claude hooks object at {settings_path}")
     for event in installed_hooks:
         _groups(installed_hooks, event)
-    needs_claude = not _hooks_present(installed_hooks, hooks, home)
+    matcher_upgraded = _upgrade_archive_matcher(installed_hooks, hooks, home)
+    needs_claude = not _hooks_present(installed_hooks, hooks, home) or matcher_upgraded
     codex_update = _codex_update(root, home)
     pi_update = _pi_update(root, home)
 

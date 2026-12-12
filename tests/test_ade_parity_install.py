@@ -101,6 +101,26 @@ def test_external_codex_hooks_and_existing_pi_links_stay_in_place(seat):
     assert pi.read_text() == '{"defaultModel":"keep"}'
 
 
+def test_known_archive_gate_matcher_expands_without_changing_other_hooks(seat):
+    home, prefix, instructions = seat
+    legacy = "Bash|mcp__.*send_agent_prompt"
+    custom = {"type": "command", "command": "local-pre-tool-audit"}
+    gate = {"type": "command", "command": 'python3 "$HOME/.claude/hooks/archived_send_gate.py"'}
+    claude = write(home / ".claude/settings.json", json.dumps({
+        "hooks": {"PreToolUse": [{"matcher": legacy, "hooks": [custom, gate]}]},
+    }))
+    original = claude.read_bytes()
+    preview = parity.provision(ROOT, home, prefix, instructions, [])
+    assert str(claude) in preview["settings"]
+    assert claude.read_bytes() == original
+    parity.provision(ROOT, home, prefix, instructions, [], apply=True)
+    groups = json.loads(claude.read_text())["hooks"]["PreToolUse"]
+    assert {"matcher": legacy, "hooks": [custom]} in groups
+    expanded = next(group for group in groups if "mcp__paseo__cancel_agent" in group["matcher"])
+    assert any("archived_send_gate.py" in hook["command"] for hook in expanded["hooks"])
+    assert not parity.provision(ROOT, home, prefix, instructions, [], apply=True)["changed"]
+
+
 def test_existing_entry_blocks_provisioning_before_changes(seat):
     home, prefix, instructions = seat
     existing = write(home / ".claude-accounts/pro/settings.json", '{"model":"different"}')
