@@ -101,6 +101,10 @@ def check(server_id: str, providers, *, home: Path | None = None,
             missing.add("path:gsed-not-gnu")
     if "claude" in providers:
         default_dir = home / ".claude"
+        # Shared hook commands reference the default directory even from a named profile.
+        for name in CLAUDE_HOOKS:
+            if not _targets(default_dir / "hooks" / name, repo / "claude/hooks" / name):
+                missing.add(f"claude:hook-file:{name}")
         # Named accounts can have their own settings and instruction discovery.
         for directory in dict.fromkeys([default_dir, *(p.expanduser() for p in claude_dirs)]):
             label = directory.name.lstrip(".") if directory != default_dir else "claude"
@@ -108,9 +112,6 @@ def check(server_id: str, providers, *, home: Path | None = None,
                 missing.add(f"{label}:instructions")
             hooks = _hook_names(_load(directory / "settings.json"))
             missing.update(f"{label}:registered-hook:{name}" for name in CLAUDE_HOOKS - hooks)
-            for name in CLAUDE_HOOKS:
-                if not _targets(directory / "hooks" / name, repo / "claude/hooks" / name):
-                    missing.add(f"{label}:hook-file:{name}")
             if not _targets(directory / "agents/adversary.md", repo / "claude/agents/adversary.md"):
                 missing.add(f"{label}:agent:adversary")
     if "codex" in providers:
@@ -128,7 +129,7 @@ def check(server_id: str, providers, *, home: Path | None = None,
 
 def validate_report(report, destination, providers, *, clock=time.time) -> str | None:
     """Return a transfer blocker for absent, stale, mismatched, or failed parity evidence."""
-    if (not isinstance(report, dict) or report.get("schema") != SCHEMA
+    if (not isinstance(report, dict) or type(report.get("schema")) is not int or report["schema"] != SCHEMA
             or report.get("server_id") != destination):
         return "missing_or_mismatched_destination_parity_report"
     observed = report.get("observed_at")

@@ -50,15 +50,20 @@ def test_parity_checks_shared_sources_and_client_registrations(tmp_path, monkeyp
                         subprocess.CompletedProcess(a[0], 0, "gsed (GNU sed) 4.9", ""))
     report = parity.check("srv_target", parity.PROVIDERS, home=home, repo=repo, clock=lambda: 1000)
     assert report["ok"]
+    named = home / ".claude-accounts/pro"
+    link(named / "CLAUDE.md", source)
+    link(named / "settings.json", home / ".claude/settings.json")
+    link(named / "agents", home / ".claude/agents")
+    assert parity.check("srv_target", ["claude"], home=home, repo=repo, claude_dirs=[named])["ok"]
     linked = home / ".claude/hooks/archived_send_gate.py"
     linked.unlink()
     linked.write_text("# stale local hook")
-    named = home / ".claude-accounts/pro"
+    named = home / ".claude-accounts/missing"
     report = parity.check("srv_target", ["claude"], home=home, repo=repo, claude_dirs=[named])
     assert not report["ok"]
     assert "claude:hook-file:archived_send_gate.py" in report["missing"]
-    assert "pro:instructions" in report["missing"]
-    assert "pro:registered-hook:agent_footer_gate.py" in report["missing"]
+    assert "missing:instructions" in report["missing"]
+    assert "missing:registered-hook:agent_footer_gate.py" in report["missing"]
     assert not any(str(home) in finding for finding in report["missing"])
 
 
