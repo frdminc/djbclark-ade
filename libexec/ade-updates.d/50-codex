@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""50-codex — update standalone native Codex CLI and Codex plugin marketplaces.
+"""50-codex — update native Codex, refresh Paseo's catalog, and update marketplaces.
 
 Positive allowlist: only runs the official standalone installer when `codex`
 resolves inside `~/.codex/packages/standalone/`, so self-built forks, npm
@@ -36,6 +36,24 @@ def is_standalone_codex(codex_path: str) -> bool:
         return real.is_relative_to(root)
     except OSError:
         return False
+
+
+def refresh_paseo_catalog() -> int:
+    paseo = shutil.which("paseo")
+    if not paseo:
+        print("SKIPPED codex-catalog (paseo not on PATH)")
+        return 0
+    if DRY_RUN:
+        print("WOULD_UPDATE codex-catalog (local Paseo provider diagnostic)")
+        return 0
+    env = dict(os.environ)
+    env.pop("PASEO_HOST", None)
+    result = run([paseo, "provider", "diagnostic", "codex", "--json"], env=env, timeout=30)
+    if result.returncode != 0:
+        print(f"FAILED codex-catalog: {ade_fork_guard.first_detail_line(result)}")
+        return 1
+    print("UPDATED codex-catalog (local Paseo provider diagnostic)")
+    return 0
 
 
 def main() -> int:
@@ -76,6 +94,8 @@ def main() -> int:
                         rc = 1
                     else:
                         print("UPDATED codex-cli (standalone installer)")
+        if rc == 0:
+            rc = refresh_paseo_catalog()
     else:
         print(f"SKIPPED codex-cli ({codex_bin} is not under {standalone_root()})")
 
