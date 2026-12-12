@@ -556,8 +556,13 @@ def records(store, server, *agents):
 
 
 def plan_args(root, *selection):
+    report = root / "parity.json"
+    report.write_text(json.dumps({"schema": 1, "server_id": "destination",
+                                  "observed_at": int(tell.time.time()),
+                                  "providers": ["claude", "codex", "pi"], "ok": True, "missing": []}))
     return tell.parse_args(["transfer-plan", *selection, "--dest-server", "destination",
-                            "--dest-root", str(root / "destination"), "--output", str(root / "plan.json")])
+                            "--dest-root", str(root / "destination"), "--output", str(root / "plan.json"),
+                            "--dest-parity-report", str(report)])
 
 
 def test_transfer_plan_reporting_closure_and_order(monkeypatch, tmp_path):
@@ -608,6 +613,11 @@ def test_transfer_plan_reporting_closure_and_order(monkeypatch, tmp_path):
         "role_id": "role", "old_agent_id": SECOND, "source_claim_ids": ["claim-1"]
     }]
     assert result["eligible_for_native_set"]
+    assert result["destination_parity"]["ok"]
+    args.dest_parity_report = None
+    result = tell.transfer_plan(args, client)
+    assert not result["eligible_for_native_set"]
+    assert result["destination_parity"]["blocker"] == "missing_or_mismatched_destination_parity_report"
     assert stat.S_IMODE(args.output.stat().st_mode) == 0o600
     assert tell.bounded_json(args.output, tell.MAX_MANIFEST) == result
 
@@ -820,6 +830,13 @@ def test_transfer_rebind_dry_run_and_apply(monkeypatch, tmp_path):
     assert dry["coordination_actions"][0]["next_owner"]["agent"] == imported[0]["id"]
     assert not (client.patches or client.pins or sent)
     args.apply = True
+    monkeypatch.setattr(tell.ade_host_parity, "check_destination", lambda *args, **kwargs: {
+        "ok": False, "missing": ["path:gsed"],
+    })
+    refused = tell.transfer_rebind(args, client, "")
+    assert refused["blockers"] == [{"reason": "destination_parity_failed", "missing": ["path:gsed"]}]
+    assert not (client.patches or client.pins or sent)
+    monkeypatch.setattr(tell.ade_host_parity, "check_destination", lambda *args, **kwargs: {"ok": True, "missing": []})
     actual = tell.transfer_rebind(args, client, "")
     assert not actual["blockers"]
     assert client.pins == [dst[0]["workspaceId"], dst[2]["workspaceId"]]
@@ -1006,6 +1023,7 @@ def test_transfer_plan_excludes_unselected_roles_and_rebind_blocks_unmapped_role
 
 
 def test_transfer_rebind_remaps_parent_label_and_reconciles_pending_orientation(monkeypatch, tmp_path):
+    monkeypatch.setattr(tell.ade_host_parity, "check_destination", lambda *args, **kwargs: {"ok": True, "missing": []})
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setattr(Path, "home", lambda: home)

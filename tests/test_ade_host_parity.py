@@ -1,0 +1,86 @@
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bin"))
+import ade_host_parity as parity
+
+
+def write(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    return path
+
+
+def link(path, target):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.symlink_to(target)
+
+
+def hook_config(names):
+    return {"hooks": {"PostToolUse": [{"hooks": [
+        {"type": "command", "command": f'python3 "$HOME/.claude/hooks/{name}"'}
+        for name in names
+    ]}]}}
+
+
+def test_parity_checks_shared_sources_and_client_registrations(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    repo = tmp_path / "repo"
+    source = write(parity.instructions_path(home), "# Home rules\n")
+    for rel in ("AGENTS.md", "CLAUDE.md", ".claude/CLAUDE.md"):
+        link(home / rel, source)
+    for name in parity.CLAUDE_HOOKS:
+        hook = write(repo / "claude/hooks" / name, "# hook")
+        link(home / ".claude/hooks" / name, hook)
+    agent = write(repo / "claude/agents/adversary.md", "# Adversary")
+    link(home / ".claude/agents/adversary.md", agent)
+    write(home / ".claude/settings.json", json.dumps(hook_config(parity.CLAUDE_HOOKS)))
+    write(home / ".codex/AGENTS.md", "# Codex instructions")
+    write(home / ".codex/hooks.json", json.dumps(hook_config(parity.CODEX_HOOKS)))
+    pi_paths = []
+    for name in parity.PI_EXTENSIONS:
+        pi_paths.append(str(write(repo / "pi-extensions" / name / "index.mjs", "// extension").parent))
+    write(home / ".pi/agent/settings.json", json.dumps({"extensions": pi_paths}))
+    monkeypatch.setattr(parity.shutil, "which", lambda name, **kwargs: "/bin/" + name)
+    monkeypatch.setattr(parity.subprocess, "run", lambda *a, **kw:
+                        subprocess.CompletedProcess(a[0], 0, "gsed (GNU sed) 4.9", ""))
+    report = parity.check("srv_target", parity.PROVIDERS, home=home, repo=repo, clock=lambda: 1000)
+    assert report["ok"]
+    linked = home / ".claude/hooks/archived_send_gate.py"
+    linked.unlink()
+    linked.write_text("# stale local hook")
+    named = home / ".claude-accounts/pro"
+    report = parity.check("srv_target", ["claude"], home=home, repo=repo, claude_dirs=[named])
+    assert not report["ok"]
+    assert "claude:hook-file:archived_send_gate.py" in report["missing"]
+    assert "pro:instructions" in report["missing"]
+    assert "pro:registered-hook:agent_footer_gate.py" in report["missing"]
+    assert not any(str(home) in finding for finding in report["missing"])
+
+
+def test_matches_bound_recent_report():
+    report = {"schema": 1, "server_id": "srv_target", "observed_at": 100, "ok": True, "missing": [],
+              "providers": ["claude", "codex"]}
+    assert parity.validate_report(report, "srv_target", ["claude"], clock=lambda: 100) is None
+    assert parity.validate_report(None, "srv_target", ["claude"], clock=lambda: 100)
+    assert parity.validate_report(report, "srv_other", ["claude"], clock=lambda: 100)
+    assert parity.validate_report(report, "srv_target", ["pi"], clock=lambda: 100)
+    assert parity.validate_report(report, "srv_target", ["claude"], clock=lambda: 1300)
+    assert parity.validate_report(report, "srv_target", ["claude"], clock=lambda: 10)
+    assert parity.validate_report(report | {"ok": False}, "srv_target", ["claude"], clock=lambda: 100)
+
+
+def test_destination_probe_refuses_wrong_server(monkeypatch):
+    def wrong(argv, *, env, **kwargs):
+        assert argv == ["paseo", "status", "--json"]
+        assert "PASEO_HOST" not in env
+        return subprocess.CompletedProcess(argv, 0, '{"serverId":"srv_wrong"}', "")
+
+    monkeypatch.setenv("PASEO_HOST", "remote.example")
+    monkeypatch.setattr(parity.subprocess, "run", wrong)
+    with pytest.raises(ValueError, match="does not match"):
+        parity.check_destination("srv_right", ["claude"])

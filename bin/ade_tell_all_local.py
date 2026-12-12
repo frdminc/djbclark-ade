@@ -27,6 +27,7 @@ from urllib.parse import urlsplit
 import ade_coord
 from ade_fleet_router import local_host_name
 import ade_lead_of
+import ade_host_parity
 import ade_lead_succession as succession
 import ade_send_guard
 import ade_ws_names as ws_names
@@ -1266,12 +1267,22 @@ def transfer_plan(args, client):
             row["old_lead_id"] = owner
         output.append(window)
     excluded_roles = role_actions(config, set(members) - imported_ids)
+    parity_providers = {row["provider"] for w in output for row in w["agents"]} & set(ade_host_parity.PROVIDERS)
+    parity_report = None
+    if args.dest_parity_report:
+        try:
+            parity_report = bounded_json(args.dest_parity_report, 64 * 1024)
+        except (OSError, ValueError):
+            pass
+    parity_blocker = ade_host_parity.validate_report(parity_report, args.dest_server, parity_providers)
     manifest = {
         "version": 1, "source_server_id": source, "dest_server_id": args.dest_server,
+        "destination_parity": {"providers": sorted(parity_providers), "ok": parity_blocker is None,
+                               "blocker": parity_blocker},
         "dest_root": str(root), "leads": sorted(roots), "workspaces": output,
         "coordination_roles": role_actions(config, imported_ids),
         "excluded_coordination_roles": excluded_roles,
-        "eligible_for_native_set": all(w["classification"] == READY for w in output) and not excluded_roles,
+        "eligible_for_native_set": all(w["classification"] == READY for w in output) and not excluded_roles and parity_blocker is None,
         "recommended_mode": "Copy",
         "handoff_guidance": FALLBACK,
         "watch_guidance": WATCH_SEPARATE,
@@ -1488,6 +1499,15 @@ def transfer_rebind(args, client, caller):
     manifest = bounded_json(args.source_manifest, MAX_MANIFEST)
     result = plan_rebind(args, client, manifest)
     if not args.apply or result["blockers"]:
+        return result
+    providers = {row["provider"] for w in manifest["workspaces"] for row in w["agents"]}
+    try:
+        parity = ade_host_parity.check_destination(args.dest_server, providers, claude_dirs=args.claude_config_dir)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        result["blockers"].append({"reason": "destination_parity_unverified"})
+        return result
+    if not parity["ok"]:
+        result["blockers"].append({"reason": "destination_parity_failed", "missing": parity["missing"]})
         return result
     if caller in {row["agent_id"] for row in result["orientation"]}:
         result["blockers"].append({"reason": "run apply outside the destination lead's turn"})
@@ -2169,11 +2189,15 @@ def parse_args(argv):
     selection.add_argument("--all", dest="all_workspaces", action="store_true")
     transfer.add_argument("--dest-server", type=server_id, required=True)
     transfer.add_argument("--dest-root", required=True)
+    transfer.add_argument("--dest-parity-report", type=Path,
+                          help="fresh JSON from ade-host-parity run on the destination")
     transfer.add_argument("--output", type=Path)
     transfer.add_argument("--json", action="store_true")
     rebind = subcommands.add_parser("transfer-rebind")
     rebind.add_argument("--source-manifest", type=Path, required=True)
     rebind.add_argument("--dest-server", type=server_id, required=True)
+    rebind.add_argument("--claude-config-dir", action="append", type=Path, default=[],
+                        help="additional Claude profile directory to check on the destination")
     rebind.add_argument("--apply", action="store_true")
     rebind.add_argument("--reconcile-unsent-orientation", type=lead_argument, action="append", default=[])
     rebind.add_argument("--json", action="store_true")
