@@ -1,2 +1,2 @@
 ### Changed
-- The install catalog now sets Herald's speech engine per host (headless Linux daemon hosts use `web`, not the macOS-only default `say` that failed on every announcement) and makes the `session-recovery` install idempotent per host (`plugin update` when `plugin ls` already lists it, never a second `install`, which leaves a second `~/.paseo/plugins/session-recovery/<uuid>` directory) (`config/ade.toml`, `docs/install-catalog.md`) (#PR).
+- The install catalog doc now sets Herald's speech engine per host (headless Linux daemon hosts use `web`, not the macOS-only default `say` that failed on every announcement) and says to install `session-recovery` once per host (`plugin update` when `plugin ls` already lists it) (`docs/install-catalog.md`) (#PR).
