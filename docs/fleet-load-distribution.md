@@ -445,7 +445,7 @@ bgrun <CMD...>
 1. **`vps-hub`:**
    - Provision `ADE_FLEET_HEALTH_V1` and `ADE_FLEET_STATE_V1` JetStream streams on the NATS broker (`ade.fleet.v1.*`, disjoint from `ADE_COORD_V1`).
    - Symlink `~/src/djbclark-ade/bin/load-watch` → `~/.local/bin/load-watch` and install systemd user timer (`load-watch install --backend systemd`, 20 s sampler publishing `beacon.json` via `coord.sock`).
-   - Symlink `~/ops/site-private-djbclark/bin/bgrun` → `~/.local/bin/bgrun` (verify Linux `flock` mode) and confirm `ade-yolo` plugin is running.
+   - Ensure `~/.local/bin/bgrun` exists, as a symlink to the site's real `bin/bgrun` (verify Linux `flock` mode) and confirm `ade-yolo` plugin is running.
 2. **`mac`:**
    - Enroll `mac` in NATS `ade-coord` (required for shared Phase-1B frontier ledger + real-time beacons/interactive state).
    - Verify `~/.local/bin/bgrun`, `load-watch` launchd job, and `ade-yolo` plugin are active.
