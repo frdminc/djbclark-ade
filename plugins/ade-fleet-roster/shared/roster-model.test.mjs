@@ -310,3 +310,66 @@ test("a parent cycle does not lose agents", () => {
   const idle = buildSections(roster, { collapsedBuckets: new Set() }).find((s) => s.bucket === "idle_closed");
   assert.deepEqual(idle.rows.map((row) => row.id).sort(), ["cy-a", "cy-b"]);
 });
+
+test("glimpse rows never duplicate an agent already rendered in its section", () => {
+  // G (running) > C (closed) > K (running, unread): K is a root of In Progress and must not also be a glimpse.
+  const base = [
+    agent("g", { status: "running" }),
+    agent("c", { status: "closed", labels: { "paseo.parent-agent-id": "g" } }),
+    agent("k", { status: "running", labels: { "paseo.parent-agent-id": "c", "ade.report": "r1" } }),
+  ];
+  const seen = memorySeen(base);
+  const changed = base.map((raw) => (raw.id === "k" ? { ...raw, labels: { ...raw.labels, "ade.report": "r2" } } : raw));
+  seen.observe(changed.map((raw) => normalizeAgent(raw)));
+  const roster = buildRoster(changed, { seen });
+  assert.ok(roster.unreadIds.has("k"));
+  const inProgress = buildSections(roster, { collapsedBuckets: new Set() }).find((s) => s.bucket === "in_progress");
+  const occurrences = inProgress.rows.filter((row) => row.id === "k");
+  assert.equal(occurrences.length, 1, "k appears once in its own section");
+  assert.equal(occurrences[0].glimpse, false);
+});
+
+test("a collapsed section still shows an unread root, and nesting deeper than the indent cap keeps its rows", () => {
+  const base = [agent("u1", { labels: { "ade.report": "r1" } })];
+  const seen = memorySeen(base);
+  const changed = [agent("u1", { labels: { "ade.report": "r2" } })];
+  seen.observe(changed.map((raw) => normalizeAgent(raw)));
+  const roster = buildRoster(changed, { seen });
+  const idle = buildSections(roster, { collapsedBuckets: new Set(["idle_closed"]) }).find((s) => s.bucket === "idle_closed");
+  assert.deepEqual(idle.rows.map((row) => row.id), ["u1"]);
+
+  const chain = Array.from({ length: 9 }, (_, i) =>
+    agent(`d${i}`, i === 0 ? {} : { labels: { "paseo.parent-agent-id": `d${i - 1}` } }),
+  );
+  const deep = buildRoster(chain, { seen: memorySeen(chain) });
+  const rows = buildSections(deep, { collapsedBuckets: new Set() }).find((s) => s.bucket === "idle_closed").rows;
+  assert.equal(rows.length, 9, "no agent is lost to nesting depth");
+  assert.ok(Math.max(...rows.map((row) => row.depth)) <= 5, "indent is capped");
+});
+
+test("agents beyond the display cap are reported, not silently dropped", () => {
+  const many = Array.from({ length: 2005 }, (_, i) => agent(`m${i}`));
+  const roster = buildRoster(many, { seen: memorySeen(many.slice(0, 5)) });
+  assert.equal(roster.counts.total, 2000);
+  assert.equal(roster.truncated, 5);
+});
+
+test("invisible and blank characters cannot make two titles look identical without an id suffix", () => {
+  const soft = String.fromCodePoint(0x00ad);
+  const filler = String.fromCodePoint(0x3164);
+  const lone = String.fromCharCode(0xd800);
+  const raws = [agent("v1-aaaa", { title: `same${soft}` }), agent("v2-bbbb", { title: `same${filler}${lone}` })];
+  const roster = buildRoster(raws, { seen: memorySeen(raws) });
+  assert.equal(roster.records.get("v1-aaaa").title, "same");
+  assert.equal(roster.records.get("v2-bbbb").title, "same");
+  const labels = buildSections(roster, { collapsedBuckets: new Set() }).flatMap((s) => s.rows.map((r) => r.label));
+  assert.equal(new Set(labels).size, 2, "identical after stripping, so the id suffix tells them apart");
+});
+
+test("rows carry actionKind so styling never depends on label text", () => {
+  const raws = [agent("e1", { status: "error" }), agent("healthy", { labels: { "ade.box": "error-triage" } })];
+  const roster = buildRoster(raws, { seen: memorySeen(raws) });
+  const rows = buildSections(roster, { collapsedBuckets: new Set() }).flatMap((s) => s.rows);
+  assert.equal(rows.find((r) => r.id === "e1").actionKind, "error");
+  assert.equal(rows.find((r) => r.id === "healthy").actionKind, null);
+});

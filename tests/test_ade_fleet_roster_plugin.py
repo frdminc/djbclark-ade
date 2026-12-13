@@ -42,7 +42,7 @@ CONTROL_PATTERNS = [
 @pytest.mark.skipif(NODE is None, reason="Node is not installed")
 def test_ade_fleet_roster_node_suite():
     result = subprocess.run(
-        [NODE, "--test", "shared/roster-model.test.mjs", "shared/sanitize.test.mjs"],
+        [NODE, "--test", "shared/roster-model.test.mjs", "shared/sanitize.test.mjs", "client/feed-core.test.mjs"],
         cwd=PLUGIN,
         capture_output=True,
         text=True,

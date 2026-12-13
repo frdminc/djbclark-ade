@@ -18,12 +18,21 @@ export const MAX_ID = 128;
 const STRIPPED_RANGES = [
   [0x0000, 0x001f], // C0 controls (tab, CR, LF included: output is single-line)
   [0x007f, 0x009f], // DEL and C1 controls
+  [0x00ad, 0x00ad], // soft hyphen
+  [0x034f, 0x034f], // combining grapheme joiner
   [0x061c, 0x061c], // Arabic letter mark (bidi)
+  [0x115f, 0x1160], // Hangul choseong/jungseong fillers (blank)
+  [0x180e, 0x180e], // Mongolian vowel separator
   [0x200b, 0x200f], // zero-width space/joiners, LRM, RLM
   [0x2028, 0x202e], // line/paragraph separators, bidi embeddings and overrides
   [0x2060, 0x206f], // word joiner, invisible operators, bidi isolates, deprecated formatting
+  [0x3164, 0x3164], // Hangul filler (blank)
+  [0xd800, 0xdfff], // lone surrogates (for..of yields them singly)
+  [0xfe00, 0xfe0f], // variation selectors
   [0xfeff, 0xfeff], // BOM / zero-width no-break space
+  [0xffa0, 0xffa0], // halfwidth Hangul filler (blank)
   [0xfff9, 0xfffc], // interlinear annotation, object replacement
+  [0x1d173, 0x1d17a], // musical invisible formatting
   [0xe0000, 0xe007f], // Unicode tag characters (invisible text smuggling)
   [0xe0100, 0xe01ef], // variation selectors supplement
 ];

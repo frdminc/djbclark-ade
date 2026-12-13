@@ -50,7 +50,9 @@
   },
   "include": [
     "index.client.tsx",
-    "client/**/*",
+    "client/**/*.tsx",
+    "client/**/*.ts",
+    "client/**/*.d.mts",
     "shared/**/*.d.mts"
   ]
 }

@@ -156,12 +156,14 @@ export function buildRoster(rawAgents, { workspaceTitles, seen, stalls = null, h
     unreadIds: new Set(),
     stalls: { coverage: "unavailable", freshIds: new Set(), staleIgnored: 0 },
     dropped: 0,
+    truncated: 0,
   };
   if (!Array.isArray(rawAgents)) return empty;
 
   const titles = workspaceTitles instanceof Map ? workspaceTitles : new Map();
   const records = new Map();
   let dropped = 0;
+  const truncated = Math.max(0, rawAgents.length - MAX_AGENTS);
   for (const raw of rawAgents.slice(0, MAX_AGENTS)) {
     const record = normalizeAgent(raw, titles);
     if (record) records.set(record.id, record);
@@ -234,6 +236,7 @@ export function buildRoster(rawAgents, { workspaceTitles, seen, stalls = null, h
     unreadIds,
     stalls: stallSummary,
     dropped,
+    truncated,
   };
 }
 
@@ -260,6 +263,7 @@ function describe(view, label, roster, extra = {}) {
     detail: parts.join(" · "),
     unread: roster.unreadIds.has(view.id),
     bucket: roster.bucketOf.get(view.id),
+    actionKind: view.actionKind,
     depth: 0,
     glimpse: false,
     ...extra,
@@ -294,93 +298,94 @@ export function buildSections(roster, ui = {}) {
     const collapsed = collapsedBuckets.has(bucket);
     const members = roster.buckets[bucket];
     const memberIds = new Set(members.map((view) => view.id));
-    const rows = [];
-    const placed = new Set();
-
-    // Actionable descendants not displayed in place (other bucket, or hidden by a collapse).
-    function glimpses(parentId, depth, hiddenHere, visited) {
-      const found = [];
-      for (const childId of children.get(parentId) ?? []) {
-        if (visited.has(childId)) continue;
-        visited.add(childId);
-        const hidden = hiddenHere || !memberIds.has(childId);
-        if (isActionable(roster, childId) && (hidden || !memberIds.has(childId))) {
-          const view = viewOf(childId);
-          if (view) {
-            found.push(
-              describe(view, labels.get(childId) ?? "", roster, {
-                depth,
-                glimpse: true,
-                key: `glimpse:${parentId}:${childId}`,
-              }),
-            );
-          }
-        }
-        found.push(...glimpses(childId, depth, hiddenHere || !memberIds.has(childId), visited));
-      }
-      return found;
-    }
-
-    function walk(id, depth, visited) {
-      if (visited.has(id) || depth > MAX_DEPTH) return;
-      visited.add(id);
-      placed.add(id);
-      const view = viewOf(id);
-      const parentCollapsed = collapsedParents.has(id);
-      const kids = (children.get(id) ?? []).filter((childId) => memberIds.has(childId));
-      const row = describe(view, labels.get(id) ?? "", roster, {
-        depth,
-        key: `${bucket}:${id}`,
-        childCount: kids.length,
-        collapsedParent: parentCollapsed,
-      });
-      rows.push(row);
-      if (parentCollapsed) {
-        rows.push(...glimpses(id, depth + 1, true, new Set([id])));
-      } else {
-        for (const childId of kids) walk(childId, depth + 1, visited);
-        rows.push(...glimpses(id, depth + 1, false, new Set([id, ...kids])));
-      }
-    }
-
     const roots = members.filter(
       (view) => !(view.parentId && memberIds.has(view.parentId) && view.parentId !== view.id),
     );
-    const visitedRoots = new Set();
-    for (const root of roots) {
-      if (collapsed) {
-        const hiddenGlimpses = glimpses(root.id, 1, true, new Set([root.id]));
-        if (hiddenGlimpses.length > 0) {
-          rows.push(
-            describe(root, labels.get(root.id) ?? "", roster, {
-              depth: 0,
-              key: `${bucket}:${root.id}`,
-              childCount: 0,
-            }),
-          );
-          rows.push(...hiddenGlimpses);
-        }
-      } else {
-        walk(root.id, 0, visitedRoots);
+    // A parent cycle has no root, so its members are never reached from one: show them rather than lose agents.
+    const inCycle = (start) => {
+      const trail = new Set([start.id]);
+      let next = start.parentId;
+      while (next && memberIds.has(next)) {
+        if (trail.has(next)) return true;
+        trail.add(next);
+        next = roster.records.get(next)?.parentId;
       }
-    }
-    // A parent cycle has no root, so its members are never reached: show them rather than lose agents.
-    // Children hidden by a collapsed parent are reachable from a root and are deliberately not shown.
-    if (!collapsed) {
-      const inCycle = (start) => {
-        const trail = new Set([start.id]);
-        let next = start.parentId;
-        while (next && memberIds.has(next)) {
-          if (trail.has(next)) return true;
-          trail.add(next);
-          next = roster.records.get(next)?.parentId;
+      return false;
+    };
+
+    // One render pass. `placed` is the set of members rendered in place; a glimpse is only for an actionable
+    // descendant that is NOT rendered in place, so nothing shows twice in a section. Nesting deeper than
+    // MAX_DEPTH keeps its rows and stops indenting.
+    const pass = (placed, withGlimpses) => {
+      const rows = [];
+      const visited = new Set();
+
+      const glimpses = (parentId, depth, seenHere) => {
+        const found = [];
+        for (const childId of children.get(parentId) ?? []) {
+          if (seenHere.has(childId)) continue;
+          seenHere.add(childId);
+          if (placed.has(childId)) continue; // its own walk shows it and its glimpses
+          if (isActionable(roster, childId)) {
+            const view = viewOf(childId);
+            if (view) {
+              found.push(
+                describe(view, labels.get(childId) ?? "", roster, {
+                  depth,
+                  glimpse: true,
+                  key: `glimpse:${parentId}:${childId}`,
+                }),
+              );
+            }
+          }
+          found.push(...glimpses(childId, depth, seenHere));
         }
-        return false;
+        return found;
       };
-      for (const view of members) {
-        if (!placed.has(view.id) && inCycle(view)) walk(view.id, 0, visitedRoots);
+
+      const walk = (id, depth) => {
+        if (visited.has(id)) return;
+        visited.add(id);
+        const view = viewOf(id);
+        const parentCollapsed = collapsedParents.has(id);
+        const kids = (children.get(id) ?? []).filter((childId) => memberIds.has(childId));
+        rows.push(
+          describe(view, labels.get(id) ?? "", roster, {
+            depth: Math.min(depth, MAX_DEPTH),
+            key: `${bucket}:${id}`,
+            childCount: kids.length,
+            collapsedParent: parentCollapsed,
+          }),
+        );
+        if (!parentCollapsed) for (const childId of kids) walk(childId, depth + 1);
+        if (withGlimpses) rows.push(...glimpses(id, Math.min(depth + 1, MAX_DEPTH), new Set([id])));
+      };
+
+      if (collapsed) {
+        for (const root of roots) {
+          const hidden = glimpses(root.id, 1, new Set([root.id]));
+          if (hidden.length > 0 || roster.unreadIds.has(root.id)) {
+            rows.push(
+              describe(root, labels.get(root.id) ?? "", roster, {
+                depth: 0,
+                key: `${bucket}:${root.id}`,
+                childCount: 0,
+              }),
+            );
+            rows.push(...hidden);
+          }
+        }
+        return { rows, visited };
       }
-    }
+      for (const root of roots) walk(root.id, 0);
+      for (const view of members) {
+        if (!visited.has(view.id) && inCycle(view)) walk(view.id, 0);
+      }
+      return { rows, visited };
+    };
+
+    const placed = collapsed ? new Set() : pass(new Set(), false).visited;
+    const { rows } = pass(placed, true);
 
     return {
       bucket,

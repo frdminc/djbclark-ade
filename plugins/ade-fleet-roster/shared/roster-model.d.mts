@@ -55,6 +55,7 @@ export interface Roster {
   unreadIds: Set<string>;
   stalls: StallSummary;
   dropped: number;
+  truncated: number;
 }
 export interface SectionRow {
   id: string;
@@ -63,6 +64,7 @@ export interface SectionRow {
   detail: string;
   unread: boolean;
   bucket: BucketName | undefined;
+  actionKind: "error" | "stalled" | null;
   depth: number;
   glimpse: boolean;
   childCount?: number;

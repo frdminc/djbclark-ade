@@ -1,7 +1,7 @@
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import { usePaseo } from "@getpaseo/plugin/client";
 import { useCallback, useMemo, useState } from "react";
-import { Pressable, ScrollView, Text, View } from "react-native";
+import { Platform, Pressable, ScrollView, Text, View } from "react-native";
 import {
   BUCKET_TITLES,
   buildRoster,
@@ -10,10 +10,13 @@ import {
   createSeenStore,
   normalizeAgent,
 } from "../shared/roster-model.mjs";
+import { sanitizeText } from "../shared/sanitize.mjs";
 import { useFleetFeed } from "./fleet-feed";
 
 const SEEN_STORAGE = (): { getItem(k: string): string | null; setItem(k: string, v: string): void } | null => {
   try {
+    // Browser storage exists only on web; native clients keep unread state in memory for the session.
+    if (Platform.OS !== "web") return null;
     const storage = (globalThis as { localStorage?: Storage }).localStorage;
     return storage ?? null;
   } catch {
@@ -119,7 +122,12 @@ export function FleetScreen({ theme, layout, host, navigation }: PluginScreenPro
       {feed.status === "loading" ? <Text style={styles.muted}>Loading agents from this host…</Text> : null}
       {feed.status === "error" ? (
         <Text style={styles.warn}>
-          Agent feed unavailable on this host; counts are unavailable, not zero. {feed.error ?? ""}
+          Agent feed unavailable on this host; counts are unavailable, not zero. {sanitizeText(feed.error, 200)}
+        </Text>
+      ) : null}
+      {roster.truncated > 0 || roster.dropped > 0 ? (
+        <Text style={styles.warn}>
+          {`Not shown: ${roster.truncated} over the display cap, ${roster.dropped} with unusable ids. Counts cover only the agents shown.`}
         </Text>
       ) : null}
       {feed.partial ? (
@@ -160,7 +168,7 @@ export function FleetScreen({ theme, layout, host, navigation }: PluginScreenPro
                     lookAt(row.id);
                   }}
                 >
-                  <Text style={[styles.title, row.detail.includes("error") ? styles.danger : null]}>
+                  <Text style={[styles.title, row.actionKind === "error" ? styles.danger : null]}>
                     {`${row.unread ? "● " : ""}${row.glimpse ? "↳ " : ""}${row.label}`}
                   </Text>
                   <Text style={styles.muted}>{row.detail}</Text>
