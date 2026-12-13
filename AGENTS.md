@@ -282,10 +282,10 @@ The weakness is accepted (docs/threat-model.md section 5 item 9; docs/code-revie
 
 13. **Questions for the operator go through `/steps`, unasked** (operator, 2026-11-21: "When an agent has questions for
     me, automatically run /steps unless our upcoming alternative non-blocking universal questions system is being used").
-    Whenever you would end a turn or a post with questions or decisions for djbclark, load
-    [skills/steps/SKILL.md](skills/steps/SKILL.md) and walk them one at a time, recommendation first; never ask whether
-    to run it. A worker or sub-agent sends its question to its lead (order 10); the lead decides what these orders and its
-    standing permissions already cover and runs `/steps` on the rest. A pick authorizes only the action its label names:
+    As soon as a decision genuinely needs djbclark, load [skills/steps/SKILL.md](skills/steps/SKILL.md) and present
+    the first decision in the same turn, recommendation first. If the runtime has no working chooser, use the skill's
+    numbered text fallback and wait for his answer. A worker or sub-agent sends its question to its lead (order 10),
+    who checks standing permissions and runs `/steps` on the rest. A pick authorizes only the action its label names:
     a step that needs the operator's own yes (a daemon restart, a live-boundary swap, a change outside this repo under
     order 11) needs its own explicit option, in every runtime; standing permissions need none, on their
     own conditions (order 2 pushes; the lead's merge of a ready PR, see the "Master is PR-only" bullet; starting or
