@@ -6281,7 +6281,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 fleet_placements[i] = hp
                 if getattr(hp, "deferred", False):
-                    c.fleet_defer = f"every fleet host is over its load ceiling ({hp.host_reason})"
+                    c.fleet_defer = f"no fleet host can take it now: the caller's host is over its load ceiling ({hp.host_reason})"
                 elif hp.target_host:
                     wave_host_reserved[hp.target_host] = wave_host_reserved.get(hp.target_host, 0) + 1
                 if effective_req_host not in ("auto", "local") and hp.target_host != effective_req_host:
