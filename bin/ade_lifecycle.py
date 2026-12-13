@@ -911,11 +911,15 @@ def _agy_session_id(paseo_home: Path, agent_id: str | None) -> str | None:
 def _pi_prompt_tokens(usage: Any) -> int | None:
     if not isinstance(usage, dict):
         return None
+    total = usage.get("totalTokens")
+    if type(total) is int and 0 < total <= sys.maxsize:
+        return total
     # Pi records uncached input, cache reads, cache writes, and assistant output separately.
     # The assistant's own output remains in active context for the next turn.
     parts = (usage.get("input"), usage.get("cacheRead", 0), usage.get("cacheWrite", 0), usage.get("output", 0))
     if all(type(value) is int and value >= 0 for value in parts):
-        return sum(parts) or None
+        total = sum(parts)
+        return total if 0 < total <= sys.maxsize else None
     return None
 
 
@@ -999,7 +1003,7 @@ def _pi_native_transcript(snapshot: Mapping[str, Any]) -> tuple[Path, str] | Non
         return None
     relative = Path(handle).relative_to(Path.home())
     sessions = _PI_AGENT_DIR / "sessions"
-    if not relative.is_relative_to(sessions) or relative.suffix != ".jsonl":
+    if not relative.is_relative_to(sessions) or ".." in relative.parts or relative.suffix != ".jsonl":
         raise ValueError("Pi transcript handle is outside the sessions directory")
     return relative, session
 
@@ -1134,60 +1138,62 @@ def _pi_latest_usage(stream) -> tuple[int | None, str, str]:
             continue
         if message.get("stopReason") in ("aborted", "error"):
             continue
-        usage = message.get("usage")
-        total = usage.get("totalTokens") if isinstance(usage, dict) else None
-        if type(total) is not int or not 0 < total <= sys.maxsize:
-            total = _pi_prompt_tokens(usage)
-        if total is not None and 0 < total <= sys.maxsize:
+        total = _pi_prompt_tokens(message.get("usage"))
+        if total is not None:
             return total, model or _pi_route(message.get("provider"), message.get("model")), "ok"
         break
     return None, model, "no-usage"
 
 
+def _pi_sample_from_transcript(location: tuple[Path, str]) -> dict[str, Any]:
+    relative, session = location
+    home = Path.home()
+    with _open_regular_beneath(home, relative) as stream:
+        if _pi_header(stream).get("id") != session:
+            raise ValueError("Pi session header does not match the session ID")
+        tokens, model, status = _pi_latest_usage(stream)
+    return dict(session=session, transcript=str(home / relative), status=status, tokens=tokens, model=model)
+
+
 def pi_context_sample(agent: Mapping[str, Any], paseo_home: Path) -> dict[str, Any]:
     """Read Pi's last persisted usage and exact model window for the fleet readout."""
     model = agent["provider"].partition("/")[2]
-    snapshot = {}
-    session = transcript = tokens = None
-    status = "no-transcript"
+    snapshot: Mapping[str, Any] = {}
+    sample = dict(session=None, transcript=None, status="no-transcript", tokens=None, transcript_match=None)
     try:
-        snapshot = _context_agent_snapshot(paseo_home, agent["id"], "pi") or {}
+        try:
+            snapshot = _context_agent_snapshot(paseo_home, agent["id"], "pi") or {}
+        except FileNotFoundError:
+            pass
+        native = None
+        with contextlib.suppress(ValueError):
+            native = _pi_native_transcript(snapshot)
+        if native is not None:
+            with contextlib.suppress(FileNotFoundError):
+                sample.update(_pi_sample_from_transcript(native), transcript_match="native-handle")
+        if sample["transcript"] is None:
+            persistence = snapshot.get("persistence")
+            known_id = persistence.get("sessionId") if isinstance(persistence, dict) else None
+            nearest = _pi_nearest_transcript(
+                snapshot.get("cwd") or agent.get("cwd"),
+                snapshot.get("createdAt") or agent.get("createdAt"), known_id,
+            )
+            if nearest is not None:
+                sample.update(_pi_sample_from_transcript(nearest), transcript_match="cwd-start")
     except FileNotFoundError:
         pass
     except (OSError, ValueError, RecursionError):
-        status = "unreadable"
-    if status == "no-transcript":
-        try:
-            native = _pi_native_transcript(snapshot)
-            if native is None:
-                persistence = snapshot.get("persistence")
-                known_id = persistence.get("sessionId") if isinstance(persistence, dict) else None
-                native = _pi_nearest_transcript(
-                    snapshot.get("cwd") or agent.get("cwd"),
-                    snapshot.get("createdAt") or agent.get("createdAt"), known_id,
-                )
-            if native is not None:
-                relative, session = native
-                path = Path.home() / relative
-                with _open_regular_beneath(Path.home(), relative) as stream:
-                    if _pi_header(stream).get("id") != session:
-                        raise ValueError("Pi session header does not match the session ID")
-                    transcript = str(path)
-                    tokens, native_model, status = _pi_latest_usage(stream)
-                    model = model or native_model
-        except FileNotFoundError:
-            pass
-        except (OSError, ValueError, RecursionError):
-            status = "unreadable"
+        sample["status"] = "unreadable"
+    native_model = sample.pop("model", "")
+    model = model or native_model
     if not model:
         for key in ("runtimeInfo", "config"):
             block = snapshot.get(key)
             if isinstance(block, dict) and isinstance(block.get("model"), str) and block["model"]:
                 model = block["model"]
                 break
-    ceiling = _context_window(agent) or _pi_model_ceiling(model, snapshot)
-    return dict(session=session, transcript=transcript, status=status, tokens=tokens, ceiling=ceiling)
-
+    sample["ceiling"] = _context_window(agent) or _pi_model_ceiling(model, snapshot)
+    return sample
 
 
 def _read_agy_context(stream) -> int | None:

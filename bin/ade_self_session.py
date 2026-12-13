@@ -5623,8 +5623,10 @@ class Service:
                 standing_role = raw_role
         cwd_eff = cwd or str(self.env.get('PASEO_AGENT_CWD') or os.getcwd())
 
-        # Use the fleet context measurement first, then the provider-specific fallback.
-        if context_pct is None and context_tokens is None and actor_id:
+        # Pi's native probe verifies identity and counts messages after the last usage record.
+        # The fleet readout can include an estimated cwd/time match or only the last recorded usage.
+        is_pi = str(current_provider or '').partition('/')[0].lower() == 'pi'
+        if context_pct is None and context_tokens is None and actor_id and not is_pi:
             cw_script = _resolve_sibling('context-watch')
             if Path(cw_script).exists():
                 with contextlib.suppress(OSError, subprocess.TimeoutExpired, ValueError, TypeError):
@@ -5636,7 +5638,8 @@ class Service:
                         rows = json.loads(res.stdout)
                         if isinstance(rows, list):
                             for row in rows:
-                                if isinstance(row, dict) and row.get('id') == actor_id and row.get('status') == 'ok':
+                                if (isinstance(row, dict) and row.get('id') == actor_id and row.get('status') == 'ok'
+                                        and str(row.get('provider', '')).partition('/')[0] != 'pi'):
                                     context_pct = row.get('pct')
                                     context_tokens = row.get('tokens')
                                     context_ceiling = row.get('ceiling')

@@ -216,6 +216,7 @@ def test_pi_prefers_native_link_and_its_latest_active_usage(box):
     (row,) = json.loads(box.run("--source", "pi", "--json").stdout)
     assert row["id"] == ID_A
     assert row["session"] == SESS_A
+    assert row["transcript_match"] == "native-handle"
     assert row["status"] == "ok"
     assert row["size"] == "known" and row["reason"] is None
     assert row["tokens"] == 474_211
@@ -237,6 +238,7 @@ def test_pi_cwd_join_prefers_closest_start_and_breaks_ties_by_mtime(box):
 
     (row,) = json.loads(box.run("--source", "paseo", "--json").stdout)
     assert row["session"] == SESS_B and row["tokens"] == 474_211
+    assert row["transcript_match"] == "cwd-start"
     assert row["size"] == "known" and row["reason"] == "unknown-ceiling:pi"
     assert row["ceiling"] is None and row["pct"] is None and row["headroom"] is None
     assert "474k tokens · ceiling unknown" in box.run().stdout

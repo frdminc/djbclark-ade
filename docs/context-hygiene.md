@@ -475,7 +475,9 @@ Titles and cwd go through `context-watch`'s `clean_text` (copied from the remove
    The reader verifies the native handle and session ID in Paseo's local state when available.
    Without a handle, it checks `~/.pi/agent/sessions/--<cwd-slug>--/` for the closest session header
    timestamp within 120 seconds of the agent's creation time. The header cwd must match. The newer
-   file wins a timestamp tie. This fallback is an estimate of session identity for seats sharing a cwd.
+   file wins a timestamp tie. JSON records the lookup as `transcript_match: "native-handle"` or
+   `"cwd-start"`. The lifecycle evaluator uses its verified native Pi reader, which also estimates
+   tokens from messages added after the last persisted usage.
    The reader walks backward along the active transcript branch to the latest usable assistant
    `usage.totalTokens`, skipping a partial final line. A compaction or context edit after the last
    usage invalidates the older measurement. Paseo's `LastUsage` is cumulative and is excluded.
