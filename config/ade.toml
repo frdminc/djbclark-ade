@@ -124,13 +124,8 @@ never_route = ["hermes", "clinepass", "go", "antigravity", "alibaba", "devin", "
 aliases = { claude-agent-teams = "claude", openclaude = "claude", opencode = "opencode-go", kimi = "opencode-go" }
 
 # The keeper and thought-thread seats must use separate quota pools (#1209).
-# 2026-12-13 operator ruling: the claude reservation is lifted for now so
-# Mythos 5.2 frontier slices (the two upstream secretspec security reviews)
-# can route. Restore `keeper = ["claude"]` when the reviews' frontier slices
-# are done. While the reservation is out, nothing enforces the keeper floor, the
-# transient-worker headroom floor on this pool, or the keeper/thought-thread split.
 [routing.reserved_pools]
-# keeper = ["claude"]
+keeper = ["claude"]
 
 # Transient workers may use a reserved pool with fresh headroom at or above this floor.
 # An Opus or frontier profile is skipped; a Sonnet or Haiku profile keeps its model.
