@@ -7,7 +7,7 @@ description: >-
   each answer before the next. Use for /steps (optionally with item numbers or
   a topic), /steps plan (interview before writing a plan), "step me through it",
   "one at a time", "walk me through" a list of items or pending decisions.
-  Start the first prompt immediately, without a slash command, when a decision
+  Start the walk immediately, without a slash command, when a question or decision
   needs the operator (ruling reaffirmed 2026-12-13), unless the operator has amended
   djbclark-ade AGENTS.md order 13 to put the queue 67 central questions system
   live for you.
@@ -22,9 +22,10 @@ Grok Bot: a rendered copy `ade-steps` in `/home/box/agent-data/workflows/` (skil
 target, synced nightly by `/home/box/agent-data/shared/skills-sync/sync.sh`; 2026-10-23).
 
 **Run it unasked** (operator rule 2026-11-21, universal: "When an agent has questions for me, automatically run
-/steps unless our upcoming alternative non-blocking universal questions system is being used"). As soon as a
-decision genuinely needs djbclark, present the first item in the same turn. A worker sends its question to
-its lead (order 10); the lead decides what the orders and its standing
+/steps unless our upcoming alternative non-blocking universal questions system is being used"). Start the walk
+as soon as a question or decision genuinely needs djbclark. Ask the first question in the same turn when he has
+what he needs to choose. Show any material he needs to review first, following Prompt tool rule 3a and
+section 2 rule 6a. A worker sends its question to its lead (order 10); the lead decides what the orders and its standing
 permissions already cover and runs `/steps` on the rest. Exception: the central questions system (djbclark-ade queue 67, `docs/central-questions-plan.md`)
 is live only once the operator amends AGENTS.md order 13 to say so, and an agent is "enrolled" when that amendment
 names it by role or repo (ids change at every launch and handoff); until then, `/steps` (not live as of 2026-11-21). After it, an enrolled agent's question goes there. Detail: `site-private/memory/feedback_questions_run_steps.md`.
