@@ -128,7 +128,14 @@ def test_cli_keeper_bypasses_cap_and_transient_gets_queued_reason(monkeypatch, s
 def test_production_policy_and_configurable_cap():
     with (ROOT / "config/ade.toml").open("rb") as source:
         routing = ra.tomllib.load(source)["routing"]
-    assert ra._parse_keeper_reserve(routing).pools == {"claude"}
+    # The reservation may be lifted temporarily (2026-12-13 operator ruling); the shipped
+    # policy is then "no reservation" rather than a different pool set.
+    reserved = routing.get("reserved_pools", {}).get("keeper")
+    if reserved:
+        assert ra._parse_keeper_reserve(routing).pools == {"claude"}
+    else:
+        assert ra._parse_keeper_reserve(routing) is None
+        routing["reserved_pools"] = {"keeper": ["claude"]}
     routing["keeper_low_bid"] = {"min_headroom": 75, "model_families": ["haiku"]}
     cap = ra._parse_keeper_reserve(routing)
     assert cap.min_headroom == 75
