@@ -3743,6 +3743,7 @@ class Choice:
     skipped: list[str] = field(default_factory=list)   # profile and keeper-reservation refusals
     barred: list[str] = field(default_factory=list)    # pools `candidate_block` refused (never_route, repo scope, Pi acceptance), with why
     model_note: str = ""            # how a model family resolved (hold, state fallback, unresolved); empty for a literal id
+    fleet_defer: str = ""           # set by fleet placement when every host is over its load ceiling: why the launch must wait
 
     @property
     def dispatch_warnings(self) -> list[str]:
@@ -3751,6 +3752,9 @@ class Choice:
             return []                   # a cloud agent: no Paseo workspace to place it in
         pl = self.placement
         out = []
+        if self.fleet_defer:
+            out.append(f"DEFER, do not launch yet: {self.fleet_defer}; queue the slice and re-run plan when "
+                       "`ade-fleet status` shows a host under its load ceiling")
         words = self.model.split()
         mid = words[0] if words else ""
         if _family.is_family(mid):
@@ -6276,7 +6280,9 @@ def main(argv: list[str] | None = None) -> int:
                     repo_name=_repo_slug,
                 )
                 fleet_placements[i] = hp
-                if hp.target_host:
+                if getattr(hp, "deferred", False):
+                    c.fleet_defer = f"every fleet host is over its load ceiling ({hp.host_reason})"
+                elif hp.target_host:
                     wave_host_reserved[hp.target_host] = wave_host_reserved.get(hp.target_host, 0) + 1
                 if effective_req_host not in ("auto", "local") and hp.target_host != effective_req_host:
                     print(
@@ -6334,6 +6340,7 @@ def main(argv: list[str] | None = None) -> int:
                             "target_server_id": fleet_placements[i].target_server_id if fleet_placements[i] else None,
                             "host_tier": fleet_placements[i].host_tier if fleet_placements[i] else None,
                             "host_reason": fleet_placements[i].host_reason if fleet_placements[i] else None,
+                            "deferred": bool(fleet_placements[i] and fleet_placements[i].deferred),
                             "host_candidates_rejected": fleet_placements[i].host_candidates_rejected if fleet_placements[i] else {},
                             "skipped": c.skipped if c else keeper_skip_notes(k, quota, args.role),
                             "barred": c.barred if c else barred_notes(k, quota, scope_repo_of(args), role=args.role),

@@ -217,9 +217,9 @@ Stored in `ade.fleet.v1.interactive` and mirrored locally at `~/.local/state/djb
 
 | Knob | Interactive Mac (`host == interactive_host`) | Headless Mac (`host != interactive_host`) | Headless Linux (`vps-hub`) |
 | --- | --- | --- | --- |
-| `LW_ADMIT_PER_CORE` | `2.5` (keeps UI responsive) | `5.0` (`bigmac` 64G: `6.0`) | `5.0` |
-| `LW_BOOST_PER_CORE` *(calm boost cap)* | **`2.5`** (prevents 10-min calm boost from overriding `2.5` back to `5.0`) | `5.0` (`bigmac` 64G: `6.0`) | `5.0` |
-| `LW_LOAD_PER_CORE` (steer) | `3.5` | `6.0` | `6.0` |
+| `LW_ADMIT_PER_CORE` | `2.5` (keeps UI responsive) | `2.0` (`bigmac` 64G: `6.0`; lowered from `5.0` 2026-12-13) | `2.0` (lowered from `5.0` 2026-12-13) |
+| `LW_BOOST_PER_CORE` *(calm boost cap)* | **`2.5`** (prevents 10-min calm boost from overriding `2.5` back to `5.0`) | `2.0` (`bigmac` 64G: `6.0`) | `2.0` |
+| `LW_LOAD_PER_CORE` (steer) | `3.5` | `3.0` | `3.0` |
 | `LW_MAX_AGENTS` | `bigmac`: `6`, `mac`: `4` | `bigmac`: `20`, `mac`: `10` | `14` |
 | `LW_MIN_FREE_MB` | `bigmac`: `2048`, `mac`: `1024` | `bigmac`: `980`, `mac`: `420` | `min(host_avail_mb, slice_avail_mb) >= 2048` (cgroup v2 `memory.max - (memory.current - inactive_file)`, corroborated by PSI `memory.pressure` `full avg10`) |
 | `LW_MAX_COMPRESSOR_S` | `15000` | `30000` | n/a (Linux) |
@@ -228,7 +228,11 @@ Stored in `ade.fleet.v1.interactive` and mirrored locally at `~/.local/state/djb
 | `bgrun` `BG_CPUS` | `2` | `bigmac`: `4`, `mac`: `3` | `4` |
 | `bgrun` `BG_TEST_SLOTS` | `1` | `bigmac`: `3`, `mac`: `2` | `2` |
 | `bgrun` `BG_GRADLE_SLOTS` | `1` (machine-wide invariant) | `1` (machine-wide invariant) | `1` (machine-wide invariant) |
-| `bgrun` `BG_MAX_LOAD_PER_CORE` | `2.5` | `5.0` | `5.0` |
+| `bgrun` `BG_MAX_LOAD_PER_CORE` | `2.5` | `2.0` | `2.0` |
+
+**Headless load ceiling (2026-12-13).** A headless host also runs a Paseo daemon. On 2026-12-13 the 8-core Linux host sat at load 18-37 (2.25-4.6/core) under the old `5.0`/core line (load 40 admitted); the daemon's event loop stalled (36.6 s) and 30 s RPCs timed out. `2.0`/core is load 16 on 8 cores, below the observed stall point, and the calm boost is capped at the same line so it cannot lift it again. The beacon's `admit_workers_ok` and `admit_builds_ok` both read this line, so the worker router (`ade_fleet_router`) and the build offloader (`bg-fleet-offload`, which skips a host whose `admit_builds_ok` is false) stop sending work there together. A host that needs a different line sets `admit_per_core_headless` / `boost_per_core_headless` on its `[[fleet.host]]` row of the site overlay. The `>= 64 GB` headless-macOS line (`6.0`) is a separate, older choice and was left alone.
+
+**Overflow and refusal.** A host whose beacon refuses for `load` is rejected by `filter_candidate_hosts`; work goes to the next eligible host. When nothing else is eligible and the caller's own host is over its line too (the usual case for a Linux caller, which has no remote transport in Phase 1), `select_host_for_slice` returns `deferred=True` (`host_tier = "deferred"`, `host_reason = all_hosts_over_load_ceiling_defer(...)`) instead of the local fallback. `route_agent.py plan` adds a `DEFER, do not launch yet` line to that slice's `dispatch_warnings` (which blocks the dispatch) and `"deferred": true` to its JSON; the lead queues the slice and re-plans when `ade-fleet status` shows a host under its line. A pinned `--host local` and a non-load refusal (memory, agent cap) still fall back locally as before.
 
 **Cross-host `load-watch` incident notifications on headless hosts:**
 - `load-watch` on `vps-hub` and `mac` still steers blamed local agents directly on its own daemon.
@@ -560,7 +564,7 @@ Preserves the asymmetric SSH boundary (`vps-hub` receives **zero** SSH keys into
 
 1. **Scoring formula (Phase 2A shipped in [#1420](https://github.com/djbclark/djbclark-ade/pull/1420), incorporating `HIGH-2` fixes):**
    - `free_ratio * 2.0 + load_headroom * 1.0 + mem_headroom * 1.0 + warm_repo_bonus + affinity_bonus - pressure_penalty` (unclamped — no `max(0.0, score)` floor so heavily penalized hosts rank below `0.0` instead of tying alphabetically onto `bigmac`), where:
-     - `load_headroom = clamp((load_limit - lpc) / load_limit, 0, 1)` normalized by the host's active `admit_per_core` (`2.5` interactive, `6.0` headless `>= 32 GiB` macOS, `5.0` otherwise).
+     - `load_headroom = clamp((load_limit - lpc) / load_limit, 0, 1)` normalized by the host's active `admit_per_core` (`2.5` interactive, `6.0` headless `>= 32 GiB` macOS, `2.0` otherwise).
      - `mem_headroom = 0.4 * (eff_avail / eff_total) + 0.6 * min(1.0, eff_avail / 16384 MiB)` checking `beacon.get("mem_avail_mb") is not None` (never masking host OOM `0.0` with `slice_avail`).
      - `pressure_penalty` (capped at `0.75`): linear ramps on macOS `compressor_churn_pages_s` (`5k..30k → 0.35`), `pageins_s` (`1k..4k → 0.25`), `swapins_s` (`50..300 → 0.25`), and Linux `slice_psi_full_avg10` (`5..50 → 0.50`).
      - `warm_repo_bonus = +0.20` (tie-breaker that avoids sticky dogpiling) when canonical repo identity (`override_repo_of(args)` in `bin/route_agent.py`, resolving linked worktrees like `tendcf-feature-wt` → `tendcf` and omitted `--cwd`) matches `beacon["warm_repos"]` (populated by `scan_warm_repos()`, mtime-prioritized up to `256` slugs, non-symlink 1-level scan of `repo_roots`, excluding `*-wt`).

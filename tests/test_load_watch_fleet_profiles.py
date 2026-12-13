@@ -127,12 +127,12 @@ def test_resolve_profile_interactive_vs_headless_and_boost_cap(tmp_path: Path, m
     assert p_big["max_swapins_s"] == 100.0
     assert p_big["gui_hog"] is True
 
-    # mac is headless while bigmac is interactive -> 5.0/core, gui_hog=False, max_agents=10
+    # mac is headless while bigmac is interactive -> 2.0/core, gui_hog=False, max_agents=10
     p_mac = lwf.resolve_profile(host_name="mac", overlay_path=overlay, fleet_state_dir=fstate, tracked_path=tmp_path / "none.toml")
     assert p_mac["profile"] == "headless"
     assert p_mac["interactive"] is False
-    assert p_mac["admit_per_core"] == 5.0
-    assert p_mac["boost_per_core"] == 5.0
+    assert p_mac["admit_per_core"] == 2.0
+    assert p_mac["boost_per_core"] == 2.0
     assert p_mac["max_agents"] == 10
     assert p_mac["gui_hog"] is False
 
