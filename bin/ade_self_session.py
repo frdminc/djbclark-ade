@@ -5623,7 +5623,7 @@ class Service:
                 standing_role = raw_role
         cwd_eff = cwd or str(self.env.get('PASEO_AGENT_CWD') or os.getcwd())
 
-        # Best-effort probe via context-watch (Claude) or the provider-specific context reader.
+        # Use the fleet context measurement first, then the provider-specific fallback.
         if context_pct is None and context_tokens is None and actor_id:
             cw_script = _resolve_sibling('context-watch')
             if Path(cw_script).exists():

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""context-watch: how full is each running Claude Code agent's context, against the REAL compaction ceiling.
+"""context-watch: report context occupancy for Paseo agents and recent Claude Code sessions.
 
-    context-watch [--json] [--min-pct N] [--min-band BAND] [--source auto|paseo|recent]
+    context-watch [--json] [--min-pct N] [--min-band BAND] [--source auto|paseo|pi|recent]
                   [--recent-minutes M]
 
 One line per agent, fullest first:
@@ -51,17 +51,16 @@ bidi and zero-width characters out; copied from session-finder's fleet.py on 202
 longer imports it) and onto one line; ids must match the uuid pattern (PASEO_ID) before they reach a path or an argv.
 
 Which agents (--source, default auto):
-  paseo   `paseo ls -g --background --json` (CONTEXT_WATCH_PASEO or `paseo` on PATH): every agent whose provider is
-          `claude...`. The listing carries no session id, so the session comes from the agent's state
-          file ~/.paseo/agents/*/<agent id>.json (PASEO_HOME honoured), `persistence.sessionId`, and
-          the transcript is the ~/.claude/projects/*/<sessionId>.jsonl of that id. An agent without a
-          state file prints `?`: the newest transcript of its cwd is never guessed, since several agents
-          share a cwd.
-  recent  every top-level ~/.claude/projects/*/*.jsonl modified in the last --recent-minutes (default
-          30); the id is the session id, the title the transcript's cwd basename. Also covers Claude
-          Code outside Paseo (herdr, Orca, a bare terminal).
-  auto    paseo; recent when `paseo ls` is missing, fails or prints no JSON (a note goes to stderr).
-          A working paseo with no Claude agents prints nothing.
+  paseo   list agents with `paseo ls -g --background --json` (CONTEXT_WATCH_PASEO or paseo on PATH).
+          Claude uses the session ID in the Paseo state (PASEO_HOME honoured). Pi uses a verified native
+          handle when present, otherwise the closest Pi session start in that cwd within 120 seconds
+          (newest mtime breaks ties). Unsupported providers get an unknown row.
+  pi      only the Pi agents from the Paseo listing. Tokens are the latest native usage on the active
+          branch. The ceiling is the route's model window when available. It is not a Claude compaction
+          threshold. When it is unknown the token count is still shown.
+  recent  Claude transcripts modified in the last --recent-minutes (default 30), including sessions
+          outside Paseo. The id is the session id and the title is the cwd basename.
+  auto    paseo, falling back to recent when the Paseo listing is unavailable (with a note on stderr).
 
 --min-pct N hides agents below N percent full and every `?` / `compacted` line. --min-band BAND
 hides agents whose nudge band is below BAND (ok < early < boundary < hard < wall); unknown sizes
@@ -71,6 +70,9 @@ nudge_growth, paseo_window, paseo_pct, window_exception), sorted like the text; 
 no-transcript or unreadable. nudge_band / paseo_* are set only on status=ok; nudge_level is the
 hook's last fired level from ~/.claude/state/context-nudges.json when that session has an entry
 (None otherwise); nudge_growth is tokens minus that entry's baseline when the baseline is an int.
+Every row includes provider, size ("known" or "unknown") and reason. Missing measurements
+carry a provider-qualified reason such as "no-transcript:pi". "unknown-ceiling:pi" preserves
+the token count with null pct and headroom.
 """
 import argparse
 import glob
@@ -91,6 +93,7 @@ sys.dont_write_bytecode = True  # before the imports by path below: "nothing is 
 BAND_ORDER = ("ok", "early", "boundary", "hard", "wall")
 HOOK = Path(__file__).resolve().parent.parent / "claude" / "hooks" / "context_size_nudge.py"
 WINDOW_EXCEPTION = Path(__file__).resolve().parent / "ade_window_exception.py"
+LIFECYCLE = Path(__file__).resolve().parent / "ade_lifecycle.py"
 _loaded = {}
 
 # A Paseo agent id or a Claude session id: a uuid, checked before either reaches a path or an argv.
@@ -278,15 +281,17 @@ def read_cwd(path):
         return None
 
 
+def empty_measurement():
+    return dict.fromkeys(("transcript", "tokens", "ceiling", "pct", "headroom", "nudge_band",
+                          "nudge_level", "nudge_growth", "paseo_window", "paseo_pct", "window_exception"))
+
+
 def measure(row, transcript, settings, model=None, nudge_state=None):
     """Fill ceiling/tokens/pct/headroom/status/nudge_*/paseo_* of `row` from `transcript` (None = missing).
     `model` is the agent's model when its provider string names one, else the model of the transcript's
     newest assistant record. `nudge_state` is the shared context-nudges.json dict (or {})."""
     hook = _hook()
-    row["transcript"] = transcript
-    row["tokens"] = row["pct"] = row["headroom"] = None
-    row["nudge_band"] = row["nudge_level"] = row["nudge_growth"] = None
-    row["paseo_window"] = row["paseo_pct"] = None
+    row.update(empty_measurement(), transcript=transcript)
     if not model and transcript:
         model = hook._last_assistant_model(transcript)
     exc = window_exception(row["id"]) if row.get("source") == "paseo" else None
@@ -315,29 +320,50 @@ def measure(row, transcript, settings, model=None, nudge_state=None):
     return row
 
 
-def base_row(agent_id, title, cwd, session, source):
+def base_row(agent_id, title, cwd, session, source, provider="claude"):
     return {"id": agent_id, "short_id": agent_id[:8], "title": title, "cwd": cwd, "session": session,
-            "source": source}
+            "source": source, "provider": provider}
 
 
-def paseo_rows(settings, agents, nudge_state=None):
+def describe_size(row):
+    provider = row["provider"].partition("/")[0]
+    row["size"] = "known" if row["tokens"] is not None else "unknown"
+    if row["status"] != "ok":
+        row["reason"] = f"{row['status']}:{provider}"
+    elif row["ceiling"] is None:
+        row["reason"] = f"unknown-ceiling:{provider}"
+    else:
+        row["reason"] = None
+    return row
+
+
+def paseo_rows(settings, agents, nudge_state=None, pi_only=False):
     rows = []
     for a in agents:
         provider = a.get("provider")
+        provider = provider if isinstance(provider, str) and provider else "unknown"
+        provider_kind, _, model = provider.partition("/")
         agent_id = a.get("id")
-        if (not isinstance(agent_id, str) or not PASEO_ID.fullmatch(agent_id)
-                or not isinstance(provider, str) or not provider.startswith("claude")):
+        if not isinstance(agent_id, str) or not PASEO_ID.fullmatch(agent_id):
             continue
-        state = agent_state(agent_id)
-        session = session_of(state)
+        if pi_only and provider_kind != "pi":
+            continue
+        state = agent_state(agent_id) if provider_kind.startswith("claude") else {}
         title = next((t for t in (a.get("name"), state.get("title")) if isinstance(t, str) and t), "")
-        row = base_row(agent_id, title, state.get("cwd") or a.get("cwd"), session, "paseo")
-        if session is None:
-            row["status"] = "no-session"
-            transcript = None
+        session = session_of(state)
+        row = base_row(agent_id, title, state.get("cwd") or a.get("cwd"), session, "paseo", provider)
+        if provider_kind.startswith("claude"):
+            if session is None:
+                row["status"] = "no-session"
+            measure(row, find_transcript(session) if session else None, settings, model, nudge_state)
         else:
-            transcript = find_transcript(session)
-        rows.append(measure(row, transcript, settings, provider.partition("/")[2], nudge_state))
+            row.update(empty_measurement(), status="unsupported-provider")
+            if provider_kind == "pi":
+                row.update(_import("ade_lifecycle", LIFECYCLE).pi_context_sample(a, paseo_home()))
+                tokens, limit = row["tokens"], row["ceiling"]
+                if tokens is not None and limit is not None:
+                    row.update(pct=round(100 * tokens / limit, 1), headroom=limit - tokens)
+        rows.append(row)
     return rows
 
 
@@ -381,6 +407,10 @@ def format_row(row):
     head = f"{_plain(row['short_id'])} {_plain(row['title'])}".rstrip()
     if row["status"] == "ok":
         tokens, limit, left = row["tokens"], row["ceiling"], row["headroom"]
+        if row["provider"].partition("/")[0] == "pi":
+            if limit is None:
+                return f"{head} {_k(tokens)} tokens · ceiling unknown"
+            return f"{head} {_k(tokens)}/{_k(limit)} ({round(100 * tokens / limit)}%) · Pi model window"
         wall = f"wall in {_distance(left)}" if left >= 0 else f"wall passed by {_distance(-left)}"
         band = row.get("nudge_band") or "ok"
         paseo = row.get("paseo_pct")
@@ -388,7 +418,11 @@ def format_row(row):
         exc_bit = f" · window exception {_plain(row['window_exception'])}" if row.get("window_exception") else ""
         return (f"{head} {_k(tokens)}/{_k(limit)} ({round(100 * tokens / limit)}%) "
                 f"{band} · {wall}{paseo_bit}{exc_bit}")
-    return f"{head} compacted" if row["status"] == "compacted" else f"{head} ?"
+    if row["status"] == "compacted":
+        return f"{head} compacted"
+    if not row["provider"].startswith("claude"):
+        return f"{head} ? ({_plain(row['reason'])})"
+    return f"{head} ?"
 
 
 def nonneg(text):
@@ -416,7 +450,7 @@ def main(argv=None):
                     help="hide agents below N percent full and every unknown size")
     ap.add_argument("--min-band", type=band_name, default=None, metavar="BAND",
                     help="hide agents below BAND (ok|early|boundary|hard|wall) and every unknown size")
-    ap.add_argument("--source", choices=("auto", "paseo", "recent"), default="auto")
+    ap.add_argument("--source", choices=("auto", "paseo", "pi", "recent"), default="auto")
     ap.add_argument("--recent-minutes", type=nonneg, default=30, metavar="M")
     args = ap.parse_args(argv)
 
@@ -429,11 +463,11 @@ def main(argv=None):
     nudge_state = load_nudge_state()
 
     rows = None
-    if args.source in ("auto", "paseo"):
+    if args.source in ("auto", "paseo", "pi"):
         agents, why = paseo_agents()
         if agents is not None:
-            rows = paseo_rows(settings, agents, nudge_state)
-        elif args.source == "paseo":
+            rows = paseo_rows(settings, agents, nudge_state, pi_only=args.source == "pi")
+        elif args.source != "auto":
             print(f"context-watch: {why}", file=sys.stderr)
             rows = []
         else:
@@ -443,11 +477,12 @@ def main(argv=None):
         rows = recent_rows(settings, args.recent_minutes, nudge_state)
 
     if args.min_pct is not None:  # the unrounded share: 49.96% is not "50"
-        rows = [r for r in rows if r["tokens"] is not None and 100 * r["tokens"] / r["ceiling"] >= args.min_pct]
+        rows = [r for r in rows if r["pct"] is not None and 100 * r["tokens"] / r["ceiling"] >= args.min_pct]
     if args.min_band is not None:
         floor = BAND_ORDER.index(args.min_band)
         rows = [r for r in rows if r.get("nudge_band") in BAND_ORDER
                 and BAND_ORDER.index(r["nudge_band"]) >= floor]
+    rows = [describe_size(row) for row in rows]
     rows.sort(key=lambda r: (r["pct"] is None, -(r["pct"] or 0), r["id"]))
 
     if args.json:

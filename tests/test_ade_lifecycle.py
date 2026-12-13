@@ -1809,16 +1809,23 @@ def test_pi_lifecycle_probes_latest_call_after_compaction(pi_context, tmp_path):
         _pi_assistant("failed", "latest", {"input": 800_000}, stop="error"),
     ))
 
+    fake_paseo = tmp_path / "paseo"
+    listing = [{"id": actor, "provider": "pi/opencode-go/deepseek-v4.1-flash", "status": "running"}]
+    fake_paseo.write_text(f"#!/bin/sh\nprintf '%s\\n' '{json.dumps(listing)}'\n")
+    fake_paseo.chmod(0o755)
+    env = {**os.environ, "PASEO_AGENT_ID": actor, "PASEO_HOME": str(paseo),
+           "HOME": str(tmp_path), "CONTEXT_WATCH_PASEO": str(fake_paseo)}
+
     def runner(argv, **kwargs):
         if argv[0] == "paseo" and argv[-3:-1] == ["agent", "inspect"]:
             return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({"Id": actor, **source}), stderr="")
         if any("context-watch" in arg for arg in argv):
-            return subprocess.CompletedProcess(argv, 0, stdout="[]", stderr="")
+            return subprocess.run(argv, **kwargs)
         if any("load-watch" in arg for arg in argv):
             return subprocess.CompletedProcess(argv, 1, stdout="", stderr="")
         raise AssertionError(argv)
 
-    service = ass.Service(tmp_path / "state", paseo, runner=runner, env={"PASEO_AGENT_ID": actor})
+    service = ass.Service(tmp_path / "state", paseo, runner=runner, env=env)
     result = service.lifecycle(work_profile="external_waits", open_items_count=13, active_claims_count=0)
     assert result["decision"] == "keep_working"
     assert result["context"]["pct"] == 29.9

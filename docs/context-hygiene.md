@@ -417,9 +417,9 @@ BG_CI_PLATFORM=macos BG_CI_JOB=xcode-tests ~/ops/site-private-djbclark/bin/bgrun
 
 ## 6. Live readout: `bin/context-watch` (2026-10-28; nudge bands 2026-11-09)
 
-`bin/context-watch` prints, for each running Claude Code agent, its context size against the
-compaction ceiling that actually triggers, fullest first. Do **not** trust Paseo Desktop's own
-context meter for headroom: it divides by the model-manifest window (often 1M) and ignores
+`bin/context-watch` lists Paseo agents with measured context, fullest first, and includes an
+unknown row when it cannot read an agent's size. Claude's ceiling is its auto-compaction wall.
+For Claude, Paseo Desktop's own meter divides by the model-manifest window (often 1M) and ignores
 `autoCompactWindow` (upstream [getpaseo/paseo#4949](https://github.com/getpaseo/paseo/issues/4949),
 open 2026-10-28). The meter fix belongs upstream; this tool is the in-repo live readout that
 scores against the real autoCompact wall and labels the nudge tier the Claude hook would use.
@@ -440,7 +440,7 @@ hook's `_tiers`; `early` only when
 `--json` (list of records for scripts; adds `nudge_band`, `nudge_level`, `nudge_growth`,
 `paseo_window`, `paseo_pct`), `--min-pct N` (hide emptier agents and unknown sizes; compared
 unrounded), `--min-band BAND` (hide agents below `ok|early|boundary|hard|wall` and every
-unknown size), `--source auto|paseo|recent`, `--recent-minutes M` (both numbers finite and not
+unknown size), `--source auto|paseo|pi|recent`, `--recent-minutes M` (both numbers finite and not
 negative, else exit 2). Read-only, writes not even bytecode, exit 0 always (2 for bad usage).
 Titles and cwd go through `context-watch`'s `clean_text` (copied from the removed `fleet.py`,
 2026-11-06) onto one line; ids must be uuids. It is not wired into `fleet-watch` or
@@ -464,14 +464,27 @@ Titles and cwd go through `context-watch`'s `clean_text` (copied from the remove
    the hook's 300k fallback (267k; this readout guessed 200k before 2026-11-21 and so disagreed with the
    hook). Not read, because unknowable from outside: the agent's own env (the hook, a child of the
    session, does see it), project settings, `--autocompact`.
-3. **Which agents.** `paseo ls -g --background --json` supplies the agent ids and titles for every `claude...`
-   provider; it carries no session id, so the session is `persistence.sessionId` in
+3. **Which agents.** `paseo ls -g --background --json` supplies the agent IDs and titles, including background
+   agents. For Claude, the session is `persistence.sessionId` in
    `~/.paseo/agents/*/<agent id>.json` and the transcript is `~/.claude/projects/*/<sessionId>.jsonl`.
    An agent with no state file prints `?`: the newest transcript of its cwd is not guessed because
    several agents share a cwd. If `paseo` is missing, fails or prints no JSON, the fallback lists
    top-level transcripts modified in the last 30 minutes (id = session id, title = cwd basename),
    which also covers Claude Code outside Paseo (a bare terminal). `--source recent` forces it.
-4. **Tests.** `tests/test_context_watch.py` runs the script against a scratch HOME, `PASEO_HOME`
+4. **Pi (2026-12-13, issue #1475).** `--source pi` filters the Paseo listing to Pi seats.
+   The reader verifies the native handle and session ID in Paseo's local state when available.
+   Without a handle, it checks `~/.pi/agent/sessions/--<cwd-slug>--/` for the closest session header
+   timestamp within 120 seconds of the agent's creation time. The header cwd must match. The newer
+   file wins a timestamp tie. This fallback is an estimate of session identity for seats sharing a cwd.
+   The reader walks backward along the active transcript branch to the latest usable assistant
+   `usage.totalTokens`, skipping a partial final line. A compaction or context edit after the last
+   usage invalidates the older measurement. Paseo's `LastUsage` is cumulative and is excluded.
+   The ceiling is the route's model window from reported metadata, Pi's `models.json`, or a known
+   exact route catalog such as ClinePass. A missing ceiling leaves the token count visible with
+   `pct: null` and `reason: "unknown-ceiling:pi"`. Rows with no size carry `size: "unknown"` and
+   a provider-qualified reason such as `no-transcript:pi` or `unsupported-provider:codex`. Pi has
+   no Claude nudge band, so `--min-band` filters those rows out.
+5. **Tests.** `tests/test_context_watch.py` runs the script against a scratch HOME, `PASEO_HOME`
    and a fake `paseo` (`CONTEXT_WATCH_PASEO`).
 
 ## 7. Fresh-session cost: `bin/context-budget-check` (2026-10-18; a Paseo schedule since 2026-11-06)
