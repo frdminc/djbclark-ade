@@ -402,7 +402,8 @@ export function buildSections(roster, ui = {}) {
  * First observation baselines every agent as seen, so nothing floods unread on first load; after that a
  * changed deliverable fingerprint, or a new agent that already has one, is unread until `markSeen`.
  */
-export function createSeenStore(storage = null, storageKey = "ade-fleet-roster.seen.v1") {
+const DEFAULT_SEEN_STORAGE_KEY = "ade-fleet-roster.seen.v1"; // gitleaks:allow (localStorage key name, not a credential)
+export function createSeenStore(storage = null, storageKey = DEFAULT_SEEN_STORAGE_KEY) {
   let seen = new Map();
   let baselined = false;
   try {
