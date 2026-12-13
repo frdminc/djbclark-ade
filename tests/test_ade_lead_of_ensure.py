@@ -79,7 +79,8 @@ def world(tmp_path):
     checkout = tmp_path / "secretspec-all"
     checkout.mkdir()
     w = {"state": tmp_path / "state", "rdir": tmp_path / "state" / "repo-leads", "home": home, "checkout": checkout,
-         "ws": tmp_path / "ws", "env": {"HOME": str(tmp_path), "PASEO_HOME": str(home)}}
+         "ws": tmp_path / "ws", "env": {"HOME": str(tmp_path), "PASEO_HOME": str(home),
+                                         "ADE_LOCAL_HOST": "bigmac"}}  # Hermes leads open only on bigmac (2026-12-13)
     return w
 
 
@@ -290,7 +291,7 @@ def test_plan_builds_the_hermes_flags_from_the_shipped_lead_launch_table(tmp_pat
 def test_plan_follows_the_table_and_never_runs_the_router(tmp_path, monkeypatch):
     monkeypatch.setattr(subprocess, "run", lambda *a, **k: pytest.fail("the planner must not run any subprocess"))
     root, home = _config_root(tmp_path, '[lead_launch]\nprovider = "hermes"\nmodel = "anthropic:claude-opus-6"\n'
-                                       'thinking = "medium"\nmode = "full-access"\n')
+                                       'thinking = "medium"\nmode = "full-access"\nhosts = ["bigmac"]\n')
     flags = lead_of.plan_lead_launch("r", cwd="/c", lead_hint=A, env={"HOME": str(home)}, root=root, home=home)
     assert flags[:6] == ["--provider", "hermes/anthropic:claude-opus-6", "--thinking", "medium", "--mode", "full-access"]
 
@@ -412,6 +413,121 @@ def test_ensure_sends_no_id_message_for_a_non_hermes_lead_or_a_dry_run(world):
 def test_the_lead_brief_tells_a_hermes_lead_about_its_agent_id():
     brief = lead_of.lead_brief("r", "/c", None, "closed")
     assert "PASEO_AGENT_ID" in brief and "follow-up" in brief
+
+
+# --- Hermes runs on bigmac only (operator ruling 2026-12-13) -------------------------------------------------------------
+
+LAUNCH_BODY = '[lead_launch]\nprovider = "hermes"\nmodel = "m"\nthinking = "high"\nmode = "full-access"\n'
+
+
+def test_the_shipped_lead_launch_table_allows_bigmac_only(tmp_path):
+    assert lead_of.load_lead_hosts({"HOME": str(tmp_path)}) == ("bigmac",)
+    assert "hosts" not in lead_of.load_lead_launch({"HOME": str(tmp_path)})  # the planner's keys stay the four launch keys
+
+
+@pytest.mark.parametrize("hosts", [
+    None,                 # missing
+    "[]",                 # empty
+    '"bigmac"',           # not a list
+    '[""]',               # empty name
+    '["BigMac"]',         # not lowercase
+    '["big mac"]',        # not a plain token
+    '["local"]',          # a placeholder, no host
+    '["bigmac", 1]',      # not a string
+])
+def test_missing_or_malformed_hosts_fails_closed(tmp_path, hosts):
+    root, home = _config_root(tmp_path, LAUNCH_BODY + (f"hosts = {hosts}\n" if hosts is not None else ""))
+    for fn in (lead_of.load_lead_hosts, lead_of.load_lead_launch):
+        with pytest.raises(lead_of.EnsureError, match="no lead opened"):
+            fn({"HOME": str(home)}, root=root, home=home)
+    with pytest.raises(lead_of.EnsureError, match="no lead opened"):
+        lead_of.check_hermes_host("hermes", "bigmac", env={"HOME": str(home)}, root=root, home=home)
+
+
+def test_local_host_name_prefers_ade_local_host_then_the_short_lowercased_hostname(monkeypatch):
+    assert lead_of.local_host_name({"ADE_LOCAL_HOST": " BigMac.local "}) == "bigmac"
+    assert lead_of.local_host_name({"ADE_LOCAL_HOST": "local"}) is None  # a set but useless override is refused, not guessed
+    monkeypatch.setattr(lead_of.socket, "gethostname", lambda: "Mac.example.org")
+    assert lead_of.local_host_name({}) == "mac"
+    monkeypatch.setattr(lead_of.socket, "gethostname", lambda: "localhost")
+    assert lead_of.local_host_name({}) is None
+
+    def boom():
+        raise OSError("no name")
+    monkeypatch.setattr(lead_of.socket, "gethostname", boom)
+    assert lead_of.local_host_name({}) is None
+
+
+def test_check_hermes_host_allows_bigmac_and_refuses_everything_else(tmp_path):
+    env = {"HOME": str(tmp_path)}
+    lead_of.check_hermes_host("hermes", "bigmac", env=env)
+    lead_of.check_hermes_host("hermes", "BigMac.local", env=env)
+    lead_of.check_hermes_host("claude", "mac", env=env)  # only a Hermes launch is guarded
+    lead_of.check_hermes_host(None, None, env=env)
+    with pytest.raises(lead_of.EnsureError, match=r"hermes leads run only on \['bigmac'\].*target host 'mac' refused"):
+        lead_of.check_hermes_host("hermes", "mac", env=env)
+    for unknown in (None, "", "local", "localhost", "-x"):
+        with pytest.raises(lead_of.EnsureError, match="cannot be determined"):
+            lead_of.check_hermes_host("hermes", unknown, env=env)
+
+
+def _on(world, host):
+    return {**world, "env": {**world["env"], "ADE_LOCAL_HOST": host}}
+
+
+def test_ensure_refuses_a_hermes_lead_on_mac_and_dry_run_says_the_same(world):
+    px = Paseo({A: {"Archived": True}})
+    record(world)
+    mac = _on(world, "mac")
+    for dry in (True, False):
+        with pytest.raises(lead_of.EnsureError, match="target host 'mac' refused; no lead opened"):
+            lead_of.ensure_repo_lead(
+                "secretspec-all", inspect=px.inspect, list_agents=px.list_agents, launch=px.launch, dry_run=dry,
+                cwd=str(mac["checkout"]), state_dir=mac["state"], repo_leads_dir=mac["rdir"], home=mac["home"],
+                ws_state_dir=mac["ws"], env=mac["env"])
+    px.plan = lambda repo, *, cwd, lead_hint, env=None: list(HERMES_FLAGS)  # an injected Hermes plan is guarded too
+    with pytest.raises(lead_of.EnsureError, match="target host 'mac' refused"):
+        px.ensure(mac)
+    assert px.launches == [] and recorded(world) == A
+
+
+def test_ensure_opens_a_hermes_lead_on_bigmac(world):
+    px = Paseo({A: {"Archived": True}})
+    record(world)
+    px.plan = lambda repo, *, cwd, lead_hint, env=None: list(HERMES_FLAGS)
+    out = px.ensure(world, identify=lambda *a, **k: True)
+    assert out["status"] == "opened" and px.launches[0]["flags"] == HERMES_FLAGS
+
+
+def test_ensure_host_resolver_is_injectable_and_an_unknown_host_is_refused(world):
+    px = Paseo({A: {"Archived": True}})
+    record(world)
+    px.plan = lambda repo, *, cwd, lead_hint, env=None: list(HERMES_FLAGS)
+    with pytest.raises(lead_of.EnsureError, match="cannot be determined"):
+        px.ensure(world, host_resolver=lambda _env: None)
+    with pytest.raises(lead_of.EnsureError, match="target host 'mac' refused"):
+        px.ensure(world, host_resolver=lambda _env: "mac")
+    assert px.launches == []
+    out = px.ensure(_on(world, "mac"), host_resolver=lambda _env: "bigmac", identify=lambda *a, **k: True)
+    assert out["status"] == "opened"
+
+
+def test_ensure_still_opens_a_non_hermes_lead_on_mac(world):
+    px = Paseo({A: {"Archived": True}})
+    record(world)
+    assert px.ensure(_on(world, "mac"))["status"] == "opened"  # FLAGS are claude: the guard is Hermes-only
+
+
+def test_ensure_fails_closed_when_the_hosts_list_is_missing(world, tmp_path, monkeypatch):
+    root, home = _config_root(tmp_path, LAUNCH_BODY)
+    real = lead_of.load_lead_hosts
+    monkeypatch.setattr(lead_of, "load_lead_hosts", lambda env=None, **k: real(env, root=root, home=home))
+    px = Paseo({A: {"Archived": True}})
+    record(world)
+    px.plan = lambda repo, *, cwd, lead_hint, env=None: list(HERMES_FLAGS)
+    with pytest.raises(lead_of.EnsureError, match="no lead opened"):  # the schema requires `hosts`, the loader re-checks it
+        px.ensure(world)
+    assert px.launches == [] and recorded(world) == A
 
 
 # --- the text a dead end now carries -----------------------------------------------------------------------------------------

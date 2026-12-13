@@ -41,13 +41,19 @@
         "provider",
         "model",
         "thinking",
-        "mode"
+        "mode",
+        "hosts"
       ],
       "properties": {
         "provider": {"type": "string", "minLength": 1},
         "model": {"type": "string", "minLength": 1},
         "thinking": {"type": "string", "minLength": 1},
-        "mode": {"type": "string", "minLength": 1}
+        "mode": {"type": "string", "minLength": 1},
+        "hosts": {
+          "type": "array",
+          "description": "Short host names (lowercase) where a Hermes lead may run (operator 2026-12-13: bigmac only); non-empty, enforced by ade_lead_of.load_lead_launch.",
+          "items": {"type": "string", "minLength": 1}
+        }
       },
       "additionalProperties": false
     },

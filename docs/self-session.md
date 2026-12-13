@@ -632,7 +632,10 @@ Two steps of `finish` run after the archive is confirmed (and again on a re-run 
    `ensure` (operator ruling 2026-12-05, docs/archived-send-guard.md) is the default when the repo has no live lead: it
    re-checks the recorded lead live under this same lock and, only when it is closed, archived or gone (and no live candidate
    exists), opens a fresh top-level lead on Hermes (flags from `[lead_launch]` in `config/ade.toml`, operator 2026-12-13; the
-   lead is then told its agent id by a queued message, since Hermes sets no `PASEO_AGENT_ID`) and records it (`source: auto-open`); exit `0` means `opened` (or a successful
+   lead is then told its agent id by a queued message, since Hermes sets no `PASEO_AGENT_ID`; Hermes runs on bigmac ONLY,
+   operator ruling 2026-12-13: a Hermes lead whose target host is not in `[lead_launch].hosts` is refused with exit `1`,
+   dry runs and the fleet path included, and so is a Hermes self-handoff from a host outside that list, while a remote
+   fleet move of a Hermes successor to such a host falls back to a local handoff) and records it (`source: auto-open`); exit `0` means `opened` (or a successful
    `--dry-run`), `4` means nothing was opened because the repo is already covered (`live`, `candidate`, or `enrolled`,
    including a remote coordination owner when no local lead exists), and `1` means `ensure` could not safely decide or open
    (automation should read the `--json` `status` field). `list --check` adds each lead's live state.

@@ -3879,7 +3879,7 @@ HERMES_ROW = {'provider': 'hermes', 'enabled': 'Enabled', 'status': 'available',
 HERMES_NATIVE_MODES = [{'id': 'ask'}, {'id': 'workspace_session'}, {'id': 'session'}, {'id': 'full-access'}]
 
 
-def _hermes_setup(setup, *, pred_modes=None):
+def _hermes_setup(setup, *, pred_modes=None, host='bigmac'):
     service, native, checkpoint = _cross_setup(
         setup, pred_provider='hermes', pred_model='anthropic:claude-opus-5-5', pred_mode='full-access',
         pred_modes=copy.deepcopy(HERMES_NATIVE_MODES if pred_modes is None else pred_modes),
@@ -3887,6 +3887,7 @@ def _hermes_setup(setup, *, pred_modes=None):
         succ_modes=copy.deepcopy(HERMES_NATIVE_MODES),
     )
     native.model_catalogs['hermes'] = ['hermes-4', 'anthropic:claude-opus-5-5']
+    service.env['ADE_LOCAL_HOST'] = host  # Hermes runs on bigmac only (operator ruling 2026-12-13)
     return service, native, checkpoint
 
 
@@ -3909,6 +3910,28 @@ def test_hermes_to_hermes_self_handoff_reaches_successor_creation(setup):
         accept(service, record, path)
     native.rows[SUCC]['Mode'] = 'full-access'
     assert accept(service, record, path)['status'] == 'acknowledged'
+
+
+def test_hermes_to_hermes_self_handoff_on_mac_is_refused_before_creation(setup):
+    service, native, checkpoint = _hermes_setup(setup, host='mac')
+    with pytest.raises(ss.SessionError, match=r"hermes successor refused: .*target host 'mac' refused"):
+        service.handoff(checkpoint, quiesced=True)
+    assert native.created == 0
+
+
+def test_hermes_host_check_reads_lead_launch_hosts_and_fails_closed(setup):
+    service, _native, _checkpoint = setup
+    service.env['ADE_LOCAL_HOST'] = 'bigmac'
+    service.hermes_host_check()
+    service.hermes_host_check('bigmac')
+    with pytest.raises(ss.SessionError, match="target host 'mac' refused"):
+        service.hermes_host_check('mac')  # a remote target is judged by its own host, not this one
+    service.env['ADE_LOCAL_HOST'] = 'mac'
+    with pytest.raises(ss.SessionError, match="target host 'mac' refused"):
+        service.hermes_host_check()
+    service.env['ADE_LOCAL_HOST'] = 'localhost'
+    with pytest.raises(ss.SessionError, match='cannot be determined'):
+        service.hermes_host_check()
 
 
 def test_hermes_predecessor_without_full_access_is_refused_before_creation(setup):

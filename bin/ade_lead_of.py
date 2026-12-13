@@ -18,6 +18,10 @@ Default when the recorded lead is dead (operator ruling 2026-12-05: "You can alw
 gone (and no live candidate exists), opens a fresh top-level lead on Hermes (`[lead_launch]` in config/ade.toml, operator 2026-12-13: all repo leads are Hermes
 agents; no router plan, and a missing or malformed table fails closed) and records it. A Hermes shell has no PASEO_AGENT_ID, so
 the launch is followed by one queued message telling the lead its id.
+Hermes runs on bigmac ONLY (operator ruling 2026-12-13: a hermes/* Paseo agent on mac spawns an unmanaged Hermes gateway that
+breaks bigmac Telegram): `ensure` (fleet path and dry run included) refuses, before any `paseo run` or fleet CAS, a Hermes lead
+whose target host (the remote daemon's host for a remote fleet launch, else this machine's short hostname, `ADE_LOCAL_HOST`
+first) is not in `[lead_launch].hosts`; an undeterminable host or a missing `hosts` list is refused too (`check_hermes_host`).
 It never messages, resumes or un-archives the dead lead. The refusal text of the send guard and `get` name the state and this
 exact command (`ensure_command`).
 
@@ -48,6 +52,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import socket
 import stat
 import subprocess
 import sys
@@ -1391,12 +1396,15 @@ def _launch_env(env: Mapping[str, str] | None) -> dict[str, str]:
 
 LEAD_LAUNCH_KEYS = ("provider", "model", "thinking", "mode")
 _LEAD_LAUNCH_TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/@+-]*")
+HERMES_PROVIDER = "hermes"
+# A short host name as `[lead_launch].hosts` lists it and as the host guard compares it: lowercase, no domain part.
+LEAD_HOST_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
+# Placeholders that name no host: a target that resolves only to one of these is refused (fail closed).
+_UNRESOLVED_HOSTS = frozenset({"local", "localhost"})
 
 
-def load_lead_launch(env: Mapping[str, str] | None = None, *, root: Path | None = None, home: Path | None = None) -> dict[str, str]:
-    """The validated `[lead_launch]` table of the effective ADE config (operator 2026-12-13: repo leads are Hermes agents).
-
-    Fails closed with `EnsureError` when the table is missing or malformed: there is no silent fallback to the router."""
+def _lead_launch_table(env: Mapping[str, str] | None, root: Path | None, home: Path | None) -> dict[str, Any]:
+    """The whole validated `[lead_launch]` table (the four launch keys plus `hosts`), or EnsureError (fail closed)."""
     import ade_config  # noqa: PLC0415 - sibling module, imported lazily like route_agent used to be
     try:
         eff = ade_config.load_effective(
@@ -1406,14 +1414,78 @@ def load_lead_launch(env: Mapping[str, str] | None = None, *, root: Path | None 
         raise EnsureError(f"cannot read ADE config for [lead_launch] ({type(exc).__name__}); no lead opened") from None
     table = eff.data.get("lead_launch")
     if not isinstance(table, dict):
-        raise EnsureError("config/ade.toml has no [lead_launch] table (provider, model, thinking, mode); no lead opened")
-    unknown = sorted(set(table) - set(LEAD_LAUNCH_KEYS))
+        raise EnsureError("config/ade.toml has no [lead_launch] table (provider, model, thinking, mode, hosts); no lead opened")
+    unknown = sorted(set(table) - {*LEAD_LAUNCH_KEYS, "hosts"})
     bad = [k for k in LEAD_LAUNCH_KEYS
            if not (isinstance(table.get(k), str) and _LEAD_LAUNCH_TOKEN_RE.fullmatch(table[k]))]
     if unknown or bad:
         raise EnsureError(f"[lead_launch] is malformed (bad or missing {bad}, unknown {unknown}); "
                           f"each of {list(LEAD_LAUNCH_KEYS)} must be a non-empty plain string; no lead opened")
+    hosts = table.get("hosts")
+    if not (isinstance(hosts, list) and hosts and all(isinstance(h, str) and LEAD_HOST_RE.fullmatch(h)
+                                                      and h not in _UNRESOLVED_HOSTS for h in hosts)):
+        raise EnsureError("[lead_launch].hosts is missing or malformed; it must be a non-empty list of short lowercase host "
+                          "names (operator 2026-12-13: Hermes leads run on bigmac only); no lead opened")
+    return table
+
+
+def load_lead_launch(env: Mapping[str, str] | None = None, *, root: Path | None = None, home: Path | None = None) -> dict[str, str]:
+    """The validated launch keys of `[lead_launch]` (operator 2026-12-13: repo leads are Hermes agents).
+
+    Fails closed with `EnsureError` when the table is missing or malformed (its `hosts` list included): there is no silent
+    fallback to the router. `load_lead_hosts` reads the allowed hosts of the same table."""
+    table = _lead_launch_table(env, root, home)
     return {k: table[k] for k in LEAD_LAUNCH_KEYS}
+
+
+def load_lead_hosts(env: Mapping[str, str] | None = None, *, root: Path | None = None, home: Path | None = None) -> tuple[str, ...]:
+    """The hosts a Hermes lead may run on, `[lead_launch].hosts` (operator 2026-12-13: bigmac only); EnsureError when missing."""
+    return tuple(_lead_launch_table(env, root, home)["hosts"])
+
+
+def normalize_host(name: object) -> str | None:
+    """`name` as a short lowercase host name (domain part dropped), or None when it names no host (empty, `local`, odd)."""
+    if not isinstance(name, str):
+        return None
+    short = name.strip().split(".", 1)[0].lower()
+    if short in _UNRESOLVED_HOSTS or not LEAD_HOST_RE.fullmatch(short):
+        return None
+    return short
+
+
+def local_host_name(env: Mapping[str, str] | None = None) -> str | None:
+    """This machine's short lowercase host name: `ADE_LOCAL_HOST` when set (as the fleet code honours it), else
+    `socket.gethostname()` (as `ade_fleet_router.local_host_name` reads it); None when it cannot be determined."""
+    explicit = (_env(env).get("ADE_LOCAL_HOST") or "").strip()
+    if explicit:
+        return normalize_host(explicit)  # a set but unusable override is refused, never replaced by a guess
+    try:
+        return normalize_host(socket.gethostname())
+    except OSError:
+        return None
+
+
+def check_hermes_host(
+    provider: str | None,
+    target_host: str | None,
+    *,
+    env: Mapping[str, str] | None = None,
+    root: Path | None = None,
+    home: Path | None = None,
+) -> None:
+    """Refuse (EnsureError) a Hermes launch whose target host is not in `[lead_launch].hosts` (operator ruling 2026-12-13:
+    Hermes runs on bigmac only; a hermes/* Paseo agent on mac spawns an unmanaged Hermes gateway that breaks bigmac
+    Telegram). A target host that cannot be determined is refused too. Any other provider passes untouched."""
+    if provider != HERMES_PROVIDER:
+        return
+    allowed = load_lead_hosts(env, root=root, home=home)
+    host = normalize_host(target_host)
+    if host is None:
+        raise EnsureError(f"hermes leads run only on {list(allowed)} (operator ruling 2026-12-13); target host "
+                          f"{target_host!r} cannot be determined, refused; no lead opened")
+    if host not in allowed:
+        raise EnsureError(f"hermes leads run only on {list(allowed)} (operator ruling 2026-12-13); target host {host!r} "
+                          f"refused; no lead opened")
 
 
 def plan_lead_launch(
@@ -1433,6 +1505,9 @@ def plan_lead_launch(
     cfg = load_lead_launch(env, root=root, home=home)
     return ["--provider", f"{cfg['provider']}/{cfg['model']}", "--thinking", cfg["thinking"], "--mode", cfg["mode"],
             "--label", "ade.kind=judgment", "--no-wait"]
+
+
+_REAL_PLAN = plan_lead_launch  # `ensure_repo_lead` checks the Hermes host before any fleet CAS only for this real planner
 
 
 def _flags_provider(flags: list[str]) -> str | None:
@@ -1839,8 +1914,14 @@ def ensure_repo_lead(
     fleet_archive: Callable[..., bool] | None = None,
     fleet_now_ms: Callable[[], int] | None = None,
     identify: Callable[..., bool] | None = None,
+    host_resolver: Callable[[Mapping[str, str]], str | None] | None = None,
 ) -> dict[str, Any]:
     """Open and record a fresh top-level lead of `repo` when, and only when, its recorded lead is dead.
+
+    Hermes host guard (operator ruling 2026-12-13): a lead whose planned provider is `hermes` opens only when its target
+    host is listed in `[lead_launch].hosts` (bigmac): the remote daemon's host for a remote fleet launch, else this
+    machine (`host_resolver(env)`, default `local_host_name`). The check runs before any `paseo run` and, on the fleet path,
+    before the standby/CAS steps; a dry run refuses the same way. Unknown host or missing `hosts`: refused.
 
     Everything runs under the per-repo lock that `finish`, `link` and `set` share, so two callers never open two leads: the
     second waits, re-reads the record the first wrote and gets `status: live`. Dead means closed, archived or gone in Paseo
@@ -1855,6 +1936,13 @@ def ensure_repo_lead(
     sdir = state_dir if state_dir is not None else succ.default_state_dir(e)
     phome = home if home is not None else succ.default_home(e)
     rdir = repo_leads_dir if repo_leads_dir is not None else default_repo_leads_dir(sdir, e)
+    resolve_host = host_resolver if host_resolver is not None else local_host_name
+
+    def guard_host(provider: str | None, remote_target: str | None) -> None:
+        """Hermes host guard: the remote daemon's host when the launch is remote, else this machine's (fail closed)."""
+        if provider != HERMES_PROVIDER:
+            return
+        check_hermes_host(provider, remote_target if remote_target is not None else resolve_host(e), env=e)
 
     def held_refusal(dead: str | None, st: str, src: Any, extra_ids: tuple[str, ...] = ()) -> dict[str, Any] | None:
         """A refusal result when the coordination authority holds `dead` or the repo's role (see `enrolled_hold`); EnsureError when
@@ -2010,6 +2098,9 @@ def ensure_repo_lead(
             t_host, t_srv, is_remote = _select_fleet_lead_host(
                 clean, where, env=e, home=phome, fleet_host_selector=fleet_host_selector
             )
+            fleet_target = (t_host or "") if is_remote else None  # a remote launch is judged by THAT daemon's host
+            if plan is _REAL_PLAN:  # the real planner's provider is the config's: refuse before any read, CAS or standby
+                guard_host(load_lead_launch(e)["provider"], fleet_target)
             if dry_run:
                 _seq, cur_rec, f_err = fprobe if fprobe is not None else fclient.get_lead(clean)
                 if f_err is not None:
@@ -2044,6 +2135,7 @@ def ensure_repo_lead(
                         if ost != "absent":
                             raise EnsureError(f"fleet lead owner server unreachable ({ost}); failing closed")
                 flags = plan(clean, cwd=where, lead_hint=hint, env=e)
+                guard_host(_flags_provider(flags), fleet_target)
                 return {
                     "repo": clean,
                     "predecessor": dead_id,
@@ -2096,6 +2188,7 @@ def ensure_repo_lead(
                 )
 
             flags = plan(clean, cwd=where, lead_hint=hint, env=e)
+            guard_host(_flags_provider(flags), fleet_target)  # an injected planner's flags; the real one was checked pre-CAS
             brief = lead_brief(clean, where, dead_id, state)
             out: dict[str, Any] = {"repo": clean, "predecessor": dead_id, "predecessor_state": state, "cwd": where, "flags": flags}
             standby = standby_lead_brief(clean, where, attempt_id)
@@ -2165,6 +2258,7 @@ def ensure_repo_lead(
             }
 
         flags = plan(clean, cwd=where, lead_hint=hint, env=e)
+        guard_host(_flags_provider(flags), None)  # a local launch: this machine must be a Hermes host
         brief = lead_brief(clean, where, dead_id, state)
         out = {"repo": clean, "predecessor": dead_id, "predecessor_state": state, "cwd": where, "flags": flags}
         if dry_run:

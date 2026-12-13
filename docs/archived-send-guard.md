@@ -60,7 +60,12 @@ the state nor a way out. Now every refusal that concerns a dead lead says what s
   `config/ade.toml` (operator 2026-12-13: every repo lead is a Hermes agent: Paseo provider `hermes`, today
   `--provider hermes/anthropic:claude-opus-5-5 --thinking high --mode full-access`, plus `--label ade.kind=judgment`; no router
   plan, and a missing or malformed table fails closed with exit `1`; workers and slices still route normally and
-  `[routing].never_route` keeps `hermes` out of them), launches a **top-level** lead from those `paseo run` flags
+  `[routing].never_route` keeps `hermes` out of them; operator ruling 2026-12-13: Hermes runs on bigmac ONLY, since a
+  `hermes/*` Paseo agent on mac spawns an unmanaged Hermes gateway that breaks bigmac Telegram, so a Hermes lead is refused
+  with exit `1`, before any `paseo run` and before the fleet standby/CAS steps, and in a `--dry-run` too, unless its target
+  host is listed in `[lead_launch].hosts` (`["bigmac"]`): the remote daemon's host for a remote fleet launch, else this
+  machine's short lowercased hostname (`ADE_LOCAL_HOST` first); an undeterminable host or a missing `hosts` list is
+  refused too), launches a **top-level** lead from those `paseo run` flags
   (`--new-workspace local --cwd <primary checkout>`, `PASEO_AGENT_ID`, `PASEO_AGENT_CWD` and
   `PASEO_WORKSPACE_ID` removed, labels `ade.repo`, `ade.box=LEAD`, `ade.predecessor`), writes the new id as the repo lead
   (`source: auto-open`, still under the lock), then queues the lead one message with its own agent id (Hermes does not put
