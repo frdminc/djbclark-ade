@@ -57,11 +57,18 @@ Paseo 0.19 rejects a plugin hook RPC after 10 s (`REQUEST_TIMEOUT_MS`, `Plugin R
 `agent.open.before` fails the agent open even in observe mode. One plugin process serves every hook, so the old
 `spawnSync` calls serialized a burst of opens (daemon restart, broadcast sweep, loaded host) past that limit. Now:
 
-- every subprocess is async (`spawnAsync`, killed after 4 s), so concurrent hooks overlap instead of queueing;
+- every subprocess is async (`spawnAsync`, killed after 4 s, whole process group, output capped at 16 MiB), so concurrent
+  hooks overlap instead of queueing;
 - `agent.open.before` gives the claim lookup at most 5 s; past that it records `claim lookup timed out after 5000ms`
   and goes on as "no claim" (enforce still prepends the agent-bin PATH);
 - concurrent `ade_claims.py list --json --state active` reads share one in-flight call, and the result is reused
-  for 2 s; failures are not cached.
+  for 2 s; failures are not cached. Only the no-claim outcome comes from that shared read: when it would export
+  `ADE_CLAIM_ID`, `agent.open.before` confirms it with its own fresh read (same 5 s deadline) and exports only if
+  that read still shows the same claim open to this agent. The mutating hooks (`agent.create.after`,
+  `workspace.archive.after`) always read fresh.
+
+A `ade_claims.py new` killed after it wrote the claim may leave an active claim with no guard installed; it expires
+on its TTL.
 
 ## Hook payloads (Paseo ≥0.14)
 

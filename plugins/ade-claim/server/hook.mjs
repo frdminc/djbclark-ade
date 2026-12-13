@@ -1,5 +1,5 @@
 import { bindSnapshot } from "./snapshot-binding.mjs";
-import { execFile } from "node:child_process";
+import { spawn as nodeSpawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { userInfo } from "node:os";
 import { dirname, join } from "node:path";
@@ -70,33 +70,72 @@ export const OPEN_BEFORE_DEADLINE_MS = 5000;
 /** A registry read is reused for this long (and shared while in flight) by concurrent lookups. */
 export const REGISTRY_TTL_MS = 2000;
 
+/** Cap on a subprocess's collected stdout and stderr, each; past it the process group is killed. */
+export const SPAWN_MAX_BUFFER = 16 * 1024 * 1024;
+
 /**
  * Production spawner: non-blocking (a synchronous spawn would stall the one plugin process that serves
- * every hook), with a per-process timeout. Resolves, never rejects, with the `{status, stdout, stderr}`
- * shape of spawnSync; a timeout or spawn error gives status null and a message in stderr.
+ * every hook), with a per-process timeout. The child runs in its own process group (`detached`) so a
+ * timeout or an output overflow kills the whole group with SIGKILL: a wrapper script (`ade-git-guard` is
+ * bash running python3 as a child) would otherwise leave a grandchild holding the pipes open. Resolves on
+ * `close`, never rejects, with the `{status, stdout, stderr}` shape of spawnSync; a timeout or an overflow
+ * gives status null and a message in stderr. Stdin is ignored.
  *
  * @param {string} cmd
  * @param {string[]} args
- * @param {{ timeoutMs?: number }} [opts]
+ * @param {{ timeoutMs?: number, maxBuffer?: number }} [opts]
  * @returns {Promise<{ status: number | null, stdout: string, stderr: string }>}
  */
 export function spawnAsync(cmd, args, opts = {}) {
   const timeoutMs = opts.timeoutMs ?? SPAWN_TIMEOUT_MS;
+  const maxBuffer = opts.maxBuffer ?? SPAWN_MAX_BUFFER;
   return new Promise((resolve) => {
+    let settled = false;
+    let timer;
+    const done = (r) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(r);
+    };
     try {
-      execFile(cmd, args, { encoding: "utf8", timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer: 16 * 1024 * 1024 },
-        (err, stdout, stderr) => {
-          if (!err) return resolve({ status: 0, stdout: String(stdout), stderr: String(stderr) });
-          const e = /** @type {NodeJS.ErrnoException & { killed?: boolean }} */ (err);
-          if (e.killed) {
-            return resolve({ status: null, stdout: String(stdout ?? ""),
-              stderr: `${cmd} timed out after ${timeoutMs}ms` });
-          }
-          resolve({ status: typeof e.code === "number" ? e.code : null, stdout: String(stdout ?? ""),
-            stderr: String(stderr || e.message || "") });
-        });
-    } catch (err) {
-      resolve({ status: null, stdout: "", stderr: errText(err) });
+      const child = nodeSpawn(cmd, args, { stdio: ["ignore", "pipe", "pipe"], detached: true });
+      /** @type {Buffer[]} */ const out = [];
+      /** @type {Buffer[]} */ const err = [];
+      let outBytes = 0;
+      let errBytes = 0;
+      /** @type {string | null} */
+      let killedFor = null;
+      const killGroup = (why) => {
+        if (killedFor) return;
+        killedFor = why;
+        try {
+          if (typeof child.pid === "number") process.kill(-child.pid, "SIGKILL");
+          else child.kill("SIGKILL");
+        } catch {
+          try { child.kill("SIGKILL"); } catch { /* already gone */ }
+        }
+      };
+      timer = setTimeout(() => killGroup(`${cmd} timed out after ${timeoutMs}ms`), timeoutMs);
+      child.stdout.on("data", (b) => {
+        outBytes += b.length;
+        if (outBytes > maxBuffer) return killGroup(`${cmd} output exceeded ${maxBuffer} bytes`);
+        out.push(b);
+      });
+      child.stderr.on("data", (b) => {
+        errBytes += b.length;
+        if (errBytes > maxBuffer) return killGroup(`${cmd} output exceeded ${maxBuffer} bytes`);
+        err.push(b);
+      });
+      child.on("error", (e) => done({ status: null, stdout: "", stderr: errText(e) }));
+      child.on("close", (code) => {
+        const stdout = Buffer.concat(out).toString("utf8");
+        const stderr = Buffer.concat(err).toString("utf8");
+        if (killedFor) return done({ status: null, stdout, stderr: killedFor });
+        done({ status: typeof code === "number" ? code : null, stdout, stderr });
+      });
+    } catch (e) {
+      done({ status: null, stdout: "", stderr: errText(e) });
     }
   });
 }
@@ -384,7 +423,8 @@ export function registerWorkspaceArchiveReleaseHook(server, deps = {}) {
     }
     let claim;
     try {
-      claim = await lookupClaimForCwd(parsed.cwd, script, ctx.spawn, ctx.readRegistry);
+      // Mutating hook: always a fresh, uncached registry read (a coalesced result may predate a bind).
+      claim = await lookupClaimForCwd(parsed.cwd, script, ctx.spawn);
     } catch (err) {
       record(ctx, m, hook, null, ids, `claim lookup failed: ${errText(err)}`);
       return;
@@ -449,14 +489,21 @@ export function registerAgentClaimEnvHook(server, deps = {}) {
     let lookupError;
     try {
       const script = resolveTrustedAdeClaimsScript(ctx.env, { pluginRoot: ctx.pluginRoot });
-      const claim = await withDeadline(
-        lookupClaimForCwd(parsed.cwd, script, ctx.spawn, ctx.readRegistry),
+      // The coalesced/TTL read serves the common no-claim (or foreign-owner) outcome. An outcome that would
+      // EXPORT ADE_CLAIM_ID is never decided from cached data: another agent may have been bound since that
+      // read, and the claim id doubles as an owner key in ade_claims.py. It is confirmed by a read that starts
+      // inside this call (uncoalesced, uncached). Both reads share the one deadline.
+      claimId = await withDeadline(
+        (async () => {
+          const claim = await lookupClaimForCwd(parsed.cwd, script, ctx.spawn, ctx.readRegistry);
+          if (!claim || !claimAllowsAgent(claim, parsed.agentId)) return null;
+          const confirm = await lookupClaimForCwd(parsed.cwd, script, ctx.spawn);
+          return confirm && confirm.id === claim.id && claimAllowsAgent(confirm, parsed.agentId)
+            ? confirm.id : null;
+        })(),
         ctx.openBeforeDeadlineMs,
         `claim lookup timed out after ${ctx.openBeforeDeadlineMs}ms`,
       );
-      if (claim && claimAllowsAgent(claim, parsed.agentId)) {
-        claimId = claim.id;
-      }
       // Foreign/missing claim: still may prepend PATH; never export ADE_CLAIM_ID.
     } catch (err) {
       // No claim / unreadable registry / deadline: still may prepend PATH. Only a deadline is recorded.
@@ -592,7 +639,8 @@ export function registerAgentClaimOwnerHook(server, deps = {}) {
     }
     let claim;
     try {
-      claim = await lookupClaimForCwd(parsed.cwd, script, ctx.spawn, ctx.readRegistry);
+      // Mutating hook: always a fresh, uncached registry read (a coalesced result may predate a bind).
+      claim = await lookupClaimForCwd(parsed.cwd, script, ctx.spawn);
     } catch (err) {
       record(ctx, m, hook, null, ids, `claim lookup failed: ${errText(err)}`);
       return;

@@ -19,6 +19,7 @@ import {
   registerWorkspaceArchiveReleaseHook,
   registerWorktreeClaimHook,
   resolvePluginRoot,
+  spawnAsync,
 } from "./hook.mjs";
 import {
   CLAIM_MODE_FILE,
@@ -1002,11 +1003,12 @@ test("concurrent agent.open.before calls share ONE ade_claims.py list spawn; TTL
   let release;
   const gate = new Promise((r) => { release = r; });
   let failNext = false;
+  // The common path: no claim for this cwd, so the coalesced read decides and no confirming read runs.
   h.deps.spawn = async (cmd, args, opts) => {
     if (cmd === "python3" && args[1] === "list") {
       h.calls.push({ cmd, args });
       await gate;
-      return failNext ? { status: 1, stdout: "", stderr: "boom" } : { status: 0, stdout: JSON.stringify([{ id: "wt-test-1", path: h.cwd, shown_state: "active" }]), stderr: "" };
+      return failNext ? { status: 1, stdout: "", stderr: "boom" } : { status: 0, stdout: "[]", stderr: "" };
     }
     return base(cmd, args, opts);
   };
@@ -1016,7 +1018,7 @@ test("concurrent agent.open.before calls share ONE ade_claims.py list spawn; TTL
   await new Promise((r) => setTimeout(r, 20));
   release();
   const outs = await Promise.all(burst);
-  assert.ok(outs.every((o) => o.env.ADE_CLAIM_ID === "wt-test-1"));
+  assert.ok(outs.every((o) => o.env.ADE_CLAIM_ID === undefined && o.env.PATH.split(":")[0] === h.agentBin));
   assert.equal(listCalls(h).length, 1, "six concurrent opens, one registry read");
   t += 1500;
   await open();
@@ -1027,7 +1029,101 @@ test("concurrent agent.open.before calls share ONE ade_claims.py list spawn; TTL
   assert.equal(listCalls(h).length, 2, "after the TTL a fresh read runs");
   assert.equal(failed.env.ADE_CLAIM_ID, undefined, "failed read: no claim id, PATH still set");
   failNext = false;
-  const ok = await open();
+  await open();
   assert.equal(listCalls(h).length, 3, "the failure was not cached");
-  assert.equal(ok.env.ADE_CLAIM_ID, "wt-test-1");
+});
+
+test("agent.open.before confirms an exporting claim with its own fresh read (cached data never exports)", async () => {
+  const h = harness({ modeText: "enforce" });
+  registerAgentClaimEnvHook(h.server, h.deps);
+  const open = () => h.hooks.get("agent.open.before")(OPEN(h));
+  const out = await open();
+  assert.equal(out.env.ADE_CLAIM_ID, "wt-test-1");
+  assert.equal(listCalls(h).length, 2, "cached read + confirming read");
+  const out2 = await open(); // the first read is now cached (TTL); the confirm is still fresh
+  assert.equal(out2.env.ADE_CLAIM_ID, "wt-test-1");
+  assert.equal(listCalls(h).length, 3, "TTL hit for the first read, one more fresh confirm");
+});
+
+test("regression (adversary 9fa0ae2b): B opening within the TTL after A was bound does not get A's claim id", async () => {
+  let t = Date.parse("2026-11-13T00:00:00.000Z");
+  const h = harness({ modeText: "enforce" });
+  h.deps.now = () => new Date(t);
+  const base = h.deps.spawn;
+  let owner = {};
+  h.deps.spawn = async (cmd, args, opts) => {
+    if (cmd === "python3" && args[1] === "list") {
+      h.calls.push({ cmd, args });
+      return { status: 0, stdout: JSON.stringify([{ id: "wt-c-1", path: h.cwd, shown_state: "active", owner: { ...owner } }]), stderr: "" };
+    }
+    return base(cmd, args, opts);
+  };
+  registerAgentClaimEnvHook(h.server, h.deps);
+  const A = "aaaaaaaa-0000-4000-8000-000000000001";
+  const B = "bbbbbbbb-0000-4000-8000-000000000002";
+  const open = (id) => h.hooks.get("agent.open.before")({ request: { agentId: id, cwd: h.cwd, env: {} } });
+  const a = await open(A);
+  assert.equal(a.env.ADE_CLAIM_ID, "wt-c-1", "A opens while the claim is unowned");
+  owner = { agent: A, record: A }; // agent.create.after(A) bound A
+  t += 1000; // inside the 2 s TTL: the cached list still shows no owner
+  const b = await open(B);
+  assert.equal(b.env.ADE_CLAIM_ID, undefined, "B must not get A's claim id");
+  assert.equal(b.env.PATH.split(":")[0], h.agentBin, "PATH shim still prepended for B");
+});
+
+test("agent.open.before: the confirming read shares the deadline", async () => {
+  const h = harness({ modeText: "enforce" });
+  const base = h.deps.spawn;
+  let n = 0;
+  h.deps.spawn = (cmd, args, opts) => {
+    if (cmd === "python3" && args[1] === "list" && ++n === 2) { h.calls.push({ cmd, args }); return new Promise(() => {}); }
+    return base(cmd, args, opts);
+  };
+  h.deps.openBeforeDeadlineMs = 50;
+  registerAgentClaimEnvHook(h.server, h.deps);
+  const out = await h.hooks.get("agent.open.before")(OPEN(h));
+  assert.equal(out.env.ADE_CLAIM_ID, undefined, "unconfirmed claim is never exported");
+  assert.match(h.jsonl()[0].error, /claim lookup timed out after 50ms/);
+});
+
+test("mutating hooks read the registry fresh (a cached read cannot make them act on a stale claim)", async () => {
+  let t = Date.parse("2026-11-13T00:00:00.000Z");
+  const h = harness({ modeText: "enforce" });
+  h.deps.now = () => new Date(t);
+  registerAdeClaimHooks(h.server, h.deps);
+  await h.hooks.get("agent.open.before")(OPEN(h)); // primes the open.before reader
+  const before = listCalls(h).length;
+  await h.hooks.get("agent.create.after")({ agent: { id: "agent-1", cwd: h.cwd } });
+  await h.hooks.get("agent.create.after")({ agent: { id: "agent-1", cwd: h.cwd } });
+  await h.hooks.get("workspace.archive.after")({ workspace: { id: "ws-1", cwd: h.cwd } });
+  assert.equal(listCalls(h).length - before, 3, "each mutating hook call did its own read");
+});
+
+// ---- spawnAsync: process-group kill, output cap ----
+
+test("spawnAsync resolves near the timeout when a grandchild holds the pipes open", async () => {
+  const t0 = Date.now();
+  const r = await spawnAsync("sh", ["-c", "sleep 30 & wait"], { timeoutMs: 300 });
+  const dt = Date.now() - t0;
+  assert.equal(r.status, null);
+  assert.match(r.stderr, /^sh timed out after 300ms$/);
+  assert.ok(dt < 5000, `resolved in ${dt} ms, not after the 30 s grandchild`);
+});
+
+test("spawnAsync returns spawnSync-shaped results for exit codes and output", async () => {
+  const ok = await spawnAsync("sh", ["-c", "printf out; printf err >&2"], { timeoutMs: 5000 });
+  assert.deepEqual(ok, { status: 0, stdout: "out", stderr: "err" });
+  const bad = await spawnAsync("sh", ["-c", "echo no >&2; exit 7"], { timeoutMs: 5000 });
+  assert.equal(bad.status, 7);
+  assert.equal(bad.stderr, "no\n");
+  const missing = await spawnAsync("/nonexistent/ade-claim-test-binary", [], { timeoutMs: 5000 });
+  assert.equal(missing.status, null);
+  assert.match(missing.stderr, /ENOENT/);
+});
+
+test("spawnAsync kills the group past the output cap and says so (not 'timed out')", async () => {
+  const r = await spawnAsync("sh", ["-c", "yes | head -c 5000000; sleep 30 & wait"], { timeoutMs: 20000, maxBuffer: 1000 });
+  assert.equal(r.status, null);
+  assert.match(r.stderr, /output exceeded 1000 bytes/);
+  assert.doesNotMatch(r.stderr, /timed out/);
 });
