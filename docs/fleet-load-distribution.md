@@ -394,7 +394,7 @@ bgrun <CMD...>
 ## VII. How This Covers All Other Projects
 
 1. **Zero-touch adoption for all repos using ADE:**
-   - Every repo lead already calls `~/src/djbclark-ade/bin/route_agent.py plan` + `bin/ade-worker-run` (`skills/fan-out` §3) and `~/ops/site-private-djbclark/bin/bgrun` (`~/AGENTS.md` item 34).
+   - Every repo lead already calls `~/src/djbclark-ade/bin/route_agent.py plan` + `bin/ade-worker-run` (`skills/fan-out` §3) and `~/.local/bin/bgrun` (`~/AGENTS.md` item 34).
    - Once Phase 1 passes canary verification on `djbclark-ade` and flips `fleet.enabled = true`, **every project (`tendcf`, `plektra`, `cfengine-all`, `site-public-djbclark`, `paseo`, `techno-euphora`, `stayturgid`, etc.) automatically distributes workers and eligible local builds**.
 2. **Docs, skill, and lead heads-up (at Phase 1C cutover):**
    - Update `skills/fan-out/SKILL.md` (document `--host`, `--os`, `--local-only`, `.remote.json`, and cross-host `--lead-ack`).
