@@ -127,7 +127,8 @@ aliases = { claude-agent-teams = "claude", openclaude = "claude", opencode = "op
 # 2026-12-13 operator ruling: the claude reservation is lifted for now so
 # Mythos 5.2 frontier slices (the two upstream secretspec security reviews)
 # can route. Restore `keeper = ["claude"]` when the reviews' frontier slices
-# are done; the keeper keeps its floors via its own usage while this is out.
+# are done. While the reservation is out, nothing enforces the keeper floor, the
+# transient-worker headroom floor on this pool, or the keeper/thought-thread split.
 [routing.reserved_pools]
 # keeper = ["claude"]
 
