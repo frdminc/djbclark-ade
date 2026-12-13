@@ -51,6 +51,18 @@ Paseo's `agent.create.after` is a **notification** (does not wait, cannot change
 
 So W3 exports `ADE_CLAIM_ID` from `agent.open.before`, and uses `agent.create.after` only to stamp the claim's owner once the agent id exists. See [paseo.sh/docs/plugins/hooks](https://paseo.sh/docs/plugins/hooks).
 
+## Hook time budget (2026-12-13)
+
+Paseo 0.19 rejects a plugin hook RPC after 10 s (`REQUEST_TIMEOUT_MS`, `Plugin RPC timed out: ade-claim.hook`). A timed-out
+`agent.open.before` fails the agent open even in observe mode. One plugin process serves every hook, so the old
+`spawnSync` calls serialized a burst of opens (daemon restart, broadcast sweep, loaded host) past that limit. Now:
+
+- every subprocess is async (`spawnAsync`, killed after 4 s), so concurrent hooks overlap instead of queueing;
+- `agent.open.before` gives the claim lookup at most 5 s; past that it records `claim lookup timed out after 5000ms`
+  and goes on as "no claim" (enforce still prepends the agent-bin PATH);
+- concurrent `ade_claims.py list --json --state active` reads share one in-flight call, and the result is reused
+  for 2 s; failures are not cached.
+
 ## Hook payloads (Paseo ≥0.14)
 
 - **worktree.create.after**: `{ worktree: { path, branch, sourceCheckout } }`. No workspace or agent id yet; `base_sha` and `remote.origin.url` are read with `git -C <path>`. Claim ids append an 8-hex suffix per creation so a recreate/released claim cannot exit 3 and abort the worktree. Always passes `--ttl` (see Environment). After `new`, runs trusted `ade-git-guard install` (never throws on install failure). Observe mode skips both.

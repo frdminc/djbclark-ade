@@ -1,5 +1,5 @@
 import { bindSnapshot } from "./snapshot-binding.mjs";
-import { spawnSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { userInfo } from "node:os";
 import { dirname, join } from "node:path";
@@ -63,6 +63,75 @@ export function resolvePluginRoot({ metaUrl, home = userInfo().homedir } = {}) {
 
 // Legacy resolution is lazy; module evaluation never reads registration.
 
+/** Per-process cap for a plugin subprocess; Paseo rejects a hook RPC after 10 s (REQUEST_TIMEOUT_MS). */
+export const SPAWN_TIMEOUT_MS = 4000;
+/** agent.open.before spends at most this on the claim lookup, well under Paseo's 10 s hook budget. */
+export const OPEN_BEFORE_DEADLINE_MS = 5000;
+/** A registry read is reused for this long (and shared while in flight) by concurrent lookups. */
+export const REGISTRY_TTL_MS = 2000;
+
+/**
+ * Production spawner: non-blocking (a synchronous spawn would stall the one plugin process that serves
+ * every hook), with a per-process timeout. Resolves, never rejects, with the `{status, stdout, stderr}`
+ * shape of spawnSync; a timeout or spawn error gives status null and a message in stderr.
+ *
+ * @param {string} cmd
+ * @param {string[]} args
+ * @param {{ timeoutMs?: number }} [opts]
+ * @returns {Promise<{ status: number | null, stdout: string, stderr: string }>}
+ */
+export function spawnAsync(cmd, args, opts = {}) {
+  const timeoutMs = opts.timeoutMs ?? SPAWN_TIMEOUT_MS;
+  return new Promise((resolve) => {
+    try {
+      execFile(cmd, args, { encoding: "utf8", timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer: 16 * 1024 * 1024 },
+        (err, stdout, stderr) => {
+          if (!err) return resolve({ status: 0, stdout: String(stdout), stderr: String(stderr) });
+          const e = /** @type {NodeJS.ErrnoException & { killed?: boolean }} */ (err);
+          if (e.killed) {
+            return resolve({ status: null, stdout: String(stdout ?? ""),
+              stderr: `${cmd} timed out after ${timeoutMs}ms` });
+          }
+          resolve({ status: typeof e.code === "number" ? e.code : null, stdout: String(stdout ?? ""),
+            stderr: String(stderr || e.message || "") });
+        });
+    } catch (err) {
+      resolve({ status: null, stdout: "", stderr: errText(err) });
+    }
+  });
+}
+
+/**
+ * Coalesces `ade_claims.py list` reads: concurrent callers for one script share the in-flight promise and a
+ * success is reused for `ttlMs`. Failures are never cached.
+ *
+ * @param {() => Date} now
+ * @param {number} [ttlMs]
+ * @returns {(script: string, load: () => Promise<any>) => Promise<any>}
+ */
+export function createRegistryReader(now, ttlMs = REGISTRY_TTL_MS) {
+  /** @type {Map<string, { promise?: Promise<any>, value?: any, at?: number }>} */
+  const entries = new Map();
+  return (script, load) => {
+    const hit = entries.get(script);
+    if (hit?.promise) return hit.promise;
+    if (hit?.value && now().getTime() - /** @type {number} */ (hit.at) < ttlMs) return Promise.resolve(hit.value);
+    const entry = {};
+    entry.promise = Promise.resolve().then(load).then(
+      (value) => {
+        entries.set(script, { value, at: now().getTime() });
+        return value;
+      },
+      (err) => {
+        entries.delete(script);
+        throw err;
+      },
+    );
+    entries.set(script, entry);
+    return entry.promise;
+  };
+}
+
 /** Install soft-fail codes (do not abort worktree.create.after). */
 const INSTALL_SOFT_FAIL = new Set([73, 78]);
 
@@ -74,7 +143,8 @@ const INSTALL_SOFT_FAIL = new Set([73, 78]);
  *   managed?: boolean,
  *   env?: NodeJS.ProcessEnv | Record<string, string | undefined>,
  *   stateDir?: string,
- *   spawn?: typeof spawnSync,
+ *   spawn?: (cmd: string, args: string[], opts?: object) => any,
+ *   openBeforeDeadlineMs?: number,
  *   now?: () => Date,
  *   pluginRoot?: string,
  *   log?: (line: string) => void,
@@ -94,11 +164,14 @@ function hookContext(deps = {}) {
     env = { ...env, ADE_CLAIMS_PY: join(root, "bin/ade_claims.py"),
       ADE_GIT_GUARD: join(root, "bin/ade-git-guard"), ADE_AGENT_BIN: join(root, "libexec/agent-bin") };
   } else pluginRoot ??= resolvePluginRoot({ metaUrl: import.meta?.url }).root;
+  const now = deps.now ?? (() => new Date());
   return {
     env,
     stateDir: deps.stateDir,
-    spawn: deps.spawn ?? spawnSync,
-    now: deps.now ?? (() => new Date()),
+    spawn: deps.spawn ?? spawnAsync,
+    now,
+    readRegistry: createRegistryReader(now),
+    openBeforeDeadlineMs: deps.openBeforeDeadlineMs ?? OPEN_BEFORE_DEADLINE_MS,
     pluginRoot,
     log: deps.log ?? ((line) => console.error(line)),
   };
@@ -119,11 +192,22 @@ function record(ctx, m, hook, planned, ids, error) {
   appendObserveLog(entry, { stateDir: ctx.stateDir });
 }
 
+class DeadlineError extends Error {}
+
+/** Race `promise` against a timer; the loser's later rejection is swallowed by the race. */
+function withDeadline(promise, ms, message) {
+  let timer;
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new DeadlineError(message)), ms);
+  });
+  return Promise.race([promise, deadline]).finally(() => clearTimeout(timer));
+}
+
 const errText = (err) => String(err instanceof Error ? err.message : err);
 
 /** @param {string} cwd */
-export function gitRevParseHead(cwd, spawn = spawnSync) {
-  const r = spawn("git", ["-C", cwd, "rev-parse", "HEAD"], { encoding: "utf8" });
+export async function gitRevParseHead(cwd, spawn = spawnAsync) {
+  const r = await spawn("git", ["-C", cwd, "rev-parse", "HEAD"], { encoding: "utf8" });
   if (r.status !== 0 || !r.stdout?.trim()) {
     throw new Error(`git rev-parse HEAD failed in ${cwd}: ${r.stderr?.trim() || r.status}`);
   }
@@ -131,8 +215,8 @@ export function gitRevParseHead(cwd, spawn = spawnSync) {
 }
 
 /** @param {string} cwd */
-export function gitRemoteOriginUrl(cwd, spawn = spawnSync) {
-  const r = spawn(
+export async function gitRemoteOriginUrl(cwd, spawn = spawnAsync) {
+  const r = await spawn(
     "git",
     ["-C", cwd, "config", "--get", "remote.origin.url"],
     { encoding: "utf8" },
@@ -142,8 +226,8 @@ export function gitRemoteOriginUrl(cwd, spawn = spawnSync) {
 }
 
 /** @param {string} cwd */
-export function gitRevParseGitDir(cwd, spawn = spawnSync) {
-  const r = spawn("git", ["-C", cwd, "rev-parse", "--git-dir"], { encoding: "utf8" });
+export async function gitRevParseGitDir(cwd, spawn = spawnAsync) {
+  const r = await spawn("git", ["-C", cwd, "rev-parse", "--git-dir"], { encoding: "utf8" });
   if (r.status !== 0 || !r.stdout?.trim()) {
     throw new Error(`git rev-parse --git-dir failed in ${cwd}: ${r.stderr?.trim() || r.status}`);
   }
@@ -158,30 +242,30 @@ export function gitRevParseGitDir(cwd, spawn = spawnSync) {
  *
  * @param {string} cwd
  * @param {string} script
- * @param {typeof spawnSync} [spawn]
- * @returns {{ id: string, path: string, owner?: Record<string, unknown> } | null}
+ * @param {Function} [spawn]
+ * @param {ReturnType<typeof createRegistryReader>} [readRegistry] coalescing reader (default: uncached)
+ * @returns {Promise<{ id: string, path: string, owner?: Record<string, unknown> } | null>}
  */
-export function lookupClaimForCwd(cwd, script, spawn = spawnSync) {
+export async function lookupClaimForCwd(cwd, script, spawn = spawnAsync, readRegistry = (_s, load) => load()) {
   let pointer = null;
   try {
-    const gitDir = gitRevParseGitDir(cwd, spawn);
+    const gitDir = await gitRevParseGitDir(cwd, spawn);
     pointer = parseClaimPointer(readFileSync(join(gitDir, "ade-claim"), "utf8"));
   } catch {
     // Missing git dir / pointer / unreadable: registry-only.
   }
-  const run = spawn("python3", [script, "list", "--json", "--state", "active"], {
-    encoding: "utf8",
+  const claims = await readRegistry(script, async () => {
+    const run = await spawn("python3", [script, "list", "--json", "--state", "active"], { encoding: "utf8" });
+    if (run.status !== 0) {
+      const detail = (run.stderr || run.stdout || "").trim();
+      throw new Error(`ade_claims.py list failed (exit ${run.status})${detail ? `: ${detail}` : ""}`);
+    }
+    try {
+      return JSON.parse(run.stdout || "[]");
+    } catch (err) {
+      throw new Error(`ade_claims.py list --json was not JSON: ${err}`);
+    }
   });
-  if (run.status !== 0) {
-    const detail = (run.stderr || run.stdout || "").trim();
-    throw new Error(`ade_claims.py list failed (exit ${run.status})${detail ? `: ${detail}` : ""}`);
-  }
-  let claims;
-  try {
-    claims = JSON.parse(run.stdout || "[]");
-  } catch (err) {
-    throw new Error(`ade_claims.py list --json was not JSON: ${err}`);
-  }
   return resolveClaimForCwd(claims, cwd, pointer);
 }
 
@@ -191,9 +275,9 @@ export function lookupClaimForCwd(cwd, script, spawn = spawnSync) {
  *
  * @param {string} worktreePath
  * @param {HookDeps} [deps]
- * @returns {string} outcome for the log: "ok" | "skipped: …" | "failed (exit N)"
+ * @returns {Promise<string>} outcome for the log: "ok" | "skipped: …" | "failed (exit N)"
  */
-export function runTrustedAdeGitGuardInstall(worktreePath, deps = {}) {
+export async function runTrustedAdeGitGuardInstall(worktreePath, deps = {}) {
   const ctx = hookContext(deps);
   let guard;
   try {
@@ -203,7 +287,7 @@ export function runTrustedAdeGitGuardInstall(worktreePath, deps = {}) {
     return "skipped: no trusted ade-git-guard";
   }
   const { argv } = buildAdeGitGuardInstallArgv({ adeGitGuard: guard, worktreePath });
-  const run = ctx.spawn(guard, argv, { encoding: "utf8" });
+  const run = await ctx.spawn(guard, argv, { encoding: "utf8" });
   if (run.status === 0) return "ok";
   const detail = (run.stderr || run.stdout || "").trim();
   const soft = INSTALL_SOFT_FAIL.has(run.status ?? -1);
@@ -232,8 +316,8 @@ export function registerWorktreeClaimHook(server, deps = {}) {
       const wt = parseWorktreePayload(worktree);
       ids = { worktree: wt.path, branch: wt.branch };
       const script = resolveAdeClaimsScript(wt, ctx.env, { pluginRoot: ctx.pluginRoot });
-      const baseSha = gitRevParseHead(wt.path, ctx.spawn);
-      const repoOrigin = gitRemoteOriginUrl(wt.path, ctx.spawn);
+      const baseSha = await gitRevParseHead(wt.path, ctx.spawn);
+      const repoOrigin = await gitRemoteOriginUrl(wt.path, ctx.spawn);
       const plan = planWorktreeClaimCreate(wt, {
         adeClaimsScript: script,
         baseSha,
@@ -254,12 +338,12 @@ export function registerWorktreeClaimHook(server, deps = {}) {
         record(ctx, m, "worktree.create.after", planned, ids);
         return;
       }
-      const run = ctx.spawn(plan.python, [script, ...plan.argv], { encoding: "utf8" });
+      const run = await ctx.spawn(plan.python, [script, ...plan.argv], { encoding: "utf8" });
       if (run.status !== 0) {
         const detail = (run.stderr || run.stdout || "").trim();
         throw new Error(`ade_claims.py new failed (exit ${run.status})${detail ? `: ${detail}` : ""}`);
       }
-      const install = runTrustedAdeGitGuardInstall(wt.path, deps);
+      const install = await runTrustedAdeGitGuardInstall(wt.path, deps);
       record(ctx, m, "worktree.create.after", { ...planned, install }, ids);
     } catch (err) {
       record(ctx, m, "worktree.create.after", null, ids, errText(err));
@@ -300,7 +384,7 @@ export function registerWorkspaceArchiveReleaseHook(server, deps = {}) {
     }
     let claim;
     try {
-      claim = lookupClaimForCwd(parsed.cwd, script, ctx.spawn);
+      claim = await lookupClaimForCwd(parsed.cwd, script, ctx.spawn, ctx.readRegistry);
     } catch (err) {
       record(ctx, m, hook, null, ids, `claim lookup failed: ${errText(err)}`);
       return;
@@ -316,7 +400,7 @@ export function registerWorkspaceArchiveReleaseHook(server, deps = {}) {
       record(ctx, m, hook, planned, ids);
       return;
     }
-    const run = ctx.spawn(python, [script, ...argv], { encoding: "utf8" });
+    const run = await ctx.spawn(python, [script, ...argv], { encoding: "utf8" });
     if (run.status !== 0) {
       const detail = (run.stderr || run.stdout || "").trim();
       record(ctx, m, hook, planned, ids,
@@ -362,15 +446,21 @@ export function registerAgentClaimEnvHook(server, deps = {}) {
       // PATH shim optional when ADE_AGENT_BIN unset and plugin is not beside a checkout.
     }
     let claimId = null;
+    let lookupError;
     try {
       const script = resolveTrustedAdeClaimsScript(ctx.env, { pluginRoot: ctx.pluginRoot });
-      const claim = lookupClaimForCwd(parsed.cwd, script, ctx.spawn);
+      const claim = await withDeadline(
+        lookupClaimForCwd(parsed.cwd, script, ctx.spawn, ctx.readRegistry),
+        ctx.openBeforeDeadlineMs,
+        `claim lookup timed out after ${ctx.openBeforeDeadlineMs}ms`,
+      );
       if (claim && claimAllowsAgent(claim, parsed.agentId)) {
         claimId = claim.id;
       }
       // Foreign/missing claim: still may prepend PATH; never export ADE_CLAIM_ID.
-    } catch {
-      // No claim / unreadable registry: still may prepend PATH.
+    } catch (err) {
+      // No claim / unreadable registry / deadline: still may prepend PATH. Only a deadline is recorded.
+      if (err instanceof DeadlineError) lookupError = errText(err);
     }
     const env = mergeOpenBeforeEnv(parsed.env, {
       claimId,
@@ -384,7 +474,7 @@ export function registerAgentClaimEnvHook(server, deps = {}) {
         : (Object.prototype.hasOwnProperty.call(parsed.env, "ADE_CLAIM_ID") ? "clear" : "unchanged"),
       PATH: agentBinDir ? { prepend: agentBinDir } : "unchanged",
     };
-    record(ctx, m, hook, planned, claimId ? { ...ids, claim: claimId } : ids);
+    record(ctx, m, hook, planned, claimId ? { ...ids, claim: claimId } : ids, lookupError);
     if (observing || !env) return undefined;
     return { ...request, env };
   });
@@ -461,7 +551,7 @@ async function rebindArchivedOwner(ctx, m, hook, context, { claim, parsed, scrip
     record(ctx, m, hook, planned, idsRebind);
     return;
   }
-  const run = ctx.spawn(built.python, [built.script, ...built.argv], { encoding: "utf8" });
+  const run = await ctx.spawn(built.python, [built.script, ...built.argv], { encoding: "utf8" });
   if (run.status !== 0) {
     const detail = (run.stderr || run.stdout || "").trim();
     record(ctx, m, hook, planned, idsRebind, `rebind-owner failed (exit ${run.status})${detail ? `: ${detail}` : ""}`);
@@ -502,7 +592,7 @@ export function registerAgentClaimOwnerHook(server, deps = {}) {
     }
     let claim;
     try {
-      claim = lookupClaimForCwd(parsed.cwd, script, ctx.spawn);
+      claim = await lookupClaimForCwd(parsed.cwd, script, ctx.spawn, ctx.readRegistry);
     } catch (err) {
       record(ctx, m, hook, null, ids, `claim lookup failed: ${errText(err)}`);
       return;
@@ -528,7 +618,7 @@ export function registerAgentClaimOwnerHook(server, deps = {}) {
       record(ctx, m, hook, planned, ids);
       return;
     }
-    const run = ctx.spawn(python, [script, ...argv], { encoding: "utf8" });
+    const run = await ctx.spawn(python, [script, ...argv], { encoding: "utf8" });
     if (run.status !== 0) {
       const detail = (run.stderr || run.stdout || "").trim();
       // Notification hook: log only so a bind miss never aborts creation (already finished).

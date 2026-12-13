@@ -1,0 +1,2 @@
+### Fixed
+- `plugins/ade-claim`: agent opens no longer fail with `plugin ade-claim agent.open.before failed: plugin rpc timed out: ade-claim.hook`. The hooks used `spawnSync`, so one plugin process ran a burst of opens one after another and went past Paseo's 10 s hook limit, even in observe mode. Subprocesses are now async with a 4 s kill, `agent.open.before` gives the claim lookup a 5 s deadline and then goes on as "no claim", and concurrent `ade_claims.py list` reads share one call (2 s reuse, failures not cached). Plugin 0.4.1.

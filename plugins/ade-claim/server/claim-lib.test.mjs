@@ -954,3 +954,80 @@ test("classifyOwnerAgent and buildAdeClaimsRebindOwnerArgv", () => {
   assert.throws(() => buildAdeClaimsRebindOwnerArgv({ adeClaimsScript: "/x", claimId: "bad id", fromAgent: "a", ownerAgent: "b", ownerState: "gone" }));
   assert.throws(() => buildAdeClaimsRebindOwnerArgv({ adeClaimsScript: "/x", claimId: "wt-1", fromAgent: "a", ownerAgent: "b" }));
 });
+
+// ---- 0.4.1: async spawns, agent.open.before deadline, registry coalescing (Paseo's hook RPC budget is 10 s) ----
+
+const listCalls = (h) => h.calls.filter((c) => c.cmd === "python3" && c.args[1] === "list");
+
+for (const mode of ["observe", "enforce"]) {
+  test(`agent.open.before [${mode}] resolves within its deadline when the registry read hangs`, async () => {
+    const h = harness({ modeText: mode, env: { PATH: "/usr/bin" } });
+    const base = h.deps.spawn;
+    h.deps.spawn = (cmd, args, opts) => (cmd === "python3" && args[1] === "list"
+      ? (h.calls.push({ cmd, args }), new Promise(() => {}))
+      : base(cmd, args, opts));
+    h.deps.openBeforeDeadlineMs = 50;
+    registerAgentClaimEnvHook(h.server, h.deps);
+    const t0 = Date.now();
+    const out = await h.hooks.get("agent.open.before")(OPEN(h));
+    assert.ok(Date.now() - t0 < 2000, "returned near the deadline, not after the hang");
+    const rec = h.jsonl();
+    assert.equal(rec.length, 1);
+    assert.match(rec[0].error, /claim lookup timed out after 50ms/);
+    assert.equal(rec[0].planned.ADE_CLAIM_ID, "unchanged");
+    if (mode === "observe") assert.equal(out, undefined);
+    else {
+      assert.equal(out.env.ADE_CLAIM_ID, undefined, "no claim id after a deadline");
+      assert.equal(out.env.PATH.split(":")[0], h.agentBin, "PATH shim still prepended");
+      assert.equal(out.env.KEEP, "1");
+    }
+  });
+}
+
+test("a slow async spawn is awaited by the other hooks too (async spawner contract)", async () => {
+  const h = harness({ modeText: "enforce" });
+  const base = h.deps.spawn;
+  h.deps.spawn = async (cmd, args, opts) => { await new Promise((r) => setTimeout(r, 5)); return base(cmd, args, opts); };
+  registerAdeClaimHooks(h.server, h.deps);
+  await h.hooks.get("worktree.create.after")(WT(h));
+  await h.hooks.get("agent.create.after")({ agent: { id: "agent-1", cwd: h.cwd } });
+  assert.equal(h.mutating().length, 3, "new + guard install + bind-owner");
+});
+
+test("concurrent agent.open.before calls share ONE ade_claims.py list spawn; TTL reuse; failures not cached", async () => {
+  let t = Date.parse("2026-11-13T00:00:00.000Z");
+  const h = harness({ modeText: "enforce" });
+  h.deps.now = () => new Date(t);
+  const base = h.deps.spawn;
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  let failNext = false;
+  h.deps.spawn = async (cmd, args, opts) => {
+    if (cmd === "python3" && args[1] === "list") {
+      h.calls.push({ cmd, args });
+      await gate;
+      return failNext ? { status: 1, stdout: "", stderr: "boom" } : { status: 0, stdout: JSON.stringify([{ id: "wt-test-1", path: h.cwd, shown_state: "active" }]), stderr: "" };
+    }
+    return base(cmd, args, opts);
+  };
+  registerAgentClaimEnvHook(h.server, h.deps);
+  const open = () => h.hooks.get("agent.open.before")(OPEN(h));
+  const burst = Array.from({ length: 6 }, open);
+  await new Promise((r) => setTimeout(r, 20));
+  release();
+  const outs = await Promise.all(burst);
+  assert.ok(outs.every((o) => o.env.ADE_CLAIM_ID === "wt-test-1"));
+  assert.equal(listCalls(h).length, 1, "six concurrent opens, one registry read");
+  t += 1500;
+  await open();
+  assert.equal(listCalls(h).length, 1, "within the TTL the result is reused");
+  t += 1000; // 2.5 s after the read: expired
+  failNext = true;
+  const failed = await open();
+  assert.equal(listCalls(h).length, 2, "after the TTL a fresh read runs");
+  assert.equal(failed.env.ADE_CLAIM_ID, undefined, "failed read: no claim id, PATH still set");
+  failNext = false;
+  const ok = await open();
+  assert.equal(listCalls(h).length, 3, "the failure was not cached");
+  assert.equal(ok.env.ADE_CLAIM_ID, "wt-test-1");
+});
