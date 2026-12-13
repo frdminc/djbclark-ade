@@ -71,13 +71,8 @@ def test_quality_and_judgment_gates_are_not_bypassed_for_pi():
     quota = {"cursor": reading(100), "zai": reading(100), "claude": reading(100)}
     assert defaults.choose("judgment", MODELS, quota=quota)["service"] is None
     assert router.route("judgment", quota=quota, role="keeper").service.name == "claude"
-    # Non-keeper judgment stays blocked from bidding Opus on the keeper-reserved Claude pool (#1209),
-    # unless the production policy has lifted that reservation (2026-12-13 operator ruling, temporary).
-    if router.KEEPER_RESERVE is not None:
-        assert router.route("judgment", quota=quota) is None
-    else:
-        lifted = router.route("judgment", quota=quota)
-        assert lifted is not None and lifted.service.name == "claude"
+    # Non-keeper judgment stays blocked from bidding Opus on the keeper-reserved Claude pool (#1209).
+    assert router.route("judgment", quota=quota) is None
     # clinepass is a Pi routing service for manual use; the retired transports are not.
     assert all(s.name not in {"omp", "opencode-go", "opencode-zen-free"}
                for s in router.SERVICES if s.acp_agent == "pi")
