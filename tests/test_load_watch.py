@@ -1925,3 +1925,12 @@ def test_single_instance_watcher_lifecycle_and_dann_boundary_codified():
     agents = (root / "AGENTS.md").read_text(encoding="utf-8")
     assert "Single-instance & retirement lifecycle (2026-11-30" in agents
     assert "Dann (`techno-euphora`) self-sufficiency boundary" in agents
+
+
+def test_resolve_bgrun_bin_falls_back_to_stable_local_bin_entry_point(tmp_path, monkeypatch):
+    """With no bgrun installed anywhere, the fallback is ~/.local/bin/bgrun, not a legacy site-private path."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    lw = load_module()
+    acct = tmp_path / "acct"
+    acct.mkdir()
+    assert lw.resolve_bgrun_bin(acct) == acct / ".local" / "bin" / "bgrun"

@@ -197,7 +197,7 @@ The repository provides **nothing**: no script path and no fixed command line. T
 of `head_sha`:
 
 ```bash
-BG_CI_PLATFORM=macos BG_CI_JOB=<fallback_job> ~/ops/site-private-djbclark/bin/bgrun <the repo's own local test command>
+BG_CI_PLATFORM=macos BG_CI_JOB=<fallback_job> ~/.local/bin/bgrun <the repo's own local test command>
 ```
 
 **Trust, isolation, and branch boundary (fail closed):**

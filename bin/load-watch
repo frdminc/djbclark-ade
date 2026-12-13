@@ -257,7 +257,7 @@ def resolve_bgrun_bin(home=None):
     found = _ops_paths.find_trusted_bgrun(home=h)
     if found is not None:
         return found
-    return h / "ops/site-private-djbclark/bin/bgrun"
+    return h / ".local/bin/bgrun"
 
 
 BGRUN_BIN = resolve_bgrun_bin()  # `bgrun approve-local check DIR`: is a live any-command Touch-ID ticket covering DIR
@@ -1109,7 +1109,7 @@ Written {stamp()} by `~/src/djbclark-ade/bin/load-watch` (no model). Load was {l
    wrapper that pushes `ci/run/<slug>` to free GitHub runners; Forgejo/Hyades only for MIT/SIPB work).
 3. Pushing branches to a repo djbclark does not own, or creating a Forgejo repo, is outward-facing: ask
    djbclark first (one AskUserQuestion, or hermes-ping if no one is watching your session). Light work that
-   cannot move (a single small test file) goes through `~/ops/site-private/bin/bgrun` instead.
+   cannot move (a single small test file) goes through `~/.local/bin/bgrun` instead.
 {step4}
 5. If you are a fresh agent dispatched on this brief, the session that ran the work is gone: djbclark
    dispatched you after agreeing to a CI copy, so steps 2-4 are yours.
