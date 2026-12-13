@@ -402,11 +402,11 @@ export function buildSections(roster, ui = {}) {
  * First observation baselines every agent as seen, so nothing floods unread on first load; after that a
  * changed deliverable fingerprint, or a new agent that already has one, is unread until `markSeen`.
  */
-export function createSeenStore(storage = null, key = "ade-fleet-roster.seen.v1") {
+export function createSeenStore(storage = null, storageKey = "ade-fleet-roster.seen.v1") {
   let seen = new Map();
   let baselined = false;
   try {
-    const stored = storage?.getItem?.(key);
+    const stored = storage?.getItem?.(storageKey);
     if (typeof stored === "string") {
       const parsed = JSON.parse(stored);
       if (parsed && parsed.v === 1 && parsed.seen && typeof parsed.seen === "object") {
@@ -423,7 +423,7 @@ export function createSeenStore(storage = null, key = "ade-fleet-roster.seen.v1"
 
   function persist() {
     try {
-      storage?.setItem?.(key, JSON.stringify({ v: 1, seen: Object.fromEntries(seen) }));
+      storage?.setItem?.(storageKey, JSON.stringify({ v: 1, seen: Object.fromEntries(seen) }));
     } catch {
       // Storage full or unavailable: unread state stays in memory for this session.
     }
