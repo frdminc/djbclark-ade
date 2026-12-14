@@ -84,13 +84,22 @@ bin/ade-sched install config/launchd/com.djbclark.ade-tool-updates.plist \
 
 ## Local Paseo directory plugins
 
-`bin/ade-update --check --json` includes `plugin_schema: 1`, a `plugins` array
-and `plugin_observation_error` for the local default Paseo profile. Read each
-row’s configured source, enabled state, runtime status, checkout revision,
-checkout fingerprint, loaded digest and last verified reload independently.
-A JSON null loaded digest means unknown. Check only reads daemon status and
-the plugin list. Plugin findings leave the checkout and link exit codes
-unchanged.
+`bin/ade-update --check --json` reports local directory plugins from the
+default Paseo profile. It adds these fields to the checkout report.
+
+- `plugin_schema` is the JSON schema version, currently 1.
+- `plugin_fingerprint_scheme` identifies the checkout fingerprint algorithm.
+- `plugin_daemon_epoch` identifies the server, profile, supervisor start and
+  PID, and worker PID when both status queries around the listing agree.
+  An unavailable or changed daemon epoch is JSON null.
+- `plugins` lists configured source, enablement, runtime status, checkout
+  revision and fingerprint, and `loaded_digest`. Loaded digests are JSON null
+  until Paseo can attest to the inputs it loaded.
+- `plugin_observation_error` reports unavailable or malformed observations.
+  A row’s `fingerprint_issue` describes an unavailable checkout fingerprint.
+
+Plugin observation reads daemon status and the plugin list. Checkout and link
+results continue to determine the command's exit code.
 
 The versioned `ade-plugin-deploy-v1` SHA-256 fingerprint covers relative paths,
 Git executable modes and file content in each ADE plugin’s deploy scopes.
@@ -103,36 +112,3 @@ configured managed release’s installer receipt, is exposed separately as
 `dependency_artifact`. This includes the installer's `current` pointer when
 it consistently names a managed release. The field describes the configured
 archive on disk.
-
-`bin/ade-update --reload-plugin ade-window-name --json` is a separate local
-action for an approved, supervised maintenance window. It requires the
-default profile, the canonical primary checkout at cached `origin/master`,
-an enabled and running plugin at the canonical path, and a proven loaded
-fingerprint. Equal fingerprints exit 0 without a reload. A refusal exits 4.
-Ordinary checkout updates and the scheduled updater skip reloads.
-`ade-window-name` is the sole allowlisted plugin.
-
-The currently verified Paseo protocol exposes status and source but lacks
-the activation evidence required by this action. Such daemons remain in
-observation mode. The checked-reload boundary exercised by fixtures requires
-an authoritative `activation` record in each supported plugin row with
-`scheme`, `epoch` (server ID, profile, supervisor start and PID, worker PID),
-`source`, `generation` and `fingerprint`. The daemon must bind the digest to
-the inputs it actually compiled or staged. An advertised `conditionalReload: 1`
-must support a versioned `--expect-activation` JSON intent on the reload call.
-The daemon must compare source, epoch, prior generation and digest in its
-lifecycle queue, validate the candidate before stopping the existing plugin,
-and fence launches while the WATCH launch guard is offline. A successful
-reply and independent readback must agree on the operation ID, the next
-generation, the expected hooks and the functional window-naming probe.
-Integration of this boundary with Paseo and a disposable-profile canary
-are required before live use.
-
-The updater journals an intent in `~/.local/state/ade/applied.plugins.json`
-before the reload request. After timeout or partial activation, it reads
-back the daemon and retains the pending intent and failed phase for incident
-review. A subsequent apply reports the outstanding intent and leaves it in
-place. Resolve the incident under maintenance using independent daemon
-evidence before retiring the pending record. A previous verified receipt is
-historical evidence. A newer generation or changed daemon/profile requires
-fresh runtime evidence.

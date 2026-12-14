@@ -1532,23 +1532,16 @@ def update(rep, args, repo):
     return EXIT_BEHIND if problems else EXIT_OK
 
 
-def plugin_report(rep, repo, state_path, here, *, apply=False):
+def plugin_report(rep, repo, here):
     # Read-only runs must leave no import cache beside the installed script.
     module = here / "bin" / "ade_local_plugins.py"
     try:
         observe = runpy.run_path(str(module))["run_local_plugins"]
     except OSError:
-        rep.d.update(plugin_schema=1, plugins=[], plugin_observation_error="plugin observer unavailable")
-        if apply:
-            rep.d["plugin_reload"] = "refused"
+        rep.d.update(plugin_schema=1, plugin_fingerprint_scheme=None, plugin_daemon_epoch=None,
+                     plugins=[], plugin_observation_error="plugin observer unavailable")
     else:
-        observe(rep.d, repo, state_path, apply=apply, canonical=canonical_repo(),
-                invoked_from=here, git_env=git_env())
-    if apply:
-        detail = rep.d["plugin_observation_error"]
-        rep.say(f"plugin reload: {rep.d['plugin_reload']}" + (f" ({detail})" if detail else ""))
-        return EXIT_ERROR if detail else EXIT_OK
-    return EXIT_OK
+        observe(rep.d, repo, git_env=git_env())
 
 
 def main(argv=None):
@@ -1573,16 +1566,12 @@ def main(argv=None):
                          "mid-turn skip with durable deferral (exit 6), checkout fast-forward + "
                          "dependency update_argv with evidence and one doctor retry, hermes-ping "
                          "on failure; installs no job")
-    ap.add_argument("--reload-plugin", choices=("ade-window-name",),
-                    help="during a supervised maintenance window, reconcile this one local plugin only")
     ap.add_argument("--json", action="store_true", help="print the report as JSON")
     ap.add_argument("--state", default=None, help=f"applied-revision record (default {DEFAULT_STATE}; a non-canonical "
                     "--repo defaults to its own record beside it)")
     args = ap.parse_args(argv)
     if args.fix_links and (args.check or args.auto or args.apply or args.apply_checkout):
         ap.error("--fix-links cannot be combined with --check, --auto, --apply or --apply-checkout")
-    if args.reload_plugin and (args.check or args.auto or args.apply or args.apply_checkout or args.fix_links or args.state):
-        ap.error("--reload-plugin is a standalone action and always uses the canonical reload journal")
     if args.auto and args.check:
         print("ade-update: --auto and --check are mutually exclusive", file=sys.stderr)
         return 2
@@ -1610,25 +1599,18 @@ def main(argv=None):
     if not args.fix_links and here != canonical_repo():  # R5-3: trust root for the sibling skill-everywhere
         print(f"ade-update: warning: ade-update runs from {here}, not the canonical checkout {canonical_repo()}; "
               "its sibling skill-everywhere is the one that runs", file=sys.stderr)
-    state_path = os.path.expanduser(args.state)
-    rep = Report(repo, state_path, args.check)
+    rep = Report(repo, os.path.expanduser(args.state), args.check)
     if args.fix_links:
         rep.d["mode"] = "fix-links"
         del rep.d["state_file"]
     try:
-        if args.reload_plugin:
-            rep.d["mode"] = "plugin-reload"
-            code = plugin_report(rep, repo, state_path, here, apply=True)
-        elif args.fix_links:
-            code = fix_claude_links(rep, repo)
-        else:
-            code = update(rep, args, repo)
+        code = fix_claude_links(rep, repo) if args.fix_links else update(rep, args, repo)
     except Stop as s:
         code = s.code
         rep.d["error"] = s.message
         rep.say(f"ade-update: {s.message}")
     if args.check and args.json:
-        plugin_report(rep, repo, state_path, here)
+        plugin_report(rep, repo, here)
     rep.d["exit"] = code
     rep.emit(args.json)
     return code

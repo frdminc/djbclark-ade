@@ -1,29 +1,28 @@
-"""Fixture-only proof for local directory plugin reconciliation."""
+"""Fixture-only proof for observing local directory plugins."""
 
 import copy
 import json
 import os
 import runpy
+import subprocess
 from pathlib import Path
 
 import pytest
 
-from test_ade_update import env, load_module, sh  # noqa: F401
+from test_ade_update import env, sh  # noqa: F401
 
 MODULE = Path(__file__).resolve().parents[1] / "bin/ade_local_plugins.py"
 LOCAL = runpy.run_path(str(MODULE))
-CANARY = LOCAL["CANARY"]
+WINDOW_NAME = "ade-window-name"
 SCHEME = LOCAL["SCHEME"]
-PLUGIN = Path("plugins") / CANARY
+PLUGIN = Path("plugins") / WINDOW_NAME
 HELPER = Path("bin/ade_ws_names.py")
-OLD = "a" * 64
 
 
 def commit(repo):
     sh("git", "add", "-A", cwd=repo)
     sh("git", "-c", "user.name=test", "-c", "user.email=test@example.invalid",
        "commit", "-qm", "deploy inputs", cwd=repo)
-    sh("git", "update-ref", "refs/remotes/origin/master", "HEAD", cwd=repo)
 
 
 class Harness:
@@ -31,14 +30,9 @@ class Harness:
         self.repo = tmp_path / "canonical"
         self.home = tmp_path / "home"
         self.profile = self.home / ".paseo"
-        self.state = self.home / "state" / "applied"
-        self.journal = self.state.with_name("applied.plugins.json")
         self.repo.mkdir()
         self.home.mkdir()
         sh("git", "init", "-qb", "master", cwd=self.repo)
-        sh("git", "remote", "add", "origin", "https://github.com/frdminc/djbclark-ade.git", cwd=self.repo)
-        sh("git", "config", "branch.master.remote", "origin", cwd=self.repo)
-        sh("git", "config", "branch.master.merge", "refs/heads/master", cwd=self.repo)
         self.write(PLUGIN / "paseo-plugin.json", '{"id":"ade-window-name","server":"index.server.ts"}')
         self.write(PLUGIN / "index.server.ts", 'export { boot } from "./server/impl.mjs";\n')
         self.write(PLUGIN / "server/impl.mjs", "export const boot = () => 1;\n")
@@ -51,13 +45,10 @@ class Harness:
         self.status = {"serverId": "srv_fixture", "startedAt": 123456, "pid": 200,
                        "workerPid": 201, "localDaemon": "running", "connectedDaemon": "reachable",
                        "home": str(self.profile)}
-        self.row = self.directory(CANARY, self.source)
-        self.row["activation"] = {"epoch": self.epoch, "source": self.source, "scheme": SCHEME,
-                                  "generation": 4, "fingerprint": OLD, "conditionalReload": 1}
+        self.row = self.directory(WINDOW_NAME, self.source)
         self.other_rows = []
         self.calls = []
-        self.on_reload = lambda: None
-        self.response = "success"
+        self.status_readings = []
 
     @property
     def epoch(self):
@@ -74,41 +65,21 @@ class Harness:
         path.write_text(data)
         return path
 
-    def digest(self):
-        return LOCAL["fingerprint"](self.repo, os.environ, CANARY, "HEAD")
+    def digest(self, plugin=WINDOW_NAME):
+        return LOCAL["fingerprint"](self.repo, os.environ, plugin, "HEAD")
 
-    def call(self, profile, *argv, timeout=8):
+    def call(self, profile, *argv):
         assert profile == self.profile
         self.calls.append(argv[:2])
         if argv == ("daemon", "status"):
-            return copy.deepcopy(self.status)
+            return self.status_readings.pop(0) if self.status_readings else copy.deepcopy(self.status)
         if argv == ("plugin", "ls"):
             return copy.deepcopy([self.row, *self.other_rows])
-        assert argv[:4] == ("plugin", "reload", CANARY, "--expect-activation")
-        assert timeout == 45
-        intent = json.loads(argv[4])
-        pending = json.loads(self.journal.read_text())["pending"]
-        assert all(pending[key] == value for key, value in intent.items())
-        assert intent["epoch"] == self.epoch
-        assert intent["source"] == self.source
-        assert intent["candidate"] == self.digest()
-        assert intent["loaded"] != intent["candidate"]
-        self.row["activation"].update(fingerprint=intent["candidate"], generation=intent["generation"] + 1,
-                                      operationId=intent["operation_id"], windowNamingProbe="passed",
-                                      hooks=sorted(LOCAL["REQUIRED_HOOKS"]))
-        reply = copy.deepcopy(self.row)
-        self.on_reload()
-        if self.response == "timeout":
-            raise LOCAL["Unverified"]("Paseo request timed out")
-        if self.response == "partial":
-            reply["status"] = "failed"
-        return reply
+        pytest.fail(f"unexpected observer command: {argv}")
 
-    def run(self, *, apply=False, repo=None, invoked_from=None):
+    def run(self, call=None):
         report = {}
-        ok = LOCAL["run_local_plugins"](report, repo or self.repo, str(self.state), apply=apply,
-                                        canonical=self.repo, invoked_from=invoked_from or self.repo,
-                                        git_env=os.environ, call=self.call)
+        ok = LOCAL["run_local_plugins"](report, self.repo, git_env=os.environ, call=call or self.call)
         return ok, report
 
 
@@ -121,31 +92,27 @@ def machine(tmp_path, monkeypatch):
     return fixture
 
 
-def test_current_checkout_lagging_activation_logs_and_verifies_one_reload(machine):
-    current, report = machine.run()
-    assert current
+def test_current_checkout_reports_source_without_loaded_digest(machine):
+    ok, report = machine.run()
+    assert ok
     row, = report["plugins"]
-    assert row["checkout_fingerprint"] == machine.digest() != row["loaded_digest"] == OLD
-    assert row["last_verified_reload"] is None
+    assert row["checkout_fingerprint"] == machine.digest()
+    assert row["loaded_digest"] is None
+    assert report["plugin_daemon_epoch"] == machine.epoch
+    assert report["plugin_fingerprint_scheme"] == SCHEME
     assert machine.calls == [("daemon", "status"), ("plugin", "ls"), ("daemon", "status")]
-    assert not machine.state.parent.exists()
+    assert not list(machine.home.iterdir())
 
-    ok, report = machine.run(apply=True)
-    assert ok and report["plugin_reload"] == "reloaded"
-    receipt = report["plugins"][0]["last_verified_reload"]
-    assert receipt["verified_generation"] == 5 and receipt["epoch"] == machine.epoch
-    assert json.loads(machine.journal.read_text()) == {"schema": 1, "receipt": receipt}
-    assert machine.journal.stat().st_mode & 0o777 == 0o600
-    assert machine.run(apply=True)[1]["plugin_reload"] == "unchanged"
-    assert machine.calls.count(("plugin", "reload")) == 1
 
-    # A fresh daemon or an unobserved manual reload never inherits a receipt's digest.
-    machine.status["workerPid"] += 1
-    _, report = machine.run()
-    assert report["plugins"][0]["loaded_digest"] is None
-    assert report["plugins"][0]["last_verified_reload"] == receipt
-    machine.row.pop("activation")
-    _, report = machine.run()
+@pytest.mark.parametrize("condition", ["unreachable", "worker-replaced"])
+def test_unstable_daemon_epoch_degrades_to_unknown(machine, condition):
+    after = {**machine.status, "workerPid": 202}
+    if condition == "unreachable":
+        after["connectedDaemon"] = "unreachable"
+    machine.status_readings = [machine.status, after]
+    ok, report = machine.run()
+    assert ok and report["plugin_daemon_epoch"] is None
+    assert report["plugins"][0]["checkout_fingerprint"] == machine.digest()
     assert report["plugins"][0]["loaded_digest"] is None
 
 
@@ -167,7 +134,7 @@ def test_ignored_documentation_and_committed_transitive_changes(machine):
 
 
 @pytest.mark.parametrize("mode", ["dirty", "ignored", "untracked", "escaping-link", "missing", "chmod"])
-def test_unsafe_inputs_refuse_without_reload(machine, mode):
+def test_unsafe_inputs_withhold_checkout_fingerprint(machine, mode):
     if mode == "dirty":
         machine.write(HELPER, "version = 2\n")
     elif mode == "ignored":
@@ -183,86 +150,71 @@ def test_unsafe_inputs_refuse_without_reload(machine, mode):
     else:
         (machine.repo / HELPER).chmod(0o755)
 
-    ok, report = machine.run(apply=True)
-    assert not ok and report["plugins"][0]["checkout_fingerprint"] is None
+    ok, report = machine.run()
+    assert ok and report["plugins"][0]["checkout_fingerprint"] is None
     assert report["plugins"][0]["fingerprint_issue"]
-    assert ("plugin", "reload") not in machine.calls and not machine.journal.exists()
 
 
-@pytest.mark.parametrize("reason", ["unknown", "unchanged", "disabled", "source", "fork",
-                                   "other-host", "other-epoch", "other-profile", "no-conditional"])
-def test_only_known_differing_local_activation_can_reload(machine, reason):
-    proof = machine.row["activation"]
-    if reason == "unknown":
-        del machine.row["activation"]
-    elif reason == "unchanged":
-        proof["fingerprint"] = machine.digest()
-    elif reason == "disabled":
-        machine.row.update(enabled=False, status="disabled")
-    elif reason == "source":
-        machine.row = machine.directory(CANARY, str(machine.repo / "other"))
-    elif reason == "fork":
-        machine.row["installation"]["identity"]["kind"] = "git"
-    elif reason == "other-host":
-        machine.status["serverId"] = "srv_other"
-    elif reason == "other-epoch":
-        machine.status["startedAt"] += 1
-    elif reason == "other-profile":
-        proof["epoch"]["profile"] += "-other"
-    else:
-        proof.pop("conditionalReload")
-
-    ok, report = machine.run(apply=True)
-    assert ok == (reason == "unchanged")
-    assert report["plugin_reload"] == ("unchanged" if ok else "refused")
-    assert ("plugin", "reload") not in machine.calls and not machine.journal.exists()
+def seed_deploy_inputs(machine, plugin):
+    machine.write(f"plugins/{plugin}/paseo-plugin.json", json.dumps({"id": plugin}))
+    directories = {"libexec/agent-bin", "libexec/git-hooks", "lib/ade-coord", "lib/ade-sign"}
+    for path in LOCAL["INPUTS"][plugin]:
+        machine.write(f"{path}/fixture" if path in directories else path, "fixture\n")
+    for name in ("gh", "paseo"):
+        machine.write(f"libexec/agent-bin/{name}", "shim\n")
+    (machine.repo / "libexec/agent-bin/git").symlink_to("../../bin/ade-git-guard")
+    commit(machine.repo)
 
 
-@pytest.mark.parametrize("reason", ["fork-origin", "linked-source", "unpromoted", "linked-invocation", "remote", "profile"])
-def test_ineligible_targets_are_refused_before_contact(machine, tmp_path, monkeypatch, reason):
-    options = {}
-    if reason == "fork-origin":
-        sh("git", "remote", "set-url", "origin", "https://github.com/other/djbclark-ade", cwd=machine.repo)
-    elif reason == "linked-source":
-        linked = tmp_path / "linked"
-        sh("git", "worktree", "add", "-q", "--detach", str(linked), cwd=machine.repo)
-        machine.repo = linked
-    elif reason == "unpromoted":
-        machine.write("other.txt", "local")
-        sh("git", "add", "other.txt", cwd=machine.repo)
-        sh("git", "-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-qm", "local",
-           cwd=machine.repo)
-    elif reason == "linked-invocation":
-        options["invoked_from"] = tmp_path / "other"
-    elif reason == "remote":
-        monkeypatch.setenv("PASEO_HOST", "ws://example.invalid")
-    else:
-        monkeypatch.setenv("PASEO_HOME", str(tmp_path / "alternate"))
-    assert machine.run(apply=True, **options)[0] is False
-    assert not machine.calls
+@pytest.mark.parametrize(("plugin", "path"), [
+    ("ade-coord", "bin/ade_coord.py"),
+    ("ade-coord", "bin/ade-paseo-guard"),
+    ("ade-coord", "bin/ade_send_guard.py"),
+    ("ade-coord", "lib/ade-sign/index.js"),
+    ("ade-claim", "libexec/agent-bin/gh"),
+    ("ade-claim", "libexec/agent-bin/paseo"),
+    ("ade-claim", "bin/ade-gh-guard"),
+    ("ade-claim", "bin/ade-paseo-guard"),
+    ("ade-claim", "bin/ade_send_guard.py"),
+    ("ade-claim", "bin/adversary_marker.py"),
+])
+def test_committed_coord_and_agent_shim_inputs_change_fingerprint(machine, plugin, path):
+    if path == "lib/ade-sign/index.js":
+        machine.write(path, "initial\n")
+    seed_deploy_inputs(machine, plugin)
+    before = machine.digest(plugin)
+    machine.write(path, "changed\n")
+    commit(machine.repo)
+    assert machine.digest(plugin) != before
 
 
-@pytest.mark.parametrize("outcome", ["timeout", "partial", "worker-change", "manual-race", "changed-input", "failed-probe"])
-def test_failed_or_ambiguous_reload_keeps_debt_and_reads_back(machine, outcome):
-    if outcome in {"timeout", "partial"}:
-        machine.response = outcome
-    elif outcome == "worker-change":
-        machine.on_reload = lambda: machine.status.update(workerPid=301)
-    elif outcome == "manual-race":
-        machine.on_reload = lambda: machine.row["activation"].update(generation=6)
-    elif outcome == "changed-input":
-        machine.on_reload = lambda: machine.write(HELPER, "version = 2")
-    else:
-        machine.on_reload = lambda: machine.row["activation"].update(windowNamingProbe="failed")
+@pytest.mark.parametrize("direct_link_scope", [False, True])
+def test_known_git_link_requires_real_parent(machine, monkeypatch, direct_link_scope):
+    plugin = "ade-claim"
+    seed_deploy_inputs(machine, plugin)
+    if direct_link_scope:
+        monkeypatch.setitem(LOCAL["INPUTS"], plugin, ("libexec/agent-bin/git", "bin/ade-git-guard"))
+    assert LOCAL["is_digest"](machine.digest(plugin))
+    # The allowlisted link still points at the original in-tree guard. Only its
+    # parent became a symlink to an otherwise byte-identical directory.
+    parent = machine.repo / "libexec/agent-bin"
+    replacement = parent.with_name("moved-shims")
+    parent.rename(replacement)
+    parent.symlink_to(replacement.name, target_is_directory=True)
+    with pytest.raises(LOCAL["Unverified"], match="symlinked"):
+        machine.digest(plugin)
 
-    ok, report = machine.run(apply=True)
-    assert not ok and "intent remains pending" in report["plugin_observation_error"]
-    assert machine.calls[-3:] == [("daemon", "status"), ("plugin", "ls"), ("daemon", "status")]
-    journal = json.loads(machine.journal.read_text())
-    assert "receipt" not in journal
-    assert journal["pending"]["phase"] == ("reload_response" if outcome in {"timeout", "partial"} else "readback")
-    assert machine.run(apply=True)[0] is False
-    assert machine.calls.count(("plugin", "reload")) == 1
+
+def test_decode_failure_is_reported_as_an_observation_error(machine):
+    def bad_listing(profile, *argv):
+        if argv == ("plugin", "ls"):
+            b"\xff".decode("utf-8")
+        return machine.call(profile, *argv)
+
+    ok, report = machine.run(call=bad_listing)
+    assert not ok
+    assert report["plugin_observation_error"] == "local plugin evidence unavailable"
+    assert report["plugins"] == [] and report["plugin_daemon_epoch"] is None
 
 
 @pytest.mark.parametrize("use_current", [False, True])
@@ -284,7 +236,7 @@ def test_directory_inventory_uses_safe_fields_and_recognizes_coord_archive(machi
     machine.row["error"] = "do not echo arbitrary daemon payloads"
     _, report = machine.run()
     rows = {row["id"]: row for row in report["plugins"]}
-    assert set(rows) == {"foreign", "ade-coord", CANARY}
+    assert set(rows) == {"foreign", "ade-coord", WINDOW_NAME}
     assert rows["foreign"]["checkout_fingerprint"] is None
     assert rows["ade-coord"]["dependency_artifact"] == digest
     assert "arbitrary daemon payloads" not in json.dumps(report)
@@ -315,26 +267,38 @@ else:
     fake.chmod(0o755)
     base = env.run("--check", "--json", extra_env={"PASEO_HOST": "", "PASEO_HOME": ""})
     report = json.loads(base.stdout)
+    assert base.returncode == report["exit"] in (0, 10)
     row, = report["plugins"]
     assert report["plugin_schema"] == 1
     assert row["id"] == "foreign" and not row["enabled"] and row["loaded_digest"] is None
     calls = [json.loads(line)[2:] for line in (env.tmp / "paseo-argv").read_text().splitlines()]
     assert calls == [["daemon", "status", "--json"], ["plugin", "ls", "--json"], ["daemon", "status", "--json"]]
     assert not env.state.exists()
-    (env.tmp / "paseo-argv").unlink()
-    assert env.run("--reload-plugin", "ade-coord", "--json").returncode == 2
-    assert env.run("--reload-plugin", CANARY, "--check").returncode == 2
-    assert not (env.tmp / "paseo-argv").exists()
 
 
-def test_reload_and_link_repair_are_mutually_exclusive(monkeypatch):
-    update = load_module()
+@pytest.mark.parametrize("malformed_stdout", [False, True])
+def test_paseo_json_uses_utf8_replacement_and_null_stdin(machine, monkeypatch, malformed_stdout):
+    raw = b"\xff" if malformed_stdout else b"[]"
+    executable = machine.home / "paseo"
+    executable.write_text(
+        f"#!{os.sys.executable}\nimport sys\n"
+        f"sys.stdout.buffer.write({raw!r})\nsys.stderr.buffer.write(b'\\xfe')\n"
+    )
+    executable.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{machine.home}{os.pathsep}{os.environ['PATH']}")
+    real_run = subprocess.run
 
-    def unexpected(*_args, **_kwargs):
-        pytest.fail("incompatible options reached an updater action")
+    def run(argv, **kwargs):
+        if argv[0] == "paseo":
+            assert kwargs["stdin"] == subprocess.DEVNULL
+            assert kwargs["encoding"] == "utf-8" and kwargs["errors"] == "replace"
+        return real_run(argv, **kwargs)
 
-    for action in ("plugin_report", "fix_claude_links", "update"):
-        monkeypatch.setattr(update, action, unexpected)
-    with pytest.raises(SystemExit) as exc:
-        update.main(["--reload-plugin", CANARY, "--fix-links"])
-    assert exc.value.code == 2
+    monkeypatch.setattr(subprocess, "run", run)
+
+    def call(profile, *argv):
+        return LOCAL["paseo_json"](profile, *argv) if argv == ("plugin", "ls") else machine.call(profile, *argv)
+
+    ok, report = machine.run(call=call)
+    assert ok == (not malformed_stdout)
+    assert report["plugin_observation_error"] == ("Paseo response is not JSON" if malformed_stdout else None)
