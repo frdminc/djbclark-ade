@@ -37,13 +37,31 @@ Follows strict Unix `run-parts` + systemd `*.d` drop-in conventions:
 | `20-pi-extensions` | Installs a missing required package ([Pi services](pi-services.md), question cards), then updates every non-fork package in `~/.pi/agent/settings.json` (`pi update --extension <src> --no-approve`) + `pi update --models --no-approve` | Runs with `cwd=Path.home()` and `--no-approve` so repo-local Pi packages are never picked up; skips local `extensions`, local paths, `djbclark/*`, `frdminc/*`, and `config/forks.toml` slugs (including `npm:pi-goal` and versioned `npm:pi-goal@*`). Whenever `pi-goal` is configured, verifies `continuation-pacing.ts` (and its import in `index.ts`) under `<pi-agent-dir>/npm/node_modules/pi-goal/` (`Michaelliv/pi-goal#19`, Issue #1157), failing closed even in `--dry-run` if missing. |
 | `30-paseo-plugins` | All installed non-fork Paseo plugins (enabled & disabled) via per-plugin `paseo plugin update <id> --yes` | Parses `paseo plugin update --all --check --json` stdout even on rc 1; skips `directory` plugins, `config/forks.toml` (`baton`, `pr-radar`, `session-recovery`, `ade-*`), and `djbclark/*`/`frdminc/*` remotes. Note: `paseo plugin update` tracks a git plugin's default-branch tip, so mask or list any third-party PR-branch install in `config/forks.toml`. Disabled check errors log `WARNING`; never touches `Paseo.app` or restarts the daemon. |
 | `40-claude-plugins` | Remote non-fork Claude Code marketplaces + installed non-fork plugins | Skips `local`, `djbclark-ade`, `macroscope-local`, `directory` marketplaces, and owned/forked repos. **Never passes `-y`/`--yes`** to `claude plugin update`. |
-| `50-codex` | Standalone native Codex CLI, local Paseo model catalog, and `codex plugin marketplace upgrade` | Runs the standalone installer only for `~/.codex/packages/standalone/`. After a successful install, `paseo provider diagnostic codex --json` refreshes the local daemon's model list so ADE picks the newest available model in each configured family. An unreachable daemon is reported as a refresh failure. The updater skips the catalog step when Paseo is absent and fails closed if `config/forks.toml` is missing. |
+| `50-codex` | Standalone native Codex CLI, local Paseo model catalog, and `codex plugin marketplace upgrade` | Runs the standalone installer only for `~/.codex/packages/standalone/` and fails closed on CLI and marketplace updates if `config/forks.toml` is missing. Uses `paseo provider diagnostic codex --json` after installation and to retry pending catalog refreshes. |
 | `60-other-agent-clis` | `@deepseek-ai/dsh` (+ native binding repair + `~/.dsh/profiles/*`), `macroscope` (`MACROSCOPE_REQUIRE_CHECKSUM=1`, requires install state), `chrome-use` (+ ff-only pull if non-fork), `venicecode` | Explicitly skips `~/.hermes/hermes-agent` fork, fails closed on unreadable `chrome-use` `origin` remote, and skips any `djbclark/*`/`frdminc/*` remote. |
 
 ## Shared fork guard (`bin/ade_fork_guard.py`)
 
 Every drop-in imports `ade_fork_guard` (injected via `PYTHONPATH`), reading `config/forks.toml`
 (fail closed if missing) and enforcing the same protection across Pi, Paseo, Claude, npm, and git.
+
+## Retry a Codex catalog refresh
+
+After a successful standalone install, the updater gives the local Paseo diagnostic 110 seconds
+to report Codex as ready with a positive model count. It preserves the local profile and drops
+the remote host override. A failed refresh, including a missing Paseo CLI, emits
+`FAILED codex-catalog (refresh-needed: …)` with a bounded diagnostic summary where available.
+The updater atomically saves `codex-catalog-refresh-needed.json` in the state directory with the
+local Paseo home, Codex executable path, failure reason, and UTC timestamp. A successful refresh
+clears the record. Later runs retry the recorded profile even if the installer fails or is skipped.
+Use a separate state directory per profile when running against multiple local Paseo instances.
+
+To retry through the normal runner locks with just the diagnostic step, use the same state
+directory as the original run. The refresh happens in the running daemon.
+
+```sh
+ADE_CODEX_REFRESH_ONLY=1 ade-tool-updates --only 50-codex
+```
 
 ## Usage & scheduling (`ade-sched`)
 
