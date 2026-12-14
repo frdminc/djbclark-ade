@@ -178,5 +178,12 @@ def test_headless_linux_default_ceiling_refuses_workers_and_builds_at_2_4_per_co
 def test_per_host_headless_override_beats_the_default_ceiling(tmp_path: Path, monkeypatch) -> None:
     prof = _profile(tmp_path, monkeypatch, "admit_per_core_headless = 1.5\nboost_per_core_headless = 1.5")
     assert prof["admit_per_core"] == 1.5 and prof["boost_per_core"] == 1.5
+    assert prof["load_per_core"] == 3.0
     assert _beacon(prof, 13.0)["admit_workers_ok"] is False  # 1.63/core
     assert _beacon(prof, 11.0)["admit_workers_ok"] is True
+
+
+def test_higher_headless_admit_override_raises_steer_threshold(tmp_path: Path, monkeypatch) -> None:
+    prof = _profile(tmp_path, monkeypatch, "admit_per_core_headless = 4.0")
+    assert prof["admit_per_core"] == 4.0
+    assert prof["load_per_core"] == 4.0

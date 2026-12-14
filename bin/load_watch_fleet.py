@@ -436,6 +436,8 @@ def resolve_profile(
             admit_per_core = float(host_entry["admit_per_core_headless"])
         elif isinstance(host_entry.get("memory_cap_gb"), (int, float)) and host_entry["memory_cap_gb"] >= 64 and host_entry.get("os") == "macos":
             admit_per_core = 6.0
+        # A headless host that admits work at a higher load should steer at or above that threshold.
+        load_per_core = max(load_per_core, admit_per_core)
         if isinstance(host_entry.get("boost_per_core_headless"), (int, float)):
             boost_per_core = float(host_entry["boost_per_core_headless"])
         else:

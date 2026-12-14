@@ -219,7 +219,7 @@ Stored in `ade.fleet.v1.interactive` and mirrored locally at `~/.local/state/djb
 | --- | --- | --- | --- |
 | `LW_ADMIT_PER_CORE` | `2.5` (keeps UI responsive) | `2.0` (`bigmac` 64G: `6.0`; lowered from `5.0` 2026-12-13) | `2.0` (lowered from `5.0` 2026-12-13) |
 | `LW_BOOST_PER_CORE` *(calm boost cap)* | **`2.5`** (prevents 10-min calm boost from overriding `2.5` back to `5.0`) | `2.0` (`bigmac` 64G: `6.0`) | `2.0` |
-| `LW_LOAD_PER_CORE` (steer) | `3.5` | `3.0` | `3.0` |
+| `LW_LOAD_PER_CORE` (steer) | `3.5` | `3.0` (`bigmac` 64G: `6.0`) | `3.0` |
 | `LW_MAX_AGENTS` | `bigmac`: `6`, `mac`: `4` | `bigmac`: `20`, `mac`: `10` | `14` |
 | `LW_MIN_FREE_MB` | `bigmac`: `2048`, `mac`: `1024` | `bigmac`: `980`, `mac`: `420` | `min(host_avail_mb, slice_avail_mb) >= 2048` (cgroup v2 `memory.max - (memory.current - inactive_file)`, corroborated by PSI `memory.pressure` `full avg10`) |
 | `LW_MAX_COMPRESSOR_S` | `15000` | `30000` | n/a (Linux) |
@@ -231,6 +231,8 @@ Stored in `ade.fleet.v1.interactive` and mirrored locally at `~/.local/state/djb
 | `bgrun` `BG_MAX_LOAD_PER_CORE` | `2.5` | `2.0` (profile value; `bgrun` still defaults `5.0` until site-public passes it) | `2.0` (same) |
 
 **Headless load ceiling (2026-12-13).** A headless host also runs a Paseo daemon. On 2026-12-13 the 8-core Linux host sat at load 18-37 (2.25-4.6/core) under the old `5.0`/core line (load 40 admitted); the daemon's event loop stalled (36.6 s) and 30 s RPCs timed out. `2.0`/core is load 16 on 8 cores, below the observed stall point, and the calm boost is capped at the same line so it cannot lift it again. The beacon's `admit_workers_ok` and `admit_builds_ok` both read this line, so the worker router (`ade_fleet_router`) and the build offloader (`bg-fleet-offload`, which skips a host whose `admit_builds_ok` is false) stop sending work there together. A host that needs a different line sets `admit_per_core_headless` / `boost_per_core_headless` on its `[[fleet.host]]` row of the site overlay. The `>= 64 GB` headless-macOS line (`6.0`) is a separate, older choice and was left alone.
+
+The headless steer threshold is the greater of the profile default and the host's resolved admission threshold. Explicit `LW_*` environment values still take precedence.
 
 **Overflow and refusal.** A host whose beacon refuses for `load` is rejected by `filter_candidate_hosts`; work goes to the next eligible host. When nothing else is eligible and the caller's own host is over its line too (the usual case for a Linux caller, which has no remote transport in Phase 1), `select_host_for_slice` returns `deferred=True` (`host_tier = "deferred"`, `host_reason = all_hosts_over_load_ceiling_defer(...)`) instead of the local fallback. `route_agent.py plan` adds a `DEFER, do not launch yet` line to that slice's `dispatch_warnings` (which blocks the dispatch) and `"deferred": true` to its JSON; the lead queues the slice and re-plans when `ade-fleet status` shows a host under its line. A pinned `--host local`, a non-load refusal (memory, agent cap), and the slices `route_agent.py` pins local itself (frontier without the NATS ledger, a bare `paseo run` template) still fall back locally as before; `bin/ade_lead_of.py` does not read `deferred` either. The check reads the last beacon, so a stalled `load-watch` that last published `load` keeps deferring until it publishes again.
 
