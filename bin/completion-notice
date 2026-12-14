@@ -612,11 +612,21 @@ def lead_ack(
 
 def record_sent_notice(report: str | None, msg_id: object, sender: str, done: str | None) -> None:
     """Record transport acceptance for local reports without storing message text."""
-    if report is None:
-        return
     try:
         state = Path.home() / ".local/state"
-        path = Path(report).resolve()
+        launch = None
+        if report is None or done is None:
+            sibling = Path(__file__).resolve().with_name("ade_no_report.py")
+            if sibling.is_file():  # isolated callers can run this script without launch tooling
+                no_report = _load_sibling("ade_no_report")
+                if no_report.AGENT_ID_RE.fullmatch(sender):
+                    launch = no_report.load_receipt(no_report.receipt_path(no_report.default_state_dir(), sender))
+        if report is None:
+            if launch is None:
+                return
+            report = launch["report"]
+
+        path = Path(report).expanduser().resolve()
         relative = path.relative_to((state / "agent-reports").resolve())
         if len(relative.parts) != 2:
             return
@@ -624,21 +634,19 @@ def record_sent_notice(report: str | None, msg_id: object, sender: str, done: st
             report_mtime_ns = path.stat().st_mtime_ns
         except FileNotFoundError:
             report_mtime_ns = None
-        # A custom marker from ade-worker-run is recorded in the sender's launch receipt.
-        marker = Path(done).expanduser().absolute() if done else path.with_name(path.name + ".done")
-        if done is None:
-            sibling = Path(__file__).resolve().with_name("ade_no_report.py")
-            if sibling.is_file():  # isolated callers can run this script without the launch tooling
-                no_report = _load_sibling("ade_no_report")
-                if no_report.AGENT_ID_RE.fullmatch(sender):
-                    launch = no_report.load_receipt(no_report.receipt_path(no_report.default_state_dir(), sender))
-                    if launch and Path(launch["report"]).resolve() == path:
-                        marker = Path(launch["done"])
+        marker = path.with_name(path.name + ".done")
+        if done is not None:
+            marker = Path(done).expanduser().absolute()
+        elif launch and Path(launch["report"]).resolve() == path:
+            marker = Path(launch["done"])
         if marker.parent.resolve() != path.parent or marker.name in ("", "..", path.name):
             return  # only report-directory artifacts are in the sweep's scope
 
-        audit = state / "djbclark-ade/completion-notice/sent.jsonl"
-        audit.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        ade_state = state / "djbclark-ade"
+        state.mkdir(parents=True, exist_ok=True, mode=0o700)
+        ade_state.mkdir(exist_ok=True, mode=0o700)
+        audit = ade_state / "completion-notice/sent.jsonl"
+        audit.parent.mkdir(exist_ok=True, mode=0o700)
         # Transport IDs can contain punctuation. Keep a fixed-size correlation key in the journal.
         receipt_id = hashlib.sha256(msg_id.encode()).hexdigest()[:24] if isinstance(msg_id, str) and msg_id else uuid.uuid4().hex
         row = {"time_ns": time.time_ns(), "id": receipt_id, "report": str(relative),

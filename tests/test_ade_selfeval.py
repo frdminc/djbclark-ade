@@ -950,6 +950,7 @@ def test_silent_success_gh_start_requires_terminal_record(w, capsys):
 
 @pytest.mark.parametrize(("text", "marker_text", "age", "exit_code"), [
     ("STATUS: working\nDONE\n", "", 900, 1),
+    ("STATUS: working (round 2)\nDONE\n", "", 900, 1),
     ("Draft\nDONE\nStill editing\n", "", 900, 1),
     ("Draft\n", "", 899, 0),
     (None, "", 900, 1),
@@ -986,7 +987,7 @@ def test_silent_success_notice_requires_marker_from_current_or_rotated_round(w, 
             suffix = ".done" if name == "healthy" else ".done.r1"
             marker = report.with_name(report.name + suffix)
             marker.touch()
-            marker_age = age + (6 if name == "new-round" else 2)
+            marker_age = age + (9 if name == "new-round" else 2)
             os.utime(marker, (NOW - marker_age, NOW - marker_age))
     rows.append({**rows[0], "report": "lead/invalid\x00path"})
     log = w.jsonl("djbclark-ade/completion-notice/sent.jsonl", rows)
@@ -1032,3 +1033,130 @@ def test_silent_success_uses_named_marker(w, capsys, marker_name):
     assert w.run("--dry-run", "--json") == 1
     cause, = json.loads(capsys.readouterr().out)["causes"]
     assert cause["cause"] == "silent-success:notice-without-done"
+
+
+@pytest.mark.parametrize("name", ["slice-custom.done", "slice.finished"])
+@pytest.mark.parametrize("launch_kind", ["valid", "symlink", "oversized", "malformed"])
+def test_silent_success_reads_only_valid_launch_associations(w, capsys, name, launch_kind):
+    import ade_no_report as no_report
+
+    report = w.report("lead", "slice", "Complete", age=950)
+    marker = report.with_name(name)
+    marker.touch()
+    os.utime(marker, (NOW - 910, NOW - 910))
+    receipt = no_report.write_receipt(
+        agent_id="aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", lead="bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+        cwd=str(w.home), report=str(report), done=str(marker), stub=None, state_dir=w.ade / "no-report",
+    )
+    if launch_kind == "symlink":
+        target = receipt.with_suffix(".outside")
+        receipt.rename(target)
+        receipt.symlink_to(target)
+    elif launch_kind == "oversized":
+        receipt.write_bytes(receipt.read_bytes() + b" " * 65536)
+    elif launch_kind == "malformed":
+        receipt.write_text("{unreadable\n")
+    assert w.run("--dry-run", "--json") == 0
+    assert not json.loads(capsys.readouterr().out)["causes"]
+
+    report.write_text("STATUS: working (round 2)\nDONE\n")
+    expected_rc = 1 if launch_kind == "valid" else 0
+    assert w.run("--dry-run", "--json") == expected_rc
+    causes = json.loads(capsys.readouterr().out)["causes"]
+    assert [cause["cause"] for cause in causes] == (["silent-success:done-without-final-report"] if expected_rc else [])
+
+
+def test_unassociated_custom_marker_does_not_create_a_second_finding(w, capsys):
+    report = w.report("lead", "slice", "Complete", age=950)
+    custom = report.with_name("slice-custom.done")
+    custom.touch()
+    os.utime(custom, (NOW - 910, NOW - 910))
+    w.jsonl("djbclark-ade/completion-notice/sent.jsonl", [
+        {"report": str(report.relative_to(w.reports)), "id": "old-notice",
+         "time_ns": int(NOW - 900) * 10**9, "report_mtime_ns": report.stat().st_mtime_ns},
+    ])
+    assert w.run("--dry-run", "--json") == 1
+    assert [cause["cause"] for cause in json.loads(capsys.readouterr().out)["causes"]] == [
+        "silent-success:notice-without-done",
+    ]
+
+
+@pytest.mark.parametrize(("marker_kind", "relative_time", "expected_rc"), [
+    ("current", -40, 1),
+    ("current", -1, 0),
+    ("rotated", -3, 1),
+    ("rotated", -1, 0),
+    ("rotated", 7, 0),  # one second after acceptance
+    ("rotated", 10, 1),
+    ("rotated-symlink", 2, 1),
+    ("rotated-disappears", 2, 1),
+])
+def test_notice_requires_regular_marker_from_its_round(
+    w, capsys, monkeypatch, marker_kind, relative_time, expected_rc,
+):
+    report = w.report("lead", "slice", "Complete", age=906)
+    version = NOW - 906
+    suffix = ".done" if marker_kind == "current" else ".done.r1"
+    marker = report.with_name(report.name + suffix)
+    if marker_kind == "rotated-symlink":
+        target = report.with_name("unrelated")
+        target.touch()
+        os.utime(target, (version + relative_time, version + relative_time))
+        marker.symlink_to(target)
+    else:
+        marker.touch()
+        os.utime(marker, (version + relative_time, version + relative_time))
+    if marker_kind == "rotated-disappears":
+        original = Path.lstat
+
+        def lstat(path):
+            if path == marker:
+                path.unlink()
+                raise FileNotFoundError(path)
+            return original(path)
+
+        monkeypatch.setattr(Path, "lstat", lstat)
+    w.jsonl("djbclark-ade/completion-notice/sent.jsonl", [
+        {"report": str(report.relative_to(w.reports)), "id": "current-round",
+         "time_ns": int(NOW - 900) * 10**9, "report_mtime_ns": report.stat().st_mtime_ns},
+    ])
+    assert w.run("--dry-run", "--json") == expected_rc
+    payload = json.loads(capsys.readouterr().out)
+    assert [cause["cause"] for cause in payload["causes"]] == (
+        ["silent-success:notice-without-done"] if expected_rc else []
+    )
+    assert all(source["state"] != "unreadable" for source in payload["sources"])
+
+
+@pytest.mark.parametrize("kind", ["directory", "symlink", "fifo"])
+def test_nonregular_done_artifacts_do_not_poison_other_findings(w, capsys, kind):
+    report = w.report("lead", "slice", "Complete")
+    marker = report.with_name(report.name + ".done")
+    if kind == "directory":
+        marker.mkdir()
+    elif kind == "symlink":
+        marker.symlink_to(report)
+    else:
+        os.mkfifo(marker)
+    os.utime(marker, (NOW - 910, NOW - 910), follow_symlinks=False)
+    w.jsonl("djbclark-ade/gh-audit/writes.jsonl", [{"id": "orphan", "state": "started", "time": z(NOW - 900)}])
+    assert w.run("--dry-run", "--json") == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert [cause["cause"] for cause in payload["causes"]] == ["silent-success:gh-write-unpaired-started"]
+    assert next(source for source in payload["sources"] if source["name"] == "agent-report-completion")["state"] == "ok"
+
+
+def test_completion_source_error_survives_missing_reports_root(w, monkeypatch):
+    root = w.reports
+    root.rmdir()
+    original = Path.glob
+
+    def glob(path, pattern):
+        if path == root:
+            raise PermissionError(13, "injected directory error")
+        return original(path, pattern)
+
+    monkeypatch.setattr(Path, "glob", glob)
+    statuses = []
+    assert se.collect_completion_gaps(w.home, NOW, se.DAY, statuses) == []
+    assert next(source for source in statuses if source.name == "agent-report-completion").state == "unreadable"

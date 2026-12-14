@@ -42,6 +42,7 @@ INCIDENT_MIN_AGE_S = 3600.0        # a load-watch incident unacknowledged for at
 INCIDENT_MAX_AGE_S = 7 * DAY       # older ones are history, not a live problem
 PERMIT_MIN = 5                     # same kept-pending kind, within the window
 SILENT_SUCCESS_GRACE_S = 900
+COMPLETION_MTIME_SKEW_NS = 2 * 10**9  # coarse timestamps and a last report edit just after touch
 GHFAIL_MIN = 3                     # same `sub verb` failed, within the window
 CLOUD_UNACKED_MIN_AGE_S = 2 * 3600.0   # an unacked S9 cloud inbox message aged at least this long
 CLOUD_UNACKED_MAX_AGE_S = 7 * DAY      # older unacked cloud inbox rows are history, not a live wait
@@ -489,7 +490,7 @@ def recent_completion(now: float, when: float, window_s: float) -> bool:
 def final_report(path: Path) -> bool:
     with open_completion_file(path) as f:
         first = f.readline(512).strip()
-        if first.lower() == b"status: working":
+        if first.lower().startswith(b"status: working"):
             return False
         if first.startswith(b"BLOCKED:"):
             return True
@@ -514,12 +515,66 @@ def record_completion_error(source: SourceStatus, exc: OSError) -> None:
     source.skipped_lines += 1
 
 
+def regular_mtime_ns(path: Path) -> int | None:
+    """A missing, rotated away, or non-regular marker is not evidence."""
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        return None
+    return st.st_mtime_ns if stat.S_ISREG(st.st_mode) else None
+
+
+def launch_marker_associations(home: Path, root: Path) -> dict[Path, Path]:
+    """Read explicit local marker associations even when no completion notice was sent."""
+    receipts = home / ".local/state/djbclark-ade/no-report/receipts"
+    if receipts.is_symlink() or receipts.parent.is_symlink() or not receipts.is_dir():
+        return {}
+
+    import ade_no_report as no_report
+
+    associations = {}
+    for path in sorted(receipts.glob("*.json")):
+        if not no_report.AGENT_ID_RE.fullmatch(path.stem):
+            continue
+        launch = no_report.load_receipt(path)
+        if launch is None:
+            continue
+        try:
+            report = Path(launch["report"]).relative_to(root.absolute())
+        except ValueError:
+            continue
+        marker = Path(launch["done"]).name
+        if len(report.parts) == 2 and ".." not in report.parts and marker not in ("", "..", report.name):
+            associations[root / report.with_name(marker)] = root / report
+    return associations
+
+
+def notice_has_marker(marker: Path, version: object, sent_ns: int) -> bool:
+    oldest = (version if type(version) is int and 0 < version < 2**63 else sent_ns) - COMPLETION_MTIME_SKEW_NS
+    current = regular_mtime_ns(marker)
+    if current is not None and current >= oldest:
+        return True
+
+    # A rotated marker must belong to this send's round. A newer current marker can arrive during the grace period.
+    prefix = marker.name + ".r"
+    for old in marker.parent.glob("*.r*"):
+        if old.name.startswith(prefix) and old.name[len(prefix):].isdigit():
+            mtime = regular_mtime_ns(old)
+            if mtime is not None and oldest <= mtime <= sent_ns + COMPLETION_MTIME_SKEW_NS:
+                return True
+    return False
+
+
 def collect_completion_gaps(home: Path, now: float, window_s: float, statuses: list[SourceStatus]) -> list[Evidence]:
     root = home / ".local/state/agent-reports"
     source = SourceStatus("agent-report-completion", str(root))
     statuses.append(source)
     gaps = []
-    associations: dict[Path, Path] = {}
+    try:
+        associations = launch_marker_associations(home, root)
+    except OSError as exc:
+        record_completion_error(source, exc)
+        associations = {}
     journal = home / ".local/state/djbclark-ade/completion-notice/sent.jsonl"
     receipts = read_jsonl("completion-notice-sent", journal, statuses)
     for row in receipts:
@@ -542,36 +597,31 @@ def collect_completion_gaps(home: Path, now: float, window_s: float, statuses: l
         try:
             if report.parent.is_symlink():
                 continue
-            try:
-                marker_stat = marker.lstat()
-            except FileNotFoundError:
-                marker_stat = None
-            if marker_stat is not None and stat.S_ISREG(marker_stat.st_mode):
+            if notice_has_marker(marker, row.get("report_mtime_ns"), sent_ns):
                 continue
-            version = row.get("report_mtime_ns")
-            round_prefix = marker.name + ".r"
-            if type(version) is int and any(
-                version <= old.lstat().st_mtime_ns <= sent_ns
-                for old in report.parent.glob("*.r*")
-                if old.name.startswith(round_prefix) and old.name[len(round_prefix):].isdigit() and old.is_file()
-            ):
-                continue  # a marker for this receipt was already rotated for a new round
             gaps.append(report_gap("notice-without-done", report, msg_id, sent_ns / 1e9))
         except OSError as exc:
             record_completion_error(source, exc)
 
     try:
-        for marker in sorted(set(root.glob("*/*.done")) | associations.keys()):
+        for marker in sorted(set(root.glob("*/*-report.md.done")) | associations.keys()):
             if marker.parent.is_symlink():
                 continue
             try:
-                mtime_ns = marker.lstat().st_mtime_ns
+                mtime_ns = regular_mtime_ns(marker)
+                if mtime_ns is None:
+                    continue
                 when = mtime_ns / 1e9
                 if not recent_completion(now, when, window_s):
                     continue
-                with open_completion_file(marker) as f:
-                    if f.read(10) == b"NO-REPORT:":
-                        continue
+                try:
+                    with open_completion_file(marker) as f:
+                        if f.read(10) == b"NO-REPORT:":
+                            continue
+                except OSError as exc:
+                    if exc.errno in (errno.ELOOP, errno.EINVAL):
+                        continue  # an entry was replaced with a non-regular artifact during the scan
+                    raise
                 report = associations.get(marker, marker.with_suffix(""))
                 try:
                     final = final_report(report)
@@ -583,7 +633,7 @@ def collect_completion_gaps(home: Path, now: float, window_s: float, statuses: l
                 continue  # a retask can rotate a marker while the scan is in progress
             except OSError as exc:
                 record_completion_error(source, exc)
-        if not root.exists():
+        if source.state == "ok" and not root.exists():
             source.state = "absent"
     except OSError as exc:
         record_completion_error(source, exc)

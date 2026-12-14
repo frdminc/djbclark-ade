@@ -5,6 +5,7 @@ import hashlib
 import importlib.machinery
 import importlib.util
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -1275,3 +1276,48 @@ def test_receipt_failures_preserve_transport_stdout_and_exit(
     if failure in {"file_none", "missing_msg_id", "wrong_msg_id_type"}:
         audit = tmp_path / ".local/state/djbclark-ade/completion-notice/sent.jsonl"
         assert json.loads(audit.read_text())["report"] == "lead/slice-report.md"
+
+
+@pytest.mark.parametrize("report_arg", [None, "~/.local/state/agent-reports/lead/slice-report.md"])
+def test_pr_only_and_tilde_notices_capture_local_receipts(tmp_path, monkeypatch, report_arg):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("ADE_NO_REPORT_DIR", raising=False)
+    report = tmp_path / ".local/state/agent-reports/lead/slice-report.md"
+    report.parent.mkdir(parents=True)
+    if report_arg is None:
+        mod._load_sibling("ade_no_report").write_receipt(
+            agent_id=SENDER, lead=REQUESTER, cwd=str(tmp_path), report=str(report),
+            done=str(report.with_name("custom.finished")), stub=None,
+        )
+    report.write_text("DONE\n")
+    monkeypatch.setattr(mod._coord(), "notice", lambda *a, **kw: None)
+    monkeypatch.setattr(mod, "run_send", lambda argv: (0, '{"status":"sent"}', ""))
+    args = ["--send", "--requester", REQUESTER, "--title", "Slice", "--pr", "https://github.com/example/repo/pull/42",
+            "--sender", SENDER, "--msg-id", TEST_MSG_ID]
+    if report_arg is not None:
+        args += ["--report", report_arg]
+    assert mod.main(args) == 0
+    row = json.loads((tmp_path / ".local/state/djbclark-ade/completion-notice/sent.jsonl").read_text())
+    assert row["report"] == "lead/slice-report.md"
+    assert row["marker"] == ("custom.finished" if report_arg is None else "slice-report.md.done")
+
+
+@pytest.mark.parametrize("preexisting", [False, True])
+def test_receipt_writer_sets_private_mode_only_on_new_directories(tmp_path, monkeypatch, preexisting):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    report = tmp_path / ".local/state/agent-reports/lead/slice-report.md"
+    report.parent.mkdir(parents=True)
+    report.write_text("DONE\n")
+    state = tmp_path / ".local/state/djbclark-ade"
+    if preexisting:
+        state.mkdir()
+        state.chmod(0o755)
+    old_umask = os.umask(0o022)
+    try:
+        mod.record_sent_notice(str(report), TEST_MSG_ID, SENDER, str(report) + ".done")
+    finally:
+        os.umask(old_umask)
+    journal = state / "completion-notice/sent.jsonl"
+    assert state.stat().st_mode & 0o777 == (0o755 if preexisting else 0o700)
+    assert journal.parent.stat().st_mode & 0o777 == 0o700
+    assert journal.stat().st_mode & 0o777 == 0o600
