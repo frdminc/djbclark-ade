@@ -73,7 +73,8 @@ class Paseo:
 
 
 @pytest.fixture
-def world(tmp_path):
+def world(tmp_path, monkeypatch):
+    monkeypatch.setattr(lead_of.socket, "gethostname", lambda: "BigMac.local")
     home = tmp_path / "paseo-home"
     home.mkdir()
     checkout = tmp_path / "secretspec-all"
@@ -444,18 +445,40 @@ def test_missing_or_malformed_hosts_fails_closed(tmp_path, hosts):
         lead_of.check_hermes_host("hermes", "bigmac", env={"HOME": str(home)}, root=root, home=home)
 
 
-def test_local_host_name_prefers_ade_local_host_then_the_short_lowercased_hostname(monkeypatch):
-    assert lead_of.local_host_name({"ADE_LOCAL_HOST": " BigMac.local "}) == "bigmac"
-    assert lead_of.local_host_name({"ADE_LOCAL_HOST": "local"}) is None  # a set but useless override is refused, not guessed
+def test_schema_rejects_empty_lead_hosts_before_launch_validation(tmp_path):
+    import ade_config
+
+    root, home = _config_root(tmp_path, LAUNCH_BODY + 'hosts = []\n')
+    with pytest.raises(ade_config.ConfigError, match=r'lead_launch.hosts: array has too few items'):
+        ade_config.load_effective(root=root, home=home, domains={'routing'}, environ={})
+
+
+def test_lead_launch_ignores_routing_policy_and_local_config(tmp_path):
+    root, home = _config_root(tmp_path, LAUNCH_BODY + 'hosts = ["bigmac"]\n')
+    local_config = home / ".config" / "djbclark-ade" / "local.toml"
+    local_config.parent.mkdir(parents=True)
+    override = LAUNCH_BODY.replace('"hermes"', '"codex"') + 'hosts = ["bigmac", "mac"]\n'
+    local_config.write_text("schema_version = 1\n" + override)
+    routing_policy = tmp_path / "routing.toml"
+    routing_policy.write_text(override)
+    env = {"HOME": str(home), "ROUTING_POLICY": str(routing_policy)}
+    assert lead_of.load_lead_hosts(env, root=root, home=home) == ("bigmac",)
+    assert lead_of.load_lead_launch(env, root=root, home=home)["provider"] == "hermes"
+    with pytest.raises(lead_of.EnsureError, match="target host 'mac' refused"):
+        lead_of.check_hermes_host("hermes", "mac", env=env, root=root, home=home)
+
+
+def test_local_host_name_uses_the_short_lowercased_os_hostname(monkeypatch):
+    monkeypatch.setenv("ADE_LOCAL_HOST", "bigmac")
     monkeypatch.setattr(lead_of.socket, "gethostname", lambda: "Mac.example.org")
-    assert lead_of.local_host_name({}) == "mac"
+    assert lead_of.local_host_name() == "mac"
     monkeypatch.setattr(lead_of.socket, "gethostname", lambda: "localhost")
-    assert lead_of.local_host_name({}) is None
+    assert lead_of.local_host_name() is None
 
     def boom():
         raise OSError("no name")
     monkeypatch.setattr(lead_of.socket, "gethostname", boom)
-    assert lead_of.local_host_name({}) is None
+    assert lead_of.local_host_name() is None
 
 
 def test_check_hermes_host_allows_bigmac_and_refuses_everything_else(tmp_path):
@@ -465,7 +488,7 @@ def test_check_hermes_host_allows_bigmac_and_refuses_everything_else(tmp_path):
     lead_of.check_hermes_host("claude", "mac", env=env)  # only a Hermes launch is guarded
     lead_of.check_hermes_host(None, None, env=env)
     with pytest.raises(lead_of.EnsureError, match=r"hermes leads run only on \['bigmac'\].*target host 'mac' refused"):
-        lead_of.check_hermes_host("hermes", "mac", env=env)
+        lead_of.check_hermes_host("Hermes", "mac", env=env)
     for unknown in (None, "", "local", "localhost", "-x"):
         with pytest.raises(lead_of.EnsureError, match="cannot be determined"):
             lead_of.check_hermes_host("hermes", unknown, env=env)
@@ -475,17 +498,18 @@ def _on(world, host):
     return {**world, "env": {**world["env"], "ADE_LOCAL_HOST": host}}
 
 
-def test_ensure_refuses_a_hermes_lead_on_mac_and_dry_run_says_the_same(world):
+def test_ensure_refuses_a_hermes_lead_on_mac_and_dry_run_says_the_same(world, monkeypatch):
+    monkeypatch.setattr(lead_of.socket, "gethostname", lambda: "mac.local")
     px = Paseo({A: {"Archived": True}})
     record(world)
-    mac = _on(world, "mac")
+    mac = _on(world, "bigmac")  # disagreeing fleet metadata cannot bypass the guard
     for dry in (True, False):
         with pytest.raises(lead_of.EnsureError, match="target host 'mac' refused; no lead opened"):
             lead_of.ensure_repo_lead(
                 "secretspec-all", inspect=px.inspect, list_agents=px.list_agents, launch=px.launch, dry_run=dry,
                 cwd=str(mac["checkout"]), state_dir=mac["state"], repo_leads_dir=mac["rdir"], home=mac["home"],
                 ws_state_dir=mac["ws"], env=mac["env"])
-    px.plan = lambda repo, *, cwd, lead_hint, env=None: list(HERMES_FLAGS)  # an injected Hermes plan is guarded too
+    px.plan = lambda *a, **k: ["--provider=Hermes/model"]  # injected mixed-case providers are guarded too
     with pytest.raises(lead_of.EnsureError, match="target host 'mac' refused"):
         px.ensure(mac)
     assert px.launches == [] and recorded(world) == A

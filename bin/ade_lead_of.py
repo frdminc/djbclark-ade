@@ -1404,12 +1404,12 @@ _UNRESOLVED_HOSTS = frozenset({"local", "localhost"})
 
 
 def _lead_launch_table(env: Mapping[str, str] | None, root: Path | None, home: Path | None) -> dict[str, Any]:
-    """The whole validated `[lead_launch]` table (the four launch keys plus `hosts`), or EnsureError (fail closed)."""
+    """Read the validated repository `[lead_launch]` table without user or routing-file overlays."""
     import ade_config  # noqa: PLC0415 - sibling module, imported lazily like route_agent used to be
     try:
         eff = ade_config.load_effective(
             root=root, home=home if home is not None else (Path(env["HOME"]) if env and env.get("HOME") else None),
-            environ=dict(_env(env)), domains=frozenset({"routing"}))
+            include_local=False, environ={}, domains=frozenset({"routing"}))
     except Exception as exc:  # noqa: BLE001 - any config failure means no lead is opened on a guess
         raise EnsureError(f"cannot read ADE config for [lead_launch] ({type(exc).__name__}); no lead opened") from None
     table = eff.data.get("lead_launch")
@@ -1453,16 +1453,16 @@ def normalize_host(name: object) -> str | None:
     return short
 
 
-def local_host_name(env: Mapping[str, str] | None = None) -> str | None:
-    """This machine's short lowercase host name: `ADE_LOCAL_HOST` when set (as the fleet code honours it), else
-    `socket.gethostname()` (as `ade_fleet_router.local_host_name` reads it); None when it cannot be determined."""
-    explicit = (_env(env).get("ADE_LOCAL_HOST") or "").strip()
-    if explicit:
-        return normalize_host(explicit)  # a set but unusable override is refused, never replaced by a guess
+def local_host_name() -> str | None:
+    """This machine's short OS hostname, or None if it cannot be determined."""
     try:
         return normalize_host(socket.gethostname())
     except OSError:
         return None
+
+
+def is_hermes_provider(provider: str | None) -> bool:
+    return (provider or "").lower() == HERMES_PROVIDER
 
 
 def check_hermes_host(
@@ -1476,9 +1476,12 @@ def check_hermes_host(
     """Refuse (EnsureError) a Hermes launch whose target host is not in `[lead_launch].hosts` (operator ruling 2026-12-13:
     Hermes runs on bigmac only; a hermes/* Paseo agent on mac spawns an unmanaged Hermes gateway that breaks bigmac
     Telegram). A target host that cannot be determined is refused too. Any other provider passes untouched."""
-    if provider != HERMES_PROVIDER:
+    if not is_hermes_provider(provider):
         return
-    allowed = load_lead_hosts(env, root=root, home=home)
+    _check_hermes_target(target_host, load_lead_hosts(env, root=root, home=home))
+
+
+def _check_hermes_target(target_host: str | None, allowed: tuple[str, ...]) -> None:
     host = normalize_host(target_host)
     if host is None:
         raise EnsureError(f"hermes leads run only on {list(allowed)} (operator ruling 2026-12-13); target host "
@@ -1505,9 +1508,6 @@ def plan_lead_launch(
     cfg = load_lead_launch(env, root=root, home=home)
     return ["--provider", f"{cfg['provider']}/{cfg['model']}", "--thinking", cfg["thinking"], "--mode", cfg["mode"],
             "--label", "ade.kind=judgment", "--no-wait"]
-
-
-_REAL_PLAN = plan_lead_launch  # `ensure_repo_lead` checks the Hermes host before any fleet CAS only for this real planner
 
 
 def _flags_provider(flags: list[str]) -> str | None:
@@ -1768,11 +1768,13 @@ def _select_fleet_lead_host(
     fleet_host_selector: Callable[..., tuple[str, str]] | None = None,
     provider_hint: str | None = None,
     model_hint: str | None = None,
+    allowed_hosts: tuple[str, ...] | None = None,
+    resolved_local_host: str | None = None,
 ) -> tuple[str, str, bool]:
     """Select `(target_host, target_server_id, is_remote)` honoring `.ade/fleet.toml` `lead_host = 'local'`."""
     local_sid = _local_server_id_for_lead(env, home)
     explicit_host = (env.get("ADE_LOCAL_HOST") or "").strip()
-    local_host = explicit_host or "local"
+    local_host = (resolved_local_host if allowed_hosts is not None else explicit_host) or "local"
     repo_lead_host = "auto"
     try:
         fcfg = _load_sibling("ade_fleet_config")
@@ -1786,7 +1788,7 @@ def _select_fleet_lead_host(
             raise EnsureError(f"invalid .ade/fleet.toml in {cwd}: {exc}") from None
         except Exception:  # noqa: BLE001
             pass
-        if not explicit_host:
+        if allowed_hosts is None and not explicit_host:
             try:
                 cfg = fcfg.load_fleet_config()
                 detected = cfg.detect_local_host()
@@ -1800,12 +1802,16 @@ def _select_fleet_lead_host(
 
     if fleet_host_selector is not None:
         thost, tsrv = fleet_host_selector(repo, cwd)
-        return thost, tsrv, bool(tsrv and tsrv != local_sid and thost != local_host)
+        same_host = (normalize_host(thost) if allowed_hosts is not None else thost) == local_host
+        return thost, tsrv, bool(tsrv and tsrv != local_sid and not same_host)
 
     try:
         frouter = _load_sibling("ade_fleet_router")
         snap = frouter.load_fleet_snapshot()
         if snap.get("settings", {}).get("enabled"):
+            if allowed_hosts is not None:
+                snap = {**snap, "hosts": {name: cfg for name, cfg in snap["hosts"].items()
+                                          if name in allowed_hosts}}
             if provider_hint:
                 cands = [
                     {
@@ -1920,7 +1926,7 @@ def ensure_repo_lead(
 
     Hermes host guard (operator ruling 2026-12-13): a lead whose planned provider is `hermes` opens only when its target
     host is listed in `[lead_launch].hosts` (bigmac): the remote daemon's host for a remote fleet launch, else this
-    machine (`host_resolver(env)`, default `local_host_name`). The check runs before any `paseo run` and, on the fleet path,
+    machine (the OS hostname, or `host_resolver(env)` when injected). The check runs before any `paseo run` and, on the fleet path,
     before the standby/CAS steps; a dry run refuses the same way. Unknown host or missing `hosts`: refused.
 
     Everything runs under the per-repo lock that `finish`, `link` and `set` share, so two callers never open two leads: the
@@ -1936,13 +1942,9 @@ def ensure_repo_lead(
     sdir = state_dir if state_dir is not None else succ.default_state_dir(e)
     phome = home if home is not None else succ.default_home(e)
     rdir = repo_leads_dir if repo_leads_dir is not None else default_repo_leads_dir(sdir, e)
-    resolve_host = host_resolver if host_resolver is not None else local_host_name
 
-    def guard_host(provider: str | None, remote_target: str | None) -> None:
-        """Hermes host guard: the remote daemon's host when the launch is remote, else this machine's (fail closed)."""
-        if provider != HERMES_PROVIDER:
-            return
-        check_hermes_host(provider, remote_target if remote_target is not None else resolve_host(e), env=e)
+    def resolve_host() -> str | None:
+        return normalize_host(host_resolver(e)) if host_resolver is not None else local_host_name()
 
     def held_refusal(dead: str | None, st: str, src: Any, extra_ids: tuple[str, ...] = ()) -> dict[str, Any] | None:
         """A refusal result when the coordination authority holds `dead` or the repo's role (see `enrolled_hold`); EnsureError when
@@ -1962,7 +1964,7 @@ def ensure_repo_lead(
 
     def tell_identity(new_id: str, flags: list[str], remote_sel: str | None) -> bool | None:
         """After the lead is recorded (fleet path: committed and activated), queue it its own agent id; `None` when not due."""
-        if _flags_provider(flags) != "hermes":
+        if not is_hermes_provider(_flags_provider(flags)):
             return None
         fn = identify if identify is not None else (send_lead_identity if launch is _REAL_LAUNCH else None)
         return None if fn is None else bool(fn(new_id, paseo=paseo, remote_host=remote_sel, env=e))
@@ -2083,10 +2085,11 @@ def ensure_repo_lead(
         hint = dead_id if (dead_id and UUID_RE.fullmatch(dead_id)) else (e.get("PASEO_AGENT_ID") or NIL_UUID)
         fclient, fprobe = _probe_fleet_lead_client(clean, explicit_client=fleet_lead_client, env=e, home=phome)
         if fclient is not None:
-            if fprobe is not None and fprobe[2] is not None:
-                raise EnsureError(
-                    f"fleet lead authority unavailable for {clean} ({fprobe[2]}); refusing to bypass fleet CAS"
-                )
+            # Read-only check before planning. begin_lead_create re-reads authority before any write.
+            _seq, cur_rec, f_err = fprobe if fprobe is not None else fclient.get_lead(clean)
+            if f_err is not None:
+                raise EnsureError(f"fleet lead authority unavailable for {clean} ({f_err}); refusing to bypass fleet CAS")
+            cur_rec = cur_rec if isinstance(cur_rec, dict) else {}
             fleads = _load_sibling("ade_fleet_leads")
             local_sid = _local_server_id_for_lead(e, phome)
             inspect_owner = (
@@ -2095,47 +2098,67 @@ def ensure_repo_lead(
                 else _fleet_inspect_owner_fn(paseo=paseo, local_server_id=local_sid, local_inspect=inspect, env=e)
             )
             now_fn = fleet_now_ms if fleet_now_ms is not None else (lambda: int(time.time() * 1000))
-            t_host, t_srv, is_remote = _select_fleet_lead_host(
-                clean, where, env=e, home=phome, fleet_host_selector=fleet_host_selector
-            )
-            fleet_target = (t_host or "") if is_remote else None  # a remote launch is judged by THAT daemon's host
-            if plan is _REAL_PLAN:  # the real planner's provider is the config's: refuse before any read, CAS or standby
-                guard_host(load_lead_launch(e)["provider"], fleet_target)
-            if dry_run:
-                _seq, cur_rec, f_err = fprobe if fprobe is not None else fclient.get_lead(clean)
-                if f_err is not None:
-                    raise EnsureError(f"cannot read fleet lead authority for {clean} ({f_err}); refusing dry-run")
-                if isinstance(cur_rec, dict):
-                    f_state = cur_rec.get("state")
-                    cand = cur_rec.get("candidate") if isinstance(cur_rec.get("candidate"), dict) else None
-                    fence_dl = int(cand.get("fence_deadline_ms") or 0) if cand else 0
-                    if f_state in ("creating", "transferring") and now_fn() < fence_dl:
-                        return {
-                            "status": "in_progress",
-                            "repo": clean,
-                            "state": f_state,
-                            "epoch": cur_rec.get("epoch"),
-                            "fence_deadline_ms": fence_dl,
-                            "message": f"{clean} lead {f_state} already in progress (epoch {cur_rec.get('epoch')}); nothing opened",
-                        }
-                    if f_state in ("active", "transferring") and isinstance(cur_rec.get("owner"), dict):
-                        ost = inspect_owner(cur_rec["owner"])
-                        if ost == "live":
-                            aid = cur_rec["owner"]["agent_id"]
-                            return {
-                                "status": "live",
-                                "repo": clean,
-                                "lead": aid,
-                                "host": cur_rec["owner"].get("host"),
-                                "server_id": cur_rec["owner"].get("server_id"),
-                                "epoch": cur_rec.get("epoch"),
-                                "source": "fleet-leads",
-                                "message": f"{clean} already has a live fleet lead {aid[:7]} ({aid}) on {cur_rec['owner'].get('host')}; nothing opened",
-                            }
-                        if ost != "absent":
-                            raise EnsureError(f"fleet lead owner server unreachable ({ost}); failing closed")
+
+            def fleet_live(owner: dict[str, Any], epoch: int | None, source: str = "fleet-leads") -> dict[str, Any]:
+                aid = owner["agent_id"]
+                return {
+                    "status": "live",
+                    "repo": clean,
+                    "lead": aid,
+                    "host": owner.get("host"),
+                    "server_id": owner.get("server_id"),
+                    "epoch": epoch,
+                    "source": source,
+                    "message": f"{clean} already has a live fleet lead {aid[:7]} ({aid}) on {owner.get('host')}; nothing opened",
+                }
+
+            f_state = cur_rec.get("state")
+            cand = cur_rec["candidate"] if isinstance(cur_rec.get("candidate"), dict) else {}
+            fence_dl = int(cand.get("fence_deadline_ms") or 0)
+            if f_state in ("creating", "transferring") and now_fn() < fence_dl:
+                return {
+                    "status": "in_progress",
+                    "repo": clean,
+                    "state": f_state,
+                    "epoch": cur_rec.get("epoch"),
+                    "fence_deadline_ms": fence_dl,
+                    "message": f"{clean} lead {f_state} already in progress (epoch {cur_rec.get('epoch')}); nothing opened",
+                }
+            owner = cur_rec.get("owner")
+            if isinstance(owner, dict) and (f_state == "active" or (dry_run and f_state == "transferring")):
+                ost = inspect_owner(owner)
+                if ost == "live":
+                    return fleet_live(owner, cur_rec.get("epoch"))
+                if ost != "absent":
+                    if dry_run:
+                        raise EnsureError(f"fleet lead owner server unreachable ({ost}); failing closed")
+                    raise EnsureError(f"fleet lead creation fenced (owner_unreachable): "
+                                      f"owner server inspection returned {ost!r}; failing closed")
+
+            try:
                 flags = plan(clean, cwd=where, lead_hint=hint, env=e)
-                guard_host(_flags_provider(flags), fleet_target)
+                provider = _flags_provider(flags)
+                hermes = is_hermes_provider(provider)
+                allowed = load_lead_hosts(e) if hermes else None
+                local_host = resolve_host() if hermes else None
+                t_host, t_srv, is_remote = _select_fleet_lead_host(
+                    clean, where, env=e, home=phome, fleet_host_selector=fleet_host_selector,
+                    provider_hint=HERMES_PROVIDER if hermes else None,
+                    allowed_hosts=allowed, resolved_local_host=local_host,
+                )
+                if allowed is not None:
+                    if is_remote and normalize_host(t_host) not in allowed and local_host in allowed:
+                        t_host, t_srv, is_remote = local_host, local_sid, False
+                    _check_hermes_target(t_host if is_remote else local_host, allowed)
+                    if not is_remote:  # record the same OS hostname used to authorize the local launch
+                        t_host = local_host
+            except EnsureError:
+                # A live predecessor still covers an expired transfer even when this caller cannot launch.
+                # When launch is allowed, begin_lead_create retains the fenced rollback to that predecessor.
+                if not dry_run and f_state == "transferring" and isinstance(owner, dict) and inspect_owner(owner) == "live":
+                    return fleet_live(owner, cur_rec.get("epoch"))
+                raise
+            if dry_run:
                 return {
                     "repo": clean,
                     "predecessor": dead_id,
@@ -2161,18 +2184,8 @@ def ensure_repo_lead(
             )
             bstatus = begin_res.get("status")
             if bstatus in ("already_active", "rolled_back"):
-                owner = begin_res["owner"]
-                aid = owner["agent_id"]
-                return {
-                    "status": "live",
-                    "repo": clean,
-                    "lead": aid,
-                    "host": owner.get("host"),
-                    "server_id": owner.get("server_id"),
-                    "epoch": begin_res.get("epoch"),
-                    "source": "fleet-leads" if bstatus == "already_active" else "fleet-leads-rollback",
-                    "message": f"{clean} already has a live fleet lead {aid[:7]} ({aid}) on {owner.get('host')}; nothing opened",
-                }
+                source = "fleet-leads" if bstatus == "already_active" else "fleet-leads-rollback"
+                return fleet_live(begin_res["owner"], begin_res.get("epoch"), source)
             if bstatus == "in_progress":
                 return {
                     "status": "in_progress",
@@ -2187,8 +2200,6 @@ def ensure_repo_lead(
                     f"fleet lead creation fenced ({bstatus}): {begin_res.get('error') or 'CAS conflict or unreachable owner'}"
                 )
 
-            flags = plan(clean, cwd=where, lead_hint=hint, env=e)
-            guard_host(_flags_provider(flags), fleet_target)  # an injected planner's flags; the real one was checked pre-CAS
             brief = lead_brief(clean, where, dead_id, state)
             out: dict[str, Any] = {"repo": clean, "predecessor": dead_id, "predecessor_state": state, "cwd": where, "flags": flags}
             standby = standby_lead_brief(clean, where, attempt_id)
@@ -2258,7 +2269,9 @@ def ensure_repo_lead(
             }
 
         flags = plan(clean, cwd=where, lead_hint=hint, env=e)
-        guard_host(_flags_provider(flags), None)  # a local launch: this machine must be a Hermes host
+        provider = _flags_provider(flags)
+        if is_hermes_provider(provider):
+            check_hermes_host(provider, resolve_host(), env=e)
         brief = lead_brief(clean, where, dead_id, state)
         out = {"repo": clean, "predecessor": dead_id, "predecessor_state": state, "cwd": where, "flags": flags}
         if dry_run:

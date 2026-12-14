@@ -1175,7 +1175,7 @@ class Service:
                  quota_checker=None, net_resume_plist=None, net_resume_reloader=None, identity_resolver=None,
                  transcript_capturer=None, fleet_lead_client=None, fleet_host_selector=None,
                  fleet_now_ms=None, fleet_claims_dir=None, fleet_reports_dir=None, fleet_handoffs_dir=None,
-                 fleet_artifact_stager=None):
+                 fleet_artifact_stager=None, host_resolver=None):
         self.state = state.resolve()
         self.home = home.resolve()
         self._own_env = env is None
@@ -1188,6 +1188,7 @@ class Service:
         self.fleet_reports_dir = fleet_reports_dir
         self.fleet_handoffs_dir = fleet_handoffs_dir
         self.fleet_artifact_stager = fleet_artifact_stager
+        self.host_resolver = host_resolver
         self._paseo_env = None
         self._recovered_actor = None
         self.env = dict(os.environ if env is None else env)
@@ -1533,10 +1534,12 @@ class Service:
 
     def hermes_host_check(self, target_host=None):
         """Refuse (SessionError) a Hermes successor unless its host is in `[lead_launch].hosts` (operator ruling 2026-12-13:
-        bigmac only). `target_host` is a remote daemon's host; None means this machine (`ADE_LOCAL_HOST` of this Service's
-        env, else the short hostname). An undeterminable host or a missing `hosts` list is refused (fail closed)."""
+        bigmac only). `target_host` is a remote daemon's host; None uses this machine's OS hostname.
+        An undeterminable host or a missing `hosts` list is refused (fail closed)."""
         lead_of = _load_sibling('ade_lead_of')
-        host = lead_of.local_host_name(self.env) if target_host is None else target_host
+        host = target_host
+        if host is None:
+            host = self.host_resolver(self.env) if self.host_resolver is not None else lead_of.local_host_name()
         try:
             lead_of.check_hermes_host('hermes', host, env=self.env)
         except lead_of.EnsureError as exc:
@@ -1545,7 +1548,7 @@ class Service:
     def mode_plan(self, source, requested=None, *, target_provider=None, target_model=None, explicit_pi_model=None):
         plan = self._mode_plan(source, requested, target_provider=target_provider, target_model=target_model,
                                explicit_pi_model=explicit_pi_model)
-        if (source['Provider'] if target_provider is None else target_provider) == 'hermes':
+        if ((target_provider if target_provider is not None else source['Provider']) or '').lower() == 'hermes':
             # Operator ruling 2026-12-13: Hermes runs on bigmac ONLY (a hermes/* agent on mac breaks bigmac Telegram), so a
             # Hermes successor plan is refused before any creation unless this machine is a `[lead_launch].hosts` host.
             self.hermes_host_check()
@@ -1581,7 +1584,7 @@ class Service:
         catalog = {**row, 'modes': source.get('AvailableModes')} if same_provider else dict(row)
         # hermes (2026-12-13) has a verified unattended mode only for a Hermes lead replacing itself
         # (its own live AvailableModes are the evidence); it is never a cross-provider successor target.
-        if provider == 'hermes' and not same_provider:
+        if provider.lower() == 'hermes' and not same_provider:
             raise SessionError('supported unattended successor mode unavailable: hermes is a same-provider successor only')
         # Pi -> Pi same-provider (#1066) AND explicit cross-provider `--provider pi/<ns>/<model>` (#1102):
         # Pi exposes no selectable modes on Paseo (`AvailableModes == []`, `provider ls` modes empty/placeholder).
@@ -2648,7 +2651,7 @@ class Service:
                         model_hint=launch_source['Model'],
                     )
                     hermes_refusal = None
-                    if is_remote and launch_source['Provider'] == 'hermes':
+                    if is_remote and lead_of_mod.is_hermes_provider(launch_source['Provider']):
                         try:  # a Hermes successor moves only to a Hermes host (operator ruling 2026-12-13: bigmac only)
                             self.hermes_host_check(t_host or '')
                         except SessionError as exc:
