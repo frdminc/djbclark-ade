@@ -4130,6 +4130,16 @@ def _write_ledger_row(ledger_path: Path, *, rid: str = "fr-test-01", pool: str =
     return row
 
 
+@pytest.mark.parametrize("provider", ["hermes", "hermes-djbclark-ade"])
+def test_hermes_lead_providers_are_refused_for_workers(tmp_path, monkeypatch, provider):
+    _, run, calls = _frontier_launch_env(tmp_path, monkeypatch)
+    result = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--",
+                 "--provider", f"{provider}/anthropic:claude-opus-5-5", "--no-wait", "Review PR")
+    assert result.returncode == 1
+    assert "Hermes providers are reserved for repo leads" in result.stderr
+    assert calls() == []
+
+
 def test_frontier_label_without_reservation_is_refused_with_exact_reserve_command(tmp_path, monkeypatch):
     _, run, calls = _frontier_launch_env(tmp_path, monkeypatch)
     res = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--",

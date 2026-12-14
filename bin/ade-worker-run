@@ -88,7 +88,6 @@ from typing import NamedTuple
 
 import ade_claims
 import ade_mcp_on_demand as mcpod
-from ade_lead_profiles import is_hermes_provider
 import ade_lead_succession as succ  # bin/ is sys.path[0] for a script run by path or through a symlink
 import ade_ws_names as wsn
 import ade_herdr_lead as hl  # `--lead herdr` / `none` / a pane id: the Herdr pane's bound Paseo agent (a Herdr session has no $PASEO_AGENT_ID)
@@ -1838,8 +1837,6 @@ def plan_frontier_reservation(
     # Always screen billing/backend/account env overrides before any early non-frontier return (Round-4 MEDIUM-5).
     _check_launch_env_and_labels(options, strict_allowlist=False)
     is_frontier_kind, provider_spec, model_spec = _frontier_info_from_options(options)
-    if is_hermes_provider(provider_spec.partition("/")[0].lower()):
-        raise Refused("Hermes providers are reserved for repo leads")
     rid = (reservation_id or "").strip() or None
     if not is_frontier_kind and not rid and not provider_spec and not model_spec:
         return None
@@ -1847,6 +1844,8 @@ def plan_frontier_reservation(
         led, ra = _frontier_modules()
     except Exception as exc:  # noqa: BLE001 - fail closed if reservation enforcement modules cannot load
         raise Refused(f"cannot load frontier reservation modules, failing closed: {exc}") from exc
+    if ra.is_hermes_lead_provider(provider_spec.partition("/")[0].lower()):
+        raise Refused("Hermes providers are reserved for repo leads")
     verdict, target_pool, cls_err = ra.classify_frontier_consumer(
         provider_spec, model_spec, kind="frontier" if is_frontier_kind else None,
     )
