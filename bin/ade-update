@@ -116,6 +116,7 @@ or timeout, any other `git merge --ff-only` failure, `skill-everywhere` not foun
 result for a skill, the state file cannot be written).
 """
 import argparse
+import errno
 import fcntl
 import hashlib
 import json
@@ -870,15 +871,42 @@ def claude_link_can_move(dest, repo):
     """Real entries are backed up. Live symlinks must belong to an ADE checkout."""
     if not dest.is_symlink():
         return True
-    target = dest.parent / os.readlink(dest)
     try:
-        target = target.resolve(strict=True)
-    except FileNotFoundError:
-        return True
-    return target.is_relative_to(repo) or any(
-        (root / ".git").exists() and (root / "bin/ade-update").is_file() and (root / "skills").is_dir()
-        for root in target.parents
-    )
+        dest.stat()
+    except OSError as e:
+        if e.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+            return True
+        raise
+    first_hop = dest.parent / os.readlink(dest)
+    target = Path(os.path.normpath(first_hop))
+    if target.parts[-3:] != ("claude", dest.parent.name, dest.name):
+        return False
+    root = target.parents[2].resolve()
+    if first_hop.parent.resolve() != root / "claude" / dest.parent.name:
+        return False
+    return root == repo or ((root / ".git").exists() and (root / "bin/ade-update").is_file()
+                            and (root / "skills").is_dir())
+
+
+def install_claude_link(src, dest, backup):
+    if backup is not None:
+        backup.parent.mkdir(exist_ok=True)
+        dest.rename(backup)
+    try:
+        # Exclusive creation preserves any entry another installer puts here.
+        dest.symlink_to(src)
+    except FileExistsError:
+        raise
+    except OSError as link_error:
+        if backup is not None:
+            try:
+                dest.lstat()
+            except FileNotFoundError:
+                try:
+                    backup.rename(dest)
+                except OSError as restore_error:
+                    raise OSError(f"{link_error}; could not restore {backup}: {restore_error}") from link_error
+        raise
 
 
 def fix_claude_links(rep, repo):
@@ -904,9 +932,12 @@ def fix_claude_links(rep, repo):
                 dest = claude / Path(problem["path"]).relative_to(Path.home() / ".claude")
                 src = repo / "claude" / dest.relative_to(claude)
                 row = {"path": str(dest), "source": str(src)}
+                backup = None
                 try:
                     if claude.is_symlink() or dest.parent.is_symlink():
                         row["reason"] = "redirected target directory; inspect it"
+                    elif (repo / "claude").is_symlink() or src.parent.is_symlink():
+                        row["reason"] = "redirected source directory; inspect it"
                     elif not src.exists() or not src.resolve().is_relative_to(repo):
                         row["reason"] = "source missing or outside the checkout; inspect it"
                     elif not claude_link_can_move(dest, repo):
@@ -917,21 +948,19 @@ def fix_claude_links(rep, repo):
                             if backup_dir is None:
                                 if backup_parent.resolve() != backup_parent:
                                     raise OSError(f"redirected backup directory: {backup_parent}")
-                                backup_parent.mkdir(parents=True, exist_ok=True)
+                                backup_parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                                 stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
                                 backup_dir = Path(tempfile.mkdtemp(prefix=f"{stamp}-", dir=backup_parent))
-                                result["backup_dir"] = str(backup_dir)
                             backup = backup_dir / dest.relative_to(claude)
-                            backup.parent.mkdir(exist_ok=True)
-                            dest.rename(backup)
-                            result["backed_up"] += 1
-                            row["backup"] = str(backup)
-                        # Exclusive creation preserves any entry that appears after inspection or backup.
-                        dest.symlink_to(src)
+                        install_claude_link(src, dest, backup)
                 except (OSError, RuntimeError) as e:
                     row["reason"] = str(e)
                     failed = True
 
+                if backup is not None and (backup.is_symlink() or backup.exists()):
+                    result["backup_dir"] = str(backup_dir)
+                    result["backed_up"] += 1
+                    row["backup"] = str(backup)
                 backup_note = f" (backup: {row['backup']})" if "backup" in row else ""
                 if "reason" in row:
                     result["skipped"].append(row)
@@ -939,6 +968,12 @@ def fix_claude_links(rep, repo):
                 else:
                     result["changed"].append(row)
                     rep.say(f"linked: {dest} -> {src}{backup_note}")
+            if backup_dir is not None:
+                for kind_dir in backup_dir.iterdir():
+                    if not any(kind_dir.iterdir()):
+                        kind_dir.rmdir()
+                if not result["backed_up"]:
+                    backup_dir.rmdir()
         finally:
             os.close(lock)
     except (OSError, RuntimeError) as e:
@@ -1548,10 +1583,13 @@ def main(argv=None):
     if args.state is None:
         args.state = default_state(repo)
     here = Path(__file__).resolve().parent.parent
-    if here != canonical_repo():  # R5-3: the trust root is wherever the running ade-update resolves to
+    if not args.fix_links and here != canonical_repo():  # R5-3: trust root for the sibling skill-everywhere
         print(f"ade-update: warning: ade-update runs from {here}, not the canonical checkout {canonical_repo()}; "
               "its sibling skill-everywhere is the one that runs", file=sys.stderr)
     rep = Report(repo, os.path.expanduser(args.state), args.check)
+    if args.fix_links:
+        rep.d["mode"] = "fix-links"
+        del rep.d["state_file"]
     try:
         code = fix_claude_links(rep, repo) if args.fix_links else update(rep, args, repo)
     except Stop as s:
