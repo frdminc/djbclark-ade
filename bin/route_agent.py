@@ -134,6 +134,8 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from ade_lead_profiles import is_hermes_provider  # noqa: E402
 try:
     import ade_config  # versioned config and isolated legacy routing override
     from ade_mcp_on_demand import is_task_profile
@@ -1066,7 +1068,8 @@ def pi_unaccepted_services(path: Path | None = None, *, role: str | None = None)
 
 def is_never_routed(name: str) -> bool:
     """Whether automatic routing excludes the service in every repository."""
-    return is_task_profile(name) or name in OPERATOR_GATED or (name in NEVER_ROUTE and name not in REPO_SCOPED)
+    return (is_hermes_provider(name) or is_task_profile(name) or name in OPERATOR_GATED
+            or (name in NEVER_ROUTE and name not in REPO_SCOPED))
 
 
 def candidate_block(svc: Service, quota: dict[str, Any] | None, scope_repo: str | None, *,
@@ -1087,6 +1090,8 @@ def candidate_block(svc: Service, quota: dict[str, Any] | None, scope_repo: str 
     `scope_repo` is the repository of the slice's --cwd (`repo_of`), never read from a slice name."""
     if is_task_profile(svc.name) or is_task_profile(svc.acp_agent):
         return f"{svc.name}: per-task MCP provider profile"
+    if is_hermes_provider(svc.name) or is_hermes_provider(svc.acp_agent):
+        return f"{svc.name}: Hermes is reserved for repo leads"
     if svc.name in OPERATOR_GATED:
         return f"{svc.name}: operator-gated (manual only)"
     if role:

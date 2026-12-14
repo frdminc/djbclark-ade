@@ -6657,3 +6657,47 @@ def test_finish_post_accept_still_rejects_safety_and_invalid_model_drift(setup, 
     assert native.archived == 0
     assert native.rows[PRED]['Archived'] is False
 
+
+
+PILOT_PROVIDER = 'hermes-djbclark-ade'
+
+
+def _named_hermes_setup(setup, *, repo='djbclark-ade', box='LEAD', host='bigmac'):
+    service, native, checkpoint = _hermes_setup(setup, host=host)
+    native.rows[PRED]['Labels'] = {'ade.repo': repo, 'ade.box': box}
+    native.providers.append({**HERMES_ROW, 'provider': PILOT_PROVIDER})
+    native.model_catalogs[PILOT_PROVIDER] = ['anthropic:claude-opus-5-5']
+    return service, native, checkpoint
+
+
+def test_pilot_handoff_uses_named_profile_and_verifies_auto_accept(setup, monkeypatch):
+    service, native, checkpoint = _named_hermes_setup(setup)
+    record = service.handoff(checkpoint, quiesced=True)
+    assert run_args(native)[run_args(native).index('--provider') + 1] == (
+        PILOT_PROVIDER + '/anthropic:claude-opus-5-5'
+    )
+    assert record['thinking'] == 'high'
+    assert record['mode_plan']['provider'] == PILOT_PROVIDER
+    assert record['mode_plan']['mechanism'] == 'control'
+    assert '--mode' not in run_args(native)
+    options = {'auto_accept': False}
+    monkeypatch.setattr(service, 'hermes_successor_options', lambda *_: options)
+    with pytest.raises(ss.SessionError, match='unattended mode not verified'):
+        accept(service, record, Path(record['record']))
+    options['auto_accept'] = True
+    assert accept(service, record, Path(record['record']))['status'] == 'acknowledged'
+
+
+def test_pilot_handoff_refuses_mac_before_launch(setup):
+    service, native, checkpoint = _named_hermes_setup(setup, host='mac')
+    with pytest.raises(ss.SessionError, match="target host 'mac' refused"):
+        service.handoff(checkpoint, quiesced=True)
+    assert native.created == 0
+
+
+@pytest.mark.parametrize('repo,box', [('elsewhere', 'LEAD'), ('djbclark-ade', 'WORKER')])
+def test_named_hermes_refuses_other_repos_and_workers(setup, repo, box):
+    service, native, checkpoint = _named_hermes_setup(setup, repo=repo, box=box)
+    with pytest.raises(ss.SessionError, match='matching enrolled repo lead'):
+        service.handoff(checkpoint, quiesced=True, requested_provider=PILOT_PROVIDER + '/anthropic:claude-opus-5-5')
+    assert native.created == 0

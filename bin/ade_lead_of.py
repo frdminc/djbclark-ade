@@ -62,6 +62,7 @@ from typing import Any, Callable, Mapping
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from ade_lead_profiles import is_hermes_profile, is_hermes_provider, profile_launch  # noqa: E402
 import ade_lead_succession as succ  # noqa: E402
 import ade_paseo_client as paseo_client  # noqa: E402
 import ade_ws_names as ws_names  # noqa: E402
@@ -1396,7 +1397,6 @@ def _launch_env(env: Mapping[str, str] | None) -> dict[str, str]:
 
 LEAD_LAUNCH_KEYS = ("provider", "model", "thinking", "mode")
 _LEAD_LAUNCH_TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/@+-]*")
-HERMES_PROVIDER = "hermes"
 # A short host name as `[lead_launch].hosts` lists it and as the host guard compares it: lowercase, no domain part.
 LEAD_HOST_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
 # Placeholders that name no host: a target that resolves only to one of these is refused (fail closed).
@@ -1461,10 +1461,6 @@ def local_host_name() -> str | None:
         return None
 
 
-def is_hermes_provider(provider: str | None) -> bool:
-    return (provider or "").lower() == HERMES_PROVIDER
-
-
 def check_hermes_host(
     provider: str | None,
     target_host: str | None,
@@ -1491,6 +1487,17 @@ def _check_hermes_target(target_host: str | None, allowed: tuple[str, ...]) -> N
                           f"refused; no lead opened")
 
 
+def lead_launch_for_repo(
+    repo: str, env: Mapping[str, str] | None = None, *, root: Path | None = None, home: Path | None = None,
+) -> dict[str, str]:
+    cfg = load_lead_launch(env, root=root, home=home)
+    try:
+        cfg.update(profile_launch(repo, root=root) or {})
+    except (OSError, ValueError) as exc:
+        raise EnsureError(f"cannot read lead profile registry: {exc}; no lead opened") from None
+    return cfg
+
+
 def plan_lead_launch(
     repo: str,
     *,
@@ -1505,8 +1512,9 @@ def plan_lead_launch(
     Operator 2026-12-13: all repo leads are Hermes agents (Paseo provider `hermes`); workers and slices still route through
     `route_agent.py` and `[routing].never_route` keeps `hermes` out of them. `cwd` and `lead_hint` are unused (kept so the
     planner hook of `ensure_repo_lead` keeps its signature); `repo` only labels the failure."""
-    cfg = load_lead_launch(env, root=root, home=home)
-    return ["--provider", f"{cfg['provider']}/{cfg['model']}", "--thinking", cfg["thinking"], "--mode", cfg["mode"],
+    cfg = lead_launch_for_repo(repo, env, root=root, home=home)
+    mode_flags = [] if is_hermes_profile(cfg["provider"]) else ["--mode", cfg["mode"]]
+    return ["--provider", f"{cfg['provider']}/{cfg['model']}", "--thinking", cfg["thinking"], *mode_flags,
             "--label", "ade.kind=judgment", "--no-wait"]
 
 

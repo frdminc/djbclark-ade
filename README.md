@@ -112,3 +112,5 @@ branch so inventory changes cannot conflict with open PRs. To inspect a local ch
 
 [Old way versus new way](docs/old-way-new-way.md) compares legacy skills with native Paseo,
 records plugin advice, and defines the Linux/macOS cross-host handoff acceptance checks.
+
+See [Hermes repo lead profiles](docs/hermes-lead-profiles.md) for the pilot registry and provider generator.

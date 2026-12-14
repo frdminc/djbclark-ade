@@ -280,7 +280,7 @@ fable_lead = true
 
 [lead_launch]
 # How `bin/ade-lead-of ensure` opens a repo lead (operator 2026-12-13: "we want to move all LEADs to be hermes agents").
-# One table, so a model change is a one-line edit. Flags: `--provider PROVIDER/MODEL --thinking T --mode M`. Proven live
+# Enrolled repos in config/lead-profiles.toml override the provider and optionally the model. For the built-in provider, flags: `--provider PROVIDER/MODEL --thinking T --mode M`. Proven live
 # 2026-12-13: `paseo run --new-workspace local --cwd ~/src/aiuse --provider hermes/anthropic:claude-opus-5-5
 # --thinking high --mode full-access` created a Hermes lead. Never a worker/slice route: `[routing].never_route` keeps hermes.
 provider = "hermes"

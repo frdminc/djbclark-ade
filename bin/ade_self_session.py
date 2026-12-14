@@ -1546,15 +1546,19 @@ class Service:
             raise SessionError(f'hermes successor refused: {str(exc).removesuffix("; no lead opened")}') from None
 
     def mode_plan(self, source, requested=None, *, target_provider=None, target_model=None, explicit_pi_model=None):
+        from ade_lead_profiles import is_hermes_provider
+
         plan = self._mode_plan(source, requested, target_provider=target_provider, target_model=target_model,
                                explicit_pi_model=explicit_pi_model)
-        if ((target_provider if target_provider is not None else source['Provider']) or '').lower() == 'hermes':
+        if is_hermes_provider(source['Provider'] if target_provider is None else target_provider):
             # Operator ruling 2026-12-13: Hermes runs on bigmac ONLY (a hermes/* agent on mac breaks bigmac Telegram), so a
             # Hermes successor plan is refused before any creation unless this machine is a `[lead_launch].hosts` host.
             self.hermes_host_check()
         return plan
 
     def _mode_plan(self, source, requested=None, *, target_provider=None, target_model=None, explicit_pi_model=None):
+        from ade_lead_profiles import is_hermes_profile
+
         if target_model is None and explicit_pi_model is not None:
             target_model = explicit_pi_model
         # Same-provider succession evaluates the predecessor's live native AvailableModes IDs.
@@ -1581,6 +1585,11 @@ class Service:
             except SessionError as err:
                 if not (defer_bare_pi_unknown and str(err).startswith('unknown model ')):
                     raise
+        if is_hermes_profile(provider):
+            if requested is not None:
+                raise SessionError('named Hermes profiles use ACP Auto Accept; select another provider for restrictive mode')
+            return {'status': 'ready', 'provider': provider, 'mode_id': None, 'mechanism': 'control',
+                    'evidence': 'configured-acp-auto-accept', 'provider_options': {'auto_accept': True}}
         catalog = {**row, 'modes': source.get('AvailableModes')} if same_provider else dict(row)
         # hermes (2026-12-13) has a verified unattended mode only for a Hermes lead replacing itself
         # (its own live AvailableModes are the evidence); it is never a cross-provider successor target.
@@ -1638,7 +1647,19 @@ class Service:
             self.validate_target_model(provider, target_model)
         return plan
 
+    def hermes_successor_options(self, successor, provider):
+        pc = _load_sibling('ade_paseo_client')
+        try:
+            snap = pc.PaseoClient(paseo_home=self.home, env=self.env).inspect_agent(successor, cli_shape=False)
+        except pc.DaemonError:
+            raise SessionError('Hermes successor provider options unavailable') from None
+        if snap.get('id') != successor or snap.get('provider') != provider:
+            raise SessionError('Hermes successor options identity mismatch')
+        return snap.get('options')
+
     def verify_successor(self, record, *, allow_failed=False, post_accept=False):
+        from ade_lead_profiles import is_hermes_profile
+
         verifier = self.verifier
         if verifier is None:
             verifier = _paseo_yolo().verify_unattended_snapshot
@@ -1682,6 +1703,10 @@ class Service:
             if row.get('AvailableModes') != []:
                 raise SessionError('Pi modeless catalog changed; preserve predecessor')
             return row
+        if is_hermes_profile(record['provider']):
+            # The CLI inspect view omits effective provider options. Read the
+            # exact successor's full snapshot before accepting the handoff.
+            row = {**row, 'options': self.hermes_successor_options(record['successor'], record['provider'])}
         checked = verifier(record['mode_plan'], row)
         if not checked.get('ok'):
             raise SessionError('successor unattended mode not verified')
@@ -2017,6 +2042,8 @@ class Service:
                 allow_scarce_pool=False, allow_public_checkpoint=False, predecessor=None, worktrees=None,
                 requested_goal=None, requested_reason=None, work_profile=None, auto_route_best=False,
                 scope_profile=None, window_exception=None, headless=False, migrate_host='local'):
+        from ade_lead_profiles import is_hermes_profile, is_hermes_provider, profile_launch
+
         requester = self.actor()
         predecessor = requester if predecessor is None else ident(predecessor)
         cross_agent = predecessor != requester
@@ -2314,7 +2341,7 @@ class Service:
             if (not isinstance(source.get('Provider'), str) or not source['Provider']
                     or not isinstance(source.get('Model'), str) or source['Model'] in ('', '-', 'default')):
                 raise SessionError('concrete predecessor provider/model unavailable')
-            if cross_agent:
+            if cross_agent or (is_hermes_provider(source['Provider']) and not self.env.get('PASEO_WORKSPACE_ID')):
                 workspace, placement = self._predecessor_workspace(predecessor, source)
             else:
                 workspace = self.env.get('PASEO_WORKSPACE_ID')
@@ -2341,11 +2368,6 @@ class Service:
                         break
                     except SessionError:
                         continue
-            route = (
-                (self.route_successor(route_kind, excluded, cwd, role=effective_role)
-                 if effective_role else self.route_successor(route_kind, excluded, cwd))
-                if route_kind else None
-            )
             launch_source = source
             auto_route = None
             quota_reroute = None
@@ -2354,7 +2376,32 @@ class Service:
             chk_cap = 8 * 1024 * 1024 if enrolled_role is not None else 1024 * 1024
             project_lead = structured_project_lead(source, src_labels, chain_id)
             lead_floor = project_lead or ade_lifecycle.is_lead_role(effective_role)
-            if route:
+            repo = src_labels.get('ade.repo') or chain_labels.get('ade.repo')
+            try:
+                enrolled_profile = profile_launch(repo) if project_lead and isinstance(repo, str) else None
+            except (OSError, ValueError) as exc:
+                raise SessionError(f'cannot read lead profile registry: {exc}') from None
+            named_target = explicit_provider[0] if explicit_provider else source['Provider']
+            if is_hermes_profile(named_target) and (not enrolled_profile or named_target != enrolled_profile['provider']):
+                raise SessionError('named Hermes providers require the matching enrolled repo lead')
+            if enrolled_profile and explicit_provider is None and (route_kind or work_profile is not None or auto_route_best):
+                raise SessionError('an enrolled Hermes lead uses its repo profile; omit automatic routing flags')
+            route = (
+                (self.route_successor(route_kind, excluded, cwd, role=effective_role)
+                 if effective_role else self.route_successor(route_kind, excluded, cwd))
+                if route_kind else None
+            )
+            configured_launch = None
+            if enrolled_profile and explicit_provider is None:
+                lead_of = _load_sibling('ade_lead_of')
+                try:
+                    configured_launch = lead_of.lead_launch_for_repo(repo, self.env)
+                except lead_of.EnsureError as exc:
+                    raise SessionError(str(exc)) from None
+                target_provider, target_model = configured_launch['provider'], configured_launch['model']
+                launch_source = {**source, 'Provider': target_provider, 'Model': target_model}
+                plan = self.mode_plan(source, requested_mode, target_provider=target_provider, target_model=target_model)
+            elif route:
                 if requested_mode is not None:
                     raise SessionError('routed Pi handoff cannot preserve a restrictive mode')
                 launch_source = {**source, 'Provider': 'pi', 'Model': route['model']}
@@ -2581,6 +2628,7 @@ class Service:
                 raise SessionError('automatic handoff requires judgment and high effort; remove or raise --thinking')
             thinking = (
                 explicit_thinking
+                or (configured_launch['thinking'] if configured_launch else None)
                 or (route.get('thinking') if route else None)
                 or (auto_route.get('thinking') if auto_route else None)
             )
@@ -2929,8 +2977,15 @@ class Service:
                     f'{common} check-scope {record_arg} --work-profile PROFILE with the new profile. '
                     'If it reports that an upgrade is required, get an eligible route before expanded work. '
                 )
+            hermes_identity = ''
+            if is_hermes_profile(launch_source['Provider']):
+                hermes_identity = (
+                    'Hermes may omit PASEO_AGENT_ID from tool shells. Read your own full ID from the successor field '
+                    'of this transaction after the creation receipt is saved. Set PASEO_AGENT_ID to that ID for each '
+                    'ADE tool call including accept and finish. If the field is empty, wait for the receipt. '
+                )
             prompt = (
-                f'Self-handoff {token}. {mode_instruction}'
+                f'Self-handoff {token}. {mode_instruction}{hermes_identity}'
                 f'Read checkpoint {prompt_checkpoint}. Transaction {prompt_record}. Do not write project files yet.{wt_note}{goal_note} '
                 f'Write your own nonsecret JSON acknowledgement at {prompt_ack_path} '
                 'containing token, checkpoint_sha256, head and next_action; head must equal the '
