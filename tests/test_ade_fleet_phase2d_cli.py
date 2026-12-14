@@ -948,17 +948,23 @@ def test_fleet_hermes_lead_on_the_remote_bigmac_opens_from_mac(tmp_path: Path):
     assert launches and launches[0][1].startswith("hermes/")
 
 
-def test_fleet_hermes_lead_falls_back_to_local_bigmac_when_mac_is_selected(tmp_path: Path):
-    res, store, launches = _fleet_hermes_ensure(tmp_path, local=("bigmac", "srv_BIGMAC"), target=("mac", "srv_MAC"))
+@pytest.mark.parametrize("provider", ["hermes", "hermes-demo"])
+def test_fleet_hermes_lead_falls_back_to_local_bigmac_when_mac_is_selected(tmp_path: Path, provider):
+    res, store, launches = _fleet_hermes_ensure(
+        tmp_path, local=("BigMac.local", "srv_BIGMAC"), target=("mac", "srv_MAC"),
+        plan=lambda *a, **k: ["--provider", f"{provider}/model"],
+    )
     assert res.get("status") == "opened" and res["host"] == "bigmac" and res["server_id"] == "srv_BIGMAC", res
-    assert store.get_lead("demo")[1]["owner"]["host"] == "bigmac" and len(launches) == 1
+    assert store.get_lead("demo")[1]["owner"]["host"] == "bigmac"
+    assert launches == [["--provider", f"{provider}/model"]]
 
 
 @pytest.mark.parametrize("target", [("", "srv_X"), ("vps-hub", "srv_VPS")])
-def test_fleet_custom_hermes_plan_refused_before_any_cas_on_mac(tmp_path: Path, target):
+@pytest.mark.parametrize("provider", ["Hermes", "Hermes-Demo"])
+def test_fleet_custom_hermes_plan_refused_before_any_cas_on_mac(tmp_path: Path, target, provider):
     res, store, launches = _fleet_hermes_ensure(
         tmp_path, local=("mac", "srv_MAC"), target=target,
-        plan=lambda *a, **k: ["--provider", "Hermes/model"],
+        plan=lambda *a, **k: ["--provider", f"{provider}/model"],
     )
     assert "refused" in res.get("error", ""), res
     assert store.get_lead("demo") == (0, None, None) and launches == []

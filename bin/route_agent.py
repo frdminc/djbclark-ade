@@ -1067,7 +1067,8 @@ def pi_unaccepted_services(path: Path | None = None, *, role: str | None = None)
 
 def is_hermes_lead_provider(name: str) -> bool:
     """Keep the Hermes namespace out of routing even when profiles are discovered live."""
-    return name == "hermes" or name.startswith("hermes-")
+    provider = name.lower()
+    return provider == "hermes" or provider.startswith("hermes-")
 
 
 def is_never_routed(name: str) -> bool:

@@ -1169,8 +1169,9 @@ def test_registered_repo_uses_profile_and_model_override(tmp_path):
     assert flags[:2] == ["--provider", "hermes-pilot/anthropic:other-model"]
     flags = lead_of.plan_lead_launch("another", cwd="/c", lead_hint=A, env=env, root=root, home=home)
     assert flags[:2] == ["--provider", "hermes/m"]
+    lead_of.check_hermes_host("Hermes-Pilot", "BigMac.local", env=env, root=root, home=home)
     with pytest.raises(lead_of.EnsureError, match="target host 'mac' refused"):
-        lead_of.check_hermes_host("hermes-pilot", "mac", env=env, root=root, home=home)
+        lead_of.check_hermes_host("Hermes-Pilot", "mac", env=env, root=root, home=home)
 
 
 def test_shipped_pilot_inherits_lead_model(tmp_path):

@@ -1397,6 +1397,7 @@ def _launch_env(env: Mapping[str, str] | None) -> dict[str, str]:
 
 LEAD_LAUNCH_KEYS = ("provider", "model", "thinking", "mode")
 _LEAD_LAUNCH_TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/@+-]*")
+HERMES_PROVIDER = "hermes"
 # A short host name as `[lead_launch].hosts` lists it and as the host guard compares it: lowercase, no domain part.
 LEAD_HOST_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
 # Placeholders that name no host: a target that resolves only to one of these is refused (fail closed).
