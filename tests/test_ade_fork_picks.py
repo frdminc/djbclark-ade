@@ -108,7 +108,12 @@ GOOD_SHA = "a" * 40
 def test_shipped_registry_is_valid():
     entries = fp.load_registry()
     by_id = {e["id"]: e for e in entries}
-    assert len(by_id) == 66
+    assert len(by_id) == 67
+    hermes_timeout = by_id["paseo-hermes-acp-startup-timeout"]
+    assert hermes_timeout["pr"] == 10811
+    assert hermes_timeout["status"] == "queued"
+    assert hermes_timeout["targets"] == ["desktop-build-13"]
+    assert hermes_timeout["trial_required"] is True
     messaging = by_id["paseo-agent-message-queue-defaults"]
     assert messaging["commit"] == "b26c8fc52c70bef5175a74c061a1cd1be5d6c897"
     assert messaging["status"] == "carried"

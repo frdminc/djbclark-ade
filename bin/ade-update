@@ -55,12 +55,6 @@ Steps, in order:
    upstream-only skills; apply pulls first, so it reports them with their fix. `CLAUDE.md` is a property of the
    checkout (symlink state), not of upstream, and is not evaluated at the upstream revision.
 
-`--fix-links` runs separately from the update steps. It creates the missing Claude links and repairs links
-to removed destinations or another ADE checkout. It preserves displaced entries in a private timestamped
-directory under `~/.local/state/djbclark-ade/link-backups/` and reports the backup path. A live foreign
-symlink or a redirected target directory requires manual inspection. JSON `link_fixes` lists changed and
-skipped paths and the backup count. The mode does not fetch, change settings, or run skill-everywhere.
-Exit 10 means a link still needs attention, and exit 4 means a filesystem or checkout error.
 3a. Compare `.claude/helpers/graft-hooks.cjs` with `~/.claude/helpers/graft-hooks.cjs`. In the canonical
    checkout, --check reports missing/differing copies with the fix command; apply backs up the old copy
    as `*.bak-<UTC stamp>` and atomically replaces it with a regular file, mode 0755. Bytes come from
@@ -105,6 +99,13 @@ Exit 10 means a link still needs attention, and exit 4 means a filesystem or che
    (written by the updater before fragments, or by hand) counts no fragment as already shown, so an install
    upgraded by the old updater still gets its fragments once. Then the new HEAD is written to the
    state file (temp file beside, `os.replace`), unless a skill link stayed unresolved.
+
+`--fix-links` runs separately from the update steps. It creates the missing Claude links and repairs links
+to removed destinations or another ADE checkout. It preserves displaced entries in a private timestamped
+directory under `~/.local/state/djbclark-ade/link-backups/` and reports the backup path. A live foreign
+symlink or a redirected target directory requires manual inspection. JSON `link_fixes` lists changed and
+skipped paths and the backup count. The mode does not fetch, change settings, or run skill-everywhere.
+Exit 10 means a link still needs attention, and exit 4 means a filesystem or checkout error.
 
 Exit codes: 0 current (and nothing wrong), 10 behind (--check) or a skill link (a link skill-everywhere leaves alone included, on the first run), CLAUDE.md or
 ~/.claude link or graft helper copy is missing/unresolved, or a ~/.local/bin tool link (3d) is missing/stale (--check) or
