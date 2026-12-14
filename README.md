@@ -42,7 +42,14 @@ read [AGENTS.md](AGENTS.md) (`CLAUDE.md` links to it) first; this page is the ma
 ~/src/djbclark-ade/bin/skill-everywhere --all           # every public, private and site skill
 ~/src/djbclark-ade/bin/ade-update --check               # report only; exit 10 when behind
 ~/src/djbclark-ade/bin/ade-update                       # fast-forward, relink skills, link repo tools onto PATH, check links, print the changelog delta
+~/src/djbclark-ade/bin/ade-update --fix-links           # repair Claude commands, agents and hooks from this checkout
 ```
+
+Run `--fix-links` after the canonical checkout is current. It creates the missing links and repairs dangling
+links and links into other ADE checkouts. It moves displaced files, directories, and symlinks to a private
+timestamped directory under `~/.local/state/djbclark-ade/link-backups/`. The text and `--json` reports include
+the backup paths. A live foreign symlink or a redirected target directory is reported for inspection (exit 10).
+The mode works independently of Git updates, Claude settings, and skill installation.
 
 Repo tools named bare in the instructions (`git-commit-own`, `load-watch`, `agent-id`: the `BIN_LINKS` table in
 `bin/ade-update`) are linked as `~/.local/bin/<name>` -> the canonical checkout's `bin/<name>` by `ade-update`; it never

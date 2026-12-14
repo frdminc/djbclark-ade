@@ -84,6 +84,10 @@ Handling each exit:
 - `10` with skill rows: `~/src/djbclark-ade/bin/skill-everywhere --check NAME` shows the
   missing client; a row the script leaves alone is a real directory or another
   installer's link, so report it and do not overwrite it.
+- `10` with Claude command, agent, or hook links: on the current canonical checkout,
+  run `~/src/djbclark-ade/bin/ade-update --fix-links`. It backs up any displaced entries
+  under `~/.local/state/djbclark-ade/link-backups/` and reports live foreign links for
+  inspection. It repairs links independently of the update and settings steps.
 - `10` with a bin-link row: a regular file or foreign symlink sits at
   `~/.local/bin/<tool>`; report it with the printed fix, never overwrite it. A tool
   listed as skipped is not in this checkout yet.

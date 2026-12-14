@@ -286,6 +286,86 @@ def test_missing_claude_link_is_reported_with_the_fix(env):
     assert r.returncode == 0, r.stdout + r.stderr
 
 
+def test_fix_links_backs_up_existing_entries_and_leaves_live_foreign_symlinks(env):
+    hooks = ("borrowed", "dangling", "directory", "file", "foreign")
+    env.publish({"claude/commands/new.md": "new\n", **{f"claude/hooks/{name}": name for name in hooks}})
+    sh("git", "pull", "-q", "--ff-only", cwd=env.machine)
+    claude = env.home / ".claude"
+    installed = claude / "hooks"
+    installed.mkdir(parents=True)
+    (installed / "file").write_text("keep this file")
+    (installed / "directory").mkdir()
+    (installed / "directory" / "data").write_text("keep this directory")
+    (installed / "dangling").symlink_to("gone")
+    foreign = env.tmp / "foreign"
+    foreign.write_text("keep this link")
+    (installed / "foreign").symlink_to(foreign)
+    other_checkout = env.seed
+    (other_checkout / "bin").mkdir()
+    (other_checkout / "bin/ade-update").touch()
+    (installed / "borrowed").symlink_to(other_checkout / "claude/hooks/borrowed")
+    backup_parent = env.home / ".local/state/djbclark-ade/link-backups"
+
+    for flags in [("--check",), (), ("--fix-links", "--check")]:
+        run = env.run(*flags, "--json")
+        assert run.returncode == (2 if "--fix-links" in flags else 10), run.stdout + run.stderr
+        assert not backup_parent.exists()
+        assert not (claude / "commands").exists()
+        assert (installed / "file").read_text() == "keep this file"
+        assert (installed / "dangling").readlink() == Path("gone")
+
+    run = env.run("--fix-links", "--json")
+    assert run.returncode == 10, run.stdout + run.stderr
+    result = json.loads(run.stdout)["link_fixes"]
+    assert result["backed_up"] == 4
+    backup = Path(result["backup_dir"])
+    assert backup.parent == backup_parent
+    assert (backup / "hooks/file").read_text() == "keep this file"
+    assert (backup / "hooks/directory/data").read_text() == "keep this directory"
+    assert (backup / "hooks/dangling").readlink() == Path("gone")
+    assert (backup / "hooks/borrowed").readlink() == other_checkout / "claude/hooks/borrowed"
+    assert {Path(row["path"]).name for row in result["changed"]} == {"new.md", *hooks} - {"foreign"}
+    assert [row["path"] for row in result["skipped"]] == [str(installed / "foreign")]
+    assert (installed / "foreign").readlink() == foreign
+    for row in result["changed"]:
+        assert Path(row["path"]).readlink() == Path(row["source"])
+
+    run = env.run("--fix-links", "--json")
+    assert run.returncode == 10, run.stdout + run.stderr
+    assert json.loads(run.stdout)["link_fixes"]["changed"] == []
+    assert list(backup_parent.iterdir()) == [backup]
+    (installed / "foreign").unlink()
+    assert env.run("--fix-links").returncode == 0
+    assert env.run("--check").returncode == 0
+
+
+def test_fix_links_rejects_noncanonical_checkouts_and_redirected_paths(env):
+    env.publish({"claude/hooks/hook.py": "hook\n"})
+    sh("git", "pull", "-q", "--ff-only", cwd=env.machine)
+    redirected = env.tmp / "outside"
+    redirected.mkdir()
+    claude = env.home / ".claude"
+    claude.symlink_to(redirected, target_is_directory=True)
+    run = env.run("--fix-links", repo=env.seed)
+    assert run.returncode == 2
+    run = env.run("--fix-links", "--json")
+    assert run.returncode == 10, run.stdout + run.stderr
+    assert "redirected target directory" in json.loads(run.stdout)["link_fixes"]["skipped"][0]["reason"]
+    assert list(redirected.iterdir()) == []
+
+
+def test_fix_links_skips_sources_that_resolve_outside_the_checkout(env):
+    outside = env.tmp / "outside.py"
+    outside.touch()
+    source = env.machine / "claude/hooks/hook.py"
+    source.parent.mkdir(parents=True)
+    source.symlink_to(outside)
+    run = env.run("--fix-links", "--json")
+    assert run.returncode == 10, run.stdout + run.stderr
+    assert "outside the checkout" in json.loads(run.stdout)["link_fixes"]["skipped"][0]["reason"]
+    assert not (env.home / ".claude").exists()
+
+
 def test_missing_skill_link_is_linked_on_apply_and_only_reported_on_check(env):
     env.skills({"alpha": [["claude", "missing"], ["codex", "linked"]]})
     r = env.run("--check")

@@ -894,3 +894,17 @@ upstream = "https://github.com/getpaseo/paseo/pull/12946"
 trial_required = false
 order = 136
 notes = "2026-12-10: Option A client terminal-disconnect fix (frdminc:fix/client-terminal-subscriptions-11562 @ 16f7fc40b25dfe024089a45be6b632efaea01846, MERGEABLE on upstream/main 4f65e6b3c); carried in Fork 13 via 502cf935b + c8d6950f6 + 899c1c2a0."
+
+[[pick]]
+id = "paseo-hermes-acp-startup-timeout"
+component = "paseo"
+repo = "getpaseo/paseo"
+pr = 10811
+expected_head = "d7e1b8cbf2ddeae8aca0dcb603e4d4654001691d"
+intent = "allow Hermes ACP up to 30 seconds to initialize on cold starts"
+target = "desktop-build-13"
+status = "queued"
+upstream = "https://github.com/getpaseo/paseo/pull/10811"
+trial_required = true
+order = 137
+notes = "2026-12-14: upstream PR conflicts with main. Trial on the Fork 13 base before inclusion, and refresh the expected head if the PR is rebased. vps-hub still uses Fork 11 via paseo-nix; verify Hermes on that host after an updated Linux build is deployed (queue 157)."
