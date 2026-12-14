@@ -228,30 +228,36 @@ def read_basic_memory_projects(home: Path) -> tuple[list[tuple[str, Path]], str 
 
 # ---------------------------------------------------------------- file & store discovery
 
-def _collect_md_files(root: Path, *, recursive: bool = True) -> list[Path]:
-    """Return sorted Markdown files under root without following directory symlinks or entering hidden dirs."""
+def _collect_md_files(root: Path, *, recursive: bool = True) -> tuple[list[Path], list[str]]:
+    """Return (sorted Markdown files, traversal errors) without following dir symlinks or entering hidden dirs."""
     if not root.is_dir():
-        return []
+        return [], []
     found: list[Path] = []
+    errors: list[str] = []
     if not recursive:
         try:
             entries = sorted(root.iterdir(), key=lambda p: p.name)
-        except OSError:
-            return []
+        except OSError as exc:
+            return [], [f"{scrub(str(root))}: {exc.strerror or type(exc).__name__}"]
         for entry in entries:
             if entry.name.startswith("."):
                 continue
             if entry.suffix.lower() == ".md" and not entry.is_dir():
                 found.append(entry)
-        return found
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        return found, errors
+
+    def _on_walk_error(exc: OSError) -> None:
+        bad = getattr(exc, "filename", None) or str(root)
+        errors.append(f"{scrub(str(bad))}: {exc.strerror or type(exc).__name__}")
+
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False, onerror=_on_walk_error):
         dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
         base = Path(dirpath)
         for fn in sorted(filenames):
             if fn.startswith(".") or not fn.lower().endswith(".md"):
                 continue
             found.append(base / fn)
-    return found
+    return found, errors
 
 
 def discover_default_stores(home: Path) -> tuple[list[StoreSpec], int, list[str]]:
@@ -269,7 +275,8 @@ def discover_default_stores(home: Path) -> tuple[list[StoreSpec], int, list[str]
     if hermes_dir.is_dir():
         real = os.path.realpath(hermes_dir)
         seen_real.add(real)
-        md_files = _collect_md_files(hermes_dir, recursive=False)
+        md_files, walk_errs = _collect_md_files(hermes_dir, recursive=False)
+        errors.extend(walk_errs)
         if md_files:
             caps: dict[str, tuple[int, str, str]] = {}
             for fn in ("MEMORY.md", "USER.md"):
@@ -285,7 +292,7 @@ def discover_default_stores(home: Path) -> tuple[list[StoreSpec], int, list[str]
                 file_caps=caps,
                 top_level_only=True,
             ))
-        else:
+        elif not walk_errs:
             skipped_empty += 1
 
     # 2. Basic Memory configured projects (<home>/.basic-memory/config.json)
@@ -299,9 +306,11 @@ def discover_default_stores(home: Path) -> tuple[list[StoreSpec], int, list[str]
         if real in seen_real:
             continue
         seen_real.add(real)
-        md_files = _collect_md_files(proj_path, recursive=True)
+        md_files, walk_errs = _collect_md_files(proj_path, recursive=True)
+        errors.extend(walk_errs)
         if not md_files:
-            skipped_empty += 1
+            if not walk_errs:
+                skipped_empty += 1
             continue
         stores.append(StoreSpec(
             name=f"basic-memory:{proj_name}",
@@ -327,9 +336,11 @@ def discover_default_stores(home: Path) -> tuple[list[StoreSpec], int, list[str]
             if real in seen_real:
                 continue
             seen_real.add(real)
-            md_files = _collect_md_files(mem_dir, recursive=True)
+            md_files, walk_errs = _collect_md_files(mem_dir, recursive=True)
+            errors.extend(walk_errs)
             if not md_files:
-                skipped_empty += 1
+                if not walk_errs:
+                    skipped_empty += 1
                 continue
             stores.append(StoreSpec(
                 name=f"claude:{proj_dir.name}",
@@ -374,7 +385,8 @@ def resolve_explicit_stores(raw_inputs: list[str], home: Path) -> tuple[list[Sto
             matched_dirs = [m for m in matches if m.is_dir()]
             matched_files = [m for m in matches if not m.is_dir()]
             for d in matched_dirs:
-                files = _collect_md_files(d, recursive=True)
+                files, walk_errs = _collect_md_files(d, recursive=True)
+                errors.extend(walk_errs)
                 key = (os.path.realpath(d), tuple(os.path.realpath(f) for f in files))
                 if key in seen_keys:
                     continue
@@ -417,7 +429,8 @@ def resolve_explicit_stores(raw_inputs: list[str], home: Path) -> tuple[list[Sto
             continue
         if p.is_dir():
             is_hermes = os.path.realpath(p) == os.path.realpath(home / ".hermes" / "memories")
-            files = _collect_md_files(p, recursive=not is_hermes)
+            files, walk_errs = _collect_md_files(p, recursive=not is_hermes)
+            errors.extend(walk_errs)
             key = (os.path.realpath(p), tuple(os.path.realpath(f) for f in files))
             if key in seen_keys:
                 continue
@@ -767,6 +780,23 @@ def _git_store_history(
     total_line_churn = lines_added + lines_deleted
     forgetting_ratio = round(lines_deleted / total_line_churn, 4) if total_line_churn > 0 else None
     commits_in_window = len(commits_seen)
+    if commits_in_window == 0:
+        # Ensure an untracked/gitignored directory inside an enclosing repo falls back to mtime metrics.
+        ls_res = _run_git(top_real, "ls-files", "-z", "--", *pathspecs)
+        tracked_match = (
+            ls_res is not None
+            and ls_res.returncode == 0
+            and any(_matches_md(p) for p in ls_res.stdout.split("\0") if p)
+        )
+        if not tracked_match:
+            hist_res = _run_git(top_real, "log", "-n", "50", "--no-renames", "--name-only", "-z", "--format=", "--", *pathspecs)
+            hist_match = (
+                hist_res is not None
+                and hist_res.returncode == 0
+                and any(_matches_md(p.lstrip("\n")) for p in hist_res.stdout.split("\0") if p.lstrip("\n"))
+            )
+            if not hist_match:
+                return None
     append_only = (
         commits_in_window >= 2
         and lines_added > 0
@@ -798,7 +828,11 @@ def evaluate_store(spec: StoreSpec, cfg: EvalConfig, now: float) -> tuple[dict[s
     errors: list[str] = []
     today = datetime.datetime.fromtimestamp(now, tz=datetime.timezone.utc).date()
 
-    files = spec.files if spec.files is not None else _collect_md_files(spec.root, recursive=True)
+    if spec.files is not None:
+        files = spec.files
+    else:
+        files, walk_errs = _collect_md_files(spec.root, recursive=not spec.top_level_only)
+        errors.extend(walk_errs)
 
     total_entries = 0
     dated_entries = 0

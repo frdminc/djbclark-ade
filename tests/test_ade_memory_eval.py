@@ -390,6 +390,95 @@ def test_usage_and_unreadable_errors(tmp_path: Path):
     assert any("not a regular file" in e for e in data["errors"])
 
 
+def test_unreadable_directory_propagates_traversal_error(tmp_path: Path):
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        return
+
+    # 1. Explicit store with an unreadable subdirectory still evaluates readable sibling and exits 3.
+    store = tmp_path / "partial-store"
+    sub = store / "locked"
+    sub.mkdir(parents=True)
+    (store / "ok.md").write_text("---\ndate: 2026-12-10\n---\nReadable\n")
+    (sub / "hidden.md").write_text("---\ndate: 2025-01-01\n---\nLocked\n")
+
+    # 2. Completely unreadable explicit store must exit 3 (never healthy exit 0).
+    locked_root = tmp_path / "locked-root"
+    locked_root.mkdir()
+    (locked_root / "secret.md").write_text("---\ndate: 2025-01-01\n---\nLocked\n")
+
+    # 3. Default discovery with an unreadable Claude memory dir must exit 3 and not count as empty.
+    home = tmp_path / "home"
+    claude_mem = home / ".claude" / "projects" / "-Users-locked" / "memory"
+    claude_mem.mkdir(parents=True)
+    (claude_mem / "note.md").write_text("---\ndate: 2026-12-10\n---\nLocked\n")
+
+    sub.chmod(0o000)
+    locked_root.chmod(0o000)
+    claude_mem.chmod(0o000)
+    try:
+        rc1, out1, _ = _run_cli(["--home", str(tmp_path / "no-home"), "--json", str(store)])
+        assert rc1 == me.EXIT_ERROR
+        d1 = json.loads(out1)
+        assert d1["stores"][0]["file_count"] == 1
+        assert d1["summary"]["error_count"] >= 1
+
+        rc2, out2, _ = _run_cli(["--home", str(tmp_path / "no-home"), "--json", str(locked_root)])
+        assert rc2 == me.EXIT_ERROR
+        d2 = json.loads(out2)
+        assert d2["summary"]["error_count"] >= 1
+
+        rc3, out3, _ = _run_cli(["--home", str(home), "--json"])
+        assert rc3 == me.EXIT_ERROR
+        d3 = json.loads(out3)
+        assert d3["summary"]["error_count"] >= 1
+        assert d3["summary"]["skipped_empty_stores"] == 0
+    finally:
+        sub.chmod(0o755)
+        locked_root.chmod(0o755)
+        claude_mem.chmod(0o755)
+
+
+def test_untracked_store_inside_git_repo_uses_mtime_fallback(tmp_path: Path):
+    repo = tmp_path / "enclosing-repo"
+    _init_git(repo)
+    (repo / "README.md").write_text("repo root\n")
+    (repo / ".gitignore").write_text("local-mem/\n")
+    _git(repo, "add", "README.md", ".gitignore", ts=NOW - 20 * DAY)
+    _git(repo, "commit", "-m", "init enclosing repo", ts=NOW - 20 * DAY)
+
+    # Untracked/gitignored store inside enclosing git repo must fall back to mtime_size_trend.
+    untracked = repo / "local-mem"
+    untracked.mkdir()
+    for i in range(4):
+        p = untracked / f"old_{i}.md"
+        p.write_text("---\ndate: 2025-01-01\n---\nOld fact\n")
+        os.utime(p, (NOW - 150 * DAY, NOW - 150 * DAY))
+    for i in range(2):
+        p = untracked / f"new_{i}.md"
+        p.write_text("---\ndate: 2026-12-10\n---\nNew fact\n")
+        os.utime(p, (NOW - 2 * DAY, NOW - 2 * DAY))
+
+    rc, out, _ = _run_cli(["--home", str(tmp_path / "no-home"), "--json", str(untracked)])
+    assert rc == me.EXIT_WARN
+    st = json.loads(out)["stores"][0]
+    assert st["forgetting"]["method"] == "mtime_size_trend"
+    assert st["forgetting"]["append_only_suspected"] is True
+    assert "append_only_suspected" in {w["code"] for w in st["warnings"]}
+
+    # Contrast: a genuinely tracked store with only older commits outside window stays method=git.
+    tracked = repo / "tracked-mem"
+    tracked.mkdir()
+    (tracked / "note.md").write_text("---\ndate: 2026-12-10\n---\nTracked note\n")
+    _git(repo, "add", "tracked-mem/note.md", ts=NOW - 200 * DAY)
+    _git(repo, "commit", "-m", "old tracked memory commit", ts=NOW - 200 * DAY)
+
+    rc2, out2, _ = _run_cli(["--home", str(tmp_path / "no-home"), "--window-days", "30", "--json", str(tracked)])
+    assert rc2 == me.EXIT_OK
+    st2 = json.loads(out2)["stores"][0]
+    assert st2["forgetting"]["method"] == "git"
+    assert st2["forgetting"]["commits_in_window"] == 0
+
+
 def test_wrapper_end_to_end_is_strictly_readonly(tmp_path: Path):
     home = tmp_path / "home"
     mem = home / ".hermes" / "memories"
