@@ -30,10 +30,11 @@ def hook_config(names):
 def test_parity_checks_shared_sources_and_client_registrations(tmp_path, monkeypatch):
     home = tmp_path / "home"
     repo = tmp_path / "repo"
+    monkeypatch.delenv("PI_CODING_AGENT_DIR", raising=False)
     source = write(parity.instructions_path(home), "# Home rules\n")
     for rel in ("AGENTS.md", "CLAUDE.md", ".claude/CLAUDE.md"):
         link(home / rel, source)
-    names = ("archived_send_gate.py", "adversary_marker_gate.py")
+    names = ("archived_send_gate.py", "adversary_marker_gate.py", "secret_read_gate.py")
     for name in names:
         hook = write(repo / "claude/hooks" / name, "# hook")
         link(home / ".claude/hooks" / name, hook)
@@ -41,7 +42,7 @@ def test_parity_checks_shared_sources_and_client_registrations(tmp_path, monkeyp
     link(home / ".claude/agents/adversary.md", agent)
     claude_hooks = hook_config(names)
     codex_hooks = {"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{
-        "type": "command", "command": f"python3 {repo}/claude/hooks/secret_read_gate.py",
+        "type": "command", "command": f"python3 {home}/.claude/hooks/secret_read_gate.py",
     }]}]}}
     monkeypatch.setattr(parity.installer, "_selected_claude_hooks", lambda *_: claude_hooks["hooks"])
     monkeypatch.setattr(parity.installer, "_codex_groups", lambda *_: codex_hooks["hooks"])
@@ -57,6 +58,12 @@ def test_parity_checks_shared_sources_and_client_registrations(tmp_path, monkeyp
                         subprocess.CompletedProcess(a[0], 0, "gsed (GNU sed) 4.9", ""))
     report = parity.check("srv_target", parity.PROVIDERS, home=home, repo=repo, clock=lambda: 1000)
     assert report["ok"]
+    gate = home / ".claude/hooks/secret_read_gate.py"
+    gate.unlink()
+    assert parity.check("srv_target", ["codex"], home=home, repo=repo)["missing"] == [
+        "codex:hook-file:secret_read_gate.py",
+    ]
+    link(gate, repo / "claude/hooks/secret_read_gate.py")
     claude_settings.write_text(json.dumps(claude_hooks | {"disableAllHooks": True}))
     disabled = parity.check("srv_target", ["claude"], home=home, repo=repo)
     assert "claude:hook-registrations" in disabled["missing"]

@@ -150,16 +150,24 @@ def _selected_claude_hooks(root: Path, home: Path) -> dict:
     return hooks
 
 
+def _hook_source(path: Path, home: Path, root: Path) -> Path:
+    shared = home / ".claude/hooks"
+    checkout = home / "src/djbclark-ade"
+    if path.is_relative_to(shared):
+        return root / "claude/hooks" / path.relative_to(shared)
+    if path.is_relative_to(checkout):
+        return root / path.relative_to(checkout)
+    raise ParityInstallError(f"unexpected managed hook location: {path.name}")
+
+
 def _claude_hook_files(hooks: dict, home: Path, root: Path) -> dict[Path, Path]:
     files = {}
     for groups in hooks.values():
         for group in groups:
             for handler in group["hooks"]:
                 script, _ = claude_settings.hook_key(handler["command"], str(home))
-                if script.startswith("~/.claude/hooks/"):
-                    files[home / script[2:]] = root / "claude/hooks" / Path(script).name
-                elif script.startswith("~/src/djbclark-ade/"):
-                    files[home / script[2:]] = root / script.removeprefix("~/src/djbclark-ade/")
+                path = home / script.removeprefix("~/")
+                files[path] = _hook_source(path, home, root)
     return files
 
 
@@ -237,7 +245,7 @@ def _codex_groups(root: Path, home: Path) -> dict:
     return result
 
 
-def _codex_hook_identity(command: str) -> tuple[Path, tuple[str, ...]] | None:
+def _codex_hook_identity(command: str, *, resolve: bool = True) -> tuple[Path, tuple[str, ...]] | None:
     try:
         parts = shlex.split(command)
     except ValueError:
@@ -245,8 +253,22 @@ def _codex_hook_identity(command: str) -> tuple[Path, tuple[str, ...]] | None:
     if parts and Path(parts[0]).name in {"python3", "python"}:
         parts = parts[1:]
     if parts and Path(parts[0]).is_absolute():
-        return Path(parts[0]).resolve(), tuple(parts[1:])
+        path = Path(parts[0])
+        return (path.resolve() if resolve else path), tuple(parts[1:])
     return None
+
+
+def _codex_hook_files(hooks: dict, home: Path, root: Path) -> dict[Path, Path]:
+    files = {}
+    for groups in hooks.values():
+        for group in groups:
+            for handler in group["hooks"]:
+                target = _codex_hook_identity(handler["command"], resolve=False)
+                if target is None:
+                    raise ParityInstallError("canonical Codex hook has no absolute executable")
+                path, _ = target
+                files[path] = _hook_source(path, home, root)
+    return files
 
 
 def _codex_additions(existing: dict, desired: dict) -> dict:
@@ -274,7 +296,7 @@ def _codex_additions(existing: dict, desired: dict) -> dict:
     return additions
 
 
-def _codex_update(root: Path, home: Path) -> tuple[Path, bytes | None, bytes | None]:
+def _codex_update(root: Path, home: Path, *, desired: dict | None = None) -> tuple[Path, bytes | None, bytes | None]:
     config = _destination(home / ".codex/config.toml", home)
     json_path = _destination(home / ".codex/hooks.json", home)
     raw = _read(config)
@@ -290,7 +312,8 @@ def _codex_update(root: Path, home: Path) -> tuple[Path, bytes | None, bytes | N
     features = cfg.get("features", {})
     if isinstance(features, dict) and features.get("hooks") is False:
         raise ParityInstallError(f"Codex native hooks are disabled in {config}")
-    desired = _codex_groups(root, home)
+    if desired is None:
+        desired = _codex_groups(root, home)
     using_inline = any(event != "state" for event in inline)
     if json_raw is not None and not using_inline:
         additions = _codex_additions(hooks, desired)
@@ -318,8 +341,13 @@ def _codex_update(root: Path, home: Path) -> tuple[Path, bytes | None, bytes | N
     return config, raw, new
 
 
+def _pi_home(home: Path) -> Path:
+    override = os.environ.get("PI_CODING_AGENT_DIR")
+    return Path(override).expanduser() if override else home / ".pi/agent"
+
+
 def _pi_update(root: Path, home: Path) -> tuple[Path, bytes | None, bytes | None]:
-    path = _destination(home / ".pi/agent/settings.json", home)
+    path = _destination(_pi_home(home) / "settings.json", home)
     raw = _read(path)
     settings = _json_object(raw, path)
     extensions = settings.get("extensions", [])

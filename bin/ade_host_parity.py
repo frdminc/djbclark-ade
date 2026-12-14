@@ -79,10 +79,12 @@ def check(server_id: str, providers, *, home: Path | None = None,
         default_dir = home / ".claude"
         try:
             desired = installer._selected_claude_hooks(repo, home)
+            files = installer._claude_hook_files(desired, home, repo)
         except (OSError, ValueError):
             desired = {}
+            files = {}
         # Named profiles use the same shared hook files as the default profile.
-        for dest, source in installer._claude_hook_files(desired, home, repo).items():
+        for dest, source in files.items():
             if not _targets(dest, source):
                 missing.add(f"claude:hook-file:{dest.name}")
         # Named accounts can have their own settings and instruction discovery.
@@ -105,7 +107,11 @@ def check(server_id: str, providers, *, home: Path | None = None,
     if "codex" in providers:
         codex = home / ".codex"
         try:
-            _, _, pending_hooks = installer._codex_update(repo, home)
+            desired = installer._codex_groups(repo, home)
+            for dest, source in installer._codex_hook_files(desired, home, repo).items():
+                if not _targets(dest, source):
+                    missing.add(f"codex:hook-file:{dest.name}")
+            _, _, pending_hooks = installer._codex_update(repo, home, desired=desired)
             registered = pending_hooks is None
         except (OSError, ValueError):
             registered = False
@@ -114,10 +120,7 @@ def check(server_id: str, providers, *, home: Path | None = None,
         if not (codex / "AGENTS.md").is_file():
             missing.add("codex:instructions")
     if "pi" in providers:
-        if pi_home is None:
-            override = os.environ.get("PI_CODING_AGENT_DIR")
-            pi_home = Path(override).expanduser() if override else home / ".pi/agent"
-        available = _pi_extensions(home, repo, pi_home)
+        available = _pi_extensions(home, repo, pi_home or installer._pi_home(home))
         missing.update(f"pi:extension:{name}" for name in set(PI_EXTENSIONS) - available)
     return {"schema": SCHEMA, "server_id": server_id, "observed_at": int(clock()),
             "providers": providers, "ok": not missing, "missing": sorted(missing)}

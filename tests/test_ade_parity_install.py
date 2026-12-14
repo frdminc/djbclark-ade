@@ -15,6 +15,7 @@ import ade_parity_install as parity  # noqa: E402
 
 @pytest.fixture
 def seat(tmp_path, monkeypatch):
+    monkeypatch.delenv("PI_CODING_AGENT_DIR", raising=False)
     home = tmp_path / "home"
     (home / "src").mkdir(parents=True)
     (home / "src/djbclark-ade").symlink_to(ROOT)
@@ -99,6 +100,20 @@ def test_external_codex_hooks_and_existing_pi_links_stay_in_place(seat):
     assert parsed["Stop"][0]["hooks"][0]["command"] == "custom"
     assert "secret_read_gate.py" in json.dumps(parsed["PreToolUse"])
     assert pi.read_text() == '{"defaultModel":"keep"}'
+
+
+def test_installer_updates_only_the_configured_pi_home(seat, monkeypatch):
+    home, prefix, instructions = seat
+    custom = home / "custom-pi"
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(custom))
+    default = write(home / ".pi/agent/settings.json", '{"defaultModel":"untouched"}')
+
+    parity.provision(ROOT, home, prefix, instructions, [], apply=True)
+
+    assert default.read_text() == '{"defaultModel":"untouched"}'
+    assert set(json.loads((custom / "settings.json").read_text())["extensions"]) == {
+        str(ROOT / f"pi-extensions/{name}/index.mjs") for name in parity.PI_EXTENSIONS
+    }
 
 
 def test_known_archive_gate_matcher_expands_without_changing_other_hooks(seat):
