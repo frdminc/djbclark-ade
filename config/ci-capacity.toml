@@ -1,6 +1,8 @@
 # Shared CI runner capacity fallback policy (2026-12-01).
 # Read by `bin/ci_capacity_fallback.py` (`bin/ci-capacity-fallback` and `bin/load-watch ci fallback`).
 # See `docs/ci-runners.md` and `docs/approval-window.md`.
+# This config governs automated capacity fallback. Direct WarpBuild workflows for
+# private organization repositories use their own runner and budget settings.
 schema_version = 1
 
 [hosted]

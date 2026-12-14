@@ -2,7 +2,7 @@
 name: ci-resources
 description: >-
   Pick and operate CI runners on this machine and remotely: GitHub Actions,
-  WarpBuild fallback, Forgejo CI, and confirming whether a run actually
+  WarpBuild for private CI and public fallback, Forgejo CI, and confirming whether a run actually
   executed instead of failing silently. For local VMs and containers (Kiri,
   Apple container, Tart, Orchard, Try Omarchy, or remote Hyades podman), route to
   vm-and-containers; for load/slot admission rules themselves, use watch.
@@ -18,13 +18,15 @@ Heavy builds and full test suites run on CI first (`load-watch ci decide <dir> r
 
 | Need | Pick | Why & reference |
 | --- | --- | --- |
-| macOS arm64 heavy build (bottle, desktop) | GitHub `macos-26` (free, public repos); WarpBuild `warp-macos-26-arm64-6x` **fallback only** on outage or 3 vCPU/7 GB OOM (`docs/ci-runners.md`) | Free on public repos; WarpBuild is fallback-only (operator ruling 2026-11-25) |
-| Linux x64 CI (general) | GitHub `ubuntu-latest` (WarpBuild `warp-ubuntu-2404-x64-4x` **fallback only** when GitHub runners fail/stall) | Free on public repos; zero local Mac load |
-| MIT / SIPB container builds & `*.sipb.cloud` deploys | Forgejo/Hyades (`hyades-podman`, legacy alias `hyades-docker`, plus `forgejo-ci`) | Public MIT hosting, x86_64 `podman`/`buildah` runner |
+| macOS arm64 CI (bottle, desktop) | Private org repo: WarpBuild `warp-macos-26-arm64-6x`. Public repo: GitHub `macos-26`, with WarpBuild fallback on outage or 3 vCPU/7 GB OOM | Use versioned labels and verify the runner started |
+| Linux x64 CI (general) | Private org repo: WarpBuild `warp-ubuntu-2404-x64-4x`. Public repo: GitHub `ubuntu-latest`, with WarpBuild fallback on runner failure | Free public runner by default |
+| MIT / SIPB container builds and `*.sipb.cloud` deploys | Private recovered repos: plan builds on WarpBuild and verify registry and deployment access separately | `forgejo.mit.edu/djbclark/*` is treated as lost as of 2026-12-14. Recovery uses local history and private `frdminc` repositories |
 | Local Linux Docker, Compose, `buildx`, `Forge`, k3s, `kiri machine` | [`../kiri/SKILL.md`](../kiri/SKILL.md) (`kiri`, default `docker` context on `bigmac`) | Fast shared microVM (~2.5 ms start; keeps `8180`/`4432` off Caddy `80`/`443`) |
 | Offline root Linux gate (`~/src/cfengine-all`), per-container VM isolation | [`../apple-container/SKILL.md`](../apple-container/SKILL.md) (`container --network none`) | Hardware microVM per container; `bgrun` wraps with `bgrun-container-guard` |
 | macOS VMs (`state1-vm`) or full kernel/systemd Linux VMs | [`../tart/SKILL.md`](../tart/SKILL.md) (`tart` + loopback TLS Orchard) | Apple Silicon has no nested virt for CI macOS VMs |
 | GUI Arch/Omarchy Linux desktop, or opportunistic local `linux/aarch64` + `systemd` + `pacman` checks (when already up) | [`../try-omarchy/SKILL.md`](../try-omarchy/SKILL.md) (`Try Omarchy.app`, probe with `bin/ade-try-omarchy-status`) | VirGL GPU acceleration; probe read-only and never auto-launch unasked; trusted code only |
+
+Use WarpBuild only for read-only jobs without secrets or protected environments. Estimate direct workflow spend against the USD 10/month organization target and set job timeouts, concurrency and runner-group access before enabling jobs. The automated fallback dispatcher retains its own spend and approval checks.
 
 ## Confirm a run really executed
 
@@ -33,6 +35,6 @@ Heavy builds and full test suites run on CI first (`load-watch ci decide <dir> r
 
 ## References
 
-- [`../../docs/ci-runners.md`](../../docs/ci-runners.md) — runner label mapping, WarpBuild fallback policy, spend guardrails, and `bin/ci-capacity-fallback` (`config/ci-capacity.toml`).
+- [`../../docs/ci-runners.md`](../../docs/ci-runners.md) — runner label mapping, private CI and public fallback policy, spend guardrails, and `bin/ci-capacity-fallback` (`config/ci-capacity.toml`).
 - [`../vm-and-containers/SKILL.md`](../vm-and-containers/SKILL.md) — cross-runtime decision matrix, `vmnet`/Tailscale coexistence, and `ports.yml` `80`/`443` vs `8180`/`4432` rules.
 - `~/src/cfengine-all/AGENTS.md` ("Linux gate") and `~/src/cfengine-all/docs/local-ci-containers-vs-tart.md` — measured Linux gate timings and coexistence proofs.
