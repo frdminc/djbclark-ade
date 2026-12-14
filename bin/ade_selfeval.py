@@ -519,8 +519,49 @@ def collect_completion_gaps(home: Path, now: float, window_s: float, statuses: l
     source = SourceStatus("agent-report-completion", str(root))
     statuses.append(source)
     gaps = []
+    associations: dict[Path, Path] = {}
+    journal = home / ".local/state/djbclark-ade/completion-notice/sent.jsonl"
+    receipts = read_jsonl("completion-notice-sent", journal, statuses)
+    for row in receipts:
+        relative, msg_id, sent_ns = row.get("report"), row.get("id"), row.get("time_ns")
+        if not isinstance(relative, str) or "\x00" in relative or not isinstance(msg_id, str) or not SAFE_ID_RE.fullmatch(msg_id):
+            continue
+        relative = Path(relative)
+        if relative.is_absolute() or len(relative.parts) != 2 or ".." in relative.parts:
+            continue
+        if type(sent_ns) is not int or not 0 < sent_ns < 2**63 or sent_ns / 1e9 > now + SKEW_S:
+            continue
+        report = root / relative
+        name = row.get("marker", report.name + ".done")
+        if not isinstance(name, str) or "\x00" in name or name in ("", ".", "..", report.name) or "/" in name:
+            continue
+        marker = report.with_name(name)
+        associations[marker] = report
+        if not recent_completion(now, sent_ns / 1e9, window_s):
+            continue
+        try:
+            if report.parent.is_symlink():
+                continue
+            try:
+                marker_stat = marker.lstat()
+            except FileNotFoundError:
+                marker_stat = None
+            if marker_stat is not None and stat.S_ISREG(marker_stat.st_mode):
+                continue
+            version = row.get("report_mtime_ns")
+            round_prefix = marker.name + ".r"
+            if type(version) is int and any(
+                version <= old.lstat().st_mtime_ns <= sent_ns
+                for old in report.parent.glob("*.r*")
+                if old.name.startswith(round_prefix) and old.name[len(round_prefix):].isdigit() and old.is_file()
+            ):
+                continue  # a marker for this receipt was already rotated for a new round
+            gaps.append(report_gap("notice-without-done", report, msg_id, sent_ns / 1e9))
+        except OSError as exc:
+            record_completion_error(source, exc)
+
     try:
-        for marker in sorted(root.glob("*/*.done")):
+        for marker in sorted(set(root.glob("*/*.done")) | associations.keys()):
             if marker.parent.is_symlink():
                 continue
             try:
@@ -531,7 +572,7 @@ def collect_completion_gaps(home: Path, now: float, window_s: float, statuses: l
                 with open_completion_file(marker) as f:
                     if f.read(10) == b"NO-REPORT:":
                         continue
-                report = marker.with_suffix("")
+                report = associations.get(marker, marker.with_suffix(""))
                 try:
                     final = final_report(report)
                 except FileNotFoundError:
@@ -546,40 +587,6 @@ def collect_completion_gaps(home: Path, now: float, window_s: float, statuses: l
             source.state = "absent"
     except OSError as exc:
         record_completion_error(source, exc)
-
-    journal = home / ".local/state/djbclark-ade/completion-notice/sent.jsonl"
-    receipts = read_jsonl("completion-notice-sent", journal, statuses)
-    for row in receipts:
-        relative, msg_id, sent_ns = row.get("report"), row.get("id"), row.get("time_ns")
-        if not isinstance(relative, str) or "\x00" in relative or not isinstance(msg_id, str) or not SAFE_ID_RE.fullmatch(msg_id):
-            continue
-        relative = Path(relative)
-        if relative.is_absolute() or len(relative.parts) != 2 or ".." in relative.parts:
-            continue
-        if type(sent_ns) is not int or not 0 < sent_ns < 2**63 or not recent_completion(now, sent_ns / 1e9, window_s):
-            continue
-        report = root / relative
-        try:
-            if report.parent.is_symlink():
-                continue
-            marker = report.with_name(report.name + ".done")
-            try:
-                marker_stat = marker.lstat()
-            except FileNotFoundError:
-                marker_stat = None
-            if marker_stat is not None and stat.S_ISREG(marker_stat.st_mode):
-                continue
-            version = row.get("report_mtime_ns")
-            round_prefix = marker.name + ".r"
-            if type(version) is int and any(
-                version <= old.lstat().st_mtime_ns <= sent_ns
-                for old in report.parent.glob("*.done.r*")
-                if old.name.startswith(round_prefix) and old.name[len(round_prefix):].isdigit() and old.is_file()
-            ):
-                continue  # a marker for this receipt was already rotated for a new round
-            gaps.append(report_gap("notice-without-done", report, msg_id, sent_ns / 1e9))
-        except OSError as exc:
-            record_completion_error(source, exc)
     return gaps
 
 

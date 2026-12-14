@@ -1186,7 +1186,30 @@ def test_send_records_receipt_only_after_transport_acceptance(
     assert audit.exists() == recorded
     if recorded:
         row = json.loads(audit.read_text())
-        assert set(row) == {"time_ns", "id", "report", "report_mtime_ns"}
+        assert set(row) == {"time_ns", "id", "report", "marker", "report_mtime_ns"}
         assert row["id"] == hashlib.sha256(message_id.encode()).hexdigest()[:24]
         assert row["report"] == "lead/slice-report.md"
+        assert row["marker"] == "slice-report.md.done"
         assert row["report_mtime_ns"] == report.stat().st_mtime_ns
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_send_receipt_records_custom_marker(tmp_path, monkeypatch, explicit):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("ADE_NO_REPORT_DIR", raising=False)
+    report = tmp_path / ".local/state/agent-reports/lead/slice-report.md"
+    report.parent.mkdir(parents=True)
+    marker = report.with_name("slice.finished")
+    if not explicit:
+        no_report = mod._load_sibling("ade_no_report")
+        no_report.write_receipt(agent_id=SENDER, lead=REQUESTER, cwd=str(tmp_path), report=str(report),
+                                done=str(marker), stub=None)
+    monkeypatch.setattr(mod._coord(), "notice", lambda *a, **kw: None)
+    monkeypatch.setattr(mod, "run_send", lambda argv: (0, '{"status":"sent"}', ""))
+    args = ["--send", "--requester", REQUESTER, "--title", "Slice", "--status", "DONE",
+            "--sender", SENDER, "--report", str(report)]
+    if explicit:
+        args += ["--done", str(marker)]
+    assert mod.main(args) == 0
+    row = json.loads((tmp_path / ".local/state/djbclark-ade/completion-notice/sent.jsonl").read_text())
+    assert row["marker"] == marker.name

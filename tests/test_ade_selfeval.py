@@ -1009,3 +1009,26 @@ def test_silent_success_unreadable_receipts_use_source_exit(w, capsys):
     assert not payload["causes"]
     assert any(source["name"] == "completion-notice-sent" and source["state"] == "unreadable"
                for source in payload["sources"])
+
+
+@pytest.mark.parametrize("marker_name", ["custom.done", "custom.finished"])
+def test_silent_success_uses_named_marker(w, capsys, marker_name):
+    report = w.report("lead", "custom", "Complete", age=910)
+    marker = report.with_name(marker_name)
+    marker.touch()
+    os.utime(marker, (NOW - 905, NOW - 905))
+    w.jsonl("djbclark-ade/completion-notice/sent.jsonl", [
+        {"report": str(report.relative_to(w.reports)), "id": "accepted", "marker": marker.name,
+         "time_ns": int(NOW - 900) * 10**9, "report_mtime_ns": report.stat().st_mtime_ns},
+    ])
+    assert w.run("--dry-run", "--json") == 0
+    assert not json.loads(capsys.readouterr().out)["causes"]
+    report.write_text("STATUS: working\n")
+    assert w.run("--dry-run", "--json") == 1
+    cause, = json.loads(capsys.readouterr().out)["causes"]
+    assert cause["cause"] == "silent-success:done-without-final-report"
+    assert "custom-report.md" in cause["evidence"][0]["line"]
+    marker.unlink()
+    assert w.run("--dry-run", "--json") == 1
+    cause, = json.loads(capsys.readouterr().out)["causes"]
+    assert cause["cause"] == "silent-success:notice-without-done"

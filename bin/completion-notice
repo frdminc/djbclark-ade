@@ -3,7 +3,7 @@
 
 Worker commands:
   completion-notice --print --requester ID --title TITLE (--pr URL | --status STATUS) [--report PATH] [--sender ID] [--msg-id ID] [--argv]
-  completion-notice --send  --requester ID --title TITLE (--pr URL | --status STATUS) [--report PATH] [--sender ID] [--msg-id ID]
+  completion-notice --send  --requester ID --title TITLE (--pr URL | --status STATUS) [--report PATH] [--sender ID] [--msg-id ID] [--done PATH]
   completion-notice --check-ack DONE_PATH [--msg-id ID] [--timeout SECONDS]
 
 Lead commands:
@@ -81,16 +81,14 @@ MAX_FIELD = 2000   # the scan is quadratic in a line of repeated `gh run list`; 
 
 
 
-def _coord():
-    """Load only our trusted absolute sibling; valid after temporary -I paths restore."""
+def _load_sibling(name: str):
+    """Load a trusted absolute sibling under -I."""
     import importlib.util
-    import sys
-    path = Path(__file__).resolve().with_name("ade_coord.py")
-    name = "ade_coord"
+    path = Path(__file__).resolve().with_name(f"{name}.py")
     found = sys.modules.get(name)
     if found is not None and Path(found.__file__).resolve() == path:
         return found
-    key = name if found is None else "_ade_coord_" + str(path)
+    key = name if found is None else "_completion_notice_" + str(path)
     if key in sys.modules:
         return sys.modules[key]
     spec = importlib.util.spec_from_file_location(key, path)
@@ -102,6 +100,10 @@ def _coord():
         sys.modules.pop(key, None)
         raise
     return module
+
+
+def _coord():
+    return _load_sibling("ade_coord")
 
 
 def _rev_parse(sha: str, cwd: str | None = None) -> str | None:
@@ -606,7 +608,7 @@ def lead_ack(
     return (0 if routes else 1), result
 
 
-def record_sent_notice(report: str | None, msg_id: str | None) -> None:
+def record_sent_notice(report: str | None, msg_id: str | None, sender: str, done: str | None) -> None:
     """Record transport acceptance for local reports without storing message text."""
     if report is None:
         return
@@ -620,11 +622,25 @@ def record_sent_notice(report: str | None, msg_id: str | None) -> None:
             report_mtime_ns = path.stat().st_mtime_ns
         except FileNotFoundError:
             report_mtime_ns = None
+        # A custom marker from ade-worker-run is recorded in the sender's launch receipt.
+        marker = Path(done).expanduser().absolute() if done else path.with_name(path.name + ".done")
+        if done is None:
+            sibling = Path(__file__).resolve().with_name("ade_no_report.py")
+            if sibling.is_file():  # isolated callers can run this script without the launch tooling
+                no_report = _load_sibling("ade_no_report")
+                if no_report.AGENT_ID_RE.fullmatch(sender):
+                    launch = no_report.load_receipt(no_report.receipt_path(no_report.default_state_dir(), sender))
+                    if launch and Path(launch["report"]).resolve() == path:
+                        marker = Path(launch["done"])
+        if marker.parent.resolve() != path.parent or marker.name in ("", "..", path.name):
+            return  # only report-directory artifacts are in the sweep's scope
+
         audit = state / "djbclark-ade/completion-notice/sent.jsonl"
         audit.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         # Transport IDs can contain punctuation. Keep a fixed-size correlation key in the journal.
         receipt_id = hashlib.sha256(msg_id.encode()).hexdigest()[:24] if msg_id else uuid.uuid4().hex
-        row = {"time_ns": time.time_ns(), "id": receipt_id, "report": str(relative), "report_mtime_ns": report_mtime_ns}
+        row = {"time_ns": time.time_ns(), "id": receipt_id, "report": str(relative),
+               "marker": marker.name, "report_mtime_ns": report_mtime_ns}
         data = (json.dumps(row, ensure_ascii=True) + "\n").encode()
         flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
         fd = os.open(audit, flags, 0o600)
@@ -731,7 +747,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     # Lead / check options
     p.add_argument("--worker", help="worker agent id (for --lead-ack)")
-    p.add_argument("--done", help="path to done file (required for --lead-ack)")
+    p.add_argument("--done", help="done marker path (required for --lead-ack, optional override for --send)")
     p.add_argument("--disk-only", action="store_true",
                    help="with --lead-ack, write <done-path>.ack on disk only without inspecting or messaging Paseo")
     p.add_argument("--timeout", type=float, default=None,
@@ -838,7 +854,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 4
         if enrolled is not None:
             if enrolled["status"] == "broker-accepted":
-                record_sent_notice(parsed.get("report"), enrolled["msg_id"])
+                record_sent_notice(parsed.get("report"), enrolled["msg_id"], parsed["sender"] or "", args.done)
             print(json.dumps(enrolled))
             return 0 if enrolled["status"] == "broker-accepted" else 5
     target_host: str | None = None
@@ -863,7 +879,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     status = send_status(out)
     # Sourceless send: sent/completed = delivered (exit 0). Agent send: usually queued = accepted (exit 5).
     if status in ("sent", "completed", "queued"):
-        record_sent_notice(parsed.get("report"), msg_id)
+        record_sent_notice(parsed.get("report"), msg_id, parsed["sender"] or "", args.done)
     if status in ("sent", "completed"):
         print(json.dumps({"status": status, "result": "delivered", "msg_id": msg_id, "exit_code": 0}))
         return 0
