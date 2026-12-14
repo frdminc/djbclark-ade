@@ -177,6 +177,10 @@ def seed_deploy_inputs(machine, plugin):
     ("ade-claim", "bin/ade-paseo-guard"),
     ("ade-claim", "bin/ade_send_guard.py"),
     ("ade-claim", "bin/adversary_marker.py"),
+    ("ade-claim", "bin/ade_gh_cache.py"),
+    ("ade-claim", "bin/ade_lead_of.py"),
+    ("ade-coord", "bin/ade_paseo_client.py"),
+    ("ade-coord", "bin/ade_ws_names.py"),
 ])
 def test_committed_coord_and_agent_shim_inputs_change_fingerprint(machine, plugin, path):
     if path == "lib/ade-sign/index.js":
@@ -285,13 +289,13 @@ def test_paseo_json_uses_utf8_replacement_and_null_stdin(machine, monkeypatch, m
         f"sys.stdout.buffer.write({raw!r})\nsys.stderr.buffer.write(b'\\xfe')\n"
     )
     executable.chmod(0o755)
-    monkeypatch.setenv("PATH", f"{machine.home}{os.pathsep}{os.environ['PATH']}")
     real_run = subprocess.run
 
     def run(argv, **kwargs):
         if argv[0] == "paseo":
             assert kwargs["stdin"] == subprocess.DEVNULL
             assert kwargs["encoding"] == "utf-8" and kwargs["errors"] == "replace"
+            argv = [str(executable), *argv[1:]]
         return real_run(argv, **kwargs)
 
     monkeypatch.setattr(subprocess, "run", run)
