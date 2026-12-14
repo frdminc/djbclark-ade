@@ -5,7 +5,10 @@ An empty row such as `djbclark-ade = {}` inherits the model and thinking level f
 `[lead_launch]` in [config/ade.toml](../config/ade.toml). Use
 `repo-name = {model = "provider:model-id"}` for a model override. The repo slug
 determines the Hermes profile `ade-<repo>` and the Paseo provider `hermes-<repo>`.
-Use lowercase slugs and keep them at most 60 characters to fit Hermes's profile limit.
+Use 1 to 60 lowercase ASCII letters, digits, or hyphens, starting with a letter
+or digit. This fits the Hermes profile limit and keeps the generated provider ID
+within [Paseo's config schema](https://github.com/getpaseo/paseo/blob/a36f15fb682c2fe944ebbe018e5b1b17544e188f/packages/protocol/src/provider-config.ts#L64-L82).
+The upstream provider in a model override must start with an ASCII letter or digit.
 
 ```sh
 bin/ade_lead_profiles.py --repo djbclark-ade --dry-run
@@ -44,7 +47,10 @@ the shared Hermes host guard, and the slice router and worker launcher exclude
 the Hermes provider family.
 
 After the pilot passes, migrate the other leads through the normal acknowledged
-handoff, one repo at a time for the first batch. A rollback removes the registry
-row before the next automatic launch and returns lead ownership through the
-normal succession procedure. Keep the profile's data for recovery. Remove its
-Paseo provider after its last session has been handled.
+handoff, one repo at a time for the first batch. For rollback, remove the repo's
+registry row, then run the ordinary acknowledged handoff from its current named
+lead on bigmac without automatic routing flags. The successor uses the bare
+`hermes` provider and the model and thinking level from `[lead_launch]`.
+The handoff verifies the successor's native mode before transferring ownership.
+Keep the profile's data for recovery and remove its Paseo provider after its
+last session has been handled.

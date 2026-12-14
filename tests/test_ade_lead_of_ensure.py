@@ -494,6 +494,17 @@ def test_check_hermes_host_allows_bigmac_and_refuses_everything_else(tmp_path):
             lead_of.check_hermes_host("hermes", unknown, env=env)
 
 
+@pytest.mark.parametrize("flags,provider", [
+    (["--provider", " Hermes /model"], "Hermes"),
+    (["--provider=Hermes-Pilot\t/model"], "Hermes-Pilot"),
+    (["--provider=Hermes\ufeff/model"], "Hermes"),
+])
+def test_flags_provider_normalizes_whitespace_before_the_host_guard(flags, provider, tmp_path):
+    assert lead_of._flags_provider(flags) == provider
+    with pytest.raises(lead_of.EnsureError, match="target host 'mac' refused"):
+        lead_of.check_hermes_host(f" {provider} ", "mac", env={"HOME": str(tmp_path)})
+
+
 def _on(world, host):
     return {**world, "env": {**world["env"], "ADE_LOCAL_HOST": host}}
 

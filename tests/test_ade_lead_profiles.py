@@ -10,7 +10,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "bin"))
-from ade_lead_profiles import profile_launch, provider_entry, write_provider  # noqa: E402
+from ade_lead_profiles import is_hermes_profile, is_hermes_provider, profile_launch, provider_entry, write_provider  # noqa: E402
 
 
 def test_cli_dry_run_uses_explicit_profile_and_fresh_create(tmp_path):
@@ -54,10 +54,25 @@ def test_provider_generator_is_idempotent_and_preserves_other_settings(tmp_path)
 
 
 @pytest.mark.parametrize("row", [
-    '"unsafe/name" = {}', 'pilot = {model = "bare"}', 'pilot = {unexpected = true}',
+    '"unsafe/name" = {}', 'kobo_firmware = {}', 'pilot = {model = "bare"}',
+    'pilot = {model = "-invalid:model"}', 'pilot = {model = "_invalid:model"}',
+    'pilot = {unexpected = true}',
 ])
 def test_invalid_registry_rows_are_refused(tmp_path, row):
     (tmp_path / "config").mkdir()
     (tmp_path / "config/lead-profiles.toml").write_text(f"[lead_profiles]\n{row}\n")
     with pytest.raises(ValueError, match="lead profile"):
         profile_launch("pilot", root=tmp_path)
+
+
+@pytest.mark.parametrize("repo", ["", "../pilot", "kobo_firmware", "Pilot", "a" * 61, None])
+def test_provider_entry_refuses_invalid_repo_slugs(repo):
+    with pytest.raises(ValueError, match="invalid repo slug"):
+        provider_entry(repo)
+
+
+def test_profile_detection_strips_whitespace():
+    assert is_hermes_profile(" Hermes-djbclark-ade\t\ufeff")
+    assert is_hermes_provider(" Hermes ")
+    assert is_hermes_provider(" Hermes-djbclark-ade\t")
+    assert not is_hermes_profile(" Hermes ")

@@ -505,6 +505,12 @@ def test_pi_catalog_excludes_operator_gated_models(shipped_policy, monkeypatch):
     assert r.provider_thinking_options("pi") == {allowed: ("high",)}
 
 
+@pytest.mark.parametrize("provider", [" Hermes ", "\tHermes-djbclark-ade\n", "Hermes\ufeff"])
+def test_router_excludes_hermes_providers_with_surrounding_whitespace(provider):
+    assert r.is_hermes_lead_provider(provider)
+    assert r.is_never_routed(provider)
+
+
 def test_paseo_hermes_profiles_cannot_route_even_when_discovered(accept, monkeypatch):
     provider = "hermes-djbclark-ade"
     monkeypatch.setattr(r, "paseo_providers", lambda: {provider})

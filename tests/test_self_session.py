@@ -6701,3 +6701,61 @@ def test_named_hermes_refuses_other_repos_and_workers(setup, repo, box):
     with pytest.raises(ss.SessionError, match='matching enrolled repo lead'):
         service.handoff(checkpoint, quiesced=True, requested_provider=PILOT_PROVIDER + '/anthropic:claude-opus-5-5')
     assert native.created == 0
+
+
+@pytest.fixture
+def removed_hermes_profile(tmp_path, monkeypatch):
+    import ade_lead_profiles
+
+    config = tmp_path / 'config'
+    config.mkdir()
+    (config / 'lead-profiles.toml').write_text('[lead_profiles]\n')
+    monkeypatch.setattr(ade_lead_profiles, 'ROOT', tmp_path)
+
+
+@pytest.mark.parametrize('requested_provider', [None, 'hermes/anthropic:claude-opus-5-5'])
+def test_removed_hermes_profile_rolls_back_to_bare_hermes(setup, removed_hermes_profile, requested_provider):
+    service, native, checkpoint = _named_hermes_setup(setup)
+    native.rows[PRED].update(Provider=PILOT_PROVIDER, Mode=None, AvailableModes=[])
+    record = service.handoff(checkpoint, quiesced=True, requested_provider=requested_provider)
+    flags = run_args(native)
+    assert flags[flags.index('--provider') + 1] == 'hermes/anthropic:claude-opus-5-5'
+    assert flags[flags.index('--mode') + 1] == 'full-access'
+    assert 'Hermes may omit PASEO_AGENT_ID' in flags[-1]
+    assert record['mode_plan']['evidence'] == 'source-pending-readback'
+    path = Path(record['record'])
+    native.rows[SUCC]['Mode'] = 'ask'
+    with pytest.raises(ss.SessionError, match='unattended mode not verified'):
+        accept(service, record, path)
+    assert native.rows[PRED]['Archived'] is False
+    native.rows[SUCC]['Mode'] = 'full-access'
+    assert accept(service, record, path)['status'] == 'acknowledged'
+
+
+@pytest.mark.parametrize('repo,box,host,expected', [
+    ('djbclark-ade', 'LEAD', 'mac', "target host 'mac' refused"),
+    ('djbclark-ade', 'WORKER', 'bigmac', 'same-provider successor only'),
+    ('other-repo', 'LEAD', 'bigmac', 'same-provider successor only'),
+])
+def test_removed_hermes_profile_does_not_admit_other_rollback_targets(
+    setup, removed_hermes_profile, repo, box, host, expected,
+):
+    service, native, checkpoint = _named_hermes_setup(setup, repo=repo, box=box, host=host)
+    native.rows[PRED].update(Provider=PILOT_PROVIDER, Mode=None, AvailableModes=[])
+    service.env['ADE_LOCAL_HOST'] = 'bigmac'
+    with pytest.raises(ss.SessionError, match=expected):
+        service.handoff(checkpoint, quiesced=True, requested_provider='hermes/anthropic:claude-opus-5-5')
+    assert native.created == 0
+
+
+@pytest.mark.parametrize('error_type', [OSError, ValueError])
+def test_hermes_successor_options_wraps_transport_errors(setup, monkeypatch, error_type):
+    service, _native, _checkpoint = setup
+    client = ss._load_sibling('ade_paseo_client')
+
+    def unavailable(**kwargs):
+        raise error_type('internal transport failure')
+
+    monkeypatch.setattr(client, 'PaseoClient', unavailable)
+    with pytest.raises(ss.SessionError, match='^Hermes successor provider options unavailable$'):
+        service.hermes_successor_options(SUCC, PILOT_PROVIDER)

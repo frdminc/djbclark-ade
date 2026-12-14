@@ -16,16 +16,23 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 PREFIX = "hermes-"
-REPO_SLUG = re.compile(r"[a-z0-9][a-z0-9_-]{0,59}")
-MODEL_ID = re.compile(r"[A-Za-z0-9_-]+:[A-Za-z0-9][A-Za-z0-9_.:/@+-]*")
+REPO_SLUG = re.compile(r"[a-z0-9][a-z0-9-]{0,59}")
+MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*:[A-Za-z0-9][A-Za-z0-9_.:/@+-]*")
+
+
+def _normalize_provider(provider: str | None) -> str:
+    if not isinstance(provider, str):
+        return ""
+    return provider.replace("\ufeff", " ").strip().lower()
 
 
 def is_hermes_profile(provider: str | None) -> bool:
-    return isinstance(provider, str) and provider.lower().startswith(PREFIX)
+    return _normalize_provider(provider).startswith(PREFIX)
 
 
 def is_hermes_provider(provider: str | None) -> bool:
-    return (provider or "").lower() == "hermes" or is_hermes_profile(provider)
+    name = _normalize_provider(provider)
+    return name == "hermes" or name.startswith(PREFIX)
 
 
 def profile_launch(repo: str, *, root: Path | None = None) -> dict[str, str] | None:
@@ -49,6 +56,8 @@ def profile_launch(repo: str, *, root: Path | None = None) -> dict[str, str] | N
 
 
 def provider_entry(repo: str) -> dict:
+    if not isinstance(repo, str) or not REPO_SLUG.fullmatch(repo):
+        raise ValueError("invalid repo slug for Hermes lead profile")
     # The current Hermes provider is a Paseo plugin. A derived plugin provider
     # has no built-in client factory. Use generic ACP's auto_accept control for
     # unattended tools. --profile refuses a missing profile before starting ACP.

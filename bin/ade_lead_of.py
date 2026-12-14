@@ -1523,9 +1523,12 @@ def _flags_provider(flags: list[str]) -> str | None:
     """The provider part of the `--provider PROVIDER/MODEL` flag, or None."""
     for i, f in enumerate(flags):
         if f == "--provider" and i + 1 < len(flags):
-            return flags[i + 1].split("/", 1)[0]
-        if f.startswith("--provider="):
-            return f.split("=", 1)[1].split("/", 1)[0]
+            spec = flags[i + 1]
+        elif f.startswith("--provider="):
+            spec = f.split("=", 1)[1]
+        else:
+            continue
+        return spec.partition("/")[0].replace("\ufeff", " ").strip()
     return None
 
 
