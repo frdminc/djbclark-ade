@@ -33,12 +33,13 @@ def test_parity_checks_shared_sources_and_client_registrations(tmp_path, monkeyp
     source = write(parity.instructions_path(home), "# Home rules\n")
     for rel in ("AGENTS.md", "CLAUDE.md", ".claude/CLAUDE.md"):
         link(home / rel, source)
-    for name in parity.CLAUDE_HOOKS:
+    names = ("archived_send_gate.py", "adversary_marker_gate.py")
+    for name in names:
         hook = write(repo / "claude/hooks" / name, "# hook")
         link(home / ".claude/hooks" / name, hook)
     agent = write(repo / "claude/agents/adversary.md", "# Adversary")
     link(home / ".claude/agents/adversary.md", agent)
-    claude_hooks = hook_config(parity.CLAUDE_HOOKS)
+    claude_hooks = hook_config(names)
     codex_hooks = {"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{
         "type": "command", "command": f"python3 {repo}/claude/hooks/secret_read_gate.py",
     }]}]}}
@@ -62,7 +63,7 @@ def test_parity_checks_shared_sources_and_client_registrations(tmp_path, monkeyp
     # The names appearing on Stop commands do not install the required hooks.
     claude_settings.write_text(json.dumps({"hooks": {"Stop": [{"hooks": [
         {"type": "command", "command": f'echo "$HOME/.claude/hooks/{name}"'}
-        for name in parity.CLAUDE_HOOKS
+        for name in names
     ]}]}}))
     config = write(home / ".codex/config.toml", "[features]\nhooks = false\n")
     stale = parity.check("srv_target", ["claude", "codex"], home=home, repo=repo)
@@ -74,6 +75,9 @@ def test_parity_checks_shared_sources_and_client_registrations(tmp_path, monkeyp
     link(named / "settings.json", home / ".claude/settings.json")
     link(named / "agents", home / ".claude/agents")
     assert parity.check("srv_target", ["claude"], home=home, repo=repo, claude_dirs=[named])["ok"]
+    (home / ".claude/hooks/adversary_marker_gate.py").unlink()
+    report = parity.check("srv_target", ["claude"], home=home, repo=repo, claude_dirs=[named])
+    assert report["missing"] == ["claude:hook-file:adversary_marker_gate.py"]
     linked = home / ".claude/hooks/archived_send_gate.py"
     linked.unlink()
     linked.write_text("# stale local hook")
@@ -84,6 +88,21 @@ def test_parity_checks_shared_sources_and_client_registrations(tmp_path, monkeyp
     assert "missing:instructions" in report["missing"]
     assert "missing:hook-registrations" in report["missing"]
     assert not any(str(home) in finding for finding in report["missing"])
+
+
+def test_pi_checks_the_configured_agent_home(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    repo = tmp_path / "repo"
+    configured = home / "custom-pi"
+    for name in parity.PI_EXTENSIONS:
+        source = write(repo / "pi-extensions" / name / "index.mjs", "// extension")
+        link(configured / "extensions" / name / "index.mjs", source)
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(configured))
+
+    report = parity.check("srv_target", ["pi"], home=home, repo=repo)
+    assert not any(finding.startswith("pi:") for finding in report["missing"])
+    explicit = parity.check("srv_target", ["pi"], home=home, repo=repo, pi_home=home / ".pi/agent")
+    assert {f"pi:extension:{name}" for name in parity.PI_EXTENSIONS} <= set(explicit["missing"])
 
 
 def test_matches_bound_recent_report():

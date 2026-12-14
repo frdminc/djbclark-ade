@@ -15,12 +15,6 @@ import ade_parity_install as installer
 
 PROVIDERS = ("claude", "codex", "pi")
 TOOLS = ("git-commit-own", "bgrun", "ade-self-session", "python3", "rg", "gsed")
-CLAUDE_HOOKS = {
-    "context_size_nudge.py",
-    "agent_footer_gate.py",
-    "archived_send_gate.py",
-    "bash_habits_gate.py",
-}
 PI_EXTENSIONS = ("dynamic-defaults", "service-context")
 SCHEMA = 1
 MAX_REPORT_AGE = 15 * 60
@@ -76,21 +70,21 @@ def check(server_id: str, providers, *, home: Path | None = None,
     gsed = shutil.which("gsed", path=path)
     if gsed:
         try:
-            version = subprocess.run([gsed, "--version"], capture_output=True, text=True, timeout=3)
+            version = subprocess.run([gsed, "--version"], check=False, capture_output=True, text=True, timeout=3)
             if version.returncode or "GNU sed" not in version.stdout:
                 missing.add("path:gsed-not-gnu")
         except (OSError, subprocess.TimeoutExpired):
             missing.add("path:gsed-not-gnu")
     if "claude" in providers:
         default_dir = home / ".claude"
-        # Shared hook commands reference the default directory even from a named profile.
-        for name in CLAUDE_HOOKS:
-            if not _targets(default_dir / "hooks" / name, repo / "claude/hooks" / name):
-                missing.add(f"claude:hook-file:{name}")
         try:
             desired = installer._selected_claude_hooks(repo, home)
         except (OSError, ValueError):
             desired = {}
+        # Named profiles use the same shared hook files as the default profile.
+        for dest, source in installer._claude_hook_files(desired, home, repo).items():
+            if not _targets(dest, source):
+                missing.add(f"claude:hook-file:{dest.name}")
         # Named accounts can have their own settings and instruction discovery.
         for directory in dict.fromkeys([default_dir, *(p.expanduser() for p in claude_dirs)]):
             label = directory.name.lstrip(".") if directory != default_dir else "claude"
@@ -120,7 +114,10 @@ def check(server_id: str, providers, *, home: Path | None = None,
         if not (codex / "AGENTS.md").is_file():
             missing.add("codex:instructions")
     if "pi" in providers:
-        available = _pi_extensions(home, repo, pi_home or home / ".pi/agent")
+        if pi_home is None:
+            override = os.environ.get("PI_CODING_AGENT_DIR")
+            pi_home = Path(override).expanduser() if override else home / ".pi/agent"
+        available = _pi_extensions(home, repo, pi_home)
         missing.update(f"pi:extension:{name}" for name in set(PI_EXTENSIONS) - available)
     return {"schema": SCHEMA, "server_id": server_id, "observed_at": int(clock()),
             "providers": providers, "ok": not missing, "missing": sorted(missing)}
@@ -146,7 +143,7 @@ def validate_report(report, destination, providers, *, clock=time.time) -> str |
 def check_destination(expected: str, providers, **kwargs) -> dict:
     """Bind evidence to the local daemon and its execution PATH on Linux."""
     env = {k: v for k, v in os.environ.items() if k != "PASEO_HOST"}
-    status = subprocess.run(["paseo", "status", "--json"], env=env,
+    status = subprocess.run(["paseo", "status", "--json"], check=False, env=env,
                             capture_output=True, text=True, timeout=8)
     if status.returncode:
         raise ValueError("local Paseo status failed")
@@ -179,8 +176,6 @@ def main(argv=None) -> int:
         report = check_destination(
             args.expect_server, args.provider or PROVIDERS, instructions=args.instructions,
             claude_dirs=args.claude_config_dir,
-            pi_home=Path(os.environ["PI_CODING_AGENT_DIR"]).expanduser()
-            if os.environ.get("PI_CODING_AGENT_DIR") else None,
         )
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         print(f"ade-host-parity: destination check failed ({type(exc).__name__})", file=sys.stderr)

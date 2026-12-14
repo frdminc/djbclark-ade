@@ -150,6 +150,19 @@ def _selected_claude_hooks(root: Path, home: Path) -> dict:
     return hooks
 
 
+def _claude_hook_files(hooks: dict, home: Path, root: Path) -> dict[Path, Path]:
+    files = {}
+    for groups in hooks.values():
+        for group in groups:
+            for handler in group["hooks"]:
+                script, _ = claude_settings.hook_key(handler["command"], str(home))
+                if script.startswith("~/.claude/hooks/"):
+                    files[home / script[2:]] = root / "claude/hooks" / Path(script).name
+                elif script.startswith("~/src/djbclark-ade/"):
+                    files[home / script[2:]] = root / script.removeprefix("~/src/djbclark-ade/")
+    return files
+
+
 def _upgrade_archive_matcher(hooks: dict, desired: dict, home: Path) -> bool:
     """Expand the shipped legacy matcher while preserving unrelated handlers."""
     legacy = "Bash|mcp__.*send_agent_prompt"
@@ -354,10 +367,9 @@ def provision(root: Path, home: Path, prefix: Path, instructions: Path, account_
     if not os.path.lexists(codex_instructions):
         links[codex_instructions] = instructions
     hooks = _selected_claude_hooks(root, home)
-    scripts = {claude_settings.hook_key(h["command"], str(home))[0] for ev in hooks for g in hooks[ev] for h in g["hooks"]}
-    for script in scripts:
-        if script.startswith("~/.claude/hooks/"):
-            links[home / script[2:]] = root / "claude/hooks" / Path(script).name
+    for path, target in _claude_hook_files(hooks, home, root).items():
+        if path.is_relative_to(home / ".claude/hooks"):
+            links[path] = target
     # Codex's secret-read gate uses the same link as the Claude baseline.
     links[home / ".claude/hooks/handoff-tools"] = root / "claude/hooks/handoff-tools"
     for name in ("adversary", "backend", "fable-deep", "ux"):
