@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
@@ -1213,3 +1214,64 @@ def test_send_receipt_records_custom_marker(tmp_path, monkeypatch, explicit):
     assert mod.main(args) == 0
     row = json.loads((tmp_path / ".local/state/djbclark-ade/completion-notice/sent.jsonl").read_text())
     assert row["marker"] == marker.name
+
+
+@pytest.mark.parametrize(("failure", "status", "transport_rc", "expected_rc"), [
+    ("home", "sent", 0, 0),
+    ("home", "queued", 5, 5),
+    ("import", "sent", 0, 0),
+    ("syntax", "queued", 5, 5),
+    ("file_none", "sent", 0, 0),
+    ("launch_lookup", "queued", 5, 5),
+    ("missing_msg_id", "broker-accepted", 0, 0),
+    ("wrong_msg_id_type", "broker-accepted", 0, 0),
+    ("write", "queued", 5, 5),
+])
+def test_receipt_failures_preserve_transport_stdout_and_exit(
+    tmp_path, monkeypatch, capsys, failure, status, transport_rc, expected_rc,
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("ADE_NO_REPORT_DIR", raising=False)
+    report = tmp_path / ".local/state/agent-reports/lead/slice-report.md"
+    report.parent.mkdir(parents=True)
+    report.write_text("DONE\n")
+    enrolled = None
+    if status == "broker-accepted":
+        enrolled = {"status": status}
+        if failure == "wrong_msg_id_type":
+            enrolled["msg_id"] = 42
+    monkeypatch.setattr(mod, "_coord", lambda: SimpleNamespace(notice=lambda *a, **kw: enrolled, CoordinationError=RuntimeError))
+    monkeypatch.setattr(mod, "run_send", lambda argv: (transport_rc, json.dumps({"status": status}), ""))
+    args = ["--send", "--requester", REQUESTER, "--title", "Slice", "--status", "DONE",
+            "--sender", SENDER, "--report", str(report), "--msg-id", TEST_MSG_ID]
+
+    with monkeypatch.context() as no_audit:
+        no_audit.setattr(mod, "record_sent_notice", lambda *a: None)
+        assert mod.main(args) == expected_rc
+        expected = capsys.readouterr().out
+
+    def raise_error(error):
+        def fail(*a, **kw):
+            raise error
+        return fail
+
+    with monkeypatch.context() as fault:
+        if failure == "home":
+            fault.setattr(Path, "home", raise_error(RuntimeError("HOME unavailable")))
+        elif failure in {"import", "syntax"}:
+            kind = ImportError if failure == "import" else SyntaxError
+            fault.setattr(mod, "_load_sibling", raise_error(kind("launch module unavailable")))
+        elif failure == "file_none":
+            cached = ModuleType("ade_no_report")
+            cached.__file__ = None
+            fault.setitem(sys.modules, "ade_no_report", cached)
+        elif failure == "launch_lookup":
+            no_report = mod._load_sibling("ade_no_report")
+            fault.setattr(no_report, "receipt_path", raise_error(no_report.NoReportError("lookup failed")))
+        elif failure == "write":
+            fault.setattr(mod.os, "write", raise_error(OSError("journal write failed")))
+        assert mod.main(args) == expected_rc
+    assert capsys.readouterr().out == expected
+    if failure in {"file_none", "missing_msg_id", "wrong_msg_id_type"}:
+        audit = tmp_path / ".local/state/djbclark-ade/completion-notice/sent.jsonl"
+        assert json.loads(audit.read_text())["report"] == "lead/slice-report.md"

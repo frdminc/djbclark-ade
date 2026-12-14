@@ -41,6 +41,7 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import contextlib
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -86,7 +87,8 @@ def _load_sibling(name: str):
     import importlib.util
     path = Path(__file__).resolve().with_name(f"{name}.py")
     found = sys.modules.get(name)
-    if found is not None and Path(found.__file__).resolve() == path:
+    found_file = getattr(found, "__file__", None)
+    if isinstance(found_file, str) and Path(found_file).resolve() == path:
         return found
     key = name if found is None else "_completion_notice_" + str(path)
     if key in sys.modules:
@@ -608,12 +610,12 @@ def lead_ack(
     return (0 if routes else 1), result
 
 
-def record_sent_notice(report: str | None, msg_id: str | None, sender: str, done: str | None) -> None:
+def record_sent_notice(report: str | None, msg_id: object, sender: str, done: str | None) -> None:
     """Record transport acceptance for local reports without storing message text."""
     if report is None:
         return
-    state = Path.home() / ".local/state"
     try:
+        state = Path.home() / ".local/state"
         path = Path(report).resolve()
         relative = path.relative_to((state / "agent-reports").resolve())
         if len(relative.parts) != 2:
@@ -638,7 +640,7 @@ def record_sent_notice(report: str | None, msg_id: str | None, sender: str, done
         audit = state / "djbclark-ade/completion-notice/sent.jsonl"
         audit.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         # Transport IDs can contain punctuation. Keep a fixed-size correlation key in the journal.
-        receipt_id = hashlib.sha256(msg_id.encode()).hexdigest()[:24] if msg_id else uuid.uuid4().hex
+        receipt_id = hashlib.sha256(msg_id.encode()).hexdigest()[:24] if isinstance(msg_id, str) and msg_id else uuid.uuid4().hex
         row = {"time_ns": time.time_ns(), "id": receipt_id, "report": str(relative),
                "marker": marker.name, "report_mtime_ns": report_mtime_ns}
         data = (json.dumps(row, ensure_ascii=True) + "\n").encode()
@@ -651,9 +653,10 @@ def record_sent_notice(report: str | None, msg_id: str | None, sender: str, done
             os.close(fd)
     except ValueError:
         return  # the notice references a report outside the local report directory
-    except (OSError, RuntimeError) as exc:
-        # The transport already accepted the notice. Preserve its result and avoid encouraging a resend.
-        print(f"completion-notice: send receipt unavailable ({type(exc).__name__})", file=sys.stderr)
+    except Exception as exc:  # noqa: BLE001 - the transport has already accepted the notice.
+        # Diagnostics are best effort too (for example, stderr may be closed).
+        with contextlib.suppress(Exception):
+            print(f"completion-notice: send receipt unavailable ({type(exc).__name__})", file=sys.stderr)
 
 
 def send_argv(requester: str, message: str, *, paseo: str = "paseo", remote_host: str | None = None) -> list[str]:
@@ -854,7 +857,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 4
         if enrolled is not None:
             if enrolled["status"] == "broker-accepted":
-                record_sent_notice(parsed.get("report"), enrolled["msg_id"], parsed["sender"] or "", args.done)
+                record_sent_notice(parsed.get("report"), enrolled.get("msg_id"), parsed["sender"] or "", args.done)
             print(json.dumps(enrolled))
             return 0 if enrolled["status"] == "broker-accepted" else 5
     target_host: str | None = None
