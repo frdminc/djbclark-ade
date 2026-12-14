@@ -932,3 +932,79 @@ def test_nkey_seed_prefixes_are_all_scrubbed():
         scrubbed = se.scrub(f"leak {fake_seed} here")
         assert fake_seed not in scrubbed
         assert se.REDACTED in scrubbed
+
+
+def test_silent_success_gh_start_requires_terminal_record(w, capsys):
+    rows = [{"id": ident, "state": "started", "time": z(NOW - age), "target": TOKEN_SK}
+            for ident, age in (("orphan", 900), ("finished", 901), ("failed", 901), ("recent", 899), ("old", 90000))]
+    rows += [{"id": ident, "state": state, "time": z(NOW - 5)}
+             for ident, state in (("finished", "done"), ("failed", "failed"), ("orphan", "refused"))]
+    w.jsonl("djbclark-ade/gh-audit/writes.jsonl", rows)
+    assert w.run("--dry-run", "--json") == 1
+    out = capsys.readouterr().out
+    cause, = json.loads(out)["causes"]
+    assert cause["cause"] == "silent-success:gh-write-unpaired-started"
+    assert [item["id"] for item in cause["evidence"]] == ["ghwrite:orphan"]
+    assert TOKEN_SK not in out
+
+
+@pytest.mark.parametrize(("text", "marker_text", "age", "exit_code"), [
+    ("STATUS: working\nDONE\n", "", 900, 1),
+    ("Draft\nDONE\nStill editing\n", "", 900, 1),
+    ("Draft\n", "", 899, 0),
+    (None, "", 900, 1),
+    ("STATUS: working\n", "NO-REPORT: untouched\n", 900, 0),
+    ("BLOCKED: waiting\n", "", 900, 0),
+    ("Draft\n" + "x" * 9000 + "\nDONE\n\n", "", 900, 0),
+    ("Final report\nDONE\nAC_DONE: APPROVE\n", "", 900, 0),
+])
+def test_silent_success_checks_current_done(w, capsys, text, marker_text, age, exit_code):
+    report = w.report("lead", TOKEN_GH, "Draft")
+    if text is None:
+        report.unlink()
+    else:
+        report.write_text(text)
+    marker = report.with_name(report.name + ".done")
+    marker.write_text(marker_text)
+    os.utime(marker, (NOW - age, NOW - age))
+    assert w.run("--dry-run") == exit_code
+    out = capsys.readouterr().out
+    assert ("silent-success:done-without-final-report" in out) == bool(exit_code)
+    assert TOKEN_GH not in out
+    assert marker.read_text() == marker_text
+    assert not w.causes.exists()
+
+
+def test_silent_success_notice_requires_marker_from_current_or_rotated_round(w, capsys):
+    rows = []
+    for name, age in (("orphan", 900), ("recent", 899), ("healthy", 900), ("rotated", 900), ("new-round", 900)):
+        report = w.report("lead", name, "Completed", age=age + 5)
+        receipt = {"id": name, "time_ns": int(NOW - age) * 10**9, "report": str(report.relative_to(w.reports)),
+                   "report_mtime_ns": report.stat().st_mtime_ns}
+        rows.append(receipt)
+        if name in ("healthy", "rotated", "new-round"):
+            suffix = ".done" if name == "healthy" else ".done.r1"
+            marker = report.with_name(report.name + suffix)
+            marker.touch()
+            marker_age = age + (6 if name == "new-round" else 2)
+            os.utime(marker, (NOW - marker_age, NOW - marker_age))
+    log = w.jsonl("djbclark-ade/completion-notice/sent.jsonl", rows)
+    before = log.read_bytes()
+    assert w.run("--dry-run", "--json") == 1
+    cause, = json.loads(capsys.readouterr().out)["causes"]
+    assert cause["cause"] == "silent-success:notice-without-done"
+    assert len(cause["evidence"]) == 2
+    assert any("orphan-report.md" in item["line"] for item in cause["evidence"])
+    assert any("new-round-report.md" in item["line"] for item in cause["evidence"])
+    assert log.read_bytes() == before
+    assert not w.causes.exists()
+
+
+def test_silent_success_unreadable_receipts_use_source_exit(w, capsys):
+    log = w.jsonl("djbclark-ade/completion-notice/sent.jsonl", [])
+    log.write_text("broken JSON\n")
+    assert w.run("--dry-run", "--json") == 3
+    payload = json.loads(capsys.readouterr().out)
+    assert not payload["causes"]
+    assert any(source["name"] == "completion-notice-sent" and source["state"] == "unreadable"
+               for source in payload["sources"])

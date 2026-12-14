@@ -1157,3 +1157,34 @@ def test_lead_ack_post_ack_inspect_failure_fails_closed(tmp_path):
 
 
 
+
+
+@pytest.mark.parametrize(("status", "enrolled", "transport_rc", "expected_rc", "recorded"), [
+    ("queued", False, 5, 5, True),
+    ("sent", False, 0, 0, True),
+    ("completed", False, 0, 0, True),
+    ("rejected", False, 1, 1, False),
+    ("broker-accepted", True, 0, 0, True),
+    ("local-buffered", True, 0, 5, False),
+])
+def test_send_records_receipt_only_after_transport_acceptance(
+    tmp_path, monkeypatch, status, enrolled, transport_rc, expected_rc, recorded,
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    report = tmp_path / ".local/state/agent-reports/lead/slice-report.md"
+    report.parent.mkdir(parents=True)
+    report.write_text("Private report body\nDONE\n")
+    result = {"status": status, "msg_id": TEST_MSG_ID}
+    monkeypatch.setattr(mod._coord(), "notice", lambda *a, **kw: result if enrolled else None)
+    monkeypatch.setattr(mod, "run_send", lambda argv: (transport_rc, json.dumps(result), ""))
+    args = ["--send", "--requester", REQUESTER, "--title", "Private title", "--status", "DONE",
+            "--sender", SENDER, "--report", str(report), "--msg-id", TEST_MSG_ID]
+    assert mod.main(args) == expected_rc
+    audit = tmp_path / ".local/state/djbclark-ade/completion-notice/sent.jsonl"
+    assert audit.exists() == recorded
+    if recorded:
+        row = json.loads(audit.read_text())
+        assert set(row) == {"time_ns", "id", "report", "report_mtime_ns"}
+        assert row["id"] == TEST_MSG_ID
+        assert row["report"] == "lead/slice-report.md"
+        assert row["report_mtime_ns"] == report.stat().st_mtime_ns

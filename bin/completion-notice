@@ -47,6 +47,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -604,6 +605,38 @@ def lead_ack(
     return (0 if routes else 1), result
 
 
+def record_sent_notice(report: str | None, msg_id: str | None) -> None:
+    """Record transport acceptance for local reports without storing message text."""
+    if report is None:
+        return
+    state = Path.home() / ".local/state"
+    try:
+        path = Path(report).resolve()
+        relative = path.relative_to((state / "agent-reports").resolve())
+        if len(relative.parts) != 2:
+            return
+        try:
+            report_mtime_ns = path.stat().st_mtime_ns
+        except FileNotFoundError:
+            report_mtime_ns = None
+        audit = state / "djbclark-ade/completion-notice/sent.jsonl"
+        audit.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        row = {"time_ns": time.time_ns(), "id": msg_id or uuid.uuid4().hex, "report": str(relative), "report_mtime_ns": report_mtime_ns}
+        data = (json.dumps(row, ensure_ascii=True) + "\n").encode()
+        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+        fd = os.open(audit, flags, 0o600)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode) or os.write(fd, data) != len(data):
+                print("completion-notice: could not record complete send receipt", file=sys.stderr)
+        finally:
+            os.close(fd)
+    except ValueError:
+        return  # the notice references a report outside the local report directory
+    except (OSError, RuntimeError) as exc:
+        # The transport already accepted the notice. Preserve its result and avoid encouraging a resend.
+        print(f"completion-notice: send receipt unavailable ({type(exc).__name__})", file=sys.stderr)
+
+
 def send_argv(requester: str, message: str, *, paseo: str = "paseo", remote_host: str | None = None) -> list[str]:
     """Argv for `paseo [--host H] send --json --no-wait --behavior queue -- REQUESTER MESSAGE`."""
     host_args = ["--host", remote_host] if remote_host else []
@@ -801,6 +834,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(json.dumps({"status": "failed", "error": str(error)}))
             return 4
         if enrolled is not None:
+            if enrolled["status"] == "broker-accepted":
+                record_sent_notice(parsed.get("report"), enrolled["msg_id"])
             print(json.dumps(enrolled))
             return 0 if enrolled["status"] == "broker-accepted" else 5
     target_host: str | None = None
@@ -824,6 +859,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
     status = send_status(out)
     # Sourceless send: sent/completed = delivered (exit 0). Agent send: usually queued = accepted (exit 5).
+    if status in ("sent", "completed", "queued"):
+        record_sent_notice(parsed.get("report"), msg_id)
     if status in ("sent", "completed"):
         print(json.dumps({"status": status, "result": "delivered", "msg_id": msg_id, "exit_code": 0}))
         return 0
