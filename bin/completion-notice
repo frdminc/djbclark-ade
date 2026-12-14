@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -621,7 +622,9 @@ def record_sent_notice(report: str | None, msg_id: str | None) -> None:
             report_mtime_ns = None
         audit = state / "djbclark-ade/completion-notice/sent.jsonl"
         audit.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        row = {"time_ns": time.time_ns(), "id": msg_id or uuid.uuid4().hex, "report": str(relative), "report_mtime_ns": report_mtime_ns}
+        # Transport IDs can contain punctuation. Keep a fixed-size correlation key in the journal.
+        receipt_id = hashlib.sha256(msg_id.encode()).hexdigest()[:24] if msg_id else uuid.uuid4().hex
+        row = {"time_ns": time.time_ns(), "id": receipt_id, "report": str(relative), "report_mtime_ns": report_mtime_ns}
         data = (json.dumps(row, ensure_ascii=True) + "\n").encode()
         flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
         fd = os.open(audit, flags, 0o600)

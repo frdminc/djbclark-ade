@@ -1,6 +1,7 @@
 """bin/completion-notice: required push-on-completion message shape and paseo-send argv (no relay)."""
 from __future__ import annotations
 
+import hashlib
 import importlib.machinery
 import importlib.util
 import json
@@ -1174,17 +1175,18 @@ def test_send_records_receipt_only_after_transport_acceptance(
     report = tmp_path / ".local/state/agent-reports/lead/slice-report.md"
     report.parent.mkdir(parents=True)
     report.write_text("Private report body\nDONE\n")
-    result = {"status": status, "msg_id": TEST_MSG_ID}
+    message_id = "report:round/2"
+    result = {"status": status, "msg_id": message_id}
     monkeypatch.setattr(mod._coord(), "notice", lambda *a, **kw: result if enrolled else None)
     monkeypatch.setattr(mod, "run_send", lambda argv: (transport_rc, json.dumps(result), ""))
     args = ["--send", "--requester", REQUESTER, "--title", "Private title", "--status", "DONE",
-            "--sender", SENDER, "--report", str(report), "--msg-id", TEST_MSG_ID]
+            "--sender", SENDER, "--report", str(report), "--msg-id", message_id]
     assert mod.main(args) == expected_rc
     audit = tmp_path / ".local/state/djbclark-ade/completion-notice/sent.jsonl"
     assert audit.exists() == recorded
     if recorded:
         row = json.loads(audit.read_text())
         assert set(row) == {"time_ns", "id", "report", "report_mtime_ns"}
-        assert row["id"] == TEST_MSG_ID
+        assert row["id"] == hashlib.sha256(message_id.encode()).hexdigest()[:24]
         assert row["report"] == "lead/slice-report.md"
         assert row["report_mtime_ns"] == report.stat().st_mtime_ns

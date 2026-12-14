@@ -988,6 +988,7 @@ def test_silent_success_notice_requires_marker_from_current_or_rotated_round(w, 
             marker.touch()
             marker_age = age + (6 if name == "new-round" else 2)
             os.utime(marker, (NOW - marker_age, NOW - marker_age))
+    rows.append({**rows[0], "report": "lead/invalid\x00path"})
     log = w.jsonl("djbclark-ade/completion-notice/sent.jsonl", rows)
     before = log.read_bytes()
     assert w.run("--dry-run", "--json") == 1

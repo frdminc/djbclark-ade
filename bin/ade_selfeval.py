@@ -551,7 +551,7 @@ def collect_completion_gaps(home: Path, now: float, window_s: float, statuses: l
     receipts = read_jsonl("completion-notice-sent", journal, statuses)
     for row in receipts:
         relative, msg_id, sent_ns = row.get("report"), row.get("id"), row.get("time_ns")
-        if not isinstance(relative, str) or not isinstance(msg_id, str) or not SAFE_ID_RE.fullmatch(msg_id):
+        if not isinstance(relative, str) or "\x00" in relative or not isinstance(msg_id, str) or not SAFE_ID_RE.fullmatch(msg_id):
             continue
         relative = Path(relative)
         if relative.is_absolute() or len(relative.parts) != 2 or ".." in relative.parts:
