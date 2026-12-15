@@ -109,17 +109,18 @@ def _ledger_initialized(db: sqlite3.Connection) -> bool:
 
 
 def _enable_wal(db: sqlite3.Connection) -> None:
-    if db.execute("PRAGMA journal_mode").fetchone()[0] == "wal":
-        return
     deadline = time.monotonic() + _BUSY_TIMEOUT_S
     while True:
         try:
+            if db.execute("PRAGMA journal_mode").fetchone()[0] == "wal":
+                return
             if db.execute("PRAGMA journal_mode = WAL").fetchone()[0] != "wal":
                 raise EffectError("could not enable SQLite WAL")
             return
         except sqlite3.OperationalError as exc:
             # Concurrent first opens can see BUSY before SQLite's busy handler runs.
-            if exc.sqlite_errorcode != sqlite3.SQLITE_BUSY or time.monotonic() >= deadline:
+            primary_code = getattr(exc, "sqlite_errorcode", 0) & 0xFF
+            if primary_code != sqlite3.SQLITE_BUSY or time.monotonic() >= deadline:
                 raise
             time.sleep(0.02)
 
@@ -145,7 +146,10 @@ class EffectLedger:
 
     def __init__(self, path: Path | str | None = None) -> None:
         if path is None:
-            path = os.environ.get("ADE_EFFECT_LEDGER_DB") or "~/.local/state/ade/effect-ledger.sqlite"
+            configured = os.environ.get("ADE_EFFECT_LEDGER_DB", "")
+            if configured.isspace():
+                raise ValueError("ADE_EFFECT_LEDGER_DB must not contain only whitespace")
+            path = configured or "~/.local/state/ade/effect-ledger.sqlite"
         self.path = Path(path).expanduser().absolute()
 
     def _check_files(self) -> bool:
@@ -154,11 +158,14 @@ class EffectLedger:
             _check_private_file(Path(str(self.path) + suffix))
         return exists
 
-    def _prepare(self) -> None:
-        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    def _check_parent(self) -> None:
         parent = self.path.parent.stat()
         if parent.st_uid != os.geteuid() or parent.st_mode & 0o022:
             raise EffectError("ledger directory must be owner-controlled")
+
+    def _prepare(self) -> None:
+        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self._check_parent()
         if self._check_files():
             return
         try:
@@ -170,6 +177,7 @@ class EffectLedger:
                 os.fchmod(handle.fileno(), 0o600)
 
     def _connect(self, mode: str) -> sqlite3.Connection:
+        self._check_parent()
         db = sqlite3.connect(
             f"{self.path.as_uri()}?mode={mode}",
             uri=True,
@@ -231,7 +239,7 @@ class EffectLedger:
                     return Replay(json.loads(row["outcome"]))
                 if row["status"] == "failed":
                     raise EffectFailed(json.loads(row["outcome"]))
-                if row["epoch"] != epoch or row["lease_until"] <= now:
+                if (row["owner"], row["epoch"]) != (owner, epoch) or row["lease_until"] <= now:
                     raise EffectUncertain("unsettled effect requires reconciliation")
                 raise EffectBusy("effect already has a live claim")
             lease_until = now + lease_s
@@ -310,8 +318,8 @@ def main(argv: list[str] | None = None) -> int:
     inspect.add_argument("--show-outcome", action="store_true")
     commands.add_parser("list", help="show effect metadata as a JSON array")
     args = parser.parse_args(argv)
-    ledger = EffectLedger(args.db)
     try:
+        ledger = EffectLedger(args.db)
         result = (
             ledger.inspect(args.effect_key, show_outcome=args.show_outcome)
             if args.command == "inspect" else ledger.list()

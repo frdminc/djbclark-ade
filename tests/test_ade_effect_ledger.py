@@ -11,6 +11,7 @@ import time
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -25,6 +26,7 @@ from ade_effect_ledger import (  # noqa: E402
     EffectUncertain,
     Replay,
     StaleEpoch,
+    _enable_wal,
 )
 
 
@@ -245,3 +247,92 @@ def test_unrelated_database_and_symlink_are_refused_without_writes(tmp_path):
     alias.symlink_to(path)
     with pytest.raises(EffectError, match="regular ledger file"):
         EffectLedger(alias).list()
+
+
+@pytest.mark.parametrize("operation", ["advance_epoch", "claim", "commit", "fail", "inspect", "list"])
+def test_every_open_rejects_existing_ledger_in_writable_parent(ledger, operation):
+    pending = ledger.claim("pending", "digest", "lead-a", 1, 30)
+    operations = {
+        "advance_epoch": lambda: ledger.advance_epoch("lead-b", 2),
+        "claim": lambda: ledger.claim("fresh", "digest", "lead-a", 1, 30),
+        "commit": lambda: pending.commit("receipt"),
+        "fail": lambda: pending.fail("known failure"),
+        "inspect": lambda: ledger.inspect("pending"),
+        "list": ledger.list,
+    }
+    parent = ledger.path.parent
+    parent.chmod(0o770)
+    try:
+        with pytest.raises(EffectError, match="owner-controlled"):
+            operations[operation]()
+    finally:
+        parent.chmod(0o700)
+    assert [row["status"] for row in ledger.list()] == ["claimed"]
+
+
+def test_missing_ledger_reads_as_empty_in_writable_parent(tmp_path):
+    parent = tmp_path / "shared"
+    parent.mkdir()
+    parent.chmod(0o777)
+    store = EffectLedger(parent / "ledger.sqlite")
+    try:
+        assert store.inspect("missing") is None
+        assert store.list() == []
+        assert list(parent.iterdir()) == []
+    finally:
+        parent.chmod(0o700)
+
+
+@pytest.mark.parametrize("during_probe", [True, False], ids=["probe", "enable"])
+def test_enable_wal_retries_extended_busy(during_probe, monkeypatch):
+    probe = Mock()
+    probe.fetchone.return_value = ("delete",)
+    enabled = Mock()
+    enabled.fetchone.return_value = ("wal",)
+    busy = sqlite3.OperationalError("database is busy")
+    busy.sqlite_errorcode = (
+        sqlite3.SQLITE_BUSY_RECOVERY if during_probe else sqlite3.SQLITE_BUSY_SNAPSHOT
+    )
+    db = Mock()
+    db.execute.side_effect = [busy, probe, enabled] if during_probe else [probe, busy, probe, enabled]
+    monkeypatch.setattr("ade_effect_ledger.time.sleep", Mock())
+
+    _enable_wal(db)
+
+    expected = [call("PRAGMA journal_mode")]
+    if not during_probe:
+        expected.append(call("PRAGMA journal_mode = WAL"))
+    expected += [call("PRAGMA journal_mode"), call("PRAGMA journal_mode = WAL")]
+    assert db.execute.call_args_list == expected
+
+
+def test_whitespace_only_env_is_rejected_but_explicit_path_still_works(tmp_path, monkeypatch):
+    monkeypatch.setenv("ADE_EFFECT_LEDGER_DB", " \t ")
+    with pytest.raises(ValueError, match="ADE_EFFECT_LEDGER_DB"):
+        EffectLedger()
+    assert json.loads(_cli(" \t ", "--db", str(tmp_path / "explicit.sqlite"), "list")) == []
+
+
+def test_cli_reports_whitespace_only_env_as_configuration_error(tmp_path):
+    result = subprocess.run(
+        [sys.executable, "-I", str(BIN / "ade_effect_ledger.py"), "list"],
+        cwd=tmp_path,
+        env={**os.environ, "ADE_EFFECT_LEDGER_DB": "   "},
+        capture_output=True, text=True, check=False,
+    )
+    assert result.returncode == 1
+    assert "ADE_EFFECT_LEDGER_DB" in result.stderr
+    assert "Traceback" not in result.stderr
+    assert result.stdout == ""
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_same_epoch_claim_for_different_recorded_owner_is_uncertain(ledger):
+    ledger.claim("pending", "digest", "lead-a", 1, 30)
+    # Fixture-only inconsistent row to exercise the same-epoch owner check.
+    with closing(sqlite3.connect(ledger.path)) as db, db:
+        db.execute("UPDATE effects SET owner = ? WHERE effect_key = ?", ("lead-b", "pending"))
+
+    assert ledger.inspect("pending")["status"] == "uncertain"
+    with pytest.raises(EffectUncertain):
+        ledger.claim("pending", "digest", "lead-a", 1, 30)

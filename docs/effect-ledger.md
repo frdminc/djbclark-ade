@@ -10,9 +10,11 @@ requires a stable operation key, durable intent, and separate outcome evidence.
 
 Use one ledger on a local filesystem per lead ownership chain. Select it with
 `EffectLedger(path)` or `ADE_EFFECT_LEDGER_DB`. The default is
-`~/.local/state/ade/effect-ledger.sqlite`. The first explicit write creates the
-database at mode `0600`. Writes serialize with SQLite `BEGIN IMMEDIATE` in WAL mode
-with full synchronization.
+`~/.local/state/ade/effect-ledger.sqlite`. A whitespace-only environment setting
+is invalid. The first explicit write creates the database at mode `0600`.
+Every database open, including read-only inspection, requires a parent directory
+owned by the effective user and writable only by that user. Writes serialize with
+SQLite `BEGIN IMMEDIATE` in WAL mode with full synchronization.
 
 | Call or outcome | Meaning |
 | --- | --- |
