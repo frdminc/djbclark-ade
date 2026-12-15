@@ -391,105 +391,140 @@ def parse_markdown_entries(text: str, today: datetime.date) -> list[tuple[int, i
     return [(1, age(_dates("\n".join(body))))]
 
 
-def _run_git(cwd: Path, subcmd: str, *args: str) -> subprocess.CompletedProcess[str] | None:
+def _run_git(cwd: Path | None, subcmd: str, *args: str, dir_fd: int | None = None, ceiling: Path | None = None) -> subprocess.CompletedProcess[str] | None:
     if subcmd not in _ALLOWED_GIT_CMDS:
         raise ValueError(f"disallowed git command: {subcmd}")
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update(GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0", GIT_NO_LAZY_FETCH="1", GIT_CONFIG_NOSYSTEM="1", GIT_LITERAL_PATHSPECS="1")
+    if ceiling is not None:
+        env["GIT_CEILING_DIRECTORIES"] = str(ceiling)
+    cmd = ["git", *_GIT_SAFE_FLAGS, *(("-C", str(cwd)) if dir_fd is None and cwd is not None else ()), subcmd, *args]
+    preexec = (lambda: os.fchdir(dir_fd)) if dir_fd is not None else None
     try:
-        return subprocess.run(["git", *_GIT_SAFE_FLAGS, "-C", str(cwd), subcmd, *args], capture_output=True, text=True, encoding="utf-8", errors="surrogateescape", timeout=GIT_TIMEOUT_S, check=False, env=env)
+        return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="surrogateescape", timeout=GIT_TIMEOUT_S, check=False, env=env, preexec_fn=preexec)
     except (OSError, subprocess.SubprocessError):
         return None
 
 
 def _git_history(spec: StoreSpec, now: float, window_days: int) -> dict[str, Any] | None:
-    if spec.anchor is not None and spec.anchor_prefix != Path("."):
-        try:
-            with _open_dir_beneath(spec.anchor, spec.anchor_prefix):
-                pass
-        except OSError:
+    anchored = spec.anchor is not None and spec.anchor_prefix != Path(".")
+    with contextlib.ExitStack() as stack:
+        ceiling = spec.anchor if anchored else None
+        if anchored:
+            assert spec.anchor is not None
+            try:
+                store_fd = stack.enter_context(_open_dir_beneath(spec.anchor, spec.anchor_prefix))
+            except OSError:
+                return {"method": "unavailable", "reason": "anchor_unavailable"}
+            rp = _run_git(None, "rev-parse", "--show-toplevel", "--git-common-dir", dir_fd=store_fd, ceiling=ceiling)
+        else:
+            store_fd = None
+            rp = _run_git(spec.root, "rev-parse", "--show-toplevel", "--git-common-dir")
+
+        lines = [ln.strip() for ln in rp.stdout.splitlines() if ln.strip()] if (rp and rp.returncode == 0) else []
+        if len(lines) < 2:
             return None
-    rp = _run_git(spec.root, "rev-parse", "--show-toplevel", "--git-common-dir")
-    lines = [ln.strip() for ln in rp.stdout.splitlines() if ln.strip()] if (rp and rp.returncode == 0) else []
-    if len(lines) < 2:
-        return None
-    top = Path(os.path.realpath(lines[0]))
-    common = Path(lines[1]) if os.path.isabs(lines[1]) else (spec.root / lines[1]).resolve()
-    cfg = _run_git(top, "config", "--get-regexp", r"^remote\..*\.promisor$|^extensions\.partialclone$")
-    pack_dir = common / "objects" / "pack"
-    try:
-        has_promisor = (cfg and cfg.returncode == 0 and bool(cfg.stdout.strip())) or (pack_dir.is_dir() and any(e.name.endswith(".promisor") for e in os.scandir(pack_dir)))
-    except OSError:
-        has_promisor = True
-    if has_promisor:
-        return {"method": "unavailable", "reason": "partial_clone"}
-    try:
-        rel_root = spec.root.relative_to(top).as_posix()
-    except ValueError:
-        return None
-    if not ((hk := _run_git(top, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")) and hk.returncode == 0):
-        return None
+        top = Path(os.path.realpath(lines[0]))
 
-    exp = {(spec.root / rf).relative_to(top).as_posix() for rf in spec.rel_files} if spec.explicit_subset else None
-    pathspecs = sorted(exp) if exp is not None else (["."] if rel_root == "." else [rel_root])
-    if not pathspecs:
-        return None
-
-    def _in(p: str) -> bool:
-        if exp is not None:
-            return p in exp
-        if not p.lower().endswith(".md"):
-            return False
-        rel_p = p if rel_root == "." else (p[len(rel_root) + 1:] if p.startswith(rel_root + "/") else "")
-        if not rel_p or any(part.startswith(".") for part in rel_p.split("/")):
-            return False
-        if spec.glob_rx is not None:
-            return bool(spec.glob_rx.fullmatch(rel_p))
-        return not (spec.top_level_only and "/" in rel_p)
-
-    wargs = [f"--until=@{int(now) + 60}", *([f"--since=@{int(now - window_days * DAY)}"] if window_days > 0 else [])]
-    res = _run_git(top, "log", *wargs, "-M", "--no-ext-diff", "--no-textconv", "--raw", "--numstat", "-z", "--format=COMMIT%x09%H", "--", *pathspecs)
-    if not (res and res.returncode == 0):
-        return {"method": "unavailable", "reason": "git_objects_unavailable"}
-
-    commits, add_commits, la, ld, fa, fd, fm, revs = set(), set(), 0, 0, 0, 0, 0, {}
-    it, cur = iter(res.stdout.split("\0")), None
-    for raw_tok in it:
-        tok = raw_tok.lstrip("\n")
-        if tok.startswith("COMMIT\t"):
-            cur = tok.split("\t", 1)[1]
-        elif cur and tok.startswith(":"):
-            code = tok.rsplit(" ", 1)[-1][0]
-            if code in ("R", "C"):
-                in_o, in_n = _in(next(it, "")), _in(next(it, ""))
-                if in_o or in_n:
-                    commits.add(cur)
-                    fm, fa, fd = fm + int(code == "R" and in_o and in_n), fa + int(in_n and not (code == "R" and in_o)), fd + int(code == "R" and in_o and not in_n)
-            elif _in(next(it, "")):
-                commits.add(cur)
-                if code == "A":
-                    add_commits.add(cur)
-                fa, fd = fa + int(code == "A"), fd + int(code == "D")
-        elif cur and "\t" in tok:
-            a_s, d_s, rpath = tok.split("\t", 2)
-            if rpath == "":
-                old_p, new_p = next(it, ""), next(it, "")
-                rpath = new_p if _in(new_p) else (old_p if _in(old_p) else "")
-            if not (rpath and _in(rpath)):
-                continue
-            commits.add(cur)
-            a_n, d_n = (int(a_s) if a_s.isdigit() else 0), (int(d_s) if d_s.isdigit() else 0)
-            if a_n > 0:
-                add_commits.add(cur)
-            la, ld = la + a_n, ld + d_n
-            revs[rpath] = revs.get(rpath, 0) + 1
-
-    if not commits:
-        ls = _run_git(top, "ls-files", "-z", "--", *pathspecs)
-        if not (ls and ls.returncode == 0 and any(_in(p) for p in ls.stdout.split("\0") if p)):
-            hist = _run_git(top, "log", "-n", "50", "--no-ext-diff", "--no-textconv", "--name-only", "-z", "--format=", "--", *pathspecs)
-            if not (hist and hist.returncode == 0 and any(_in(p.lstrip("\n")) for p in hist.stdout.split("\0") if p.lstrip("\n"))):
+        if anchored:
+            assert spec.anchor is not None and store_fd is not None
+            try:
+                top_rel = top.relative_to(spec.anchor)
+                rel_root = spec.anchor_prefix.relative_to(top_rel).as_posix()
+                top_fd = store_fd if top_rel == spec.anchor_prefix else stack.enter_context(_open_dir_beneath(spec.anchor, top_rel))
+                git_st = os.lstat(".git", dir_fd=top_fd)
+                if stat.S_ISLNK(git_st.st_mode) or not stat.S_ISDIR(git_st.st_mode):
+                    return {"method": "unavailable", "reason": "anchor_unavailable"}
+                if rel_root != "." and not os.path.samestat(os.fstat(stack.enter_context(_open_dir_beneath(spec.anchor, top_rel / rel_root))), os.fstat(store_fd)):
+                    return {"method": "unavailable", "reason": "anchor_unavailable"}
+            except (OSError, ValueError):
+                return {"method": "unavailable", "reason": "anchor_unavailable"}
+            git_run = lambda sub, *a: _run_git(None, sub, *a, dir_fd=top_fd, ceiling=ceiling)  # noqa: E731
+            try:
+                with os.scandir(stack.enter_context(_open_dir_beneath(spec.anchor, top_rel / ".git/objects/pack"))) as it:
+                    has_pack_promisor = any(e.name.endswith(".promisor") for e in it)
+            except OSError as exc:
+                has_pack_promisor = exc.errno not in (errno.ENOENT, errno.ENOTDIR)
+        else:
+            common = Path(lines[1]) if os.path.isabs(lines[1]) else (spec.root / lines[1]).resolve()
+            try:
+                rel_root = spec.root.relative_to(top).as_posix()
+            except ValueError:
                 return None
+            git_run = lambda sub, *a: _run_git(top, sub, *a)  # noqa: E731
+            pack_dir = common / "objects" / "pack"
+            try:
+                with os.scandir(pack_dir) as it:
+                    has_pack_promisor = any(e.name.endswith(".promisor") for e in it)
+            except OSError as exc:
+                has_pack_promisor = exc.errno not in (errno.ENOENT, errno.ENOTDIR)
+
+        cfg = git_run("config", "--get-regexp", r"^remote\..*\.promisor$|^extensions\.partialclone$")
+        if (cfg and cfg.returncode == 0 and bool(cfg.stdout.strip())) or has_pack_promisor:
+            return {"method": "unavailable", "reason": "partial_clone"}
+        if not ((hk := git_run("rev-parse", "--verify", "--quiet", "HEAD^{commit}")) and hk.returncode == 0):
+            return None
+
+        exp = {(spec.root / rf).relative_to(top).as_posix() for rf in spec.rel_files} if spec.explicit_subset else None
+        pathspecs = sorted(exp) if exp is not None else (["."] if rel_root == "." else [rel_root])
+        if not pathspecs:
+            return None
+
+        def _in(p: str) -> bool:
+            if exp is not None:
+                return p in exp
+            if not p.lower().endswith(".md"):
+                return False
+            rel_p = p if rel_root == "." else (p[len(rel_root) + 1:] if p.startswith(rel_root + "/") else "")
+            if not rel_p or any(part.startswith(".") for part in rel_p.split("/")):
+                return False
+            if spec.glob_rx is not None:
+                return bool(spec.glob_rx.fullmatch(rel_p))
+            return not (spec.top_level_only and "/" in rel_p)
+
+        wargs = [f"--until=@{int(now) + 60}", *([f"--since=@{int(now - window_days * DAY)}"] if window_days > 0 else [])]
+        res = git_run("log", *wargs, "-M", "--no-ext-diff", "--no-textconv", "--raw", "--numstat", "-z", "--format=COMMIT%x09%H", "--", *pathspecs)
+        if not (res and res.returncode == 0):
+            return {"method": "unavailable", "reason": "git_objects_unavailable"}
+
+        commits, add_commits, la, ld, fa, fd, fm, revs = set(), set(), 0, 0, 0, 0, 0, {}
+        it, cur = iter(res.stdout.split("\0")), None
+        for raw_tok in it:
+            tok = raw_tok.lstrip("\n")
+            if tok.startswith("COMMIT\t"):
+                cur = tok.split("\t", 1)[1]
+            elif cur and tok.startswith(":"):
+                code = tok.rsplit(" ", 1)[-1][0]
+                if code in ("R", "C"):
+                    in_o, in_n = _in(next(it, "")), _in(next(it, ""))
+                    if in_o or in_n:
+                        commits.add(cur)
+                        fm, fa, fd = fm + int(code == "R" and in_o and in_n), fa + int(in_n and not (code == "R" and in_o)), fd + int(code == "R" and in_o and not in_n)
+                elif _in(next(it, "")):
+                    commits.add(cur)
+                    if code == "A":
+                        add_commits.add(cur)
+                    fa, fd = fa + int(code == "A"), fd + int(code == "D")
+            elif cur and "\t" in tok:
+                a_s, d_s, rpath = tok.split("\t", 2)
+                if rpath == "":
+                    old_p, new_p = next(it, ""), next(it, "")
+                    rpath = new_p if _in(new_p) else (old_p if _in(old_p) else "")
+                if not (rpath and _in(rpath)):
+                    continue
+                commits.add(cur)
+                a_n, d_n = (int(a_s) if a_s.isdigit() else 0), (int(d_s) if d_s.isdigit() else 0)
+                if a_n > 0:
+                    add_commits.add(cur)
+                la, ld = la + a_n, ld + d_n
+                revs[rpath] = revs.get(rpath, 0) + 1
+
+        if not commits:
+            ls = git_run("ls-files", "-z", "--", *pathspecs)
+            if not (ls and ls.returncode == 0 and any(_in(p) for p in ls.stdout.split("\0") if p)):
+                hist = git_run("log", "-n", "50", "--no-ext-diff", "--no-textconv", "--name-only", "-z", "--format=", "--", *pathspecs)
+                if not (hist and hist.returncode == 0 and any(_in(p.lstrip("\n")) for p in hist.stdout.split("\0") if p.lstrip("\n"))):
+                    return None
 
     total = la + ld
     return {

@@ -10,6 +10,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -547,35 +548,84 @@ def test_cap_severity_uses_exact_counts_not_rounded_ratio(tmp_path: Path):
 
 # ---------------------------------------------------------------- Round 4 regression tests
 
+def _make_git_spy(tmp_path: Path) -> tuple[Path, Path]:
+    """Create a real wrapper executable that logs child argv, cwd, and env, then delegates to real git."""
+    real_git = shutil.which("git")
+    assert real_git is not None
+    log_file = tmp_path / "git-spy.jsonl"
+    spy = tmp_path / "git-spy"
+    spy.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        f"with open({str(log_file)!r}, 'a', encoding='utf-8') as fh:\n"
+        "    fh.write(json.dumps({'argv': sys.argv[1:], 'cwd': os.getcwd(), 'ceiling': os.environ.get('GIT_CEILING_DIRECTORIES')}) + '\\n')\n"
+        f"os.execv({real_git!r}, [{real_git!r}, *sys.argv[1:]])\n",
+        encoding="utf-8",
+    )
+    spy.chmod(0o755)
+    return spy, log_file
+
+
 def test_default_store_stays_anchored_no_absolute_reopen_or_swap_escape(tmp_path: Path):
     home = tmp_path / "home"
     claude_mem = home / ".claude" / "projects" / "-Users-app" / "memory"
-    claude_mem.mkdir(parents=True)
+    _init_git(claude_mem)
     (claude_mem / "note.md").write_text("---\ndate: 2026-12-10\n---\nLegit note\n")
+    (claude_mem / "old.md").write_text("---\ndate: 2026-12-01\n---\nOld note\n")
+    _git(claude_mem, "add", ".", ts=NOW - 10 * DAY)
+    _git(claude_mem, "commit", "-m", "add two", ts=NOW - 10 * DAY)
+    (claude_mem / "old.md").unlink()
+    _git(claude_mem, "add", "-A", ts=NOW - 2 * DAY)
+    _git(claude_mem, "commit", "-m", "drop old", ts=NOW - 2 * DAY)
+
     hermes_mem = home / ".hermes" / "memories"
     hermes_mem.mkdir(parents=True)
     (hermes_mem / "MEMORY.md").write_text("2026-12-10 Hermes note\n")
 
-    # Part A: trace os.open calls to prove default stores never reopen subdirectories by absolute path.
+    # Part A: trace os.open AND Git subprocess boundary (via real spy executable, no PATH reordering).
     orig_open = os.open
+    orig_run = subprocess.run
     abs_opens: list[str] = []
+    spy, spy_log = _make_git_spy(tmp_path)
 
     def _traced_open(path, flags, mode=0o777, *, dir_fd=None):
         if dir_fd is None:
             abs_opens.append(os.fspath(path))
         return orig_open(path, flags, mode, dir_fd=dir_fd)
 
+    def _traced_run(cmd, *args, **kwargs):
+        if isinstance(cmd, (list, tuple)) and cmd and cmd[0] == "git":
+            cmd = [str(spy), *cmd[1:]]
+        return orig_run(cmd, *args, **kwargs)
+
     me.os.open = _traced_open
+    me.subprocess.run = _traced_run
     try:
         rc, out, err = _run_cli(["--home", str(home), "--json"])
     finally:
         me.os.open = orig_open
+        me.subprocess.run = orig_run
     assert err == ""
     assert rc == me.EXIT_OK
-    assert json.loads(out)["summary"]["stores_evaluated"] == 2
+    data = json.loads(out)
+    assert data["summary"]["stores_evaluated"] == 2
+    claude_rep = next(s for s in data["stores"] if s["kind"] == "claude")
+    assert claude_rep["forgetting"]["method"] == "git"
+    assert claude_rep["forgetting"]["files_deleted"] == 1
+
     home_real = os.path.realpath(home)
+    claude_real = os.path.realpath(claude_mem)
     for opened in abs_opens:
         assert not opened.startswith(home_real + os.sep), f"unanchored absolute reopen: {opened}"
+
+    git_calls = [json.loads(ln) for ln in spy_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(git_calls) >= 2
+    for call in git_calls:
+        assert "-C" not in call["argv"], f"default store git used -C: {call}"
+        for arg in call["argv"]:
+            assert home_real not in arg, f"absolute store path passed in git argv: {call}"
+        assert call["ceiling"] == home_real
+    assert any(call["cwd"] == claude_real for call in git_calls)
 
     # Part B: swapping `.claude` to an external symlink after discovery must fail closed on evaluate_store.
     outside = tmp_path / "outside"
@@ -586,17 +636,71 @@ def test_default_store_stays_anchored_no_absolute_reopen_or_swap_escape(tmp_path
     specs, _, errs = me.discover_stores([], home)
     assert errs == []
     claude_spec = next(s for s in specs if s.kind == "claude")
-    (home / ".claude" / "projects" / "-Users-app" / "memory" / "note.md").unlink()
-    (home / ".claude" / "projects" / "-Users-app" / "memory").rmdir()
-    (home / ".claude" / "projects" / "-Users-app").rmdir()
-    (home / ".claude" / "projects").rmdir()
-    (home / ".claude").rmdir()
+    shutil.rmtree(home / ".claude")
     (home / ".claude").symlink_to(outside)
 
     rep, eval_errs = me.evaluate_store(claude_spec, 90, 90, None, NOW)
     assert rep["file_count"] == 0
     assert len(eval_errs) == 1
+    assert rep["forgetting"]["method"] == "unavailable"
     assert "SWAP_ESCAPE_CANARY" not in json.dumps(rep)
+
+
+def test_default_store_ancestor_swap_before_git_yields_unavailable(tmp_path: Path):
+    home = tmp_path / "home"
+    claude_mem = home / ".claude" / "projects" / "-Users-app" / "memory"
+    _init_git(claude_mem)
+    (claude_mem / "note.md").write_text("---\ndate: 2026-12-10\n---\nLegit note\n")
+    _git(claude_mem, "add", "note.md", ts=NOW - 5 * DAY)
+    _git(claude_mem, "commit", "-m", "init", ts=NOW - 5 * DAY)
+
+    # External repo with distinct append-only history that must NEVER be inspected after swap.
+    outside = tmp_path / "outside"
+    ext_mem = outside / "projects" / "-Users-app" / "memory"
+    _init_git(ext_mem)
+    for i in range(3):
+        with (ext_mem / "note.md").open("a", encoding="utf-8") as fh:
+            fh.write(f"- external {i} 2026-12-0{i + 1}\n")
+        _git(ext_mem, "add", "note.md", ts=NOW - (6 - i) * DAY)
+        _git(ext_mem, "commit", "-m", f"ext {i}", ts=NOW - (6 - i) * DAY)
+
+    specs, _, errs = me.discover_stores([], home)
+    assert errs == []
+    claude_spec = next(s for s in specs if s.kind == "claude")
+
+    # Swap `.claude` to symlink `outside` right after reading the note and before _git_history runs.
+    orig_read = me._read_regular_beneath
+    orig_run = subprocess.run
+    spy, spy_log = _make_git_spy(tmp_path)
+    swapped = False
+
+    def _swap_after_read(root, rel, limit):
+        nonlocal swapped
+        res = orig_read(root, rel, limit)
+        if not swapped:
+            swapped = True
+            shutil.rmtree(home / ".claude")
+            (home / ".claude").symlink_to(outside)
+        return res
+
+    def _traced_run(cmd, *args, **kwargs):
+        if isinstance(cmd, (list, tuple)) and cmd and cmd[0] == "git":
+            cmd = [str(spy), *cmd[1:]]
+        return orig_run(cmd, *args, **kwargs)
+
+    me._read_regular_beneath = _swap_after_read
+    me.subprocess.run = _traced_run
+    try:
+        rep, eval_errs = me.evaluate_store(claude_spec, 90, 90, None, NOW)
+    finally:
+        me._read_regular_beneath = orig_read
+        me.subprocess.run = orig_run
+
+    assert eval_errs == []
+    assert rep["file_count"] == 1
+    assert rep["forgetting"]["method"] == "unavailable"
+    assert rep["healthy"] is True
+    assert not spy_log.exists()
 
 
 def test_hermes_block_scalar_merge_text_allowed_while_direct_merge_rejected(tmp_path: Path):
