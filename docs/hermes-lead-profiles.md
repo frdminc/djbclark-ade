@@ -49,6 +49,7 @@ After merging the plugin change and running
 `/Users/djbclark/src/djbclark-ade/bin/ade-update` on bigmac, refresh
 the installed hook. Check that the source path reported for `ade-yolo` points
 at the updated checkout before running these commands.
+Refresh only with no launches in flight, and compare `paseo ls -g --json` before disabling and after enabling to check for agents created in that window.
 
 ```sh
 paseo plugin disable ade-yolo
@@ -64,14 +65,21 @@ profile launch shape. The hook supplies Auto Accept.
 ```sh
 paseo run --new-workspace local --cwd /Users/djbclark/src/djbclark-ade \
   --provider hermes-djbclark-ade/anthropic:claude-opus-5-5 --thinking high \
-  --no-wait --title 'Hermes profile smoke' -- 'Reply with OK.'
+  --no-wait --title 'Hermes profile smoke' -- 'Run pwd with your shell tool and reply with its output.'
 ```
 
-Verify that the exact returned agent reaches a healthy state and its native
-snapshot reports the named provider, `ade-yolo.applied` equal to `"1"`, and
-`options.auto_accept` equal to `true`. The CLI inspect view omits effective
-provider options. Read the full snapshot as the handoff does, with
-`SMOKE_ID` set to the agent ID returned by `paseo run`.
+Set `SMOKE_ID` to the agent ID returned by `paseo run`. Confirm in the agent's
+activity that it ran `pwd` and returned the output without asking for permission.
+Once the turn is idle, verify that the exact agent has no pending permissions.
+
+```sh
+paseo agent inspect "$SMOKE_ID" --json | jq -e --arg id "$SMOKE_ID" \
+  '.Id == $id and .Status == "idle" and .PendingPermissions == []'
+```
+
+The CLI inspect view omits effective provider options. Read the full snapshot
+as the handoff does to verify the named provider, the plugin stamp, and
+`options.auto_accept`.
 
 ```sh
 PYTHONPATH=/Users/djbclark/src/djbclark-ade/bin python3 - "$SMOKE_ID" <<'PYTHON'
@@ -88,8 +96,7 @@ assert snapshot["options"]["auto_accept"] is True
 PYTHON
 ```
 
-Confirm the smoke prompt received a reply and archive the smoke agent before
-starting the repo lead cutover.
+Archive the smoke agent before starting the repo lead cutover.
 
 `ade-lead-of ensure` uses the profile for a fresh lead of an enrolled repo. It
 retains its existing checks for a current lead and coordination ownership.
