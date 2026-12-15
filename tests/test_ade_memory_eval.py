@@ -544,3 +544,105 @@ def test_cap_severity_uses_exact_counts_not_rounded_ratio(tmp_path: Path):
     codes = [w["code"] for w in st["warnings"]]
     assert codes == ["cap_pressure"]
 
+
+# ---------------------------------------------------------------- Round 4 regression tests
+
+def test_default_store_stays_anchored_no_absolute_reopen_or_swap_escape(tmp_path: Path):
+    home = tmp_path / "home"
+    claude_mem = home / ".claude" / "projects" / "-Users-app" / "memory"
+    claude_mem.mkdir(parents=True)
+    (claude_mem / "note.md").write_text("---\ndate: 2026-12-10\n---\nLegit note\n")
+    hermes_mem = home / ".hermes" / "memories"
+    hermes_mem.mkdir(parents=True)
+    (hermes_mem / "MEMORY.md").write_text("2026-12-10 Hermes note\n")
+
+    # Part A: trace os.open calls to prove default stores never reopen subdirectories by absolute path.
+    orig_open = os.open
+    abs_opens: list[str] = []
+
+    def _traced_open(path, flags, mode=0o777, *, dir_fd=None):
+        if dir_fd is None:
+            abs_opens.append(os.fspath(path))
+        return orig_open(path, flags, mode, dir_fd=dir_fd)
+
+    me.os.open = _traced_open
+    try:
+        rc, out, err = _run_cli(["--home", str(home), "--json"])
+    finally:
+        me.os.open = orig_open
+    assert err == ""
+    assert rc == me.EXIT_OK
+    assert json.loads(out)["summary"]["stores_evaluated"] == 2
+    home_real = os.path.realpath(home)
+    for opened in abs_opens:
+        assert not opened.startswith(home_real + os.sep), f"unanchored absolute reopen: {opened}"
+
+    # Part B: swapping `.claude` to an external symlink after discovery must fail closed on evaluate_store.
+    outside = tmp_path / "outside"
+    ext_mem = outside / "projects" / "-Users-app" / "memory"
+    ext_mem.mkdir(parents=True)
+    (ext_mem / "note.md").write_text("---\ndate: 2026-12-10\n---\nSWAP_ESCAPE_CANARY\n")
+
+    specs, _, errs = me.discover_stores([], home)
+    assert errs == []
+    claude_spec = next(s for s in specs if s.kind == "claude")
+    (home / ".claude" / "projects" / "-Users-app" / "memory" / "note.md").unlink()
+    (home / ".claude" / "projects" / "-Users-app" / "memory").rmdir()
+    (home / ".claude" / "projects" / "-Users-app").rmdir()
+    (home / ".claude" / "projects").rmdir()
+    (home / ".claude").rmdir()
+    (home / ".claude").symlink_to(outside)
+
+    rep, eval_errs = me.evaluate_store(claude_spec, 90, 90, None, NOW)
+    assert rep["file_count"] == 0
+    assert len(eval_errs) == 1
+    assert "SWAP_ESCAPE_CANARY" not in json.dumps(rep)
+
+
+def test_hermes_block_scalar_merge_text_allowed_while_direct_merge_rejected(tmp_path: Path):
+    h = tmp_path / "block-scalar-hermes"
+    (h / ".hermes" / "memories").mkdir(parents=True)
+    (h / ".hermes" / "memories" / "MEMORY.md").write_text("2026-12-10 ok\n")
+    (h / ".hermes" / "config.yaml").write_text(
+        "memory:\n"
+        "  memory_char_limit: 4321\n"
+        "  description: |\n"
+        "    <<: literal text inside block scalar\n"
+        "    - literal bullet inside block scalar\n",
+        encoding="utf-8",
+    )
+    rc, out, err = _run_cli(["--home", str(h), "--json"])
+    assert err == ""
+    assert rc == me.EXIT_OK
+    cap = json.loads(out)["stores"][0]["caps"][0]
+    assert cap["limit"] == 4321
+
+    # Direct mapping merge key at memory child indent is still rejected with exit 2.
+    (h / ".hermes" / "config.yaml").write_text("memory:\n  <<: *defaults\n", encoding="utf-8")
+    rc2, out2, err2 = _run_cli(["--home", str(h), "--json"])
+    assert rc2 == me.EXIT_USAGE and out2 == "" and "Traceback" not in err2
+
+
+def test_glob_git_history_ignores_deletions_under_hidden_dirs(tmp_path: Path):
+    store = tmp_path / "hidden-del-git"
+    _init_git(store)
+    (store / "visible.md").write_text("---\ndate: 2026-12-10\n---\nVisible\n")
+    hidden = store / ".hidden"
+    hidden.mkdir()
+    (hidden / "secret.md").write_text("---\ndate: 2026-12-10\n---\nHidden\n")
+    _git(store, "add", ".", ts=NOW - 10 * DAY)
+    _git(store, "commit", "-m", "add visible and hidden", ts=NOW - 10 * DAY)
+
+    (hidden / "secret.md").unlink()
+    _git(store, "add", "-A", ts=NOW - 2 * DAY)
+    _git(store, "commit", "-m", "delete hidden only", ts=NOW - 2 * DAY)
+
+    for target in (str(store / "**" / "*.md"), str(store)):
+        rc, out, _ = _run_cli(["--home", str(tmp_path / "empty"), "--json", target])
+        assert rc == me.EXIT_OK
+        st = json.loads(out)["stores"][0]
+        assert st["file_count"] == 1
+        assert st["forgetting"]["method"] == "git"
+        assert st["forgetting"]["files_added"] == 1
+        assert st["forgetting"]["files_deleted"] == 0
+        assert st["forgetting"]["lines_deleted"] == 0

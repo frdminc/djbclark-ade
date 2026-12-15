@@ -63,6 +63,8 @@ class StoreSpec:
     top_level_only: bool = False
     explicit_subset: bool = False
     glob_rx: re.Pattern[str] | None = None
+    anchor: Path | None = None
+    anchor_prefix: Path = Path(".")
 
 
 def scrub(text: str) -> str:
@@ -111,13 +113,15 @@ def _read_regular_beneath(root: Path, relative: Path, limit: int) -> tuple[bytes
             os.close(fd)
 
 
-def _walk_md_beneath(root: Path, *, recursive: bool = True) -> tuple[list[Path], list[str]]:
-    """Bounded root-relative walker for regular .md files; skips all symlinks beneath root."""
-    files, errors, stack = [], [], [Path(".")]
+def _walk_md_beneath(anchor: Path, *, prefix: Path = Path("."), recursive: bool = True, skip_missing_root: bool = False) -> tuple[list[Path], list[str], bool]:
+    """Bounded root-relative walker for regular .md files; opens every segment via dir_fd + O_NOFOLLOW."""
+    files, errors, stack, root_ok = [], [], [Path(".")], True
+    display_root = anchor if prefix == Path(".") else anchor / prefix
     while stack:
         rel_dir = stack.pop()
+        open_rel = prefix if rel_dir == Path(".") else (rel_dir if prefix == Path(".") else prefix / rel_dir)
         try:
-            with _open_dir_beneath(root, rel_dir) as dir_fd, os.scandir(dir_fd) as it:
+            with _open_dir_beneath(anchor, open_rel) as dir_fd, os.scandir(dir_fd) as it:
                 subdirs = []
                 for e in sorted(it, key=lambda x: x.name):
                     if e.name.startswith(".") or e.is_symlink():
@@ -130,8 +134,11 @@ def _walk_md_beneath(root: Path, *, recursive: bool = True) -> tuple[list[Path],
                         files.append(rel)
                 stack.extend(reversed(subdirs))
         except OSError as exc:
-            errors.append(f"{scrub(str(root if rel_dir == Path('.') else root / rel_dir))}: {exc.strerror or type(exc).__name__}")
-    return sorted(files, key=lambda p: p.as_posix()), errors
+            if skip_missing_root and rel_dir == Path(".") and exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+                root_ok = False
+                continue
+            errors.append(f"{scrub(str(display_root if rel_dir == Path('.') else display_root / rel_dir))}: {exc.strerror or type(exc).__name__}")
+    return sorted(files, key=lambda p: p.as_posix()), errors, root_ok
 
 
 def _glob_to_regex(pattern: str) -> re.Pattern[str]:
@@ -190,11 +197,11 @@ def read_hermes_limits(home: Path) -> tuple[dict[str, int], str | None]:
                 raise UsageOrConfigError("hermes config: unsupported memory section syntax")
             in_mem, child_indent = bool(re.match(r"^memory\s*:", line)), None
         elif in_mem:
-            if s.startswith("-") or re.match(r"^\s*(?:['\"]<<['\"]|<<)\s*:", line):
-                raise UsageOrConfigError("hermes config: unsupported YAML syntax under memory")
             child_indent = indent if child_indent is None else child_indent
             if indent != child_indent:
                 continue
+            if s.startswith("-") or re.match(r"^\s*(?:['\"]<<['\"]|<<)\s*:", line):
+                raise UsageOrConfigError("hermes config: unsupported YAML syntax under memory")
             if re.match(r"^\s+['\"](?:memory|user)_char_limit['\"]\s*:", line):
                 raise UsageOrConfigError("hermes config: unsupported quoted limit key")
             if m := re.match(r"^\s+(memory_char_limit|user_char_limit)\s*:(.*)$", line):
@@ -249,20 +256,23 @@ def discover_stores(raw_inputs: list[str], home: Path) -> tuple[list[StoreSpec],
     except OSError:
         hreal = ""
 
-    def _add(name: str, kind: str, root: Path, rels: list[Path], *, caps: dict[str, tuple[int, str, str]], top_only: bool = False, subset: bool = False, glob_rx: re.Pattern[str] | None = None) -> None:
+    def _add(name: str, kind: str, root: Path, rels: list[Path], *, caps: dict[str, tuple[int, str, str]], top_only: bool = False, subset: bool = False, glob_rx: re.Pattern[str] | None = None, anchor: Path | None = None, prefix: Path = Path(".")) -> None:
         key = (str(root), ("glob", glob_rx.pattern) if glob_rx else (tuple(rf.as_posix() for rf in rels) if subset else ("*",)))
         if key not in seen:
             seen.add(key)
-            stores.append(StoreSpec(name, kind, root, rels, caps, top_level_only=top_only, explicit_subset=subset, glob_rx=glob_rx))
+            stores.append(StoreSpec(name, kind, root, rels, caps, top_level_only=top_only, explicit_subset=subset, glob_rx=glob_rx, anchor=anchor, anchor_prefix=prefix))
 
-    def _scan_default(name: str, kind: str, root: Path, caps: dict[str, tuple[int, str, str]], *, recursive: bool = True) -> None:
+    def _scan_default(name: str, kind: str, anchor: Path, prefix: Path, caps: dict[str, tuple[int, str, str]], *, recursive: bool = True) -> None:
         nonlocal skipped
+        root = anchor if prefix == Path(".") else anchor / prefix
         if (str(root), ("*",)) in seen:
             return
-        rels, werrs = _walk_md_beneath(root, recursive=recursive)
+        rels, werrs, existed = _walk_md_beneath(anchor, prefix=prefix, recursive=recursive, skip_missing_root=prefix != Path("."))
         errors.extend(werrs)
+        if not existed:
+            return
         if rels:
-            _add(name, kind, root, rels, caps=caps, top_only=not recursive)
+            _add(name, kind, root, rels, caps=caps, top_only=not recursive, anchor=anchor, prefix=prefix)
         else:
             seen.add((str(root), ("*",)))
             if not werrs:
@@ -272,26 +282,17 @@ def discover_stores(raw_inputs: list[str], home: Path) -> tuple[list[StoreSpec],
         if home_real is None:
             return stores, skipped, errors
         hpre = read_hermes_limits(home)
-        try:
-            if _home_scandir(home_real, Path(".hermes/memories")) is not None:
-                _scan_default("hermes", "hermes", home_real / ".hermes/memories", _caps_for(True, home, hpre), recursive=False)
-        except OSError as exc:
-            errors.append(f"{scrub(str(home_real / '.hermes/memories'))}: {exc.strerror or type(exc).__name__}")
+        _scan_default("hermes", "hermes", home_real, Path(".hermes/memories"), _caps_for(True, home, hpre), recursive=False)
         for pname, ppath in read_basic_memory_projects(home):
             if ppath.is_dir():
-                _scan_default(f"basic-memory:{pname}", "basic-memory", Path(os.path.realpath(ppath)), _caps_for(False, home))
+                _scan_default(f"basic-memory:{pname}", "basic-memory", Path(os.path.realpath(ppath)), Path("."), _caps_for(False, home))
         try:
             pnames = _home_scandir(home_real, Path(".claude/projects"), dirs_only=True) or []
         except OSError as exc:
             errors.append(f"{scrub(str(home_real / '.claude/projects'))}: {exc.strerror or type(exc).__name__}")
             pnames = []
         for pname in pnames:
-            rel_mem = Path(".claude/projects") / pname / "memory"
-            try:
-                if _home_scandir(home_real, rel_mem) is not None:
-                    _scan_default(f"claude:{pname}", "claude", home_real / rel_mem, _caps_for(False, home))
-            except OSError as exc:
-                errors.append(f"{scrub(str(home_real / rel_mem))}: {exc.strerror or type(exc).__name__}")
+            _scan_default(f"claude:{pname}", "claude", home_real, Path(".claude/projects") / pname / "memory", _caps_for(False, home))
         return stores, skipped, errors
 
     for raw in raw_inputs:
@@ -306,7 +307,7 @@ def discover_stores(raw_inputs: list[str], home: Path) -> tuple[list[StoreSpec],
                 errors.append(f"{scrub(raw)}: glob root does not exist")
                 continue
             root = Path(os.path.realpath(base_dir))
-            all_md, werrs = _walk_md_beneath(root, recursive=("**" in rel_pat or "/" in rel_pat))
+            all_md, werrs, _ = _walk_md_beneath(root, recursive=("**" in rel_pat or "/" in rel_pat))
             errors.extend(werrs)
             matched = [rf for rf in all_md if rx.fullmatch(rf.as_posix())]
             if not matched:
@@ -319,7 +320,7 @@ def discover_stores(raw_inputs: list[str], home: Path) -> tuple[list[StoreSpec],
         elif p.is_dir():
             root = Path(os.path.realpath(p))
             is_h = str(root) == hreal
-            rels, werrs = _walk_md_beneath(root, recursive=not is_h)
+            rels, werrs, _ = _walk_md_beneath(root, recursive=not is_h)
             errors.extend(werrs)
             _add(p.name or str(root), "explicit", root, rels, caps=_caps_for(is_h, home), top_only=is_h)
         else:
@@ -402,6 +403,12 @@ def _run_git(cwd: Path, subcmd: str, *args: str) -> subprocess.CompletedProcess[
 
 
 def _git_history(spec: StoreSpec, now: float, window_days: int) -> dict[str, Any] | None:
+    if spec.anchor is not None and spec.anchor_prefix != Path("."):
+        try:
+            with _open_dir_beneath(spec.anchor, spec.anchor_prefix):
+                pass
+        except OSError:
+            return None
     rp = _run_git(spec.root, "rev-parse", "--show-toplevel", "--git-common-dir")
     lines = [ln.strip() for ln in rp.stdout.splitlines() if ln.strip()] if (rp and rp.returncode == 0) else []
     if len(lines) < 2:
@@ -433,10 +440,12 @@ def _git_history(spec: StoreSpec, now: float, window_days: int) -> dict[str, Any
             return p in exp
         if not p.lower().endswith(".md"):
             return False
+        rel_p = p if rel_root == "." else (p[len(rel_root) + 1:] if p.startswith(rel_root + "/") else "")
+        if not rel_p or any(part.startswith(".") for part in rel_p.split("/")):
+            return False
         if spec.glob_rx is not None:
-            rel_p = p if rel_root == "." else (p[len(rel_root) + 1:] if p.startswith(rel_root + "/") else "")
-            return bool(rel_p and spec.glob_rx.fullmatch(rel_p))
-        return (not (spec.top_level_only and "/" in p)) if rel_root == "." else (p == rel_root or (p.startswith(rel_root + "/") and not (spec.top_level_only and "/" in p[len(rel_root) + 1:])))
+            return bool(spec.glob_rx.fullmatch(rel_p))
+        return not (spec.top_level_only and "/" in rel_p)
 
     wargs = [f"--until=@{int(now) + 60}", *([f"--since=@{int(now - window_days * DAY)}"] if window_days > 0 else [])]
     res = _run_git(top, "log", *wargs, "-M", "--no-ext-diff", "--no-textconv", "--raw", "--numstat", "-z", "--format=COMMIT%x09%H", "--", *pathspecs)
@@ -495,10 +504,12 @@ def evaluate_store(spec: StoreSpec, max_age_days: int, window_days: int, char_li
     errors, today = [], datetime.datetime.fromtimestamp(now, tz=datetime.timezone.utc).date()
     total_e = dated_e = stale_e = undated_e = readable = tchars = tbytes = tlines = 0
     stale_locs, mtimes, sizes, caps = [], [], [], []
+    anchor = spec.anchor or spec.root
     for rel in spec.rel_files:
         full = spec.root / rel
+        open_rel = rel if spec.anchor_prefix == Path(".") else spec.anchor_prefix / rel
         try:
-            raw, mtime = _read_regular_beneath(spec.root, rel, MAX_FILE_BYTES)
+            raw, mtime = _read_regular_beneath(anchor, open_rel, MAX_FILE_BYTES)
         except (OSError, ValueError) as exc:
             errors.append(f"{scrub(str(full))}: {exc}")
             continue
