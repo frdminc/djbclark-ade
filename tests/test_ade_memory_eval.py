@@ -434,3 +434,113 @@ def test_wrapper_end_to_end_is_strictly_readonly(tmp_path: Path):
         assert "2026-12-10" not in r.stdout
     assert _tree_snapshot(home) == before
     assert not (iso_bin / "__pycache__").exists()
+
+
+# ---------------------------------------------------------------- Round 3 regression tests (findings 1-5)
+
+def test_default_discovery_skips_unconfigured_ancestor_symlinks(tmp_path: Path):
+    outside = tmp_path / "outside"
+    ext_claude = outside / "projects" / "-Users-ext" / "memory"
+    ext_claude.mkdir(parents=True)
+    (ext_claude / "note.md").write_text("---\ndate: 2026-12-10\n---\nANCESTOR_CANARY_4411\n")
+
+    ext_hermes = outside / "hermes-dir"
+    (ext_hermes / "memories").mkdir(parents=True)
+    (ext_hermes / "memories" / "MEMORY.md").write_text("2026-12-10 HERMES_ANCESTOR_CANARY\n")
+
+    ext_bm = outside / "bm-dir"
+    ext_bm.mkdir(parents=True)
+    bm_target = outside / "bm-notes"
+    bm_target.mkdir(parents=True)
+    (bm_target / "note.md").write_text("---\ndate: 2026-12-10\n---\nBM_ANCESTOR_CANARY\n")
+    (ext_bm / "config.json").write_text(json.dumps({"projects": {"ext": {"path": str(bm_target)}}}))
+
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / ".claude").symlink_to(outside)
+    (home / ".hermes").symlink_to(ext_hermes)
+    (home / ".basic-memory").symlink_to(ext_bm)
+
+    rc, out, err = _run_cli(["--home", str(home), "--json"])
+    assert err == ""
+    assert rc == me.EXIT_OK
+    data = json.loads(out)
+    assert data["summary"]["stores_evaluated"] == 0
+    assert "outside" not in out
+    assert "ANCESTOR_CANARY_4411" not in out
+
+
+def test_markdown_glob_counts_deleted_files_in_git_forgetting(tmp_path: Path):
+    store = tmp_path / "glob-git"
+    _init_git(store)
+    (store / "keep.md").write_text("---\ndate: 2026-12-10\n---\nKeep line\n")
+    (store / "drop.md").write_text("---\ndate: 2026-12-01\n---\nDrop line\n")
+    _git(store, "add", ".", ts=NOW - 10 * DAY)
+    _git(store, "commit", "-m", "add two notes", ts=NOW - 10 * DAY)
+
+    (store / "drop.md").unlink()
+    _git(store, "add", "-A", ts=NOW - 2 * DAY)
+    _git(store, "commit", "-m", "delete drop.md", ts=NOW - 2 * DAY)
+
+    rc_dir, out_dir, _ = _run_cli(["--home", str(tmp_path / "empty"), "--json", str(store)])
+    rc_glob, out_glob, _ = _run_cli(["--home", str(tmp_path / "empty"), "--json", str(store / "**" / "*.md")])
+    assert rc_dir == me.EXIT_OK
+    assert rc_glob == me.EXIT_OK
+    f_dir = json.loads(out_dir)["stores"][0]["forgetting"]
+    f_glob = json.loads(out_glob)["stores"][0]["forgetting"]
+    assert f_glob["method"] == "git"
+    assert f_glob["files_deleted"] == 1
+    assert f_glob["lines_deleted"] == f_dir["lines_deleted"]
+    assert f_glob["forgetting_ratio"] == f_dir["forgetting_ratio"]
+
+
+def test_hermes_yaml_merge_key_rejected_with_exit_2(tmp_path: Path):
+    h = tmp_path / "merge-hermes"
+    (h / ".hermes" / "memories").mkdir(parents=True)
+    (h / ".hermes" / "memories" / "MEMORY.md").write_text("2026-12-10 ok\n")
+    (h / ".hermes" / "config.yaml").write_text(
+        "defaults: &mem_defaults\n"
+        "  memory_char_limit: 4321\n"
+        "memory:\n"
+        "  <<: *mem_defaults\n",
+        encoding="utf-8",
+    )
+    rc, out, err = _run_cli(["--home", str(h), "--json"])
+    assert rc == me.EXIT_USAGE
+    assert out == ""
+    assert "Traceback" not in err
+
+
+def test_malformed_glob_bracket_range_exits_2_without_traceback(tmp_path: Path):
+    store = tmp_path / "bad-glob"
+    store.mkdir()
+    (store / "note.md").write_text("---\ndate: 2026-12-10\n---\nFresh\n")
+    bad_pat = str(store / "[z-a]*.md")
+
+    for extra in ([], ["--json"]):
+        rc, out, err = _run_cli(["--home", str(tmp_path / "empty"), *extra, bad_pat])
+        assert rc == me.EXIT_USAGE
+        assert out == ""
+        assert "Traceback" not in err
+        assert "[z-a]" not in err
+
+
+def test_cap_severity_uses_exact_counts_not_rounded_ratio(tmp_path: Path):
+    store = tmp_path / "cap-rounding"
+    store.mkdir()
+    # 29,999 chars under a 30,000-char limit must be cap_pressure, never cap_exceeded.
+    (store / "near_max.md").write_text("2026-12-10 " + "a" * (29999 - 11))
+    # 23,999 chars under a 30,000-char limit (< 80% exact) must be ok, never cap_pressure.
+    (store / "below_pressure.md").write_text("2026-12-10 " + "b" * (23999 - 11))
+
+    rc, out, _ = _run_cli(["--home", str(tmp_path / "empty"), "--char-limit", "30000", "--json", str(store)])
+    assert rc == me.EXIT_WARN
+    st = json.loads(out)["stores"][0]
+    by_name = {Path(c["path"]).name: c for c in st["caps"]}
+    assert by_name["near_max.md"]["current"] == 29999
+    assert by_name["near_max.md"]["status"] == "pressure"
+    assert by_name["below_pressure.md"]["current"] == 23999
+    assert by_name["below_pressure.md"]["status"] == "ok"
+    codes = [w["code"] for w in st["warnings"]]
+    assert codes == ["cap_pressure"]
+

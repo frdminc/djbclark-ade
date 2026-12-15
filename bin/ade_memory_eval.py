@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import datetime
+import errno
 import json
 import os
 import re
@@ -26,7 +27,6 @@ REPORT_VERSION, EXIT_OK, EXIT_WARN, EXIT_USAGE, EXIT_ERROR = 1, 0, 1, 2, 3
 DAY, MAX_FILE_BYTES, MAX_CONFIG_BYTES = 86400.0, 4 * 1024 * 1024, 256 * 1024
 MAX_LOCATIONS, MAX_CHURN_FILES, GIT_TIMEOUT_S = 20, 10, 15
 DEFAULT_MAX_AGE_DAYS, DEFAULT_WINDOW_DAYS = 90, 90
-STALE_WARN_RATIO, UNDATED_WARN_RATIO, CAP_WARN_RATIO = 0.25, 0.50, 0.80
 CHURN_MIN_REVISIONS, DEFAULT_HERMES_CHAR_LIMIT, DEFAULT_CLAUDE_MEMORY_LINE_LIMIT = 5, 5000, 200
 
 _ALLOWED_GIT_CMDS = frozenset({"rev-parse", "config", "ls-files", "log"})
@@ -62,6 +62,7 @@ class StoreSpec:
     file_caps: dict[str, tuple[int, str, str]] = field(default_factory=dict)
     top_level_only: bool = False
     explicit_subset: bool = False
+    glob_rx: re.Pattern[str] | None = None
 
 
 def scrub(text: str) -> str:
@@ -135,17 +136,47 @@ def _walk_md_beneath(root: Path, *, recursive: bool = True) -> tuple[list[Path],
 
 def _glob_to_regex(pattern: str) -> re.Pattern[str]:
     tbl = {"**/": "(?:.+/)?", "**": ".*", "*": "[^/]*", "?": "[^/]"}
-    return re.compile("^" + _GLOB_TOK_RE.sub(lambda m: tbl[m.group(0)] if m.group(0) in tbl else (f"[^{m.group(0)[2:-1].replace('/', '')}]" if m.group(0).startswith("[!") else f"[{m.group(0)[1:-1].replace('/', '')}]") if m.group(0).startswith("[") and len(m.group(0)) > 2 else re.escape(m.group(0)), pattern) + "$")
+    def _rep(m: re.Match[str]) -> str:
+        t = m.group(0)
+        if t in tbl:
+            return tbl[t]
+        if t.startswith("["):
+            if len(t) <= 2 or not t.endswith("]"):
+                raise UsageOrConfigError("invalid glob pattern")
+            inner = t[1:-1].replace("/", "")
+            return f"[^{inner[1:]}]" if inner.startswith("!") else f"[{inner}]"
+        return re.escape(t)
+    try:
+        return re.compile("^" + _GLOB_TOK_RE.sub(_rep, pattern) + "$")
+    except re.error as exc:
+        raise UsageOrConfigError("invalid glob pattern") from exc
+
+
+def _home_scandir(home_real: Path, rel: Path, *, dirs_only: bool = False) -> list[str] | None:
+    """List names inside rel beneath home_real with O_NOFOLLOW on every component; None if absent/symlink."""
+    try:
+        with _open_dir_beneath(home_real, rel) as fd, os.scandir(fd) as it:
+            return sorted(e.name for e in it if not dirs_only or (not e.is_symlink() and e.is_dir(follow_symlinks=False)))
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+            return None
+        raise
 
 
 def read_hermes_limits(home: Path) -> tuple[dict[str, int], str | None]:
     """Read plain block-mapping memory/user char limits; reject unsupported YAML with exit 2."""
-    hroot = home / ".hermes"
-    cfg = next((n for n in ("config.yaml", "config.yml") if (hroot / n).exists() or (hroot / n).is_symlink()), None)
+    if not home.is_dir():
+        return {}, None
+    home_real = Path(os.path.realpath(home))
+    try:
+        names = _home_scandir(home_real, Path(".hermes"))
+    except OSError as exc:
+        raise UsageOrConfigError("hermes config: unreadable .hermes directory") from exc
+    cfg = next((n for n in ("config.yaml", "config.yml") if names and n in names), None)
     if cfg is None:
         return {}, None
     try:
-        raw, _ = _read_regular_beneath(Path(os.path.realpath(hroot)), Path(cfg), MAX_CONFIG_BYTES)
+        raw, _ = _read_regular_beneath(home_real, Path(".hermes") / cfg, MAX_CONFIG_BYTES)
     except (OSError, ValueError) as exc:
         raise UsageOrConfigError("hermes config: unreadable or oversized config.yaml") from exc
     limits, in_mem, child_indent = {}, False, None
@@ -159,8 +190,8 @@ def read_hermes_limits(home: Path) -> tuple[dict[str, int], str | None]:
                 raise UsageOrConfigError("hermes config: unsupported memory section syntax")
             in_mem, child_indent = bool(re.match(r"^memory\s*:", line)), None
         elif in_mem:
-            if s.startswith("-"):
-                raise UsageOrConfigError("hermes config: unsupported sequence under memory")
+            if s.startswith("-") or re.match(r"^\s*(?:['\"]<<['\"]|<<)\s*:", line):
+                raise UsageOrConfigError("hermes config: unsupported YAML syntax under memory")
             child_indent = indent if child_indent is None else child_indent
             if indent != child_indent:
                 continue
@@ -171,16 +202,22 @@ def read_hermes_limits(home: Path) -> tuple[dict[str, int], str | None]:
                 if not _UINT_RE.fullmatch(val) or int(val) <= 0:
                     raise UsageOrConfigError(f"hermes config: invalid {m.group(1)}")
                 limits["MEMORY.md" if m.group(1) == "memory_char_limit" else "USER.md"] = int(val)
-    return limits, str(hroot / cfg)
+    return limits, str(home_real / ".hermes" / cfg)
 
 
 def read_basic_memory_projects(home: Path) -> list[tuple[str, Path]]:
     """Read project paths from <home>/.basic-memory/config.json (bounded, fail-closed -> exit 2)."""
-    bm_root, cfg = home / ".basic-memory", home / ".basic-memory" / "config.json"
-    if not (cfg.exists() or cfg.is_symlink()):
+    if not home.is_dir():
+        return []
+    home_real = Path(os.path.realpath(home))
+    try:
+        names = _home_scandir(home_real, Path(".basic-memory"))
+    except OSError as exc:
+        raise UsageOrConfigError("basic-memory config: unreadable .basic-memory directory") from exc
+    if not (names and "config.json" in names):
         return []
     try:
-        raw, _ = _read_regular_beneath(Path(os.path.realpath(bm_root)), Path("config.json"), MAX_CONFIG_BYTES)
+        raw, _ = _read_regular_beneath(home_real, Path(".basic-memory/config.json"), MAX_CONFIG_BYTES)
         data = json.loads(raw.decode("utf-8").lstrip("\ufeff"))
     except (OSError, ValueError, RecursionError) as exc:
         raise UsageOrConfigError("basic-memory config: invalid or unreadable config.json") from exc
@@ -206,17 +243,20 @@ def _caps_for(is_hermes: bool, home: Path, pre: tuple[dict[str, int], str | None
 def discover_stores(raw_inputs: list[str], home: Path) -> tuple[list[StoreSpec], int, list[str]]:
     """Discover default stores under home, or resolve explicit paths/Markdown globs via one walker."""
     stores, errors, seen, skipped = [], [], set(), 0
-    hreal = os.path.realpath(home / ".hermes" / "memories")
+    home_real = Path(os.path.realpath(home)) if home.is_dir() else None
+    try:
+        hreal = str(home_real / ".hermes/memories") if (home_real and _home_scandir(home_real, Path(".hermes/memories")) is not None) else ""
+    except OSError:
+        hreal = ""
 
-    def _add(name: str, kind: str, root: Path, rels: list[Path], *, caps: dict[str, tuple[int, str, str]], top_only: bool = False, subset: bool = False) -> None:
-        key = (str(root), tuple(rf.as_posix() for rf in rels) if subset else ("*",))
+    def _add(name: str, kind: str, root: Path, rels: list[Path], *, caps: dict[str, tuple[int, str, str]], top_only: bool = False, subset: bool = False, glob_rx: re.Pattern[str] | None = None) -> None:
+        key = (str(root), ("glob", glob_rx.pattern) if glob_rx else (tuple(rf.as_posix() for rf in rels) if subset else ("*",)))
         if key not in seen:
             seen.add(key)
-            stores.append(StoreSpec(name, kind, root, rels, caps, top_level_only=top_only, explicit_subset=subset))
+            stores.append(StoreSpec(name, kind, root, rels, caps, top_level_only=top_only, explicit_subset=subset, glob_rx=glob_rx))
 
-    def _scan_default(name: str, kind: str, path: Path, caps: dict[str, tuple[int, str, str]], *, recursive: bool = True) -> None:
+    def _scan_default(name: str, kind: str, root: Path, caps: dict[str, tuple[int, str, str]], *, recursive: bool = True) -> None:
         nonlocal skipped
-        root = Path(os.path.realpath(path))
         if (str(root), ("*",)) in seen:
             return
         rels, werrs = _walk_md_beneath(root, recursive=recursive)
@@ -229,21 +269,29 @@ def discover_stores(raw_inputs: list[str], home: Path) -> tuple[list[StoreSpec],
                 skipped += 1
 
     if not raw_inputs:
-        hpre, hdir = read_hermes_limits(home), home / ".hermes" / "memories"
-        if hdir.is_dir() and not hdir.is_symlink():
-            _scan_default("hermes", "hermes", hdir, _caps_for(True, home, hpre), recursive=False)
+        if home_real is None:
+            return stores, skipped, errors
+        hpre = read_hermes_limits(home)
+        try:
+            if _home_scandir(home_real, Path(".hermes/memories")) is not None:
+                _scan_default("hermes", "hermes", home_real / ".hermes/memories", _caps_for(True, home, hpre), recursive=False)
+        except OSError as exc:
+            errors.append(f"{scrub(str(home_real / '.hermes/memories'))}: {exc.strerror or type(exc).__name__}")
         for pname, ppath in read_basic_memory_projects(home):
             if ppath.is_dir():
-                _scan_default(f"basic-memory:{pname}", "basic-memory", ppath, _caps_for(False, home))
-        cproj = home / ".claude" / "projects"
-        if cproj.is_dir() and not cproj.is_symlink():
+                _scan_default(f"basic-memory:{pname}", "basic-memory", Path(os.path.realpath(ppath)), _caps_for(False, home))
+        try:
+            pnames = _home_scandir(home_real, Path(".claude/projects"), dirs_only=True) or []
+        except OSError as exc:
+            errors.append(f"{scrub(str(home_real / '.claude/projects'))}: {exc.strerror or type(exc).__name__}")
+            pnames = []
+        for pname in pnames:
+            rel_mem = Path(".claude/projects") / pname / "memory"
             try:
-                for pdir in sorted(cproj.iterdir(), key=lambda p: p.name):
-                    mdir = pdir / "memory"
-                    if not pdir.is_symlink() and not mdir.is_symlink() and mdir.is_dir():
-                        _scan_default(f"claude:{pdir.name}", "claude", mdir, _caps_for(False, home))
+                if _home_scandir(home_real, rel_mem) is not None:
+                    _scan_default(f"claude:{pname}", "claude", home_real / rel_mem, _caps_for(False, home))
             except OSError as exc:
-                errors.append(f"{scrub(str(cproj))}: {exc.strerror or type(exc).__name__}")
+                errors.append(f"{scrub(str(home_real / rel_mem))}: {exc.strerror or type(exc).__name__}")
         return stores, skipped, errors
 
     for raw in raw_inputs:
@@ -253,18 +301,19 @@ def discover_stores(raw_inputs: list[str], home: Path) -> tuple[list[StoreSpec],
         if any(ch in p.as_posix() for ch in _GLOB_CHARS):
             idx = next(i for i, part in enumerate(p.parts) if any(ch in part for ch in _GLOB_CHARS))
             base_dir, rel_pat = (Path(*p.parts[:idx]) if idx else Path(".")), "/".join(p.parts[idx:])
+            rx = _glob_to_regex(rel_pat)
             if not base_dir.is_dir():
                 errors.append(f"{scrub(raw)}: glob root does not exist")
                 continue
             root = Path(os.path.realpath(base_dir))
             all_md, werrs = _walk_md_beneath(root, recursive=("**" in rel_pat or "/" in rel_pat))
             errors.extend(werrs)
-            matched = [rf for rf in all_md if _glob_to_regex(rel_pat).fullmatch(rf.as_posix())]
+            matched = [rf for rf in all_md if rx.fullmatch(rf.as_posix())]
             if not matched:
                 errors.append(f"{scrub(raw)}: glob matched no regular Markdown files")
                 continue
             is_h = str(root) == hreal
-            _add(root.name or str(root), "explicit", root, matched, caps=_caps_for(is_h, home), top_only=is_h, subset=True)
+            _add(root.name or str(root), "explicit", root, matched, caps=_caps_for(is_h, home), top_only=is_h, glob_rx=rx)
         elif not (p.exists() or p.is_symlink()):
             errors.append(f"{scrub(raw)}: path does not exist")
         elif p.is_dir():
@@ -384,6 +433,9 @@ def _git_history(spec: StoreSpec, now: float, window_days: int) -> dict[str, Any
             return p in exp
         if not p.lower().endswith(".md"):
             return False
+        if spec.glob_rx is not None:
+            rel_p = p if rel_root == "." else (p[len(rel_root) + 1:] if p.startswith(rel_root + "/") else "")
+            return bool(rel_p and spec.glob_rx.fullmatch(rel_p))
         return (not (spec.top_level_only and "/" in p)) if rel_root == "." else (p == rel_root or (p.startswith(rel_root + "/") and not (spec.top_level_only and "/" in p[len(rel_root) + 1:])))
 
     wargs = [f"--until=@{int(now) + 60}", *([f"--since=@{int(now - window_days * DAY)}"] if window_days > 0 else [])]
@@ -468,8 +520,8 @@ def evaluate_store(spec: StoreSpec, max_age_days: int, window_days: int, char_li
         if cap_spec := ((char_limit, "chars", "cli") if char_limit is not None else spec.file_caps.get(rel.name)):
             lim, unit, src = cap_spec
             cur = nchars if unit == "chars" else nlines
-            ratio = round(cur / lim, 4)
-            caps.append({"path": spath, "unit": unit, "current": cur, "limit": lim, "ratio": ratio, "source": scrub(src), "status": "exceeded" if ratio >= 1.0 else ("pressure" if ratio >= CAP_WARN_RATIO else "ok")})
+            status = "exceeded" if cur >= lim else ("pressure" if cur * 10 >= lim * 8 else "ok")
+            caps.append({"path": spath, "unit": unit, "current": cur, "limit": lim, "ratio": round(cur / lim, 4), "source": scrub(src), "status": status})
 
     stale_locs.sort(key=lambda x: (-x["age_days"], x["path"], x["line"]))
     s_rat, u_rat = (round(stale_e / total_e, 4) if total_e else 0.0), (round(undated_e / total_e, 4) if total_e else 0.0)
@@ -486,8 +538,8 @@ def evaluate_store(spec: StoreSpec, max_age_days: int, window_days: int, char_li
         churn = {"method": "snapshot", "recently_modified_7d": sum(1 for a in ages if a <= 7.0), "recently_modified_30d": sum(1 for a in ages if a <= 30.0), "high_churn_file_count": 0, "high_churn_files": []}
 
     warnings = [
-        *([{"code": "stale_entries_high", "detail": f"{stale_e}/{total_e} entries ({s_rat * 100:.1f}%) older than {max_age_days}d"}] if stale_e > 0 and s_rat >= STALE_WARN_RATIO else []),
-        *([{"code": "undated_immortal_high", "detail": f"{undated_e}/{total_e} entries ({u_rat * 100:.1f}%) undated/immortal"}] if undated_e > 0 and u_rat >= UNDATED_WARN_RATIO else []),
+        *([{"code": "stale_entries_high", "detail": f"{stale_e}/{total_e} entries ({s_rat * 100:.1f}%) older than {max_age_days}d"}] if stale_e > 0 and stale_e * 4 >= total_e else []),
+        *([{"code": "undated_immortal_high", "detail": f"{undated_e}/{total_e} entries ({u_rat * 100:.1f}%) undated/immortal"}] if undated_e > 0 and undated_e * 2 >= total_e else []),
         *([{"code": "append_only", "detail": f"0 lines and 0 files deleted across {forgetting['commits']} commits (+{forgetting['lines_added']} lines)"}] if forgetting["append_only"] else []),
         *([{"code": "high_churn", "detail": f"{churn['high_churn_file_count']} file(s) revised >={CHURN_MIN_REVISIONS} times in {window_days}d"}] if churn["high_churn_file_count"] > 0 else []),
         *({"code": f"cap_{c['status']}", "detail": f"{c['path']}: {c['current']}/{c['limit']} {c['unit']} ({c['ratio'] * 100:.1f}%, {c['source']})"} for c in caps if c["status"] in ("exceeded", "pressure")),
