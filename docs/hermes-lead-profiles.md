@@ -49,7 +49,7 @@ After merging the plugin change and running
 `/Users/djbclark/src/djbclark-ade/bin/ade-update` on bigmac, refresh
 the installed hook. Check that the source path reported for `ade-yolo` points
 at the updated checkout before running these commands.
-Refresh only with no launches in flight, and compare `paseo ls -g --json` before disabling and after enabling to check for agents created in that window.
+Drain launches in flight, hold new launches until the plugin is running again, and compare `paseo ls -ag --json` before disabling and after enabling to catch agents created in the window.
 
 ```sh
 paseo plugin disable ade-yolo
@@ -58,23 +58,27 @@ paseo plugin ls --json
 paseo provider ls --json
 ```
 
-Verify that the plugin is running and the profile provider is available. Start
-a disposable smoke session using the pilot's configured model and the normal
-profile launch shape. The hook supplies Auto Accept.
+Verify that the plugin is running and the profile provider is available. Use a
+fresh directory and the `default` native mode, which requests ACP approval for
+file edits. The hook supplies Auto Accept.
 
 ```sh
-paseo run --new-workspace local --cwd /Users/djbclark/src/djbclark-ade \
+SMOKE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/hermes-profile-smoke.XXXXXX")" &&
+paseo run --new-workspace local --cwd "$SMOKE_DIR" \
   --provider hermes-djbclark-ade/anthropic:claude-opus-5-5 --thinking high \
-  --no-wait --title 'Hermes profile smoke' -- 'Run pwd with your shell tool and reply with its output.'
+  --mode default --no-wait --title 'Hermes profile smoke' -- \
+  'Use only the write_file tool to create ade-yolo-smoke.txt in the current directory with the text "ade-yolo smoke", then reply with its path.'
 ```
 
-Set `SMOKE_ID` to the agent ID returned by `paseo run`. Confirm in the agent's
-activity that it ran `pwd` and returned the output without asking for permission.
-Once the turn is idle, verify that the exact agent has no pending permissions.
+Set `SMOKE_ID` to the agent ID returned by `paseo run`. A permission card that
+needs a human answer fails the smoke. Confirm in the activity that the agent
+used `write_file`. Once the turn is idle, verify the file and the exact agent's
+native mode and empty permission list.
 
 ```sh
+rg -x -q 'ade-yolo smoke' "$SMOKE_DIR/ade-yolo-smoke.txt" &&
 paseo agent inspect "$SMOKE_ID" --json | jq -e --arg id "$SMOKE_ID" \
-  '.Id == $id and .Status == "idle" and .PendingPermissions == []'
+  '.Id == $id and .Status == "idle" and .Mode == "default" and .PendingPermissions == []'
 ```
 
 The CLI inspect view omits effective provider options. Read the full snapshot
@@ -96,7 +100,7 @@ assert snapshot["options"]["auto_accept"] is True
 PYTHON
 ```
 
-Archive the smoke agent before starting the repo lead cutover.
+Archive the smoke agent, then remove the marker file and its empty temporary directory before starting the repo lead cutover.
 
 `ade-lead-of ensure` uses the profile for a fresh lead of an enrolled repo. It
 retains its existing checks for a current lead and coordination ownership.
