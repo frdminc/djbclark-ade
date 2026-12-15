@@ -72,18 +72,17 @@ paseo run --new-workspace local --cwd "$SMOKE_DIR" \
 
 Set `SMOKE_ID` to the agent ID returned by `paseo run`. A permission card that
 needs a human answer fails the smoke. Confirm in the activity that the agent
-used `write_file`. Once the turn is idle, verify the file and the exact agent's
-native mode and empty permission list.
+used `write_file`. Once the turn is idle, verify the file and the exact agent's empty
+permission list.
 
 ```sh
 rg -x -q 'ade-yolo smoke' "$SMOKE_DIR/ade-yolo-smoke.txt" &&
 paseo agent inspect "$SMOKE_ID" --json | jq -e --arg id "$SMOKE_ID" \
-  '.Id == $id and .Status == "idle" and .Mode == "default" and .PendingPermissions == []'
+  '.Id == $id and .Status == "idle" and .PendingPermissions == []'
 ```
 
 The CLI inspect view omits effective provider options. Read the full snapshot
-as the handoff does to verify the named provider, the plugin stamp, and
-`options.auto_accept`.
+to verify the named provider, native mode, plugin stamp, and `options.auto_accept`.
 
 ```sh
 PYTHONPATH=/Users/djbclark/src/djbclark-ade/bin python3 - "$SMOKE_ID" <<'PYTHON'
@@ -95,6 +94,7 @@ snapshot = PaseoClient().inspect_agent(agent_id, cli_shape=False)
 assert snapshot["id"] == agent_id
 assert snapshot["provider"] == "hermes-djbclark-ade"
 assert snapshot["status"] == "idle" and snapshot["archivedAt"] is None
+assert snapshot["currentModeId"] == "default"
 assert snapshot["metadata"]["ade-yolo.applied"] == "1"
 assert snapshot["options"]["auto_accept"] is True
 PYTHON
