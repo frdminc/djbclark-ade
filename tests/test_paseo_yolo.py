@@ -1,9 +1,12 @@
 """Exact native catalogs and effective readback, never provider-label inference."""
+import json
 import sys
+import tomllib
 from pathlib import Path
 import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'bin'))
 import paseo_yolo as y
+from ade_lead_profiles import profile_launch
 
 
 def catalog(provider='claude', modes=None, **kw):
@@ -161,3 +164,42 @@ def test_hermes_readback_stays_mandatory():
     assert y.verify_unattended_snapshot(plan, live, agent_id='agent-1')['ok']
     drift = {**snapshot('hermes', 'ask'), 'AvailableModes': [{'id': m} for m in HERMES_MODES]}
     assert not y.verify_unattended_snapshot(plan, drift, agent_id='agent-1')['ok']
+
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+HERMES_PROFILE_MODES = ["default", "accept_edits", "dont_ask"]
+AUTO_ACCEPT_CONTROL = {"controls": [{"type": "toggle", "key": "auto_accept"}]}
+
+
+def enrolled_hermes_profiles():
+    rows = tomllib.loads((REPO_ROOT / "config/lead-profiles.toml").read_text())["lead_profiles"]
+    return sorted(profile_launch(repo)["provider"] for repo in rows)
+
+
+def test_packaged_hermes_profile_ids_match_registry():
+    packaged = REPO_ROOT / "plugins/ade-yolo/server/hermes-profiles.json"
+    assert sorted(json.loads(packaged.read_text())) == enrolled_hermes_profiles()
+
+
+@pytest.mark.parametrize("provider", enrolled_hermes_profiles())
+def test_enrolled_hermes_profile_requires_advertised_auto_accept(provider):
+    row = catalog(provider, HERMES_PROFILE_MODES)
+    row["modes"][2]["isUnattended"] = True
+    assert y.yolo_mode(provider) is None
+    assert y.plan_unattended_config(provider, row)["status"] == "unavailable"
+    assert y.plan_launch_config(provider, row)["status"] == "unavailable"
+    plan = y.plan_unattended_config(provider, row, controls=AUTO_ACCEPT_CONTROL)
+    assert plan["status"] == "ready"
+    assert plan["mechanism"] == "control"
+    assert plan["mode_id"] is None
+    assert plan["provider_options"] == {"auto_accept": True}
+    assert y.verify_unattended_snapshot(plan, snapshot(provider, "default", options={"auto_accept": True}))["ok"]
+    assert not y.verify_unattended_snapshot(plan, snapshot(provider, "default", options={"auto_accept": False}))["ok"]
+    assert y.plan_unattended_config(provider, catalog(provider, []), controls=AUTO_ACCEPT_CONTROL)["status"] == "unavailable"
+
+
+@pytest.mark.parametrize("provider", ["hermes-foo", "hermes-", "Hermes-foo"])
+def test_unenrolled_hermes_profile_refused_even_with_positive_catalog_evidence(provider):
+    row = catalog(provider, HERMES_PROFILE_MODES)
+    row["modes"][2]["isUnattended"] = True
+    assert y.plan_unattended_config(provider, row, controls=AUTO_ACCEPT_CONTROL)["status"] == "unavailable"

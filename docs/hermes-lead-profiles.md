@@ -5,6 +5,9 @@ An empty row such as `djbclark-ade = {}` inherits the model and thinking level f
 `[lead_launch]` in [config/ade.toml](../config/ade.toml). Use
 `repo-name = {model = "provider:model-id"}` for a model override. The repo slug
 determines the Hermes profile `ade-<repo>` and the Paseo provider `hermes-<repo>`.
+Keep the plugin's packaged [Hermes provider list](../plugins/ade-yolo/server/hermes-profiles.json)
+in sync with the registry when adding or removing a row. The Python suite checks
+that both lists contain the same provider IDs.
 Use 1 to 60 lowercase ASCII letters, digits, or hyphens, starting with a letter
 or digit. This fits the Hermes profile limit and keeps the generated provider ID
 within [Paseo's config schema](https://github.com/getpaseo/paseo/blob/a36f15fb682c2fe944ebbe018e5b1b17544e188f/packages/protocol/src/provider-config.ts#L64-L82).
@@ -20,8 +23,12 @@ approved cutover. The generator uses Hermes's explicit `--profile` flag so ACP
 opens the named profile even when the parent shell has a different active
 profile. Paseo launches it as custom ACP. The bundled Hermes provider is a plugin
 and the derived-provider lookup in the checked Paseo source requires a built-in
-client factory. The custom ACP entry enables Paseo Auto Accept. The handoff
-checks that setting on the exact successor before acknowledging it.
+client factory. The custom ACP entry enables Paseo Auto Accept. On bigmac's Paseo 0.19.2
+the named provider advertises `default`, `accept_edits`, and `dont_ask`
+as edit modes. The `ade-yolo` hook requires a ready catalog with native mode IDs
+and the advertised `auto_accept` toggle for an enrolled provider. It sets
+`providerOptions.auto_accept` to `true`. The handoff checks that setting on the
+exact successor before acknowledging it.
 
 Create the profile fresh with an empty skills directory and without credential
 copies. Hermes can still fall back to the default profile's model logins. Use
@@ -35,8 +42,54 @@ After preparing the profile and backing up the Paseo config privately, apply the
 generated entry on bigmac with `--write-provider "$HOME/.paseo/config.json"`.
 Run this with a single config writer. It preserves other settings and refuses to
 replace a different entry under the same provider ID. Run `paseo reload` to apply the
-provider config to future launches. Verify provider registration
-and launch a disposable smoke session before taking over the repo.
+provider config to future launches. If the pilot provider is already registered
+and ready, continue with the plugin refresh.
+
+After merging the plugin change and running
+`/Users/djbclark/src/djbclark-ade/bin/ade-update` on bigmac, refresh
+the installed hook. Check that the source path reported for `ade-yolo` points
+at the updated checkout before running these commands.
+
+```sh
+paseo plugin disable ade-yolo
+paseo plugin enable ade-yolo
+paseo plugin ls --json
+paseo provider ls --json
+```
+
+Verify that the plugin is running and the profile provider is available. Start
+a disposable smoke session using the pilot's configured model and the normal
+profile launch shape. The hook supplies Auto Accept.
+
+```sh
+paseo run --new-workspace local --cwd /Users/djbclark/src/djbclark-ade \
+  --provider hermes-djbclark-ade/anthropic:claude-opus-5-5 --thinking high \
+  --no-wait --title 'Hermes profile smoke' -- 'Reply with OK.'
+```
+
+Verify that the exact returned agent reaches a healthy state and its native
+snapshot reports the named provider, `ade-yolo.applied` equal to `"1"`, and
+`options.auto_accept` equal to `true`. The CLI inspect view omits effective
+provider options. Read the full snapshot as the handoff does, with
+`SMOKE_ID` set to the agent ID returned by `paseo run`.
+
+```sh
+PYTHONPATH=/Users/djbclark/src/djbclark-ade/bin python3 - "$SMOKE_ID" <<'PYTHON'
+import sys
+from ade_paseo_client import PaseoClient
+
+agent_id = sys.argv[1]
+snapshot = PaseoClient().inspect_agent(agent_id, cli_shape=False)
+assert snapshot["id"] == agent_id
+assert snapshot["provider"] == "hermes-djbclark-ade"
+assert snapshot["status"] == "idle" and snapshot["archivedAt"] is None
+assert snapshot["metadata"]["ade-yolo.applied"] == "1"
+assert snapshot["options"]["auto_accept"] is True
+PYTHON
+```
+
+Confirm the smoke prompt received a reply and archive the smoke agent before
+starting the repo lead cutover.
 
 `ade-lead-of ensure` uses the profile for a fresh lead of an enrolled repo. It
 retains its existing checks for a current lead and coordination ownership.

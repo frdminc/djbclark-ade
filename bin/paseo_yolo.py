@@ -13,6 +13,8 @@ Always Ask prompt gate.
 """
 from __future__ import annotations
 
+from ade_lead_profiles import PREFIX, is_hermes_profile, profile_launch
+
 # Source-backed native mode IDs. Unknown/dynamic providers require exact
 # catalog/control evidence; no mode ID is inferred from a display label.
 YOLO_MODE_BY_PROVIDER: dict[str, str] = {
@@ -143,28 +145,36 @@ def plan_unattended_config(
     if len(ids) != len(set(ids)):
         result["reason"] = "duplicate native mode IDs"
         return result
-    # hermes: same 2026-12-13 live evidence as YOLO_MODE_BY_PROVIDER (catalog membership of the exact id is still required).
-    source_modes = {"claude": "bypassPermissions", "claude-mit": "bypassPermissions", "codex": "full-access", "antigravity": "full-access", "copilot": "allow-all", "hermes": "full-access"}
-    marked = [m["id"] for m in modes if m.get("isUnattended") is True]
-    selected = source_modes.get(pid)
-    if selected in ids:
-        result.update(status="ready", mode_id=selected, evidence="source-and-catalog",
-                      mechanism="mode", reason="source-backed unattended mode present in exact catalog")
-        return result
-    if len(marked) == 1:
-        result.update(status="ready", mode_id=marked[0], evidence="catalog-marked",
-                      mechanism="mode", reason="native catalog marks one unattended mode")
-        return result
+    hermes_profile = is_hermes_profile(pid)
+    if hermes_profile:
+        try:
+            launch = profile_launch(pid.removeprefix(PREFIX))
+        except (OSError, ValueError):
+            result["reason"] = "Hermes lead profile registry unavailable"
+            return result
+        if not launch or launch["provider"] != pid:
+            result["reason"] = "Hermes profile provider is not enrolled"
+            return result
+        if not ids:
+            result["reason"] = "Hermes profile catalog has no native modes"
+            return result
+    else:
+        selected = YOLO_MODE_BY_PROVIDER.get(pid)
+        if selected in ids:
+            result.update(status="ready", mode_id=selected, evidence="source-and-catalog",
+                          mechanism="mode", reason="source-backed unattended mode present in exact catalog")
+            return result
+        marked = [m["id"] for m in modes if m.get("isUnattended") is True]
+        if len(marked) == 1:
+            result.update(status="ready", mode_id=marked[0], evidence="catalog-marked",
+                          mechanism="mode", reason="native catalog marks one unattended mode")
+            return result
     control_rows = controls.get("controls") if isinstance(controls, dict) and not controls.get("error") else None
-    if pid in {"cursor", "grok"} and isinstance(control_rows, list) and any(
+    if (hermes_profile or pid in {"cursor", "grok"}) and isinstance(control_rows, list) and any(
         isinstance(c, dict) and c.get("type") == "toggle" and c.get("key") == "auto_accept"
         for c in control_rows
     ):
-        # Cursor and grok (un-retired 2026-12-08, @xai-official/grok v1.0.106,
-        # ACP like Cursor: the daemon launches `grok agent stdio`) are ACP; this
-        # is the daemon-owned tool-approval control, not a guessed provider
-        # mode. Fail closed: only the actually advertised toggle admits it.
-        # Preserve a selectable mode or omit it entirely.
+        # Auto Accept is daemon-owned. Any selected native mode must also exist.
         selected = requested or catalog.get("defaultModeId")
         if selected is not None and selected not in ids:
             result["reason"] = f"requested/default {pid} mode absent from native catalog"

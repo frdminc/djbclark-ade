@@ -1,3 +1,5 @@
+import hermesProfiles from "./hermes-profiles.json" with { type: "json" };
+
 /** Pure planning from native IDs/controls. Mirrors bin/paseo_yolo.py except Pi: the 2026-11-12 ruling admits a modeless Pi here, while the CLI planner still reports it unverified. */
 export const YOLO_BY_PROVIDER = {
   claude: { modeId: "bypassPermissions" },
@@ -6,6 +8,13 @@ export const YOLO_BY_PROVIDER = {
   antigravity: { modeId: "full-access" },
   copilot: { modeId: "allow-all" },
 };
+// tests/test_paseo_yolo.py checks the packaged list against config/lead-profiles.toml.
+const HERMES_PROFILES = new Set(hermesProfiles);
+
+export function usesAutoAcceptControl(provider) {
+  return provider === "cursor" || provider === "grok" || HERMES_PROFILES.has(provider);
+}
+
 /** Providers that never raise permission requests; a modeless ready catalog needs no patch. */
 export const UNATTENDED_BY_CONSTRUCTION = new Set(["pi"]);
 /**
@@ -153,17 +162,20 @@ export function planYoloPatch(config, metadata, catalog, controls) {
     return unavailable("native mode IDs are missing; labels/defaultMode are insufficient");
   const ids = catalog.modes.map(m => m.id);
   if (new Set(ids).size !== ids.length) return unavailable("duplicate native mode IDs");
-  let modeId = YOLO_BY_PROVIDER[provider]?.modeId;
-  const marked = catalog.modes.filter(m => m.isUnattended === true);
-  if (!ids.includes(modeId)) modeId = marked.length === 1 ? marked[0].id : null;
-  if (modeId) return { modeId };
-  // Cursor and grok (un-retired 2026-12-08, @xai-official/grok v1.0.106, ACP
-  // like Cursor: the daemon launches `grok agent stdio`) are ACP; this is the
-  // daemon-owned tool-approval control, not a guessed provider mode. Fail
-  // closed: only the actually advertised toggle admits it.
-  if (["cursor", "grok"].includes(provider) && !controls?.error && Array.isArray(controls?.controls) &&
-      controls.controls.some(c => c.type === "toggle" && c.key === "auto_accept")) {
-    modeId = config.modeId ?? catalog.defaultModeId ?? null;
+  if (provider.toLowerCase().startsWith("hermes-")) {
+    if (!HERMES_PROFILES.has(provider)) return unavailable("Hermes profile provider is not enrolled");
+    if (ids.length === 0) return unavailable("Hermes profile catalog has no native modes");
+  } else {
+    const sourceMode = YOLO_BY_PROVIDER[provider]?.modeId;
+    if (ids.includes(sourceMode)) return { modeId: sourceMode };
+    const marked = catalog.modes.filter(m => m.isUnattended === true);
+    if (marked.length === 1) return { modeId: marked[0].id };
+  }
+  // For ACP, require the daemon's advertised Auto Accept toggle. Hermes
+  // profiles expose edit modes, so always verify the control for these profiles.
+  if (usesAutoAcceptControl(provider) && !controls?.error && Array.isArray(controls?.controls) &&
+      controls.controls.some(c => c?.type === "toggle" && c.key === "auto_accept")) {
+    const modeId = config.modeId ?? catalog.defaultModeId ?? null;
     if (modeId !== null && !ids.includes(modeId)) return unavailable(`${provider} mode absent from native catalog`);
     return { ...(modeId === null ? {} : { modeId }),
       providerOptions: { ...config.providerOptions, auto_accept: true } };
