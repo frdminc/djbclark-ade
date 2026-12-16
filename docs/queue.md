@@ -15,6 +15,8 @@ This file is generated from `docs/queue.d/` (one fragment per item, since 2026-1
 
 ## Carried
 
+159. **Quota pool pre-reserve self-handoff/compaction trigger** (2026-12-07; requested by agent b88177bc, filed 2026-12-16 from an uncommitted fragment that reused id 152): trigger a self-handoff or compaction before a quota pool is exhausted, not after (clinepass-dclark-us burned 0→87% in 21min 2026-12-07 15:20-15:41Z at 4.6x pace, headroom $0.01 (the original read `/bin/zsh.01`, a shell-expanded `$0`); context_size_nudge / clinepass pool guard fire only after).
+
 158. **vps-hub Claude hook registration lags the Macs** (from the 2026-12-14 bigmac Paseo / hermes-init / ade-update handoff; checked 2026-12-16): vps-hub now has its 20 `~/.claude/hooks` links, and its `~/.claude/settings.json` registers 23 hook commands from that directory. Compared with mac, it registers no `PostCompact`, `SubagentStart`, `SubagentStop` or `TeammateIdle` hooks, and fewer entries for the shared events (for example `PreToolUse` 13 against 15). Compare event by event against mac and bigmac (key names and hook script names only, never values), decide which differences are intentional on Linux, and then align `settings.json` on vps-hub. Changing `settings.json` is a live install outside the repo, so it needs the operator's yes first (order 11).
 
 157. **Paseo daemon hangs in a broken launchd context, and Hermes ACP start-up sits near Paseo's 10 s timeout** (found 2026-12-13 fixing "ACP provider hermes did not initialize" on the bigmac and vps-hub daemons).
