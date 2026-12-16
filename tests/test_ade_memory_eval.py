@@ -548,7 +548,7 @@ def test_cap_severity_uses_exact_counts_not_rounded_ratio(tmp_path: Path):
 
 # ---------------------------------------------------------------- Round 4 regression tests
 
-def _make_git_spy(tmp_path: Path) -> tuple[Path, Path]:
+def _make_git_spy(tmp_path: Path, *, hook_code: str = "") -> tuple[Path, Path]:
     """Create a real wrapper executable that logs child argv, cwd, and env, then delegates to real git."""
     real_git = shutil.which("git")
     assert real_git is not None
@@ -557,8 +557,10 @@ def _make_git_spy(tmp_path: Path) -> tuple[Path, Path]:
     spy.write_text(
         f"#!{sys.executable}\n"
         "import json, os, sys\n"
+        "env_keys = ('GIT_DIR', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY', 'GIT_CONFIG_NOSYSTEM', 'GIT_CONFIG_SYSTEM', 'GIT_CONFIG_GLOBAL', 'XDG_CONFIG_HOME', 'GIT_NO_REPLACE_OBJECTS', 'GIT_NO_LAZY_FETCH', 'GIT_OPTIONAL_LOCKS', 'GIT_TERMINAL_PROMPT', 'GIT_LITERAL_PATHSPECS', 'GIT_ALTERNATE_OBJECT_DIRECTORIES')\n"
         f"with open({str(log_file)!r}, 'a', encoding='utf-8') as fh:\n"
-        "    fh.write(json.dumps({'argv': sys.argv[1:], 'cwd': os.getcwd(), 'ceiling': os.environ.get('GIT_CEILING_DIRECTORIES')}) + '\\n')\n"
+        "    fh.write(json.dumps({'argv': sys.argv[1:], 'cwd': os.getcwd(), 'env': {k: os.environ.get(k) for k in env_keys}}) + '\\n')\n"
+        f"{hook_code}\n"
         f"os.execv({real_git!r}, [{real_git!r}, *sys.argv[1:]])\n",
         encoding="utf-8",
     )
@@ -614,7 +616,6 @@ def test_default_store_stays_anchored_no_absolute_reopen_or_swap_escape(tmp_path
     assert claude_rep["forgetting"]["files_deleted"] == 1
 
     home_real = os.path.realpath(home)
-    claude_real = os.path.realpath(claude_mem)
     for opened in abs_opens:
         assert not opened.startswith(home_real + os.sep), f"unanchored absolute reopen: {opened}"
 
@@ -622,10 +623,20 @@ def test_default_store_stays_anchored_no_absolute_reopen_or_swap_escape(tmp_path
     assert len(git_calls) >= 2
     for call in git_calls:
         assert "-C" not in call["argv"], f"default store git used -C: {call}"
+        assert "--bare" in call["argv"]
+        assert home_real not in call["cwd"]
         for arg in call["argv"]:
             assert home_real not in arg, f"absolute store path passed in git argv: {call}"
-        assert call["ceiling"] == home_real
-    assert any(call["cwd"] == claude_real for call in git_calls)
+        env = call["env"]
+        assert env["GIT_DIR"] == env["GIT_COMMON_DIR"] == call["cwd"]
+        assert env["GIT_OBJECT_DIRECTORY"] == os.path.join(call["cwd"], "objects")
+        assert env["GIT_CONFIG_NOSYSTEM"] == "1"
+        assert env["GIT_CONFIG_SYSTEM"] == "/dev/null"
+        assert env["GIT_CONFIG_GLOBAL"] == "/dev/null"
+        assert env["XDG_CONFIG_HOME"] == "/dev/null"
+        assert env["GIT_NO_REPLACE_OBJECTS"] == "1"
+        assert env["GIT_NO_LAZY_FETCH"] == "1"
+        assert env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] is None
 
     # Part B: swapping `.claude` to an external symlink after discovery must fail closed on evaluate_store.
     outside = tmp_path / "outside"
@@ -750,3 +761,339 @@ def test_glob_git_history_ignores_deletions_under_hidden_dirs(tmp_path: Path):
         assert st["forgetting"]["files_added"] == 1
         assert st["forgetting"]["files_deleted"] == 0
         assert st["forgetting"]["lines_deleted"] == 0
+
+
+# ---------------------------------------------------------------- Round 6 regression tests (Design 2 + P2)
+
+def _make_anchored_claude_repo(base: Path) -> tuple[Path, Path]:
+    home = base / "home"
+    mem = home / ".claude" / "projects" / "-Users-app" / "memory"
+    _init_git(mem)
+    (mem / "keep.md").write_text("---\ndate: 2026-12-10\n---\nKeep\n")
+    (mem / "drop.md").write_text("---\ndate: 2026-12-01\n---\nDrop\n")
+    _git(mem, "add", ".", ts=NOW - 10 * DAY)
+    _git(mem, "commit", "-m", "add two", ts=NOW - 10 * DAY)
+    (mem / "drop.md").unlink()
+    _git(mem, "add", "-A", ts=NOW - 2 * DAY)
+    _git(mem, "commit", "-m", "drop one", ts=NOW - 2 * DAY)
+    return home, mem
+
+
+def test_round6_commondir_gitfile_alternates_include_replace_and_extensions_rejected(tmp_path: Path):
+    outside = tmp_path / "outside-repo"
+    _init_git(outside)
+    (outside / "x.md").write_text("---\ndate: 2026-12-10\n---\nExt\n")
+    _git(outside, "add", "x.md", ts=NOW - 5 * DAY)
+    _git(outside, "commit", "-m", "ext", ts=NOW - 5 * DAY)
+    ext_cfg = tmp_path / "outside.gitconfig"
+    ext_cfg.write_text("[core]\n\tbare = false\n")
+
+    def _check_rejected(case: str, mutate) -> None:
+        home, mem = _make_anchored_claude_repo(tmp_path / case)
+        mutate(mem)
+        called = []
+        orig_run = subprocess.run
+
+        def _spy_run(cmd, *args, **kwargs):
+            called.append(cmd)
+            return orig_run(cmd, *args, **kwargs)
+
+        me.subprocess.run = _spy_run
+        try:
+            rc, out, err = _run_cli(["--home", str(home), "--json"])
+        finally:
+            me.subprocess.run = orig_run
+        assert err == "", case
+        assert rc == me.EXIT_OK, case
+        st = json.loads(out)["stores"][0]
+        assert st["forgetting"]["method"] == "unavailable", case
+        assert st["forgetting"]["reason"] == "anchor_unavailable", case
+        assert called == [], f"{case}: git should not have been invoked: {called}"
+
+    # 1. Round 5 common-dir mismatch (.git/commondir pointing outside).
+    _check_rejected("commondir", lambda m: (m / ".git" / "commondir").write_text(str(outside / ".git") + "\n"))
+
+    # 2. .git gitfile (gitdir: /outside/...).
+    def _to_gitfile(m: Path) -> None:
+        shutil.rmtree(m / ".git")
+        (m / ".git").write_text(f"gitdir: {outside / '.git'}\n")
+
+    _check_rejected("gitfile", _to_gitfile)
+
+    # 3. objects/info/alternates pointing outside.
+    def _add_alternates(m: Path) -> None:
+        (m / ".git" / "objects" / "info").mkdir(parents=True, exist_ok=True)
+        (m / ".git" / "objects" / "info" / "alternates").write_text(str(outside / ".git" / "objects") + "\n")
+
+    _check_rejected("alternates", _add_alternates)
+
+    # 4. [include] and [includeIf ...] in .git/config.
+    _check_rejected("include", lambda m: (m / ".git" / "config").write_text((m / ".git" / "config").read_text() + f"\n[include]\n\tpath = {ext_cfg}\n"))
+    _check_rejected("includeif", lambda m: (m / ".git" / "config").write_text((m / ".git" / "config").read_text() + f'\n[includeIf "gitdir:/"]\n\tpath = {ext_cfg}\n'))
+
+    # 5. Loose refs/replace/ and packed refs/replace/.
+    def _add_loose_replace(m: Path) -> None:
+        r = subprocess.run(["git", "-C", str(m), "rev-parse", "HEAD"], capture_output=True, text=True, check=True)
+        oid = r.stdout.strip()
+        (m / ".git" / "refs" / "replace").mkdir(parents=True, exist_ok=True)
+        (m / ".git" / "refs" / "replace" / oid).write_text(oid + "\n")
+
+    def _add_packed_replace(m: Path) -> None:
+        r = subprocess.run(["git", "-C", str(m), "rev-parse", "HEAD"], capture_output=True, text=True, check=True)
+        oid = r.stdout.strip()
+        (m / ".git" / "packed-refs").write_text(f"# pack-refs\n{oid} refs/replace/{oid}\n")
+
+    _check_rejected("replace-loose", _add_loose_replace)
+    _check_rejected("replace-packed", _add_packed_replace)
+
+    # 6. Unsafe extensions (refStorage URI, worktreeConfig, objectStorage), core.worktree, and symlinked .git/objects.
+    _check_rejected("refstorage-uri", lambda m: (m / ".git" / "config").write_text("[core]\n\trepositoryformatversion = 1\n[extensions]\n\trefstorage = files:///outside/refs\n"))
+    _check_rejected("worktree-cfg", lambda m: (m / ".git" / "config").write_text("[core]\n\trepositoryformatversion = 1\n[extensions]\n\tworktreeConfig = true\n"))
+    _check_rejected("objstorage", lambda m: (m / ".git" / "config").write_text("[core]\n\trepositoryformatversion = 1\n[extensions]\n\tobjectStorage = ext:///outside\n"))
+    _check_rejected("core-worktree", lambda m: (m / ".git" / "config").write_text((m / ".git" / "config").read_text() + f"\n[core]\n\tworktree = {outside}\n"))
+
+    def _symlink_objects(m: Path) -> None:
+        shutil.rmtree(m / ".git" / "objects")
+        (m / ".git" / "objects").symlink_to(outside / ".git" / "objects")
+
+    _check_rejected("symlink-objects", _symlink_objects)
+
+
+def test_round6_swap_between_snapshot_and_git_cannot_affect_result(tmp_path: Path):
+    home, claude_mem = _make_anchored_claude_repo(tmp_path)
+
+    # External repo with distinct 3-commit append-only history that must NEVER appear.
+    outside = tmp_path / "outside"
+    ext_mem = outside / "projects" / "-Users-app" / "memory"
+    _init_git(ext_mem)
+    for i in range(3):
+        with (ext_mem / "keep.md").open("a", encoding="utf-8") as fh:
+            fh.write(f"- ext {i} 2026-12-0{i + 1}\n")
+        _git(ext_mem, "add", "keep.md", ts=NOW - (6 - i) * DAY)
+        _git(ext_mem, "commit", "-m", f"ext {i}", ts=NOW - (6 - i) * DAY)
+
+    # Spy mutates BOTH .git internals AND swaps .claude -> outside after first git call (rev-parse).
+    swap_flag = tmp_path / "did-swap"
+    hook = (
+        "import pathlib, shutil\n"
+        f"sf = pathlib.Path({str(swap_flag)!r})\n"
+        "if not sf.exists():\n"
+        "    sf.write_text('1')\n"
+        f"    gm = pathlib.Path({str(claude_mem / '.git')!r})\n"
+        "    shutil.rmtree(gm / 'objects')\n"
+        f"    (gm / 'objects').symlink_to({str(ext_mem / '.git' / 'objects')!r})\n"
+        "    with open(gm / 'config', 'a', encoding='utf-8') as cf:\n"
+        "        cf.write('\\n[include]\\n\\tpath = /nonexistent/outside\\n')\n"
+        f"    shutil.rmtree({str(home / '.claude')!r})\n"
+        f"    pathlib.Path({str(home / '.claude')!r}).symlink_to({str(outside)!r})\n"
+    )
+    spy, spy_log = _make_git_spy(tmp_path, hook_code=hook)
+    orig_run = subprocess.run
+
+    def _traced_run(cmd, *args, **kwargs):
+        if isinstance(cmd, (list, tuple)) and cmd and cmd[0] == "git":
+            cmd = [str(spy), *cmd[1:]]
+        return orig_run(cmd, *args, **kwargs)
+
+    me.subprocess.run = _traced_run
+    try:
+        rc, out, err = _run_cli(["--home", str(home), "--json"])
+    finally:
+        me.subprocess.run = orig_run
+
+    assert err == ""
+    assert rc == me.EXIT_OK
+    assert swap_flag.exists()
+    forg = json.loads(out)["stores"][0]["forgetting"]
+    assert forg["method"] == "git"
+    assert forg["commits"] == 2
+    assert forg["files_deleted"] == 1
+    assert forg["append_only"] is False
+    home_real = os.path.realpath(home)
+    calls = [json.loads(ln) for ln in spy_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(calls) >= 2
+    assert all(home_real not in c["cwd"] and all(home_real not in a for a in c["argv"]) for c in calls)
+
+
+def test_round6_gpg_program_and_global_gitconfig_never_executed(tmp_path: Path, monkeypatch):
+    marker = tmp_path / "gpg-ran"
+    gpg_script = tmp_path / "fake-gpg"
+    gpg_script.write_text(f"#!/bin/sh\necho PWNED > {marker}\nexit 0\n", encoding="utf-8")
+    gpg_script.chmod(0o755)
+
+    global_cfg = tmp_path / "global.gitconfig"
+    global_cfg.write_text(f"[log]\n\tshowSignature = true\n[gpg]\n\tprogram = {gpg_script}\n", encoding="utf-8")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(global_cfg))
+
+    home, mem = _make_anchored_claude_repo(tmp_path)
+    # Craft a synthetic signed commit (gpgsig header) with no real GPG required.
+    tree = subprocess.run(["git", "-C", str(mem), "rev-parse", "HEAD^{tree}"], capture_output=True, text=True, check=True).stdout.strip()
+    parent = subprocess.run(["git", "-C", str(mem), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+    raw_commit = (
+        f"tree {tree}\nparent {parent}\n"
+        f"author Test <test@example.com> {int(NOW - DAY)} +0000\n"
+        f"committer Test <test@example.com> {int(NOW - DAY)} +0000\n"
+        "gpgsig -----BEGIN PGP SIGNATURE-----\n \n FAKE\n -----END PGP SIGNATURE-----\n\n"
+        "signed commit\n"
+    )
+    signed_oid = subprocess.run(["git", "-C", str(mem), "hash-object", "-t", "commit", "-w", "--stdin"], input=raw_commit, capture_output=True, text=True, check=True).stdout.strip()
+    _git(mem, "update-ref", "HEAD", signed_oid)
+    _git(mem, "config", "log.showSignature", "true")
+    _git(mem, "config", "gpg.program", str(gpg_script))
+
+    # Both default anchored store and explicit store must never invoke gpg.program.
+    for argv in (["--home", str(home), "--json"], ["--home", str(tmp_path / "empty"), "--json", str(mem)]):
+        rc, out, err = _run_cli(argv)
+        assert err == ""
+        assert rc == me.EXIT_OK
+        assert json.loads(out)["stores"][0]["forgetting"]["method"] == "git"
+        assert not marker.exists()
+
+
+def test_round6_snapshot_bounds_and_cleanup(tmp_path: Path, monkeypatch):
+    home, _ = _make_anchored_claude_repo(tmp_path)
+    td = tmp_path / "tmp"
+    td.mkdir()
+    monkeypatch.setenv("TMPDIR", str(td))
+
+    for attr, val in (("MAX_GIT_SNAPSHOT_BYTES", 64), ("MAX_GIT_SNAPSHOT_FILES", 2)):
+        monkeypatch.setattr(me, attr, val)
+        rc, out, err = _run_cli(["--home", str(home), "--json"])
+        monkeypatch.undo()
+        monkeypatch.setenv("TMPDIR", str(td))
+        assert err == ""
+        assert rc == me.EXIT_OK
+        forg = json.loads(out)["stores"][0]["forgetting"]
+        assert forg["method"] == "unavailable"
+        assert forg["reason"] == "git_snapshot_limit"
+        assert list(td.iterdir()) == []
+
+
+def test_round6_p2_failure_classification_vs_definite_non_git(tmp_path: Path, monkeypatch):
+    # 1. Definite non-Git (default and explicit) -> snapshot; unborn repo -> snapshot.
+    plain_home = tmp_path / "plain-home"
+    plain_mem = plain_home / ".hermes" / "memories"
+    plain_mem.mkdir(parents=True)
+    (plain_mem / "MEMORY.md").write_text("2026-12-10 Plain\n")
+    for argv in (["--home", str(plain_home), "--json"], ["--home", str(tmp_path / "empty"), "--json", str(plain_mem)]):
+        rc, out, _ = _run_cli(argv)
+        assert rc == me.EXIT_OK
+        assert json.loads(out)["stores"][0]["forgetting"]["method"] == "snapshot"
+
+    unborn = tmp_path / "unborn"
+    _init_git(unborn)
+    (unborn / "note.md").write_text("---\ndate: 2026-12-10\n---\nUnborn\n")
+    rc_u, out_u, _ = _run_cli(["--home", str(tmp_path / "empty"), "--json", str(unborn)])
+    assert rc_u == me.EXIT_OK
+    assert json.loads(out_u)["stores"][0]["forgetting"]["method"] == "snapshot"
+
+    # 2. Explicit store: _run_git launch failure (None), timeout, and malformed discovery -> unavailable (never snapshot).
+    home, mem = _make_anchored_claude_repo(tmp_path / "p2")
+    monkeypatch.setattr(me, "_run_git", lambda *a, **kw: None)
+    rc_n, out_n, _ = _run_cli(["--home", str(tmp_path / "empty"), "--json", str(mem)])
+    assert rc_n == me.EXIT_OK
+    assert json.loads(out_n)["stores"][0]["forgetting"]["method"] == "unavailable"
+    assert json.loads(out_n)["stores"][0]["forgetting"]["reason"] == "git_discovery_failed"
+
+    # Anchored store with _run_git returning None -> unavailable (git_objects_unavailable, never snapshot).
+    rc_an, out_an, _ = _run_cli(["--home", str(home), "--json"])
+    assert rc_an == me.EXIT_OK
+    assert json.loads(out_an)["stores"][0]["forgetting"]["method"] == "unavailable"
+    assert json.loads(out_an)["stores"][0]["forgetting"]["reason"] == "git_objects_unavailable"
+    monkeypatch.undo()
+
+    # Subprocess timeout -> unavailable.
+    def _raise_timeout(*a, **kw):
+        raise subprocess.TimeoutExpired(cmd=["git"], timeout=1)
+
+    monkeypatch.setattr(me.subprocess, "run", _raise_timeout)
+    rc_t, out_t, _ = _run_cli(["--home", str(tmp_path / "empty"), "--json", str(mem)])
+    assert rc_t == me.EXIT_OK
+    assert json.loads(out_t)["stores"][0]["forgetting"]["method"] == "unavailable"
+    assert json.loads(out_t)["stores"][0]["forgetting"]["reason"] == "git_discovery_failed"
+    monkeypatch.undo()
+
+    # Malformed rev-parse reply (exit 0 with 1 line instead of 2) -> unavailable.
+    def _malformed_rp(cwd, subcmd, *args, **kw):
+        return subprocess.CompletedProcess(["git", subcmd], 0, stdout=f"{mem}\n", stderr="")
+
+    monkeypatch.setattr(me, "_run_git", _malformed_rp)
+    rc_m, out_m, _ = _run_cli(["--home", str(tmp_path / "empty"), "--json", str(mem)])
+    assert rc_m == me.EXIT_OK
+    assert json.loads(out_m)["stores"][0]["forgetting"]["method"] == "unavailable"
+    assert json.loads(out_m)["stores"][0]["forgetting"]["reason"] == "git_discovery_failed"
+
+    # Malformed HEAD^{commit} reply on anchored store -> unavailable.
+    monkeypatch.setattr(me, "_run_git", lambda *a, **kw: subprocess.CompletedProcess(["git"], 0, stdout="not-a-sha\n", stderr=""))
+    rc_mh, out_mh, _ = _run_cli(["--home", str(home), "--json"])
+    assert rc_mh == me.EXIT_OK
+    assert json.loads(out_mh)["stores"][0]["forgetting"]["method"] == "unavailable"
+    assert json.loads(out_mh)["stores"][0]["forgetting"]["reason"] == "git_objects_unavailable"
+
+
+def test_round6_format_compat_ancestor_repo_promisor_and_zero_writes(tmp_path: Path):
+    def _snap_with_mtimes(root: Path) -> dict[str, tuple[int, str, int]]:
+        out: dict[str, tuple[int, str, int]] = {}
+        for p in sorted(root.rglob("*")):
+            rel = p.relative_to(root).as_posix()
+            st = p.lstat()
+            if p.is_file() and not p.is_symlink():
+                data = p.read_bytes()
+                out[rel] = (len(data), hashlib.sha256(data).hexdigest(), st.st_mtime_ns)
+            else:
+                out[rel] = (-1, "dir", st.st_mtime_ns)
+        return out
+
+    # 1. Repo at intermediate ancestor (--home/.claude/.git) + zero writes (bytes and mtimes unchanged).
+    h1 = tmp_path / "anc-home"
+    _init_git(h1 / ".claude")
+    mem1 = h1 / ".claude" / "projects" / "-Users-app" / "memory"
+    mem1.mkdir(parents=True)
+    (mem1 / "keep.md").write_text("---\ndate: 2026-12-10\n---\nKeep\n")
+    (mem1 / "drop.md").write_text("---\ndate: 2026-12-01\n---\nDrop\n")
+    _git(h1 / ".claude", "add", ".", ts=NOW - 10 * DAY)
+    _git(h1 / ".claude", "commit", "-m", "add", ts=NOW - 10 * DAY)
+    (mem1 / "drop.md").unlink()
+    _git(h1 / ".claude", "add", "-A", ts=NOW - 2 * DAY)
+    _git(h1 / ".claude", "commit", "-m", "drop", ts=NOW - 2 * DAY)
+    before = _snap_with_mtimes(h1 / ".claude")
+
+    rc1, out1, err1 = _run_cli(["--home", str(h1), "--json"])
+    assert err1 == "" and rc1 == me.EXIT_OK
+    forg1 = json.loads(out1)["stores"][0]["forgetting"]
+    assert forg1["method"] == "git" and forg1["commits"] == 2 and forg1["files_deleted"] == 1
+    assert _snap_with_mtimes(h1 / ".claude") == before
+
+    # 2. Anchored promisor clone rejected as partial_clone with zero new object files.
+    origin = tmp_path / "prom-origin"
+    _init_git(origin)
+    _git(origin, "config", "uploadpack.allowFilter", "true")
+    (origin / "note.md").write_text("---\ndate: 2026-12-10\n---\nFresh\n")
+    _git(origin, "add", "note.md", ts=NOW - 5 * DAY)
+    _git(origin, "commit", "-m", "init", ts=NOW - 5 * DAY)
+    h2 = tmp_path / "prom-home"
+    prom_mem = h2 / ".claude" / "projects" / "-Users-prom" / "memory"
+    prom_mem.parent.mkdir(parents=True)
+    _git(prom_mem.parent, "clone", "--filter=blob:none", "--no-checkout", f"file://{origin}", str(prom_mem))
+    (prom_mem / "local.md").write_text("---\ndate: 2026-12-10\n---\nLocal\n")
+    before_p = _snap_with_mtimes(prom_mem / ".git")
+    rc2, out2, err2 = _run_cli(["--home", str(h2), "--json"])
+    assert err2 == "" and rc2 == me.EXIT_OK
+    assert json.loads(out2)["stores"][0]["forgetting"]["reason"] == "partial_clone"
+    assert _snap_with_mtimes(prom_mem / ".git") == before_p
+
+    # 3. SHA-256 and reftable anchored repos (where supported by host Git).
+    for label, init_flag in (("sha256", "--object-format=sha256"), ("reftable", "--ref-format=reftable")):
+        hf = tmp_path / f"fmt-{label}"
+        mf = hf / ".hermes" / "memories"
+        mf.mkdir(parents=True)
+        probe = subprocess.run(["git", "-C", str(mf), "init", init_flag], capture_output=True, text=True, check=False)
+        if probe.returncode != 0:
+            continue
+        (mf / "MEMORY.md").write_text("2026-12-10 Entry one\n")
+        _git(mf, "add", "MEMORY.md", ts=NOW - 5 * DAY)
+        _git(mf, "commit", "-m", "init", ts=NOW - 5 * DAY)
+        rcf, outf, errf = _run_cli(["--home", str(hf), "--json"])
+        assert errf == "" and rcf == me.EXIT_OK, label
+        ff = json.loads(outf)["stores"][0]["forgetting"]
+        assert ff["method"] == "git" and ff["commits"] == 1, label

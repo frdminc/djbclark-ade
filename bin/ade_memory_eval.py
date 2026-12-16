@@ -18,6 +18,7 @@ import stat
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -25,12 +26,30 @@ from typing import Any
 
 REPORT_VERSION, EXIT_OK, EXIT_WARN, EXIT_USAGE, EXIT_ERROR = 1, 0, 1, 2, 3
 DAY, MAX_FILE_BYTES, MAX_CONFIG_BYTES = 86400.0, 4 * 1024 * 1024, 256 * 1024
+MAX_GIT_SNAPSHOT_BYTES, MAX_GIT_SNAPSHOT_FILES = 64 * 1024 * 1024, 10_000
 MAX_LOCATIONS, MAX_CHURN_FILES, GIT_TIMEOUT_S = 20, 10, 15
 DEFAULT_MAX_AGE_DAYS, DEFAULT_WINDOW_DAYS = 90, 90
 CHURN_MIN_REVISIONS, DEFAULT_HERMES_CHAR_LIMIT, DEFAULT_CLAUDE_MEMORY_LINE_LIMIT = 5, 5000, 200
 
-_ALLOWED_GIT_CMDS = frozenset({"rev-parse", "config", "ls-files", "log"})
-_GIT_SAFE_FLAGS = ("--no-optional-locks", "-c", "core.fsmonitor=", "-c", "core.fsmonitorHook=", "-c", "core.hooksPath=", "-c", "diff.external=", "-c", "diff.textconv=", "-c", "core.quotePath=false")
+_ALLOWED_GIT_CMDS = frozenset({"rev-parse", "config", "ls-tree", "log"})
+_GIT_SAFE_FLAGS = (
+    "--no-pager", "--no-optional-locks", "--no-replace-objects",
+    "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.useBuiltinFSMonitor=false",
+    "-c", "core.attributesFile=/dev/null", "-c", "core.useReplaceRefs=false", "-c", "core.commitGraph=false",
+    "-c", "core.quotePath=false", "-c", "diff.external=", "-c", "log.showSignature=false",
+    "-c", "log.mailmap=false", "-c", "mailmap.file=", "-c", "mailmap.blob=",
+)
+_GIT_LOG_FLAGS = ("--no-mailmap", "--no-notes", "--no-show-signature", "--no-ext-diff", "--no-textconv")
+_GIT_BASE_ENV = {
+    "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0", "GIT_NO_LAZY_FETCH": "1",
+    "GIT_NO_REPLACE_OBJECTS": "1", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_SYSTEM": "/dev/null",
+    "GIT_CONFIG_GLOBAL": "/dev/null", "XDG_CONFIG_HOME": "/dev/null", "GIT_LITERAL_PATHSPECS": "1",
+    "GIT_PAGER": "cat", "GIT_ADVICE": "0", "LC_ALL": "C",
+}
+_GIT_PACK_EXTS = (".pack", ".idx", ".rev", ".bitmap", ".mtimes")
+_HEX2_RE, _OID_RE = re.compile(r"^[0-9a-f]{2}$"), re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
+_CFG_SEC_RE = re.compile(r'\[([A-Za-z0-9-]+(?:\.[A-Za-z0-9.-]+)?)[ \t]*(?:"(?:[^"\\\n]|\\[^\n])*"[ \t]*)?\]')
+_CFG_KEY_RE = re.compile(r"([A-Za-z][A-Za-z0-9-]*)[ \t]*(?:(=)[ \t]*|(?=[\n#;]|$))")
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _SCRUB_RE = re.compile(
     r"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,}"
@@ -92,12 +111,8 @@ def _open_dir_beneath(root: Path, relative: Path):
         os.close(fd)
 
 
-def _read_regular_beneath(root: Path, relative: Path, limit: int) -> tuple[bytes, float]:
-    """Open regular file beneath root via dir_fd + O_NOFOLLOW; verify S_ISREG on fd and read <= limit + 1."""
-    if relative.is_absolute() or ".." in relative.parts or not relative.name:
-        raise ValueError("path escapes root")
-    with _open_dir_beneath(root, relative.parent) as dir_fd:
-        fd = os.open(relative.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+def _read_fd_bounded(dir_fd: int, name: str, limit: int) -> tuple[bytes, float]:
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
@@ -111,6 +126,14 @@ def _read_regular_beneath(root: Path, relative: Path, limit: int) -> tuple[bytes
     finally:
         if fd >= 0:
             os.close(fd)
+
+
+def _read_regular_beneath(root: Path, relative: Path, limit: int) -> tuple[bytes, float]:
+    """Open regular file beneath root via dir_fd + O_NOFOLLOW; verify S_ISREG on fd and read <= limit + 1."""
+    if relative.is_absolute() or ".." in relative.parts or not relative.name:
+        raise ValueError("path escapes root")
+    with _open_dir_beneath(root, relative.parent) as dir_fd:
+        return _read_fd_bounded(dir_fd, relative.name, limit)
 
 
 def _walk_md_beneath(anchor: Path, *, prefix: Path = Path("."), recursive: bool = True, skip_missing_root: bool = False) -> tuple[list[Path], list[str], bool]:
@@ -391,17 +414,283 @@ def parse_markdown_entries(text: str, today: datetime.date) -> list[tuple[int, i
     return [(1, age(_dates("\n".join(body))))]
 
 
-def _run_git(cwd: Path | None, subcmd: str, *args: str, dir_fd: int | None = None, ceiling: Path | None = None) -> subprocess.CompletedProcess[str] | None:
+class _GitUnavailable(Exception):
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+
+
+def _parse_git_config(raw: bytes) -> tuple[set[str], list[tuple[str, str, str]]]:
+    """Strict, fail-closed .git/config parser returning (sections_seen, [(sec, key, val)])."""
+    if b"\x00" in raw:
+        raise ValueError("NUL byte")
+    s = raw.decode("utf-8").lstrip("\ufeff").replace("\r\n", "\n")
+    if "\r" in s:
+        raise ValueError("bare CR")
+    n, i, cur_sec = len(s), 0, None
+    sections: set[str] = set()
+    entries: list[tuple[str, str, str]] = []
+    esc_map = {"n": "\n", "t": "\t", "b": "\b", "\\": "\\", '"': '"'}
+    while i < n:
+        ch = s[i]
+        if ch in " \t\n":
+            i += 1
+        elif ch in "#;":
+            nl = s.find("\n", i)
+            i = n if nl < 0 else nl + 1
+        elif ch == "[":
+            m = _CFG_SEC_RE.match(s, i)
+            if not m or m.group(1).endswith(".") or ("." in m.group(1) and '"' in m.group(0)):
+                raise ValueError("bad section")
+            cur_sec = m.group(1).split(".", 1)[0].lower()
+            sections.add(cur_sec)
+            i = m.end()
+        else:
+            m = _CFG_KEY_RE.match(s, i) if cur_sec is not None else None
+            if not m:
+                raise ValueError("bad config key")
+            key, i = m.group(1).lower(), m.end()
+            if m.group(2) is None:
+                entries.append((cur_sec, key, "true"))
+                continue
+            vbuf, in_q, end_idx = [], False, 0
+            while i < n and (in_q or s[i] not in "\n#;"):
+                c = s[i]
+                i += 1
+                if c == '"':
+                    in_q, end_idx = not in_q, len(vbuf)
+                elif c == "\\":
+                    if i >= n:
+                        raise ValueError("dangling escape")
+                    esc = s[i]
+                    i += 1
+                    if esc == "\n":
+                        continue
+                    if esc not in esc_map:
+                        raise ValueError("bad escape")
+                    vbuf.append(esc_map[esc])
+                    if in_q or esc_map[esc] not in " \t":
+                        end_idx = len(vbuf)
+                elif c == "\n":
+                    raise ValueError("newline in quote")
+                else:
+                    vbuf.append(c)
+                    if in_q or c not in " \t":
+                        end_idx = len(vbuf)
+            if in_q:
+                raise ValueError("unclosed quote")
+            entries.append((cur_sec, key, "".join(vbuf[:end_idx])))
+    return sections, entries
+
+
+def _validate_git_config(raw: bytes) -> tuple[str, str]:
+    try:
+        sections, entries = _parse_git_config(raw)
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise _GitUnavailable("anchor_unavailable") from exc
+    if "include" in sections or "includeif" in sections:
+        raise _GitUnavailable("anchor_unavailable")
+    repo_fmt, obj_fmt, ref_sto, partial = 0, "sha1", "files", False
+    for sec, key, val in entries:
+        vl = val.lower()
+        if sec == "core":
+            if key == "repositoryformatversion":
+                if val not in ("0", "1"):
+                    raise _GitUnavailable("anchor_unavailable")
+                repo_fmt = int(val)
+            elif key in ("worktree", "splitindex"):
+                raise _GitUnavailable("anchor_unavailable")
+        elif sec == "extensions":
+            if key == "partialclone":
+                partial = True
+            elif key == "objectformat" and vl in ("sha1", "sha256"):
+                obj_fmt = vl
+            elif key == "refstorage" and vl in ("files", "reftable"):
+                ref_sto = vl
+            elif key not in ("preciousobjects", "relativeworktrees", "noop", "noop-v1"):
+                raise _GitUnavailable("anchor_unavailable")
+        elif sec == "remote" and key == "promisor" and vl not in ("false", "0", "no", "off", ""):
+            partial = True
+    if partial:
+        raise _GitUnavailable("partial_clone")
+    return (obj_fmt, ref_sto) if repo_fmt == 1 else ("sha1", "files")
+
+
+def _must_not_exist(dir_fd: int, name: str) -> None:
+    try:
+        os.lstat(name, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return
+    raise _GitUnavailable("anchor_unavailable")
+
+
+def _snapshot_anchored_git(anchor: Path, anchor_prefix: Path, outer_stack: contextlib.ExitStack) -> tuple[Path, str] | None:
+    """Walk anchor->anchor_prefix via dir_fd+O_NOFOLLOW, validate .git, and copy bounded allow-listed metadata."""
+    if anchor_prefix.is_absolute() or ".." in anchor_prefix.parts:
+        raise _GitUnavailable("anchor_unavailable")
+    dflags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        with contextlib.ExitStack() as walk:
+            def _open_d(parent_fd: int | None, name: str | Path, *, optional: bool = False) -> int:
+                try:
+                    fd = os.open(name, dflags) if parent_fd is None else os.open(name, dflags, dir_fd=parent_fd)
+                except FileNotFoundError:
+                    if optional:
+                        return -1
+                    raise
+                walk.callback(os.close, fd)
+                return fd
+
+            cur_fd, cur_rel, ancestors = _open_d(None, anchor), Path("."), []
+            for part in anchor_prefix.parts:
+                if part not in ("", "."):
+                    cur_fd = _open_d(cur_fd, part)
+                    cur_rel = Path(part) if cur_rel == Path(".") else cur_rel / part
+                    ancestors.append((cur_rel, cur_fd))
+
+            git_fd, rel_root = -1, "."
+            for rel_anc, d_fd in reversed(ancestors):
+                try:
+                    st = os.lstat(".git", dir_fd=d_fd)
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                    raise _GitUnavailable("anchor_unavailable")
+                git_fd, rel_root = _open_d(d_fd, ".git"), anchor_prefix.relative_to(rel_anc).as_posix()
+                break
+            if git_fd < 0:
+                return None
+
+            _must_not_exist(git_fd, "commondir")
+            _must_not_exist(git_fd, "config.worktree")
+            cfg_raw, _ = _read_fd_bounded(git_fd, "config", MAX_CONFIG_BYTES)
+            obj_fmt, ref_sto = _validate_git_config(cfg_raw)
+
+            objs_fd = _open_d(git_fd, "objects")
+            if (info_fd := _open_d(objs_fd, "info", optional=True)) >= 0:
+                _must_not_exist(info_fd, "alternates")
+                _must_not_exist(info_fd, "http-alternates")
+            pack_fd, pack_names = _open_d(objs_fd, "pack", optional=True), []
+            if pack_fd >= 0:
+                with os.scandir(pack_fd) as pit:
+                    for pe in sorted(pit, key=lambda x: x.name):
+                        if pe.is_symlink() or not pe.is_file(follow_symlinks=False):
+                            raise _GitUnavailable("anchor_unavailable")
+                        if pe.name.endswith(".promisor"):
+                            raise _GitUnavailable("partial_clone")
+                        if pe.name.endswith(_GIT_PACK_EXTS):
+                            pack_names.append(pe.name)
+            if (refs_fd := _open_d(git_fd, "refs", optional=True)) >= 0:
+                _must_not_exist(refs_fd, "replace")
+            rt_fd = _open_d(git_fd, "reftable") if ref_sto == "reftable" else -1
+
+            snap = Path(os.path.realpath(outer_stack.enter_context(tempfile.TemporaryDirectory(prefix="ade-mem-git-"))))
+            (snap / "objects").mkdir()
+            (snap / "refs").mkdir()
+            total_bytes = total_files = 0
+
+            def _copy_file(src_fd: int, name: str, dst: Path) -> None:
+                nonlocal total_bytes, total_files
+                if total_files + 1 > MAX_GIT_SNAPSHOT_FILES:
+                    raise _GitUnavailable("git_snapshot_limit")
+                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=src_fd)
+                try:
+                    st = os.fstat(fd)
+                    if not stat.S_ISREG(st.st_mode):
+                        raise _GitUnavailable("anchor_unavailable")
+                    if total_bytes + st.st_size > MAX_GIT_SNAPSHOT_BYTES:
+                        raise _GitUnavailable("git_snapshot_limit")
+                    with os.fdopen(fd, "rb") as src_fh:
+                        fd = -1
+                        with dst.open("wb") as dst_fh:
+                            while chunk := src_fh.read(65536):
+                                total_bytes += len(chunk)
+                                if total_bytes > MAX_GIT_SNAPSHOT_BYTES:
+                                    raise _GitUnavailable("git_snapshot_limit")
+                                dst_fh.write(chunk)
+                    total_files += 1
+                finally:
+                    if fd >= 0:
+                        os.close(fd)
+
+            def _copy_tree(src_fd: int, dst_dir: Path, *, dirs_allowed: bool, forbid_top: str = "", depth: int = 32) -> None:
+                if depth <= 0:
+                    raise _GitUnavailable("anchor_unavailable")
+                dst_dir.mkdir(parents=True, exist_ok=True)
+                with os.scandir(src_fd) as it:
+                    ents = sorted(it, key=lambda x: x.name)
+                for e in ents:
+                    if e.is_symlink() or (forbid_top and e.name == forbid_top):
+                        raise _GitUnavailable("anchor_unavailable")
+                    if e.is_dir(follow_symlinks=False):
+                        if not dirs_allowed:
+                            raise _GitUnavailable("anchor_unavailable")
+                        sub_fd = os.open(e.name, dflags, dir_fd=src_fd)
+                        try:
+                            _copy_tree(sub_fd, dst_dir / e.name, dirs_allowed=True, depth=depth - 1)
+                        finally:
+                            os.close(sub_fd)
+                    elif e.is_file(follow_symlinks=False):
+                        _copy_file(src_fd, e.name, dst_dir / e.name)
+                    else:
+                        raise _GitUnavailable("anchor_unavailable")
+
+            _copy_file(git_fd, "HEAD", snap / "HEAD")
+            try:
+                os.lstat("packed-refs", dir_fd=git_fd)
+            except FileNotFoundError:
+                pass
+            else:
+                pr_dst = snap / "packed-refs"
+                _copy_file(git_fd, "packed-refs", pr_dst)
+                for ln in pr_dst.read_bytes().decode("utf-8", errors="replace").splitlines():
+                    if ln and ln[0] not in "#^" and len(ps := ln.split()) >= 2 and ps[1].startswith("refs/replace/"):
+                        raise _GitUnavailable("anchor_unavailable")
+            if refs_fd >= 0:
+                _copy_tree(refs_fd, snap / "refs", dirs_allowed=True, forbid_top="replace")
+            if rt_fd >= 0:
+                _copy_tree(rt_fd, snap / "reftable", dirs_allowed=False)
+            if pack_names:
+                (snap / "objects" / "pack").mkdir()
+                for pname in pack_names:
+                    _copy_file(pack_fd, pname, snap / "objects" / "pack" / pname)
+
+            with os.scandir(objs_fd) as it:
+                for e in sorted(it, key=lambda x: x.name):
+                    if _HEX2_RE.fullmatch(e.name):
+                        if e.is_symlink() or not e.is_dir(follow_symlinks=False):
+                            raise _GitUnavailable("anchor_unavailable")
+                        fan_fd = os.open(e.name, dflags, dir_fd=objs_fd)
+                        try:
+                            _copy_tree(fan_fd, snap / "objects" / e.name, dirs_allowed=False)
+                        finally:
+                            os.close(fan_fd)
+
+            v1 = obj_fmt == "sha256" or ref_sto == "reftable"
+            cfg_lines = ["[core]", f"\trepositoryformatversion = {1 if v1 else 0}", "\tbare = true"]
+            if v1:
+                cfg_lines.append("[extensions]")
+                if obj_fmt == "sha256":
+                    cfg_lines.append("\tobjectformat = sha256")
+                if ref_sto == "reftable":
+                    cfg_lines.append("\trefstorage = reftable")
+            (snap / "config").write_text("\n".join(cfg_lines) + "\n", encoding="utf-8")
+        return snap, rel_root
+    except (OSError, ValueError) as exc:
+        raise _GitUnavailable("anchor_unavailable") from exc
+
+
+def _run_git(cwd: Path, subcmd: str, *args: str, git_dir: Path | None = None) -> subprocess.CompletedProcess[str] | None:
     if subcmd not in _ALLOWED_GIT_CMDS:
         raise ValueError(f"disallowed git command: {subcmd}")
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    env.update(GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0", GIT_NO_LAZY_FETCH="1", GIT_CONFIG_NOSYSTEM="1", GIT_LITERAL_PATHSPECS="1")
-    if ceiling is not None:
-        env["GIT_CEILING_DIRECTORIES"] = str(ceiling)
-    cmd = ["git", *_GIT_SAFE_FLAGS, *(("-C", str(cwd)) if dir_fd is None and cwd is not None else ()), subcmd, *args]
-    preexec = (lambda: os.fchdir(dir_fd)) if dir_fd is not None else None
+    env.update(_GIT_BASE_ENV)
+    if git_dir is not None:
+        env.update(GIT_DIR=str(git_dir), GIT_COMMON_DIR=str(git_dir), GIT_OBJECT_DIRECTORY=str(git_dir / "objects"))
+        cmd, run_cwd = ["git", *_GIT_SAFE_FLAGS, "--bare", subcmd, *args], str(git_dir)
+    else:
+        cmd, run_cwd = ["git", *_GIT_SAFE_FLAGS, "-C", str(cwd), subcmd, *args], None
     try:
-        return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="surrogateescape", timeout=GIT_TIMEOUT_S, check=False, env=env, preexec_fn=preexec)
+        return subprocess.run(cmd, cwd=run_cwd, capture_output=True, text=True, encoding="utf-8", errors="surrogateescape", timeout=GIT_TIMEOUT_S, check=False, env=env)
     except (OSError, subprocess.SubprocessError):
         return None
 
@@ -409,63 +698,55 @@ def _run_git(cwd: Path | None, subcmd: str, *args: str, dir_fd: int | None = Non
 def _git_history(spec: StoreSpec, now: float, window_days: int) -> dict[str, Any] | None:
     anchored = spec.anchor is not None and spec.anchor_prefix != Path(".")
     with contextlib.ExitStack() as stack:
-        ceiling = spec.anchor if anchored else None
+        top: Path | None = None
         if anchored:
             assert spec.anchor is not None
             try:
-                store_fd = stack.enter_context(_open_dir_beneath(spec.anchor, spec.anchor_prefix))
-            except OSError:
-                return {"method": "unavailable", "reason": "anchor_unavailable"}
-            rp = _run_git(None, "rev-parse", "--show-toplevel", "--git-common-dir", dir_fd=store_fd, ceiling=ceiling)
+                snap_info = _snapshot_anchored_git(spec.anchor, spec.anchor_prefix, stack)
+            except _GitUnavailable as exc:
+                return {"method": "unavailable", "reason": exc.reason}
+            if snap_info is None:
+                return None
+            snap_dir, rel_root = snap_info
+            git_run = lambda sub, *a: _run_git(snap_dir, sub, *a, git_dir=snap_dir)  # noqa: E731
         else:
-            store_fd = None
             rp = _run_git(spec.root, "rev-parse", "--show-toplevel", "--git-common-dir")
-
-        lines = [ln.strip() for ln in rp.stdout.splitlines() if ln.strip()] if (rp and rp.returncode == 0) else []
-        if len(lines) < 2:
-            return None
-        top = Path(os.path.realpath(lines[0]))
-
-        if anchored:
-            assert spec.anchor is not None and store_fd is not None
-            try:
-                top_rel = top.relative_to(spec.anchor)
-                rel_root = spec.anchor_prefix.relative_to(top_rel).as_posix()
-                top_fd = store_fd if top_rel == spec.anchor_prefix else stack.enter_context(_open_dir_beneath(spec.anchor, top_rel))
-                git_st = os.lstat(".git", dir_fd=top_fd)
-                if stat.S_ISLNK(git_st.st_mode) or not stat.S_ISDIR(git_st.st_mode):
-                    return {"method": "unavailable", "reason": "anchor_unavailable"}
-                if rel_root != "." and not os.path.samestat(os.fstat(stack.enter_context(_open_dir_beneath(spec.anchor, top_rel / rel_root))), os.fstat(store_fd)):
-                    return {"method": "unavailable", "reason": "anchor_unavailable"}
-            except (OSError, ValueError):
-                return {"method": "unavailable", "reason": "anchor_unavailable"}
-            git_run = lambda sub, *a: _run_git(None, sub, *a, dir_fd=top_fd, ceiling=ceiling)  # noqa: E731
-            try:
-                with os.scandir(stack.enter_context(_open_dir_beneath(spec.anchor, top_rel / ".git/objects/pack"))) as it:
-                    has_pack_promisor = any(e.name.endswith(".promisor") for e in it)
-            except OSError as exc:
-                has_pack_promisor = exc.errno not in (errno.ENOENT, errno.ENOTDIR)
-        else:
+            if rp is None:
+                return {"method": "unavailable", "reason": "git_discovery_failed"}
+            if rp.returncode != 0:
+                return None if (rp.returncode == 128 and "not a git repository" in rp.stderr.lower()) else {"method": "unavailable", "reason": "git_discovery_failed"}
+            lines = [ln.strip() for ln in rp.stdout.splitlines() if ln.strip()]
+            if len(lines) < 2:
+                return {"method": "unavailable", "reason": "git_discovery_failed"}
+            top = Path(os.path.realpath(lines[0]))
             common = Path(lines[1]) if os.path.isabs(lines[1]) else (spec.root / lines[1]).resolve()
             try:
                 rel_root = spec.root.relative_to(top).as_posix()
             except ValueError:
-                return None
+                return {"method": "unavailable", "reason": "git_discovery_failed"}
+            if not common.is_dir():
+                return {"method": "unavailable", "reason": "git_discovery_failed"}
             git_run = lambda sub, *a: _run_git(top, sub, *a)  # noqa: E731
-            pack_dir = common / "objects" / "pack"
             try:
-                with os.scandir(pack_dir) as it:
+                with os.scandir(common / "objects" / "pack") as it:
                     has_pack_promisor = any(e.name.endswith(".promisor") for e in it)
             except OSError as exc:
                 has_pack_promisor = exc.errno not in (errno.ENOENT, errno.ENOTDIR)
+            cfg = git_run("config", "--get-regexp", r"^remote\..*\.promisor$|^extensions\.partialclone$")
+            if cfg is None or cfg.returncode not in (0, 1):
+                return {"method": "unavailable", "reason": "git_discovery_failed"}
+            if (cfg.returncode == 0 and bool(cfg.stdout.strip())) or has_pack_promisor:
+                return {"method": "unavailable", "reason": "partial_clone"}
 
-        cfg = git_run("config", "--get-regexp", r"^remote\..*\.promisor$|^extensions\.partialclone$")
-        if (cfg and cfg.returncode == 0 and bool(cfg.stdout.strip())) or has_pack_promisor:
-            return {"method": "unavailable", "reason": "partial_clone"}
-        if not ((hk := git_run("rev-parse", "--verify", "--quiet", "HEAD^{commit}")) and hk.returncode == 0):
-            return None
+        hk = git_run("rev-parse", "--verify", "--quiet", "HEAD^{commit}")
+        if hk is None:
+            return {"method": "unavailable", "reason": "git_objects_unavailable"}
+        if hk.returncode != 0:
+            return None if (hk.returncode == 1 and not hk.stderr.strip()) else {"method": "unavailable", "reason": "git_objects_unavailable"}
+        if not _OID_RE.fullmatch(hk.stdout.strip()):
+            return {"method": "unavailable", "reason": "git_objects_unavailable"}
 
-        exp = {(spec.root / rf).relative_to(top).as_posix() for rf in spec.rel_files} if spec.explicit_subset else None
+        exp = {(spec.root / rf).relative_to(top).as_posix() for rf in spec.rel_files} if (spec.explicit_subset and top is not None) else None
         pathspecs = sorted(exp) if exp is not None else (["."] if rel_root == "." else [rel_root])
         if not pathspecs:
             return None
@@ -483,7 +764,7 @@ def _git_history(spec: StoreSpec, now: float, window_days: int) -> dict[str, Any
             return not (spec.top_level_only and "/" in rel_p)
 
         wargs = [f"--until=@{int(now) + 60}", *([f"--since=@{int(now - window_days * DAY)}"] if window_days > 0 else [])]
-        res = git_run("log", *wargs, "-M", "--no-ext-diff", "--no-textconv", "--raw", "--numstat", "-z", "--format=COMMIT%x09%H", "--", *pathspecs)
+        res = git_run("log", *wargs, "-M", *_GIT_LOG_FLAGS, "--raw", "--numstat", "-z", "--format=COMMIT%x09%H", "--", *pathspecs)
         if not (res and res.returncode == 0):
             return {"method": "unavailable", "reason": "git_objects_unavailable"}
 
@@ -520,10 +801,14 @@ def _git_history(spec: StoreSpec, now: float, window_days: int) -> dict[str, Any
                 revs[rpath] = revs.get(rpath, 0) + 1
 
         if not commits:
-            ls = git_run("ls-files", "-z", "--", *pathspecs)
-            if not (ls and ls.returncode == 0 and any(_in(p) for p in ls.stdout.split("\0") if p)):
-                hist = git_run("log", "-n", "50", "--no-ext-diff", "--no-textconv", "--name-only", "-z", "--format=", "--", *pathspecs)
-                if not (hist and hist.returncode == 0 and any(_in(p.lstrip("\n")) for p in hist.stdout.split("\0") if p.lstrip("\n"))):
+            ls = git_run("ls-tree", "-r", "--name-only", "-z", "HEAD", "--", *pathspecs)
+            if not (ls and ls.returncode == 0):
+                return {"method": "unavailable", "reason": "git_objects_unavailable"}
+            if not any(_in(p) for p in ls.stdout.split("\0") if p):
+                hist = git_run("log", "-n", "50", *_GIT_LOG_FLAGS, "--name-only", "-z", "--format=", "--", *pathspecs)
+                if not (hist and hist.returncode == 0):
+                    return {"method": "unavailable", "reason": "git_objects_unavailable"}
+                if not any(_in(p.lstrip("\n")) for p in hist.stdout.split("\0") if p.lstrip("\n")):
                     return None
 
     total = la + ld
