@@ -977,3 +977,17 @@ status = "carried"
 trial_required = false
 order = 142
 notes = "2026-12-16 Fork 14 carried PR https://github.com/frdminc/paseo/pull/29 @ 43bfb6f4332b4e7bd6160dd1f60c449428383c47 (adversary PASS, CI green, MERGEABLE; reported by Paseo lead fae60843; waiting on the operator to merge onto frdminc/paseo:main for djbclark fork 14). Fork-only; no upstream counterpart."
+
+[[pick]]
+id = "paseo-client-close-heartbeat-crash"
+component = "paseo"
+repo = "frdminc/paseo"
+pr = 32
+expected_head = "48f6d639b912619dea037a41a2f9ec43654b2c7f"
+intent = "stop the Transport not connected crash when a heartbeat fires during client close or swap"
+targets = ["desktop-build-14", "android-build-14"]
+status = "carried"
+upstream = "https://github.com/getpaseo/paseo/pull/13634"
+trial_required = false
+order = 143
+notes = "2026-12-16 Fork 14 fix PR https://github.com/frdminc/paseo/pull/32 @ 48f6d639b912619dea037a41a2f9ec43654b2c7f, squash-merged to frdminc/paseo:main as 4dd498219 (CI 30/30, adversary PASS; reported by Paseo lead fae60843). Fixes the bigmac RootErrorBoundary crash in DaemonClient.close() and useClientActivity. Upstream issue getpaseo/paseo#13629."

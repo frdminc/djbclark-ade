@@ -108,7 +108,7 @@ GOOD_SHA = "a" * 40
 def test_shipped_registry_is_valid():
     entries = fp.load_registry()
     by_id = {e["id"]: e for e in entries}
-    assert len(by_id) == 72
+    assert len(by_id) == 73
     hermes_timeout = by_id["paseo-hermes-acp-startup-timeout"]
     assert hermes_timeout["repo"] == "frdminc/paseo"
     assert hermes_timeout["pr"] == 30
@@ -121,8 +121,9 @@ def test_shipped_registry_is_valid():
         "paseo-mcp-serverid-closed-update": 27,
         "paseo-routed-host-sync": 28,
         "paseo-fork-version-branding": 29,
+        "paseo-client-close-heartbeat-crash": 32,
     }
-    shared_app = {25, 26, 28, 29}
+    shared_app = {25, 26, 28, 29, 32}
     for pick_id, pr in fork14.items():
         assert by_id[pick_id]["pr"] == pr
         expected = ["desktop-build-14", "android-build-14"] if pr in shared_app else ["desktop-build-14"]
