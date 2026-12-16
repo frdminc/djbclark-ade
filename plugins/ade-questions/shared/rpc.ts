@@ -48,6 +48,7 @@ export const fleetRpc = defineRpc({
     now: z.number().int(),
     feeds: z.record(z.string(), z.object({ status: z.enum(["ok", "unavailable"]) })),
     agents: z.array(Card),
+    open_questions: z.number().int(),
   }),
 });
 

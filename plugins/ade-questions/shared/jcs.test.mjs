@@ -5,8 +5,8 @@ import { canonicalize, jcsSha256 } from "./jcs.mjs";
 
 test("JCS copy matches lib/ade-sign byte for byte", () => {
   const vectors = [
-    { b: 2, a: [1, { z: null, y: true }], "é": "x", "😀": 1 },
-    "line sep \"q\"",
+    { b: 2, a: [1, { z: null, y: true }], "\u00e9": "x", "\ud83d\ude00": 1 },
+    "line\u2028sep \"q\"",
     [],
     {},
     { n: -7, big: 9007199254740991 },

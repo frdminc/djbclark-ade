@@ -13,7 +13,7 @@ export const inertLine = sanitizeLine;
 /** Preview-only clamping (roster/queue rows). Never used on a decision-critical value: Submit shows those complete. */
 export function clampPreview(text, max = 80) {
   const s = inertLine(text);
-  return s.length <= max ? s : `${s.slice(0, Math.max(0, max - 1))}…`;
+  return s.length <= max ? s : `${s.slice(0, Math.max(0, max - 1))}\u2026`;
 }
 
 /** Stable identity of a decision as the operator sees it. A new revision is a new key: drafts for the old one are dropped. */
@@ -247,7 +247,7 @@ export class FocusModel {
 const agentKey = (a) => `${a.host_server_id}:${a.agent_id}`;
 
 /**
- * @param {{agents: object[], feeds: Record<string, {status: 'ok'|'unavailable'}>, unread?: Set<string>, now: number, stallMaxAgeMs?: number}} input
+ * @param {{agents: object[], feeds: Record<string, {status: 'ok'|'unavailable'}>, unread?: Set<string>, now: number, stallMaxAgeMs?: number, openQuestions?: number}} input
  * `feeds.agents|stalls|questions`: a missing or unavailable feed renders "unavailable", never 0, and never empties the roster.
  * Native pending permission cards are omitted until the #16 peer-isolation gate passes (C2).
  */

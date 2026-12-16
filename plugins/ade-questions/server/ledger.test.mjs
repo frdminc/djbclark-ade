@@ -400,11 +400,158 @@ test("a crash mid-send leaves the wake uncertain at the next writer epoch (no bl
 
 test("snapshot is inert data with an explicit no-action banner and per-card revision/digest", () => {
   const { ledger } = open();
-  ledger.enqueue(A, { shared_context: { block_key: "c", origin: "o‮<script>", background: "bg" }, items: [item("k1", { context_ref: "c", title: "T\u0000itle‮" })] });
+  ledger.enqueue(A, { shared_context: { block_key: "c", origin: "o\u202e<script>", background: "bg" }, items: [item("k1", { context_ref: "c", title: "T\u0000itle\u202e" })] });
   const card = ledger.snapshot().cards[0];
   assert.equal(card.bound_action_banner, "This answer releases no action");
   assert.equal(card.title, "Title");
-  assert.ok(!card.context.origin.includes("‮"));
+  assert.ok(!card.context.origin.includes("\u202e"));
   assert.match(card.question_digest, /^sha256:/);
   assert.equal(card.decision_revision, 1);
+});
+
+// ---- round 2 regression tests (adversary 8cbe45f4: B3, B4, B5, L1-L6) ----
+
+test("B3: __proto__/constructor ids are rejected and an answer is never silently erased", () => {
+  const { ledger } = open();
+  const bad = ledger.enqueue(A, { items: [item("p1", { keys: [yesNo("__proto__")] }), item("p2", { keys: [yesNo("go")], dependent_action_ids: ["constructor"] })] });
+  assert.ok(bad.results.every((r) => r.status === "rejected"), JSON.stringify(bad.results));
+  assert.equal(ledger.count("questions"), 0);
+  const r = ledger.enqueue(A, { items: [item("ok1")] });
+  const q = r.results[0];
+  const ch = ledger.issueChallenge({ question_id: q.question_id });
+  const poisoned = JSON.parse('{"__proto__": {"selected": ["yes"]}}');
+  assert.throws(() => ledger.settle({ question_id: q.question_id, decision_revision: 1, challenge_id: ch.challenge_id, answers: poisoned }, { verify() {} }), (e) => e instanceof QuestionsError);
+  assert.equal(ledger.count("answers"), 0, "no answer row, no settlement");
+  assert.equal(ledger.count("settlements"), 0);
+  // a plain, well-formed answer still lands exactly once
+  assert.equal(operatorSubmit(ledger, q).status, "answered");
+  assert.equal(ledger.count("answers"), 1);
+});
+
+test("L2: CR, CRLF and unicode line separators normalise to LF before control filtering", () => {
+  const { ledger } = open();
+  const r = ledger.enqueue(A, { shared_context: { block_key: "c", origin: "o", background: "line1\r\nline2\rline3 line4" }, items: [item("k1", { context_ref: "c" })] });
+  assert.equal(r.results[0].status, "created");
+  const card = ledger.snapshot().cards[0];
+  assert.equal(card.context.background, "line1\nline2\nline3\nline4");
+});
+
+test("B4: incarnation inversion - a stale first-seen incarnation can never act after a newer open", () => {
+  const { ledger } = open();
+  const inc1 = { agent_id: A.agent_id, incarnation: "inc-1" };
+  const inc2 = { agent_id: A.agent_id, incarnation: "inc-2" };
+  ledger.enqueue(inc1, { items: [item("k1")] }); // first-seen path records inc-1
+  ledger.registerSession(inc2); // a newer interactive open
+  assert.throws(() => ledger.enqueue(inc1, { items: [item("k2")] }), (e) => e.code === CODES.STALE_INCARNATION);
+  assert.throws(() => ledger.readSettled(inc1), (e) => e.code === CODES.STALE_INCARNATION);
+  assert.equal(ledger.enqueue(inc2, { items: [item("k2")] }).results[0].status, "created");
+  assert.throws(() => ledger.registerSession(inc1) && ledger.enqueue(inc2, { items: [item("k3")] }), (e) => e.code === CODES.STALE_INCARNATION, "re-registering the older value makes the newer one stale, never both valid");
+});
+
+test("B4: a late enqueue from a transferred-away agent is a typed NOT_OWNER, never a raw SQLite error", () => {
+  const { ledger } = open();
+  ledger.enqueue(A, { items: [item("k1")] });
+  ledger.transferOwner({ owner_lineage: A.agent_id, expected_epoch: 1, successor: B, initiated_by: A.agent_id, accepted_by: B.agent_id });
+  assert.throws(() => ledger.enqueue(A, { items: [item("late")] }), (e) => e instanceof QuestionsError && e.code === CODES.NOT_OWNER);
+  assert.equal(ledger.count("questions"), 1);
+});
+
+test("B4: a successor that already owns its own lineage reads and acks BOTH lineages", () => {
+  const { ledger } = open();
+  const ra = ledger.enqueue(A, { items: [item("ka")] });
+  const rb = ledger.enqueue(B, { items: [item("kb")] });
+  operatorSubmit(ledger, ra.results[0]);
+  operatorSubmit(ledger, rb.results[0]);
+  ledger.transferOwner({ owner_lineage: A.agent_id, expected_epoch: 1, successor: B, initiated_by: A.agent_id, accepted_by: B.agent_id });
+  const read = ledger.readSettled(B);
+  assert.equal(read.items.length, 2, "both lineages' settled items, one response");
+  assert.deepEqual(new Set(read.lineages.map((l) => l.owner_lineage)), new Set([A.agent_id, B.agent_id]));
+  assert.ok(read.items.every((i, n, all) => n === 0 || all[n - 1].seq <= i.seq), "ordered by seq");
+  ledger.ackSettled(B, { through_seq: read.through_seq });
+  const again = ledger.readSettled(B);
+  assert.equal(again.items.length, 0, "everything acknowledged across both lineages");
+  assert.equal(ledger.rows("select * from settlement_deliveries where state='pending'").length, 0);
+  assert.throws(() => ledger.ackSettled(B, { through_seq: read.through_seq + 50 }), (e) => e instanceof QuestionsError);
+});
+
+test("B5: the signed envelope binds authority generation, source incarnation, owner lineage/epoch, no-action and tier", () => {
+  const { ledger } = open();
+  const r = ledger.enqueue(A, { items: [item("k1")] });
+  const q = r.results[0];
+  const ch = ledger.issueChallenge({ question_id: q.question_id });
+  let env;
+  const capture = { verify(e) { env = e; throw new QuestionsError(CODES.ATTESTATION_REJECTED, "probe"); } };
+  assert.throws(() => ledger.settle({ question_id: q.question_id, decision_revision: 1, challenge_id: ch.challenge_id, answers: { go: { selected: ["yes"] } } }, capture));
+  assert.equal(env.owner_lineage, A.agent_id);
+  assert.equal(env.owner_epoch, 1);
+  assert.equal(env.source_incarnation, A.incarnation);
+  assert.equal(typeof env.authority_generation, "number");
+  assert.deepEqual(env.authorizes, []);
+  assert.equal(env.required_tier, "A");
+  const sig = signSubmitEnvelope(PRIV, env);
+  // an owner-epoch transfer between signing and submitting invalidates that signature
+  ledger.transferOwner({ owner_lineage: A.agent_id, expected_epoch: 1, successor: B, initiated_by: A.agent_id, accepted_by: B.agent_id });
+  assert.throws(() => ledger.settle({ question_id: q.question_id, decision_revision: 1, challenge_id: ch.challenge_id, answers: { go: { selected: ["yes"] } }, attestation: { key_id: "dev1", signature: sig } }, verifier), (e) => e instanceof QuestionsError);
+  assert.equal(ledger.count("settlements"), 0);
+});
+
+test("L3: the verifier refuses non-ed25519 keys and short or non-canonical signatures", () => {
+  const rsa = generateKeyPairSync("rsa", { modulusLength: 2048 }).publicKey.export({ type: "spki", format: "pem" });
+  assert.throws(() => createEd25519Verifier({ keys: { bad: rsa } }));
+  const env = { a: 1 };
+  const good = signSubmitEnvelope(PRIV, env);
+  assert.doesNotThrow(() => verifier.verify(env, { key_id: "dev1", signature: good }));
+  const raw = Buffer.from(good, "base64");
+  for (const sig of [good.slice(0, -4), Buffer.concat([raw, Buffer.from([0])]).toString("base64"), good.replace(/=+$/, ""), "A".repeat(86) + "==", ""]) {
+    assert.throws(() => verifier.verify(env, { key_id: "dev1", signature: sig }), (e) => e.code === CODES.ATTESTATION_REJECTED, sig.slice(0, 12));
+  }
+});
+
+test("L4: a foreign-daemon or readOnly open does not modify the store; an existing loose mode is tightened to 0600", async () => {
+  const { chmodSync, readFileSync, statSync } = await import("node:fs");
+  const dir = tmp();
+  const w = Ledger.open({ dir, daemonServerId: DAEMON, hostServerId: HOST, now: clock });
+  w.enqueue(A, { items: [item("k1")] });
+  w.close();
+  const file = join(dir, "ledger.db");
+  chmodSync(file, 0o644);
+  const w2 = Ledger.open({ dir, daemonServerId: DAEMON, hostServerId: HOST, now: clock });
+  assert.equal(statSync(file).mode & 0o777, 0o600);
+  w2.close();
+  const before = readFileSync(file);
+  const foreign = Ledger.open({ dir, daemonServerId: "srv_other", hostServerId: HOST, now: clock });
+  const ro = Ledger.open({ dir, daemonServerId: DAEMON, hostServerId: HOST, now: clock, readOnly: true });
+  assert.equal(foreign.readOnly, true);
+  assert.equal(ro.readOnly, true);
+  assert.equal(foreign.snapshot().cards.length, 1);
+  assert.throws(() => ro.enqueue(A, { items: [item("k2")] }), (e) => e.code === CODES.READ_ONLY);
+  foreign.close();
+  ro.close();
+  assert.ok(before.equals(readFileSync(file)), "read-only handles wrote nothing");
+  assert.throws(() => Ledger.open({ dir: tmp(), daemonServerId: DAEMON, readOnly: true }), (e) => e.code === CODES.NOT_FOUND);
+});
+
+test("L5: an archived owner's wake history stays bounded and a newer settlement re-arms exactly one wake", async () => {
+  const { ledger } = open();
+  const r = ledger.enqueue(A, { items: [item("k1"), item("k2")] });
+  operatorSubmit(ledger, r.results[0]);
+  const io = { inspect: async () => ({ archived: true, busy: false }), send: async () => { throw new Error("must not send"); } };
+  for (let i = 0; i < 60; i += 1) {
+    await dispatchWakes(ledger, io);
+    ledger.watchdog();
+  }
+  assert.ok(ledger.count("wake_outbox") <= 3, `wake_outbox grew to ${ledger.count("wake_outbox")}`);
+  operatorSubmit(ledger, r.results[1]);
+  ledger.watchdog();
+  assert.equal(ledger.rows("select * from wake_outbox where state='pending'").length, 1, "a newer settlement arms one fresh wake");
+});
+
+test("L6: a bad producer_key is never echoed in the rejected receipt", () => {
+  const { ledger } = open();
+  const r = ledger.enqueue(A, { items: [item("x".repeat(500)), item("bad key with spaces\u0007")] });
+  for (const res of r.results) {
+    assert.equal(res.status, "rejected");
+    assert.equal(res.producer_key ?? null, null);
+  }
+  assert.throws(() => ledger.pragma("journal_mode; DROP TABLE questions"));
 });

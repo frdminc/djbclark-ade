@@ -15,6 +15,8 @@ import { CODES, QuestionsError, SUBMIT_DOMAIN } from "../shared/contract.mjs";
 export const TIERS = Object.freeze({ A: "A", B: "B" });
 export const CHANNELS = Object.freeze({ A: "desktop_app", B: "operator_presence" });
 
+const CANONICAL_ED25519_SIG = /^[A-Za-z0-9+/]{85}[AQgw]==$/;
+
 /** Fail closed: no settlement is possible without a configured, verified attestation path. */
 export const failClosedVerifier = Object.freeze({
   verify() {
@@ -38,7 +40,14 @@ export function signSubmitEnvelope(privateKeyPem, envelope) {
  */
 export function createEd25519Verifier({ keys, tier = TIERS.A }) {
   if (tier !== TIERS.A && tier !== TIERS.B) throw new Error("tier must be A or B");
-  const registry = new Map(Object.entries(keys).map(([id, pem]) => [id, createPublicKey(pem)]));
+  const registry = new Map(
+    Object.entries(keys).map(([id, pem]) => {
+      const key = createPublicKey(pem);
+      // A registry key of any other type (RSA, EC, ...) is refused at construction, not at the first forged signature.
+      if (key.asymmetricKeyType !== "ed25519") throw new Error(`registry key ${id} is not ed25519`);
+      return [id, key];
+    }),
+  );
   return Object.freeze({
     verify(envelope, attestation) {
       if (attestation === null || typeof attestation !== "object" || typeof attestation.key_id !== "string" || typeof attestation.signature !== "string") {
@@ -46,9 +55,12 @@ export function createEd25519Verifier({ keys, tier = TIERS.A }) {
       }
       const key = registry.get(attestation.key_id);
       if (!key) throw new QuestionsError(CODES.ATTESTATION_REJECTED, "unknown key");
+      // Canonical base64 of exactly 64 bytes (86 chars + "=="; the last data char carries only two live bits): one signature, one encoding.
+      if (!CANONICAL_ED25519_SIG.test(attestation.signature)) throw new QuestionsError(CODES.ATTESTATION_REJECTED, "signature encoding");
       let ok = false;
       try {
-        ok = cryptoVerify(null, submitSigningBytes(envelope), key, Buffer.from(attestation.signature, "base64"));
+        const sig = Buffer.from(attestation.signature, "base64");
+        ok = sig.length === 64 && cryptoVerify(null, submitSigningBytes(envelope), key, sig);
       } catch {
         ok = false;
       }

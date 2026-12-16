@@ -8,6 +8,7 @@ import { Ledger } from "./server/ledger.mjs";
 import { failClosedVerifier } from "./server/attestation.mjs";
 import { QuestionsError } from "./shared/contract.mjs";
 import { dispatchWakes } from "./server/wake.mjs";
+import { collectFleet, createOpenBeforeHandler, createWakeScheduler, inspectAgent, sendWake } from "./server/adapters.mjs";
 import {
   TOOL_NAMES,
   ackSettledExecutor,
@@ -67,25 +68,14 @@ export default function contribute(server: PluginServerContext) {
   const verifier = failClosedVerifier; // Phase 1a: no Tier A path exists on v0.21.1, so no settlement is possible (C5)
   const attestationAvailable = verifier !== failClosedVerifier;
   let api: any = null; // the latest `paseo` seen in a hook; wake sends use it and never fire before one exists
-  let wakeTimer: ReturnType<typeof setTimeout> | null = null;
 
   const io = {
-    async inspect(agentId: string) {
-      if (!api) return null;
-      const agent = await api.agents.ref(agentId).get?.();
-      if (!agent) return null;
-      return { archived: Boolean(agent.archivedAt), busy: agent.status === "running" };
-    },
-    async send(agentId: string, text: string) {
-      await api.agents.ref(agentId).send(text, { activeTurnBehavior: "queue", unarchive: false });
-    },
+    inspect: (agentId: string) => inspectAgent(api, agentId),
+    send: (agentId: string, text: string) => sendWake(api, agentId, text),
   };
+  const scheduler = createWakeScheduler({ run: () => dispatchWakes(ledger, io), delayMs: MAX_WAKE_DEBOUNCE_MS });
   const wake = () => {
-    if (wakeTimer || !api) return;
-    wakeTimer = setTimeout(() => {
-      wakeTimer = null;
-      void dispatchWakes(ledger, io).catch(() => undefined);
-    }, MAX_WAKE_DEBOUNCE_MS);
+    if (api) scheduler.schedule();
   };
   const offChange = ledger.onChange(wake);
   const watchdog = setInterval(() => {
@@ -98,57 +88,64 @@ export default function contribute(server: PluginServerContext) {
   }, WATCHDOG_MS);
   watchdog.unref?.();
 
-  const offs: Array<() => void> = [offChange, () => clearInterval(watchdog)];
+  const offs: Array<() => void> = [offChange, () => clearInterval(watchdog), () => scheduler.dispose()];
 
   // Tools are built per interactive open so each carries that open's incarnation: a stale session's tool calls are rejected.
   offs.push(
-    server.addHook("agent.open.before", async ({ request }, { paseo }) => {
-      api = paseo;
-      if (request.purpose !== "interactive") return;
-      if (request.labels?.[ENROLL_LABEL] !== ENROLL_VALUE) return;
-      const incarnation = randomUUID();
-      ledger.registerSession({ agent_id: request.agentId, incarnation });
-      const producerOf = (ctx: { agent: { id: string } }) => ({ agent_id: ctx.agent.id, incarnation });
-      const tools = [
-        defineAgentTool({
-          name: TOOL_NAMES.enqueue,
-          title: "Queue questions for the operator (non-blocking)",
-          description:
-            "Queue one question or a batch (up to 12 items) in the central operator inbox and RETURN IMMEDIATELY with ids only. Keep doing independent work; hold only the actions that depend on the answer. Never block, never preselect, never ask for secrets. Phase 1a is informational only: an item that carries an action is rejected. Answers come back through " + TOOL_NAMES.read + ".",
-          input: EnqueueInput,
-          execute: enqueueExecutor(ledger, producerOf),
-        }),
-        defineAgentTool({
-          name: TOOL_NAMES.read,
-          title: "Read settled central questions",
-          description: "Return every unacknowledged settled item (answered, cancelled, withdrawn, stale) in one compact response. Repeatable. Then call " + TOOL_NAMES.ack + " with through_seq, or pass ack_through next time.",
-          input: z.object({ ack_through: z.number().int().optional(), limit: z.number().int().optional() }),
-          execute: readSettledExecutor(ledger, producerOf),
-        }),
-        defineAgentTool({
-          name: TOOL_NAMES.ack,
-          title: "Acknowledge settled central questions",
-          description: "Acknowledge receipt of the range a previous read returned. Only an issued range can be acknowledged.",
-          input: z.object({ through_seq: z.number().int() }),
-          execute: ackSettledExecutor(ledger, producerOf),
-        }),
-        defineAgentTool({
-          name: TOOL_NAMES.revise,
-          title: "Revise shared context of your queued questions",
-          description: "Replace the shared context block of your own items atomically. Answers given to the old revision become stale and the items need a new decision.",
-          input: z.object({ from_block_key: z.string(), new_context: z.object({ block_key: z.string(), origin: z.string(), background: z.string().optional(), refs: z.array(z.string()).optional() }), expected_revisions: z.record(z.string(), z.number().int()).optional() }),
-          execute: reviseExecutor(ledger, producerOf),
-        }),
-        defineAgentTool({
-          name: TOOL_NAMES.withdraw,
-          title: "Withdraw one of your open questions",
-          description: "Withdraw an open question you queued. It settles as withdrawn and releases nothing.",
-          input: z.object({ question_id: z.string(), expected_record_version: z.number().int().optional(), reason: z.string().optional() }),
-          execute: withdrawExecutor(ledger, producerOf),
-        }),
-      ];
-      return { ...request, tools: [...request.tools, ...tools] };
-    }),
+    server.addHook(
+      "agent.open.before",
+      createOpenBeforeHandler({
+        ledger,
+        enrollLabel: ENROLL_LABEL,
+        enrollValue: ENROLL_VALUE,
+        newIncarnation: () => randomUUID(),
+        onPaseo: (p) => {
+          if (p) api = p;
+        },
+        makeTools: ({ incarnation }) => {
+        const producerOf = (ctx: { agent: { id: string } }) => ({ agent_id: ctx.agent.id, incarnation });
+        const tools = [
+          defineAgentTool({
+            name: TOOL_NAMES.enqueue,
+            title: "Queue questions for the operator (non-blocking)",
+            description:
+              "Queue one question or a batch (up to 12 items) in the central operator inbox and RETURN IMMEDIATELY with ids only. Keep doing independent work; hold only the actions that depend on the answer. Never block, never preselect, never ask for secrets. Phase 1a is informational only: an item that carries an action is rejected. Answers come back through " + TOOL_NAMES.read + ".",
+            input: EnqueueInput,
+            execute: enqueueExecutor(ledger, producerOf),
+          }),
+          defineAgentTool({
+            name: TOOL_NAMES.read,
+            title: "Read settled central questions",
+            description: "Return every unacknowledged settled item (answered, cancelled, withdrawn, stale) in one compact response. Repeatable. Then call " + TOOL_NAMES.ack + " with through_seq, or pass ack_through next time.",
+            input: z.object({ ack_through: z.number().int().optional(), limit: z.number().int().optional() }),
+            execute: readSettledExecutor(ledger, producerOf),
+          }),
+          defineAgentTool({
+            name: TOOL_NAMES.ack,
+            title: "Acknowledge settled central questions",
+            description: "Acknowledge receipt of the range a previous read returned. Only an issued range can be acknowledged.",
+            input: z.object({ through_seq: z.number().int() }),
+            execute: ackSettledExecutor(ledger, producerOf),
+          }),
+          defineAgentTool({
+            name: TOOL_NAMES.revise,
+            title: "Revise shared context of your queued questions",
+            description: "Replace the shared context block of your own items atomically. Answers given to the old revision become stale and the items need a new decision.",
+            input: z.object({ from_block_key: z.string(), new_context: z.object({ block_key: z.string(), origin: z.string(), background: z.string().optional(), refs: z.array(z.string()).optional() }), expected_revisions: z.record(z.string(), z.number().int()).optional() }),
+            execute: reviseExecutor(ledger, producerOf),
+          }),
+          defineAgentTool({
+            name: TOOL_NAMES.withdraw,
+            title: "Withdraw one of your open questions",
+            description: "Withdraw an open question you queued. It settles as withdrawn and releases nothing.",
+            input: z.object({ question_id: z.string(), expected_record_version: z.number().int().optional(), reason: z.string().optional() }),
+            execute: withdrawExecutor(ledger, producerOf),
+          }),
+        ];
+          return tools;
+        },
+      }) as never,
+    ),
   );
   offs.push(
     server.addHook("agent.turn.after", async (_event, { paseo }) => {
@@ -175,19 +172,7 @@ export default function contribute(server: PluginServerContext) {
     const r = guard(() => ledger.settle(input as never, verifier));
     return r.ok ? { ok: true, result: r.value } : { ok: false, code: r.code };
   });
-  server.handle(fleetRpc, async (_input, { paseo }) => {
-    // Track 0 roster feed. Anything the daemon cannot give us is "unavailable", never an empty list read as zero.
-    const feeds: Record<string, { status: "ok" | "unavailable" }> = { agents: { status: "unavailable" }, stalls: { status: "unavailable" }, questions: { status: "ok" } };
-    let agents: Array<Record<string, unknown>> = [];
-    try {
-      const listed: any = await (paseo as any).agents.list();
-      agents = (listed?.agents ?? listed ?? []).map((a: any) => ({ host_server_id: ledger.hostServerId, agent_id: a.id, title: a.title ?? a.id, status: a.status ?? "idle" }));
-      feeds.agents = { status: "ok" };
-    } catch {
-      agents = [];
-    }
-    return { now: Date.now(), feeds, agents };
-  });
+  server.handle(fleetRpc, async (_input, { paseo }) => collectFleet({ paseo, ledger }));
   server.handle(changesSubscription, (_input, { push, signal }) => {
     const send = () => void push({ cursor: ledger.snapshot({ include_settled: false }).cursor });
     send();

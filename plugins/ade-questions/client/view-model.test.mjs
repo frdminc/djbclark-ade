@@ -11,8 +11,8 @@ const card = (id, extra = {}) => ({
 });
 
 test("inert rendering: control and bidi characters are stripped from every producer string; clamping is preview-only", () => {
-  const v = cardView(card("q1", { title: "Pay‮ 0001 <script>alert(1)</script>\u0007", keys: [{ key: "go", kind: "single_select", prompt: "p​", allow_free_text: false, options: [{ id: "a", label: "Yes‭", consequence: "c" }, { id: "b", label: "No" }] }] }));
-  assert.ok(!/[‮‭\u0007​]/.test(JSON.stringify(v)));
+  const v = cardView(card("q1", { title: "Pay\u202e 0001 <script>alert(1)</script>\u0007", keys: [{ key: "go", kind: "single_select", prompt: "p\u200b", allow_free_text: false, options: [{ id: "a", label: "Yes\u202d", consequence: "c" }, { id: "b", label: "No" }] }] }));
+  assert.ok(!/[\u202e\u202d\u0007\u200b]/.test(JSON.stringify(v)));
   assert.equal(v.title.includes("<script>"), true, "markup stays literal text: the screen renders plain <Text>, never HTML");
   const long = `${"x".repeat(200)}-TAIL-DIFFERS`;
   assert.ok(clampPreview(long).length <= 80);

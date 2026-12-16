@@ -18,6 +18,7 @@ import {
   SCHEMA_VERSION,
   buildSubmitEnvelope,
   computeQuestionDigest,
+  isSafeId,
   normalizeContextBlock,
   normalizeItem,
   sanitizeBlock,
@@ -31,6 +32,9 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS owners (
   owner_lineage TEXT PRIMARY KEY, current_agent_id TEXT NOT NULL, host_server_id TEXT NOT NULL,
   session_incarnation TEXT NOT NULL, owner_epoch INTEGER NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sessions (
+  agent_id TEXT PRIMARY KEY, incarnation TEXT NOT NULL, updated_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS context_blocks (
   host_server_id TEXT NOT NULL, producer_lineage TEXT NOT NULL, context_hash TEXT NOT NULL, canonical_json TEXT NOT NULL,
@@ -128,17 +132,38 @@ export class Ledger {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     chmodSync(dir, 0o700);
     const file = join(dir, "ledger.db");
-    const fresh = !existsSync(file);
+    const exists = existsSync(file);
+    this.path = file;
+    let ro = readOnly;
+    if (exists && !ro) {
+      // Peek read-only first: a foreign daemon's backend must never run DDL, PRAGMA writes or BEGIN IMMEDIATE on this store (C6).
+      const peek = new DatabaseSync(file, { readOnly: true });
+      try {
+        const row = peek.prepare("SELECT value FROM meta WHERE key = 'daemon_server_id'").get();
+        if (row && row.value !== daemonServerId) ro = true;
+      } catch {
+        // no meta table yet: a partial store this daemon will initialize
+      } finally {
+        peek.close();
+      }
+    }
+    if (ro) {
+      if (!exists) throw new QuestionsError(CODES.NOT_FOUND, "no store to open read-only");
+      this.#db = new DatabaseSync(file, { readOnly: true });
+      this.#db.exec("PRAGMA busy_timeout=5000;");
+      this.#readOnly = true;
+      this.#identity = null;
+      return;
+    }
     this.#db = new DatabaseSync(file);
-    if (fresh) chmodSync(file, 0o600);
+    chmodSync(file, 0o600); // tighten an existing, looser mode too, not only a fresh file
     this.#db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA fullfsync=ON; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;");
     this.#db.exec(SCHEMA);
     for (const suffix of ["-wal", "-shm"]) {
       const p = file + suffix;
       if (existsSync(p)) chmodSync(p, 0o600);
     }
-    this.path = file;
-    this.#readOnly = readOnly;
+    this.#readOnly = false;
     this.#acquire(daemonServerId);
   }
 
@@ -207,7 +232,9 @@ export class Ledger {
 
   onChange(listener) {
     this.#events.on("change", listener);
-    return () => this.#events.off("change", listener);
+    return () => {
+      this.#events.off("change", listener);
+    };
   }
 
   close() {
@@ -245,23 +272,37 @@ export class Ledger {
 
   // ---- owners / sessions (C4, C10) ----
 
-  #ownerFor(agentId) {
-    return this.#db.prepare("SELECT * FROM owners WHERE current_agent_id = ?").get(agentId) ?? null;
+  /** Every lineage this agent currently owns (a successor can hold its own lineage plus a transferred one). */
+  #ownersFor(agentId) {
+    return this.#db.prepare("SELECT * FROM owners WHERE current_agent_id = ? ORDER BY (owner_lineage = ?) DESC, rowid ASC").all(agentId, agentId);
   }
 
-  /** Called on each interactive open of an agent: the new open's incarnation supersedes every older one for the owners it holds. */
+  /**
+   * The newest interactive open per agent wins, tracked in its own table so it holds BEFORE the agent owns anything: an older
+   * session can never claim ownership ahead of the live one (a first call from a stale incarnation is refused, not recorded).
+   */
+  #checkSession(agentId, incarnation, now) {
+    const row = this.#db.prepare("SELECT incarnation FROM sessions WHERE agent_id = ?").get(agentId);
+    if (row && row.incarnation !== incarnation) throw new QuestionsError(CODES.STALE_INCARNATION, "stale session incarnation");
+    if (!row) this.#db.prepare("INSERT INTO sessions (agent_id, incarnation, updated_at) VALUES (?,?,?)").run(agentId, incarnation, now);
+  }
+
+  /** Called on each interactive open of an agent: the new open's incarnation supersedes every older one, owner or not. */
   registerSession({ agent_id, incarnation }) {
     return this.#write((now) => {
+      this.#db
+        .prepare("INSERT INTO sessions (agent_id, incarnation, updated_at) VALUES (?,?,?) ON CONFLICT(agent_id) DO UPDATE SET incarnation=excluded.incarnation, updated_at=excluded.updated_at")
+        .run(agent_id, incarnation, now);
       const r = this.#db.prepare("UPDATE owners SET session_incarnation = ?, updated_at = ? WHERE current_agent_id = ?").run(incarnation, now, agent_id);
       return Number(r.changes);
     });
   }
 
-  #requireOwner(caller) {
-    const owner = this.#ownerFor(caller.agent_id);
-    if (!owner) throw new QuestionsError(CODES.NOT_OWNER, "caller owns no questions");
-    if (owner.session_incarnation !== caller.incarnation) throw new QuestionsError(CODES.STALE_INCARNATION, "stale session incarnation");
-    return owner;
+  #requireOwners(caller, now) {
+    this.#checkSession(caller.agent_id, caller.incarnation, now);
+    const owners = this.#ownersFor(caller.agent_id);
+    if (owners.length === 0) throw new QuestionsError(CODES.NOT_OWNER, "caller owns no questions");
+    return owners;
   }
 
   // ---- C13 batch intake ----
@@ -274,9 +315,11 @@ export class Ledger {
     const env = Ledger.#toEnvelope(input);
     return this.#write((now) => {
       const host = this.#hostServerId;
-      let owner = this.#ownerFor(producer.agent_id);
-      if (owner && owner.session_incarnation !== producer.incarnation) throw new QuestionsError(CODES.STALE_INCARNATION, "stale session incarnation");
+      this.#checkSession(producer.agent_id, producer.incarnation, now);
+      let owner = this.#ownersFor(producer.agent_id)[0];
       if (!owner) {
+        // A lineage this agent started but handed off belongs to its successor: a late call from the predecessor is refused.
+        if (this.#db.prepare("SELECT 1 AS ok FROM owners WHERE owner_lineage = ?").get(producer.agent_id)) throw new QuestionsError(CODES.NOT_OWNER, "lineage was transferred");
         owner = { owner_lineage: producer.agent_id, current_agent_id: producer.agent_id, host_server_id: host, session_incarnation: producer.incarnation, owner_epoch: 1 };
         this.#db
           .prepare("INSERT INTO owners (owner_lineage, current_agent_id, host_server_id, session_incarnation, owner_epoch, updated_at) VALUES (?,?,?,?,?,?)")
@@ -345,7 +388,8 @@ export class Ledger {
 
       const batchId = Ledger.#id("bat");
       const results = plan.map((p, i) => {
-        const base = { producer_key: typeof env.items[i]?.producer_key === "string" ? env.items[i].producer_key : null };
+        // Echo a key only if the store would have accepted it as one: a rejected receipt never reflects raw producer input.
+        const base = { producer_key: isSafeId(env.items[i]?.producer_key) ? env.items[i].producer_key : null };
         if (p.rejected) return { ...base, status: "rejected", code: p.rejected };
         if (p.existing) return { ...base, status: "existing", question_id: p.existing.question_id, decision_revision: p.existing.decision_revision, record_version: p.existing.record_version };
         const v = p.item.value;
@@ -415,9 +459,12 @@ export class Ledger {
    */
   reviseContext(producer, { from_block_key, new_context, expected_revisions }) {
     return this.#write((now) => {
-      const owner = this.#requireOwner({ agent_id: producer.agent_id, incarnation: producer.incarnation });
+      const owner = this.#requireOwners({ agent_id: producer.agent_id, incarnation: producer.incarnation }, now)[0];
       const host = this.#hostServerId;
       const lineage = owner.owner_lineage;
+      if (this.#db.prepare("SELECT COUNT(*) AS n FROM action_attempts WHERE owner_lineage=? AND state IN ('claimed','uncertain')").get(lineage).n > 0) {
+        throw new QuestionsError(CODES.NOT_REVISABLE, "claimed or uncertain action");
+      }
       const block = normalizeContextBlock(new_context);
       if (!block.ok) throw new QuestionsError(block.code, block.reason);
       const old = this.#db.prepare("SELECT context_hash FROM context_refs WHERE host_server_id=? AND producer_lineage=? AND block_key=?").get(host, lineage, from_block_key);
@@ -433,7 +480,7 @@ export class Ledger {
       if (targets.length === 0) throw new QuestionsError(CODES.NOT_REVISABLE, "no revisable items");
       if (expected_revisions) {
         for (const q of targets) {
-          if (expected_revisions[q.question_id] !== undefined && expected_revisions[q.question_id] !== q.decision_revision) throw new QuestionsError(CODES.REVISION_CONFLICT);
+          if (Object.hasOwn(expected_revisions, q.question_id) && expected_revisions[q.question_id] !== q.decision_revision) throw new QuestionsError(CODES.REVISION_CONFLICT);
         }
       }
       this.#putContextBlock(host, lineage, block, now);
@@ -493,9 +540,22 @@ export class Ledger {
     if (pending.m == null) return false;
     const live = this.#db.prepare("SELECT wake_id FROM wake_outbox WHERE owner_lineage=? AND state IN ('pending','accepted')").get(lineage);
     if (live) return false;
+    // An archived owner is never woken. Its wake was retired as 'owner archived'; arming again for the SAME unacknowledged range
+    // would only grow the outbox every watchdog tick, so wait for a newer settlement.
+    const retired = this.#db
+      .prepare("SELECT MAX(max_seq) AS m FROM wake_outbox WHERE owner_lineage=? AND owner_epoch=? AND state='superseded' AND detail='owner archived'")
+      .get(lineage, epoch);
+    if (retired.m != null && pending.m <= retired.m) return false;
     this.#db
       .prepare("INSERT INTO wake_outbox (wake_id, owner_lineage, owner_epoch, state, max_seq, created_at, updated_at) VALUES (?,?,?,'pending',?,?,?)")
       .run(Ledger.#id("wk"), lineage, epoch, pending.m, now, now);
+    // Bounded history: keep the newest terminal rows per owner lineage (the live row and the latest archived marker always survive).
+    this.#db
+      .prepare(
+        `DELETE FROM wake_outbox WHERE owner_lineage=? AND state IN ('receipt_confirmed','superseded','uncertain')
+         AND wake_id NOT IN (SELECT wake_id FROM wake_outbox WHERE owner_lineage=? AND state IN ('receipt_confirmed','superseded','uncertain') ORDER BY created_at DESC, rowid DESC LIMIT ?)`,
+      )
+      .run(lineage, lineage, LIMITS.WAKE_HISTORY);
     return true;
   }
 
@@ -570,8 +630,10 @@ export class Ledger {
         if (!v.ok) throw new QuestionsError(v.code, v.reason);
         answersMap = v.answers_map;
       }
+      const ownerNow = this.#db.prepare("SELECT owner_epoch FROM owners WHERE owner_lineage=?").get(q.owner_lineage);
       const envelope = buildSubmitEnvelope({
         store_id: this.storeId,
+        authority_generation: this.#identity.generation,
         host_server_id: q.host_server_id,
         question_id: q.question_id,
         decision_revision: q.decision_revision,
@@ -579,6 +641,9 @@ export class Ledger {
         challenge_id: ch.challenge_id,
         producer_lineage: q.producer_lineage,
         producer_key: q.producer_key,
+        source_incarnation: q.source_incarnation,
+        owner_lineage: q.owner_lineage,
+        owner_epoch: ownerNow.owner_epoch,
         context_hash: q.context_hash,
         decision,
         answers_map: answersMap,
@@ -600,9 +665,9 @@ export class Ledger {
   /** Producer withdraws its own open question (CAS on status and optional record_version). Settles `withdrawn`; releases nothing. */
   withdraw(producer, { question_id, expected_record_version, reason }) {
     return this.#write((now) => {
-      const owner = this.#requireOwner(producer);
+      const owners = this.#requireOwners(producer, now);
       const q = this.#question(question_id);
-      if (q.owner_lineage !== owner.owner_lineage) throw new QuestionsError(CODES.NOT_OWNER);
+      if (!owners.some((o) => o.owner_lineage === q.owner_lineage)) throw new QuestionsError(CODES.NOT_OWNER);
       if (q.status !== "open") throw new QuestionsError(CODES.NOT_OPEN);
       if (expected_record_version !== undefined && expected_record_version !== q.record_version) throw new QuestionsError(CODES.VERSION_CONFLICT);
       this.#db.prepare("UPDATE questions SET status='withdrawn', record_version=record_version+1, updated_at=? WHERE question_id=?").run(now, q.question_id);
@@ -620,57 +685,73 @@ export class Ledger {
    */
   readSettled(caller, { ack_through, limit } = {}) {
     return this.#write((now) => {
-      const owner = this.#requireOwner(caller);
-      if (ack_through !== undefined) this.#ack(owner, ack_through, now);
+      const owners = this.#requireOwners(caller, now);
+      if (ack_through !== undefined) this.#ack(owners, ack_through, now);
       const page = Math.max(1, Math.min(Number.isInteger(limit) ? limit : LIMITS.READ_PAGE, LIMITS.READ_PAGE));
+      // An agent can own several lineages at once (its own plus a transferred one): one response covers all of them, in seq order.
+      const scope = owners.map(() => "(d.owner_lineage=? AND d.owner_epoch=?)").join(" OR ");
       const rows = this.#db
         .prepare(
-          `SELECT s.seq, s.question_id, s.decision_revision, s.status, s.answer_id, s.reason, q.producer_key
+          `SELECT s.seq, s.question_id, s.decision_revision, s.status, s.answer_id, s.reason, q.producer_key, d.owner_lineage
            FROM settlement_deliveries d JOIN settlements s ON s.seq = d.settlement_seq JOIN questions q ON q.question_id = s.question_id
-           WHERE d.owner_lineage=? AND d.owner_epoch=? AND d.state='pending' ORDER BY s.seq LIMIT ?`,
+           WHERE d.state='pending' AND (${scope}) ORDER BY s.seq LIMIT ?`,
         )
-        .all(owner.owner_lineage, owner.owner_epoch, page + 1);
+        .all(...owners.flatMap((o) => [o.owner_lineage, o.owner_epoch]), page + 1);
       const hasMore = rows.length > page;
-      const items = rows.slice(0, page).map((r) => {
+      const shown = rows.slice(0, page);
+      const items = shown.map((r) => {
         const item = { seq: r.seq, question_id: r.question_id, producer_key: r.producer_key, decision_revision: r.decision_revision, status: r.status, answer_id: r.answer_id, authorizes: [] };
         if (r.reason) item.reason = r.reason;
         if (r.status === "answered") item.answers_map = parse(this.#db.prepare("SELECT answers_map_json AS a FROM answers WHERE answer_id=?").get(r.answer_id).a);
         return item;
       });
-      const cursor = this.#db.prepare("SELECT * FROM owner_cursors WHERE owner_lineage=? AND owner_epoch=?").get(owner.owner_lineage, owner.owner_epoch);
-      const through = items.length ? items[items.length - 1].seq : cursor?.acked_through ?? 0;
-      if (items.length && through > (cursor?.issued_through ?? 0)) {
-        this.#db.prepare("UPDATE owner_cursors SET issued_through=? WHERE owner_lineage=? AND owner_epoch=?").run(through, owner.owner_lineage, owner.owner_epoch);
+      // Issued ranges are tracked per (lineage, epoch): everything up to the last returned seq was returned, so each is contiguous.
+      for (const o of owners) {
+        const mine = shown.filter((r) => r.owner_lineage === o.owner_lineage);
+        if (mine.length) {
+          const top = mine[mine.length - 1].seq;
+          this.#db.prepare("UPDATE owner_cursors SET issued_through=MAX(issued_through, ?) WHERE owner_lineage=? AND owner_epoch=?").run(top, o.owner_lineage, o.owner_epoch);
+        }
       }
-      return { owner_epoch: owner.owner_epoch, items, through_seq: through, has_more: hasMore };
+      const acked = Math.max(0, ...owners.map((o) => this.#cursor(o).acked_through));
+      const through = items.length ? items[items.length - 1].seq : acked;
+      return { owner_epoch: owners[0].owner_epoch, lineages: owners.map((o) => ({ owner_lineage: o.owner_lineage, owner_epoch: o.owner_epoch })), items, through_seq: through, has_more: hasMore };
     });
   }
 
   /** ACK only an issued contiguous range received by this same owner and epoch; arbitrary cursor jumps are refused. */
   ackSettled(caller, { through_seq }) {
-    return this.#write((now) => {
-      const owner = this.#requireOwner(caller);
-      return this.#ack(owner, through_seq, now);
-    });
+    return this.#write((now) => this.#ack(this.#requireOwners(caller, now), through_seq, now));
   }
 
-  #ack(owner, through, now) {
+  #cursor(owner) {
+    return this.#db.prepare("SELECT * FROM owner_cursors WHERE owner_lineage=? AND owner_epoch=?").get(owner.owner_lineage, owner.owner_epoch) ?? { issued_through: 0, acked_through: 0 };
+  }
+
+  #ack(owners, through, now) {
     if (!Number.isInteger(through) || through < 0) throw new QuestionsError(CODES.ACK_BEYOND_ISSUED, "through_seq");
-    const cur = this.#db.prepare("SELECT * FROM owner_cursors WHERE owner_lineage=? AND owner_epoch=?").get(owner.owner_lineage, owner.owner_epoch) ?? { issued_through: 0, acked_through: 0 };
-    if (through > cur.issued_through) throw new QuestionsError(CODES.ACK_BEYOND_ISSUED);
-    if (through > cur.acked_through) {
-      this.#db
-        .prepare("UPDATE settlement_deliveries SET state='receipt_confirmed' WHERE owner_lineage=? AND owner_epoch=? AND state='pending' AND settlement_seq<=?")
-        .run(owner.owner_lineage, owner.owner_epoch, through);
-      this.#db.prepare("UPDATE owner_cursors SET acked_through=? WHERE owner_lineage=? AND owner_epoch=?").run(through, owner.owner_lineage, owner.owner_epoch);
-      this.#db
-        .prepare("UPDATE wake_outbox SET state='receipt_confirmed', updated_at=? WHERE owner_lineage=? AND owner_epoch=? AND state IN ('pending','accepted','uncertain') AND max_seq<=?")
-        .run(now, owner.owner_lineage, owner.owner_epoch, through);
+    if (through > Math.max(0, ...owners.map((o) => this.#cursor(o).issued_through))) throw new QuestionsError(CODES.ACK_BEYOND_ISSUED);
+    let rearmed = false;
+    let remaining = 0;
+    let ackedMax = 0;
+    for (const owner of owners) {
+      const cur = this.#cursor(owner);
+      const upTo = Math.min(through, cur.issued_through); // never past what this lineage was actually shown
+      if (upTo > cur.acked_through) {
+        this.#db
+          .prepare("UPDATE settlement_deliveries SET state='receipt_confirmed' WHERE owner_lineage=? AND owner_epoch=? AND state='pending' AND settlement_seq<=?")
+          .run(owner.owner_lineage, owner.owner_epoch, upTo);
+        this.#db.prepare("UPDATE owner_cursors SET acked_through=? WHERE owner_lineage=? AND owner_epoch=?").run(upTo, owner.owner_lineage, owner.owner_epoch);
+        this.#db
+          .prepare("UPDATE wake_outbox SET state='receipt_confirmed', updated_at=? WHERE owner_lineage=? AND owner_epoch=? AND state IN ('pending','accepted','uncertain') AND max_seq<=?")
+          .run(now, owner.owner_lineage, owner.owner_epoch, upTo);
+      }
+      // H+1 arrived while the owner read: keep exactly one wake outstanding for it.
+      rearmed = this.#armWake(owner.owner_lineage, owner.owner_epoch, now) || rearmed;
+      remaining += this.#db.prepare("SELECT COUNT(*) AS n FROM settlement_deliveries WHERE owner_lineage=? AND owner_epoch=? AND state='pending'").get(owner.owner_lineage, owner.owner_epoch).n;
+      ackedMax = Math.max(ackedMax, upTo, cur.acked_through);
     }
-    // H+1 arrived while the owner read: keep exactly one wake outstanding for it.
-    const rearmed = this.#armWake(owner.owner_lineage, owner.owner_epoch, now);
-    const remaining = this.#db.prepare("SELECT COUNT(*) AS n FROM settlement_deliveries WHERE owner_lineage=? AND owner_epoch=? AND state='pending'").get(owner.owner_lineage, owner.owner_epoch).n;
-    return { acked_through: Math.max(through, cur.acked_through), remaining, wake_rearmed: rearmed };
+    return { acked_through: ackedMax, remaining, wake_rearmed: rearmed };
   }
 
   // ---- C10 atomic epoch transition ----
@@ -709,6 +790,9 @@ export class Ledger {
       for (const c of carried) {
         this.#db.prepare("INSERT INTO settlement_deliveries (settlement_seq, owner_lineage, owner_epoch, state, created_at) VALUES (?,?,?,'pending',?)").run(c.settlement_seq, owner_lineage, next, now);
       }
+      this.#db
+        .prepare("INSERT INTO sessions (agent_id, incarnation, updated_at) VALUES (?,?,?) ON CONFLICT(agent_id) DO UPDATE SET incarnation=excluded.incarnation, updated_at=excluded.updated_at")
+        .run(successor.agent_id, successor.incarnation, now);
       this.#db.prepare("INSERT OR IGNORE INTO owner_cursors (owner_lineage, owner_epoch) VALUES (?,?)").run(owner_lineage, next);
       const armed = this.#armWake(owner_lineage, next, now);
       return { owner_epoch: next, carried: carried.length, wake_armed: armed };
@@ -816,6 +900,11 @@ export class Ledger {
 
   // ---- test / ops introspection (read-only) ----
 
+  /** Open questions in the ledger (the Fleet view's open-question count). */
+  openCount() {
+    return this.#db.prepare("SELECT COUNT(*) AS n FROM questions WHERE status='open'").get().n;
+  }
+
   count(table) {
     if (!/^[a-z_]+$/.test(table)) throw new Error("bad table");
     return this.#db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get().n;
@@ -831,6 +920,7 @@ export class Ledger {
   }
 
   pragma(name) {
+    if (!/^[a-z_]+$/.test(name)) throw new Error("bad pragma");
     return Object.values(this.#db.prepare(`PRAGMA ${name}`).get())[0];
   }
 }

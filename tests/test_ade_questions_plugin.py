@@ -13,6 +13,8 @@ TESTS = (
     PLUGIN / "shared" / "jcs.test.mjs",
     PLUGIN / "server" / "ledger.test.mjs",
     PLUGIN / "server" / "tools.test.mjs",
+    PLUGIN / "server" / "adapters.test.mjs",
+    PLUGIN / "client" / "source-guards.test.mjs",
     PLUGIN / "client" / "view-model.test.mjs",
 )
 

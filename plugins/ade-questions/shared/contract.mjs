@@ -25,6 +25,7 @@ export const LIMITS = Object.freeze({
   MAX_ANSWER_TEXT: 2000,
   MAX_GUIDANCE: 1000,
   READ_PAGE: 50,
+  WAKE_HISTORY: 50,
   CHALLENGE_TTL_MS: 15 * 60 * 1000,
 });
 
@@ -77,7 +78,7 @@ export class QuestionsError extends Error {
 // ---- inert text (C3) ----
 
 // C0 (bar \n and \t), DEL, C1, bidi controls, zero-width characters and BOM.
-const CONTROL_RE = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f؜​-‏‪-‮⁠-⁤⁦-⁩﻿]/gu;
+const CONTROL_RE = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]/gu;
 
 function replaceLoneSurrogates(s) {
   let out = "";
@@ -88,8 +89,8 @@ function replaceLoneSurrogates(s) {
       if (n >= 0xdc00 && n <= 0xdfff) {
         out += s[i] + s[i + 1];
         i += 1;
-      } else out += "�";
-    } else if (c >= 0xdc00 && c <= 0xdfff) out += "�";
+      } else out += "\ufffd";
+    } else if (c >= 0xdc00 && c <= 0xdfff) out += "\ufffd";
     else out += s[i];
   }
   return out;
@@ -97,7 +98,8 @@ function replaceLoneSurrogates(s) {
 
 /** Strip control and bidi characters. Result is plain data: nothing in the contract ever renders it as HTML or Markdown. */
 export function sanitizeBlock(value) {
-  return replaceLoneSurrogates(String(value)).replace(CONTROL_RE, "").replace(/\r\n?/g, "\n").trim();
+  // Line breaks first: CR, CRLF, LS and PS become \n BEFORE control stripping, so a lone CR never glues two words together.
+  return replaceLoneSurrogates(String(value)).replace(/\r\n?|\u2028|\u2029/g, "\n").replace(CONTROL_RE, "").trim();
 }
 
 export function sanitizeLine(value) {
@@ -107,6 +109,8 @@ export function sanitizeLine(value) {
 // ---- field-level validation ----
 
 const ID_RE = /^[A-Za-z0-9_.:-]+$/;
+// Names that would reach Object.prototype through a plain-object write (`out["__proto__"] = v`). Never valid as an ID or key.
+const RESERVED_IDS = new Set(["__proto__", "constructor", "prototype"]);
 
 function reject(code, reason) {
   return { ok: false, code, reason };
@@ -133,7 +137,7 @@ const ACTION_KEYS = new Set([
 ]);
 
 function stripKnown(obj, counter) {
-  const out = {};
+  const out = nullMap();
   for (const [k, v] of Object.entries(obj)) {
     if (STRIP_KEYS.has(k)) {
       counter.dropped += 1;
@@ -154,8 +158,18 @@ function str(v, max, { line = true, optional = false } = {}) {
 }
 
 function idField(v, max = LIMITS.MAX_ID) {
-  if (typeof v !== "string" || v.length === 0 || v.length > max || !ID_RE.test(v)) return { ok: false };
+  if (typeof v !== "string" || v.length === 0 || v.length > max || !ID_RE.test(v) || RESERVED_IDS.has(v)) return { ok: false };
   return { ok: true, value: v };
+}
+
+/** True only for a producer-supplied ID the store would accept; rejected receipts echo nothing else (never raw input). */
+export function isSafeId(v, max = LIMITS.MAX_ID) {
+  return idField(v, max).ok;
+}
+
+/** A map with no prototype: assigning any key, including `__proto__`, creates an own property instead of mutating a prototype. */
+export function nullMap() {
+  return Object.create(null);
 }
 
 /** Normalize one shared context block. The store computes the hash over the canonical content; block_key is a producer-scoped name only. */
@@ -301,11 +315,12 @@ export function validateAnswers(keys, answers, guidanceText) {
   if (have.length !== keys.length || have.some((k) => !keys.some((d) => d.key === k))) {
     return reject(CODES.ANSWER_INVALID, "missing or unknown key");
   }
-  const out = {};
+  const out = nullMap();
   for (const def of keys) {
+    if (!Object.hasOwn(answers, def.key)) return reject(CODES.ANSWER_INVALID, "missing key");
     const a = answers[def.key];
     if (!isPlainObject(a) || hasOnly(a, ["selected", "text"]).length) return reject(CODES.ANSWER_INVALID, "answer shape");
-    const entry = {};
+    const entry = nullMap();
     if (def.kind === "free_text") {
       if (a.selected !== undefined && !(Array.isArray(a.selected) && a.selected.length === 0)) return reject(CODES.ANSWER_INVALID, "selection on free text");
     } else {
@@ -329,6 +344,7 @@ export function validateAnswers(keys, answers, guidanceText) {
     if (def.kind === "free_text" && !entry.text) return reject(CODES.ANSWER_INVALID, "free text required");
     out[def.key] = entry;
   }
+  if (Object.keys(out).length !== keys.length) return reject(CODES.ANSWER_INVALID, "answer erased");
   const answersMap = { keys: out };
   if (guidanceText !== undefined && guidanceText !== null) {
     if (typeof guidanceText !== "string") return reject(CODES.ANSWER_INVALID, "guidance");
@@ -341,13 +357,16 @@ export function validateAnswers(keys, answers, guidanceText) {
 
 /** The envelope the operator's Submit signs (Tier A) and the server rebuilds from stored state at commit (C4). */
 export function buildSubmitEnvelope({
-  store_id, host_server_id, question_id, decision_revision, question_digest, challenge_id, producer_lineage, producer_key,
-  context_hash, decision, answers_map,
+  store_id, authority_generation, host_server_id, question_id, decision_revision, question_digest, challenge_id, producer_lineage,
+  producer_key, source_incarnation, owner_lineage, owner_epoch, context_hash, decision, answers_map,
 }) {
+  // Every C4 binding that exists in Phase 1a is signed now, so Phase 1b never needs a breaking envelope change. Phase 1a releases
+  // nothing (`authorizes: []`) and every settlement needs Tier A at minimum.
   return {
     type: "ade-question-submit",
     version: SCHEMA_VERSION,
     store_id,
+    authority_generation,
     host_server_id,
     question_id,
     decision_revision,
@@ -355,8 +374,13 @@ export function buildSubmitEnvelope({
     challenge_id,
     producer_lineage,
     producer_key,
+    source_incarnation,
+    owner_lineage,
+    owner_epoch,
     context_hash: context_hash ?? null,
     decision,
     answers_map: answers_map ?? null,
+    authorizes: [],
+    required_tier: "A",
   };
 }

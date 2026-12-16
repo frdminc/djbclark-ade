@@ -72,10 +72,21 @@ echoed) and rejects unknown fields. The store's per-item records are the contrac
   `defineSubscription`, `addScreen`, `addSidebarHeaderItem`). `agent.prompt.before` is Fork 13 only and is **not** used in 1a.
 - Node `>=22.5` for built-in `node:sqlite` (`DatabaseSync`). Whether Paseo's plugin subprocess runtime ships it is **unproven**: Phase 0
   must check before any install. Tests ran on Node 26.
-- Unverified API shapes used by `index.server.ts` (flagged for Phase 0): `paseo.agents.ref(id).get()` for archived/busy state and
-  `paseo.agents.ref(id).send(text, { activeTurnBehavior: "queue", unarchive: false })`. `PASEO_SERVER_ID` for the daemon identity (falls
-  back to `PASEO_HOME`).
-- The three TS/TSX entry files are syntax-checked only (TypeScript transpile); the SDK was not installed here for a full typecheck.
+- SDK shapes used by `server/adapters.mjs`, checked against `packages/plugin/src` at `origin/main` (package version `0.21.1`; a
+  stale local `paseo` checkout is NOT a valid reference): `paseo.agents.ref(id).refresh()` -> `{agent, project} | null` (there is no
+  `.get()`; archived = `agent.archivedAt`, busy = `agent.status === "running"`), `.send(text, { activeTurnBehavior: "queue", unarchive:
+  false })`, and `paseo.agents.list({ page: { limit, cursor } })` -> `{ entries: [{ agent, project }], pageInfo }`, paged and capped.
+  `PASEO_SERVER_ID` is the daemon identity (falls back to `PASEO_HOME`). `Pressable/Text/View` come from `react-native`; the plugin's
+  `client/react-native` re-export is deprecated.
+- Typecheck evidence: `tsc --noEmit` over `index.server.ts`, `index.client.tsx`, `client/`, `server/*.mjs` and `shared/` is clean with
+  the SDK source path-mapped from `origin/main` (`allowJs`, `checkJs: false`). It is not a repo CI job yet: there is no installed SDK
+  in this repo.
+- Keyboard shortcuts (J/K, 1-9, R, L) exist as a tested model (`FocusModel`) only. DOM key events are not wired in 1a; the screen
+  focuses a card on press.
+- Multi-lineage owners: after an epoch transfer a successor can own several lineages. `read`/`ack` cover all of them in one `seq`
+  ordered response (`lineages` lists them); `enqueue` and `revise` use the successor's primary lineage (its own, then oldest).
+  `revise` refuses while a dependent action attempt is claimed or uncertain (none can exist in 1a: defensive, untestable until E1).
+- `agent.open.before` never throws and never aborts an agent open: a read-only (foreign daemon) or fenced ledger attaches no tools.
 
 ## Central screen
 
@@ -93,13 +104,14 @@ operator blockers apart from machine errors) plus an independent Unread flag, ea
 paseo-plugin.json  package.json  tsconfig.json
 index.server.ts    index.client.tsx            # wiring only
 shared/  contract.mjs jcs.mjs rpc.ts           # limits, validation, inert text, JCS (pinned to lib/ade-sign), wire contracts
-server/  ledger.mjs attestation.mjs wake.mjs tools.mjs
+server/  ledger.mjs attestation.mjs wake.mjs tools.mjs adapters.mjs
 client/  view-model.mjs inbox-screen.tsx
 ```
 
 ```sh
 node --test plugins/ade-questions/shared/jcs.test.mjs plugins/ade-questions/server/ledger.test.mjs \
-  plugins/ade-questions/server/tools.test.mjs plugins/ade-questions/client/view-model.test.mjs
+  plugins/ade-questions/server/tools.test.mjs plugins/ade-questions/server/adapters.test.mjs \
+  plugins/ade-questions/client/view-model.test.mjs plugins/ade-questions/client/source-guards.test.mjs
 bgrun bin/pytest tests/test_ade_questions_plugin.py
 ```
 
@@ -107,7 +119,7 @@ bgrun bin/pytest tests/test_ade_questions_plugin.py
 
 Token proxy for F6 (JSON bytes of the tool input and structured result for the same 3 questions with one shared 160-byte context;
 bytes, not model tokens): one batch call 836 B in + 561 B out; three single calls 1,179 B in + 885 B out (the context is repeated
-per call). A real tokenizer count is still owed. Mutation checks on `ledger.mjs` (10 mutants: skipped `NOT_OPEN`, unvalidated
+per call). A real tokenizer count is still owed. Round 2 added 10 more mutants (reserved ids, stale incarnation, signed owner epoch and source incarnation, multi-lineage read, wake growth, non-aborting hook, fleet failure, timer dispose, unarchive), all killed. Round 1 mutation checks on `ledger.mjs` (10 mutants: skipped `NOT_OPEN`, unvalidated
 answers, unverified provenance, multiple live wakes, rebindable hold IDs, fencing off, ACK beyond issued, stale incarnation allowed,
 challenge not consumed, epoch transfer keeping the old wake) were all killed.
 
