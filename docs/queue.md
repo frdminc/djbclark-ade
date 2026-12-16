@@ -15,6 +15,8 @@ This file is generated from `docs/queue.d/` (one fragment per item, since 2026-1
 
 ## Carried
 
+158. **vps-hub Claude hook registration lags the Macs** (from the 2026-12-14 bigmac Paseo / hermes-init / ade-update handoff; checked 2026-12-16): vps-hub now has its 20 `~/.claude/hooks` links, and its `~/.claude/settings.json` registers 23 hook commands from that directory. Compared with mac, it registers no `PostCompact`, `SubagentStart`, `SubagentStop` or `TeammateIdle` hooks, and fewer entries for the shared events (for example `PreToolUse` 13 against 15). Compare event by event against mac and bigmac (key names and hook script names only, never values), decide which differences are intentional on Linux, and then align `settings.json` on vps-hub. Changing `settings.json` is a live install outside the repo, so it needs the operator's yes first (order 11).
+
 157. **Paseo daemon hangs in a broken launchd context, and Hermes ACP start-up sits near Paseo's 10 s timeout** (found 2026-12-13 fixing "ACP provider hermes did not initialize" on the bigmac and vps-hub daemons).
 
 Findings (two separate causes of the one message):
@@ -26,10 +28,12 @@ Upstream (searched `getpaseo/paseo`, open and closed, for "did not initialize", 
 - Filed [#13259](https://github.com/getpaseo/paseo/issues/13259): the supervisor never times out a worker that hangs before listening.
 - Filed [#13260](https://github.com/getpaseo/paseo/issues/13260): `paseo daemon restart` prints "Password required" but the restart still happens.
 
-Open here (operator decisions, none started):
-- Hermes on vps-hub: pick upstream PR #10811 into the next Paseo fork build (`config/fork-picks.toml`, rule "dogfood waiting upstream PRs"), or lower Hermes start-up cost on that host (Hermes is not edited from this repo).
-- bigmac: confirm the Paseo desktop app reconnected to the ssh-parented daemon; if not, quit and reopen Paseo.app so the daemon returns to the app's own context. Free disk on bigmac (`diskfree`), and re-authenticate its `gh` (token invalid).
-- Consider a bigmac health check that flags daemon children stuck in `bootstrap_look_up` or `notify_register_check` (zero-CPU launcher, `daemon status` showing `listen: null`) so this is caught before agents fail.
+Status (rechecked 2026-12-16):
+- Done: the Paseo desktop app on bigmac reconnected to the daemon after the reboot (verified 2026-12-14 19:34). bigmac `gh auth status` is valid again. Missing `~/.claude` links are now fixed by `bin/ade-update --fix-links` (#1489), and `bin/ade-update --check` exits 0 on mac, bigmac and vps-hub.
+- Open, Hermes on vps-hub: upstream PR #10811 is filed as fork pick `paseo-hermes-acp-startup-timeout` (`config/fork-picks.toml`, order 137, `status = "queued"`, `trial_required`, target `desktop-build-13`). It still conflicts upstream. vps-hub runs Paseo 0.19.3 and its `hermes` provider still shows `error`. After a Linux build with the pick reaches vps-hub (paseo-nix), check `paseo provider ls` there.
+- Open, upstream threads: check #10809, #13259 and #13260 for maintainer replies and answer in the thread.
+- Open, bigmac disk: the Data volume is at 95% (46 GiB free). Free space with `diskfree` before it reaches the 99% that preceded the launchd stall.
+- Open, health check: consider a bigmac check that flags daemon children stuck in `bootstrap_look_up` or `notify_register_check` (zero-CPU launcher, `daemon status` showing `listen: null`) so this is caught before agents fail.
 
 156. **Many fallback options to claude** (operator, 2026-12-13; from lifting and restoring the keeper reservation, #1480 and #1485): routing has too few ranked alternatives when the claude pool is reserved, exhausted or unavailable. With `keeper = ["claude"]` reserved, non-keeper judgment, frontier and security-review slices had no equivalent pool to go to, so the reservation had to be lifted by config to run the two secretspec security reviews, which also switched off the keeper floor, the transient headroom floor and the keeper/thought-thread split. Add several ranked non-claude fallbacks per kind (judgment, frontier, security review, code) in `config/ade.toml` and `bin/route_agent.py`, each behind its own quota, freshness and quality gates, so a reservation or exhaustion degrades to another capable pool instead of needing a config lift; add tests that route each kind with claude blocked. Open: which pools qualify per kind (frontier and security work need a model at the quality floor in `docs/model-routing.md`), and the order.
 
