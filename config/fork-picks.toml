@@ -898,13 +898,82 @@ notes = "2026-12-10: Option A client terminal-disconnect fix (frdminc:fix/client
 [[pick]]
 id = "paseo-hermes-acp-startup-timeout"
 component = "paseo"
-repo = "getpaseo/paseo"
-pr = 10811
-expected_head = "d7e1b8cbf2ddeae8aca0dcb603e4d4654001691d"
+repo = "frdminc/paseo"
+pr = 30
+expected_head = "95f26c38c0615b2aeae05fda2726fbdb9866eb22"
 intent = "allow Hermes ACP up to 30 seconds to initialize on cold starts"
-target = "desktop-build-13"
-status = "queued"
+target = "desktop-build-14"
+status = "carried"
 upstream = "https://github.com/getpaseo/paseo/pull/10811"
-trial_required = true
+trial_required = false
 order = 137
-notes = "2026-12-14: upstream PR conflicts with main. Trial on the Fork 13 base before inclusion, and refresh the expected head if the PR is rebased. vps-hub still uses Fork 11 via paseo-nix; verify Hermes on that host after an updated Linux build is deployed (queue 157)."
+notes = "2026-12-16 Fork 14 carried PR https://github.com/frdminc/paseo/pull/30 @ 95f26c38c0615b2aeae05fda2726fbdb9866eb22 (adversary PASS, CI green, MERGEABLE; reported by Paseo lead fae60843; waiting on the operator to merge onto frdminc/paseo:main for djbclark fork 14). Rebased port of upstream PR 10811, which conflicts with upstream main; replaces the earlier queued desktop-build-13 entry for getpaseo/paseo#10811 @ d7e1b8cbf2ddeae8aca0dcb603e4d4654001691d. vps-hub: verify Hermes after an updated Linux build is deployed (queue 157)."
+
+[[pick]]
+id = "paseo-worktree-setup-callout-paseo-only"
+component = "paseo"
+repo = "frdminc/paseo"
+pr = 25
+expected_head = "4958882db2e31c058ae806dc49c78a39206bbcc0"
+intent = "show the worktree setup callout only for Paseo-owned worktrees"
+target = "desktop-build-14"
+status = "carried"
+upstream = "https://github.com/getpaseo/paseo/pull/13356"
+trial_required = false
+order = 138
+notes = "2026-12-16 Fork 14 carried PR https://github.com/frdminc/paseo/pull/25 @ 4958882db2e31c058ae806dc49c78a39206bbcc0 (adversary PASS, CI green, MERGEABLE; reported by Paseo lead fae60843; waiting on the operator to merge onto frdminc/paseo:main for djbclark fork 14)."
+
+[[pick]]
+id = "paseo-sidebar-agent-filter"
+component = "paseo"
+repo = "frdminc/paseo"
+pr = 26
+expected_head = "ec03258c67d1d465ff8b4f80cce0e58783044abe"
+intent = "incremental sidebar filter for workspaces and agents"
+target = "desktop-build-14"
+status = "carried"
+upstream = "https://github.com/getpaseo/paseo/discussions/13359"
+trial_required = false
+order = 139
+notes = "2026-12-16 Fork 14 carried PR https://github.com/frdminc/paseo/pull/26 @ ec03258c67d1d465ff8b4f80cce0e58783044abe (adversary PASS, CI green, MERGEABLE; reported by Paseo lead fae60843; waiting on the operator to merge onto frdminc/paseo:main for djbclark fork 14). Upstream Phase 2 PR rewrite in progress."
+
+[[pick]]
+id = "paseo-mcp-serverid-closed-update"
+component = "paseo"
+repo = "frdminc/paseo"
+pr = 27
+expected_head = "a5f1737d150599a55d4aca7368e79d649e37036d"
+intent = "add serverId to archive_agent/update_agent and load closed sessions for settings updates"
+target = "desktop-build-14"
+status = "carried"
+upstream = "https://github.com/getpaseo/paseo/issues/13354"
+trial_required = false
+order = 140
+notes = "2026-12-16 Fork 14 carried PR https://github.com/frdminc/paseo/pull/27 @ a5f1737d150599a55d4aca7368e79d649e37036d (adversary PASS, CI green, MERGEABLE; reported by Paseo lead fae60843; waiting on the operator to merge onto frdminc/paseo:main for djbclark fork 14). Related upstream: getpaseo/paseo#12952 and #12960 (closed-session settings)."
+
+[[pick]]
+id = "paseo-routed-host-sync"
+component = "paseo"
+repo = "frdminc/paseo"
+pr = 28
+expected_head = "d2f9cac52cb8397308f91f853fb346426c773e2d"
+intent = "sync discovered routed host labels, removals and ephemeral metadata (upstream issue 8862)"
+target = "desktop-build-14"
+status = "carried"
+upstream = "https://github.com/getpaseo/paseo/pull/8863"
+trial_required = false
+order = 141
+notes = "2026-12-16 Fork 14 carried PR https://github.com/frdminc/paseo/pull/28 @ d2f9cac52cb8397308f91f853fb346426c773e2d (adversary PASS, CI green, MERGEABLE; reported by Paseo lead fae60843; waiting on the operator to merge onto frdminc/paseo:main for djbclark fork 14)."
+
+[[pick]]
+id = "paseo-fork-version-branding"
+component = "paseo"
+repo = "frdminc/paseo"
+pr = 29
+expected_head = "43bfb6f4332b4e7bd6160dd1f60c449428383c47"
+intent = "show the djbclark fork build string everywhere the version is displayed"
+target = "desktop-build-14"
+status = "carried"
+trial_required = false
+order = 142
+notes = "2026-12-16 Fork 14 carried PR https://github.com/frdminc/paseo/pull/29 @ 43bfb6f4332b4e7bd6160dd1f60c449428383c47 (adversary PASS, CI green, MERGEABLE; reported by Paseo lead fae60843; waiting on the operator to merge onto frdminc/paseo:main for djbclark fork 14). Fork-only; no upstream counterpart."

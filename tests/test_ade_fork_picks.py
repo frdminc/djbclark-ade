@@ -108,12 +108,24 @@ GOOD_SHA = "a" * 40
 def test_shipped_registry_is_valid():
     entries = fp.load_registry()
     by_id = {e["id"]: e for e in entries}
-    assert len(by_id) == 67
+    assert len(by_id) == 72
     hermes_timeout = by_id["paseo-hermes-acp-startup-timeout"]
-    assert hermes_timeout["pr"] == 10811
-    assert hermes_timeout["status"] == "queued"
-    assert hermes_timeout["targets"] == ["desktop-build-13"]
-    assert hermes_timeout["trial_required"] is True
+    assert hermes_timeout["repo"] == "frdminc/paseo"
+    assert hermes_timeout["pr"] == 30
+    assert hermes_timeout["status"] == "carried"
+    assert hermes_timeout["targets"] == ["desktop-build-14"]
+    assert hermes_timeout["trial_required"] is False
+    fork14 = {
+        "paseo-worktree-setup-callout-paseo-only": 25,
+        "paseo-sidebar-agent-filter": 26,
+        "paseo-mcp-serverid-closed-update": 27,
+        "paseo-routed-host-sync": 28,
+        "paseo-fork-version-branding": 29,
+    }
+    for pick_id, pr in fork14.items():
+        assert by_id[pick_id]["pr"] == pr
+        assert by_id[pick_id]["targets"] == ["desktop-build-14"]
+        assert by_id[pick_id]["status"] == "carried"
     messaging = by_id["paseo-agent-message-queue-defaults"]
     assert messaging["commit"] == "b26c8fc52c70bef5175a74c061a1cd1be5d6c897"
     assert messaging["status"] == "carried"
