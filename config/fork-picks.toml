@@ -932,10 +932,10 @@ expected_head = "ec03258c67d1d465ff8b4f80cce0e58783044abe"
 intent = "incremental sidebar filter for workspaces and agents"
 targets = ["desktop-build-14", "android-build-14"]
 status = "carried"
-upstream = "https://github.com/getpaseo/paseo/discussions/13359"
+upstream = "https://github.com/getpaseo/paseo/pull/13637"
 trial_required = false
 order = 139
-notes = "2026-12-16 Fork 14 carried PR https://github.com/frdminc/paseo/pull/26 @ ec03258c67d1d465ff8b4f80cce0e58783044abe (adversary PASS, CI green, MERGEABLE; reported by Paseo lead fae60843; waiting on the operator to merge onto frdminc/paseo:main for djbclark fork 14). Upstream Phase 2 PR rewrite in progress."
+notes = "2026-12-16 Fork 14 carried PR https://github.com/frdminc/paseo/pull/26 @ ec03258c67d1d465ff8b4f80cce0e58783044abe (adversary PASS, CI green, MERGEABLE; reported by Paseo lead fae60843; waiting on the operator to merge onto frdminc/paseo:main for djbclark fork 14). 2026-12-16: upstream Phase 2 PR getpaseo/paseo#13637 opened (from Discussion getpaseo/paseo#13359)."
 
 [[pick]]
 id = "paseo-mcp-serverid-closed-update"
