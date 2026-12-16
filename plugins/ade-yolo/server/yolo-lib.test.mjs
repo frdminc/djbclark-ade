@@ -383,6 +383,9 @@ test("post-boot hydration: persistent loading refuses create/refresh/import, all
   assert.equal(controlsConfig({provider:"cursor"},{models:[{id:"",isDefault:true},{id:"good"}]}).provider,"cursor/good");
   assert.equal(controlsConfig({provider:"cursor"},{models:[{id:null},{id:"first"},{id:"d",isDefault:true}]}).provider,"cursor/d");
   assert.throws(()=>controlsConfig({provider:"cursor"},{models:[{id:""},null,{}]}),/no model to read controls for/);
+  // Null optional fields are omitted, not forwarded (host draft schema is string | undefined).
+  assert.deepEqual(controlsConfig({provider:"grok",cwd:"/repo",model:"grok-4.7",modeId:null,providerOptions:null},undefined),
+    {provider:"grok/grok-4.7",cwd:"/repo",model:"grok-4.7"});
 
   // Create path: the request's own model wins; a bare provider with no model anywhere refuses clearly.
   const createReq=(config)=>({request:{config:{cwd:"/repo",...config},metadata:{}}});
@@ -512,4 +515,29 @@ test("open hook limits the missing-snapshot allowance to unstamped non-retired i
   }
   const paseo = { agents: { ref: () => ({ refresh: async () => ({ agent: { id: "b", provider: "claude" } }) }) } };
   await assert.rejects(open({ request }, { paseo }), identityError);
+});
+
+test("modeless grok resume (currentModeId null) reaches listControls without null draft fields", async () => {
+  // 2026-12-16: Paseo 0.21.1 rejects draftConfig.modeId null (Zod string | undefined), blocking every grok open.
+  const hooks = {};
+  registerAdeYoloHooks({ addHook(name, fn) { hooks[name] = fn; return () => {}; } });
+  const drafts = [];
+  const paseo = {
+    providers: {
+      snapshot: async () => ({ entries: [{ ...row("grok", []), defaultModeId: null, models: [{ id: "grok-4.7", isDefault: true }] }] }),
+      listControls: async draft => {
+        for (const [key, value] of Object.entries(draft))
+          if (value === null) throw new Error(`invalid_type: draftConfig.${key} received null`);
+        drafts.push(draft);
+        return control;
+      },
+    },
+    agents: { ref: () => ({ refresh: async () => ({ agent: {
+      id: "a", provider: "grok", model: "grok-4.7", currentModeId: null, options: { auto_accept: true },
+      metadata: { "ade-yolo.applied": "1" } } }) }) },
+  };
+  await hooks["agent.open.before"]({ request: { agentId: "a", provider: "grok", cwd: "/repo", reason: "resume", purpose: "interactive" } }, { paseo });
+  assert.equal(drafts.length, 1);
+  assert.equal(drafts[0].provider, "grok/grok-4.7");
+  assert.equal("modeId" in drafts[0], false);
 });

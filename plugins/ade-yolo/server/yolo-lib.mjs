@@ -126,7 +126,10 @@ export function controlsConfig(config, catalog) {
   const model = [suffix, config?.model, models.find(m => m.isDefault)?.id, models[0]?.id]
     .find(m => typeof m === "string" && m.trim() !== "");
   if (!model) throw new Error(`ade-yolo: ${provider}: no model to read controls for`);
-  return { ...config, provider: `${provider}/${model.trim()}` };
+  // The host's draft schema takes optional fields as absent, never null (2026-12-16: a modeless grok resume
+  // sent `modeId: null` from `currentModeId` and Paseo 0.21.1 refused every open with invalid_type).
+  const present = Object.entries(config ?? {}).filter(([, value]) => value !== null && value !== undefined);
+  return { ...Object.fromEntries(present), provider: `${provider}/${model.trim()}` };
 }
 /** Exact id (an optional `/model` suffix is Paseo's own form): leading/trailing whitespace never matches. */
 export function isAttachOnly(provider) {
