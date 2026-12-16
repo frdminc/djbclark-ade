@@ -122,9 +122,11 @@ def test_shipped_registry_is_valid():
         "paseo-routed-host-sync": 28,
         "paseo-fork-version-branding": 29,
     }
+    shared_app = {25, 26, 28, 29}
     for pick_id, pr in fork14.items():
         assert by_id[pick_id]["pr"] == pr
-        assert by_id[pick_id]["targets"] == ["desktop-build-14"]
+        expected = ["desktop-build-14", "android-build-14"] if pr in shared_app else ["desktop-build-14"]
+        assert by_id[pick_id]["targets"] == expected
         assert by_id[pick_id]["status"] == "carried"
     messaging = by_id["paseo-agent-message-queue-defaults"]
     assert messaging["commit"] == "b26c8fc52c70bef5175a74c061a1cd1be5d6c897"
