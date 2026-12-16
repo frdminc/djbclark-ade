@@ -416,14 +416,14 @@ class _GitUnavailable(Exception):
         self.reason = reason
 
 
-def _validate_git_config(raw: bytes) -> str:
+def _validate_git_config(raw: bytes, inert_dir: Path) -> str:
     """Validate bounded fd-read .git/config bytes via isolated `git config --no-includes --file - --null --list`."""
     if b"\x00" in raw or b"\r" in raw.replace(b"\r\n", b"\n"):
         raise _GitUnavailable("anchor_unavailable")
-    res = _run_git(None, "config", "--no-includes", "--file", "-", "--null", "--list", input_text=raw.decode("utf-8"))
+    res = _run_git(None, "config", "--no-includes", "--file", "-", "--null", "--list", inert_git_dir=inert_dir, input_text=raw.decode("utf-8"))
     if res is None:
         raise _GitUnavailable("git_discovery_failed")
-    if res.returncode != 0:
+    if res.returncode != 0 or res.stderr:
         raise _GitUnavailable("anchor_unavailable")
     repo_fmt, obj_fmt, partial = 0, "sha1", False
     for rec in res.stdout.split("\0"):
@@ -559,9 +559,8 @@ def _snapshot_anchored_git(anchor: Path, anchor_prefix: Path, outer_stack: conte
                 _must_not_exist(refs_fd, "replace")
 
             cfg_raw, _ = _read_fd_bounded(git_fd, "config", MAX_CONFIG_BYTES)
-            obj_fmt = _validate_git_config(cfg_raw)
-
             snap = Path(os.path.realpath(outer_stack.enter_context(tempfile.TemporaryDirectory(prefix="ade-mem-git-"))))
+            obj_fmt = _validate_git_config(cfg_raw, snap)
             (snap / "objects").mkdir()
             (snap / "refs").mkdir()
 
@@ -650,7 +649,7 @@ def _snapshot_anchored_git(anchor: Path, anchor_prefix: Path, outer_stack: conte
         raise _GitUnavailable("anchor_unavailable") from exc
 
 
-def _run_git(cwd: Path | None, subcmd: str, *args: str, git_dir: Path | None = None, input_text: str | None = None) -> subprocess.CompletedProcess[str] | None:
+def _run_git(cwd: Path | None, subcmd: str, *args: str, git_dir: Path | None = None, inert_git_dir: Path | None = None, input_text: str | None = None) -> subprocess.CompletedProcess[str] | None:
     if subcmd not in _ALLOWED_GIT_CMDS:
         raise ValueError(f"disallowed git command: {subcmd}")
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
@@ -658,10 +657,12 @@ def _run_git(cwd: Path | None, subcmd: str, *args: str, git_dir: Path | None = N
     if git_dir is not None:
         env.update(GIT_DIR=str(git_dir), GIT_COMMON_DIR=str(git_dir), GIT_OBJECT_DIRECTORY=str(git_dir / "objects"))
         cmd, run_cwd = ["git", *_GIT_SAFE_FLAGS, "--bare", subcmd, *args], str(git_dir)
-    elif cwd is not None:
-        cmd, run_cwd = ["git", *_GIT_SAFE_FLAGS, "-C", str(cwd), subcmd, *args], None
+    elif inert_git_dir is not None:
+        env["GIT_DIR"] = str(inert_git_dir)
+        cmd, run_cwd = ["git", *_GIT_SAFE_FLAGS, subcmd, *args], str(inert_git_dir)
     else:
-        cmd, run_cwd = ["git", *_GIT_SAFE_FLAGS, subcmd, *args], "/"
+        assert cwd is not None
+        cmd, run_cwd = ["git", *_GIT_SAFE_FLAGS, "-C", str(cwd), subcmd, *args], None
     try:
         return subprocess.run(cmd, cwd=run_cwd, input=input_text, capture_output=True, text=True, encoding="utf-8", errors="surrogateescape", timeout=GIT_TIMEOUT_S, check=False, env=env)
     except (OSError, subprocess.SubprocessError):

@@ -642,7 +642,7 @@ def test_default_store_stays_anchored_no_absolute_reopen_or_swap_escape(tmp_path
             assert env["GIT_OBJECT_DIRECTORY"] == os.path.join(call["cwd"], "objects")
         else:
             assert "config" in call["argv"] and "--file" in call["argv"] and "-" in call["argv"] and "--no-includes" in call["argv"]
-            assert call["cwd"] == "/" and env["GIT_DIR"] is None
+            assert env["GIT_DIR"] and env["GIT_DIR"] == call["cwd"] and call["cwd"] != "/" and home_real not in env["GIT_DIR"]
 
     # Part B: swapping `.claude` to an external symlink after discovery must fail closed on evaluate_store.
     outside = tmp_path / "outside"
@@ -801,7 +801,7 @@ def test_round6_commondir_gitfile_alternates_include_replace_and_extensions_reje
         orig_run = subprocess.run
 
         def _spy_run(cmd, *args, **kwargs):
-            called.append((list(cmd), kwargs.get("cwd")))
+            called.append((list(cmd), kwargs.get("cwd"), (kwargs.get("env") or {}).get("GIT_DIR")))
             return orig_run(cmd, *args, **kwargs)
 
         me.subprocess.run = _spy_run
@@ -818,9 +818,9 @@ def test_round6_commondir_gitfile_alternates_include_replace_and_extensions_reje
             assert called == [], f"{case}: git should not have been invoked: {called}"
         else:
             assert len(called) == 1, f"{case}: expected only stdin config parse, got {called}"
-            cmd, cwd = called[0]
-            assert cwd == "/" and "config" in cmd and "--no-includes" in cmd and "--file" in cmd and "-" in cmd
-            assert os.path.realpath(home) not in " ".join(cmd)
+            cmd, cwd, gd = called[0]
+            assert gd and cwd == gd and cwd != "/" and "config" in cmd and "--no-includes" in cmd and "--file" in cmd and "-" in cmd
+            assert os.path.realpath(home) not in " ".join(cmd) and os.path.realpath(home) not in gd
 
     # 1. Structural pre-launch rejections (ZERO Git commands launched).
     _check_rejected("commondir", lambda m: (m / ".git" / "commondir").write_text(str(outside / ".git") + "\n"))
@@ -1205,3 +1205,53 @@ def test_round7_limits_count_empty_ref_dirs_and_skipped_entries(tmp_path: Path, 
     f2 = json.loads(out2)["stores"][0]["forgetting"]
     assert f2["method"] == "unavailable" and f2["reason"] == "git_snapshot_limit"
     assert list(td.iterdir()) == []
+
+
+def test_round8_stdin_config_disables_ambient_repo_discovery_and_rejects_stderr(tmp_path: Path, monkeypatch):
+    # Synthetic repo at startup cwd whose unsupported repositoryformatversion triggers a Git warning if discovery runs.
+    bad_startup = tmp_path / "bad-startup"
+    (bad_startup / ".git" / "objects").mkdir(parents=True)
+    (bad_startup / ".git" / "refs").mkdir(parents=True)
+    (bad_startup / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+    (bad_startup / ".git" / "config").write_text("[core]\n\trepositoryformatversion = 99\n")
+
+    # Sanity check: without GIT_DIR, Git warns about bad_startup's repo format even with --file - --no-includes.
+    probe_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    probe_env.update(me._GIT_BASE_ENV)
+    probe = subprocess.run(
+        ["git", *me._GIT_SAFE_FLAGS, "config", "--no-includes", "--file", "-", "--null", "--list"],
+        cwd=str(bad_startup), input="[core]\n\trepositoryformatversion = 0\n", capture_output=True, text=True, env=probe_env, check=False,
+    )
+    assert probe.returncode == 0 and "99" in probe.stderr
+
+    # 1. With ade_memory_eval's explicit inert GIT_DIR, even forcing startup cwd=bad_startup produces zero warning and succeeds.
+    home, _ = _make_anchored_claude_repo(tmp_path / "anchored")
+    orig_run = subprocess.run
+    seen_cfg: list[tuple[str | None, str]] = []
+
+    def _force_bad_cwd(cmd, *args, **kwargs):
+        if isinstance(cmd, (list, tuple)) and "config" in cmd and "--file" in cmd:
+            kwargs = dict(kwargs, cwd=str(bad_startup))
+            res = orig_run(cmd, *args, **kwargs)
+            seen_cfg.append(((kwargs.get("env") or {}).get("GIT_DIR"), res.stderr))
+            return res
+        return orig_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(me.subprocess, "run", _force_bad_cwd)
+    rc, out, err = _run_cli(["--home", str(home), "--json"])
+    assert err == "" and rc == me.EXIT_OK
+    assert len(seen_cfg) == 1 and seen_cfg[0][0] and seen_cfg[0][1] == ""
+    forg = json.loads(out)["stores"][0]["forgetting"]
+    assert forg["method"] == "git" and forg["commits"] == 2
+    monkeypatch.undo()
+
+    # 2. Any stderr warning from the stdin config call must fail closed to unavailable (anchor_unavailable).
+    orig_run_git = me._run_git
+    monkeypatch.setattr(
+        me, "_run_git",
+        lambda cwd, subcmd, *a, **kw: subprocess.CompletedProcess(["git", subcmd], 0, stdout="core.bare\nfalse\0", stderr="warning: ambient\n") if subcmd == "config" else orig_run_git(cwd, subcmd, *a, **kw),
+    )
+    rc_w, out_w, err_w = _run_cli(["--home", str(home), "--json"])
+    assert err_w == "" and rc_w == me.EXIT_OK
+    fw = json.loads(out_w)["stores"][0]["forgetting"]
+    assert fw["method"] == "unavailable" and fw["reason"] == "anchor_unavailable"
