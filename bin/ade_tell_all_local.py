@@ -10,6 +10,7 @@ import argparse
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+import ctypes
 from dataclasses import dataclass
 import json
 import math
@@ -17,6 +18,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -377,14 +379,92 @@ def process_table(*, strict=False):
                     break
                 if not arg.startswith("-"):
                     break
+        if _is_hermes_gateway(executable, parent, fields[3]):
+            executable = "hermes-gateway"
         processes[pid] = Process(pid, parent, clean(executable, 80))
     return processes
+
+
+def _is_hermes_gateway(executable, parent, args_text):
+    """True for the PID-1 `hermes gateway` background service, not interactive Hermes TUIs."""
+    if executable != "hermes" or parent != 1:
+        return False
+    tokens = args_text.split()[:6]
+    for idx, tok in enumerate(tokens):
+        if Path(tok).name == "hermes":
+            return idx + 1 < len(tokens) and tokens[idx + 1] == "gateway"
+    return False
+
+
+def _parse_kern_procargs2_agent_id(raw):
+    # KERN_PROCARGS2 layout: int32 argc, exec_path\0, alignment \0s,
+    # argc NUL-terminated argv strings, then NUL-terminated envp strings.
+    # Retain only the validated PASEO_AGENT_ID; never return or log raw env.
+    if not isinstance(raw, (bytes, bytearray)) or len(raw) < 4:
+        return ""
+    (argc,) = struct.unpack_from("=i", raw, 0)
+    if argc < 0 or argc > 100_000:
+        return ""
+    pos = raw.find(b"\x00", 4)
+    if pos == -1:
+        return ""
+    size = len(raw)
+    while pos < size and raw[pos] == 0:
+        pos += 1
+    for _ in range(argc):
+        end = raw.find(b"\x00", pos)
+        if end == -1:
+            return ""
+        pos = end + 1
+    while pos < size and raw[pos] == 0:
+        pos += 1
+    for entry in raw[pos:].split(b"\x00"):
+        if not entry:
+            break
+        if entry.startswith(b"PASEO_AGENT_ID="):
+            return agent_id(entry.split(b"=", 1)[1].decode("utf-8", "replace"))
+    return ""
+
+
+def macos_process_agent_id(pid):
+    # macOS `ps eww -o command=` can omit the environment for some processes;
+    # fall back to KERN_PROCARGS2 envp, keeping only the validated agent ID.
+    if sys.platform != "darwin":
+        return ""
+    try:
+        pid_int = int(pid)
+        if pid_int <= 0:
+            return ""
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.sysctl.argtypes = [
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.c_uint,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_size_t),
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+        ]
+        libc.sysctl.restype = ctypes.c_int
+        mib = (ctypes.c_int * 3)(1, 49, pid_int)  # CTL_KERN, KERN_PROCARGS2
+        size = ctypes.c_size_t(0)
+        if libc.sysctl(mib, 3, None, ctypes.byref(size), None, 0) != 0:
+            return ""
+        if not 0 < size.value <= 1_000_000:
+            return ""
+        buf = ctypes.create_string_buffer(size.value)
+        if libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) != 0:
+            return ""
+        return _parse_kern_procargs2_agent_id(buf.raw[:size.value])
+    except (OSError, ValueError, TypeError, OverflowError):
+        return ""
 
 
 def process_agent(pid):
     # ps environment output can contain credentials. Retain only the validated agent ID.
     match = PROCESS_AGENT.search(ps_rows("eww", "-p", str(pid), "-o", "command="))
-    return agent_id(match[1]) if match else ""
+    if match:
+        return agent_id(match[1])
+    return agent_id(macos_process_agent_id(pid))
 
 
 def process_cwds(pids):

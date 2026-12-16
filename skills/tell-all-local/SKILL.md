@@ -67,7 +67,10 @@ completion. The three scheduled reports at +3m, +6m, and +9m use zero LLM tokens
 for monitoring. Leave the polling to the process and act on its exit. It checks
 for idle and clear permissions before a send. An accepted queue receipt stays
 pending until the peer acknowledges it in its own timeline. Local TUI
-processes outside the Paseo identity mapping appear by process ID.
+processes outside the Paseo identity mapping appear by process ID; on macOS,
+environment lookup falls back to `KERN_PROCARGS2` when `ps eww` omits
+`PASEO_AGENT_ID`, and the PID-1 `hermes gateway` background service daemon is
+excluded from standalone TUI blocking.
 Run from a local Paseo agent when the installed host or CLI requires a sender
 for queue delivery. A standalone shell can use queue delivery on versions
 that support [messages without an agent sender](https://github.com/getpaseo/paseo/pull/11169).

@@ -355,6 +355,94 @@ def test_ps_visibility_does_not_report_paseo_tagged_or_nested_providers(monkeypa
     ) == [{"pid": 11, "provider": "codex"}]
 
 
+def test_process_table_excludes_pid1_hermes_gateway_service_only(monkeypatch):
+    monkeypatch.undo()
+    rows = (
+        " 907 1 hermes /nix/store/abc-hermes-env/bin/python3.14 /nix/store/abc-hermes-env/bin/hermes gateway\n"
+        " 908 1 /opt/bin/hermes /opt/bin/hermes gateway run\n"
+        " 909 1 /opt/bin/hermes /opt/bin/hermes -p explain hermes gateway\n"
+        " 910 42 /opt/bin/hermes /opt/bin/hermes gateway\n"
+        " 911 1 /opt/bin/hermes /opt/bin/hermes\n"
+    )
+    monkeypatch.setattr(tell, "ps_rows", lambda *args: rows)
+    procs = tell.process_table()
+    assert procs[907].name == "hermes-gateway"
+    assert procs[908].name == "hermes-gateway"
+    assert procs[909].name == "hermes"
+    assert procs[910].name == "hermes"
+    assert procs[911].name == "hermes"
+    assert tell.standalone_tuis(procs, lambda pid: "") == [
+        {"pid": 909, "provider": "hermes"},
+        {"pid": 910, "provider": "hermes"},
+        {"pid": 911, "provider": "hermes"},
+    ]
+
+
+def test_parse_kern_procargs2_agent_id_reads_envp_not_argv_or_apple():
+    import struct
+
+    def make_procargs2(exec_path, argv, envp, apple=()):
+        parts = [struct.pack("=i", len(argv)), exec_path.encode(), b"\x00\x00\x00"]
+        for arg in argv:
+            parts.extend([arg.encode(), b"\x00"])
+        for env in envp:
+            parts.extend([env.encode(), b"\x00"])
+        parts.append(b"\x00")
+        for item in apple:
+            parts.extend([item.encode(), b"\x00"])
+        return b"".join(parts)
+
+    env_buf = make_procargs2(
+        "/opt/bin/pi",
+        ["pi", "--model", "foo"],
+        ["SECRET=do-not-leak", f"PASEO_AGENT_ID={WORKER}", "HOME=/tmp"],
+    )
+    assert tell._parse_kern_procargs2_agent_id(env_buf) == WORKER
+
+    argv_only = make_procargs2(
+        "/opt/bin/claude",
+        ["claude", "-p", f"PASEO_AGENT_ID={WORKER}"],
+        ["HOME=/tmp"],
+    )
+    assert tell._parse_kern_procargs2_agent_id(argv_only) == ""
+
+    apple_only = make_procargs2(
+        "/opt/bin/pi",
+        ["pi"],
+        ["HOME=/tmp"],
+        apple=[f"PASEO_AGENT_ID={WORKER}"],
+    )
+    assert tell._parse_kern_procargs2_agent_id(apple_only) == ""
+
+    bad_uuid = make_procargs2("/opt/bin/pi", ["pi"], ["PASEO_AGENT_ID=not-a-uuid"])
+    assert tell._parse_kern_procargs2_agent_id(bad_uuid) == ""
+    assert tell._parse_kern_procargs2_agent_id(b"") == ""
+    assert tell._parse_kern_procargs2_agent_id(struct.pack("=i", -1) + b"/bin/pi\x00") == ""
+
+
+def test_process_agent_uses_ps_then_macos_fallback(monkeypatch):
+    monkeypatch.undo()
+    monkeypatch.setattr(tell, "ps_rows", lambda *args: f"/opt/bin/pi PASEO_AGENT_ID={LEAD}")
+    monkeypatch.setattr(tell, "macos_process_agent_id", lambda pid: pytest.fail("fallback not needed"))
+    assert tell.process_agent(123) == LEAD
+
+    monkeypatch.setattr(tell, "ps_rows", lambda *args: "/opt/bin/pi --headless")
+    monkeypatch.setattr(tell, "macos_process_agent_id", lambda pid: WORKER if pid == 123 else "")
+    assert tell.process_agent(123) == WORKER
+    assert tell.process_agent(456) == ""
+
+
+def test_macos_process_agent_id_skips_non_darwin_and_invalid_pids(monkeypatch):
+    monkeypatch.undo()
+    monkeypatch.setattr(tell.sys, "platform", "linux")
+    assert tell.macos_process_agent_id(os.getpid()) == ""
+
+    monkeypatch.setattr(tell.sys, "platform", "darwin")
+    assert tell.macos_process_agent_id(0) == ""
+    assert tell.macos_process_agent_id(-5) == ""
+    assert tell.macos_process_agent_id("not-a-pid") == ""
+
+
 def test_empty_early_exit_and_state_mode_and_status(monkeypatch, tmp_path, capsys):
     assert perform(monitor(Daemon(row(CALLER))), tmp_path) == 0
     report = json.loads(capsys.readouterr().out)
