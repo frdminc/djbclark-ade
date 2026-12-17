@@ -431,8 +431,30 @@ def hermes_line(new: list[Finding]) -> str:
     return f"djbclark-ade: queue-age {len(new)} new queued-message finding(s) ({', '.join(kinds)}); run bin/ade-queue-age"
 
 
-def watcher_target(run: Runner, load_watch: str, timeout: float) -> Optional[str]:
-    """The standing watcher's full agent UUID from `load-watch watcher show --json`, or None (anything else is refused)."""
+def resolve_server_host(run: Runner, paseo: str, server_id: str, timeout: float) -> Optional[list[str]]:
+    """`--host` args that reach the daemon whose serverId is `server_id`: [] for the local daemon, ["--host", URL] for a
+    paired host (`paseo host ls --json` targetDescription), None when it cannot be resolved (same probes as
+    bin/load-watch _resolve_paseo_host_for_server_id; any doubt is None, never a guess)."""
+    rc, out, _ = run([paseo, "status", "--json"], timeout)
+    st = _load_json(out) if rc == 0 else None
+    if isinstance(st, dict) and st.get("serverId") == server_id:
+        return []
+    rc, out, _ = run([paseo, "host", "ls", "--json"], timeout)
+    rows = _load_json(out) if rc == 0 else None
+    if isinstance(rows, list):
+        for row in rows:
+            if isinstance(row, dict) and row.get("serverId") == server_id:
+                td = row.get("targetDescription")
+                if isinstance(td, str) and td.strip() and not td.strip().startswith("-"):
+                    return ["--host", td.strip()]
+    return None
+
+
+def watcher_target(run: Runner, load_watch: str, timeout: float, paseo: str = "paseo"
+                   ) -> Optional[tuple[str, list[str]]]:
+    """(full agent UUID, `--host` args) of the standing watcher from `load-watch watcher show --json`, or None (anything
+    else is refused). A watcher record with a `server_id` lives on that daemon: its host is resolved, and an unresolvable
+    one is None (hermes fallback), never a send to the local daemon."""
     rc, out, _ = run([load_watch, "watcher", "show", "--json"], timeout)
     data = _load_json(out) if rc == 0 else None
     if not isinstance(data, dict) or data.get("channel") != "paseo":
@@ -441,22 +463,31 @@ def watcher_target(run: Runner, load_watch: str, timeout: float) -> Optional[str
     if not isinstance(target, str):
         return None
     target = target.strip()
-    return target if UUID_RE.fullmatch(target) else None
+    if not UUID_RE.fullmatch(target):
+        return None
+    sid = data.get("server_id")
+    if sid in (None, ""):
+        return target, []
+    if not isinstance(sid, str):
+        return None
+    ha = resolve_server_host(run, paseo, sid.strip(), timeout)
+    return None if ha is None else (target, ha)
 
 
-def watcher_live(run: Runner, paseo: str, target: str, timeout: float) -> bool:
+def watcher_live(run: Runner, paseo: str, target: str, timeout: float, hargs: Optional[list[str]] = None) -> bool:
     """True only when `paseo agent inspect` reads `Archived: false`: a message to an archived agent would un-archive it
     (AGENTS.md order 10, docs/archived-send-guard.md). Any doubt (error, bad JSON, key missing) reads as not live."""
-    rc, out, _ = run([paseo, "agent", "inspect", "--json", "--", target], timeout)
+    rc, out, _ = run([paseo, "agent", "inspect", "--json", *(hargs or []), "--", target], timeout)
     info = _load_json(out) if rc == 0 else None
     return isinstance(info, dict) and info.get("Archived") is False
 
 
-def send_argv_env(paseo: str, guard: Optional[str], target: str, text: str) -> tuple[list[str], Optional[dict]]:
+def send_argv_env(paseo: str, guard: Optional[str], target: str, text: str, hargs: Optional[list[str]] = None
+                  ) -> tuple[list[str], Optional[dict]]:
     """Through the ADE send guard shim when there is one (it redirects a handed-off agent to its successor and refuses an
     archived one), with an environment that carries neither a sender identity nor an operator override; the shim finds the
     real paseo through ADE_REAL_PASEO, never through PATH."""
-    tail = ["send", "--json", "--no-wait", "--behavior", "queue", "--", target, text]
+    tail = ["send", "--json", "--no-wait", "--behavior", "queue", *(hargs or []), "--", target, text]
     if not guard:
         return [paseo, *tail], None
     env = {k: v for k, v in os.environ.items() if k not in SENDER_OVERRIDE_ENV}
@@ -472,12 +503,13 @@ def send_notice(new: list[Finding], run: Runner, paseo: str, load_watch: str, he
     """Send one batched notice. Returns (ok, route). Tries the standing watcher first (a validated, live, unarchived agent
     only, never un-archiving one), then hermes-ping."""
     err = err or sys.stderr
-    target = watcher_target(run, load_watch, timeout)
-    if target and not watcher_live(run, paseo, target, timeout):
+    wt = watcher_target(run, load_watch, timeout, paseo)
+    target, hargs = wt if wt else (None, [])
+    if target and not watcher_live(run, paseo, target, timeout, hargs):
         print("ade-queue-age: standing watcher is not a live, unarchived agent; falling back to hermes-ping", file=err)
         target = None
     if target:
-        argv, env = send_argv_env(paseo, guard, target, notice_text(new))
+        argv, env = send_argv_env(paseo, guard, target, notice_text(new), hargs)
         rc, _, msg = run(argv, timeout) if env is None else run(argv, timeout, env=env)
         if rc == 0:
             return True, f"paseo:{target}"

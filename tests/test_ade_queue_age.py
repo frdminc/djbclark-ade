@@ -45,7 +45,10 @@ def agent(aid="a1", name="worker", status="idle", archived=None):
 class Fake:
     """Records every argv; answers by command shape."""
 
-    def __init__(self, hosts=None, load_watch=None, send_rc=0, hermes_rc=0, inspect=None):
+    def __init__(self, hosts=None, load_watch=None, send_rc=0, hermes_rc=0, inspect=None, local_sid="srv_local",
+                 paired=None):
+        self.local_sid = local_sid  # `paseo status --json` serverId; None = the probe fails
+        self.paired = [] if paired is None else paired  # `paseo host ls --json` rows; "fail" = the probe fails
         self.calls: list[list[str]] = []
         self.envs: list = []
         self.inspect = {"Archived": False, "Status": "idle"} if inspect is None else inspect
@@ -65,6 +68,10 @@ class Fake:
             return (0, json.dumps(self.load_watch), "") if self.load_watch is not None else (1, "", "no watcher")
         if argv[1:3] == ["agent", "inspect"]:
             return (0, json.dumps(self.inspect), "") if self.inspect != "fail" else (1, "", "not found")
+        if argv[1:] == ["status", "--json"]:
+            return (0, json.dumps({"serverId": self.local_sid}), "") if self.local_sid else (1, "", "down")
+        if argv[1:] == ["host", "ls", "--json"]:
+            return (0, json.dumps(self.paired), "") if self.paired != "fail" else (1, "", "down")
         host = argv[argv.index("--host") + 1] if "--host" in argv else "local"
         h = self.hosts.get(host)
         if h is None:
@@ -687,3 +694,32 @@ def test_leading_blanks_cannot_push_a_secret_past_the_cut(pad):
 def test_url_userinfo_after_underscore_or_digit_is_scrubbed():
     for text in ("see_https://bob:hunter2pw@h", "9https://bob:hunter2pw@h"):
         assert "hunter2pw" not in qa.preview(text)
+
+
+REMOTE = "wss://mac.example.ts.net:7263"
+
+
+def test_remote_watcher_send_and_inspect_carry_its_host(tmp_path):
+    w = dict(WATCHER, server_id="srv_mac")
+    f = Fake({"local": stuck_world("i1")}, load_watch=w, paired=[{"serverId": "srv_mac", "targetDescription": REMOTE}])
+    run_main(f, "--notify", state=tmp_path / "s.json")
+    ins, sends = f.inspects(), f.sends()
+    assert len(ins) == 1 and ins[0][ins[0].index("--host") + 1] == REMOTE
+    assert len(sends) == 1 and sends[0][sends[0].index("--host") + 1] == REMOTE
+    assert sends[0].index("--host") < sends[0].index("--") and not f.pings()
+
+
+def test_watcher_on_the_local_daemon_by_server_id_gets_no_host(tmp_path):
+    w = dict(WATCHER, server_id="srv_local")
+    f = Fake({"local": stuck_world("i1")}, load_watch=w)
+    run_main(f, "--notify", state=tmp_path / "s.json")
+    assert len(f.sends()) == 1 and "--host" not in f.sends()[0]
+
+
+@pytest.mark.parametrize("paired", [[], "fail", [{"serverId": "srv_mac", "targetDescription": "--evil"}],
+                                    [{"serverId": "srv_mac"}]])
+def test_unresolvable_remote_watcher_falls_back_to_hermes_never_local(tmp_path, paired):
+    w = dict(WATCHER, server_id="srv_mac")
+    f = Fake({"local": stuck_world("i1")}, load_watch=w, paired=paired)
+    run_main(f, "--notify", "--hermes-ping", "hermes-ping", state=tmp_path / "s.json")
+    assert not f.sends() and not f.inspects() and len(f.pings()) == 1
