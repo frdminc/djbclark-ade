@@ -7,7 +7,7 @@ detector half of the 2026-12-08 stall class; the daemon fixes (passive idle drai
 
 ```
 ade-queue-age [--json] [--host H ...] [--no-local] [--notify [--dry-run]] [--grace 60] [--stuck-after 120]
-              [--budget-class0 30] [--budget-class1 120] [--budget-class2 300] [--budget-other 1800]
+              [--budget-class0 30] [--budget-class1 120] [--budget-class2 300] [--budget-other 1800] [--renotify-after 3600]
               [--timeout 20] [--workers 4] [--state-file F] [--paseo BIN] [--paseo-guard BIN] [--load-watch BIN] [--hermes-ping BIN]
 ```
 
@@ -69,10 +69,18 @@ Human table by default (per-host line, then one row per finding, then the steer 
 
 Sends each **new** finding once. State: `~/.local/state/djbclark-ade/queue-age/seen.json` (mode 0600, directory 0700, temp file beside then
 `os.replace`, `flock` on `seen.json.lock` so two runs do not double-send). The dedup key is the finding key plus its kind, so an item that
-changes from `aged-running` to `held-idle` is a new finding, and an item whose agent keeps starting and stopping notifies again at each kind
-flip (intended). Keys that are no longer present are pruned, except keys of a host that was unavailable or not passed in this run and keys of an
-agent whose queue read failed in this run (so a recovery does not re-notify); those survive for 30 days after first being seen, then expire, so
-a host that is never passed again cannot grow the file. A corrupt state file warns and reads as empty.
+changes from `aged-running` to `held-idle` is a new finding. Keys that are no longer present are pruned, except keys of a host that was
+unavailable or not passed in this run and keys of an agent whose queue read failed in this run (so a recovery does not re-notify); those
+survive for 30 days after first being seen, then expire, so a host that is never passed again cannot grow the file. A corrupt state file
+warns and reads as empty.
+
+**Per-item cooldown (`--renotify-after S`, default 3600, 0 = off).** An item that keeps changing kind (its agent keeps starting and stopping
+while the message stays queued) would be a new finding at every flip, up to one notice per run. So the same item, `host|agentId|itemId`
+whatever its kind, is notified at most once per cooldown. The time of each notice is kept in a `notified` map in the same `seen.json`
+(a file written before the cooldown existed has none and reads as empty). A flip inside the cooldown is **deferred, not dropped**: it is not
+marked seen, so when the cooldown ends it is a new finding again and is notified if it still exists; a flip that persists is reported late
+(at most one cooldown late), never lost. A failed send does not start the cooldown. Entries of `notified` expire after the same 30 days as
+stale keys. `--json` shows `notify.heldBack` (findings held by the cooldown this run) and `notify.new` counts only the findings not held back.
 
 One batched message per run (at most 20 lines, then "and N more"). The watcher is the one named by `bin/load-watch watcher show --json`
 (`channel` `paseo`, id in `target`), and it is used only when `target` is a full agent UUID **and** `paseo agent inspect --json -- <target>` reads
@@ -97,7 +105,17 @@ A notice sent from a script without `PASEO_AGENT_ID` is itself a `sender.kind=us
 its own notices (text starting `ade-queue-age:`) in the table and JSON, marked `self_notice`, but never notifies about them, so it cannot
 chain notices.
 
-## VI. Not done here
+## VI. Scheduling, and not done here
 
-No scheduler (use `bin/ade-sched`, [scheduling.md](scheduling.md), and `--notify`), no config file, no per-item `maxQueueWaitMs` use, no
+Scheduled (2026-12-17, operator `/steps`) by the job `com.djbclark.ade-queue-age` (`config/ade.toml [install.jobs]` `ade-queue-age`,
+`config/launchd/com.djbclark.ade-queue-age.plist`, [scheduling.md](scheduling.md)): `bin/ade-queue-age --notify` every 300 s through
+`ade-job-run`. The job has no host filter: `ade-sched reconcile --yes` installs it on **every Mac and Linux host that runs reconcile from this
+repo** (a launchd agent on a Mac, a systemd user timer on Linux, NixOS included), and each host watches only its own local daemon. A host with
+no registered watcher falls back to `hermes-ping` for every new batch. The job log (`run.log`) is in `~/.local/state/djbclark-ade/queue-age-job/`,
+apart from the tool's own 0700 state directory `queue-age/`. Exit 1 (findings) is normal: a systemd unit reads `failed` after such a run (see
+scheduling.md). The send guard shim needs python3: the job hands it this interpreter's directory, `/run/current-system/sw/bin` and an absolute
+`ADE_PYTHON`, and if the guard still cannot run (no python3, or no `bin/ade-paseo-guard`) the notice goes to `hermes-ping`, never through an
+unguarded `paseo send`.
+
+Not done: no config file, no per-item `maxQueueWaitMs` use, no
 action of any kind on a finding. Tests: `tests/test_ade_queue_age.py` (fake runner, fixed clock, no real paseo).

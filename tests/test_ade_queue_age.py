@@ -8,6 +8,7 @@ import io
 import json
 import os
 import stat
+import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -103,12 +104,12 @@ def world(items, ready=None, status="idle", aid="a1", held=False):
             "queues": {aid: {"agentId": aid, "held": held, "readiness": ready, "items": items}}}
 
 
-def run_main(fake, *argv, state=None):
+def run_main(fake, *argv, state=None, now=NOW):
     out, err = io.StringIO(), io.StringIO()
     args = list(argv)
     if state is not None:
         args += ["--state-file", str(state)]
-    code = qa.main(args, run=fake, now=NOW, stdout=out, stderr=err)
+    code = qa.main(args, run=fake, now=now, stdout=out, stderr=err)
     return code, out.getvalue(), err.getvalue()
 
 
@@ -394,13 +395,124 @@ def test_unavailable_host_keys_survive_pruning(tmp_path):
     assert len(f.sends()) == 1
 
 
-def test_kind_change_notifies_again(tmp_path):
-    f = Fake({"local": world([item(iid="i1", age=500, held=True)], readiness())}, load_watch=WATCHER)
+def held_world():
+    return world([item(iid="i1", age=500, held=True)], readiness())
+
+
+def unheld_world():
+    return world([item(iid="i1", age=500, held=False)], readiness())
+
+
+def test_kind_change_notifies_again_when_the_cooldown_is_off(tmp_path):
+    f = Fake({"local": held_world()}, load_watch=WATCHER)
+    st = tmp_path / "seen.json"
+    run_main(f, "--notify", "--renotify-after", "0", state=st)
+    f.hosts["local"] = unheld_world()
+    run_main(f, "--notify", "--renotify-after", "0", state=st)
+    assert len(f.sends()) == 2
+
+
+def test_kind_change_within_the_cooldown_is_held_back(tmp_path):
+    f = Fake({"local": held_world()}, load_watch=WATCHER)
     st = tmp_path / "seen.json"
     run_main(f, "--notify", state=st)
-    f.hosts["local"] = world([item(iid="i1", age=500, held=False)], readiness())
+    f.hosts["local"] = unheld_world()
+    code, out, _ = run_main(f, "--notify", state=st, now=NOW + 300)
+    assert code == 1 and len(f.sends()) == 1 and "notified" not in out
+    saved = json.loads(st.read_text())
+    assert set(saved["notified"]) == {"local|a1|i1"} and saved["notified"]["local|a1|i1"] == "2026-12-17T16:00:00Z"
+    assert saved["seen"] == {}  # the flip is deferred, not marked seen: it is reported when the cooldown ends
+
+
+def test_deferred_kind_change_is_notified_once_the_cooldown_ends(tmp_path):
+    f = Fake({"local": held_world()}, load_watch=WATCHER)
+    st = tmp_path / "seen.json"
     run_main(f, "--notify", state=st)
+    f.hosts["local"] = unheld_world()
+    run_main(f, "--notify", state=st, now=NOW + 3599)
+    assert len(f.sends()) == 1
+    run_main(f, "--notify", state=st, now=NOW + 3600)
+    assert len(f.sends()) == 2 and "[stuck-idle]" in f.sends()[1][8]
+    run_main(f, "--notify", state=st, now=NOW + 3900)
+    assert len(f.sends()) == 2  # same kind, same item: the plain dedup still holds
+    assert json.loads(st.read_text())["notified"]["local|a1|i1"] == "2026-12-17T17:00:00Z"
+
+
+def test_flapping_item_notifies_at_most_once_per_cooldown(tmp_path):
+    f = Fake({"local": held_world()}, load_watch=WATCHER)
+    st = tmp_path / "seen.json"
+    for n in range(12):  # 12 runs, 300 s apart, flipping kind each time
+        f.hosts["local"] = held_world() if n % 2 == 0 else unheld_world()
+        run_main(f, "--notify", state=st, now=NOW + 300 * n)
+    assert len(f.sends()) == 1
+    f.hosts["local"] = held_world()
+    run_main(f, "--notify", state=st, now=NOW + 3600)
     assert len(f.sends()) == 2
+
+
+def test_renotify_after_is_configurable(tmp_path):
+    f = Fake({"local": held_world()}, load_watch=WATCHER)
+    st = tmp_path / "seen.json"
+    run_main(f, "--notify", "--renotify-after", "600", state=st)
+    f.hosts["local"] = unheld_world()
+    run_main(f, "--notify", "--renotify-after", "600", state=st, now=NOW + 599)
+    assert len(f.sends()) == 1
+    run_main(f, "--notify", "--renotify-after", "600", state=st, now=NOW + 600)
+    assert len(f.sends()) == 2
+
+
+def test_cooldown_is_per_item_not_per_agent(tmp_path):
+    f = Fake({"local": held_world()}, load_watch=WATCHER)
+    st = tmp_path / "seen.json"
+    run_main(f, "--notify", state=st)
+    f.hosts["local"] = world([item(iid="i1", age=500, held=False), item(iid="i2", age=500, held=True, seq=2)], readiness())
+    run_main(f, "--notify", state=st, now=NOW + 300)
+    assert len(f.sends()) == 2 and "item=i2" in f.sends()[1][8] and "item=i1" not in f.sends()[1][8]
+
+
+def test_failed_send_does_not_start_the_cooldown(tmp_path):
+    f = Fake({"local": held_world()}, load_watch=WATCHER, send_rc=1, hermes_rc=1)
+    st = tmp_path / "seen.json"
+    run_main(f, "--notify", state=st)
+    assert not st.exists() or json.loads(st.read_text())["notified"] == {}
+    f.send_rc = f.hermes_rc = 0
+    f.hosts["local"] = unheld_world()
+    run_main(f, "--notify", state=st, now=NOW + 60)
+    assert len(f.sends()) == 2  # the first one failed, so this one is not inside a cooldown
+
+
+def test_old_state_file_without_notified_still_loads(tmp_path):
+    st = tmp_path / "seen.json"
+    st.write_text(json.dumps({"version": 1, "seen": {"local|a1|i1|stuck-idle": "2026-12-17T15:00:00Z"}}))
+    f = Fake({"local": stuck_world("i1")}, load_watch=WATCHER)
+    code, _, err = run_main(f, "--notify", state=st)
+    assert code == 1 and not f.sends() and "corrupt" not in err
+    assert json.loads(st.read_text()).get("notified", {}) == {}
+
+
+def test_cooldown_entries_expire_after_the_stale_window(tmp_path):
+    st = tmp_path / "seen.json"
+    old = "2026-10-01T00:00:00Z"
+    st.write_text(json.dumps({"version": 1, "seen": {}, "notified": {"local|gone|i9": old, "local|a1|i1": "2026-12-17T15:59:00Z"}}))
+    f = Fake({"local": stuck_world("i1")}, load_watch=WATCHER)
+    run_main(f, "--notify", state=st)
+    assert not f.sends()  # i1 was notified 60 s ago: held back
+    assert set(json.loads(st.read_text())["notified"]) == {"local|a1|i1"}
+
+
+def test_dry_run_reports_held_back_and_writes_nothing(tmp_path):
+    st = tmp_path / "seen.json"
+    st.write_text(json.dumps({"version": 1, "seen": {}, "notified": {"local|a1|i1": "2026-12-17T15:59:00Z"}}))
+    before = st.read_text()
+    f = Fake({"local": stuck_world("i1")}, load_watch=WATCHER)
+    code, out = kinds(f, "--notify", "--dry-run", "--state-file", str(st))
+    assert code == 1 and out["notify"]["heldBack"] == 1 and out["notify"]["new"] == 0 and "wouldSend" not in out["notify"]
+    assert st.read_text() == before and not f.sends()
+
+
+def test_negative_renotify_after_is_a_usage_error():
+    code, _, err = run_main(Fake({"local": stuck_world("i1")}), "--renotify-after", "-1")
+    assert code == 2 and "thresholds" in err
 
 
 def test_dry_run_writes_and_sends_nothing(tmp_path):
@@ -583,8 +695,66 @@ def test_watcher_send_goes_through_the_guard_shim_with_a_scrubbed_env(tmp_path, 
     send = f.sends()[0]
     assert Path(send[0]).resolve() == (ROOT / "libexec" / "agent-bin" / "paseo").resolve()
     env = f.envs[f.calls.index(send)]
-    assert env is not None and env["PATH"] == qa.SHIM_PATH
+    assert env is not None and env["PATH"] == qa.shim_path()
+    assert env["ADE_PYTHON"] == sys.executable
     assert not {"PASEO_AGENT_ID", "ADE_ALLOW_ARCHIVED_SEND", "ADE_ALLOW_REPLACED_SEND"} & set(env)
+
+
+def test_shim_path_covers_nixos_and_the_running_interpreter():
+    parts = qa.shim_path().split(":")
+    assert parts[0] == os.path.dirname(sys.executable)
+    assert "/run/current-system/sw/bin" in parts and set(qa.SHIM_PATH.split(":")) <= set(parts)
+    assert len(parts) == len(set(parts))
+
+
+def _fake_real_paseo(tmp_path):
+    real = tmp_path / "real-paseo"
+    real.write_text("#!/bin/sh\necho REAL-PASEO \"$@\"\n")
+    real.chmod(0o755)
+    return real
+
+
+def test_guard_runs_on_a_host_whose_path_has_no_python3(tmp_path, monkeypatch):
+    """NixOS: none of the classic directories holds python3, so the shim used to fall back to an unguarded paseo."""
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    monkeypatch.setattr(qa, "SHIM_PATH", str(empty))
+    monkeypatch.setattr(qa, "NIX_SYSTEM_BIN", str(empty))
+    real = _fake_real_paseo(tmp_path)
+    argv, env = qa.send_argv_env(str(real), str(qa.GUARD_SHIM), WATCHER_ID, "hello")
+    assert env is not None and env["ADE_REAL_PASEO"] == str(real) and env["ADE_PYTHON"] == sys.executable
+    env["PATH"] = str(empty)  # even a PATH without any python3 must work: ADE_PYTHON is absolute
+    r = subprocess.run([argv[0], *argv[1:]], env=env, capture_output=True, text=True, timeout=30)  # a real `send`: Python is only needed there
+    assert r.returncode == 0 and "unguarded" not in r.stderr and "REAL-PASEO send" in r.stdout
+
+
+def test_the_shim_without_python_would_run_unguarded(tmp_path):
+    """Control for the test above: without ADE_PYTHON and with no python3 on PATH the shim does fall back."""
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    real = _fake_real_paseo(tmp_path)
+    env = {"PATH": str(empty), "ADE_REAL_PASEO": str(real)}
+    r = subprocess.run(["/bin/sh", str(qa.GUARD_SHIM), "send", "--json", "--", WATCHER_ID, "hello"], env=env,
+                       capture_output=True, text=True, timeout=30)
+    assert "unguarded" in r.stderr
+
+
+def test_guard_that_cannot_run_falls_back_to_hermes_never_to_an_unguarded_send(tmp_path, monkeypatch):
+    monkeypatch.setattr(qa, "guard_python", lambda: None)
+    f = Fake({"local": stuck_world("i1")}, load_watch=WATCHER)
+    code, out, err = run_main(f, "--notify", state=tmp_path / "s.json")
+    assert code == 1 and not f.sends() and len(f.pings()) == 1
+    assert "send guard cannot run" in err and "via hermes-ping" in out
+
+
+def test_guard_without_its_helper_falls_back_to_hermes(tmp_path):
+    fake_guard = tmp_path / "libexec" / "agent-bin" / "paseo"
+    fake_guard.parent.mkdir(parents=True)
+    fake_guard.write_text("#!/bin/sh\nexit 0\n")
+    fake_guard.chmod(0o755)  # no bin/ade-paseo-guard two levels up
+    f = Fake({"local": stuck_world("i1")}, load_watch=WATCHER)
+    code, _, err = run_main(f, "--notify", "--paseo-guard", str(fake_guard), state=tmp_path / "s.json")
+    assert code == 1 and not f.sends() and len(f.pings()) == 1 and "send guard cannot run" in err
 
 
 def test_explicit_empty_guard_sends_with_plain_paseo(tmp_path):

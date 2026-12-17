@@ -64,7 +64,7 @@ idle, so a lead host also sets `[sampling] idle_interval` and `active_interval` 
 
 `com.djbclark.ade-queue-age` (2026-12-17, Mac and Linux, operator `/steps`) runs `bin/ade-queue-age --notify` every 300 s
 through `ade-job-run`: it tells the registered watcher once about each new aged or held peer message on this host (else
-hermes-ping), never the message text ([queue-age.md](queue-age.md)). Exit 1 means findings, not a failure. Installed by
+hermes-ping), never the message text ([queue-age.md](queue-age.md)). Exit 1 means findings, not a failure; the exit codes are unchanged, so a systemd user unit shows `failed` (and journals `Failed with result 'exit-code'`) after every run that has findings, which is expected: nothing pages on a failed `--user` unit and the timer keeps firing. The job log is in `~/.local/state/djbclark-ade/queue-age-job/run.log`, apart from the tool's own 0700 state directory `queue-age/`. Installed on every Mac and Linux host that runs reconcile, by
 `ade-sched reconcile --yes` from `config/ade.toml [install.jobs]`; `--origin queue-age` is added once a fork build with
 `frdminc/paseo#35` runs.
 

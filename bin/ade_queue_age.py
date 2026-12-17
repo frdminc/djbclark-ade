@@ -11,6 +11,7 @@ Finding kinds (one per queued item, stable key = host + agent id + item id):
   stuck-idle    item not held, agent idle with no pending permission, older than --stuck-after (default 120 s)
   aged-running  agent running (or compacting), item older than its delivery-class budget
                 (class 0 30 s, 1 120 s, 2 300 s, 3 or none 1800 s)
+`--notify` notifies the same item at most once per --renotify-after (default 3600 s), whatever its kind.
 
 Exit 0 no findings, 1 findings, 2 usage or runtime error (any uncaught exception too), 3 no host reachable.
 
@@ -46,6 +47,7 @@ MAX_NOTIFY_LINES = 20
 LOCAL = "local"
 NOTICE_MARKER = "ade-queue-age:"  # first words of our own notice: never notified about again
 STALE_KEY_DAYS = 30.0  # dedup keys of a host not reachable (or not passed) this run are dropped after this long
+DEFAULT_RENOTIFY_AFTER_S = 3600.0  # the same item (host|agent|item, any kind) is notified at most once per this long
 ID_CAP = 64
 RAW_CAP = 1024  # characters ever scrubbed, counted AFTER control chars and whitespace collapse (blanks cannot push a secret past the cut)
 NAME_CAP = 48
@@ -54,6 +56,7 @@ UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
 VALID_AGENT_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")  # an id passed to `paseo agent queue`
 UNSAFE_ID_CHARS_RE = re.compile(r"[^A-Za-z0-9_.:-]")
 SHIM_PATH = "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin"  # the send guard shim needs python3; launchd PATH is short
+NIX_SYSTEM_BIN = "/run/current-system/sw/bin"  # NixOS has no /usr/bin/python3: python3 lives here (and next to sys.executable)
 SENDER_OVERRIDE_ENV = ("PASEO_AGENT_ID", "ADE_ALLOW_ARCHIVED_SEND", "ADE_ALLOW_REPLACED_SEND")
 GUARD_SHIM = Path(__file__).resolve().parent.parent / "libexec" / "agent-bin" / "paseo"  # docs/archived-send-guard.md
 
@@ -342,28 +345,37 @@ def _one_line(text: str, limit: int = 120) -> str:
 
 # ---------------------------------------------------------------- dedup state
 
-def load_seen(path: Path) -> tuple[dict, bool]:
-    """Return ({dedup_key: first_seen_iso}, ok). A missing file is fine; a corrupt one is ok=False and reads empty."""
+def load_state(path: Path) -> tuple[dict, dict, bool]:
+    """Return ({dedup_key: first_seen_iso}, {item_key: last_notified_iso}, ok). A missing file is fine; a corrupt one is
+    ok=False and reads empty. A file without `notified` (written before the cooldown existed) reads an empty cooldown map."""
     try:
         raw = path.read_text()
     except FileNotFoundError:
-        return {}, True
+        return {}, {}, True
     except OSError:
-        return {}, False
+        return {}, {}, False
     data = _load_json(raw)
     if not isinstance(data, dict) or not isinstance(data.get("seen"), dict):
-        return {}, False
-    return {str(k): v for k, v in data["seen"].items()}, True
+        return {}, {}, False
+    notified = data.get("notified")
+    notified = {str(k): v for k, v in notified.items()} if isinstance(notified, dict) else {}
+    return {str(k): v for k, v in data["seen"].items()}, notified, True
 
 
-def save_seen(path: Path, seen: dict) -> None:
+def load_seen(path: Path) -> tuple[dict, bool]:
+    """Return ({dedup_key: first_seen_iso}, ok): `load_state` without the cooldown map."""
+    seen, _, ok = load_state(path)
+    return seen, ok
+
+
+def save_seen(path: Path, seen: dict, notified: Optional[dict] = None) -> None:
     """Atomic 0600 write: temp file beside the target, fsync, os.replace."""
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
     try:
         with os.fdopen(fd, "w") as fh:
             os.fchmod(fh.fileno(), 0o600)
-            json.dump({"version": 1, "seen": seen}, fh, indent=1, sort_keys=True)
+            json.dump({"version": 1, "seen": seen, "notified": notified or {}}, fh, indent=1, sort_keys=True)
             fh.write("\n")
             fh.flush()
             os.fsync(fh.fileno())
@@ -387,7 +399,8 @@ def update_seen(seen: dict, findings: list[Finding], reports: list[HostReport], 
     A key survives while its finding is current. Keys of a host that was unavailable (or is not passed this run) and keys of an
     agent whose queue read failed this run survive too, so a recovery does not re-notify; those are dropped after
     STALE_KEY_DAYS, so keys of a host never passed again cannot pile up. The kind is part of the key on purpose: an item
-    that changes kind (for example held-idle to aged-running as its agent starts) is notified again each time it flips."""
+    that changes kind (for example held-idle to aged-running as its agent starts) is a new finding; `apply_cooldown`
+    then limits how often the same item is notified."""
     reachable = {r.host for r in reports if r.status == "ok"}
     failed = {f"{r.host}|{a}" for r in reports if r.status == "ok" for a in r.failed_agents}
     current = {f.dedup_key for f in findings}
@@ -407,6 +420,39 @@ def update_seen(seen: dict, findings: list[Finding], reports: list[HostReport], 
             nxt[f.dedup_key] = now_iso
             new.append(f)
     return nxt, new
+
+
+def apply_cooldown(new: list[Finding], nxt: dict, notified: dict, now_iso: str, renotify_after_s: float
+                   ) -> tuple[list[Finding], list[Finding], dict]:
+    """Per-item cooldown: the same item (host|agent|item, whatever its kind) is notified at most once per `renotify_after_s`.
+
+    `new` are the findings `update_seen` called new. Returns (to_send, held_back, nxt): a held-back finding is dropped from
+    `nxt` again, so it is not marked seen: when the cooldown ends it is new again and is notified if it still exists, which
+    means a kind flip that persists is reported late, never lost. A self notice is never notified, so it never waits.
+    `renotify_after_s` 0 turns the cooldown off."""
+    now = parse_ts(now_iso)
+    to_send: list[Finding] = []
+    held: list[Finding] = []
+    for f in new:
+        last = parse_ts(notified.get(f.key))
+        if (not f.self_notice and renotify_after_s > 0 and now is not None and last is not None
+                and 0 <= now - last < renotify_after_s):
+            held.append(f)
+        else:
+            to_send.append(f)
+    if held:
+        drop = {f.dedup_key for f in held}
+        nxt = {k: v for k, v in nxt.items() if k not in drop}
+    return to_send, held, nxt
+
+
+def update_notified(notified: dict, sent: list[Finding], now_iso: str) -> dict:
+    """The cooldown map after a send: stamps the items just notified and drops entries older than STALE_KEY_DAYS."""
+    out = {k: v for k, v in notified.items() if not _stale(v, now_iso)}
+    for f in sent:
+        if not f.self_notice:
+            out[f.key] = now_iso
+    return out
 
 
 # ---------------------------------------------------------------- notify
@@ -482,16 +528,52 @@ def watcher_live(run: Runner, paseo: str, target: str, timeout: float, hargs: Op
     return isinstance(info, dict) and info.get("Archived") is False
 
 
+def shim_path() -> str:
+    """PATH handed to the guard shim: the directory of the running interpreter first (the shim runs its helper with python3,
+    and on NixOS no /usr/bin/python3 exists), then the NixOS system profile, then the classic directories."""
+    parts = [os.path.dirname(sys.executable) if sys.executable else "", NIX_SYSTEM_BIN, *SHIM_PATH.split(":")]
+    return ":".join(dict.fromkeys(p for p in parts if p))
+
+
+def guard_python() -> Optional[str]:
+    """The python the guard shim will run its helper with (ADE_PYTHON): this interpreter, else python3 on `shim_path()`;
+    None when there is none."""
+    exe = sys.executable
+    if exe and os.path.isfile(exe) and os.access(exe, os.X_OK):
+        return exe
+    return shutil.which("python3", path=shim_path())
+
+
+def guard_helper(guard: str) -> Path:
+    """The helper the shim runs (libexec/agent-bin/paseo -> bin/ade-paseo-guard), found the way the shim finds it."""
+    src = Path(guard)
+    for _ in range(40):
+        if not src.is_symlink():
+            break
+        t = Path(os.readlink(src))
+        src = t if t.is_absolute() else src.parent / t
+    return src.parent / ".." / ".." / "bin" / "ade-paseo-guard"
+
+
+def guard_usable(guard: str) -> bool:
+    """True only when the shim can really run its guard: it falls back to an UNGUARDED paseo when python3 or the helper is
+    missing, so the caller must not send through it when this is False (fail closed: hermes-ping instead)."""
+    return guard_python() is not None and guard_helper(guard).is_file()
+
+
 def send_argv_env(paseo: str, guard: Optional[str], target: str, text: str, hargs: Optional[list[str]] = None
                   ) -> tuple[list[str], Optional[dict]]:
     """Through the ADE send guard shim when there is one (it redirects a handed-off agent to its successor and refuses an
     archived one), with an environment that carries neither a sender identity nor an operator override; the shim finds the
-    real paseo through ADE_REAL_PASEO, never through PATH."""
+    real paseo through ADE_REAL_PASEO, never through PATH, and its python through ADE_PYTHON (an absolute path)."""
     tail = ["send", "--json", "--no-wait", "--behavior", "queue", *(hargs or []), "--", target, text]
     if not guard:
         return [paseo, *tail], None
     env = {k: v for k, v in os.environ.items() if k not in SENDER_OVERRIDE_ENV}
-    env["PATH"] = SHIM_PATH
+    env["PATH"] = shim_path()
+    py = guard_python()
+    if py:
+        env["ADE_PYTHON"] = py
     real = shutil.which(paseo) if os.sep not in paseo else paseo
     if real:
         env["ADE_REAL_PASEO"] = real
@@ -507,6 +589,10 @@ def send_notice(new: list[Finding], run: Runner, paseo: str, load_watch: str, he
     target, hargs = wt if wt else (None, [])
     if target and not watcher_live(run, paseo, target, timeout, hargs):
         print("ade-queue-age: standing watcher is not a live, unarchived agent; falling back to hermes-ping", file=err)
+        target = None
+    if target and guard and not guard_usable(guard):
+        print("ade-queue-age: send guard cannot run (needs python3 and bin/ade-paseo-guard); not sending unguarded, "
+              "falling back to hermes-ping", file=err)
         target = None
     if target:
         argv, env = send_argv_env(paseo, guard, target, notice_text(new), hargs)
@@ -575,6 +661,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true", help="structured output")
     p.add_argument("--notify", action="store_true",
                    help="send each NEW finding once, batched, to the standing watcher (else hermes-ping)")
+    p.add_argument("--renotify-after", type=float, default=DEFAULT_RENOTIFY_AFTER_S, metavar="S",
+                   help="per-item cooldown in seconds: the same item notifies at most once per this long, whatever its kind "
+                        "(default 3600; 0 = off)")
     p.add_argument("--dry-run", action="store_true", help="write nothing and send nothing; print what --notify would do")
     p.add_argument("--grace", type=float, default=DEFAULT_GRACE_S, help="held-idle grace in seconds (default 60)")
     p.add_argument("--stuck-after", type=float, default=DEFAULT_STUCK_AFTER_S, help="stuck-idle age in seconds (default 120)")
@@ -611,7 +700,7 @@ def _main(argv: Optional[list[str]], run: Runner, now: Optional[float], stdout, 
         args = build_parser().parse_args(argv)
     except SystemExit as exc:
         return EXIT_OK if exc.code in (0, None) else EXIT_ERROR
-    nums = [args.grace, args.stuck_after, args.budget_other, args.timeout, *(getattr(args, f"budget_class{c}") for c in DEFAULT_CLASS_BUDGET_S)]
+    nums = [args.grace, args.stuck_after, args.budget_other, args.timeout, args.renotify_after, *(getattr(args, f"budget_class{c}") for c in DEFAULT_CLASS_BUDGET_S)]
     if any(n < 0 for n in nums) or args.timeout <= 0 or args.workers < 1:
         print("ade-queue-age: thresholds must be >= 0, --timeout > 0, --workers >= 1", file=err)
         return EXIT_ERROR
@@ -645,12 +734,15 @@ def _main(argv: Optional[list[str]], run: Runner, now: Optional[float], stdout, 
                 except OSError:
                     print("ade-queue-age: another run holds the state lock", file=err)
                     return EXIT_ERROR
-            seen, ok = load_seen(state)
+            seen, notified, ok = load_state(state)
             if not ok:
                 print(f"ade-queue-age: warning: {state} unreadable or corrupt, treating as empty", file=err)
             nxt, new = update_seen(seen, findings, reports, now_iso)
-            to_send = [f for f in new if not f.self_notice]
-            notify_info = {"new": len(new), "sent": 0, "route": None, "dryRun": args.dry_run}
+            to_send, held_back, nxt = apply_cooldown([f for f in new if not f.self_notice], nxt, notified, now_iso,
+                                                     args.renotify_after)
+            notified_nxt = update_notified(notified, [], now_iso)
+            notify_info = {"new": len(new) - len(held_back), "sent": 0, "route": None, "dryRun": args.dry_run,
+                           "heldBack": len(held_back)}
             if to_send:
                 if args.dry_run:
                     notify_info["wouldSend"] = notice_text(to_send)
@@ -662,11 +754,12 @@ def _main(argv: Optional[list[str]], run: Runner, now: Optional[float], stdout, 
                     notify_info["route"] = route
                     if sent:
                         notify_info["sent"] = len(to_send)
+                        notified_nxt = update_notified(notified, to_send, now_iso)
                     else:
                         notify_failed = True
                         nxt = {k: v for k, v in nxt.items() if k not in {f.dedup_key for f in to_send}}  # retry next run
-            if not args.dry_run and nxt != seen:
-                save_seen(state, nxt)
+            if not args.dry_run and (nxt != seen or notified_nxt != notified):
+                save_seen(state, nxt, notified_nxt)
         except OSError as exc:
             print(f"ade-queue-age: state error: {exc}", file=err)
             return EXIT_ERROR

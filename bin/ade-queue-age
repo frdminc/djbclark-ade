@@ -1,7 +1,7 @@
 #!/usr/bin/env -S python3 -I
 """ade-queue-age: read-only observer of Paseo agent message queues. See docs/queue-age.md.
 
-  ade-queue-age [--json] [--host H ...] [--no-local] [--notify [--dry-run]] [--grace 60] [--stuck-after 120] ...
+  ade-queue-age [--json] [--host H ...] [--no-local] [--notify [--dry-run]] [--grace 60] [--stuck-after 120] [--renotify-after 3600] ...
 
 Reports queued items that are held while their agent is idle (held-idle), not drained while idle (stuck-idle), or older than
 their delivery-class budget while the agent runs (aged-running). Strictly observe-only: it never promotes, resends, steers,
