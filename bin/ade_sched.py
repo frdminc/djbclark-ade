@@ -2015,35 +2015,54 @@ def paseo_schedule_names(
 
 LOCALTIME_PATH = "/etc/localtime"
 _IANA_ZONE_RE = re.compile(r"[A-Za-z0-9_+-]+(?:/[A-Za-z0-9_+-]+)*")
+_ZONEINFO_DIR_RE = re.compile(r"/zoneinfo(?:\.default)?/")
 
 
-def host_timezone(localtime: str | os.PathLike[str] | None = None) -> str | None:
-    """The host's IANA zone name from the ``/etc/localtime`` symlink, or None when it cannot be read.
+def _zone_name_from_path(path: str) -> str | None:
+    """The zone name after the last ``/zoneinfo/`` (or macOS ``/zoneinfo.default/``) of PATH, if it is a plain one."""
+    matches = list(_ZONEINFO_DIR_RE.finditer(path))
+    if not matches:
+        return None
+    name = path[matches[-1].end():]
+    if name.startswith(("posix/", "right/")) or not _IANA_ZONE_RE.fullmatch(name):
+        return None
+    return name
 
-    macOS (``/var/db/timezone/zoneinfo/America/New_York``), NixOS and most Linux distributions keep
-    ``/etc/localtime`` as a symlink into a ``zoneinfo`` tree; the name is the part after the last
-    ``zoneinfo/``. A copied file (not a link), a ``posix/`` or ``right/`` variant or anything that is
-    not a plain zone name returns None, so the caller still refuses rather than guess. No
-    ``/etc/localtime`` at all is ``UTC``: that is what libc then runs in (glibc and macOS), and it
-    is the NixOS default when ``time.timeZone`` is unset (vps-hub, 2026-12-17).
+
+def host_timezone(
+    localtime: str | os.PathLike[str] | None = None,
+    env: Mapping[str, str] | None = None,
+) -> str | None:
+    """The host's IANA zone name, or None when it cannot be named exactly (the caller then refuses).
+
+    Order: ``TZ`` when set (a plain zone name, optionally ``:``-prefixed, or an absolute zoneinfo path;
+    a POSIX rule string such as ``EST5EDT,M3.2.0,M11.1.0`` returns None, never UTC); else the
+    ``/etc/localtime`` symlink, read one hop first (macOS ``/var/db/timezone/zoneinfo/America/New_York``
+    whose directory links on to ``/usr/share/zoneinfo.default``) and fully resolved second; else, when
+    ``/etc/localtime`` does not exist at all, ``UTC``: what libc then runs in (glibc, musl, macOS) and
+    the NixOS default when ``time.timeZone`` is unset (vps-hub, 2026-12-17). A copied file, a dangling
+    link, a link to a directory, a ``posix/`` or ``right/`` zone or a malformed name returns None.
     """
+    env = os.environ if env is None else env
+    tz = env.get("TZ")
+    if tz:
+        name = tz[1:] if tz.startswith(":") else tz
+        if name.startswith("/"):
+            return _zone_name_from_path(name) if os.path.isfile(name) else None
+        if name.startswith(("posix/", "right/")) or not _IANA_ZONE_RE.fullmatch(name):
+            return None
+        return name
     path = os.fspath(LOCALTIME_PATH if localtime is None else localtime)
     try:
         if not os.path.lexists(path):
             return "UTC"
-        if not os.path.islink(path):
-            return None
+        if not os.path.islink(path) or not os.path.isfile(path):
+            return None  # a copied zone file names no zone; a dangling link or a directory runs no zone
+        hop = os.readlink(path)
         resolved = os.path.realpath(path)
     except OSError:
         return None
-    marker = "/zoneinfo/"
-    idx = resolved.rfind(marker)
-    if idx < 0:
-        return None
-    name = resolved[idx + len(marker):]
-    if name.startswith(("posix/", "right/")) or not _IANA_ZONE_RE.fullmatch(name):
-        return None
-    return name
+    return _zone_name_from_path(hop) or _zone_name_from_path(resolved)
 
 
 def paseo_schedule_create_argv(
@@ -2055,7 +2074,7 @@ def paseo_schedule_create_argv(
     """Build ``paseo schedule create`` argv from an inventory row (docs/scheduling.md).
 
     Requires schedule, mode, provider, cwd, prompt; timezone from the row, else ``ADE_TIMEZONE``, else the
-    host's own zone (``host_timezone``: the ``/etc/localtime`` symlink).
+    host's own zone (``host_timezone``: ``TZ``, then the ``/etc/localtime`` symlink, missing = UTC).
     Fills ``__ADE__`` / ``__HOME__`` (and @ forms) in cwd and prompt. Relative cwd resolves
     against the ADE checkout.
     """
@@ -2073,7 +2092,7 @@ def paseo_schedule_create_argv(
     if not isinstance(tz, str) or not tz.strip():
         tz = (env.get("ADE_TIMEZONE") or "").strip()
     if not tz:
-        tz = host_timezone() or ""
+        tz = host_timezone(env=env) or ""
     if not tz:
         raise SchedError(
             EX_USAGE,
