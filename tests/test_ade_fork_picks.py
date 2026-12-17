@@ -108,7 +108,7 @@ GOOD_SHA = "a" * 40
 def test_shipped_registry_is_valid():
     entries = fp.load_registry()
     by_id = {e["id"]: e for e in entries}
-    assert len(by_id) == 75
+    assert len(by_id) == 78
     upstream_backports = {
         "paseo-upstream-invalid-session-mode-drop": ("657e94e8ebcb6fe50040cacfe29050bfad94b9bd", 144, False),
         "paseo-upstream-durable-agent-subscriptions": ("b97d21a7dfac3c1035f13ea607c42ca8d6def5b4", 145, True),
@@ -116,10 +116,27 @@ def test_shipped_registry_is_valid():
     for pick_id, (commit, order, trial) in upstream_backports.items():
         pick = by_id[pick_id]
         assert pick["commit"] == commit
-        assert pick["status"] == "queued"
+        # 2026-12-17: the invalid-session-mode backport is superseded by the fork
+        # cherry-pick frdminc/paseo#33, and the durable-subscriptions backport is
+        # deferred to the next upstream rebase; neither is applied any more.
+        assert pick["status"] == "dropped"
         assert pick["targets"] == ["desktop-build-14"]
         assert pick["order"] == order
         assert pick["trial_required"] is trial
+    fork14_merged = {
+        "paseo-fork-cherry-pick-12797-invalid-session-mode": (33, "cf30ec5813f7d359dc127f84d8ff2ae6b2e5a708", 146),
+        "paseo-dispatch-failure-human-only-hold-retry": (34, "6dbb999d1016afa2bab29a7773cf92aa82d7afe4", 147),
+        "paseo-send-system-origin": (35, "c5669ad73c3a9a9598b7a8ca85d444f0fb1b39e7", 148),
+    }
+    for pick_id, (pr, head, order) in fork14_merged.items():
+        pick = by_id[pick_id]
+        assert pick["repo"] == "frdminc/paseo"
+        assert pick["pr"] == pr
+        assert pick["expected_head"] == head
+        assert pick["status"] == "carried"
+        assert pick["targets"] == ["desktop-build-14"]
+        assert pick["order"] == order
+        assert pick["trial_required"] is False
     hermes_timeout = by_id["paseo-hermes-acp-startup-timeout"]
     assert hermes_timeout["repo"] == "frdminc/paseo"
     assert hermes_timeout["pr"] == 30

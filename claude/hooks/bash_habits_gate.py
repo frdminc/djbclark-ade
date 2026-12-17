@@ -39,6 +39,7 @@
    open` and `open-clean` pass; so do `xdg-open`, `opencode`, `open` as an argument or in quotes. Since 2026-12-05 Claude Code gets
    `updatedInput` with that word changed to the absolute path of bin/open-clean (found from this file's realpath), under the
    same conditions as rule 1; else the denial names the exact corrected command.
+   macOS only (2026-12-17): `bare_open` is always false where `_bsd_userland()` is false, since `open-clean` exits 2 off macOS.
 
 7. `gh run watch` / `gh pr checks --watch` (deny, 2026-11-14) and a parallel `gh` fan-out
    (warning). Every agent shares one GitHub token with a 5000/h API quota (REST and GraphQL are counted separately); four `gh run watch`
@@ -64,11 +65,12 @@
    and pass. A deliberate `"$(cat FILE)"` is denied too (assign it first: `ID=$(cat f); paseo send "$ID" ...`, or
    pass `--brief-file FILE` to `ade-worker-run`).
 
-Platform (2026-12-17): rules 1 and 3 (and the BSD-xargs and BSD-`ls` special cases of the rewrite) are about this Mac's BSD
+Platform (2026-12-17): rules 1, 3 and 6 (and the BSD-xargs and BSD-`ls` special cases of the rewrite) are about this Mac's BSD
 userland, so they apply only where `_bsd_userland()` is true: `sys.platform == "darwin"`. On Linux the host's `sed`, `stat`,
 `ls`, ... are GNU, bare `sed` and `stat -c` are right, and no `g` twin exists. Tests (and an operator on one host pretending
 to be another) override the decision with `BASH_HABITS_PLATFORM=darwin|linux`. Every other rule (zsh words, pipe status,
-`paseo send`, heredocs, `gh`, recursive grep, bare `open`) is about zsh or our own policy and applies everywhere.
+`paseo send`, heredocs, `gh`, recursive grep) is about zsh or our own policy and applies everywhere. Bare `open` (rule 6) is
+macOS-only too: `open-clean` exists only for the Mac `open`.
 
 Words inside quotes, heredoc bodies and comments do not count. Fails open on any parse error.
 The tool table is separate from bin/gnu-tools-check's, which flags every long option on its
@@ -581,7 +583,11 @@ def bare_open(stage: str) -> bool:
     """True when the stage's command word is `open` or `/usr/bin/open` (past VAR=x, wrappers,
     sudo/xargs/timeout) and nothing scrubs the environment first: `env -i`, `env -` or
     `env --ignore-environment` before it make it a clean launch. `xdg-open`, `opencode` and
-    `open` as an argument never match: only the command word does."""
+    `open` as an argument never match: only the command word does. Always False off macOS: `open` is the Mac launcher
+    whose environment leak `bin/open-clean` (macOS only) closes; on Linux `open` is `openvt` or a distro alias, and the
+    rewrite would send the command to a tool that exits 2."""
+    if not _bsd_userland():
+        return False
     w = words(stage)
     scrubbed = False
     while w:

@@ -57,7 +57,7 @@ inspectable queue, not a repeated alert; resolve them when the agent resumes or 
 Paseo's daemon must expose a reliable queue API/event for pending agent-to-agent messages and PR `change-request-update`
 messages, plus a safe idle/readiness signal. On a recipient's idle transition, drain eligible messages in order with
 stable message IDs and receipts. A queued status means admitted, not delivered; preserve named ACKs and idempotence.
-Do not invoke destructive `replaceRunning` / `session.interrupt()`, do not steer Class 3 messages, and do not promote or
+Do not invoke destructive `replaceRunning` / `session.interrupt()`, do not steer Class 3 messages before they have aged `600 s` (2026-12-17 ruling), and do not promote or
 deliver a steer while a provider adapter is mid-tool-execution, inside Codex native `Compact`, on a non-steerable
 adapter (use ADE's `PostToolUse` doorbell instead), while a permission or `ask_question`/`elicitation:*` card is open,
 or while an `ade.nosteer_until` lease holds.
@@ -70,7 +70,7 @@ v0.18.1 deferred-queue deadlock, whereas the later v0.19.2 / Fork 12 regression 
 by active tools, and pending compaction/readiness gates). On `2026-12-10` (`/steps`), the operator ratified: (1) shipping a
 carried `frdminc/paseo` fork pick for `getpaseo/paseo#12576` scoping `Stop`-hold to `source === null` human prompts while
 auto-draining `source !== null` peer/system messages on `idle`; (2) implementing the 4-class `max_queue_wait` cooperative
-tool-boundary soft-steer promotion (`120 s` Class 1, `240–300 s` batched Class 2, queue-only Class 3) paired with ADE's
+tool-boundary soft-steer promotion (`120 s` Class 1, `240–300 s` batched Class 2, queue-only Class 3 until the 2026-12-17 ruling moved it to `600 s`) paired with ADE's
 `PostToolUse` / `ade-doorbell` `{inbox}` hook for non-steerable providers (`antigravity`, Codex `Compact`) so active
 streams are never aborted; and (3) advancing Plan C's daemon queue/readiness API + ADE's deterministic `WATCH all`
 queue-age observer alongside it. The Paseo repo lead owns the daemon fixes and queue API; ADE owns the `PostToolUse`
@@ -92,6 +92,16 @@ on vps-hub). Open, all with the Paseo lead (fae60843) unless noted:
 3. `getpaseo/paseo#13335` (durable agent subscriptions) is queued as a trial Fork 14 backport.
 4. The `WATCH all` queue-age observer (`bin/ade-queue-age`, ADE) is in review. It is observe-only.
 5. Upstream the fork behaviour and items 1–2 (Paseo: issues for bugs, Discussions for features).
+6. Operator ruling 2026-12-17 (`/steps` to the djbclark-ade lead): "Class 3 soft-steers after 10 min". Acks and FYIs
+   never interrupt early, but after about `600 s` queued a Class 3 item promotes to cooperative tool-boundary soft
+   steer (never `session.interrupt()`) with the same guards as Class 1/2 (no pending card, no `ade.nosteer_until`
+   lease). Cross-host Paseo peer messages (paired-host daemons) get the same aged promotion by class. Today the fork's
+   `soft-steer.ts` (`frdminc/paseo` main `bf0ec3e4b`, `computeSteerEligibleAt`) returns `null` for `hasRemoteServerId`,
+   a non-local `originTransport` and Class 3, which is why the operator still clicked the up arrow for cross-host
+   messages. Status: requested from the Paseo-lane agent 2026-12-17, pending the Paseo fork change; not live.
+   Fork picks since the smoke test (all merged, see `config/fork-picks.toml`): `frdminc/paseo#33` (upstream `#12797`),
+   `#34` (dispatch failure holds `humanOnly`, retries `5 s`/`15 s`/`45 s`, sender notice) and `#35` (`paseo send
+   --origin <label>` / `PASEO_SEND_ORIGIN` / MCP origin), which cover items 1 and 2 on the fork side.
 
 ## Plan D — Hermes coordinates scripts; it does not own polling loops
 

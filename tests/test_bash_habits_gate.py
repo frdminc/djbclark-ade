@@ -3002,6 +3002,31 @@ def test_linux_host_still_denies_other_non_bsd_rules(linux_host):
     assert denied("grep -rl foo src")                         # a recursive grep walks every file on any OS
 
 
+@pytest.mark.parametrize("command", [
+    "open -a Quicksilver",
+    "open https://example.com",
+    "/usr/bin/open x",
+    "sudo open x",
+    "ls | xargs open",
+    "x=$(open -g y)",
+])
+def test_linux_host_leaves_bare_open_alone(command, linux_host):
+    """`open-clean` is macOS only (it exits 2 elsewhere), so a bare `open` is neither denied nor rewritten on Linux."""
+    assert run(command) is None
+
+
+def test_linux_host_never_rewrites_open_to_open_clean(linux_host):
+    assert run("echo a; open -a Foo") is None
+
+
+def test_darwin_host_still_denies_bare_open():
+    """The autouse fixture pins darwin: the same commands the Linux test lets through stay denied or rewritten."""
+    for command in ("open -a Quicksilver", "/usr/bin/open x", "ls | xargs open"):
+        out = run(command)
+        assert out and ("open-clean" in out.get("permissionDecisionReason", "")
+                        or "open-clean" in out.get("updatedInput", {}).get("command", ""))
+
+
 def test_platform_helper_follows_the_override_then_sys_platform(monkeypatch):
     import importlib.util
     spec = importlib.util.spec_from_file_location("bash_habits_gate_platform", HOOK)
@@ -3011,8 +3036,10 @@ def test_platform_helper_follows_the_override_then_sys_platform(monkeypatch):
     assert gate._bsd_userland() is False
     assert gate.gnu_only("stat", ["-c", "%y", "f"]) is None
     assert gate.plan_fixes("sed -n 1p f").command is None
+    assert gate.bare_open("open -a X") is False
     monkeypatch.setenv(PLATFORM_ENV, "darwin")
     assert gate._bsd_userland() is True
+    assert gate.bare_open("open -a X") is True
     assert gate.gnu_only("stat", ["-c", "%y", "f"]) == "-c"
     monkeypatch.setenv(PLATFORM_ENV, "bogus")                 # an unknown value is ignored
     assert gate._bsd_userland() is (sys.platform == "darwin")

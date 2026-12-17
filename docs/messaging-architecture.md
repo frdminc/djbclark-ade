@@ -36,7 +36,18 @@ cooperative tool-boundary soft `steer` (never destructive `replaceRunning` /
 | **Class 0** | Immediate control / safety / abort (`stop`, `hold`, artifact retraction, `load-watch`) | `0 s` | Eligible local `control`, `safety`, `unstick`, or `operator` requests soft-steer at the next safe tool boundary immediately. |
 | **Class 1** | Blocking synchronous peer dependency (`blocking_sender = true`: parked `BLOCKED:` / `WAITING: lead` / synchronous peer query) | `120 s` (2 min) | Starts queued so short turns finish untouched; at `120 s` on an eligible turn, auto-promotes to tool-boundary soft `steer` (or ADE's `PostToolUse` doorbell on non-steerable providers). |
 | **Class 2** | Actionable asynchronous handoff or blocker (`done:` notice, failing CI `change-request-update`) | `240–300 s` (4–5 min) | Auto-promotes to tool-boundary soft `steer` after `240–300 s` only on eligible long turns, coalescing all aged Class 1/2 items into one boundary batch so concurrent completions never trigger back-to-back steers. |
-| **Class 3** | Informational / non-blocking (`ack`, routine telemetry) | `∞` (never steers) | Strictly `queue`-only; auto-drains passively on `idle` (paired with the carried `frdminc/paseo` fork pick for `getpaseo/paseo#12576` scoping `Stop`-hold to `source === null` human prompts while draining `source !== null` peer/system items on `idle`). |
+| **Class 3** | Informational / non-blocking (`ack`, routine telemetry, FYIs) | `600 s` (10 min; operator `/steps`, 2026-12-17, replacing `∞`) | Acks and FYIs never interrupt early: they stay queued and auto-drain passively on `idle` (paired with the carried `frdminc/paseo` fork pick for `getpaseo/paseo#12576` scoping `Stop`-hold to `source === null` human prompts while draining `source !== null` peer/system items on `idle`). After about `600 s` queued, a Class 3 item promotes to cooperative tool-boundary soft `steer` (never `session.interrupt()`), with the same guards as Class 1/2 (no pending card, no `ade.nosteer_until` lease), and joins the same coalesced boundary batch. **Pending the Paseo fork change; not live.** |
+
+Cross-host peer messages (paired-host daemons) get the same aged promotion by
+class (operator `/steps`, 2026-12-17). Today the fork's `soft-steer.ts`
+(`frdminc/paseo` main `bf0ec3e4b`, `computeSteerEligibleAt`) returns `null` for
+`hasRemoteServerId`, a non-local `originTransport` and Class 3, so a cross-host
+message still waits for the operator's GUI up-arrow click. The change was
+requested from the Paseo-lane agent on 2026-12-17; until it ships and is picked
+into the running fork build, treat all three cases as queue-only. The
+Cloud/NATS/Holepunch/GitHub exclusion below is unchanged: only paired-host Paseo
+daemons are in scope. ADE's own doorbell (`bin/ade_doorbell.py`, non-steerable providers) still keeps Class 3
+queue-only (it rejects a `max_queue_wait_s` for it); moving it to `600 s` is a separate ADE change, not made here.
 
 Reconcile the initial receipt before sending any reminder. Pending question or
 permission cards go to the operator inbox.
@@ -63,7 +74,7 @@ prevent before its turn ends.
 | `operator` | A control request directly authorized by the operator. |
 
 For both Class 0 local control and aged Class 1 (`120 s`) / Class 2 (`240–300 s`,
-batched) promotions, inspect the live recipient and verify native tool-boundary
+batched) / Class 3 (`600 s`, pending) promotions, inspect the live recipient and verify native tool-boundary
 steer capability (Claude Code, Codex outside `Compact`, Pi), **check ownership**
 (Class 0 `control` requires verified `ade.lead` lineage), verify no pending
 permission or `ask_question`/`elicitation:*` card (`PendingPermissions == []`),

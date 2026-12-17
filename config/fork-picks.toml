@@ -999,11 +999,11 @@ repo = "getpaseo/paseo"
 commit = "657e94e8ebcb6fe50040cacfe29050bfad94b9bd"
 intent = "backport: a queued message whose sessionMode the agent does not list is dropped alone instead of blocking every later delivery to that agent (getpaseo/paseo#12768)"
 target = "desktop-build-14"
-status = "queued"
+status = "dropped"
 upstream = "https://github.com/getpaseo/paseo/pull/12797"
 trial_required = false
 order = 144
-notes = "2026-12-17 LEAD djbclark-ade 62c08694: merged on upstream main (657e94e8e), not in v0.21.1 (fork 13 base), v0.21.5 or frdminc/paseo main 2f2070adc. Closes a residual up-arrow case: a failed dispatch holds the whole inbox, peer messages included. Drop once a release that contains it becomes the fork base. Owner: Paseo lead fae60843."
+notes = "2026-12-17 LEAD djbclark-ade 62c08694: merged on upstream main (657e94e8e), not in v0.21.1 (fork 13 base), v0.21.5 or frdminc/paseo main 2f2070adc. Closes a residual up-arrow case: a failed dispatch holds the whole inbox, peer messages included. Drop once a release that contains it becomes the fork base. Owner: Paseo lead fae60843. | dropped 2026-12-17: superseded by the fork cherry-pick frdminc/paseo#33 (paseo-fork-cherry-pick-12797-invalid-session-mode), merged to frdminc/paseo:main as 567f89c3b; applying both would double-pick the same change."
 
 [[pick]]
 id = "paseo-upstream-durable-agent-subscriptions"
@@ -1012,8 +1012,50 @@ repo = "getpaseo/paseo"
 commit = "b97d21a7dfac3c1035f13ea607c42ca8d6def5b4"
 intent = "backport: replace notifyOnFinish with durable agent subscriptions that survive daemon restarts (getpaseo/paseo#13335)"
 target = "desktop-build-14"
-status = "queued"
+status = "dropped"
 upstream = "https://github.com/getpaseo/paseo/pull/13335"
 trial_required = true
 order = 145
-notes = "2026-12-17 LEAD djbclark-ade 62c08694: merged upstream 2026-12-14, upstream main only (not in v0.21.5, not in frdminc/paseo main 2f2070adc). Large change to finish notifications, so trial_required until the Paseo lead (fae60843) trial-picks it onto the Fork 14 base; relates to the getpaseo/paseo#12787 stale finish-subscription problem in AGENTS.md order 10. Drop once a release that contains it becomes the fork base."
+notes = "2026-12-17 LEAD djbclark-ade 62c08694: merged upstream 2026-12-14, upstream main only (not in v0.21.5, not in frdminc/paseo main 2f2070adc). Large change to finish notifications, so trial_required until the Paseo lead (fae60843) trial-picks it onto the Fork 14 base; relates to the getpaseo/paseo#12787 stale finish-subscription problem in AGENTS.md order 10. Drop once a release that contains it becomes the fork base. | dropped 2026-12-17 (deferred, operator /steps via the djbclark-ade lead): it comes in with the next upstream rebase, so Fork 14 does not trial-pick it."
+
+[[pick]]
+id = "paseo-fork-cherry-pick-12797-invalid-session-mode"
+component = "paseo"
+repo = "frdminc/paseo"
+pr = 33
+expected_head = "cf30ec5813f7d359dc127f84d8ff2ae6b2e5a708"
+intent = "cherry-pick of upstream #12797: a queued message whose sessionMode the agent does not list is dropped alone instead of blocking every later delivery (getpaseo/paseo#12768)"
+target = "desktop-build-14"
+status = "carried"
+upstream = "https://github.com/getpaseo/paseo/pull/12797"
+trial_required = false
+order = 146
+notes = "2026-12-17 Fork 14 fix PR https://github.com/frdminc/paseo/pull/33 @ cf30ec5813f7d359dc127f84d8ff2ae6b2e5a708, merged to frdminc/paseo:main as 567f89c3b. Replaces the upstream-commit backport paseo-upstream-invalid-session-mode-drop (dropped). Drop once a release that contains upstream #12797 becomes the fork base."
+
+[[pick]]
+id = "paseo-dispatch-failure-human-only-hold-retry"
+component = "paseo"
+repo = "frdminc/paseo"
+pr = 34
+expected_head = "6dbb999d1016afa2bab29a7773cf92aa82d7afe4"
+intent = "hold only human prompts on dispatch failure and retry non-human peer/system messages with bounded backoff (5 s, 15 s, 45 s) plus a sender notice"
+target = "desktop-build-14"
+status = "carried"
+upstream = "https://github.com/getpaseo/paseo/pull/13738"
+trial_required = false
+order = 147
+notes = "2026-12-17 Fork 14 fix PR https://github.com/frdminc/paseo/pull/34 @ 6dbb999d1016afa2bab29a7773cf92aa82d7afe4, merged to frdminc/paseo:main as daee5fad2. Fixes dispatch-failure stranding of peer messages in delivery.ts (docs/agent-operations-roadmap.md Plan C open item 2). Upstream PR getpaseo/paseo#13738 is open."
+
+[[pick]]
+id = "paseo-send-system-origin"
+component = "paseo"
+repo = "frdminc/paseo"
+pr = 35
+expected_head = "c5669ad73c3a9a9598b7a8ca85d444f0fb1b39e7"
+intent = "non-human system origin for sends with no sending agent: paseo send --origin <label>, PASEO_SEND_ORIGIN and MCP origin, so scripts, launchd and Hermes sends are not Stop-held"
+target = "desktop-build-14"
+status = "carried"
+upstream = "https://github.com/getpaseo/paseo/pull/13740"
+trial_required = false
+order = 148
+notes = "2026-12-17 Fork 14 feature PR https://github.com/frdminc/paseo/pull/35 @ c5669ad73c3a9a9598b7a8ca85d444f0fb1b39e7, merged to frdminc/paseo:main as bf0ec3e4b. Precedence: explicit --origin, then PASEO_AGENT_ID, then PASEO_SEND_ORIGIN, then human. Plan C open item 1; ADE senders adopt the flag after it ships. Upstream PR getpaseo/paseo#13740 is open."
