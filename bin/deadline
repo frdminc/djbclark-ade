@@ -577,7 +577,19 @@ def _inspect_owner(owner: str) -> tuple[int, object | None, str, bool]:
         try:
             return 0, pc.PaseoClient(timeout=30).inspect_agent(owner, cli_shape=True), "", False
         except pc.AgentNotFoundError as e:
-            return 1, None, str(e)[:120], owner in str(e)
+            if owner in str(e):   # the WS lookup names the id
+                return 1, None, str(e)[:120], True
+            # the MCP form carries no id ("get_agent_status: not found"; a renamed tool says the same): ask the daemon's own
+            # lookup, which names the agent it could not find, and take only that answer as final
+            try:
+                client = pc.PaseoClient(timeout=30)
+                with client._ws() as ws:
+                    ws.fetch_agent(owner, timeout=30)
+            except pc.AgentNotFoundError as e2:
+                return 1, None, str(e2)[:120], owner in str(e2)
+            except Exception as e2:  # noqa: BLE001  no WS transport, unreachable, refused: nothing is proven
+                return 1, None, str(e2)[:120], False
+            return 1, None, str(e)[:120], False   # the second lookup found it: the first was wrong
         except pc.DaemonError as e:
             return 1, None, str(e)[:120], False
     rc, info, err = _paseo_json("agent", "inspect", owner, "--json", timeout=30)
@@ -617,7 +629,9 @@ def relay_rc(owner: str, text: str) -> tuple[int, str]:
         # live successor) or nonexistent makes the refusal terminal; anything else keeps the normal retry schedule.
         rc, info, err, missing = _inspect_owner(owner)
         dead = missing or (rc == 0 and isinstance(info, dict) and info.get("Archived") is True)
-        return (REFUSED if dead else 2), f"not sent: {decision.reason}"
+        # `final` is the guard's own word that the refusal is permanent (archived, no handoff replaced it); a transfer in progress
+        # ("transferring", "successor pending") leaves it False, and an owner archived mid-handoff keeps retrying until it commits
+        return (REFUSED if missing or (dead and getattr(decision, "final", False)) else 2), f"not sent: {decision.reason}"
     if decision is not None and decision.action == "redirect":
         owner = decision.target
     rc, info, err, missing = _inspect_owner(owner)
@@ -737,9 +751,9 @@ def stamp_path() -> Path:
 
 
 def read_stamp() -> float | None:
-    """When the previous real sweep pass started, or None (never ran here, or unreadable: treated as a backlog host)."""
+    """When the previous real sweep pass STARTED, or None (never ran here, or unreadable: treated as a backlog host)."""
     try:
-        return float(stamp_path().read_text().strip())
+        return min(float(stamp_path().read_text().strip()), now())   # a stamp from the future (a clock step) counts as now
     except (OSError, ValueError):
         return None
 
@@ -759,11 +773,12 @@ def is_stale(rec: dict, n: float) -> bool:
     was never visible to any sweeper (the timer or the machine was down), so its news is fresh and is announced however long
     ago it passed; only a deadline that passed before that pass (so an enforcer that ran then left it alone), or with no previous
     pass on record (the first sweep on a host: a backlog), can be stale."""
+    if PASS is None:   # only a sweep pass may quiet-retire: `deadline run` watches its own record continuously, so a gap there is sleep
+        return False
     cut = stale_s()
     if cut <= 0 or overdue_s(rec, n) <= cut:
         return False
-    last = PASS.last_sweep if PASS is not None else None
-    return last is None or expiry_at(rec) <= last
+    return PASS.last_sweep is None or expiry_at(rec) <= PASS.last_sweep
 
 
 def claim_worker_slot() -> int | None:
@@ -818,7 +833,8 @@ def retry_recovery(rec: dict, dry: bool) -> str | None:
     if not rv.get("deferred") and age < 30:
         return None   # a worker was just started for it
     cut = stale_s()
-    if cut > 0 and age > cut:   # an orphan from long ago (a worker that never claimed it): days-old news, drop it quietly
+    if cut > 0 and age > cut and not rv.get("deferred"):   # an orphan from long ago (a worker that never claimed it): drop it quietly;
+        # a DEFERRED order is real news the summary ping promised, however long it waited, so it is never aged out
         if not dry:
             rv.update(state="done", claimed=True, suppressed="stale backlog", outcome=["unclaimed recovery older than the stale cutoff: dropped quietly"])
             save(rec)
@@ -1574,10 +1590,12 @@ def sweep_once(dry: bool, agents: bool, agents_now: bool) -> list[dict]:
     for a later pass (new expiries are served before retries), each is logged, and ONE summary ping says how many."""
     global PASS
     PASS = Pass(env_count("DEADLINE_MAX_NOTICES", 5), read_stamp())
+    began = now()
     try:
         results = _sweep_records(dry, agents, agents_now)
-        if not dry:
-            write_stamp(now())
+        recs = [r for r in results if r["name"] != "(agents)"]
+        if not dry and not (recs and all(r["action"].startswith("error:") for r in recs)):
+            write_stamp(began)   # the pass START; a pass where every record errored enforced nothing and does not count
             if PASS.deferred:
                 k = len(PASS.deferred)
                 send_agent_alerts([{"id": "-", "text": "", "ping": f"deadline sweep: {k} more notice{'' if k == 1 else 's'} deferred "

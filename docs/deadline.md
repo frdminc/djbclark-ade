@@ -138,8 +138,11 @@ On 2026-12-17 the sweep timer was installed on `vps-hub` for the first time. The
 
 1. **Staleness cutoff** (`DEADLINE_STALE`, default `24h`; `0` turns it off). A `running` record is stale when its deadline (budget
    plus extensions, or the heartbeat timeout if that came first) passed longer ago than the cutoff **and a sweeper had its chance**:
-   the deadline passed before the start of the previous sweep pass (`.sweep-stamp` in the state directory, written at the end of
-   every real pass), or there is no previous pass on record (the first sweep on a host is a backlog). A deadline that passed after
+   the deadline passed before the start of the previous sweep pass (`.sweep-stamp` in the state directory: the pass START time,
+   written once a real pass finishes, not advanced by a pass in which every record errored, and clamped to now if a clock step put
+   it in the future), or there is no previous pass on record (the first sweep on a host is a backlog). **Only a sweep pass may
+   quiet-retire**: `deadline run` checks its own record outside any pass, so a run whose machine slept past the cutoff still gets
+   its stop and its notice. A deadline that passed after
    the previous pass began was never visible to any sweeper (the timer or the machine was down), so it is announced as news however
    long ago it passed. A stale record is retired as state `abandoned` with one `abandoned (stale backlog: overdue Nh, more than
    24h00m)` line in `sweep.log`, and nobody is told: no owner notice, no Hermes ping. This covers an announce-only record (`notify`,
@@ -147,7 +150,8 @@ On 2026-12-17 the sweep timer was installed on `vps-hub` for the first time. The
    verified, still-live process under `kill` or `relay` is still stopped** (SIGTERM, then SIGKILL after the grace): the cutoff
    silences the news, not the enforcement. That stop writes `recovery.suppressed = "stale backlog"` and no ping or notice, unless
    the stop FAILED (`kill-failed` still tells the owner: the process is still running). An unclaimed recovery order older than the
-   cutoff (an orphan of a worker that never started) is dropped quietly the same way. `sweep --dry-run` says `would retire` or
+   cutoff (an orphan of a worker that never started) is dropped quietly the same way; a **deferred** one (see the burst cap) is
+    never aged out, because the summary ping promised it. `sweep --dry-run` says `would retire` or
    `would stop ... (stale backlog: notices suppressed)`. Format: `0` or a duration with a unit and at least `1h` (`36h`, `2d`); a
    bare `24` (which would mean 24 seconds), anything shorter than an hour, or text is ignored with one stderr warning and the
    default is used.
@@ -170,9 +174,12 @@ On 2026-12-17 the sweep timer was installed on `vps-hub` for the first time. The
    `relay_rc` returns `REFUSED` (3), and the worker marks the notice `done` with `refused: true` (`deadline ls --json`:
    `notice_refused`), one attempt and no "owner NOT reached" ping, only when a lookup proves the owner **archived** (also what a
    replaced or handed-off owner with no live successor is) or **nonexistent**: the daemon's structured `AgentNotFoundError` for
-   that very id, or (CLI) a "not found" error that names the id. The guard's own refusals are not trusted as terminal: it also
-   refuses fail-closed on transient conditions ("transferring; retry once handoff commits", "authority unavailable", a lookup
-   error), so after a guard refusal a fresh inspect decides. A missing binary, a renamed tool, a timeout, a pending permission
+   that very id (on the default MCP transport, whose not-found message names no id, the WebSocket `fetch_agent` lookup must
+   confirm it by naming the id; a renamed tool that confirms nothing is not final), or (CLI) a "not found" error that names the
+   id. The guard's refusals are final only when it says so (`Decision.final`: archived with no handoff, or a successor that is
+   archived too); it also refuses fail-closed on transient conditions ("transferring; retry once handoff commits", successor
+   pending, "authority unavailable"), and an owner archived while its handoff is still in progress keeps the retry schedule. After
+   a guard refusal a fresh inspect decides, and a nonexistent owner is final whatever the guard said. A missing binary, a renamed tool, a timeout, a pending permission
    card or an agent that is not idle stay rc 2 and keep the 5-attempt retry.
 
 Bad values of these variables (text, zero, negatives, units on a count) never disable enforcement: each warns once on stderr and

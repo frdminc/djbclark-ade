@@ -1328,7 +1328,7 @@ def test_a_replaced_owner_is_told_through_its_successor(env, monkeypatch):
 
 
 def test_a_refused_owner_gets_nothing(env, monkeypatch):
-    dl = _guarded_deadline(env, monkeypatch, lambda g, o: g.Decision(g.REFUSE, o, "archived and nothing replaced it"))
+    dl = _guarded_deadline(env, monkeypatch, lambda g, o: g.Decision(g.REFUSE, o, "archived and nothing replaced it", final=True))
     _write_native_paseo(env, archived=True)   # the fresh lookup proves it: terminal
     rc, msg = dl.relay_rc("owner-gone", "budget blown")
     assert rc == dl.REFUSED and "archived and nothing replaced it" in msg
@@ -1348,6 +1348,25 @@ def test_a_transient_guard_refusal_is_retried_not_terminal(env, monkeypatch):
     assert "PASEO send" not in (env.log.read_text() if env.log.exists() else "")
 
 
+def test_an_owner_archived_while_its_handoff_is_in_progress_keeps_retrying(env, monkeypatch):
+    """A lead mid-handoff can be archived while the guard still says transferring: only the guard's own final refusal (archived,
+    nothing replaced it) or a nonexistent owner settles the notice; a transfer or pending successor is retried."""
+    _write_native_paseo(env, archived=True)
+    for why in ("lead repo (L1) is transferring; retry once handoff commits",
+                "successor pending: the handoff has not committed"):
+        dl = _guarded_deadline(env, monkeypatch, lambda g, o, why=why: g.Decision(g.REFUSE, o, why))
+        _write_native_paseo(env, archived=True)
+        rc, msg = dl.relay_rc("owner-moving", "budget blown")
+        assert rc == 2 and why in msg, (rc, msg)
+    dl = _guarded_deadline(env, monkeypatch, lambda g, o: g.Decision(g.REFUSE, o, "archived, no handoff", final=True))
+    _write_native_paseo(env, archived=True)
+    assert dl.relay_rc("owner-moving", "x")[0] == dl.REFUSED
+    dl = _guarded_deadline(env, monkeypatch, lambda g, o: g.Decision(g.REFUSE, o, "transferring"))
+    _write_native_paseo(env, inspect_error="Agent not found: owner-moving")
+    monkeypatch.setattr(dl, "_deadline_use_daemon", lambda: False)
+    assert dl.relay_rc("owner-moving", "x")[0] == dl.REFUSED, "a nonexistent owner is final whatever the guard said"
+
+
 class _FakePc:
     """Stand-in for ade_paseo_client on the daemon path."""
 
@@ -1357,8 +1376,9 @@ class _FakePc:
     class AgentNotFoundError(DaemonError, LookupError):
         pass
 
-    def __init__(self, exc):
+    def __init__(self, exc, ws_exc=None):
         self._exc = exc
+        self._ws_exc = ws_exc   # what the WebSocket `fetch_agent` raises (None: it finds the agent)
         outer = self
 
         class PaseoClient:
@@ -1368,7 +1388,27 @@ class _FakePc:
             def inspect_agent(self, agent_id, cli_shape=False):
                 raise outer._exc(agent_id)
 
+            def _ws(self):
+                return outer._ws_cm()
+
         self.PaseoClient = PaseoClient
+
+    def _ws_cm(self):
+        outer = self
+
+        class _Ws:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def fetch_agent(self, agent_id, timeout=None):
+                if outer._ws_exc is not None:
+                    raise outer._ws_exc(agent_id)
+                return {"id": agent_id}
+
+        return _Ws()
 
 
 def test_not_found_is_decided_by_the_lookup_not_by_loose_text(env, inproc, monkeypatch):
@@ -1377,9 +1417,17 @@ def test_not_found_is_decided_by_the_lookup_not_by_loose_text(env, inproc, monke
     pc = _FakePc(lambda aid: _FakePc.AgentNotFoundError(f"agent {aid} not found"))
     monkeypatch.setattr(dl, "_deadline_paseo_client", lambda: pc)
     assert dl._inspect_owner("owner-x")[3] is True, "the daemon proved this very agent does not exist"
-    pc2 = _FakePc(lambda aid: _FakePc.AgentNotFoundError("get_agent_status: not found"))   # a renamed MCP tool / JSON-RPC method
+    # the default MCP transport: its not-found has no id, so the daemon's own WS lookup confirms it
+    pc1 = _FakePc(lambda aid: _FakePc.AgentNotFoundError("get_agent_status: not found"),
+                  lambda aid: _FakePc.AgentNotFoundError(f"agent {aid} not found"))
+    monkeypatch.setattr(dl, "_deadline_paseo_client", lambda: pc1)
+    assert dl._inspect_owner("owner-x")[3] is True, "confirmed by the daemon naming this agent"
+    pc2 = _FakePc(lambda aid: _FakePc.AgentNotFoundError("get_agent_status: not found"))   # a renamed MCP tool: the lookup finds the agent
     monkeypatch.setattr(dl, "_deadline_paseo_client", lambda: pc2)
-    assert dl._inspect_owner("owner-x")[3] is False
+    assert dl._inspect_owner("owner-x")[3] is False, "the WS lookup found it: only the tool was missing"
+    pc2b = _FakePc(lambda aid: _FakePc.AgentNotFoundError("get_agent_status: not found"), lambda aid: _FakePc.DaemonError("no ws"))
+    monkeypatch.setattr(dl, "_deadline_paseo_client", lambda: pc2b)
+    assert dl._inspect_owner("owner-x")[3] is False, "an unconfirmed id-less not-found proves nothing"
     pc3 = _FakePc(lambda aid: _FakePc.DaemonError("daemon refused"))
     monkeypatch.setattr(dl, "_deadline_paseo_client", lambda: pc3)
     assert dl._inspect_owner("owner-x")[3] is False
@@ -1594,12 +1642,14 @@ def test_stale_runaway_is_still_killed_but_nobody_is_told(env):
     assert silent(env)
 
 
-def test_stale_kill_that_fails_still_tells_the_owner(env, inproc):
+def test_stale_kill_that_fails_still_tells_the_owner(env, inproc, monkeypatch):
     dl = inproc
     info = dl.proc_info(1)
     rec = {"name": "stuck-stale", "owner": "owner-1", "pid": 1, "pgid": None, "pid_start": info[0], "pgid_start": None,
            "started": T0 - 30 * HOUR, "last_beat": T0 - 30 * HOUR, "budget_s": 10, "grace_s": 5, "on_expire": "kill", "state": "running"}
     dl.save(rec)
+    monkeypatch.setattr(dl, "PASS", dl.Pass(5, None))   # a sweep pass on a host that never swept: the record is backlog
+    assert dl.is_stale(rec, dl.now())
     assert "KILL FAILED" in dl.step(rec) and len(env.calls("RELAY")) == 1
 
 
@@ -1809,3 +1859,63 @@ def test_missing_owner_is_terminal_but_a_flaky_inspect_is_retried(env, monkeypat
     assert dl.relay_rc("nope", "x")[0] == 2, "a timeout proves nothing about the owner: retried"
     _write_native_paseo(env, pending=[{"id": "card"}])
     assert dl.relay_rc("busy", "x")[0] == 2, "a pending card is transient"
+
+
+def test_deadline_run_never_quiet_retires_its_own_record(env, inproc, monkeypatch):
+    """`deadline run` calls step() for its own record with no sweep pass: a machine that slept more than the cutoff is not a
+    backlog, so the notice and the stop go out (only a sweep pass may quiet-retire)."""
+    dl = inproc
+    monkeypatch.setattr(dl, "PASS", None)
+    rec = {"name": "slept", "owner": "owner-1", "pid": None, "pgid": None, "pid_start": None, "pgid_start": None,
+           "started": T0 - 30 * HOUR, "last_beat": T0 - 30 * HOUR, "budget_s": 10, "grace_s": 5, "on_expire": "notify", "state": "running"}
+    dl.save(rec)
+    assert dl.is_stale(rec, dl.now()) is False
+    out = dl.step(rec)
+    assert "stale" not in out and rec["state"] == "expired", out
+    assert len(env.calls("RELAY")) == 1 and env.calls("PING")
+    monkeypatch.setattr(dl, "PASS", dl.Pass(5, None))
+    rec2 = dict(rec, name="slept2", state="running")
+    dl.save(rec2)
+    assert dl.is_stale(rec2, dl.now()) is True, "the same record inside a sweep pass on a fresh host is backlog"
+
+
+def test_the_stamp_is_the_pass_start_and_a_future_stamp_counts_as_now(env, inproc, monkeypatch):
+    dl = inproc
+    seen = {}
+
+    def slow_pass(dry, agents, agents_now):
+        monkeypatch.setenv("DEADLINE_NOW", str(T0 + 500))   # the pass takes 500 s
+        seen["last"] = dl.PASS.last_sweep
+        return [{"name": "a", "action": "ok"}]
+    monkeypatch.setattr(dl, "_sweep_records", slow_pass)
+    dl.sweep_once(False, False, False)
+    assert dl.read_stamp() == T0, "a deadline that expired DURING the pass is news for the next one"
+    dl.stamp_path().write_text(str(T0 + 99999))
+    assert dl.read_stamp() == T0 + 500, "a stamp from the future (a clock step) is clamped to now"
+
+
+def test_a_pass_where_every_record_errored_does_not_advance_the_stamp(env, inproc, monkeypatch):
+    dl = inproc
+    dl.write_stamp(T0 - 5 * HOUR)
+    monkeypatch.setattr(dl, "_sweep_records", lambda *a: [{"name": "a", "action": "error: boom"}, {"name": "b", "action": "error: boom"}])
+    dl.sweep_once(False, False, False)
+    assert dl.read_stamp() == T0 - 5 * HOUR
+    monkeypatch.setattr(dl, "_sweep_records", lambda *a: [{"name": "a", "action": "error: boom"}, {"name": "b", "action": "ok"}])
+    dl.sweep_once(False, False, False)
+    assert dl.read_stamp() == T0, "one record handled: the pass counts"
+    dl.write_stamp(T0 - 5 * HOUR)
+    monkeypatch.setattr(dl, "_sweep_records", lambda *a: [])
+    dl.sweep_once(False, False, False)
+    assert dl.read_stamp() == T0, "an empty pass is a real pass"
+
+
+def test_a_deferred_notice_is_never_aged_out_by_the_cutoff(env):
+    """Over-cap notices wait for later passes (the summary ping promised them): a wait longer than the cutoff does not drop them."""
+    _expired_batch(env, 4)
+    env.run("sweep", "--no-agents", now=T0 + 20, DEADLINE_MAX_NOTICES="1")
+    assert len(env.calls("RELAY")) == 1
+    deferred = [f"batch-{i:02d}" for i in range(4) if (env.record(f"batch-{i:02d}").get("recovery") or {}).get("deferred")]
+    assert len(deferred) == 3
+    env.run("sweep", "--no-agents", now=T0 + 30 * HOUR, DEADLINE_MAX_NOTICES="3")   # the sweeper was down for a day
+    assert len(env.calls("RELAY")) == 4, "all three deferred notices went out, none dropped as stale"
+    assert not any((env.record(n).get("recovery") or {}).get("suppressed") for n in deferred)
