@@ -1605,15 +1605,18 @@ def sweep_once(dry: bool, agents: bool, agents_now: bool) -> list[dict]:
         results = _sweep_records(dry, agents, agents_now)
         recs = [r for r in results if r["name"] != "(agents)"]
         errored = [r for r in recs if r["action"].startswith("error:")]
-        # a pass counts only if every LIVE record was evaluated: one that errored (terminal records usually do not touch `ps`, so they
-        # prove nothing about the enforcer) was never seen by an enforcer, so a later pass must not read its deadline as backlog
+        # a pass counts when no LIVE record errored, or when at least one live record was evaluated without error (so one record that
+        # errors on every pass, e.g. a legacy record missing `started`, cannot keep a never-stamped host in backlog mode forever). A
+        # live record that errored was never seen by an enforcer, but it does not veto the stamp while others were. A pass where every
+        # live record errored proves nothing and does not advance it (terminal records rarely touch `ps`, so they prove nothing either)
         unseen = [r for r in errored if r.get("state", "running") not in TERMINAL]
-        if not dry and not unseen and not (recs and len(errored) == len(recs)):
+        live_ok = [r for r in recs if r not in errored and r.get("state") is not None and r["state"] not in TERMINAL]
+        if not dry and (not unseen or live_ok) and not (recs and len(errored) == len(recs)):
             write_stamp(began)   # the pass START
-            if PASS.deferred:
-                k = len(PASS.deferred)
-                send_agent_alerts([{"id": "-", "text": "", "ping": f"deadline sweep: {k} more notice{'' if k == 1 else 's'} deferred "
-                                    f"(burst cap {PASS.cap} per pass), sent on the next passes; see sweep.log"}])
+        if not dry and PASS.deferred:   # the summary is independent of the stamp: a pass that errored still deferred notices
+            k = len(PASS.deferred)
+            send_agent_alerts([{"id": "-", "text": "", "ping": f"deadline sweep: {k} more notice{'' if k == 1 else 's'} deferred "
+                                f"(burst cap {PASS.cap} per pass), sent on the next passes; see sweep.log"}])
         return results
     finally:
         PASS = None

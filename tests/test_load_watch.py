@@ -2035,3 +2035,17 @@ def test_linux_default_detection_with_fakes(tmp_path, monkeypatch):
     monkeypatch.setenv("LW_LINUX_CI_DEFAULT", "0")
     monkeypatch.setattr(lw.sys, "platform", "linux")
     assert lw.implicit_ci_default() is False and lw.ci_effective("/x", {}) == ("", None, "none")
+
+
+def test_work_repos_sets_ci_implicit_from_the_real_function(monkeypatch):
+    """`work_repos` itself (not a hand-built row) marks an undecided repo `ci_implicit` on a host whose default is `ci`."""
+    monkeypatch.setenv("LW_LINUX_CI_DEFAULT", "1")
+    _, _, w = _work(monkeypatch, [(100, 1.0)], {"100": 1000}, {"100": "rustc"}, {"100": "/r/sudo"}, {"/r/sudo": "/r/sudo"})
+    assert w["repos"][0]["ci"] is None and w["repos"][0]["ci_implicit"] is True
+    monkeypatch.setenv("LW_LINUX_CI_DEFAULT", "0")
+    _, _, w = _work(monkeypatch, [(100, 1.0)], {"100": 1000}, {"100": "rustc"}, {"100": "/r/sudo"}, {"/r/sudo": "/r/sudo"})
+    assert w["repos"][0]["ci_implicit"] is False
+    monkeypatch.setenv("LW_LINUX_CI_DEFAULT", "1")
+    rows = {"/r/sudo": ["local", "", "2026-12-17"]}
+    _, _, w = _work(monkeypatch, [(100, 1.0)], {"100": 1000}, {"100": "rustc"}, {"100": "/r/sudo"}, {"/r/sudo": "/r/sudo"}, rows=rows)
+    assert w["repos"][0]["ci"] is not None and w["repos"][0]["ci_implicit"] is False

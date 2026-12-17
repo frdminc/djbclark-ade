@@ -1917,6 +1917,63 @@ def test_a_pass_where_every_record_errored_does_not_advance_the_stamp(env, inpro
     assert dl.read_stamp() == T0, "an empty pass is a real pass"
 
 
+def _healthy_rec(name="fine"):
+    return {"name": name, "owner": "owner-1", "pid": None, "pgid": None, "pid_start": None, "pgid_start": None,
+            "started": T0, "last_beat": T0, "budget_s": 100000, "grace_s": 5, "on_expire": "notify", "state": "running"}
+
+
+def _legacy_rec(name="legacy"):
+    # passes `valid()` (numeric `started`/`budget_s`) but a non-numeric `heartbeat_s` raises TypeError in `expiry_at` on every pass
+    # (a record missing `started` is quarantined by `load` as corrupt instead, so it never reaches the error path)
+    return {"name": name, "owner": "owner-1", "started": T0, "last_beat": T0, "budget_s": 10, "heartbeat_s": "soon", "grace_s": 5,
+            "on_expire": "notify", "state": "running"}
+
+
+def test_sweep_records_marks_an_erroring_record_with_its_state(env, inproc):
+    """The real `_sweep_records` (not stubbed) puts `state` on the error row, so sweep_once can tell a live record from a terminal one."""
+    dl = inproc
+    dl.save(_legacy_rec())
+    rows = dl._sweep_records(False, False, False)
+    row = next(r for r in rows if r["name"] == "legacy")
+    assert row["action"].startswith("error: TypeError") and row["state"] == "running", row
+
+
+def test_never_stamped_host_with_one_erroring_and_one_healthy_live_record_gets_stamped(env, inproc):
+    dl = inproc
+    assert dl.read_stamp() is None
+    dl.save(_legacy_rec())
+    dl.save(_healthy_rec())
+    dl.sweep_once(False, False, False)
+    assert dl.read_stamp() == T0, "a healthy live record was evaluated: the pass counts, so the host leaves backlog mode"
+
+
+def test_never_stamped_host_where_every_live_record_errors_stays_unstamped(env, inproc):
+    dl = inproc
+    dl.save(_legacy_rec("l1"))
+    dl.save(_legacy_rec("l2"))
+    dl.sweep_once(False, False, False)
+    assert dl.read_stamp() is None
+
+
+def test_deferred_summary_is_sent_even_when_a_live_record_errored(env, inproc, monkeypatch):
+    dl = inproc
+    sent = []
+    monkeypatch.setattr(dl, "send_agent_alerts", lambda alerts: sent.extend(alerts))
+
+    def stub(dry, agents, agents_now):
+        dl.PASS.deferred.append(("x", "expired"))
+        dl.PASS.deferred.append(("y", "expired"))
+        return [{"name": "a", "action": "error: boom", "state": "running"}]
+    monkeypatch.setattr(dl, "_sweep_records", stub)
+    dl.write_stamp(T0 - 5 * HOUR)
+    dl.sweep_once(False, False, False)
+    assert dl.read_stamp() == T0 - 5 * HOUR, "the pass did not count"
+    assert len(sent) == 1 and "2 more notices deferred" in sent[0]["ping"], sent
+    sent.clear()
+    dl.sweep_once(True, False, False)   # a dry run sends nothing
+    assert sent == []
+
+
 def test_prune_keeps_a_terminal_record_that_still_owes_a_notice(env, inproc, monkeypatch):
     dl = inproc
     base = {"owner": "o", "started": T0 - 30 * 86400, "budget_s": 10, "ended": T0 - 20 * 86400}
