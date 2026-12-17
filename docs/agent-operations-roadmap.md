@@ -77,7 +77,7 @@ queue-age observer alongside it. The Paseo repo lead owns the daemon fixes and q
 doorbell and queue-age observer. It must not blindly resend, click the UI, or cancel an active run.
 
 **Status 2026-12-17 (LEAD djbclark-ade 62c08694, smoke test on vps-hub).** Fork picks `frdminc/paseo#18` and `#19` are
-merged to the fork's main and live in "djbclark fork 13" (0.21.1, `features.queueReadinessApi=true`) on vps-hub and mac.
+merged to the fork's main and live in "djbclark fork 13" (0.21.1, `features.queueReadinessApi=true`) on vps-hub and mac (mac verified by a `paseo agent queue --json` readiness readback, not by the smoke test).
 Upstream treats the Stop hold as intended: `getpaseo/paseo#12576` is still open, and the readiness API is fork-only. A
 live test queued two messages behind a running turn and then pressed Stop. The agent-sent one (`sender.kind=agent_message`)
 was delivered as soon as the agent went idle, with no click. The one sent with no `PASEO_AGENT_ID` (`sender.kind=user`)

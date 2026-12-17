@@ -241,7 +241,7 @@ The weakness is accepted (docs/threat-model.md section 5 item 9; docs/code-revie
    whereas aged Class 1 (`120 s`) and Class 2 (`240–300 s`, batched) requests promote only to cooperative
    tool-boundary soft steer (or ADE's `PostToolUse` doorbell on non-steerable providers, never destructive
    `session.interrupt()`) when no pending card or `ade.nosteer_until` lease holds (`2026-12-10`,
-   [the messaging policy](docs/messaging-architecture.md); live in Paseo fork 13 on vps-hub and mac, smoke-tested 2026-12-17: an agent-sent message now drains after a Stop with no GUI up-arrow click, but a send with no `PASEO_AGENT_ID` (scripts, launchd, Hermes) still counts as a human prompt and stays held after a Stop until the fork adds a non-human origin flag).
+   [the messaging policy](docs/messaging-architecture.md); fork 13 on vps-hub and mac carries the daemon queue/readiness picks; a 2026-12-17 vps-hub smoke test showed only that an agent-sent message now drains after a Stop with no GUI up-arrow click (the aged soft-steer promotion and doorbell are not yet tested), but a send with no `PASEO_AGENT_ID` (scripts, launchd, Hermes) still counts as a human prompt and stays held after a Stop until the fork adds a non-human origin flag).
    Route a 30-minute operator-facing SLA breach to the standing watcher first. Local control exceptions,
    permission boundaries and retry details are in [the messaging policy](docs/messaging-architecture.md)
    and [orchestration practices, section 5a](docs/orchestration-practices.md#5a-messages-between-agents-agentsmd-order-10-re-based-2026-11-09).

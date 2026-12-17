@@ -108,7 +108,18 @@ GOOD_SHA = "a" * 40
 def test_shipped_registry_is_valid():
     entries = fp.load_registry()
     by_id = {e["id"]: e for e in entries}
-    assert len(by_id) == 73
+    assert len(by_id) == 75
+    upstream_backports = {
+        "paseo-upstream-invalid-session-mode-drop": ("657e94e8ebcb6fe50040cacfe29050bfad94b9bd", 144, False),
+        "paseo-upstream-durable-agent-subscriptions": ("b97d21a7dfac3c1035f13ea607c42ca8d6def5b4", 145, True),
+    }
+    for pick_id, (commit, order, trial) in upstream_backports.items():
+        pick = by_id[pick_id]
+        assert pick["commit"] == commit
+        assert pick["status"] == "queued"
+        assert pick["targets"] == ["desktop-build-14"]
+        assert pick["order"] == order
+        assert pick["trial_required"] is trial
     hermes_timeout = by_id["paseo-hermes-acp-startup-timeout"]
     assert hermes_timeout["repo"] == "frdminc/paseo"
     assert hermes_timeout["pr"] == 30
