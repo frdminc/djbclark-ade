@@ -163,7 +163,7 @@ export class DraftStore {
   prune(cards) {
     const live = new Set(cards.filter((c) => c.status === "open").map(cardKey));
     let dropped = 0;
-    for (const k of [...this.#drafts.keys()]) {
+    for (const k of this.#drafts.keys()) {
       if (!live.has(k)) {
         this.#drafts.delete(k);
         dropped += 1;

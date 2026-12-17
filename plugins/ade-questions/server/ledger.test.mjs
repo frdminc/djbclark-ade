@@ -555,3 +555,16 @@ test("L6: a bad producer_key is never echoed in the rejected receipt", () => {
   }
   assert.throws(() => ledger.pragma("journal_mode; DROP TABLE questions"));
 });
+
+test("snapshot keeps older open questions visible even when >500 newer settled questions exist", () => {
+  const { ledger } = open();
+  const kept = ledger.enqueue(A, { items: [item("open-0")] }).results[0].question_id;
+  for (let i = 0; i < 505; i += 1) {
+    const qid = ledger.enqueue(A, { items: [item(`settled-${i}`)] }).results[0].question_id;
+    ledger.withdraw(A, { question_id: qid });
+  }
+  const snap = ledger.snapshot({ include_settled: true });
+  assert.equal(ledger.openCount(), 1);
+  assert.ok(snap.cards.some((c) => c.question_id === kept && c.status === "open"), "older open question must remain reachable");
+  assert.equal(snap.cards.filter((c) => c.status !== "open").length, 500, "settled history stays bounded at 500");
+});

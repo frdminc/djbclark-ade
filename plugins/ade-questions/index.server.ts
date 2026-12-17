@@ -53,7 +53,8 @@ const EnqueueInput = z
   .object({
     batch_key: z.string().optional(),
     shared_context: z.object({ block_key: z.string(), origin: z.string(), background: z.string().optional(), refs: z.array(z.string()).optional() }).passthrough().optional(),
-    items: z.array(Item).min(1),
+    // Keep Item in the union for LLM schema guidance while letting malformed individual items reach normalizeItem() for per-item rejection (C13).
+    items: z.array(z.union([Item, z.record(z.string(), z.unknown())])).min(1),
   })
   .passthrough();
 

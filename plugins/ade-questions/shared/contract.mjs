@@ -78,7 +78,27 @@ export class QuestionsError extends Error {
 // ---- inert text (C3) ----
 
 // C0 (bar \n and \t), DEL, C1, bidi controls, zero-width characters and BOM.
-const CONTROL_RE = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]/gu;
+function isForbiddenControl(c) {
+  return (
+    c <= 0x08 ||
+    (c >= 0x0b && c <= 0x1f) ||
+    (c >= 0x7f && c <= 0x9f) ||
+    c === 0x061c ||
+    (c >= 0x200b && c <= 0x200f) ||
+    (c >= 0x202a && c <= 0x202e) ||
+    (c >= 0x2060 && c <= 0x2064) ||
+    (c >= 0x2066 && c <= 0x2069) ||
+    c === 0xfeff
+  );
+}
+
+function stripControls(s) {
+  let out = "";
+  for (let i = 0; i < s.length; i += 1) {
+    if (!isForbiddenControl(s.charCodeAt(i))) out += s[i];
+  }
+  return out;
+}
 
 function replaceLoneSurrogates(s) {
   let out = "";
@@ -99,7 +119,7 @@ function replaceLoneSurrogates(s) {
 /** Strip control and bidi characters. Result is plain data: nothing in the contract ever renders it as HTML or Markdown. */
 export function sanitizeBlock(value) {
   // Line breaks first: CR, CRLF, LS and PS become \n BEFORE control stripping, so a lone CR never glues two words together.
-  return replaceLoneSurrogates(String(value)).replace(/\r\n?|\u2028|\u2029/g, "\n").replace(CONTROL_RE, "").trim();
+  return stripControls(replaceLoneSurrogates(String(value)).replace(/\r\n?|\u2028|\u2029/g, "\n")).trim();
 }
 
 export function sanitizeLine(value) {

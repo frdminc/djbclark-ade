@@ -86,6 +86,20 @@ test("B2: collectFleet pages through every page and reports the ledger's open qu
   assert.equal(view.counts.agents, 3);
 });
 
+test("collectFleet preserves daemon status='error' so buildFleetView places the agent in needs_action.machine_errors", async () => {
+  const ledger = mk();
+  const paseo = fakePaseo({ pages: [[{ id: "ok1", title: "Fine", status: "idle" }, { id: "err1", title: "Broken", status: "error" }]] });
+  const fleet = await collectFleet({ paseo, ledger, now: 10 });
+  const errRow = fleet.agents.find((a) => a.agent_id === "err1");
+  assert.deepEqual(errRow?.error, { source: "daemon" });
+  const view = buildFleetView({ agents: fleet.agents, feeds: fleet.feeds, now: fleet.now, openQuestions: fleet.open_questions });
+  assert.equal(view.counts.needs_action, 1);
+  assert.equal(view.buckets.needs_action.machine_errors.length, 1);
+  assert.equal(view.buckets.needs_action.machine_errors[0].agent_id, "err1");
+  assert.equal(view.buckets.needs_action.machine_errors[0].reason, "error");
+  assert.equal(view.buckets.idle_closed.length, 1);
+});
+
 test("B2: a failing later page marks the agents feed unavailable instead of presenting a partial roster as a count", async () => {
   const ledger = mk();
   const paseo = fakePaseo({ pages: [[{ id: "x1" }], new Error("boom")] });

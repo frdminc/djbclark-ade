@@ -36,7 +36,14 @@ export async function collectFleet({ paseo, ledger, now = Date.now() }) {
     for (let page = 0; page < FLEET_MAX_PAGES; page += 1) {
       const res = await paseo.agents.list({ page: { limit: FLEET_PAGE_LIMIT, ...(cursor ? { cursor } : {}) } });
       for (const { agent } of res?.entries ?? []) {
-        agents.push({ host_server_id: ledger.hostServerId, agent_id: agent.id, title: agent.title ?? agent.id, status: agent.status ?? "idle" });
+        const status = agent.status ?? "idle";
+        agents.push({
+          host_server_id: ledger.hostServerId,
+          agent_id: agent.id,
+          title: agent.title ?? agent.id,
+          status,
+          ...(status === "error" ? { error: { source: "daemon" } } : {}),
+        });
       }
       if (!res?.pageInfo?.hasMore || !res.pageInfo.nextCursor) {
         feeds.agents = { status: "ok" };

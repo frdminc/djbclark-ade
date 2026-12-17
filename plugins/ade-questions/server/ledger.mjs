@@ -856,9 +856,16 @@ export class Ledger {
 
   /** Everything the central screen needs, as plain data (rendered inert by the client). Never includes provenance secrets. */
   snapshot({ include_settled = true } = {}) {
-    const rows = this.#db
-      .prepare(`SELECT * FROM questions ${include_settled ? "" : "WHERE status='open'"} ORDER BY created_at DESC, question_id LIMIT 500`)
+    // Always return every open question so settled history never crowds out an unanswered item; bound settled history separately.
+    const openRows = this.#db
+      .prepare("SELECT * FROM questions WHERE status='open' ORDER BY created_at DESC, question_id")
       .all();
+    const settledRows = include_settled
+      ? this.#db
+          .prepare("SELECT * FROM questions WHERE status!='open' ORDER BY updated_at DESC, created_at DESC, question_id LIMIT 500")
+          .all()
+      : [];
+    const rows = [...openRows, ...settledRows];
     const cards = rows.map((q) => {
       const ctx = q.context_hash
         ? parse(this.#db.prepare("SELECT canonical_json AS c FROM context_blocks WHERE host_server_id=? AND producer_lineage=? AND context_hash=?").get(q.host_server_id, q.producer_lineage, q.context_hash)?.c)

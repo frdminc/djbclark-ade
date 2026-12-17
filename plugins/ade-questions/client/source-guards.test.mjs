@@ -25,6 +25,14 @@ test("M2: the screen renders refs, age, digest, a guidance input and wires focus
 
 test("the plugin's shipped source is ASCII-safe in .mjs files (no raw bidi or invisible characters)", () => {
   for (const f of ["../shared/contract.mjs", "../client/view-model.mjs", "../server/ledger.mjs", "../server/adapters.mjs", "../server/wake.mjs", "../server/tools.mjs", "../server/attestation.mjs"]) {
-    assert.ok(!/[^\x00-\x7f]/.test(read(f)), f);
+    const text = read(f);
+    for (let i = 0; i < text.length; i += 1) {
+      assert.ok(text.charCodeAt(i) <= 0x7f, `${f} offset ${i}`);
+    }
   }
+});
+
+test("enqueue tool schema defers per-item rejection to the ledger instead of failing the whole batch on one malformed item", () => {
+  const src = read("../index.server.ts");
+  assert.match(src, /items:\s*z\.array\(z\.union\(\[Item,\s*z\.record\(z\.string\(\),\s*z\.unknown\(\)\)\]\)\)\.min\(1\)/);
 });
