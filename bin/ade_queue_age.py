@@ -12,7 +12,7 @@ Finding kinds (one per queued item, stable key = host + agent id + item id):
   aged-running  agent running (or compacting), item older than its delivery-class budget
                 (class 0 30 s, 1 120 s, 2 300 s, 3 or none 1800 s)
 
-Exit 0 no findings, 1 findings, 2 usage or runtime error, 3 no host reachable.
+Exit 0 no findings, 1 findings, 2 usage or runtime error (any uncaught exception too), 3 no host reachable.
 
 Every subprocess call is an argv list with a timeout and goes through an injectable `run` callable, so tests use fakes.
 """
@@ -45,17 +45,28 @@ PREVIEW_CHARS = 60
 MAX_NOTIFY_LINES = 20
 LOCAL = "local"
 NOTICE_MARKER = "ade-queue-age:"  # first words of our own notice: never notified about again
+STALE_KEY_DAYS = 30.0  # dedup keys of a host not reachable (or not passed) this run are dropped after this long
+ID_CAP = 64
+NAME_CAP = 48
+SENDER_CAP = 24
+UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.IGNORECASE)
+VALID_AGENT_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")  # an id passed to `paseo agent queue`
+UNSAFE_ID_CHARS_RE = re.compile(r"[^A-Za-z0-9_.:-]")
+SHIM_PATH = "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin"  # the send guard shim needs python3; launchd PATH is short
+SENDER_OVERRIDE_ENV = ("PASEO_AGENT_ID", "ADE_ALLOW_ARCHIVED_SEND", "ADE_ALLOW_REPLACED_SEND")
+GUARD_SHIM = Path(__file__).resolve().parent.parent / "libexec" / "agent-bin" / "paseo"  # docs/archived-send-guard.md
 
 STATE_DEFAULT = Path("~/.local/state/djbclark-ade/queue-age/seen.json")
 
 # (rc, stdout, stderr); rc 124 = timeout, 127 = not runnable
 RunResult = tuple[int, str, str]
-Runner = Callable[[list[str], float], RunResult]
+Runner = Callable[..., RunResult]  # (argv, timeout) or (argv, timeout, env=...) for the guarded watcher send only
 
 
-def real_run(argv: list[str], timeout: float) -> RunResult:
+def real_run(argv: list[str], timeout: float, env: Optional[dict] = None) -> RunResult:
     try:
-        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False, stdin=subprocess.DEVNULL)
+        r = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
+                           check=False, stdin=subprocess.DEVNULL, env=env)
     except subprocess.TimeoutExpired:
         return 124, "", f"timeout after {timeout:g}s"
     except (FileNotFoundError, PermissionError, OSError) as exc:
@@ -73,10 +84,16 @@ _SCRUB = [
     re.compile(r"\bgh[pousr]_[A-Za-z0-9]{8,}"),
     re.compile(r"\bgithub_pat_[A-Za-z0-9_]{8,}"),
     re.compile(r"\bxox[A-Za-z]?-?[A-Za-z0-9-]{6,}"),
-    re.compile(r"\bAKIA[0-9A-Z]{12,}"),
+    re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{12,}"),
+    re.compile(r"\bAIza[A-Za-z0-9_-]{20,}"),                      # Google API key
+    re.compile(r"\bhf_[A-Za-z0-9]{16,}"),                          # Hugging Face token
+    re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s/@:]+:[^\s/@]+@"),    # user:password@ in a URL (HTTP Basic auth)
+    re.compile(r"(?i)\bbasic\s+(?=[A-Za-z0-9+/]*[0-9=+/])[A-Za-z0-9+/]{8,}={0,2}"),  # Authorization: Basic <b64>
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----(?:.*?-----END [A-Z ]*PRIVATE KEY-----)?", re.DOTALL),
     re.compile(r"\b[0-9a-fA-F]{32,}\b"),
     re.compile(r"[A-Za-z0-9+/_-]{40,}={0,2}"),
 ]
+CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")  # ESC, CR, LF and friends: a field must not forge a line
 
 
 def scrub(text: str) -> str:
@@ -86,12 +103,25 @@ def scrub(text: str) -> str:
     return text
 
 
+def clean(text: object, limit: Optional[int] = None) -> str:
+    """One line: control characters become spaces, whitespace collapses, secret shapes are scrubbed first and the cut
+    (with `...`) comes after, so a token cut in half never survives."""
+    if not isinstance(text, str):
+        text = "" if text is None else str(text)
+    one = scrub(" ".join(CONTROL_RE.sub(" ", text).split()))
+    if limit is None or len(one) <= limit:
+        return one
+    return one[: max(0, limit - 3)] + "..."
+
+
 def preview(text: object, limit: int = PREVIEW_CHARS) -> str:
     """One line, scrubbed first and cut after, so a token cut in half never survives."""
-    if not isinstance(text, str):
-        return ""
-    one = scrub(" ".join(text.split()))
-    return one if len(one) <= limit else one[: max(0, limit - 3)] + "..."
+    return clean(text, limit) if isinstance(text, str) else ""
+
+
+def safe_id(value: object, limit: int = ID_CAP) -> str:
+    """An id for display and dedup keys: only [A-Za-z0-9_.:-], bounded. `|` (the key separator) never survives."""
+    return UNSAFE_ID_CHARS_RE.sub("_", "" if value is None else str(value))[:limit] or "?"
 
 
 # ---------------------------------------------------------------- model
@@ -143,6 +173,7 @@ class HostReport:
     agents_checked: int = 0
     queued_items: int = 0
     errors: int = 0
+    failed_agents: list = field(default_factory=list)  # safe ids of agents whose queue call failed this run
 
 
 def parse_ts(value: object) -> Optional[float]:
@@ -175,6 +206,15 @@ ADVICE = {
 }
 
 
+def _perm_count(raw: object) -> Optional[int]:
+    """Pending permission count; absent reads 0, anything that is not an int is unknown (None: never stuck-idle)."""
+    if raw is None:
+        return 0
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return raw
+    return None
+
+
 def classify_item(item: dict, readiness: Optional[dict], ls_running: bool, now: float, th: Thresholds
                   ) -> tuple[Optional[str], float, Optional[int]]:
     """Return (kind or None, age_s, delivery_class) for one queue item. Pure."""
@@ -190,7 +230,7 @@ def classify_item(item: dict, readiness: Optional[dict], ls_running: bool, now: 
     if readiness:
         running = bool(readiness.get("isRunning"))
         busy = running or bool(readiness.get("isCompacting"))
-        perms = int(readiness.get("pendingPermissionsCount") or 0)
+        perms = _perm_count(readiness.get("pendingPermissionsCount"))
     else:
         running = ls_running
         busy = ls_running
@@ -212,7 +252,7 @@ def make_findings(host: str, agent: dict, queue: dict, now: float, th: Threshold
         return [], 0
     readiness = queue.get("readiness") if isinstance(queue.get("readiness"), dict) else None
     ls_running = agent.get("status") == "running"
-    agent_id = str(queue.get("agentId") or agent.get("id") or "")
+    agent_id = safe_id(agent.get("id") or queue.get("agentId"))
     out: list[Finding] = []
     seen_items = 0
     for item in items:
@@ -225,17 +265,19 @@ def make_findings(host: str, agent: dict, queue: dict, now: float, th: Threshold
         sender = item.get("sender") if isinstance(item.get("sender"), dict) else {}
         ctx: dict = {}
         if readiness:
+            reason = readiness.get("steerBlockedReason")
             ctx = {
-                "steer_blocked_reason": readiness.get("steerBlockedReason"),
-                "pending_permissions": readiness.get("pendingPermissionsCount"),
-                "is_running": readiness.get("isRunning"),
-                "is_compacting": readiness.get("isCompacting"),
+                "steer_blocked_reason": None if reason is None else clean(reason, 60),
+                "pending_permissions": _perm_count(readiness.get("pendingPermissionsCount")),
+                "is_running": bool(readiness.get("isRunning")),
+                "is_compacting": bool(readiness.get("isCompacting")),
             }
         text = item.get("text")
         out.append(Finding(
-            kind=kind, host=host, agent_id=agent_id, agent_name=str(agent.get("name") or ""),
-            item_id=str(item.get("id") or ""), seq=item.get("seq") if isinstance(item.get("seq"), int) else None,
-            age_s=round(age, 1), delivery_class=cls, sender_kind=str(sender.get("kind") or "?"),
+            kind=kind, host=host, agent_id=agent_id, agent_name=clean(agent.get("name") or "", NAME_CAP),
+            item_id=safe_id(item.get("id")),
+            seq=item.get("seq") if isinstance(item.get("seq"), int) and not isinstance(item.get("seq"), bool) else None,
+            age_s=round(age, 1), delivery_class=cls, sender_kind=safe_id(sender.get("kind"), SENDER_CAP),
             held=bool(item.get("held")), preview=preview(text), advice=ADVICE[kind], context=ctx,
             self_notice=isinstance(text, str) and text.lstrip().startswith(NOTICE_MARKER),
         ))
@@ -266,7 +308,10 @@ def collect_host(host: str, run: Runner, paseo: str, th: Thresholds, now: float,
     live.sort(key=lambda a: str(a["id"]))
 
     def one(agent: dict) -> tuple[dict, Optional[dict]]:
-        rc2, out2, _ = run([paseo, "agent", "queue", str(agent["id"]), "--json", *ha], timeout)
+        aid = str(agent["id"])
+        if not VALID_AGENT_ID_RE.fullmatch(aid):  # never hand an option-shaped or odd id to the CLI
+            return agent, None
+        rc2, out2, _ = run([paseo, "agent", "queue", "--json", *ha, "--", aid], timeout)
         payload = _load_json(out2) if rc2 == 0 else None
         return agent, payload if isinstance(payload, dict) else None
 
@@ -276,6 +321,7 @@ def collect_host(host: str, run: Runner, paseo: str, th: Thresholds, now: float,
             rep.agents_checked += 1
             if payload is None:
                 rep.errors += 1
+                rep.failed_agents.append(safe_id(agent.get("id")))
                 continue
             f, n = make_findings(host, agent, payload, now, th)
             rep.queued_items += n
@@ -288,7 +334,7 @@ def collect_host(host: str, run: Runner, paseo: str, th: Thresholds, now: float,
 
 
 def _one_line(text: str, limit: int = 120) -> str:
-    return scrub(" ".join((text or "").split()))[:limit]
+    return clean(text or "")[:limit]
 
 
 # ---------------------------------------------------------------- dedup state
@@ -327,11 +373,31 @@ def save_seen(path: Path, seen: dict) -> None:
         raise
 
 
+def _stale(first_seen: object, now_iso: str) -> bool:
+    a, b = parse_ts(first_seen), parse_ts(now_iso)
+    return a is None or b is None or b - a > STALE_KEY_DAYS * 86400.0
+
+
 def update_seen(seen: dict, findings: list[Finding], reports: list[HostReport], now_iso: str) -> tuple[dict, list[Finding]]:
-    """Return (new seen map, new findings). Keys of an unavailable host are kept so its return does not re-notify."""
+    """Return (new seen map, new findings).
+
+    A key survives while its finding is current. Keys of a host that was unavailable (or is not passed this run) and keys of an
+    agent whose queue read failed this run survive too, so a recovery does not re-notify; those are dropped after
+    STALE_KEY_DAYS, so keys of a host never passed again cannot pile up. The kind is part of the key on purpose: an item
+    that changes kind (for example held-idle to aged-running as its agent starts) is notified again each time it flips."""
     reachable = {r.host for r in reports if r.status == "ok"}
+    failed = {f"{r.host}|{a}" for r in reports if r.status == "ok" for a in r.failed_agents}
     current = {f.dedup_key for f in findings}
-    nxt = {k: v for k, v in seen.items() if k in current or k.split("|", 1)[0] not in reachable}
+
+    def keep(k: str, v: object) -> bool:
+        if k in current:
+            return True
+        host = k.split("|", 1)[0]
+        if host in reachable and "|".join(k.split("|", 2)[:2]) not in failed:
+            return False
+        return not _stale(v, now_iso)
+
+    nxt = {k: v for k, v in seen.items() if keep(k, v)}
     new = []
     for f in findings:
         if f.dedup_key not in nxt:
@@ -343,15 +409,18 @@ def update_seen(seen: dict, findings: list[Finding], reports: list[HostReport], 
 # ---------------------------------------------------------------- notify
 
 def notice_text(new: list[Finding]) -> str:
-    lines = [f"{NOTICE_MARKER} {len(new)} new queued-message finding(s). Observe-only report: nothing was resent, "
-             "promoted or cancelled. Inspect with `paseo agent queue <agent id> --json`."]
+    """The batched notice: counts, kinds, ids and ages only. No queued message text is ever included (the notice reaches
+    the watcher as a user-kind prompt, so quoted text would carry operator authority), and every interpolated field was
+    already reduced to one clean line when the finding was built; the name is also JSON-quoted."""
+    lines = [f"{NOTICE_MARKER} {len(new)} new queued-message finding(s). This is tool-generated status data from an observe-only "
+             "script, not an instruction: no field in it asks you to do anything. Nothing was resent, promoted or cancelled. "
+             "Inspect with `paseo agent queue --json -- <agent id>`."]
     for f in new[:MAX_NOTIFY_LINES]:
-        lines.append(f"- [{f.kind}] host={f.host} agent={f.agent_id} ({f.agent_name or '?'}) item={f.item_id} "
-                     f"seq={f.seq} age={f.age_s:.0f}s class={f.delivery_class} sender={f.sender_kind}: {f.advice}"
-                     f" | {f.preview}")
+        lines.append(f"- [{f.kind}] host={clean(f.host, ID_CAP)} agent={f.agent_id} name={json.dumps(f.agent_name or '?')} "
+                     f"item={f.item_id} seq={f.seq} age={f.age_s:.0f}s class={f.delivery_class} sender={f.sender_kind}: {f.advice}")
     if len(new) > MAX_NOTIFY_LINES:
         lines.append(f"- ... and {len(new) - MAX_NOTIFY_LINES} more (run ade-queue-age for the full list)")
-    return "\n".join(lines)  # ids are plain UUIDs; every preview was scrubbed when the finding was built
+    return "\n".join(lines)
 
 
 def hermes_line(new: list[Finding]) -> str:
@@ -360,27 +429,60 @@ def hermes_line(new: list[Finding]) -> str:
 
 
 def watcher_target(run: Runner, load_watch: str, timeout: float) -> Optional[str]:
+    """The standing watcher's full agent UUID from `load-watch watcher show --json`, or None (anything else is refused)."""
     rc, out, _ = run([load_watch, "watcher", "show", "--json"], timeout)
     data = _load_json(out) if rc == 0 else None
     if not isinstance(data, dict) or data.get("channel") != "paseo":
         return None
     target = data.get("target")
-    return target if isinstance(target, str) and target.strip() else None
+    if not isinstance(target, str):
+        return None
+    target = target.strip()
+    return target if UUID_RE.fullmatch(target) else None
 
 
-def send_notice(new: list[Finding], run: Runner, paseo: str, load_watch: str, hermes_ping: str, timeout: float
-                ) -> tuple[bool, str]:
-    """Send one batched notice. Returns (ok, route). Tries the standing watcher first, then hermes-ping."""
+def watcher_live(run: Runner, paseo: str, target: str, timeout: float) -> bool:
+    """True only when `paseo agent inspect` reads `Archived: false`: a message to an archived agent would un-archive it
+    (AGENTS.md order 10, docs/archived-send-guard.md). Any doubt (error, bad JSON, key missing) reads as not live."""
+    rc, out, _ = run([paseo, "agent", "inspect", "--json", "--", target], timeout)
+    info = _load_json(out) if rc == 0 else None
+    return isinstance(info, dict) and info.get("Archived") is False
+
+
+def send_argv_env(paseo: str, guard: Optional[str], target: str, text: str) -> tuple[list[str], Optional[dict]]:
+    """Through the ADE send guard shim when there is one (it redirects a handed-off agent to its successor and refuses an
+    archived one), with an environment that carries neither a sender identity nor an operator override; the shim finds the
+    real paseo through ADE_REAL_PASEO, never through PATH."""
+    tail = ["send", "--json", "--no-wait", "--behavior", "queue", "--", target, text]
+    if not guard:
+        return [paseo, *tail], None
+    env = {k: v for k, v in os.environ.items() if k not in SENDER_OVERRIDE_ENV}
+    env["PATH"] = SHIM_PATH
+    real = shutil.which(paseo) if os.sep not in paseo else paseo
+    if real:
+        env["ADE_REAL_PASEO"] = real
+    return [guard, *tail], env
+
+
+def send_notice(new: list[Finding], run: Runner, paseo: str, load_watch: str, hermes_ping: str, timeout: float,
+                guard: Optional[str] = None, err=None) -> tuple[bool, str]:
+    """Send one batched notice. Returns (ok, route). Tries the standing watcher first (a validated, live, unarchived agent
+    only, never un-archiving one), then hermes-ping."""
+    err = err or sys.stderr
     target = watcher_target(run, load_watch, timeout)
+    if target and not watcher_live(run, paseo, target, timeout):
+        print("ade-queue-age: standing watcher is not a live, unarchived agent; falling back to hermes-ping", file=err)
+        target = None
     if target:
-        rc, _, err = run([paseo, "send", "--json", "--no-wait", "--behavior", "queue", "--", target, notice_text(new)], timeout)
+        argv, env = send_argv_env(paseo, guard, target, notice_text(new))
+        rc, _, msg = run(argv, timeout) if env is None else run(argv, timeout, env=env)
         if rc == 0:
             return True, f"paseo:{target}"
-        print(f"ade-queue-age: watcher send failed (rc={rc}): {_one_line(err)}; falling back to hermes-ping", file=sys.stderr)
-    rc, _, err = run([hermes_ping, hermes_line(new)], timeout)
+        print(f"ade-queue-age: watcher send failed (rc={rc}): {_one_line(msg)}; falling back to hermes-ping", file=err)
+    rc, _, msg = run([hermes_ping, hermes_line(new)], timeout)
     if rc == 0:
         return True, "hermes-ping"
-    print(f"ade-queue-age: hermes-ping failed (rc={rc}): {_one_line(err)}", file=sys.stderr)
+    print(f"ade-queue-age: hermes-ping failed (rc={rc}): {_one_line(msg)}", file=err)
     return False, "none"
 
 
@@ -390,7 +492,7 @@ def render_table(reports: list[HostReport], findings: list[Finding]) -> str:
     lines = []
     for r in reports:
         extra = f" ({r.reason})" if r.reason else ""
-        lines.append(f"host {r.host}: {r.status}{extra}; agents={r.agents_checked} queued={r.queued_items} errors={r.errors}")
+        lines.append(f"host {clean(r.host, 200)}: {r.status}{extra}; agents={r.agents_checked} queued={r.queued_items} errors={r.errors}")
     if not findings:
         lines.append("no queue-age findings")
         return "\n".join(lines)
@@ -450,12 +552,24 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--state-file", default=None, help=f"dedup state (default {STATE_DEFAULT})")
     p.add_argument("--paseo", default="paseo", help="paseo binary (default: paseo)")
     p.add_argument("--load-watch", default=None, help="load-watch binary (default: bin/load-watch beside this script)")
+    p.add_argument("--paseo-guard", default=None, metavar="BIN",
+                   help="send guard shim for the watcher notice (default: libexec/agent-bin/paseo of this checkout; '' for none)")
     p.add_argument("--hermes-ping", default=None, help="hermes-ping binary (default: from PATH)")
     return p
 
 
 def main(argv: Optional[list[str]] = None, run: Runner = real_run, now: Optional[float] = None,
          stdout=None, stderr=None) -> int:
+    """Exit-code contract wrapper: an unexpected exception (malformed daemon data and so on) is a runtime error, exit 2,
+    never Python's own exit 1, which a caller reads as "findings"."""
+    try:
+        return _main(argv, run, now, stdout, stderr)
+    except Exception as exc:  # noqa: BLE001 - the contract is exit 2 for every runtime error
+        print(f"ade-queue-age: runtime error: {type(exc).__name__}: {clean(str(exc), 200)}", file=stderr or sys.stderr)
+        return EXIT_ERROR
+
+
+def _main(argv: Optional[list[str]], run: Runner, now: Optional[float], stdout, stderr) -> int:
     out = stdout or sys.stdout
     err = stderr or sys.stderr
     try:
@@ -508,7 +622,8 @@ def main(argv: Optional[list[str]] = None, run: Runner = real_run, now: Optional
                 else:
                     load_watch = args.load_watch or str(Path(__file__).resolve().parent / "load-watch")
                     hp = args.hermes_ping or shutil.which("hermes-ping") or "hermes-ping"
-                    sent, route = send_notice(to_send, run, args.paseo, load_watch, hp, args.timeout)
+                    guard = args.paseo_guard if args.paseo_guard is not None else (str(GUARD_SHIM) if GUARD_SHIM.is_file() else "")
+                    sent, route = send_notice(to_send, run, args.paseo, load_watch, hp, args.timeout, guard or None, err)
                     notify_info["route"] = route
                     if sent:
                         notify_info["sent"] = len(to_send)
