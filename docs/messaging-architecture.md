@@ -36,7 +36,7 @@ cooperative tool-boundary soft `steer` (never destructive `replaceRunning` /
 | **Class 0** | Immediate control / safety / abort (`stop`, `hold`, artifact retraction, `load-watch`) | `0 s` | Eligible local `control`, `safety`, `unstick`, or `operator` requests soft-steer at the next safe tool boundary immediately. |
 | **Class 1** | Blocking synchronous peer dependency (`blocking_sender = true`: parked `BLOCKED:` / `WAITING: lead` / synchronous peer query) | `120 s` (2 min) | Starts queued so short turns finish untouched; at `120 s` on an eligible turn, auto-promotes to tool-boundary soft `steer` (or ADE's `PostToolUse` doorbell on non-steerable providers). |
 | **Class 2** | Actionable asynchronous handoff or blocker (`done:` notice, failing CI `change-request-update`) | `240–300 s` (4–5 min) | Auto-promotes to tool-boundary soft `steer` after `240–300 s` only on eligible long turns, coalescing all aged Class 1/2 items into one boundary batch so concurrent completions never trigger back-to-back steers. |
-| **Class 3** | Informational / non-blocking (`ack`, routine telemetry, FYIs) | `600 s` (10 min; operator `/steps`, 2026-12-17, replacing `∞`) | Acks and FYIs never interrupt early: they stay queued and auto-drain passively on `idle` (paired with the carried `frdminc/paseo` fork pick for `getpaseo/paseo#12576` scoping `Stop`-hold to `source === null` human prompts while draining `source !== null` peer/system items on `idle`). After about `600 s` queued, a Class 3 item promotes to cooperative tool-boundary soft `steer` (never `session.interrupt()`), with the same guards as Class 1/2 (no pending card, no `ade.nosteer_until` lease), and joins the same coalesced boundary batch. **Pending the Paseo fork change; not live.** |
+| **Class 3** | Informational / non-blocking (`ack`, routine telemetry; also the default for an omitted `deliveryClass` on a non-human peer message) | `600 s` (10 min; operator `/steps`, 2026-12-17) | Starts queued and drains passively on `idle` (paired with the carried `frdminc/paseo` fork pick for `getpaseo/paseo#12576` scoping `Stop`-hold to `source === null` human prompts while draining `source !== null` peer/system items on `idle`); at `600 s` on an eligible turn it auto-promotes to tool-boundary soft `steer` (or the `PostToolUse` doorbell), coalesced with aged Class 1/2 items, with the same guards as Class 1/2. **Paseo-side promotion is pending the fork change; not live.** An explicit `maxQueueWait` may override the Class 3 wait (never below `600 s` in the doorbell); `null` / infinite keeps one item strictly queue-only. |
 
 Cross-host peer messages (paired-host daemons) get the same aged promotion by
 class (operator `/steps`, 2026-12-17). Today the fork's `soft-steer.ts`
@@ -47,8 +47,7 @@ requested from the Paseo-lane agent on 2026-12-17; until it ships and is picked
 into the running fork build, treat all three cases as queue-only. The
 Cloud/NATS/Holepunch/GitHub exclusion below is unchanged: only paired-host Paseo
 daemons are in scope, and only Classes 1–3: Class 0 `control`/`safety` immediate steer stays local-only, because
-the `ade.lead` ownership lineage it relies on cannot be proven across hosts. ADE's own doorbell (`bin/ade_doorbell.py`, non-steerable providers) still keeps Class 3
-queue-only (it rejects a `max_queue_wait_s` for it); moving it to `600 s` is a separate ADE change, not made here.
+the `ade.lead` ownership lineage it relies on cannot be proven across hosts. ADE's own doorbell (`bin/ade_doorbell.py`, non-steerable providers) surfaces a Class 3 item after `600 s` (an override may only raise it; `ade-send --queue-only` keeps one item queue-only) and stays local-only: it never promotes a cross-host message.
 
 Reconcile the initial receipt before sending any reminder. Pending question or
 permission cards go to the operator inbox.
@@ -85,11 +84,18 @@ non-steerable adapters or phases (`antigravity` until non-aborting steer exists;
 Codex during `Compact`), never invoke `session.interrupt()`; instead, ADE's
 `PostToolUse` hook / `ade-doorbell` `{inbox}` check enforces the exact same
 `PendingPermissions == []`, `ade.nosteer_until`, non-`external-review`, and
-non-Cloud/NATS/Holepunch/GitHub exclusions before surfacing aged Class 0/1/2
+non-Cloud/NATS/Holepunch/GitHub exclusions before surfacing aged Class 0/1/2/3
 messages inside tool output at the next tool call. If any check is unavailable
 or fails, keep the request queued or use the applicable operator route. A
 recipient checks its next mutation against the control request at a safe
 checkpoint. The sender still needs the named ACK.
+
+Class 3 follows the same guards as Class 1/2 once its `600 s` wait has aged;
+an explicit queue-only Class 3 item (`ade-send --queue-only`, stored as
+`max_queue_wait_s: null`) never surfaces mid-turn. Class 0 immediate steer stays
+local-only; a cross-host peer message between paired daemons may age by class
+but is capped at Class 1 timing, and the doorbell has no cross-host origin (only
+`origin_transport=local` records surface, everything else fails closed).
 
 Cloud, NATS, Holepunch and GitHub messages never trigger steer, including fleet
 NATS controls. Enforce authorized fleet holds at existing mutation gates such
@@ -111,6 +117,8 @@ cross-owner resurrection, and changing trust anchors or enrollment.
    `PostToolUse` `{inbox}` hook for non-steerable providers/phases, Plan C's
    `WATCH all` queue-age observer, succession refusal for control-mode sends,
    and static enforcement after the policy lands.
+   Doorbell side of the Class 3 `600 s` ceiling (operator `/steps`, 2026-12-17) is done in `bin/ade_doorbell.py`; the daemon side
+   (`DEFAULT_MAX_QUEUE_WAIT_MS[3] = 600_000`, omitted-class default, cross-host aging) is in progress in `frdminc/paseo` and pending its fork build.
    Status 2026-12-17: the `#12576` and soft-steer picks are live in fork 13 on vps-hub and mac (mac: `paseo agent queue --json` readiness readback)
    and passed a Stop-held peer drain smoke test on vps-hub (aged soft-steer promotion untested); sourceless sends are still held as human prompts (see the
    [roadmap Plan C status](agent-operations-roadmap.md#plan-c--idle-time-message-delivery-with-watch-fallback)).
