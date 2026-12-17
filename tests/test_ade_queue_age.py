@@ -701,7 +701,9 @@ REMOTE = "wss://mac.example.ts.net:7263"
 
 def test_remote_watcher_send_and_inspect_carry_its_host(tmp_path):
     w = dict(WATCHER, server_id="srv_mac")
-    f = Fake({"local": stuck_world("i1")}, load_watch=w, paired=[{"serverId": "srv_mac", "targetDescription": REMOTE}])
+    remote_daemon = {"status": None, "agents": [], "queues": {}}  # reachable for the send; not a checked --host
+    f = Fake({"local": stuck_world("i1"), REMOTE: remote_daemon}, load_watch=w,
+             paired=[{"serverId": "srv_mac", "targetDescription": REMOTE}])
     run_main(f, "--notify", state=tmp_path / "s.json")
     ins, sends = f.inspects(), f.sends()
     assert len(ins) == 1 and ins[0][ins[0].index("--host") + 1] == REMOTE
