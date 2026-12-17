@@ -15,6 +15,15 @@ from pathlib import Path
 import pytest
 
 HOOK = Path(__file__).resolve().parent.parent / "claude" / "hooks" / "bash_habits_gate.py"
+PLATFORM_ENV = "BASH_HABITS_PLATFORM"
+
+
+@pytest.fixture(autouse=True)
+def _pretend_macos(monkeypatch):
+    """The BSD-vs-GNU rules (bare `sed`, GNU-only options on BSD tools) hold on macOS only. Pin the platform so the suite means
+    the same on Linux CI; the `linux` tests at the end of this file override it. Every env dict built from `os.environ` after
+    this fixture (also the ones inside other fixtures) carries it into the hook subprocess."""
+    monkeypatch.setenv(PLATFORM_ENV, "darwin")
 
 
 def run(command, tool="Bash", env=None):
@@ -2945,3 +2954,67 @@ def test_missing_paseo_parser_does_not_block_other_bash_commands(tmp_path, use_f
             assert "could not load archived_send_gate.py" in decision["permissionDecisionReason"]
         else:
             assert result.stdout == ""
+
+
+# --- Linux host (2026-12-17): the tools are GNU, so the BSD rules stand down; every other rule stays ---
+
+@pytest.fixture
+def linux_host(monkeypatch):
+    monkeypatch.setenv(PLATFORM_ENV, "linux")
+
+
+@pytest.mark.parametrize("command", [
+    "stat -c '%y' f",
+    "stat -c '%y %n' f",
+    "ls -la --time-style=+%H:%M:%S f",
+    "ls --time-style=+%H f",
+    "sed -n 1p f",
+    "sed -i 's/a/b/' f",
+    "cat f | sed -n 1p",
+    "date -d yesterday",
+    "chmod --reference=a b",
+    "head -n -3 f",
+    "find . -printf '%p\\n'",
+    "ls | xargs -d x rm",
+    "ls | xargs -r sed -i 's/a/b/'",
+])
+def test_linux_host_passes_gnu_commands_untouched(command, linux_host):
+    assert run(command) is None
+
+
+def test_linux_host_never_rewrites_sed_or_names_a_g_tool(linux_host, gsed_path):
+    for env in gsed_path.values():
+        assert rewritten("sed -n 1p f", env) is None
+        assert rewritten("stat -c '%y' f", env) is None
+        assert rewritten("chmod --reference=a b; sed -i s/a/b/ f", env) is None
+
+
+def test_linux_host_still_denies_a_filter_status_read_as_the_commands(linux_host):
+    out = run("git merge --ff-only x | tail -2 && git push")
+    assert out and out["permissionDecision"] == "deny"
+    assert "tail" in out["permissionDecisionReason"]
+    assert denied("stat -c '%y' f | head -1 && echo ok")      # a GNU command is fine, the pipe-status mistake is not
+
+
+def test_linux_host_still_denies_other_non_bsd_rules(linux_host):
+    out = run("echo ===; next")
+    assert out and out["permissionDecision"] == "deny"        # zsh `=word`, not a BSD tool matter
+    assert denied("grep -rl foo src")                         # a recursive grep walks every file on any OS
+
+
+def test_platform_helper_follows_the_override_then_sys_platform(monkeypatch):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("bash_habits_gate_platform", HOOK)
+    gate = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gate)
+    monkeypatch.setenv(PLATFORM_ENV, "linux")
+    assert gate._bsd_userland() is False
+    assert gate.gnu_only("stat", ["-c", "%y", "f"]) is None
+    assert gate.plan_fixes("sed -n 1p f").command is None
+    monkeypatch.setenv(PLATFORM_ENV, "darwin")
+    assert gate._bsd_userland() is True
+    assert gate.gnu_only("stat", ["-c", "%y", "f"]) == "-c"
+    monkeypatch.setenv(PLATFORM_ENV, "bogus")                 # an unknown value is ignored
+    assert gate._bsd_userland() is (sys.platform == "darwin")
+    monkeypatch.delenv(PLATFORM_ENV)
+    assert gate._bsd_userland() is (sys.platform == "darwin")

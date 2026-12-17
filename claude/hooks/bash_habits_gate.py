@@ -64,6 +64,12 @@
    and pass. A deliberate `"$(cat FILE)"` is denied too (assign it first: `ID=$(cat f); paseo send "$ID" ...`, or
    pass `--brief-file FILE` to `ade-worker-run`).
 
+Platform (2026-12-17): rules 1 and 3 (and the BSD-xargs and BSD-`ls` special cases of the rewrite) are about this Mac's BSD
+userland, so they apply only where `_bsd_userland()` is true: `sys.platform == "darwin"`. On Linux the host's `sed`, `stat`,
+`ls`, ... are GNU, bare `sed` and `stat -c` are right, and no `g` twin exists. Tests (and an operator on one host pretending
+to be another) override the decision with `BASH_HABITS_PLATFORM=darwin|linux`. Every other rule (zsh words, pipe status,
+`paseo send`, heredocs, `gh`, recursive grep, bare `open`) is about zsh or our own policy and applies everywhere.
+
 Words inside quotes, heredoc bodies and comments do not count. Fails open on any parse error.
 The tool table is separate from bin/gnu-tools-check's, which flags every long option on its
 basics (its job is to find code to review); a hook that blocks a live command must not guess.
@@ -81,6 +87,18 @@ from functools import lru_cache
 from typing import NamedTuple
 
 sys.dont_write_bytecode = True
+
+PLATFORM_ENV = "BASH_HABITS_PLATFORM"
+
+
+def _bsd_userland() -> bool:
+    """True when the host's command-line tools are BSD (macOS), the only place rules 1 and 3 hold. `BASH_HABITS_PLATFORM`
+    (`darwin` or `linux`) overrides `sys.platform` for tests; any other value is ignored."""
+    forced = os.environ.get(PLATFORM_ENV, "").strip().lower()
+    if forced in ("darwin", "linux"):
+        return forced == "darwin"
+    return sys.platform == "darwin"
+
 
 FILTERS = frozenset({"tail", "head", "cut", "sort", "uniq", "column", "cat", "less", "more",
                      "tee", "tr", "gtr", "fold", "nl", "fmt", "wc", "gsed", "sed"})
@@ -496,7 +514,9 @@ def option_words(args: list[str], takes: frozenset = frozenset()) -> list[str]:
 
 
 def gnu_only(tool: str, args: list[str]) -> str | None:
-    """The first GNU-only option `tool` is given, or None (see the table above)."""
+    """The first GNU-only option `tool` is given, or None (see the table above). Always None off macOS: the tools are GNU there."""
+    if not _bsd_userland():
+        return None
     if tool == "find":
         for i, a in enumerate(args):
             if a in ("-exec", "-execdir", "-ok", "-okdir"):
@@ -2062,7 +2082,7 @@ def plan_fixes(cmd: str) -> Fix:
         xa = xargs_args(mask[a:b], XARGS_NAMES)
         if xa and not _xargs_resolved(xa):
             return Fix(None, False, (), (), (), ())      # an xargs option this gate does not know: the inner command is not located
-    if _gate_sed_count(fixed):
+    if _bsd_userland() and _gate_sed_count(fixed):
         out, sed_safe = plan_sed_fix(fixed)
         if out is None:
             return Fix(None, False, (), (), (), ())
@@ -2073,6 +2093,8 @@ def plan_fixes(cmd: str) -> Fix:
         names.append("`gsed`")
         also.append("write `gsed`, not bare `sed`")
     for kind in ("gnu", "open"):
+        if kind == "gnu" and not _bsd_userland():
+            continue
         if _gate_modern_counts(fixed)[0 if kind == "gnu" else 1]:
             out = _plan_words(fixed, kind)
             if out is None:
@@ -2252,7 +2274,7 @@ def check(cmd: str) -> tuple[str | None, str | None]:
         # control operators split pipelines; the pipe splits stages
         for pipeline in re.split(r"&&|\|\||;|\n|&", view):
             for stage in re.split(r"\|&?", pipeline):
-                if command_word(stage)[0] == "sed":
+                if command_word(stage)[0] == "sed" and _bsd_userland():
                     return SED_REASON, None
                 tool, args = command_word(stage)
                 if tree_grep(tool, args):
