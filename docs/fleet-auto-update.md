@@ -78,10 +78,18 @@ each host should have.
    does the same on a kernel change. Order 1 and `~/CLAUDE.md` item 5 say restarts must be timed.
 5. **The Mac Paseo app has no unattended path,** by design (`paseo-local-upgrade` holds automated apply until a
    native maintenance API exists). That is correct today; it means "Paseo current on the Macs" stays attended.
-6. **The privileged layer is split two ways.** On vps-hub the broker is already updated unattended (all flake inputs
-   bump weekly; the gate is "it builds"), with no disposable-boundary canary: this conflicts with order 12. The same
-   blanket `nix flake update --flake ./nixos` also moves `paseo-nix` (the daemon every agent runs in) and `rex` (a
-   third-party mutable tarball, `https://pkgs.superlogical.com/rex/nix/stable.tar.gz`) with no soak. On the Mac,
+6. **The privileged layer is split two ways.** On vps-hub the broker was updated unattended until 2026-12-17 (all
+   flake inputs bumped weekly; the gate was "it builds"), with no disposable-boundary canary, which conflicts with
+   order 12. **Closed for `sudo-secretspec` on 2026-12-17 in site-public:** commit `988a460` makes the weekly job hold
+   the `sudo-secretspec` input. Holding the source rev alone was not enough, because the input followed the root
+   `nixpkgs`, so every weekly nixpkgs bump rebuilt the broker binary. Commit `4804a3a` therefore adds an input
+   `nixpkgs-broker`, pinned by rev (`1a679097`, that day's root rev, so the deployed broker path did not change), which
+   `sudo-secretspec` follows; the workflow holds both inputs and fails if the evaluated
+   `config.services.sudo-secretspec.package.outPath` changes across the update. Checked with `nix eval`: moving the
+   root nixpkgs leaves the broker path alone, moving `nixpkgs-broker` changes it. `4804a3a` was promoted to
+   `deploy-vps-hub` on 2026-12-17 and applies at the 04:00 UTC run. **Still open:** the same weekly
+   `nix flake update --flake ./nixos` moves `paseo-nix` (the daemon every agent runs in) and `rex` (a third-party
+   mutable tarball, `https://pkgs.superlogical.com/rex/nix/stable.tar.gz`) with no soak (F7). On the Mac,
    the broker and the `sudo-ask` root helper only change when the operator runs an installer, so they drift (the
    operator's "old sudo-ask").
 7. **aiuse is not on a release channel on Linux.** It is installed from a local checkout, and both update paths skip
@@ -135,14 +143,14 @@ Each stage reports `ok`, `skipped <why>`, `deferred <why>`, `refused <why>` or `
 |---|---|---|---|
 | 0 | preflight | none | Take `~/.local/state/djbclark-ade/update-auto.lock` (flock; a held lock exits 0 "already running"). Respect the kill switches. Record host id (`paseo daemon status` `serverId`), OS, interactive-host state (`ade-fleet interactive show --json`), AC power on a Mac, free disk (refuse below 10 GB). Skip the whole run when the host updater's `brew_flock` is held (same rule as `ade-tool-updates`). |
 | 1 | observe | 0 | `ade-update --check --json`; for each extra primary checkout (C.4) a fetch and the same collision check; `ade-sched diff --json`; `ade-install doctor --json`; current versions of every component in section A. Writes the "before" half of the run record. |
-| 2 | soak / ring gate | 1 | Pick a **target commit for every checkout** in C.4 (djbclark-ade and each `~/ops` checkout, the same rule for all): the newest commit on the remote default branch that this host **first saw** in a fetch at least `soak_hours` ago (default 12; the first-seen time per commit is kept in the run record, never taken from the commit date, which an author sets) **and**, for ring 1 and 2 hosts, that a ring 0 host already reported `verified` for that checkout (read from the beacon, C.7). **When no ring 0 report is readable, ring 1 and 2 do not take the commit** (fail closed: `deferred`, and a ring 0 beacon unreadable for 3 nights is one ping); soak alone never admits a commit to ring 1 or 2. Rings: 0 = vps-hub, 1 = a non-interactive Mac, 2 = the interactive Mac (`ade-fleet interactive show`). Ring 0 cannot exercise the Mac-only parts of a checkout (vps-hub has no `sudo-ask`, no `approval-gate` use, no dialog build), so its `verified` for site-public means only "the Linux parts passed": a ring 2 host also needs a ring 1 Mac's `verified` for that target (none readable: ring 2 does not take it). A wrong or forged `verified` in a beacon can only let a commit through after the 12-hour soak, never skip the soak; that is accepted. A host with `update-auto.hold` stops here. |
+| 2 | soak / ring gate | 1 | Pick a **target commit for every checkout** in C.4 (djbclark-ade and each `~/ops` checkout, the same rule for all): the newest commit on the remote default branch that this host **first saw** in a fetch at least `soak_hours` ago (default 12; the first-seen time per commit is kept in the run record, never taken from the commit date, which an author sets) **and**, for ring 1 and 2 hosts, that a ring 0 host already reported `verified` for that checkout (read from the beacon, C.7). **When no ring 0 report is readable, ring 1 and 2 do not take the commit** (fail closed: `deferred`, and a ring 0 beacon unreadable for 3 nights is one ping); soak alone never admits a commit to ring 1 or 2. Rings: 0 = vps-hub, 1 = a non-interactive Mac, 2 = the interactive Mac (`ade-fleet interactive show`). Ring 0 cannot exercise the Mac-only parts of a checkout (vps-hub has no `sudo-ask`, no `approval-gate` use, no dialog build), so its `verified` for site-public means only "the Linux parts passed": a ring 2 host also needs a ring 1 Mac's `verified` for that target (none readable: ring 2 does not take it). Exception, so ring 2 cannot stall forever: when **no ring 1 host is online** (`paseo host ls` on the ring 2 host shows none `connected`; today bigmac is the only ring 1 host and is offline), ring 2 may admit a commit on ring 0's `verified` plus the soak, and one ping per target says so ("ring 2 admitted <checkout> <sha> without ring 1"); the Mac-only parts then get their first real test on ring 2. A ring 1 host that is online but whose beacon is unreadable still blocks (fail closed), and so does an unreadable ring 0. A wrong or forged `verified` in a beacon can only let a commit through after the 12-hour soak, never skip the soak; that is accepted. A host with `update-auto.hold` stops here. |
 | 3 | checkouts | 2 | `ade-update` apply to the **target commit** (needs a small `--to <sha>` option, which refuses unless the sha is a descendant of HEAD and an ancestor of the fetched remote default branch; today it takes the fetched tip), then each extra checkout (C.4) to its own target commit. |
 | 4 | links | 3 | Part of `ade-update` apply already: `skill-everywhere` relink, `BIN_LINKS`, `~/.claude` links (`--fix-links` when `--check` reports link rows only), the graft helper copy. |
 | 5 | jobs | 3 | `ade-sched reconcile --yes --json` **only** when stage 1's `ade-sched diff` showed drift or stage 3 moved the checkout. On Linux this uses the systemd admission from #1510 (merged). Creates missing Paseo schedules (`context-budget` on mac). |
 | 6 | user tools | 0 | `ade-tool-updates --json` (units 10 to 60) and `ade-install update --yes --json` for catalog components whose `update_owner` (C.8) is `ade` on this OS. Keeps the S4 contract: one retry per doctor-failing component, reported, never rolled back silently. |
 | 7 | site layer, observe | 3 | Read-only checks owned by site-public, reported, never applied: `host-updates` last result (Mac), `nixos-version --configuration-revision` vs `deploy-vps-hub` (vps-hub), `just sudo-ask-grant-check` (Mac, read-only), `SudoAskDialog.app` staleness (`build.py --if-stale --dry-run` once it exists). Applying them is section D or a site-public job. |
 | 8 | restart-class | 3, 6 | Anything that needs a Paseo daemon restart or reload: a new daemon build that is installed but not running (vps-hub after C.5), a changed `ade-*` directory plugin, a plugin update that asks for a restart. Queued in the run record and executed only through the quiet gate (C.5). Mac Paseo.app swaps are **never** done here (B.5); the stage stages and verifies the build with `paseo-local-upgrade` dry-run and reports. |
-| 9 | verify | all | `ade-update --check` exit 0; `ade-sched diff` clean; scoped `ade-install doctor`; `paseo daemon status` reachable, `daemonVersion`/`forkBuild` as expected, every previously running plugin `running`; load-watch beacon fresh. **Per-checkout smoke checks** for every checkout stage 3 moved, from an argv list per checkout in the overlay (`[update_auto.checkouts.<name>] smoke`). Seed for site-public, all read-only and existing today: `bgrun --version`, `sudo-ask --status` (Mac; documented exit 0 = a grant window is open, 1 = none, so both 0 and 1 pass and only another exit or a crash fails), `approval-gate status` (its exit on a healthy host is confirmed when F4 seeds the list); `hermes-ping` has no dry-run mode, so its smoke check is to-build (F4) and until then only `bash -n`. A failed smoke check is a stage 9 failure for that checkout: an automatic rollback for djbclark-ade, a hold and a loud ping for an `~/ops` checkout (C.4 rule 3, C.6). Writes the "after" half. |
+| 9 | verify | all | `ade-update --check --to <target>` exit 0 (to-build, F4: checks HEAD equals the soaked target and that links, hooks and the plugin fingerprint match it, without comparing to the upstream tip; bare `--check` exits 10 whenever a newer, still-unsoaked commit exists, so it would fail every correctly applied soaked target); `ade-sched diff` clean; scoped `ade-install doctor`; `paseo daemon status` reachable, `daemonVersion`/`forkBuild` as expected, every previously running plugin `running`; load-watch beacon fresh. **Per-checkout smoke checks** for every checkout stage 3 moved, from an argv list per checkout in the overlay (`[update_auto.checkouts.<name>] smoke`). Seed for site-public, all read-only and existing today: `bgrun --version`, `sudo-ask --status` (Mac; documented exit 0 = a grant window is open, 1 = none, so both 0 and 1 pass and only another exit or a crash fails), `approval-gate status` (its exit on a healthy host is confirmed when F4 seeds the list); `hermes-ping` has no dry-run mode, so its smoke check is to-build (F4) and until then only `bash -n`. A failed smoke check is a stage 9 failure for that checkout: an automatic rollback for djbclark-ade, a hold and a loud ping for an `~/ops` checkout (C.4 rule 3, C.6). Writes the "after" half. |
 | 10 | report | all | Atomic run record; beacon `ade_update` block (C.7); at most one `hermes-ping` per event (C.6). |
 
 ### C.4 Primary checkouts: ff-only, never touch local work
@@ -285,11 +293,11 @@ Rollback per layer:
 
 | Layer | Automatic rollback | How |
 |---|---|---|
-| `~/src/djbclark-ade` | yes, only when stage 9 (or its smoke checks) fails, HEAD is still exactly the commit the job moved to, no claim by another owner, and `git status --porcelain` matches the reading taken before the move | take the hold claim, then `git switch --detach <pre>` (C.4 rule 3; no `reset`, the branch stays where it is; if git refuses, hold and ping only). Then, in order: **re-run stage 4** from the restored tree (relink skills, `BIN_LINKS`, `~/.claude` hook links, the graft helper copy), so no link made by the bad commit points at a removed file; check links, hooks and the plugin fingerprint with `ade-update --check --pinned <pre>` (to-build, F4: the same checks with no fetch and no upstream, accepting a detached HEAD equal to `<pre>`; today's `--check` stops on a detached HEAD with "has no upstream", `bin/ade-update` `update()`), which must exit 0, else ping loudly "links broken"; write `update-auto.hold` naming `<pre>` and the rolled-back commit |
+| `~/src/djbclark-ade` | yes, only when stage 9 (or its smoke checks) fails, HEAD is still exactly the commit the job moved to, no claim by another owner, and `git status --porcelain` matches the reading taken before the move | take the hold claim, then `git switch --detach <pre>` (C.4 rule 3; no `reset`, the branch stays where it is; if git refuses, hold and ping only). Then, in order: **re-run stage 4** from the restored tree (relink skills, `BIN_LINKS`, `~/.claude` hook links, the graft helper copy), so no link made by the bad commit points at a removed file; check links, hooks and the plugin fingerprint with `ade-update --check --to <pre>` (to-build, F4, the same option stage 9 uses: no fetch, no upstream comparison, and it accepts a detached HEAD equal to `<pre>`; today's `--check` stops on a detached HEAD with "has no upstream", `bin/ade-update` `update()`), which must exit 0, else ping loudly "links broken"; write `update-auto.hold` naming `<pre>` and the rolled-back commit |
 | `~/ops` checkouts | no (agents commit there in place) | hold and a loud ping naming the bad commit; its owner reverts it upstream (C.4 rule 3) |
 | ADE jobs | yes | after the checkout rollback and relink: `ade-sched` ledger, reconcile back to the restored checkout's inventory |
 | user tools | no (S4 contract) | one retry, then reported; the evidence file names the previous version for a manual pin |
-| Paseo daemon, vps-hub | yes, inside `paseo-maintenance.service` (C.5), when the stage 9 Paseo checks fail after the restart | before the restart the unit records the running `ExecStart` store path. On failure it picks the **newest system generation whose `paseo.service` `ExecStart` equals that recorded store path** (`nix-env --list-generations -p /nix/var/nix/profiles/system`, reading each generation's `etc/systemd/system/paseo.service`), never simply "the previous one" (deferred restarts can leave several nightly generations that all carry the new build); if none matches, it refuses and pages. It switches with `nix-env -p /nix/var/nix/profiles/system --switch-generation <gen>` and `<gen>/bin/switch-to-configuration switch` (this also rolls back anything else that changed since, which is accepted), then runs **`systemctl restart paseo.service` explicitly**, because with `restartIfChanged = false` the switch alone leaves the bad daemon running. Then it checks that the running `ExecStart` equals the recorded path, runs the Paseo checks again, writes the hold, and **stops `nixos-upgrade.timer`** (noted in the hold, as D.6 does for the broker): otherwise the next nightly switch re-points `paseo.service` at the bad build, and any later restart (a crash, a reboot) would start it. The timer comes back when the bad daemon build is reverted on `deploy-vps-hub` and a human lifts the hold. A rollback whose checks also fail pages loudly. Rehearsed before G.3 takes effect: in a NixOS VM test (the `nixos/tests/` pattern) with a deliberately broken daemon build and two deferred generations, asserting that the recorded store path is the one running afterwards; then once attended on vps-hub |
+| Paseo daemon, vps-hub | yes, inside `paseo-maintenance.service` (C.5), when the stage 9 Paseo checks fail after the restart | before the restart the unit records the running `ExecStart` store path. On failure it picks the **newest system generation whose `paseo.service` `ExecStart` equals that recorded store path** (`nix-env --list-generations -p /nix/var/nix/profiles/system`, reading each generation's `etc/systemd/system/paseo.service`), never simply "the previous one" (deferred restarts can leave several nightly generations that all carry the new build); if none matches, it refuses and pages. It switches with `nix-env -p /nix/var/nix/profiles/system --switch-generation <gen>` and `<gen>/bin/switch-to-configuration switch` (this also rolls back anything else that changed since, which is accepted), then runs **`systemctl restart paseo.service` explicitly**, because with `restartIfChanged = false` the switch alone leaves the bad daemon running. Then it checks that the running `ExecStart` equals the recorded path, runs the Paseo checks again, writes the hold, and **stops `nixos-upgrade.timer`** (noted in the hold, as D.6 does for the broker): otherwise the next nightly switch re-points `paseo.service` at the bad build, and any later restart (a crash, a reboot) would start it. Stopping the timer also stops OS security updates on vps-hub; the hold text says so, and the 3-day stuck-hold ping repeats it. The timer comes back when the bad daemon build is reverted on `deploy-vps-hub` and a human lifts the hold. A rollback whose checks also fail pages loudly. Rehearsed before G.3 takes effect: in a NixOS VM test (the `nixos/tests/` pattern) with a deliberately broken daemon build and two deferred generations, asserting that the recorded store path is the one running afterwards; then once attended on vps-hub |
 | Paseo daemon, after an `ade-*` plugin or checkout change | yes | checkout rollback (row 1), then one more gated restart through the same unit |
 | Paseo app, Mac | n/a (attended) | `paseo-local-upgrade --rollback --apply` |
 | privileged | section D | |
@@ -338,8 +346,11 @@ Proposed "privileged lane", for both components:
 
 1. **Release media only, pinned, one pin source per platform, approved by the operator.** The updater never takes
    "latest".
-   - **Linux (vps-hub): the pin is site-public `nixos/flake.lock`** (the `sudo-secretspec` input's locked rev and
-     `narHash`). There is no second copy for Linux.
+   - **Linux (vps-hub): the pin is site-public `nixos/flake.lock`**: the `sudo-secretspec` input and the
+     `nixpkgs-broker` input it follows (B.6). The identity that matters is the broker's **built out path**
+     (`config.services.sudo-secretspec.package.outPath`), because a nixpkgs change alone rebuilds the binary; a
+     source rev or `narHash` is not enough. A broker pin PR moves `sudo-secretspec`, `nixpkgs-broker`, or both.
+     There is no second copy for Linux.
    - **macOS: the pin is `config/privileged-pins.toml`** in this repo (public: versions and digests only): per
      component, version, signed tag, artifact SHA-256 and the expected signer workflow.
    - A CI check in this repo reads both and fails when the two platforms name different broker versions without an
@@ -359,7 +370,7 @@ Proposed "privileged lane", for both components:
      (`ops-release.json` exists, `just ops-release-*` tooling exists) with a SHA-256 of `files/sudo-ask-granted` and the
      rendered sudoers drop-in. The non-root parts (client script, dialog app) are user scope and follow the ff stage.
 2. **Disposable-boundary canary, in CI, for the exact digest.** Linux: a NixOS VM test in site-public `nixos/tests/`
-   (the pattern `ade-nats.nix` already uses) that boots the broker module at the pinned input and runs
+   (the pattern `ade-nats.nix` already uses) that evaluates and records the broker's out path, boots the broker module at that exact build and runs
    `sudo-secretspec doctor`, a set/get round trip of a throwaway key, and an audit-chain check; plus the existing
    `test-boundary` build (`/opt/sudo-secretspec-test`, its own identity) on a throwaway runner. macOS: a GitHub macOS
    runner (or a Tart VM on a Mac, `skills/tart`) installs the pinned bottle and runs the same checks. For sudo-ask the
@@ -372,37 +383,39 @@ Proposed "privileged lane", for both components:
      36) is a manual `git push origin master:deploy-vps-hub` that no workflow sees. The Linux lane therefore has a
      **prerequisite to build**, ruled by the operator on 2026-12-17 (the order 11 yes for it): **protect
      `deploy-vps-hub` only**, with a ruleset that allows no direct push, requires promotion by PR or workflow, and
-     requires the canary check for the locked `sudo-secretspec` rev and `narHash`. `master` keeps direct commits until
+     requires the canary check keyed on the broker's evaluated out path (`config.services.sudo-secretspec.package.outPath`), not only the source rev or `narHash`. `master` keeps direct commits until
      the ops-promotion pilot. `nixos-upgrade` reads only `deploy-vps-hub`, so once the ruleset is on, an un-canaried
      broker cannot reach the host. Sequencing (F7b): apply the ruleset only after the canary check exists (a required
      check that never reports blocks every deploy), and only after the item 36 deploy has moved to that promotion PR
      or workflow.
-   - **Today the Linux lane is not closed.** As B.6 says, site-public `.github/workflows/nixos-lock-update.yml`
-     still runs `nix flake update --flake ./nixos` over every input, `sudo-secretspec` included, and promotes the
-     result to `deploy-vps-hub`, so the broker still moves weekly with no canary. The lane counts as closed (no
-     automated privileged apply) only once F7's explicit input list ships, which takes `sudo-secretspec` out of the
-     weekly bump. That site-public change is **in progress** (the lead is landing it separately under the operator's
-     2026-12-17 rulings); this doc does not claim it as done. After it ships and until F7b's ruleset is on,
-     `sudo-secretspec` moves only when the operator himself changes the pin and deploys, attended, with this
-     section's canary, snapshot and health checks run by hand around it.
+   - **The Linux lane is closed for `sudo-secretspec` since 2026-12-17** (B.6: `988a460` + `4804a3a`; the weekly
+     workflow holds `sudo-secretspec` and `nixpkgs-broker` and fails if the broker out path changes): there is no
+     automated privileged apply. Until F7b's ruleset is on, the broker moves only when the operator himself moves one
+     of those two inputs and deploys, attended, with this section's canary, snapshot and health checks run by hand
+     around it. `paseo-nix` and `rex` still move weekly (B.6, F7); they are shared runtime, not the privileged
+     boundary.
    - macOS: the updater itself refuses any pin without a canary record for that digest (step 3), and every apply
      needs the operator's Touch ID, so the Mac lane does not wait for the site-public ruleset.
-3. **Apply.** vps-hub, once the step 2 prerequisite is in place: the weekly `nix flake update` excludes `sudo-secretspec` (the workflow names the inputs it
-   updates, B.6 and G.6), the operator's pin change moves it, the `deploy-vps-hub` promotion admits it only with a passing canary, and the
+3. **Apply.** vps-hub, once the step 2 prerequisite is in place: the weekly job holds `sudo-secretspec` and `nixpkgs-broker` and fails on a broker out-path change (B.6,
+   shipped 2026-12-17), the operator's pin change moves it, the `deploy-vps-hub` promotion admits it only with a passing canary, and the
    nightly `switch` applies it. That is root, but through the declared module, not an agent.
    Mac: everything up to the root step runs unattended (download, verify, canary record present). The root step has its
    own **privileged gate**, separate from the Paseo quiet gate of C.5 (which wants the operator away; this one wants
    him present):
    - the operator is present: HID idle under 5 minutes, inside working hours (overlay, default 10:00 to 18:00 local);
-   - no agent on the host is `running` or `initializing` and no card is pending (C.5 items 2 and 3), so no turn is
-     resolving a secret while the broker is swapped (the 2026-11-19 outage);
+   - the **agent-safety checks** of C.5 items 2, 3, 5 and 6 (no agent running or initializing, no pending card or
+     lease, no standalone TUI or Hermes turn, no background work in the daemon's process tree, no other registered
+     work), so no turn or background job is resolving a secret while the broker is swapped (the 2026-11-19 outage);
+   - it does **not** use C.5's maintenance window (item 1) or operator-idle rule (item 4): those want the operator
+     away, this gate wants him present, so the two gates are never required together;
    - one `hermes-ping` announces it two minutes ahead: "Touch ID for <component> <version> on <host>; stay until the
      health checks pass".
    The root step is **one root script under one authorization**: snapshot (step 4), upgrade (`install-or-upgrade.sh`
    + broker activation, or `sudo-ask-grant-setup.sh --live`), health checks (step 5), and on failure rollback (step 6)
    and the health checks again, all inside the same `sudo` invocation. That invocation goes through `sudo-ask
-   --reason "<component> <version> <sha256>"` (an existing option; the text shows in the native dialog), so the
-   Touch ID dialog names exactly what is being installed. The script is part of the pinned, verified
+   --no-window --reason "<component> <version> <sha256>"` (both existing options): `--no-window` so an open approval
+   grant window cannot let the root step through without a fresh Touch ID, and `--reason` so the dialog names exactly
+   what is being installed. The script is part of the pinned, verified
    media, never fetched separately. So an apply costs **exactly one Touch ID, rollback included**; the dialog stays
    open with the result, and the operator stays until it shows the health checks passed or the rollback completed.
    Recommendation: do not build a root LaunchDaemon that upgrades the broker with no human: it would be a new root
@@ -419,8 +432,8 @@ Proposed "privileged lane", for both components:
    as the switch finishes (until it exists they run at the updater's 05:15 start, so a broken broker can serve agents
    for up to about 75 minutes after a 04:00 switch: a stated residual), and on failure starts a
    root-owned oneshot unit (site-public, the same shape as `paseo-maintenance.service`) that switches to the previous
-   NixOS generation, stops `nixos-upgrade.timer` (so the next night does not switch the broken broker back in; noted
-   in the hold) and re-runs the checks; the `deploy-vps-hub` head is then reverted through its protected promotion, approved by the operator, which also
+   NixOS generation, stops `nixos-upgrade.timer` (so the next night does not switch the broken broker back in; the hold
+   text says this also stops OS security updates on vps-hub, and the 3-day stuck-hold ping repeats it) and re-runs the checks; the `deploy-vps-hub` head is then reverted through its protected promotion, approved by the operator, which also
    re-enables the timer. Helper: `sudo-ask-grant-setup.sh --rollback --live`. Re-run the health checks, write
    `update-auto.hold`, ping. A rollback that also fails is the one event that pages loudly (every agent's secret
    resolution depends on it: the 2026-11-19 outage).
@@ -465,11 +478,11 @@ deliberate ("zero broad SSH keys on vps-hub", fleet-load-distribution IX.12) and
 | F1 | `frdminc/djbclark-ade` | this design doc + queue item | merge |
 | F2 | `frdminc/djbclark-ade` | `ade-update-auto --inventory --json` (stage 1 only, read-only) and the beacon `ade_update` block; `ade-fleet status` versions view | merge |
 | F3 | `frdminc/djbclark-ade` | catalog `update_owner` per OS, aiuse source/`update_argv` fix, `ade-install update` refuses non-`ade` owners | merge |
-| F4 | `frdminc/djbclark-ade` | `bin/ade_ff_checkout.py` (shared collision check), `ade-update --to <sha>`, extra checkouts, soak/ring gate, hold file, the djbclark-ade rollback claim and unhold guard, `ade-update --check --pinned <sha>`, event dedupe, `com.djbclark.ade-update-auto.plist` with `chosen = false` | merge; switching on is G.1/G.2 |
+| F4 | `frdminc/djbclark-ade` | `bin/ade_ff_checkout.py` (shared collision check), `ade-update --to <sha>`, extra checkouts, soak/ring gate, hold file, the djbclark-ade rollback claim and unhold guard, `ade-update --check --to <sha>` (target-aware verify, detached HEAD allowed when equal), event dedupe, `com.djbclark.ade-update-auto.plist` with `chosen = false` | merge; switching on is G.1/G.2 |
 | F5 | `frdminc/djbclark-ade` | fold `ade-sched reconcile` (systemd admission from #1510, merged) and `ade-tool-updates` into stages 5 and 6; retire the separate 04:30 timer | merge |
 | F6 | `frdminc/djbclark-ade` | stage 8 quiet gate (C.5, items 1 to 8 including the process-tree walk) as a read-only `--gate-only` check first, run nightly in report mode for at least a week to tune the allowlist; then the restart order (schedule pause, fresh reading, restart, verify, resume) | G.3 |
-| F7 | `frdminc/site-djbclark` (site-public, `~/ops/site-public-djbclark`) | `systemd.services.paseo.restartIfChanged = false`; root-owned `paseo-maintenance.service` (gate, restart, verify; on failure the generation matching the recorded store path plus an explicit `paseo.service` restart; reboot mode) plus its NixOS VM rehearsal test; `allowReboot = false`; weekly lock workflow updates an explicit input list (no `sudo-secretspec`, `paseo-nix` or `rex`); `OnSuccess=` broker health check after `nixos-upgrade`; sudo-ask dialog rebuild after ff | operator yes (order 11): G.4 given 2026-12-17 for the Paseo and reboot parts; the rest per item |
-| F7b | `frdminc/site-djbclark` | ruleset on `deploy-vps-hub` only: no direct push, promotion by PR or workflow, canary check required; move the `~/CLAUDE.md` item 36 deploy to that promotion. Sequencing: (1) apply the ruleset only once the canary check (F8) exists and reports; (2) only once the item 36 deploy runs through the promotion PR or workflow. Until both are done there is no automated privileged apply; that holds only once F7's explicit input list (in progress) has stopped the weekly broker bump | operator yes given 2026-12-17 (order 11); F8 |
+| F7 | `frdminc/site-djbclark` (site-public, `~/ops/site-public-djbclark`) | `systemd.services.paseo.restartIfChanged = false`; root-owned `paseo-maintenance.service` (gate, restart, verify; on failure the generation matching the recorded store path plus an explicit `paseo.service` restart; reboot mode) plus its NixOS VM rehearsal test; `allowReboot = false`; weekly lock workflow: `sudo-secretspec` and `nixpkgs-broker` held with a broker out-path check (**shipped** 2026-12-17, `988a460`, `4804a3a`); still to do: hold `paseo-nix` and `rex` as well and move them by their own soaked bump PRs; `OnSuccess=` broker health check after `nixos-upgrade`; sudo-ask dialog rebuild after ff | operator yes (order 11): G.4 given 2026-12-17 for the Paseo and reboot parts; the rest per item |
+| F7b | `frdminc/site-djbclark` | ruleset on `deploy-vps-hub` only: no direct push, promotion by PR or workflow, canary check (keyed on the broker out path) required; move the `~/CLAUDE.md` item 36 deploy to that promotion. Sequencing: (1) apply the ruleset only once the canary check (F8) exists and reports; (2) only once the item 36 deploy runs through the promotion PR or workflow. Until both are done there is no automated privileged apply (the weekly broker bump already stopped on 2026-12-17, B.6) | operator yes given 2026-12-17 (order 11); F8 |
 | F8 | `frdminc/sudo-secretspec` and site-public `nixos/tests/` | canary jobs for the exact release digest (NixOS VM test, macOS runner), canary record format; to-build sudo-ask seams: temporary-prefix install mode and helper denylist self-test | operator yes (order 11) |
 | F9 | `frdminc/djbclark-ade` + site-public | privileged lane: `config/privileged-pins.toml` (macOS pin) + cross-platform consistency check, verify, privileged gate, one root script (snapshot, apply, health checks, rollback under one authorization), vps-hub broker rollback unit | **order 12 amendment** (G.6, G.7) |
 | F10 | per host, no PR | bootstrap: `ade-sched reconcile --yes` on mac and bigmac (installs `context-budget` and, once chosen, `update-auto`) | G.9 |
@@ -489,7 +502,7 @@ deliberate ("zero broad SSH keys on vps-hub", fleet-load-distribution IX.12) and
    `git merge --ff-only <soaked target>`, with the same soak, ring order and per-checkout smoke checks for every
    checkout, refusing on any local work, claim or divergence. Automatic rollback only in `~/src/djbclark-ade`, where
    agents never commit: `git switch --detach <previous>` under a claim that blocks git writes for the length of the
-   hold (never `reset`; the branch ref is untouched), a relink, `ade-update --check --pinned` and a hold; unhold only
+   hold (never `reset`; the branch ref is untouched), a relink, `ade-update --check --to <previous>` and a hold; unhold only
    while HEAD still equals the rollback commit. The `~/ops` checkouts get a hold and a loud ping, never an automatic
    rollback (agents commit there in place). Recommended: yes for all four. Alternative: djbclark-ade only
    until the ops-promotion pilot passes (site-public `master` still takes unreviewed direct commits).
@@ -515,13 +528,13 @@ deliberate ("zero broad SSH keys on vps-hub", fleet-load-distribution IX.12) and
 6. **Amend order 12 for a privileged lane:** one pin source per platform (vps-hub: site-public `flake.lock`; macOS:
    `config/privileged-pins.toml`, with a consistency check), **every version approved by the operator**, the CI
    canary on a disposable boundary for the exact digest (Linux: enforced only by a `deploy-vps-hub` ruleset, a
-   prerequisite with its own order 11 yes; the Linux lane is closed only once F7's explicit input list ships, in
-   progress, because today's weekly workflow still bumps every input, `sudo-secretspec` included, as B.6 says;
+   prerequisite with its own order 11 yes; the Linux lane is closed for `sudo-secretspec` since 2026-12-17 (`988a460`, `4804a3a`: the weekly job holds it
+   and `nixpkgs-broker` and fails on a broker out-path change), and the canary keys on that out path;
    macOS: the updater
    refuses an un-canaried pin and the operator's Touch ID approves each version), snapshot, health checks, automatic
-   rollback. On vps-hub the weekly lock workflow updates
-   an explicit input list, so `sudo-secretspec` moves only by the operator's pin change through the protected `deploy-vps-hub` promotion and `paseo-nix` and `rex` by their
-   own bump PRs after a soak. Recommended: yes. Alternative: keep both the vps-hub blanket bump (unattended, no canary)
+   rollback. On vps-hub `sudo-secretspec` (with
+   `nixpkgs-broker`) moves only by the operator's pin change through the protected `deploy-vps-hub` promotion;
+   `paseo-nix` and `rex` still move weekly until they get their own soaked bump PRs (F7). Recommended: yes. Alternative: keep both the vps-hub blanket bump (unattended, no canary)
    and the Mac manual installs as they are.
 7. **Fully unattended root apply on the Macs** (a root LaunchDaemon upgrading the broker and the sudo-ask helper with no
    Touch ID). Recommended: no; instead one Touch ID per apply, rollback included (one root script under one
