@@ -129,6 +129,44 @@ left a record nobody would ever close, and 30 min later the sweep told the owner
 ran (seen 2026-11-02, about 17 such records). Now the sweep retires such a record as `abandoned`, silently. `bg` cannot use `--pid` for this:
 `deadline start` refuses a pid that is its own caller's ancestor (it would be signalled), and a holder is never signalled.
 
+## Backlog guard (2026-12-17)
+
+On 2026-12-17 the sweep timer was installed on `vps-hub` for the first time. The state directory held 723 records, 55 of them still
+`running` although 137 to 337 hours old and with long-archived owners. The first pass spawned about 60 `_work` children at once
+(1.4 GB RSS), expired 46 records as "budget exceeded", sent every owner a notice and the operator a Hermes ping, then queued
+"owner notice retry 2/5" for each. Four guards stop that, all in `bin/deadline`:
+
+1. **Staleness cutoff** (`DEADLINE_STALE`, default `24h`; `0` turns it off). A `running` record whose deadline (budget plus
+   extensions, or the heartbeat timeout if that came first) passed longer ago than the cutoff is stale. It is retired as state
+   `abandoned` with one `abandoned (stale backlog: overdue Nh, more than 24h00m)` line in `sweep.log`, and nobody is told: no owner
+   notice, no Hermes ping. This covers an announce-only record (`notify`, or no pid), a record whose process is gone or reused or
+   unverifiable (instead of `lost`), and costs no burst budget. **A verified, still-live process under `kill` or `relay` is still
+   stopped** (SIGTERM, then SIGKILL after the grace): the cutoff silences the news, not the enforcement, because killing a runaway is
+   right however late the sweep arrives. That stop writes `recovery.suppressed = "stale backlog"` and no ping or notice, unless the
+   stop FAILED (`kill-failed` still tells the owner: the process is still running). `sweep --dry-run` says `would retire` or
+   `would stop ... (stale backlog: notices suppressed)`.
+2. **Burst cap** (`DEADLINE_MAX_NOTICES`, default `5`). One sweep pass sends at most that many notifications; each new expiry (its
+   owner notice and Hermes ping together) and each notice retry counts one. Further expiries are still enforced and recorded, but
+   their notice and ping are dropped: the record gets `recovery.suppressed = "burst cap"`, the pass logs
+   `NAME: ... [notice suppressed: burst cap]` for each, and the pass ends with ONE ping
+   `deadline sweep: K more expiries suppressed (burst cap N notices per pass); see sweep.log`. A suppressed expiry is never
+   announced later. A notice retry that does not fit just waits for the next pass.
+3. **Concurrency bound** (`DEADLINE_MAX_WORKERS`, default `4`). The detached `deadline _work` processes (the slow ping and relay I/O)
+   hold one of that many `flock` slot files (`.work-N.slot` in the state directory) for as long as they live; the worker inherits the
+   descriptor and the kernel frees it if the worker dies. With every slot busy `spawn_worker` starts nothing and returns False; the
+   order stays in the record, and a later pass hands it over again (`retry_notice` for an owner notice, `retry_recovery` for an
+   unclaimed recovery older than 30 s; both are still claimed at most once under the record lock).
+4. **A definitive refusal is terminal.** The owner notice goes through the send guard, `paseo agent inspect` and `paseo send`. When
+   the owner is archived, replaced with no live successor, or does not exist (`not found`), `relay_rc` returns `REFUSED` (3) and the
+   worker marks the notice `done` with `refused: true` (`deadline ls --json`: `notice_refused`): one attempt, not five, and no
+   "owner NOT reached" escalation ping. A transient refusal (pending permission card, agent not idle, daemon timeout, no JSON)
+   stays rc 2 and keeps the 5-attempt retry.
+
+Why these defaults: 24 h is longer than any registered budget or heartbeat in use (waiters 35 min, `bg` records a few hours), so a
+live job is never "stale", while a first sweep after a long gap cannot announce days-old news. The cap of 5 keeps a real storm
+(many jobs failing together) visible as 5 notices plus one summary, rather than silent. Four workers is well under an 8-core
+host's headroom and above the 1 to 3 notices a normal minute has.
+
 ## Agent-session no-progress check (alert only)
 
 Every sweep (throttled to one scan per 5 min) lists running Paseo agents, background workspaces included (`paseo ls -g --background --json`), and reads each one's `UpdatedAt` from
@@ -175,7 +213,7 @@ hand: two schedulers are safe (every record is under its own flock) but they dou
 ## Delivery and ownership details (PR 223 review, 2026-11-01)
 
 1. The owner notice is tracked apart from the at-most-once kill (the reroute went 2026-11-07, E7; a pre-2026-11-07 reroute record is item 22's case): a relay that exits non-zero stays `notice.done = false` in the record and later
-   sweeps retry it (at most 5 times, 60 s x attempt apart; `deadline ls --json` shows it). Recovery is marked done when the kill ran, not
+   sweeps retry it (at most 5 times, 60 s x attempt apart; `deadline ls --json` shows it; an archived, replaced or nonexistent owner is a terminal refusal after one attempt, see the Backlog guard). Recovery is marked done when the kill ran, not
    when the owner was reached.
 2. `deadline run` reserves its name (a `starting` placeholder, left alone by the sweep for 60 s) BEFORE it starts the command, so a refused name never
    ran the command; and it only advances or finishes the record carrying its own `reg_id`, so an old `run` whose terminal name was registered again

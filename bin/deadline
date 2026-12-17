@@ -54,6 +54,10 @@ read with .get. A record is enforced against the process START TIME recorded at 
 Test hooks: DEADLINE_NOW (epoch seconds), DEADLINE_RELAY, DEADLINE_HERMES_PING, DEADLINE_PASEO,
 DEADLINE_SETTLE_S (wait after a signal), DEADLINE_RUN_POLL (run loop tick), DEADLINE_AGENT_IDLE (default 30m),
 DEADLINE_AGENT_SCAN_EVERY (default 5m), DEADLINE_AGENT_REALERT (default 1h).
+Backlog guards (docs/deadline.md "Backlog guard"): DEADLINE_STALE (default 24h; 0 disables) retires a record overdue longer than
+that as `abandoned (stale backlog ...)` with no owner notice and no Hermes ping, DEADLINE_MAX_NOTICES (default 5) caps the
+notifications one sweep pass sends (the rest collapse into one summary ping), DEADLINE_MAX_WORKERS (default 4) caps live detached
+`_work` processes.
 """
 from __future__ import annotations
 
@@ -540,9 +544,15 @@ def _paseo_json(*args: str, timeout: float = 30) -> tuple[int, object | None, st
         return 1, None, f"paseo gave no JSON: {(r.stdout or r.stderr or '').strip()[:200]}"
 
 
+REFUSED = 3   # relay_rc: a DEFINITIVE refusal (the owner is archived, replaced with no live successor, or does not exist): never retried
+_NOT_FOUND_RE = re.compile(r"not found|no agent|unknown agent|no such agent", re.I)
+
+
 def relay_rc(owner: str, text: str) -> tuple[int, str]:
     """Queue an owner notice after checking the recipient and its pending cards.
     A structured `queued` receipt ends submission retries. Only `sent` and `completed` confirm delivery.
+    rc `REFUSED` (3) is terminal: an archived, replaced or nonexistent owner will not read a retry either (a transient refusal,
+    such as a pending card or a busy daemon, stays rc 2 and is retried).
 
     `DEADLINE_RELAY` (a test hook) names a stand-in program run as `PROGRAM ID --message-file -`."""
     if not owner or owner == "-":
@@ -566,13 +576,14 @@ def relay_rc(owner: str, text: str) -> tuple[int, str]:
     except Exception:  # noqa: BLE001 - the guard failing must not stop the notice; the inspect gate below still applies
         decision = None
     if decision is not None and decision.action == "refuse":  # a replaced owner with no live successor, or a cyclic ledger
-        return 2, f"not sent: {decision.reason}"
+        return REFUSED, f"not sent: {decision.reason}"
     if decision is not None and decision.action == "redirect":
         owner = decision.target
     rc, info, err = _paseo_json("agent", "inspect", owner, "--json", timeout=30)
     why = f"`paseo agent inspect` failed: {err}" if rc else _owner_send_refusal(info, owner)
     if why:
-        return 2, f"not sent: {why}"
+        definitive = bool(_NOT_FOUND_RE.search(err)) if rc else isinstance(info, dict) and info.get("Archived") is True
+        return (REFUSED if definitive else 2), f"not sent: {why}"
     with tempfile.TemporaryDirectory(prefix="deadline-notice-") as tmp:
         path = os.path.join(tmp, "message.txt")
         with open(path, "w", encoding="utf-8") as fh:
@@ -608,6 +619,72 @@ def relay(owner: str, text: str) -> str:
 NOTICE_TRIES = 5
 
 
+class Pass:
+    """The notification budget of ONE sweep pass (backlog guard): at most `left` owner notices or Hermes pings go out, the rest are
+    suppressed (logged, summarised in one ping at the end of the pass)."""
+
+    def __init__(self, cap: int):
+        self.cap, self.left, self.suppressed = cap, cap, []
+
+
+PASS: Pass | None = None   # None outside `sweep_once` (e.g. `deadline run`'s own backstop): no cap
+
+
+def admit(name: str, what: str) -> bool:
+    """A new expiry asks to notify: True while this pass has budget; else it is recorded as suppressed."""
+    if PASS is None:
+        return True
+    if PASS.left > 0:
+        PASS.left -= 1
+        return True
+    PASS.suppressed.append((name, what))
+    return False
+
+
+def admit_retry() -> bool:
+    """A notice retry spends the same budget but is never lost: it simply waits for a later pass."""
+    if PASS is None:
+        return True
+    if PASS.left > 0:
+        PASS.left -= 1
+        return True
+    return False
+
+
+def stale_s() -> float:
+    return fenv("DEADLINE_STALE", 24 * 3600)
+
+
+def overdue_s(rec: dict, n: float) -> float:
+    """Seconds since the record's deadline passed (its budget plus extensions, or its heartbeat timeout, whichever came first);
+    negative while it has not."""
+    exp = rec["started"] + rec["budget_s"] + rec.get("extended_s", 0)
+    if rec.get("heartbeat_s"):
+        exp = min(exp, rec.get("last_beat", rec["started"]) + rec["heartbeat_s"])
+    return n - exp
+
+
+def is_stale(rec: dict, n: float) -> bool:
+    cut = stale_s()
+    return cut > 0 and overdue_s(rec, n) > cut
+
+
+def claim_worker_slot() -> int | None:
+    """An fd holding an exclusive flock on one of DEADLINE_MAX_WORKERS slot files, or None when every slot is taken. The detached
+    worker inherits the fd (spawn_worker passes it), so the slot stays taken exactly while a `_work` process lives, and the
+    kernel frees it if that process dies."""
+    d = state_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    for i in range(max(1, int(fenv("DEADLINE_MAX_WORKERS", 4)))):
+        fd = os.open(d / f".work-{i}.slot", os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except OSError:
+            os.close(fd)
+    return None
+
+
 def notify(rec: dict, text: str) -> None:
     """Order an owner notice (the caller saves the record and calls spawn_worker). The notice is TRACKED in rec["notice"]: a relay
     without confirmed submission stays pending and later sweeps re-order it (at most NOTICE_TRIES, 60 s * attempt apart), separately
@@ -624,29 +701,55 @@ def retry_notice(rec: dict, dry: bool) -> str | None:
         return None
     if dry:
         return "would retry the owner notice"
+    if not admit_retry():
+        return None   # this pass has sent its share: the retry waits for a later pass
     nxt = nt.get("attempts", 0) + 1
     nt.update(want=True, inflight=False)
     save(rec)
-    spawn_worker(rec)
+    if not spawn_worker(rec):
+        return f"owner notice retry {nxt}/{NOTICE_TRIES} deferred (all {max(1, int(fenv('DEADLINE_MAX_WORKERS', 4)))} worker slots busy)"
     return f"owner notice retry {nxt}/{NOTICE_TRIES} queued"
 
 
-def spawn_worker(rec: dict) -> None:
+def retry_recovery(rec: dict, dry: bool) -> str | None:
+    """A recovery order that no worker claimed (every worker slot was busy when it was made, or the worker died first) is handed
+    to a worker again; the claim is atomic under the record lock, so it still runs at most once."""
+    rv = rec.get("recovery")
+    if not isinstance(rv, dict) or rv.get("state") != "started" or rv.get("claimed") or now() - rv.get("at", now()) < 30:
+        return None
+    if dry:
+        return "would hand the unclaimed recovery to a worker"
+    return "unclaimed recovery handed to a worker" if spawn_worker(rec) else "recovery still deferred (worker slots busy)"
+
+
+def spawn_worker(rec: dict) -> bool:
     """Hand the slow I/O (hermes-ping, relay up to 90 s) to a detached `deadline _work NAME`, so the 60 s
     enforcement pass never waits behind it: later records and SIGKILL escalations stay on schedule. The caller has saved `rec` and
     holds its lock, so the worker (which takes the lock) starts after the pass has finished with the record. DEADLINE_INLINE_WORKER=1
-    runs it inline instead (tests)."""
+    runs it inline instead (tests).
+    At most DEADLINE_MAX_WORKERS workers live at once (claim_worker_slot). With every slot busy this returns False and spawns nothing:
+    the order stays in the record and a later pass hands it over again (retry_notice, retry_recovery)."""
     if os.environ.get("DEADLINE_INLINE_WORKER") == "1":
         work(rec, held=True)
-        return
+        return True
+    try:
+        slot = claim_worker_slot()
+    except OSError:
+        slot = None
+    if slot is None:
+        return False
     try:
         p = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "_work", rec["name"]], stdin=subprocess.DEVNULL,
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, env=clean_env())
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, env=clean_env(),
+                             pass_fds=(slot,))
         p.wait(timeout=10)   # the worker double-forks at once (cmd_work): reap the short-lived first process
     except subprocess.TimeoutExpired:
         pass
     except OSError:
         pass   # the order stays in the record; retry_notice re-orders a notice, a recovery is at-most-once by design
+    finally:
+        os.close(slot)   # the detached worker keeps its own copy of the lock
+    return True
 
 
 def work(rec: dict, held: bool = False) -> None:
@@ -704,6 +807,8 @@ def work(rec: dict, held: bool = False) -> None:
         if notice_result and isinstance(cur.get("notice"), dict):
             nt = cur["notice"]
             nt.update(inflight=False, done=notice_result[0] == 0, result=notice_result[1])
+            if notice_result[0] == REFUSED:
+                nt.update(done=True, refused=True)   # archived / replaced / nonexistent owner: retrying cannot reach it, and no "NOT reached" ping
             if not nt["done"] and nt.get("attempts", 0) >= NOTICE_TRIES and not nt.get("escalated"):
                 nt["escalated"] = True   # once: the owner stayed unreachable through every retry
                 escalate = f"deadline {cur.get('name')} ({cur.get('owner')}): owner NOT reached after {NOTICE_TRIES} notice attempts ({notice_result[1][:80]}); last state {cur.get('state')}"
@@ -734,6 +839,16 @@ def recover(rec: dict) -> dict:
     action = rec.get("on_expire") or "kill"
     killed = rec.get("stopped_by_us", False)
     failed = rec.get("kill_failed", False)
+    if rec.get("stale_quiet") and not failed:   # a verified runaway was stopped, but the news is old: no owner notice, no ping
+        rec["recovery"] = {"state": "done", "at": now(), "claimed": True, "suppressed": "stale backlog",
+                           "outcome": [f"stale backlog ({rec['stale_quiet']}): stopped quietly, no notice, no ping"]}
+        save(rec)
+        return rec
+    if not admit(rec["name"], "KILL FAILED" if failed else rec.get("reason", "expired")):
+        rec["recovery"] = {"state": "done", "at": now(), "claimed": True, "suppressed": "burst cap",
+                           "outcome": [f"suppressed: this sweep pass already sent its {PASS.cap} notifications; see the summary ping"]}
+        save(rec)
+        return rec
     if failed:
         msg = message(rec, f"COULD NOT BE STOPPED, the process is still running ({rec.get('kill_detail', '?')})")
     else:
@@ -790,10 +905,22 @@ def stop_failed(rec: dict, n: float, detail: str) -> str:
 
 
 def step(rec: dict, dry: bool = False) -> str:
+    """Advance one record (see `_step`) and say, in the returned line, when its notifications were suppressed (burst cap, stale
+    backlog), so sweep.log records every one."""
+    t0 = now()
+    live = rec.get("state", "running") not in TERMINAL
+    out = _step(rec, dry)
+    rv = rec.get("recovery")
+    if live and not dry and isinstance(rv, dict) and rv.get("suppressed") and rv.get("at", 0) >= t0:
+        out += f" [notice suppressed: {rv['suppressed']}]"
+    return out
+
+
+def _step(rec: dict, dry: bool = False) -> str:
     """Advance one record; returns what was (or, in dry mode, would be) done. Caller holds the record lock."""
     st = rec.get("state", "running")
     if st in TERMINAL or st == "kill-failed":
-        retried = retry_notice(rec, dry)
+        retried = retry_recovery(rec, dry) or retry_notice(rec, dry)
         if st in TERMINAL:
             return retried or f"{st}"
         # kill-failed is live enforcement: the notice retry is queued (detached) and the SIGKILL retry below still runs this pass
@@ -817,6 +944,8 @@ def step(rec: dict, dry: bool = False) -> str:
         except ProcUnknown:
             pass
     if st == "running":
+        stale = is_stale(rec, n)
+        why_stale = f"stale backlog: overdue {fmt_dur(overdue_s(rec, n))}, more than {fmt_dur(stale_s())}"
         gone = holder_gone(rec)
         if gone:
             if dry:
@@ -826,6 +955,11 @@ def step(rec: dict, dry: bool = False) -> str:
         if ts in ("gone", "reused", "unverified"):
             if ts != "reused" and registrar_alive(rec):
                 return "ok"   # a `run` child that exited a moment ago: its registrar records the rc on its next poll
+            if stale:   # nothing to stop and the news is old: retire it, tell nobody
+                if dry:
+                    return f"would retire: abandoned ({why_stale})"
+                save(finish(rec, "abandoned", n, reason=why_stale))
+                return f"abandoned ({why_stale})"
             if rec.get("stateless") and ts in ("gone", "reused"):
                 why = "stateless waiter gone (pid reused)" if ts == "reused" else "stateless waiter gone"
                 if dry:
@@ -837,10 +971,13 @@ def step(rec: dict, dry: bool = False) -> str:
             why = {"reused": "pid reuse: the pid now has another start time, not signalled",
                    "unverified": "no start time was recorded for the pid, so it is never signalled"}.get(ts, "process gone")
             rec.update(state="lost", ended=n, reason=why)
-            notify(rec, message(rec, f"watched process is {ts} and was never marked done"))
+            if admit(rec["name"], f"lost ({ts})"):
+                notify(rec, message(rec, f"watched process is {ts} and was never marked done"))
+                save(rec)
+                spawn_worker(rec)
+                return f"lost ({ts})"
             save(rec)
-            spawn_worker(rec)
-            return f"lost ({ts})"
+            return f"lost ({ts}) [notice suppressed: burst cap]"
         reason = None
         if n - rec["started"] > rec["budget_s"] + rec.get("extended_s", 0):
             reason = "budget exceeded"
@@ -848,10 +985,19 @@ def step(rec: dict, dry: bool = False) -> str:
             reason = f"no heartbeat for {fmt_dur(n - rec.get('last_beat', rec['started']))}"
         if not reason:
             return "ok"
+        announce_only = (rec.get("on_expire") or "kill") == "notify" or ts == "none"
         if dry:
-            return f"would stop: {reason}"
+            if stale and announce_only:
+                return f"would retire: abandoned ({why_stale})"
+            return f"would stop: {reason}" + (" (stale backlog: notices suppressed)" if stale else "")
         rec["reason"] = reason
-        if (rec.get("on_expire") or "kill") == "notify" or ts == "none":
+        if stale and announce_only:   # nothing is stopped here and the announcement would be days old: retire it quietly
+            save(finish(rec, "abandoned", n, reason=why_stale))
+            return f"abandoned ({why_stale}; was: {reason})"
+        if stale:
+            # Decision: a verified runaway is still stopped (killing it is right however late), only its notices are dropped.
+            rec["stale_quiet"] = why_stale
+        if announce_only:
             rec = recover(finish(rec, "expired", n))   # the named announce-only cases: --on-expire notify, or a wait with no pid
             save(rec)
             return f"expired ({reason}); announced, nothing to kill or not asked to; recovery once"
@@ -1280,7 +1426,8 @@ def describe(rec: dict) -> dict:
             "heartbeat_age_s": round(n - rec.get("last_beat", started)), "checkpoint": rec.get("checkpoint"),
             "on_expire": rec.get("on_expire"), "reason": rec.get("reason"),
             "recovery": (rec.get("recovery") or {}).get("outcome") if isinstance(rec.get("recovery"), dict) else None,
-            "notice_done": (rec.get("notice") or {}).get("done") if isinstance(rec.get("notice"), dict) else None}
+            "notice_done": (rec.get("notice") or {}).get("done") if isinstance(rec.get("notice"), dict) else None,
+            "notice_refused": bool((rec.get("notice") or {}).get("refused")) if isinstance(rec.get("notice"), dict) else None}
 
 
 def cmd_ls(a) -> int:
@@ -1312,6 +1459,23 @@ def cmd_ls(a) -> int:
 
 
 def sweep_once(dry: bool, agents: bool, agents_now: bool) -> list[dict]:
+    """One enforcement pass. Backlog guard: it sends at most DEADLINE_MAX_NOTICES notifications (default 5; each new expiry and each
+    notice retry counts one); further expiries are still enforced and recorded, their notices are suppressed and logged, and ONE
+    summary ping says how many."""
+    global PASS
+    PASS = Pass(max(0, int(fenv("DEADLINE_MAX_NOTICES", 5))))
+    try:
+        results = _sweep_records(dry, agents, agents_now)
+        if PASS.suppressed and not dry:
+            k = len(PASS.suppressed)
+            send_agent_alerts([{"id": "-", "text": "", "ping": f"deadline sweep: {k} more expir{'y' if k == 1 else 'ies'} suppressed "
+                                f"(burst cap {PASS.cap} notices per pass); see sweep.log"}])
+        return results
+    finally:
+        PASS = None
+
+
+def _sweep_records(dry: bool, agents: bool, agents_now: bool) -> list[dict]:
     results = []
     for name, rec in all_records():
         if rec is None:
