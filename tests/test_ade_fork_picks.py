@@ -108,7 +108,7 @@ GOOD_SHA = "a" * 40
 def test_shipped_registry_is_valid():
     entries = fp.load_registry()
     by_id = {e["id"]: e for e in entries}
-    assert len(by_id) == 80
+    assert len(by_id) == 81
     upstream_backports = {
         "paseo-upstream-invalid-session-mode-drop": ("657e94e8ebcb6fe50040cacfe29050bfad94b9bd", 144, False),
         "paseo-upstream-durable-agent-subscriptions": ("b97d21a7dfac3c1035f13ea607c42ca8d6def5b4", 145, True),
@@ -129,6 +129,7 @@ def test_shipped_registry_is_valid():
         "paseo-send-system-origin": (35, "c5669ad73c3a9a9598b7a8ca85d444f0fb1b39e7", 148),
         "paseo-system-origin-send-audit-log": (36, "0a5da0042cc697afaccd45d5751ddeb4f87b5d35", 149),
         "paseo-soft-steer-class3-600s-paired-host": (37, "569ce0cc454c430238cc4ab03bc528f951f2a817", 150),
+        "paseo-cross-host-peer-120s-floor": (38, "039332041fdcacc5f7605d2d69c3e711ed746a9c", 151),
     }
     for pick_id, (pr, head, order) in fork14_merged.items():
         pick = by_id[pick_id]

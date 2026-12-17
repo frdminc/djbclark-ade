@@ -1080,10 +1080,24 @@ component = "paseo"
 repo = "frdminc/paseo"
 pr = 37
 expected_head = "569ce0cc454c430238cc4ab03bc528f951f2a817"
-intent = "Class 3 queued peer messages soft-steer at the next tool boundary after 600 s (maxQueueWaitMs override; null keeps one queue-only); an omitted class on a non-human peer send defaults to Class 3; authenticated paired-host peers get the same class-based promotion; cloud/nats/holepunch/github stay queue-only"
+intent = "Class 3 queued peer messages soft-steer at the next tool boundary after 600 s (maxQueueWaitMs override; null keeps one queue-only); an omitted class on a non-human peer send defaults to Class 3; authenticated paired-host peers get class-based promotion floored at Class 1 (120 s, see order 151); cloud/nats/holepunch/github stay queue-only"
 target = "desktop-build-14"
 status = "carried"
 upstream = "https://github.com/getpaseo/paseo/pull/13742"
 trial_required = false
 order = 150
-notes = "2026-12-17 operator ruling (Class 3 soft-steers after 10 min). Fork 14 feature PR https://github.com/frdminc/paseo/pull/37 @ 569ce0cc454c430238cc4ab03bc528f951f2a817, merged to frdminc/paseo:main as b376327b1; live two-daemon proof 10m17s, interruptCount=0 (fae60843 report on mac). ADE doorbell side: frdminc/djbclark-ade#1513. Upstream PR getpaseo/paseo#13742 carries it as bd142b7dd (that PR's head is now ed463cda, which already includes the cross-host cap). DO NOT cut desktop build 14 with this pick alone: as merged, a paired host can trigger an immediate soft-steer via Class 0 or maxQueueWaitMs 0; the fix frdminc/paseo#38 (open, head 039332041fdc; Class 0 local-only, 120 s cross-host floor) must be carried with it, as order 151 once it merges."
+notes = "2026-12-17 operator ruling (Class 3 soft-steers after 10 min). Fork 14 feature PR https://github.com/frdminc/paseo/pull/37 @ 569ce0cc454c430238cc4ab03bc528f951f2a817, merged to frdminc/paseo:main as b376327b1; live two-daemon proof 10m17s, interruptCount=0 (fae60843 report on mac). ADE doorbell side: frdminc/djbclark-ade#1513. Upstream PR getpaseo/paseo#13742 carries it as bd142b7dd (that PR's head is now ed463cda, which already includes the cross-host cap). DO NOT cut desktop build 14 with this pick alone: as merged, a paired host can trigger an immediate soft-steer via Class 0 or maxQueueWaitMs 0; carry paseo-cross-host-peer-120s-floor (frdminc/paseo#38, order 151, merged 82ec7635e) with it."
+
+[[pick]]
+id = "paseo-cross-host-peer-120s-floor"
+component = "paseo"
+repo = "frdminc/paseo"
+pr = 38
+expected_head = "039332041fdcacc5f7605d2d69c3e711ed746a9c"
+intent = "Class 0 stays local-only: an agent-message or agent-notification with source.serverId set (a paired cross-host peer) waits at least 120 s (Class 1) before a soft-steer, across wait resolution, steer eligibility, soft-steer metadata, SQLite restore and the admit() immediate-steer shortcut; maxQueueWaitMs null still opts out, longer waits are kept, bad values fail closed"
+target = "desktop-build-14"
+status = "carried"
+upstream = "https://github.com/getpaseo/paseo/pull/13742"
+trial_required = false
+order = 151
+notes = "2026-12-17, frdminc/djbclark-ade#1512 constraint (Class 0 strictly local-only, paired cross-host peers floored at Class 1). Fork PR https://github.com/frdminc/paseo/pull/38 @ 039332041fdc, merged to frdminc/paseo:main as 82ec7635e (fae60843 report on mac; independent adversary PASS, no findings; CI green apart from an unrelated Windows PTY flake). Must ship together with paseo-soft-steer-class3-600s-paired-host (order 150). Upstream getpaseo/paseo#13742 head ed463cda already includes this cap."
