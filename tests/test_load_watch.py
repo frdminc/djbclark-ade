@@ -453,6 +453,7 @@ def ticket_module(tmp_path, monkeypatch, bgrun_rc=None, ask_rc=0, **kw):
     """load-watch with HOME, SUDO_ASK and BGRUN_BIN all in tmp_path; returns (module, bgrun calls file, sudo-ask calls file)."""
     lw = load_module()
     monkeypatch.delenv("ADE_APPROVAL_GATE_BIN", raising=False)
+    monkeypatch.setenv("LW_LINUX_CI_DEFAULT", "0")  # in-process `cmd_ci` checks never depend on the runner having (or lacking) sudo-ask
     monkeypatch.setattr(lw, "HOME", tmp_path / "home")
     monkeypatch.setattr(lw, "REGISTRY", tmp_path / "ci-only.tsv")  # never the real registry
     ask_calls = stub_sudo_ask(tmp_path, ask_rc)
@@ -1976,6 +1977,25 @@ def test_linux_default_explicit_rows_win(tmp_path):
     other = _git_repo(tmp_path, "other")
     (tmp_path / "ci-only.tsv").write_text(f"{rows(tmp_path)[0][0]}\tci\tscripts/ci-run\t2026-12-17\n{other.resolve()}\tlocal\tneeds Xcode\t2026-12-17\n")
     assert run(tmp_path, "ci", "check", str(other), LW_LINUX_CI_DEFAULT="1").stdout.split("\t")[:2] == ["local", "needs Xcode"]
+
+
+def test_linux_default_lapsed_local_rows_become_implicit_ci(tmp_path):
+    repo = _git_repo(tmp_path)
+    top = os.path.realpath(repo)
+    for note in ("[window 1000] old window row", "[ticket 0badc0de] old ticket row"):  # lapsed: window in the past, no live ticket
+        (tmp_path / "ci-only.tsv").write_text(f"{top}\tlocal\t{note}\t2026-12-17\n")
+        chk = run(tmp_path, "ci", "check", str(repo), LW_LINUX_CI_DEFAULT="1")
+        assert chk.returncode == 0 and chk.stdout.split("\t")[0] == "ci" and chk.stdout.rstrip("\n").endswith(f"implicit:{top}"), note
+        assert "treating it as undecided" in chk.stderr
+        assert json.loads(run(tmp_path, "ci", "status", str(repo), "--json", LW_LINUX_CI_DEFAULT="1").stdout)["source"] == "implicit"
+        assert run(tmp_path, "ci", "check", str(repo)).returncode == 1  # forced off (the macOS behaviour): undecided, as before
+
+
+def test_incident_brief_says_an_implicit_ci_repo_defaults_to_ci(tmp_path, monkeypatch):
+    lw = load_module()
+    repo = {"top": "/r", "cores": 4.0, "bg_cores": 0.0, "rule": "", "remote": "", "ci": None, "ci_implicit": True}
+    assert "No recorded CI decision, but this host treats an undecided repo as `ci`" in lw.repo_line(repo)
+    assert "No CI decision yet." in lw.repo_line(dict(repo, ci_implicit=False))
 
 
 def test_linux_default_local_decide_has_no_dead_end_prompt(tmp_path):

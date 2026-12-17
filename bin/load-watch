@@ -909,6 +909,7 @@ def work_repos(g, session_top, parent, cmds):
     out = sorted(repos.values(), key=lambda r: -r["cores"])
     for r in out:
         r["ci"] = decision(r["top"], rows)[1]
+        r["ci_implicit"] = r["ci"] is None and implicit_ci_default()  # no row, but this host treats undecided as `ci` (the brief says so)
         r["remote"] = forgejo_remote(r["top"])
     return {"repos": out, "unmapped": round(unmapped, 2), "guess": guess}
 
@@ -1081,6 +1082,8 @@ def repo_line(r):
             and not r["rule"] else "." if r["bg_cores"] else ", which refuses builds there; something bypassed it.")
     elif mode:
         verdict = f"Decision: `{mode}` ({text}). {ran}."
+    elif r.get("ci_implicit"):
+        verdict = f"No recorded CI decision, but this host treats an undecided repo as `ci` (implicit, CI-first by default). {ran}."
     else:
         verdict = f"No CI decision yet. {ran}."
     return f"{where} {verdict}"
@@ -3456,7 +3459,7 @@ def cmd_ci(a):
             argv.append("--dry-run")
         return _ccf.main(argv)
     if not a.dir:
-        print("load-watch ci check|rm|decide needs DIR", file=sys.stderr)
+        print("load-watch ci check|status|rm|decide needs DIR", file=sys.stderr)
         return 2
     top = a.dir.rstrip("/") if a.dir.endswith("/*") else (git_top(a.dir) or os.path.realpath(a.dir))
     if a.op in ("record", "route"):

@@ -1902,11 +1902,35 @@ def test_a_pass_where_every_record_errored_does_not_advance_the_stamp(env, inpro
     assert dl.read_stamp() == T0 - 5 * HOUR
     monkeypatch.setattr(dl, "_sweep_records", lambda *a: [{"name": "a", "action": "error: boom"}, {"name": "b", "action": "ok"}])
     dl.sweep_once(False, False, False)
-    assert dl.read_stamp() == T0, "one record handled: the pass counts"
+    assert dl.read_stamp() == T0 - 5 * HOUR, "a live record errored: an enforcer never saw its deadline, so the pass does not count"
+    monkeypatch.setattr(dl, "_sweep_records", lambda *a: [{"name": "a", "action": "error: boom", "state": "done"}, {"name": "b", "action": "ok"}])
+    dl.sweep_once(False, False, False)
+    assert dl.read_stamp() == T0, "only a terminal record errored and another was handled: the pass counts"
+    dl.write_stamp(T0 - 5 * HOUR)
+    # terminal records never touch `ps`, so they do not make a pass where every LIVE record errored count
+    monkeypatch.setattr(dl, "_sweep_records", lambda *a: [{"name": "t", "action": "done", "state": "done"}, {"name": "a", "action": "error: boom", "state": "running"}])
+    dl.sweep_once(False, False, False)
+    assert dl.read_stamp() == T0 - 5 * HOUR
     dl.write_stamp(T0 - 5 * HOUR)
     monkeypatch.setattr(dl, "_sweep_records", lambda *a: [])
     dl.sweep_once(False, False, False)
     assert dl.read_stamp() == T0, "an empty pass is a real pass"
+
+
+def test_prune_keeps_a_terminal_record_that_still_owes_a_notice(env, inproc, monkeypatch):
+    dl = inproc
+    base = {"owner": "o", "started": T0 - 30 * 86400, "budget_s": 10, "ended": T0 - 20 * 86400}
+    recs = {
+        "owes-recovery": dict(base, name="owes-recovery", state="expired", recovery={"state": "started", "claimed": False, "deferred": True, "at": T0 - 20 * 86400}),
+        "owes-lost": dict(base, name="owes-lost", state="lost", notice={"text": "x", "attempts": 0, "done": False, "want": True}),
+        "orphan": dict(base, name="orphan", state="expired", recovery={"state": "started", "claimed": False, "at": T0 - 20 * 86400}),
+        "sent": dict(base, name="sent", state="lost", notice={"text": "x", "attempts": 1, "done": True, "want": False}),
+    }
+    for r in recs.values():
+        dl.save(r)
+    dl.prune()
+    left = {n for n in recs if (env.state / f"{n}.json").exists()}
+    assert left == {"owes-recovery", "owes-lost"}, "an unsent deferred notice survives the 7-day prune; sent ones and true orphans do not"
 
 
 def test_a_deferred_notice_is_never_aged_out_by_the_cutoff(env):

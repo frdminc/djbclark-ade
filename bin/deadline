@@ -1183,16 +1183,26 @@ def _step(rec: dict, dry: bool = False) -> str:
     return f"unknown state {st}"
 
 
+def owes_news(rec: dict) -> bool:
+    """True while a terminal record still holds a notice nobody has sent: a deferred recovery order no worker has claimed, or a
+    `lost` record's notice never tried (both wait for the burst cap). `prune` keeps such a record however old it is."""
+    rv, nt = rec.get("recovery"), rec.get("notice")
+    if isinstance(rv, dict) and rv.get("state") == "started" and not rv.get("claimed") and rv.get("deferred"):
+        return True
+    return (rec.get("state") == "lost" and isinstance(nt, dict) and bool(nt.get("want")) and not nt.get("done")
+            and nt.get("attempts", 0) == 0)
+
+
 def prune() -> None:
     """Terminal records older than 7 days (by their own `ended`) are removed, each under its lock after a fresh reload (a name
-    re-registered meanwhile is never deleted); so are orphan lock files (unlinked while the lock is held; see Locked) and
+    re-registered meanwhile is never deleted; one that still owes a notice, `owes_news`, is kept); so are orphan lock files (unlinked while the lock is held; see Locked) and
     quarantined corrupt records after 7 days (by mtime)."""
     d = state_dir()
     for name, rec in all_records():
-        if rec and rec.get("state") in TERMINAL and now() - rec.get("ended", now()) > 7 * 86400:
+        if rec and rec.get("state") in TERMINAL and now() - rec.get("ended", now()) > 7 * 86400 and not owes_news(rec):
             with Locked(name) as got:
                 cur = load(name) if got else None
-                if cur and cur.get("state") in TERMINAL and now() - cur.get("ended", now()) > 7 * 86400:
+                if cur and cur.get("state") in TERMINAL and now() - cur.get("ended", now()) > 7 * 86400 and not owes_news(cur):
                     rec_path(name).unlink(missing_ok=True)
     for p in d.glob(".*.lock"):
         if not (d / (p.name[1:-5] + ".json")).exists():
@@ -1594,8 +1604,12 @@ def sweep_once(dry: bool, agents: bool, agents_now: bool) -> list[dict]:
     try:
         results = _sweep_records(dry, agents, agents_now)
         recs = [r for r in results if r["name"] != "(agents)"]
-        if not dry and not (recs and all(r["action"].startswith("error:") for r in recs)):
-            write_stamp(began)   # the pass START; a pass where every record errored enforced nothing and does not count
+        errored = [r for r in recs if r["action"].startswith("error:")]
+        # a pass counts only if every LIVE record was evaluated: one that errored (terminal records usually do not touch `ps`, so they
+        # prove nothing about the enforcer) was never seen by an enforcer, so a later pass must not read its deadline as backlog
+        unseen = [r for r in errored if r.get("state", "running") not in TERMINAL]
+        if not dry and not unseen and not (recs and len(errored) == len(recs)):
+            write_stamp(began)   # the pass START
             if PASS.deferred:
                 k = len(PASS.deferred)
                 send_agent_alerts([{"id": "-", "text": "", "ping": f"deadline sweep: {k} more notice{'' if k == 1 else 's'} deferred "
@@ -1624,7 +1638,7 @@ def _sweep_records(dry: bool, agents: bool, agents_now: bool) -> list[dict]:
                     continue
                 results.append({"name": name, "action": step(fresh, dry), "state": fresh.get("state")})
         except Exception as e:  # noqa: BLE001 - one bad record never stops the pass
-            results.append({"name": name, "action": f"error: {type(e).__name__}: {e}"})
+            results.append({"name": name, "action": f"error: {type(e).__name__}: {e}", "state": rec.get("state", "running")})
     if not dry:
         try:
             prune()

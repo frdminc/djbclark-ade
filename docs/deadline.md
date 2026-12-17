@@ -68,7 +68,8 @@ exits between two `run` polls is not `lost`: while its `run` registrar is alive 
    record being advanced by another enforcer (`run` loop) is skipped (per-record `flock`). `sweep.log` is truncated past 1 MB. Names must match
    `[A-Za-z0-9_][A-Za-z0-9._-]{0,99}` and not be `agents` (the agent-check state file).
 5. A watched process that is gone without `done` becomes `lost` and the owner is told. A `--holder` that is gone without `done`, or a `deadline run --stateless` waiter that vanishes together with its registrar before `done`, makes the record `abandoned`, silently (above and below).
-6. Terminal records are pruned after 7 days, with orphan lock files. State: `~/.local/state/deadlines/` (`DEADLINE_STATE_DIR`), one JSON file per name.
+6. Terminal records are pruned after 7 days, with orphan lock files; one that still owes a notice (a deferred recovery order no worker
+   claimed, or a `lost` record's notice never tried) is kept until it is sent. State: `~/.local/state/deadlines/` (`DEADLINE_STATE_DIR`), one JSON file per name.
 
 ## Waiters register themselves (2026-11-02)
 
@@ -139,7 +140,7 @@ On 2026-12-17 the sweep timer was installed on `vps-hub` for the first time. The
 1. **Staleness cutoff** (`DEADLINE_STALE`, default `24h`; `0` turns it off). A `running` record is stale when its deadline (budget
    plus extensions, or the heartbeat timeout if that came first) passed longer ago than the cutoff **and a sweeper had its chance**:
    the deadline passed before the start of the previous sweep pass (`.sweep-stamp` in the state directory: the pass START time,
-   written once a real pass finishes, not advanced by a pass in which every record errored, and clamped to now if a clock step put
+   written once a real pass finishes, not advanced by a pass in which any live record errored (or every record did), and clamped to now if a clock step put
    it in the future), or there is no previous pass on record (the first sweep on a host is a backlog). **Only a sweep pass may
    quiet-retire**: `deadline run` checks its own record outside any pass, so a run whose machine slept past the cutoff still gets
    its stop and its notice. A deadline that passed after

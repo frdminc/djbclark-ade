@@ -415,6 +415,18 @@ def test_install_systemd_native_rechecks_cron_under_the_lock_and_never_writes_it
     assert sd.cron_store.read_text() == OTHER_CRON and ["-"] not in sd.cron_calls()
 
 
+def test_an_unusable_crontab_lock_defers_instead_of_failing(sd):
+    root = _mini_catalog(sd.tmp)
+    catalog = ai.load_catalog(root=root)
+    job_row = next(j for j in catalog.jobs if j["name"] == "deadline-sweep")
+    subst = S.job_subst_from_row(job_row, root=root, env=sd.env, extra=None)
+    job = S.Job.from_plist(root / job_row["plist"], subst, ade=root)
+    (sd.tmp / "lock").write_text("a file where the lock directory should be\n")   # mkdir of the lock's parent fails
+    with pytest.raises(S.NativeDefer, match="crontab lock .* unavailable"):
+        S.install_systemd_native(job, env=sd.env, state_dir=sd.state)
+    assert list(sd.units.iterdir()) == [] and not {"daemon-reload", "enable", "restart"} & set(sd.verbs())
+
+
 def test_back_out_leaves_a_unit_another_writer_replaced_meanwhile(sd, monkeypatch):
     root = _mini_catalog(sd.tmp)
     catalog = ai.load_catalog(root=root)

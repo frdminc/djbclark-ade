@@ -1181,7 +1181,11 @@ def _install_systemd_native_locked(job: Job, *, env: Mapping[str, str] | None = 
     for path in (c.units / f"{job.label}.service", c.units / f"{job.label}.timer"):
         if os.path.lexists(path):
             raise NativeDefer(f"{path} appeared after admission; left untouched")
-    with _CronLock(c.lock):   # writer_lock (held by the caller) then _CronLock: no path takes them in the reverse order
+    with contextlib.ExitStack() as locks:   # writer_lock (held by the caller) then _CronLock: no path takes them in the reverse order
+        try:
+            locks.enter_context(_CronLock(c.lock))
+        except OSError as exc:   # the lock file cannot be made or opened: nothing is written yet, so it defers like a busy lock
+            raise NativeDefer(f"crontab lock {c.lock} unavailable ({exc}); deferred, nothing touched") from exc
         hold = cron_trigger_hold(c.crontab, job.label, c.env)
         if hold:
             raise NativeDefer(hold)
@@ -3343,7 +3347,7 @@ def systemd_admission(
     4. Any failure of that query (no systemctl, the user bus unreachable, a timeout, output missing a field) defers: fail closed.
     5. When `crontab` (the binary, passed like `systemctl`; None = no cron) is given, `crontab -l` (read-only) must show no
        `ade-sched:LABEL` block: a cron trigger needs a drain before the job moves to systemd, so it defers. An unreadable
-       crontab (rc other than 0, or 1 with "no crontab") also defers.
+       crontab (rc other than 0, except rc 1 with "no crontab", which means empty) also defers.
 
     `env` must be the Backend's env: `detect` and `systemd_env` already point `systemctl --user` at the user bus when
     XDG_RUNTIME_DIR is unset. Not covered: a unit another writer creates between the query and `install_systemd_native`'s

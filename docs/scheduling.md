@@ -881,14 +881,16 @@ Like launchd, only the write that cannot kill or overwrite is admitted (case 1 o
    backend, which no adapter does). When a `crontab` binary exists the adapter runs the read-only `crontab -l` and defers
    (`cron trigger of LABEL exists; backend migration needs a drain`) if an `ade-sched:LABEL` block, or a BEGIN line
    without its END, is there. `crontab -l` rc 1 with "no crontab" means empty; any other failure defers (fail closed). No
-   `crontab` binary means no cron trigger to find. The crontab is never written.
+   `crontab` binary means no cron trigger to find: that depends on `PATH` (or `ADE_SCHED_CRONTAB`) at reconcile time, so a
+   reconcile run with a `PATH` that lacks `crontab` cannot see a block an earlier install wrote. The crontab is never written.
 
 **The write.** `install_systemd_native` takes the label's exclusive writer lock without waiting (a run or another ADE
 writer holding it is a defer, never a wait), re-checks that both unit paths are still absent, creates each unit with
-`create_exclusive` (an `O_EXCL` temp file hard-linked to the target, never `os.replace`; mode 0600), then runs the same
+`create_exclusive_fd` (an `O_EXCL` temp file hard-linked to the target, never `os.replace`; mode 0600; it returns the open descriptor), then runs the same
 activation as `install` (`daemon-reload`, `enable`, `restart`). It re-reads the crontab read-only under the writer lock
 and, as well, the shared crontab lock (taken after the writer lock; nothing takes them in the reverse order, so a low-level
-cron install cannot add a block between the re-check and the creates) and defers on a cron block of the label (item 4); it
+cron install cannot add a block between the re-check and the creates) and defers on a cron block of the label (item 4). If
+that lock file cannot be made or opened (`OSError`), the install defers too (nothing is written yet). It
 never writes the crontab, so it cannot migrate a job from cron. The
 linger gate and the linked-worktree guard of `install` apply unchanged. If a unit path appeared since admission, nothing
 is overwritten: a unit this call already created (if any) is unlinked again only if `lstat(path)` still names the inode of the
