@@ -87,9 +87,10 @@ on vps-hub). Open, all with the Paseo lead (fae60843) unless noted:
    `PASEO_AGENT_ID` only), so script, launchd and Hermes sends are not Stop-held and default to `queue`, not `interrupt`;
    then ADE senders adopt the flag (ADE).
 2. A failed or rejected dispatch calls `hold()` without `humanOnly` (`delivery.ts`), so it strands peer messages too.
-   Upstream `getpaseo/paseo#12797` (fixes `#12768`, invalid `sessionMode`) is queued as a Fork 14 backport in
-   `config/fork-picks.toml`; other dispatch failures need `humanOnly` plus a bounded retry.
-3. `getpaseo/paseo#13335` (durable agent subscriptions) is queued as a trial Fork 14 backport.
+   Done in the fork: `frdminc/paseo#33` (cherry-pick of upstream `getpaseo/paseo#12797`, fixes `#12768`, invalid
+   `sessionMode`) and `frdminc/paseo#34` (`humanOnly` hold plus a bounded 5 s/15 s/45 s retry), both carried in
+   `config/fork-picks.toml`; live once a fork build with them runs.
+3. `getpaseo/paseo#13335` (durable agent subscriptions): dropped from Fork 14, deferred to the next upstream rebase.
 4. The `WATCH all` queue-age observer (`bin/ade-queue-age`, ADE) is in review. It is observe-only.
 5. Upstream the fork behaviour and items 1–2 (Paseo: issues for bugs, Discussions for features).
 6. Operator ruling 2026-12-17 (`/steps` to the djbclark-ade lead): "Class 3 soft-steers after 10 min". Acks and FYIs

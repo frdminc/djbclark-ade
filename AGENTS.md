@@ -241,7 +241,7 @@ The weakness is accepted (docs/threat-model.md section 5 item 9; docs/code-revie
    batched) and Class 3 acks/FYIs (`600 s`, ruled 2026-12-17) requests promote only to cooperative
    tool-boundary soft steer (or ADE's `PostToolUse` doorbell on non-steerable providers, never destructive
    `session.interrupt()`) when no pending card or `ade.nosteer_until` lease holds, cross-host peers included
-   (`2026-12-10`, [the messaging policy](docs/messaging-architecture.md); fork 13 carries the queue picks; the Class 3 and cross-host promotion waits on a Paseo fork change, not live; a send with no `PASEO_AGENT_ID` (scripts, launchd, Hermes) stays held after a Stop until the fork adds a non-human origin flag).
+   (`2026-12-10`, [the messaging policy](docs/messaging-architecture.md); fork 13 carries the queue picks; Class 1/2 promotion and the doorbell are not yet live-tested; Class 3 and cross-host promotion wait on a Paseo fork change, not live; a send with no `PASEO_AGENT_ID` (scripts, launchd, Hermes) stays held after a Stop until a fork build with `frdminc/paseo#35` runs and ADE senders pass `--origin`).
    Route a 30-minute operator-facing SLA breach to the standing watcher first. Local control exceptions,
    permission boundaries and retry details are in [the messaging policy](docs/messaging-architecture.md)
    and [orchestration practices, section 5a](docs/orchestration-practices.md#5a-messages-between-agents-agentsmd-order-10-re-based-2026-11-09).

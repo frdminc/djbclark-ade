@@ -46,7 +46,8 @@ message still waits for the operator's GUI up-arrow click. The change was
 requested from the Paseo-lane agent on 2026-12-17; until it ships and is picked
 into the running fork build, treat all three cases as queue-only. The
 Cloud/NATS/Holepunch/GitHub exclusion below is unchanged: only paired-host Paseo
-daemons are in scope. ADE's own doorbell (`bin/ade_doorbell.py`, non-steerable providers) still keeps Class 3
+daemons are in scope, and only Classes 1–3: Class 0 `control`/`safety` immediate steer stays local-only, because
+the `ade.lead` ownership lineage it relies on cannot be proven across hosts. ADE's own doorbell (`bin/ade_doorbell.py`, non-steerable providers) still keeps Class 3
 queue-only (it rejects a `max_queue_wait_s` for it); moving it to `600 s` is a separate ADE change, not made here.
 
 Reconcile the initial receipt before sending any reminder. Pending question or
