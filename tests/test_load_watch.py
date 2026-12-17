@@ -17,6 +17,7 @@ def lw_env(tmp_path, **extra_env):
     # HOME is a scratch directory: a `local` decision asks `$HOME/.local/bin/sudo-ask` (djbclark's Touch ID dialog), never the real one
     env = dict(os.environ, HOME=str(tmp_path / "home"), LW_STATE_DIR=str(tmp_path / "state"), LW_REGISTRY=str(tmp_path / "ci-only.tsv"))
     env.pop("ADE_APPROVAL_GATE_BIN", None)
+    env["LW_LINUX_CI_DEFAULT"] = "0"  # the Linux CI-first default is off unless a test asks for it (CI hosts have no sudo-ask)
     env.update(extra_env)
     return env
 
@@ -1934,3 +1935,83 @@ def test_resolve_bgrun_bin_falls_back_to_stable_local_bin_entry_point(tmp_path, 
     acct = tmp_path / "acct"
     acct.mkdir()
     assert lw.resolve_bgrun_bin(acct) == acct / ".local" / "bin" / "bgrun"
+
+
+# --- Linux hosts without sudo-ask: an undecided directory is implicit `ci` (operator, 2026-12-17) ---
+
+def _git_repo(tmp_path, name="repo"):
+    repo = tmp_path / name
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    return repo
+
+
+def test_linux_default_undecided_dir_is_implicit_ci(tmp_path):
+    repo = _git_repo(tmp_path)
+    chk = run(tmp_path, "ci", "check", str(repo), LW_LINUX_CI_DEFAULT="1")
+    assert chk.returncode == 0
+    mode, text, key = chk.stdout.rstrip("\n").split("\t")
+    assert (mode, key) == ("ci", f"implicit:{repo.resolve()}")
+    assert "linux host without sudo-ask: CI-first by default" in text
+    st = json.loads(run(tmp_path, "ci", "status", str(repo), "--json", LW_LINUX_CI_DEFAULT="1").stdout)
+    assert st["source"] == "implicit" and st["implicit"] is True and st["mode"] == "ci" and st["text"] == text
+    assert "(implicit)" in run(tmp_path, "ci", "status", str(repo), LW_LINUX_CI_DEFAULT="1").stdout
+    assert rows(tmp_path) == []  # nothing was recorded: it is a default, not a row
+
+
+def test_linux_default_off_leaves_undecided(tmp_path):
+    repo = _git_repo(tmp_path)
+    assert run(tmp_path, "ci", "check", str(repo)).returncode == 1  # the macOS behaviour, unchanged
+    st = json.loads(run(tmp_path, "ci", "status", str(repo), "--json").stdout)
+    assert (st["source"], st["implicit"], st["mode"]) == ("none", False, None)
+
+
+def test_linux_default_explicit_rows_win(tmp_path):
+    repo = _git_repo(tmp_path)
+    assert run(tmp_path, "ci", "decide", str(repo), "ci", "scripts/ci-run", LW_LINUX_CI_DEFAULT="1").returncode == 0
+    chk = run(tmp_path, "ci", "check", str(repo), LW_LINUX_CI_DEFAULT="1")
+    assert chk.stdout.split("\t")[:2] == ["ci", "scripts/ci-run"] and "implicit" not in chk.stdout
+    assert json.loads(run(tmp_path, "ci", "status", str(repo), "--json", LW_LINUX_CI_DEFAULT="1").stdout)["source"] == "explicit"
+    # an explicit `local` row (written by hand: this host cannot record one) also beats the default
+    other = _git_repo(tmp_path, "other")
+    (tmp_path / "ci-only.tsv").write_text(f"{rows(tmp_path)[0][0]}\tci\tscripts/ci-run\t2026-12-17\n{other.resolve()}\tlocal\tneeds Xcode\t2026-12-17\n")
+    assert run(tmp_path, "ci", "check", str(other), LW_LINUX_CI_DEFAULT="1").stdout.split("\t")[:2] == ["local", "needs Xcode"]
+
+
+def test_linux_default_local_decide_has_no_dead_end_prompt(tmp_path):
+    repo = _git_repo(tmp_path)
+    r = run(tmp_path, "ci", "decide", str(repo), "local", "needs Xcode", LW_LINUX_CI_DEFAULT="1")
+    assert r.returncode == 1 and rows(tmp_path) == []
+    assert "cannot be recorded on this host" in r.stderr and "CI-first is the default" in r.stderr
+    assert "Ask djbclark" not in r.stderr and "Touch ID" not in r.stderr.replace("no Allow dialog or Touch ID", "")
+
+
+def test_linux_default_detection_with_fakes(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    (home / ".local" / "bin").mkdir(parents=True)
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("PATH", str(bindir))
+    monkeypatch.delenv("LW_LINUX_CI_DEFAULT", raising=False)
+    lw = load_module()
+    monkeypatch.setattr(lw.sys, "platform", "linux")
+    assert lw.implicit_ci_default() is True  # not macOS, no sudo-ask anywhere
+    fake = bindir / "sudo-ask"
+    fake.write_text("#!/bin/sh\nexit 0\n")
+    fake.chmod(0o755)
+    assert lw.implicit_ci_default() is False  # sudo-ask on PATH
+    fake.unlink()
+    assert lw.implicit_ci_default() is True
+    stub = home / ".local" / "bin" / "sudo-ask"
+    stub.write_text("#!/bin/sh\nexit 0\n")
+    stub.chmod(0o755)
+    assert lw.implicit_ci_default() is False  # sudo-ask at ~/.local/bin (the helper load-watch itself runs)
+    stub.unlink()
+    monkeypatch.setattr(lw.sys, "platform", "darwin")
+    assert lw.implicit_ci_default() is False  # macOS never defaults, even with no sudo-ask
+    monkeypatch.setenv("LW_LINUX_CI_DEFAULT", "1")
+    assert lw.implicit_ci_default() is True and lw.ci_effective("/x", {})[2] == "implicit"
+    monkeypatch.setenv("LW_LINUX_CI_DEFAULT", "0")
+    monkeypatch.setattr(lw.sys, "platform", "linux")
+    assert lw.implicit_ci_default() is False and lw.ci_effective("/x", {}) == ("", None, "none")

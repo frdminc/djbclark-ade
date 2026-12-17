@@ -352,6 +352,17 @@ an existing permanent row of the same mode (a new reason or note) stay ungated; 
 ~/.local/bin/bgrun bin/pytest -q claude/hooks/handoff-tools/tests/test_context_size_nudge.py
 ```
 
+### Linux hosts without `sudo-ask` default to `ci` (operator ruling, 2026-12-17)
+
+`sudo-ask` (Allow dialog + Touch ID) is Mac-only, so a host that is not macOS and has no `sudo-ask` (not on `PATH`, not at
+`~/.local/bin/sudo-ask`; for example `vps-hub`) can never record `local` or `pending`. There an undecided directory counts as
+decided `ci` (implicit, reason "linux host without sudo-ask: CI-first by default (operator 2026-12-17)"): `load-watch ci check DIR`
+prints `ci`, the reason and the key `implicit:DIR`, and `load-watch ci status DIR [--json]` labels it `source: implicit`
+(`explicit` for a recorded row, `none` for undecided). `bgrun` then takes its normal `ci` path (a full build goes to CI, a targeted
+run stays here) and no longer prints the `local` / `approve-local` Touch ID hints, so agents need not hand-record `ci` per worktree.
+An explicit recorded row (`ci` with a real CI command, or a hand-written `local`) still wins; `ci decide DIR local|pending` there exits 1
+and says CI is the default; macOS and any host with `sudo-ask` are unchanged. `LW_LINUX_CI_DEFAULT=1|0` forces the default on or off (tests).
+
 ### macOS CI fallback (operator ruling, 2026-11-12)
 
 CI remains first. A macOS job that is especially slow on CI, or failed/was cancelled,

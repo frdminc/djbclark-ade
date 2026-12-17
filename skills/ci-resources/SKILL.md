@@ -14,7 +14,7 @@ Canonical source: `skills/ci-resources/SKILL.md` (linked globally by `bin/skill-
 
 ## Pick first (CI-first rule)
 
-Heavy builds and full test suites run on CI first (`load-watch ci decide <dir> remote|local`), while every PR still requires a focused local changed-file test pass gated through `~/.local/bin/bgrun`. CI is an extra gate, never a substitute for the focused local check.
+Heavy builds and full test suites run on CI first (`load-watch ci decide <dir> remote|local`), while every PR still requires a focused local changed-file test pass gated through `~/.local/bin/bgrun`. CI is an extra gate, never a substitute for the focused local check. On a Linux host without `sudo-ask` (`vps-hub`) an undecided directory is implicit `ci` (`load-watch ci status DIR`; `docs/context-hygiene.md`): no `ci decide` is needed, and `local` cannot be recorded there.
 
 | Need | Pick | Why & reference |
 | --- | --- | --- |
