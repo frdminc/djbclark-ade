@@ -657,13 +657,15 @@ def lock_path(env: Mapping[str, str] | None = None, override: str | os.PathLike[
 def systemd_env(env: Mapping[str, str], uid: int | None = None, run_user_dir: str = "/run/user",
                 exists: Callable[[str], bool] = os.path.exists) -> dict[str, str]:
     """env for `systemctl --user`: when XDG_RUNTIME_DIR is unset (cron, ssh without pam_systemd, sudo -u) and the user's bus
-    socket exists, point at it, so the user manager answers."""
+    socket exists, point at it, so the user manager answers. A DBUS_SESSION_BUS_ADDRESS inherited next to the missing
+    XDG_RUNTIME_DIR (an agent tool's own bus, not systemd's) is replaced: `systemctl --user` falls back to that address
+    and then fails with "Process org.freedesktop.systemd1 exited with status 1" (vps-hub, 2026-12-17)."""
     out = dict(env)
     uid = os.getuid() if uid is None else uid
     rt = f"{run_user_dir}/{uid}"
     if not out.get("XDG_RUNTIME_DIR") and exists(f"{rt}/bus"):
         out["XDG_RUNTIME_DIR"] = rt
-        out.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path={rt}/bus")
+        out["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={rt}/bus"
     return out
 
 
@@ -1105,6 +1107,66 @@ def _install_launchd_native_locked(job: Job, text: str, *, env: Mapping[str, str
         where = f"; {plist} was created by this run and left in place (no bootout, no unlink)" if created else ""
         raise SchedError(exc.code, f"{exc}{where}") from exc
     return "created" if created else "bootstrapped"
+
+
+def install_systemd_native(job: Job, *, env: Mapping[str, str] | None = None, err: TextIO | None = None,
+                           state_dir: Path | None = None, allow_no_linger: bool = False, **overrides: Any) -> str:
+    """The only systemd write that native admission enables: it can neither replace a unit nor touch a running one.
+
+    Under the label's exclusive writer lock it re-checks that neither `LABEL.service` nor `LABEL.timer` exists (not even a
+    dangling symlink), creates each file exclusively (`create_exclusive`, never `os.replace`), then runs the same
+    activation as `install` (daemon-reload, enable, restart) and drops a stale cron block of the label. A unit file that
+    appears after admission raises NativeDefer; any file this call already created is removed again (it is ours: it was
+    linked by this call a moment ago and nothing else has loaded it). If activation fails the files stay and the error
+    names them; nothing is ever disabled, stopped or overwritten. Returns "created"."""
+    with writer_lock(job.label, state_dir, env, busy=NativeDefer):
+        return _install_systemd_native_locked(job, env=env, err=err, allow_no_linger=allow_no_linger, **overrides)
+
+
+def _install_systemd_native_locked(job: Job, *, env: Mapping[str, str] | None = None, err: TextIO | None = None,
+                                   allow_no_linger: bool = False, **overrides: Any) -> str:
+    err = err or sys.stderr
+    c = _ctx("systemd", env, overrides)
+    r = _render(job, c)
+    for n in r.notes:
+        print(f"ade-sched: note: {n}", file=err)
+    if job.worktree:
+        raise SchedError(EX_USAGE, f"__ADE__ defaulted to {job.worktree}, a linked git worktree that is deleted after its "
+                                   f"merge; install from the primary checkout (or pass --ade DIR where the tool has it)")
+    state = _linger(c)
+    if state == "no" and not allow_no_linger:
+        raise SchedError(EX_UNAVAILABLE, _linger_msg(c, job.label) + " (or --allow-no-linger to install anyway)")
+    if state == "no":
+        print(f"ade-sched: {_linger_msg(c, job.label)}", file=err)
+    elif state is None:
+        print(f"ade-sched: note: could not read Linger for {c.user} ({c.loginctl} show-user)", file=err)
+    for path in (c.units / f"{job.label}.service", c.units / f"{job.label}.timer"):
+        if os.path.lexists(path):
+            raise NativeDefer(f"{path} appeared after admission; left untouched")
+    _log_dirs(job)
+    created: list[Path] = []
+    try:
+        for path, text in r.files.items():
+            try:
+                create_exclusive(path, text)
+            except FileExistsError as exc:
+                raise NativeDefer(f"{path} appeared after admission; left untouched") from exc
+            created.append(path)
+    except BaseException:
+        for path in created:   # only the names this call linked itself; never a path it did not create
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+    try:
+        for argv in r.activation:
+            _activate(c, argv)
+        _cron_remove(c, job.label, err, quiet_missing=True)
+    except SchedError as exc:
+        raise SchedError(exc.code, f"{exc}; {', '.join(str(p) for p in created)} created by this run and left in place "
+                                   f"(no disable, no unlink)") from exc
+    return "created"
 
 
 class ReloadRolledBack(SchedError):
@@ -3204,6 +3266,66 @@ def launchd_admission(
     return admit
 
 
+def parse_systemd_show(text: str) -> dict[str, str]:
+    """`Key=Value` lines of `systemctl show` (first occurrence wins)."""
+    out: dict[str, str] = {}
+    for line in text.splitlines():
+        key, sep, val = line.partition("=")
+        if sep and key and key not in out:
+            out[key] = val.strip()
+    return out
+
+
+def systemd_admission(
+    *, systemctl: str, units_dir: Path, env: Mapping[str, str], run: Runner | None = None,
+) -> Callable[[ReconcileStep], contextlib.AbstractContextManager[JobAdmission]]:
+    """The native systemd adapter for `reconcile(admission=...)`: the systemd analogue of `launchd_admission`'s absent-job case.
+
+    systemd has no launch exclusion from outside a loaded unit either, and ade-sched's unit writes replace files and restart
+    the timer, so the adapter admits only the one write that cannot kill or overwrite (`install_systemd_native`):
+
+    1. Removal, reload and replace: defer (an unlink or replace cannot be compare-and-swap against other writers).
+    2. Neither `LABEL.service` nor `LABEL.timer` exists in `units_dir` (`os.path.lexists`: not even a dangling symlink): continue.
+    3. `systemctl --user show LABEL.service LABEL.timer -p LoadState -p ActiveState` (read-only) must say
+       `LoadState=not-found` and `ActiveState=inactive` for both. Loaded from another directory, masked, active, or
+       any other answer: defer.
+    4. Any failure of that query (no systemctl, the user bus unreachable, a timeout, output missing a field) defers: fail closed.
+
+    `env` must be the Backend's env: `detect` and `systemd_env` already point `systemctl --user` at the user bus when
+    XDG_RUNTIME_DIR is unset. Not covered: a unit another writer creates between the query and `install_systemd_native`'s
+    exclusive create (that call re-checks under the label's writer lock and defers)."""
+    runner = run or _run
+
+    def admit(step: ReconcileStep) -> contextlib.AbstractContextManager[JobAdmission]:
+        label = step.label
+        if not isinstance(label, str) or not LABEL_RE.fullmatch(label):
+            return contextlib.nullcontext(JobAdmission())
+        if step.action != "install":
+            return contextlib.nullcontext(JobAdmission(hold=(
+                f"{step.action} of {label} defers: only the creation of an absent systemd job is admitted natively")))
+        for suffix in (".service", ".timer"):
+            path = units_dir / f"{label}{suffix}"
+            if os.path.lexists(path):
+                return contextlib.nullcontext(JobAdmission(hold=(
+                    f"{path} exists; a systemd job that is already installed defers until its launch path participates "
+                    f"in admission")))
+        for suffix in (".service", ".timer"):
+            unit = f"{label}{suffix}"
+            rc, out, err_txt = runner([systemctl, "--user", "show", "--no-pager", unit, "-p", "LoadState", "-p", "ActiveState"], env)
+            if rc != 0:
+                why = (err_txt.strip().splitlines() or [""])[0]
+                return contextlib.nullcontext(JobAdmission(hold=(
+                    f"systemd state of {unit} unreadable (rc={rc}{': ' + why if why else ''}); deferred, nothing touched")))
+            got = parse_systemd_show(out)
+            if got.get("LoadState") != "not-found" or got.get("ActiveState") != "inactive":
+                return contextlib.nullcontext(JobAdmission(hold=(
+                    f"{unit} is known to systemd (LoadState={got.get('LoadState')}, ActiveState={got.get('ActiveState')}) "
+                    f"although no unit file is in {units_dir}; deferred, nothing touched")))
+        return contextlib.nullcontext(JobAdmission(all_launch_paths=True, activity="idle", triggers_drained=True))
+
+    return admit
+
+
 def plan_reconcile(
     jobs: list[dict[str, Any]],
     retired: list[dict[str, Any]],
@@ -3671,6 +3793,8 @@ def reconcile(
     ``native_admission=True`` (the ade-sched CLI and ``ade-install apply`` set it) installs the read-only launchd
     adapter (``launchd_admission``) when no explicit ``admission`` is given, the backend is launchd and activation is on:
     absent or provably-ADE unloaded jobs are admitted, loaded jobs defer unless wrapper-routed and provably ADE's (W21c: reload/removal under the label's exclusive admission lock); every other case keeps the conservative default.
+    On systemd it installs ``systemd_admission`` instead (2026-12-17): only the creation of a job with no unit file and
+    no loaded unit is admitted (``install_systemd_native``); reload, replace and removal defer. Cron keeps the default.
 
     Native Paseo install/adopt-ledger is admitted independently of host state; removal
     defers because active-run safety is unproven. Explicit admission still wins.
@@ -3709,7 +3833,7 @@ def reconcile(
     native_install = False  # True: installs go through install_launchd_native (create-exclusive + bootstrap, no bootout)
     if admission is None and native_admission and b.name == "launchd" and activate:
         native_install = True
-        # The host native adapter (launchd); systemd/cron keep the conservative default. An explicit
+        # The host native adapter (launchd; systemd has its own just below); cron keeps the conservative default. An explicit
         # `admission` always wins, and no environment or CLI switch reaches this branch.
         nc = _ctx(b, env, overrides)
 
@@ -3790,7 +3914,13 @@ def reconcile(
 
         admission = launchd_native
 
-    native_paseo = native_admission and (admission is None or native_install)
+    native_systemd = False  # True: installs go through install_systemd_native (create-exclusive units, no replace)
+    if admission is None and native_admission and b.name == "systemd" and activate:
+        native_systemd = True
+        sc = _ctx(b, env, overrides)   # the Backend's env: systemctl --user already points at the user bus
+        admission = systemd_admission(systemctl=sc.systemctl, units_dir=sc.units, env=sc.env)
+
+    native_paseo = native_admission and (admission is None or native_install or native_systemd)
     if native_paseo:
         host_admission = admission
 
@@ -4267,6 +4397,14 @@ def reconcile(
                                     )
                             except (OSError, ValueError) as exc:  # mkdir/link/chmod/encode: a failed row, not a traceback
                                 raise SchedError(EX_ACTIVATE, f"native launchd install of {label} failed: {exc}") from exc
+                        elif native_systemd:
+                            try:
+                                install_systemd_native(
+                                    job, env=env, err=err, state_dir=state_dir,
+                                    allow_no_linger=allow_no_linger, **overrides,
+                                )
+                            except (OSError, ValueError) as exc:  # mkdir/link/chmod: a failed row, not a traceback
+                                raise SchedError(EX_ACTIVATE, f"native systemd install of {label} failed: {exc}") from exc
                         else:
                             install(
                                 job, b, dry_run=False, activate=activate,

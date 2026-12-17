@@ -638,7 +638,7 @@ evidence must prove all launch paths participate, per-job activity is idle,
 and future triggers are safely drained. Busy/unknown jobs and the updater's own
 running service defer without stopping work. A fleet idle snapshot is insufficient.
 Before 2026-11-12 no native adapter existed and production deferred every install and removal; the launchd adapter below
-is the first.
+is the first, and the systemd adapter (2026-12-17) admits the absent-job case.
 
 ### Native Paseo admission (2026-11-17)
 
@@ -843,3 +843,47 @@ or removal, including same-label changes. The old ownership record stays intact.
 Automatic migration remains unavailable until an old-backend adapter can drain,
 verify absence (distinguishing unknown from absent), and only then install the
 new backend. No fallback to cron is introduced for unavailable user managers.
+
+### Native systemd admission (2026-12-17)
+
+Until this adapter, `ade-sched reconcile --yes` and `ade-install apply --yes` on Linux/systemd returned exit 6 with
+`shared admission incomplete; launch paths do not all participate` for **every** absent job (vps-hub, 2026-12-17: deadline-sweep,
+pr-policy, ade-update-check, harden-check, keys-check, ade-progress, ade-tool-updates), so only a low-level
+`bin/ade-sched install PLIST --set ... --ade DIR` could create one. With `native_admission=True`, the **systemd** backend
+(activation on) now installs `systemd_admission` as the `admission` callback and routes installs through
+`install_systemd_native`, so one command converges a host to `config/ade.toml [install.jobs]`. An explicit `admission`
+argument still wins, and no environment variable or CLI flag selects or bypasses the native path. Cron keeps the
+conservative default.
+
+Like launchd, only the write that cannot kill or overwrite is admitted (case 1 of the launchd list: the **absent job**):
+
+1. **Admitted**: an `install` step where neither `LABEL.service` nor `LABEL.timer` exists in the user unit directory
+   (`os.path.lexists`: not even a dangling symlink) **and** `systemctl --user show --no-pager UNIT -p LoadState -p
+   ActiveState` reports `LoadState=not-found`, `ActiveState=inactive` for both units. Both queries are read-only.
+2. **Fail closed**: any other answer defers untouched (a unit loaded from another directory, masked, active) and so does
+   any failure of the query itself: no `systemctl`, a timeout, output missing a field, or an unreachable user bus.
+3. **Reload, replace and remove defer** exactly as on launchd (exit 6, `jobs-deferred.json`): an installed job whose
+   units drifted, an installed but inactive timer, a rename or a retirement. An unlink or `os.replace` cannot be
+   compare-and-swap against another writer, and a restart of a running timer or service is not paid-work-safe.
+   Adoption of matching units stays a ledger-only record with no admission.
+
+**The write.** `install_systemd_native` takes the label's exclusive writer lock without waiting (a run or another ADE
+writer holding it is a defer, never a wait), re-checks that both unit paths are still absent, creates each unit with
+`create_exclusive` (an `O_EXCL` temp file hard-linked to the target, never `os.replace`; mode 0600), then runs the same
+activation as `install` (`daemon-reload`, `enable`, `restart`) and drops a stale cron block of the label. The linger gate
+and the linked-worktree guard of `install` apply unchanged. If a unit path appeared since admission, nothing is
+overwritten: the unit this call already created (if any) is unlinked again, the pending ledger intent is rolled back
+and the step defers. If activation fails, the step is `failed` with **no** `disable`, `stop` or unlink: the created
+files stay and are named in the failure, and the next reconcile sees them as an installed job (case 3 above).
+
+**User bus environment.** `systemctl --user` needs `XDG_RUNTIME_DIR` and a systemd user bus. `detect` already runs every
+systemctl call (probe, admission query, activation, status) through `systemd_env`, which sets
+`XDG_RUNTIME_DIR=/run/user/UID` when it is unset and `/run/user/UID/bus` exists. It now also **replaces**
+`DBUS_SESSION_BUS_ADDRESS` with `unix:path=/run/user/UID/bus` in that case (before, an inherited address survived through
+`setdefault`): without `XDG_RUNTIME_DIR`, `systemctl --user` falls back to that address, and an agent tool's own
+non-systemd bus gives `Process org.freedesktop.systemd1 exited with status 1` (seen on vps-hub, 2026-12-17). A caller that
+already has `XDG_RUNTIME_DIR` is left alone.
+
+**Not covered.** A unit another writer creates between the `show` query and the exclusive create (the create re-checks
+under the writer lock and defers), and a writer outside ADE that enables a unit after the files are created.
+Tests: `tests/test_ade_sched_systemd_admission.py` (a fake `systemctl` backed by marker files).
