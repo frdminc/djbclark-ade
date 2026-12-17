@@ -943,6 +943,21 @@ platforms = ["linux"]
 # that bin/route_agent.py reads fresh on a Linux lead host (2026-12-17, vps-hub after the bigmac evacuation).
 
 [[install.jobs]]
+name = "ade-queue-age"
+kind = "ade-sched"
+owner = "djbclark-ade"
+class = "hard"
+label = "com.djbclark.ade-queue-age"
+plist = "config/launchd/com.djbclark.ade-queue-age.plist"
+schedule = "StartInterval 300"
+command = "bin/ade-queue-age --notify"
+set = ["__STATE__={home}/.local/state/djbclark-ade/queue-age-job"]
+platforms = ["mac", "linux"]
+# Operator /steps 2026-12-17: the read-only queue-age observer (#1505) notifies the registered watcher of new aged/held
+# peer messages; add `--origin queue-age` once a fork build with frdminc/paseo#35 runs (docs/queue-age.md).
+# __STATE__ is the job log dir (run.log): kept apart from the tool's own 0700 state dir queue-age/ (seen.json).
+
+[[install.jobs]]
 name = "pr-policy"
 kind = "ade-sched"
 owner = "djbclark-ade"
