@@ -1109,16 +1109,38 @@ def _install_launchd_native_locked(job: Job, text: str, *, env: Mapping[str, str
     return "created" if created else "bootstrapped"
 
 
+def cron_trigger_hold(crontab: str | None, label: str, env: Mapping[str, str], runner: Runner | None = None) -> str | None:
+    """Why a systemd install of `label` must defer because of cron, else None. Read-only (`crontab -l`, never `crontab -`).
+
+    A cron block of the label is a live trigger: moving the job to systemd needs a drain of the old backend first
+    (docs/scheduling.md, backend migration), which no adapter does. No crontab binary means no cron trigger. `crontab -l`
+    rc 1 with "no crontab" on stderr means empty (as `_crontab_read`); any other failure, or a BEGIN line without a
+    parsable block, also holds (fail closed)."""
+    if not crontab:
+        return None
+    rc, out, err_txt = (runner or _run)([crontab, "-l"], env)
+    if rc == 1 and "no crontab" in err_txt.lower():
+        return None
+    if rc != 0:
+        why = (err_txt.strip().splitlines() or [""])[0]
+        return f"crontab of {label} unreadable (rc={rc}{': ' + why if why else ''}); deferred, nothing touched"
+    if extract_cron_block(out, label) is not None or cron_begin(label) in out.splitlines():
+        return f"cron trigger of {label} exists; backend migration needs a drain; deferred, nothing touched"
+    return None
+
+
 def install_systemd_native(job: Job, *, env: Mapping[str, str] | None = None, err: TextIO | None = None,
                            state_dir: Path | None = None, allow_no_linger: bool = False, **overrides: Any) -> str:
     """The only systemd write that native admission enables: it can neither replace a unit nor touch a running one.
 
     Under the label's exclusive writer lock it re-checks that neither `LABEL.service` nor `LABEL.timer` exists (not even a
-    dangling symlink), creates each file exclusively (`create_exclusive`, never `os.replace`), then runs the same
-    activation as `install` (daemon-reload, enable, restart) and drops a stale cron block of the label. A unit file that
-    appears after admission raises NativeDefer; any file this call already created is removed again (it is ours: it was
-    linked by this call a moment ago and nothing else has loaded it). If activation fails the files stay and the error
-    names them; nothing is ever disabled, stopped or overwritten. Returns "created"."""
+    dangling symlink) and that no cron block of the label exists (`cron_trigger_hold`, read-only: cron-to-systemd needs a
+    drain, so it defers), creates each file exclusively (`create_exclusive`, never `os.replace`), then runs the same
+    activation as `install` (daemon-reload, enable, restart). It never writes the crontab. A unit file that appears after
+    admission raises NativeDefer; a file this call already created is removed again only while it is still the same inode
+    this call linked (st_dev, st_ino): a file another writer replaced meanwhile is left alone (the check and the unlink are
+    two syscalls, so a swap in that gap is not excluded). If activation fails the files stay and the error names them;
+    nothing is ever disabled, stopped or overwritten. Returns "created"."""
     with writer_lock(job.label, state_dir, env, busy=NativeDefer):
         return _install_systemd_native_locked(job, env=env, err=err, allow_no_linger=allow_no_linger, **overrides)
 
@@ -1143,8 +1165,12 @@ def _install_systemd_native_locked(job: Job, *, env: Mapping[str, str] | None = 
     for path in (c.units / f"{job.label}.service", c.units / f"{job.label}.timer"):
         if os.path.lexists(path):
             raise NativeDefer(f"{path} appeared after admission; left untouched")
+    hold = cron_trigger_hold(c.crontab, job.label, c.env)
+    if hold:
+        raise NativeDefer(hold)
     _log_dirs(job)
     created: list[Path] = []
+    made: dict[Path, tuple[int, int]] = {}   # (st_dev, st_ino) of each file this call linked
     try:
         for path, text in r.files.items():
             try:
@@ -1152,17 +1178,24 @@ def _install_systemd_native_locked(job: Job, *, env: Mapping[str, str] | None = 
             except FileExistsError as exc:
                 raise NativeDefer(f"{path} appeared after admission; left untouched") from exc
             created.append(path)
-    except BaseException:
-        for path in created:   # only the names this call linked itself; never a path it did not create
             try:
-                path.unlink(missing_ok=True)
+                st = os.lstat(path)
+                made[path] = (st.st_dev, st.st_ino)
+            except OSError:
+                pass
+    except BaseException:
+        for path in created:   # only a name this call linked AND that is still that inode; else it is another writer's
+            ident = made.get(path)
+            try:
+                st = os.lstat(path)
+                if ident is not None and (st.st_dev, st.st_ino) == ident:
+                    path.unlink(missing_ok=True)
             except OSError:
                 pass
         raise
     try:
         for argv in r.activation:
             _activate(c, argv)
-        _cron_remove(c, job.label, err, quiet_missing=True)
     except SchedError as exc:
         raise SchedError(exc.code, f"{exc}; {', '.join(str(p) for p in created)} created by this run and left in place "
                                    f"(no disable, no unlink)") from exc
@@ -3277,7 +3310,7 @@ def parse_systemd_show(text: str) -> dict[str, str]:
 
 
 def systemd_admission(
-    *, systemctl: str, units_dir: Path, env: Mapping[str, str], run: Runner | None = None,
+    *, systemctl: str, units_dir: Path, env: Mapping[str, str], run: Runner | None = None, crontab: str | None = None,
 ) -> Callable[[ReconcileStep], contextlib.AbstractContextManager[JobAdmission]]:
     """The native systemd adapter for `reconcile(admission=...)`: the systemd analogue of `launchd_admission`'s absent-job case.
 
@@ -3290,6 +3323,9 @@ def systemd_admission(
        `LoadState=not-found` and `ActiveState=inactive` for both. Loaded from another directory, masked, active, or
        any other answer: defer.
     4. Any failure of that query (no systemctl, the user bus unreachable, a timeout, output missing a field) defers: fail closed.
+    5. When `crontab` (the binary, passed like `systemctl`; None = no cron) is given, `crontab -l` (read-only) must show no
+       `ade-sched:LABEL` block: a cron trigger needs a drain before the job moves to systemd, so it defers. An unreadable
+       crontab (rc other than 0, or 1 with "no crontab") also defers.
 
     `env` must be the Backend's env: `detect` and `systemd_env` already point `systemctl --user` at the user bus when
     XDG_RUNTIME_DIR is unset. Not covered: a unit another writer creates between the query and `install_systemd_native`'s
@@ -3321,6 +3357,9 @@ def systemd_admission(
                 return contextlib.nullcontext(JobAdmission(hold=(
                     f"{unit} is known to systemd (LoadState={got.get('LoadState')}, ActiveState={got.get('ActiveState')}) "
                     f"although no unit file is in {units_dir}; deferred, nothing touched")))
+        cron_hold = cron_trigger_hold(crontab, label, env, runner)
+        if cron_hold:
+            return contextlib.nullcontext(JobAdmission(hold=cron_hold))
         return contextlib.nullcontext(JobAdmission(all_launch_paths=True, activity="idle", triggers_drained=True))
 
     return admit
@@ -3918,7 +3957,7 @@ def reconcile(
     if admission is None and native_admission and b.name == "systemd" and activate:
         native_systemd = True
         sc = _ctx(b, env, overrides)   # the Backend's env: systemctl --user already points at the user bus
-        admission = systemd_admission(systemctl=sc.systemctl, units_dir=sc.units, env=sc.env)
+        admission = systemd_admission(systemctl=sc.systemctl, units_dir=sc.units, env=sc.env, crontab=sc.crontab)
 
     native_paseo = native_admission and (admission is None or native_install or native_systemd)
     if native_paseo:

@@ -533,8 +533,9 @@ crontab; fetch it at run time with `sudo-secretspec get`); a relative program; a
 
 Files are written atomically (a temp file beside, then `os.replace`) with mode 0600. The crontab is never rewritten from a
 bad read: `crontab -l` exit 1 with "no crontab" on stderr means empty; any other failure is exit 1 and nothing is written.
-Foreign crontab lines and other labels' blocks are kept; installing twice leaves one block. A systemd install removes a
-cron block of the same label; a systemd job that loses its schedule has its old timer disabled and removed.
+Foreign crontab lines and other labels' blocks are kept; installing twice leaves one block. The low-level systemd `install` removes a
+cron block of the same label; the native admission install (`install_systemd_native`) never writes the crontab and defers
+instead (see "Native systemd admission"). A systemd job that loses its schedule has its old timer disabled and removed.
 
 **Worktree guard.** When `__ADE__` defaulted to the checkout ade_sched.py lives in and that checkout is a linked git
 worktree (its `.git` file names a gitdir with a `commondir`), install refuses with exit 2 unless `--ade` / `ade=` is given;
@@ -819,8 +820,10 @@ device, socket, directory or symlink to one is listed with source `non-regular`:
 omits it, so a missing job is still reported missing) and `scan_live` adds one note per entry, which `reconcile` and `diff`
 print as a report line; nothing is ever unloaded for it.
 
-**systemd, cron and paseo keep the conservative default** (installs and removals defer, exit 6): no adapter proves their
-launch paths yet. A paseo step on a launchd host also keeps it, and so does `--no-activate` (the adapter needs `launchctl`).
+**cron and paseo keep the conservative default** (installs and removals defer, exit 6): no adapter proves their
+launch paths yet. **systemd** has a narrower adapter (installs of an absent job only; reload, replace and removal still
+defer): see "Native systemd admission (2026-12-17)" below. A paseo step on a launchd host also keeps the default, and so
+does `--no-activate` (the adapters need an activating backend).
 Direct low-level `install`/`uninstall` are outside this contract; callers must not treat those paths as proof of global
 admission.
 
@@ -866,13 +869,21 @@ Like launchd, only the write that cannot kill or overwrite is admitted (case 1 o
    units drifted, an installed but inactive timer, a rename or a retirement. An unlink or `os.replace` cannot be
    compare-and-swap against another writer, and a restart of a running timer or service is not paid-work-safe.
    Adoption of matching units stays a ledger-only record with no admission.
+4. **A cron trigger of the label defers** (the migration rule above: a cron-to-systemd move needs a drain of the old
+   backend, which no adapter does). When a `crontab` binary exists the adapter runs the read-only `crontab -l` and defers
+   (`cron trigger of LABEL exists; backend migration needs a drain`) if an `ade-sched:LABEL` block, or a BEGIN line
+   without its END, is there. `crontab -l` rc 1 with "no crontab" means empty; any other failure defers (fail closed). No
+   `crontab` binary means no cron trigger to find. The crontab is never written.
 
 **The write.** `install_systemd_native` takes the label's exclusive writer lock without waiting (a run or another ADE
 writer holding it is a defer, never a wait), re-checks that both unit paths are still absent, creates each unit with
 `create_exclusive` (an `O_EXCL` temp file hard-linked to the target, never `os.replace`; mode 0600), then runs the same
-activation as `install` (`daemon-reload`, `enable`, `restart`) and drops a stale cron block of the label. The linger gate
-and the linked-worktree guard of `install` apply unchanged. If a unit path appeared since admission, nothing is
-overwritten: the unit this call already created (if any) is unlinked again, the pending ledger intent is rolled back
+activation as `install` (`daemon-reload`, `enable`, `restart`). It re-reads the crontab read-only under the lock and
+defers on a cron block of the label (item 4); it never writes the crontab, so it cannot migrate a job from cron. The
+linger gate and the linked-worktree guard of `install` apply unchanged. If a unit path appeared since admission, nothing
+is overwritten: a unit this call already created (if any) is unlinked again only while it is still the same inode this call
+linked (`st_dev`/`st_ino`); one another writer replaced meanwhile is left alone (the check and the unlink are two syscalls,
+so a swap inside that gap is not excluded). The pending ledger intent is rolled back
 and the step defers. If activation fails, the step is `failed` with **no** `disable`, `stop` or unlink: the created
 files stay and are named in the failure, and the next reconcile sees them as an installed job (case 3 above).
 

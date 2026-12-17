@@ -68,6 +68,25 @@ sys.exit(0)
 """
 
 
+# A writable fake crontab (store file); every call is logged. FAKE_CRON_FAIL makes `-l` fail with a non-"no crontab" error.
+FAKE_CRONTAB = r"""#!/usr/bin/env python3
+import json, os, sys
+root = os.environ["FAKE_SD"]
+store = os.path.join(root, "crontab.txt")
+with open(os.path.join(root, "cron-calls.jsonl"), "a") as fh:
+    fh.write(json.dumps(sys.argv[1:]) + "\n")
+if sys.argv[1:] == ["-l"]:
+    if os.path.exists(os.path.join(root, "cron-fail")):
+        sys.stderr.write("crontab: cannot read the spool\n"); sys.exit(2)
+    if not os.path.exists(store) or not open(store).read():
+        sys.stderr.write("no crontab for tester\n"); sys.exit(1)
+    sys.stdout.write(open(store).read()); sys.exit(0)
+if sys.argv[1:] == ["-"]:
+    open(store, "w").write(sys.stdin.read()); sys.exit(0)
+sys.stderr.write("unexpected crontab args\n"); sys.exit(2)
+"""
+
+
 @pytest.fixture
 def sd(tmp_path, monkeypatch):
     monkeypatch.setattr(S, "canonical_admission_dir", lambda: tmp_path / "jobs-state" / "admission")
@@ -81,6 +100,9 @@ def sd(tmp_path, monkeypatch):
     loginctl = bin_dir / "loginctl"
     loginctl.write_text('#!/bin/sh\necho "${FAKE_LINGER:-yes}"\n')
     loginctl.chmod(0o755)
+    crontab = bin_dir / "crontab"
+    crontab.write_text(FAKE_CRONTAB.replace("#!/usr/bin/env python3", f"#!{sys.executable}", 1))
+    crontab.chmod(0o755)
     (tmp_path / "units").mkdir()
     (tmp_path / "home").mkdir()
     env = {
@@ -91,12 +113,13 @@ def sd(tmp_path, monkeypatch):
         "ADE_TIMEZONE": "America/New_York",
         "ADE_SCHED_SYSTEMCTL": str(systemctl),
         "ADE_SCHED_LOGINCTL": str(loginctl),
+        "ADE_SCHED_CRONTAB": str(crontab),   # never the real user's crontab, whatever the caller's environment says
         "ADE_SCHED_UNIT_DIR": str(tmp_path / "units"),
         "ADE_SCHED_LOCK": str(tmp_path / "lock" / "ade-sched.lock"),
         "ADE_JOBS_STATE_DIR": str(tmp_path / "jobs-state"),
     }
     env.pop("ADE_SCHED_BACKEND", None)
-    env["PATH"] = f"{bin_dir}:/usr/bin:/bin"   # no real paseo/crontab: reconcile's live scan stays offline
+    env["PATH"] = f"{bin_dir}:/usr/bin:/bin"   # no real paseo; crontab resolves to the fake via ADE_SCHED_CRONTAB
 
     class F:
         pass
@@ -104,6 +127,11 @@ def sd(tmp_path, monkeypatch):
     f = F()
     f.root, f.env, f.tmp = root, env, tmp_path
     f.systemctl = str(systemctl)
+    f.crontab = str(crontab)
+    f.cron_store = root / "crontab.txt"
+    f.cron_calls = lambda: [json.loads(x) for x in (root / "cron-calls.jsonl").read_text().splitlines()] \
+        if (root / "cron-calls.jsonl").exists() else []
+    f.set_cron = lambda text: f.cron_store.write_text(text)
     f.units = tmp_path / "units"
     f.state = tmp_path / "jobs-state"
     f.calls = lambda: [json.loads(x) for x in (root / "calls.jsonl").read_text().splitlines()] \
@@ -123,6 +151,7 @@ def sd(tmp_path, monkeypatch):
 
 
 def _adapter(sd, **kw):
+    kw.setdefault("crontab", sd.crontab)
     return S.systemd_admission(systemctl=sd.systemctl, units_dir=sd.units, env=sd.env, **kw)
 
 
@@ -189,6 +218,51 @@ def test_show_for_the_timer_failing_after_the_service_answered_still_defers(sd):
     answers = iter([(0, "LoadState=not-found\nActiveState=inactive\n", ""), (1, "", "bus gone")])
     with _adapter(sd, run=lambda argv, env: next(answers))(_step()) as ev:
         assert "unreadable" in ev.refusal()
+
+
+CRON_BLOCK = (f"# BEGIN ade-sched:{LABEL}\n0 4 * * * /bin/true\n# END ade-sched:{LABEL}\n")
+OTHER_CRON = "MAILTO=x\n30 1 * * * /usr/bin/true\n"
+
+
+def test_an_empty_crontab_is_no_cron_trigger_and_is_read_only(sd):
+    with _adapter(sd)(_step()) as ev:
+        assert ev.refusal() is None
+    assert sd.cron_calls() == [["-l"]]
+
+
+def test_no_crontab_binary_means_no_cron_trigger(sd):
+    with _adapter(sd, crontab=None)(_step()) as ev:
+        assert ev.refusal() is None
+    assert sd.cron_calls() == []
+
+
+def test_a_cron_block_of_the_label_defers_and_the_crontab_is_untouched(sd):
+    sd.set_cron(OTHER_CRON + CRON_BLOCK)
+    with _adapter(sd)(_step()) as ev:
+        why = ev.refusal()
+    assert why and "cron trigger" in why and "needs a drain" in why
+    assert sd.cron_store.read_text() == OTHER_CRON + CRON_BLOCK
+    assert sd.cron_calls() == [["-l"]]
+
+
+def test_another_labels_cron_block_does_not_defer(sd):
+    sd.set_cron(OTHER_CRON + CRON_BLOCK.replace("deadline-sweep", "something-else"))
+    with _adapter(sd)(_step()) as ev:
+        assert ev.refusal() is None
+
+
+def test_an_unterminated_cron_block_defers(sd):
+    sd.set_cron(f"# BEGIN ade-sched:{LABEL}\n0 4 * * * /bin/true\n")
+    with _adapter(sd)(_step()) as ev:
+        assert "cron trigger" in ev.refusal()
+
+
+def test_an_unreadable_crontab_fails_closed(sd):
+    sd.flag("cron-fail")
+    with _adapter(sd)(_step()) as ev:
+        why = ev.refusal()
+    assert why and "crontab" in why and "unreadable" in why
+    assert sd.cron_calls() == [["-l"]]
 
 
 def test_invalid_label_gets_the_conservative_default(sd):
@@ -300,6 +374,67 @@ def test_unreachable_user_bus_defers_and_writes_nothing(sd):
     rows, rc = _reconcile(sd, root, catalog)
     assert rc == 6 and rows[0]["action"] == "deferred", rows
     assert list(sd.units.iterdir()) == [] and "deadline-sweep" not in _entries(sd)
+
+
+def test_cron_block_defers_the_install_and_nothing_is_written_or_changed(sd):
+    root = _mini_catalog(sd.tmp)
+    catalog = ai.load_catalog(root=root)
+    sd.set_cron(OTHER_CRON + CRON_BLOCK)
+    rows, rc = _reconcile(sd, root, catalog)
+    assert rc == 6 and rows[0]["action"] == "deferred", rows
+    assert any("cron trigger" in r for r in _deferral_reasons(sd))
+    assert sd.cron_store.read_text() == OTHER_CRON + CRON_BLOCK
+    assert ["-"] not in sd.cron_calls()
+    assert list(sd.units.iterdir()) == [] and "deadline-sweep" not in _entries(sd)
+    assert not {"daemon-reload", "enable", "restart"} & set(sd.verbs())
+
+
+def test_unreadable_crontab_defers_the_install_and_nothing_is_written(sd):
+    root = _mini_catalog(sd.tmp)
+    catalog = ai.load_catalog(root=root)
+    sd.flag("cron-fail")
+    rows, rc = _reconcile(sd, root, catalog)
+    assert rc == 6 and rows[0]["action"] == "deferred", rows
+    assert ["-"] not in sd.cron_calls()
+    assert list(sd.units.iterdir()) == [] and "deadline-sweep" not in _entries(sd)
+
+
+def test_install_systemd_native_rechecks_cron_under_the_lock_and_never_writes_it(sd):
+    root = _mini_catalog(sd.tmp)
+    catalog = ai.load_catalog(root=root)
+    job_row = next(j for j in catalog.jobs if j["name"] == "deadline-sweep")
+    subst = S.job_subst_from_row(job_row, root=root, env=sd.env, extra=None)
+    job = S.Job.from_plist(root / job_row["plist"], subst, ade=root)
+    sd.set_cron(CRON_BLOCK)
+    with pytest.raises(S.NativeDefer, match="cron trigger"):
+        S.install_systemd_native(job, env=sd.env, state_dir=sd.state)
+    assert list(sd.units.iterdir()) == [] and sd.cron_store.read_text() == CRON_BLOCK
+    assert ["-"] not in sd.cron_calls()
+    sd.set_cron(OTHER_CRON)
+    assert S.install_systemd_native(job, env=sd.env, state_dir=sd.state) == "created"
+    assert sd.cron_store.read_text() == OTHER_CRON and ["-"] not in sd.cron_calls()
+
+
+def test_back_out_leaves_a_unit_another_writer_replaced_meanwhile(sd, monkeypatch):
+    root = _mini_catalog(sd.tmp)
+    catalog = ai.load_catalog(root=root)
+    real = S.create_exclusive
+    foreign = "[Unit]\nDescription=foreign\n"
+
+    def racing(path, text, mode=0o600):
+        if path.name == TIMER:   # another writer replaces OUR service (new inode) and takes the timer
+            svc = path.parent / SERVICE
+            svc.unlink()
+            svc.write_text(foreign)
+            path.write_text(foreign)
+        return real(path, text, mode)
+
+    monkeypatch.setattr(S, "create_exclusive", racing)
+    rows, rc = _reconcile(sd, root, catalog)
+    assert rc == 6 and rows[0]["action"] == "deferred", rows
+    assert (sd.units / TIMER).read_text() == foreign
+    assert (sd.units / SERVICE).read_text() == foreign, "the other writer's service is not ours to delete"
+    assert not {"daemon-reload", "enable", "restart"} & set(sd.verbs())
 
 
 def test_target_that_appears_between_admission_and_write_is_not_overwritten(sd, monkeypatch):
