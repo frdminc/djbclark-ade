@@ -1605,13 +1605,15 @@ def sweep_once(dry: bool, agents: bool, agents_now: bool) -> list[dict]:
         results = _sweep_records(dry, agents, agents_now)
         recs = [r for r in results if r["name"] != "(agents)"]
         errored = [r for r in recs if r["action"].startswith("error:")]
-        # a pass counts when no LIVE record errored, or when at least one live record was evaluated without error (so one record that
-        # errors on every pass, e.g. one whose `heartbeat_s` is not a number, cannot keep a never-stamped host in backlog mode forever). A
-        # live record that errored was never seen by an enforcer, but it does not veto the stamp while others were. A pass where every
-        # live record errored proves nothing and does not advance it (terminal records rarely touch `ps`, so they prove nothing either)
+        # a pass counts only if every LIVE record was evaluated: one that errored was never seen by an enforcer, so a later pass must not
+        # read its deadline as backlog (a stamp that stays put only makes later expiries count as news). The one exception is a host that
+        # has NO stamp yet: there a record that errors on every pass (e.g. one whose `heartbeat_s` is not a number) would keep the host in
+        # backlog mode forever, so a first stamp is written once at least one live record was evaluated without error. A pass where every
+        # live record errored proves nothing and never stamps (terminal records rarely touch `ps`, so they prove nothing either)
         unseen = [r for r in errored if r.get("state", "running") not in TERMINAL]
-        live_ok = [r for r in recs if r not in errored and r.get("state") is not None and r["state"] not in TERMINAL]
-        if not dry and (not unseen or live_ok) and not (recs and len(errored) == len(recs)):
+        live_ok = [r for r in recs if r not in errored and r.get("live")]
+        first = PASS.last_sweep is None
+        if not dry and (not unseen or (first and live_ok)) and not (recs and len(errored) == len(recs)):
             write_stamp(began)   # the pass START
         if not dry and PASS.deferred:   # the summary is independent of the stamp: a pass that errored still deferred notices
             k = len(PASS.deferred)
@@ -1639,7 +1641,8 @@ def _sweep_records(dry: bool, agents: bool, agents_now: bool) -> list[dict]:
                 if fresh is None:   # deleted (or turned corrupt) since the snapshot: never advance the stale copy
                     results.append({"name": name, "action": "ok (gone since the scan)"})
                     continue
-                results.append({"name": name, "action": step(fresh, dry), "state": fresh.get("state")})
+                live = fresh.get("state", "running") not in TERMINAL   # live when this pass looked at it, before the step
+                results.append({"name": name, "action": step(fresh, dry), "state": fresh.get("state"), "live": live})
         except Exception as e:  # noqa: BLE001 - one bad record never stops the pass
             results.append({"name": name, "action": f"error: {type(e).__name__}: {e}", "state": rec.get("state", "running")})
     if not dry:

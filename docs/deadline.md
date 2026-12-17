@@ -140,9 +140,10 @@ On 2026-12-17 the sweep timer was installed on `vps-hub` for the first time. The
 1. **Staleness cutoff** (`DEADLINE_STALE`, default `24h`; `0` turns it off). A `running` record is stale when its deadline (budget
    plus extensions, or the heartbeat timeout if that came first) passed longer ago than the cutoff **and a sweeper had its chance**:
    the deadline passed before the start of the previous sweep pass (`.sweep-stamp` in the state directory: the pass START time,
-   written once a real pass finishes; a pass counts when no live record errored, or when at least one live record was evaluated
-   without error (so one record that errors on every pass cannot hold a never-stamped host in backlog mode), and a pass in which every
-   live record errored (or every record did) does not advance it; clamped to now if a clock step put it in the future), or there is no previous pass on record (the first sweep on a host is a backlog). **Only a sweep pass may
+   written once a real pass finishes; a pass counts only when no live record errored, since a live record that errored was never
+   seen by an enforcer and must not later read as backlog. The one exception is a host with no stamp yet: there the first stamp is
+   written once at least one live record was evaluated without error, so one record that errors on every pass cannot hold a
+   never-stamped host in backlog mode forever. A pass in which every live record errored (or every record did) never advances it; clamped to now if a clock step put it in the future), or there is no previous pass on record (the first sweep on a host is a backlog). **Only a sweep pass may
    quiet-retire**: `deadline run` checks its own record outside any pass, so a run whose machine slept past the cutoff still gets
    its stop and its notice. A deadline that passed after
    the previous pass began was never visible to any sweeper (the timer or the machine was down), so it is announced as news however

@@ -1900,9 +1900,10 @@ def test_a_pass_where_every_record_errored_does_not_advance_the_stamp(env, inpro
     monkeypatch.setattr(dl, "_sweep_records", lambda *a: [{"name": "a", "action": "error: boom"}, {"name": "b", "action": "error: boom"}])
     dl.sweep_once(False, False, False)
     assert dl.read_stamp() == T0 - 5 * HOUR
-    monkeypatch.setattr(dl, "_sweep_records", lambda *a: [{"name": "a", "action": "error: boom"}, {"name": "b", "action": "ok"}])
+    monkeypatch.setattr(dl, "_sweep_records", lambda *a: [{"name": "a", "action": "error: boom"},
+                                                           {"name": "b", "action": "ok", "state": "running", "live": True}])
     dl.sweep_once(False, False, False)
-    assert dl.read_stamp() == T0 - 5 * HOUR, "a live record errored: an enforcer never saw its deadline, so the pass does not count"
+    assert dl.read_stamp() == T0 - 5 * HOUR, "a live record errored on a STAMPED host: the pass does not count, even with a healthy one"
     monkeypatch.setattr(dl, "_sweep_records", lambda *a: [{"name": "a", "action": "error: boom", "state": "done"}, {"name": "b", "action": "ok"}])
     dl.sweep_once(False, False, False)
     assert dl.read_stamp() == T0, "only a terminal record errored and another was handled: the pass counts"
@@ -1945,6 +1946,19 @@ def test_never_stamped_host_with_one_erroring_and_one_healthy_live_record_gets_s
     dl.save(_healthy_rec())
     dl.sweep_once(False, False, False)
     assert dl.read_stamp() == T0, "a healthy live record was evaluated: the pass counts, so the host leaves backlog mode"
+
+
+def test_stamped_host_with_one_erroring_and_one_healthy_live_record_keeps_its_stamp(env, inproc):
+    """A stamped host never advances past a live record no enforcer saw (#1521 adversary F1): a frozen stamp only makes later
+    expiries count as news, while advancing it would let that record be quiet-retired as backlog once its error clears."""
+    dl = inproc
+    dl.write_stamp(T0 - HOUR)
+    dl.save(_legacy_rec())
+    dl.save(_healthy_rec())
+    rows = dl._sweep_records(False, False, False)
+    assert next(r for r in rows if r["name"] == "fine")["live"] is True
+    dl.sweep_once(False, False, False)
+    assert dl.read_stamp() == T0 - HOUR
 
 
 def test_never_stamped_host_where_every_live_record_errors_stays_unstamped(env, inproc):
