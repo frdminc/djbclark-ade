@@ -1059,3 +1059,31 @@ upstream = "https://github.com/getpaseo/paseo/pull/13740"
 trial_required = false
 order = 148
 notes = "2026-12-17 Fork 14 feature PR https://github.com/frdminc/paseo/pull/35 @ c5669ad73c3a9a9598b7a8ca85d444f0fb1b39e7, merged to frdminc/paseo:main as bf0ec3e4b. Precedence: explicit --origin, then PASEO_AGENT_ID, then PASEO_SEND_ORIGIN, then human. Plan C open item 1; ADE senders adopt the flag after it ships. Upstream PR getpaseo/paseo#13740 is open."
+
+[[pick]]
+id = "paseo-system-origin-send-audit-log"
+component = "paseo"
+repo = "frdminc/paseo"
+pr = 36
+expected_head = "0a5da0042cc697afaccd45d5751ddeb4f87b5d35"
+intent = "audit-log every system-origin (non-human, --origin) send in daemon.log, so a script, launchd or Hermes send that skips the Stop-hold leaves a trace"
+target = "desktop-build-14"
+status = "carried"
+upstream = "https://github.com/getpaseo/paseo/pull/13740"
+trial_required = false
+order = 149
+notes = "2026-12-17 Fork 14 follow-up PR https://github.com/frdminc/paseo/pull/36 @ 0a5da0042cc697afaccd45d5751ddeb4f87b5d35, merged to frdminc/paseo:main as 2e5955cab; pairs with #35. Mirrored into upstream PR getpaseo/paseo#13740 (39690335c)."
+
+[[pick]]
+id = "paseo-soft-steer-class3-600s-paired-host"
+component = "paseo"
+repo = "frdminc/paseo"
+pr = 37
+expected_head = "569ce0cc454c430238cc4ab03bc528f951f2a817"
+intent = "Class 3 queued peer messages soft-steer at the next tool boundary after 600 s (maxQueueWaitMs override; null keeps one queue-only); an omitted class on a non-human peer send defaults to Class 3; authenticated paired-host peers get the same class-based promotion; cloud/nats/holepunch/github stay queue-only"
+target = "desktop-build-14"
+status = "carried"
+upstream = "https://github.com/getpaseo/paseo/pull/13742"
+trial_required = false
+order = 150
+notes = "2026-12-17 operator ruling (Class 3 soft-steers after 10 min). Fork 14 feature PR https://github.com/frdminc/paseo/pull/37 @ 569ce0cc454c430238cc4ab03bc528f951f2a817, merged to frdminc/paseo:main as b376327b1; live two-daemon proof 10m17s, interruptCount=0 (fae60843 report on mac). ADE doorbell side: frdminc/djbclark-ade#1513. Upstream PR getpaseo/paseo#13742 (head bd142b7dd)."
