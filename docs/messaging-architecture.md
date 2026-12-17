@@ -93,8 +93,8 @@ checkpoint. The sender still needs the named ACK.
 Class 3 follows the same guards as Class 1/2 once its `600 s` wait has aged;
 an explicit queue-only Class 3 item (`ade-send --queue-only`, stored as
 `max_queue_wait_s: null`) never surfaces mid-turn. Class 0 immediate steer stays
-local-only; a cross-host peer message between paired daemons may age by class
-but is capped at Class 1 timing, and the doorbell has no cross-host origin (only
+local-only; a cross-host peer message between paired daemons ages by its own
+class (a cross-host Class 0 is treated as Class 1, `120 s`; pending the fork change above), and the doorbell has no cross-host origin (only
 `origin_transport=local` records surface, everything else fails closed).
 
 Cloud, NATS, Holepunch and GitHub messages never trigger steer, including fleet
