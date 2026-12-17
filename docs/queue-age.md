@@ -86,7 +86,7 @@ One batched message per run (at most 20 lines, then "and N more"). The watcher i
 (`channel` `paseo`, id in `target`), and it is used only when `target` is a full agent UUID **and** `paseo agent inspect --json -- <target>` reads
 `Archived: false` (an error, bad JSON or a missing key reads as not live): a message would un-archive an archived agent (`AGENTS.md` order 10,
 [archived-send-guard.md](archived-send-guard.md)), so this tool never sends to one. The send goes through the ADE guard shim
-(`libexec/agent-bin/paseo` of this checkout, `--paseo-guard BIN` to change it, `--paseo-guard ''` for none), which redirects a handed-off
+(`libexec/agent-bin/paseo` of this checkout, `--paseo-guard BIN` to change it; `--paseo-guard ''` is the only way to send with plain `paseo`, an explicit opt-out), which redirects a handed-off
 watcher to its successor, with `PASEO_AGENT_ID` and the operator send overrides removed from the environment and `ADE_REAL_PASEO` set. Argv:
 `paseo send --json --no-wait --behavior queue [--host H] -- <target> <text>`. A watcher record with a `server_id` lives on that
 daemon: it is matched against `paseo status --json` (local, no `--host`) and then `paseo host ls --json` (`--host` is that row's
@@ -114,8 +114,8 @@ repo** (a launchd agent on a Mac, a systemd user timer on Linux, NixOS included)
 no registered watcher falls back to `hermes-ping` for every new batch. The job log (`run.log`) is in `~/.local/state/djbclark-ade/queue-age-job/`,
 apart from the tool's own 0700 state directory `queue-age/`. Exit 1 (findings) is normal: a systemd unit reads `failed` after such a run (see
 scheduling.md). The send guard shim needs python3: the job hands it this interpreter's directory, `/run/current-system/sw/bin` and an absolute
-`ADE_PYTHON`, and if the guard still cannot run (no python3, or no `bin/ade-paseo-guard`) the notice goes to `hermes-ping`, never through an
-unguarded `paseo send`.
+`ADE_PYTHON`, and if the guard cannot run (the shim file is missing from the checkout or from `--paseo-guard BIN`, no python3, or no `bin/ade-paseo-guard`) the notice goes to `hermes-ping`, never through an
+unguarded `paseo send` (unless `--paseo-guard ''` was given).
 
 Not done: no config file, no per-item `maxQueueWaitMs` use, no
 action of any kind on a finding. Tests: `tests/test_ade_queue_age.py` (fake runner, fixed clock, no real paseo).

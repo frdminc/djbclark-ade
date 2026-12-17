@@ -895,3 +895,14 @@ def test_unresolvable_remote_watcher_falls_back_to_hermes_never_local(tmp_path, 
     f = Fake({"local": stuck_world("i1")}, load_watch=w, paired=paired)
     run_main(f, "--notify", "--hermes-ping", "hermes-ping", state=tmp_path / "s.json")
     assert not f.sends() and not f.inspects() and len(f.pings()) == 1
+
+
+def test_missing_shim_file_falls_back_to_hermes_not_a_plain_send(tmp_path, monkeypatch):
+    monkeypatch.setattr(qa, "GUARD_SHIM", tmp_path / "libexec" / "agent-bin" / "paseo")  # not there
+    f = Fake({"local": stuck_world("i1")}, load_watch=WATCHER)
+    code, out, err = run_main(f, "--notify", state=tmp_path / "s.json")
+    assert code == 1 and not f.sends() and len(f.pings()) == 1
+    assert "send guard cannot run" in err and "via hermes-ping" in out
+    g = Fake({"local": stuck_world("i1")}, load_watch=WATCHER)  # an explicit empty guard is still the documented opt-out
+    run_main(g, "--notify", "--paseo-guard", "", state=tmp_path / "t.json")
+    assert len(g.sends()) == 1 and not g.pings()

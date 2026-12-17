@@ -556,9 +556,9 @@ def guard_helper(guard: str) -> Path:
 
 
 def guard_usable(guard: str) -> bool:
-    """True only when the shim can really run its guard: it falls back to an UNGUARDED paseo when python3 or the helper is
-    missing, so the caller must not send through it when this is False (fail closed: hermes-ping instead)."""
-    return guard_python() is not None and guard_helper(guard).is_file()
+    """True only when the shim file exists and can really run its guard: it falls back to an UNGUARDED paseo when python3 or
+    the helper is missing (and a missing shim file means a plain paseo), so the caller must not send through it when this is False (fail closed: hermes-ping instead)."""
+    return Path(guard).is_file() and guard_python() is not None and guard_helper(guard).is_file()
 
 
 def send_argv_env(paseo: str, guard: Optional[str], target: str, text: str, hargs: Optional[list[str]] = None
@@ -591,7 +591,7 @@ def send_notice(new: list[Finding], run: Runner, paseo: str, load_watch: str, he
         print("ade-queue-age: standing watcher is not a live, unarchived agent; falling back to hermes-ping", file=err)
         target = None
     if target and guard and not guard_usable(guard):
-        print("ade-queue-age: send guard cannot run (needs python3 and bin/ade-paseo-guard); not sending unguarded, "
+        print("ade-queue-age: send guard cannot run (needs the shim file, python3 and bin/ade-paseo-guard); not sending unguarded, "
               "falling back to hermes-ping", file=err)
         target = None
     if target:
@@ -749,7 +749,7 @@ def _main(argv: Optional[list[str]], run: Runner, now: Optional[float], stdout, 
                 else:
                     load_watch = args.load_watch or str(Path(__file__).resolve().parent / "load-watch")
                     hp = args.hermes_ping or shutil.which("hermes-ping") or "hermes-ping"
-                    guard = args.paseo_guard if args.paseo_guard is not None else (str(GUARD_SHIM) if GUARD_SHIM.is_file() else "")
+                    guard = args.paseo_guard if args.paseo_guard is not None else str(GUARD_SHIM)  # only '' opts out; a missing shim falls back to hermes
                     sent, route = send_notice(to_send, run, args.paseo, load_watch, hp, args.timeout, guard or None, err)
                     notify_info["route"] = route
                     if sent:
