@@ -51,7 +51,7 @@ Item text is never printed in full: at most a 60-character one-line preview in t
 control characters removed and scrubbed first (long hex, `sk-`, `ghp_`/`gho_`/..., `github_pat_`, `xox...`, `AKIA...`/`ASIA...`, Google `AIza...`
 keys, Hugging Face `hf_...` tokens, `user:password@` in a URL, `Basic <base64>`, PEM `PRIVATE KEY` headers, JWT shapes, `Bearer ...`,
 `token=`/`password=` pairs, and 40+ character base64-like runs become `[REDACTED]`) and cut after, so a token cut in half cannot survive.
-This is a shape filter, not a guarantee.
+Only the first 1024 raw characters of any text are scrubbed (regex work stays bounded on huge messages; only about 60 characters ever reach the output). This is a shape filter, not a guarantee.
 
 ## IV. Output and exit codes
 

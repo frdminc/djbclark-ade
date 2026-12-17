@@ -440,7 +440,7 @@ def test_send_failure_exits_2_and_retries_next_run(tmp_path):
     st = tmp_path / "seen.json"
     code, _, err = run_main(f, "--notify", state=st)
     assert code == 2 and "hermes-ping failed" in err
-    assert json.loads(st.read_text())["seen"] == {}
+    assert not st.exists() or json.loads(st.read_text())["seen"] == {}  # nothing marked seen (and nothing changed to write)
     f.send_rc = 0
     code, _, _ = run_main(f, "--notify", state=st)
     assert code == 1 and len(f.sends()) == 2
@@ -658,3 +658,18 @@ def test_option_shaped_agent_id_is_never_passed_to_the_cli():
     code, doc = kinds(f)
     assert not [c for c in f.calls if c[1:3] == ["agent", "queue"] and c[-1] == "-rf"]
     assert doc["hosts"][0]["errors"] == 1 and code == 1
+
+
+def test_preview_is_fast_on_huge_unbroken_text():
+    import time
+
+    for text in ("a" * 200_000, "0123456789abcdef" * 20_000, "ey-" * 70_000, "x" * 100_000 + "://u:p@h"):
+        t0 = time.monotonic()
+        p = qa.preview(text)
+        assert time.monotonic() - t0 < 2.0 and len(p) <= 60
+    assert len(qa._one_line("b" * 500_000)) <= 120
+
+
+def test_token_inside_the_bound_is_still_scrubbed_after_the_cap():
+    p = qa.preview("sk-" + "X" * 30 + " " + "z" * 5000)
+    assert "sk-" not in p
