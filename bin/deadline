@@ -1606,7 +1606,7 @@ def sweep_once(dry: bool, agents: bool, agents_now: bool) -> list[dict]:
         recs = [r for r in results if r["name"] != "(agents)"]
         errored = [r for r in recs if r["action"].startswith("error:")]
         # a pass counts when no LIVE record errored, or when at least one live record was evaluated without error (so one record that
-        # errors on every pass, e.g. a legacy record missing `started`, cannot keep a never-stamped host in backlog mode forever). A
+        # errors on every pass, e.g. one whose `heartbeat_s` is not a number, cannot keep a never-stamped host in backlog mode forever). A
         # live record that errored was never seen by an enforcer, but it does not veto the stamp while others were. A pass where every
         # live record errored proves nothing and does not advance it (terminal records rarely touch `ps`, so they prove nothing either)
         unseen = [r for r in errored if r.get("state", "running") not in TERMINAL]
