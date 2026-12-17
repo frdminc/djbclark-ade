@@ -418,29 +418,36 @@ def test_install_systemd_native_rechecks_cron_under_the_lock_and_never_writes_it
 def test_back_out_leaves_a_unit_another_writer_replaced_meanwhile(sd, monkeypatch):
     root = _mini_catalog(sd.tmp)
     catalog = ai.load_catalog(root=root)
-    real = S.create_exclusive
+    real = S.create_exclusive_fd
     foreign = "[Unit]\nDescription=foreign\n"
+    seen = {}
 
     def racing(path, text, mode=0o600):
-        if path.name == TIMER:   # another writer replaces OUR service (new inode) and takes the timer
+        # Depends on the pinned inode: install_systemd_native holds our service's fd open, so unlinking the service and
+        # creating a replacement straight away (which ext4 and xfs would otherwise give the freed inode number) yields a
+        # DIFFERENT inode, on every filesystem. No luck of inode reuse is involved either way.
+        if path.name == TIMER:   # another writer replaces OUR service and takes the timer
             svc = path.parent / SERVICE
+            seen["ours"] = os.stat(svc).st_ino
             svc.unlink()
             svc.write_text(foreign)
+            seen["theirs"] = os.stat(svc).st_ino
             path.write_text(foreign)
         return real(path, text, mode)
 
-    monkeypatch.setattr(S, "create_exclusive", racing)
+    monkeypatch.setattr(S, "create_exclusive_fd", racing)
     rows, rc = _reconcile(sd, root, catalog)
     assert rc == 6 and rows[0]["action"] == "deferred", rows
     assert (sd.units / TIMER).read_text() == foreign
     assert (sd.units / SERVICE).read_text() == foreign, "the other writer's service is not ours to delete"
+    assert seen["ours"] != seen["theirs"], "the held descriptor must keep our inode number from being reused"
     assert not {"daemon-reload", "enable", "restart"} & set(sd.verbs())
 
 
 def test_target_that_appears_between_admission_and_write_is_not_overwritten(sd, monkeypatch):
     root = _mini_catalog(sd.tmp)
     catalog = ai.load_catalog(root=root)
-    real = S.create_exclusive
+    real = S.create_exclusive_fd
     foreign = "[Unit]\nDescription=foreign\n"
 
     def racing(path, text, mode=0o600):
@@ -448,7 +455,7 @@ def test_target_that_appears_between_admission_and_write_is_not_overwritten(sd, 
             path.write_text(foreign)
         return real(path, text, mode)
 
-    monkeypatch.setattr(S, "create_exclusive", racing)
+    monkeypatch.setattr(S, "create_exclusive_fd", racing)
     rows, rc = _reconcile(sd, root, catalog)
     assert rc == 6 and rows[0]["action"] == "deferred", rows
     assert (sd.units / TIMER).read_text() == foreign

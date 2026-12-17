@@ -1041,23 +1041,36 @@ class NativeDefer(Exception):
     """The native launchd install found the path occupied or not provably ADE's: no definition was written; the step defers."""
 
 
-def create_exclusive(path: Path, text: str, mode: int = 0o600) -> None:
-    """Create `path` with `text` only if nothing exists there: an O_EXCL temp file hard-linked to the target.
+def create_exclusive_fd(path: Path, text: str, mode: int = 0o600) -> int:
+    """`create_exclusive`, but returns the still-open descriptor of the file it linked (the caller must close it).
 
-    os.link never replaces, so a writer that got there first (a file, a symlink, even a dangling one) makes this raise
-    FileExistsError and its bytes survive. The temp name is removed either way; the target is never unlinked."""
+    While that descriptor is open the inode cannot be freed, so no other writer's new file can reuse its number:
+    `os.fstat(fd)` identifies OUR file against `os.lstat(path)` even on ext4/xfs, which reuse freed inode numbers at once.
+    On any failure (FileExistsError included) no descriptor is left open."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     try:
-        with os.fdopen(fd, "wb") as fh:  # bytes: the byte-match compare is UTF-8 whatever the locale
+        with os.fdopen(fd, "wb", closefd=False) as fh:  # bytes: the byte-match compare is UTF-8 whatever the locale
             fh.write(text.encode("utf-8"))
         os.chmod(tmp, mode)
         os.link(tmp, path)
+    except BaseException:
+        os.close(fd)
+        raise
     finally:
         try:
             Path(tmp).unlink(missing_ok=True)  # only our own temp name; a failure here must not hide a successful link
         except OSError:
             pass
+    return fd
+
+
+def create_exclusive(path: Path, text: str, mode: int = 0o600) -> None:
+    """Create `path` with `text` only if nothing exists there: an O_EXCL temp file hard-linked to the target.
+
+    os.link never replaces, so a writer that got there first (a file, a symlink, even a dangling one) makes this raise
+    FileExistsError and its bytes survive. The temp name is removed either way; the target is never unlinked."""
+    os.close(create_exclusive_fd(path, text, mode))
 
 
 def install_launchd_native(job: Job, text: str, *, env: Mapping[str, str] | None = None, err: TextIO | None = None,
@@ -1135,12 +1148,15 @@ def install_systemd_native(job: Job, *, env: Mapping[str, str] | None = None, er
 
     Under the label's exclusive writer lock it re-checks that neither `LABEL.service` nor `LABEL.timer` exists (not even a
     dangling symlink) and that no cron block of the label exists (`cron_trigger_hold`, read-only: cron-to-systemd needs a
-    drain, so it defers), creates each file exclusively (`create_exclusive`, never `os.replace`), then runs the same
-    activation as `install` (daemon-reload, enable, restart). It never writes the crontab. A unit file that appears after
-    admission raises NativeDefer; a file this call already created is removed again only while it is still the same inode
-    this call linked (st_dev, st_ino): a file another writer replaced meanwhile is left alone (the check and the unlink are
-    two syscalls, so a swap in that gap is not excluded). If activation fails the files stay and the error names them;
-    nothing is ever disabled, stopped or overwritten. Returns "created"."""
+    drain, so it defers), creates each file exclusively (`create_exclusive_fd`, never `os.replace`), then runs the same
+    activation as `install` (daemon-reload, enable, restart). The cron re-check and the creates run under the shared
+    crontab lock too (`_CronLock`, taken after the writer lock, never the reverse), so a low-level cron install cannot add
+    a block in between. It never writes the crontab. A unit file that appears after admission raises NativeDefer; a file
+    this call already created is removed again only if `os.lstat(path)` still names the inode of the descriptor this call
+    holds open for it (`os.fstat(fd)`, st_dev and st_ino). Holding the descriptor keeps the inode allocated, so another
+    writer's replacement cannot reuse its number and is left alone. The check and the unlink are still two syscalls, so a
+    swap inside that gap is not excluded. If activation fails the files stay and the error names them; nothing is ever
+    disabled, stopped or overwritten. Returns "created"."""
     with writer_lock(job.label, state_dir, env, busy=NativeDefer):
         return _install_systemd_native_locked(job, env=env, err=err, allow_no_linger=allow_no_linger, **overrides)
 
@@ -1165,34 +1181,36 @@ def _install_systemd_native_locked(job: Job, *, env: Mapping[str, str] | None = 
     for path in (c.units / f"{job.label}.service", c.units / f"{job.label}.timer"):
         if os.path.lexists(path):
             raise NativeDefer(f"{path} appeared after admission; left untouched")
-    hold = cron_trigger_hold(c.crontab, job.label, c.env)
-    if hold:
-        raise NativeDefer(hold)
-    _log_dirs(job)
-    created: list[Path] = []
-    made: dict[Path, tuple[int, int]] = {}   # (st_dev, st_ino) of each file this call linked
-    try:
-        for path, text in r.files.items():
+    with _CronLock(c.lock):   # writer_lock (held by the caller) then _CronLock: no path takes them in the reverse order
+        hold = cron_trigger_hold(c.crontab, job.label, c.env)
+        if hold:
+            raise NativeDefer(hold)
+        _log_dirs(job)
+        created: list[Path] = []
+        fds: dict[Path, int] = {}   # one open descriptor per file this call linked: pins its inode until the decision
+        try:
             try:
-                create_exclusive(path, text)
-            except FileExistsError as exc:
-                raise NativeDefer(f"{path} appeared after admission; left untouched") from exc
-            created.append(path)
-            try:
-                st = os.lstat(path)
-                made[path] = (st.st_dev, st.st_ino)
-            except OSError:
-                pass
-    except BaseException:
-        for path in created:   # only a name this call linked AND that is still that inode; else it is another writer's
-            ident = made.get(path)
-            try:
-                st = os.lstat(path)
-                if ident is not None and (st.st_dev, st.st_ino) == ident:
-                    path.unlink(missing_ok=True)
-            except OSError:
-                pass
-        raise
+                for path, text in r.files.items():
+                    try:
+                        fds[path] = create_exclusive_fd(path, text)
+                    except FileExistsError as exc:
+                        raise NativeDefer(f"{path} appeared after admission; left untouched") from exc
+                    created.append(path)
+            except BaseException:
+                for path, fd in fds.items():   # only a file that is still the inode this call linked; else another writer's
+                    try:
+                        st, ours = os.lstat(path), os.fstat(fd)
+                        if (st.st_dev, st.st_ino) == (ours.st_dev, ours.st_ino):
+                            path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                raise
+        finally:
+            for fd in fds.values():
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
     try:
         for argv in r.activation:
             _activate(c, argv)

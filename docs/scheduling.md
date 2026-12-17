@@ -878,12 +878,15 @@ Like launchd, only the write that cannot kill or overwrite is admitted (case 1 o
 **The write.** `install_systemd_native` takes the label's exclusive writer lock without waiting (a run or another ADE
 writer holding it is a defer, never a wait), re-checks that both unit paths are still absent, creates each unit with
 `create_exclusive` (an `O_EXCL` temp file hard-linked to the target, never `os.replace`; mode 0600), then runs the same
-activation as `install` (`daemon-reload`, `enable`, `restart`). It re-reads the crontab read-only under the lock and
-defers on a cron block of the label (item 4); it never writes the crontab, so it cannot migrate a job from cron. The
+activation as `install` (`daemon-reload`, `enable`, `restart`). It re-reads the crontab read-only under the writer lock
+and, as well, the shared crontab lock (taken after the writer lock; nothing takes them in the reverse order, so a low-level
+cron install cannot add a block between the re-check and the creates) and defers on a cron block of the label (item 4); it
+never writes the crontab, so it cannot migrate a job from cron. The
 linger gate and the linked-worktree guard of `install` apply unchanged. If a unit path appeared since admission, nothing
-is overwritten: a unit this call already created (if any) is unlinked again only while it is still the same inode this call
-linked (`st_dev`/`st_ino`); one another writer replaced meanwhile is left alone (the check and the unlink are two syscalls,
-so a swap inside that gap is not excluded). The pending ledger intent is rolled back
+is overwritten: a unit this call already created (if any) is unlinked again only if `lstat(path)` still names the inode of the
+descriptor this call keeps open for it (`fstat(fd)`, `st_dev`/`st_ino`). The open descriptor keeps the inode allocated, so
+a file another writer created in its place cannot share its number (ext4 and xfs reuse freed numbers at once) and is left
+alone. The check and the unlink are two syscalls, so a swap inside that gap is not excluded. The pending ledger intent is rolled back
 and the step defers. If activation fails, the step is `failed` with **no** `disable`, `stop` or unlink: the created
 files stay and are named in the failure, and the next reconcile sees them as an installed job (case 3 above).
 
