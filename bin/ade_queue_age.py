@@ -47,7 +47,7 @@ LOCAL = "local"
 NOTICE_MARKER = "ade-queue-age:"  # first words of our own notice: never notified about again
 STALE_KEY_DAYS = 30.0  # dedup keys of a host not reachable (or not passed) this run are dropped after this long
 ID_CAP = 64
-RAW_CAP = 1024  # raw characters ever scrubbed; only ~60 can reach the output, so a token that does keeps >900 inside the bound
+RAW_CAP = 1024  # characters ever scrubbed, counted AFTER control chars and whitespace collapse (blanks cannot push a secret past the cut)
 NAME_CAP = 48
 SENDER_CAP = 24
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.IGNORECASE)
@@ -88,7 +88,7 @@ _SCRUB = [
     re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{12,}"),
     re.compile(r"\bAIza[A-Za-z0-9_-]{20,}"),                      # Google API key
     re.compile(r"\bhf_[A-Za-z0-9]{16,}"),                          # Hugging Face token
-    re.compile(r"\b[A-Za-z][A-Za-z0-9+.-]{0,31}://[^\s/@:]+:[^\s/@]+@"),    # user:password@ in a URL (HTTP Basic auth)
+    re.compile(r"[A-Za-z][A-Za-z0-9+.-]{0,31}://[^\s/@:]+:[^\s/@]+@"),    # user:password@ in a URL (HTTP Basic auth)
     re.compile(r"(?i)\bbasic\s+(?=[A-Za-z0-9+/]*[0-9=+/])[A-Za-z0-9+/]{8,}={0,2}"),  # Authorization: Basic <b64>
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----(?:.*?-----END [A-Z ]*PRIVATE KEY-----)?", re.DOTALL),
     re.compile(r"\b[0-9a-fA-F]{32,}\b"),
@@ -109,8 +109,9 @@ def clean(text: object, limit: Optional[int] = None) -> str:
     (with `...`) comes after, so a token cut in half never survives."""
     if not isinstance(text, str):
         text = "" if text is None else str(text)
-    text = text[:RAW_CAP]  # bound the regex work first: queued text is unbounded and some patterns are not linear
-    one = scrub(" ".join(CONTROL_RE.sub(" ", text).split()))
+    # collapse first (linear), then cut, then scrub: the cap bounds the regex work on huge text, and cutting after the collapse
+    # means leading blanks or newlines cannot truncate a secret below its pattern length (only ~60 characters reach the output)
+    one = scrub(" ".join(CONTROL_RE.sub(" ", text).split())[:RAW_CAP])
     if limit is None or len(one) <= limit:
         return one
     return one[: max(0, limit - 3)] + "..."

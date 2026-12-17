@@ -290,6 +290,8 @@ def test_usage_errors():
     "AIza" + "SyA1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6",
     "hf_" + "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789",
     "https://user:pa55word@example.com/x",
+    "see_https://bob:hunter2pw@h",
+    "9https://bob:hunter2pw@h",
     "Basic " + "dXNlcjpwYXNzd29yZA==",
     "-----BEGIN RSA PRIVATE KEY-----",
     "ASIA" + "ABCDEFGHIJKLMNOP",
@@ -673,3 +675,15 @@ def test_preview_is_fast_on_huge_unbroken_text():
 def test_token_inside_the_bound_is_still_scrubbed_after_the_cap():
     p = qa.preview("sk-" + "X" * 30 + " " + "z" * 5000)
     assert "sk-" not in p
+
+
+@pytest.mark.parametrize("pad", [" " * 1100, "\n" * 1100, "\t \r\n" * 400])
+def test_leading_blanks_cannot_push_a_secret_past_the_cut(pad):
+    for secret in ("AKIA" + "ABCDEFGHIJKLMNOP", "0123456789abcdef" * 4):
+        p = qa.preview(pad + secret)
+        assert secret[:12] not in p and "[REDACTED]" in p
+
+
+def test_url_userinfo_after_underscore_or_digit_is_scrubbed():
+    for text in ("see_https://bob:hunter2pw@h", "9https://bob:hunter2pw@h"):
+        assert "hunter2pw" not in qa.preview(text)
