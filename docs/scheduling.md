@@ -332,7 +332,7 @@ Remove: `bin/ade-sched uninstall com.djbclark.ade-helper-prune`.
 - **Paseo** (`kind=paseo`, ADE-owned, expected): reconcile plans create when the label is absent,
   adopts the ledger when live without ownership, skips when live+ledger match, and deletes only
   ledger-owned retired/dropped rows. Missing `--mode` or create fields (schedule, provider, cwd,
-  prompt; timezone from inventory or `ADE_TIMEZONE`) blocks. Foreign/unknown paseo schedules are
+  prompt; timezone from inventory, `ADE_TIMEZONE`, or the host's own zone read from the `/etc/localtime` symlink) blocks. Foreign/unknown paseo schedules are
   never unloaded without ledger authority. Injectable `paseo_run` (same pattern as
   `paseo_schedule_names`).
 - Dependency/site services stay report-only. Host write backends are complete for S4b
@@ -405,7 +405,7 @@ paseo schedule delete --name NAME
 
 (`delete --name` matches create's `--name`; shape fixed here when the live CLI was unavailable.)
 Always pass an explicit `--mode` (`auto` for Claude, `auto-review` for Codex). Model id is the
-operator's pick (`provider` in inventory); timezone is inventory `timezone=` or `ADE_TIMEZONE`
+operator's pick (`provider` in inventory); timezone is inventory `timezone=`, else `ADE_TIMEZONE`, else the host's own IANA zone from the `/etc/localtime` symlink (2026-12-17: a fresh Mac blocked on it; no `/etc/localtime` at all means `UTC`, libc's default and NixOS's when `time.timeZone` is unset; a copied file or a `posix/`/`right/` zone still blocks)
 (Mac IANA: `readlink /etc/localtime | sed 's|.*/zoneinfo/||'`). Unchosen optionals stay quiet.
 
 **context-budget** (C69, hard; nightly) — inventory-driven; equivalent manual create:

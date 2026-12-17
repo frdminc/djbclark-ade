@@ -932,7 +932,10 @@ def _fake_paseo_run(store: Path):
     return run
 
 
-def test_paseo_create_argv_shape_and_timezone_refuse(fake, tmp_path):
+def test_paseo_create_argv_shape_and_timezone_refuse(fake, tmp_path, monkeypatch):
+    copied = tmp_path / "copied-localtime"
+    copied.write_bytes(b"TZif")  # a copied zone file names no zone, so the refusal below still holds
+    monkeypatch.setattr(S, "LOCALTIME_PATH", str(copied))
     root = _mini_catalog(tmp_path)
     catalog = ai.load_catalog(root=root)
     row = next(j for j in catalog.jobs if j["name"] == "context-budget")
@@ -951,6 +954,56 @@ def test_paseo_create_argv_shape_and_timezone_refuse(fake, tmp_path):
     env_no_tz = {k: v for k, v in fake.env.items() if k != "ADE_TIMEZONE"}
     with pytest.raises(S.SchedError, match="timezone"):
         S.paseo_schedule_create_argv(row, ade=root, env=env_no_tz)
+
+
+def test_paseo_create_argv_falls_back_to_host_zone(fake, tmp_path, monkeypatch):
+    root = _mini_catalog(tmp_path)
+    catalog = ai.load_catalog(root=root)
+    row = next(j for j in catalog.jobs if j["name"] == "context-budget")
+    zone = tmp_path / "share" / "zoneinfo" / "America" / "Chicago"
+    zone.parent.mkdir(parents=True)
+    zone.write_bytes(b"TZif")
+    link = tmp_path / "localtime"
+    link.symlink_to(zone)
+    monkeypatch.setattr(S, "LOCALTIME_PATH", str(link))
+    env_no_tz = {k: v for k, v in fake.env.items() if k != "ADE_TIMEZONE"}
+    argv = S.paseo_schedule_create_argv(row, ade=root, env=env_no_tz)
+    assert argv[argv.index("--timezone") + 1] == "America/Chicago"
+    # ADE_TIMEZONE still wins over the host zone.
+    argv = S.paseo_schedule_create_argv(row, ade=root, env=fake.env)
+    assert argv[argv.index("--timezone") + 1] == "America/New_York"
+
+
+def test_host_timezone_missing_link_is_utc(tmp_path):
+    assert S.host_timezone(tmp_path / "no-localtime") == "UTC"
+
+
+@pytest.mark.parametrize("kind", ["regular-file", "posix", "no-zoneinfo", "bad-name", "dangling"])
+def test_host_timezone_refuses_what_it_cannot_name(tmp_path, kind):
+    link = tmp_path / "localtime"
+    if kind == "regular-file":
+        link.write_bytes(b"TZif")
+    elif kind == "dangling":
+        link.symlink_to(tmp_path / "gone" / "zoneinfo")
+    else:
+        target = {
+            "posix": tmp_path / "zoneinfo" / "posix" / "Europe" / "Paris",
+            "no-zoneinfo": tmp_path / "tz" / "Europe" / "Paris",
+            "bad-name": tmp_path / "zoneinfo" / "Europe" / "Pa ris",
+        }[kind]
+        target.parent.mkdir(parents=True)
+        target.write_bytes(b"TZif")
+        link.symlink_to(target)
+    assert S.host_timezone(link) is None
+
+
+def test_host_timezone_reads_utc_link(tmp_path):
+    target = tmp_path / "store" / "tzdata" / "share" / "zoneinfo" / "UTC"
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"TZif")
+    link = tmp_path / "localtime"
+    link.symlink_to(target)
+    assert S.host_timezone(link) == "UTC"
 
 
 def test_paseo_missing_mode_blocked(fake, tmp_path):
