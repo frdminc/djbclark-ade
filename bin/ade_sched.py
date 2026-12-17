@@ -2042,13 +2042,24 @@ def host_timezone(
     ``/etc/localtime`` does not exist at all, ``UTC``: what libc then runs in (glibc, musl, macOS) and
     the NixOS default when ``time.timeZone`` is unset (vps-hub, 2026-12-17). A copied file, a dangling
     link, a link to a directory, a ``posix/`` or ``right/`` zone or a malformed name returns None.
+    An empty ``TZ`` is ``UTC`` (libc runs UTC then); a bare ``:`` returns None. An absolute ``TZ`` path
+    that is itself a symlink (``TZ=:/etc/localtime``) is read like ``/etc/localtime``.
     """
     env = os.environ if env is None else env
     tz = env.get("TZ")
-    if tz:
+    if tz is not None:
+        if tz == "":
+            return "UTC"
         name = tz[1:] if tz.startswith(":") else tz
+        if not name:
+            return None
         if name.startswith("/"):
-            return _zone_name_from_path(name) if os.path.isfile(name) else None
+            try:
+                if os.path.islink(name):
+                    return _zone_from_link(name)
+                return _zone_name_from_path(name) if os.path.isfile(name) else None
+            except OSError:
+                return None
         if name.startswith(("posix/", "right/")) or not _IANA_ZONE_RE.fullmatch(name):
             return None
         return name
@@ -2056,8 +2067,21 @@ def host_timezone(
     try:
         if not os.path.lexists(path):
             return "UTC"
-        if not os.path.islink(path) or not os.path.isfile(path):
-            return None  # a copied zone file names no zone; a dangling link or a directory runs no zone
+        if not os.path.islink(path):
+            return None  # a copied zone file names no zone
+        return _zone_from_link(path)
+    except OSError:
+        return None
+
+
+def _zone_from_link(path: str) -> str | None:
+    """Zone name from a zoneinfo symlink: one ``readlink`` hop first, then the full ``realpath``.
+
+    A dangling link, a link to a directory or a loop returns None (``isfile`` follows the link).
+    """
+    if not os.path.isfile(path):
+        return None
+    try:
         hop = os.readlink(path)
         resolved = os.path.realpath(path)
     except OSError:

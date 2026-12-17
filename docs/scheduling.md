@@ -405,7 +405,7 @@ paseo schedule delete --name NAME
 
 (`delete --name` matches create's `--name`; shape fixed here when the live CLI was unavailable.)
 Always pass an explicit `--mode` (`auto` for Claude, `auto-review` for Codex). Model id is the
-operator's pick (`provider` in inventory); timezone is inventory `timezone=`, else `ADE_TIMEZONE`, else the host's own IANA zone: `TZ` if set, else the `/etc/localtime` symlink, read one hop first and then fully resolved (2026-12-17: a fresh Mac blocked on it; no `/etc/localtime` at all means `UTC`, libc's default and NixOS's when `time.timeZone` is unset; a POSIX `TZ` rule, a copied file, a dangling link, a directory or a `posix/`/`right/` zone still blocks)
+operator's pick (`provider` in inventory); timezone is inventory `timezone=`, else `ADE_TIMEZONE`, else the host's own IANA zone: `TZ` if set, else the `/etc/localtime` symlink, read one hop first and then fully resolved (2026-12-17: a fresh Mac blocked on it; no `/etc/localtime` at all means `UTC`, libc's default and NixOS's when `time.timeZone` is unset; an empty `TZ` means `UTC` and a `TZ` path that is a symlink is read like `/etc/localtime`; a POSIX `TZ` rule, a copied file, a dangling link, a directory or a `posix/`/`right/` zone still blocks)
 (Mac IANA: `readlink /etc/localtime | sed 's|.*/zoneinfo/||'`). Unchosen optionals stay quiet.
 
 **context-budget** (C69, hard; nightly) — inventory-driven; equivalent manual create:

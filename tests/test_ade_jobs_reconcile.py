@@ -1011,6 +1011,23 @@ def test_host_timezone_tz_absolute_path(tmp_path):
     assert S.host_timezone(tmp_path / "x", env={"TZ": str(tmp_path / "gone" / "zoneinfo" / "Africa" / "Nairobi")}) is None
 
 
+def test_host_timezone_tz_path_that_is_a_link(tmp_path):
+    # TZ=:/etc/localtime: the TZ path is itself a symlink, read like /etc/localtime (one hop, then realpath).
+    link = tmp_path / "etc-localtime"
+    link.symlink_to(_zone_file(tmp_path, "usr", "share", "zoneinfo", "Asia", "Kolkata"))
+    assert S.host_timezone(tmp_path / "x", env={"TZ": f":{link}"}) == "Asia/Kolkata"
+    dangling = tmp_path / "dangling"
+    dangling.symlink_to(tmp_path / "gone" / "zoneinfo" / "Asia" / "Kolkata")
+    assert S.host_timezone(tmp_path / "x", env={"TZ": f":{dangling}"}) is None
+
+
+def test_host_timezone_empty_tz(tmp_path):
+    link = tmp_path / "localtime"
+    link.symlink_to(_zone_file(tmp_path, "zoneinfo", "Asia", "Tokyo"))
+    assert S.host_timezone(link, env={"TZ": ""}) == "UTC"  # libc runs UTC; never falls through to /etc/localtime
+    assert S.host_timezone(link, env={"TZ": ":"}) is None
+
+
 def test_host_timezone_macos_zoneinfo_default_layout(tmp_path):
     # macOS: /etc/localtime -> /var/db/timezone/zoneinfo/America/New_York, and that zoneinfo dir links on to
     # /usr/share/zoneinfo.default, so a full realpath has no /zoneinfo/ segment; the one-hop read names the zone.
