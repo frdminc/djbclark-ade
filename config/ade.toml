@@ -1656,6 +1656,20 @@ set = ["__STATE__={home}/.local/state/deadlines"]
 platforms = ["mac", "linux"]
 
 [[install.jobs]]
+name = "aiuse-sample"
+kind = "ade-sched"
+owner = "djbclark-ade"
+class = "hard"
+label = "com.djbclark.aiuse-sample"
+plist = "config/launchd/com.djbclark.aiuse-sample.plist"
+schedule = "StartInterval 180"
+command = "aiuse sample"
+set = ["__STATE__={home}/.local/state/aiuse"]
+platforms = ["linux"]
+# Linux only: a Mac runs aiuse's own launchd job (frdminc/aiuse com.djbclark.aiuse). Keeps the quota snapshot
+# that bin/route_agent.py reads fresh on a Linux lead host (2026-12-17, vps-hub after the bigmac evacuation).
+
+[[install.jobs]]
 name = "pr-policy"
 kind = "ade-sched"
 owner = "djbclark-ade"

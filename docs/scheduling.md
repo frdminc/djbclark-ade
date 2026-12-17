@@ -56,6 +56,12 @@ Checked-in ADE jobs under `config/launchd/` include `com.djbclark.deadline-sweep
 `launchd/com.djbclark.load-watch.plist` is also inventoried (S4b).
 ```
 
+`com.djbclark.aiuse-sample` (2026-12-17, Linux only) runs `aiuse sample` every 180 s so the quota snapshot that
+`bin/route_agent.py` reads stays fresh on a Linux lead host; a Mac gets the same job from site-public's `site_agents`
+role. Install: `ade-sched install config/launchd/com.djbclark.aiuse-sample.plist --set __STATE__=$HOME/.local/state/aiuse`.
+The router reads a snapshot older than 25 min (`STALE_SOFT`) as stale, and aiuse's default sampling is hourly when
+idle, so a lead host also sets `[sampling] idle_interval` and `active_interval` to 1200 in `~/.config/aiuse/config.toml`.
+
 ### Five-minute agent sweep on macOS
 
 [`launchd/com.djbclark.ade-agent-sweep.plist`](../launchd/com.djbclark.ade-agent-sweep.plist)
