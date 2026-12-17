@@ -76,6 +76,23 @@ streams are never aborted; and (3) advancing Plan C's daemon queue/readiness API
 queue-age observer alongside it. The Paseo repo lead owns the daemon fixes and queue API; ADE owns the `PostToolUse`
 doorbell and queue-age observer. It must not blindly resend, click the UI, or cancel an active run.
 
+**Status 2026-12-17 (LEAD djbclark-ade 62c08694, smoke test on vps-hub).** Fork picks `frdminc/paseo#18` and `#19` are
+merged to the fork's main and live in "djbclark fork 13" (0.21.1, `features.queueReadinessApi=true`) on vps-hub and mac.
+Upstream treats the Stop hold as intended: `getpaseo/paseo#12576` is still open, and the readiness API is fork-only. A
+live test queued two messages behind a running turn and then pressed Stop. The agent-sent one (`sender.kind=agent_message`)
+was delivered as soon as the agent went idle, with no click. The one sent with no `PASEO_AGENT_ID` (`sender.kind=user`)
+stayed `held=true` (record: `~/.local/state/agent-reports/62c08694-cea9-41ca-b694-e4ef8cff0eb9/uparrow-smoke-2026-12-17.md`
+on vps-hub). Open, all with the Paseo lead (fae60843) unless noted:
+1. Non-human origin for sends with no sending agent (`packages/cli/src/commands/agent/send.ts` takes the source from
+   `PASEO_AGENT_ID` only), so script, launchd and Hermes sends are not Stop-held and default to `queue`, not `interrupt`;
+   then ADE senders adopt the flag (ADE).
+2. A failed or rejected dispatch calls `hold()` without `humanOnly` (`delivery.ts`), so it strands peer messages too.
+   Upstream `getpaseo/paseo#12797` (fixes `#12768`, invalid `sessionMode`) is queued as a Fork 14 backport in
+   `config/fork-picks.toml`; other dispatch failures need `humanOnly` plus a bounded retry.
+3. `getpaseo/paseo#13335` (durable agent subscriptions) is queued as a trial Fork 14 backport.
+4. The `WATCH all` queue-age observer (`bin/ade-queue-age`, ADE) is in review. It is observe-only.
+5. Upstream the fork behaviour and items 1–2 (Paseo: issues for bugs, Discussions for features).
+
 ## Plan D — Hermes coordinates scripts; it does not own polling loops
 
 Use Hermes as the overall development orchestrator only through finite script, hook, and event-triggered jobs. Scripts

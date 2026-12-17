@@ -99,6 +99,9 @@ cross-owner resurrection, and changing trust anchors or enrollment.
    `PostToolUse` `{inbox}` hook for non-steerable providers/phases, Plan C's
    `WATCH all` queue-age observer, succession refusal for control-mode sends,
    and static enforcement after the policy lands.
+   Status 2026-12-17: the `#12576` and soft-steer picks are live in fork 13 on vps-hub and mac and passed a Stop-held
+   peer drain smoke test; sourceless sends are still held as human prompts (see the
+   [roadmap Plan C status](agent-operations-roadmap.md#plan-c--idle-time-message-delivery-with-watch-fallback)).
 4. Track upstream changes and keep the fork picks until the released behavior
    passes queue, Stop-held peer auto-drain, Codex `Compact` recovery,
    pending-card, and acknowledgment regression checks.
