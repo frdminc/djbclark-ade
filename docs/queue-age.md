@@ -15,7 +15,7 @@ ade-queue-age [--json] [--host H ...] [--no-local] [--notify [--dry-run]] [--gra
 
 It **never** promotes, resends, steers, interrupts, cancels, archives, answers a card or clicks anything (the roadmap says the same: "must
 not blindly resend, click the UI, or cancel an active run"). It calls only `paseo daemon status --json`, `paseo ls -a -g --json`,
-`paseo agent queue --json -- <id>` and, for `--notify`, `paseo agent inspect --json -- <watcher id>` (all reads). Its only writes are its own dedup state and one batched notice, and only under `--notify`.
+`paseo agent queue --json -- <id>` and, for `--notify`, `paseo agent inspect --json [--host H] -- <watcher id>` plus, when the watcher record carries a `server_id`, `paseo status --json` and `paseo host ls --json` (all reads). Its only writes are its own dedup state and one batched notice, and only under `--notify`.
 A plain run writes nothing; `--dry-run` writes and sends nothing even with `--notify`.
 
 ## II. Data source
@@ -80,7 +80,12 @@ One batched message per run (at most 20 lines, then "and N more"). The watcher i
 [archived-send-guard.md](archived-send-guard.md)), so this tool never sends to one. The send goes through the ADE guard shim
 (`libexec/agent-bin/paseo` of this checkout, `--paseo-guard BIN` to change it, `--paseo-guard ''` for none), which redirects a handed-off
 watcher to its successor, with `PASEO_AGENT_ID` and the operator send overrides removed from the environment and `ADE_REAL_PASEO` set. Argv:
-`paseo send --json --no-wait --behavior queue -- <target> <text>`. With no live watcher, or if the send fails, `hermes-ping "djbclark-ade:
+`paseo send --json --no-wait --behavior queue [--host H] -- <target> <text>`. A watcher record with a `server_id` lives on that
+daemon: it is matched against `paseo status --json` (local, no `--host`) and then `paseo host ls --json` (`--host` is that row's
+`targetDescription`, refused when empty or starting with `-`), the same probes as `bin/load-watch`; the inspect and the send both carry it.
+An unresolvable host (no match, a failed probe, or a label that is not a reachable address, such as a password-protected websocket, ssh or
+relay host) is never replaced by the local daemon: the notice goes to hermes-ping. With no live watcher, or if the send fails,
+`hermes-ping "djbclark-ade:
 queue-age N new ..."`.
 
 The message carries counts, kinds, ids, ages and the sanitized (JSON-quoted) agent name only: **no queued message text at all**, because the
