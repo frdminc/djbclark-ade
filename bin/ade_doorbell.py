@@ -326,8 +326,10 @@ def _validate_delivery_params(
                 raise DoorbellError("only Class 3 delivery may be queue-only (infinite max_queue_wait_s)")
             resolved_wait = None
         else:
+            if not math.isfinite(max_queue_wait_s):
+                raise DoorbellError("max_queue_wait_s must be a non-negative finite number")
             floor_s = CLASS_WAIT_SECONDS[delivery_class]
-            if not math.isfinite(max_queue_wait_s) or max_queue_wait_s < floor_s:
+            if max_queue_wait_s < floor_s:
                 raise DoorbellError(f"max_queue_wait_s for Class {delivery_class} must be >= {floor_s}")
             resolved_wait = max_queue_wait_s
     return delivery_class, authority, origin_transport, resolved_wait
