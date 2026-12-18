@@ -1,5 +1,6 @@
 # Claude subscription accounts that djbclark-ade routing launches WITHOUT touching the machine-wide login
-# (operator ruling 2026-12-05: accounts are chosen by routing, not by cswap). Read by bin/ade-claude-account.
+# (operator ruling 2026-12-05: accounts are chosen by routing, not by cswap).
+# Read by bin/ade-claude-account and the ADE router.
 #
 # The DEFAULT login (whatever `~/.claude.json` says; today the Max 20x djbclark@gmail.com) is not listed: it is the
 # plain `claude` Paseo provider. Each [[account]] below is an ADDITIONAL account that lives in its own

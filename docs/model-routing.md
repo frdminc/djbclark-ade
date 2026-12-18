@@ -9,13 +9,19 @@ record of what feeds it and why. Percentages drift constantly: re-probe, never t
 **2026-12-06 operator ruling, Mythos replaces Fable on every verified Claude account:** the router's `claude` service (the
 default `djbclark@gmail.com` login, which has Mythos access) takes `frontier` slices on **Mythos 5.2** (`claude-mythos-5-2`)
 instead of Fable 5.2: same model, no safeguard interventions, same price. `[model_tiers.vendor.claude].roles.frontier`, the
-service's `models.frontier` and `[dispatch].frontier_models` (`mythos` added next to `fable`) carry it. The `claude-mit` profile
-(`config/claude-accounts.toml`) is not verified, is not a routed service, and stays on Fable if anyone launches it by hand.
+service's `models.frontier` and `[dispatch].frontier_models` (`mythos` added next to `fable`) carry it.
 That gmail login also has Cyber Verification on Opus 5.5 and Sonnet 5.5 (same model names, fewer refusals): **security work
 another agent refuses or trips on is routed to the `claude` service (`opus`/`sonnet`, `mythos` for frontier), not retried
 elsewhere.** Trade-off the operator accepted: Mythos use requires 30-day data retention by default (ZDR only for eligible Cyber
 Verification customers who already had it). Open pick, reversible: Mythos is assumed to bill the same `fable` sublimit
 (`pools.frontier`) and the `fable-wait` list; change `pool_family`/`label_has` once aiuse shows a Mythos window of its own.
+
+**2026-12-10 MIT Claude profile:** `claude-mit` routes to the separate MIT Pro subscription in
+[`config/claude-accounts.toml`](../config/claude-accounts.toml), with a 20% quota floor. An authenticated probe
+served Opus, Sonnet, and Haiku 5.5 from that profile. Mythos 5.2 was rejected. Fable 5.2 appeared in the
+catalog, and both its full model ID and its alias returned an out-of-usage-credits error on an authenticated turn.
+The MIT service has no frontier model configured pending a successful probe. See
+[Claude account profile routing](claude-account-profiles.md#routing).
 
 **2026-11-13 operator ruling, Fable short:** "If we are out of Fable use for a time period we should wait, not automatically
 degrade. If we already automatically degraded, we should make a list of stuff for Fable 5.2 to check on when it comes back,
