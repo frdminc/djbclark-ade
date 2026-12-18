@@ -81,3 +81,12 @@ def test_timeout_guidance_is_only_for_implicit_default(tmp_path: Path) -> None:
     assert "1200s (default; pass --timeout <seconds>" in implicit.stderr
     assert "waiting up to 1200s for" in explicit.stderr
     assert "default" not in explicit.stderr
+
+
+def test_match_works_without_gnu_prefixed_tools(tmp_path: Path) -> None:
+    # 2026-12-18: on Linux there is no ggrep/gtail, and --match could only time out.
+    log = tmp_path / "x.log"
+    log.write_text("work\nrc=0\n")
+    r = run("--timeout", "5", "--match", "^rc=", str(log))
+    assert r.returncode == 0, r.stderr
+    assert "rc=0" in r.stdout
