@@ -79,16 +79,21 @@ A rollout gate should require `exit == 0`, `daemon.systemMessageOrigin == true`,
 (`PASEO_SEND_ORIGIN`) queues the item, never Stop-holds it, drains it on idle and does not un-archive its target. The helper:
 
 - **Feature detection without `--help`** (home rule 6): `paseo [--host H] daemon status --json` must report `features.systemMessageOrigin: true`.
-  The verdict is memoised per process and cached on disk (`$ADE_STATE_DIR/send-origin/`, 0600, atomic; 600 s when positive, 60 s when negative
-  or when the probe failed; keyed by the paseo binary, host and `PASEO_HOME`/`PASEO_HOST`), because the probe takes about 4 s.
+  The verdict is memoised per process and cached on disk (`$ADE_STATE_DIR/send-origin/capability.json`, 0600, atomic; 60 s for either verdict, in memory too; keyed by the paseo binary, host and
+  `PASEO_HOME`/`PASEO_HOST`), because the probe takes about 4 s. The host is read from `--host` / `--host=URL` anywhere in the send argv.
 - **Silent fallback:** on an older daemon, an unreadable status, a bad label or any error it returns the environment unchanged, so the send goes
-  out exactly as before. It never raises and never blocks a send. `ADE_SEND_ORIGIN_OFF=1` turns it off (the test suite sets it).
+  out exactly as before; the helper itself never raises. One residual risk is stated, not hidden: the Fork 15 CLI **errors** when a marked send
+  reaches a daemon without the feature (for example a rollback to Fork 13 inside the 60 s cache window). The `paseo` shim catches that one error
+  (`with a system origin`), clears the cache and sends again unmarked; the other senders rely on the short TTL, and a rollback procedure
+  (`skills/rollout`) runs `bin/ade_send_origin.py clear`. `ADE_SEND_ORIGIN_OFF=1` turns the helper off (the test suite sets it).
 - **Environment, not a flag:** it sets `PASEO_SEND_ORIGIN=<label>`. The fork CLI uses it only when `PASEO_AGENT_ID` is unset, so a tool run by an
   agent keeps that agent as the sender and an old CLI ignores the variable; with `PASEO_AGENT_ID` set the helper returns at once without probing.
   A preset `PASEO_SEND_ORIGIN` is kept.
 - **Labels** are `ade:<tool>` (`^[a-z0-9][a-z0-9:._-]{0,47}$`).
 - **Shim fallback:** `libexec/agent-bin/paseo` (via `bin/ade-paseo-guard`) adds `ade:cli` to any send that has no agent id and no origin, so a
-  sender this repo does not own (a Hermes-side script, a hand-written loop) is covered on any host with the shim on `PATH`.
+  sender this repo does not own (a Hermes-side script, a hand-written loop) is covered on any host with the shim on `PATH`. It skips the origin when
+  the guard decision is a resume of an archived agent (`ade.lead` launcher resume, or `ADE_ALLOW_ARCHIVED_SEND`): a system origin never
+  un-archives, so such a send stays a human-style send.
 - CLI: `ade_send_origin.py value LABEL [--host H]` prints the label only when supported (for shell callers); `status [--host H]` prints JSON.
 
 Senders migrated (each passes `env=origin_env_for_argv("ade:<tool>", argv, env)` or the bash equivalent): `ade-revive` (`ade:revive`),
@@ -108,6 +113,17 @@ set, so they are peer messages already); `ade-cloud-relay` (GitHub comments, not
 Run against `vps-hub` (fork 13, no `systemMessageOrigin`) before Fork 15: cases `a` and `b` pass; `c` and `d` fail (held), `e` and `f` are expected
 to fail or be skipped; the final scan shows the held items as `held-idle`. That failing baseline is the proof the test can fail; the same command
 must exit 0 on a Fork 15 host. The recorded baseline of the first run is in the PR that added this tool.
+
+**What changes for a marked send on Fork 15 (read before rollout).** (1) *Default behaviour:* an origin send queues, where a human-style send
+defaults to `interrupt`; senders that passed no `--behavior` (`ade-operator-run`, `ade_cloud_intake`, any sourceless shim send) stop interrupting.
+That is the intent of the ruling; pass `--behavior interrupt` explicitly where an interrupt was the point. (2) *Framing:* the agent receives
+`<paseo-system version="1" kind="system" source-label="ade:<tool>" message-id=...>` instead of plain user text. It is trusted like the operator's own scripts
+(AGENTS.md Trust section, [peer-trust.md](peer-trust.md)); `claude/hooks/peer_trust_gate.py` adds no "verified peer" note for it, because the block carries no
+sender agent id and expects no `paseo send` reply. (3) *Archived targets:* never un-archived by a marked send, see the shim bullet above.
+
+Case `f` is best-effort and **unverified**: it sends from the local CLI to the local daemon over `--host <self-url>` with a borrowed agent id, and starts
+the peer's scratch agent with a local scratch path as `--cwd`, so a real two-daemon pair has to prove it; until then treat a `skipped` or failed case `f`
+as "cross-host promotion not shown", never as a pass.
 
 Related: [messaging-architecture.md](messaging-architecture.md) (classes, promotion), [queue-age.md](queue-age.md) (the `held-idle` alert),
 [peer-trust.md](peer-trust.md).

@@ -26,11 +26,13 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parent.parent  # the checkout this script lives in (through any symlink), never the cwd
 sys.path.insert(0, str(ROOT / "bin"))
 sys.path.insert(0, str(ROOT / "claude" / "hooks"))
+ORIGIN_UNSUPPORTED_MSG = "with a system origin"  # the fork CLI's error when its daemon lacks features.systemMessageOrigin
 EXIT_REFUSED = 4  # same as bin/ade_send_guard.py: the ADE report class for "blocked"
 SHIM_MARKER = b"# ade-paseo-shim:"  # in the first lines of every copy of libexec/agent-bin/paseo
 
@@ -144,6 +146,7 @@ def run(argv: list[str], env=None) -> int:
         os.environ.pop("ADE_REAL_PASEO", None)
     args = list(argv)
     clear_host = False
+    skip_origin = False  # a send that resumes an archived agent must stay a human-style send: a system origin never un-archives
     try:
         idx, remote_host = send_target_and_host(args)
         if idx is not None:
@@ -156,6 +159,7 @@ def run(argv: list[str], env=None) -> int:
             effective_host = remote_host if remote_host is not None else (env.get("PASEO_HOST") or "").strip() or None
             d = sg.guard(target, paseo="paseo" if use_daemon and effective_host is None and registered is None else real,
                          env=env, remote_host=effective_host, remote_server=registered, cli_paseo=real)
+            skip_origin = bool(d.resumed) or bool((env.get(sg.ALLOW_ENV) or "").strip())
             if d.action == sg.REFUSE:
                 print(f"ade-paseo-guard: refused, nothing was sent: {d.reason}.", file=sys.stderr)
                 print(f"ade-paseo-guard: your own archived worker (launched by you or a lead you replaced) is resumed by a send without "
@@ -316,7 +320,8 @@ def run(argv: list[str], env=None) -> int:
     origin_env = None
     try:
         if (
-            "--origin" not in args
+            not skip_origin
+            and "--origin" not in args
             and not (env.get("PASEO_AGENT_ID") or "").strip()
             and not (env.get("PASEO_SEND_ORIGIN") or "").strip()
         ):
@@ -333,7 +338,20 @@ def run(argv: list[str], env=None) -> int:
     sys.stderr.flush()
     try:
         if origin_env is not None:
-            os.execve(real, [real, *args], {k: v for k, v in origin_env.items() if not (clear_host and k == "PASEO_HOST")})
+            run_env = {k: v for k, v in origin_env.items() if not (clear_host and k == "PASEO_HOST")}
+            # Not an exec: the fork CLI fails a marked send when its daemon lacks the feature (a rollback inside the cache window).
+            # That one error clears the cached verdict and sends again unmarked, so the origin can never cost a send.
+            proc = subprocess.run([real, *args], env=run_env, stderr=subprocess.PIPE, text=True, check=False)  # noqa: S603
+            if proc.returncode != 0 and ORIGIN_UNSUPPORTED_MSG in (proc.stderr or ""):
+                import ade_send_origin as sorigin  # noqa: PLC0415
+
+                sorigin.clear_cache()
+                retry_env = {k: v for k, v in run_env.items() if k != sorigin.ENV_VAR}
+                os.execve(real, [real, *args], retry_env)
+            if proc.stderr:
+                sys.stderr.write(proc.stderr)
+                sys.stderr.flush()
+            return proc.returncode
         elif clear_host and "PASEO_HOST" in env:
             os.execve(real, [real, *args], {k: v for k, v in env.items() if k != "PASEO_HOST"})
         else:

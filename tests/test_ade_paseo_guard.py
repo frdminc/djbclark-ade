@@ -39,6 +39,9 @@ with open(os.environ["FAKE_LOG"], "a") as f:
 if a[:2] == ["daemon", "status"]:  # the capability probe of bin/ade_send_origin.py
     print(json.dumps({"daemonVersion": "0.21.1", "features": {"systemMessageOrigin": os.environ.get("FAKE_ORIGIN_FEATURE") == "1"}}))
     sys.exit(0)
+if "send" in a and os.environ.get("PASEO_SEND_ORIGIN") and os.environ.get("FAKE_ORIGIN_REJECT") == "1":  # a daemon rolled back under a warm cache
+    sys.stderr.write("Update the Paseo host to send messages with a system origin (--origin)\\n")
+    sys.exit(1)
 agents = json.load(open(os.environ["FAKE_AGENTS"]))
 if a[:2] == ["agent", "inspect"]:
     hit = [k for k in agents if k == a[2]] or [k for k in agents if k.startswith(a[2])]  # an exact id, else a unique prefix
@@ -1048,3 +1051,27 @@ def test_a_non_send_never_probes_the_daemon_for_an_origin(sw):
     sw.live(**{A: False})
     sw.run("ls", "--json")
     assert sw.calls() == [["ls", "--json"]]
+
+
+def test_a_marked_send_that_the_daemon_refuses_is_sent_again_unmarked_and_the_cache_is_dropped(sw):
+    sw.live(**{A: False})
+    p = sw.run("send", "--json", "--no-wait", "--", A, "hello", env={"FAKE_ORIGIN_REJECT": "1"})
+    assert p.returncode == 0, p.stderr
+    assert _send_origin_seen(sw) == ["ade:cli", None]  # marked, refused ("with a system origin"), then unmarked
+    assert "system origin" not in p.stderr
+    state = Path(sw.env["ADE_STATE_DIR"]) / "send-origin" / "capability.json"
+    assert not state.exists()
+
+
+def test_another_failure_of_a_marked_send_is_passed_through_not_retried(sw):
+    sw.live(**{A: False})
+    p = sw.run("send", "--json", "--no-wait", "--", A, "hello", env={"FAKE_RC": "7"})
+    assert p.returncode == 7
+    assert _send_origin_seen(sw) == ["ade:cli"]
+
+
+def test_a_send_that_resumes_an_archived_agent_is_never_marked(sw):
+    sw.live(**{A: True})  # archived
+    p = sw.run("send", "--json", "--no-wait", "--", A, "hello", env={guard.ALLOW_ENV: A})
+    assert p.returncode == 0, p.stderr
+    assert _send_origin_seen(sw) == [None]

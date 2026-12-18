@@ -22,8 +22,10 @@ class FakeDaemon:
     """fork15=True: system and human items drain on idle. fork15=False (Fork 13): a sourceless or human item sent after a Stop is
     held for the GUI up-arrow; peer items drain on idle and soft-steer at their class age."""
 
-    def __init__(self, fork15, *, run_fails=False, status_ok=True, ws_in_run=True):
+    def __init__(self, fork15, *, run_fails=False, status_ok=True, ws_in_run=True, reject_sends=False, drop_on_stop=False,
+                 archive_fails=False):
         self.fork15, self.run_fails, self.status_ok, self.ws_in_run = fork15, run_fails, status_ok, ws_in_run
+        self.reject_sends, self.drop_on_stop, self.archive_fails = reject_sends, drop_on_stop, archive_fails
         self.now = 0.0
         self.agents = {}     # id -> dict
         self.order = [TARGET, SENDER, PEER]
@@ -103,11 +105,15 @@ class FakeDaemon:
             self.stopped_cmds.append(args[2])
             if a:
                 a["running_until"], a["stopped"] = None, True
+                if self.drop_on_stop:
+                    a["queue"] = []  # a regression: the item vanishes (neither delivered nor held)
                 for it in a["queue"]:  # fork 13: a Stop holds the human-source items already queued, for the GUI up-arrow
                     if it["src"] == "human" and not self.fork15:
                         it["held"] = True
             return 0, "", ""
         if args[:2] == ["agent", "archive"]:
+            if self.archive_fails:
+                return 1, "", "cannot archive"
             self.archived.append(args[-1])
             return 0, "", ""
         if args[:2] == ["workspace", "archive"]:
@@ -140,6 +146,8 @@ class FakeDaemon:
     def _send(self, args, env):
         i = args.index("--")
         target, text = args[i + 1], args[i + 2]
+        if self.reject_sends and self.sends and "reply with exactly" in text:
+            return 1, "", "send failed"  # the CLI refuses every case item after case a
         opts = args[1:i]
         cls = opts[opts.index("--delivery-class") + 1] if "--delivery-class" in opts else None
         mq = float(opts[opts.index("--max-queue-wait") + 1]) if "--max-queue-wait" in opts else None
@@ -162,17 +170,6 @@ class FakeDaemon:
         return 0, json.dumps({"status": "queued"}), ""
 
 
-def run_smoke(tmp_path, fork15, *extra, **kw):
-    d = FakeDaemon(fork15, **kw)
-    out = tmp_path / "out"
-    env = {"PASEO_AGENT_ID": LEAD, "HOME": str(tmp_path)}
-    # main() reads os.environ for the peer sender; the fake sets it per test
-    code = smoke.main(["run", "--host", "local", "--json", "--quick", "--poll", "5", "--out", str(out / "receipt.json"), *extra],
-                      runner=d.run, sleep=d.sleep, queue_age_cmd=["ade-queue-age"], scratch_root=tmp_path / "scratch",
-                      out_dir=out)
-    return d, code, out / "receipt.json"
-
-
 @pytest.fixture(autouse=True)
 def env(monkeypatch, tmp_path):
     monkeypatch.setenv("PASEO_AGENT_ID", LEAD)
@@ -180,17 +177,6 @@ def env(monkeypatch, tmp_path):
     monkeypatch.delenv("PASEO_SEND_ORIGIN", raising=False)
     monkeypatch.setenv("ADE_STATE_DIR", str(tmp_path / "state"))
     (tmp_path / "scratch").mkdir()
-    # the fake clock must also drive the smoke's own deadline loops
-    monkeypatch.setattr(smoke.time, "monotonic", lambda: _CLOCK[0], raising=False)
-
-
-_CLOCK = [0.0]
-
-
-@pytest.fixture(autouse=True)
-def tie_clock(monkeypatch):
-    """Smoke(clock=time.monotonic) is the default: make it the fake daemon's clock by patching `time.monotonic` per run."""
-    yield
 
 
 def patched_run(tmp_path, monkeypatch, fork15, *extra, **kw):
@@ -335,3 +321,61 @@ def test_a_workspace_missing_from_the_run_output_is_found_by_its_scratch_directo
     rec = json.loads(path.read_text())
     assert code == 0 and d.ws_archived == ["wks_1111"]
     assert all(r["workspace_archived"] for r in rec["cleanup"])
+
+
+def case_ids(path, key):
+    return [c["id"] for c in json.loads(path.read_text())["cases"] if c.get(key)]
+
+
+def test_a_rejected_send_is_a_failed_case_never_a_pass(tmp_path, monkeypatch):
+    # the first send (case a) is accepted; every later one is refused by the CLI: b..d must fail, not read the trigger's text as delivered
+    d, code, path = patched_run(tmp_path, monkeypatch, True, "--quick", reject_sends=True)
+    rec = json.loads(path.read_text())
+    cases = by_id(rec)
+    assert code == 1 and cases["a"]["delivered"] is True
+    for cid in "bcd":
+        assert cases[cid]["delivered"] is False and "not accepted" in cases[cid]["detail"], cid
+
+
+def test_an_item_that_vanishes_after_the_stop_is_not_delivered(tmp_path, monkeypatch):
+    d, code, path = patched_run(tmp_path, monkeypatch, True, "--quick", drop_on_stop=True)
+    rec = json.loads(path.read_text())
+    cases = by_id(rec)
+    assert code == 1
+    assert cases["c"]["delivered"] is False and cases["d"]["delivered"] is False
+    assert cases["c"]["mechanism"] == "none"
+
+
+def test_a_trigger_nonce_is_never_a_prefix_of_a_case_nonce():
+    run = "abcd1234"
+    for cid in "abcdef":
+        assert f"SMK-{run}-{cid}" not in f"SMK-{run}-T{cid}"
+        assert f"SMK-{run}-T{cid}" not in f"SMK-{run}-{cid}"
+
+
+def test_a_failed_cleanup_turns_a_pass_into_exit_1(tmp_path, monkeypatch):
+    d, code, path = patched_run(tmp_path, monkeypatch, True, "--quick", archive_fails=True)
+    rec = json.loads(path.read_text())
+    assert code == 1 and rec["result"] == "fail" and "cleanup failed" in rec["error"]
+    assert all(r["agent_archived"] is False for r in rec["cleanup"])
+
+
+def test_sigterm_during_a_run_still_archives_the_scratch_agents_and_writes_a_receipt(tmp_path, monkeypatch):
+    import signal as _signal
+    d = FakeDaemon(True)
+    monkeypatch.setattr(smoke.time, "monotonic", d.clock)
+    orig_sleep = d.sleep
+    ticks = []
+
+    def sleepy(seconds):
+        ticks.append(seconds)
+        if len(ticks) == 40:
+            os.kill(os.getpid(), _signal.SIGTERM)  # what `timeout` or a launchd stop does mid-run
+        orig_sleep(seconds)
+    out = tmp_path / "out"
+    code = smoke.main(["run", "--host", "local", "--quick", "--poll", "5", "--out", str(out / "r.json")], runner=d.run,
+                      sleep=sleepy, queue_age_cmd=["ade-queue-age"], scratch_root=tmp_path / "scratch", out_dir=out)
+    rec = json.loads((out / "r.json").read_text())
+    assert code in (1, 3) and "interrupted" in rec["error"]
+    assert TARGET in d.archived
+    assert _signal.getsignal(_signal.SIGTERM) in (_signal.SIG_DFL, _signal.default_int_handler) or callable(_signal.getsignal(_signal.SIGTERM))

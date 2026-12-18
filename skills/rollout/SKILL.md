@@ -138,7 +138,7 @@ whole process is finished (or the operator explicitly says `stop`).
    identity (server id, key fingerprints, relay state), the full agent-ID set including archived, database
    integrity, config checksums, updater caches. Compare every frozen pin in the runbook or executor with this
    fresh baseline. Any difference: hold the host and issue freshly reviewed pins. Make or verify the hook's
-   `rollback_copy` (byte-identical, signature-checked) before anything changes.
+   `rollback_copy` (byte-identical, signature-checked) before anything changes. On a Paseo daemon rollback, also run `bin/ade_send_origin.py clear` (the cached "daemon takes a send origin" verdict, docs/uparrow-smoke.md).
 7. **Drain.** Run the hook's `drain` checks. A non-empty queue or an unverifiable home holds the host.
 8. **Apply.** Follow the project runbook's apply steps exactly. Every hook-declared mutating apply or
    rollback step, including offline target changes, needs a fresh approval of the kind the hook names (the check's `approval`, falling back to `approvals.apply`): a new Allow dialog per step, never

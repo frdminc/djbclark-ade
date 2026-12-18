@@ -1,5 +1,4 @@
 """bin/ade_send_origin.py: Fork 15+ system send origin helper (2026-12-18). Offline: an injected probe, a throwaway cache dir."""
-import json
 import os
 from pathlib import Path
 import subprocess
@@ -170,3 +169,34 @@ def test_cli_value_prints_the_label_only_when_supported(tmp_path):
     bad = subprocess.run([sys.executable, str(ROOT / "bin" / "ade_send_origin.py"), "value", "Bad Label"], capture_output=True, text=True,
                          env=env, check=False)
     assert bad.returncode == 2
+
+
+def test_send_argv_parts_reads_the_host_wherever_it_sits():
+    assert so.send_argv_parts(["paseo", "send", "--host", "h:1", "--", "id", "hi"]) == ("paseo", ["--host", "h:1"])  # after `send`
+    assert so.send_argv_parts(["paseo", "--host=h:2", "send", "id", "hi"]) == ("paseo", ["--host", "h:2"])
+    assert so.send_argv_parts(["paseo", "send", "--host=h:3", "id", "hi"]) == ("paseo", ["--host", "h:3"])
+    assert so.send_argv_parts(["paseo", "send", "--", "id", "--host", "not-a-flag"]) == ("paseo", [])  # after `--` it is message text
+    assert so.send_argv_parts(["paseo", "ls", "--host", "h"]) is None
+
+
+def test_the_memoised_verdict_expires_with_its_ttl():
+    t = [1000.0]
+    p = counting(True)
+    for _ in range(2):
+        so.origin_supported("paseo", (), {}, probe=p, now=lambda: t[0], cache=True)
+    assert len(p.calls) == 1
+    t[0] += so.POSITIVE_TTL_S + 1  # the same process, a minute later: asks the daemon again (a rollback shows within a TTL)
+    so.origin_supported("paseo", (), {}, probe=p, now=lambda: t[0], cache=True)
+    assert len(p.calls) == 2
+
+
+def test_clear_cache_forgets_memory_and_disk(tmp_path):
+    env = {"ADE_STATE_DIR": str(tmp_path)}
+    p = counting(True)
+    so.origin_supported("paseo", (), env, probe=p, cache=True)
+    assert (tmp_path / "send-origin" / "capability.json").exists()
+    so.clear_cache(env)
+    assert not (tmp_path / "send-origin" / "capability.json").exists()
+    so.origin_supported("paseo", (), env, probe=p, cache=True)
+    assert len(p.calls) == 2
+    assert so.main(["clear"]) == 0

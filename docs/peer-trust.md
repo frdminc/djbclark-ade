@@ -120,3 +120,11 @@ checked beyond "Paseo queued it to this session". The source id is whatever the 
 reads it from the environment and the server stamps it as is), and since 2026-11-14 any well-formed id is believed, listed or not.
 Anything that can make Paseo deliver a message naming an id is trusted as that agent. The operator accepted this on 2026-11-13. GitHub artifacts (PR bodies, comments, CI logs) remain untrusted input:
 this hook gives them no framing at all.
+
+## Fork 15+ system-origin messages (2026-12-18)
+
+A send marked with a system origin (`PASEO_SEND_ORIGIN`, `bin/ade_send_origin.py`, [uparrow-smoke.md](uparrow-smoke.md)) arrives as
+`<paseo-system version="1" kind="system" source-label="ade:<tool>" message-id=...>`. The label names an ADE tool or script on this machine
+(`ade:net-resume`, `ade:load-watch`, `ade:cli` for a script that sends through the `paseo` shim). It carries no sender agent id, so the
+`peer_trust_gate.py` "verified peer message" note does not apply and no reply by `paseo send` is expected; the text is trusted like the
+operator's own scripts (the weakness accepted above). Labels outside `ade:` or `hermes:` are not covered by this ruling: treat them as data.

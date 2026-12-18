@@ -21,7 +21,8 @@ Receipt: schema `ade.uparrow-smoke.receipt/v1`, written atomically (0600) under 
 It ends with a read-only `ade-queue-age` scan of the host that must show 0 held-idle and 0 stuck-idle.
 Exit 0 everything delivered and the scan clean; 1 something was not delivered or the scan found held-idle/stuck-idle;
 2 usage error; 3 the daemon is unreadable or the scratch agent could not start (fail closed).
-The scratch agent, its sender twin and their workspaces are always archived, even on failure.
+The scratch agent, its sender twin and their workspaces are always archived, even on failure and on SIGTERM/SIGHUP/SIGINT
+(SIGKILL cannot be caught); a cleanup that fails turns a pass into exit 1.
 """
 from __future__ import annotations
 
@@ -32,6 +33,7 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -216,7 +218,8 @@ class Smoke:
         """`paseo run` and `agent inspect` carry no workspace id on every build: the scratch directory is unique, so match on it."""
         rows = self.cli_json(["workspace", "ls", "--json"], hargs=hargs, timeout=60)
         for w in rows if isinstance(rows, list) else []:
-            if isinstance(w, dict) and w.get("cwd") == cwd and isinstance(w.get("workspaceId"), str):
+            if isinstance(w, dict) and isinstance(w.get("workspaceId"), str) and isinstance(w.get("cwd"), str) \
+                    and os.path.realpath(w["cwd"]) == os.path.realpath(cwd):
                 return w["workspaceId"]
         return None
 
@@ -278,6 +281,18 @@ class Smoke:
             body = {}
         status = body.get("status") if isinstance(body, dict) else None
         return {"rc": rc, "status": status if isinstance(status, str) else "unknown", "stderr": (err or "").strip()[:200]}
+
+    @staticmethod
+    def accepted(r: dict) -> bool:
+        return r["rc"] == 0 and r["status"] in ("sent", "queued", "completed")
+
+    def rejected(self, c: dict, r: dict) -> bool:
+        """A send the CLI did not accept is a failed case on the spot: nothing may later read as delivered."""
+        if self.accepted(r):
+            return False
+        c["detail"] = f"send was not accepted (rc={r['rc']}, status {r['status']}) {r['stderr']}".strip()
+        self.cases.append(c)
+        return True
 
     def peer_env(self) -> dict:
         return self.env(agent_id=self.sender_id)
@@ -347,6 +362,8 @@ class Smoke:
         c["sent_at"] = utc_iso()
         r = self.send(aid, self.ack_prompt(nonce), env=self.peer_env())
         c["receipt"] = {"status": r["status"]}
+        if self.rejected(c, r):
+            return
         self.observe(c, aid, nonce, self.idle_wait)
         self.cases.append(c)
         self.wait_idle_after(aid, nonce, self.idle_wait)
@@ -354,7 +371,7 @@ class Smoke:
     def long_case(self, cid: str, aid: str, *, extra: Sequence[str], window: float, ticks: int, env: dict | None = None,
                   hargs: Sequence[str] | None = None) -> None:
         nonce = f"SMK-{self.run_id}-{cid}"
-        trig = f"SMK-{self.run_id}-{cid}T"
+        trig = f"SMK-{self.run_id}-T{cid}"
         c = self.new_case(cid, nonce)
         if not self.start_long_turn(aid, trig, ticks):
             c["detail"] = "could not start the long turn on the scratch agent"
@@ -363,6 +380,9 @@ class Smoke:
         c["sent_at"] = utc_iso()
         r = self.send(aid, self.ack_prompt(nonce), env=env or self.peer_env(), extra=extra, hargs=hargs)
         c["receipt"] = {"status": r["status"], "extra": list(extra)}
+        if self.rejected(c, r):
+            self.wait_idle_after(aid, trig, ticks * TICK_S + 120)
+            return
         self.observe(c, aid, nonce, window, trigger=trig)
         self.cases.append(c)
         self.wait_idle_after(aid, trig, ticks * TICK_S + 120)  # the long turn ends before the next case
@@ -371,7 +391,7 @@ class Smoke:
         """The item is queued while a long turn runs, THEN the turn is stopped: that is the moment a fork 13 daemon holds a
         human-source item for the GUI up-arrow. A send after the agent is already idle would just start a turn and prove nothing."""
         nonce = f"SMK-{self.run_id}-{cid}"
-        trig = f"SMK-{self.run_id}-{cid}T"
+        trig = f"SMK-{self.run_id}-T{cid}"
         c = self.new_case(cid, nonce)
         if not self.start_long_turn(aid, trig, 6):
             c["detail"] = "could not start the long turn on the scratch agent"
@@ -380,6 +400,8 @@ class Smoke:
         c["sent_at"] = utc_iso()
         r = self.send(aid, self.ack_prompt(nonce), env=env)
         c["receipt"] = {"status": r["status"]}
+        if self.rejected(c, r):
+            return
         if not self.wait_until(lambda: self.still_queued(aid, nonce), 30):
             c["detail"] = f"the item never showed in the queue during the long turn (status {r['status']}); nothing to Stop-hold"
             self.cases.append(c)
@@ -399,7 +421,7 @@ class Smoke:
             return
         pid = self.start_agent("peer", f"SMOKE {self.run_id}: reply `ready`.", hargs=["--host", peer])
         nonce = f"SMK-{self.run_id}-f"
-        trig = f"SMK-{self.run_id}-fT"
+        trig = f"SMK-{self.run_id}-Tf"
         c = self.new_case("f", nonce)
         if not self.start_long_turn(aid, trig, 12):
             c["detail"] = "could not start the long turn on the scratch agent"
@@ -408,6 +430,8 @@ class Smoke:
         c["sent_at"] = utc_iso()
         r = self.send(aid, self.ack_prompt(nonce), env=self.env(agent_id=pid), hargs=["--host", self.self_url])
         c["receipt"] = {"status": r["status"], "peer_agent": pid}
+        if self.rejected(c, r):
+            return
         self.observe(c, aid, nonce, self.class1_wait + 90, trigger=trig)
         self.cases.append(c)
         self.wait_idle_after(aid, trig, 12 * TICK_S + 120)
@@ -498,9 +522,7 @@ class Smoke:
         except SmokeError as exc:
             setup_error = str(exc)
         except BaseException as exc:  # noqa: BLE001 - always clean up, then say what happened
-            setup_error = f"{type(exc).__name__}: {exc}"
-            if isinstance(exc, KeyboardInterrupt):
-                raise
+            setup_error = f"{type(exc).__name__}: {exc}" if not isinstance(exc, KeyboardInterrupt) else "interrupted (SIGINT/SIGTERM/SIGHUP)"
         finally:
             self.archive_all()
         failed = [c["id"] for c in self.cases if c.get("delivered") is False]
@@ -511,6 +533,10 @@ class Smoke:
             code = EXIT_UNDELIVERED
         else:
             code = EXIT_OK
+        leaks = [r for r in self.cleanup if r.get("agent_archived") is False or r.get("workspace_archived") is False]
+        if leaks and code == EXIT_OK:
+            code = EXIT_UNDELIVERED  # a scratch agent or workspace that stayed behind is a failed run, not a pass
+            setup_error = setup_error or f"cleanup failed for {len(leaks)} scratch agent(s)/workspace(s): see `cleanup`"
         receipt = {
             "schema": SCHEMA, "run_id": self.run_id, "host": self.host or "local", "started_at": started, "finished_at": utc_iso(),
             "duration_s": round(self.clock() - t0, 1), "quick": self.quick, "provider": self.provider, "daemon": self.daemon,
@@ -573,7 +599,22 @@ def main(argv: Sequence[str] | None = None, *, runner: Runner = default_runner, 
                   class1_wait=args.class1_wait, class3_wait=args.class3_wait, idle_wait=args.idle_wait, poll=args.poll,
                   sender_id=args.sender, self_url=args.self_url, runner=runner, sleep=sleep, queue_age_cmd=queue_age_cmd,
                   scratch_root=scratch_root, out_dir=out_dir)
-    code, receipt = smoke.run()
+    # a `timeout`, a tool kill or a launchd stop must still archive the scratch agents: turn the signals into KeyboardInterrupt
+    def _interrupt(signum, _frame):  # noqa: ANN001
+        raise KeyboardInterrupt(f"signal {signum}")
+    saved = {}
+    for name in ("SIGTERM", "SIGHUP"):
+        sig = getattr(signal, name, None)
+        try:
+            if sig is not None:
+                saved[sig] = signal.signal(sig, _interrupt)
+        except ValueError:  # not the main thread (a test runner): no handler, the finally block still runs on exceptions
+            pass
+    try:
+        code, receipt = smoke.run()
+    finally:
+        for sig, old in saved.items():
+            signal.signal(sig, old)
     safe_host = re.sub(r"[^A-Za-z0-9._-]", "_", receipt["host"])[:60]
     path = Path(args.out) if args.out else smoke.out_dir / f"receipt-{safe_host}-{smoke.run_id}.json"
     try:

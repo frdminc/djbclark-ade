@@ -9,13 +9,14 @@ So the environment variable is safe for any ADE tool: a tool run by an agent kee
 
 Feature detection (never `paseo send --help`, home rule 6): the daemon's own capability, `features.systemMessageOrigin` in
 `paseo daemon status --json`. The probe is slow (about 4 s), so the verdict is cached on disk per daemon
-(`~/.local/state/djbclark-ade/send-origin/capability.json`, 0600, atomic) with a positive TTL of 10 min and a negative or
-failed one of 60 s. Any failure answers False, so an old daemon, an unreadable daemon or a missing CLI leaves a send exactly
+(`~/.local/state/djbclark-ade/send-origin/capability.json`, 0600, atomic) with a TTL of 60 s for either verdict (short, so a rollback to a daemon
+without the feature fails no send for long: the fork CLI errors when a marked send reaches such a daemon; the `paseo` PATH shim then clears
+the cache and sends again unmarked, other senders rely on the TTL, and a rollback procedure runs `ade_send_origin.py clear`). Any failure answers False, so an old daemon, an unreadable daemon or a missing CLI leaves a send exactly
 as it is today. This module never sends anything and never raises to its callers.
 
 Library: `origin_supported(...)`, `origin_env(label, env=None, ...)`, `origin_env_for_argv(label, argv, env=None)`, `origin_args(label, ...)`, `valid_label(label)`.
 CLI (for shell scripts): `ade_send_origin.py value LABEL [--host H]` prints LABEL when it is usable, else nothing (exit 0 both ways);
-`ade_send_origin.py status` prints the cached verdict as JSON; exit 2 is a usage error.
+`ade_send_origin.py status` prints the cached verdict as JSON; `ade_send_origin.py clear` forgets every cached verdict; exit 2 is a usage error.
 """
 from __future__ import annotations
 
@@ -31,14 +32,14 @@ from typing import Any, Callable, Mapping, Sequence
 
 FEATURE = "systemMessageOrigin"
 ENV_VAR = "PASEO_SEND_ORIGIN"
-POSITIVE_TTL_S = 600.0
+POSITIVE_TTL_S = 60.0  # short on purpose: a rollback to a daemon without the feature must not fail sends for long
 NEGATIVE_TTL_S = 60.0
-PROBE_TIMEOUT_S = 15.0
+PROBE_TIMEOUT_S = 8.0  # `daemon status --json` takes about 4 s on the fleet
 # The fork rejects blank or control-character labels and caps the length; stay well inside a short, printable, lowercase form.
 LABEL_RE = re.compile(r"^[a-z0-9][a-z0-9:._-]{0,47}$")
 ADE_SEND_ORIGIN_OFF = "ADE_SEND_ORIGIN_OFF"  # operator or test switch: never add an origin
 
-_MEMO: dict[str, bool] = {}  # one probe per process per daemon key
+_MEMO: dict[str, tuple[bool, float]] = {}  # key -> (verdict, when): one probe per process per daemon key per TTL
 
 
 def valid_label(label: object) -> bool:
@@ -114,16 +115,18 @@ def origin_supported(
     if e.get(ADE_SEND_ORIGIN_OFF):
         return False
     key = _daemon_key(paseo, host_args, e)
-    if cache and key in _MEMO:
-        return _MEMO[key]
-    path = _state_dir(e) / "capability.json"
     stamp = now()
+    if cache and key in _MEMO:
+        ok_m, at_m = _MEMO[key]
+        if 0 <= stamp - at_m < (POSITIVE_TTL_S if ok_m else NEGATIVE_TTL_S):
+            return ok_m
+    path = _state_dir(e) / "capability.json"
     if cache:
         entry = _read_cache(path).get(key)
         if isinstance(entry, dict) and isinstance(entry.get("at"), (int, float)) and isinstance(entry.get("ok"), bool):
             ttl = POSITIVE_TTL_S if entry["ok"] else NEGATIVE_TTL_S
             if 0 <= stamp - float(entry["at"]) < ttl:
-                _MEMO[key] = entry["ok"]
+                _MEMO[key] = (entry["ok"], float(entry["at"]))
                 return entry["ok"]
     try:
         ok = bool((probe or _probe)(paseo, host_args, e))
@@ -135,8 +138,17 @@ def origin_supported(
         data = {k: v for k, v in data.items() if isinstance(v, dict) and isinstance(v.get("at"), (int, float)) and stamp - v["at"] < 86400}
         data[key] = {"ok": ok, "at": stamp}
         _write_cache(path, data)
-        _MEMO[key] = ok
+        _MEMO[key] = (ok, stamp)
     return ok
+
+
+def clear_cache(env: Mapping[str, str] | None = None) -> None:
+    """Forget every cached verdict (memory and disk): after a daemon rollback, or when a marked send was refused. Never raises."""
+    _MEMO.clear()
+    try:
+        (_state_dir(dict(os.environ if env is None else env)) / "capability.json").unlink()
+    except OSError:
+        pass
 
 
 def origin_env(
@@ -164,17 +176,20 @@ def origin_env(
 
 
 def send_argv_parts(argv: Sequence[str]) -> tuple[str, list[str]] | None:
-    """For a `paseo [--host H] [--server S] send ...` argv (the first 8 words), `(paseo, host_args)`; None when it is not a send."""
-    words = list(argv)
-    for i, w in enumerate(words[1:9], start=1):
-        if w == "send":
-            host_args: list[str] = []
-            pre = words[1:i]
-            for j, tok in enumerate(pre):
-                if tok == "--host" and j + 1 < len(pre):
-                    host_args = ["--host", pre[j + 1]]
-            return words[0], host_args
-    return None
+    """For a `paseo [--host H] [--server S] send ... [--host H]` argv (the first 40 words, up to `--`), `(paseo, host_args)`; None when
+    it is not a send. `--host` counts before or after the word `send`, as `--host H` or `--host=H`; the last one wins, as in the CLI."""
+    words = list(argv)[:40]
+    if "--" in words:
+        words = words[: words.index("--")]
+    if "send" not in words[1:9]:
+        return None
+    host: str | None = None
+    for j, tok in enumerate(words[1:], start=1):
+        if tok == "--host" and j + 1 < len(words):
+            host = words[j + 1]
+        elif tok.startswith("--host="):
+            host = tok[len("--host="):]
+    return words[0], (["--host", host] if host else [])
 
 
 def origin_env_for_argv(
@@ -209,8 +224,11 @@ def origin_args(label: str, **kw: Any) -> list[str]:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
+    if args[:1] == ["clear"]:
+        clear_cache()
+        return 0
     if not args or args[0] not in ("value", "status"):
-        print("usage: ade_send_origin.py value LABEL [--host H] | status", file=sys.stderr)
+        print("usage: ade_send_origin.py value LABEL [--host H] | status [--host H] | clear", file=sys.stderr)
         return 2
     host_args: list[str] = []
     rest = args[1:]
