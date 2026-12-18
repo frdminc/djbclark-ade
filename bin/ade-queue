@@ -1,0 +1,10 @@
+#!/usr/bin/env -S python3 -I
+"""ade-queue: render docs/queue.md from docs/queue.d/ fragments (see bin/ade_queue.py for the contract)."""
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # `python -I` does not put the script's folder on the path
+from ade_queue import main  # noqa: E402
+
+if __name__ == "__main__":
+    sys.exit(main())

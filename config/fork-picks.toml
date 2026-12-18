@@ -17,11 +17,11 @@ repo = "frdminc/paseo"
 branch = "feat/command-center-agent-id-search"
 expected_head = "7c670ad4cc56c2686ff15dbc231b9ad679ed9284"
 intent = "find a workspace by the start of (or a substring of) an agent ID in the command center"
-target = "desktop-build-2"
-status = "landed:2"
-upstream = "https://github.com/getpaseo/paseo/pull/10534"
+targets = ["desktop-build-12", "android-build-12"]
+status = "carried"
+upstream = "https://github.com/getpaseo/paseo/discussions/10120"
 order = 10
-notes = "one commit on upstream/main ec22b8265; upstream PR 10534 originally opened as a draft (Discussion 10120); CI green https://github.com/frdminc/paseo/actions/runs/45045661104; fork PR frdminc/paseo#3; obsolete earlier forms 36f49a46b and ffa8a54ac16437a7dba21f792ad4983ceea70e97 | landed in desktop-build-2 (v0.17.3, local/main-desktop-v0173-fork2-20261122 @ 2c5cb9d7fbe13bc9c36515d706e45cae48495d57, WarpBuild run 45089265694, 2026-11-23, SMOKE PASS live on bigmac) | upstream PR https://github.com/getpaseo/paseo/pull/10534 closed by paseo-bot under workflow-discussion policy -> linked at https://github.com/getpaseo/paseo/discussions/10120#discussioncomment-19863425 (2026-11-24)"
+notes = "one commit on upstream/main ec22b8265; upstream PR 10534 originally opened as a draft (Discussion 10120); CI green https://github.com/frdminc/paseo/actions/runs/45045661104; fork PR frdminc/paseo#3; obsolete earlier forms 36f49a46b and ffa8a54ac16437a7dba21f792ad4983ceea70e97 | landed in desktop-build-2 (v0.17.3, local/main-desktop-v0173-fork2-20261122 @ 2c5cb9d7fbe13bc9c36515d706e45cae48495d57, WarpBuild run 45089265694, 2026-11-23, SMOKE PASS live on bigmac) | upstream PR https://github.com/getpaseo/paseo/pull/10534 closed by paseo-bot under workflow-discussion policy -> linked at https://github.com/getpaseo/paseo/discussions/10120#discussioncomment-19863425 (2026-11-24) | 2026-12-10 Fork 13 audit: Command Center search runs in shared @getpaseo/app so targets include android-build-12; upstream updated from closed #10534 to active Discussion #10120."
 
 [[pick]]
 id = "desktop-app-dist-precompress"
@@ -30,11 +30,11 @@ repo = "frdminc/paseo"
 commit = "62bac61f458a4e70e2dc601051efbf8149a006d5"
 intent = "desktop build ships .br/.gz beside web assets so the daemon-served web UI first load drops from ~25 MB to ~4 MB (build:desktop runs scripts/precompress-assets.mjs before electron-builder)"
 target = "desktop-build-2"
-status = "landed:2"
+status = "upstreamed"
 upstream = "https://github.com/getpaseo/paseo/issues/10536"
 trial_required = false
 order = 12
-notes = "branch fix/desktop-app-dist-precompress on upstream/main ec22b8265, pushed to frdminc/paseo (local worktree /Users/djbclark/src/paseo-app-dist-precompress-wt); report /Users/djbclark/.local/state/agent-reports/afa869f0-0e51-4ab7-937e-ccdc72f2c3af/app-dist-precompress-report.md; build-2 check: the packaged app-dist must contain .br/.gz beside index-*.js | landed in desktop-build-2 (v0.17.3, local/main-desktop-v0173-fork2-20261122 @ 2c5cb9d7fbe13bc9c36515d706e45cae48495d57, WarpBuild run 45089265694, 2026-11-23); verified live on bigmac: 127.0.0.1:7263 serves .br 4,062,995 B / .gz 5,643,552 B vs 25,300,820 B identity | upstream PR https://github.com/getpaseo/paseo/pull/10635 (OPEN as of 2026-11-24, closes #10536)"
+notes = "branch fix/desktop-app-dist-precompress on upstream/main ec22b8265, pushed to frdminc/paseo (local worktree /Users/djbclark/src/paseo-app-dist-precompress-wt); report /Users/djbclark/.local/state/agent-reports/afa869f0-0e51-4ab7-937e-ccdc72f2c3af/app-dist-precompress-report.md; build-2 check: the packaged app-dist must contain .br/.gz beside index-*.js | landed in desktop-build-2 (v0.17.3, local/main-desktop-v0173-fork2-20261122 @ 2c5cb9d7fbe13bc9c36515d706e45cae48495d57, WarpBuild run 45089265694, 2026-11-23); verified live on bigmac: 127.0.0.1:7263 serves .br 4,062,995 B / .gz 5,643,552 B vs 25,300,820 B identity | upstream PR https://github.com/getpaseo/paseo/pull/10635 (OPEN as of 2026-11-24, closes #10536) | Included in the fork 12 base via upstream e31f379d5 (#10635)."
 
 [[pick]]
 id = "paseo-sidebar-nav-divider"
@@ -42,8 +42,8 @@ component = "paseo"
 repo = "frdminc/paseo"
 commit = "d92ff0929d281a69e9f2575f22a3f303205c9bf3"
 intent = "draggable sidebar top-nav divider"
-target = "desktop-build-2"
-status = "landed:2"
+target = "desktop-build-12"
+status = "carried"
 upstream = "https://github.com/getpaseo/paseo/discussions/10429"
 order = 15
 notes = "branch feat/sidebar-nav-divider; cherry-picked from 248cd11091076c758cf1d8c4b37b462e1bb97784 onto upstream/main ec22b8265, 10 files +395/-43; issue getpaseo/paseo#9872; upstream PR pending from lead b89b4844-9707-43b0-99c6-18795f4c7c29; already in build 2 base via 248cd110, so apply reports already-present | landed in desktop-build-2 (65d5323a0 in local/main-desktop-v0173-fork2-20261122 @ 2c5cb9d7fbe13bc9c36515d706e45cae48495d57, 2026-11-23)"
@@ -60,32 +60,46 @@ order = 20
 notes = "public on frdminc/paseo (an ancestor of trial/pi-8326-6643-on-fork2); local branch local/main-desktop-v0171-fork2-20261122 | landed in desktop-build-2 (v0.17.3, local/main-desktop-v0173-fork2-20261122 @ 2c5cb9d7fbe13bc9c36515d706e45cae48495d57, WarpBuild run 45089265694, 2026-11-23); verified live on bigmac: About shows 'djbclark fork 2'"
 
 [[pick]]
+id = "paseo-shift-drag-copy-base"
+component = "paseo"
+repo = "frdminc/paseo"
+commit = "1dab838eefbff68959bddb1665cfefd99e23d296"
+intent = "install the Shift-drag copy controller"
+target = "desktop-build-12"
+status = "carried"
+trial_required = false
+upstream = "https://github.com/getpaseo/paseo/pull/11500"
+order = 24
+notes = "The fork 12 restoration records this original source SHA. The maintained Shift-drag branch rebased it as 208587096 (and 2026-12-10 onto upstream/main 4f65e6b3c as d1d49bf8b) with equivalent behavior and changed patch context. Draft upstream PR https://github.com/getpaseo/paseo/pull/11500 (Discussion #10542)."
+
+[[pick]]
 id = "paseo-shift-drag-copy"
 component = "paseo"
 repo = "frdminc/paseo"
 branch = "feat/shift-drag-copy"
-expected_head = "e2cd572a679c4efe18f44a18577f689aa43a5b06"
+expected_head = "fdae39139d30c169872a987a8814988241de0b81"
+exclude = ["d1d49bf8b90c1e5fd28cfb6960998080370a2a3e"]
 intent = "Shift-drag copy"
-target = "desktop-build-2"
-status = "landed:2"
+target = "desktop-build-12"
+status = "carried"
 trial_required = false
 upstream = "https://github.com/getpaseo/paseo/discussions/10542"
 order = 25
-notes = "on upstream/main 2445adecd; security review APPROVE at e2cd572a, CI green https://github.com/frdminc/paseo/actions/runs/45040296766; operator hand-tested 2026-11-22: shift-drag is working, so the hold is released and the trial is satisfied; shift-drag lead 5d854159-afab-4231-983c-09e7e0851997 | landed in desktop-build-2 (v0.17.3, local/main-desktop-v0173-fork2-20261122 @ 2c5cb9d7fbe13bc9c36515d706e45cae48495d57, WarpBuild run 45089265694, 2026-11-23, SMOKE PASS live on bigmac)"
+notes = "on upstream/main 2445adecd; security review APPROVE at e2cd572a, CI green https://github.com/frdminc/paseo/actions/runs/45040296766; operator hand-tested 2026-11-22: shift-drag is working, so the hold is released and the trial is satisfied; shift-drag lead 5d854159-afab-4231-983c-09e7e0851997 | landed in desktop-build-2 (v0.17.3, local/main-desktop-v0173-fork2-20261122 @ 2c5cb9d7fbe13bc9c36515d706e45cae48495d57, WarpBuild run 45089265694, 2026-11-23, SMOKE PASS live on bigmac) | desktop-build-12 includes the Shift-click compatibility fix 637d432a6 | draft upstream PR https://github.com/getpaseo/paseo/pull/11500 (Discussion #10542) | 2026-12-10: rebased onto upstream/main 4f65e6b3c at fdae39139d30c169872a987a8814988241de0b81 (106/106 Chromium browser tests pass, DRAFT preserved)."
 
 [[pick]]
 id = "paseo-sync-sidebar-order"
 component = "paseo"
 repo = "getpaseo/paseo"
 pr = 9830
-expected_head = "bc6e7f3b587723dee1d7f40a632b7e043bd2477d"
+expected_head = "69ec526b8063f476421f458878577a5bbb10901b"
 intent = "same sidebar order on macOS and Android (sync workspace, pinned and tab order across clients; open upstream, by luoph)"
 targets = ["desktop-build-2", "android-build-2"]
-status = "landed:2"
+status = "carried"
 upstream = "https://github.com/getpaseo/paseo/pull/9830"
-trial_required = true
+trial_required = false
 order = 30
-notes = "68 files, daemon + app; trial cherry-pick before promising; pinned to the head seen on 2026-11-22 16:12Z (pinned, NOT reviewed: review the diff before trusting it, then re-pin on any move) | desktop-build-2 landed in v0.17.3 (local/main-desktop-v0173-fork2-20261122 @ 2c5cb9d7fbe13bc9c36515d706e45cae48495d57, WarpBuild run 45089265694, 2026-11-23, verified live on bigmac: ui-order.json persisted); android-build-2 still needs this pick (schema has one status per entry, so re-queue or apply explicitly for android-build-2)"
+notes = "68 files, daemon + app; trial cherry-pick before promising; pinned to the head seen on 2026-11-22 16:12Z (pinned, NOT reviewed: review the diff before trusting it, then re-pin on any move) | desktop-build-2 landed in v0.17.3 (local/main-desktop-v0173-fork2-20261122 @ 2c5cb9d7fbe13bc9c36515d706e45cae48495d57, WarpBuild run 45089265694, 2026-11-23, verified live on bigmac: ui-order.json persisted); android-build-2 still needs this pick (schema has one status per entry, so re-queue or apply explicitly for android-build-2) | 2026-12-10 Fork 13 audit: promoted from landed:2 to carried and refreshed expected_head to 69ec526b8063f476421f458878577a5bbb10901b (hardened superset carried in Fork 12 a36f15fb6)."
 
 [[pick]]
 id = "paseo-android-fork-release"
@@ -103,30 +117,40 @@ notes = "merged to fork main as 52e55ac8a (branch feat/android-fork-release) | p
 id = "paseo-pi-permission-selected-action"
 component = "paseo"
 repo = "frdminc/paseo"
-branch = "trial/pi-8326-6643-on-fork2"
-expected_head = "43d4fa9584f7ca5ca9bf3e69fffbd61c98c69cb4"
-exclude = ["f03734c402982fb0165a3b082a1e5da5cb1e2b04", "043f0995d4d7e91ab12f3eecef1afce055a81972"]
-intent = "Pi keeps an approved permission instead of turning it into a cancellation"
-target = "desktop-build-2"
-status = "landed:2"
-upstream = "https://github.com/getpaseo/paseo/issues/8326"
+intent = "Pi delivers the reason for a denied permission"
+target = "desktop-build-12"
+status = "queued"
+hold = "Denial-reason forwarding pending https://github.com/getpaseo/paseo/issues/11813"
+upstream = "https://github.com/getpaseo/paseo/issues/11813"
 order = 35
-notes = "STACK (final, 2026-11-22): branch trial/pi-8326-6643-on-fork2 on frdminc/paseo @ 43d4fa9584f7ca5ca9bf3e69fffbd61c98c69cb4, base local/main-desktop-v0171-fork2-20261122 @ 1c03220bb03e683ea2658908d075860d9fbeca04, CI green https://github.com/frdminc/paseo/actions/runs/45055496124; carries the 8326 fix, getpaseo#6643 (cherry-picked), the adapter selectedActionId fixes, the N1 label cap and steer-the-deny-reason; SAFE FALLBACK b720fd6b6773b3036c59dd54a2efa89436a24f76; adversary approved up to 6da4d94ec; the last two commits bb51377cb and 43d4fa958: Pi stack confirmed by the paseo lead (last two commits approved); nothing pins the startTurn clear at agent.ts:1339; a test commit may move the head; exclude: v0.17.1 release-branch commits f03734c40 (changelog) and 043f0995d (cut 0.17.1, resets every package version) are in the stack range but must not be picked onto a newer base; needs a build-2 base that contains 1c03220bb, else the LARGE plan warning fires; this entry applies the whole stack, so paseo-pi-ask-user-question-scope then reports already-present; earlier form: branch fix/pi-permission-selected-action @ 4a58d3e529c94aeec3c495dab08874da3027a1f5 (two commits on upstream/main ec22b8265, CI green https://github.com/frdminc/paseo/actions/runs/45044468003) | landed in desktop-build-2 (v0.17.3, local/main-desktop-v0173-fork2-20261122 @ 2c5cb9d7fbe13bc9c36515d706e45cae48495d57, WarpBuild run 45089265694, 2026-11-23, SMOKE PASS live on bigmac)"
+notes = "The fork 2 stack at 43d4fa958 preserves the original patch. Fork 12 includes approval handling from upstream #11814 (a7d259374). Its denial-reason delivery and associated tests were set aside upstream in e08e44581 and remain on hold for #11813. Do not replay the combined fork 2 stack. The #6640 adapter pair is tracked separately by paseo-pi-ask-user-question-scope."
 
 [[pick]]
 id = "paseo-pi-ask-user-question-scope"
 component = "paseo"
 repo = "frdminc/paseo"
-branch = "trial/pi-8326-6643-on-fork2"
-expected_head = "43d4fa9584f7ca5ca9bf3e69fffbd61c98c69cb4"
-exclude = ["f03734c402982fb0165a3b082a1e5da5cb1e2b04", "043f0995d4d7e91ab12f3eecef1afce055a81972"]
-intent = "DeepSeek via Pi gets the same question/permission behavior as Claude and Codex"
-target = "desktop-build-2"
-status = "landed:2"
-upstream = "https://github.com/getpaseo/paseo/pull/6643"
+branch = "fix/pi-ask-question-scope-6640"
+expected_head = "d565c67bc5bbada240f043fd3391a776a083dba8"
+intent = "Pi ask_user_question tracks cards and answers by tool call (getpaseo/paseo#6640)"
+target = "desktop-build-12"
+status = "carried"
+upstream = "https://github.com/getpaseo/paseo/pull/12403"
 trial_required = false
 order = 40
-notes = "fix(pi): scope ask_user_question forms to their tool call (closes getpaseo/paseo#6640): upstream #6643 c445b9b7c cherry-picked as ca6826bfc (a security reviewer read that diff in r3: identical to the upstream PR head); STACK (final, 2026-11-22): branch trial/pi-8326-6643-on-fork2 on frdminc/paseo @ 43d4fa9584f7ca5ca9bf3e69fffbd61c98c69cb4, base local/main-desktop-v0171-fork2-20261122 @ 1c03220bb03e683ea2658908d075860d9fbeca04, CI green https://github.com/frdminc/paseo/actions/runs/45055496124; carries the 8326 fix, getpaseo#6643 (cherry-picked), the adapter selectedActionId fixes, the N1 label cap and steer-the-deny-reason; SAFE FALLBACK b720fd6b6773b3036c59dd54a2efa89436a24f76; adversary approved up to 6da4d94ec; the last two commits bb51377cb and 43d4fa958: Pi stack confirmed by the paseo lead (last two commits approved); nothing pins the startTurn clear at agent.ts:1339; a test commit may move the head; exclude: v0.17.1 release-branch commits f03734c40 (changelog) and 043f0995d (cut 0.17.1, resets every package version) are in the stack range but must not be picked onto a newer base; needs a build-2 base that contains 1c03220bb, else the LARGE plan warning fires; registered as the same pinned branch as paseo-pi-permission-selected-action (order 35 applies first, this entry then has nothing left); the 940 single-commit form ca6826bfc98033bcc0a08362be264d9d2ca73cff is superseded because the lead wants the whole stack | landed in desktop-build-2 (v0.17.3, local/main-desktop-v0173-fork2-20261122 @ 2c5cb9d7fbe13bc9c36515d706e45cae48495d57, WarpBuild run 45089265694, 2026-11-23, SMOKE PASS live on bigmac)"
+notes = "carried until upstream fixes https://github.com/getpaseo/paseo/issues/6640 (open replacement PR https://github.com/getpaseo/paseo/pull/12403). Landed in build 2 and then lapsed from fork 10 on, because landed:N is history to apply. Commits: 16222ab1f (upstream PR #6643 by tycebot, rebased over #11814) and d565c67bc (full title matching with FIFO for identical dialogs, assuming Pi raises them in call order). On release/fork12-v0.20.0 f02f80f1a both pass build:server, typecheck, lint and 208 focused tests (2026-12-07)."
+
+[[pick]]
+id = "paseo-agent-message-queue-defaults"
+component = "paseo"
+repo = "frdminc/paseo"
+commit = "b26c8fc52c70bef5175a74c061a1cd1be5d6c897"
+intent = "default peer agent messages to queue and disable callbacks unless configured"
+targets = ["desktop-build-12", "android-build-12"]
+status = "carried"
+upstream = "https://github.com/getpaseo/paseo/pull/12435"
+trial_required = false
+order = 50
+notes = "Fork 12 PR frdminc/paseo#14, exact source commit on release/fork12-v0.20.1-proof4; parent d2b700df. Carries explicit top-level MCP queue support from upstream PR #12431 and configurable agent message/notification defaults from draft PR #12435. Keep carried across fork rebases until upstream includes both behaviors; The listed desktop/android build-12 targets are starting builds; carried selection includes later builds automatically. | 2026-12-10 Fork 13 audit: companion open PR https://github.com/getpaseo/paseo/pull/12431 3-commit Blocker-fix delta (ce661676a..0181e9e9d) tracked separately by paseo-mcp-sourceless-queue-guidance; upstream PR #12435 rebased MERGEABLE on upstream/main 4f65e6b3c at 550427eb01ba3365e1120cb84577a3215906c12f."
 
 [[pick]]
 id = "worktree-setup-sharp-global-libvips"
@@ -134,12 +158,25 @@ component = "paseo"
 repo = "frdminc/paseo"
 commit = "b21068d965e144963e54ac9ab617c4e504887a2a"
 intent = "paseo.json worktree setup runs SHARP_IGNORE_GLOBAL_LIBVIPS=1 npm ci so new worktrees do not fail on Macs with Homebrew vips"
-target = "desktop-build-2"
-status = "landed:2"
-upstream = "https://github.com/getpaseo/paseo/issues/10539"
+target = "desktop-build-12"
+status = "carried"
+upstream = "https://github.com/getpaseo/paseo/pull/10636"
 trial_required = false
 order = 13
-notes = "branch fix/worktree-setup-sharp-global-libvips on frdminc/paseo, base upstream/main ec22b8265924164c7deb749e2d3b6c9c425f6d74; build-2 check: a fresh worktree from the build-2 app completes its Setup tab; only worktrees whose base contains the commit benefit | landed in desktop-build-2 (v0.17.3, local/main-desktop-v0173-fork2-20261122 @ 2c5cb9d7fbe13bc9c36515d706e45cae48495d57, WarpBuild run 45089265694, 2026-11-23, SMOKE PASS live on bigmac) | upstream PR https://github.com/getpaseo/paseo/pull/10636 (OPEN as of 2026-11-24, closes #10539)"
+notes = "branch fix/worktree-setup-sharp-global-libvips on frdminc/paseo, base upstream/main ec22b8265924164c7deb749e2d3b6c9c425f6d74; build-2 check: a fresh worktree from the build-2 app completes its Setup tab; only worktrees whose base contains the commit benefit | landed in desktop-build-2 (v0.17.3, local/main-desktop-v0173-fork2-20261122 @ 2c5cb9d7fbe13bc9c36515d706e45cae48495d57, WarpBuild run 45089265694, 2026-11-23, SMOKE PASS live on bigmac) | upstream PR https://github.com/getpaseo/paseo/pull/10636 (OPEN, closes https://github.com/getpaseo/paseo/issues/10539; 2026-12-10 refreshed to 94a0a4df4c3251812b204c7f7cfb6eeede5851a3 with the cross-platform Node launcher)."
+
+[[pick]]
+id = "worktree-setup-sharp-windows"
+component = "paseo"
+repo = "frdminc/paseo"
+commit = "ddb397eb92b725d5dbf504290458cf99fc656df2"
+intent = "worktree setup ignores global libvips while keeping npm ci compatible with PowerShell"
+target = "desktop-build-12"
+status = "carried"
+upstream = "https://github.com/getpaseo/paseo/pull/10636"
+trial_required = false
+order = 14
+notes = "Follow worktree-setup-sharp-global-libvips with the Node launcher from the fork 12 review branch so the Windows PowerShell setup path remains usable. Upstream PR https://github.com/getpaseo/paseo/pull/10636 updated 2026-12-10 to 94a0a4df4c3251812b204c7f7cfb6eeede5851a3."
 
 [[pick]]
 id = "plugin-acp-elicitation-forms"
@@ -148,25 +185,25 @@ commit = "faa107e0cd0fe98c91dec53fb6a97f2a93e4fc12"
 local_path = "/Users/djbclark/src/paseo-plugin-elicitation-wt"
 intent = "Antigravity (agy acp) questions render as Paseo question cards: plugin ACP client advertises elicitation.form (opt-in) and implements createElicitation"
 target = "desktop-build-2"
-status = "landed:2"
+status = "upstreamed"
 trial_required = false
 upstream = "https://github.com/getpaseo/paseo/discussions/7470"
 order = 45
-notes = "branch feat/plugin-acp-elicitation-forms in the local worktree /Users/djbclark/src/paseo-plugin-elicitation-wt, base upstream/main ec22b8265924164c7deb749e2d3b6c9c425f6d74, local only (not pushed); also getpaseo/paseo issue 9355 (https://github.com/getpaseo/paseo/issues/9355); build-2 check: needs a live agy acp session in build 2, hence trial_required | landed in desktop-build-2 (v0.17.3, local/main-desktop-v0173-fork2-20261122 @ 2c5cb9d7fbe13bc9c36515d706e45cae48495d57, WarpBuild run 45089265694, 2026-11-23); live agy acp ask_question trial PASSED on bigmac (both single-select and multi-select with comma-containing labels), hold cleared and trial satisfied | upstream PR https://github.com/getpaseo/paseo/pull/10637 (rebased on upstream/main at 08fe5e5d5; closed 2026-11-24 by paseo-bot under workflow-discussion policy -> follow-up comment posted on https://github.com/getpaseo/paseo/discussions/7470#discussioncomment-19855124)"
+notes = "branch feat/plugin-acp-elicitation-forms in the local worktree /Users/djbclark/src/paseo-plugin-elicitation-wt, base upstream/main ec22b8265924164c7deb749e2d3b6c9c425f6d74, local only (not pushed); also getpaseo/paseo issue 9355 (https://github.com/getpaseo/paseo/issues/9355); build-2 check: needs a live agy acp session in build 2, hence trial_required | landed in desktop-build-2 (v0.17.3, local/main-desktop-v0173-fork2-20261122 @ 2c5cb9d7fbe13bc9c36515d706e45cae48495d57, WarpBuild run 45089265694, 2026-11-23); live agy acp ask_question trial PASSED on bigmac (both single-select and multi-select with comma-containing labels), hold cleared and trial satisfied | upstream PR https://github.com/getpaseo/paseo/pull/10637 (rebased on upstream/main at 08fe5e5d5; closed 2026-11-24 by paseo-bot under workflow-discussion policy -> follow-up comment posted on https://github.com/getpaseo/paseo/discussions/7470#discussioncomment-19855124) | Included in the fork 12 base via upstream e0eebe330 (#11135)."
 
 [[pick]]
 id = "paseo-settings-search"
 component = "paseo"
-repo = "getpaseo/paseo"
-pr = 9875
-expected_head = "084d2be0cc12e38bb961684bf45fac7de34e50c6"
+repo = "frdminc/paseo"
+branch = "restore-settings-search-9875"
+expected_head = "abae01e058b9957a55bcf1b1900ce5d41e2249ae"
 intent = "search bar in Settings to filter sections and groups (open upstream, by andheiberg)"
-targets = ["desktop-build-5", "android-build-5"]
-status = "landed:5"
+targets = ["desktop-build-13", "android-build-13"]
+status = "carried"
 upstream = "https://github.com/getpaseo/paseo/pull/9875"
 trial_required = false
 order = 50
-notes = "24 files (+1235/-109), app-only, related Discussion https://github.com/getpaseo/paseo/discussions/8552; pinned to head seen 2026-11-23; trial_required: merge-tree against v0.17.3 (dd7c0499a) conflicts in packages/app/src/screens/settings-screen.tsx (due to provider detail page commits d5d385afa and 3914893aa); also check mobile detail pageTitle while search is active and Windows oxfmt.cmd invocation in generate-settings-search-source.mjs before landing | android-build-3 landed 2026-11-26T13:50:47Z (release https://github.com/frdminc/paseo/releases/tag/fork-android-v0.17.4-r1, run https://github.com/frdminc/paseo/actions/runs/45760744132, tag fork-android-v0.17.4-r1 @ 0eb257bdf1544e6fa3f8c6433de6713c309f105b on frdminc/paseo:main; asset paseo-fork-v0.17.4-r1-arm64-v8a.apk 153,286,527 B, sh.paseo.fork 0.17.4 versionCode 17004012, sha256 1ab1aef84829bfc6b4fcb1645baa063dcbac7378eb004de8532e5cbc76d6e1e8; signer SHA-256 44:82:0A:CB:5E:A2:6E:5D:63:6F:C8:C2:B7:82:AA:49:F6:10:1D:C0:B2:80:06:61:09:AE:C2:29:1A:D9:70:ED; reported by afd98dd (afd98ddc-8604-4b0e-ac1b-13f7b58e6c62)); desktop-build-3 skipped per djbclark /steps Option 2 ruling 2026-11-26; rolled to Build 4 on v0.17.5 (713b6dbbfe3ea5d395da569dca08fd31b2f8a0f8) | desktop-build-4 landed 2026-11-27 (v0.17.5, djbclark fork 4, local/main-desktop-v0175-fork4-20261126 @ 6bde761055a4a75ef34ef1887a8cf11cb88b18cc, Fork Desktop Build run https://github.com/frdminc/paseo/actions/runs/45887540606, cherry-pick bb07f0c00 + 6bde76105, rev 19 SMOKE PASS live on bigmac, operator UI QA signed off 2026-11-28, trial satisfied) | android-build-4 landed 2026-11-26 (release https://github.com/frdminc/paseo/releases/tag/fork-android-v0.17.5-r1, run https://github.com/frdminc/paseo/actions/runs/45891827325, tag fork-android-v0.17.5-r1 @ 28d6c26ebd25b9a29d3e26b4220d9ccada1d0388; asset paseo-fork-v0.17.5-r1-arm64-v8a.apk 153,540,479 B, sh.paseo.fork 0.17.5 versionCode 17005012, sha256 b332aee5c5f9e60c94aa813f36e3061677831fd60b5a3f2be7a0aedf2961a699; signer SHA-256 44:82:0A:CB:5E:A2:6E:5D:63:6F:C8:C2:B7:82:AA:49:F6:10:1D:C0:B2:80:06:61:09:AE:C2:29:1A:D9:70:ED; reported by afd98dd (afd98ddc-8604-4b0e-ac1b-13f7b58e6c62)) | desktop-build-5 + android-build-5 landed 2026-11-29 (v0.18.1, djbclark fork 5, #9875 on #10933, desktop local/main-desktop-v0181-fork5-20261128 @ 1e6f6023af886dc24cfb8612780dfec7486aaee6, macos-26 run https://github.com/frdminc/paseo/actions/runs/46184629635, SMOKE PASS 21/21, 6219/6219 agents, cutover 20261129-0710, operator UI QA signed off; android https://github.com/frdminc/paseo/releases/tag/fork-android-v0.18.1-r1 @ 6b6a4bbb2d740c7d3cccff3408f9fa4f4409c7be, run https://github.com/frdminc/paseo/actions/runs/46191741881, sha256 6082a4ecc70bda883329bee34e2c0d9941ff7e32d08dbe50a17ef8c1619135fa; reported by 25dbd7ae-e136-4247-aa06-18c861bf3f18)"
+notes = "24 files (+1235/-109), app-only, related Discussion https://github.com/getpaseo/paseo/discussions/8552; pinned to head seen 2026-11-23; trial_required: merge-tree against v0.17.3 (dd7c0499a) conflicts in packages/app/src/screens/settings-screen.tsx (due to provider detail page commits d5d385afa and 3914893aa); also check mobile detail pageTitle while search is active and Windows oxfmt.cmd invocation in generate-settings-search-source.mjs before landing | android-build-3 landed 2026-11-26T13:50:47Z (release https://github.com/frdminc/paseo/releases/tag/fork-android-v0.17.4-r1, run https://github.com/frdminc/paseo/actions/runs/45760744132, tag fork-android-v0.17.4-r1 @ 0eb257bdf1544e6fa3f8c6433de6713c309f105b on frdminc/paseo:main; asset paseo-fork-v0.17.4-r1-arm64-v8a.apk 153,286,527 B, sh.paseo.fork 0.17.4 versionCode 17004012, sha256 1ab1aef84829bfc6b4fcb1645baa063dcbac7378eb004de8532e5cbc76d6e1e8; signer SHA-256 44:82:0A:CB:5E:A2:6E:5D:63:6F:C8:C2:B7:82:AA:49:F6:10:1D:C0:B2:80:06:61:09:AE:C2:29:1A:D9:70:ED; reported by afd98dd (afd98ddc-8604-4b0e-ac1b-13f7b58e6c62)); desktop-build-3 skipped per djbclark /steps Option 2 ruling 2026-11-26; rolled to Build 4 on v0.17.5 (713b6dbbfe3ea5d395da569dca08fd31b2f8a0f8) | desktop-build-4 landed 2026-11-27 (v0.17.5, djbclark fork 4, local/main-desktop-v0175-fork4-20261126 @ 6bde761055a4a75ef34ef1887a8cf11cb88b18cc, Fork Desktop Build run https://github.com/frdminc/paseo/actions/runs/45887540606, cherry-pick bb07f0c00 + 6bde76105, rev 19 SMOKE PASS live on bigmac, operator UI QA signed off 2026-11-28, trial satisfied) | android-build-4 landed 2026-11-26 (release https://github.com/frdminc/paseo/releases/tag/fork-android-v0.17.5-r1, run https://github.com/frdminc/paseo/actions/runs/45891827325, tag fork-android-v0.17.5-r1 @ 28d6c26ebd25b9a29d3e26b4220d9ccada1d0388; asset paseo-fork-v0.17.5-r1-arm64-v8a.apk 153,540,479 B, sh.paseo.fork 0.17.5 versionCode 17005012, sha256 b332aee5c5f9e60c94aa813f36e3061677831fd60b5a3f2be7a0aedf2961a699; signer SHA-256 44:82:0A:CB:5E:A2:6E:5D:63:6F:C8:C2:B7:82:AA:49:F6:10:1D:C0:B2:80:06:61:09:AE:C2:29:1A:D9:70:ED; reported by afd98dd (afd98ddc-8604-4b0e-ac1b-13f7b58e6c62)) | desktop-build-5 + android-build-5 landed 2026-11-29 (v0.18.1, djbclark fork 5, #9875 on #10933, desktop local/main-desktop-v0181-fork5-20261128 @ 1e6f6023af886dc24cfb8612780dfec7486aaee6, macos-26 run https://github.com/frdminc/paseo/actions/runs/46184629635, SMOKE PASS 21/21, 6219/6219 agents, cutover 20261129-0710, operator UI QA signed off; android https://github.com/frdminc/paseo/releases/tag/fork-android-v0.18.1-r1 @ 6b6a4bbb2d740c7d3cccff3408f9fa4f4409c7be, run https://github.com/frdminc/paseo/actions/runs/46191741881, sha256 6082a4ecc70bda883329bee34e2c0d9941ff7e32d08dbe50a17ef8c1619135fa; reported by 25dbd7ae-e136-4247-aa06-18c861bf3f18) | 2026-12-10 Fork 13 audit: silently lapsed in Fork 10 (was landed:5); restored onto v0.20.3 on frdminc/paseo:restore-settings-search-9875 @ abae01e058b9957a55bcf1b1900ce5d41e2249ae (adversary PASS, operator A2 INCLUDE) and promoted to carried."
 
 [[pick]]
 id = "paseo-daemon-status-capabilities"
@@ -199,10 +236,10 @@ pr = 10494
 expected_head = "dffd7c027e9682f202a60431abb3059f61c6c1ba"
 intent = "defer loading the web Mermaid runtime until a diagram mounts (-3.58 MB startup JS)"
 targets = ["desktop-build-4", "android-build-4"]
-status = "landed:4"
+status = "upstreamed"
 upstream = "https://github.com/getpaseo/paseo/pull/10494"
 order = 60
-notes = "operator-approved 2026-11-24 in /steps (queue-build3-perf-picks-20261124, coordinated with Paseo lead 445d802d-20cc-4cf1-b750-ee2e3d640cf8); clean UI/web pick, zero overlap with Build 2; pinned to head seen 2026-11-24 | android-build-3 landed 2026-11-26T13:50:47Z (fork-android-v0.17.4-r1 @ 0eb257bdf1544e6fa3f8c6433de6713c309f105b, release https://github.com/frdminc/paseo/releases/tag/fork-android-v0.17.4-r1, run https://github.com/frdminc/paseo/actions/runs/45760744132; asset paseo-fork-v0.17.4-r1-arm64-v8a.apk sha256 1ab1aef84829bfc6b4fcb1645baa063dcbac7378eb004de8532e5cbc76d6e1e8; reported by afd98dd (afd98ddc-8604-4b0e-ac1b-13f7b58e6c62)); desktop-build-3 skipped per djbclark /steps Option 2 ruling 2026-11-26; rolled to Build 4 on v0.17.5 (713b6dbbfe3ea5d395da569dca08fd31b2f8a0f8) | desktop-build-4 landed 2026-11-27 (v0.17.5, djbclark fork 4, cherry-pick 868574106 in local/main-desktop-v0175-fork4-20261126 @ 6bde761055a4a75ef34ef1887a8cf11cb88b18cc, Fork Desktop Build run https://github.com/frdminc/paseo/actions/runs/45887540606, rev 19 SMOKE PASS live on bigmac) | android-build-4 landed 2026-11-26 (release https://github.com/frdminc/paseo/releases/tag/fork-android-v0.17.5-r1, run https://github.com/frdminc/paseo/actions/runs/45891827325, tag fork-android-v0.17.5-r1 @ 28d6c26ebd25b9a29d3e26b4220d9ccada1d0388, asset paseo-fork-v0.17.5-r1-arm64-v8a.apk sha256 b332aee5c5f9e60c94aa813f36e3061677831fd60b5a3f2be7a0aedf2961a699)"
+notes = "operator-approved 2026-11-24 in /steps (queue-build3-perf-picks-20261124, coordinated with Paseo lead 445d802d-20cc-4cf1-b750-ee2e3d640cf8); clean UI/web pick, zero overlap with Build 2; pinned to head seen 2026-11-24 | android-build-3 landed 2026-11-26T13:50:47Z (fork-android-v0.17.4-r1 @ 0eb257bdf1544e6fa3f8c6433de6713c309f105b, release https://github.com/frdminc/paseo/releases/tag/fork-android-v0.17.4-r1, run https://github.com/frdminc/paseo/actions/runs/45760744132; asset paseo-fork-v0.17.4-r1-arm64-v8a.apk sha256 1ab1aef84829bfc6b4fcb1645baa063dcbac7378eb004de8532e5cbc76d6e1e8; reported by afd98dd (afd98ddc-8604-4b0e-ac1b-13f7b58e6c62)); desktop-build-3 skipped per djbclark /steps Option 2 ruling 2026-11-26; rolled to Build 4 on v0.17.5 (713b6dbbfe3ea5d395da569dca08fd31b2f8a0f8) | desktop-build-4 landed 2026-11-27 (v0.17.5, djbclark fork 4, cherry-pick 868574106 in local/main-desktop-v0175-fork4-20261126 @ 6bde761055a4a75ef34ef1887a8cf11cb88b18cc, Fork Desktop Build run https://github.com/frdminc/paseo/actions/runs/45887540606, rev 19 SMOKE PASS live on bigmac) | android-build-4 landed 2026-11-26 (release https://github.com/frdminc/paseo/releases/tag/fork-android-v0.17.5-r1, run https://github.com/frdminc/paseo/actions/runs/45891827325, tag fork-android-v0.17.5-r1 @ 28d6c26ebd25b9a29d3e26b4220d9ccada1d0388, asset paseo-fork-v0.17.5-r1-arm64-v8a.apk sha256 b332aee5c5f9e60c94aa813f36e3061677831fd60b5a3f2be7a0aedf2961a699) | merged upstream 2026-12-05T17:17:08Z (marked upstreamed in 2026-12-10 Fork 13 audit)."
 
 [[pick]]
 id = "paseo-defer-web-terminal"
@@ -273,15 +310,15 @@ notes = "operator-approved 2026-11-24 in /steps (queue-build3-perf-picks-2026112
 id = "paseo-ws-permessage-deflate"
 component = "paseo"
 repo = "getpaseo/paseo"
-pr = 10622
-expected_head = "35217464544d2cb439d3ffc9ed3ef4f977f35b91"
+pr = 12800
+expected_head = "864c8a4cb5340109139f784a19dbec327074a7b8"
 intent = "enable permessage-deflate on direct /ws server"
-target = "desktop-build-5"
-status = "landed:5"
-upstream = "https://github.com/getpaseo/paseo/pull/10622"
+target = "desktop-build-13"
+status = "carried"
+upstream = "https://github.com/getpaseo/paseo/pull/12800"
 trial_required = false
 order = 66
-notes = "operator-approved 2026-11-24 in /steps (queue-build3-perf-picks-20261124, coordinated with Paseo lead 445d802d-20cc-4cf1-b750-ee2e3d640cf8); server pick; overlaps websocket-server.ts with Build 2 and #10651; pinned to head seen 2026-11-24 | 2026-11-25 (update-fork-picks-build3-afd98ddc): closed upstream in favor of #10651, retained queued for Build 3 per djbclark on top of #10651 for orthogonal 58.9s->3.7s slow-link compression | desktop-build-3 skipped per djbclark /steps Option 2 ruling 2026-11-26; rolled to desktop-build-4 on v0.17.5 (713b6dbbfe3ea5d395da569dca08fd31b2f8a0f8) | desktop-build-4 landed 2026-11-27 (v0.17.5, djbclark fork 4, cherry-pick 77bd7a034 + F3 64 KiB pre-hello WS cap 98210fc3b in local/main-desktop-v0175-fork4-20261126 @ 6bde761055a4a75ef34ef1887a8cf11cb88b18cc, Fork Desktop Build run https://github.com/frdminc/paseo/actions/runs/45887540606, rev 19 SMOKE PASS live on bigmac: WS permessage-deflate verified live, trial satisfied) | desktop-build-5 landed 2026-11-29 (v0.18.1, djbclark fork 5, includes #10944 direct tunnel 64 KiB cap fix + Pi F2/F3 autonomous-run fixes, local/main-desktop-v0181-fork5-20261128 @ 1e6f6023af886dc24cfb8612780dfec7486aaee6, macos-26 run https://github.com/frdminc/paseo/actions/runs/46184629635, SMOKE PASS 21/21, 6219/6219 agents, cutover 20261129-0710; reported by 25dbd7ae-e136-4247-aa06-18c861bf3f18)"
+notes = "operator-approved 2026-11-24 in /steps (queue-build3-perf-picks-20261124, coordinated with Paseo lead 445d802d-20cc-4cf1-b750-ee2e3d640cf8); server pick; overlaps websocket-server.ts with Build 2 and #10651; pinned to head seen 2026-11-24 | 2026-11-25 (update-fork-picks-build3-afd98ddc): closed upstream in favor of #10651, retained queued for Build 3 per djbclark on top of #10651 for orthogonal 58.9s->3.7s slow-link compression | desktop-build-3 skipped per djbclark /steps Option 2 ruling 2026-11-26; rolled to desktop-build-4 on v0.17.5 (713b6dbbfe3ea5d395da569dca08fd31b2f8a0f8) | desktop-build-4 landed 2026-11-27 (v0.17.5, djbclark fork 4, cherry-pick 77bd7a034 + F3 64 KiB pre-hello WS cap 98210fc3b in local/main-desktop-v0175-fork4-20261126 @ 6bde761055a4a75ef34ef1887a8cf11cb88b18cc, Fork Desktop Build run https://github.com/frdminc/paseo/actions/runs/45887540606, rev 19 SMOKE PASS live on bigmac: WS permessage-deflate verified live, trial satisfied) | desktop-build-5 landed 2026-11-29 (v0.18.1, djbclark fork 5, includes #10944 direct tunnel 64 KiB cap fix + Pi F2/F3 autonomous-run fixes, local/main-desktop-v0181-fork5-20261128 @ 1e6f6023af886dc24cfb8612780dfec7486aaee6, macos-26 run https://github.com/frdminc/paseo/actions/runs/46184629635, SMOKE PASS 21/21, 6219/6219 agents, cutover 20261129-0710; reported by 25dbd7ae-e136-4247-aa06-18c861bf3f18) | 2026-12-10 Fork 13 audit: silently lapsed in Fork 10 (was landed:5 on closed #10622); resubmitted upstream as https://github.com/getpaseo/paseo/pull/12800 @ 864c8a4cb5340109139f784a19dbec327074a7b8, restored for desktop-build-13 (operator A1 INCLUDE), and promoted to carried."
 
 [[pick]]
 id = "paseo-ws-chunked-transfers"
@@ -302,14 +339,14 @@ id = "paseo-defer-archived-snapshots"
 component = "paseo"
 repo = "getpaseo/paseo"
 pr = 10664
-expected_head = "d9f2b4b115376b3dea9069b513783f995291ee04"
+expected_head = "fb7ed34e9f6434c7526107d0a59a4a210a89129f"
 intent = "defer stored agent snapshots until an archive page needs them"
-target = "desktop-build-4"
-status = "landed:4"
+target = "desktop-build-13"
+status = "carried"
 upstream = "https://github.com/getpaseo/paseo/pull/10664"
 trial_required = false
 order = 67
-notes = "operator-approved 2026-11-24 in /steps (queue-build3-perf-picks-20261124, coordinated with Paseo lead 445d802d-20cc-4cf1-b750-ee2e3d640cf8); server pick; overlaps session.ts, paseo-tools.ts, and queued agent-history-search.ts P2 fix; pinned to head seen 2026-11-24 | desktop-build-3 skipped per djbclark /steps Option 2 ruling 2026-11-26; rolled to desktop-build-4 on v0.17.5 (713b6dbbfe3ea5d395da569dca08fd31b2f8a0f8) | desktop-build-4 landed 2026-11-27 (v0.17.5, djbclark fork 4, cherry-picks 779e1b07f..32847429b in local/main-desktop-v0175-fork4-20261126 @ 6bde761055a4a75ef34ef1887a8cf11cb88b18cc, Fork Desktop Build run https://github.com/frdminc/paseo/actions/runs/45887540606, rev 19 SMOKE PASS live on bigmac, trial satisfied)"
+notes = "operator-approved 2026-11-24 in /steps (queue-build3-perf-picks-20261124, coordinated with Paseo lead 445d802d-20cc-4cf1-b750-ee2e3d640cf8); server pick; overlaps session.ts, paseo-tools.ts, and queued agent-history-search.ts P2 fix; pinned to head seen 2026-11-24 | desktop-build-3 skipped per djbclark /steps Option 2 ruling 2026-11-26; rolled to desktop-build-4 on v0.17.5 (713b6dbbfe3ea5d395da569dca08fd31b2f8a0f8) | desktop-build-4 landed 2026-11-27 (v0.17.5, djbclark fork 4, cherry-picks 779e1b07f..32847429b in local/main-desktop-v0175-fork4-20261126 @ 6bde761055a4a75ef34ef1887a8cf11cb88b18cc, Fork Desktop Build run https://github.com/frdminc/paseo/actions/runs/45887540606, rev 19 SMOKE PASS live on bigmac, trial satisfied) | 2026-12-10 Fork 13 audit: silently lapsed in Fork 10 (was landed:4); refreshed expected_head to fb7ed34e9f6434c7526107d0a59a4a210a89129f, restored for desktop-build-13 (operator A1 INCLUDE), and promoted to carried."
 
 [[pick]]
 id = "paseo-slow-plugin-rpc-names"
@@ -374,26 +411,26 @@ repo = "getpaseo/paseo"
 pr = 10768
 expected_head = "73967f6fb33e476ed602f05f1f067bb767b4ed80"
 intent = "preserve Paseo parent identity (PASEO_AGENT_ID) in Codex agent shells via shell_environment_policy.set"
-targets = ["desktop-build-4", "android-build-4"]
-status = "landed:4"
+target = "desktop-build-13"
+status = "carried"
 upstream = "https://github.com/getpaseo/paseo/pull/10768"
 trial_required = false
 order = 72
-notes = "upstream PR https://github.com/getpaseo/paseo/pull/10768 (head 73967f6fb33e476ed602f05f1f067bb767b4ed80 -> Build 4 cherry-pick 0b243cc19ab37dedb65865fdca51ec5b93692ca3); coordinated with afd98dd (afd98ddc-8604-4b0e-ac1b-13f7b58e6c62) | desktop-build-4 landed 2026-11-27 (v0.17.5, djbclark fork 4, local/main-desktop-v0175-fork4-20261126 @ 6bde761055a4a75ef34ef1887a8cf11cb88b18cc, Fork Desktop Build run https://github.com/frdminc/paseo/actions/runs/45887540606, rev 19 SMOKE PASS live on bigmac, operator UI QA signed off 2026-11-28) | android-build-4 landed 2026-11-26 (release https://github.com/frdminc/paseo/releases/tag/fork-android-v0.17.5-r1, run https://github.com/frdminc/paseo/actions/runs/45891827325, tag fork-android-v0.17.5-r1 @ 28d6c26ebd25b9a29d3e26b4220d9ccada1d0388, asset paseo-fork-v0.17.5-r1-arm64-v8a.apk sha256 b332aee5c5f9e60c94aa813f36e3061677831fd60b5a3f2be7a0aedf2961a699)"
+notes = "upstream PR https://github.com/getpaseo/paseo/pull/10768 (head 73967f6fb33e476ed602f05f1f067bb767b4ed80 -> Build 4 cherry-pick 0b243cc19ab37dedb65865fdca51ec5b93692ca3); coordinated with afd98dd (afd98ddc-8604-4b0e-ac1b-13f7b58e6c62) | desktop-build-4 landed 2026-11-27 (v0.17.5, djbclark fork 4, local/main-desktop-v0175-fork4-20261126 @ 6bde761055a4a75ef34ef1887a8cf11cb88b18cc, Fork Desktop Build run https://github.com/frdminc/paseo/actions/runs/45887540606, rev 19 SMOKE PASS live on bigmac, operator UI QA signed off 2026-11-28) | android-build-4 landed 2026-11-26 (release https://github.com/frdminc/paseo/releases/tag/fork-android-v0.17.5-r1, run https://github.com/frdminc/paseo/actions/runs/45891827325, tag fork-android-v0.17.5-r1 @ 28d6c26ebd25b9a29d3e26b4220d9ccada1d0388, asset paseo-fork-v0.17.5-r1-arm64-v8a.apk sha256 b332aee5c5f9e60c94aa813f36e3061677831fd60b5a3f2be7a0aedf2961a699) | 2026-12-10 Fork 13 audit: silently lapsed in Fork 10 (was landed:4); restored for desktop-build-13 (daemon-only, companion PR https://github.com/getpaseo/paseo/pull/11516, operator A1 INCLUDE) and promoted to carried."
 
 [[pick]]
 id = "paseo-antigravity-deferred-queue-deadlock"
 component = "paseo"
 repo = "frdminc/paseo"
 branch = "fix/antigravity-deferred-queue-deadlock"
-expected_head = "1fcce9eeb3144835202f2e08e49d66db5d1e81ce"
+expected_head = "c8509dd99884a250df4127bd60771f51a03a5865"
 intent = "fix Antigravity deferred queue deadlock when queued turns wait on passive delivery"
 targets = ["desktop-build-7", "android-build-7"]
-status = "landed:7"
+status = "carried"
 upstream = "https://github.com/getpaseo/paseo/pull/11339"
 trial_required = false
 order = 73
-notes = "operator-approved 2026-11-29 (build6-queue-agy-queue-25dbd7ae, refreshed build6-sha-refresh-25dbd7ae from c95c5b0a739f9603ba8b34d90300df7dd19ff314 to 1fcce9eeb3144835202f2e08e49d66db5d1e81ce, Paseo lead 25dbd7ae-e136-4247-aa06-18c861bf3f18); upstream issue https://github.com/getpaseo/paseo/issues/11325 , upstream PR https://github.com/getpaseo/paseo/pull/11339 ; Codex-review fixes (P1 session.can_stop_runtime idle-collection veto for >1h one-shot timers, P2 original-turn attribution across PluginAgentSession.translateTimeline(), P2 idle runtime failure/close tool finalization); 331 focused tests + 4/4 mutation checks + Adversary R4 APPROVE (0 blocking/security findings) + fork CI 22/22 green https://github.com/frdminc/paseo/actions/runs/46301312148 | Desktop Build 6 skipped in favor of Build 7 (Android Build 6 fork-android-v0.18.1-r2 superseded by r3) | desktop-build-7 + android-build-7 landed 2026-11-30 (v0.18.1, djbclark fork 7, local/main-desktop-v0181-fork7-20261130 @ 871681d25f660a1a8b7e6c70326c3ccdc407ee77, macos-26 run https://github.com/frdminc/paseo/actions/runs/46364270946, signing TeamIdentifier=XWZC8G497C CDHash=baf5978a82628d9cf53b7d64e002ac562fa75675 app.asar sha256 ec704813907d7087d810da0d6b6f42bc6af66823575c0adf3b4e65cdd352357a, rev 23 Herdr cutover SMOKE PASS live on bigmac 7865/7865 agents preserved, Opus 5.5 Adversary APPROVE; android release https://github.com/frdminc/paseo/releases/tag/fork-android-v0.18.1-r3 @ 5893135782d41dbf82a78a3d828101f876aaeba1, run https://github.com/frdminc/paseo/actions/runs/46476817282, paseo-fork-v0.18.1-r3-arm64-v8a.apk sha256 d0089de72283ce471bd816656987fbf8786d56bc1e7810ca71dbace3b1063fb1; Linux paseo-nix 0.18.1-fork7 pushed; reported by 25dbd7ae-e136-4247-aa06-18c861bf3f18)"
+notes = "operator-approved 2026-11-29 (build6-queue-agy-queue-25dbd7ae, refreshed build6-sha-refresh-25dbd7ae from c95c5b0a739f9603ba8b34d90300df7dd19ff314 to 1fcce9eeb3144835202f2e08e49d66db5d1e81ce, Paseo lead 25dbd7ae-e136-4247-aa06-18c861bf3f18); upstream issue https://github.com/getpaseo/paseo/issues/11325 , upstream PR https://github.com/getpaseo/paseo/pull/11339 ; Codex-review fixes (P1 session.can_stop_runtime idle-collection veto for >1h one-shot timers, P2 original-turn attribution across PluginAgentSession.translateTimeline(), P2 idle runtime failure/close tool finalization); 331 focused tests + 4/4 mutation checks + Adversary R4 APPROVE (0 blocking/security findings) + fork CI 22/22 green https://github.com/frdminc/paseo/actions/runs/46301312148 | Desktop Build 6 skipped in favor of Build 7 (Android Build 6 fork-android-v0.18.1-r2 superseded by r3) | desktop-build-7 + android-build-7 landed 2026-11-30 (v0.18.1, djbclark fork 7, local/main-desktop-v0181-fork7-20261130 @ 871681d25f660a1a8b7e6c70326c3ccdc407ee77, macos-26 run https://github.com/frdminc/paseo/actions/runs/46364270946, signing TeamIdentifier=XWZC8G497C CDHash=baf5978a82628d9cf53b7d64e002ac562fa75675 app.asar sha256 ec704813907d7087d810da0d6b6f42bc6af66823575c0adf3b4e65cdd352357a, rev 23 Herdr cutover SMOKE PASS live on bigmac 7865/7865 agents preserved, Opus 5.5 Adversary APPROVE; android release https://github.com/frdminc/paseo/releases/tag/fork-android-v0.18.1-r3 @ 5893135782d41dbf82a78a3d828101f876aaeba1, run https://github.com/frdminc/paseo/actions/runs/46476817282, paseo-fork-v0.18.1-r3-arm64-v8a.apk sha256 d0089de72283ce471bd816656987fbf8786d56bc1e7810ca71dbace3b1063fb1; Linux paseo-nix 0.18.1-fork7 pushed; reported by 25dbd7ae-e136-4247-aa06-18c861bf3f18) | 2026-12-10 Fork 13 audit: promoted from landed:7 to carried and refreshed expected_head to c8509dd99884a250df4127bd60771f51a03a5865 (still open upstream, carried in Fork 12 a36f15fb6)."
 
 [[pick]]
 id = "paseo-non-agent-message-queue"
@@ -402,11 +439,11 @@ repo = "getpaseo/paseo"
 commit = "9933a302bf9a32ad96a960526c33d8840c247c01"
 intent = "support activeTurnBehavior \"queue\" without sourceAgentId (advertises features.nonAgentMessageQueue for external CLI callers like fleet-watch; prerequisite ahead of #11346)"
 targets = ["desktop-build-7", "android-build-7"]
-status = "landed:7"
+status = "upstreamed"
 upstream = "https://github.com/getpaseo/paseo/pull/11169"
 trial_required = false
 order = 74
-notes = "upstream merged post-v0.18.1 on getpaseo/paseo:main at 9933a302bf9a32ad96a960526c33d8840c247c01 (https://github.com/getpaseo/paseo/pull/11169); queued ahead of paseo-durable-agent-message-inbox (#11346, built on top of 9933a302b) per build6-sha-refresh-25dbd7ae (Paseo lead 25dbd7ae-e136-4247-aa06-18c861bf3f18) | desktop-build-7 + android-build-7 landed 2026-11-30 (v0.18.1, djbclark fork 7, local/main-desktop-v0181-fork7-20261130 @ 871681d25f660a1a8b7e6c70326c3ccdc407ee77, features.nonAgentMessageQueue: true verified live on bigmac, macos-26 run https://github.com/frdminc/paseo/actions/runs/46364270946, rev 23 Herdr cutover SMOKE PASS; android https://github.com/frdminc/paseo/releases/tag/fork-android-v0.18.1-r3 @ 5893135782d41dbf82a78a3d828101f876aaeba1, run https://github.com/frdminc/paseo/actions/runs/46476817282; Linux paseo-nix 0.18.1-fork7 pushed)"
+notes = "upstream merged post-v0.18.1 on getpaseo/paseo:main at 9933a302bf9a32ad96a960526c33d8840c247c01 (https://github.com/getpaseo/paseo/pull/11169); queued ahead of paseo-durable-agent-message-inbox (#11346, built on top of 9933a302b) per build6-sha-refresh-25dbd7ae (Paseo lead 25dbd7ae-e136-4247-aa06-18c861bf3f18) | desktop-build-7 + android-build-7 landed 2026-11-30 (v0.18.1, djbclark fork 7, local/main-desktop-v0181-fork7-20261130 @ 871681d25f660a1a8b7e6c70326c3ccdc407ee77, features.nonAgentMessageQueue: true verified live on bigmac, macos-26 run https://github.com/frdminc/paseo/actions/runs/46364270946, rev 23 Herdr cutover SMOKE PASS; android https://github.com/frdminc/paseo/releases/tag/fork-android-v0.18.1-r3 @ 5893135782d41dbf82a78a3d828101f876aaeba1, run https://github.com/frdminc/paseo/actions/runs/46476817282; Linux paseo-nix 0.18.1-fork7 pushed) | marked upstreamed in 2026-12-10 Fork 13 audit (merged upstream 2026-11-28T10:24:29Z)."
 
 [[pick]]
 id = "paseo-durable-agent-message-inbox"
@@ -429,11 +466,11 @@ repo = "getpaseo/paseo"
 commit = "9c9c839bd0e041791b44063e6f578a2c359b16c6"
 intent = "keep the Paseo daemon alive when a Pi extension prompt fails"
 targets = ["desktop-build-7", "android-build-7"]
-status = "landed:7"
+status = "upstreamed"
 upstream = "https://github.com/getpaseo/paseo/pull/11329"
 trial_required = false
 order = 76
-notes = "upstream merged post-v0.18.1 on getpaseo/paseo:main at 9c9c839bd0e041791b44063e6f578a2c359b16c6 (https://github.com/getpaseo/paseo/pull/11329) | desktop-build-7 + android-build-7 landed 2026-11-30 (v0.18.1, djbclark fork 7, local/main-desktop-v0181-fork7-20261130 @ 871681d25f660a1a8b7e6c70326c3ccdc407ee77, macos-26 run https://github.com/frdminc/paseo/actions/runs/46364270946, android https://github.com/frdminc/paseo/releases/tag/fork-android-v0.18.1-r3; reported by 25dbd7ae-e136-4247-aa06-18c861bf3f18)"
+notes = "upstream merged post-v0.18.1 on getpaseo/paseo:main at 9c9c839bd0e041791b44063e6f578a2c359b16c6 (https://github.com/getpaseo/paseo/pull/11329) | desktop-build-7 + android-build-7 landed 2026-11-30 (v0.18.1, djbclark fork 7, local/main-desktop-v0181-fork7-20261130 @ 871681d25f660a1a8b7e6c70326c3ccdc407ee77, macos-26 run https://github.com/frdminc/paseo/actions/runs/46364270946, android https://github.com/frdminc/paseo/releases/tag/fork-android-v0.18.1-r3; reported by 25dbd7ae-e136-4247-aa06-18c861bf3f18) | marked upstreamed in 2026-12-10 Fork 13 audit (merged upstream 2026-11-29T15:42:44Z)."
 
 [[pick]]
 id = "paseo-pi-mid-turn-extension-commands"
@@ -442,11 +479,11 @@ repo = "getpaseo/paseo"
 commit = "74f629bee1517e9a5ad6913f4be379964e900648"
 intent = "run Pi extension commands sent mid-turn without aborting the active turn (supports /goal pause)"
 targets = ["desktop-build-7", "android-build-7"]
-status = "landed:7"
+status = "upstreamed"
 upstream = "https://github.com/getpaseo/paseo/pull/11341"
 trial_required = false
 order = 77
-notes = "upstream merged post-v0.18.1 on getpaseo/paseo:main at 74f629bee1517e9a5ad6913f4be379964e900648 (https://github.com/getpaseo/paseo/pull/11341) | desktop-build-7 + android-build-7 landed 2026-11-30 (v0.18.1, djbclark fork 7, local/main-desktop-v0181-fork7-20261130 @ 871681d25f660a1a8b7e6c70326c3ccdc407ee77, macos-26 run https://github.com/frdminc/paseo/actions/runs/46364270946, android https://github.com/frdminc/paseo/releases/tag/fork-android-v0.18.1-r3; reported by 25dbd7ae-e136-4247-aa06-18c861bf3f18)"
+notes = "upstream merged post-v0.18.1 on getpaseo/paseo:main at 74f629bee1517e9a5ad6913f4be379964e900648 (https://github.com/getpaseo/paseo/pull/11341) | desktop-build-7 + android-build-7 landed 2026-11-30 (v0.18.1, djbclark fork 7, local/main-desktop-v0181-fork7-20261130 @ 871681d25f660a1a8b7e6c70326c3ccdc407ee77, macos-26 run https://github.com/frdminc/paseo/actions/runs/46364270946, android https://github.com/frdminc/paseo/releases/tag/fork-android-v0.18.1-r3; reported by 25dbd7ae-e136-4247-aa06-18c861bf3f18) | marked upstreamed in 2026-12-10 Fork 13 audit (merged upstream 2026-11-29T20:42:39Z)."
 
 [[pick]]
 id = "paseo-pi-history-unlinked-metadata"
@@ -455,25 +492,25 @@ repo = "getpaseo/paseo"
 commit = "07709a9651ebdd6ae10abf5dcf84c318ed86845f"
 intent = "restore Pi chat history when transcripts contain unlinked metadata"
 targets = ["desktop-build-7", "android-build-7"]
-status = "landed:7"
+status = "upstreamed"
 upstream = "https://github.com/getpaseo/paseo/pull/11379"
 trial_required = false
 order = 78
-notes = "upstream merged post-v0.18.1 on getpaseo/paseo:main at 07709a9651ebdd6ae10abf5dcf84c318ed86845f (https://github.com/getpaseo/paseo/pull/11379) | desktop-build-7 + android-build-7 landed 2026-11-30 (v0.18.1, djbclark fork 7, local/main-desktop-v0181-fork7-20261130 @ 871681d25f660a1a8b7e6c70326c3ccdc407ee77, macos-26 run https://github.com/frdminc/paseo/actions/runs/46364270946, android https://github.com/frdminc/paseo/releases/tag/fork-android-v0.18.1-r3; reported by 25dbd7ae-e136-4247-aa06-18c861bf3f18)"
+notes = "upstream merged post-v0.18.1 on getpaseo/paseo:main at 07709a9651ebdd6ae10abf5dcf84c318ed86845f (https://github.com/getpaseo/paseo/pull/11379) | desktop-build-7 + android-build-7 landed 2026-11-30 (v0.18.1, djbclark fork 7, local/main-desktop-v0181-fork7-20261130 @ 871681d25f660a1a8b7e6c70326c3ccdc407ee77, macos-26 run https://github.com/frdminc/paseo/actions/runs/46364270946, android https://github.com/frdminc/paseo/releases/tag/fork-android-v0.18.1-r3; reported by 25dbd7ae-e136-4247-aa06-18c861bf3f18) | marked upstreamed in 2026-12-10 Fork 13 audit (merged upstream 2026-11-30T04:12:51Z)."
 
 [[pick]]
 id = "paseo-antigravity-neutralize-slash-commands"
 component = "paseo"
 repo = "frdminc/paseo"
 branch = "fix/antigravity-system-slash-commands"
-expected_head = "3c144b1a7539745eaaaa0461f35c5cdc029b0258"
+expected_head = "5113b2271c35d0c11d84bc6e98b90f0ac6a48a1c"
 intent = "neutralize slash-command mentions inside delivered agent-message envelopes on Antigravity ACP"
 targets = ["desktop-build-7", "android-build-7"]
-status = "landed:7"
+status = "carried"
 upstream = "https://github.com/getpaseo/paseo/pull/11496"
 trial_required = false
 order = 79
-notes = "upstream issue https://github.com/getpaseo/paseo/issues/11387 , upstream PR https://github.com/getpaseo/paseo/pull/11496 | desktop-build-7 + android-build-7 landed 2026-11-30 (v0.18.1, djbclark fork 7, local/main-desktop-v0181-fork7-20261130 @ 871681d25f660a1a8b7e6c70326c3ccdc407ee77, macos-26 run https://github.com/frdminc/paseo/actions/runs/46364270946, 91 sanitize-prompt tests passing, android https://github.com/frdminc/paseo/releases/tag/fork-android-v0.18.1-r3; reported by 25dbd7ae-e136-4247-aa06-18c861bf3f18)"
+notes = "upstream issue https://github.com/getpaseo/paseo/issues/11387 , upstream PR https://github.com/getpaseo/paseo/pull/11496 | desktop-build-7 + android-build-7 landed 2026-11-30 (v0.18.1, djbclark fork 7, local/main-desktop-v0181-fork7-20261130 @ 871681d25f660a1a8b7e6c70326c3ccdc407ee77, macos-26 run https://github.com/frdminc/paseo/actions/runs/46364270946, 91 sanitize-prompt tests passing, android https://github.com/frdminc/paseo/releases/tag/fork-android-v0.18.1-r3; reported by 25dbd7ae-e136-4247-aa06-18c861bf3f18) | 2026-12-10 Fork 13 audit: promoted from landed:7 to carried and refreshed expected_head to 5113b2271c35d0c11d84bc6e98b90f0ac6a48a1c (still open upstream, carried in Fork 12 a36f15fb6)."
 
 [[pick]]
 id = "paseo-shared-ordering-9830-followup"
@@ -483,11 +520,11 @@ branch = "fix/shared-ordering-9830-followup"
 expected_head = "77366a9e661524166b21f1bf3d09d63f8a1b5fc0"
 intent = "sync PR #9830 shared sidebar ordering updates and fix unpersisted-peer & detached-source races"
 targets = ["desktop-build-8", "android-build-8"]
-status = "queued"
+status = "carried"
 upstream = "https://github.com/getpaseo/paseo/pull/9830"
 trial_required = false
 order = 80
-notes = "operator-approved 2026-12-01 for Paseo Fork Build 8 on v0.18.2 (7762ce06398a365a31befd507da9319d0175b6b6) via LEAD paseo 25dbd7ae-e136-4247-aa06-18c861bf3f18; fork PR https://github.com/frdminc/paseo/pull/9 (by b24605db-bda0-4252-8933-c86265881ff5, branch fix/shared-ordering-9830-followup @ 77366a9e661524166b21f1bf3d09d63f8a1b5fc0, Round-10 adversary clean, CI run https://github.com/frdminc/paseo/actions/runs/46583195518)"
+notes = "operator-approved 2026-12-01 for Paseo Fork Build 8 on v0.18.2 (7762ce06398a365a31befd507da9319d0175b6b6) via LEAD paseo 25dbd7ae-e136-4247-aa06-18c861bf3f18; fork PR https://github.com/frdminc/paseo/pull/9 (by b24605db-bda0-4252-8933-c86265881ff5, branch fix/shared-ordering-9830-followup @ 77366a9e661524166b21f1bf3d09d63f8a1b5fc0, Round-10 adversary clean, CI run https://github.com/frdminc/paseo/actions/runs/46583195518) | 2026-12-05: cherry-picked as 873330ab6 (same subject as head 77366a9e) into fork 9 dc9b900d8 (local/main-desktop-v0182-fork9-20261202); fork PRs #9/#10 closed unmerged | 2026-12-10 Fork 13 audit: promoted from landed:9 to carried so future rebases retain the #9830 ordering hardening alongside paseo-sync-sidebar-order."
 
 [[pick]]
 id = "paseo-bump-wrangler-sharp-0-35"
@@ -504,7 +541,7 @@ notes = "PARKED, NOT FOR BUILD 2: status dropped so apply never selects it (the 
 [[pick]]
 id = "hermes-acp-goal-parity"
 component = "hermes-agent"
-repo = "djbclark/hermes-agent"
+repo = "frdminc/hermes-agent"
 branch = "feat/acp-goal-upstream"
 expected_head = "885ab7cb4f4295fabed45a7f208e77df59f13c22"
 intent = "route /goal and /subgoal commands and post-turn goal continuation in Hermes ACP adapter"
@@ -512,7 +549,21 @@ target = "macos-build-1"
 status = "carried"
 trial_required = false
 order = 95
-notes = "operator-approved 2026-11-30 (/steps 1/4); clean 1-commit branch on djbclark/hermes-agent:main (bb421d49dc) with authorize_gate=lambda: None + unmocked dispatch_goal_command test pushed to djbclark/hermes-agent:feat/acp-goal-upstream; applied live to ~/.hermes/hermes-agent @ ff971b078b via cherry-pick -x; upstream GraphQL CreatePullRequest refused by NousResearch repo policy, compare URL https://github.com/NousResearch/hermes-agent/compare/main...djbclark:hermes-agent:feat/acp-goal-upstream"
+notes = "operator-approved 2026-11-30 (/steps 1/4); clean 1-commit branch on main (bb421d49dc) with authorize_gate=lambda: None + unmocked dispatch_goal_command test pushed to frdminc/hermes-agent:feat/acp-goal-upstream; landed on frdminc/hermes-agent:main at 815e2a21345b2f2e4a527c673ca3f77c0354a732 via cherry-pick -x; upstream GraphQL CreatePullRequest refused by NousResearch repo policy, compare URL https://github.com/NousResearch/hermes-agent/compare/main...djbclark:hermes-agent:feat/acp-goal-upstream"
+
+[[pick]]
+id = "hermes-acp-surface-failed-turns"
+component = "hermes-agent"
+repo = "NousResearch/hermes-agent"
+pr = 160149
+expected_head = "5a90a6e5187cbef3aceede0b930a08e0235209de"
+intent = "surface failed ACP turns as refusal instead of end_turn and emit diagnostic after partial stream"
+target = "macos-build-1"
+status = "carried"
+upstream = "https://github.com/NousResearch/hermes-agent/pull/160149"
+trial_required = false
+order = 96
+notes = "open upstream PR https://github.com/NousResearch/hermes-agent/pull/160149 (ports Fix 2 from closed #105456); verified absent in NousResearch/hermes-agent v1.0.0"
 
 [[pick]]
 id = "pr-radar-gitlink-casefold"
@@ -531,7 +582,7 @@ notes = "operator-approved 2026-12-01 (/steps 1/1, Issue #1119); rebased onto om
 [[pick]]
 id = "pi-goal-pace-continuations"
 component = "pi-goal"
-repo = "djbclark/pi-goal"
+repo = "frdminc/pi-goal"
 branch = "pace-continuations"
 expected_head = "8bc51994b411ae1216b1f33980b3cb13317f3f1e"
 intent = "pace pi-goal continuations with min interval, idle exponential backoff, and max idle self-pause (cost-driver fix)"
@@ -541,3 +592,512 @@ upstream = "https://github.com/Michaelliv/pi-goal/pull/19"
 trial_required = false
 order = 97
 notes = "operator-prioritized 2026-12-01 cost-driver fix (Issue #1157, investigated & patched by Dann 11 52a19010); upstream PR https://github.com/Michaelliv/pi-goal/pull/19 (branch pace-continuations @ 8bc51994b411ae1216b1f33980b3cb13317f3f1e, 32 tests passing); live-patched in ~/.pi/agent/npm/node_modules/pi-goal/.pi/extensions/pi-goal/continuation-pacing.ts; protected by config/forks.toml + 20-pi-extensions pacing guard"
+
+[[pick]]
+id = "desktop-disable-app-updates"
+component = "paseo"
+repo = "frdminc/paseo"
+commit = "5094601c6eab854c5a70efb56cd4a0d5ee06b2a8"
+intent = "fork desktop builds ship a Resources/disable-app-updates marker (or PASEO_DISABLE_APP_UPDATES=1) so the in-app updater, Update-available callout, Install and install-on-quit are inert"
+target = "desktop-build-12"
+status = "carried"
+trial_required = false
+order = 98
+notes = "operator rule relayed 2026-12-05: only our fork builds are installed, by the cutover flow, never through the Paseo UI. Written by paseo-repo agent 194191ab-f10f-4ced-8b47-c1d438361d10 on branch fork/disable-app-updates (one commit on fork main dc9b900d8 = fork 9); touches packages/desktop assets/disable-app-updates, src/features/app-update-policy.ts (+test), src/features/auto-updater.ts (isPackaged gate), electron-builder.yml (extraResources; publish: null kept). 92/92 updater/policy tests on that base. The cutover check that the marker is a regular file in the new bundle is specified in RUNBOOK rev 27 (~/.local/state/agent-reports/1c8935a7-b4c1-48ee-803f-111b5dd40cf3/install-drafts-rev27/RUNBOOK.md). Upstream: flag-gated with upstream behaviour unchanged; filing as an upstream feature Discussion is still open (order 8). | 2026-12-10 Fork 13 audit: already carried in Fork 12 a36f15fb6 (0f2164af8); promoted from queued/desktop-build-10 to carried/desktop-build-12."
+
+[[pick]]
+id = "paseo-agent-prompt-before-hook"
+component = "paseo"
+repo = "frdminc/paseo"
+branch = "feat/agent-prompt-before-hook"
+expected_head = "62920434afff032e540454d8c96bb185daa0d0de"
+intent = "add blocking agent.prompt.before server plugin hook (prompt/sessionMode/options patch before turn start)"
+target = "desktop-build-12"
+status = "carried"
+upstream = "https://github.com/getpaseo/paseo/discussions/7201"
+trial_required = false
+order = 99
+notes = "operator-approved 2026-12-08 (agent ba552b47-5152-45bf-b5ba-099e3af9e464): 1-commit branch on upstream/main a579aa553 (7 files, +233/-8) adding blocking agent.prompt.before server hook so plugins like ade-codex-plan can patch options (e.g. plan_mode=true) before turn/start across UI, CLI, MCP, and peer sends; verified 194/194 unit+boundary tests, 20/20 lifecycle.e2e tests, and @getpaseo/server typecheck clean; upstream Discussion comment https://github.com/getpaseo/paseo/discussions/7201#discussioncomment-20236187 posted before opening any upstream PR."
+
+[[pick]]
+id = "paseo-archived-agent-message-resurrection"
+component = "paseo"
+repo = "getpaseo/paseo"
+pr = 11783
+expected_head = "786671fa357cc7afbc82e5021ed5984f21a8fc08"
+intent = "prevent agent-to-agent sends from unarchiving archived agents (closes getpaseo/paseo#11780)"
+target = "desktop-build-12"
+status = "carried"
+upstream = "https://github.com/getpaseo/paseo/pull/11783"
+trial_required = false
+order = 100
+notes = "2026-12-10 Fork 13 audit: already 100% carried in Fork 12 a36f15fb6 (incl. 4635c6dbe) and verified by paseo-bot on Linux; registered as carried so Fork 13 and later rebases preserve all hunks; rebased MERGEABLE on upstream/main 4f65e6b3c at 786671fa357cc7afbc82e5021ed5984f21a8fc08."
+
+[[pick]]
+id = "paseo-archived-agent-restore-rollback"
+component = "paseo"
+repo = "getpaseo/paseo"
+pr = 11907
+expected_head = "901a45e4c9260ee26e4e767302188490444c88e7"
+intent = "fence archived-agent restore rollback and shutdown teardown (split-out subset of #11783 for #11780)"
+target = "desktop-build-12"
+status = "carried"
+upstream = "https://github.com/getpaseo/paseo/pull/11907"
+trial_required = false
+order = 101
+notes = "2026-12-10 Fork 13 audit: already 100% carried in Fork 12 a36f15fb6; registered as carried alongside paseo-archived-agent-message-resurrection; rebased MERGEABLE on upstream/main 4f65e6b3c at 901a45e4c9260ee26e4e767302188490444c88e7."
+
+[[pick]]
+id = "paseo-workspace-pin-prune-grouping"
+component = "paseo"
+repo = "getpaseo/paseo"
+pr = 11781
+expected_head = "ddd3859aeb9ae76475e66e743f3a3361efac6126"
+intent = "workspace pin CLI, project prune, linked worktree grouping, and wider desktop tabs"
+targets = ["desktop-build-12", "android-build-12"]
+status = "carried"
+upstream = "https://github.com/getpaseo/paseo/pull/11781"
+trial_required = false
+order = 102
+notes = "2026-12-10 Fork 13 audit: already 100% carried in Fork 12 a36f15fb6 (Discussions #10714, #11628); registered as carried with refreshed upstream head ddd3859aeb9ae76475e66e743f3a3361efac6126."
+
+[[pick]]
+id = "paseo-agent-permission-boundary"
+component = "paseo"
+repo = "frdminc/paseo"
+pr = 16
+expected_head = "f32e52e1beeb444e817bedf350dbf27b6d604ce8"
+intent = "suppress operator-question permission notices to peers and restrict agent respond_to_permission to direct children"
+target = "desktop-build-13"
+status = "carried"
+upstream = "https://github.com/getpaseo/paseo/issues/12787"
+trial_required = false
+order = 110
+notes = "2026-12-10 Fork 13 carried PR https://github.com/frdminc/paseo/pull/16 @ f32e52e1beeb444e817bedf350dbf27b6d604ce8 (adversary PASS, CI 27/27 executed jobs green; pairs with ADE #1439)."
+
+[[pick]]
+id = "paseo-codex-compact-rejected-input-recovery"
+component = "paseo"
+repo = "frdminc/paseo"
+pr = 17
+expected_head = "8de4d364176981a215bbdfde2a12aef82eb75864"
+intent = "retry Codex turn/start cleanly after native context compaction rejects input"
+target = "desktop-build-13"
+status = "carried"
+trial_required = false
+order = 111
+notes = "2026-12-10 Fork 13 carried PR https://github.com/frdminc/paseo/pull/17 @ 8de4d364176981a215bbdfde2a12aef82eb75864 (operator /steps Option 1; adversary PASS, CI run 48550008849 27/27 executed jobs green)."
+
+[[pick]]
+id = "paseo-stop-hold-inbox-auto-drain"
+component = "paseo"
+repo = "frdminc/paseo"
+pr = 18
+expected_head = "bb77b2d9d4a184b41155553e36495312556f36e0"
+intent = "scope Stop-hold to human prompts while auto-draining non-human peer/system messages on idle (getpaseo/paseo#12576)"
+target = "desktop-build-13"
+status = "carried"
+upstream = "https://github.com/getpaseo/paseo/issues/12576"
+trial_required = false
+order = 112
+notes = "2026-12-10 Fork 13 carried PR https://github.com/frdminc/paseo/pull/18 @ bb77b2d9d4a184b41155553e36495312556f36e0 (operator /steps Option 1; adversary PASS, CI run 48552017228 27/27 executed jobs green)."
+
+[[pick]]
+id = "paseo-soft-steer-queue-readiness"
+component = "paseo"
+repo = "frdminc/paseo"
+pr = 19
+expected_head = "3b282de3124d2545e87d300f3b451e770e523202"
+intent = "4-class cooperative tool-boundary soft-steer scheduler and Plan C queue/readiness API (get_agent_queue, paseo agent queue)"
+target = "desktop-build-13"
+status = "carried"
+trial_required = false
+order = 113
+notes = "2026-12-10 Fork 13 carried PR https://github.com/frdminc/paseo/pull/19 @ 3b282de3124d2545e87d300f3b451e770e523202 (operator /steps Option 1; adversary PASS, CI run 48568587138 27/27 executed jobs green; backward-compatible optional protocol fields, desktop-only)."
+
+[[pick]]
+id = "paseo-github-rest-quota-hygiene"
+component = "paseo"
+repo = "frdminc/paseo"
+pr = 20
+expected_head = "db7bd2257c6524a4c10906b6ae7c22406902963c"
+intent = "ETag caching, default-branch open filter, and 40% REST core reserve pause for fork PR polling (getpaseo/paseo#12922)"
+target = "desktop-build-13"
+status = "carried"
+upstream = "https://github.com/getpaseo/paseo/pull/12930"
+trial_required = false
+order = 114
+notes = "2026-12-10 Fork 13 carried PR https://github.com/frdminc/paseo/pull/20 @ db7bd2257c6524a4c10906b6ae7c22406902963c (adversary PASS, CI run 48584800386 28/28 executed jobs green; covers upstream issue #12922 and PR #12930)."
+
+[[pick]]
+id = "paseo-question-choice-numbering"
+component = "paseo"
+repo = "frdminc/paseo"
+pr = 21
+expected_head = "4924cff44bcbdefc4ca9925cd664d7c964718513"
+intent = "number question choices in the shared QuestionFormCard renderer across desktop and Android"
+targets = ["desktop-build-13", "android-build-13"]
+status = "carried"
+trial_required = false
+order = 115
+notes = "2026-12-10 Fork 13 carried PR https://github.com/frdminc/paseo/pull/21 @ 4924cff44bcbdefc4ca9925cd664d7c964718513 (adversary PASS, CI 28/28 green; shared QuestionFormCard UI so targets desktop-build-13 + android-build-13)."
+
+[[pick]]
+id = "paseo-operator-create-provenance"
+component = "paseo"
+repo = "frdminc/paseo"
+pr = 22
+expected_head = "d879746cf499a2da994ee3b28a9840f34a33c09a"
+intent = "cryptographic desktop operator-create provenance (Ed25519 attestation)"
+target = "desktop-build-13"
+status = "carried"
+trial_required = false
+order = 116
+notes = "2026-12-10 Fork 13 carried PR https://github.com/frdminc/paseo/pull/22 @ d879746cf499a2da994ee3b28a9840f34a33c09a (adversary PASS, CI 29/29 green; safe no-op on Android, desktop-build-13 only)."
+
+[[pick]]
+id = "paseo-title-source-lock-hooks"
+component = "paseo"
+repo = "getpaseo/paseo"
+pr = 11782
+expected_head = "e4199dcba51584215bdd9b26ec0a475ba2310895"
+intent = "lock user-set titles, retain nameHistory, and emit agent.update.after/workspace.update.after title hooks"
+targets = ["desktop-build-13", "android-build-13"]
+status = "carried"
+upstream = "https://github.com/getpaseo/paseo/pull/11782"
+trial_required = false
+order = 120
+notes = "2026-12-10 Fork 13 audit: silently lapsed in Fork 10; restored onto v0.20.3 on frdminc/paseo:restore-title-source-11782 @ fc4fb4156f96b03431f531cc8143e24beac5d4c0 (adversary PASS, operator A2 INCLUDE; relates to Discussion #11626) | rebased upstream PR #11782 MERGEABLE on upstream/main 4f65e6b3c at e4199dcba51584215bdd9b26ec0a475ba2310895 (incl. worktreeManagerPluginId fix)."
+
+[[pick]]
+id = "paseo-git-plugin-install-ref"
+component = "paseo"
+repo = "frdminc/paseo"
+branch = "restore-git-ref-9665"
+expected_head = "df48123e2068a8d7c77691d3d46c104a1e0d62bf"
+intent = "persist the Git install ref for plugin update checks (closes getpaseo/paseo#9663)"
+target = "desktop-build-13"
+status = "carried"
+upstream = "https://github.com/getpaseo/paseo/pull/9665"
+trial_required = false
+order = 121
+notes = "2026-12-10 Fork 13 audit: restored onto v0.20.3 on frdminc/paseo:restore-git-ref-9665 @ df48123e2068a8d7c77691d3d46c104a1e0d62bf after 8-thread review audit (adversary PASS, operator A2 INCLUDE)."
+
+[[pick]]
+id = "paseo-unistyles-3-8-0"
+component = "paseo"
+repo = "getpaseo/paseo"
+pr = 12796
+expected_head = "3f1276bd686815025b6c2b53377faa4b13a9735d"
+intent = "upgrade react-native-unistyles to 3.8.0 across desktop, Android, and Nix lockfiles"
+targets = ["desktop-build-13", "android-build-13"]
+status = "carried"
+upstream = "https://github.com/getpaseo/paseo/pull/12796"
+trial_required = false
+order = 122
+notes = "2026-12-10 Fork 13 audit: restored onto v0.20.3 on frdminc/paseo:restore-unistyles-12796 @ 701328fb083b8f2403c39d3ebd9f6b9c635ebd17 (adversary PASS, operator A2 INCLUDE) | rebased upstream PR #12796 MERGEABLE on upstream/main 4f65e6b3c at 3f1276bd686815025b6c2b53377faa4b13a9735d (incl. toolbar.tsx fix)."
+
+[[pick]]
+id = "paseo-mcp-sourceless-queue-guidance"
+component = "paseo"
+repo = "getpaseo/paseo"
+pr = 12431
+expected_head = "0181e9e9d0322de0d69f981861cc33a341496978"
+intent = "include TOP_LEVEL_QUEUED_PROMPT_GUIDANCE 3-commit Blocker-fix delta from upstream PR #12431"
+target = "desktop-build-13"
+status = "carried"
+upstream = "https://github.com/getpaseo/paseo/pull/12431"
+trial_required = false
+order = 130
+notes = "2026-12-10 Fork 13 audit: base commits carried via paseo-agent-message-queue-defaults (b26c8fc52), but follow-up commits ce661676a..0181e9e9d resolving paseo-bot P2 Blocker were missing from a36 (operator A1 INCLUDE)."
+
+[[pick]]
+id = "paseo-plugin-compile-cache"
+component = "paseo"
+repo = "getpaseo/paseo"
+pr = 12798
+expected_head = "0fd97bbd972e04cdcd6e64c4ad241ee63b913107"
+intent = "parallelize and cache Paseo plugin compilation to cut >2 min daemon startup"
+target = "desktop-build-13"
+status = "carried"
+upstream = "https://github.com/getpaseo/paseo/pull/12798"
+trial_required = false
+order = 131
+notes = "2026-12-10 Fork 13 audit: operator A1 INCLUDE; upstream PR #12798 head refreshed to 0fd97bbd972e04cdcd6e64c4ad241ee63b913107."
+
+[[pick]]
+id = "paseo-startup-skill-sync-links"
+component = "paseo"
+repo = "getpaseo/paseo"
+pr = 8542
+expected_head = "a15dffc90e9d451846f94cb09e7bb2072d474826"
+intent = "leave externally symlinked skill directories untouched during startup skill maintenance (getpaseo/paseo#7700)"
+target = "desktop-build-13"
+status = "carried"
+upstream = "https://github.com/getpaseo/paseo/pull/8542"
+trial_required = false
+order = 132
+notes = "2026-12-10 Fork 13 audit: lapsed pre-Fork 9; operator A1 INCLUDE; upstream PR #8542 head refreshed to a15dffc90e9d451846f94cb09e7bb2072d474826."
+
+[[pick]]
+id = "paseo-attach-json-stream"
+component = "paseo"
+repo = "getpaseo/paseo"
+pr = 12359
+expected_head = "845eb73eb40ddf29187a4c44c329533991684f50"
+intent = "stream JSON from paseo attach --json (clean companion PR for #10122 / #10136)"
+target = "desktop-build-13"
+status = "carried"
+upstream = "https://github.com/getpaseo/paseo/pull/12359"
+trial_required = false
+order = 133
+notes = "2026-12-10 Fork 13 audit: operator A1 INCLUDE; rebased companion PR #12359 supersedes conflicting #10122."
+
+[[pick]]
+id = "paseo-freehand-provider-plugin"
+component = "paseo"
+repo = "getpaseo/paseo"
+pr = 12553
+expected_head = "47361914df0db6a7a438b51362050b26098c3a7e"
+intent = "bundled Microsoft Freehand HTTP+SSE provider plugin"
+target = "desktop-build-13"
+status = "carried"
+upstream = "https://github.com/getpaseo/paseo/pull/12553"
+trial_required = false
+order = 134
+notes = "2026-12-10 Fork 13 audit: operator A2 INCLUDE (supersedes closed #12551)."
+
+[[pick]]
+id = "paseo-dev-home-skill-pin"
+component = "paseo"
+repo = "getpaseo/paseo"
+pr = 7817
+expected_head = "db8f4dd6557e8d12c82d6a91ca3a8f746ebce21d"
+intent = "pin an empty skill selection in dev Paseo homes (scripts/dev-home*)"
+target = "desktop-build-13"
+status = "carried"
+upstream = "https://github.com/getpaseo/paseo/pull/7817"
+trial_required = false
+order = 135
+notes = "2026-12-10 Fork 13 audit: operator A3 INCLUDE (dev-home skill pin alongside #8542)."
+
+[[pick]]
+id = "paseo-client-terminal-subscriptions-12946"
+component = "paseo"
+repo = "getpaseo/paseo"
+pr = 12946
+expected_head = "16f7fc40b25dfe024089a45be6b632efaea01846"
+intent = "preserve client terminal subscriptions across disconnects (fixes getpaseo/paseo#11562)"
+targets = ["desktop-build-13", "android-build-13"]
+status = "carried"
+upstream = "https://github.com/getpaseo/paseo/pull/12946"
+trial_required = false
+order = 136
+notes = "2026-12-10: Option A client terminal-disconnect fix (frdminc:fix/client-terminal-subscriptions-11562 @ 16f7fc40b25dfe024089a45be6b632efaea01846, MERGEABLE on upstream/main 4f65e6b3c); carried in Fork 13 via 502cf935b + c8d6950f6 + 899c1c2a0."
+
+[[pick]]
+id = "paseo-hermes-acp-startup-timeout"
+component = "paseo"
+repo = "frdminc/paseo"
+pr = 30
+expected_head = "95f26c38c0615b2aeae05fda2726fbdb9866eb22"
+intent = "allow Hermes ACP up to 30 seconds to initialize on cold starts"
+target = "desktop-build-14"
+status = "carried"
+upstream = "https://github.com/getpaseo/paseo/pull/10811"
+trial_required = false
+order = 137
+notes = "2026-12-16 Fork 14 carried PR https://github.com/frdminc/paseo/pull/30 @ 95f26c38c0615b2aeae05fda2726fbdb9866eb22 (adversary PASS, CI green, MERGEABLE; reported by Paseo lead fae60843; waiting on the operator to merge onto frdminc/paseo:main for djbclark fork 14). Rebased port of upstream PR 10811, which conflicts with upstream main; replaces the earlier queued desktop-build-13 entry for getpaseo/paseo#10811 @ d7e1b8cbf2ddeae8aca0dcb603e4d4654001691d. vps-hub: verify Hermes after an updated Linux build is deployed (queue 157)."
+
+[[pick]]
+id = "paseo-worktree-setup-callout-paseo-only"
+component = "paseo"
+repo = "frdminc/paseo"
+pr = 25
+expected_head = "4958882db2e31c058ae806dc49c78a39206bbcc0"
+intent = "show the worktree setup callout only for Paseo-owned worktrees"
+targets = ["desktop-build-14", "android-build-14"]
+status = "carried"
+upstream = "https://github.com/getpaseo/paseo/pull/13356"
+trial_required = false
+order = 138
+notes = "2026-12-16 Fork 14 carried PR https://github.com/frdminc/paseo/pull/25 @ 4958882db2e31c058ae806dc49c78a39206bbcc0 (adversary PASS, CI green, MERGEABLE; reported by Paseo lead fae60843; waiting on the operator to merge onto frdminc/paseo:main for djbclark fork 14)."
+
+[[pick]]
+id = "paseo-sidebar-agent-filter"
+component = "paseo"
+repo = "frdminc/paseo"
+pr = 26
+expected_head = "ec03258c67d1d465ff8b4f80cce0e58783044abe"
+intent = "incremental sidebar filter for workspaces and agents"
+targets = ["desktop-build-14", "android-build-14"]
+status = "carried"
+upstream = "https://github.com/getpaseo/paseo/pull/13637"
+trial_required = false
+order = 139
+notes = "2026-12-16 Fork 14 carried PR https://github.com/frdminc/paseo/pull/26 @ ec03258c67d1d465ff8b4f80cce0e58783044abe (adversary PASS, CI green, MERGEABLE; reported by Paseo lead fae60843; waiting on the operator to merge onto frdminc/paseo:main for djbclark fork 14). 2026-12-16: upstream Phase 2 PR getpaseo/paseo#13637 opened (from Discussion getpaseo/paseo#13359)."
+
+[[pick]]
+id = "paseo-mcp-serverid-closed-update"
+component = "paseo"
+repo = "frdminc/paseo"
+pr = 27
+expected_head = "a5f1737d150599a55d4aca7368e79d649e37036d"
+intent = "add serverId to archive_agent/update_agent and load closed sessions for settings updates"
+target = "desktop-build-14"
+status = "carried"
+upstream = "https://github.com/getpaseo/paseo/issues/13354"
+trial_required = false
+order = 140
+notes = "2026-12-16 Fork 14 carried PR https://github.com/frdminc/paseo/pull/27 @ a5f1737d150599a55d4aca7368e79d649e37036d (adversary PASS, CI green, MERGEABLE; reported by Paseo lead fae60843; waiting on the operator to merge onto frdminc/paseo:main for djbclark fork 14). Related upstream: getpaseo/paseo#12952 and #12960 (closed-session settings)."
+
+[[pick]]
+id = "paseo-routed-host-sync"
+component = "paseo"
+repo = "frdminc/paseo"
+pr = 28
+expected_head = "d2f9cac52cb8397308f91f853fb346426c773e2d"
+intent = "sync discovered routed host labels, removals and ephemeral metadata (upstream issue 8862)"
+targets = ["desktop-build-14", "android-build-14"]
+status = "carried"
+upstream = "https://github.com/getpaseo/paseo/pull/8863"
+trial_required = false
+order = 141
+notes = "2026-12-16 Fork 14 carried PR https://github.com/frdminc/paseo/pull/28 @ d2f9cac52cb8397308f91f853fb346426c773e2d (adversary PASS, CI green, MERGEABLE; reported by Paseo lead fae60843; waiting on the operator to merge onto frdminc/paseo:main for djbclark fork 14)."
+
+[[pick]]
+id = "paseo-fork-version-branding"
+component = "paseo"
+repo = "frdminc/paseo"
+pr = 29
+expected_head = "43bfb6f4332b4e7bd6160dd1f60c449428383c47"
+intent = "show the djbclark fork build string everywhere the version is displayed"
+targets = ["desktop-build-14", "android-build-14"]
+status = "carried"
+trial_required = false
+order = 142
+notes = "2026-12-16 Fork 14 carried PR https://github.com/frdminc/paseo/pull/29 @ 43bfb6f4332b4e7bd6160dd1f60c449428383c47 (adversary PASS, CI green, MERGEABLE; reported by Paseo lead fae60843; waiting on the operator to merge onto frdminc/paseo:main for djbclark fork 14). Fork-only; no upstream counterpart."
+
+[[pick]]
+id = "paseo-client-close-heartbeat-crash"
+component = "paseo"
+repo = "frdminc/paseo"
+pr = 32
+expected_head = "48f6d639b912619dea037a41a2f9ec43654b2c7f"
+intent = "stop the Transport not connected crash when a heartbeat fires during client close or swap"
+targets = ["desktop-build-14", "android-build-14"]
+status = "carried"
+upstream = "https://github.com/getpaseo/paseo/pull/13634"
+trial_required = false
+order = 143
+notes = "2026-12-16 Fork 14 fix PR https://github.com/frdminc/paseo/pull/32 @ 48f6d639b912619dea037a41a2f9ec43654b2c7f, squash-merged to frdminc/paseo:main as 4dd498219 (CI 30/30, adversary PASS; reported by Paseo lead fae60843). Fixes the bigmac RootErrorBoundary crash in DaemonClient.close() and useClientActivity. Upstream issue getpaseo/paseo#13629."
+
+[[pick]]
+id = "paseo-upstream-invalid-session-mode-drop"
+component = "paseo"
+repo = "getpaseo/paseo"
+commit = "657e94e8ebcb6fe50040cacfe29050bfad94b9bd"
+intent = "backport: a queued message whose sessionMode the agent does not list is dropped alone instead of blocking every later delivery to that agent (getpaseo/paseo#12768)"
+target = "desktop-build-14"
+status = "dropped"
+upstream = "https://github.com/getpaseo/paseo/pull/12797"
+trial_required = false
+order = 144
+notes = "2026-12-17 LEAD djbclark-ade 62c08694: merged on upstream main (657e94e8e), not in v0.21.1 (fork 13 base), v0.21.5 or frdminc/paseo main 2f2070adc. Closes a residual up-arrow case: a failed dispatch holds the whole inbox, peer messages included. Drop once a release that contains it becomes the fork base. Owner: Paseo lead fae60843. | dropped 2026-12-17: superseded by the fork cherry-pick frdminc/paseo#33 (paseo-fork-cherry-pick-12797-invalid-session-mode), merged to frdminc/paseo:main as 567f89c3b; applying both would double-pick the same change."
+
+[[pick]]
+id = "paseo-upstream-durable-agent-subscriptions"
+component = "paseo"
+repo = "getpaseo/paseo"
+commit = "b97d21a7dfac3c1035f13ea607c42ca8d6def5b4"
+intent = "backport: replace notifyOnFinish with durable agent subscriptions that survive daemon restarts (getpaseo/paseo#13335)"
+target = "desktop-build-14"
+status = "dropped"
+upstream = "https://github.com/getpaseo/paseo/pull/13335"
+trial_required = true
+order = 145
+notes = "2026-12-17 LEAD djbclark-ade 62c08694: merged upstream 2026-12-14, upstream main only (not in v0.21.5, not in frdminc/paseo main 2f2070adc). Large change to finish notifications, so trial_required until the Paseo lead (fae60843) trial-picks it onto the Fork 14 base; relates to the getpaseo/paseo#12787 stale finish-subscription problem in AGENTS.md order 10. Drop once a release that contains it becomes the fork base. | dropped 2026-12-17 (deferred, operator /steps via the djbclark-ade lead): it comes in with the next upstream rebase, so Fork 14 does not trial-pick it."
+
+[[pick]]
+id = "paseo-fork-cherry-pick-12797-invalid-session-mode"
+component = "paseo"
+repo = "frdminc/paseo"
+pr = 33
+expected_head = "cf30ec5813f7d359dc127f84d8ff2ae6b2e5a708"
+intent = "cherry-pick of upstream #12797: a queued message whose sessionMode the agent does not list is dropped alone instead of blocking every later delivery (getpaseo/paseo#12768)"
+target = "desktop-build-14"
+status = "carried"
+upstream = "https://github.com/getpaseo/paseo/pull/12797"
+trial_required = false
+order = 146
+notes = "2026-12-17 Fork 14 fix PR https://github.com/frdminc/paseo/pull/33 @ cf30ec5813f7d359dc127f84d8ff2ae6b2e5a708, merged to frdminc/paseo:main as 567f89c3b. Replaces the upstream-commit backport paseo-upstream-invalid-session-mode-drop (dropped). Drop once a release that contains upstream #12797 becomes the fork base."
+
+[[pick]]
+id = "paseo-dispatch-failure-human-only-hold-retry"
+component = "paseo"
+repo = "frdminc/paseo"
+pr = 34
+expected_head = "6dbb999d1016afa2bab29a7773cf92aa82d7afe4"
+intent = "hold only human prompts on dispatch failure and retry non-human peer/system messages with bounded backoff (5 s, 15 s, 45 s) plus a sender notice"
+target = "desktop-build-14"
+status = "carried"
+upstream = "https://github.com/getpaseo/paseo/pull/13738"
+trial_required = false
+order = 147
+notes = "2026-12-17 Fork 14 fix PR https://github.com/frdminc/paseo/pull/34 @ 6dbb999d1016afa2bab29a7773cf92aa82d7afe4, merged to frdminc/paseo:main as daee5fad2. Fixes dispatch-failure stranding of peer messages in delivery.ts (docs/agent-operations-roadmap.md Plan C open item 2). Upstream PR getpaseo/paseo#13738 is open."
+
+[[pick]]
+id = "paseo-send-system-origin"
+component = "paseo"
+repo = "frdminc/paseo"
+pr = 35
+expected_head = "c5669ad73c3a9a9598b7a8ca85d444f0fb1b39e7"
+intent = "non-human system origin for sends with no sending agent: paseo send --origin <label>, PASEO_SEND_ORIGIN and MCP origin, so scripts, launchd and Hermes sends are not Stop-held"
+target = "desktop-build-14"
+status = "carried"
+upstream = "https://github.com/getpaseo/paseo/pull/13740"
+trial_required = false
+order = 148
+notes = "2026-12-17 Fork 14 feature PR https://github.com/frdminc/paseo/pull/35 @ c5669ad73c3a9a9598b7a8ca85d444f0fb1b39e7, merged to frdminc/paseo:main as bf0ec3e4b. Precedence: explicit --origin, then PASEO_AGENT_ID, then PASEO_SEND_ORIGIN, then human. Plan C open item 1; ADE senders adopt the flag after it ships. Upstream PR getpaseo/paseo#13740 is open."
+
+[[pick]]
+id = "paseo-system-origin-send-audit-log"
+component = "paseo"
+repo = "frdminc/paseo"
+pr = 36
+expected_head = "0a5da0042cc697afaccd45d5751ddeb4f87b5d35"
+intent = "audit-log every system-origin (non-human, --origin) send in daemon.log, so a script, launchd or Hermes send that skips the Stop-hold leaves a trace"
+target = "desktop-build-14"
+status = "carried"
+upstream = "https://github.com/getpaseo/paseo/pull/13740"
+trial_required = false
+order = 149
+notes = "2026-12-17 Fork 14 follow-up PR https://github.com/frdminc/paseo/pull/36 @ 0a5da0042cc697afaccd45d5751ddeb4f87b5d35, merged to frdminc/paseo:main as 2e5955cab; pairs with #35. Mirrored into upstream PR getpaseo/paseo#13740 (39690335c)."
+
+[[pick]]
+id = "paseo-soft-steer-class3-600s-paired-host"
+component = "paseo"
+repo = "frdminc/paseo"
+pr = 37
+expected_head = "569ce0cc454c430238cc4ab03bc528f951f2a817"
+intent = "Class 3 queued peer messages soft-steer at the next tool boundary after 600 s (maxQueueWaitMs override; null keeps one queue-only); an omitted class on a non-human peer send defaults to Class 3; authenticated paired-host peers get class-based promotion floored at Class 1 (120 s, see order 151); cloud/nats/holepunch/github stay queue-only"
+target = "desktop-build-14"
+status = "carried"
+upstream = "https://github.com/getpaseo/paseo/pull/13742"
+trial_required = false
+order = 150
+notes = "2026-12-17 operator ruling (Class 3 soft-steers after 10 min). Fork 14 feature PR https://github.com/frdminc/paseo/pull/37 @ 569ce0cc454c430238cc4ab03bc528f951f2a817, merged to frdminc/paseo:main as b376327b1; live two-daemon proof 10m17s, interruptCount=0 (fae60843 report on mac). ADE doorbell side: frdminc/djbclark-ade#1513. Upstream PR getpaseo/paseo#13742 carries it as bd142b7dd (that PR's head is now ed463cda, which already includes the cross-host cap). DO NOT cut desktop build 14 with this pick alone: as merged, a paired host can trigger an immediate soft-steer via Class 0 or maxQueueWaitMs 0; carry paseo-cross-host-peer-120s-floor (frdminc/paseo#38, order 151, merged 82ec7635e) with it."
+
+[[pick]]
+id = "paseo-cross-host-peer-120s-floor"
+component = "paseo"
+repo = "frdminc/paseo"
+pr = 38
+expected_head = "039332041fdcacc5f7605d2d69c3e711ed746a9c"
+intent = "Class 0 stays local-only: an agent-message or agent-notification with source.serverId set (a paired cross-host peer) waits at least 120 s (Class 1) before a soft-steer, across wait resolution, steer eligibility, soft-steer metadata, SQLite restore and the admit() immediate-steer shortcut; maxQueueWaitMs null still opts out, longer waits are kept, bad values fail closed"
+target = "desktop-build-14"
+status = "carried"
+upstream = "https://github.com/getpaseo/paseo/pull/13742"
+trial_required = false
+order = 151
+notes = "2026-12-17, frdminc/djbclark-ade#1512 constraint (Class 0 strictly local-only, paired cross-host peers floored at Class 1). Fork PR https://github.com/frdminc/paseo/pull/38 @ 039332041fdc, merged to frdminc/paseo:main as 82ec7635e (fae60843 report on mac; independent adversary PASS, no findings; CI green apart from an unrelated Windows PTY flake and a macOS server-tests job cancelled for lack of a runner). Must ship together with paseo-soft-steer-class3-600s-paired-host (order 150). Upstream getpaseo/paseo#13742 head ed463cda already includes this cap."

@@ -46,7 +46,7 @@ DEFAULTS: dict[str, Any] = {
         "order": ["claude", "codex"],
         "since": "2026-10-26",
         "reason": (
-            "djbclark 2026-10-26: Fable is the top frontier coding model; "
+            "djbclark 2026-10-26: Fable (Mythos 5.2 from 2026-12-06, same model) is the top frontier coding model; "
             "codex astra is the acclaimed second"
         ),
     },
@@ -57,7 +57,7 @@ DEFAULTS: dict[str, Any] = {
                 r"(claude-[a-z]+-[0-9][\w.\[\]-]*|opus|sonnet|haiku|fable)$"
             ),
             "roles": {
-                "frontier": "claude-fable-5-2",
+                "frontier": "claude-mythos-5-2",
                 "judgment": "claude-opus-5-5",
                 "everyday": "claude-sonnet-5-5",
                 "bulk": "claude-haiku-5-5",
@@ -94,6 +94,10 @@ DEFAULTS: dict[str, Any] = {
         },
     },
     "model": {
+        "claude-mythos-5-2": {
+            "vendor": "claude",
+            "display": "Mythos 5.2",
+        },
         "claude-fable-5-2": {
             "vendor": "claude",
             "alias": "fable",
@@ -120,6 +124,7 @@ DEFAULTS: dict[str, Any] = {
         "gpt-6-luna": {"vendor": "codex", "display": "GPT-6 Luna"},
     },
     "former": {
+        "claude-fable-5-2": {"vendor": "claude", "last_role": "frontier", "until": "2026-12-06"},
         # Fable 5.1 held `frontier` until Fable 5.2 replaced it (operator 2026-11-13); classify() still knows the id.
         "claude-fable-5-1": {"vendor": "claude", "last_role": "frontier", "until": "2026-11-13"},
     },

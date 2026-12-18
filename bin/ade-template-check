@@ -103,6 +103,8 @@ PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("Authorization header", re.compile(_AUTH, re.I)),
     ("credential in a URL query", re.compile(_QUERY, re.I)),
     ("PEM block", re.compile(r"-----BEGIN")),
+    ("NATS NKey seed", re.compile(r"(?<![A-Za-z0-9])S[UAONCX][A-Z2-7]{56}(?![A-Za-z0-9])")),
+    ("NATS user JWT block", re.compile(r"-----BEGIN NATS USER JWT-----")),
     ("password=", re.compile(r"password=\S+", re.I)),
     ("api_key=", re.compile(r"api_key=\S+", re.I)),
     ("token=", re.compile(r"(?<![A-Za-z_])token=(?!" + _MASKED + r"|" + _ENVREF + r")\S+", re.I)),

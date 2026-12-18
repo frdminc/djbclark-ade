@@ -1,0 +1,2 @@
+### Fixed
+- Stopped `bin/ade-pi-stuck` and `bin/ade-supervisor-scan` from flapping false `"has no quota mapping"` alerts when a known mapped account (such as `opencode-go-djbclark`) is transiently omitted from a partial `aiuse` snapshot: classified mapped-but-absent accounts separately in `unread_mapped` (leaving bare sub-account prefixes and unlisted providers in `unmapped`) and applied a 3-scan consecutive-miss hysteresis threshold (`ADE_SUPERVISOR_UNREAD_THRESHOLD`) in `ade-supervisor-scan` before alerting (#1452).

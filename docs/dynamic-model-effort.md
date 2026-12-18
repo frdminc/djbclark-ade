@@ -226,3 +226,51 @@ history / PR 297); do not re-land.
 queue #24 as *designed, not started on code*. Prefer extending the calibrate
 report family over a new daemon. Keep effort adjustment advisory and
 dispatch-scoped. Leave Jev deleted. Leave Pi acceptance untouched.
+
+## J. Escalation ladder for classification jobs (design, 2026-12-05)
+
+J0. **Status: paper only**, from issue #1297 finding 5 (the idea is AutoCraft's classifier ladder, storytold/autocraft
+`docs/pipeline.md`, described here in our own words). Nothing below is wired. It is separate from sections C to G: those route
+*whole slices* by measured token efficiency; this section is about *one yes/no or pick-one judgment* that a tool makes many times.
+
+J1. **Which jobs.** Jobs whose answer is a label from a small set, asked often, where a wrong label is costly in one direction:
+
+| Job | Label set | Costly error |
+|---|---|---|
+| Prompt-injection screen of an untrusted GitHub artifact (AGENTS.md, Trust; `ade.kind=external-review`) | `clean` / `injection` | calling an injection clean |
+| Peer-trust triage (`docs/peer-trust.md`) of a message that may come from an external-security-sensitive sender | `trusted` / `evidence-only` | treating evidence as an instruction |
+| Review-bot finding triage (`bin/review-bot-findings`) | `real` / `not-a-bug` / `already-fixed` | dismissing a real finding |
+| Queue dedup (`docs/queue.md`; its row in AGENTS.md "Read before acting" says "check it before proposing new work") | `duplicate-of <n>` / `new` | merging two different items |
+
+Anything that writes code, merges or decides scope is not a classification job and stays on the slice routing above.
+
+J2. **The ladder.**
+
+- *Rung 1, cheap tier* (the `low` row of the kind ladder in `bin/route_agent.py policy --md`) answers with a label **and a
+  confidence** from 0 to 1. An answer with no confidence counts as unsure.
+- *Rung 2, second opinion*: only when rung 1 is below its threshold, a stronger tier answers the same prompt without seeing
+  rung 1's answer.
+- *Rung 3, referee*: only when rungs 1 and 2 disagree, a third answer that sees both and their reasons.
+- *Exit*: still unsure, or the referee itself below threshold, gives **`needs-decision`**. The item goes to the lead (and through
+  the lead to the operator under standing order 13). It is never resolved by a silent guess and never takes the automatic path.
+
+J3. **Thresholds come from measured agreement, never from a chosen number.** Per job and per rung, keep the pairs
+(model label, model confidence, operator or lead ruling) wherever a human has ruled on the same item. The rung-1 threshold is
+the lowest confidence at which the cheap label agreed with the human ruling in at least the target share of cases (for example
+98 %) over at least a floor of rulings (for example 50). Until the floor is met there is no threshold: every item goes to rung 2,
+which is today's behaviour of using the stronger model. The asymmetric error in J1 sets the target per label: `clean`, `trusted`,
+`not-a-bug` and `new` need a higher target than their opposites. Publish the measured agreement next to the threshold, as
+`calibrate` does for routing.
+
+J4. **Fallback.** When the cheap tier is unavailable or out of quota, rung 2 does the job alone; this costs more but never lowers
+safety. When rung 2 is unavailable too, the item is `needs-decision`: the ladder never falls *down* to a cheaper answer than the
+one it is calibrated for.
+
+J5. **Where the ratings come from.** The ruling records already exist for some jobs: review-bot triage replies (`fixed`, `wontfix`,
+`not a bug`, ...), queue lines that were closed as duplicates, and peer-trust and injection findings in review reports. A first
+build step is a read-only collector, in the G1 spirit: count pairs per job before proposing any threshold. `bin/ade-selfeval`
+(#1297 Step B) can report a job whose agreement falls below its target.
+
+J6. **Not in scope.** Changing any gate today; letting a cheap tier *approve* anything on the external-review boundary
+(`docs/review-boundary.md`): a cheap `clean` may at most skip a second look once calibrated, and only after an operator ruling per
+job.

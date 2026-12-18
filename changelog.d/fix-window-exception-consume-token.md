@@ -1,0 +1,2 @@
+### Fixed
+- The per-session window exception ledger is stricter (adversary notes on #1325): `consume` and the ledger fold take a `consumed` line only after a `reserved` one carrying the same handoff token (a still-`approved` exception can no longer be spent without a handoff), `_events` skips an absurdly nested forged line instead of letting `RecursionError` escape every reader, and the handoff's settle step fails closed on any ledger error as its docstring promised (`bin/ade_window_exception.py`, `bin/ade_self_session.py`, `docs/context-hygiene.md`) (#1333).

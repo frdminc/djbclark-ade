@@ -683,11 +683,41 @@ def test_pick_system_argv_darwin_vs_linux():
     row = {
         "system_argv": ["apt-get", "install", "-y", "git"],
         "system_argv_darwin": ["brew", "install", "git"],
+        "system_argv_arch": ["pacman", "-S", "--noconfirm", "--needed", "git"],
     }
-    assert ai.pick_system_argv(row, system="Linux") == ["apt-get", "install", "-y", "git"]
+    assert ai.pick_system_argv(row, system="Linux", distro_family="") == ["apt-get", "install", "-y", "git"]
+    assert ai.pick_system_argv(row, system="Linux", distro_family="arch") == [
+        "pacman", "-S", "--noconfirm", "--needed", "git",
+    ]
+    assert ai.pick_system_argv({"system_argv": ["apt-get", "x"]}, system="Linux", distro_family="arch") == [
+        "apt-get", "x",
+    ]
     assert ai.pick_system_argv(row, system="Darwin") == ["brew", "install", "git"]
     assert ai.pick_system_argv({"system_argv": ["apt-get", "x"]}, system="Darwin") == ["apt-get", "x"]
-    assert ai.pick_system_argv({}, system="Linux") is None
+    assert ai.pick_system_argv({}, system="Linux", distro_family="arch") is None
+
+
+def test_linux_distro_family_detects_arch_and_omarchy(tmp_path):
+    os_rel = tmp_path / "os-release"
+    os_rel.write_text('ID=omarchy\nID_LIKE="arch"\nPRETTY_NAME="Omarchy"\n')
+    assert ai.linux_distro_family(os_rel) == "arch"
+
+    os_rel.write_text("ID=arch\n")
+    assert ai.linux_distro_family(os_rel) == "arch"
+
+    os_rel.write_text("ID=ubuntu\nID_LIKE=debian\n")
+    assert ai.linux_distro_family(os_rel) is None
+
+    assert ai.linux_distro_family(tmp_path / "missing") is None
+
+
+def test_catalog_has_arch_pacman_recipes_for_core_linux_tools():
+    cat = ai.load_catalog()
+    by_id = {c["id"]: c for c in cat.components}
+    assert by_id["git"].get("system_argv_arch") == ["pacman", "-S", "--noconfirm", "--needed", "git"]
+    assert by_id["gh"].get("system_argv_arch") == ["pacman", "-S", "--noconfirm", "--needed", "github-cli"]
+    assert by_id["node"].get("system_argv_arch") == ["pacman", "-S", "--noconfirm", "--needed", "nodejs", "npm"]
+    assert by_id["npm"].get("system_argv_arch") == ["pacman", "-S", "--noconfirm", "--needed", "nodejs", "npm"]
 
 
 def test_apply_dry_run_default_and_system_preview(tmp_path):
@@ -2256,3 +2286,78 @@ def test_doctor_missing_pi_extension_fails_and_scoped_doctor_skips_it(tmp_path):
                        runner=lambda argv, cwd: subprocess.CompletedProcess(argv, 0, "", ""),
                        wiring_home=home)
     assert not any(o.id == "pi-extension-paths" for o in obs)
+
+
+@pytest.mark.parametrize(
+    ("system", "platforms", "cls", "expected"),
+    [
+        ("Darwin", ["mac"], "offered", True),
+        ("Linux", ["mac"], "offered", False),
+        ("Linux", ["mac"], "hard", False),
+        ("Linux", ["mac", "linux"], "hard", True),
+        ("Linux", [], "offered", True),
+        ("Darwin", ["linux"], "offered", False),
+    ],
+)
+def test_expected_on_host_honours_platforms(monkeypatch, system, platforms, cls, expected):
+    """A component whose `platforms` excludes this OS is never expected (so never a doctor gap)."""
+    monkeypatch.setattr(ai.platform, "system", lambda: system)
+    row = {"id": "x", "class": cls, "chosen": True, "platforms": platforms}
+    assert ai.expected_on_host(row) is expected
+
+
+def test_absent_platforms_key_is_unrestricted(monkeypatch):
+    monkeypatch.setattr(ai.platform, "system", lambda: "Linux")
+    assert ai.expected_on_host({"id": "x", "class": "offered", "chosen": True}) is True
+
+
+def test_mac_only_rows_do_not_fail_doctor_on_linux(monkeypatch):
+    """The Rex rows are chosen and mac-only: on Linux they are not probed and not required."""
+    monkeypatch.setattr(ai.platform, "system", lambda: "Linux")
+    by_id = {c["id"]: c for c in ai.load_catalog(root=REPO).components}
+    for cid in ("rex", "rex-server", "antigravity-cli"):
+        row = by_id[cid]
+        assert row["platforms"] == ["mac"]
+        assert not ai.expected_on_host(row)
+        obs = ai.observe_component(row, root=REPO)
+        assert obs.status == "unchosen"
+        assert "platforms=['mac']" in obs.detail
+    monkeypatch.setattr(ai.platform, "system", lambda: "Darwin")
+    assert ai.expected_on_host(by_id["rex"]) and ai.expected_on_host(by_id["rex-server"])
+    # update-plan is catalog policy only: it still lists the chosen rows on any OS.
+    monkeypatch.setattr(ai.platform, "system", lambda: "Linux")
+    assert ai.expected_installed(by_id["rex"])
+    plan = {s["id"]: s for s in ai.plan(ai.load_catalog(root=REPO))}
+    assert plan["rex"]["action"] == "skip" and "excludes this machine" in plan["rex"]["reason"]
+
+
+def test_update_yes_skips_platform_excluded_row(tmp_path, monkeypatch):
+    """A row whose platforms excludes this OS must never get its update_argv run (adversary, #1300)."""
+    monkeypatch.setattr(ai.platform, "system", lambda: "Linux")
+    root = _fixture_root(tmp_path)
+    catalog = ai.load_catalog(root=root)
+    row = {c["id"]: c for c in catalog.components}["tool-a"]
+    row["platforms"] = ["mac"]
+    row["probe_argv"] = ["definitely-not-a-binary-xyz", "--version"]
+    run, calls = _update_run_spy()
+    report, rc = ai.apply_updates(catalog, dry_run=False, run=run, state_path=tmp_path / "updates.json")
+    assert rc == 0
+    assert calls == []
+    entry = {e["id"]: e for e in report["components"]}["tool-a"]
+    assert entry["action"] == "skip-not-installed"
+    assert "excludes this machine" in entry["reason"]
+
+
+def test_unrecognised_host_does_not_skip_every_component(monkeypatch):
+    monkeypatch.setattr(ai.platform, "system", lambda: "FreeBSD")
+    assert ai.expected_on_host({"id": "x", "class": "hard", "platforms": ["mac", "linux"]}) is True
+
+
+@pytest.mark.parametrize("bad", [["Mac"], ["macos"], ["darwin"], ["Linux"], ["mac", "windows"]])
+def test_catalog_rejects_unknown_platform_names(tmp_path, bad):
+    root = _fixture_root(tmp_path)
+    path = root / "config" / "install.toml"
+    text = path.read_text().replace('platforms = ["mac", "linux"]', f"platforms = {json.dumps(bad)}", 1)
+    path.write_text(text)
+    with pytest.raises(Exception, match="platforms must be drawn from"):
+        ai.load_catalog(root=root)

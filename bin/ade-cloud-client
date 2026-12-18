@@ -1,0 +1,15 @@
+#!/usr/bin/env node
+"use strict";
+// Node >=22.0-compatible launcher: loads the ESM module under lib/ade-cloud/package.json ("type": "module")
+// without relying on Node >=22.7 extensionless module-syntax detection.
+const path = require("node:path");
+const { pathToFileURL } = require("node:url");
+
+const entryUrl = pathToFileURL(path.resolve(__dirname, "../lib/ade-cloud/client-cli.js")).href;
+import(entryUrl)
+  .then((m) => m.runCliAndExit(process.argv.slice(2)))
+  .catch((err) => {
+    process.stdout.write(`${JSON.stringify({ ok: false, error: err?.message || "client error" })}\n`, () => {
+      process.exitCode = 1;
+    });
+  });

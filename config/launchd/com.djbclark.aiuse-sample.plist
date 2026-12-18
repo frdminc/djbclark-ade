@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Template: `ade-sched install` replaces __HOME__ and __STATE__ (the log dir).
+     Linux hosts only. A Mac runs aiuse's own launchd job (frdminc/aiuse packaging/launchd/com.djbclark.aiuse.plist,
+     the same `aiuse sample` every 180 s). Without this job on a Linux lead host, `aiuse --available` serves an
+     ageing cache and `bin/route_agent.py plan` reads it as stale (2026-12-17: vps-hub after the bigmac evacuation). -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.djbclark.aiuse-sample</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__HOME__/.local/bin/aiuse</string>
+    <string>sample</string>
+  </array>
+  <key>StartInterval</key><integer>180</integer>
+  <key>RunAtLoad</key><true/>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>__HOME__/.local/bin:/run/current-system/sw/bin:/usr/local/bin:/usr/bin:/bin</string>
+  </dict>
+  <key>StandardOutPath</key><string>__STATE__/aiuse-sample.log</string>
+  <key>StandardErrorPath</key><string>__STATE__/aiuse-sample.log</string>
+</dict>
+</plist>

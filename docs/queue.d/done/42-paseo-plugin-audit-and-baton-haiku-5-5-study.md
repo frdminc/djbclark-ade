@@ -1,0 +1,5 @@
+---
+id: 42
+status: done
+---
+**Paseo plugin audit and Baton/Haiku 5.5 study** (former Carried 124, 119; 2026-11-25, operator `/steps` rulings): audited all 42 unique Paseo plugins (25 running across 23 Helpers / ~1,351 MiB RSS, 2 failed, 11 disabled, 4 empty disk dirs) and Baton's writer telemetry (1,729 `[Handoff writer]` Haiku 5.5 low records, 895 starts/7d, 0 `continuedAgentId`, 0 verified current-version continuations across 7,064 Claude + 61 Codex transcripts); disabled `baton` (preserving `~/.local/state/baton/handoffs/`), `tell-agent`, `paseo-cafe`, `paseo-chat-polish`, and `paseo-switcher`, removed the 4 empty remnant dirs under `~/.paseo/plugins/` (`agents-dash-list`, `agents-history`, `paseo-asks`, `paseo-continuity`; preserving `~/.paseo/plugin-data/agents-history`), kept `pr-radar` enabled pending Paseo `0.17.x` compatibility (`frdminc/paseo-plugins-omercnet` / `omercnet/paseo-plugins#666`), kept the 12 core/ADE plugins and 9 `ADOPT` candidates, and kept Haiku 5.5 low on existing `bulk`/r32 + `mechanical`/r30 routes for bounded extract/format/status-prose work with no routing code changes.

@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+"""ade-verify-message — verify an item-24 signed agent message envelope fail-closed.
+
+Reads strict UTF-8 signed envelope JSON from stdin and binds acceptance to --expected-to
+(and optional --expected-inbox). Exit 0 emits verified metadata (and payload unless --no-payload).
+Non-zero emits payload-free failure metadata with failure_class in
+{version, alg, key, provenance, recipient, expiry, replay, hash, signature, audit}.
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ade_sign
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="ade-verify-message", description=__doc__)
+    p.add_argument("--expected-to", required=True, help="Trusted receiving endpoint id (must match envelope to.id)")
+    p.add_argument("--expected-inbox", default=None, help="Optional expected inbox (must match envelope to.inbox)")
+    p.add_argument("--skew", type=int, default=ade_sign.DEFAULT_SKEW_SEC, help="Clock skew tolerance in seconds")
+    p.add_argument("--no-payload", action="store_true", help="Omit payload from verified stdout JSON")
+    a = p.parse_args(argv)
+    try:
+        raw = ade_sign.read_bounded_stdin()
+    except ade_sign.SignError as exc:
+        try:
+            ade_sign.append_audit(
+                ade_sign.default_audit_log(),
+                op="verify-message",
+                ok=False,
+                failure_class=exc.failure_class,
+            )
+        except ade_sign.SignError:
+            return ade_sign.emit_json({"ok": False, "failure_class": "audit", "reason": "audit log unavailable"}, 1)
+        return ade_sign.emit_json(
+            {
+                "ok": False,
+                "failure_class": exc.failure_class,
+                "reason": exc.message,
+                "claimed_key_id": None,
+                "claimed_provenance": None,
+                "nonce": None,
+            },
+            1,
+        )
+
+    ok, result = ade_sign.verify_message(
+        raw,
+        expected_to=a.expected_to,
+        expected_inbox=a.expected_inbox,
+        skew_sec=a.skew,
+        include_payload=not a.no_payload,
+    )
+    return ade_sign.emit_json(result, 0 if ok else 1)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

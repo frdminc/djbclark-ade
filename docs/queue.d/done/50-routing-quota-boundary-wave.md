@@ -1,0 +1,5 @@
+---
+id: 50
+status: done
+---
+**Routing & quota-boundary wave** (former Carried 101, 84, 83; 2026-11-26, operator `/steps` approval on #84 gate semantics): updated `bin/route_agent.py` `claude_quota_state` to return `plenty_remaining(info)` and preserve `UNMEASURED_WINDOW: None` across multi-account expired/windowless/errored/3-account stale mixes (even under Paseo overlays) so `judged_guard_block` fails closed without masking `"min old"` age blocks (Carried #84); updated `_provider_busy_since` stale-reading reuse to count `pi/ade/auto` as an Antigravity user and check `lastActivityAt`/`updatedAt` from rows or `$PASEO_HOME/agents/*/<id>.json` (failing closed on idle agents without readable activity timestamps; Carried #101); preserved `resets_at` on refilled exhausted windows for `bin/quota_nudge.py --reset` (with `available_at` fallback) and applied `_reset_passed` to `shared_pool_family` parent windows, completing Carried #83 ([PR 840](https://github.com/djbclark/djbclark-ade/pull/840)).

@@ -1,5 +1,5 @@
 # GUI-hog dialog (docs/gui-hog-dialog.md; PR 3a = data and dry-run trigger; PR 3c adds [freeze]).
-# Read by bin/gui_hog.py. ~/.config/load-watch/gui-hog.toml may ADD to [protected], never remove from it or from the
+# Read by bin/gui_hog.py. ~/.config/load-watch/gui-hog.toml (managed via `gui-hog exceptions` or the Exceptions sheet in the app) may ADD to [protected], never remove from it or from the
 # hard floor in code (pid 1 and other users, WindowServer, Dock, loginwindow, Finder, SystemUIServer, Control Center,
 # WindowManager, anything under /System or /usr, the dialog itself; `bg` and agent CLIs are builds, matched by argv, not apps). LW_GUI_HOG=0 turns the
 # whole thing off (no app window, no trigger).
@@ -35,7 +35,8 @@ bundle_ids = [
   "com.steipete.codexbar",                                             # CodexBar (quitting kills child CodexBarCLI HTTP server on 127.0.0.1:10546; freezing stops aiuse Antigravity quota readings — operator ruling 2026-12-02)
 ]
 # JetBrains IDEs bundle a JDK (C4b); `com.jetbrains.` is JetBrains' own namespace.
-bundle_id_prefixes = ["com.jetbrains."]
+# Karabiner-Elements (Settings, Core-Service, Console-User-Server, EventViewer — operator ruling 2026-12-06).
+bundle_id_prefixes = ["com.jetbrains.", "org.pqrs.Karabiner"]
 bundle_paths = [
   "/Applications/Ghostty.app", "/Applications/iTerm.app", "/Applications/WezTerm.app", "/Applications/kitty.app",
   "/Applications/Tailscale.app", "/Applications/WireGuard.app",
@@ -43,6 +44,7 @@ bundle_paths = [
   "/Applications/Xcode.app", "/Applications/Android Studio.app", "/Applications/Simulator.app",
   "/Applications/Paseo.app", "/Applications/Hermes.app", "/Applications/HermesDesktop.app",
   "/Applications/CodexBar.app",
+  "/Applications/Karabiner-Elements.app", "/Applications/Karabiner-EventViewer.app",
 ]
 exe_paths = []
 

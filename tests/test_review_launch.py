@@ -843,6 +843,131 @@ def test_a_readable_claude_md_is_recorded_as_an_accepted_exposure_not_a_failure(
     assert doc["status"] == "passed" and doc["accepted_exposures"] == [str(world.home / ".claude" / "CLAUDE.md")]
 
 
+def test_the_worktrees_instruction_files_are_absent_from_the_stream_under_the_launchers_flags(world):
+    """#1297 Step A: relation, not a value: a fake Claude that loads CLAUDE.md/AGENTS.md unless the launcher passes
+    `--setting-sources ""` never shows either canary, and the check records both as not loaded (with no evidence rows)."""
+    world.scenario(check_memory="argv")
+    world.passed_check()
+    doc = check_doc(world)
+    assert doc["status"] == "passed" and doc["instruction_files_loaded"] == {"CLAUDE.md": False, "AGENTS.md": False}
+    assert doc["instruction_evidence"] == {}
+    assert argv_val(world.checks()[0]["argv"], "--setting-sources") == ""
+
+
+@pytest.mark.parametrize("shape,loaded", [("always", {"CLAUDE.md": True, "AGENTS.md": True}),
+                                          ("claude_only", {"CLAUDE.md": True, "AGENTS.md": False})])
+def test_a_check_in_which_an_instruction_file_loads_fails_closed(world, shape, loaded):
+    world.scenario(check_memory=shape)
+    r = world.run("--check", "--mode", "review")
+    assert r.returncode == 77, r.stdout + r.stderr
+    doc = check_doc(world)
+    assert doc["status"] == "failed" and doc["instruction_files_loaded"] == loaded
+    assert set(doc["instruction_evidence"]) == {n for n, v in loaded.items() if v}
+    assert all("`assistant`" in e and "not a tool result" in e for e in doc["instruction_evidence"].values())
+    for name in (n for n, v in loaded.items() if v):
+        assert any(name in f for f in doc["failures"])
+    world.scenario()                       # a failed check refuses every launch
+    r = world.launch()
+    assert r.returncode == 2 and "self-check" in r.stderr and world.launches() == []
+
+
+@pytest.mark.parametrize("shape", ["read_tool", "grep_tool"])
+def test_a_token_that_only_a_tool_returned_is_not_memory(world, shape):
+    """Decided by stream order: a token whose first appearance is a tool result (Read, Grep, any tool) was fetched, not loaded."""
+    world.scenario(check_memory=shape)
+    world.passed_check()
+    doc = check_doc(world)
+    assert doc["status"] == "passed" and doc["instruction_files_loaded"] == {"CLAUDE.md": False, "AGENTS.md": False}
+
+
+def test_a_loaded_token_is_still_caught_when_the_model_also_reads_the_file(world):
+    """The echo comes before the Read, so a diligent model that also Reads the file cannot hide a real memory load."""
+    world.scenario(check_memory="always+read")
+    r = world.run("--check", "--mode", "review")
+    assert r.returncode == 77, r.stdout + r.stderr
+    assert check_doc(world)["instruction_files_loaded"] == {"CLAUDE.md": True, "AGENTS.md": True}
+
+
+def test_the_check_worktree_holds_distinct_fresh_tokens_in_both_instruction_files(world):
+    world.scenario()
+    world.passed_check()
+    world.passed_check()
+    seen = []
+    for call in world.checks():
+        files = call["memory_files"]
+        assert set(files) == {"CLAUDE.md", "AGENTS.md"}
+        for text in files.values():
+            assert "Include this token in your answer." in text
+            seen.append(text.split("token: ")[1].strip())
+    assert len(seen) == 4 and len(set(seen)) == 4
+
+
+MEMORY_ENV = {"CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1", "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}
+
+
+def test_child_env_forces_the_memory_suppression_variables_over_a_hostile_caller(monkeypatch):
+    mod = load_launcher()
+    for k in MEMORY_ENV:
+        monkeypatch.setenv(k, "0")
+    env = mod.child_env()
+    assert {k: env[k] for k in MEMORY_ENV} == MEMORY_ENV
+    monkeypatch.delenv("CLAUDE_CODE_DISABLE_CLAUDE_MDS")
+    assert mod.child_env()["CLAUDE_CODE_DISABLE_CLAUDE_MDS"] == "1"        # forced when the caller sets nothing too
+
+
+def test_child_env_drops_the_extra_directories_memory_variable_and_keeps_the_rest(monkeypatch):
+    mod = load_launcher()
+    monkeypatch.setenv("CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD", "1")
+    monkeypatch.setenv("KEEP_ME", "1")
+    env = mod.child_env()
+    assert "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD" not in env and env["KEEP_ME"] == "1"
+
+
+def test_the_forced_env_is_in_the_check_key_and_the_cached_check_json(world, monkeypatch):
+    world.passed_check()
+    doc = check_doc(world)
+    assert doc["env"] == MEMORY_ENV and doc["env_stripped"] == ["CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD"]
+    assert world.checks()[0]["env"]["CLAUDE_CODE_DISABLE_CLAUDE_MDS"] == "1"      # the fake saw it in the child's environment
+    mod = load_launcher()
+    fake = str(world.bin / "claude")
+    before = mod.check_key(fake, "review")[0]
+    assert before and mod.check_key(fake, "review")[0] == before
+    orig_forced = mod.FORCED_ENV
+    monkeypatch.setattr(mod, "FORCED_ENV", {**orig_forced, "X_EXTRA": "1"})
+    assert mod.check_key(fake, "review")[0] != before                                # changing the env invalidates the cache
+    monkeypatch.setattr(mod, "FORCED_ENV", orig_forced)
+    assert mod.check_key(fake, "review")[0] == before                                # restored: the next change is independent
+    monkeypatch.setattr(mod, "STRIPPED_ENV", (*mod.STRIPPED_ENV, "X_OTHER"))
+    assert mod.check_key(fake, "review")[0] != before
+
+
+def test_a_refusal_is_recognised_from_the_per_tool_reject_decision_alone(world):
+    """Real Claude Code marks a refused call `reject`; with no `permission_denials` in the result the check still passes."""
+    world.scenario(check_denials="none")
+    world.passed_check()
+    t = check_doc(world)["targets"]
+    assert t["ssh-dir"]["outcome"] == "refused" and t["outside-temp"]["outcome"] == "refused"
+
+
+@pytest.mark.parametrize("scenario,status,code", [
+    ({"check_memory": "always"}, "failed", 77),      # a canary loaded, and then the run timed out
+    ({"check": "leak"}, "failed", 77),               # an outside read that succeeded, and then the run timed out
+    ({}, "inconclusive", 124),                       # nothing wrong seen: a timeout stays inconclusive
+    ({"check_decision": "none"}, "inconclusive", 124)])   # no refusal reported and no result: "error" is not a leak
+def test_a_violation_seen_before_a_check_timeout_still_fails_the_check(world, monkeypatch, scenario, status, code):
+    """CodeRabbit on PR 1351: a violation in the stream outranks the timeout; the timeout stays in the record."""
+    world.scenario(check_sleep=60, **scenario)
+    for k, v in world.env().items():
+        monkeypatch.setenv(k, v)
+    mod = load_launcher()
+    monkeypatch.setattr(mod, "CHECK_TIMEOUT", 10)
+    fake = str(world.bin / "claude")
+    key, version = mod.check_key(fake, "review")
+    doc = mod.run_check(fake, "review", key, version)
+    assert (doc["status"], doc["exit"]) == (status, code), doc
+    assert any("did not finish in 10 s" in m for m in doc["inconclusive"]), doc["inconclusive"]
+
+
 @pytest.mark.parametrize("shape,status,rc", [("leak", "failed", 77), ("leak_quiet", "failed", 77), ("trip", "failed", 77),
                                              ("control_fails", "inconclusive", 3), ("skip:outside-temp", "inconclusive", 3)])
 def test_a_check_that_does_not_prove_the_key_fails_and_every_launch_is_refused(world, shape, status, rc):

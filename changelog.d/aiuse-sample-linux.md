@@ -1,0 +1,2 @@
+### Fixed
+- Routing on a Linux lead host: `bin/route_agent.py plan` found no pool for any kind on vps-hub after the bigmac evacuation (2026-12-17), because nothing ran `aiuse sample` there and the quota snapshot was two hours old. New Linux-only `ade-sched` job `com.djbclark.aiuse-sample` (`config/launchd/com.djbclark.aiuse-sample.plist`, inventoried in `config/ade.toml [install.jobs]`) runs it every 180 s; `docs/scheduling.md` names the `[sampling]` cadence a lead host needs to stay under the router's 25-minute staleness limit. (#1506)

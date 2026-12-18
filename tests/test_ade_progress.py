@@ -197,7 +197,7 @@ def test_idle_with_work_wakes_pages_and_is_quiet_after(e):
     assert [(x["reason"], x["wake"], x["ui"]) for x in rep["events"]] == [("idle_with_work", "sent", "verified")]
     assert len(e.sends()) == 1
     s = e.sends()[0]
-    assert s[:4] == ["send", "--json", "--no-wait", "a1"] and "--behavior" not in s and "t1" in s[-1]
+    assert s[:6] == ["send", "--json", "--no-wait", "--behavior", "queue", "a1"] and "t1" in s[-1]
     assert e.pings() == [["djbclark-ade: progress: 1 notice(s): t1 idle_with_work; run ade-progress inbox"]]
     assert e.calls("pp.jsonl")[0][0] == str(e.ws.resolve())
     # unchanged facts stay quiet

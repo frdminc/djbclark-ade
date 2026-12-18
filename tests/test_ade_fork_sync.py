@@ -7,7 +7,7 @@ import sys
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bin"))
-from ade_fork_sync import Held, Sync, SyncSpec
+from ade_fork_sync import Held, PatchCiAuthority, Sync, SyncSpec, is_patch_bump, release_version
 
 
 def git(path, *args):
@@ -354,3 +354,120 @@ def test_main_plan_passes_tag_prefix_from_policy(monkeypatch, capsys):
     assert len(captured) == 1 and captured[0].tag_prefix == 'pr-radar-v'
     payload = json.loads(capsys.readouterr().out)
     assert payload['plan']['spec']['tag_prefix'] == 'pr-radar-v'
+
+
+def test_release_version_is_patch_only():
+    assert release_version('v1.2.3') == (1, 2, 3)
+    assert release_version('pr-radar-v1.2.4', 'pr-radar-v') == (1, 2, 4)
+    assert release_version('v1.2.3-rc1') is None
+    assert release_version('v1.2') is None
+    assert release_version('v01.2.3') is None
+    assert is_patch_bump((1, 2, 3), (1, 2, 4))
+    assert not is_patch_bump((1, 2, 3), (1, 3, 0))
+    assert not is_patch_bump((1, 2, 3), (2, 0, 0))
+    assert not is_patch_bump((1, 2, 3), (1, 2, 3))
+
+
+def _patch_runner(net, *, contexts):
+    def runner(argv, cwd=None):
+        if argv[:2] == ['gh', 'api'] and argv[-1].endswith('/protection'):
+            if contexts is None:
+                return subprocess.CompletedProcess(argv, 1, '', 'missing')
+            body = {'required_status_checks': {'contexts': contexts}}
+            return subprocess.CompletedProcess(argv, 0, json.dumps(body), '')
+        if argv[:3] == ['gh', 'pr', 'merge']:
+            assert '--auto' in argv and '--merge' in argv and '--squash' not in argv
+            net.armed = True
+            return subprocess.CompletedProcess(argv, 0, '', '')
+        return net(argv, cwd)
+    return runner
+
+
+def _prepare_patch(setup, tag):
+    sync, _spec, up, _fork, work, net = setup
+    git(up, 'tag', 'v1.0.0', 'HEAD~1')
+    git(up, 'tag', tag)
+    net.release = {'draft': False, 'prerelease': False, 'tag_name': tag}
+    spec = SyncSpec('paseo', 'https://github.com/fork/repo', 'https://github.com/up/repo')
+    return sync, spec, work, net
+
+
+def test_patch_release_arms_auto_merge(setup):
+    _sync, spec, work, net = _prepare_patch(setup, 'v1.0.1')
+    sync = Sync(_patch_runner(net, contexts=['build']), Permit())
+    result = sync.patch_release(sync.discover(spec), work)
+    assert result['auto_merge'] == 'armed'
+    assert result['previous_tag'] == 'v1.0.0'
+    assert result['qualified'] is False
+    assert net.armed is True
+    assert net.pushed == net.created == 1
+    assert git(work, 'rev-parse', 'main') != result['head']
+
+
+def test_patch_release_skips_minor_and_unknown_base(setup):
+    _sync, spec, work, net = _prepare_patch(setup, 'v1.1.0')
+    sync = Sync(_patch_runner(net, contexts=['build']), Permit())
+    with pytest.raises(Held, match='not_patch_release'):
+        sync.patch_release(sync.discover(spec), work)
+    assert net.pushed == 0
+
+    git(setup[2], 'tag', '-d', 'v1.0.0')
+    net.release = {'draft': False, 'prerelease': False, 'tag_name': 'v1.0.1'}
+    git(setup[2], 'tag', 'v1.0.1')
+    with pytest.raises(Held, match='integrated_tag_unknown'):
+        sync.patch_release(sync.discover(spec), work)
+    assert net.pushed == 0
+
+
+def test_patch_release_leaves_pr_open_without_required_check(setup):
+    _sync, spec, work, net = _prepare_patch(setup, 'v1.0.1')
+    sync = Sync(_patch_runner(net, contexts=None), Permit())
+    with pytest.raises(Held, match='required_check_absent'):
+        sync.patch_release(sync.discover(spec), work)
+    assert net.pushed == 1
+    assert getattr(net, 'armed', False) is False
+
+
+def test_patch_cli_holds_without_attestation(monkeypatch, capsys):
+    import ade_fork_sync as mod
+    monkeypatch.delenv('ADE_FORK_APP_TOKEN_CI', raising=False)
+    assert mod.main(['patch', '--id', 'paseo', '--workspace', '/tmp/unused-fork-sync']) == 1
+    assert json.loads(capsys.readouterr().out)['reason'] == 'github_app_token_required'
+
+
+def test_apply_cli_stays_held(capsys):
+    import ade_fork_sync as mod
+    assert mod.main(['apply', '--id', 'paseo']) == 1
+    assert 'foundation_has_no_operation_grants' in json.loads(capsys.readouterr().out)['reason']
+
+
+def test_patch_workflow_binds_default_branch_and_mints_a_token():
+    text = (Path(__file__).resolve().parents[1] / '.github/workflows/fork-patch-release.yml').read_text()
+    assert "environment: fork-sync" in text
+    assert "github.event.repository.default_branch" in text
+    assert "persist-credentials: false" in text
+    assert "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1" in text
+    assert "actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510" in text
+    assert "FORK_SYNC_APP_PRIVATE_KEY" in text
+    assert "FORK_SYNC_APP_TOKEN" not in text
+    assert "user.email" in text
+    assert "setup-python@" not in text
+    doc = (Path(__file__).resolve().parents[1] / "docs/fork-sync.md").read_text()
+    assert "environment secret" in doc
+    assert "not stored as one" in doc
+
+
+def test_patch_ci_authority_rejects_actions_token(monkeypatch):
+    spec = SyncSpec('paseo', 'https://github.com/frdminc/paseo', 'https://github.com/getpaseo/paseo')
+    authority = PatchCiAuthority()
+    monkeypatch.setenv('ADE_FORK_APP_TOKEN_CI', '1')
+    monkeypatch.setenv('GH_TOKEN', 'app-token')
+    monkeypatch.setenv('GITHUB_TOKEN', 'app-token')
+    assert authority.permits(spec, 'stage') is False
+    monkeypatch.setenv('GITHUB_TOKEN', 'actions-token')
+    assert authority.permits(spec, 'stage') is True
+    assert authority.permits(spec, 'auto-merge') is True
+    assert authority.permits(spec, 'install') is False
+    other = SyncSpec('hermes-agent', 'https://github.com/djbclark/hermes-agent',
+                     'https://github.com/NousResearch/hermes-agent', channel='main')
+    assert authority.permits(other, 'stage') is False

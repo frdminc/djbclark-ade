@@ -16,7 +16,7 @@ find, set up, and run it without repository-specific hunting.
 |---|---|---|
 | `qa/README.md` | Yes | Scope of what the harness tests, supported device targets/transports, quick-start runner commands, and the explicit boundary between local harness glue and upstream app hooks. |
 | `qa/SETUP.md` | Yes | Copyable, self-contained AI/operator setup guide: host/device prerequisites, target resolution (always pass explicit device serials such as `adb -s <target>`), secret/certificate handling (variable names via `sudo-secretspec`, never committed secrets or `.env` files), and a concrete smoke check with its pass criterion. |
-| `qa/Justfile` | Recommended | Standard runner entrypoint with predictable recipes (`qa-connect`, `qa-demo`, `qa-run <suite>`, plus optional `qa-prep` / `doctor`). Heavy local builds or test runs follow `~/CLAUDE.md` item 34 (`~/ops/site-private-djbclark/bin/bgrun`). |
+| `qa/Justfile` | Recommended | Standard runner entrypoint with predictable recipes (`qa-connect`, `qa-demo`, `qa-run <suite>`, plus optional `qa-prep` / `doctor`). Heavy local builds or test runs follow `~/CLAUDE.md` item 34 (`~/.local/bin/bgrun`). |
 | `qa/AGENTS.md` | Optional (recommended on forks) | Short scoped discovery pointer (`SETUP.md` for first run/setup; `README.md` for running suites or editing the harness). On forks, keeps upstream's root agent-file layout untouched (`~/CLAUDE.md` item 20); add a `qa/CLAUDE.md -> AGENTS.md` symlink inside the fork-only `qa/` tree where helpful. |
 
 ## Discovery rule

@@ -1,0 +1,2 @@
+### Changed
+- `docs/parallel-dev.md` V.5.a now cites GitHub's own merge-queue eligibility statement (the "Who can use this feature?" box of "Managing a merge queue", checked 2026-12-07, present only in the rendered HTML, not the Markdown export or `firecrawl_scrape`/`WebFetch` text) in place of the earlier uncited sentence; Carried 149 now cites #1378 and records the advisory citation-check idea for `bin/ade-queue validate` (#1386).

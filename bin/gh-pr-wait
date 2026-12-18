@@ -55,7 +55,14 @@ Runner capacity (`--for checks`, bin/gh_pr_infra.py, issue #1144; reruns and can
   - Every failed job never got a runner (zero steps and the acquisition annotation): the failed jobs are rerun once
     (run attempt 1 only; `--no-auto-rerun` turns this off), then the verdict is `infra_not_acquired` (exit 1), not
     `checks_failed`.
-  - A timeout while every pending check is still queued reports `timeout_queued_runner_capacity` (exit 8).
+  - If every pending check was unstarted in the last rollup, the legacy timeout reason is
+    `timeout_queued_runner_capacity` (exit 8). Neither that reason nor the runner_queue
+    observation establishes that runner capacity caused the wait.
+  - Check timeouts include `last_observed_check_state` for the returned head: runner_queue,
+    checks_in_progress, adversary_marker_pending, or unknown. The marker label requires an
+    explicit pending status in that rollup. ADE's normal adversary marker posts terminal
+    success or failure only, so its absence does not establish a marker wait. These are
+    observations, not fresh reads or merge verdicts. The timeout code and reason are unchanged.
   - While checks are pending, `queued` pull_request runs of older heads of this PR, with no job started, are cancelled
     (`--no-cancel-superseded` turns this off); in-progress work is never cancelled.
 
@@ -634,6 +641,10 @@ def _build_supervised_argv(
         out.append("--delete-on-exit")
     if args.keep_subscription:
         out.append("--keep-subscription")
+    if args.no_auto_rerun:
+        out.append("--no-auto-rerun")
+    if args.no_cancel_superseded:
+        out.append("--no-cancel-superseded")
     if args.allow_empty_checks:
         out.append("--allow-empty-checks")
     if args.json:
@@ -1296,18 +1307,31 @@ def _apply_infra_policy(
     )
 
 
-def _timeout_reason(for_mode: str, pr: dict[str, Any], log_fn) -> str:
-    """`timeout`, or `timeout_queued_runner_capacity` when zero checks failed and every pending check waits for a runner."""
-    if for_mode != "checks" or not pr:
-        return "timeout"
+def _timeout_details(for_mode: str, pr: dict[str, Any], log_fn) -> tuple[str, str | None]:
+    """Return the legacy timeout reason and a display-only check observation."""
+    if for_mode != "checks":
+        return "timeout", None
     summary, valid, tuples = summarize_checks(pr)
-    if not valid or summary.get("failed", 0) > 0:
-        return "timeout"
+    if not valid or summary["failed"]:
+        return "timeout", "unknown"
+
+    head = pr.get("headRefOid")
+    has_head = pr_state_name(pr) == "OPEN" and isinstance(head, str) and bool(HEAD_SHA_RE.fullmatch(head))
     only, n = gh_pr_infra.queued_only(tuples)
-    if not only:
-        return "timeout"
-    log_fn(f"queued: runner capacity: {n} check(s) queued and 0 in progress at the timeout; no test failed")
-    return "timeout_queued_runner_capacity"
+    if only:
+        log_fn(f"queue observation: {n} pending check(s) had not started in the last observed snapshot")
+        return "timeout_queued_runner_capacity", "runner_queue" if has_head else "unknown"
+    if not has_head:
+        return "timeout", "unknown"
+
+    if any(kind == "CheckRun" and state == "IN_PROGRESS" for kind, _, state, _ in tuples):
+        return "timeout", "checks_in_progress"
+    if summary["pending"] == 1 and any(
+        kind == "StatusContext" and name == "adversary-marker" and state in STATUS_PENDING_STATES
+        for kind, name, state, _ in tuples
+    ):
+        return "timeout", "adversary_marker_pending"
+    return "timeout", "unknown"
 
 
 def _evaluate_with_workflow_runs(
@@ -2269,8 +2293,9 @@ def _run_event_stream(
     ev_state.last_read_mono = ev_state.last_read_mono or 0.0
 
     def _finish(ok: bool, exit_code: int, reason: str) -> tuple[dict[str, Any], int, None]:
+        check_state = None
         if reason == "timeout":
-            reason = _timeout_reason(for_mode, last_pr, log_fn)
+            reason, check_state = _timeout_details(for_mode, last_pr, log_fn)
         deleted = session.close()
         res: dict[str, Any] = {
             "ok": ok,
@@ -2286,6 +2311,8 @@ def _run_event_stream(
             "subscription_id": session.sub_id,
             "subscription_deleted": deleted,
         }
+        if check_state is not None:
+            res["last_observed_check_state"] = check_state
         if for_mode == "any":
             res["event"] = last_event
         return res, exit_code, None
@@ -2686,8 +2713,9 @@ def _run_poll_fallback(
                 cancel.raise_immediately = False
 
     def _poll_result(ok: bool, exit_code: int, reason: str) -> tuple[dict[str, Any], int]:
+        check_state = None
         if reason == "timeout":
-            reason = _timeout_reason(for_mode, last_pr, log_fn)
+            reason, check_state = _timeout_details(for_mode, last_pr, log_fn)
         res: dict[str, Any] = {
             "ok": ok,
             "mode": "poll-fallback",
@@ -2702,6 +2730,8 @@ def _run_poll_fallback(
             "subscription_id": None,
             "subscription_deleted": False,
         }
+        if check_state is not None:
+            res["last_observed_check_state"] = check_state
         if for_mode == "any":
             res["event"] = None
         return res, exit_code
@@ -2760,13 +2790,15 @@ def _run_poll_fallback(
 
 
 def _format_human(res: dict[str, Any]) -> str:
-    status = "ok" if res["ok"] else "fail"
+    check_state = res.get("last_observed_check_state")
+    status = "timeout" if check_state is not None else ("ok" if res["ok"] else "fail")
+    observation = f" last_observed_check_state={check_state}" if check_state is not None else ""
     head = (res.get("head") or "")[:12] or "-"
     cs = res.get("checks_summary") or {}
     checks_s = f"{cs.get('passed', 0)}/{cs.get('total', 0)}(fail={cs.get('failed', 0)},pend={cs.get('pending', 0)})"
     return (
         f"gh-pr-wait: {status} mode={res['mode']} for={res['for']} reason={res['reason']} "
-        f"state={res.get('state') or '-'} head={head} checks={checks_s} "
+        f"state={res.get('state') or '-'} head={head} checks={checks_s}{observation} "
         f"events={res.get('events_received', 0)} elapsed={res.get('elapsed_s', 0.0):.1f}s "
         f"{res['pr_url']}"
     )

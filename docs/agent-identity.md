@@ -9,7 +9,7 @@ not just a nickname.
 Always give:
 
 - **agent id** — for Paseo agents, **both the 7-char tab-tooltip prefix and full UUID** formatted as `<7-char> (<full-UUID>)` (e.g. `86df0a5 (86df0a5f-33ea-4365-999c-74ab63cc173a)`, operator ruling 2026-11-25; never a bare short ID alone), or the session id of a non-Paseo agent.
-- **workspace ID** (`wks_…`, added by operator ruling 2026-11-23 for Paseo agents) and **workspace name** — Paseo `workspace ls` `name`, or the herdr workspace `label`.
+- **Workspace sidebar name and ID**. Use the Paseo workspace's live `name` or `title` with its `wks_…` ID, or the herdr workspace label when using herdr.
 
 Then give the placement fields for the harness the agent actually runs in:
 
@@ -37,6 +37,10 @@ agent that has only two.
 | workspace / window | `name` from `paseo workspace ls --json` for that `workspaceId` (the Paseo window name) | herdr workspace `label` / tab `label` |
 | tab / pane | `Name` from `paseo agent inspect <id> --json` (the tab title) | herdr `pane_id` |
 
+Pair every Paseo identifier in human-facing output with its live UI name (operator ruling 2026-12-10).
+Use the workspace or window title with `wks_…`, the project name with `prj_…`, the computer name
+with `srv_…`, and the tab title with the agent UUID. Use `?` for a name you cannot verify.
+
 `paseo agent inspect --json` carries no workspace field (its keys are `Archived`,
 `Cwd`, `Id`, `Name`, `Status`, `Worktree`, ...), which is why the workspace id is
 read from the state file. See also docs/workspace-layout.md.
@@ -60,16 +64,25 @@ JSON shape prints `?` for the affected fields, never a traceback.
 
 ## Examples
 
-A resolved Paseo agent:
+The output for a resolved Paseo agent has this form.
 
 ```
-agent  : a7664646-ab64-4495-b667-d47ea05d71ef
-workspace : LEAD djbclark-ade (Wave 7)
+agent  : a766464 (a7664646-ab64-4495-b667-d47ea05d71ef)
+workspace : LEAD djbclark-ade (Wave 7) (wks_0123456789abcdef)
 window (Paseo) / tab (herdr): LEAD djbclark-ade (Wave 7)
-tab (Paseo) / pane (herdr): Do a handoff to yourself from b0b47ad8-8801-4780-a8e0-08824c
+tab (Paseo) / pane (herdr): ADE lead — Wave 7
 ```
 
 An all-`?` answer is a failed lookup, not a property of the agent: the id has no
 state file under `~/.paseo/agents/` (a typo, an archived-and-pruned agent, another
 host), its workspace id is not in `paseo workspace ls`, or `paseo` and `herdr`
 are not on `PATH`. Say so rather than omitting the field.
+
+## Verifying full IDs on send failure (2026-12-07)
+
+Whenever a `paseo send` or `paseo agent inspect` fails with `Agent not found` (or
+a similar lookup error), verify and read back the exact full UUID from
+`paseo ls -g --json`, `bin/agent-id`, or the incoming message metadata before
+reporting the peer as unavailable (a single mistyped hex character — e.g.
+`...4c8c...` vs `...4c8b...` — can otherwise masquerade as a missing peer; see
+[docs/orchestration-practices.md](orchestration-practices.md) section 5a item 11).

@@ -1,0 +1,2 @@
+### Fixed
+- `plugins/ade-yolo/server/yolo-lib.mjs`, `bin/paseo_yolo.py`: the `claude-mit` profile provider (djbclark@mit.edu, extends `claude`) is now a source-backed provider with unattended mode `bypassPermissions`, so Paseo no longer refuses to launch it with `ade-yolo: claude-mit: no source-backed/catalog-marked unattended mode or supported control`; the plugin and the CLI planner share the entry, and both tests list it (#1374).

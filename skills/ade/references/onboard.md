@@ -72,7 +72,7 @@ and put local notes under a fork-only path such as `qa/AGENTS.md`):
 | Only `CLAUDE.md`, a regular file | `git -C WT mv CLAUDE.md AGENTS.md`, then `ln -s AGENTS.md WT/CLAUDE.md` |
 | Both regular files | Merge `CLAUDE.md` into `AGENTS.md`, `git -C WT rm CLAUDE.md`, then `ln -s AGENTS.md WT/CLAUDE.md` |
 | Only `AGENTS.md` | `ln -s AGENTS.md WT/CLAUDE.md` |
-| Neither | Write a short `AGENTS.md` (what the repo is; build and test through `~/ops/site-private-djbclark/bin/bgrun`; pointers to its docs), then `ln -s AGENTS.md WT/CLAUDE.md` |
+| Neither | Write a short `AGENTS.md` (what the repo is; build and test through `~/.local/bin/bgrun`; pointers to its docs), then `ln -s AGENTS.md WT/CLAUDE.md` |
 | `CLAUDE.md` is a symlink to anything else | Report it and stop; do not replace it |
 | Any other state (`AGENTS.md` a symlink or directory, …) | Report it and stop |
 

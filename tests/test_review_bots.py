@@ -90,11 +90,14 @@ class FakeGh:
     """Serves one PR's recorded answers; records every argv (the tool must stay read-only)."""
 
     def __init__(self, *, threads=(), reviews=(), comments=(), checks=(), override: str | None = None,
-                 state: str = "OPEN", head: str = HEAD, override_error: str | None = None, statuses=()):
+                 state: str = "OPEN", head: str = HEAD, override_error: str | None = None, statuses=(),
+                 edits_error: bool = False):
         self.statuses = list(statuses)
         self.threads, self.reviews, self.comments = list(threads), list(reviews), list(comments)
         self.checks, self.override, self.state, self.head = list(checks), override, state, head
         self.override_error = override_error
+        self.edit_queries: list[str] = []
+        self.edits_error = edits_error
         self.calls: list[tuple[str, ...]] = []
 
     def __call__(self, *args: str) -> str:
@@ -115,6 +118,16 @@ class FakeGh:
             return json.dumps({"total_count": len(self.checks), "check_runs": self.checks})
         assert args[1] == "graphql", joined
         query = next(a for a in args if a.startswith("query="))
+        if query.startswith("query=query{nodes(ids:["):
+            self.edit_queries.append(query)
+            if self.edits_error:
+                raise rb.GhError("gh api graphql: rc=1 boom")
+            asked = re.findall(r'"([^"]+)"', query.split("]")[0])
+            served = [
+                {"id": c["id"], "userContentEdits": c["_edits"]}
+                for t in self.threads for c in t["comments"]["nodes"] if c.get("id") in asked and "_edits" in c
+            ]
+            return json.dumps({"data": {"nodes": served}})
         if "$number){reviewThreads(" in query:
             nodes = self.threads
         elif "$number){reviews(" in query:
@@ -960,6 +973,156 @@ def test_a_bot_edit_of_its_finding_after_the_owner_reply_reopens_it() -> None:
     anchor = {**comment(CODERABBIT, "x", at="2026-11-14T20:00:00Z"), "lastEditedAt": "2026-11-14T23:00:00Z"}
     reply = comment(OWNER, "Fixed in abc1234", at="2026-11-14T21:00:00Z")
     assert statuses(evaluate(FakeGh(threads=[thread([anchor, reply])]))) == ["untriaged"]
+
+
+# ---- the anchor floor moves only for an edit that changes the finding (PR 1299, 2026-12-05) ----
+
+CREATED = "2026-11-14T20:00:00Z"
+EDITED = "2026-11-14T23:00:00Z"
+REPLY_AT = "2026-11-14T21:00:00Z"        # after the finding, before the bot's edit
+SHA = "bf8cf76"
+STATUS = f"\n\n\u2705 Addressed in commit {SHA}"
+FINDING = "Do not consume the command."
+
+
+def with_history(c: dict, versions: list[tuple[str, str]], *, total: int | None = None, deleted: bool = False) -> dict:
+    """An anchor whose served `userContentEdits` carry each body version (`diff` is the full body, newest first, as
+    GitHub returns it: probed live on PR 1299). The history is not in the thread query: FakeGh serves it by node id."""
+    nodes = [{"editedAt": at, "deletedAt": "2026-11-15T00:00:00Z" if deleted else None, "diff": body}
+             for at, body in reversed(versions)]
+    return {**c, "id": f"PRRC_{c['databaseId']}", "body": versions[-1][1], "lastEditedAt": versions[-1][0],
+            "_edits": {"totalCount": len(nodes) if total is None else total, "nodes": nodes}}
+
+
+def edited_anchor(original: str, final: str, **kw) -> dict:
+    c = comment(CODERABBIT, original, at=CREATED)
+    return with_history(c, [(CREATED, original), (EDITED, final)], **kw)
+
+
+def owner_reply(text: str = "fixed in abc1234") -> dict:
+    return comment(OWNER, text, at=REPLY_AT)
+
+
+def verdict(anchor: dict, **kw) -> list[str]:
+    return statuses(evaluate(FakeGh(threads=[thread([anchor, owner_reply()], **kw)])))
+
+
+@pytest.mark.parametrize("final", [
+    FINDING + STATUS,
+    FINDING + f"\n\n\u2705 Addressed in commits {SHA} to 83a3232",
+    FINDING + "\n\n\u2705 Confirmed as addressed by @djbclark",
+    FINDING + STATUS + "\n",
+])
+def test_a_bot_status_edit_after_the_owner_reply_leaves_the_thread_triaged(final) -> None:
+    anchor = edited_anchor(FINDING, final)
+    assert verdict(anchor, resolved=True, resolved_by=bot("coderabbitai")) == ["triaged"]
+
+
+@pytest.mark.parametrize("final", [
+    # the adversary's reproduced bypasses (round 1): text after / around a status-shaped line is finding text
+    FINDING + f"\n\n\u2705 Addressed in commit {SHA}, but the empty-argument path is still exploitable: reject it.",
+    FINDING + "\n\naddressed in commits: NEW FINDING - shell injection in run_hook via unquoted ARG",
+    "\u2705 Addressed in commit abc NEW: also SQL injection\n" + FINDING,
+    # near misses are not CodeRabbit's line
+    FINDING + f"\n\nAddressed in commit {SHA}",                       # no emoji
+    FINDING + f"\n\n\u2705 addressed in commit {SHA}",                # wrong case
+    FINDING + "\n\n\u2705 Addressed in commit zzzzzzz",               # not a sha
+    FINDING + STATUS + "\n\nNEW FINDING: unquoted ARG",                # status line is not the last line
+    FINDING + " " + STATUS.strip(),                                    # not on its own line
+    "Now also reject the empty argument." + STATUS,                    # the finding itself changed
+])
+def test_a_status_shaped_edit_that_hides_new_text_is_untriaged(final) -> None:
+    assert verdict(edited_anchor(FINDING, final)) == ["untriaged"]
+
+
+def test_only_the_listed_bots_get_the_status_line_strip() -> None:
+    codex_marker = "\n<!-- codex-code-review-finding:v1 -->"
+    c = comment(CODEX, "P1 finding" + codex_marker, at=CREATED)
+    anchor = with_history(c, [(CREATED, c["body"]), (EDITED, c["body"] + STATUS)])
+    assert verdict(anchor) == ["untriaged"]
+
+
+@pytest.mark.parametrize("original, final", [
+    ("```python\nif x:\n    run()\n```", "```python\nif x:\n  run()\n```" + STATUS),       # indentation only
+    ("```yaml\na:\n  b: 1\n```", "```yaml\na:\n    b: 1\n```" + STATUS),
+    ("line one\nline two", "line one line two" + STATUS),                                    # a line break
+])
+def test_a_whitespace_change_inside_the_finding_counts_as_a_change(original, final) -> None:
+    assert verdict(edited_anchor(original, final)) == ["untriaged"]
+
+
+def test_trailing_whitespace_and_line_ending_edits_do_not_count() -> None:
+    assert verdict(edited_anchor(FINDING + "  \n", FINDING.replace(" ", " ") + "\r\n" + STATUS)) == ["triaged"]
+
+
+def test_the_floor_is_the_last_edit_that_changed_the_finding() -> None:
+    first, second, third = "Finding A.", "Finding B.", "Finding B." + STATUS
+    c = comment(CODERABBIT, first, at=CREATED)
+    anchor = with_history(c, [(CREATED, first), ("2026-11-14T21:30:00Z", second), (EDITED, third)])
+    late = comment(OWNER, "fixed in abc1234", at="2026-11-14T22:00:00Z")          # after B, before the status edit
+    assert statuses(evaluate(FakeGh(threads=[thread([anchor, owner_reply(), late])]))) == ["triaged"]
+    assert statuses(evaluate(FakeGh(threads=[thread([anchor, owner_reply()])]))) == ["untriaged"]    # before B
+
+
+def test_edits_with_the_same_timestamp_keep_github_order() -> None:
+    """GitHub lists newest first; reversing keeps tied versions in edit order (a sort would flip them)."""
+    c = comment(CODERABBIT, FINDING, at=CREATED)
+    s1, s2 = FINDING + STATUS, FINDING + f"\n\n\u2705 Addressed in commits {SHA} to 83a3232"
+    anchor = with_history(c, [(CREATED, FINDING), (EDITED, s1), (EDITED, s2)])
+    assert verdict(anchor) == ["triaged"]
+
+
+@pytest.mark.parametrize("break_history", [
+    "no_history", "truncated", "deleted_edit", "first_is_not_original", "last_is_not_current", "single_version",
+    "body_differs_from_last_version", "body_differs_in_trailing_space", "timestamps_decrease",
+])
+def test_an_unreadable_edit_history_falls_back_to_the_last_edit_time(break_history) -> None:
+    anchor = edited_anchor(FINDING, FINDING + STATUS)
+    edits = anchor["_edits"]
+    nodes = edits["nodes"]
+    if break_history == "no_history":
+        anchor.pop("_edits")
+    elif break_history == "truncated":
+        edits["totalCount"] = 11
+    elif break_history == "deleted_edit":
+        nodes[0]["deletedAt"] = "2026-11-15T00:00:00Z"
+    elif break_history == "first_is_not_original":
+        nodes[-1]["editedAt"] = "2026-11-14T20:30:00Z"
+    elif break_history == "last_is_not_current":
+        anchor["lastEditedAt"] = "2026-11-14T23:30:00Z"
+    elif break_history == "single_version":
+        anchor["_edits"] = {"totalCount": 1, "nodes": nodes[:1]}
+    elif break_history == "body_differs_from_last_version":
+        anchor["body"] = "Something else entirely." + STATUS
+    elif break_history == "body_differs_in_trailing_space":
+        anchor["body"] += " "
+    else:       # the middle version is dated after the newest one
+        c = comment(CODERABBIT, FINDING, at=CREATED)
+        anchor = with_history(c, [(CREATED, FINDING), ("2026-11-14T23:30:00Z", FINDING + STATUS), (EDITED, FINDING + STATUS)])
+    assert verdict(anchor) == ["untriaged"]
+
+
+def test_a_failed_history_query_fails_closed() -> None:
+    anchor = edited_anchor(FINDING, FINDING + STATUS)
+    v = evaluate(FakeGh(threads=[thread([anchor, owner_reply()])], edits_error=True))
+    assert statuses(v) == ["untriaged"]
+
+
+def test_the_thread_query_never_nests_the_edit_history_and_the_batch_query_is_rare() -> None:
+    """Nested under 100 threads x 100 comments, userContentEdits costs 101 GraphQL points a page (adversary, measured)."""
+    assert "userContentEdits" not in rb.THREAD_FIELDS and "nodes{id databaseId" in rb.THREAD_FIELDS
+    fake = FakeGh(threads=[thread([comment(CODERABBIT, "x", at=CREATED), owner_reply()])])      # never edited
+    assert statuses(evaluate(fake)) == ["triaged"] and fake.edit_queries == []
+    anchor = edited_anchor(FINDING, FINDING + STATUS)
+    after = comment(OWNER, "fixed in abc1234", at="2026-11-14T23:30:00Z")           # reply AFTER the edit: no need
+    fake = FakeGh(threads=[thread([anchor, after])])
+    assert statuses(evaluate(fake)) == ["triaged"] and fake.edit_queries == []
+    fake = FakeGh(threads=[thread([anchor])])                                          # no owner reply: no need
+    assert statuses(evaluate(fake)) == ["untriaged"] and fake.edit_queries == []
+    fake = FakeGh(threads=[thread([anchor, owner_reply()], resolved=True, resolved_by=OWNER)])   # resolved by owner
+    assert statuses(evaluate(fake)) == ["resolved"] and fake.edit_queries == []
+    fake = FakeGh(threads=[thread([anchor, owner_reply()]), thread([edited_anchor("Other.", "Other." + STATUS), owner_reply()])])
+    assert statuses(evaluate(fake)) == ["triaged", "triaged"] and len(fake.edit_queries) == 1   # batched, one query
 
 
 def test_the_last_marker_comment_is_the_anchor_and_a_reply_before_it_is_stale() -> None:

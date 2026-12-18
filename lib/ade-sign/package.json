@@ -1,0 +1,16 @@
+{
+  "name": "@djbclark-ade/ade-sign",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Item-24 RFC 8785 integer-only JCS canonicalization and domain-separated Ed25519 signing core",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "exports": {
+    ".": "./index.js"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  }
+}

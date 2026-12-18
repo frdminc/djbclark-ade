@@ -88,6 +88,17 @@ acceptance must precede any routing-policy change there. `bin/ade-pi-pools check
 and `bin/pi-default` refuse automatic routing to an unaccepted pool
 ([dynamic defaults](pi-defaults.md) B4).
 
+## Question cards
+
+Pi has no question tool of its own. Every Pi host carries
+`npm:@juicesharp/rpiv-ask-user-question` (tool `ask_user_question`, which Paseo
+shows as a question card). The required package list lives in
+[`config/pi-packages.toml`](../config/pi-packages.toml). The daily
+`20-pi-extensions` updater installs packages missing from `~/.pi/agent/settings.json`. To turn it off on one host, keep
+the entry and filter its extensions to `[]`. A running Pi session picks it up
+only after a restart or `/reload`. Dispatched workers still send questions to
+their lead.
+
 ## SIPB's 32k context
 
 Install `pi-extensions/service-context/index.mjs` as a Pi extension through
@@ -121,7 +132,18 @@ or billing guarantees. Runtime profiles require their own smoke checks.
 
 ## Venice.ai and Reality Fabricator manual access (2026-11-25)
 
-Both providers require an explicit operator request for the task.
+Both providers require an explicit operator request for the task. Per the
+2026-12-07 operator ruling (`342df0b0` incident), **never use Venice.ai
+(`pi/venice*/*` or `venice*`) without specific operator approval for Venice**
+(a generic `"override gates"` reply never authorizes Venice). **Exception:**
+Dann agents (real host/OS-uid `dann`, a real git checkout of `techno-euphora`,
+or a persisted/enrolled Dann role `ade.role`/`ade.coord.role`) may call Venice
+without operator approval. `bin/ade_venice_guard.py` enforces this gate in
+`bin/ade-worker-run`, `bin/ade-paseo-guard` (`libexec/agent-bin/paseo`),
+`bin/ade_self_session.py`, and `bin/paseo-set-model`; set `ADE_ALLOW_VENICE=1`
+only after the operator explicitly approves Venice for that single launch
+(unconditionally stripped before real `paseo` / child helpers and blocked in
+`--env`/`-e`).
 
 Per the 2026-11-25 operator ruling, `/Users/djbclark/src/djbclark-ade/pi-extensions/venice/index.mjs`
 is registered in `~/.pi/agent/settings.json` (matching `clinepass`) so Paseo

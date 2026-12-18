@@ -65,7 +65,9 @@ router/gate readers retain their explicit existing domain scope.
   Tokens: `{bin}`, `{root}`, `{home}`, `{prefix}` (default `~/.local/bin` or
   `ADE_INSTALL_PREFIX`).
 - `needs_system = true` marks package-manager / root paths; pair with
-  `system_argv` (Linux) and optional `system_argv_darwin` (Homebrew).
+  `system_argv` (Debian/Ubuntu `apt-get`), optional `system_argv_arch`
+  (Arch/Omarchy `pacman`, detected via `/etc/os-release` `ID`/`ID_LIKE`, added
+  2026-12-06), and optional `system_argv_darwin` (Homebrew).
   `--system --dry-run` / `--print-system-argv` preview the platform pick;
   live system exec needs `--yes --system --apply-system` (default refuse).
 - `probe_warn_exit` (optional, array of exit codes 1-255, needs `probe_argv` and
@@ -85,6 +87,7 @@ router/gate readers retain their explicit existing domain scope.
   checks). Expiry stays `error`; zero, negative, above 3600, non-finite, boolean and
   non-number values are refused by the catalog loader.
 - `presence` is a PATH basename fallback when `probe_argv` is absent.
+- `platforms` (array of `mac` / `linux`): when present and non-empty, a component is expected, probed and planned only on a listed OS (`ade_install.expected_on_host`); elsewhere doctor reports it `unchosen` ("not expected on this machine") and plan/apply skip it. `update-plan` stays pure catalog policy and ignores `platforms`. Absent or empty means every OS (2026-12-05, PR #1300; before, the field was only recorded).
 - `paseo_plugin` is an observe-only Paseo plugin id. Doctor runs
   `paseo plugin ls --json` and reports `ok` / `disabled` / `missing` (never
   installs or enables). `install_argv` is refused on these rows; apply skips
@@ -539,16 +542,38 @@ Pass `--ade` only with a durable checkout (`~/src/djbclark-ade`); never with a l
   `libexec` install argv. Opt-in privilege step:
   `--declarations PATH --run-install` (never puts secret values on argv).
 
+### Paseo host parity
+
+Run `ade-user-install host-parity --json` as the Paseo user to preview the shared
+user-level baseline. The macOS and NixOS provisioning adapters use the same
+command with `--apply`, the local canonical ADE checkout, and a PATH that
+includes `~/.local/bin`. GNU sed and coreutils must already be present. The
+installer checks the binary family before making a `gsed` or `gdate` alias.
+`--instructions` overrides the default
+`~/ops/site-public-djbclark/home-agents.md` source.
+
+The command links the home instructions, core ADE tools and transfer-related
+skills. It merges the canonical baseline into Claude and Codex hook settings
+and enables ADE's two native Pi extensions. Use `--claude-account pro` when
+preparing the configured Pro profile. Existing custom entries retain their
+settings. Profile collisions, unmanaged link destinations and invalid
+settings fail before apply. The JSON `changed` field reports actual writes.
+
+Verify the effective agent PATH through the daemon's own launch environment.
+Check and trust the Codex hooks in the native hook review, then verify with a
+fresh session. Provider sign-in, runtime restarts and daemon configurations
+are separate operations.
+
 ## E. Recorded recipes (2026-11-09)
 
 | id | apply path |
 | --- | --- |
 | `just`, `uv` | `ade-user-install` release fetch → `{prefix}` |
 | `skill-everywhere`, `firecrawl-router` | `ade-user-install link` into `{prefix}` |
-| `node` | Mac `brew install node`; Linux `system_argv` `apt-get install -y nodejs npm`; `node --version` probe |
-| `npm` | separate hard row (`npm --version`); same Mac brew / Linux apt argv as node |
+| `node` | Mac `brew install node`; Debian/Ubuntu `system_argv` `apt-get install -y nodejs npm`; Arch/Omarchy `system_argv_arch` `pacman -S --noconfirm --needed nodejs npm`; `node --version` probe |
+| `npm` | separate hard row (`npm --version`); same Mac brew / Debian apt / Arch pacman argv as node |
 | `graft` | `npm install -g @nanonets/graft` (user npm prefix) |
-| `git`, `gh` | `needs_system` + Linux `system_argv` (`apt-get`) + `system_argv_darwin` (`brew`); preview or `--apply-system` |
+| `git`, `gh` | `needs_system` + Debian/Ubuntu `system_argv` (`apt-get`) + Arch/Omarchy `system_argv_arch` (`pacman`, `github-cli` for `gh`) + `system_argv_darwin` (`brew`); preview or `--apply-system` |
 | `sudo-secretspec` | Mac: `system_argv_darwin` brew tap (`--system` / `--apply-system`). Linux: no `system_argv`; `install_argv` → `ade-user-install sudo-secretspec` (latest → versioned asset → sha256 → extract; libexec install opt-in) |
 | `aiuse` | `uv tool install git+https://github.com/djbclark/aiuse` |
 | `cswap` | `uv tool install claude-swap` (presence `cswap`) |
@@ -645,7 +670,7 @@ changes no credential or verification-outcome state. See
 `keys.NAME.components` (arrays of non-empty strings, `--target repo` only), adds a new identity with
 `--create-key` (`NAME` matches `[A-Za-z_][A-Za-z0-9_]*`; a unified/local `[keys.NAME]` table or an appended
 legacy `[[key]]` row), and edits **existing** install rows by identity:
-`install.component.ID.{chosen,install_argv,update_argv,probe_argv,system_argv,system_argv_darwin,platforms}` and
+`install.component.ID.{chosen,install_argv,update_argv,probe_argv,system_argv,system_argv_darwin,system_argv_arch,platforms}` and
 `install.jobs.NAME.{chosen,set,platforms}` (quote ids containing dots: `install.component."a.b".chosen`).
 Row edits are `--target repo` only: local component/job arrays replace whole, so a local row edit would shadow the
 entire array. Every edit reparses to exactly one changed field and passes the catalog schema and semantics

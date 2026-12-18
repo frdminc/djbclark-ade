@@ -1,0 +1,2 @@
+### Added
+- `bin/ade-cloud-relay` `--signed` and `verify-comment` (with strict top-level framing, required signed `ade-relay:v1` header, pre-commit policy validation before replay-nonce consumption, authoritative single-query GraphQL edit-history/thread verification, and child-env key scrubbing) plus `bin/ade-browser-task relay --signed` for `peer-link` (with full outbound-field secret scanning, framing validation, and child-env key scrubbing) (#1394).

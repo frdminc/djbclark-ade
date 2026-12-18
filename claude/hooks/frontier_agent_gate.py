@@ -192,7 +192,7 @@ try:
     tool_input = data.get("tool_input") or {}
     agent = str(tool_input.get("subagent_type") or "")
     model = str(tool_input.get("model") or "")
-    what = FRONTIER_AGENTS.get(agent) or ("Fable" if "fable" in model.lower() else "")
+    what = FRONTIER_AGENTS.get(agent) or ("Fable" if "fable" in model.lower() else "Mythos" if "mythos" in model.lower() else "")
     if not what:
         sys.exit(0)
     approved = bool(APPROVAL_KEYWORDS & {x.strip() for x in os.environ.get("ACP_OPERATOR_APPROVED", "").split(",")})

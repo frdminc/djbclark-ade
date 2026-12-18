@@ -1,0 +1,19 @@
+{
+  "name": "frdminc-fleet-ro",
+  "url": "https://github.com/frdminc/djbclark-ade",
+  "hook_attributes": {
+    "url": "https://example.invalid/webhook",
+    "active": false
+  },
+  "public": false,
+  "default_events": [],
+  "default_permissions": {
+    "actions": "read",
+    "checks": "read",
+    "contents": "read",
+    "issues": "read",
+    "metadata": "read",
+    "pull_requests": "read",
+    "statuses": "read"
+  }
+}

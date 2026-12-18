@@ -29,32 +29,34 @@ platforms = ["mac", "linux"]
 id = "git"
 class = "hard"
 summary = "Source control"
-install = "apt-get install -y git (Linux); brew install git (Mac)"
+install = "apt-get install -y git (Debian/Ubuntu); pacman -S --noconfirm --needed git (Arch/Omarchy); brew install git (Mac)"
 needs_system = true
 system_argv = ["apt-get", "install", "-y", "git"]
 system_argv_darwin = ["brew", "install", "git"]
+system_argv_arch = ["pacman", "-S", "--noconfirm", "--needed", "git"]
 update = "package manager"
 probe = "git --version"
 probe_argv = ["git", "--version"]
 presence = "git"
 platforms = ["mac", "linux"]
-notes = "system_argv = Linux apt; system_argv_darwin = Homebrew. Preview with apply --system --dry-run or --print-system-argv; live needs --yes --system --apply-system."
+notes = "system_argv = Debian/Ubuntu apt; system_argv_arch = Arch/Omarchy pacman; system_argv_darwin = Homebrew. Preview with apply --system --dry-run or --print-system-argv; live needs --yes --system --apply-system."
 
 [[component]]
 id = "gh"
 class = "hard"
 summary = "GitHub CLI"
 source = "https://cli.github.com"
-install = "apt-get install -y gh (Linux); brew install gh (Mac)"
+install = "apt-get install -y gh (Debian/Ubuntu); pacman -S --noconfirm --needed github-cli (Arch/Omarchy); brew install gh (Mac)"
 needs_system = true
 system_argv = ["apt-get", "install", "-y", "gh"]
 system_argv_darwin = ["brew", "install", "gh"]
+system_argv_arch = ["pacman", "-S", "--noconfirm", "--needed", "github-cli"]
 update = "package manager"
 probe = "gh --version"
 probe_argv = ["gh", "--version"]
 presence = "gh"
 platforms = ["mac", "linux"]
-notes = "system_argv = Linux apt; system_argv_darwin = Homebrew."
+notes = "system_argv = Debian/Ubuntu apt; system_argv_arch = Arch/Omarchy pacman (github-cli); system_argv_darwin = Homebrew."
 
 [[component]]
 id = "uv"
@@ -196,32 +198,34 @@ id = "node"
 class = "hard"
 summary = "Node.js runtime (paired with hard npm; brew install node supplies both on Mac)"
 source = "https://nodejs.org/"
-install = "Mac: brew install node; Linux (Debian/Ubuntu apt): apt-get install -y nodejs npm"
+install = "Mac: brew install node; Debian/Ubuntu: apt-get install -y nodejs npm; Arch/Omarchy: pacman -S --noconfirm --needed nodejs npm"
 needs_system = true
 system_argv = ["apt-get", "install", "-y", "nodejs", "npm"]
 system_argv_darwin = ["brew", "install", "node"]
+system_argv_arch = ["pacman", "-S", "--noconfirm", "--needed", "nodejs", "npm"]
 update = "Mac: brew upgrade node; Linux: package manager"
 probe = "node --version"
 probe_argv = ["node", "--version"]
 presence = "node"
 platforms = ["mac", "linux"]
-notes = "Hard prerequisite for every npm install_argv row. Linux system_argv = Debian/Ubuntu apt (2026-11-09, re-land #389); NodeSource and other distros stay out of scope for this argv. Preview with apply --system --dry-run."
+notes = "Hard prerequisite for every npm install_argv row. Linux system_argv = Debian/Ubuntu apt (2026-11-09, re-land #389); system_argv_arch = Arch/Omarchy pacman (2026-12-06). Preview with apply --system --dry-run."
 
 [[component]]
 id = "npm"
 class = "hard"
 summary = "npm CLI (ships with Node; required so npm install_argv recipes are not skipped when node alone is present)"
 source = "https://nodejs.org/"
-install = "Mac: brew install node (includes npm); Linux (Debian/Ubuntu apt): apt-get install -y nodejs npm"
+install = "Mac: brew install node (includes npm); Debian/Ubuntu: apt-get install -y nodejs npm; Arch/Omarchy: pacman -S --noconfirm --needed nodejs npm"
 needs_system = true
 system_argv = ["apt-get", "install", "-y", "nodejs", "npm"]
 system_argv_darwin = ["brew", "install", "node"]
+system_argv_arch = ["pacman", "-S", "--noconfirm", "--needed", "nodejs", "npm"]
 update = "with node (package manager)"
 probe = "npm --version"
 probe_argv = ["npm", "--version"]
 presence = "npm"
 platforms = ["mac", "linux"]
-notes = "Separate hard row so doctor/apply cannot treat node-without-npm as healthy. Linux system_argv matches node (apt nodejs+npm, re-land #389)."
+notes = "Separate hard row so doctor/apply cannot treat node-without-npm as healthy. Linux system_argv matches node (apt nodejs+npm, re-land #389); system_argv_arch = Arch/Omarchy pacman (2026-12-06)."
 
 [[component]]
 id = "cursor-cli"
@@ -283,6 +287,38 @@ presence = "firecrawl-router"
 platforms = ["mac", "linux"]
 
 # --- offered (chosen recorded for this operator; new users are asked) ---
+
+[[component]]
+id = "rex"
+class = "offered"
+chosen = true
+summary = "Rex terminal multiplexer client: Rex.app, the rex CLI and the rex skill"
+source = "https://www.superlogical.com/rex"
+install = "Mac: brew install --cask rex-app (Rex.app, plus the rex CLI that the cask links from the app's Rex Server helper into the Homebrew bin). The rex skill is skills/rex, linked into every TUI by skill-everywhere."
+needs_system = true
+system_argv_darwin = ["brew", "install", "--cask", "rex-app"]
+update = "brew upgrade --cask rex-app (the app also self-updates)"
+probe = "rex whoami --json"
+probe_argv = ["rex", "whoami", "--json"]
+probe_summary_re = "rex_version"
+presence = "rex"
+platforms = ["mac"]
+notes = "Added 2026-12-05. The cask's brew uninstall quits Rex and unloads its launchd servers, so never reinstall it from inside a Rex pane; the cask's binary link at /opt/homebrew/bin/rex can be absent while the app is installed (seen 2026-12-05), which fails presence while the server answers. skills/rex is the stub that rex skill setup writes: it runs rex __internal skill, so the guide always matches the installed CLI. rex skill setup also writes real directories at ~/.claude/skills/rex and ~/.agents/skills/rex; skill-everywhere leaves a real directory alone and exits 1, so after this lands remove both (they hold the same stub) and run skill-everywhere rex. Once linked, never rerun rex skill setup or rex skill remove: either writes through the link into the shared checkout. Homebrew's own rex formula is Rexify (a different tool); never brew install rex."
+
+[[component]]
+id = "rex-server"
+class = "offered"
+chosen = true
+summary = "Rex server: local on a Mac (inside the cask), remote Linux hosts through rex server install"
+source = "https://www.superlogical.com/rex"
+install = "Mac: the Rex Server helper inside Rex.app (component rex), started on demand. Linux host: rex server install --label HOST ssh://HOST (no sudo; Linux only). It changes another machine, so it asks per host and needs --yes without a terminal: pass --yes only after the operator names that host."
+update = "Mac: with the app (brew upgrade --cask rex-app). Linux host: rerun rex server install for that host."
+probe = "rex whoami --json"
+probe_argv = ["rex", "whoami", "--json"]
+probe_summary_re = "rex_version"
+presence = "rex"
+platforms = ["mac"]
+notes = "Added 2026-12-05. Mac-only for doctor: Linux hosts are remote servers reached from a Mac client, so a Linux machine without the rex client is not a gap. No install_argv on purpose: a remote install needs a named host and the operator's yes for it. Doctor checks the server this machine's rex client reaches; rex hosts check --json lists the others."
 
 [[component]]
 id = "hermes"
@@ -893,6 +929,35 @@ set = ["__STATE__={home}/.local/state/deadlines"]
 platforms = ["mac", "linux"]
 
 [[install.jobs]]
+name = "aiuse-sample"
+kind = "ade-sched"
+owner = "djbclark-ade"
+class = "hard"
+label = "com.djbclark.aiuse-sample"
+plist = "config/launchd/com.djbclark.aiuse-sample.plist"
+schedule = "StartInterval 180"
+command = "aiuse sample"
+set = ["__STATE__={home}/.local/state/aiuse"]
+platforms = ["linux"]
+# Linux only: a Mac runs aiuse's own launchd job (frdminc/aiuse com.djbclark.aiuse). Keeps the quota snapshot
+# that bin/route_agent.py reads fresh on a Linux lead host (2026-12-17, vps-hub after the bigmac evacuation).
+
+[[install.jobs]]
+name = "ade-queue-age"
+kind = "ade-sched"
+owner = "djbclark-ade"
+class = "hard"
+label = "com.djbclark.ade-queue-age"
+plist = "config/launchd/com.djbclark.ade-queue-age.plist"
+schedule = "StartInterval 300"
+command = "bin/ade-queue-age --notify"
+set = ["__STATE__={home}/.local/state/djbclark-ade/queue-age-job"]
+platforms = ["mac", "linux"]
+# Operator /steps 2026-12-17: the read-only queue-age observer (#1505) notifies the registered watcher of new aged/held
+# peer messages; add `--origin queue-age` once a fork build with frdminc/paseo#35 runs (docs/queue-age.md).
+# __STATE__ is the job log dir (run.log): kept apart from the tool's own 0700 state dir queue-age/ (seen.json).
+
+[[install.jobs]]
 name = "pr-policy"
 kind = "ade-sched"
 owner = "djbclark-ade"
@@ -993,6 +1058,20 @@ command = "bin/ade-pin-sweep"
 set = ["__STATE__={home}/.local/state/djbclark-ade/pin"]
 platforms = ["mac"]
 notes = "Non-worker pin sweep (2026-11-20, updated 2026-11-23, operator request): first runs bin/ade-archive-retired --apply (safely re-archiving idle/closed RETIRED tabs and completed-handoff predecessors that Paseo un-archived on a late message), then re-applies the `ade.interactive=1` agent label (bin/ade-pin-interactive, skipping archived, RETIRED, and completed-handoff agents) and the native sidebar pin (bin/ade-pin-workspaces pin, the UI's workspace.pin.set.request RPC through the stdlib daemon client, skipping worker boxes and RETIRED windows) so a new lead or operator-started agent is pinned within 15 minutes. Zero-token; all three steps idempotent."
+
+[[install.jobs]]
+name = "ade-no-report-watch"
+kind = "ade-sched"
+owner = "djbclark-ade"
+class = "optional"
+chosen = false
+label = "com.djbclark.ade-no-report-watch"
+plist = "config/launchd/com.djbclark.ade-no-report-watch.plist"
+schedule = "StartInterval 60"
+command = "bin/ade-no-report-watch"
+set = ["__STATE__={home}/.local/state/djbclark-ade/no-report"]
+platforms = ["mac"]
+notes = "NO-REPORT watcher (2026-12-04, issue #1287): reads the launch receipts bin/ade-worker-run writes and, when a worker's first turn ended with its reserved report stub untouched and no done marker, writes the done marker with a `NO-REPORT:` first line and sends the lead one notice (docs/no-report-detector.md). Zero-token; never retries, archives or edits a worker or its stub. Not chosen: the operator installs it."
 
 [[install.jobs]]
 name = "ade-tool-updates"

@@ -1,0 +1,2 @@
+### Added
+- `skills/loose-all/SKILL.md`, `bin/ade_paseo_client.py`, `bin/ade_tell_all_local.py`, `skills/tell-all-local/SKILL.md`, `skills/loose/SKILL.md`, `docs/skills.md`: added the `/loose-all` skill and `--codex-plan-mode` on `ade-tell-all-local` (via `PaseoClient.set_agent_feature(..., "plan_mode", True)`) to switch OpenAI/Codex agents into Plan mode before `/loose`, preserve `ade.box=LEAD` sub-leads and `ade.interactive=1` child tabs in `worker_reason()`, tell all leads to `/loose` their own non-worker/interactive agents, and run a post-sweep coverage audit (#1403).

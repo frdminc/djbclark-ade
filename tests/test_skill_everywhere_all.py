@@ -393,6 +393,29 @@ def test_all_repairs_chained_and_dangling_links(catalog, tmp_path):
     assert run(catalog, "--check", "--all").returncode == 0
 
 
+def test_graft_is_never_linked_into_gemini_because_graft_rewrites_it_in_place(catalog):
+    """2026-11-30: graft's Antigravity host wrote its stock text through ~/.gemini/skills/graft into the tracked source."""
+    home, public, _, env = catalog
+    source = skill(public, "graft")
+    skill(public, "steps")
+    gemini = home / ".gemini" / "skills"
+    gemini.mkdir(parents=True)
+    (gemini / "graft").symlink_to(source, target_is_directory=True)  # the pre-fix state
+    gemini_catalog = (*catalog[:3], dict(env, SKILL_EVERYWHERE_ONLY="gemini"))
+    checked = run(gemini_catalog, "--check", "--all")
+    assert checked.returncode == 1 and "rewrites it in place" in checked.stdout
+    applied = run(gemini_catalog, "--all")
+    assert applied.returncode == 0, applied.stdout + applied.stderr
+    assert not (gemini / "graft").exists() and not (gemini / "graft").is_symlink()
+    assert (gemini / "steps").readlink() == public / "steps"
+    assert (source / "SKILL.md").is_file()
+    assert run(gemini_catalog, "--check", "--all").returncode == 0
+    (gemini / "graft").mkdir()  # graft's own real dir is left alone, no error
+    (gemini / "graft" / "SKILL.md").write_text("graft's own\n")
+    assert run(gemini_catalog, "--all").returncode == 0
+    assert (gemini / "graft" / "SKILL.md").read_text() == "graft's own\n"
+
+
 @pytest.mark.parametrize("args", [("--all", "steps"), ("--all", "--remove"), ("--remove", "--all")])
 def test_all_rejects_names_or_bulk_removal_before_writing(catalog, args):
     home, public, _, _ = catalog
@@ -1600,3 +1623,169 @@ def test_global_hygiene_flags_and_migrates_collie_materialize_and_dangling_bg(ca
     assert not gemini_file.is_symlink() and gemini_file.read_text() == "# custom user rules\n"
     assert run(catalog, "--check", "--all").returncode == 0
 
+
+
+def _gemini_setup(catalog):
+    home, public, _, env = catalog
+    source = skill(public, "graft")
+    skill(public, "steps")
+    gemini = home / ".gemini" / "skills"
+    gemini.mkdir(parents=True)
+    return home, public, source, gemini, (*catalog[:3], dict(env, SKILL_EVERYWHERE_ONLY="gemini"))
+
+
+def test_graft_dry_run_and_remove_on_our_gemini_link(catalog):
+    home, public, source, gemini, gc = _gemini_setup(catalog)
+    (gemini / "graft").symlink_to(source, target_is_directory=True)
+    dry = run(gc, "--dry-run", "graft")
+    assert dry.returncode == 0 and (gemini / "graft").is_symlink()
+    removed = run(gc, "--remove", "graft")
+    assert removed.returncode == 0, removed.stdout + removed.stderr
+    assert not (gemini / "graft").is_symlink() and (source / "SKILL.md").is_file()
+    (gemini / "graft").mkdir()
+    assert run(gc, "--remove", "graft").returncode == 0 and (gemini / "graft").is_dir()
+
+
+def test_graft_other_symlinks_in_gemini_are_gaps_and_never_removed(catalog, tmp_path):
+    home, public, source, gemini, gc = _gemini_setup(catalog)
+    other = skill(tmp_path, "otherskill")
+    for target in (public / "steps", other, tmp_path / "nowhere" / "graft"):  # another skill, another checkout, dangling
+        link = gemini / "graft"
+        link.symlink_to(target, target_is_directory=True)
+        checked = run(gc, "--check", "--all")
+        assert checked.returncode == 1 and "rewrites through it" in checked.stdout, checked.stdout
+        applied = run(gc, "--all")
+        assert applied.returncode == 0 and link.is_symlink() and link.readlink() == target
+        assert "rewrites through" in applied.stderr
+        link.unlink()
+
+
+def test_dangling_own_gemini_graft_link_is_removed_on_remove(catalog):
+    import shutil
+    home, public, source, gemini, gc = _gemini_setup(catalog)
+    link = gemini / "graft"
+    link.symlink_to(public / "graft", target_is_directory=True)
+    shutil.rmtree(source)  # the skill dir is gone: the link now dangles but still names our root exactly
+    assert link.is_symlink() and not link.exists()
+    applied = run(gc, "--remove", "graft")
+    assert applied.returncode == 0, applied.stdout + applied.stderr
+    assert not link.is_symlink()
+
+
+def test_dangling_link_into_another_own_root_is_removed_in_link_mode(catalog):
+    home, public, source, gemini, gc = _gemini_setup(catalog)
+    link = gemini / "graft"
+    # the source lives in the public root; the link names the (absent) private root: dangling, exactly one of our roots
+    link.symlink_to(catalog[1].parent / "private skills" / "graft", target_is_directory=True)
+    assert link.is_symlink() and not link.exists()
+    applied = run(gc, "--all")
+    assert applied.returncode == 0, applied.stdout + applied.stderr
+    assert not link.is_symlink()
+
+
+def test_graft_is_still_linked_into_other_targets(catalog):
+    home, public, source, gemini, gc = _gemini_setup(catalog)
+    applied = run(catalog, "--all")  # SKILL_EVERYWHERE_ONLY=codex
+    assert applied.returncode == 0, applied.stdout + applied.stderr
+    assert (home / ".agents" / "skills" / "graft").readlink() == source
+    assert not (gemini / "graft").exists()
+
+
+@pytest.mark.parametrize("name", ["./graft", "graft/", "../graft", ".graft"])
+def test_explicit_names_must_be_safe(catalog, name):
+    home, public, source, gemini, gc = _gemini_setup(catalog)
+    result = run(gc, name)
+    assert result.returncode == 2 and not (gemini / "graft").exists() and not (gemini / "graft").is_symlink()
+
+
+def test_dangling_retired_ade_links_and_grokbot_copies_pruned_safely(catalog, tmp_path):
+    """Issue #1454: --all / --check --all prune arbitrary dangling symlinks into present roots, never foreign/absent-root entries."""
+    home, public, _, env = catalog
+    env["SKILL_EVERYWHERE_ONLY"] = "codex,grokbot"
+    skill(public, "steps")
+    agents_dir = home / ".agents" / "skills"
+    grok_dir = home / "agent-data" / "workflows"
+    grok_dir.mkdir(parents=True)
+
+    # 1. Dangling symlinks pointing into the present ADE root (unlisted retired skills)
+    (agents_dir / "bigteam").symlink_to(public / "bigteam")
+    (agents_dir / "cow-workspaces").symlink_to(public / "cow-workspaces")
+
+    # 2. Managed Grok Bot copy of a retired ADE skill (source=djbclark-ade/skills/bigteam)
+    retired_grok = grok_dir / "ade-bigteam"
+    retired_grok.mkdir()
+    (retired_grok / ".skill-everywhere").write_text("source=djbclark-ade/skills/bigteam\n", encoding="utf-8")
+    (retired_grok / "SKILL.md").write_text("---\nname: bigteam\n---\n", encoding="utf-8")
+
+    # An unavailable source symlink still represents a managed skill.
+    unavailable_source = public / "linked-skill"
+    unavailable_source.symlink_to(tmp_path / "offline-checkout" / "linked-skill")
+    unavailable_link = agents_dir / "linked-skill"
+    unavailable_link.symlink_to(unavailable_source)
+    unavailable_copy = grok_dir / "ade-linked-skill"
+    unavailable_copy.mkdir()
+    (unavailable_copy / ".skill-everywhere").write_text(
+        "source=djbclark-ade/skills/linked-skill\n", encoding="utf-8"
+    )
+    (unavailable_copy / "SKILL.md").write_text("---\nname: linked-skill\n---\n", encoding="utf-8")
+
+    # 3. Entries that MUST NOT be touched:
+    #    - foreign dangling symlink
+    #    - dangling symlink into an ABSENT root (chrome-use root removed)
+    #    - live symlink into an outside directory
+    #    - real directory
+    foreign_dangling = agents_dir / "foreign-gone"
+    foreign_dangling.symlink_to(tmp_path / "other-place" / "foreign-gone")
+    absent_chrome = Path(env["SKILL_EVERYWHERE_CHROME"])
+    if absent_chrome.exists():
+        shutil.rmtree(absent_chrome)
+    absent_root_link = agents_dir / "chrome-skill"
+    absent_root_link.symlink_to(absent_chrome / "chrome-skill")
+    live_ext_src = tmp_path / "ext" / "live-ext"
+    live_ext_src.mkdir(parents=True)
+    live_ext_link = agents_dir / "live-ext"
+    live_ext_link.symlink_to(live_ext_src)
+    real_dir = agents_dir / "unmanaged-pack"
+    real_dir.mkdir()
+    (real_dir / "SKILL.md").write_text("---\nname: unmanaged-pack\n---\n", encoding="utf-8")
+
+    # Named --check does NOT flag dangling retired links (keeps ade-update row parsing clean)
+    assert run(catalog, "steps").returncode == 0
+    named_chk = run(catalog, "--check", "steps")
+    assert named_chk.returncode == 0, named_chk.stdout + named_chk.stderr
+    assert "dangling retired" not in named_chk.stderr
+
+    # --check --all fails with warnings for dangling retired ADE links and retired ADE copy
+    chk_before = run(catalog, "--check", "--all")
+    assert chk_before.returncode == 1
+    assert "dangling retired skill link still present" in chk_before.stderr
+    assert "bigteam" in chk_before.stderr and "cow-workspaces" in chk_before.stderr
+    assert "retired ADE skill copy still present" in chk_before.stderr
+    assert "linked-skill" not in chk_before.stderr
+    assert "foreign-gone" not in chk_before.stderr
+    assert "chrome-skill" not in chk_before.stderr
+
+    # --dry-run --all previews removal without mutating disk
+    dry = run(catalog, "--dry-run", "--all")
+    assert dry.returncode == 0, dry.stdout + dry.stderr
+    assert "would remove retired" in dry.stdout
+    assert (agents_dir / "bigteam").is_symlink()
+    assert retired_grok.is_dir()
+
+    # --all removes the dangling retired ADE links & copy while preserving every protected entry
+    applied = run(catalog, "--all")
+    assert applied.returncode == 0, applied.stdout + applied.stderr
+    assert "== dangling retired skills" in applied.stdout
+    assert unavailable_link.readlink() == unavailable_source
+    assert (unavailable_copy / "SKILL.md").is_file()
+    assert not os.path.lexists(agents_dir / "bigteam")
+    assert not os.path.lexists(agents_dir / "cow-workspaces")
+    assert not retired_grok.exists()
+    assert foreign_dangling.is_symlink()
+    assert absent_root_link.is_symlink()
+    assert live_ext_link.is_symlink() and live_ext_link.readlink() == live_ext_src
+    assert real_dir.is_dir() and not real_dir.is_symlink()
+
+    # Subsequent --check --all passes cleanly
+    chk_after = run(catalog, "--check", "--all")
+    assert chk_after.returncode == 0, chk_after.stdout + chk_after.stderr

@@ -34,6 +34,8 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import re
+import socket
 import stat
 import subprocess
 import sys
@@ -53,6 +55,7 @@ DEFAULT_LOG = Path(".local/state/djbclark-ade/send-guard-overrides.jsonl")
 EXIT_REFUSED = 4  # the ADE report class for "blocked"
 EXIT_REDIRECT = 3  # send to the decision's target, not to the one asked for
 MAX_PARENT_HOPS = 8  # a worker's worker's worker ...: further up is no proof
+SERVER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
 
 
 @dataclass(frozen=True)
@@ -63,9 +66,14 @@ class Decision:
     replaced_by: str = ""  # set on a `pass` that ignored a redirect (ADE_ALLOW_REPLACED_SEND): the successor it skipped
     resumed: str = ""  # set on a `pass` that un-archives the sender's OWN worker: "owner"
     proof: str = ""  # with resumed == "owner": the evidence (`label:ade.lead=<id>` or `parent:<id>`)
+    target_server_id: str | None = None  # Phase 2D: cross-host successor server_id for `--host` rewrite
+    final: bool = False  # on a `refuse`: permanent (an archived agent no handoff replaced), not a transient fail-closed deferral
 
     def as_dict(self) -> dict:
-        return {"action": self.action, "target": self.target, "reason": self.reason}
+        out = {"action": self.action, "target": self.target, "reason": self.reason}
+        if self.target_server_id:
+            out["target_server_id"] = self.target_server_id
+        return out
 
 
 
@@ -245,7 +253,8 @@ def decide(target: str, inspect, allow_archived: bool | str | None = False, stat
             successor = None
         if successor is not None and successor.get("Archived") is True:
             suffix = _candidate_suffix(find_candidates, successor or record)
-            return Decision(REFUSE, target, f"{ident} was replaced by {current}, which is archived too: nothing to send to{suffix}")
+            return Decision(REFUSE, target, f"{ident} was replaced by {current}, which is archived too: nothing to send to{suffix}",
+                            final=True)
         if allow_replaced == ident and record.get("Archived") is False:  # live: the send cannot un-archive it
             return Decision(PASS, target, f"{ident} was replaced by {current}, but {ALLOW_REPLACED_ENV} names it and it is live: "
                             "sent as asked", replaced_by=current)
@@ -261,7 +270,7 @@ def decide(target: str, inspect, allow_archived: bool | str | None = False, stat
                         f"and run it. Your own archived worker (launched by you or a lead you replaced: its `ade.lead=<you>` label, or "
                         f"your session as its Paseo parent) is let through without asking anyone, and this one is not provably yours. "
                         f"Send to its live owner; resuming another agent's archived one needs the operator's explicit "
-                        f"instruction ({ALLOW_ENV}=<its full id>, for that one send){suffix}")
+                        f"instruction ({ALLOW_ENV}=<its full id>, for that one send){suffix}", final=True)
     return Decision(PASS, target)
 
 
@@ -270,11 +279,11 @@ def _transport_env(env):
     return os.environ if env is None else env
 
 
-def paseo_inspect(paseo: str = "paseo", timeout: int = 5, env=None):
-    """An `inspect` callable over Paseo's loopback daemon API (zero subprocesses by default), or `paseo agent inspect`
-    when an explicit CLI binary path or `ADE_PASEO_TRANSPORT=cli` is requested. LookupError for a not-found agent."""
+def paseo_inspect(paseo: str = "paseo", timeout: int = 5, env=None, remote_host: str | None = None):
+    """An `inspect` callable over Paseo's loopback daemon API (zero subprocesses by default), or `paseo [--host H] agent inspect`
+    when an explicit CLI binary path, `ADE_PASEO_TRANSPORT=cli`, or `remote_host` is requested. LookupError for a not-found agent."""
     tenv = _transport_env(env)
-    use_cli = paseo_client.transport_mode(cli_override=paseo, env=tenv) == "cli"
+    use_cli = bool(remote_host) or paseo_client.transport_mode(cli_override=paseo, env=tenv) == "cli"
     if not use_cli:
         client = None
 
@@ -291,24 +300,26 @@ def paseo_inspect(paseo: str = "paseo", timeout: int = 5, env=None):
 
         return inspect_daemon
 
+    host_args = ["--host", remote_host] if remote_host else []
+
     def inspect(ident: str) -> dict:
-        proc = subprocess.run([paseo, "agent", "inspect", ident, "--json"], capture_output=True, text=True, timeout=timeout,
-                              check=False)
+        proc = subprocess.run([paseo, *host_args, "agent", "inspect", ident, "--json"], capture_output=True, text=True,
+                              timeout=timeout, check=False)
         if proc.returncode != 0:
             text = (proc.stderr + proc.stdout).lower()
-            if "not found" in text or "no agent" in text or "ambiguous" in text:
+            if "agent_not_found" in text or "agent not found" in text or "no agent" in text or "ambiguous" in text:
                 raise LookupError(ident)
             raise OSError(f"paseo agent inspect exited {proc.returncode}")
         return json.loads(proc.stdout)
     return inspect
 
 
-def paseo_ls_label(paseo: str = "paseo", timeout: int = 10, env=None):
+def paseo_ls_label(paseo: str = "paseo", timeout: int = 10, env=None, remote_host: str | None = None):
     """An `ls_label` callable over Paseo's loopback daemon API (zero subprocesses by default) or
-    `paseo ls -a -g --json --label K=V` when an explicit CLI binary or `ADE_PASEO_TRANSPORT=cli` is requested.
+    `paseo [--host H] ls -a -g --json --label K=V` when an explicit CLI binary, `ADE_PASEO_TRANSPORT=cli`, or `remote_host` is requested.
     Raises on any failure: a caller that cannot read the listing has no evidence (ownership fails closed)."""
     tenv = _transport_env(env)
-    use_cli = paseo_client.transport_mode(cli_override=paseo, env=tenv) == "cli"
+    use_cli = bool(remote_host) or paseo_client.transport_mode(cli_override=paseo, env=tenv) == "cli"
     if not use_cli:
         client = None
 
@@ -334,8 +345,10 @@ def paseo_ls_label(paseo: str = "paseo", timeout: int = 10, env=None):
 
         return ls_label_daemon
 
+    host_args = ["--host", remote_host] if remote_host else []
+
     def ls_label(label: str) -> list:
-        proc = subprocess.run([paseo, "ls", "-a", "-g", "--json", "--label", label], capture_output=True, text=True,
+        proc = subprocess.run([paseo, *host_args, "ls", "-a", "-g", "--json", "--label", label], capture_output=True, text=True,
                               timeout=timeout, check=False)
         if proc.returncode != 0:
             raise OSError(f"paseo ls exited {proc.returncode}")
@@ -402,24 +415,527 @@ def log_revive(
     )
 
 
-def guard(target: str, paseo: str = "paseo", env=None, log_path: Path | None = None, source: str = "send", **kw) -> Decision:
+def _dead_lead_note(target: str, paseo: str, env, kw: dict) -> str:
+    """When a refusal leaves the sender at a dead end, name why and what to run: the target's state (archived, closed, gone) and,
+    when it is a repo's lead, the exact `ade-lead-of ensure REPO` command that opens a fresh lead (operator ruling 2026-12-05).
+    Read-only (one inspect, a record read), best-effort: never raises and returns "" when nothing dead is proven."""
+    if target.startswith("-"):  # an option, never an agent: nothing to inspect (decide() skips it too)
+        return ""
+    try:
+        inspect_fn = paseo_inspect(paseo, env=env)
+        try:
+            record = inspect_fn(target)
+        except LookupError:
+            record = None
+        state = "gone" if record is None else lead_of.lead_state(record)
+        if state not in lead_of.DEAD_STATES:
+            return ""
+        ident = record.get("Id") if isinstance(record, dict) and isinstance(record.get("Id"), str) else target
+        records = dict(state_dir=kw.get("state_dir"), home=kw.get("home"), env=env)
+        repo = lead_of.repo_for_lead_id(ident, **records)  # the repo this agent is the recorded lead of
+        if repo is None and record and not lead_of._is_worker_row(record):  # a lead-shaped agent the record does not name
+            repo = lead_of.infer_repo_from_agent(record)
+        if repo is None:
+            hold = lead_of._hold_for_hint(ident, state, None, inspect_fn)
+            if hold:
+                return f" The target {ident} is {state} on this Paseo, but {hold}: `ensure` does not apply; message the owner on its host."
+            return (f" The target {ident} is {state}; its repo is not recorded here: `{lead_of.ENSURE_BIN} list --check` names the "
+                    f"repo leads that are dead, and `{lead_of.ENSURE_BIN} ensure REPO` opens a fresh one.")
+        return " " + lead_of.dead_lead_text(repo, ident, state, inspect_fn)
+    except Exception:  # noqa: BLE001 - a hint must never change the refusal
+        return ""
+
+
+def _resolve_coord_sock_and_gen(env_map, *, home: Path | None = None) -> tuple[Path | None, str | int | None, bool]:
+    """Pure-stdlib `coord.sock`, generation, and explicit-override flag (keeps bundled guard closure pure stdlib)."""
+    eff_home = home
+    if eff_home is None and env_map.get("HOME"):
+        eff_home = Path(env_map["HOME"]).expanduser()
+    base_home = eff_home or Path.home()
+    marker = Path(env_map.get("ADE_COORD_ENROLLMENT_MARKER") or str(base_home / ".local/state/ade-coord/enrollment.json"))
+    cfg_path = env_map.get("ADE_COORD_CONFIG")
+    if not cfg_path and marker.is_file():
+        try:
+            cfg_path = json.loads(marker.read_text(encoding="utf-8")).get("config")
+        except (OSError, ValueError, AttributeError):
+            cfg_path = None
+    gen: str | int | None = None
+    cfg_sock: Path | None = None
+    if cfg_path:
+        try:
+            cfg_data = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
+            st_dir = cfg_data.get("state_dir")
+            if isinstance(st_dir, str) and Path(st_dir).is_absolute():
+                cfg_sock = Path(st_dir) / "coord.sock"
+            raw_gen = cfg_data.get("generation")
+            if isinstance(raw_gen, str) and raw_gen.strip():
+                gen = raw_gen.strip()
+            elif isinstance(raw_gen, int) and not isinstance(raw_gen, bool):
+                gen = raw_gen
+        except (OSError, ValueError, AttributeError):
+            pass
+    explicit = (env_map.get("ADE_FLEET_COORD_SOCK") or "").strip()
+    if explicit:
+        return Path(explicit).expanduser(), gen, True
+    if cfg_sock is not None:
+        return cfg_sock, gen, False
+    default_sock = base_home / ".local/state/ade-coord/coord.sock"
+    return (default_sock if default_sock.exists() else None), gen, False
+
+
+def _coord_ipc_request(
+    sock_path: Path,
+    command: str,
+    req_input: dict,
+    *,
+    is_explicit: bool,
+) -> tuple[dict | None, str | None]:
+    """Bounded pure-stdlib JSON-line request against a verified local `coord.sock`."""
+    encoded = (json.dumps({"command": command, "input": req_input}, allow_nan=False) + "\n").encode("utf-8")
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    connected = False
+    try:
+        sock.settimeout(1.0)
+        sock.connect(str(sock_path))
+        connected = True
+        sock.sendall(encoded)
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > 4 * 1024 * 1024:
+                return None, "fleet_coord_response_too_large"
+            chunks.append(chunk)
+            if b"\n" in chunk:
+                break
+    except (FileNotFoundError, ConnectionRefusedError):
+        return (None, "fleet_coord_unavailable") if (is_explicit or connected) else ({"_skip": True}, None)
+    except TimeoutError:
+        return None, "fleet_coord_timeout"
+    except OSError:
+        return (None, "fleet_coord_error") if (is_explicit or connected) else ({"_skip": True}, None)
+    finally:
+        sock.close()
+    raw = b"".join(chunks)
+    line = raw.split(b"\n", 1)[0]
+    if not raw.endswith(b"\n") or not line:
+        return None, "fleet_coord_bad_response"
+    try:
+        data = json.loads(line.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None, "fleet_coord_bad_response"
+    if not isinstance(data, dict) or "ok" not in data:
+        return None, "fleet_coord_bad_response"
+    return data, None
+
+
+def _daemon_lacks_fleet_leads_capability(sock_path: Path) -> bool:
+    """True only when a live running `ade-coord` daemon answers `daemon stats` without `fleet_leads_v1`.
+
+    Pre-Phase-2D daemons (e.g. release ff308c6e) throw `INVALID` from `registry.js`'s default command branch
+    for `fleet lead list`. Probing `daemon stats` distinguishes a healthy pre-Phase-2D daemon (safe to degrade)
+    from an upgraded daemon returning a real `INVALID` error or a broken/unresponsive daemon (must fail closed).
+    """
+    stats_data, stats_err = _coord_ipc_request(sock_path, "daemon stats", {}, is_explicit=True)
+    if stats_err is not None or not isinstance(stats_data, dict) or stats_data.get("ok") is not True:
+        return False
+    res = stats_data.get("result")
+    if not isinstance(res, dict) or res.get("running") is not True:
+        return False
+    caps = res.get("capabilities")
+    return not (isinstance(caps, list) and "fleet_leads_v1" in caps)
+
+
+def _read_fleet_leads(env=None, *, home: Path | None = None) -> tuple[list[dict] | None, str | None]:
+    """Bounded pure-stdlib read of `ADE_FLEET_LEADS_V1` via `coord.sock`.
+
+    Returns `(leads, None)` on success or absent/unprovisioned store, and `(None, err_code)` when a live
+    or explicitly configured fleet lead authority fails (timeout, broker error, corrupt response) so callers
+    can fail closed instead of allowing sends during an active `transferring` handoff.
+    """
+    env_map = os.environ if env is None else env
+    if env_map.get("ADE_FLEET_DISABLE_LEADS", "").strip() == "1":
+        return [], None
+    sock_path, gen, is_explicit = _resolve_coord_sock_and_gen(env_map, home=home)
+    if sock_path is None:
+        return [], None
+    try:
+        pst = os.lstat(sock_path.parent)
+        if stat.S_ISLNK(pst.st_mode) or not stat.S_ISDIR(pst.st_mode) or pst.st_uid != os.geteuid():
+            return (None, "fleet_coord_untrusted") if is_explicit else ([], None)
+        sst = os.lstat(sock_path)
+        if stat.S_ISLNK(sst.st_mode) or not stat.S_ISSOCK(sst.st_mode) or sst.st_uid != os.geteuid():
+            return (None, "fleet_coord_untrusted") if is_explicit else ([], None)
+    except FileNotFoundError:
+        return (None, "fleet_coord_unavailable") if is_explicit else ([], None)
+    except OSError:
+        return (None, "fleet_coord_untrusted") if is_explicit else ([], None)
+
+    req_input: dict = {}
+    if gen is not None:
+        req_input["generation"] = gen
+    data, req_err = _coord_ipc_request(sock_path, "fleet lead list", req_input, is_explicit=is_explicit)
+    if req_err is not None:
+        return None, req_err
+    if not isinstance(data, dict) or data.get("_skip"):
+        return [], None
+    if not data.get("ok"):
+        code = str((data.get("error") or {}).get("code") or "UNKNOWN")
+        if code in ("UNKNOWN_COMMAND", "FLEET_NOT_PROVISIONED", "UNSUPPORTED"):
+            return [], None
+        if code == "INVALID" and _daemon_lacks_fleet_leads_capability(sock_path):
+            return [], None
+        return None, f"fleet_coord_error:{code}"
+    res = data.get("result")
+    if not isinstance(res, dict) or not isinstance(res.get("leads"), list):
+        return None, "fleet_coord_bad_response"
+    if res.get("provisioned") is False:
+        return [], None
+    out: list[dict] = []
+    for item in res["leads"]:
+        if not isinstance(item, dict):
+            continue
+        rec = item.get("record") if isinstance(item.get("record"), dict) else item
+        if isinstance(rec, dict):
+            out.append(rec)
+    return out, None
+
+
+def _match_fleet_lead_prefix(prefix: str, leads: list[dict]) -> str | None:
+    """If non-UUID `prefix` (len >= 6) uniquely matches a fleet lead owner/predecessor UUID, return that UUID."""
+    if not isinstance(prefix, str) or len(prefix) < 6 or not leads:
+        return None
+    low = prefix.lower()
+    matches: set[str] = set()
+    for rec in leads:
+        if not isinstance(rec, dict):
+            continue
+        for key in ("owner", "predecessor"):
+            obj = rec.get(key)
+            aid = obj.get("agent_id") if isinstance(obj, dict) else None
+            if isinstance(aid, str) and succ.UUID_RE.fullmatch(aid) and aid.lower().startswith(low):
+                matches.add(aid)
+    return next(iter(matches)) if len(matches) == 1 else None
+
+
+def _check_fleet_lead_fence(
+    target: str,
+    *,
+    env=None,
+    home: Path | None = None,
+    fleet_leads: list[dict] | None = None,
+) -> Decision | None:
+    """Phase 2D (`docs/fleet-load-distribution.md` §XII.E.3):
+    - Refuse/defer (`REFUSE`, exit 4) sends to a lead currently in `state == "transferring"`.
+    - Redirect (`REDIRECT` with `target_server_id`) sends to a predecessor whose lead moved to a successor."""
+    if not isinstance(target, str) or not succ.UUID_RE.fullmatch(target):
+        return None
+    if fleet_leads is None:
+        leads, leads_err = _read_fleet_leads(env, home=home)
+        if leads_err is not None:
+            return Decision(REFUSE, target, f"fleet lead authority unavailable ({leads_err}); refusing send fail-closed")
+    else:
+        leads = fleet_leads
+    if not leads:
+        return None
+    for rec in leads:
+        if not isinstance(rec, dict):
+            continue
+        state = rec.get("state")
+        repo = rec.get("repo") or "?"
+        owner = rec.get("owner") if isinstance(rec.get("owner"), dict) else None
+        pred = rec.get("predecessor") if isinstance(rec.get("predecessor"), dict) else None
+        cand = rec.get("candidate") if isinstance(rec.get("candidate"), dict) else None
+        if state == "transferring" and (
+            (owner and owner.get("agent_id") == target)
+            or (pred and pred.get("agent_id") == target)
+        ):
+            cand_host = cand.get("host") if cand else None
+            where = f" to {cand_host}" if cand_host else ""
+            return Decision(
+                REFUSE,
+                target,
+                f"lead {repo} ({target}) is transferring{where}; retry once handoff commits",
+            )
+        if state == "active" and pred and pred.get("agent_id") == target and owner:
+            succ_id = owner.get("agent_id")
+            if isinstance(succ_id, str) and succ.UUID_RE.fullmatch(succ_id) and succ_id != target:
+                srv_id = owner.get("server_id")
+                clean_srv = str(srv_id).strip() if isinstance(srv_id, str) and srv_id.strip() else None
+                host = owner.get("host") or clean_srv or "remote"
+                return Decision(
+                    REDIRECT,
+                    succ_id,
+                    f"lead {repo} handed off from {target} to {succ_id} on {host}",
+                    target_server_id=clean_srv,
+                )
+    return None
+
+
+def _local_server_id(env=None, *, home: Path | None = None) -> str | None:
+    """Read local Paseo serverId from `ADE_LOCAL_SERVER_ID` or `~/.paseo/server-id`."""
+    env_map = os.environ if env is None else env
+    explicit = (env_map.get("ADE_LOCAL_SERVER_ID") or "").strip()
+    if explicit and SERVER_ID_RE.fullmatch(explicit):
+        return explicit
+    eff_home = home
+    if eff_home is None and env_map.get("HOME"):
+        eff_home = Path(env_map["HOME"]).expanduser()
+    base_home = eff_home or Path.home()
+    paseo_home = Path(env_map.get("PASEO_HOME") or (base_home / ".paseo")).expanduser()
+    try:
+        sid = (paseo_home / "server-id").read_text(encoding="utf-8").strip()
+        if sid and SERVER_ID_RE.fullmatch(sid):
+            return sid
+    except OSError:
+        pass
+    return None
+
+
+def _verify_fleet_redirect(
+    decision: Decision,
+    *,
+    paseo: str,
+    env,
+    home: Path | None = None,
+    cli_paseo: str | None = None,
+) -> Decision:
+    """Verify a fleet-lead redirect's successor on its owning daemon before allowing redirect (fail closed).
+
+    Prevents redirecting a predecessor send into an archived successor (which would un-archive and run it)
+    or bypassing remote inspection when the successor's daemon is unreachable or unknown.
+    """
+    if decision.action != REDIRECT:
+        return decision
+    succ_id = decision.target
+    srv_id = decision.target_server_id
+    if srv_id is not None and not SERVER_ID_RE.fullmatch(srv_id):
+        return Decision(REFUSE, succ_id, f"invalid cross-host target_server_id {srv_id!r}")
+    local_srv = _local_server_id(env, home=home)
+    is_remote = bool(srv_id and (local_srv is None or srv_id != local_srv))
+    inspect_bin = (cli_paseo or paseo) if is_remote else paseo
+    inspect_fn = paseo_inspect(inspect_bin, env=env, remote_host=srv_id if is_remote else None)
+    where = f" on {srv_id!r}" if is_remote else " locally"
+    try:
+        rec = _record(inspect_fn, succ_id)
+    except Exception as exc:  # noqa: BLE001 - fail closed when successor state cannot be verified
+        return Decision(
+            REFUSE,
+            succ_id,
+            f"cannot verify fleet redirect successor {succ_id}{where} ({type(exc).__name__}); refusing fail-closed",
+        )
+    if rec is None:
+        return Decision(
+            REFUSE,
+            succ_id,
+            f"fleet redirect successor {succ_id} is unknown{where}; refusing fail-closed",
+        )
+    if rec.get("Archived") is not False:
+        return Decision(
+            REFUSE,
+            succ_id,
+            f"fleet redirect successor {succ_id}{where} is archived (or Archived unreadable): "
+            "a redirected send would un-archive and run it (ls-02)",
+        )
+    return decision
+
+
+def _guard_remote(
+    target: str,
+    *,
+    remote_host: str,
+    paseo: str,
+    env,
+    allow: bool | str,
+    sender: str,
+    log_path: Path | None,
+    source: str,
+    state_dir: Path | None = None,
+    home: Path | None = None,
+    fleet_leads: list[dict] | None = None,
+    cli_paseo: str | None = None,
+) -> Decision:
+    """Guard a `--host <remote_host>` send (CRITICAL-3 / ls-02 / Phase 2D): check `ADE_FLEET_LEADS_V1` transferring
+    fences and cross-host redirects, then inspect the target directly on the remote daemon and fail closed (`REFUSE`,
+    exit 4) if `Archived: true` (unless owned by the sender or explicitly allowed) or if remote inspection fails."""
+    if target.startswith("-"):
+        return Decision(PASS, target, "not an agent id: not guarded")
+    if not remote_host:
+        return Decision(REFUSE, target, "empty --host selector: refusing remote send fail-closed (ls-02)")
+    lead_dec = _check_fleet_lead_fence(target, env=env, home=home, fleet_leads=fleet_leads)
+    if lead_dec is not None:
+        return _verify_fleet_redirect(lead_dec, paseo=paseo, env=env, home=home, cli_paseo=cli_paseo)
+    remote_inspect = paseo_inspect(paseo, env=env, remote_host=remote_host)
+    try:
+        record = _record(remote_inspect, target)
+    except Exception as exc:  # noqa: BLE001 - fail closed for remote daemon sends
+        return Decision(
+            REFUSE,
+            target,
+            f"remote daemon {remote_host!r} inspect failed ({type(exc).__name__}); "
+            "cannot verify Archived state (ls-02 fail-closed)",
+        )
+    if record is None or not isinstance(record.get("Id"), str):
+        return Decision(PASS, target, f"unknown to remote paseo {remote_host!r}: not guarded")
+    ident = record["Id"]
+    if ident != target:
+        lead_dec2 = _check_fleet_lead_fence(ident, env=env, home=home, fleet_leads=fleet_leads)
+        if lead_dec2 is not None:
+            return _verify_fleet_redirect(lead_dec2, paseo=paseo, env=env, home=home, cli_paseo=cli_paseo)
+    if record.get("Archived") is True and not (allow is True or allow == ident):
+        # Check whether the sender owns this remote worker via remote ade.lead=<lineage> label.
+        ls_remote = paseo_ls_label(paseo, env=env, remote_host=remote_host)
+        local_inspect = paseo_inspect(paseo, env=env)
+        proof = ""
+        if succ.UUID_RE.fullmatch(sender) and sender != ident:
+            try:
+                if (
+                    succ.effective_lead(sender, state_dir, home) == sender
+                    and succ.successor_of(sender, state_dir, home, statuses=succ.ACKNOWLEDGED) is None
+                ):
+                    me = _record(local_inspect, sender)
+                    if me is not None and me.get("Archived") is False:
+                        lineage = succ.recent_lineage(sender, state_dir, home)
+                        if ls_remote(f"ade.lead={uuid.uuid4()}") == []:
+                            for lead in lineage:
+                                if not succ.UUID_RE.fullmatch(lead):
+                                    continue
+                                rows = ls_remote(f"ade.lead={lead}")
+                                if any(isinstance(r, dict) and r.get("id") == ident for r in rows):
+                                    proof = f"label:ade.lead={lead}"
+                                    break
+            except Exception:  # noqa: BLE001 - fail closed on remote owner proof
+                proof = ""
+        if proof:
+            d = Decision(
+                PASS,
+                target,
+                f"{ident} on remote {remote_host!r} is archived and is the sender's own worker ({proof}): resumed (logged)",
+                resumed="owner",
+                proof=proof,
+            )
+            log_resume(d, sender, log_path, source)
+            return d
+        return Decision(
+            REFUSE,
+            target,
+            f"{ident} on remote {remote_host!r} is archived: a send would un-archive and run it (ls-02). "
+            f"Resuming requires ownership proof or operator override ({ALLOW_ENV}={ident})",
+        )
+    return Decision(PASS, target)
+
+
+def guard(target: str, paseo: str = "paseo", env=None, log_path: Path | None = None, source: str = "send",
+          remote_host: str | None = None, **kw) -> Decision:
     """`decide` over the real paseo CLI, honouring ADE_ALLOW_ARCHIVED_SEND, ADE_ALLOW_REPLACED_SEND and the sender's ownership
     (PASEO_AGENT_ID); a use of the replaced override and every resume of the sender's own archived worker is logged
-    (`log_override`, `log_resume`)."""
+    (`log_override`, `log_resume`). When `remote_host` is set, checks NATS enrolled authority first and then inspects the
+    target on the remote daemon fail-closed (`_guard_remote`, CRITICAL-3 / ls-02)."""
     env = os.environ if env is None else env
+    eff_home = Path(kw["home"]) if kw.get("home") is not None else None
+    fleet_leads = kw.pop("fleet_leads", None)
+    cli_paseo = kw.pop("cli_paseo", None)
+    if fleet_leads is None:
+        leads, leads_err = _read_fleet_leads(env, home=eff_home)
+        if leads_err is not None:
+            return Decision(REFUSE, target, f"fleet lead authority unavailable ({leads_err}); refusing send fail-closed")
+    else:
+        leads = fleet_leads
+    lead_dec = _check_fleet_lead_fence(target, env=env, home=eff_home, fleet_leads=leads)
+    if lead_dec is not None:
+        return _verify_fleet_redirect(lead_dec, paseo=paseo, env=env, home=eff_home, cli_paseo=cli_paseo)
     message_owner = _coord().message_owner  # active or draining role owner (a drained owner must get "archive now")
+    allow = env.get(ALLOW_ENV) or False
     try:
         enrolled = message_owner(target)
+        if enrolled is not None and not succ.UUID_RE.fullmatch(enrolled):
+            # The broker's owner string becomes a `paseo send` argv element (and an inspect argument): never an option-shaped or
+            # otherwise garbled value (adversary review of PR 1331 round 2, D). Not echoed: it is untrusted text.
+            return Decision(REFUSE, target, "enrolled owner id is malformed (not a full agent id): nothing was sent; "
+                            "the coordination record needs the operator")
         if enrolled is not None:
-            record = paseo_inspect(paseo, env=env)(enrolled)
+            enrolled_fence = _check_fleet_lead_fence(enrolled, env=env, home=eff_home, fleet_leads=leads)
+            if enrolled_fence is not None:
+                return _verify_fleet_redirect(enrolled_fence, paseo=paseo, env=env, home=eff_home, cli_paseo=cli_paseo)
+            try:
+                record = paseo_inspect(paseo, env=env, remote_host=remote_host)(enrolled)
+            except LookupError:
+                record = None  # the role's owner is not on this Paseo (another host, or gone): its state cannot be read here
+            if record is None:
+                # The authority itself was read: the owner is authoritative. A closed or remote lead is a resting state, not an
+                # authority failure (2026-12-05: every send to an alias of a vps-hub lead refused as "authority unavailable").
+                return Decision(REDIRECT if enrolled != target else PASS, enrolled,
+                                "authoritative stable role owner (not known to this Paseo: another host or gone; state not checked here)")
             if record.get("Archived") is not False:
-                return Decision(REFUSE, target, "enrolled owner is archived or unavailable")
+                if enrolled == target and allow == enrolled:  # the operator's per-id override reaches the enrolled path too ...
+                    try:  # ... but never beats a local succession (decide(): a handed-off agent is never resumed)
+                        sdir = Path(kw["state_dir"]) if kw.get("state_dir") is not None else succ.default_state_dir(env)
+                        phome = Path(kw["home"]) if kw.get("home") is not None else succ.default_home(env)
+                        hpath = sdir / f"handoff-{enrolled}.json"
+                        if os.path.lexists(hpath) and succ._read_record(hpath) is None:
+                            replaced = True
+                        else:
+                            # Check local completed succession via `succ.chain` directly: `_follow` calls `effective_lead`, which
+                            # short-circuits when `current_role(enrolled) == enrolled` and would miss a completed local handoff.
+                            replaced = (
+                                succ.chain(enrolled, sdir, phome)[-1] != enrolled
+                                or _follow(enrolled, _cached(paseo_inspect(paseo, env=env, remote_host=remote_host)), sdir, phome) != enrolled
+                            )
+                    except Exception:  # noqa: BLE001 - an unreadable or cyclic ledger: ownership of the succession unknown
+                        replaced = True
+                    if not replaced:
+                        return Decision(PASS, target, f"{enrolled} is the enrolled role owner and is archived: resumed on {ALLOW_ENV}")
+                    return Decision(REFUSE, target, f"enrolled owner {enrolled} is archived and a completed or acknowledged handoff "
+                                    "replaced it (or its succession ledger cannot be read): it is never resumed; send to its successor")
+                return Decision(REFUSE, target, f"enrolled owner {enrolled} is archived or unavailable: a send would un-archive and "
+                                "run it. Send to its live owner; resuming another agent's archived one needs the operator's explicit "
+                                f"instruction ({ALLOW_ENV}=<its full id>, for that one send)" + _dead_lead_note(enrolled, paseo, env, kw))
             return Decision(REDIRECT if enrolled != target else PASS, enrolled, "authoritative stable role owner")
-    except Exception:  # noqa: BLE001 - fails closed: any enrollment lookup failure refuses the send, with no local fallback
+    except Exception as exc:  # noqa: BLE001 - fails closed: any enrollment lookup failure refuses the send, with no local fallback
         # A configured enrollment or role read error must never become legacy pass.
-        return Decision(REFUSE, target, "enrolled authority unavailable; no local fallback")
+        code = f" ({exc})" if type(exc).__name__ == "CoordinationError" and re.fullmatch(r"[A-Z][A-Z_]+", str(exc)) else ""
+        return Decision(REFUSE, target, "enrolled authority unavailable; no local fallback" + code + _dead_lead_note(target, paseo, env, kw))
     sender = (env.get(SENDER_ENV) or "").strip()
-    inspect_fn = paseo_inspect(paseo, env=env)
+    if remote_host is not None:
+        return _guard_remote(
+            target,
+            remote_host=remote_host,
+            paseo=paseo,
+            env=env,
+            allow=allow,
+            sender=sender,
+            log_path=log_path,
+            source=source,
+            state_dir=kw.get("state_dir"),
+            home=eff_home,
+            fleet_leads=leads,
+            cli_paseo=cli_paseo,
+        )
+    inspect_fn = _cached(paseo_inspect(paseo, env=env))
+    resolved_ident: str | None = target if succ.UUID_RE.fullmatch(target) else None
+    if leads and not target.startswith("-") and resolved_ident is None:
+        prefix_hit = _match_fleet_lead_prefix(target, leads)
+        if prefix_hit is not None:
+            pref_fence = _check_fleet_lead_fence(prefix_hit, env=env, home=eff_home, fleet_leads=leads)
+            if pref_fence is not None:
+                return _verify_fleet_redirect(pref_fence, paseo=paseo, env=env, home=eff_home, cli_paseo=cli_paseo)
+        try:
+            rec = _record(inspect_fn, target)
+        except Exception as exc:  # noqa: BLE001 - fail closed on non-UUID target when active fleet leads exist
+            return Decision(
+                REFUSE,
+                target,
+                f"cannot resolve non-UUID target {target!r} against active fleet lead authority ({type(exc).__name__}); "
+                "pass full UUID or retry",
+            )
+        if rec is not None and isinstance(rec.get("Id"), str):
+            resolved_ident = rec["Id"]
+            ident_fence = _check_fleet_lead_fence(resolved_ident, env=env, home=eff_home, fleet_leads=leads)
+            if ident_fence is not None:
+                return _verify_fleet_redirect(ident_fence, paseo=paseo, env=env, home=eff_home, cli_paseo=cli_paseo)
     if "find_candidates" not in kw:
         kw["find_candidates"] = lambda rec: lead_of.candidates_hint_for_refusal(
             rec,
@@ -430,8 +946,24 @@ def guard(target: str, paseo: str = "paseo", env=None, log_path: Path | None = N
             home=kw.get("home"),
             env=env,
         )
-    d = decide(target, inspect_fn, allow_archived=env.get(ALLOW_ENV) or False,
+    d = decide(target, inspect_fn, allow_archived=allow,
                allow_replaced=env.get(ALLOW_REPLACED_ENV) or None, sender=sender or None, ls_label=paseo_ls_label(paseo, env=env), **kw)
+    if leads and d.action == REDIRECT:
+        after_fence = _check_fleet_lead_fence(d.target, env=env, home=eff_home, fleet_leads=leads)
+        if after_fence is not None:
+            return _verify_fleet_redirect(after_fence, paseo=paseo, env=env, home=eff_home, cli_paseo=cli_paseo)
+    if leads and d.action == REFUSE and resolved_ident is not None:
+        # Resolve chained local A -> B (archived locally after cross-host retirement) -> C (live on remote fleet host).
+        try:
+            sdir = Path(kw["state_dir"]) if kw.get("state_dir") is not None else succ.default_state_dir(env)
+            phome = Path(kw["home"]) if kw.get("home") is not None else succ.default_home(env)
+            local_end = succ.effective_lead(resolved_ident, sdir, phome)
+        except Exception:  # noqa: BLE001
+            local_end = resolved_ident
+        if local_end != resolved_ident and succ.UUID_RE.fullmatch(local_end):
+            end_fence = _check_fleet_lead_fence(local_end, env=env, home=eff_home, fleet_leads=leads)
+            if end_fence is not None:
+                return _verify_fleet_redirect(end_fence, paseo=paseo, env=env, home=eff_home, cli_paseo=cli_paseo)
     if d.replaced_by:
         log_override(d, log_path, source)
     if d.resumed:

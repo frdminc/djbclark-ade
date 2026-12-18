@@ -18,13 +18,17 @@
 # is installed, enabled AND in `enforce` mode (`~/.local/state/djbclark-ade/ade-claim.mode`); its default, observe mode, changes nothing.
 # The helper is found beside this script (bin/ade-paseo-guard of the checkout it lives in, through any symlink), never in the cwd.
 #
-# Order of work, cheapest first (no Python unless a `send` word is on the command line):
-#   1. No argument is `send`: exec the real paseo untouched.
-#   2. Otherwise `python3 -I bin/ade-paseo-guard ARGS...`, which parses `[global opts] [agent] send [opts] TARGET` (options may also
-#      follow `agent` and `send`), asks `paseo agent inspect` (the real paseo by absolute path, so the probe never re-enters this
-#      shim), and execs the real paseo: as asked (a live or unknown target, an explicit --host/--home), with the target rewritten
-#      to its successor (a completed or acknowledged self-handoff replaced it), or not at all (exit 4: archived with no successor, a cyclic
-#      ledger, a redirect that would be a send to oneself).
+# Order of work, cheapest first (no Python unless `send`, `permit`, or a Venice-mentioning arg is on the command line):
+#   1. No argument is `send`, `permit`, or mentions `venice` (case-insensitive, covering `pi/venice/*`, `ADE_ALLOW_VENICE`, `VENICE_API_KEY`):
+#      unset `ADE_ALLOW_VENICE` and `ADE_ALLOW_PEER_PERMIT` and exec the real paseo untouched.
+#   2. Otherwise `python3 -I bin/ade-paseo-guard ARGS...`, which:
+#      (a) for `[global opts] [agent] send [opts] TARGET`, asks `paseo agent inspect` and passes, redirects, or refuses (exit 4);
+#      (b) for `run`, `agent run|create|update`, `schedule create|update`, refuses `--env`/`-e` setting `ADE_ALLOW_VENICE` or
+#          `VENICE_API_KEY` and refuses Venice.ai targets unless Dann-exempt or explicitly approved via `ADE_ALLOW_VENICE=1`
+#          (operator ruling 2026-12-07; fail-closed exit 4), then unsets `ADE_ALLOW_VENICE` unconditionally before execing real paseo;
+#      (c) for `[global opts] permit allow|deny ...`, refuses operator ask_question/elicitation/plan/mode cards, `--all`, remote
+#          (`--host`/`PASEO_HOST`) or alternate `--home`, and non-owned peer agents (Rule 11, 2026-12-09, getpaseo/paseo#12787;
+#          fail-closed exit 4, also fails closed if python3/helper is unavailable), then unsets `ADE_ALLOW_PEER_PERMIT` before exec.
 # The real paseo is the first `paseo` on PATH (or ADE_REAL_PASEO) that is a regular executable file and not a shim: every copy of
 # this file is skipped, wherever it lives, so two checkouts' agent-bin directories on one PATH do not call each other.
 # Three re-entry counters stop a wrapper that runs a shim again. ADE_PASEO_SHIM_DEPTH (cap 8) counts only an exec chain: it is valid
@@ -40,8 +44,10 @@
 # every other code is the real paseo's. (127 also: the total passed 256 inside one 10-minute window.)
 # Environment: ADE_REAL_PASEO (the real paseo; skips the PATH search; the shim passes it only to its helper), ADE_PYTHON (default python3),
 # ADE_ALLOW_ARCHIVED_SEND=<full id> (operator: resume one archived agent; the sender's own archived worker needs no override, ruling
-# 2026-11-21), ADE_ALLOW_REPLACED_SEND=<full id> (operator: send to a replaced agent that is still live), ADE_SEND_GUARD_LOG (override
-# and own-worker resume log; default ~/.local/state/djbclark-ade/send-guard-overrides.jsonl).
+# 2026-11-21), ADE_ALLOW_REPLACED_SEND=<full id> (operator: send to a replaced agent that is still live), ADE_ALLOW_VENICE=1 (operator:
+# explicit single-launch approval for Venice.ai; unset before execing real paseo; Dann agents are exempt, ruling 2026-12-07),
+# ADE_ALLOW_PEER_PERMIT=<target_uuid>:<req_id> (operator: explicit non-elicitation permit override; unset before execing real paseo; never overrides elicitation cards),
+# ADE_SEND_GUARD_LOG (override and own-worker resume log; default ~/.local/state/djbclark-ade/send-guard-overrides.jsonl).
 set -u
 
 self="$0"
@@ -147,12 +153,19 @@ if [ -z "$real" ]; then
   exit 127
 fi
 
-# 1: no `send` word: nothing to judge
+# 1: fast path: only `send`, `permit`, or Venice-mentioning invocations need Python
 has_send=0
+has_venice=0
+has_permit=0
 for a in "$@"; do
-  if [ "$a" = send ]; then has_send=1; break; fi
+  if [ "$a" = send ]; then has_send=1; fi
+  if [ "$a" = permit ]; then has_permit=1; fi
+  case "$a" in
+    *[Vv][Ee][Nn][Ii][Cc][Ee]*) has_venice=1 ;;
+  esac
 done
-if [ "$has_send" = 0 ]; then
+if [ "$has_send" = 0 ] && [ "$has_venice" = 0 ] && [ "$has_permit" = 0 ]; then
+  unset ADE_ALLOW_VENICE ADE_ALLOW_PEER_PERMIT
   exec "$real" "$@"
 fi
 
@@ -169,6 +182,15 @@ helper_path() {
 py="${ADE_PYTHON:-python3}"
 helper=$(helper_path)
 if ! command -v "$py" > /dev/null 2>&1 || ! [ -f "$helper" ]; then
+  unset ADE_ALLOW_VENICE ADE_ALLOW_PEER_PERMIT
+  if [ "$has_venice" = 1 ]; then
+    echo "paseo shim: Venice guard unavailable (needs python3 and bin/ade-paseo-guard); failing closed" >&2
+    exit 4
+  fi
+  if [ "$has_permit" = 1 ]; then
+    echo "paseo shim: permit guard unavailable (needs python3 and bin/ade-paseo-guard); failing closed" >&2
+    exit 4
+  fi
   echo "paseo shim: guard unavailable (needs python3 and bin/ade-paseo-guard); running paseo unguarded" >&2
   exec "$real" "$@"
 fi

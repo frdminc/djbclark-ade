@@ -1,0 +1,2 @@
+### Fixed
+- Hardened the `/loose` Rule 2 item 7 upstream-format reader snippet (`skills/loose/SKILL.md`): discarded non-zero `gh api` fetches before building the untrusted blob, added `.github/DISCUSSION_TEMPLATE` discovery with `no_template` status, `discussion` category, `requires_search_evidence`, and optional `TARGET` (`issue|discussion`), expanded closed `SECTIONS`/`ENV` vocabularies, and added up to 3 bounded retries with safe caller-derived GitHub URL fallback on `operator_review_required` (#1358).

@@ -172,6 +172,29 @@ SUBACCOUNT_POOLS = {
     "clinepass:default": "clinepass",
 }
 
+# Accounts that have a single-account pool_id mapping in POOL_TO_ACCOUNT (excluding bare
+# sub-account prefixes like "clinepass", which require a sub-account suffix such as
+# "clinepass-t-e" to be mapped).
+SINGLE_ACCOUNT_MAPPED = frozenset(POOL_TO_ACCOUNT.values()) - frozenset(SUBACCOUNT_POOLS.values())
+
+
+def is_known_mapped_account(acct):
+    """True when `acct` has an explicit aiuse quota mapping (single-account or named sub-account).
+
+    Bare sub-account prefixes ("opencode-go", "clinepass") return False because they name no
+    billing sub-account and genuinely lack a quota mapping.
+    """
+    if not isinstance(acct, str) or not acct:
+        return False
+    if acct in SINGLE_ACCOUNT_MAPPED:
+        return True
+    for prefix in SUBACCOUNT_POOLS.values():
+        if acct.startswith(f"{prefix}-"):
+            suffix = acct[len(prefix) + 1:]
+            if re.fullmatch(r"[A-Za-z0-9._-]+", suffix):
+                return True
+    return False
+
 
 def account_for_pool(pool):
     """The Pi billing account a single aiuse pool reading maps to, or None.
@@ -372,14 +395,17 @@ def main():
                     "alternative": alt(model, acct, exhausted, accounts) if stuck and is_pi else None})
     stuck = [o for o in out if o["stuck"]]
     live = [o for o in out if o["status"] not in NOT_LIVE and o["family"] == "pi"]
-    # An account with no aiuse mapping (a bare `opencode-go/` provider names no billing sub-account) cannot be judged:
-    # say so instead of showing a bare "?" that reads as healthy.
-    unmapped = sorted({o["account"] for o in live
-                       if o["account"] not in accounts and o["account"] not in KNOWN_EMPTY and o["account"] != "unknown"}) \
+    # Distinguish truly unmapped providers (e.g. bare `opencode-go/` or `openrouter/`) from known mapped accounts
+    # (e.g. `opencode-go-djbclark`) transiently absent from a partial aiuse cache snapshot.
+    missing_live = sorted({o["account"] for o in live
+                           if o["account"] not in accounts and o["account"] not in KNOWN_EMPTY and o["account"] != "unknown"}) \
         if not quota_error else []      # an unread quota is the quota_error alert, not a mapping finding per account
+    unmapped = [acct for acct in missing_live if not is_known_mapped_account(acct)]
+    unread_mapped = [acct for acct in missing_live if is_known_mapped_account(acct)]
     if as_json:
         print(json.dumps({"stuck": stuck, "all_pi": out, "accounts": accounts,
-                          "exhausted": sorted(exhausted), "low": low, "unmapped": unmapped,
+                          "exhausted": sorted(exhausted), "low": low,
+                          "unmapped": unmapped, "unread_mapped": unread_mapped,
                           "quota_error": quota_error, "quota_source": quota_source}, indent=1))
     else:
         for o in out:
@@ -392,6 +418,8 @@ def main():
                       else "        -> no healthy alternative found")
         for acct in unmapped:
             print(f"\nno quota mapping for account {acct}: its agents cannot be judged")
+        for acct in unread_mapped:
+            print(f"\nno reading in this aiuse snapshot for mapped account {acct}: temporarily unread")
         if quota_source == "snapshot-stale":
             print("\nquota read from stale snapshot fallback (aiuse timed out)")
         if quota_error:

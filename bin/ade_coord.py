@@ -22,6 +22,19 @@ import uuid
 class CoordinationError(ValueError):
     pass
 
+
+class FleetConflict(CoordinationError):
+    def __init__(self, current):
+        super().__init__("CAS_CONFLICT")
+        self.current = current
+
+
+FLEET_RUNTIME_COMMANDS = frozenset({
+    "fleet health publish", "fleet health list", "fleet state get", "fleet state cas",
+    "fleet lease publish", "fleet lease list",
+    "fleet lead get", "fleet lead cas", "fleet lead list",
+})
+
 ROOT = Path(__file__).resolve().parents[1]
 BUNDLE_ENV = "ADE_COORD_BUNDLE_ROOT"
 DEFAULT_BUNDLE = Path(".local/share/djbclark-ade/coord/current")
@@ -413,7 +426,10 @@ def _socket_call(state_dir, command, body, *, cfg, timeout_s):
         if not isinstance(data, dict) or "ok" not in data:
             raise CoordinationError("UNKNOWN_COORDINATION_OUTCOME")
         if not data["ok"]:
-            raise CoordinationError(data.get("error", {}).get("code", "UNKNOWN"))
+            error = data.get("error", {})
+            if command == "fleet state cas" and error.get("code") == "CAS_CONFLICT":
+                raise FleetConflict(error.get("current"))
+            raise CoordinationError(error.get("code", "UNKNOWN"))
         return data.get("result")
     except (_SocketUnavailable, CoordinationError):
         raise
@@ -424,7 +440,11 @@ def _socket_call(state_dir, command, body, *, cfg, timeout_s):
 
 
 def call(command, request, *, cfg=None, _retirement_proof=False):
-    cfg = cfg or config()
+    if command == "broker provision-fleet" and request.get("confirm") != "ADE_FLEET_V1":
+        raise CoordinationError("INVALID")
+    cfg = cfg or (config(include_registry=False) if command in FLEET_RUNTIME_COMMANDS else config())
+    if command in FLEET_RUNTIME_COMMANDS and not cfg:
+        raise CoordinationError("DAEMON_UNAVAILABLE")
     if command == "daemon stats" and not cfg:
         return {"running": False, "enrolled": False}
     if not cfg:
@@ -444,15 +464,16 @@ def call(command, request, *, cfg=None, _retirement_proof=False):
         "operation intent", "operation inspect", "operation reconcile",
         "shared-operation intent", "shared-operation inspect", "shared-operation list", "shared-operation reconcile",
         "artifact read", "artifact upload", "doctor check", "broker provision", "daemon stats",
+        "broker provision-fleet", "fleet doctor", *FLEET_RUNTIME_COMMANDS,
     }
     if command not in allowed:
         raise CoordinationError("INVALID_COMMAND")
     offline = {"report buffer", "outbox status", "operation intent", "operation inspect", "operation reconcile"}
-    long_ops = {"artifact upload", "artifact read", "outbox reconcile", "broker provision", "inbox pull", "inbox ack"}
+    long_ops = {"artifact upload", "artifact read", "outbox reconcile", "broker provision", "broker provision-fleet", "inbox pull", "inbox ack"}
     def invoke(action, body, network):
         payload_obj = {**body, "generation": cfg["generation"]}
         payload = json.dumps(payload_obj, allow_nan=False).encode()
-        if network and action != "broker provision":
+        if network and action not in {"broker provision", "broker provision-fleet"}:
             started = time.monotonic()
             timeout_s = 60.0 if action in long_ops else 20.0
             try:
@@ -460,6 +481,9 @@ def call(command, request, *, cfg=None, _retirement_proof=False):
                 metric(action, time.monotonic() - started, len(payload), 0, via_socket=1)
                 return res
             except _SocketUnavailable as exc:
+                if action in FLEET_RUNTIME_COMMANDS:
+                    metric(action, time.monotonic() - started, len(payload), 0, daemon_unavailable=1)
+                    raise CoordinationError("DAEMON_UNAVAILABLE") from None
                 metric(action, time.monotonic() - started, len(payload), 0, ipc_fallbacks=1, fallback_reason=str(exc)[:64])
                 if action == "daemon stats":
                     return {"running": False}

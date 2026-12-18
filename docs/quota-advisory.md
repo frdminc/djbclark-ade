@@ -11,7 +11,33 @@ families and all other providers still require a matching configured pool.
 
 `config/quota-advisory.toml` owns default thresholds and optional `[pools.ID]`
 overrides. Values are percent **remaining**, inclusive at each boundary:
-10 or less is critical; 30 or less is conserve; above that is ok. Missing,
+10 or less is critical; 30 or less is conserve; above that is ok. These global
+values are the **fallback** (2026-12-05, two Claude accounts): a wrap-up or
+handoff costs roughly fixed absolute tokens, so when the pool's account reports
+aiuse's price-scaled `floor_percent` (`clamp(reserve_usd / monthly_price * 100,
+2, 20)`, see aiuse `docs/json-contract.md` "Headroom floors"), the lines are
+`critical = floor * critical_floor_multiple` and `conserve = floor *
+conserve_floor_multiple` (config keys `[thresholds]`, 1 and 3): 5 / 15 on the
+$200 Max 20x, 20 / 60 on the $20 Pro. An explicit `[pools.ID]` value still wins;
+removing the two multiples switches derivation off. The level is judged on the
+pool's `remaining`, which is the tightest window (aiuse's headroom is the least
+over every window, the Pro account's weekly window included), and the printed
+line names the binding window, the account and the lines used.
+
+Two Claude accounts share one aiuse `pool_id`/family and differ only by
+`account`. A default `claude` launch runs as the **live login**
+(`oauthAccount.emailAddress` in `~/.claude.json`, the field cswap itself reads;
+`$CLAUDE_CONFIG_DIR` is ignored because the daemon launches workers on the default login), cross-checked against cswap's
+record (`~/.claude-swap-backup/sequence.json`, `activeAccountNumber` and the
+slot's `email` only): the record can be stale after an in-session `/login`, so
+a disagreement means unknown. `route_agent` lets only the live account's rows
+fund the `claude` pool; any other account is listed under `other_accounts` and
+printed as "not launchable by default" (`cswap run N` per terminal can use it,
+the router does not plan that). An unknown account keeps the old fail-closed
+fold (the tightest reading wins). `ROUTE_AGENT_CLAUDE_ACTIVE_ACCOUNT` is a
+fixture override (empty means unknown); never export it in a long-lived shell.
+The `--available` path only: the snapshot-file fallback and `excluded[]` still
+fold both accounts (closed, never open). Missing,
 invalid, future-dated or stale per-pool readings are unknown, never ok. The
 maximum age is configured independently of routing. Unknown config prints an
 unavailable reminder and does not fail the batch. No daemon, prompt hook,
