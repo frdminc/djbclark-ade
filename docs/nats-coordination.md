@@ -313,6 +313,16 @@ The gate calls **`paseo daemon status --json`** and checks top-level
 `daemonVersion`/`serverId`, then checks inspected Provider and post-archive
 `Status == "closed"`.
 
+An acknowledged self-handoff can refresh a stale daemon-version contract on
+the same pending attempt before draining starts. The original active broker
+snapshot must still match, and the journal must contain no retirement evidence
+or result. The supplied checkpoint must match the journaled bytes before
+refresh or a pre-drain retry of an interrupted refresh. The controller
+verifies the new contract against the independent manifest and the running
+daemon, and retains the previous contract in the journal. Once draining
+starts, the attempt keeps its original proof and
+requires reconciliation if that proof becomes invalid.
+
 ## Dead or errored owner recovery (`role recover`)
 
 When an enrolled role owner dies (`Archived == True`) or enters `Status == "error"`

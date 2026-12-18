@@ -21,6 +21,7 @@ process_identity = _sibling("ade_coord_resources").process_identity
 same_process = _sibling("ade_coord_resources").same_process
 admission = _sibling("ade_coord_resources").admission
 mark_admission = _sibling("ade_coord_resources").mark_admission
+admission_marker_path = _sibling("ade_coord_resources").admission_marker_path
 
 SUPPORTED_RETIREMENT_PROVIDERS = ("antigravity", "claude", "codex", "pi")
 MAX_CHECKPOINT_BYTES = 8 * 1024 * 1024
@@ -118,6 +119,43 @@ def _verify_close_contract(contract, *, cfg, prior, native_call, source=None, le
         raise CoordinationError("UNSUPPORTED_PROVIDER_CLOSE_CONTRACT")
 
 
+def _replacement_close_contract(saved, *, cfg, prior, native_call):
+    live = native_call("daemon-status")
+    server, version = live.get("serverId"), live.get("daemonVersion")
+    provider = saved.get("provider")
+    if (
+        server != prior["owner"]["server"] or server != saved.get("server")
+        or not isinstance(version, str) or not version or version == saved.get("daemon_version")
+        or provider not in SUPPORTED_RETIREMENT_PROVIDERS or saved.get("verified") is not True
+    ):
+        return None
+    manifest = json.loads(Path(cfg["generation_manifest"]).read_text())
+    replacement = next((
+        contract for contract in _manifest_contracts(manifest)
+        if contract.get("provider") == provider and contract.get("server") == server
+        and contract.get("daemon_version") == version and contract.get("verified") is True
+    ), None)
+    if replacement is not None:
+        source = native_call("inspect", prior["owner"]["agent"])
+        if source.get("Archived") is not False:
+            return None
+        _verify_close_contract(replacement, cfg=cfg, prior=prior, native_call=native_call, source=source)
+    return replacement
+
+
+def _drain_started(root, role, prior, attempt):
+    # The local fence is written before the broker transition. An active broker
+    # snapshot alone cannot rule out interruption between those two writes.
+    try:
+        marker = json.loads(admission_marker_path(root, role).read_text())
+    except FileNotFoundError:
+        return False
+    return marker.get("attempt_id") == attempt or (
+        marker.get("generation") == prior["generation"]
+        and marker.get("ownership_epoch") == prior["ownership_epoch"]
+    )
+
+
 def local_role_claims(role):
     module=_sibling("ade_claims");directory=module.claims_dir()
     if not directory.exists():return []
@@ -170,6 +208,15 @@ def _verify_role_resources(cfg, role, prior, root, bindings_list, resource_free,
     finally:
         if jobs is not None:
             jobs.close()
+
+
+def _read_checkpoint(path):
+    with Path(path).open("rb") as stream:
+        checkpoint = stream.read(MAX_CHECKPOINT_BYTES + 1)
+        os.fsync(stream.fileno())
+    if len(checkpoint) > MAX_CHECKPOINT_BYTES:
+        raise CoordinationError("CHECKPOINT_TOO_LARGE")
+    return checkpoint
 
 
 def transfer(request, *, cfg=None, native_call=native, inspect=process_identity, users=census, protocol=call, _authorized_self_handoff=False):
@@ -234,9 +281,7 @@ def transfer(request, *, cfg=None, native_call=native, inspect=process_identity,
             remote=any(next_owner[key]!=initial["record"]["owner"][key] for key in ("host","server"))
             if remote and not resource_free:
                 raise CoordinationError("REMOTE_RESOURCE_ADAPTER_REQUIRED")
-            with Path(request["checkpoint_path"]).open("rb") as stream:
-                checkpoint=stream.read(MAX_CHECKPOINT_BYTES + 1);os.fsync(stream.fileno())
-            if len(checkpoint)>MAX_CHECKPOINT_BYTES:raise CoordinationError("CHECKPOINT_TOO_LARGE")
+            checkpoint = _read_checkpoint(request["checkpoint_path"])
             static_runtime = settings.get("runtime")
             if (
                 isinstance(static_runtime, dict)
@@ -279,7 +324,34 @@ def transfer(request, *, cfg=None, native_call=native, inspect=process_identity,
         if not runtime.get("processes") and not active_contract:
             raise CoordinationError("BOUND_PROVIDER_BIRTH_IDENTITIES_OR_AUDITED_CLOSE_REQUIRED")
         if active_contract:
-            _verify_close_contract(active_contract, cfg=cfg, prior=prior, native_call=native_call, legacy_codex=bool(codex_contract and not close_contract))
+            pre_drain_retry = (
+                old is not None and authorized_self and intent.get("authorized_self_handoff") is True
+                and old[3] == "pending" and old[4] is None and evidence == {}
+                and current == initial and prior["state"] == "active"
+                and not _drain_started(root, role, prior, attempt)
+            )
+            replacement = None
+            try:
+                _verify_close_contract(active_contract, cfg=cfg, prior=prior, native_call=native_call, legacy_codex=bool(codex_contract and not close_contract))
+            except CoordinationError as error:
+                if str(error) != "RUNNING_DAEMON_CONTRACT_MISMATCH" or not pre_drain_retry:
+                    raise
+                replacement = _replacement_close_contract(active_contract, cfg=cfg, prior=prior, native_call=native_call)
+                if replacement is None or protocol("role get", {"role_id": role}, cfg=cfg) != initial:
+                    raise
+            if pre_drain_retry and (replacement is not None or intent.get("prior_close_contracts")):
+                # Check the supplied checkpoint before updating the journal or
+                # resuming a refresh interrupted before the admission fence.
+                if _read_checkpoint(request["checkpoint_path"]) != checkpoint:
+                    raise CoordinationError("HANDOFF_CHECKPOINT_CHANGED")
+            if replacement is not None:
+                intent.setdefault("prior_close_contracts", []).append(active_contract)
+                runtime.pop("codex_close_contract", None)
+                runtime["close_contract"] = active_contract = replacement
+                with db:
+                    db.execute("UPDATE handoff_attempts SET intent=? WHERE role=? AND attempt=?", (
+                        json.dumps(intent, sort_keys=True), role, attempt,
+                    ))
         resource_free=intent.get("resource_free",False)
         if resource_free != (settings.get("resource_free") is True):
             raise CoordinationError("RESOURCE_SCOPE_CHANGED_DURING_HANDOFF")
