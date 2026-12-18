@@ -641,6 +641,9 @@ New-machine setup steps:
 1. Install the `kokoro-cli` package (`uv tool install kokoro-cli`, the automated catalog scope verified observe-only by `kokoro --version`), then run the required manual asset fetch `kokoro setup --model int8` once to download the ONNX model and voices (verify assets with `kokoro doctor`; note `kokoro doctor` creates its recordings directory and returns exit `0` even if assets are missing).
 2. Install Herald: once [gpambrozio/paseo-plugins#126](https://github.com/gpambrozio/paseo-plugins/pull/126) merges and releases, prefer the registry-reviewed route `paseo plugin add gpambrozio/herald` (or the direct npm route `paseo plugin install npm:@gpambrozio/paseo-herald`, which follows npm rather than registry pins); until then, use the interim owner-managed fork install `paseo plugin install git:frdminc/paseo-plugins-gpambrozio:herald --ref feat/herald-kokoro-tts` (keep it owner-managed while on a branch, as `paseo plugin update` can target the repo's default HEAD).
 3. Configure speech settings via Herald's Paseo Settings UI (Engine: `kokoro`, Voice: `am_echo`, Rate: `1.5` / Fast) — or if editing `~/.paseo/plugin-settings/herald/speech.json` directly, preserve any existing keys inside Paseo's required version-1 envelope: `{"version": 1, "values": {"engine": "kokoro", "kokoroVoice": "am_echo", "rate": "1.5"}}` (Paseo rejects flat JSON objects). In `~/.paseo/plugin-data/herald/config.json` (or the Herald UI), leave `{"summarizer": {"prompt": ""}}` blank so Herald inherits its spoken-form default prompt.
+   Speech engine is per host (2026-12-13): the Kokoro setting above is for the Mac, which has speakers. A headless Linux daemon host (for example vps-hub) has no `say` and no audio, so Herald's default engine `say` fails on every announcement; set that host's `speech.json` to `{"version": 1, "values": {"engine": "web"}}` (the connected client speaks) and never `kokoro` there. Herald is third-party, so the fix is the setting, not a patch.
+
+**`session-recovery` installs once per host (2026-12-13).** This is separate from Herald. Run `paseo plugin install git:frdminc/paseo-session-recovery` only when `paseo plugin ls --json` lists no `session-recovery`; when one exists, leave it: it is a held fork install (`config/forks.toml`, excluded from the daily updater, `docs/ade-tool-updates.md`), so updates follow that fork policy, never an ad hoc `paseo plugin update`, which would pull unreleased code from the fork's default branch. A second `install` (for example after the remote moved from `djbclark/` to `frdminc/`) makes Paseo create another `~/.paseo/plugins/session-recovery/<uuid>/checkout`; vps-hub carried two (`72f8b4a8`, 2026-11-29, and `7420a540`, 2026-11-30) and only the one `plugin ls` names is loaded. The extra directory is dead weight, not a second worker.
 
 ## H. Next units
 
@@ -778,3 +781,28 @@ only; no live vault, terminal session or provider call was made.
    when launched under `sudo-secretspec run`. A replaced key needs no
    re-delivery. If a Paseo/TUI secure store is later probed and proven, a writer
    (value on stdin or environment inside `run`, never argv) is a separate unit.
+
+### Managed Paseo advisor profiles
+
+After the managed host has a running local Paseo daemon and its provider catalogs
+are ready, preview with `bin/ade-install paseo-profiles --dry-run` and reconcile
+with `bin/ade-install paseo-profiles --yes`. Use `--home DIR` for a non-default
+local daemon. This is the post-daemon provisioning step, separate from CLI
+installation. Provisioners can run it again after upgrades.
+
+Version-controlled definitions live in [paseo-profiles.toml](../config/paseo-profiles.toml).
+The reconciler checks the daemon's exact provider, model, mode and thinking-option
+IDs. It reports unsupported profiles and leaves existing profiles outside the
+supported managed set in place. It merges by the `ade-advisor-*` IDs declared in
+the file, retaining unrelated profiles and config. The daemon applies and persists
+the profile-only patch without restarting. The command confirms live
+`list_profiles` and disk readback. A repeat with identical state performs no
+config write. Provision serially with settings edits because the upstream profile
+array patch has no compare-and-swap. If Agent MCP or local configuration RPC is
+unavailable, provisioning fails and never restarts the daemon.
+
+A Paseo profile is a preset, not launch authorization. For ADE dispatch, select
+the advisor through the normal live router and load admission before using the
+preset. Use the Astra profile only for an explicitly eligible frontier dispatch
+at high effort, with current quota above the route's floor. Do not copy a preset
+directly into agent creation to bypass ADE admission or routing.

@@ -92,10 +92,14 @@ def admission(directory):
         os.close(fd)
 
 
+def admission_marker_path(directory, role):
+    return Path(directory) / ("admission-" + hashlib.sha256(role.encode()).hexdigest() + ".json")
+
+
 def mark_admission(directory, role, record, state, attempt):
     """Durable deny marker for the waiting provider-open hook, never a grant."""
     directory=Path(directory)
-    target=directory/("admission-"+hashlib.sha256(role.encode()).hexdigest()+".json")
+    target=admission_marker_path(directory, role)
     value={"role_id":role,"generation":record["generation"],"owner":record["owner"],"ownership_epoch":record["ownership_epoch"],"state":state,"attempt_id":attempt}
     fd,temp=tempfile.mkstemp(dir=directory)
     try:

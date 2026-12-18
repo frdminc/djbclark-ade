@@ -2195,34 +2195,29 @@ urllib_opener = _paseo_client.urllib_opener
 
 
 class McpDaemon:
-    """`list_pending_permissions` and `respond_to_permission` over Paseo's Agent MCP route (stateless streamable HTTP).
-
-    Delegates HTTP/MCP framing and loopback enforcement to the shared `bin/ade_paseo_client.py` module (Queue #90,
-    2026-11-24). Source: packages/server/src/server/agent/tools/paseo-tools.ts lines 3211-3273 (the two tools),
-    bootstrap.ts around 1537 (the route, no session, no password when none is configured). The `paseo permit ls --json`
-    rows carry no command, so the MCP tool returns the whole request (input, detail, metadata)."""
+    """Read and resolve permission requests through the local Paseo daemon."""
 
     def __init__(self, url: str = DEFAULT_DAEMON_URL, opener: Opener = urllib_opener, timeout: float = 10.0) -> None:
-        self._client = _paseo_client.McpClient(
-            url=url,
+        target = _paseo_client.parse_daemon_url(url)
+        if target.ws_only or (target.kind == "tcp" and not target.mcp_only):
+            raise DaemonError("daemon URL must be http://<loopback>:<port>/mcp/agents or a local Unix socket")
+        # Use the same validated endpoint without pinning the client to MCP.
+        # Password-enabled daemons reject local credentials on MCP but accept them on WebSocket.
+        self._client = _paseo_client.PaseoClient(
+            url=target.http_base_url,
             opener=opener,
             timeout=timeout,
-            auth=_paseo_client.read_local_auth(),
-            strict_mcp_path=True,
         )
-        self.url, self.opener, self.timeout = self._client.url, opener, timeout
-
-    def _call(self, tool: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
-        return self._client.call_tool(tool, arguments)
+        self.url, self.opener, self.timeout = target.mcp_url, opener, timeout
 
     def list_pending(self) -> List[Request]:
         try:
-            return parse_pending(self._call("list_pending_permissions", {}))
+            return parse_pending({"permissions": self._client.list_pending_permissions()})
         except ValueError as exc:
             raise DaemonError(str(exc)) from exc
 
     def allow(self, agent_id: str, request_id: str) -> None:
-        self._client.respond_to_permission(agent_id, request_id, {"behavior": "allow"})
+        self._client.respond_to_permission(agent_id, request_id)
 
 
 # ---------------------------------------------------------------- one sweep

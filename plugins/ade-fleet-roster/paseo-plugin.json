@@ -1,0 +1,9 @@
+{
+  "id": "ade-fleet-roster",
+  "name": "ADE Fleet Roster",
+  "description": "Read-only fleet roster for the local Paseo daemon: one Fleet sidebar view that sorts agents into Needs Action, In Progress / Waiting and Idle / Closed with a separate Unread flag. No controls.",
+  "version": "0.1.0",
+  "requirements": {
+    "paseo": ">=0.18.0"
+  }
+}

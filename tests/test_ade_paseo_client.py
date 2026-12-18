@@ -1681,3 +1681,24 @@ def test_ws_set_agent_feature_rejects_bad_ack(monkeypatch, reply: Dict[str, Any]
     monkeypatch.setattr(ws, "rpc", lambda *args, **kwargs: (reply, []))
     with pytest.raises(pc.DaemonError, match="set_agent_feature not confirmed"):
         ws.set_agent_feature("11111111-1111-4111-8111-111111111111", "plan_mode", True)
+
+
+@pytest.mark.parametrize("reply", [
+    {"agentId": "a1", "requestId": "r1", "resolution": {"behavior": "deny"}},
+    {"agentId": "a1", "requestId": "r1", "resolution": {}},
+    {"agentId": "a1", "requestId": "r1", "resolution": "allow"},
+    {"agentId": "a1", "requestId": "r1"},
+])
+def test_ws_respond_to_permission_requires_the_sent_outcome(monkeypatch, reply: Dict[str, Any]) -> None:
+    # A matching `agent_permission_resolved` reply is not enough: the applied outcome must equal the sent one.
+    ws = pc.WsClient("ws://127.0.0.1:7263/ws")
+    monkeypatch.setattr(ws, "rpc", lambda *args, **kwargs: (reply, []))
+    with pytest.raises(pc.DaemonError, match="outcome mismatch"):
+        ws.respond_to_permission("a1", "r1", {"behavior": "allow"})
+
+
+def test_ws_respond_to_permission_accepts_the_matching_outcome(monkeypatch) -> None:
+    ws = pc.WsClient("ws://127.0.0.1:7263/ws")
+    reply = {"agentId": "a1", "requestId": "r1", "resolution": {"behavior": "allow"}}
+    monkeypatch.setattr(ws, "rpc", lambda *args, **kwargs: (reply, []))
+    assert ws.respond_to_permission("a1", "r1", {"behavior": "allow"}) == reply

@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -283,6 +284,140 @@ class HandoffRecoverTests(unittest.TestCase):
                     self.assertTrue(transfer_calls[0]["bind_alias"])
                     updated_claim = ade_claims.read_claim("c1")
                     self.assertEqual(updated_claim["owner"]["agent"], "a_succ")
+
+    def _stale_contract_attempt(self, tmp, *, replacement_verified=True):
+        root, state_dir, cfg, record, prior_owner, next_owner = self._env_setup(tmp, provider="codex")
+        checkpoint = root / "checkpoint.md"
+        checkpoint.write_bytes(b"# Checkpoint\n")
+        request = {
+            "role_id": "pilot", "next_owner": next_owner,
+            "attempt_id": "same-attempt", "checkpoint_path": str(checkpoint),
+        }
+        protocol = _FakeProtocol(role_record=record)
+        live = {"daemonVersion": "0.15.0", "serverId": "s1"}
+        archives = []
+
+        def native(command, *_):
+            if command == "daemon-status":
+                return live.copy()
+            if command == "inspect":
+                return {
+                    "Provider": "codex", "Archived": bool(archives),
+                    "Status": "closed" if archives else "idle", "PendingPermissions": [],
+                }
+            if command == "archive":
+                archives.append(True)
+                return {"status": "archived"}
+            raise AssertionError(command)
+
+        def retry(*, authorized=True):
+            with patch.dict(os.environ, {"ADE_STATE_DIR": str(root / "claims")}):
+                return handoff_mod.transfer(
+                    request, cfg=cfg, protocol=protocol, native_call=native,
+                    _authorized_self_handoff=authorized,
+                )
+
+        with self.assertRaisesRegex(coord.CoordinationError, "RUNNING_DAEMON_CONTRACT_MISMATCH"):
+            retry()
+        manifest_path = Path(cfg["generation_manifest"])
+        manifest = json.loads(manifest_path.read_text())
+        manifest["retirement_contracts"] = [
+            {"server": "s1", "provider": "codex", "daemon_version": "0.14.0", "verified": True},
+        ]
+        if replacement_verified is not None:
+            manifest["retirement_contracts"].append(
+                {"server": "s1", "provider": "codex", "daemon_version": "0.15.0", "verified": replacement_verified}
+            )
+        manifest_path.write_text(json.dumps(manifest))
+        return state_dir, retry, protocol, record, prior_owner, archives, live
+
+    def _handoff_intent(self, state_dir):
+        with sqlite3.connect(state_dir / "handoff.sqlite") as db:
+            row = db.execute("SELECT intent, checkpoint FROM handoff_attempts").fetchone()
+        return json.loads(row[0]), row[1]
+
+    def test_same_attempt_refreshes_verified_contract_and_resumes_after_interruption(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir, retry, protocol, _, _, archives, _ = self._stale_contract_attempt(tmp)
+            initial, checkpoint = self._handoff_intent(state_dir)
+            with patch.object(handoff_mod, "mark_admission", side_effect=InterruptedError):
+                with self.assertRaises(InterruptedError):
+                    retry()
+            refreshed, after = self._handoff_intent(state_dir)
+            self.assertEqual(after, checkpoint)
+            self.assertEqual(refreshed.pop("prior_close_contracts"), [initial["runtime"]["close_contract"]])
+            self.assertEqual(refreshed["runtime"]["close_contract"]["daemon_version"], "0.15.0")
+            refreshed["runtime"]["close_contract"] = initial["runtime"]["close_contract"]
+            self.assertEqual(refreshed, initial)
+            self.assertEqual(archives, [])
+            self.assertTrue(all(call[0] == "role get" for call in protocol.calls))
+
+            self.assertEqual(retry()["status"], "transferred")
+            self.assertEqual(retry()["status"], "already-complete")
+            self.assertEqual(archives, [True])
+
+    def test_stale_contract_refresh_requires_independently_verified_replacement(self):
+        for verified in (None, False):
+            with self.subTest(verified=verified), tempfile.TemporaryDirectory() as tmp:
+                state_dir, retry, protocol, _, _, archives, _ = self._stale_contract_attempt(
+                    tmp, replacement_verified=verified,
+                )
+                before = self._handoff_intent(state_dir)
+                with patch.object(handoff_mod, "mark_admission") as mark_admission:
+                    with self.assertRaisesRegex(coord.CoordinationError, "RUNNING_DAEMON_CONTRACT_MISMATCH"):
+                        retry()
+                mark_admission.assert_not_called()
+                self.assertEqual(self._handoff_intent(state_dir), before)
+                self.assertEqual(archives, [])
+                self.assertTrue(all(call[0] == "role get" for call in protocol.calls))
+
+    def test_stale_contract_retry_refuses_changed_checkpoint_before_drain(self):
+        for refreshed in (False, True):
+            with self.subTest(refreshed=refreshed), tempfile.TemporaryDirectory() as tmp:
+                state_dir, retry, protocol, _, _, archives, _ = self._stale_contract_attempt(tmp)
+                if refreshed:
+                    with patch.object(handoff_mod, "mark_admission", side_effect=InterruptedError):
+                        with self.assertRaises(InterruptedError):
+                            retry()
+                before = self._handoff_intent(state_dir)
+                (state_dir.parent / "checkpoint.md").write_bytes(b"# Different checkpoint\n")
+                with patch.object(handoff_mod, "mark_admission") as mark_admission:
+                    with self.assertRaisesRegex(coord.CoordinationError, "HANDOFF_CHECKPOINT_CHANGED"):
+                        retry()
+                mark_admission.assert_not_called()
+                self.assertEqual(self._handoff_intent(state_dir), before)
+                self.assertEqual(archives, [])
+                self.assertTrue(all(call[0] == "role get" for call in protocol.calls))
+
+    def test_stale_contract_refresh_refuses_after_drain_or_when_authority_is_uncertain(self):
+        cases = ("draining", "revision", "owner", "epoch", "fence", "evidence", "result", "external", "server")
+        for case in cases:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                state_dir, retry, protocol, record, prior_owner, archives, live = self._stale_contract_attempt(tmp)
+                before = self._handoff_intent(state_dir)
+                if case == "draining":
+                    protocol.role_record["state"] = "draining"
+                elif case == "revision":
+                    protocol.rev += 1
+                elif case == "owner":
+                    protocol.role_record["owner"] = {**prior_owner, "agent": "another"}
+                elif case == "epoch":
+                    protocol.role_record["ownership_epoch"] += 1
+                elif case == "fence":
+                    handoff_mod.mark_admission(state_dir, "pilot", record, "draining", "same-attempt")
+                elif case == "evidence":
+                    with sqlite3.connect(state_dir / "handoff.sqlite") as db:
+                        db.execute("UPDATE handoff_attempts SET evidence=?", (json.dumps({"archive_attempted": True}),))
+                elif case == "result":
+                    with sqlite3.connect(state_dir / "handoff.sqlite") as db:
+                        db.execute("UPDATE handoff_attempts SET result='{}'")
+                elif case == "server":
+                    live["serverId"] = "another"
+                with self.assertRaisesRegex(coord.CoordinationError, "RUNNING_DAEMON_CONTRACT_MISMATCH"):
+                    retry(authorized=case != "external")
+                self.assertEqual(self._handoff_intent(state_dir), before)
+                self.assertEqual(archives, [])
+                self.assertTrue(all(call[0] == "role get" for call in protocol.calls))
 
     def test_recover_rejects_live_and_resumed_owner_and_recovers_errored_with_wake_reconcile(self):
         with tempfile.TemporaryDirectory() as tmp:

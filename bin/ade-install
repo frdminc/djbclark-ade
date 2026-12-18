@@ -576,6 +576,21 @@ def cmd_apply(args: argparse.Namespace) -> int:
     return rc
 
 
+def cmd_paseo_profiles(args: argparse.Namespace) -> int:
+    from ade_paseo_profiles import ProfilesError, provision
+
+    try:
+        result = provision(
+            Path(args.root) if args.root else BIN.parent,
+            apply=args.yes,
+            home=Path(args.home) if args.home else None,
+        )
+    except ProfilesError as exc:
+        result = {"ok": False, "error": str(exc)}
+    _print_json(result)
+    return 0 if result.get("ok", True) else 2
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if not argv:
@@ -792,6 +807,15 @@ def main(argv: list[str] | None = None) -> int:
         reconcile_sched=False,
         no_reconcile_sched=False,
     )
+
+    profiles = sub.add_parser(
+        "paseo-profiles", parents=[shared], help="reconcile managed advisor profiles on a running local Paseo daemon",
+    )
+    profiles.add_argument("--home", help="Paseo daemon home (defaults to PASEO_HOME or ~/.paseo)")
+    profile_mode = profiles.add_mutually_exclusive_group()
+    profile_mode.add_argument("--yes", action="store_true", help="apply and verify profiles without restarting")
+    profile_mode.add_argument("--dry-run", action="store_true", help="preview changes (default)")
+    profiles.set_defaults(func=cmd_paseo_profiles)
 
     args = parser.parse_args(argv)
     args.root = getattr(args, "root", None)

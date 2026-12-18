@@ -1,0 +1,17 @@
+[[profile]]
+id = "ade-advisor-codex"
+name = "ADE Codex Advisor"
+provider = "codex"
+model = "gpt-6.2-sol"
+modeId = "full-access"
+thinkingOptionId = "high"
+notes = "Second opinion on design or implementation. Use the ADE judgment route and load-watch admission before launch. If the route does not select this provider and model, follow the route instead."
+
+[[profile]]
+id = "ade-advisor-astra"
+name = "ADE Astra Advisor"
+provider = "codex"
+model = "gpt-6.2-astra"
+modeId = "full-access"
+thinkingOptionId = "high"
+notes = "Explicit frontier advisor for difficult judgment. Use only after ADE frontier quota, per-wave allowance and load-watch admission allow this exact provider and model. This preset alone does not authorize launch."

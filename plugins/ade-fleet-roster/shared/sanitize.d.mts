@@ -1,0 +1,10 @@
+export declare const MAX_TITLE: number;
+export declare const MAX_LABEL: number;
+export declare const MAX_ID: number;
+export declare function clamp(text: string, max: number): string;
+export declare function stripText(value: unknown): string;
+export declare function sanitizeText(value: unknown, max?: number): string;
+export declare function sanitizeId(value: unknown): string;
+export declare function isInert(text: unknown): boolean;
+export declare function previewText(value: unknown, max?: number): string;
+export declare function uniqueLabels(items: { id: string; text: string }[], max?: number): Map<string, string>;
