@@ -23,7 +23,8 @@ class FakeDaemon:
     held for the GUI up-arrow; peer items drain on idle and soft-steer at their class age."""
 
     def __init__(self, fork15, *, run_fails=False, status_ok=True, ws_in_run=True, reject_sends=False, drop_on_stop=False,
-                 archive_fails=False):
+                 archive_fails=False, early_end=None):
+        self.early_end = early_end  # None, or 'reply' / 'silent': the long turn ends after ~30 s, with or without its long-done reply
         self.fork15, self.run_fails, self.status_ok, self.ws_in_run = fork15, run_fails, status_ok, ws_in_run
         self.reject_sends, self.drop_on_stop, self.archive_fails = reject_sends, drop_on_stop, archive_fails
         self.now = 0.0
@@ -48,17 +49,25 @@ class FakeDaemon:
         a["timeline"].append(text)
         m = re.search(r"(\d+) times in a row", text)
         if m:
-            a["running_until"] = self.now + int(m.group(1)) * smoke.TICK_S
-            a["reply_at_end"] = f"long-done {text.split()[1].rstrip(':')}"
+            n = int(m.group(1))
+            a["running_until"] = self.now + (30 if self.early_end else n * smoke.TICK_S)
+            a["reply_at_end"] = "" if self.early_end == "silent" else f"long-done {text.split()[1].rstrip(':')}"
+            a["tick_next"], a["ticks_left"] = self.now + smoke.TICK_S, n
         else:
             a["running_until"] = self.now + 4
             a["reply_at_end"] = "ready " + text.split()[1].rstrip(":") if "ready" in text else "ack"
         a["stopped"] = False
 
     def _tick(self, a):
+        while a.get("ticks_left") and a["running_until"] is not None and a["tick_next"] <= min(self.now, a["running_until"]):
+            a["timeline"].append("tool:sleep 20")  # one shell tool call per tick, as the real long turn makes
+            a["ticks_left"] -= 1
+            a["tick_next"] += smoke.TICK_S
         if a["running_until"] is not None and self.now >= a["running_until"]:
-            a["timeline"].append(a["reply_at_end"])
+            if a["reply_at_end"]:
+                a["timeline"].append(a["reply_at_end"])
             a["running_until"] = None
+            a["ticks_left"] = 0
         running = a["running_until"] is not None
         keep = []
         for it in a["queue"]:
@@ -131,7 +140,8 @@ class FakeDaemon:
             self._tick(a)
             kinds = ("long-done", "ack ", "ready ")
             return 0, json.dumps({"agentId": args[1], "items": [
-                {"type": "assistant_message" if t.startswith(kinds) else "user_message", "text": t} for t in a["timeline"]]}), ""
+                ({"type": "tool_call", "callId": "sh-1", "detail": t[5:]} if t.startswith("tool:") else
+                 {"type": "assistant_message" if t.startswith(kinds) else "user_message", "text": t}) for t in a["timeline"]]}), ""
         if args[:1] == ["send"]:
             return self._send(args, env)
         if any("ade-queue-age" in x for x in argv):
@@ -240,6 +250,36 @@ def test_class3_runs_without_quick_and_the_wait_can_be_shortened(tmp_path, monke
     assert e["receipt"]["extra"] == ["--max-queue-wait", "60"]
     full = [s for s in d.sends if s["class"] is None and s["agent"]]
     assert full  # the class 3 item has no explicit class: the daemon's default for a peer item
+
+
+@pytest.mark.parametrize("early", ["reply", "silent"])
+def test_a_promotion_case_fails_when_the_long_turn_ended_early_and_the_item_only_idle_drained(tmp_path, monkeypatch, early):
+    """Round 2 H1: the long turn ends inside the window (parallel sleeps, a tool error, a model that gives up). The item then drains
+    on idle, which is not promotion. It must fail b, with or without the turn's own `long-done` reply, and never read soft_steer."""
+    d, code, path = patched_run(tmp_path, monkeypatch, True, "--quick", early_end=early)
+    rec = json.loads(path.read_text())
+    b = by_id(rec)["b"]
+    assert code == 1 and "b" in rec["failed"]
+    assert b["delivered"] is True and b["promoted"] is False and b["mechanism"] == "idle_drain"
+    assert "no promotion shown" in b["detail"]
+
+
+def test_a_promotion_case_records_promoted_true_when_the_turn_carried_on_after_the_item(tmp_path, monkeypatch):
+    d, code, path = patched_run(tmp_path, monkeypatch, True, "--quick")
+    b = by_id(json.loads(path.read_text()))["b"]
+    assert b["promoted"] is True and b["mechanism"] == "soft_steer" and code == 0
+
+
+def test_continued_after_ignores_the_items_own_tool_call_and_a_quoted_long_done():
+    s = smoke.Smoke.__new__(smoke.Smoke)
+    nonce, trig = "SMK-r-b", "SMK-r-Tb"
+    msg = {"type": "tool_call", "callId": "paseo-agent-message:1", "detail": f"sleep 20 {nonce}"}
+    quoted = {"type": "user_message", "text": f"reply `long-done {trig}`"}
+    assert not s.continued_after([msg, quoted], nonce, trig)
+    assert s.continued_after([msg, {"type": "tool_call", "callId": "sh-2", "detail": "sleep 20"}], nonce, trig)
+    assert s.continued_after([msg, {"type": "assistant_message", "text": f"long-done {trig}"}], nonce, trig)
+    assert not s.continued_after([{"type": "tool_call", "callId": "sh-1", "detail": "sleep 20"}, msg], nonce, trig)  # sleeps before it
+    assert not s.continued_after([], nonce, trig)
 
 
 def test_scratch_agents_and_workspaces_are_always_archived(tmp_path, monkeypatch):
@@ -376,6 +416,48 @@ def test_sigterm_during_a_run_still_archives_the_scratch_agents_and_writes_a_rec
     code = smoke.main(["run", "--host", "local", "--quick", "--poll", "5", "--out", str(out / "r.json")], runner=d.run,
                       sleep=sleepy, queue_age_cmd=["ade-queue-age"], scratch_root=tmp_path / "scratch", out_dir=out)
     rec = json.loads((out / "r.json").read_text())
-    assert code in (1, 3) and "interrupted" in rec["error"]
+    assert code == 1 and "interrupted" in rec["error"]  # an interruption is a failed run, never "daemon unreadable"
     assert TARGET in d.archived
     assert _signal.getsignal(_signal.SIGTERM) in (_signal.SIG_DFL, _signal.default_int_handler) or callable(_signal.getsignal(_signal.SIGTERM))
+
+
+def test_a_second_signal_during_cleanup_does_not_abort_it(tmp_path, monkeypatch):
+    """Round 2 L3: `timeout -k`, a retried launchd stop or Ctrl-C twice must not leave the scratch agents behind."""
+    import signal as _signal
+    d = FakeDaemon(True)
+    monkeypatch.setattr(smoke.time, "monotonic", d.clock)
+    ticks, hits = [], []
+
+    def sleepy(seconds):
+        ticks.append(seconds)
+        if len(ticks) == 40:
+            os.kill(os.getpid(), _signal.SIGTERM)
+        d.sleep(seconds)
+
+    def runner(argv, env, timeout):
+        if list(argv)[1:3] == ["agent", "archive"] and not hits:
+            hits.append(1)
+            os.kill(os.getpid(), _signal.SIGTERM)  # the second signal, while the cleanup runs
+        return d.run(argv, env, timeout)
+    out = tmp_path / "out"
+    code = smoke.main(["run", "--host", "local", "--quick", "--poll", "5", "--out", str(out / "r.json")], runner=runner,
+                      sleep=sleepy, queue_age_cmd=["ade-queue-age"], scratch_root=tmp_path / "scratch", out_dir=out)
+    rec = json.loads((out / "r.json").read_text())
+    assert hits and code == 1 and TARGET in d.archived
+    assert all(r["agent_archived"] and r["workspace_archived"] for r in rec["cleanup"])
+
+
+def test_a_scratch_workspace_that_cannot_be_found_counts_as_a_leak(tmp_path, monkeypatch):
+    d = FakeDaemon(True, ws_in_run=False)
+    orig = d.run
+
+    def blind(argv, env, timeout):
+        if list(argv)[1:3] == ["workspace", "ls"]:
+            return 0, "[]", ""  # the workspace lookup finds nothing
+        return orig(argv, env, timeout)
+    monkeypatch.setattr(smoke.time, "monotonic", d.clock)
+    out = tmp_path / "out"
+    code = smoke.main(["run", "--host", "local", "--quick", "--poll", "5", "--out", str(out / "r.json")], runner=blind,
+                      sleep=d.sleep, queue_age_cmd=["ade-queue-age"], scratch_root=tmp_path / "scratch", out_dir=out)
+    rec = json.loads((out / "r.json").read_text())
+    assert code == 1 and "cleanup failed" in rec["error"]

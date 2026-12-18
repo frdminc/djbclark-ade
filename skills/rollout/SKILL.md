@@ -138,7 +138,7 @@ whole process is finished (or the operator explicitly says `stop`).
    identity (server id, key fingerprints, relay state), the full agent-ID set including archived, database
    integrity, config checksums, updater caches. Compare every frozen pin in the runbook or executor with this
    fresh baseline. Any difference: hold the host and issue freshly reviewed pins. Make or verify the hook's
-   `rollback_copy` (byte-identical, signature-checked) before anything changes. On a Paseo daemon rollback, also run `bin/ade_send_origin.py clear` (the cached "daemon takes a send origin" verdict, docs/uparrow-smoke.md).
+   `rollback_copy` (byte-identical, signature-checked) before anything changes.
 7. **Drain.** Run the hook's `drain` checks. A non-empty queue or an unverifiable home holds the host.
 8. **Apply.** Follow the project runbook's apply steps exactly. Every hook-declared mutating apply or
    rollback step, including offline target changes, needs a fresh approval of the kind the hook names (the check's `approval`, falling back to `approvals.apply`): a new Allow dialog per step, never
@@ -188,7 +188,10 @@ whole process is finished (or the operator explicitly says `stop`).
     indeterminate exit code (such as exit 2, "could not verify"), which holds the host for the lead/operator
     without rolling back:
     - `on_fail = "rollback"`: run the hook's `rollback` checks (restore the stopped snapshot or the prior
-      deploy ref), verify the restored state the same way, report, and stop the rollout.
+      deploy ref), verify the restored state the same way, report, and stop the rollout. After a Paseo daemon rollback, once the
+      restored daemon is verified, run `bin/ade_send_origin.py clear` on that host (it forgets the cached "daemon takes a send
+      origin" verdict; docs/uparrow-smoke.md section IV). It clears only that host's cache: a sender on another host that reaches this
+      daemon with `--host` keeps its own verdict for up to 60 s, and the shim and the migrated senders fall back unmarked.
     - `on_fail = "hold"`: hold the host without rolling back, report, and wait for the lead/operator.
     - `on_fail = "stop"`: stop the rollout immediately with no further changes, and report.
     Keep every failed run, snapshot and copy; the hook authorizes no cleanup.

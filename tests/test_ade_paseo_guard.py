@@ -42,6 +42,9 @@ if a[:2] == ["daemon", "status"]:  # the capability probe of bin/ade_send_origin
 if "send" in a and os.environ.get("PASEO_SEND_ORIGIN") and os.environ.get("FAKE_ORIGIN_REJECT") == "1":  # a daemon rolled back under a warm cache
     sys.stderr.write("Update the Paseo host to send messages with a system origin (--origin)\\n")
     sys.exit(1)
+if "send" in a and os.environ.get("FAKE_SELF_KILL"):  # the real paseo killed by a signal
+    import signal
+    os.kill(os.getpid(), signal.SIGTERM)
 agents = json.load(open(os.environ["FAKE_AGENTS"]))
 if a[:2] == ["agent", "inspect"]:
     hit = [k for k in agents if k == a[2]] or [k for k in agents if k.startswith(a[2])]  # an exact id, else a unique prefix
@@ -1058,7 +1061,7 @@ def test_a_marked_send_that_the_daemon_refuses_is_sent_again_unmarked_and_the_ca
     p = sw.run("send", "--json", "--no-wait", "--", A, "hello", env={"FAKE_ORIGIN_REJECT": "1"})
     assert p.returncode == 0, p.stderr
     assert _send_origin_seen(sw) == ["ade:cli", None]  # marked, refused ("with a system origin"), then unmarked
-    assert "system origin" not in p.stderr
+    assert "Update the Paseo host" not in p.stderr and "sending again without one" in p.stderr
     state = Path(sw.env["ADE_STATE_DIR"]) / "send-origin" / "capability.json"
     assert not state.exists()
 
@@ -1075,3 +1078,55 @@ def test_a_send_that_resumes_an_archived_agent_is_never_marked(sw):
     p = sw.run("send", "--json", "--no-wait", "--", A, "hello", env={guard.ALLOW_ENV: A})
     assert p.returncode == 0, p.stderr
     assert _send_origin_seen(sw) == [None]
+
+
+def test_a_preset_origin_is_retried_unmarked_too(sw):
+    """Round 2 L1: every migrated sender carries PASEO_SEND_ORIGIN already; a rolled-back daemon must not cost it a send."""
+    sw.live(**{A: False})
+    p = sw.run("send", "--json", "--no-wait", "--", A, "hello", env={"PASEO_SEND_ORIGIN": "ade:tool", "FAKE_ORIGIN_REJECT": "1"})
+    assert p.returncode == 0, p.stderr
+    assert _send_origin_seen(sw) == ["ade:tool", None]
+
+
+def test_an_archived_resume_drops_a_preset_origin(sw):
+    """Round 2 L2: a system origin never un-archives, so a preset one must not ride along on a resume."""
+    sw.live(**{A: True})
+    p = sw.run("send", "--json", "--no-wait", "--", A, "hello", env={guard.ALLOW_ENV: A, "PASEO_SEND_ORIGIN": "ade:tool"})
+    assert p.returncode == 0, p.stderr
+    assert _send_origin_seen(sw) == [None]
+    assert "dropping PASEO_SEND_ORIGIN" in p.stderr
+
+
+def test_a_marked_send_killed_by_a_signal_exits_as_a_shell_shows_it(sw):
+    sw.live(**{A: False})
+    p = sw.run("send", "--json", "--no-wait", "--", A, "hello", env={"FAKE_SELF_KILL": "1"})
+    assert p.returncode == 143  # 128 + SIGTERM, not a negative code wrapped to 241
+
+
+def test_a_prompt_read_from_a_stream_is_never_marked(sw):
+    sw.live(**{A: False})
+    sw.run("send", "--json", "--no-wait", "--prompt-file", "/dev/null", "--", A)
+    assert _send_origin_seen(sw) == [None]
+
+
+def _load_shim_module():
+    loader = importlib.machinery.SourceFileLoader('ade_paseo_guard_r2', str(HELPER))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(mod)
+    return mod
+
+
+def test_run_marked_forwards_a_signal_to_the_child_and_maps_its_exit(tmp_path):
+    import signal
+    import threading
+
+    child = tmp_path / "child"
+    child.write_text("#!/usr/bin/env python3\nimport time\ntime.sleep(60)\n")
+    child.chmod(0o755)
+    t = threading.Timer(0.7, lambda: os.kill(os.getpid(), signal.SIGTERM))
+    t.start()
+    try:
+        rc, err = _load_shim_module().run_marked(str(child), [], dict(os.environ))
+    finally:
+        t.cancel()
+    assert rc == 128 + signal.SIGTERM and err == ""

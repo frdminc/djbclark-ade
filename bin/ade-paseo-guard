@@ -32,7 +32,7 @@ import sys
 ROOT = Path(__file__).resolve().parent.parent  # the checkout this script lives in (through any symlink), never the cwd
 sys.path.insert(0, str(ROOT / "bin"))
 sys.path.insert(0, str(ROOT / "claude" / "hooks"))
-ORIGIN_UNSUPPORTED_MSG = "with a system origin"  # the fork CLI's error when its daemon lacks features.systemMessageOrigin
+ORIGIN_UNSUPPORTED_MSG = "Update the Paseo host to send messages with a system origin"  # the fork CLI's full error when its daemon lacks features.systemMessageOrigin
 EXIT_REFUSED = 4  # same as bin/ade_send_guard.py: the ADE report class for "blocked"
 SHIM_MARKER = b"# ade-paseo-shim:"  # in the first lines of every copy of libexec/agent-bin/paseo
 
@@ -133,6 +133,58 @@ def explicit_send_behavior(args: list[str]) -> str | None:
     import archived_send_gate as gate  # noqa: PLC0415
 
     return gate.parse_paseo_command(args, shell=False).behavior
+
+
+def prompt_from_stream(args: list[str]) -> bool:
+    """True when `--prompt-file` names something that is not a regular file (`/dev/stdin`, `<(...)`): its first read consumes it."""
+    for n, w in enumerate(args):
+        if w == "--":
+            return False
+        value = args[n + 1] if w == "--prompt-file" and n + 1 < len(args) else w[len("--prompt-file="):] if w.startswith("--prompt-file=") else None
+        if value is not None:
+            return not os.path.isfile(value)
+    return False
+
+
+def run_marked(real: str, args: list[str], env: dict) -> tuple[int, str]:
+    """Run the real paseo as a child (so a refused origin can be retried), with an exec's behaviour as far as it can be kept:
+    stderr streams through live while it is also kept for the retry test, SIGTERM/SIGHUP/SIGINT go on to the child, and a child
+    killed by a signal exits as the shell would show it (128 + signal). Returns (exit code, the child's stderr)."""
+    import signal  # noqa: PLC0415
+    import threading  # noqa: PLC0415
+
+    proc = subprocess.Popen([real, *args], env=env, stderr=subprocess.PIPE, text=True)  # noqa: S603
+    kept: list[str] = []
+
+    def pump() -> None:
+        for line in proc.stderr:  # type: ignore[union-attr]
+            kept.append(line)
+            if ORIGIN_UNSUPPORTED_MSG not in line:  # that one error is answered by the retry, not shown
+                sys.stderr.write(line)
+                sys.stderr.flush()
+
+    reader = threading.Thread(target=pump, daemon=True)
+    reader.start()
+    saved = {}
+
+    def forward(signum, _frame) -> None:
+        try:
+            proc.send_signal(signum)
+        except OSError:
+            pass
+
+    try:
+        for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            saved[sig] = signal.signal(sig, forward)
+    except ValueError:  # not the main thread: no forwarding, still correct otherwise
+        saved = {}
+    try:
+        rc = proc.wait()
+    finally:
+        for sig, old in saved.items():
+            signal.signal(sig, old)
+    reader.join(5)
+    return (128 - rc if rc < 0 else rc), "".join(kept)
 
 
 def run(argv: list[str], env=None) -> int:
@@ -317,21 +369,30 @@ def run(argv: list[str], env=None) -> int:
     # Fork 15+ system send origin (docs/uparrow-smoke.md, operator ruling 2026-12-18 "never press up-arrow"): a send with no sending
     # agent, no explicit origin and no PASEO_SEND_ORIGIN gets the label `ade:cli` when the daemon says it takes one, so it queues,
     # is never Stop-held and drains on idle. Any doubt (old daemon, probe failure) leaves the send exactly as it was. Never fatal.
+    # A send that already carries PASEO_SEND_ORIGIN (every migrated ADE sender) takes the same guarded path, so a daemon rolled back
+    # under a warm cache costs a retry, not a send. A resume of an archived agent never carries one: the preset is dropped.
     origin_env = None
+    drop_origin = False
     try:
-        if (
-            not skip_origin
-            and "--origin" not in args
-            and not (env.get("PASEO_AGENT_ID") or "").strip()
-            and not (env.get("PASEO_SEND_ORIGIN") or "").strip()
-        ):
+        if "--origin" not in args and not (env.get("PASEO_AGENT_ID") or "").strip():
             o_idx, o_host = send_target_and_host(args)
             if o_idx is not None:
                 import ade_send_origin as sorigin  # noqa: PLC0415
 
-                o_env = sorigin.origin_env("ade:cli", dict(env), paseo=real, host_args=["--host", o_host] if o_host else [])
-                if o_env.get(sorigin.ENV_VAR):
-                    origin_env = o_env
+                preset = bool((env.get(sorigin.ENV_VAR) or "").strip())
+                if skip_origin:
+                    drop_origin = preset
+                    if preset:
+                        print(f"ade-paseo-guard: resuming an archived agent: dropping {sorigin.ENV_VAR} (a system origin never un-archives).",
+                              file=sys.stderr)
+                elif prompt_from_stream(args):
+                    pass  # a pipe or process substitution is read once: a retry could not resend it, so the send is never marked here
+                elif preset:
+                    origin_env = dict(env)
+                else:
+                    o_env = sorigin.origin_env("ade:cli", dict(env), paseo=real, host_args=["--host", o_host] if o_host else [])
+                    if o_env.get(sorigin.ENV_VAR):
+                        origin_env = o_env
     except Exception:  # noqa: BLE001 - detection never breaks a send
         origin_env = None
     sys.stdout.flush()
@@ -341,19 +402,20 @@ def run(argv: list[str], env=None) -> int:
             run_env = {k: v for k, v in origin_env.items() if not (clear_host and k == "PASEO_HOST")}
             # Not an exec: the fork CLI fails a marked send when its daemon lacks the feature (a rollback inside the cache window).
             # That one error clears the cached verdict and sends again unmarked, so the origin can never cost a send.
-            proc = subprocess.run([real, *args], env=run_env, stderr=subprocess.PIPE, text=True, check=False)  # noqa: S603
-            if proc.returncode != 0 and ORIGIN_UNSUPPORTED_MSG in (proc.stderr or ""):
+            rc, err = run_marked(real, args, run_env)
+            if rc != 0 and ORIGIN_UNSUPPORTED_MSG in err:
                 import ade_send_origin as sorigin  # noqa: PLC0415
 
                 sorigin.clear_cache()
+                print("ade-paseo-guard: the daemon takes no system origin (rolled back?): sending again without one.", file=sys.stderr)
                 retry_env = {k: v for k, v in run_env.items() if k != sorigin.ENV_VAR}
                 os.execve(real, [real, *args], retry_env)
-            if proc.stderr:
-                sys.stderr.write(proc.stderr)
-                sys.stderr.flush()
-            return proc.returncode
-        elif clear_host and "PASEO_HOST" in env:
-            os.execve(real, [real, *args], {k: v for k, v in env.items() if k != "PASEO_HOST"})
+            return rc
+        elif drop_origin or (clear_host and "PASEO_HOST" in env):
+            drop = {"PASEO_SEND_ORIGIN"} if drop_origin else set()
+            if clear_host:
+                drop.add("PASEO_HOST")
+            os.execve(real, [real, *args], {k: v for k, v in env.items() if k not in drop})
         else:
             os.execv(real, [real, *args])
     except OSError as exc:

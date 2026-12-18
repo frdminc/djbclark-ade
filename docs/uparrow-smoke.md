@@ -51,10 +51,14 @@ a human-source item for the GUI up-arrow (an item sent to an agent that is alrea
 draft of this tool did that and wrongly passed on fork 13). A case that cannot set that up is reported `delivered: false` with the reason in
 `detail`, never silently passed.
 
-**Delivered** means the case's nonce is in the agent's timeline (`paseo logs`) and no `paseo agent queue` item still carries it. The
-**mechanism** is `soft_steer` or `doorbell` only if the long turn's own final reply (an `assistant_message` `long-done <marker>`) was not yet in
-the timeline when the item appeared (`soft_steer` when the agent `canSteer`, else `doorbell`); anything else that arrived is `idle_drain`; an
-undelivered item is `none`. (An idle drain starts a turn, so reading "running" after delivery would prove nothing.)
+**Delivered** means the case's nonce is in the agent's timeline (`paseo logs`) and no `paseo agent queue` item still carries it. Cases `b`,
+`e` and `f` (the promotion cases) also need **`promoted: true`**: the item reached the long turn while it was still running, shown by the turn
+carrying on after the item (a further `sleep` tool call, or the turn's own `long-done <marker>` assistant reply, later in the timeline than the
+item; the prompt quotes `long-done`, so only an assistant message counts). Look-out time is 100 s after delivery. The **mechanism** is `soft_steer`
+(the agent `canSteer`) or `doorbell` only for a promoted item; an item that arrived after the long turn had ended (the model batched the sleeps,
+gave up, hit a tool error) is an `idle_drain`, the case fails with "no promotion shown" (`promoted: false`, `delivered: true`), and so does a long
+turn that never ran as designed; an undelivered item is `none`. This keeps a host without Class 3 or cross-host promotion from passing `e`/`f`
+by a plain idle drain.
 
 ## III. Receipt
 
@@ -63,7 +67,7 @@ Written atomically with mode 0600 to `~/.local/state/djbclark-ade/uparrow-smoke/
 ```
 {"schema": "ade.uparrow-smoke.receipt/v1", "run_id", "host", "provider", "quick", "started_at", "finished_at", "duration_s",
  "daemon": {"daemonVersion", "forkBuild", "serverId", "hostname", "queueReadinessApi", "systemMessageOrigin"},
- "cases": [{"id", "kind", "nonce", "sent_at", "delivered_at", "delivered": true|false|null, "mechanism", "wait_s", "detail",
+ "cases": [{"id", "kind", "nonce", "sent_at", "delivered_at", "delivered": true|false|null, "mechanism", "promoted" (b/e/f only), "wait_s", "detail",
             "skipped", "receipt": {"status", "extra"}}],
  "failed": ["c", "d"], "queue_age": {"ok", "held_idle", "stuck_idle", "findings", "scratch_held_or_stuck", "agents"},
  "cleanup": [{"role", "agent", "workspace", "agent_archived", "workspace_archived"}],
@@ -84,7 +88,7 @@ A rollout gate should require `exit == 0`, `daemon.systemMessageOrigin == true`,
 - **Silent fallback:** on an older daemon, an unreadable status, a bad label or any error it returns the environment unchanged, so the send goes
   out exactly as before; the helper itself never raises. One residual risk is stated, not hidden: the Fork 15 CLI **errors** when a marked send
   reaches a daemon without the feature (for example a rollback to Fork 13 inside the 60 s cache window). The `paseo` shim catches that one error
-  (`with a system origin`), clears the cache and sends again unmarked; the other senders rely on the short TTL, and a rollback procedure
+  (the fork's full message "Update the Paseo host to send messages with a system origin"), clears the cache and sends again unmarked; the other senders rely on the short TTL, and a rollback procedure
   (`skills/rollout`) runs `bin/ade_send_origin.py clear`. `ADE_SEND_ORIGIN_OFF=1` turns the helper off (the test suite sets it).
 - **Environment, not a flag:** it sets `PASEO_SEND_ORIGIN=<label>`. The fork CLI uses it only when `PASEO_AGENT_ID` is unset, so a tool run by an
   agent keeps that agent as the sender and an old CLI ignores the variable; with `PASEO_AGENT_ID` set the helper returns at once without probing.
@@ -94,6 +98,10 @@ A rollout gate should require `exit == 0`, `daemon.systemMessageOrigin == true`,
   sender this repo does not own (a Hermes-side script, a hand-written loop) is covered on any host with the shim on `PATH`. It skips the origin when
   the guard decision is a resume of an archived agent (`ade.lead` launcher resume, or `ADE_ALLOW_ARCHIVED_SEND`): a system origin never
   un-archives, so such a send stays a human-style send.
+  A marked send runs as a child process (so the one refusal can be retried): signals to the shim go on to the child, a child killed by a
+  signal exits `128 + signal`, and stderr streams through. A send that already carries `PASEO_SEND_ORIGIN` gets the same retry; an archived
+  resume drops a preset one; a `--prompt-file` that is not a regular file (`/dev/stdin`, `<(...)`) is never marked, since a retry could not
+  re-read it.
 - CLI: `ade_send_origin.py value LABEL [--host H]` prints the label only when supported (for shell callers); `status [--host H]` prints JSON.
 
 Senders migrated (each passes `env=origin_env_for_argv("ade:<tool>", argv, env)` or the bash equivalent): `ade-revive` (`ade:revive`),

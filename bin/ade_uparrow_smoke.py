@@ -56,6 +56,7 @@ CASE_KINDS = {
     "d": "human_after_stop", "e": "peer_long_class3", "f": "cross_host",
 }
 TICK_S = 20  # one `sleep` per tool call: a tool boundary every ~20 s is what soft steer needs
+CONTINUE_S = 2 * TICK_S + 40  # how long to look for the long turn carrying on after the item (two ticks and slack)
 
 Runner = Callable[[Sequence[str], Optional[dict], float], "tuple[int, str, str]"]
 
@@ -131,6 +132,8 @@ class Smoke:
         self.cases: list[dict] = []
         self.daemon: dict = {}
         self.cleanup: list[dict] = []
+        self.interrupted = False
+        self.cleaning = False
         self.queue_age: dict = {}
 
     # ------------------------------------------------------------------ plumbing
@@ -237,10 +240,22 @@ class Smoke:
         items = self.timeline_items(aid, hargs)
         return json.dumps(items) if items else ""
 
-    def turn_finished(self, items: list, trigger: str) -> bool:
-        """The long turn's own final assistant reply (`long-done <trigger>`): the prompt also quotes it, so a text count is no proof."""
-        return any(isinstance(i, dict) and i.get("type") == "assistant_message" and f"long-done {trigger}" in str(i.get("text", ""))
-                   for i in items)
+    def continued_after(self, items: list, nonce: str, trigger: str) -> bool:
+        """The long turn was still going when `nonce` arrived: after the first timeline item that carries it, the turn kept working
+        (a further `sleep` tool call) or ended with its own `long-done <trigger>` reply. The prompt quotes `long-done`, so only an
+        assistant message counts; the item's own `paseo-agent-message` tool call never counts as a `sleep`."""
+        first = next((n for n, i in enumerate(items) if nonce in json.dumps(i)), None)
+        if first is None:
+            return False
+        for i in items[first + 1:]:
+            if not isinstance(i, dict):
+                continue
+            text = json.dumps(i)
+            if i.get("type") == "assistant_message" and f"long-done {trigger}" in str(i.get("text", "")):
+                return True
+            if i.get("type") == "tool_call" and "paseo-agent-message" not in text and f"sleep {TICK_S}" in text:
+                return True
+        return False
 
     def running(self, aid: str, hargs: Sequence[str] | None = None) -> Optional[bool]:
         q = self.queue(aid, hargs)
@@ -309,29 +324,15 @@ class Smoke:
     def observe(self, case: dict, aid: str, nonce: str, limit: float, trigger: str | None = None) -> None:
         """Poll until the nonce is in the timeline and out of the queue, or `limit` seconds pass. Fills the verdict fields.
 
-        `trigger` is the nonce of the long turn the item was sent into (None: the agent was idle). An idle drain starts a turn, so
-        "running" read after delivery proves nothing; instead the item counts as a soft steer or doorbell only if the long turn had
-        not finished yet when the item showed up (the turn's final `long-done` assistant reply is not in the timeline)."""
+        `trigger` is the nonce of the long turn the item was sent into (None: the agent was idle, a plain drain is the point). With a
+        trigger the case is a promotion case: the item must reach the turn while it is still running. That is shown by the turn
+        carrying on after it (`continued_after`), looked for for `CONTINUE_S` seconds. An item that arrives only once the turn is
+        over is an idle drain, which proves nothing about promotion: `promoted` is False and the case fails."""
         start = self.clock()
-        state = {"mid_turn": False}
-
-        def seen() -> bool:
-            items = self.timeline_items(aid)
-            if nonce in json.dumps(items) and not self.still_queued(aid, nonce):
-                state["mid_turn"] = trigger is not None and not self.turn_finished(items, trigger)
-                return True
-            return False
-
-        ok = self.wait_until(seen, limit)
+        ok = self.wait_until(lambda: nonce in json.dumps(self.timeline_items(aid)) and not self.still_queued(aid, nonce), limit)
         case["delivered"] = ok
         case["wait_s"] = round(self.clock() - start, 1)
-        if ok:
-            case["delivered_at"] = utc_iso()
-            if state["mid_turn"]:
-                case["mechanism"] = "soft_steer" if self.can_steer(aid) else "doorbell"
-            else:
-                case["mechanism"] = "idle_drain"
-        else:
+        if not ok:
             case["delivered_at"] = None
             case["mechanism"] = "none"
             q = self.queue(aid)
@@ -339,6 +340,21 @@ class Smoke:
             held = [i for i in items if isinstance(i, dict) and nonce in json.dumps(i)] if isinstance(items, list) else []
             case["detail"] = (f"not delivered after {limit:g}s; "
                               + (f"still queued held={held[0].get('held')} state={held[0].get('state')}" if held else "not in the queue or the timeline"))
+            if trigger is not None:
+                case["promoted"] = False
+            return
+        case["delivered_at"] = utc_iso()
+        if trigger is None:
+            case["mechanism"] = "idle_drain"
+            return
+        promoted = self.wait_until(lambda: self.continued_after(self.timeline_items(aid), nonce, trigger), CONTINUE_S)
+        case["promoted"] = promoted
+        if promoted:
+            case["mechanism"] = "soft_steer" if self.can_steer(aid) else "doorbell"
+        else:
+            case["mechanism"] = "idle_drain"
+            case["detail"] = ("arrived but the long turn did not carry on after it (it had already ended, or never ran as designed): "
+                              "no promotion shown")
 
     def new_case(self, cid: str, nonce: str) -> dict:
         return {"id": cid, "kind": CASE_KINDS[cid], "nonce": nonce, "sent_at": None, "delivered_at": None, "delivered": False,
@@ -463,7 +479,8 @@ class Smoke:
     def archive_all(self) -> None:
         for rec in reversed(self.agents):
             aid, hargs = rec.get("id"), rec.get("host_args") or []
-            row = {"role": rec["role"], "agent": aid, "workspace": rec.get("workspace"), "agent_archived": None, "workspace_archived": None}
+            row = {"role": rec["role"], "agent": aid, "workspace": rec.get("workspace"), "agent_archived": None, "workspace_archived": None,
+                   "scratch_dir": bool(rec.get("dir"))}
             if aid:
                 rc, _, _ = self.cli(["agent", "archive", aid], hargs=hargs, timeout=60)
                 if rc != 0:  # our own scratch agent: stop its turn, then archive it
@@ -522,18 +539,26 @@ class Smoke:
         except SmokeError as exc:
             setup_error = str(exc)
         except BaseException as exc:  # noqa: BLE001 - always clean up, then say what happened
-            setup_error = f"{type(exc).__name__}: {exc}" if not isinstance(exc, KeyboardInterrupt) else "interrupted (SIGINT/SIGTERM/SIGHUP)"
+            if isinstance(exc, KeyboardInterrupt):
+                self.interrupted = True
+                setup_error = "interrupted (SIGINT/SIGTERM/SIGHUP): the run is incomplete"
+            else:
+                setup_error = f"{type(exc).__name__}: {exc}"
         finally:
+            self.cleaning = True  # a second signal must not abort the cleanup (main()'s handler ignores it from here on)
             self.archive_all()
-        failed = [c["id"] for c in self.cases if c.get("delivered") is False]
+        failed = [c["id"] for c in self.cases if c.get("delivered") is False or c.get("promoted") is False]
         scratch_started = any(a.get("id") for a in self.agents if a["role"] == "target")
-        if setup_error and (not self.cases or not scratch_started):
+        if self.interrupted:
+            code = EXIT_UNDELIVERED  # an interrupted run is a failed run, never "daemon unreadable"
+        elif setup_error and (not self.cases or not scratch_started):
             code = EXIT_UNREADABLE
         elif setup_error or failed or not self.queue_age.get("ok"):
             code = EXIT_UNDELIVERED
         else:
             code = EXIT_OK
-        leaks = [r for r in self.cleanup if r.get("agent_archived") is False or r.get("workspace_archived") is False]
+        leaks = [r for r in self.cleanup if r.get("agent_archived") is False or r.get("workspace_archived") is False
+                 or (r.get("scratch_dir") and r.get("workspace_archived") is None)]  # a workspace we made but could not find leaked
         if leaks and code == EXIT_OK:
             code = EXIT_UNDELIVERED  # a scratch agent or workspace that stayed behind is a failed run, not a pass
             setup_error = setup_error or f"cleanup failed for {len(leaks)} scratch agent(s)/workspace(s): see `cleanup`"
@@ -601,9 +626,11 @@ def main(argv: Sequence[str] | None = None, *, runner: Runner = default_runner, 
                   scratch_root=scratch_root, out_dir=out_dir)
     # a `timeout`, a tool kill or a launchd stop must still archive the scratch agents: turn the signals into KeyboardInterrupt
     def _interrupt(signum, _frame):  # noqa: ANN001
+        if smoke.cleaning:
+            return  # already cleaning up: a second signal (timeout -k, Ctrl-C twice) must not leave scratch agents behind
         raise KeyboardInterrupt(f"signal {signum}")
     saved = {}
-    for name in ("SIGTERM", "SIGHUP"):
+    for name in ("SIGTERM", "SIGHUP", "SIGINT"):
         sig = getattr(signal, name, None)
         try:
             if sig is not None:
