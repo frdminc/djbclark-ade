@@ -348,6 +348,13 @@ any other provider id (ACP-backed such as copilot, cursor, hermes, cline, grok; 
    either side to deduplicate messages.
    Lead-side helper: `bin/completion-notice --lead-ack --worker <id> --msg-id <uuid> --done <done-path>` (always **ack, then wait for idle, then archive**: after sending the prompt ack, `--lead-ack` waits by default for the worker to ingest the ack turn and settle back to `idle` — covering Paseo's 2-second quiet-batching window on `queued` sends — so an immediate `paseo agent archive` or `ade-worker-run archive-window` does not hit an active-turn refusal; pass `--no-wait-post-ack` or `--post-ack-timeout 0` to skip post-ack wait. If the worker is already archived, `--lead-ack` refuses with exit `4` without writing `<done>.ack` or messaging Paseo so it never un-archives the worker; to record only `<done>.ack` for an already-archived worker without touching Paseo, pass `--disk-only`).
    Worker check: `bin/completion-notice --check-ack <done-path> [--msg-id <uuid>]`.
+
+   For a peer on another registered host, use `bin/ade-send-registered FULL-UUID --prompt TEXT`
+   and confirm the matched reply with `--check-ack MESSAGE-ID --peer-server SERVER-ID`.
+   Completion notices and lead acknowledgements use `--registered-hosts` with
+   the full UUID and message ID. The disk receipt requires a shared done path.
+   Broker-enrolled reports use their durable intake receipt.
+   [Registered-host messaging](cross-harness-messaging.md#paseo-agents-on-registered-hosts)
 6. **A local Claude Code session outside Paseo is a peer too (2026-11-14).** A session started in a plain terminal
    (not by Paseo) has no Paseo id, but Claude Code's own `ListAgents` tool lists it by name (for example `codexbar-d7`)
    and `SendMessage` reaches it directly. Message it that way. Know only its session UUID (a transcript, a herdr pane)?

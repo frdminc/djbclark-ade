@@ -2173,11 +2173,11 @@ AUTH_KWARGS: list = []
 
 
 def _fake_auth_run(mod, monkeypatch, calls: list, rc: int = 0, exc: Exception | None = None) -> None:
-    """Answer only the two authentication programs (never a real dialog or sudo); everything else runs for real."""
+    """Answer only authentication programs (never a real dialog or sudo); everything else runs for real."""
     real_run = subprocess.run
 
     def fake_run(argv, *a, **kw):
-        if argv and argv[0] in (mod.SUDO_ASK, mod.SUDO):
+        if argv and argv[0] in (mod.SUDO_ASK, "/usr/bin/sudo"):
             calls.append(list(argv))
             AUTH_KWARGS.append(dict(kw))
             if exc is not None:
@@ -2256,28 +2256,52 @@ def test_approve_post_dialog_names_repo_and_every_pr_head(tmp_path: Path, monkey
     assert "pr comment 334" in log.read_text()  # posted only after the confirmation succeeded
 
 
-def test_approve_post_without_sudo_ask_falls_back_to_sudo(tmp_path: Path, monkeypatch, capsys) -> None:
+@pytest.mark.parametrize("kind", ["missing", "non_executable", "broken_symlink", "directory"])
+def test_approve_post_without_sudo_ask_fails_closed(
+    tmp_path: Path, monkeypatch, capsys, kind: str
+) -> None:
+    """Issue #1312: missing or non-executable sudo-ask fails closed (rc 3, no sudo fallback, nothing posted)."""
     mod = _load_module()
-    monkeypatch.setattr(mod, "SUDO_ASK", str(tmp_path / "no-such-sudo-ask"))
+    target = tmp_path / "sudo-ask"
+    if kind == "missing":
+        pass
+    elif kind == "non_executable":
+        target.write_text("#!/bin/sh\n")
+        target.chmod(0o644)
+    elif kind == "broken_symlink":
+        target.symlink_to(tmp_path / "does-not-exist")
+    elif kind == "directory":
+        target.mkdir(mode=0o755)
+    monkeypatch.setattr(mod, "SUDO_ASK", str(target))
     calls: list = []
     _fake_auth_run(mod, monkeypatch, calls, rc=0)
     gh, log = _approve_world(tmp_path, TWO_PRS)
     rc, out, err = _approve_post_inproc(mod, capsys, monkeypatch, tmp_path, gh, TWO_PRS)
-    assert rc == 0, err
-    assert calls == [["/usr/bin/sudo", "-k", "/usr/bin/true"]]
-    assert "pr comment 335" in log.read_text()
+    assert rc == 3
+    assert calls == []
+    assert not log.exists()
+    assert "sudo-ask unavailable" in err
+    assert "nothing was posted" in err
+    assert "commented" not in out
 
 
-def test_approve_post_sudo_fallback_failure_or_timeout_posts_nothing(tmp_path: Path, monkeypatch, capsys) -> None:
+def test_approve_post_sudo_ask_failure_or_timeout_posts_nothing(tmp_path: Path, monkeypatch, capsys) -> None:
     mod = _load_module()
-    monkeypatch.setattr(mod, "SUDO_ASK", str(tmp_path / "no-such-sudo-ask"))
+    ask = tmp_path / "sudo-ask"
+    ask.write_text("#!/bin/sh\n")
+    ask.chmod(0o755)
+    monkeypatch.setattr(mod, "SUDO_ASK", str(ask))
     gh, log = _approve_world(tmp_path, TWO_PRS)
-    for kwargs in ({"rc": 1}, {"exc": subprocess.TimeoutExpired(["sudo"], 1)}, {"exc": OSError("no sudo")}):
+    for kwargs in (
+        {"rc": 1},
+        {"exc": subprocess.TimeoutExpired([str(ask)], 1)},
+        {"exc": OSError("sudo-ask exec failed")},
+    ):
         calls: list = []
         _fake_auth_run(mod, monkeypatch, calls, **kwargs)
         rc, out, err = _approve_post_inproc(mod, capsys, monkeypatch, tmp_path, gh, TWO_PRS)
         assert rc == 3 and not log.exists(), kwargs
-        assert len(calls) == 1 and "nothing was posted" in err
+        assert len(calls) == 1 and calls[0][0] == str(ask) and "nothing was posted" in err
 
 
 def test_approve_post_dry_run_never_asks(tmp_path: Path, monkeypatch, capsys) -> None:
@@ -2337,19 +2361,15 @@ def test_confirm_approve_post_unit_rejects_a_row_without_a_full_head(monkeypatch
     assert not calls
 
 
-@pytest.mark.parametrize("with_sudo_ask", [True, False])
 def test_approve_post_authentication_runs_with_a_scrubbed_environment(
-    tmp_path: Path, monkeypatch, capsys, with_sudo_ask: bool
+    tmp_path: Path, monkeypatch, capsys
 ) -> None:
     """sudo-ask is a bash script: BASH_ENV (or ENV, SHELLOPTS, an exported function) from the caller must not reach it."""
     mod = _load_module()
-    if with_sudo_ask:
-        ask = tmp_path / "sudo-ask"
-        ask.write_text("#!/bin/sh\n")
-        ask.chmod(0o755)
-        monkeypatch.setattr(mod, "SUDO_ASK", str(ask))
-    else:
-        monkeypatch.setattr(mod, "SUDO_ASK", str(tmp_path / "no-such-sudo-ask"))
+    ask = tmp_path / "sudo-ask"
+    ask.write_text("#!/bin/sh\n")
+    ask.chmod(0o755)
+    monkeypatch.setattr(mod, "SUDO_ASK", str(ask))
     harmless = tmp_path / "harmless.sh"  # the fake gh is a bash script too, so these must not break it
     harmless.write_text("true\n")
     for k, v in {
@@ -2390,9 +2410,8 @@ def test_sudo_ask_path_comes_from_the_account_not_home(monkeypatch) -> None:
     assert mod.SUDO_ASK == str(Path(pwd.getpwuid(os.getuid()).pw_dir) / ".local" / "bin" / "sudo-ask")
 
 
-@pytest.mark.parametrize("with_sudo_ask", [True, False])
 def test_approve_post_always_prompts_with_k_even_when_approval_gate_is_open(
-    tmp_path: Path, monkeypatch, capsys, with_sudo_ask: bool
+    tmp_path: Path, monkeypatch, capsys
 ) -> None:
     """2026-11-23: ade-merge-ready-approve-post is pinned to always-prompt; an open approval-gate window must never bypass `--no-window -k`."""
     mod = _load_module()
@@ -2410,27 +2429,31 @@ def test_approve_post_always_prompts_with_k_even_when_approval_gate_is_open(
     monkeypatch.setenv("ADE_APPROVAL_GATE_BIN", str(gate))
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
 
-    if with_sudo_ask:
-        ask = tmp_path / "sudo-ask"
-        ask.write_text("#!/bin/sh\n")
-        ask.chmod(0o755)
-        monkeypatch.setattr(mod, "SUDO_ASK", str(ask))
-        expected_prefix = [str(ask), "--no-window", "-k", "/usr/bin/printf"]
-    else:
-        monkeypatch.setattr(mod, "SUDO_ASK", str(tmp_path / "no-such-sudo-ask"))
-        expected_prefix = ["/usr/bin/sudo", "-k", "/usr/bin/true"]
+    # Missing sudo-ask fails closed even when approval-gate is open (no sudo fallback, never consults approval-gate)
+    gh, log = _approve_world(tmp_path, TWO_PRS)
+    monkeypatch.setattr(mod, "SUDO_ASK", str(tmp_path / "no-such-sudo-ask"))
+    calls: list = []
+    _fake_auth_run(mod, monkeypatch, calls, rc=0)
+    rc, out, err = _approve_post_inproc(mod, capsys, monkeypatch, tmp_path, gh, TWO_PRS)
+    assert rc == 3 and not calls and not log.exists() and not gate_calls.exists()
+    assert "sudo-ask unavailable" in err
+
+    ask = tmp_path / "sudo-ask"
+    ask.write_text("#!/bin/sh\n")
+    ask.chmod(0o755)
+    monkeypatch.setattr(mod, "SUDO_ASK", str(ask))
+    expected_prefix = [str(ask), "--no-window", "-k", "/usr/bin/printf"]
 
     # Refused prompt (and an older sudo-ask rejecting --no-window with exit 2) fails closed, makes 1 call, posts nothing
-    gh, log = _approve_world(tmp_path, TWO_PRS)
     for fail_rc in (1, 2):
-        calls: list = []
+        calls = []
         _fake_auth_run(mod, monkeypatch, calls, rc=fail_rc)
         rc, out, err = _approve_post_inproc(mod, capsys, monkeypatch, tmp_path, gh, TWO_PRS)
         assert rc == 3 and not log.exists()
         assert len(calls) == 1 and calls[0][: len(expected_prefix)] == expected_prefix
         assert not gate_calls.exists()
 
-    # Accepted prompt runs with --no-window -k (or sudo -k) and never consults approval-gate
+    # Accepted prompt runs with --no-window -k and never consults approval-gate
     calls = []
     AUTH_KWARGS.clear()
     _fake_auth_run(mod, monkeypatch, calls, rc=0)

@@ -1480,6 +1480,58 @@ def test_codex_shell_argv_list(env):
     assert not blocked(env, "Bash", {"command": ["bash", "-lc", "cat .env.example"]})
 
 
+@pytest.mark.parametrize("tool", ["exec_command", "unified_exec", "shell", "local_shell", "shell_command",
+                                  "container.exec", "Bash"])
+def test_codex_cmd_field_string_and_list_are_checked(env, tool):
+    """Issue #1347: Codex {"cmd": ...} payloads must be checked alongside `command` (string and list)."""
+    assert blocked(env, tool, {"cmd": "cat .env"})
+    assert blocked(env, tool, {"cmd": "cat ~/.ssh/id_ed25519"})
+    assert blocked(env, tool, {"cmd": ["bash", "-lc", "cat .env"]})
+    assert blocked(env, tool, {"cmd": ["cat", "~/.aws/credentials"]})
+    assert not blocked(env, tool, {"cmd": "cat .env.example"})
+    assert not blocked(env, tool, {"cmd": ["bash", "-lc", "cat .env.example"]})
+
+
+@pytest.mark.parametrize("tool", ["exec_command", "shell", "Bash"])
+def test_codex_cmd_field_fails_closed_for_ssh_key_use_string_and_list(env, tool):
+    """Issue #1347: Codex `cmd` payloads fail closed (no C5a ssh-key-use exception on string or list)."""
+    key = env["home"] / ".ssh" / "k"
+    key.write_text("PRIVATE\n")
+    rc, err = run(env, tool, {"cmd": "ssh -i ~/.ssh/k host true"})
+    assert rc == 2 and "docs/secret-deny.md C5" in err
+    assert blocked(env, tool, {"cmd": ["ssh", "-i", "~/.ssh/k", "host", "true"]})
+    assert blocked(env, tool, {"cmd": ["sh", "-c", "eval cat -- $1", "x", "ssh -i ~/.ssh/k h"]})
+    assert not blocked(env, tool, {"cmd": "ssh host true"})
+
+
+def test_codex_cmd_alongside_command_checks_both_and_disables_ssh_exception(env):
+    """When both `command` and `cmd` are present, inspect both and fail closed on the C5a exception."""
+    key = env["home"] / ".ssh" / "k"
+    key.write_text("PRIVATE\n")
+    assert blocked(env, "exec_command", {"command": "echo ok", "cmd": "cat .env"})
+    assert blocked(env, "exec_command", {"command": "cat .env", "cmd": "echo ok"})
+    assert blocked(env, "Bash", {"command": "ssh -i ~/.ssh/k host true", "cmd": "echo ok"})
+    assert blocked(env, "Bash", {"command": "ssh -i ~/.ssh/k host true", "cmd": ""})
+    assert not blocked(env, "exec_command", {"command": "echo ok", "cmd": "cat .env.example"})
+
+
+def test_codex_cmd_nested_patch_and_heredoc_budget_fail_closed(env):
+    """Nested structures, patch blocks inside shell `cmd`, and glob-budget exhaustion fail closed."""
+    assert blocked(env, "exec_command", {"cmd": [["cat", ".env"]]})
+    assert blocked(env, "exec_command", {"cmd": {"script": "cat .env"}})
+    assert blocked(env, "exec_command", {"cmd": "*** Begin Patch\ncat ~/.ssh/id_rsa\n*** End Patch"})
+    ok_patch = patch("*** Update File: src/app.py", body='-x\n+load(".env")\n')
+    assert not blocked(env, "apply_patch", {"cmd": ok_patch})
+    assert blocked(env, "apply_patch", {"cmd": patch("*** Add File: .env", body="+SECRET=1\n")})
+    for i in range(510):
+        (env["proj"] / ("f%03d.txt" % i)).write_text("x\n")
+    rc, err = run(env, "exec_command", {"cmd": "cat *"})
+    assert rc == 2 and "glob analysis budget exceeded" in err and "separate call" not in err
+    heredoc = "cat > AGENTS.md <<'EOF'\n# Notes\n**Bold:** x\nEOF\nln -s AGENTS.md CLAUDE.md\n"
+    rc, err = run(env, "exec_command", {"cmd": heredoc})
+    assert rc == 2 and "glob analysis budget exceeded" in err and "separate call" in err
+
+
 # ---- fail open and the escape hatch ------------------------------------------------------------------------------------
 @pytest.mark.parametrize("raw", ["", "not json", "[1, 2]", "null"])
 def test_bad_stdin_fails_open(env, raw):

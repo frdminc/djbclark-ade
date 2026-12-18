@@ -641,6 +641,18 @@ def _owner_agent(current):
 MESSAGE_STATES = ("active", "draining")
 
 def message_owner(identifier):
+    owner = _message_owner(identifier)
+    return owner["agent"] if owner is not None else None
+
+
+def message_owner_address(identifier, *, allow_draining=True):
+    owner = _message_owner(identifier, allow_draining=allow_draining)
+    if owner is not None and (not isinstance(owner.get("server"), str) or not owner["server"]):
+        raise CoordinationError("ROLE_OWNER_SERVER_MISSING")
+    return owner
+
+
+def _message_owner(identifier, *, allow_draining=True):
     """The owner a message addressed to `identifier` must reach (the send guard's lookup). Like `current_role`, but a
     draining role still has a recorded owner (owner, epoch and bindings survive the drain until its native archive,
     docs/nats-coordination.md), and the lead must be able to tell a drained owner to archive (2026-11-29: the QA-soak
@@ -653,9 +665,11 @@ def message_owner(identifier):
     current = snapshot(role, cfg=cfg, active=False)
     if current["record"]["state"] == "retired":
         raise CoordinationError("ROLE_RETIRED")
-    if current["record"]["state"] not in MESSAGE_STATES:
+    allowed = MESSAGE_STATES if allow_draining else ("active",)
+    if current["record"]["state"] not in allowed:
         raise CoordinationError("ROLE_NOT_ACTIVE")
-    return _owner_agent(current)
+    _owner_agent(current)
+    return current["record"]["owner"]
 
 def authorize_claim(claim, actor=None):
     cfg = config()

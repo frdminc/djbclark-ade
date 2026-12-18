@@ -264,13 +264,58 @@ SECRETS = [
     '{"api_key": "' + "abcd1234" + "efgh5678" + '"}',
     "https://user:hunter2pass@example.com/x",
     "pypi-" + "AgEIcHlwaS5vcmc" * 2,
+    # Issue #1319 L1: extra key prefixes, spaced API key, AWS temporary ASIA keys
+    "gsk_" + "a1B2c3D4" * 4,
+    "fc-" + "0123abcd" * 4,
+    "pplx-" + "a1b2c3d4" * 6,
+    "tskey-auth-" + "k1234567" + "-" + "a1b2c3d4" * 4,
+    "tskey-api-" + "k1234567" + "-" + "a1b2c3d4" * 3,
+    "r8_" + "a1B2c3D4" * 4,
+    "lin_api_" + "a1B2c3D4" * 5,
+    "dop_v1_" + "0123abcd" * 8,
+    "SG." + "a1B2c3D4e5F6g7H8i9J0k1" + "." + "a1B2c3D4" * 5,
+    "API key: " + "abcd1234" + "efgh5678",
+    "api key = " + "abcd1234" + "efgh5678",
+    '{"API key": "' + "abcd1234" + "efgh5678" + '"}',
+    "access key: " + "abcd1234" + "efgh5678",
+    "ASIA" + "01234567" + "89ABCDEF",
 ]
-PATHS = ["~/kb/raw/book.md", "~/Library/Application Support/x", "~/s/foo", "${HOME}/x", "/users/someone/x",
-         "~root/x", "/Volumes/Backup/x", "/private/tmp/claude-502/x"]
+PATHS = [
+    "~/kb/raw/book.md", "~/Library/Application Support/x", "~/s/foo", "${HOME}/x", "/users/someone/x",
+    "~root/x", "/Volumes/Backup/x", "/private/tmp/claude-502/x",
+    # Issue #1319 L3: URL-encoded, JSON-escaped, /tmp/claude-<uid>, and /root/ paths
+    "%2FUsers",
+    "%2FUsers%2Fsomeone%2Fprivate",
+    "%2fusers/someone/private",
+    "%252FUsers%252Fsomeone%252Fprivate",
+    "%2Fhome%2Fsomeone%2Fnotes",
+    "%7E%2Fsrc%2Fprivate-repo",
+    r"\/Users\/someone\/private",
+    r"\/home\/someone\/work",
+    r"\u002fUsers\u002fsomeone\u002fprivate",
+    "/tmp/claude-501/tasks/out.log",
+    "%2Ftmp%2Fclaude-502%2Ftasks",
+    r"\/tmp\/claude-502\/tasks",
+    "/root/.ssh/id_ed25519",
+    "%2Froot%2F.bashrc",
+    r"\/root\/.config",
+]
 MARKERS = ["adversary_verdict:v1", "adversary verdict:v1", "ADVERSARY-VERDICT {}", "<!-- adversary-verdict:v1 {} -->"]
-MENTIONS = ["`x`@codex", "&#64;codex", "&#x40;codex", "&commat;codex", "\uff20codex", "a-@codex", "@@codex", "`@codex`"]
-CLEAN = ["Please mark #1273 ready; run the focused tests.", "mail me at a@b.com about the key: value pairs",
-         "version 1.2.3 of the token bucket docs", "see docs/orchestration-practices.md item 10"]
+MENTIONS = [
+    "`x`@codex", "&#64;codex", "&#x40;codex", "&commat;codex", "\uff20codex", "a-@codex", "@@codex", "`@codex`",
+    # Issue #1319 L2: mentions immediately after non-ASCII letters
+    "caf\u00e9@codex", "\u65e5\u672c\u8a9e@codex", "caf\u00e9\uff20codex", "cafe\u0301@codex",
+]
+CLEAN = [
+    "Please mark #1273 ready; run the focused tests.",
+    "mail me at a@b.com about the key: value pairs",
+    "version 1.2.3 of the token bucket docs",
+    "see docs/orchestration-practices.md item 10",
+    "run fc-cache or fc-list-all-fonts to refresh fonts",
+    "ASIA region docs for SG.1 and var_r8_0123456789abcdefghij",
+    "the API key docs explain rotation; see https://example.com/root/docs and src/root/index.ts",
+    "50% done; contact user_name@example.com about GET /users",
+]
 
 
 @pytest.mark.parametrize("text", SECRETS + PATHS + MARKERS + MENTIONS)
@@ -284,6 +329,17 @@ def test_send_refuses_more_unsafe_shapes(env, text):
 def test_send_allows_clean_text(env, text):
     tmp_path, log, _, _, e = env
     assert send(tmp_path, e, text + "\n").returncode == 0
+
+
+@pytest.mark.parametrize("text", [
+    "%2FUsers%2Fsomeone%2Fprivate",
+    r"\/Users\/someone\/private",
+    "/tmp/claude-501/tasks/out.log",
+    "/root/.ssh/id_ed25519",
+])
+def test_send_allow_paths_permits_issue_1319_path_variants(env, text):
+    tmp_path, log, _, _, e = env
+    assert send(tmp_path, e, "context: " + text + "\n", "--allow-paths").returncode == 0
 
 
 @pytest.mark.parametrize("n", ["0", "-3"])
@@ -419,6 +475,29 @@ def test_local_secret_floor_catches_all_nats_nkey_seed_types():
         seed = prefix + "A" * 56
         assert mod.LOCAL_SECRET.search(seed), f"LOCAL_SECRET missed {prefix} seed"
     assert mod.LOCAL_SECRET.search("-----BEGIN NATS USER JWT-----")
+
+
+def test_local_secret_floor_catches_issue_1319_patterns():
+    from importlib.machinery import SourceFileLoader
+    from importlib.util import module_from_spec, spec_from_loader
+
+    spec = spec_from_loader("ade_cloud_relay_floor_1319", SourceFileLoader("ade_cloud_relay_floor_1319", str(SCRIPT)))
+    mod = module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    samples = [
+        "gsk_" + "a1B2c3D4" * 4,
+        "fc-" + "0123abcd" * 4,
+        "pplx-" + "a1b2c3d4" * 6,
+        "tskey-auth-" + "k1234567" + "-" + "a1b2c3d4" * 4,
+        "r8_" + "a1B2c3D4" * 4,
+        "lin_api_" + "a1B2c3D4" * 5,
+        "dop_v1_" + "0123abcd" * 8,
+        "SG." + "a1B2c3D4e5F6g7H8i9J0k1" + "." + "a1B2c3D4" * 5,
+        "API key: " + "abcd1234" + "efgh5678",
+        "ASIA" + "01234567" + "89ABCDEF",
+    ]
+    for s in samples:
+        assert mod.LOCAL_SECRET.search(s), f"LOCAL_SECRET missed {s[:12]}..."
 
 
 def test_signed_send_and_verify_comment_roundtrip_and_refusals(env):

@@ -93,6 +93,8 @@ WRITE_VERBS = {
 # word mistaken for one, and the target is only ever recorded when it is all digits.
 API_VALUE_FLAGS = frozenset({"-X", "--method", "-f", "--raw-field", "-F", "--field", "-H", "--header", "--input", "-q", "--jq",
                              "-t", "--template", "-p", "--preview", "--hostname", "--cache"})
+API_SWITCH_FLAGS = frozenset({"-i", "--include", "--paginate", "--silent", "--slurp", "--verbose",
+                              "--allow-escape-sequences", "-h", "--help"})
 API_FIELD_FLAGS = frozenset({"-f", "-F", "--field", "--raw-field", "--input"})
 ITEM_VALUE_FLAGS = frozenset({"-R", "--repo", "-b", "--body", "-F", "--body-file", "-t", "--title", "-B", "--base", "-H", "--head",
                               "-l", "--label", "-a", "--assignee", "-m", "--milestone", "-p", "--project", "-r", "--reviewer",
@@ -109,8 +111,9 @@ VERB_SWITCHES = {("pr", "review"): frozenset({"-a", "-c", "-r"}), ("pr", "merge"
 
 
 def _split(words: list[str], value_flags: frozenset) -> tuple[list[str], list[tuple[str, str]]]:
-    """(positionals, [(flag, value)]) of `words`: `--flag=value`, `--flag value`, `-fVALUE` (one-letter flag with the value attached)
-    and `-f value` for the flags in `value_flags`; anything else that starts with `-` is a switch; everything after `--` is positional."""
+    """(positionals, [(flag, value)]) of `words`: `--flag=value`, `--flag value`, `-fVALUE`/`-f=VALUE` (including after short
+    switches such as `-iXPOST`) and `-f value` for the flags in `value_flags`; anything else that starts with `-` is a switch;
+    everything after `--` is positional."""
     pos: list[str] = []
     flags: list[tuple[str, str]] = []
     i = 0
@@ -119,16 +122,32 @@ def _split(words: list[str], value_flags: frozenset) -> tuple[list[str], list[tu
         if w == "--":
             pos.extend(words[i + 1:])
             break
-        if w.startswith("--") and "=" in w:
-            name, value = w.split("=", 1)
-            flags.append((name, value))
-        elif w in value_flags:
-            flags.append((w, words[i + 1] if i + 1 < len(words) else ""))
-            i += 1
-        elif len(w) > 2 and w[0] == "-" and w[1] != "-" and w[:2] in value_flags:
-            flags.append((w[:2], w[2:]))
-        elif w.startswith("-") and w != "-":
-            flags.append((w, ""))
+        if w.startswith("--"):
+            if "=" in w:
+                name, value = w.split("=", 1)
+                flags.append((name, value))
+            elif w in value_flags:
+                flags.append((w, words[i + 1] if i + 1 < len(words) else ""))
+                i += 1
+            else:
+                flags.append((w, ""))
+        elif len(w) > 1 and w[0] == "-":
+            j = 1
+            while j < len(w):
+                short = "-" + w[j]
+                if short in value_flags:
+                    if j + 1 < len(w):
+                        val = w[j + 2:] if w[j + 1] == "=" else w[j + 1:]
+                    else:
+                        val = words[i + 1] if i + 1 < len(words) else ""
+                        i += 1
+                    flags.append((short, val))
+                    break
+                if j + 1 < len(w) and w[j + 1] == "=":
+                    flags.append((short, w[j + 2:]))
+                    break
+                flags.append((short, ""))
+                j += 1
         else:
             pos.append(w)
         i += 1
@@ -160,6 +179,35 @@ def _pre_verb_positionals(words: list[str], count: int, root: bool = False) -> l
     return out
 
 
+def _pre_api_words(words: list[str]) -> list[str]:
+    """Words from `argv[:idx]` before `api` that belong to `gh api` (issue #1345). `_pre_verb_positionals` stepped over `words`
+    by cobra's rule; keep known `api` flags (with their paired word for value flags or following word for `api` switches) and drop
+    unknown flags with their paired word so a non-`api` flag's value before `api` never becomes the endpoint, `graphql`, or another flag."""
+    root_switches = PRE_VERB_SWITCHES | {"--version"}
+    known_api = API_VALUE_FLAGS | API_SWITCH_FLAGS
+    out: list[str] = []
+    i = 0
+    while i < len(words):
+        w = words[i]
+        if w in ("", "-"):
+            i += 1
+        elif w.startswith("-") and w not in root_switches and "=" not in w and (w.startswith("--") or len(w) == 2):
+            if w in known_api:
+                out.append(w)
+                if i + 1 < len(words):
+                    out.append(words[i + 1])
+            i += 2
+        elif w.startswith("-"):
+            name = w.split("=", 1)[0] if w.startswith("--") else w[:2]
+            if name in known_api:
+                out.append(w)
+            i += 1
+        else:
+            out.append(w)
+            i += 1
+    return out
+
+
 def _graphql_mutation(flags: list[tuple[str, str]]) -> bool:
     """Could this `gh api graphql` call be a mutation? Judged on the `query` field only (never logged), on the safe side: the word
     `mutation` anywhere counts, even in a comment or a string (a document may define a fragment or a query before it, `operationName`
@@ -185,7 +233,8 @@ def outward_write(argv: list[str]) -> dict | None:
         return None
     idx, sub = lead[0]
     if sub == "api":
-        pos, flags = _split(argv[idx + 1:], API_VALUE_FLAGS)
+        pos, flags = _split(_pre_api_words(argv[:idx]) + argv[idx + 1:], API_VALUE_FLAGS)
+        pos = [a for a in pos if a not in ("", "-")]
         method = next((v.lstrip("=") for f, v in reversed(flags) if f in ("-X", "--method")), None)
         has_fields = any(f in API_FIELD_FLAGS for f, _ in flags)
         method = (method or ("POST" if has_fields else "GET")).upper()
@@ -204,7 +253,8 @@ def outward_write(argv: list[str]) -> dict | None:
     # (`gh pr --squash 5 merge` and `gh --squash 5 pr merge` both merge #5; CodeRabbit on PR 1343), and a short flag can be a
     # switch for one verb and take a value for another (Cursor Bugbot on PR 1307): split with the verb's set.
     pos, flags = _split(argv[:idx] + rest[:vidx] + rest[vidx + 1:], ITEM_VALUE_FLAGS - VERB_SWITCHES.get((sub, verb), frozenset()))
-    pos = [verb, *pos]
+    # Skip stray `""` or bare `-` positionals (e.g. `gh "" pr merge 5`) AFTER `_split` so flag values like `-R ""` stay paired (#1345).
+    pos = [verb, *(a for a in pos if a not in ("", "-"))]
     repo = next((v for f, v in reversed(flags) if f in ("-R", "--repo")), None)
     target = next((t for t in (a.lstrip("#") for a in pos[1:2]) if t.isdigit()), None)
     return {"sub": sub, "verb": pos[0], "target": target, "repo": repo}

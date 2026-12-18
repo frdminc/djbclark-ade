@@ -900,3 +900,67 @@ def test_a_double_dash_before_the_verb_ends_the_verb_search(argv):
     """Cursor Bugbot on PR 1343: cobra stops looking for the group and verb at `--`, so gh runs no write; the hook must not take
     `--` as a flag that eats the next word and then find a verb gh never runs (the shim's audit already stops there)."""
     assert not gate.is_write(*gate.gh_invocation(argv)[:3])
+
+
+# ---- issue #1340: shell variables or substitutions in gh group/verb/pre-verb positions --------------------------
+
+
+@pytest.mark.parametrize("command", [
+    "X=merge; gh pr $X 5 --body " + q(APPROVE),
+    'gh pr "$X" merge 5 --body ' + q(APPROVE),
+    'X=comment; gh pr "$X" 5 --body ' + q(APPROVE),
+    'X=edit; gh pr "${X}" 5 --body ' + q(APPROVE),
+    "X=comment; gh issue $X 5 --body " + q(APPROVE),
+    'gh "$X" pr merge 5 --body ' + q(APPROVE),
+    "G=pr; gh $G edit 5 --body " + q(APPROVE),
+    'CMD="pr edit"; gh $CMD 5 --body ' + q(APPROVE),
+    "gh pr $(echo merge) 5 --body " + q(APPROVE),
+    'gh pr "$(echo merge)" 5 --body ' + q(APPROVE),
+    "gh pr `echo merge` 5 --body " + q(APPROVE),
+    'gh pr "`echo merge`" 5 --body ' + q(APPROVE),
+    "gh pr m`echo erge` 5 --body " + q(APPROVE),
+    "gh pr m$(echo erge) 5 --body " + q(APPROVE),
+    "gh $(echo pr) edit 5 --body " + q(APPROVE),
+    "gh `echo pr` edit 5 --body " + q(APPROVE),
+    "F=R; gh pr -$F o/r edit 5 --body " + q(APPROVE),
+    'F="repo=o/r"; gh pr --$F edit 5 --body-file live.md',
+    'R="o/r edit"; gh pr -R $R 5 --body ' + q(APPROVE),
+    "gh pr --`echo repo=o/r` edit 5 --body " + q(APPROVE),
+    'gh api "$EP" body=' + q(APPROVE),
+    "X=merge; gh pr $X 5 --body-file live.md",
+    "X=comment; gh pr $X 5 -F live.md",
+    'gh pr "$X" merge 5 --body-file live.md',
+    "G=pr; gh $G comment 5 -F live.md",
+    "G=pr; gh $G comment 5 -Flive.md",
+    "F=R; gh -$F o/r pr comment 5 -F live.md",
+    "G=api; gh $G repos/o/r/issues/5/comments --input payload.json",
+    "X=comment; cat live.md | gh pr $X 5 --body-file -",
+    "X=comment; gh pr $X 5 --body-file - < live.md",
+    "X=merge; gh pr $X 5 --body " + q(APPROVE) + " && echo it's broken",
+])
+def test_issue_1340_variable_or_substitution_in_gh_group_or_verb_is_denied(live, command):
+    """Issue #1340: `$`, backtick, or `$(` in the gh group, verb, or pre-verb position makes the hook fail closed."""
+    assert run(command, cwd=live), command
+
+
+@pytest.mark.parametrize("command", [
+    "X=view; gh pr $X 5 --json body",
+    "X=merge; gh pr $X 5 --body " + q("Adversary verdict: no findings."),
+    "X=comment; gh pr $X 5 --body " + q(FENCED),
+    "X=comment; gh pr $X 5 --body " + q(BLOCK),
+    'gh pr "$X" view 5',
+    'gh pr view "$PR" --json body',
+    'gh pr -R "$REPO" view 5',
+    'gh api "repos/$OWNER/$REPO/pulls/$PR"',
+])
+def test_issue_1340_benign_commands_with_variables_still_pass(live, command):
+    assert run(command, cwd=live) is None, command
+
+
+def test_issue_1340_post_verb_variables_do_not_load_checker_and_expanded_argv_stays_literal():
+    def boom():
+        raise AssertionError("loaded")
+    assert gate.judge('gh pr view "$PR" --repo "$REPO"', "/", boom) == ""
+    assert gate.judge('gh issue list --label "$LBL"', "/", boom) == ""
+    assert not gate.is_write("pr", "$X", ["pr", "$X", "5"])
+    assert gate.is_write("pr", "$X", ["pr", "$X", "5"], shell=True)

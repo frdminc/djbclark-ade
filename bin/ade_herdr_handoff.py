@@ -32,13 +32,16 @@ import datetime
 import errno
 import fcntl
 import hashlib
+import importlib.util
 import json
 import os
 import re
 import secrets
+import shlex
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -88,6 +91,9 @@ WORKSPACE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}")
 TAB_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}")
 AGENT_NAME_RE = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:@\[\]-]{0,127}")
+HANDOFF_RECORD_NAME_RE = re.compile(r"handoff-[0-9a-f]{16}\.json")
+SESSION_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}")
+GENERIC_AGENT_LABELS = frozenset({"claude", "codex", "omp", "pi", "herdr", "default", "hermes"})
 TITLE_LIMIT = 80
 
 # Secret redaction (mirrors bin/ade_self_session.py)
@@ -568,25 +574,267 @@ def _git_entry_above(cwd: str) -> bool:
     return any(os.path.lexists(d / ".git") for d in (here, *here.parents))
 
 
+def _load_sibling(name: str) -> Any:
+    """Load a trusted sibling module from `bin/` (works under `python3 -I`)."""
+    path = Path(__file__).resolve().with_name(name + ".py")
+    found = sys.modules.get(name)
+    if found is not None and getattr(found, "__file__", None):
+        try:
+            if Path(found.__file__).resolve() == path:
+                return found
+        except OSError:
+            pass
+    key = name if found is None else "_ade_herdr_sibling_" + str(path)
+    if key in sys.modules:
+        return sys.modules[key]
+    spec = importlib.util.spec_from_file_location(key, path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load sibling module {name} at {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[key] = module
+    try:
+        spec.loader.exec_module(module)
+    except Exception:
+        sys.modules.pop(key, None)
+        raise
+    return module
+
+
+def validate_session_id(value: str | None, *, flag: str) -> str | None:
+    if value is None:
+        return None
+    if (
+        not isinstance(value, str)
+        or not value
+        or any(c.isspace() or not c.isprintable() for c in value)
+        or SESSION_ID_RE.fullmatch(value) is None
+    ):
+        raise HerdrHandoffError(
+            f"invalid {flag}: non-empty identifier without whitespace, control characters, or leading hyphen required",
+            code="invalid_session_id",
+            exit_code=EXIT_USAGE,
+        )
+    return value
+
+
+def _claim_owner_snapshot(claim: dict[str, Any]) -> dict[str, Any]:
+    owner = claim.get("owner") if isinstance(claim.get("owner"), dict) else {}
+    return {
+        "session": owner.get("session") if isinstance(owner.get("session"), str) and owner.get("session") else None,
+        "record": owner.get("record") if isinstance(owner.get("record"), str) and owner.get("record") else None,
+        "agent": owner.get("agent") if isinstance(owner.get("agent"), str) else "",
+    }
+
+
+def _claim_owned_by_predecessor(
+    claim: dict[str, Any],
+    *,
+    pred_session: str | None,
+    pred_claim_id: str | None,
+    pred_claim_owners: dict[str, Any] | None = None,
+) -> bool:
+    """True when an active claim is owned by the verified predecessor (never matching allow/lead only).
+
+    Checks ownership fields (`owner.session`, `owner.record`, and non-generic `owner.agent` when
+    session/record are empty) against both `pred_session` and `pred_claim_id` (since
+    `bin/ade-new-worktree` sets `owner.session = ADE_CLAIM_ID` for additional worktrees), plus
+    CAS-verified `claim.id == pred_claim_id`.
+    """
+    snap = _claim_owner_snapshot(claim)
+    for ident in (pred_session, pred_claim_id):
+        if not ident:
+            continue
+        if snap["session"] == ident or snap["record"] == ident:
+            return True
+        if (
+            not snap["session"]
+            and not snap["record"]
+            and snap["agent"] == ident
+            and ident.lower() not in GENERIC_AGENT_LABELS
+        ):
+            return True
+    if pred_claim_id and claim.get("id") == pred_claim_id:
+        owners_map = pred_claim_owners if isinstance(pred_claim_owners, dict) else {}
+        expected = owners_map.get(pred_claim_id)
+        if isinstance(expected, dict):
+            return snap == {
+                "session": expected.get("session") if isinstance(expected.get("session"), str) and expected.get("session") else None,
+                "record": expected.get("record") if isinstance(expected.get("record"), str) and expected.get("record") else None,
+                "agent": expected.get("agent") if isinstance(expected.get("agent"), str) else "",
+            }
+        # Without a launch-time snapshot, only match by ADE_CLAIM_ID when no conflicting session/record owner is set.
+        if (snap["session"] is None or snap["session"] == pred_session) and (
+            snap["record"] is None or snap["record"] == pred_session
+        ):
+            return True
+    return False
+
+
+@contextlib.contextmanager
+def _claims_lock_ctx(ade_claims_mod: Any):
+    """Acquire ade_claims' exclusive registry lock (using its lock helper when present)."""
+    lock_fn = getattr(ade_claims_mod, "_claims_lock", None)
+    if callable(lock_fn):
+        with lock_fn():
+            yield
+        return
+    cdir = ade_claims_mod.claims_dir()
+    cdir.mkdir(parents=True, exist_ok=True)
+    with open(cdir / ".lock", "a+", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
 class HerdrHandoffService:
-    """Orchestrates preflight validation, locking, Herdr launch, and record persistence."""
+    """Orchestrates preflight validation, locking, Herdr launch, record persistence, and claim rebind."""
 
     def __init__(
         self,
         state_dir: Path | None = None,
         *,
+        claims_state_dir: Path | None = None,
         env: dict[str, str] | None = None,
         herdr_bin: str | None = None,
         runner: Any = None,
         progress: Any = None,
         ancestor_pids_fn: Any = None,
     ) -> None:
+        self._uses_os_environ = env is None
         self.env = dict(os.environ if env is None else env)
         self.state_dir = (state_dir or default_state_dir(self.env)).resolve()
+        self.claims_state_dir = claims_state_dir.resolve() if claims_state_dir is not None else None
         self.herdr_bin_override = herdr_bin or (self.env.get(HERDR_BIN_ENV) or "").strip() or None
         self.runner = runner or subprocess.run
         self.progress = progress or (lambda msg: None)
         self.ancestor_pids_fn = ancestor_pids_fn or caller_ancestor_pids
+
+    @contextlib.contextmanager
+    def _claims_env(self):
+        """Scope `ADE_STATE_DIR` for `ade_claims` calls to this service's configured env/state dir."""
+        target: str | None = None
+        if self.claims_state_dir is not None:
+            target = str(self.claims_state_dir)
+        elif (self.env.get("ADE_STATE_DIR") or "").strip():
+            target = os.path.expanduser((self.env.get("ADE_STATE_DIR") or "").strip())
+        elif not self._uses_os_environ and (self.env.get("HOME") or "").strip():
+            target = str(Path(self.env["HOME"]) / ".local/state/ade")
+        if target is None:
+            yield
+            return
+        prev = os.environ.get("ADE_STATE_DIR")
+        os.environ["ADE_STATE_DIR"] = target
+        try:
+            yield
+        finally:
+            if prev is None:
+                os.environ.pop("ADE_STATE_DIR", None)
+            else:
+                os.environ["ADE_STATE_DIR"] = prev
+
+    def _resolve_session_id(self, explicit: str | None = None, *, flag: str = "--owner-session") -> str | None:
+        """Resolve caller's non-Paseo session ID (Claude registry first, then env / explicit override)."""
+        if explicit is not None:
+            validated = validate_session_id(explicit, flag=flag)
+            if validated and self._uses_os_environ:
+                raw_claude = (os.environ.get("CLAUDE_CODE_SESSION_ID") or "").strip()
+                if raw_claude and validated == raw_claude:
+                    try:
+                        ci = _load_sibling("claude_identity")
+                        reg = (ci.owner_session_id() or "").strip()
+                        if reg and SESSION_ID_RE.fullmatch(reg):
+                            return reg
+                    except Exception:  # noqa: BLE001
+                        pass
+            return validated
+
+        cand = ""
+        if self._uses_os_environ:
+            try:
+                ci = _load_sibling("claude_identity")
+                cand = (ci.owner_session_id() or "").strip()
+            except Exception:  # noqa: BLE001
+                cand = (self.env.get("CLAUDE_CODE_SESSION_ID") or "").strip()
+        else:
+            cand = (self.env.get("CLAUDE_CODE_SESSION_ID") or "").strip()
+        if not cand:
+            cand = (self.env.get("CODEX_THREAD_ID") or "").strip()
+        if not cand or SESSION_ID_RE.fullmatch(cand) is None:
+            return None
+        return cand
+
+    def _resolve_env_claim_id(self) -> str | None:
+        raw = (self.env.get("ADE_CLAIM_ID") or "").strip()
+        if not raw or SESSION_ID_RE.fullmatch(raw) is None:
+            return None
+        return raw
+
+    def _resolve_guard_ident(self, ade_claims_mod: Any) -> str | None:
+        """Return the identity `ade_claims.caller_ident()` resolves for this caller's environment."""
+        try:
+            ident = ade_claims_mod.caller_ident(os.environ if self._uses_os_environ else self.env)
+        except Exception:  # noqa: BLE001
+            return None
+        return str(ident) if ident else None
+
+    def _guard_identity_info(
+        self, ade_claims_mod: Any, succ_session: str, *, has_claims: bool
+    ) -> dict[str, Any]:
+        """Check whether `ade_claims.caller_ident()` already recognizes `succ_session`.
+
+        Unmodified `ade_claims.caller_ident()` reads `ADE_CLAIM_ID` and Claude session identity
+        but not `CODEX_THREAD_ID`, while `hook_is_agent()` treats `CODEX_*` environments as
+        agents. When `caller_ident()` does not equal `succ_session` and claims are held, return
+        exact `ADE_CLAIM_ID` export guidance so subsequent git hooks/shim calls recognize all
+        rebound claims via `owner.session`.
+        """
+        guard_ident = self._resolve_guard_ident(ade_claims_mod)
+        active = guard_ident == succ_session
+        if active or not has_claims:
+            return {"guard_identity_active": active, "required_env": {}}
+        export_cmd = f"export ADE_CLAIM_ID={shlex.quote(succ_session)}"
+        warning = (
+            f"ade_claims.caller_ident() resolved to {guard_ident!r} rather than {succ_session!r} "
+            "(ade_claims does not read CODEX_THREAD_ID, while git hooks guard CODEX_* agents); "
+            f"run `{export_cmd}` (or pass ADE_CLAIM_ID={shlex.quote(succ_session)} to git) before committing or pushing"
+        )
+        return {
+            "guard_identity_active": False,
+            "required_env": {"ADE_CLAIM_ID": succ_session},
+            "export_command": export_cmd,
+            "guard_warning": warning,
+        }
+
+    def _snapshot_predecessor_claims(
+        self, pred_session: str | None, pred_claim_id: str | None
+    ) -> tuple[list[str], dict[str, dict[str, Any]]]:
+        """Best-effort read-only snapshot of active ade_claims owned by the predecessor at launch time."""
+        if not pred_session and not pred_claim_id:
+            return [], {}
+        try:
+            ade_claims = _load_sibling("ade_claims")
+            with self._claims_env():
+                active = ade_claims.list_claims("active")
+        except Exception:  # noqa: BLE001
+            return [], {}
+        ids: list[str] = []
+        owners: dict[str, dict[str, Any]] = {}
+        for c in active:
+            cid = str(c.get("id") or "")
+            if not cid:
+                continue
+            matched = _claim_owned_by_predecessor(
+                c,
+                pred_session=pred_session,
+                pred_claim_id=pred_claim_id,
+                pred_claim_owners=None,
+            ) or (bool(pred_claim_id) and cid == pred_claim_id)
+            if matched:
+                ids.append(cid)
+                owners[cid] = _claim_owner_snapshot(c)
+        return sorted(set(ids)), owners
 
     def resolve_herdr_bin(self) -> str:
         if self.herdr_bin_override:
@@ -1030,6 +1278,9 @@ class HerdrHandoffService:
         workspace_id = current_pane["workspace_id"]
         pred_tab_id = current_pane.get("tab_id")
         pred_shell_pid = current_pane["shell_pid"]
+        pred_session_id = self._resolve_session_id()
+        pred_claim_id = self._resolve_env_claim_id()
+        pred_claims, pred_claim_owners = self._snapshot_predecessor_claims(pred_session_id, pred_claim_id)
 
         focus_flag = "--focus" if focus else "--no-focus"
         tab_create_args = [
@@ -1062,6 +1313,9 @@ class HerdrHandoffService:
                 "predecessor_pane_id": pred_pane_id,
                 "predecessor_tab_id": pred_tab_id,
                 "predecessor_shell_pid": pred_shell_pid,
+                "predecessor_session_id": pred_session_id,
+                "predecessor_claim_id": pred_claim_id,
+                "predecessor_claims": pred_claims,
                 "workspace_id": workspace_id,
                 "cwd": cwd_abs,
                 "head": head,
@@ -1114,6 +1368,10 @@ class HerdrHandoffService:
                 "predecessor_pane_id": pred_pane_id,
                 "predecessor_tab_id": pred_tab_id,
                 "predecessor_shell_pid": pred_shell_pid,
+                "predecessor_session_id": pred_session_id,
+                "predecessor_claim_id": pred_claim_id,
+                "predecessor_claims": pred_claims,
+                "predecessor_claim_owners": pred_claim_owners,
                 "workspace_id": workspace_id,
                 "cwd": cwd_abs,
                 "head": head,
@@ -1252,3 +1510,356 @@ class HerdrHandoffService:
             record["completed_at"] = _utc_now()
             write_atomic(record_path, (json.dumps(record, indent=2, sort_keys=True) + "\n").encode("utf-8"), mode=0o600)
             return record
+
+    def _load_verified_launched_record(self, record_path: Path) -> tuple[Path, dict[str, Any]]:
+        """Validate that `record_path` is a non-symlink `launched` handoff record inside `self.state_dir`."""
+        if os.path.islink(record_path):
+            raise HerdrHandoffError(
+                f"symlink refused: {record_path}",
+                code="symlink_refused",
+                exit_code=EXIT_USAGE,
+            )
+        parent_resolved = record_path.parent.resolve()
+        if parent_resolved != self.state_dir or HANDOFF_RECORD_NAME_RE.fullmatch(record_path.name) is None:
+            raise HerdrHandoffError(
+                f"handoff record must be a handoff-<16hex>.json file directly inside state dir {self.state_dir}",
+                code="record_outside_state_dir",
+                exit_code=EXIT_REFUSED,
+            )
+        canonical_path = parent_resolved / record_path.name
+        record = self.status(canonical_path)
+        if record.get("status") != "launched":
+            raise HerdrHandoffError(
+                f"handoff record status is {record.get('status')!r}; need 'launched' before rebinding claims",
+                code="record_not_launched",
+                exit_code=EXIT_REFUSED,
+            )
+        handoff_id = record.get("handoff_id")
+        succ_pane_id = record.get("successor_pane_id")
+        pred_pane_id = record.get("predecessor_pane_id")
+        if (
+            not isinstance(handoff_id, str)
+            or not handoff_id
+            or f"handoff-{handoff_id}.json" != canonical_path.name
+            or not isinstance(succ_pane_id, str)
+            or PANE_ID_RE.fullmatch(succ_pane_id) is None
+            or not isinstance(pred_pane_id, str)
+            or PANE_ID_RE.fullmatch(pred_pane_id) is None
+            or succ_pane_id == pred_pane_id
+        ):
+            raise HerdrHandoffError(
+                f"handoff record is missing valid handoff_id / predecessor_pane_id / successor_pane_id: {canonical_path}",
+                code="invalid_record",
+                exit_code=EXIT_USAGE,
+            )
+        return canonical_path, record
+
+    def rebind_claims(
+        self,
+        record_path: Path,
+        *,
+        confirm_ownership: bool = False,
+        owner_session: str | None = None,
+        predecessor_session: str | None = None,
+        tier1: Path | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Rebind active ade_claims owned by the predecessor to the verified launched Herdr successor.
+
+        Enforces Section H guards fail-closed before touching any claim:
+        - `PASEO_AGENT_ID` unset; genuine Herdr pane verified via `herdr pane current --current`
+          and OS ancestor PID via `herdr pane process-info --pane <id>`.
+        - Explicit `--confirm-ownership` attestation (after running `session-handoff` live-owner check).
+        - Verified `status: "launched"` record directly inside `self.state_dir` matching this pane,
+          workspace, tab, and optional `--tier1`.
+        - Non-stale successor session ID distinct from predecessor session ID.
+        - Atomic compare-and-swap under `ade_claims` registry lock; third-party claims are never stolen
+          and are reported in `claims_not_rebound` (status `conflict`, exit 4).
+        """
+        # 1. Caller env + explicit ownership confirmation BEFORE any Herdr call or state read
+        env_pane_id = self.check_caller_env()
+        if not confirm_ownership:
+            raise HerdrHandoffError(
+                "ownership confirmation required before rebinding predecessor claims: run session-handoff's "
+                "live-owner check (docs/self-session.md Section H), confirm no competing live owner or obtain "
+                "operator approval when required, then re-run with --confirm-ownership",
+                code="ownership_unconfirmed",
+                exit_code=EXIT_REFUSED,
+            )
+
+        # 2. Validate explicit CLI arguments and record file BEFORE calling Herdr
+        explicit_owner = validate_session_id(owner_session, flag="--owner-session")
+        explicit_pred = validate_session_id(predecessor_session, flag="--predecessor-session")
+        tier1_abs = validate_tier1(tier1) if tier1 is not None else None
+        canonical_record_path, record = self._load_verified_launched_record(record_path)
+        if tier1_abs is not None and record.get("tier1_path") != tier1_abs:
+            raise HerdrHandoffError(
+                f"--tier1 {tier1_abs!r} does not match handoff record tier1_path {record.get('tier1_path')!r}",
+                code="tier1_mismatch",
+                exit_code=EXIT_REFUSED,
+            )
+
+        # 3. Verify live Herdr binary, current pane, and OS ancestor chain
+        herdr_bin = self.resolve_herdr_bin()
+        current_pane = self.verify_current_pane(herdr_bin, env_pane_id)
+
+        succ_pane_id = record["successor_pane_id"]
+        if current_pane["pane_id"] != succ_pane_id:
+            raise HerdrHandoffError(
+                f"current Herdr pane {current_pane['pane_id']!r} does not match record successor_pane_id {succ_pane_id!r}",
+                code="successor_pane_mismatch",
+                exit_code=EXIT_REFUSED,
+            )
+        rec_ws = record.get("workspace_id")
+        if isinstance(rec_ws, str) and rec_ws and current_pane["workspace_id"] != rec_ws:
+            raise HerdrHandoffError(
+                f"current workspace {current_pane['workspace_id']!r} does not match record workspace_id {rec_ws!r}",
+                code="successor_workspace_mismatch",
+                exit_code=EXIT_REFUSED,
+            )
+        rec_tab = record.get("successor_tab_id")
+        if isinstance(rec_tab, str) and rec_tab and current_pane.get("tab_id") and current_pane["tab_id"] != rec_tab:
+            raise HerdrHandoffError(
+                f"current tab {current_pane['tab_id']!r} does not match record successor_tab_id {rec_tab!r}",
+                code="successor_tab_mismatch",
+                exit_code=EXIT_REFUSED,
+            )
+
+        # 4. Resolve successor and predecessor claim identities
+        succ_session = self._resolve_session_id(explicit_owner, flag="--owner-session")
+        if not succ_session:
+            raise HerdrHandoffError(
+                "cannot determine successor session id (set CLAUDE_CODE_SESSION_ID/CODEX_THREAD_ID or pass --owner-session)",
+                code="missing_successor_session",
+                exit_code=EXIT_USAGE,
+            )
+
+        rec_pred_session = (
+            record.get("predecessor_session_id")
+            if isinstance(record.get("predecessor_session_id"), str) and record.get("predecessor_session_id")
+            else None
+        )
+        rec_pred_claim_id = (
+            record.get("predecessor_claim_id")
+            if isinstance(record.get("predecessor_claim_id"), str) and record.get("predecessor_claim_id")
+            else None
+        )
+        rec_pred_owners = (
+            record.get("predecessor_claim_owners")
+            if isinstance(record.get("predecessor_claim_owners"), dict)
+            else {}
+        )
+
+        legacy_cwd_scoped = False
+        if rec_pred_session or rec_pred_claim_id:
+            if explicit_pred is not None and explicit_pred != rec_pred_session:
+                raise HerdrHandoffError(
+                    f"--predecessor-session {explicit_pred!r} does not match handoff record predecessor_session_id {rec_pred_session!r}",
+                    code="predecessor_identity_mismatch",
+                    exit_code=EXIT_REFUSED,
+                )
+            pred_session = rec_pred_session
+            pred_claim_id = rec_pred_claim_id
+        else:
+            if explicit_pred is None:
+                raise HerdrHandoffError(
+                    "handoff record has no recorded predecessor session/claim identity; pass --predecessor-session "
+                    "SESSION_ID (scoped strictly to the handed-off cwd)",
+                    code="missing_predecessor_identity",
+                    exit_code=EXIT_REFUSED,
+                )
+            pred_session = explicit_pred
+            pred_claim_id = None
+            legacy_cwd_scoped = True
+
+        if (pred_session is not None and succ_session == pred_session) or (
+            pred_claim_id is not None and succ_session == pred_claim_id
+        ):
+            raise HerdrHandoffError(
+                "successor session id equals predecessor identity (possibly stale inherited CLAUDE_CODE_SESSION_ID "
+                "or ADE_CLAIM_ID); pass --owner-session with the successor's own session id",
+                code="successor_equals_predecessor_session",
+                exit_code=EXIT_REFUSED,
+            )
+
+        try:
+            ade_claims = _load_sibling("ade_claims")
+        except Exception as exc:  # noqa: BLE001
+            raise HerdrHandoffError(
+                f"ade_claims module unavailable: {type(exc).__name__}",
+                code="ade_claims_unavailable",
+                exit_code=EXIT_ERROR,
+            ) from None
+
+        rec_cwd = record.get("cwd") if isinstance(record.get("cwd"), str) and record.get("cwd") else None
+
+        def matches_predecessor(claim: dict[str, Any]) -> bool:
+            if legacy_cwd_scoped:
+                if not rec_cwd or not ade_claims.same_path(claim.get("path"), rec_cwd):
+                    return False
+            return _claim_owned_by_predecessor(
+                claim,
+                pred_session=pred_session,
+                pred_claim_id=pred_claim_id,
+                pred_claim_owners=rec_pred_owners,
+            )
+
+        def reconcile(
+            snapshot_ids: list[str],
+            earlier_ids: list[str],
+            newly_rebound: list[str],
+            failed_ids: set[str],
+            planned_ids: set[str] | None = None,
+        ) -> tuple[list[str], list[dict[str, str]]]:
+            skip_ids = set(newly_rebound) | failed_ids | (planned_ids or set())
+            check_ids = sorted(set(snapshot_ids) | set(earlier_ids))
+            already_owned: list[str] = []
+            not_rebound: list[dict[str, str]] = []
+            seen_conflict: set[str] = set()
+            for cid in check_ids:
+                if cid in skip_ids:
+                    continue
+                fate = ade_claims.claim_fate(cid, succ_session)
+                if fate.get("fate") == "mine":
+                    already_owned.append(cid)
+                elif fate.get("fate") == "other":
+                    not_rebound.append({"id": cid, "owner": str(fate.get("owner") or "?")})
+                    seen_conflict.add(cid)
+            if rec_cwd and os.path.isdir(rec_cwd):
+                cwd_claim = ade_claims.claim_at(rec_cwd)
+                if cwd_claim is not None and ade_claims.claim_state_active(cwd_claim):
+                    cid = str(cwd_claim.get("id") or "")
+                    if cid and cid not in skip_ids and cid not in seen_conflict and not ade_claims.is_mine(cwd_claim, succ_session):
+                        fate = ade_claims.claim_fate(cid, succ_session)
+                        if fate.get("fate") == "other":
+                            not_rebound.append({"id": cid, "owner": str(fate.get("owner") or "?")})
+                            seen_conflict.add(cid)
+            return already_owned, not_rebound
+
+        # 5. Dry-run preview (read-only; zero claim or record mutations)
+        if dry_run:
+            with self._claims_env():
+                active = ade_claims.list_claims("active")
+                would_rebind = sorted(str(c["id"]) for c in active if matches_predecessor(c))
+                snapshot_ids = [cid for cid in (record.get("predecessor_claims") or []) if isinstance(cid, str) and cid]
+                earlier_ids = [cid for cid in (record.get("rebound_claims") or []) if isinstance(cid, str) and cid]
+                already_owned, not_rebound = reconcile(
+                    snapshot_ids, earlier_ids, [], set(), planned_ids=set(would_rebind)
+                )
+            guard_info = self._guard_identity_info(
+                ade_claims, succ_session, has_claims=bool(would_rebind or already_owned)
+            )
+            result: dict[str, Any] = {
+                "schema_version": SCHEMA_VERSION,
+                "status": "conflict" if not_rebound else "dry-run",
+                "handoff_id": record["handoff_id"],
+                "record_path": str(canonical_record_path),
+                "predecessor_pane_id": record["predecessor_pane_id"],
+                "successor_pane_id": succ_pane_id,
+                "predecessor_session_id": pred_session,
+                "predecessor_claim_id": pred_claim_id,
+                "successor_session_id": succ_session,
+                "ownership_confirmed": True,
+                "legacy_cwd_scoped": legacy_cwd_scoped,
+                "would_rebind": would_rebind,
+                "already_owned": already_owned,
+                "claims_not_rebound": not_rebound,
+                **guard_info,
+            }
+            if not_rebound:
+                result["code"] = "claims_not_rebound"
+            return result
+
+        # 6. Rebind under successor pane lock + ade_claims registry lock, then persist record atomically
+        with self.pane_lock(succ_pane_id):
+            _, record = self._load_verified_launched_record(canonical_record_path)
+            snapshot_ids = [cid for cid in (record.get("predecessor_claims") or []) if isinstance(cid, str) and cid]
+            earlier_ids = [cid for cid in (record.get("rebound_claims") or []) if isinstance(cid, str) and cid]
+            pred_label = pred_session or pred_claim_id or record["predecessor_pane_id"]
+            succ_kind = record.get("kind") if isinstance(record.get("kind"), str) else ""
+            succ_model = record.get("model") if isinstance(record.get("model"), str) else ""
+
+            rebound: list[str] = []
+            errors: list[dict[str, str]] = []
+            with self._claims_env(), _claims_lock_ctx(ade_claims):
+                active = ade_claims.list_claims("active")
+                for c in active:
+                    cid = str(c.get("id") or "")
+                    if not cid or not matches_predecessor(c):
+                        continue
+                    fresh = ade_claims.read_claim(cid)
+                    if fresh is None or not ade_claims.claim_state_active(fresh) or not matches_predecessor(fresh):
+                        continue
+                    new_owner = dict(fresh.get("owner") if isinstance(fresh.get("owner"), dict) else {})
+                    new_owner["session"] = succ_session
+                    new_owner["record"] = None  # predecessor's old keys must not stay owner keys
+                    new_owner["agent"] = succ_kind
+                    new_owner["model"] = succ_model
+                    hist = fresh.get("history") if isinstance(fresh.get("history"), list) else []
+                    hist = [h for h in hist if isinstance(h, str)][-49:]
+                    hist.append(
+                        f"{ade_claims.utc_now()} rebound from {pred_label} to {succ_session} "
+                        f"by herdr-handoff {record['handoff_id']}"
+                    )
+                    updated = dict(fresh)
+                    updated["owner"] = new_owner
+                    updated["history"] = hist
+                    try:
+                        ade_claims.write_claim(updated)
+                    except Exception as exc:  # noqa: BLE001
+                        errors.append(
+                            {"id": cid, "error": bounded(f"{type(exc).__name__}: {exc}", MESSAGE_LIMIT)}
+                        )
+                    else:
+                        rebound.append(cid)
+
+                rebound.sort()
+                failed_ids = {e["id"] for e in errors}
+                already_owned, not_rebound = reconcile(snapshot_ids, earlier_ids, rebound, failed_ids)
+
+            all_rebound = sorted(set(earlier_ids) | set(rebound))
+            record["rebound_claims"] = all_rebound
+            record["claims_not_rebound"] = not_rebound
+            record["successor_session_id"] = succ_session
+            record["claims_rebound_at"] = _utc_now()
+            record["ownership_confirmed"] = True
+            if errors:
+                record["claims_rebind_error"] = errors
+            else:
+                record.pop("claims_rebind_error", None)
+            write_atomic(
+                canonical_record_path,
+                (json.dumps(record, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+                mode=0o600,
+            )
+
+            guard_info = self._guard_identity_info(
+                ade_claims, succ_session, has_claims=bool(rebound or already_owned)
+            )
+            if guard_info.get("guard_warning"):
+                self.progress(f"ade-herdr-handoff: warning: {guard_info['guard_warning']}")
+
+            out: dict[str, Any] = {
+                "schema_version": SCHEMA_VERSION,
+                "status": "error" if errors else ("conflict" if not_rebound else "rebound"),
+                "handoff_id": record["handoff_id"],
+                "record_path": str(canonical_record_path),
+                "predecessor_pane_id": record["predecessor_pane_id"],
+                "successor_pane_id": succ_pane_id,
+                "predecessor_session_id": pred_session,
+                "predecessor_claim_id": pred_claim_id,
+                "successor_session_id": succ_session,
+                "ownership_confirmed": True,
+                "legacy_cwd_scoped": legacy_cwd_scoped,
+                "rebound": rebound,
+                "already_owned": already_owned,
+                "rebound_claims": all_rebound,
+                "claims_not_rebound": not_rebound,
+                **guard_info,
+            }
+            if errors:
+                out["code"] = "claims_rebind_failed"
+                out["errors"] = errors
+            elif not_rebound:
+                out["code"] = "claims_not_rebound"
+            return out

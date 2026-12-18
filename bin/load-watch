@@ -7,7 +7,7 @@
     load-watch ack ID "what you did"        the agent's answer to a brief (recorded in the ledger)
     load-watch ci list|check DIR|rm DIR       the CI-first decisions `bg` reads
     load-watch ci status DIR [--json]         the decision `bg` would act on, labelled explicit|implicit|none (exit 0 even when undecided)
-    load-watch ci decide DIR ci "CI CMD"|local "why"|pending "note"   (`local` and `pending` need djbclark's approval: Allow dialog + Touch ID)
+    load-watch ci decide DIR ci "CI CMD"|local "why"|pending "note" [--ttl DUR|--expires-at TS]   (`local` and `pending` need djbclark's approval: Allow dialog + Touch ID)
     load-watch ci record DIR --job NAME --platform macos|linux|other --attempt ID --result failure|cancelled|success|slow
     load-watch ci route DIR --job NAME --platform macos|linux|other [--slow] [--branch REF]
                                              TSV route (ci|local|wait), gate (16|denied|load|pressure|-), failures; exit 0
@@ -114,7 +114,7 @@ or the dialog runs, each tick rewrites gui-hog/snapshot.json, the window's only 
 day and means no dialog (`bin/ade-gui-build`, run by `ade update`). Protected apps (config/gui-hog.toml; a hard floor in code: Dock, Finder,
 WindowServer, loginwindow, the dialog, other users, /System, /usr) are counted as protected, never as hogs. LW_GUI_HOG=0 turns the window and the trigger off.
 State: ~/.local/state/load-watch/ (state.json, incidents.jsonl, guard.jsonl, briefs/, sample.log, watcher.json, held/, gui-hog/).
-Registry: ~/.config/load-watch/ci-only.tsv (repo TAB mode TAB CI command or reason TAB date), read by `bg`
+Registry: ~/.config/load-watch/ci-only.tsv (repo TAB mode TAB CI command or reason TAB date [TAB expires_at]), read by `bg`
 through `load-watch ci check`. CI-first (djbclark, 2026-10-18): every repo `bg` builds in needs a decision.
 `ci`: `bg` refuses and names the CI command. `local`: runs here, with the reason (macOS-only, ...); recording one needs djbclark's fresh
 approval (operator, 2026-11-15: `sudo-ask` Allow dialog + Touch ID, as `bg approve-local`; fails closed; logged in ~/.local/state/bg/approvals.log);
@@ -122,7 +122,8 @@ a live any-command `bgrun approve-local` ticket covering the directory (`bgrun a
 That row is time-limited: its text starts `[ticket ID]` (the ticket that recorded it), and `ci check` treats it as undecided as soon as no live any-command ticket covers the directory (`bgrun approve-local check` fails; any covering ticket keeps it alive, not only ID), or when the directory asked about (a linked worktree) is outside every ticket. A ticket never overwrites a `ci` decision and never records a `DIR/*` glob row.
 Otherwise, for the exact same non-glob, non-`ci`-override `local` scope, an open sudo-ask approval window (`approval-gate check --gate load-watch-ci-local`, exit 0 with valid `ttl >= 1` and `expires_epoch > now`; binary from `ADE_APPROVAL_GATE_BIN` or `~/.local/bin/approval-gate`, fail closed; 2026-11-23) also stands in for the dialog (logged `lw-local-approval-window`). That row is time-limited too: its text starts `[window <expires_epoch>] `, `ci check` treats it as undecided once `now >= expires_epoch` or `approval-gate check` no longer succeeds (expired or revoked), and editing its note cannot promote it to permanent. Any fallback dialog runs `sudo-ask --no-window -k` (failing closed if an older `sudo-ask` rejects `--no-window`), so excluded or fail-closed decisions never silently bypass via `--gate sudo-ask`.
 `pending`: runs here but `bg` reminds the agent to investigate (repos seeded from 7 days of `bg` use); recording one is gated exactly like `local`
-(operator, 2026-11-15; an existing row of the same mode only changes its note; `ci` is never gated).
+(operator, 2026-11-15; an existing permanent row of the same mode only changes its note; `ci` is never gated).
+Optional expiry (#1073): `ci decide ... --ttl DUR` (e.g. `30m`, `2h`, `7d`, `1h30m`, or seconds >= 1) or `--expires-at TS` (ISO-8601 UTC with `Z`/offset or epoch seconds, in the future) writes a 5th column `expires_at` (ISO-8601 UTC). Existing rows without `expires_at` never expire. Once `now >= expires_at` (or if a non-empty `expires_at` is unparseable, fail closed), `ci check`/`ci status` treat the row as undecided (becoming implicit `ci` on Linux hosts without `sudo-ask`), `ci list` marks it `expired`, and editing a time-limited `local`/`pending` row requires fresh approval (never extending, reviving, or promoting it to permanent).
 Linux without sudo-ask (operator, 2026-12-17: "Make load-watch accept CI-only on Linux"): a host that is not macOS AND has no `sudo-ask` (PATH or `~/.local/bin`) can never record `local` or `pending`, so an
 undecided directory there counts as decided `ci` (implicit: `ci check` prints `ci TAB <reason> TAB implicit:DIR`; `ci status DIR [--json]` says `source: implicit`); an explicit row, `ci` or not, still wins; macOS is unchanged; `LW_LINUX_CI_DEFAULT=1|0` forces it for tests. `ci decide ... local|pending` there exits 1 and says CI is the default.
 No row (macOS, or a host with `sudo-ask`): `bg` refuses (exit 3) until the agent investigates offloading (GitHub runners: `forgejo-ci` skill section 6 item 6) and decides.
@@ -229,7 +230,7 @@ import struct
 import subprocess
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 HOME = Path.home()
@@ -908,17 +909,99 @@ def work_repos(g, session_top, parent, cmds):
     rows = registry()
     out = sorted(repos.values(), key=lambda r: -r["cores"])
     for r in out:
-        r["ci"] = decision(r["top"], rows)[1]
+        row = decision(r["top"], rows)[1]
+        r["ci"] = None if row_is_expired(row) else row
         r["ci_implicit"] = r["ci"] is None and implicit_ci_default()  # no row, but this host treats undecided as `ci` (the brief says so)
         r["remote"] = forgejo_remote(r["top"])
     return {"repos": out, "unmapped": round(unmapped, 2), "guess": guess}
 
 
 MODES = ("ci", "local", "pending")
+TTL_UNITS_S = {"s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0, "w": 604800.0}
+TTL_TOKEN = re.compile(r"(\d+(?:\.\d+)?)([smhdw])")
+MAX_EXPIRES_EPOCH = 253402300799  # 9999-12-31T23:59:59Z
+
+
+def parse_ttl_s(raw):
+    """Parse a positive TTL duration (>= 1 s): bare seconds ('3600') or suffixed ('30m', '2h', '7d', '1h30m').
+    Returns float seconds, or raises ValueError on invalid, non-finite, zero, negative, or < 1 s input."""
+    if not isinstance(raw, str):
+        raise ValueError("TTL must be a string")
+    s = raw.strip().lower()
+    if not s:
+        raise ValueError("TTL must not be empty")
+    if re.fullmatch(r"\d+(?:\.\d+)?", s):
+        total = float(s)
+    elif re.fullmatch(r"(?:\d+(?:\.\d+)?[smhdw])+", s):
+        total = 0.0
+        for num, unit in TTL_TOKEN.findall(s):
+            total += float(num) * TTL_UNITS_S[unit]
+    else:
+        raise ValueError(f"invalid TTL {raw!r}; use seconds or e.g. 30m, 2h, 7d, 1h30m")
+    if not math.isfinite(total) or total < 1.0:
+        raise ValueError(f"TTL {raw!r} must be a finite duration of at least 1s")
+    return total
+
+
+def format_expires_at(epoch):
+    """Format an integer UTC epoch as ISO-8601 UTC (YYYY-MM-DDTHH:MM:SSZ)."""
+    exp = int(epoch)
+    if exp < 0 or exp > MAX_EXPIRES_EPOCH:
+        raise ValueError(f"expiry epoch {epoch!r} is out of range")
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(exp))
+
+
+def parse_expires_at(raw):
+    """Parse an expires_at timestamp (ISO-8601 with 'Z' or explicit UTC offset, or integer epoch seconds)
+    into a float UTC epoch. Raises ValueError on empty, naive, or invalid input."""
+    if not isinstance(raw, str):
+        raise ValueError("expires_at must be a string")
+    s = raw.strip()
+    if not s:
+        raise ValueError("expires_at must not be empty")
+    if re.fullmatch(r"[0-9]+", s):
+        exp = int(s)
+        if exp > MAX_EXPIRES_EPOCH:
+            raise ValueError(f"expires_at {raw!r} is out of range")
+        return float(exp)
+    iso = s[:-1] + "+00:00" if s.endswith(("Z", "z")) else s
+    if "T" not in iso and "t" not in iso and " " not in iso:
+        raise ValueError(f"expires_at {raw!r} must include time and timezone (e.g. 2026-12-18T12:00:00Z)")
+    dt = datetime.fromisoformat(iso)
+    if dt.tzinfo is None:
+        raise ValueError(f"expires_at {raw!r} must include a timezone ('Z' or explicit UTC offset)")
+    exp = dt.astimezone(timezone.utc).timestamp()
+    if not math.isfinite(exp) or exp < 0 or exp > MAX_EXPIRES_EPOCH:
+        raise ValueError(f"expires_at {raw!r} is out of range")
+    return exp
+
+
+def row_expires_at(row):
+    """Return the optional expires_at string for a registry row (list/tuple or dict via .get()), or '' if permanent/absent."""
+    if isinstance(row, dict):
+        v = row.get("expires_at")
+        return v.strip() if isinstance(v, str) else ""
+    if isinstance(row, (list, tuple)) and len(row) > 3 and row[3]:
+        return str(row[3]).strip()
+    return ""
+
+
+def row_is_expired(row, at=None):
+    """True when `row` carries a non-empty `expires_at` that has passed (`at >= expires_at`) or is unparseable (fail closed).
+    Rows without `expires_at` (existing permanent records) never expire."""
+    raw = row_expires_at(row)
+    if not raw:
+        return False
+    try:
+        exp = parse_expires_at(raw)
+    except ValueError:
+        return True  # fail closed on malformed expires_at
+    cur = now() if at is None else at
+    return cur >= exp
 
 
 def registry():
-    """repo -> [mode, CI command or reason, date]."""
+    """repo -> [mode, CI command or reason, date] (plus optional 4th element expires_at when set)."""
     rows = {}
     try:
         for ln in REGISTRY.read_text().splitlines():
@@ -926,7 +1009,10 @@ def registry():
             if not parts or not parts[0] or parts[0].startswith("#"):
                 continue
             if len(parts) > 1 and parts[1] in MODES:
-                rows[parts[0]] = (parts[1:] + ["", ""])[:3]
+                row = (parts[1:] + ["", ""])[:3]
+                if len(parts) > 4 and parts[4]:
+                    row.append(parts[4])
+                rows[parts[0]] = row
             else:  # pre-2026-10-18 row: repo, CI command, date
                 rows[parts[0]] = ["ci"] + (parts[1:] + ["", ""])[:2]
     except OSError:
@@ -986,10 +1072,18 @@ def check_registry_rows(rows):
 def write_registry(rows):
     check_registry_rows(rows)
     REGISTRY.parent.mkdir(parents=True, exist_ok=True)
-    tmp = REGISTRY.with_suffix(".tmp")
-    tmp.write_text("# repo top-level (or DIR/*)\tci|local|pending\tCI command, or why local\tdecided\n" +
-                   "".join(f"{k}\t{v[0]}\t{v[1]}\t{v[2]}\n" for k, v in sorted(rows.items())))
-    tmp.replace(REGISTRY)
+    tmp = REGISTRY.parent / f".{REGISTRY.name}.{os.getpid()}.tmp"
+    header = "# repo top-level (or DIR/*)\tci|local|pending\tCI command, or why local\tdecided\texpires_at\n"
+    lines = []
+    for k, v in sorted(rows.items()):
+        exp = row_expires_at(v)
+        lines.append(f"{k}\t{v[0]}\t{v[1]}\t{v[2]}\t{exp}\n" if exp else f"{k}\t{v[0]}\t{v[1]}\t{v[2]}\n")
+    try:
+        tmp.write_text(header + "".join(lines))
+        os.replace(tmp, REGISTRY)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def main_worktree(top):
@@ -1012,12 +1106,13 @@ def pasture_source(top):
     return next((p.get("source") or "" for p in pastures if isinstance(p, dict) and p.get("path") == top), "")
 
 
-def decision(top, rows):
+def decision(top, rows, *, skip_expired=False):
     """(key, row) deciding `top`: its own row, its main worktree's or pasture source's, or a DIR/* row."""
     for key in (top, main_worktree(top), pasture_source(top)):
-        if key and key in rows:
+        if key and key in rows and (not skip_expired or not row_is_expired(rows[key])):
             return key, rows[key]
-    globs = [k for k in rows if k.endswith("/*") and (top + "/").startswith(k[:-1])]
+    globs = [k for k in rows if k.endswith("/*") and (top + "/").startswith(k[:-1])
+             and (not skip_expired or not row_is_expired(rows[k]))]
     if globs:
         key = max(globs, key=len)
         return key, rows[key]
@@ -1042,12 +1137,17 @@ def implicit_ci_default():
 
 def ci_effective(top, rows):
     """(key, row, source) deciding `top` for `bg`: source `explicit` (a recorded, still valid row; wins over everything), `implicit` (no usable row and
-    `implicit_ci_default()`: key `implicit:<top>`, row `["ci", LINUX_CI_DEFAULT_REASON]`) or `none` (undecided: key "", row None). A `local` row whose ticket or
-    approval window has lapsed is treated as no row (stderr says so), so on a Mac it is undecided and on such a Linux host it is the implicit `ci`."""
+    `implicit_ci_default()`: key `implicit:<top>`, row `["ci", LINUX_CI_DEFAULT_REASON]`) or `none` (undecided: key "", row None). A row past its
+    `expires_at`, or a `local` row whose ticket or approval window has lapsed, is treated as no row (stderr says so), so on a Mac it is undecided and on
+    such a Linux host it is the implicit `ci`."""
     key, row = decision(top, rows)
     if row is not None:
+        if row_is_expired(row):
+            exp_raw = row_expires_at(row)
+            print(f"load-watch: the `{row[0]}` decision for {key} expired (expires_at={exp_raw}); treating it as undecided", file=sys.stderr)
+            row = None
         # a ticket row needs a live ticket over the directory being run (a linked worktree may sit outside the ticket's scope) and over the row's own key
-        if row[0] == "local" and TICKET_ROW.match(row[1]) and (live_bgrun_ticket(top) is None or (key != top and live_bgrun_ticket(key) is None)):
+        elif row[0] == "local" and TICKET_ROW.match(row[1]) and (live_bgrun_ticket(top) is None or (key != top and live_bgrun_ticket(key) is None)):
             print(f"load-watch: the `local` decision for {key} was recorded under a bgrun approval ticket, and no live ticket covers {top} now (expired or "
                   "revoked); treating it as undecided", file=sys.stderr)
             row = None
@@ -3352,7 +3452,7 @@ def approval_gate_covers(gate_name=APPROVAL_GATE_NAME):
     return exp
 
 
-def approve_local_decision(top, text, mode="local"):
+def approve_local_decision(top, text, mode="local", expires_at=""):
     """Recording `pending` is gated exactly like `local` (operator, 2026-11-15; lead adversary, PR 744 B2): `bg` runs both here, so an ungated `pending` was a
     way round the dialog (replace a `ci` row, or plant a `/*` glob). Recording `local` skips the CI-first rule for every later build here, so djbclark must approve it afresh (operator, 2026-11-15):
     `sudo-ask --no-window -k` shows an Allow dialog (command and directory, mouse click only), then sudo asks for Touch ID or the password; `--no-window`
@@ -3366,7 +3466,7 @@ def approve_local_decision(top, text, mode="local"):
     for the dialog (fails closed unless exit 0 with valid `ttl >= 1` and `expires_epoch > now`). Returns the ticket id (8-hex string) for a ticket,
     `"window:<expires_epoch>"` for an approval window, True for the dialog; the caller records both ticket and window rows as time-limited and
     re-checks the `ci` race guard for both non-dialog paths. No ticket/window or any doubt: ask via `sudo-ask --no-window -k`."""
-    if mode == "local" and not top.endswith("/*") and ((decision(top, registry())[1] or [""])[0] != "ci"):
+    if mode == "local" and not top.endswith("/*") and ((decision(top, registry(), skip_expired=True)[1] or [""])[0] != "ci"):
         if (ticket := live_bgrun_ticket(top)) is not None:
             local_approval_log("lw-local-ticket", top, text, mode, ticket=ticket[0])
             print(f"load-watch: a `local` decision for {top} is covered by a live bgrun approval ticket ({ticket[1]}); the row lasts only while a live ticket covers the directory; "
@@ -3377,7 +3477,8 @@ def approve_local_decision(top, text, mode="local"):
             print(f"load-watch: a `local` decision for {top} is covered by an open approval-window (gate {APPROVAL_GATE_NAME}, expires {window_exp}); "
                   "the row lasts only while the approval window stays open; no dialog was shown.", file=sys.stderr)
             return f"window:{window_exp}"
-    msg = f"load-watch ci decide: record {mode.upper()} (skip CI-first) for {top} because: {text}"
+    exp_note = f" (expires {expires_at})" if expires_at else ""
+    msg = f"load-watch ci decide: record {mode.upper()} (skip CI-first) for {top}{exp_note} because: {text}"
     if not (SUDO_ASK.is_file() and os.access(SUDO_ASK, os.X_OK)):
         local_approval_log(f"lw-{mode}-unavailable", top, text, mode)
         if implicit_ci_default():  # a Linux host without sudo-ask: `local`/`pending` can never be recorded here, and the default is already `ci`
@@ -3403,10 +3504,18 @@ def approve_local_decision(top, text, mode="local"):
 
 
 def cmd_ci(a):
+    ttl_arg = getattr(a, "ttl", None)
+    exp_arg = getattr(a, "expires_at", None)
+    if a.op != "decide" and (ttl_arg is not None or exp_arg is not None):
+        print("load-watch ci: --ttl and --expires-at are only valid with `ci decide`", file=sys.stderr)
+        return 2
     rows = registry()
     if a.op == "list":
         for k, v in sorted(rows.items()):
-            print("\t".join([k] + v))
+            cols = [k] + list(v)
+            if row_is_expired(v):
+                cols.append("expired")
+            print("\t".join(cols))
         return 0
     if a.op == "fallback":
         d = str(Path(__file__).resolve().parent)
@@ -3514,22 +3623,48 @@ def cmd_ci(a):
     if a.op in ("check", "status"):  # check, for bg: "mode<TAB>text<TAB>key", exit 1 when undecided; an implicit `ci` has key `implicit:DIR`
         key, row, source = ci_effective(top, rows)
         if a.op == "status":  # same decision, labelled: source is explicit | implicit | none; exit 0 even when undecided
+            exp = row_expires_at(row) or None
             info = {"dir": top, "mode": row[0] if row else None, "text": row[1] if row else None, "key": key or None,
-                    "source": source, "implicit": source == "implicit"}
-            if a.json:
+                    "source": source, "implicit": source == "implicit", "expires_at": exp}
+            if getattr(a, "json", False):
                 print(json.dumps(info, sort_keys=True))
             else:
-                print(f"{top}: " + (f"{row[0]} ({source}): {row[1]}" if row else "undecided (no CI-first decision)"))
+                if row:
+                    detail = f"{source}, expires {exp}" if exp else source
+                    print(f"{top}: {row[0]} ({detail}): {row[1]}")
+                else:
+                    print(f"{top}: undecided (no CI-first decision)")
             return 0
         if row is None:
             return 1
         print(f"{row[0]}\t{row[1]}\t{key}")
         return 0
+    expires_at = ""
     if a.op == "decide":
         if a.mode not in MODES or not a.text:
-            print('load-watch ci decide DIR ci "CI command"|local "why"|pending "note"', file=sys.stderr)
+            print('load-watch ci decide DIR ci "CI command"|local "why"|pending "note" [--ttl DUR|--expires-at TS]', file=sys.stderr)
             return 2
-        if bad_registry_field(top, a.text) is not None:
+        if ttl_arg is not None and exp_arg is not None:
+            print("load-watch ci decide: --ttl and --expires-at are mutually exclusive", file=sys.stderr)
+            return 2
+        if ttl_arg is not None:
+            try:
+                ttl_s = parse_ttl_s(ttl_arg)
+                expires_at = format_expires_at(math.ceil(now() + ttl_s))
+            except ValueError as e:
+                print(f"load-watch ci decide: {e}", file=sys.stderr)
+                return 2
+        elif exp_arg is not None:
+            try:
+                exp_epoch = parse_expires_at(exp_arg)
+                if exp_epoch <= now():
+                    print(f"load-watch ci decide: --expires-at {exp_arg!r} must be in the future", file=sys.stderr)
+                    return 2
+                expires_at = format_expires_at(math.ceil(exp_epoch))
+            except ValueError as e:
+                print(f"load-watch ci decide: {e}", file=sys.stderr)
+                return 2
+        if bad_registry_field(top, a.text, expires_at) is not None:
             print("load-watch ci decide: the directory and the text must not hold a control character (tab, newline, ...)", file=sys.stderr)
             return 2
         approved = False
@@ -3538,20 +3673,25 @@ def cmd_ci(a):
 
         def change(rows):
             nonlocal approved, row_prefix, covered_without_dialog
-            # `local` and `pending` both run here, so both are gated (operator 2026-11-15); an existing row of the same mode at this key
+            # `local` and `pending` both run here, so both are gated (operator 2026-11-15); an existing permanent row of the same mode at this key
             # may only change its reason or note; `ci` is never gated
-            # a row recorded under a ticket or approval window is not a plain `local` row: changing its note must not make it permanent
+            # a row recorded under a ticket, approval window, or explicit expires_at is time-limited: editing it must not extend, revive, or promote it to permanent
             existing = rows.get(top) or ["", ""]
-            if a.mode in ("local", "pending") and not approved and (existing[0] != a.mode or TICKET_ROW.match(existing[1]) or WINDOW_ROW.match(existing[1])):
+            if a.mode in ("local", "pending") and not approved and (
+                existing[0] != a.mode or TICKET_ROW.match(existing[1]) or WINDOW_ROW.match(existing[1]) or bool(row_expires_at(existing))
+            ):
                 check_registry_rows(rows)  # a damaged row refuses now, not after djbclark has clicked Allow and touched the sensor
                 return "ask"
-            if covered_without_dialog and (decision(top, rows)[1] or [""])[0] == "ci":  # a `ci` decision landed while the ticket or window was checked: only the dialog may replace it
+            if covered_without_dialog and (decision(top, rows, skip_expired=True)[1] or [""])[0] == "ci":  # a `ci` decision landed while the ticket or window was checked: only the dialog may replace it
                 approved, row_prefix, covered_without_dialog = False, "", False
                 return "ask"
-            rows[top] = [a.mode, row_prefix + a.text, time.strftime("%Y-%m-%d")]
+            new_row = [a.mode, row_prefix + a.text, time.strftime("%Y-%m-%d")]
+            if expires_at:
+                new_row.append(expires_at)
+            rows[top] = new_row
 
         while (r := mutate_registry(change)) == "ask":  # ask djbclark WITHOUT the lock or a snapshot, then re-read and set only this row
-            if not (ok := approve_local_decision(top, a.text, a.mode)):
+            if not (ok := approve_local_decision(top, a.text, a.mode, expires_at=expires_at)):
                 return 1
             covered_without_dialog = isinstance(ok, str)
             if isinstance(ok, str) and TICKET_ID.fullmatch(ok):
@@ -3570,7 +3710,7 @@ def cmd_ci(a):
                 return 1
         if (r := mutate_registry(drop)) is not None:
             return r
-    print(f"{a.op} {top}" + (f" {a.mode}" if a.op == "decide" else ""))
+    print(f"{a.op} {top}" + (f" {a.mode}" if a.op == "decide" else "") + (f" expires {expires_at}" if a.op == "decide" and expires_at else ""))
     return 0
 
 
@@ -3578,7 +3718,7 @@ def cmd_ci_only(a):
     rows = registry()
     if a.op == "list":
         for k, v in sorted(rows.items()):
-            if v[0] == "ci":
+            if v[0] == "ci" and not row_is_expired(v):
                 print(f"{k}\t{v[1]}\t{v[2]}")
         return 0
     if not a.dir:
@@ -3586,8 +3726,9 @@ def cmd_ci_only(a):
         return 2
     top = git_top(a.dir) or os.path.realpath(a.dir)
     if a.op == "check":
-        if rows.get(top, [""])[0] == "ci":
-            print(rows[top][1])
+        row = rows.get(top)
+        if row and row[0] == "ci" and not row_is_expired(row):
+            print(row[1])
             return 0
         return 1
     if a.op == "add":
@@ -4918,6 +5059,10 @@ def main(supervise=False):
     p.add_argument("dir", nargs="?")
     p.add_argument("mode", nargs="?", choices=MODES)
     p.add_argument("text", nargs="?", metavar="CMD_OR_REASON")
+    p.add_argument("--ttl", default=None, metavar="DURATION",
+                   help="ci decide: expire this decision after DURATION (e.g. 30m, 2h, 7d, 1h30m, or seconds >= 1)")
+    p.add_argument("--expires-at", default=None, metavar="TIMESTAMP",
+                   help="ci decide: expire this decision at UTC ISO-8601 timestamp (e.g. 2026-12-18T12:00:00Z) or epoch seconds")
     p.add_argument("--job", help="stable job name, shared with bg's BG_CI_JOB")
     p.add_argument("--platform", choices=["macos", "linux", "other"], help="job target platform")
     p.add_argument("--attempt", help="unique CI run/job id; recording it twice does not count twice")

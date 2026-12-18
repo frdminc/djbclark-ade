@@ -9,6 +9,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parent.parent
 BIN = ROOT / "bin"
 if str(BIN) not in sys.path:
@@ -108,7 +110,8 @@ def test_ade_remote_worktree_provisions_and_disambiguates_branch_collision(tmp_p
     assert got_sha == base_sha
 
 
-def test_ade_remote_sync_and_wait_file_and_remote_lead_ack(tmp_path: Path) -> None:
+@pytest.mark.parametrize("registered_hosts", [False, True])
+def test_ade_remote_sync_and_wait_file_and_remote_lead_ack(tmp_path: Path, registered_hosts: bool) -> None:
     remote_dir = tmp_path / "remote"
     local_dir = tmp_path / "local"
     remote_dir.mkdir()
@@ -173,6 +176,7 @@ def test_ade_remote_sync_and_wait_file_and_remote_lead_ack(tmp_path: Path) -> No
 
     # Now test completion-notice --lead-ack against the remote sidecar:
     # must resolve srv_remote via `paseo host ls --json`, send ack with --host, and mirror <remote_done>.ack!
+    route_args = ["--registered-hosts"] if registered_hosts else []
     calls_log = tmp_path / "paseo-calls.jsonl"
     fake_paseo = tmp_path / "fake-paseo"
     fake_paseo.write_text(
@@ -208,6 +212,7 @@ elif "send" in args:
             "--paseo",
             str(fake_paseo),
             "--no-wait-post-ack",
+            *route_args,
         ],
         env=local_env,
         capture_output=True,
@@ -246,6 +251,7 @@ elif "send" in args:
             "--paseo",
             str(down_paseo),
             "--no-wait-post-ack",
+            *route_args,
         ],
         env=local_env,
         capture_output=True,

@@ -70,7 +70,7 @@ template into live `~/.codex/config.toml` still needs the operator's yes (order 
     `glob`'s text is checked as a pattern (B3) only when the walk could not see the whole tree: the root does not exist,
     or the walk was cut short by a bound (2026-11-04: after a complete walk the files themselves have answered, so
     `glob: ".env*"` passes in a project with no `.env`-named file and blocks beside one).
-  - **B1c.** `Bash`: the `command`, split with `shlex` into words; also the part after `=` (`--config=.env`) and each
+  - **B1c.** `Bash` (and Codex shell tools): `command` and Codex `cmd` (string or list; 2026-12-18, issue #1347), split with `shlex` into words; also the part after `=` (`--config=.env`) and each
     `:`-separated part (`-v ~/.aws/credentials:/c`; every part, all-wildcard ones too: git pathspec `:*`, an `IFS=:`
     split and zsh `${=~v}` expand a part on its own, adversary 2026-11-28), with `~`, `~user`, `$HOME` and `${HOME}` expanded. Every literal
     word is checked first; then the words with glob characters are expanded against the disk by the hook's own walk,
@@ -247,9 +247,12 @@ template into live `~/.codex/config.toml` still needs the operator's yes (order 
       the only redirections allowed are the bare `>/dev/null`, `2>/dev/null`,
       `2>&1` and `&>/dev/null`. The program is `ssh`, `scp`, `sftp` or `rsync` (bare or under `/bin`, `/usr/bin`,
       `/opt/homebrew/bin`, `/usr/local/bin`). A command the parser cannot read, or reads in two ways, is refused.
-    Only a `command` that is one string has the exception: a list `command` (Codex `shell` / `exec_command`) is checked
+    Only a lone `command` that is one string has the exception: a list `command` (Codex `shell` / `exec_command`) is checked
     element by element and never gets it, because an element can be data for a program in another element
-    (`["sh","-c","eval cat -- $1","x","ssh -i ~/.ssh/k h"]` read a key; adversary, 2026-12-05). Read, Edit, Write and Grep on a key path stay blocked. The route is a speed
+    (`["sh","-c","eval cat -- $1","x","ssh -i ~/.ssh/k h"]` read a key; adversary, 2026-12-05), and a Codex `cmd` field
+    (inspected alongside `command`, 2026-12-18, issue #1347) fails closed without the exception for both string and list
+    values (and disables the exception when paired with `command` in the same payload; use a `Host` entry in
+    `~/.ssh/config` instead). Read, Edit, Write and Grep on a key path stay blocked. The route is a speed
     bump like the rest of C1: ssh runs as the operator and can still do whatever its allowed options permit, and the
     exception inherits C1's gaps (for example `scp -i KEY localhost:.ssh/k /tmp/copy` reads a key through a remote path
     that names no `~/.ssh` word; the adversary review of 2026-12-05 found this and the zsh forms above, and reported them

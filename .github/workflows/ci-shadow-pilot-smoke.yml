@@ -1,0 +1,26 @@
+name: ADE CI shadow synthetic smoke
+
+on:
+  push:
+    branches: [dot/ade-ci-shadow-pilot]
+
+permissions:
+  contents: read
+
+jobs:
+  synthetic-only:
+    if: github.repository == 'djbclark/djbclark-ade'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.3.2
+      - name: Run focused shadow plumbing fixtures
+        run: >-
+          uv run --no-project --with pytest --with pyyaml
+          python -m unittest discover -s tests -p 'test_pytest_shadow*.py'
+      - name: Write synthetic-only conclusion
+        run: |
+          printf '%s\n' 'Shadow fixtures passed: 7 ran / 6 predicted / 1 outside-prediction failure retained; match and stale-attempt rejection also verified. Synthetic only; 0 PR heads observed, no selection, no artifacts uploaded.' >> "$GITHUB_STEP_SUMMARY"

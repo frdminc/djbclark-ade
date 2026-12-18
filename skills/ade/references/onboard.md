@@ -79,6 +79,12 @@ and put local notes under a fork-only path such as `qa/AGENTS.md`):
 Never use `ln -f`: a leftover file must make the step fail, not be clobbered. Do not
 copy the ADE's standing orders into the new file; agents already load them.
 
+The shared home instructions and ADE skills supply the registered-host
+messaging rule. When the repo must also work in a harness that skips home
+instructions, add a pointer to the [agent-surfaces skill](../../agent-surfaces/SKILL.md)
+and the [ade-send-registered helper](../../../bin/ade-send-registered) to its own instructions where
+repository policy permits. The send command is `ade-send-registered FULL-UUID --prompt TEXT`.
+
 ## 2. graft
 
 - Check: `test -f WT/graft/INDEX.md`.

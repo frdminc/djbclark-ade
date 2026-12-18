@@ -358,7 +358,7 @@ operator comments a marker (the exception; an agent's own PR needs none, and the
 is required with `--yes`. After #484, skip `approve-post` for owner-authored
 tips — the gate trusts them without a marker.
 
-**Fresh confirmation before any post (ap-01, operator ruling 2026-11-15; pinned `always-prompt` 2026-11-23).** `approve-post` posts an owner-authored APPROVE
+**Fresh confirmation before any post (ap-01, operator ruling 2026-11-15; pinned `always-prompt` 2026-11-23; fail-closed without `sudo-ask` #1312).** `approve-post` posts an owner-authored APPROVE
 comment through djbclark's own `gh` login, which the `adversary-marker` gate counts, so `--i-reviewed --yes` alone let an
 agent approve its own PR. PR merge sign-off is pinned strictly to `always-prompt` (site-public-djbclark
 `config/approval-gates.toml` gate `ade-merge-ready-approve-post`): `approve-post` never consults `approval-gate` and
@@ -366,10 +366,11 @@ never accepts an open sudo-ask approval window. A real (non-dry-run) run, after 
 the checks above have passed and before the first post, asks djbclark once for Touch ID/password:
 `~/.local/bin/sudo-ask --no-window -k /usr/bin/printf …` (`--no-window` skips sudo-ask's approval-window bypass and
 fails closed if an older `sudo-ask` rejects the flag; the Allow dialog lists the repo and every `PR N head <40-hex>`
-about to receive an APPROVE, then sudo prompts afresh), else `/usr/bin/sudo -k /usr/bin/true` when sudo-ask is missing;
-the same design as site-public's `bg approve-local`. Refusal,
-failure, timeout (700 s), or a selection whose dialog sudo-ask would cut off at 700 characters (about nine PRs; select
-fewer with `--prs`) posts nothing and exits 3. Dry-run, `approve-paste`, classify and the other subcommands are unchanged.
+about to receive an APPROVE, then sudo prompts afresh). If `~/.local/bin/sudo-ask` is absent or not executable,
+`approve-post` fails closed (`sudo-ask unavailable`), posts nothing, and exits 3 — there is no `/usr/bin/sudo -k /usr/bin/true`
+fallback (`sudo -k` cannot force a prompt when `/usr/bin/true` is NOPASSWD, which would silently approve with no human in
+the loop). Refusal, failure, timeout (700 s), or a selection whose dialog sudo-ask would cut off at 700 characters
+(about nine PRs; select fewer with `--prs`) also posts nothing and exits 3. Dry-run, `approve-paste`, classify and the other subcommands are unchanged.
 There is no flag, env var or config that skips it; tests stub the function or `subprocess.run` in their own process. The helper runs with a scrubbed environment (adversary round 1: `BASH_ENV=<file with exit 0>` made sudo-ask exit 0 before its dialog) and its path comes from the password database, not `$HOME`.
 **It guards** honest mistakes (a wrong PR or head, a stale selection) and an agent approving its own PR through this tool.
 **It does not guard** against a determined agent that holds djbclark's `gh` token (it can post the comment with `gh`

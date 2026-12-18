@@ -21,6 +21,10 @@ For another computer, select its host explicitly and
 transfer any needed files before launch; a local brief/report path is not shared storage.
 See [old way versus new way](../../docs/old-way-new-way.md), including plugin advice and the
 cross-host acceptance checks. Keep `{serverId, agentId}` together and prove receipt with an ack.
+Use `~/src/djbclark-ade/bin/ade-send-registered FULL-UUID --prompt TEXT` when the peer is on
+another host or its host is unknown. Use `ade-send-registered SENDER-UUID --ack MESSAGE-ID`
+to reply, and verify via `ade-send-registered EFFECTIVE-PEER-UUID --check-ack MESSAGE-ID --peer-server SERVER-ID`
+using the original receipt. Exit 5 means accepted. [Registered-host messaging](../../docs/cross-harness-messaging.md#paseo-agents-on-registered-hosts)
 For native MCP directory results, prefer `structuredContent` and filter to the relevant IDs/fields before emitting output;
 `content` often duplicates the same roster. Do not print an entire workspace/agent directory to select one entry.
 CLI schemas differ: `paseo ls --json` uses lowercase `id/provider/status`; `agent inspect --json` uses `Id/Provider/Status`.
@@ -264,12 +268,17 @@ A lead that makes the claim before the worker exists runs `new --path <worktree>
   against its report paths.
 - `paseo ls -g --label ade.task=TASK` shows what runs; `paseo permit ls` the permission cards.
 - `paseo send --json --no-wait --behavior queue <id> --prompt "…"` queues a message
-  for a running slice. Ask for a named acknowledgment to prove delivery.
+  for a running slice. Ask for a named acknowledgment to prove delivery. For a registered-host slice
+  (another daemon), use `ade-send-registered` and check its correlated ack.
 - **Push on completion (2026-11-09, updated 2026-11-12):** after a slice writes `DONE` and touches `{done}`, it must
   `paseo send --json --no-wait --behavior queue` its requester `done: <title>, <PR URL>` (or
   `done: <title>, <status>[, <report>]`) plus `Please reply: ack <your agent id> <msg-id>`
   (footer rule 22). Prefer `bin/completion-notice --send --requester <lead-id>
   --title TITLE --pr URL` (or `--status` / `--report`) so the shape stays exact.
+  For reports across registered hosts, pass `--registered-hosts --msg-id ID`
+  and the lead's full UUID. The lead uses `--lead-ack --registered-hosts --worker UUID --msg-id ID`.
+  Pass `--done PATH` if both hosts can access the done file. The report sender
+  can verify the prompt ack against the effective lead UUID and server from the receipt.
   This is for `paseo run` slices. An Agent-tool sub-agent (its `{lead}` is `main`) skips it: the Agent tool returns its final
   message, and `completion-notice --send --requester main` is a no-op (2026-11-13).
   The worker ends its turn immediately after sending. Requesters prove delivery via dual routes (operator ruling 2026-11-12):
@@ -296,7 +305,8 @@ Three independent fixes in one repository, one review:
    plus the positional brief (agent and model from the plan; the brief names the slice's worktree `~/src/r-<name>-wt`
    as an absolute path).
 3. While they run, the lead does its own part (standing order 3), then `paseo wait` on each agent id.
-4. A BLOCKED report: answer with `paseo send --json --no-wait --behavior queue`, or re-brief under a new `--label ade.name=…`.
+4. A BLOCKED report: answer with `paseo send --json --no-wait --behavior queue` (same daemon) or the registered-host
+   `ade-send-registered` route, or re-brief under a new `--label ade.name=…`.
 5. Each DONE slice: confirm it validated its focused changed-file tests on the working machine before pushing (never open or update a PR with unrun tests or "validation deferred to CI"; if `bgrun` exits 3 on a focused changed-file suite, the build slice records `~/src/djbclark-ade/bin/load-watch ci decide DIR local WHY`, installs deps, and runs the focused suite through `bgrun` — CI-first applies only to inordinate installs or full platform builds, `docs/dispatch-footer.md` rule 16; read-only reviews stay under rule 29). Review its diff, push its branch, open the PR; one read-only review per PR through
    `bin/review-launch` (Claude) or a judgment `paseo run` brief that says change nothing, in the same
    WORKER box, its brief naming the slice's worktree.

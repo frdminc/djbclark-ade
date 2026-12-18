@@ -137,6 +137,18 @@ def _no_real_admission_dir(monkeypatch, tmp_path_factory):
 
 
 @pytest.fixture(autouse=True)
+def _no_real_paseo_daemon_server_id(monkeypatch):
+    """The send guard asks the live local Paseo daemon for its serverId only when no local id is known (`_daemon_server_id`).
+    No test may open that connection (AGENTS.md order 12): an unpatched call fails closed, and a test that needs the answer
+    patches `ade_send_guard._daemon_server_id` itself."""
+    mod = sys.modules.get("ade_send_guard")
+    if mod is not None and hasattr(mod, "_daemon_server_id"):
+        def _refuse(env=None):
+            raise OSError("no live Paseo daemon in tests: patch ade_send_guard._daemon_server_id")
+        monkeypatch.setattr(mod, "_daemon_server_id", _refuse)
+
+
+@pytest.fixture(autouse=True)
 def _no_real_frontier_ledger(monkeypatch, tmp_path_factory):
     """`route_agent.py plan` reads the machine-wide frontier reservation ledger (2026-12-05): no test may read or write the real one.
     A child process inherits this env var; a test of the ledger itself points it at its own file."""

@@ -123,3 +123,52 @@ operator names; answering an approval card stays the operator's call.
 - Bare `paseo send` from inside a Herdr tab with `PASEO_AGENT_ID` unset (arrives as an anonymous `user-message` with no reply address; use `xmsg to-paseo --from-herdr` or `xmsg to-paseo --reply-file … --reply-name …`).
 - `claude -p --session-id <id>` to reach a live session: it errors "already in use".
 - The deleted `ln` session-finder relay shim: gone 2026-11-14.
+
+## Paseo agents on registered hosts
+
+Run `ade-send-registered` from any project. The ADE installer links the command with
+`ade-install apply --id ade-send-registered --yes`. The full checkout path works before
+the link is installed.
+
+Use the full recipient UUID. `ade-send-registered` searches the calling daemon and its
+enabled registered hosts, resolves a verified successor, and queues through
+the local daemon's authenticated host route. A broker-enrolled recipient
+routes to its broker owner. A legacy handoff needs matching retirement and
+successor labels. A legacy transfer needs an archived source and exact
+transfer provenance at the destination. A runtime in `closed` state with
+no archive or retirement marker is still addressable.
+
+```sh
+~/src/djbclark-ade/bin/ade-lead-of get my-repo --json
+~/src/djbclark-ade/bin/ade-send-registered "$recipient_id" --prompt 'Message for the repo lead'
+```
+
+The send prints `agent_id`, `server_id`, and `message_id`. Exit 5 means
+Paseo accepted the prompt. After the recipient replies, check delivery from
+the original sender's turn with the effective agent and server IDs from
+the receipt. The check reads the latest 200 timeline entries and requires
+an agent message whose sender id and server id match the peer and the
+matching acknowledgement line. The sender fields are stamped by the sending
+client, not verified by the daemon, so the ack proves routing, not identity;
+peers on registered hosts are trusted as the operator (`docs/peer-trust.md`).
+Successor labels (`ade.retired_to`, `ade.transferred_from`) are likewise
+self-asserted on any registered host. The recipient-side lead ack also wakes a
+`closed` (not archived) worker, which is a paid turn, by design.
+
+```sh
+# Recipient
+~/src/djbclark-ade/bin/ade-send-registered "$sender_id" --ack "$message_id"
+
+# Original sender, after giving Paseo a chance to deliver the reply
+~/src/djbclark-ade/bin/ade-send-registered "$effective_agent_id" \
+    --check-ack "$message_id" --peer-server "$effective_server_id"
+```
+
+For legacy completion reports, pass `--registered-hosts --msg-id ID` to
+`completion-notice --send`. The recipient can use
+`completion-notice --lead-ack --registered-hosts --worker UUID --msg-id ID`.
+Pass `--done PATH` if the done file is shared and the disk receipt is useful.
+When `<done>.remote.json` is present, the lead uses its recorded host route
+and mirrors the disk acknowledgement back to the worker.
+Broker-enrolled completion notices continue to use durable broker receipts.
+Use the same acknowledgement check for a routed legacy completion message.
