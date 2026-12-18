@@ -4896,7 +4896,8 @@ def plan(kinds: list[str], *, quota: dict[str, Any] | None = None,
 
     Greedy in the given order. Each selected frontier slice debits its estimated quota
     from the remaining wave. Re-plan when headroom changes."""
-    full = set(exclude) | shared_pool_peers(exclude_pools, _known_services(quota))
+    known_services = _known_services(quota)
+    full = set(exclude) | shared_pool_peers(exclude_pools, known_services)
     out: list[tuple[str, Choice | None]] = []
     t = time.time() if now is None else now
     timed_out_by_pool: dict[str, list[str]] = {}
@@ -4943,6 +4944,12 @@ def plan(kinds: list[str], *, quota: dict[str, Any] | None = None,
         skip = full
         if kind == "frontier":
             skip = skip | set(timed_out_by_pool) | stale_wm_pools
+        else:
+            skip = skip | {
+                svc.name for svc in known_services if kind in svc.plenty_kinds
+                and (remaining := plenty_remaining((quota or {}).get(svc.name))) is not None
+                and remaining <= PLENTY_MIN
+            }
         held = (kind_exclude or {}).get(kind) or set()
         choice = route(kind, quota=quota, min_headroom=min_headroom, exclude=skip,
                        repo=repo, avoid=held, scope_repo=scope_repo, role=role, account_pool=account_pool)
