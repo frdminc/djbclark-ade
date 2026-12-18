@@ -40,6 +40,12 @@ reconciled authority evidence. Commands are exactly these two-token pairs:
 | assignment get / claim get | role_id+worker_id / claim_id |
 | report publish | report, artifacts?: [{base64,media_type}] |
 | report status | role_id, message_id |
+| broker provision-clip | confirm: "ADE_CLIP_V1" (direct CLI only) |
+| clip doctor | none |
+| clip publish | role_id, message_id, envelope (coord.sock only; ADE_CLIP_V1; enforces stream config) |
+| clip pull | role_id, limit? (coord.sock only; ADE_CLIP_V1; enforces static `clip.receive_roles` pin + broker owner + stream config) |
+| clip ack | role_id, message_id, disposition, applied (coord.sock only; enforces static `clip.receive_roles` pin + broker owner + stream config; erases broker-resolved payload seq) |
+| clip status | role_id, message_id (coord.sock only; ADE_CLIP_V1; enforces stream config) |
 | inbox list | snapshot, authority |
 | inbox read | snapshot, authority, message_id |
 | inbox intake | snapshot, authority, message_id |

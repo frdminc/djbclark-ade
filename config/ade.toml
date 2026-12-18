@@ -1829,6 +1829,20 @@ platforms = ["mac"]
 notes = "NO-REPORT watcher (2026-12-04, issue #1287): reads the launch receipts bin/ade-worker-run writes and, when a worker's first turn ended with its reserved report stub untouched and no done marker, writes the done marker with a `NO-REPORT:` first line and sends the lead one notice (docs/no-report-detector.md). Zero-token; never retries, archives or edits a worker or its stub. Not chosen: the operator installs it."
 
 [[install.jobs]]
+name = "ade-clip-recv"
+kind = "ade-sched"
+owner = "djbclark-ade"
+class = "optional"
+chosen = false
+label = "com.djbclark.ade-clip-recv"
+plist = "config/launchd/com.djbclark.ade-clip-recv.plist"
+schedule = "StartInterval 60"
+command = "bin/ade-clip-recv --watch --interval 1 --duration 55"
+set = ["__STATE__={home}/.local/state/djbclark-ade/clip-recv"]
+platforms = ["mac"]
+notes = "Mac clipboard receiver for Linux `clip` over bounded deletable `ADE_CLIP_V1` via `coord.sock` (2026-12-18): verifies Ed25519 `ADE-CLIP-V1` signatures bound to `clip-host:<host>` in static `sign-keys.toml`, TTL/skew, SQLite replay store, and at-most-once attempt tracking before piping UTF-8 text to `clip`, then acks and erases the message from `ADE_CLIP_V1`. Zero-token; never logs clipboard text. Not chosen until Fork 14 r7 (`fae60843`) enables the ade-coord plugin on the Mac (#1412 step 4), per-host signing keys are provisioned, `ADE_CLIP_V1` is provisioned (`broker provision-clip`), and `mac_clip` is enrolled (docs/nats-coordination.md)."
+
+[[install.jobs]]
 name = "ade-tool-updates"
 kind = "ade-sched"
 owner = "djbclark-ade"

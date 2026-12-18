@@ -400,8 +400,9 @@ merges.
 
 ## The `adversary-marker` Action
 
-`.github/workflows/adversary-marker.yml` runs `bin/adversary_marker.py` on `workflow_run` (the `Tests` workflow completed,
-whatever its conclusion), on `workflow_dispatch` (input `pr`, still needed after an outside-PR comment edit), and on
+`.github/workflows/adversary-marker.yml` runs `bin/adversary_marker.py` on `workflow_run` (the `Tests` workflow completed
+**successfully for a pull request**: since 2026-12-18 a cancelled, failed or master-push Tests run starts no marker job,
+which cut a 62-run hosted-runner backlog; the missing-check self-heal below still covers a head with no status), on `workflow_dispatch` (input `pr`, still needed after an outside-PR comment edit), and on
 `push` of `bin/adversary_marker.py` or this workflow to the default branch (rejudges every open PR; 2026-11-10). Those
 runs use the workflow file and the module from **master**; nothing from the PR is checked out or executed. Job
 `resolve` (no secret) finds the PR(s) (the event's `pull_requests[]`, else `commits/{sha}/pulls`, else

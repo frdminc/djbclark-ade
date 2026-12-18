@@ -1,0 +1,374 @@
+#!/usr/bin/env python3
+"""Read-only portability inventory for explicit Git checkouts and worktrees."""
+
+import argparse
+from contextlib import ExitStack
+from fnmatch import fnmatchcase
+import json
+import os
+from pathlib import Path
+import posixpath
+import selectors
+import shutil
+import stat
+import subprocess
+import sys
+import time
+import unicodedata
+
+TARGETS = {"macos", "debian", "ubuntu", "nixos"}
+SAMPLE = 8192
+MAX_BLOB = 65536
+MAX_ROOTS = 5000
+DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+MAX_METADATA = 16 * 1024 * 1024
+
+
+def git_metadata(argv, env):
+    """Bound Git's listing independently of the configured file-count limit."""
+    with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, env=env) as process, selectors.DefaultSelector() as streams:
+        streams.register(process.stdout, selectors.EVENT_READ)
+        streams.register(process.stderr, selectors.EVENT_READ)
+        output = bytearray()
+        errors = bytearray()
+        deadline = time.monotonic() + 30
+        try:
+            while streams.get_map():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(argv, 30)
+                for key, _ in streams.select(remaining):
+                    chunk = os.read(key.fd, 65536)
+                    if not chunk:
+                        streams.unregister(key.fileobj)
+                    elif key.fileobj == process.stdout:
+                        output.extend(chunk)
+                        if len(output) > MAX_METADATA:
+                            raise ValueError("Git metadata exceeds 16 MiB")
+                    elif len(errors) < 500:
+                        errors.extend(chunk[:500 - len(errors)])
+            status = process.wait(timeout=max(0, deadline - time.monotonic()))
+        finally:
+            if process.poll() is None:
+                process.kill()
+    return status, bytes(output), bytes(errors)
+
+
+def safe_path(path):
+    return all(part.casefold() not in {"", ".", "..", ".git"} for part in path.split("/"))
+
+
+def emit(record):
+    print(json.dumps(record, sort_keys=True))
+
+
+class Audit:
+    def __init__(self, args):
+        self.args = args
+        self.env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        self.env.update(GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1",
+                        GIT_NO_REPLACE_OBJECTS="1", GIT_TERMINAL_PROMPT="0")
+        # Git uses an alternate index for some commit modes, including path-limited commits.
+        if args.hook_index and "GIT_INDEX_FILE" in os.environ:
+            self.env["GIT_INDEX_FILE"] = os.path.abspath(os.environ["GIT_INDEX_FILE"])
+        path = os.pathsep.join(part for part in os.get_exec_path() if os.path.isabs(part))
+        self.git_exe = shutil.which("git", path=path)
+        if not self.git_exe:
+            raise ValueError("git is required on a trusted absolute PATH")
+        self.roots = set()
+        self.expanded = set()
+        self.findings = {"error": 0, "advisory": 0}
+        self.files = 0
+        self.skipped = 0
+        self.targets = set(args.targets)
+        self.rules = []
+        if args.policy:
+            with open(args.policy, "rb") as policy:
+                data = policy.read(65537)
+            if len(data) > 65536:
+                raise ValueError("policy exceeds 64 KiB")
+            rules = json.loads(data)
+            if not isinstance(rules, dict) or set(rules) != {"paths"} or not isinstance(rules["paths"], dict):
+                raise ValueError('expected policy object {"paths": {"glob": ["target"]}}')
+            for pattern, targets in rules["paths"].items():
+                if not isinstance(targets, list) or any(not isinstance(t, str) or t not in TARGETS for t in targets):
+                    raise ValueError(f"invalid target list for {pattern!r}")
+                self.rules.append((pattern, set(targets)))
+
+    def git(self, root, *args, data=None):
+        git = [self.git_exe, "-C", root, "-c", "core.fsmonitor=false",
+               "-c", "core.quotePath=false", *args]
+        if data is None:
+            status, stdout, stderr = git_metadata(git, self.env)
+        else:
+            result = subprocess.run(git, input=data, capture_output=True, timeout=30, env=self.env, check=False)
+            status, stdout, stderr = result.returncode, result.stdout, result.stderr
+        if status:
+            raise ValueError(f"git {args[0]} failed ({status}): {os.fsdecode(stderr[:500]).strip()}")
+        return stdout
+
+    def add_root(self, root):
+        if len(self.roots) >= MAX_ROOTS and root not in self.roots:
+            raise ValueError(f"worktree limit exceeded ({MAX_ROOTS})")
+        self.roots.add(root)
+
+    def discover(self, entry):
+        entry = os.path.realpath(entry)
+        if entry in self.roots:
+            return
+        top = self.git(entry, "rev-parse", "--show-toplevel")
+        root = os.path.realpath(os.fsdecode(top.removesuffix(b"\n")))
+        self.add_root(root)
+        if self.args.worktrees:
+            common = self.git(root, "rev-parse", "--path-format=absolute", "--git-common-dir")
+            common = os.path.realpath(os.fsdecode(common.removesuffix(b"\n")))
+            if common not in self.expanded:
+                records = self.git(root, "worktree", "list", "--porcelain", "-z")
+                for record in records.split(b"\0\0"):
+                    path, *fields = record.split(b"\0")
+                    if path.startswith(b"worktree ") and b"bare" not in fields:
+                        candidate = os.path.realpath(os.fsdecode(path[9:]))
+                        if os.path.isdir(candidate):
+                            self.add_root(candidate)
+                        else:
+                            self.finding(root, os.fsdecode(path[9:]), "worktree-unavailable",
+                                         "advisory", "registered worktree directory is unavailable")
+                self.expanded.add(common)
+
+    def finding(self, root, path, rule, severity, message, **extra):
+        self.findings[severity] += 1
+        emit(dict(kind="finding", root=root, path=path, rule=rule, severity=severity,
+                  message=message, **extra))
+
+    def paths(self, root):
+        data = self.git(root, "ls-files", "--stage", "-z")
+        records = data.split(b"\0")
+        if len(records) - 1 > self.args.max_files:
+            raise ValueError(f"index exceeds --max-files ({self.args.max_files})")
+        entries = {}
+        for record in records[:-1]:
+            metadata, name = record.split(b"\t", 1)
+            mode, oid, stage = metadata.decode("ascii").split()
+            path = os.fsdecode(name)
+            if not safe_path(path):
+                raise ValueError(f"unsafe index path {path!r}")
+            if stage != "0":
+                raise ValueError(f"unmerged index path {path!r}")
+            entries[path] = (mode, oid)
+        return entries
+
+    def collisions(self, root, entries, selected):
+        if "macos" not in self.targets:
+            return
+        groups = {}
+        for path in entries:
+            prefix = ""
+            for part in path.split("/"):
+                prefix += part
+                key = unicodedata.normalize("NFD", prefix.casefold())
+                variants = groups.setdefault(key, {})
+                variants[prefix] = variants.get(prefix, False) or path in selected
+                prefix += "/"
+        for variants in groups.values():
+            if len(variants) > 1 and any(variants.values()):
+                paths = sorted(variants)
+                self.finding(root, paths[0], "case-collision", "error",
+                             "paths may alias on case-insensitive macOS volumes", paths=paths)
+
+    def scan_index(self, root, entries, selected):
+        # Deduplicate blob reads within this index while keeping findings per pathname.
+        paths_by_oid = {}
+        for path in sorted(selected):
+            mode, oid = entries[path]
+            if mode == "160000":
+                self.skipped += 1
+            else:
+                paths_by_oid.setdefault(oid, []).append(path)
+        oids = sorted(paths_by_oid)
+        for start in range(0, len(oids), 128):
+            batch = oids[start:start + 128]
+            request = ("\n".join(batch) + "\n").encode("ascii")
+            info = self.git(root, "cat-file", "--batch-check", data=request).splitlines()
+            small = []
+            if len(info) != len(batch):
+                raise ValueError("incomplete Git object metadata")
+            for index, line in enumerate(info):
+                oid = batch[index]
+                name, kind, size = line.decode("ascii").split()
+                if name != oid or kind != "blob":
+                    raise ValueError(f"expected a local blob for {oid}")
+                if int(size) <= MAX_BLOB:
+                    small.append(oid)
+                else:
+                    for path in paths_by_oid[oid]:
+                        self.inspect(root, path, entries[path][0], None)
+            if not small:
+                continue
+            request = ("\n".join(small) + "\n").encode("ascii")
+            content = self.git(root, "cat-file", "--batch", data=request)
+            offset = 0
+            for oid in small:
+                end = content.index(b"\n", offset)
+                name, kind, size = content[offset:end].decode("ascii").split()
+                size = int(size)
+                if name != oid or kind != "blob" or not 0 <= size <= MAX_BLOB:
+                    raise ValueError(f"unexpected Git object response for {oid}")
+                offset = end + 1
+                sample = content[offset:offset + min(size, SAMPLE)]
+                offset += size + 1
+                if content[offset - 1:offset] != b"\n":
+                    raise ValueError(f"incomplete Git object for {oid}")
+                for path in paths_by_oid[oid]:
+                    self.inspect(root, path, entries[path][0], sample)
+
+    def inspect(self, root, path, mode, sample):
+        targets = self.targets
+        for pattern, declared in self.rules:
+            if fnmatchcase(path, pattern):
+                targets = declared & self.targets
+        if sample is None:
+            self.skipped += 1
+            if targets and (mode in {"100755", "120000"} or path.endswith(".sh")):
+                self.finding(root, path, "large-blob", "advisory", "index blob exceeds 64 KiB")
+            return
+        self.files += 1
+        if not targets:
+            return
+
+        def flag(rule, severity, message):
+            self.finding(root, path, rule, severity, message, targets=sorted(targets))
+
+        if mode == "120000":
+            destination = os.fsdecode(sample)
+            relative = posixpath.normpath(posixpath.join(posixpath.dirname(path), destination))
+            if relative == ".." or relative.startswith(("../", "/")):
+                flag("external-symlink", "advisory", "symlink destination escapes the checkout")
+            return
+        if b"\0" in sample:
+            return
+        first = sample.split(b"\n", 1)[0]
+        if first.startswith(b"\xef\xbb\xbf#!"):
+            flag("shebang-bom", "error", "UTF-8 BOM precedes the shebang")
+        elif first.startswith(b"#!"):
+            if first.endswith(b"\r"):
+                flag("shebang-crlf", "error", "carriage return on interpreter line")
+            words = first[2:].split()
+            if not words or not words[0].startswith(b"/"):
+                flag("shebang-path", "error", "use an absolute interpreter path")
+            else:
+                interpreter = words[0]
+                if "nixos" in targets and interpreter.startswith((b"/bin/", b"/usr/bin/")) and interpreter not in {b"/bin/sh", b"/usr/bin/env"}:
+                    flag("nixos-fhs-interpreter", "advisory",
+                         "verify the absolute interpreter on NixOS or declare it via the runtime environment")
+                if interpreter.startswith((b"/nix/store/", b"/opt/homebrew/", b"/usr/local/", b"/home/", b"/Users/")):
+                    flag("host-interpreter", "advisory", "interpreter pins a host or installation path")
+                if interpreter.endswith(b"/env") and len(words) > 2 and words[1] != b"-S":
+                    flag("env-arguments", "advisory", "verify shebang argument splitting across target kernels")
+        elif mode == "100755" and sample:
+            flag("executable-text", "advisory", "executable text has no shebang")
+        if b"\r\n" in sample and not (first.startswith(b"#!") and first.endswith(b"\r")) and (first.startswith(b"#!") or path.endswith(".sh")):
+            flag("script-crlf", "advisory", "CRLF found in script sample")
+
+    def scan(self, root):
+        top = self.git(root, "rev-parse", "--show-toplevel")
+        if os.path.realpath(os.fsdecode(top.removesuffix(b"\n"))) != root:
+            raise ValueError(f"registered worktree is no longer a checkout root: {root!r}")
+        entries = self.paths(root)
+        selected = set(entries)
+        if self.args.staged:
+            changed = self.git(root, "diff", "--cached", "--name-only", "-z", "--no-renames",
+                               "--no-ext-diff", "--no-textconv", "--ita-invisible-in-index", "--")
+            selected.intersection_update(map(os.fsdecode, changed.split(b"\0")))
+        if self.args.extra:
+            for path in self.args.extra:
+                if not safe_path(path):
+                    raise ValueError(f"invalid --extra path {path!r}")
+                entries.setdefault(path, ("100644", ""))
+                selected.add(path)
+        self.collisions(root, entries, selected)
+        if self.args.staged or self.args.index:
+            self.scan_index(root, entries, selected)
+            return
+        for path in sorted(selected):
+            if entries[path][0] == "160000":
+                self.skipped += 1
+                continue
+            mode, sample = working_sample(root, path)
+            if mode:
+                self.inspect(root, path, mode, sample)
+            elif path in self.args.extra:
+                raise ValueError(f"--extra file is missing or inaccessible: {path!r}")
+            else:
+                self.skipped += 1
+
+
+def working_sample(root, path):
+    with ExitStack() as stack:
+        try:
+            fd = os.open(root, DIRECTORY)
+            stack.callback(os.close, fd)
+            *parents, name = path.split("/")
+            for parent in parents:
+                fd = os.open(parent, DIRECTORY, dir_fd=fd)
+                stack.callback(os.close, fd)
+            mode = os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode
+            if stat.S_ISLNK(mode):
+                return "120000", os.fsencode(os.readlink(name, dir_fd=fd))
+            if not stat.S_ISREG(mode):
+                return None, None
+            file_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+            stack.callback(os.close, file_fd)
+        except (FileNotFoundError, NotADirectoryError):
+            return None, None
+        mode = os.fstat(file_fd).st_mode
+        if not stat.S_ISREG(mode):
+            return None, None
+        return ("100755" if mode & 0o111 else "100644"), os.read(file_fd, SAMPLE)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("roots", nargs="*", help="explicit local checkout directories")
+    parser.add_argument("--roots-from", type=Path, help="NUL-separated checkout directories")
+    parser.add_argument("--worktrees", action="store_true", help="include registered linked worktrees")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--index", action="store_true", help="inspect all index entries")
+    mode.add_argument("--staged", action="store_true", help="inspect index entries changed from HEAD")
+    parser.add_argument("--hook-index", action="store_true", help="honor Git's alternate commit index")
+    parser.add_argument("--extra", action="append", default=[], help="literal checkout-relative working file")
+    parser.add_argument("--targets", nargs="+", choices=sorted(TARGETS), default=sorted(TARGETS))
+    parser.add_argument("--policy", type=Path, help="explicit JSON path-target overrides")
+    parser.add_argument("--strict", action="store_true", help="fail also on advisory findings")
+    parser.add_argument("--max-files", type=int, default=50000, help="maximum index entries per worktree")
+    args = parser.parse_args()
+    roots = args.roots
+    try:
+        if args.roots_from:
+            with args.roots_from.open("rb") as root_list:
+                data = root_list.read(2**20 + 1)
+            if len(data) > 2**20 or (data and not data.endswith(b"\0")):
+                raise ValueError("--roots-from requires NUL-terminated paths and at most 1 MiB")
+            roots.extend(os.fsdecode(path) for path in data.split(b"\0")[:-1])
+        if not roots or not all(roots) or len(roots) > MAX_ROOTS or args.max_files < 1:
+            raise ValueError("provide 1–5000 checkout directories and a positive --max-files")
+        single = len(roots) == 1 and not args.worktrees
+        if args.hook_index and not (single and args.staged):
+            raise ValueError("--hook-index requires --staged and one explicit checkout")
+        if args.extra and (not single or args.index or args.staged):
+            raise ValueError("--extra requires working-tree mode and one explicit checkout")
+        audit = Audit(args)
+        for root in roots:
+            audit.discover(root)
+        for root in sorted(audit.roots):
+            audit.scan(root)
+        emit(dict(kind="summary", worktrees=len(audit.roots), files=audit.files, skipped=audit.skipped,
+                  errors=audit.findings["error"], advisories=audit.findings["advisory"]))
+        return int(bool(audit.findings["error"] or (args.strict and audit.findings["advisory"])))
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError) as error:
+        emit(dict(kind="failure", message=str(error)))
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

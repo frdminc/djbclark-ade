@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # git-commit-own — commit only your own paths, without pre-commit's whole-tree stash.
 #
-#   git-commit-own [--no-push] [--staged] [--allow-shared-primary] "<message>" [<path>...]
+#   git-commit-own [--no-push] [--allow-foreign-push] [--staged] [--allow-shared-primary] "<message>" [<path>...]
 #   git-commit-own --doctor [--allow-shared-primary]
 #
 # Pre-flight health & worktree guard (2026-12-01, #1176): at entry, scrubs inherited git-hook
@@ -27,6 +27,10 @@
 # also edits, stage your hunks with `git apply --cached` first and pass --staged: the hooks
 # then run on the staged file names and the commit takes the index only (no pathspec).
 #
+# Publishing checks the effective push URL before contacting any remote. Local paths
+# and file URLs can publish directly. Network destinations require a valid authority
+# and path and must match config/push-allowlist.toml unless explicitly overridden.
+#
 # Forgejo remotes (2026-11-21): the publish step's network git calls (ls-remote, fetch, push)
 # go through `git-forgejo` (sipb-agent-skills forgejo skill, token from sudo-secretspec via
 # GIT_ASKPASS) when the remote's https URL host is in FORGEJO_HOSTS below; plain git fails
@@ -42,16 +46,18 @@ set -euo pipefail
 # commit, and publish all operate strictly on cwd's own repository (#1176).
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_COMMON_DIR GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE
 
-usage() { echo "usage: git-commit-own [--no-push] [--staged] [--allow-shared-primary] \"<message>\" [<path>...] | git-commit-own --doctor [--allow-shared-primary] (pushRef, matching upstream, or origin/current-branch; forgejo.mit.edu https remotes publish via git-forgejo; publish failure exits 3)" >&2; exit 2; }
+usage() { echo "usage: git-commit-own [--no-push] [--allow-foreign-push] [--staged] [--allow-shared-primary] \"<message>\" [<path>...] | git-commit-own --doctor [--allow-shared-primary] (pushRef, matching upstream, or origin/current-branch; forgejo.mit.edu https remotes publish via git-forgejo; publish failure exits 3)" >&2; exit 2; }
 
 staged=0
 push=1
+allow_foreign_push=0
 doctor=0
 allow_shared_primary=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --staged) staged=1; shift ;;
     --no-push) push=0; shift ;;
+    --allow-foreign-push) allow_foreign_push=1; shift ;;
     --doctor) doctor=1; shift ;;
     --allow-shared-primary) allow_shared_primary=1; shift ;;
     --) shift; break ;;
@@ -246,8 +252,9 @@ fi
 [ "$push" -eq 1 ] || exit 0
 
 # Keep publishing subprocesses as argv lists and inspect their real exit codes.
-python3 - "$root" "$0" <<'PY'
+python3 - "$root" "$0" "$allow_foreign_push" <<'PY'
 import os
+import re
 import runpy
 import shutil
 import subprocess
@@ -257,6 +264,8 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 root = sys.argv[1]
+ade_root = Path(sys.argv[2]).resolve().parent.parent
+allow_foreign_push = sys.argv[3] == "1"
 remote, ref = "<unresolved>", "<unresolved>"
 # Hosts whose https remotes need `git-forgejo` (token via GIT_ASKPASS); see the header comment.
 FORGEJO_HOSTS = frozenset({"forgejo.mit.edu"})
@@ -272,7 +281,60 @@ def forgejo_host(url):
     return host if parts.scheme == "https" and host in FORGEJO_HOSTS else None
 
 
-def git(*args, optional=False, cwd=root, tool="git", host=None):
+def push_destination(url):
+    """Classify a push URL without decoding or normalizing its authority or path."""
+    prefix = re.match(r"([a-zA-Z][a-zA-Z0-9+.-]*)://", url)
+    if prefix:
+        scheme = prefix[1].lower()
+        authority, slash, path = url[prefix.end():].partition("/")
+        if scheme == "file":
+            if authority.lower() not in {"", "localhost"} or not slash or not path or "%" in path:
+                raise RuntimeError("invalid local file push URL; commit saved locally")
+            return "file", None, None
+        port = r"(?::[0-9]+)?"
+    else:
+        # Git uses scp syntax only if the colon comes before the first slash.
+        authority, colon, path = url.partition(":")
+        if not colon or "/" in authority:
+            if "/" in url or (url and (Path(root) / url).exists()):
+                return "file", None, None
+            return None
+        scheme, port = "ssh", ""
+
+    # Git can decode SSH URL text before finding its host. Match the raw authority
+    # so escaping, credentials, and invalid delimiters cannot move that boundary.
+    match = re.fullmatch(r"(?:[a-zA-Z0-9._-]+@)?([a-zA-Z0-9][a-zA-Z0-9.-]*)" + port, authority)
+    if not match:
+        raise RuntimeError("invalid push URL authority; commit saved locally")
+    host = match[1].lower()
+
+    namespace = re.fullmatch(r"([a-zA-Z0-9_-][a-zA-Z0-9_.-]*)/([a-zA-Z0-9_.-]+)/?", path)
+    if not namespace or namespace[2] in {".", ".."}:
+        raise RuntimeError(f"invalid push URL repository path for {host}; commit saved locally")
+    return scheme, host, namespace[1]
+
+
+def check_push_namespace(destination):
+    import tomllib
+
+    scheme, host, owner = destination
+    with (ade_root / "config" / "push-allowlist.toml").open("rb") as config:
+        allowlist = tomllib.load(config)
+    owners = allowlist["hosts"].get(host, [])
+    if scheme == "ssh":
+        owners = owners + allowlist["ssh_aliases"].get(host, [])
+    if (scheme in {"http", "https", "ssh"} and owner
+            and owner.lower() in {entry.lower() for entry in owners}):
+        return
+    target = f"{host or '<no host>'}/{owner or '<no owner>'}"
+    if not allow_foreign_push:
+        raise RuntimeError(f"push destination {target} is outside the allowlist; commit saved locally; "
+                           "use --allow-foreign-push for a deliberate push")
+    print(f"git-commit-own: --allow-foreign-push permits remote={remote} destination={target}",
+          file=sys.stderr)
+
+
+def git(*args, optional=False, cwd=root, tool="git", host=None, raw=False):
     # git-forgejo picks its token variable from FORGEJO_HOST: pin it to this remote's host.
     env = {**os.environ, "FORGEJO_HOST": host} if host else None
     result = subprocess.run([tool, "-C", cwd, *args], capture_output=True,
@@ -280,7 +342,7 @@ def git(*args, optional=False, cwd=root, tool="git", host=None):
     if result.returncode and not (optional and result.returncode == 1):
         raise RuntimeError(result.stderr.strip() or result.stdout.strip()
                            or f"{tool} {args[0]} exited {result.returncode}")
-    return result.stdout.strip()
+    return result.stdout if raw else result.stdout.strip()
 
 
 def worktree_config(key):
@@ -343,21 +405,28 @@ try:
         ref = f"refs/heads/{ref}"
     git("check-ref-format", ref)
     # This subprocess is invisible to shell PreToolUse hooks: apply their shared URL policy here.
-    policy = runpy.run_path(str(Path(sys.argv[2]).resolve().parent.parent
-                               / "claude" / "hooks" / "upstream_review_gate.py"))
-    urls = git("remote", "get-url", "--push", "--all", "--", remote).splitlines()
+    policy = runpy.run_path(str(ade_root / "claude" / "hooks" / "upstream_review_gate.py"))
+    urls = git("remote", "get-url", "--push", "--all", "--", remote, raw=True).splitlines()
     for url in urls:
         gated = policy["gated_url"](url)
         if gated:
             raise RuntimeError(f"upstream review gate refuses publishing to {gated}; "
                                "publish to an operator-owned fork instead")
-    fetch_url = git("remote", "get-url", "--", remote)
-    if len(urls) != 1 or fetch_url != urls[0]:
-        raise RuntimeError(f"remote {remote} has different fetch/push URLs or multiple push URLs; "
-                           "use --no-push and publish explicitly")
+    endpoint_error = (f"remote {remote} has different fetch/push URLs or multiple push URLs; "
+                      "use --no-push and publish explicitly")
+    if len(urls) != 1:
+        raise RuntimeError(endpoint_error)
+    destination = push_destination(urls[0])
+    if destination is None:
+        print(f"git-commit-own: push disabled for remote={remote}; commit saved locally", file=sys.stderr)
+        sys.exit(0)
+    if destination[0] != "file":
+        check_push_namespace(destination)
+    if git("remote", "get-url", "--", remote, raw=True) != urls[0] + "\n":
+        raise RuntimeError(endpoint_error)
     # A Forgejo https remote needs git-forgejo for every network call (same argv, real exit codes).
     tool = "git"
-    host = forgejo_host(fetch_url)
+    host = forgejo_host(urls[0])
     if host:
         if not shutil.which("git-forgejo"):
             raise RuntimeError(f"remote {remote} is on Forgejo host {host}, where plain git cannot "

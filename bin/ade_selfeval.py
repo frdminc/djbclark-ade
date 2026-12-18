@@ -30,17 +30,18 @@ from typing import Any, BinaryIO, Callable, Iterator
 STATE_VERSION = 1
 KEEP_EVIDENCE = 50                 # newest evidence entries kept per cause
 GROW_AFTER_S = 24 * 3600.0         # a cause is reported again only after this long since it was last reported
+PRUNE_AFTER_S = 30 * 86400.0       # causes quiet for this long (with no unreported growth) are pruned from state
 TAIL_BYTES = 8 * 1024 * 1024       # a JSONL source is read from its last 8 MiB only (bounded memory)
 DAY = 86400.0
 
 # detector thresholds (docs/selfeval.md "Detectors")
 STALL_MIN = 3                      # same class, within the window
-BLOCKED_MIN = 3                    # same normalized reason, within BLOCKED_WINDOW_S
-BLOCKED_WINDOW_S = 7 * DAY
+BLOCKED_MIN = 3                    # same normalized reason, within the window
 DONE_MIN_AGE_S = 2 * 3600.0        # a `.done` with no `.done.ack` for at least this long
 INCIDENT_MIN_AGE_S = 3600.0        # a load-watch incident unacknowledged for at least this long
 INCIDENT_MAX_AGE_S = 7 * DAY       # older ones are history, not a live problem
 PERMIT_MIN = 5                     # same kept-pending kind, within the window
+PERMIT_ERROR_MIN = 3               # same approval-window error rule, within the window
 SILENT_SUCCESS_GRACE_S = 900
 COMPLETION_MTIME_SKEW_NS = 2 * 10**9  # coarse timestamps and a last report edit just after touch
 GHFAIL_MIN = 3                     # same `sub verb` failed, within the window
@@ -253,7 +254,7 @@ class Records:
     reports: list[dict] = field(default_factory=list)         # {path, mtime, first}   (BLOCKED first lines only)
     dones: list[dict] = field(default_factory=list)           # {path, mtime, acked}
     incidents: list[dict] = field(default_factory=list)       # load-watch incidents.jsonl rows
-    guard: list[dict] = field(default_factory=list)           # load-watch guard.jsonl rows (inventoried, read, no detector yet)
+    guard: list[dict] = field(default_factory=list)           # load-watch guard.jsonl rows
     permits: list[dict] = field(default_factory=list)         # approval-window permits.jsonl rows
     ghwrites: list[dict] = field(default_factory=list)        # gh-audit writes.jsonl rows
     cloud_inbox: list[dict] = field(default_factory=list)     # {inbox_id, received_at, transport} (metadata only)
@@ -442,14 +443,13 @@ def collect_reports(home: Path, now: float, window_s: float, statuses: list[Sour
     except OSError as exc:
         st.state, st.detail = "unreadable", errno.errorcode.get(exc.errno or 0, "OSError")
         return reports, dones
-    keep_blocked = max(window_s, BLOCKED_WINDOW_S)
     acking_dirs: dict[Path, bool] = {}              # does this lead's folder hold any `.done*.ack`: only such leads ack their workers
     for p in paths:
         try:
             if not p.is_file():
                 continue
             mtime = p.stat().st_mtime
-            if now - mtime <= keep_blocked:
+            if now - mtime <= window_s:
                 with open(p, "rb") as f:
                     first = f.readline(512).decode("utf-8", "replace").strip()
                 if first.startswith("BLOCKED:") and mtime <= now + SKEW_S:
@@ -647,9 +647,9 @@ def load_records(home: Path, now: float, window_s: float) -> Records:
     rec.reports, rec.dones = collect_reports(home, now, window_s, st)
     lw = home / ".local/state/load-watch"
     rec.incidents = read_jsonl("load-watch-incidents", lw / "incidents.jsonl", st)
-    rec.guard = read_jsonl("load-watch-guard", lw / "guard.jsonl", st)
+    rec.guard = read_jsonl("load-watch-guard", lw / "guard.jsonl", st, include_offsets=True)
     ade = home / ".local/state/djbclark-ade"
-    rec.permits = read_jsonl("approval-window-permits", ade / "approval-window/permits.jsonl", st)
+    rec.permits = read_jsonl("approval-window-permits", ade / "approval-window/permits.jsonl", st, include_offsets=True)
     rec.ghwrites = read_jsonl("gh-audit-writes", ade / "gh-audit/writes.jsonl", st)
     rec.cloud_inbox = collect_cloud_inbox(home, now, st)
     rec.sign_audits = collect_sign_audits(home, st)
@@ -696,12 +696,12 @@ def normalize_reason(first_line: str) -> str:
     return " ".join(_NONWORD_RE.sub(" ", text).split())
 
 
-def detect_blocked_repeat(records: Records, now: float) -> list[Evidence]:
-    """>= BLOCKED_MIN reports in 7 days whose first line is `BLOCKED: <reason>` with the same normalized reason -> `blocked:<hash8>`.
+def detect_blocked_repeat(records: Records, now: float, window_s: float = DAY) -> list[Evidence]:
+    """>= BLOCKED_MIN reports inside the window whose first line is `BLOCKED: <reason>` with the same normalized reason -> `blocked:<hash8>`.
     The evidence line carries the report path and the hash, never the reason text."""
     items = []
     for r in records.reports:
-        if now - r["mtime"] > BLOCKED_WINDOW_S or r["mtime"] > now + SKEW_S:
+        if now - r["mtime"] > window_s or r["mtime"] > now + SKEW_S:
             continue
         norm = normalize_reason(r["first"])
         if not norm:
@@ -739,6 +739,40 @@ def detect_incident_lingers(records: Records, now: float) -> list[Evidence]:
     return out
 
 
+def detect_guard_stopped_for_good(records: Records, now: float, window_s: float = DAY) -> list[Evidence]:
+    """A load-watch guard `stopped-for-good` event inside the window -> `guard-stopped-for-good:<label>`."""
+    out: list[Evidence] = []
+    seen_same: dict[tuple[str, str], int] = {}
+    for r in records.guard:
+        if r.get("event") != "stopped-for-good":
+            continue
+        t_raw = r.get("t")
+        t = parse_time(t_raw, local=True)                  # load-watch stamps are naive local time
+        raw_label = r.get("label")
+        if (
+            t is None
+            or not isinstance(t_raw, str)
+            or now - t > window_s
+            or t > now + SKEW_S
+            or not isinstance(raw_label, str)
+            or not raw_label.strip()
+        ):
+            continue
+        label = safe_token(raw_label, 48)
+        loc = r.get("_selfeval_loc")
+        if isinstance(loc, str) and loc:
+            # Stable across 8 MiB tail rollover: binds file generation (dev:ino) + absolute byte offset.
+            gid = short_hash(f"{loc}|{t_raw}|{label}", 12)
+        else:
+            sig = (t_raw, label)
+            ord_n = seen_same.get(sig, 0)
+            seen_same[sig] = ord_n + 1
+            gid = short_hash(f"{t_raw}|{label}|{ord_n}", 12)
+        out.append(Evidence(f"guard-stopped-for-good:{label}", f"guard:{gid}", t,
+                            f"load-watch guard stopped-for-good id={gid} label={label}"))
+    return out
+
+
 def detect_permit_kept_repeat(records: Records, now: float, window_s: float = DAY) -> list[Evidence]:
     """>= PERMIT_MIN permit records with decision `hold` (the approval window kept a request pending) of the same `rule` -> `permit-kept:<rule>`."""
     items = []
@@ -753,6 +787,35 @@ def detect_permit_kept_repeat(records: Records, now: float, window_s: float = DA
         rid = short_hash(f"{agent}|{r.get('request')}|{r.get('rule')}", 12)
         items.append((rule, Evidence(f"permit-kept:{rule}", f"permit:{rid}", t, f"permit-kept rule={rule} agent={agent_id}")))
     return [ev for grp in _group(items).values() if len(grp) >= PERMIT_MIN for ev in grp]
+
+
+def detect_permit_error_repeat(records: Records, now: float, window_s: float = DAY) -> list[Evidence]:
+    """>= PERMIT_ERROR_MIN approval-window records with decision `error` of the same `rule` inside the window -> `permit-error:<rule>`."""
+    items = []
+    seen_same: dict[tuple[str, str, str, str], int] = {}
+    for r in records.permits:
+        ts_raw = r.get("time")
+        t = parse_time(ts_raw)
+        if t is None or not isinstance(ts_raw, str) or r.get("decision") != "error" or now - t > window_s or t > now + SKEW_S:
+            continue
+        raw_rule = r.get("rule")
+        rule = safe_token(raw_rule if isinstance(raw_rule, str) else "", 40)
+        agent = r.get("agent")
+        agent_id = agent if isinstance(agent, str) and SAFE_ID_RE.fullmatch(agent) else ""
+        loc = r.get("_selfeval_loc")
+        if isinstance(loc, str) and loc:
+            # Stable across 8 MiB tail rollover: binds file generation (dev:ino) + absolute byte offset.
+            eid = short_hash(f"{loc}|{ts_raw}|{rule}", 12)
+        else:
+            req = r.get("request") if isinstance(r.get("request"), str) else ""
+            sig = (ts_raw, rule, agent_id, req)
+            ord_n = seen_same.get(sig, 0)
+            seen_same[sig] = ord_n + 1
+            eid = short_hash(f"{ts_raw}|{rule}|{agent_id}|{req}|{ord_n}", 12)
+        agent_txt = f" agent={agent_id}" if agent_id else ""
+        items.append((rule, Evidence(f"permit-error:{rule}", f"permit-error:{eid}", t,
+                                     f"permit-error id={eid} rule={rule}{agent_txt}")))
+    return [ev for grp in _group(items).values() if len(grp) >= PERMIT_ERROR_MIN for ev in grp]
 
 
 def detect_gh_write_failed_repeat(records: Records, now: float, window_s: float = DAY) -> list[Evidence]:
@@ -854,13 +917,24 @@ DETECTORS: tuple[tuple[str, Callable[..., list[Evidence]]], ...] = (
     ("blocked-repeat", detect_blocked_repeat),
     ("done-unacked", detect_done_unacked),
     ("incident-lingers", detect_incident_lingers),
+    ("guard-stopped-for-good", detect_guard_stopped_for_good),
     ("permit-kept-repeat", detect_permit_kept_repeat),
+    ("permit-error-repeat", detect_permit_error_repeat),
     ("gh-write-failed-repeat", detect_gh_write_failed_repeat),
     ("silent-success", detect_silent_success),
     ("cloud-inbox-unacked", detect_cloud_inbox_unacked),
     ("sign-verify-failed-repeat", detect_sign_verify_failed_repeat),
 )
-WINDOWED = {"stall-repeat", "permit-kept-repeat", "gh-write-failed-repeat", "sign-verify-failed-repeat", "silent-success"}     # take --since; the others have their own fixed windows
+WINDOWED = {
+    "stall-repeat",
+    "blocked-repeat",
+    "guard-stopped-for-good",
+    "permit-kept-repeat",
+    "permit-error-repeat",
+    "gh-write-failed-repeat",
+    "sign-verify-failed-repeat",
+    "silent-success",
+}     # take --since; the others have their own fixed windows
 
 
 def run_detectors(records: Records, now: float, window_s: float) -> list[Evidence]:
@@ -995,10 +1069,42 @@ def _report(name: str, cause: dict, status: str, now: float) -> Reported:
     return r
 
 
-def apply_evidence(state: dict, found: list[Evidence], now: float) -> list[Reported]:
+def prune_stale_causes(
+    state: dict,
+    now: float,
+    prune_after_s: float = PRUNE_AFTER_S,
+    *,
+    active: set[str] | frozenset[str] = frozenset(),
+) -> list[str]:
+    """Remove causes that did not fire in this run, have no unreported growth, and have been quiet for at least `prune_after_s`."""
+    pruned: list[str] = []
+    causes = state.get("causes")
+    if not isinstance(causes, dict):
+        return pruned
+    for name in sorted(list(causes)):
+        if name in active:
+            continue
+        cause = causes[name]
+        if cause.get("distinct_count", 0) > cause.get("reported_count", 0):
+            continue
+        last_seen = parse_time(cause.get("last_seen"))
+        if last_seen is not None and now - last_seen >= prune_after_s:
+            del causes[name]
+            pruned.append(name)
+    return pruned
+
+
+def apply_evidence(
+    state: dict,
+    found: list[Evidence],
+    now: float,
+    *,
+    prune_after_s: float | None = PRUNE_AFTER_S,
+) -> list[Reported]:
     """Fold this run's evidence into `state` (mutates it) and return the causes to report: new (never seen) or grown (distinct_count rose since the
     last report AND that report is at least GROW_AFTER_S old). Reporting records the time and the count it reported. A cause that grew inside the
-    24 h gate and has stopped firing is still reported once the gate has passed (it is checked against the whole state, not only this run's evidence)."""
+    24 h gate and has stopped firing is still reported once the gate has passed (it is checked against the whole state, not only this run's evidence).
+    Quiet causes with no unreported growth older than `prune_after_s` are pruned after growth checks."""
     by_cause: dict[str, list[Evidence]] = {}
     for ev in found:
         by_cause.setdefault(ev.cause, []).append(ev)
@@ -1019,18 +1125,28 @@ def apply_evidence(state: dict, found: list[Evidence], now: float) -> list[Repor
     for name in sorted(state["causes"]):
         if name not in by_cause and _is_grown(state["causes"][name], now):
             reports.append(_report(name, state["causes"][name], "grown", now))
+    if prune_after_s is not None:
+        prune_stale_causes(state, now, prune_after_s, active=frozenset(by_cause))
     return sorted(reports, key=lambda r: r.cause)
 
 
 # ---------------------------------------------------------------- output
 
-def render_text(reports: list[Reported], statuses: list[SourceStatus], window_h: float, dry_run: bool) -> str:
+def render_text(
+    reports: list[Reported],
+    statuses: list[SourceStatus],
+    window_h: float,
+    dry_run: bool,
+    pruned: list[str] | None = None,
+) -> str:
     lines = [f"ade-selfeval: {len(reports)} new or grown cause(s) (window {window_h:g}h{', dry run: state not updated' if dry_run else ''})"]
     for r in reports:
         extra = f", was {r.previously_reported}" if r.status == "grown" else ""
         lines.append(f"  {r.status.upper():5} {scrub(r.cause)}  distinct={r.distinct_count}{extra}  first={r.first_seen}  last={r.last_seen}")
         for e in r.evidence[-3:]:
             lines.append(f"        {scrub(e['time'])} {scrub(e['line'])}")
+    for c in pruned or ():
+        lines.append(f"  PRUNED {scrub(c)}")
     for s in statuses:
         if s.state == "unreadable":
             lines.append(f"  SOURCE UNREADABLE: {scrub(s.name)} ({scrub(s.detail)}) {scrub(s.path)}")
@@ -1039,13 +1155,21 @@ def render_text(reports: list[Reported], statuses: list[SourceStatus], window_h:
     return "\n".join(lines)
 
 
-def render_json(reports: list[Reported], statuses: list[SourceStatus], window_h: float, dry_run: bool, exit_code: int) -> str:
+def render_json(
+    reports: list[Reported],
+    statuses: list[SourceStatus],
+    window_h: float,
+    dry_run: bool,
+    exit_code: int,
+    pruned: list[str] | None = None,
+) -> str:
     payload = {
         "tool": "ade-selfeval", "window_hours": window_h, "dry_run": dry_run, "exit": exit_code,
         "causes": [{"cause": scrub(r.cause), "status": r.status, "distinct_count": r.distinct_count,
                     "previously_reported": r.previously_reported, "first_seen": r.first_seen, "last_seen": r.last_seen,
                     "evidence": [{"id": scrub(e["id"]), "time": e["time"], "line": scrub(e["line"])} for e in r.evidence[-3:]]}
                    for r in reports],
+        "pruned": [scrub(c) for c in (pruned or ())],
         "sources": [s.as_dict() for s in statuses],
     }
     return json.dumps(payload, indent=1, sort_keys=True)
@@ -1053,12 +1177,21 @@ def render_json(reports: list[Reported], statuses: list[SourceStatus], window_h:
 
 # ---------------------------------------------------------------- CLI
 
-def parse_since(text: str) -> float:
+def parse_duration(text: str, flag: str = "--since") -> float:
     m = re.fullmatch(r"(\d+(?:\.\d+)?)([mhd]?)", text.strip())
-    if not m or float(m.group(1)) <= 0:
-        raise SelfevalError(f"--since: expected a positive number with optional m/h/d suffix, got {text!r}")
+    if not m:
+        raise SelfevalError(f"{flag}: expected a positive number with optional m/h/d suffix, got {text!r}")
     n = float(m.group(1))
-    return {"m": n / 60.0, "h": n, "d": n * 24.0, "": n}[m.group(2)]
+    if not math.isfinite(n) or n <= 0:
+        raise SelfevalError(f"{flag}: expected a positive number with optional m/h/d suffix, got {text!r}")
+    hours = {"m": n / 60.0, "h": n, "d": n * 24.0, "": n}[m.group(2)]
+    if not math.isfinite(hours) or hours <= 0:
+        raise SelfevalError(f"{flag}: expected a positive number with optional m/h/d suffix, got {text!r}")
+    return hours
+
+
+def parse_since(text: str) -> float:
+    return parse_duration(text, "--since")
 
 
 class _Parser(argparse.ArgumentParser):
@@ -1071,6 +1204,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--home", type=Path, default=None, help="home directory holding .local/state (default: the real one; tests pass a fake)")
     ap.add_argument("--json", action="store_true", help="print the report as JSON")
     ap.add_argument("--since", default="24h", help="evidence window for the windowed detectors, e.g. 24h, 90m, 2d (default 24h)")
+    ap.add_argument("--prune-after", default="30d", help="prune quiet causes after this long, e.g. 30d, 14d (default 30d)")
     ap.add_argument("--dry-run", action="store_true", help="report without creating or updating the cause state")
     return ap
 
@@ -1079,6 +1213,7 @@ def _main(argv: list[str] | None, now: float | None) -> int:
     try:
         args = build_parser().parse_args(argv)
         window_h = parse_since(args.since)
+        prune_h = parse_duration(args.prune_after, "--prune-after")
     except SelfevalError as exc:
         print(f"ade-selfeval: {exc}", file=sys.stderr)
         return EXIT_USAGE
@@ -1087,6 +1222,7 @@ def _main(argv: list[str] | None, now: float | None) -> int:
     home = Path(args.home) if args.home else Path.home()
     now = time.time() if now is None else now
     window_s = window_h * 3600.0
+    prune_s = prune_h * 3600.0
     state_path = home / ".local/state/djbclark-ade/selfeval/causes.json"
 
     try:
@@ -1099,17 +1235,20 @@ def _main(argv: list[str] | None, now: float | None) -> int:
     found = run_detectors(records, now, window_s)
 
     unreadable = any(s.state == "unreadable" for s in records.statuses)
+    effective_prune_s = None if unreadable else prune_s  # degraded scan cannot prove a cause stopped firing
 
-    def emit(reports: list[Reported]) -> int:
+    def emit(reports: list[Reported], pruned: list[str]) -> int:
         code = EXIT_SOURCE if unreadable else (EXIT_REPORTED if reports else EXIT_OK)
-        text = (render_json(reports, records.statuses, window_h, args.dry_run, code) if args.json
-                else render_text(reports, records.statuses, window_h, args.dry_run))
+        text = (render_json(reports, records.statuses, window_h, args.dry_run, code, pruned) if args.json
+                else render_text(reports, records.statuses, window_h, args.dry_run, pruned))
         sys.stdout.write(text + "\n")
         sys.stdout.flush()                              # the report is out before it is recorded as reported: a failed write must not silence a cause
         return code
 
     if args.dry_run:
-        return emit(apply_evidence(state, found, now))                      # in memory only: nothing is created or written
+        before_keys = set(state["causes"])
+        reports = apply_evidence(state, found, now, prune_after_s=effective_prune_s)  # in memory only: nothing is created or written
+        return emit(reports, sorted(before_keys - set(state["causes"])))
     state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(state_path.parent, 0o700)
     with locked(state_path):
@@ -1118,8 +1257,10 @@ def _main(argv: list[str] | None, now: float | None) -> int:
         except CorruptState as exc:
             print(f"ade-selfeval: {state_path} is corrupt ({exc}); left untouched", file=sys.stderr)
             return EXIT_SOURCE
-        reports = apply_evidence(state, found, now)
-        code = emit(reports)                            # an exception here leaves causes.json as it was
+        before_keys = set(state["causes"])
+        reports = apply_evidence(state, found, now, prune_after_s=effective_prune_s)
+        pruned = sorted(before_keys - set(state["causes"]))
+        code = emit(reports, pruned)                    # an exception here leaves causes.json as it was
         atomic_write(state_path, state)
     return code
 

@@ -642,6 +642,9 @@ with `LW_GUI_HOG=0`) and the removal of load-watch's job (`ade_sched.thaw_gui_ho
 Resume order is children first, the root last (F4). `config/gui-hog.toml [freeze]`: `enabled`, `default_minutes` 10, `max_minutes` 1440, `passes` 3, `lock_timeout_s` 5.
 `enabled = false` refuses `freeze` (exit 6) and leaves every thaw path working. Exit codes: 0 ok, 2 usage, 3 protected, 4 identity, 5 hosts a build, 6 disabled, 7 lock
 timeout, 8 sampler job not loaded (F8-2), 9 refused (state unusable, already frozen or stopped, a signal failed).
+`thaw --all --stopped-apps` exits 9 with a one-line JSON refusal when the process-table `ps` fails, or when the per-process identity read or the signal fails for a listed pid
+(the JSON names only the pids: `resumed` and `unfinished`); such a pid is never signalled unverified. The environment variable `LW_GUI_HOG_PS_BIN` names the `ps` executable
+that `gui-hog` runs (default `ps`); it exists so tests can substitute a fake `ps`.
 
 O2. **Where it departs from the text above (all conservative).**
 (a) An orphaned `freezing` or `thawing` entry is resumed **at once** under the lock, not after 60 s: a live operation holds the lock for its whole run, so an entry seen

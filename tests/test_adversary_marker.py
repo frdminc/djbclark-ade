@@ -1484,6 +1484,22 @@ def test_the_job_has_read_permissions_only_and_the_merge_gate_environment():
     assert marker_job["concurrency"]["group"].startswith("adversary-marker-")
 
 
+def test_workflow_run_judges_only_after_a_successful_pull_request_tests_run():
+    # 2026-12-18: cancelled, failed and master-push Tests runs no longer start marker jobs.
+    cond = " ".join(workflow()["jobs"]["resolve"]["if"].split())
+    assert "github.event_name != 'workflow_run'" in cond, "dispatch and push still judge"
+    assert "github.event.workflow_run.event == 'pull_request'" in cond
+    assert "github.event.workflow_run.conclusion == 'success'" in cond
+
+
+def test_tests_workflow_cancels_superseded_pull_request_runs_only():
+    import yaml
+    doc = yaml.safe_load((ROOT / ".github" / "workflows" / "test.yml").read_text())
+    conc = doc["concurrency"]
+    assert "github.event.pull_request.number" in conc["group"] and "github.run_id" in conc["group"]
+    assert conc["cancel-in-progress"] == "${{ github.event_name == 'pull_request' }}"
+
+
 def test_every_action_is_pinned_by_full_sha_and_the_app_token_uses_client_id():
     uses = [s for job in workflow()["jobs"].values() for s in job["steps"] if "uses" in s]
     assert uses, "no action steps"

@@ -29,6 +29,10 @@ class FleetConflict(CoordinationError):
         self.current = current
 
 
+CLIP_RUNTIME_COMMANDS = frozenset({
+    "clip publish", "clip pull", "clip ack", "clip status",
+})
+
 FLEET_RUNTIME_COMMANDS = frozenset({
     "fleet health publish", "fleet health list", "fleet state get", "fleet state cas",
     "fleet lease publish", "fleet lease list",
@@ -442,8 +446,11 @@ def _socket_call(state_dir, command, body, *, cfg, timeout_s):
 def call(command, request, *, cfg=None, _retirement_proof=False):
     if command == "broker provision-fleet" and request.get("confirm") != "ADE_FLEET_V1":
         raise CoordinationError("INVALID")
-    cfg = cfg or (config(include_registry=False) if command in FLEET_RUNTIME_COMMANDS else config())
-    if command in FLEET_RUNTIME_COMMANDS and not cfg:
+    if command == "broker provision-clip" and request.get("confirm") != "ADE_CLIP_V1":
+        raise CoordinationError("INVALID")
+    daemon_only = command in FLEET_RUNTIME_COMMANDS or command in CLIP_RUNTIME_COMMANDS
+    cfg = cfg or (config(include_registry=False) if daemon_only else config())
+    if daemon_only and not cfg:
         raise CoordinationError("DAEMON_UNAVAILABLE")
     if command == "daemon stats" and not cfg:
         return {"running": False, "enrolled": False}
@@ -465,15 +472,16 @@ def call(command, request, *, cfg=None, _retirement_proof=False):
         "shared-operation intent", "shared-operation inspect", "shared-operation list", "shared-operation reconcile",
         "artifact read", "artifact upload", "doctor check", "broker provision", "daemon stats",
         "broker provision-fleet", "fleet doctor", *FLEET_RUNTIME_COMMANDS,
+        "broker provision-clip", "clip doctor", *CLIP_RUNTIME_COMMANDS,
     }
     if command not in allowed:
         raise CoordinationError("INVALID_COMMAND")
     offline = {"report buffer", "outbox status", "operation intent", "operation inspect", "operation reconcile"}
-    long_ops = {"artifact upload", "artifact read", "outbox reconcile", "broker provision", "broker provision-fleet", "inbox pull", "inbox ack"}
+    long_ops = {"artifact upload", "artifact read", "outbox reconcile", "broker provision", "broker provision-fleet", "broker provision-clip", "inbox pull", "inbox ack"}
     def invoke(action, body, network):
         payload_obj = {**body, "generation": cfg["generation"]}
         payload = json.dumps(payload_obj, allow_nan=False).encode()
-        if network and action not in {"broker provision", "broker provision-fleet"}:
+        if network and action not in {"broker provision", "broker provision-fleet", "broker provision-clip"}:
             started = time.monotonic()
             timeout_s = 60.0 if action in long_ops else 20.0
             try:
@@ -481,7 +489,7 @@ def call(command, request, *, cfg=None, _retirement_proof=False):
                 metric(action, time.monotonic() - started, len(payload), 0, via_socket=1)
                 return res
             except _SocketUnavailable as exc:
-                if action in FLEET_RUNTIME_COMMANDS:
+                if action in FLEET_RUNTIME_COMMANDS or action in CLIP_RUNTIME_COMMANDS:
                     metric(action, time.monotonic() - started, len(payload), 0, daemon_unavailable=1)
                     raise CoordinationError("DAEMON_UNAVAILABLE") from None
                 metric(action, time.monotonic() - started, len(payload), 0, ipc_fallbacks=1, fallback_reason=str(exc)[:64])

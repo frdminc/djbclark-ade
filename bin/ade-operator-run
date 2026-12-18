@@ -1,0 +1,2104 @@
+#!/usr/bin/env -S python3 -I
+"""ade-operator-run: manifest-driven operator-script runner enforcing vault secret isolation, pre/post checks, and agent notification.
+
+Reads a temporary, non-secret JSON task manifest and executes the fixed
+`skills/operator-script` pipeline:
+
+  preflight -> secrets/steps -> measure/verify -> notify -> one-line verdict
+
+Usage:
+  ade-operator-run [--dry-run] [--notify-agent UUID] [--report-json PATH] <manifest.json>
+
+Solves:
+  run operator secret entry and interactive local steps from a non-secret JSON manifest
+  using getpass, file-to-base64, stdin-only secretspec or sudo-secretspec set, preflight
+  and postflight checks, deterministic exit codes, and paseo send --no-wait notification.
+
+Environment overrides (explicit binary injection without mutating PATH):
+  ADE_OPERATOR_SUDO_SECRETSPEC_BIN  Override path to `sudo-secretspec` binary.
+  ADE_OPERATOR_SECRETSPEC_BIN       Override path to `secretspec` binary.
+  ADE_OPERATOR_PASEO_BIN            Override path to `paseo` binary.
+  ADE_OPERATOR_LEAD_OF_BIN          Override path to `ade-lead-of` binary.
+
+Exit codes:
+  0  ok (preflight, execution, and post-flight measurement passed)
+  2  CLI usage or invalid/unsafe manifest or input
+  3  preflight failed (named cause + exact fix line printed)
+  4  operator cancelled, denied, or timed out waiting for interaction
+  5  external operation or local step failed
+  6  storing credential or persisting state failed
+  7  post-flight verification / measurement failed
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+from dataclasses import dataclass
+import getpass
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+from typing import Any, Callable, NoReturn, Sequence
+import uuid
+
+try:
+    import tomllib  # Python 3.11+ stdlib
+except ModuleNotFoundError:  # pragma: no cover - Python 3.9/3.10 optional backport
+    try:
+        import tomli as tomllib  # type: ignore[no-redef]
+    except ModuleNotFoundError:
+        tomllib = None  # type: ignore[assignment]
+
+SCRIPT_NAME = "ade-operator-run"
+SCHEMA_VERSION = 1
+DEFAULT_TIMEOUT_SEC = 45
+MAX_MANIFEST_BYTES = 256 * 1024
+DEFAULT_MAX_FILE_BYTES = 1024 * 1024
+HARD_MAX_FILE_BYTES = 16 * 1024 * 1024
+
+EXIT_OK = 0
+EXIT_USAGE = 2
+EXIT_PREFLIGHT = 3
+EXIT_CANCELLED = 4
+EXIT_OPERATION = 5
+EXIT_STORE = 6
+EXIT_VERIFY = 7
+
+ENV_SUDO_SECRETSPEC_BIN = "ADE_OPERATOR_SUDO_SECRETSPEC_BIN"
+ENV_SECRETSPEC_BIN = "ADE_OPERATOR_SECRETSPEC_BIN"
+ENV_PASEO_BIN = "ADE_OPERATOR_PASEO_BIN"
+ENV_LEAD_OF_BIN = "ADE_OPERATOR_LEAD_OF_BIN"
+
+_VALID_BACKENDS = frozenset({"sudo-secretspec", "secretspec"})
+_VALID_SOURCES = frozenset({"getpass", "file_base64", "file"})
+_VALID_PREFLIGHT_KINDS = frozenset({"binary", "path_exists", "secret_declared", "secret_present", "command"})
+_VALID_POSTFLIGHT_KINDS = frozenset({"secret_present", "file_mode", "path_exists", "command"})
+
+_SECRET_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,127}$")
+_PROFILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_PROVIDER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,63}$")
+_TASK_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_SHA8_RE = re.compile(r"^[0-9a-f]{8}$")
+_MODE_RE = re.compile(r"^0?[0-7]{3,4}$")
+_UUID_SEARCH_RE = re.compile(
+    r"\b([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\b"
+)
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
+
+# Keys forbidden anywhere in a manifest because they indicate embedded secret values.
+_FORBIDDEN_SECRET_KEYS = frozenset({
+    "value",
+    "secret",
+    "secret_value",
+    "token",
+    "password",
+    "passwd",
+    "passphrase",
+    "api_key",
+    "apikey",
+    "private_key",
+    "credential",
+    "credentials",
+    "plaintext",
+    "raw",
+    "raw_value",
+    "base64",
+    "base64_value",
+    "b64",
+    "b64_value",
+    "pem",
+    "key_material",
+    "stdin",
+    "input_value",
+    "auth_token",
+    "access_token",
+    "refresh_token",
+    "client_secret",
+})
+
+# High-confidence secret literal patterns rejected in any manifest string value.
+_SECRET_LITERAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("PEM private key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+    ("NATS user JWT", re.compile(r"-----BEGIN NATS USER JWT-----")),
+    ("NATS seed", re.compile(r"\bS[UAONCX][A-Z2-7]{56}\b")),
+    ("GitHub classic token", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b")),
+    ("GitHub fine-grained PAT", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b")),
+    ("API key prefix", re.compile(r"\bsk-(?:ant|proj|live|test)-[A-Za-z0-9_-]{16,}\b")),
+    ("Slack token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{16,}\b")),
+    ("AWS access key ID", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("Google API key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
+    ("GitLab PAT", re.compile(r"\bglpat-[A-Za-z0-9_-]{16,}\b")),
+    ("npm token", re.compile(r"\bnpm_[A-Za-z0-9]{20,}\b")),
+    ("PyPI token", re.compile(r"\bpypi-[A-Za-z0-9_-]{20,}\b")),
+    ("Bearer token", re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{20,}\b")),
+)
+
+_ROOT_KEYS = frozenset({
+    "version",
+    "task",
+    "description",
+    "reason",
+    "secretspec",
+    "preflight",
+    "secrets",
+    "steps",
+    "postflight",
+    "notify",
+})
+_SECRETSPEC_DEFAULTS_KEYS = frozenset({"backend", "profile", "provider", "cwd", "declarations_file"})
+_NOTIFY_KEYS = frozenset({"agent_id", "repo", "on_failure"})
+_SECRET_ITEM_KEYS = frozenset({
+    "name",
+    "prompt",
+    "source",
+    "file_path",
+    "backend",
+    "profile",
+    "provider",
+    "cwd",
+    "declarations_file",
+    "reason",
+    "verify_declared",
+    "verify_readback",
+    "confirm",
+    "optional",
+    "strip",
+    "min_len",
+    "max_len",
+    "max_file_bytes",
+    "skip_if_present",
+    "expected_sha8",
+    "fix",
+})
+_STEP_KEYS = frozenset({"label", "argv", "cwd", "timeout", "interactive", "fix"})
+_PREFLIGHT_KEYS_BY_KIND: dict[str, frozenset[str]] = {
+    "binary": frozenset({"kind", "label", "name", "fix"}),
+    "path_exists": frozenset({"kind", "label", "path", "type", "readable", "mode", "fix"}),
+    "secret_declared": frozenset({"kind", "label", "name", "backend", "profile", "cwd", "declarations_file", "reason", "fix"}),
+    "secret_present": frozenset({
+        "kind", "label", "name", "backend", "profile", "provider", "cwd", "reason",
+        "expected_sha8", "expected_len", "min_len", "max_len", "fix",
+    }),
+    "command": frozenset({"kind", "label", "argv", "cwd", "timeout", "fix"}),
+}
+_POSTFLIGHT_KEYS_BY_KIND: dict[str, frozenset[str]] = {
+    "secret_present": frozenset({
+        "kind", "label", "name", "backend", "profile", "provider", "cwd", "reason",
+        "expected_sha8", "expected_len", "min_len", "max_len", "fix",
+    }),
+    "file_mode": frozenset({"kind", "label", "path", "mode", "no_follow", "fix"}),
+    "path_exists": frozenset({"kind", "label", "path", "type", "fix"}),
+    "command": frozenset({"kind", "label", "argv", "cwd", "timeout", "fix"}),
+}
+
+
+class StepError(RuntimeError):
+    """Structured failure with a deterministic exit code and optional operator fix hint."""
+
+    def __init__(self, code: int, message: str, *, fix: str | None = None, phase: str | None = None) -> None:
+        super().__init__(message)
+        self.code = code
+        self.fix = fix
+        self.phase = phase
+
+
+@dataclass(frozen=True)
+class Measurement:
+    """One verified post-flight fact (strictly non-secret) and optional operator warning."""
+
+    label: str
+    value: str
+    warning: str | None = None
+
+
+@dataclass(frozen=True)
+class StoredSecretDigest:
+    """Non-secret digest recorded immediately after a secret is written to the vault."""
+
+    spec: dict[str, Any]
+    length: int
+    sha256_digest: bytes
+    sha8_hex: str
+
+
+@dataclass(frozen=True)
+class RunnerConfig:
+    """Trusted CLI / environment configuration for one invocation."""
+
+    dry_run: bool = False
+    timeout: int = DEFAULT_TIMEOUT_SEC
+    notify_agent: str | None = None
+    sudo_secretspec_bin: str | None = None
+    secretspec_bin: str | None = None
+    paseo_bin: str | None = None
+    lead_of_bin: str | None = None
+    report_json: Path | None = None
+
+
+def say(msg: str) -> None:
+    print(msg, flush=True)
+
+
+def die(code: int, msg: str, *, fix: str | None = None) -> NoReturn:
+    print(f"{SCRIPT_NAME}: {msg}", file=sys.stderr, flush=True)
+    if fix:
+        print(f"  fix: {fix}", file=sys.stderr, flush=True)
+    sys.exit(code)
+
+
+def sha8(value: str) -> str:
+    """Return a short non-secret SHA-256 fingerprint prefix (8 lowercase hex chars)."""
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()[:8]
+
+
+def _is_strict_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _sanitize_text(text: str) -> str:
+    return _CTRL_RE.sub(" ", text).strip()
+
+
+def _validate_secret_name(name: Any, *, where: str = "secret name") -> str:
+    if not isinstance(name, str) or not _SECRET_NAME_RE.fullmatch(name):
+        raise StepError(
+            EXIT_USAGE,
+            f"invalid {where} (expected [A-Z][A-Z0-9_]{{1,127}})",
+        )
+    return name
+
+
+def _validate_profile(profile: Any, *, where: str = "profile") -> str:
+    if not isinstance(profile, str) or not _PROFILE_RE.fullmatch(profile):
+        raise StepError(EXIT_USAGE, f"invalid {where}: {profile!r}")
+    return profile
+
+
+def _validate_provider(provider: Any, *, where: str = "provider") -> str:
+    if not isinstance(provider, str) or not _PROVIDER_RE.fullmatch(provider):
+        raise StepError(EXIT_USAGE, f"invalid {where}: {provider!r}")
+    return provider
+
+
+def _validate_backend(backend: Any, *, where: str = "backend") -> str:
+    if not isinstance(backend, str) or backend not in _VALID_BACKENDS:
+        raise StepError(EXIT_USAGE, f"invalid {where}: expected one of {sorted(_VALID_BACKENDS)}, got {backend!r}")
+    return backend
+
+
+def _validate_nonempty_str(val: Any, *, where: str) -> str:
+    if not isinstance(val, str) or not val.strip():
+        raise StepError(EXIT_USAGE, f"{where} must be a non-empty string")
+    if "\x00" in val:
+        raise StepError(EXIT_USAGE, f"{where} must not contain NUL bytes")
+    return val
+
+
+def _validate_argv(argv: Any, *, where: str) -> list[str]:
+    if not isinstance(argv, list) or not argv:
+        raise StepError(EXIT_USAGE, f"{where} must be a non-empty list of strings (never a shell string)")
+    out: list[str] = []
+    for idx, item in enumerate(argv):
+        if not isinstance(item, str) or "\x00" in item:
+            raise StepError(EXIT_USAGE, f"{where}[{idx}] must be a string without NUL bytes")
+        if idx == 0 and not item.strip():
+            raise StepError(EXIT_USAGE, f"{where}[0] must be a non-empty executable name or path")
+        out.append(item)
+    return out
+
+
+def _validate_mode_str(val: Any, *, where: str) -> tuple[str, int]:
+    if not isinstance(val, str) or not _MODE_RE.fullmatch(val):
+        raise StepError(EXIT_USAGE, f"{where} must be an octal permission string like '0600', got {val!r}")
+    parsed = int(val, 8)
+    return f"{parsed:04o}", parsed
+
+
+def _validate_sha8_str(val: Any, *, where: str) -> str:
+    if not isinstance(val, str) or not _SHA8_RE.fullmatch(val):
+        raise StepError(EXIT_USAGE, f"{where} must be 8 lowercase hex characters, got {val!r}")
+    return val
+
+
+def _validate_timeout(val: Any, *, where: str, default: int) -> int:
+    if val is None:
+        return default
+    if not _is_strict_int(val) or val < 1 or val > 3600:
+        raise StepError(EXIT_USAGE, f"{where} must be an integer between 1 and 3600 seconds")
+    return val
+
+
+def validate_agent_id(agent_id: str) -> str:
+    """Accept only canonical UUID strings; reject leading dashes and whitespace."""
+    if not isinstance(agent_id, str) or agent_id != agent_id.strip() or agent_id.startswith("-"):
+        raise StepError(EXIT_USAGE, f"invalid Paseo agent id: {agent_id!r}")
+    try:
+        parsed = uuid.UUID(agent_id)
+    except ValueError:
+        raise StepError(EXIT_USAGE, f"invalid Paseo agent id (not a UUID): {agent_id!r}") from None
+    if str(parsed) != agent_id.lower():
+        raise StepError(EXIT_USAGE, f"non-canonical Paseo agent id: {agent_id!r}")
+    return str(parsed)
+
+
+def _scan_manifest_for_secrets(obj: Any, path: str = "$") -> None:
+    """Fail closed if any manifest key or string value carries secret material."""
+    if isinstance(obj, dict):
+        for raw_key, val in obj.items():
+            if not isinstance(raw_key, str):
+                raise StepError(EXIT_USAGE, f"manifest keys must be strings at {path}")
+            norm_key = raw_key.strip().lower().replace("-", "_")
+            if norm_key in _FORBIDDEN_SECRET_KEYS:
+                raise StepError(
+                    EXIT_USAGE,
+                    f"manifest must not contain secret values (forbidden key {raw_key!r} at {path})",
+                    fix="remove secret values from the manifest; collect secrets at runtime via getpass or file_base64",
+                )
+            _scan_manifest_for_secrets(val, f"{path}.{raw_key}")
+    elif isinstance(obj, list):
+        for idx, item in enumerate(obj):
+            _scan_manifest_for_secrets(item, f"{path}[{idx}]")
+    elif isinstance(obj, str):
+        if "\x00" in obj:
+            raise StepError(EXIT_USAGE, f"manifest string at {path} contains a NUL byte")
+        for label, pat in _SECRET_LITERAL_PATTERNS:
+            if pat.search(obj):
+                raise StepError(
+                    EXIT_USAGE,
+                    f"manifest must not contain secret values (detected {label} pattern at {path})",
+                    fix="remove literal secrets from the manifest; pass only non-secret names, paths, and sha8 fingerprints",
+                )
+
+
+def _reject_unknown_keys(obj: dict[str, Any], allowed: frozenset[str], *, where: str) -> None:
+    extra = sorted(set(obj.keys()) - allowed)
+    if extra:
+        raise StepError(EXIT_USAGE, f"unexpected key(s) in {where}: {', '.join(extra)}")
+
+
+def _read_regular_file_bounded(
+    path: Path,
+    *,
+    max_bytes: int,
+    check_manifest_perms: bool = False,
+    error_code: int = EXIT_USAGE,
+    label: str = "file",
+) -> bytes:
+    """Open a regular non-symlink file safely (O_NOFOLLOW + fstat) with a hard byte cap."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    fd = -1
+    open_err: str | None = None
+    try:
+        fd = os.open(str(path), flags)
+    except OSError as exc:
+        open_err = type(exc).__name__
+    if open_err is not None or fd < 0:
+        raise StepError(
+            error_code,
+            f"cannot open {label} {path} ({open_err or 'unknown'}; symlinks are refused)",
+            fix=f"verify {path} exists as a regular readable file",
+        )
+    try:
+        try:
+            st = os.fstat(fd)
+        except OSError as exc:
+            raise StepError(error_code, f"cannot stat {label} {path} ({type(exc).__name__})") from None
+        if not stat.S_ISREG(st.st_mode):
+            raise StepError(error_code, f"{label} {path} must be a regular file")
+        if check_manifest_perms:
+            mode = stat.S_IMODE(st.st_mode)
+            if (mode & 0o022) != 0:
+                raise StepError(
+                    EXIT_USAGE,
+                    f"refusing group/world-writable manifest {path} (mode {oct(mode)})",
+                    fix=f"chmod 0600 {path}",
+                )
+            if hasattr(os, "geteuid") and os.geteuid() != 0 and st.st_uid != os.geteuid():
+                raise StepError(
+                    EXIT_USAGE,
+                    f"refusing manifest {path} not owned by current user (uid {st.st_uid} != {os.geteuid()})",
+                    fix="copy the manifest into a private user-owned file with mode 0600",
+                )
+        if st.st_size > max_bytes:
+            raise StepError(
+                error_code,
+                f"{label} {path} exceeds size limit ({st.st_size} > {max_bytes} bytes)",
+            )
+        chunks: list[bytes] = []
+        total = 0
+        try:
+            while True:
+                chunk = os.read(fd, min(65536, max_bytes - total + 1))
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise StepError(
+                        error_code,
+                        f"{label} {path} exceeds size limit (> {max_bytes} bytes)",
+                    )
+                chunks.append(chunk)
+        except OSError as exc:
+            raise StepError(error_code, f"failed reading {label} {path} ({type(exc).__name__})") from None
+        return b"".join(chunks)
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _validate_secret_check_bounds(
+    entry: dict[str, Any],
+    *,
+    where: str,
+) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    if "expected_sha8" in entry and entry["expected_sha8"] is not None:
+        out["expected_sha8"] = _validate_sha8_str(entry["expected_sha8"], where=f"{where}.expected_sha8")
+    if "expected_len" in entry and entry["expected_len"] is not None:
+        if not _is_strict_int(entry["expected_len"]) or entry["expected_len"] < 1:
+            raise StepError(EXIT_USAGE, f"{where}.expected_len must be a positive integer")
+        out["expected_len"] = entry["expected_len"]
+    if "min_len" in entry and entry["min_len"] is not None:
+        if not _is_strict_int(entry["min_len"]) or entry["min_len"] < 1:
+            raise StepError(EXIT_USAGE, f"{where}.min_len must be a positive integer")
+        out["min_len"] = entry["min_len"]
+    if "max_len" in entry and entry["max_len"] is not None:
+        if not _is_strict_int(entry["max_len"]) or entry["max_len"] < 1:
+            raise StepError(EXIT_USAGE, f"{where}.max_len must be a positive integer")
+        out["max_len"] = entry["max_len"]
+    if "min_len" in out and "max_len" in out and out["min_len"] > out["max_len"]:
+        raise StepError(EXIT_USAGE, f"{where}: min_len ({out['min_len']}) exceeds max_len ({out['max_len']})")
+    return out
+
+
+def _normalize_optional_path(val: Any, *, where: str) -> str | None:
+    if val is None:
+        return None
+    text = _validate_nonempty_str(val, where=where)
+    return str(Path(text).expanduser())
+
+
+def load_and_validate_manifest(path: Path, *, default_timeout: int = DEFAULT_TIMEOUT_SEC) -> dict[str, Any]:
+    """Load, permission-check, secret-scan, and strictly validate a JSON task manifest."""
+    raw_bytes = _read_regular_file_bounded(
+        path,
+        max_bytes=MAX_MANIFEST_BYTES,
+        check_manifest_perms=True,
+        error_code=EXIT_USAGE,
+        label="manifest",
+    )
+    try:
+        doc = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise StepError(
+            EXIT_USAGE,
+            f"invalid JSON in manifest {path} ({type(exc).__name__})",
+            fix=f"verify {path} is valid UTF-8 JSON",
+        ) from None
+    if not isinstance(doc, dict):
+        raise StepError(EXIT_USAGE, f"manifest {path} must be a JSON object")
+
+    _scan_manifest_for_secrets(doc)
+    _reject_unknown_keys(doc, _ROOT_KEYS, where="manifest root")
+
+    version = doc.get("version")
+    if not _is_strict_int(version) or version != SCHEMA_VERSION:
+        raise StepError(EXIT_USAGE, f"manifest version must be {SCHEMA_VERSION}, got {version!r}")
+
+    task = doc.get("task")
+    if not isinstance(task, str) or not _TASK_RE.fullmatch(task):
+        raise StepError(EXIT_USAGE, f"manifest.task must match [A-Za-z0-9][A-Za-z0-9._-]{{0,127}}, got {task!r}")
+
+    description = doc.get("description")
+    if description is not None:
+        description = _sanitize_text(_validate_nonempty_str(description, where="manifest.description"))
+
+    default_reason = doc.get("reason")
+    if default_reason is not None:
+        default_reason = _sanitize_text(_validate_nonempty_str(default_reason, where="manifest.reason"))
+    else:
+        default_reason = f"{SCRIPT_NAME}: {task}"
+
+    ss_defaults_raw = doc.get("secretspec") or {}
+    if not isinstance(ss_defaults_raw, dict):
+        raise StepError(EXIT_USAGE, "manifest.secretspec must be a JSON object")
+    _reject_unknown_keys(ss_defaults_raw, _SECRETSPEC_DEFAULTS_KEYS, where="manifest.secretspec")
+    default_backend = _validate_backend(
+        ss_defaults_raw.get("backend", "sudo-secretspec"),
+        where="manifest.secretspec.backend",
+    )
+    default_profile = _validate_profile(
+        ss_defaults_raw.get("profile", "default"),
+        where="manifest.secretspec.profile",
+    )
+    default_provider = (
+        _validate_provider(ss_defaults_raw["provider"], where="manifest.secretspec.provider")
+        if ss_defaults_raw.get("provider") is not None
+        else None
+    )
+    default_cwd = _normalize_optional_path(ss_defaults_raw.get("cwd"), where="manifest.secretspec.cwd")
+    default_decl_file = _normalize_optional_path(
+        ss_defaults_raw.get("declarations_file"),
+        where="manifest.secretspec.declarations_file",
+    )
+
+    # Validate preflight entries.
+    preflight_raw = doc.get("preflight", [])
+    if not isinstance(preflight_raw, list):
+        raise StepError(EXIT_USAGE, "manifest.preflight must be a list")
+    preflight: list[dict[str, Any]] = []
+    for idx, item in enumerate(preflight_raw):
+        where = f"manifest.preflight[{idx}]"
+        if not isinstance(item, dict):
+            raise StepError(EXIT_USAGE, f"{where} must be a JSON object")
+        kind = item.get("kind")
+        if not isinstance(kind, str) or kind not in _VALID_PREFLIGHT_KINDS:
+            raise StepError(EXIT_USAGE, f"{where}.kind must be one of {sorted(_VALID_PREFLIGHT_KINDS)}")
+        _reject_unknown_keys(item, _PREFLIGHT_KEYS_BY_KIND[kind], where=where)
+        label = _sanitize_text(_validate_nonempty_str(item.get("label", f"{kind}-{idx}"), where=f"{where}.label"))
+        fix = _sanitize_text(_validate_nonempty_str(item["fix"], where=f"{where}.fix")) if item.get("fix") is not None else None
+        norm: dict[str, Any] = {"kind": kind, "label": label, "fix": fix}
+        if kind == "binary":
+            norm["name"] = _validate_nonempty_str(item.get("name"), where=f"{where}.name")
+        elif kind == "path_exists":
+            norm["path"] = _normalize_optional_path(item.get("path"), where=f"{where}.path")
+            if norm["path"] is None:
+                raise StepError(EXIT_USAGE, f"{where}.path is required")
+            ptype = item.get("type")
+            if ptype is not None and ptype not in ("file", "dir"):
+                raise StepError(EXIT_USAGE, f"{where}.type must be 'file' or 'dir'")
+            norm["type"] = ptype
+            readable = item.get("readable", False)
+            if not isinstance(readable, bool):
+                raise StepError(EXIT_USAGE, f"{where}.readable must be boolean")
+            norm["readable"] = readable
+            if item.get("mode") is not None:
+                norm["mode_str"], norm["mode_int"] = _validate_mode_str(item["mode"], where=f"{where}.mode")
+            else:
+                norm["mode_str"], norm["mode_int"] = None, None
+        elif kind == "secret_declared":
+            norm["name"] = _validate_secret_name(item.get("name"), where=f"{where}.name")
+            norm["backend"] = _validate_backend(item.get("backend", default_backend), where=f"{where}.backend")
+            norm["profile"] = _validate_profile(item.get("profile", default_profile), where=f"{where}.profile")
+            norm["cwd"] = _normalize_optional_path(item.get("cwd"), where=f"{where}.cwd") or default_cwd
+            norm["declarations_file"] = (
+                _normalize_optional_path(item.get("declarations_file"), where=f"{where}.declarations_file")
+                or default_decl_file
+            )
+            norm["reason"] = (
+                _sanitize_text(_validate_nonempty_str(item["reason"], where=f"{where}.reason"))
+                if item.get("reason") is not None
+                else default_reason
+            )
+        elif kind == "secret_present":
+            norm["name"] = _validate_secret_name(item.get("name"), where=f"{where}.name")
+            norm["backend"] = _validate_backend(item.get("backend", default_backend), where=f"{where}.backend")
+            norm["profile"] = _validate_profile(item.get("profile", default_profile), where=f"{where}.profile")
+            norm["provider"] = (
+                _validate_provider(item["provider"], where=f"{where}.provider")
+                if item.get("provider") is not None
+                else default_provider
+            )
+            norm["cwd"] = _normalize_optional_path(item.get("cwd"), where=f"{where}.cwd") or default_cwd
+            norm["reason"] = (
+                _sanitize_text(_validate_nonempty_str(item["reason"], where=f"{where}.reason"))
+                if item.get("reason") is not None
+                else default_reason
+            )
+            norm.update(_validate_secret_check_bounds(item, where=where))
+        elif kind == "command":
+            norm["argv"] = _validate_argv(item.get("argv"), where=f"{where}.argv")
+            norm["cwd"] = _normalize_optional_path(item.get("cwd"), where=f"{where}.cwd")
+            norm["timeout"] = _validate_timeout(item.get("timeout"), where=f"{where}.timeout", default=default_timeout)
+        preflight.append(norm)
+
+    # Validate secret-entry targets.
+    secrets_raw = doc.get("secrets", [])
+    if not isinstance(secrets_raw, list):
+        raise StepError(EXIT_USAGE, "manifest.secrets must be a list")
+    secrets_list: list[dict[str, Any]] = []
+    seen_targets: set[tuple[str, str, str | None, str]] = set()
+    for idx, item in enumerate(secrets_raw):
+        where = f"manifest.secrets[{idx}]"
+        if not isinstance(item, dict):
+            raise StepError(EXIT_USAGE, f"{where} must be a JSON object")
+        _reject_unknown_keys(item, _SECRET_ITEM_KEYS, where=where)
+        name = _validate_secret_name(item.get("name"), where=f"{where}.name")
+        source = item.get("source", "getpass")
+        if not isinstance(source, str) or source not in _VALID_SOURCES:
+            raise StepError(EXIT_USAGE, f"{where}.source must be one of {sorted(_VALID_SOURCES)}")
+        backend = _validate_backend(item.get("backend", default_backend), where=f"{where}.backend")
+        profile = _validate_profile(item.get("profile", default_profile), where=f"{where}.profile")
+        provider = (
+            _validate_provider(item["provider"], where=f"{where}.provider")
+            if item.get("provider") is not None
+            else default_provider
+        )
+        cwd = _normalize_optional_path(item.get("cwd"), where=f"{where}.cwd") or default_cwd
+        decl_file = (
+            _normalize_optional_path(item.get("declarations_file"), where=f"{where}.declarations_file")
+            or default_decl_file
+        )
+        target_key = (backend, profile, cwd, name)
+        if target_key in seen_targets:
+            raise StepError(EXIT_USAGE, f"duplicate secret target {name} for backend={backend} profile={profile}")
+        seen_targets.add(target_key)
+
+        file_path = _normalize_optional_path(item.get("file_path"), where=f"{where}.file_path")
+        if file_path is not None and source == "getpass":
+            raise StepError(EXIT_USAGE, f"{where}.file_path is only valid for source='file_base64' or 'file'")
+
+        prompt = (
+            _sanitize_text(_validate_nonempty_str(item["prompt"], where=f"{where}.prompt"))
+            if item.get("prompt") is not None
+            else (
+                f"Enter secret for {name}"
+                if source == "getpass"
+                else f"Path to file for {name}"
+            )
+        )
+        reason = (
+            _sanitize_text(_validate_nonempty_str(item["reason"], where=f"{where}.reason"))
+            if item.get("reason") is not None
+            else f"{default_reason} ({name})"
+        )
+
+        bool_fields = {
+            "verify_declared": True,
+            "verify_readback": True,
+            "confirm": False,
+            "optional": False,
+            "strip": False,
+            "skip_if_present": False,
+        }
+        parsed_bools: dict[str, bool] = {}
+        for key, default_val in bool_fields.items():
+            val = item.get(key, default_val)
+            if not isinstance(val, bool):
+                raise StepError(EXIT_USAGE, f"{where}.{key} must be boolean")
+            parsed_bools[key] = val
+
+        if parsed_bools["confirm"] and source != "getpass":
+            raise StepError(EXIT_USAGE, f"{where}.confirm is only valid for source='getpass'")
+
+        min_len = item.get("min_len", 1)
+        if not _is_strict_int(min_len) or min_len < 1:
+            raise StepError(EXIT_USAGE, f"{where}.min_len must be a positive integer")
+        max_len = item.get("max_len")
+        if max_len is not None and (not _is_strict_int(max_len) or max_len < min_len):
+            raise StepError(EXIT_USAGE, f"{where}.max_len must be an integer >= min_len")
+        max_file_bytes = item.get("max_file_bytes", DEFAULT_MAX_FILE_BYTES)
+        if not _is_strict_int(max_file_bytes) or max_file_bytes < 1 or max_file_bytes > HARD_MAX_FILE_BYTES:
+            raise StepError(EXIT_USAGE, f"{where}.max_file_bytes must be between 1 and {HARD_MAX_FILE_BYTES}")
+        expected_sha8 = (
+            _validate_sha8_str(item["expected_sha8"], where=f"{where}.expected_sha8")
+            if item.get("expected_sha8") is not None
+            else None
+        )
+        fix = _sanitize_text(_validate_nonempty_str(item["fix"], where=f"{where}.fix")) if item.get("fix") is not None else None
+
+        secrets_list.append({
+            "name": name,
+            "prompt": prompt,
+            "source": source,
+            "file_path": file_path,
+            "backend": backend,
+            "profile": profile,
+            "provider": provider,
+            "cwd": cwd,
+            "declarations_file": decl_file,
+            "reason": reason,
+            "min_len": min_len,
+            "max_len": max_len,
+            "max_file_bytes": max_file_bytes,
+            "expected_sha8": expected_sha8,
+            "fix": fix,
+            **parsed_bools,
+        })
+
+    # Validate non-secret local steps.
+    steps_raw = doc.get("steps", [])
+    if not isinstance(steps_raw, list):
+        raise StepError(EXIT_USAGE, "manifest.steps must be a list")
+    steps: list[dict[str, Any]] = []
+    for idx, item in enumerate(steps_raw):
+        where = f"manifest.steps[{idx}]"
+        if not isinstance(item, dict):
+            raise StepError(EXIT_USAGE, f"{where} must be a JSON object")
+        _reject_unknown_keys(item, _STEP_KEYS, where=where)
+        label = _sanitize_text(_validate_nonempty_str(item.get("label"), where=f"{where}.label"))
+        argv = _validate_argv(item.get("argv"), where=f"{where}.argv")
+        cwd = _normalize_optional_path(item.get("cwd"), where=f"{where}.cwd")
+        timeout = _validate_timeout(item.get("timeout"), where=f"{where}.timeout", default=default_timeout)
+        interactive = item.get("interactive", False)
+        if not isinstance(interactive, bool):
+            raise StepError(EXIT_USAGE, f"{where}.interactive must be boolean")
+        fix = _sanitize_text(_validate_nonempty_str(item["fix"], where=f"{where}.fix")) if item.get("fix") is not None else None
+        steps.append({
+            "label": label,
+            "argv": argv,
+            "cwd": cwd,
+            "timeout": timeout,
+            "interactive": interactive,
+            "fix": fix,
+        })
+
+    # Validate postflight entries.
+    postflight_raw = doc.get("postflight", [])
+    if not isinstance(postflight_raw, list):
+        raise StepError(EXIT_USAGE, "manifest.postflight must be a list")
+    postflight: list[dict[str, Any]] = []
+    for idx, item in enumerate(postflight_raw):
+        where = f"manifest.postflight[{idx}]"
+        if not isinstance(item, dict):
+            raise StepError(EXIT_USAGE, f"{where} must be a JSON object")
+        kind = item.get("kind")
+        if not isinstance(kind, str) or kind not in _VALID_POSTFLIGHT_KINDS:
+            raise StepError(EXIT_USAGE, f"{where}.kind must be one of {sorted(_VALID_POSTFLIGHT_KINDS)}")
+        _reject_unknown_keys(item, _POSTFLIGHT_KEYS_BY_KIND[kind], where=where)
+        label = _sanitize_text(_validate_nonempty_str(item.get("label", f"{kind}-{idx}"), where=f"{where}.label"))
+        fix = _sanitize_text(_validate_nonempty_str(item["fix"], where=f"{where}.fix")) if item.get("fix") is not None else None
+        norm = {"kind": kind, "label": label, "fix": fix}
+        if kind == "secret_present":
+            norm["name"] = _validate_secret_name(item.get("name"), where=f"{where}.name")
+            norm["backend"] = _validate_backend(item.get("backend", default_backend), where=f"{where}.backend")
+            norm["profile"] = _validate_profile(item.get("profile", default_profile), where=f"{where}.profile")
+            norm["provider"] = (
+                _validate_provider(item["provider"], where=f"{where}.provider")
+                if item.get("provider") is not None
+                else default_provider
+            )
+            norm["cwd"] = _normalize_optional_path(item.get("cwd"), where=f"{where}.cwd") or default_cwd
+            norm["reason"] = (
+                _sanitize_text(_validate_nonempty_str(item["reason"], where=f"{where}.reason"))
+                if item.get("reason") is not None
+                else default_reason
+            )
+            norm.update(_validate_secret_check_bounds(item, where=where))
+        elif kind == "file_mode":
+            norm["path"] = _normalize_optional_path(item.get("path"), where=f"{where}.path")
+            if norm["path"] is None:
+                raise StepError(EXIT_USAGE, f"{where}.path is required")
+            norm["mode_str"], norm["mode_int"] = _validate_mode_str(item.get("mode"), where=f"{where}.mode")
+            no_follow = item.get("no_follow", True)
+            if not isinstance(no_follow, bool):
+                raise StepError(EXIT_USAGE, f"{where}.no_follow must be boolean")
+            norm["no_follow"] = no_follow
+        elif kind == "path_exists":
+            norm["path"] = _normalize_optional_path(item.get("path"), where=f"{where}.path")
+            if norm["path"] is None:
+                raise StepError(EXIT_USAGE, f"{where}.path is required")
+            ptype = item.get("type")
+            if ptype is not None and ptype not in ("file", "dir"):
+                raise StepError(EXIT_USAGE, f"{where}.type must be 'file' or 'dir'")
+            norm["type"] = ptype
+        elif kind == "command":
+            norm["argv"] = _validate_argv(item.get("argv"), where=f"{where}.argv")
+            norm["cwd"] = _normalize_optional_path(item.get("cwd"), where=f"{where}.cwd")
+            norm["timeout"] = _validate_timeout(item.get("timeout"), where=f"{where}.timeout", default=default_timeout)
+        postflight.append(norm)
+
+    # Validate optional notify section.
+    notify_raw = doc.get("notify")
+    notify: dict[str, Any] = {"agent_id": None, "repo": None, "on_failure": False}
+    if notify_raw is not None:
+        if not isinstance(notify_raw, dict):
+            raise StepError(EXIT_USAGE, "manifest.notify must be a JSON object")
+        _reject_unknown_keys(notify_raw, _NOTIFY_KEYS, where="manifest.notify")
+        if notify_raw.get("agent_id") is not None:
+            notify["agent_id"] = validate_agent_id(notify_raw["agent_id"])
+        if notify_raw.get("repo") is not None:
+            repo = notify_raw["repo"]
+            if not isinstance(repo, str) or not _REPO_RE.fullmatch(repo):
+                raise StepError(EXIT_USAGE, f"invalid manifest.notify.repo: {repo!r}")
+            notify["repo"] = repo
+        on_failure = notify_raw.get("on_failure", False)
+        if not isinstance(on_failure, bool):
+            raise StepError(EXIT_USAGE, "manifest.notify.on_failure must be boolean")
+        notify["on_failure"] = on_failure
+
+    return {
+        "version": version,
+        "task": task,
+        "description": description,
+        "reason": default_reason,
+        "preflight": preflight,
+        "secrets": secrets_list,
+        "steps": steps,
+        "postflight": postflight,
+        "notify": notify,
+    }
+
+
+def _find_executable(candidates: Sequence[str | None]) -> str | None:
+    for candidate in candidates:
+        if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+def resolve_backend_bin(backend: str, config: RunnerConfig) -> str:
+    """Resolve `sudo-secretspec` or `secretspec` executable via explicit override or standard paths."""
+    _validate_backend(backend)
+    if backend == "sudo-secretspec":
+        override = config.sudo_secretspec_bin or os.environ.get(ENV_SUDO_SECRETSPEC_BIN)
+        candidates = (
+            [override]
+            if override
+            else [
+                shutil.which("sudo-secretspec"),
+                "/usr/local/bin/sudo-secretspec",
+                "/opt/homebrew/bin/sudo-secretspec",
+                "/run/current-system/sw/bin/sudo-secretspec",
+            ]
+        )
+        exe = _find_executable(candidates)
+        if exe:
+            return exe
+        raise StepError(
+            EXIT_PREFLIGHT,
+            "sudo-secretspec executable not found",
+            fix="install sudo-secretspec or pass --sudo-secretspec-bin PATH",
+            phase="preflight",
+        )
+
+    override = config.secretspec_bin or os.environ.get(ENV_SECRETSPEC_BIN)
+    candidates = (
+        [override]
+        if override
+        else [
+            shutil.which("secretspec"),
+            str(Path.home() / ".local" / "bin" / "secretspec"),
+            str(Path.home() / ".cargo" / "bin" / "secretspec"),
+            "/usr/local/bin/secretspec",
+            "/opt/homebrew/bin/secretspec",
+            "/run/current-system/sw/bin/secretspec",
+        ]
+    )
+    exe = _find_executable(candidates)
+    if exe:
+        return exe
+    raise StepError(
+        EXIT_PREFLIGHT,
+        "secretspec executable not found",
+        fix="install secretspec or pass --secretspec-bin PATH",
+        phase="preflight",
+    )
+
+
+def _strip_single_trailing_newline(raw: bytes) -> bytes:
+    """Strip at most one broker framing LF while preserving payload CR and whitespace."""
+    if raw.endswith(b"\n"):
+        return raw[:-1]
+    return raw
+
+
+def _parse_declared_names(toml_text: str, profile: str) -> frozenset[str]:
+    """Extract exact declared secret names for `profile` using a real TOML parser (fail-closed)."""
+    if tomllib is None:
+        raise StepError(
+            EXIT_PREFLIGHT,
+            "cannot parse secretspec declarations without a real TOML parser (Python 3.11+ tomllib or tomli)",
+            fix="run under Python 3.11+ or install tomli (`uv run --with tomli ...`)",
+            phase="preflight",
+        )
+    doc = tomllib.loads(toml_text)
+    profiles = doc.get("profiles")
+    if not isinstance(profiles, dict):
+        return frozenset()
+    prof_table = profiles.get(profile)
+    if not isinstance(prof_table, dict):
+        return frozenset()
+    return frozenset(k for k in prof_table.keys() if isinstance(k, str) and _SECRET_NAME_RE.fullmatch(k))
+
+
+def _load_declared_names(
+    backend: str,
+    *,
+    reason: str,
+    profile: str,
+    cwd: str | None,
+    declarations_file: str | None,
+    config: RunnerConfig,
+    cache: dict[tuple[str, str, str | None, str | None], frozenset[str]],
+) -> frozenset[str]:
+    """Read and cache exact declared secret names for a backend/profile."""
+    cache_key = (backend, profile, cwd, declarations_file)
+    if cache_key in cache:
+        return cache[cache_key]
+
+    if backend == "sudo-secretspec":
+        exe = resolve_backend_bin("sudo-secretspec", config)
+        err_kind: str | None = None
+        res: subprocess.CompletedProcess[bytes] | None = None
+        try:
+            res = subprocess.run(
+                [exe, "export-declarations", "--reason", reason],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=config.timeout,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            err_kind = type(exc).__name__
+        if err_kind is not None or res is None:
+            raise StepError(
+                EXIT_PREFLIGHT,
+                f"failed to read vault declarations via sudo-secretspec ({err_kind or 'unknown'})",
+                fix="verify sudo-secretspec health and broker connectivity",
+                phase="preflight",
+            )
+        if res.returncode != 0:
+            raise StepError(
+                EXIT_PREFLIGHT,
+                f"sudo-secretspec export-declarations exited {res.returncode}",
+                fix="verify sudo-secretspec health and declarations store",
+                phase="preflight",
+            )
+        parse_err: str | None = None
+        names: frozenset[str] = frozenset()
+        try:
+            text = (res.stdout or b"").decode("utf-8")
+            names = _parse_declared_names(text, profile)
+        except (UnicodeDecodeError, ValueError) as exc:
+            parse_err = type(exc).__name__
+        if parse_err is not None:
+            raise StepError(
+                EXIT_PREFLIGHT,
+                f"sudo-secretspec export-declarations returned unreadable TOML ({parse_err})",
+                fix="verify sudo-secretspec declarations manifest syntax",
+                phase="preflight",
+            )
+        cache[cache_key] = names
+        return names
+
+    # Non-sudo `secretspec`: read declarations directly from declarations_file or <cwd>/secretspec.toml.
+    decl_path = Path(declarations_file) if declarations_file else (Path(cwd) / "secretspec.toml" if cwd else Path("secretspec.toml"))
+    raw = _read_regular_file_bounded(
+        decl_path,
+        max_bytes=MAX_MANIFEST_BYTES,
+        check_manifest_perms=False,
+        error_code=EXIT_PREFLIGHT,
+        label="secretspec declarations file",
+    )
+    parse_err = None
+    names = frozenset()
+    try:
+        names = _parse_declared_names(raw.decode("utf-8"), profile)
+    except (UnicodeDecodeError, ValueError) as exc:
+        parse_err = type(exc).__name__
+    if parse_err is not None:
+        raise StepError(
+            EXIT_PREFLIGHT,
+            f"secretspec declarations file {decl_path} is unreadable TOML ({parse_err})",
+            fix=f"verify TOML syntax in {decl_path}",
+            phase="preflight",
+        )
+    cache[cache_key] = names
+    return names
+
+
+def assert_declared(
+    name: str,
+    *,
+    backend: str,
+    reason: str,
+    profile: str,
+    cwd: str | None,
+    declarations_file: str | None,
+    config: RunnerConfig,
+    cache: dict[tuple[str, str, str | None, str | None], frozenset[str]],
+    fix: str | None = None,
+) -> None:
+    """Fail preflight (EXIT_PREFLIGHT) if `name` is not an exact declared entry in `profile`."""
+    _validate_secret_name(name)
+    declared = _load_declared_names(
+        backend,
+        reason=reason,
+        profile=profile,
+        cwd=cwd,
+        declarations_file=declarations_file,
+        config=config,
+        cache=cache,
+    )
+    if name not in declared:
+        default_fix = (
+            f'sudo-secretspec add {name} --optional --description "..." --reason "..."'
+            if backend == "sudo-secretspec"
+            else f"declare {name} under [profiles.{profile}] in secretspec.toml"
+        )
+        raise StepError(
+            EXIT_PREFLIGHT,
+            f"{name} is not declared in {backend} profile {profile!r}",
+            fix=fix or default_fix,
+            phase="preflight",
+        )
+
+
+def _secretspec_argv(
+    exe: str,
+    backend: str,
+    action: str,
+    name: str,
+    *,
+    reason: str,
+    profile: str,
+    provider: str | None,
+) -> list[str]:
+    if backend == "sudo-secretspec":
+        return [exe, action, name, "--reason", reason]
+    argv = [exe]
+    if profile != "default":
+        argv.extend(["--profile", profile])
+    if provider is not None:
+        argv.extend(["--provider", provider])
+    argv.extend([action, name])
+    return argv
+
+
+def vault_get(
+    backend: str,
+    name: str,
+    *,
+    reason: str,
+    profile: str = "default",
+    provider: str | None = None,
+    cwd: str | None = None,
+    config: RunnerConfig,
+    error_code: int = EXIT_PREFLIGHT,
+    phase: str = "preflight",
+    fix: str | None = None,
+) -> str:
+    """Read one UTF-8 secret into process memory (stdin=/dev/null, stderr=/dev/null, detached errors)."""
+    _validate_secret_name(name)
+    exe = resolve_backend_bin(backend, config)
+    argv = _secretspec_argv(exe, backend, "get", name, reason=reason, profile=profile, provider=provider)
+    err_kind: str | None = None
+    res: subprocess.CompletedProcess[bytes] | None = None
+    try:
+        res = subprocess.run(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            cwd=cwd if backend == "secretspec" else None,
+            timeout=config.timeout,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        err_kind = type(exc).__name__
+    if err_kind is not None or res is None:
+        raise StepError(
+            error_code,
+            f"failed to read {name} via {backend} ({err_kind or 'unknown'})",
+            fix=fix or f"verify {backend} health and that {name} is declared/set",
+            phase=phase,
+        )
+    if res.returncode != 0:
+        raise StepError(
+            error_code,
+            f"{backend} get {name} exited {res.returncode}",
+            fix=fix or f"declare and set {name} via {backend} before re-running",
+            phase=phase,
+        )
+    raw = _strip_single_trailing_newline(res.stdout or b"")
+    decode_failed = False
+    val = ""
+    try:
+        val = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        decode_failed = True
+    if decode_failed:
+        raise StepError(
+            error_code,
+            f"{name} returned non-UTF-8 bytes from {backend}",
+            fix=fix or f"verify {name} is stored as valid UTF-8 text",
+            phase=phase,
+        )
+    if not val:
+        raise StepError(
+            error_code,
+            f"{name} is declared but empty in {backend}",
+            fix=fix or f"populate {name} via {backend} set {name}",
+            phase=phase,
+        )
+    return val
+
+
+def vault_set(
+    backend: str,
+    name: str,
+    value: str,
+    *,
+    reason: str,
+    profile: str = "default",
+    provider: str | None = None,
+    cwd: str | None = None,
+    config: RunnerConfig,
+    dry_run: bool = False,
+    fix: str | None = None,
+) -> tuple[int, bytes, str]:
+    """Store one UTF-8 secret via stdin only (never argv, temp file, or logs); returns (len, sha256, sha8)."""
+    _validate_secret_name(name)
+    if not isinstance(value, str) or not value:
+        raise StepError(EXIT_STORE, f"refusing to store empty value for {name}", phase="secrets")
+    if value != value.strip() or "\x00" in value:
+        raise StepError(
+            EXIT_USAGE,
+            f"refusing to store {name}: leading/trailing whitespace or NUL would not round-trip via piped {backend} set",
+            fix="re-enter the value without leading/trailing whitespace or set strip=true in the manifest",
+            phase="secrets",
+        )
+    encoded = value.encode("utf-8")
+    digest = hashlib.sha256(encoded).digest()
+    fingerprint = digest.hex()[:8]
+    val_len = len(value)
+
+    if dry_run:
+        say(f"  [dry-run] vault ({backend}): would store {name} ({val_len} chars, sha8 {fingerprint})")
+        return val_len, digest, fingerprint
+
+    exe = resolve_backend_bin(backend, config)
+    argv = _secretspec_argv(exe, backend, "set", name, reason=reason, profile=profile, provider=provider)
+    err_kind: str | None = None
+    res: subprocess.CompletedProcess[bytes] | None = None
+    try:
+        res = subprocess.run(
+            argv,
+            input=encoded,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            cwd=cwd if backend == "secretspec" else None,
+            timeout=config.timeout,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        err_kind = type(exc).__name__
+    if err_kind is not None or res is None:
+        raise StepError(
+            EXIT_STORE,
+            f"storing {name} via {backend} failed ({err_kind or 'unknown'})",
+            fix=fix or f"verify {backend} health and retry",
+            phase="secrets",
+        )
+    if res.returncode != 0:
+        default_fix = (
+            f"ensure {name} is declared (`sudo-secretspec add {name} --optional ...`) and retry"
+            if backend == "sudo-secretspec"
+            else f"ensure {name} is declared in secretspec.toml and retry"
+        )
+        raise StepError(
+            EXIT_STORE,
+            f"{backend} set {name} exited {res.returncode}",
+            fix=fix or default_fix,
+            phase="secrets",
+        )
+    say(f"  vault ({backend}): stored {name} ({val_len} chars, sha8 {fingerprint})")
+    return val_len, digest, fingerprint
+
+
+def _validate_secret_value(val: str, spec: dict[str, Any]) -> str:
+    """Apply optional strip, whitespace/NUL safety, length bounds, and optional sha8 check."""
+    name = spec["name"]
+    if "\x00" in val:
+        raise StepError(
+            EXIT_USAGE,
+            f"refusing value for {name}: contains NUL byte",
+            phase="secrets",
+        )
+    if spec["strip"]:
+        val = val.strip()
+    if not val:
+        raise StepError(
+            EXIT_USAGE,
+            f"refusing empty value for {name}",
+            phase="secrets",
+        )
+    if val != val.strip():
+        raise StepError(
+            EXIT_USAGE,
+            f"refusing value for {name}: leading or trailing whitespace would not round-trip via piped set",
+            fix="re-run without outer whitespace or set strip=true in the manifest",
+            phase="secrets",
+        )
+    if len(val) < spec["min_len"]:
+        raise StepError(
+            EXIT_USAGE,
+            f"value for {name} is too short (len={len(val)} < min_len={spec['min_len']})",
+            phase="secrets",
+        )
+    if spec["max_len"] is not None and len(val) > spec["max_len"]:
+        raise StepError(
+            EXIT_USAGE,
+            f"value for {name} exceeds max_len (len={len(val)} > max_len={spec['max_len']})",
+            phase="secrets",
+        )
+    if spec["expected_sha8"] is not None and sha8(val) != spec["expected_sha8"]:
+        raise StepError(
+            EXIT_USAGE,
+            f"value for {name} sha8 mismatch (got {sha8(val)}, expected {spec['expected_sha8']})",
+            fix=spec.get("fix") or f"verify you entered the expected credential for {name}",
+            phase="secrets",
+        )
+    return val
+
+
+def read_secret_from_getpass(
+    spec: dict[str, Any],
+    *,
+    getpass_fn: Callable[[str], str] = getpass.getpass,
+) -> str | None:
+    """Prompt the operator without terminal echo; returns None if optional and left blank."""
+    name = spec["name"]
+    prompt = f"{spec['prompt']} [{name}]: "
+    try:
+        first = getpass_fn(prompt)
+    except (KeyboardInterrupt, EOFError):
+        raise StepError(EXIT_CANCELLED, f"operator cancelled entry for {name}", phase="secrets") from None
+    if not first:
+        if spec["optional"]:
+            say(f"  skipped optional secret {name} (blank input)")
+            return None
+        raise StepError(
+            EXIT_CANCELLED,
+            f"operator entered empty value for required secret {name}",
+            phase="secrets",
+        )
+    if spec["confirm"]:
+        try:
+            second = getpass_fn(f"Confirm {spec['prompt']} [{name}]: ")
+        except (KeyboardInterrupt, EOFError):
+            raise StepError(EXIT_CANCELLED, f"operator cancelled confirmation for {name}", phase="secrets") from None
+        if not hmac.compare_digest(first.encode("utf-8"), second.encode("utf-8")):
+            raise StepError(
+                EXIT_USAGE,
+                f"confirmation entry did not match for {name}",
+                fix="re-run and enter the same secret twice",
+                phase="secrets",
+            )
+    return _validate_secret_value(first, spec)
+
+
+def read_secret_from_file(
+    spec: dict[str, Any],
+    *,
+    encode_base64: bool,
+    input_fn: Callable[[str], str] = input,
+) -> str | None:
+    """Read secret bytes from a regular file (fixed or prompted path) and optionally base64-encode in memory."""
+    name = spec["name"]
+    raw_path = spec.get("file_path")
+    if raw_path is None:
+        try:
+            entered = input_fn(f"{spec['prompt']} [{name}]: ")
+        except (KeyboardInterrupt, EOFError):
+            raise StepError(EXIT_CANCELLED, f"operator cancelled file prompt for {name}", phase="secrets") from None
+        cleaned = entered.strip()
+        if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ("'", '"'):
+            cleaned = cleaned[1:-1].strip()
+        if not cleaned:
+            if spec["optional"]:
+                say(f"  skipped optional secret {name} (blank file path)")
+                return None
+            raise StepError(
+                EXIT_CANCELLED,
+                f"operator entered empty file path for required secret {name}",
+                phase="secrets",
+            )
+        file_path = Path(cleaned).expanduser()
+    else:
+        file_path = Path(raw_path).expanduser()
+
+    raw_bytes = _read_regular_file_bounded(
+        file_path,
+        max_bytes=spec["max_file_bytes"],
+        check_manifest_perms=False,
+        error_code=EXIT_USAGE,
+        label=f"source file for {name}",
+    )
+    if not raw_bytes:
+        raise StepError(
+            EXIT_USAGE,
+            f"source file for {name} is empty ({file_path})",
+            phase="secrets",
+        )
+    if encode_base64:
+        val = base64.b64encode(raw_bytes).decode("ascii")
+        return _validate_secret_value(val, spec)
+
+    decode_failed = False
+    text = ""
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        decode_failed = True
+    if decode_failed:
+        raise StepError(
+            EXIT_USAGE,
+            f"source file for {name} is not valid UTF-8 (use source='file_base64' for binary files)",
+            phase="secrets",
+        )
+    return _validate_secret_value(text, spec)
+
+
+def _check_secret_present(
+    spec: dict[str, Any],
+    *,
+    config: RunnerConfig,
+    error_code: int,
+    phase: str,
+) -> Measurement:
+    val = vault_get(
+        spec["backend"],
+        spec["name"],
+        reason=spec["reason"],
+        profile=spec["profile"],
+        provider=spec.get("provider"),
+        cwd=spec.get("cwd"),
+        config=config,
+        error_code=error_code,
+        phase=phase,
+        fix=spec.get("fix"),
+    )
+    actual_len = len(val)
+    actual_sha8 = sha8(val)
+    del val
+
+    if spec.get("expected_len") is not None and actual_len != spec["expected_len"]:
+        raise StepError(
+            error_code,
+            f"{spec['label']}: {spec['name']} length mismatch (got {actual_len}, expected {spec['expected_len']})",
+            fix=spec.get("fix") or f"update {spec['name']} in {spec['backend']}",
+            phase=phase,
+        )
+    if spec.get("min_len") is not None and actual_len < spec["min_len"]:
+        raise StepError(
+            error_code,
+            f"{spec['label']}: {spec['name']} length {actual_len} < min_len {spec['min_len']}",
+            fix=spec.get("fix") or f"update {spec['name']} in {spec['backend']}",
+            phase=phase,
+        )
+    if spec.get("max_len") is not None and actual_len > spec["max_len"]:
+        raise StepError(
+            error_code,
+            f"{spec['label']}: {spec['name']} length {actual_len} > max_len {spec['max_len']}",
+            fix=spec.get("fix") or f"update {spec['name']} in {spec['backend']}",
+            phase=phase,
+        )
+    if spec.get("expected_sha8") is not None and actual_sha8 != spec["expected_sha8"]:
+        raise StepError(
+            error_code,
+            f"{spec['label']}: {spec['name']} sha8 mismatch (got {actual_sha8}, expected {spec['expected_sha8']})",
+            fix=spec.get("fix") or f"verify {spec['name']} in {spec['backend']} matches expected credential",
+            phase=phase,
+        )
+    return Measurement(label=spec["label"], value=f"len={actual_len} sha8={actual_sha8}")
+
+
+def _check_path_exists(spec: dict[str, Any], *, error_code: int, phase: str) -> Measurement:
+    target = Path(spec["path"])
+    try:
+        st = os.stat(target)
+    except OSError:
+        raise StepError(
+            error_code,
+            f"{spec['label']}: required path missing: {target}",
+            fix=spec.get("fix") or f"create or verify path {target}",
+            phase=phase,
+        ) from None
+    expected_type = spec.get("type")
+    if expected_type == "file" and not stat.S_ISREG(st.st_mode):
+        raise StepError(
+            error_code,
+            f"{spec['label']}: expected regular file at {target}",
+            fix=spec.get("fix"),
+            phase=phase,
+        )
+    if expected_type == "dir" and not stat.S_ISDIR(st.st_mode):
+        raise StepError(
+            error_code,
+            f"{spec['label']}: expected directory at {target}",
+            fix=spec.get("fix"),
+            phase=phase,
+        )
+    if spec.get("readable") and not os.access(target, os.R_OK):
+        raise StepError(
+            error_code,
+            f"{spec['label']}: path is not readable: {target}",
+            fix=spec.get("fix") or f"fix read permissions on {target}",
+            phase=phase,
+        )
+    if spec.get("mode_int") is not None:
+        actual_mode = stat.S_IMODE(st.st_mode)
+        if actual_mode != spec["mode_int"]:
+            raise StepError(
+                error_code,
+                f"{spec['label']}: {target} mode {actual_mode:04o} != expected {spec['mode_str']}",
+                fix=spec.get("fix") or f"chmod {spec['mode_str']} {target}",
+                phase=phase,
+            )
+    kind_desc = "dir" if stat.S_ISDIR(st.st_mode) else ("file" if stat.S_ISREG(st.st_mode) else "other")
+    return Measurement(label=spec["label"], value=f"exists ({kind_desc}, mode={stat.S_IMODE(st.st_mode):04o})")
+
+
+def _check_file_mode(spec: dict[str, Any], *, error_code: int, phase: str) -> Measurement:
+    target = Path(spec["path"])
+    try:
+        st = os.lstat(target) if spec.get("no_follow", True) else os.stat(target)
+    except OSError:
+        raise StepError(
+            error_code,
+            f"{spec['label']}: file missing: {target}",
+            fix=spec.get("fix") or f"verify {target} exists",
+            phase=phase,
+        ) from None
+    if stat.S_ISLNK(st.st_mode):
+        raise StepError(
+            error_code,
+            f"{spec['label']}: refusing symlink at {target}",
+            fix=spec.get("fix") or f"replace symlink {target} with a regular file",
+            phase=phase,
+        )
+    if not stat.S_ISREG(st.st_mode):
+        raise StepError(
+            error_code,
+            f"{spec['label']}: expected regular file at {target}",
+            fix=spec.get("fix"),
+            phase=phase,
+        )
+    actual_mode = stat.S_IMODE(st.st_mode)
+    if actual_mode != spec["mode_int"]:
+        raise StepError(
+            error_code,
+            f"{spec['label']}: {target} mode {actual_mode:04o} != expected {spec['mode_str']}",
+            fix=spec.get("fix") or f"chmod {spec['mode_str']} {target}",
+            phase=phase,
+        )
+    return Measurement(label=spec["label"], value=f"mode={actual_mode:04o} bytes={st.st_size}")
+
+
+def _run_check_command(spec: dict[str, Any], *, error_code: int, phase: str) -> Measurement:
+    err_kind: str | None = None
+    res: subprocess.CompletedProcess[bytes] | None = None
+    try:
+        res = subprocess.run(
+            spec["argv"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            cwd=spec.get("cwd"),
+            timeout=spec["timeout"],
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        err_kind = type(exc).__name__
+    if err_kind is not None or res is None:
+        raise StepError(
+            error_code,
+            f"{spec['label']}: command failed ({err_kind or 'unknown'})",
+            fix=spec.get("fix"),
+            phase=phase,
+        )
+    if res.returncode != 0:
+        raise StepError(
+            error_code,
+            f"{spec['label']}: command exited {res.returncode}",
+            fix=spec.get("fix"),
+            phase=phase,
+        )
+    return Measurement(label=spec["label"], value="rc=0")
+
+
+def run_preflight(manifest: dict[str, Any], config: RunnerConfig) -> None:
+    """Run Python check, backend/declaration checks for every write target, and manifest preflight checks."""
+    say("[1/4] Preflight")
+    if sys.version_info < (3, 9):
+        raise StepError(
+            EXIT_PREFLIGHT,
+            f"requires Python 3.9+, found {sys.version.split()[0]}",
+            phase="preflight",
+        )
+    say(f"  ok: python {sys.version.split()[0]}")
+
+    decl_cache: dict[tuple[str, str, str | None, str | None], frozenset[str]] = {}
+
+    # Verify backend binaries and declarations for EVERY secret write target BEFORE any human prompt.
+    checked_backends: set[str] = set()
+    for secret in manifest["secrets"]:
+        backend = secret["backend"]
+        if backend not in checked_backends:
+            exe = resolve_backend_bin(backend, config)
+            say(f"  ok: backend {backend} ({exe})")
+            checked_backends.add(backend)
+        if secret["verify_declared"]:
+            assert_declared(
+                secret["name"],
+                backend=backend,
+                reason=secret["reason"],
+                profile=secret["profile"],
+                cwd=secret["cwd"],
+                declarations_file=secret["declarations_file"],
+                config=config,
+                cache=decl_cache,
+                fix=secret.get("fix"),
+            )
+            say(f"  ok: declared {secret['name']} ({backend}, profile={secret['profile']})")
+
+    for check in manifest["preflight"]:
+        kind = check["kind"]
+        if kind == "binary":
+            name = check["name"]
+            resolved = name if (os.path.sep in name and os.path.isfile(name) and os.access(name, os.X_OK)) else shutil.which(name)
+            if not resolved:
+                raise StepError(
+                    EXIT_PREFLIGHT,
+                    f"{check['label']}: required executable not found: {name}",
+                    fix=check.get("fix") or f"install {name} and ensure it is on PATH",
+                    phase="preflight",
+                )
+            say(f"  ok: {check['label']} ({resolved})")
+        elif kind == "path_exists":
+            m = _check_path_exists(check, error_code=EXIT_PREFLIGHT, phase="preflight")
+            say(f"  ok: {check['label']} ({m.value})")
+        elif kind == "secret_declared":
+            assert_declared(
+                check["name"],
+                backend=check["backend"],
+                reason=check["reason"],
+                profile=check["profile"],
+                cwd=check["cwd"],
+                declarations_file=check["declarations_file"],
+                config=config,
+                cache=decl_cache,
+                fix=check.get("fix"),
+            )
+            say(f"  ok: {check['label']} ({check['name']} declared in {check['backend']})")
+        elif kind == "secret_present":
+            m = _check_secret_present(check, config=config, error_code=EXIT_PREFLIGHT, phase="preflight")
+            say(f"  ok: {check['label']} ({m.value})")
+        elif kind == "command":
+            if config.dry_run:
+                say(f"  [dry-run] preflight {check['label']}: would run {check['argv']!r} (skipped in dry-run)")
+            else:
+                m = _run_check_command(check, error_code=EXIT_PREFLIGHT, phase="preflight")
+                say(f"  ok: {check['label']} ({m.value})")
+
+
+def _is_secret_already_present(spec: dict[str, Any], config: RunnerConfig) -> tuple[bool, int, str]:
+    """Read-only check for skip_if_present; returns (present_and_matches, len, sha8)."""
+    try:
+        val = vault_get(
+            spec["backend"],
+            spec["name"],
+            reason=spec["reason"],
+            profile=spec["profile"],
+            provider=spec.get("provider"),
+            cwd=spec.get("cwd"),
+            config=config,
+            error_code=EXIT_PREFLIGHT,
+            phase="secrets",
+        )
+    except StepError:
+        return False, 0, ""
+    val_len = len(val)
+    val_sha8 = sha8(val)
+    del val
+    if val_len < spec["min_len"]:
+        return False, val_len, val_sha8
+    if spec["max_len"] is not None and val_len > spec["max_len"]:
+        return False, val_len, val_sha8
+    if spec["expected_sha8"] is not None and val_sha8 != spec["expected_sha8"]:
+        return False, val_len, val_sha8
+    return True, val_len, val_sha8
+
+
+def run_secrets(
+    manifest: dict[str, Any],
+    config: RunnerConfig,
+    *,
+    getpass_fn: Callable[[str], str] = getpass.getpass,
+    input_fn: Callable[[str], str] = input,
+) -> list[StoredSecretDigest]:
+    """Collect and store secrets via stdin-only vault writes; never logs or persists secret values."""
+    say("[2/4] Secrets")
+    secrets_list = manifest["secrets"]
+    if not secrets_list:
+        say("  (none)")
+        return []
+
+    stored: list[StoredSecretDigest] = []
+    for spec in secrets_list:
+        name = spec["name"]
+        backend = spec["backend"]
+        source = spec["source"]
+
+        if spec["skip_if_present"]:
+            present, cur_len, cur_sha8 = _is_secret_already_present(spec, config)
+            if present:
+                say(f"  skip: {name} already present in {backend} (len={cur_len}, sha8={cur_sha8})")
+                continue
+
+        if config.dry_run:
+            if source in ("file_base64", "file") and spec["file_path"] is not None:
+                # Validate readable/non-empty/bounds in memory without printing content or calling set.
+                val = read_secret_from_file(spec, encode_base64=(source == "file_base64"), input_fn=input_fn)
+                if val is not None:
+                    vault_set(
+                        backend,
+                        name,
+                        val,
+                        reason=spec["reason"],
+                        profile=spec["profile"],
+                        provider=spec.get("provider"),
+                        cwd=spec.get("cwd"),
+                        config=config,
+                        dry_run=True,
+                        fix=spec.get("fix"),
+                    )
+                    del val
+            else:
+                say(
+                    f"  [dry-run] would collect {name} via {source} and store via "
+                    f"{backend} set {name} (stdin only, profile={spec['profile']})"
+                )
+            continue
+
+        if source == "getpass":
+            val = read_secret_from_getpass(spec, getpass_fn=getpass_fn)
+        elif source == "file_base64":
+            val = read_secret_from_file(spec, encode_base64=True, input_fn=input_fn)
+        else:
+            val = read_secret_from_file(spec, encode_base64=False, input_fn=input_fn)
+
+        if val is None:
+            continue
+
+        val_len, digest, fingerprint = vault_set(
+            backend,
+            name,
+            val,
+            reason=spec["reason"],
+            profile=spec["profile"],
+            provider=spec.get("provider"),
+            cwd=spec.get("cwd"),
+            config=config,
+            dry_run=False,
+            fix=spec.get("fix"),
+        )
+        del val
+        stored.append(StoredSecretDigest(spec=spec, length=val_len, sha256_digest=digest, sha8_hex=fingerprint))
+    return stored
+
+
+def run_steps(manifest: dict[str, Any], config: RunnerConfig) -> list[Measurement]:
+    """Execute non-secret local steps using argv lists only (never shell=True)."""
+    say("[3/4] Steps")
+    steps = manifest["steps"]
+    if not steps:
+        say("  (none)")
+        return []
+
+    results: list[Measurement] = []
+    for step in steps:
+        label = step["label"]
+        argv = step["argv"]
+        if config.dry_run:
+            say(f"  [dry-run] step {label}: would run {argv!r}")
+            continue
+        interactive = step["interactive"]
+        try:
+            res = subprocess.run(
+                argv,
+                stdin=None if interactive else subprocess.DEVNULL,
+                stdout=None if interactive else subprocess.DEVNULL,
+                stderr=None if interactive else subprocess.DEVNULL,
+                cwd=step["cwd"],
+                timeout=step["timeout"],
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            code = EXIT_CANCELLED if interactive else EXIT_OPERATION
+            raise StepError(
+                code,
+                f"step {label} timed out after {step['timeout']}s",
+                fix=step.get("fix"),
+                phase="steps",
+            ) from None
+        except OSError as exc:
+            raise StepError(
+                EXIT_OPERATION,
+                f"step {label} failed to launch ({type(exc).__name__})",
+                fix=step.get("fix") or f"verify executable {argv[0]!r} exists and is executable",
+                phase="steps",
+            ) from None
+        if res.returncode != 0:
+            raise StepError(
+                EXIT_OPERATION,
+                f"step {label} exited {res.returncode}",
+                fix=step.get("fix"),
+                phase="steps",
+            )
+        say(f"  ok: step {label} (rc=0)")
+        results.append(Measurement(label=f"step:{label}", value="rc=0"))
+    return results
+
+
+def run_postflight(
+    manifest: dict[str, Any],
+    stored_secrets: Sequence[StoredSecretDigest],
+    config: RunnerConfig,
+) -> list[Measurement]:
+    """Measure real post-flight state (readback digests, file modes, live probes); never assume exit 0."""
+    say("[4/4] Post-flight measurement")
+    measurements: list[Measurement] = [
+        Measurement(label="mode", value="dry-run" if config.dry_run else "live"),
+    ]
+
+    if config.dry_run:
+        for secret in manifest["secrets"]:
+            if secret["verify_readback"]:
+                say(f"  [dry-run] would verify readback for {secret['name']} via {secret['backend']} get")
+        for check in manifest["postflight"]:
+            say(f"  [dry-run] would run postflight check {check['label']} ({check['kind']})")
+        say("  measured mode: dry-run")
+        return measurements
+
+    # Automatic readback verification of every newly stored secret (Invariant 5).
+    for item in stored_secrets:
+        spec = item.spec
+        if not spec["verify_readback"]:
+            continue
+        readback = vault_get(
+            spec["backend"],
+            spec["name"],
+            reason=spec["reason"],
+            profile=spec["profile"],
+            provider=spec.get("provider"),
+            cwd=spec.get("cwd"),
+            config=config,
+            error_code=EXIT_VERIFY,
+            phase="postflight",
+            fix=spec.get("fix") or f"verify {spec['name']} persisted cleanly in {spec['backend']}",
+        )
+        rb_encoded = readback.encode("utf-8")
+        rb_digest = hashlib.sha256(rb_encoded).digest()
+        rb_len = len(readback)
+        rb_sha8 = rb_digest.hex()[:8]
+        del readback
+        del rb_encoded
+        if rb_len != item.length or not hmac.compare_digest(rb_digest, item.sha256_digest):
+            raise StepError(
+                EXIT_VERIFY,
+                f"readback verification mismatch for {spec['name']} "
+                f"(stored len={item.length} sha8={item.sha8_hex}, readback len={rb_len} sha8={rb_sha8})",
+                fix=spec.get("fix") or f"re-run to re-store {spec['name']} in {spec['backend']}",
+                phase="postflight",
+            )
+        measurements.append(
+            Measurement(label=f"secret:{spec['name']}", value=f"len={rb_len} sha8={rb_sha8}")
+        )
+
+    for check in manifest["postflight"]:
+        kind = check["kind"]
+        if kind == "secret_present":
+            measurements.append(_check_secret_present(check, config=config, error_code=EXIT_VERIFY, phase="postflight"))
+        elif kind == "file_mode":
+            measurements.append(_check_file_mode(check, error_code=EXIT_VERIFY, phase="postflight"))
+        elif kind == "path_exists":
+            measurements.append(_check_path_exists(check, error_code=EXIT_VERIFY, phase="postflight"))
+        elif kind == "command":
+            measurements.append(_run_check_command(check, error_code=EXIT_VERIFY, phase="postflight"))
+
+    for item_m in measurements:
+        say(f"  measured {item_m.label}: {item_m.value}")
+        if item_m.warning:
+            say(f"  WARNING ({item_m.label}): {item_m.warning}")
+    return measurements
+
+
+def atomic_write_private(target: Path, content: str, *, mode: int = 0o600, dry_run: bool = False) -> None:
+    """Atomically stage, fchmod(owner-only mode), fsync, replace, and verify a private file."""
+    if not _is_strict_int(mode) or mode <= 0 or (mode & ~0o700) != 0:
+        raise StepError(
+            EXIT_USAGE,
+            f"atomic_write_private requires an owner-only mode (<=0o700), got {mode!r}",
+        )
+    if target.is_symlink():
+        raise StepError(EXIT_STORE, f"refusing to overwrite symlink target {target}")
+    enc_err: str | None = None
+    encoded = b""
+    try:
+        encoded = content.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        enc_err = type(exc).__name__
+    if enc_err is not None:
+        raise StepError(EXIT_STORE, f"atomic write to {target} failed ({enc_err})")
+    if dry_run:
+        say(f"  [dry-run] would write {target} ({len(encoded)} bytes, mode {mode:04o})")
+        return
+
+    fd = -1
+    tmp_name: str | None = None
+    replaced = False
+    err_msg: str | None = None
+    try:
+        target.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "wb") as fh:
+            fd = -1
+            fh.write(encoded)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, target)
+        replaced = True
+        actual_mode = stat.S_IMODE(os.lstat(target).st_mode)
+        if actual_mode != mode:
+            err_msg = f"verified mode {actual_mode:04o} != expected {mode:04o}"
+    except OSError as exc:
+        err_msg = f"{type(exc).__name__}: {exc}"
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp_name is not None and not replaced:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+    if err_msg is not None:
+        raise StepError(EXIT_STORE, f"atomic write to {target} failed ({err_msg})")
+
+
+def resolve_notify_agent(manifest: dict[str, Any], config: RunnerConfig) -> str | None:
+    """Resolve Paseo target UUID from CLI --notify-agent, manifest.notify.agent_id, or ade-lead-of."""
+    if config.notify_agent is not None:
+        return validate_agent_id(config.notify_agent)
+    notify = manifest.get("notify") or {}
+    if notify.get("agent_id"):
+        return validate_agent_id(notify["agent_id"])
+    repo = notify.get("repo")
+    if not repo:
+        return None
+    override = config.lead_of_bin or os.environ.get(ENV_LEAD_OF_BIN)
+    sibling = str(Path(__file__).resolve().parent / "ade-lead-of")
+    lead_of = _find_executable([override] if override else [sibling, shutil.which("ade-lead-of")])
+    if not lead_of:
+        say(f"  warning: ade-lead-of not found; skipped lead lookup for repo {repo}")
+        return None
+    try:
+        res = subprocess.run(
+            [lead_of, repo],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        say(f"  warning: ade-lead-of lookup failed for repo {repo}")
+        return None
+    if res.returncode != 0:
+        say(f"  warning: ade-lead-of {repo} exited {res.returncode}; skipped notification")
+        return None
+    match = _UUID_SEARCH_RE.search((res.stdout or "").strip())
+    if not match:
+        say(f"  warning: ade-lead-of {repo} returned no canonical agent UUID; skipped notification")
+        return None
+    return validate_agent_id(match.group(1))
+
+
+def notify_agent(
+    agent_id: str | None,
+    message: str,
+    *,
+    config: RunnerConfig,
+    timeout: int = 15,
+) -> bool:
+    """Send a boring non-secret summary (state, lengths, sha8 only) via `paseo send --json --no-wait`."""
+    if not agent_id:
+        return False
+    canonical_id = validate_agent_id(agent_id)
+    clean_msg = _sanitize_text(message)
+    if not clean_msg or clean_msg.startswith("-"):
+        clean_msg = f"{SCRIPT_NAME}: {clean_msg}"
+    if config.dry_run:
+        say(f"  [dry-run] notify {canonical_id}: {clean_msg}")
+        return True
+    override = config.paseo_bin or os.environ.get(ENV_PASEO_BIN)
+    exe = _find_executable(
+        [override]
+        if override
+        else [
+            shutil.which("paseo"),
+            "/opt/homebrew/bin/paseo",
+            "/usr/local/bin/paseo",
+        ]
+    )
+    if not exe:
+        say(f"  warning: paseo CLI not found; skipped notification to {canonical_id}")
+        return False
+    try:
+        res = subprocess.run(
+            [exe, "send", "--json", "--no-wait", "--", canonical_id, clean_msg],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        say(f"  warning: paseo send to {canonical_id} timed out or failed")
+        return False
+    # Paseo returns 0 (delivered) or 5 (accepted and queued for delivery).
+    if res.returncode not in (0, 5):
+        say(f"  warning: paseo send to {canonical_id} exited {res.returncode}")
+        return False
+    say(f"  notify: queued summary to {canonical_id}")
+    return True
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog=SCRIPT_NAME,
+        description="Manifest-driven operator-script runner enforcing vault secret isolation and deterministic exit codes.",
+    )
+    parser.add_argument("manifest", help="Path to temporary non-secret JSON task manifest.")
+    parser.add_argument("--dry-run", action="store_true", help="Run preflight and preview actions without mutating state.")
+    parser.add_argument(
+        "--notify-agent",
+        default=None,
+        help="Optional Paseo agent UUID to notify with a non-secret summary on completion.",
+    )
+    parser.add_argument(
+        "--sudo-secretspec-bin",
+        default=None,
+        help=f"Override path to sudo-secretspec binary (env: {ENV_SUDO_SECRETSPEC_BIN}).",
+    )
+    parser.add_argument(
+        "--secretspec-bin",
+        default=None,
+        help=f"Override path to secretspec binary (env: {ENV_SECRETSPEC_BIN}).",
+    )
+    parser.add_argument(
+        "--paseo-bin",
+        default=None,
+        help=f"Override path to paseo binary (env: {ENV_PASEO_BIN}).",
+    )
+    parser.add_argument(
+        "--lead-of-bin",
+        default=None,
+        help=f"Override path to ade-lead-of binary (env: {ENV_LEAD_OF_BIN}).",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=int,
+        default=DEFAULT_TIMEOUT_SEC,
+        help=f"Default subprocess timeout in seconds (1..3600; default {DEFAULT_TIMEOUT_SEC}).",
+    )
+    parser.add_argument(
+        "--report-json",
+        default=None,
+        help="Optional path to atomically write a private (0600) non-secret JSON summary.",
+    )
+    return parser
+
+
+def run_manifest(
+    manifest_path: Path,
+    config: RunnerConfig,
+    *,
+    getpass_fn: Callable[[str], str] = getpass.getpass,
+    input_fn: Callable[[str], str] = input,
+) -> int:
+    """Execute one operator manifest end-to-end; raises StepError on structured failure."""
+    if not _is_strict_int(config.timeout) or config.timeout < 1 or config.timeout > 3600:
+        raise StepError(EXIT_USAGE, "--timeout must be an integer between 1 and 3600 seconds")
+    if config.notify_agent is not None:
+        validate_agent_id(config.notify_agent)
+
+    manifest = load_and_validate_manifest(manifest_path, default_timeout=config.timeout)
+    task = manifest["task"]
+    target_agent = resolve_notify_agent(manifest, config)
+    notify_on_failure = bool((manifest.get("notify") or {}).get("on_failure", False))
+
+    try:
+        run_preflight(manifest, config)
+        stored = run_secrets(manifest, config, getpass_fn=getpass_fn, input_fn=input_fn)
+        step_measurements = run_steps(manifest, config)
+        measurements = run_postflight(manifest, stored, config)
+        all_measurements = [*measurements, *step_measurements]
+
+        facts = ", ".join(f"{m.label}={m.value}" for m in all_measurements)
+        summary = f"{SCRIPT_NAME} [{task}]: ok ({facts})"
+        notified = notify_agent(target_agent, summary, config=config)
+
+        if config.report_json is not None:
+            report_payload = {
+                "runner": SCRIPT_NAME,
+                "version": SCHEMA_VERSION,
+                "task": task,
+                "mode": "dry-run" if config.dry_run else "live",
+                "exit_code": EXIT_OK,
+                "notified": notified,
+                "measurements": [
+                    {"label": m.label, "value": m.value, **({"warning": m.warning} if m.warning else {})}
+                    for m in all_measurements
+                ],
+            }
+            atomic_write_private(
+                config.report_json,
+                json.dumps(report_payload, indent=2, sort_keys=True) + "\n",
+                mode=0o600,
+                dry_run=config.dry_run,
+            )
+
+        say(f"VERDICT: {summary}")
+        return EXIT_OK
+    except StepError as exc:
+        if notify_on_failure and target_agent and not config.dry_run and exc.code != EXIT_USAGE:
+            fail_msg = (
+                f"{SCRIPT_NAME} [{task}]: failed "
+                f"(exit_code={exc.code}, phase={exc.phase or 'unknown'})"
+            )
+            notify_agent(target_agent, fail_msg, config=config)
+        raise
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    config = RunnerConfig(
+        dry_run=bool(args.dry_run),
+        timeout=args.timeout,
+        notify_agent=args.notify_agent,
+        sudo_secretspec_bin=args.sudo_secretspec_bin,
+        secretspec_bin=args.secretspec_bin,
+        paseo_bin=args.paseo_bin,
+        lead_of_bin=args.lead_of_bin,
+        report_json=Path(args.report_json).expanduser() if args.report_json else None,
+    )
+    try:
+        return run_manifest(Path(args.manifest).expanduser(), config)
+    except StepError as exc:
+        die(exc.code, str(exc), fix=exc.fix)
+    except KeyboardInterrupt:
+        die(EXIT_CANCELLED, "cancelled by operator (SIGINT)")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

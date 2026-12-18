@@ -646,3 +646,240 @@ All fleet runtime commands validate `generation` without loading the role regist
 credential-shaped keys/values, and fail closed with `DAEMON_UNAVAILABLE` / `BROKER_UNAVAILABLE`
 (never falling back to spawning `sudo-secretspec`). The daemon heartbeat asynchronously
 refreshes `fleet_beacons.json` and `fleet_interactive_cache.json` (`0600`) in `state_dir`.
+
+## Linux-to-Mac clipboard relay (`ade-clip-send` / `ade-clip-recv`, 2026-12-18)
+
+Operator ruling 2026-12-18 (`/steps 2/2`, option 1): Linux hosts such as `vps-hub`
+deliberately have no SSH path to the Mac (`docs/fleet-load-distribution.md` §IX.12), so
+`clip` on non-macOS hosts forwards UTF-8 text to the Mac pasteboard over local
+`CoordDaemon` `coord.sock` using a dedicated, bounded, deletable JetStream carrier
+(`ADE_CLIP_V1`) and domain-separated Ed25519 signatures (`ADE-CLIP-V1\x00`).
+
+### Carrier (`ADE_CLIP_V1`) and limits
+
+Clipboard traffic **never** enters `ADE_COORD_V1` (`ade.v1.>`), which is retained
+indefinitely (`deny_delete: true`), and **never** writes clipboard text to the sender's
+local `coord.sqlite` outbox. Instead, `lib/ade-coord/clip.js` defines the disjoint stream
+`ADE_CLIP_V1`:
+
+- **Subjects:** `ade.clip.v1.>` (`ade.clip.v1.msg.<role_id>.<message_id>` for signed
+  envelopes, `ade.clip.v1.ack.<role_id>.<message_id>` for tiny text-free acks).
+- **Retention & bounds:** `storage: "file"`, `retention: "limits"`, `discard: "old"`,
+  `max_age: 5m` (`300s`), `max_bytes: 4 MiB`, `max_msgs: 256`, `max_msg_size: 512 KiB`,
+  `max_msgs_per_subject: 1`, `deny_delete: false`, `deny_purge: false`, `sealed: false`.
+  `ClipCarrier` enforces `checkClipStream` (all bounds above, `sealed: false`, and no
+  `mirror`, `sources`, `republish`, or `subject_transform`) on **every** runtime
+  `clip publish`, `clip pull`, `clip ack`, and `clip status` call — not only `clip doctor` —
+  so post-provision stream tampering fails closed with `UNSUPPORTED`.
+- **Immediate post-ack erasure:** `clip ack` records the small text-free ack receipt and
+  immediately erases (`streams.deleteMessage("ADE_CLIP_V1", seq, true)`) the clipboard
+  payload message from `ADE_CLIP_V1` using **only** the broker-resolved sequence for
+  `ade.clip.v1.msg.<role_id>.<message_id>` (caller-supplied `seq` is ignored).
+- **Commands (`lib/ade-coord/clip.js`, `bin/ade-coord`):**
+  - `broker provision-clip`: direct audited CLI only (refused on `coord.sock`), requires
+    `{"confirm": "ADE_CLIP_V1"}`; creates missing `ADE_CLIP_V1` or validates existing config
+    (rejecting unsafe flags, `sealed: true`, or mirrors/republish). Never auto-provisioned by
+    runtime.
+  - `clip doctor`: `coord.sock` or direct CLI (read-only); validates `ADE_CLIP_V1` or fails
+    with `CLIP_NOT_PROVISIONED` / `UNSUPPORTED`.
+  - `clip publish`, `clip pull`, `clip ack`, `clip status`: persistent `coord.sock` only
+    (never spawns `sudo-secretspec`, never writes to `coord.sqlite` outbox). `CoordDaemon`
+    enforces daemon-side static-pinned ownership on every `clip pull` and `clip ack`:
+    1. The daemon's operator-written static `coord.json` (never the NATS-synced
+       `enrolled_registry.json`) must pin `clip.receive_roles.<role_id>` to
+       `{"host": "<host>", "server": "<server>"}`.
+    2. Local `config.identity` must equal that pinned owner.
+    3. The authoritative broker role record in `ADE_COORD_V1` must exist on the current
+       generation with `state == "active"` and `owner.host`/`owner.server` matching the
+       pinned owner.
+    Any mismatch or missing pin fails closed (`CURRENT_OWNER_REQUIRED`, `ROLE_NOT_ACTIVE`,
+    `ROLE_NOT_ENROLLED`, `GENERATION`, or `INVALID`), so a non-Mac host cannot pull
+    pending clipboard text even if it walks `mac_clip` to itself via `role transition` /
+    `role transfer`.
+
+### Cryptographic authentication (`ADE-CLIP-V1\x00`), role binding, and replay protection
+
+Because `ADE_NATS_TOKEN` is currently shared across fleet hosts, NATS coord role/assignment
+metadata alone does **not** authenticate a clipboard sender. Sender authenticity is enforced
+cryptographically via `lib/ade-sign` / `bin/ade_sign.py` ([signed-agent-message.md](signed-agent-message.md)):
+
+- **Signed envelope (`type: "ade-clip"`, `v: 1`, `alg: "ed25519"`):** signed over
+  `ADE-CLIP-V1\x00 || canonicalize_jcs(envelope - sig)` with `key_id`, `sender_role`,
+  `sender_host`, `target_role`, `message_id`, `issued_at_ms`, `ttl_ms`, `payload_hash`,
+  and `payload` (`{kind: "clip.v1", text, byte_len, sha256}`).
+- **Static key-registry host binding (Step 3b style):** the receiver resolves `key_id`
+  strictly from the **static** registry (`~/.config/djbclark-ade/signing/sign-keys.toml`,
+  `static_only=True`; dynamic session keys and `operator` keys are refused), verifies it is
+  not revoked or expired, and requires `owner_type == "agent"`, `provenance != "operator"`,
+  and `owner_id == "clip-host:<sender_host>"`.
+- **Expiry & future-skew bounds:** sender defaults to `ttl_ms = 120_000` (120 s; hard cap
+  `120 s`); receiver rejects `ttl_ms > 120_000`, expired envelopes
+  (`now_ms > issued_at_ms + ttl_ms`), and future-skewed envelopes
+  (`issued_at_ms > now_ms + 10_000`).
+- **Replay store:** receiver reuses the host-local SQLite WAL replay store
+  (`~/.local/state/djbclark-ade/sign-replay/replay.sqlite`, scope `clip:<role_id>`),
+  pre-checking before verification and committing atomically only after Ed25519 signature
+  verification succeeds. A per-role non-blocking `flock` (`clip-recv-<role_id>.lock`
+  derived from the `replay.sqlite` directory, independent of `ADE_CLIP_ATTEMPTS_DB`)
+  prevents overlapping `ade-clip-recv` runs — including a manual run with a custom
+  attempts DB — from racing on the replay store and mis-acking a valid message as
+  `rejected`.
+- **Role authorization (defense in depth):** `CoordDaemon` enforces daemon-side that
+  `mac_clip` is pinned in static `coord.json` (`clip.receive_roles.mac_clip`), matches local
+  `config.identity`, and matches the active broker role record on every `clip pull` and
+  `clip ack` (enrolling `mac_clip` with `controller: false`, `wake: false` is recommended
+  operational practice; the runtime check verifies the static pin, `state == "active"`, and
+  `owner`). `ade-clip-recv` also verifies via `role get` that `sender_role` is an active
+  enrolled role on the current generation whose `owner.host == sender_host`. Transient
+  transport/IPC errors on `role get` retry on the next tick and never permanently reject a
+  valid message.
+
+### Sender (`bin/ade-clip-send`)
+
+Reads UTF-8 text from stdin, signs with the host's static Ed25519 key (`ADE-CLIP-V1\x00`),
+and sends strictly over local `coord.sock` to `ADE_CLIP_V1`:
+
+- **Caps & validation:** 256 KiB (`262,144` bytes) raw UTF-8 cap (`--max-bytes`, max 256 KiB)
+  and 512 KiB UTF-8 JSON envelope cap (checked with `ensure_ascii=False`, so non-ASCII
+  CJK/emoji text gets the full 256 KiB cap while staying below NATS's 1 MiB `max_payload`;
+  pathological all-control-character inputs whose JSON escapes expand past 512 KiB are
+  refused). Refuses invalid UTF-8 and NUL bytes (`\x00`).
+- **Pre-flight route checks:** before publishing, checks enrollment (with strict ownership
+  and mode checks on marker, config, and `generation_manifest`), trusted same-UID
+  non-symlink `coord.sock`, per-host signing key + static registry entry, active `mac_clip`
+  role, and `ADE_CLIP_V1` availability (`clip status`).
+- **Exit codes:**
+  - `0`: delivered (receiver acked `processed` or `applied_verify_warned` with `applied: true`
+    within `--timeout`, default 15 s).
+  - `3`: no route (not enrolled, `coord.sock` absent/refused, per-host signing key or
+    `sign-keys.toml` not provisioned yet, `mac_clip` absent/inactive, `ADE_CLIP_V1` not
+    provisioned, broker unavailable, or pre-upgrade `CoordDaemon` lacking clip commands).
+  - `1`: error (size cap exceeded, NUL byte, invalid UTF-8, untrusted file/socket, signing
+    error, receiver `rejected` or `failed`, or timeout waiting for ack).
+  - `2`: usage error (including non-finite `--timeout` / bad `ADE_CLIP_TIMEOUT`).
+- **Privacy:** never prints or logs clipboard text; diagnostics record only byte count,
+  12-hex `sha256` prefix, role ID, and `message_id`.
+- **Integration with `clip`:** on non-macOS hosts, `~/ops/site-public-djbclark/tools/book-to-kb/bin/clip`
+  runs `ade-clip-send` (when on `PATH`, or overridden via `ADE_CLIP_SEND_BIN` for tests,
+  piping `--unwrap` output directly in memory with zero temp files) and reports delivery.
+  On exit `3` or absent/unexecutable sender, it prints one line:
+  `clip: no pbcopy here; Mac clipboard route unavailable (ADE NATS clip relay not live: <reason>)`
+  and exits `3`. macOS `clip` behavior is unchanged.
+
+### Receiver (`bin/ade-clip-recv`) and Mac LaunchAgent
+
+Runs on macOS only (`--allow-non-darwin` exists for unit tests on Linux CI):
+
+- Pulls `ADE_CLIP_V1` via `coord.sock` (default, zero subprocesses and zero
+  `sudo-secretspec` fallback when idle) or `--coord-bin` (`bin/ade-coord`, JSON on stdin).
+- **At-most-once apply guarantee:** before invoking `clip`, commits both the cryptographic
+  replay nonce (`replay.sqlite`) and a local attempt record (`~/.local/state/djbclark-ade/clip-recv/attempts.sqlite`,
+  `0600` WAL, override `ADE_CLIP_ATTEMPTS_DB`). Any `clip` outcome is terminal:
+  - Exit `0`: acked `processed` (`applied: true`).
+  - Exit `1` with `clip: WARNING mojibake on the pasteboard:` (and without `clip: pbcopy failed`):
+    `pbcopy` already succeeded and only `clip`'s heuristic mojibake check warned (e.g. on
+    `€`, `™`, `â`, `¢`, `√`); acked `applied_verify_warned` (`applied: true`), never retried.
+  - `pbcopy` failure, timeout, exec error, or other non-zero exit: acked `failed`
+    (`applied: false`), never retried.
+  - If `clip ack` itself fails transiently after `clip` ran, the batch continues and the
+    next tick retries **only** `clip ack` using the recorded disposition — `clip` is never
+    invoked a second time for the same `message_id`.
+  - If `ade-clip-recv` is killed (`SIGKILL`/power loss) in the brief window between `clip`
+    writing to `pbcopy` and `record_outcome` updating `attempts.sqlite`, the pre-committed
+    attempt row stays `failed` (`applied: false`) and the next tick acks `failed` without
+    re-invoking `clip` — an intentional at-most-once bias so pastes never replay.
+- **Rate limits & log hygiene:** caps applies at `--max-per-tick` (default `3`) and
+  `--max-per-minute` (default `15`), deferring excess valid messages cleanly without
+  rejecting them. All untrusted identifiers and reasons in logs pass through
+  `safe_log_token` (token-checked or `repr()`-escaped with a length cap); clipboard text
+  and `clip` stderr are never logged.
+- **Scheduled job (`chosen = false`):** `config/launchd/com.djbclark.ade-clip-recv.plist`
+  runs `bin/ade-clip-recv --watch --interval 1 --duration 55` every 60 s through
+  `bin/ade-job-run` (`StartInterval=60`, `platforms = ["mac"]`, `chosen = false` in
+  `config/ade.toml`). It is **not** installed until the Fork 14 r7 window enables the
+  `ade-coord` plugin on the Mac (`fae60843`, issue `#1412` step 4).
+
+### Security: paste-injection threat and byte policy
+
+- **Paste-injection risk:** writing to the Mac pasteboard is a **paste-injection vector**
+  because the operator routinely pastes into terminal emulators and shells. Embedded
+  newlines or terminal escape sequences can execute commands or spoof terminal output when
+  Bracketed Paste Mode is off. Keep Bracketed Paste Mode enabled in the Mac terminal
+  emulator and disable unguarded OSC 52 clipboard writes.
+- **Refuse NUL bytes, strip nothing silently:** both sender and receiver **refuse** payloads
+  containing `\x00` (NUL) or invalid UTF-8 rather than silently stripping them. Silent
+  stripping mutates user data without notice and can mask truncation tricks against
+  C-string/AppKit tools, while legitimate copies require newlines, Unicode, and code
+  verbatim.
+- **Short-lived carrier, shared-token caveats, and avoiding secrets:** although `ADE_CLIP_V1`
+  erases messages immediately after ack and expires them after 5 minutes (and nothing is
+  written to `ADE_COORD_V1` or `coord.sqlite`), clipboard payloads still traverse the NATS
+  broker in transit and briefly in `ADE_CLIP_V1` while waiting for the Mac receiver. Two
+  residual limits apply until per-host NATS credentials/ACLs land:
+  1. Unpulled messages that expire via `max_age` are dropped by JetStream without secure
+     erasure of underlying broker file blocks until storage compaction.
+  2. While `CoordDaemon` blocks non-pinned `coord.sock` clients from `clip pull` / `clip ack`
+     (even if the broker role record is transferred), a holder of the shared
+     `ADE_NATS_TOKEN` bypassing `CoordDaemon` can still read or suppress clips in transit
+     (including via a core-NATS subscriber on `ade.clip.v1.>` or another stream sourcing
+     `ADE_CLIP_V1`), or cause DoS (evicting queued clips via `discard: "old"`, overwriting
+     an unacked subject, or publishing invalid-signature envelopes up to the pull limit) —
+     DoS/confidentiality only, never a forged paste without a host's static Ed25519 private
+     key.
+  In addition, sender/receiver diagnostics log an unkeyed 12-hex `sha256` prefix of the
+  payload bytes (never the text itself) to correlate deliveries; avoid piping long-lived
+  secrets or short, low-entropy secrets such as OTPs or PINs into remote `clip`.
+
+### Post-Fork 14 r7 enable steps (Mac + Linux)
+
+After Fork 14 r7 (`fae60843`) enables the `ade-coord` plugin on the Mac (`#1412` step 4)
+and both hosts run an `ade-coord` runtime bundle containing `lib/ade-coord/clip.js` and
+`lib/ade-sign` with `ADE-CLIP-V1\x00`:
+
+1. **Provision `ADE_CLIP_V1` (operator-approved, direct audited CLI on an enrolled host):**
+   ```sh
+   printf '%s\n' '{"confirm":"ADE_CLIP_V1"}' | bin/ade-coord broker provision-clip
+   printf '%s\n' '{}' | bin/ade-coord clip doctor
+   ```
+2. **Provision per-host Ed25519 signing keys (e.g. on `vps-hub`):**
+   ```sh
+   # On vps-hub (generates 0600 private key; never ship the private key off-host):
+   bin/ade-sign-keys keygen \
+     --private-out "$HOME/.config/djbclark-ade/signing/clip-vps-hub.key" \
+     --public-out  "$HOME/.config/djbclark-ade/signing/clip-vps-hub.pub"
+
+   # Register the public key in static sign-keys.toml on BOTH vps-hub AND the Mac
+   # (replace EXPIRY with a future UTC timestamp such as 2027-12-31T00:00:00Z):
+   bin/ade-sign-keys add --store static \
+     --key-id clip-vps-hub-v1 \
+     --from-id clip-host:vps-hub \
+     --provenance relay \
+     --pubkey-file /path/to/clip-vps-hub.pub \
+     --expires 2027-12-31T00:00:00Z \
+     --confirm
+   ```
+3. **Enroll roles and pin `mac_clip` on the Mac:** enroll the Mac-only `mac_clip` role on
+   the Mac (`controller: false`, `wake: false`) and `clip_vps_hub` on `vps-hub`
+   (`controller: false`, `wake: false`). In the Mac's operator-written static `coord.json`
+   (never on Linux hosts), pin `mac_clip` to the Mac's own `identity`:
+   ```json
+   "clip": {
+     "receive_roles": {
+       "mac_clip": { "host": "<mac-host>", "server": "<mac-server>" }
+     }
+   }
+   ```
+4. **Install the Mac LaunchAgent from the canonical checkout:**
+   ```sh
+   bin/ade-sched install config/launchd/com.djbclark.ade-clip-recv.plist \
+     --set "__STATE__=$HOME/.local/state/djbclark-ade/clip-recv"
+   bin/ade-sched status com.djbclark.ade-clip-recv
+   ```
+   (or flip `chosen = true` on `ade-clip-recv` in `config/ade.toml` via PR and run
+   `bin/ade-sched reconcile --yes --name ade-clip-recv`).
+5. **Verify live end-to-end from `vps-hub`:**
+   ```sh
+   printf 'em-dash — euro € check\n' | clip
+   ```
+   Expect exit `0`, safe byte-count/sha256 delivery line on stderr, clean UTF-8 on the Mac
+   pasteboard, and the message immediately erased from `ADE_CLIP_V1`.

@@ -42,6 +42,7 @@ SIGN_CLI_JS = REPO_ROOT / "lib" / "ade-sign" / "cli.js"
 MSG_TYPE = "ade-agent-message"
 APPROVAL_TYPE = "ade-operator-approval"
 FLEET_EXEC_TYPE = "ade-fleet-exec"
+CLIP_TYPE = "ade-clip"
 CONTRACT_VERSION = 1
 ALLOWED_ALGS = ("ed25519",)
 ALLOWED_PROVENANCE = ("mac-local", "cloud", "operator", "relay")

@@ -6,8 +6,14 @@ branch in a linked worktree or claimed CoW pasture, edits an entry's status line
 upstream already carries. It never pushes and never touches a remote beyond
 `git fetch`. Every subprocess gets an argv list (no shell).
 
+Fail closed on `landed:N` (2026-12-18): "landed in fork build N" is build history, not "no longer needs
+carrying", yet apply skips landed entries, so a fork-only pick marked that way silently dropped out of the
+fork at the next rebase. Build history now lives in `landed_in`, a still-wanted pick stays `carried`, and
+a `landed:N` / `landed:main` status is an error (list, apply, check-upstream, check; exit 2) unless the
+entry carries `audited_base`, the upstream tag or sha it was checked against.
+
 Exit codes: 0 ok, 1 refused (a precondition failed, nothing changed), 2 error
-(bad registry/usage/fetch/tool failure), 3 apply stopped (a conflict, aborted and
+(bad registry/usage/fetch/tool failure, or an unaudited landed entry), 3 apply stopped (a conflict, aborted and
 tree clean, or an entry's head moved), 4 check-upstream found drop candidates.
 """
 from __future__ import annotations
@@ -34,24 +40,28 @@ SCHEMA_VERSION = 1
 NETWORK_TIMEOUT = 600
 LOCAL_TIMEOUT = 120
 
-ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]*\Z")
 COMMIT_RE = re.compile(r"^[0-9a-f]{40}\Z")  # \Z: `$` also accepts a trailing newline, which never matches a commit
-OWNER_NAME_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)/([A-Za-z0-9._-]+)$")
-BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
-TARGET_RE = re.compile(r"^[a-z][a-z0-9]*-build-[1-9][0-9]*$")
-STATUS_RE = re.compile(r"^(queued|carried|landed:([1-9][0-9]*|main)|upstreamed|dropped)$")
-MARK_RE = re.compile(r"^(carried|landed:([1-9][0-9]*|main)|upstreamed|dropped)$")
+OWNER_NAME_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)/([A-Za-z0-9._-]+)\Z")
+BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*\Z")
+TARGET_RE = re.compile(r"^[a-z][a-z0-9]*-build-[1-9][0-9]*\Z")
+STATUS_RE = re.compile(r"^(queued|carried|landed:([1-9][0-9]*|main)|upstreamed|dropped)\Z")
+MARK_RE = re.compile(r"^(carried|upstreamed|dropped)\Z")  # landed:N is refused by mark (see do_mark)
+LANDED_RE = re.compile(r"^landed:([1-9][0-9]*|main)\Z")
+LANDED_IN_ARG_RE = re.compile(r"^([1-9][0-9]*|main)\Z")
+AUDITED_BASE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/+@-]{0,99}\Z")  # an upstream tag or sha
 ACTIVE = ("queued", "carried")
 OWN_ORGS = {"frdminc", "djbclark"}  # branches of these owners may be unpinned; every other source must pin
 # Unicode categories never allowed in notes and replaced in third-party text: control, format (bidi
 # overrides, zero-width, BOM), line and paragraph separators (U+2028/9) and surrogates.
 BAD_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs"})
-PR_RE = re.compile(r"^https://github\.com/[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9._-]+/pull/[0-9]+/?$")
+PR_RE = re.compile(r"^https://github\.com/[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9._-]+/pull/[0-9]+/?\Z")
 FIELDS = {"id", "component", "repo", "commit", "branch", "pr", "local_path", "expected_head", "intent",
-          "target", "targets", "status", "upstream", "order", "notes", "trial_required", "hold", "exclude"}
+          "target", "targets", "status", "upstream", "order", "notes", "trial_required", "hold", "exclude",
+          "landed_in", "audited_base"}
 REQUIRED = {"id", "component", "intent", "status"}
 STRING_FIELDS = ("id", "component", "repo", "intent", "target", "status", "commit", "branch", "upstream",
-                 "notes", "local_path", "expected_head", "hold")
+                 "notes", "local_path", "expected_head", "hold", "audited_base")
 
 TRAILER_RE = re.compile(r"^\(cherry picked from commit ([0-9a-f]{40})\)[ \t]*$", re.M)
 LARGE_PLAN = 20  # picks per entry above which the text output warns (a stacked or mis-based source)
@@ -162,7 +172,35 @@ def _validate_one(raw: dict[str, Any]) -> list[str]:
         raise RegistryError("trial_required must be a boolean")
     if "hold" in raw and not raw["hold"].strip():
         raise RegistryError("hold must be a non-empty reason")
+    if "landed_in" in raw:
+        built = raw["landed_in"]
+        if not isinstance(built, list) or not built or len(set(map(repr, built))) != len(built) \
+                or not all(x == "main" or (type(x) is int and x >= 1) for x in built):
+            raise RegistryError('landed_in must be a non-empty list of unique build numbers (ints from 1) and/or "main"')
+    if "audited_base" in raw and not AUDITED_BASE_RE.match(raw["audited_base"]):
+        raise RegistryError("audited_base must be an upstream tag or sha (letters, digits and ._/+@- only)")
     return list(targets)
+
+
+def landed_problems(entries: list[dict[str, Any]]) -> list[dict[str, str]]:
+    """Every `landed:N` / `landed:main` entry without `audited_base`, as {id, status, error} rows.
+
+    The status used to mean "built into fork build N", and apply skips it like history, so a fork-only pick
+    that was marked this way lapsed at the next rebase onto a new upstream base (seven picks by 2026-12-10,
+    three more found 2026-12-18). It is accepted only when an `audited_base` records that someone checked
+    it against the current base."""
+    return [{"id": e["id"], "status": e["status"],
+             "error": f"status {e['status']!r} has no audited_base: apply skips it, so a pick that is still wanted "
+                      f"is silently dropped at the next rebase; keep it status = \"carried\" and record the build in "
+                      f"landed_in, or mark it upstreamed/dropped, or add audited_base = \"<upstream tag or sha>\" "
+                      f"after checking it against the current base"}
+            for e in entries if LANDED_RE.match(e["status"]) and "audited_base" not in e]
+
+
+def require_no_landed_problems(entries: list[dict[str, Any]], what: str) -> None:
+    problems = landed_problems(entries)
+    if problems:
+        raise RegistryError(f"{what} refused: " + "; ".join(f"{p['id']}: {p['error']}" for p in problems))
 
 
 def validate_entries(data: dict[str, Any], component_ids: set[str]) -> list[dict[str, Any]]:
@@ -504,8 +542,9 @@ def do_apply(registry: Path, forks: Path, target: str, wt: Path, dry_run: bool,
              include_trial: bool = False, include_held: bool = False) -> tuple[int, dict[str, Any]]:
     if not TARGET_RE.match(target):
         raise RegistryError("target must look like PLATFORM-build-N (e.g. desktop-build-2)")
-    matching = apply_order([e for e in load_registry(registry, forks)
-                            if e["status"] in ACTIVE and target_matches(e, target)])
+    loaded = load_registry(registry, forks)
+    require_no_landed_problems(loaded, "apply")
+    matching = apply_order([e for e in loaded if e["status"] in ACTIVE and target_matches(e, target)])
     entries: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
     for entry in matching:
@@ -634,9 +673,47 @@ def atomic_write(path: Path, text: str) -> None:
         raise
 
 
-def do_mark(registry: Path, forks: Path, pick_id: str, status: str, note: str | None) -> dict[str, Any]:
+LANDED_IN_LINE = re.compile(r"^(\s*landed_in\s*=\s*)(\[[^\]\n]*\])(.*)$", re.S)
+
+
+def edit_landed_in(text: str, pick_id: str, build: int | str) -> tuple[str, list[int | str]]:
+    """Append `build` to the entry's single-line `landed_in` array (or add the line after `status`);
+    returns the new text and the resulting list."""
+    lines = re.split(r"(?<=\n)", text)
+    if lines and lines[-1] == "":
+        lines.pop()
+    start, end = _entry_block(lines, pick_id)
+    at = next((i for i in range(start, end) if re.match(r"^\s*landed_in\s*=", lines[i])), None)
+    if at is not None:
+        match = LANDED_IN_LINE.match(lines[at])
+        if not match:
+            raise RegistryError(f"{pick_id}: landed_in must be a single-line array to be edited in place")
+        current = tomllib.loads(f"landed_in = {match.group(2)}")["landed_in"]
+        merged = current if build in current else [*current, build]
+        lines[at] = LANDED_IN_LINE.sub(lambda m: f"{m.group(1)}{json.dumps(merged)}{m.group(3)}", lines[at], count=1)
+        return "".join(lines), merged
+    status_at = next((i for i in range(start, end) if re.match(r"^\s*status\s*=", lines[i])), None)
+    if status_at is None:
+        raise RegistryError(f"{pick_id}: no status line to add landed_in after")
+    newline = "\r\n" if lines[status_at].endswith("\r\n") else "\n"
+    if not lines[status_at].endswith("\n"):
+        lines[status_at] += newline
+    lines.insert(status_at + 1, f"landed_in = {json.dumps([build])}{newline}")
+    return "".join(lines), [build]
+
+
+def do_mark(registry: Path, forks: Path, pick_id: str, status: str, note: str | None,
+            landed_in: str | None = None) -> dict[str, Any]:
+    if LANDED_RE.match(status):
+        raise Refused(f"mark does not set {status!r}: it reads as history, apply skips it, and a pick that is still "
+                      "wanted is dropped at the next rebase (2026-12-18). Keep it `--status carried` and record the "
+                      "build with `--landed-in N|main`; use `upstreamed` or `dropped` when it no longer needs "
+                      "carrying (a hand-edited audited_base is the only way to keep a landed status)")
     if not MARK_RE.match(status):
-        raise RegistryError("status must be carried, landed:N, landed:main, upstreamed or dropped")
+        raise RegistryError("status must be carried, upstreamed or dropped")
+    if landed_in is not None and not LANDED_IN_ARG_RE.match(landed_in):
+        raise RegistryError("--landed-in must be a build number (from 1) or main")
+    build: int | str | None = None if landed_in is None else (landed_in if landed_in == "main" else int(landed_in))
     if note is not None and (not note.strip() or has_bad_chars(note)):
         raise RegistryError("note must be one non-empty line without control characters")
     registry = registry.resolve()
@@ -656,6 +733,9 @@ def do_mark(registry: Path, forks: Path, pick_id: str, status: str, note: str | 
         raise RegistryError(f"no pick with id {pick_id!r}")
     text = registry.read_text(encoding="utf-8")
     new_text = edit_status(text, pick_id, status, note, current.get("notes"))
+    merged: list[int | str] = []
+    if build is not None:
+        new_text, merged = edit_landed_in(new_text, pick_id, build)
     try:
         updated = validate_entries(tomllib.loads(new_text), component_ids(forks))
     except ValueError as error:  # RegistryError is a ValueError: let it through as is
@@ -667,6 +747,8 @@ def do_mark(registry: Path, forks: Path, pick_id: str, status: str, note: str | 
             entry["status"] = status
             if note:
                 entry["notes"] = f"{entry['notes']} | {note}" if entry.get("notes") else note
+            if build is not None:
+                entry["landed_in"] = merged
     if updated != expected:
         raise RegistryError("edit would change more than the target entry's status/notes; aborted")
     atomic_write(registry, new_text)
@@ -752,11 +834,12 @@ def check_patch(entry: dict[str, Any], upstream: str) -> dict[str, str] | None:
 
 
 def do_check_upstream(registry: Path, forks: Path, component: str | None) -> tuple[int, dict[str, Any]]:
-    entries = [e for e in load_registry(registry, forks) if e["status"] in ACTIVE
-               and (component is None or e["component"] == component)]
+    loaded = load_registry(registry, forks)
+    entries = [e for e in loaded if e["status"] in ACTIVE and (component is None or e["component"] == component)]
     upstreams = {row["id"]: row["upstream"] for row in _forks_rows(forks)}
     candidates: list[dict[str, Any]] = []
-    errors: list[dict[str, str]] = []
+    errors: list[dict[str, str]] = [{"id": p["id"], "check": "registry", "error": p["error"]}
+                                    for p in landed_problems(loaded)]
     for entry in entries:
         reasons: list[dict[str, str]] = []
         try:
@@ -806,8 +889,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true")
     p = sub.add_parser("mark", help="set an entry's status (edit the registry in a linked worktree or claimed CoW pasture)")
     p.add_argument("id")
-    p.add_argument("--status", required=True)
+    p.add_argument("--status", required=True, help="carried, upstreamed or dropped (landed:N is refused: use --landed-in)")
     p.add_argument("--note")
+    p.add_argument("--landed-in", metavar="N|main",
+                   help="also record a fork build number (or main) in the entry's landed_in history")
+    p = sub.add_parser("check", help="validate the registry; exit 2 on any invalid entry or unaudited landed:N status")
+    p.add_argument("--json", action="store_true")
     p = sub.add_parser("check-upstream", help="report queued and carried entries upstream already carries")
     p.add_argument("--component")
     p.add_argument("--json", action="store_true")
@@ -825,13 +912,24 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         if args.cmd == "list":
-            rows = [public(e) for e in apply_order(load_registry(args.registry, args.forks))
+            loaded = load_registry(args.registry, args.forks)
+            rows = [public(e) for e in apply_order(loaded)
                     if (not args.component or e["component"] == args.component)
                     and (not args.target or target_matches(e, args.target))
                     and status_matches(e["status"], args.status)]
-            emit({"schema_version": SCHEMA_VERSION, "picks": rows}, args.json,
+            problems = landed_problems(loaded)  # registry-wide, whatever the filters
+            emit({"schema_version": SCHEMA_VERSION, "picks": rows, "errors": problems}, args.json,
                  "\n".join(map(list_line, rows)) or "(no matching picks)")
-            return EXIT_OK
+            for problem in problems:
+                print(f"ade-fork-picks: ERROR {problem['id']}: {problem['error']}", file=sys.stderr)
+            return EXIT_ERROR if problems else EXIT_OK
+        if args.cmd == "check":
+            loaded = load_registry(args.registry, args.forks)
+            problems = landed_problems(loaded)
+            emit({"schema_version": SCHEMA_VERSION, "checked": len(loaded), "errors": problems}, args.json,
+                 f"{len(loaded)} entries ok" if not problems else
+                 "\n".join(f"ERROR {p['id']}: {p['error']}" for p in problems))
+            return EXIT_ERROR if problems else EXIT_OK
         if args.cmd == "apply":
             code, report = do_apply(args.registry, args.forks, args.target, args.workspace.resolve(),
                                     args.dry_run, args.include_trial, args.include_held)
@@ -858,8 +956,9 @@ def main(argv: list[str] | None = None) -> int:
             emit(report, args.json, "\n".join(lines))
             return code
         if args.cmd == "mark":
-            result = do_mark(args.registry, args.forks, args.id, args.status, args.note)
-            print(f"{result['id']}: {result['previous_status']} -> {result['status']}")
+            result = do_mark(args.registry, args.forks, args.id, args.status, args.note, args.landed_in)
+            print(f"{result['id']}: {result['previous_status']} -> {result['status']}"
+                  + (f" (landed_in +{args.landed_in})" if args.landed_in else ""))
             return EXIT_OK
         code, report = do_check_upstream(args.registry, args.forks, args.component)
         text = "\n".join([f"drop candidate {c['id']}: " + "; ".join(r["detail"] for r in c["reasons"])
