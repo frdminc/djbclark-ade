@@ -581,6 +581,57 @@ def _paseo_plugin_enabled(row: dict[str, Any]) -> bool | None:
     return None
 
 
+def observe_progress_integration(
+    root: Path, *, runner: Runner | None, probe_timeout_s: float,
+) -> list[Observation]:
+    """Compare with the plugin Paseo lists and check for the launcher on PATH."""
+    name = "paseo-progress"
+    relative_skill = Path("skills") / name / "SKILL.md"
+    canonical = root / relative_skill
+    if not canonical.is_file() or _probe_executable_missing("paseo"):
+        return []
+    argv = ["paseo", "plugin", "ls", "progress", "--json"]
+    run = runner or (
+        lambda args, cwd: _default_runner(args, cwd, timeout_s=probe_timeout_s)
+    )
+    try:
+        proc = run(argv, root)
+        if proc.returncode:
+            raise ValueError(f"Paseo plugin listing exited {proc.returncode}")
+        plugins = _paseo_plugin_rows(json.loads(proc.stdout))
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        return [Observation("skill", name, "warn", f"could not check bundled skill: {exc}")]
+
+    plugin = next((row for row in plugins if _paseo_plugin_id(row) == "progress"), None)
+    if plugin is None:
+        return []
+    try:
+        directory = plugin.get("path")
+        if not isinstance(directory, str) or not Path(directory).is_absolute():
+            raise ValueError("Paseo did not report an absolute plugin path")
+        bundled = Path(directory) / relative_skill
+        if not bundled.is_file():
+            raise ValueError(f"bundled skill missing at {bundled}")
+        same = canonical.read_bytes() == bundled.read_bytes()
+        skill = Observation(
+            "skill", name, "ok" if same else "warn",
+            "matches the installed plugin's bundled skill" if same else
+            f"drift from {bundled}; review upstream before refreshing the ADE copy",
+        )
+    except (OSError, ValueError) as exc:
+        skill = Observation("skill", name, "warn", f"could not check bundled skill: {exc}")
+
+    launcher = shutil.which(name)
+    return [
+        skill,
+        Observation(
+            "command", name, "ok" if launcher else "warn",
+            f"found on PATH at {launcher}" if launcher else
+            "missing from PATH; use Install command in the Progress panel",
+        ),
+    ]
+
+
 def observe_paseo_plugin(
     component_id: str,
     plugin_id: str,
@@ -2306,6 +2357,9 @@ def doctor(
         obs.append(codex_budget)
         if codex_budget.status in ("missing", "error"):
             hard_missing += 1
+    obs.extend(observe_progress_integration(
+        catalog.root, runner=runner, probe_timeout_s=probe_timeout_s,
+    ))
     pi_paths = observe_pi_extension_paths(home=wiring_home)
     if pi_paths is not None:
         obs.append(pi_paths)
