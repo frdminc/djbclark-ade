@@ -1,7 +1,6 @@
 """Read-only fleet drift checks and explicitly requested local repairs."""
 from __future__ import annotations
 
-import argparse
 import json
 import os
 import platform
@@ -366,8 +365,8 @@ def scan(config, hosts, local, home, now):
         if entry is None and host != local:
             continue
 
-        def add(kind, fix_class, detail, step, magnitude=1):
-            cause = f"fleet.{kind}.{host}"
+        def add(kind, fix_class, detail, step, magnitude=1, *, _host=host):
+            cause = f"fleet.{kind}.{_host}"
             finding = Finding(cause, "info" if fix_class == "info" else "warning",
                               fix_class, detail, step, magnitude)
             findings.append(finding)
