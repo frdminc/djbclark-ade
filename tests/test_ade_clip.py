@@ -370,6 +370,28 @@ sys.exit({rc})
     return path
 
 
+FORMAT_REFUSED_CODEPOINTS = [0x061C, 0x200B, 0x200C, 0x200D, 0x200E, 0x200F, 0x202A, 0x202B, 0x202C, 0x202D, 0x202E, 0x2060, 0x2066, 0x2067, 0x2068, 0x2069, 0xFEFF]
+
+
+def _make_fake_notify(path: Path, out_json: Path, *, rc: int = 0) -> Path:
+    """Fake osascript-compatible notifier: records argv and the process environment keys, exits with `rc`."""
+    path.write_text(
+        f"""#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+out = Path({str(out_json)!r})
+calls = json.loads(out.read_text(encoding="utf-8")) if out.exists() else []
+calls.append({{"argv": sys.argv[1:]}})
+out.write_text(json.dumps(calls), encoding="utf-8")
+sys.stderr.write("fake notifier stderr must never be logged")
+sys.exit({rc})
+""",
+        encoding="utf-8",
+    )
+    path.chmod(path.stat().st_mode | stat.S_IXUSR)
+    return path
+
+
 def _clean_ade_env() -> dict[str, str]:
     return {
         k: v
@@ -604,6 +626,46 @@ class AdeClipSenderTests(unittest.TestCase):
             self.assertNotIn(b"SEND_SECRET_7741", res.stdout, label)
             self.assertNotIn(b"SEND_SECRET_7741", res.stderr, label)
         # Must fail before touching coord.sock or publishing anything.
+        self.assertEqual(broker.commands, [])
+        self.assertEqual(broker.clip_msgs, {})
+
+
+    def test_sender_refuses_bidi_controls_and_zero_width_without_echo(self) -> None:
+        """Part of #1573 Part 2 (operator ruling 2026-12-18): sender refuses bidi controls and zero-width characters."""
+        for cp in FORMAT_REFUSED_CODEPOINTS:
+            sample = f"CANARY_SENDER_{cp:04x}{chr(cp)}tail".encode("utf-8")
+            with self.assertRaises(ade_clip.ClipError) as ctx:
+                ade_clip.validate_input_bytes(sample)
+            self.assertIn("bidi control or zero-width", str(ctx.exception), f"U+{cp:04X}")
+            self.assertNotIn("CANARY_SENDER_", str(ctx.exception))
+        # Neighbours and ordinary text still pass verbatim.
+        for cp in (0x061B, 0x061D, 0x200A, 0x2010, 0x202F, 0x205F, 0x2061, 0x2065, 0x206A, 0xFEFE):
+            raw = f"ok{chr(cp)}ok".encode("utf-8")
+            self.assertEqual(ade_clip.validate_input_bytes(raw)[0].encode("utf-8"), raw, f"U+{cp:04X}")
+
+        state, _cfg, _mf, marker = _write_coord_env(self.root)
+        fx = _setup_signing_fixture(self.root)
+        broker = FakeClipCoordBroker(state / "coord.sock")
+        self.addCleanup(broker.close)
+        broker.add_role("mac_clip", host="bigmac", server="srv-mac")
+        for label, payload in (
+            ("rlo", "SEND_SECRET_8802\u202e" + "txt.exe"),
+            ("zwsp", "SEND_SECRET_8802\u200b"),
+            ("bom", "SEND_SECRET_8802\ufeff"),
+            ("isolate", "SEND_SECRET_8802\u2066"),
+        ):
+            res = self._run_send_cli(
+                payload.encode("utf-8"),
+                env_extra={
+                    "ADE_COORD_ENROLLMENT_MARKER": str(marker),
+                    "ADE_SIGN_KEYS_TOML": str(fx["keys_toml"]),
+                    "ADE_CLIP_PRIVATE_KEY_FILE": str(fx["priv_paths"]["vps-hub"]),
+                },
+                args=["--json"],
+            )
+            self.assertEqual(res.returncode, 1, label)
+            self.assertNotIn(b"SEND_SECRET_8802", res.stdout, label)
+            self.assertNotIn(b"SEND_SECRET_8802", res.stderr, label)
         self.assertEqual(broker.commands, [])
         self.assertEqual(broker.clip_msgs, {})
 
@@ -1343,6 +1405,168 @@ else:
         self.assertEqual(broker.clip_acks[("mac_clip", "clip-ctrl-ok")]["record"]["disposition"], "processed")
 
 
+    def _recv_fixture(self, name: str) -> tuple[Any, Path, dict[str, Any], Path, Path, Path, Path]:
+        broker_dir = self.root / f"broker_{name}"
+        broker_dir.mkdir(mode=0o700)
+        sock_path = broker_dir / "coord.sock"
+        broker = FakeClipCoordBroker(sock_path, daemon_identity={"host": "bigmac", "server": "srv-mac"})
+        self.addCleanup(broker.close)
+        broker.add_role("mac_clip", host="bigmac", server="srv-mac")
+        broker.add_role("clip_vps_hub", host="vps-hub", server="srv-linux")
+        fx = _setup_signing_fixture(self.root)
+        env_dir = self.root / f"env_{name}"
+        env_dir.mkdir()
+        _, _, _, marker = _write_coord_env(env_dir, host="bigmac", server="srv-mac")
+        out_bytes = self.root / f"{name}_out.bin"
+        out_meta = self.root / f"{name}_meta.json"
+        count_file = self.root / f"{name}_calls.log"
+        fake_clip = _make_fake_clip(self.root / f"fake-clip-{name}", out_bytes, out_meta, rc=0, count_file=count_file)
+        return broker, sock_path, fx, marker, fake_clip, out_bytes, count_file
+
+    def test_receiver_rejects_signed_bidi_and_zero_width_without_copy_notice_or_echo(self) -> None:
+        """Part of #1573 Part 2: receiver rejects signed bidi controls / zero-width with the fixed reason; no copy, no notice."""
+        broker, sock_path, fx, marker, fake_clip, out_bytes, count_file = self._recv_fixture("fmt")
+        notify_out = self.root / "fmt_notify.json"
+        fake_notify = _make_fake_notify(self.root / "fake-notify-fmt", notify_out)
+        ids = []
+        for cp in FORMAT_REFUSED_CODEPOINTS:
+            mid = f"clip-fmt-{cp:04x}"
+            ids.append(mid)
+            broker.put_clip_msg("mac_clip", mid, _make_signed_envelope(fx, f"RECV_SECRET_5531{chr(cp)}tail", msg_id=mid))
+        proc = subprocess.run(
+            [
+                sys.executable, str(ROOT / "bin" / "ade-clip-recv"),
+                "--once", "--limit", "50", "--allow-non-darwin",
+                "--sock", str(sock_path), "--clip-bin", str(fake_clip), "--notify-bin", str(fake_notify), "--json",
+            ],
+            capture_output=True, text=True, env=self._recv_env(marker, fx), timeout=30, check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        summary = json.loads(proc.stdout)
+        self.assertEqual(summary["applied"], [])
+        self.assertFalse(count_file.exists(), "clip must never be invoked for bidi/zero-width characters")
+        self.assertFalse(out_bytes.exists())
+        self.assertFalse(notify_out.exists(), "no notification for a rejected message")
+        self.assertNotIn("RECV_SECRET_5531", proc.stdout)
+        self.assertNotIn("RECV_SECRET_5531", proc.stderr)
+        reasons = {entry["message_id"]: entry["reason"] for entry in summary["rejected"]}
+        for mid in ids:
+            self.assertEqual(reasons.get(mid), "bidi_or_zero_width", mid)
+            ack = broker.clip_acks.get(("mac_clip", mid))
+            self.assertIsNotNone(ack, mid)
+            self.assertEqual(ack["record"]["disposition"], "rejected", mid)
+            self.assertIs(ack["record"]["applied"], False, mid)
+            self.assertIn(("mac_clip", mid), broker.deleted_msgs, mid)
+
+    def test_receiver_posts_notice_after_delivery_with_argv_only_and_never_clipboard_text(self) -> None:
+        """Part of #1573 Part 2: paste is consent plus notice. A valid delivery goes straight to clip, then one notice."""
+        broker, sock_path, fx, marker, fake_clip, out_bytes, _count = self._recv_fixture("notice")
+        notify_out = self.root / "notice_notify.json"
+        fake_notify = _make_fake_notify(self.root / "fake-notify-notice", notify_out)
+        text = "NOTICE_SECRET_9917 \"quoted\" 'single' $(touch /tmp/pwn) `id` \\ line2\n\u65e5\u672c\u8a9e"
+        broker.put_clip_msg("mac_clip", "clip-notice-1", _make_signed_envelope(fx, text, msg_id="clip-notice-1"))
+        proc = subprocess.run(
+            [
+                sys.executable, str(ROOT / "bin" / "ade-clip-recv"),
+                "--once", "--allow-non-darwin",
+                "--sock", str(sock_path), "--clip-bin", str(fake_clip), "--notify-bin", str(fake_notify), "--json",
+            ],
+            capture_output=True, text=True, env=self._recv_env(marker, fx), timeout=30, check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        summary = json.loads(proc.stdout)
+        self.assertEqual(len(summary["applied"]), 1)
+        self.assertIs(summary["applied"][0]["notified"], True)
+        self.assertEqual(out_bytes.read_bytes(), text.encode("utf-8"))  # delivered verbatim, no approval step
+        self.assertEqual(broker.clip_acks[("mac_clip", "clip-notice-1")]["record"]["disposition"], "processed")
+        calls = json.loads(notify_out.read_text(encoding="utf-8"))
+        self.assertEqual(len(calls), 1)
+        argv = calls[0]["argv"]
+        # Values travel as the last two argv items read by `on run argv`; the script itself is fixed.
+        self.assertEqual(argv[:6], ["-e", "on run argv", "-e", "display notification (item 1 of argv) with title (item 2 of argv)", "-e", "end run"])
+        self.assertEqual(len(argv), 8)
+        message, title = argv[6], argv[7]
+        self.assertEqual(title, "ADE clipboard")
+        self.assertEqual(message, f"Clipboard from vps-hub (clip_vps_hub) \u2014 {len(text)} chars")
+        self.assertNotIn("NOTICE_SECRET_9917", "".join(argv))
+        self.assertNotIn("NOTICE_SECRET_9917", proc.stdout + proc.stderr)
+        self.assertNotIn("fake notifier stderr", proc.stderr)
+
+    def test_notification_failure_never_undoes_or_blocks_delivery(self) -> None:
+        """Part of #1573 Part 2: a failing, timing-out or missing notifier is logged; the delivery stands."""
+        broker, sock_path, fx, marker, fake_clip, out_bytes, _count = self._recv_fixture("notifyfail")
+        bad_notify = _make_fake_notify(self.root / "fake-notify-bad", self.root / "bad_notify.json", rc=1)
+        broker.put_clip_msg("mac_clip", "clip-nf-1", _make_signed_envelope(fx, "hello nf", msg_id="clip-nf-1"))
+        proc = subprocess.run(
+            [
+                sys.executable, str(ROOT / "bin" / "ade-clip-recv"),
+                "--once", "--allow-non-darwin",
+                "--sock", str(sock_path), "--clip-bin", str(fake_clip), "--notify-bin", str(bad_notify), "--json",
+            ],
+            capture_output=True, text=True, env=self._recv_env(marker, fx), timeout=30, check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        summary = json.loads(proc.stdout)
+        self.assertEqual(len(summary["applied"]), 1)
+        self.assertIs(summary["applied"][0]["notified"], False)
+        self.assertEqual(out_bytes.read_bytes(), b"hello nf")
+        self.assertEqual(broker.clip_acks[("mac_clip", "clip-nf-1")]["record"]["disposition"], "processed")
+        self.assertIn("notify_failed msg=clip-nf-1", proc.stderr)
+
+        # A notifier path that cannot be executed (OSError) behaves the same.
+        broker.put_clip_msg("mac_clip", "clip-nf-2", _make_signed_envelope(fx, "hello nf2", msg_id="clip-nf-2"))
+        proc2 = subprocess.run(
+            [
+                sys.executable, str(ROOT / "bin" / "ade-clip-recv"),
+                "--once", "--allow-non-darwin",
+                "--sock", str(sock_path), "--clip-bin", str(fake_clip),
+                "--notify-bin", str(self.root / "no-such-notifier"), "--json",
+            ],
+            capture_output=True, text=True, env=self._recv_env(marker, fx), timeout=30, check=False,
+        )
+        self.assertEqual(proc2.returncode, 0, proc2.stderr)
+        summary2 = json.loads(proc2.stdout)
+        self.assertEqual(len(summary2["applied"]), 1)
+        self.assertIs(summary2["applied"][0]["notified"], False)
+        self.assertEqual(broker.clip_acks[("mac_clip", "clip-nf-2")]["record"]["disposition"], "processed")
+
+        # A hung notifier is cut off by the timeout and the delivery still stands.
+        with mock.patch.object(ade_clip, "NOTIFY_TIMEOUT_S", 0.5):
+            hang = self.root / "fake-notify-hang"
+            hang.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(30)\n", encoding="utf-8")
+            hang.chmod(0o755)
+            started = time.monotonic()
+            self.assertFalse(ade_clip.post_clip_notification("vps-hub", "clip_vps_hub", 3, notify_bin_override=str(hang)))
+            self.assertLess(time.monotonic() - started, 10.0)
+
+    def test_notification_text_is_validated_and_capped(self) -> None:
+        """Part of #1573 Part 2: notification fields are printable ASCII and length-capped; count never negative."""
+        calls: list[list[str]] = []
+
+        def fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess:
+            calls.append(argv)
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+        with mock.patch.object(ade_clip.subprocess, "run", side_effect=fake_run):
+            self.assertTrue(
+                ade_clip.post_clip_notification("h" * 500 + "\n\u202e", "r\x1b[31m" + "x" * 500, -5, notify_bin_override="/bin/true")
+            )
+        message = calls[0][-2]
+        self.assertNotIn("\n", message)
+        self.assertNotIn("\x1b", message)
+        self.assertNotIn("\u202e", message)
+        self.assertEqual(message, f"Clipboard from {'h' * 64} (r[31m{'x' * 59}) \u2014 0 chars")
+        # Not on macOS and no override: no osascript is attempted.
+        with mock.patch.object(ade_clip.sys, "platform", "linux"), mock.patch.object(ade_clip.subprocess, "run") as run:
+            self.assertFalse(ade_clip.post_clip_notification("vps-hub", "clip_vps_hub", 1))
+            run.assert_not_called()
+        # On macOS the real notifier is the system osascript.
+        with mock.patch.object(ade_clip.sys, "platform", "darwin"), mock.patch.object(ade_clip.subprocess, "run", side_effect=fake_run):
+            calls.clear()
+            ade_clip.post_clip_notification("vps-hub", "clip_vps_hub", 7)
+            self.assertEqual(calls[0][0], "/usr/bin/osascript")
+
+
 class AdeClipSchedInventoryTests(unittest.TestCase):
     def test_plist_renders_via_ade_sched_and_inventory_is_unchosen(self) -> None:
         plist = ROOT / "config" / "launchd" / "com.djbclark.ade-clip-recv.plist"
@@ -1392,6 +1616,50 @@ class AdeClipSchedInventoryTests(unittest.TestCase):
                 mt.rewrite_unified(p_path, tomllib.loads(production)["model_tiers"]),
                 mt.rewrite_unified(g_path, tomllib.loads(generated)["model_tiers"]),
             )
+
+
+class AdeClipRefusedSetParityTests(unittest.TestCase):
+    """Python and JS must refuse exactly the same code units (issue #1573)."""
+
+    @staticmethod
+    def _python_refused() -> list[int]:
+        """Code units refused by the sender validator, one at a time."""
+        out = []
+        for cp in range(0x10000):
+            if 0xD800 <= cp <= 0xDFFF:
+                continue  # lone surrogates cannot be UTF-8 encoded; JS never refuses them
+            try:
+                ade_clip.validate_input_bytes(chr(cp).encode("utf-8"))
+            except ade_clip.ClipError:
+                out.append(cp)
+        return out
+
+    def test_sender_receiver_and_js_refuse_the_same_set(self) -> None:
+        py_sender = self._python_refused()
+        py_receiver = [
+            cp for cp in range(0x10000)
+            if not 0xD800 <= cp <= 0xDFFF
+            and (cp == 0 or ade_clip.FORBIDDEN_CONTROL_RE.search(chr(cp)) or ade_clip.FORBIDDEN_FORMAT_RE.search(chr(cp)))
+        ]
+        self.assertEqual(py_sender, py_receiver)
+        expected = set(FORMAT_REFUSED_CODEPOINTS)
+        expected |= {cp for cp in range(0x20) if cp not in (0x09, 0x0A, 0x0D)}
+        expected |= {0x7F, *range(0x80, 0xA0)}
+        self.assertEqual(py_sender, sorted(expected))
+
+        node = shutil.which("node")
+        if node is None:
+            self.skipTest("node not available")
+        policy = (ROOT / "lib" / "ade-coord" / "clip-text-policy.js").as_uri()
+        proc = subprocess.run(
+            [
+                node, "--input-type=module", "-e",
+                "import {refusedClipCodeUnits} from " + json.dumps(policy) + "; console.log(JSON.stringify(refusedClipCodeUnits()));",
+            ],
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(json.loads(proc.stdout), py_sender)
 
 
 if __name__ == "__main__":

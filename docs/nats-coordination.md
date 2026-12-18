@@ -745,8 +745,11 @@ and sends strictly over local `coord.sock` to `ADE_CLIP_V1`:
   Refuses (never strips) invalid UTF-8, NUL (`\x00`), ESC (`0x1b`), all other C0 controls
   except TAB (`0x09`), LF (`0x0a`), and CR (`0x0d`), DEL (`0x7f`), and C1 controls
   (`U+0080`–`U+009F`) before signing or publishing, with a fixed error message that never
-  echoes payload bytes. `ClipCarrier.publish` (`lib/ade-coord/clip.js`) enforces the same
-  control-byte refusal as defense in depth.
+  echoes payload bytes. Since 2026-12-18 (operator ruling, #1573 Part 2) it also refuses
+  Unicode bidi controls (`U+061C`, `U+200E`, `U+200F`, `U+202A`–`U+202E`, `U+2066`–`U+2069`)
+  and zero-width characters (`U+200B`, `U+200C`, `U+200D`, `U+2060`, `U+FEFF`).
+  `ClipCarrier.publish` (`lib/ade-coord/clip.js`, text policy in `lib/ade-coord/clip-text-policy.js`)
+  enforces the same refusal as defense in depth.
 - **Pre-flight route checks:** before publishing, checks enrollment (with strict ownership
   and mode checks on marker, config, and `generation_manifest`), trusted same-UID
   non-symlink `coord.sock`, per-host signing key + static registry entry, active `mac_clip`
@@ -792,6 +795,19 @@ Runs on macOS only (`--allow-non-darwin` exists for unit tests on Linux CI):
     writing to `pbcopy` and `record_outcome` updating `attempts.sqlite`, the pre-committed
     attempt row stays `failed` (`applied: false`) and the next tick acks `failed` without
     re-invoking `clip` — an intentional at-most-once bias so pastes never replay.
+- **Paste is consent plus notice (operator ruling 2026-12-18, #1573 Part 2):** there is no
+  per-delivery Mac-side approval. A valid delivery goes straight to the clipboard through `clip`
+  as above. After a successful delivery (`processed` or `applied_verify_warned`, ack attempted)
+  the receiver posts one local macOS notification, titled `ADE clipboard`, reading
+  `Clipboard from <sender host> (<sender role>) — <N> chars`. The text is built only from the
+  validated sender host and role (printable ASCII, capped at 64 characters each) and the
+  character count, never clipboard content. Values reach `/usr/bin/osascript` as the last two
+  argv items read by an `on run argv` handler, so nothing is interpolated into a shell or an
+  AppleScript string (`--notify-bin` / `ADE_CLIP_NOTIFY_BIN` replace the executable for tests;
+  outside macOS, with no override, no notice is attempted). A notification failure (non-zero
+  exit, 5 s timeout, missing executable) logs `notify_failed msg=<id>` and sets
+  `"notified": false` in the JSON summary; it never undoes, retries or blocks the delivery,
+  and rejected or failed messages post no notice.
 - **Rate limits & log hygiene:** caps applies at `--max-per-tick` (default `3`) and
   `--max-per-minute` (default `15`), deferring excess valid messages cleanly without
   rejecting them. All untrusted identifiers and reasons in logs pass through
@@ -801,7 +817,10 @@ Runs on macOS only (`--allow-non-darwin` exists for unit tests on Linux CI):
   runs `bin/ade-clip-recv --watch --interval 1 --duration 55` every 60 s through
   `bin/ade-job-run` (`StartInterval=60`, `platforms = ["mac"]`, `chosen = false` in
   `config/ade.toml`). It is **not** installed until the Fork 14 r7 window enables the
-  `ade-coord` plugin on the Mac (`fae60843`, issue `#1412` step 4).
+  `ade-coord` plugin on the Mac (`fae60843`, issue `#1412` step 4). **Enabling is still
+  pending (2026-12-18):** the paste-is-consent ruling above and the bidi/zero-width refusal
+  below were decided without flipping `chosen`; turning `ade-clip-recv` on needs its own
+  explicit operator yes (issue `#1573` stays open for it).
 
 ### Security: paste-injection threat and byte policy
 
@@ -819,6 +838,23 @@ Runs on macOS only (`--allow-non-darwin` exists for unit tests on Linux CI):
   without notice and can mask truncation or escape-sequence tricks, while legitimate copies
   keep TAB, LF, CR, printable ASCII, and ordinary Unicode verbatim. Error and log messages
   are fixed and never echo payload bytes.
+- **Refuse bidi controls and zero-width characters (operator ruling 2026-12-18, #1573 Part 2):**
+  sender, carrier and receiver also refuse (never strip) Unicode bidi controls (`U+061C`, `U+200E`,
+  `U+200F`, `U+202A`–`U+202E`, `U+2066`–`U+2069`) and zero-width characters (`U+200B`, `U+200C`,
+  `U+200D`, `U+2060`, `U+FEFF`); the receiver acks `rejected` with the fixed reason
+  `bidi_or_zero_width`, never copying or echoing. These can reorder or hide text so a pasted
+  command reads differently from what runs (Trojan Source style). The set includes ZWJ
+  (`U+200D`) and ZWNJ (`U+200C`), so emoji ZWJ sequences (family and skin-tone emoji) and
+  some Persian/Indic text cannot be relayed; send those another way. `bin/ade_clip.py`
+  (`FORBIDDEN_CONTROL_RE`, `FORBIDDEN_FORMAT_RE`) and `lib/ade-coord/clip-text-policy.js` keep
+  the identical refused set, pinned by `tests/test_ade_clip.py`
+  (`AdeClipRefusedSetParityTests`, which loads the JS module with plain `node`) and
+  `lib/ade-coord/test/unit-clip-text-policy.test.js`.
+- **Consent model (operator ruling 2026-12-18, "paste is consent plus notice"):** a sender
+  holding an enrolled host key can write the Mac clipboard without a per-delivery approval;
+  the compensating controls are the refusals above, the rate caps, the Ed25519 host binding,
+  and the after-delivery notification described under the receiver. The receiver stays
+  `chosen = false` until the operator separately approves enabling it.
 - **Short-lived carrier, shared-token caveats, and avoiding secrets:** although `ADE_CLIP_V1`
   erases messages immediately after ack and expires them after 5 minutes (and nothing is
   written to `ADE_COORD_V1` or `coord.sqlite`), clipboard payloads still traverse the NATS
