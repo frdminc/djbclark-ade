@@ -2630,7 +2630,10 @@ def fleet_beacon_tick(st, t, load1, ncpu, churn, prof, dry):
         now_ts=t,
         home=HOME,
     )
-    fm.write_and_publish_beacon(STATE_DIR, beacon, dry_run=dry, log_fn=log, state=st, now_ts=t)
+    enrolled_expected = host_entry.get("enrolled_expected", any(host_entry.get(key) is True for key in
+                                      ("eligible_workers", "eligible_builds", "interactive_candidate")))
+    fm.write_and_publish_beacon(STATE_DIR, beacon, dry_run=dry, log_fn=log, state=st, now_ts=t,
+                                enrolled_expected=enrolled_expected is True)
 
 
 def cmd_sample(a):

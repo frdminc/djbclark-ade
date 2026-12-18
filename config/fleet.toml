@@ -1,4 +1,6 @@
-# Generic fleet load distribution defaults (schema_version = 1).
+# Generic fleet load distribution defaults (# Per-host enrollment expectations belong in the site overlay's [[fleet.host]]
+# rows. Set enrolled_expected explicitly when it differs from fleet eligibility.
+schema_version = 1).
 # Design: docs/fleet-load-distribution.md (Phase 1A, 2026-12-06).
 #
 # Public tracked config ONLY: zero hostnames, zero Tailscale URLs, zero serverIds,

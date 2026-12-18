@@ -3755,13 +3755,15 @@ class Choice:
     model_note: str = ""            # how a model family resolved (hold, state fallback, unresolved); empty for a literal id
     fleet_defer: str = ""           # set by fleet placement when every host is over its load ceiling: why the launch must wait
 
+    fleet_host_warning: str = ""
+
     @property
     def dispatch_warnings(self) -> list[str]:
         """What the `dispatch` line still lacks before it places the worker correctly (stderr and `dispatch_warnings` in --json)."""
         if self.service.acp_agent == "cursor-cloud":
-            return []                   # a cloud agent: no Paseo workspace to place it in
+            return [self.fleet_host_warning] if self.fleet_host_warning else []  # a cloud agent: no Paseo workspace to place it in
         pl = self.placement
-        out = []
+        out = [self.fleet_host_warning] if self.fleet_host_warning else []
         if self.fleet_defer:
             out.append(f"DEFER, do not launch yet: {self.fleet_defer}; queue the slice and re-run plan when "
                        "`ade-fleet status` shows a host under its load ceiling")
@@ -3817,6 +3819,8 @@ class Choice:
         native `paseo run` flags; callers append only the positional brief (and any extra labels). For `frontier`, emits
         `--reservation '<reservation>'` (or the bound `--reservation ID`) before `--`. Without placement (`route`), the
         bare `paseo run` flags, a template. Cursor Cloud uses cursor-cloud launch. `dispatch_warnings` names what is missing."""
+        if self.fleet_host_warning:
+            return ""
         run = self._run_args(quote_template=self.placement is not None)
         if run is None:
             return self._cursor_cloud_dispatch()
@@ -6210,8 +6214,8 @@ def main(argv: list[str] | None = None) -> int:
             snap = _fr.load_fleet_snapshot()
         except ImportError:
             _fr = None
+        req_host = "local" if getattr(args, "local_only", False) else (getattr(args, "host", None) or "auto")
         if _fr is not None and snap is not None:
-            req_host = "local" if getattr(args, "local_only", False) else (getattr(args, "host", None) or "auto")
             req_os = getattr(args, "target_os", None)
             req_caps = list(getattr(args, "require_cap", None) or [])
             cwd_repo = Path(args.cwd).expanduser() if getattr(args, "cwd", None) else Path.cwd()
@@ -6294,12 +6298,10 @@ def main(argv: list[str] | None = None) -> int:
                     c.fleet_defer = f"no fleet host can take it now: the caller's host is over its load ceiling ({hp.host_reason})"
                 elif hp.target_host:
                     wave_host_reserved[hp.target_host] = wave_host_reserved.get(hp.target_host, 0) + 1
-                if effective_req_host not in ("auto", "local") and hp.target_host != effective_req_host:
-                    print(
-                        f"WARNING: slice {i + 1} ({k}): requested --host {effective_req_host} ineligible "
-                        f"({hp.host_reason}); falling back to {hp.target_host}",
-                        file=sys.stderr,
-                    )
+                if req_host not in ("auto", "local") and (req_host != hp.target_host or c.placement is None
+                                                          or c.service.acp_agent == "cursor-cloud" or getattr(hp, "deferred", False)):
+                    c.fleet_host_warning = (f"Do not dispatch: requested --host {req_host} ineligible "
+                                            f"({hp.host_reason}); repair placement or replan with another host")
                 if getattr(hp, "constraint_warnings", None):
                     print(
                         f"WARNING: slice {i + 1} ({k}): fallback host {hp.target_host} does not satisfy "
@@ -6332,6 +6334,10 @@ def main(argv: list[str] | None = None) -> int:
                 if hp.is_remote and c.placement is not None:
                     from dataclasses import replace as _dc_replace  # noqa: PLC0415
                     c.placement = _dc_replace(c.placement, target_host=hp.target_host)
+        elif req_host not in ("auto", "local"):
+            for _, choice in rows:
+                if choice is not None:
+                    choice.fleet_host_warning = f"Do not dispatch: could not verify requested --host {req_host}"
         warn_dispatch(rows)
         stale = (not quota) or age is None or age > STALE_SOFT
         if args.json:

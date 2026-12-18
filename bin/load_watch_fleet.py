@@ -1090,17 +1090,21 @@ def write_and_publish_beacon(
     log_fn: Any = None,
     state: dict[str, Any] | None = None,
     now_ts: float | None = None,
+    enrolled_expected: bool = False,
 ) -> tuple[bool, str]:
     """Write beacon.json atomically (0600) and publish over coord.sock if available."""
     if dry_run:
         return True, "dry_run"
     atomic_write_json(state_dir / "beacon.json", beacon, mode=0o600)
     ok, reason = publish_beacon_via_coord_sock(str(beacon["host"]), beacon, sock_path=sock_path, generation=generation)
-    if not ok and reason != "coord_sock_absent" and log_fn is not None:
+    absent = reason == "coord_sock_absent"
+    if not ok and log_fn is not None and (not absent or enrolled_expected):
         t = time.time() if now_ts is None else now_ts
-        last_warn = float((state or {}).get("coord_beacon_warn_t", 0.0))
-        if t - last_warn >= COORD_WARN_THROTTLE_S:
+        key = "coord_sock_absent_warn_t" if absent else "coord_beacon_warn_t"
+        last_warn = (state or {}).get(key)
+        interval = 3600 if absent else COORD_WARN_THROTTLE_S
+        if last_warn is None or t - float(last_warn) >= interval:
             log_fn(f"fleet beacon coord.sock publish skipped ({reason}); local beacon.json updated")
             if isinstance(state, dict):
-                state["coord_beacon_warn_t"] = t
+                state[key] = t
     return ok, reason

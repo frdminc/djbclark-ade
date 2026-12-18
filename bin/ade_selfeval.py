@@ -259,6 +259,7 @@ class Records:
     cloud_inbox: list[dict] = field(default_factory=list)     # {inbox_id, received_at, transport} (metadata only)
     sign_audits: list[dict] = field(default_factory=list)     # sign-audit/verify.jsonl rows (metadata only)
     statuses: list[SourceStatus] = field(default_factory=list)
+    fleet_drift: dict[str, dict] = field(default_factory=dict)
     completion_gaps: list[Evidence] = field(default_factory=list)
 
 
@@ -654,6 +655,18 @@ def load_records(home: Path, now: float, window_s: float) -> Records:
     rec.cloud_inbox = collect_cloud_inbox(home, now, st)
     rec.sign_audits = collect_sign_audits(home, st)
     rec.completion_gaps = collect_completion_gaps(home, now, window_s, st)
+    from ade_fleet_doctor import STATE_FILE as fleet_state_file, load_causes
+
+    doctor_state = home / fleet_state_file
+    source = SourceStatus("fleet-doctor", str(doctor_state))
+    st.append(source)
+    try:
+        if doctor_state.exists():
+            rec.fleet_drift = load_causes(doctor_state)
+        else:
+            source.state = "absent"
+    except (OSError, ValueError):
+        source.state = "unreadable"
     return rec
 
 
@@ -849,7 +862,19 @@ def detect_sign_verify_failed_repeat(records: Records, now: float, window_s: flo
     return [ev for grp in _group(items).values() if len(grp) >= SIGN_FAIL_MIN for ev in grp]
 
 
+def detect_fleet_drift_repeat(records: Records, now: float) -> list[Evidence]:
+    """Escalate one continuous episode that is still being observed after 24 hours."""
+    from ade_fleet_doctor import MAX_GAP
+
+    return [Evidence(f"fleet-drift-repeat:{key}", f"{key}:{row['first_seen']}",
+                     row["first_seen"] + DAY, f"{key} persisted over 24 hours")
+            for key, row in records.fleet_drift.items()
+            if 0 <= now - row["last_seen"] <= MAX_GAP
+            and row["last_seen"] - row["first_seen"] > DAY]
+
+
 DETECTORS: tuple[tuple[str, Callable[..., list[Evidence]]], ...] = (
+    ("fleet_drift_repeat", detect_fleet_drift_repeat),
     ("stall-repeat", detect_stall_repeat),
     ("blocked-repeat", detect_blocked_repeat),
     ("done-unacked", detect_done_unacked),

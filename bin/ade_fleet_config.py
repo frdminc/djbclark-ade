@@ -76,6 +76,7 @@ HOST_KEYS: frozenset[str] = frozenset({
     "ssh_alias",
     "os",
     "arch",
+    "enrolled_expected",
     "eligible_workers",
     "eligible_builds",
     "interactive_candidate",
@@ -151,6 +152,7 @@ class HostConfig:
     boost_per_core_headless: float | None = None
     bg_cpus_headless: int | None = None
     bg_test_slots_headless: int | None = None
+    enrolled_expected: bool = True
 
     @property
     def excluded(self) -> bool:
@@ -162,6 +164,7 @@ class HostConfig:
             "server_id": self.server_id,
             "os": self.os,
             "arch": self.arch,
+            "enrolled_expected": self.enrolled_expected,
             "eligible_workers": self.eligible_workers,
             "eligible_builds": self.eligible_builds,
             "interactive_candidate": self.interactive_candidate,
@@ -490,6 +493,11 @@ def _validate_host(entry: Any, index: int, source: str) -> HostConfig:
         else:
             bools[bkey] = False
 
+    enrolled = entry.get("enrolled_expected", any(bools[k] for k in
+                         ("eligible_workers", "eligible_builds", "interactive_candidate")))
+    if not isinstance(enrolled, bool):
+        raise FleetConfigError(f"{where}: enrolled_expected must be a boolean")
+
     nonneg_ints: dict[str, int | None] = {}
     for ikey in ("max_agents_interactive", "max_agents_headless"):
         if ikey in entry:
@@ -554,6 +562,7 @@ def _validate_host(entry: Any, index: int, source: str) -> HostConfig:
         os=os_val,
         arch=arch_val,
         ssh_alias=ssh_alias,
+        enrolled_expected=enrolled,
         eligible_workers=bools["eligible_workers"],
         eligible_builds=bools["eligible_builds"],
         interactive_candidate=bools["interactive_candidate"],

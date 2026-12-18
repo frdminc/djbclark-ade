@@ -519,6 +519,8 @@ def test_cli_hard_constraint_unsatisfied_and_explicit_host_warnings(monkeypatch)
     assert "missing_caps:gpu" in sl["host_reason"]
     err = err_buf.getvalue()
     assert "requested --host dann ineligible" in err
+    assert any("requested --host dann ineligible" in warning for warning in sl["dispatch_warnings"])
+    assert not sl["dispatch"]
     assert "does not satisfy constraints" in err
 
     # Tier-2-only alternative exceeding max_host_rank_tradeoff must also fall back to primary-local.

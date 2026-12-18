@@ -6,6 +6,7 @@ USAGE
   ade-fleet interactive set <host|none> [--reason TEXT] [--no-sync] [--no-thaw] [--json]
   ade-fleet interactive _apply-mirror
   ade-fleet status [--json]
+  ade-fleet doctor [--json] [--host H | --all] [--fix] [--notify]
   ade-fleet probe [--refresh] [--json]
   ade-fleet gc [--days N] [--dry-run] [--worktree-root DIR ...] [--json]
   ade-fleet check-repo --repo DIR [--json]
@@ -1505,6 +1506,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_status = sub.add_parser("status", help="show unified fleet host status from local and cached beacons")
     p_status.add_argument("--json", action="store_true")
     p_status.set_defaults(func=cmd_status)
+
+    from ade_fleet_doctor import add_parser
+
+    add_parser(sub)
 
     p_probe = sub.add_parser("probe", help="inspect fleet beacons (bounded SSH fallback only with --refresh)")
     p_probe.add_argument("--refresh", action="store_true", help="fetch fresh beacons from SSH-reachable peers")
