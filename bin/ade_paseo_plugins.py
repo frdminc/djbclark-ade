@@ -6,6 +6,7 @@ import fcntl
 import hashlib
 import json
 import os
+import posixpath
 import re
 import socket
 import subprocess
@@ -20,6 +21,9 @@ from urllib.parse import urlsplit
 NAME = re.compile(r"[a-z0-9][a-z0-9._-]*")
 OWNED_URL = re.compile(r"https://github\.com/frdminc/[a-z0-9][a-z0-9._-]*", re.I)
 COMMIT = re.compile(r"[a-f0-9]{40}")
+DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", re.I)
+REGISTRY_ID = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*/[a-z0-9]+(?:-[a-z0-9]+)*")
+NPM_PACKAGE = re.compile(r"(?:@[a-z0-9._-]+/)?[a-z0-9][a-z0-9._-]*", re.I)
 EXPECTED = ("source", "url", "ref", "path", "enabled")
 COORD_PATH = "~/.local/share/djbclark-ade/coord/current/plugins/ade-coord"
 
@@ -105,13 +109,18 @@ def validate_source(row: dict) -> None:
 
 
 def valid_remote(source: str, url: str) -> bool:
-    if source == "registry" and re.fullmatch(r"npm:(?:@[\w.-]+/)?[\w.-]+", url):
+    if source == "registry" and url.startswith("npm:") and NPM_PACKAGE.fullmatch(url[4:]):
         return True
     parsed = urlsplit(url)
     return bool(
-        parsed.scheme == "https" and parsed.hostname and not parsed.username
-        and not parsed.password and not parsed.query and not parsed.fragment
-        and (source != "registry" or len(parsed.path.strip("/").split("/")) >= 2)
+        url.startswith("https://") and parsed.hostname
+        and len(parsed.hostname) <= 253 and all(DNS_LABEL.fullmatch(label) for label in parsed.hostname.split("."))
+        and parsed.username is None
+        and parsed.password is None and not parsed.query and not parsed.fragment
+        and (source != "registry" or (
+            ("." in parsed.hostname or parsed.port is not None)
+            and REGISTRY_ID.fullmatch(parsed.path.removeprefix("/"))
+        ))
     )
 
 
@@ -236,26 +245,125 @@ def remote_key(url: str) -> str:
     return url.removesuffix(".git").lower() if url.startswith("https://github.com/") else url
 
 
+def probe(argv: list[str], *, env: dict | None = None) -> str:
+    """Run a bounded read or disposable Git fetch without disclosing command output."""
+    try:
+        proc = subprocess.run(
+            argv, env=env, stdin=subprocess.DEVNULL, capture_output=True,
+            text=True, timeout=30, check=False,
+        )
+    except (OSError, UnicodeError, subprocess.SubprocessError) as exc:
+        raise RuntimeError(f"{argv[0]} source probe unavailable") from exc
+    if proc.returncode:
+        raise RuntimeError(f"{argv[0]} source probe failed (exit {proc.returncode})")
+    return proc.stdout
+
+
+def resolve_git_ref(url: str, ref: str) -> str:
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    names = ["HEAD"]
+    if ref.startswith("refs/"):
+        names = [ref + "^{}", ref] if ref.startswith("refs/tags/") else [ref]
+    elif ref and not COMMIT.fullmatch(ref):
+        names = [f"refs/heads/{ref}", f"refs/tags/{ref}^{{}}", f"refs/tags/{ref}"]
+    stdout = probe(["git", "ls-remote", "--", url, *([] if COMMIT.fullmatch(ref) else names)], env=env)
+    commits = {}
+    for line in stdout.splitlines():
+        commit, sep, name = line.partition("\t")
+        if sep and COMMIT.fullmatch(commit):
+            commits[name] = commit
+    if COMMIT.fullmatch(ref):
+        if ref not in commits.values():
+            # A fully qualified commit can be fetchable without an advertised ref.
+            with tempfile.TemporaryDirectory(prefix="ade-plugin-git-") as work:
+                probe(["git", "init", "--bare", work], env=env)
+                probe(["git", "-C", work, "fetch", "--depth=1", "--no-tags", "--", url, ref], env=env)
+                probe(["git", "-C", work, "cat-file", "-e", ref + "^{commit}"], env=env)
+        return ref
+    for name in names:
+        if name in commits:
+            return commits[name]
+    raise RuntimeError("Git ref is not advertised by the target remote")
+
+
 def ref_matches(expected: dict, actual: dict) -> bool:
     ref = expected["ref"]
     if not ref:
         return True
     if COMMIT.fullmatch(ref):
         return actual["commit"] == ref
-    if actual["ref"]:
-        return actual["ref"] == ref and bool(actual["commit"])
-    # Newer Paseo versions retain the installed commit but omit the install selector.
-    branch = ref if ref.startswith("refs/") else f"refs/heads/{ref}"
-    tag = ref if ref.startswith("refs/") else f"refs/tags/{ref}"
-    proc = subprocess.run(
-        ["git", "ls-remote", "--", expected["url"], branch, tag, tag + "^{}"],
-        env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
-        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20, check=False,
+    if actual["ref"] and actual["ref"] != ref:
+        return False
+    return actual["commit"] == resolve_git_ref(expected["url"], ref)
+
+
+def probe_npm(package: str, version: str = "") -> None:
+    if not NPM_PACKAGE.fullmatch(package) or (version and not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.+-]*", version)):
+        raise RuntimeError("invalid npm package or version")
+    spec = f"{package}@{version}" if version else package
+    with tempfile.TemporaryDirectory(prefix="ade-plugin-npm-") as cache:
+        result = json.loads(probe(["npm", "view", "--json", "--cache", cache, "--", spec, "version"]))
+    if not isinstance(result, str) or not result or (version and version != result):
+        raise RuntimeError("npm did not confirm the requested version")
+
+
+def preflight_source(expected: dict) -> None:
+    source, url, ref, path = (expected[key] for key in EXPECTED[:-1])
+    if source == "git":
+        resolve_git_ref(url, ref)
+    elif source == "registry" and url.startswith("npm:"):
+        probe_npm(url[4:])
+    elif source == "registry":
+        base, owner, slug = url.rsplit("/", 2)
+        registry_id = f"{owner}/{slug}"
+        document = json.loads(probe(["curl", "-q", "--fail", "--silent", "--", f"{base}/plugins/{registry_id}.json"]))
+        if document["id"] != registry_id:
+            raise RuntimeError("registry returned a different plugin ID")
+        artifact = document["artifact"]
+        kind = artifact["kind"]
+        artifact_path = posixpath.normpath(artifact.get("pluginPath") or ".") if kind == "git" else "."
+        if path != artifact_path:
+            raise RuntimeError("registry artifact path differs from policy")
+        if kind == "git" and COMMIT.fullmatch(artifact["commit"]) and valid_remote("git", artifact["remote"]):
+            resolve_git_ref(artifact["remote"], artifact["commit"])
+        elif (
+            kind == "npm"
+            and re.fullmatch(r"\d+\.\d+\.\d+(?:-[\w.-]+)?(?:\+[\w.-]+)?", artifact["version"])
+            and re.fullmatch(r"sha512-[A-Za-z0-9+/]+=*", artifact["integrity"])
+            and valid_remote("git", artifact["resolved"])
+        ):
+            probe_npm(artifact["package"], artifact["version"])
+        else:
+            raise RuntimeError("registry artifact source is unsupported")
+    # Local paths are checked while planning, before a migration can be emitted.
+
+
+def public_url(value: str | None) -> str | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = urlsplit(value)
+        if parsed.netloc:
+            return parsed._replace(netloc=parsed.netloc.rsplit("@", 1)[-1], query="", fragment="").geturl()
+        # Git can report an SCP-style user@host:path remote.
+        path = parsed.path.rsplit("@", 1)[-1] if "@" in parsed.path and ":" in parsed.path else parsed.path
+        return parsed._replace(path=path, query="", fragment="").geturl()
+    except ValueError:
+        return None
+
+
+def public_actual(actual: dict) -> dict:
+    public = {key: value for key, value in actual.items() if not key.startswith("_")}
+    public["url"] = public_url(actual["url"])
+    registry = actual["registry"]
+    public["registry"] = (
+        {
+            "url": public_url(registry.get("url")),
+            "id": registry["id"] if REGISTRY_ID.fullmatch(str(registry.get("id", ""))) else None,
+        }
+        if isinstance(registry, dict) else None
     )
-    refs = dict(line.split("\t")[::-1] for line in proc.stdout.splitlines() if "\t" in line)
-    return proc.returncode == 0 and bool(actual["commit"]) and actual["commit"] == (
-        refs.get(branch) or refs.get(tag + "^{}") or refs.get(tag)
-    )
+    return public
 
 
 def assess(plugin: dict, expected: dict, actual: dict, pin_capable: bool) -> tuple[str, str]:
@@ -292,8 +400,8 @@ def assess(plugin: dict, expected: dict, actual: dict, pin_capable: bool) -> tup
     try:
         if not ref_matches(expected, actual):
             return "drift_ref", "installed revision or selector differs"
-    except (OSError, subprocess.SubprocessError):
-        return "drift_ref", "ref lookup failed"
+    except RuntimeError:
+        return "unknown_ref", "ref lookup failed; existing installation retained"
     if pin_capable and expected["pin"] and not actual["pinned"]:
         return "unpinned", "daemon inventory and source record must agree on the pin"
     if not actual["enabled"]:
@@ -318,7 +426,7 @@ def inventory(manifest: list[dict], current: dict, host: str, pin_capable: bool)
             detail = f"{detail}; pin_unsupported" if detail else "pin_unsupported"
         outcomes.append({
             "id": pid, "kind": plugin["kind"], "in_scope": in_scope,
-            "expected": expected, "actual": {k: v for k, v in actual.items() if not k.startswith("_")},
+            "expected": expected, "actual": public_actual(actual),
             "state": state, "action": "none", "detail": detail,
         })
     declared = {p["id"] for p in manifest}
@@ -328,7 +436,7 @@ def inventory(manifest: list[dict], current: dict, host: str, pin_capable: bool)
             outcomes.append({
                 "id": pid, "kind": "upstream", "in_scope": True,
                 "expected": dict(source=None, url=None, ref=None, path=None, enabled=False, pin=False),
-                "actual": {k: v for k, v in actual.items() if not k.startswith("_")},
+                "actual": public_actual(actual),
                 "state": "should_be_off", "action": "none",
                 "detail": "enabled plugin is absent from the fleet manifest",
             })
@@ -347,7 +455,7 @@ def plan(plugin: dict, row: dict, pin_capable: bool) -> tuple[str, list[list[str
         return "none", []
     if state == "disabled":
         return "enabled", [["enable", pid]]
-    if state == "errored":
+    if state in ("errored", "unknown_ref"):
         return "none", []
     source, url, ref, path = (expected[key] for key in EXPECTED[:-1])
     if source == "local":
@@ -367,7 +475,10 @@ def plan(plugin: dict, row: dict, pin_capable: bool) -> tuple[str, list[list[str
         install += ["--ref", ref]
     if pin_capable and expected["pin"]:
         install.append("--pin")
-    install.append(target)
+    if target.startswith("-"):
+        raise ValueError(f"{pid}: invalid install target")
+    # Paseo's Commander parser treats everything after -- as positional.
+    install.extend(["--", target])
     if row["actual"]["installed"]:
         return "migrated", [["remove", pid], install]
     return "installed", [install]
@@ -381,6 +492,14 @@ def reconcile(manifest: list[dict], receipt: dict, home: Path, dry_run: bool) ->
         action, commands = plan(declared.get(row["id"], {}), row, pin_capable)
         if not commands:
             continue
+        if action == "migrated":
+            try:
+                preflight_source(row["expected"])
+            except (KeyError, TypeError, ValueError, RuntimeError, OSError):
+                detail = "source preflight failed; existing installation retained"
+                row["detail"] += f"; {detail}"
+                actions[row["id"]] = ("none", detail)
+                continue
         if dry_run:
             row["action"] = "skipped_dry_run"
             row["detail"] += f"; would be {action}"
@@ -404,12 +523,22 @@ def reconcile(manifest: list[dict], receipt: dict, home: Path, dry_run: bool) ->
                 action, detail = actions[row["id"]]
                 row["action"] = action
                 if detail:
-                    row["detail"] = detail
+                    row["detail"] = "; ".join(filter(None, (row["detail"], detail)))
         receipt["plugins"] = fresh
 
 
 def write_receipt(path: Path, output: str) -> None:
-    path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    missing = []
+    directory = path.parent
+    while not directory.exists():
+        missing.append(directory)
+        directory = directory.parent
+    for directory in reversed(missing):
+        try:
+            directory.mkdir(mode=0o700)
+        except FileExistsError:
+            continue
+        directory.chmod(0o700)
     with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as handle:
         temp = Path(handle.name)
         try:
@@ -481,7 +610,10 @@ def main(argv: list[str] | None = None) -> int:
     receipt["ok"] = error is None and not (summary["drift"] or summary["failed"])
     output = json.dumps(receipt) + "\n"
     try:
-        receipt_path = Path.home() / ".local/state/djbclark-ade/paseo-plugins" / f"receipt-{host}.json"
+        receipt_mode = "dry-run" if dry_run else args.mode
+        receipt_path = (
+            Path.home() / ".local/state/djbclark-ade/paseo-plugins" / f"receipt-{host}.{receipt_mode}.json"
+        )
         write_receipt(receipt_path, output)
     except OSError as exc:
         print(f"Cannot write Paseo plugin receipt: {exc}", file=sys.stderr)
