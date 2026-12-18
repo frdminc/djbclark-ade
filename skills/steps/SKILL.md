@@ -80,8 +80,7 @@ Use the native chooser your runtime actually has. Do not invent a second UX.
    not an answer. Honor the native tool's question schema and limits.
 3a. **Antigravity under Paseo (updated 2026-12-18, corrected the same day):**
    - **Native `ask_question` works on `agy 1.6.0`.** Call it directly when it is
-     in your tool list. Every current Paseo build on our hosts (fork 13 r5, fork 14
-     r7, `0.21.1`) advertises ACP form elicitation
+     in your tool list. Every current Paseo build on our hosts advertises ACP form elicitation
      (`clientCapabilities.elicitation.form`). The old option name `elicitationForms`
      was retired in fork 8, so a search for it finds nothing and proves nothing.
      Verified 2026-12-18: `agy 1.6.0` sends `elicitation/create` on mac (auto and
@@ -98,9 +97,11 @@ Use the native chooser your runtime actually has. Do not invent a second UX.
      `~/.gemini/config/hooks.json`, a wildcard (`"*"`) PreToolUse matcher. Orca.app
      had been uninstalled, but these files stayed. They were patched to print empty
      stdout on PreToolUse, matching upstream stablyai/orca#44660.
-     If `ask_question` hangs, check `~/.gemini/config/hooks.json` (and any hook it
-     runs) for a PreToolUse hook printing `{"decision":"ask"}`. Until that is fixed,
-     use rule 4's numbered text walk on that host.
+     **Pre-flight, before the first `ask_question` on a host** (a hung agent cannot
+     run it; its lead or the watcher checks instead): look in
+     `~/.gemini/config/hooks.json` (and any hook it runs) for a PreToolUse hook that
+     prints `{"decision":"ask"}`. If one exists and is not fixed, use rule 4's
+     numbered text walk on that host.
    - A hung `ask_question` blocks queued `paseo send` delivery and keeps quiet
      gates stuck (first seen 2026-11-23 on `cf860294-66f9-4421-a013-a29eea3800f1`;
      three times on mac 2026-12-18, one lasting 22 min). It never returns an empty
