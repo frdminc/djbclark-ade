@@ -75,6 +75,11 @@ that check.
 
 Do the next host only after this one is verified. On a failed check, follow its `on_fail` action (`hold`,
 `rollback`, or `stop`; see step 10), report, and leave every later host untouched.
+**Keep prompting for the next step until the entire rollout is totally done** (operator ruling 2026-12-16):
+after every host verification, pause, blocker, or intermediate milestone, prompt the operator through
+[`/steps`](../steps/SKILL.md) with the concrete next action rather than stopping silently — continue across
+every remaining host, plugin upgrade/verification, receipt, cleanup, and post-rollout follow-up until the
+whole process is finished (or the operator explicitly says `stop`).
 
 1. **Notify first.** Tell the djbclark-ade lead and the standing load-watch watcher
    (`~/src/djbclark-ade/bin/load-watch watcher show --json`) that this host restarts and when, so the restart
@@ -86,7 +91,10 @@ Do the next host only after this one is verified. On a failed check, follow its 
 3. **Warn and quiesce through the leads** with `bin/ade-tell-all-local` (see
    [tell-all-local](../tell-all-local/SKILL.md)), run on the target host from a clean, verified ADE
    checkout or worktree (never the shared `~/src/djbclark-ade`), with the host's real `PASEO_HOME` and
-   `PASEO_HOST` / `PASEO_AGENT_ID` unset:
+   `PASEO_HOST` / `PASEO_AGENT_ID` unset. **Always automatically ask all running agents on the target host to
+   quiesce gently** (operator ruling 2026-12-16: finish the current coherent unit without losing work, pause
+   new dispatches, and reach a graceful idle point) — do not wait for separate operator permission to send a
+   gentle quiesce notice, and never interrupt or discard in-flight work unasked:
 
    ```sh
    env -u PASEO_HOST -u PASEO_AGENT_ID PASEO_HOME="$DATA_ROOT" "$ADE/bin/ade-tell-all-local" run \

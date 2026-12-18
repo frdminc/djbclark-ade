@@ -108,7 +108,58 @@ GOOD_SHA = "a" * 40
 def test_shipped_registry_is_valid():
     entries = fp.load_registry()
     by_id = {e["id"]: e for e in entries}
-    assert len(by_id) == 66
+    assert len(by_id) == 81
+    upstream_backports = {
+        "paseo-upstream-invalid-session-mode-drop": ("657e94e8ebcb6fe50040cacfe29050bfad94b9bd", 144, False),
+        "paseo-upstream-durable-agent-subscriptions": ("b97d21a7dfac3c1035f13ea607c42ca8d6def5b4", 145, True),
+    }
+    for pick_id, (commit, order, trial) in upstream_backports.items():
+        pick = by_id[pick_id]
+        assert pick["commit"] == commit
+        # 2026-12-17: the invalid-session-mode backport is superseded by the fork
+        # cherry-pick frdminc/paseo#33, and the durable-subscriptions backport is
+        # deferred to the next upstream rebase; neither is applied any more.
+        assert pick["status"] == "dropped"
+        assert pick["targets"] == ["desktop-build-14"]
+        assert pick["order"] == order
+        assert pick["trial_required"] is trial
+    fork14_merged = {
+        "paseo-fork-cherry-pick-12797-invalid-session-mode": (33, "cf30ec5813f7d359dc127f84d8ff2ae6b2e5a708", 146),
+        "paseo-dispatch-failure-human-only-hold-retry": (34, "6dbb999d1016afa2bab29a7773cf92aa82d7afe4", 147),
+        "paseo-send-system-origin": (35, "c5669ad73c3a9a9598b7a8ca85d444f0fb1b39e7", 148),
+        "paseo-system-origin-send-audit-log": (36, "0a5da0042cc697afaccd45d5751ddeb4f87b5d35", 149),
+        "paseo-soft-steer-class3-600s-paired-host": (37, "569ce0cc454c430238cc4ab03bc528f951f2a817", 150),
+        "paseo-cross-host-peer-120s-floor": (38, "039332041fdcacc5f7605d2d69c3e711ed746a9c", 151),
+    }
+    for pick_id, (pr, head, order) in fork14_merged.items():
+        pick = by_id[pick_id]
+        assert pick["repo"] == "frdminc/paseo"
+        assert pick["pr"] == pr
+        assert pick["expected_head"] == head
+        assert pick["status"] == "carried"
+        assert pick["targets"] == ["desktop-build-14"]
+        assert pick["order"] == order
+        assert pick["trial_required"] is False
+    hermes_timeout = by_id["paseo-hermes-acp-startup-timeout"]
+    assert hermes_timeout["repo"] == "frdminc/paseo"
+    assert hermes_timeout["pr"] == 30
+    assert hermes_timeout["status"] == "carried"
+    assert hermes_timeout["targets"] == ["desktop-build-14"]
+    assert hermes_timeout["trial_required"] is False
+    fork14 = {
+        "paseo-worktree-setup-callout-paseo-only": 25,
+        "paseo-sidebar-agent-filter": 26,
+        "paseo-mcp-serverid-closed-update": 27,
+        "paseo-routed-host-sync": 28,
+        "paseo-fork-version-branding": 29,
+        "paseo-client-close-heartbeat-crash": 32,
+    }
+    shared_app = {25, 26, 28, 29, 32}
+    for pick_id, pr in fork14.items():
+        assert by_id[pick_id]["pr"] == pr
+        expected = ["desktop-build-14", "android-build-14"] if pr in shared_app else ["desktop-build-14"]
+        assert by_id[pick_id]["targets"] == expected
+        assert by_id[pick_id]["status"] == "carried"
     messaging = by_id["paseo-agent-message-queue-defaults"]
     assert messaging["commit"] == "b26c8fc52c70bef5175a74c061a1cd1be5d6c897"
     assert messaging["status"] == "carried"

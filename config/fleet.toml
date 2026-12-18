@@ -34,16 +34,20 @@ bg_gradle_slots = 1
 bg_max_load_per_core = 2.5
 
 [fleet.profiles.headless]
-admit_per_core = 5.0
-boost_per_core = 5.0
-load_per_core = 6.0
+# 2026-12-13: lowered from 5.0/5.0/6.0/5.0. A headless host also runs a Paseo daemon, whose event loop
+# starved (36.6 s stalls, 30 s RPC timeouts) once an 8-core Linux host sat at load 18+ (2.25/core), and the
+# old 5.0/core line admitted load 40. 2.0/core is load 16 on 8 cores: below the observed stall point.
+# A host that must differ sets `admit_per_core_headless` / `boost_per_core_headless` on its [[fleet.host]] row.
+admit_per_core = 2.0
+boost_per_core = 2.0
+load_per_core = 3.0
 max_compressor_s = 30000
 max_swapins_s = 300
 gui_hog = false
 bg_cpus = 4
 bg_test_slots = 2
 bg_gradle_slots = 1
-bg_max_load_per_core = 5.0
+bg_max_load_per_core = 2.0
 
 [fleet.sync_deny]
 # Extended build-sync secret glob patterns (applied alongside config/secret-deny.toml).

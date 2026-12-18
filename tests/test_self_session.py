@@ -1416,6 +1416,49 @@ def test_finish_waits_for_a_stable_idle_window_then_archives(setup):
     only_reads_and_archive(native)
 
 
+def test_finish_reports_live_successor_location_and_refreshes_it(setup, monkeypatch):
+    service, native, path = finished_up_to_archive(setup)
+    monkeypatch.setattr(ss.socket, 'gethostname', lambda: 'bigmac.example')
+    original_native = service.native
+    successor_workspace = 'wks_0123456789abcdef'
+    native.workspaces.append({'workspaceId': successor_workspace, 'name': 'LEAD p (routing)'})
+    native.rows[SUCC]['Name'] = 'Stale tab before finish repairs identity'
+
+    def with_live_workspace(*args, **kwargs):
+        rows = original_native(*args, **kwargs)
+        if args == ('agent', 'ls', '-g'):
+            return [{**row, 'workspaceId': successor_workspace} if row['id'] == SUCC else row for row in rows]
+        return rows
+
+    monkeypatch.setattr(service, 'native', with_live_workspace)
+    messages = []
+    service.progress = messages.append
+    result = service.finish(path)
+    assert result['successor_location'] == {
+        'status': 'verified', 'computer': 'bigmac', 'workspace_name': 'LEAD p (routing)',
+        'workspace_id': successor_workspace, 'window_name': 'LEAD p (routing)',
+        'tab_name': 'Lead (self-handoff successor)',
+    }
+    assert messages[-1] == (
+        'Successor on bigmac → workspace LEAD p (routing) (wks_0123456789abcdef) '
+        '→ window LEAD p (routing) → tab Lead (self-handoff successor)'
+    )
+
+    native.workspaces.pop()
+    assert service.finish(path)['successor_location']['status'] == 'unverified'
+    assert json.loads(path.read_text())['successor_location']['workspace_name'] is None
+
+    def hostname_unavailable():
+        raise OSError('hostname unavailable')
+
+    monkeypatch.setattr(ss.socket, 'gethostname', hostname_unavailable)
+    result = service.finish(path)
+    assert result['status'] == 'archived'
+    assert result['successor_location']['status'] == 'unverified'
+    assert result['successor_location']['computer'] is None
+    assert native.archived == 1
+
+
 def test_a_busy_sample_restarts_the_window(setup):
     service, native, path = finished_up_to_archive(setup)
     native.status_at = lambda now: 'running' if 30 <= now < 40 else 'idle'  # idle 30 s, busy 10 s, idle again
@@ -3828,6 +3871,92 @@ def test_modeless_and_unsupported_target_providers_refused(setup, target):
     service, native, checkpoint = _cross_setup(setup)
     with pytest.raises(ss.SessionError, match='supported unattended'):
         service.handoff(checkpoint, quiesced=True, requested_provider=target)
+    assert native.created == 0
+
+
+HERMES_ROW = {'provider': 'hermes', 'enabled': 'Enabled', 'status': 'available',
+              'modes': "Default, Accept Edits, Don't Ask, Full access"}
+HERMES_NATIVE_MODES = [{'id': 'ask'}, {'id': 'workspace_session'}, {'id': 'session'}, {'id': 'full-access'}]
+
+
+def _hermes_setup(setup, *, pred_modes=None, host='bigmac'):
+    service, native, checkpoint = _cross_setup(
+        setup, pred_provider='hermes', pred_model='anthropic:claude-opus-5-5', pred_mode='full-access',
+        pred_modes=copy.deepcopy(HERMES_NATIVE_MODES if pred_modes is None else pred_modes),
+        providers=[copy.deepcopy(HERMES_ROW)],
+        succ_modes=copy.deepcopy(HERMES_NATIVE_MODES),
+    )
+    native.model_catalogs['hermes'] = ['hermes-4', 'anthropic:claude-opus-5-5']
+    service.host_resolver = lambda _env: host
+    return service, native, checkpoint
+
+
+def test_hermes_to_hermes_self_handoff_reaches_successor_creation(setup):
+    service, native, checkpoint = _hermes_setup(setup)
+    record = service.handoff(checkpoint, quiesced=True)
+    call = run_args(native)
+    assert call[call.index('--provider') + 1] == 'hermes/anthropic:claude-opus-5-5'
+    assert call[call.index('--mode') + 1] == 'full-access'
+    assert native.created == 1
+    assert record['provider'] == 'hermes' and record['model'] == 'anthropic:claude-opus-5-5'
+    assert record['mode_plan']['provider'] == 'hermes' and record['mode_plan']['mode_id'] == 'full-access'
+    assert record['mode_plan']['evidence'] == 'source-and-catalog'
+    assert record['status'] == 'awaiting-ack'
+    assert 'cross_provider' not in record
+    # Readback stays mandatory: a drifted successor mode is refused at accept.
+    path = Path(record['record'])
+    native.rows[SUCC]['Mode'] = 'ask'
+    with pytest.raises(ss.SessionError, match='unattended mode not verified'):
+        accept(service, record, path)
+    native.rows[SUCC]['Mode'] = 'full-access'
+    assert accept(service, record, path)['status'] == 'acknowledged'
+
+
+def test_hermes_to_hermes_self_handoff_on_mac_is_refused_before_creation(setup):
+    service, native, checkpoint = _hermes_setup(setup, host='mac')
+    with pytest.raises(ss.SessionError, match=r"hermes successor refused: .*target host 'mac' refused"):
+        service.handoff(checkpoint, quiesced=True)
+    assert native.created == 0
+
+
+def test_hermes_auto_migration_refused_on_mac_falls_back_to_bigmac(setup, monkeypatch):
+    import ade_fleet_leads
+
+    service, native, checkpoint = _hermes_setup(setup)
+    service.env.update(ADE_LOCAL_HOST='bigmac', ADE_LOCAL_SERVER_ID='srv_BIGMAC')
+    monkeypatch.setattr(ade_fleet_leads, 'check_cross_host_handoff_preflight',
+                        lambda *args, **kwargs: {'ok': True, 'blockers': []})
+    service.fleet_host_selector = lambda _repo, _cwd: ('mac', 'srv_MAC')
+    record = service.handoff(checkpoint, quiesced=True, headless=True, migrate_host='auto')
+    assert record['fleet_migration']['outcome'] == 'local_fallback'
+    assert 'hermes_host_refused:mac' in record['fleet_migration']['blockers']
+    assert 'fleet_transfer' not in record
+    assert native.created == 1 and '--host' not in run_args(native)
+
+
+def test_hermes_host_check_reads_lead_launch_hosts_and_fails_closed(setup, monkeypatch):
+    import socket
+
+    service, _native, _checkpoint = setup
+    service.env['ADE_LOCAL_HOST'] = 'bigmac'
+    monkeypatch.setattr(socket, 'gethostname', lambda: 'BigMac.local')
+    service.hermes_host_check()
+    service.hermes_host_check('bigmac')
+    with pytest.raises(ss.SessionError, match="target host 'mac' refused"):
+        service.hermes_host_check('mac')  # a remote target is judged by its own host, not this one
+    monkeypatch.setattr(socket, 'gethostname', lambda: 'mac.local')
+    with pytest.raises(ss.SessionError, match="target host 'mac' refused"):
+        service.hermes_host_check()
+    monkeypatch.setattr(socket, 'gethostname', lambda: 'localhost')
+    with pytest.raises(ss.SessionError, match='cannot be determined'):
+        service.hermes_host_check()
+
+
+def test_hermes_predecessor_without_full_access_is_refused_before_creation(setup):
+    service, native, checkpoint = _hermes_setup(
+        setup, pred_modes=[m for m in HERMES_NATIVE_MODES if m['id'] != 'full-access'])
+    with pytest.raises(ss.SessionError, match='supported unattended successor mode unavailable'):
+        service.handoff(checkpoint, quiesced=True)
     assert native.created == 0
 
 
@@ -6528,3 +6657,105 @@ def test_finish_post_accept_still_rejects_safety_and_invalid_model_drift(setup, 
     assert native.archived == 0
     assert native.rows[PRED]['Archived'] is False
 
+
+
+PILOT_PROVIDER = 'hermes-djbclark-ade'
+
+
+def _named_hermes_setup(setup, *, repo='djbclark-ade', box='LEAD', host='bigmac'):
+    service, native, checkpoint = _hermes_setup(setup, host=host)
+    native.rows[PRED]['Labels'] = {'ade.repo': repo, 'ade.box': box}
+    native.providers.append({**HERMES_ROW, 'provider': PILOT_PROVIDER})
+    native.model_catalogs[PILOT_PROVIDER] = ['anthropic:claude-opus-5-5']
+    return service, native, checkpoint
+
+
+def test_pilot_handoff_uses_named_profile_and_verifies_auto_accept(setup, monkeypatch):
+    service, native, checkpoint = _named_hermes_setup(setup)
+    record = service.handoff(checkpoint, quiesced=True)
+    assert run_args(native)[run_args(native).index('--provider') + 1] == (
+        PILOT_PROVIDER + '/anthropic:claude-opus-5-5'
+    )
+    assert record['thinking'] == 'high'
+    assert record['mode_plan']['provider'] == PILOT_PROVIDER
+    assert record['mode_plan']['mechanism'] == 'control'
+    assert '--mode' not in run_args(native)
+    options = {'auto_accept': False}
+    monkeypatch.setattr(service, 'hermes_successor_options', lambda *_: options)
+    with pytest.raises(ss.SessionError, match='unattended mode not verified'):
+        accept(service, record, Path(record['record']))
+    options['auto_accept'] = True
+    assert accept(service, record, Path(record['record']))['status'] == 'acknowledged'
+
+
+def test_pilot_handoff_refuses_mac_before_launch(setup):
+    service, native, checkpoint = _named_hermes_setup(setup, host='mac')
+    with pytest.raises(ss.SessionError, match="target host 'mac' refused"):
+        service.handoff(checkpoint, quiesced=True)
+    assert native.created == 0
+
+
+@pytest.mark.parametrize('repo,box', [('elsewhere', 'LEAD'), ('djbclark-ade', 'WORKER')])
+def test_named_hermes_refuses_other_repos_and_workers(setup, repo, box):
+    service, native, checkpoint = _named_hermes_setup(setup, repo=repo, box=box)
+    with pytest.raises(ss.SessionError, match='matching enrolled repo lead'):
+        service.handoff(checkpoint, quiesced=True, requested_provider=PILOT_PROVIDER + '/anthropic:claude-opus-5-5')
+    assert native.created == 0
+
+
+@pytest.fixture
+def removed_hermes_profile(tmp_path, monkeypatch):
+    import ade_lead_profiles
+
+    config = tmp_path / 'config'
+    config.mkdir()
+    (config / 'lead-profiles.toml').write_text('[lead_profiles]\n')
+    monkeypatch.setattr(ade_lead_profiles, 'ROOT', tmp_path)
+
+
+@pytest.mark.parametrize('requested_provider', [None, 'hermes/anthropic:claude-opus-5-5'])
+def test_removed_hermes_profile_rolls_back_to_bare_hermes(setup, removed_hermes_profile, requested_provider):
+    service, native, checkpoint = _named_hermes_setup(setup)
+    native.rows[PRED].update(Provider=PILOT_PROVIDER, Mode=None, AvailableModes=[])
+    record = service.handoff(checkpoint, quiesced=True, requested_provider=requested_provider)
+    flags = run_args(native)
+    assert flags[flags.index('--provider') + 1] == 'hermes/anthropic:claude-opus-5-5'
+    assert flags[flags.index('--mode') + 1] == 'full-access'
+    assert 'Hermes may omit PASEO_AGENT_ID' in flags[-1]
+    assert record['mode_plan']['evidence'] == 'source-pending-readback'
+    path = Path(record['record'])
+    native.rows[SUCC]['Mode'] = 'ask'
+    with pytest.raises(ss.SessionError, match='unattended mode not verified'):
+        accept(service, record, path)
+    assert native.rows[PRED]['Archived'] is False
+    native.rows[SUCC]['Mode'] = 'full-access'
+    assert accept(service, record, path)['status'] == 'acknowledged'
+
+
+@pytest.mark.parametrize('repo,box,host,expected', [
+    ('djbclark-ade', 'LEAD', 'mac', "target host 'mac' refused"),
+    ('djbclark-ade', 'WORKER', 'bigmac', 'same-provider successor only'),
+    ('other-repo', 'LEAD', 'bigmac', 'same-provider successor only'),
+])
+def test_removed_hermes_profile_does_not_admit_other_rollback_targets(
+    setup, removed_hermes_profile, repo, box, host, expected,
+):
+    service, native, checkpoint = _named_hermes_setup(setup, repo=repo, box=box, host=host)
+    native.rows[PRED].update(Provider=PILOT_PROVIDER, Mode=None, AvailableModes=[])
+    service.env['ADE_LOCAL_HOST'] = 'bigmac'
+    with pytest.raises(ss.SessionError, match=expected):
+        service.handoff(checkpoint, quiesced=True, requested_provider='hermes/anthropic:claude-opus-5-5')
+    assert native.created == 0
+
+
+@pytest.mark.parametrize('error_type', [OSError, ValueError])
+def test_hermes_successor_options_wraps_transport_errors(setup, monkeypatch, error_type):
+    service, _native, _checkpoint = setup
+    client = ss._load_sibling('ade_paseo_client')
+
+    def unavailable(**kwargs):
+        raise error_type('internal transport failure')
+
+    monkeypatch.setattr(client, 'PaseoClient', unavailable)
+    with pytest.raises(ss.SessionError, match='^Hermes successor provider options unavailable$'):
+        service.hermes_successor_options(SUCC, PILOT_PROVIDER)

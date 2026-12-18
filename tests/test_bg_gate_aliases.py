@@ -76,3 +76,12 @@ def test_bare_and_lookalike_wrappers_denied(command: str) -> None:
     assert result.stdout, f"expected deny for {command!r}"
     assert json.loads(result.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
     assert "bin/bgrun" in result.stdout
+
+
+def test_deny_message_names_only_the_stable_bgrun_entry_point():
+    """The deny text tells agents to run ~/.local/bin/bgrun, never a legacy site-private path."""
+    out = json.loads(_run_gate("pytest tests/t.py").stdout)
+    reason = out["hookSpecificOutput"]["permissionDecisionReason"]
+    assert "~/.local/bin/bgrun" in reason
+    assert "site-private" not in reason
+    assert "legacy" not in reason

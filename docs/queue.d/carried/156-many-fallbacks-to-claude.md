@@ -1,0 +1,5 @@
+---
+id: 156
+status: open
+---
+**Many fallback options to claude** (operator, 2026-12-13; from lifting and restoring the keeper reservation, #1480 and #1485): routing has too few ranked alternatives when the claude pool is reserved, exhausted or unavailable. With `keeper = ["claude"]` reserved, non-keeper judgment, frontier and security-review slices had no equivalent pool to go to, so the reservation had to be lifted by config to run the two secretspec security reviews, which also switched off the keeper floor, the transient headroom floor and the keeper/thought-thread split. Add several ranked non-claude fallbacks per kind (judgment, frontier, security review, code) in `config/ade.toml` and `bin/route_agent.py`, each behind its own quota, freshness and quality gates, so a reservation or exhaustion degrades to another capable pool instead of needing a config lift; add tests that route each kind with claude blocked. Open: which pools qualify per kind (frontier and security work need a model at the quality floor in `docs/model-routing.md`), and the order.

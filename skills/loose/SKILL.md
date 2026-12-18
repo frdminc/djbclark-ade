@@ -347,6 +347,10 @@ It evaluates actual context utilization and headroom (auto-probed via `bin/conte
 
 Report the recorded `decision`, `reason_code`, `context.pct`, and (on `handoff`) chosen `provider/model/thinking` and `effective_floor_pct` in prose. On Grok Bot (G6), apply the same automatic decision rule without Paseo archive/handoff helpers (write durable state if transferring, finish cleanly if done, or keep working).
 
+For a completed Paseo handoff, end the report with the live computer, workspace name and ID,
+window name, and tab name from `finish`'s `successor_location`. Repeat the workspace name
+as the window name when Paseo reports them as the same.
+
 **Lifecycle uses the identity of the session being audited** (2026-12-08).
 An in-process sub-agent sharing its parent's Paseo UUID passes `--non-top-level`
 and reports only. A standalone `ade-worker-run` worker has its own Paseo UUID

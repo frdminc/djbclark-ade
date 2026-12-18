@@ -34,8 +34,11 @@ CLASS_WAIT_SECONDS: dict[int, int | None] = {
     0: 0,
     1: 120,
     2: 240,
-    3: None,  # strictly queue-only; drains on idle, never surfaces mid-turn
+    3: 600,  # operator ruling 2026-12-17: informational items promote after ~10 min
 }
+# Explicit opt-out for Class 3 (mirrors the daemon's null / infinite maxQueueWaitMs): strictly
+# queue-only, drains on idle and never surfaces mid-turn. Stored on disk as max_queue_wait_s = null.
+QUEUE_ONLY = math.inf
 VALID_AUTHORITIES = frozenset({"control", "safety", "unstick", "operator"})
 VALID_ORIGIN_TRANSPORTS = frozenset({"local", "cloud", "nats", "holepunch", "github"})
 NON_STEERABLE_PROVIDER_PREFIXES = ("antigravity", "hermes")
@@ -313,20 +316,22 @@ def _validate_delivery_params(
             raise DoorbellError("Class 0 delivery requires an explicit authority (control|safety|unstick|operator)")
     elif authority is not None:
         raise DoorbellError("authority is only permitted on Class 0 delivery")
-    if delivery_class == 3:
-        if max_queue_wait_s is not None:
-            raise DoorbellError("Class 3 delivery is queue-only and does not take max_queue_wait_s")
-        resolved_wait = None
-    elif max_queue_wait_s is None:
+    if max_queue_wait_s is None:
         resolved_wait = CLASS_WAIT_SECONDS[delivery_class]
     else:
         if isinstance(max_queue_wait_s, bool) or not isinstance(max_queue_wait_s, (int, float)):
             raise DoorbellError("max_queue_wait_s must be a non-negative finite number")
-        floor_s = CLASS_WAIT_SECONDS[delivery_class]
-        assert floor_s is not None
-        if not math.isfinite(max_queue_wait_s) or max_queue_wait_s < floor_s:
-            raise DoorbellError(f"max_queue_wait_s for Class {delivery_class} must be >= {floor_s}")
-        resolved_wait = max_queue_wait_s
+        if max_queue_wait_s == QUEUE_ONLY:
+            if delivery_class != 3:
+                raise DoorbellError("only Class 3 delivery may be queue-only (infinite max_queue_wait_s)")
+            resolved_wait = None
+        else:
+            if not math.isfinite(max_queue_wait_s):
+                raise DoorbellError("max_queue_wait_s must be a non-negative finite number")
+            floor_s = CLASS_WAIT_SECONDS[delivery_class]
+            if max_queue_wait_s < floor_s:
+                raise DoorbellError(f"max_queue_wait_s for Class {delivery_class} must be >= {floor_s}")
+            resolved_wait = max_queue_wait_s
     return delivery_class, authority, origin_transport, resolved_wait
 
 
@@ -498,12 +503,15 @@ def check_inbox(
     mark_surfaced: bool = False,
     only_non_steerable: bool = False,
 ) -> dict:
-    """Return coalesced aged Class 0/1/2 local requests eligible to surface via PostToolUse doorbell.
+    """Return coalesced aged Class 0/1/2/3 local requests eligible to surface via PostToolUse doorbell.
 
     Enforces docs/messaging-architecture.md fail-closed exclusions:
     - recipient must be live & unarchived with PendingPermissions == []
     - recipient must not carry ade.kind=external-review or an unexpired/invalid ade.nosteer_until
-    - Cloud/NATS/Holepunch/GitHub origin_transport and Class 3 items never surface
+    - Only origin_transport=local surfaces: Cloud/NATS/Holepunch/GitHub items, and any other
+      non-local origin (including a cross-host peer, which has no doorbell record), never do
+    - Class 3 items surface only after their wait (default 600 s, never below it); a Class 3
+      record with max_queue_wait_s null is explicitly queue-only and never surfaces
     - sender must not carry ade.kind=external-review
     - Class 0 control requires verified ade.lead lineage
     """
@@ -573,16 +581,17 @@ def check_inbox(
         if request.get("origin_transport") != "local":
             continue
         delivery_class = request.get("delivery_class")
-        if type(delivery_class) is not int or delivery_class not in (0, 1, 2):
+        if type(delivery_class) is not int or delivery_class not in CLASS_WAIT_SECONDS:
             continue
         created_at = parse_utc_iso(request.get("created_at"))
         if created_at is None:
             skipped += 1
             continue
         floor_s = CLASS_WAIT_SECONDS[delivery_class]
-        assert floor_s is not None
         wait_s = request.get("max_queue_wait_s")
         if wait_s is None:
+            if delivery_class == 3:
+                continue  # explicitly queue-only (null), drains on idle only
             wait_s = floor_s
         if isinstance(wait_s, bool) or not isinstance(wait_s, (int, float)) or not math.isfinite(wait_s) or wait_s < floor_s:
             skipped += 1
@@ -690,16 +699,24 @@ def main(argv: list[str] | None = None) -> int:
     send.add_argument("--delivery-class", type=int, choices=(0, 1, 2, 3), default=2)
     send.add_argument("--authority", choices=sorted(VALID_AUTHORITIES))
     send.add_argument("--origin-transport", choices=sorted(VALID_ORIGIN_TRANSPORTS), default="local")
-    send.add_argument("--max-queue-wait", type=float, dest="max_queue_wait_s")
+    send.add_argument("--max-queue-wait", type=float, dest="max_queue_wait_s",
+                      help="seconds before an aged request may surface (never below the class floor: "
+                           "Class 1 120, Class 2 240, Class 3 600)")
+    send.add_argument("--queue-only", action="store_true",
+                      help="Class 3 only: never surface mid-turn, drain on idle (infinite max_queue_wait)")
     source = send.add_mutually_exclusive_group(required=True)
     source.add_argument("--prompt")
     source.add_argument("--prompt-file", type=Path)
     ack = commands.add_parser("ack", help="record that the named recipient read a request")
     ack.add_argument("id")
-    inbox = commands.add_parser("inbox", help="surface aged Class 0/1/2 local requests for the current agent")
+    inbox = commands.add_parser("inbox", help="surface aged Class 0/1/2/3 local requests for the current agent")
     inbox.add_argument("--mark-surfaced", action="store_true")
     inbox.add_argument("--only-non-steerable", action="store_true")
     args = parser.parse_args(argv)
+    if args.command == "send" and args.queue_only:
+        if args.max_queue_wait_s is not None:
+            parser.error("--queue-only and --max-queue-wait are mutually exclusive")
+        args.max_queue_wait_s = QUEUE_ONLY
     try:
         caller = agent_id(os.environ.get("PASEO_AGENT_ID"))
         base = resolve_state_dir(args.state_dir)

@@ -21,7 +21,7 @@ Canonical source: `skills/vm-and-containers/SKILL.md` (linked globally by `bin/s
 
 ## A. Decision order (pick the lightest isolation that solves the task)
 
-1. **CI first for heavy builds and full test matrices:** see [`../ci-resources/SKILL.md`](../ci-resources/SKILL.md) and [`../../docs/ci-runners.md`](../../docs/ci-runners.md). Local focused test runs and local container/VM builds must still be gated through `load-watch ci decide <dir> local "<why>"` and `~/ops/site-private-djbclark/bin/bgrun`.
+1. **CI first for heavy builds and full test matrices:** see [`../ci-resources/SKILL.md`](../ci-resources/SKILL.md) and [`../../docs/ci-runners.md`](../../docs/ci-runners.md). Local focused test runs and local container/VM builds must still be gated through `load-watch ci decide <dir> local "<why>"` and `~/.local/bin/bgrun`.
 2. **Trusted everyday Docker, Compose, buildx, k3s, and persistent Ubuntu dev boxes -> [`../kiri/SKILL.md`](../kiri/SKILL.md) (`kiri`):**
    - `docker` on `bigmac` already points to **Kiri** (`context: kiri`, `~/.kiri/run/docker.sock`). Kiri runs **Docker containers** (the Docker Engine API: `docker`, Compose, buildx) and any trusted OCI image (`kiri` rule B.3), including podman- or buildah-built ones loaded with `docker pull`/`docker load`. The **podman CLI does not talk to Kiri**: bare `podman` is the remote Hyades connection (item 5).
    - Best when you want fast (~2.5 ms start) Docker/Compose/buildx/`Forge` builds, `amd64` containers via Rosetta, single-node k3s (`kiri k8s`), or a persistent Ubuntu/systemd Linux machine (`kiri machine`). Single tiny sleeping Linux VM (~15 MB idle RSS).

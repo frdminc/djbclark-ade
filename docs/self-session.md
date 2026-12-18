@@ -307,6 +307,12 @@ The successor runs this once after `accept`; it does the waiting itself (2026-11
 bin/ade-self-session finish --record /absolute/state/handoff-PREDECESSOR_UUID.json [--stable S] [--wait-timeout S] [--poll S]
 ```
 
+The final progress line and the JSON `successor_location` report the local computer name,
+Paseo workspace name and ID, window name, and tab name. `finish` reads the exact successor
+from the running Paseo daemon, then resolves its workspace from the live registry. Paseo exposes
+the window as the workspace, so the names can be identical. If a required field cannot be
+verified, the location reads `unverified`. Re-run `finish` to refresh it without repeating the archive.
+
 Once the predecessor is archived, `finish` rebinds every active, unexpired `ade_claims` claim the predecessor owned to the successor (cl-succ, 2026-11-15): same claim id, a `history` line `rebound from <predecessor> by self-handoff <token>`, ids saved as `rebound_claims` in the record (a failure as `claims_rebind_error`; it never fails `finish`, and a re-run retries it). The rebind is `ade_claims.py successor-of` (docs/git-guard.md) and is refused unless the record is `archived` and names this agent as successor. `finish` also records the predecessor's active claim ids just before it archives (`predecessor_claims`, merged on every look, never shrunk; `finish` also scans the claims' own `history` for a plugin rebind away from the predecessor, so an archive done by someone else before `finish` ran, or a re-run after `archive-unknown`, is covered too). A claim in that list that is not the successor's afterwards was rebound to another agent created in its workspace by the ade-claim plugin (operator ruling Q4) between the archive and `finish`: `finish` does not take it back from that live agent and does not hide it, it lists it as `claims_not_rebound` (id, owner) in the record and the progress output; resolve it with that owner (release + new). Released, merged, expired or deleted claims are normal endings and not listed. Never `release` and re-`new` a claim after a self-handoff.
 
 **Multi-worktree / non-Git-parent claim ownership (`--worktree PATH`, 2026-11-29).** When a lead's cwd is a non-Git parent directory (`head: null`) managing multiple child git worktrees, pass repeatable `--worktree /abs/path` to `handoff` so ownership is audited before launching the successor: each path is canonicalized to its git worktree root via `ade_claims.find_workspace`, its HEAD and claim state (`owned-by-predecessor` or `unclaimed`) are recorded under `intended_worktrees`, any path with an active (unexpired) claim held by another owner (live or archived) **refuses** `handoff` fail-closed before creation, and `finish` re-checks each entry into `intended_worktrees_status` (`owned-by-successor`, `unclaimed`, or `conflict`; a reconciliation error is recorded separately as `intended_worktrees_error` without overwriting `claims_rebind_error`). Replacing a `creation-refused` record or running `retry` inherits the recorded `intended_worktrees` list and re-audits it. After `finish` confirms `status: archived`, distinguish three claim states: (1) `rebound_claims` non-empty — those claims are already yours (never `release` and re-`new`); (2) `claims_not_rebound` non-empty or an intended worktree in `conflict` — **STOP** and resolve with the listed owner before writing there; (3) `predecessor_claims` and `rebound_claims` both empty (or an intended worktree marked `unclaimed`, for example under a non-Git parent whose child worktrees had no prior registry entries) — this is **unclaimed, not a conflict** and does not require operator intervention: verify worktree paths, checkpoint SHAs, `ade_claims.py list`, and live peers, register exclusive claims via `ade_claims.py new`, and confirm by registry readback (stopping on any active unexpired claim held by another owner, live or archived).
@@ -625,10 +631,18 @@ Two steps of `finish` run after the archive is confirmed (and again on a re-run 
    ```
    `ensure` (operator ruling 2026-12-05, docs/archived-send-guard.md) is the default when the repo has no live lead: it
    re-checks the recorded lead live under this same lock and, only when it is closed, archived or gone (and no live candidate
-   exists), opens a fresh routed top-level lead and records it (`source: auto-open`); exit `0` means `opened` (or a successful
-   `--dry-run`), `4` means nothing was opened because the repo is already covered (`live`, `candidate`, or `enrolled`,
-   including a remote coordination owner when no local lead exists), and `1` means `ensure` could not safely decide or open
-   (automation should read the `--json` `status` field). `list --check` adds each lead's live state.
+   exists), opens and records a fresh top-level Hermes lead (`source: auto-open`). The launch settings and host allowlist
+   come from the repository's `[lead_launch]` in `config/ade.toml`. Both `ROUTING_POLICY` and the user overlay
+   (`~/.config/djbclark-ade/local.toml`) are ignored for this table so the bigmac-only policy has one authority. The local
+   guard uses the normalized OS hostname (`socket.gethostname()`) and ignores `ADE_LOCAL_HOST`. An unknown hostname
+   or a target outside `[lead_launch].hosts` fails closed, including in dry runs. Fleet ensure reports an existing live
+   owner or unexpired create/transfer fence before planning. For a new Hermes lead it asks the router for Hermes on the
+   allowed hosts and falls back to the local daemon when the local hostname is allowed. A Hermes self-handoff from a
+   disallowed host is refused, and a proposed fleet move to a disallowed host falls back to a local handoff. Once opened,
+   the lead is told its agent ID by a queued message, since Hermes sets no `PASEO_AGENT_ID`. Exit `0` means `opened` or a
+   successful `--dry-run`, `4` means the repo is already covered (`live`, `candidate`, or `enrolled`), and `1` means
+   `ensure` could not safely decide or open. Automation should read the `--json` `status` field. `list --check` adds
+   each lead's live state.
    Resolution checks the repo-keyed record first (following `ade_lead_succession` and confirming `Archived: false` via Paseo ->
    `verified: true`, exit `0`). When no live verified record exists, it discovers live non-worker candidates via structured
    metadata (`ade.repo` + lead labels, registered `LEAD` window in `ade_ws_names`), `ade.chain` + `cwd`, or `LEAD`/`MAIN`

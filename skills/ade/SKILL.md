@@ -65,6 +65,9 @@ prevent installation. Node validates syntax without executing the helper.
 
 1. Read-only first: `~/src/djbclark-ade/bin/ade-update --check` (add `--json` for a
    machine-readable report). It fetches and changes nothing else.
+   The JSON includes local directory plugin source, status, checkout fingerprint,
+   and the observed daemon epoch. The loaded digest is null until Paseo can
+   attest to it. Plugin observation reads daemon status and the plugin list.
 2. Apply: `~/src/djbclark-ade/bin/ade-update`. It pulls with `--ff-only` of the commit
    it checked, relinks missing skills with `skill-everywhere`, creates or repairs the
    `~/.local/bin/<tool>` links of `BIN_LINKS` (`git-commit-own`, `load-watch`,
@@ -84,6 +87,10 @@ Handling each exit:
 - `10` with skill rows: `~/src/djbclark-ade/bin/skill-everywhere --check NAME` shows the
   missing client; a row the script leaves alone is a real directory or another
   installer's link, so report it and do not overwrite it.
+- `10` with Claude command, agent, or hook links: on the current canonical checkout,
+  run `~/src/djbclark-ade/bin/ade-update --fix-links`. It backs up any displaced entries
+  under `~/.local/state/djbclark-ade/link-backups/` and reports live foreign links for
+  inspection. It repairs links independently of the update and settings steps.
 - `10` with a bin-link row: a regular file or foreign symlink sits at
   `~/.local/bin/<tool>`; report it with the printed fix, never overwrite it. A tool
   listed as skipped is not in this checkout yet.

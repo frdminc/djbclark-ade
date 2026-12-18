@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Template: `ade-sched install` replaces __ADE__ (the djbclark-ade checkout), __HOME__, __ADMISSION__ and __STATE__ (the job log dir, `queue-age-job`, apart from the tool's own 0700 state dir `queue-age`).
+     Every 300 s: `ade-queue-age --notify` reads this host's Paseo queues and sends each NEW aged or held peer message once to the
+     registered watcher (else hermes-ping); see docs/queue-age.md. Operator /steps 2026-12-17: schedule it with --notify on after #1505;
+     add `--origin queue-age` once a fork build with frdminc/paseo#35 runs. Exit 1 (findings) is normal, not a failure. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.djbclark.ade-queue-age</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__ADE__/bin/ade-job-run</string><string>--lock-dir</string><string>__ADMISSION__</string><string>com.djbclark.ade-queue-age</string><string>--</string>
+    <string>__ADE__/bin/ade-queue-age</string>
+    <string>--notify</string>
+  </array>
+  <key>StartInterval</key><integer>300</integer>
+  <key>RunAtLoad</key><true/>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>__HOME__/.local/bin:/run/current-system/sw/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>StandardOutPath</key><string>__STATE__/run.log</string>
+  <key>StandardErrorPath</key><string>__STATE__/run.log</string>
+</dict>
+</plist>
