@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -762,6 +761,9 @@ LOCK_OK = json.dumps({"name": "x", "lockfileVersion": 3, "packages": {
     "": {"name": "x"}, "node_modules/a": {"version": "1.0.0", "resolved": REG + "a/-/a-1.0.0.tgz", "integrity": "sha512-AAAA"}}}) + "\n"
 
 
+PKG_OK = json.dumps({"name": "x", "version": "1.0.0", "dependencies": {"a": "^1.0.0"}}) + "\n"
+
+
 def lock_with(entry):
     return json.dumps({"name": "x", "lockfileVersion": 3, "packages": {"": {"name": "x"}, "node_modules/a": entry}}) + "\n"
 
@@ -774,6 +776,7 @@ def make_node_clone(base: Path, *, lock: str | None = LOCK_OK, files: dict | Non
     (seed / ".gitignore").write_text("node_modules\n")
     if lock is not None:
         (seed / "package-lock.json").write_text(lock)
+    (seed / "package.json").write_text(PKG_OK)
     for name, text in (files or {}).items():
         (seed / name).write_text(text)
     git("add", "-A", cwd=seed)
@@ -922,6 +925,7 @@ def test_node_deps_timeout_kills_the_whole_process_group(tmp_path, monkeypatch):
     wt = tmp_path / "wt"
     wt.mkdir()
     (wt / "package-lock.json").write_text(LOCK_OK)
+    (wt / "package.json").write_text(PKG_OK)
     monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setattr(mod, "NPM_TIMEOUT", 2)
     nd = mod.node_deps(wt, install=True)
@@ -1033,3 +1037,115 @@ def test_node_deps_only_takes_nothing_that_creates_a_worktree(tmp_path):
     assert run_only(ident).returncode == 2
     r = run_only(ident, "--path", str(tmp_path), "--repo", "x")
     assert r.returncode == 2 and "nothing that creates a worktree" in r.stderr
+
+
+# --- round 4: root specs in package.json and the lock root entry, lockfileVersion, exact semver ---
+
+def pkg(**fields):
+    return json.dumps({"name": "x", "version": "1.0.0", **fields}) + "\n"
+
+
+def refused_by(tmp_path, env, **files):
+    co = make_node_clone(tmp_path, files=files)
+    r = run_tool(env, co, "--node-deps", ident=npm_env(tmp_path))
+    assert r.returncode == 6, r.stderr
+    nd = json.loads(r.stdout)["node_deps"]
+    assert nd["action"] == "refused", nd
+    assert npm_calls(tmp_path) is None
+    return nd
+
+
+@pytest.mark.parametrize("field", ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"])
+@pytest.mark.parametrize("spec", ["github:x/y#abc", "git+https://example.com/x/y.git", "x/y", "file:../a", "../a", "./a",
+                                  "~/a", "npm:other@1.0.0", "https://example.com/a.tgz", "C:\\a"])
+def test_node_deps_refuses_a_package_json_spec_that_is_not_a_registry_range(tmp_path, env, field, spec):
+    """A clean registry lock entry does not help: npm installs the package.json spec when the versions coincide."""
+    nd = refused_by(tmp_path, env, **{"package.json": pkg(**{field: {"a": spec}})})
+    assert nd["reason"] == "non-registry-dependency" and nd["key"] == f"package.json#{field}.a", nd
+
+
+@pytest.mark.parametrize("overrides,key", [
+    ({"a": {"b": "github:x/y#abc"}}, "package.json#overrides.a.b"),
+    ({"a": "git+ssh://git@github.com/x/y.git"}, "package.json#overrides.a"),
+    ({"a": {".": "file:../a"}}, "package.json#overrides.a.."),
+    ({"a": ["x"]}, "package.json#overrides.a"),
+], ids=["nested-git", "top-git", "dot-key-file", "non-string"])
+def test_node_deps_refuses_an_override_with_a_git_spec_at_any_depth(tmp_path, env, overrides, key):
+    nd = refused_by(tmp_path, env, **{"package.json": pkg(overrides=overrides)})
+    assert nd["reason"] == "non-registry-dependency" and nd["key"] == key, nd
+
+
+@pytest.mark.parametrize("fields,key", [
+    ({"workspaces": ["packages/*"]}, "package.json#workspaces"),
+    ({"workspaces": {"packages": ["a"]}}, "package.json#workspaces"),
+    ({"bundleDependencies": ["a"]}, "package.json#bundleDependencies"),
+    ({"bundledDependencies": True}, "package.json#bundledDependencies"),
+], ids=["workspaces-list", "workspaces-object", "bundle", "bundled-true"])
+def test_node_deps_refuses_workspaces_and_bundled_dependencies(tmp_path, env, fields, key):
+    nd = refused_by(tmp_path, env, **{"package.json": pkg(**fields)})
+    assert nd["reason"] == "non-registry-dependency" and nd["key"] == key, nd
+
+
+def test_node_deps_refuses_a_git_spec_in_the_lock_root_entry(tmp_path, env):
+    lock = json.dumps({"lockfileVersion": 3, "packages": {"": {"name": "x", "dependencies": {"a": "github:x/y#abc"}}}})
+    co = make_node_clone(tmp_path, lock=lock)
+    r = run_tool(env, co, "--node-deps", ident=npm_env(tmp_path))
+    nd = json.loads(r.stdout)["node_deps"]
+    assert r.returncode == 6 and nd["reason"] == "non-registry-dependency", nd
+    assert nd["key"] == 'package-lock.json#packages[""].dependencies.a', nd
+
+
+def test_node_deps_refuses_a_package_json_git_spec_with_a_legacy_v1_lock(tmp_path, env):
+    ok = {"version": "1.0.0", "resolved": REG + "a/-/a-1.0.0.tgz", "integrity": "sha512-AAAA"}
+    v1 = json.dumps({"lockfileVersion": 1, "dependencies": {"a": ok}})
+    co = make_node_clone(tmp_path, lock=v1, files={"package.json": pkg(dependencies={"a": "github:x/y#abc"})})
+    r = run_tool(env, co, "--node-deps", ident=npm_env(tmp_path))
+    nd = json.loads(r.stdout)["node_deps"]
+    assert r.returncode == 6 and nd["key"] == "package.json#dependencies.a", nd
+    assert npm_calls(tmp_path) is None
+
+
+@pytest.mark.parametrize("version", [4, 0, "3", 3.5, True, None])
+def test_node_deps_refuses_an_unsupported_lockfile_version(tmp_path, env, version):
+    lock = json.dumps({"lockfileVersion": version, "packages": {"": {}}})
+    co = make_node_clone(tmp_path, lock=lock)
+    r = run_tool(env, co, "--node-deps", ident=npm_env(tmp_path))
+    nd = json.loads(r.stdout)["node_deps"]
+    assert r.returncode == 6 and nd["action"] == "refused" and nd["reason"] == "lockfile-unsupported", nd
+    assert npm_calls(tmp_path) is None
+
+
+def test_node_deps_refuses_a_missing_or_unreadable_package_json(tmp_path):
+    mod = _load_tool()
+    (tmp_path / "package-lock.json").write_text(LOCK_OK)
+    assert mod.lockfile_problem(tmp_path / "package-lock.json", tmp_path / "package.json")[0] == "package-json-unreadable"
+    (tmp_path / "package.json").write_text("[]")
+    assert mod.lockfile_problem(tmp_path / "package-lock.json", tmp_path / "package.json")[0] == "package-json-unreadable"
+    (tmp_path / "package.json").write_text(PKG_OK)
+    assert mod.lockfile_problem(tmp_path / "package-lock.json", tmp_path / "package.json") is None
+
+
+@pytest.mark.parametrize("version", ["1.0.0\n", "\u0661.\u0660.\u0660", "01.0.0", "1.00.0", "1.0.00", "1.0", "1.0.0-", "1.0.0-..",
+                                     "1.0.0-01", "1.0.0+", "1.0.0 ", " 1.0.0", "v1.0.0", "1.0.0\u0661", "1.0.0-\u00e9"])
+def test_node_deps_semver_is_ascii_and_exact(tmp_path, version):
+    mod = _load_tool()
+    assert mod.SEMVER_RE.fullmatch(version) is None
+    lock = tmp_path / "package-lock.json"
+    lock.write_text(lock_with({"version": version, "resolved": REG + "a/-/a-1.0.0.tgz", "integrity": "sha512-AAAA"}))
+    prob = mod.lockfile_problem(lock)
+    assert prob and prob[0] == "non-registry-dependency" and prob[2] == "node_modules/a", (version, prob)
+
+
+@pytest.mark.parametrize("version", ["0.0.0", "1.2.3", "10.20.30", "1.0.0-alpha", "1.0.0-alpha.1", "1.0.0-0.3.7", "1.0.0-x-y.z",
+                                     "1.0.0+build.5", "1.0.0-rc.1+build.5", "1.0.0-1a"])
+def test_node_deps_semver_accepts_real_versions(version):
+    assert _load_tool().SEMVER_RE.fullmatch(version)
+
+
+def test_node_deps_accepts_plain_registry_ranges_in_every_field(tmp_path, env):
+    plain = {"a": "^1.0.0", "b": "~2.1", "c": ">=1.0.0 <2", "d": "1.x || 2.x", "e": "latest", "f": "*", "g": "1.0.0-beta.2"}
+    fields = {f: plain for f in ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies")}
+    co = make_node_clone(tmp_path, files={"package.json": pkg(**fields, overrides={"a": {"b": "1.0.0"}})})
+    r = run_tool(env, co, "--node-deps", ident=npm_env(tmp_path))
+    assert r.returncode == 0, r.stderr
+    assert json.loads(r.stdout)["node_deps"]["action"] == "npm-ci"

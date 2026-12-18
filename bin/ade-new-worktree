@@ -39,19 +39,25 @@ tool resolves the base instead of guessing it:
      (PATH, HOME, locale, TMPDIR, TERM; no tokens, no `npm_config_*`, no `GIT_*`, no NODE_OPTIONS).
      `--ignore-scripts` alone does NOT make an install inert: npm runs the `prepare` script of git and directory dependencies, and a
      repo `.npmrc` can name programs to run (`git=./evil.sh`). So the step refuses ("action": "refused", a "reason", the offending
-     "key" when there is one, exit 6) when: (a) `.npmrc` exists in the worktree root (`repo-npmrc`); (b) `npm-shrinkwrap.json` exists,
-     because npm ci prefers it to package-lock.json (`shrinkwrap-present`); (c) `package-lock.json` is unreadable or not a JSON
-     object (`lockfile-unreadable`); (d) any lockfile entry other than the root fails the allowlist (`non-registry-dependency`): every
-     v2/v3 `packages` key must lie under `node_modules/` (workspace-local entries are refused for now) and every such entry and every
-     v1 `dependencies` entry (recursively) must have a `resolved` starting `https://registry.npmjs.org/`, a non-empty string
-     `integrity` and a plain semver `version` (no `file:`, git, URL, path or `npm:` alias spec), and must not be `link`, `bundled` or
-     `inBundle`; (e) npm is not on PATH (`npm-not-found`). An npm failure or timeout is "action": "failed", exit 6. Nothing is
-     removed: the worktree and claim stay. A successful install only means no code ran at install time: registry packages still
-     execute later (a pre-commit hook loads them), so this is not a supply-chain review.
+     "key" when there is one, exit 6) when:
+     (a) `.npmrc` exists in the worktree root (`repo-npmrc`);
+     (b) `npm-shrinkwrap.json` exists, because npm ci prefers it to package-lock.json (`shrinkwrap-present`);
+     (c) `package-lock.json` or `package.json` is unreadable or not a JSON object (`lockfile-unreadable`, `package-json-unreadable`);
+     (d) `lockfileVersion` is not 1, 2 or 3 (`lockfile-unsupported`);
+     (e) `non-registry-dependency`: `package.json` or the lock's root `""` entry has a `workspaces` field or a truthy
+     `bundleDependencies`/`bundledDependencies`, or a spec in `dependencies`, `devDependencies`, `optionalDependencies`,
+     `peerDependencies` or `overrides` (recursively) that contains `:`, `/` or a backslash or starts with `.` (git, GitHub shorthand,
+     `file:`, `link:`, URL, path and `npm:` alias specs; npm installs from package.json even when the lock looks clean); or any other
+     lockfile entry (v2/v3 `packages` key, v1 `dependencies` tree, recursively) that is not under `node_modules/` (workspace-local),
+     is `link`, `bundled` or `inBundle`, or lacks a `resolved` starting `https://registry.npmjs.org/`, a non-empty string
+     `integrity` or a plain ASCII semver `version`;
+     (f) npm is not on PATH (`npm-not-found`).
+     An npm failure or timeout is "action": "failed", exit 6. Nothing is removed: the worktree and claim stay.
+     A success means only this: with npm 10.x (checked on 10.9.9), `--ignore-scripts`, the allowlisted environment and none of the refusals above, npm fetched registry tarballs for the dependencies it was given and ran no install-time script of its own. It does not cover the operator's own `~/.npmrc` or global npmrc, npm versions other than the one checked, or anything the checked files do not describe; and the registry packages it installed still execute later (a pre-commit hook loads them), so the dependencies were not reviewed.
   6. print one JSON line: {"path", "branch", "base", "base_sha", "claim_id", "repo", "node_deps"} (plus "issue" when --issue is
      given). "node_deps" is {"action": "skipped" | "missing" | "npm-ci" | "refused" | "failed", "detail": "..."} ("missing" also
      carries "next"; "refused" and "failed" a "reason": repo-npmrc | shrinkwrap-present | lockfile-unreadable |
-     non-registry-dependency | npm-not-found | timeout | npm-ci-failed | error, and "key" for a lockfile entry). With
+     package-json-unreadable | lockfile-unsupported | non-registry-dependency | npm-not-found | timeout | npm-ci-failed | error, and "key" for a lockfile entry). With
      --node-deps-only the JSON is {"path", "node_deps"}.
 
 --issue N checks local/remote branches (after fetch) and open GitHub PRs (when origin is on github.com) for
@@ -89,7 +95,12 @@ NPM_TIMEOUT = 600
 NPM_REGISTRY_PREFIX = "https://registry.npmjs.org/"
 NPM_ENV_KEEP = ("PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TERM")
 EXIT_NODE_DEPS = 6
-SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
+_NUM = r"(?:0|[1-9][0-9]*)"
+_PRE = r"(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+# semver.org 2.0.0, ASCII only, matched with fullmatch (no `$`, so no trailing newline), no leading zeros
+SEMVER_RE = re.compile(rf"{_NUM}\.{_NUM}\.{_NUM}(?:-{_PRE}(?:\.{_PRE})*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?", re.ASCII)
+SPEC_FIELDS = ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies")
+LOCK_VERSIONS = (1, 2, 3)
 GH_PR_LIMIT = 1000
 MAX_ISSUE_DIGITS = 10
 SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
@@ -501,16 +512,46 @@ def claim(path: Path, claims_bin: str, owner_flags: list[str], branch: str, issu
     return Path(out[-1].strip()).stem if out else ""
 
 
-def lockfile_problem(lock: Path) -> tuple[str, str, str | None] | None:
+def spec_problems(prefix: str, node: dict) -> list[tuple[str, str]]:
+    """(key, why) for each spec in a package.json or lock root entry that can name something other than a registry range."""
+    bad: list[tuple[str, str]] = []
+
+    def bad_spec(spec: object) -> bool:
+        return not isinstance(spec, str) or any(c in spec for c in ":/\\") or spec.startswith(".")
+
+    def walk(path: str, value: object) -> None:
+        if isinstance(value, dict):
+            for k, v in value.items():
+                walk(f"{path}.{k}", v)
+        elif bad_spec(value):
+            bad.append((f"{prefix}{path}", f"spec {str(value)[:80]!r} is not a plain registry range or dist-tag"))
+
+    if "workspaces" in node:
+        bad.append((f"{prefix}workspaces", "workspaces field"))
+    for f in ("bundleDependencies", "bundledDependencies"):
+        if node.get(f):
+            bad.append((f"{prefix}{f}", "bundled dependencies"))
+    for f in SPEC_FIELDS + ("overrides",):
+        if f in node:
+            walk(f, node[f])
+    return bad
+
+
+def lockfile_problem(lock: Path, manifest: Path | None = None) -> tuple[str, str, str | None] | None:
     """Why `npm ci` on this lockfile is not safe to run unasked, else None: (reason, detail, offending key or None).
     A strict allowlist on every non-root entry (v2/v3 `packages` and the v1 `dependencies` tree): a `resolved` under the npm
-    registry, a non-empty `integrity` and a plain semver `version`; no link, bundled or key outside `node_modules/`."""
+    registry, a non-empty `integrity` and a plain semver `version`; no link, bundled or key outside `node_modules/`. With
+    `manifest`, also the root specs of package.json and of the lock's root entry (npm installs from package.json even when the lock
+    entry looks clean), and only lockfileVersion 1, 2 or 3."""
     try:
         data = json.loads(lock.read_text(encoding="utf-8"))
     except (OSError, ValueError) as e:
         return "lockfile-unreadable", f"package-lock.json is unreadable ({type(e).__name__})", None
     if not isinstance(data, dict):
         return "lockfile-unreadable", "package-lock.json is not a JSON object", None
+    lv = data.get("lockfileVersion")
+    if type(lv) is not int or lv not in LOCK_VERSIONS:
+        return "lockfile-unsupported", f"lockfileVersion {str(lv)[:20]!r} is not the integer 1, 2 or 3", None
     bad: list[tuple[str, str]] = []
 
     def entry_problem(node: object) -> str | None:
@@ -527,7 +568,7 @@ def lockfile_problem(lock: Path) -> tuple[str, str, str | None] | None:
             return f"resolved is not a {NPM_REGISTRY_PREFIX} tarball: {resolved[:80]}"
         if not isinstance(integrity, str) or not integrity:
             return "no integrity"
-        if not isinstance(version, str) or not SEMVER_RE.match(version):
+        if not isinstance(version, str) or not SEMVER_RE.fullmatch(version):
             return f"version is not plain semver: {str(version)[:80]}"
         return None
 
@@ -550,6 +591,16 @@ def lockfile_problem(lock: Path) -> tuple[str, str, str | None] | None:
             elif (why := entry_problem(v)):
                 bad.append((k, why))
     walk_legacy("", data.get("dependencies"))
+    if isinstance(pk, dict) and isinstance(pk.get(""), dict):
+        bad.extend(spec_problems('package-lock.json#packages[""].', pk[""]))
+    if manifest is not None:
+        try:
+            pkg = json.loads(manifest.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            return "package-json-unreadable", f"package.json is unreadable ({type(e).__name__})", None
+        if not isinstance(pkg, dict):
+            return "package-json-unreadable", "package.json is not a JSON object", None
+        bad.extend(spec_problems("package.json#", pkg))
     if bad:
         key, why = bad[0]
         more = f" (+{len(bad) - 1} more)" if len(bad) > 1 else ""
@@ -584,7 +635,7 @@ def node_deps(wt: Path, *, install: bool) -> dict:
         if os.path.lexists(shrink):
             return _node_deps_stop("refused", "shrinkwrap-present", "the worktree has an npm-shrinkwrap.json: npm ci installs from "
                                    "it in preference to package-lock.json and it is not checked here")
-        if (problem := lockfile_problem(lock)):
+        if (problem := lockfile_problem(lock, wt / "package.json")):
             return _node_deps_stop("refused", problem[0], problem[1] + "; npm runs prepare scripts of git and directory "
                                    "dependencies even with --ignore-scripts; inspect, then install by hand if you trust it",
                                    key=problem[2])
@@ -606,7 +657,7 @@ def node_deps(wt: Path, *, install: bool) -> dict:
         if proc.returncode != 0:
             return _node_deps_stop("failed", "npm-ci-failed", f"npm ci failed (rc={proc.returncode}): {(err or out).strip()[-300:]}")
         return {"action": "npm-ci", "detail": f"npm ci --ignore-scripts in {wt}"}
-    except Exception as e:  # after the claim the contract is JSON, never a traceback
+    except Exception as e:  # noqa: BLE001  after the claim the contract is JSON, never a traceback
         return _node_deps_stop("failed", "error", f"{type(e).__name__}: {e}"[:300])
 
 
