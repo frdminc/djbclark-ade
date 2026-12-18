@@ -3647,7 +3647,27 @@ def default_frontier_estimate(pool: str, quota: dict[str, Any] | None = None, re
 def slice_estimate(svc: Service, kind: str, info: dict[str, Any], repo: str | None) -> float:
     floor, est_cap = estimate_floor(svc, kind, info, repo)
     hist_rows = kind_rows(svc, kind, info)
-    return min(100.0, max(0.0, estimate_from_history(_scalar_pcts(hist_rows), floor, cap=est_cap)))
+    scalar = estimate_from_history(_scalar_pcts(hist_rows), floor, cap=est_cap)
+    windows = {label for label, left in (info.get("windows") or {}).items() if left is not None}
+    estimates = [scalar, *(value for label, value in estimate_windows_from_rows(
+        hist_rows, floor, sorted(windows), est_cap,
+    ).items() if label in windows)]
+    parent = BY_NAME.get(svc.shares_pool)
+    if parent is not None and parent.acp_agent == svc.acp_agent and parent.models.get(kind):
+        parent_floor, parent_cap = estimate_floor(parent, kind, info, repo)
+        parent_rows = kind_rows(parent, kind, info)
+        floor = max(floor, parent_floor)
+        cap = est_cap if est_cap is not None else parent_cap
+        counts = _window_sample_counts(hist_rows, windows)
+        uncalibrated = sorted(label for label in windows if counts.get(label, 0) < 3)
+        inherited = [value for label, value in estimate_windows_from_rows(
+            parent_rows, floor, uncalibrated, cap,
+        ).items() if label in uncalibrated]
+        if inherited:
+            estimates.extend(inherited)
+        elif parent_rows and (not windows or uncalibrated) and len(_scalar_pcts(hist_rows)) < 3:
+            estimates.append(estimate_from_history(_scalar_pcts(parent_rows), floor, cap=cap))
+    return min(100.0, max(0.0, *estimates))
 
 
 def unreserved_frontier_consumers(
@@ -4857,6 +4877,61 @@ def barred_notes(kind: str, quota: dict[str, Any] | None, scope_repo: str | None
     return [barred[s.name] for s in discover(quota) if s.name in barred and s.eligible(kind, quota)]
 
 
+@dataclass
+class WaveQuota:
+    """The base reading and ordered debits used to check a fleet pool substitution."""
+
+    base: dict[str, Any] = field(default_factory=dict)
+    debits: dict[int, dict[str, Any]] = field(default_factory=dict)
+
+    def alternative(self, index: int, svc: Service, kind: str, *, min_headroom: float,
+                    repo: str | None) -> dict[str, Any] | None:
+        quota = self.base
+        for position, row in self.debits.items():
+            if position >= index:
+                break
+            quota = subtract_reservations(quota, [row])
+        info = quota.get(svc.name) or {}
+        estimate = wave_estimate(svc, kind, info, repo)
+        if not pool_usable(svc, kind, quota, min_headroom=min_headroom, repo=repo):
+            return None
+        if kind == "frontier" and (plenty_remaining(info) is None or not frontier_estimate_fits(svc, info, estimate)):
+            return None
+        debit = {"pool": svc.name, "estimate_pct": estimate or 0.0, "kind": kind, "service": svc}
+        quota = subtract_reservations(quota, [debit])
+        peers = reservation_peers(svc.name, quota)
+        for position, row in self.debits.items():
+            if position <= index:
+                continue
+            if row["pool"] in peers:
+                later = row["service"]
+                if not pool_usable(later, row["kind"], quota, min_headroom=min_headroom, repo=repo):
+                    return None
+                if row["kind"] == "frontier" and not frontier_estimate_fits(
+                        later, quota.get(later.name) or {}, row["estimate_pct"]):
+                    return None
+            quota = subtract_reservations(quota, [row])
+        return debit
+
+
+def frontier_estimate_fits(svc: Service, info: dict[str, Any], estimate: float | None) -> bool:
+    if estimate is None or estimate_shortfall(info, estimate):
+        return False
+    if svc.name == "claude" or _is_named_claude_profile(svc.acp_agent):
+        fable = _pct((info.get("sublimits") or {}).get("fable"))
+        if fable is not None and estimate > fable:
+            return False
+    return True
+
+
+def wave_estimate(svc: Service, kind: str, info: dict[str, Any], repo: str | None) -> float | None:
+    if kind == "frontier":
+        return slice_estimate(svc, kind, info, repo)
+    if svc.billing == "subscription" and info.get("remaining") is not None:
+        return configured_everyday_estimate(svc, kind, repo)
+    return None
+
+
 def plan(kinds: list[str], *, quota: dict[str, Any] | None = None,
          min_headroom: float = 15.0,
          exclude: frozenset[str] | set[str] = frozenset(),
@@ -4875,6 +4950,7 @@ def plan(kinds: list[str], *, quota: dict[str, Any] | None = None,
          census_error: str | None = None,
          stale_watermarks: dict[str, float] | None = None,
          now: float | None = None,
+         wave_quota: WaveQuota | None = None,
          ) -> list[tuple[str, Choice | None]]:
     """Assign each slice kind to a service for ONE wave, right now.
 
@@ -4921,7 +4997,10 @@ def plan(kinds: list[str], *, quota: dict[str, Any] | None = None,
         subtract_rows.extend(unreserved_consumers)
     if subtract_rows:
         quota = subtract_reservations(quota or {}, subtract_rows)
-    for kind in kinds:
+    if wave_quota is not None:
+        wave_quota.base = quota or {}
+        wave_quota.debits.clear()
+    for index, kind in enumerate(kinds):
         if kind == "frontier" and _is_named_claude_profile(account_pool or ""):
             svc = BY_NAME.get(account_pool or "")
             reason = (_named_claude_frontier_block(svc, (quota or {}).get(svc.name) or {}) if svc is not None
@@ -4944,6 +5023,11 @@ def plan(kinds: list[str], *, quota: dict[str, Any] | None = None,
         skip = full
         if kind == "frontier":
             skip = skip | set(timed_out_by_pool) | stale_wm_pools
+            skip |= {
+                svc.name for svc in known_services if "frontier" in svc.good_at
+                and (info := (quota or {}).get(svc.name))
+                and not frontier_estimate_fits(svc, info, slice_estimate(svc, kind, info, repo))
+            }
         else:
             skip = skip | {
                 svc.name for svc in known_services if kind in svc.plenty_kinds
@@ -4977,13 +5061,13 @@ def plan(kinds: list[str], *, quota: dict[str, Any] | None = None,
         if choice is not None:
             svc = choice.service
             info = (quota or {}).get(svc.name) or {}
-            estimate = None
-            if kind == "frontier":
-                estimate = slice_estimate(svc, kind, info, repo)
-            elif svc.billing == "subscription" and info.get("remaining") is not None:
-                estimate = configured_everyday_estimate(svc, kind, repo)
-            if estimate is not None:
-                quota = subtract_reservations(quota or {}, [{"pool": svc.name, "estimate_pct": estimate}])
+            estimate = wave_estimate(svc, kind, info, repo)
+            if estimate is not None or wave_quota is not None:
+                debit = {"pool": svc.name, "estimate_pct": estimate or 0.0, "kind": kind, "service": svc}
+                if estimate:
+                    quota = subtract_reservations(quota or {}, [debit])
+                if wave_quota is not None:
+                    wave_quota.debits[index] = debit
         out.append((kind, choice))
     return out
 
@@ -6382,12 +6466,13 @@ def main(argv: list[str] | None = None) -> int:
             quota, age, loaded_at, need_census="frontier" in kinds,
         )
         refusals: list[str | None] = []
+        wave_quota = WaveQuota() if snap is not None else None
         rows = plan(kinds, quota=quota, min_headroom=args.min_headroom, exclude=skip,
                     repo=override_repo_of(args), scope_repo=scope_repo_of(args), role=args.role,
                     account_pool=args.account_pool,
                     reservations=ledger.rows, reservation_error=ledger.error, holder=holder, refusals=refusals,
                     unreserved_consumers=unreserved, census_error=census_err,
-                    stale_watermarks=ledger.stale_watermarks, now=plan_now)
+                    stale_watermarks=ledger.stale_watermarks, now=plan_now, wave_quota=wave_quota)
         if remote_pin and _is_named_claude_profile(args.account_pool or ""):
             refusals = [f"{args.account_pool}: account readiness is verified locally; cannot use --host {req_host}"] * len(rows)
         if ledger.error and "frontier" not in kinds:
@@ -6397,7 +6482,7 @@ def main(argv: list[str] | None = None) -> int:
         apply_placement(rows, args, parser, kinds)
         # Phase 1B-2: joint (service x host) fleet placement from local cached beacons (< 50 ms, zero SSH).
         fleet_placements: list[Any] = [None] * len(rows)
-        if _fr is not None and snap is not None:
+        if _fr is not None and snap is not None and wave_quota is not None:
             req_os = getattr(args, "target_os", None)
             req_caps = list(getattr(args, "require_cap", None) or [])
             cwd_repo = Path(args.cwd).expanduser() if getattr(args, "cwd", None) else Path.cwd()
@@ -6436,12 +6521,18 @@ def main(argv: list[str] | None = None) -> int:
                     "model": c.model,
                     "rank": c.service.rank_for(k),
                 }]
+                alternative_debits = {}
                 for alt_name in (c.alternatives or []):
                     alt_svc = BY_NAME.get(alt_name)
                     if alt_svc is None or alt_svc.name == c.service.name:
                         continue
                     if _is_named_claude_profile(alt_svc.acp_agent) and effective_req_host != "local":
                         continue
+                    debit = wave_quota.alternative(i, alt_svc, k, min_headroom=args.min_headroom,
+                                                   repo=override_repo_of(args))
+                    if debit is None:
+                        continue
+                    alternative_debits[alt_svc.name] = debit
                     cands.append({
                         "service": alt_svc.name,
                         "provider": alt_svc.acp_agent,
@@ -6481,21 +6572,22 @@ def main(argv: list[str] | None = None) -> int:
                         f"constraints ({', '.join(hp.constraint_warnings)})",
                         file=sys.stderr,
                     )
-                if hp.selected_service and hp.selected_service != c.service.name:
-                    alt_svc = BY_NAME.get(hp.selected_service)
-                    if alt_svc is not None:
-                        prev_svc = c.service.name
-                        c.service = alt_svc
-                        q_alt = quota.get(alt_svc.name) if isinstance(quota, dict) else None
-                        c.model = suggest_model(alt_svc, k, q_alt or {})
-                        c.model_note = ""
-                        if isinstance(q_alt, dict) and isinstance(q_alt.get("remaining"), (int, float)):
-                            c.remaining = float(q_alt["remaining"])
-                        elif isinstance(q_alt, dict) and isinstance(q_alt.get("used_percent"), (int, float)):
-                            c.remaining = 100.0 - float(q_alt["used_percent"])
-                        else:
-                            c.remaining = None
-                        c.why = f"fleet-routed from {prev_svc} to {alt_svc.name} on {hp.target_host} ({hp.host_reason})"
+                if hp.selected_service in alternative_debits and not c.fleet_defer and not c.fleet_host_warning:
+                    debit = alternative_debits[hp.selected_service]
+                    wave_quota.debits[i] = debit
+                    alt_svc = debit["service"]
+                    prev_svc = c.service.name
+                    c.service = alt_svc
+                    q_alt = quota.get(alt_svc.name) if isinstance(quota, dict) else None
+                    c.model = suggest_model(alt_svc, k, q_alt or {})
+                    c.model_note = ""
+                    if isinstance(q_alt, dict) and isinstance(q_alt.get("remaining"), (int, float)):
+                        c.remaining = float(q_alt["remaining"])
+                    elif isinstance(q_alt, dict) and isinstance(q_alt.get("used_percent"), (int, float)):
+                        c.remaining = 100.0 - float(q_alt["used_percent"])
+                    else:
+                        c.remaining = None
+                    c.why = f"fleet-routed from {prev_svc} to {alt_svc.name} on {hp.target_host} ({hp.host_reason})"
                 if hp.is_remote and c.placement is not None:
                     from dataclasses import replace as _dc_replace  # noqa: PLC0415
                     c.placement = _dc_replace(c.placement, target_host=hp.target_host)

@@ -275,6 +275,45 @@ def cli(closed_gate, path, monkeypatch):
     return run
 
 
+def test_frontier_window_history_debits_wave_and_reservation(cli, monkeypatch):
+    neon = "antigravity-neon"
+    monkeypatch.setattr(r, "kind_rows", lambda *_: [{"measured_usage_windows": {"weekly": 40.0}}] * 3)
+    cli.state["quota"] = {neon: {"remaining": 99.0, "windows": {"weekly": 99.0}}}
+    excluded = set(r.BY_NAME) - {neon}
+    assert names(r.plan(["frontier"] * 2, quota=cli.state["quota"], exclude=excluded)) == [neon, None]
+    rc, out, err = cli("reserve", "--kinds", "frontier", "--pool", neon, "--json")
+    assert rc == 0, err
+    assert json.loads(out)["estimate_pct"] == 40.0
+    assert cli("reserve", "--kinds", "frontier", "--pool", neon)[0] == 75
+
+
+def test_fleet_plan_moves_debit_when_placement_changes_pool(cli, monkeypatch):
+    import ade_fleet_router as fleet
+
+    neon = "antigravity-neon"
+    cli.state["quota"] = {
+        "codex": {"remaining": 100.0},
+        "claude": {"remaining": 90.0, "sublimits": {"fable": 80.0}},
+        neon: {"remaining": 75.0, "windows": {"weekly": 75.0}},
+    }
+    monkeypatch.setattr(r, "kind_rows", lambda svc, *_: [{"measured_usage_pct": 20.0}] * 3 if svc.name == neon else [])
+    monkeypatch.setattr(fleet, "load_fleet_snapshot", lambda: {"settings": {"enabled": False}, "beacons": {}})
+    seen = []
+
+    def select(**kwargs):
+        candidates = [candidate["service"] for candidate in kwargs["ranked_candidates"]]
+        seen.append(candidates)
+        selected = neon if neon in candidates else candidates[0]
+        return fleet.HostPlacement("local", None, False, "local", "fixture", selected_service=selected)
+
+    monkeypatch.setattr(fleet, "select_host_for_slice", select)
+    rc, out, err = cli("plan", "--kinds", "frontier,frontier", "--local-only", "--json")
+    assert rc == 0, err
+    assert [row["service"] for row in json.loads(out)["slices"]] == [neon, "claude"]
+    assert seen[0][0] == "codex" and neon in seen[0]
+    assert neon not in seen[1]
+
+
 def test_two_astra_reservations_fit_at_the_same_time(cli, monkeypatch):
     monkeypatch.setattr(r, "frontier_gate", lambda: dict(r.ade_gates.FRONTIER_DEFAULTS))
     monkeypatch.setattr(r, "kind_rows", lambda *a, **kw: [])

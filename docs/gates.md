@@ -102,7 +102,7 @@ applicable min-left floors satisfied, and both the default and requested estimat
 `frontier2_min_left` floor applies to every non-Claude frontier pool, including Codex,
 Antigravity Neon and Carbon, and Cursor Grok. Named Claude accounts use the Claude floors. Admission checks the live reading after
 existing held and unreconciled settling estimates and census charges. The requested estimate must fit the
-available headroom. The last admission can take a pool below its floor by up to one slice estimate.
+available headroom. The last admission can take a pool below its floor by up to one slice estimate. The default scalar debit conservatively covers the applicable window estimates, including inherited estimates for shared pools. Fleet placement checks a proposed pool change against the wave's charges and preserves headroom for the remaining picks.
 Fable sublimit and enough of it to cover the request. The settlement deadline is checked again after the census.
 
 **Logged override (operator 2026-12-18, “1. Yes, logged override (Recommended)”).** Pass
