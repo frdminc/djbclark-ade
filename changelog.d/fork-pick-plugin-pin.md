@@ -1,0 +1,2 @@
+### Added
+- `config/fork-picks.toml`: Fork 15 pick `paseo-plugin-source-pin` (frdminc/paseo#42, merged as `a4a51d9a`), the daemon-level `paseo plugin install --pin` source lock that `bin/ade-paseo-plugins` reads, targeted at `desktop-build-15`.

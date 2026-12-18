@@ -1114,3 +1114,17 @@ upstream = "https://github.com/getpaseo/paseo/pull/13742"
 trial_required = false
 order = 151
 notes = "2026-12-17, frdminc/djbclark-ade#1512 constraint (Class 0 strictly local-only, paired cross-host peers floored at Class 1). Fork PR https://github.com/frdminc/paseo/pull/38 @ 039332041fdc, merged to frdminc/paseo:main as 82ec7635e (fae60843 report on mac; independent adversary PASS, no findings; CI green apart from an unrelated Windows PTY flake and a macOS server-tests job cancelled for lack of a runner). Must ship together with paseo-soft-steer-class3-600s-paired-host (order 150). Upstream getpaseo/paseo#13742 head ed463cda already includes this cap."
+
+[[pick]]
+id = "paseo-plugin-source-pin"
+component = "paseo"
+repo = "frdminc/paseo"
+pr = 42
+expected_head = "47c3455626295c30fb73bd0d1eb7edecea8542d8"
+intent = "daemon-level plugin source lock: `paseo plugin install <git|npm> [--id] [--ref] --pin` records `pinned: true` in sources.json, `plugin ls --json` shows installation.identity.pinned, and `daemon status --json` advertises features.pluginSourcePinning, so fleet reconcile (bin/ade-paseo-plugins) can hold a plugin at a reviewed ref"
+target = "desktop-build-15"
+status = "carried"
+upstream = "https://github.com/getpaseo/paseo/discussions/13905"
+trial_required = false
+order = 152
+notes = "2026-12-18 Fork 15. Fork PR https://github.com/frdminc/paseo/pull/42 @ 47c3455626295c30fb73bd0d1eb7edecea8542d8, merged to frdminc/paseo:main as a4a51d9afced6f748a4983c55946172dbf8f6ec2 (29/30 CI, the macOS file-observation runner hit infra_not_acquired twice; adversary PASS; fae60843 report on mac). ADE consumer: frdminc/djbclark-ade#1611 (pin_capable, pin_not_reflected). Upstream is an Ideas Discussion (features go to Discussions per Paseo CONTRIBUTING)."
