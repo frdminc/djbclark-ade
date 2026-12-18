@@ -89,7 +89,7 @@ Runner = Callable[[list[str], dict[str, str]], "subprocess.CompletedProcess[str]
 
 # TUIs whose MCP config is not a file this machine can read, and why.
 NO_MCP_FILE = {
-    "pi": "Pi is not a separate MCP client here (docs/mcp-servers.md)",
+    "pi": "Pi MCP config (~/.pi/agent/mcp.json user, .pi/mcp.json project) is not read by doctor yet (2026-12-08)",
     "gemini": "Gemini / Antigravity MCP config is not checked by doctor here",
     "grokbot": "Grok Bot runs on its own Linux box; its MCP config is not on this machine",
 }

@@ -172,10 +172,107 @@ def test_agent_without_a_state_file_is_unknown_not_guessed(box):
     assert box.run().stdout.splitlines() == ["aaaaaaaa x ?"]
 
 
-def test_only_claude_agents_are_listed(box):
+def test_unsupported_provider_gets_an_unknown_row(box):
     two_agents(box)
     box.agent(ID_C, "codex one", SESS_A, provider="codex/gpt-6.1-sol")
-    assert [x["id"] for x in json.loads(box.run("--json").stdout)] == [ID_B, ID_A]
+    rows = json.loads(box.run("--json").stdout)
+    assert [row["id"] for row in rows] == [ID_B, ID_A, ID_C]
+    assert rows[-1]["size"] == "unknown"
+    assert rows[-1]["reason"] == "unsupported-provider:codex"
+    assert rows[-1]["tokens"] is None
+
+
+def pi_usage(entry, parent, tokens):
+    return {"type": "message", "id": entry, "parentId": parent, "message": {
+        "role": "assistant", "usage": {"input": 1, "output": 1, "totalTokens": tokens},
+    }}
+
+
+def pi_transcript(box, session, start, records, *, cwd="/Users/x/src/proj", suffix=""):
+    directory = box.home / ".pi/agent/sessions/--Users-x-src-proj--"
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"{start}_{session}.jsonl"
+    header = {"type": "session", "cwd": cwd, "id": session, "timestamp": start}
+    path.write_text("".join(json.dumps(row) + "\n" for row in [header, *records]) + suffix)
+    return path
+
+
+def test_pi_prefers_native_link_and_its_latest_active_usage(box):
+    box.agent(ID_A, "Pi seat", SESS_A, provider="pi/clinepass-t-e/cline-pass/deepseek-v4.1-flash-1017")
+    box.ls[-1].update(createdAt="2026-12-13T14:00:00Z", LastUsage={"InputTokens": 7_000_000})
+    path = pi_transcript(box, SESS_A, "2026-12-10T14:00:00Z", [
+        pi_usage("original", None, 200_000),
+        pi_usage("latest", "original", 474_211),
+        pi_usage("abandoned", "original", 999_000),
+        {"type": "message", "id": "tool", "parentId": "latest",
+         "message": {"role": "toolResult", "content": "x" * 70_000}},
+    ], suffix='{"type":"mess')
+    pi_transcript(box, SESS_B, "2026-12-13T14:00:00Z", [pi_usage("other", None, 700_000)])
+    state_file = next((box.paseo_home / "agents").glob(f"*/{ID_A}.json"))
+    state = json.loads(state_file.read_text())
+    state["persistence"]["nativeHandle"] = str(path)
+    state_file.write_text(json.dumps(state))
+    box.agent(ID_B, "Claude seat", SESS_B)
+    (row,) = json.loads(box.run("--source", "pi", "--json").stdout)
+    assert row["id"] == ID_A
+    assert row["session"] == SESS_A
+    assert row["transcript_match"] == "native-handle"
+    assert row["status"] == "ok"
+    assert row["size"] == "known" and row["reason"] is None
+    assert row["tokens"] == 474_211
+    assert row["ceiling"] == 1_048_576 and row["pct"] == 45.2
+    assert row["headroom"] == 574_365
+
+
+def test_pi_cwd_join_prefers_closest_start_and_breaks_ties_by_mtime(box):
+    box.agent(ID_A, "Pi seat", None, provider="pi/private/team/model", state=False)
+    box.ls[-1].update(cwd="/Users/x/src/proj", createdAt="2026-12-13T14:00:00+00:00")
+    older = pi_transcript(box, SESS_A, "2026-12-13T13:59:55Z", [pi_usage("a", None, 500_000)])
+    newer = pi_transcript(box, SESS_B, "2026-12-13T14:00:05Z", [pi_usage("b", None, 474_211)])
+    other_session = "edac0000-0000-4000-8000-00000000000d"
+    distant = pi_transcript(box, other_session, "2026-12-13T14:00:10Z", [pi_usage("c", None, 700_000)])
+    pi_transcript(box, ID_C, "2026-12-13T14:00:00Z", [pi_usage("d", None, 850_000)],
+                  cwd="/Users/x-src/proj")  # same slug, different cwd
+    for path, mtime in [(older, 100), (newer, 200), (distant, 300)]:
+        os.utime(path, (mtime, mtime))
+
+    (row,) = json.loads(box.run("--source", "paseo", "--json").stdout)
+    assert row["session"] == SESS_B and row["tokens"] == 474_211
+    assert row["transcript_match"] == "cwd-start"
+    assert row["size"] == "known" and row["reason"] == "unknown-ceiling:pi"
+    assert row["ceiling"] is None and row["pct"] is None and row["headroom"] is None
+    assert "474k tokens · ceiling unknown" in box.run().stdout
+    assert box.run("--min-pct", "0").stdout == ""
+
+    models = newer.parents[2] / "models.json"
+    models.write_text(json.dumps({
+        "providers": {"private": {"models": [{"id": "team/model", "contextWindow": 800_000}]}},
+    }))
+    (configured,) = json.loads(box.run("--json").stdout)
+    assert configured["ceiling"] == 800_000 and configured["pct"] == 59.3
+
+
+def test_pi_without_a_local_match_is_visible(box):
+    box.agent(ID_A, "Pi seat", None, provider="pi/unknown/model", state=False)
+    box.ls[-1].update(cwd="/Users/x/src/proj", createdAt="2026-12-13T14:00:00Z",
+                      LastUsage={"InputTokens": 7_000_000})
+    pi_transcript(box, SESS_A, "2026-12-13T13:57:59Z", [pi_usage("stale", None, 500_000)])
+    (row,) = json.loads(box.run("--json").stdout)
+    assert row["tokens"] is None and row["size"] == "unknown"
+    assert row["status"] == "no-transcript" and row["reason"] == "no-transcript:pi"
+    assert "no-transcript:pi" in box.run().stdout
+
+
+def test_pi_compaction_invalidates_earlier_usage(box):
+    box.agent(ID_A, "Pi seat", None, provider="pi/unknown/model", state=False)
+    box.ls[-1].update(cwd="/Users/x/src/proj", createdAt="2026-12-13T14:00:00Z")
+    pi_transcript(box, SESS_A, "2026-12-13T14:00:00Z", [
+        pi_usage("old", None, 500_000),
+        {"type": "compaction", "id": "checkpoint", "parentId": "old"},
+    ])
+    (row,) = json.loads(box.run("--json").stdout)
+    assert row["tokens"] is None and row["size"] == "unknown"
+    assert row["status"] == "compacted"
 
 
 def test_compact_boundary_after_the_last_usage_is_reported_as_compacted(box):

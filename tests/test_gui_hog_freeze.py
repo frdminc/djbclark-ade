@@ -887,7 +887,7 @@ def test_the_dialog_drops_a_stale_frozen_label_once_the_app_runs_again():   # H4
 
 def test_the_dialog_window_is_closable_miniaturizable_and_floating():   # operator ruling 2026-11-14 (H4): a minimize button, level unchanged
     ui = (BIN.parent / "macos" / "gui-hog" / "UI.swift").read_text()
-    assert "let dialogStyleMask: NSWindow.StyleMask = [.titled, .closable, .miniaturizable]" in ui and "let dialogWindowLevel: NSWindow.Level = .floating" in ui
+    assert "let dialogStyleMask: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable]" in ui and "let dialogWindowLevel: NSWindow.Level = .floating" in ui
     assert "styleMask: dialogStyleMask" in ui and "window.level = dialogWindowLevel" in ui
     assert "windowShouldClose(_ sender: NSWindow) -> Bool { finish(0); return false }" in ui   # closing keeps its meaning (Wait)
     assert "beginActivity(options: [.userInitiatedAllowingIdleSystemSleep]" in ui and "beginActivity(options: [.userInitiatedAllowingIdleSystemSleep]" in (BIN.parent / "macos" / "gui-hog" / "StatusItem.swift").read_text()   # no App Nap
@@ -1307,3 +1307,16 @@ def test_stopped_apps_resume_counts_a_replaced_bundle(world):
     world.ops.procs[5001]["exe"] = ""
     recs = gf.stopped_apps(world.ops)
     assert 5001 in gf.thaw_stopped_apps(world.ops, recs)
+
+
+def test_auto_freeze_skips_power_starved_even_with_pageins_blip(world):
+    c = cfg()
+    c["freeze"]["auto"]["order"] = ["com.example.demo"]
+    apps = [{
+        "id": "5000", "root_pid": 5000, "name": "Demo", "bundle_id": "com.example.demo",
+        "bundle_path": str(world.app), "cores_5m": 1.2, "cpu_now": 1.2, "rss_mb": 400,
+        "present": True, "protected": False, "hosts_build": False, "excluded": None,
+    }]
+    held = [{"pid": 999, "caller": "bgrun", "refused_since": T0 - 600, "refused": ["pageins", "power-starved"]}]
+    res = gf.auto_freeze_step({}, world.state, apps, held, T0, c, my_uid=ME, ops=world.ops)
+    assert res is None and not world.ops.sent

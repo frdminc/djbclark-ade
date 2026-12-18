@@ -7,27 +7,28 @@
 schema = 1
 updated = "2026-11-13"
 
-# Vendor rank by acclaimed coding quality, best first (operator 2026-10-26).
 [rank]
-order = ["claude", "codex"]
+order = [ "claude", "codex" ]
 since = "2026-10-26"
-reason = "djbclark 2026-10-26: Fable is the top frontier coding model; codex astra is the acclaimed second"
+reason = "djbclark 2026-10-26: Fable (Mythos 5.2 from 2026-12-06, same model) is the top frontier coding model; codex astra is the acclaimed second"
 
 [vendor.claude]
-# A model string belongs here when it matches; an UNKNOWN id that matches is treated as frontier
-# (strictest) until promote/set names it.
-family = '^(anthropic/|claude/|omp/anthropic/)?(claude-[a-z]+-[0-9][\w.\[\]-]*|opus|sonnet|haiku|fable)$'
-roles = { frontier = "claude-fable-5-2", judgment = "claude-opus-5-5", everyday = "claude-sonnet-5-5", bulk = "claude-haiku-5-5" }
+family = "^(anthropic/|claude/|omp/anthropic/)?(claude-[a-z]+-[0-9][\\w.\\[\\]-]*|opus|sonnet|haiku|fable)$"
+roles = { frontier = "claude-mythos-5-2", judgment = "claude-opus-5-5", everyday = "claude-sonnet-5-5", bulk = "claude-haiku-5-5" }
 spell = { claude = "{alias}", claude-code = "{alias}", paseo = "{id}", omp = "anthropic/{id}", agy = "{id}", cursor = "{id}", copilot = "{id_dotted}" }
 cascade = 2
 pools = { frontier = { pool_family = "fable", quota_scope = "model_sublimit", label_has = "Fable" } }
 
 [vendor.codex]
-family = '^(opencode-go/)?gpt-[0-9][\w.-]*$'
+family = "^(opencode-go/)?gpt-[0-9][\\w.-]*$"
 roles = { frontier = "gpt-6-astra", judgment = "gpt-6.1-sol", everyday = "gpt-6.1-sol", bulk = "gpt-6-luna" }
 spell = { codex = "{id}", opencode-go = "opencode-go/{id}" }
 cascade = 2
-pools = {}
+pools = {  }
+
+[model."claude-mythos-5-2"]
+vendor = "claude"
+display = "Mythos 5.2"
 
 [model."claude-fable-5-2"]
 vendor = "claude"
@@ -62,6 +63,6 @@ display = "GPT-6.1 Sol"
 vendor = "codex"
 display = "GPT-6 Luna"
 
-# Ids that held a role and no longer do. promote appends here.
 [former]
+"claude-fable-5-2" = { vendor = "claude", last_role = "frontier", until = "2026-12-06" }
 "claude-fable-5-1" = { vendor = "claude", last_role = "frontier", until = "2026-11-13" }

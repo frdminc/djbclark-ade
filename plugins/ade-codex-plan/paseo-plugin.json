@@ -1,0 +1,9 @@
+{
+  "id": "ade-codex-plan",
+  "name": "ADE Codex Plan Mode for /loose and /steps",
+  "description": "Automatically switches Codex agents into Plan Mode before /loose and /steps so request_user_input picklists work, and toggles Plan Mode off once questions are complete and Codex is ready to begin implementation.",
+  "version": "0.1.0",
+  "requirements": {
+    "paseo": ">=0.18.0"
+  }
+}

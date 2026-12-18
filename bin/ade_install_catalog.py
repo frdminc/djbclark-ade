@@ -208,6 +208,7 @@ def validate_catalog_semantics(
         _validate_argv_field(row, field="probe_argv", path=path, index=i)
         _validate_argv_field(row, field="system_argv", path=path, index=i)
         _validate_argv_field(row, field="system_argv_darwin", path=path, index=i)
+        _validate_argv_field(row, field="system_argv_arch", path=path, index=i)
         _validate_probe_output_fields(row, path=path, index=i)
         _validate_probe_timeout(row, path=path, index=i)
         ns = row.get("needs_system")
@@ -215,10 +216,10 @@ def validate_catalog_semantics(
             raise CatalogValidationError(
                 f"{path}: component[{i}] id={row.get('id')!r}: needs_system must be a boolean"
             )
-        if (row.get("system_argv") or row.get("system_argv_darwin")) and not ns:
+        if (row.get("system_argv") or row.get("system_argv_darwin") or row.get("system_argv_arch")) and not ns:
             raise CatalogValidationError(
                 f"{path}: component[{i}] id={row.get('id')!r}: "
-                "system_argv / system_argv_darwin require needs_system=true"
+                "system_argv / system_argv_darwin / system_argv_arch require needs_system=true"
             )
         pp = row.get("paseo_plugin")
         if pp is not None:

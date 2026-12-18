@@ -111,7 +111,23 @@ def cmd_relay(args: argparse.Namespace) -> int:
             owner=args.owner,
             repo=args.repo,
         )
-        result = abt.relay_task(rendered, dry_run=dry_run)
+        result = abt.relay_task(
+            rendered,
+            dry_run=dry_run,
+            via=args.via,
+            peer_link_comm=args.peer_link_comm,
+            peer_link_from=args.peer_link_from,
+            peer_link_to=args.peer_link_to,
+            publish=args.publish,
+            signed=args.signed,
+            sign_key_id=args.sign_key_id,
+            sign_to=args.sign_to,
+            sign_key_env=args.sign_key_env,
+            sign_key_file=Path(args.sign_key_file) if args.sign_key_file else None,
+            sign_static_keys=Path(args.sign_static_keys) if args.sign_static_keys else None,
+            sign_session_keys=Path(args.sign_session_keys) if args.sign_session_keys else None,
+            sign_exp_seconds=args.sign_exp_seconds,
+        )
     except abt.BrowserTaskError as e:
         if args.json:
             _print_json({"ok": False, "errors": [str(e)]})
@@ -128,6 +144,12 @@ def cmd_relay(args: argparse.Namespace) -> int:
     print(f"  task={result.task_id}")
     if rendered.url:
         print(f"  url={rendered.url}")
+    if result.transport:
+        print(f"  transport={result.transport}")
+    if result.peer_link:
+        print(f"  peer_link={result.peer_link}")
+    if result.message_id:
+        print(f"  message_id={result.message_id}")
     if result.coding_bot:
         print(f"  coding_bot={result.coding_bot}")
     print(f"  detail={result.detail}")
@@ -243,11 +265,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_relay = sub.add_parser(
         "relay",
         parents=[shared],
-        help="relay a rendered prompt (default --dry-run; --send uses coding-bot ask)",
+        help="relay a rendered prompt (default --dry-run; --send uses peer-link when configured or coding-bot)",
     )
     p_relay.add_argument("task", help="task id (prompts/browser/<task>.md)")
     p_relay.add_argument("--owner", help="GitHub owner (default: config/github.toml)")
     p_relay.add_argument("--repo", help="GitHub repository name")
+    p_relay.add_argument(
+        "--via",
+        choices=abt.RELAY_VIAS,
+        default="auto",
+        help="transport selection: auto (peer-link when configured else coding-bot), peer-link, or coding-bot",
+    )
+    p_relay.add_argument("--peer-link-comm", help="peer-link comm dir (default: $PEER_LINK_COMM)")
+    p_relay.add_argument("--peer-link-from", default="claude", help="peer-link sender role (default: claude)")
+    p_relay.add_argument("--peer-link-to", default="coding", help="peer-link recipient role (default: coding)")
+    p_relay.add_argument("--publish", action="store_true", help="pass --publish to peer-link send")
+    p_relay.add_argument("--signed", action="store_true", help="attach an item-24 signed envelope (peer-link only)")
+    p_relay.add_argument("--sign-key-id", help="registered item-24 key_id (required with --signed)")
+    p_relay.add_argument("--sign-to", help="optional item-24 recipient to.id (default: peer-link:<target_role>)")
+    p_relay.add_argument("--sign-key-env", help="environment variable holding PEM private key")
+    p_relay.add_argument("--sign-key-file", help="path to 0600 PEM private key file")
+    p_relay.add_argument("--sign-static-keys", help="override item-24 static key registry TOML path")
+    p_relay.add_argument("--sign-session-keys", help="override item-24 session key registry SQLite path")
+    p_relay.add_argument("--sign-exp-seconds", type=int, default=None, help="optional item-24 TTL override")
     mode = p_relay.add_mutually_exclusive_group()
     mode.add_argument(
         "--send",

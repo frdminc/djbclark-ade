@@ -1,0 +1,289 @@
+#!/usr/bin/env python3
+"""ade-remote-worktree: idempotently provision a clean repo checkout and collision-free worktree on a target host.
+
+Implements Phase 1B of docs/fleet-load-distribution.md (§V.B.3):
+- Ensures <src_dir>/<repo_name> exists on the target host without copying caller .git/config.
+- Allows public upstream `origin` clones when the configured push/fork remote (or origin itself) is owned
+  by a trusted operator namespace (djbclark, frdminc, forgejo.mit.edu/djbclark).
+- Fetches `origin` + optional push remote and verifies `base_sha` resolves to a real commit.
+- Checks BOTH local refs and `git ls-remote` across origin/push remotes so remote worker branches are
+  globally collision-free (disambiguating `<slice>-<host>-<6hex>` if `<branch>` already exists).
+- Creates linked worktree `<src_dir>/<repo_name>-<branch>-wt` at exact `base_sha` and registers an
+  `--ownerless` `ade_claims` claim (bound by target-side `ade-worker-run` once the worker spawns).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import secrets
+import socket
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
+SAFE_BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,120}$")
+SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+TRUSTED_OWNERS = ("djbclark", "frdminc")
+
+
+def is_trusted_remote_url(url: str) -> bool:
+    """True when URL belongs to djbclark, frdminc, or forgejo.mit.edu/djbclark (HTTPS or SSH)."""
+    u = (url or "").strip()
+    if not u or u.startswith("-"):
+        return False
+    m_gh = re.match(
+        r"^(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?$",
+        u,
+    )
+    if m_gh:
+        return m_gh.group(1).lower() in TRUSTED_OWNERS
+    m_fg = re.match(
+        r"^(?:https://forgejo\.mit\.edu/|git@forgejo\.mit\.edu:|ssh://git@forgejo\.mit\.edu/)([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?$",
+        u,
+    )
+    if m_fg:
+        return m_fg.group(1).lower() == "djbclark"
+    return False
+
+
+def _normalize_remote_url(url: str) -> str:
+    u = (url or "").strip().rstrip("/")
+    if u.endswith(".git"):
+        u = u[:-4]
+    return u.lower()
+
+
+def is_safe_remote_url(url: str) -> bool:
+    """Reject option-shaped, file://, ext::, or local-path URLs unless explicitly allowed for tests."""
+    u = (url or "").strip()
+    if not u or u.startswith("-"):
+        return False
+    if u.startswith(("https://", "git@", "ssh://")):
+        return True
+    return False
+
+
+def _git(repo: Path | None, args: list[str], *, timeout: float = 60.0) -> subprocess.CompletedProcess[str]:
+    cmd = ["git"]
+    if repo is not None:
+        cmd.extend(["-C", str(repo)])
+    cmd.extend(args)
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+
+
+def _remote_branch_exists(repo: Path, remotes: list[str], branch: str) -> bool:
+    ref = f"refs/heads/{branch}"
+    for rname in remotes:
+        r = _git(repo, ["ls-remote", "--heads", "--", rname, ref], timeout=30.0)
+        if r.returncode != 0:
+            raise RuntimeError(f"git ls-remote failed for remote {rname!r} (failing closed): {(r.stderr or r.stdout).strip()}")
+        if r.stdout.strip():
+            return True
+    return False
+
+
+def _local_branch_exists(repo: Path, branch: str) -> bool:
+    r = _git(repo, ["show-ref", "--verify", "--quiet", f"refs/heads/{branch}"], timeout=10.0)
+    return r.returncode == 0
+
+
+def _pick_unique_branch(repo: Path, remotes: list[str], desired: str, host_tag: str) -> str:
+    if not _local_branch_exists(repo, desired) and not _remote_branch_exists(repo, remotes, desired):
+        return desired
+    clean_host = re.sub(r"[^A-Za-z0-9_-]", "-", host_tag).strip("-") or "host"
+    for _ in range(16):
+        cand = f"{desired}-{clean_host}-{secrets.token_hex(3)}"
+        if not _local_branch_exists(repo, cand) and not _remote_branch_exists(repo, remotes, cand):
+            return cand
+    raise RuntimeError(f"could not allocate globally unique branch name for {desired!r}")
+
+
+def provision_remote_worktree(
+    *,
+    repo_name: str,
+    origin_url: str,
+    slice_name: str,
+    base_sha: str,
+    branch: str | None = None,
+    push_remote_name: str | None = None,
+    push_remote_url: str | None = None,
+    src_dir: Path | None = None,
+    allow_any_origin: bool = False,
+    register_claim: bool = True,
+    host_tag: str | None = None,
+) -> dict[str, Any]:
+    if not SAFE_NAME_RE.fullmatch(repo_name):
+        raise ValueError(f"invalid repo_name: {repo_name!r}")
+    if not SAFE_NAME_RE.fullmatch(slice_name):
+        raise ValueError(f"invalid slice_name: {slice_name!r}")
+    if not SHA_RE.fullmatch(base_sha):
+        raise ValueError(f"base_sha must be a full 40-hex commit SHA, got {base_sha!r}")
+    desired_branch = branch or slice_name
+    if not SAFE_BRANCH_RE.fullmatch(desired_branch) or ".." in desired_branch or desired_branch.endswith("/"):
+        raise ValueError(f"invalid branch name: {desired_branch!r}")
+    if push_remote_name and not SAFE_NAME_RE.fullmatch(push_remote_name):
+        raise ValueError(f"invalid push_remote_name: {push_remote_name!r}")
+
+    if not origin_url or origin_url.strip().startswith("-"):
+        raise ValueError(f"unsafe option-shaped origin_url refused: {origin_url!r}")
+    if push_remote_url and push_remote_url.strip().startswith("-"):
+        raise ValueError(f"unsafe option-shaped push_remote_url refused: {push_remote_url!r}")
+    base_src = (Path.home() / "src") if src_dir is None else src_dir.expanduser().resolve()
+    base_src.mkdir(parents=True, exist_ok=True)
+    repo_path = base_src / repo_name
+    if repo_path.is_symlink():
+        raise ValueError(f"refusing symlinked repo_path: {repo_path}")
+
+    if not allow_any_origin:
+        if not is_safe_remote_url(origin_url):
+            raise ValueError(f"unsafe origin_url refused: {origin_url!r}")
+        if push_remote_url:
+            if not is_safe_remote_url(push_remote_url):
+                raise ValueError(f"unsafe push_remote_url refused: {push_remote_url!r}")
+            if not is_trusted_remote_url(push_remote_url):
+                raise ValueError(
+                    f"untrusted push_remote_url refused: {push_remote_url!r} "
+                    "(must belong to djbclark, frdminc, or forgejo.mit.edu/djbclark)"
+                )
+        # Never let a trusted push_remote_url authorize cloning an arbitrary untrusted origin_url!
+        # Require origin_url itself to be trusted, OR match the already-configured origin of an existing local checkout.
+        if not is_trusted_remote_url(origin_url):
+            existing_origin = ""
+            if (repo_path / ".git").exists():
+                cur = _git(repo_path, ["remote", "get-url", "origin"], timeout=10.0)
+                if cur.returncode == 0:
+                    existing_origin = cur.stdout.strip()
+            if not (existing_origin and _normalize_remote_url(origin_url) == _normalize_remote_url(existing_origin)):
+                raise ValueError(
+                    "refusing remote clone: origin_url does not belong to a trusted namespace "
+                    "(djbclark, frdminc, forgejo.mit.edu/djbclark) and does not match an existing local checkout origin"
+                )
+
+    if not repo_path.exists():
+        clone_r = _git(None, ["clone", "--origin", "origin", "--", origin_url, str(repo_path)], timeout=120.0)
+        if clone_r.returncode != 0:
+            raise RuntimeError(f"git clone failed: {(clone_r.stderr or clone_r.stdout).strip()}")
+    elif not (repo_path / ".git").exists():
+        raise RuntimeError(f"{repo_path} exists and is not a git repository")
+
+    remotes = ["origin"]
+    if push_remote_name and push_remote_url and push_remote_name != "origin":
+        chk = _git(repo_path, ["remote", "get-url", push_remote_name], timeout=10.0)
+        if chk.returncode != 0:
+            add_r = _git(repo_path, ["remote", "add", "--", push_remote_name, push_remote_url], timeout=10.0)
+            if add_r.returncode != 0:
+                raise RuntimeError(f"git remote add {push_remote_name} failed: {add_r.stderr.strip()}")
+        remotes.append(push_remote_name)
+
+    for rname in remotes:
+        fr = _git(repo_path, ["fetch", "--prune", rname], timeout=60.0)
+        if fr.returncode != 0:
+            raise RuntimeError(f"git fetch {rname} failed: {(fr.stderr or fr.stdout).strip()}")
+
+    ver = _git(repo_path, ["rev-parse", "--verify", "--quiet", f"{base_sha}^{{commit}}"], timeout=10.0)
+    if ver.returncode != 0:
+        raise RuntimeError(
+            f"base_sha {base_sha} is not reachable after fetching {remotes}; push your base commit first"
+        )
+
+    htag = host_tag or socket.gethostname().split(".", 1)[0].lower()
+    final_branch = _pick_unique_branch(repo_path, remotes, desired_branch, htag)
+    wt_slug = re.sub(r"[^A-Za-z0-9._-]", "-", final_branch)
+    wt_path = base_src / f"{repo_name}-{wt_slug}-wt"
+    if wt_path.exists():
+        wt_path = base_src / f"{repo_name}-{wt_slug}-{secrets.token_hex(3)}-wt"
+
+    wt_r = _git(repo_path, ["worktree", "add", "-b", final_branch, str(wt_path), base_sha], timeout=60.0)
+    if wt_r.returncode != 0:
+        raise RuntimeError(f"git worktree add failed: {(wt_r.stderr or wt_r.stdout).strip()}")
+
+    claim_id: str | None = None
+    if register_claim:
+        claims_py = Path(__file__).resolve().with_name("ade_claims.py")
+        if claims_py.exists():
+            cr = subprocess.run(
+                [
+                    sys.executable,
+                    str(claims_py),
+                    "new",
+                    "--path",
+                    str(wt_path),
+                    "--branch",
+                    final_branch,
+                    "--base-sha",
+                    base_sha,
+                    "--ownerless",
+                    "--role",
+                    "worker",
+                    "--purpose",
+                    f"remote fleet slice {slice_name}",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30.0,
+                check=False,
+            )
+            if cr.returncode == 0:
+                out_p = cr.stdout.strip().splitlines()[-1] if cr.stdout.strip() else ""
+                claim_id = Path(out_p).stem if out_p else None
+            else:
+                # Fail closed if claim registration fails so we never leave an unclaimed remote worktree.
+                _git(repo_path, ["worktree", "remove", "--force", str(wt_path)], timeout=30.0)
+                _git(repo_path, ["branch", "-D", final_branch], timeout=10.0)
+                raise RuntimeError(f"ade_claims registration failed: {(cr.stderr or cr.stdout).strip()}")
+
+    return {
+        "repo_path": str(repo_path),
+        "worktree_path": str(wt_path),
+        "branch": final_branch,
+        "base_sha": base_sha,
+        "claim_id": claim_id,
+        "remotes_fetched": remotes,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--repo-name", required=True)
+    p.add_argument("--origin-url", required=True)
+    p.add_argument("--slice", required=True, dest="slice_name")
+    p.add_argument("--base-sha", required=True)
+    p.add_argument("--branch", default=None)
+    p.add_argument("--push-remote-name", default=None)
+    p.add_argument("--push-remote-url", default=None)
+    p.add_argument("--src-dir", default=None)
+    p.add_argument("--allow-any-origin", action="store_true")
+    p.add_argument("--no-claim", action="store_true")
+    p.add_argument("--json", action="store_true")
+    args = p.parse_args(argv)
+    try:
+        res = provision_remote_worktree(
+            repo_name=args.repo_name,
+            origin_url=args.origin_url,
+            slice_name=args.slice_name,
+            base_sha=args.base_sha,
+            branch=args.branch,
+            push_remote_name=args.push_remote_name,
+            push_remote_url=args.push_remote_url,
+            src_dir=Path(args.src_dir) if args.src_dir else None,
+            allow_any_origin=bool(args.allow_any_origin),
+            register_claim=not args.no_claim,
+        )
+    except Exception as exc:  # noqa: BLE001
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc)}))
+        else:
+            print(f"ade-remote-worktree: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps({"ok": True, **res}))
+    else:
+        print(res["worktree_path"])
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

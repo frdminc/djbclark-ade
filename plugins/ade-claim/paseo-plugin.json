@@ -2,7 +2,7 @@
   "id": "ade-claim",
   "name": "ADE workspace claim",
   "description": "Creates ade_claims and runs ade-git-guard install on worktree.create.after; releases on workspace.archive.after; on agent.open.before exports ADE_CLAIM_ID and prepends libexec/agent-bin to PATH; binds claim owner on agent.create.after.",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "requirements": {
     "paseo": ">=0.14.0"
   }

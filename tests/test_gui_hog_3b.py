@@ -261,6 +261,19 @@ def test_the_snapshot_is_data_only_clean_text_no_command_lines(tmp_path):
     assert "command" not in p.read_text() and "\u202e" not in p.read_text()
 
 
+def test_snapshot_filters_out_non_relievable_and_power_starved_holds():
+    holds = [
+        hold(3600, refused=("power-starved",)),
+        hold(3600, refused=("pageins", "power-starved")),
+        hold(600, refused=("agents",)),
+        hold(240, refused=("load",)),
+    ]
+    snap = gh.build_snapshot([], holds, NOW, shipped(), load=(5.0, 5.0, 5.0), ncpu=10, cpu_5m=1.4, starts={})
+    assert snap["holds"] == [{"caller": "bg", "held_s": 240, "refused": ["load"]}]
+    snap_only_power = gh.build_snapshot([], holds[:3], NOW, shipped(), load=(5.0, 5.0, 5.0), ncpu=10, cpu_5m=1.4, starts={})
+    assert snap_only_power["holds"] == []
+
+
 def test_dialog_running_follows_the_flock(tmp_path):
     assert gh.dialog_running(tmp_path) is False   # no directory yet
     (tmp_path / "gui-hog").mkdir(mode=0o700)
@@ -451,7 +464,7 @@ def swift_text():
 def test_swift_wait_is_leftmost_the_default_and_does_nothing():
     model = swift_text()["Model.swift"]
     titles = re.findall(r'ButtonSpec\(title: "([^"]*)", action: \.(\w+), keyEquivalent: "([^"]*)"\)', model)
-    assert [(t, a) for t, a, _k in titles] == [("Wait", "wait"), ("Ignore 1 h", "ignore"), ("Quit All…", "quitAll")]
+    assert [(t, a) for t, a, _k in titles] == [("Wait", "wait"), ("Ignore 1 h", "ignore"), ("Quit All…", "quitAll"), ("Exceptions…", "exceptions")]
     assert all(k == "" for _t, _a, k in titles)   # no key equivalent on any bottom button
     assert re.search(r"case \.wait: return \[\.close\(0\)\]", model)   # Wait only closes: no run, no confirm
     assert re.search(r"swallowedKeyCodes: Set<UInt16> = \[36, 76, 53\]", model)   # Return, keypad Enter, Escape
@@ -568,7 +581,7 @@ def test_swift_rows_keep_their_order_and_buttons_never_move_under_the_pointer():
     assert ui.count('allowed("row:" + rows[sender.tag].appId)') >= 4   # Freeze, Quit, Force Quit and the other row buttons
     assert 'allowed("entry:" + frozenEntries[sender.tag].id)' in ui    # Unfreeze on a Frozen entry
     assert '!allowed("bottom")' in ui and "grace.note(" in ui and "grace.keepOnly(" in ui   # the non-Wait bottom buttons
-    assert "setFrameTopLeftPoint(" in ui
+    assert "clampedWindowOriginY(" in ui and "computeScrollLayout(" in ui and "clampScrollOriginY(" in ui
     assert "b.refusesFirstResponder = true" in ui and "refusesFirstResponder = buttonRefusesFocus(spec.action)" in ui
     ob = ui[ui.index("if cfg.manual || cfg.demo {"):]
     assert "NSApp.activate(" in ob[:ob.index("} else {")] and "orderFrontRegardless()" in ob[ob.index("} else {"):][:80]   # a sampler-opened window never steals focus
@@ -602,4 +615,4 @@ def test_swift_a_slot_is_reused_only_if_it_was_already_absent_before_this_refres
     assert "old.prefix(cap).enumerated().filter { !$0.element.present && !out[$0.offset].present }" in body   # free = absent in OLD (no button to aim at) AND still absent in the merge (a returning app keeps its slot; 3b round-4 LOW, folded into 3c)
     assert "out[free.removeFirst()] = n" in body
     ui = swift_text()["UI.swift"]
-    assert "root.widthAnchor.constraint(equalToConstant: rootWidth).isActive = true" in ui and "line.clipsToBounds = true" in ui
+    assert "window.contentMinSize = NSSize(width: rootWidth" in ui and "window.contentMaxSize = NSSize(width: rootWidth" in ui and "line.clipsToBounds = true" in ui

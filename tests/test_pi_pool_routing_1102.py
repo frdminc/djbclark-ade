@@ -214,17 +214,17 @@ def test_bug3_per_role_acceptance_and_open_weights_constraint(shipped_policy, mo
     c_role = r.route("code", quota=quota, scope_repo="techno-euphora", role="techno-euphora-lead")
     assert c_role is not None and c_role.service.name == "go"
     assert c_role.service.acp_agent == "pi"
-    assert c_role.model == "opencode-go/deepseek-v4.1-flash"
+    assert c_role.model == "opencode-go/glm-5.3-flash"
     assert any("claude: outside role techno-euphora-lead" in b for b in c_role.barred)
 
-    # Operator ruling 2026-11-30 (/steps 2/4): judgment routes to go (r38) -> clinepass (r40) for techno-euphora-lead,
-    # while non-role judgment callers remain barred and outside quality_max_rank_gap.
+    # Operator ruling 2026-11-30 (/steps 2/4), refreshed 2026-12-06: judgment routes to go (r38) -> clinepass (r40)
+    # for techno-euphora-lead, while non-role judgment callers remain barred and outside quality_max_rank_gap.
     c_judg = r.route("judgment", quota=quota, scope_repo="techno-euphora", role="techno-euphora-lead")
     assert c_judg is not None and c_judg.service.name == "go"
-    assert c_judg.model == "opencode-go/deepseek-v4.1-flash"
+    assert c_judg.model == "opencode-go/kimi-k3.1-pro"
     c_judg_fb = r.route("judgment", quota=quota, exclude={"go"}, scope_repo="techno-euphora", role="techno-euphora-lead")
     assert c_judg_fb is not None and c_judg_fb.service.name == "clinepass"
-    assert c_judg_fb.model == "clinepass/cline-pass/glm-5.3"
+    assert c_judg_fb.model == "clinepass/cline-pass/kimi-k3.1-pro"
     only_open_quota = {**quota, "claude": _reading(0), "codex": _reading(0), "antigravity-neon": _reading(0), "antigravity-carbon": _reading(0)}
     assert r.route("judgment", quota=only_open_quota, scope_repo="techno-euphora") is None
     # Non-vacuous check (PR #1107 LOW-1, kills M1): even if go/clinepass are globally accepted AND every
@@ -248,11 +248,11 @@ def test_bug3_per_role_acceptance_and_open_weights_constraint(shipped_policy, mo
     assert r.route("code", quota=low_open, scope_repo="techno-euphora", role="techno-euphora-lead") is None
 
     # pi_defaults.choose honours --role too!
-    models = ["opencode-go/deepseek-v4.1-flash", "clinepass/cline-pass/deepseek-v4.1-flash", "cursor/composer-2.5", "zai/glm-5.3-flash"]
+    models = ["opencode-go/hy4-flash", "clinepass/cline-pass/mimo-v2.6-flash", "cursor/composer-2.5", "zai/glm-5.3-flash"]
     pick_default = defaults.choose("bulk", models, quota=quota, scope_repo="techno-euphora")
     assert pick_default["service"] not in ("go", "clinepass")
     pick_dann = defaults.choose("bulk", models, quota=quota, scope_repo="techno-euphora", role="techno-euphora-lead")
-    assert pick_dann["service"] == "go" and pick_dann["model_id"] == "opencode-go/deepseek-v4.1-flash"
+    assert pick_dann["service"] == "go" and pick_dann["model_id"] == "opencode-go/hy4-flash"
 
 
 def test_bug3_auto_route_scarce_never_moves_techno_euphora_lead_to_closed_weights(self_session_setup, monkeypatch):

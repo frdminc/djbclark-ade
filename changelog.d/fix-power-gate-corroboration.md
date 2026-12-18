@@ -1,0 +1,3 @@
+### Fixed
+- `bin/load-watch`: required corroboration (`low_battery`, `falling_on_ac`, or `cores_withheld`) before flagging low AC adapter wattage (`< LOAD_WATCH_MIN_AC_WATTS`, default `90W`) as `power-starved`, surfacing uncorroborated low wattage as diagnostic advisory context (`warnings`/`warning_summary`) instead of hard-refusing healthy hosts on 60W USB-C PD chargers (#1384).
+- `bin/gui_hog.py`: treated `power-starved`, `low_battery`, and `on_battery` as non-relievable blockers in `hold_active()` and filtered non-relievable holds out of `build_snapshot()` and `auto_starts()` so transient `pageins` blips cannot open, auto-freeze, or pin the desktop-apps dialog while `held_pids` still protects waiting build trees (#1384).

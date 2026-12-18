@@ -130,7 +130,7 @@ Declared in [`secrets/secretspec.toml`](../secrets/secretspec.toml) (Phase 1, 20
    bridge), 18790, 18796, 18798, 18800, 18802, 18804, 23373, 6806.
 3. Homebrew-prefixed tool paths (`/opt/homebrew/...`, Apple silicon); a Linux apply substitutes `brew_prefix` from
    `machines/<host>.toml` (field home declared above; templates still hard-code the Mac prefix until that apply).
-4. `timezone: America/New_York` in the Hermes template and `/Applications/ExtraBar.app` in the Codex one.
+4. `timezone: America/New_York` in the Hermes template.
 5. Codex's plugin cache path and `BROWSER_USE_CODEX_APP_VERSION` (`26.915.31945`): Codex-managed, they change on
    its upgrade.
 6. Public GitHub marketplace and plugin sources (six third-party git marketplaces: composio, adhd,

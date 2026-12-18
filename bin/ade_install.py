@@ -2328,17 +2328,52 @@ def expand_argv(
     return out
 
 
+def linux_distro_family(os_release: Path | None = None) -> str | None:
+    """Return ``arch`` on Arch/Omarchy Linux hosts (from ``/etc/os-release`` or ``/usr/lib/os-release``), else ``None``."""
+    candidates = [os_release] if os_release is not None else [Path("/etc/os-release"), Path("/usr/lib/os-release")]
+    raw = ""
+    for path in candidates:
+        try:
+            with path.open("r", encoding="utf-8", errors="replace") as fh:
+                raw = fh.read(8192)
+            break
+        except OSError:
+            continue
+    if not raw:
+        return None
+    tokens: set[str] = set()
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        if key not in ("ID", "ID_LIKE"):
+            continue
+        cleaned = value.strip().strip('"').strip("'").lower()
+        tokens.update(cleaned.split())
+    if tokens & {"arch", "archlinux", "omarchy"}:
+        return "arch"
+    return None
+
+
 def pick_system_argv(
     row: dict[str, Any],
     *,
     system: str | None = None,
+    distro_family: str | None = None,
 ) -> list[str] | None:
-    """Choose platform system recipe: Darwin prefers ``system_argv_darwin``, else ``system_argv``."""
+    """Choose platform system recipe: Darwin prefers ``system_argv_darwin``, Arch/Omarchy Linux prefers ``system_argv_arch``, else ``system_argv``."""
     sysname = (system or platform.system()).lower()
     if sysname == "darwin":
         darwin = row.get("system_argv_darwin")
         if isinstance(darwin, list) and darwin:
             return list(darwin)
+    elif sysname == "linux":
+        family = distro_family.lower() if isinstance(distro_family, str) else linux_distro_family()
+        if family == "arch":
+            arch_argv = row.get("system_argv_arch")
+            if isinstance(arch_argv, list) and arch_argv:
+                return list(arch_argv)
     generic = row.get("system_argv")
     if isinstance(generic, list) and generic:
         return list(generic)
@@ -3699,7 +3734,7 @@ def apply_sched_reconcile(
     Live writes only when the host backend is a reconcile write backend (systemd, cron,
     launchd). Installs and removals pass ``native_admission=True``: on launchd the
     native admission enables only an exclusive create+bootstrap of an absent job and a bootstrap of an unloaded job whose
-    plist byte-matches the render, and reloads or removes a loaded job only when it is wrapper-routed (bin/ade-job-run) and provably ADE's; other loaded jobs, other files and unproven removals defer, as does every other backend (exit 6).
+    plist byte-matches the render, and reloads or removes a loaded job only when it is wrapper-routed (bin/ade-job-run) and provably ADE's; other loaded jobs, other files and unproven removals defer. On systemd (2026-12-17) it admits only the exclusive create of a job with no unit file and no unit systemd knows (``systemd_admission``); reload, replace and removal defer, as does cron (exit 6).
     """
     import ade_sched as sched  # noqa: WPS433 — optional at catalog-check time
 

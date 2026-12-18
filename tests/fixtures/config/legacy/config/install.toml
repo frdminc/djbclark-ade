@@ -29,32 +29,34 @@ platforms = ["mac", "linux"]
 id = "git"
 class = "hard"
 summary = "Source control"
-install = "apt-get install -y git (Linux); brew install git (Mac)"
+install = "apt-get install -y git (Debian/Ubuntu); pacman -S --noconfirm --needed git (Arch/Omarchy); brew install git (Mac)"
 needs_system = true
 system_argv = ["apt-get", "install", "-y", "git"]
 system_argv_darwin = ["brew", "install", "git"]
+system_argv_arch = ["pacman", "-S", "--noconfirm", "--needed", "git"]
 update = "package manager"
 probe = "git --version"
 probe_argv = ["git", "--version"]
 presence = "git"
 platforms = ["mac", "linux"]
-notes = "system_argv = Linux apt; system_argv_darwin = Homebrew. Preview with apply --system --dry-run or --print-system-argv; live needs --yes --system --apply-system."
+notes = "system_argv = Debian/Ubuntu apt; system_argv_arch = Arch/Omarchy pacman; system_argv_darwin = Homebrew. Preview with apply --system --dry-run or --print-system-argv; live needs --yes --system --apply-system."
 
 [[component]]
 id = "gh"
 class = "hard"
 summary = "GitHub CLI"
 source = "https://cli.github.com"
-install = "apt-get install -y gh (Linux); brew install gh (Mac)"
+install = "apt-get install -y gh (Debian/Ubuntu); pacman -S --noconfirm --needed github-cli (Arch/Omarchy); brew install gh (Mac)"
 needs_system = true
 system_argv = ["apt-get", "install", "-y", "gh"]
 system_argv_darwin = ["brew", "install", "gh"]
+system_argv_arch = ["pacman", "-S", "--noconfirm", "--needed", "github-cli"]
 update = "package manager"
 probe = "gh --version"
 probe_argv = ["gh", "--version"]
 presence = "gh"
 platforms = ["mac", "linux"]
-notes = "system_argv = Linux apt; system_argv_darwin = Homebrew."
+notes = "system_argv = Debian/Ubuntu apt; system_argv_arch = Arch/Omarchy pacman (github-cli); system_argv_darwin = Homebrew."
 
 [[component]]
 id = "uv"
@@ -196,32 +198,34 @@ id = "node"
 class = "hard"
 summary = "Node.js runtime (paired with hard npm; brew install node supplies both on Mac)"
 source = "https://nodejs.org/"
-install = "Mac: brew install node; Linux (Debian/Ubuntu apt): apt-get install -y nodejs npm"
+install = "Mac: brew install node; Debian/Ubuntu: apt-get install -y nodejs npm; Arch/Omarchy: pacman -S --noconfirm --needed nodejs npm"
 needs_system = true
 system_argv = ["apt-get", "install", "-y", "nodejs", "npm"]
 system_argv_darwin = ["brew", "install", "node"]
+system_argv_arch = ["pacman", "-S", "--noconfirm", "--needed", "nodejs", "npm"]
 update = "Mac: brew upgrade node; Linux: package manager"
 probe = "node --version"
 probe_argv = ["node", "--version"]
 presence = "node"
 platforms = ["mac", "linux"]
-notes = "Hard prerequisite for every npm install_argv row. Linux system_argv = Debian/Ubuntu apt (2026-11-09, re-land #389); NodeSource and other distros stay out of scope for this argv. Preview with apply --system --dry-run."
+notes = "Hard prerequisite for every npm install_argv row. Linux system_argv = Debian/Ubuntu apt (2026-11-09, re-land #389); system_argv_arch = Arch/Omarchy pacman (2026-12-06). Preview with apply --system --dry-run."
 
 [[component]]
 id = "npm"
 class = "hard"
 summary = "npm CLI (ships with Node; required so npm install_argv recipes are not skipped when node alone is present)"
 source = "https://nodejs.org/"
-install = "Mac: brew install node (includes npm); Linux (Debian/Ubuntu apt): apt-get install -y nodejs npm"
+install = "Mac: brew install node (includes npm); Debian/Ubuntu: apt-get install -y nodejs npm; Arch/Omarchy: pacman -S --noconfirm --needed nodejs npm"
 needs_system = true
 system_argv = ["apt-get", "install", "-y", "nodejs", "npm"]
 system_argv_darwin = ["brew", "install", "node"]
+system_argv_arch = ["pacman", "-S", "--noconfirm", "--needed", "nodejs", "npm"]
 update = "with node (package manager)"
 probe = "npm --version"
 probe_argv = ["npm", "--version"]
 presence = "npm"
 platforms = ["mac", "linux"]
-notes = "Separate hard row so doctor/apply cannot treat node-without-npm as healthy. Linux system_argv matches node (apt nodejs+npm, re-land #389)."
+notes = "Separate hard row so doctor/apply cannot treat node-without-npm as healthy. Linux system_argv matches node (apt nodejs+npm, re-land #389); system_argv_arch = Arch/Omarchy pacman (2026-12-06)."
 
 [[component]]
 id = "cursor-cli"
@@ -923,6 +927,35 @@ schedule = "StartInterval 60"
 command = "bin/deadline sweep"
 set = ["__STATE__={home}/.local/state/deadlines"]
 platforms = ["mac", "linux"]
+
+[[install.jobs]]
+name = "aiuse-sample"
+kind = "ade-sched"
+owner = "djbclark-ade"
+class = "hard"
+label = "com.djbclark.aiuse-sample"
+plist = "config/launchd/com.djbclark.aiuse-sample.plist"
+schedule = "StartInterval 180"
+command = "aiuse sample"
+set = ["__STATE__={home}/.local/state/aiuse"]
+platforms = ["linux"]
+# Linux only: a Mac runs aiuse's own launchd job (frdminc/aiuse com.djbclark.aiuse). Keeps the quota snapshot
+# that bin/route_agent.py reads fresh on a Linux lead host (2026-12-17, vps-hub after the bigmac evacuation).
+
+[[install.jobs]]
+name = "ade-queue-age"
+kind = "ade-sched"
+owner = "djbclark-ade"
+class = "hard"
+label = "com.djbclark.ade-queue-age"
+plist = "config/launchd/com.djbclark.ade-queue-age.plist"
+schedule = "StartInterval 300"
+command = "bin/ade-queue-age --notify"
+set = ["__STATE__={home}/.local/state/djbclark-ade/queue-age-job"]
+platforms = ["mac", "linux"]
+# Operator /steps 2026-12-17: the read-only queue-age observer (#1505) notifies the registered watcher of new aged/held
+# peer messages; add `--origin queue-age` once a fork build with frdminc/paseo#35 runs (docs/queue-age.md).
+# __STATE__ is the job log dir (run.log): kept apart from the tool's own 0700 state dir queue-age/ (seen.json).
 
 [[install.jobs]]
 name = "pr-policy"

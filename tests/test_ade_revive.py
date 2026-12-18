@@ -420,7 +420,7 @@ def test_allow_any_with_message_delivers_message_after_live_proof_and_omits_mess
 
     argvs = [c["argv"] for c in env_world.calls()]
     reload_idx = argvs.index(["agent", "reload", "--json", "--", A])
-    send_idx = argvs.index(["send", "--json", "--no-wait", "--", A, secret_msg])
+    send_idx = argvs.index(["send", "--json", "--no-wait", "--behavior", "queue", "--", A, secret_msg])
     assert send_idx > reload_idx
     # Live proof inspect happened between reload and send.
     assert ["agent", "inspect", A, "--json"] in argvs[reload_idx + 1 : send_idx]

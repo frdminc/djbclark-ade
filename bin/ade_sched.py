@@ -91,7 +91,18 @@ CAL_RANGES = {"Minute": (0, 59), "Hour": (0, 23), "Day": (1, 31), "Month": (1, 1
 ENV_BIN = {"launchctl": "ADE_SCHED_LAUNCHCTL", "systemctl": "ADE_SCHED_SYSTEMCTL", "loginctl": "ADE_SCHED_LOGINCTL",
            "crontab": "ADE_SCHED_CRONTAB"}
 PATH_PREFIX = ("/usr/local/bin", "/usr/bin", "/bin")   # after ~/.local/bin, on systemd and cron (plist PATHs are Mac paths)
+NIXOS_SW_BIN = Path("/run/current-system/sw/bin")
 REPO = Path(__file__).resolve().parent.parent
+
+
+def _nixos_path_suffix(*, systemd: bool, home: str = "") -> tuple[str, ...]:
+    if not NIXOS_SW_BIN.is_dir():
+        return ()
+    if systemd:
+        return ("/run/wrappers/bin", "%h/.nix-profile/bin", "/etc/profiles/per-user/%u/bin", "/run/current-system/sw/bin")
+    home_name = Path(home).name if home else ""
+    user = home_name or os.environ.get("USER") or "root"
+    return ("/run/wrappers/bin", f"{home}/.nix-profile/bin", f"/etc/profiles/per-user/{user}/bin", "/run/current-system/sw/bin")
 
 
 class SchedError(Exception):
@@ -449,8 +460,10 @@ def render_systemd(job: Job, version: int | None = None) -> tuple[dict[str, str]
         env = {"PATH": "", **env}
     for k, v in env.items():
         if k == "PATH":   # plist PATHs are Mac paths: ~/.local/bin (%h, systemd expands it) and the system dirs first
-            rest = [p for p in _path_entries(job) if p not in PATH_PREFIX]
-            val = ":".join(["%h/.local/bin", *PATH_PREFIX, *(_sd_inner(p, dollar=False) for p in rest)])
+            nix_extra = _nixos_path_suffix(systemd=True)
+            skip = set(PATH_PREFIX) | set(nix_extra)
+            rest = [p for p in _path_entries(job) if p not in skip]
+            val = ":".join(["%h/.local/bin", *PATH_PREFIX, *nix_extra, *(_sd_inner(p, dollar=False) for p in rest)])
             svc.append(f'Environment="PATH={val}"')
         else:
             svc.append(f'Environment="{_sd_inner(f"{k}={v}", dollar=False)}"')
@@ -546,7 +559,7 @@ def render_cron(job: Job, home: str | None = None, flock: str | None = "auto") -
     if not scheds:
         raise SchedError(EX_USAGE, f"{job.source}: no StartInterval, StartCalendarInterval or RunAtLoad: nothing to schedule")
     _clean(home, "HOME")
-    prefix = [f"{home}/.local/bin", *PATH_PREFIX]
+    prefix = [f"{home}/.local/bin", *PATH_PREFIX, *_nixos_path_suffix(systemd=False, home=home)]
     env = {"PATH": ":".join(prefix + [p for p in _path_entries(job) if p not in prefix])}
     env.update((k, v) for k, v in job.env.items() if k != "PATH")
     if flock == "auto":
@@ -644,13 +657,15 @@ def lock_path(env: Mapping[str, str] | None = None, override: str | os.PathLike[
 def systemd_env(env: Mapping[str, str], uid: int | None = None, run_user_dir: str = "/run/user",
                 exists: Callable[[str], bool] = os.path.exists) -> dict[str, str]:
     """env for `systemctl --user`: when XDG_RUNTIME_DIR is unset (cron, ssh without pam_systemd, sudo -u) and the user's bus
-    socket exists, point at it, so the user manager answers."""
+    socket exists, point at it, so the user manager answers. A DBUS_SESSION_BUS_ADDRESS inherited next to the missing
+    XDG_RUNTIME_DIR (an agent tool's own bus, not systemd's) is replaced: `systemctl --user` falls back to that address
+    and then fails with "Process org.freedesktop.systemd1 exited with status 1" (vps-hub, 2026-12-17)."""
     out = dict(env)
     uid = os.getuid() if uid is None else uid
     rt = f"{run_user_dir}/{uid}"
     if not out.get("XDG_RUNTIME_DIR") and exists(f"{rt}/bus"):
         out["XDG_RUNTIME_DIR"] = rt
-        out.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path={rt}/bus")
+        out["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={rt}/bus"
     return out
 
 
@@ -1026,23 +1041,36 @@ class NativeDefer(Exception):
     """The native launchd install found the path occupied or not provably ADE's: no definition was written; the step defers."""
 
 
-def create_exclusive(path: Path, text: str, mode: int = 0o600) -> None:
-    """Create `path` with `text` only if nothing exists there: an O_EXCL temp file hard-linked to the target.
+def create_exclusive_fd(path: Path, text: str, mode: int = 0o600) -> int:
+    """`create_exclusive`, but returns the still-open descriptor of the file it linked (the caller must close it).
 
-    os.link never replaces, so a writer that got there first (a file, a symlink, even a dangling one) makes this raise
-    FileExistsError and its bytes survive. The temp name is removed either way; the target is never unlinked."""
+    While that descriptor is open the inode cannot be freed, so no other writer's new file can reuse its number:
+    `os.fstat(fd)` identifies OUR file against `os.lstat(path)` even on ext4/xfs, which reuse freed inode numbers at once.
+    On any failure (FileExistsError included) no descriptor is left open."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     try:
-        with os.fdopen(fd, "wb") as fh:  # bytes: the byte-match compare is UTF-8 whatever the locale
+        with os.fdopen(fd, "wb", closefd=False) as fh:  # bytes: the byte-match compare is UTF-8 whatever the locale
             fh.write(text.encode("utf-8"))
         os.chmod(tmp, mode)
         os.link(tmp, path)
+    except BaseException:
+        os.close(fd)
+        raise
     finally:
         try:
             Path(tmp).unlink(missing_ok=True)  # only our own temp name; a failure here must not hide a successful link
         except OSError:
             pass
+    return fd
+
+
+def create_exclusive(path: Path, text: str, mode: int = 0o600) -> None:
+    """Create `path` with `text` only if nothing exists there: an O_EXCL temp file hard-linked to the target.
+
+    os.link never replaces, so a writer that got there first (a file, a symlink, even a dangling one) makes this raise
+    FileExistsError and its bytes survive. The temp name is removed either way; the target is never unlinked."""
+    os.close(create_exclusive_fd(path, text, mode))
 
 
 def install_launchd_native(job: Job, text: str, *, env: Mapping[str, str] | None = None, err: TextIO | None = None,
@@ -1092,6 +1120,108 @@ def _install_launchd_native_locked(job: Job, text: str, *, env: Mapping[str, str
         where = f"; {plist} was created by this run and left in place (no bootout, no unlink)" if created else ""
         raise SchedError(exc.code, f"{exc}{where}") from exc
     return "created" if created else "bootstrapped"
+
+
+def cron_trigger_hold(crontab: str | None, label: str, env: Mapping[str, str], runner: Runner | None = None) -> str | None:
+    """Why a systemd install of `label` must defer because of cron, else None. Read-only (`crontab -l`, never `crontab -`).
+
+    A cron block of the label is a live trigger: moving the job to systemd needs a drain of the old backend first
+    (docs/scheduling.md, backend migration), which no adapter does. No crontab binary means no cron trigger. `crontab -l`
+    rc 1 with "no crontab" on stderr means empty (as `_crontab_read`); any other failure, or a BEGIN line without a
+    parsable block, also holds (fail closed)."""
+    if not crontab:
+        return None
+    rc, out, err_txt = (runner or _run)([crontab, "-l"], env)
+    if rc == 1 and "no crontab" in err_txt.lower():
+        return None
+    if rc != 0:
+        why = (err_txt.strip().splitlines() or [""])[0]
+        return f"crontab of {label} unreadable (rc={rc}{': ' + why if why else ''}); deferred, nothing touched"
+    if extract_cron_block(out, label) is not None or cron_begin(label) in out.splitlines():
+        return f"cron trigger of {label} exists; backend migration needs a drain; deferred, nothing touched"
+    return None
+
+
+def install_systemd_native(job: Job, *, env: Mapping[str, str] | None = None, err: TextIO | None = None,
+                           state_dir: Path | None = None, allow_no_linger: bool = False, **overrides: Any) -> str:
+    """The only systemd write that native admission enables: it can neither replace a unit nor touch a running one.
+
+    Under the label's exclusive writer lock it re-checks that neither `LABEL.service` nor `LABEL.timer` exists (not even a
+    dangling symlink) and that no cron block of the label exists (`cron_trigger_hold`, read-only: cron-to-systemd needs a
+    drain, so it defers), creates each file exclusively (`create_exclusive_fd`, never `os.replace`), then runs the same
+    activation as `install` (daemon-reload, enable, restart). The cron re-check and the creates run under the shared
+    crontab lock too (`_CronLock`, taken after the writer lock, never the reverse), so a low-level cron install cannot add
+    a block in between. It never writes the crontab. A unit file that appears after admission raises NativeDefer; a file
+    this call already created is removed again only if `os.lstat(path)` still names the inode of the descriptor this call
+    holds open for it (`os.fstat(fd)`, st_dev and st_ino). Holding the descriptor keeps the inode allocated, so another
+    writer's replacement cannot reuse its number and is left alone. The check and the unlink are still two syscalls, so a
+    swap inside that gap is not excluded. If activation fails the files stay and the error names them; nothing is ever
+    disabled, stopped or overwritten. Returns "created"."""
+    with writer_lock(job.label, state_dir, env, busy=NativeDefer):
+        return _install_systemd_native_locked(job, env=env, err=err, allow_no_linger=allow_no_linger, **overrides)
+
+
+def _install_systemd_native_locked(job: Job, *, env: Mapping[str, str] | None = None, err: TextIO | None = None,
+                                   allow_no_linger: bool = False, **overrides: Any) -> str:
+    err = err or sys.stderr
+    c = _ctx("systemd", env, overrides)
+    r = _render(job, c)
+    for n in r.notes:
+        print(f"ade-sched: note: {n}", file=err)
+    if job.worktree:
+        raise SchedError(EX_USAGE, f"__ADE__ defaulted to {job.worktree}, a linked git worktree that is deleted after its "
+                                   f"merge; install from the primary checkout (or pass --ade DIR where the tool has it)")
+    state = _linger(c)
+    if state == "no" and not allow_no_linger:
+        raise SchedError(EX_UNAVAILABLE, _linger_msg(c, job.label) + " (or --allow-no-linger to install anyway)")
+    if state == "no":
+        print(f"ade-sched: {_linger_msg(c, job.label)}", file=err)
+    elif state is None:
+        print(f"ade-sched: note: could not read Linger for {c.user} ({c.loginctl} show-user)", file=err)
+    for path in (c.units / f"{job.label}.service", c.units / f"{job.label}.timer"):
+        if os.path.lexists(path):
+            raise NativeDefer(f"{path} appeared after admission; left untouched")
+    with contextlib.ExitStack() as locks:   # writer_lock (held by the caller) then _CronLock: no path takes them in the reverse order
+        try:
+            locks.enter_context(_CronLock(c.lock))
+        except OSError as exc:   # the lock file cannot be made or opened: nothing is written yet, so it defers like a busy lock
+            raise NativeDefer(f"crontab lock {c.lock} unavailable ({exc}); deferred, nothing touched") from exc
+        hold = cron_trigger_hold(c.crontab, job.label, c.env)
+        if hold:
+            raise NativeDefer(hold)
+        _log_dirs(job)
+        created: list[Path] = []
+        fds: dict[Path, int] = {}   # one open descriptor per file this call linked: pins its inode until the decision
+        try:
+            try:
+                for path, text in r.files.items():
+                    try:
+                        fds[path] = create_exclusive_fd(path, text)
+                    except FileExistsError as exc:
+                        raise NativeDefer(f"{path} appeared after admission; left untouched") from exc
+                    created.append(path)
+            except BaseException:
+                for path, fd in fds.items():   # only a file that is still the inode this call linked; else another writer's
+                    try:
+                        st, ours = os.lstat(path), os.fstat(fd)
+                        if (st.st_dev, st.st_ino) == (ours.st_dev, ours.st_ino):
+                            path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                raise
+        finally:
+            for fd in fds.values():
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+    try:
+        for argv in r.activation:
+            _activate(c, argv)
+    except SchedError as exc:
+        raise SchedError(exc.code, f"{exc}; {', '.join(str(p) for p in created)} created by this run and left in place "
+                                   f"(no disable, no unlink)") from exc
+    return "created"
 
 
 class ReloadRolledBack(SchedError):
@@ -1887,6 +2017,82 @@ def paseo_schedule_names(
     return out, tuple(notes)
 
 
+LOCALTIME_PATH = "/etc/localtime"
+_IANA_ZONE_RE = re.compile(r"[A-Za-z0-9_+-]+(?:/[A-Za-z0-9_+-]+)*")
+_ZONEINFO_DIR_RE = re.compile(r"/zoneinfo(?:\.default)?/")
+
+
+def _zone_name_from_path(path: str) -> str | None:
+    """The zone name after the last ``/zoneinfo/`` (or macOS ``/zoneinfo.default/``) of PATH, if it is a plain one."""
+    matches = list(_ZONEINFO_DIR_RE.finditer(path))
+    if not matches:
+        return None
+    name = path[matches[-1].end():]
+    if name.startswith(("posix/", "right/")) or not _IANA_ZONE_RE.fullmatch(name):
+        return None
+    return name
+
+
+def host_timezone(
+    localtime: str | os.PathLike[str] | None = None,
+    env: Mapping[str, str] | None = None,
+) -> str | None:
+    """The host's IANA zone name, or None when it cannot be named exactly (the caller then refuses).
+
+    Order: ``TZ`` when set (a plain zone name, optionally ``:``-prefixed, or an absolute zoneinfo path;
+    a POSIX rule string such as ``EST5EDT,M3.2.0,M11.1.0`` returns None, never UTC); else the
+    ``/etc/localtime`` symlink, read one hop first (macOS ``/var/db/timezone/zoneinfo/America/New_York``
+    whose directory links on to ``/usr/share/zoneinfo.default``) and fully resolved second; else, when
+    ``/etc/localtime`` does not exist at all, ``UTC``: what libc then runs in (glibc, musl, macOS) and
+    the NixOS default when ``time.timeZone`` is unset (vps-hub, 2026-12-17). A copied file, a dangling
+    link, a link to a directory, a ``posix/`` or ``right/`` zone or a malformed name returns None.
+    An empty ``TZ`` is ``UTC`` (libc runs UTC then); a bare ``:`` returns None. An absolute ``TZ`` path
+    that is itself a symlink (``TZ=:/etc/localtime``) is read like ``/etc/localtime``.
+    """
+    env = os.environ if env is None else env
+    tz = env.get("TZ")
+    if tz is not None:
+        if tz == "":
+            return "UTC"
+        name = tz[1:] if tz.startswith(":") else tz
+        if not name:
+            return None
+        if name.startswith("/"):
+            try:
+                if os.path.islink(name):
+                    return _zone_from_link(name)
+                return _zone_name_from_path(name) if os.path.isfile(name) else None
+            except OSError:
+                return None
+        if name.startswith(("posix/", "right/")) or not _IANA_ZONE_RE.fullmatch(name):
+            return None
+        return name
+    path = os.fspath(LOCALTIME_PATH if localtime is None else localtime)
+    try:
+        if not os.path.lexists(path):
+            return "UTC"
+        if not os.path.islink(path):
+            return None  # a copied zone file names no zone
+        return _zone_from_link(path)
+    except OSError:
+        return None
+
+
+def _zone_from_link(path: str) -> str | None:
+    """Zone name from a zoneinfo symlink: one ``readlink`` hop first, then the full ``realpath``.
+
+    A dangling link, a link to a directory or a loop returns None (``isfile`` follows the link).
+    """
+    if not os.path.isfile(path):
+        return None
+    try:
+        hop = os.readlink(path)
+        resolved = os.path.realpath(path)
+    except OSError:
+        return None
+    return _zone_name_from_path(hop) or _zone_name_from_path(resolved)
+
+
 def paseo_schedule_create_argv(
     row: Mapping[str, Any],
     *,
@@ -1895,7 +2101,8 @@ def paseo_schedule_create_argv(
 ) -> list[str]:
     """Build ``paseo schedule create`` argv from an inventory row (docs/scheduling.md).
 
-    Requires schedule, mode, provider, cwd, prompt; timezone from the row or ``ADE_TIMEZONE``.
+    Requires schedule, mode, provider, cwd, prompt; timezone from the row, else ``ADE_TIMEZONE``, else the
+    host's own zone (``host_timezone``: ``TZ``, then the ``/etc/localtime`` symlink, missing = UTC).
     Fills ``__ADE__`` / ``__HOME__`` (and @ forms) in cwd and prompt. Relative cwd resolves
     against the ADE checkout.
     """
@@ -1913,9 +2120,12 @@ def paseo_schedule_create_argv(
     if not isinstance(tz, str) or not tz.strip():
         tz = (env.get("ADE_TIMEZONE") or "").strip()
     if not tz:
+        tz = host_timezone(env=env) or ""
+    if not tz:
         raise SchedError(
             EX_USAGE,
-            "paseo schedule create requires timezone (inventory timezone= or ADE_TIMEZONE)",
+            "paseo schedule create requires timezone (inventory timezone=, ADE_TIMEZONE, "
+            "or a readable /etc/localtime zoneinfo symlink)",
         )
     provider = row.get("provider")
     if not isinstance(provider, str) or not provider:
@@ -3191,6 +3401,72 @@ def launchd_admission(
     return admit
 
 
+def parse_systemd_show(text: str) -> dict[str, str]:
+    """`Key=Value` lines of `systemctl show` (first occurrence wins)."""
+    out: dict[str, str] = {}
+    for line in text.splitlines():
+        key, sep, val = line.partition("=")
+        if sep and key and key not in out:
+            out[key] = val.strip()
+    return out
+
+
+def systemd_admission(
+    *, systemctl: str, units_dir: Path, env: Mapping[str, str], run: Runner | None = None, crontab: str | None = None,
+) -> Callable[[ReconcileStep], contextlib.AbstractContextManager[JobAdmission]]:
+    """The native systemd adapter for `reconcile(admission=...)`: the systemd analogue of `launchd_admission`'s absent-job case.
+
+    systemd has no launch exclusion from outside a loaded unit either, and ade-sched's unit writes replace files and restart
+    the timer, so the adapter admits only the one write that cannot kill or overwrite (`install_systemd_native`):
+
+    1. Removal, reload and replace: defer (an unlink or replace cannot be compare-and-swap against other writers).
+    2. Neither `LABEL.service` nor `LABEL.timer` exists in `units_dir` (`os.path.lexists`: not even a dangling symlink): continue.
+    3. `systemctl --user show LABEL.service LABEL.timer -p LoadState -p ActiveState` (read-only) must say
+       `LoadState=not-found` and `ActiveState=inactive` for both. Loaded from another directory, masked, active, or
+       any other answer: defer.
+    4. Any failure of that query (no systemctl, the user bus unreachable, a timeout, output missing a field) defers: fail closed.
+    5. When `crontab` (the binary, passed like `systemctl`; None = no cron) is given, `crontab -l` (read-only) must show no
+       `ade-sched:LABEL` block: a cron trigger needs a drain before the job moves to systemd, so it defers. An unreadable
+       crontab (rc other than 0, except rc 1 with "no crontab", which means empty) also defers.
+
+    `env` must be the Backend's env: `detect` and `systemd_env` already point `systemctl --user` at the user bus when
+    XDG_RUNTIME_DIR is unset. Not covered: a unit another writer creates between the query and `install_systemd_native`'s
+    exclusive create (that call re-checks under the label's writer lock and defers)."""
+    runner = run or _run
+
+    def admit(step: ReconcileStep) -> contextlib.AbstractContextManager[JobAdmission]:
+        label = step.label
+        if not isinstance(label, str) or not LABEL_RE.fullmatch(label):
+            return contextlib.nullcontext(JobAdmission())
+        if step.action != "install":
+            return contextlib.nullcontext(JobAdmission(hold=(
+                f"{step.action} of {label} defers: only the creation of an absent systemd job is admitted natively")))
+        for suffix in (".service", ".timer"):
+            path = units_dir / f"{label}{suffix}"
+            if os.path.lexists(path):
+                return contextlib.nullcontext(JobAdmission(hold=(
+                    f"{path} exists; a systemd job that is already installed defers until its launch path participates "
+                    f"in admission")))
+        for suffix in (".service", ".timer"):
+            unit = f"{label}{suffix}"
+            rc, out, err_txt = runner([systemctl, "--user", "show", "--no-pager", unit, "-p", "LoadState", "-p", "ActiveState"], env)
+            if rc != 0:
+                why = (err_txt.strip().splitlines() or [""])[0]
+                return contextlib.nullcontext(JobAdmission(hold=(
+                    f"systemd state of {unit} unreadable (rc={rc}{': ' + why if why else ''}); deferred, nothing touched")))
+            got = parse_systemd_show(out)
+            if got.get("LoadState") != "not-found" or got.get("ActiveState") != "inactive":
+                return contextlib.nullcontext(JobAdmission(hold=(
+                    f"{unit} is known to systemd (LoadState={got.get('LoadState')}, ActiveState={got.get('ActiveState')}) "
+                    f"although no unit file is in {units_dir}; deferred, nothing touched")))
+        cron_hold = cron_trigger_hold(crontab, label, env, runner)
+        if cron_hold:
+            return contextlib.nullcontext(JobAdmission(hold=cron_hold))
+        return contextlib.nullcontext(JobAdmission(all_launch_paths=True, activity="idle", triggers_drained=True))
+
+    return admit
+
+
 def plan_reconcile(
     jobs: list[dict[str, Any]],
     retired: list[dict[str, Any]],
@@ -3658,6 +3934,8 @@ def reconcile(
     ``native_admission=True`` (the ade-sched CLI and ``ade-install apply`` set it) installs the read-only launchd
     adapter (``launchd_admission``) when no explicit ``admission`` is given, the backend is launchd and activation is on:
     absent or provably-ADE unloaded jobs are admitted, loaded jobs defer unless wrapper-routed and provably ADE's (W21c: reload/removal under the label's exclusive admission lock); every other case keeps the conservative default.
+    On systemd it installs ``systemd_admission`` instead (2026-12-17): only the creation of a job with no unit file and
+    no loaded unit is admitted (``install_systemd_native``); reload, replace and removal defer. Cron keeps the default.
 
     Native Paseo install/adopt-ledger is admitted independently of host state; removal
     defers because active-run safety is unproven. Explicit admission still wins.
@@ -3696,7 +3974,7 @@ def reconcile(
     native_install = False  # True: installs go through install_launchd_native (create-exclusive + bootstrap, no bootout)
     if admission is None and native_admission and b.name == "launchd" and activate:
         native_install = True
-        # The host native adapter (launchd); systemd/cron keep the conservative default. An explicit
+        # The host native adapter (launchd; systemd has its own just below); cron keeps the conservative default. An explicit
         # `admission` always wins, and no environment or CLI switch reaches this branch.
         nc = _ctx(b, env, overrides)
 
@@ -3777,7 +4055,13 @@ def reconcile(
 
         admission = launchd_native
 
-    native_paseo = native_admission and (admission is None or native_install)
+    native_systemd = False  # True: installs go through install_systemd_native (create-exclusive units, no replace)
+    if admission is None and native_admission and b.name == "systemd" and activate:
+        native_systemd = True
+        sc = _ctx(b, env, overrides)   # the Backend's env: systemctl --user already points at the user bus
+        admission = systemd_admission(systemctl=sc.systemctl, units_dir=sc.units, env=sc.env, crontab=sc.crontab)
+
+    native_paseo = native_admission and (admission is None or native_install or native_systemd)
     if native_paseo:
         host_admission = admission
 
@@ -4254,6 +4538,14 @@ def reconcile(
                                     )
                             except (OSError, ValueError) as exc:  # mkdir/link/chmod/encode: a failed row, not a traceback
                                 raise SchedError(EX_ACTIVATE, f"native launchd install of {label} failed: {exc}") from exc
+                        elif native_systemd:
+                            try:
+                                install_systemd_native(
+                                    job, env=env, err=err, state_dir=state_dir,
+                                    allow_no_linger=allow_no_linger, **overrides,
+                                )
+                            except (OSError, ValueError) as exc:  # mkdir/link/chmod: a failed row, not a traceback
+                                raise SchedError(EX_ACTIVATE, f"native systemd install of {label} failed: {exc}") from exc
                         else:
                             install(
                                 job, b, dry_run=False, activate=activate,

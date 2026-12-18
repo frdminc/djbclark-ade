@@ -1696,3 +1696,96 @@ def test_explicit_names_must_be_safe(catalog, name):
     home, public, source, gemini, gc = _gemini_setup(catalog)
     result = run(gc, name)
     assert result.returncode == 2 and not (gemini / "graft").exists() and not (gemini / "graft").is_symlink()
+
+
+def test_dangling_retired_ade_links_and_grokbot_copies_pruned_safely(catalog, tmp_path):
+    """Issue #1454: --all / --check --all prune arbitrary dangling symlinks into present roots, never foreign/absent-root entries."""
+    home, public, _, env = catalog
+    env["SKILL_EVERYWHERE_ONLY"] = "codex,grokbot"
+    skill(public, "steps")
+    agents_dir = home / ".agents" / "skills"
+    grok_dir = home / "agent-data" / "workflows"
+    grok_dir.mkdir(parents=True)
+
+    # 1. Dangling symlinks pointing into the present ADE root (unlisted retired skills)
+    (agents_dir / "bigteam").symlink_to(public / "bigteam")
+    (agents_dir / "cow-workspaces").symlink_to(public / "cow-workspaces")
+
+    # 2. Managed Grok Bot copy of a retired ADE skill (source=djbclark-ade/skills/bigteam)
+    retired_grok = grok_dir / "ade-bigteam"
+    retired_grok.mkdir()
+    (retired_grok / ".skill-everywhere").write_text("source=djbclark-ade/skills/bigteam\n", encoding="utf-8")
+    (retired_grok / "SKILL.md").write_text("---\nname: bigteam\n---\n", encoding="utf-8")
+
+    # An unavailable source symlink still represents a managed skill.
+    unavailable_source = public / "linked-skill"
+    unavailable_source.symlink_to(tmp_path / "offline-checkout" / "linked-skill")
+    unavailable_link = agents_dir / "linked-skill"
+    unavailable_link.symlink_to(unavailable_source)
+    unavailable_copy = grok_dir / "ade-linked-skill"
+    unavailable_copy.mkdir()
+    (unavailable_copy / ".skill-everywhere").write_text(
+        "source=djbclark-ade/skills/linked-skill\n", encoding="utf-8"
+    )
+    (unavailable_copy / "SKILL.md").write_text("---\nname: linked-skill\n---\n", encoding="utf-8")
+
+    # 3. Entries that MUST NOT be touched:
+    #    - foreign dangling symlink
+    #    - dangling symlink into an ABSENT root (chrome-use root removed)
+    #    - live symlink into an outside directory
+    #    - real directory
+    foreign_dangling = agents_dir / "foreign-gone"
+    foreign_dangling.symlink_to(tmp_path / "other-place" / "foreign-gone")
+    absent_chrome = Path(env["SKILL_EVERYWHERE_CHROME"])
+    if absent_chrome.exists():
+        shutil.rmtree(absent_chrome)
+    absent_root_link = agents_dir / "chrome-skill"
+    absent_root_link.symlink_to(absent_chrome / "chrome-skill")
+    live_ext_src = tmp_path / "ext" / "live-ext"
+    live_ext_src.mkdir(parents=True)
+    live_ext_link = agents_dir / "live-ext"
+    live_ext_link.symlink_to(live_ext_src)
+    real_dir = agents_dir / "unmanaged-pack"
+    real_dir.mkdir()
+    (real_dir / "SKILL.md").write_text("---\nname: unmanaged-pack\n---\n", encoding="utf-8")
+
+    # Named --check does NOT flag dangling retired links (keeps ade-update row parsing clean)
+    assert run(catalog, "steps").returncode == 0
+    named_chk = run(catalog, "--check", "steps")
+    assert named_chk.returncode == 0, named_chk.stdout + named_chk.stderr
+    assert "dangling retired" not in named_chk.stderr
+
+    # --check --all fails with warnings for dangling retired ADE links and retired ADE copy
+    chk_before = run(catalog, "--check", "--all")
+    assert chk_before.returncode == 1
+    assert "dangling retired skill link still present" in chk_before.stderr
+    assert "bigteam" in chk_before.stderr and "cow-workspaces" in chk_before.stderr
+    assert "retired ADE skill copy still present" in chk_before.stderr
+    assert "linked-skill" not in chk_before.stderr
+    assert "foreign-gone" not in chk_before.stderr
+    assert "chrome-skill" not in chk_before.stderr
+
+    # --dry-run --all previews removal without mutating disk
+    dry = run(catalog, "--dry-run", "--all")
+    assert dry.returncode == 0, dry.stdout + dry.stderr
+    assert "would remove retired" in dry.stdout
+    assert (agents_dir / "bigteam").is_symlink()
+    assert retired_grok.is_dir()
+
+    # --all removes the dangling retired ADE links & copy while preserving every protected entry
+    applied = run(catalog, "--all")
+    assert applied.returncode == 0, applied.stdout + applied.stderr
+    assert "== dangling retired skills" in applied.stdout
+    assert unavailable_link.readlink() == unavailable_source
+    assert (unavailable_copy / "SKILL.md").is_file()
+    assert not os.path.lexists(agents_dir / "bigteam")
+    assert not os.path.lexists(agents_dir / "cow-workspaces")
+    assert not retired_grok.exists()
+    assert foreign_dangling.is_symlink()
+    assert absent_root_link.is_symlink()
+    assert live_ext_link.is_symlink() and live_ext_link.readlink() == live_ext_src
+    assert real_dir.is_dir() and not real_dir.is_symlink()
+
+    # Subsequent --check --all passes cleanly
+    chk_after = run(catalog, "--check", "--all")
+    assert chk_after.returncode == 0, chk_after.stdout + chk_after.stderr

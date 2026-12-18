@@ -683,11 +683,41 @@ def test_pick_system_argv_darwin_vs_linux():
     row = {
         "system_argv": ["apt-get", "install", "-y", "git"],
         "system_argv_darwin": ["brew", "install", "git"],
+        "system_argv_arch": ["pacman", "-S", "--noconfirm", "--needed", "git"],
     }
-    assert ai.pick_system_argv(row, system="Linux") == ["apt-get", "install", "-y", "git"]
+    assert ai.pick_system_argv(row, system="Linux", distro_family="") == ["apt-get", "install", "-y", "git"]
+    assert ai.pick_system_argv(row, system="Linux", distro_family="arch") == [
+        "pacman", "-S", "--noconfirm", "--needed", "git",
+    ]
+    assert ai.pick_system_argv({"system_argv": ["apt-get", "x"]}, system="Linux", distro_family="arch") == [
+        "apt-get", "x",
+    ]
     assert ai.pick_system_argv(row, system="Darwin") == ["brew", "install", "git"]
     assert ai.pick_system_argv({"system_argv": ["apt-get", "x"]}, system="Darwin") == ["apt-get", "x"]
-    assert ai.pick_system_argv({}, system="Linux") is None
+    assert ai.pick_system_argv({}, system="Linux", distro_family="arch") is None
+
+
+def test_linux_distro_family_detects_arch_and_omarchy(tmp_path):
+    os_rel = tmp_path / "os-release"
+    os_rel.write_text('ID=omarchy\nID_LIKE="arch"\nPRETTY_NAME="Omarchy"\n')
+    assert ai.linux_distro_family(os_rel) == "arch"
+
+    os_rel.write_text("ID=arch\n")
+    assert ai.linux_distro_family(os_rel) == "arch"
+
+    os_rel.write_text("ID=ubuntu\nID_LIKE=debian\n")
+    assert ai.linux_distro_family(os_rel) is None
+
+    assert ai.linux_distro_family(tmp_path / "missing") is None
+
+
+def test_catalog_has_arch_pacman_recipes_for_core_linux_tools():
+    cat = ai.load_catalog()
+    by_id = {c["id"]: c for c in cat.components}
+    assert by_id["git"].get("system_argv_arch") == ["pacman", "-S", "--noconfirm", "--needed", "git"]
+    assert by_id["gh"].get("system_argv_arch") == ["pacman", "-S", "--noconfirm", "--needed", "github-cli"]
+    assert by_id["node"].get("system_argv_arch") == ["pacman", "-S", "--noconfirm", "--needed", "nodejs", "npm"]
+    assert by_id["npm"].get("system_argv_arch") == ["pacman", "-S", "--noconfirm", "--needed", "nodejs", "npm"]
 
 
 def test_apply_dry_run_default_and_system_preview(tmp_path):

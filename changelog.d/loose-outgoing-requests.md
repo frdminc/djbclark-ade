@@ -1,0 +1,2 @@
+### Changed
+- `/loose` sweep item 3 now lists requests the session sent and still depends on (`paseo send`, `SendMessage`, `hermes-ping`, issue or comment relays, clipboard prompts) as open items until their outcome is verified, not merely sent: it names the checks (target row and activity, any question raised back to djbclark, the proving artifact), says "awaiting ack" is never a closed state, and counts them toward `--open-items` and any handoff (2026-12-08: a side-question session sent the ADE lead a fix and reported only "awaiting ack") (#1404).

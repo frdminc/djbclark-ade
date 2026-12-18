@@ -33,10 +33,17 @@ os.environ["ADE_SCHED_LOCK"] = str(_SCHED_ROOT / "ade-sched.lock")
 os.environ["ADE_SELF_SESSION_STATE"] = str(_SCHED_ROOT / "self-session")
 # ade-worker-run writes a NO-REPORT launch receipt (bin/ade_no_report.py, 2026-12-04): never into the real ~/.local/state.
 os.environ["ADE_NO_REPORT_DIR"] = str(_SCHED_ROOT / "no-report")
+# Keep fleet routing off by default across the unit-test suite so tests never read ~/.config/djbclark-ade/fleet.toml
+# or call `paseo host ls` on a fleet-enabled developer machine; fleet router tests opt in explicitly.
+os.environ["ADE_FLEET_ENABLED"] = "0"
 # route_agent.load_snapshot() runs `aiuse --available --json` unless a snapshot is pinned (2026-10-20).
 # Off in tests so the suite never depends on, or spawns, the host's real aiuse;
 # test_route_agent.py's TestQuotaFromAiuseAvailable turns it on per test.
 os.environ.setdefault("ROUTE_AGENT_AIUSE", "off")
+# route_agent.active_claude_account() reads the host's live Claude login (~/.claude.json) unless this is SET; an empty
+# value means "unknown", so no fixture depends on which account the host is logged in as. Unconditional on purpose: a
+# developer shell that exports it must not change the fold tests (2026-12-05).
+os.environ["ROUTE_AGENT_CLAUDE_ACTIVE_ACCOUNT"] = ""
 # route_agent.pool_fits reads the machine's measured astra slices (kind_rows) for every service and kind's estimate, as acp-dispatch's
 # estimate_pct does (2026-11-01). Off in tests so no result depends on the host's dispatch history;
 # test_route_agent.py turns it on per test against a temp state root.
@@ -50,9 +57,14 @@ os.environ.setdefault("ROUTE_AGENT_CALIBRATED_FLOOR", "off")
 if os.environ.get("ROUTE_AGENT_OMP_READY", "").strip().lower() not in ("0", "1"):
     os.environ["ROUTE_AGENT_OMP_READY"] = "0"
 # route_agent reads Paseo (`paseo provider ls --json`, the registry; `paseo usage ls --json`, the second quota source;
-# 2026-11-07, slim-down E7). Off in tests so the suite never depends on, or spawns, the host's real Paseo daemon;
-# test_route_agent.py turns it on per test against tests/fakes/paseo or a canned ROUTE_AGENT_PASEO_USAGE_JSON.
+# `paseo ls -g --json`, the live frontier census; 2026-11-07 slim-down E7, 2026-12-06 Issue #1348). Off in tests so the
+# suite never depends on, or spawns, the host's real Paseo daemon; default ROUTE_AGENT_PASEO_LS_JSON to an empty array
+# file so offline frontier plan/reserve/ls tests do not fail closed on ROUTE_AGENT_PASEO=off, while tests of fail-closed
+# census explicitly clear or override ROUTE_AGENT_PASEO_LS_JSON.
 os.environ.setdefault("ROUTE_AGENT_PASEO", "off")
+_EMPTY_PASEO_LS = _SCHED_ROOT / "empty-paseo-ls.json"
+_EMPTY_PASEO_LS.write_text("[]\n")
+os.environ.setdefault("ROUTE_AGENT_PASEO_LS_JSON", str(_EMPTY_PASEO_LS))
 # route_agent resolves a model FAMILY in config/ade.toml (`gpt-*-astra`) to the newest id its Paseo provider lists
 # (bin/model_family.py, 2026-11-21). The suite reads a canned catalog of the ids the old pinned config named, never the host's
 # Paseo, and records resolutions into a throwaway state file. tests/test_model_family.py sets its own per test.
@@ -95,6 +107,14 @@ def _scrub_agent_identity(monkeypatch, tmp_path_factory):
 
 
 @pytest.fixture(autouse=True)
+def _no_real_enrollment(monkeypatch, tmp_path_factory):
+    """No test reads the operator's real NATS enrollment (`~/.local/state/ade-coord/enrollment.json`): `ade_coord.config()` then
+    reads none, `message_owner` answers None, and a test that needs an enrolled role patches `message_owner` or sets its own config."""
+    monkeypatch.delenv("ADE_COORD_CONFIG", raising=False)
+    monkeypatch.setenv("ADE_COORD_ENROLLMENT_MARKER", str(tmp_path_factory.mktemp("no-enrollment") / "enrollment.json"))
+
+
+@pytest.fixture(autouse=True)
 def _fresh_relay_links():
     """No test inherits another's first-contact state: relay.py's footer and the link ledger depend on it (2026-10-25)."""
     Path(os.environ["RELAY_LINKS_FILE"]).unlink(missing_ok=True)
@@ -114,3 +134,10 @@ def _no_real_admission_dir(monkeypatch, tmp_path_factory):
         patched = lambda: d   # noqa: E731
         patched.real = real   # the one test of the real derivation reaches it here
         monkeypatch.setattr(mod, "canonical_admission_dir", patched)
+
+
+@pytest.fixture(autouse=True)
+def _no_real_frontier_ledger(monkeypatch, tmp_path_factory):
+    """`route_agent.py plan` reads the machine-wide frontier reservation ledger (2026-12-05): no test may read or write the real one.
+    A child process inherits this env var; a test of the ledger itself points it at its own file."""
+    monkeypatch.setenv("ADE_FRONTIER_RESERVATIONS", str(tmp_path_factory.mktemp("frontier-ledger") / "frontier-reservations.json"))

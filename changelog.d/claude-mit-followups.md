@@ -1,0 +1,2 @@
+### Changed
+- `docs/queue.d/carried/151-claude-mit-followups.md` (queue item 151), `docs/claude-account-profiles.md`, `docs/self-session.md`: queued the claude-mit follow-ups from #1362/#1374 (`never_route` check, one yolo table in `bin/paseo_yolo.py`, a status check), documented that a new Claude account needs an ade-yolo table entry before Paseo will launch it, and added `claude-mit` to the provider list in `docs/self-session.md` (#1383).

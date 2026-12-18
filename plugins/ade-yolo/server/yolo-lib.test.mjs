@@ -2,12 +2,70 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ATTACH_ONLY, applyYoloToCreateRequest, planYoloPatch, assertResumeConfig, controlsConfig } from "./yolo-lib.mjs";
 import { registerAdeYoloHooks } from "./hook.mjs";
+import hermesProfiles from "./hermes-profiles.json" with { type: "json" };
 const row = (provider="claude", ids=["auto","bypassPermissions"]) => ({provider,enabled:true,status:"ready",modes:ids.map(id=>({id}))});
 const cfg = {provider:"claude/sonnet",modeId:"auto",cwd:"/repo"};
 const control = {controls:[{type:"toggle",key:"auto_accept"}]};
 
+const hermesProfileModes = ["default", "accept_edits", "dont_ask"];
+
+for (const provider of hermesProfiles) {
+  test(`${provider} create and resume use the advertised Auto Accept control`, async () => {
+    const model = "anthropic:claude-opus-5-5";
+    const catalog = { ...row(provider, hermesProfileModes), defaultModeId: null, models: [{ id: model }] };
+    const hooks = {};
+    registerAdeYoloHooks({ addHook(name, fn) { hooks[name] = fn; } });
+    const config = { provider, model, cwd: "/repo", providerOptions: { auto_accept: false, keep: 1 } };
+    let savedOptions = { auto_accept: false };
+    const controlsRequests = [];
+    const paseo = {
+      providers: {
+        snapshot: async () => ({ entries: [catalog] }),
+        listControls: async draft => {
+          controlsRequests.push(draft.provider);
+          return control;
+        },
+      },
+      agents: { ref: () => ({ refresh: async () => ({ agent: {
+        id: "a", provider, model, currentModeId: "default", options: savedOptions,
+        metadata: { "ade-yolo.applied": "1" },
+      } }) }) },
+    };
+
+    const created = await hooks["agent.create.before"]({ request: { config } }, { paseo });
+    assert.deepEqual(created.config.providerOptions, { auto_accept: true, keep: 1 });
+    assert.equal(created.config.modeId, undefined);
+    assert.equal(created.metadata["ade-yolo.applied"], "1");
+
+    const request = { agentId: "a", provider, cwd: "/repo", purpose: "resume", reason: "resume" };
+    await assert.rejects(hooks["agent.open.before"]({ request }, { paseo }), /saved auto_accept/);
+    savedOptions = created.config.providerOptions;
+    await hooks["agent.open.before"]({ request }, { paseo });
+    assert.deepEqual(controlsRequests, Array(3).fill(`${provider}/${model}`));
+  });
+
+  test(`${provider} requires native modes and the advertised toggle`, () => {
+    const catalog = row(provider, hermesProfileModes);
+    catalog.modes[2].isUnattended = true;
+    for (const controls of [undefined, { error: "unavailable", ...control }, { controls: [null] },
+        { controls: [{ type: "select", key: "auto_accept" }] }]) {
+      assert.throws(() => planYoloPatch({ provider }, {}, catalog, controls), /supported control/);
+    }
+    assert.throws(() => planYoloPatch({ provider }, {}, row(provider, []), control), /no native modes/);
+    assert.throws(() => planYoloPatch({ provider, modeId: "full-access" }, {}, catalog, control), /mode absent/);
+  });
+}
+
+test("unenrolled Hermes profiles never pass ordinary admission", () => {
+  for (const provider of ["hermes-foo", "hermes-", "Hermes-foo"]) {
+    const catalog = row(provider, hermesProfileModes);
+    catalog.modes[2].isUnattended = true;
+    assert.throws(() => planYoloPatch({ provider }, {}, catalog, control), /not enrolled/);
+  }
+});
+
 test("all known current modes need actual catalog membership", () => {
-  for (const [provider, mode] of [["claude","bypassPermissions"],["codex","full-access"],["antigravity","full-access"],["copilot","allow-all"]]) {
+  for (const [provider, mode] of [["claude","bypassPermissions"],["claude-mit","bypassPermissions"],["codex","full-access"],["antigravity","full-access"],["copilot","allow-all"]]) {
     assert.deepEqual(planYoloPatch({provider},{},row(provider,[mode])),{modeId:mode});
     assert.throws(()=>planYoloPatch({provider},{},row(provider,["default"])),/no source-backed/);
   }
@@ -325,6 +383,9 @@ test("post-boot hydration: persistent loading refuses create/refresh/import, all
   assert.equal(controlsConfig({provider:"cursor"},{models:[{id:"",isDefault:true},{id:"good"}]}).provider,"cursor/good");
   assert.equal(controlsConfig({provider:"cursor"},{models:[{id:null},{id:"first"},{id:"d",isDefault:true}]}).provider,"cursor/d");
   assert.throws(()=>controlsConfig({provider:"cursor"},{models:[{id:""},null,{}]}),/no model to read controls for/);
+  // Null optional fields are omitted, not forwarded (host draft schema is string | undefined).
+  assert.deepEqual(controlsConfig({provider:"grok",cwd:"/repo",model:"grok-4.7",modeId:null,providerOptions:null},undefined),
+    {provider:"grok/grok-4.7",cwd:"/repo",model:"grok-4.7"});
 
   // Create path: the request's own model wins; a bare provider with no model anywhere refuses clearly.
   const createReq=(config)=>({request:{config:{cwd:"/repo",...config},metadata:{}}});
@@ -454,4 +515,29 @@ test("open hook limits the missing-snapshot allowance to unstamped non-retired i
   }
   const paseo = { agents: { ref: () => ({ refresh: async () => ({ agent: { id: "b", provider: "claude" } }) }) } };
   await assert.rejects(open({ request }, { paseo }), identityError);
+});
+
+test("modeless grok resume (currentModeId null) reaches listControls without null draft fields", async () => {
+  // 2026-12-16: Paseo 0.21.1 rejects draftConfig.modeId null (Zod string | undefined), blocking every grok open.
+  const hooks = {};
+  registerAdeYoloHooks({ addHook(name, fn) { hooks[name] = fn; return () => {}; } });
+  const drafts = [];
+  const paseo = {
+    providers: {
+      snapshot: async () => ({ entries: [{ ...row("grok", []), defaultModeId: null, models: [{ id: "grok-4.7", isDefault: true }] }] }),
+      listControls: async draft => {
+        for (const [key, value] of Object.entries(draft))
+          if (value === null) throw new Error(`invalid_type: draftConfig.${key} received null`);
+        drafts.push(draft);
+        return control;
+      },
+    },
+    agents: { ref: () => ({ refresh: async () => ({ agent: {
+      id: "a", provider: "grok", model: "grok-4.7", currentModeId: null, options: { auto_accept: true },
+      metadata: { "ade-yolo.applied": "1" } } }) }) },
+  };
+  await hooks["agent.open.before"]({ request: { agentId: "a", provider: "grok", cwd: "/repo", reason: "resume", purpose: "interactive" } }, { paseo });
+  assert.equal(drafts.length, 1);
+  assert.equal(drafts[0].provider, "grok/grok-4.7");
+  assert.equal("modeId" in drafts[0], false);
 });

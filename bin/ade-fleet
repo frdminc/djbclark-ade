@@ -1,0 +1,1550 @@
+#!/usr/bin/env python3
+"""ade-fleet: inspect and manage fleet status, interactive-host switching, probes, gc, and repo config.
+
+USAGE
+  ade-fleet interactive show [--json]
+  ade-fleet interactive set <host|none> [--reason TEXT] [--no-sync] [--no-thaw] [--json]
+  ade-fleet interactive _apply-mirror
+  ade-fleet status [--json]
+  ade-fleet probe [--refresh] [--json]
+  ade-fleet gc [--days N] [--dry-run] [--worktree-root DIR ...] [--json]
+  ade-fleet check-repo --repo DIR [--json]
+  ade-fleet frontier migrate [--dry-run] [--allow-settling] [--ledger PATH] [--json]
+
+Design: docs/fleet-load-distribution.md (§III, §IV.A–C).
+All subprocess invocations use argv lists only (never shell=True). External
+binaries can be injected for tests via explicit env vars (ADE_FLEET_SSH_BIN,
+ADE_FLEET_GIT_BIN, ADE_FLEET_PASEO_BIN, ADE_FLEET_GUI_HOG_BIN) without
+reordering PATH.
+"""
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import contextlib
+import errno
+import fcntl
+import getpass
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+sys.dont_write_bytecode = True
+_BIN_DIR = Path(__file__).resolve().parent
+if str(_BIN_DIR) not in sys.path:
+    sys.path.insert(0, str(_BIN_DIR))
+
+import ade_claims  # noqa: E402
+import ade_fleet_config as fleet_cfg  # noqa: E402
+import ade_fleet_state as fleet_state  # noqa: E402
+
+
+_HEX40_RE = re.compile(r"^[0-9a-f]{40}\Z")
+_REPORT_BAD_RE = re.compile(r"(BLOCKED|NO-REPORT):|STATUS:\s*working")
+_MAX_SSH_WORKERS = 4
+
+
+def _env_bin(env_var: str, default: str) -> str:
+    val = (os.environ.get(env_var) or "").strip()
+    return val if val else default
+
+
+def _ssh_bin() -> str:
+    return _env_bin("ADE_FLEET_SSH_BIN", "ssh")
+
+
+def _git_bin() -> str:
+    return _env_bin("ADE_FLEET_GIT_BIN", "git")
+
+
+def _paseo_bin() -> str:
+    return _env_bin("ADE_FLEET_PASEO_BIN", "paseo")
+
+
+def _gui_hog_bin() -> str:
+    return _env_bin("ADE_FLEET_GUI_HOG_BIN", str(_BIN_DIR / "gui-hog"))
+
+
+def _remote_ade_fleet_path() -> str:
+    return _env_bin("ADE_FLEET_REMOTE_BIN", "~/src/djbclark-ade/bin/ade-fleet")
+
+
+def _remote_gui_hog_path() -> str:
+    return _env_bin("ADE_FLEET_REMOTE_GUI_HOG", "~/src/djbclark-ade/bin/gui-hog")
+
+
+def _build_cache_dir() -> Path:
+    explicit = (os.environ.get("ADE_FLEET_BUILD_CACHE_DIR") or "").strip()
+    if explicit:
+        return Path(explicit).expanduser()
+    return Path.home() / ".cache" / "ade-fleet-builds"
+
+
+def _reports_dir() -> Path:
+    explicit = (os.environ.get("ADE_REPORTS_DIR") or "").strip()
+    if explicit:
+        return Path(explicit).expanduser()
+    return Path.home() / ".local" / "state" / "agent-reports"
+
+
+def _collect_beacons(
+    config: fleet_cfg.FleetConfig,
+    *,
+    coord_client: fleet_state.CoordFleetClient | None = None,
+    local_host: str | None = None,
+) -> tuple[dict[str, dict[str, Any]], dict[str, str], str | None]:
+    """Collect beacons from cache, NATS (if available), and local load-watch.
+
+    Returns ``(beacons_by_host, source_by_host, nats_error)``.
+    """
+    beacons: dict[str, dict[str, Any]] = {}
+    sources: dict[str, str] = {}
+
+    for host, b in fleet_state.read_cached_beacons().items():
+        beacons[host] = b
+        sources[host] = "cache"
+
+    client = coord_client if coord_client is not None else fleet_state.CoordFleetClient()
+    nats_beacons, nats_err = client.list_beacons(nats_prefix=config.nats_prefix)
+    if nats_beacons:
+        for host, b in nats_beacons.items():
+            beacons[host] = b
+            sources[host] = "nats"
+
+    local_b = fleet_state.read_local_beacon()
+    if local_b is not None:
+        lhost = local_host or config.detect_local_host()
+        bhost = local_b.get("host")
+        key = bhost if isinstance(bhost, str) and bhost.strip() else lhost
+        beacons[key] = local_b
+        sources[key] = "local"
+
+    return beacons, sources, nats_err
+
+
+def _beacon_interactive_drifted(
+    beacon: dict[str, Any] | None,
+    auth_rec: dict[str, Any] | None,
+) -> bool:
+    if not isinstance(beacon, dict) or auth_rec is None:
+        return False
+    istate = beacon.get("interactive_state")
+    if not isinstance(istate, dict):
+        return False
+    auth_tuple = (
+        auth_rec["nats_seq"],
+        auth_rec["hlc_ms"],
+        auth_rec["writer_host"],
+        auth_rec["interactive_host"],
+    )
+    b_tuple = (
+        istate.get("nats_seq"),
+        istate.get("hlc_ms"),
+        istate.get("writer_host"),
+        istate.get("interactive_host"),
+    )
+    return b_tuple != auth_tuple
+
+
+def _find_drifted_hosts(
+    beacons: dict[str, dict[str, Any]],
+    auth_rec: dict[str, Any] | None,
+) -> list[dict[str, Any]]:
+    if auth_rec is None:
+        return []
+    drifted: list[dict[str, Any]] = []
+    for host in sorted(beacons):
+        b = beacons[host]
+        if _beacon_interactive_drifted(b, auth_rec):
+            istate = b.get("interactive_state") or {}
+            drifted.append({
+                "host": host,
+                "beacon_interactive_host": istate.get("interactive_host"),
+                "beacon_tuple": [
+                    istate.get("nats_seq"),
+                    istate.get("hlc_ms"),
+                    istate.get("writer_host"),
+                ],
+            })
+    return drifted
+
+
+# ---------------------------------------------------------------------------
+# interactive subcommands
+# ---------------------------------------------------------------------------
+
+def cmd_interactive_show(args: argparse.Namespace) -> int:
+    try:
+        config = fleet_cfg.load_fleet_config(overlay_path=args.overlay)
+        eff = fleet_state.read_effective_interactive_state(config=config)
+    except (fleet_cfg.FleetConfigError, fleet_state.FleetStateError) as exc:
+        print(f"ade-fleet: {exc}", file=sys.stderr)
+        return 1
+
+    rec = eff["record"]
+    interactive_host = (
+        rec["interactive_host"]
+        if rec is not None
+        else (config.default_interactive or "none")
+    )
+    beacons, _, _ = _collect_beacons(config)
+    drifted = _find_drifted_hosts(beacons, rec)
+
+    payload = {
+        "interactive_host": interactive_host,
+        "source": eff["source"],
+        "record": rec,
+        "nats_error": eff["nats_error"],
+        "drifted_hosts": drifted,
+        "candidates": list(config.interactive_candidates()),
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    print(f"interactive_host: {interactive_host} (source: {eff['source']})")
+    if rec is not None:
+        print(
+            f"order_tuple:      ({rec['hlc_ms']}, {rec['nats_seq']}, {rec['writer_host']})"
+        )
+        print(f"previous_host:    {rec['previous_host']}")
+        print(f"updated_at:       {rec['updated_at']}")
+        print(f"updated_by:       {rec['updated_by']}")
+        if rec["reason"]:
+            print(f"reason:           {rec['reason']}")
+    if drifted:
+        names = ", ".join(d["host"] for d in drifted)
+        print(f"drifted_hosts:    {names}")
+    return 0
+
+
+def _ssh_push_mirror(
+    host: fleet_cfg.HostConfig,
+    record_json: str,
+    timeout_s: float,
+) -> dict[str, Any]:
+    timeout_int = max(1, int(round(timeout_s)))
+    argv = [
+        _ssh_bin(),
+        "-o", "BatchMode=yes",
+        "-o", f"ConnectTimeout={timeout_int}",
+        str(host.ssh_alias),
+        _remote_ade_fleet_path(),
+        "interactive",
+        "_apply-mirror",
+    ]
+    try:
+        proc = subprocess.run(
+            argv,
+            input=record_json,
+            capture_output=True,
+            text=True,
+            timeout=timeout_int + 10,
+            check=False,
+        )
+        detail = (proc.stdout or proc.stderr or "").strip()
+        return {
+            "host": host.name,
+            "ssh_alias": host.ssh_alias,
+            "ok": proc.returncode == 0,
+            "returncode": proc.returncode,
+            "detail": detail[:240],
+        }
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {
+            "host": host.name,
+            "ssh_alias": host.ssh_alias,
+            "ok": False,
+            "returncode": -1,
+            "detail": str(exc)[:240],
+        }
+
+
+def _thaw_outgoing_mac(
+    prev_host: fleet_cfg.HostConfig,
+    local_host: str,
+    timeout_s: float,
+) -> dict[str, Any]:
+    timeout_int = max(1, int(round(timeout_s)))
+    if prev_host.name == local_host:
+        argv = [_gui_hog_bin(), "thaw", "--all"]
+        mode = "local"
+    elif prev_host.ssh_alias:
+        argv = [
+            _ssh_bin(),
+            "-o", "BatchMode=yes",
+            "-o", f"ConnectTimeout={timeout_int}",
+            prev_host.ssh_alias,
+            _remote_gui_hog_path(),
+            "thaw",
+            "--all",
+        ]
+        mode = "ssh"
+    else:
+        return {
+            "host": prev_host.name,
+            "attempted": False,
+            "ok": False,
+            "reason": "no_ssh_alias",
+        }
+    try:
+        proc = subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            timeout=timeout_int + 12,
+            check=False,
+        )
+        return {
+            "host": prev_host.name,
+            "attempted": True,
+            "mode": mode,
+            "ok": proc.returncode == 0,
+            "returncode": proc.returncode,
+            "detail": (proc.stdout or proc.stderr or "").strip()[:240],
+        }
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {
+            "host": prev_host.name,
+            "attempted": True,
+            "mode": mode,
+            "ok": False,
+            "returncode": -1,
+            "detail": str(exc)[:240],
+        }
+
+
+def _running_work_warning(
+    target: str,
+    beacons: dict[str, dict[str, Any]],
+) -> str | None:
+    if target == "none":
+        return None
+    b = beacons.get(target)
+    if not isinstance(b, dict):
+        return None
+    agents = b.get("running_agents") or 0
+    tests = b.get("test_slots_used") or 0
+    gradle = b.get("gradle_slots_used") or 0
+    if any(isinstance(v, (int, float)) and v > 0 for v in (agents, tests, gradle)):
+        return (
+            f"Warning: {target} currently reports active work "
+            f"(running_agents={agents}, test_slots_used={tests}, gradle_slots_used={gradle}); "
+            "running jobs are never killed and will finish naturally."
+        )
+    return None
+
+
+def cmd_interactive_set(args: argparse.Namespace) -> int:
+    try:
+        config = fleet_cfg.load_fleet_config(overlay_path=args.overlay)
+    except fleet_cfg.FleetConfigError as exc:
+        print(f"ade-fleet: {exc}", file=sys.stderr)
+        return 1
+
+    try:
+        target = fleet_state.validate_interactive_target(args.target, config=config)
+    except fleet_state.FleetStateError as exc:
+        print(f"ade-fleet: {exc}", file=sys.stderr)
+        return 2
+
+    local_host = config.detect_local_host()
+    user = getpass.getuser()
+    client = fleet_state.CoordFleetClient()
+
+    try:
+        eff = fleet_state.read_effective_interactive_state(config=config, coord_client=client)
+    except fleet_state.FleetStateError as exc:
+        print(f"ade-fleet: {exc}", file=sys.stderr)
+        return 1
+
+    cur = eff["record"]
+    prev_host_name = (
+        cur["interactive_host"]
+        if cur is not None
+        else (config.default_interactive or "none")
+    )
+    prev_hlc = cur["hlc_ms"] if cur is not None else 0
+    expected_seq = (
+        eff["nats_record"]["nats_seq"]
+        if eff["nats_record"] is not None
+        else None
+    )
+
+    candidate = fleet_state.build_state_record(
+        interactive_host=target,
+        previous_host=prev_host_name,
+        writer_host=local_host,
+        updated_by=f"{user}@{local_host}",
+        reason=args.reason or "",
+        nats_seq=0,
+        prev_hlc_ms=prev_hlc,
+    )
+
+    # Attempt NATS CAS (retry once on conflict); degrade gracefully if NATS unavailable.
+    nats_result: dict[str, Any]
+    for attempt in range(2):
+        try:
+            updated, err = client.cas_interactive_state(
+                candidate,
+                expected_seq=expected_seq,
+                nats_prefix=config.nats_prefix,
+            )
+            if updated is not None:
+                candidate = updated
+                nats_result = {"ok": True, "nats_seq": candidate["nats_seq"]}
+            else:
+                nats_result = {"ok": False, "skipped": True, "reason": err or "coord_unavailable"}
+            break
+        except fleet_state.FleetStateConflictError as exc:
+            if attempt == 1:
+                conflict_payload = {
+                    "ok": False,
+                    "error": "cas_conflict",
+                    "detail": str(exc),
+                    "nats": {"ok": False, "conflict": True, "reason": str(exc)},
+                }
+                if args.json:
+                    print(json.dumps(conflict_payload, indent=2))
+                else:
+                    print(
+                        f"ade-fleet: aborted interactive set after concurrent NATS CAS conflict ({exc}); "
+                        "local mirror and peers were not modified",
+                        file=sys.stderr,
+                    )
+                return 1
+            try:
+                refreshed = fleet_state.read_effective_interactive_state(config=config, coord_client=client)
+            except fleet_state.FleetStateError as r_exc:
+                print(f"ade-fleet: failed to refresh interactive state after conflict: {r_exc}", file=sys.stderr)
+                return 1
+            r_cur = refreshed["record"]
+            r_hlc = r_cur["hlc_ms"] if r_cur is not None else prev_hlc
+            expected_seq = (
+                refreshed["nats_record"]["nats_seq"]
+                if refreshed["nats_record"] is not None
+                else None
+            )
+            candidate = fleet_state.build_state_record(
+                interactive_host=target,
+                previous_host=r_cur["interactive_host"] if r_cur is not None else prev_host_name,
+                writer_host=local_host,
+                updated_by=f"{user}@{local_host}",
+                reason=args.reason or "",
+                nats_seq=0,
+                prev_hlc_ms=r_hlc,
+            )
+
+    try:
+        local_apply = fleet_state.apply_mirror(candidate, config=config)
+    except fleet_state.FleetStateError as exc:
+        print(f"ade-fleet: failed to write local mirror: {exc}", file=sys.stderr)
+        return 1
+
+    # Push mirror to SSH-reachable participating peers.
+    sync_results: list[dict[str, Any]] = []
+    if not args.no_sync:
+        peers = [
+            h
+            for h in config.hosts
+            if not h.excluded and h.name != local_host and h.ssh_alias
+        ]
+        if peers:
+            rec_json = json.dumps(candidate) + "\n"
+            with concurrent.futures.ThreadPoolExecutor(
+                max_workers=min(_MAX_SSH_WORKERS, len(peers))
+            ) as pool:
+                futs = [
+                    pool.submit(_ssh_push_mirror, h, rec_json, config.ssh_connect_timeout_s)
+                    for h in peers
+                ]
+                for fut in futs:
+                    sync_results.append(fut.result())
+
+    # Best-effort gui-hog thaw --all on outgoing interactive Mac.
+    thaw_result: dict[str, Any] | None = None
+    if not args.no_thaw and prev_host_name != target and prev_host_name != "none":
+        prev_cfg = config.host_by_name(prev_host_name)
+        if prev_cfg is not None and prev_cfg.os == "macos":
+            thaw_result = _thaw_outgoing_mac(prev_cfg, local_host, config.ssh_connect_timeout_s)
+
+    # Read-only warning if active work is visible on newly interactive host.
+    beacons, _, _ = _collect_beacons(config, coord_client=client, local_host=local_host)
+    warnings: list[str] = []
+    warn = _running_work_warning(target, beacons)
+    if warn:
+        warnings.append(warn)
+
+    payload = {
+        "ok": True,
+        "record": candidate,
+        "local": local_apply,
+        "nats": nats_result,
+        "ssh_sync": sync_results,
+        "thaw": thaw_result,
+        "warnings": warnings,
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    print(
+        f"interactive_host set to {candidate['interactive_host']} "
+        f"(was {candidate['previous_host']}); "
+        f"tuple=({candidate['hlc_ms']}, {candidate['nats_seq']}, {candidate['writer_host']})"
+    )
+    if nats_result.get("ok"):
+        print(f"  nats: ok (seq={nats_result['nats_seq']})")
+    else:
+        print(f"  nats: degraded ({nats_result.get('reason', 'unavailable')})")
+    for row in sync_results:
+        status = "ok" if row["ok"] else f"failed (rc={row['returncode']})"
+        print(f"  ssh {row['host']}: {status}")
+    if thaw_result is not None:
+        t_status = "ok" if thaw_result.get("ok") else f"non-fatal ({thaw_result.get('detail') or thaw_result.get('reason')})"
+        print(f"  thaw {thaw_result['host']}: {t_status}")
+    for w in warnings:
+        print(w, file=sys.stderr)
+    return 0
+
+
+def cmd_interactive_apply_mirror(args: argparse.Namespace) -> int:
+    try:
+        config = fleet_cfg.load_fleet_config(overlay_path=args.overlay)
+    except fleet_cfg.FleetConfigError as exc:
+        print(f"ade-fleet: {exc}", file=sys.stderr)
+        return 2
+
+    raw = sys.stdin.read(fleet_state.MAX_STATE_BYTES + 1)
+    if len(raw) > fleet_state.MAX_STATE_BYTES:
+        print("ade-fleet: mirror payload exceeds maximum size", file=sys.stderr)
+        return 2
+    try:
+        candidate = json.loads(raw)
+    except ValueError as exc:
+        print(f"ade-fleet: invalid mirror JSON: {exc}", file=sys.stderr)
+        return 2
+
+    try:
+        result = fleet_state.apply_mirror(candidate, config=config)
+    except fleet_state.FleetStateError as exc:
+        print(f"ade-fleet: invalid mirror record: {exc}", file=sys.stderr)
+        return 2
+
+    print(json.dumps(result))
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# status & probe subcommands
+# ---------------------------------------------------------------------------
+
+def _host_status_row(
+    host: fleet_cfg.HostConfig,
+    *,
+    interactive_host: str,
+    auth_rec: dict[str, Any] | None,
+    beacon: dict[str, Any] | None,
+    beacon_source: str | None,
+    now_utc: datetime,
+    config: fleet_cfg.FleetConfig,
+) -> dict[str, Any]:
+    if host.excluded:
+        role = "EXCLUDED"
+    elif host.name == interactive_host:
+        role = "INTERACTIVE"
+    else:
+        role = "HEADLESS"
+
+    if beacon is None:
+        valid, reason, age_s = False, "no_beacon", None
+    else:
+        valid, reason = fleet_state.validate_beacon(
+            beacon,
+            now_utc,
+            stale_s=config.beacon_stale_seconds,
+            skew_s=config.beacon_future_skew_seconds,
+        )
+        age_s = fleet_state.beacon_age_seconds(beacon, now_utc)
+
+    b = beacon if isinstance(beacon, dict) else {}
+    on_ac = b.get("on_ac_power")
+    batt = b.get("battery_pct")
+    if on_ac is True:
+        power = "AC"
+    elif on_ac is False and isinstance(batt, (int, float)):
+        power = f"batt:{int(round(batt))}%"
+    elif on_ac is False:
+        power = "batt"
+    else:
+        power = "-"
+
+    mem_avail = b.get("mem_avail_mb")
+    slice_max = b.get("slice_mem_max_mb")
+    slice_used = b.get("slice_non_reclaimable_mb")
+    slice_avail = None
+    if isinstance(slice_max, (int, float)) and isinstance(slice_used, (int, float)):
+        slice_avail = max(0.0, round(float(slice_max) - float(slice_used), 1))
+
+    admit_w = b.get("admit_workers_ok") if valid else None
+    admit_b = b.get("admit_builds_ok") if valid else None
+    if host.excluded:
+        admit = "excluded"
+    elif not valid:
+        admit = reason
+    elif admit_w and admit_b:
+        admit = "ok"
+    elif admit_w:
+        admit = "workers-only"
+    elif admit_b:
+        admit = "builds-only"
+    elif admit_w is False or admit_b is False:
+        admit = "refused"
+    else:
+        admit = "unknown"
+
+    max_agents = b.get("max_agents")
+    if max_agents is None:
+        max_agents = host.max_agents_interactive if role == "INTERACTIVE" else host.max_agents_headless
+
+    return {
+        "host": host.name,
+        "server_id": host.server_id,
+        "role": role,
+        "os": host.os,
+        "arch": host.arch,
+        "memory_cap_gb": host.memory_cap_gb,
+        "power": power,
+        "load1_per_core": b.get("load1_per_core"),
+        "mem_avail_mb": mem_avail,
+        "slice_avail_mb": slice_avail,
+        "running_agents": b.get("running_agents"),
+        "max_agents": max_agents,
+        "test_slots_used": b.get("test_slots_used"),
+        "test_slots_max": b.get("test_slots_max"),
+        "gradle_slots_used": b.get("gradle_slots_used"),
+        "gradle_slots_max": b.get("gradle_slots_max"),
+        "providers_available": b.get("providers_available") or [],
+        "beacon_source": beacon_source,
+        "beacon_age_s": age_s,
+        "beacon_valid": valid,
+        "beacon_reason": reason,
+        "admit_workers_ok": admit_w,
+        "admit_builds_ok": admit_b,
+        "refused_reasons": b.get("refused_reasons") or [],
+        "admit": admit,
+        "state_drifted": _beacon_interactive_drifted(beacon, auth_rec),
+    }
+
+
+def _print_table(headers: list[str], rows: list[list[str]]) -> None:
+    widths = [len(h) for h in headers]
+    for row in rows:
+        for i, cell in enumerate(row):
+            widths[i] = max(widths[i], len(cell))
+    fmt = "  ".join(f"{{:<{w}}}" for w in widths)
+    print(fmt.format(*headers))
+    print(fmt.format(*["-" * w for w in widths]))
+    for row in rows:
+        print(fmt.format(*row))
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    try:
+        config = fleet_cfg.load_fleet_config(overlay_path=args.overlay)
+        eff = fleet_state.read_effective_interactive_state(config=config)
+    except (fleet_cfg.FleetConfigError, fleet_state.FleetStateError) as exc:
+        print(f"ade-fleet: {exc}", file=sys.stderr)
+        return 1
+
+    now_utc = fleet_state.utc_now()
+    rec = eff["record"]
+    interactive_host = (
+        rec["interactive_host"]
+        if rec is not None
+        else (config.default_interactive or "none")
+    )
+    local_host = config.detect_local_host()
+    beacons, sources, nats_err = _collect_beacons(config, local_host=local_host)
+
+    rows = [
+        _host_status_row(
+            h,
+            interactive_host=interactive_host,
+            auth_rec=rec,
+            beacon=beacons.get(h.name),
+            beacon_source=sources.get(h.name),
+            now_utc=now_utc,
+            config=config,
+        )
+        for h in config.hosts
+    ]
+
+    payload = {
+        "enabled": config.enabled,
+        "interactive_host": interactive_host,
+        "interactive_source": eff["source"],
+        "local_host": local_host,
+        "nats_error": nats_err,
+        "hosts": rows,
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    print(
+        f"fleet: enabled={config.enabled}  interactive_host={interactive_host} ({eff['source']})  local={local_host}"
+    )
+    if not rows:
+        print("No hosts configured (site overlay ~/.config/djbclark-ade/fleet.toml absent or empty).")
+        return 0
+
+    headers = ["HOST", "ROLE", "OS/RAM", "POWER", "LOAD/C", "AVAIL_MB", "AGENTS", "SLOTS", "AGE", "ADMIT"]
+    table_rows: list[list[str]] = []
+    for r in rows:
+        ram_s = f"{int(r['memory_cap_gb'])}G" if r["memory_cap_gb"] is not None else "?"
+        os_ram = f"{r['os']}/{ram_s}"
+        load_s = f"{r['load1_per_core']:.2f}" if isinstance(r["load1_per_core"], (int, float)) else "-"
+        avail_val = r["slice_avail_mb"] if r["slice_avail_mb"] is not None else r["mem_avail_mb"]
+        avail_s = f"{int(round(avail_val))}" if isinstance(avail_val, (int, float)) else "-"
+        ra = "-" if r["running_agents"] is None else str(r["running_agents"])
+        ma = "-" if r["max_agents"] is None else str(r["max_agents"])
+        tu = "-" if r["test_slots_used"] is None else str(r["test_slots_used"])
+        tm = "-" if r["test_slots_max"] is None else str(r["test_slots_max"])
+        age_s = f"{r['beacon_age_s']:.0f}s" if isinstance(r["beacon_age_s"], (int, float)) else "-"
+        admit_s = r["admit"] + (" (drift)" if r["state_drifted"] else "")
+        table_rows.append([
+            r["host"], r["role"], os_ram, r["power"], load_s, avail_s,
+            f"{ra}/{ma}", f"{tu}/{tm}", age_s, admit_s,
+        ])
+    _print_table(headers, table_rows)
+    return 0
+
+
+def _ssh_probe_beacon(host: fleet_cfg.HostConfig, timeout_s: float) -> dict[str, Any]:
+    timeout_int = max(1, int(round(timeout_s)))
+    argv = [
+        _ssh_bin(),
+        "-o", "BatchMode=yes",
+        "-o", f"ConnectTimeout={timeout_int}",
+        str(host.ssh_alias),
+        "cat",
+        "~/.local/state/load-watch/beacon.json",
+    ]
+    try:
+        proc = subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            timeout=timeout_int + 10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"host": host.name, "ok": False, "error": str(exc)[:240], "beacon": None}
+
+    if proc.returncode != 0:
+        return {
+            "host": host.name,
+            "ok": False,
+            "error": (proc.stderr or f"exit {proc.returncode}").strip()[:240],
+            "beacon": None,
+        }
+    if len(proc.stdout.encode("utf-8")) > fleet_state.MAX_BEACON_BYTES:
+        return {"host": host.name, "ok": False, "error": "beacon_too_large", "beacon": None}
+    try:
+        obj = json.loads(proc.stdout)
+    except ValueError as exc:
+        return {"host": host.name, "ok": False, "error": f"invalid_json: {exc}", "beacon": None}
+    if not isinstance(obj, dict):
+        return {"host": host.name, "ok": False, "error": "beacon_not_object", "beacon": None}
+    return {"host": host.name, "ok": True, "error": None, "beacon": obj}
+
+
+def cmd_probe(args: argparse.Namespace) -> int:
+    try:
+        config = fleet_cfg.load_fleet_config(overlay_path=args.overlay)
+    except fleet_cfg.FleetConfigError as exc:
+        print(f"ade-fleet: {exc}", file=sys.stderr)
+        return 1
+
+    now_utc = fleet_state.utc_now()
+    local_host = config.detect_local_host()
+    beacons, sources, nats_err = _collect_beacons(config, local_host=local_host)
+    ssh_refresh: dict[str, dict[str, Any]] = {}
+
+    if args.refresh:
+        peers = [
+            h
+            for h in config.hosts
+            if not h.excluded and h.name != local_host and h.ssh_alias
+        ]
+        if peers:
+            with concurrent.futures.ThreadPoolExecutor(
+                max_workers=min(_MAX_SSH_WORKERS, len(peers))
+            ) as pool:
+                futs = [
+                    pool.submit(_ssh_probe_beacon, h, config.ssh_connect_timeout_s)
+                    for h in peers
+                ]
+                for fut in futs:
+                    res = fut.result()
+                    hname = res["host"]
+                    ssh_refresh[hname] = {"ok": res["ok"], "error": res["error"]}
+                    if res["ok"] and isinstance(res["beacon"], dict):
+                        beacons[hname] = res["beacon"]
+                        sources[hname] = "ssh"
+                        with contextlib.suppress(fleet_state.FleetStateError):
+                            fleet_state.write_cached_beacon(hname, res["beacon"])
+
+    results: list[dict[str, Any]] = []
+    for h in config.hosts:
+        b = beacons.get(h.name)
+        if b is None:
+            valid, reason, age_s = False, "no_beacon", None
+        else:
+            valid, reason = fleet_state.validate_beacon(
+                b,
+                now_utc,
+                stale_s=config.beacon_stale_seconds,
+                skew_s=config.beacon_future_skew_seconds,
+            )
+            age_s = fleet_state.beacon_age_seconds(b, now_utc)
+        results.append({
+            "host": h.name,
+            "excluded": h.excluded,
+            "source": sources.get(h.name),
+            "valid": valid,
+            "reason": reason,
+            "age_s": age_s,
+            "ssh_refresh": ssh_refresh.get(h.name),
+            "beacon": b,
+        })
+
+    payload = {
+        "refreshed": bool(args.refresh),
+        "nats_error": nats_err,
+        "hosts": results,
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    if not results:
+        print("No hosts configured.")
+        return 0
+
+    headers = ["HOST", "SOURCE", "VALID", "REASON", "AGE"]
+    trows = [
+        [
+            r["host"],
+            r["source"] or "-",
+            "yes" if r["valid"] else "no",
+            r["reason"],
+            f"{r['age_s']:.0f}s" if isinstance(r["age_s"], (int, float)) else "-",
+        ]
+        for r in results
+    ]
+    _print_table(headers, trows)
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# gc subcommand (build shadows TTL + flock; worktrees full ade-tidy safety gate)
+# ---------------------------------------------------------------------------
+
+def _gc_build_shadows(
+    cache_dir: Path,
+    *,
+    ttl_days: int,
+    dry_run: bool,
+    now_epoch: float,
+) -> list[dict[str, Any]]:
+    results: list[dict[str, Any]] = []
+    if not cache_dir.exists():
+        return results
+    try:
+        cst = os.lstat(cache_dir)
+    except OSError:
+        return results
+    if stat.S_ISLNK(cst.st_mode) or not stat.S_ISDIR(cst.st_mode):
+        return results
+
+    ttl_s = float(ttl_days) * 86400.0
+    for origin_entry in sorted(cache_dir.iterdir()):
+        if origin_entry.name.startswith(".") or origin_entry.name == "_mirrors":
+            continue
+        try:
+            ost = os.lstat(origin_entry)
+        except OSError:
+            continue
+        if stat.S_ISLNK(ost.st_mode) or not stat.S_ISDIR(ost.st_mode):
+            continue
+
+        for shadow in sorted(origin_entry.iterdir()):
+            if shadow.name.startswith(".") or shadow.name.endswith(".lock"):
+                continue
+            try:
+                sst = os.lstat(shadow)
+            except OSError:
+                continue
+            if stat.S_ISLNK(sst.st_mode) or not stat.S_ISDIR(sst.st_mode):
+                continue
+
+            lock_path = origin_entry / f"{shadow.name}.lock"
+            mtime = sst.st_mtime
+            lock_exists = False
+            with contextlib.suppress(OSError):
+                lst = os.lstat(lock_path)
+                if stat.S_ISREG(lst.st_mode):
+                    lock_exists = True
+                    mtime = max(mtime, lst.st_mtime)
+            age_s = now_epoch - mtime
+            age_days = round(age_s / 86400.0, 2)
+            if age_s < ttl_s:
+                results.append({
+                    "kind": "build_shadow",
+                    "path": str(shadow),
+                    "action": "kept",
+                    "reason": "fresh",
+                    "age_days": age_days,
+                })
+                continue
+
+            if dry_run and not lock_exists:
+                results.append({
+                    "kind": "build_shadow",
+                    "path": str(shadow),
+                    "action": "would_prune",
+                    "reason": "expired",
+                    "age_days": age_days,
+                })
+                continue
+
+            base_flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+            flags = base_flags if dry_run else (os.O_CREAT | base_flags)
+            try:
+                fd = os.open(lock_path, flags, 0o600)
+            except FileNotFoundError:
+                if dry_run:
+                    results.append({
+                        "kind": "build_shadow",
+                        "path": str(shadow),
+                        "action": "would_prune",
+                        "reason": "expired",
+                        "age_days": age_days,
+                    })
+                    continue
+                raise
+            except OSError as exc:
+                results.append({
+                    "kind": "build_shadow",
+                    "path": str(shadow),
+                    "action": "skipped",
+                    "reason": f"lock_open_error:{exc.errno}",
+                    "age_days": age_days,
+                })
+                continue
+            try:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError as exc:
+                    if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+                        results.append({
+                            "kind": "build_shadow",
+                            "path": str(shadow),
+                            "action": "skipped",
+                            "reason": "locked",
+                            "age_days": age_days,
+                        })
+                        continue
+                    raise
+                try:
+                    # Re-check age under lock to avoid TOCTOU with a just-finished build.
+                    fresh_mtime = os.lstat(shadow).st_mtime
+                    if (now_epoch - fresh_mtime) < ttl_s:
+                        results.append({
+                            "kind": "build_shadow",
+                            "path": str(shadow),
+                            "action": "kept",
+                            "reason": "fresh",
+                            "age_days": round((now_epoch - fresh_mtime) / 86400.0, 2),
+                        })
+                        continue
+                    if dry_run:
+                        results.append({
+                            "kind": "build_shadow",
+                            "path": str(shadow),
+                            "action": "would_prune",
+                            "reason": "expired",
+                            "age_days": age_days,
+                        })
+                    else:
+                        shutil.rmtree(shadow)
+                        results.append({
+                            "kind": "build_shadow",
+                            "path": str(shadow),
+                            "action": "pruned",
+                            "reason": "expired",
+                            "age_days": age_days,
+                        })
+                finally:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+    return results
+
+
+def _report_done_acked(report: Path) -> bool:
+    """Verify report ends in DONE, is not blocked/working, and has valid .done + .done.ack."""
+    try:
+        with report.open("rb") as fh:
+            head = fh.read(4096).decode("utf-8", "replace")
+            fh.seek(0, os.SEEK_END)
+            fh.seek(max(0, fh.tell() - 4096))
+            tail = fh.read(4096).decode("utf-8", "replace")
+        r_m = report.stat().st_mtime
+    except OSError:
+        return False
+    hlines = [ln.strip() for ln in head.splitlines() if ln.strip()][:5]
+    tlines = [ln.strip() for ln in tail.splitlines() if ln.strip()]
+    if any(_REPORT_BAD_RE.match(ln) for ln in hlines + tlines):
+        return False
+    if not tlines or tlines[-1] != "DONE":
+        return False
+    done = Path(f"{report}.done")
+    ack = Path(f"{done}.ack")
+    try:
+        d_m = done.stat().st_mtime
+        a_m = ack.stat().st_mtime
+    except OSError:
+        return False
+    return (r_m <= d_m + 1.0) and (a_m + 1.0 >= d_m)
+
+
+def _has_done_ack_for_worktree(wt_real: str, reports_dir: Path) -> bool:
+    if not reports_dir.is_dir():
+        return False
+    for root_str, _dirs, files in os.walk(reports_dir):
+        root = Path(root_str)
+        for fname in files:
+            if fname.endswith(".remote.json"):
+                sidecar = root / fname
+                try:
+                    meta = json.loads(sidecar.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                if not isinstance(meta, dict):
+                    continue
+                for key in ("remoteWorktree", "localWorktree", "worktree"):
+                    val = meta.get(key)
+                    if isinstance(val, str) and os.path.realpath(val) == wt_real:
+                        for rkey in ("remoteReportPath", "localReportPath", "reportPath"):
+                            rpath = meta.get(rkey)
+                            if isinstance(rpath, str) and _report_done_acked(Path(rpath)):
+                                return True
+                        rep = sidecar.with_name(fname[: -len(".remote.json")])
+                        if _report_done_acked(rep):
+                            return True
+            elif fname.endswith(".done.ack"):
+                rep = root / fname[: -len(".done.ack")]
+                if not rep.is_file() or not _report_done_acked(rep):
+                    continue
+                try:
+                    with rep.open("rb") as fh:
+                        sample = fh.read(32768).decode("utf-8", "replace")
+                except OSError:
+                    continue
+                if re.search(rf"(?<![/\w.-]){re.escape(wt_real)}(?![/\w.-])", sample):
+                    return True
+    return False
+
+
+def _live_paseo_cwds() -> tuple[list[str] | None, str | None]:
+    """Return realpaths of cwds of all non-archived Paseo agents, or (None, error) fail-closed."""
+    try:
+        proc = subprocess.run(
+            [_paseo_bin(), "ls", "-g", "--background", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, f"paseo_unavailable:{exc}"
+    if proc.returncode != 0:
+        return None, f"paseo_exit:{proc.returncode}"
+    try:
+        data = json.loads(proc.stdout)
+    except ValueError as exc:
+        return None, f"paseo_bad_json:{exc}"
+    agents = data if isinstance(data, list) else (data.get("agents") if isinstance(data, dict) else None)
+    if not isinstance(agents, list):
+        return None, "paseo_unexpected_shape"
+    cwds: list[str] = []
+    for ag in agents:
+        if not isinstance(ag, dict):
+            continue
+        if ag.get("archived") is True:
+            continue
+        cwd = ag.get("cwd")
+        if isinstance(cwd, str) and cwd:
+            cwds.append(os.path.realpath(cwd))
+    return cwds, None
+
+
+def _resolve_worktree_remote(wt: Path) -> str:
+    git = _git_bin()
+    br_proc = subprocess.run(
+        [git, "-C", str(wt), "symbolic-ref", "--short", "HEAD"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    branch = br_proc.stdout.strip() if br_proc.returncode == 0 else ""
+    candidates = []
+    if branch:
+        candidates.append(f"branch.{branch}.pushRemote")
+    candidates.extend(["remote.pushDefault", "bgoffload.remote"])
+    for key in candidates:
+        p = subprocess.run(
+            [git, "-C", str(wt), "config", "--get", key],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if p.returncode == 0 and p.stdout.strip():
+            return p.stdout.strip()
+    return "origin"
+
+
+def _gc_worker_worktrees(
+    roots: list[Path],
+    *,
+    dry_run: bool,
+) -> list[dict[str, Any]]:
+    candidates: list[Path] = []
+    for root in roots:
+        if not root.is_dir():
+            continue
+        try:
+            entries = sorted(root.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            if not entry.name.endswith("-wt"):
+                continue
+            try:
+                est = os.lstat(entry)
+                git_marker = os.lstat(entry / ".git")
+            except OSError:
+                continue
+            # Only linked worktrees (where .git is a regular file, never a primary checkout).
+            if stat.S_ISLNK(est.st_mode) or not stat.S_ISDIR(est.st_mode):
+                continue
+            if stat.S_ISLNK(git_marker.st_mode) or not stat.S_ISREG(git_marker.st_mode):
+                continue
+            candidates.append(entry)
+
+    if not candidates:
+        return []
+
+    # Load active claims once (fail-closed if unreadable).
+    try:
+        active_claims = ade_claims.list_claims("active", strict=True)
+        claim_paths = {
+            os.path.realpath(c["path"])
+            for c in active_claims
+            if isinstance(c, dict) and isinstance(c.get("path"), str)
+        }
+        claims_err = None
+    except Exception as exc:  # noqa: BLE001 - fail closed if claim registry is corrupt
+        claim_paths = set()
+        claims_err = f"claims_unreadable:{exc}"
+
+    live_cwds, paseo_err = _live_paseo_cwds()
+    reports_dir = _reports_dir()
+    git = _git_bin()
+    results: list[dict[str, Any]] = []
+
+    for wt in candidates:
+        wt_real = os.path.realpath(wt)
+        if claims_err is not None:
+            results.append({"kind": "worktree", "path": str(wt), "action": "skipped", "reason": claims_err})
+            continue
+        if wt_real in claim_paths:
+            results.append({"kind": "worktree", "path": str(wt), "action": "skipped", "reason": "active_claim"})
+            continue
+        if paseo_err is not None or live_cwds is None:
+            results.append({
+                "kind": "worktree",
+                "path": str(wt),
+                "action": "skipped",
+                "reason": paseo_err or "paseo_unavailable",
+            })
+            continue
+        if any(c == wt_real or c.startswith(wt_real + os.sep) for c in live_cwds):
+            results.append({"kind": "worktree", "path": str(wt), "action": "skipped", "reason": "live_agent"})
+            continue
+
+        # Gate 1: clean git status --porcelain --ignored=matching (preserve non-cache ignored local artifacts!)
+        st_proc = subprocess.run(
+            [git, "-C", str(wt), "status", "--porcelain", "--ignored=matching"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        if st_proc.returncode != 0:
+            results.append({"kind": "worktree", "path": str(wt), "action": "skipped", "reason": "git_status_failed"})
+            continue
+        _DISPOSABLE_IGNORED = frozenset({
+            ".venv", "node_modules", "target", "__pycache__", ".pytest_cache",
+            ".ruff_cache", ".mypy_cache", ".gradle", ".DS_Store",
+        })
+        dirty = False
+        ignored_keep = False
+        for line in st_proc.stdout.splitlines():
+            if not line.strip():
+                continue
+            if line.startswith("!! "):
+                rel = line[3:].strip().rstrip("/")
+                first_part = rel.split("/", 1)[0]
+                if first_part not in _DISPOSABLE_IGNORED:
+                    ignored_keep = True
+            else:
+                dirty = True
+        if dirty:
+            results.append({"kind": "worktree", "path": str(wt), "action": "skipped", "reason": "dirty_worktree"})
+            continue
+        if ignored_keep:
+            results.append({"kind": "worktree", "path": str(wt), "action": "skipped", "reason": "ignored_local_artifacts"})
+            continue
+
+        # Gate 4: .done.ack present
+        if not _has_done_ack_for_worktree(wt_real, reports_dir):
+            results.append({"kind": "worktree", "path": str(wt), "action": "skipped", "reason": "missing_done_ack"})
+            continue
+
+        # Gate 5: HEAD confirmed on remote via git ls-remote
+        head_proc = subprocess.run(
+            [git, "-C", str(wt), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        head_sha = head_proc.stdout.strip()
+        if head_proc.returncode != 0 or not _HEX40_RE.fullmatch(head_sha):
+            results.append({"kind": "worktree", "path": str(wt), "action": "skipped", "reason": "head_unreadable"})
+            continue
+        remote = _resolve_worktree_remote(wt)
+        if not remote or remote.startswith("-") or any(c.isspace() for c in remote):
+            results.append({
+                "kind": "worktree",
+                "path": str(wt),
+                "action": "skipped",
+                "reason": "invalid_remote_name",
+            })
+            continue
+        ls_proc = subprocess.run(
+            [git, "-C", str(wt), "ls-remote", "--", remote],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        remote_shas = {
+            line.split("\t", 1)[0].strip()
+            for line in ls_proc.stdout.splitlines()
+            if "\t" in line
+        }
+        if ls_proc.returncode != 0 or head_sha not in remote_shas:
+            results.append({
+                "kind": "worktree",
+                "path": str(wt),
+                "action": "skipped",
+                "reason": "head_not_on_remote",
+            })
+            continue
+
+        if dry_run:
+            results.append({
+                "kind": "worktree",
+                "path": str(wt),
+                "action": "would_prune",
+                "reason": "verified_safe",
+                "head": head_sha,
+                "remote": remote,
+            })
+            continue
+
+        common_proc = subprocess.run(
+            [git, "-C", str(wt), "rev-parse", "--git-common-dir"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if common_proc.returncode != 0 or not common_proc.stdout.strip():
+            results.append({"kind": "worktree", "path": str(wt), "action": "skipped", "reason": "common_dir_failed"})
+            continue
+        common_dir = Path(common_proc.stdout.strip())
+        if not common_dir.is_absolute():
+            common_dir = (wt / common_dir).resolve()
+        main_repo = common_dir.parent
+        rm_proc = subprocess.run(
+            [git, "-C", str(main_repo), "worktree", "remove", str(wt)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        if rm_proc.returncode == 0:
+            results.append({
+                "kind": "worktree",
+                "path": str(wt),
+                "action": "pruned",
+                "reason": "verified_safe",
+                "head": head_sha,
+                "remote": remote,
+            })
+        else:
+            results.append({
+                "kind": "worktree",
+                "path": str(wt),
+                "action": "error",
+                "reason": (rm_proc.stderr or f"exit {rm_proc.returncode}").strip()[:240],
+            })
+
+    return results
+
+
+def cmd_gc(args: argparse.Namespace) -> int:
+    try:
+        config = fleet_cfg.load_fleet_config(overlay_path=args.overlay)
+    except fleet_cfg.FleetConfigError as exc:
+        print(f"ade-fleet: {exc}", file=sys.stderr)
+        return 1
+
+    ttl_days = args.days if args.days is not None else config.build_shadow_ttl_days
+    if ttl_days < 1:
+        print("ade-fleet: --days must be >= 1", file=sys.stderr)
+        return 2
+
+    cache_dir = _build_cache_dir()
+    shadows = _gc_build_shadows(
+        cache_dir, ttl_days=ttl_days, dry_run=bool(args.dry_run), now_epoch=time.time()
+    )
+
+    if args.worktree_root:
+        wt_roots = [Path(p).expanduser() for p in args.worktree_root]
+    else:
+        local_cfg = config.host_by_name(config.detect_local_host())
+        wt_roots = [Path(p).expanduser() for p in (local_cfg.repo_roots if local_cfg else ())]
+
+    worktrees = _gc_worker_worktrees(wt_roots, dry_run=bool(args.dry_run))
+    payload = {
+        "dry_run": bool(args.dry_run),
+        "ttl_days": ttl_days,
+        "build_cache_dir": str(cache_dir),
+        "build_shadows": shadows,
+        "worktrees": worktrees,
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    all_items = shadows + worktrees
+    if not all_items:
+        print("ade-fleet gc: nothing to inspect")
+        return 0
+    for item in all_items:
+        print(f"{item['kind']:12s}  {item['action']:11s}  {item['reason']:20s}  {item['path']}")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# check-repo subcommand
+# ---------------------------------------------------------------------------
+
+def cmd_check_repo(args: argparse.Namespace) -> int:
+    repo_dir = Path(args.repo).expanduser()
+    if not repo_dir.exists() or not repo_dir.is_dir():
+        msg = f"{repo_dir}: directory does not exist"
+        if args.json:
+            print(json.dumps({"ok": False, "repo": str(repo_dir), "error": msg}, indent=2))
+        else:
+            print(f"ade-fleet check-repo: {msg}", file=sys.stderr)
+        return 2
+
+    known_caps: frozenset[str] | None = None
+    with contextlib.suppress(fleet_cfg.FleetConfigError):
+        cfg = fleet_cfg.load_fleet_config(overlay_path=args.overlay)
+        if cfg.hosts:
+            known_caps = cfg.all_capabilities()
+
+    try:
+        repo_cfg = fleet_cfg.load_repo_fleet_config(repo_dir, known_capabilities=known_caps)
+    except fleet_cfg.FleetConfigError as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "repo": str(repo_dir), "error": str(exc)}, indent=2))
+        else:
+            print(f"ade-fleet check-repo: invalid: {exc}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        print(json.dumps({"ok": True, "repo": str(repo_dir), **repo_cfg}, indent=2))
+        return 0
+
+    if not repo_cfg["present"]:
+        print(f"{repo_dir}: no .ade/fleet.toml (using fleet defaults)")
+    else:
+        print(
+            f"{repo_dir}: valid .ade/fleet.toml "
+            f"(worker_os={repo_cfg['worker_os']}, build_os={repo_cfg['build_os']}, "
+            f"max_untracked_file_mib={repo_cfg['max_untracked_file_mib']})"
+        )
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# frontier subcommand (Phase 2B: migrate local frontier ledger -> NATS CAS)
+# ---------------------------------------------------------------------------
+
+def cmd_frontier_migrate(args: argparse.Namespace) -> int:
+    import ade_frontier_reservations as afr  # noqa: PLC0415
+
+    ledger_path = Path(args.ledger).expanduser() if args.ledger else None
+    try:
+        res = afr.migrate_local_to_nats(
+            path=ledger_path,
+            dry_run=bool(args.dry_run),
+            allow_settling=bool(args.allow_settling),
+        )
+    except afr.Refused as exc:
+        payload = {"ok": False, "status": "refused", "error": str(exc)}
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print(f"ade-fleet frontier migrate: REFUSED: {exc}", file=sys.stderr)
+        return 75
+    except (afr.LedgerError, ValueError, OSError) as exc:
+        payload = {"ok": False, "status": "error", "error": str(exc)}
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print(f"ade-fleet frontier migrate: ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        print(json.dumps(res, indent=2))
+        return 0
+
+    st = res["status"]
+    if st == "already_clean":
+        print(f"ade-fleet frontier migrate: local ledger {res['local_ledger']} already absent/clean")
+    elif st == "dry_run":
+        print(
+            f"ade-fleet frontier migrate (dry-run): would merge {len(res['merged_watermarks'])} watermark(s) "
+            f"and {len(res['migrated_rows'])} settling row(s) into NATS, archiving {res['local_ledger']} -> {res['archived_local_path']}"
+        )
+    else:
+        print(
+            f"ade-fleet frontier migrate: migrated {len(res['merged_watermarks'])} watermark(s) and "
+            f"{len(res['migrated_rows'])} settling row(s) to NATS seq={res['nats_seq']}; "
+            f"archived local ledger to {res['archived_local_path']}"
+        )
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# CLI entrypoint
+# ---------------------------------------------------------------------------
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        prog="ade-fleet",
+        description="Inspect and manage cross-host ADE fleet state, probes, gc, and repo config.",
+    )
+    ap.add_argument(
+        "--overlay",
+        type=Path,
+        default=None,
+        help="Optional path to site overlay TOML (defaults to ~/.config/djbclark-ade/fleet.toml or ADE_FLEET_OVERLAY)",
+    )
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_int = sub.add_parser("interactive", help="inspect or switch the manual interactive host")
+    isub = p_int.add_subparsers(dest="interactive_cmd", required=True)
+
+    p_ishow = isub.add_parser("show", help="show current interactive host and mirror drift")
+    p_ishow.add_argument("--json", action="store_true")
+    p_ishow.set_defaults(func=cmd_interactive_show)
+
+    p_iset = isub.add_parser("set", help="switch interactive host (manual operator action only)")
+    p_iset.add_argument("target", help="target interactive host name (e.g. bigmac, mac) or 'none'")
+    p_iset.add_argument("--reason", default="", help="short reason recorded in state")
+    p_iset.add_argument("--no-sync", action="store_true", help="skip SSH mirror push to peers")
+    p_iset.add_argument("--no-thaw", action="store_true", help="skip gui-hog thaw --all on outgoing Mac")
+    p_iset.add_argument("--json", action="store_true")
+    p_iset.set_defaults(func=cmd_interactive_set)
+
+    p_iapply = isub.add_parser("_apply-mirror", help="apply interactive-host mirror JSON from stdin")
+    p_iapply.set_defaults(func=cmd_interactive_apply_mirror)
+
+    p_status = sub.add_parser("status", help="show unified fleet host status from local and cached beacons")
+    p_status.add_argument("--json", action="store_true")
+    p_status.set_defaults(func=cmd_status)
+
+    p_probe = sub.add_parser("probe", help="inspect fleet beacons (bounded SSH fallback only with --refresh)")
+    p_probe.add_argument("--refresh", action="store_true", help="fetch fresh beacons from SSH-reachable peers")
+    p_probe.add_argument("--json", action="store_true")
+    p_probe.set_defaults(func=cmd_probe)
+
+    p_gc = sub.add_parser("gc", help="prune expired build shadows and strictly verified worker worktrees")
+    p_gc.add_argument("--days", type=int, default=None, help="build shadow TTL in days (default from config)")
+    p_gc.add_argument("--dry-run", action="store_true", help="report what would be pruned without deleting")
+    p_gc.add_argument(
+        "--worktree-root",
+        action="append",
+        default=[],
+        help="directory to scan for *-wt linked worktrees (repeatable; defaults to local host repo_roots)",
+    )
+    p_gc.add_argument("--json", action="store_true")
+    p_gc.set_defaults(func=cmd_gc)
+
+    p_chk = sub.add_parser("check-repo", help="strictly validate optional .ade/fleet.toml in a repository")
+    p_chk.add_argument("--repo", required=True, help="path to target repository directory")
+    p_chk.add_argument("--json", action="store_true")
+    p_chk.set_defaults(func=cmd_check_repo)
+
+    p_fr = sub.add_parser("frontier", help="manage shared NATS frontier reservation ledger migration")
+    fsub = p_fr.add_subparsers(dest="frontier_cmd", required=True)
+    p_fmig = fsub.add_parser("migrate", help="migrate local frontier ledger watermarks/settling rows to NATS CAS")
+    p_fmig.add_argument("--dry-run", action="store_true", help="inspect migration plan without writing NATS or archiving")
+    p_fmig.add_argument("--allow-settling", action="store_true", help="carry local settling rows into NATS instead of refusing")
+    p_fmig.add_argument("--ledger", default=None, help="override path to local frontier-reservations.json")
+    p_fmig.add_argument("--json", action="store_true")
+    p_fmig.set_defaults(func=cmd_frontier_migrate)
+
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = build_parser()
+    args = ap.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
