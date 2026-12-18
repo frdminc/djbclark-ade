@@ -1145,7 +1145,7 @@ def add_footer_values(rest: list[str], values: dict[str, str], created: bool = F
     return [*rest[:-1], f"{rest[-1]}\n\n{line}"]
 
 
-def add_progress_footer(rest: list[str], lead: str, ticket: str | None) -> list[str]:
+def add_progress_footer(rest: list[str], lead: str, ticket: str) -> list[str]:
     """Use the lead's Paseo record, never the launching shell or the worker's cwd."""
     state = state_file(lead) or {}
     workspace = state.get("workspaceId")
@@ -1155,16 +1155,14 @@ def add_progress_footer(rest: list[str], lead: str, ticket: str | None) -> list[
         and isinstance(worktree, str) and os.path.isabs(worktree)
         and not has_control_char(worktree)
     ):
-        if ticket:
-            sys.stderr.write("ade-worker-run: Progress ticket updates unavailable: lead workspace or worktree unknown\n")
+        sys.stderr.write("ade-worker-run: Progress ticket updates unavailable: lead workspace or worktree unknown\n")
         return rest
 
-    destination = f"Lead Progress destination: PASEO_WORKSPACE_ID={workspace}, worktree {shlex.quote(worktree)}."
-    if ticket:
-        destination += (
-            f" Assigned Progress ticket: {ticket}. Run the footer's updates with this command prefix:\n"
-            f"(cd {shlex.quote(worktree)} && PASEO_WORKSPACE_ID={workspace} paseo-progress ticket update {ticket} <flags>)"
-        )
+    destination = (
+        f"Lead Progress destination: PASEO_WORKSPACE_ID={workspace}, worktree {shlex.quote(worktree)}."
+        f" Assigned Progress ticket: {ticket}. Run the footer's updates with this command prefix:\n"
+        f"(cd {shlex.quote(worktree)} && PASEO_WORKSPACE_ID={workspace} paseo-progress ticket update {ticket} <flags>)"
+    )
     return [*rest[:-1], f"{rest[-1]}\n\n{destination}"]
 
 
@@ -2066,6 +2064,9 @@ def _launch(opts, rest: list[str], paseo_env_stack: contextlib.ExitStack) -> int
     progress_ticket = getattr(opts, "progress_ticket", None)
     if progress_ticket is not None and not re.fullmatch(r"T[0-9]+", progress_ticket):
         raise Refused("--progress-ticket must be a Progress ticket ID such as T01")
+    if progress_ticket and opts.no_footer:
+        sys.stderr.write("ade-worker-run: ignoring --progress-ticket because --no-footer was passed\n")
+        progress_ticket = None
     coord_mod = None
     lead_role = None
     coord_msg_id = None
@@ -2248,8 +2249,11 @@ def _launch(opts, rest: list[str], paseo_env_stack: contextlib.ExitStack) -> int
             msg_id=coord_msg_id,
             defer_wake_to_sync=bool(getattr(opts, "defer_wake_to_sync", False)),
         )
-        if not lead_server_id:
-            rest = add_progress_footer(rest, lead, progress_ticket)
+        if progress_ticket:
+            if lead_server_id:
+                sys.stderr.write("ade-worker-run: ignoring --progress-ticket for a remote lead; update it from the lead\n")
+            else:
+                rest = add_progress_footer(rest, lead, progress_ticket)
     worktree = opts.worktree or (cwd if opts.cwd and wsn.linked_worktree(cwd) else None)  # named in the tab, never used as a path
     raw_claim_path = (os.path.realpath(check_path_text("--worktree", os.path.expanduser(opts.worktree)))
                       if opts.worktree else (cwd if opts.cwd and wsn.linked_worktree(cwd) else None))

@@ -1139,12 +1139,19 @@ def test_footer_line_is_appended_to_the_brief_once(env):
     assert (ROOT / "docs/dispatch-footer.md").is_file() and str(ROOT) in FOOTER_LINE  # an absolute path from the repo root
 
 
-@pytest.mark.parametrize("ticket", [None, "T03"])
-def test_footer_names_lead_progress_destination(env, ticket):
+@pytest.mark.parametrize(
+    ("ticket", "path", "quoted"),
+    [
+        (None, "/repo/lead worktree", "'/repo/lead worktree'"),
+        ("T03", "/repo/lead worktree", "'/repo/lead worktree'"),
+        ("T03", "/repo/lead's $(touch marker)", """'/repo/lead'"'"'s $(touch marker)'"""),
+    ],
+)
+def test_footer_names_lead_progress_destination(env, ticket, path, quoted):
     env.state(LEAD, LEAD_WKS)
     state_path = env.home / "agents/proj" / f"{LEAD}.json"
     state = json.loads(state_path.read_text())
-    state_path.write_text(json.dumps({**state, "cwd": "/repo/lead worktree"}))
+    state_path.write_text(json.dumps({**state, "cwd": path}))
     extra = ["--progress-ticket", ticket] if ticket else []
     result = env.run(
         "--lead", LEAD, "--slice", "a", "--cwd", "/repo",
@@ -1152,19 +1159,46 @@ def test_footer_names_lead_progress_destination(env, ticket):
     )
     assert result.returncode == 0, result.stderr
     brief = run_argv(env)[-1]
-    expected = (
-        f"BRIEF\n\n{ftail(env, 'a')}\n\nLead Progress destination: "
-        f"PASEO_WORKSPACE_ID={LEAD_WKS}, worktree '/repo/lead worktree'."
-    )
-    assert brief.startswith(expected)
+    expected = f"BRIEF\n\n{ftail(env, 'a')}"
     if ticket:
+        assert brief.startswith(
+            f"{expected}\n\nLead Progress destination: "
+            f"PASEO_WORKSPACE_ID={LEAD_WKS}, worktree {quoted}."
+        )
         assert f"Assigned Progress ticket: {ticket}." in brief
         assert (
-            f"(cd '/repo/lead worktree' && PASEO_WORKSPACE_ID={LEAD_WKS} "
+            f"(cd {quoted} && PASEO_WORKSPACE_ID={LEAD_WKS} "
             f"paseo-progress ticket update {ticket} <flags>)"
         ) in brief
     else:
         assert brief == expected
+
+
+def test_bad_progress_ticket_is_rejected_before_launch(env):
+    result = env.run(
+        "--lead", LEAD, "--slice", "a", "--cwd", "/repo",
+        "--progress-ticket", "T1;x", "--", "--no-wait", "BRIEF",
+    )
+    assert result.returncode == 1
+    assert "--progress-ticket must be a Progress ticket ID" in result.stderr
+    assert not env.calls()
+
+
+@pytest.mark.parametrize(
+    ("extra", "reason"),
+    [
+        (["--no-footer"], "because --no-footer was passed"),
+        (["--on-behalf-of-lead", "--lead-server-id", "srv_remote"], "for a remote lead"),
+    ],
+)
+def test_ignored_progress_ticket_reports_why(env, extra, reason):
+    result = env.run(
+        "--lead", LEAD, "--slice", "a", "--cwd", "/repo",
+        "--progress-ticket", "T03", *extra, "--", "--no-wait", "BRIEF",
+    )
+    assert result.returncode == 0, result.stderr
+    assert f"ignoring --progress-ticket {reason}" in result.stderr
+    assert "Lead Progress destination" not in run_argv(env)[-1]
 
 
 def test_progress_ticket_without_lead_destination_keeps_delivery_footer(env):
