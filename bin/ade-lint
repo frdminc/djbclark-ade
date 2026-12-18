@@ -53,6 +53,9 @@ def run_language(name: str, root: Path, tracked: list[str], list_only: bool, end
         module = importlib.import_module(f"ade_lint.lang_{name}")
         files = module.select(root, tracked)
         if list_only:
+            null = end == "\0"
+            for rel in files:
+                core.check_list_path(rel, null=null)
             for rel in files:
                 sys.stdout.write(f"{name}\t{rel}{end}")
             return core.CLEAN

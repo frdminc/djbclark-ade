@@ -189,3 +189,59 @@ def test_info_process_failures_remain_visible(tmp_path, fake_shellcheck, monkeyp
     monkeypatch.setenv("FAKE_INFO_JSON", report)
     assert _lint(make_repo(tmp_path / "repo", {"a.sh": ""})) == core.FAILED
     assert "ShellCheck info pass could not check" in capsys.readouterr().err
+
+
+def test_env_split_string_shebangs_with_operand_options(tmp_path, capsys):
+    files = {
+        "unset_short": "#!/usr/bin/env -S -u NAME bash\n",
+        "unset_attached": "#!/usr/bin/env -S -uNAME bash\n",
+        "unset_long": "#!/usr/bin/env -S --unset NAME bash\n",
+        "unset_eq": "#!/usr/bin/env -S --unset=NAME bash\n",
+        "chdir_combo": '#!/usr/bin/env -S -C /tmp -u FOO --chdir=/var -i BAR="a b" /bin/sh -eu\n',
+        "bsd_path": "#!/usr/bin/env -S -P /usr/local/bin dash\n",
+        "combined_is": "#!/usr/bin/env -iS -u NAME bash\n",
+        "attached_s": "#!/usr/bin/env -S-u NAME bash\n",
+        "end_opts": "#!/usr/bin/env -S -- bash\n",
+        "end_opts_assign": "#!/usr/bin/env -- FOO=1 sh\n",
+        "dash_ignore": "#!/usr/bin/env - bash\n",
+        "no_cmd_after_unset": "#!/usr/bin/env -S -u bash\n",
+        "zsh_after_unset": "#!/usr/bin/env -S -u bash zsh\n",
+        "opt_after_end": "#!/usr/bin/env -S -- -u bash\n",
+        "python_with_u": "#!/usr/bin/env -S python3 -u bash\n",
+        "unknown_opt": "#!/usr/bin/env -S -Z bash\n",
+    }
+    repo = make_repo(tmp_path / "repo", files)
+    assert _lint(repo, "--list") == core.CLEAN
+    assert capsys.readouterr().out.splitlines() == [
+        f"shell\t{rel}" for rel in (
+            "attached_s", "bsd_path", "chdir_combo", "combined_is", "dash_ignore",
+            "end_opts", "end_opts_assign", "unset_attached", "unset_eq", "unset_long", "unset_short",
+        )
+    ]
+
+
+def test_warning_pass_scrubs_workflow_commands_and_control_characters(tmp_path, monkeypatch, capfd):
+    directory = tmp_path / "tools"
+    _script(directory / "shellcheck", """if [ "$1" = --version ]; then exit 0; fi
+if [ "$3" = info ]; then printf '[]\\n'; exit 0; fi
+printf 'In a.sh line 2:\\n'
+printf '::error title=spoof::injected; rm $(ls)\\n'
+printf '  ::warning::indented spoof\\n'
+printf '##[error]legacy spoof\\n'
+printf '\\033[31mred\\007\\342\\200\\256bidi\\n'
+printf '                                 ^---^ SC2046 (warning): Quote this.\\n'
+exit 1
+""")
+    _real_lookup(monkeypatch, str(directory))
+    repo = make_repo(tmp_path / "repo", {"a.sh": "#!/bin/sh\nrm $(ls)\n"})
+    assert _lint(repo) == core.FINDINGS
+    out = capfd.readouterr().out
+    assert "SC2046" in out
+    assert "\x1b" not in out
+    assert "\x07" not in out
+    assert "\u202e" not in out
+    assert "##[" not in out
+    for line in out.splitlines():
+        assert not line.lstrip().startswith("::"), f"workflow command leaked at start of line: {line!r}"
+        assert not line.lstrip().startswith("##["), f"legacy workflow command leaked: {line!r}"
+
