@@ -94,9 +94,47 @@ the secret boundary, measures the real outcome, and notifies the owning agent di
   fake `sudo-secretspec` and `paseo` binaries in `tmp_path` to prove argv/stdin secret
   isolation, preflight failure codes, `--dry-run`, and non-secret notification payloads.
 
-## Starting from the template
+## Generic manifest-driven runner (`bin/ade-operator-run`)
 
-Copy `skills/operator-script/templates/operator_script.py` into your target repository's
+For standard operator secret-entry and interactive local step workflows, prefer the shared
+runner [`bin/ade-operator-run`](../../bin/ade-operator-run) instead of writing a one-off
+per-session Python wrapper:
+
+```bash
+ade-operator-run [--dry-run] [--notify-agent UUID] [--report-json PATH] <manifest.json>
+```
+
+Write a temporary, **strictly non-secret** JSON manifest (`version: 1`, owner-only mode
+`0600`, no symlinks) describing:
+
+- `preflight`: read-only checks (`binary`, `path_exists`, `secret_declared`,
+  `secret_present` with optional `expected_len`/`expected_sha8`, and argv-only `command`).
+  Every write target in `secrets` is also checked for exact declaration membership
+  (`sudo-secretspec export-declarations` or `secretspec.toml`) before any human prompt.
+- `secrets`: secret targets with `source` (`getpass`, `file_base64`, or `file`) and
+  `backend` (`sudo-secretspec` or `secretspec`), written strictly via **stdin** (never
+  argv, logs, or temp files) with `len` + `sha8` reporting only and automatic post-flight
+  readback digest verification.
+- `steps`: optional non-secret local steps executed with argv lists only (never
+  `shell=True`).
+- `postflight`: independent post-flight measurements (`secret_present`, `file_mode`,
+  `path_exists`, `command`) mapped to exit `7` on failure.
+- `notify`: optional `agent_id` (canonical UUID) or `repo` (resolved via
+  `bin/ade-lead-of`) for `paseo send --json --no-wait` carrying non-secret measurements
+  only.
+
+`bin/ade-operator-run` rejects manifests that are group/world-writable, symlinked, contain
+forbidden secret-bearing keys (`value`, `secret`, `token`, `password`, `pem`, etc.), or
+embed secret-like literals (PEM keys, PATs, API key prefixes, NATS seeds, Bearer tokens).
+Fake CLIs for offline tests can be injected explicitly via `--sudo-secretspec-bin`,
+`--secretspec-bin`, `--paseo-bin`, `--lead-of-bin` (or the corresponding
+`ADE_OPERATOR_*_BIN` environment variables) without mutating `PATH`.
+
+## Starting from the template (custom flows)
+
+When a flow needs custom protocol logic beyond the manifest runner (for example a local
+loopback OAuth/PKCE HTTP callback server), copy
+`skills/operator-script/templates/operator_script.py` into your target repository's
 tools directory, fill in `SCRIPT_NAME`, `preflight_checks()`, `execute()`, and
 `measure()`, and add focused offline tests.
 

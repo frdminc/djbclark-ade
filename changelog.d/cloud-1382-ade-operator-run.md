@@ -1,0 +1,3 @@
+### Added
+
+- Added `bin/ade-operator-run`, a stdlib-only manifest-driven operator-script runner enforcing non-secret manifests, exact vault declaration preflight checks, `getpass` and `file_base64`/`file` input piped strictly via stdin to `sudo-secretspec set` or `secretspec set`, argv-only local steps, automatic post-flight readback and file-mode verification, deterministic exit codes (`0`/`2`/`3`/`4`/`5`/`6`/`7`), `--dry-run`, atomic private `--report-json` output, and non-secret `paseo send --no-wait` agent notifications, with documentation in `skills/operator-script/SKILL.md` and offline fake-CLI tests in `tests/test_ade_operator_run.py` (#1549)
