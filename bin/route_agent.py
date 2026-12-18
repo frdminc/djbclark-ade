@@ -3641,9 +3641,12 @@ def default_frontier_estimate(pool: str, quota: dict[str, Any] | None = None, re
     svc = BY_NAME.get(pool)
     if svc is None:
         return 3.0
-    info = (quota or {}).get(svc.name) or {}
-    floor, est_cap = estimate_floor(svc, "frontier", info, repo)
-    hist_rows = kind_rows(svc, "frontier", info)
+    return slice_estimate(svc, "frontier", (quota or {}).get(svc.name) or {}, repo)
+
+
+def slice_estimate(svc: Service, kind: str, info: dict[str, Any], repo: str | None) -> float:
+    floor, est_cap = estimate_floor(svc, kind, info, repo)
+    hist_rows = kind_rows(svc, kind, info)
     return min(100.0, max(0.0, estimate_from_history(_scalar_pcts(hist_rows), floor, cap=est_cap)))
 
 
@@ -4560,8 +4563,20 @@ def pool_fits(svc: Service, kind: str, info: dict[str, Any], *, min_headroom: fl
     return True
 
 
+def subscription_wave_fits(svc: Service, kind: str, info: dict[str, Any], *,
+                           min_headroom: float, repo: str | None) -> bool:
+    remaining = info.get("remaining")
+    if kind == "frontier" or svc.billing != "subscription" or remaining is None:
+        return True
+    estimate = slice_estimate(svc, kind, info, repo)
+    windows = (value for value in (info.get("windows") or {}).values() if value is not None)
+    binding = min(remaining, min(windows, default=remaining))
+    floor = max(min_headroom, svc.reserve_floor, PLENTY_MIN if kind in svc.plenty_kinds else 0)
+    return binding - estimate >= floor
+
+
 def pool_usable(svc: Service, kind: str, quota: dict[str, Any], *, min_headroom: float = 15.0,
-                repo: str | None = None, ignore_frontier_floors: bool = False) -> bool:
+                repo: str | None = None, ignore_frontier_floors: bool = False, wave: bool = False) -> bool:
     """Could `svc` take `kind` now by quota and readiness? Short means: ineligible,
     not ready, below a frontier floor, or the pool's tightest window not fitting the slice
     (`pool_fits`). A pool with no reading is usable unless it is a reserve or a fallback (fail closed)."""
@@ -4577,11 +4592,12 @@ def pool_usable(svc: Service, kind: str, quota: dict[str, Any], *, min_headroom:
     left = info.get("remaining")
     if left is None:
         return not (svc.reserve_floor or svc.fallback_after)
-    return pool_fits(svc, kind, info, min_headroom=min_headroom, repo=repo)
+    return (pool_fits(svc, kind, info, min_headroom=min_headroom, repo=repo)
+            and (not wave or subscription_wave_fits(svc, kind, info, min_headroom=min_headroom, repo=repo)))
 
 
 def fallback_block(svc: Service, kind: str, quota: dict[str, Any], *, services: dict[str, Service] | None = None,
-                   min_headroom: float = 15.0, repo: str | None = None) -> str | None:
+                   min_headroom: float = 15.0, repo: str | None = None, wave: bool = False) -> str | None:
     """Why `svc`, a fallback (`fallback_after`), may not take `kind` now: every service it sits behind is usable. None when it
     may (some pool it sits behind is short, or it is no fallback). The one predicate of the planner (`route`) and of
     (history) acp-dispatch's fallback-only enforcement, deleted 2026-11-14. `services` maps names to the services that exist (default: the whole policy,
@@ -4590,7 +4606,7 @@ def fallback_block(svc: Service, kind: str, quota: dict[str, Any], *, services: 
         return None
     known = BY_NAME if services is None else services
     ok = [n for n in svc.fallback_after
-          if n in known and pool_usable(known[n], kind, quota, min_headroom=min_headroom, repo=repo)]
+          if n in known and pool_usable(known[n], kind, quota, min_headroom=min_headroom, repo=repo, wave=wave)]
     if len(ok) < len(svc.fallback_after):
         return None
     return (f"{svc.name} is a fallback behind {', '.join(svc.fallback_after)} (operator 2026-10-31) and "
@@ -4659,7 +4675,7 @@ def route(kind: str, *, quota: dict[str, Any] | None = None,
           repo: str | None = None,
           avoid: frozenset[str] | set[str] = frozenset(), need_profile: bool = True,
           scope_repo: str | None = None, role: str | None = None,
-          account_pool: str | None = None) -> Choice | None:
+          account_pool: str | None = None, wave: bool = False) -> Choice | None:
     """Choose a service for `kind`, preferring idle paid capacity for bulk.
 
     A pool with no model profile for `kind` (`models[kind]`) is passed over (rt-bulk: its dispatch line would carry a
@@ -4723,7 +4739,7 @@ def route(kind: str, *, quota: dict[str, Any] | None = None,
             if reason := _named_claude_frontier_block(svc, quota.get(svc.name) or {}):
                 skipped.append(reason)
                 continue
-        if fallback_block(svc, kind, quota, services=by_name, min_headroom=min_headroom, repo=repo) is not None:
+        if fallback_block(svc, kind, quota, services=by_name, min_headroom=min_headroom, repo=repo, wave=wave) is not None:
             continue                       # a fallback: only while a pool it sits behind is short
         if gap is not None and best is not None and svc.rank_for(kind) - best.rank_for(kind) > gap:
             continue                       # outside the quality band: quota never buys this pool in
@@ -4731,6 +4747,8 @@ def route(kind: str, *, quota: dict[str, Any] | None = None,
         remaining = info.get("remaining")
         if remaining is not None and not pool_fits(svc, kind, info, min_headroom=min_headroom, repo=repo):
             continue                       # too tight to hand work to, a reserve at its floor, or (frontier) under the slice estimate acp-dispatch demands
+        if wave and not subscription_wave_fits(svc, kind, info, min_headroom=min_headroom, repo=repo):
+            continue
         if remaining is None and (svc.reserve_floor or svc.fallback_after):
             continue                       # a reserve or a fallback_after pool with no fresh reading fails closed (review 2026-10-15; 2026-10-31)
         # Lower is better. Rank encodes fitness; headroom pulls idle pools up
@@ -4900,7 +4918,7 @@ def plan(kinds: list[str], *, quota: dict[str, Any] | None = None,
         counted = [
             x for x in reservations
             if holder is None or x["holder"] != holder or x["state"] != "held"
-            or bool(x.get("launch_claim")) or bool(x.get("consumers"))
+            or bool(x.get("launch_claim")) or bool(x.get("consumers")) or x.get("override_pending")
         ]
         for x in reservations:
             if x.get("state") == "settling" and x.get("settle_until", float("inf")) <= t:
@@ -4936,11 +4954,11 @@ def plan(kinds: list[str], *, quota: dict[str, Any] | None = None,
             skip = skip | set(timed_out_by_pool) | stale_wm_pools
         held = (kind_exclude or {}).get(kind) or set()
         choice = route(kind, quota=quota, min_headroom=min_headroom, exclude=skip,
-                       repo=repo, avoid=held, scope_repo=scope_repo, role=role, account_pool=account_pool)
+                       repo=repo, avoid=held, scope_repo=scope_repo, role=role, account_pool=account_pool, wave=True)
         reason = reject(kind, choice) if reject and choice is not None else None
         if held and (choice is None or reason):
             retry = route(kind, quota=quota, min_headroom=min_headroom, exclude=skip,
-                          repo=repo, scope_repo=scope_repo, role=role, account_pool=account_pool)
+                          repo=repo, scope_repo=scope_repo, role=role, account_pool=account_pool, wave=True)
             retry_reason = reject(kind, retry) if reject and retry is not None else None
             if retry is not None and (choice is None or not retry_reason):
                 choice, reason = retry, retry_reason
@@ -4958,11 +4976,13 @@ def plan(kinds: list[str], *, quota: dict[str, Any] | None = None,
                     reason = _stale_watermark_reason(wm_blocked)
         if refusals is not None:
             refusals.append(reason)
-        if choice is not None and kind == "frontier":
-            pool = choice.service.name
-            quota = subtract_reservations(quota or {}, [
-                {"pool": pool, "estimate_pct": default_frontier_estimate(pool, quota, repo)}
-            ])
+        if choice is not None:
+            svc = choice.service
+            info = (quota or {}).get(svc.name) or {}
+            if kind == "frontier" or (svc.billing == "subscription" and info.get("remaining") is not None):
+                quota = subtract_reservations(quota or {}, [
+                    {"pool": svc.name, "estimate_pct": slice_estimate(svc, kind, info, repo)}
+                ])
         out.append((kind, choice))
     return out
 
@@ -6083,7 +6103,6 @@ def _ledger_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -
         else:
             estimate = default_frontier_estimate(svc.name, quota, args.repo)
         bypassed_gates: list[str] = []
-        audited_gates: list[str] | None = None
 
         def unreserved_cb(keep: list[dict[str, Any]]) -> list[dict[str, Any]]:
             live_rows, why = _read_live_paseo_rows(bypass_memo=True)
@@ -6099,9 +6118,13 @@ def _ledger_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -
             if (raw.get("unknown") or _pct(raw.get("remaining")) is None
                     or any(_pct(value) is None for value in windows.values())):
                 return f"quota unreadable or unknown for {svc.name}"
+            own_age = _clean_age(raw.get("age_s", age))
+            if own_age is not None and own_age > STALE_SOFT:
+                return f"quota stale for {svc.name}"
             left = subtract_reservations(quota, rows)
             info = left.get(svc.name) or {}
-            bypassed_gates[:] = frontier_floor_gates(svc, info)
+            projected = subtract_reservations(left, [{"pool": svc.name, "estimate_pct": estimate}])
+            bypassed_gates[:] = frontier_floor_gates(svc, projected.get(svc.name) or {})
             if svc.name == "claude" or named:
                 fable_left = _pct((info.get("sublimits") or {}).get("fable"))
                 fable_age = _clean_age((info.get("sublimit_ages") or {}).get("fable"))
@@ -6109,10 +6132,6 @@ def _ledger_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -
                     return f"quota unreadable or stale for {svc.name}'s Fable sublimit"
                 if estimate > fable_left:
                     return f"headroom: the requested estimate of {estimate:g}% exceeds {svc.name}'s Fable sublimit"
-            if bypassed_gates and override is None:
-                return f"headroom: {svc.name} below {', '.join(bypassed_gates)}"
-            if audited_gates is not None and audited_gates != bypassed_gates:
-                return "frontier floors changed during reservation; retry with fresh quota"
             if not pool_usable(svc, "frontier", left, repo=args.repo, ignore_frontier_floors=True):
                 return (f"headroom: {svc.name} cannot take a frontier slice after the {len(rows)} active reservation(s) "
                         "and/or unreserved consumer(s) are subtracted (pool short, not ready, or under the slice estimate)")
@@ -6120,17 +6139,16 @@ def _ledger_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -
             short = estimate_shortfall(left.get(svc.name) or {}, estimate)
             if short:
                 return f"headroom: the requested estimate of {estimate:g}% does not fit {svc.name}: {short}"
+            if bypassed_gates and override is None:
+                return f"headroom: {svc.name} below {', '.join(bypassed_gates)}"
             return None
 
-        def audit_override(row: dict[str, Any]) -> list[str]:
-            nonlocal audited_gates
+        def audit_override(row: dict[str, Any]) -> None:
             model = suggest_model(svc, "frontier", quota.get(svc.name) or {}).partition(" ")[0]
             _ledger.audit_operator_override(
                 holder=holder, pool=svc.name, model=model,
-                gates=bypassed_gates, reason=override, reservation=row["id"], operation="reserve",
+                gates=row["operator_override"], reason=override, reservation=row["id"], operation="reserve",
             )
-            audited_gates = list(bypassed_gates)
-            return audited_gates
 
         if _ledger._resolve_nats_backend(None, None) is not None and not origin_srv:
             prod_err = _ledger.production_daemon_error()
@@ -6147,6 +6165,7 @@ def _ledger_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -
                 target_srv = origin_srv
         row = _ledger.reserve(pool=svc.name, holder=holder, peers=reservation_peers(svc.name, quota),
                               audit_override=audit_override if override is not None else None,
+                              override_gates=bypassed_gates if override is not None else None,
                               estimate_pct=estimate, ttl=args.ttl, repo=args.repo or "", slice_=args.slice or "",
                               consumers=args.consumer, admit=admit, unreserved=unreserved_cb, reading_at=reading_at,
                               origin_server_id=origin_srv,

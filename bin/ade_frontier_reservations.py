@@ -282,6 +282,7 @@ def _valid_row(x: Any) -> bool:
             and all(isinstance(x.get(k, ""), str) for k in ("repo", "slice"))
             and _valid_launch_claim(x.get("launch_claim"))
             and _valid_override_gates(x.get("operator_override"))
+            and isinstance(x.get("override_pending", False), bool)
             and _valid_optional_server_id(x.get("origin_server_id"))
             and _valid_optional_server_id(x.get("target_server_id"))
             and (x["state"] == "held" or (_epoch(x.get("released_at")) and _epoch(x.get("settle_until")))))
@@ -908,12 +909,15 @@ def new_id(now: float) -> str:
 
 def audit_operator_override(*, holder: str, pool: str, model: str, gates: list[str],
                             reason: str, reservation: str, operation: str) -> None:
-    """Append one private JSONL record before an override can take effect."""
+    """Append one bounded private JSONL record before an audited override can launch."""
+    if len(reason) > 500:
+        reason = reason[:486] + " … [truncated]"
     path = Path.home() / ".local/state/djbclark-ade/frontier-overrides.jsonl"
     record = (json.dumps({
         "utc": datetime.now(timezone.utc).isoformat(), "holder": holder, "pool": pool,
         "model": model, "bypassed_gates": gates, "reason": reason,
         "reservation": reservation, "operation": operation,
+        "paseo_agent_id": os.environ.get("PASEO_AGENT_ID"), "ppid": os.getppid(), "cwd": os.getcwd(),
     }) + "\n").encode()
     try:
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -923,7 +927,10 @@ def audit_operator_override(*, holder: str, pool: str, model: str, gates: list[s
             if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1:
                 raise OSError("audit file is not a private regular file owned by the caller")
             os.fchmod(fd, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            size = os.fstat(fd).st_size
             if os.write(fd, record) != len(record):
+                os.ftruncate(fd, size)
                 raise OSError("short audit write")
             os.fsync(fd)
         finally:
@@ -933,7 +940,8 @@ def audit_operator_override(*, holder: str, pool: str, model: str, gates: list[s
 
 
 def reserve(*, pool: str, holder: str, peers: set[str] | frozenset[str], estimate_pct: float,
-            audit_override: Callable[[dict[str, Any]], list[str]] | None = None,
+            audit_override: Callable[[dict[str, Any]], None] | None = None,
+            override_gates: list[str] | None = None,
             ttl: float = DEFAULT_TTL_S, repo: str = "", slice_: str = "", consumers: list[str] | None = None,
             kind: str = "frontier", admit: Callable[[list[dict[str, Any]]], str | None] | None = None,
             unreserved: Callable[[list[dict[str, Any]]], list[dict[str, Any]]] | None = None,
@@ -962,11 +970,7 @@ def reserve(*, pool: str, holder: str, peers: set[str] | frozenset[str], estimat
     names = set(peers) | {pool}
     wm_margin = CLOCK_SKEW_MARGIN_S if (origin_server_id or eff_target_server_id or backend is not None) else 0.0
 
-    audited_id: str | None = None
-    audited_gates: list[str] | None = None
-
     def tx(raw_rows: list[dict[str, Any]], raw_wm: dict[str, float]):
-        nonlocal audited_id, audited_gates
         t = time.time() if now is None else now
         keep, wm = _prune_for_write(raw_rows, raw_wm, t, reading_at)
         stale_wm = stale_watermarks_for(wm, reading_at, names, clock_skew_margin_s=wm_margin)
@@ -1004,19 +1008,33 @@ def reserve(*, pool: str, holder: str, peers: set[str] | frozenset[str], estimat
             "until": t_commit + ttl, "state": "held",
         }
         if audit_override is not None:
-            if audited_id is None:
-                audited_gates = audit_override(row)
-                audited_id = row["id"]
-            else:
-                row["id"] = audited_id
-            row["operator_override"] = audited_gates
+            row["override_pending"] = True
+            row["operator_override"] = list(override_gates or [])
         if origin_server_id:
             row["origin_server_id"] = origin_server_id
         if eff_target_server_id:
             row["target_server_id"] = eff_target_server_id
         return keep + [row], wm, row, True
 
-    return _run_atomic_tx(path, nats_backend, tx)
+    row = _run_atomic_tx(path, nats_backend, tx)
+    if audit_override is None:
+        return row
+
+    def finish_audit(rows: list[dict[str, Any]], wm: dict[str, float], *, success: bool):
+        index = next((i for i, current in enumerate(rows) if current == row), None)
+        if index is None:
+            raise Refused("pending override reservation changed before audit finalization")
+        updated = dict(row)
+        updated.pop("override_pending")
+        replacement = [updated] if success else []
+        return rows[:index] + replacement + rows[index + 1:], wm, updated, True
+
+    try:
+        audit_override(row)
+    except Refused:
+        _run_atomic_tx(path, nats_backend, lambda rows, wm: finish_audit(rows, wm, success=False))
+        raise
+    return _run_atomic_tx(path, nats_backend, lambda rows, wm: finish_audit(rows, wm, success=True))
 
 
 def claim_launch(rid: str, *, claim_token: str, holder: str | None = None,
@@ -1049,6 +1067,8 @@ def claim_launch(rid: str, *, claim_token: str, holder: str | None = None,
         row = dict(keep[idx])
         if row["state"] != "held":
             raise Refused(f"frontier reservation {rid!r} is in state {row['state']!r}, not 'held'")
+        if row.get("override_pending"):
+            raise Refused(f"frontier reservation {rid!r} is awaiting override audit")
         if row.get("launch_claim") or row["consumers"]:
             raise Refused(
                 f"frontier reservation {rid!r} is already claimed/assigned "
@@ -1278,7 +1298,7 @@ def attach(rid: str, consumers: list[str], *, holder: str | None = None, claim_t
 
     def fn(row: dict[str, Any], t: float) -> dict[str, Any] | None:
         attached_ok["ok"] = False
-        if row["state"] != "held" or row["until"] <= t:
+        if row["state"] != "held" or row["until"] <= t or row.get("override_pending"):
             return row
         pending = row.get("launch_claim")
         if claim_token is None:

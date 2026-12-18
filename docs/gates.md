@@ -98,7 +98,12 @@ explicit `--estimate 0` stays `0`).
 D3. **Reservation admission.** Under the ledger lock or NATS compare-and-swap, reserve checks release watermarks
 and settlement deadlines, reads the Paseo census, and subtracts every active reservation and unreserved live frontier consumer
 from pool headroom. Each held row covers at most one live consumer. The pool must be ready, the quota readable, the
-applicable min-left floors satisfied, and both the default and requested estimate must fit. Claude also requires a fresh
+applicable min-left floors satisfied, and both the default and requested estimate must fit. The
+`frontier2_min_left` floor applies to every non-Claude frontier pool, including Codex,
+Antigravity Neon and Carbon, and Cursor Grok. Named Claude accounts use the Claude floors. Reserve compares the floor with projected headroom
+after the new estimate. The global Astra default estimate and floor are both 60%, so a default-size
+Astra reservation requires an explicit override. A smaller requested estimate can fit when the remaining
+quota also supports the configured estimate checks. Claude also requires a fresh
 Fable sublimit and enough of it to cover the request. The settlement deadline is checked again after the census.
 
 **Logged override (operator 2026-12-18, “1. Yes, logged override (Recommended)”).** Pass
@@ -108,8 +113,11 @@ ledger integrity, settlement and the census still apply. The test census overrid
 ledger. The reservation carries an override marker, and `ade-worker-run` automatically labels the agent
 `ade.frontier_override=1`. Its optional `--operator-override REASON` records explicit operator authorization at launch
 and requires an override reservation. Both commands refuse blank reasons. Each accepted flag writes one JSONL record
-before admission or launch at `~/.local/state/djbclark-ade/frontier-overrides.jsonl` (0600, atomic append), with UTC time,
-holder, pool, model, bypassed gates, reason, operation, and reservation ID. Gates are bypassed at reservation time.
+at `~/.local/state/djbclark-ade/frontier-overrides.jsonl` (0600, atomic append), with UTC time,
+holder, pool, model, bypassed gates, reason, operation, reservation ID, caller `PASEO_AGENT_ID`, parent
+PID, and working directory. Reasons over 500 characters are truncated and marked. A reservation is charged
+before auditing and cannot launch until the audit is complete. The caller fields are audit provenance.
+The flag records the caller's claim of operator authorization under ADE's peer-trust model.
 D4. **Planning.** `plan` and `adjust` read the ledger and the live Paseo census and fail closed for frontier
 slices if either is unreadable. They subtract each other holder's active estimate, all unreconciled settling estimates,
 all unreserved frontier consumers, and each frontier slice picked earlier in the wave from

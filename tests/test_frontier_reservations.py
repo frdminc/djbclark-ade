@@ -249,6 +249,8 @@ def test_plan_without_a_ledger_argument_is_unchanged(closed_gate):
 
 @pytest.fixture
 def cli(closed_gate, path, monkeypatch):
+    # Reconciliation tests isolate accounting from the production frontier floor.
+    monkeypatch.setattr(r, "frontier_gate", lambda: {**r.ade_gates.FRONTIER_DEFAULTS, "frontier2_min_left": 0.0})
     monkeypatch.setenv("ADE_FRONTIER_RESERVATIONS", str(path))
     monkeypatch.setenv("ADE_ROUTE_ADJUST_DIR", str(path.parent / "adjust"))
     monkeypatch.setenv("PASEO_AGENT_ID", "ME")
@@ -276,6 +278,7 @@ def cli(closed_gate, path, monkeypatch):
 
 
 def test_two_astra_reservations_fit_at_the_same_time(cli, monkeypatch):
+    monkeypatch.setattr(r, "frontier_gate", lambda: dict(r.ade_gates.FRONTIER_DEFAULTS))
     monkeypatch.setattr(r, "kind_rows", lambda *a, **kw: [])
     for holder in ("first", "second"):
         rc, _, err = cli("reserve", "--kinds", "frontier", "--pool", "codex",
@@ -283,6 +286,40 @@ def test_two_astra_reservations_fit_at_the_same_time(cli, monkeypatch):
         assert rc == 0, err
     rows = json.loads(cli("ls", "--pool", "codex", "--json")[1])
     assert {row["holder"] for row in rows} == {"first", "second"}
+
+
+def test_sequential_reserves_stop_at_the_floor(cli, monkeypatch):
+    monkeypatch.setattr(r, "frontier_gate", lambda: dict(r.ade_gates.FRONTIER_DEFAULTS))
+    monkeypatch.setattr(r, "kind_rows", lambda *a, **kw: [])
+    cli.state["quota"] = dict(IDLE, codex={"remaining": 65.0})
+    args = ("reserve", "--kinds", "frontier", "--pool", "codex", "--estimate", "2")
+    assert [cli(*args, "--holder", str(i))[0] for i in range(4)] == [0, 0, 75, 75]
+
+
+def test_override_accounts_for_a_settling_estimate(cli, tmp_path, monkeypatch):
+    monkeypatch.setattr(r, "frontier_gate", lambda: dict(r.ade_gates.FRONTIER_DEFAULTS))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(r, "kind_rows", lambda *a, **kw: [])
+    cli.state["quota"] = dict(IDLE, codex={"remaining": 80.0, "age_s": 30.0, "age_own": True})
+    args = ("reserve", "--kinds", "frontier", "--pool", "codex")
+    rc, row, err = cli(*args, "--estimate", "20")
+    assert rc == 0, err
+    assert cli("release", row.strip())[0] == 0
+    assert cli(*args, "--estimate", "10")[0] == 75
+    assert cli(*args, "--estimate", "10", "--operator-override", "Operator approved")[0] == 0
+    assert cli(*args, "--estimate", "10", "--operator-override", "Operator approved")[0] == 75
+
+
+def test_override_audits_after_reservation_admission_and_rolls_back_on_failure(path):
+    def audit(row):
+        assert led.read_rows(path) == [row]
+        with pytest.raises(led.Refused, match="awaiting override audit"):
+            led.claim_launch(row["id"], holder=row["holder"], claim_token="token", path=path, now=T0)
+        raise led.Refused("audit failed")
+
+    with pytest.raises(led.Refused, match="audit failed"):
+        take(path, audit_override=audit, override_gates=["frontier2_min_left"])
+    assert led.read_rows(path) == []
 
 
 def test_operator_override_bypasses_floor_and_writes_one_audit_line(cli, tmp_path, monkeypatch):
@@ -293,7 +330,7 @@ def test_operator_override_bypasses_floor_and_writes_one_audit_line(cli, tmp_pat
     args = ("reserve", "--kinds", "frontier", "--pool", "codex", "--estimate", "20", "--json")
     rc, _, err = cli(*args)
     assert rc == 75 and "frontier2_min_left" in err
-    reason = 'Operator: "1. Yes, logged override (Recommended)"'
+    reason = 'Operator: "1. Yes, logged override (Recommended)"' + "x" * 1000
     rc, out, err = cli(*args, "--operator-override", reason)
     assert rc == 0, err
     row = json.loads(out)
@@ -303,11 +340,13 @@ def test_operator_override_bypasses_floor_and_writes_one_audit_line(cli, tmp_pat
     assert audit.stat().st_mode & 0o777 == 0o600
     assert record["utc"].endswith("+00:00") and record["holder"] == "ME"
     assert record["pool"] == "codex" and "astra" in record["model"]
-    assert record["reservation"] == row["id"] and record["reason"] == reason
+    assert record["reservation"] == row["id"] and record["reason"].endswith("… [truncated]")
+    assert record["reason"].startswith(reason[:100]) and len(record["reason"]) <= 500
     assert record["bypassed_gates"] == ["frontier2_min_left"]
+    assert record["paseo_agent_id"] == "ME" and record["ppid"] > 0 and record["cwd"] == str(Path.cwd())
 
 
-@pytest.mark.parametrize("failure", ["census", "quota", "ledger", "production-census-fixture", "blank"])
+@pytest.mark.parametrize("failure", ["census", "quota", "ledger", "production-census-fixture", "stale", "blank"])
 def test_operator_override_preserves_fail_closed_checks(cli, path, tmp_path, monkeypatch, failure):
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     reason = "Operator authorized the floor bypass"
@@ -315,6 +354,8 @@ def test_operator_override_preserves_fail_closed_checks(cli, path, tmp_path, mon
         cli.state["agents_file"].write_text("{")
     elif failure == "quota":
         cli.state["quota"] = dict(IDLE, codex={"remaining": None, "unknown": "unreadable"})
+    elif failure == "stale":
+        cli.state["quota"] = dict(IDLE, codex={"remaining": 100.0, "age_s": r.STALE_SOFT + 1})
     elif failure == "ledger":
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("{")
@@ -330,6 +371,8 @@ def test_operator_override_preserves_fail_closed_checks(cli, path, tmp_path, mon
         assert rc == 1 and "ledger unusable" in err
     elif failure == "quota":
         assert rc == 75 and "quota unreadable" in err
+    elif failure == "stale":
+        assert rc == 75 and "quota stale" in err
     else:
         assert rc == 75 and "census" in err
     assert not (tmp_path / ".local/state/djbclark-ade/frontier-overrides.jsonl").exists()
@@ -858,6 +901,7 @@ def test_unreserved_live_frontier_consumers_occupy_slot_subtract_headroom_and_su
 
 
 def test_unreserved_frontier_slice_model_blocks_shared_pool_peers_and_covered_consumer_is_not_double_counted(cli, monkeypatch):
+    monkeypatch.setattr(r, "frontier_gate", lambda: dict(r.ade_gates.FRONTIER_DEFAULTS))
     monkeypatch.setattr(r, "kind_rows", lambda *a, **kw: [])
     # Unreserved antigravity/gemini-4-neon with ade.kind=frontier blocks BOTH antigravity-neon AND antigravity-carbon
     cli.set_agents([
@@ -900,7 +944,7 @@ def test_unreserved_frontier_slice_model_blocks_shared_pool_peers_and_covered_co
 
 def test_unreserved_consumer_subtracts_headroom_even_when_slot_cap_has_room(cli, monkeypatch):
     monkeypatch.setattr(r, "kind_rows", lambda *a, **kw: [])
-    gate = {**r.ade_gates.FRONTIER_DEFAULTS, "frontier1_window_min_left": 15.0}
+    gate = {**r.ade_gates.FRONTIER_DEFAULTS, "frontier1_window_min_left": 0.0}
     with mock.patch.object(r, "frontier_gate", return_value=gate):
         # claude has 25% remaining; 1 unreserved fable subtracts 8% -> 17% left; requesting 20% must fail headroom!
         cli.state["quota"] = dict(IDLE, claude={"remaining": 25.0, "sublimits": {"fable": 80.0},

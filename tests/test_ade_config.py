@@ -151,6 +151,33 @@ def test_gates_toml_isolates_and_bad_frontier_is_closed(home, monkeypatch):
     assert eff.provenance["gates_env"] == str(FIX / "gates_bad_frontier.toml")
 
 
+def test_local_legacy_agent_limits_warn_once_and_are_ignored(home, monkeypatch, capsys):
+    monkeypatch.setattr(ac, "_WARNED_DEPRECATED_LIMITS", set())
+    _local_write(home, """[routing]
+canary_pools = ["codex"]
+[dispatch]
+inflight_cap = {codex = 1}
+[[service]]
+name = "codex"
+max_parallel = 1
+[gates.frontier]
+frontier1_per_wave = 2
+frontier2_per_wave = 1
+[gates.floors.frontier]
+frontier1_per_wave = {bound = 2}
+frontier2_per_wave = {bound = 1}
+""")
+    keys = ("canary_pools", "inflight_cap", "max_parallel", "frontier1_per_wave", "frontier2_per_wave")
+    for _ in range(2):
+        effective = ac.load_effective(root=REPO, home=home, environ={}).data
+        assert "canary_pools" not in effective["routing"]
+        assert "inflight_cap" not in effective["dispatch"]
+        assert "max_parallel" not in effective["service"][0]
+        assert "frontier1_per_wave" not in effective["gates"]["frontier"]
+    stderr = capsys.readouterr().err
+    assert all(stderr.count(f"deprecated agent limit {key} is ignored") == 1 for key in keys)
+
+
 def test_gate_loosen_clamped_to_code_defaults(home):
     eff = ac.load_effective(
         root=REPO,

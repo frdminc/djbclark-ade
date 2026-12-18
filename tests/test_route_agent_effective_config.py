@@ -114,6 +114,7 @@ fable_lead = false
 "codex:frontier" = 25.0
 [gates.frontier]
 frontier1_judged = 0
+frontier2_per_wave = 99
 frontier2_min_left = 1
 ''')
     result = cli(tree, "policy")
@@ -124,6 +125,7 @@ frontier2_min_left = 1
     assert policy["lead"]["model"] == router.load_policy(root / "config/routing.toml")["lead"]["model"]
     assert policy["path"] == str(base_path)
     assert policy["provenance"]["local_config"] == str(local)
+    assert result.stderr.count("deprecated agent limit frontier2_per_wave is ignored") == 1
     assert policy["frontier_gate"]["frontier1_judged"] == 0
     assert policy["frontier_gate"]["frontier2_min_left"] == 60
     loaded, _ = router.load_effective_policy(root=root, home=home, environ={})

@@ -1892,6 +1892,8 @@ def plan_frontier_reservation(
     row = next((r for r in rows if r["id"] == rid), None)
     if row is None:
         raise Refused(f"frontier reservation {rid!r} was not found in the ledger; {hint}")
+    if row.get("override_pending"):
+        raise Refused(f"frontier reservation {rid!r} is awaiting override audit")
     if row["state"] != "held":
         raise Refused(f"frontier reservation {rid!r} is in state {row['state']!r}, not 'held'; {hint}")
     now = time.time()

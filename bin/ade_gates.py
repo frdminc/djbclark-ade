@@ -44,7 +44,7 @@ FRONTIER_DEFAULTS = {
     "frontier1_agent_calls_per_day": 0.0,    # Agent-tool frontier-1 calls allowed without asking per New York day (0: always ask)
     "frontier1_min_left": 15.0,              # percent of the frontier-1 (Fable) cap that must be left (the old guard's watch_fable)
     "frontier1_window_min_left": 30.0,       # percent left on the tightest Claude window (was the quota guard's tight level)
-    "frontier2_min_left": 60.0,              # percent left on the codex binding window
+    "frontier2_min_left": 60.0,              # percent left on the binding window of non-Claude frontier pools
 }
 FRONTIER_REASON_MIN, FRONTIER_REASON_MAX = 10, 200
 GUARD_STATE_MAX_AGE_S = 30 * 60              # a Claude reading older than this proves nothing about the window
