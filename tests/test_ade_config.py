@@ -143,7 +143,7 @@ def test_gates_toml_isolates_and_bad_frontier_is_closed(home, monkeypatch):
     # Also try a local gates widen that must be ignored under isolation.
     _local_write(
         home,
-        "[gates.frontier]\nfrontier1_per_wave = 2\nfrontier1_judged = 1\n",
+        "[gates.frontier]\nfrontier1_agent_calls_per_day = 2\nfrontier1_judged = 1\n",
     )
     eff = ac.load_effective(root=REPO, home=home, environ=dict(os.environ))
     assert eff.data["gates"]["frontier"] == ac.FRONTIER_DEFAULTS
@@ -157,8 +157,8 @@ def test_gate_loosen_clamped_to_code_defaults(home):
         home=home,
         new_config=FIX / "ade_loose_gate.toml",
     )
-    # 99 > bound 2 → code default 1; min_left 1.0 < 15 → code default 15
-    assert eff.data["gates"]["frontier"]["frontier1_per_wave"] == 1.0
+    # 99 > bound 4 → code default 0; min_left 1.0 < 15 → code default 15
+    assert eff.data["gates"]["frontier"]["frontier1_agent_calls_per_day"] == 0.0
     assert eff.data["gates"]["frontier"]["frontier1_min_left"] == 15.0
 
 
@@ -225,7 +225,7 @@ def test_new_minimal_ade_toml_loads(home):
     )
     assert eff.data["lead"]["fable_lead"] is True
     assert eff.data["service"][0]["name"] == "claude"
-    assert eff.data["gates"]["frontier"]["frontier1_per_wave"] == 2.0
+    assert eff.data["gates"]["frontier"]["frontier1_agent_calls_per_day"] == 4.0
 
 
 def test_mapping_table_covers_routing_and_gates():
@@ -252,13 +252,13 @@ def synthetic_root(tmp_path):
     'hermes = false', 'calibrate = 2', 'service = [1]',
     '[[service]]\nname = 1',
     '[gates]\nunknown = 1', '[gates]\nfrontier = 1',
-    '[gates.frontier]\nfrontier1_per_wave = "oops"',
+    '[gates.frontier]\nfrontier1_agent_calls_per_day = "oops"',
     '[gates.frontier]\nmisspelled = 1',
-    '[gates.frontier]\nfrontier1_per_wave = true',
-    '[gates.frontier]\nfrontier1_per_wave = inf',
-    '[gates.floors.frontier]\nfrontier1_per_wave = 2',
-    '[gates.floors.frontier.frontier1_per_wave]\nbound = "oops"',
-    '[gates.floors.frontier.frontier1_per_wave]\nmisspelled = 1',
+    '[gates.frontier]\nfrontier1_agent_calls_per_day = true',
+    '[gates.frontier]\nfrontier1_agent_calls_per_day = inf',
+    '[gates.floors.frontier]\nfrontier1_agent_calls_per_day = 2',
+    '[gates.floors.frontier.frontier1_agent_calls_per_day]\nbound = "oops"',
+    '[gates.floors.frontier.frontier1_agent_calls_per_day]\nmisspelled = 1',
 ])
 @pytest.mark.parametrize("location", ["new", "local"])
 def test_raw_schema_failures_all_commands(home, synthetic_root, text, location):
@@ -409,14 +409,14 @@ def test_lead_effort_accepts_xhigh_and_max(home, synthetic_root, tmp_path, effor
 
 @pytest.mark.parametrize("mode", ["new", "legacy", "isolated"])
 def test_floor_only_local_merges_raw_request_before_clamp(home, synthetic_root, mode):
-    frontier = {'frontier1_per_wave': 2}
-    gates = {'frontier': frontier, 'floors': {'frontier': {'frontier1_per_wave': {'bound': 1}}}}
-    overlay = {'floors': {'frontier': {'frontier1_per_wave': {'bound': 2}}}}
-    local = '[gates.floors.frontier.frontier1_per_wave]\nbound = 2\n'
+    frontier = {'frontier1_agent_calls_per_day': 2}
+    gates = {'frontier': frontier, 'floors': {'frontier': {'frontier1_agent_calls_per_day': {'bound': 1}}}}
+    overlay = {'floors': {'frontier': {'frontier1_agent_calls_per_day': {'bound': 2}}}}
+    local = '[gates.floors.frontier.frontier1_agent_calls_per_day]\nbound = 2\n'
     _local_write(home, local)
     prefix = 'gates.' if mode == "new" else ''
-    text = (f'[{prefix}frontier]\nfrontier1_per_wave=2\n'
-            f'[{prefix}floors.frontier.frontier1_per_wave]\nbound=1\n')
+    text = (f'[{prefix}frontier]\nfrontier1_agent_calls_per_day=2\n'
+            f'[{prefix}floors.frontier.frontier1_agent_calls_per_day]\nbound=1\n')
     env = {}
     if mode == "new":
         (synthetic_root / 'config/ade.toml').write_text('schema_version=1\n' + text)
@@ -429,7 +429,7 @@ def test_floor_only_local_merges_raw_request_before_clamp(home, synthetic_root, 
     expected, _ = ac.clamp_frontier(raw['frontier'], raw['floors']['frontier'], source_label='test')
     eff = ac.load_effective(root=synthetic_root, home=home, environ=env)
     assert eff.data['gates']['frontier'] == expected
-    assert expected['frontier1_per_wave'] == (1 if mode == "isolated" else 2)
+    assert expected['frontier1_agent_calls_per_day'] == (0 if mode == "isolated" else 2)
 
 
 def test_schema_changes_are_enforced_and_unknown_assertions_fail(home, synthetic_root):
@@ -447,12 +447,12 @@ def test_schema_changes_are_enforced_and_unknown_assertions_fail(home, synthetic
 
 
 @pytest.mark.parametrize("text", [
-    None, '', '[frontier]\nfrontier1_per_wave="oops"',
-    '[frontier]\nfrontier1_per_wave=inf',
+    None, '', '[frontier]\nfrontier1_agent_calls_per_day="oops"',
+    '[frontier]\nfrontier1_agent_calls_per_day=inf',
     '[frontier]\nunknown=1',
-    '[frontier]\nfrontier1_per_wave=2\n[floors.frontier]\nfrontier1_per_wave="bad"',
-    '[frontier]\nfrontier1_per_wave=2\n[floors.frontier.frontier1_per_wave]\nbound="bad"',
-    '[frontier]\nfrontier1_per_wave=2\n[floors.frontier.frontier1_per_wave]\nbound=2',
+    '[frontier]\nfrontier1_agent_calls_per_day=2\n[floors.frontier]\nfrontier1_agent_calls_per_day="bad"',
+    '[frontier]\nfrontier1_agent_calls_per_day=2\n[floors.frontier.frontier1_agent_calls_per_day]\nbound="bad"',
+    '[frontier]\nfrontier1_agent_calls_per_day=2\n[floors.frontier.frontier1_agent_calls_per_day]\nbound=2',
 ])
 def test_selected_legacy_gate_fallback_parity(home, synthetic_root, tmp_path, monkeypatch, text):
     path = tmp_path / 'legacy-gates.toml'

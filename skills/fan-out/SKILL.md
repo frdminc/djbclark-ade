@@ -199,6 +199,8 @@ rd-01, 2026-11-14; for `frontier`, `Choice.dispatch` carries `--reservation '<re
 the brief yourself. For parallel same-pool waves, re-plan (or stagger) so combined floor estimates stay under remaining. Create a workspace only with native `paseo workspace create` or
 `paseo run --new-workspace …` when deliberate — ordinary dispatch never mints workspaces; the one routine mint is the
 lead's first launch of a run, which opens its WORKER box (above).
+Operator, 2026-12-18: “3. No count cap” for Astra and “We should also remove any other agent parallel limits.” Size waves by quota headroom and machine-load admission. For an operator-authorized frontier floor bypass, reserve with `--operator-override "<reason quoting the operator>"`. The worker gets `ade.frontier_override=1` from the reservation. The same flag on `ade-worker-run` audits the launch. See [the reservation contract](../../docs/gates.md).
+
 For a by-hand launch only (`ade-worker-run` sets the workspace itself; pass none of these flags after `--`; its own `--cwd` from the plan line stays): agent-origin runs, or runs with `PASEO_WORKSPACE_ID` set, must explicitly select a workspace:
 `--cwd` alone inherits the parent agent's workspace and directory. Pass `--workspace` (validated against
 `paseo workspace ls --json` and `-C` / `--cwd`) and never emit `--new-workspace` on an ordinary launch.

@@ -4537,6 +4537,27 @@ def test_frontier_launch_unclaims_only_on_pre_exec_failure_and_persists_claim_on
     assert (tmp_path / "reports" / LEAD / "rev-rc0-report.md").exists()
 
 
+def test_operator_override_launch_is_audited_and_labelled(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    ledger_path, run, calls = _frontier_launch_env(tmp_path, monkeypatch)
+    row = _write_ledger_row(ledger_path, rid="fr-override")
+    row["operator_override"] = ["frontier2_min_left"]
+    ledger_path.write_text(json.dumps({"schema": 1, "r": [row]}))
+    args = ("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--reservation", row["id"])
+    launch_flags = ("--", "--provider", "codex/gpt-6.2-astra", "--no-wait", "Review PR")
+    blank = run(*args, "--operator-override", " ", *launch_flags)
+    assert blank.returncode == 1 and "non-empty reason" in blank.stderr
+    reason = "Operator approved frontier floor override"
+    result = run(*args, "--operator-override", reason, *launch_flags)
+    assert result.returncode == 0, result.stderr
+    launched, = [call["argv"] for call in calls() if call["argv"][0] == "run"]
+    assert "ade.frontier_override=1" in launched
+    audit = tmp_path / ".local/state/djbclark-ade/frontier-overrides.jsonl"
+    record, = [json.loads(line) for line in audit.read_text().splitlines()]
+    assert record["operation"] == "launch" and record["reason"] == reason
+    assert record["model"] == "gpt-6.2-astra" and record["reservation"] == row["id"]
+
+
 def test_frontier_launch_stamps_launch_claim_label_and_refuses_spoofed_claim_label(tmp_path, monkeypatch):
     """Round-3 MEDIUM-2: frontier launches stamp --label ade.launch_claim=<token> and refuse user-supplied ade.launch_claim."""
     ledger_path, run, calls = _frontier_launch_env(tmp_path, monkeypatch)

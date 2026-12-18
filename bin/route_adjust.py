@@ -385,7 +385,7 @@ def adjust(router: Any, kinds: list[str], *, quota: dict[str, Any], age: float |
     """Plan one wave with hysteresis. Pure: returns the new state and events, writes nothing.
 
     The tracked pool of a kind is the one its FIRST slice in the wave gets; a kind's later slices (spread
-    over pools by `max_parallel`) neither move it nor log. `enabled = false` is `plan` plus the two hard
+    by available headroom) neither move it nor log. `enabled = false` is `plan` plus the two hard
     rules, with no state. Held pools (together with any independently held `shares_pool` peers that also fell
     short at hold time) are avoided, not excluded: the quality band stays anchored where plain `plan` anchors
     it, and a held pool still takes the kind when nothing acceptable remains.

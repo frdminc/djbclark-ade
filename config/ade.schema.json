@@ -100,12 +100,6 @@
             "frontier2_judged": {
               "type": "number"
             },
-            "frontier1_per_wave": {
-              "type": "number"
-            },
-            "frontier2_per_wave": {
-              "type": "number"
-            },
             "frontier1_agent_calls_per_day": {
               "type": "number"
             },
@@ -141,30 +135,6 @@
                   "additionalProperties": false
                 },
                 "frontier2_judged": {
-                  "type": "object",
-                  "properties": {
-                    "loosen": {
-                      "type": "string"
-                    },
-                    "bound": {
-                      "type": "number"
-                    }
-                  },
-                  "additionalProperties": false
-                },
-                "frontier1_per_wave": {
-                  "type": "object",
-                  "properties": {
-                    "loosen": {
-                      "type": "string"
-                    },
-                    "bound": {
-                      "type": "number"
-                    }
-                  },
-                  "additionalProperties": false
-                },
-                "frontier2_per_wave": {
                   "type": "object",
                   "properties": {
                     "loosen": {

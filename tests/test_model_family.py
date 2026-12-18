@@ -443,7 +443,7 @@ class TestCursorGrokRoute:
         s = svc("cursor-grok")
         assert (s.acp_agent, s.pool, s.shares_pool) == ("cursor", None, "cursor")
         assert set(s.good_at) == {"frontier", "research"}
-        assert not s.retired and s.max_parallel == 1
+        assert not s.retired
         assert r.map_agent_to_provider("cursor", "grok-4.7") == ("cursor", "third_party")
         for name in ("grok", "grok-bot"):
             assert name not in r.BY_NAME
@@ -536,10 +536,10 @@ class TestCursorGrokRoute:
         assert r.route("frontier", quota=q).service.name == "antigravity-carbon"
         q["antigravity-carbon"] = reading(0.0)
         assert r.route("frontier", quota=q).service.name == "cursor-grok"
-        # a thin Carbon and a full Grok: pressure does not reorder the tail (Carbon still above the 15% floor)
-        q["antigravity-carbon"] = reading(20.0)
+        # a thin Carbon and a full Grok: pressure does not reorder the tail (Carbon at the frontier floor)
+        q["antigravity-carbon"] = reading(60.0)
         assert r.route("frontier", quota=q).service.name == "antigravity-carbon"
-        q["antigravity-neon"] = reading(20.0)
+        q["antigravity-neon"] = reading(60.0)
         assert r.route("frontier", quota=q).service.name == "antigravity-neon"
         q["antigravity-carbon"] = reading(100.0)
         assert [r.plan(["frontier"], quota=q)[0][1].service.name] == ["antigravity-neon"]

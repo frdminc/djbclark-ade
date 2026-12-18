@@ -146,7 +146,7 @@ verify_argv=["must-not-run"]
 @pytest.mark.parametrize("source", ["unified", "local"])
 @pytest.mark.parametrize("bad", [
     'routing="bad"', 'service=[1]',
-    '[gates.frontier]\nfrontier2_per_wave="wide"', 'model_tiers="bad"',
+    '[gates.frontier]\nfrontier2_min_left="wide"', 'model_tiers="bad"',
 ])
 def test_catalog_only_root_validates_raw_unrelated_domains(catalog_root, source, bad):
     root, home = catalog_root
@@ -232,7 +232,7 @@ def test_routing_and_gate_readers_do_not_require_or_read_legacy_install(catalog_
         if legacy == "malformed":
             path.write_text("invalid [ install")
         assert router.load_effective_policy(root=root, home=home, environ={})[0]["service"]
-        assert gates.load_frontier()[0]["frontier2_per_wave"] == 1
+        assert gates.load_frontier()[0]["frontier2_min_left"] == 60
     # A routing-only unified file is valid for those readers, not the Catalog.
     (root / "config/ade.toml").write_text("schema_version=1\n" + (root / "config/routing.toml").read_text())
     assert router.load_effective_policy(root=root, home=home, environ={})[0]["service"]

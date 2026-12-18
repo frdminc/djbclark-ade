@@ -37,8 +37,6 @@ import ade_install_catalog as _catalog  # noqa: E402
 FRONTIER_DEFAULTS: dict[str, float] = {
     "frontier1_judged": 0.0,
     "frontier2_judged": 0.0,
-    "frontier1_per_wave": 1.0,
-    "frontier2_per_wave": 1.0,
     "frontier1_agent_calls_per_day": 0.0,
     "frontier1_min_left": 15.0,
     "frontier1_window_min_left": 30.0,
@@ -240,7 +238,7 @@ def project_routing_domain(legacy: dict[str, Any]) -> dict[str, Any]:
 # Parity tests extract that function without importing live routing initialization.
 SERVICE_KEYS = frozenset({
     "name", "cli", "good_at", "billing", "note", "never_bulk", "retired",
-    "judgment_tier", "access", "hermes_only", "burn_first", "pool", "pool_family", "max_parallel",
+    "judgment_tier", "access", "hermes_only", "burn_first", "pool", "pool_family", "max_parallel",  # accepted for old policy files
     "agent", "models", "reserve_floor", "measured_only", "grant_days", "ready_probe",
     "shares_pool", "plenty_kinds", "fallback_after", "fallback_kinds", "window",
 })

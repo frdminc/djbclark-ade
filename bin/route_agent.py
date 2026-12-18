@@ -65,8 +65,7 @@ preferences, because they encode consequences a score cannot see:
 - judgment goes to claude's Opus 5.5 at high first, omp's Opus next, and (2026-10-25) codex's gpt-*-sol
   at high only while every window has plenty_min left; the two frontier models, Claude
   Fable 5.2 and codex's newest gpt-*-astra, are reached ONLY through the explicit
-  `frontier` kind, at most one slice per pool per wave (two on claude under the
-  standing allowance of 2026-10-27 while the Claude reading passes: docs/gates.md), for work that really
+  `frontier` kind, subject to quota headroom and the floors in docs/gates.md, for work that really
   needs them (operator 2026-10-18: a wave of four astra slices emptied
   codex's 5-hour window and every one stopped; Fable at xhigh should almost
   never run). Everyday work goes to the other pools, and ALSO to codex's
@@ -227,7 +226,6 @@ class Service:
     # Most slices one bigteam wave should put on this service at once. Pools
     # with a burst limit or a dependant get a low cap so `plan` spreads a wave
     # over several pools instead of drowning the best-ranked one.
-    max_parallel: int = 4
     # The Paseo provider (the acp-dispatch agent name) when it differs from the pool name
     # (opencode-go -> opencode, cursor-auto -> cursor, ...).
     agent: str = ""
@@ -339,7 +337,7 @@ POLICY_PROVENANCE: dict[str, Any] = {}
 MODEL_TIERS: _model_tiers.Tiers
 # Model caps share their provider's subscription windows; refreshed with tiers on reload.
 SUBLIMIT_FAMILIES: tuple[str, ...]
-SERVICE_KEYS = {f.name for f in fields(Service)}
+SERVICE_KEYS = {f.name for f in fields(Service)} | {"max_parallel"}  # legacy key, ignored
 _SERVICE_REQUIRED = ("name", "cli", "good_at", "billing")
 # The orchestrating session's own model, [lead] in the policy file (2026-10-23).  LEAD_KEYS are
 # required; `pipeline_effort` (djbclark 2026-10-23: a pipeline-only lead runs Sonnet at medium) is
@@ -377,7 +375,6 @@ OPERATOR_GATED: frozenset[str]
 ALIASES: dict[str, str]
 DISPATCH_EXTRA: dict[str, str]
 DISPATCH_MODES: dict[str, str]
-CANARY_POOLS: frozenset[str]
 HERMES_MODELS: dict[str, list[str]]
 HERMES_PROVIDER_NAME: dict[str, str]
 SUBSTRATE_LIFELINE: frozenset[str]
@@ -560,6 +557,7 @@ def _check_frontier_orders(path: Path, data: dict[str, Any]) -> None:
 
 def _service_from_entry(entry: dict[str, Any]) -> Service:
     kwargs = dict(entry)
+    kwargs.pop("max_parallel", None)
     if kwargs.get("pool") is not None:
         a, b = kwargs["pool"]
         kwargs["pool"] = (a, b)
@@ -585,7 +583,7 @@ def apply_policy(data: dict[str, Any]) -> None:
     global CALIBRATE_SUGGEST_WORSE_BELOW
     global CALIBRATE_SUGGEST_WORSE_DELTA, CALIBRATE_SUGGEST_BETTER_ABOVE
     global CALIBRATE_SUGGEST_BETTER_DELTA
-    global LEAD_FABLE_ALLOWED, CANARY_POOLS, KEEPER_RESERVE
+    global LEAD_FABLE_ALLOWED, KEEPER_RESERVE
 
     POLICY = data
     try:
@@ -595,10 +593,6 @@ def apply_policy(data: dict[str, Any]) -> None:
         calibrate = data["calibrate"]
 
         KINDS = tuple(routing["kinds"])
-        canary = routing.get("canary_pools", [])
-        if not isinstance(canary, list) or not all(isinstance(p, str) and p for p in canary):
-            raise ValueError("routing.canary_pools must be a list of non-empty pool names")
-        CANARY_POOLS = frozenset(canary)
         KEEPER_RESERVE = _parse_keeper_reserve(routing)
         BURN_FIRST_MIN = float(routing["burn_first_min"])
         BURN_FIRST_BONUS = float(routing["burn_first_bonus"])
@@ -720,8 +714,7 @@ def policy_public() -> dict[str, Any]:
             "access": s.access, "hermes_only": s.hermes_only,
             "burn_first": s.burn_first,
             "pool": list(s.pool) if s.pool else None, "pool_family": s.pool_family,
-            "max_parallel": s.max_parallel, "agent": s.agent,
-            "models": dict(s.models), "reserve_floor": s.reserve_floor,
+            "agent": s.agent, "models": dict(s.models), "reserve_floor": s.reserve_floor,
             "grant_days": s.grant_days, "ready_probe": s.ready_probe,
             "shares_pool": s.shares_pool, "plenty_kinds": list(s.plenty_kinds),
             "fallback_after": list(s.fallback_after), "window": s.window,
@@ -764,8 +757,6 @@ def policy_public() -> dict[str, Any]:
             "fable_gated_efforts": list(POLICY["dispatch"]["fable_gated_efforts"]),
             "frontier_models": list(POLICY["dispatch"].get("frontier_models") or []),
             "frontier_slice_models": list(POLICY["dispatch"].get("frontier_slice_models") or []),
-            "inflight_cap": {str(k): int(v)
-                             for k, v in (POLICY["dispatch"].get("inflight_cap") or {}).items()},
             "estimate_floor": {str(k): float(v)
                                for k, v in (POLICY["dispatch"].get("estimate_floor") or {}).items()},
             "extra": dict(DISPATCH_EXTRA),
@@ -823,8 +814,6 @@ def policy_markdown() -> str:
     lines.append(f"| routing.repo_scoped (overrides never_route for that repo) | {scoped} |")
     lines.append(f"| dispatch.operator_gated | {', '.join(d['operator_gated'])} |")
     lines.append(f"| dispatch.fable_gated_efforts | {', '.join(d['fable_gated_efforts'])} |")
-    caps = ", ".join(f"{k}={v}" for k, v in (d.get("inflight_cap") or {}).items()) or "(none)"
-    lines.append(f"| dispatch.inflight_cap | {caps} |")
     floors = ", ".join(f"{k}={v}" for k, v in (d.get("estimate_floor") or {}).items()) or "(none)"
     lines.append(f"| dispatch.estimate_floor | {floors} |")
     frontiers = ", ".join(d.get("frontier_models") or []) or "(none)"
@@ -832,7 +821,6 @@ def policy_markdown() -> str:
     slice_models = ", ".join(d.get("frontier_slice_models") or []) or "(none)"
     lines.append(f"| dispatch.frontier_slice_models | {slice_models} |")
     fg = frontier_gate()
-    lines.append(f"| gates.frontier1_per_wave / frontier2_per_wave | {fg['frontier1_per_wave']:g} / {fg['frontier2_per_wave']:g} |")
     lines.append(f"| routing.plenty_min | {PLENTY_MIN:g} |")
     lines.append(f"| gates.frontier1_min_left | {fg['frontier1_min_left']:g} |")
     lines.append(f"| gates.frontier1_window_min_left | {fg['frontier1_window_min_left']:g} |")
@@ -3250,59 +3238,6 @@ def frontier_gate() -> dict[str, float]:
     return ade_gates.load_frontier()[0]
 
 
-def frontier_per_wave(pool: str, gate: dict[str, float] | None = None, quota: dict[str, Any] | None = None,
-                      now: datetime | None = None, *, adjusted: bool = False) -> int:
-    """Most frontier slices one wave puts on `pool`: frontier1_per_wave for claude, frontier2_per_wave for every other pool.
-
-    A cap above the closed per-wave (ade_gates.FRONTIER_DEFAULTS, 1) is the standing allowance (gates.toml, docs/gates.md), and it holds only
-    while that allowance's own checks pass (2026-10-27, adversary round 1 P1): the family's `*_judged` key at 1 or more, and
-    `ade_gates.judged_pool_block` (the one copy; acp-dispatch's grant, deleted 2026-11-14, used it too) empty: for claude the merged snapshot's Claude reading
-    (`claude_quota_state`: aiuse and `paseo usage ls`) under 30 minutes old, its tightest window at least frontier1_window_min_left
-    and the Fable cap at least frontier1_min_left, so a missing, stale or unknown reading (a Paseo report that is not `available`)
-    falls back to the closed cap; for any other pool its reading in `quota` at least frontier2_min_left. Otherwise the closed per-wave."""
-    if _is_named_claude_profile(pool):
-        return 1  # a separate account cannot inherit either built-in frontier allowance
-    gate = gate or frontier_gate()
-    fam = 1 if pool == "claude" else 2
-    cap = int(gate[f"frontier{fam}_per_wave"])
-    closed = int(ade_gates.FRONTIER_DEFAULTS[f"frontier{fam}_per_wave"])
-    if cap <= closed:
-        return cap
-    if gate.get(f"frontier{fam}_judged", 0) < 1:
-        return closed
-    claude_state = None
-    if fam == 1:
-        claude_state = claude_quota_state(now)
-        q_claude = (quota or {}).get("claude")
-        if isinstance(q_claude, dict):
-            q_rem = plenty_remaining(q_claude)
-            if q_rem is None:
-                # Supplied/adjusted Claude snapshot cannot substantiate plenty_remaining -> close judged cap (Round-3 MEDIUM-5)
-                claude_state = {**claude_state, "remaining": None}
-            elif claude_state.get("remaining") is not None:
-                claude_state = {**claude_state, "remaining": min(float(claude_state["remaining"]), float(q_rem))}
-            if q_claude.get("unknown"):
-                claude_state = {**claude_state, "unknown": q_claude["unknown"]}
-            if adjusted or "sublimits" in q_claude or "windows" in q_claude or "sublimit_ages" in q_claude:
-                q_fable = (q_claude.get("sublimits") or {}).get("fable")
-                if not isinstance(q_fable, (int, float)) or isinstance(q_fable, bool) or not math.isfinite(q_fable):
-                    # Adjusted/full snapshot lacks a valid Fable sublimit -> never fall back to raw Fable from a second read
-                    claude_state = {**claude_state, "fable_left": None}
-                elif claude_state.get("fable_left") is not None:
-                    claude_state = {**claude_state, "fable_left": min(float(claude_state["fable_left"]), float(q_fable))}
-                sub_ages = q_claude.get("sublimit_ages")
-                fa = _clean_age(sub_ages.get("fable")) if isinstance(sub_ages, dict) else None
-                if fa is None or fa > ade_gates.GUARD_STATE_MAX_AGE_S:
-                    # Missing or stale Fable sublimit own age -> close judged cap (Round-4 MEDIUM-6)
-                    claude_state = {**claude_state, "checked_at": None}
-        elif quota is not None:
-            # Explicit/adjusted snapshot has no Claude entry -> close judged cap
-            claude_state = {**claude_state, "remaining": None, "fable_left": None}
-    block = ade_gates.judged_pool_block(fam, gate, now or datetime.now(UTC), claude_state,
-                                        ((quota or {}).get(pool) or {}).get("remaining"))
-    return closed if block else cap
-
-
 # -- frontier reservations (2026-12-05) -----------------------------------------------------------------------------
 # The machine-wide ledger (bin/ade_frontier_reservations.py, docs/gates.md "Frontier reservations") makes the per-wave
 # frontier cap and the pool headroom count what OTHER leads have already reserved, through their consumers' completion.
@@ -4128,6 +4063,19 @@ def _unrouted_why(kind: str, quota: dict[str, Any] | None = None,
             f"([routing].quality_max_rank_gap): keep queued until a reset")
 
 
+def frontier_floor_gates(svc: Service, info: dict[str, Any]) -> list[str]:
+    gate = frontier_gate()
+    remaining = plenty_remaining(info)
+    if svc.name != "claude" and not _is_named_claude_profile(svc.acp_agent):
+        return ["frontier2_min_left"] if remaining is not None and remaining < gate["frontier2_min_left"] else []
+    gates = []
+    if remaining is not None and remaining < gate["frontier1_window_min_left"]:
+        gates.append("frontier1_window_min_left")
+    if fable_short(info):
+        gates.append("frontier1_min_left")
+    return gates
+
+
 def fable_short(info: dict[str, Any] | None) -> bool:
     """Is the Fable sublimit of the claude pool reading below frontier1_min_left? Then claude is short for `frontier`: it is
     not a candidate (never Opus in its place; operator 2026-11-13), and the slice waits for the Fable window or goes to
@@ -4172,14 +4120,14 @@ def _named_claude_frontier_model(svc: Service, model: str | None = None) -> bool
     )
 
 
-def _named_claude_frontier_block(svc: Service, info: dict[str, Any]) -> str | None:
+def _named_claude_frontier_block(svc: Service, info: dict[str, Any], *, check_floor: bool = True) -> str | None:
     if not _named_claude_frontier_model(svc):
         return f"{svc.name}: frontier model is not configured and verified for this account"
     fable = _pct((info.get("sublimits") or {}).get("fable"))
     age = _clean_age((info.get("sublimit_ages") or {}).get("fable"))
     if fable is None or age is None or age > STALE_SOFT:
         return f"{svc.name}: no fresh account-matched Fable sublimit"
-    if fable < frontier_gate()["frontier1_min_left"]:
+    if check_floor and fable < frontier_gate()["frontier1_min_left"]:
         return f"{svc.name}: Fable headroom is below its frontier floor"
     return None
 
@@ -4613,18 +4561,18 @@ def pool_fits(svc: Service, kind: str, info: dict[str, Any], *, min_headroom: fl
 
 
 def pool_usable(svc: Service, kind: str, quota: dict[str, Any], *, min_headroom: float = 15.0,
-                repo: str | None = None) -> bool:
-    """Could `svc` take `kind` now, by quota and readiness alone (not a wave cap or `exclude`)? Short means: ineligible,
-    not ready, claude's Fable sublimit under its floor (for `frontier`), or the pool's tightest window not fitting the slice
+                repo: str | None = None, ignore_frontier_floors: bool = False) -> bool:
+    """Could `svc` take `kind` now by quota and readiness? Short means: ineligible,
+    not ready, below a frontier floor, or the pool's tightest window not fitting the slice
     (`pool_fits`). A pool with no reading is usable unless it is a reserve or a fallback (fail closed)."""
     info = (quota or {}).get(svc.name) or {}
     if not svc.eligible(kind, quota) or not service_ready(svc):
         return False
     if _is_named_claude_profile(svc.acp_agent) and (
-        _named_claude_block(svc, info) or (kind == "frontier" and _named_claude_frontier_block(svc, info))
+        _named_claude_block(svc, info) or (kind == "frontier" and _named_claude_frontier_block(svc, info, check_floor=False))
     ):
         return False
-    if svc.name == "claude" and kind == "frontier" and fable_short(info):
+    if kind == "frontier" and not ignore_frontier_floors and frontier_floor_gates(svc, info):
         return False                       # not a candidate, never Opus in its place
     left = info.get("remaining")
     if left is None:
@@ -4769,7 +4717,7 @@ def route(kind: str, *, quota: dict[str, Any] | None = None,
             continue
         if kind != "api-only" and not service_ready(svc):
             continue                       # e.g. omp without a working Anthropic login
-        if kind == "frontier" and svc.name == "claude" and fable_short(quota.get("claude")):
+        if kind == "frontier" and frontier_floor_gates(svc, quota.get(svc.name) or {}):
             continue                       # Fable short: wait for its window, never hand a frontier slice to Opus (operator 2026-11-13)
         if kind == "frontier" and _is_named_claude_profile(svc.acp_agent):
             if reason := _named_claude_frontier_block(svc, quota.get(svc.name) or {}):
@@ -4900,26 +4848,6 @@ def barred_notes(kind: str, quota: dict[str, Any] | None, scope_repo: str | None
     return [barred[s.name] for s in discover(quota) if s.name in barred and s.eligible(kind, quota)]
 
 
-def canary_pool(svc: Service) -> str | None:
-    """Quota identity for pools whose meter cannot warn before a first refusal.
-
-    A canary name may be a provider (``antigravity``, ``zai``) or a pool
-    family (``openai_api``): match the service's provider, its ``pool`` family
-    and its declared ``pool_family`` so a family-named canary actually gates
-    (2026-11-17, D3: ``openai_api`` never matched while only ``svc.pool[0]``
-    was checked).
-    """
-    provider = svc.pool[0] if svc.pool else (svc.shares_pool or svc.name)
-    if svc.acp_agent == "antigravity":
-        return "antigravity"
-    candidates = [provider]
-    if svc.pool and len(svc.pool) > 1 and svc.pool[1]:
-        candidates.append(svc.pool[1])
-    if svc.pool_family:
-        candidates.append(svc.pool_family)
-    return next((c for c in candidates if c in CANARY_POOLS), None)
-
-
 def plan(kinds: list[str], *, quota: dict[str, Any] | None = None,
          min_headroom: float = 15.0,
          exclude: frozenset[str] | set[str] = frozenset(),
@@ -4941,33 +4869,24 @@ def plan(kinds: list[str], *, quota: dict[str, Any] | None = None,
          ) -> list[tuple[str, Choice | None]]:
     """Assign each slice kind to a service for ONE wave, right now.
 
-    `reservations` (the active rows of the frontier ledger, `_ledger.view`) are capacity already spoken for: every
-    `held` row owned by anyone but `holder` (None: everyone) counts against its pool's frontier per-wave cap, and
-    every counted row — others' `held` rows plus every unreconciled `settling` row (the holder's own included, matching
-    `reserve`) — is subtracted from pool headroom (`subtract_reservations`), so two repos cannot both take the last
-    frontier slot. Any unreconciled `settling` row past `SETTLE_MAX_S` (`settle_until <= now`) fails `frontier`
+    `reservations` (active rows from `_ledger.view`) debit pool headroom: others' held rows,
+    the holder's claimed or assigned rows, and every unreconciled settling row. A settling row
+    past `SETTLE_MAX_S` (`settle_until <= now`) fails frontier
     admission closed on its pool and `shares_pool` peers. `unreserved_consumers` (live Paseo frontier agents not in any
-    held reservation's `consumers`) each occupy 1 frontier slot and subtract their default frontier slice estimate from
-    headroom. The holder's own `held` rows are not counted: re-planning the slice it already holds must not block
-    itself (`reserve` counts every row, so it cannot over-reserve). `reservation_error` (an unreadable ledger) and
+    held reservation's `consumers`) each subtract their default frontier slice estimate from
+    headroom. A holder can re-plan its own unclaimed and unassigned reservation. Reserve charges every active row. `reservation_error` (an unreadable ledger) and
     `census_error` (an unreadable Paseo census) fail closed: every `frontier` slice comes back None with that reason in
     `refusals`. None for all reservation/census arguments (the default) leaves a plan as it was before the ledger.
 
     `kind_exclude` (route_adjust, W8) holds pools off per kind (`route(avoid=)`, so the quality band
     keeps its anchor); it is soft: a kind that finds no room, or only a choice `reject` refuses, is routed
     again with them allowed, so a hold never strands a kind. `reject(kind, choice)` returns a refusal
-    reason or None; a refused slice comes back None, takes no wave slot, and its reason is appended to
+    reason or None; a refused slice comes back None, does not debit wave headroom, and its reason is appended to
     `refusals` (one entry per slice, None when not refused). `scope_repo`: see `route` (the repo of the slices' --cwd).
     `exclude` skips named services only; `exclude_pools` expands across `shares_pool` parent and siblings.
 
-    Greedy in the given order (put the hardest first), honouring each
-    service's `max_parallel` so a wave spreads over pools. Slices that
-    find no room come back as None: leave them queued and re-plan when a
-    slice finishes. Re-run it at every wave boundary; it is a snapshot-file
-    read, so it is instant and costs no tokens."""
-    load: dict[str, int] = {}
-    canaries: set[str] = set()
-    frontier: dict[str, int] = {}
+    Greedy in the given order. Each selected frontier slice debits its estimated quota
+    from the remaining wave. Re-plan when headroom changes."""
     full = set(exclude) | shared_pool_peers(exclude_pools, _known_services(quota))
     out: list[tuple[str, Choice | None]] = []
     t = time.time() if now is None else now
@@ -4983,19 +4902,12 @@ def plan(kinds: list[str], *, quota: dict[str, Any] | None = None,
             if holder is None or x["holder"] != holder or x["state"] != "held"
             or bool(x.get("launch_claim")) or bool(x.get("consumers"))
         ]
-        for x in counted:
-            if x["state"] == "held":
-                for n in reservation_peers(x["pool"], quota):
-                    frontier[n] = frontier.get(n, 0) + 1
         for x in reservations:
             if x.get("state") == "settling" and x.get("settle_until", float("inf")) <= t:
                 for n in reservation_peers(x["pool"], quota):
                     timed_out_by_pool.setdefault(n, []).append(str(x["id"]))
         subtract_rows.extend(counted)
     if unreserved_consumers:
-        for u in unreserved_consumers:
-            for n in reservation_peers(u["pool"], quota):
-                frontier[n] = frontier.get(n, 0) + 1
         subtract_rows.extend(unreserved_consumers)
     if subtract_rows:
         quota = subtract_reservations(quota or {}, subtract_rows)
@@ -5019,12 +4931,9 @@ def plan(kinds: list[str], *, quota: dict[str, Any] | None = None,
                 refusals.append(f"frontier Paseo census unreadable, failing closed: {census_error}")
             out.append((kind, None))
             continue
-        skip = full | {s.name for s in discover(quota or {})
-                       if canary_pool(s) in canaries}
+        skip = full
         if kind == "frontier":
-            gate = frontier_gate()
-            skip = (skip | {n for n, k in frontier.items() if k >= frontier_per_wave(n, gate, quota, adjusted=bool(subtract_rows))}
-                    | set(timed_out_by_pool) | stale_wm_pools)
+            skip = skip | set(timed_out_by_pool) | stale_wm_pools
         held = (kind_exclude or {}).get(kind) or set()
         choice = route(kind, quota=quota, min_headroom=min_headroom, exclude=skip,
                        repo=repo, avoid=held, scope_repo=scope_repo, role=role, account_pool=account_pool)
@@ -5036,7 +4945,7 @@ def plan(kinds: list[str], *, quota: dict[str, Any] | None = None,
             if retry is not None and (choice is None or not retry_reason):
                 choice, reason = retry, retry_reason
         if reason:
-            choice = None                  # refused: no wave slot, the caller reports the reason
+            choice = None                  # refused: no quota debit, the caller reports the reason
         if kind == "frontier" and choice is None and reason is None:
             if timed_out_by_pool:
                 blocked_pools = sorted(p for p in timed_out_by_pool if p not in full)
@@ -5049,18 +4958,11 @@ def plan(kinds: list[str], *, quota: dict[str, Any] | None = None,
                     reason = _stale_watermark_reason(wm_blocked)
         if refusals is not None:
             refusals.append(reason)
-        if choice is not None:
-            name = choice.service.name
-            pool = canary_pool(choice.service)
-            if pool:
-                canaries.add(pool)
-                full.add(name)
-            load[name] = load.get(name, 0) + 1
-            if kind == "frontier":
-                for n in reservation_peers(name, quota):
-                    frontier[n] = frontier.get(n, 0) + 1
-            if load[name] >= choice.service.max_parallel:
-                full.add(name)
+        if choice is not None and kind == "frontier":
+            pool = choice.service.name
+            quota = subtract_reservations(quota or {}, [
+                {"pool": pool, "estimate_pct": default_frontier_estimate(pool, quota, repo)}
+            ])
         out.append((kind, choice))
     return out
 
@@ -5838,8 +5740,6 @@ def _adjust_command(args: argparse.Namespace, parser: argparse.ArgumentParser,
     if args.json:
         print(json.dumps({
             "enabled": cfg["enabled"], "snapshot_age_s": age, "fresh": result["fresh"],
-            "canary_pool_max": {p: 1 for p in sorted(CANARY_POOLS)},
-            "canary_release": "lead verifies one successful turn before adding agents",
             "held": result["held"], "events": result["events"], "dry_run": args.dry_run,
             "slices": [{"kind": k, "service": c.service.name if c else None,
                         "agent": c.service.acp_agent if c else None,
@@ -5851,8 +5751,6 @@ def _adjust_command(args: argparse.Namespace, parser: argparse.ArgumentParser,
                         "why": refusal or (c.why if c else unrouted_why(k, quota, skip))}
                        for k, c, refusal in result["rows"]]}, indent=1))
     else:
-        for pool in sorted(CANARY_POOLS):
-            print(f"canary pool {pool}: max=1; verify one successful turn before adding agents")
         if not result["fresh"] and cfg["enabled"]:
             print("WARNING: quota snapshot empty or older than "
                   f"{cfg['max_age_seconds']:g}s -> no hold or restore changed; run `aiuse --available --live` first",
@@ -5994,7 +5892,7 @@ def _ledger_print(row: dict[str, Any] | list[dict[str, Any]], as_json: bool) -> 
 
 
 def _ledger_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
-    """`reserve` / `release` / `renew` / `attach` / `ls` on the frontier ledger. Exit 0 done, 75 reserve refused (cap, headroom,
+    """`reserve` / `release` / `renew` / `attach` / `ls` on the frontier ledger. Exit 0 done, 75 reserve refused (headroom,
     timed-out unreconciled settling, or unreadable Paseo census), 66 no such active reservation, 1 ledger unreadable / unlockable /
     unwritable (or `ls` Paseo census unreadable: fail closed), 2 usage."""
     cmd = args.command
@@ -6160,6 +6058,9 @@ def _ledger_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -
         kinds = [k.strip() for k in args.kinds.split(",") if k.strip()]
         if kinds != ["frontier"]:
             parser.error("--kinds must be exactly `frontier` (the only reserved kind)")
+        override = args.operator_override
+        if override is not None and not override.strip():
+            parser.error("--operator-override requires a non-empty reason")
         holder = _holder_of(args, parser)
         svc = BY_NAME.get(args.pool)
         if svc is None:
@@ -6169,7 +6070,7 @@ def _ledger_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -
         target_srv = getattr(args, "target_server_id", None)
         if named:
             info = quota.get(svc.name) or {}
-            if reason := _named_claude_frontier_block(svc, info) or _named_claude_block(svc, info):
+            if reason := _named_claude_frontier_block(svc, info, check_floor=False) or _named_claude_block(svc, info):
                 raise _ledger.Refused(reason)
             local_srv = _local_paseo_server_id()
             if local_srv is None:
@@ -6181,7 +6082,8 @@ def _ledger_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -
             estimate = args.estimate
         else:
             estimate = default_frontier_estimate(svc.name, quota, args.repo)
-        gate = frontier_gate()
+        bypassed_gates: list[str] = []
+        audited_gates: list[str] | None = None
 
         def unreserved_cb(keep: list[dict[str, Any]]) -> list[dict[str, Any]]:
             live_rows, why = _read_live_paseo_rows(bypass_memo=True)
@@ -6190,24 +6092,45 @@ def _ledger_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -
                 raise _ledger.Refused(f"frontier Paseo census unreadable, failing closed: {err}")
             return found or []
 
-        def cap(rows: list[dict[str, Any]]) -> int:
-            return frontier_per_wave(svc.name, gate, subtract_reservations(quota, rows), adjusted=bool(rows))   # the same inputs `plan` uses
-
         def admit(rows: list[dict[str, Any]]) -> str | None:
             # every active reservation (the holder's own too) + unreserved live consumers are already spoken for
+            raw = quota.get(svc.name) or {}
+            windows = raw.get("windows") or {}
+            if (raw.get("unknown") or _pct(raw.get("remaining")) is None
+                    or any(_pct(value) is None for value in windows.values())):
+                return f"quota unreadable or unknown for {svc.name}"
             left = subtract_reservations(quota, rows)
-            if not pool_usable(svc, "frontier", left, repo=args.repo):
+            info = left.get(svc.name) or {}
+            bypassed_gates[:] = frontier_floor_gates(svc, info)
+            if svc.name == "claude" or named:
+                fable_left = _pct((info.get("sublimits") or {}).get("fable"))
+                fable_age = _clean_age((info.get("sublimit_ages") or {}).get("fable"))
+                if fable_left is None or fable_age is None or fable_age > ade_gates.GUARD_STATE_MAX_AGE_S:
+                    return f"quota unreadable or stale for {svc.name}'s Fable sublimit"
+                if estimate > fable_left:
+                    return f"headroom: the requested estimate of {estimate:g}% exceeds {svc.name}'s Fable sublimit"
+            if bypassed_gates and override is None:
+                return f"headroom: {svc.name} below {', '.join(bypassed_gates)}"
+            if audited_gates is not None and audited_gates != bypassed_gates:
+                return "frontier floors changed during reservation; retry with fresh quota"
+            if not pool_usable(svc, "frontier", left, repo=args.repo, ignore_frontier_floors=True):
                 return (f"headroom: {svc.name} cannot take a frontier slice after the {len(rows)} active reservation(s) "
                         "and/or unreserved consumer(s) are subtracted (pool short, not ready, or under the slice estimate)")
             # `pool_usable` fits the planner's own estimate; the amount being reserved (a larger --estimate too) must fit as well
             short = estimate_shortfall(left.get(svc.name) or {}, estimate)
             if short:
                 return f"headroom: the requested estimate of {estimate:g}% does not fit {svc.name}: {short}"
-            if named:
-                fable_left = _pct(((left.get(svc.name) or {}).get("sublimits") or {}).get("fable"))
-                if fable_left is None or estimate > fable_left:
-                    return f"headroom: the requested estimate of {estimate:g}% exceeds {svc.name}'s Fable sublimit"
             return None
+
+        def audit_override(row: dict[str, Any]) -> list[str]:
+            nonlocal audited_gates
+            model = suggest_model(svc, "frontier", quota.get(svc.name) or {}).partition(" ")[0]
+            _ledger.audit_operator_override(
+                holder=holder, pool=svc.name, model=model,
+                gates=bypassed_gates, reason=override, reservation=row["id"], operation="reserve",
+            )
+            audited_gates = list(bypassed_gates)
+            return audited_gates
 
         if _ledger._resolve_nats_backend(None, None) is not None and not origin_srv:
             prod_err = _ledger.production_daemon_error()
@@ -6222,7 +6145,8 @@ def _ledger_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -
             origin_srv = st_data["serverId"].strip()
             if not target_srv:
                 target_srv = origin_srv
-        row = _ledger.reserve(pool=svc.name, holder=holder, peers=reservation_peers(svc.name, quota), cap=cap,
+        row = _ledger.reserve(pool=svc.name, holder=holder, peers=reservation_peers(svc.name, quota),
+                              audit_override=audit_override if override is not None else None,
                               estimate_pct=estimate, ttl=args.ttl, repo=args.repo or "", slice_=args.slice or "",
                               consumers=args.consumer, admit=admit, unreserved=unreserved_cb, reading_at=reading_at,
                               origin_server_id=origin_srv,
@@ -6272,6 +6196,7 @@ def main(argv: list[str] | None = None) -> int:
     rs.add_argument("--consumer", action="append", default=[], help="full agent id that will consume the pool (repeatable; `attach` adds later)")
     rs.add_argument("--origin-server-id", default=None, help="origin Paseo serverId reserving this cross-host frontier slot")
     rs.add_argument("--target-server-id", default=None, help="target Paseo serverId where the frontier worker will run")
+    rs.add_argument("--operator-override", metavar="REASON", help="audit an operator-authorized frontier-floor bypass")
     rs.add_argument("--json", action="store_true")
     rl = sub.add_parser("release", help="the consumer finished: free the slot; its estimate keeps counting until a newer quota reading")
     rl.add_argument("id")
@@ -6463,10 +6388,7 @@ def main(argv: list[str] | None = None) -> int:
             if isinstance(repo_cfg.get("required_capabilities"), list):
                 req_caps = sorted(set(req_caps) | {str(x) for x in repo_cfg["required_capabilities"]})
             online_ids = _fr.read_online_server_ids() if (snap["settings"].get("enabled") is True or req_host not in ("auto", "local")) else None
-            # Track per-wave pool, canary-pool, and per-host slot usage so multi-slice waves spread across hosts
-            # and never exceed wave/canary/max_agents caps.
-            wave_pool_counts: dict[str, int] = {}
-            wave_canary_counts: dict[str, int] = {}
+            # Track per-host admission for this wave.
             wave_host_reserved: dict[str, int] = {}
             try:
                 import ade_fleet_state as _fs  # noqa: PLC0415
@@ -6475,12 +6397,6 @@ def main(argv: list[str] | None = None) -> int:
                 wave_host_reserved.update(_fs.load_active_pending_leases(_snap_beacons))
             except Exception:  # noqa: BLE001 - optional anti-herd lease hint never blocks plan
                 pass
-            for _k, _c in rows:
-                if _c is not None:
-                    wave_pool_counts[_c.service.name] = wave_pool_counts.get(_c.service.name, 0) + 1
-                    _cp = canary_pool(_c.service)
-                    if _cp is not None:
-                        wave_canary_counts[_cp] = wave_canary_counts.get(_cp, 0) + 1
             for i, (k, c) in enumerate(rows):
                 if c is None:
                     continue
@@ -6501,17 +6417,11 @@ def main(argv: list[str] | None = None) -> int:
                     "model": c.model,
                     "rank": c.service.rank_for(k),
                 }]
-                cur_cp = canary_pool(c.service)
                 for alt_name in (c.alternatives or []):
                     alt_svc = BY_NAME.get(alt_name)
                     if alt_svc is None or alt_svc.name == c.service.name:
                         continue
                     if _is_named_claude_profile(alt_svc.acp_agent) and effective_req_host != "local":
-                        continue
-                    alt_cp = canary_pool(alt_svc)
-                    if alt_cp is not None and alt_cp != cur_cp and wave_canary_counts.get(alt_cp, 0) >= 1:
-                        continue
-                    if alt_svc.max_parallel and wave_pool_counts.get(alt_svc.name, 0) >= alt_svc.max_parallel:
                         continue
                     cands.append({
                         "service": alt_svc.name,
@@ -6556,14 +6466,6 @@ def main(argv: list[str] | None = None) -> int:
                     alt_svc = BY_NAME.get(hp.selected_service)
                     if alt_svc is not None:
                         prev_svc = c.service.name
-                        prev_cp = canary_pool(c.service)
-                        new_cp = canary_pool(alt_svc)
-                        wave_pool_counts[prev_svc] = max(0, wave_pool_counts.get(prev_svc, 1) - 1)
-                        wave_pool_counts[alt_svc.name] = wave_pool_counts.get(alt_svc.name, 0) + 1
-                        if prev_cp is not None:
-                            wave_canary_counts[prev_cp] = max(0, wave_canary_counts.get(prev_cp, 1) - 1)
-                        if new_cp is not None:
-                            wave_canary_counts[new_cp] = wave_canary_counts.get(new_cp, 0) + 1
                         c.service = alt_svc
                         q_alt = quota.get(alt_svc.name) if isinstance(quota, dict) else None
                         c.model = suggest_model(alt_svc, k, q_alt or {})
@@ -6588,8 +6490,6 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({
                 "snapshot_age_s": age, "stale": stale,
                 "quota_source": quota_source_info(),
-                "canary_pool_max": {p: 1 for p in sorted(CANARY_POOLS)},
-                "canary_release": "lead verifies one successful turn before adding agents",
                 "slices": [{"kind": k, "service": c.service.name if c else None,
                             "cli": c.service.cli if c else None,
                             "agent": c.service.acp_agent if c else None,
@@ -6609,8 +6509,6 @@ def main(argv: list[str] | None = None) -> int:
                             "why": c.why if c else (refusals[i] if i < len(refusals) and refusals[i] else unrouted_why(k, quota, skip))}
                            for i, (k, c) in enumerate(rows)]}, indent=1))
         else:
-            for pool in sorted(CANARY_POOLS):
-                print(f"canary pool {pool}: max=1; verify one successful turn before adding agents")
             if QuotaSource.fallback_reason:
                 print(f"WARNING: {QuotaSource.fallback_reason}; quota below is from the "
                       "snapshot file and misses aiuse's credits override and Admin API "

@@ -370,12 +370,12 @@ class TestRepairs(Base):
         return {"w8-a": reading(80), "w8-b": reading(80)}
 
     def test_multi_slice_kind_tracks_first_slice_and_logs_once(self):  # A2
-        a = svc("w8-a", 1, max_parallel=1)
+        a = svc("w8-a", 1)
         with mock.patch.object(r, "discover", return_value=[a, self.b]), \
              mock.patch.object(r, "SERVICES", (a, self.b)), \
              mock.patch.object(r, "BY_NAME", {"w8-a": a, "w8-b": self.b}):
             res = self.run_adjust(["code", "code"], self.ok())
-            self.assertEqual(self.pools(res), ["w8-a", "w8-b"])
+            self.assertEqual(self.pools(res), ["w8-a", "w8-a"])
             self.assertEqual([e["event"] for e in res["events"]], ["route"])
             state = res["state"]
             res = self.run_adjust(["code", "code"], self.ok(), state, now=NOW + timedelta(minutes=1))
@@ -439,7 +439,7 @@ class TestRepairs(Base):
 
     def test_refused_choice_does_not_consume_a_slot(self):  # A10d
         astra = r.Service("w8-astra", "w8-astra", {"frontier": 1}, "subscription", judgment_tier=True,
-                          max_parallel=1, models={"frontier": "gpt-6-astra --effort high"})
+                          models={"frontier": "gpt-6-astra --effort high"})
         refusals: list = []
         with mock.patch.object(r, "discover", return_value=[astra]), \
              mock.patch.object(r, "SERVICES", (astra,)), mock.patch.object(r, "BY_NAME", {"w8-astra": astra}):
@@ -602,29 +602,10 @@ class TestCli(Base):
         self.assertEqual(code, r.ADJUST_EXIT_REFUSED)
         self.assertIn("REFUSED", out)
 
-    def test_canary_cap_survives_adjust_and_json_mirrors_plan(self):  # review F1, F2 (#581)
-        a = svc("w8-a", 1, max_parallel=4)
-        alias = svc("w8-alias", 2, max_parallel=4, shares_pool="w8-a")     # same blind meter as w8-a
-        b = svc("w8-b", 5, max_parallel=4)
-        self.quota = {"w8-a": reading(80), "w8-alias": reading(80), "w8-b": reading(80)}
-        with mock.patch.object(r, "discover", return_value=[a, alias, b]), \
-             mock.patch.object(r, "SERVICES", (a, alias, b)), \
-             mock.patch.object(r, "BY_NAME", {"w8-a": a, "w8-alias": alias, "w8-b": b}), \
-             mock.patch.object(r, "CANARY_POOLS", frozenset({"w8-a"})):
-            code, out, _ = self.call("adjust", "--kinds", "code,code,code", "--json")
-            doc = json.loads(out)
-            self.assertEqual(code, 0)
-            self.assertEqual(doc["canary_pool_max"], {"w8-a": 1})
-            self.assertEqual(doc["canary_release"], "lead verifies one successful turn before adding agents")
-            names = [x["service"] for x in doc["slices"]]
-            self.assertEqual(names, ["w8-a", "w8-b", "w8-b"])                          # blind pool: one per wave, alias included
-            _, text, _ = self.call("adjust", "--kinds", "code", "--dry-run")
-            self.assertIn("canary pool w8-a: max=1", text)
-
     def test_adjust_exclude_pool_skips_shared_peers_and_rejects_unknown_pool(self):
-        a = svc("w8-a", 1, max_parallel=4, pool=("antigravity", "gemini"), agent="antigravity")
-        alias = svc("w8-alias", 2, max_parallel=4, shares_pool="w8-a", agent="antigravity")
-        b = svc("w8-b", 5, max_parallel=4)
+        a = svc("w8-a", 1, pool=("antigravity", "gemini"), agent="antigravity")
+        alias = svc("w8-alias", 2, shares_pool="w8-a", agent="antigravity")
+        b = svc("w8-b", 5)
         self.quota = {"w8-a": reading(80), "w8-alias": reading(80), "w8-b": reading(80)}
         with mock.patch.object(r, "discover", return_value=[a, alias, b]), \
              mock.patch.object(r, "SERVICES", (a, alias, b)), \

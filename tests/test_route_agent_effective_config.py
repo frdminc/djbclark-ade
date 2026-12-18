@@ -98,7 +98,7 @@ def test_legacy_runtime_policy_matches_pure_reader_and_keeps_limits(tree):
     assert {row["name"]: row["retired"] for row in printed["services"]} == {
         row["name"]: row.get("retired", False) for row in expected["service"]
     }
-    assert printed["frontier_gate"]["frontier2_per_wave"] == 1
+    assert "frontier2_per_wave" not in printed["frontier_gate"]
     assert printed["frontier_gate"]["frontier2_min_left"] == 60
 
 
@@ -114,7 +114,6 @@ fable_lead = false
 "codex:frontier" = 25.0
 [gates.frontier]
 frontier1_judged = 0
-frontier2_per_wave = 99
 frontier2_min_left = 1
 ''')
     result = cli(tree, "policy")
@@ -126,7 +125,6 @@ frontier2_min_left = 1
     assert policy["path"] == str(base_path)
     assert policy["provenance"]["local_config"] == str(local)
     assert policy["frontier_gate"]["frontier1_judged"] == 0
-    assert policy["frontier_gate"]["frontier2_per_wave"] == 1
     assert policy["frontier_gate"]["frontier2_min_left"] == 60
     loaded, _ = router.load_effective_policy(root=root, home=home, environ={})
     assert loaded["dispatch"]["repo_overrides"]["tendcf"]["estimate_floor"]["codex:frontier"] == 25
