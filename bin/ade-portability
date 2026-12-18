@@ -267,7 +267,7 @@ class Audit:
                     flag("env-arguments", "advisory", "verify shebang argument splitting across target kernels")
         elif mode == "100755" and sample:
             flag("executable-text", "advisory", "executable text has no shebang")
-        if b"\r\n" in sample and not first.endswith(b"\r") and (first.startswith(b"#!") or path.endswith(".sh")):
+        if b"\r\n" in sample and not (first.startswith(b"#!") and first.endswith(b"\r")) and (first.startswith(b"#!") or path.endswith(".sh")):
             flag("script-crlf", "advisory", "CRLF found in script sample")
 
     def scan(self, root):

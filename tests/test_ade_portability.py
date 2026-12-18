@@ -53,6 +53,12 @@ class TestPortability(unittest.TestCase):
                          [(name, "shebang-crlf")])
         self.assertEqual(self.scan(str(self.repo))[-1]["errors"], 0)
 
+    def test_crlf_first_line_without_shebang_still_flags_script_crlf(self):
+        self.write("env.sh", b"export ANSWER=42\r\necho ok\r\n")
+        self.git("add", "--", "env.sh")
+        rows = self.scan(str(self.repo))
+        self.assertIn(("env.sh", "script-crlf"), [(row.get("path"), row.get("rule")) for row in rows[:-1]])
+
     def test_linked_worktree_and_aliases_preserve_distinct_state(self):
         self.write("hook", b"#!/usr/bin/env bash\n", executable=True)
         self.git("add", "--", "hook")
