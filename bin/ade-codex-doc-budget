@@ -1,0 +1,21 @@
+#!/usr/bin/env -S python3 -I
+"""ade-codex-doc-budget: detect and fix Codex's `project_doc_max_bytes` budget. See docs/codex-doc-budget.md.
+
+  ade-codex-doc-budget check [--json] [--no-sessions]
+  ade-codex-doc-budget fix [--dry-run] [--json]
+
+`check` is read-only (no network): the effective limit, the combined global + project instruction bytes per Codex project
+and worktree, the target, and any over-budget warning found in recent session logs. `fix` raises the one top-level key,
+never lowers it, edits nothing else, backs up beside, and verifies with tomllib.
+Exit 0 ok, 1 limit below target (check), 2 error.
+"""
+import os
+import sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+
+from ade_codex_doc_budget import main  # noqa: E402
+
+if __name__ == "__main__":
+    sys.exit(main())

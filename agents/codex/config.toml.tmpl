@@ -9,12 +9,13 @@ sandbox_mode = "danger-full-access"
 approval_policy = "never"
 personality = "pragmatic"
 service_tier = "default"
-# Global + project instruction docs share one byte budget (project_doc_max_bytes, default 32768). The
-# rendered global ~/.codex/AGENTS.md (~24.7 KB: home instructions + collie-appended skill docs) plus a
-# project AGENTS.md (cfengine-all is ~24.2 KB) exceed the default, so Codex truncated the project doc at
-# startup ("project doc exceeds remaining budget"). Raise the budget rather than trim either file; the
-# canonical home instruction source stays within the <=200-line / <=14000-byte policy.
-project_doc_max_bytes = 65536
+# Codex truncates the *project* AGENTS.md docs to project_doc_max_bytes (default 32768) and warns when the
+# combined global + project text is over it. Measured 2026-12-18 on vps-hub: global ~/.codex/AGENTS.md
+# 13,088 B; djbclark-ade AGENTS.md 60,352 B (combined ~73.5 KB; a nested doc under litellm reached ~107 KB).
+# The older Mac figure (~24.7 KB global with collie-appended skill docs) is not current. Target rule:
+# max(262144, next power of two >= 2 x the largest combined text), capped at 1 MiB. ade-codex-doc-budget
+# (docs/codex-doc-budget.md) checks it and the daily updater unit 55-codex-doc-budget raises it, raise-only.
+project_doc_max_bytes = 262144
 notify = [
     "{{ .home }}/ops/site-private/.codex-runtime/computer-use/Codex Computer Use.app/Contents/SharedSupport/SkyComputerUseClient.app/Contents/MacOS/SkyComputerUseClient",
     "turn-ended",

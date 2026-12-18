@@ -1,0 +1,41 @@
+#!/usr/bin/env python3
+"""55-codex-doc-budget — keep Codex's `project_doc_max_bytes` above the instruction files' size.
+
+Runs on every host the daily updater runs on. Raise-only atomic edit of the one top-level key of
+`$CODEX_HOME/config.toml` (docs/codex-doc-budget.md); a no-op when the limit already meets the target,
+a skip when there is no Codex home. Never touches any other key and never lowers the value.
+"""
+from __future__ import annotations
+
+import os
+import sys
+
+import ade_codex_doc_budget as budget
+
+DRY_RUN = os.environ.get("ADE_DRY_RUN") == "1"
+
+
+def main() -> int:
+    try:
+        result = budget.fix(dry_run=DRY_RUN)
+    except budget.BudgetError as exc:
+        print(f"FAILED codex-doc-budget ({exc})")
+        return 1
+    action = result["action"]
+    if action == "skipped":
+        print(f"SKIPPED codex-doc-budget ({result['reason']})")
+    elif action == "noop":
+        why = result.get("reason") or f"limit {result['limit']} already >= target {result['target']}"
+        print(f"SKIPPED codex-doc-budget ({why})")
+    elif action == "would-raise":
+        print(f"WOULD_UPDATE codex-doc-budget ({budget.KEY} {result['from']} -> {result['limit']})")
+    else:
+        print(f"UPDATED codex-doc-budget ({budget.KEY} {result['from']} -> {result['limit']})")
+    report = budget.check(scan=False)
+    for warning in report["warnings"]:
+        print(f"WARNING codex-doc-budget {warning}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
