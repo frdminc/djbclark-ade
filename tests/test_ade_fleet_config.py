@@ -116,7 +116,7 @@ def test_tracked_fleet_toml_defaults_and_no_hosts():
     assert cfg.profiles["interactive"]["admit_per_core"] == 2.5
     assert cfg.profiles["interactive"]["boost_per_core"] == 2.5
     assert cfg.profiles["interactive"]["gui_hog"] is True
-    assert cfg.profiles["headless"]["admit_per_core"] == 5.0
+    assert cfg.profiles["headless"]["admit_per_core"] == 2.0
     assert cfg.profiles["headless"]["gui_hog"] is False
     assert "*credentials*" in cfg.sync_deny_patterns
     assert ".env" in cfg.sync_deny_patterns
@@ -134,7 +134,7 @@ def test_overlay_merges_hosts_profiles_and_sync_deny(tmp_path: Path):
     assert cfg.host_by_name("dann").excluded is True
     assert cfg.host_by_server_id("srv_VPS_TEST").cgroup_slice == "agents.slice"
     assert cfg.profiles["headless"]["bg_cpus"] == 6
-    assert cfg.profiles["headless"]["admit_per_core"] == 5.0
+    assert cfg.profiles["headless"]["admit_per_core"] == 2.0
     assert "*.custom-secret" in cfg.sync_deny_patterns
     assert "*credentials*" in cfg.sync_deny_patterns
 

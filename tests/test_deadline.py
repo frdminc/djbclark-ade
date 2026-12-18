@@ -663,7 +663,7 @@ def test_owner_relay_declares_a_sender_and_uses_the_shims_flags(env):
     assert p["EnvironmentVariables"]["RELAY_SENDER_NAME"] == "deadline-sweep", "a launchd job has no Paseo id: the shim names it in its sender prefix"
 
 
-def _write_native_paseo(env, *, send_status="sent", pending=None, status="idle", provider="claude/sonnet"):
+def _write_native_paseo(env, *, send_status="sent", pending=None, status="idle", provider="claude/sonnet", archived=False, inspect_error=None):
     """Fake paseo for the native owner-notice path: inspect + queue send."""
     pending_json = "[]" if pending is None else json.dumps(pending)
     (env.tmp / "paseo").write_text(
@@ -671,8 +671,9 @@ def _write_native_paseo(env, *, send_status="sent", pending=None, status="idle",
         'open(os.environ["DL_LOG"], "a").write("PASEO " + " ".join(sys.argv[1:]) + "\\n")\n'
         'a = sys.argv[1:]\n'
         'if a[:2] == ["agent", "inspect"]:\n'
+        f'    if {inspect_error!r}: sys.stderr.write({inspect_error!r}); sys.exit(1)\n'
         f'    aid = a[2]\n'
-        f'    sys.stdout.write(json.dumps({{"Id": aid, "Archived": False, '
+        f'    sys.stdout.write(json.dumps({{"Id": aid, "Archived": {archived!r}, '
         f'"PendingPermissions": {pending_json}, "Status": {status!r}, '
         f'"Provider": {provider!r}}}) + "\\n"); sys.exit(0)\n'
         'if a and a[0] == "send":\n'
@@ -1327,10 +1328,116 @@ def test_a_replaced_owner_is_told_through_its_successor(env, monkeypatch):
 
 
 def test_a_refused_owner_gets_nothing(env, monkeypatch):
-    dl = _guarded_deadline(env, monkeypatch, lambda g, o: g.Decision(g.REFUSE, o, "archived and nothing replaced it"))
+    dl = _guarded_deadline(env, monkeypatch, lambda g, o: g.Decision(g.REFUSE, o, "archived and nothing replaced it", final=True))
+    _write_native_paseo(env, archived=True)   # the fresh lookup proves it: terminal
     rc, msg = dl.relay_rc("owner-gone", "budget blown")
-    assert rc == 2 and "archived and nothing replaced it" in msg
+    assert rc == dl.REFUSED and "archived and nothing replaced it" in msg
     assert "PASEO send" not in (env.log.read_text() if env.log.exists() else "")
+
+
+def test_a_transient_guard_refusal_is_retried_not_terminal(env, monkeypatch):
+    """The guard also refuses fail-closed on transient conditions; a live owner must keep the normal retry schedule."""
+    for why in ("lead repo (L1) is transferring; retry once handoff commits",
+                "fleet lead authority unavailable (coord.sock timeout); refusing send fail-closed",
+                "enrolled authority unavailable; no local fallback"):
+        dl = _guarded_deadline(env, monkeypatch, lambda g, o, why=why: g.Decision(g.REFUSE, o, why))
+        rc, msg = dl.relay_rc("owner-live", "budget blown")   # the fake paseo says: not archived
+        assert rc == 2 and why in msg, (rc, msg)
+    _write_native_paseo(env, inspect_error="paseo agent inspect timeout after 30s")
+    assert dl.relay_rc("owner-live", "x")[0] == 2, "an unreadable lookup proves nothing"
+    assert "PASEO send" not in (env.log.read_text() if env.log.exists() else "")
+
+
+def test_an_owner_archived_while_its_handoff_is_in_progress_keeps_retrying(env, monkeypatch):
+    """A lead mid-handoff can be archived while the guard still says transferring: only the guard's own final refusal (archived,
+    nothing replaced it) or a nonexistent owner settles the notice; a transfer or pending successor is retried."""
+    _write_native_paseo(env, archived=True)
+    for why in ("lead repo (L1) is transferring; retry once handoff commits",
+                "successor pending: the handoff has not committed"):
+        dl = _guarded_deadline(env, monkeypatch, lambda g, o, why=why: g.Decision(g.REFUSE, o, why))
+        _write_native_paseo(env, archived=True)
+        rc, msg = dl.relay_rc("owner-moving", "budget blown")
+        assert rc == 2 and why in msg, (rc, msg)
+    dl = _guarded_deadline(env, monkeypatch, lambda g, o: g.Decision(g.REFUSE, o, "archived, no handoff", final=True))
+    _write_native_paseo(env, archived=True)
+    assert dl.relay_rc("owner-moving", "x")[0] == dl.REFUSED
+    dl = _guarded_deadline(env, monkeypatch, lambda g, o: g.Decision(g.REFUSE, o, "transferring"))
+    _write_native_paseo(env, inspect_error="Agent not found: owner-moving")
+    monkeypatch.setattr(dl, "_deadline_use_daemon", lambda: False)
+    assert dl.relay_rc("owner-moving", "x")[0] == dl.REFUSED, "a nonexistent owner is final whatever the guard said"
+
+
+class _FakePc:
+    """Stand-in for ade_paseo_client on the daemon path."""
+
+    class DaemonError(Exception):
+        pass
+
+    class AgentNotFoundError(DaemonError, LookupError):
+        pass
+
+    def __init__(self, exc, ws_exc=None):
+        self._exc = exc
+        self._ws_exc = ws_exc   # what the WebSocket `fetch_agent` raises (None: it finds the agent)
+        outer = self
+
+        class PaseoClient:
+            def __init__(self, timeout=None):
+                pass
+
+            def inspect_agent(self, agent_id, cli_shape=False):
+                raise outer._exc(agent_id)
+
+            def _ws(self):
+                return outer._ws_cm()
+
+        self.PaseoClient = PaseoClient
+
+    def _ws_cm(self):
+        outer = self
+
+        class _Ws:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def fetch_agent(self, agent_id, timeout=None):
+                if outer._ws_exc is not None:
+                    raise outer._ws_exc(agent_id)
+                return {"id": agent_id}
+
+        return _Ws()
+
+
+def test_not_found_is_decided_by_the_lookup_not_by_loose_text(env, inproc, monkeypatch):
+    dl = inproc
+    monkeypatch.setattr(dl, "_deadline_use_daemon", lambda: True)
+    pc = _FakePc(lambda aid: _FakePc.AgentNotFoundError(f"agent {aid} not found"))
+    monkeypatch.setattr(dl, "_deadline_paseo_client", lambda: pc)
+    assert dl._inspect_owner("owner-x")[3] is True, "the daemon proved this very agent does not exist"
+    # the default MCP transport: its not-found has no id, so the daemon's own WS lookup confirms it
+    pc1 = _FakePc(lambda aid: _FakePc.AgentNotFoundError("get_agent_status: not found"),
+                  lambda aid: _FakePc.AgentNotFoundError(f"agent {aid} not found"))
+    monkeypatch.setattr(dl, "_deadline_paseo_client", lambda: pc1)
+    assert dl._inspect_owner("owner-x")[3] is True, "confirmed by the daemon naming this agent"
+    pc2 = _FakePc(lambda aid: _FakePc.AgentNotFoundError("get_agent_status: not found"))   # a renamed MCP tool: the lookup finds the agent
+    monkeypatch.setattr(dl, "_deadline_paseo_client", lambda: pc2)
+    assert dl._inspect_owner("owner-x")[3] is False, "the WS lookup found it: only the tool was missing"
+    pc2b = _FakePc(lambda aid: _FakePc.AgentNotFoundError("get_agent_status: not found"), lambda aid: _FakePc.DaemonError("no ws"))
+    monkeypatch.setattr(dl, "_deadline_paseo_client", lambda: pc2b)
+    assert dl._inspect_owner("owner-x")[3] is False, "an unconfirmed id-less not-found proves nothing"
+    pc3 = _FakePc(lambda aid: _FakePc.DaemonError("daemon refused"))
+    monkeypatch.setattr(dl, "_deadline_paseo_client", lambda: pc3)
+    assert dl._inspect_owner("owner-x")[3] is False
+    monkeypatch.setattr(dl, "_deadline_use_daemon", lambda: False)   # CLI path
+    monkeypatch.setattr(dl, "_paseo_json", lambda *a, **k: (1, None, "sh: exec: paseo: not found"))
+    assert dl._inspect_owner("owner-x")[3] is False, "a missing binary is not a missing agent"
+    monkeypatch.setattr(dl, "_paseo_json", lambda *a, **k: (1, None, "Agent not found: owner-x"))
+    assert dl._inspect_owner("owner-x")[3] is True
+    monkeypatch.setattr(dl, "_paseo_json", lambda *a, **k: (1, None, "Agent not found: someone-else"))
+    assert dl._inspect_owner("owner-x")[3] is False
 
 
 def test_ps_pins_tz_utc_and_same_start_handles_legacy_tz(inproc, monkeypatch):
@@ -1461,3 +1568,449 @@ def test_stateless_run_retires_abandoned_when_gone_but_keeps_expiry_and_unverifi
     assert "lost (unverified)" in env.run("sweep", "--no-agents", now=T0 + 5).stdout
     assert env.record("sl-unv")["state"] == "lost"
 
+
+
+# ---------- backlog guard (2026-12-17, vps-hub: the first sweep on a host with a stale backlog flooded owners and Telegram) ----------
+
+HOUR = 3600
+
+
+def silent(env) -> bool:
+    return not env.log.exists() or env.log.read_text() == ""
+
+
+def test_stale_announce_only_record_is_retired_quietly_no_notice_no_ping(env):
+    assert start(env, "bg-run-1-1", "--budget", "10", "--on-expire", "notify").returncode == 0
+    dry = env.run("sweep", "--dry-run", "--no-agents", now=T0 + 30 * HOUR)
+    assert "would retire: abandoned (stale backlog" in dry.stdout and env.record("bg-run-1-1")["state"] == "running"
+    r = env.run("sweep", "--no-agents", now=T0 + 30 * HOUR)
+    assert "bg-run-1-1: abandoned (stale backlog: overdue 29h59m, more than 24h00m" in r.stdout
+    rec = env.record("bg-run-1-1")
+    assert rec["state"] == "abandoned" and "stale backlog" in rec["reason"] and not rec.get("recovery") and not rec.get("notice")
+    assert silent(env), "no owner relay and no Hermes ping"
+    assert env.run("sweep", "--no-agents", now=T0 + 30 * HOUR + 60).stdout == "", "logged once"
+
+
+def test_overdue_below_the_cutoff_still_announces_and_the_cutoff_is_configurable(env):
+    stamp = env.state / ".sweep-stamp"
+    assert start(env, "recent", "--budget", "10", "--on-expire", "notify").returncode == 0
+    assert "expired" in env.run("sweep", "--no-agents", now=T0 + 10 + 23 * HOUR).stdout
+    assert env.record("recent")["state"] == "expired" and env.calls("RELAY") and env.calls("PING")
+    stamp.unlink()   # a host that never swept: a backlog
+    assert start(env, "tight", "--budget", "10", "--on-expire", "notify", now=T0 + 100 * HOUR).returncode == 0
+    r = env.run("sweep", "--no-agents", now=T0 + 100 * HOUR + 10 + 2 * HOUR, DEADLINE_STALE="1h")
+    assert "abandoned (stale backlog" in r.stdout and env.record("tight")["state"] == "abandoned"
+    stamp.unlink()
+    assert start(env, "off", "--budget", "10", "--on-expire", "notify", now=T0 + 200 * HOUR).returncode == 0
+    env.run("sweep", "--no-agents", now=T0 + 200 * HOUR + 10 + 90 * HOUR, DEADLINE_STALE="0")
+    assert env.record("off")["state"] == "expired", "DEADLINE_STALE=0 turns the cutoff off"
+
+
+def test_a_deadline_that_passed_while_the_sweeper_was_down_is_news_not_backlog(env):
+    """The cutoff counts from what a sweeper could have seen: with a previous pass on record, a deadline that passed after it is
+    announced (and a live runaway still killed with its notice), however long the timer was down."""
+    assert env.run("sweep", "--no-agents", now=T0).returncode == 0           # the last pass before the outage
+    assert start(env, "outage", "--budget", "10", "--on-expire", "notify", now=T0 + 5).returncode == 0
+    c = env.child("sleep 60")
+    time.sleep(0.2)
+    assert start(env, "outage-run", "--budget", "10", "--pid", str(c.pid), "--on-expire", "relay", now=T0 + 5).returncode == 0
+    r = env.run("sweep", "--no-agents", now=T0 + 40 * HOUR)                    # 40 h later, the timer is back
+    assert "stale backlog" not in r.stdout
+    assert env.record("outage")["state"] == "expired" and env.record("outage-run")["state"] == "expired"
+    assert len(env.calls("RELAY")) >= 1 and len(env.calls("PING")) >= 1
+    c.wait(timeout=5)
+
+
+def test_heartbeat_overdue_counts_from_the_last_beat(env):
+    assert start(env, "hb", "--budget", "100h", "--heartbeat", "10m", "--on-expire", "notify").returncode == 0
+    assert env.run("sweep", "--no-agents", now=T0 + 10 * 60 + 5).stdout.startswith("hb: expired")   # 5 s overdue
+    assert start(env, "hb2", "--budget", "100h", "--heartbeat", "10m", "--on-expire", "notify").returncode == 0
+    r = env.run("sweep", "--no-agents", now=T0 + 26 * HOUR)
+    assert "hb2: abandoned (stale backlog" in r.stdout
+
+
+def test_stale_runaway_is_still_killed_but_nobody_is_told(env):
+    """Decision: the cutoff silences notifications only; a verified live process past its budget is still stopped."""
+    c = env.child("sleep 60")
+    time.sleep(0.2)
+    assert start(env, "runaway", "--budget", "10", "--pid", str(c.pid)).returncode == 0
+    r = env.run("sweep", "--no-agents", now=T0 + 30 * HOUR)
+    assert "stopped (budget exceeded)" in r.stdout and "[notice suppressed: stale backlog]" in r.stdout
+    c.wait(timeout=5)
+    rec = env.record("runaway")
+    assert rec["state"] == "expired" and rec["recovery"]["suppressed"] == "stale backlog" and not rec.get("notice")
+    assert silent(env)
+
+
+def test_stale_kill_that_fails_still_tells_the_owner(env, inproc, monkeypatch):
+    dl = inproc
+    info = dl.proc_info(1)
+    rec = {"name": "stuck-stale", "owner": "owner-1", "pid": 1, "pgid": None, "pid_start": info[0], "pgid_start": None,
+           "started": T0 - 30 * HOUR, "last_beat": T0 - 30 * HOUR, "budget_s": 10, "grace_s": 5, "on_expire": "kill", "state": "running"}
+    dl.save(rec)
+    monkeypatch.setattr(dl, "PASS", dl.Pass(5, None))   # a sweep pass on a host that never swept: the record is backlog
+    assert dl.is_stale(rec, dl.now())
+    assert "KILL FAILED" in dl.step(rec) and len(env.calls("RELAY")) == 1
+
+
+def test_stale_record_whose_process_is_gone_is_abandoned_not_lost(env):
+    c = env.child("sleep 60")
+    time.sleep(0.2)
+    assert start(env, "dead-stale", "--budget", "10", "--pid", str(c.pid)).returncode == 0
+    os.killpg(c.pid, signal.SIGKILL)
+    c.wait()
+    r = env.run("sweep", "--no-agents", now=T0 + 30 * HOUR)
+    assert "dead-stale: abandoned (stale backlog" in r.stdout and env.record("dead-stale")["state"] == "abandoned"
+    assert silent(env)
+
+
+def _expired_batch(env, n: int) -> None:
+    for i in range(n):
+        assert start(env, f"batch-{i:02d}", "--budget", "10", "--on-expire", "notify").returncode == 0
+
+
+def test_burst_cap_sends_n_notices_and_defers_the_rest_to_later_passes(env):
+    _expired_batch(env, 8)
+    r = env.run("sweep", "--no-agents", now=T0 + 20, DEADLINE_MAX_NOTICES="3")
+    assert r.stdout.count("[notice deferred to a later pass: burst cap]") == 5, "each deferred expiry is logged by name"
+    assert len(env.calls("RELAY")) == 3
+    pings = env.calls("PING")
+    assert len(pings) == 4 and sum("deadline sweep: 5 more notices deferred (burst cap 3 per pass), sent on the next passes; see sweep.log" in p for p in pings) == 1
+    states = [env.record(f"batch-{i:02d}") for i in range(8)]
+    assert all(rec["state"] == "expired" for rec in states), "enforcement is unchanged: only the notices wait"
+    assert sum(1 for rec in states if (rec.get("recovery") or {}).get("deferred")) == 5
+    env.run("sweep", "--no-agents", now=T0 + 100, DEADLINE_MAX_NOTICES="3")
+    assert len(env.calls("RELAY")) == 6, "3 more on the next pass: nothing is dropped"
+    env.run("sweep", "--no-agents", now=T0 + 200, DEADLINE_MAX_NOTICES="3")
+    assert len(env.calls("RELAY")) == 8 and len(env.calls("PING")) == 9, "8 individual pings, one summary"
+    assert not any((env.record(f"batch-{i:02d}").get("recovery") or {}).get("deferred") and env.record(f"batch-{i:02d}")["recovery"]["state"] != "done"
+                   for i in range(8))
+    env.run("sweep", "--no-agents", now=T0 + 5000, DEADLINE_MAX_NOTICES="3")
+    assert len(env.calls("RELAY")) == 8, "each is announced once"
+
+
+def test_burst_cap_default_is_five_and_a_single_overflow_says_notice(env):
+    _expired_batch(env, 6)
+    env.run("sweep", "--no-agents", now=T0 + 20)
+    assert len(env.calls("RELAY")) == 5 and any("deadline sweep: 1 more notice deferred" in p for p in env.calls("PING"))
+
+
+def test_fresh_expiries_are_served_before_notice_retries(env):
+    Path(env.base["DL_RELAY_FAIL"]).write_text("2")
+    assert start(env, "aa-old", "--budget", "5", "--on-expire", "relay").returncode == 0
+    env.run("sweep", "--no-agents", now=T0 + 10)                 # aa-old: notice attempt 1 fails
+    Path(env.base["DL_RELAY_FAIL"]).unlink()
+    assert start(env, "zz-new", "--budget", "5", "--on-expire", "relay", now=T0 + 100).returncode == 0
+    env.run("sweep", "--no-agents", now=T0 + 200, DEADLINE_MAX_NOTICES="1")   # aa-old's retry is due too, and sorts first by name
+    relays = env.calls("RELAY")
+    assert len(relays) == 2 and "zz-new" in env.log.read_text().split("RELAY")[-1], "the single slot went to the fresh expiry"
+    assert env.record("aa-old")["notice"]["attempts"] == 1
+    env.run("sweep", "--no-agents", now=T0 + 300, DEADLINE_MAX_NOTICES="1")
+    assert env.record("aa-old")["notice"]["done"] is True, "the retry was waiting, not lost"
+
+
+def test_a_stop_that_failed_is_never_capped(env, inproc, monkeypatch):
+    dl = inproc
+    info = dl.proc_info(1)
+    rec = {"name": "stuck-cap", "owner": "owner-1", "pid": 1, "pgid": None, "pid_start": info[0], "pgid_start": None,
+           "started": T0 - 100, "last_beat": T0 - 100, "budget_s": 10, "grace_s": 5, "on_expire": "kill", "state": "running"}
+    dl.save(rec)
+    monkeypatch.setattr(dl, "PASS", dl.Pass(1))
+    assert dl.admit("earlier", "expired") and dl.PASS.left == 0, "the pass budget is spent"
+    assert "KILL FAILED" in dl.step(rec)
+    assert len(env.calls("RELAY")) == 1 and "COULD NOT BE STOPPED" in env.log.read_text()
+    assert not rec["recovery"].get("deferred") and dl.PASS.deferred == []
+
+
+def test_stale_records_do_not_use_up_the_burst_budget(env):
+    for i in range(10):
+        assert start(env, f"old-{i}", "--budget", "10", "--on-expire", "notify", now=T0).returncode == 0
+    for i in range(2):
+        assert start(env, f"new-{i}", "--budget", "10", "--on-expire", "notify", now=T0 + 29 * HOUR).returncode == 0
+    r = env.run("sweep", "--no-agents", now=T0 + 30 * HOUR, DEADLINE_MAX_NOTICES="2")
+    assert r.stdout.count("abandoned (stale backlog") == 10 and "suppressed" not in r.stdout
+    assert len(env.calls("RELAY")) == 2 and not any("deadline sweep:" in p for p in env.calls("PING"))
+
+
+def test_orphaned_old_recovery_is_dropped_quietly_not_replayed(env, inproc):
+    dl = inproc
+    rec = {"name": "orphan-old", "owner": "o", "state": "expired", "started": T0 - 5 * 86400, "ended": T0 - 4 * 86400, "budget_s": 10,
+           "on_expire": "kill", "recovery": {"state": "started", "at": T0 - 4 * 86400, "claimed": False, "ping": "deadline orphan-old: expired"}}
+    dl.save(rec)
+    assert "dropped (stale backlog)" in dl.step(rec)
+    assert env.calls("PING") == [] and dl.load("orphan-old")["recovery"]["state"] == "done"
+
+
+def test_bad_env_values_warn_once_and_never_disable_enforcement(env):
+    _expired_batch(env, 2)
+    for bad in ("abc", "-1", "0", "5m", "2.5"):
+        r = env.run("sweep", "--dry-run", "--no-agents", now=T0 + 20, DEADLINE_MAX_NOTICES=bad)
+        assert r.returncode == 0 and r.stdout.count("would stop") == 2, (bad, r.stdout, r.stderr)
+        assert r.stderr.count("ignoring DEADLINE_MAX_NOTICES") == 1 and "using the default 5" in r.stderr
+    r = env.run("sweep", "--no-agents", now=T0 + 20, DEADLINE_MAX_NOTICES="abc")
+    assert r.returncode == 0 and env.record("batch-00")["state"] == "expired" and len(env.calls("RELAY")) == 2, "default cap applied"
+    assert start(env, "late-1", "--budget", "10", "--on-expire", "notify", now=T0 + 30).returncode == 0
+    for bad in ("abc", "24", "30m", "-3h"):
+        r = env.run("sweep", "--dry-run", "--no-agents", now=T0 + 31 + 5 * HOUR, DEADLINE_STALE=bad)
+        assert r.returncode == 0 and "late-1: would stop" in r.stdout, (bad, r.stdout, r.stderr)   # 5 h overdue: not stale at 24h
+        assert r.stderr.count("ignoring DEADLINE_STALE") == 1 and "using the default 24h" in r.stderr
+    assert env.run("sweep", "--dry-run", "--no-agents", now=T0 + 31, DEADLINE_STALE="36h").stderr == ""
+
+
+def test_worker_and_notice_counts_fall_back_to_defaults(env, inproc, monkeypatch, capsys):
+    dl = inproc
+    for bad in ("abc", "0", "-2", "3s", "1.5"):
+        monkeypatch.setattr(dl, "_WARNED", set())
+        monkeypatch.setenv("DEADLINE_MAX_WORKERS", bad)
+        assert dl.env_count("DEADLINE_MAX_WORKERS", 4) == 4
+        assert dl.env_count("DEADLINE_MAX_WORKERS", 4) == 4
+        assert capsys.readouterr().err.count("ignoring DEADLINE_MAX_WORKERS") == 1
+    monkeypatch.setenv("DEADLINE_MAX_WORKERS", "2")
+    assert dl.env_count("DEADLINE_MAX_WORKERS", 4) == 2
+    monkeypatch.setenv("DEADLINE_STALE", "0")
+    assert dl.stale_s() == 0
+
+
+def test_notice_retries_share_the_pass_budget_and_wait_instead_of_being_lost(env):
+    Path(env.base["DL_RELAY_FAIL"]).write_text("2")
+    _expired_batch(env, 3)
+    env.run("sweep", "--no-agents", now=T0 + 20)                       # 3 attempts, all fail (not delivered)
+    assert len(env.calls("RELAY")) == 3
+    Path(env.base["DL_RELAY_FAIL"]).unlink()
+    env.run("sweep", "--no-agents", now=T0 + 200, DEADLINE_MAX_NOTICES="2")   # only 2 of the 3 retries fit this pass
+    assert len(env.calls("RELAY")) == 5
+    env.run("sweep", "--no-agents", now=T0 + 400, DEADLINE_MAX_NOTICES="2")   # the third goes next pass
+    assert len(env.calls("RELAY")) == 6 and all(env.record(f"batch-{i:02d}")["notice"]["done"] for i in range(3))
+
+
+def test_worker_slots_bound_live_workers_and_defer_the_rest(env, inproc, monkeypatch):
+    dl = inproc
+    monkeypatch.delenv("DEADLINE_INLINE_WORKER")
+    monkeypatch.setenv("DEADLINE_MAX_WORKERS", "2")
+    popens = []
+
+    class FakePopen:
+        def __init__(self, argv, **kw):
+            popens.append((argv, kw))
+
+        def wait(self, timeout=None):
+            return 0
+
+    monkeypatch.setattr(dl.subprocess, "Popen", FakePopen)
+    slots = [dl.claim_worker_slot(), dl.claim_worker_slot()]
+    assert all(isinstance(f, int) for f in slots) and dl.claim_worker_slot() is None, "2 slots, the third caller is refused"
+    rec = {"name": "deferred", "owner": "o", "state": "expired", "started": T0 - 500, "ended": T0 - 400, "budget_s": 10, "on_expire": "notify",
+           "notice": {"text": "t", "attempts": 0, "done": False, "want": True}}
+    dl.save(rec)
+    assert dl.spawn_worker(rec) is False and popens == [], "every slot busy: nothing is spawned, the order stays in the record"
+    assert "deferred (all 2 worker slots busy)" in dl.step(rec) and popens == []
+    assert rec["notice"]["want"] is True and rec["notice"]["attempts"] == 0
+    os.close(slots[0])   # a worker finished (or died): the kernel frees its slot
+    assert "owner notice retry 1/5 queued" in dl.step(rec)
+    assert len(popens) == 1 and popens[0][0][-2:] == ["_work", "deferred"] and len(popens[0][1]["pass_fds"]) == 1
+    os.close(slots[1])
+
+
+def test_unclaimed_recovery_is_handed_to_a_worker_later_and_claimed_only_once(env, inproc, monkeypatch):
+    dl = inproc
+    rec = {"name": "orphan-rec", "owner": "o", "state": "expired", "started": T0 - 500, "ended": T0 - 400, "budget_s": 10, "on_expire": "kill",
+           "recovery": {"state": "started", "at": T0 - 100, "claimed": False, "ping": "deadline orphan-rec (o): budget exceeded; action kill"}}
+    dl.save(rec)
+    assert "unclaimed recovery handed to a worker" in dl.step(rec)
+    assert len(env.calls("PING")) == 1 and dl.load("orphan-rec")["recovery"]["state"] == "done"
+    assert dl.step(dl.load("orphan-rec")) == "expired" and len(env.calls("PING")) == 1
+
+
+def test_archived_owner_is_a_terminal_refusal_not_five_retries(env, inproc, monkeypatch):
+    for k, v in env.base.items():
+        if k != "DEADLINE_RELAY":
+            monkeypatch.setenv(k, v)
+    monkeypatch.delenv("DEADLINE_RELAY", raising=False)
+    monkeypatch.setenv("DEADLINE_PASEO", str(env.tmp / "paseo"))
+    _write_native_paseo(env, archived=True)
+    dl = load_module()
+    rc, msg = dl.relay_rc("owner-gone", "budget blown")
+    assert rc == dl.REFUSED and "archived" in msg and "PASEO send" not in env.log.read_text()
+    assert start(env, "arch", "--budget", "5", "--on-expire", "relay").returncode == 0
+    path = env.state / "arch.json"
+    recd = json.loads(path.read_text())
+    recd["owner"] = "owner-gone"
+    path.write_text(json.dumps(recd))
+    for i in range(6):
+        monkeypatch.setenv("DEADLINE_NOW", str(T0 + 10 + i * 1000))
+        dl.sweep_once(False, False, False)
+    nt = env.record("arch")["notice"]
+    assert nt["attempts"] == 1 and nt["done"] is True and nt["refused"] is True, "one attempt, then settled"
+    assert not [p for p in env.calls("PING") if "NOT reached" in p], "a refusal does not escalate as unreachable"
+    assert dl.describe(dl.load("arch"))["notice_refused"] is True
+
+
+def test_missing_owner_is_terminal_but_a_flaky_inspect_is_retried(env, monkeypatch):
+    for k, v in env.base.items():
+        if k != "DEADLINE_RELAY":
+            monkeypatch.setenv(k, v)
+    monkeypatch.delenv("DEADLINE_RELAY", raising=False)
+    monkeypatch.setenv("DEADLINE_PASEO", str(env.tmp / "paseo"))
+    dl = load_module()
+    _write_native_paseo(env, inspect_error="Agent not found: nope")
+    monkeypatch.setattr(dl, "_deadline_use_daemon", lambda: False)
+    assert dl.relay_rc("nope", "x")[0] == dl.REFUSED
+    _write_native_paseo(env, inspect_error="paseo agent inspect timeout after 30s")
+    assert dl.relay_rc("nope", "x")[0] == 2, "a timeout proves nothing about the owner: retried"
+    _write_native_paseo(env, pending=[{"id": "card"}])
+    assert dl.relay_rc("busy", "x")[0] == 2, "a pending card is transient"
+
+
+def test_deadline_run_never_quiet_retires_its_own_record(env, inproc, monkeypatch):
+    """`deadline run` calls step() for its own record with no sweep pass: a machine that slept more than the cutoff is not a
+    backlog, so the notice and the stop go out (only a sweep pass may quiet-retire)."""
+    dl = inproc
+    monkeypatch.setattr(dl, "PASS", None)
+    rec = {"name": "slept", "owner": "owner-1", "pid": None, "pgid": None, "pid_start": None, "pgid_start": None,
+           "started": T0 - 30 * HOUR, "last_beat": T0 - 30 * HOUR, "budget_s": 10, "grace_s": 5, "on_expire": "notify", "state": "running"}
+    dl.save(rec)
+    assert dl.is_stale(rec, dl.now()) is False
+    out = dl.step(rec)
+    assert "stale" not in out and rec["state"] == "expired", out
+    assert len(env.calls("RELAY")) == 1 and env.calls("PING")
+    monkeypatch.setattr(dl, "PASS", dl.Pass(5, None))
+    rec2 = dict(rec, name="slept2", state="running")
+    dl.save(rec2)
+    assert dl.is_stale(rec2, dl.now()) is True, "the same record inside a sweep pass on a fresh host is backlog"
+
+
+def test_the_stamp_is_the_pass_start_and_a_future_stamp_counts_as_now(env, inproc, monkeypatch):
+    dl = inproc
+    seen = {}
+
+    def slow_pass(dry, agents, agents_now):
+        monkeypatch.setenv("DEADLINE_NOW", str(T0 + 500))   # the pass takes 500 s
+        seen["last"] = dl.PASS.last_sweep
+        return [{"name": "a", "action": "ok"}]
+    monkeypatch.setattr(dl, "_sweep_records", slow_pass)
+    dl.sweep_once(False, False, False)
+    assert dl.read_stamp() == T0, "a deadline that expired DURING the pass is news for the next one"
+    dl.stamp_path().write_text(str(T0 + 99999))
+    assert dl.read_stamp() == T0 + 500, "a stamp from the future (a clock step) is clamped to now"
+
+
+def test_a_pass_where_every_record_errored_does_not_advance_the_stamp(env, inproc, monkeypatch):
+    dl = inproc
+    dl.write_stamp(T0 - 5 * HOUR)
+    monkeypatch.setattr(dl, "_sweep_records", lambda *a: [{"name": "a", "action": "error: boom"}, {"name": "b", "action": "error: boom"}])
+    dl.sweep_once(False, False, False)
+    assert dl.read_stamp() == T0 - 5 * HOUR
+    monkeypatch.setattr(dl, "_sweep_records", lambda *a: [{"name": "a", "action": "error: boom"},
+                                                           {"name": "b", "action": "ok", "state": "running", "live": True}])
+    dl.sweep_once(False, False, False)
+    assert dl.read_stamp() == T0 - 5 * HOUR, "a live record errored on a STAMPED host: the pass does not count, even with a healthy one"
+    monkeypatch.setattr(dl, "_sweep_records", lambda *a: [{"name": "a", "action": "error: boom", "state": "done"}, {"name": "b", "action": "ok"}])
+    dl.sweep_once(False, False, False)
+    assert dl.read_stamp() == T0, "only a terminal record errored and another was handled: the pass counts"
+    dl.write_stamp(T0 - 5 * HOUR)
+    # terminal records never touch `ps`, so they do not make a pass where every LIVE record errored count
+    monkeypatch.setattr(dl, "_sweep_records", lambda *a: [{"name": "t", "action": "done", "state": "done"}, {"name": "a", "action": "error: boom", "state": "running"}])
+    dl.sweep_once(False, False, False)
+    assert dl.read_stamp() == T0 - 5 * HOUR
+    dl.write_stamp(T0 - 5 * HOUR)
+    monkeypatch.setattr(dl, "_sweep_records", lambda *a: [])
+    dl.sweep_once(False, False, False)
+    assert dl.read_stamp() == T0, "an empty pass is a real pass"
+
+
+def _healthy_rec(name="fine"):
+    return {"name": name, "owner": "owner-1", "pid": None, "pgid": None, "pid_start": None, "pgid_start": None,
+            "started": T0, "last_beat": T0, "budget_s": 100000, "grace_s": 5, "on_expire": "notify", "state": "running"}
+
+
+def _legacy_rec(name="legacy"):
+    # passes `valid()` (numeric `started`/`budget_s`) but a non-numeric `heartbeat_s` raises TypeError in `expiry_at` on every pass
+    # (a record missing `started` is quarantined by `load` as corrupt instead, so it never reaches the error path)
+    return {"name": name, "owner": "owner-1", "started": T0, "last_beat": T0, "budget_s": 10, "heartbeat_s": "soon", "grace_s": 5,
+            "on_expire": "notify", "state": "running"}
+
+
+def test_sweep_records_marks_an_erroring_record_with_its_state(env, inproc):
+    """The real `_sweep_records` (not stubbed) puts `state` on the error row, so sweep_once can tell a live record from a terminal one."""
+    dl = inproc
+    dl.save(_legacy_rec())
+    rows = dl._sweep_records(False, False, False)
+    row = next(r for r in rows if r["name"] == "legacy")
+    assert row["action"].startswith("error: TypeError") and row["state"] == "running", row
+
+
+def test_never_stamped_host_with_one_erroring_and_one_healthy_live_record_gets_stamped(env, inproc):
+    dl = inproc
+    assert dl.read_stamp() is None
+    dl.save(_legacy_rec())
+    dl.save(_healthy_rec())
+    dl.sweep_once(False, False, False)
+    assert dl.read_stamp() == T0, "a healthy live record was evaluated: the pass counts, so the host leaves backlog mode"
+
+
+def test_stamped_host_with_one_erroring_and_one_healthy_live_record_keeps_its_stamp(env, inproc):
+    """A stamped host never advances past a live record no enforcer saw (#1521 adversary F1): a frozen stamp only makes later
+    expiries count as news, while advancing it would let that record be quiet-retired as backlog once its error clears."""
+    dl = inproc
+    dl.write_stamp(T0 - HOUR)
+    dl.save(_legacy_rec())
+    dl.save(_healthy_rec())
+    rows = dl._sweep_records(False, False, False)
+    assert next(r for r in rows if r["name"] == "fine")["live"] is True
+    dl.sweep_once(False, False, False)
+    assert dl.read_stamp() == T0 - HOUR
+
+
+def test_never_stamped_host_where_every_live_record_errors_stays_unstamped(env, inproc):
+    dl = inproc
+    dl.save(_legacy_rec("l1"))
+    dl.save(_legacy_rec("l2"))
+    dl.sweep_once(False, False, False)
+    assert dl.read_stamp() is None
+
+
+def test_deferred_summary_is_sent_even_when_a_live_record_errored(env, inproc, monkeypatch):
+    dl = inproc
+    sent = []
+    monkeypatch.setattr(dl, "send_agent_alerts", lambda alerts: sent.extend(alerts))
+
+    def stub(dry, agents, agents_now):
+        dl.PASS.deferred.append(("x", "expired"))
+        dl.PASS.deferred.append(("y", "expired"))
+        return [{"name": "a", "action": "error: boom", "state": "running"}]
+    monkeypatch.setattr(dl, "_sweep_records", stub)
+    dl.write_stamp(T0 - 5 * HOUR)
+    dl.sweep_once(False, False, False)
+    assert dl.read_stamp() == T0 - 5 * HOUR, "the pass did not count"
+    assert len(sent) == 1 and "2 more notices deferred" in sent[0]["ping"], sent
+    sent.clear()
+    dl.sweep_once(True, False, False)   # a dry run sends nothing
+    assert sent == []
+
+
+def test_prune_keeps_a_terminal_record_that_still_owes_a_notice(env, inproc, monkeypatch):
+    dl = inproc
+    base = {"owner": "o", "started": T0 - 30 * 86400, "budget_s": 10, "ended": T0 - 20 * 86400}
+    recs = {
+        "owes-recovery": dict(base, name="owes-recovery", state="expired", recovery={"state": "started", "claimed": False, "deferred": True, "at": T0 - 20 * 86400}),
+        "owes-lost": dict(base, name="owes-lost", state="lost", notice={"text": "x", "attempts": 0, "done": False, "want": True}),
+        "orphan": dict(base, name="orphan", state="expired", recovery={"state": "started", "claimed": False, "at": T0 - 20 * 86400}),
+        "sent": dict(base, name="sent", state="lost", notice={"text": "x", "attempts": 1, "done": True, "want": False}),
+    }
+    for r in recs.values():
+        dl.save(r)
+    dl.prune()
+    left = {n for n in recs if (env.state / f"{n}.json").exists()}
+    assert left == {"owes-recovery", "owes-lost"}, "an unsent deferred notice survives the 7-day prune; sent ones and true orphans do not"
+
+
+def test_a_deferred_notice_is_never_aged_out_by_the_cutoff(env):
+    """Over-cap notices wait for later passes (the summary ping promised them): a wait longer than the cutoff does not drop them."""
+    _expired_batch(env, 4)
+    env.run("sweep", "--no-agents", now=T0 + 20, DEADLINE_MAX_NOTICES="1")
+    assert len(env.calls("RELAY")) == 1
+    deferred = [f"batch-{i:02d}" for i in range(4) if (env.record(f"batch-{i:02d}").get("recovery") or {}).get("deferred")]
+    assert len(deferred) == 3
+    env.run("sweep", "--no-agents", now=T0 + 30 * HOUR, DEADLINE_MAX_NOTICES="3")   # the sweeper was down for a day
+    assert len(env.calls("RELAY")) == 4, "all three deferred notices went out, none dropped as stale"
+    assert not any((env.record(n).get("recovery") or {}).get("suppressed") for n in deferred)

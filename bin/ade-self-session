@@ -1,7 +1,8 @@
 #!/usr/bin/env -S python3 -I
 """Explicit native self-session operations (local daemon only).
 
-ade-self-session handoff --checkpoint FILE --quiesced [--predecessor AGENT_ID] [--provider PROVIDER/MODEL | --route-kind KIND | --work-profile PROFILE | --auto-route] [--allow-scarce-pool] [--thinking LEVEL] [--title TEXT] [--role ROLE] [--goal TEXT] [--reason TEXT] [--worktree PATH ...] [--window-exception ID]
+ade-self-session handoff --checkpoint FILE --quiesced [--predecessor AGENT_ID] [--provider PROVIDER/MODEL | --route-kind KIND | --work-profile PROFILE | --auto-route] [--scope-profile PROFILE] [--allow-scarce-pool] [--thinking LEVEL] [--title TEXT] [--role ROLE] [--goal TEXT] [--reason TEXT] [--worktree PATH ...] [--window-exception ID]
+ade-self-session check-scope --record FILE --work-profile PROFILE
 ade-self-session lifecycle --work-profile PROFILE [--context-pct PCT] [--context-tokens N] [--context-ceiling N] [--headroom-tokens N] [--growth-tokens N] [--fresh-successor] [--active-transactions] [--open-items N] [--active-claims N] [--standing-role ROLE] [--non-top-level] [--provider PROVIDER[/MODEL]] [--thinking LEVEL] [--role ROLE] [--cwd DIR] [--record-decision]
 ade-self-session compact --checkpoint FILE --request-id TOKEN
 ade-self-session status|reconcile --record FILE
@@ -15,6 +16,7 @@ are requests, never completed handoffs or compactions. No force/workspace archiv
 Exit: 0 the step reached its reported state (requested, awaiting-ack, acknowledged, archived, or
 reconcile -> successor-archived); 1 blocked or unknown (including creation-unknown: reconcile);
 3 creation-refused (Paseo refused before creating anything; the predecessor keeps working).
+Check-scope exits 0 for scope-ok and 1 when an upgrade is required or evidence is unavailable.
 """
 from __future__ import annotations
 
@@ -30,6 +32,8 @@ from ade_self_session import (
     FINISH_POLL, FINISH_STABLE, FINISH_TIMEOUT, Service, SessionError,
     provider_ident, provider_model_ident,
 )
+
+HANDOFF_PROFILES = ('external_waits', 'coordination', 'routine_code', 'complex_code', 'security_review')
 
 
 def _parse_json_object(raw):
@@ -61,7 +65,8 @@ def main():
             q.add_argument('--goal', help='verbatim standing operator /goal text to carry in the handoff record and successor prompt (default: read from checkpoint YAML frontmatter `goal:` if present)')
             q.add_argument('--reason', help='one-line predecessor motive recorded as top-level `reason` on the handoff record (distinct from the successor\'s `ack.next_action`, issue #1105)')
             q.add_argument('--route-kind', choices=('code', 'judgment', 'research', 'bulk', 'mechanical'), help='explicit routed Pi successor; requires post-ack first-real-turn verification')
-            q.add_argument('--work-profile', choices=('external_waits', 'coordination', 'routine_code', 'complex_code', 'security_review'), help='evaluate best available eligible provider/model/thinking for this remaining work profile (never inherits Astra/Fable; mutually exclusive with --provider and --route-kind)')
+            q.add_argument('--work-profile', choices=HANDOFF_PROFILES, help='evaluate best available eligible provider/model/thinking for this remaining work profile (never inherits Astra/Fable; mutually exclusive with --provider and --route-kind)')
+            q.add_argument('--scope-profile', choices=HANDOFF_PROFILES, help='attest the broader scope after reviewing the whole checkpoint; use with automatic routing or a replacement of an automatically routed attempt')
             q.add_argument('--auto-route', action='store_true', help='evaluate best available eligible provider/model/thinking for coordination (alias for --work-profile coordination when --work-profile is omitted)')
             q.add_argument('--predecessor', help='re-hand this agent instead of the caller (a cross-agent / supervisor re-handoff); default: the caller')
             q.add_argument('--worktree', action='append', dest='worktrees', default=None, metavar='PATH', help='repeatable absolute path to a git worktree owned by this session (especially when cwd is a non-Git parent); audits ade_claims before handoff and refuses if an active (unexpired) claim is held by another owner (live or archived)')
@@ -71,7 +76,7 @@ def main():
             q.add_argument('--quiesced', action='store_true', help='attest other jobs/writes finished; successor waits for retirement')
         else:
             q.add_argument('--request-id', required=True, help='reuse on retry; new ID only for a deliberately new request')
-    for command in ('status', 'reconcile', 'accept', 'finish', 'verify-turn', 'retry', 'appoint', 'rollback-fleet'):
+    for command in ('status', 'reconcile', 'accept', 'finish', 'verify-turn', 'retry', 'appoint', 'rollback-fleet', 'check-scope'):
         q = sub.add_parser(command)
         q.add_argument('--record', required=True, type=Path)
         if command == 'appoint':
@@ -81,6 +86,8 @@ def main():
             q.add_argument('--quiesced', action='store_true')
         if command == 'accept':
             q.add_argument('--ack-file', required=True, type=Path)
+        if command == 'check-scope':
+            q.add_argument('--work-profile', choices=('done', *HANDOFF_PROFILES), required=True)
         if command == 'finish':
             q.add_argument('--stable', type=float, default=FINISH_STABLE, metavar='SECONDS', help='predecessor must stay idle (no permission waits) this long before archive (default %(default)g); 0 = one sample')
             q.add_argument('--wait-timeout', type=float, default=FINISH_TIMEOUT, metavar='SECONDS', help='overall bound for the waits and AGENT_RUNNING retries (default %(default)g); with --stable 0, 0 = no waiting: one sample, one archive attempt')
@@ -93,7 +100,7 @@ def main():
     lq.add_argument('--repo', default=None, help='optional repository name for repo-keyed lead lookup (default: derived from cwd)')
     lq.add_argument('--reason', default='', help='optional short note recorded on the link')
     lc = sub.add_parser('lifecycle', help='evaluate automatic /loose and LEAD lifecycle decision (keep_working, keep_working_context_unknown, handoff, finish_archive, compact) and per-handoff route')
-    lc.add_argument('--work-profile', default='coordination', choices=('done', 'external_waits', 'coordination', 'routine_code', 'complex_code', 'security_review'))
+    lc.add_argument('--work-profile', default='coordination', choices=('done', *HANDOFF_PROFILES))
     lc.add_argument('--context-pct', type=float, default=None, help='current context utilization percentage (0..100); default auto-probed via context-watch')
     lc.add_argument('--context-tokens', type=int, default=None)
     lc.add_argument('--context-ceiling', type=int, default=None)
@@ -126,9 +133,14 @@ def main():
                                      requested_reason=a.reason,
                                      work_profile=a.work_profile,
                                      auto_route_best=a.auto_route,
+                                     scope_profile=a.scope_profile,
                                      window_exception=a.window_exception,
                                      headless=a.headless,
                                      migrate_host=a.migrate_host)
+        elif a.command == 'check-scope':
+            result = service.check_scope(a.record, a.work_profile)
+            print(json.dumps(result, indent=2, sort_keys=True))
+            return 0 if result['status'] == 'scope-ok' else 1
         elif a.command == 'lifecycle':
             cur_p, cur_m = (None, None)
             if a.provider:

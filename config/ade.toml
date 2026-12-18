@@ -19,7 +19,9 @@ schema_version = 1
 # the copilot reserve row was removed 2026-11-06 (slim-down E9: the copilot CLI retired; Paseo's
 # Copilot provider replaces it); the grok CLI's SuperGrok pool retired 2026-11-07 (subscription
 # cancelled in favour of Cursor; grok-bot is Cursor-billed and never a slice target);
-# 2026-11-08: Hermes is never a target. Legacy omp/OpenCode transports are archived;
+# 2026-11-08: Hermes is never a worker/slice target (still true: `[routing].never_route` keeps `hermes`); repo LEADs
+# are the one exception and launch on `[lead_launch]` below (operator 2026-12-13: "we want to move all LEADs to be
+# hermes agents"). Legacy omp/OpenCode transports are archived;
 # Pi uses separately accepted Z.ai and retained Cursor profiles. API credit billing
 # blocks are not subscription exhaustion, and never authorize an archived fallback.
 # Current automatic pools: Claude, Codex, Cursor (vendor Auto, Pi Composer and cloud),
@@ -275,6 +277,20 @@ effort = "high"
 pipeline_model = "sonnet"
 pipeline_effort = "medium"
 fable_lead = true
+
+[lead_launch]
+# How `bin/ade-lead-of ensure` opens a repo lead (operator 2026-12-13: "we want to move all LEADs to be hermes agents").
+# One table, so a model change is a one-line edit. Flags: `--provider PROVIDER/MODEL --thinking T --mode M`. Proven live
+# 2026-12-13: `paseo run --new-workspace local --cwd ~/src/aiuse --provider hermes/anthropic:claude-opus-5-5
+# --thinking high --mode full-access` created a Hermes lead. Never a worker/slice route: `[routing].never_route` keeps hermes.
+provider = "hermes"
+model = "anthropic:claude-opus-5-5"
+thinking = "high"
+mode = "full-access"
+# Operator ruling 2026-12-13: Hermes runs on bigmac ONLY, never on mac (a hermes/* Paseo agent on mac spawns an unmanaged
+# Hermes gateway that breaks bigmac Telegram). `ensure` and a Hermes self-handoff refuse (fail closed) any Hermes launch
+# whose target host (short hostname, lowercased; the remote daemon's host for a fleet launch) is not listed here.
+hosts = ["bigmac"]
 
 [substrate]
 # Pools `route_agent.py substrate` may name although aiuse's [disabled_services] switches them
@@ -1653,6 +1669,35 @@ schedule = "StartInterval 60"
 command = "bin/deadline sweep"
 set = ["__STATE__={home}/.local/state/deadlines"]
 platforms = ["mac", "linux"]
+
+[[install.jobs]]
+name = "aiuse-sample"
+kind = "ade-sched"
+owner = "djbclark-ade"
+class = "hard"
+label = "com.djbclark.aiuse-sample"
+plist = "config/launchd/com.djbclark.aiuse-sample.plist"
+schedule = "StartInterval 180"
+command = "aiuse sample"
+set = ["__STATE__={home}/.local/state/aiuse"]
+platforms = ["linux"]
+# Linux only: a Mac runs aiuse's own launchd job (frdminc/aiuse com.djbclark.aiuse). Keeps the quota snapshot
+# that bin/route_agent.py reads fresh on a Linux lead host (2026-12-17, vps-hub after the bigmac evacuation).
+
+[[install.jobs]]
+name = "ade-queue-age"
+kind = "ade-sched"
+owner = "djbclark-ade"
+class = "hard"
+label = "com.djbclark.ade-queue-age"
+plist = "config/launchd/com.djbclark.ade-queue-age.plist"
+schedule = "StartInterval 300"
+command = "bin/ade-queue-age --notify"
+set = ["__STATE__={home}/.local/state/djbclark-ade/queue-age-job"]
+platforms = ["mac", "linux"]
+# Operator /steps 2026-12-17: the read-only queue-age observer (#1505) notifies the registered watcher of new aged/held
+# peer messages; add `--origin queue-age` once a fork build with frdminc/paseo#35 runs (docs/queue-age.md).
+# __STATE__ is the job log dir (run.log): kept apart from the tool's own 0700 state dir queue-age/ (seen.json).
 
 [[install.jobs]]
 name = "pr-policy"

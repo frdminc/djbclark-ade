@@ -1809,11 +1809,11 @@ def test_pi_lifecycle_probes_latest_call_after_compaction(pi_context, tmp_path):
         _pi_assistant("failed", "latest", {"input": 800_000}, stop="error"),
     ))
 
+    source["Model"] = "clinepass-t-e/cline-pass/deepseek-v4.1-flash-1017"
+
     def runner(argv, **kwargs):
         if argv[0] == "paseo" and argv[-3:-1] == ["agent", "inspect"]:
             return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({"Id": actor, **source}), stderr="")
-        if any("context-watch" in arg for arg in argv):
-            return subprocess.CompletedProcess(argv, 0, stdout="[]", stderr="")
         if any("load-watch" in arg for arg in argv):
             return subprocess.CompletedProcess(argv, 1, stdout="", stderr="")
         raise AssertionError(argv)
@@ -1821,9 +1821,15 @@ def test_pi_lifecycle_probes_latest_call_after_compaction(pi_context, tmp_path):
     service = ass.Service(tmp_path / "state", paseo, runner=runner, env={"PASEO_AGENT_ID": actor})
     result = service.lifecycle(work_profile="external_waits", open_items_count=13, active_claims_count=0)
     assert result["decision"] == "keep_working"
-    assert result["context"]["pct"] == 29.9
+    assert result["context"]["pct"] == 28.5
     assert result["context"]["tokens"] == 299_000
-    assert result["context"]["ceiling"] == 1_000_000
+    assert result["context"]["ceiling"] == 1_048_576
+
+    source["ContextWindow"] = 900_000
+    result = service.lifecycle(work_profile="external_waits", open_items_count=13, active_claims_count=0)
+    assert result["context"]["ceiling"] == 900_000
+    assert result["context"]["pct"] == 33.2
+    source.pop("ContextWindow")
 
     transcript.unlink()
     result = service.lifecycle(
@@ -1834,8 +1840,28 @@ def test_pi_lifecycle_probes_latest_call_after_compaction(pi_context, tmp_path):
     assert result["reason_code"] == "context-unknown-keep-working"
     assert result["context"]["pct"] is None
     assert result["context"]["tokens"] is None
-    assert result["context"]["ceiling"] == 1_000_000
+    assert result["context"]["ceiling"] == 1_048_576
     assert result["context"]["compaction_risk"] == "unknown"
+
+
+def test_lifecycle_rejects_pi_fleet_samples_when_inspect_is_unavailable(pi_context, tmp_path):
+    actor, paseo, _, _, _, _ = pi_context
+
+    def runner(argv, **kwargs):
+        if argv[0] == "paseo" and argv[-3:-1] == ["agent", "inspect"]:
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="unavailable")
+        if any("context-watch" in arg for arg in argv):
+            sample = {"id": actor, "provider": "pi/tenant/model", "status": "ok",
+                      "tokens": 900_000, "ceiling": 1_000_000, "pct": 90, "transcript_match": "cwd-start"}
+            return subprocess.CompletedProcess(argv, 0, stdout=json.dumps([sample]), stderr="")
+        if any("load-watch" in arg for arg in argv):
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="")
+        raise AssertionError(argv)
+
+    service = ass.Service(tmp_path / "state", paseo, runner=runner, env={"PASEO_AGENT_ID": actor})
+    result = service.lifecycle(work_profile="routine_code", open_items_count=1, active_claims_count=0)
+    assert result["decision"] == "keep_working_context_unknown"
+    assert result["context"]["tokens"] is None
 
 
 def test_pi_context_includes_output_and_subsequent_messages(pi_context):
