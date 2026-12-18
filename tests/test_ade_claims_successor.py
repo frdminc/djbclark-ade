@@ -201,3 +201,83 @@ def test_oversized_record_is_refused(tmp_path, state):
     p.write_text(p.read_text() + " " * 300000)  # valid JSON that a truncated read would still parse
     with pytest.raises(ValueError, match="unreadable"):
         rebind(state, path=p)
+
+
+# --- #1641: legacy records (`owner` as a plain agent-id string, workspace path under `worktree`) ---
+
+def legacy(tmp_path, cid="leg1", owner=PRED, **extra):
+    wt = tmp_path / f"wt-{cid}"
+    wt.mkdir()
+    rec = {"id": cid, "owner": owner, "worktree": str(wt), "branch": "b", "state": "active", "created_at": "2026-11-01T00:00:00Z"}
+    rec.update(extra)
+    (ade_claims.claims_dir()).mkdir(parents=True, exist_ok=True)
+    (ade_claims.claims_dir() / f"{cid}.json").write_text(json.dumps(rec))
+    return wt
+
+
+def test_legacy_record_is_sanitized_to_the_current_schema(tmp_path, state):
+    wt = legacy(tmp_path)
+    c = ade_claims.read_claim("leg1")
+    assert c["owner"] == {"record": None, "session": None, "agent": PRED, "model": ""}
+    assert c["path"] == str(wt)
+    assert PRED in ade_claims.owner_label(c)   # the listing names the real owner
+    assert [x["id"] for x in ade_claims.list_claims("active")] == ["leg1"]
+
+
+def test_explicit_path_wins_over_worktree_and_dict_owner_is_unchanged(tmp_path, state):
+    legacy(tmp_path, path="/real/path", owner={"agent": THIRD, "record": THIRD})
+    c = ade_claims.read_claim("leg1")
+    assert c["path"] == "/real/path"
+    assert c["owner"]["agent"] == THIRD and c["owner"]["record"] == THIRD
+
+
+def test_legacy_claim_blocks_another_owner_on_its_path(tmp_path, state):
+    wt = legacy(tmp_path)
+    assert ade_claims.claim_at(wt)["id"] == "leg1"
+    c = ade_claims.claim_at(wt)
+    assert not ade_claims.is_mine(c, THIRD)
+    with pytest.raises(ade_claims.PathClaimed):
+        ade_claims.create_claim(ade_claims.make_claim(id="intruder", path=wt, branch="b", base_sha="a" * 40,
+                                                      owner_agent=THIRD, owner_record=THIRD), pointer_for=None)
+
+
+def test_legacy_owner_still_owns_its_claim(tmp_path, state):
+    wt = legacy(tmp_path)
+
+    class Ident(str):
+        paseo_agent = PRED
+
+    assert ade_claims.is_mine(ade_claims.claim_at(wt), Ident("x"))
+
+
+def test_rebind_successor_moves_a_legacy_claim_to_the_caller_in_current_schema(tmp_path, state):
+    wt = legacy(tmp_path)
+    assert ade_claims.active_claim_ids_of(PRED) == ["leg1"]
+    assert rebind(state) == ["leg1"]
+    on_disk = json.loads((ade_claims.claims_dir() / "leg1.json").read_text())
+    assert on_disk["owner"]["agent"] == SUCC and on_disk["owner"]["record"] == SUCC and on_disk["owner"]["session"] is None
+    assert on_disk["path"] == str(wt)
+    assert on_disk["history"][-1].endswith(f"rebound from {PRED} by self-handoff {TOKEN}")
+    assert ade_claims.active_claim_ids_of(PRED) == []
+
+
+def test_legacy_claim_of_another_owner_is_not_rebound(tmp_path, state):
+    legacy(tmp_path, owner=THIRD)
+    assert rebind(state) == []
+    assert ade_claims.read_claim("leg1")["owner"]["agent"] == THIRD
+
+
+@pytest.mark.parametrize("bad", [7, None, [], ["a"], {"x": 1}, True, 1.5])
+def test_non_string_owner_and_worktree_stay_safe(tmp_path, state, bad):
+    legacy(tmp_path, owner=bad, worktree=bad)
+    c = ade_claims.read_claim("leg1")
+    assert c["owner"] == {"record": None, "session": None, "agent": "", "model": ""} and c["path"] == ""
+    assert c["state"] == "active"   # still guarded, never crashes
+    assert ade_claims.active_claim_ids_of(PRED) == []
+    assert rebind(state) == []
+
+
+def test_empty_string_owner_and_worktree_stay_ownerless_and_pathless(tmp_path, state):
+    legacy(tmp_path, owner="", worktree="")
+    c = ade_claims.read_claim("leg1")
+    assert c["owner"]["agent"] == "" and c["path"] == ""

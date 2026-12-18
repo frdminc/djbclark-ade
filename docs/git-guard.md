@@ -183,6 +183,12 @@ generic `set-state` had no caller and were removed the same day (the library fun
 tests); `release` returned 2026-11-09 for the ade-claim archive hook. A claim is ended by `ade_claims.py release --id`
 (or `ade_claims.set_state(id, "released")`), or simply expires.
 
+**Legacy records (2026-12-18, #1641).** Older claim files may carry `owner` as a plain agent-id string and the workspace path
+under `worktree` instead of `path`. The reader maps them to the current schema: a string owner becomes `owner.agent` (no
+`owner.record`, `owner.session` or model), and `worktree` is the path when `path` is empty or missing. Such a claim
+therefore guards its path, shows its owner in `claim ls`, and `successor-of` rebinds it, writing it back in the current
+schema (dict `owner`, `path`). A non-string `owner` or `worktree` still reads as ownerless or pathless, never as an error.
+
 ## Who is guarded
 
 When Codex shell environment filtering leaves `PASEO_AGENT_ID` absent, an exported `CODEX_*` marker routes

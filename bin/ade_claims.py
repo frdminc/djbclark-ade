@@ -412,13 +412,17 @@ def _sanitize(data: dict[str, Any], claim_id: str) -> dict[str, Any]:
 
     c = dict(data)
     c["id"] = claim_id
-    owner = data.get("owner") if isinstance(data.get("owner"), dict) else {}
+    raw_owner = data.get("owner")
+    # Legacy records (#1641) carry `owner` as a plain agent-id string; read it as {"agent": <string>}.
+    owner = raw_owner if isinstance(raw_owner, dict) else ({"agent": raw_owner} if isinstance(raw_owner, str) else {})
     c["owner"] = {"record": owner.get("record") if isinstance(owner.get("record"), str) else None,
                   "session": owner.get("session") if isinstance(owner.get("session"), str) else None,
                   "agent": text(owner.get("agent")), "model": text(owner.get("model"))}
     c["allow"] = [a for a in data.get("allow", []) if isinstance(a, str)] if isinstance(data.get("allow"), list) else []
     for k in ("path", "branch", "repo_origin", "created_at"):
         c[k] = text(data.get(k))
+    if not c["path"]:
+        c["path"] = text(data.get("worktree"))   # legacy records keep the workspace path under `worktree` (#1641)
     c["state"] = text(data.get("state"), "active")   # an unreadable state keeps the protection on
     c["expires_at"] = data.get("expires_at") if isinstance(data.get("expires_at"), str) else None
     return c
