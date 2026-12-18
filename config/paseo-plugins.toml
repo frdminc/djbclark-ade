@@ -99,7 +99,7 @@ source = "git"
 url = "https://github.com/frdminc/paseo-plugin-dann-workspace-accent.git"
 ref = ""
 path = "."
-fork = true
+fork = false
 enabled = true
 
 [[plugin]]
@@ -129,7 +129,7 @@ source = "git"
 url = "https://github.com/frdminc/paseo-runner.git"
 ref = ""
 path = "."
-fork = true
+fork = false
 enabled = true
 
 [[plugin]]
@@ -149,7 +149,7 @@ source = "git"
 url = "https://github.com/frdminc/paseo-plugin-questions-please.git"
 ref = ""
 path = "."
-fork = true
+fork = false
 enabled = true
 
 [[plugin]]
@@ -395,7 +395,7 @@ source = "local"
 url = ""
 ref = ""
 path = ""
-fork = true
+fork = false
 enabled = false
 state = "off"
 verify = "mac"
