@@ -13,7 +13,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -149,7 +149,7 @@ def cli(home: Path, *args: str, group: str = "plugin") -> str:
     return proc.stdout
 
 
-def daemon_pin_capability(home: Path) -> bool:
+def daemon_status(home: Path) -> tuple[bool, datetime | None]:
     status = json.loads(cli(home, "status", group="daemon"))
     if not isinstance(status, dict):
         raise ValueError("invalid Paseo daemon status")
@@ -161,14 +161,27 @@ def daemon_pin_capability(home: Path) -> bool:
     features = info.get("features", {})
     if not isinstance(features, dict):
         raise ValueError("invalid Paseo daemon features")
-    return features.get("pluginSourcePinning") is True
+    return features.get("pluginSourcePinning") is True, parse_timestamp(status.get("startedAt"))
+
+
+def source_records(sources: dict) -> dict:
+    wrapped = sources.get("sources")
+    if set(sources) != {"sources"} or not isinstance(wrapped, dict):
+        return sources
+    identity = wrapped.get("identity")
+    if isinstance(identity, dict) and any(
+        key in identity and not isinstance(identity[key], dict)
+        for key in ("kind", "remote", "pinned")
+    ):
+        return sources
+    return wrapped if all(isinstance(value, dict) for value in wrapped.values()) else sources
 
 
 def snapshot(home: Path) -> dict[str, dict]:
     config = read_map(home / "config.json")
     configured = config.get("plugins", {})
     sources = read_map(home / "plugins" / "sources.json", optional=True)
-    sources = sources.get("sources", sources)
+    sources = source_records(sources)
     listing = json.loads(cli(home, "ls"))
     if isinstance(listing, dict):
         listing = listing.get("plugins")
@@ -455,7 +468,7 @@ def plan(plugin: dict, row: dict, pin_capable: bool) -> tuple[str, list[list[str
         return "none", []
     if state == "disabled":
         return "enabled", [["enable", pid]]
-    if state in ("errored", "unknown_ref"):
+    if state in ("errored", "unknown_ref", "pin_not_reflected"):
         return "none", []
     source, url, ref, path = (expected[key] for key in EXPECTED[:-1])
     if source == "local":
@@ -484,7 +497,22 @@ def plan(plugin: dict, row: dict, pin_capable: bool) -> tuple[str, list[list[str
     return "installed", [install]
 
 
-def reconcile(manifest: list[dict], receipt: dict, home: Path, dry_run: bool) -> None:
+def apply_pin_guards(receipt: dict, guards: dict) -> None:
+    for row in receipt["plugins"]:
+        if guards.get(row["id"]) != row["expected"]:
+            continue
+        if row["actual"]["pinned"]:
+            guards.pop(row["id"], None)
+        elif row["state"] == "unpinned":
+            row.update(
+                state="pin_not_reflected",
+                detail="Paseo did not reflect the previous --pin install; retaining this installation",
+            )
+
+
+def reconcile(
+    manifest: list[dict], receipt: dict, home: Path, dry_run: bool, attempted: list[dict],
+) -> None:
     declared = {p["id"]: p for p in manifest}
     actions = {}
     pin_capable = receipt["pin_capable"]
@@ -504,19 +532,26 @@ def reconcile(manifest: list[dict], receipt: dict, home: Path, dry_run: bool) ->
             row["action"] = "skipped_dry_run"
             row["detail"] += f"; would be {action}"
             continue
-        receipt["restart_required"] = True
+        if not receipt["restart_required"]:
+            receipt["restart_required"] = True
+            receipt["restart_required_since"] = datetime.now(timezone.utc).isoformat()
+        attempt = {"id": row["id"], "action": action, "detail": ""}
+        attempted.append(attempt)
         try:
             for command in commands:
                 cli(home, *command)
+                if command[0] == "install" and "--pin" in command[:-2]:
+                    receipt["pin_migrations_unconfirmed"][row["id"]] = row["expected"]
             actions[row["id"]] = (action, "")
             row["action"] = action
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
             detail = f"{command[0]} failed: {exc}"
             actions[row["id"]] = ("failed", detail)
             row.update(action="failed", detail=detail)
+            attempt.update(action="failed", detail=detail)
             # Do not let a partial migration trigger more removals.
             break
-    if receipt["restart_required"]:
+    if attempted:
         fresh = inventory(manifest, snapshot(home), receipt["host"], pin_capable)
         for row in fresh:
             if row["id"] in actions:
@@ -525,9 +560,10 @@ def reconcile(manifest: list[dict], receipt: dict, home: Path, dry_run: bool) ->
                 if detail:
                     row["detail"] = "; ".join(filter(None, (row["detail"], detail)))
         receipt["plugins"] = fresh
+        apply_pin_guards(receipt, receipt["pin_migrations_unconfirmed"])
 
 
-def write_receipt(path: Path, output: str) -> None:
+def ensure_private_parent(path: Path) -> None:
     missing = []
     directory = path.parent
     while not directory.exists():
@@ -539,6 +575,10 @@ def write_receipt(path: Path, output: str) -> None:
         except FileExistsError:
             continue
         directory.chmod(0o700)
+
+
+def write_receipt(path: Path, output: str) -> None:
+    ensure_private_parent(path)
     with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as handle:
         temp = Path(handle.name)
         try:
@@ -550,55 +590,118 @@ def write_receipt(path: Path, output: str) -> None:
             temp.unlink(missing_ok=True)
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    subparsers = parser.add_subparsers(dest="mode", required=True)
-    for mode in ("verify", "reconcile", "check"):
-        sub = subparsers.add_parser(mode)
-        sub.add_argument("--manifest", type=Path, required=True)
-        if mode != "check":
-            sub.add_argument("--paseo-home", type=Path)
-            sub.add_argument("--host")
-            sub.add_argument("--json", action="store_true", required=True)
-        if mode == "reconcile":
-            sub.add_argument("--dry-run", action="store_true")
-    args = parser.parse_args(argv)
+def parse_timestamp(value: object) -> datetime | None:
+    if isinstance(value, str):
+        try:
+            stamp = datetime.fromisoformat(value)
+            if stamp.tzinfo is not None:
+                return stamp
+        except ValueError:
+            pass
+    return None
+
+
+def receipt_path(host: str, mode: str) -> Path:
+    return Path.home() / ".local/state/djbclark-ade/paseo-plugins" / f"receipt-{host}.{mode}.json"
+
+
+@contextmanager
+def receipt_lock(path: Path):
+    ensure_private_parent(path)
+    with path.with_suffix(".lock").open("a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
+def prior_reconcile(path: Path, host: str) -> dict:
+    prior = read_map(path, optional=True)
+    if prior and (
+        prior.get("schema") != "ade.paseo-plugins.receipt/v1"
+        or prior.get("host") != host
+        or prior.get("mode") != "reconcile"
+        or not isinstance(prior.get("mutation_summary", []), list)
+        or not isinstance(prior.get("pin_migrations_unconfirmed", {}), dict)
+        or not isinstance(prior.get("plugins", []), list)
+    ):
+        raise ValueError("invalid prior reconcile receipt")
+    return prior
+
+
+def clear_restart(receipt: dict) -> None:
+    receipt.update(restart_required=False, restart_required_since=None, mutation_summary=[])
+
+
+def ack_restart(host: str) -> int:
+    path = receipt_path(host, "reconcile")
     try:
-        manifest_path = args.manifest.expanduser().resolve()
-        raw = manifest_path.read_bytes()
-        manifest = load_manifest(raw)
-    except (AttributeError, OSError, ValueError) as exc:
-        print(f"Invalid manifest: {exc}", file=sys.stderr)
-        return 2
-    if args.mode == "check":
-        return 0
-    host = args.host or socket.gethostname().split(".", 1)[0].lower()
-    if not NAME.fullmatch(host):
-        parser.error("invalid --host name")
-    home = (args.paseo_home or Path(os.environ.get("PASEO_HOME") or "~/.paseo")).expanduser().resolve()
-    dry_run = getattr(args, "dry_run", False)
-    receipt = {
-        "schema": "ade.paseo-plugins.receipt/v1", "mode": args.mode, "host": host,
-        "paseo_home": str(home), "manifest_path": str(manifest_path),
-        "manifest_sha256": hashlib.sha256(raw).hexdigest(),
-        "generated_at": datetime.now(timezone.utc).isoformat(),
-        "ok": False, "restart_required": False, "pin_capable": False, "plugins": [],
-    }
+        with receipt_lock(path):
+            prior = prior_reconcile(path, host)
+            if prior.get("restart_required") is True:
+                clear_restart(prior)
+                write_receipt(path, json.dumps(prior) + "\n")
+    except (OSError, ValueError) as exc:
+        print(f"Cannot acknowledge Paseo restart: {exc}", file=sys.stderr)
+        return 3
+    return 0
+
+
+def run_host(
+    args: argparse.Namespace, manifest: list[dict], receipt: dict, home: Path,
+    path: Path, mutate: bool, dry_run: bool,
+) -> int:
+    attempted = []
     error = None
+    prior_path = receipt_path(receipt["host"], "reconcile")
+    preserve_prior = mutate
     try:
-        # Share the lock for every reconcile against the same Paseo home.
-        mutate = args.mode == "reconcile" and not dry_run
+        prior = prior_reconcile(prior_path, receipt["host"])
+        same_home = prior.get("paseo_home") == str(home)
+        if mutate and prior.get("restart_required") is True:
+            if not same_home:
+                raise ValueError("pending restart belongs to another Paseo home")
+            receipt["restart_required"] = True
+            receipt["restart_required_since"] = prior.get("restart_required_since") or prior.get("generated_at")
+            if "mutation_summary" in prior:
+                receipt["mutation_summary"] = prior["mutation_summary"]
+            else:
+                receipt["mutation_summary"] = [
+                    {key: row.get(key) for key in ("id", "action", "detail")}
+                    for row in prior.get("plugins", []) if row.get("action") in (
+                        "installed", "migrated", "enabled", "disabled", "failed",
+                    )
+                ]
+        preserve_prior = False
+        guards = receipt["pin_migrations_unconfirmed"]
+        if same_home:
+            guards.update(prior.get("pin_migrations_unconfirmed", {}))
+        # Also serialize mutations to one daemon if callers use different host labels.
         lock = (home / ".ade-plugin-reconcile.lock").open("a") if mutate else nullcontext()
         with lock as handle:
             if handle:
                 fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            receipt["pin_capable"] = daemon_pin_capability(home)
-            receipt["plugins"] = inventory(manifest, snapshot(home), host, receipt["pin_capable"])
+            receipt["pin_capable"], started_at = daemon_status(home)
+            since = parse_timestamp(receipt["restart_required_since"])
+            if started_at and since and started_at > since:
+                clear_restart(receipt)
+            receipt["plugins"] = inventory(manifest, snapshot(home), receipt["host"], receipt["pin_capable"])
+            for row in receipt["plugins"]:
+                if guards.get(row["id"]) != row["expected"]:
+                    guards.pop(row["id"], None)
+            apply_pin_guards(receipt, guards)
             if args.mode == "reconcile":
-                reconcile(manifest, receipt, home, dry_run)
+                reconcile(manifest, receipt, home, dry_run, attempted)
     except (AttributeError, OSError, TypeError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         error = str(exc)
         receipt["error"] = error
+        # Keep a prior reconcile receipt intact if it could not be loaded or
+        # belongs to a different home. No mutation was attempted in either case.
+        if preserve_prior:
+            return emit_receipt(receipt, None, attempted, error)
+    receipt["mutation_summary"].extend(attempted)
+    return emit_receipt(receipt, path, attempted, error)
+
+
+def emit_receipt(receipt: dict, path: Path | None, attempted: list[dict], error: str | None) -> int:
     rows = receipt["plugins"]
     summary = {
         "ok": sum(r["in_scope"] and r["state"] == "ok" for r in rows),
@@ -610,19 +713,65 @@ def main(argv: list[str] | None = None) -> int:
     receipt["ok"] = error is None and not (summary["drift"] or summary["failed"])
     output = json.dumps(receipt) + "\n"
     try:
-        receipt_mode = "dry-run" if dry_run else args.mode
-        receipt_path = (
-            Path.home() / ".local/state/djbclark-ade/paseo-plugins" / f"receipt-{host}.{receipt_mode}.json"
-        )
-        write_receipt(receipt_path, output)
+        if path is not None:
+            write_receipt(path, output)
     except OSError as exc:
         print(f"Cannot write Paseo plugin receipt: {exc}", file=sys.stderr)
         receipt.update(ok=False, error=str(exc))
         print(json.dumps(receipt))
-        return 4 if receipt["restart_required"] else 3
+        return 4 if attempted else 3
     print(output, end="")
-    if summary["failed"] or (error is not None and receipt["restart_required"]):
+    if summary["failed"] or (error is not None and attempted):
         return 4
     if error is not None:
         return 3
     return 0 if receipt["ok"] else 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    subparsers = parser.add_subparsers(dest="mode", required=True)
+    ack = subparsers.add_parser("ack-restart")
+    ack.add_argument("--host", required=True)
+    for mode in ("verify", "reconcile", "check"):
+        sub = subparsers.add_parser(mode)
+        sub.add_argument("--manifest", type=Path, required=True)
+        if mode != "check":
+            sub.add_argument("--paseo-home", type=Path)
+            sub.add_argument("--host")
+            sub.add_argument("--json", action="store_true", required=True)
+        if mode == "reconcile":
+            sub.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args(argv)
+    host = getattr(args, "host", None) or socket.gethostname().split(".", 1)[0].lower()
+    if args.mode != "check" and not NAME.fullmatch(host):
+        parser.error("invalid --host name")
+    if args.mode == "ack-restart":
+        return ack_restart(host)
+    try:
+        manifest_path = args.manifest.expanduser().resolve()
+        raw = manifest_path.read_bytes()
+        manifest = load_manifest(raw)
+    except (AttributeError, OSError, ValueError) as exc:
+        print(f"Invalid manifest: {exc}", file=sys.stderr)
+        return 2
+    if args.mode == "check":
+        return 0
+    home = (args.paseo_home or Path(os.environ.get("PASEO_HOME") or "~/.paseo")).expanduser().resolve()
+    dry_run = getattr(args, "dry_run", False)
+    mutate = args.mode == "reconcile" and not dry_run
+    path = receipt_path(host, "dry-run" if dry_run else args.mode)
+    receipt = {
+        "schema": "ade.paseo-plugins.receipt/v1", "mode": args.mode, "host": host,
+        "paseo_home": str(home), "manifest_path": str(manifest_path),
+        "manifest_sha256": hashlib.sha256(raw).hexdigest(),
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "ok": False, "pin_capable": False, "plugins": [], "pin_migrations_unconfirmed": {},
+    }
+    clear_restart(receipt)
+    try:
+        with receipt_lock(path) if mutate else nullcontext():
+            return run_host(args, manifest, receipt, home, path, mutate, dry_run)
+    except OSError as exc:
+        receipt["error"] = str(exc)
+        return emit_receipt(receipt, None, [], str(exc))

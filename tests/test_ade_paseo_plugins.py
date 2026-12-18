@@ -34,6 +34,8 @@ assert domain == "plugin"
 
 if action == "ls":
     rows = []
+    if (home / "wrapped-sources").exists():
+        sources = sources["sources"]
     for pid, row in plugins.items():
         identity = dict(sources.get(pid, {"kind": "directory", "path": row["path"]}))
         identity = identity.get("identity", identity)
@@ -77,6 +79,9 @@ else:
 
 config_path.write_text(json.dumps(config))
 sources_path.write_text(json.dumps(sources))
+if action == "install" and (home / "fail-receipt-after-install").exists():
+    target = Path.home() / ".local/state/djbclark-ade/paseo-plugins/receipt-vps-hub.reconcile.json"
+    target.mkdir()
 print("{}")
 '''
 
@@ -203,7 +208,7 @@ def test_verify_dry_run_and_reconcile(fleet):
     assert [r["action"] for r in receipt["plugins"]] == ["migrated", "disabled", "none"]
     assert run(fleet, "verify")[0] == 0
     code, receipt = run(fleet, "reconcile")
-    assert code == 0 and not receipt["restart_required"]
+    assert code == 0 and receipt["restart_required"]
 
 
 def test_failed_migration_can_be_retried(fleet):
@@ -392,11 +397,11 @@ def test_registry_flag_like_target_is_rejected(fleet):
 
 
 def test_receipt_write_failure_distinguishes_mutation(fleet):
-    home, _, _, _ = fleet
+    home, paseo_home, _, _ = fleet
     state = home / ".local/state/djbclark-ade/paseo-plugins"
     state.mkdir(parents=True)
     (state / "receipt-vps-hub.verify.json").mkdir()
-    (state / "receipt-vps-hub.reconcile.json").mkdir()
+    (paseo_home / "fail-receipt-after-install").touch()
     code, receipt = run(fleet, "verify", receipt_expected=False)
     assert code == 3 and not receipt["restart_required"]
     code, receipt = run(fleet, "reconcile", receipt_expected=False)
@@ -448,3 +453,68 @@ def test_known_source_drift_still_requires_preflight_before_remove(fleet):
     assert row["action"] == "none" and "preflight failed" in row["detail"]
     assert row["actual"]["installed"]
     assert "remove" not in (home / "calls").read_text()
+
+
+def test_noop_preserves_restart_until_new_daemon_start(fleet):
+    _, home, _, _ = fleet
+    first = run(fleet, "reconcile")[1]
+    assert first["restart_required"] and first["mutation_summary"]
+    status = home / "daemon-status.json"
+    status.write_text('{"connectedDaemon":"unreachable"}')
+    code, failed = run(fleet, "reconcile")
+    assert code == 3 and failed["restart_required"]
+    assert failed["mutation_summary"] == first["mutation_summary"]
+    status.write_text(json.dumps({"startedAt": first["restart_required_since"]}))
+    code, second = run(fleet, "reconcile")
+    assert code == 0 and second["restart_required"]
+    assert second["restart_required_since"] == first["restart_required_since"]
+    assert second["mutation_summary"] == first["mutation_summary"]
+    status.write_text('{"startedAt":"2099-01-01T00:00:00Z"}')
+    code, third = run(fleet, "reconcile")
+    assert code == 0 and not third["restart_required"]
+    assert third["restart_required_since"] is None and not third["mutation_summary"]
+
+
+def test_ack_restart_keeps_pin_guard(fleet):
+    home, paseo_home, _, env = fleet
+    (paseo_home / "daemon-status.json").write_text('{"features":{"pluginSourcePinning":true}}')
+    (paseo_home / "hide-daemon-pin").touch()
+    code, first = run(fleet, "reconcile")
+    assert code == 1 and first["restart_required"]
+    assert first["plugins"][0]["state"] == "pin_not_reflected"
+    calls = (paseo_home / "calls").read_text()
+    assert run(fleet, "verify")[1]["plugins"][0]["state"] == "pin_not_reflected"
+    subprocess.run(
+        [str(ROOT / "bin/ade-paseo-plugins"), "ack-restart", "--host", "vps-hub"],
+        env=env, check=True, timeout=15,
+    )
+    saved = home / ".local/state/djbclark-ade/paseo-plugins/receipt-vps-hub.reconcile.json"
+    acked = json.loads(saved.read_text())
+    assert not acked["restart_required"] and acked["restart_required_since"] is None
+    code, second = run(fleet, "reconcile")
+    assert code == 1 and not second["restart_required"]
+    assert second["plugins"][0]["state"] == "pin_not_reflected"
+    assert (paseo_home / "calls").read_text() == calls
+
+    (paseo_home / "hide-daemon-pin").unlink()
+    code, third = run(fleet, "reconcile")
+    assert code == 0 and not third["pin_migrations_unconfirmed"]
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_plugin_named_sources_in_flat_and_wrapped_records(fleet, wrapped):
+    _, home, manifest, _ = fleet
+    manifest.write_text(manifest.read_text().replace('id = "example"', 'id = "sources"', 1))
+    config_path = home / "config.json"
+    config = json.loads(config_path.read_text())
+    row = config["plugins"].pop("example")
+    config["plugins"]["sources"] = {**row, "commit": REF}
+    config_path.write_text(json.dumps(config))
+    records = {"sources": {"kind": "git", "remote": REMOTE}}
+    if wrapped:
+        records = {"sources": records}
+        (home / "wrapped-sources").touch()
+    (home / "plugins/sources.json").write_text(json.dumps(records))
+    _, result = run(fleet, "verify")
+    assert result["plugins"][0]["state"] == "ok"
+    assert result["plugins"][0]["actual"]["url"] == REMOTE
