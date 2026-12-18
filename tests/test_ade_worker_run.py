@@ -4130,6 +4130,32 @@ def _write_ledger_row(ledger_path: Path, *, rid: str = "fr-test-01", pool: str =
     return row
 
 
+@pytest.mark.parametrize("provider", ["hermes", "hermes-djbclark-ade"])
+def test_hermes_lead_providers_are_refused_for_workers(tmp_path, monkeypatch, provider):
+    _, run, calls = _frontier_launch_env(tmp_path, monkeypatch)
+    result = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--",
+                 "--provider", f"{provider}/anthropic:claude-opus-5-5", "--no-wait", "Review PR")
+    assert result.returncode == 1
+    assert "Hermes providers are reserved for repo leads" in result.stderr
+    assert calls() == []
+
+
+@pytest.mark.parametrize("provider_args", [
+    ["--provider", "Hermes /anthropic:claude-opus-5-5"],
+    ["--provider=Hermes-djbclark-ade\t/anthropic:claude-opus-5-5"],
+    ["--provider", "codex/model with space"],
+    ["--provider", "codex/model\n"],
+    ["--provider", "Hermes\ufeff/model"],
+])
+def test_provider_whitespace_is_refused_before_worker_launch(tmp_path, monkeypatch, provider_args):
+    _, run, calls = _frontier_launch_env(tmp_path, monkeypatch)
+    result = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--",
+                 *provider_args, "--no-wait", "Review PR")
+    assert result.returncode == 1
+    assert "--provider must not contain whitespace" in result.stderr
+    assert calls() == []
+
+
 def test_frontier_label_without_reservation_is_refused_with_exact_reserve_command(tmp_path, monkeypatch):
     _, run, calls = _frontier_launch_env(tmp_path, monkeypatch)
     res = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--",

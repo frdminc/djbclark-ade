@@ -7,6 +7,7 @@ real TUI directory is touched. HOME is tmp_path/home, and
 SKILL_EVERYWHERE_ADE names the `machine` clone's skills/ so that clone is the canonical skills home (the
 only checkout whose skill links ade-update may change).
 """
+import errno
 import importlib.machinery
 import importlib.util
 import json
@@ -284,6 +285,157 @@ def test_missing_claude_link_is_reported_with_the_fix(env):
     dest.symlink_to(env.machine / "claude" / "commands" / "demo.md")
     r = env.run("--check")
     assert r.returncode == 0, r.stdout + r.stderr
+
+
+def test_fix_links_backs_up_existing_entries_and_leaves_live_foreign_symlinks(env):
+    hooks = ("borrowed", "dangling", "directory", "file", "foreign", "foreign-chain", "foreign-parent",
+             "loop", "notdir", "unrelated")
+    env.publish({"claude/commands/new.md": "new\n", **{f"claude/hooks/{name}": name for name in hooks}})
+    sh("git", "pull", "-q", "--ff-only", cwd=env.machine)
+    claude = env.home / ".claude"
+    installed = claude / "hooks"
+    installed.mkdir(parents=True)
+    (installed / "file").write_text("keep this file")
+    (installed / "directory").mkdir()
+    (installed / "directory" / "data").write_text("keep this directory")
+    (installed / "dangling").symlink_to("gone")
+    foreign = env.tmp / "foreign"
+    foreign.write_text("keep this link")
+    (installed / "foreign").symlink_to(foreign)
+    (installed / "loop").symlink_to("loop")
+    (installed / "notdir").symlink_to(foreign / "child")
+    (installed / "unrelated").symlink_to(env.machine / "notes.txt")
+    other_checkout = env.seed
+    (other_checkout / "bin").mkdir()
+    (other_checkout / "bin/ade-update").touch()
+    (installed / "borrowed").symlink_to(other_checkout / "claude/hooks/borrowed")
+    chain = env.tmp / "foreign-chain"
+    chain.symlink_to(other_checkout / "claude/hooks/foreign-chain")
+    (installed / "foreign-chain").symlink_to(chain)
+    outside = env.tmp / "outside"
+    (outside / "nested").mkdir(parents=True)
+    (outside / "claude/hooks").mkdir(parents=True)
+    (outside / "claude/hooks/foreign-parent").touch()
+    (env.machine / "parent-alias").symlink_to(outside / "nested")
+    redirected_hop = env.machine / "parent-alias/../claude/hooks/foreign-parent"
+    (installed / "foreign-parent").symlink_to(redirected_hop)
+    backup_parent = env.home / ".local/state/djbclark-ade/link-backups"
+
+    for flags in [("--check",), (), ("--fix-links", "--check")]:
+        run = env.run(*flags, "--json")
+        assert run.returncode == (2 if "--fix-links" in flags else 10), run.stdout + run.stderr
+        assert not backup_parent.exists()
+        assert not (claude / "commands").exists()
+        assert (installed / "file").read_text() == "keep this file"
+        assert (installed / "dangling").readlink() == Path("gone")
+
+    run = env.run("--fix-links", "--json")
+    assert run.returncode == 10, run.stdout + run.stderr
+    report = json.loads(run.stdout)
+    assert report["mode"] == "fix-links" and "state_file" not in report
+    result = report["link_fixes"]
+    assert result["backed_up"] == 6
+    backup = Path(result["backup_dir"])
+    assert backup.parent == backup_parent
+    assert (backup / "hooks/file").read_text() == "keep this file"
+    assert (backup / "hooks/directory/data").read_text() == "keep this directory"
+    assert (backup / "hooks/dangling").readlink() == Path("gone")
+    assert (backup / "hooks/borrowed").readlink() == other_checkout / "claude/hooks/borrowed"
+    assert (backup / "hooks/loop").readlink() == Path("loop")
+    assert (backup / "hooks/notdir").readlink() == foreign / "child"
+    skipped = {"foreign": foreign, "foreign-chain": chain, "foreign-parent": redirected_hop,
+               "unrelated": env.machine / "notes.txt"}
+    assert {Path(row["path"]).name for row in result["changed"]} == {"new.md", *hooks} - skipped.keys()
+    assert {row["path"] for row in result["skipped"]} == {str(installed / name) for name in skipped}
+    for name, target in skipped.items():
+        assert (installed / name).readlink() == target
+    for row in result["changed"]:
+        assert Path(row["path"]).readlink() == Path(row["source"])
+
+    run = env.run("--fix-links", "--json")
+    assert run.returncode == 10, run.stdout + run.stderr
+    assert json.loads(run.stdout)["link_fixes"]["changed"] == []
+    assert list(backup_parent.iterdir()) == [backup]
+    for name in skipped:
+        (installed / name).unlink()
+    assert env.run("--fix-links").returncode == 0
+    assert env.run("--check").returncode == 0
+
+
+def test_fix_links_rejects_noncanonical_checkouts_and_redirected_paths(env):
+    env.publish({"claude/hooks/hook.py": "hook\n"})
+    sh("git", "pull", "-q", "--ff-only", cwd=env.machine)
+    redirected = env.tmp / "outside"
+    redirected.mkdir()
+    claude = env.home / ".claude"
+    claude.symlink_to(redirected, target_is_directory=True)
+    run = env.run("--fix-links", repo=env.seed)
+    assert run.returncode == 2
+    run = env.run("--fix-links", "--json")
+    assert run.returncode == 10, run.stdout + run.stderr
+    assert "redirected target directory" in json.loads(run.stdout)["link_fixes"]["skipped"][0]["reason"]
+    assert list(redirected.iterdir()) == []
+
+
+def test_fix_links_skips_sources_that_resolve_outside_the_checkout(env):
+    outside = env.tmp / "outside.py"
+    outside.touch()
+    source = env.machine / "claude/hooks/hook.py"
+    source.parent.mkdir(parents=True)
+    source.symlink_to(outside)
+    run = env.run("--fix-links", "--json")
+    assert run.returncode == 10, run.stdout + run.stderr
+    assert "outside the checkout" in json.loads(run.stdout)["link_fixes"]["skipped"][0]["reason"]
+    assert not (env.home / ".claude").exists()
+
+
+def test_fix_links_skips_redirected_source_directories(env):
+    external = env.tmp / "external"
+    external.mkdir()
+    (external / "hook.py").symlink_to(env.machine / "notes.txt")
+    (env.machine / "claude").mkdir()
+    (env.machine / "claude/hooks").symlink_to(external)
+    run = env.run("--fix-links", "--json")
+    assert run.returncode == 10, run.stdout + run.stderr
+    assert "redirected source directory" in json.loads(run.stdout)["link_fixes"]["skipped"][0]["reason"]
+    assert not (env.home / ".claude").exists()
+
+
+@pytest.mark.parametrize("failure", ["rename", "symlink", "concurrent_entry"])
+def test_fix_links_preserves_entries_on_partial_failure(env, failure, monkeypatch, capsys):
+    env.publish({"claude/hooks/hook.py": "hook\n"})
+    sh("git", "pull", "-q", "--ff-only", cwd=env.machine)
+    dest = env.home / ".claude/hooks/hook.py"
+    dest.parent.mkdir(parents=True)
+    dest.write_text("original")
+    method = "rename" if failure == "rename" else "symlink_to"
+    original = getattr(Path, method)
+
+    def fail_on_destination(path, *args, **kwargs):
+        if path == dest:
+            if failure == "concurrent_entry":
+                dest.write_text("concurrent")
+                raise FileExistsError(errno.EEXIST, "concurrent entry")
+            raise OSError(errno.EXDEV if failure == "rename" else errno.ENOSPC, "injected failure")
+        return original(path, *args, **kwargs)
+
+    mod = load_module()
+    monkeypatch.setenv("HOME", str(env.home))
+    monkeypatch.setattr(mod, "canonical_repo", lambda: env.machine.resolve())
+    monkeypatch.setattr(Path, method, fail_on_destination)
+    assert mod.main(["--repo", str(env.machine), "--fix-links", "--json"]) == 4
+    result = json.loads(capsys.readouterr().out)["link_fixes"]
+    assert not result["changed"]
+    backup_parent = env.home / ".local/state/djbclark-ade/link-backups"
+    if failure == "concurrent_entry":
+        assert dest.read_text() == "concurrent"
+        assert result["backed_up"] == 1
+        assert Path(result["skipped"][0]["backup"]).read_text() == "original"
+    else:
+        assert dest.read_text() == "original"
+        assert result["backed_up"] == 0
+        assert result["backup_dir"] is None
+        assert list(backup_parent.iterdir()) == []
 
 
 def test_missing_skill_link_is_linked_on_apply_and_only_reported_on_check(env):

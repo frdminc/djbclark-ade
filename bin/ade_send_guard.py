@@ -67,6 +67,7 @@ class Decision:
     resumed: str = ""  # set on a `pass` that un-archives the sender's OWN worker: "owner"
     proof: str = ""  # with resumed == "owner": the evidence (`label:ade.lead=<id>` or `parent:<id>`)
     target_server_id: str | None = None  # Phase 2D: cross-host successor server_id for `--host` rewrite
+    final: bool = False  # on a `refuse`: permanent (an archived agent no handoff replaced), not a transient fail-closed deferral
 
     def as_dict(self) -> dict:
         out = {"action": self.action, "target": self.target, "reason": self.reason}
@@ -252,7 +253,8 @@ def decide(target: str, inspect, allow_archived: bool | str | None = False, stat
             successor = None
         if successor is not None and successor.get("Archived") is True:
             suffix = _candidate_suffix(find_candidates, successor or record)
-            return Decision(REFUSE, target, f"{ident} was replaced by {current}, which is archived too: nothing to send to{suffix}")
+            return Decision(REFUSE, target, f"{ident} was replaced by {current}, which is archived too: nothing to send to{suffix}",
+                            final=True)
         if allow_replaced == ident and record.get("Archived") is False:  # live: the send cannot un-archive it
             return Decision(PASS, target, f"{ident} was replaced by {current}, but {ALLOW_REPLACED_ENV} names it and it is live: "
                             "sent as asked", replaced_by=current)
@@ -268,7 +270,7 @@ def decide(target: str, inspect, allow_archived: bool | str | None = False, stat
                         f"and run it. Your own archived worker (launched by you or a lead you replaced: its `ade.lead=<you>` label, or "
                         f"your session as its Paseo parent) is let through without asking anyone, and this one is not provably yours. "
                         f"Send to its live owner; resuming another agent's archived one needs the operator's explicit "
-                        f"instruction ({ALLOW_ENV}=<its full id>, for that one send){suffix}")
+                        f"instruction ({ALLOW_ENV}=<its full id>, for that one send){suffix}", final=True)
     return Decision(PASS, target)
 
 

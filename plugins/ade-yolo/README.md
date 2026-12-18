@@ -9,10 +9,13 @@ The awaited `agent.create.before` hook reads the exact native provider catalog.
 Claude `bypassPermissions`, Codex/Antigravity `full-access`, and native Copilot
 `allow-all` require membership in that catalog. The latter adds no router row and
 does not restore the retired Copilot CLI. A unique native `isUnattended` mode is
-also accepted if the host actually preserves that field. Cursor uses its
-advertised ACP `auto_accept` toggle through `providerOptions`, preserving a
-catalogued mode when present. Unavailable/disabled/loading providers, missing
-IDs/controls, and unverified providers (Hermes, any unknown modeless provider) refuse ordinary
+also accepted when the host preserves that field, except for named Hermes
+profiles. Cursor, grok, and [enrolled Hermes lead profiles](server/hermes-profiles.json)
+use the advertised ACP `auto_accept` toggle through `providerOptions`, preserving a
+catalogued mode when present. Ordinary `hermes-*` creates require an enrolled ID,
+a ready catalog with native mode IDs, and the toggle. An `isUnattended` mark
+provides no admission for that namespace. Unavailable, disabled, or loading
+providers and providers without sufficient mode or control evidence refuse ordinary
 creation with a diagnostic. **Pi is the one explicit exception (2026-11-12):** its catalog is modeless, but Pi never raises permission
 requests (with no UI-prompting Pi extension installed: a Pi `extension_ui_request` confirm/select becomes a permission question, so a future prompting extension voids this premise), so a ready, modeless Pi catalog is unattended by construction and the create passes unchanged
 (no mode is invented). Pi with modes uses the same unique native `isUnattended` rule as any provider;
@@ -23,7 +26,7 @@ allowlist (`UNATTENDED_BY_CONSTRUCTION`) is not generalised to other providers. 
 is part of `herdr-generic`) ATTACH to a process already running in a Herdr pane. Paseo starts nothing and cannot set a
 permission mode, so the pane's own launch decides it and ade-yolo's premise does not apply. They are a separate exact-id
 allowlist, `ATTACH_ONLY`, not `UNATTENDED_BY_CONSTRUCTION` (a Claude pane in default mode does prompt) and not generalised to
-unknown or modeless providers (Hermes and the rest still refuse). A create binds an existing pane for `herdr-generic` (it has
+unknown or modeless providers. A create binds an existing pane for `herdr-generic` (it has
 no launch spec) and for `herdr-omp`/`herdr-pi` only when it carries the harness bind option `providerOptions.herdrBind.terminalId`; an
 `herdr-omp` or `herdr-pi` create without it LAUNCHES a fresh process rather than attaching, so it is not attach-only and still
 refuses. An attach-only create passes unchanged and unstamped, with no catalog lookup; resume, refresh and import pass. Where
@@ -79,7 +82,7 @@ modes; refusing a legacy agent in a more restrictive mode would only create oper
 The plugin is not installed by this repo. Never prompt an operator's own agent or Hermes: the canary resumes
 only throwaway agents it created. Providers are a closed list: claude, codex, antigravity, pi, cursor, each only
 if enabled in `paseo provider ls --json`. Other enabled providers are not created in step 1; if probed in step 4, use `cline` (never a Hermes
-throwaway), and the create is an **expected refusal** (hermes, cline: unverified; omp and other retired clients: retired; grok since 2026-12-08 an allowed route again). Run in
+throwaway), and the create is an **expected refusal** (bare `hermes`, `cline`: unverified; omp and other retired clients: retired; grok since 2026-12-08 an allowed route again). Run in
 order; stop and roll back on a result not listed as expected.
 
 0. Audit before installing: list unarchived agents (`paseo ls -g --json`) and, per id,
@@ -169,7 +172,7 @@ order; stop and roll back on a result not listed as expected.
 4. New creates: repeat step 1 per provider using `create_throwaway` and its placement check (now stamped). Expected `ade-agent-mode check <id> --json`
    (absolute path): Claude `bypassPermissions`, Codex/Antigravity `full-access`: `verified`. **Cursor and Pi
    report `unavailable` (exit 2) from that CLI by design** (it passes no controls; Pi has no mode): their
-   pass criterion is that the create succeeded. Also confirm hermes/cline creates (if attempted) refuse as
+   pass criterion is that the create succeeded. Also confirm bare `hermes` and `cline` creates (if attempted) refuse as
    expected, never as a surprise.
 5. Hermes: do not prompt it. If it was listed before install, `paseo ls -g --json` still lists it with the same
    id/status afterwards, and its next natural open shows no `ade-yolo` refusal.

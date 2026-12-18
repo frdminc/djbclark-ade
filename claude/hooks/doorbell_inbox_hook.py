@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PostToolUse hook: surface aged local Class 0/1/2 ADE doorbell {inbox} items on non-steerable providers/phases.
+"""PostToolUse hook: surface aged local Class 0/1/2/3 ADE doorbell {inbox} items on non-steerable providers/phases.
 
 Enforces docs/messaging-architecture.md (2026-12-10 /steps):
 - Fast-path silent exit 0 (<1 ms, zero daemon traffic) when PASEO_AGENT_ID is unset or the

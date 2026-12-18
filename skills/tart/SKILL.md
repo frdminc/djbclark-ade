@@ -47,7 +47,7 @@ IP="$(tart ip --wait 60 my-work-vm)"
 3. **`virtiofs` mount inside the guest (`--dir=name:/abs/path[:ro]`):**
    - **macOS guest:** `sudo mount -t virtiofs com.apple.virtio-fs.automount /mnt/shared` (files appear under `/mnt/shared/<name>`).
    - **Linux guest:** `sudo mount -t virtiofs com.apple.virtio-fs.automount /mnt/shared && sudo mount --bind /mnt/shared/<name> /<name>` (or mount `<name>` directly where supported).
-4. **Load accounting:** Run VM workloads via `~/ops/site-private-djbclark/bin/bgrun` after recording `load-watch ci decide <dir> local "<why>"`. `load-watch` rolls `com.apple.Virtualization.VirtualMachine` XPC helper PIDs into the launching `tart run` / `bgrun` process tree.
+4. **Load accounting:** Run VM workloads via `~/.local/bin/bgrun` after recording `load-watch ci decide <dir> local "<why>"`. `load-watch` rolls `com.apple.Virtualization.VirtualMachine` XPC helper PIDs into the launching `tart run` / `bgrun` process tree.
 
 5. **macOS guest rehearsals (installer/upgrade/rollback across reboots)** — learned 2026-12-13 rehearsing `sudo-secretspec` .5 → .16 → .5 (`secretspec` skill, `references/broker.md`):
    - Stock `macos-golden-gate-base` ships `/private/etc/sudoers.d/admin-nopasswd` at mode 0640; `chmod 0440` it before anything checks `visudo -c`.

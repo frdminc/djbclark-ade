@@ -52,16 +52,16 @@ DEFAULT_INTERACTIVE_PROFILE: dict[str, Any] = {
 }
 
 DEFAULT_HEADLESS_PROFILE: dict[str, Any] = {
-    "admit_per_core": 5.0,
-    "boost_per_core": 5.0,
-    "load_per_core": 6.0,
+    "admit_per_core": 2.0,
+    "boost_per_core": 2.0,
+    "load_per_core": 3.0,
     "max_compressor_s": 30000.0,
     "max_swapins_s": 300.0,
     "gui_hog": False,
     "bg_cpus": 4,
     "bg_test_slots": 2,
     "bg_gradle_slots": 1,
-    "bg_max_load_per_core": 5.0,
+    "bg_max_load_per_core": 2.0,
 }
 
 DEFAULT_FLEET_SETTINGS: dict[str, Any] = {
@@ -436,6 +436,8 @@ def resolve_profile(
             admit_per_core = float(host_entry["admit_per_core_headless"])
         elif isinstance(host_entry.get("memory_cap_gb"), (int, float)) and host_entry["memory_cap_gb"] >= 64 and host_entry.get("os") == "macos":
             admit_per_core = 6.0
+        # A headless host that admits work at a higher load should steer at or above that threshold.
+        load_per_core = max(load_per_core, admit_per_core)
         if isinstance(host_entry.get("boost_per_core_headless"), (int, float)):
             boost_per_core = float(host_entry["boost_per_core_headless"])
         else:
@@ -981,7 +983,7 @@ def build_beacon(
         effective_avail_mb = sa if effective_avail_mb is None else min(effective_avail_mb, sa)
 
     refused_common: list[str] = []
-    if per_core > float(profile.get("admit_per_core", 5.0)):
+    if per_core > float(profile.get("admit_per_core", DEFAULT_HEADLESS_PROFILE["admit_per_core"])):
         refused_common.append("load")
     if effective_avail_mb is not None and effective_avail_mb < float(profile.get("min_free_mb", 300.0)):
         refused_common.append("free_mem")

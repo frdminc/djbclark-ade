@@ -38,6 +38,7 @@ if _BIN_DIR not in sys.path:
     sys.path.insert(0, _BIN_DIR)
 
 SCHEMA = 1
+MAX_RECEIPT_BYTES = 64 * 1024
 STUB_TEXT = "STATUS: working\n"           # ade-worker-run's reservation, byte for byte
 SLICE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 AGENT_ID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
@@ -154,8 +155,15 @@ def write_receipt(*, agent_id: str, lead: str, cwd: str, report: str, done: str,
 
 def load_receipt(path: Path) -> dict | None:
     try:
-        rec = json.loads(path.read_text())
-    except (OSError, ValueError):
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                return None
+            data = stream.read(MAX_RECEIPT_BYTES + 1)
+        if len(data) > MAX_RECEIPT_BYTES:
+            return None
+        rec = json.loads(data)
+    except (OSError, ValueError, RecursionError):
         return None
     if not isinstance(rec, dict) or rec.get("version") != SCHEMA:
         return None

@@ -1,0 +1,19 @@
+#!/usr/bin/env -S python3 -I
+"""ade-memory-eval: read-only, zero-token health check for Markdown memory stores (staleness, forgetting health, churn, size caps). See docs/memory-eval.md.
+
+  ade-memory-eval [PATH_OR_GLOB ...] [--home DIR] [--json]
+                  [--max-age-days 90] [--window-days 90] [--char-limit N]
+
+Read-only on everything it scans; zero model tokens; no network; never prints note text or dates.
+Exit 0 healthy, 1 warnings found, 2 usage or config error, 3 missing/unreadable path or file.
+"""
+import os
+import sys
+
+sys.dont_write_bytecode = True      # `-I` does not stop .pyc writes; read-only eval leaves no artifacts
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+
+from ade_memory_eval import main  # noqa: E402
+
+if __name__ == "__main__":
+    sys.exit(main())
