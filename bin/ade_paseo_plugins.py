@@ -62,9 +62,29 @@ def load_manifest(raw: bytes) -> list[dict]:
     return rows
 
 
+def protected_plugin(row: dict) -> bool:
+    return row["kind"] in ("ade", "owned") or row["fork"]
+
+
+def explicit_managed_source(row: dict) -> bool:
+    return row["source"] == "git" or (
+        row["source"] == "registry" and row["url"].startswith("npm:")
+    )
+
+
+def wants_pin(row: dict) -> bool:
+    return row.get("pin", protected_plugin(row) and explicit_managed_source(row))
+
+
 def validate_source(row: dict) -> None:
     pid, source, url, ref, path = (row[key] for key in ("id", "source", "url", "ref", "path"))
-    protected = row["kind"] in ("ade", "owned") or row["fork"]
+    protected = protected_plugin(row)
+    if "pin" in row and type(row["pin"]) is not bool:
+        raise ValueError(f"{pid}: pin must be a boolean")
+    if wants_pin(row) and not explicit_managed_source(row):
+        raise ValueError(f"{pid}: pin requires explicit Git or npm")
+    if protected and explicit_managed_source(row) and not wants_pin(row):
+        raise ValueError(f"{pid}: protected managed installs require pin protection")
     if protected and source == "registry":
         raise ValueError(f"{pid}: owned installs cannot use a registry")
     if protected and source == "git" and not OWNED_URL.fullmatch(url):
@@ -107,29 +127,45 @@ def read_map(path: Path, *, optional: bool = False) -> dict:
     return data
 
 
-def cli(home: Path, *args: str) -> str:
+def cli(home: Path, *args: str, group: str = "plugin") -> str:
     env = {**os.environ, "PASEO_HOME": str(home)}
     env.pop("PASEO_HOST", None)
     proc = subprocess.run(
-        ["paseo", "plugin", *args, "--json"],
+        ["paseo", group, *args, "--json"],
         env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=180, check=False,
     )
     if proc.returncode:
         # CLI output can include remote URLs or preparation logs containing credentials.
-        raise RuntimeError(f"paseo plugin {args[0]} exited {proc.returncode}")
+        raise RuntimeError(f"paseo {group} {args[0]} exited {proc.returncode}")
     return proc.stdout
+
+
+def daemon_pin_capability(home: Path) -> bool:
+    status = json.loads(cli(home, "status", group="daemon"))
+    if not isinstance(status, dict):
+        raise ValueError("invalid Paseo daemon status")
+    if status.get("connectedDaemon", "reachable") != "reachable":
+        raise ValueError("Paseo daemon status did not reach the daemon")
+    # The CLI presents handshake features at the top level. Also accept
+    # a status response carrying the original server_info envelope.
+    info = status.get("server_info", status)
+    features = info.get("features", {})
+    if not isinstance(features, dict):
+        raise ValueError("invalid Paseo daemon features")
+    return features.get("pluginSourcePinning") is True
 
 
 def snapshot(home: Path) -> dict[str, dict]:
     config = read_map(home / "config.json")
     configured = config.get("plugins", {})
     sources = read_map(home / "plugins" / "sources.json", optional=True)
+    sources = sources.get("sources", sources)
     listing = json.loads(cli(home, "ls"))
     if isinstance(listing, dict):
         listing = listing.get("plugins")
     if not isinstance(listing, list) or not isinstance(configured, dict):
         raise ValueError("invalid Paseo inventory")
-    if any(not isinstance(record, dict) for record in sources.values()):
+    if not isinstance(sources, dict) or any(not isinstance(record, dict) for record in sources.values()):
         raise ValueError("invalid Paseo source record")
     live = {}
     for row in listing:
@@ -158,8 +194,16 @@ def snapshot(home: Path) -> dict[str, dict]:
 def observed(row: dict, record: dict, plugins_enabled: bool = True) -> dict:
     installation = row.get("installation") or {}
     identity = installation.get("identity") or {}
-    binding = record.get("registry") or identity.get("registry")
-    has_binding = "registry" in record or "registry" in identity
+    disk_identity = record.get("identity", {})
+    if not isinstance(disk_identity, dict):
+        raise ValueError("invalid Paseo source identity")
+    binding = record.get("registry") or disk_identity.get("registry") or identity.get("registry")
+    has_binding = any("registry" in fields for fields in (record, disk_identity, identity))
+    disk_pin = disk_identity.get("pinned", record.get("pinned")) is True
+    if "pinned" in record and record["pinned"] is not True:
+        disk_pin = False
+    pinned = disk_pin and identity.get("pinned") is True and not has_binding
+    record = {**record, **disk_identity}
     kind = record.get("kind", identity.get("kind"))
     if kind is None and record.get("remote"):
         kind = "git"  # Legacy Git metadata omitted kind.
@@ -182,7 +226,7 @@ def observed(row: dict, record: dict, plugins_enabled: bool = True) -> dict:
         "installed": bool(row), "enabled": row.get("enabled", False), "status": status,
         "source": source, "url": url, "ref": record.get("ref"),
         "commit": revision if kind == "git" else None, "registry": binding,
-        "path": path,
+        "path": path, "pinned": pinned,
         "_registry_present": has_binding, "_git_remote": identity.get("remote"),
         "_kind_conflict": bool(record and identity and kind != identity.get("kind")),
     }
@@ -214,15 +258,15 @@ def ref_matches(expected: dict, actual: dict) -> bool:
     )
 
 
-def assess(plugin: dict, expected: dict, actual: dict) -> tuple[str, str]:
-    protected = plugin["kind"] in ("ade", "owned") or plugin["fork"]
+def assess(plugin: dict, expected: dict, actual: dict, pin_capable: bool) -> tuple[str, str]:
+    protected = protected_plugin(plugin)
     remotes = [actual["_git_remote"]]
     if actual["source"] == "git":
         remotes.append(actual["url"])
-    if protected and (
-        actual["_registry_present"] or any(remote and not OWNED_URL.fullmatch(remote) for remote in remotes)
-    ):
-        return "upstream_binding", "protected plugin has a registry binding or non-frdminc remote"
+    if (protected or expected["pin"]) and actual["_registry_present"]:
+        return "upstream_binding", "protected or pinned source has a registry binding"
+    if protected and any(remote and not OWNED_URL.fullmatch(remote) for remote in remotes):
+        return "upstream_binding", "protected source has a non-frdminc remote"
     if not expected["enabled"]:
         if actual["enabled"]:
             return "should_be_off", "disabled by fleet policy"
@@ -250,6 +294,8 @@ def assess(plugin: dict, expected: dict, actual: dict) -> tuple[str, str]:
             return "drift_ref", "installed revision or selector differs"
     except (OSError, subprocess.SubprocessError):
         return "drift_ref", "ref lookup failed"
+    if pin_capable and expected["pin"] and not actual["pinned"]:
+        return "unpinned", "daemon inventory and source record must agree on the pin"
     if not actual["enabled"]:
         return "disabled", "plugin is disabled"
     if actual["status"] != "ok":
@@ -257,16 +303,19 @@ def assess(plugin: dict, expected: dict, actual: dict) -> tuple[str, str]:
     return "ok", ""
 
 
-def inventory(manifest: list[dict], current: dict, host: str) -> list[dict]:
+def inventory(manifest: list[dict], current: dict, host: str, pin_capable: bool) -> list[dict]:
     outcomes = []
     for plugin in manifest:
         pid = plugin["id"]
         expected = {key: plugin[key] for key in EXPECTED}
+        expected["pin"] = wants_pin(plugin)
         if pid == "ade-coord" and Path(COORD_PATH).expanduser().is_dir():
             expected["path"] = COORD_PATH
         actual = current.get(pid) or observed({}, {})
         in_scope = host in plugin["host_scope"] if "host_scope" in plugin else True
-        state, detail = assess(plugin, expected, actual) if in_scope else ("ok", "outside host scope")
+        state, detail = assess(plugin, expected, actual, pin_capable) if in_scope else ("ok", "outside host scope")
+        if in_scope and expected["enabled"] and expected["pin"] and not pin_capable:
+            detail = f"{detail}; pin_unsupported" if detail else "pin_unsupported"
         outcomes.append({
             "id": pid, "kind": plugin["kind"], "in_scope": in_scope,
             "expected": expected, "actual": {k: v for k, v in actual.items() if not k.startswith("_")},
@@ -278,7 +327,7 @@ def inventory(manifest: list[dict], current: dict, host: str) -> list[dict]:
         if actual["enabled"]:
             outcomes.append({
                 "id": pid, "kind": "upstream", "in_scope": True,
-                "expected": dict(source=None, url=None, ref=None, path=None, enabled=False),
+                "expected": dict(source=None, url=None, ref=None, path=None, enabled=False, pin=False),
                 "actual": {k: v for k, v in actual.items() if not k.startswith("_")},
                 "state": "should_be_off", "action": "none",
                 "detail": "enabled plugin is absent from the fleet manifest",
@@ -286,7 +335,7 @@ def inventory(manifest: list[dict], current: dict, host: str) -> list[dict]:
     return outcomes
 
 
-def plan(plugin: dict, row: dict) -> tuple[str, list[list[str]]]:
+def plan(plugin: dict, row: dict, pin_capable: bool) -> tuple[str, list[list[str]]]:
     pid, state, expected = row["id"], row["state"], row["expected"]
     if state == "ok" or not plugin:
         return "none", []
@@ -316,6 +365,8 @@ def plan(plugin: dict, row: dict) -> tuple[str, list[list[str]]]:
     install = ["install", "--id", pid]
     if ref:
         install += ["--ref", ref]
+    if pin_capable and expected["pin"]:
+        install.append("--pin")
     install.append(target)
     if row["actual"]["installed"]:
         return "migrated", [["remove", pid], install]
@@ -325,8 +376,9 @@ def plan(plugin: dict, row: dict) -> tuple[str, list[list[str]]]:
 def reconcile(manifest: list[dict], receipt: dict, home: Path, dry_run: bool) -> None:
     declared = {p["id"]: p for p in manifest}
     actions = {}
+    pin_capable = receipt["pin_capable"]
     for row in receipt["plugins"]:
-        action, commands = plan(declared.get(row["id"], {}), row)
+        action, commands = plan(declared.get(row["id"], {}), row, pin_capable)
         if not commands:
             continue
         if dry_run:
@@ -346,7 +398,7 @@ def reconcile(manifest: list[dict], receipt: dict, home: Path, dry_run: bool) ->
             # Do not let a partial migration trigger more removals.
             break
     if receipt["restart_required"]:
-        fresh = inventory(manifest, snapshot(home), receipt["host"])
+        fresh = inventory(manifest, snapshot(home), receipt["host"], pin_capable)
         for row in fresh:
             if row["id"] in actions:
                 action, detail = actions[row["id"]]
@@ -401,7 +453,7 @@ def main(argv: list[str] | None = None) -> int:
         "paseo_home": str(home), "manifest_path": str(manifest_path),
         "manifest_sha256": hashlib.sha256(raw).hexdigest(),
         "generated_at": datetime.now(timezone.utc).isoformat(),
-        "ok": False, "restart_required": False, "plugins": [],
+        "ok": False, "restart_required": False, "pin_capable": False, "plugins": [],
     }
     error = None
     try:
@@ -411,7 +463,8 @@ def main(argv: list[str] | None = None) -> int:
         with lock as handle:
             if handle:
                 fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            receipt["plugins"] = inventory(manifest, snapshot(home), host)
+            receipt["pin_capable"] = daemon_pin_capability(home)
+            receipt["plugins"] = inventory(manifest, snapshot(home), host, receipt["pin_capable"])
             if args.mode == "reconcile":
                 reconcile(manifest, receipt, home, dry_run)
     except (AttributeError, OSError, TypeError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:

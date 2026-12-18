@@ -24,13 +24,22 @@ config = json.loads(config_path.read_text())
 sources = json.loads(sources_path.read_text())
 plugins = config["plugins"]
 domain, action, *args, output = sys.argv[1:]
-assert domain == "plugin" and output == "--json"
+assert output == "--json"
+capabilities = home / "daemon-status.json"
+if domain == "daemon":
+    assert action == "status"
+    print(capabilities.read_text() if capabilities.exists() else '{"connectedDaemon":"reachable"}')
+    sys.exit()
+assert domain == "plugin"
 
 if action == "ls":
     rows = []
     for pid, row in plugins.items():
         identity = dict(sources.get(pid, {"kind": "directory", "path": row["path"]}))
+        identity = identity.get("identity", identity)
         identity["pluginPath"] = "."
+        if (home / "hide-daemon-pin").exists():
+            identity.pop("pinned", None)
         rows.append(dict(id=pid, enabled=row["enabled"], path=row["path"],
                          status="running" if row["enabled"] else "disabled",
                          installation={"identity": identity, "currentRevision": row.get("commit")}))
@@ -46,9 +55,12 @@ if action == "install":
     assert args[:2] == ["--id", "example"]
     assert args[2:4] == ["--ref", "1" * 40]
     assert args[-1] == "git:https://github.com/frdminc/test-plugin.git"
+    assert ("--pin" in args) == capabilities.exists()
     assert "example" not in plugins
     plugins["example"] = dict(path="/managed/example", enabled=True, commit=args[3])
     sources["example"] = dict(kind="git", remote=args[-1].removeprefix("git:"))
+    if "--pin" in args:
+        sources["example"]["pinned"] = True
 elif action == "remove":
     del plugins[args[0]]
     sources.pop(args[0], None)
@@ -148,6 +160,9 @@ def test_verify_dry_run_and_reconcile(fleet):
     code, receipt = run(fleet, "reconcile")
     assert code == 0
     assert receipt["ok"] and receipt["restart_required"]
+    assert receipt["pin_capable"] is False
+    assert receipt["plugins"][0]["detail"] == "pin_unsupported"
+    assert receipt["plugins"][0]["actual"]["pinned"] is False
     assert receipt["summary"] == {"ok": 2, "drift": 0, "failed": 0, "out_of_scope": 1}
     assert [r["action"] for r in receipt["plugins"]] == ["migrated", "disabled", "none"]
     assert run(fleet, "verify")[0] == 0
@@ -207,3 +222,67 @@ for plugin in manifest:
 assert len([p for p in manifest if p['enabled']]) == 32
 """
     subprocess.run(["python3", "-c", code, str(ROOT)], env=env, check=True, timeout=15)
+
+
+@pytest.mark.parametrize("envelope", [False, True])
+def test_capable_daemon_reinstalls_unpinned_owned_plugin(fleet, envelope):
+    _, home, _, _ = fleet
+    status = {"features": {"pluginSourcePinning": True}}
+    (home / "daemon-status.json").write_text(json.dumps({"server_info": status} if envelope else status))
+    config_path = home / "config.json"
+    config = json.loads(config_path.read_text())
+    config["plugins"]["example"]["commit"] = REF
+    config_path.write_text(json.dumps(config))
+    sources = home / "plugins/sources.json"
+    sources.write_text(json.dumps({"example": {"kind": "git", "remote": REMOTE}}))
+
+    code, receipt = run(fleet, "verify")
+    assert code == 1 and receipt["pin_capable"]
+    assert receipt["plugins"][0]["state"] == "unpinned"
+    code, receipt = run(fleet, "reconcile", "--dry-run")
+    assert code == 1 and receipt["plugins"][0]["action"] == "skipped_dry_run"
+    assert not (home / "calls").exists()
+
+    code, receipt = run(fleet, "reconcile")
+    assert code == 0 and receipt["pin_capable"]
+    assert receipt["plugins"][0]["action"] == "migrated"
+    assert receipt["plugins"][0]["actual"]["pinned"]
+    assert "--pin" in (home / "calls").read_text()
+
+    sources.write_text(json.dumps({"example": {"identity": {
+        "kind": "git", "remote": REMOTE, "pinned": True,
+    }}}))
+    code, receipt = run(fleet, "verify")
+    assert code == 0 and receipt["plugins"][0]["actual"]["pinned"]
+
+    (home / "hide-daemon-pin").touch()
+    code, receipt = run(fleet, "verify")
+    assert code == 1 and receipt["plugins"][0]["state"] == "unpinned"
+
+
+def test_pin_policy_validation(fleet):
+    _, _, manifest, _ = fleet
+    original = manifest.read_text()
+    for setting in ('pin = "yes"', "pin = false", "pin = true"):
+        body = (original.replace('source = "local"', 'source = "local"\n' + setting, 1)
+                if setting == "pin = true"
+                else original.replace('source = "git"', 'source = "git"\n' + setting))
+        manifest.write_text(body)
+        assert run(fleet, "check")[0] == 2
+
+
+def test_ref_migration_keeps_pin(fleet):
+    _, home, _, _ = fleet
+    (home / "daemon-status.json").write_text('{"features":{"pluginSourcePinning":true}}')
+    path = home / "config.json"
+    config = json.loads(path.read_text())
+    config["plugins"]["example"]["commit"] = "2" * 40
+    path.write_text(json.dumps(config))
+    (home / "plugins/sources.json").write_text(json.dumps({
+        "example": {"kind": "git", "remote": REMOTE, "pinned": True},
+    }))
+    code, receipt = run(fleet, "verify")
+    assert code == 1 and receipt["plugins"][0]["state"] == "drift_ref"
+    code, receipt = run(fleet, "reconcile")
+    assert code == 0 and receipt["plugins"][0]["actual"]["pinned"]
+    assert receipt["plugins"][0]["actual"]["commit"] == REF
