@@ -119,6 +119,14 @@ def cmd_relay(args: argparse.Namespace) -> int:
             peer_link_from=args.peer_link_from,
             peer_link_to=args.peer_link_to,
             publish=args.publish,
+            signed=args.signed,
+            sign_key_id=args.sign_key_id,
+            sign_to=args.sign_to,
+            sign_key_env=args.sign_key_env,
+            sign_key_file=Path(args.sign_key_file) if args.sign_key_file else None,
+            sign_static_keys=Path(args.sign_static_keys) if args.sign_static_keys else None,
+            sign_session_keys=Path(args.sign_session_keys) if args.sign_session_keys else None,
+            sign_exp_seconds=args.sign_exp_seconds,
         )
     except abt.BrowserTaskError as e:
         if args.json:
@@ -272,6 +280,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_relay.add_argument("--peer-link-from", default="claude", help="peer-link sender role (default: claude)")
     p_relay.add_argument("--peer-link-to", default="coding", help="peer-link recipient role (default: coding)")
     p_relay.add_argument("--publish", action="store_true", help="pass --publish to peer-link send")
+    p_relay.add_argument("--signed", action="store_true", help="attach an item-24 signed envelope (peer-link only)")
+    p_relay.add_argument("--sign-key-id", help="registered item-24 key_id (required with --signed)")
+    p_relay.add_argument("--sign-to", help="optional item-24 recipient to.id (default: peer-link:<target_role>)")
+    p_relay.add_argument("--sign-key-env", help="environment variable holding PEM private key")
+    p_relay.add_argument("--sign-key-file", help="path to 0600 PEM private key file")
+    p_relay.add_argument("--sign-static-keys", help="override item-24 static key registry TOML path")
+    p_relay.add_argument("--sign-session-keys", help="override item-24 session key registry SQLite path")
+    p_relay.add_argument("--sign-exp-seconds", type=int, default=None, help="optional item-24 TTL override")
     mode = p_relay.add_mutually_exclusive_group()
     mode.add_argument(
         "--send",

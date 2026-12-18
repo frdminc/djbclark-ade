@@ -263,6 +263,13 @@ class Scanner:
             raise ScanError("Paseo unavailable or timed out") from exc
         if result.returncode not in ((0, 5) if accepted else (0,)):
             raise ScanError("Paseo command failed")
+        if accepted:
+            try:
+                receipt = json.loads(result.stdout)
+            except ValueError as exc:
+                raise ScanError("invalid Paseo send receipt") from exc
+            if not isinstance(receipt, dict) or receipt.get("status") not in ("queued", "sent", "completed"):
+                raise ScanError("Paseo did not confirm acceptance")
         return result.stdout
 
     def inspect(self, aid):
@@ -716,6 +723,7 @@ class Scanner:
                         or self.safety_identity(latest) != self.safety_identity(record)
                         or latest.get("Status") not in ("running", "idle")
                         or latest.get("Archived") is not False
+                        or latest.get("PendingPermissions") != []
                         or not self.in_chain(aid)):
                     self.note(history, events, aid, "transition-changed", key=episode)
                     continue
@@ -731,7 +739,7 @@ class Scanner:
                 self.note(history, events, aid, "transition-requested", episode=episode, semantic=semantic,
                           identity=identity, headroom=left)
                 try:
-                    self.cli("send", "--json", "--no-wait", "--", aid, TRANSITION_PROMPT + f" Reply with ack quota-transition {episode} before acting.", accepted=True)
+                    self.cli("send", "--json", "--no-wait", "--behavior", "queue", "--", aid, TRANSITION_PROMPT + f" Reply with ack quota-transition {episode} before acting.", accepted=True)
                 except ScanError:
                     self.note(history, events, aid, "transition-uncertain", key=episode)
                     continue
@@ -974,6 +982,7 @@ class Scanner:
                 same = (fresh.get("Status") == status and fresh.get("Archived") is False
                         and fresh.get("Provider") == record.get("Provider") and pool_of(fresh) == pool
                         and fresh.get("UpdatedAt") == updated and self.in_chain(aid)
+                        and fresh.get("PendingPermissions") == []
                         and not self.guard_pending(aid))
                 if same and status == "error":
                     same = (quota_line(pool, fresh_logs) and self.signature(fresh, fresh_logs) == signature
@@ -989,7 +998,7 @@ class Scanner:
                                "pool": pool, "kind": "quota"})
                 sent.add((aid, signature))
                 resumed[pool] = resumed.get(pool, 0) + 1
-                self.cli("send", "--json", "--no-wait", "--", aid, QUOTA_PROMPT, accepted=True)
+                self.cli("send", "--json", "--no-wait", "--behavior", "queue", "--", aid, QUOTA_PROMPT, accepted=True)
                 self.event(history, aid, "submitted", kind="quota")
             except (ScanError, ValueError, TypeError, AttributeError) as exc:
                 self.remaining()  # Expired watch still exits at its deadline.
@@ -1100,6 +1109,7 @@ class Scanner:
                         # Probe may take seconds: re-read mutable state and ancestry before sending.
                         fresh = self.inspect(aid)
                         if (fresh.get("Status") != "error" or fresh.get("Archived") is not False
+                                or fresh.get("PendingPermissions") != []
                                 or fresh.get("Provider") != provider or not self.in_chain(aid)
                                 or not self.recent_error(fresh) or self.delivered(aid, provider)
                                 or self.signature(fresh, self.cli("logs", aid), provider) != signature):
@@ -1111,7 +1121,7 @@ class Scanner:
                             return 0
                         self.event(history, aid, "reserved", signature=signature)
                         events.append({"agent": aid, "action": "reserved", "time": time.time(), "signature": signature})
-                        self.cli("send", "--json", "--no-wait", "--", aid, PROMPT, accepted=True)
+                        self.cli("send", "--json", "--no-wait", "--behavior", "queue", "--", aid, PROMPT, accepted=True)
                         self.event(history, aid, "submitted")
                     except (ScanError, ValueError, TypeError, AttributeError):
                         self.remaining()  # Expired watch still exits at its deadline.

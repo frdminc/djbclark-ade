@@ -229,6 +229,60 @@ def check_status(lines: str, name: str) -> str:
     return "missing"
 
 
+def check_status_from_rollup(rollup: Any, name: str) -> str:
+    """Extract a check's status (`pass`/`fail`/`pending`/`missing`) from GraphQL `statusCheckRollup`."""
+    if not isinstance(rollup, list):
+        return "missing"
+    matches: list[tuple[int, dict[str, Any]]] = []
+    for idx, entry in enumerate(rollup):
+        if not isinstance(entry, dict):
+            continue
+        entry_name = entry.get("name") if isinstance(entry.get("name"), str) else entry.get("context")
+        if entry_name == name:
+            matches.append((idx, entry))
+    if not matches:
+        return "missing"
+
+    def _is_status_ctx(item: dict[str, Any]) -> bool:
+        return item.get("__typename") == "StatusContext" or (
+            isinstance(item.get("context"), str) and not isinstance(item.get("name"), str)
+        )
+
+    def _sort_key(pair: tuple[int, dict[str, Any]]) -> tuple[str, str, int]:
+        idx, item = pair
+        if _is_status_ctx(item):
+            return (str(item.get("createdAt") or ""), "", idx)
+        status = str(item.get("status") or "").upper()
+        started = str(item.get("startedAt") or "")
+        completed = str(item.get("completedAt") or "")
+        created = str(item.get("createdAt") or "")
+        primary = started or completed or created
+        # An active/queued re-run without a timestamp yet must never be outranked by an older completed run.
+        if status and status != "COMPLETED" and not primary:
+            primary = "9999"
+        return (primary, completed, idx)
+
+    _, latest = max(matches, key=_sort_key)
+    if _is_status_ctx(latest):
+        st = str(latest.get("state") or "").upper()
+        if st == "SUCCESS":
+            return "pass"
+        if st in ("FAILURE", "ERROR"):
+            return "fail"
+        return "pending" if st else "missing"
+    status = str(latest.get("status") or "").upper()
+    conclusion = str(latest.get("conclusion") or "").upper()
+    if status and status != "COMPLETED":
+        return "pending"
+    if conclusion == "SUCCESS":
+        return "pass"
+    if conclusion in ("FAILURE", "CANCELLED", "CANCELED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"):
+        return "fail"
+    if conclusion in ("SKIPPED", "NEUTRAL", "STALE"):
+        return conclusion.lower()
+    return "pending" if status else "missing"
+
+
 def classify(
     *,
     mergeable: str | None,
@@ -328,7 +382,7 @@ def collect(gh: str, repo: str, min_n: int) -> list[dict[str, Any]]:
             "500",
             "--json",
             "number,title,headRefOid,baseRefName,mergeable,headRefName,"
-            "headRepository,headRepositoryOwner,isCrossRepository,author",
+            "headRepository,headRepositoryOwner,isCrossRepository,author,statusCheckRollup",
         ],
     )
     if listing.returncode != 0:
@@ -357,11 +411,18 @@ def collect(gh: str, repo: str, min_n: int) -> list[dict[str, Any]]:
             author = auth.strip()
         # `gh` marks an App or bot author with `is_bot` (login `app/<slug>`); only a human `User` can be the operator.
         owner_pr = is_trusted_owner_login(author) and not (isinstance(auth, dict) and auth.get("is_bot"))
-        checks = run_gh(gh, ["pr", "checks", str(n), "--repo", repo])
-        # gh pr checks exits 1 when any check failed; stdout still usable
-        check_text = checks.stdout or ""
-        tests = check_status(check_text, "pytest-linux")
-        adv = check_status(check_text, "adversary-marker")
+        rollup = p.get("statusCheckRollup")
+        # Fall back to `gh pr checks` when statusCheckRollup is absent or at GraphQL's 100-item page cap.
+        if isinstance(rollup, list) and len(rollup) < 100:
+            # GraphQL `statusCheckRollup` rides the single `gh pr list` query (0 REST calls per PR).
+            tests = check_status_from_rollup(rollup, "pytest-linux")
+            adv = check_status_from_rollup(rollup, "adversary-marker")
+        else:
+            checks = run_gh(gh, ["pr", "checks", str(n), "--repo", repo])
+            # gh pr checks exits 1 when any check failed; stdout still usable
+            check_text = checks.stdout or ""
+            tests = check_status(check_text, "pytest-linux")
+            adv = check_status(check_text, "adversary-marker")
 
         # Attribution lives in adversary-marker (bin/adversary_marker.py decide),
         # not in an unfiltered body/comment scan. A raw same-head APPROVE from an
@@ -654,7 +715,19 @@ def select_approve_rows(
     return paste_rows
 
 
-def gh_login(gh: str) -> str:
+def gh_login(gh: str, *, use_cache: bool = False) -> str:
+    """Resolve authenticated GitHub login. `approve-post` keeps `use_cache=False` (live check)."""
+    if use_cache:
+        bin_dir = str(Path(__file__).resolve().parent)
+        if bin_dir not in sys.path:
+            sys.path.insert(0, bin_dir)
+        import ade_gh_cache  # noqa: PLC0415
+
+        def _raw_runner(argv: list[str]) -> tuple[int, str, str]:
+            p = run_gh(gh, argv, timeout=30)
+            return p.returncode, p.stdout or "", p.stderr or ""
+
+        return ade_gh_cache.cached_gh_login(gh_bin=gh, runner=_raw_runner)
     p = run_gh(gh, ["api", "user", "-q", ".login"], timeout=30)
     if p.returncode != 0:
         raise RuntimeError(f"gh api user failed: {(p.stderr or p.stdout).strip()}")

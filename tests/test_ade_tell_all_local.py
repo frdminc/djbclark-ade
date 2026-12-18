@@ -355,6 +355,94 @@ def test_ps_visibility_does_not_report_paseo_tagged_or_nested_providers(monkeypa
     ) == [{"pid": 11, "provider": "codex"}]
 
 
+def test_process_table_excludes_pid1_hermes_gateway_service_only(monkeypatch):
+    monkeypatch.undo()
+    rows = (
+        " 907 1 hermes /nix/store/abc-hermes-env/bin/python3.14 /nix/store/abc-hermes-env/bin/hermes gateway\n"
+        " 908 1 /opt/bin/hermes /opt/bin/hermes gateway run\n"
+        " 909 1 /opt/bin/hermes /opt/bin/hermes -p explain hermes gateway\n"
+        " 910 42 /opt/bin/hermes /opt/bin/hermes gateway\n"
+        " 911 1 /opt/bin/hermes /opt/bin/hermes\n"
+    )
+    monkeypatch.setattr(tell, "ps_rows", lambda *args: rows)
+    procs = tell.process_table()
+    assert procs[907].name == "hermes-gateway"
+    assert procs[908].name == "hermes-gateway"
+    assert procs[909].name == "hermes"
+    assert procs[910].name == "hermes"
+    assert procs[911].name == "hermes"
+    assert tell.standalone_tuis(procs, lambda pid: "") == [
+        {"pid": 909, "provider": "hermes"},
+        {"pid": 910, "provider": "hermes"},
+        {"pid": 911, "provider": "hermes"},
+    ]
+
+
+def test_parse_kern_procargs2_agent_id_reads_envp_not_argv_or_apple():
+    import struct
+
+    def make_procargs2(exec_path, argv, envp, apple=()):
+        parts = [struct.pack("=i", len(argv)), exec_path.encode(), b"\x00\x00\x00"]
+        for arg in argv:
+            parts.extend([arg.encode(), b"\x00"])
+        for env in envp:
+            parts.extend([env.encode(), b"\x00"])
+        parts.append(b"\x00")
+        for item in apple:
+            parts.extend([item.encode(), b"\x00"])
+        return b"".join(parts)
+
+    env_buf = make_procargs2(
+        "/opt/bin/pi",
+        ["pi", "--model", "foo"],
+        ["SECRET=do-not-leak", f"PASEO_AGENT_ID={WORKER}", "HOME=/tmp"],
+    )
+    assert tell._parse_kern_procargs2_agent_id(env_buf) == WORKER
+
+    argv_only = make_procargs2(
+        "/opt/bin/claude",
+        ["claude", "-p", f"PASEO_AGENT_ID={WORKER}"],
+        ["HOME=/tmp"],
+    )
+    assert tell._parse_kern_procargs2_agent_id(argv_only) == ""
+
+    apple_only = make_procargs2(
+        "/opt/bin/pi",
+        ["pi"],
+        ["HOME=/tmp"],
+        apple=[f"PASEO_AGENT_ID={WORKER}"],
+    )
+    assert tell._parse_kern_procargs2_agent_id(apple_only) == ""
+
+    bad_uuid = make_procargs2("/opt/bin/pi", ["pi"], ["PASEO_AGENT_ID=not-a-uuid"])
+    assert tell._parse_kern_procargs2_agent_id(bad_uuid) == ""
+    assert tell._parse_kern_procargs2_agent_id(b"") == ""
+    assert tell._parse_kern_procargs2_agent_id(struct.pack("=i", -1) + b"/bin/pi\x00") == ""
+
+
+def test_process_agent_uses_ps_then_macos_fallback(monkeypatch):
+    monkeypatch.undo()
+    monkeypatch.setattr(tell, "ps_rows", lambda *args: f"/opt/bin/pi PASEO_AGENT_ID={LEAD}")
+    monkeypatch.setattr(tell, "macos_process_agent_id", lambda pid: pytest.fail("fallback not needed"))
+    assert tell.process_agent(123) == LEAD
+
+    monkeypatch.setattr(tell, "ps_rows", lambda *args: "/opt/bin/pi --headless")
+    monkeypatch.setattr(tell, "macos_process_agent_id", lambda pid: WORKER if pid == 123 else "")
+    assert tell.process_agent(123) == WORKER
+    assert tell.process_agent(456) == ""
+
+
+def test_macos_process_agent_id_skips_non_darwin_and_invalid_pids(monkeypatch):
+    monkeypatch.undo()
+    monkeypatch.setattr(tell.sys, "platform", "linux")
+    assert tell.macos_process_agent_id(os.getpid()) == ""
+
+    monkeypatch.setattr(tell.sys, "platform", "darwin")
+    assert tell.macos_process_agent_id(0) == ""
+    assert tell.macos_process_agent_id(-5) == ""
+    assert tell.macos_process_agent_id("not-a-pid") == ""
+
+
 def test_empty_early_exit_and_state_mode_and_status(monkeypatch, tmp_path, capsys):
     assert perform(monitor(Daemon(row(CALLER))), tmp_path) == 0
     report = json.loads(capsys.readouterr().out)
@@ -556,8 +644,13 @@ def records(store, server, *agents):
 
 
 def plan_args(root, *selection):
+    report = root / "parity.json"
+    report.write_text(json.dumps({"schema": 1, "server_id": "destination",
+                                  "observed_at": int(tell.time.time()),
+                                  "providers": ["claude", "codex", "pi"], "ok": True, "missing": []}))
     return tell.parse_args(["transfer-plan", *selection, "--dest-server", "destination",
-                            "--dest-root", str(root / "destination"), "--output", str(root / "plan.json")])
+                            "--dest-root", str(root / "destination"), "--output", str(root / "plan.json"),
+                            "--dest-parity-report", str(report)])
 
 
 def test_transfer_plan_reporting_closure_and_order(monkeypatch, tmp_path):
@@ -608,6 +701,11 @@ def test_transfer_plan_reporting_closure_and_order(monkeypatch, tmp_path):
         "role_id": "role", "old_agent_id": SECOND, "source_claim_ids": ["claim-1"]
     }]
     assert result["eligible_for_native_set"]
+    assert result["destination_parity"]["ok"]
+    args.dest_parity_report = None
+    result = tell.transfer_plan(args, client)
+    assert not result["eligible_for_native_set"]
+    assert result["destination_parity"]["blocker"] == "missing_or_mismatched_destination_parity_report"
     assert stat.S_IMODE(args.output.stat().st_mode) == 0o600
     assert tell.bounded_json(args.output, tell.MAX_MANIFEST) == result
 
@@ -820,6 +918,13 @@ def test_transfer_rebind_dry_run_and_apply(monkeypatch, tmp_path):
     assert dry["coordination_actions"][0]["next_owner"]["agent"] == imported[0]["id"]
     assert not (client.patches or client.pins or sent)
     args.apply = True
+    monkeypatch.setattr(tell.ade_host_parity, "check_destination", lambda *args, **kwargs: {
+        "ok": False, "missing": ["path:gsed"],
+    })
+    refused = tell.transfer_rebind(args, client, "")
+    assert refused["blockers"] == [{"reason": "destination_parity_failed", "missing": ["path:gsed"]}]
+    assert not (client.patches or client.pins or sent)
+    monkeypatch.setattr(tell.ade_host_parity, "check_destination", lambda *args, **kwargs: {"ok": True, "missing": []})
     actual = tell.transfer_rebind(args, client, "")
     assert not actual["blockers"]
     assert client.pins == [dst[0]["workspaceId"], dst[2]["workspaceId"]]
@@ -1006,6 +1111,7 @@ def test_transfer_plan_excludes_unselected_roles_and_rebind_blocks_unmapped_role
 
 
 def test_transfer_rebind_remaps_parent_label_and_reconciles_pending_orientation(monkeypatch, tmp_path):
+    monkeypatch.setattr(tell.ade_host_parity, "check_destination", lambda *args, **kwargs: {"ok": True, "missing": []})
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setattr(Path, "home", lambda: home)
@@ -1073,3 +1179,536 @@ def test_transfer_rebind_remaps_parent_label_and_reconciles_pending_orientation(
     assert len(sent) == 2
     assert not tell.transfer_rebind(reconcile_args, client, "")["blockers"]
     assert len(sent) == 2
+
+
+def test_idle_mode_filters_helpers_and_includes_real_workers_by_default(monkeypatch, tmp_path):
+    # Even when a verified repo lead exists, idle mode targets each idle non-worker directly.
+    monkeypatch.setattr(tell.ade_lead_of, "infer_repo_from_agent", lambda _row: "repo")
+    monkeypatch.setattr(tell.ade_lead_of, "resolve_repo_lead", lambda *_a, **_kw: {"verified": True, "lead": LEAD})
+    box_worker = ident(10)
+    lead_worker = ident(11)
+    parent_label_worker = ident(12)
+    parent_field_worker = ident(13)
+    herald_worker = ident(14)
+    closed_agent = ident(15)
+    perm_agent = ident(16)
+    running_agent = ident(17)
+    # Human-renamed title starting with "worker" but no worker metadata MUST NOT be skipped.
+    renamed_non_worker = ident(18)
+    # Explicitly marked LEAD sub-leads and interactive child tabs MUST NOT be skipped as workers,
+    # while hard exclusions (WORKER box, retired) still apply even if ade.interactive=1 is set.
+    sub_lead = ident(19)
+    interactive_child = ident(22)
+    interactive_worker = ident(23)
+    interactive_retired = ident(24)
+    bg_worker = ident(30)
+    internal_flag_worker = ident(31)
+    internal_label_worker = ident(32)
+    baton_worker = ident(33)
+    slice_worker = ident(34)
+    boxes_worker = ident(35)
+    placement_worker = ident(36)
+    retired_agent = ident(37)
+    non_uuid_lead_worker = ident(38)
+    coord_worker = ident(39)
+
+    monkeypatch.setattr(tell.ade_coord, "config", lambda: {
+        "identity": {"host": "h1", "server": "s1"},
+        "roles": {"r1": {"state": "active", "ownership_epoch": 1, "owner": {"host": "h1", "server": "s1", "agent": LEAD}}},
+        "assignments": {coord_worker: {"recipient_role": "r1", "ownership_epoch": 1}},
+    })
+
+    client = Daemon(
+        row(CALLER, "running"),
+        row(LEAD, "idle"),
+        row(SECOND, "idle"),
+        row(renamed_non_worker, "idle", title="worker docs notes"),
+        row(sub_lead, "idle", labels={"ade.box": "LEAD", "ade.lead": LEAD, "slice": "sub-lead"}),
+        row(interactive_child, "idle", labels={"ade.interactive": "1", "paseo.parent-agent-id": LEAD}),
+        row(interactive_worker, "idle", labels={"ade.interactive": "1", "ade.box": "WORKER"}),
+        row(interactive_retired, "idle", labels={"ade.interactive": "1", "ade.retired": "1"}),
+        row(box_worker, "idle", labels={"ade.box": "WORKER"}),
+        row(boxes_worker, "idle", labels={"ade.box": "WORKERS"}),
+        row(placement_worker, "idle", labels={"ade.placement": "worker"}),
+        row(lead_worker, "idle", labels={"ade.lead": LEAD}),
+        row(non_uuid_lead_worker, "idle", labels={"ade.lead": "main"}),
+        row(parent_label_worker, "idle", labels={"paseo.parent-agent-id": LEAD}),
+        row(parent_field_worker, "idle", parentAgentId=LEAD),
+        row(herald_worker, "idle", labels={"herald.role": "summarizer"}),
+        row(bg_worker, "idle", background=True),
+        row(internal_flag_worker, "idle", internal=True),
+        row(internal_label_worker, "idle", labels={"ade.internal": "1"}),
+        row(baton_worker, "idle", labels={"baton-writer": "1"}),
+        row(slice_worker, "idle", labels={"slice": "s1"}),
+        row(retired_agent, "idle", labels={"ade.retired": "1"}),
+        row(coord_worker, "idle"),
+        row(closed_agent, "closed"),
+        row(perm_agent, "idle", pendingPermissions=[{"id": "p1"}]),
+        row(running_agent, "running"),
+    )
+
+    session = monitor(client, command=("idle", "--non-worker", "--message", "Run /loose", "--delay", "0"))
+    session.refresh()
+    plan_report = session.report("plan", 0, 0)
+    assert plan_report["mode"] == "idle"
+    targets = {entry["target"]["id"] for entry in plan_report["plan"]}
+    assert targets == {LEAD, SECOND, renamed_non_worker, sub_lead, interactive_child}
+    assert all(entry["covered"][0]["via"] == "direct" for entry in plan_report["plan"])
+    skipped_by_id = {entry["agent"]["id"]: entry["reason"] for entry in plan_report["skipped"]}
+    assert skipped_by_id[interactive_worker] == "worker (label ade.box=WORKER)"
+    assert skipped_by_id[interactive_retired] == "retired (label ade.retired)"
+    assert skipped_by_id[box_worker] == "worker (label ade.box=WORKER)"
+    assert skipped_by_id[boxes_worker] == "worker (label ade.box=WORKERS)"
+    assert skipped_by_id[placement_worker] == "worker (label ade.placement=worker)"
+    assert skipped_by_id[lead_worker] == "worker (ade.lead)"
+    assert skipped_by_id[non_uuid_lead_worker] == "worker (ade.lead)"
+    assert skipped_by_id[parent_label_worker] == "worker (paseo.parent-agent-id)"
+    assert skipped_by_id[parent_field_worker] == "worker (parentAgentId)"
+    assert skipped_by_id[herald_worker] == "helper (label herald.role=summarizer)"
+    assert skipped_by_id[bg_worker] == "worker (background=true)"
+    assert skipped_by_id[internal_flag_worker] == "internal (internal=true)"
+    assert skipped_by_id[internal_label_worker] == "internal (label ade.internal)"
+    assert skipped_by_id[baton_worker] == "helper (label baton-writer)"
+    assert skipped_by_id[slice_worker] == "worker (label slice)"
+    assert skipped_by_id[retired_agent] == "retired (label ade.retired)"
+    assert skipped_by_id[coord_worker] == "worker (coordination assignment)"
+    assert skipped_by_id[closed_agent] == "status=closed"
+    assert skipped_by_id[perm_agent] == "pending_permissions"
+    assert skipped_by_id[running_agent] == "status=running"
+
+    # The default and explicit --include-workers select the same real workers.
+    for flags in ((), ("--include-workers",)):
+        include = monitor(client, command=("idle", *flags, "--message", "Run /loose", "--delay", "0"))
+        include.refresh()
+        report = include.report("plan", 0, 0)
+        assert {entry["target"]["id"] for entry in report["plan"]} == {
+            LEAD, SECOND, renamed_non_worker, sub_lead, interactive_child, interactive_worker,
+            box_worker, boxes_worker, placement_worker, lead_worker, non_uuid_lead_worker,
+            parent_label_worker, parent_field_worker, bg_worker, slice_worker, coord_worker,
+        }
+        assert all(entry["covered"][0]["via"] == "direct" for entry in report["plan"])
+
+
+def test_idle_mode_staggers_toctou_and_acks_after_archive(monkeypatch, tmp_path, capsys):
+    third = ident(20)
+    busy_at_start = ident(21)
+    client = Daemon(
+        row(CALLER, "running"),
+        row(LEAD, "idle"),
+        row(SECOND, "idle"),
+        row(third, "idle"),
+        row(busy_at_start, "running"),
+    )
+    sleep_calls = []
+    sent = []
+
+    class StaggerClock(Clock):
+        def sleep(self, delay):
+            sleep_calls.append(delay)
+            super().sleep(delay)
+            # Simulate SECOND becoming busy during the stagger sleep before its fresh inspect.
+            if delay == 1.5 and len(sent) == 1:
+                client.agents[SECOND]["status"] = "running"
+
+    def fake_send(_client, target, prompt, _env):
+        sent.append((target, prompt))
+        ack_line = prompt.splitlines()[-1]
+        client.timeline[target] = [{"type": "assistant_message", "text": f"Done\n{ack_line}"}]
+        # Simulate LEAD completing /loose finish_archive and disappearing from live agents before next poll.
+        if target == LEAD:
+            client.agents[LEAD]["status"] = "closed"
+            client.agents[LEAD]["archivedAt"] = "2026-12-07T13:45:00Z"
+        # Simulate busy_at_start finishing later; idle mode must NOT pull it in mid-run.
+        client.agents[busy_at_start]["status"] = "idle"
+        return "queued"
+
+    monkeypatch.setattr(tell, "queue_message", fake_send)
+    clock = StaggerClock()
+    args = tell.parse_args(["idle", "Per operator request: run /loose", "--interval", "30",
+                            "--poll-seconds", "1", "--delay", "1.5", "--json"])
+    session = tell.Monitor(args, client, CALLER, clock=clock, sleep=clock.sleep)
+    assert perform(session, tmp_path) == 0
+
+    sent_targets = [target for target, _prompt in sent]
+    assert sent_targets == [LEAD, third]
+    assert 1.5 in sleep_calls
+    for _target, prompt in sent:
+        assert "in your final response (do not send a separate paseo send callback)" in prompt
+        assert "Covered local agents" not in prompt
+
+    report = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert report["kind"] == "complete"
+    assert report["mode"] == "idle"
+    assert set(report["acknowledged"]) == {LEAD, third}
+    assert report["pending"] == []
+    skipped_by_id = {entry["agent"]["id"]: entry for entry in report["skipped"]}
+    assert SECOND in skipped_by_id
+    assert skipped_by_id[SECOND]["agent"]["status"] == "running"
+    assert busy_at_start in skipped_by_id
+
+
+def test_idle_mode_guards_fresh_toctou_and_fail_closed(monkeypatch, tmp_path, capsys):
+    a_refuse = ident(40)
+    a_redirect = ident(41)
+    a_resumed = ident(42)
+    a_unguarded = ident(43)
+    a_perm = ident(44)
+    a_archived = ident(45)
+    a_retired = ident(46)
+    a_err = ident(47)
+    client = Daemon(
+        row(CALLER, "running"),
+        row(LEAD, "idle"),
+        row(a_refuse, "idle"),
+        row(a_redirect, "idle"),
+        row(a_resumed, "idle"),
+        row(a_unguarded, "idle"),
+        row(a_perm, "idle"),
+        row(a_archived, "idle"),
+        row(a_retired, "idle"),
+        row(a_err, "idle"),
+    )
+
+    decisions = {
+        a_refuse: tell.ade_send_guard.Decision(tell.ade_send_guard.REFUSE, a_refuse, "archived"),
+        a_redirect: tell.ade_send_guard.Decision(tell.ade_send_guard.REDIRECT, LEAD, "replaced"),
+        a_resumed: tell.ade_send_guard.Decision(tell.ade_send_guard.PASS, a_resumed, "owner", resumed="owner"),
+        a_unguarded: tell.ade_send_guard.Decision(
+            tell.ade_send_guard.PASS, a_unguarded, "paseo could not inspect the target: not guarded",
+        ),
+    }
+    monkeypatch.setattr(
+        tell.ade_send_guard, "guard",
+        lambda target, **kw: decisions.get(target, tell.ade_send_guard.Decision(tell.ade_send_guard.PASS, target)),
+    )
+
+    orig_inspect = client.inspect_agent
+
+    def flaky_inspect(agent, *, cli_shape=True):
+        if not cli_shape:
+            if agent == a_perm:
+                client.agents[a_perm]["pendingPermissions"] = [{"id": "late-perm"}]
+            elif agent == a_archived:
+                client.agents[a_archived]["archivedAt"] = "2026-12-07T13:50:00Z"
+            elif agent == a_retired:
+                client.agents[a_retired]["labels"] = {"ade.retired": "1"}
+            elif agent == a_err:
+                raise tell.DaemonError("inspect failed")
+        return orig_inspect(agent, cli_shape=cli_shape)
+
+    monkeypatch.setattr(client, "inspect_agent", flaky_inspect)
+
+    sent = []
+
+    def fake_send(_client, target, prompt, _env):
+        sent.append(target)
+        ack_line = prompt.splitlines()[-1]
+        client.timeline[target] = [{"type": "assistant_message", "text": ack_line}]
+        return "queued"
+
+    monkeypatch.setattr(tell, "queue_message", fake_send)
+    session = monitor(client, command=("idle", "--message", "Run /loose", "--delay", "0"))
+    assert perform(session, tmp_path) == 0
+    assert sent == [LEAD]
+    report = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    skipped_by_id = {entry["agent"]["id"]: entry["reason"] for entry in report["skipped"]}
+    assert set(skipped_by_id) == {a_refuse, a_redirect, a_resumed, a_unguarded, a_perm, a_archived, a_retired, a_err}
+    assert "not guarded" in skipped_by_id[a_unguarded]
+    assert skipped_by_id[a_retired] == "retired (label ade.retired)"
+
+
+def test_idle_dry_run_main_no_writes_and_timeout_skips_unrelated_running(monkeypatch, tmp_path, capsys):
+    unrelated_running = ident(50)
+    client = Daemon(
+        row(CALLER, "running"),
+        row(LEAD, "idle"),
+        row(unrelated_running, "running"),
+    )
+    monkeypatch.setattr(tell, "PaseoClient", lambda **_kw: client)
+    monkeypatch.setattr(tell, "resolve_paseo_agent_id", lambda: CALLER)
+    monkeypatch.setattr(tell, "queue_message", lambda *_a: (_ for _ in ()).throw(AssertionError("dry-run sent")))
+    state_dir = tmp_path / "no-create"
+    assert tell.main(["idle", "--local-only", "--dry-run", "--state-dir", str(state_dir), "--message", "Run /loose", "--json"]) == 0
+    assert not state_dir.exists()
+    plan_out = json.loads(capsys.readouterr().out)
+    assert plan_out["kind"] == "plan"
+    assert [entry["target"]["id"] for entry in plan_out["plan"]] == [LEAD]
+
+    # Timeout diagnostics in idle mode must only diagnose pending targets, never unrelated running agents.
+    monkeypatch.setattr(tell, "queue_message", lambda *_a: "queued")
+    session = monitor(client, command=("idle", "--message", "Run /loose", "--delay", "0"))
+    assert perform(session, tmp_path) == 2
+    final = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    diag_ids = {d["agent"]["id"] for d in final["diagnostics"]}
+    assert diag_ids == {LEAD}
+    assert unrelated_running not in client.activity_reads
+
+
+def test_idle_lead_post_archive_ack_and_run_non_worker_reconciles(monkeypatch, tmp_path, capsys):
+    # idle --lead must not crash on poll 2 when the lead archives itself after /loose.
+    client = Daemon(row(CALLER, "running"), row(LEAD, "idle"))
+    monkeypatch.setattr(tell, "agent_records", lambda *_a: {})
+    monkeypatch.setattr(tell, "verified_paseo_home", lambda *_a: tmp_path)
+    sent = []
+
+    def fake_send(_client, target, prompt, _env):
+        sent.append(target)
+        ack_line = prompt.splitlines()[-1]
+        client.timeline[target] = [{"type": "assistant_message", "text": ack_line}]
+        client.agents[target]["status"] = "closed"
+        client.agents[target]["archivedAt"] = "2026-12-07T13:55:00Z"
+        return "queued"
+
+    monkeypatch.setattr(tell, "queue_message", fake_send)
+    session = monitor(client, command=("idle", "--lead", LEAD, "--message", "Run /loose", "--delay", "0"))
+    assert perform(session, tmp_path) == 0
+    assert sent == [LEAD]
+
+    # run --non-worker reconciles dynamic worker labels for unattempted agents.
+    dynamic_worker = ident(55)
+    client2 = Daemon(row(CALLER, "running"), row(dynamic_worker, "running"))
+    session2 = monitor(client2, command=("run", "--non-worker", "--message", "Hi"))
+    session2.refresh()
+    assert dynamic_worker in session2.required
+    client2.agents[dynamic_worker]["labels"] = {"ade.box": "WORKER"}
+    session2.refresh()
+    assert dynamic_worker not in session2.required
+    assert dynamic_worker in session2.skipped
+
+
+def test_idle_cli_arg_validation():
+    parsed = tell.parse_args(["idle", "Run /loose"])
+    assert parsed.command == "idle"
+    assert parsed.direct is True
+    assert parsed.idle_only is True
+    assert parsed.non_worker is False
+    assert parsed.delay == 10.0
+    assert parsed.message == "Run /loose"
+
+    run_parsed = tell.parse_args(["run", "--message", "hi"])
+    assert run_parsed.direct is False
+    assert run_parsed.idle_only is False
+    assert run_parsed.non_worker is False
+    assert run_parsed.delay == 0.0
+
+    for bad in (
+        ["idle"],
+        ["idle", "   "],
+        ["idle", "pos", "--message", "flag"],
+        ["idle", "Run /loose", "--delay", "-1"],
+        ["idle", "--codex-plan-mode", "Anything"],
+        ["idle", "Run /loose", "--include-workers", "--non-worker"],
+        ["plan", "--quiet", "--idle-only"],
+        ["plan", "--quiet", "--direct"],
+        ["plan", "--quiet", "--non-worker"],
+        ["plan", "--quiet", "--codex-plan-mode"],
+        ["plan", "--idle-only", "--message", "hi"],
+        ["run", "--idle-only", "--message", "hi"],
+    ):
+        with pytest.raises(SystemExit):
+            tell.parse_args(bad)
+
+
+def test_codex_plan_flag_only_routes_an_owned_slash_invocation(monkeypatch, tmp_path, capsys):
+    codex_profile, codex_worker, claude_agent = map(ident, (60, 61, 62))
+    assert tell.is_codex_provider("codex-mcp-chrome-devtools/gpt-6.2-sol")
+    assert not tell.is_codex_provider("claude/claude-sonnet-5-5")
+    client = Daemon(
+        row(CALLER), row(LEAD, "idle", provider="codex"), row(codex_profile, "idle", provider="openai/gpt-6"),
+        row(claude_agent, "idle", provider="claude"), row(codex_worker, "idle", provider="codex", background=True),
+    )
+    prompts = {}
+    def fake_send(_client, target, prompt, _env):
+        prompts[target] = prompt
+        client.timeline[target] = [{"type": "assistant_message", "text": prompt.splitlines()[-1]}]
+        return "queued"
+
+    monkeypatch.setattr(tell, "queue_message", fake_send)
+    session = monitor(client, command=("idle", "--codex-plan-mode", "/loose\nFollow the skill.", "--delay", "0"))
+    assert perform(session, tmp_path) == 0
+    assert prompts[LEAD].startswith("/loose\n")
+    assert prompts[codex_profile].startswith("/loose\n")
+    assert prompts[codex_worker].startswith("Run /loose.\n")
+    assert prompts[claude_agent].startswith("Run /loose.\n")
+    report = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    by_target = {d["target"]: d for d in report["deliveries"]}
+    assert by_target[LEAD]["plan_mode"] == "plugin-requested"
+    assert by_target[codex_worker]["plan_mode"] == "preserved-worker-mode"
+    assert "plan_mode" not in by_target[claude_agent]
+
+
+def test_explicit_plan_reset_checks_idle_and_permission_before_touching_one_tab(capsys):
+    client = Daemon(row(LEAD, "idle", provider="codex", options={"plan_mode": True}))
+    calls = []
+
+    def feature(agent, name, value):
+        calls.append((agent, name, value))
+        client.agents[agent]["options"][name] = value
+
+    client.set_agent_feature = feature
+    args = tell.parse_args(["reset-plan-mode", LEAD, "--json"])
+    client.agents[LEAD]["status"] = "closed"
+    with pytest.raises(ValueError, match="fresh idle"):
+        tell.reset_plan_mode(client, args, CALLER)
+    client.agents[LEAD]["status"] = "idle"
+    client.permissions = [{"agentId": LEAD}]
+    with pytest.raises(ValueError, match="permission check"):
+        tell.reset_plan_mode(client, args, CALLER)
+    assert not calls
+    client.permissions = []
+    assert tell.reset_plan_mode(client, args, CALLER) == 0
+    assert calls == [(LEAD, "plan_mode", False)]
+    assert json.loads(capsys.readouterr().out)["plan_mode"] is False
+
+
+def test_fleet_idle_sweep_keeps_host_boundaries_and_staggers_each_box(monkeypatch):
+    remote_endpoint = "wss://remote.example.test:7263"
+    closed, became_closed, helper = map(ident, (70, 71, 72))
+    local = Daemon(row(CALLER), row(LEAD, "idle"), row(SECOND, "idle"))
+    remote = [row(REMOTE, "idle"), row(WORKER, "idle", background=True),
+              row(closed, "closed"), row(became_closed, "idle"),
+              row(helper, "idle", labels={"herald.role": "summarizer"})]
+    remote_ack = {}
+
+    def host(label, server_id, endpoint, status="online"):
+        return {"label": label, "serverId": server_id, "targetDescription": endpoint,
+                "enabled": True, "status": status}
+
+    def fake_cli(*argv, env, allow_status_handshake=False):
+        if argv == ("host", "ls"):
+            return [host("remote", "remote-daemon", remote_endpoint),
+                    host("remote-alias", "remote-daemon", remote_endpoint),
+                    host("renamed", "dann-daemon", "wss://dann.example.test:7263"),
+                    host("offline", "offline-daemon", "wss://offline.example.test:7263", "offline")]
+        assert argv[:2] == ("--host", remote_endpoint)
+        command = argv[2:]
+        if command == ("daemon", "status"):
+            assert allow_status_handshake
+            return {"serverId": "remote-daemon", "connectedDaemon": "reachable"}
+        if command == ("ls", "-g", "--background"):
+            return remote
+        if command == ("workspace", "ls"):
+            return [{"workspaceId": WORKSPACE, "name": "Remote Window"}]
+        if command == ("permit", "ls"):
+            return []
+        if command[:2] == ("agent", "inspect"):
+            return {"Id": command[2], "Archived": False, "ArchivedAt": None, "PendingPermissions": [],
+                    "Status": "closed" if command[2] == became_closed else "idle"}
+        if command[:2] == ("agent", "logs"):
+            return {"agentId": command[2], "items": remote_ack[command[2]]}
+        raise AssertionError(command)
+
+    monkeypatch.setattr(tell, "paseo_json", fake_cli)
+    monkeypatch.setattr(tell, "local_host_name", lambda: "bigmac")
+    sent = []
+    def fake_send(client, target, prompt, _env):
+        box = "local-daemon" if client is local else client.server
+        sent.append((box, target))
+        timeline = local.timeline if client is local else remote_ack
+        timeline[target] = [{"type": "assistant_message", "text": prompt.splitlines()[-1]}]
+        return "queued"
+
+    monkeypatch.setattr(tell, "queue_message", fake_send)
+    sweep = tell.FleetIdleSweep(monitor(local, command=("idle", "/loose")))
+    sleeps = {server: [] for server in sweep.monitors}
+    for server, (_, m) in sweep.monitors.items():
+        m.sleep = sleeps[server].append
+    sweep.refresh()
+    assert not sent
+    planned = sweep.report("plan", 0, 0)
+    assert [(box["host"], box["server_id"]) for box in planned["hosts"]] == [
+        ("bigmac", "local-daemon"), ("remote", "remote-daemon")]
+    assert planned["excluded_hosts"][0]["server_id"] == "dann-daemon"
+    sweep.deliver()
+    sweep.deliver()
+    assert set(sent) == {("local-daemon", LEAD), ("local-daemon", SECOND),
+                         ("remote-daemon", REMOTE), ("remote-daemon", WORKER)}
+    assert len(sent) == 4
+    assert sleeps["local-daemon"] == [10]
+    # The stale idle row may be the second candidate and costs a stagger before rechecking.
+    assert sleeps["remote-daemon"] and all(delay == 10 for delay in sleeps["remote-daemon"])
+    assert not sweep.pending()
+    final = sweep.report("complete", 0, 0)
+    assert set(final["acknowledged"]) == {LEAD, SECOND, REMOTE, WORKER}
+    skipped = {row["agent"]["id"] for row in final["skipped"]}
+    assert {closed, became_closed, helper} <= skipped
+
+
+def test_fleet_unavailable_box_is_visible_without_preventing_local_preview(monkeypatch):
+    local = Daemon(row(LEAD, "idle"))
+    def cli(*args, env, allow_status_handshake=False):
+        if args == ("host", "ls"):
+            return [{"label": "remote", "serverId": "remote-daemon", "enabled": True,
+                     "status": "online", "targetDescription": "wss://remote.example.test:7263"}]
+        raise tell.DaemonError("unreachable")
+    monkeypatch.setattr(tell, "paseo_json", cli)
+    monkeypatch.setattr(tell, "local_host_name", lambda: "bigmac")
+    sweep = tell.FleetIdleSweep(monitor(local, command=("idle", "/loose")))
+    sweep.refresh()
+    d = sweep.report("plan", 0, 0)
+    assert d["plan"][0]["target"]["id"] == LEAD
+    assert d["unavailable_hosts"] == [{"host": "remote", "server_id": "remote-daemon",
+                                       "reason": "refresh failed"}]
+    assert sweep.pending()
+
+
+def test_remote_queue_uses_registered_endpoint_and_never_falls_back(monkeypatch):
+    endpoint = "wss://remote.example.test:7263"
+    env = {"PASEO_AGENT_ID": CALLER}
+    client = tell.RemoteIdleClient("remote-daemon", endpoint, env)
+    calls = []
+    def fail_ambiguous(argv, **kwargs):
+        calls.append((argv, kwargs["env"]))
+        raise tell.subprocess.TimeoutExpired(argv, kwargs["timeout"])
+    monkeypatch.setattr(tell.subprocess, "run", fail_ambiguous)
+    assert tell.queue_message(client, REMOTE, "sweep prompt", env) == "send outcome unknown (timeout)"
+    assert calls == [(["paseo", "--host", endpoint, "send", "--no-wait", "--json", "--behavior", "queue",
+                       REMOTE, "--prompt", "sweep prompt"], env)]
+
+
+
+def test_remote_endpoint_reassignment_fails_closed_before_inventory_and_before_send(monkeypatch):
+    endpoint = "wss://remote.example.test:7263"
+    observed = "wrong-daemon"
+    reads = []
+    def cli(*argv, env, allow_status_handshake=False):
+        reads.append(argv)
+        assert argv[:2] == ("--host", endpoint)
+        if argv[2:] == ("daemon", "status"):
+            assert allow_status_handshake
+            return {"connectedDaemon": "reachable", "serverId": observed}
+        if argv[2:] == ("ls", "-g", "--background"):
+            return [row(REMOTE, "idle")]
+        return []
+
+    monkeypatch.setattr(tell, "paseo_json", cli)
+    monkeypatch.setattr(tell, "queue_message", lambda *_args: pytest.fail("sent to mismatched box"))
+    args = tell.parse_args(["idle", "/loose"])
+    remote = tell.RemoteIdleClient("remote-daemon", endpoint, {})
+    m = tell.Monitor(args, remote, CALLER, server="remote-daemon")
+    with pytest.raises(tell.DaemonError, match="registered server ID"):
+        m.refresh()
+    assert [argv[2:] for argv in reads] == [("daemon", "status")]
+
+    observed = "remote-daemon"
+    m.refresh()
+    assert m.groups[REMOTE] == {REMOTE}
+    observed = "wrong-daemon"
+    with pytest.raises(tell.DaemonError, match="registered server ID"):
+        m.deliver()
+    assert not m.deliveries
+
+
+def test_status_timeout_only_accepts_connected_daemon_handshake(monkeypatch):
+    handshake = {"connectedDaemon": "reachable", "serverId": "remote-daemon"}
+    error = {"error": {"code": "DAEMON_REQUEST_TIMEOUT", "details": handshake}}
+    def fake_run(*_args, **_kwargs):
+        return SimpleNamespace(stdout=json.dumps(error), stderr="", returncode=1)
+
+    monkeypatch.setattr(tell.subprocess, "run", fake_run)
+    assert tell.paseo_json("daemon", "status", env={}, allow_status_handshake=True) == handshake
+    with pytest.raises(tell.DaemonError):
+        tell.paseo_json("daemon", "status", env={})
+    handshake["connectedDaemon"] = "unreachable"
+    with pytest.raises(tell.DaemonError):
+        tell.paseo_json("daemon", "status", env={}, allow_status_handshake=True)

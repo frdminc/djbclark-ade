@@ -158,7 +158,15 @@ target, and Grok Bot managed copies with a regular-file non-symlink
 `.skill-everywhere` marker, when not excluded by `SKILL_EVERYWHERE_ONLY`), leaving
 foreign links and real directories untouched and skipping any name that still
 ships a `SKILL.md` in a root; `--check --all` warns on stderr and exits 1 while
-any retired symlink or managed copy remains. Set `SKILL_EVERYWHERE_BIN_DIR` in
+any retired symlink or managed copy remains. Since 2026-12-10 (issue #1454),
+`dangling_retired_step()` in `--all` and `--check --all` also automatically
+detects and prunes any dangling symlink (`-L` and `! -e`) whose target is
+`<root>/<name>` inside a currently present managed skill root when the source
+entry is absent. Source entries that are themselves symlinks are preserved
+while their targets are unavailable. The sweep also removes retired ADE Grok
+Bot copies with a regular non-symlink `.skill-everywhere` marker when
+`$ade_root/<name>` is absent. It leaves foreign links, real directories,
+and links to absent or unmounted checkouts untouched. Set `SKILL_EVERYWHERE_BIN_DIR` in
 isolated tests to override client binary availability checks without mutating
 `PATH`.
 

@@ -31,6 +31,8 @@ class FleetConflict(CoordinationError):
 
 FLEET_RUNTIME_COMMANDS = frozenset({
     "fleet health publish", "fleet health list", "fleet state get", "fleet state cas",
+    "fleet lease publish", "fleet lease list",
+    "fleet lead get", "fleet lead cas", "fleet lead list",
 })
 
 ROOT = Path(__file__).resolve().parents[1]

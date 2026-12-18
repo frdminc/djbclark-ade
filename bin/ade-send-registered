@@ -1,0 +1,68 @@
+#!/usr/bin/env -S python3 -I
+"""Send a guarded Paseo message to an exact agent ID on a registered host."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import sys
+import uuid
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from ade_paseo_client import DaemonError  # noqa: E402
+from ade_paseo_fleet import AGENT_ID, Fleet  # noqa: E402
+from ade_send_guard import REFUSE, guard_registered, send_registered  # noqa: E402
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("target", help="full agent UUID, or the effective peer UUID when checking an ack")
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--prompt")
+    group.add_argument("--prompt-file", type=Path)
+    group.add_argument("--ack", metavar="MESSAGE_ID", help="reply to a correlated message")
+    group.add_argument("--check-ack", metavar="MESSAGE_ID", help="check the caller's recent timeline")
+    parser.add_argument("--peer-server", help="effective server_id from the send receipt, required with --check-ack")
+    args = parser.parse_args(argv)
+    sender = (os.environ.get("PASEO_AGENT_ID") or "").strip()
+    if not AGENT_ID.fullmatch(sender) or not AGENT_ID.fullmatch(args.target):
+        parser.error("PASEO_AGENT_ID and target must be full lowercase agent UUIDs")
+    token = args.ack or args.check_ack
+    if token is not None and (not token or any(ch.isspace() for ch in token) or len(token) > 128):
+        parser.error("invalid message ID")
+    if bool(args.check_ack) != bool(args.peer_server):
+        parser.error("--peer-server is required with --check-ack and only used for that operation")
+
+    try:
+        with Fleet() as fleet:
+            if args.check_ack:
+                acked = fleet.received_ack(
+                    sender=sender, peer=args.target, peer_server=args.peer_server, message_id=args.check_ack,
+                )
+                print(json.dumps({"status": "acknowledged" if acked else "unconfirmed", "message_id": token}))
+                return 0 if acked else 1
+            route = guard_registered(args.target, fleet)
+            if route.action == REFUSE:
+                print(f"ade-send-registered: {route.reason}", file=sys.stderr)
+                return 4
+            message_id = str(uuid.uuid4())
+            if args.ack:
+                prompt = f"ack {args.target} {args.ack}"
+            else:
+                prompt = args.prompt if args.prompt_file is None else args.prompt_file.read_text(encoding="utf-8")
+                if not prompt or not prompt.strip():
+                    parser.error("prompt must not be empty")
+                prompt = (
+                    f"{prompt.rstrip()}\n\nPlease reply with exactly: ack {sender} {message_id}\n"
+                    f"To reply from the ADE checkout: bin/ade-send-registered {sender} --ack {message_id}"
+                )
+            result = send_registered(fleet, route, prompt, sender=sender, message_id=message_id)
+            print(json.dumps(result))
+            return 5  # accepted; a separate provenance-checked reply establishes delivery
+    except (DaemonError, LookupError, OSError, ValueError) as exc:
+        print(f"ade-send-registered: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

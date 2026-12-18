@@ -562,3 +562,123 @@ def test_interactive_set_aborts_on_double_cas_conflict_without_local_or_ssh_writ
     out = json.loads(r.stdout)
     assert out["ok"] is False and out["error"] == "cas_conflict"
     assert not (state_dir / "interactive-host.json").exists()
+
+
+def test_frontier_migrate_cli_refuses_held_and_migrates_via_coord_sock(tmp_path: Path):
+    import socket
+    import tempfile
+    import threading
+
+    env = _make_env(tmp_path)
+    ledger = tmp_path / "frontier-reservations.json"
+
+    # 1. Missing local ledger -> exit 0 already_clean
+    r0 = _run_cli(["frontier", "migrate", "--ledger", str(ledger), "--json"], env=env)
+    assert r0.returncode == 0, r0.stderr
+    assert json.loads(r0.stdout)["status"] == "already_clean"
+
+    # 2. Local ledger with active held row -> exit 75 refused fail-closed
+    ledger.write_text(
+        json.dumps({
+            "schema": 1,
+            "r": [{
+                "id": "fr-held-1",
+                "kind": "frontier",
+                "pool": "claude",
+                "holder": "11111111-1111-4111-8111-111111111111",
+                "state": "held",
+                "repo": "djbclark-ade",
+                "slice": "s1",
+                "estimate_pct": 8.0,
+                "created": 1_700_000_000.0,
+                "until": 1_700_003_600.0,
+                "consumers": [],
+            }],
+        }),
+        encoding="utf-8",
+    )
+    os.chmod(ledger, 0o600)
+    r_held = _run_cli(["frontier", "migrate", "--ledger", str(ledger), "--json"], env=env)
+    assert r_held.returncode == 75
+    assert json.loads(r_held.stdout)["status"] == "refused"
+    assert ledger.exists()
+
+    # 3. Local ledger with only reconciled_at watermarks -> migrates cleanly via coord.sock CAS
+    ledger.write_text(
+        json.dumps({"schema": 1, "r": [], "reconciled_at": {"claude": 1_700_000_500.0}}),
+        encoding="utf-8",
+    )
+    stored: dict[str, object] = {"seq": 1, "record": {"schema": 1, "r": [], "reconciled_at": {"claude": 1_700_000_100.0}}}
+    with tempfile.TemporaryDirectory(prefix="afm-", dir="/tmp") as sdir:
+        os.chmod(sdir, 0o700)
+        manifest = tmp_path / "generation.json"
+        manifest.write_text(json.dumps({"generation": "g1", "reconciled": True}), encoding="utf-8")
+        cfg_file = tmp_path / "coord-config.json"
+        cfg_file.write_text(
+            json.dumps({
+                "state_dir": sdir,
+                "generation_manifest": str(manifest),
+                "generation": "g1",
+                "identity": {"host": "bigmac", "server": "srv_BIGMAC"},
+                "roles": {},
+                "claims": {},
+                "aliases": {},
+                "assignments": {},
+            }),
+            encoding="utf-8",
+        )
+        marker = tmp_path / "coord-marker.json"
+        marker.write_text(json.dumps({"config": str(cfg_file)}), encoding="utf-8")
+
+        sock_path = Path(sdir) / "coord.sock"
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(sock_path))
+        srv.listen(8)
+        stop = threading.Event()
+
+        def _serve() -> None:
+            srv.settimeout(0.2)
+            while not stop.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                with conn:
+                    data = conn.recv(65536).decode("utf-8").strip()
+                    if not data:
+                        continue
+                    req = json.loads(data)
+                    if req.get("command") == "fleet state get":
+                        resp = {"ok": True, "result": {"seq": stored["seq"], "record": stored["record"]}}
+                    elif req.get("command") == "fleet state cas":
+                        stored["seq"] = int(stored["seq"]) + 1  # type: ignore[arg-type]
+                        stored["record"] = req["input"]["record"]
+                        resp = {"ok": True, "result": {"seq": stored["seq"]}}
+                    else:
+                        resp = {"ok": False, "error": {"code": "UNKNOWN"}}
+                    conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+            srv.close()
+
+        t = threading.Thread(target=_serve, daemon=True)
+        t.start()
+        try:
+            env["ADE_COORD_CONFIG"] = str(cfg_file)
+            env["ADE_COORD_ENROLLMENT_MARKER"] = str(marker)
+            r_dry = _run_cli(["frontier", "migrate", "--ledger", str(ledger), "--dry-run", "--json"], env=env)
+            assert r_dry.returncode == 0, r_dry.stderr
+            assert json.loads(r_dry.stdout)["status"] == "dry_run"
+            assert ledger.exists()
+
+            r_mig = _run_cli(["frontier", "migrate", "--ledger", str(ledger), "--json"], env=env)
+            assert r_mig.returncode == 0, r_mig.stderr
+            mig = json.loads(r_mig.stdout)
+            assert mig["status"] == "migrated"
+            assert mig["nats_seq"] == 2
+            assert mig["merged_watermarks"] == {"claude": 1_700_000_500.0}
+            assert not ledger.exists()
+            assert Path(mig["archived_local_path"]).is_file()
+        finally:
+            stop.set()
+            t.join(timeout=2)

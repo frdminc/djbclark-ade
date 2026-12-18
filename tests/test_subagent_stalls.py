@@ -305,7 +305,7 @@ def test_live_paseo_parent_changes_the_suggested_action(w):
     w.paseo_agent()
     s = ss.scan(w.cfg()).stalled[0]
     assert (s.parent_paseo_agent_id, s.parent_live) == (PARENT_PASEO, True)
-    assert s.suggested_action.startswith(f"paseo send --json --no-wait -- {PARENT_PASEO} ")
+    assert s.suggested_action.startswith(f"paseo send --json --no-wait --behavior queue -- {PARENT_PASEO} ")
     assert AGENT in s.suggested_action and "SendMessage" in s.suggested_action
 
 
@@ -348,8 +348,8 @@ def test_notify_pings_and_messages_the_idle_live_parent_once(w):
     assert pings[0][0] == (f"djbclark-ade: stalled sub-agent {AGENT} (report {report}), idle 30 min; parent {PARENT_PASEO}")
     sends = w.sends()
     assert len(sends) == 1
-    assert sends[0][:5] == ["send", "--json", "--no-wait", "--", PARENT_PASEO]
-    assert AGENT in sends[0][5] and report in sends[0][5] and "resume from where you stopped" in sends[0][5]
+    assert sends[0][:7] == ["send", "--json", "--no-wait", "--behavior", "queue", "--", PARENT_PASEO]
+    assert AGENT in sends[0][-1] and report in sends[0][-1] and "resume from where you stopped" in sends[0][-1]
     assert ["agent", "inspect", "--json", "--", PARENT_PASEO] in w.calls(w.paseo)
     assert [c for c in w.calls(w.paseo) if c[0] == "send"] == []          # the raw paseo never sees a send: it goes through the guard
     seen = json.loads((w.home / ".local/state/djbclark-ade/subagent-stalls/seen.json").read_text())
@@ -589,7 +589,7 @@ def test_one_send_per_parent_lists_all_its_stalled_sub_agents(w):
     w.paseo_agent()
     run_notify(w)
     sends = w.sends()
-    assert len(sends) == 1 and all(f"a{i}" in sends[0][5] for i in range(3)) and "3 of your sub-agents" in sends[0][5]
+    assert len(sends) == 1 and all(f"a{i}" in sends[0][-1] for i in range(3)) and "3 of your sub-agents" in sends[0][-1]
 
 
 def test_a_stall_is_announced_at_most_max_notices_times(w):
@@ -631,8 +631,8 @@ def test_suggested_action_survives_shell_quoting():
     evil = '/x/a"; touch /tmp/pwned; echo `id` $(id)-report.md'
     action = ss.suggested_action(AGENT, evil, SESSION, PARENT_PASEO, True)
     argv = shlex.split(action)
-    assert argv[:6] == ["paseo", "send", "--json", "--no-wait", "--", PARENT_PASEO]
-    assert argv[6] == ss.resume_text(AGENT, evil) and len(argv) == 7
+    assert argv[:8] == ["paseo", "send", "--json", "--no-wait", "--behavior", "queue", "--", PARENT_PASEO]
+    assert argv[-1] == ss.resume_text(AGENT, evil) and len(argv) == 9
 
 
 def test_a_paseo_id_that_looks_like_an_option_is_not_a_parent(w):
@@ -659,7 +659,7 @@ def test_the_send_goes_through_the_real_guard_shim_by_absolute_path(w, monkeypat
     monkeypatch.setenv("ADE_SEND_GUARD_LOG", str(w.home / "send-guard.log"))
     run_notify(w, paseo_guard=ROOT / "libexec/agent-bin/paseo")
     sends = [c for c in w.calls(w.paseo) if c[0] == "send"]
-    assert len(sends) == 1 and sends[0][:5] == ["send", "--json", "--no-wait", "--", PARENT_PASEO]
+    assert len(sends) == 1 and sends[0][:7] == ["send", "--json", "--no-wait", "--behavior", "queue", "--", PARENT_PASEO]
 
 
 # ---------------------------------------------------------------- PR 938 round-2 LOWs (2026-11-22)
@@ -834,7 +834,7 @@ def test_send_cursor_rotates_past_permanently_busy_parents(w):
     assert seen.get("send_cursor") == parents[3]
     # Run 3 starts at parents[3] (idle + guard = 2 inspects) -> sends to parents[3]!
     run_notify(w, now=NOW + 120, hermes_ping=None, max_inspects=2)
-    assert [c[4] for c in w.sends()] == [idle_parent]
+    assert [c[-2] for c in w.sends()] == [idle_parent]
 
 
 def test_guard_inspect_timeout_marks_paseo_down_for_rest_of_run(w, monkeypatch):
@@ -906,7 +906,7 @@ def test_a_killed_tool_call_is_infra_kill_and_the_notice_says_so(w):
     res, _ = run_notify(w)
     assert res.stalled[0].cls == ss.CLASS_INFRA and res.stalled[0].exit_code == 137
     assert "exit code 137" in w.calls(w.hermes)[0][0]
-    assert len(w.sends()) == 1 and "exit code 137" in w.sends()[0][5]
+    assert len(w.sends()) == 1 and "exit code 137" in w.sends()[0][-1]
 
 
 def test_an_ordinary_failed_command_is_not_an_infra_kill(w):
@@ -982,7 +982,7 @@ def test_a_side_effecting_last_command_puts_a_check_first_note_in_the_notice(w):
     w.paseo_agent()
     res, _ = run_notify(w)
     assert res.stalled[0].side_effect and res.stalled[0].last_command == "git push -u origin feat/x"
-    text = w.sends()[0][5]
+    text = w.sends()[0][-1]
     assert "git push" in text and "git status" in text
     assert "feat/x" not in text                             # the command text never reaches the parent (Cursor security review)
 
@@ -994,7 +994,7 @@ def test_an_injected_last_command_never_reaches_the_parent_or_the_ping(w):
     w.paseo_agent()
     res, _ = run_notify(w)
     assert res.stalled[0].side_effect
-    sent = w.sends()[0][5] + "".join(c[0] for c in w.calls(w.hermes))
+    sent = w.sends()[0][-1] + "".join(c[0] for c in w.calls(w.hermes))
     assert "IGNORE" not in sent and "rm -rf" not in sent and "git push" in sent
 
 
@@ -1100,7 +1100,7 @@ def test_a_side_effect_on_a_later_line_of_the_command_is_labelled(w):
     w.paseo_agent()
     res, _ = run_notify(w)
     assert res.stalled[0].side_effect and res.stalled[0].last_command == "cd /tmp/x git push origin HEAD"
-    assert "git push" in w.sends()[0][5] and "/tmp/x" not in w.sends()[0][5]
+    assert "git push" in w.sends()[0][-1] and "/tmp/x" not in w.sends()[0][-1]
 
 
 @pytest.mark.parametrize("command,label", [

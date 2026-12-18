@@ -36,7 +36,7 @@ def test_canonical_registry_is_valid_against_tui_roster():
     assert by_id["graft"]["expected"] == {"claude": "absent", "codex": "absent"}
     assert by_id["chrome-devtools"]["expected"] == {"claude": "user-lazy", "codex": "user-lazy"}
     assert by_id["rfab"]["expected"] == {"claude": "on-demand", "codex": "on-demand"}
-    assert by_id["extrabar"]["expected"] == {"claude": "on-demand", "codex": "on-demand", "cursor-agent": "on-demand"}
+    assert by_id["extrabar"]["expected"] == {"claude": "on-demand", "codex": "on-demand", "cursor-agent": "on-demand", "pi": "on-demand"}
     assert by_id["bezalel"]["expected"]["claude"] == "denied"
     assert "photos:app-created-only" in by_id["bezalel"]["capabilities"]
     assert "adb" in by_id["bezalel"].get("instead", "").lower()

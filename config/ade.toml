@@ -19,7 +19,9 @@ schema_version = 1
 # the copilot reserve row was removed 2026-11-06 (slim-down E9: the copilot CLI retired; Paseo's
 # Copilot provider replaces it); the grok CLI's SuperGrok pool retired 2026-11-07 (subscription
 # cancelled in favour of Cursor; grok-bot is Cursor-billed and never a slice target);
-# 2026-11-08: Hermes is never a target. Legacy omp/OpenCode transports are archived;
+# 2026-11-08: Hermes is never a worker/slice target (still true: `[routing].never_route` keeps `hermes`); repo LEADs
+# are the one exception and launch on `[lead_launch]` below (operator 2026-12-13: "we want to move all LEADs to be
+# hermes agents"). Legacy omp/OpenCode transports are archived;
 # Pi uses separately accepted Z.ai and retained Cursor profiles. API credit billing
 # blocks are not subscription exhaustion, and never authorize an archived fallback.
 # Current automatic pools: Claude, Codex, Cursor (vendor Auto, Pi Composer and cloud),
@@ -276,6 +278,20 @@ pipeline_model = "sonnet"
 pipeline_effort = "medium"
 fable_lead = true
 
+[lead_launch]
+# How `bin/ade-lead-of ensure` opens a repo lead (operator 2026-12-13: "we want to move all LEADs to be hermes agents").
+# One table, so a model change is a one-line edit. Flags: `--provider PROVIDER/MODEL --thinking T --mode M`. Proven live
+# 2026-12-13: `paseo run --new-workspace local --cwd ~/src/aiuse --provider hermes/anthropic:claude-opus-5-5
+# --thinking high --mode full-access` created a Hermes lead. Never a worker/slice route: `[routing].never_route` keeps hermes.
+provider = "hermes"
+model = "anthropic:claude-opus-5-5"
+thinking = "high"
+mode = "full-access"
+# Operator ruling 2026-12-13: Hermes runs on bigmac ONLY, never on mac (a hermes/* Paseo agent on mac spawns an unmanaged
+# Hermes gateway that breaks bigmac Telegram). `ensure` and a Hermes self-handoff refuse (fail closed) any Hermes launch
+# whose target host (short hostname, lowercased; the remote daemon's host for a fleet launch) is not listed here.
+hosts = ["bigmac"]
+
 [substrate]
 # Pools `route_agent.py substrate` may name although aiuse's [disabled_services] switches them
 # off (aiuse does not collect a disabled pool, so it reads as unmeasured). clinepass only: the
@@ -292,7 +308,9 @@ provider_name = { clinepass = "cline" }
 
 [hermes.models]
 opencode-zen-free = ["deepseek-v4-flash-free", "hy3-free", "nemotron-3.5-lightning-free"]
-clinepass = ["cline-pass/deepseek-v4-flash", "cline-pass/minimax-m3"]
+# 2026-12-06 (/steps): replaced deprecated cline-pass/deepseek-v4-flash and older minimax-m3
+# with zero-peak, low-cache-read ClinePass workhorses (docs/open-weights-routing.md).
+clinepass = ["cline-pass/mimo-v2.6-flash", "cline-pass/glm-5.3-flash", "cline-pass/minimax-m3.1-flash"]
 
 [[service]]
 name = "claude"
@@ -543,7 +561,11 @@ billing = "subscription"
 note = "Hermes-usable API pool; watch the burn alert; never a slice target outside its repo scope"
 access = "api"
 agent = "pi"
-models = { bulk = "clinepass/cline-pass/deepseek-v4.1-flash", mechanical = "clinepass/cline-pass/deepseek-v4.1-flash", code = "clinepass/cline-pass/glm-5.3", judgment = "clinepass/cline-pass/glm-5.3", research = "clinepass/cline-pass/glm-5.3" }
+# 2026-12-06 (/steps): flat reference-pricing burn on ClinePass (no Go per-model $ cap) makes
+# GLM-5.3 (8.9x Flash loop burn) a trap; MiMo-V2.6-Pro (1.56x, $0.0036 CR, 60.9% SciCode) and
+# GLM-5.3-Flash / MiMo-V2.6-Flash fit daily loops, with Kimi K3.1 Pro reserved for judgment
+# escalation (docs/open-weights-routing.md).
+models = { bulk = "clinepass/cline-pass/mimo-v2.6-flash", mechanical = "clinepass/cline-pass/mimo-v2.6-flash", code = "clinepass/cline-pass/glm-5.3-flash", judgment = "clinepass/cline-pass/kimi-k3.1-pro", research = "clinepass/cline-pass/mimo-v2.6-pro" }
 
 # Pi OpenCode Go pool (operator 2026-11-30, #1102): shares `opencode-go` quota while legacy `opencode-go`
 # (`agent = "opencode"`) stays retired. Gated by `[routing].never_route`, `[routing.repo_scoped.go]`
@@ -559,7 +581,10 @@ good_at = { bulk = 38, code = 38, judgment = 38, mechanical = 38, research = 36 
 billing = "subscription"
 measured_only = true
 note = "OpenCode Go via Pi (shares opencode-go quota; techno-euphora-lead open-weights substrate only)"
-models = { bulk = "opencode-go/deepseek-v4.1-flash", mechanical = "opencode-go/deepseek-v4.1-flash", code = "opencode-go/deepseek-v4.1-flash", judgment = "opencode-go/deepseek-v4.1-flash", research = "opencode-go/deepseek-v4.1-flash" }
+# 2026-12-06 (/steps): strict open_weights=true defaults on OpenCode Go (techno-euphora-lead):
+# Hy4-Flash ($100/$200 cap, zero peak) for bulk/mechanical, GLM-5.3-Flash for code, Hy4 for
+# research, and Kimi K3.1 Pro ($60/$120 cap) for judgment (docs/open-weights-routing.md).
+models = { bulk = "opencode-go/hy4-flash", mechanical = "opencode-go/hy4-flash", code = "opencode-go/glm-5.3-flash", judgment = "opencode-go/kimi-k3.1-pro", research = "opencode-go/hy4" }
 
 # Operator-gated Pi catalog rows (2026-11-25). Profiles are for reference.
 [[service]]
@@ -567,7 +592,7 @@ name = "venice"
 cli = "pi (Venice.ai)"
 good_at = { judgment = 50, code = 50, research = 50, bulk = 50 }
 billing = "prepaid"
-note = "Venice.ai via Pi, explicit operator request only"
+note = "Venice.ai via Pi, specific operator approval only (ADE_ALLOW_VENICE=1; Dann agents exempt)"
 access = "api"
 agent = "pi"
 models = { judgment = "venice/openai-gpt-62-astra", code = "venice/z-ai-glm-5-3", research = "venice/openai-gpt-62-sol", bulk = "venice/qwen-3-8-flash" }
@@ -987,16 +1012,16 @@ platforms = ["mac", "linux"]
 notes = "Apply links the CLI; a follow-up --all sync is update_argv / later reconcile. Doctor syntax-checks the script (not --check --all)."
 
 [[install.component]]
-id = "ade-send"
+id = "ade-send-registered"
 class = "hard"
 summary = "Send guarded Paseo messages and verify acknowledgements across registered hosts"
-source = "bin/ade-send"
-install = "symlink bin/ade-send into ~/.local/bin"
-install_argv = ["{bin}/ade-user-install", "link", "ade-send", "--root", "{root}", "--prefix", "{prefix}"]
+source = "bin/ade-send-registered"
+install = "symlink bin/ade-send-registered into ~/.local/bin"
+install_argv = ["{bin}/ade-user-install", "link", "ade-send-registered", "--root", "{root}", "--prefix", "{prefix}"]
 update = "repo pull (symlink target)"
-probe = "ade-send --help"
-probe_argv = ["ade-send", "--help"]
-presence = "ade-send"
+probe = "ade-send-registered --help"
+probe_argv = ["ade-send-registered", "--help"]
+presence = "ade-send-registered"
 platforms = ["mac", "linux"]
 
 [[install.component]]
@@ -1642,6 +1667,35 @@ schedule = "StartInterval 60"
 command = "bin/deadline sweep"
 set = ["__STATE__={home}/.local/state/deadlines"]
 platforms = ["mac", "linux"]
+
+[[install.jobs]]
+name = "aiuse-sample"
+kind = "ade-sched"
+owner = "djbclark-ade"
+class = "hard"
+label = "com.djbclark.aiuse-sample"
+plist = "config/launchd/com.djbclark.aiuse-sample.plist"
+schedule = "StartInterval 180"
+command = "aiuse sample"
+set = ["__STATE__={home}/.local/state/aiuse"]
+platforms = ["linux"]
+# Linux only: a Mac runs aiuse's own launchd job (frdminc/aiuse com.djbclark.aiuse). Keeps the quota snapshot
+# that bin/route_agent.py reads fresh on a Linux lead host (2026-12-17, vps-hub after the bigmac evacuation).
+
+[[install.jobs]]
+name = "ade-queue-age"
+kind = "ade-sched"
+owner = "djbclark-ade"
+class = "hard"
+label = "com.djbclark.ade-queue-age"
+plist = "config/launchd/com.djbclark.ade-queue-age.plist"
+schedule = "StartInterval 300"
+command = "bin/ade-queue-age --notify"
+set = ["__STATE__={home}/.local/state/djbclark-ade/queue-age-job"]
+platforms = ["mac", "linux"]
+# Operator /steps 2026-12-17: the read-only queue-age observer (#1505) notifies the registered watcher of new aged/held
+# peer messages; add `--origin queue-age` once a fork build with frdminc/paseo#35 runs (docs/queue-age.md).
+# __STATE__ is the job log dir (run.log): kept apart from the tool's own 0700 state dir queue-age/ (seen.json).
 
 [[install.jobs]]
 name = "pr-policy"

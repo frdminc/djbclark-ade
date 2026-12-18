@@ -92,6 +92,7 @@ import ade_lead_succession as succ  # bin/ is sys.path[0] for a script run by pa
 import ade_ws_names as wsn
 import ade_herdr_lead as hl  # `--lead herdr` / `none` / a pane id: the Herdr pane's bound Paseo agent (a Herdr session has no $PASEO_AGENT_ID)
 import ade_no_report as nrd  # launch receipt for the NO-REPORT watcher (issue #1287)
+import ade_venice_guard as vguard  # Venice.ai specific-operator-approval guard + Dann exemption (2026-12-07)
 
 ROOT = Path(__file__).resolve().parents[1]
 FOOTER = ROOT / "docs/dispatch-footer.md"
@@ -123,7 +124,7 @@ VALUE_FLAGS = ("--provider", "--model", "-m", "--mode", "--title", "--thinking",
                "--branch", "--new-branch", "--worktree-mode", "--worktree-slug", "--pr-number", "--forge", "--env", "-e",
                "--name", "--effort", "--system-prompt", "--timeout", "--output-schema")
 BOOL_FLAGS = ("--no-wait", "--json")  # `paseo run` has no -d/--detach/--background of its own
-STRIP = ("PASEO_AGENT_ID", "PASEO_AGENT_CWD", "PASEO_WORKSPACE_ID")
+STRIP = ("PASEO_AGENT_ID", "PASEO_AGENT_CWD", "PASEO_WORKSPACE_ID", vguard.ALLOW_VENICE_ENV)
 LEAD_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 SLICE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 WKS_RE = re.compile(r"wks_[A-Za-z0-9]+")
@@ -1535,11 +1536,14 @@ def parse_canonical_rest(args: list[str], *, require_brief: bool = True) -> tupl
                 raise Refused(f"{flag} cannot be empty")
             explicit_models.append(value.strip())
         elif flag == "--provider":
+            # JavaScript trim also treats the Unicode BOM as whitespace.
+            if any(c.isspace() or c == "\ufeff" for c in value):
+                raise Refused("--provider must not contain whitespace")
             if "/" in value:
                 head, tail = value.split("/", 1)
-                if not head.strip() or not tail.strip():
+                if not head or not tail:
                     raise Refused(f"invalid --provider {value!r}: use <provider> or <provider>/<model>")
-                prov_models.append(tail.strip())
+                prov_models.append(tail)
     if prov_models and explicit_models and prov_models[-1] != explicit_models[-1]:
         raise Refused(
             f"conflicting model options: --provider specifies {prov_models[-1]!r}, "
@@ -1618,6 +1622,8 @@ BILLING_OR_ACCOUNT_ENV_KEYS = frozenset({
     "XAI_API_KEY",
     "CURSOR_API_KEY",
     "CURSOR_AUTH_TOKEN",
+    "VENICE_API_KEY",
+    vguard.ALLOW_VENICE_ENV,
 })
 BILLING_OR_ACCOUNT_ENV_PREFIXES = (
     "AWS_",
@@ -1783,6 +1789,41 @@ def _check_launch_env_and_labels(options: list[tuple[str, str]], *, strict_allow
                 raise Refused("--label ade.launch_claim is reserved for ade-worker-run frontier launch tracking")
 
 
+def check_venice_launch_guard(
+    options: list[tuple[str, str]], *, lead: str, cwd: str, target_host: str | None = None,
+    lead_role: str | None = None,
+) -> bool:
+    """Enforce specific operator approval for Venice.ai targets, exempting verified Dann agents (2026-12-07).
+
+    Returns True when this launch is an allowed Venice target (so the single `paseo run` call can pass
+    `ADE_ALLOW_VENICE=1` only when invoking `libexec/agent-bin/paseo`, which immediately unsets it before execv).
+    """
+    _, provider_spec, model_spec = _frontier_info_from_options(options)
+    if not vguard.is_venice_target(provider_spec, model_spec):
+        return False
+    paseo_home = (_PASEO_ENV_OVERRIDE or {}).get("PASEO_HOME") or os.environ.get("PASEO_HOME")
+    agent_ids: list[str | None] = [lead, os.environ.get("PASEO_AGENT_ID")]
+    allowed, detail = vguard.check_venice_launch(
+        provider_spec,
+        model_spec,
+        env=os.environ,
+        roles=(lead_role,) if lead_role else (),
+        cwds=(cwd,),
+        agent_ids=agent_ids,
+        paseo_home=paseo_home,
+    )
+    if not allowed:
+        raise Refused(detail)
+    if target_host and target_host not in ("local", _fwr()._local_host_name()) and not detail.startswith("dann-exempt:"):
+        raise Refused(
+            f"refusing remote --target-host {target_host!r} launch for Venice.ai: single-launch "
+            f"{vguard.ALLOW_VENICE_ENV}=1 operator approval applies locally only (omit --target-host or run on local host)"
+        )
+    if detail != "not-venice":
+        sys.stderr.write(f"ade-worker-run: Venice launch allowed ({detail})\n")
+    return True
+
+
 def plan_frontier_reservation(
     options: list[tuple[str, str]], reservation_id: str | None, *, lead: str, repo: str | None, slice_name: str,
     remote_claim_token: str | None = None, local_server_id: str | None = None,
@@ -1806,6 +1847,8 @@ def plan_frontier_reservation(
         led, ra = _frontier_modules()
     except Exception as exc:  # noqa: BLE001 - fail closed if reservation enforcement modules cannot load
         raise Refused(f"cannot load frontier reservation modules, failing closed: {exc}") from exc
+    if ra.is_hermes_lead_provider(provider_spec.partition("/")[0]):
+        raise Refused("Hermes providers are reserved for repo leads")
     verdict, target_pool, cls_err = ra.classify_frontier_consumer(
         provider_spec, model_spec, kind="frontier" if is_frontier_kind else None,
     )
@@ -2036,6 +2079,9 @@ def _launch(opts, rest: list[str], paseo_env_stack: contextlib.ExitStack) -> int
     work = opts.window_middle or DEFAULT_WORK[box]  # structured work metadata
     if not main_place:
         build_name(box, repo, work)  # refuse a bad repo/work/over-long name before anything is launched
+    venice_approved = check_venice_launch_guard(
+        canonical_options, lead=lead, cwd=cwd, target_host=target_host, lead_role=lead_role,
+    )
     local_srv_for_claim: str | None = None
     if remote_claim_token:
         local_srv_for_claim = _fwr()._resolve_local_server_id({}, paseo_json, prefer_live_paseo=True) or None
@@ -2293,14 +2339,38 @@ def _launch(opts, rest: list[str], paseo_env_stack: contextlib.ExitStack) -> int
                     release_frontier_claim(frontier_plan, frontier_claim_token)
                 raise
             sys.stderr.write(f"ade-worker-run: report {report_info['report']} (done marker {report_info['done']})\n")
+        local_lease = None
+        if not opts.on_behalf_of_lead:
+            try:
+                import ade_fleet_config as _fc  # noqa: PLC0415
+                import ade_fleet_state as _fs  # noqa: PLC0415
+
+                _lhost = _fc.load_fleet_config().detect_local_host()
+                if _lhost:
+                    local_lease = _fs.ActiveLaunchLease(host=_lhost, caller_host=_lhost, slice_name=name)
+                    local_lease.start()
+            except Exception:  # noqa: BLE001 - anti-herd leases are best-effort
+                local_lease = None
         try:
-            rc, out, err = paseo(final_argv, timeout=300)
+            launch_env_override: dict[str, str] | None = None
+            if venice_approved:
+                paseo_bin = (os.environ.get("ADE_WORKER_RUN_PASEO") or os.environ.get("ADE_PASEO_BIN") or "").strip() or "paseo"
+                if vguard.is_paseo_shim(paseo_bin, env=child_env()):
+                    launch_env_override = {vguard.ALLOW_VENICE_ENV: "1"}
+            if launch_env_override is not None:
+                rc, out, err = paseo(final_argv, timeout=300, env_override=launch_env_override)
+            else:
+                rc, out, err = paseo(final_argv, timeout=300)
         except PreExecRefused:
+            if local_lease is not None:
+                local_lease.release_pre_spawn()
             drop_stub()  # paseo never started (FileNotFoundError / E2BIG / OSError), so no worker holds the stub
             if frontier_plan is not None:
                 release_frontier_claim(frontier_plan, frontier_claim_token)
             raise
         except Refused as exc:
+            if local_lease is not None:
+                local_lease.stop_uncertain()
             # Post-exec Refused (e.g. `paseo run` subprocess timeout): keep pending launch_claim and print recovery options.
             if frontier_plan is not None:
                 hint = _frontier_recover_hint(frontier_plan.reservation_id, frontier_holder)
@@ -2309,6 +2379,8 @@ def _launch(opts, rest: list[str], paseo_env_stack: contextlib.ExitStack) -> int
         if err:
             sys.stderr.write(err)
         if rc != 0:
+            if local_lease is not None:
+                local_lease.stop_uncertain()
             if win is None and "AGENT_CREATE_FAILED" in out + err:
                 cleanup_failed_workspace(err, before)
             # Do NOT drop_stub() or unclaim_launch() on a nonzero paseo run exit: a CLI failure, timeout,
@@ -2324,17 +2396,24 @@ def _launch(opts, rest: list[str], paseo_env_stack: contextlib.ExitStack) -> int
             result = json.loads(out)
             agent_id = result["agentId"]
         except (ValueError, KeyError, TypeError) as cause:  # rc 0: an agent may exist, so stub and pending launch claim stay
+            if local_lease is not None:
+                local_lease.stop_uncertain()
             recover_note = (
                 f" ({_frontier_recover_hint(frontier_plan.reservation_id, frontier_holder)})"
                 if frontier_plan is not None else ""
             )
             raise Refused(f"paseo run printed no agentId; check `paseo ls -g --json` for the new agent{recover_note}") from cause
         if not isinstance(agent_id, str) or not LEAD_RE.fullmatch(agent_id):
+            if local_lease is not None:
+                local_lease.stop_uncertain()
             recover_note = (
                 f" ({_frontier_recover_hint(frontier_plan.reservation_id, frontier_holder)})"
                 if frontier_plan is not None else ""
             )
             raise Refused(f"paseo run printed an unusable agentId (expected a UUID){recover_note}")
+        spawned_at_ms = int(time.time() * 1000)
+        if local_lease is not None:
+            local_lease.mark_spawned(agent_id, spawned_at_ms=spawned_at_ms)
         reservation_out: dict[str, object] = {}
         if frontier_plan is not None and frontier_claim_token is not None:
             reservation_out = attach_frontier_reservation(
@@ -2390,9 +2469,13 @@ def _launch(opts, rest: list[str], paseo_env_stack: contextlib.ExitStack) -> int
         if report_info and not main_place and not claim_out.get("claimStopped"):  # no receipt for a stopped worker or an interactive (--placement lead) child
             write_launch_receipt(report_info, reserved, agent_id, lead, name, eff_cwd, wks)
     finally:
+        if "local_lease" in locals() and local_lease is not None:
+            local_lease.stop_uncertain()
         if lock is not None:
             lock.close()
     out = {"agentId": agent_id, "workspaceId": wks, "windowName": wname, "tabName": tab, **claim_out, **reservation_out}
+    if opts.on_behalf_of_lead:
+        out["spawnedAtMs"] = spawned_at_ms
     if lead_role and coord_mod is not None and coord_msg_id:
         try:
             assign_res = coord_mod.assign_worker(

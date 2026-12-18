@@ -9,7 +9,7 @@ lexing. The shim reads the real thing instead.
 
 A. `libexec/agent-bin/gh` (POSIX `sh`, marker `# ade-gh-shim:`) and its helper `bin/ade-gh-guard` (python3), modelled on the `paseo` shim
 ([archived-send-guard.md](archived-send-guard.md) section 2). The shim finds the real `gh` (`ADE_REAL_GH`, else the first executable `gh` on
-`PATH` that is no copy of the shim), runs it untouched when no argument is `pr`, `issue` or `api`, and otherwise hands the call to the helper.
+`PATH` that is no copy of the shim), runs it untouched when no argument is `pr`, `issue`, `api`, `run`, or `release`, and otherwise hands the call to the helper.
 The gate applies uniformly across **all** GitHub repositories (including `frdminc/*` and external repos, not only `djbclark-ade`): agents always
 record prose adversary verdicts in PR bodies (and fenced examples in local reports) and never post a live APPROVE marker to GitHub. The shim is a backstop against careless text, not a workflow step: an agent's own PR needs no marker and no operator step (AGENTS.md "Master is PR-only"); only the
 operator (or operator-directed `bin/ade-merge-ready approve-post`) posts a live marker, for outside or App-pushed PRs.
@@ -71,6 +71,12 @@ that may or may not have reached GitHub, which an exec'd `gh` never left behind.
   180 s merge) no longer stops `gh`, which may still complete the write; the `started` line stays unpaired, the correct reading since the
   outcome is then unknown. A caller that must stop the write kills the process group.
 - **Readers**: none yet; `bin/ade-selfeval` (issue #1297 Step B) is the planned one (unpaired `started` lines, repeated `failed` writes).
+
+F. **REST-core quota guard (2026-12-10).** For non-write REST calls (`run list|view|watch|download`, `release list|view`, and unconditional GET `api` calls), `bin/ade-gh-guard` reads the passive REST-core rate-limit ledger written by `bin/ade_gh_cache.py` (`ADE_GH_CACHE_DIR`, default `~/.local/state/djbclark-ade/gh-cache`, mode `0600`, scoped by host + auth fingerprint — zero extra GitHub calls):
+- Below **20%** REST core remaining: prints one warning line on stderr for unconditional REST reads and refuses blocking REST `--watch` polling loops (`gh run watch`, exit 4, pointing to `bin/gh-pr-wait`).
+- Below **5%** REST core remaining (or whenever `ADE_GH_SHED_REST=1`): sheds non-essential unconditional REST reads (exit 4).
+- Conditional `If-None-Match` GETs (`ade_gh_cache.cached_rest_get`, HTTP `304` = `0` quota) are shed only when remaining hits `0`.
+- `ADE_GH_ALLOW_LOW_QUOTA=1` overrides shedding. GraphQL (`gh api graphql`, `gh pr checks` / `gh pr checks --watch`), `gh api rate_limit`, `gh event`, `gh auth`, `--help`, alternate hosts (`--hostname` / `-R HOST/O/R`), and outward writes are never shed. Fails open on any local telemetry error.
 
 ## B. Install
 

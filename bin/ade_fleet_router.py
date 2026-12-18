@@ -37,7 +37,13 @@ except ModuleNotFoundError:  # pragma: no cover
 DEFAULT_STALE_S = 90.0
 DEFAULT_FUTURE_SKEW_S = 10.0
 DEFAULT_MAX_RANK_TRADEOFF = 2
+# Mirrors config/fleet.toml [fleet.profiles.headless] admit_per_core; used only when a beacon omits `admit_per_core`.
+DEFAULT_HEADLESS_ADMIT_PER_CORE = 2.0
 RANK_BOUNDED_KINDS = frozenset({"judgment", "code", "research", "ui-automation"})
+HEAVY_CAPS = frozenset({"xcode", "swift", "browser", "tart", "apple-container"})
+BACKGROUND_LINUX_KINDS = frozenset({"bulk", "mechanical", "research", "code", "lead"})
+ABS_MEM_SATURATION_MB = 16384.0
+WARM_REPO_BONUS = 0.20
 
 
 @dataclass
@@ -51,6 +57,10 @@ class HostPlacement:
     selected_service: str | None = None
     selected_model: str | None = None
     constraint_warnings: list[str] = field(default_factory=list)
+    # True when no eligible host may take the slice now because every candidate, the caller's own host
+    # included, is over its load ceiling. `target_host` then names the caller's host only so consumers
+    # that need a name keep working; a launcher must queue or refuse, never start the worker there.
+    deferred: bool = False
 
 
 def local_host_name() -> str:
@@ -299,12 +309,29 @@ def _beacon_age_ok(beacon: dict[str, Any], now_ts: float, stale_s: float, skew_s
     return True, "ok"
 
 
+def _has_warm_repo(beacon: dict[str, Any], repo_name: str | None) -> bool:
+    if not repo_name or not isinstance(repo_name, str):
+        return False
+    target = repo_name.strip().lower()
+    if not target:
+        return False
+    raw = beacon.get("warm_repos")
+    if not isinstance(raw, list):
+        return False
+    for item in raw:
+        if isinstance(item, str) and item.strip().lower() == target:
+            return True
+    return False
+
+
 def _capacity_score(
     beacon: dict[str, Any],
     host_cfg: dict[str, Any],
     *,
     warm_repo: bool = False,
     extra_reserved: int = 0,
+    kind: str | None = None,
+    required_caps: list[str] | None = None,
 ) -> float:
     b_max = _safe_int(beacon.get("max_agents"))
     h_max = _safe_int(host_cfg.get("max_agents_headless"), 10) or 10
@@ -318,14 +345,73 @@ def _capacity_score(
     free_ratio = max(0.0, (max_a - used_a) / max_a)
 
     lpc = _safe_float(beacon.get("load1_per_core"), 0.0) or 0.0
-    load_headroom = max(0.0, min(1.0, (5.0 - lpc) / 5.0))
-
-    mem_avail = _safe_float(beacon.get("mem_avail_mb"), 0.0) or 0.0
     cap_gb = _safe_float(host_cfg.get("memory_cap_gb"), 16.0) or 16.0
-    mem_total = max(1024.0, _safe_float(beacon.get("mem_total_mb"), cap_gb * 1024.0) or (cap_gb * 1024.0))
-    mem_headroom = max(0.0, min(1.0, mem_avail / mem_total))
+    host_os = str(host_cfg.get("os") or beacon.get("os") or "").lower()
+    is_interactive = bool(beacon.get("interactive") is True or beacon.get("profile") == "interactive")
+    load_limit = _safe_float(beacon.get("admit_per_core"))
+    if load_limit is None or load_limit <= 0:
+        if is_interactive:
+            load_limit = 2.5
+        elif host_os == "macos" and cap_gb >= 32.0:
+            load_limit = 6.0
+        else:
+            load_limit = DEFAULT_HEADLESS_ADMIT_PER_CORE
+    load_headroom = max(0.0, min(1.0, (load_limit - lpc) / load_limit))
 
-    return round(free_ratio * 2.0 + load_headroom * 1.0 + mem_headroom * 1.0 + (0.5 if warm_repo else 0.0), 4)
+    raw_mem_avail = _safe_float(beacon.get("mem_avail_mb"))
+    mem_avail = raw_mem_avail if raw_mem_avail is not None else 0.0
+    mem_total = max(1024.0, _safe_float(beacon.get("mem_total_mb"), cap_gb * 1024.0) or (cap_gb * 1024.0))
+
+    slice_max = _safe_float(beacon.get("slice_mem_max_mb"))
+    slice_used = _safe_float(beacon.get("slice_non_reclaimable_mb"))
+    eff_avail = mem_avail
+    eff_total = mem_total
+    if slice_max is not None and slice_max > 0:
+        eff_total = max(1024.0, min(mem_total, slice_max))
+        if slice_used is not None and slice_used >= 0:
+            slice_avail = max(0.0, slice_max - slice_used)
+            eff_avail = min(eff_avail, slice_avail) if raw_mem_avail is not None else slice_avail
+
+    mem_ratio = max(0.0, min(1.0, eff_avail / eff_total))
+    mem_abs = max(0.0, min(1.0, eff_avail / ABS_MEM_SATURATION_MB))
+    mem_headroom = 0.4 * mem_ratio + 0.6 * mem_abs
+
+    pressure_penalty = 0.0
+    churn = _safe_float(beacon.get("compressor_churn_pages_s"), 0.0) or 0.0
+    if churn > 5000.0:
+        pressure_penalty += min(0.35, 0.35 * (churn - 5000.0) / 25000.0)
+    pageins = _safe_float(beacon.get("pageins_s"), 0.0) or 0.0
+    if pageins > 1000.0:
+        pressure_penalty += min(0.25, 0.25 * (pageins - 1000.0) / 3000.0)
+    swapins = _safe_float(beacon.get("swapins_s"), 0.0) or 0.0
+    if swapins > 50.0:
+        pressure_penalty += min(0.25, 0.25 * (swapins - 50.0) / 250.0)
+    psi_full = _safe_float(beacon.get("slice_psi_full_avg10"), 0.0) or 0.0
+    if psi_full > 5.0:
+        pressure_penalty += min(0.50, 0.50 * (psi_full - 5.0) / 45.0)
+    pressure_penalty = min(0.75, pressure_penalty)
+
+    affinity_bonus = 0.0
+    req_cap_set = {c.strip().lower() for c in (required_caps or []) if isinstance(c, str) and c.strip()}
+    if req_cap_set & HEAVY_CAPS and cap_gb >= 32.0:
+        affinity_bonus = 0.25
+    elif (
+        kind in BACKGROUND_LINUX_KINDS
+        and not req_cap_set
+        and host_os == "linux"
+        and not host_cfg.get("interactive_candidate")
+    ):
+        affinity_bonus = 0.15
+
+    score = (
+        free_ratio * 2.0
+        + load_headroom * 1.0
+        + mem_headroom * 1.0
+        + (WARM_REPO_BONUS if warm_repo else 0.0)
+        + affinity_bonus
+        - pressure_penalty
+    )
+    return round(score, 4)
 
 
 _CLAUDE_CLI_ALIASES = frozenset({"opus", "sonnet", "haiku", "fable"})
@@ -384,6 +470,36 @@ def host_supports_provider(
     return True, "ok"
 
 
+def _resolve_caller_rpc_ready(explicit: bool | None) -> bool:
+    """True iff caller has a live, trusted, accepting `coord.sock` for Phase 2C Core NATS RPC."""
+    if explicit is not None:
+        return bool(explicit)
+    import socket  # noqa: PLC0415
+    import stat  # noqa: PLC0415
+
+    try:
+        import ade_fleet_state as _fs  # noqa: PLC0415
+
+        sock_path = _fs.resolve_coord_sock()
+        if sock_path is None:
+            return False
+        pst = os.lstat(sock_path.parent)
+        if stat.S_ISLNK(pst.st_mode) or not stat.S_ISDIR(pst.st_mode) or pst.st_uid != os.geteuid():
+            return False
+        sst = os.lstat(sock_path)
+        if stat.S_ISLNK(sst.st_mode) or not stat.S_ISSOCK(sst.st_mode) or sst.st_uid != os.geteuid():
+            return False
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.settimeout(0.2)
+            sock.connect(str(sock_path))
+            return True
+        finally:
+            sock.close()
+    except Exception:  # noqa: BLE001 - fail closed when daemon is stopped or socket is stale
+        return False
+
+
 def filter_candidate_hosts(
     snapshot: dict[str, Any],
     *,
@@ -395,6 +511,7 @@ def filter_candidate_hosts(
     repo_private: bool | None = True,
     online_server_ids: set[str] | None = None,
     extra_reserved_by_host: dict[str, int] | None = None,
+    caller_rpc_ready: bool | None = None,
     now_ts: float | None = None,
 ) -> tuple[list[tuple[dict[str, Any], dict[str, Any], str]], dict[str, list[str]]]:
     """Return `(eligible_list, rejected_reasons)` where each eligible item is `(host_cfg, beacon, tier)`."""
@@ -438,12 +555,22 @@ def filter_candidate_hosts(
             elif srv_id not in online_server_ids:
                 reasons.append("peer_offline")
 
-        # Phase 1B launch transport gate: Linux-origin (vps-hub) stays local until Phase 2 Core NATS RPC.
+        # Phase 1B / 2C launch transport gate: Linux-origin (vps-hub) stays local unless the target beacon
+        # advertises `rpc_exec_ready: true` AND caller has live Core NATS RPC (`coord.sock`).
+        beacon_for_transport = beacons.get(name) if isinstance(beacons.get(name), dict) else {}
         if not is_local:
             if c_os != "macos":
-                reasons.append("no_phase1_transport_from_linux")
+                if not (
+                    beacon_for_transport.get("rpc_exec_ready") is True
+                    and _resolve_caller_rpc_ready(caller_rpc_ready)
+                ):
+                    reasons.append("no_phase1_transport_from_linux")
             elif not (hcfg.get("ssh_alias") or hcfg.get("ssh_target")):
-                reasons.append("missing_ssh_alias")
+                if not (
+                    beacon_for_transport.get("rpc_exec_ready") is True
+                    and _resolve_caller_rpc_ready(caller_rpc_ready)
+                ):
+                    reasons.append("missing_ssh_alias")
 
         host_os = str(hcfg.get("os") or "").lower()
         if required_os != "any" and host_os != required_os.lower():
@@ -518,6 +645,15 @@ def _check_local_constraints(
     return violations
 
 
+def _over_load_ceiling(reasons: list[str] | None) -> bool:
+    """True when a host's rejection reasons say its beacon refused new workers for load."""
+    for r in reasons or []:
+        head, _, tail = str(r).partition(":")
+        if head == "admit_workers_refused" and "load" in {x.strip() for x in tail.split(",")}:
+            return True
+    return False
+
+
 def _local_fallback_placement(
     *,
     chost: str,
@@ -532,8 +668,24 @@ def _local_fallback_placement(
     selected_model: str | None = None,
 ) -> HostPlacement:
     rej = dict(rejected or {})
+    over = _over_load_ceiling(rej.get(chost))
     violations = _check_local_constraints(local_hcfg, caller_os, eff_os, required_caps)
     eff_reason = reason
+    if over:
+        # Every other host was ruled out and the caller's own host is over its load ceiling too:
+        # placing the worker here is the pile-on the ceiling exists to stop. Queue or refuse instead.
+        return HostPlacement(
+            target_host=chost,
+            target_server_id=local_srv,
+            is_remote=False,
+            host_tier="deferred",
+            host_reason=f"all_hosts_over_load_ceiling_defer({reason})",
+            host_candidates_rejected=rej,
+            selected_service=selected_service,
+            selected_model=selected_model,
+            constraint_warnings=violations,
+            deferred=True,
+        )
     if violations:
         eff_reason = f"{reason};constraint_unsatisfied:{','.join(violations)}"
         existing = list(rej.get(chost) or [])
@@ -568,6 +720,8 @@ def select_host_for_slice(
     mcp_profile: str | None = None,
     online_server_ids: set[str] | None = None,
     extra_reserved_by_host: dict[str, int] | None = None,
+    repo_name: str | None = None,
+    caller_rpc_ready: bool | None = None,
     now_ts: float | None = None,
 ) -> HostPlacement:
     """Jointly pick `(service, host)` honoring frontier pool primacy and `max_host_rank_tradeoff`."""
@@ -611,6 +765,7 @@ def select_host_for_slice(
         repo_private=repo_private,
         online_server_ids=online_server_ids,
         extra_reserved_by_host=extra_reserved_by_host,
+        caller_rpc_ready=caller_rpc_ready,
         now_ts=now_ts,
     )
 
@@ -642,7 +797,14 @@ def select_host_for_slice(
             if not ok_p:
                 rejected.setdefault(hcfg["name"], []).append(why_p)
                 continue
-            cap = _capacity_score(beacon, hcfg, extra_reserved=extra_map.get(hcfg["name"], 0))
+            cap = _capacity_score(
+                beacon,
+                hcfg,
+                warm_repo=_has_warm_repo(beacon, repo_name),
+                extra_reserved=extra_map.get(hcfg["name"], 0),
+                kind=kind,
+                required_caps=required_caps,
+            )
             (t1 if tier == "non-interactive" else t2).append((cap, hcfg, beacon))
         if t1:
             t1.sort(key=lambda x: (-x[0], x[1]["name"]))
@@ -704,7 +866,14 @@ def select_host_for_slice(
             )
             if not ok_p:
                 continue
-            cap = _capacity_score(beacon, hcfg, extra_reserved=extra_map.get(hcfg["name"], 0))
+            cap = _capacity_score(
+                beacon,
+                hcfg,
+                warm_repo=_has_warm_repo(beacon, repo_name),
+                extra_reserved=extra_map.get(hcfg["name"], 0),
+                kind=kind,
+                required_caps=required_caps,
+            )
             entry = (plan_order, rank, -cap, cand, hcfg)
             (tier1_pairs if tier == "non-interactive" else tier2_pairs).append(entry)
 

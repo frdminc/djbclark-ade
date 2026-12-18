@@ -116,7 +116,7 @@ def test_tracked_fleet_toml_defaults_and_no_hosts():
     assert cfg.profiles["interactive"]["admit_per_core"] == 2.5
     assert cfg.profiles["interactive"]["boost_per_core"] == 2.5
     assert cfg.profiles["interactive"]["gui_hog"] is True
-    assert cfg.profiles["headless"]["admit_per_core"] == 5.0
+    assert cfg.profiles["headless"]["admit_per_core"] == 2.0
     assert cfg.profiles["headless"]["gui_hog"] is False
     assert "*credentials*" in cfg.sync_deny_patterns
     assert ".env" in cfg.sync_deny_patterns
@@ -134,7 +134,7 @@ def test_overlay_merges_hosts_profiles_and_sync_deny(tmp_path: Path):
     assert cfg.host_by_name("dann").excluded is True
     assert cfg.host_by_server_id("srv_VPS_TEST").cgroup_slice == "agents.slice"
     assert cfg.profiles["headless"]["bg_cpus"] == 6
-    assert cfg.profiles["headless"]["admit_per_core"] == 5.0
+    assert cfg.profiles["headless"]["admit_per_core"] == 2.0
     assert "*.custom-secret" in cfg.sync_deny_patterns
     assert "*credentials*" in cfg.sync_deny_patterns
 
@@ -296,6 +296,21 @@ def test_repo_fleet_config_rejects_bad_values(tmp_path: Path, body: str, match: 
     (repo / ".ade" / "fleet.toml").write_text(body, encoding="utf-8")
     with pytest.raises(fc.FleetConfigError, match=match):
         fc.load_repo_fleet_config(repo)
+
+
+def test_frontier_nats_ledger_config_default_and_overlay(tmp_path: Path):
+    base = fc.load_fleet_config(root=REPO, include_overlay=False)
+    assert base.frontier_nats_ledger is False
+    assert base.to_dict()["fleet"]["frontier_nats_ledger"] is False
+
+    ov_ok = _write_overlay(tmp_path / "ok.toml", "[fleet]\nfrontier_nats_ledger = true\n")
+    merged = fc.load_fleet_config(root=REPO, overlay_path=ov_ok)
+    assert merged.frontier_nats_ledger is True
+
+    ov_bad = _write_overlay(tmp_path / "bad.toml", '[fleet]\nfrontier_nats_ledger = "yes"\n')
+    with pytest.raises(fc.FleetConfigError, match="frontier_nats_ledger must be a boolean"):
+        fc.load_fleet_config(root=REPO, overlay_path=ov_bad)
+
 
 
 def test_repo_fleet_config_rejects_symlinks(tmp_path: Path):

@@ -13,10 +13,24 @@ import ade_fleet_exec  # noqa: E402
 
 
 def main() -> int:
-    if len(sys.argv) > 1 and sys.argv[1] == "--protocol-version":
+    argv = sys.argv[1:]
+    if argv and argv[0] == "--protocol-version":
         print("1")
         return 0
-    return ade_fleet_exec.handle_exec_stream(sys.stdin)
+    shadow_lock_fd: int | None = None
+    idx = 0
+    while idx < len(argv):
+        if argv[idx] == "--shadow-lock-fd" and idx + 1 < len(argv):
+            try:
+                shadow_lock_fd = int(argv[idx + 1])
+            except ValueError:
+                print(f"ade-fleet-exec: invalid --shadow-lock-fd {argv[idx + 1]!r}", file=sys.stderr)
+                return 2
+            idx += 2
+            continue
+        print(f"ade-fleet-exec: unexpected argument {argv[idx]!r}", file=sys.stderr)
+        return 2
+    return ade_fleet_exec.handle_exec_stream(sys.stdin, shadow_lock_fd=shadow_lock_fd)
 
 
 if __name__ == "__main__":

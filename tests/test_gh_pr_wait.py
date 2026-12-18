@@ -1341,7 +1341,11 @@ def test_supervised_abbreviated_flag_and_single_url_inference(tmp_path):
         ],
     }
     env, log_path = make_env(tmp_path, cfg, extra_env={"DEADLINE_BIN": str(fake_deadline)})
-    r = run_wait(["--time", "99", "99", "--delete-on-exit", "--safety-interval", "300", "--json"], env)
+    r = run_wait(
+        ["--time", "99", "99", "--delete-on-exit", "--safety-interval", "300",
+         "--no-auto-rerun", "--no-cancel-superseded", "--json"],
+        env,
+    )
     assert r.returncode == 0, r.stderr
     assert json.loads(r.stdout)["pr_url"] == "https://github.com/djbclark/inferred/pull/99"
     assert sum(1 for e in read_log(log_path) if e["op"] == "pr_view_url") == 1
@@ -1349,6 +1353,7 @@ def test_supervised_abbreviated_flag_and_single_url_inference(tmp_path):
     inner = dl_argv[dl_argv.index("--") + 1:]
     assert inner[1] == "https://github.com/djbclark/inferred/pull/99"
     assert "--delete-on-exit" in inner
+    assert "--no-auto-rerun" in inner and "--no-cancel-superseded" in inner
     assert "--timeout" in inner and inner[inner.index("--timeout") + 1].endswith("s")
 
 

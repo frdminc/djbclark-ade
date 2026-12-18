@@ -6,6 +6,7 @@
     load-watch incidents [-n N]             the incident ledger, newest last
     load-watch ack ID "what you did"        the agent's answer to a brief (recorded in the ledger)
     load-watch ci list|check DIR|rm DIR       the CI-first decisions `bg` reads
+    load-watch ci status DIR [--json]         the decision `bg` would act on, labelled explicit|implicit|none (exit 0 even when undecided)
     load-watch ci decide DIR ci "CI CMD"|local "why"|pending "note"   (`local` and `pending` need djbclark's approval: Allow dialog + Touch ID)
     load-watch ci record DIR --job NAME --platform macos|linux|other --attempt ID --result failure|cancelled|success|slow
     load-watch ci route DIR --job NAME --platform macos|linux|other [--slow] [--branch REF]
@@ -48,7 +49,7 @@ work is never pinned on a daemon or shell above the agent; a process that joins 
 goes to the operator with its process line, even when another agent was told in the same sample. No `paseo`, a failed
 `paseo ls` or an attribution crash is an operator notice too ("could not name the agent"), never an exception that stops
 the sampler. For each agent above LW_MIN_CORES (1.5) cores it writes a brief,
-sends the agent one line naming it (`paseo send --no-wait --json --behavior steer`, its `.status` read, never the exit
+sends the agent one line naming it (`paseo send --no-wait --json --behavior queue`, its `.status` read, never the exit
 code: `sent` is delivered, `queued` is logged "queued, not delivered"), and sends one hermes-ping (with a ready
 `paseo run --provider cursor/default …` line for a fixer unless the line was `sent`). An agent or repo is not told again
 for LW_COOLDOWN_H (6) hours (by agent, and by the repos its processes worked in). The brief names the
@@ -76,11 +77,11 @@ Load watcher (djbclark, 2026-10-20): `watcher set` registers one Paseo agent (`-
 reached by `paseo send`. Every incident, every sustained load no agent explains or several could, and every guard trip
 is also sent to it, with one paragraph saying what to do (WATCHER_HOWTO, which replaced the load watcher's role skill on 2026-11-06),
 so an agent with a model investigates. One record (watcher.json): `set` replaces the last watcher and tells it so. A
-record from before 2026-11-06 with the relay channel reaches nobody: `watcher show` says so (exit 1); re-register. A
-send that is not `sent` is stamped `last_fail`, never fatal (2026-10-23: a send that fails with the exact code
+record from before 2026-11-06 with the relay channel reaches nobody: `watcher show` says so (exit 1); re-register.
+Queued notices are stamped `last_queued`, and failed sends are stamped `last_fail`, never fatal (2026-10-23: a send that fails with the exact code
 DAEMON_UNREACHABLE, DAEMON_CONNECTION_LOST, DAEMON_NOT_READY or DAEMON_NOT_RUNNING, a daemon restart, is retried twice,
 5 s apart, inside 30 s, and once one send has given up the rest of that process make one attempt each; any other
-failure gets one attempt); the watcher is skipped for an incident only when it is the blamed agent and the line was `sent`.
+failure gets one attempt); the watcher is skipped for an incident only when it is the blamed agent and the original notice was accepted.
 Unexplained sustained load reaches the watcher at most hourly (WATCHER_NOCPU_S), Hermes every LW_COOLDOWN_H.
 
 Compressor churn (2026-10-23, djbclark's memory-thrash follow-up): `admit` only refuses to START work while the
@@ -122,7 +123,9 @@ That row is time-limited: its text starts `[ticket ID]` (the ticket that recorde
 Otherwise, for the exact same non-glob, non-`ci`-override `local` scope, an open sudo-ask approval window (`approval-gate check --gate load-watch-ci-local`, exit 0 with valid `ttl >= 1` and `expires_epoch > now`; binary from `ADE_APPROVAL_GATE_BIN` or `~/.local/bin/approval-gate`, fail closed; 2026-11-23) also stands in for the dialog (logged `lw-local-approval-window`). That row is time-limited too: its text starts `[window <expires_epoch>] `, `ci check` treats it as undecided once `now >= expires_epoch` or `approval-gate check` no longer succeeds (expired or revoked), and editing its note cannot promote it to permanent. Any fallback dialog runs `sudo-ask --no-window -k` (failing closed if an older `sudo-ask` rejects `--no-window`), so excluded or fail-closed decisions never silently bypass via `--gate sudo-ask`.
 `pending`: runs here but `bg` reminds the agent to investigate (repos seeded from 7 days of `bg` use); recording one is gated exactly like `local`
 (operator, 2026-11-15; an existing row of the same mode only changes its note; `ci` is never gated).
-No row: `bg` refuses (exit 3) until the agent investigates offloading (GitHub runners: `forgejo-ci` skill section 6 item 6) and decides.
+Linux without sudo-ask (operator, 2026-12-17: "Make load-watch accept CI-only on Linux"): a host that is not macOS AND has no `sudo-ask` (PATH or `~/.local/bin`) can never record `local` or `pending`, so an
+undecided directory there counts as decided `ci` (implicit: `ci check` prints `ci TAB <reason> TAB implicit:DIR`; `ci status DIR [--json]` says `source: implicit`); an explicit row, `ci` or not, still wins; macOS is unchanged; `LW_LINUX_CI_DEFAULT=1|0` forces it for tests. `ci decide ... local|pending` there exits 1 and says CI is the default.
+No row (macOS, or a host with `sudo-ask`): `bg` refuses (exit 3) until the agent investigates offloading (GitHub runners: `forgejo-ci` skill section 6 item 6) and decides.
 A git worktree or cow pasture with no row of its own takes its main repo's row; a key ending in `/*`
 covers every repo under that directory. Older 3-column rows (repo, CI command, date) read as `ci`.
 Admission (operator, 2026-10-19): `admit` is the dispatcher-facing predicate a launcher calls before it
@@ -257,7 +260,7 @@ def resolve_bgrun_bin(home=None):
     found = _ops_paths.find_trusted_bgrun(home=h)
     if found is not None:
         return found
-    return h / "ops/site-private-djbclark/bin/bgrun"
+    return h / ".local/bin/bgrun"
 
 
 BGRUN_BIN = resolve_bgrun_bin()  # `bgrun approve-local check DIR`: is a live any-command Touch-ID ticket covering DIR
@@ -582,7 +585,8 @@ if _BIN_DIR not in sys.path:
 import ade_paseo_client as paseo_client  # noqa: E402
 
 
-DELIVERED = ("sent", "completed")  # `paseo send` .status words that mean the line arrived; `queued` does not
+DELIVERED = ("sent", "completed")
+ACCEPTED = (*DELIVERED, "queued")
 
 
 def paseo_cli():
@@ -905,6 +909,7 @@ def work_repos(g, session_top, parent, cmds):
     out = sorted(repos.values(), key=lambda r: -r["cores"])
     for r in out:
         r["ci"] = decision(r["top"], rows)[1]
+        r["ci_implicit"] = r["ci"] is None and implicit_ci_default()  # no row, but this host treats undecided as `ci` (the brief says so)
         r["remote"] = forgejo_remote(r["top"])
     return {"repos": out, "unmapped": round(unmapped, 2), "guess": guess}
 
@@ -1019,6 +1024,47 @@ def decision(top, rows):
     return "", None
 
 
+LINUX_CI_DEFAULT_REASON = "linux host without sudo-ask: CI-first by default (operator 2026-12-17)"
+
+
+def implicit_ci_default():
+    """True on a host where an undecided directory counts as decided `ci` (operator, 2026-12-17: "Make load-watch accept CI-only on Linux").
+    `local` and `pending` need `sudo-ask` (Allow dialog + Touch ID), which is Mac-only, so a host that is not macOS AND has no `sudo-ask`
+    (not on PATH, not at ~/.local/bin/sudo-ask) can never record one; the prompt for them was a dead end. `LW_LINUX_CI_DEFAULT=1|0`
+    forces it on or off (tests); anything else means detect. macOS never takes the default by detection."""
+    forced = os.environ.get("LW_LINUX_CI_DEFAULT", "")
+    if forced in ("0", "1"):
+        return forced == "1"
+    if sys.platform == "darwin":
+        return False
+    return shutil.which("sudo-ask") is None and not (SUDO_ASK.is_file() and os.access(SUDO_ASK, os.X_OK))
+
+
+def ci_effective(top, rows):
+    """(key, row, source) deciding `top` for `bg`: source `explicit` (a recorded, still valid row; wins over everything), `implicit` (no usable row and
+    `implicit_ci_default()`: key `implicit:<top>`, row `["ci", LINUX_CI_DEFAULT_REASON]`) or `none` (undecided: key "", row None). A `local` row whose ticket or
+    approval window has lapsed is treated as no row (stderr says so), so on a Mac it is undecided and on such a Linux host it is the implicit `ci`."""
+    key, row = decision(top, rows)
+    if row is not None:
+        # a ticket row needs a live ticket over the directory being run (a linked worktree may sit outside the ticket's scope) and over the row's own key
+        if row[0] == "local" and TICKET_ROW.match(row[1]) and (live_bgrun_ticket(top) is None or (key != top and live_bgrun_ticket(key) is None)):
+            print(f"load-watch: the `local` decision for {key} was recorded under a bgrun approval ticket, and no live ticket covers {top} now (expired or "
+                  "revoked); treating it as undecided", file=sys.stderr)
+            row = None
+        # a window row lasts only until its recorded expires_epoch AND while the approval window remains open (so revocation invalidates it too)
+        elif row[0] == "local" and (wm := WINDOW_ROW.match(row[1])):
+            win_exp = int(wm.group(1))
+            if now() >= win_exp or approval_gate_covers(APPROVAL_GATE_NAME) is None:
+                print(f"load-watch: the `local` decision for {key} was recorded under an approval window (expires {win_exp}), and that window is no longer "
+                      "open (expired or revoked); treating it as undecided", file=sys.stderr)
+                row = None
+    if row is not None:
+        return key, row, "explicit"
+    if implicit_ci_default():
+        return f"implicit:{top}", ["ci", LINUX_CI_DEFAULT_REASON], "implicit"
+    return "", None, "none"
+
+
 def repo_line(r):
     """One repo's Forgejo remote, CI decision and whether it ran under bg."""
     where = (f"It has a Forgejo remote: `{r['remote']}` (MIT/SIPB CI)." if r["remote"] else
@@ -1036,6 +1082,8 @@ def repo_line(r):
             and not r["rule"] else "." if r["bg_cores"] else ", which refuses builds there; something bypassed it.")
     elif mode:
         verdict = f"Decision: `{mode}` ({text}). {ran}."
+    elif r.get("ci_implicit"):
+        verdict = f"No recorded CI decision, but this host treats an undecided repo as `ci` (implicit, CI-first by default). {ran}."
     else:
         verdict = f"No CI decision yet. {ran}."
     return f"{where} {verdict}"
@@ -1108,7 +1156,7 @@ Written {stamp()} by `~/src/djbclark-ade/bin/load-watch` (no model). Load was {l
    wrapper that pushes `ci/run/<slug>` to free GitHub runners; Forgejo/Hyades only for MIT/SIPB work).
 3. Pushing branches to a repo djbclark does not own, or creating a Forgejo repo, is outward-facing: ask
    djbclark first (one AskUserQuestion, or hermes-ping if no one is watching your session). Light work that
-   cannot move (a single small test file) goes through `~/ops/site-private/bin/bgrun` instead.
+   cannot move (a single small test file) goes through `~/.local/bin/bgrun` instead.
 {step4}
 5. If you are a fresh agent dispatched on this brief, the session that ran the work is gone: djbclark
    dispatched you after agreeing to a CI copy, so steps 2-4 are yours.
@@ -1165,7 +1213,7 @@ WATCHER_HOWTO = (
     "| head -20` and `/usr/bin/top -l 2 -s 5 -o cpu -n 20` by full path, since some agent shells shadow ps and top; "
     "`~/src/djbclark-ade/bin/load-watch status`, `incidents -n 5`, and `admit --json` for memory churn and free memory). "
     "Map a heavy process to its Paseo agent by working directory (`paseo ls -g --background --json`, `paseo agent inspect ID`); if it was "
-    "not told and a fresh `paseo agent inspect ID --json` reads `Status` idle, `Archived: false` and no pending permissions, send it one line with `paseo send --no-wait --json ID \"...\"` and read `.status` (`queued` is not delivered); "
+    "not told and a fresh `paseo agent inspect ID --json` reads `Status` idle, `Archived: false` and no pending permissions, send it one line with `paseo send --no-wait --json --behavior queue ID \"...\"` and read `.status` (`queued` is not delivered); "
     "a running one is listed for djbclark, not messaged. "
     "Load without CPU is processes stuck in state U, swap, or a pile at background priority. Never kill, stop or throttle "
     "another agent's or djbclark's work without his yes: steer future runs to CI (`load-watch ci decide`), guard a "
@@ -1175,9 +1223,8 @@ WATCHER_HOWTO = (
     "`bin/ade-tidy prune`), never archive, or ask about archiving, an agent with no `ade.lead` label (list it), and ask a worker's current owning lead "
     "(succession ledger; `paseo agent inspect ID --json` reads `Archived: false`, `Status` idle, no pending card; at most one "
     "message per lead per hour) to archive it, ending `Please reply: ack <your id>`. Send (to a blamed agent or a lead) only "
-    "from a Paseo session with `$PASEO_AGENT_ID` set, plain `--no-wait`, never `--behavior`: a sourceless send interrupts, and "
-    "any send to a running agent can replace its turn (steer falls back to interrupt) while every sourced message clears pending "
-    "permissions, so send only when a fresh `paseo agent inspect ID --json` reads `Status` idle, `Archived: false` and no pending "
+    "from a Paseo session with `$PASEO_AGENT_ID` set, using `--no-wait --behavior queue`. "
+    "Send only when a fresh `paseo agent inspect ID --json` reads `Status` idle, `Archived: false` and no pending "
     "permissions; a running blamed agent is listed for djbclark, not messaged. "
     "Dann (`techno-euphora`) is self-sufficient and runs its own watchers: step in on Dann agents only if Dann's own "
     "watchers cannot fix the problem, and coordinate with them. "
@@ -1250,8 +1297,7 @@ def send_status(r):
 
 
 def paseo_send(w, text):
-    """One line into a Paseo agent: `paseo send --no-wait --json --behavior steer -- ID TEXT` (steer, so a running turn
-    takes it without being torn down; `--` so text starting with `-` is never read as an option). Returns the `.status`
+    """One line into a Paseo agent: `paseo send --no-wait --json --behavior queue -- ID TEXT` (the daemon holds it while a turn runs). Returns the `.status`
     word: `sent` (delivered), `queued` (accepted for delivery after two quiet seconds: logged "queued, not delivered"),
     another status word, "unknown" (exit 0 and no readable status), or "failed" (no `paseo`, an error, a timeout). Retries up
     to SEND_RETRIES times, SEND_RETRY_PAUSE_S apart and inside SEND_RETRY_BUDGET_S, but only when the failure's error code
@@ -1283,7 +1329,7 @@ def paseo_send(w, text):
                 resolved_host = target_host
             if resolved_host:
                 host_args = ["--host", resolved_host]
-        argv = [cli, *host_args, "send", "--no-wait", "--json", "--behavior", "steer", "--", w["target"], text]
+        argv = [cli, *host_args, "send", "--no-wait", "--json", "--behavior", "queue", "--", w["target"], text]
         try:
             left = 60 if attempt == 0 else min(60.0, SEND_RETRY_BUDGET_S - (time.monotonic() - started))
             r = subprocess.run(argv, capture_output=True, text=True, timeout=max(left, 1.0), env=env, check=False)
@@ -1308,8 +1354,8 @@ def send_to(w, text):
 
 
 def tell_watcher(text, dry, skip=()):
-    """Tell the registered watcher, unless it is one of `skip` (the blamed session already got the brief).
-    Returns True/False for sent or failed, None when there is no watcher or it was skipped."""
+    """Tell the registered watcher unless it already has an accepted incident notice.
+    Returns Paseo's status, or None when there is no watcher or it was skipped."""
     w = watcher()
     if not w or w["target"] in skip:
         return None
@@ -1317,11 +1363,11 @@ def tell_watcher(text, dry, skip=()):
         print(f"watcher {w['channel']} {w['target']}: {text}")
         return None
     st = paseo_send(w, f"load-watch, to the load watcher: {text} {WATCHER_HOWTO}")
-    ok = st in DELIVERED
-    w["last_ok" if ok else "last_fail"] = stamp()
+    stamp_key = {"sent": "last_ok", "completed": "last_ok", "queued": "last_queued"}
+    w[stamp_key.get(st, "last_fail")] = stamp()
     save_watcher(w)
     log(f"watcher {w['target']} " + ("queued, not delivered" if st == "queued" else st))
-    return ok
+    return st
 
 
 def _retiring_tab_name(name):
@@ -1390,6 +1436,7 @@ def cmd_watcher(a):
         print(json.dumps(w, indent=1) if a.json else
               f"{w['channel']} {w['target']} ({w.get('name') or '-'}, cwd {w.get('cwd') or '-'}) since {w.get('since')}"
               + (f"; last told {w['last_ok']}" if w.get("last_ok") else "")
+              + (f"; last queued {w['last_queued']}" if w.get("last_queued") else "")
               + (f"; last failed {w['last_fail']}" if w.get("last_fail") else ""))
         return 0
     if a.op == "clear":
@@ -1410,7 +1457,7 @@ def cmd_watcher(a):
         st = paseo_send(w, a.target or "load-watch test: this agent is the registered load watcher.")
         print({"sent": "sent to", "completed": "sent to", "queued": "queued, not delivered, for"}.get(
             st, f"could not reach ({st})") + f" {w['channel']} {w['target']}")
-        return 0 if st in (*DELIVERED, "queued") else 1
+        return 0 if st in ACCEPTED else 1
     # set: from --paseo, else this process's own Paseo agent
     target = a.paseo or os.environ.get("PASEO_AGENT_ID")
     if not target:
@@ -1431,7 +1478,7 @@ def cmd_watcher(a):
         else:
             if retire_st == "renamed":
                 print(f"renamed old watcher tab to {retire_detail}")
-            told = send_to(
+            stand_down = paseo_send(
                 w,
                 f"load-watch: you are no longer the load watcher; {new['name'] or target} took over at "
                 f"{new['since']}. Stop any load-watch follow-up you were running. Check whether anything else "
@@ -1439,7 +1486,10 @@ def cmd_watcher(a):
                 f"before archiving (or have the lead archive); if you still handle other ongoing watch "
                 f"functions, rename your tab to briefly describe them.",
             )
-            print(f"{'told' if told else 'could not reach'} the old watcher")
+            if stand_down == "queued":
+                print("queued the stand-down message for the old watcher")
+            else:
+                print(f"{'told' if stand_down in DELIVERED else 'could not reach'} the old watcher")
     return 0
 
 
@@ -2004,7 +2054,9 @@ def _power_env_threshold(primary, fallback, default):
 
 
 def power_min_ac_watts():
-    """Minimum AC adapter wattage (default 90 W; 0 disables; env LOAD_WATCH_MIN_AC_WATTS)."""
+    """Advisory AC adapter wattage threshold (default 90 W; 0 disables; env LOAD_WATCH_MIN_AC_WATTS).
+    Surfaced as a diagnostic warning on healthy hosts and included in power-starved reasons only when
+    corroborated by low battery, battery falling/discharging on AC, or withheld cores."""
     return _power_env_threshold("LOAD_WATCH_MIN_AC_WATTS", "LW_MIN_AC_WATTS", float(POWER_MIN_AC_WATTS_DEFAULT))
 
 
@@ -2211,8 +2263,10 @@ def track_falling_on_ac(has_battery, source, battery_pct, battery_state, t=None,
 def evaluate_power(info, ncpu, *, min_ac_watts=None, min_batt_pct=None, gate_enabled=True):
     """Evaluate measured power fields against thresholds and produce reasons + human summary."""
     ncpu = max(1, int(ncpu or 1))
-    min_w = power_min_ac_watts() if min_ac_watts is None else float(min_ac_watts)
-    min_b = power_min_batt_pct() if min_batt_pct is None else float(min_batt_pct)
+    raw_min_w = power_min_ac_watts() if min_ac_watts is None else min_ac_watts
+    raw_min_b = power_min_batt_pct() if min_batt_pct is None else min_batt_pct
+    min_w = float(raw_min_w) if _num(raw_min_w) and raw_min_w >= 0 else float(POWER_MIN_AC_WATTS_DEFAULT)
+    min_b = float(raw_min_b) if _num(raw_min_b) and raw_min_b >= 0 else float(POWER_MIN_BATT_PCT_DEFAULT)
     has_battery = bool(info.get("has_battery"))
     ac_attached = info.get("ac_attached")
     wattage_w = info.get("wattage_w")
@@ -2226,26 +2280,46 @@ def evaluate_power(info, ncpu, *, min_ac_watts=None, min_batt_pct=None, gate_ena
     full_mask = info.get("full_mask", (1 << ncpu) - 1)
     cores_withheld = bool(info.get("cores_withheld"))
 
-    reasons = []
-    details = []
-    if has_battery and (ac_attached or source == "ac") and wattage_w is not None and min_w > 0 and wattage_w < min_w:
-        reasons.append("low_watts")
-        details.append(f"adapter {wattage_w}W < {int(min_w) if min_w.is_integer() else min_w:g}W")
-    if has_battery and battery_pct is not None and min_b > 0 and battery_pct < min_b:
-        reasons.append("low_battery")
+    stress_reasons = []
+    stress_details = []
+    if has_battery and _num(battery_pct) and min_b > 0 and battery_pct < min_b:
+        stress_reasons.append("low_battery")
         state_str = f" {battery_state}" if battery_state else ""
-        details.append(f"battery {battery_pct}%{state_str} < {int(min_b) if min_b.is_integer() else min_b:g}%")
+        stress_details.append(f"battery {battery_pct}%{state_str} < {int(min_b) if min_b.is_integer() else min_b:g}%")
     if falling_on_ac:
-        reasons.append("falling_on_ac")
-        if battery_state == "discharging" and battery_pct is not None:
-            details.append(f"battery {battery_pct}% discharging on AC")
-        elif ac_peak_pct is not None and battery_pct is not None:
-            details.append(f"battery falling on AC ({ac_peak_pct}%->{battery_pct}%)")
+        stress_reasons.append("falling_on_ac")
+        if battery_state == "discharging" and _num(battery_pct):
+            stress_details.append(f"battery {battery_pct}% discharging on AC")
+        elif _num(ac_peak_pct) and _num(battery_pct):
+            stress_details.append(f"battery falling on AC ({ac_peak_pct}%->{battery_pct}%)")
         else:
-            details.append("battery falling on AC")
+            stress_details.append("battery falling on AC")
     if cores_withheld and rec_cores is not None:
-        reasons.append("cores_withheld")
-        details.append(f"recommended cores {rec_cores}/{ncpu} (mask {rec_mask}/{full_mask})")
+        stress_reasons.append("cores_withheld")
+        stress_details.append(f"recommended cores {rec_cores}/{ncpu} (mask {rec_mask}/{full_mask})")
+
+    low_watts = (
+        has_battery
+        and (ac_attached or source == "ac")
+        and _num(wattage_w)
+        and min_w > 0
+        and wattage_w < min_w
+    )
+    low_watts_detail = (
+        f"adapter {wattage_w}W < {int(min_w) if min_w.is_integer() else min_w:g}W"
+        if low_watts else ""
+    )
+    warnings = ["low_watts"] if low_watts else []
+
+    # Low adapter wattage alone (e.g. a 60W USB-C PD charger keeping a Mac at 100% with all cores
+    # active) is advisory context, not power starvation. Only refuse power-starved when corroborated
+    # by actual stress (low_battery, falling_on_ac, or cores_withheld).
+    if stress_reasons:
+        reasons = (["low_watts"] if low_watts else []) + stress_reasons
+        details = ([low_watts_detail] if low_watts_detail else []) + stress_details
+    else:
+        reasons = []
+        details = []
 
     out = dict(info)
     out.update(
@@ -2254,6 +2328,8 @@ def evaluate_power(info, ncpu, *, min_ac_watts=None, min_batt_pct=None, gate_ena
         power_starved=bool(reasons),
         reasons=reasons,
         summary=", ".join(details),
+        warnings=warnings,
+        warning_summary=low_watts_detail,
         gate_enabled=bool(gate_enabled),
         min_ac_watts=int(min_w) if min_w.is_integer() else min_w,
         min_batt_pct=int(min_b) if min_b.is_integer() else min_b,
@@ -2283,6 +2359,8 @@ def power_healthy_default(ncpu=None, gate_enabled=True):
         "power_starved": False,
         "reasons": [],
         "summary": "",
+        "warnings": [],
+        "warning_summary": "",
         "gate_enabled": bool(gate_enabled),
         "min_ac_watts": int(power_min_ac_watts()) if power_min_ac_watts().is_integer() else power_min_ac_watts(),
         "min_batt_pct": int(power_min_batt_pct()) if power_min_batt_pct().is_integer() else power_min_batt_pct(),
@@ -2351,7 +2429,7 @@ def power_public_dict(power):
         return None
     keys = ("ac_attached", "wattage_w", "source", "has_battery", "battery_pct", "battery_state",
             "falling_on_ac", "recommended_cores", "recommended_mask", "full_mask", "cores_withheld",
-            "power_starved", "reasons", "summary", "gate_enabled")
+            "power_starved", "reasons", "summary", "warnings", "warning_summary", "gate_enabled")
     return {k: power.get(k) for k in keys if k in power}
 
 
@@ -2377,6 +2455,8 @@ def format_power_status(power, ncpu):
     if power.get("power_starved"):
         flag = "POWER-STARVED" if power.get("gate_enabled", True) else "POWER-STARVED [gate disabled]"
         line += f" — {flag} ({power.get('summary') or ', '.join(power.get('reasons') or [])})"
+    elif power.get("warning_summary"):
+        line += f" (advisory: {power['warning_summary']})"
     return line
 
 
@@ -2451,7 +2531,9 @@ def resolve_active_profile(st=None, now_ts=None):
 
 
 def _list_live_agents_for_fleet():
-    """Single Paseo agent listing reused for both `running_agents` and `active_frontier_agents`."""
+    """Single Paseo agent listing reused for `running_agents`, `running_agent_ids`, `active_frontier_agents`,
+    and pre-query `agent_census_ts_ms` (docs/fleet-load-distribution.md §XII.C.2)."""
+    census_ts_ms = int(time.time() * 1000)
     try:
         if _paseo_use_daemon():
             rows = paseo_client.PaseoClient(timeout=5).list_agents(
@@ -2461,23 +2543,27 @@ def _list_live_agents_for_fleet():
             r = subprocess.run([paseo_cli(), *PASEO_LS], capture_output=True, text=True, timeout=5, env=paseo_env(), check=False)
             rows = json.loads(r.stdout) if r.returncode == 0 else None
     except Exception:  # noqa: BLE001
-        return None, []
+        return None, [], [], census_ts_ms
     if not isinstance(rows, list):
-        return None, []
+        return None, [], [], census_ts_ms
     running = 0
+    running_ids = []
     frontier = []
     for row in rows:
         if not isinstance(row, dict) or row.get("status") not in LIVE_AGENT_STATUSES:
             continue
         running += 1
+        aid = row.get("id")
+        if isinstance(aid, str) and aid.strip() and len(running_ids) < 32:
+            running_ids.append(aid.strip())
         labels = row.get("labels") if isinstance(row.get("labels"), dict) else {}
         if labels.get("ade.kind") == "frontier" or labels.get("ade.launch_claim"):
             frontier.append({
-                "agent_id": row.get("id"),
+                "agent_id": aid,
                 "provider": row.get("provider"),
                 "launch_claim": labels.get("ade.launch_claim"),
             })
-    return running, frontier
+    return running, frontier, running_ids, census_ts_ms
 
 
 def fleet_beacon_tick(st, t, load1, ncpu, churn, prof, dry):
@@ -2512,8 +2598,14 @@ def fleet_beacon_tick(st, t, load1, ncpu, churn, prof, dry):
                     swapins_s = (cur_si - prev_si) / dt
     except ReadFailed:
         mem_avail = None
-    running, frontier_agents = _list_live_agents_for_fleet()
+    census_res = _list_live_agents_for_fleet()
+    if len(census_res) >= 4:
+        running, frontier_agents, running_agent_ids, census_ts_ms = census_res[:4]
+    else:
+        running, frontier_agents = census_res[:2]
+        running_agent_ids, census_ts_ms = [], int(t * 1000)
     reserved = reservations_active() if ADMIT_RESERVE_S > 0 else 0
+    reserved_ids = reservations_active_ids() if ADMIT_RESERVE_S > 0 else []
     catalog = fm.read_provider_catalog_cached(
         STATE_DIR, paseo_cli=paseo_cli(), paseo_env=paseo_env(), now_ts=t, non_blocking=True
     )
@@ -2527,7 +2619,10 @@ def fleet_beacon_tick(st, t, load1, ncpu, churn, prof, dry):
         pageins_s=pageins_s,
         swapins_s=swapins_s,
         running_agents=running,
+        running_agent_ids=running_agent_ids,
+        agent_census_ts_ms=census_ts_ms,
         reserved_agents=reserved,
+        reserved_reservation_ids=reserved_ids,
         active_frontier_agents=frontier_agents,
         catalog=catalog,
         cgroup_mem=cgroup_mem,
@@ -2706,14 +2801,15 @@ def cmd_sample(a):
                 path.write_text(brief(inc, g, work, load1, ncpu, power))
             delivery, ping = notify(inc, g, top, path, load1, ncpu, a.dry_run, power)
             watched = tell_watcher(ping.removeprefix("djbclark-ade: ") + ".", a.dry_run,
-                                   skip={s["id"]} if delivery in DELIVERED else ())
+                                   skip={s["id"]} if delivery in ACCEPTED else ())
             rec = {"id": inc, "t": stamp(t), "load1": round(load1, 1), "ncpu": ncpu, "cores": round(g["cores"], 2),
                    "agent": s.get("agent"), "session": s.get("name") or s["id"], "agent_id": s["id"],
                    "cwd": s.get("cwd"), "repo": top, "repo_guess": work["guess"],
                    "repos": [{k: r[k] for k in ("top", "cores", "bg_cores", "rule")} for r in work["repos"]],
                    "procs": sorted(g["procs"], key=lambda p: -p["cores"])[:8],
                    "relayed": delivery in DELIVERED, "delivery": delivery,
-                   "watcher_told": watched, "brief": str(path), "dry_run": a.dry_run}
+                   "watcher_told": watched in DELIVERED if watched is not None else None,
+                   "watcher_delivery": watched, "brief": str(path), "dry_run": a.dry_run}
             if power is not None:
                 rec["power"] = power_public_dict(power)
                 if power.get("recommended_cores") is not None:
@@ -3284,6 +3380,11 @@ def approve_local_decision(top, text, mode="local"):
     msg = f"load-watch ci decide: record {mode.upper()} (skip CI-first) for {top} because: {text}"
     if not (SUDO_ASK.is_file() and os.access(SUDO_ASK, os.X_OK)):
         local_approval_log(f"lw-{mode}-unavailable", top, text, mode)
+        if implicit_ci_default():  # a Linux host without sudo-ask: `local`/`pending` can never be recorded here, and the default is already `ci`
+            print(f"load-watch: a `{mode}` decision cannot be recorded on this host (no sudo-ask: no Allow dialog or Touch ID); nothing was recorded. "
+                  "CI-first is the default here: validate on CI, or record `ci` with the command that runs it on CI "
+                  f"(`load-watch ci decide {top} ci \"CMD\"`). Work that must run on the Mac is a Mac session's.", file=sys.stderr)
+            return False
         print(f"load-watch: recording a `{mode}` decision needs djbclark's approval (Allow dialog and Touch ID), and {SUDO_ASK} is missing or "
               "not executable, so nothing was recorded. Ask djbclark.", file=sys.stderr)
         return False
@@ -3358,7 +3459,7 @@ def cmd_ci(a):
             argv.append("--dry-run")
         return _ccf.main(argv)
     if not a.dir:
-        print("load-watch ci check|rm|decide needs DIR", file=sys.stderr)
+        print("load-watch ci check|status|rm|decide needs DIR", file=sys.stderr)
         return 2
     top = a.dir.rstrip("/") if a.dir.endswith("/*") else (git_top(a.dir) or os.path.realpath(a.dir))
     if a.op in ("record", "route"):
@@ -3410,22 +3511,18 @@ def cmd_ci(a):
         else:
             print("\t".join(map(str, ci_job_route(top, a.platform, a.job, a.slow, branch=a.branch))))
         return 0
-    if a.op == "check":  # bg: "mode<TAB>text<TAB>key", exit 1 when undecided
-        key, row = decision(top, rows)
+    if a.op in ("check", "status"):  # check, for bg: "mode<TAB>text<TAB>key", exit 1 when undecided; an implicit `ci` has key `implicit:DIR`
+        key, row, source = ci_effective(top, rows)
+        if a.op == "status":  # same decision, labelled: source is explicit | implicit | none; exit 0 even when undecided
+            info = {"dir": top, "mode": row[0] if row else None, "text": row[1] if row else None, "key": key or None,
+                    "source": source, "implicit": source == "implicit"}
+            if a.json:
+                print(json.dumps(info, sort_keys=True))
+            else:
+                print(f"{top}: " + (f"{row[0]} ({source}): {row[1]}" if row else "undecided (no CI-first decision)"))
+            return 0
         if row is None:
             return 1
-        # a ticket row needs a live ticket over the directory being run (a linked worktree may sit outside the ticket's scope) and over the row's own key
-        if row[0] == "local" and TICKET_ROW.match(row[1]) and (live_bgrun_ticket(top) is None or (key != top and live_bgrun_ticket(key) is None)):
-            print(f"load-watch: the `local` decision for {key} was recorded under a bgrun approval ticket, and no live ticket covers {top} now (expired or "
-                  "revoked); treating it as undecided", file=sys.stderr)
-            return 1
-        # a window row lasts only until its recorded expires_epoch AND while the approval window remains open (so revocation invalidates it too)
-        if row[0] == "local" and (wm := WINDOW_ROW.match(row[1])):
-            win_exp = int(wm.group(1))
-            if now() >= win_exp or approval_gate_covers(APPROVAL_GATE_NAME) is None:
-                print(f"load-watch: the `local` decision for {key} was recorded under an approval window (expires {win_exp}), and that window is no longer "
-                      "open (expired or revoked); treating it as undecided", file=sys.stderr)
-                return 1
         print(f"{row[0]}\t{row[1]}\t{key}")
         return 0
     if a.op == "decide":
@@ -3934,6 +4031,20 @@ def reservations_active(now_t=None):
     """Number of unexpired agent reservations (an unlocked read: it only reports; `agent_reserve` decides)."""
     now_t = now() if now_t is None else now_t
     return sum(1 for x in _res_read() if x["until"] > now_t)
+
+
+def reservations_active_ids(now_t=None):
+    """Active unexpired reservation IDs (up to 32) so Phase 2C anti-herd leases never double-count target admit holds."""
+    now_t = now() if now_t is None else now_t
+    out = []
+    for x in _res_read():
+        if x["until"] > now_t:
+            rid = x.get("id")
+            if isinstance(rid, str) and rid.strip():
+                out.append(rid.strip())
+                if len(out) >= 32:
+                    break
+    return out
 
 
 def _res_locked(fn):
@@ -4803,7 +4914,7 @@ def main(supervise=False):
     p.add_argument("limits", nargs="*", metavar="KEY=VALUE")
     p.add_argument("--note")
     p = sub.add_parser("ci")
-    p.add_argument("op", choices=["list", "check", "decide", "rm", "record", "route", "fallback"])
+    p.add_argument("op", choices=["list", "check", "status", "decide", "rm", "record", "route", "fallback"])
     p.add_argument("dir", nargs="?")
     p.add_argument("mode", nargs="?", choices=MODES)
     p.add_argument("text", nargs="?", metavar="CMD_OR_REASON")
@@ -4834,6 +4945,7 @@ def main(supervise=False):
     p.add_argument("--pressure-json", default=None)
     p.add_argument("--now", type=float, default=None)
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--json", action="store_true", help="ci status: one JSON object")
     p.add_argument("--config", default=None)
     p = sub.add_parser("renew")
     p.add_argument("id", metavar="RESERVATION", help="extend an agent reservation by LW_RESERVE_S from now")
@@ -4880,7 +4992,7 @@ def main(supervise=False):
                    help="with --wait: do not register the wait with bin/deadline (default: admit-wait-<pid>, budget min(--wait, 30 min) + 60 s, "
                         "owner $PASEO_AGENT_ID, heartbeat per poll; on expiry the waiter's own process group is killed and admit answers 75)")
     p.add_argument("--ignore-power", action="store_true",
-                   help="disable the macOS power gate (AC watts, battery percent, falling on AC, withheld cores) for this check; env LOAD_WATCH_POWER_GATE=0 also disables it")
+                   help="disable the macOS power gate (battery percent, falling on AC, withheld cores; AC watts advisory unless corroborated) for this check; env LOAD_WATCH_POWER_GATE=0 also disables it")
     p.add_argument("--json", action="store_true")
     p = sub.add_parser("admit-log", help="the admit tuning log (one JSON line per admit call)")
     p.add_argument("op", choices=["summary"])

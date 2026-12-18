@@ -350,3 +350,102 @@ def test_instruction_lint_failure_is_unavailable_not_a_crash(tmp_path, capsys, m
     rc, out = run(capsys, "--from-file", str(FIXTURE), "--config", str(cfg), "--dry-run",
                   "--date", "2026-10-18", "--instruction-lint")
     assert rc == 0 and f"LINT {DIR}: unavailable" in out
+
+
+# ---------------------------------------------------------------- --skill-dirs / --skill-dirs-only (issue #1454)
+
+def _mk_skill(parent: pathlib.Path, name: str, desc: str = "Short desc") -> pathlib.Path:
+    d = parent / name
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "SKILL.md").write_text(f"---\nname: {name}\ndescription: {desc}\n---\nbody\n", encoding="utf-8")
+    return d
+
+
+def test_skill_dirs_only_counts_valid_dirs_dangling_and_frontmatter(tmp_path, capsys, monkeypatch):
+    fake_home = tmp_path / "home"
+    monkeypatch.setenv("CONTEXT_BUDGET_HOME", str(fake_home))
+    agents = fake_home / ".agents" / "skills"
+    agents.mkdir(parents=True)
+    src = _mk_skill(tmp_path / "repo" / "skills", "steps", "Step prompt")
+    (agents / "steps").symlink_to(src)
+    _mk_skill(agents, "unmanaged-pack", "Third party pack")
+    (agents / "retired-gone").symlink_to(tmp_path / "repo" / "skills" / "retired-gone")
+    (agents / ".hidden").mkdir()  # hidden entries ignored
+
+    rc, out = run(capsys, "--skill-dirs-only", "--json")
+    assert rc == 1  # dangling symlink triggers non-zero in --skill-dirs-only
+    assert "SKILLS ~/.agents/skills: 3 entries (2 valid, 1 dirs, 1 dangling" in out
+    assert "DANGLING ~/.agents/skills: retired-gone" in out
+    payload = json.loads(out[out.index("{"):])
+    info = payload["skill_dirs"]["~/.agents/skills"]
+    assert info["entries"] == 3
+    assert info["valid_skills"] == 2
+    assert info["symlinks"] == 1
+    assert info["regular_dirs"] == 1
+    assert info["dangling_count"] == 1
+    assert info["dangling"][0]["name"] == "retired-gone"
+    assert info["frontmatter_bytes"] > 0
+    assert info["over_warn_count"] is False
+
+    # Removing the dangling symlink makes --skill-dirs-only exit 0
+    (agents / "retired-gone").unlink()
+    rc2, out2 = run(capsys, "--skill-dirs-only")
+    assert rc2 == 0 and "0 dangling" in out2
+
+
+def test_skill_dirs_flag_is_report_only_and_joins_existing_ping(tmp_path, capsys, monkeypatch):
+    fake_home = tmp_path / "home"
+    monkeypatch.setenv("CONTEXT_BUDGET_HOME", str(fake_home))
+    agents = fake_home / ".agents" / "skills"
+    agents.mkdir(parents=True)
+    (agents / "retired-gone").symlink_to(tmp_path / "gone")
+
+    # Within Claude budget: --skill-dirs reports but never changes exit code or pings alone
+    cfg_ok = config(tmp_path, total=99000, memory=99000, skills=99000, mcp_tools=99000, mcp_instructions=99000)
+    state_dir = str(tmp_path / "state")
+    rc, out = run(capsys, "--from-file", str(FIXTURE), "--config", str(cfg_ok), "--dry-run",
+                  "--state-dir", state_dir, "--date", "2026-10-18", "--skill-dirs")
+    assert rc == 0
+    assert "SKILLS ~/.agents/skills: 1 entries (0 valid, 0 dirs, 1 dangling" in out
+    assert "would ping" not in out
+
+    # When a Claude budget breach already pings, --skill-dirs appends its clause
+    cfg_breach = config(tmp_path)
+    rc2, out2 = run(capsys, "--from-file", str(FIXTURE), "--config", str(cfg_breach), "--dry-run",
+                    "--state-dir", state_dir, "--date", "2026-10-18", "--skill-dirs")
+    assert rc2 == 1
+    ping = [ln for ln in out2.splitlines() if ln.startswith("would ping:")][0]
+    assert ping.endswith("; skill-dirs ~/.agents/skills 1 (1 dangling)")
+
+
+def test_skill_frontmatter_bounds_reads_skips_fifos_and_flags_over_warn_count(tmp_path, capsys, monkeypatch):
+    import os
+
+    fake_home = tmp_path / "home"
+    monkeypatch.setenv("CONTEXT_BUDGET_HOME", str(fake_home))
+    agents = fake_home / ".agents" / "skills"
+    agents.mkdir(parents=True)
+
+    # FIFO at SKILL.md must not hang and must count 0 frontmatter bytes
+    fifo_dir = agents / "fifo-skill"
+    fifo_dir.mkdir()
+    fifo = fifo_dir / "SKILL.md"
+    os.mkfifo(fifo)
+    assert cbc._skill_frontmatter_bytes(fifo) == 0
+
+    # Oversized SKILL.md (> 16 KiB) must be bounded at SKILL_FRONTMATTER_MAX_BYTES
+    big_dir = agents / "big-skill"
+    big_dir.mkdir()
+    big = big_dir / "SKILL.md"
+    big.write_bytes(b"---\nname: big\ndescription: " + (b"x" * (cbc.SKILL_FRONTMATTER_MAX_BYTES * 3)) + b"\n---\n")
+    assert cbc._skill_frontmatter_bytes(big) == cbc.SKILL_FRONTMATTER_MAX_BYTES
+
+    # >100 valid skills triggers over_warn_count and exit 1 in --skill-dirs-only
+    for i in range(cbc.SKILL_DIR_WARN_COUNT + 1):
+        _mk_skill(agents, f"sk-{i:03d}")
+    rc, out = run(capsys, "--skill-dirs-only", "--json")
+    assert rc == 1
+    payload = json.loads(out[out.index("{"):])
+    info = payload["skill_dirs"]["~/.agents/skills"]
+    assert info["valid_skills"] == cbc.SKILL_DIR_WARN_COUNT + 2  # +big-skill (fifo is not is_file())
+    assert info["over_warn_count"] is True

@@ -18,7 +18,9 @@ import re
 import socket
 import stat
 import tempfile
+import threading
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
@@ -33,6 +35,13 @@ MAX_BEACON_BYTES = 512 * 1024
 MAX_IPC_BYTES = 4 * 1024 * 1024
 
 _HOST_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+_LEASE_HOST_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}\Z")
+_LEASE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
+
+LEASE_TTL_MS = 45_000
+LEASE_RENEW_INTERVAL_S = 15.0
+BEACON_CENSUS_SKEW_MS = 2_000
+LEASE_PHASES = frozenset({"launching", "spawned", "released"})
 
 
 class FleetStateError(ValueError):
@@ -629,6 +638,53 @@ class CoordFleetClient:
                 return out, None
         return None, "coord_bad_response"
 
+    def publish_lease(
+        self,
+        *,
+        host: str,
+        caller_host: str,
+        lease_id: str,
+        lease: dict[str, Any],
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        """Publish one two-phase anti-herd lease record onto disjoint `ADE_FLEET_LEASES_V1`."""
+        res, err = self._call(
+            "fleet lease publish",
+            {
+                "host": host,
+                "caller_host": caller_host,
+                "lease_id": lease_id,
+                "lease": lease,
+            },
+        )
+        if err is not None:
+            return None, err
+        if isinstance(res, dict):
+            return res, None
+        return None, "coord_bad_response"
+
+    def list_leases(
+        self,
+        *,
+        host: str | None = None,
+    ) -> tuple[list[dict[str, Any]] | None, str | None]:
+        """List active/recent two-phase anti-herd leases from `ADE_FLEET_LEASES_V1`."""
+        body: dict[str, Any] = {}
+        if host is not None:
+            body["host"] = host
+        res, err = self._call("fleet lease list", body)
+        if err is not None:
+            return None, err
+        if isinstance(res, dict) and isinstance(res.get("leases"), list):
+            out: list[dict[str, Any]] = []
+            for item in res["leases"]:
+                if not isinstance(item, dict):
+                    continue
+                inner = item.get("lease") if isinstance(item.get("lease"), dict) else item
+                if isinstance(inner, dict):
+                    out.append(inner)
+            return out, None
+        return None, "coord_bad_response"
+
 
 def read_effective_interactive_state(
     *,
@@ -793,3 +849,317 @@ def read_cached_beacons(
         if obj is not None:
             out[host] = obj
     return out
+
+
+# ---------------------------------------------------------------------------
+# Phase 2C: Disjoint two-phase anti-herd leases (docs/fleet-load-distribution.md §XII.C.2)
+# ---------------------------------------------------------------------------
+
+def build_lease_record(
+    *,
+    lease_id: str,
+    host: str,
+    caller_host: str,
+    slice_name: str,
+    phase: str,
+    now_ms: int | None = None,
+    created_at_ms: int | None = None,
+    spawned_at_ms: int | None = None,
+    agent_id: str | None = None,
+    admit_reservation_id: str | None = None,
+    ttl_ms: int = LEASE_TTL_MS,
+) -> dict[str, Any]:
+    """Build and validate a canonical two-phase anti-herd lease payload."""
+    if not isinstance(host, str) or not _LEASE_HOST_RE.fullmatch(host):
+        raise FleetStateError(f"invalid lease target host: {host!r}")
+    if not isinstance(caller_host, str) or not _LEASE_HOST_RE.fullmatch(caller_host):
+        raise FleetStateError(f"invalid lease caller_host: {caller_host!r}")
+    if not isinstance(lease_id, str) or not _LEASE_ID_RE.fullmatch(lease_id):
+        raise FleetStateError(f"invalid lease_id: {lease_id!r}")
+    if phase not in LEASE_PHASES:
+        raise FleetStateError(f"invalid lease phase: {phase!r}")
+    t_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    created = t_ms if created_at_ms is None else int(created_at_ms)
+    expires = t_ms if phase == "released" else t_ms + max(1_000, int(ttl_ms))
+    rec: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "lease_id": lease_id,
+        "host": host,
+        "caller_host": caller_host,
+        "slice": str(slice_name or "")[:128],
+        "phase": phase,
+        "created_at_ms": created,
+        "spawned_at_ms": int(spawned_at_ms) if spawned_at_ms is not None else None,
+        "agent_id": str(agent_id) if isinstance(agent_id, str) and agent_id.strip() else None,
+        "expires_at_ms": expires,
+    }
+    if isinstance(admit_reservation_id, str) and admit_reservation_id.strip():
+        rec["admit_reservation_id"] = admit_reservation_id.strip()
+    return rec
+
+
+def lease_counts_against_host(
+    lease: Any,
+    beacon: dict[str, Any] | None,
+    now_ms: int | None = None,
+    *,
+    skew_ms: int = BEACON_CENSUS_SKEW_MS,
+) -> bool:
+    """Return True iff `lease` must still be added to `extra_reserved_by_host` for its target host.
+
+    Exact deduplication rule (`docs/fleet-load-distribution.md` §XII.C.2):
+    count iff `phase in ("launching", "spawned")`, `now_ms <= expires_at_ms`, AND NOT
+    (`phase == "spawned"` AND (`agent_id in beacon.running_agent_ids` OR
+     `beacon.agent_census_ts_ms >= spawned_at_ms + skew_ms`)).
+    """
+    if not isinstance(lease, dict):
+        return False
+    phase = lease.get("phase")
+    if phase not in ("launching", "spawned"):
+        return False
+    exp = lease.get("expires_at_ms")
+    if not isinstance(exp, (int, float)) or isinstance(exp, bool):
+        return False
+    t_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    if t_ms > int(exp):
+        return False
+    if phase == "launching" and isinstance(beacon, dict):
+        admit_rid = lease.get("admit_reservation_id")
+        res_ids = beacon.get("reserved_reservation_ids")
+        if isinstance(admit_rid, str) and admit_rid and isinstance(res_ids, list) and admit_rid in res_ids:
+            return False
+    if phase == "spawned" and isinstance(beacon, dict):
+        aid = lease.get("agent_id")
+        running_ids = beacon.get("running_agent_ids")
+        if isinstance(aid, str) and aid and isinstance(running_ids, list) and aid in running_ids:
+            return False
+        census_ts = beacon.get("agent_census_ts_ms")
+        spawned_at = lease.get("spawned_at_ms")
+        if (
+            isinstance(census_ts, (int, float))
+            and not isinstance(census_ts, bool)
+            and isinstance(spawned_at, (int, float))
+            and not isinstance(spawned_at, bool)
+            and int(census_ts) >= int(spawned_at) + int(skew_ms)
+        ):
+            return False
+    return True
+
+
+def count_active_pending_leases(
+    leases: list[dict[str, Any]] | None,
+    beacons: dict[str, dict[str, Any]] | None,
+    *,
+    now_ms: int | None = None,
+    skew_ms: int = BEACON_CENSUS_SKEW_MS,
+) -> dict[str, int]:
+    """Sum deduplicated active pending leases per host for `ade_fleet_router.select_host_for_slice`."""
+    if not leases:
+        return {}
+    t_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    bmap = beacons or {}
+    # Deduplicate by (host, caller_host, lease_id), keeping the latest record if duplicates appear.
+    by_key: dict[tuple[str, str, str], dict[str, Any]] = {}
+    for item in leases:
+        if not isinstance(item, dict):
+            continue
+        h = item.get("host")
+        c = item.get("caller_host")
+        lid = item.get("lease_id")
+        if not (isinstance(h, str) and isinstance(c, str) and isinstance(lid, str)):
+            continue
+        by_key[(h, c, lid)] = item
+    counts: dict[str, int] = {}
+    for (host, _caller, _lid), rec in by_key.items():
+        if lease_counts_against_host(rec, bmap.get(host), t_ms, skew_ms=skew_ms):
+            counts[host] = counts.get(host, 0) + 1
+    return counts
+
+
+def load_active_pending_leases(
+    beacons: dict[str, dict[str, Any]] | None,
+    *,
+    coord_client: Any = None,
+    now_ms: int | None = None,
+    timeout_s: float = 1.0,
+    home: Path | None = None,
+    environ: dict[str, str] | None = None,
+) -> dict[str, int]:
+    """Best-effort bounded read of active pending leases from `coord.sock`, deduplicated against `beacons`.
+
+    Returns `{}` when NATS/`coord.sock` is unavailable or `ADE_FLEET_LEASES_V1` is not yet provisioned.
+    """
+    env_map = os.environ if environ is None else environ
+    if env_map.get("ADE_FLEET_DISABLE_LEASES", "").strip() == "1":
+        return {}
+    client = (
+        coord_client
+        if coord_client is not None
+        else CoordFleetClient(timeout_s=timeout_s, home=home, environ=environ)
+    )
+    try:
+        leases, err = client.list_leases()
+    except Exception:  # noqa: BLE001 - anti-herd lease reads must never break route_agent planning
+        return {}
+    if err is not None or not leases:
+        return {}
+    return count_active_pending_leases(leases, beacons, now_ms=now_ms)
+
+
+class ActiveLaunchLease:
+    """Two-phase launch lease lifecycle helper for `ade-worker-run` (local & remote launches).
+
+    - `start()` publishes `phase="launching"` (`expires_at_ms = now + ttl_ms`) and starts a daemon
+      renewal thread refreshing every `renew_interval_s` (15 s) while launch is in progress.
+    - `mark_spawned(agent_id, spawned_at_ms=...)` stops renewal and transitions to `phase="spawned"`.
+    - `release_pre_spawn()` stops renewal and publishes `phase="released"` ONLY on definite pre-spawn failure.
+    - `stop_uncertain()` stops renewal WITHOUT publishing `released`, retaining the lease until reconciled or TTL.
+    """
+
+    def __init__(
+        self,
+        *,
+        host: str,
+        caller_host: str,
+        slice_name: str,
+        lease_id: str | None = None,
+        coord_client: Any = None,
+        ttl_ms: int = LEASE_TTL_MS,
+        renew_interval_s: float = LEASE_RENEW_INTERVAL_S,
+        home: Path | None = None,
+        environ: dict[str, str] | None = None,
+    ) -> None:
+        self.host = host
+        self.caller_host = caller_host
+        self.slice_name = slice_name
+        self.lease_id = lease_id or f"ls-{uuid.uuid4().hex[:16]}"
+        self.ttl_ms = int(ttl_ms)
+        self.renew_interval_s = float(renew_interval_s)
+        self._env = os.environ if environ is None else environ
+        self._client = (
+            coord_client
+            if coord_client is not None
+            else CoordFleetClient(timeout_s=1.5, home=home, environ=environ)
+        )
+        self._created_at_ms = int(time.time() * 1000)
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self._terminal = False
+        self._active = False
+        self._admit_reservation_id: str | None = None
+
+    def _valid_hosts(self) -> bool:
+        return (
+            self._env.get("ADE_FLEET_DISABLE_LEASES", "").strip() != "1"
+            and isinstance(self.host, str)
+            and bool(_LEASE_HOST_RE.fullmatch(self.host))
+            and isinstance(self.caller_host, str)
+            and bool(_LEASE_HOST_RE.fullmatch(self.caller_host))
+        )
+
+    def _publish(
+        self,
+        phase: str,
+        *,
+        agent_id: str | None = None,
+        spawned_at_ms: int | None = None,
+    ) -> bool:
+        if not self._valid_hosts():
+            return False
+        try:
+            rec = build_lease_record(
+                lease_id=self.lease_id,
+                host=self.host,
+                caller_host=self.caller_host,
+                slice_name=self.slice_name,
+                phase=phase,
+                created_at_ms=self._created_at_ms,
+                spawned_at_ms=spawned_at_ms,
+                agent_id=agent_id,
+                admit_reservation_id=self._admit_reservation_id if phase == "launching" else None,
+                ttl_ms=self.ttl_ms,
+            )
+            res, err = self._client.publish_lease(
+                host=self.host,
+                caller_host=self.caller_host,
+                lease_id=self.lease_id,
+                lease=rec,
+            )
+            return err is None and res is not None
+        except Exception:  # noqa: BLE001 - anti-herd lease publishing is best-effort
+            return False
+
+    def _renew_loop(self) -> None:
+        while not self._stop.wait(self.renew_interval_s):
+            with self._lock:
+                if self._terminal:
+                    return
+                self._publish("launching")
+
+    def start(self) -> bool:
+        """Publish initial `launching` lease and start periodic renewal while launch is in flight."""
+        if not self._valid_hosts():
+            return False
+        with self._lock:
+            if self._terminal:
+                return False
+            self._created_at_ms = int(time.time() * 1000)
+            ok = self._publish("launching")
+            self._active = ok
+            if ok and self.renew_interval_s > 0:
+                t = threading.Thread(target=self._renew_loop, name=f"ade-lease-{self.lease_id}", daemon=True)
+                self._thread = t
+                t.start()
+            return ok
+
+    def _halt_renewer(self) -> None:
+        self._stop.set()
+        t = self._thread
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=0.5)
+        self._thread = None
+
+    def bind_admit_reservation(self, admit_reservation_id: str | None) -> bool:
+        """Attach target `load-watch admit` reservation ID onto an active `launching` lease so beacons never double-count it."""
+        if not isinstance(admit_reservation_id, str) or not admit_reservation_id.strip():
+            return False
+        with self._lock:
+            if self._terminal or not self._active:
+                return False
+            self._admit_reservation_id = admit_reservation_id.strip()
+            return self._publish("launching")
+
+    def mark_spawned(self, agent_id: str, *, spawned_at_ms: int | None = None) -> bool:
+        """Transition lease to `spawned` (retained until beacon census deduplicates or TTL expires)."""
+        with self._lock:
+            if self._terminal:
+                return False
+            self._terminal = True
+            self._stop.set()
+            was_active = self._active
+        self._halt_renewer()
+        if not was_active:
+            return False
+        t_spawn = int(time.time() * 1000) if spawned_at_ms is None else int(spawned_at_ms)
+        return self._publish("spawned", agent_id=agent_id, spawned_at_ms=t_spawn)
+
+    def release_pre_spawn(self) -> bool:
+        """Mark lease `released` ONLY after a definite pre-spawn failure (never after spawn may have started)."""
+        with self._lock:
+            if self._terminal:
+                return False
+            self._terminal = True
+            self._stop.set()
+            was_active = self._active
+        self._halt_renewer()
+        if not was_active:
+            return False
+        return self._publish("released")
+
+    def stop_uncertain(self) -> None:
+        """Stop renewing on an uncertain launch outcome while RETAINING the `launching` lease until TTL/reconcile."""
+        with self._lock:
+            self._terminal = True
+            self._stop.set()
+        self._halt_renewer()

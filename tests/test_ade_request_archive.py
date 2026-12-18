@@ -115,7 +115,7 @@ class FakePaseo:
                 return subprocess.CompletedProcess(argv, 0, json.dumps(rows), "")
 
             if argv[1] == "send":
-                assert "--behavior" not in argv, "must never pass --behavior"
+                assert argv[argv.index("--behavior") + 1] == "queue"
                 return subprocess.CompletedProcess(argv, self.send_rc, self.send_stdout, self.send_stderr)
 
             if argv[1:3] == ["agent", "archive"]:
@@ -334,9 +334,8 @@ def test_target_explicit_to_wins_and_writes_atomic_0600_record_and_sends(tmp_pat
     send_calls = [c for c in fake.calls if c[0] == "paseo" and c[1] == "send"]
     assert len(send_calls) == 1
     argv = send_calls[0]
-    assert argv[:6] == ["paseo", "send", "--json", "--no-wait", "--", EXPLICIT_ID]
-    assert "--behavior" not in argv
-    msg = argv[6]
+    assert argv[:8] == ["paseo", "send", "--json", "--no-wait", "--behavior", "queue", "--", EXPLICIT_ID]
+    msg = argv[8]
     assert f"Archive request (aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee) from {SELF_ID}" in msg
     assert "without `--force`" in msg
     assert "PendingPermissions == []" in msg

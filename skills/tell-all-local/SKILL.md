@@ -1,6 +1,6 @@
 ---
 name: tell-all-local
-description: Broadcast through Paseo leads, quiesce work, and plan or rebind cross-host workspace transfers.
+description: Broadcast through Paseo leads, directly message eligible idle agents, quiesce work, and plan or rebind cross-host workspace transfers.
 Solves: Drain local work and preserve reporting relationships during cross-host Paseo workspace transfers.
 ---
 
@@ -14,9 +14,50 @@ Solves: Drain local work and preserve reporting relationships during cross-host 
   Send the operator's message through owning leads where available. Pass the
   message or reason as a single literal argument. Use `plan` with the same mode
   flags to preview targets and coverage.
+- `/tell-all-local idle <message>` runs `ade-tell-all-local idle --message TEXT`.
+  It contacts eligible idle agents directly on every online connected Paseo
+  box, including dispatched workers by default. Use `--non-worker` to omit
+  dispatched workers and `--local-only` to target this box. A selected
+  `--lead` scopes the sweep to that lead on this box. Dann runs its own sweep.
+  `--delay SECS` defaults to 10 seconds between sends on each box.
+  For a message starting with `/loose` or `/steps`, `--codex-plan-mode` routes
+  the slash invocation to eligible non-worker Codex tabs so a supported
+  daemon-side plugin can enable and own Plan Mode. Hosts without the prompt
+  hook use the tab's current mode.
+- `ade-tell-all-local reset-plan-mode <UUID>` clears Plan Mode on one explicitly
+  selected, idle, unarchived local Codex tab with no pending permissions or
+  cards. Use it on the box that owns a tab left stuck by an older sweep.
 
-When you own local workers, handle the request as their lead. The report lists
-those workers under `caller_owned` and the CLI skips a send to your own agent.
+### Direct idle broadcasts
+
+1. Check quota with `aiuse --available --json` and preview using
+   `ade-tell-all-local idle --dry-run --message TEXT --json`. Review
+   `plan`, `skipped`, and `unavailable_hosts`. The report includes host labels
+   and server IDs. The CLI verifies the live remote server ID against its
+   registration before reading inventory and again before sending.
+2. Internal, plugin and retired helpers are always excluded by structured
+   metadata (`internal=true`, `ade.internal`, `baton-writer`, `herald.role`,
+   `ade.retired`). Worker metadata affects only `--non-worker`. Each send
+   rechecks idle status, permissions, helper and worker metadata, and a strict
+   send-guard pass. Closed or archived sessions are outside the idle sweep.
+
+3. **Wrap slash commands explicitly.** Peer `<agent-message>` envelopes do not
+   auto-expand TUI slash commands on every provider. Name the skill path in
+   `--message`, e.g.:
+   `ade-tell-all-local idle --message "Per operator request: run /loose (follow ~/src/djbclark-ade/skills/loose/SKILL.md) for this session." --json`
+4. **Timeline-only ACK (no return-queue pile-up).** Direct `idle` prompts tell
+   each recipient to include `ack <caller> <message-id>` in its final response
+   and **not** send a separate `paseo send` callback back to the caller. This
+   prevents dozens of inbound `paseo send --behavior queue` callbacks from
+   stacking up undelivered in the caller's Paseo input queue. The monitor
+   verifies ACKs directly from each target's timeline (including sessions that
+   cleanly archive themselves after `/loose` `finish_archive`).
+5. Audit fleet-wide `/loose` coverage across local and connected remote hosts
+   and other supported agent surfaces. Contact missed eligible idle agents
+   directly as described in [loose-all](../loose-all/SKILL.md).
+
+Lead-routed `quiet` and `run` retain their ownership routing. The report
+lists agents you own under `caller_owned` without sending to your own agent.
 
 Launch the CLI once in the background with `run_in_background: true` and
 `NotificationTimeoutSeconds: 660` where supported. On clients with a different
@@ -26,7 +67,10 @@ completion. The three scheduled reports at +3m, +6m, and +9m use zero LLM tokens
 for monitoring. Leave the polling to the process and act on its exit. It checks
 for idle and clear permissions before a send. An accepted queue receipt stays
 pending until the peer acknowledges it in its own timeline. Local TUI
-processes outside the Paseo identity mapping appear by process ID.
+processes outside the Paseo identity mapping appear by process ID; on macOS,
+environment lookup falls back to `KERN_PROCARGS2` when `ps eww` omits
+`PASEO_AGENT_ID`, and the PID-1 `hermes gateway` background service daemon is
+excluded from standalone TUI blocking.
 Run from a local Paseo agent when the installed host or CLI requires a sender
 for queue delivery. A standalone shell can use queue delivery on versions
 that support [messages without an agent sender](https://github.com/getpaseo/paseo/pull/11169).
@@ -56,8 +100,14 @@ broadcast. Read-only previews and status checks are safe during that wait.
 
 ### 1. Plan and preflight on the source
 
-Run `ade-tell-all-local transfer-plan --lead LEAD_ID --dest-server SERVER_ID
---dest-root /absolute/destination/root --output transfer.json --json`.
+Run `ade-host-parity --expect-server SERVER_ID` as the destination Paseo user,
+adding `--claude-config-dir` for any named profiles in the transfer. Save
+the successful JSON through an authenticated channel. Within 15 minutes, run
+`ade-tell-all-local transfer-plan --lead LEAD_ID --dest-server SERVER_ID
+--dest-root /absolute/destination/root --dest-parity-report PARITY_JSON
+--output transfer.json --json`. Inspect `destination_parity` and require exit
+0 before opening a destination import. `transfer-rebind --apply` independently
+rechecks parity before updating labels, pins or orientation messages.
 Repeat `--lead` for multiple chains. Use repeatable `--repo` or `--all` to plan
 a wider set. Use the server ID from `paseo host ls --json`. The manifest
 contains workspace paths, titles and session IDs. Carry this private file to

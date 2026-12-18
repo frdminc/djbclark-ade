@@ -23,7 +23,7 @@ A pending tool call is not a stall: when the last message is an assistant `tool_
 cap) or the call's own `timeout` plus 5 minutes, whichever is longer.
 
 Notify mode only pings (`hermes-ping`) and, for a parent that is a live IDLE Paseo agent, sends it one resume instruction through the ADE
-send guard shim (`paseo send --json --no-wait -- <id>`; the shim redirects a handed-off parent, docs/archived-send-guard.md). It never resumes,
+send guard shim (`paseo send --json --no-wait --behavior queue -- <id>`; the shim redirects a handed-off parent, docs/archived-send-guard.md). It never resumes,
 restarts, archives or kills anything itself; the parent, told, does the resuming. Each stall has a class (2026-12-05, issue 1297): an
 API-error ending (credits, quota, login) and a second stall after a resume notice are never sent one, a resume notice goes out at most once
 per agent id (the `resumed` record in seen.json, kept 14 days), and every decision is one line in `<state>/stall-audit.jsonl`. Per stall, each action repeats at most once per `repeat_h` (6 h) and at most `max_notices` (2) times in
@@ -634,7 +634,7 @@ def suggested_action(agent_id: str, report: str, session: str, paseo_id: str | N
         return (f"confirm that {agent_id} owns {report} (it is linked only by a mention of the path) before resuming it "
                 f"(session {session})")
     if paseo_id and live:
-        return shlex.join(["paseo", "send", "--json", "--no-wait", "--", paseo_id, resume_text(agent_id, report, note)])
+        return shlex.join(["paseo", "send", "--json", "--no-wait", "--behavior", "queue", "--", paseo_id, resume_text(agent_id, report, note)])
     return f"SendMessage to {agent_id} from session {session} to resume"
 
 
@@ -928,8 +928,8 @@ def _send_argv_env(cfg: Config, parent: str, text: str) -> tuple[list[str], dict
             env[paseo_client.ENV_DAEMON_URL] = cfg.paseo_url
         elif not cfg.use_daemon and not (env.get(paseo_client.ENV_DAEMON_URL) or "").strip():
             env[paseo_client.ENV_TRANSPORT] = "cli"
-        return [str(cfg.paseo_guard), "send", "--json", "--no-wait", "--", parent, text], env
-    return [str(cfg.paseo), "send", "--json", "--no-wait", "--", parent, text], None
+        return [str(cfg.paseo_guard), "send", "--json", "--no-wait", "--behavior", "queue", "--", parent, text], env
+    return [str(cfg.paseo), "send", "--json", "--no-wait", "--behavior", "queue", "--", parent, text], None
 
 
 def notify(cfg: Config, stalls: list[Stall]) -> list[str]:

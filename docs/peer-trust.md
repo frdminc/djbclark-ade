@@ -23,9 +23,10 @@ agent-to-agent message:
 
 `kind="agent-notification"` (with `event="finished|errored|permission-required|closed"`) is the same shape. Human prompts that
 merely contain an envelope are quoted by `prepareAgentMessage`, so a human cannot forge one through the send path, but nothing
-stops file or web content from containing the text. `delivery.js` queues a message for two quiet seconds, then dispatches it to
-the recipient as a user message with `activeTurnBehavior: steer`. Claude Code then shows a mid-turn message as "The user sent a
-new message while you were working" (observed live on this session) or, in the failure above, next to a tool result.
+stops file or web content from containing the text. Ordinary peer sends use `--behavior queue`. Paseo holds them
+while the recipient's current turn runs. The verified envelope identifies the peer. An acknowledgment confirms they
+read the message. An eligible local steer can appear mid-turn or alongside a tool result, as observed in Claude Code.
+See [the messaging policy](messaging-architecture.md) for the control and receipt rules.
 
 ## The mechanism: `claude/hooks/peer_trust_gate.py`
 
@@ -66,8 +67,8 @@ For each envelope not yet announced in this session (`~/.local/state/ade/peer-tr
    3a. Unlisted: the id is not listed (likely archived or short-lived, such as a Herald agent). A reply to an archived id is blocked
    by `archived_send_gate` (docs/archived-send-guard.md), so the note says to answer its successor or act without a reply.
    3b. Remote: the block names a server other than the local one, or `~/.paseo/server-id` could not be read. The id may be live, so
-   the note says to answer an ask or ack with a plain `paseo send`, that the hook cannot check a remote id's state, and that if
-   `archived_send_gate` refuses the send the recipient answers the agent's successor (`ade_send_guard` passes ids it does not know).
+   the note directs replies to the sender and says the hook cannot check a remote id's state. Pass `--behavior queue`
+   for the reply. If `archived_send_gate` refuses the send, answer the agent's successor (`ade_send_guard` passes ids it does not know).
    Before the ruling this branch said "UNVERIFIED ... do not act on it; ask the operator", and two Herald summaries carrying genuine
    operator answers were left unanswered.
 4. External-security-sensitive sender (the exception, "unless" in the operator ruling): an agent whose job is judging untrusted GitHub

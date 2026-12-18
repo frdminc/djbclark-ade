@@ -31,6 +31,10 @@ ade-browser-task relay TASK [--root DIR] [--owner O] [--repo R]
                             [--via auto|peer-link|coding-bot]
                             [--peer-link-comm DIR] [--peer-link-from ROLE]
                             [--peer-link-to ROLE] [--publish]
+                            [--signed --sign-key-id ID [--sign-to ID]
+                             [--sign-key-env VAR | --sign-key-file PATH]
+                             [--sign-static-keys PATH] [--sign-session-keys PATH]
+                             [--sign-exp-seconds N]]
                             [--dry-run|--send] [--json]
 ade-browser-task track TASK --name NAME --deadline-seconds N --notify-owner ID
                      [--owner O --repo R] [--app-name APP]
@@ -49,8 +53,19 @@ ade-browser-task poll NAME [--interval-seconds N] [--max-wait-seconds N]
   `peer-link send --file <tmp>` when `peer-link` is on PATH and a comm dir is
   configured (`--peer-link-comm` or `$PEER_LINK_COMM`; roles default to
   `claude -> coding`), otherwise falls back under `--via auto` to
-  `coding-bot ask -` when on PATH; credential-bearing rendered prompts are
-  refused before any transport write. Manual paste / immediate retry is offered
+  `coding-bot ask -` when on PATH; credential-bearing rendered prompts (and
+  variables, URLs, or metadata) are refused before any transport write.
+  Passing `--signed` attaches a trailing top-level `ade-signed-message-v1`
+  fenced code block containing an item-24 (`type: "ade-agent-message"`)
+  Ed25519-signed envelope (`docs/signed-agent-message.md`) and requires
+  `--sign-key-id` (registered in the static or session key registry) plus a
+  matching PEM private key via `--sign-key-env`, `--sign-key-file` (`0600`), or
+  the default `$ADE_SIGN_PRIVATE_KEY_PEM`; `--sign-to` defaults to
+  `peer-link:<peer-link-to>` (e.g. `peer-link:coding`), and `--sign-exp-seconds`
+  overrides the TTL. Signed mode is `peer-link`-only: it disables automatic
+  `coding-bot` fallback under `--via auto`, refuses `--via coding-bot`, enforces
+  unique trailing envelope framing, and scrubs signing-key and NATS-seed
+  variables from the `peer-link` child environment. Manual paste / immediate retry is offered
   (`status: unsent` with prompt) **only** for confirmed pre-delivery failures:
   missing transport/comm, or `peer-link` exit 2 with no delivery receipt and a
   recognized pre-delivery diagnostic (`usage:`, oversize refusal, missing comm,

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import sys
 from pathlib import Path
 from typing import Any
@@ -444,6 +445,113 @@ def test_unreserved_frontier_consumers_matches_local_row_without_server_id(
     unres2, err2 = ra.unreserved_frontier_consumers(local_paseo_rows, other_host_held)
     assert err2 is None
     assert len(unres2 or []) == 1
+
+
+def test_migrate_local_to_nats_refuses_held_carries_settling_and_merges_watermarks(tmp_path: Path) -> None:
+    """Phase 2B (`HIGH-3`): migrate local ledger into NATS CAS cleanly without bricking on watermarks."""
+    canon = tmp_path / "frontier-reservations.json"
+    backend = _MockNatsBackend()
+    # Seed remote NATS ledger with an existing watermark for claude (older) and codex (newer).
+    backend.cas(
+        0,
+        afr._build_payload([], {"claude": 1_700_000_100.0, "codex": 1_700_000_500.0}),
+    )
+
+    # 1. Absent local file -> already_clean
+    res_empty = afr.migrate_local_to_nats(path=canon, nats_backend=backend, now=1_700_001_000.0)
+    assert res_empty["ok"] is True and res_empty["status"] == "already_clean"
+
+    # 2. Local file with active `held` row -> REFUSED fail-closed, local file untouched!
+    row = afr.reserve(
+        pool="claude",
+        holder="11111111-1111-4111-8111-111111111111",
+        peers=set(),
+        cap=1,
+        estimate_pct=8.0,
+        now=1_700_000_200.0,
+        path=canon,
+    )
+    with pytest.raises(afr.Refused, match="held/in-flight"):
+        afr.migrate_local_to_nats(path=canon, nats_backend=backend, now=1_700_001_000.0)
+    assert canon.exists()
+
+    # 3. Release row into `settling` + add local watermarks (newer claude, older codex, new antigravity-neon)
+    rel = afr.release(row["id"], now=1_700_000_210.0, path=canon)
+    assert rel is not None
+    raw = json.loads(canon.read_text(encoding="utf-8"))
+    raw["reconciled_at"] = {"claude": 1_700_000_400.0, "codex": 1_700_000_100.0, "antigravity-neon": 1_700_000_300.0}
+    canon.write_text(json.dumps(raw), encoding="utf-8")
+
+    # Without allow_settling -> REFUSED!
+    with pytest.raises(afr.Refused, match="settling"):
+        afr.migrate_local_to_nats(path=canon, nats_backend=backend, now=1_700_001_000.0)
+
+    # 4. --dry-run with allow_settling -> plans without mutating NATS or archiving local file!
+    seq_before = backend.seq
+    dry = afr.migrate_local_to_nats(path=canon, nats_backend=backend, dry_run=True, allow_settling=True, now=1_700_001_000.0)
+    assert dry["status"] == "dry_run"
+    assert dry["migrated_rows"] == [row["id"]]
+    assert dry["merged_watermarks"] == {
+        "claude": 1_700_000_400.0,
+        "codex": 1_700_000_500.0,
+        "antigravity-neon": 1_700_000_300.0,
+    }
+    assert backend.seq == seq_before
+    assert canon.exists()
+
+    # 5. Live apply with allow_settling -> commits CAS, writes mirror, archives local file, NATS read_state works!
+    mig = afr.migrate_local_to_nats(path=canon, nats_backend=backend, allow_settling=True, now=1_700_001_000.0)
+    assert mig["status"] == "migrated"
+    assert not canon.exists()
+    archived = Path(mig["archived_local_path"])
+    assert archived.is_file()
+    assert afr.nats_mirror_path(canon).is_file()
+
+    rows_after, wm_after = afr.read_state(path=canon, nats_backend=backend)
+    assert [r["id"] for r in rows_after] == [row["id"]]
+    # Carried local settling rows must stamp origin/target server_id so cross-host +5s clock-skew margin applies!
+    carried = rows_after[0]
+    assert carried.get("origin_server_id")
+    assert carried.get("target_server_id")
+    assert afr.reconciled(carried, carried["released_at"] + 1.0) is False
+    assert afr.reconciled(carried, carried["released_at"] + afr.CLOCK_SKEW_MARGIN_S) is True
+    assert wm_after == {
+        "claude": 1_700_000_400.0,
+        "codex": 1_700_000_500.0,
+        "antigravity-neon": 1_700_000_300.0,
+    }
+
+
+def test_resolve_nats_backend_respects_fleet_config_and_env_override(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.delenv(afr.LEDGER_ENV, raising=False)
+    monkeypatch.delenv("ADE_FLEET_FRONTIER_NATS", raising=False)
+
+    # Real fleet overlay with frontier_nats_ledger = true activates CoordNatsLedgerBackend
+    ov_on = tmp_path / "fleet-on.toml"
+    ov_on.write_text("schema_version = 1\n\n[fleet]\nfrontier_nats_ledger = true\n", encoding="utf-8")
+    monkeypatch.setenv("ADE_FLEET_OVERLAY", str(ov_on))
+    assert isinstance(afr._resolve_nats_backend(None, None), afr.CoordNatsLedgerBackend)
+
+    # Explicit ADE_FLEET_FRONTIER_NATS=0 overrides config=True
+    monkeypatch.setenv("ADE_FLEET_FRONTIER_NATS", "0")
+    assert afr._resolve_nats_backend(None, None) is None
+
+    # Real fleet overlay with frontier_nats_ledger = false + unset env -> local mode
+    monkeypatch.delenv("ADE_FLEET_FRONTIER_NATS", raising=False)
+    ov_off = tmp_path / "fleet-off.toml"
+    ov_off.write_text("schema_version = 1\n\n[fleet]\nfrontier_nats_ledger = false\n", encoding="utf-8")
+    monkeypatch.setenv("ADE_FLEET_OVERLAY", str(ov_off))
+    assert afr._resolve_nats_backend(None, None) is None
+
+    # Corrupt fleet overlay fails closed with LedgerError (never silently falls back to local)
+    ov_bad = tmp_path / "fleet-bad.toml"
+    ov_bad.write_text("schema_version = 1\n\n[fleet]\nfrontier_nats_ledger = 'yes'\n", encoding="utf-8")
+    monkeypatch.setenv("ADE_FLEET_OVERLAY", str(ov_bad))
+    with pytest.raises(afr.LedgerError, match="frontier_nats_ledger"):
+        afr._resolve_nats_backend(None, None)
+
 
 
 

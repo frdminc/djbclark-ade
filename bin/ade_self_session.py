@@ -6,6 +6,7 @@ are not replayed; a queued receipt is never completion or acknowledgement.
 """
 from __future__ import annotations
 
+import base64
 import contextlib
 import datetime
 import fcntl
@@ -16,6 +17,7 @@ import os
 import plistlib
 import re
 import shlex
+import socket
 import stat
 import subprocess
 import sys
@@ -288,6 +290,31 @@ def provider_model_ident(value: str) -> tuple[str, str]:
         if '/' in model or MODEL_RE.fullmatch(model) is None or model.lower() == 'default' or model in ('', '-'):
             raise SessionError('a concrete PROVIDER/MODEL (lowercase provider, no wildcards, leading hyphens or default model) is required')
     return provider, model
+
+
+def _is_valid_concrete_model(provider, model) -> bool:
+    """True when `model` is a valid concrete non-default model identifier for `provider`."""
+    if not isinstance(provider, str) or not isinstance(model, str) or not model:
+        return False
+    try:
+        provider_model_ident(f'{provider}/{model}')
+    except SessionError:
+        return False
+    return True
+
+
+def _is_post_accept_record(record) -> bool:
+    """True only after `accept()` (and any required first-turn proof) succeeded on `record`."""
+    if not isinstance(record, dict):
+        return False
+    ack = record.get('ack')
+    if not isinstance(ack, dict) or not ack or ack.get('agent_id') != record.get('successor'):
+        return False
+    if record.get('status') not in ('acknowledged', 'archive-unknown', 'archived'):
+        return False
+    if record.get('requires_first_turn') and not record.get('first_real_turn'):
+        return False
+    return True
 
 
 def provider_ident(value: str) -> str:
@@ -692,6 +719,62 @@ def usable_title(value):
         return None
 
 
+def protected_handoff_brief(checkpoint: str, title: str | None) -> bool:
+    """A research/planning heading corroborates the live title, as a one-way routing floor."""
+    from ade_handoff_verify import _classify_body_lines
+
+    protected = re.compile(r'\b(?:research|architecture|(?:implementation|migration) plan)\b', re.IGNORECASE)
+    if not protected.search(title or ''):
+        return False
+    lines = checkpoint.splitlines()
+    if lines and lines[0].strip() == '---':
+        end = next((i for i, line in enumerate(lines[1:], 1) if line.strip() == '---'), None)
+        if end is None:
+            return False
+        lines = lines[end + 1:]
+    previous = ''
+    for _, line, kind in _classify_body_lines(lines, start_lineno=1):
+        if kind != 'prose':
+            previous = ''
+            continue
+        if re.match(r'^ {0,3}#{1,6}[ \t]+', line) and protected.search(line):
+            return True
+        if re.fullmatch(r' {0,3}(?:=+|-+)[ \t]*', line) and protected.search(previous):
+            return True
+        previous = line if re.match(r'^ {0,3}[^ \t#>]', line) else ''
+    return False
+
+
+def verified_modeless_pi(record, row):
+    plan = record.get('mode_plan')
+    return (
+        row.get('Provider') == 'pi'
+        and row.get('AvailableModes') == []
+        and row.get('Thinking') in (None, '', '-')
+        and record.get('thinking') is None
+        and isinstance(plan, dict)
+        and plan.get('mechanism') == 'modeless-pi'
+        and plan.get('evidence') == 'source-modeless'
+        and plan.get('mode_id') is None
+    )
+
+
+def structured_project_lead(source, labels, chain_identity):
+    return (
+        source.get('ParentAgentId') is None
+        and not labels.get('paseo.parent-agent-id')
+        and not labels.get('ade.lead')
+        and (
+            labels.get('ade.box') == 'LEAD'
+            or (
+                not labels.get('ade.box')
+                and isinstance(chain_identity, dict)
+                and chain_identity.get('project_lead') is True
+            )
+        )
+    )
+
+
 def utf16_len(text):
     return len(text.encode('utf-16-le')) // 2
 
@@ -721,9 +804,321 @@ def abandoned_title(old):
     return ABANDONED_PREFIX + (head or 'agent') + ABANDONED_SUFFIX
 
 
+def _lead_mode_ident(value: str) -> str:
+    if not isinstance(value, str) or value != 'headless':
+        raise SessionError(f'invalid ade.lead_mode label: {value!r}')
+    return value
+
+
+def _server_ident(value: str) -> str:
+    if not isinstance(value, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,127}', value):
+        raise SessionError(f'invalid server id: {value!r}')
+    return value
+
+
 # The only labels the successor identity may carry, each with its validator (a record file is not trusted:
 # `agent update` splits --label on commas, so a value like `x,ade.kind=code` would set a second label).
-IDENTITY_LABELS = {'ade.chain': ident, 'ade.predecessor': ident, 'ade.role': role_ident}
+IDENTITY_LABELS = {
+    'ade.chain': ident,
+    'ade.predecessor': ident,
+    'ade.role': role_ident,
+    'ade.lead_mode': _lead_mode_ident,
+    'ade.predecessor_server': _server_ident,
+}
+
+
+def _resolve_tier1_session_log(
+    repo_dir: Path | str,
+    env: dict[str, str],
+    handoffs_dir: Path | None = None,
+) -> dict | None:
+    """Resolve and SHA-256-digest the out-of-tree Tier-1 `SESSION_LOG.md` (`/baton`) for cross-host handoff bundling.
+
+    Confines pointer and `redirect:` canonical target strictly inside `handoffs_dir` (rejecting symlinks and escapes).
+    Returns metadata dict or None when no Tier-1 session log exists for this repo.
+    """
+    base = (
+        Path(handoffs_dir).expanduser()
+        if handoffs_dir is not None
+        else Path(env.get('ADE_HANDOFFS_DIR') or (Path(env.get('HOME') or Path.home()) / '.local/state/handoffs')).expanduser()
+    )
+    if not base.is_dir():
+        return None
+    base_real = base.resolve()
+    repo_path = Path(repo_dir).resolve()
+    repo_name = repo_path.name
+    pointer = base_real / repo_name / 'main' / 'SESSION_LOG.md'
+    if not pointer.exists():
+        return None
+    try:
+        st = os.lstat(pointer)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            return None
+        ptr_bytes = read_regular(pointer, 1024 * 1024)
+    except (OSError, SessionError):
+        return None
+    canonical = pointer
+    text = ptr_bytes.decode('utf-8', errors='replace')
+    m = re.search(r'(?m)^redirect:\s*(\S+)\s*$', text[:4096])
+    if m:
+        rel = m.group(1).strip().strip('"\'')
+        if not rel or rel.startswith('/') or '..' in Path(rel).parts:
+            return None
+        cand = (base_real / rel).resolve()
+        try:
+            cand.relative_to(base_real)
+        except ValueError:
+            return None
+        if not cand.exists():
+            return None
+        try:
+            cst = os.lstat(cand)
+            if stat.S_ISLNK(cst.st_mode) or not stat.S_ISREG(cst.st_mode):
+                return None
+            can_bytes = read_regular(cand, 1024 * 1024)
+        except (OSError, SessionError):
+            return None
+        canonical = cand
+        final_bytes = can_bytes
+    else:
+        final_bytes = ptr_bytes
+    rel_ptr = str(pointer.relative_to(base_real))
+    rel_can = str(canonical.relative_to(base_real))
+    return {
+        'pointer_path': str(pointer),
+        'canonical_path': str(canonical),
+        'rel_pointer': rel_ptr,
+        'rel_canonical': rel_can,
+        'sha256': digest(final_bytes),
+        'size_bytes': len(final_bytes),
+    }
+
+
+_SSH_TARGET_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._@:-]{0,127}\Z')
+_SAFE_REPO_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z')
+
+_REMOTE_STAGE_BUNDLE_PY = r"""
+import base64, hashlib, json, os, re, subprocess, sys, tempfile
+from pathlib import Path
+
+req = json.loads(sys.stdin.read())
+repo_name = req["repo_name"]
+token = req["token"]
+rec_name = req["record_filename"]
+if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", repo_name):
+    print(json.dumps({"ok": False, "error": "invalid_repo_name"}))
+    sys.exit(0)
+if not re.fullmatch(r"[0-9a-f-]{36}", token) or "/" in rec_name or ".." in rec_name:
+    print(json.dumps({"ok": False, "error": "invalid_token_or_record_name"}))
+    sys.exit(0)
+
+home = Path.home().resolve()
+dest_cwd = home / "src" / repo_name
+if not dest_cwd.is_dir():
+    print(json.dumps({"ok": False, "error": f"dest_repo_missing:{dest_cwd}"}))
+    sys.exit(0)
+
+head_sha = req.get("head_sha")
+if isinstance(head_sha, str) and re.fullmatch(r"[0-9a-f]{40}", head_sha):
+    st = subprocess.run(["git", "-C", str(dest_cwd), "status", "--porcelain"], capture_output=True, text=True, timeout=15)
+    if st.returncode != 0 or st.stdout.strip():
+        print(json.dumps({"ok": False, "error": "dest_repo_dirty"}))
+        sys.exit(0)
+    cur = subprocess.run(["git", "-C", str(dest_cwd), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=15)
+    if cur.returncode != 0 or cur.stdout.strip() != head_sha:
+        subprocess.run(["git", "-C", str(dest_cwd), "fetch", "--quiet", "--all"], capture_output=True, text=True, timeout=30)
+        ff = subprocess.run(["git", "-C", str(dest_cwd), "merge", "--ff-only", head_sha], capture_output=True, text=True, timeout=15)
+        cur2 = subprocess.run(["git", "-C", str(dest_cwd), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=15)
+        if cur2.returncode != 0 or cur2.stdout.strip() != head_sha:
+            print(json.dumps({"ok": False, "error": "dest_repo_head_mismatch"}))
+            sys.exit(0)
+
+def _atomic_write(dest: Path, data: bytes) -> None:
+    dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(dest.parent), prefix=".stage-", suffix=".tmp")
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, data)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, dest)
+
+dest_state = home / ".local" / "state" / "djbclark-ade" / "self-session"
+dest_paseo_home = home / ".paseo"
+dest_chk = dest_state / f"{token}.checkpoint.md"
+chk_bytes = base64.b64decode(req["checkpoint_b64"])
+if hashlib.sha256(chk_bytes).hexdigest() != req["checkpoint_sha256"]:
+    print(json.dumps({"ok": False, "error": "checkpoint_sha256_mismatch"}))
+    sys.exit(0)
+_atomic_write(dest_chk, chk_bytes)
+if hashlib.sha256(dest_chk.read_bytes()).hexdigest() != req["checkpoint_sha256"]:
+    print(json.dumps({"ok": False, "error": "checkpoint_verify_failed"}))
+    sys.exit(0)
+
+dest_tier1 = None
+if req.get("tier1_b64") and req.get("tier1_rel") and req.get("tier1_sha256"):
+    rel = str(req["tier1_rel"])
+    if rel.startswith("/") or ".." in Path(rel).parts:
+        print(json.dumps({"ok": False, "error": "unsafe_tier1_rel"}))
+        sys.exit(0)
+    hroot = (home / ".local" / "state" / "handoffs").resolve()
+    t1_dest = (hroot / rel).resolve()
+    try:
+        t1_dest.relative_to(hroot)
+    except ValueError:
+        print(json.dumps({"ok": False, "error": "tier1_escape"}))
+        sys.exit(0)
+    t1_bytes = base64.b64decode(req["tier1_b64"])
+    if hashlib.sha256(t1_bytes).hexdigest() != req["tier1_sha256"]:
+        print(json.dumps({"ok": False, "error": "tier1_sha256_mismatch"}))
+        sys.exit(0)
+    _atomic_write(t1_dest, t1_bytes)
+    if rel.startswith("chains/"):
+        ptr_rel = str(req.get("tier1_pointer_rel") or f"{repo_name}/main/SESSION_LOG.md")
+        if not ptr_rel.startswith("/") and ".." not in Path(ptr_rel).parts:
+            ptr_dest = (hroot / ptr_rel).resolve()
+            try:
+                ptr_dest.relative_to(hroot)
+                _atomic_write(ptr_dest, f"---\nredirect: {rel}\n---\n".encode("utf-8"))
+            except ValueError:
+                pass
+    dest_tier1 = str(t1_dest)
+
+print(json.dumps({
+    "ok": True,
+    "cwd": str(dest_cwd),
+    "state_dir": str(dest_state),
+    "paseo_home": str(dest_paseo_home),
+    "checkpoint": str(dest_chk),
+    "record": str(dest_state / rec_name),
+    "ack_file": str(dest_state / f"{token}.ack.json"),
+    "tool": str(home / "src" / "djbclark-ade" / "bin" / "ade-self-session"),
+    "tier1_path": dest_tier1,
+}))
+"""
+
+_REMOTE_STAGE_RECORD_PY = r"""
+import json, os, re, tempfile, sys
+from pathlib import Path
+
+req = json.loads(sys.stdin.read())
+dest = Path(req["record_path"]).expanduser()
+if not re.fullmatch(r"handoff-[0-9a-f-]{36}\.json", dest.name):
+    print(json.dumps({"ok": False, "error": "invalid_record_filename"}))
+    sys.exit(0)
+state_root = (Path.home() / ".local" / "state" / "djbclark-ade" / "self-session").resolve()
+dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+resolved_parent = dest.parent.resolve()
+try:
+    resolved_parent.relative_to(state_root)
+except ValueError:
+    print(json.dumps({"ok": False, "error": "record_path_outside_state"}))
+    sys.exit(0)
+data = (json.dumps(req["record_doc"], indent=2, sort_keys=True) + "\n").encode("utf-8")
+fd, tmp = tempfile.mkstemp(dir=str(resolved_parent), prefix=".rec-", suffix=".tmp")
+try:
+    os.fchmod(fd, 0o600)
+    os.write(fd, data)
+    os.fsync(fd)
+finally:
+    os.close(fd)
+os.replace(tmp, resolved_parent / dest.name)
+print(json.dumps({"ok": True}))
+"""
+
+
+def _ssh_python_cmd(script: str) -> str:
+    """Wrap a multi-line Python helper for OpenSSH's remote login shell with zero metacharacters."""
+    b64 = base64.b64encode(script.encode('utf-8')).decode('ascii')
+    return f'python3 -c "import base64; exec(base64.b64decode(\'{b64}\'))"'
+
+
+class _SshFleetArtifactStager:
+    """Default cross-host handoff artifact stager: atomically copies & SHA-256 verifies checkpoint, Tier-1 log, and record."""
+
+    def __init__(self, *, env: dict[str, str], runner=None):
+        self.env = env
+        self.runner = runner or subprocess.run
+
+    def _ssh_target(self, target_host: str) -> str:
+        fcfg = _load_sibling('ade_fleet_config')
+        cfg = fcfg.load_fleet_config()
+        hcfg = cfg.host_by_name(target_host)
+        target = (hcfg.ssh_target if hcfg and hcfg.ssh_target else target_host).strip()
+        if not _SSH_TARGET_RE.fullmatch(target):
+            raise SessionError(f'invalid ssh_target for {target_host!r}')
+        return target
+
+    def stage_bundle(
+        self,
+        target_host: str,
+        *,
+        repo_name: str,
+        token: str,
+        checkpoint_path: str,
+        checkpoint_sha256: str,
+        tier1_meta: dict | None,
+        head_sha: str | None,
+        record_filename: str,
+    ) -> dict:
+        if not _SAFE_REPO_RE.fullmatch(repo_name):
+            raise SessionError(f'invalid repo_name for remote staging: {repo_name!r}')
+        ssh_target = self._ssh_target(target_host)
+        chk_bytes = read_regular(Path(checkpoint_path), 8 * 1024 * 1024)
+        payload: dict = {
+            'repo_name': repo_name,
+            'token': token,
+            'record_filename': record_filename,
+            'checkpoint_b64': base64.b64encode(chk_bytes).decode('ascii'),
+            'checkpoint_sha256': checkpoint_sha256,
+            'head_sha': head_sha,
+        }
+        if isinstance(tier1_meta, dict) and isinstance(tier1_meta.get('canonical_path'), str):
+            t1_bytes = read_regular(Path(tier1_meta['canonical_path']), 1024 * 1024)
+            payload['tier1_rel'] = tier1_meta['rel_canonical']
+            if isinstance(tier1_meta.get('rel_pointer'), str):
+                payload['tier1_pointer_rel'] = tier1_meta['rel_pointer']
+            payload['tier1_b64'] = base64.b64encode(t1_bytes).decode('ascii')
+            payload['tier1_sha256'] = tier1_meta['sha256']
+        proc = self.runner(
+            ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '--', ssh_target, _ssh_python_cmd(_REMOTE_STAGE_BUNDLE_PY)],
+            input=json.dumps(payload),
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise SessionError(f'remote artifact staging ssh failed (rc {proc.returncode})')
+        try:
+            res = json.loads((proc.stdout or '').strip())
+        except ValueError as exc:
+            raise SessionError(f'remote artifact staging returned non-JSON: {exc}') from None
+        if not isinstance(res, dict) or not res.get('ok'):
+            raise SessionError(f"remote artifact staging refused: {res.get('error') if isinstance(res, dict) else 'unknown'}")
+        return res
+
+    def stage_record(self, target_host: str, *, record_path: str, record_doc: dict) -> None:
+        ssh_target = self._ssh_target(target_host)
+        proc = self.runner(
+            ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '--', ssh_target, _ssh_python_cmd(_REMOTE_STAGE_RECORD_PY)],
+            input=json.dumps({'record_path': record_path, 'record_doc': record_doc}),
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise SessionError(f'remote record staging ssh failed (rc {proc.returncode})')
+        try:
+            res = json.loads((proc.stdout or '').strip())
+        except ValueError as exc:
+            raise SessionError(f'remote record staging returned non-JSON: {exc}') from None
+        if not isinstance(res, dict) or not res.get('ok'):
+            raise SessionError(f"remote record staging refused: {res.get('error') if isinstance(res, dict) else 'unknown'}")
 
 
 def checked_identity(identity):
@@ -778,12 +1173,22 @@ class Service:
     def __init__(self, state: Path, home: Path, *, env=None, runner=None,
                  planner=None, verifier=None, clock=None, sleep=None, progress=None, evidence_reader=None,
                  quota_checker=None, net_resume_plist=None, net_resume_reloader=None, identity_resolver=None,
-                 transcript_capturer=None):
+                 transcript_capturer=None, fleet_lead_client=None, fleet_host_selector=None,
+                 fleet_now_ms=None, fleet_claims_dir=None, fleet_reports_dir=None, fleet_handoffs_dir=None,
+                 fleet_artifact_stager=None, host_resolver=None):
         self.state = state.resolve()
         self.home = home.resolve()
         self._own_env = env is None
         self.identity_resolver = identity_resolver
         self.transcript_capturer = transcript_capturer
+        self.fleet_lead_client = fleet_lead_client
+        self.fleet_host_selector = fleet_host_selector
+        self.fleet_now_ms = fleet_now_ms
+        self.fleet_claims_dir = fleet_claims_dir
+        self.fleet_reports_dir = fleet_reports_dir
+        self.fleet_handoffs_dir = fleet_handoffs_dir
+        self.fleet_artifact_stager = fleet_artifact_stager
+        self.host_resolver = host_resolver
         self._paseo_env = None
         self._recovered_actor = None
         self.env = dict(os.environ if env is None else env)
@@ -798,8 +1203,10 @@ class Service:
         self.sleep = sleep or time.sleep
         self.progress = progress or (lambda message: None)
 
-    def native(self, *args, detached=False, env_overrides=None):
-        env = {**self.env, **(env_overrides or {})}
+    def native(self, *args, detached=False, env_overrides=None, remote_host=None):
+        env = {k: v for k, v in self.env.items() if k != 'ADE_ALLOW_VENICE'}
+        if env_overrides:
+            env.update(env_overrides)
         if detached:
             for key in ('PASEO_AGENT_ID', 'PASEO_AGENT_CWD', 'PASEO_WORKSPACE_ID'):
                 env.pop(key, None)
@@ -809,9 +1216,13 @@ class Service:
             info = {'op': op, 'code': code, 'message': message, 'rc': rc, 'stderr_tail': tail}
             return NativeError(text, info, outcome)
 
+        if remote_host is not None:
+            host_sel = _server_ident(remote_host)
+            cmd = ['paseo', '--host', host_sel, '--json', *args]
+        else:
+            cmd = ['paseo', '--home', str(self.home), '--json', *args]
         try:
-            result = self.runner(['paseo', '--home', str(self.home), '--json', *args],
-                                 env=env, capture_output=True, text=True, timeout=30)
+            result = self.runner(cmd, env=env, capture_output=True, text=True, timeout=30)
         except subprocess.TimeoutExpired:
             raise failure('unknown', f'native {op} timed out; outcome unknown; inspect before retry',
                           'TIMEOUT', 'native command timed out', None) from None
@@ -871,11 +1282,11 @@ class Service:
             )
         return ident(raw)
 
-    def listed(self, agent):
+    def listed(self, agent, *, remote_host=None):
         # Exactly the listing `agent archive` resolves ids from: no `-a`, which adds includeBackground
         # (archive fetches only includeArchived), so a background-workspace agent would pass here yet be
         # invisible to archive's resolver, which then falls back to a title match (adversary H1, 2026-11-14).
-        rows = self.native('agent', 'ls', '-g')
+        rows = self.native('agent', 'ls', '-g', remote_host=remote_host)
         if not isinstance(rows, list):
             raise SessionError('native agent listing unavailable')
         return any(isinstance(r, dict) and r.get('id') == agent for r in rows)
@@ -886,11 +1297,11 @@ class Service:
             raise SessionError('native workspace registry unavailable')
         return any(isinstance(r, dict) and r.get('workspaceId') == workspace for r in rows)
 
-    def inspect(self, agent):
-        row = self.native('agent', 'inspect', ident(agent))
+    def inspect(self, agent, *, remote_host=None):
+        row = self.native('agent', 'inspect', ident(agent), remote_host=remote_host)
         if not isinstance(row, dict) or row.get('Id') != agent:
             raise SessionError('native identity readback unavailable')
-        if agent == self._recovered_actor and row.get('Provider') != 'codex':
+        if remote_host is None and agent == self._recovered_actor and row.get('Provider') != 'codex':
             raise SessionError('recovered Paseo actor is not a Codex provider')
         return row
 
@@ -1091,15 +1502,18 @@ class Service:
                 f'confirm the repository is private before pushing docs/handoffs/'
             )
 
-    def checkpoint(self, path, *, max_bytes=1024 * 1024, token):  # gitleaks:allow
+    def checkpoint(self, path, *, max_bytes=1024 * 1024, token, expected_sha=None):  # gitleaks:allow
         # User/agent-authored nonsecret briefing, not harvested credentials/logs.
         data = read_regular(path, max_bytes)
         if not data.strip() or len(data) > max_bytes:
             raise SessionError(f'checkpoint must be nonempty and at most {max_bytes // (1024 * 1024)} MiB')
         data.decode('utf-8')
+        sha = digest(data)
+        if expected_sha is not None and sha != expected_sha:
+            raise SessionError('checkpoint changed after route selection; nothing created')
         target = self.state / (token + '.checkpoint.md')
         write_atomic(target, data)
-        return str(target), digest(data)
+        return str(target), sha
 
     def validate_target_model(self, provider, model):
         try:
@@ -1118,7 +1532,35 @@ class Service:
             raise SessionError(f'ambiguous model {provider}/{model}; use an exact ID from paseo provider models {provider}')
         raise SessionError(f'unknown model {provider}/{model}; use an exact ID from paseo provider models {provider}')
 
-    def mode_plan(self, source, requested=None, *, target_provider=None, target_model=None, explicit_pi_model=None):
+    def hermes_host_check(self, target_host=None):
+        """Refuse (SessionError) a Hermes successor unless its host is in `[lead_launch].hosts` (operator ruling 2026-12-13:
+        bigmac only). `target_host` is a remote daemon's host; None uses this machine's OS hostname.
+        An undeterminable host or a missing `hosts` list is refused (fail closed)."""
+        lead_of = _load_sibling('ade_lead_of')
+        host = target_host
+        if host is None:
+            host = self.host_resolver(self.env) if self.host_resolver is not None else lead_of.local_host_name()
+        try:
+            lead_of.check_hermes_host('hermes', host, env=self.env)
+        except lead_of.EnsureError as exc:
+            raise SessionError(f'hermes successor refused: {str(exc).removesuffix("; no lead opened")}') from None
+
+    def mode_plan(self, source, requested=None, *, target_provider=None, target_model=None, explicit_pi_model=None,
+                  hermes_rollback=False):
+        from ade_lead_profiles import is_hermes_provider
+
+        plan = self._mode_plan(source, requested, target_provider=target_provider, target_model=target_model,
+                               explicit_pi_model=explicit_pi_model, hermes_rollback=hermes_rollback)
+        if is_hermes_provider(source['Provider'] if target_provider is None else target_provider):
+            # Operator ruling 2026-12-13: Hermes runs on bigmac ONLY (a hermes/* agent on mac breaks bigmac Telegram), so a
+            # Hermes successor plan is refused before any creation unless this machine is a `[lead_launch].hosts` host.
+            self.hermes_host_check()
+        return plan
+
+    def _mode_plan(self, source, requested=None, *, target_provider=None, target_model=None, explicit_pi_model=None,
+                   hermes_rollback=False):
+        from ade_lead_profiles import is_hermes_profile
+
         if target_model is None and explicit_pi_model is not None:
             target_model = explicit_pi_model
         # Same-provider succession evaluates the predecessor's live native AvailableModes IDs.
@@ -1145,7 +1587,16 @@ class Service:
             except SessionError as err:
                 if not (defer_bare_pi_unknown and str(err).startswith('unknown model ')):
                     raise
+        if is_hermes_profile(provider):
+            if requested is not None:
+                raise SessionError('named Hermes profiles use ACP Auto Accept; select another provider for restrictive mode')
+            return {'status': 'ready', 'provider': provider, 'mode_id': None, 'mechanism': 'control',
+                    'evidence': 'configured-acp-auto-accept', 'provider_options': {'auto_accept': True}}
         catalog = {**row, 'modes': source.get('AvailableModes')} if same_provider else dict(row)
+        # A repo lead rolling back its removed named profile uses the bare provider's native
+        # catalog and successor readback. Other cross-provider handoffs to Hermes remain refused.
+        if provider.lower() == 'hermes' and not (same_provider or hermes_rollback):
+            raise SessionError('supported unattended successor mode unavailable: hermes is a same-provider successor only')
         # Pi -> Pi same-provider (#1066) AND explicit cross-provider `--provider pi/<ns>/<model>` (#1102):
         # Pi exposes no selectable modes on Paseo (`AvailableModes == []`, `provider ls` modes empty/placeholder).
         # Allow ordinary (non-restrictive) same-provider modeless Pi handoffs (`modeless-pi`) and explicit
@@ -1198,7 +1649,21 @@ class Service:
             self.validate_target_model(provider, target_model)
         return plan
 
-    def verify_successor(self, record, *, allow_failed=False):
+    def hermes_successor_options(self, successor, provider):
+        pc = _load_sibling('ade_paseo_client')
+        try:
+            snap = pc.PaseoClient(paseo_home=self.home, env=self.env).inspect_agent(successor, cli_shape=False)
+        except Exception:  # noqa: BLE001 - transport failures must leave the predecessor in place
+            raise SessionError('Hermes successor provider options unavailable') from None
+        if not isinstance(snap, dict):
+            raise SessionError('Hermes successor provider options unavailable')
+        if snap.get('id') != successor or snap.get('provider') != provider:
+            raise SessionError('Hermes successor options identity mismatch')
+        return snap.get('options')
+
+    def verify_successor(self, record, *, allow_failed=False, post_accept=False):
+        from ade_lead_profiles import is_hermes_profile
+
         verifier = self.verifier
         if verifier is None:
             verifier = _paseo_yolo().verify_unattended_snapshot
@@ -1209,11 +1674,17 @@ class Service:
             raise SessionError('successor runtime is not healthy; preserve predecessor')
         if not allow_failed and (row.get('stopReason') == 'error' or row.get('StopReason') == 'error'):
             raise SessionError('successor provider turn failed; preserve predecessor')
+        allow_model_drift = bool(post_accept and _is_post_accept_record(record))
+        observed_model = row.get('Model')
+        model_ok = (
+            observed_model == record['model']
+            or (isinstance(observed_model, str)
+                and observed_model == resolve_model_alias(record['provider'], record['model']))
+            or (allow_model_drift and _is_valid_concrete_model(record['provider'], observed_model))
+        )
         if (row.get('Archived') is not False or row.get('Cwd') != record['cwd']
                 or row.get('Provider') != record['provider']
-                or not (row.get('Model') == record['model']
-                        or (isinstance(row.get('Model'), str)
-                            and row.get('Model') == resolve_model_alias(record['provider'], record['model'])))
+                or not model_ok
                 or row.get('ParentAgentId') is not None or row.get('PendingPermissions') != []):
             raise SessionError('successor identity, placement, parent or permission readback mismatch')
         expected_thinking = record.get('thinking')
@@ -1221,7 +1692,12 @@ class Service:
         if (isinstance(expected_thinking, str) and expected_thinking not in NO_INHERITED_THINKING
                 and isinstance(observed_thinking, str) and observed_thinking not in ('', '-')
                 and observed_thinking != expected_thinking):
-            raise SessionError('successor thinking level readback mismatch')
+            if not allow_model_drift:
+                raise SessionError('successor thinking level readback mismatch')
+            try:
+                thinking_ident(observed_thinking)
+            except SessionError:
+                raise SessionError('successor thinking level readback mismatch') from None
         if record['provider'] == 'pi' and (
             record.get('requires_first_turn')
             or (isinstance(record.get('mode_plan'), dict)
@@ -1231,6 +1707,10 @@ class Service:
             if row.get('AvailableModes') != []:
                 raise SessionError('Pi modeless catalog changed; preserve predecessor')
             return row
+        if is_hermes_profile(record['provider']):
+            # The CLI inspect view omits effective provider options. Read the
+            # exact successor's full snapshot before accepting the handoff.
+            row = {**row, 'options': self.hermes_successor_options(record['successor'], record['provider'])}
         checked = verifier(record['mode_plan'], row)
         if not checked.get('ok'):
             raise SessionError('successor unattended mode not verified')
@@ -1336,7 +1816,7 @@ class Service:
                 else:
                     os.environ[key] = old
 
-    def auto_route_scarce(self, source, source_pool, requested_mode, cwd, *, role=None):
+    def auto_route_scarce(self, source, source_pool, requested_mode, cwd, *, role=None, require_judgment=False):
         """Find an eligible alternative pool verified through `mode_plan` via `route_agent.py plan --json`.
 
         Tries `judgment` first, then `code` (and `bulk` when a per-role substrate constraint is active),
@@ -1366,6 +1846,8 @@ class Service:
         if role_allowed is not None and not role_allowed:
             return None
         kinds_to_try = ('judgment', 'code', 'bulk') if role_allowed is not None else ('judgment', 'code')
+        if require_judgment:
+            kinds_to_try = ('judgment',)
         for kind in kinds_to_try:
             excluded = set(base_excluded)
             for _ in range(MAX_AUTO_ROUTE_ATTEMPTS):
@@ -1410,8 +1892,16 @@ class Service:
                         if _lc_scarce.is_frontier_model(target_model):
                             raise SessionError('frontier model not eligible for automatic scarce reroute')
                     except ImportError:
-                        pass
+                        if require_judgment:
+                            raise SessionError('cannot verify judgment effort') from None
                     effort = thinking_ident(spec[2]) if len(spec) == 3 else None
+                    if require_judgment:
+                        effort = _lc_scarce.cap_thinking_for_profile(effort, 'coordination', require_judgment=True)
+                        if (
+                            (effort is None and target_provider != 'pi')
+                            or (effort is not None and effort.lower() not in _lc_scarce.JUDGMENT_EFFORTS)
+                        ):
+                            raise SessionError('unverified judgment effort')
                     if target_provider == source.get('Provider') and target_model == source.get('Model'):
                         raise SessionError('candidate matches scarce predecessor')
                     candidate_plan = self.mode_plan(source, requested_mode, target_provider=target_provider)
@@ -1555,7 +2045,9 @@ class Service:
                 requested_title=None, requested_role=None, route_kind=None, requested_provider=None,
                 allow_scarce_pool=False, allow_public_checkpoint=False, predecessor=None, worktrees=None,
                 requested_goal=None, requested_reason=None, work_profile=None, auto_route_best=False,
-                window_exception=None):
+                scope_profile=None, window_exception=None, headless=False, migrate_host='local'):
+        from ade_lead_profiles import PREFIX, REPO_SLUG, is_hermes_profile, is_hermes_provider, profile_launch
+
         requester = self.actor()
         predecessor = requester if predecessor is None else ident(predecessor)
         cross_agent = predecessor != requester
@@ -1587,10 +2079,13 @@ class Service:
             raise SessionError('--provider and --route-kind are mutually exclusive')
         if (work_profile is not None or auto_route_best) and (requested_provider is not None or route_kind is not None):
             raise SessionError('--work-profile/--auto-route is mutually exclusive with --provider and --route-kind')
+        import ade_lifecycle
         if work_profile is not None:
-            import ade_lifecycle
             if work_profile not in ade_lifecycle.VALID_WORK_PROFILES or work_profile == 'done':
                 raise SessionError(f'unsupported handoff --work-profile: {work_profile!r}')
+        if scope_profile is not None:
+            if scope_profile not in ade_lifecycle.VALID_WORK_PROFILES or scope_profile == 'done':
+                raise SessionError(f'unsupported handoff --scope-profile: {scope_profile!r}')
         explicit_provider = None if requested_provider is None else provider_model_ident(requested_provider)
         explicit_thinking = None if requested_thinking is None else thinking_ident(requested_thinking)
         explicit_title = None if requested_title is None else title_ident(requested_title)
@@ -1611,6 +2106,7 @@ class Service:
             retry_title = None
             inherited_goal = None
             inherited_goal_source = None
+            replacement = None
             if (isinstance(existing, dict) and existing.get('status') == 'creation-refused'
                     and existing.get('home') == str(self.home) and existing.get('kind') == 'handoff'
                     and existing.get('predecessor') == predecessor and existing.get('successor') is None
@@ -1649,6 +2145,7 @@ class Service:
                 if explicit_reason is None and isinstance(existing.get('reason'), str) and existing['reason'].strip():
                     with contextlib.suppress(SessionError):
                         explicit_reason = reason_ident(existing['reason'])
+                replacement = existing
                 existing = None
             if (isinstance(existing, dict) and existing.get('home') == str(self.home)
                     and existing.get('kind') == 'handoff' and existing.get('predecessor') == predecessor
@@ -1702,6 +2199,7 @@ class Service:
                 self.rename_abandoned_successor(existing, reason=dead_cause)
                 if isinstance(existing.get('abandoned_successor_rename'), dict):
                     abandoned_attempts[-1]['rename'] = existing['abandoned_successor_rename']
+                replacement = existing
                 existing = None
             if isinstance(existing, dict) and existing.get('status') == 'retry-ready':
                 if existing.get('home') != str(self.home) or existing.get('predecessor') != predecessor:
@@ -1743,6 +2241,7 @@ class Service:
                 self.rename_abandoned_successor(existing, reason='superseded-by-retry')
                 if retry_history and isinstance(existing.get('abandoned_successor_rename'), dict):
                     retry_history[-1]['rename'] = existing['abandoned_successor_rename']
+                replacement = existing
                 existing = None
             if existing:
                 if (not isinstance(existing, dict) or existing.get('home') != str(self.home)
@@ -1759,6 +2258,14 @@ class Service:
                     raise SessionError('existing transaction has a different requested goal; no create replayed')
                 if explicit_reason is not None and existing.get('reason') != explicit_reason:
                     raise SessionError('existing transaction has a different requested reason; no create replayed')
+                if work_profile is not None or auto_route_best or scope_profile is not None:
+                    routing = existing.get('lifecycle_routing')
+                    if not isinstance(routing, dict) or (
+                            (work_profile is not None or auto_route_best)
+                            and routing.get('work_profile') != (work_profile or 'coordination')):
+                        raise SessionError('existing transaction has a different work profile; no create replayed')
+                    if scope_profile is not None and routing.get('attested_scope_profile') != scope_profile:
+                        raise SessionError('existing transaction has a different scope attestation; no create replayed')
                 prior = existing.get('identity') if isinstance(existing.get('identity'), dict) else None
                 if prior is not None and (
                         (explicit_title is not None and prior.get('title') != explicit_title)
@@ -1789,6 +2296,32 @@ class Service:
                     raise SessionError('existing transaction was not launched with this window exception; '
                                        'no create replayed')
                 return existing  # duplicate/ambiguous creation is never replayed
+            retained_scope = None
+            retained_judgment = False
+            inherited_attestation = False
+            if replacement is not None and 'lifecycle_routing' in replacement:
+                prior_routing = replacement['lifecycle_routing']
+                if not isinstance(prior_routing, dict):
+                    raise SessionError('prior automatic route is unreadable; no replacement launched')
+                if explicit_provider is not None or route_kind is not None:
+                    raise SessionError('automatic handoff replacement must keep lifecycle routing')
+                prior_work = prior_routing.get('work_profile')
+                retained_scope = prior_routing.get('scope_profile', prior_work)
+                prior_attested = prior_routing.get('attested_scope_profile')
+                valid_profiles = ade_lifecycle.VALID_WORK_PROFILES[1:]
+                if (
+                    prior_work not in valid_profiles or retained_scope not in valid_profiles
+                    or (prior_attested is not None and prior_attested not in valid_profiles)
+                ):
+                    raise SessionError('prior automatic route has invalid scope evidence; no replacement launched')
+                if work_profile is None and not auto_route_best:
+                    work_profile = prior_work
+                if scope_profile is None and prior_attested is not None:
+                    scope_profile = prior_attested
+                    inherited_attestation = True
+                retained_judgment = prior_routing.get('judgment_floor') is True
+            if scope_profile is not None and work_profile is None and not auto_route_best:
+                raise SessionError('--scope-profile requires --work-profile or --auto-route')
             if window_exception is not None:
                 # Per-session context-window exception (issue #1301 part 2): fail closed before anything is created.
                 # Checked only here, once a NEW launch is certain: a replay of a handoff that already used the
@@ -1812,7 +2345,7 @@ class Service:
             if (not isinstance(source.get('Provider'), str) or not source['Provider']
                     or not isinstance(source.get('Model'), str) or source['Model'] in ('', '-', 'default')):
                 raise SessionError('concrete predecessor provider/model unavailable')
-            if cross_agent:
+            if cross_agent or (is_hermes_provider(source['Provider']) and not self.env.get('PASEO_WORKSPACE_ID')):
                 workspace, placement = self._predecessor_workspace(predecessor, source)
             else:
                 workspace = self.env.get('PASEO_WORKSPACE_ID')
@@ -1839,16 +2372,53 @@ class Service:
                         break
                     except SessionError:
                         continue
+            launch_source = source
+            auto_route = None
+            quota_reroute = None
+            lifecycle_routing = None
+            classified_checkpoint_sha = None
+            chk_cap = 8 * 1024 * 1024 if enrolled_role is not None else 1024 * 1024
+            project_lead = structured_project_lead(source, src_labels, chain_id)
+            lead_floor = project_lead or ade_lifecycle.is_lead_role(effective_role)
+            repo = src_labels.get('ade.repo') or chain_labels.get('ade.repo')
+            try:
+                enrolled_profile = profile_launch(repo) if project_lead and isinstance(repo, str) else None
+            except (OSError, ValueError) as exc:
+                raise SessionError(f'cannot read lead profile registry: {exc}') from None
+            hermes_rollback = bool(
+                project_lead and not enrolled_profile and isinstance(repo, str) and REPO_SLUG.fullmatch(repo)
+                and source['Provider'] == f'{PREFIX}{repo}'
+                and (explicit_provider is None or explicit_provider[0] == 'hermes')
+            )
+            named_target = explicit_provider[0] if explicit_provider else source['Provider']
+            if (not hermes_rollback and is_hermes_profile(named_target)
+                    and (not enrolled_profile or named_target != enrolled_profile['provider'])):
+                raise SessionError('named Hermes providers require the matching enrolled repo lead')
+            if (enrolled_profile or hermes_rollback) and explicit_provider is None and (
+                route_kind or work_profile is not None or auto_route_best
+            ):
+                raise SessionError('Hermes repo lead succession uses the configured profile or rollback; omit automatic routing flags')
             route = (
                 (self.route_successor(route_kind, excluded, cwd, role=effective_role)
                  if effective_role else self.route_successor(route_kind, excluded, cwd))
                 if route_kind else None
             )
-            launch_source = source
-            auto_route = None
-            quota_reroute = None
-            lifecycle_routing = None
-            if route:
+            configured_launch = None
+            if (enrolled_profile or hermes_rollback) and explicit_provider is None:
+                lead_of = _load_sibling('ade_lead_of')
+                try:
+                    configured_launch = lead_of.lead_launch_for_repo(repo, self.env)
+                except lead_of.EnsureError as exc:
+                    raise SessionError(str(exc)) from None
+                target_provider, target_model = configured_launch['provider'], configured_launch['model']
+                if hermes_rollback and target_provider != 'hermes':
+                    raise SessionError('Hermes profile rollback requires the configured bare Hermes provider')
+                launch_source = {**source, 'Provider': target_provider, 'Model': target_model}
+                plan = self.mode_plan(
+                    source, requested_mode, target_provider=target_provider, target_model=target_model,
+                    hermes_rollback=hermes_rollback,
+                )
+            elif route:
                 if requested_mode is not None:
                     raise SessionError('routed Pi handoff cannot preserve a restrictive mode')
                 launch_source = {**source, 'Provider': 'pi', 'Model': route['model']}
@@ -1859,6 +2429,7 @@ class Service:
                 launch_source = {**source, 'Provider': target_provider, 'Model': target_model}
                 plan = self.mode_plan(
                     source, requested_mode, target_provider=target_provider, target_model=target_model,
+                    hermes_rollback=hermes_rollback,
                 )
                 target_quota = self.check_pool_headroom(target_provider, target_model, cwd)
                 if isinstance(target_quota, dict) and target_quota.get('scarce'):
@@ -1870,28 +2441,52 @@ class Service:
                         'honoring explicit --provider'
                     )
             elif work_profile is not None or auto_route_best:
-                import ade_lifecycle
                 profile = work_profile or 'coordination'
+                brief_data = read_regular(checkpoint, chk_cap)
+                classified_checkpoint_sha = digest(brief_data)
+                if inherited_attestation and classified_checkpoint_sha != replacement.get('checkpoint_sha256'):
+                    raise SessionError('changed checkpoint requires a fresh --scope-profile attestation')
+                protected_brief = protected_handoff_brief(brief_data.decode('utf-8'), usable_title(source.get('Name')))
+                minimum_profiles = [profile, retained_scope or profile]
+                if scope_profile is not None:
+                    minimum_profiles.append(scope_profile)
+                if protected_brief:
+                    minimum_profiles.append('complex_code')
+                admitted_scope = max(minimum_profiles, key=ade_lifecycle.VALID_WORK_PROFILES.index)
+                require_judgment = lead_floor or retained_judgment or admitted_scope in ade_lifecycle.JUDGMENT_PROFILES
+                if (
+                    require_judgment
+                    and explicit_thinking is not None
+                    and explicit_thinking.lower() not in ade_lifecycle.JUDGMENT_EFFORTS
+                ):
+                    raise SessionError('automatic handoff requires judgment and high effort; remove or raise --thinking')
 
                 def _verify_candidate_mode(tp, tm):
                     return self.mode_plan(source, requested_mode, target_provider=tp)
 
                 route_eval = ade_lifecycle.evaluate_handoff_route(
-                    profile,
+                    admitted_scope,
                     cwd=cwd,
                     lead_id=requester,
                     current_provider=source.get('Provider'),
                     current_model=source.get('Model'),
                     current_thinking=source.get('Thinking'),
                     role=effective_role,
+                    require_judgment=require_judgment,
                     runner=self.runner,
                     env=self.env,
                     mode_verifier=_verify_candidate_mode,
                 )
                 if not route_eval.get('eligible') or not isinstance(route_eval.get('selected'), dict):
+                    refusal = route_eval['reason']
+                    if refusal == 'no-eligible-successor-route':
+                        detail = next((candidate['detail'] for candidate in route_eval.get('candidates_evaluated', [])
+                                       if candidate.get('detail')), '')
+                        if detail:
+                            refusal = f'{refusal}: {detail}'
                     raise SessionError(
-                        f'handoff lifecycle routing found no eligible successor for profile {profile!r} '
-                        f'({route_eval.get("reason")}); keep working or pass explicit --provider PROVIDER/MODEL'
+                        f'handoff lifecycle routing refused profile {profile!r} '
+                        f'({refusal}); no successor launched'
                     )
                 sel = route_eval['selected']
                 plan = sel.pop('mode_plan')
@@ -1903,6 +2498,10 @@ class Service:
                 launch_source = {**source, 'Provider': sel['provider'], 'Model': sel['model']}
                 lifecycle_routing = {
                     'work_profile': profile,
+                    'scope_profile': admitted_scope,
+                    'attested_scope_profile': scope_profile,
+                    'judgment_floor': require_judgment,
+                    'protected_brief': protected_brief,
                     'reason': route_eval['reason'],
                     'selected': sel,
                     'stepped_down_cost': bool(route_eval.get('stepped_down_cost')),
@@ -1922,6 +2521,7 @@ class Service:
                     else:
                         auto_route = self.auto_route_scarce(
                             source, source_quota['pool'], requested_mode, cwd, role=effective_role,
+                            require_judgment=lead_floor,
                         )
                         if auto_route is None:
                             role_note = f' (role {effective_role} pool policy enforced)' if effective_role else ''
@@ -1977,6 +2577,7 @@ class Service:
                             current_model=source.get('Model'),
                             current_thinking=source.get('Thinking'),
                             role=effective_role,
+                            require_judgment=lead_floor,
                             runner=self.runner,
                             env=self.env,
                             mode_verifier=_verify_stepdown_mode,
@@ -1997,6 +2598,8 @@ class Service:
                         launch_source = {**source, 'Provider': sel['provider'], 'Model': sel['model']}
                         lifecycle_routing = {
                             'work_profile': 'coordination',
+                            'scope_profile': 'coordination',
+                            'judgment_floor': lead_floor,
                             'reason': f'frontier-model-stepdown ({source.get("Model")}): {route_eval["reason"]}',
                             'selected': sel,
                             'stepped_down_cost': True,
@@ -2008,8 +2611,42 @@ class Service:
                         )
                     else:
                         plan = self.mode_plan(source, requested_mode)
+            vguard = _load_sibling('ade_venice_guard')
+            venice_approved = False
+            if vguard.is_venice_target(launch_source.get('Provider'), launch_source.get('Model')):
+                pred_labels = self._merged_labels(predecessor, source)
+                prior_chain_id = self.chain_identity(predecessor) or {}
+                prior_chain_labels = prior_chain_id.get('labels') if isinstance(prior_chain_id.get('labels'), dict) else {}
+                verified_roles = (
+                    enrolled_role,
+                    pred_labels.get('ade.role'),
+                    pred_labels.get('ade.coord.role'),
+                    prior_chain_labels.get('ade.role'),
+                    prior_chain_labels.get('ade.coord.role'),
+                )
+                v_ok, v_detail = vguard.check_venice_launch(
+                    launch_source.get('Provider'),
+                    launch_source.get('Model'),
+                    env=self.env,
+                    caller_labels=pred_labels,
+                    roles=verified_roles,
+                    cwds=(cwd,),
+                    agent_ids=(predecessor, self.env.get('PASEO_AGENT_ID')),
+                    paseo_home=self.home,
+                )
+                if not v_ok:
+                    raise SessionError(v_detail)
+                venice_approved = True
+                if v_detail != 'not-venice':
+                    self.progress(f'venice guard: {v_detail}')
+            if (
+                auto_route is not None and lead_floor and explicit_thinking is not None
+                and explicit_thinking.lower() not in ade_lifecycle.JUDGMENT_EFFORTS
+            ):
+                raise SessionError('automatic handoff requires judgment and high effort; remove or raise --thinking')
             thinking = (
                 explicit_thinking
+                or (configured_launch['thinking'] if configured_launch else None)
                 or (route.get('thinking') if route else None)
                 or (auto_route.get('thinking') if auto_route else None)
             )
@@ -2021,24 +2658,194 @@ class Service:
                     with contextlib.suppress(SessionError):
                         thinking = thinking_ident(inherited)
             identity = self.plan_identity(source, predecessor, explicit_title, explicit_role, retry_title=retry_title)
+            if project_lead:
+                identity['project_lead'] = True
             if isinstance(identity.get('labels'), dict):
                 identity['labels'].pop('ade.coord.role', None)
+                pred_live_labels = self._merged_labels(predecessor, source)
+                if headless or pred_live_labels.get('ade.lead_mode') == 'headless':
+                    identity['labels']['ade.lead_mode'] = 'headless'
+            else:
+                pred_live_labels = self._merged_labels(predecessor, source)
             token = str(uuid.uuid4())
             if window_exc is not None and launch_source['Provider'] != 'claude':
                 raise SessionError(
                     f'window exception {window_exc["id"]} sets a Claude Code environment variable; the successor '
                     f'provider is {launch_source["Provider"]!r}: nothing created (omit --window-exception or keep Claude)')
-            chk_cap = 8 * 1024 * 1024 if enrolled_role is not None else 1024 * 1024
-            preserved, sha = self.checkpoint(checkpoint, token=token, max_bytes=chk_cap)
+            preserved, sha = self.checkpoint(
+                checkpoint, token=token, max_bytes=chk_cap, expected_sha=classified_checkpoint_sha,
+            )
+            head_sha = self.git_head(cwd)
+            fleet_migration = None
+            fleet_transfer = None
+            remote_target_server = None
+            dest_stage = None
+            stager = None
+            if migrate_host == 'auto':
+                fleads = _load_sibling('ade_fleet_leads')
+                eff_labels = dict(pred_live_labels)
+                if headless:
+                    eff_labels['ade.lead_mode'] = 'headless'
+                preflight = fleads.check_cross_host_handoff_preflight(
+                    cwd,
+                    lead_id=predecessor,
+                    claims_dir=self.fleet_claims_dir,
+                    reports_dir=self.fleet_reports_dir,
+                    labels=eff_labels,
+                )
+                if not preflight['ok']:
+                    fleet_migration = {
+                        'mode': 'auto',
+                        'outcome': 'local_fallback',
+                        'blockers': list(preflight['blockers']),
+                    }
+                    self.progress(
+                        'fleet cross-host preflight blocked; falling back to local handoff: '
+                        + ', '.join(preflight['blockers'])
+                    )
+                else:
+                    lead_of_mod = _load_sibling('ade_lead_of')
+                    repo_name = checkpoint_frontmatter_repo(preserved, max_bytes=chk_cap) or Path(cwd).resolve().name
+                    local_sid = lead_of_mod._local_server_id_for_lead(self.env, self.home)
+                    t_host, t_srv, is_remote = lead_of_mod._select_fleet_lead_host(
+                        repo_name,
+                        cwd,
+                        env=self.env,
+                        home=self.home,
+                        fleet_host_selector=self.fleet_host_selector,
+                        provider_hint=launch_source['Provider'],
+                        model_hint=launch_source['Model'],
+                    )
+                    hermes_refusal = None
+                    if is_remote and lead_of_mod.is_hermes_provider(launch_source['Provider']):
+                        try:  # a Hermes successor moves only to a Hermes host (operator ruling 2026-12-13: bigmac only)
+                            self.hermes_host_check(t_host or '')
+                        except SessionError as exc:
+                            hermes_refusal = str(exc)
+                    if not is_remote:
+                        fleet_migration = {'mode': 'auto', 'outcome': 'local_optimal', 'host': t_host}
+                    elif hermes_refusal is not None:
+                        fleet_migration = {
+                            'mode': 'auto',
+                            'outcome': 'local_fallback',
+                            'blockers': [f'hermes_host_refused:{t_host}'],
+                        }
+                        self.progress(f'{hermes_refusal}; falling back to local handoff')
+                    else:
+                        fclient, fprobe = lead_of_mod._probe_fleet_lead_client(
+                            repo_name,
+                            explicit_client=self.fleet_lead_client,
+                            env=self.env,
+                            home=self.home,
+                        )
+                        if fclient is None:
+                            fleet_migration = {
+                                'mode': 'auto',
+                                'outcome': 'local_fallback',
+                                'blockers': ['fleet_leads_not_provisioned'],
+                            }
+                        elif fprobe is not None and fprobe[2] is not None:
+                            fleet_migration = {
+                                'mode': 'auto',
+                                'outcome': 'local_fallback',
+                                'blockers': [f'fleet_authority_unavailable:{fprobe[2]}'],
+                            }
+                        else:
+                            tier1_meta = _resolve_tier1_session_log(cwd, self.env, self.fleet_handoffs_dir)
+                            stager = (
+                                self.fleet_artifact_stager
+                                if self.fleet_artifact_stager is not None
+                                else _SshFleetArtifactStager(env=self.env, runner=self.runner)
+                            )
+                            try:
+                                dest_stage = stager.stage_bundle(
+                                    t_host,
+                                    repo_name=repo_name,
+                                    token=token,
+                                    checkpoint_path=preserved,
+                                    checkpoint_sha256=sha,
+                                    tier1_meta=tier1_meta,
+                                    head_sha=head_sha,
+                                    record_filename=path.name,
+                                )
+                            except (SessionError, OSError, ValueError) as exc:
+                                dest_stage = None
+                                fleet_migration = {
+                                    'mode': 'auto',
+                                    'outcome': 'local_fallback',
+                                    'blockers': [f'remote_staging_failed:{exc}'],
+                                }
+                                self.progress(f'fleet remote staging failed; falling back to local handoff: {exc}')
+                            if dest_stage is not None:
+                                now_val = self.fleet_now_ms() if self.fleet_now_ms is not None else int(time.time() * 1000)
+                                xfer = fleads.begin_lead_transfer(
+                                    fclient,
+                                    repo_name,
+                                    predecessor_agent_id=predecessor,
+                                    target_host=t_host,
+                                    target_server_id=t_srv,
+                                    attempt_id=token,
+                                    now_ms=now_val,
+                                )
+                                if xfer.get('status') != 'transferring':
+                                    dest_stage = None
+                                    fleet_migration = {
+                                        'mode': 'auto',
+                                        'outcome': 'local_fallback',
+                                        'blockers': [f"transfer_fence_{xfer.get('status')}:{xfer.get('error') or ''}".rstrip(':')],
+                                    }
+                                    self.progress(
+                                        f"fleet transfer fence did not engage ({xfer.get('status')}); falling back to local handoff"
+                                    )
+                                else:
+                                    local_host = (self.env.get('ADE_LOCAL_HOST') or '').strip() or 'local'
+                                    fleet_transfer = {
+                                        'repo': repo_name,
+                                        'epoch': xfer['epoch'],
+                                        'seq': xfer['seq'],
+                                        'attempt_id': token,
+                                        'fence_deadline_ms': xfer['record']['candidate']['fence_deadline_ms'],
+                                        'predecessor_host': local_host,
+                                        'predecessor_server_id': local_sid,
+                                        'predecessor_home': str(self.home),
+                                        'target_host': t_host,
+                                        'target_server_id': t_srv,
+                                        'tier1_session_log': tier1_meta,
+                                        'dest_paths': {
+                                            'cwd': dest_stage['cwd'],
+                                            'state_dir': dest_stage['state_dir'],
+                                            'paseo_home': dest_stage['paseo_home'],
+                                            'checkpoint': dest_stage['checkpoint'],
+                                            'record': dest_stage['record'],
+                                            'ack_file': dest_stage['ack_file'],
+                                            'tier1_path': dest_stage.get('tier1_path'),
+                                        },
+                                    }
+                                    fleet_migration = {
+                                        'mode': 'auto',
+                                        'outcome': 'remote_transfer',
+                                        'target_host': t_host,
+                                        'target_server_id': t_srv,
+                                    }
+                                    remote_target_server = _server_ident(t_srv)
+                                    placement = 'new-workspace'
+                                    if isinstance(identity.get('labels'), dict):
+                                        identity['labels']['ade.lead_mode'] = 'headless'
+                                        with contextlib.suppress(SessionError):
+                                            identity['labels']['ade.predecessor_server'] = _server_ident(local_sid)
             record = {'schema_version': 1, 'kind': 'handoff', 'token': token, 'identity': identity,
                       'predecessor': predecessor, 'requested_by': requester, 'cross_agent': cross_agent,
                       'successor': None, 'home': str(self.home),
                       'cwd': cwd, 'workspace': workspace, 'workspace_placement': placement,
                       'provider': launch_source['Provider'],
-                      'model': launch_source['Model'], 'thinking': thinking, 'mode_plan': plan, 'head': self.git_head(cwd),
+                      'model': launch_source['Model'], 'thinking': thinking, 'mode_plan': plan, 'head': head_sha,
                       'checkpoint': preserved, 'checkpoint_sha256': sha,
                       'reason': explicit_reason or '',
                       'status': 'creation-unknown', 'ack': None, 'record': str(path)}
+            if fleet_migration is not None:
+                record['fleet_migration'] = fleet_migration
+            if fleet_transfer is not None:
+                record['fleet_transfer'] = fleet_transfer
             if enrolled_role is not None:
                 record['coord_role'] = enrolled_role
                 if enrolled_snap is not None:
@@ -2107,10 +2914,39 @@ class Service:
                 except (wx.WindowExceptionError, OSError) as exc:
                     raise SessionError(f'window exception refused, nothing created: {exc}') from None
             self.save(path, record)  # survives crash before/after unknown native effect
-            tool = shlex.quote(str(Path(__file__).with_name('ade-self-session').resolve()))
-            common = f"{tool} --state-dir {shlex.quote(str(self.state))} --paseo-home {shlex.quote(str(self.home))}"
-            record_arg = '--record ' + shlex.quote(str(path))
-            ack_arg = '--ack-file ' + shlex.quote(str(self.state / (token + '.ack.json')))
+            def _dest_record_view(src_rec: dict) -> dict:
+                assert dest_stage is not None
+                return {
+                    **src_rec,
+                    'home': dest_stage['paseo_home'],
+                    'cwd': dest_stage['cwd'],
+                    'checkpoint': dest_stage['checkpoint'],
+                    'record': dest_stage['record'],
+                }
+
+            if dest_stage is not None and stager is not None and fleet_transfer is not None:
+                stager.stage_record(
+                    fleet_transfer['target_host'],
+                    record_path=dest_stage['record'],
+                    record_doc=_dest_record_view(record),
+                )
+                tool = shlex.quote(dest_stage['tool'])
+                common = f"{tool} --state-dir {shlex.quote(dest_stage['state_dir'])} --paseo-home {shlex.quote(dest_stage['paseo_home'])}"
+                record_arg = '--record ' + shlex.quote(dest_stage['record'])
+                ack_arg = '--ack-file ' + shlex.quote(dest_stage['ack_file'])
+                prompt_checkpoint = dest_stage['checkpoint']
+                prompt_record = dest_stage['record']
+                prompt_ack_path = dest_stage['ack_file']
+                launch_cwd = dest_stage['cwd']
+            else:
+                tool = shlex.quote(str(Path(__file__).with_name('ade-self-session').resolve()))
+                common = f"{tool} --state-dir {shlex.quote(str(self.state))} --paseo-home {shlex.quote(str(self.home))}"
+                record_arg = '--record ' + shlex.quote(str(path))
+                ack_arg = '--ack-file ' + shlex.quote(str(self.state / (token + '.ack.json')))
+                prompt_checkpoint = preserved
+                prompt_record = str(path)
+                prompt_ack_path = str(self.state / (token + '.ack.json'))
+                launch_cwd = cwd
             if plan['status'] == 'exempt':
                 mode_instruction = 'Preserve the explicit operator-requested restrictive mode. '
             elif plan.get('evidence') == 'source-modeless' and plan.get('mode_id') is None:
@@ -2147,13 +2983,32 @@ class Service:
                     )
             else:
                 goal_note = ''
+            scope_note = ''
+            if lifecycle_routing is not None:
+                if scope_profile is not None:
+                    scope_note = (
+                        f'Read the whole checkpoint against the declared scope profile {scope_profile}. '
+                        'Include scope_profile in your acknowledgement only after you verify that scope. '
+                    )
+                scope_note += (
+                    'Before any work expands beyond the routed scope, run '
+                    f'{common} check-scope {record_arg} --work-profile PROFILE with the new profile. '
+                    'If it reports that an upgrade is required, get an eligible route before expanded work. '
+                )
+            hermes_identity = ''
+            if is_hermes_provider(launch_source['Provider']):
+                hermes_identity = (
+                    'Hermes may omit PASEO_AGENT_ID from tool shells. Read your own full ID from the successor field '
+                    'of this transaction after the creation receipt is saved. Set PASEO_AGENT_ID to that ID for each '
+                    'ADE tool call including accept and finish. If the field is empty, wait for the receipt. '
+                )
             prompt = (
-                f'Self-handoff {token}. {mode_instruction}'
-                f'Read checkpoint {preserved}. Transaction {path}. Do not write project files yet.{wt_note}{goal_note} '
-                f'Write your own nonsecret JSON acknowledgement at {self.state / (token + ".ack.json")} '
+                f'Self-handoff {token}. {mode_instruction}{hermes_identity}'
+                f'Read checkpoint {prompt_checkpoint}. Transaction {prompt_record}. Do not write project files yet.{wt_note}{goal_note} '
+                f'Write your own nonsecret JSON acknowledgement at {prompt_ack_path} '
                 'containing token, checkpoint_sha256, head and next_action; head must equal the '
                 'transaction record\'s head, which is null (JSON null) when the cwd is not a git repository. Read and confirm the '
-                f'checkpoint and scope yourself, then run {common} accept {record_arg} {ack_arg}. '
+                f'checkpoint and scope yourself. {scope_note}Then run {common} accept {record_arg} {ack_arg}. '
                 'If creation receipt is not yet saved, wait and retry accept only. '
                 f'After acknowledgement, run {common} finish {record_arg}: it waits (bounded; by default until the predecessor '
                 f'has stayed idle for 45 s, at most 25 min) while the predecessor finishes, so run it once and let it wait: start it in the background or with a tool '
@@ -2190,6 +3045,18 @@ class Service:
                            f'{window_exc["id"]}: CLAUDE_CODE_AUTO_COMPACT_WINDOW={window_exc["window"]} '
                            f'(default 300000); it ends with this session, so a further handoff starts at the default '
                            f'unless you request and get another (bin/ade-window-exception).')
+            if fleet_transfer is not None:
+                t1 = fleet_transfer.get('tier1_session_log')
+                t1_note = (
+                    f" Tier-1 SESSION_LOG.md ({t1['rel_canonical']}, sha256={t1['sha256']}) is bundled for /baton."
+                    if isinstance(t1, dict) else ''
+                )
+                prompt += (
+                    f" CROSS-HOST FLEET TRANSFER (repo={fleet_transfer['repo']}, epoch={fleet_transfer['epoch']}, "
+                    f"target={fleet_transfer['target_host']}/{fleet_transfer['target_server_id']}). "
+                    f"Stay in standby until `accept` commits the atomic `ADE_FLEET_LEADS_V1` CAS; "
+                    f"if `accept` reports fenced rollback, abort immediately without touching the repo and self-archive.{t1_note}"
+                )
             try:
                 thinking_args = ('--thinking', thinking) if thinking else ()
                 goal_args = (f'--goal={carried_goal}',) if (carried_goal is not None and pass_goal_flag) else ()
@@ -2203,17 +3070,29 @@ class Service:
                     if window_exc is not None else ()
                 )
                 where = ('--workspace', workspace) if placement == 'existing' else ('--new-workspace', 'local')
-                result = self.native('agent', 'run', *where, '--cwd', cwd,
+                launch_env_overrides = (
+                    {vguard.ALLOW_VENICE_ENV: '1'}
+                    if venice_approved and vguard.is_paseo_shim('paseo', env=self.env)
+                    else None
+                )
+                result = self.native('agent', 'run', *where, '--cwd', launch_cwd,
                                      '--provider', launch_source['Provider'] + '/' + launch_source['Model'],
                                      *(('--mode', plan['mode_id']) if plan['mode_id'] else ()),
                                      *thinking_args, *goal_args, *pi_env_args, *window_args, '--no-wait', '--label',
                                      'ade.handoff=' + token, '--title=' + identity['title'],
                                      *(a for k, v in identity['labels'].items() for a in ('--label', f'{k}={v}')),
-                                     '--', prompt, detached=True)
+                                     '--', prompt, detached=True, env_overrides=launch_env_overrides,
+                                     remote_host=remote_target_server)
                 if not isinstance(result, dict):
                     raise SessionError('malformed creation receipt')
                 record['successor'] = ident(result.get('agentId', ''))
                 record['status'] = 'awaiting-ack'
+                if dest_stage is not None and stager is not None and fleet_transfer is not None:
+                    stager.stage_record(
+                        fleet_transfer['target_host'],
+                        record_path=dest_stage['record'],
+                        record_doc=_dest_record_view(record),
+                    )
                 if window_exc is not None:
                     try:
                         wx.consume(window_exc['id'], record['successor'], token)
@@ -2237,7 +3116,8 @@ class Service:
                 if (isinstance(error, NativeError)
                         and ((error.outcome == 'refused' and code in PRE_CREATE_REFUSAL_CODES)
                              or (code in (None, '') and rc is not None and rc > 0))
-                        and record.get('successor') is None and self.token_agents_absent(record['token']) is True):
+                        and record.get('successor') is None
+                        and self.token_agents_absent(record['token'], remote_host=remote_target_server) is True):
                     record['status'] = 'creation-refused'
                 self.save(path, record)
                 return record
@@ -2335,10 +3215,10 @@ class Service:
         record['goal_state'] = state
         return {'goal_harness': harness, 'goal_state': state}
 
-    def token_agents_absent(self, token):
+    def token_agents_absent(self, token, *, remote_host=None):
         """True only when `agent ls --label ade.handoff=TOKEN` answers a list with no agent (a failed probe is False)."""
         try:
-            rows = self.native('agent', 'ls', '-a', '-g', '--label', 'ade.handoff=' + token)
+            rows = self.native('agent', 'ls', '-a', '-g', '--label', 'ade.handoff=' + token, remote_host=remote_host)
         except SessionError:
             return False
         return isinstance(rows, list) and not rows
@@ -2651,11 +3531,20 @@ class Service:
 
     def accept(self, path, ack_file):
         with self.transaction(self.load_record(path)) as (target, record):
-            if not record or record.get('home') != str(self.home):
+            is_cross_host_ft = isinstance(record, dict) and isinstance(record.get('fleet_transfer'), dict)
+            if not record or (not is_cross_host_ft and record.get('home') != str(self.home)):
                 raise SessionError('transaction unavailable on this daemon home')
             if self.actor() != record.get('successor'):
                 raise SessionError('only exact recorded successor can acknowledge')
             succ_row = self.verify_successor(record)
+            routing = record.get('lifecycle_routing')
+            if isinstance(routing, dict) and routing.get('judgment_floor') is True:
+                from ade_lifecycle import JUDGMENT_EFFORTS
+
+                effort = succ_row.get('Thinking')
+                high_effort = isinstance(effort, str) and effort.lower() in JUDGMENT_EFFORTS
+                if not high_effort and not verified_modeless_pi(record, succ_row):
+                    raise SessionError('successor judgment effort is unverified; preserve predecessor')
             if isinstance(record.get('goal'), str) and record['goal']:
                 self.inspect_goal_carry(record, succ_row)
                 if record.get('goal_state') == 'mismatch':
@@ -2676,6 +3565,11 @@ class Service:
                 raise SessionError('ack must attest token, checkpoint digest, HEAD and next action')
             safe_ack = {k: ack[k] for k in ('token', 'checkpoint_sha256', 'head', 'next_action')}
             safe_ack['agent_id'] = record['successor']
+            attested_scope = routing.get('attested_scope_profile') if isinstance(routing, dict) else None
+            if attested_scope is not None:
+                if ack.get('scope_profile') != attested_scope:
+                    raise SessionError('ack must attest the whole-checkpoint scope_profile; preserve predecessor')
+                safe_ack['scope_profile'] = attested_scope
             if record.get('ack') and record['ack'] != safe_ack:
                 raise SessionError('conflicting acknowledgement; preserve existing receipt')
             if record['status'] not in ('awaiting-ack', 'acknowledged', 'ack-pending-turn'):
@@ -2683,6 +3577,37 @@ class Service:
             if record.get('first_real_turn') and record['status'] == 'acknowledged':
                 return record
             first_ack = record['status'] == 'awaiting-ack'
+            ft = record.get('fleet_transfer')
+            if isinstance(ft, dict) and not ft.get('accepted_epoch'):
+                fleads = _load_sibling('ade_fleet_leads')
+                lead_of_mod = _load_sibling('ade_lead_of')
+                fclient, _ = lead_of_mod._probe_fleet_lead_client(
+                    ft['repo'],
+                    explicit_client=self.fleet_lead_client,
+                    env=self.env,
+                    home=self.home,
+                )
+                if fclient is None:
+                    raise SessionError('cross-host fleet lead authority unavailable at accept; refusing commit fail-closed')
+                now_val = self.fleet_now_ms() if self.fleet_now_ms is not None else int(time.time() * 1000)
+                acc = fleads.accept_lead_transfer(
+                    fclient,
+                    ft['repo'],
+                    expected_seq=ft['seq'],
+                    expected_epoch=ft['epoch'],
+                    attempt_id=ft['attempt_id'],
+                    successor_host=ft['target_host'],
+                    successor_server_id=ft['target_server_id'],
+                    successor_agent_id=record['successor'],
+                    now_ms=now_val,
+                )
+                if acc.get('status') != 'accepted':
+                    raise SessionError(
+                        f"cross-host transfer fenced ({acc.get('reason') or acc.get('error') or acc.get('status')}); "
+                        "abort immediately without touching repo and self-archive"
+                    )
+                ft['accepted_epoch'] = acc['epoch']
+                ft['accepted_seq'] = acc['seq']
             record['ack'] = safe_ack
             record['status'] = 'ack-pending-turn' if record.get('requires_first_turn') else 'acknowledged'
             # when the successor attested: ade_lead_succession redirects peers to it only while this is recent (rq-38); a
@@ -2704,6 +3629,48 @@ class Service:
                 self.reassert_identity(record, 'accept')
                 if first_ack:
                     self.request_predecessor_goal_clear(record)
+            self.save(target, record)
+            return record
+
+    def rollback_fleet_transfer(self, path, *, now_ms=None):
+        """Step 3 fenced rollback (`docs/fleet-load-distribution.md` §XII.E.3): after `fence_deadline_ms` elapses,
+        predecessor recovers ONLY by CAS-bumping `epoch` to `E+1`, permanently fencing any late successor."""
+        with self.transaction(self.load_record(path)) as (target, record):
+            if not record or record.get('home') != str(self.home):
+                raise SessionError('transaction unavailable on this daemon home')
+            if not self._can_act_for_predecessor(record):
+                raise SessionError('only predecessor or cross-agent requester may roll back a fleet transfer')
+            ft = record.get('fleet_transfer')
+            if not isinstance(ft, dict):
+                raise SessionError('handoff record has no fleet_transfer to roll back')
+            fleads = _load_sibling('ade_fleet_leads')
+            lead_of_mod = _load_sibling('ade_lead_of')
+            fclient, _ = lead_of_mod._probe_fleet_lead_client(
+                ft['repo'],
+                explicit_client=self.fleet_lead_client,
+                env=self.env,
+                home=self.home,
+            )
+            if fclient is None:
+                raise SessionError('fleet lead authority unavailable for rollback')
+            t_ms = now_ms if now_ms is not None else (
+                self.fleet_now_ms() if self.fleet_now_ms is not None else int(time.time() * 1000)
+            )
+            rb = fleads.rollback_lead_transfer(
+                fclient,
+                ft['repo'],
+                predecessor_agent_id=record['predecessor'],
+                abandoned_agent_id=record.get('successor'),
+                now_ms=t_ms,
+            )
+            if rb.get('status') != 'rolled_back':
+                raise SessionError(
+                    f"fleet transfer rollback failed ({rb.get('status')}): "
+                    f"{rb.get('error') or rb.get('fence_deadline_ms') or 'cannot roll back'}"
+                )
+            ft['rolled_back_epoch'] = rb['epoch']
+            ft['rolled_back_seq'] = rb['seq']
+            record['status'] = 'predecessor-restored'
             self.save(target, record)
             return record
 
@@ -2806,12 +3773,24 @@ class Service:
             if result.returncode != 0:
                 raise SessionError('handoff router failed; no successor launched')
             data = json.loads(result.stdout)
-            row = data['slices'][0]
-            if data.get('stale') is not False or len(data['slices']) != 1:
-                raise SessionError('handoff requires fresh unambiguous routing evidence')
-            if (row.get('agent') != 'pi' or not isinstance(row.get('model'), str)
-                    or not row['model'] or not isinstance(row.get('service'), str)
-                    or row['service'] in excluded):
+            slices = data['slices']
+            stale = data['stale']
+            if type(stale) is not bool or not isinstance(slices, list):
+                raise ValueError('invalid router plan')
+            if stale:
+                raise SessionError('handoff router evidence is stale; no successor launched')
+            if len(slices) != 1 or not isinstance(slices[0], dict):
+                raise ValueError('expected one router slice')
+            row = slices[0]
+            choice = (row['agent'], row['model'], row['service'])
+            if choice == (None, None, None) and row['dispatch'] is None:
+                why = row.get('why')
+                detail = ' '.join(why.split())[:240] if isinstance(why, str) else ''
+                suffix = f' ({detail})' if detail else ''
+                raise SessionError(f'no eligible successor route{suffix}; no successor launched')
+            if not all(isinstance(value, str) and value.strip() for value in choice):
+                raise ValueError('invalid successor route')
+            if row['agent'] != 'pi' or row['service'] in excluded:
                 raise SessionError('router selected unsupported first-turn adapter or excluded pool; no launch')
             spec = shlex.split(row['model'])
             if not spec or len(spec) not in (1, 3) or (len(spec) == 3 and spec[1] != '--effort'):
@@ -2820,8 +3799,10 @@ class Service:
                 raise SessionError('physical Pi model namespace required')
             return {'service': row['service'], 'agent': 'pi', 'model': spec[0],
                     'thinking': thinking_ident(spec[2]) if len(spec) == 3 else None}
-        except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError, IndexError):
+        except (OSError, subprocess.TimeoutExpired):
             raise SessionError('handoff router evidence unavailable; no successor launched') from None
+        except (ValueError, KeyError, TypeError):
+            raise SessionError('handoff router evidence malformed; no successor launched') from None
 
     def verify_turn(self, path):
         """External verification: a successor cannot prove idle inside its own turn."""
@@ -2947,7 +3928,43 @@ class Service:
                 if target is not None:
                     self.save(target, record)
                 raise SessionError('successor failed after acceptance; preserve predecessor and re-handoff')
-        row = self.verify_successor(record)
+        post_accept = _is_post_accept_record(record)
+        row = self.verify_successor(record, post_accept=post_accept)
+        if post_accept:
+            observed_model = row.get('Model')
+            model_matched = (
+                observed_model == record['model']
+                or (isinstance(observed_model, str)
+                    and observed_model == resolve_model_alias(record['provider'], record['model']))
+            )
+            expected_thinking = record.get('thinking')
+            observed_thinking = row.get('Thinking')
+            thinking_changed = (
+                isinstance(expected_thinking, str) and expected_thinking not in NO_INHERITED_THINKING
+                and isinstance(observed_thinking, str) and observed_thinking not in ('', '-')
+                and observed_thinking != expected_thinking
+            )
+            if not model_matched or thinking_changed:
+                change = {
+                    'provider': record['provider'],
+                    'recorded_model': record['model'],
+                    'observed_model': observed_model,
+                }
+                if expected_thinking is not None:
+                    change['recorded_thinking'] = expected_thinking
+                if isinstance(observed_thinking, str) and observed_thinking not in ('', '-'):
+                    change['observed_thinking'] = observed_thinking
+                if record.get('post_accept_model_change') != change:
+                    record['post_accept_model_change'] = change
+                    self.progress(
+                        f'post-accept same-provider model/thinking change observed '
+                        f'({record["provider"]}/{record["model"]} -> {record["provider"]}/{observed_model}); '
+                        'continuing retirement'
+                    )
+                    if target is not None:
+                        self.save(target, record)
+            elif record.pop('post_accept_model_change', None) is not None and target is not None:
+                self.save(target, record)
         if record.get('requires_first_turn'):
             from ade_first_turn import pi_first_turn, EvidenceError
             try:
@@ -2982,7 +3999,7 @@ class Service:
         elif record.pop('head_advanced', None) is not None and target is not None:
             self.save(target, record)  # HEAD is back at the recorded head: the old claim is stale
 
-    def wait_for_idle(self, agent, deadline, stable, poll):
+    def wait_for_idle(self, agent, deadline, stable, poll, *, remote_host=None):
         """Inspect `agent` until it is archived, in `error` status (returned at once), or idle with
         `PendingPermissions == []` for `stable` seconds.
 
@@ -2991,7 +4008,7 @@ class Service:
         """
         since = last = None
         while True:
-            row = self.inspect(agent)
+            row = self.inspect(agent, remote_host=remote_host)
             now = self.clock()
             if row.get('Archived') is True:
                 return row
@@ -3044,25 +4061,40 @@ class Service:
             raise SessionError(f'need finite seconds with 0 <= stable < timeout (or both 0), timeout <= {MAX_TIMEOUT:g} '
                                f'and {MIN_POLL:g} <= poll <= {MAX_POLL:g}')
         with self.transaction(self.load_record(path)) as (target, record):
-            if not record or record.get('home') != str(self.home):
+            ft = record.get('fleet_transfer') if isinstance(record, dict) else None
+            is_cross_host_ft = isinstance(ft, dict)
+            if not record or (not is_cross_host_ft and record.get('home') != str(self.home)):
                 raise SessionError('transaction unavailable on this daemon home')
+            if is_cross_host_ft and not ft.get('accepted_epoch'):
+                raise SessionError('cross-host fleet transfer requires committed accept epoch before retirement')
             if record.get('requires_first_turn') and not record.get('first_real_turn'):
                 raise SessionError('FIRST-REAL-TURN evidence required before retirement')
             if self.actor() != record.get('successor') or not record.get('ack'):
                 raise SessionError('recorded successor acknowledgement required before retirement')
+            pred_remote = None
+            if is_cross_host_ft:
+                lead_of_mod = _load_sibling('ade_lead_of')
+                local_sid = lead_of_mod._local_server_id_for_lead(self.env, self.home)
+                pred_srv = ft.get('predecessor_server_id')
+                if isinstance(pred_srv, str) and pred_srv.strip() and pred_srv != local_sid:
+                    pred_remote = _server_ident(pred_srv)
             if record['status'] == 'archived':
-                self.rebind_coord_workers(record, target)
-                self.capture_predecessor_transcript(record, target)  # idempotent: captures post-archive if missed earlier
-                self.rebind_claims(record, target)  # idempotent: a re-run after a failed rebind retries it
-                self.repoint_supervisor_lead(record, target)  # idempotent: a re-run after a failed write retries it
-                self.repoint_net_resume_plist(record, target)  # idempotent: a re-run after a failed write/reload retries it
+                if not is_cross_host_ft:
+                    self.rebind_coord_workers(record, target)
+                    self.capture_predecessor_transcript(record, target)  # idempotent: captures post-archive if missed earlier
+                    self.rebind_claims(record, target)  # idempotent: a re-run after a failed rebind retries it
+                    self.repoint_supervisor_lead(record, target)  # idempotent: a re-run after a failed write retries it
+                    self.repoint_net_resume_plist(record, target)  # idempotent: a re-run after a failed write/reload retries it
+                    self.retire_predecessor_name(record, target)  # a re-run after a failed or skipped-too-early rename retries it
                 self.record_repo_lead(record, target, source='finish')  # idempotent: updates repo-keyed lead record
-                self.retire_predecessor_name(record, target)  # a re-run after a failed or skipped-too-early rename retries it
-                self.advise_lead_window(record, target)
+                if not is_cross_host_ft:
+                    self.advise_lead_window(record, target)
+                self.record_successor_location(record, target)
                 return record
             deadline = self.clock() + timeout
             refused_running = 0
-            self.snapshot_claims(record, target)
+            if not is_cross_host_ft:
+                self.snapshot_claims(record, target)
 
             def guarded(call, *args, **kwargs):
                 """A failure inside the wait or a re-check is recorded as the `native_error` (replacing an AGENT_RUNNING one)."""
@@ -3098,25 +4130,36 @@ class Service:
                 self.save(target, record)
                 return SessionError(message)
 
+            deferred_remote_retire = False
             while True:
                 try:
-                    predecessor = guarded(self.wait_for_idle, record['predecessor'], deadline, stable, poll)
+                    predecessor = guarded(self.wait_for_idle, record['predecessor'], deadline, stable, poll, remote_host=pred_remote)
                 except IdleTimeout as error:
                     raise timed_out(error.last.get('Status')) from None
-                coord_role = record.get('coord_role') or _coord().role_for(record['predecessor'])
+                except SessionError as error:
+                    if is_cross_host_ft and pred_remote is not None:
+                        # §XII.E.3 Step 3: S already holds committed accepted_epoch (E+1); if P's host is
+                        # temporarily unreachable, P's own host reconciler / ade-agent-sweep archives P locally.
+                        ft['predecessor_retirement'] = 'deferred_to_predecessor_reconciler'
+                        ft['predecessor_retirement_error'] = bounded(str(error), 200)
+                        deferred_remote_retire = True
+                        break
+                    raise
+                coord_role = None if is_cross_host_ft else (record.get('coord_role') or _coord().role_for(record['predecessor']))
                 is_archived = predecessor.get('Archived') is True
                 if is_archived and coord_role is None:
                     break
                 if is_archived:
                     guarded(self.check_retirement, record, target)
                 else:
-                    # Capture predecessor transcript BEFORE the final retirement/listing guards so those
-                    # checks stay fresh right before `agent archive`. Always refresh on every still-live
-                    # archive attempt so any work after a prior guard abort, crash, or AGENT_RUNNING
-                    # refusal is captured (capture_agent returns 'unchanged' cheaply if nothing changed).
-                    self.capture_predecessor_transcript(record, target, refresh=True)
+                    if not is_cross_host_ft:
+                        # Capture predecessor transcript BEFORE the final retirement/listing guards so those
+                        # checks stay fresh right before `agent archive`. Always refresh on every still-live
+                        # archive attempt so any work after a prior guard abort, crash, or AGENT_RUNNING
+                        # refusal is captured (capture_agent returns 'unchanged' cheaply if nothing changed).
+                        self.capture_predecessor_transcript(record, target, refresh=True)
                     guarded(self.check_retirement, record, target)  # time passed since the check above
-                    if not guarded(self.listed, record['predecessor']):
+                    if not guarded(self.listed, record['predecessor'], remote_host=pred_remote):
                         # paseo#9668: `agent archive ID` resolves client-side from this listing and, when ID is
                         # missing (its workspace deleted), falls back to a partial title match: a live worker.
                         record['native_error'] = {'op': 'agent ls', 'code': 'LISTING_GAP', 'rc': 0, 'stderr_tail': '',
@@ -3127,7 +4170,8 @@ class Service:
                             'may be deleted or a background workspace; archive resolves ids from that listing and can fall back to a partial title '
                             'match, getpaseo/paseo#9668); nothing archived; archive by exact id via the Paseo MCP '
                             'archive_agent, verify with `paseo agent inspect`, then re-run finish')
-                    self.snapshot_claims(record, target)  # M2: the last look before the archive the ade-claim plugin may react to
+                    if not is_cross_host_ft:
+                        self.snapshot_claims(record, target)  # M2: the last look before the archive the ade-claim plugin may react to
                 record['status'] = 'archive-unknown'
                 self.save(target, record)
                 if coord_role is not None:
@@ -3259,8 +4303,15 @@ class Service:
                         raise SessionError('enrolled archive unconfirmed after transfer; inspect before retry')
                     break
                 try:
-                    receipt = self.native('agent', 'archive', record['predecessor'])  # never --force/workspace archive
+                    receipt = self.native('agent', 'archive', record['predecessor'], remote_host=pred_remote)  # never --force/workspace archive
                 except SessionError as error:
+                    if is_cross_host_ft and pred_remote is not None and not (
+                        isinstance(error, NativeError) and error.info.get('code') == AGENT_RUNNING
+                    ):
+                        ft['predecessor_retirement'] = 'deferred_to_predecessor_reconciler'
+                        ft['predecessor_retirement_error'] = bounded(str(error), 200)
+                        deferred_remote_retire = True
+                        break
                     other = self.archive_other_agent(error, record['predecessor'])  # also for AGENT_RUNNING: its message names the agent
                     record['native_error'] = native_error_record('agent archive', error)
                     if other and record['native_error'].get('code') == AGENT_RUNNING:
@@ -3307,9 +4358,11 @@ class Service:
                             '`paseo agent inspect`, then re-run finish; no retry made')
                     raise SessionError('archive receipt names no agent; preserve the transaction and inspect '
                                        'both agents before any retry')
-                predecessor = self.inspect(record['predecessor'])
+                predecessor = self.inspect(record['predecessor'], remote_host=pred_remote)
                 if predecessor.get('Archived') is not True:
                     raise SessionError('archive unconfirmed; preserve transaction and inspect before retry')
+                if is_cross_host_ft:
+                    ft['predecessor_retirement'] = 'archived_remote'
                 break
             self.reassert_identity(record, 'finish')
             record['status'] = 'archived'
@@ -3317,16 +4370,20 @@ class Service:
                 'agent': record['predecessor'],
                 'successor': record['successor'],
                 'at': datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
+                **({'deferred_to_predecessor_reconciler': True} if deferred_remote_retire else {}),
             })
             self.resolve_native_error(record)
             self.save(target, record)
-            self.rebind_coord_workers(record, target, coord_role)
-            self.rebind_claims(record, target)
-            self.repoint_supervisor_lead(record, target)
-            self.repoint_net_resume_plist(record, target)
+            if not is_cross_host_ft:
+                self.rebind_coord_workers(record, target, coord_role)
+                self.rebind_claims(record, target)
+                self.repoint_supervisor_lead(record, target)
+                self.repoint_net_resume_plist(record, target)
+                self.retire_predecessor_name(record, target)
             self.record_repo_lead(record, target, source='finish')
-            self.retire_predecessor_name(record, target)
-            self.advise_lead_window(record, target)
+            if not is_cross_host_ft:
+                self.advise_lead_window(record, target)
+            self.record_successor_location(record, target)
             return record
 
     def capture_predecessor_transcript(self, record, target, *, refresh=False):
@@ -3973,6 +5030,50 @@ class Service:
         checks['retire_rename'] = state
         identity['retire_rename'] = detail
         self.save(target, record)
+
+    def live_successor_location(self, successor):
+        """Read the successor's current position from the daemon that is finishing the handoff."""
+        location = {'status': 'unverified', 'computer': None, 'workspace_name': None,
+                    'workspace_id': None, 'window_name': None, 'tab_name': None}
+        try:
+            host = socket.gethostname().partition('.')[0]
+            location['computer'] = host or None
+            agent = self.inspect(successor)
+            if agent.get('Archived') is not False or agent.get('Status') not in ('running', 'idle'):
+                return location
+            rows = self.native('agent', 'ls', '-g')
+            if not isinstance(rows, list):
+                return location
+            matches = [row for row in rows if isinstance(row, dict) and row.get('id') == successor]
+            if len(matches) != 1:
+                return location
+            workspace_id = workspace_ident(matches[0].get('workspaceId'))
+            workspaces = self.native('workspace', 'ls')
+            if not isinstance(workspaces, list):
+                return location
+            matches = [row for row in workspaces if isinstance(row, dict) and row.get('workspaceId') == workspace_id]
+            if len(matches) != 1:
+                return location
+            name, tab = matches[0].get('name'), agent.get('Name')
+            if not all(isinstance(value, str) and value.strip() for value in (host, name, tab)):
+                return location
+            # Paseo exposes the workspace as its window. Report both labels explicitly.
+            return {'status': 'verified', 'computer': host, 'workspace_name': name,
+                    'workspace_id': workspace_id, 'window_name': name, 'tab_name': tab}
+        except (OSError, SessionError):
+            return location
+
+    def record_successor_location(self, record, target):
+        location = self.live_successor_location(record['successor'])
+        record['successor_location'] = location
+        self.save(target, record)
+        if location['status'] == 'verified':
+            self.progress(
+                f"Successor on {location['computer']} → workspace {location['workspace_name']} "
+                f"({location['workspace_id']}) → window {location['window_name']} → tab {location['tab_name']}"
+            )
+        else:
+            self.progress('Successor location unverified. Re-run finish to refresh live Paseo readback.')
 
     def successor_workspace(self, record):
         """The workspace id of the successor's own window, or None when it cannot be told.
@@ -4635,8 +5736,10 @@ class Service:
                 standing_role = raw_role
         cwd_eff = cwd or str(self.env.get('PASEO_AGENT_CWD') or os.getcwd())
 
-        # Best-effort probe via context-watch (Claude) or the provider-specific context reader.
-        if context_pct is None and context_tokens is None and actor_id:
+        # Pi's native probe verifies identity and counts messages after the last usage record.
+        # The fleet readout can include an estimated cwd/time match or only the last recorded usage.
+        is_pi = str(current_provider or '').partition('/')[0].lower() == 'pi'
+        if context_pct is None and context_tokens is None and actor_id and not is_pi:
             cw_script = _resolve_sibling('context-watch')
             if Path(cw_script).exists():
                 with contextlib.suppress(OSError, subprocess.TimeoutExpired, ValueError, TypeError):
@@ -4648,7 +5751,8 @@ class Service:
                         rows = json.loads(res.stdout)
                         if isinstance(rows, list):
                             for row in rows:
-                                if isinstance(row, dict) and row.get('id') == actor_id and row.get('status') == 'ok':
+                                if (isinstance(row, dict) and row.get('id') == actor_id and row.get('status') == 'ok'
+                                        and str(row.get('provider', '')).partition('/')[0] != 'pi'):
                                     context_pct = row.get('pct')
                                     context_tokens = row.get('tokens')
                                     context_ceiling = row.get('ceiling')
@@ -4658,6 +5762,7 @@ class Service:
         if context_pct is None and context_tokens is None and isinstance(source, dict):
             probed_tokens, probed_ceiling = ade_lifecycle.probe_non_claude_context(
                 source, provider=current_provider, model=current_model, agent_id=actor_id, paseo_home=self.home,
+                codex_home=Path(self.env.get('CODEX_HOME') or Path.home() / '.codex'),
             )
             context_tokens = probed_tokens
             if context_ceiling is None:
@@ -4707,6 +5812,7 @@ class Service:
                 cwd=cwd_eff,
                 lead_id=actor_id,
                 role=role,
+                require_judgment=structured_project_lead(source, src_labels, chain_id) if isinstance(source, dict) else False,
                 route_planner=route_planner,
                 mode_verifier=mode_verifier,
                 quota_snapshot=quota_snapshot,
@@ -4722,6 +5828,55 @@ class Service:
             log_path = ade_lifecycle.record_lifecycle_decision(self.state, decision)
             decision['decision_log'] = str(log_path)
         return decision
+
+    def check_scope(self, path, work_profile):
+        """Read back the current successor against its durable automatic handoff route."""
+        import ade_lifecycle
+
+        profiles = ade_lifecycle.VALID_WORK_PROFILES
+        if work_profile not in profiles:
+            raise SessionError(f'unsupported work profile: {work_profile!r}')
+        record = self.status(path)
+        if record.get('kind') != 'handoff' or self.actor() != record.get('successor'):
+            raise SessionError('only the recorded successor may check this handoff scope')
+        routing = record.get('lifecycle_routing')
+        result = {'status': 'scope-unverified', 'work_profile': work_profile}
+        if not isinstance(routing, dict):
+            return {**result, 'reason': 'automatic-route-evidence-unavailable'}
+        admitted = routing.get('scope_profile', routing.get('work_profile'))
+        selected = routing.get('selected')
+        if admitted not in profiles or not isinstance(selected, dict) or not isinstance(selected.get('kind'), str):
+            return {**result, 'reason': 'automatic-route-evidence-invalid'}
+        row = self.verify_successor(record, post_accept=True)
+        same_model = row.get('Model') in (
+            record['model'], resolve_model_alias(record['provider'], record['model']),
+        )
+        effort = row.get('Thinking')
+        modeless = verified_modeless_pi(record, row)
+        normalized_effort = effort.lower() if isinstance(effort, str) else None
+        high_effort = normalized_effort in ade_lifecycle.JUDGMENT_EFFORTS
+        verified_judgment = (
+            same_model and selected['kind'] == 'judgment' and (high_effort or modeless)
+        )
+        result.update(admitted_scope_profile=admitted, route_kind=selected['kind'])
+        if (
+            work_profile != 'done' and selected['kind'] == 'judgment' and not modeless
+            and not high_effort and normalized_effort not in ade_lifecycle.EFFORT_RANK
+        ):
+            return {**result, 'reason': 'judgment-effort-readback-unverified'}
+        if work_profile == 'done' or verified_judgment or (
+            same_model and profiles.index(work_profile) <= profiles.index(admitted)
+            and work_profile not in ade_lifecycle.JUDGMENT_PROFILES
+            and routing.get('judgment_floor') is not True
+        ):
+            return {**result, 'status': 'scope-ok'}
+        next_scope = max((admitted, work_profile), key=profiles.index)
+        return {
+            **result,
+            'status': 'scope-upgrade-required',
+            'reason': 'work-profile-exceeds-verified-route',
+            'recommended_handoff_args': ['--work-profile', work_profile, '--scope-profile', next_scope, '--quiesced'],
+        }
 
     def status(self, path):
         if path.parent.resolve() != self.state or not re.fullmatch(

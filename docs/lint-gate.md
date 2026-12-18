@@ -82,6 +82,10 @@ the lint step.
 
 ## What is checked
 
+**Paseo** (`ade-lint --lang paseo`) is opt-in. It checks tracked Python argv expressions and direct shell commands
+that statically identify a Paseo send. Pass an explicit `--behavior queue` for routine messages. The check does
+not execute scripts, expand shell variables or decide whether a local control message is authorized.
+
 **Files:** `git ls-files` in the target. Untracked files, deleted files, symlinks and submodules are not checked. The
 whole run is refused (exit 2) when a tracked file is reached through a symlinked directory (it could be any file on the
 machine) or the index lists a path git never checks out (absolute, or with a `..` or `.git` part).

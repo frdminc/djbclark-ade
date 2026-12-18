@@ -6,7 +6,7 @@ its own Paseo UUID, refuses if it holds the standing load-watcher role, resolves
 target (explicit `--to`, owning lead via `--lead` / `ade.lead` / `ParentAgentId` followed through
 `ade_lead_succession.effective_lead`, standing watcher from `load-watch watcher show --json`, or
 `supervisor/lead`), checks `Archived: false` on the target (fail closed), atomically records the
-request (`0o600`, `schema_version: 1`), and sends an archive request via `paseo send --json --no-wait`.
+request (`0o600`, `schema_version: 1`), and sends an archive request via `paseo send --json --no-wait --behavior queue`.
 
 The target lead or standing watcher fulfills pending requests with `bin/ade-request-archive sweep`
 (observe-only unless `--apply`), guarding against `getpaseo/paseo#9668` (`paseo ls -g --json` exact
@@ -420,7 +420,7 @@ def write_atomic_json(path: Path, payload: dict[str, Any], mode: int = 0o600) ->
 
 
 def parse_send_status(stdout: str, rc: int) -> str:
-    """Extract `.status` from `paseo send --json --no-wait` stdout."""
+    """Extract `.status` from `paseo send --json --no-wait --behavior queue` stdout."""
     try:
         parsed = json.loads(stdout or "")
     except (ValueError, TypeError):
@@ -1022,7 +1022,7 @@ class ArchiveRequestService:
         write_atomic_json(record_path, record, mode=0o600)
 
         message = build_archive_message(self_id, request_id, clean_reason, record_path)
-        argv = [self.paseo_bin, "send", "--json", "--no-wait", "--", target_id, message]
+        argv = [self.paseo_bin, "send", "--json", "--no-wait", "--behavior", "queue", "--", target_id, message]
         send_env = self._paseo_env()
         send_env["PASEO_AGENT_ID"] = self_id
         proc = self._run_cmd(argv, env=send_env, timeout=60)

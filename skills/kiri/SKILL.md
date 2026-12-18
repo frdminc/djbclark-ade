@@ -36,7 +36,7 @@ Canonical source: `skills/kiri/SKILL.md` (linked globally by `bin/skill-everywhe
    - By default Kiri relays `host.docker.internal` / loopback traffic to the Mac host, and `KIRI_HOST_LOOPBACK=off` only takes effect in the **Kiri daemon's environment at daemon startup** — passing `KIRI_HOST_LOOPBACK=off` to `docker build`/`docker run` or into a container when Kiri is already running does **not** disable host loopback access. Do not restart Kiri's shared daemon mid-session when peers may rely on it.
    - Route **untrusted** Dockerfiles, external PR images, third-party scripts, and third-party Compose projects to **CI**, a disposable **Tart** VM ([`../tart/SKILL.md`](../tart/SKILL.md)), or **Apple `container`** with `--network none` and explicit read-only mounts ([`../apple-container/SKILL.md`](../apple-container/SKILL.md)).
 4. **Heavy builds still follow CI-first and `bgrun` rules:**
-   - Check CI-first (`load-watch ci decide <dir> local "<why>"`) before heavy local `docker build` / `kiri build` / multi-service Compose runs, and run them through `~/ops/site-private-djbclark/bin/bgrun`.
+   - Check CI-first (`load-watch ci decide <dir> local "<why>"`) before heavy local `docker build` / `kiri build` / multi-service Compose runs, and run them through `~/.local/bin/bgrun`.
 
 ## C. Health checks and diagnostics
 

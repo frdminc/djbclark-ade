@@ -361,6 +361,12 @@ def show(held, apps, snooze=None, last=None, config=None):
     ([hold(600, ("agents",))], BUSY, None, None, False, "not-relievable"),
     ([hold(600, ("agents", "pageins"))], BUSY, None, None, True, "show"),
     ([hold(600, ("memory_unreadable",))], BUSY, None, None, False, "not-relievable"),
+    ([hold(600, ("power-starved",))], BUSY, None, None, False, "not-relievable"),
+    ([hold(600, ("pageins", "power-starved"))], BUSY, None, None, False, "not-relievable"),
+    ([hold(600, ("load", "power-starved"))], BUSY, None, None, False, "not-relievable"),
+    ([hold(600, ("pageins", "low_battery"))], BUSY, None, None, False, "not-relievable"),
+    ([hold(600, ("pageins", "on_battery"))], BUSY, None, None, False, "not-relievable"),
+    ([hold(600, ("power-starved",), pid=11), hold(500, ("load",), pid=12)], BUSY, None, None, True, "show"),
     ([hold(10), hold(500, ("swapins",), pid=12)], BUSY, None, None, True, "show"),   # any one old, relievable hold
     ([hold(600)], [app("A", 0.749, 1000)], None, None, False, "below-threshold"),
     ([hold(600)], [app("A", 0.75, 1000)], None, None, True, "show"),
@@ -846,6 +852,26 @@ def test_tick_needs_a_hold_of_three_minutes_a_relievable_gate_and_enough_app_use
     prot = World(tmp_path / "prot", cores=9.0, rss_mb=9000, protected=True)
     prot.hold(NOW)
     assert prot.tick(NOW)["reason"] == "below-threshold"          # Ghostty's bundle id: protected apps never count
+
+
+def test_open_dialog_snapshot_clears_holds_when_only_power_starved_remains(tmp_path):
+    import fcntl
+    w = World(tmp_path)
+    w.hold(NOW, age=600, refused=("load",))
+    assert w.tick(NOW)["show"]
+    assert json.loads((w.state / "gui-hog" / "snapshot.json").read_text())["holds"]
+    # Simulate an already-open dialog holding dialog.lock, then the hold becomes power-starved only.
+    fd = os.open(w.state / "gui-hog" / "dialog.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        w.hold(NOW + 20, age=620, refused=("power-starved",))
+        d = w.tick(NOW + 20)
+        assert not d["show"] and d["reason"] == "not-relievable"
+        snap = json.loads((w.state / "gui-hog" / "snapshot.json").read_text())
+        assert snap["holds"] == []
+    finally:
+        os.close(fd)
+    assert gh.hold_relievable({"refused": None}, cfg()) is False
 
 
 def test_apps_under_the_callers_of_a_waiting_admit_are_excluded(tmp_path):

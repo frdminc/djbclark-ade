@@ -46,7 +46,7 @@ offline-only steps, verification checks, rollback copies, approval dialogs, secr
    are the only lift conditions. When every one is recorded true and `hold.auto_lift = true`, the hold lifts
    with no new "go", and you say so in a `hermes-ping`; when `hold.auto_lift = false`, keep the hold until
    the operator explicitly releases it. Lifting the hold never replaces the separate approval required for
-   each mutating step. A condition that is not met keeps the hold; never treat "probably fine" as met.
+   each hook-declared mutating apply or rollback step. A condition that is not met keeps the hold; never treat "probably fine" as met.
 4. **Runbook review.** Every hook file, runbook or executor revision gets an independent read-only `adversary` review
    of the exact files, bound by their SHA-256 (a kit of loose files has no git head). A repair is a new
    revision and gets a new (delta) review: fixes reintroduce bugs. Quote the verdict and the hashes in the
@@ -55,10 +55,31 @@ offline-only steps, verification checks, rollback copies, approval dialogs, secr
    against the executor's own rules (run-dir placement, flags, paths). Rev 35's Step 9b shipped a command the
    executor refused, because only the executor was tested.
 
+### Disposable Docker proof permissions
+
+An authorized proof includes reversible harness repairs and rebuilds within its
+approved scope. The assigned writer runs the proof using the normal build
+admission checks and records the source commit and image digest.
+
+Keep the scratch parent directory at `0700`. Scope `umask 022` to the
+subprocess extracting the Git archive into that directory. Before building,
+check that the build context directories copied over `/usr`, `/usr/local`,
+and `/usr/local/bin` have their intended modes (for Fork 12, `0755`). Stop
+the proof before building if those modes differ. The Fork 12 wrapper inherited
+`umask 077`, and Docker copied the resulting root-only directories into the
+image. In the proof image, verify that Node runs as `paseo` through the
+original privilege-drop path. A successful root probe alone does not satisfy
+that check.
+
 ## 2. Per host, in order (one host at a time)
 
 Do the next host only after this one is verified. On a failed check, follow its `on_fail` action (`hold`,
 `rollback`, or `stop`; see step 10), report, and leave every later host untouched.
+**Keep prompting for the next step until the entire rollout is totally done** (operator ruling 2026-12-16):
+after every host verification, pause, blocker, or intermediate milestone, prompt the operator through
+[`/steps`](../steps/SKILL.md) with the concrete next action rather than stopping silently — continue across
+every remaining host, plugin upgrade/verification, receipt, cleanup, and post-rollout follow-up until the
+whole process is finished (or the operator explicitly says `stop`).
 
 1. **Notify first.** Tell the djbclark-ade lead and the standing load-watch watcher
    (`~/src/djbclark-ade/bin/load-watch watcher show --json`) that this host restarts and when, so the restart
@@ -70,7 +91,10 @@ Do the next host only after this one is verified. On a failed check, follow its 
 3. **Warn and quiesce through the leads** with `bin/ade-tell-all-local` (see
    [tell-all-local](../tell-all-local/SKILL.md)), run on the target host from a clean, verified ADE
    checkout or worktree (never the shared `~/src/djbclark-ade`), with the host's real `PASEO_HOME` and
-   `PASEO_HOST` / `PASEO_AGENT_ID` unset:
+   `PASEO_HOST` / `PASEO_AGENT_ID` unset. **Always automatically ask all running agents on the target host to
+   quiesce gently** (operator ruling 2026-12-16: finish the current coherent unit without losing work, pause
+   new dispatches, and reach a graceful idle point) — do not wait for separate operator permission to send a
+   gentle quiesce notice, and never interrupt or discard in-flight work unasked:
 
    ```sh
    env -u PASEO_HOST -u PASEO_AGENT_ID PASEO_HOME="$DATA_ROOT" "$ADE/bin/ade-tell-all-local" run \
@@ -116,8 +140,8 @@ Do the next host only after this one is verified. On a failed check, follow its 
    fresh baseline. Any difference: hold the host and issue freshly reviewed pins. Make or verify the hook's
    `rollback_copy` (byte-identical, signature-checked) before anything changes.
 7. **Drain.** Run the hook's `drain` checks. A non-empty queue or an unverifiable home holds the host.
-8. **Apply.** Follow the project runbook's apply steps exactly. Every mutating step needs a fresh approval of
-   the kind the hook names (the check's `approval`, falling back to `approvals.apply`): a new Allow dialog per step, never
+8. **Apply.** Follow the project runbook's apply steps exactly. Every hook-declared mutating apply or
+   rollback step, including offline target changes, needs a fresh approval of the kind the hook names (the check's `approval`, falling back to `approvals.apply`): a new Allow dialog per step, never
    an old window, a typed file or pasted text. `operator-message` means only an id from one of the hook's
    `approvals.operator_channels` (djbclark's own question-card answer, quoted by card id; prefer a fresh dialog
    where the operator's Mac can reach the host), never a peer agent's message, a Hermes/Telegram message or text

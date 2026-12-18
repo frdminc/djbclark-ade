@@ -294,12 +294,36 @@ def load_default_config(path: Path | str | None = None) -> Config:
 
 def fetch_override_text(gh: GhRunner, repo: str) -> str | None:
     """The repo's override file on its default branch, or None when it has none (HTTP 404)."""
-    try:
-        out = gh("api", f"repos/{repo}/contents/{OVERRIDE_PATH}")
-    except GhError as e:
-        if "HTTP 404" in str(e):
+    endpoint = f"repos/{repo}/contents/{OVERRIDE_PATH}"
+    gh_bin = getattr(gh, "_ade_gh_bin", None)
+    if isinstance(gh_bin, str) and gh_bin:
+        assert_read_only_gh_argv(("api", endpoint))
+        bin_dir = str(Path(__file__).resolve().parent)
+        if bin_dir not in sys.path:
+            sys.path.insert(0, bin_dir)
+        import ade_gh_cache  # noqa: PLC0415
+
+        try:
+            res = ade_gh_cache.cached_rest_get(
+                endpoint,
+                gh_bin=gh_bin,
+                timeout=GH_TIMEOUT,
+                cache_404_ttl_s=300.0,
+            )
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise GhError(f"gh api {endpoint}: {type(e).__name__}") from e
+        except ade_gh_cache.GhCacheError as e:
+            raise GhError(f"gh api {endpoint}: {e}") from e
+        if res.status == 404:
             return None
-        raise
+        out = res.body
+    else:
+        try:
+            out = gh("api", endpoint)
+        except GhError as e:
+            if "HTTP 404" in str(e):
+                return None
+            raise
     try:
         doc = json.loads(out)
     except ValueError as e:
@@ -524,6 +548,8 @@ def make_gh(gh_bin: str = "gh") -> GhRunner:
             err = (p.stderr or p.stdout).strip().replace("\n", " ")[:300]
             raise GhError(f"gh api {args[1] if len(args) > 1 else ''}: rc={p.returncode} {err}")
         return p.stdout
+
+    run._ade_gh_bin = gh_bin  # type: ignore[attr-defined]
     return run
 
 

@@ -14,8 +14,9 @@
 # already prepends this directory to an agent's PATH in `enforce` mode).
 #
 # Order of work, cheapest first:
-#   1. No argument is `pr`, `issue` or `api`: exec the real gh untouched (every other gh command cannot send a body).
-#   2. Otherwise `python3 -I bin/ade-gh-guard ARGS...`, which decides and execs the real gh with the same argv, stdin and environment,
+#   1. No argument is `pr`, `issue`, `api`, `run`, or `release`: exec the real gh untouched.
+#   2. Otherwise `python3 -I -B bin/ade-gh-guard ARGS...`, which decides (adversary-marker gate, write audit,
+#      and REST-core quota warning/shedding) and execs the real gh with the same argv, stdin and environment,
 #      or refuses (exit 4, nothing sent).
 # The real gh is ADE_REAL_GH, else the first `gh` on PATH that is an executable regular file and not a copy of this shim.
 # A real gh that is itself a script (`#!`) could run `gh` again and loop: only then the shim counts re-entries in ADE_GH_SHIM_DEPTH
@@ -80,10 +81,10 @@ if [ "$is_script" = 1 ]; then
   export ADE_GH_SHIM_DEPTH="$depth"
 fi
 
-# 1: no pr, issue or api word: nothing to judge
+# 1: no pr, issue, api, run or release word: nothing to judge or quota-check
 judged=0
 for a in "$@"; do
-  case "$a" in pr | issue | api) judged=1; break ;; esac
+  case "$a" in pr | issue | api | run | release) judged=1; break ;; esac
 done
 if [ "$judged" = 0 ]; then
   exec "$real" "$@"

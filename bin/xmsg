@@ -76,7 +76,7 @@ def atomic_write(path: Path, text: str, replace: bool = True) -> bool:
 def reply_instructions(my_id: str | None, reply_file: str | None, reply_name: str | None) -> str:
     lines = []
     if my_id:
-        lines.append(f"Please reply: ack {my_id} (paseo send --json --no-wait {my_id} --prompt 'ack {my_id} …')")
+        lines.append(f"Please reply: ack {my_id} (paseo send --json --no-wait --behavior queue {my_id} --prompt 'ack {my_id} …')")
     if reply_name:
         lines.append(f"Reply route: SendMessage to {reply_name}")
     if reply_file:
@@ -348,7 +348,7 @@ def to_paseo(
         return EXIT_EXISTS
     body_text = text.rstrip("\n") + "\n\n" + reply_instructions(my_id, reply_file, reply_name)
     paseo_bin = os.environ.get("ADE_PASEO_BIN") or "paseo"
-    argv = [paseo_bin, "send", "--json", "--no-wait", "--prompt", body_text, "--", agent_id]
+    argv = [paseo_bin, "send", "--json", "--no-wait", "--behavior", "queue", "--prompt", body_text, "--", agent_id]
     r = subprocess.run(argv, capture_output=True, text=True, env=send_env, check=False)
     try:
         body = json.loads(r.stdout)

@@ -11,6 +11,7 @@ USAGE
                               own excludes); run no linter
   ade-lint --list --null      the same, each line ended by NUL instead of a newline (a file name may hold a newline)
   ade-lint --lang python      only that language (repeatable)
+  ade-lint --lang paseo       check recognizable Paseo sends for an explicit behavior
   ade-lint --strict-workflows fail on qualifying zizmor workflow findings
   ade-lint --skip swift       every language except that one (repeatable); for a runner without its tool
 
@@ -103,7 +104,7 @@ def main(argv: list[str]) -> int:
     if not known:
         print(f"ade-lint: no language module in {LIB / 'ade_lint'}", file=sys.stderr)
         return core.FAILED
-    wanted = args.lang or known
+    wanted = args.lang or [name for name in known if name != "paseo"]
     unknown = sorted((set(wanted) | set(args.skip or [])) - set(known))
     if unknown:
         print(f"ade-lint: unknown language: {', '.join(unknown)} (known: {', '.join(known)})", file=sys.stderr)

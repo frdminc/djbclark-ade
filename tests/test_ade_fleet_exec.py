@@ -313,3 +313,182 @@ def test_dotfile_tar_extraction_and_staged_blob_size_cap_and_submodules(tmp_path
     res_sub = afe.screen_worktree_for_sync(repo)
     assert res_sub["ok"] is False
     assert "submodule_unsupported" in res_sub["reason"]
+
+
+def test_sync_shadow_refuses_unsafe_origin_and_post_apply_escaping_symlinks(tmp_path: Path, monkeypatch) -> None:
+    """CRITICAL-1 / HIGH-1 hardening: validate origin_url (no option/file:// injection) and screen post-apply symlinks."""
+    import pytest
+
+    repo = tmp_path / "repo"
+    head_sha = _init_repo(repo)
+    cache = tmp_path / "cache"
+    monkeypatch.setenv("ADE_FLEET_BUILD_CACHE", str(cache))
+
+    # 1. Option-shaped, file://, and untrusted origin_url values MUST be refused before git clone!
+    shadow = afe.resolve_shadow_dir("bigmac", "demo", "12345678abcd")
+    for bad_origin, code in [
+        ("--upload-pack=touch /tmp/pwn", "UNSAFE_ORIGIN"),
+        ("file:///etc/passwd", "UNSAFE_ORIGIN"),
+        ("/tmp/local-repo", "UNSAFE_ORIGIN"),
+        ("https://github.com/attacker/evil.git", "UNTRUSTED_ORIGIN"),
+    ]:
+        with pytest.raises(afe.FleetExecError) as ei:
+            afe.sync_shadow_worktree(shadow, head_sha=head_sha, origin_url=bad_origin)
+        assert ei.value.code == code
+        assert ei.value.exit_code == afe.EX_SECURITY
+
+    # 2. Crafted unstaged patch planting an escaping symlink MUST be rejected post-apply!
+    bundle = subprocess.run(["git", "-C", str(repo), "bundle", "create", "-", "HEAD"], capture_output=True, check=True).stdout
+    os.symlink("/etc/passwd", repo / "escape.txt")
+    subprocess.run(["git", "-C", str(repo), "add", "escape.txt"], check=True)
+    evil_staged = subprocess.run(["git", "-C", str(repo), "diff", "--binary", "--cached", "HEAD"], capture_output=True, check=True).stdout
+    subprocess.run(["git", "-C", str(repo), "rm", "-q", "-f", "escape.txt"], check=True)
+
+    shadow2 = afe.resolve_shadow_dir("bigmac", "demo", "fedcba987654")
+    with pytest.raises(afe.FleetExecError) as ei2:
+        afe.sync_shadow_worktree(shadow2, head_sha=head_sha, bundle_bytes=bundle, staged_patch=evil_staged)
+    assert ei2.value.code == "UNSAFE_SYMLINK"
+    assert ei2.value.exit_code == afe.EX_SECURITY
+    assert not (shadow2 / "escape.txt").exists()
+
+    # 3. Relative escaping symlink into .git/hooks via unstaged patch MUST be rejected!
+    evil_git_link = repo / "hook-link"
+    os.symlink(".git/hooks/pre-commit", evil_git_link)
+    subprocess.run(["git", "-C", str(repo), "add", "hook-link"], check=True)
+    evil_git_patch = subprocess.run(["git", "-C", str(repo), "diff", "--binary", "--cached", "HEAD"], capture_output=True, check=True).stdout
+    subprocess.run(["git", "-C", str(repo), "rm", "-q", "-f", "hook-link"], check=True)
+
+    with pytest.raises(afe.FleetExecError) as ei3:
+        afe.sync_shadow_worktree(shadow2, head_sha=head_sha, bundle_bytes=bundle, unstaged_patch=evil_git_patch)
+    assert ei3.value.code == "UNSAFE_SYMLINK"
+    assert ei3.value.exit_code == afe.EX_SECURITY
+    assert not (shadow2 / "hook-link").exists()
+
+    # 4. Escaping directory symlink named after a preserved env dir (.venv -> outside dir) via unstaged patch MUST be rejected BEFORE apply!
+    outside_venv = tmp_path / "outside-venv"
+    (outside_venv / "bin").mkdir(parents=True)
+    os.symlink(str(outside_venv), repo / ".venv")
+    subprocess.run(["git", "-C", str(repo), "add", ".venv"], check=True)
+    evil_venv_patch = subprocess.run(["git", "-C", str(repo), "diff", "--binary", "--cached", "HEAD"], capture_output=True, check=True).stdout
+    subprocess.run(["git", "-C", str(repo), "rm", "-q", "-f", ".venv"], check=True)
+
+    with pytest.raises(afe.FleetExecError) as ei4:
+        afe.sync_shadow_worktree(shadow2, head_sha=head_sha, bundle_bytes=bundle, unstaged_patch=evil_venv_patch)
+    assert ei4.value.code == "UNSAFE_PATCH_PATH"
+    assert ei4.value.exit_code == afe.EX_SECURITY
+    assert not (shadow2 / ".venv").is_symlink()
+
+    # 5. Unstaged patch planting a symlink INSIDE a real preserved .venv/bin directory MUST be rejected before apply, preserving real .venv!
+    (shadow2 / ".venv" / "bin").mkdir(parents=True, exist_ok=True)
+    (shadow2 / ".venv" / "bin" / "keep-tool").write_text("#!/bin/sh\n", encoding="utf-8")
+    (repo / ".venv" / "bin").mkdir(parents=True, exist_ok=True)
+    os.symlink("/etc/passwd", repo / ".venv" / "bin" / "leak")
+    subprocess.run(["git", "-C", str(repo), "add", "-f", ".venv/bin/leak"], check=True)
+    evil_nested_venv = subprocess.run(["git", "-C", str(repo), "diff", "--binary", "--cached", "HEAD"], capture_output=True, check=True).stdout
+    subprocess.run(["git", "-C", str(repo), "rm", "-q", "-f", ".venv/bin/leak"], check=True)
+    with pytest.raises(afe.FleetExecError) as ei5:
+        afe.sync_shadow_worktree(shadow2, head_sha=head_sha, bundle_bytes=bundle, unstaged_patch=evil_nested_venv)
+    assert ei5.value.code == "UNSAFE_PATCH_PATH"
+    assert ei5.value.exit_code == afe.EX_SECURITY
+    assert not (shadow2 / ".venv" / "bin" / "leak").exists()
+    assert (shadow2 / ".venv" / "bin" / "keep-tool").is_file()
+
+    # 6. Staged escaping symlink shadowed by a safe unstaged working-tree symlink MUST still be rejected via index blob inspection!
+    os.symlink("/etc/passwd", repo / "shadowed")
+    subprocess.run(["git", "-C", str(repo), "add", "shadowed"], check=True)
+    staged_unsafe = subprocess.run(["git", "-C", str(repo), "diff", "--binary", "--cached", "HEAD"], capture_output=True, check=True).stdout
+    (repo / "shadowed").unlink()
+    os.symlink("hello.txt", repo / "shadowed")
+    unstaged_safe = subprocess.run(["git", "-C", str(repo), "diff", "--binary"], capture_output=True, check=True).stdout
+    subprocess.run(["git", "-C", str(repo), "rm", "-q", "-f", "shadowed"], check=True)
+    with pytest.raises(afe.FleetExecError) as ei6:
+        afe.sync_shadow_worktree(
+            shadow2,
+            head_sha=head_sha,
+            bundle_bytes=bundle,
+            staged_patch=staged_unsafe,
+            unstaged_patch=unstaged_safe,
+        )
+    assert ei6.value.code == "UNSAFE_SYMLINK"
+    assert ei6.value.exit_code == afe.EX_SECURITY
+    assert not (shadow2 / "shadowed").exists()
+
+    # 7. build_exec_env() itself refuses to prepend a symlinked .venv/bin onto PATH.
+    import shutil
+    shutil.rmtree(shadow2 / ".venv", ignore_errors=True)
+    os.symlink(str(outside_venv), shadow2 / ".venv")
+    try:
+        env_out = afe.build_exec_env(shadow2, None)
+        assert str(shadow2 / ".venv" / "bin") not in env_out["PATH"].split(":")
+    finally:
+        (shadow2 / ".venv").unlink(missing_ok=True)
+
+
+def test_shadow_lock_fd_handoff_and_file_payloads(tmp_path: Path, monkeypatch) -> None:
+    """Phase 2C (--shadow-lock-fd + *_file): dispatcher holds flock across download and hands FD to ade-fleet-exec without self-conflict."""
+    import fcntl
+
+    repo = tmp_path / "repo"
+    head_sha = _init_repo(repo)
+    cache = tmp_path / "cache"
+    monkeypatch.setenv("ADE_FLEET_BUILD_CACHE", str(cache))
+    bundle = subprocess.run(["git", "-C", str(repo), "bundle", "create", "-", "HEAD"], capture_output=True, check=True).stdout
+    shadow = afe.resolve_shadow_dir("vps-hub", "demo", "11223344aabb")
+    lock_path = shadow.parent / f"{shadow.name}.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dir = shadow.parent / f"{shadow.name}.tmp-run1"
+    tmp_dir.mkdir(parents=True, mode=0o700)
+    bundle_file = tmp_dir / "bundle.bin"
+    bundle_file.write_bytes(bundle)
+
+    # Parent holds exclusive flock on shadow.lock and hands inherited FD via --shadow-lock-fd!
+    with open(lock_path, "a+") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        req = {
+            "caller_host": "vps-hub",
+            "repo_slug": "demo",
+            "wt_hash": "11223344aabb",
+            "head_sha": head_sha,
+            "bundle_file": str(bundle_file),
+            "argv": [sys.executable, "-c", "print('handoff-ok')"],
+            "use_bgrun": False,
+            "use_caffeinate": False,
+        }
+        proc = subprocess.Popen(
+            [sys.executable, str(BIN / "ade-fleet-exec"), "--shadow-lock-fd", str(fh.fileno())],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            pass_fds=(fh.fileno(),),
+            env={**os.environ, "ADE_FLEET_BUILD_CACHE": str(cache)},
+        )
+        assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+        proc.stdin.write(json.dumps(req) + "\n")
+        proc.stdin.flush()
+        rc = proc.wait(timeout=15)
+        out_txt = proc.stdout.read()
+        err_txt = proc.stderr.read()
+        proc.stdin.close()
+        assert rc == 0, err_txt
+        assert "handoff-ok" in out_txt
+
+        # Passing a mismatched FD pointing at a different file MUST fail EX_SECURITY!
+        other = tmp_path / "other.lock"
+        other.write_text("", encoding="utf-8")
+        with open(other, "a+") as bad_fh:
+            p_bad = subprocess.run(
+                [sys.executable, str(BIN / "ade-fleet-exec"), "--shadow-lock-fd", str(bad_fh.fileno())],
+                input=json.dumps(req) + "\n",
+                capture_output=True,
+                text=True,
+                pass_fds=(bad_fh.fileno(),),
+                env={**os.environ, "ADE_FLEET_BUILD_CACHE": str(cache)},
+                timeout=15,
+                check=False,
+            )
+            assert p_bad.returncode == afe.EX_SECURITY
+            assert "does not match shadow lock file" in p_bad.stderr
+
+
+

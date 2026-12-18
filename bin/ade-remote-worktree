@@ -49,6 +49,13 @@ def is_trusted_remote_url(url: str) -> bool:
     return False
 
 
+def _normalize_remote_url(url: str) -> str:
+    u = (url or "").strip().rstrip("/")
+    if u.endswith(".git"):
+        u = u[:-4]
+    return u.lower()
+
+
 def is_safe_remote_url(url: str) -> bool:
     """Reject option-shaped, file://, ext::, or local-path URLs unless explicitly allowed for tests."""
     u = (url or "").strip()
@@ -124,21 +131,36 @@ def provision_remote_worktree(
         raise ValueError(f"unsafe option-shaped origin_url refused: {origin_url!r}")
     if push_remote_url and push_remote_url.strip().startswith("-"):
         raise ValueError(f"unsafe option-shaped push_remote_url refused: {push_remote_url!r}")
-    if not allow_any_origin:
-        if not is_safe_remote_url(origin_url):
-            raise ValueError(f"unsafe origin_url refused: {origin_url!r}")
-        if push_remote_url and not is_safe_remote_url(push_remote_url):
-            raise ValueError(f"unsafe push_remote_url refused: {push_remote_url!r}")
-        # Allow upstream public origin when a trusted push/fork remote is configured, or trusted origin directly.
-        if not (is_trusted_remote_url(origin_url) or (push_remote_url and is_trusted_remote_url(push_remote_url))):
-            raise ValueError(
-                "refusing remote clone: neither origin_url nor push_remote_url belongs to a trusted namespace "
-                "(djbclark, frdminc, forgejo.mit.edu/djbclark)"
-            )
-
     base_src = (Path.home() / "src") if src_dir is None else src_dir.expanduser().resolve()
     base_src.mkdir(parents=True, exist_ok=True)
     repo_path = base_src / repo_name
+    if repo_path.is_symlink():
+        raise ValueError(f"refusing symlinked repo_path: {repo_path}")
+
+    if not allow_any_origin:
+        if not is_safe_remote_url(origin_url):
+            raise ValueError(f"unsafe origin_url refused: {origin_url!r}")
+        if push_remote_url:
+            if not is_safe_remote_url(push_remote_url):
+                raise ValueError(f"unsafe push_remote_url refused: {push_remote_url!r}")
+            if not is_trusted_remote_url(push_remote_url):
+                raise ValueError(
+                    f"untrusted push_remote_url refused: {push_remote_url!r} "
+                    "(must belong to djbclark, frdminc, or forgejo.mit.edu/djbclark)"
+                )
+        # Never let a trusted push_remote_url authorize cloning an arbitrary untrusted origin_url!
+        # Require origin_url itself to be trusted, OR match the already-configured origin of an existing local checkout.
+        if not is_trusted_remote_url(origin_url):
+            existing_origin = ""
+            if (repo_path / ".git").exists():
+                cur = _git(repo_path, ["remote", "get-url", "origin"], timeout=10.0)
+                if cur.returncode == 0:
+                    existing_origin = cur.stdout.strip()
+            if not (existing_origin and _normalize_remote_url(origin_url) == _normalize_remote_url(existing_origin)):
+                raise ValueError(
+                    "refusing remote clone: origin_url does not belong to a trusted namespace "
+                    "(djbclark, frdminc, forgejo.mit.edu/djbclark) and does not match an existing local checkout origin"
+                )
 
     if not repo_path.exists():
         clone_r = _git(None, ["clone", "--origin", "origin", "--", origin_url, str(repo_path)], timeout=120.0)

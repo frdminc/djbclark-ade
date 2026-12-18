@@ -1,0 +1,2 @@
+### Fixed
+- Accepted valid `branch:<name>` channels in `bin/ade_forks.py`, updated stale pre-`frdminc` fork URLs (`ade-plugins`, `cfengine-libntech`, `pi-goal`) and `channel = "branch:main"` (`pi-goal`, `better-paseo`) in `config/forks.toml` and `config/fork-picks.toml`, allowed `bin/ade-fork-picks apply`/`mark` inside actively claimed CoW pastures (`ade_claims`) while refusing unclaimed primary checkouts, and refreshed 7 rebased upstream Paseo PR pins (`#11500`, `#12946`, `#12796`, `#11782`, `#11907`, `#11783`, `#12435`) in `config/fork-picks.toml` (#1458).

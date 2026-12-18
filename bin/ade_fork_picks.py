@@ -2,7 +2,7 @@
 
 An operator-driven local build aid (docs/fork-picks.md), not a publication path:
 it reads `config/fork-picks.toml`, cherry-picks queued and carried entries onto a
-linked worktree's branch, edits an entry's status line, and reports entries the
+branch in a linked worktree or claimed CoW pasture, edits an entry's status line, and reports entries the
 upstream already carries. It never pushes and never touches a remote beyond
 `git fetch`. Every subprocess gets an argv list (no shell).
 
@@ -22,6 +22,7 @@ import sys
 import tempfile
 import tomllib
 import unicodedata
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -243,6 +244,18 @@ def status_matches(status: str, wanted: str | None) -> bool:
     return wanted == "all" or status == wanted or status.split(":", 1)[0] == wanted
 
 
+def target_matches(entry: dict[str, Any], target: str) -> bool:
+    """Carried picks persist from each platform's earliest listed build onward."""
+    if target in entry["targets"]:
+        return True
+    if entry["status"] != "carried" or not TARGET_RE.fullmatch(target):
+        return False
+    platform, number = target.rsplit("-build-", 1)
+    return any(platform == listed.rsplit("-build-", 1)[0]
+               and int(number) >= int(listed.rsplit("-build-", 1)[1])
+               for listed in entry["targets"])
+
+
 def apply_order(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return sorted(entries, key=lambda e: (("order" not in e), e.get("order", 0), e["_index"]))
 
@@ -293,6 +306,60 @@ IN_PROGRESS = ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", 
                "sequencer", "BISECT_LOG")
 
 
+def _workspace_write_allowed(path: Path, *, primary: bool) -> bool:
+    """Allow linked worktrees subject to their claim, or a registered CoW pasture owned by the caller."""
+    try:
+        if str(HERE) not in sys.path:
+            sys.path.insert(0, str(HERE))
+        import ade_claims  # noqa: PLC0415
+
+        ws = ade_claims.find_workspace(path)
+        if ws is None:
+            return False
+        claim = ade_claims.find_claim(ws, active_only=True)
+        if claim is None:
+            return not primary
+        caller = ade_claims.caller_ident()
+        if not ade_claims.is_mine(claim, caller):
+            return False
+        if not primary:
+            return True
+        # A primary checkout needs an affirmative claim. The sanitized deny-guard
+        # record intentionally treats unknown state and expiry as active.
+        raw = json.loads(ade_claims.claim_file(claim["id"]).read_text(encoding="utf-8"))
+        if (
+            not isinstance(raw, dict)
+            or raw.get("state") != "active"
+            or not ade_claims.same_path(raw.get("path"), ws.root)
+            or not ade_claims.is_mine({**raw, "id": claim["id"]}, caller)
+            or "expires_at" not in raw
+        ):
+            return False
+        expires = raw["expires_at"]
+        if expires is not None:
+            if not isinstance(expires, str):
+                return False
+            exp_dt = datetime.fromisoformat(expires)
+            if exp_dt.tzinfo is None or exp_dt <= datetime.now(timezone.utc):
+                return False
+
+        # Cow stores the clone-to-source mapping in its local state, separately
+        # from ADE claims. A general claim on a shared checkout is insufficient.
+        pastures = json.loads((Path.home() / ".cow" / "state.json").read_text(encoding="utf-8"))["pastures"]
+        return isinstance(pastures, list) and any(
+            isinstance(row, dict)
+            and row.get("vcs") == "git"
+            and row.get("is_worktree") is False
+            and isinstance(source := row.get("source"), str)
+            and Path(source).is_absolute()
+            and not ade_claims.same_path(source, ws.root)
+            and ade_claims.same_path(row.get("path"), ws.root)
+            for row in pastures
+        )
+    except Exception:  # noqa: BLE001 - fail closed if claims state is unreadable or malformed
+        return False
+
+
 def check_workspace(wt: Path) -> tuple[str, str]:
     """Refuse unsuitable worktrees; return (branch, head)."""
     if not wt.is_dir():
@@ -300,8 +367,12 @@ def check_workspace(wt: Path) -> tuple[str, str]:
     primary = is_primary_checkout(wt)
     if primary is None:
         raise RegistryError(f"workspace {wt} is not a git work tree")
-    if primary:
-        raise Refused("workspace is a primary checkout; use a linked worktree (AGENTS.md order 9)")
+    if not _workspace_write_allowed(wt, primary=primary):
+        if primary:
+            raise Refused(
+                "workspace is a primary checkout; use a linked worktree or a registered CoW pasture claimed by you"
+            )
+        raise Refused("workspace claim could not be verified for this caller")
     for name in IN_PROGRESS:
         path = git_ok(wt, "rev-parse", "--git-path", name).strip()
         path = Path(path) if os.path.isabs(path) else wt / path
@@ -434,7 +505,7 @@ def do_apply(registry: Path, forks: Path, target: str, wt: Path, dry_run: bool,
     if not TARGET_RE.match(target):
         raise RegistryError("target must look like PLATFORM-build-N (e.g. desktop-build-2)")
     matching = apply_order([e for e in load_registry(registry, forks)
-                            if e["status"] in ACTIVE and target in e["targets"]])
+                            if e["status"] in ACTIVE and target_matches(e, target)])
     entries: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
     for entry in matching:
@@ -571,9 +642,14 @@ def do_mark(registry: Path, forks: Path, pick_id: str, status: str, note: str | 
     registry = registry.resolve()
     primary = is_primary_checkout(registry.parent)
     if primary is None:
-        raise Refused("the registry is not inside a git work tree; edit it in a linked worktree")
-    if primary:
-        raise Refused("refusing to edit the registry in a primary checkout; use a linked worktree and a PR")
+        raise Refused("the registry is not inside a git work tree; edit it in a linked worktree or claimed CoW pasture")
+    if not _workspace_write_allowed(registry.parent, primary=primary):
+        if primary:
+            raise Refused(
+                "refusing to edit the registry in a primary checkout; "
+                "use a linked worktree or a registered CoW pasture claimed by you"
+            )
+        raise Refused("registry workspace claim could not be verified for this caller")
     original = load_registry(registry, forks)
     current = next((e for e in original if e["id"] == pick_id), None)
     if current is None:
@@ -721,14 +797,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--status", default=None,
                    help="queued, carried, landed, landed:N|main, upstreamed, dropped or all")
     p.add_argument("--json", action="store_true")
-    p = sub.add_parser("apply", help="cherry-pick queued and carried entries for a target onto a linked worktree")
+    p = sub.add_parser("apply", help="cherry-pick queued and carried entries for a target onto a linked worktree or claimed CoW pasture")
     p.add_argument("--target", required=True)
     p.add_argument("--workspace", required=True, type=Path)
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--include-trial", action="store_true", help="also apply trial_required entries")
     p.add_argument("--include-held", action="store_true", help="also apply entries with a hold reason")
     p.add_argument("--json", action="store_true")
-    p = sub.add_parser("mark", help="set an entry's status (edit the registry in a linked worktree)")
+    p = sub.add_parser("mark", help="set an entry's status (edit the registry in a linked worktree or claimed CoW pasture)")
     p.add_argument("id")
     p.add_argument("--status", required=True)
     p.add_argument("--note")
@@ -751,7 +827,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "list":
             rows = [public(e) for e in apply_order(load_registry(args.registry, args.forks))
                     if (not args.component or e["component"] == args.component)
-                    and (not args.target or args.target in e["targets"])
+                    and (not args.target or target_matches(e, args.target))
                     and status_matches(e["status"], args.status)]
             emit({"schema_version": SCHEMA_VERSION, "picks": rows}, args.json,
                  "\n".join(map(list_line, rows)) or "(no matching picks)")

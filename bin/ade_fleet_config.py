@@ -47,6 +47,7 @@ FLEET_KEYS: frozenset[str] = frozenset({
     "default_build_os",
     "headless_mac_min_battery_pct",
     "headless_mac_require_ac_for_builds",
+    "frontier_nats_ledger",
     "profiles",
     "sync_deny",
     "host",
@@ -102,6 +103,7 @@ REPO_FLEET_KEYS: frozenset[str] = frozenset({
     "schema",
     "worker_os",
     "build_os",
+    "lead_host",
     "required_capabilities",
     "local_only_paths",
     "macos_only_paths",
@@ -111,6 +113,7 @@ REPO_FLEET_KEYS: frozenset[str] = frozenset({
 
 WORKER_OS_CHOICES: tuple[str, ...] = ("any", "macos", "linux")
 BUILD_OS_CHOICES: tuple[str, ...] = ("same", "any", "macos", "linux")
+LEAD_HOST_CHOICES: tuple[str, ...] = ("auto", "local")
 
 _HOST_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 _SERVER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
@@ -203,6 +206,7 @@ class FleetConfig:
     headless_mac_require_ac_for_builds: bool
     profiles: dict[str, dict[str, Any]]
     sync_deny_patterns: tuple[str, ...]
+    frontier_nats_ledger: bool = False
     hosts: tuple[HostConfig, ...] = ()
     base_path: str = ""
     overlay_path: str | None = None
@@ -256,6 +260,7 @@ class FleetConfig:
                 "default_build_os": self.default_build_os,
                 "headless_mac_min_battery_pct": self.headless_mac_min_battery_pct,
                 "headless_mac_require_ac_for_builds": self.headless_mac_require_ac_for_builds,
+                "frontier_nats_ledger": self.frontier_nats_ledger,
                 "profiles": copy.deepcopy(self.profiles),
                 "sync_deny": {"patterns": list(self.sync_deny_patterns)},
                 "host": [h.to_dict() for h in self.hosts],
@@ -681,6 +686,14 @@ def _validate_fleet_document(
     elif require_base_defaults:
         raise FleetConfigError(f"{source}: [fleet].headless_mac_require_ac_for_builds is required")
 
+    if "frontier_nats_ledger" in fleet:
+        v = fleet["frontier_nats_ledger"]
+        if not isinstance(v, bool):
+            raise FleetConfigError(
+                f"{source}: [fleet].frontier_nats_ledger must be a boolean"
+            )
+        out["frontier_nats_ledger"] = v
+
     if "profiles" in fleet:
         profiles = fleet["profiles"]
         if not isinstance(profiles, dict):
@@ -820,6 +833,7 @@ def load_fleet_config(
         default_build_os=str(pick("default_build_os")),
         headless_mac_min_battery_pct=float(pick("headless_mac_min_battery_pct")),
         headless_mac_require_ac_for_builds=bool(pick("headless_mac_require_ac_for_builds")),
+        frontier_nats_ledger=bool(pick("frontier_nats_ledger") or False),
         profiles=merged_profiles,
         sync_deny_patterns=tuple(merged_patterns),
         hosts=tuple(hosts),
@@ -872,6 +886,7 @@ def load_repo_fleet_config(
         "schema": REPO_SCHEMA_VERSION,
         "worker_os": "any",
         "build_os": "same",
+        "lead_host": "auto",
         "required_capabilities": [],
         "local_only_paths": [],
         "macos_only_paths": [],
@@ -904,6 +919,12 @@ def load_repo_fleet_config(
     if build_os not in BUILD_OS_CHOICES:
         raise FleetConfigError(
             f"{where}: `build_os` must be one of {BUILD_OS_CHOICES}, got {build_os!r}"
+        )
+
+    lead_host = raw.get("lead_host", "auto")
+    if lead_host not in LEAD_HOST_CHOICES:
+        raise FleetConfigError(
+            f"{where}: `lead_host` must be one of {LEAD_HOST_CHOICES}, got {lead_host!r}"
         )
 
     required_caps = (
@@ -951,6 +972,7 @@ def load_repo_fleet_config(
         "schema": schema,
         "worker_os": worker_os,
         "build_os": build_os,
+        "lead_host": lead_host,
         "required_capabilities": required_caps,
         "local_only_paths": local_only,
         "macos_only_paths": macos_only,

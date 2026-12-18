@@ -273,16 +273,16 @@ platforms = ["mac", "linux"]
 notes = "Apply links the CLI; a follow-up --all sync is update_argv / later reconcile. Doctor syntax-checks the script (not --check --all)."
 
 [[component]]
-id = "ade-send"
+id = "ade-send-registered"
 class = "hard"
 summary = "Send guarded Paseo messages and verify acknowledgements across registered hosts"
-source = "bin/ade-send"
-install = "symlink bin/ade-send into ~/.local/bin"
-install_argv = ["{bin}/ade-user-install", "link", "ade-send", "--root", "{root}", "--prefix", "{prefix}"]
+source = "bin/ade-send-registered"
+install = "symlink bin/ade-send-registered into ~/.local/bin"
+install_argv = ["{bin}/ade-user-install", "link", "ade-send-registered", "--root", "{root}", "--prefix", "{prefix}"]
 update = "repo pull (symlink target)"
-probe = "ade-send --help"
-probe_argv = ["ade-send", "--help"]
-presence = "ade-send"
+probe = "ade-send-registered --help"
+probe_argv = ["ade-send-registered", "--help"]
+presence = "ade-send-registered"
 platforms = ["mac", "linux"]
 
 [[component]]
@@ -940,6 +940,35 @@ schedule = "StartInterval 60"
 command = "bin/deadline sweep"
 set = ["__STATE__={home}/.local/state/deadlines"]
 platforms = ["mac", "linux"]
+
+[[install.jobs]]
+name = "aiuse-sample"
+kind = "ade-sched"
+owner = "djbclark-ade"
+class = "hard"
+label = "com.djbclark.aiuse-sample"
+plist = "config/launchd/com.djbclark.aiuse-sample.plist"
+schedule = "StartInterval 180"
+command = "aiuse sample"
+set = ["__STATE__={home}/.local/state/aiuse"]
+platforms = ["linux"]
+# Linux only: a Mac runs aiuse's own launchd job (frdminc/aiuse com.djbclark.aiuse). Keeps the quota snapshot
+# that bin/route_agent.py reads fresh on a Linux lead host (2026-12-17, vps-hub after the bigmac evacuation).
+
+[[install.jobs]]
+name = "ade-queue-age"
+kind = "ade-sched"
+owner = "djbclark-ade"
+class = "hard"
+label = "com.djbclark.ade-queue-age"
+plist = "config/launchd/com.djbclark.ade-queue-age.plist"
+schedule = "StartInterval 300"
+command = "bin/ade-queue-age --notify"
+set = ["__STATE__={home}/.local/state/djbclark-ade/queue-age-job"]
+platforms = ["mac", "linux"]
+# Operator /steps 2026-12-17: the read-only queue-age observer (#1505) notifies the registered watcher of new aged/held
+# peer messages; add `--origin queue-age` once a fork build with frdminc/paseo#35 runs (docs/queue-age.md).
+# __STATE__ is the job log dir (run.log): kept apart from the tool's own 0700 state dir queue-age/ (seen.json).
 
 [[install.jobs]]
 name = "pr-policy"

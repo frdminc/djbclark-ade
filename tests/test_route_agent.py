@@ -2695,6 +2695,71 @@ class TestQuotaFromAiuseAvailable(unittest.TestCase):
         self.assertEqual(quota["cursor"]["remaining"], 80.0)         # only cursor/auto was named
         self.assertIsNone(quota["cursor-auto"]["remaining"])
 
+    def test_claude_stale_hint_applies_only_to_the_named_account(self):
+        active = {"provider": "claude", "pool_family": "default", "account": "active@example.test",
+                  "usable_now": True, "headroom_percent": 80.0, "age_seconds": 1200.0}
+        inactive = dict(active, account="inactive@example.test", headroom_percent=60.0)
+        fable = dict(active, pool_family="fable", headroom_percent=55.0)
+        for account, login, headroom in (
+            (" INACTIVE@example.test ", active["account"], 80.0),
+            (" ACTIVE@example.test ", active["account"], None),
+            (" INACTIVE@example.test ", "", None),
+        ):
+            with self.subTest(account=account, login=login):
+                hint = {"provider": "claude", "pool_family": "default", "account": account}
+                path = self.write("claude.json", self.payload(
+                    [inactive, active, fable], fresh=False, stale_pools=[hint]))
+                quota, age, _ = self.load({"ROUTE_AGENT_AIUSE_JSON": str(path),
+                                           "ROUTE_AGENT_CLAUDE_ACTIVE_ACCOUNT": login,
+                                           "ROUTE_AGENT_PASEO": "off"})
+                self.assertEqual(r.plenty_remaining(quota["claude"]), headroom)
+                self.assertEqual(quota["claude"]["sublimits"]["fable"], 55.0)
+                self.assertEqual(age, 20.0)
+                if headroom is not None:
+                    self.assertEqual(quota["claude"]["age_s"], active["age_seconds"])
+                    self.assertIs(quota["claude"]["age_own"], True)
+
+    def test_claude_stale_hint_without_an_account_covers_the_family(self):
+        active = {"provider": "claude", "pool_family": "default", "account": "active@example.test",
+                  "usable_now": True, "headroom_percent": 80.0, "age_seconds": 20.0}
+        inactive = dict(active, account="inactive@example.test")
+        for identity in ({}, {"account": None}):
+            with self.subTest(identity=identity):
+                hint = {"provider": "claude", "pool_family": "default", **identity}
+                path = self.write("claude.json", self.payload(
+                    [active, inactive, dict(self.codex_row(), age_seconds=20)],
+                    fresh=False, stale_pools=[hint]))
+                quota, age, _ = self.load({"ROUTE_AGENT_AIUSE_JSON": str(path),
+                                           "ROUTE_AGENT_CLAUDE_ACTIVE_ACCOUNT": active["account"],
+                                           "ROUTE_AGENT_PASEO": "off"})
+                self.assertIsNone(quota["claude"]["remaining"])
+                self.assertEqual(quota["codex"]["remaining"], 55.0)
+                self.assertEqual(age, 20.0)
+
+    def test_invalid_claude_stale_hint_identity_keeps_the_payload_stale(self):
+        active = {"provider": "claude", "pool_family": "default", "account": "active@example.test",
+                  "usable_now": True, "headroom_percent": 80.0, "age_seconds": 20.0}
+        inactive = dict(active, account="inactive@example.test")
+        for name, account, sibling in (
+            ("malformed-hint", ["inactive@example.test"], inactive),
+            ("blank-hint", " ", inactive),
+            ("unmatched-hint", "elsewhere@example.test", inactive),
+            ("duplicate-match", active["account"], dict(inactive, account=" ACTIVE@example.test ")),
+            ("unidentified-sibling", active["account"], dict(inactive, account=None)),
+            ("malformed-sibling", active["account"], dict(inactive, account=42)),
+        ):
+            with self.subTest(name=name):
+                hint = {"provider": "claude", "pool_family": "default", "account": account}
+                path = self.write("claude.json", self.payload(
+                    [active, sibling, dict(self.codex_row(), age_seconds=20)],
+                    fresh=False, stale_pools=[hint]))
+                quota, age, _ = self.load({"ROUTE_AGENT_AIUSE_JSON": str(path),
+                                           "ROUTE_AGENT_CLAUDE_ACTIVE_ACCOUNT": active["account"],
+                                           "ROUTE_AGENT_PASEO": "off"})
+                self.assertIsNone(quota["claude"]["remaining"])
+                self.assertIsNone(quota["codex"]["remaining"])
+                self.assertGreater(age, r.STALE_SOFT)
+
     def test_fresh_false_without_a_usable_stale_pools_list_stays_fully_stale(self):
         good = {"provider": "antigravity", "pool_family": "gemini"}
         gem_row = {"provider": "antigravity", "pool_family": "gemini", "usable_now": True}

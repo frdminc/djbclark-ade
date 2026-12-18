@@ -261,6 +261,19 @@ def test_the_snapshot_is_data_only_clean_text_no_command_lines(tmp_path):
     assert "command" not in p.read_text() and "\u202e" not in p.read_text()
 
 
+def test_snapshot_filters_out_non_relievable_and_power_starved_holds():
+    holds = [
+        hold(3600, refused=("power-starved",)),
+        hold(3600, refused=("pageins", "power-starved")),
+        hold(600, refused=("agents",)),
+        hold(240, refused=("load",)),
+    ]
+    snap = gh.build_snapshot([], holds, NOW, shipped(), load=(5.0, 5.0, 5.0), ncpu=10, cpu_5m=1.4, starts={})
+    assert snap["holds"] == [{"caller": "bg", "held_s": 240, "refused": ["load"]}]
+    snap_only_power = gh.build_snapshot([], holds[:3], NOW, shipped(), load=(5.0, 5.0, 5.0), ncpu=10, cpu_5m=1.4, starts={})
+    assert snap_only_power["holds"] == []
+
+
 def test_dialog_running_follows_the_flock(tmp_path):
     assert gh.dialog_running(tmp_path) is False   # no directory yet
     (tmp_path / "gui-hog").mkdir(mode=0o700)

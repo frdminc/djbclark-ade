@@ -1401,14 +1401,27 @@ def window_means(st, t, cfg):
     return out
 
 
+# Gates that quitting or freezing desktop apps can never relieve, even when paired with a transient
+# relievable gate (e.g. a brief pageins blip during a long power-starved or battery hold).
+NON_RELIEVABLE_BLOCKERS = frozenset({"power-starved", "low_battery", "on_battery"})
+
+
+def hold_relievable(h, cfg):
+    """True when desktop-app action can help this hold: it names at least one relievable gate
+    and is not blocked by an unrelievable host-level gate such as `power-starved`."""
+    refused = set(h.get("refused") or ())
+    if refused & NON_RELIEVABLE_BLOCKERS:
+        return False
+    return bool(set(cfg["trigger"]["relievable"]) & refused)
+
+
 def hold_active(held, now, cfg):
     """(old, live): the holds refused for hold_s or longer, and those of them whose refusals include a gate that quitting a desktop app can relieve
-    (C4a, C4b). `live` non-empty is the "a build is waiting because of desktop apps" condition that both the dialog and the auto-freeze list (B6,
-    amended 2026-11-21) start from."""
+    without an unrelievable host blocker like `power-starved` (C4a, C4b). `live` non-empty is the "a build is waiting because of desktop apps"
+    condition that both the dialog and the auto-freeze list (B6, amended 2026-11-21) start from."""
     tr = cfg["trigger"]
-    rel = set(tr["relievable"])
     old = [h for h in held if now - h["refused_since"] >= tr["hold_s"]]
-    return old, [h for h in old if rel & set(h.get("refused", []))]
+    return old, [h for h in old if hold_relievable(h, cfg)]
 
 
 def should_show(held, apps, now, snooze, last_shown, cfg, quiet_set=None):
@@ -1656,9 +1669,10 @@ def build_snapshot(means, held, now, cfg, *, load=None, ncpu=None, cpu_5m=None, 
                     "root_start": st_s or "", "root_start_epoch": parse_lstart(st_s) if st_s else None,
                     "cores_5m": round(a["cores_5m"], 2), "cpu_now": round(a.get("cpu_now", 0.0), 2), "rss_mb": int(a["rss_mb"]),
                     "present": bool(a.get("present")), "hosts_build": bool(a.get("hosts_build")), "frozen": False})
+    rel_held = [h for h in held if hold_relievable(h, cfg)]
     return {"v": 1, "t": int(now), "manual": bool(manual),
             "header": {"load": [round(x, 2) for x in load] if load else None, "ncpu": ncpu, "cpu_5m": None if cpu_5m is None else round(cpu_5m, 2)},
-            "holds": [{"caller": h["caller"], "held_s": int(max(0, now - h["refused_since"])), "refused": h["refused"]} for h in held],
+            "holds": [{"caller": h["caller"], "held_s": int(max(0, now - h["refused_since"])), "refused": h["refused"]} for h in rel_held],
             "rows": out, "more": max(0, len(rows) - SNAPSHOT_MAX_ROWS), "protected_hidden": sum(1 for a in means if a["protected"]),
             "rss_trigger": sum(a["rss_mb"] for a in means if not a["protected"]) >= tr["min_rss_mb"],
             # Q2: what actually uses the cores, whatever it is (builds, agents, apps, system processes); display only, a row never carries an action
@@ -1924,6 +1938,7 @@ def tick(st, t, table, rss_kb, ttys, *, state_dir, my_uid, agent_clis=(), total_
         if not isinstance(st.get(key), kind):
             st[key] = kind()
     held = read_holds(state_dir, t, sweep=not dry, start_of=start_of)
+    rel_held = [h for h in held if hold_relievable(h, cfg)]
     held_pids = [h["pid"] for h in held] + [h["caller_pid"] for h in held if h.get("caller_pid")]
     lsapps = collect_lsappinfo() if lsapps is None else lsapps
     apps = group_apps(table, rss_kb, ttys, lsapps, exe_of=exe_of, my_uid=my_uid, held_pids=held_pids, agent_clis=agent_clis, cfg=cfg)
@@ -1946,8 +1961,8 @@ def tick(st, t, table, rss_kb, ttys, *, state_dir, my_uid, agent_clis=(), total_
         gui_hog_sources.window_update(gh, t, srcs, total_cores, cfg)
         smeans = gui_hog_sources.window_means(gh, t, cfg)
         top = [m["id"] for m in smeans if m["kind"] in ("build", "agent") and m["present"]][:6]
-        srows, smore = gui_hog_sources.snapshot_rows(smeans, cfg, where=None if dry or not (held or dialog_running(state_dir)) else gui_hog_sources.proc_cwds(top))
-        if not dry and (held or _has_frozen(state_dir)):
+        srows, smore = gui_hog_sources.snapshot_rows(smeans, cfg, where=None if dry or not (rel_held or dialog_running(state_dir)) else gui_hog_sources.proc_cwds(top))
+        if not dry and (rel_held or _has_frozen(state_dir)):
             gui_hog_savings.write_hist(state_dir, gh["hist"])
     except Exception as e:  # noqa: BLE001
         out(f"gui-hog: load sources: {e!r}")
@@ -1958,7 +1973,7 @@ def tick(st, t, table, rss_kb, ttys, *, state_dir, my_uid, agent_clis=(), total_
             _note_exit(state_dir, gh, t)
         except Exception as e:  # noqa: BLE001 - the dialog's bookkeeping never stops the decision
             out(f"gui-hog: dialog exit record: {e!r}")
-        if (held or dialog_running(state_dir)) and not _manual_snapshot_live(state_dir, t):
+        if (rel_held or dialog_running(state_dir)) and not _manual_snapshot_live(state_dir, t):
             try:
                 rows = [a for a in means if a.get("present") and not a["protected"]][:SNAPSHOT_MAX_ROWS * 2]
                 la = load_avg if load_avg is not None else (os.getloadavg() if hasattr(os, "getloadavg") else None)
@@ -1973,7 +1988,7 @@ def tick(st, t, table, rss_kb, ttys, *, state_dir, my_uid, agent_clis=(), total_
             snz = effective_snooze(gh, read_snooze(state_dir), t, cfg["trigger"]["snooze_s"])
             order = {str(x).casefold() for x in list(cfg["freeze"]["auto"].get("order", [])) + list(cfg["freeze"]["auto"].get("always", [])) if isinstance(x, str)}
             roots = [int(a["root_pid"]) for a in apps if str(a.get("bundle_id") or "").casefold() in order and str(a.get("root_pid", "")).isdigit()]
-            starts, late = auto_starts(roots, held, t, start_of)
+            starts, late = auto_starts(roots, rel_held, t, start_of)
             step_apps = [a for a in apps if str(a.get("root_pid", "")) not in late]   # a relaunch in the gap: this tick leaves that app alone (PR 859 low 2)
             r = gui_hog_freeze.auto_freeze_step(gh, state_dir, step_apps, held, t, cfg, my_uid=my_uid, agent_clis=agent_clis, dry=dry or not auto_freeze,
                                                 starts=starts, snoozed=snz is not None and t < snz)

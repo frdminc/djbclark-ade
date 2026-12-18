@@ -15,7 +15,7 @@ have a timer to start up work 1 minute after the next time window starts."
                                    re-arming replaces the previous wake. Refuses (exit 3) when the reset is unknown or past.
   disarm [--wait S] [--expect WAKE|none]  remove the wake (retries up to S seconds while the running wake still holds its lock;
                                    `none`: only when no readable wake is armed)
-  fire  [--dry-run] [--force]      what the wake runs: `paseo send --json --no-wait` each lead the open items it owns, one
+  fire  [--dry-run] [--force]      what the wake runs: `paseo send --json --no-wait --behavior queue` for each lead the open items it owns, one
                                    `hermes-ping`, then disarm. Starts no work and spends no model quota. Once the wake is
                                    due, every way out (a corrupt queue line, a failed send) still forgets wake.json and starts
                                    the detached disarm; a bad queue line is skipped and reported (fire.jsonl, the ping), an
@@ -516,6 +516,16 @@ def current_lead(lead: str) -> str:
         return lead
 
 
+class _GuardedLead(tuple):
+    """2-tuple `(target, blocked)` carrying `.remote_host` for cross-host redirects."""
+    remote_host: str | None
+
+    def __new__(cls, target: str, blocked: str | None, remote_host: str | None = None):
+        self = super().__new__(cls, (target, blocked))
+        self.remote_host = remote_host
+        return self
+
+
 def guarded_lead(lead, paseo):
     """(agent to send to, refusal reason or None). A refused lead (archived, nothing replaced it, or a cyclic ledger) is not sent
     to; a lead the guard says was replaced (e.g. one filed by an id prefix, which the ledger lookup does not resolve) is sent to its
@@ -527,10 +537,17 @@ def guarded_lead(lead, paseo):
         import ade_send_guard  # noqa: PLC0415 - lazy: this script is copied alone in a test
         d = ade_send_guard.guard(lead, paseo=paseo[0])
     except Exception:  # noqa: BLE001
-        return lead, None
+        return _GuardedLead(lead, None)
     if d.action == ade_send_guard.REFUSE:
-        return lead, d.reason
-    return (d.target if d.action == ade_send_guard.REDIRECT else lead), None
+        return _GuardedLead(lead, d.reason)
+    resolved_host = None
+    if d.action == ade_send_guard.REDIRECT:
+        target_srv = getattr(d, "target_server_id", None)
+        if target_srv:
+            local_srv = ade_send_guard._local_server_id()
+            resolved_host = None if (local_srv and target_srv == local_srv) else str(target_srv)
+        return _GuardedLead(d.target, None, remote_host=resolved_host)
+    return _GuardedLead(lead, None)
 
 
 def send_to_leads(items: list[dict], wake_id: str, report: dict) -> int:
@@ -544,20 +561,37 @@ def send_to_leads(items: list[dict], wake_id: str, report: dict) -> int:
             report["leads"][lead] = {"status": "paseo missing"}
             failed += 1
             continue
-        target, blocked = guarded_lead(lead, paseo)
+        guarded = guarded_lead(lead, paseo)
+        target, blocked = guarded
+        target_host = getattr(guarded, "remote_host", None)
         if blocked:  # ls-02: a send would un-archive and run it; the items stay open for the next wake
             report["leads"][lead] = {"status": "refused", "items": [i["id"] for i in its], "error": blocked[:200]}
             failed += 1
             continue
-        rc, out, err = run(paseo + ["send", "--json", "--no-wait", "--", target, message_for(its, wake_id)], 60)
+        host_args = ["--host", target_host] if target_host else []
+        rc, out, _ = run(paseo + host_args + ["agent", "inspect", target, "--json"], 20)
+        try:
+            inspected = json.loads(out)
+        except ValueError:
+            inspected = None
+        candidate = inspected.get("Id") if isinstance(inspected, dict) else None
+        if (rc != 0 or not isinstance(candidate, str) or not AGENT_RE.fullmatch(candidate)
+                or not candidate.startswith(target) or inspected.get("Archived") is not False
+                or inspected.get("PendingPermissions") != []):
+            report["leads"][lead] = {"status": "refused", "items": [i["id"] for i in its],
+                                     "error": "inspect did not confirm an unarchived lead with no pending cards"}
+            failed += 1
+            continue
+        target = candidate
+        rc, out, err = run(paseo + host_args + ["send", "--json", "--no-wait", "--behavior", "queue", "--", target, message_for(its, wake_id)], 60)
         status = None
         try:
             parsed = json.loads(out)
             status = parsed.get("status") if isinstance(parsed, dict) else None
         except ValueError:
             pass
-        # AGENTS.md order 10: `$?` is never delivery; a sourceless send is delivered when .status reads sent/completed
-        ok = status in ("sent", "completed")
+        # Queue admission is sufficient for this one-shot wake. The receipt records the actual status.
+        ok = rc in (0, 5) and status in ("queued", "sent", "completed")
         report["leads"][lead] = {"status": status or f"no status (exit {rc})", "items": [i["id"] for i in its],
                                  "error": None if ok else (err.strip()[:200] or None)}
         if target != lead:

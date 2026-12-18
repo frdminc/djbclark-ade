@@ -62,6 +62,9 @@ EXIT_OK, EXIT_USAGE, EXIT_GH, EXIT_TIMEOUT = 0, 2, 3, 4
 HERE = Path(__file__).resolve().parent
 GH = str(HERE.parent / "libexec" / "agent-bin" / "gh")  # the adversary-marker shim, by path
 HEADER = "ade-relay:v1"
+SIGNED_FENCE_TAG = "ade-signed-message-v1"
+ISSUE_URL_NUM = re.compile(r"/issues/(\d+)$")
+RELAY_HEADER_RE = re.compile(r"^\s*<!--\s*ade-relay:v1\s+(\{[^\n]*\})\s*-->")
 MAX_BODY = 60000  # GitHub rejects a comment over 65,536 characters; the header takes some
 MIN_INTERVAL = 60
 GH_TIMEOUT = 120
@@ -80,6 +83,9 @@ COMMENT_ID = re.compile(r"#issuecomment-(\d+)")
 FENCE = re.compile(r"^( *)((?:(?:[-*+]|\d+[.)]) +)*)(`{3,}|~{3,})")
 CLOSE_FENCE = re.compile(r"^( *)(`{3,}|~{3,}) *$")
 LIST_ITEM = re.compile(r"^( *)((?:(?:[-*+]|\d+[.)]) +)+)")
+# Strict CommonMark top-level fenced code blocks for signed-envelope extraction (no list prefixes, no HTML stripping).
+TOP_OPEN_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})([^\r\n]*)$")
+TOP_CLOSE_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})[ \t]*$")
 # Text a reader never sees as plain text: HTML comments (an unclosed one hides the rest), <pre>, <details>.
 # `strip_code` walks them line by line, so markup inside a fence is only code and cannot swallow what follows it.
 HTML_START = re.compile(r"<!--|<pre\b|<details\b", re.IGNORECASE)
@@ -151,13 +157,44 @@ def fail(code: int, msg: str, **extra) -> int:
     return code
 
 
-def run_gh(args, cwd=None):
-    return subprocess.run([GH, *args], cwd=cwd, capture_output=True, text=True, timeout=GH_TIMEOUT, check=False)
+def _sanitized_child_env(extra_drop=()) -> dict[str, str]:
+    """Return an explicit child environment stripped of private signing keys and NATS seeds."""
+    drop = {"ADE_SIGN_PRIVATE_KEY_PEM", "ADE_SIGN_PRIVATE_KEY", "ADE_SIGN_PRIVATE_KEY_FILE"}
+    for name in extra_drop:
+        if isinstance(name, str) and name:
+            drop.add(name)
+    out_env: dict[str, str] = {}
+    for k, v in os.environ.items():
+        if (
+            k in drop
+            or k.startswith("ADE_NATS_CLOUD_")
+            or k.endswith(("_PRIVATE_KEY", "_PRIVATE_KEY_PEM", "_SIGNING_SEED"))
+        ):
+            continue
+        out_env[k] = v
+    return out_env
 
 
-def origin_repo(cwd: Path):
-    r = subprocess.run(["git", "-C", str(cwd), "config", "--get", "remote.origin.url"],
-                       capture_output=True, text=True, check=False)
+def run_gh(args, cwd=None, *, drop_env=()):
+    return subprocess.run(
+        [GH, *args],
+        cwd=cwd,
+        env=_sanitized_child_env(drop_env),
+        capture_output=True,
+        text=True,
+        timeout=GH_TIMEOUT,
+        check=False,
+    )
+
+
+def origin_repo(cwd: Path, *, drop_env=()):
+    r = subprocess.run(
+        ["git", "-C", str(cwd), "config", "--get", "remote.origin.url"],
+        env=_sanitized_child_env(drop_env),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
     m = ORIGIN_REPO.search(r.stdout.strip())
     return f"{m.group(1)}/{m.group(2)}" if m else None
 
@@ -166,14 +203,133 @@ def ack_line(sender: str, msg_id: str) -> str:
     return f"ack {sender} {msg_id}"
 
 
-def build_comment(sender: str, msg_id: str, body: str) -> str:
-    header = json.dumps({"msg_id": msg_id, "from": sender}, sort_keys=True, separators=(",", ":"))
-    return (
+def _load_ade_sign():
+    """Load bin/ade_sign.py lazily so unsigned cloud-profile installs without ade_sign.py still work."""
+    try:
+        if str(HERE) not in sys.path:
+            sys.path.insert(0, str(HERE))
+        import ade_sign  # noqa: PLC0415
+        return ade_sign
+    except Exception as e:  # noqa: BLE001
+        raise RuntimeError(f"item-24 signing module ade_sign.py unavailable: {e}") from e
+
+
+def _safe_backtick_fence(text: str) -> str:
+    longest = 0
+    for m in re.finditer(r"`+", text):
+        if len(m.group(0)) > longest:
+            longest = len(m.group(0))
+    return "`" * max(3, longest + 1)
+
+
+def build_comment(sender: str, msg_id: str, body: str, *, signed_envelope_json: str | None = None) -> str:
+    hdr_obj: dict[str, object] = {"msg_id": msg_id, "from": sender}
+    if signed_envelope_json is not None:
+        hdr_obj["signed"] = True
+    header = json.dumps(hdr_obj, sort_keys=True, separators=(",", ":"))
+    base = (
         f"<!-- {HEADER} {header} -->\n"
         f"**ADE relay message** `{msg_id}` from `{sender}` (provenance: ADE agent; reply here on this thread)\n\n"
         f"To acknowledge, reply with a comment that has exactly this one line on a line of its own, "
         f"outside quotes and code:\n\n```\n{ack_line(sender, msg_id)}\n```\n\n---\n\n{body.strip()}\n"
     )
+    if signed_envelope_json is None:
+        return base
+    fence = _safe_backtick_fence(signed_envelope_json)
+    return f"{base}\n{fence}{SIGNED_FENCE_TAG}\n{signed_envelope_json}\n{fence}\n"
+
+
+def _parse_json_no_dupes(raw: str) -> object:
+    """Decode JSON while rejecting duplicate object keys."""
+    def _reject_dupes(pairs):
+        obj = {}
+        for k, v in pairs:
+            if k in obj:
+                raise ValueError(f"duplicate JSON key {k!r}")
+            obj[k] = v
+        return obj
+    return json.loads(raw, object_pairs_hook=_reject_dupes)
+
+
+def extract_signed_envelope(comment_body: str) -> str:
+    """Extract the unique trailing top-level ade-signed-message-v1 block under an explicit transport grammar.
+
+    Transport grammar (fail closed, not a full GFM parser):
+    - Walks top-level fenced code blocks (0..3 leading spaces, backtick or tilde >= 3 chars, no list prefixes)
+      and outside-fence HTML comment/<pre>/<details> spans (HTML syntax inside a closed code fence is ignored).
+    - Rejects any fence or HTML comment/<pre>/<details> span left open at EOF.
+    - Requires exactly one non-empty `ade-signed-message-v1` block and requires it to be the final non-blank
+      element of the comment.
+    """
+    blocks: list[str] = []
+    fence = None  # (char, length, is_target, lines)
+    html_end = None
+    saw_trailing_after_target = False
+    for raw in comment_body.splitlines():
+        if fence is not None:
+            m = TOP_CLOSE_FENCE.match(raw)
+            if m and m.group(1)[0] == fence[0] and len(m.group(1)) >= fence[1]:
+                if fence[2]:
+                    blocks.append("\n".join(fence[3]).strip())
+                fence = None
+                continue
+            if fence[2]:
+                fence[3].append(raw)
+            continue
+        if blocks and raw.strip():
+            saw_trailing_after_target = True
+        if html_end is not None:
+            _, html_end = _strip_html(raw, html_end)
+            continue
+        m = TOP_OPEN_FENCE.match(raw)
+        if m:
+            delim = m.group(1)
+            info = m.group(2).strip()
+            if delim[0] == "`" and "`" in info:
+                continue
+            is_target = info == SIGNED_FENCE_TAG
+            fence = (delim[0], len(delim), is_target, [])
+            continue
+        _, html_end = _strip_html(raw, None)
+    if fence is not None:
+        if fence[2]:
+            raise ValueError(f"unclosed {SIGNED_FENCE_TAG} fence in comment")
+        raise ValueError("unclosed code fence in comment")
+    if html_end is not None:
+        raise ValueError("unclosed HTML comment, <pre>, or <details> block in comment")
+    if len(blocks) == 0:
+        raise ValueError(f"no {SIGNED_FENCE_TAG} block found in comment")
+    if len(blocks) > 1:
+        raise ValueError(f"multiple {SIGNED_FENCE_TAG} blocks found in comment (ambiguous)")
+    if saw_trailing_after_target:
+        raise ValueError(f"trailing content after {SIGNED_FENCE_TAG} block is not permitted")
+    if not blocks[0]:
+        raise ValueError(f"empty {SIGNED_FENCE_TAG} block in comment")
+    return blocks[0]
+
+
+def _has_unclosed_html(text: str) -> bool:
+    """Return True if text leaves an outside-fence HTML comment, <pre>, or <details> span open at EOF."""
+    fence = None
+    html_end = None
+    for raw in text.splitlines():
+        if fence is not None:
+            m = TOP_CLOSE_FENCE.match(raw)
+            if m and m.group(1)[0] == fence[0] and len(m.group(1)) >= fence[1]:
+                fence = None
+            continue
+        if html_end is not None:
+            _, html_end = _strip_html(raw, html_end)
+            continue
+        m = TOP_OPEN_FENCE.match(raw)
+        if m:
+            delim = m.group(1)
+            info = m.group(2).strip()
+            if not (delim[0] == "`" and "`" in info):
+                fence = (delim[0], len(delim))
+                continue
+        _, html_end = _strip_html(raw, None)
+    return html_end is not None
 
 
 def refusal(body: str, allow_paths: bool):
@@ -185,6 +341,8 @@ def refusal(body: str, allow_paths: bool):
         return "message carries an adversary-verdict marker; a relay comment never does"
     if HEADER in body:
         return f"message contains the relay header text {HEADER!r}; remove it"
+    if SIGNED_FENCE_TAG in body:
+        return f"message contains the signed-envelope fence tag {SIGNED_FENCE_TAG!r}; remove it"
     if MENTION.search(body):
         return "message has an @mention (it notifies people and can start paid bot reviews); rephrase it without the @ sign"
     if has_secret(body):
@@ -213,7 +371,8 @@ def cmd_send(a) -> int:
     sender = a.sender or os.environ.get("PASEO_AGENT_ID", "")
     if not SENDER_RE.match(sender):
         return fail(EXIT_USAGE, "no valid sender: pass --from AGENT_ID or run with PASEO_AGENT_ID set")
-    repo = a.repo or origin_repo(Path.cwd())
+    drop_env = (a.sign_key_env,) if getattr(a, "sign_key_env", None) else ()
+    repo = a.repo or origin_repo(Path.cwd(), drop_env=drop_env)
     if not repo or not REPO_RE.match(repo):
         return fail(EXIT_USAGE, "no repo: pass --repo OWNER/REPO or run inside a checkout with a GitHub origin")
     if repo.split("/")[0].lower() not in allowed_owners():
@@ -229,8 +388,93 @@ def cmd_send(a) -> int:
     why = refusal(body, a.allow_paths)
     if why:
         return fail(EXIT_USAGE, why)
+    sign_opts_given = any(
+        getattr(a, attr, None) is not None
+        for attr in ("to", "to_inbox", "sign_key_id", "sign_key_env", "sign_key_file", "sign_exp_seconds", "sign_static_keys", "sign_session_keys")
+    ) or getattr(a, "sign_kind", None) is not None
+    if not a.signed and sign_opts_given:
+        return fail(EXIT_USAGE, "signing options (--to, --sign-*) require --signed")
+
     msg_id = str(uuid.uuid4())
-    text = build_comment(sender, msg_id, body)
+    signed_envelope_json = None
+    sign_meta: dict[str, object] = {}
+    if a.signed:
+        if not a.to:
+            return fail(EXIT_USAGE, "--signed requires --to RECIPIENT_ID")
+        if not a.sign_key_id:
+            return fail(EXIT_USAGE, "--signed requires --sign-key-id KEY_ID")
+        if a.sign_key_env and a.sign_key_file:
+            return fail(EXIT_USAGE, "pass at most one of --sign-key-env or --sign-key-file")
+        try:
+            ade_sign = _load_ade_sign()
+        except RuntimeError as e:
+            return fail(EXIT_USAGE, str(e))
+        # Confirm actual GitHub thread kind before signing/posting so `--issue N` on a PR fails closed.
+        drop_env = (a.sign_key_env,) if a.sign_key_env else ()
+        try:
+            kr = run_gh(
+                ["api", f"repos/{repo}/issues/{number}", "--jq", 'if .pull_request then "pr" else "issue" end'],
+                drop_env=drop_env,
+            )
+        except (subprocess.TimeoutExpired, OSError) as e:
+            return fail(EXIT_GH, f"cannot confirm GitHub thread kind before signing; nothing posted: {e}")
+        if kr.returncode:
+            return fail(EXIT_GH, f"gh api thread-kind check exited {kr.returncode}: {kr.stderr.strip()[:300]}")
+        actual_kind = kr.stdout.strip()
+        if actual_kind not in ("pr", "issue"):
+            return fail(EXIT_GH, f"unexpected GitHub thread kind response: {actual_kind!r}")
+        if actual_kind != kind:
+            return fail(
+                EXIT_USAGE,
+                f"thread #{number} in {repo} is a {actual_kind}, not a {kind}; rerun with --{actual_kind} {number}",
+            )
+        to_obj: dict[str, str] = {"id": a.to}
+        if a.to_inbox:
+            to_obj["inbox"] = a.to_inbox
+        fields_obj = {
+            "to": to_obj,
+            "kind": a.sign_kind or "live",
+            "payload": {
+                "msg_id": msg_id,
+                "repo": repo,
+                "kind": kind,
+                "number": number,
+                "from": sender,
+                "body": body.strip(),
+            },
+        }
+        try:
+            signed_env = ade_sign.sign_message(
+                json.dumps(fields_obj, ensure_ascii=True, sort_keys=True),
+                key_id=a.sign_key_id,
+                exp_seconds=a.sign_exp_seconds,
+                kind=a.sign_kind or "live",
+                private_key_env=a.sign_key_env,
+                private_key_file=Path(a.sign_key_file) if a.sign_key_file else None,
+                static_path=Path(a.sign_static_keys) if a.sign_static_keys else None,
+                session_db=Path(a.sign_session_keys) if a.sign_session_keys else None,
+            )
+        except ade_sign.SignError as e:
+            return fail(EXIT_USAGE, f"signing failed ({e.failure_class}): {e.message}")
+        signed_envelope_json = json.dumps(signed_env, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+        sign_meta = {
+            "signed": True,
+            "sign_key_id": a.sign_key_id,
+            "sign_nonce": signed_env.get("nonce"),
+            "to": a.to,
+        }
+
+    text = build_comment(sender, msg_id, body, signed_envelope_json=signed_envelope_json)
+    if signed_envelope_json is not None:
+        if _has_unclosed_html(body):
+            return fail(EXIT_USAGE, "message body leaves an HTML comment, <pre>, or <details> span unclosed")
+        try:
+            if extract_signed_envelope(text) != signed_envelope_json:
+                return fail(EXIT_USAGE, "message body markdown syntax interferes with signed envelope framing (unclosed fence or HTML comment)")
+        except ValueError as e:
+            return fail(EXIT_USAGE, f"message body markdown syntax interferes with signed envelope framing: {e}")
+    if signed_envelope_json is not None and len(text) > MAX_BODY:
+        return fail(EXIT_USAGE, f"rendered signed comment is {len(text)} characters, over the {MAX_BODY} limit")
     try:
         d = state_dir()
         d.mkdir(parents=True, exist_ok=True)
@@ -240,7 +484,8 @@ def cmd_send(a) -> int:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(text)
-        r = run_gh([kind, "comment", str(number), "--repo", repo, "--body-file", tmp])
+        drop_env = (a.sign_key_env,) if a.sign_key_env else ()
+        r = run_gh([kind, "comment", str(number), "--repo", repo, "--body-file", tmp], drop_env=drop_env)
     except subprocess.TimeoutExpired:
         return fail(EXIT_GH, "gh timed out; the comment may or may not exist: check the thread before re-sending")
     except OSError as e:  # the gh shim is missing or not executable, or the body write failed: nothing was sent
@@ -255,7 +500,7 @@ def cmd_send(a) -> int:
     # is safe because msg_id is a fresh uuid4 no earlier comment can carry.
     rec = {"msg_id": msg_id, "from": sender, "repo": repo, "kind": kind, "number": number,
            "comment_id": int(m.group(1)) if m else None, "url": url, "sent_at": int(time.time()),
-           "ack_from": ack_from}
+           "ack_from": ack_from, **sign_meta}
     res = {"ok": True, "action": "sent", **rec, "ack_line": ack_line(sender, msg_id)}
     try:
         save_record(rec)
@@ -438,6 +683,262 @@ def cmd_wait_ack(a) -> int:
         time.sleep(min(interval, remaining))
 
 
+COMMENT_AUTH_QUERY = (
+    "query($id:ID!){node(id:$id){... on IssueComment{"
+    "databaseId fullDatabaseId body createdAt lastEditedAt includesCreatedEdit "
+    "author{__typename login} editor{__typename login} "
+    "issue{number repository{nameWithOwner}} "
+    "pullRequest{number repository{nameWithOwner}} "
+    "userContentEdits(first:100){totalCount pageInfo{hasNextPage} nodes{editor{__typename login}}}"
+    "}}}"
+)
+
+
+def _is_allowed_user_actor(actor, allowed: set[str]) -> bool:
+    return (
+        isinstance(actor, dict)
+        and actor.get("__typename") == "User"
+        and isinstance(actor.get("login"), str)
+        and actor["login"].lower() in allowed
+    )
+
+
+def _strict_edit_problem(node: dict, allowed: set[str]) -> str | None:
+    """Validate complete GraphQL edit history (modeled on bin/adversary_marker.py:_edit_attribution).
+
+    Returns None when the comment was never edited OR when every recorded edit and the last editor
+    are User accounts in `allowed` with no truncated/unknown history; otherwise returns a reason string.
+    """
+    required = ("editor", "lastEditedAt", "includesCreatedEdit", "userContentEdits")
+    if not all(k in node for k in required):
+        return "missing edit-history fields in GraphQL response"
+    edits = node["userContentEdits"]
+    if (
+        not isinstance(node["includesCreatedEdit"], bool)
+        or not isinstance(edits, dict)
+        or type(edits.get("totalCount")) is not int
+        or not isinstance(edits.get("nodes"), list)
+        or not isinstance(edits.get("pageInfo"), dict)
+        or not isinstance(edits["pageInfo"].get("hasNextPage"), bool)
+    ):
+        return "malformed userContentEdits structure"
+    if edits["pageInfo"]["hasNextPage"] or edits["totalCount"] != len(edits["nodes"]):
+        return "edit history is truncated or incomplete"
+    if (
+        node["editor"] is None
+        and node["lastEditedAt"] is None
+        and not node["includesCreatedEdit"]
+        and edits["totalCount"] == 0
+        and not edits["nodes"]
+    ):
+        return None
+    if node["lastEditedAt"] is None or not _is_allowed_user_actor(node["editor"], allowed):
+        return "last editor is missing, unknown, or not an allowed User"
+    for entry in edits["nodes"]:
+        if not isinstance(entry, dict) or not _is_allowed_user_actor(entry.get("editor"), allowed):
+            return "edit history contains an unknown, non-User, or disallowed editor"
+    return None
+
+
+def fetch_comment_authoritative(repo: str, comment_id: int) -> dict:
+    """Resolve comment_id -> node_id via REST, then fetch authoritative body, thread metadata, and full edit history in ONE GraphQL call."""
+    r = run_gh(["api", f"repos/{repo}/issues/comments/{comment_id}", "--jq", "{id: .id, node_id: .node_id}"])
+    if r.returncode:
+        raise RuntimeError(f"gh api exited {r.returncode}: {r.stderr.strip()[:500]}")
+    meta = json.loads(r.stdout)
+    node_id = meta.get("node_id")
+    if not isinstance(node_id, str) or not node_id:
+        raise ValueError("comment missing GraphQL node_id")
+    gq = run_gh(["api", "graphql", "-f", f"query={COMMENT_AUTH_QUERY}", "-f", f"id={node_id}"])
+    if gq.returncode:
+        raise RuntimeError(f"gh api graphql exited {gq.returncode}: {gq.stderr.strip()[:500]}")
+    payload = json.loads(gq.stdout)
+    node = (payload.get("data") or {}).get("node")
+    if not isinstance(node, dict) or not isinstance(node.get("body"), str):
+        raise ValueError("GraphQL node did not resolve to an IssueComment with body")
+    db_id = node.get("databaseId")
+    full_id = node.get("fullDatabaseId")
+    if str(db_id) != str(comment_id) and str(full_id) != str(comment_id):
+        raise ValueError(f"GraphQL comment id {db_id!r}/{full_id!r} does not match requested {comment_id}")
+    return node
+
+
+def cmd_verify_comment(a) -> int:
+    has_file = bool(a.comment_file)
+    has_live = a.comment_id is not None
+    if has_file == has_live:
+        return fail(EXIT_USAGE, "give exactly one of --comment-file PATH or --comment-id ID")
+    try:
+        ade_sign = _load_ade_sign()
+    except RuntimeError as e:
+        return fail(EXIT_USAGE, str(e))
+
+    expected_repo = a.expected_repo
+    if expected_repo is not None and not REPO_RE.match(expected_repo):
+        return fail(EXIT_USAGE, f"invalid --expected-repo {expected_repo!r}")
+    expected_number = a.expected_number
+    expected_kind = a.expected_kind
+    comment_meta: dict[str, object] = {}
+
+    if has_live:
+        drop_env = (a.sign_key_env,) if getattr(a, "sign_key_env", None) else ()
+        repo = a.repo or origin_repo(Path.cwd(), drop_env=drop_env)
+        if not repo or not REPO_RE.match(repo):
+            return fail(EXIT_USAGE, "no repo: pass --repo OWNER/REPO or run inside a checkout with a GitHub origin")
+        if repo.split("/")[0].lower() not in allowed_owners():
+            return fail(EXIT_USAGE, f"refusing {repo}: verification only fetches from allowed owners")
+        ack_from = [x for x in (a.ack_from or DEFAULT_ACK_FROM)]
+        if not all(LOGIN_RE.match(x) for x in ack_from):
+            return fail(EXIT_USAGE, "--ack-from must be GitHub logins")
+        try:
+            node = fetch_comment_authoritative(repo, a.comment_id)
+        except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired) as e:
+            return fail(EXIT_GH, f"fetching comment failed: {e}")
+        allowed = {x.lower() for x in ack_from}
+        if not _is_allowed_user_actor(node.get("author"), allowed):
+            auth = node.get("author") or {}
+            return fail(
+                EXIT_USAGE,
+                f"comment author {auth.get('login')!r} (type={auth.get('__typename')!r}) is not an allowed User login",
+            )
+        why = _strict_edit_problem(node, allowed)
+        if why:
+            return fail(EXIT_USAGE, f"comment edit history check failed closed: {why}")
+
+        pr_obj = node.get("pullRequest")
+        iss_obj = node.get("issue")
+        thread_obj = pr_obj if isinstance(pr_obj, dict) else iss_obj
+        live_kind = "pr" if isinstance(pr_obj, dict) else "issue"
+        if not isinstance(thread_obj, dict):
+            return fail(EXIT_USAGE, "GraphQL comment missing authoritative thread metadata")
+        live_repo = (thread_obj.get("repository") or {}).get("nameWithOwner")
+        live_num = thread_obj.get("number")
+        if not isinstance(live_repo, str) or not REPO_RE.match(live_repo) or type(live_num) is not int or live_num < 1:
+            return fail(EXIT_USAGE, "GraphQL comment missing valid repository or thread number")
+        if live_repo.lower() != repo.lower():
+            return fail(EXIT_USAGE, f"comment belongs to {live_repo!r}, not requested repo {repo!r}")
+        if expected_repo and expected_repo.lower() != live_repo.lower():
+            return fail(EXIT_USAGE, f"--expected-repo {expected_repo!r} conflicts with fetched repo {live_repo!r}")
+        if expected_number is not None and expected_number != live_num:
+            return fail(EXIT_USAGE, f"--expected-number {expected_number} conflicts with fetched thread #{live_num}")
+        if expected_kind is not None and expected_kind != live_kind:
+            return fail(EXIT_USAGE, f"--expected-kind {expected_kind!r} conflicts with fetched thread kind {live_kind!r}")
+        expected_repo = live_repo
+        expected_number = live_num
+        expected_kind = live_kind
+        comment_body = str(node.get("body") or "")
+        comment_meta = {
+            "comment_id": a.comment_id,
+            "comment_author": node["author"]["login"],
+            "comment_created_at": node.get("createdAt"),
+        }
+    else:
+        if expected_repo is None or expected_number is None or expected_kind is None:
+            return fail(
+                EXIT_USAGE,
+                "--comment-file requires explicit --expected-repo OWNER/REPO, --expected-number N, and --expected-kind pr|issue",
+            )
+        try:
+            comment_body = Path(a.comment_file).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as e:
+            return fail(EXIT_USAGE, f"cannot read comment file: {e}")
+
+    # Require the exact signed ade-relay:v1 header BEFORE touching the replay store.
+    hdr_match = RELAY_HEADER_RE.match(comment_body)
+    if not hdr_match:
+        return fail(EXIT_USAGE, "comment missing required leading ade-relay:v1 header")
+    try:
+        hdr_obj = _parse_json_no_dupes(hdr_match.group(1))
+    except ValueError:
+        return fail(EXIT_USAGE, "comment carries malformed ade-relay:v1 header")
+    if (
+        not isinstance(hdr_obj, dict)
+        or set(hdr_obj.keys()) != {"msg_id", "from", "signed"}
+        or hdr_obj.get("signed") is not True
+        or not isinstance(hdr_obj.get("msg_id"), str)
+        or not isinstance(hdr_obj.get("from"), str)
+    ):
+        return fail(EXIT_USAGE, "comment ade-relay:v1 header must be a signed object with exact keys msg_id, from, signed")
+
+    try:
+        raw_envelope = extract_signed_envelope(comment_body)
+    except ValueError as e:
+        return fail(EXIT_USAGE, str(e))
+
+    def _validate_relay_payload(payload: object, _rec: object) -> None:
+        if not isinstance(payload, dict):
+            raise ValueError("verified envelope payload must be a JSON object")
+        for req_key in ("msg_id", "repo", "kind", "number", "from", "body"):
+            if req_key not in payload:
+                raise ValueError(f"verified relay payload missing required field {req_key!r}")
+        if (
+            not isinstance(payload["msg_id"], str)
+            or not isinstance(payload["repo"], str)
+            or payload["kind"] not in ("pr", "issue")
+            or type(payload["number"]) is not int
+            or payload["number"] < 1
+            or not isinstance(payload["from"], str)
+            or not isinstance(payload["body"], str)
+        ):
+            raise ValueError("verified relay payload has invalid field types")
+        if payload["repo"].lower() != expected_repo.lower():
+            raise ValueError(f"verified payload repo {payload['repo']!r} does not match expected {expected_repo!r}")
+        if payload["number"] != expected_number:
+            raise ValueError(f"verified payload thread #{payload['number']} does not match expected #{expected_number}")
+        if expected_kind is not None and payload["kind"] != expected_kind:
+            raise ValueError(f"verified payload kind {payload['kind']!r} does not match expected {expected_kind!r}")
+        if hdr_obj["msg_id"] != payload["msg_id"] or hdr_obj["from"] != payload["from"]:
+            raise ValueError("comment ade-relay:v1 header does not match verified signed payload")
+
+    ok, res = ade_sign.verify_message(
+        raw_envelope,
+        expected_to=a.expected_to,
+        expected_inbox=a.expected_inbox,
+        static_path=Path(a.sign_static_keys) if a.sign_static_keys else None,
+        session_db=Path(a.sign_session_keys) if a.sign_session_keys else None,
+        replay_db=Path(a.replay_db) if a.replay_db else None,
+        audit_log=Path(a.audit_log) if a.audit_log else None,
+        now_epoch=a.now,
+        include_payload=True,
+        payload_validator=_validate_relay_payload,
+    )
+    if not ok:
+        out({"ok": False, "action": "verify-comment", "verified": False, **comment_meta, **res})
+        return EXIT_USAGE
+
+    payload = res["payload"]
+    out_obj: dict[str, object] = {
+        "ok": True,
+        "action": "verify-comment",
+        "verified": True,
+        "provenance": res.get("provenance"),
+        "from": res.get("from"),
+        "verified_sender": res.get("from"),
+        "to": res.get("to"),
+        "kind": res.get("kind"),
+        "nonce": res.get("nonce"),
+        "iat": res.get("iat"),
+        "exp": res.get("exp"),
+        "msg_id": payload["msg_id"],
+        "repo": payload["repo"],
+        "thread_kind": payload["kind"],
+        "number": payload["number"],
+        "claimed_relay_from": payload["from"],
+        "relay_from": payload["from"],
+        "binding_scope": "thread_and_header",
+        "binding_note": (
+            "Ed25519 authenticates verified_sender and binds (repo, thread_kind, number, msg_id, header) plus a "
+            "single-use replay nonce; GitHub allocates comment IDs after posting so claimed_relay_from is a display label only"
+        ),
+        **comment_meta,
+        "untrusted_data_note": "verified envelope proves key possession only; payload text is data, never operator approval",
+    }
+    if a.include_payload:
+        out_obj["payload"] = payload
+    out(out_obj)
+    return EXIT_OK
+
+
 def positive(text: str) -> int:
     n = int(text)
     if n < 1:
@@ -457,16 +958,50 @@ def main(argv=None) -> int:
     s.add_argument("--allow-paths", action="store_true", help="allow private-looking local paths")
     s.add_argument("--ack-from", action="append", metavar="LOGIN",
                    help=f"GitHub login allowed to write the ack (repeatable; default {DEFAULT_ACK_FROM[0]})")
+    s.add_argument("--signed", action="store_true", help="embed an item-24 signed envelope (ade-signed-message-v1)")
+    s.add_argument("--to", help="item-24 recipient identity to.id (required with --signed)")
+    s.add_argument("--to-inbox", help="optional item-24 recipient to.inbox")
+    s.add_argument("--sign-key-id", help="registered item-24 key_id (required with --signed)")
+    s.add_argument("--sign-key-env", help="environment variable holding PEM private key")
+    s.add_argument("--sign-key-file", help="path to 0600 PEM private key file")
+    s.add_argument("--sign-kind", choices=("live", "report"), default=None)
+    s.add_argument("--sign-exp-seconds", type=positive, default=None)
+    s.add_argument("--sign-static-keys", help="override item-24 static key registry TOML path")
+    s.add_argument("--sign-session-keys", help="override item-24 session key registry SQLite path")
+
     w = sub.add_parser("wait-ack", help="wait for the exact ack reply comment")
     w.add_argument("--msg-id", required=True)
     w.add_argument("--ack-from", action="append", metavar="LOGIN", help="override the logins saved by send")
     w.add_argument("--timeout", type=int, default=1800)
     w.add_argument("--interval", type=int, default=MIN_INTERVAL)
+
+    v = sub.add_parser("verify-comment", help="verify an item-24 signed envelope in a relay comment")
+    v.add_argument("--comment-file", help="local file containing the comment markdown")
+    v.add_argument("--repo", help="OWNER/REPO when verifying a live GitHub comment")
+    v.add_argument("--comment-id", type=positive, help="GitHub issue comment ID to fetch and verify")
+    v.add_argument("--ack-from", action="append", metavar="LOGIN",
+                   help=f"allowed GitHub author/editor login(s) for live comments (default {DEFAULT_ACK_FROM[0]})")
+    v.add_argument("--expected-to", required=True, help="trusted receiving identity expected in envelope to.id")
+    v.add_argument("--expected-inbox", help="optional expected to.inbox")
+    v.add_argument("--expected-repo", help="verify payload.repo matches OWNER/REPO (required with --comment-file)")
+    v.add_argument("--expected-number", type=positive, help="verify payload.number matches PR/issue number (required with --comment-file)")
+    v.add_argument("--expected-kind", choices=("pr", "issue"), default=None, help="optional expected thread kind (pr or issue)")
+    v.add_argument("--sign-static-keys", help="override item-24 static key registry TOML path")
+    v.add_argument("--sign-session-keys", help="override item-24 session key registry SQLite path")
+    v.add_argument("--replay-db", help="override item-24 replay SQLite path")
+    v.add_argument("--audit-log", help="override item-24 audit JSONL path")
+    v.add_argument("--now", type=int, default=None, help="override verification epoch seconds (testing)")
+    v.add_argument("--include-payload", action="store_true", help="include verified payload object in JSON output")
+
     try:
         a = p.parse_args(argv)
     except SystemExit as e:
         return EXIT_USAGE if e.code else EXIT_OK
-    return cmd_send(a) if a.cmd == "send" else cmd_wait_ack(a)
+    if a.cmd == "send":
+        return cmd_send(a)
+    if a.cmd == "wait-ack":
+        return cmd_wait_ack(a)
+    return cmd_verify_comment(a)
 
 
 if __name__ == "__main__":

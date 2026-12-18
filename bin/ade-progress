@@ -391,10 +391,10 @@ def nudge(d: dict) -> str:
 # ---------- channels ----------
 
 def wake(paseo: list[str] | None, d: dict) -> str:
-    """Plain `paseo send` (the agent is idle; item 4). sent | refused | unknown. Never retried blindly."""
+    """Queue a wake for an idle agent. Return sent, queued, refused, or unknown."""
     if not paseo:
         return "unknown"
-    rc, out = run(paseo + ["send", "--json", "--no-wait", d["agent_id"], nudge(d)], 20)
+    rc, out = run(paseo + ["send", "--json", "--no-wait", "--behavior", "queue", d["agent_id"], nudge(d)], 20)
     try:
         obj = json.loads(out)
     except ValueError:
@@ -402,6 +402,8 @@ def wake(paseo: list[str] | None, d: dict) -> str:
     status = str(obj.get("status") or obj.get("deliveryStatus") or "") if isinstance(obj, dict) else ""
     if status in ("sent", "completed"):
         return "sent"
+    if status == "queued":
+        return "queued"
     return "refused" if rc != 0 and isinstance(obj, dict) and obj.get("error") else "unknown"
 
 

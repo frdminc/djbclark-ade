@@ -52,16 +52,16 @@ DEFAULT_INTERACTIVE_PROFILE: dict[str, Any] = {
 }
 
 DEFAULT_HEADLESS_PROFILE: dict[str, Any] = {
-    "admit_per_core": 5.0,
-    "boost_per_core": 5.0,
-    "load_per_core": 6.0,
+    "admit_per_core": 2.0,
+    "boost_per_core": 2.0,
+    "load_per_core": 3.0,
     "max_compressor_s": 30000.0,
     "max_swapins_s": 300.0,
     "gui_hog": False,
     "bg_cpus": 4,
     "bg_test_slots": 2,
     "bg_gradle_slots": 1,
-    "bg_max_load_per_core": 5.0,
+    "bg_max_load_per_core": 2.0,
 }
 
 DEFAULT_FLEET_SETTINGS: dict[str, Any] = {
@@ -436,6 +436,8 @@ def resolve_profile(
             admit_per_core = float(host_entry["admit_per_core_headless"])
         elif isinstance(host_entry.get("memory_cap_gb"), (int, float)) and host_entry["memory_cap_gb"] >= 64 and host_entry.get("os") == "macos":
             admit_per_core = 6.0
+        # A headless host that admits work at a higher load should steer at or above that threshold.
+        load_per_core = max(load_per_core, admit_per_core)
         if isinstance(host_entry.get("boost_per_core_headless"), (int, float)):
             boost_per_core = float(host_entry["boost_per_core_headless"])
         else:
@@ -653,6 +655,30 @@ def _trigger_async_catalog_refresh(state_dir: Path, paseo_cli: str, paseo_env: d
         pass
 
 
+def _extract_string_items(raw: Any) -> list[str]:
+    """Normalize Paseo catalog string lists or comma-separated strings into clean string items."""
+    out: list[str] = []
+    seen: set[str] = set()
+    if isinstance(raw, str):
+        for part in raw.split(","):
+            item = part.strip()
+            if item and item not in seen:
+                seen.add(item)
+                out.append(item)
+        return out
+    if isinstance(raw, (list, tuple)):
+        for elem in raw:
+            item = ""
+            if isinstance(elem, str):
+                item = elem.strip()
+            elif isinstance(elem, dict) and isinstance(elem.get("id"), str):
+                item = elem["id"].strip()
+            if item and item not in seen:
+                seen.add(item)
+                out.append(item)
+    return out
+
+
 def read_provider_catalog_cached(
     state_dir: Path,
     *,
@@ -719,17 +745,12 @@ def read_provider_catalog_cached(
                             model_ids.append(m)
                         elif isinstance(m, dict) and isinstance(m.get("id"), str):
                             model_ids.append(m["id"])
-                            for opt in (m.get("thinkingOptionIds") or m.get("thinkingOptions") or []):
-                                if isinstance(opt, str):
-                                    thinking.add(opt)
-                                elif isinstance(opt, dict) and isinstance(opt.get("id"), str):
-                                    thinking.add(opt["id"])
-                modes: list[str] = []
-                for mode in (row.get("modes") or row.get("availableModes") or []):
-                    if isinstance(mode, str):
-                        modes.append(mode)
-                    elif isinstance(mode, dict) and isinstance(mode.get("id"), str):
-                        modes.append(mode["id"])
+                            thinking.update(
+                                _extract_string_items(
+                                    m.get("thinkingOptionIds") or m.get("thinkingOptions")
+                                )
+                            )
+                modes = _extract_string_items(row.get("modes") or row.get("availableModes"))
                 catalogs[pid] = {
                     "models": model_ids[:40],
                     "thinking_options": sorted(thinking),
@@ -880,6 +901,54 @@ def _count_bg_slots(home: Path | None = None) -> tuple[int, int]:
     return test_used, gradle_used
 
 
+def scan_warm_repos(
+    repo_roots: list[str] | tuple[str, ...],
+    *,
+    home: Path | None = None,
+    limit: int = 256,
+) -> list[str]:
+    """Return sorted git repo basenames under configured repo_roots (excludes *-wt; mtime-prioritized if > limit)."""
+    if not repo_roots or limit <= 0:
+        return []
+    base_home = Path.home() if home is None else Path(home)
+    found: dict[str, float] = {}
+    for raw_root in repo_roots:
+        if not isinstance(raw_root, str) or not raw_root.strip():
+            continue
+        s = raw_root.strip()
+        if s == "~":
+            root = base_home
+        elif s.startswith("~/"):
+            root = base_home / s[2:]
+        else:
+            root = Path(s)
+        try:
+            if not root.is_dir():
+                continue
+            with os.scandir(root) as it:
+                for entry in it:
+                    name = entry.name
+                    if not name or name.startswith(".") or name.endswith("-wt"):
+                        continue
+                    try:
+                        if not entry.is_dir(follow_symlinks=False):
+                            continue
+                        git_marker = Path(entry.path) / ".git"
+                        if git_marker.exists():
+                            mtime = entry.stat(follow_symlinks=False).st_mtime
+                            prev = found.get(name)
+                            if prev is None or mtime > prev:
+                                found[name] = mtime
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    if len(found) <= limit:
+        return sorted(found)
+    top = sorted(found.items(), key=lambda kv: (-kv[1], kv[0]))[:limit]
+    return sorted(k for k, _ in top)
+
+
 def build_beacon(
     *,
     profile: dict[str, Any],
@@ -896,6 +965,9 @@ def build_beacon(
     catalog: dict[str, Any],
     cgroup_mem: dict[str, float | None] | None,
     power: dict[str, Any],
+    running_agent_ids: list[str] | None = None,
+    agent_census_ts_ms: int | None = None,
+    reserved_reservation_ids: list[str] | None = None,
     now_ts: float | None = None,
     home: Path | None = None,
 ) -> dict[str, Any]:
@@ -911,7 +983,7 @@ def build_beacon(
         effective_avail_mb = sa if effective_avail_mb is None else min(effective_avail_mb, sa)
 
     refused_common: list[str] = []
-    if per_core > float(profile.get("admit_per_core", 5.0)):
+    if per_core > float(profile.get("admit_per_core", DEFAULT_HEADLESS_PROFILE["admit_per_core"])):
         refused_common.append("load")
     if effective_avail_mb is not None and effective_avail_mb < float(profile.get("min_free_mb", 300.0)):
         refused_common.append("free_mem")
@@ -950,6 +1022,18 @@ def build_beacon(
             "interactive_host": str(istate.get("interactive_host") or ""),
         }
 
+    warm_repos = scan_warm_repos(host_entry.get("repo_roots") or [], home=home)
+    clean_running_ids = [
+        str(x).strip()
+        for x in (running_agent_ids or [])
+        if isinstance(x, str) and x.strip()
+    ][:32]
+    clean_reserved_ids = [
+        str(x).strip()
+        for x in (reserved_reservation_ids or [])
+        if isinstance(x, str) and x.strip()
+    ][:32]
+
     return {
         "schema_version": BEACON_SCHEMA_VERSION,
         "host": profile["host"],
@@ -958,6 +1042,7 @@ def build_beacon(
         "arch": arch,
         "ts": _utc_iso(t),
         "ts_epoch": round(t, 3),
+        "agent_census_ts_ms": int(agent_census_ts_ms) if agent_census_ts_ms is not None else None,
         "interactive": bool(profile.get("interactive")),
         "profile": profile.get("profile", "default"),
         "wake_clamped": bool(profile.get("wake_clamped")),
@@ -976,7 +1061,9 @@ def build_beacon(
         "on_ac_power": power.get("on_ac_power"),
         "battery_pct": power.get("battery_pct"),
         "running_agents": running_agents,
+        "running_agent_ids": clean_running_ids,
         "reserved_agents": reserved_agents,
+        "reserved_reservation_ids": clean_reserved_ids,
         "max_agents": max_agents,
         "test_slots_used": test_used,
         "test_slots_max": test_max,
@@ -986,6 +1073,7 @@ def build_beacon(
         "providers_available": list(catalog.get("providers_available") or []),
         "mcp_profiles": list(catalog.get("mcp_profiles") or []),
         "provider_catalogs": dict(catalog.get("provider_catalogs") or {}),
+        "warm_repos": warm_repos,
         "admit_workers_ok": len(worker_refused) == 0,
         "admit_builds_ok": len(build_refused) == 0,
         "refused_reasons": all_refused,

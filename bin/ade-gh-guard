@@ -23,6 +23,13 @@ a write method or fields) is not exec'd but run as a child: one JSONL line `star
 target number or endpoint and a pairing id, never body text. File: ADE_GH_AUDIT_FILE, else ~/.local/state/djbclark-ade/gh-audit/writes.jsonl
 (mode 0600). ADE_GH_AUDIT=0 turns it off (exec as before). An audit that cannot be written never stops the write: it runs unaudited.
 Limits: docs/adversary-gh-shim.md.
+
+REST QUOTA GUARD (2026-12-10): for non-write calls classified by `ade_gh_cache.classify_gh_rest_risk`,
+reads the passive local REST-core ledger (`ADE_GH_CACHE_DIR`, default `~/.local/state/djbclark-ade/gh-cache`):
+warns on stderr below 20% REST core, sheds `--watch` polling loops below 20%, sheds non-essential unconditional
+REST reads below 5% (or whenever `ADE_GH_SHED_REST=1`), and sheds conditional `If-None-Match` GETs only at
+0 remaining. `ADE_GH_ALLOW_LOW_QUOTA=1` overrides shedding; GraphQL, `rate_limit`, `gh event`, `gh auth`,
+`--help`, alternate hosts, and outward writes are never shed. Fails open on any local telemetry error.
 """
 from __future__ import annotations
 
@@ -38,6 +45,7 @@ import time
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parent.parent  # the checkout this script lives in (through any symlink), never the cwd
+sys.path.insert(0, str(ROOT / "bin"))
 sys.path.insert(0, str(ROOT / "claude" / "hooks"))
 EXIT_REFUSED = 4
 SHIM_MARKER = b"# ade-gh-shim:"  # in the first lines of every copy of libexec/agent-bin/gh
@@ -371,6 +379,78 @@ def judge_argv(argv: list[str], stdin_path: str | None, gate) -> str:
     return gate.judge("", cwd, gate._checker, argv=words, stdin_path=stdin_path)
 
 
+def _check_rest_quota(args: list[str], env) -> int | None:
+    """Warn below 20% REST core; shed `--watch` below 20%, unconditional REST reads below 5% or when
+    `ADE_GH_SHED_REST=1`, and `If-None-Match` conditional GETs only at 0 remaining.
+
+    Fail-open on any local telemetry error so a cache bug never blocks `gh`. Never touches GraphQL,
+    `rate_limit`, `gh event`, `gh auth`, `--help`, or outward writes.
+    """
+    try:
+        if (env.get("ADE_GH_ALLOW_LOW_QUOTA") or "").strip() == "1":
+            return None
+        import ade_gh_cache as gh_cache  # noqa: PLC0415
+
+        risk = gh_cache.classify_gh_rest_risk(args)
+        if risk == "safe":
+            return None
+        host = gh_cache.extract_gh_hostname(args, env=env)
+        dec = gh_cache.check_rest_reserve(min_ratio=gh_cache.DEFAULT_RESERVE_RATIO, host=host, env=env)
+        shed_forced = (env.get(gh_cache.ENV_SHED_REST) or "").strip() == "1"
+
+        if shed_forced and risk in ("poll_watch", "rest_read"):
+            reason = dec.reason or "ADE_GH_SHED_REST=1 active"
+            print(
+                f"ade-gh-guard: shed non-essential REST read ({reason}). "
+                f"Prefer GraphQL (`gh api graphql` / `statusCheckRollup`) or `bin/gh-pr-wait`, "
+                f"or set ADE_GH_ALLOW_LOW_QUOTA=1 to override.",
+                file=sys.stderr,
+            )
+            return EXIT_REFUSED
+
+        if dec.ok:
+            return None
+
+        if risk == "conditional_read":
+            # Conditional `If-None-Match` HTTP 304 costs 0 REST quota; shed only when core is completely exhausted.
+            if dec.remaining == 0:
+                print(
+                    f"ade-gh-guard: shed conditional REST read ({dec.reason}). "
+                    f"Set ADE_GH_ALLOW_LOW_QUOTA=1 to override.",
+                    file=sys.stderr,
+                )
+                return EXIT_REFUSED
+            return None
+
+        if risk == "poll_watch":
+            print(
+                f"ade-gh-guard: refused REST polling loop ({dec.reason}). "
+                f"Use `bin/gh-pr-wait` (GitHub Event Streams) instead, or set ADE_GH_ALLOW_LOW_QUOTA=1 to override.",
+                file=sys.stderr,
+            )
+            return EXIT_REFUSED
+
+        critical = (
+            dec.remaining == 0
+            or (dec.limit and dec.remaining is not None and dec.remaining < int(dec.limit * gh_cache.CRITICAL_SHED_RATIO))
+        )
+        if critical:
+            print(
+                f"ade-gh-guard: shed non-essential REST read ({dec.reason}). "
+                f"Prefer GraphQL (`gh api graphql` / `statusCheckRollup`) or `bin/gh-pr-wait`, "
+                f"or set ADE_GH_ALLOW_LOW_QUOTA=1 to override.",
+                file=sys.stderr,
+            )
+            return EXIT_REFUSED
+        print(
+            f"ade-gh-guard: WARNING {dec.reason}; prefer GraphQL or `bin/gh-pr-wait`.",
+            file=sys.stderr,
+        )
+    except Exception:  # noqa: BLE001 - quota telemetry never breaks gh
+        return None
+    return None
+
+
 def run(argv: list[str], env=None) -> int:
     """Decide for `argv` (gh's arguments) and exec the real gh, or return the exit code of a refusal."""
     env = os.environ if env is None else env
@@ -436,6 +516,10 @@ def run(argv: list[str], env=None) -> int:
     try:
         if fields and path:
             return run_audited(real, args, path, fields)
+        if not fields:
+            shed_rc = _check_rest_quota(args, env)
+            if shed_rc is not None:
+                return shed_rc
         os.execv(real, [real, *args])
     except OSError as exc:
         print(f"ade-gh-guard: cannot run {real}: {exc}", file=sys.stderr)

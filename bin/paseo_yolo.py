@@ -13,6 +13,8 @@ Always Ask prompt gate.
 """
 from __future__ import annotations
 
+from ade_lead_profiles import PREFIX, is_hermes_profile, profile_launch
+
 # Source-backed native mode IDs. Unknown/dynamic providers require exact
 # catalog/control evidence; no mode ID is inferred from a display label.
 YOLO_MODE_BY_PROVIDER: dict[str, str] = {
@@ -21,6 +23,11 @@ YOLO_MODE_BY_PROVIDER: dict[str, str] = {
     "codex": "full-access",
     "antigravity": "full-access",
     "copilot": "allow-all",
+    # hermes (2026-12-13): `paseo provider ls --json` shows modes "Default, Accept Edits, Don't Ask, Full access"
+    # (display labels only, defaultMode ask); a live Hermes agent inspects as Mode full-access with AvailableModes
+    # [ask, workspace_session, session, full-access] and runs tools without prompts; leads launched with
+    # `--mode full-access` (ec761ed7, c76f55ee, 296f7429). Readback (verify_unattended_snapshot) stays mandatory.
+    "hermes": "full-access",
     # Other providers require the catalog/control API below.
 }
 
@@ -46,7 +53,6 @@ RETIRED_PROVIDERS = frozenset({
     "opencode",
     "crush",
     "agy",
-    "grok",
 })
 
 # Legacy ID vocabulary only; membership here never proves a provider mode.
@@ -139,31 +145,43 @@ def plan_unattended_config(
     if len(ids) != len(set(ids)):
         result["reason"] = "duplicate native mode IDs"
         return result
-    source_modes = {"claude": "bypassPermissions", "claude-mit": "bypassPermissions", "codex": "full-access", "antigravity": "full-access", "copilot": "allow-all"}
-    marked = [m["id"] for m in modes if m.get("isUnattended") is True]
-    selected = source_modes.get(pid)
-    if selected in ids:
-        result.update(status="ready", mode_id=selected, evidence="source-and-catalog",
-                      mechanism="mode", reason="source-backed unattended mode present in exact catalog")
-        return result
-    if len(marked) == 1:
-        result.update(status="ready", mode_id=marked[0], evidence="catalog-marked",
-                      mechanism="mode", reason="native catalog marks one unattended mode")
-        return result
+    hermes_profile = is_hermes_profile(pid)
+    if hermes_profile:
+        try:
+            launch = profile_launch(pid.removeprefix(PREFIX))
+        except (OSError, ValueError):
+            result["reason"] = "Hermes lead profile registry unavailable"
+            return result
+        if not launch or launch["provider"] != pid:
+            result["reason"] = "Hermes profile provider is not enrolled"
+            return result
+        if not ids:
+            result["reason"] = "Hermes profile catalog has no native modes"
+            return result
+    else:
+        selected = YOLO_MODE_BY_PROVIDER.get(pid)
+        if selected in ids:
+            result.update(status="ready", mode_id=selected, evidence="source-and-catalog",
+                          mechanism="mode", reason="source-backed unattended mode present in exact catalog")
+            return result
+        marked = [m["id"] for m in modes if m.get("isUnattended") is True]
+        if len(marked) == 1:
+            result.update(status="ready", mode_id=marked[0], evidence="catalog-marked",
+                          mechanism="mode", reason="native catalog marks one unattended mode")
+            return result
     control_rows = controls.get("controls") if isinstance(controls, dict) and not controls.get("error") else None
-    if pid == "cursor" and isinstance(control_rows, list) and any(
+    if (hermes_profile or pid in {"cursor", "grok"}) and isinstance(control_rows, list) and any(
         isinstance(c, dict) and c.get("type") == "toggle" and c.get("key") == "auto_accept"
         for c in control_rows
     ):
-        # Cursor is ACP; this is the daemon-owned tool-approval control, not a
-        # guessed provider mode. Preserve a selectable mode or omit it entirely.
+        # Auto Accept is daemon-owned. Any selected native mode must also exist.
         selected = requested or catalog.get("defaultModeId")
         if selected is not None and selected not in ids:
-            result["reason"] = "requested/default Cursor mode absent from native catalog"
+            result["reason"] = f"requested/default {pid} mode absent from native catalog"
             return result
         result.update(status="ready", mode_id=selected, provider_options={"auto_accept": True},
                       mechanism="control", evidence="source-and-advertised-control",
-                      reason="ACP auto_accept toggle advertised by exact Cursor catalog")
+                      reason=f"ACP auto_accept toggle advertised by exact {pid} catalog")
         return result
     if pid == "pi" and not ids:
         result["reason"] = ("Pi exposes no selectable modes; extension UI requests can still block; "

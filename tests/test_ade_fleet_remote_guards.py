@@ -373,3 +373,54 @@ sys.exit(r.returncode)
     assert esc.returncode == 2
     assert not (tmp_path / "outside.md").exists()
 
+
+def test_ade_remote_worktree_refuses_untrusted_origin_even_with_trusted_push_remote(tmp_path: Path) -> None:
+    """CRITICAL-1 hardening: trusted push_remote_url must NOT authorize cloning an arbitrary untrusted origin_url."""
+    import pytest
+
+    rw = _load_script("ade-remote-worktree")
+    src_dir = tmp_path / "src"
+    sha = "a" * 40
+
+    # 1. Fresh clone with untrusted origin + trusted push_remote_url MUST be refused!
+    with pytest.raises(ValueError, match="origin_url does not belong to a trusted namespace"):
+        rw.provision_remote_worktree(
+            repo_name="evil-repo",
+            origin_url="https://github.com/attacker/evil.git",
+            push_remote_name="fork",
+            push_remote_url="https://github.com/djbclark/djbclark-ade.git",
+            slice_name="s1",
+            base_sha=sha,
+            src_dir=src_dir,
+            register_claim=False,
+        )
+
+    # 2. Untrusted push_remote_url MUST be refused even with a trusted origin_url!
+    with pytest.raises(ValueError, match="untrusted push_remote_url"):
+        rw.provision_remote_worktree(
+            repo_name="djbclark-ade",
+            origin_url="https://github.com/djbclark/djbclark-ade.git",
+            push_remote_name="evil",
+            push_remote_url="https://github.com/attacker/evil.git",
+            slice_name="s1",
+            base_sha=sha,
+            src_dir=src_dir,
+            register_claim=False,
+        )
+
+    # 3. Symlinked repo_path MUST be refused!
+    src_dir.mkdir(parents=True, exist_ok=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    os.symlink(str(outside), src_dir / "sym-repo")
+    with pytest.raises(ValueError, match="symlinked repo_path"):
+        rw.provision_remote_worktree(
+            repo_name="sym-repo",
+            origin_url="https://github.com/djbclark/djbclark-ade.git",
+            slice_name="s1",
+            base_sha=sha,
+            src_dir=src_dir,
+            register_claim=False,
+        )
+
+

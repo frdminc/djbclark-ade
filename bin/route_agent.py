@@ -134,6 +134,7 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 try:
     import ade_config  # versioned config and isolated legacy routing override
     from ade_mcp_on_demand import is_task_profile
@@ -1064,9 +1065,16 @@ def pi_unaccepted_services(path: Path | None = None, *, role: str | None = None)
     return unaccepted
 
 
+def is_hermes_lead_provider(name: str) -> bool:
+    """Keep the Hermes namespace out of routing even when profiles are discovered live."""
+    provider = name.replace("\ufeff", " ").strip().lower()
+    return provider == "hermes" or provider.startswith("hermes-")
+
+
 def is_never_routed(name: str) -> bool:
     """Whether automatic routing excludes the service in every repository."""
-    return is_task_profile(name) or name in OPERATOR_GATED or (name in NEVER_ROUTE and name not in REPO_SCOPED)
+    return (is_hermes_lead_provider(name) or is_task_profile(name) or name in OPERATOR_GATED
+            or (name in NEVER_ROUTE and name not in REPO_SCOPED))
 
 
 def candidate_block(svc: Service, quota: dict[str, Any] | None, scope_repo: str | None, *,
@@ -1087,6 +1095,8 @@ def candidate_block(svc: Service, quota: dict[str, Any] | None, scope_repo: str 
     `scope_repo` is the repository of the slice's --cwd (`repo_of`), never read from a slice name."""
     if is_task_profile(svc.name) or is_task_profile(svc.acp_agent):
         return f"{svc.name}: per-task MCP provider profile"
+    if is_hermes_lead_provider(svc.name) or is_hermes_lead_provider(svc.acp_agent):
+        return f"{svc.name}: Hermes is reserved for repo leads"
     if svc.name in OPERATOR_GATED:
         return f"{svc.name}: operator-gated (manual only)"
     if role:
@@ -1515,11 +1525,11 @@ def _merge_pool(into: dict[str, Any], key: str, entry: dict[str, Any], *, accoun
     if not accounts:
         # the account metadata (`ACCOUNT_FIELDS`) belongs to the quota, not to whichever reading is tighter: a Paseo reading
         # carries none, so a tighter one must not strip the aiuse row's floor, identity and other accounts (PR 1313 review)
-        for field in ACCOUNT_FIELDS:
-            if merged.get(field) is None:
-                kept = (prior if take_new else entry).get(field)
+        for field_name in ACCOUNT_FIELDS:
+            if merged.get(field_name) is None:
+                kept = (prior if take_new else entry).get(field_name)
                 if kept is not None:
-                    merged[field] = kept
+                    merged[field_name] = kept
     into[key] = merged
 
 
@@ -2797,19 +2807,14 @@ def _reusable_stale_row(row: dict[str, Any]) -> bool:
             and not _provider_busy_since(str(row["provider"]), age))
 
 
-def _stale_pool_keys(payload: dict[str, Any], p_age: float | None) -> set[tuple[str, Any]] | None:
-    """The (provider, pool_family) rows a `fresh: false` payload blames, or None when it blames nothing usable.
+def _stale_pool_rows(payload: dict[str, Any], p_age: float | None) -> list[dict[str, Any]] | None:
+    """The available rows a `fresh: false` payload blames, or None if attribution is unsafe.
 
     aiuse's top-level `fresh` is false when ANY usable entry is past its own pool's fresh limit (antigravity
     ships at 600 s and is queried at most every 15 min, so it is stale a third of the time); `stale_pools`
-    names those entries (`aiuse schema`, schema 1.5), a subset of `available`. Only a literal `fresh: false`,
-    a non-empty list of well-formed entries (`provider` str, the `pool_family` key present as str or null),
-    every one naming a (provider, pool_family) that some `available` row carries, and a snapshot whose own age
-    is known and within STALE_SOFT, read per pool: just those rows are stale. Anything else fails closed to a
-    whole-payload stale read: a non-False `fresh`, no list or an empty one, a malformed entry, a missing or
-    misspelled family (an entry that matches no row would mark nothing and leave the stale row reading fresh),
-    or an unknown or old snapshot age. Matching ignores `account`, so a stale entry can only over-mark.
-    2026-11-13: one stale antigravity pool made `plan` refuse every pool."""
+    names those entries, a subset of `available`. A hint without an account covers its whole provider and
+    family. A named account must match exactly one row in that family, and every sibling must be identified.
+    Invalid or ambiguous hints and snapshots outside STALE_SOFT make the whole payload stale."""
     stale, avail = payload.get("stale_pools"), payload.get("available")
     if (payload.get("fresh") is not False or not isinstance(stale, list) or not stale
             or not isinstance(avail, list) or p_age is None or p_age > STALE_SOFT
@@ -2817,12 +2822,25 @@ def _stale_pool_keys(payload: dict[str, Any], p_age: float | None) -> set[tuple[
                        and "pool_family" in e and isinstance(e["pool_family"], (str, type(None)))
                        for e in stale)):
         return None
-    keys = {(e["provider"], e["pool_family"]) for e in stale}
-    if not all(isinstance(row, dict) and isinstance(row.get("provider"), str)
-               and isinstance(row.get("pool_family"), (str, type(None))) for row in avail):
-        return None                      # an invalid row: load_snapshot's own "invalid row" fallback decides
-    rows = {(row["provider"], row.get("pool_family")) for row in avail}
-    return keys if keys <= rows else None
+    by_pool: dict[tuple[str, str | None], list[dict[str, Any]]] = {}
+    for row in avail:
+        if (not isinstance(row, dict) or not isinstance(row.get("provider"), str)
+                or not isinstance(row.get("pool_family"), (str, type(None)))):
+            return None                  # load_snapshot's own "invalid row" fallback decides
+        by_pool.setdefault((row["provider"], row.get("pool_family")), []).append(row)
+    blamed: list[dict[str, Any]] = []
+    for hint in stale:
+        rows = by_pool.get((hint["provider"], hint["pool_family"]))
+        if not rows:
+            return None
+        if hint.get("account") is not None:
+            account = _email(hint["account"])
+            accounts = [_email(row.get("account")) for row in rows]
+            if account is None or None in accounts or accounts.count(account) != 1:
+                return None
+            rows = [rows[accounts.index(account)]]
+        blamed.extend(rows)
+    return blamed
 
 
 def load_snapshot(bypass_memo: bool = False) -> tuple[dict[str, Any], float | None]:
@@ -2848,15 +2866,17 @@ def load_snapshot(bypass_memo: bool = False) -> tuple[dict[str, Any], float | No
             p_age = _payload_age(payload)
             # the contract's own staleness signal: `fresh` present and not True means stale
             marked_stale = payload.get("fresh") is not None and payload.get("fresh") is not True
-            stale_keys: set[tuple[str, Any]] = set()
+            stale_rows: set[int] = set()
             if marked_stale:
-                blamed = _stale_pool_keys(payload, p_age)
+                blamed = _stale_pool_rows(payload, p_age)
                 if blamed is not None:
                     # `stale_pools` names the rows: only those read as stale, the rest use their own age
-                    stale_keys, marked_stale = blamed, False
+                    stale_rows, marked_stale = {id(row) for row in blamed}, False
+                    pools = {f"{row['provider']}/{row['pool_family']}" if row.get("pool_family")
+                             else row["provider"] for row in blamed}
                     label = (f"{label} (payload fresh={payload.get('fresh')!r}: stale_pools names "
-                             + ", ".join(sorted(f"{p}/{f}" if f else p for p, f in blamed))
-                             + "; those pools read unknown unless their own reading is reused)")
+                             + ", ".join(sorted(pools))
+                             + "; stale rows read unknown unless their own reading is reused)")
                 else:
                     label = f"{label} (payload fresh={payload.get('fresh')!r}: read as stale)"
                     if p_age is None or p_age <= STALE_SOFT:
@@ -2869,19 +2889,16 @@ def load_snapshot(bypass_memo: bool = False) -> tuple[dict[str, Any], float | No
                 try:
                     # a row without a usable age is stale, never fresh
                     reusable = {id(row) for row in payload["available"]
-                                if (row.get("provider"), row.get("pool_family")) in stale_keys
-                                and _reusable_stale_row(row)}
+                                if id(row) in stale_rows and _reusable_stale_row(row)}
+                    rejected_rows = stale_rows - reusable
                     rows = [dict(row, age_seconds=(
-                        STALE_HARD + 1 if marked_stale
-                        or ((row.get("provider"), row.get("pool_family")) in stale_keys
-                            and id(row) not in reusable)
+                        STALE_HARD + 1 if marked_stale or id(row) in rejected_rows
                         else _clean_age(row.get("age_seconds"))
                         if _clean_age(row.get("age_seconds")) is not None
-                        else (p_age if p_age is not None and not stale_keys else STALE_HARD + 1)),
+                        else (p_age if p_age is not None and not stale_rows else STALE_HARD + 1)),
                         # only a row's own reading age proves when ITS pool was read: the payload age and the stale clamps are copies
                         age_own=(not marked_stale and _clean_age(row.get("age_seconds")) is not None
-                                 and ((row.get("provider"), row.get("pool_family")) not in stale_keys
-                                      or id(row) in reusable)))
+                                 and id(row) not in rejected_rows))
                         for row in payload["available"]]
                     fresh = _providers_from_available(rows, p_age)
                     kept = sorted({f"{r_['provider']}/{r_['pool_family']}" if r_.get("pool_family") else r_["provider"]
@@ -3736,6 +3753,7 @@ class Choice:
     skipped: list[str] = field(default_factory=list)   # profile and keeper-reservation refusals
     barred: list[str] = field(default_factory=list)    # pools `candidate_block` refused (never_route, repo scope, Pi acceptance), with why
     model_note: str = ""            # how a model family resolved (hold, state fallback, unresolved); empty for a literal id
+    fleet_defer: str = ""           # set by fleet placement when every host is over its load ceiling: why the launch must wait
 
     @property
     def dispatch_warnings(self) -> list[str]:
@@ -3744,6 +3762,9 @@ class Choice:
             return []                   # a cloud agent: no Paseo workspace to place it in
         pl = self.placement
         out = []
+        if self.fleet_defer:
+            out.append(f"DEFER, do not launch yet: {self.fleet_defer}; queue the slice and re-run plan when "
+                       "`ade-fleet status` shows a host under its load ceiling")
         words = self.model.split()
         mid = words[0] if words else ""
         if _family.is_family(mid):
@@ -6205,6 +6226,13 @@ def main(argv: list[str] | None = None) -> int:
             wave_pool_counts: dict[str, int] = {}
             wave_canary_counts: dict[str, int] = {}
             wave_host_reserved: dict[str, int] = {}
+            try:
+                import ade_fleet_state as _fs  # noqa: PLC0415
+
+                _snap_beacons = snap.get("beacons") if isinstance(snap, dict) else getattr(snap, "beacons", None)
+                wave_host_reserved.update(_fs.load_active_pending_leases(_snap_beacons))
+            except Exception:  # noqa: BLE001 - optional anti-herd lease hint never blocks plan
+                pass
             for _k, _c in rows:
                 if _c is not None:
                     wave_pool_counts[_c.service.name] = wave_pool_counts.get(_c.service.name, 0) + 1
@@ -6245,6 +6273,10 @@ def main(argv: list[str] | None = None) -> int:
                         "model": suggest_model(alt_svc, k, quota.get(alt_svc.name) or {}),
                         "rank": alt_svc.rank_for(k),
                     })
+                _cwd_raw = getattr(args, "cwd", None)
+                _repo_slug = override_repo_of(args) or (
+                    Path(_cwd_raw).expanduser().name if isinstance(_cwd_raw, str) and _cwd_raw.strip() else None
+                )
                 hp = _fr.select_host_for_slice(
                     kind=k,
                     ranked_candidates=cands,
@@ -6255,9 +6287,12 @@ def main(argv: list[str] | None = None) -> int:
                     mcp_profile=getattr(args, "mcp", None),
                     online_server_ids=online_ids,
                     extra_reserved_by_host=wave_host_reserved,
+                    repo_name=_repo_slug,
                 )
                 fleet_placements[i] = hp
-                if hp.target_host:
+                if getattr(hp, "deferred", False):
+                    c.fleet_defer = f"no fleet host can take it now: the caller's host is over its load ceiling ({hp.host_reason})"
+                elif hp.target_host:
                     wave_host_reserved[hp.target_host] = wave_host_reserved.get(hp.target_host, 0) + 1
                 if effective_req_host not in ("auto", "local") and hp.target_host != effective_req_host:
                     print(
@@ -6315,6 +6350,7 @@ def main(argv: list[str] | None = None) -> int:
                             "target_server_id": fleet_placements[i].target_server_id if fleet_placements[i] else None,
                             "host_tier": fleet_placements[i].host_tier if fleet_placements[i] else None,
                             "host_reason": fleet_placements[i].host_reason if fleet_placements[i] else None,
+                            "deferred": bool(fleet_placements[i] and fleet_placements[i].deferred),
                             "host_candidates_rejected": fleet_placements[i].host_candidates_rejected if fleet_placements[i] else {},
                             "skipped": c.skipped if c else keeper_skip_notes(k, quota, args.role),
                             "barred": c.barred if c else barred_notes(k, quota, scope_repo_of(args), role=args.role),

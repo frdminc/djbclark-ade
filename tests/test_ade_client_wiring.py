@@ -194,6 +194,11 @@ def test_repo_registry_loads_cleanly_against_tuis():
     rows = cw.load_registry(REPO / "config" / "mcp-registry.toml", TUIS)
     assert len(rows) >= 20
     assert cw.default_roster_path(REPO) == REPO / "config" / "mcp-registry.toml"
+    # 2026-12-08: Pi carries its first expected server (extrabar, on demand via its own
+    # enabled:false + /mcp route); the doctor still reports pi as unknown with the reason.
+    assert "pi" in cw.NO_MCP_FILE and "not read by doctor yet" in cw.NO_MCP_FILE["pi"]
+    pi_rows = cw.observe_mcp(rows, TUIS, home=REPO)["pi"]
+    assert len(pi_rows) >= 1 and {r[2] for r in pi_rows} == {"unknown"}
 
 
 @pytest.mark.parametrize("sid,url,expected", [

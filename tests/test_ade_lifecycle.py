@@ -32,11 +32,44 @@ def _planner_from_map(mapping):
                     "stale": candidate.get("stale", False),
                     "slices": [candidate],
                 }
-        return {"stale": False, "slices": [{"service": None, "why": "no eligible pool"}]}
+        return {"stale": False, "slices": [{
+            "service": None, "agent": None, "model": None, "dispatch": None, "why": "no eligible pool",
+        }]}
     return _plan
 
 
 # ------------------------------------------------------------------ 1. Core lifecycle scenarios
+
+
+@pytest.mark.parametrize(
+    ("payload", "reason", "detail"),
+    [
+        ({"stale": False, "slices": [
+            {"dispatch": None, "service": None, "agent": None, "model": None, "why": "pool unavailable"},
+        ]},
+         "no-eligible-successor-route", "pool unavailable"),
+        ({"stale": True, "slices": []}, "quota-snapshot-stale", None),
+        ({"stale": "true", "slices": []}, "router-invalid-plan", None),
+        ({"stale": False, "slices": [{}]}, "router-invalid-plan", None),
+        ({"stale": False, "slices": [{"dispatch": None, "service": None}]}, "router-invalid-plan", None),
+        (None, "router-invalid-plan", None),
+    ],
+)
+def test_coordination_route_refusals(payload, reason, detail):
+    result = alc.evaluate_handoff_route(
+        "coordination",
+        cwd=REPO,
+        lead_id="716ecf0f-8dc1-41a4-aa1b-51c013a58a77",
+        role="LEAD djbclark-ade",
+        runner=lambda *args, **kwargs: SimpleNamespace(
+            returncode=0, stdout=json.dumps(payload) if payload is not None else "not JSON",
+        ),
+        quota_snapshot={"claude": {"remaining": 82.0}},
+    )
+    assert result["eligible"] is False
+    assert result["selected"] is None
+    assert result["reason"] == reason
+    assert result["candidates_evaluated"][0].get("detail") == detail
 
 
 def test_81pct_external_waits_astra_lead_auto_hands_off_to_cheaper_qualified_lead():
@@ -1183,14 +1216,86 @@ def test_r2_l2_model_spec_strictness_and_contraction_quote_goal(tmp_path):
     assert ass.checkpoint_frontmatter_goal(str(doc)) == goal_text
 
 
+def test_codex_lifecycle_uses_exact_native_context_pair(tmp_path):
+    actor = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    session = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+    paseo_home = tmp_path / "paseo"
+    codex_home = tmp_path / "codex"
+    dates = tmp_path / "private-sessions" / "2026" / "12" / "08"
+    dates.mkdir(parents=True)
+    codex_home.mkdir()
+    (codex_home / "sessions").symlink_to(dates.parents[2], target_is_directory=True)
+    agent = paseo_home / "agents" / "workspace" / f"{actor}.json"
+    agent.parent.mkdir(parents=True)
+    snapshot = {
+        "id": actor,
+        "provider": "codex",
+        "runtimeInfo": {"sessionId": session},
+        "persistence": {"sessionId": session},
+    }
+    agent.write_text(json.dumps(snapshot))
+    rollout = dates / f"rollout-2026-12-08T11-48-53-{session}.jsonl"
+    source = {
+        "Provider": "codex",
+        "Model": "gpt-6.2-sol",
+        "LastUsage": {"InputTokens": 395_112, "CachedTokens": 393_216},
+    }
+
+    def probe():
+        return alc.probe_non_claude_context(
+            source, agent_id=actor, paseo_home=paseo_home, codex_home=codex_home,
+        )
+
+    header = {"type": "session_meta", "payload": {"id": session}}
+    count = {
+        "type": "event_msg",
+        "payload": {"type": "token_count", "info": {
+            "total_token_usage": {"total_tokens": 97_000_000},
+            "last_token_usage": {"total_tokens": 395_440},
+            "model_context_window": 475_000,
+        }},
+    }
+    known = json.dumps(header) + "\n" + json.dumps(count) + "\n"
+    rollout.write_text(known + '{"type":')
+    assert probe() == (395_440, 475_000)
+    decision = alc.evaluate_lifecycle(context_tokens=395_440, context_ceiling=475_000)
+    assert decision["context"]["pct"] == 83.3
+
+    # Cached Paseo usage must not take precedence over a newer compaction.
+    source["LastUsage"].update(ContextWindowUsedTokens=395_440, ContextWindowMaxTokens=475_000)
+    rollout.write_text(known + '{"type":"compacted","payload":{}}\n')
+    assert probe() == (None, None)
+    rollout.write_text(known + '{"type":"event_msg","payload":{"type":"context_compacted"}}\n')
+    assert probe() == (None, None)
+
+    count["payload"]["info"]["last_token_usage"]["total_tokens"] = 70_079
+    rollout.write_text(known + '{"type":"compacted","payload":{}}\n' + json.dumps(count) + "\n")
+    assert probe() == (70_079, 475_000)
+
+    # A mismatched embedded ID or a symlink below the trusted root is unusable.
+    header["payload"]["id"] = actor
+    rollout.write_text(json.dumps(header) + "\n" + json.dumps(count) + "\n")
+    assert probe() == (None, None)
+    unrelated = tmp_path / "other-rollout.jsonl"
+    unrelated.write_text(known)
+    rollout.unlink()
+    rollout.symlink_to(unrelated)
+    assert probe() == (None, None)
+
+    # New inspect versions can supply both values without a local rollout.
+    rollout.unlink()
+    source["LastUsage"].update(ContextWindowUsedTokens=500_001, ContextWindowMaxTokens=500_000)
+    assert probe() == (500_001, 500_000)
+
+
 def test_1164_probe_non_claude_context_and_unknown_reason_code():
     """#1164: probe LastUsage.InputTokens (never cumulative CachedTokens) and distinguish unknown context."""
-    # Codex: CachedTokens is a subset of InputTokens -> InputTokens / 272_000.
+    # Codex: CachedTokens is a subset of InputTokens; the model ceiling is unknown here.
     toks, ceil = alc.probe_non_claude_context({
         "Provider": "codex", "Model": "gpt-6.2-astra",
         "LastUsage": {"InputTokens": 183_321, "OutputTokens": 233, "CachedTokens": 183_168},
     })
-    assert (toks, ceil) == (183_321, 272_000)
+    assert (toks, ceil) == (183_321, None)
 
     # Antigravity's aggregate cached usage cannot recover context without a transcript.
     toks, ceil = alc.probe_non_claude_context({
@@ -1372,7 +1477,11 @@ def test_lead_handoff_routing_never_steps_down_to_bulk_or_low_effort(tmp_path):
     assert ev_worker["selected"]["thinking"] == "low"
 
 
-def test_handoff_inherits_lead_role_from_chain_record_for_lifecycle_routing(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("reason", "diagnostic"), [
+    ("quota-snapshot-stale", "quota-snapshot-stale"),
+    ("no-eligible-successor-route", "no-eligible-successor-route: code quota below floor"),
+])
+def test_handoff_inherits_lead_role_from_chain_record_for_lifecycle_routing(tmp_path, monkeypatch, reason, diagnostic):
     """handoff() must inherit ade.role=lead from chain_identity before calling evaluate_handoff_route."""
     origin = "fbd0d8b0-407c-4c93-9387-2e01e7c0cc50"
     pred = "00ea5352-4801-4c64-8e47-8260048a8ade"
@@ -1401,7 +1510,8 @@ def test_handoff_inherits_lead_role_from_chain_record_for_lifecycle_routing(tmp_
     def fake_eval(work_profile, **kwargs):
         captured["work_profile"] = work_profile
         captured["role"] = kwargs.get("role")
-        return {"work_profile": work_profile, "eligible": False, "selected": None, "reason": "stop-for-test"}
+        return {"work_profile": work_profile, "eligible": False, "selected": None, "reason": reason,
+                "candidates_evaluated": [{"reject_reason": "no-eligible-pool", "detail": "code quota below floor"}]}
 
     monkeypatch.setattr(alc, "evaluate_handoff_route", fake_eval)
 
@@ -1424,13 +1534,14 @@ def test_handoff_inherits_lead_role_from_chain_record_for_lifecycle_routing(tmp_
         state_dir, paseo_home, runner=runner,
         env={"PASEO_AGENT_ID": pred, "PASEO_WORKSPACE_ID": "wks_0123456789abcdef", "PASEO_HOME": str(paseo_home)},
     )
-    with pytest.raises(ass.SessionError, match="stop-for-test"):
+    with pytest.raises(ass.SessionError) as exc:
         svc.handoff(
             checkpoint=chk,
             quiesced=True,
             work_profile="external_waits",
             allow_public_checkpoint=True,
         )
+    assert str(exc.value) == f"handoff lifecycle routing refused profile 'external_waits' ({diagnostic}); no successor launched"
     assert captured == {"work_profile": "external_waits", "role": "lead"}
 
 
@@ -1623,7 +1734,7 @@ def test_1243_usage_fallback_without_transcript(cache):
     }) == (expected, 512_000)
     assert alc.probe_non_claude_context({
         "Provider": "codex", "LastUsage": {"InputTokens": 150_000, "CachedTokens": 120_000},
-    }) == (150_000, 272_000)
+    }) == (150_000, None)
 
 
 @pytest.mark.parametrize("with_checkpoint", [False, True])
@@ -1698,11 +1809,11 @@ def test_pi_lifecycle_probes_latest_call_after_compaction(pi_context, tmp_path):
         _pi_assistant("failed", "latest", {"input": 800_000}, stop="error"),
     ))
 
+    source["Model"] = "clinepass-t-e/cline-pass/deepseek-v4.1-flash-1017"
+
     def runner(argv, **kwargs):
         if argv[0] == "paseo" and argv[-3:-1] == ["agent", "inspect"]:
             return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({"Id": actor, **source}), stderr="")
-        if any("context-watch" in arg for arg in argv):
-            return subprocess.CompletedProcess(argv, 0, stdout="[]", stderr="")
         if any("load-watch" in arg for arg in argv):
             return subprocess.CompletedProcess(argv, 1, stdout="", stderr="")
         raise AssertionError(argv)
@@ -1710,9 +1821,15 @@ def test_pi_lifecycle_probes_latest_call_after_compaction(pi_context, tmp_path):
     service = ass.Service(tmp_path / "state", paseo, runner=runner, env={"PASEO_AGENT_ID": actor})
     result = service.lifecycle(work_profile="external_waits", open_items_count=13, active_claims_count=0)
     assert result["decision"] == "keep_working"
-    assert result["context"]["pct"] == 29.9
+    assert result["context"]["pct"] == 28.5
     assert result["context"]["tokens"] == 299_000
-    assert result["context"]["ceiling"] == 1_000_000
+    assert result["context"]["ceiling"] == 1_048_576
+
+    source["ContextWindow"] = 900_000
+    result = service.lifecycle(work_profile="external_waits", open_items_count=13, active_claims_count=0)
+    assert result["context"]["ceiling"] == 900_000
+    assert result["context"]["pct"] == 33.2
+    source.pop("ContextWindow")
 
     transcript.unlink()
     result = service.lifecycle(
@@ -1723,8 +1840,28 @@ def test_pi_lifecycle_probes_latest_call_after_compaction(pi_context, tmp_path):
     assert result["reason_code"] == "context-unknown-keep-working"
     assert result["context"]["pct"] is None
     assert result["context"]["tokens"] is None
-    assert result["context"]["ceiling"] == 1_000_000
+    assert result["context"]["ceiling"] == 1_048_576
     assert result["context"]["compaction_risk"] == "unknown"
+
+
+def test_lifecycle_rejects_pi_fleet_samples_when_inspect_is_unavailable(pi_context, tmp_path):
+    actor, paseo, _, _, _, _ = pi_context
+
+    def runner(argv, **kwargs):
+        if argv[0] == "paseo" and argv[-3:-1] == ["agent", "inspect"]:
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="unavailable")
+        if any("context-watch" in arg for arg in argv):
+            sample = {"id": actor, "provider": "pi/tenant/model", "status": "ok",
+                      "tokens": 900_000, "ceiling": 1_000_000, "pct": 90, "transcript_match": "cwd-start"}
+            return subprocess.CompletedProcess(argv, 0, stdout=json.dumps([sample]), stderr="")
+        if any("load-watch" in arg for arg in argv):
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="")
+        raise AssertionError(argv)
+
+    service = ass.Service(tmp_path / "state", paseo, runner=runner, env={"PASEO_AGENT_ID": actor})
+    result = service.lifecycle(work_profile="routine_code", open_items_count=1, active_claims_count=0)
+    assert result["decision"] == "keep_working_context_unknown"
+    assert result["context"]["tokens"] is None
 
 
 def test_pi_context_includes_output_and_subsequent_messages(pi_context):

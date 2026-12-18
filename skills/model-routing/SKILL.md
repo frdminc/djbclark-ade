@@ -100,6 +100,7 @@ C8a. **Grok Bot "Coding" (`coding-bot` / `@Coding` / `tell-coding-bot`) is not a
 
 C9. Prepaid opencode-zen stays retired until an operator top-up; credits-backed models (Claude usage credits, Codex
 credits, Go "Use balance") are never reached for by re-enabling a toggle; there is no all-vendor fan-out.
+C9c. **Venice.ai (`pi/venice*/*`, `venice*`) requires specific operator approval for Venice (operator 2026-12-07; `342df0b0` incident).** Never treat a generic `"override gates"` reply as permission to spend Venice credits. **Exception:** Dann agents (real host/OS-uid `dann`, a real git checkout of `techno-euphora`, or a persisted/enrolled Dann role) may call Venice without operator approval. Enforced by `bin/ade_venice_guard.py` in `ade-worker-run`, `ade-paseo-guard` (`libexec/agent-bin/paseo`), `ade-self-session`, and `paseo-set-model` (`ADE_ALLOW_VENICE=1` for one explicitly approved local launch; stripped before real `paseo` and blocked in `--env`; `docs/model-routing.md` B8c).
 C9a. OpenAI API credits through Pi and the Codex monthly subscription through Codex are separate pools. A fresh subscription reading does not clear an API organization spend limit.
 C9b. Z.ai's explicit Pi profile uses GLM 5.3 Flash: high for code/research/bulk,
 low for mechanical work. Cursor Composer 2.5 is eligible when its vendor-owned

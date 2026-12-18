@@ -3,6 +3,7 @@
 
     context-budget-check [--from-file PATH [--dir LABEL]] [--dry-run] [--config PATH]
                          [--state-dir DIR] [--date YYYY-MM-DD] [--json] [--instruction-lint]
+                         [--skill-dirs] [--skill-dirs-only]
 
 Runs `claude -p "/context"` in each configured directory (config/ade.toml [context_budget]; default
 ~/src/djbclark-ade and ~; a /context call makes no model request), parses the category table plus
@@ -43,9 +44,18 @@ launchd job and the `install`/`uninstall` subcommands were removed; the operator
 When a ping is sent anyway, it gains one `; instruction-lint N errors, M warnings` clause. The lint never
 changes the exit code or causes a ping on its own; a --json run gains a "lint" key.
 
-Exit: 0 every directory within budget and not grown, 1 a breach or a rise (pinged), 2 bad usage,
-3 a directory could not be measured (claude failed or the output did not parse). A directory that
-cannot be measured pings too when nothing else does, so a broken job is not silent.
+--skill-dirs (opt-in, report-only) also audits cross-TUI skill directories (~/.agents/skills,
+~/.codex/skills, ~/.claude/skills, ~/.gemini/skills, ~/.local/share/skill-everywhere/skills;
+CONTEXT_BUDGET_HOME overrides ~) for entry/valid/dir/dangling counts and capped YAML frontmatter bytes,
+printing `SKILLS ...` lines, adding "skill_dirs" to --json, and appending `; skill-dirs ...` to an
+existing ping when dangling symlinks or >100 valid skills are present. --skill-dirs-only runs only that
+read-only audit without invoking claude, writing state, or pinging, exiting 0 when clean or 1 when
+dangling symlinks or >100 valid skills are found.
+
+Exit: 0 every directory within budget and not grown (or clean --skill-dirs-only), 1 a breach or a rise
+(pinged; or --skill-dirs-only finding), 2 bad usage, 3 a directory could not be measured (claude failed
+or the output did not parse). A directory that cannot be measured pings too when nothing else does, so a
+broken job is not silent.
 """
 import argparse
 import contextlib
@@ -53,6 +63,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tomllib
@@ -70,6 +81,15 @@ CLAUDE_TIMEOUT_S = 180
 PING_PREFIX = "djbclark-ade"
 LINT = REPO / "bin" / "instruction-lint"
 LINT_TIMEOUT_S = 30
+SKILL_DIR_WARN_COUNT = 100
+SKILL_FRONTMATTER_MAX_BYTES = 16 * 1024
+SKILL_DIRS = (
+    (".agents", "skills"),
+    (".codex", "skills"),
+    (".claude", "skills"),
+    (".gemini", "skills"),
+    (".local", "share", "skill-everywhere", "skills"),
+)
 
 # Category-table rows that are not part of the fresh-session total, or are not worth growth alerts.
 # Deferred rows cost names only and sit outside the total; "messages" is the /context prompt itself.
@@ -399,6 +419,107 @@ def lint_clause(lint: dict) -> str:
     return f"; instruction-lint {sum(v['errors'] for v in ok)} errors, {sum(v['warnings'] for v in ok)} warnings"
 
 
+def _skill_frontmatter_bytes(skill_md: Path) -> int:
+    """Return UTF-8 byte length of YAML frontmatter (--- ... ---) in SKILL.md, reading at most 16 KiB non-blocking."""
+    fd = -1
+    try:
+        fd = os.open(skill_md, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return 0
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(SKILL_FRONTMATTER_MAX_BYTES)
+    except OSError:
+        return 0
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if not raw.startswith(b"---\n") and not raw.startswith(b"---\r\n"):
+        return 0
+    end = raw.find(b"\n---", 3)
+    if end == -1:
+        return len(raw)
+    return end + 4
+
+
+def audit_skill_dirs(home: Path | None = None, *, warn_count: int = SKILL_DIR_WARN_COUNT) -> dict[str, dict]:
+    """Read-only audit of cross-TUI skill directories (entry/valid/dir/dangling counts + frontmatter bytes)."""
+    base_home = home or Path(os.environ.get("CONTEXT_BUDGET_HOME") or Path.home()).expanduser()
+    out: dict[str, dict] = {}
+    for parts in SKILL_DIRS:
+        sdir = base_home.joinpath(*parts)
+        if not sdir.is_dir():
+            continue
+        label = "~/" + "/".join(parts)
+        entries = 0
+        valid_skills = 0
+        symlinks = 0
+        regular_dirs = 0
+        frontmatter_bytes = 0
+        dangling: list[dict[str, str]] = []
+        try:
+            children = sorted(sdir.iterdir(), key=lambda p: p.name)
+        except OSError:
+            continue
+        for child in children:
+            if child.name.startswith("."):
+                continue
+            entries += 1
+            if child.is_symlink():
+                if not child.exists():
+                    try:
+                        target = os.readlink(child)
+                    except OSError:
+                        target = "?"
+                    dangling.append({"name": child.name, "target": target})
+                    continue
+                symlinks += 1
+            elif child.is_dir():
+                regular_dirs += 1
+            skill_md = child / "SKILL.md"
+            if skill_md.is_file():
+                valid_skills += 1
+                frontmatter_bytes += _skill_frontmatter_bytes(skill_md)
+        out[label] = {
+            "entries": entries,
+            "valid_skills": valid_skills,
+            "symlinks": symlinks,
+            "regular_dirs": regular_dirs,
+            "dangling_count": len(dangling),
+            "dangling": dangling,
+            "frontmatter_bytes": frontmatter_bytes,
+            "over_warn_count": valid_skills > warn_count,
+        }
+    return out
+
+
+def skill_dirs_clause(skill_dirs: dict[str, dict]) -> str:
+    flagged = [
+        (label, info)
+        for label, info in skill_dirs.items()
+        if info["dangling_count"] > 0 or info["over_warn_count"]
+    ]
+    if not flagged:
+        return ""
+    label, info = max(flagged, key=lambda kv: (kv[1]["dangling_count"] > 0, kv[1]["entries"]))
+    detail = f"{info['entries']} ({info['dangling_count']} dangling)" if info["dangling_count"] else f"{info['valid_skills']} skills"
+    extra = f" (+{len(flagged) - 1} more)" if len(flagged) > 1 else ""
+    return f"; skill-dirs {label} {detail}{extra}"
+
+
+def print_skill_dirs(skill_dirs: dict[str, dict]) -> None:
+    for label, info in skill_dirs.items():
+        print(
+            f"SKILLS {label}: {info['entries']} entries "
+            f"({info['valid_skills']} valid, {info['regular_dirs']} dirs, "
+            f"{info['dangling_count']} dangling, ~{fmt(info['frontmatter_bytes'])}B frontmatter)"
+        )
+        if info["dangling"]:
+            names = ", ".join(d["name"] for d in info["dangling"])
+            print(f"  DANGLING {label}: {names}")
+
+
 def send_ping(text: str) -> int:
     ping = os.environ.get("CONTEXT_BUDGET_PING") or str(Path.home() / ".local" / "bin" / "hermes-ping")
     try:
@@ -411,6 +532,16 @@ def send_ping(text: str) -> int:
 # ---------------------------------------------------------------- commands
 
 def cmd_run(a: argparse.Namespace) -> int:
+    if a.skill_dirs_only:
+        skill_dirs = audit_skill_dirs()
+        print_skill_dirs(skill_dirs)
+        if a.json:
+            print(json.dumps({"skill_dirs": skill_dirs}, indent=1))
+        has_issue = any(
+            info["dangling_count"] > 0 or info["over_warn_count"]
+            for info in skill_dirs.values()
+        )
+        return 1 if has_issue else 0
     try:
         cfg = (load_config(Path(a.config)) if a.config else
                load_effective_config(directory_label=a.dir if a.from_file else None))
@@ -453,7 +584,12 @@ def cmd_run(a: argparse.Namespace) -> int:
             v = lint[label]
             print(f"LINT {label}: " + (f"unavailable: {v['error']}" if "error" in v
                                        else f"{v['errors']} errors, {v['warnings']} warnings"))
-    text = (ping_text(alerts, results, prevs, budgets, failures, lint_clause(lint))
+    skill_dirs: dict[str, dict] = {}
+    if a.skill_dirs:
+        skill_dirs = audit_skill_dirs()
+        print_skill_dirs(skill_dirs)
+    suffix = lint_clause(lint) + skill_dirs_clause(skill_dirs)
+    text = (ping_text(alerts, results, prevs, budgets, failures, suffix)
             if (alerts or failures) else None)
     if text:
         if a.dry_run:
@@ -466,6 +602,8 @@ def cmd_run(a: argparse.Namespace) -> int:
         out = {"date": today, "dirs": results, "alerts": alerts, "failures": failures}
         if a.instruction_lint:
             out["lint"] = lint
+        if a.skill_dirs:
+            out["skill_dirs"] = skill_dirs
         print(json.dumps(out, indent=1))
     return 3 if failures else (1 if alerts else 0)
 
@@ -484,6 +622,13 @@ def main(argv: list[str]) -> int:
     p.add_argument("--instruction-lint", action="store_true",
                    help="also run bin/instruction-lint (script path: $CONTEXT_BUDGET_LINT) over each "
                         "directory and report its counts; report-only, never changes the exit code")
+    p.add_argument("--skill-dirs", action="store_true",
+                   help="also audit cross-TUI skill directories (~/.agents/skills, ~/.codex/skills, "
+                        "~/.claude/skills, ~/.gemini/skills, ~/.local/share/skill-everywhere/skills) "
+                        "for entry counts, dangling symlinks, and frontmatter bytes; report-only")
+    p.add_argument("--skill-dirs-only", action="store_true",
+                   help="run only the read-only cross-TUI skill-directory audit without calling claude; "
+                        "exits 1 when dangling symlinks or >100 valid skills are found")
     a = p.parse_args(argv)
     if a.command in ("install", "uninstall"):
         print(f"context-budget-check: `{a.command}` was removed 2026-11-06 with the launchd job; it runs as a Paseo "

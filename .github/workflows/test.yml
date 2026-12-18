@@ -62,7 +62,9 @@ jobs:
   pytest-linux:
     if: ${{ github.event.inputs.context_only != 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # 2026-12-07: the 21k-test suite passed in 44m41s on one runner. Other
+    # runners reached 99–100% before the 45-minute job cap canceled them.
+    timeout-minutes: 60
 
     steps:
       # fetch-depth 0 so we can diff against the PR base / push before SHA for the

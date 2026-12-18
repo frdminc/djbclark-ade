@@ -2,7 +2,9 @@
 """ade-new-worktree — create a claimed task worktree from the remote's real default branch (2026-12-04).
 
     ade-new-worktree --repo NAME_OR_PATH --name SLUG [--branch BRANCH]
-                     [--owner-agent ID | --ownerless] [--root DIR] [--claims-bin PATH]
+                     [--issue N [--allow-duplicate]]
+                     [--owner-agent ID | --ownerless] [--root DIR]
+                     [--claims-bin PATH] [--gh-bin PATH]
 
 A lead once typed `git worktree add -b X PATH origin/main` into a repo whose default is `master`
 (the docs showed a literal `origin/master`, so the example was copied and edited by guess). This
@@ -24,8 +26,10 @@ tool resolves the base instead of guessing it:
      names another owner; a bare session id or `ADE_CLAIM_ID` becomes `--owner-session`, a Paseo id `--owner-agent`; `--ownerless` (a lead that binds the worker later with `ade_claims.py bind-owner`) records
      none and prints the exact bind-owner line. No resolvable identity and neither flag: refusal, exit 2, before anything is created
      (a claim with no owner makes the creator's first `git-commit-own` refuse, 2026-12-05);
-  5. print one JSON line: {"path", "branch", "base", "base_sha", "claim_id", "repo"}.
+  5. print one JSON line: {"path", "branch", "base", "base_sha", "claim_id", "repo"} (plus "issue" when --issue is given).
 
+--issue N checks local/remote branches (after fetch) and open GitHub PRs (when origin is on github.com) for
+existing work mentioning issue N, refusing with exit 2 before creating anything unless --allow-duplicate is passed.
 --branch defaults to SLUG. --root is made absolute and may not lie inside the checkout or any linked worktree of the repo. GIT_DIR,
 GIT_WORK_TREE, GIT_COMMON_DIR and the other repository-location variables are dropped from the
 environment of every child git and of the claim call.
@@ -39,16 +43,25 @@ remain); 5 worktree created but the claim failed or timed out.
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
 import re
 import subprocess
 import sys
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
+from urllib.parse import urlparse
 
 NET_TIMEOUT = 120
 ADD_TIMEOUT = 900
+GH_TIMEOUT = 30
+GH_PR_LIMIT = 1000
+MAX_ISSUE_DIGITS = 10
 SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+DATE_RE = re.compile(r"(?<![0-9])\d{4}-\d{2}-\d{2}(?![0-9])")
+SCP_REMOTE_RE = re.compile(r"^(?:[^/@\s]+@)?([^:/\s]+):(.+)$")
+GH_SEG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 HERE = Path(__file__).resolve().parent
 
 
@@ -94,8 +107,11 @@ def repo_main(spec: str) -> tuple[Path, str]:
         p = Path.home() / "src" / spec
     if not p.is_dir():
         raise Refusal(f"no such repository directory: {p}")
-    top = git(p, "rev-parse", "--show-toplevel")
-    common = git(p, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    try:
+        top = git(p, "rev-parse", "--show-toplevel")
+        common = git(p, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    except subprocess.TimeoutExpired as e:
+        raise Refusal(f"git rev-parse timed out in {p}", 2) from e
     if top.returncode or common.returncode:
         raise Refusal(f"not a git repository: {p}")
     cdir = Path(common.stdout.strip())
@@ -173,8 +189,271 @@ def caller_owner_flags() -> list[str]:
     return ["--owner-session", str(ident)]
 
 
-def claim(path: Path, claims_bin: str, owner_flags: list[str], branch: str) -> str:
-    cmd = [sys.executable, claims_bin, "new", "--path", str(path), "--purpose", f"ade-new-worktree {branch}", *owner_flags]
+def parse_issue(raw: str) -> int:
+    s = raw.strip()
+    if s.startswith("#"):
+        s = s[1:]
+    if not s or len(s) > MAX_ISSUE_DIGITS or not s.isascii() or not s.isdigit():
+        raise Refusal(f"--issue must be a positive integer: {raw!r}")
+    val = int(s)
+    if val <= 0:
+        raise Refusal(f"--issue must be a positive integer: {raw!r}")
+    return val
+
+
+def github_repo_slug(remote_url: str) -> str | None:
+    u = remote_url.strip()
+    host: str | None = None
+    path = ""
+    if "://" in u:
+        parsed = urlparse(u)
+        if parsed.scheme.lower() not in ("http", "https", "ssh"):
+            return None
+        host = parsed.hostname
+        path = parsed.path
+    else:
+        m = SCP_REMOTE_RE.match(u)
+        if not m:
+            return None
+        host, path = m.group(1), m.group(2)
+    if not host or host.lower() != "github.com":
+        return None
+    parts = [seg for seg in path.strip("/").split("/") if seg]
+    if len(parts) != 2:
+        return None
+    owner, repo = parts[0], parts[1]
+    if repo.endswith(".git"):
+        repo = repo[:-4]
+    if not GH_SEG_RE.match(owner) or not GH_SEG_RE.match(repo):
+        return None
+    return f"{owner}/{repo}"
+
+
+def branch_mentions_issue(branch: str, issue: int) -> bool:
+    name = branch[len("origin/"):] if branch.startswith("origin/") else branch
+    # Explicit issue prefix matches before date suppression (e.g. issue-2026-12-08 for issue 2026).
+    explicit = rf"(?:^|[-_/.])(?:issues?|gh)[-_/#]?{issue}(?=$|[-_/.])"
+    if re.search(explicit, name, re.IGNORECASE):
+        return True
+    stripped = DATE_RE.sub("", name)
+    bare = rf"(?:^|[-_/.#]){issue}(?=$|[-_/.])"
+    return re.search(bare, stripped, re.IGNORECASE) is not None
+
+
+def pr_mentions_issue(pr: dict, issue: int, slug: str | None = None) -> bool:
+    head = pr.get("headRefName") or ""
+    if isinstance(head, str) and branch_mentions_issue(head, issue):
+        return True
+    text = f"{pr.get('title') or ''}\n{pr.get('body') or ''}"
+    # Bare #N (not qualified by another owner/repo) or qualified by this repo's slug.
+    if re.search(rf"(?<![A-Za-z0-9_./-])#{issue}(?![A-Za-z0-9_])", text):
+        return True
+    if slug:
+        esc = re.escape(slug)
+        if re.search(rf"(?<![A-Za-z0-9_./-]){esc}#{issue}(?![A-Za-z0-9_])", text, re.IGNORECASE):
+            return True
+        if re.search(rf"https?://github\.com/{esc}/issues/{issue}(?![A-Za-z0-9_])", text, re.IGNORECASE):
+            return True
+        kw_pat = rf"\b(?:issues?|fix(?:es|ed)?|clos(?:es?|ed)|resolv(?:es?|ed))\s+(?:{esc})?#?{issue}(?![A-Za-z0-9_])"
+    else:
+        kw_pat = rf"\b(?:issues?|fix(?:es|ed)?|clos(?:es?|ed)|resolv(?:es?|ed))\s+#?{issue}(?![A-Za-z0-9_])"
+    if re.search(kw_pat, text, re.IGNORECASE):
+        return True
+    return False
+
+
+def valid_pr_row(item: object) -> bool:
+    if not isinstance(item, dict):
+        return False
+    num = item.get("number")
+    if isinstance(num, bool) or not isinstance(num, int):
+        return False
+    if not isinstance(item.get("headRefName"), str) or not isinstance(item.get("title"), str):
+        return False
+    if "body" not in item or (item["body"] is not None and not isinstance(item["body"], str)):
+        return False
+    if "url" not in item or (item["url"] is not None and not isinstance(item["url"], str)):
+        return False
+    return True
+
+
+def git_common_dir(repo: Path) -> Path:
+    try:
+        r = git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    except subprocess.TimeoutExpired as e:
+        raise Refusal(f"git rev-parse timed out resolving git common dir for {repo}", 2) from e
+    if r.returncode != 0 or not r.stdout.strip():
+        raise Refusal(f"could not resolve git common dir for {repo}: {r.stderr.strip()[:200]}")
+    return Path(r.stdout.strip())
+
+
+@contextmanager
+def issue_guard_lock(repo: Path):
+    lock_path = git_common_dir(repo) / "ade-new-worktree-issue.lock"
+    try:
+        fh = open(lock_path, "a+", encoding="utf-8")
+    except OSError as e:
+        raise Refusal(f"could not open issue guard lock {lock_path}: {e}", 2) from e
+    try:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        except OSError as e:
+            raise Refusal(f"could not acquire issue guard lock {lock_path}: {e}", 2) from e
+        try:
+            yield
+        finally:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+    finally:
+        fh.close()
+
+
+def matching_branches(repo: Path, issue: int, base: str) -> list[str]:
+    base_short = base[len("origin/"):] if base.startswith("origin/") else base
+    matches: list[str] = []
+    seen: set[str] = set()
+
+    # Local branches (canonical refs/heads/*) and recorded branch.<name>.ade-issue associations.
+    try:
+        r = git(repo, "for-each-ref", "--format=%(refname)", "refs/heads")
+    except subprocess.TimeoutExpired as e:
+        raise Refusal("git for-each-ref timed out while checking local branches", 2) from e
+    if r.returncode != 0:
+        raise Refusal(f"git for-each-ref failed: {r.stderr.strip()[:200]}", 2)
+    local_names: set[str] = set()
+    for ln in r.stdout.splitlines():
+        ref = ln.strip()
+        if ref.startswith("refs/heads/"):
+            name = ref[len("refs/heads/"):]
+            local_names.add(name)
+            if name != base_short and branch_mentions_issue(name, issue):
+                matches.append(name)
+                seen.add(name)
+
+    try:
+        cfg = git(repo, "config", "--get-regexp", r"^branch\..*\.ade-issue$")
+    except subprocess.TimeoutExpired as e:
+        raise Refusal("git config timed out while checking recorded issue branches", 2) from e
+    if cfg.returncode == 0:
+        for ln in cfg.stdout.splitlines():
+            parts = ln.strip().rsplit(None, 1)
+            if len(parts) != 2:
+                continue
+            key, val = parts
+            if val != str(issue) or not key.startswith("branch.") or not key.endswith(".ade-issue"):
+                continue
+            bname = key[len("branch."):-len(".ade-issue")]
+            if bname in local_names and bname not in seen:
+                matches.append(f"{bname} (recorded for issue #{issue})")
+                seen.add(bname)
+    elif cfg.returncode not in (0, 1):
+        raise Refusal(f"git config failed while checking recorded issue branches: {cfg.stderr.strip()[:200]}", 2)
+
+    # Live remote heads from origin (independent of narrow refspecs and pruned/stale local tracking refs).
+    try:
+        ls = git(repo, "ls-remote", "--heads", "origin", timeout=NET_TIMEOUT)
+    except subprocess.TimeoutExpired as e:
+        raise Refusal(f"git ls-remote --heads origin timed out after {NET_TIMEOUT}s", 3) from e
+    if ls.returncode != 0:
+        raise Refusal(f"git ls-remote --heads origin failed: {ls.stderr.strip()[:200]}", 3)
+    for ln in ls.stdout.splitlines():
+        fields = ln.split("\t", 1)
+        if len(fields) != 2:
+            continue
+        ref = fields[1].strip()
+        if ref.startswith("refs/heads/"):
+            name = ref[len("refs/heads/"):]
+            if name != base_short and branch_mentions_issue(name, issue):
+                matches.append(f"origin/{name}")
+    return matches
+
+
+def matching_open_prs(repo: Path, issue: int, gh_bin: str) -> tuple[list[tuple[int, str]], str | None]:
+    """Return ([(pr_number, canonical_url), ...], incomplete_reason). incomplete_reason is None when complete."""
+    try:
+        u = git(repo, "remote", "get-url", "origin")
+    except subprocess.TimeoutExpired:
+        return [], "git remote get-url origin timed out"
+    if u.returncode != 0:
+        return [], f"git remote get-url origin failed: {u.stderr.strip()[:200]}"
+    slug = github_repo_slug(u.stdout)
+    if not slug:
+        return [], None
+    cmd = [
+        gh_bin, "pr", "list", "-R", f"github.com/{slug}", "--state", "open", "--limit", str(GH_PR_LIMIT),
+        "--json", "number,title,headRefName,body,url",
+    ]
+    try:
+        r = subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=GH_TIMEOUT, env=clean_env())
+    except OSError as e:
+        return [], f"could not execute {gh_bin!r}: {e}"
+    except subprocess.TimeoutExpired:
+        return [], f"gh pr list timed out after {GH_TIMEOUT}s"
+    if r.returncode != 0:
+        return [], f"gh pr list failed (rc={r.returncode}): {(r.stderr or r.stdout).strip()[:200]}"
+    raw = (r.stdout or "").strip()
+    if not raw:
+        return [], "gh pr list returned empty stdout"
+    try:
+        prs = json.loads(raw)
+    except json.JSONDecodeError as e:
+        return [], f"gh pr list returned invalid JSON ({e})"
+    if not isinstance(prs, list):
+        return [], "gh pr list returned unexpected JSON shape"
+    valid_prs: list[dict] = []
+    malformed = 0
+    for item in prs:
+        if valid_pr_row(item):
+            valid_prs.append(item)
+        else:
+            malformed += 1
+    matched = [
+        (pr["number"], f"https://github.com/{slug}/pull/{pr['number']}")
+        for pr in valid_prs
+        if pr_mentions_issue(pr, issue, slug)
+    ]
+    reasons: list[str] = []
+    if malformed:
+        reasons.append(f"gh pr list returned {malformed} malformed PR record(s)")
+    if len(prs) >= GH_PR_LIMIT:
+        reasons.append(f"open PR count reached limit ({GH_PR_LIMIT}); scan may be incomplete")
+    incomplete = "; ".join(reasons) if reasons else None
+    return matched, incomplete
+
+
+def check_issue_duplicates(repo: Path, issue: int, base: str, *, allow_duplicate: bool, gh_bin: str) -> None:
+    prs, pr_incomplete = matching_open_prs(repo, issue, gh_bin)
+    branches = matching_branches(repo, issue, base)
+    if not prs and not branches and not pr_incomplete:
+        return
+    lines: list[str] = []
+    for num, url in prs:
+        lines.append(f"  - open PR #{num} ({url})")
+    for br in branches:
+        lines.append(f"  - branch {br}")
+    if pr_incomplete:
+        lines.append(f"  - open GitHub PR check incomplete: {pr_incomplete}")
+    detail = "\n".join(lines)
+    if allow_duplicate:
+        print(f"ade-new-worktree: warning: issue #{issue} duplicate check triggered:\n{detail}\n"
+              f"continuing because --allow-duplicate was passed", file=sys.stderr)
+        return
+    if prs or branches:
+        raise Refusal(
+            f"issue #{issue} already has existing work:\n{detail}\n"
+            "Inspect existing PRs/branches before starting duplicate work, or pass --allow-duplicate to override."
+        )
+    raise Refusal(
+        f"cannot verify open GitHub PRs for issue #{issue}:\n{detail}\n"
+        "Fix gh access or pass --allow-duplicate to proceed with branch-only verification."
+    )
+
+
+def claim(path: Path, claims_bin: str, owner_flags: list[str], branch: str, issue: int | None = None) -> str:
+    purpose = f"ade-new-worktree {branch}" + (f" (issue #{issue})" if issue is not None else "")
+    cmd = [sys.executable, claims_bin, "new", "--path", str(path), "--purpose", purpose, *owner_flags]
     try:
         r = subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=60, env=clean_env())
     except subprocess.TimeoutExpired as e:
@@ -191,6 +470,7 @@ def claim(path: Path, claims_bin: str, owner_flags: list[str], branch: str) -> s
 def run(a: argparse.Namespace) -> dict:
     if not SLUG_RE.match(a.name):
         raise Refusal(f"--name must match {SLUG_RE.pattern}: {a.name!r}")
+    issue = parse_issue(a.issue) if a.issue is not None else None
     if a.owner_agent is not None and not a.owner_agent.strip():
         raise Refusal("--owner-agent is empty")
     owner_flags = ["--owner-agent", a.owner_agent] if a.owner_agent else ["--ownerless"] if a.ownerless else caller_owner_flags()
@@ -211,7 +491,11 @@ def run(a: argparse.Namespace) -> dict:
                           "use a directory outside every worktree")
     if wt.exists():
         raise Refusal(f"{wt} already exists; pick another --name or reuse it")
-    if git(main, "remote", "get-url", "origin").returncode != 0:
+    try:
+        origin_url = git(main, "remote", "get-url", "origin")
+    except subprocess.TimeoutExpired as e:
+        raise Refusal(f"git remote get-url origin timed out in {main}", 2) from e
+    if origin_url.returncode != 0:
         raise Refusal(f"{main} has no remote named origin")
     try:
         f = git(main, "fetch", "--quiet", "origin", timeout=NET_TIMEOUT)
@@ -223,21 +507,44 @@ def run(a: argparse.Namespace) -> dict:
         base, sha = resolve_base(main)
     except subprocess.TimeoutExpired as e:
         raise Refusal("git ls-remote timed out", 3) from e
-    if ref_sha(main, f"refs/heads/{branch}"):
-        raise Refusal(f"branch {branch!r} already exists in {main}; pass --branch")
-    try:
-        w = git(main, "worktree", "add", "-b", branch, str(wt), sha, timeout=ADD_TIMEOUT)
-    except subprocess.TimeoutExpired as e:
-        raise Refusal(f"git worktree add timed out after {ADD_TIMEOUT}s; {wt} and branch {branch!r} may be "
-                      "partly made: inspect and remove them with `git worktree remove` before retrying", 4) from e
-    if w.returncode != 0:
-        raise Refusal(f"git worktree add failed: {w.stderr.strip()[:300]}", 4)
+    with ExitStack() as stack:
+        if issue is not None:
+            stack.enter_context(issue_guard_lock(main))
+            if wt.exists():
+                raise Refusal(f"{wt} already exists; pick another --name or reuse it")
+        if ref_sha(main, f"refs/heads/{branch}"):
+            raise Refusal(f"branch {branch!r} already exists in {main}; pass --branch")
+        if issue is not None:
+            check_issue_duplicates(main, issue, base, allow_duplicate=a.allow_duplicate, gh_bin=a.gh_bin or "gh")
+        try:
+            w = git(main, "worktree", "add", "-b", branch, str(wt), sha, timeout=ADD_TIMEOUT)
+        except subprocess.TimeoutExpired as e:
+            raise Refusal(f"git worktree add timed out after {ADD_TIMEOUT}s; {wt} and branch {branch!r} may be "
+                          "partly made: inspect and remove them with `git worktree remove` before retrying", 4) from e
+        if w.returncode != 0:
+            raise Refusal(f"git worktree add failed: {w.stderr.strip()[:300]}", 4)
+        if issue is not None:
+            try:
+                cfg = git(main, "config", f"branch.{branch}.ade-issue", str(issue))
+            except subprocess.TimeoutExpired as e:
+                raise Refusal(
+                    f"worktree {wt} and branch {branch!r} were created, but recording branch.{branch}.ade-issue={issue} "
+                    "timed out; record it or remove the worktree with `git worktree remove` before retrying", 4
+                ) from e
+            if cfg.returncode != 0:
+                raise Refusal(
+                    f"worktree {wt} and branch {branch!r} were created, but recording branch.{branch}.ade-issue={issue} "
+                    f"failed: {cfg.stderr.strip()[:200]}; record it or remove the worktree before retrying", 4
+                )
     claims_bin = a.claims_bin or str(HERE / "ade_claims.py")
-    cid = claim(wt, claims_bin, owner_flags, branch)
+    cid = claim(wt, claims_bin, owner_flags, branch, issue=issue)
     if owner_flags == ["--ownerless"]:
         print(f"ade-new-worktree: claim {cid} has no owner; bind it before the first commit: python3 -I "
               f"{HERE / 'ade_claims.py'} bind-owner --id {cid} --owner-agent <agent id>", file=sys.stderr)
-    return {"path": str(wt), "branch": branch, "base": base, "base_sha": sha, "claim_id": cid, "repo": str(main)}
+    res = {"path": str(wt), "branch": branch, "base": base, "base_sha": sha, "claim_id": cid, "repo": str(main)}
+    if issue is not None:
+        res["issue"] = issue
+    return res
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -245,11 +552,15 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--repo", required=True, help="repo name (under ~/src) or path to a checkout")
     ap.add_argument("--name", required=True, help="slug: worktree is <root>/<repo>-<slug>-wt")
     ap.add_argument("--branch", help="new branch name (default: the slug)")
+    ap.add_argument("--issue", help="GitHub issue number (N or #N): refuse if an open PR or branch already mentions it")
+    ap.add_argument("--allow-duplicate", action="store_true",
+                    help="warn instead of refusing when --issue matches an existing open PR or branch")
     g = ap.add_mutually_exclusive_group()
     g.add_argument("--ownerless", action="store_true", help="claim with no owner; bind it later (default: the caller's guard identity)")
     g.add_argument("--owner-agent", help="agent id that owns the claim (default: the caller's guard identity)")
     ap.add_argument("--root", help="directory for the worktree (default ~/src)")
     ap.add_argument("--claims-bin", help="ade_claims.py replacement (default: bin/ade_claims.py next to this tool)")
+    ap.add_argument("--gh-bin", help="gh CLI replacement (tests; default: gh)")
     a = ap.parse_args(argv)
     try:
         out = run(a)

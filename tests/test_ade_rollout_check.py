@@ -139,7 +139,8 @@ def test_paseo_example_is_valid_with_the_operator_mac_last():
     code, result = run_json("--file", str(EXAMPLE))
     assert code == 0, result
     assert result["order"][-1] == "bigmac"
-    assert result["order"][:3] == ["vps-hub", "dann", "vps-primary"]
+    assert result["order"][:2] == ["vps-hub", "dann"]
+    assert "vps-primary" not in result["order"]
     assert "defeat" not in result["order"]
 
 
@@ -383,7 +384,7 @@ def test_paseo_example_waits_for_a_new_supervisor_against_a_pre_activation_captu
     text = EXAMPLE.read_text()
     assert "6d324abab0aaeb3da090b6c8da43d12ee8541519841d9adc6441e6e5edfce617" in text and "rev 38" in text
     hosts = {h["name"]: h for h in rc.load(EXAMPLE)["hosts"]}
-    for name in ("vps-hub", "dann", "vps-primary"):
+    for name in ("vps-hub", "dann"):
         ready = hosts[name]["readiness"]
         assert ready["kind"] == "command" and "fork10_wait_ready.py" in ready["run"], name
         assert (ready["timeout_s"], ready["poll_s"], ready["warn_s"]) == (300, 5, 120), name
@@ -706,7 +707,7 @@ def test_paseo_example_allow_is_exactly_the_ruling():
     (allow,) = data["quiet"]["allow"]
     assert set(allow) == {"id", "hosts", "process", "parent", "unit", "conditions", "terminated_by_restart",
                           "ruling"}
-    assert allow["hosts"] == ["vps-hub", "dann", "vps-primary"]
+    assert allow["hosts"] == ["vps-hub", "dann"]
     assert allow["process"] == "codex app-server"
     assert allow["unit"] == "paseo.service" and allow["parent"] == "plugin-process.js"
     assert allow["conditions"] == ["idle", "no open rollout JSONL",

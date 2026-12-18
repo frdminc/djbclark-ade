@@ -605,6 +605,229 @@ def test_auto_frontier_pins_local_without_nats_ledger_and_routes_remote_with_nat
     assert f"--target-host {sl2['target_host']}" in (sl2["dispatch"] or "")
 
 
+def test_capacity_score_effective_ram_cgroup_and_pressure_penalties() -> None:
+    # Same ~19% RAM ratio, but bigmac (12 GiB free) must strongly outscore mac (3 GiB free).
+    bigmac_cfg = {"name": "bigmac", "os": "macos", "memory_cap_gb": 64, "max_agents_headless": 16}
+    mac_cfg = {"name": "mac", "os": "macos", "memory_cap_gb": 16, "max_agents_headless": 16}
+    bigmac_b = {"max_agents": 16, "running_agents": 0, "load1_per_core": 0.5, "mem_avail_mb": 12288, "mem_total_mb": 65536}
+    mac_b = {"max_agents": 16, "running_agents": 0, "load1_per_core": 0.5, "mem_avail_mb": 3072, "mem_total_mb": 16384}
+    assert afr._capacity_score(bigmac_b, bigmac_cfg) > afr._capacity_score(mac_b, mac_cfg) + 0.25
+
+    # Linux cgroup v2 slice cap constrains effective available RAM even if host mem_avail_mb is high.
+    vps_cfg = {"name": "vps-hub", "os": "linux", "memory_cap_gb": 24, "max_agents_headless": 12}
+    vps_open = {"max_agents": 12, "running_agents": 0, "load1_per_core": 0.5, "mem_avail_mb": 16000, "mem_total_mb": 24576}
+    vps_tight = {
+        **vps_open,
+        "slice_mem_max_mb": 18432,
+        "slice_non_reclaimable_mb": 17408,  # only 1 GiB left inside agents.slice!
+        "slice_psi_full_avg10": 25.0,
+    }
+    assert afr._capacity_score(vps_open, vps_cfg) > afr._capacity_score(vps_tight, vps_cfg) + 0.5
+
+    # macOS compressor churn / pageins / swapins penalize host score.
+    mac_thrashing = {
+        **bigmac_b,
+        "compressor_churn_pages_s": 25000.0,
+        "pageins_s": 3500.0,
+        "swapins_s": 200.0,
+    }
+    assert afr._capacity_score(bigmac_b, bigmac_cfg) > afr._capacity_score(mac_thrashing, bigmac_cfg) + 0.5
+
+
+def test_warm_repo_locality_and_hybrid_affinity_selection() -> None:
+    now_ts = 1_700_000_000.0
+    # 1. Equal capacity between mac and vps-hub: warm_repo on mac wins for that repo!
+    snap = _make_snapshot(interactive_host="bigmac", now_ts=now_ts)
+    snap["beacons"]["mac"].update({"running_agents": 1, "max_agents": 14, "load1_per_core": 0.4, "mem_avail_mb": 12000, "mem_total_mb": 18432, "warm_repos": ["tendcf"]})
+    snap["beacons"]["vps-hub"].update({"running_agents": 1, "max_agents": 14, "load1_per_core": 0.4, "mem_avail_mb": 12000, "mem_total_mb": 18432, "warm_repos": []})
+    cands = [{"service": "codex", "provider": "codex", "model": "gpt-6.2-sol", "rank": 1}]
+    hp_warm = afr.select_host_for_slice(
+        kind="code",
+        ranked_candidates=cands,
+        snapshot=snap,
+        caller_host="bigmac",
+        caller_os="macos",
+        online_server_ids={"srv_mac", "srv_vps"},
+        repo_name="tendcf",
+        now_ts=now_ts,
+    )
+    assert hp_warm.target_host == "mac"
+
+    # 2. Without warm_repo, hybrid affinity prefers headless Linux vps-hub over mac on equal capacity.
+    hp_bg = afr.select_host_for_slice(
+        kind="code",
+        ranked_candidates=cands,
+        snapshot=snap,
+        caller_host="bigmac",
+        caller_os="macos",
+        online_server_ids={"srv_mac", "srv_vps"},
+        repo_name="other-repo",
+        now_ts=now_ts,
+    )
+    assert hp_bg.target_host == "vps-hub"
+
+    # 3. With interactive_host="none", heavy xcode cap prefers 64 GiB headless bigmac over 16 GiB mac!
+    snap2 = _make_snapshot(interactive_host="none", now_ts=now_ts)
+    snap2["beacons"]["bigmac"].update({"running_agents": 1, "max_agents": 16, "load1_per_core": 0.5, "mem_avail_mb": 12000, "mem_total_mb": 65536})
+    snap2["beacons"]["mac"].update({"running_agents": 1, "max_agents": 16, "load1_per_core": 0.5, "mem_avail_mb": 12000, "mem_total_mb": 16384})
+    hp_heavy = afr.select_host_for_slice(
+        kind="code",
+        ranked_candidates=cands,
+        snapshot=snap2,
+        caller_host="mac",
+        caller_os="macos",
+        required_caps=["xcode"],
+        online_server_ids={"srv_bigmac", "srv_mac", "srv_vps"},
+        now_ts=now_ts,
+    )
+    assert hp_heavy.target_host == "bigmac"
+
+
+def test_route_agent_plan_resolves_canonical_repo_from_worktree_for_warm_repo_locality(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Planning from a linked worktree (`tendcf-feature-wt`) or without `--cwd` resolves canonical repo slug."""
+    import io
+    import subprocess
+    from unittest import mock
+    import route_agent as ra
+
+    main_repo = tmp_path / "tendcf"
+    wt_repo = tmp_path / "tendcf-feature-wt"
+    subprocess.run(["git", "init", str(main_repo)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(main_repo), "config", "user.email", "t@e.com"], check=True)
+    subprocess.run(["git", "-C", str(main_repo), "config", "user.name", "T"], check=True)
+    (main_repo / "README.md").write_text("hi\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(main_repo), "add", "README.md"], check=True)
+    subprocess.run(["git", "-C", str(main_repo), "commit", "-m", "init"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(main_repo), "worktree", "add", "-b", "feat", str(wt_repo)], check=True, capture_output=True)
+
+    now_ts = 1_700_000_000.0
+    snap = _make_snapshot(interactive_host="bigmac", now_ts=now_ts)
+    # Give mac and vps-hub identical capacity, with warm_repos=["tendcf"] ONLY on mac!
+    snap["beacons"]["mac"].update({"running_agents": 1, "max_agents": 14, "load1_per_core": 0.4, "mem_avail_mb": 12000, "mem_total_mb": 18432, "warm_repos": ["tendcf"]})
+    snap["beacons"]["vps-hub"].update({"running_agents": 1, "max_agents": 14, "load1_per_core": 0.4, "mem_avail_mb": 12000, "mem_total_mb": 18432, "warm_repos": []})
+
+    IDLE = {
+        "codex": {"remaining": 90.0, "resets_in_s": 7200, "pace": "under", "source": "test"},
+    }
+    lead = "11111111-1111-4111-8111-111111111111"
+    monkeypatch.setattr(afr, "load_fleet_snapshot", lambda *_a, **_kw: snap)
+    monkeypatch.setattr(afr, "read_online_server_ids", lambda *_a, **_kw: {"srv_mac", "srv_vps"})
+    monkeypatch.setattr(afr, "local_host_name", lambda: "bigmac")
+    monkeypatch.setattr(afr.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(afr.time, "time", lambda: now_ts)
+    monkeypatch.setattr(ra, "load_snapshot", lambda *_a, **_kw: (IDLE, 60.0))
+    monkeypatch.setattr(ra, "operator_disabled", lambda *_a, **_kw: set())
+
+    buf = io.StringIO()
+    with mock.patch("sys.stdout", buf), mock.patch("sys.stderr", io.StringIO()):
+        rc = ra.main(["plan", "--kinds", "code", "--lead", lead, "--slice", "s1", "--cwd", str(wt_repo), "--json"])
+    assert rc == 0
+    sl = json.loads(buf.getvalue())["slices"][0]
+    assert sl["target_host"] == "mac"
+
+
+def test_capacity_score_oom_zero_not_masked_interactive_load_limit_and_no_zero_clamp() -> None:
+    # 1. Host mem_avail_mb == 0 (OOM) must NOT be replaced by slice_avail!
+    vps_cfg = {"name": "vps-hub", "os": "linux", "memory_cap_gb": 24, "max_agents_headless": 12}
+    vps_oom = {
+        "max_agents": 12,
+        "running_agents": 12,
+        "load1_per_core": 5.0,
+        "mem_avail_mb": 0.0,
+        "mem_total_mb": 24576.0,
+        "slice_mem_max_mb": 18432.0,
+        "slice_non_reclaimable_mb": 2000.0,
+        "slice_psi_full_avg10": 50.0,
+    }
+    # Zero free ratio, zero load headroom, zero mem headroom (0.0 not masked), -0.50 PSI + 0.15 affinity -> negative!
+    s_oom = afr._capacity_score(vps_oom, vps_cfg, kind="lead")
+    assert s_oom < 0.0
+
+    # 2. Interactive Mac at 2.4/core (96% of its 2.5 limit) has much less load headroom than headless at 2.4/core (6.0 limit).
+    bigmac_cfg = {"name": "bigmac", "os": "macos", "memory_cap_gb": 64, "max_agents_headless": 16}
+    b_inter = {"interactive": True, "profile": "interactive", "max_agents": 6, "running_agents": 3, "load1_per_core": 2.4, "mem_avail_mb": 16384, "mem_total_mb": 65536}
+    b_head = {"interactive": False, "profile": "headless", "max_agents": 6, "running_agents": 3, "load1_per_core": 2.4, "mem_avail_mb": 16384, "mem_total_mb": 65536}
+    assert afr._capacity_score(b_head, bigmac_cfg) > afr._capacity_score(b_inter, bigmac_cfg) + 0.4
+
+
+def test_phase2c_linux_origin_lifts_transport_gate_only_when_rpc_exec_ready() -> None:
+    now_ts = 1_700_000_000.0
+    snap = _make_snapshot(interactive_host="bigmac", now_ts=now_ts)
+    cands = [{"service": "claude", "provider": "claude", "model": "claude-sonnet-5-5", "rank": 1}]
+
+    # Without rpc_exec_ready on target mac beacon, vps-hub stays blocked with no_phase1_transport_from_linux.
+    hp_off = afr.select_host_for_slice(
+        kind="ui-automation",
+        ranked_candidates=cands,
+        snapshot=snap,
+        caller_host="vps-hub",
+        caller_os="linux",
+        online_server_ids={"srv_mac", "srv_bigmac"},
+        caller_rpc_ready=True,
+        now_ts=now_ts,
+    )
+    assert "no_phase1_transport_from_linux" in hp_off.host_candidates_rejected["mac"]
+
+    # With rpc_exec_ready=True on headless mac beacon AND caller_rpc_ready=True, vps-hub routes macOS UI work to mac!
+    snap["beacons"]["mac"]["rpc_exec_ready"] = True
+    hp_on = afr.select_host_for_slice(
+        kind="ui-automation",
+        ranked_candidates=cands,
+        snapshot=snap,
+        caller_host="vps-hub",
+        caller_os="linux",
+        online_server_ids={"srv_mac", "srv_bigmac"},
+        caller_rpc_ready=True,
+        now_ts=now_ts,
+    )
+    assert hp_on.target_host == "mac"
+    assert hp_on.is_remote is True
+
+    # If caller coord.sock is down (caller_rpc_ready=False), stays blocked!
+    hp_no_sock = afr.select_host_for_slice(
+        kind="ui-automation",
+        ranked_candidates=cands,
+        snapshot=snap,
+        caller_host="vps-hub",
+        caller_os="linux",
+        online_server_ids={"srv_mac", "srv_bigmac"},
+        caller_rpc_ready=False,
+        now_ts=now_ts,
+    )
+    assert "no_phase1_transport_from_linux" in hp_no_sock.host_candidates_rejected["mac"]
+
+
+def test_resolve_caller_rpc_ready_checks_live_listening_socket(tmp_path: Path, monkeypatch) -> None:
+    import os
+    import socket
+    import tempfile
+
+    # 1. Nonexistent configured socket -> False (fail closed)
+    monkeypatch.setenv("ADE_FLEET_COORD_SOCK", str(tmp_path / "missing.sock"))
+    assert afr._resolve_caller_rpc_ready(None) is False
+
+    # 2. Live listening Unix socket -> True; closed/stale socket -> False!
+    with tempfile.TemporaryDirectory(prefix="rpcr-", dir="/tmp") as sdir:
+        os.chmod(sdir, 0o700)
+        sock_path = Path(sdir) / "coord.sock"
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(sock_path))
+        srv.listen(4)
+        monkeypatch.setenv("ADE_FLEET_COORD_SOCK", str(sock_path))
+        try:
+            assert afr._resolve_caller_rpc_ready(None) is True
+        finally:
+            srv.close()
+        # Stale socket file still on disk after daemon stopped -> False!
+        assert sock_path.exists()
+        assert afr._resolve_caller_rpc_ready(None) is False
+
+
+
+
+
 
 
 

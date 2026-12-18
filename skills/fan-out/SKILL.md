@@ -14,13 +14,16 @@ Canonical copy: `~/src/djbclark-ade/skills/fan-out/` (edit it there, never throu
 
 Launch each new slice with the `ade-worker-run` line that `route_agent.py plan` prints (section 3): it wraps
 native `paseo run` and places the worker, which a bare `paseo run` or `create_agent` does not. Keep the routing,
-claimed workspaces, report and review requirements below. For another computer, select its host explicitly and
+claimed workspaces, report and review requirements below. For native command syntax, read the
+matching Paseo checkout's CLI declarations (for `paseo run`, `packages/cli/src/commands/agent/run.ts`)
+or the installed MCP tool schema. Do not probe live-service CLI subcommands with `--help`.
+For another computer, select its host explicitly and
 transfer any needed files before launch; a local brief/report path is not shared storage.
 See [old way versus new way](../../docs/old-way-new-way.md), including plugin advice and the
 cross-host acceptance checks. Keep `{serverId, agentId}` together and prove receipt with an ack.
-Use `~/src/djbclark-ade/bin/ade-send FULL-UUID --prompt TEXT` when the peer is on
-another host or its host is unknown. Use `ade-send SENDER-UUID --ack MESSAGE-ID`
-to reply, and verify via `ade-send EFFECTIVE-PEER-UUID --check-ack MESSAGE-ID --peer-server SERVER-ID`
+Use `~/src/djbclark-ade/bin/ade-send-registered FULL-UUID --prompt TEXT` when the peer is on
+another host or its host is unknown. Use `ade-send-registered SENDER-UUID --ack MESSAGE-ID`
+to reply, and verify via `ade-send-registered EFFECTIVE-PEER-UUID --check-ack MESSAGE-ID --peer-server SERVER-ID`
 using the original receipt. Exit 5 means accepted. [Registered-host messaging](../../docs/cross-harness-messaging.md#paseo-agents-on-registered-hosts)
 For native MCP directory results, prefer `structuredContent` and filter to the relevant IDs/fields before emitting output;
 `content` often duplicates the same roster. Do not print an entire workspace/agent directory to select one entry.
@@ -62,8 +65,8 @@ report: the hook appends `docs/dispatch-footer-readonly.md` instead and the call
 Prior art / docs checked: <what was searched, with which tool, and what was found, or "none">   (exempt: "exempt: mechanical", or "exempt: <reason>" when no search could change the answer)
 ```
 
-The lead fills it by searching before it writes the brief (shared `mcp__firecrawl__*` first, Context7 for library docs, `WebFetch`
-as the fallback; `~/CLAUDE.md` item 7) and the worker repeats it in its PR body. Every non-exempt report then has a **`Closing search:`**
+The lead fills it by searching before it writes the brief (built-in Google Search first where directly available such as Antigravity `search_web`, else shared `mcp__firecrawl__*`, Context7 for library docs, `WebFetch`
+as the fallback; `~/CLAUDE.md` item 7; 2026-12-10) and the worker repeats it in its PR body. Every non-exempt report then has a **`Closing search:`**
 field above its final `DONE` line: the search run last against what was built (current docs, changed APIs, new upstream fixes, prices and model ids). Exempt, stated in the line and the field: mechanical edits, and slices no search could change (read-only status probes, reviews of a given diff). The
 lead treats a non-exempt report without it as unfinished, and a reviewer flags a non-exempt PR without the line (`docs/code-review.md` rule 12).
 
@@ -77,10 +80,10 @@ sub-agent's final message: the harness cuts that at 4,000 characters.
 ## 3. Out of process: a slice in its own worktree
 
 A slice that edits code gets its own linked worktree (AGENTS.md order 9). Create and claim it with
-`~/src/djbclark-ade/bin/ade-new-worktree --repo <repo> --name NAME` (fetches `origin`, resolves the base from
-the remote's own HEAD (`ls-remote`), else `refs/remotes/origin/HEAD`, else `origin/main`, then `origin/master`, refuses when none exists; makes
-`~/src/<repo>-NAME-wt` on branch `NAME`, claims it for you, the caller (owner = your guard identity; pass `--ownerless` when a worker will own it, and `ade-worker-run --worktree` binds it at launch; a Paseo lead may instead keep the claim and pass `--rebind-claim`; a claim owned by a bare session, as in a REPL or Agent-tool sub-agent, cannot be delegated), and prints one JSON line with
-`path`, `branch`, `base`, `base_sha` and `claim_id`). Never type a literal `origin/master` or `origin/main`: repos differ,
+`~/src/djbclark-ade/bin/ade-new-worktree --repo <repo> --name NAME [--issue N [--allow-duplicate]]` (fetches `origin`, resolves the base from
+the remote's own HEAD (`ls-remote`), else `refs/remotes/origin/HEAD`, else `origin/main`, then `origin/master`, refuses when none exists; when `--issue N` is passed for issue-tracked work, serializes with a repo-wide lock, checks local branches, recorded `branch.<name>.ade-issue` associations, live `origin` heads, and open GitHub PRs, refusing with exit 2 on any match or incomplete GitHub PR scan unless `--allow-duplicate` is passed to warn and proceed; makes
+`~/src/<repo>-NAME-wt` on branch `NAME`, records `branch.<branch>.ade-issue = N` when `--issue` is set, claims it for you, the caller (owner = your guard identity; pass `--ownerless` when a worker will own it, and `ade-worker-run --worktree` binds it at launch; a Paseo lead may instead keep the claim and pass `--rebind-claim`; a claim owned by a bare session, as in a REPL or Agent-tool sub-agent, cannot be delegated), and prints one JSON line with
+`path`, `branch`, `base`, `base_sha`, `claim_id` and, when `--issue` is given, `issue`). Never type a literal `origin/master` or `origin/main`: repos differ,
 and a hand-typed `git worktree add -b NAME PATH origin/<guess>` fails on the wrong guess; by hand, after
 `git -C <repo> fetch origin`, pass `refs/remotes/origin/HEAD` as the base and let git resolve it (the helper also checks
 it against the remote's own HEAD, since a stale `origin/HEAD` survives a renamed default branch). The slice works in that worktree (its absolute path is in
@@ -90,7 +93,7 @@ Before **each** `paseo run`, and again before each wave, the launcher runs `~/sr
 a wait that may exceed 10–15 seconds runs in the background with durable stdout, stderr, PID and terminal status; its outer/subprocess timeout must exceed `--wait` by at least 60 seconds. Never wrap a 420-second admission wait in an 8-second timeout. A timeout is UNKNOWN, not refusal or admission: inspect any reservation before retrying and never launch from a partial result. Detached router preflights also need a terminal exit artifact before reading their output; write live progress to a separate `.progress.json` and atomically publish `.result.json` only at termination, not as an in-flight status file. Never assume the default `plan` output is JSON merely because its filename ends in `.json` (use the documented `--json` flag). Then **exit 0 = go, any other exit** (75 = refused, 2 usage, 127 missing) = launch nothing and report; exit 2 is also what a `load-watch` from before 2026-11-14 answers to a flag it does not know, such as `--refused-since EPOCH` ("unrecognized arguments"): a launcher that hands its hold start over with that flag must drop it and retry without it, or report, never treat the exit as a refusal to wait out). `--max-agents` is the live-agent cap, 20 by default (`LW_MAX_AGENTS`),
 and it records a reservation: once the agent has spawned, or the launch failed, run `~/src/djbclark-ade/bin/load-watch release <reservation>` (the `reservation` field of the JSON; exit 66 for an unknown id (released over 30 s ago, or expired) is harmless, exit 1 is a lock or write failure (the slot is held until `LW_RESERVE_S`); a launcher that is the only dispatcher on the machine
 may pass `--no-reserve`), or the slot is counted twice for 20 minutes (after a failed launch, held as a phantom). The cap is a soft gate: after 300 s of refusal the starvation valve lets one launch through
-(one per 120 s machine-wide; docs/orchestration-practices.md rule 4); `--wait 0` gives a strict check. On macOS, `power-starved` is a hard gate that never yields to the valve (AC watts `< LOAD_WATCH_MIN_AC_WATTS` [default 90], battery `< LOAD_WATCH_MIN_BATT_PCT` [default 20], battery discharging or falling `>= 2%` over 60 min on AC, or `kern.sched_recommended_cores < full_mask`, with load normalized by `recommended_cores`; override only intentionally via `LOAD_WATCH_POWER_GATE=0` or `--ignore-power`). Then take a fresh `route_agent.py plan --kinds KIND` per slice (model-routing D5)
+(one per 120 s machine-wide; docs/orchestration-practices.md rule 4); `--wait 0` gives a strict check. On macOS, `power-starved` is a hard gate that never yields to the valve (battery `< LOAD_WATCH_MIN_BATT_PCT` [default 20], battery discharging or falling `>= 2%` over 60 min on AC, or `kern.sched_recommended_cores < full_mask`; AC watts `< LOAD_WATCH_MIN_AC_WATTS` [default 90] is advisory when battery and cores are healthy and is added to `power-starved` only when corroborated; load is normalized by `recommended_cores`; override only intentionally via `LOAD_WATCH_POWER_GATE=0` or `--ignore-power`). Then take a fresh `route_agent.py plan --kinds KIND` per slice (model-routing D5)
 and launch with `Choice.dispatch` unchanged for non-frontier kinds (no extra `--model`, provider or credential flag). For `frontier` slices, `Choice.dispatch` includes `--reservation '<reservation>'` before `--` (and warns in `dispatch_warnings` until bound): run `route_agent.py reserve --kinds frontier --pool POOL ...` to obtain `<ID>`, then bind `--reservation <ID>` **before** `--` (or pass `--reservation <ID>` to `plan`/`adjust`) while keeping the planned `--provider`, `--thinking`, `--mode`, and `--label ade.kind=frontier` arguments after `--` unchanged. Pass the placement to the plan
 (`plan --kinds KIND --lead <your id> --slice <name> --cwd <the window's directory, ~/src/<repo>> [--window-middle <work>]` (`--window-middle` is optional: only the `(<work>)` text of a box the launch opens), `--slice` once per
 kind; `--lead` defaults to `$PASEO_AGENT_ID`), and its `dispatch` is already an `ade-worker-run` line (section 3): a bare `paseo run`
@@ -122,6 +125,7 @@ such a worker has no parent link to the lead, so `bin/ade-auto-permit` can only 
 that the watcher skipped as `outside-scope`).
 
 **Placement: at most three windows ("boxes") per lead and repo, LEAD, WORKER and OTHER; tabs go in the fitting box (operator ruling, 2026-11-14, to the tendcf lead ae1f6d65, verbatim: "Close any unneeded tabs and any unneeded workspaces you or your predecessors have made. In the future, have at most LEAD, WORKER, and OTHER workspaces and put tabs in the appropriate box. The tabs can mention the worktree they are in."; supersedes the 2026-11-13 one-WORKERS-window-per-lead, MAIN, USER names; naming and limits in `docs/workspace-layout.md`).** Window names are `<KIND> <repo> (<work>)`, KIND `LEAD` (the lead's own, was MAIN), `WORKER` (every worker and reviewer you start yourself, was WORKERS) or `OTHER` (probes, side tasks, operator-started agents you were connected to, was USER); the lead id is not in a window name.
+The generated window and tab phrases and any title an agent chooses itself must follow the shared title policy in `docs/workspace-layout.md`: distinctive subject first, common filler words last or omitted, and clear short forms when they improve the visible prefix.
 The env-stripped launch has no caller workspace, so each `--new-workspace` launch makes its own window, and archiving an agent keeps its window. `bin/ade-worker-run` does the whole recipe, so use it for every worker:
 
 ```bash
@@ -243,9 +247,11 @@ A lead that makes the claim before the worker exists runs `new --path <worktree>
   `<report>.done` after finishing and uses that explicit ID for every retry of the round's completion.
   See [NATS coordination](../../docs/nats-coordination.md) for retries and assignment lookup.
 - **Re-tasking an ARCHIVED worker of yours (operator ruling 2026-11-21, no operator yes needed):** when resuming it with its
-  context is cheaper than routing a fresh worker, `paseo send` to its full id: the guard (docs/archived-send-guard.md) lets a
-  send from the lead that launched it (its `ade.lead=<you or a lead you replaced>` label, or you as its Paseo parent) through
-  and logs it; the send un-archives it, so treat it as a new round (new `.done.rN`, re-read its workspace and claim). Any
+  context is cheaper than routing a fresh worker, use
+  `bin/ade-revive <WORKER_UUID> --message TEXT` or direct
+  `paseo send --json --no-wait --behavior queue` to its full UUID. The send guard
+  verifies the owning lead or successor ([archived-send guard](../../docs/archived-send-guard.md)).
+  Treat resumed work as a new round (new `.done.rN`, re-read its workspace and claim). Any
   other archived agent stays refused (only the operator's `ADE_ALLOW_ARCHIVED_SEND=<its full id>` resumes it). Resume when the worker's
   context (workspace, claim, files read, rulings) is what the next round needs; route fresh when the task is unrelated, its context
   is stale or large, or it needs another model or effort.
@@ -261,10 +267,11 @@ A lead that makes the claim before the worker exists runs `new --path <worktree>
 - `paseo ls -a -g --json` (filter on your `ade.*` labels) classifies every slice of the task at once
   against its report paths.
 - `paseo ls -g --label ade.task=TASK` shows what runs; `paseo permit ls` the permission cards.
-- For a running slice on this daemon, use `paseo send --json --no-wait <id> --prompt "…"`.
-  For a registered-host slice, use `ade-send` and check its correlated ack.
+- `paseo send --json --no-wait --behavior queue <id> --prompt "…"` queues a message
+  for a running slice. Ask for a named acknowledgment to prove delivery. For a registered-host slice
+  (another daemon), use `ade-send-registered` and check its correlated ack.
 - **Push on completion (2026-11-09, updated 2026-11-12):** after a slice writes `DONE` and touches `{done}`, it must
-  `paseo send --json --no-wait` its requester `done: <title>, <PR URL>` (or
+  `paseo send --json --no-wait --behavior queue` its requester `done: <title>, <PR URL>` (or
   `done: <title>, <status>[, <report>]`) plus `Please reply: ack <your agent id> <msg-id>`
   (footer rule 22). Prefer `bin/completion-notice --send --requester <lead-id>
   --title TITLE --pr URL` (or `--status` / `--report`) so the shape stays exact.
@@ -298,8 +305,8 @@ Three independent fixes in one repository, one review:
    plus the positional brief (agent and model from the plan; the brief names the slice's worktree `~/src/r-<name>-wt`
    as an absolute path).
 3. While they run, the lead does its own part (standing order 3), then `paseo wait` on each agent id.
-4. For a BLOCKED report, use the same-daemon `paseo send --json --no-wait` or
-   the registered-host `ade-send` route. Re-brief under a new `--label ade.name=…` when needed.
+4. A BLOCKED report: answer with `paseo send --json --no-wait --behavior queue` (same daemon) or the registered-host
+   `ade-send-registered` route, or re-brief under a new `--label ade.name=…`.
 5. Each DONE slice: confirm it validated its focused changed-file tests on the working machine before pushing (never open or update a PR with unrun tests or "validation deferred to CI"; if `bgrun` exits 3 on a focused changed-file suite, the build slice records `~/src/djbclark-ade/bin/load-watch ci decide DIR local WHY`, installs deps, and runs the focused suite through `bgrun` — CI-first applies only to inordinate installs or full platform builds, `docs/dispatch-footer.md` rule 16; read-only reviews stay under rule 29). Review its diff, push its branch, open the PR; one read-only review per PR through
    `bin/review-launch` (Claude) or a judgment `paseo run` brief that says change nothing, in the same
    WORKER box, its brief naming the slice's worktree.

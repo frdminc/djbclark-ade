@@ -37,6 +37,7 @@ import json
 import math
 import os
 import random
+import sys
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
@@ -357,14 +358,36 @@ class CoordNatsLedgerBackend:
         return int(res["seq"])
 
 
+def _fleet_config_nats_ledger_enabled() -> bool:
+    """Return True iff tracked config/fleet.toml (or site overlay) enables `frontier_nats_ledger`.
+    Fails closed (`LedgerError`) if fleet configuration exists but is invalid/corrupt."""
+    bdir = str(Path(__file__).resolve().parent)
+    if bdir not in sys.path:
+        sys.path.insert(0, bdir)
+    try:
+        import ade_fleet_config as afc  # noqa: PLC0415
+    except ImportError:
+        return False
+    try:
+        return bool(afc.load_fleet_config().frontier_nats_ledger)
+    except afc.FleetConfigError as exc:
+        raise LedgerError(f"cannot resolve frontier_nats_ledger from fleet config (failing closed): {exc}") from exc
+
+
 def _resolve_nats_backend(path: Path | None, nats_backend: Any) -> Any:
-    """Return active NATS backend when explicitly supplied or enabled via `ADE_FLEET_FRONTIER_NATS=1`."""
+    """Return active NATS backend when explicitly supplied, enabled via `ADE_FLEET_FRONTIER_NATS=1`,
+    or enabled via `config/fleet.toml` `[fleet].frontier_nats_ledger = true` (env var takes precedence)."""
     if nats_backend is not None:
         return nats_backend
     if path is not None or is_isolated_ledger():
         return None
-    flag = (os.environ.get("ADE_FLEET_FRONTIER_NATS") or "").strip().lower()
-    if flag in ("1", "true", "yes"):
+    raw_flag = os.environ.get("ADE_FLEET_FRONTIER_NATS")
+    if raw_flag is not None and raw_flag.strip() != "":
+        flag = raw_flag.strip().lower()
+        if flag in ("1", "true", "yes"):
+            return CoordNatsLedgerBackend()
+        return None
+    if _fleet_config_nats_ledger_enabled():
         return CoordNatsLedgerBackend()
     return None
 
@@ -407,7 +430,8 @@ def _assert_no_unmigrated_local_rows(canon: Path) -> None:
     if local_rows or local_wm:
         raise LedgerError(
             f"refusing NATS frontier mode while local ledger {canon} still has {len(local_rows)} row(s) "
-            f"and {len(local_wm)} watermark(s); drain local reservations before enabling ADE_FLEET_FRONTIER_NATS=1"
+            f"and {len(local_wm)} watermark(s); run `ade-fleet frontier migrate` (or drain local reservations) "
+            "before enabling ADE_FLEET_FRONTIER_NATS=1 / frontier_nats_ledger=true"
         )
 
 
@@ -430,11 +454,216 @@ def _assert_no_active_nats_mirror(canon: Path) -> None:
         )
 
 
-def _write_nats_mirror(canon: Path, rows: list[dict[str, Any]], wm: dict[str, float]) -> None:
+def _write_nats_mirror(canon: Path, rows: list[dict[str, Any]], wm: dict[str, float], *, strict: bool = False) -> None:
     mirror = nats_mirror_path(canon)
+    if strict:
+        with _locked(mirror):
+            _write_state(mirror, rows, wm)
+        return
     with contextlib.suppress(LedgerError):
         with _locked(mirror):
             _write_state(mirror, rows, wm)
+
+
+def _unique_archive_path(canon: Path, archive_ts: str) -> Path:
+    base = canon.with_name(f"{canon.name}.migrated-{archive_ts}")
+    for idx in range(100):
+        cand = base if idx == 0 else canon.with_name(f"{canon.name}.migrated-{archive_ts}-{idx}")
+        if cand.is_symlink():
+            raise LedgerError(f"refusing symlink frontier archive path: {cand}")
+        if not cand.exists():
+            return cand
+    raise LedgerError(f"too many existing migrated frontier archive files for {archive_ts}")
+
+
+def _resolve_migration_origin_server_id(explicit: str | None = None) -> str:
+    """Resolve a non-empty host server_id for carried settling rows so cross-host clock-skew margin (+5 s) always applies."""
+    if explicit is not None:
+        if not _valid_optional_server_id(explicit):
+            raise ValueError("origin_server_id must be a non-empty string without ':'")
+        return explicit
+    bdir = str(Path(__file__).resolve().parent)
+    if bdir not in sys.path:
+        sys.path.insert(0, bdir)
+    try:
+        import ade_fleet_config as afc  # noqa: PLC0415
+
+        cfg = afc.load_fleet_config()
+        local_name = cfg.detect_local_host()
+        host = cfg.host_by_name(local_name) if local_name else None
+        if host and _valid_optional_server_id(host.server_id):
+            return host.server_id
+    except Exception:  # noqa: BLE001 - safe fallback identifier below
+        pass
+    return "migrated-local"
+
+
+def migrate_local_to_nats(
+    path: Path | None = None,
+    *,
+    nats_backend: Any = None,
+    dry_run: bool = False,
+    allow_settling: bool = False,
+    origin_server_id: str | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Safely migrate a host's local frontier ledger (rows/watermarks) into shared NATS CAS state.
+
+    Closes docs/fleet-load-distribution.md §XII.D (`HIGH-3`):
+    - Refuses fail-closed (raises `Refused`) if any `held` reservation or pending `launch_claim` exists locally.
+    - Refuses `settling` rows unless `allow_settling=True` (when allowed, carries them into NATS untouched).
+    - Monotonically merges `reconciled_at` watermarks (`max(remote, local)`) via CAS on `ade.fleet.v1.frontier.ledger`.
+    - Writes the sibling `.nats-mirror.json` and atomically archives the local ledger to
+      `<ledger>.migrated-<YYYYMMDDTHHMMSSZ>` (mode 0600) so NATS mode activates cleanly with zero bricking.
+    """
+    t = time.time() if now is None else float(now)
+    canon = _canonical_ledger_path(path)
+    backend = nats_backend if nats_backend is not None else CoordNatsLedgerBackend()
+
+    with _locked(canon):
+        try:
+            fd = os.open(canon, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        except FileNotFoundError:
+            return {
+                "ok": True,
+                "status": "already_clean",
+                "dry_run": bool(dry_run),
+                "local_ledger": str(canon),
+                "archived_local_path": None,
+                "nats_seq": None,
+                "migrated_rows": [],
+                "merged_watermarks": {},
+                "active_rows_blocking": [],
+            }
+        except OSError as exc:
+            raise LedgerError(f"cannot open local frontier ledger {canon}: {exc.__class__.__name__}") from exc
+
+        try:
+            with os.fdopen(fd, "r", encoding="utf-8") as fh:
+                data = json.loads(fh.read())
+        except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
+            raise LedgerError(f"local frontier ledger {canon} is unreadable ({exc})") from exc
+
+        local_rows, local_wm = _parse_ledger_payload(data, str(canon))
+
+        # Fail closed on any held or pending-launch-claim rows; gate settling rows unless allow_settling=True.
+        held_blocking = [
+            r for r in local_rows
+            if r.get("state") == "held" or r.get("launch_claim") is not None
+        ]
+        if held_blocking:
+            ids = ", ".join(str(r.get("id") or "?") for r in held_blocking)
+            raise Refused(
+                f"refusing migration while {len(held_blocking)} held/in-flight reservation(s) remain active: {ids}"
+            )
+
+        settling_rows = [r for r in local_rows if r.get("state") == "settling"]
+        if settling_rows and not allow_settling:
+            ids = ", ".join(str(r.get("id") or "?") for r in settling_rows)
+            raise Refused(
+                f"refusing migration while {len(settling_rows)} settling row(s) remain ({ids}); "
+                "wait for reconciliation or re-run with --allow-settling to carry them into NATS"
+            )
+        if settling_rows:
+            mig_origin = _resolve_migration_origin_server_id(origin_server_id)
+            stamped_settling: list[dict[str, Any]] = []
+            for r in settling_rows:
+                row_copy = dict(r)
+                if not row_copy.get("origin_server_id"):
+                    row_copy["origin_server_id"] = mig_origin
+                if not row_copy.get("target_server_id"):
+                    row_copy["target_server_id"] = row_copy["origin_server_id"]
+                stamped_settling.append(row_copy)
+            settling_rows = stamped_settling
+
+        archive_ts = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(t))
+        archive_path = _unique_archive_path(canon, archive_ts)
+
+        if dry_run:
+            seq, remote_rec = backend.get()
+            remote_rows, remote_wm = (
+                _parse_ledger_payload(remote_rec, "nats:ade.fleet.v1.frontier.ledger")
+                if remote_rec is not None
+                else ([], {})
+            )
+            by_id = {str(r["id"]): r for r in remote_rows}
+            for r in settling_rows:
+                by_id.setdefault(str(r["id"]), r)
+            merged_wm = dict(remote_wm)
+            for pool, ts_val in local_wm.items():
+                prev = merged_wm.get(pool)
+                if prev is None or ts_val > prev:
+                    merged_wm[pool] = ts_val
+            return {
+                "ok": True,
+                "status": "dry_run",
+                "dry_run": True,
+                "local_ledger": str(canon),
+                "archived_local_path": str(archive_path),
+                "nats_seq": seq,
+                "migrated_rows": [str(r["id"]) for r in settling_rows],
+                "merged_watermarks": merged_wm,
+                "active_rows_blocking": [],
+            }
+
+        # CAS loop merging local watermarks (and optional carried settling rows) into shared NATS ledger.
+        new_seq: int | None = None
+        final_rows: list[dict[str, Any]] = []
+        final_wm: dict[str, float] = {}
+        seq, remote_rec = backend.get()
+        for _attempt in range(NATS_CAS_MAX_RETRIES):
+            remote_rows, remote_wm = (
+                _parse_ledger_payload(remote_rec, "nats:ade.fleet.v1.frontier.ledger")
+                if remote_rec is not None
+                else ([], {})
+            )
+            by_id = {str(r["id"]): r for r in remote_rows}
+            for r in settling_rows:
+                by_id.setdefault(str(r["id"]), r)
+            merged_rows = list(by_id.values())
+            merged_wm = dict(remote_wm)
+            for pool, ts_val in local_wm.items():
+                prev = merged_wm.get(pool)
+                if prev is None or ts_val > prev:
+                    merged_wm[pool] = ts_val
+            if remote_rec is not None and merged_rows == remote_rows and merged_wm == remote_wm:
+                new_seq = seq
+                final_rows = merged_rows
+                final_wm = merged_wm
+                break
+            payload = _build_payload(merged_rows, merged_wm)
+            try:
+                new_seq = backend.cas(seq, payload)
+                final_rows = merged_rows
+                final_wm = merged_wm
+                break
+            except NatsCasConflict as conflict:
+                cur = conflict.current
+                if isinstance(cur, dict) and isinstance(cur.get("seq"), int):
+                    seq = int(cur["seq"])
+                    remote_rec = cur.get("record")
+                else:
+                    seq, remote_rec = backend.get()
+                continue
+        if new_seq is None:
+            raise LedgerError("frontier ledger migration exceeded CAS retry budget")
+
+        _write_nats_mirror(canon, final_rows, final_wm, strict=True)
+        os.replace(canon, archive_path)
+        with contextlib.suppress(OSError):
+            os.chmod(archive_path, 0o600)
+
+        return {
+            "ok": True,
+            "status": "migrated",
+            "dry_run": False,
+            "local_ledger": str(canon),
+            "archived_local_path": str(archive_path),
+            "nats_seq": new_seq,
+            "migrated_rows": [str(r["id"]) for r in settling_rows],
+            "merged_watermarks": final_wm,
+            "active_rows_blocking": [],
+        }
 
 
 def read_state(path: Path | None = None, *, nats_backend: Any = None) -> tuple[list[dict[str, Any]], dict[str, float]]:

@@ -109,7 +109,7 @@ def test_legacy_guard_requires_a_registered_route_for_remote_agents(fleet, monke
     monkeypatch.setattr(send_guard, "paseo_inspect", lambda *_args, **_kw: view.root.fetch_agent)
     decision = send_guard.guard(NEW, env={})
     assert decision.action == "refuse" and decision.server_id == REMOTE
-    assert "use ade-send" in decision.reason
+    assert "use ade-send-registered" in decision.reason
     peer.send_agent_message.assert_not_called()
 
 
@@ -149,7 +149,7 @@ def test_ade_send_cli_reports_acceptance_separately_from_ack(fleet, monkeypatch,
     view, _, remote, peer = fleet
     remote[NEW] = agent(NEW)
     monkeypatch.setenv("PASEO_AGENT_ID", SENDER)
-    main = runpy.run_path(str(BIN / "ade-send"))["main"]
+    main = runpy.run_path(str(BIN / "ade-send-registered"))["main"]
     monkeypatch.setitem(main.__globals__, "Fleet", lambda: view)
     assert main([NEW, "--prompt", "test"]) == 5
     receipt = json.loads(capsys.readouterr().out)

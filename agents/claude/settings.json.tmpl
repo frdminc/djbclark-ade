@@ -255,6 +255,16 @@
         ]
       },
       {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "f=\"$HOME/.claude/hooks/doorbell_inbox_hook.py\"; [ -f \"$f\" ] || exit 0; exec python3 \"$f\"",
+            "timeout": 10
+          }
+        ]
+      },
+      {
         "matcher": "Write|Edit|MultiEdit",
         "hooks": [
           {
@@ -401,7 +411,7 @@
         ]
       },
       {
-        "matcher": "Bash|mcp__.*send_agent_prompt",
+        "matcher": "Bash|mcp__.*send_agent_prompt|mcp__paseo__cancel_agent|mcp__.*respond_to_permission",
         "hooks": [
           {
             "type": "command",

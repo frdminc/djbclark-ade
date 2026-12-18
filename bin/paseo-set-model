@@ -25,8 +25,11 @@ Exit codes: 0 set and verified (or listed), 1 other error, 2 usage, 3 no such ag
 (the app bundle, or PASEO_SET_MODEL_HELPER) does not exist (EX_UNAVAILABLE).
 
 The work runs in Paseo's bundled Electron node through bin/paseo-set-model.mjs (argv list, no
-shell). Env: PASEO_SET_MODEL_HELPER (default: the Paseo Helper binary in /Applications/Paseo.app),
-PASEO_SET_MODEL_CLI_DIST (default: the bundled @getpaseo/cli dist directory inside its app.asar).
+shell). Venice.ai targets (`venice*`, `pi/venice*/*`) are refused by `bin/ade_venice_guard.py`
+unless the caller/target is an exempt Dann agent or `ADE_ALLOW_VENICE=1` is set for that single
+switch (stripped before invoking the helper). Env: PASEO_SET_MODEL_HELPER (default: the Paseo
+Helper binary in /Applications/Paseo.app), PASEO_SET_MODEL_CLI_DIST (default: the bundled
+@getpaseo/cli dist directory inside its app.asar), ADE_ALLOW_VENICE=1 (operator-only single switch).
 """
 from __future__ import annotations
 
@@ -61,6 +64,25 @@ def main(argv: list[str]) -> int:
         pos = [a for a in rest if not a.startswith("--")]
         if len(pos) != 2 or any(f != "--dry-run" for f in flags):
             return usage()
+        bin_dir = str(Path(os.path.realpath(__file__)).parent)
+        if bin_dir not in sys.path:
+            sys.path.insert(0, bin_dir)
+        import ade_venice_guard as vguard  # noqa: PLC0415
+        target_agent, requested_model = pos
+        if vguard.is_venice_target(requested_model) or vguard.is_venice_target("pi", requested_model):
+            cwd_now = vguard.safe_getcwd()
+            allowed, detail = vguard.check_venice_launch(
+                requested_model,
+                env=os.environ,
+                cwds=(cwd_now,) if cwd_now else (),
+                agent_ids=(os.environ.get("PASEO_AGENT_ID"), target_agent),
+                allow_agent_prefix=True,
+            )
+            if not allowed:
+                print(f"paseo-set-model: {detail}", file=sys.stderr)
+                return 1
+            if detail.startswith("operator-approved:"):
+                print(f"paseo-set-model: Venice model switch allowed ({detail})", file=sys.stderr)
         args = ["set", *pos, *flags]
     elif cmd == "autoaccept":
         flags = [a for a in rest if a.startswith("--")]
@@ -84,7 +106,7 @@ def main(argv: list[str]) -> int:
         print(f"paseo-set-model: macOS only: Paseo Helper not found at {helper}; install Paseo.app or set "
               "PASEO_SET_MODEL_HELPER to a Paseo Helper (Electron node) binary", file=sys.stderr)
         return 69
-    env = dict(os.environ)
+    env = {k: v for k, v in os.environ.items() if k != "ADE_ALLOW_VENICE"}
     env["ELECTRON_RUN_AS_NODE"] = "1"
     env["PASEO_NODE_ENV"] = "production"
     env["PASEO_SET_MODEL_CLI_DIST"] = os.environ.get("PASEO_SET_MODEL_CLI_DIST") or DEFAULT_CLI_DIST

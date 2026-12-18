@@ -5,10 +5,11 @@
   "type": "module",
   "description": "Zero-dependency NATS NKey/JWT credential and cloud-agent transport primitives for ADE S9",
   "exports": {
-    "./nkeys": "./nkeys.js"
+    "./nkeys": "./nkeys.js",
+    "./nats-ws": "./nats-ws.js"
   },
   "engines": {
-    "node": ">=22"
+    "node": ">=22.13.0"
   },
   "scripts": {
     "test": "node --test test/*.test.js"

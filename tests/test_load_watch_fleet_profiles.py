@@ -127,12 +127,12 @@ def test_resolve_profile_interactive_vs_headless_and_boost_cap(tmp_path: Path, m
     assert p_big["max_swapins_s"] == 100.0
     assert p_big["gui_hog"] is True
 
-    # mac is headless while bigmac is interactive -> 5.0/core, gui_hog=False, max_agents=10
+    # mac is headless while bigmac is interactive -> 2.0/core, gui_hog=False, max_agents=10
     p_mac = lwf.resolve_profile(host_name="mac", overlay_path=overlay, fleet_state_dir=fstate, tracked_path=tmp_path / "none.toml")
     assert p_mac["profile"] == "headless"
     assert p_mac["interactive"] is False
-    assert p_mac["admit_per_core"] == 5.0
-    assert p_mac["boost_per_core"] == 5.0
+    assert p_mac["admit_per_core"] == 2.0
+    assert p_mac["boost_per_core"] == 2.0
     assert p_mac["max_agents"] == 10
     assert p_mac["gui_hog"] is False
 
@@ -149,8 +149,15 @@ def test_resolve_profile_interactive_vs_headless_and_boost_cap(tmp_path: Path, m
     assert p_big2["profile"] == "headless"
     assert p_big2["admit_per_core"] == 6.0
     assert p_big2["boost_per_core"] == 6.0
+    assert p_big2["load_per_core"] == 6.0
     assert p_big2["max_agents"] == 20
     assert p_big2["gui_hog"] is False
+
+    monkeypatch.setenv("LW_ADMIT_PER_CORE", "5.0")
+    monkeypatch.setenv("LW_LOAD_PER_CORE", "4.0")
+    p_override = lwf.resolve_profile(host_name="bigmac", overlay_path=overlay, fleet_state_dir=fstate, tracked_path=tmp_path / "none.toml")
+    assert p_override["admit_per_core"] == 5.0
+    assert p_override["load_per_core"] == 4.0
 
 
 def test_wake_gap_clamp_and_missing_state_fails_safe_interactive(tmp_path: Path, monkeypatch) -> None:
@@ -588,4 +595,104 @@ def test_wake_clamp_hard_caps_at_wake_clamp_max_s(tmp_path: Path, monkeypatch) -
     st = json.loads((lw_state / "state.json").read_text(encoding="utf-8"))
     assert st["wake_needs_fresh"] is False
     assert st["wake_clamp_until"] == 10300.0
+
+
+def test_read_provider_catalog_cached_splits_comma_separated_modes_and_thinking_options(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Paseo emits `modes` and `thinkingOptions` as comma-separated strings; do not iterate chars."""
+    def fake_paseo_json(_cli: str, args: list[str], **_kw):
+        if args[:1] == ["status"]:
+            return {"serverId": "srv_test", "daemonVersion": "0.19.3"}
+        if args[:2] == ["provider", "ls"]:
+            return [
+                {
+                    "id": "antigravity",
+                    "status": "available",
+                    "modes": "Default, Accept edits, Auto, Plan, Full access",
+                },
+                {
+                    "id": "codex",
+                    "status": "available",
+                    "availableModes": [{"id": "default"}, {"id": "full-access"}],
+                },
+                {
+                    "id": "pi",
+                    "status": "available",
+                    "modes": "",
+                },
+            ]
+        if args[:3] == ["provider", "models", "antigravity"]:
+            return [
+                {
+                    "id": "gemini-4-neon",
+                    "thinkingOptionIds": ["low", "medium", "high"],
+                    "thinkingOptions": "low, medium, high",
+                },
+                {
+                    "id": "gemini-4-carbon",
+                    "thinkingOptionIds": [],
+                    "thinkingOptions": "low, high, xhigh",
+                },
+            ]
+        if args[:3] == ["provider", "models", "codex"]:
+            return [{"id": "gpt-6.2-sol", "thinkingOptions": [{"id": "medium"}, {"id": "high"}]}]
+        if args[:3] == ["provider", "models", "pi"]:
+            return []
+        return None
+
+    monkeypatch.setattr(lwf, "_paseo_json", fake_paseo_json)
+    cat = lwf.read_provider_catalog_cached(tmp_path, now_ts=1000.0)
+
+    assert cat["provider_catalogs"]["antigravity"]["modes"] == [
+        "Default",
+        "Accept edits",
+        "Auto",
+        "Plan",
+        "Full access",
+    ]
+    assert cat["provider_catalogs"]["antigravity"]["thinking_options"] == [
+        "high",
+        "low",
+        "medium",
+        "xhigh",
+    ]
+    assert cat["provider_catalogs"]["codex"]["modes"] == ["default", "full-access"]
+    assert cat["provider_catalogs"]["codex"]["thinking_options"] == ["high", "medium"]
+    assert cat["provider_catalogs"]["pi"]["modes"] == []
+
+
+def test_scan_warm_repos_and_beacon_inclusion(tmp_path: Path) -> None:
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "djbclark-ade" / ".git").mkdir(parents=True)
+    (src / "tendcf" / ".git").mkdir(parents=True)
+    (src / "tendcf-slice-wt" / ".git").mkdir(parents=True)  # excluded *-wt worktree
+    (src / "plain-dir").mkdir()  # no .git -> excluded
+    (src / ".hidden" / ".git").mkdir(parents=True)  # hidden -> excluded
+
+    repos = lwf.scan_warm_repos(["~/src"], home=tmp_path)
+    assert repos == ["djbclark-ade", "tendcf"]
+
+    beacon = lwf.build_beacon(
+        profile={"host": "bigmac", "profile": "headless", "interactive": False, "max_agents": 16, "host_entry": {"repo_roots": ["~/src"]}},
+        load1=1.0,
+        cores=10,
+        mem_total_mb=65536.0,
+        mem_avail_mb=32000.0,
+        churn_pages_s=0.0,
+        pageins_s=0.0,
+        swapins_s=0.0,
+        running_agents=1,
+        reserved_agents=0,
+        active_frontier_agents=[],
+        catalog={},
+        cgroup_mem=None,
+        power={"on_ac_power": True, "battery_pct": 100},
+        now_ts=1_700_000_000.0,
+        home=tmp_path,
+    )
+    assert beacon["warm_repos"] == ["djbclark-ade", "tendcf"]
+
+
 

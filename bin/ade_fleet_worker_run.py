@@ -579,12 +579,28 @@ def launch_remote(
             "remote frontier launch requires both local and target server_id in fleet config (failing closed)"
         )
 
-    # 3. For frontier slices: claim launch_claim atomically on shared NATS ledger BEFORE SSHing!
+    # 3. Publish two-phase anti-herd `launching` lease onto disjoint ADE_FLEET_LEASES_V1 before provisioning.
+    launch_lease: Any = None
+    try:
+        import ade_fleet_state as _fs  # noqa: PLC0415
+
+        launch_lease = _fs.ActiveLaunchLease(
+            host=target_host,
+            caller_host=local_host,
+            slice_name=slice_name,
+        )
+        launch_lease.start()
+    except Exception:  # noqa: BLE001 - anti-herd leases are best-effort
+        launch_lease = None
+
+    # 3b. For frontier slices: claim launch_claim atomically on shared NATS ledger BEFORE SSHing!
     frontier_claim_token: str | None = None
     frontier_holder = lead
     led = None
     if frontier_plan is not None:
         if frontier_modules_fn is None:
+            if launch_lease is not None:
+                launch_lease.release_pre_spawn()
             raise RuntimeError("frontier_modules_fn required for remote frontier launch")
         led, _ = frontier_modules_fn()
         if (
@@ -593,6 +609,8 @@ def launch_remote(
             and hasattr(led, "_resolve_nats_backend")
             and led._resolve_nats_backend(None, None) is None
         ):
+            if launch_lease is not None:
+                launch_lease.release_pre_spawn()
             raise RuntimeError(
                 "remote frontier launch requires shared NATS frontier ledger (set ADE_FLEET_FRONTIER_NATS=1); failing closed"
             )
@@ -608,11 +626,15 @@ def launch_remote(
                 target_server_id=target_server_id,
             )
         except Exception as exc:  # noqa: BLE001 - turn Refused/LedgerError into clean Refused via RuntimeError
+            if launch_lease is not None:
+                launch_lease.release_pre_spawn()
             raise RuntimeError(f"could not claim frontier reservation {frontier_plan.reservation_id!r}: {exc}") from exc
         frontier_claim_token = token
         frontier_holder = str(claimed["holder"])
 
     def _release_pre_spawn_claim() -> None:
+        if launch_lease is not None:
+            launch_lease.release_pre_spawn()
         if frontier_claim_token and frontier_plan is not None and led is not None:
             try:
                 led.unclaim_launch(frontier_plan.reservation_id, claim_token=frontier_claim_token)
@@ -631,6 +653,8 @@ def launch_remote(
             sys.stderr.write(f"ade-worker-run: target host {target_host} busy (rc 75): {admit_err}\n")
             return 75, None
         raise RuntimeError(f"target host {target_host} admission failed: {admit_err}")
+    if launch_lease is not None and admit_res_id:
+        launch_lease.bind_admit_reservation(admit_res_id)
 
     try:
         # 5. Provision clean repo + collision-free worktree + --ownerless claim on target host.
@@ -737,6 +761,8 @@ def launch_remote(
         try:
             run_r = _ssh_run(ssh_target, remote_argv, input_bytes=remote_brief.encode("utf-8"), timeout=330.0)
         except subprocess.TimeoutExpired as exc:
+            if launch_lease is not None:
+                launch_lease.stop_uncertain()
             partial_out = (exc.output or b"").decode("utf-8", errors="replace").strip() if isinstance(exc.output, bytes) else str(exc.output or "").strip()
             partial_err = (exc.stderr or b"").decode("utf-8", errors="replace").strip() if isinstance(exc.stderr, bytes) else str(exc.stderr or "").strip()
             detail = (partial_out or partial_err)[:300]
@@ -747,6 +773,8 @@ def launch_remote(
                 + recover_suffix
             ) from exc
         except OSError as exc:
+            if launch_lease is not None:
+                launch_lease.stop_uncertain()
             raise RuntimeError(
                 f"remote ade-worker-run SSH error on {target_host} (worker launch state uncertain): {exc}{recover_suffix}"
             ) from exc
@@ -755,6 +783,8 @@ def launch_remote(
         if run_err:
             sys.stderr.write(run_err + ("\n" if not run_err.endswith("\n") else ""))
         if run_r.returncode != 0:
+            if launch_lease is not None:
+                launch_lease.stop_uncertain()
             raise RuntimeError(
                 f"remote ade-worker-run on {target_host} failed (rc {run_r.returncode}): {(run_out or run_err)[:300]}{recover_suffix}"
             )
@@ -763,8 +793,19 @@ def launch_remote(
             lines = [ln for ln in run_out.splitlines() if ln.strip()]
             res = json.loads(lines[-1])
         except (IndexError, ValueError) as exc:
+            if launch_lease is not None:
+                launch_lease.stop_uncertain()
             raise RuntimeError(f"remote ade-worker-run on {target_host} printed non-JSON: {run_out[:200]}") from exc
+        if launch_lease is not None:
+            if isinstance(res, dict) and isinstance(res.get("agentId"), str) and res["agentId"].strip():
+                raw_ts = res.get("spawnedAtMs")
+                spawned_ms = int(raw_ts) if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) else None
+                launch_lease.mark_spawned(res["agentId"].strip(), spawned_at_ms=spawned_ms)
+            else:
+                launch_lease.stop_uncertain()
     finally:
+        if launch_lease is not None:
+            launch_lease.stop_uncertain()
         _release_remote_admit(ssh_target, admit_res_id)
 
     # 8. Materialize local mirror sidecar `<localDonePath>.remote.json` + local stub + detached sync watcher.

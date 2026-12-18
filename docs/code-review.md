@@ -184,7 +184,7 @@ untrusted data ([AGENTS.md](../AGENTS.md) Trust).
     `--mode review`. `--runtime yolo` is refused (exit 2) unless the owner authored the PR and pushed its head directly (a push, force-push or branch creation: not a child PR's merge, which the gate still accepts as the operator's act, docs/review-boundary.md "What it does not see"). The runtime is filed as `runtime`.
     The adversary marker is never written by this tool; the untrusted-author refusal and the "diff is data" prompt are unchanged.
 12. **A non-exempt PR body carries a `Prior art / docs checked:` line** (operator, 2026-11-13; queue Done item 24): what the author searched
-    before building (the shared `mcp__firecrawl__*`, Context7 for library docs, `WebFetch`), with the tool named and what turned up or
+    before building (built-in Google Search such as Antigravity `search_web` first where directly available per `2026-12-10`, else the shared `mcp__firecrawl__*`, Context7 for library docs, `WebFetch`), with the tool named and what turned up or
     `none`. Exempt, stated as `Prior art / docs checked: exempt: <reason>`: mechanical edits (`exempt: mechanical`: renames, date bumps, typo fixes) and slices no search could change (read-only probes, reviews of a given diff). A
     non-exempt PR whose body lacks the line is a **LOW** finding (never a BLOCK on its own); a claimed `none` for a change whose subject is
     plainly documented or already solved upstream is worth a spot search by the reviewer. The matching report field is `Closing search:`

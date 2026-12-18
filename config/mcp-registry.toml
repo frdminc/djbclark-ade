@@ -49,6 +49,18 @@ measured_at = "2026-11-21"
 usage_30d = { claude_calls = 1822, claude_sessions = 149, codex_calls = 495, codex_sessions = 30 }
 
 [[server]]
+id = "greptile"
+transport = "local-http"
+url = "http://127.0.0.1:18808/mcp"
+owner = "launchd:com.djbclark.greptile-mcp"
+state = "shared-safe"
+auth = { kind = "none", keys = ["GREPTILE_API_KEY"], store = "sudo-secretspec" }
+capabilities = ["code-review", "pr-reviews", "greptile", "knowledge-base", "custom-rules", "analytics"]
+expected = { claude = "user", codex = "user", cursor-agent = "user", gemini = "user" }
+doc = "https://greptile.com/docs/mcp"
+notes = "Shared loopback proxy (site-public-djbclark/bin/greptile-mcp-proxy) exposing 18 Greptile MCP tools (8 PR/review + 10 zero-credit Pro read tools for repos, custom rules, KB, and analytics); GREPTILE_API_KEY stays in sudo-secretspec. Registered in claude, codex, agy (gemini), and cursor."
+
+[[server]]
 id = "graft"
 transport = "stdio"
 command = "graft"
@@ -155,10 +167,10 @@ owner = "app:ExtraBar.app"
 state = "per-session"
 auth = { kind = "none", keys = [], store = "none" }
 capabilities = ["macos-menubar"]
-expected = { claude = "on-demand", codex = "on-demand", cursor-agent = "on-demand" }
-on_demand = "ade-worker-run --mcp extrabar (or claude --mcp-config '{\"mcpServers\":{\"extrabar\":{\"type\":\"stdio\",\"command\":\"/Applications/ExtraBar.app/Contents/Helpers/extrabar-mcp\",\"args\":[]}}}')"
+expected = { claude = "on-demand", codex = "on-demand", cursor-agent = "on-demand", pi = "on-demand" }
+on_demand = "ade-worker-run --mcp extrabar (or claude --mcp-config '{\"mcpServers\":{\"extrabar\":{\"type\":\"stdio\",\"command\":\"/Applications/ExtraBar.app/Contents/Helpers/extrabar-mcp\",\"args\":[]}}}'); pi: entry kept in ~/.pi/agent/mcp.json with enabled=false, enable per session with /mcp"
 doc = "docs/mcp-on-demand.md#21-todays-inventory"
-notes = "Thin stdio helper for ExtraBar.app menu-bar control. On demand only since 2026-12-05: one process per client session (26 alive, about 3 load per core) and 0 calls in 30 days. The ExtraBar.app Claude desktop extension is an app setting, not wired here."
+notes = "Thin stdio helper for ExtraBar.app menu-bar control. On demand only since 2026-12-05: one process per client session (26 alive, about 3 load per core) and 0 calls in 30 days. The ExtraBar.app Claude desktop extension is an app setting, not wired here. 2026-12-08: found still live in Pi by a /loose audit (the sweep named Claude, Codex and Cursor only); the Pi entry now carries enabled=false and a session enables it with /mcp, so pi joins expected=on-demand even though the doctor cannot read Pi's config yet."
 
 [server.measured]
 footprint_mb = 5
@@ -525,4 +537,4 @@ capabilities = ["rex-docs", "rex-changelog", "rex-discord-threads"]
 expected = {}
 footprint_label = "0"
 doc = "https://www.superlogical.com/rex/docs/community/community-mcp"
-notes = "Official Superlogical read-only community MCP (Rex docs, changelog, Discord threads). Blocked until djbclark joins the Rex Discord (invite requested 2026-12-05 via the docs form). Not yet configured in any client (add a Pi expected state once sign-in works): pi mcp login superlogical. Added 2026-12-05."
+notes = "Official Superlogical read-only community MCP (Rex docs, changelog, Discord threads). Blocked until djbclark joins the Rex Discord (invite requested 2026-12-05 via the docs form). Defined in Pi's ~/.pi/agent/mcp.json since 2026-12-05 but not signed in (`pi mcp login superlogical`), so not yet usable in any client; no expected state yet (add a Pi one once sign-in works). Added 2026-12-05."

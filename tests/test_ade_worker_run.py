@@ -2265,7 +2265,7 @@ def test_the_footer_path_never_names_the_worktree(env, tmp_path):
     _shutil.copytree(ROOT / "config", wt / "config")
     for f in (
         "ade-worker-run", "ade_ws_names.py", "ade_lead_succession.py", "ade_claims.py", "ade_mcp_on_demand.py",
-        "ade_no_report.py", "ade_herdr_lead.py", "ade_frontier_reservations.py", "route_agent.py",
+        "ade_no_report.py", "ade_herdr_lead.py", "ade_venice_guard.py", "ade_frontier_reservations.py", "route_agent.py",
         "ade_config.py", "ade_gates.py", "model_family.py", "model_tiers.py", "ade_install_catalog.py",
     ):
         (wt / "bin" / f).write_text((ROOT / "bin" / f).read_text())
@@ -4128,6 +4128,32 @@ def _write_ledger_row(ledger_path: Path, *, rid: str = "fr-test-01", pool: str =
     ledger_path.parent.mkdir(parents=True, exist_ok=True)
     ledger_path.write_text(json.dumps({"schema": 1, "r": [row]}))
     return row
+
+
+@pytest.mark.parametrize("provider", ["hermes", "hermes-djbclark-ade"])
+def test_hermes_lead_providers_are_refused_for_workers(tmp_path, monkeypatch, provider):
+    _, run, calls = _frontier_launch_env(tmp_path, monkeypatch)
+    result = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--",
+                 "--provider", f"{provider}/anthropic:claude-opus-5-5", "--no-wait", "Review PR")
+    assert result.returncode == 1
+    assert "Hermes providers are reserved for repo leads" in result.stderr
+    assert calls() == []
+
+
+@pytest.mark.parametrize("provider_args", [
+    ["--provider", "Hermes /anthropic:claude-opus-5-5"],
+    ["--provider=Hermes-djbclark-ade\t/anthropic:claude-opus-5-5"],
+    ["--provider", "codex/model with space"],
+    ["--provider", "codex/model\n"],
+    ["--provider", "Hermes\ufeff/model"],
+])
+def test_provider_whitespace_is_refused_before_worker_launch(tmp_path, monkeypatch, provider_args):
+    _, run, calls = _frontier_launch_env(tmp_path, monkeypatch)
+    result = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--",
+                 *provider_args, "--no-wait", "Review PR")
+    assert result.returncode == 1
+    assert "--provider must not contain whitespace" in result.stderr
+    assert calls() == []
 
 
 def test_frontier_label_without_reservation_is_refused_with_exact_reserve_command(tmp_path, monkeypatch):

@@ -15,6 +15,15 @@ from pathlib import Path
 import pytest
 
 HOOK = Path(__file__).resolve().parent.parent / "claude" / "hooks" / "bash_habits_gate.py"
+PLATFORM_ENV = "BASH_HABITS_PLATFORM"
+
+
+@pytest.fixture(autouse=True)
+def _pretend_macos(monkeypatch):
+    """The BSD-vs-GNU rules (bare `sed`, GNU-only options on BSD tools) hold on macOS only. Pin the platform so the suite means
+    the same on Linux CI; the `linux` tests at the end of this file override it. Every env dict built from `os.environ` after
+    this fixture (also the ones inside other fixtures) carries it into the hook subprocess."""
+    monkeypatch.setenv(PLATFORM_ENV, "darwin")
 
 
 def run(command, tool="Bash", env=None):
@@ -1288,46 +1297,46 @@ def test_gs02_backtick_or_dollar_paren_in_a_double_quoted_send_argument_is_denie
 
 
 @pytest.mark.parametrize("command", [
-    "paseo send ab 'see `foo` call'",
-    "paseo send ab 'x $(date)'",
-    'paseo send ab "plain text, no substitution"',
-    'paseo send ab "$LEAD"',
-    'paseo send ab "price is \\$5 and \\`quoted\\`"',
-    'paseo send ab "\\$(not run)"',
-    'paseo send ab "it\'s fine"',
-    'echo "`date`"; paseo send ab ok',
+    "paseo send --behavior queue ab 'see `foo` call'",
+    "paseo send --behavior queue ab 'x $(date)'",
+    'paseo send --behavior queue ab "plain text, no substitution"',
+    'paseo send --behavior queue ab "$LEAD"',
+    'paseo send --behavior queue ab "price is \\$5 and \\`quoted\\`"',
+    'paseo send --behavior queue ab "\\$(not run)"',
+    'paseo send --behavior queue ab "it\'s fine"',
+    'echo "`date`"; paseo send --behavior queue ab ok',
     'echo "paseo send `x`"',
     'git commit -m "paseo send `x`"',
     'rg "paseo send `x`" docs',
-    "paseo send ab --prompt-file /tmp/m.txt",
-    'paseo send ab "retry in $((n*2)) s"',                       # arithmetic runs no command
-    'paseo send ab "$(( (a+(b)) * 2 ))"',
+    "paseo send --behavior queue ab --prompt-file /tmp/m.txt",
+    'paseo send --behavior queue ab "retry in $((n*2)) s"',                       # arithmetic runs no command
+    'paseo send --behavior queue ab "$(( (a+(b)) * 2 ))"',
     'echo paseo send "$(date)"',                                  # only prints text
     'printf "%s\\n" paseo send "`x`"',
-    'paseo send ${LEAD} ok; echo "`date`"',
-    'r=$(paseo send --json ab ok); echo "`date`"',
+    'paseo send --behavior queue ${LEAD} ok; echo "`date`"',
+    'r=$(paseo send --behavior queue --json ab ok); echo "`date`"',
     'echo $(echo send "`x`")',
-    '(paseo send ab ok)',
+    '(paseo send --behavior queue ab ok)',
     'paseo agent inspect "$(cat /tmp/id)" --json',
     'paseo run "`x`" --name a',
-    "cat > /tmp/m.txt <<'EOF'\nsee `foo` and $(bar)\nEOF\npaseo send ab --prompt-file /tmp/m.txt",
+    "cat > /tmp/m.txt <<'EOF'\nsee `foo` and $(bar)\nEOF\npaseo send --behavior queue ab --prompt-file /tmp/m.txt",
     "# paseo send ab \"`x`\"\necho ok",
     'echo "unterminated paseo send ab "`x`',
     'paseo run --name send "`x`"',                  # `send` appears, but the verb is `run`
-    'X="$(date)" paseo send ab ok',                  # before the verb: not an argument of the send
+    'X="$(date)" paseo send --behavior queue ab ok',                  # before the verb: not an argument of the send
     "cat <<'EOF'\npaseo send ab \"`x`\"\nEOF",        # a heredoc body is data
-    'paseo send ab ok; echo "`date`"',               # the substitution belongs to the next command
-    'paseo send ab ok && echo "$(date)"',
-    'paseo send ab ok | cat "`x`"',
-    '(paseo send ab ok) ; echo "`x`"',
+    'paseo send --behavior queue ab ok; echo "`date`"',               # the substitution belongs to the next command
+    'paseo send --behavior queue ab ok && echo "$(date)"',
+    'paseo send --behavior queue ab ok | cat "`x`"',
+    '(paseo send --behavior queue ab ok) ; echo "`x`"',
     'ls paseo send "$(date)"',                      # Codex P2 r4575540749: `paseo` is data for `ls`, not the command word
     "printf '%s\\n' paseo send \"$(date)\"",
     'rg -e relay.py "$(printf pattern)" docs',
     'cmd paseo send "`x`"',
     'A=1 ls paseo send "`x`"',
-    'echo {a,b} "`x`"; paseo send ab ok',           # a brace word is not a group
+    'echo {a,b} "`x`"; paseo send --behavior queue ab ok',           # a brace word is not a group
     'echo x) paseo send "`y`"',                     # gs-03: `echo` is not a sender, whatever follows
-    'f) paseo send ab ok',                          # a case-arm pattern word, nothing to run
+    'f) paseo send --behavior queue ab ok',                          # a case-arm pattern word, nothing to run
     'ssh host ls paseo "`x`"',                      # no `send` verb
     '{paseo} ls "`x`"',
 ])
@@ -2895,3 +2904,144 @@ def test_words_splits_a_glued_brace_except_in_options_and_assignments():
     assert gate.words("open{,} .") == ["open", ",}", "."]
     assert gate.words("xargs --replace={} open {}") == ["xargs", "--replace={}", "open", "}"]
     assert gate.words("A={} open x") == ["A={}", "open", "x"]
+
+
+def test_claude_requires_an_explicit_paseo_send_behavior():
+    result = run("paseo agent send -- target report")
+    assert result["permissionDecision"] == "deny"
+    assert "explicit `--behavior queue`" in result["permissionDecisionReason"]
+    assert not denied("paseo agent send --behavior queue -- target report")
+    assert not denied("paseo agent send target --prompt '' --behavior=queue")
+    assert not denied("paseo agent send --prompt '|' target --behavior=queue")
+    assert not denied("echo paseo agent send -- target report")
+    assert not denied("env ls paseo agent send -- target report")
+    assert not denied("timeout 1 printf '%s' paseo send note")
+    assert denied("timeout 1 paseo send -- target report")
+    assert not denied("timeout 1 paseo send --behavior queue -- target report")
+    assert denied("script -q /dev/null paseo send -- target report")
+    assert denied("deadline run --budget 1m --owner test-owner -- paseo send -- target report")
+    assert not denied("script -q /dev/null printf paseo send note")
+    assert denied(">paseo.log paseo send -- target report")
+    assert denied("2>&1 paseo send -- target report")
+    assert denied("watch -n 1 'paseo send -- target report'")
+    assert not denied("watch -n 1 'printf paseo send note'")
+    assert not denied("watch --exec printf paseo send note")
+    assert run("paseo send -- target report", tool="Read") is None
+
+
+@pytest.mark.parametrize("use_fork", [True, False])
+def test_missing_paseo_parser_does_not_block_other_bash_commands(tmp_path, use_fork):
+    hook = shutil.copyfile(HOOK, tmp_path / HOOK.name)
+    argv = [sys.executable, "-E", str(hook)]
+    if not use_fork:
+        driver = ("import os, runpy, sys; "
+                  "hasattr(os, 'fork') and delattr(os, 'fork'); "
+                  "runpy.run_path(sys.argv.pop(1), run_name='__main__')")
+        argv = [sys.executable, "-E", "-c", driver, str(hook)]
+
+    for command, expects_deny in (
+        ("echo paseo", False),
+        ("echo paseo send target report", False),
+        ("paseo agent inspect target", False),
+        ("paseo agent send -- target report", True),
+    ):
+        payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": command}})
+        result = subprocess.run(argv, input=payload, cwd=tmp_path, capture_output=True, text=True, timeout=30)
+        assert result.returncode == 0, result.stderr
+        if expects_deny:
+            decision = json.loads(result.stdout)["hookSpecificOutput"]
+            assert decision["permissionDecision"] == "deny"
+            assert "could not load archived_send_gate.py" in decision["permissionDecisionReason"]
+        else:
+            assert result.stdout == ""
+
+
+# --- Linux host (2026-12-17): the tools are GNU, so the BSD rules stand down; every other rule stays ---
+
+@pytest.fixture
+def linux_host(monkeypatch):
+    monkeypatch.setenv(PLATFORM_ENV, "linux")
+
+
+@pytest.mark.parametrize("command", [
+    "stat -c '%y' f",
+    "stat -c '%y %n' f",
+    "ls -la --time-style=+%H:%M:%S f",
+    "ls --time-style=+%H f",
+    "sed -n 1p f",
+    "sed -i 's/a/b/' f",
+    "cat f | sed -n 1p",
+    "date -d yesterday",
+    "chmod --reference=a b",
+    "head -n -3 f",
+    "find . -printf '%p\\n'",
+    "ls | xargs -d x rm",
+    "ls | xargs -r sed -i 's/a/b/'",
+])
+def test_linux_host_passes_gnu_commands_untouched(command, linux_host):
+    assert run(command) is None
+
+
+def test_linux_host_never_rewrites_sed_or_names_a_g_tool(linux_host, gsed_path):
+    for env in gsed_path.values():
+        assert rewritten("sed -n 1p f", env) is None
+        assert rewritten("stat -c '%y' f", env) is None
+        assert rewritten("chmod --reference=a b; sed -i s/a/b/ f", env) is None
+
+
+def test_linux_host_still_denies_a_filter_status_read_as_the_commands(linux_host):
+    out = run("git merge --ff-only x | tail -2 && git push")
+    assert out and out["permissionDecision"] == "deny"
+    assert "tail" in out["permissionDecisionReason"]
+    assert denied("stat -c '%y' f | head -1 && echo ok")      # a GNU command is fine, the pipe-status mistake is not
+
+
+def test_linux_host_still_denies_other_non_bsd_rules(linux_host):
+    out = run("echo ===; next")
+    assert out and out["permissionDecision"] == "deny"        # zsh `=word`, not a BSD tool matter
+    assert denied("grep -rl foo src")                         # a recursive grep walks every file on any OS
+
+
+@pytest.mark.parametrize("command", [
+    "open -a Quicksilver",
+    "open https://example.com",
+    "/usr/bin/open x",
+    "sudo open x",
+    "ls | xargs open",
+    "x=$(open -g y)",
+])
+def test_linux_host_leaves_bare_open_alone(command, linux_host):
+    """`open-clean` is macOS only (it exits 2 elsewhere), so a bare `open` is neither denied nor rewritten on Linux."""
+    assert run(command) is None
+
+
+def test_linux_host_never_rewrites_open_to_open_clean(linux_host):
+    assert run("echo a; open -a Foo") is None
+
+
+def test_darwin_host_still_denies_bare_open():
+    """The autouse fixture pins darwin: the same commands the Linux test lets through stay denied or rewritten."""
+    for command in ("open -a Quicksilver", "/usr/bin/open x", "ls | xargs open"):
+        out = run(command)
+        assert out and ("open-clean" in out.get("permissionDecisionReason", "")
+                        or "open-clean" in out.get("updatedInput", {}).get("command", ""))
+
+
+def test_platform_helper_follows_the_override_then_sys_platform(monkeypatch):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("bash_habits_gate_platform", HOOK)
+    gate = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gate)
+    monkeypatch.setenv(PLATFORM_ENV, "linux")
+    assert gate._bsd_userland() is False
+    assert gate.gnu_only("stat", ["-c", "%y", "f"]) is None
+    assert gate.plan_fixes("sed -n 1p f").command is None
+    assert gate.bare_open("open -a X") is False
+    monkeypatch.setenv(PLATFORM_ENV, "darwin")
+    assert gate._bsd_userland() is True
+    assert gate.bare_open("open -a X") is True
+    assert gate.gnu_only("stat", ["-c", "%y", "f"]) == "-c"
+    monkeypatch.setenv(PLATFORM_ENV, "bogus")                 # an unknown value is ignored
+    assert gate._bsd_userland() is (sys.platform == "darwin")
+    monkeypatch.delenv(PLATFORM_ENV)
+    assert gate._bsd_userland() is (sys.platform == "darwin")

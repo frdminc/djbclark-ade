@@ -40,16 +40,16 @@ FAKE_PASEO = textwrap.dedent('''\
         print(open(d + "/usage.json").read())
     elif sys.argv[1:3] == ["agent", "inspect"]:  # the archived-send guard (ls-02): a file per agent makes it known
         path = d + "/inspect_" + sys.argv[3] + ".json"
-        if not os.path.exists(path):
-            print("Agent not found: " + sys.argv[3], file=sys.stderr)
-            sys.exit(1)
-        print(open(path).read())
+        if os.path.exists(path):
+            print(open(path).read())
+        else:
+            print(json.dumps({"Id": sys.argv[3], "Archived": False, "PendingPermissions": []}))
     elif sys.argv[1] == "send":
         lead = sys.argv[sys.argv.index("--") + 1]
         if os.path.exists(d + "/send_fail_" + lead):
             print("boom", file=sys.stderr)
             sys.exit(2)
-        print('{"status": "sent"}')
+        print('{"status": "queued"}')
 ''')
 FAKE_SCHED = textwrap.dedent('''\
     #!/usr/bin/env python3
@@ -358,7 +358,7 @@ def test_fire_messages_each_lead_pings_once_and_disarms(fw, tmp_path):
     r = fw.run("fire", now=due)
     assert r.returncode == 0, r.stderr
     sends = [x for x in fw.calls("paseo") if x[0] == "send"]
-    assert [s[:3] for s in sends] == [["send", "--json", "--no-wait"]] * 2
+    assert [s[:5] for s in sends] == [["send", "--json", "--no-wait", "--behavior", "queue"]] * 2
     by_lead = {s[s.index("--") + 1]: s[-1] for s in sends}
     assert set(by_lead) == {LEAD, LEAD2}
     assert a in by_lead[LEAD] and b in by_lead[LEAD] and closed not in by_lead[LEAD] and c not in by_lead[LEAD]
@@ -410,7 +410,7 @@ def test_fire_reports_a_lead_that_could_not_be_reached(fw):
     assert r.returncode == 1
     assert fw.calls("ping") == [["djbclark-ade: Fable window reset, 2 items queued; 1 lead(s) not reached"]]
     report = json.loads(r.stdout.splitlines()[-1])
-    assert report["leads"][LEAD]["status"] == "sent" and report["leads"][LEAD2]["status"].startswith("no status")
+    assert report["leads"][LEAD]["status"] == "queued" and report["leads"][LEAD2]["status"].startswith("no status")
     assert not (fw.state / "wake.json").exists()
 
 
@@ -603,13 +603,23 @@ def test_fire_refuses_a_lead_that_is_archived_and_sends_to_the_live_one(fw):
     fw.add("alpha", LEAD)
     fw.add("beta", LEAD2)
     (fw.dir / f"inspect_{LEAD}.json").write_text(json.dumps({"Id": LEAD, "Archived": True}))
-    (fw.dir / f"inspect_{LEAD2}.json").write_text(json.dumps({"Id": LEAD2, "Archived": False}))
+    (fw.dir / f"inspect_{LEAD2}.json").write_text(json.dumps({"Id": LEAD2, "Archived": False, "PendingPermissions": []}))
     due = datetime.fromisoformat(arm(fw)["fire_at"]).timestamp()
     r = fw.run("fire", now=due)
     targets = [x[x.index("--") + 1] for x in fw.calls("paseo") if x[0] == "send"]
     assert targets == [LEAD2], r.stderr
     report = json.loads(r.stdout.splitlines()[-1])
     assert report["leads"][LEAD]["status"] == "refused" and "archived" in report["leads"][LEAD]["error"]
+
+
+@pytest.mark.parametrize("permissions", [None, [{"id": "card"}]])
+def test_fire_refuses_unconfirmed_permission_state(fw, permissions):
+    fw.add()
+    (fw.dir / f"inspect_{LEAD}.json").write_text(json.dumps(
+        {"Id": LEAD, "Archived": False, "PendingPermissions": permissions}))
+    result = fw.run("fire", "--force")
+    assert result.returncode == 1
+    assert not [call for call in fw.calls("paseo") if call[0] == "send"]
 
 
 def test_fire_sends_a_prefix_filed_lead_to_its_successor(fw, tmp_path):
@@ -625,7 +635,7 @@ def test_fire_sends_a_prefix_filed_lead_to_its_successor(fw, tmp_path):
     prefix = LEAD[:8]
     fw.add("alpha", prefix)
     (fw.dir / f"inspect_{prefix}.json").write_text(json.dumps({"Id": LEAD, "Archived": True}))
-    (fw.dir / f"inspect_{new}.json").write_text(json.dumps({"Id": new, "Archived": False}))
+    (fw.dir / f"inspect_{new}.json").write_text(json.dumps({"Id": new, "Archived": False, "PendingPermissions": []}))
     due = datetime.fromisoformat(arm(fw)["fire_at"]).timestamp()
     r = fw.run("fire", now=due)
     assert [x[x.index("--") + 1] for x in fw.calls("paseo") if x[0] == "send"] == [new], r.stderr

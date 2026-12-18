@@ -346,16 +346,27 @@ an existing permanent row of the same mode (a new reason or note) stay ungated; 
 
 ```bash
 ~/src/djbclark-ade/bin/load-watch ci decide /absolute/worktree local "Small offline focused checks; full matrix on GitHub"
-~/ops/site-private/bin/bgrun bin/pytest -q tests/test_go_context_plugin.py
+~/.local/bin/bgrun bin/pytest -q tests/test_go_context_plugin.py
 # Hook suites share a module basename: run separately to avoid import collisions.
-~/ops/site-private/bin/bgrun bin/pytest -q tests/test_context_size_nudge.py
-~/ops/site-private/bin/bgrun bin/pytest -q claude/hooks/handoff-tools/tests/test_context_size_nudge.py
+~/.local/bin/bgrun bin/pytest -q tests/test_context_size_nudge.py
+~/.local/bin/bgrun bin/pytest -q claude/hooks/handoff-tools/tests/test_context_size_nudge.py
 ```
+
+### Linux hosts without `sudo-ask` default to `ci` (operator ruling, 2026-12-17)
+
+`sudo-ask` (Allow dialog + Touch ID) is Mac-only, so a host that is not macOS and has no `sudo-ask` (not on `PATH`, not at
+`~/.local/bin/sudo-ask`; for example `vps-hub`) can never record `local` or `pending`. There an undecided directory counts as
+decided `ci` (implicit, reason "linux host without sudo-ask: CI-first by default (operator 2026-12-17)"): `load-watch ci check DIR`
+prints `ci`, the reason and the key `implicit:DIR`, and `load-watch ci status DIR [--json]` labels it `source: implicit`
+(`explicit` for a recorded row, `none` for undecided). `bgrun` then takes its normal `ci` path (a full build goes to CI, a targeted
+run stays here) and no longer prints the `local` / `approve-local` Touch ID hints, so agents need not hand-record `ci` per worktree.
+An explicit recorded row (`ci` with a real CI command, or a hand-written `local`) still wins; `ci decide DIR local|pending` there exits 1
+and says CI is the default; macOS and any host with `sudo-ask` are unchanged. `LW_LINUX_CI_DEFAULT=1|0` forces the default on or off (tests).
 
 ### macOS CI fallback (operator ruling, 2026-11-12)
 
 CI remains first. A macOS job that is especially slow on CI, or failed/was cancelled,
-may run locally through `~/ops/site-private-djbclark/bin/bgrun` only at 1-minute
+may run locally through `~/.local/bin/bgrun` only at 1-minute
 machine load <=16 **and** without host memory pressure. Linux/other heavy jobs stay on CI;
 a macOS PR leg still requires an explicit request. Slots and parallelism caps remain in force.
 
@@ -399,7 +410,7 @@ and arguments when `BG_CI_JOB` is unset. The fallback is evaluated per invocatio
 
 ```bash
 ~/src/djbclark-ade/bin/load-watch ci record /absolute/worktree --job xcode-tests --platform macos --attempt RUN-JOB-ID --result cancelled
-BG_CI_PLATFORM=macos BG_CI_JOB=xcode-tests ~/ops/site-private-djbclark/bin/bgrun swift test
+BG_CI_PLATFORM=macos BG_CI_JOB=xcode-tests ~/.local/bin/bgrun swift test
 ```
 
 ## 5. Primary sources (archived OpenCode docs)
@@ -417,9 +428,9 @@ BG_CI_PLATFORM=macos BG_CI_JOB=xcode-tests ~/ops/site-private-djbclark/bin/bgrun
 
 ## 6. Live readout: `bin/context-watch` (2026-10-28; nudge bands 2026-11-09)
 
-`bin/context-watch` prints, for each running Claude Code agent, its context size against the
-compaction ceiling that actually triggers, fullest first. Do **not** trust Paseo Desktop's own
-context meter for headroom: it divides by the model-manifest window (often 1M) and ignores
+`bin/context-watch` lists Paseo agents with measured context, fullest first, and includes an
+unknown row when it cannot read an agent's size. Claude's ceiling is its auto-compaction wall.
+For Claude, Paseo Desktop's own meter divides by the model-manifest window (often 1M) and ignores
 `autoCompactWindow` (upstream [getpaseo/paseo#4949](https://github.com/getpaseo/paseo/issues/4949),
 open 2026-10-28). The meter fix belongs upstream; this tool is the in-repo live readout that
 scores against the real autoCompact wall and labels the nudge tier the Claude hook would use.
@@ -440,7 +451,7 @@ hook's `_tiers`; `early` only when
 `--json` (list of records for scripts; adds `nudge_band`, `nudge_level`, `nudge_growth`,
 `paseo_window`, `paseo_pct`), `--min-pct N` (hide emptier agents and unknown sizes; compared
 unrounded), `--min-band BAND` (hide agents below `ok|early|boundary|hard|wall` and every
-unknown size), `--source auto|paseo|recent`, `--recent-minutes M` (both numbers finite and not
+unknown size), `--source auto|paseo|pi|recent`, `--recent-minutes M` (both numbers finite and not
 negative, else exit 2). Read-only, writes not even bytecode, exit 0 always (2 for bad usage).
 Titles and cwd go through `context-watch`'s `clean_text` (copied from the removed `fleet.py`,
 2026-11-06) onto one line; ids must be uuids. It is not wired into `fleet-watch` or
@@ -464,14 +475,29 @@ Titles and cwd go through `context-watch`'s `clean_text` (copied from the remove
    the hook's 300k fallback (267k; this readout guessed 200k before 2026-11-21 and so disagreed with the
    hook). Not read, because unknowable from outside: the agent's own env (the hook, a child of the
    session, does see it), project settings, `--autocompact`.
-3. **Which agents.** `paseo ls -g --background --json` supplies the agent ids and titles for every `claude...`
-   provider; it carries no session id, so the session is `persistence.sessionId` in
+3. **Which agents.** `paseo ls -g --background --json` supplies the agent IDs and titles, including background
+   agents. For Claude, the session is `persistence.sessionId` in
    `~/.paseo/agents/*/<agent id>.json` and the transcript is `~/.claude/projects/*/<sessionId>.jsonl`.
    An agent with no state file prints `?`: the newest transcript of its cwd is not guessed because
    several agents share a cwd. If `paseo` is missing, fails or prints no JSON, the fallback lists
    top-level transcripts modified in the last 30 minutes (id = session id, title = cwd basename),
    which also covers Claude Code outside Paseo (a bare terminal). `--source recent` forces it.
-4. **Tests.** `tests/test_context_watch.py` runs the script against a scratch HOME, `PASEO_HOME`
+4. **Pi (2026-12-13, issue #1475).** `--source pi` filters the Paseo listing to Pi seats.
+   The reader verifies the native handle and session ID in Paseo's local state when available.
+   Without a handle, it checks `~/.pi/agent/sessions/--<cwd-slug>--/` for the closest session header
+   timestamp within 120 seconds of the agent's creation time. The header cwd must match. The newer
+   file wins a timestamp tie. JSON records the lookup as `transcript_match: "native-handle"` or
+   `"cwd-start"`. The lifecycle evaluator uses its verified native Pi reader, which also estimates
+   tokens from messages added after the last persisted usage.
+   The reader walks backward along the active transcript branch to the latest usable assistant
+   `usage.totalTokens`, skipping a partial final line. A compaction or context edit after the last
+   usage invalidates the older measurement. Paseo's `LastUsage` is cumulative and is excluded.
+   The ceiling is the route's model window from reported metadata, Pi's `models.json`, or a known
+   exact route catalog such as ClinePass. A missing ceiling leaves the token count visible with
+   `pct: null` and `reason: "unknown-ceiling:pi"`. Rows with no size carry `size: "unknown"` and
+   a provider-qualified reason such as `no-transcript:pi` or `unsupported-provider:codex`. Pi has
+   no Claude nudge band, so `--min-band` filters those rows out.
+5. **Tests.** `tests/test_context_watch.py` runs the script against a scratch HOME, `PASEO_HOME`
    and a fake `paseo` (`CONTEXT_WATCH_PASEO`).
 
 ## 7. Fresh-session cost: `bin/context-budget-check` (2026-10-18; a Paseo schedule since 2026-11-06)
@@ -481,7 +507,12 @@ and `~`), compares the totals and the memory, skills and MCP rows with their bud
 `~/.local/state/context-budget/<date>.json`, and sends one `hermes-ping` line on a breach or a rise. `--instruction-lint`
 adds `bin/instruction-lint`'s counts, report-only (over each measured directory, so `~` covers `~/AGENTS.md` and
 `~/.cursor/rules/home-agents.mdc`; or run `bin/instruction-lint --root ~` / pass those paths as FILE args — `~` in a
-FILE expands). Exit 0 ok, 1 breach or rise, 3 a directory it could not measure. It
+FILE expands). `--skill-dirs` (2026-12-10, issue #1454) adds a read-only cross-TUI skill-directory audit over
+`~/.agents/skills`, `~/.codex/skills`, `~/.claude/skills`, `~/.gemini/skills`, and `~/.local/share/skill-everywhere/skills`
+(`CONTEXT_BUDGET_HOME` overrides `~` in tests), reporting entry/valid/dir/dangling counts and capped (`<= 16 KiB` non-blocking
+read) YAML frontmatter bytes without altering the exit code or sending standalone pings; `--skill-dirs-only` runs only that
+audit without calling `claude`, writing state, or pinging (exiting 0 when clean, 1 when dangling symlinks or `> 100` valid skills
+are present). Exit 0 ok, 1 breach or rise, 3 a directory it could not measure. It
 runs nightly as a Paseo schedule (J3): the `paseo schedule create` line is in the script's module docstring; the launchd job and its
 `install`/`uninstall` subcommands were removed 2026-11-06 (E5). Tests: `tests/test_context_budget_check.py`.
 

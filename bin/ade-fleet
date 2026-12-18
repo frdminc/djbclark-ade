@@ -9,6 +9,7 @@ USAGE
   ade-fleet probe [--refresh] [--json]
   ade-fleet gc [--days N] [--dry-run] [--worktree-root DIR ...] [--json]
   ade-fleet check-repo --repo DIR [--json]
+  ade-fleet frontier migrate [--dry-run] [--allow-settling] [--ledger PATH] [--json]
 
 Design: docs/fleet-load-distribution.md (§III, §IV.A–C).
 All subprocess invocations use argv lists only (never shell=True). External
@@ -1417,6 +1418,56 @@ def cmd_check_repo(args: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------------------
+# frontier subcommand (Phase 2B: migrate local frontier ledger -> NATS CAS)
+# ---------------------------------------------------------------------------
+
+def cmd_frontier_migrate(args: argparse.Namespace) -> int:
+    import ade_frontier_reservations as afr  # noqa: PLC0415
+
+    ledger_path = Path(args.ledger).expanduser() if args.ledger else None
+    try:
+        res = afr.migrate_local_to_nats(
+            path=ledger_path,
+            dry_run=bool(args.dry_run),
+            allow_settling=bool(args.allow_settling),
+        )
+    except afr.Refused as exc:
+        payload = {"ok": False, "status": "refused", "error": str(exc)}
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print(f"ade-fleet frontier migrate: REFUSED: {exc}", file=sys.stderr)
+        return 75
+    except (afr.LedgerError, ValueError, OSError) as exc:
+        payload = {"ok": False, "status": "error", "error": str(exc)}
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print(f"ade-fleet frontier migrate: ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        print(json.dumps(res, indent=2))
+        return 0
+
+    st = res["status"]
+    if st == "already_clean":
+        print(f"ade-fleet frontier migrate: local ledger {res['local_ledger']} already absent/clean")
+    elif st == "dry_run":
+        print(
+            f"ade-fleet frontier migrate (dry-run): would merge {len(res['merged_watermarks'])} watermark(s) "
+            f"and {len(res['migrated_rows'])} settling row(s) into NATS, archiving {res['local_ledger']} -> {res['archived_local_path']}"
+        )
+    else:
+        print(
+            f"ade-fleet frontier migrate: migrated {len(res['merged_watermarks'])} watermark(s) and "
+            f"{len(res['migrated_rows'])} settling row(s) to NATS seq={res['nats_seq']}; "
+            f"archived local ledger to {res['archived_local_path']}"
+        )
+    return 0
+
+
+# ---------------------------------------------------------------------------
 # CLI entrypoint
 # ---------------------------------------------------------------------------
 
@@ -1476,6 +1527,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_chk.add_argument("--repo", required=True, help="path to target repository directory")
     p_chk.add_argument("--json", action="store_true")
     p_chk.set_defaults(func=cmd_check_repo)
+
+    p_fr = sub.add_parser("frontier", help="manage shared NATS frontier reservation ledger migration")
+    fsub = p_fr.add_subparsers(dest="frontier_cmd", required=True)
+    p_fmig = fsub.add_parser("migrate", help="migrate local frontier ledger watermarks/settling rows to NATS CAS")
+    p_fmig.add_argument("--dry-run", action="store_true", help="inspect migration plan without writing NATS or archiving")
+    p_fmig.add_argument("--allow-settling", action="store_true", help="carry local settling rows into NATS instead of refusing")
+    p_fmig.add_argument("--ledger", default=None, help="override path to local frontier-reservations.json")
+    p_fmig.add_argument("--json", action="store_true")
+    p_fmig.set_defaults(func=cmd_frontier_migrate)
 
     return ap
 

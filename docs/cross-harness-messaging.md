@@ -126,11 +126,11 @@ operator names; answering an approval card stays the operator's call.
 
 ## Paseo agents on registered hosts
 
-Run `ade-send` from any project. The ADE installer links the command with
-`ade-install apply --id ade-send --yes`. The full checkout path works before
+Run `ade-send-registered` from any project. The ADE installer links the command with
+`ade-install apply --id ade-send-registered --yes`. The full checkout path works before
 the link is installed.
 
-Use the full recipient UUID. `ade-send` searches the calling daemon and its
+Use the full recipient UUID. `ade-send-registered` searches the calling daemon and its
 enabled registered hosts, resolves a verified successor, and queues through
 the local daemon's authenticated host route. A broker-enrolled recipient
 routes to its broker owner. A legacy handoff needs matching retirement and
@@ -140,7 +140,7 @@ no archive or retirement marker is still addressable.
 
 ```sh
 ~/src/djbclark-ade/bin/ade-lead-of get my-repo --json
-~/src/djbclark-ade/bin/ade-send "$recipient_id" --prompt 'Message for the repo lead'
+~/src/djbclark-ade/bin/ade-send-registered "$recipient_id" --prompt 'Message for the repo lead'
 ```
 
 The send prints `agent_id`, `server_id`, and `message_id`. Exit 5 means
@@ -151,10 +151,10 @@ native message provenance and the matching acknowledgement line.
 
 ```sh
 # Recipient
-~/src/djbclark-ade/bin/ade-send "$sender_id" --ack "$message_id"
+~/src/djbclark-ade/bin/ade-send-registered "$sender_id" --ack "$message_id"
 
 # Original sender, after giving Paseo a chance to deliver the reply
-~/src/djbclark-ade/bin/ade-send "$effective_agent_id" \
+~/src/djbclark-ade/bin/ade-send-registered "$effective_agent_id" \
     --check-ack "$message_id" --peer-server "$effective_server_id"
 ```
 

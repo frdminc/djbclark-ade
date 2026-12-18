@@ -132,20 +132,24 @@ everyday agent text and holding it would defeat the window: its body is parsed a
 ***c.*** *The sudo-ask denylist* (rule `denylist:*`), mirrored from the site helper's `PROTECTED`, `TRIPWIRE`, `ALWAYS_DENY` and
 verb lists: any string of the request (command, path, title, reason, raw ACP input; never file content or diff text) containing
 `sudoers`, `pam.d`, `sudo.conf`, `sudo-ask-grant`, `sudo-ask-granted`, `/db/sudo-ask`, `secretspec` (the
-`sudo-secretspec` broker, its policy, its test boundary), `/usr/local/libexec`, `/usr/local/sbin`, `com.apple.TCC`, `tcc.db`,
-`Library/Keychains`, `.keychain` or `dslocal`; and a command that runs `visudo`, `csrutil`, `nvram`, `tccutil`, `fdesetup`,
+`sudo-secretspec` broker, its policy, its test boundary), `/usr/local/libexec`, `/usr/local/sbin`, `/usr/local/lib/security`,
+`u2f_mappings`, `SmartcardLogin.plist`, `com.apple.security.smartcard`, `com.apple.TCC`, `tcc.db`,
+`Library/Keychains`, `.keychain` or `dslocal`; and a command that runs `visudo`, `csrutil`, `nvram`, `tccutil`, `sc_auth`, `pamu2fcfg`, `fdesetup`,
 `pwpolicy`, `systemsetup`, `dseditgroup`, `sysadminctl`, `passwd`, `profiles`, `fdisk`, `gpt`, `asr`, `newfs_*`, `mkfs*`,
 `sudo-ask grant|revoke`, `diskutil` with any verb outside the read-only list (so `erase*`, `secureErase`, `apfs delete*`),
 `dscl` unless it only reads, or `security` unless its verb is read-only (so keychain edits stay pending). Since the site head `f6dd14ba` (round 2 of its PR) the list also holds the persistence paths a root process could use to outlive
 the window, judged as paths (`~`, `..`, links, case and `--opt=PATH` forms resolved) for every command that is not read-only
-and for every redirection and file-tool path: `/Library/LaunchDaemons`, `/Library/LaunchAgents` (the root one; `~/Library/LaunchAgents`
+and for every redirection and file-tool path: `/usr/local/bin`, `/Library/PrivilegedHelperTools`, `/opt/sudo-secretspec-test`,
+`/Library/Preferences/com.apple.loginwindow*`, `/Library/Preferences/loginwindow*`, `/Library/LaunchDaemons`, `/Library/LaunchAgents` (the root one; `~/Library/LaunchAgents`
 is user level and stays allowed), `/Library/StartupItems`, `/private/var/at`, `/usr/lib/cron`, `/private/etc/periodic`,
 `/private/etc/zshenv`, `zprofile`, `zshrc`, `profile`, `bashrc`, `/private/etc/paths` and `paths.d`, `/private/var/root`,
 `/private/etc/ssh`, `/Library/Security/SecurityAgentPlugins`, `/private/etc/ld.so.conf`, `/dev/disk*`, `login.keychain*`; and the
 programs `sntp`, `ntpdate`, `su`, `login`, `at`, `batch`, `chroot`, `crontab` (except `-l`),
 `launchctl submit|asuser|bootstrap|load|enable|kickstart` and `date` with a time to set. **Not mirrored on purpose** (they are the
 site's rules for what root may run, not for what a user-level agent may do): `ssh`, `tmux`, `screen`, `script`, `expect`, `parallel`,
-`watch`, `entr`, `osascript`, a bare `sudo-ask <command>`, the interpreter and agent-writable-path rules (`INVOKER_UID`, scripts and
+`watch`, `entr`, `osascript`, a bare `sudo-ask <command>`, ordinary user-level text/debug/build tools (`awk`, `nawk`, `gawk`, `mawk`,
+`sqlite3`, `vi`, `vim`, `view`, `ex`, `vimdiff`, `nvim`, `ed`, `emacs`, `less`, `more`, `man`, `m4`, `zip`, `dtrace`, `lldb`,
+`leaks`, `xctrace`, `sandbox-exec`, `taskpolicy`, `xcrun`), the interpreter and agent-writable-path rules (`INVOKER_UID`, scripts and
 programs under writable directories) and the hard-link check. `tests/test_ade_approval_window.py` pins the lists to that head
 (`git show` of the site worktree; skipped where it is absent). A word such as
 `passwd` or `security` counts only where a command stands (first word, after `sudo`/`env`/`time`/...), so `echo passwd` and
@@ -361,7 +365,7 @@ there and is the same policy either way.
 
 ***2.*** Codex file changes (`CodexFileChange`) and other requests that expose no path stay pending by rule (III 1b).
 
-***3.*** The grant schema and the denylist are mirrored from the site branch `feat/sudo-ask-grant-window` (pinned head `f6dd14ba778bb76bbbb0df226659de9754e4993e`); when the site tool changes either,
+***3.*** The grant schema and the denylist are mirrored from `site-public-djbclark` (`roles/sudo_ask_grant/files/sudo-ask-granted`, pinned head `101a4a78383f2ead7e451dd443062922f374fa35`, site PR #360); when the site tool changes either,
 update `read_window` and the lists here in the same change (`tests/test_ade_approval_window.py` pins both).
 
 ***4.*** `ade-auto-permit` (a separate, name-only, always-on sweep, template only) is unchanged.

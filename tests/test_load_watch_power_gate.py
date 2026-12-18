@@ -304,6 +304,22 @@ def test_admit_passes_when_healthy_desktop_or_non_macos(tmp_path, monkeypatch, c
     assert rc == 0 and rec["status"] == "ok"
     assert rec["cores"] == 10 and rec["recommended_cores"] == 10 and rec["recommended_mask"] == 1023
     assert rec["power"]["power_starved"] is False
+    assert rec["power"]["warnings"] == []
+
+    # 60W USB-C PD adapter at 100% charged with all cores active -> NOT power-starved (advisory warning only)
+    full_batt = "Now drawing from 'AC Power'\n -InternalBattery-0 (id=1)\t100%; charged; 0:00 remaining present: true\n"
+    rc, rec = _run_admit_with_power(tmp_path / "pd60_full", monkeypatch, capsys, " Wattage = 60W\n", full_batt, FULL_MASK)
+    assert rc == 0 and rec["status"] == "ok"
+    assert rec["power"]["power_starved"] is False
+    assert rec["power"]["reasons"] == []
+    assert rec["power"]["warnings"] == ["low_watts"]
+    assert "60W < 90W" in rec["power"]["warning_summary"]
+
+    # 60W adapter while charging cleanly above 20% with all cores active -> NOT power-starved
+    rc, rec = _run_admit_with_power(tmp_path / "pd60_chg", monkeypatch, capsys, " Wattage = 60W\n", HEALTHY_BATT, FULL_MASK)
+    assert rc == 0 and rec["status"] == "ok"
+    assert rec["power"]["power_starved"] is False
+    assert rec["power"]["warnings"] == ["low_watts"]
 
     # Desktop Mac (no battery, no adapter wattage)
     rc, rec = _run_admit_with_power(tmp_path / "desk", monkeypatch, capsys,
@@ -317,12 +333,13 @@ def test_admit_passes_when_healthy_desktop_or_non_macos(tmp_path, monkeypatch, c
 
 
 def test_admit_refuses_each_power_trigger_and_reports_details(tmp_path, monkeypatch, capsys):
-    # 1. Low watts (60W < 90W)
-    rc, rec = _run_admit_with_power(tmp_path / "w", monkeypatch, capsys, " Wattage = 60W\n", HEALTHY_BATT, FULL_MASK)
+    # 1. Low watts corroborated by discharging on AC (60W < 90W + falling_on_ac)
+    ac_dis = "Now drawing from 'AC Power'\n -InternalBattery-0 (id=1)\t55%; discharging; 2:00 remaining present: true\n"
+    rc, rec = _run_admit_with_power(tmp_path / "w", monkeypatch, capsys, " Wattage = 60W\n", ac_dis, FULL_MASK)
     assert rc == 75 and rec["status"] == "hot"
     assert "power-starved" in rec["refused"]
-    assert rec["power_reasons"] == ["low_watts"]
-    assert "60W < 90W" in rec["power_summary"]
+    assert rec["power_reasons"] == ["low_watts", "falling_on_ac"]
+    assert "60W < 90W" in rec["power_summary"] and "discharging on AC" in rec["power_summary"]
 
     # 2. Low battery (6% < 20%)
     low_batt = "Now drawing from 'AC Power'\n -InternalBattery-0 (id=1)\t6%; charging; 4:21 remaining present: true\n"
@@ -331,8 +348,7 @@ def test_admit_refuses_each_power_trigger_and_reports_details(tmp_path, monkeypa
     assert rec["power_reasons"] == ["low_battery"]
     assert "6%" in rec["power_summary"]
 
-    # 3. Discharging on AC (falling_on_ac)
-    ac_dis = "Now drawing from 'AC Power'\n -InternalBattery-0 (id=1)\t55%; discharging; 2:00 remaining present: true\n"
+    # 3. Discharging on AC (falling_on_ac) even on 140W adapter
     rc, rec = _run_admit_with_power(tmp_path / "f", monkeypatch, capsys, HEALTHY_AC, ac_dis, FULL_MASK)
     assert rc == 75 and "power-starved" in rec["refused"]
     assert rec["power_reasons"] == ["falling_on_ac"]
@@ -344,7 +360,7 @@ def test_admit_refuses_each_power_trigger_and_reports_details(tmp_path, monkeypa
     assert rec["per_core"] == 6.0
     assert rec["power_reasons"] == ["cores_withheld"]
 
-    # Text line includes power-starved summary and recommended_cores
+    # Text line includes corroborated low_watts summary and recommended_cores
     rc, text = _run_admit_with_power(tmp_path / "t", monkeypatch, capsys, " Wattage = 25W\n", low_batt, "547\n",
                                      load1=16.0, json_out=False)
     assert rc == 75
@@ -354,22 +370,31 @@ def test_admit_refuses_each_power_trigger_and_reports_details(tmp_path, monkeypa
 
 
 def test_admit_power_gate_override_and_env_thresholds(tmp_path, monkeypatch, capsys):
-    # --ignore-power allows admission despite 60W adapter
+    low_batt = "Now drawing from 'AC Power'\n -InternalBattery-0 (id=1)\t6%; charging; 4:21 remaining present: true\n"
+    # --ignore-power allows admission despite low battery + 60W adapter
     rc, rec = _run_admit_with_power(tmp_path / "ign", monkeypatch, capsys,
-                                    " Wattage = 60W\n", HEALTHY_BATT, FULL_MASK, ignore_power=True)
+                                    " Wattage = 60W\n", low_batt, FULL_MASK, ignore_power=True)
     assert rc == 0 and rec["status"] == "ok" and rec["power"]["gate_enabled"] is False
 
     # LOAD_WATCH_POWER_GATE=0 disables power gate
     rc, rec = _run_admit_with_power(tmp_path / "off", monkeypatch, capsys,
-                                    " Wattage = 60W\n", HEALTHY_BATT, FULL_MASK,
+                                    " Wattage = 60W\n", low_batt, FULL_MASK,
                                     env={"LOAD_WATCH_POWER_GATE": "0"})
     assert rc == 0 and rec["status"] == "ok"
 
-    # LOAD_WATCH_MIN_AC_WATTS=60 allows 60W adapter
+    # LOAD_WATCH_MIN_AC_WATTS=60 clears the low_watts advisory on a 60W adapter
     rc, rec = _run_admit_with_power(tmp_path / "tune", monkeypatch, capsys,
                                     " Wattage = 60W\n", HEALTHY_BATT, FULL_MASK,
                                     env={"LOAD_WATCH_MIN_AC_WATTS": "60"})
     assert rc == 0 and rec["status"] == "ok"
+    assert rec["power"]["warnings"] == []
+    assert rec["power"]["warning_summary"] == ""
+
+    # LOAD_WATCH_MIN_AC_WATTS=60 also omits low_watts from corroborated reasons
+    rc, rec = _run_admit_with_power(tmp_path / "tune_stress", monkeypatch, capsys,
+                                    " Wattage = 60W\n", low_batt, FULL_MASK,
+                                    env={"LOAD_WATCH_MIN_AC_WATTS": "60"})
+    assert rc == 75 and rec["power_reasons"] == ["low_battery"]
 
 
 def test_power_starved_is_hard_refusal():
@@ -405,6 +430,54 @@ def test_status_text_and_json_show_power_state(tmp_path, monkeypatch, capsys):
     assert data["per_core"] == 6.0
     assert data["power_starved"] is True
     assert set(data["power_reasons"]) == {"low_watts", "low_battery", "cores_withheld"}
+
+
+def test_status_low_watts_healthy_shows_advisory_not_power_starved(tmp_path, monkeypatch, capsys):
+    lw = load_module()
+    monkeypatch.setattr(lw, "STATE_DIR", tmp_path)
+    monkeypatch.setattr(lw.os, "cpu_count", lambda: 10)
+    (tmp_path / "state.json").write_text(json.dumps({"load1": 4.9, "streak": 0, "samples": [], "cooldown": {}}))
+    full_batt = "Now drawing from 'AC Power'\n -InternalBattery-0 (id=1)\t100%; charged; 0:00 remaining present: true\n"
+    _mock_probe_outputs(lw, monkeypatch, " Wattage = 60W\n", full_batt, FULL_MASK)
+
+    assert lw.cmd_status(argparse.Namespace(json=False)) == 0
+    txt = capsys.readouterr().out
+    assert "AC 60W" in txt and "battery 100% charged" in txt
+    assert "advisory: adapter 60W < 90W" in txt
+    assert "POWER-STARVED" not in txt
+
+    assert lw.cmd_status(argparse.Namespace(json=True)) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["power_starved"] is False
+    assert data["power"]["warnings"] == ["low_watts"]
+    assert data["power"]["warning_summary"] == "adapter 60W < 90W"
+    assert "power_reasons" not in data
+
+
+def test_evaluate_power_rejects_bool_and_nonfinite_inputs():
+    lw = load_module()
+    res = lw.evaluate_power(
+        {
+            "has_battery": True,
+            "ac_attached": True,
+            "wattage_w": True,
+            "source": "ac",
+            "battery_pct": False,
+            "battery_state": "charged",
+            "falling_on_ac": False,
+            "recommended_cores": 10,
+            "recommended_mask": 1023,
+            "full_mask": 1023,
+            "cores_withheld": False,
+        },
+        10,
+        min_ac_watts=float("nan"),
+        min_batt_pct=-5.0,
+    )
+    assert res["power_starved"] is False
+    assert res["warnings"] == []
+    assert res["min_ac_watts"] == 90
+    assert res["min_batt_pct"] == 20
 
 
 # ---- 8. Incident brief / notify / cmd_sample labeling ----

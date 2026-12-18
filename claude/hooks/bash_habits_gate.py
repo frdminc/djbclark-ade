@@ -39,6 +39,7 @@
    open` and `open-clean` pass; so do `xdg-open`, `opencode`, `open` as an argument or in quotes. Since 2026-12-05 Claude Code gets
    `updatedInput` with that word changed to the absolute path of bin/open-clean (found from this file's realpath), under the
    same conditions as rule 1; else the denial names the exact corrected command.
+   macOS only (2026-12-17): `bare_open` is always false where `_bsd_userland()` is false, since `open-clean` exits 2 off macOS.
 
 7. `gh run watch` / `gh pr checks --watch` (deny, 2026-11-14) and a parallel `gh` fan-out
    (warning). Every agent shares one GitHub token with a 5000/h API quota (REST and GraphQL are counted separately); four `gh run watch`
@@ -64,6 +65,13 @@
    and pass. A deliberate `"$(cat FILE)"` is denied too (assign it first: `ID=$(cat f); paseo send "$ID" ...`, or
    pass `--brief-file FILE` to `ade-worker-run`).
 
+Platform (2026-12-17): rules 1, 3 and 6 (and the BSD-xargs and BSD-`ls` special cases of the rewrite) are about this Mac's BSD
+userland, so they apply only where `_bsd_userland()` is true: `sys.platform == "darwin"`. On Linux the host's `sed`, `stat`,
+`ls`, ... are GNU, bare `sed` and `stat -c` are right, and no `g` twin exists. Tests (and an operator on one host pretending
+to be another) override the decision with `BASH_HABITS_PLATFORM=darwin|linux`. Every other rule (zsh words, pipe status,
+`paseo send`, heredocs, `gh`, recursive grep) is about zsh or our own policy and applies everywhere. Bare `open` (rule 6) is
+macOS-only too: `open-clean` exists only for the Mac `open`.
+
 Words inside quotes, heredoc bodies and comments do not count. Fails open on any parse error.
 The tool table is separate from bin/gnu-tools-check's, which flags every long option on its
 basics (its job is to find code to review); a hook that blocks a live command must not guess.
@@ -81,6 +89,18 @@ from functools import lru_cache
 from typing import NamedTuple
 
 sys.dont_write_bytecode = True
+
+PLATFORM_ENV = "BASH_HABITS_PLATFORM"
+
+
+def _bsd_userland() -> bool:
+    """True when the host's command-line tools are BSD (macOS), the only place rules 1 and 3 hold. `BASH_HABITS_PLATFORM`
+    (`darwin` or `linux`) overrides `sys.platform` for tests; any other value is ignored."""
+    forced = os.environ.get(PLATFORM_ENV, "").strip().lower()
+    if forced in ("darwin", "linux"):
+        return forced == "darwin"
+    return sys.platform == "darwin"
+
 
 FILTERS = frozenset({"tail", "head", "cut", "sort", "uniq", "column", "cat", "less", "more",
                      "tee", "tr", "gtr", "fold", "nl", "fmt", "wc", "gsed", "sed"})
@@ -496,7 +516,9 @@ def option_words(args: list[str], takes: frozenset = frozenset()) -> list[str]:
 
 
 def gnu_only(tool: str, args: list[str]) -> str | None:
-    """The first GNU-only option `tool` is given, or None (see the table above)."""
+    """The first GNU-only option `tool` is given, or None (see the table above). Always None off macOS: the tools are GNU there."""
+    if not _bsd_userland():
+        return None
     if tool == "find":
         for i, a in enumerate(args):
             if a in ("-exec", "-execdir", "-ok", "-okdir"):
@@ -561,7 +583,11 @@ def bare_open(stage: str) -> bool:
     """True when the stage's command word is `open` or `/usr/bin/open` (past VAR=x, wrappers,
     sudo/xargs/timeout) and nothing scrubs the environment first: `env -i`, `env -` or
     `env --ignore-environment` before it make it a clean launch. `xdg-open`, `opencode` and
-    `open` as an argument never match: only the command word does."""
+    `open` as an argument never match: only the command word does. Always False off macOS: `open` is the Mac launcher
+    whose environment leak `bin/open-clean` (macOS only) closes; on Linux `open` is `openvt` or a distro alias, and the
+    rewrite would send the command to a tool that exits 2."""
+    if not _bsd_userland():
+        return False
     w = words(stage)
     scrubbed = False
     while w:
@@ -1473,9 +1499,10 @@ SEND_WRAPPERS = frozenset({
 })
 
 
-def risky_send_reason(cmd: str) -> str | None:
+def risky_send_reason(cmd: str, *, missing_paseo_parser: bool = False) -> str | None:
     """A denial reason when a `paseo [agent] send` or `ade-worker-run` command carries a double-quoted argument with a
-    backtick or `$(` (the shell would run it before the tool starts, not pass it as text)."""
+    backtick or `$(` (the shell would run it before the tool starts, not pass it as text).
+    If the Paseo behavior parser is missing, use the same scan to report the installation error on a recognized send."""
     if "send" not in cmd and "ade-worker-run" not in cmd:
         return None
     todo, seen = [_drop_heredocs(cmd)], 0
@@ -1484,7 +1511,7 @@ def risky_send_reason(cmd: str) -> str | None:
         bodies: list[str] = []
         parsed = simple_commands(todo.pop(), bodies)
         todo.extend(b for b in bodies if "send" in b or "ade-worker-run" in b)
-        reason = _send_in(parsed)
+        reason = _send_in(parsed, missing_paseo_parser=missing_paseo_parser)
         if reason:
             return reason
     return None
@@ -1517,7 +1544,7 @@ _WRAPPER_VAL_OPTS: dict[str, frozenset[str]] = {
 }
 
 
-def _send_in(parsed: list[list[tuple[str, bool]]]) -> str | None:
+def _send_in(parsed: list[list[tuple[str, bool]]], *, missing_paseo_parser: bool = False) -> str | None:
     for words_ in parsed:
         names = [os.path.basename(w) for w, _ in words_]
         lead = 0                                        # leading `VAR=x` assignments are not the command word
@@ -1570,6 +1597,9 @@ def _send_in(parsed: list[list[tuple[str, bool]]]) -> str | None:
                 break
         if start is None:
             continue
+        if kind == "send" and missing_paseo_parser:
+            return ("The Paseo send policy could not load archived_send_gate.py. "
+                    "Install both hooks from the same ADE checkout before using Paseo sends in Claude Bash.")
         for _w, bad in words_[start + 1:]:
             if bad:
                 if kind == "worker-run":
@@ -2058,7 +2088,7 @@ def plan_fixes(cmd: str) -> Fix:
         xa = xargs_args(mask[a:b], XARGS_NAMES)
         if xa and not _xargs_resolved(xa):
             return Fix(None, False, (), (), (), ())      # an xargs option this gate does not know: the inner command is not located
-    if _gate_sed_count(fixed):
+    if _bsd_userland() and _gate_sed_count(fixed):
         out, sed_safe = plan_sed_fix(fixed)
         if out is None:
             return Fix(None, False, (), (), (), ())
@@ -2069,6 +2099,8 @@ def plan_fixes(cmd: str) -> Fix:
         names.append("`gsed`")
         also.append("write `gsed`, not bare `sed`")
     for kind in ("gnu", "open"):
+        if kind == "gnu" and not _bsd_userland():
+            continue
         if _gate_modern_counts(fixed)[0 if kind == "gnu" else 1]:
             out = _plan_words(fixed, kind)
             if out is None:
@@ -2248,7 +2280,7 @@ def check(cmd: str) -> tuple[str | None, str | None]:
         # control operators split pipelines; the pipe splits stages
         for pipeline in re.split(r"&&|\|\||;|\n|&", view):
             for stage in re.split(r"\|&?", pipeline):
-                if command_word(stage)[0] == "sed":
+                if command_word(stage)[0] == "sed" and _bsd_userland():
                     return SED_REASON, None
                 tool, args = command_word(stage)
                 if tree_grep(tool, args):
@@ -2329,15 +2361,28 @@ def _budget() -> float:
     return min(value, BUDGET_MAX) if value > 0 else BUDGET_SECONDS
 
 
-def _check_guarded(cmd: str) -> tuple[str | None, str | None]:
+def _check_shell(cmd: str, explicit_sends: bool) -> tuple[str | None, str | None]:
+    reason, warning = check(cmd)
+    if explicit_sends and (reason is None or _rewritable(reason)):
+        try:
+            from archived_send_gate import explicit_behavior_reason  # noqa: PLC0415
+        except ImportError:
+            reason = risky_send_reason(cmd, missing_paseo_parser=True) or reason
+        else:
+            reason = explicit_behavior_reason(cmd) or reason
+    return reason, warning
+
+
+def _check_guarded(cmd: str, explicit_sends: bool = False) -> tuple[str | None, str | None]:
     """`check(cmd)` as `main()` ran it before the budget: an error inside the scan passes the command on (None, None)."""
     try:
-        return check(cmd)
+        return _check_shell(cmd, explicit_sends)
     except (re.error, TypeError, AttributeError, IndexError):
         return None, None
 
 
-def check_within_budget(cmd: str, deadline: float | None = None) -> tuple[str | None, str | None]:
+def check_within_budget(cmd: str, deadline: float | None = None, *,
+                        explicit_sends: bool = False) -> tuple[str | None, str | None]:
     """`check(cmd)`, failing CLOSED when it runs past the budget: a gate killed by the hook timeout lets the command run
     unchecked (rounds 1 to 3 of PR 918 each found a quadratic scan, and `$((` x 2000 is slow on master too). `check` runs in
     a forked child that reports through a pipe; the parent waits with a timeout and kills the child. A signal timer is not
@@ -2357,7 +2402,7 @@ def check_within_budget(cmd: str, deadline: float | None = None) -> tuple[str | 
         if left <= 0:
             return BUDGET_REASON.format(budget=budget), None
     if not hasattr(os, "fork"):
-        return _check_guarded(cmd)
+        return _check_guarded(cmd, explicit_sends)
     rfd = wfd = -1
     try:
         rfd, wfd = os.pipe()
@@ -2369,7 +2414,7 @@ def check_within_budget(cmd: str, deadline: float | None = None) -> tuple[str | 
                     os.close(fd)
                 except OSError:
                     pass
-        return _check_guarded(cmd)
+        return _check_guarded(cmd, explicit_sends)
     if pid == 0:
         status = 1
         try:
@@ -2377,7 +2422,7 @@ def check_within_budget(cmd: str, deadline: float | None = None) -> tuple[str | 
             signal.signal(signal.SIGALRM, signal.SIG_DFL)
             signal.alarm(int(math.ceil(left)) + CHILD_GRACE)
             try:
-                payload = json.dumps(["ok", *check(cmd)])
+                payload = json.dumps(["ok", *_check_shell(cmd, explicit_sends)])
             except (re.error, TypeError, AttributeError, IndexError):
                 payload = json.dumps(["skip", None, None])      # main() passes the command on these, as before
             data = payload.encode()
@@ -2477,7 +2522,10 @@ def main() -> None:
         cmd = cmd[-1] if cmd else ""
     cmd = str(cmd or "")
     deadline = time.monotonic() + _budget()
-    reason, warn = check_within_budget(cmd, deadline)
+    if mode == "--claude" and data.get("tool_name") == "Bash" and "paseo" in cmd:
+        reason, warn = check_within_budget(cmd, deadline, explicit_sends=True)
+    else:
+        reason, warn = check_within_budget(cmd, deadline)
     rewritten = None
     if _rewritable(reason):
         # a worktree-isolated sub-agent's guard refuses a command a hook changed (claude/hooks/rtk_hook.py), so it is denied there
