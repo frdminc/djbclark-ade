@@ -6,7 +6,7 @@ this hook reads (found from this file's realpath: <repo>/claude/hooks/ -> <repo>
 it). docs/secret-deny.md says what is enforced where and the honest limits.
 
 What it inspects: Read/Edit/MultiEdit/Write/NotebookEdit `file_path`/`notebook_path`; Grep `path` and `glob`; a Bash
-`command` (shlex tokens, `<file`, `--x=file`, `a:b` parts, `~`/`~user`/`$HOME`/`${HOME}`, glob tokens; every word, the
+`command` or Codex `cmd` (shlex tokens, `<file`, `--x=file`, `a:b` parts, `~`/`~user`/`$HOME`/`${HOME}`, glob tokens; every word, the
 lines of a `*** Begin Patch` block included, since the shell runs them); Codex `apply_patch` file headers (`*** Add|Update|
 Delete File:`, `*** Move to:`) in any string of a non-file tool's input, and only for a genuine patch payload (SHELL_TOOLS,
 PATCH_TOOLS, patch_payload) is a patch block's body left out of the shell words. Glob
@@ -85,9 +85,10 @@ FILE_TOOLS = {
     "NotebookRead": ("notebook_path", "file_path"),
 }
 UNGATED = {"Glob"}
-# Tools whose `command` a shell runs: every word of it is analyzed, `*** Begin Patch` regions included. Codex's names
-# are listed too (an extra name only makes the hook check more).
+# Tools whose `command` / `cmd` a shell runs: every word of it is analyzed, `*** Begin Patch` regions included. Codex's
+# names are listed too (an extra name only makes the hook check more).
 SHELL_TOOLS = {"Bash", "shell", "local_shell", "exec_command", "unified_exec", "shell_command", "container.exec"}
+COMMAND_KEYS = ("command", "cmd")
 PATCH_TOOLS = {"apply_patch", "ApplyPatch"}   # Codex's patch tool: its patch regions are data, only headers are paths
 MAX_TOKEN = 4096        # PATH_MAX; a longer token is a heredoc body or data, not a path
 MAX_TOKENS = 20000
@@ -2279,6 +2280,20 @@ def patch_payload(tool: str, text: str) -> bool:
     return bool(PATCH_BEGIN.search(text)) and not split_patch(text)[0].strip()
 
 
+def _command_parts(val) -> list:
+    if isinstance(val, str):
+        return [val]
+    if isinstance(val, (list, dict)):
+        return list(strings(val))
+    return []
+
+
+def _shell_command_texts(ti) -> list:
+    if not isinstance(ti, dict):
+        return []
+    return [ti[k] for k in COMMAND_KEYS if isinstance(ti.get(k), str)]
+
+
 def check(payload: dict, policy: Policy):
     """(tool, rule, path) or (tool, rule, path, hint) when the call must be blocked, else None."""
     tool = payload.get("tool_name") or ""
@@ -2300,18 +2315,20 @@ def check(payload: dict, policy: Policy):
     if tool == "Grep":
         found = check_grep(ck, policy, ti, cwd)
         return (tool,) + found if found else None
-    # Bash, and any other tool (Codex `apply_patch`, `shell`, `exec_command`): its command and patch headers.
-    cmd = ti.get("command")
-    parts = []
-    if isinstance(cmd, str):
-        parts = [cmd]
-    elif isinstance(cmd, list):
-        parts = [p for p in cmd if isinstance(p, str)]
-    for part in parts:
-        found = check_command(ck, part, shell_tool=not patch_payload(tool, part), ssh_use=isinstance(cmd, str))
-        if found:
-            return (tool,) + found
-    for s in strings({k: v for k, v in ti.items() if k != "command"}):
+    # Bash, and any other tool (Codex `apply_patch`, `shell`, `exec_command`): its `command`/`cmd` and patch headers.
+    for key in COMMAND_KEYS:
+        val = ti.get(key)
+        parts = _command_parts(val)
+        allow_ssh_use = (
+            key == "command"
+            and isinstance(val, str)
+            and all(ti.get(k) is None for k in COMMAND_KEYS if k != key)
+        )
+        for part in parts:
+            found = check_command(ck, part, shell_tool=not patch_payload(tool, part), ssh_use=allow_ssh_use)
+            if found:
+                return (tool,) + found
+    for s in strings({k: v for k, v in ti.items() if k not in COMMAND_KEYS}):
         if PATCH_BEGIN.search(s):
             for p in split_patch(s)[1]:
                 found = ck.path(p)
@@ -2354,11 +2371,10 @@ def main() -> int:
     except GlobBudgetExceeded as e:
         tool = payload.get("tool_name") or "Bash"
         shown = e.word if len(e.word) <= 200 else e.word[:200] + "..."
-        ti = payload.get("tool_input")
-        cmd = ti.get("command") if isinstance(ti, dict) and tool in SHELL_TOOLS else None
+        cmds = _shell_command_texts(payload.get("tool_input")) if tool in SHELL_TOOLS else []
         sys.stderr.write(
             "secret-read-gate: blocked %s on %s: glob analysis budget exceeded (fail closed)%s; see %s\n"
-            % (tool, shown.replace("\n", " ") or "(glob)", HEREDOC_HINT if isinstance(cmd, str) and "<<" in cmd
+            % (tool, shown.replace("\n", " ") or "(glob)", HEREDOC_HINT if any("<<" in c for c in cmds)
                else "", DOC))
         return 2
     except Exception as e:  # noqa: BLE001 - documented fail open: an internal checker error is allowed with a notice and never wedges an agent
@@ -2371,9 +2387,8 @@ def main() -> int:
     shown = path if len(path) <= 200 else path[:200] + "..."
     sys.stderr.write("secret-read-gate: blocked %s on %s: deny rule %r in config/secret-deny.toml%s; see %s\n"
                      % (tool, shown.replace("\n", " "), rule, hint.replace("\n", " "), DOC))
-    ti = payload.get("tool_input")
-    cmd = ti.get("command") if isinstance(ti, dict) and tool in SHELL_TOOLS else None
-    if isinstance(cmd, str) and ".ssh" in cmd.lower() and re.search(r"(?:^|[\s;&|(/])(?:ssh|scp|sftp|rsync)(?:\s|$)", cmd):
+    cmds = _shell_command_texts(payload.get("tool_input")) if tool in SHELL_TOOLS else []
+    if any(".ssh" in c.lower() and re.search(r"(?:^|[\s;&|(/])(?:ssh|scp|sftp|rsync)(?:\s|$)", c) for c in cmds):
         sys.stderr.write("secret-read-gate: to use (not read) an ssh key, see %s C5: a Host entry with IdentityFile in "
                          "~/.ssh/config, or the narrow `-i KEY` exception\n" % DOC)
     return 2

@@ -55,6 +55,7 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
+from urllib.parse import unquote
 
 sys.dont_write_bytecode = True
 
@@ -91,8 +92,8 @@ TOP_CLOSE_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})[ \t]*$")
 HTML_START = re.compile(r"<!--|<pre\b|<details\b", re.IGNORECASE)
 HTML_END = {"<!--": re.compile(r"-->"), "<pre": re.compile(r"</pre>", re.IGNORECASE),
             "<details": re.compile(r"</details>", re.IGNORECASE)}
-# GitHub mentions after any non-word character, so a backtick before the @ is no shelter (`x`@codex).
-MENTION = re.compile(r"(?<!\w)[@＠﹫]+[A-Za-z0-9][A-Za-z0-9-]*|&(?:#0*64|#x0*40|commat);", re.IGNORECASE)
+# GitHub mentions after any non-ASCII-word character, so backticks (`x`@codex) and non-ASCII letters (café@codex) are no shelter.
+MENTION = re.compile(r"(?<![A-Za-z0-9_])[@＠﹫]+[A-Za-z0-9][A-Za-z0-9-]*|&(?:#0*64|#x0*40|commat);", re.IGNORECASE)
 GATED_OWNERS = ("cfengine", "northerntechhq")  # claude/hooks/upstream_review_gate.py: never admitted, even by env
 # Best effort against accidents, not a guarantee; the gh shim stays the backstop for markers.
 # Secrets: the shared list of bin/ade-template-check (PATTERNS) is loaded when it can be, minus the labels that are
@@ -101,11 +102,14 @@ SKIP_SHARED = {"email address", "phone number", "UUID", "long numeric id", "lite
 LOCAL_SECRET = re.compile(
     r"(gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|sk-[A-Za-z0-9_-]{20,}|sk_(?:live|test)_[A-Za-z0-9]{8,}"
     r"|glpat-[A-Za-z0-9_-]{16,}|hf_[A-Za-z0-9]{20,}|npm_[A-Za-z0-9]{20,}|pypi-[A-Za-z0-9_-]{20,}|ya29\.[A-Za-z0-9_-]{20,}"
-    r"|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|xox[abprs]-[A-Za-z0-9-]{10,}|(?<![\w.])\d{8,10}:[A-Za-z0-9_-]{30,}"
+    r"|(?<![A-Za-z0-9])gsk_[A-Za-z0-9_-]{20,}|(?<![A-Za-z0-9])fc-[A-Za-z0-9]{20,}|(?<![A-Za-z0-9])pplx-[A-Za-z0-9_-]{20,}"
+    r"|(?<![A-Za-z0-9])tskey-[A-Za-z0-9_-]{16,}|(?<![A-Za-z0-9_])r8_[A-Za-z0-9]{20,}|(?<![A-Za-z0-9])lin_api_[A-Za-z0-9_-]{20,}"
+    r"|(?<![A-Za-z0-9])do[por]_v1_[A-Za-z0-9_-]{20,}|(?<![A-Za-z0-9])SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}"
+    r"|(?<![A-Za-z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|xox[abprs]-[A-Za-z0-9-]{10,}|(?<![\w.])\d{8,10}:[A-Za-z0-9_-]{30,}"
     r"|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.|Bearer\s+[A-Za-z0-9._~+/=-]{20,}"
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----|-----BEGIN NATS USER JWT-----|://[^/\s:@]+:[^/\s@]+@"
     r"|(?<![A-Za-z0-9])S[UAONCX][A-Z2-7]{56}(?![A-Za-z0-9])"
-    r"|(?i:(?:password|passwd|secret|token|api[_-]?key|access[_-]?key)[\w-]*[\"']?\s*[=:]\s*[\"']?\S{8,}))"
+    r"|(?i:(?:password|passwd|secret|token|(?:api|access|secret)(?:[ \t]+|[_-])?key)[\w-]*[\"']?\s*[=:]\s*[\"']?\S{8,}))"
 )
 
 
@@ -126,14 +130,36 @@ def _shared_secret_patterns():
 SHARED_SECRETS = _shared_secret_patterns()
 PRIVATE_PATH = re.compile(
     r"(/users/[A-Za-z0-9._-]+|/home/[A-Za-z0-9._-]+|~/\S|~[A-Za-z_][\w.-]*/|\$\{?HOME\}?/|/Volumes/|/private/(?:var|tmp)/"
-    r"|/var/folders/|\.local/state)",
+    r"|/var/folders/|/tmp/claude-[A-Za-z0-9._-]+|(?<![A-Za-z0-9._-])/root/|\.local/state"
+    r"|(?<![A-Za-z0-9._-])%2f(?:users|home|volumes|root)\b)",
     re.IGNORECASE,
 )
+JSON_PATH_ESCAPE = re.compile(r"\\+(?:/|u002f|u007e)", re.IGNORECASE)
 MARKER = re.compile(r"adversary[-_ ]?verdict", re.IGNORECASE)  # any spelling the gate counts as a marker start
 
 
 def has_secret(body: str) -> bool:
     return bool(LOCAL_SECRET.search(body)) or any(rx.search(body) for rx in SHARED_SECRETS)
+
+
+def _unescape_json_path(text: str) -> str:
+    return JSON_PATH_ESCAPE.sub(lambda m: "~" if m.group(0).lower().endswith("u007e") else "/", text)
+
+
+def has_private_path(body: str) -> bool:
+    if PRIVATE_PATH.search(body):
+        return True
+    cur = _unescape_json_path(body)
+    if cur != body and PRIVATE_PATH.search(cur):
+        return True
+    for _ in range(2):
+        dec = unquote(cur)
+        if dec == cur:
+            break
+        cur = _unescape_json_path(dec)
+        if PRIVATE_PATH.search(cur):
+            return True
+    return False
 
 
 def state_dir() -> Path:
@@ -347,7 +373,7 @@ def refusal(body: str, allow_paths: bool):
         return "message has an @mention (it notifies people and can start paid bot reviews); rephrase it without the @ sign"
     if has_secret(body):
         return "message contains a secret-looking token; remove it"
-    if not allow_paths and PRIVATE_PATH.search(body):
+    if not allow_paths and has_private_path(body):
         return "message names a private local path (use --allow-paths if it is public on purpose)"
     return None
 

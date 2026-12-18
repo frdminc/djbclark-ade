@@ -348,22 +348,66 @@ def gh_invocation(words):
     return (pos[0] if pos else "", pos[1] if len(pos) > 1 else "", args, i)
 
 
-def is_write(group: str, verb: str, args) -> bool:
+def has_shell_expansion(word: str) -> bool:
+    """True when `word` contains unexpanded shell syntax (`$`, `$(`, backtick) that may change the gh group or verb at runtime."""
+    return "$" in word or "`" in word
+
+
+def has_dynamic_verb(args) -> bool:
+    """True when any token at or before the gh group/verb position contains `$`, a backtick, or `$(` (issue #1340).
+
+    Mirrors `gh_invocation`'s pre-verb scan so variable/substitution words in the group, verb, or pre-verb flags
+    (`gh pr $X`, `gh pr "$X" merge`, `gh pr -$F o/r edit`, `gh pr -R $R`, `gh pr m`echo erge``) fail closed in the hook.
+    """
+    pos, skip = [], False
+    for idx, a in enumerate(args):
+        pre_verb = not pos or (len(pos) == 1 and pos[0] != "api")
+        if skip:
+            if pre_verb and has_shell_expansion(a):
+                return True
+            skip = False
+        elif a == "--" and pre_verb:
+            if idx + 1 < len(args) and args[idx + 1].startswith("`"):
+                return True
+            break
+        elif a.startswith("-"):
+            if pre_verb:
+                if has_shell_expansion(a):
+                    return True
+                switches = PRE_VERB_SWITCHES | ({"--version"} if not pos else set())
+                skip = a not in switches and "=" not in a and (a.startswith("--") or len(a) == 2)
+            else:
+                skip = a in GH_VALUE_FLAGS
+        elif a or not pre_verb:
+            if has_shell_expansion(a) and len(pos) < 2:
+                return True
+            pos.append(a)
+            if len(pos) == 2:
+                if idx + 1 < len(args) and args[idx + 1].startswith("`"):
+                    return True
+                break
+    return False
+
+
+def is_write(group: str, verb: str, args, *, shell: bool = False) -> bool:
     if group in ("pr", "issue") and verb in TEXT_VERBS:
         return True
-    return group == "api" and any(API_BODY_FLAG.match(a) for a in args)
+    if group == "api" and any(API_BODY_FLAG.match(a) for a in args):
+        return True
+    return shell and has_dynamic_verb(args)
 
 
-def operand_files(group: str, args):
+def operand_files(group: str, args, *, dynamic: bool = False):
     """Files a gh write reads its text from."""
+    pr_or_issue = dynamic or group in ("pr", "issue")
     out = []
     for i, a in enumerate(args):
         nxt = args[i + 1] if i + 1 < len(args) else ""
-        if a in ("--body-file", "-T", "--template", "--input") or (group in ("pr", "issue") and a == "-F"):
+        if a in ("--body-file", "-T", "--template", "--input") or (pr_or_issue and a == "-F"):
             out.append(nxt)
         elif a.startswith(("--body-file=", "--template=", "--input=")):
             out.append(a.split("=", 1)[1])
-        elif group in ("pr", "issue") and re.match(r"-[FT].", a):
+        elif pr_or_issue and re.match(r"-[FT].", a):
             out.append(a[2:])
         if "=@" in a:
             out.append(a.split("=@", 1)[1])
@@ -728,9 +772,11 @@ def collect(command: str, cwd: str, scan: Scan, depth: int = 0) -> None:
     for w in words_all:
         if ASSIGN.match(w):
             scan.env[w.split("=", 1)[0]] = w.split("=", 1)[1]
+    raw_added = False
     if not parsed and loose_write(command):
         scan.write = True                      # unparseable: fail closed, scan the raw command too
         scan.add(command)
+        raw_added = True
     for body, head, _quoted in bodies:
         if loose_write(body):                  # a script heredoc that names a gh write is one
             scan.write = True
@@ -778,8 +824,9 @@ def collect(command: str, cwd: str, scan: Scan, depth: int = 0) -> None:
                 for at in cwds[:8] or [cwd]:
                     collect(inner, at, scan, depth + 1)
     for pipe in pipes:
-        gh = [(seg, gh_invocation(seg["words"])) for seg in pipe.segments]
-        writes = [(seg, g) for seg, g in gh if g and is_write(g[0], g[1], g[2])]
+        gh = [(seg, g, bool(g and is_write(g[0], g[1], g[2], shell=True))) for seg in pipe.segments
+              for g in (gh_invocation(seg["words"]),)]
+        writes = [(seg, g) for seg, g, write in gh if write]
         for seg in pipe.segments:              # code-bearing strings are collected again
             words = seg["words"]
             for k, w in enumerate(words):
@@ -797,16 +844,16 @@ def collect(command: str, cwd: str, scan: Scan, depth: int = 0) -> None:
         if not writes:
             continue
         scan.write = scan.token_write = True
-        feeders = [seg for seg, g in gh if not (g and is_write(g[0], g[1], g[2]))]
+        feeders = [seg for seg, _g, write in gh if not write]
         # a file read through a filter (`grep M report.md | gh ...`) reaches the write without its fence
         filtered = len(feeders) > 1 or any(not seg["words"] or os.path.basename(seg["words"][0]) not in PLAIN_FEEDERS
                                            for seg in feeders)
-        for seg, g in gh:
-            if g and is_write(g[0], g[1], g[2]):
+        for seg, g, write in gh:
+            if write:
                 own.update(g[2])
                 for shown in prefix_stripped(g[2], g[0], g[1]):
                     scan.add(shown, force=True)
-                for f in operand_files(g[0], g[2]):
+                for f in operand_files(g[0], g[2], dynamic=has_dynamic_verb(g[2])):
                     scan.add_file(f, seg["cwd"], operand=True)
                 for w in seg["words"][:g[3]]:  # `find . -name F -exec gh ...`, `xargs`: words before gh may name files
                     feeder(w, seg)
@@ -814,12 +861,14 @@ def collect(command: str, cwd: str, scan: Scan, depth: int = 0) -> None:
                 for w in seg["words"]:
                     feeder(w, seg, raw=filtered)
             for f in seg["stdin"]:
-                scan.add_file(f, seg["cwd"], operand=True, raw=filtered and not (g and is_write(g[0], g[1], g[2])))
+                scan.add_file(f, seg["cwd"], operand=True, raw=filtered and not write)
             for h in seg["here"]:
                 scan.add(h, operand=True)
     if not scan.token_write and loose_write(cleaned):
         scan.write = True                      # backstop: a gh write the token path could not place; words only, no files
     if scan.write:
+        if not parsed and not raw_added:
+            scan.add(command)                  # unparseable with a dynamic gh segment: scan the raw command too
         for w in words_all:                    # a body file or variable the same command writes first
             if own[w] > 0:                     # a write's own words went in above (a fence prefix removed); one use each,
                 own[w] -= 1                    # so a word that only equals a flag word elsewhere is scanned as written (am-02, C3)

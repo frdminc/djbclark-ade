@@ -676,6 +676,8 @@ def test_ensure_is_a_command_not_a_repo_name():
 
 
 def _cli_world(monkeypatch, world, px, **kw):
+    monkeypatch.delenv("ADE_PASEO_URL", raising=False)
+    monkeypatch.setenv("ADE_PASEO_TRANSPORT", "cli")
     monkeypatch.setattr(lead_of, "paseo_inspect_fn", lambda *a, **k: px.inspect)
     monkeypatch.setattr(lead_of, "paseo_list_agents_fn", lambda *a, **k: px.list_agents)
     monkeypatch.setattr(lead_of, "paseo_list_workspaces_fn", lambda *a, **k: (lambda: []))

@@ -1,5 +1,10 @@
 # Archived-send guard (ls-02, 2026-11-14)
 
+Use `bin/ade-send-registered` to send to a full UUID on a registered Paseo host. The
+guard resolves and verifies the server-qualified recipient before dispatch.
+The legacy CLI guard points callers to this command when the recipient is
+remote. [Registered-host messaging](cross-harness-messaging.md#paseo-agents-on-registered-hosts)
+
 Paseo un-archives and runs an archived agent that is sent a message. On 2026-11-14 the ex-lead 994234ba came back running
 (`Archived=false`) after a message reached it, and could act as a stale lead. #669 made the ADE tools follow a
 self-handoff's successor chain for the lead ids they pin; this guard covers the other path, a bare send to an id that a

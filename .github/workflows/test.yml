@@ -18,6 +18,14 @@ on:
 permissions:
   contents: read
 
+# CI run reduction (2026-12-18, queue backlog of 100+ runs on shared frdminc hosted runners):
+# a pull request keeps one Tests run, the newest head (a new push cancels the superseded run);
+# a master push keeps one running and only the newest pending (GitHub replaces an older pending
+# run in the same group); a manual dispatch is never grouped with anything else.
+concurrency:
+  group: tests-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || (github.event_name == 'push' && github.ref || format('dispatch-{0}', github.run_id)) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   pytest:
     # On request only (operator, 2026-10-29: "Nothing needs to use macos unless specifically
@@ -184,10 +192,35 @@ jobs:
         run: npm install --prefix "$RUNNER_TEMP/ade-cjs-fixture" --no-audit --no-fund esbuild
 
       - name: Run the test suite
+        id: full_suite
         if: steps.suite.outputs.needed == 'true'
         env:
           ADE_CI_ESBUILD: ${{ runner.temp }}/ade-cjs-fixture/node_modules/.bin/esbuild
-        run: uv run --with pytest --with pyyaml python -m pytest tests/ -q
+          ADE_SHADOW_ENABLED: ${{ vars.ADE_CI_SHADOW_ENABLED }}
+          ADE_SHADOW_SELECTOR_VERSION: ${{ vars.ADE_CI_SHADOW_SELECTOR_VERSION }}
+          ADE_SHADOW_PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          ADE_SHADOW_PR_BASE: ${{ github.event.pull_request.base.sha }}
+          ADE_SHADOW_PR_NUMBER: ${{ github.event.pull_request.number }}
+          ADE_SHADOW_PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          if [ "$ADE_SHADOW_ENABLED" = true ]; then
+            exec uv run --with pytest --with pyyaml python -c 'import runpy; runpy.run_path(".github/scripts/pytest-shadow-workflow.py", run_name="__main__")'
+          fi
+          exec uv run --with pytest --with pyyaml python -m pytest tests/ -q
+
+      - name: Record optional shadow comparison (never selects tests)
+        if: ${{ !cancelled() && vars.ADE_CI_SHADOW_ENABLED == 'true' && steps.suite.outputs.needed == 'true' && (steps.full_suite.outcome == 'success' || steps.full_suite.outcome == 'failure') }}
+        continue-on-error: true
+        env:
+          ADE_SHADOW_ENABLED: ${{ vars.ADE_CI_SHADOW_ENABLED }}
+          ADE_SHADOW_SELECTOR_VERSION: ${{ vars.ADE_CI_SHADOW_SELECTOR_VERSION }}
+          ADE_SHADOW_PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          ADE_SHADOW_PR_BASE: ${{ github.event.pull_request.base.sha }}
+          ADE_SHADOW_PR_NUMBER: ${{ github.event.pull_request.number }}
+          ADE_SHADOW_PUSH_BEFORE: ${{ github.event.before }}
+          ADE_SHADOW_STAGE: ${{ steps.full_suite.outputs.shadow_stage }}
+          ADE_SHADOW_TEST_STEP_OUTCOME: ${{ steps.full_suite.outcome }}
+        run: python3 .github/scripts/pytest-shadow-workflow.py summarize
 
       - name: Skipped full suite (prose/docs-only)
         if: steps.suite.outputs.needed != 'true'

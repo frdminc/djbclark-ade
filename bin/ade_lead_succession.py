@@ -195,6 +195,71 @@ def effective_lead(lead: str, state_dir: Path | None = None, home: Path | None =
     return enrolled if enrolled is not None else chain(lead, state_dir, home)[-1]
 
 
+def _label_dict(value):
+    """A registered host is remote input: labels that are not a mapping read as none (never an AttributeError)."""
+    return value if isinstance(value, dict) else {}
+
+
+def _registered_successor(row, fleet):
+    """Only native retirement plus corroborated lineage can replace a remote ID."""
+    labels = _label_dict(row.get("Labels"))
+    ident, server = row["Id"], row["ServerId"]
+    target = labels.get("ade.retired_to")
+    if str(labels.get("ade.retired", "")).lower() in {"1", "true", "yes"}:
+        if not isinstance(target, str) or not UUID_RE.fullmatch(target) or target == ident:
+            raise SuccessionError("registered host retirement is missing its successor identity")
+        successor = fleet.inspect(target, server)
+        next_labels = _label_dict(successor.get("Labels"))
+        if (next_labels.get("ade.predecessor") == ident
+                and next_labels.get("ade.chain") == (labels.get("ade.chain") or ident)):
+            return successor
+        raise SuccessionError("registered host retirement labels disagree")
+
+    if row.get("Archived") is not True:
+        return None
+    provenance = f"{server}:{ident}"
+    matches = [
+        candidate for candidate in fleet.agents(include_archived=True)
+        if candidate.get("serverId") != server
+        and _label_dict(candidate.get("labels")).get("ade.transferred_from") == provenance
+    ]
+    if len(matches) > 1:
+        raise SuccessionError("multiple registered agents claim the same transfer provenance")
+    if matches:
+        return fleet.inspect(matches[0]["id"], matches[0]["serverId"])
+    return None
+
+
+def registered_lead(lead, fleet, state_dir=None, home=None, *, allow_draining=False):
+    """Resolve exact addresses through local records and daemon-observed succession."""
+    seen = set()
+    row = None
+    while lead not in seen:
+        seen.add(lead)
+        owner = _coord().message_owner_address(lead, allow_draining=allow_draining)
+        if owner is not None:
+            return fleet.inspect(owner["agent"], owner["server"])
+        successor = successor_of(lead, state_dir, home)
+        if successor is not None:
+            lead, row = successor, None
+            continue
+        successor = successor_of(lead, state_dir, home, statuses=ACKNOWLEDGED)
+        if successor is not None:
+            try:
+                pending = fleet.inspect(successor)
+            except LookupError:
+                pending = None
+            if pending is not None and pending.get("Archived") is False:
+                lead, row = successor, pending
+                continue
+        row = row if row is not None else fleet.inspect(lead)
+        next_row = _registered_successor(row, fleet)
+        if next_row is None:
+            return row
+        lead, row = next_row["Id"], next_row
+    raise SuccessionError("registered-host lead succession is cyclic")
+
+
 def predecessors_by_distance(lead: str, state_dir: Path | None = None, home: Path | None = None) -> list[str]:
     """Every archived agent whose completed-handoff chain ends at `lead` (not `lead` itself), nearest handoff first. A chain
     that comes back to `lead` is a cycle: SuccessionError."""

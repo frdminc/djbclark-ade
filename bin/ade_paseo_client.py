@@ -1165,6 +1165,32 @@ class WsClient:
         self._seq += 1
         return f"ade-{self._seq}-{uuid.uuid4().hex[:6]}"
 
+    def host_directory(self) -> Dict[str, Any]:
+        payload, _ = self.rpc({"type": "hosts.list.request"}, expected_type="hosts.list.response")
+        directory = payload.get("directory")
+        if not isinstance(directory, dict) or not isinstance(directory.get("hosts"), list):
+            raise DaemonError("daemon returned an invalid host directory")
+        return directory
+
+    def send_agent_message(
+        self, agent_id: str, prompt: str, *, sender: str, sender_server: str, message_id: str,
+    ) -> Dict[str, Any]:
+        receipt, _ = self.rpc({
+            "type": "send_agent_message_request", "agentId": agent_id, "text": prompt,
+            "sourceAgentId": sender, "sourceAgentServerId": sender_server,
+            "activeTurnBehavior": "queue", "messageId": message_id,
+        }, expected_type="send_agent_message_response")
+        if receipt.get("agentId") != agent_id or receipt.get("accepted") is not True:
+            raise DaemonError("daemon did not confirm the requested agent send")
+        return receipt
+
+    def routed(self, server_id: str) -> "WsClient":
+        """A child session routed by the local daemon over a registered host link."""
+        return WsClient(
+            self.target.ws_url, timeout=self.timeout,
+            ws_factory=lambda _target, _timeout: _HostRoute(self, server_id),
+        )
+
     def rpc(
         self,
         message: Dict[str, Any],
@@ -1852,6 +1878,57 @@ class SnapshotCache:
             raise
 
 
+class _HostRoute:
+    """Text-frame transport for an authenticated Paseo host route."""
+
+    def __init__(self, parent: WsClient, server_id: str) -> None:
+        self.parent = parent
+        self.server_id = server_id
+        self.scope_id = uuid.uuid4().hex
+        self.route_id: Optional[str] = None
+
+    def connect(self) -> None:
+        result, _ = self.parent.rpc({
+            "type": "hosts.route.open.request", "serverId": self.server_id, "scopeId": self.scope_id,
+        }, expected_type="hosts.route.open.response")
+        self.route_id = result.get("routeId")
+        if not isinstance(self.route_id, str) or not self.route_id:
+            raise DaemonError("daemon returned an invalid host route")
+
+    def send_json(self, msg: Dict[str, Any]) -> None:
+        self.parent._ws.send_json({"type": "session", "message": {
+            "type": "hosts.route.frame.request", "routeId": self.route_id,
+            "data": json.dumps(msg), "binary": False,
+        }})
+
+    def recv_json(self, deadline: float) -> Dict[str, Any]:
+        while True:
+            raw = self.parent._ws.recv_json(deadline)
+            msg = raw.get("message") if raw.get("type") == "session" else raw
+            payload = msg.get("payload") if isinstance(msg, dict) else None
+            if not isinstance(payload, dict) or payload.get("subscriptionId") != self.route_id:
+                continue
+            if msg.get("type") == "hosts.route.closed":
+                raise DaemonError("registered host route closed")
+            if msg.get("type") == "hosts.route.frame":
+                try:
+                    frame = json.loads(payload["data"])
+                except (KeyError, TypeError, ValueError) as exc:
+                    raise DaemonError("invalid frame from registered host") from exc
+                if isinstance(frame, dict):
+                    return frame
+
+    def close(self) -> None:
+        if self.route_id:
+            try:
+                self.parent._ws.send_json({"type": "session", "message": {
+                    "type": "hosts.route.close.request", "routeId": self.route_id, "scopeId": self.scope_id,
+                }})
+            except (OSError, DaemonError):
+                pass
+            self.route_id = None
+
+
 # ---------------------------------------------------------------- Unified PaseoClient facade
 
 
@@ -1908,7 +1985,7 @@ class PaseoClient:
             raise DaemonError("MCP transport unavailable for WebSocket-only daemon URL")
         return self._mcp
 
-    def _ws(self, *, max_message_bytes: Optional[int] = None) -> WsClient:
+    def websocket(self, *, max_message_bytes: Optional[int] = None) -> WsClient:
         if self.target.mcp_only:
             raise DaemonError("WebSocket transport unavailable for MCP-only daemon URL")
         return WsClient(
@@ -1918,6 +1995,8 @@ class PaseoClient:
             ws_factory=self._ws_factory,
             max_message_bytes=max_message_bytes,
         )
+
+    _ws = websocket
 
     def health(self) -> Dict[str, Any]:
         return self.mcp.health()

@@ -55,6 +55,7 @@ DEFAULT_LOG = Path(".local/state/djbclark-ade/send-guard-overrides.jsonl")
 EXIT_REFUSED = 4  # the ADE report class for "blocked"
 EXIT_REDIRECT = 3  # send to the decision's target, not to the one asked for
 MAX_PARENT_HOPS = 8  # a worker's worker's worker ...: further up is no proof
+REGISTERED_SEND_HINT = "use ade-send-registered FULL-UUID --prompt TEXT (or ~/src/djbclark-ade/bin/ade-send-registered)"
 SERVER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
 
 
@@ -68,12 +69,95 @@ class Decision:
     proof: str = ""  # with resumed == "owner": the evidence (`label:ade.lead=<id>` or `parent:<id>`)
     target_server_id: str | None = None  # Phase 2D: cross-host successor server_id for `--host` rewrite
     final: bool = False  # on a `refuse`: permanent (an archived agent no handoff replaced), not a transient fail-closed deferral
+    server_id: str | None = None  # resolved registered-host route, never an address inferred from the caller text
+    check_registered: bool = False  # local evidence cannot rule out a registered successor
 
     def as_dict(self) -> dict:
         out = {"action": self.action, "target": self.target, "reason": self.reason}
         if self.target_server_id:
             out["target_server_id"] = self.target_server_id
+        if self.server_id:
+            out["server_id"] = self.server_id
         return out
+
+
+def _registered_fence(target, fleet, *, env, home, leads):
+    """Phase 2D fleet-lead fence for the registered-host path. It reuses the helpers `guard()` runs first: a transferring
+    lead is refused; a predecessor is redirected to its owner only after the owner is verified live (`Archived is False`)
+    on the exact server through `fleet.inspect` (fail closed). Returns a final Decision, or None to go on."""
+    fence = _check_fleet_lead_fence(target, env=env, home=home, fleet_leads=leads)
+    if fence is None or fence.action != REDIRECT:
+        return fence
+    srv = fence.target_server_id
+    if srv is not None and not SERVER_ID_RE.fullmatch(srv):
+        return Decision(REFUSE, fence.target, f"invalid cross-host target_server_id {srv!r}")
+    try:
+        info = fleet.inspect(fence.target, srv)
+    except LookupError:
+        return Decision(REFUSE, fence.target,
+                        f"fleet redirect successor {fence.target} is unknown on the registered hosts; refusing fail-closed")
+    except (paseo_client.DaemonError, OSError) as exc:
+        return Decision(REFUSE, fence.target,
+                        f"cannot verify fleet redirect successor {fence.target} ({type(exc).__name__}); refusing fail-closed")
+    if info.get("Archived") is not False:
+        return Decision(REFUSE, fence.target, f"fleet redirect successor {fence.target} is archived (or Archived unreadable): "
+                        "a redirected send would un-archive and run it (ls-02)")
+    again = _check_fleet_lead_fence(fence.target, env=env, home=home, fleet_leads=leads)
+    if again is not None:
+        return Decision(REFUSE, fence.target, f"fleet redirect successor {fence.target} is itself fenced ({again.reason}); "
+                        "refusing a chained redirect")
+    return Decision(REDIRECT, fence.target, fence.reason, server_id=info["ServerId"])
+
+
+def guard_registered(target, fleet, *, state_dir=None, home=None, env=None, fleet_leads=None):
+    """Strict, host-qualified decision for a fleet send. Never resumes an archive. Runs the fleet-lead fence first, as
+    `guard()` does: an unreadable lead authority refuses, a transferring lead refuses, a predecessor redirects to its
+    verified successor."""
+    env = os.environ if env is None else env
+    if fleet_leads is None:
+        leads, leads_err = _read_fleet_leads(env, home=home)
+        if leads_err is not None:
+            return Decision(REFUSE, target, f"fleet lead authority unavailable ({leads_err}); refusing send fail-closed")
+    else:
+        leads = fleet_leads
+    fenced = _registered_fence(target, fleet, env=env, home=home, leads=leads)
+    if fenced is not None:
+        return fenced
+    try:
+        info = succ.registered_lead(target, fleet, state_dir, home, allow_draining=True)
+    except LookupError:
+        return Decision(REFUSE, target, "agent or its successor not found on the reachable registered hosts")
+    except (succ.SuccessionError, _coord().CoordinationError, paseo_client.DaemonError, OSError) as exc:
+        return Decision(REFUSE, target, f"registered-host recipient could not be verified: {exc}")
+    if info.get("Archived") is not False:
+        return Decision(REFUSE, target, "resolved agent is archived; no verified live successor")
+    resolved = info["Id"]
+    if resolved != target:
+        late = _check_fleet_lead_fence(resolved, env=env, home=home, fleet_leads=leads)
+        if late is not None:
+            return Decision(REFUSE, resolved, f"resolved successor {resolved} is itself fenced ({late.reason}); refusing")
+    return Decision(PASS if resolved == target else REDIRECT, resolved, server_id=info["ServerId"])
+
+
+def send_registered(fleet, decision, prompt, *, sender, message_id):
+    """Submit one guarded prompt over the exact resolved server, without write retries."""
+    if decision.action == REFUSE or decision.server_id is None:
+        raise ValueError(decision.reason or "send needs a verified registered-host route")
+    if decision.target == sender:
+        raise ValueError("refusing a send to the caller itself")
+    if fleet.inspect(sender, fleet.local_server).get("Archived") is not False:
+        raise ValueError("sender must be an unarchived agent on the local daemon")
+    with fleet.connect(decision.server_id) as ws:
+        current = ws.fetch_agent(decision.target)
+        if current.get("id") != decision.target or current.get("archivedAt"):
+            raise ValueError("recipient changed or was archived before dispatch")
+        receipt = ws.send_agent_message(
+            decision.target, prompt, sender=sender, sender_server=fleet.local_server, message_id=message_id,
+        )
+    return {
+        "status": receipt.get("deliveryStatus") or "sent", "agent_id": decision.target,
+        "server_id": decision.server_id, "message_id": message_id,
+    }
 
 
 
@@ -238,9 +322,9 @@ def decide(target: str, inspect, allow_archived: bool | str | None = False, stat
     try:
         record = _record(inspect, target)
     except Exception:  # noqa: BLE001 - Paseo unreadable: fail open, the send reports its own error
-        return Decision(PASS, target, "paseo could not inspect the target: not guarded")
+        return Decision(PASS, target, "paseo could not inspect the target: not guarded", check_registered=True)
     if record is None or not isinstance(record.get("Id"), str):
-        return Decision(PASS, target, "unknown to paseo: not guarded")
+        return Decision(PASS, target, "unknown to paseo: not guarded", check_registered=True)
     ident = record["Id"]
     try:
         current = _follow(ident, inspect, state_dir, home)
@@ -259,19 +343,19 @@ def decide(target: str, inspect, allow_archived: bool | str | None = False, stat
             return Decision(PASS, target, f"{ident} was replaced by {current}, but {ALLOW_REPLACED_ENV} names it and it is live: "
                             "sent as asked", replaced_by=current)
         return Decision(REDIRECT, current, f"{ident} was replaced through a self-handoff (completed, or acknowledged and not yet "
-                        f"archived); send to {current}")
+                        f"archived); send to {current}", check_registered=successor is None)
     if record.get("Archived") is True and not (allow_archived is True or allow_archived == ident):
         proof = owner_proof(ident, sender, inspect, ls_label, state_dir, home)
         if proof:  # operator ruling 2026-11-21: a lead may un-archive its own archived worker without asking
             return Decision(PASS, target, f"{ident} is archived and is the sender's own worker ({proof}): resumed (logged)",
-                            resumed="owner", proof=proof)
+                            resumed="owner", proof=proof, check_registered=True)
         suffix = _candidate_suffix(find_candidates, record)
         return Decision(REFUSE, target, f"{ident} is archived and no completed handoff replaced it: a send would un-archive "
                         f"and run it. Your own archived worker (launched by you or a lead you replaced: its `ade.lead=<you>` label, or "
                         f"your session as its Paseo parent) is let through without asking anyone, and this one is not provably yours. "
                         f"Send to its live owner; resuming another agent's archived one needs the operator's explicit "
-                        f"instruction ({ALLOW_ENV}=<its full id>, for that one send){suffix}", final=True)
-    return Decision(PASS, target)
+                        f"instruction ({ALLOW_ENV}=<its full id>, for that one send){suffix}", final=True, check_registered=True)
+    return Decision(PASS, target, check_registered=record.get("Archived") is True)
 
 
 def _transport_env(env):
@@ -695,6 +779,14 @@ def _local_server_id(env=None, *, home: Path | None = None) -> str | None:
     return None
 
 
+def _daemon_server_id(env=None) -> str | None:
+    """The local daemon's serverId read over its WebSocket. Only reached when `_local_server_id` knows nothing; tests
+    patch this (the conftest autouse fixture makes any unpatched call fail closed, never touching a live daemon)."""
+    with paseo_client.PaseoClient(env=env, timeout=5).websocket() as ws:
+        sid = ws.server_info.get("serverId")
+    return sid if isinstance(sid, str) and sid else None
+
+
 def _verify_fleet_redirect(
     decision: Decision,
     *,
@@ -828,6 +920,26 @@ def _guard_remote(
     return Decision(PASS, target)
 
 
+def _registered_legacy_route(target, paseo, env, state_dir, home):
+    if not succ.UUID_RE.fullmatch(target) or paseo_client.transport_mode(cli_override=paseo, env=env) != "daemon":
+        return None
+    from ade_paseo_fleet import Fleet
+
+    try:
+        with Fleet(paseo_client.PaseoClient(env=env, timeout=5)) as fleet:
+            route = guard_registered(target, fleet, state_dir=state_dir, home=home)
+            if route.server_id and route.server_id != fleet.local_server:
+                # Legacy callers still execute the local CLI. Never give them
+                # a remote UUID as though it were a local destination.
+                return Decision(REFUSE, target, f"recipient is on a registered remote host; {REGISTERED_SEND_HINT}",
+                                server_id=route.server_id)
+            if route.action == REDIRECT:
+                return Decision(REDIRECT, route.target, "verified successor on this daemon")
+    except (paseo_client.DaemonError, OSError):
+        pass
+    return None
+
+
 def guard(target: str, paseo: str = "paseo", env=None, log_path: Path | None = None, source: str = "send",
           remote_host: str | None = None, **kw) -> Decision:
     """`decide` over the real paseo CLI, honouring ADE_ALLOW_ARCHIVED_SEND, ADE_ALLOW_REPLACED_SEND and the sender's ownership
@@ -847,10 +959,22 @@ def guard(target: str, paseo: str = "paseo", env=None, log_path: Path | None = N
     lead_dec = _check_fleet_lead_fence(target, env=env, home=eff_home, fleet_leads=leads)
     if lead_dec is not None:
         return _verify_fleet_redirect(lead_dec, paseo=paseo, env=env, home=eff_home, cli_paseo=cli_paseo)
-    message_owner = _coord().message_owner  # active or draining role owner (a drained owner must get "archive now")
     allow = env.get(ALLOW_ENV) or False
+    coord = _coord()
+    daemon = remote_host is None and paseo_client.transport_mode(cli_override=paseo, env=env) == "daemon"
     try:
-        enrolled = message_owner(target)
+        owner_fn = getattr(coord, "message_owner_address", None)
+        if daemon and callable(owner_fn):
+            owner = owner_fn(target)
+            enrolled = owner["agent"] if owner is not None else None
+            if owner is not None:
+                # No network when the local serverId is known (env or ~/.paseo/server-id); the daemon socket is a last resort.
+                local_srv = _local_server_id(env, home=eff_home) or _daemon_server_id(env)
+                if local_srv != owner["server"]:
+                    return Decision(REFUSE, target, f"broker owner is on another registered host; {REGISTERED_SEND_HINT}",
+                                    server_id=owner["server"])
+        else:
+            enrolled = coord.message_owner(target)
         if enrolled is not None and not succ.UUID_RE.fullmatch(enrolled):
             # The broker's owner string becomes a `paseo send` argv element (and an inspect argument): never an option-shaped or
             # otherwise garbled value (adversary review of PR 1331 round 2, D). Not echoed: it is untrusted text.
@@ -964,6 +1088,10 @@ def guard(target: str, paseo: str = "paseo", env=None, log_path: Path | None = N
             end_fence = _check_fleet_lead_fence(local_end, env=env, home=eff_home, fleet_leads=leads)
             if end_fence is not None:
                 return _verify_fleet_redirect(end_fence, paseo=paseo, env=env, home=eff_home, cli_paseo=cli_paseo)
+    if d.check_registered:
+        registered = _registered_legacy_route(target, paseo, env, kw.get("state_dir"), kw.get("home"))
+        if registered is not None:
+            return registered
     if d.replaced_by:
         log_override(d, log_path, source)
     if d.resumed:

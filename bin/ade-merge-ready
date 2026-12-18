@@ -36,10 +36,11 @@ head — each marker names the tip `headRefOid` just collected.
 authenticates afresh: after the PRs and tip heads are selected and every check above has passed (operator login,
 `--i-reviewed`, `--yes`, `--expect-head`), and before the first post, it runs `~/.local/bin/sudo-ask --no-window -k /usr/bin/printf …`
 (an Allow dialog naming the repo and every `PR N head <40-hex>` about to receive an APPROVE, then sudo's Touch ID/password;
-`--no-window` (2026-11-23) refuses silent approval-window bypass and fails closed if an older `sudo-ask` rejects it),
-else `/usr/bin/sudo -k /usr/bin/true` when sudo-ask is absent (the design of site-public's `bg approve-local`). A refusal,
-a failure, a timeout, or a selection too long for one dialog posts nothing and exits 3. Dry-run, `approve-paste`, classify
-and the other subcommands never ask. There is deliberately **no flag, env var or config that skips it** (tests stub
+`--no-window` (2026-11-23) refuses silent approval-window bypass and fails closed if an older `sudo-ask` rejects it).
+If `~/.local/bin/sudo-ask` is absent or not executable, it fails closed with exit 3 (`sudo-ask unavailable`) and posts
+nothing — there is no `/usr/bin/sudo -k /usr/bin/true` fallback (#1312: `/usr/bin/true` may be NOPASSWD and pass silently
+without a prompt). A refusal, a failure, a timeout, or a selection too long for one dialog also posts nothing and exits 3.
+Dry-run, `approve-paste`, classify and the other subcommands never ask. There is deliberately **no flag, env var or config that skips it** (tests stub
 `confirm_approve_post` or `subprocess.run` inside their own process); the helper runs with a scrubbed environment (a
 caller's `BASH_ENV`, `ENV`, `SHELLOPTS` or exported bash function cannot make sudo-ask exit 0 early) and its path comes
 from the password database, not `$HOME`. It guards honest mistakes and an agent approving its
@@ -1158,9 +1159,10 @@ def require_expect_heads(
             )
 
 
-# Fresh operator authentication before `approve-post` posts anything (ap-01, 2026-11-15). Same design as site-public's
-# `bg approve-local`: djbclark's Touch ID helper `sudo-ask --no-window -k` (an Allow dialog that shows the text, then
-# sudo's Touch ID/password, ignoring both any open approval window and any cached sudo ticket), else `sudo -k /usr/bin/true`.
+# Fresh operator authentication before `approve-post` posts anything (ap-01, 2026-11-15). Uses djbclark's Touch ID helper
+# `sudo-ask --no-window -k` (an Allow dialog that shows the text, then sudo's Touch ID/password, ignoring both any open
+# approval window and any cached sudo ticket), and fails closed if `sudo-ask` is absent or not executable (#1312: never
+# fall back to `sudo -k /usr/bin/true`, which may be NOPASSWD and pass silently without a prompt).
 # There is deliberately no flag, env var or config that skips it; tests stub `confirm_approve_post` or `subprocess.run` inside their own process.
 def _account_home() -> str:
     """The account's home directory from the password database, never `$HOME` (an agent can repoint that)."""
@@ -1170,9 +1172,7 @@ def _account_home() -> str:
 
 
 SUDO_ASK = os.path.join(_account_home(), ".local", "bin", "sudo-ask")
-SUDO = "/usr/bin/sudo"
 PRINTF = "/usr/bin/printf"
-TRUE = "/usr/bin/true"
 AUTH_TIMEOUT = 700  # sudo-ask waits up to 600 s for a click; past this the tool gives up and posts nothing
 # sudo-ask shows its argv shell-quoted and cut at 700 characters; a dialog that would be cut hides PRs, so it is refused.
 DIALOG_COST_MAX = 620
@@ -1230,14 +1230,16 @@ def confirm_approve_post(repo: str, rows: list[dict]) -> None:
     # 2026-11-23: PR merge sign-off is pinned to `always-prompt` (site-public-djbclark `config/approval-gates.toml`
     # gate `ade-merge-ready-approve-post`, `policy = "always-prompt"`): never consult `approval-gate` or accept an
     # open approval window; always prompt afresh via `sudo-ask --no-window -k` (failing closed if an older `sudo-ask`
-    # rejects `--no-window`) or `sudo -k`.
+    # rejects `--no-window`).
+    # 2026-12-18 (#1312): fail closed when `sudo-ask` is absent or not executable; never fall back to
+    # `/usr/bin/sudo -k /usr/bin/true`, which may be NOPASSWD and pass silently without a prompt.
+    if not (os.path.isfile(SUDO_ASK) and os.access(SUDO_ASK, os.X_OK)):
+        raise RuntimeError(
+            f"approve-post: sudo-ask unavailable ({SUDO_ASK}); nothing was posted"
+        )
     print(f"ade-merge-ready: asking djbclark to confirm: {text}", file=sys.stderr)
-    if os.path.isfile(SUDO_ASK) and os.access(SUDO_ASK, os.X_OK):
-        # `--no-window` skips sudo-ask's window bypass; the Allow dialog shows `text` (mouse click only), then sudo asks for Touch ID/password.
-        argv = [SUDO_ASK, "--no-window", "-k", PRINTF, "%s\\n", text]
-    else:
-        # -k with a command: ask afresh, run /usr/bin/true, leave the machine's sudo ticket as it was.
-        argv = [SUDO, "-k", TRUE]
+    # `--no-window` skips sudo-ask's window bypass; the Allow dialog shows `text` (mouse click only), then sudo asks for Touch ID/password.
+    argv = [SUDO_ASK, "--no-window", "-k", PRINTF, "%s\\n", text]
     try:
         p = subprocess.run(argv, stdout=subprocess.DEVNULL, timeout=AUTH_TIMEOUT, env=_auth_env(), check=False)
     except (subprocess.TimeoutExpired, OSError) as e:

@@ -56,6 +56,8 @@ import time
 from typing import Any, Sequence
 import uuid
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 # SendMessage names for the parent of a Claude Code Agent-tool sub-agent. They are not Paseo agent ids:
 # `paseo send` to them fails with "Agent not found: main" (2026-11-13), and the Agent tool already
 # returns the sub-agent's final message to its parent, so there is nothing to push.
@@ -367,11 +369,14 @@ DEFAULT_POST_ACK_POLL = 0.25
 
 
 def wait_for_idle(worker_id: str, *, timeout: float = 30.0, paseo: str = "paseo",
-                  remote_host: str | None = None) -> bool:
+                  remote_host: str | None = None, inspect=None) -> bool:
     """Poll agent inspect until Status is idle (and not Archived) or timeout expires."""
     deadline = time.monotonic() + max(0.0, timeout)
     while True:
-        st, archived = inspect_agent(worker_id, paseo=paseo, remote_host=remote_host)
+        st, archived = (
+            inspect(worker_id) if inspect is not None
+            else inspect_agent(worker_id, paseo=paseo, remote_host=remote_host)
+        )
         if archived is True:
             return False
         if st == "idle":
@@ -391,6 +396,7 @@ def wait_for_post_ack_idle(
     poll_interval: float = DEFAULT_POST_ACK_POLL,
     paseo: str = "paseo",
     remote_host: str | None = None,
+    inspect=None,
 ) -> bool:
     """Wait for an acked worker to ingest the prompt ack and settle back to `idle` (#1190).
 
@@ -422,7 +428,10 @@ def wait_for_post_ack_idle(
 
     saw_wake = False
     while True:
-        st, archived = inspect_agent(worker_id, paseo=paseo, remote_host=remote_host)
+        st, archived = (
+            inspect(worker_id) if inspect is not None
+            else inspect_agent(worker_id, paseo=paseo, remote_host=remote_host)
+        )
         if archived is True:
             return True
         if st == "unknown":
@@ -455,6 +464,7 @@ def lead_ack(
     post_ack_timeout: float | None = None,
     post_ack_wake_window: float | None = None,
     post_ack_poll_interval: float = DEFAULT_POST_ACK_POLL,
+    registered_hosts: bool = False,
 ) -> tuple[int, dict[str, Any]]:
     """Execute both delivery-proof routes (or disk-only when `disk_only=True`):
     (b) write <done>.ack on disk
@@ -490,6 +500,10 @@ def lead_ack(
 
     if not msg_id:
         return 2, {"status": "failed", "error": "--msg-id is required for legacy --lead-ack"}
+
+    # Fleet sidecars own the transport and retain the remote disk mirror.
+    if registered_hosts and not disk_only and sidecar is None:
+        return registered_lead_ack(worker, msg_id, done, timeout=timeout, post_ack_timeout=post_ack_timeout)
 
     remote_host: str | None = None
     remote_host_err: str | None = None
@@ -610,6 +624,54 @@ def lead_ack(
     return (0 if routes else 1), result
 
 
+def registered_lead_ack(worker, msg_id, done, *, timeout, post_ack_timeout):
+    """Queue an ack only to the addressed worker, preserving the disk route when present."""
+    from ade_paseo_client import DaemonError
+    from ade_paseo_fleet import Fleet
+    from ade_send_guard import guard_registered, send_registered
+
+    routes = []
+    result = {"status": "failed", "worker": worker, "msg_id": msg_id, "routes": routes}
+    try:
+        with Fleet() as fleet:
+            row = fleet.inspect(worker)
+            server = row["ServerId"]
+            if row["Archived"] is not False:
+                return 4, {**result, "status": "refused", "archived": True}
+            if done:
+                result["ack_file"] = write_ack_file(done, worker=worker, msg_id=msg_id)
+                routes.append("disk")
+
+            def inspect(ident):
+                current = fleet.inspect(ident, server)
+                status = current.get("Status") or "unknown"
+                if status == "closed" and current["Archived"] is False:
+                    status = "idle"
+                return status, current["Archived"]
+
+            if wait_for_idle(worker, timeout=timeout, inspect=inspect):
+                route = guard_registered(worker, fleet)
+                if route.target != worker or route.server_id != server:
+                    raise ValueError(route.reason or "worker moved before acknowledgement")
+                receipt = send_registered(
+                    fleet, route, f"ack {worker} {msg_id}",
+                    sender=os.environ.get("PASEO_AGENT_ID", ""), message_id=str(uuid.uuid4()),
+                )
+                routes.append("prompt")
+                settle_for = timeout if post_ack_timeout is None else post_ack_timeout
+                if settle_for > 0:
+                    result["post_ack_settled"] = wait_for_post_ack_idle(
+                        worker, delivery_status=receipt["status"], timeout=settle_for, inspect=inspect,
+                    )
+            else:
+                result["warning"] = "worker did not become available for acknowledgement"
+    except (DaemonError, LookupError, OSError, ValueError) as exc:
+        result["warning"] = str(exc)
+    if routes:
+        result["status"] = "acked"
+    return (0 if routes else 1), result
+
+
 def record_sent_notice(report: str | None, msg_id: object, sender: str, done: str | None) -> None:
     """Record transport acceptance for local reports without storing message text."""
     try:
@@ -702,7 +764,6 @@ def guard_target(requester: str, paseo: str, *, remote_host: str | None = None) 
     never lets a completion notice or `--lead-ack` resurrect an archived worker (#1094).
     """
     try:
-        sys.path.insert(0, str(Path(__file__).resolve().parent))
         import ade_send_guard  # noqa: PLC0415 - lazy: this script is copied alone in tests
         guard_env = {k: v for k, v in os.environ.items() if k != ade_send_guard.SENDER_ENV}
         d = ade_send_guard.guard(requester, paseo=paseo, env=guard_env, remote_host=remote_host)
@@ -758,7 +819,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     # Lead / check options
     p.add_argument("--worker", help="worker agent id (for --lead-ack)")
-    p.add_argument("--done", help="done marker path (required for --lead-ack, optional override for --send)")
+    p.add_argument("--done", help="done marker path (required for --lead-ack unless using a prompt-only registered-host ack; optional override for --send)")
+    p.add_argument("--registered-hosts", action="store_true",
+                   help="route --send or --lead-ack by full agent UUID over registered Paseo hosts")
     p.add_argument("--disk-only", action="store_true",
                    help="with --lead-ack, write <done-path>.ack on disk only without inspecting or messaging Paseo")
     p.add_argument("--timeout", type=float, default=None,
@@ -796,7 +859,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.msg_id == "":
             sys.stderr.write("completion-notice: --msg-id must be non-empty\n")
             return 2
-        if not args.done:
+        if not args.done and (not args.registered_hosts or args.disk_only):
             sys.stderr.write("completion-notice: --done is required for --lead-ack\n")
             return 2
         if args.post_ack_timeout is not None and args.post_ack_timeout < 0:
@@ -812,6 +875,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             paseo=args.paseo,
             disk_only=args.disk_only,
             post_ack_timeout=post_ack_timeout,
+            registered_hosts=args.registered_hosts,
         )
         print(json.dumps(result))
         return rc
@@ -868,6 +932,26 @@ def main(argv: Sequence[str] | None = None) -> int:
                 record_sent_notice(parsed.get("report"), enrolled.get("msg_id"), parsed["sender"] or "", args.done)
             print(json.dumps(enrolled))
             return 0 if enrolled["status"] == "broker-accepted" else 5
+    if args.do_send and args.registered_hosts:
+        from ade_paseo_client import DaemonError
+        from ade_paseo_fleet import Fleet
+        from ade_send_guard import REFUSE, guard_registered, send_registered
+
+        if not msg_id or args.sender != os.environ.get("PASEO_AGENT_ID"):
+            p.error("--registered-hosts requires --msg-id and the current Paseo sender identity")
+        try:
+            with Fleet() as fleet:
+                route = guard_registered(requester, fleet)
+                if route.action == REFUSE:
+                    print(json.dumps({"status": "refused", "error": route.reason}))
+                    return 4
+                receipt = send_registered(fleet, route, message, sender=args.sender, message_id=msg_id)
+                record_sent_notice(parsed.get("report"), msg_id, parsed["sender"] or "", args.done)
+                print(json.dumps({**receipt, "result": "accepted", "msg_id": msg_id, "exit_code": 5}))
+                return 5
+        except (DaemonError, LookupError, OSError, ValueError) as exc:
+            print(json.dumps({"status": "failed", "error": str(exc)}))
+            return 1
     target_host: str | None = None
     if not args.do_print:  # ls-02: a lead replaced by a self-handoff gets its successor; an archived one gets nothing
         guarded = guard_target(requester, args.paseo)
