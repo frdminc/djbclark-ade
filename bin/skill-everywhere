@@ -589,11 +589,6 @@ for name in "$@"; do
     fi
     if ! target_installed "$bin"; then printf '  %-13s not installed\n' "$bin"; continue; fi
     if [[ $dir == via* || $dir == x* ]]; then printf '  %-13s %s\n' "$bin" "${dir#x }"; continue; fi
-    # Progress installed its Antigravity copy under config/skills. Use that
-    # location on those hosts so Antigravity does not see two copies.
-    if [[ $bin == gemini && $name == paseo-progress && -d $HOME/.gemini/config/skills ]]; then
-      dir="$HOME/.gemini/config/skills"
-    fi
     dir="${dir/#\~/$HOME}"; link="$dir/$name"
     # A tool that rewrites its own skill file in place must not get a link into the tracked source: the write goes through
     # the link and dirties the repo (2026-11-30: graft's Antigravity host overwrote skills/graft/SKILL.md via

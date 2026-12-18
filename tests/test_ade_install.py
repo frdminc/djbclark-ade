@@ -2367,14 +2367,14 @@ def test_catalog_rejects_unknown_platform_names(tmp_path, bad):
 def test_progress_integration_observes_daemon_selected_skill(tmp_path, monkeypatch, bundled_text):
     root = tmp_path / "repo"
     plugin = tmp_path / "selected-plugin"
-    relative = Path("skills/paseo-progress/SKILL.md")
-    canonical = root / relative
+    canonical = root / "skills/ade-paseo-progress/SKILL.md"
     canonical.parent.mkdir(parents=True)
-    canonical.write_text("canonical")
-    bundled = plugin / relative
+    canonical_text = "---\nname: ade-paseo-progress\n---\ncanonical"
+    canonical.write_text(canonical_text)
+    bundled = plugin / "skills/paseo-progress/SKILL.md"
     if bundled_text is not None:
         bundled.parent.mkdir(parents=True)
-        bundled.write_text(bundled_text)
+        bundled.write_text(f"---\nname: paseo-progress\n---\n{bundled_text}")
 
     monkeypatch.setattr(ai, "_probe_executable_missing", lambda name: False)
     monkeypatch.setattr(ai.shutil, "which", lambda name: None)
@@ -2393,4 +2393,6 @@ def test_progress_integration_observes_daemon_selected_skill(tmp_path, monkeypat
         assert skill.status == "warn"
         assert ("drift" if bundled_text else "bundled skill missing") in skill.detail
     assert command.status == "warn"
-    assert canonical.read_text() == "canonical"
+    assert skill.id == "ade-paseo-progress"
+    assert command.id == "paseo-progress"
+    assert canonical.read_text() == canonical_text

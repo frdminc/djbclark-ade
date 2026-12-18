@@ -1,5 +1,5 @@
 ---
-name: paseo-progress
+name: ade-paseo-progress
 description: Keep the Paseo Progress dashboard live with the Progress tools or the paseo-progress command. Use when working through a spec or a set of tickets, on any job over 5 steps or 30 minutes, or when the user asks for a progress dashboard.
 ---
 

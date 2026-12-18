@@ -70,7 +70,7 @@ progress or completion report. `ade-update` links the CLI onto PATH, and
 
 Paseo fork rollouts use the [fleet plugin manifest and reconciler](docs/paseo-plugins.md) to verify plugin sources and enablement across the four hosts.
 
-[`paseo-progress`](skills/paseo-progress/SKILL.md) is linked by
+[`ade-paseo-progress`](skills/ade-paseo-progress/SKILL.md) is linked by
 `skill-everywhere`. The plugin's **Install command** action owns the launcher
 on PATH (`~/.local/bin/paseo-progress` on Linux and macOS). It resolves the
 plugin path through Paseo on each invocation, so plugin updates can move the

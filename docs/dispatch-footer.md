@@ -48,8 +48,8 @@ The `acp-dispatch footer` helper left with the Wave 6 shim deletion (2026-11-14,
 32. **Dispatch workers use Progress only to update the lead's assigned ticket.**
     Run only `paseo-progress ticket update` for the supplied ticket. Workers
     leave `question ask`, `start` and `finish` to the lead and route their
-    questions through the lead under AGENTS.md order 13, even if the Progress
-    skill is loaded. Use the
+    questions through the lead under AGENTS.md order 13, even if the
+    `ade-paseo-progress` skill is loaded. Use the
     command prefix in the footer. Replace `<flags>` with
     `--status working --stage Build` at start, a stage or note at major
     milestones (for example `--stage Verify`), and `--status done` after
