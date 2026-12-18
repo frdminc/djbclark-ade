@@ -147,7 +147,13 @@ The send prints `agent_id`, `server_id`, and `message_id`. Exit 5 means
 Paseo accepted the prompt. After the recipient replies, check delivery from
 the original sender's turn with the effective agent and server IDs from
 the receipt. The check reads the latest 200 timeline entries and requires
-native message provenance and the matching acknowledgement line.
+an agent message whose sender id and server id match the peer and the
+matching acknowledgement line. The sender fields are stamped by the sending
+client, not verified by the daemon, so the ack proves routing, not identity;
+peers on registered hosts are trusted as the operator (`docs/peer-trust.md`).
+Successor labels (`ade.retired_to`, `ade.transferred_from`) are likewise
+self-asserted on any registered host. The recipient-side lead ack also wakes a
+`closed` (not archived) worker, which is a paid turn, by design.
 
 ```sh
 # Recipient

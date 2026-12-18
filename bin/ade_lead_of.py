@@ -872,6 +872,17 @@ def resolve_repo_lead(
         except LookupError:
             stale_record = resolved
             info = None
+        except (succ.SuccessionError, _coord().CoordinationError) as exc:
+            return {
+                "repo": clean,
+                "lead": None,
+                "short_id": None,
+                "verified": False,
+                "source": "error",
+                "reason": str(exc),
+                "stale_record": recorded_id,
+                "candidates": [],
+            }
         except Exception:  # noqa: BLE001 - Paseo unavailable: cannot confirm recorded lead is live
             return {
                 "repo": clean,

@@ -195,16 +195,21 @@ def effective_lead(lead: str, state_dir: Path | None = None, home: Path | None =
     return enrolled if enrolled is not None else chain(lead, state_dir, home)[-1]
 
 
+def _label_dict(value):
+    """A registered host is remote input: labels that are not a mapping read as none (never an AttributeError)."""
+    return value if isinstance(value, dict) else {}
+
+
 def _registered_successor(row, fleet):
     """Only native retirement plus corroborated lineage can replace a remote ID."""
-    labels = row.get("Labels") or {}
+    labels = _label_dict(row.get("Labels"))
     ident, server = row["Id"], row["ServerId"]
     target = labels.get("ade.retired_to")
     if str(labels.get("ade.retired", "")).lower() in {"1", "true", "yes"}:
         if not isinstance(target, str) or not UUID_RE.fullmatch(target) or target == ident:
             raise SuccessionError("registered host retirement is missing its successor identity")
         successor = fleet.inspect(target, server)
-        next_labels = successor.get("Labels") or {}
+        next_labels = _label_dict(successor.get("Labels"))
         if (next_labels.get("ade.predecessor") == ident
                 and next_labels.get("ade.chain") == (labels.get("ade.chain") or ident)):
             return successor
@@ -216,7 +221,7 @@ def _registered_successor(row, fleet):
     matches = [
         candidate for candidate in fleet.agents(include_archived=True)
         if candidate.get("serverId") != server
-        and (candidate.get("labels") or {}).get("ade.transferred_from") == provenance
+        and _label_dict(candidate.get("labels")).get("ade.transferred_from") == provenance
     ]
     if len(matches) > 1:
         raise SuccessionError("multiple registered agents claim the same transfer provenance")

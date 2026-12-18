@@ -123,6 +123,7 @@ def test_legacy_guard_does_not_send_to_a_local_duplicate_of_a_remote_broker_owne
     transport.__exit__ = Mock(return_value=None)
     client.websocket.return_value = transport
     monkeypatch.setattr("ade_paseo_client.PaseoClient", lambda **_kw: client)
+    monkeypatch.setattr(send_guard, "_local_server_id", lambda *_a, **_k: LOCAL)
     with patch.object(succession._coord(), "message_owner_address",
                       return_value={"agent": NEW, "server": REMOTE}):
         decision = send_guard.guard(NEW, env={})
@@ -223,3 +224,92 @@ def test_host_tunnel_frames_reuse_the_local_connection_without_forwarding_auth()
     assert hello["type"] == "hosts.route.frame.request"
     assert "auth" not in json.loads(hello["data"])
     assert close["type"] == "hosts.route.close.request"
+
+
+def lead_row(*, state="active", owner=NEW, owner_server=REMOTE, predecessor=OLD):
+    return {
+        "repo": "project", "state": state,
+        "owner": {"agent_id": owner, "server_id": owner_server},
+        "predecessor": {"agent_id": predecessor},
+    }
+
+
+def test_registered_guard_refuses_when_the_fleet_lead_authority_is_unreadable(fleet, monkeypatch):
+    view, _, remote, peer = fleet
+    remote[NEW] = agent(NEW)
+    monkeypatch.setattr(send_guard, "_read_fleet_leads", lambda *_a, **_k: (None, "fleet_coord_unavailable"))
+    route = guard_registered(NEW, view)
+    assert route.action == "refuse" and "authority unavailable" in route.reason
+    peer.send_agent_message.assert_not_called()
+
+
+def test_registered_guard_refuses_a_lead_that_is_mid_transfer(fleet):
+    view, _, remote, peer = fleet
+    remote[NEW] = agent(NEW)
+    remote[OLD] = agent(OLD)
+    leads = [lead_row(state="transferring")]
+    for target in (NEW, OLD):
+        route = guard_registered(target, view, fleet_leads=leads)
+        assert route.action == "refuse" and "transferring" in route.reason
+    peer.send_agent_message.assert_not_called()
+
+
+def test_registered_guard_redirects_a_predecessor_only_to_a_verified_live_successor(fleet):
+    view, _, remote, peer = fleet
+    remote[OLD] = agent(OLD)
+    remote[NEW] = agent(NEW)
+    leads = [lead_row()]
+    route = guard_registered(OLD, view, fleet_leads=leads)
+    assert (route.action, route.target, route.server_id) == ("redirect", NEW, REMOTE)
+    remote[NEW] = agent(NEW, archived=True)
+    assert guard_registered(OLD, view, fleet_leads=leads).action == "refuse"
+    del remote[NEW]
+    assert guard_registered(OLD, view, fleet_leads=leads).action == "refuse"
+    peer.send_agent_message.assert_not_called()
+
+
+def test_registered_guard_refuses_a_chained_fleet_redirect(fleet):
+    view, _, remote, _ = fleet
+    remote[OLD] = agent(OLD)
+    remote[NEW] = agent(NEW)
+    leads = [lead_row(), lead_row(owner=FINAL, owner_server=LOCAL, predecessor=NEW)]
+    route = guard_registered(OLD, view, fleet_leads=leads)
+    assert route.action == "refuse" and "chained" in route.reason
+
+
+def test_ade_send_registered_cli_runs_the_fleet_fence_before_queueing(fleet, monkeypatch, capsys):
+    view, _, remote, peer = fleet
+    remote[OLD] = agent(OLD)
+    remote[NEW] = agent(NEW)
+    monkeypatch.setenv("PASEO_AGENT_ID", SENDER)
+    main = runpy.run_path(str(BIN / "ade-send-registered"))["main"]
+    monkeypatch.setitem(main.__globals__, "Fleet", lambda: view)
+    monkeypatch.setattr(send_guard, "_read_fleet_leads", lambda *_a, **_k: (None, "fleet_coord_unavailable"))
+    assert main([NEW, "--prompt", "x"]) == 4
+    monkeypatch.setattr(send_guard, "_read_fleet_leads", lambda *_a, **_k: ([lead_row(state="transferring")], None))
+    assert main([OLD, "--prompt", "x"]) == 4
+    peer.send_agent_message.assert_not_called()
+    monkeypatch.setattr(send_guard, "_read_fleet_leads", lambda *_a, **_k: ([lead_row()], None))
+    assert main([OLD, "--prompt", "x"]) == 5
+    assert json.loads(capsys.readouterr().out.strip().splitlines()[-1])["agent_id"] == NEW
+    assert peer.send_agent_message.call_args.args[0] == NEW
+
+
+def test_completion_notice_registered_paths_run_the_fleet_fence(fleet, monkeypatch, capsys):
+    view, _, remote, peer = fleet
+    remote[OLD] = agent(OLD)
+    remote[NEW] = agent(NEW)
+    monkeypatch.setenv("PASEO_AGENT_ID", SENDER)
+    monkeypatch.setattr("ade_paseo_fleet.Fleet", lambda: view)
+    monkeypatch.setattr(send_guard, "_read_fleet_leads", lambda *_a, **_k: ([lead_row(state="transferring")], None))
+    main = runpy.run_path(str(BIN / "completion-notice"))["main"]
+    coord = Mock()
+    coord.notice.return_value = None
+    coord.intake.return_value = None
+    monkeypatch.setitem(main.__globals__, "_coord", lambda: coord)
+    send = ["--send", "--registered-hosts", "--requester", OLD, "--title", "Test", "--status", "DONE", "--msg-id", "msg"]
+    assert main(send) != 5
+    ack = ["--lead-ack", "--registered-hosts", "--worker", OLD, "--msg-id", "msg", "--no-wait-post-ack"]
+    assert main(ack) != 0
+    peer.send_agent_message.assert_not_called()
+    capsys.readouterr()
