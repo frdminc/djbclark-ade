@@ -741,9 +741,12 @@ and sends strictly over local `coord.sock` to `ADE_CLIP_V1`:
 
 - **Caps & validation:** 256 KiB (`262,144` bytes) raw UTF-8 cap (`--max-bytes`, max 256 KiB)
   and 512 KiB UTF-8 JSON envelope cap (checked with `ensure_ascii=False`, so non-ASCII
-  CJK/emoji text gets the full 256 KiB cap while staying below NATS's 1 MiB `max_payload`;
-  pathological all-control-character inputs whose JSON escapes expand past 512 KiB are
-  refused). Refuses invalid UTF-8 and NUL bytes (`\x00`).
+  CJK/emoji text gets the full 256 KiB cap while staying below NATS's 1 MiB `max_payload`).
+  Refuses (never strips) invalid UTF-8, NUL (`\x00`), ESC (`0x1b`), all other C0 controls
+  except TAB (`0x09`), LF (`0x0a`), and CR (`0x0d`), DEL (`0x7f`), and C1 controls
+  (`U+0080`–`U+009F`) before signing or publishing, with a fixed error message that never
+  echoes payload bytes. `ClipCarrier.publish` (`lib/ade-coord/clip.js`) enforces the same
+  control-byte refusal as defense in depth.
 - **Pre-flight route checks:** before publishing, checks enrollment (with strict ownership
   and mode checks on marker, config, and `generation_manifest`), trusted same-UID
   non-symlink `coord.sock`, per-host signing key + static registry entry, active `mac_clip`
@@ -754,8 +757,9 @@ and sends strictly over local `coord.sock` to `ADE_CLIP_V1`:
   - `3`: no route (not enrolled, `coord.sock` absent/refused, per-host signing key or
     `sign-keys.toml` not provisioned yet, `mac_clip` absent/inactive, `ADE_CLIP_V1` not
     provisioned, broker unavailable, or pre-upgrade `CoordDaemon` lacking clip commands).
-  - `1`: error (size cap exceeded, NUL byte, invalid UTF-8, untrusted file/socket, signing
-    error, receiver `rejected` or `failed`, or timeout waiting for ack).
+  - `1`: error (size cap exceeded, NUL or forbidden terminal control bytes, invalid UTF-8,
+    untrusted file/socket, signing error, receiver `rejected` or `failed`, or timeout
+    waiting for ack).
   - `2`: usage error (including non-finite `--timeout` / bad `ADE_CLIP_TIMEOUT`).
 - **Privacy:** never prints or logs clipboard text; diagnostics record only byte count,
   12-hex `sha256` prefix, role ID, and `message_id`.
@@ -806,11 +810,15 @@ Runs on macOS only (`--allow-non-darwin` exists for unit tests on Linux CI):
   newlines or terminal escape sequences can execute commands or spoof terminal output when
   Bracketed Paste Mode is off. Keep Bracketed Paste Mode enabled in the Mac terminal
   emulator and disable unguarded OSC 52 clipboard writes.
-- **Refuse NUL bytes, strip nothing silently:** both sender and receiver **refuse** payloads
-  containing `\x00` (NUL) or invalid UTF-8 rather than silently stripping them. Silent
-  stripping mutates user data without notice and can mask truncation tricks against
-  C-string/AppKit tools, while legitimate copies require newlines, Unicode, and code
-  verbatim.
+- **Refuse NUL and terminal control bytes, strip nothing silently:** sender (`ade-clip-send`),
+  carrier (`lib/ade-coord/clip.js` `publish`), and receiver (`ade-clip-recv`, acked
+  `rejected` with fixed reason `control_bytes` or `payload_contains_nul`, never copied)
+  **refuse** payloads containing `\x00` (NUL), ESC (`0x1b`), any other C0 control except
+  TAB (`0x09`), LF (`0x0a`), and CR (`0x0d`), DEL (`0x7f`), C1 controls (`U+0080`–`U+009F`),
+  or invalid UTF-8 rather than silently stripping them. Silent stripping mutates user data
+  without notice and can mask truncation or escape-sequence tricks, while legitimate copies
+  keep TAB, LF, CR, printable ASCII, and ordinary Unicode verbatim. Error and log messages
+  are fixed and never echo payload bytes.
 - **Short-lived carrier, shared-token caveats, and avoiding secrets:** although `ADE_CLIP_V1`
   erases messages immediately after ack and expires them after 5 minutes (and nothing is
   written to `ADE_COORD_V1` or `coord.sqlite`), clipboard payloads still traverse the NATS
