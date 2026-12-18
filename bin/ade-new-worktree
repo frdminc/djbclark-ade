@@ -4,7 +4,7 @@
     ade-new-worktree --repo NAME_OR_PATH --name SLUG [--branch BRANCH]
                      [--issue N [--allow-duplicate]]
                      [--owner-agent ID | --ownerless] [--root DIR]
-                     [--claims-bin PATH] [--gh-bin PATH]
+                     [--no-node-deps] [--claims-bin PATH] [--gh-bin PATH]
 
 A lead once typed `git worktree add -b X PATH origin/main` into a repo whose default is `master`
 (the docs showed a literal `origin/master`, so the example was copied and edited by guess). This
@@ -26,7 +26,22 @@ tool resolves the base instead of guessing it:
      names another owner; a bare session id or `ADE_CLAIM_ID` becomes `--owner-session`, a Paseo id `--owner-agent`; `--ownerless` (a lead that binds the worker later with `ade_claims.py bind-owner`) records
      none and prints the exact bind-owner line. No resolvable identity and neither flag: refusal, exit 2, before anything is created
      (a claim with no owner makes the creator's first `git-commit-own` refuse, 2026-12-05);
-  5. print one JSON line: {"path", "branch", "base", "base_sha", "claim_id", "repo"} (plus "issue" when --issue is given).
+  5. node dependencies (2026-12-18; fail soft, never changes the exit code): when the worktree has a `package-lock.json`
+     (a fresh worktree has no `node_modules`, so a pre-commit hook whose prettier plugins load from the repo's
+     `package.json` failed its first commit with "Cannot find package 'prettier-plugin-toml'"), `npm` is on PATH and
+     `--no-node-deps` is absent: if the source checkout (the one --repo names) has a `node_modules` directory and a
+     `package-lock.json` byte-identical to the worktree's, `<wt>/node_modules` becomes a symlink to it (fast, no network),
+     but only when `git check-ignore` says the symlink is ignored: a `.gitignore` pattern `node_modules/` (trailing slash)
+     matches a directory and NOT a symlink, so the symlink would show as untracked and be swept up by a careless
+     `git add -A`; in that case the symlink is removed again and `npm ci` runs instead (a real directory is covered by
+     both patterns; no shared `.git/info/exclude` is edited). Otherwise `npm ci --prefix <wt> --ignore-scripts --no-audit
+     --no-fund` runs in the worktree (argv list, stdin closed, 600 s timeout, no prompts). `--ignore-scripts` because this
+     runs unasked on every new worktree, possibly of a third-party repo: dependency lifecycle scripts are not executed
+     (run `npm rebuild` by hand when a package needs a postinstall). An npm failure, timeout or a failed link is a warning
+     on stderr and `"action": "failed"` in the JSON; the worktree stays.
+  6. print one JSON line: {"path", "branch", "base", "base_sha", "claim_id", "repo", "node_deps"} (plus "issue" when --issue is
+     given). "node_deps" is {"action": "linked" | "npm-ci" | "skipped" | "failed", "detail": "..."}; skipped covers
+     `--no-node-deps`, no package-lock.json, `npm not found` and an existing node_modules.
 
 --issue N checks local/remote branches (after fetch) and open GitHub PRs (when origin is on github.com) for
 existing work mentioning issue N, refusing with exit 2 before creating anything unless --allow-duplicate is passed.
@@ -36,7 +51,7 @@ environment of every child git and of the claim call.
 --claims-bin replaces bin/ade_claims.py (tests). Network git runs with GIT_TERMINAL_PROMPT=0.
 A worktree whose claim (or add) then fails or times out is kept and named in the error, never deleted.
 
-exit codes: 0 done; 2 usage/preflight refusal or no resolvable base (nothing created); 3 fetch or
+exit codes (unchanged by the node-deps step): 0 done; 2 usage/preflight refusal or no resolvable base (nothing created); 3 fetch or
 ls-remote failed or timed out (a failed lookup never falls back to a possibly stale local origin/HEAD); 4 `git worktree add` failed or timed out (a partial worktree may
 remain); 5 worktree created but the claim failed or timed out.
 """
@@ -47,6 +62,7 @@ import fcntl
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from contextlib import ExitStack, contextmanager
@@ -56,6 +72,7 @@ from urllib.parse import urlparse
 NET_TIMEOUT = 120
 ADD_TIMEOUT = 900
 GH_TIMEOUT = 30
+NPM_TIMEOUT = 600
 GH_PR_LIMIT = 1000
 MAX_ISSUE_DIGITS = 10
 SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
@@ -467,6 +484,57 @@ def claim(path: Path, claims_bin: str, owner_flags: list[str], branch: str, issu
     return Path(out[-1].strip()).stem if out else ""
 
 
+def _node_deps_failed(detail: str) -> dict:
+    print(f"ade-new-worktree: warning: node dependencies not installed: {detail}", file=sys.stderr)
+    return {"action": "failed", "detail": detail}
+
+
+def node_deps(wt: Path, main: Path, *, skip: bool) -> dict:
+    """Make a fresh worktree's `node_modules` usable. Never raises: {"action": linked|npm-ci|skipped|failed, "detail"}."""
+    if skip:
+        return {"action": "skipped", "detail": "--no-node-deps"}
+    lock = wt / "package-lock.json"
+    if not lock.is_file():
+        return {"action": "skipped", "detail": "no package-lock.json"}
+    npm = shutil.which("npm")
+    if not npm:
+        return {"action": "skipped", "detail": "npm not found"}
+    link = wt / "node_modules"
+    if link.exists() or link.is_symlink():
+        return {"action": "skipped", "detail": "node_modules already present in the worktree"}
+    note = ""
+    src_nm, src_lock = main / "node_modules", main / "package-lock.json"
+    try:
+        shareable = src_nm.is_dir() and src_lock.is_file() and src_lock.read_bytes() == lock.read_bytes()
+    except OSError:
+        shareable = False
+    if shareable:
+        try:
+            link.symlink_to(src_nm.resolve(), target_is_directory=True)
+            ign = git(wt, "check-ignore", "-q", "node_modules")
+        except (OSError, subprocess.TimeoutExpired) as e:
+            link.unlink(missing_ok=True)
+            return _node_deps_failed(f"could not link node_modules from {src_nm}: {e}")
+        if ign.returncode == 0:
+            return {"action": "linked", "detail": f"node_modules -> {src_nm.resolve()} (package-lock.json identical)"}
+        link.unlink(missing_ok=True)
+        note = ("; the symlink would not be ignored by git (a `node_modules/` pattern does not match a symlink), "
+                "so npm ci ran instead of linking")
+    cmd = [npm, "ci", "--prefix", str(wt), "--ignore-scripts", "--no-audit", "--no-fund"]
+    env = {**clean_env(), "npm_config_update_notifier": "false"}
+    try:
+        r = subprocess.run(cmd, cwd=wt, check=False, capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                           timeout=NPM_TIMEOUT, env=env)
+    except subprocess.TimeoutExpired:
+        return _node_deps_failed(f"npm ci timed out after {NPM_TIMEOUT}s{note}; run `npm ci --prefix {wt}` by hand")
+    except OSError as e:
+        return _node_deps_failed(f"could not run npm: {e}{note}")
+    if r.returncode != 0:
+        tail = (r.stderr or r.stdout).strip()[-300:]
+        return _node_deps_failed(f"npm ci failed (rc={r.returncode}): {tail}{note}; run `npm ci --prefix {wt}` by hand")
+    return {"action": "npm-ci", "detail": f"npm ci --ignore-scripts in {wt}{note}"}
+
+
 def run(a: argparse.Namespace) -> dict:
     if not SLUG_RE.match(a.name):
         raise Refusal(f"--name must match {SLUG_RE.pattern}: {a.name!r}")
@@ -541,7 +609,8 @@ def run(a: argparse.Namespace) -> dict:
     if owner_flags == ["--ownerless"]:
         print(f"ade-new-worktree: claim {cid} has no owner; bind it before the first commit: python3 -I "
               f"{HERE / 'ade_claims.py'} bind-owner --id {cid} --owner-agent <agent id>", file=sys.stderr)
-    res = {"path": str(wt), "branch": branch, "base": base, "base_sha": sha, "claim_id": cid, "repo": str(main)}
+    res = {"path": str(wt), "branch": branch, "base": base, "base_sha": sha, "claim_id": cid, "repo": str(main),
+           "node_deps": node_deps(wt, main, skip=a.no_node_deps)}
     if issue is not None:
         res["issue"] = issue
     return res
@@ -558,6 +627,8 @@ def main(argv: list[str] | None = None) -> int:
     g = ap.add_mutually_exclusive_group()
     g.add_argument("--ownerless", action="store_true", help="claim with no owner; bind it later (default: the caller's guard identity)")
     g.add_argument("--owner-agent", help="agent id that owns the claim (default: the caller's guard identity)")
+    ap.add_argument("--no-node-deps", action="store_true",
+                    help="skip the node_modules step (symlink to the source checkout's, else `npm ci`) for a worktree with a package-lock.json")
     ap.add_argument("--root", help="directory for the worktree (default ~/src)")
     ap.add_argument("--claims-bin", help="ade_claims.py replacement (default: bin/ade_claims.py next to this tool)")
     ap.add_argument("--gh-bin", help="gh CLI replacement (tests; default: gh)")
