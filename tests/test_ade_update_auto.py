@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import importlib.machinery
 import json
+import os
 import subprocess
 import sys
+import time
 import types
 from pathlib import Path
 
@@ -592,6 +594,27 @@ print({output!r})
 """,
         )
 
+    # Privileged components: a Homebrew-keg-shaped path (version from the path) and a bare
+    # script (version unknown). Both record any execution; inventory must run neither.
+    keg_dir = tmp_path / "Cellar" / "sudo-secretspec" / "0.21.1-sudo.15" / "bin"
+    keg_dir.mkdir(parents=True)
+    priv_secretspec = _write_exec(
+        keg_dir / "sudo-secretspec",
+        f"""#!{sys.executable}
+import json, sys
+with open({str(calls_log)!r}, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps(["sudo-secretspec", *sys.argv[1:]]) + "\\n")
+""",
+    )
+    priv_ask = _write_exec(
+        tmp_path / "fake-sudo-ask",
+        f"""#!{sys.executable}
+import json, sys
+with open({str(calls_log)!r}, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps(["sudo-ask", *sys.argv[1:]]) + "\\n")
+""",
+    )
+
     hold_file = tmp_path / "update-auto.hold"
     hold_file.write_text("paused for kernel check\nsecond line ignored\n", encoding="utf-8")
     os.chmod(hold_file, 0o600)
@@ -611,8 +634,8 @@ print({output!r})
         "ADE_UPDATE_TOOL_CLAUDE_BIN": str(_ver_bin("claude", "2.1.345 (Claude Code)")),
         "ADE_UPDATE_TOOL_CODEX_BIN": str(_ver_bin("codex", "codex-cli 0.176.0")),
         "ADE_UPDATE_TOOL_AIUSE_BIN": str(_ver_bin("aiuse", "aiuse 5.11.0")),
-        "ADE_UPDATE_TOOL_SUDO_SECRETSPEC_BIN": str(_ver_bin("sudo-secretspec", "sudo-secretspec 0.21.1-sudo.15")),
-        "ADE_UPDATE_TOOL_SUDO_ASK_BIN": str(tmp_path / "missing-sudo-ask"),
+        "ADE_UPDATE_TOOL_SUDO_SECRETSPEC_BIN": str(priv_secretspec),
+        "ADE_UPDATE_TOOL_SUDO_ASK_BIN": str(priv_ask),
         "ADE_UPDATE_TOOL_PI_BIN": str(tmp_path / "missing-pi"),
         "ADE_UPDATE_TOOL_AGY_BIN": str(tmp_path / "missing-agy"),
         "ADE_UPDATE_TOOL_GRAFT_BIN": str(tmp_path / "missing-graft"),
@@ -656,8 +679,14 @@ print({output!r})
     assert inv["tools"]["codex"] == "0.176.0"
     assert inv["tools"]["aiuse"] == "5.11.0"
     assert inv["tools"]["pi"] is None
-    assert inv["privileged"]["sudo-secretspec"] == {"version": "0.21.1-sudo.15", "pin_ok": None}
-    assert inv["privileged"]["sudo-ask"] == {"version": None, "pin_ok": None}
+    assert inv["privileged"]["sudo-secretspec"]["version"] == "0.21.1-sudo.15"
+    assert inv["privileged"]["sudo-secretspec"]["pin_ok"] is None
+    assert inv["privileged"]["sudo-secretspec"]["path"] == str(priv_secretspec.resolve())
+    # sudo-ask has no version in its path: `unknown`, with path + short content hash + mtime
+    ask_row = inv["privileged"]["sudo-ask"]
+    assert ask_row["version"] == "unknown"
+    assert ask_row["path"] == str(priv_ask.resolve())
+    assert len(ask_row["sha256"]) == 16 and ask_row["mtime"].endswith("Z")
     assert inv["hold"] == "paused for kernel check"
     assert inv["last_run"]["outcome"] == "inventory"
     assert inv["state_written"] is True
@@ -674,7 +703,9 @@ print({output!r})
     calls = [json.loads(line) for line in calls_log.read_text(encoding="utf-8").splitlines()]
     assert not any(c[0] == "ade-sched" and "reconcile" in c for c in calls)
     assert not any(c[0] == "ade-install" and "update" in c for c in calls)
-    assert not any(c[0] == "sudo-secretspec" and c[1:] != ["--version"] for c in calls)
+    # Order 12 / finding 1: neither privileged binary is EVER executed (sudo-ask has no
+    # --version: any other argument opens a Touch ID approval dialog).
+    assert not any(c[0] in ("sudo-secretspec", "sudo-ask") for c in calls)
 
 
 def test_inventory_preserves_prior_apply_last_run_and_supports_no_write_state(tmp_path: Path):
@@ -893,6 +924,7 @@ def test_beacon_ade_update_block_under_2kib_secret_free_and_zero_probes(tmp_path
 
 
 def test_inventory_to_beacon_end_to_end(tmp_path: Path, monkeypatch):
+    import os
     sys.path.insert(0, str(REPO / "bin"))
     import load_watch_fleet as lwf  # noqa: E402
 
@@ -927,8 +959,7 @@ def test_inventory_to_beacon_end_to_end(tmp_path: Path, monkeypatch):
             return subprocess.CompletedProcess(argv, 0, stdout="[]", stderr="")
         if cmd.endswith("claude"):
             return subprocess.CompletedProcess(argv, 0, stdout="2.1.345\n", stderr="")
-        if cmd.endswith("sudo-secretspec"):
-            return subprocess.CompletedProcess(argv, 0, stdout="0.21.1-sudo.15\n", stderr="")
+        assert "sudo-" not in os.path.basename(cmd), f"privileged binary executed: {argv}"
         return subprocess.CompletedProcess(argv, 127, stdout="", stderr="missing")
 
     upd_bin = tmp_path / "ade-update"
@@ -936,6 +967,9 @@ def test_inventory_to_beacon_end_to_end(tmp_path: Path, monkeypatch):
     sched_bin = tmp_path / "ade-sched"
     for p in (upd_bin, inst_bin, sched_bin):
         p.write_text("#!/bin/true\n", encoding="utf-8")
+    keg_bin = tmp_path / "Cellar" / "sudo-secretspec" / "0.21.1-sudo.15" / "bin" / "sudo-secretspec"
+    keg_bin.parent.mkdir(parents=True)
+    keg_bin.write_text("#!/bin/false\n", encoding="utf-8")
 
     rc = mod.run_inventory(
         repo=ade_repo,
@@ -950,7 +984,7 @@ def test_inventory_to_beacon_end_to_end(tmp_path: Path, monkeypatch):
         paseo_bin="paseo",
         ops_dir=ops_dir,
         hold_file=hold_file,
-        tool_bins={"claude": "claude", "sudo-secretspec": "sudo-secretspec"},
+        tool_bins={"claude": "claude", "sudo-secretspec": str(keg_bin)},
         store_path_check=lambda: True,
         host_name="vps-hub",
         canonical_repo=ade_repo,
@@ -1380,3 +1414,193 @@ print(json.dumps({{"ok": True, "live": [], "drift": []}}))
 
 
 
+
+
+# --- review of #1566 (2026-12-18): privileged probes, state lock, state dir ---------------
+
+
+def _quiet_run(argv, **kwargs):
+    return subprocess.CompletedProcess(argv, 127, stdout="", stderr="missing")
+
+
+def test_privileged_probe_never_spawns_sudo_binaries_on_path(tmp_path: Path, monkeypatch):
+    """Fake sudo-ask / sudo-secretspec on a temp PATH: no process of either name may start."""
+    mod = _load_auto()
+    fakebin = tmp_path / "fakebin"
+    fakebin.mkdir()
+    marker = tmp_path / "executed.log"
+    for name in ("sudo-ask", "sudo-secretspec"):
+        _write_exec(
+            fakebin / name,
+            f"#!{sys.executable}\nimport sys\nopen({str(marker)!r}, 'a').write({name!r} + ' ' + ' '.join(sys.argv[1:]) + '\\n')\n",
+        )
+    monkeypatch.setenv("PATH", str(fakebin))
+    for k in ("ADE_UPDATE_TOOL_SUDO_ASK_BIN", "ADE_UPDATE_TOOL_SUDO_SECRETSPEC_BIN"):
+        monkeypatch.delenv(k, raising=False)
+
+    spawned: list[str] = []
+    real_popen = subprocess.Popen
+
+    class SpyPopen(real_popen):  # type: ignore[misc, valid-type]
+        def __init__(self, args, *a, **kw):
+            first = args[0] if isinstance(args, (list, tuple)) else args
+            spawned.append(str(first))
+            super().__init__(args, *a, **kw)
+
+    monkeypatch.setattr(subprocess, "Popen", SpyPopen)
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    inv = mod.collect_inventory(
+        repo=repo, run=mod._run, fetch=False, ops_dir=tmp_path / "ops",
+        hold_file=tmp_path / "no-hold", canonical_repo=tmp_path / "other",
+    )
+    post = mod._observe_post_apply_versions(
+        repo=repo, run=mod._run, ops_dir=tmp_path / "ops", hold_file=tmp_path / "no-hold",
+    )
+
+    assert not marker.exists(), marker.read_text() if marker.exists() else ""
+    assert not any(os.path.basename(a).startswith("sudo-") for a in spawned), spawned
+    for row in (inv["privileged"], post["privileged"]):
+        for name in ("sudo-ask", "sudo-secretspec"):
+            assert row[name]["version"] == "unknown"
+            assert row[name]["path"] == str((fakebin / name).resolve())
+            assert len(row[name]["sha256"]) == 16
+    assert inv["ade_update"]["privileged"]["sudo-ask"] == {"version": "unknown", "pin_ok": None}
+
+
+def test_privileged_version_from_nix_store_and_cellar_paths_without_exec(tmp_path: Path):
+    mod = _load_auto()
+    assert mod._version_from_install_path(
+        "sudo-secretspec", "/nix/store/" + "a" * 32 + "-sudo-secretspec-0.21.1-sudo.15/bin/sudo-secretspec",
+    ) == "0.21.1-sudo.15"
+    assert mod._version_from_install_path(
+        "sudo-secretspec", "/opt/homebrew/Cellar/sudo-secretspec/0.21.1-sudo.15/bin/sudo-secretspec",
+    ) == "0.21.1-sudo.15"
+    assert mod._version_from_install_path("sudo-ask", "/opt/homebrew/Cellar/other/9.9/bin/sudo-ask") is None
+    assert mod._version_from_install_path("sudo-ask", "/home/u/ops/site-public-djbclark/bin/sudo-ask") is None
+    missing = mod._probe_privileged_component("sudo-ask", str(tmp_path / "absent"))
+    assert missing == {"version": None, "pin_ok": None}
+
+
+def test_update_state_serializes_concurrent_read_modify_write(tmp_path: Path):
+    import threading
+
+    mod = _load_auto()
+    state = tmp_path / "state" / "update-auto.json"
+    mod._write_state(state, {"counter": 0})
+
+    def bump(existing):
+        cur = int((existing or {}).get("counter", 0))
+        time.sleep(0.002)  # widen the race window; unlocked writers lose updates here
+        return {"counter": cur + 1}
+
+    errors: list[BaseException] = []
+
+    def worker():
+        try:
+            for _ in range(10):
+                mod._update_state(state, bump)
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=60)
+    assert not errors, errors
+    assert json.loads(state.read_text(encoding="utf-8"))["counter"] == 80
+    # no stray temp files: only the record and its lock remain
+    assert sorted(p.name for p in state.parent.iterdir()) == ["update-auto.json", "update-auto.json.lock"]
+
+
+def test_state_lock_times_out_instead_of_hanging(tmp_path: Path):
+    import pytest
+
+    mod = _load_auto()
+    state = tmp_path / "update-auto.json"
+    with mod._state_lock(state, timeout=1.0):
+        with pytest.raises(mod.StateLockTimeout):
+            with mod._state_lock(state, timeout=0.2):
+                pass
+
+
+def test_inventory_does_not_overwrite_concurrent_apply_record(tmp_path: Path):
+    """An --apply that records `applied` while inventory's slow probes run survives the inventory write."""
+    mod = _load_auto()
+    ade_repo = tmp_path / "djbclark-ade"
+    ade_sha = _init_git_repo(ade_repo)
+    state = tmp_path / "state" / "update-auto.json"
+    mod._write_state(state, {"schema_version": 1, "status": "inventory"})
+
+    def racing_run(argv, **kwargs):
+        if str(argv[0]) == "git":
+            return subprocess.run(argv, capture_output=True, text=True, check=False)
+        if "ade-update" in str(argv[0]):
+            # the "apply" lands between inventory's first read and its write
+            mod._update_state(state, lambda cur: {
+                **(cur or {}), "status": "applied", "updated_at": "2026-12-18T05:00:00Z",
+                "target_commit": ade_sha,
+                "last_run": {"ts": "2026-12-18T05:00:00Z", "outcome": "applied", "target_commit": ade_sha},
+            })
+        return subprocess.CompletedProcess(argv, 127, stdout="", stderr="missing")
+
+    upd = tmp_path / "ade-update"
+    upd.write_text("#!/bin/true\n", encoding="utf-8")
+    rc = mod.run_inventory(
+        repo=ade_repo, as_json=False, state_path=state, run=racing_run, update_bin=upd,
+        install_bin=upd, sched_bin=upd, git_bin="git", paseo_bin="paseo-absent", systemctl_bin="sysctl-absent",
+        ops_dir=tmp_path / "ops", hold_file=tmp_path / "no-hold", fetch=False, canonical_repo=ade_repo,
+    )
+    assert rc == 0
+    saved = json.loads(state.read_text(encoding="utf-8"))
+    assert saved["status"] == "applied"
+    assert saved["last_run"]["outcome"] == "applied"
+    assert saved["ade_update"]["last_run"]["outcome"] == "applied"
+    assert saved["before"]["ade_head"] == ade_sha  # inventory's own fields still landed
+
+
+def test_inventory_skips_state_write_when_lock_held(tmp_path: Path, capsys):
+    mod = _load_auto()
+    ade_repo = tmp_path / "djbclark-ade"
+    _init_git_repo(ade_repo)
+    state = tmp_path / "state" / "update-auto.json"
+    mod._write_state(state, {"schema_version": 1, "status": "applying"})
+    upd = tmp_path / "ade-update"
+    upd.write_text("#!/bin/true\n", encoding="utf-8")
+    with mod._state_lock(state, timeout=1.0):
+        rc = mod.run_inventory(
+            repo=ade_repo, as_json=True, state_path=state, run=_quiet_run, update_bin=upd,
+            install_bin=upd, sched_bin=upd, git_bin="git", paseo_bin="paseo-absent",
+            systemctl_bin="sysctl-absent", ops_dir=tmp_path / "ops", hold_file=tmp_path / "no-hold",
+            fetch=False, canonical_repo=ade_repo, lock_timeout=0.2,
+        )
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["state_written"] is False
+    assert "held by another run" in out["state_skipped"]
+    assert json.loads(state.read_text(encoding="utf-8")) == {"schema_version": 1, "status": "applying"}
+
+
+def test_write_state_never_chmods_existing_caller_supplied_directory(tmp_path: Path, monkeypatch):
+    import stat as statmod
+
+    mod = _load_auto()
+    default_dir = tmp_path / "default-state"
+    monkeypatch.setenv("ADE_UPDATE_AUTO_STATE_DIR", str(default_dir))
+
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    shared.chmod(0o755)
+    mod._write_state(shared / "x.json", {"a": 1})
+    assert statmod.S_IMODE(shared.stat().st_mode) == 0o755  # caller's directory untouched
+    assert statmod.S_IMODE((shared / "x.json").stat().st_mode) == 0o600
+
+    mod._write_state(tmp_path / "newdir" / "x.json", {"a": 1})
+    assert statmod.S_IMODE((tmp_path / "newdir").stat().st_mode) == 0o700  # created by us
+
+    default_dir.mkdir()
+    default_dir.chmod(0o755)
+    mod._write_state(default_dir / "update-auto.json", {"a": 1})
+    assert statmod.S_IMODE(default_dir.stat().st_mode) == 0o700  # the tool's own dir

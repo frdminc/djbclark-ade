@@ -19,6 +19,7 @@ import stat
 import subprocess
 import tempfile
 import time
+import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -969,6 +970,7 @@ _SECRET_VALUE_RE = re.compile(
     r"|(?i:\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|secret|password|passwd|credential)\s*[:=]\s*\S+)"
     r")"
 )
+_DROP_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"})
 _OPAQUE_TOKEN_RE = re.compile(r"^[A-Za-z0-9+/=]{44,}\Z")
 _PRIORITY_TOOLS: tuple[str, ...] = (
     "claude", "codex", "pi", "agy", "graft", "cswap", "just", "aiuse", "hermes",
@@ -999,7 +1001,11 @@ def _sanitize_update_str(raw: Any, *, max_len: int, redact_token: str | None = N
     if not isinstance(raw, str):
         return None
     cleaned = " ".join(ch for ch in raw.splitlines()[0:1] if ch).strip() if "\n" in raw else raw.strip()
-    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", cleaned)
+    cleaned = re.sub(r"[\x00-\x1f\x7f-\x9f]+", " ", cleaned)
+    # Drop format/line-separator/private/surrogate characters (zero-width, bidi
+    # overrides, U+2028/2029) outright: they have no place in a version string, and
+    # this runs on the receiving side of a beacon too (ade-fleet status versions).
+    cleaned = "".join(ch for ch in cleaned if unicodedata.category(ch) not in _DROP_CATEGORIES)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     if not cleaned:
         return None

@@ -44,7 +44,15 @@ With ``--apply`` (options 2-3, operator ruling 2026-11-12): the scheduled apply.
 External binaries can be injected for tests via explicit env vars
 (``ADE_UPDATE_BIN``, ``ADE_INSTALL_BIN``, ``ADE_SCHED_BIN``, ``ADE_GIT_BIN``,
 ``PASEO_CLI``, ``ADE_SYSTEMCTL_BIN``, ``ADE_UPDATE_TOOL_<NAME>_BIN``) without
-reordering PATH.
+reordering PATH. These are TEST SEAMS (2026-12-18): whoever can set the scheduler
+environment already runs code as this user, so they add no privilege, but they
+are not an operator interface.
+
+``sudo-ask`` and ``sudo-secretspec`` are NEVER executed to learn a version
+(2026-12-18): ``sudo-ask --version`` would open a Touch ID approval dialog and
+``sudo-secretspec`` is the live privileged broker (AGENTS.md order 12). Their
+version comes from the install path (nix store, Homebrew keg) or is ``unknown``
+with the path, a short content hash and the mtime.
 
 This command never installs or loads a launchd/systemd/cron job; the daily
 check job stays check-only and no apply plist exists in this repository.
@@ -52,10 +60,15 @@ check job stays check-only and no apply plist exists in this repository.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import errno
+import fcntl
+import hashlib
 import json
 import os
 import platform
 import re
+import shutil
 import socket
 import stat
 import subprocess
@@ -285,14 +298,30 @@ def _read_existing_state(path: Path) -> dict[str, Any] | None:
         return None
 
 
+def _ensure_state_dir(parent: Path) -> None:
+    """Create ``parent`` if missing; chmod 0700 only a directory this tool owns.
+
+    The default state dir is the tool's own, so it is chmodded; a caller-supplied
+    ``--state-path`` parent is chmodded only when this call created it, never when it
+    already existed (it may be the caller's home or a shared directory).
+    """
+    try:
+        is_default = parent.expanduser().resolve() == _default_state_dir().expanduser().resolve()
+    except OSError:
+        is_default = False
+    created = not parent.exists()
+    parent.mkdir(parents=True, exist_ok=True)
+    if is_default or created:
+        try:
+            os.chmod(parent, 0o700)
+        except OSError:
+            pass
+
+
 def _write_state(path: Path, payload: dict[str, Any]) -> None:
     """Atomic durable record (mode 0600): deferrals, intent, and inventory land
     on disk atomically so an interrupted run leaves its state readable."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        os.chmod(path.parent, 0o700)
-    except OSError:
-        pass
+    _ensure_state_dir(path.parent)
     text = json.dumps(payload, indent=2, sort_keys=True) + "\n"
     fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", dir=str(path.parent))
     tmp = Path(tmp_name)
@@ -307,6 +336,58 @@ def _write_state(path: Path, payload: dict[str, Any]) -> None:
         if tmp.exists():
             tmp.unlink(missing_ok=True)
         raise
+
+
+class StateLockTimeout(RuntimeError):
+    """The update-auto.json lock stayed held past the caller's wait budget."""
+
+
+@contextlib.contextmanager
+def _state_lock(path: Path, *, timeout: float = 30.0):
+    """Exclusive flock on a sibling ``<state>.lock`` (never the record itself, which
+    is replaced atomically). Polls so a stuck holder costs ``timeout`` seconds, not a hang."""
+    _ensure_state_dir(path.parent)
+    lock_path = path.with_name(path.name + ".lock")
+    fd = os.open(
+        str(lock_path),
+        os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+        0o600,
+    )
+    try:
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as exc:
+                if exc.errno not in (errno.EAGAIN, errno.EACCES):
+                    raise
+                if time.monotonic() >= deadline:
+                    raise StateLockTimeout(f"{lock_path} held by another run") from exc
+                time.sleep(0.05)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def _update_state(
+    path: Path,
+    mutate: Any,
+    *,
+    lock_timeout: float = 30.0,
+) -> dict[str, Any] | None:
+    """Locked read-modify-write: re-read the record under the lock, let
+    ``mutate(existing_or_None)`` return the new payload (or None to skip the write),
+    then write it atomically. Concurrent runs serialize instead of overwriting each
+    other with a stale copy."""
+    with _state_lock(path, timeout=lock_timeout):
+        payload = mutate(_read_existing_state(path))
+        if payload is not None:
+            _write_state(path, payload)
+        return payload
 
 
 def _now() -> str:
@@ -745,6 +826,84 @@ def _probe_tool_version(binary: str, *, run: Any) -> str | None:
     return _extract_version((r.stdout or "").strip() or (r.stderr or "").strip())
 
 
+_CELLAR_RE = re.compile(r"/Cellar/(?P<formula>[^/]+)/(?P<ver>[^/]+)/")
+_HASH_MAX_BYTES = 64 * 1024 * 1024
+
+
+def _which_static(binary: str) -> str | None:
+    """Resolve ``binary`` to a file path WITHOUT executing it (PATH lookup only)."""
+    if "/" in binary:
+        return binary if os.path.isfile(binary) else None
+    return shutil.which(binary)
+
+
+def _version_from_install_path(name: str, real: str) -> str | None:
+    """Version embedded in a package path (nix store output or Homebrew keg), else None."""
+    m = re.search(r"/nix/store/[a-z0-9]{32}-(?P<pname>[^/]+)/", real)
+    if m:
+        pname = m.group("pname")
+        prefix = name + "-"
+        if pname.startswith(prefix) and len(pname) > len(prefix):
+            return pname[len(prefix):][:48]
+    m = _CELLAR_RE.search(real)
+    if m and m.group("formula") == name:
+        return m.group("ver")[:48]
+    return None
+
+
+def _probe_privileged_component(name: str, binary: str) -> dict[str, Any]:
+    """Version of a privileged component WITHOUT ever executing it.
+
+    ``sudo-ask`` has no ``--version`` (any other argument opens a Touch ID approval
+    dialog) and ``sudo-secretspec`` is the live privileged broker (AGENTS.md order 12),
+    so neither is run to learn a version. The version comes from the resolved install
+    path (nix store output, Homebrew keg); otherwise it is ``unknown`` and the row
+    carries the path, a short content hash and the mtime so drift is still visible.
+    """
+    row: dict[str, Any] = {"version": None, "pin_ok": None}
+    found = _which_static(binary)
+    if found is None:
+        return row
+    try:
+        real = os.path.realpath(found)
+    except OSError:
+        real = found
+    row["path"] = real
+    ver = _version_from_install_path(name, real)
+    row["version"] = ver if ver else "unknown"
+    try:
+        st = os.stat(real)
+        row["mtime"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(st.st_mtime))
+        if ver is None and stat.S_ISREG(st.st_mode) and st.st_size <= _HASH_MAX_BYTES:
+            h = hashlib.sha256()
+            with open(real, "rb") as fh:
+                for chunk in iter(lambda: fh.read(65536), b""):
+                    h.update(chunk)
+            row["sha256"] = h.hexdigest()[:16]
+    except OSError:
+        pass
+    return row
+
+
+def _inventory_last_run(existing_state: dict[str, Any] | None, ts: str) -> dict[str, Any]:
+    """Preserve a prior apply ``last_run``; otherwise record this inventory observation."""
+    prev_last = existing_state.get("last_run") if isinstance(existing_state, dict) else None
+    prev_outcome = prev_last.get("outcome") if isinstance(prev_last, dict) else None
+    if isinstance(prev_last, dict) and prev_outcome and prev_outcome not in ("inventory", "observed"):
+        return {
+            "ts": prev_last.get("ts"),
+            "outcome": prev_outcome,
+            "target_commit": prev_last.get("target_commit"),
+        }
+    if isinstance(existing_state, dict) and existing_state.get("status") not in (None, "", "inventory"):
+        return {
+            "ts": existing_state.get("updated_at"),
+            "outcome": existing_state.get("status"),
+            "target_commit": existing_state.get("target_commit"),
+        }
+    return {"ts": ts, "outcome": "inventory", "target_commit": None}
+
+
 def collect_inventory(
     *,
     repo: Path,
@@ -836,32 +995,11 @@ def collect_inventory(
 
     privileged: dict[str, dict[str, Any]] = {}
     for cname in PRIVILEGED_COMPONENTS:
-        ver = _probe_tool_version(_tool_bin(cname, tool_bins), run=run)
-        privileged[cname] = {"version": ver, "pin_ok": None}
+        privileged[cname] = _probe_privileged_component(cname, _tool_bin(cname, tool_bins))
 
     hold = _read_hold_file(hold_path)
 
-    # Preserve prior apply last_run if present; otherwise record this inventory observation.
-    prev_last = existing_state.get("last_run") if isinstance(existing_state, dict) else None
-    prev_outcome = prev_last.get("outcome") if isinstance(prev_last, dict) else None
-    if isinstance(prev_last, dict) and prev_outcome and prev_outcome not in ("inventory", "observed"):
-        last_run = {
-            "ts": prev_last.get("ts"),
-            "outcome": prev_outcome,
-            "target_commit": prev_last.get("target_commit"),
-        }
-    elif isinstance(existing_state, dict) and existing_state.get("status") not in (None, "", "inventory"):
-        last_run = {
-            "ts": existing_state.get("updated_at"),
-            "outcome": existing_state.get("status"),
-            "target_commit": existing_state.get("target_commit"),
-        }
-    else:
-        last_run = {
-            "ts": ts,
-            "outcome": "inventory",
-            "target_commit": None,
-        }
+    last_run = _inventory_last_run(existing_state, ts)
 
     raw_beacon_summary = {
         "ade_head": ade_head,
@@ -939,8 +1077,7 @@ def _observe_post_apply_versions(
 
     privileged: dict[str, dict[str, Any]] = {}
     for cname in PRIVILEGED_COMPONENTS:
-        ver = _probe_tool_version(_tool_bin(cname), run=run)
-        privileged[cname] = {"version": ver, "pin_ok": None}
+        privileged[cname] = _probe_privileged_component(cname, _tool_bin(cname))
 
     hold = _read_hold_file(hold_path)
     return {
@@ -978,6 +1115,7 @@ def run_inventory(
     host_name: str | None = None,
     fetch: bool = True,
     canonical_repo: Path | None = None,
+    lock_timeout: float = 10.0,
 ) -> int:
     state = state_path or (_default_state_dir() / "update-auto.json")
     existing = _read_existing_state(state)
@@ -1003,28 +1141,39 @@ def run_inventory(
     inv["state_written"] = False
 
     if write_state:
-        record: dict[str, Any] = dict(existing) if isinstance(existing, dict) else {}
-        record["schema_version"] = 1
-        record["updated_at"] = inv["ts"]
-        record["repo"] = str(repo)
-        if record.get("status") in (None, ""):
-            record["status"] = "inventory"
-        record["before"] = {
-            "ts": inv["ts"],
-            "ade_head": inv["ade_head"],
-            "ops_heads": inv["ops_heads"],
-            "paseo": inv["paseo"],
-            "tools": inv["tools"],
-            "privileged": inv["privileged"],
-            "jobs": inv["jobs"],
-            "doctor": inv["doctor"],
-            "hold": inv["hold"],
-        }
-        record["last_run"] = inv["last_run"]
-        record["hold"] = inv["hold"]
-        record["ade_update"] = inv["ade_update"]
-        _write_state(state, record)
-        inv["state_written"] = True
+        # The probes above can take minutes; re-read and write under the lock so a
+        # concurrent --apply's `applying`/`applied` record is merged, never overwritten.
+        def _mutate(existing_now: dict[str, Any] | None) -> dict[str, Any]:
+            record: dict[str, Any] = dict(existing_now) if isinstance(existing_now, dict) else {}
+            last_run = _inventory_last_run(existing_now, inv["ts"])
+            inv["last_run"] = last_run
+            inv["ade_update"] = _load_build_ade_update_block()({**inv["ade_update"], "last_run": last_run})
+            record["schema_version"] = 1
+            record["updated_at"] = inv["ts"]
+            record["repo"] = str(repo)
+            if record.get("status") in (None, ""):
+                record["status"] = "inventory"
+            record["before"] = {
+                "ts": inv["ts"],
+                "ade_head": inv["ade_head"],
+                "ops_heads": inv["ops_heads"],
+                "paseo": inv["paseo"],
+                "tools": inv["tools"],
+                "privileged": inv["privileged"],
+                "jobs": inv["jobs"],
+                "doctor": inv["doctor"],
+                "hold": inv["hold"],
+            }
+            record["last_run"] = last_run
+            record["hold"] = inv["hold"]
+            record["ade_update"] = inv["ade_update"]
+            return record
+
+        try:
+            _update_state(state, _mutate, lock_timeout=lock_timeout)
+            inv["state_written"] = True
+        except StateLockTimeout as exc:
+            inv["state_skipped"] = str(exc)
 
     if as_json:
         json.dump(inv, sys.stdout, indent=2, sort_keys=True)
@@ -1049,6 +1198,8 @@ def run_inventory(
             f"  jobs_ok={inv['jobs'].get('ok')}  doctor_ok={inv['doctor'].get('ok')}  "
             f"hold={inv['hold'] or '-'}"
         )
+        if inv.get("state_skipped"):
+            print(f"  state not written: {inv['state_skipped']}")
     return EXIT_OK
 
 
@@ -1088,21 +1239,10 @@ def run_auto(  # noqa: PLR0912 — one linear S4 pipeline, kept readable
     writes_attempted = False
 
     def _save_run_state(extra: dict[str, Any], *, refresh_versions: bool = False) -> None:
-        existing = _read_existing_state(state)
-        merged: dict[str, Any] = {}
-        if isinstance(existing, dict):
-            for keep in ("before", "after", "ade_update", "hold", "ring", "deferred_nights"):
-                if keep in existing:
-                    merged[keep] = existing[keep]
-        ts = _now()
-        merged.update(extra)
-        merged["updated_at"] = ts
-        merged["repo"] = str(repo)
-        outcome = str(extra.get("status") or "")
-        target_commit = extra.get("target_commit")
-
+        # Slow observation first, outside the lock; the read-merge-write below is locked
+        # so a concurrent --inventory cannot overwrite this record with a stale copy.
+        refreshed: dict[str, Any] | None = None
         if refresh_versions:
-            refreshed: dict[str, Any] | None = None
             if refresh_observations is not None:
                 try:
                     cand = refresh_observations()
@@ -1116,57 +1256,73 @@ def run_auto(  # noqa: PLR0912 — one linear S4 pipeline, kept readable
                 except Exception:  # noqa: BLE001 — never fail an already-finished apply
                     refreshed = None
 
-            if refreshed is not None:
-                if target_commit is None and outcome in ("applied", "applied_with_link_debt"):
-                    target_commit = refreshed.get("ade_head")
-                last_run = {
-                    "ts": ts,
-                    "outcome": outcome,
-                    "target_commit": target_commit,
-                }
-                merged["last_run"] = last_run
-                merged["after"] = refreshed
-                merged["hold"] = refreshed.get("hold")
-                merged["ade_update"] = _load_build_ade_update_block()({
-                    **refreshed,
-                    "last_run": last_run,
-                })
-            else:
-                # Could not refresh observations after writes: invalidate stale pre-apply
-                # versions rather than advertising pre-update heads/tools as current.
-                last_run = {
-                    "ts": ts,
-                    "outcome": outcome,
-                    "target_commit": target_commit,
-                }
-                merged["last_run"] = last_run
-                merged.pop("after", None)
-                if isinstance(merged.get("ade_update"), dict) or isinstance(merged.get("before"), dict):
+        def _mutate(existing: dict[str, Any] | None) -> dict[str, Any]:
+            merged: dict[str, Any] = {}
+            if isinstance(existing, dict):
+                for keep in ("before", "after", "ade_update", "hold", "ring", "deferred_nights"):
+                    if keep in existing:
+                        merged[keep] = existing[keep]
+            ts = _now()
+            merged.update(extra)
+            merged["updated_at"] = ts
+            merged["repo"] = str(repo)
+            outcome = str(extra.get("status") or "")
+            target_commit = extra.get("target_commit")
+
+            if refresh_versions:
+                if refreshed is not None:
+                    if target_commit is None and outcome in ("applied", "applied_with_link_debt"):
+                        target_commit = refreshed.get("ade_head")
+                    last_run = {
+                        "ts": ts,
+                        "outcome": outcome,
+                        "target_commit": target_commit,
+                    }
+                    merged["last_run"] = last_run
+                    merged["after"] = refreshed
+                    merged["hold"] = refreshed.get("hold")
                     merged["ade_update"] = _load_build_ade_update_block()({
-                        "ade_head": None,
-                        "ops_heads": {},
-                        "paseo": {
-                            "version": None,
-                            "fork_build": None,
-                            "running_store_path_matches": None,
-                        },
-                        "tools": {},
-                        "privileged": {},
+                        **refreshed,
                         "last_run": last_run,
-                        "hold": merged.get("hold"),
                     })
-        else:
-            last_run = {
-                "ts": ts,
-                "outcome": outcome,
-                "target_commit": target_commit,
-            }
-            merged["last_run"] = last_run
-            if isinstance(merged.get("ade_update"), dict):
-                upd_block = dict(merged["ade_update"])
-                upd_block["last_run"] = last_run
-                merged["ade_update"] = _load_build_ade_update_block()(upd_block)
-        _write_state(state, merged)
+                else:
+                    # Could not refresh observations after writes: invalidate stale pre-apply
+                    # versions rather than advertising pre-update heads/tools as current.
+                    last_run = {
+                        "ts": ts,
+                        "outcome": outcome,
+                        "target_commit": target_commit,
+                    }
+                    merged["last_run"] = last_run
+                    merged.pop("after", None)
+                    if isinstance(merged.get("ade_update"), dict) or isinstance(merged.get("before"), dict):
+                        merged["ade_update"] = _load_build_ade_update_block()({
+                            "ade_head": None,
+                            "ops_heads": {},
+                            "paseo": {
+                                "version": None,
+                                "fork_build": None,
+                                "running_store_path_matches": None,
+                            },
+                            "tools": {},
+                            "privileged": {},
+                            "last_run": last_run,
+                            "hold": merged.get("hold"),
+                        })
+            else:
+                last_run = {
+                    "ts": ts,
+                    "outcome": outcome,
+                    "target_commit": target_commit,
+                }
+                merged["last_run"] = last_run
+                if isinstance(merged.get("ade_update"), dict):
+                    upd_block = dict(merged["ade_update"])
+                    upd_block["last_run"] = last_run
+                    merged["ade_update"] = _load_build_ade_update_block()(upd_block)
+            return merged
+
+        _update_state(state, _mutate)
 
     def fail(detail: str, rc: int) -> int:
         report["status"] = "failed"
@@ -1389,7 +1545,8 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="stage 1 read-only inventory (checkouts, ade-sched diff, ade-install doctor, "
              "Paseo daemon/plugins, Section A tools, privileged versions, hold status) and "
-             "atomic update-auto.json refresh for the fleet beacon; exits 0",
+             "locked atomic update-auto.json refresh for the fleet beacon (skipped, not failed, when "
+             "a concurrent run holds the lock); never executes sudo-ask or sudo-secretspec; exits 0",
     )
     ap.add_argument(
         "--no-write-state",
@@ -1404,7 +1561,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--state-path",
         default=None,
-        help="override path to update-auto.json state file",
+        help="override path to update-auto.json state file (a sibling update-auto.json.lock is "
+             "created; an existing parent directory is never chmodded)",
     )
     ap.add_argument(
         "--ops-dir",

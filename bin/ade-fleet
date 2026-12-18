@@ -647,69 +647,37 @@ def _host_status_row(
     }
 
 
+_ADE_UPDATE_KEYS = ("ade_head", "ops_heads", "paseo", "tools", "privileged", "last_run", "hold")
+_ADE_UPDATE_MAX_RAW_BYTES = 16 * 1024
+
+
 def _normalize_ade_update(raw: Any) -> dict[str, Any] | None:
-    """Safely normalize a beacon's optional ``ade_update`` block (legacy-beacon safe)."""
+    """Normalize a remote beacon's optional ``ade_update`` block (legacy-beacon safe).
+
+    The block arrives from another host (NATS, cache, ssh) and is printed to the
+    operator's terminal, so it is untrusted (2026-12-18): only the seven known keys
+    are looked at (no nested ``ade_update``/``before``/``after`` redirection), and the
+    sender's own allow-list builder re-applies key regexes, hex-sha and ISO checks,
+    secret redaction, control/C1/format/bidi/zero-width stripping and per-field
+    length caps. An oversize or unparsable block, or a missing builder, yields None
+    (shown as ``-``), never raw text.
+    """
     if not isinstance(raw, dict):
         return None
-    ade_head = raw.get("ade_head")
-    ade_head_s = ade_head.strip() if isinstance(ade_head, str) and ade_head.strip() else None
+    try:
+        if len(json.dumps(raw, default=str).encode("utf-8", "replace")) > _ADE_UPDATE_MAX_RAW_BYTES:
+            return None
+        import load_watch_fleet as lwf  # noqa: PLC0415
 
-    ops_heads: dict[str, str] = {}
-    raw_ops = raw.get("ops_heads")
-    if isinstance(raw_ops, dict):
-        for k in sorted(raw_ops):
-            v = raw_ops[k]
-            if isinstance(k, str) and k.strip() and isinstance(v, str) and v.strip():
-                ops_heads[k.strip()] = v.strip()
-
-    raw_paseo = raw.get("paseo") if isinstance(raw.get("paseo"), dict) else {}
-    raw_match = raw_paseo.get("running_store_path_matches")
-    paseo = {
-        "version": raw_paseo.get("version") if isinstance(raw_paseo.get("version"), str) else None,
-        "fork_build": raw_paseo.get("fork_build") if isinstance(raw_paseo.get("fork_build"), str) else None,
-        "running_store_path_matches": raw_match if isinstance(raw_match, bool) else None,
-    }
-
-    tools: dict[str, str] = {}
-    raw_tools = raw.get("tools")
-    if isinstance(raw_tools, dict):
-        for k in sorted(raw_tools):
-            v = raw_tools[k]
-            if isinstance(k, str) and k.strip() and isinstance(v, str) and v.strip():
-                tools[k.strip()] = v.strip()
-
-    privileged: dict[str, dict[str, Any]] = {}
-    raw_priv = raw.get("privileged")
-    if isinstance(raw_priv, dict):
-        for k in sorted(raw_priv):
-            row = raw_priv[k]
-            if isinstance(k, str) and k.strip() and isinstance(row, dict):
-                pin_raw = row.get("pin_ok")
-                ver_raw = row.get("version")
-                privileged[k.strip()] = {
-                    "version": ver_raw.strip() if isinstance(ver_raw, str) and ver_raw.strip() else None,
-                    "pin_ok": pin_raw if isinstance(pin_raw, bool) else None,
-                }
-
-    raw_last = raw.get("last_run") if isinstance(raw.get("last_run"), dict) else {}
-    last_run = {
-        "ts": raw_last.get("ts") if isinstance(raw_last.get("ts"), str) else None,
-        "outcome": raw_last.get("outcome") if isinstance(raw_last.get("outcome"), str) else None,
-        "target_commit": raw_last.get("target_commit") if isinstance(raw_last.get("target_commit"), str) else None,
-    }
-
-    raw_hold = raw.get("hold")
-    hold = raw_hold.strip() if isinstance(raw_hold, str) and raw_hold.strip() else None
-
-    return {
-        "ade_head": ade_head_s,
-        "ops_heads": ops_heads,
-        "paseo": paseo,
-        "tools": tools,
-        "privileged": privileged,
-        "last_run": last_run,
-        "hold": hold,
-    }
+        block = lwf.build_ade_update_block({k: raw.get(k) for k in _ADE_UPDATE_KEYS if k in raw})
+    except Exception:  # noqa: BLE001 — a hostile block must never break `status`
+        return None
+    if not isinstance(block, dict):
+        return None
+    for key in ("paseo", "last_run"):
+        if not isinstance(block.get(key), dict):
+            return None
+    return block
 
 
 def _host_versions_row(status_row: dict[str, Any]) -> dict[str, Any]:

@@ -322,6 +322,32 @@ Add an `ade_update` block to the load-watch beacon (`~/.local/state/load-watch/b
 secrets, copied from the run record (the beacon never runs probes). `ade-fleet status` gets a `versions` view. This is
 also how ring 1 and 2 read ring 0's `verified` (C.3 stage 2).
 
+**Shipped as F2 (2026-12-18, PR #1566).** What is live is stage 1 only, read-only, and it exits 0:
+
+- `bin/ade-update-auto --inventory [--json] [--no-fetch] [--no-write-state] [--state-path P] [--ops-dir D] [--hold-file F]`
+  reads the djbclark-ade checkout, the `~/ops` primary checkouts (`git fetch --quiet` of the remote-tracking refs only),
+  `ade-update --check`, Paseo `daemon status` / `plugin ls`, the section A tool versions and the hold file. It is
+  mutually exclusive with `--apply` / `--apply-checkout` and installs, restarts and links nothing. `ade-install doctor`
+  and `ade-sched diff` run only when `--repo` is the canonical checkout. `--no-fetch` skips the fetch,
+  `--no-write-state` skips the record, `--state-path` / `--ops-dir` / `--hold-file` override the default paths.
+- **The privileged components are never executed to learn a version (2026-12-18, review of #1566; order 12).**
+  `sudo-ask` has no `--version` (any other argument opens a Touch ID approval dialog), and `sudo-secretspec` is the
+  live broker. Their `privileged{}` row is read from the install path (a nix store output or a Homebrew keg) and is
+  `unknown` when the path carries no version (the `sudo-ask` script in the site-public checkout); the local record
+  then also holds `path`, a 16-hex content hash and the `mtime` (not sent in the beacon). Tests prove it with fakes on
+  a temp `PATH`: no `sudo-*` process starts.
+- **State record.** `update-auto.json` is written under a flock on `update-auto.json.lock` (read, merge and atomic
+  write happen under the lock; a concurrent `--apply` is merged, never overwritten with a stale copy). When the lock
+  stays held, `--inventory` reports `state_skipped` and still exits 0. The tool chmods 0700 only its own default state
+  directory, or a custom `--state-path` directory it created; an existing caller-supplied directory is never chmodded.
+- **Receiving side.** `ade-fleet` treats a remote `ade_update` block as untrusted display data: only the seven known
+  keys are read, a block over 16 KiB is refused (shown as `-`), and the sender's allow-list builder
+  (`load_watch_fleet.build_ade_update_block`) re-applies key patterns, hex-sha and ISO-timestamp checks, secret
+  redaction, per-field length caps and the 2 KiB bound; control, C1, format (zero-width, bidi) and line-separator
+  characters are dropped. The block is only displayed; no path from it triggers an update.
+- `ade-fleet status versions` (also `status --versions`, with `--json`) prints one row per host from the beacon block;
+  a host with no block (legacy beacon) shows `-`.
+
 ### C.8 Catalog: who updates what, per OS
 
 Add `update_owner` to `[[install.component]]`, a table keyed by OS: `ade` (stage 6 runs `update_argv`), `host`
@@ -476,7 +502,7 @@ deliberate ("zero broad SSH keys on vps-hub", fleet-load-distribution IX.12) and
 | # | Repo | PR | Needs |
 |---|---|---|---|
 | F1 | `frdminc/djbclark-ade` | this design doc + queue item | merge |
-| F2 | `frdminc/djbclark-ade` | `ade-update-auto --inventory --json` (stage 1 only, read-only) and the beacon `ade_update` block; `ade-fleet status` versions view | merge |
+| F2 | `frdminc/djbclark-ade` | `ade-update-auto --inventory --json` (stage 1 only, read-only) and the beacon `ade_update` block; `ade-fleet status` versions view. **Shipped 2026-12-18 (PR #1566; details in C.7):** privileged versions come from the install path, never by running `sudo-ask` / `sudo-secretspec`; locked atomic state write; received block sanitized | merge |
 | F3 | `frdminc/djbclark-ade` | catalog `update_owner` per OS, aiuse source/`update_argv` fix, `ade-install update` refuses non-`ade` owners | merge |
 | F4 | `frdminc/djbclark-ade` | `bin/ade_ff_checkout.py` (shared collision check), `ade-update --to <sha>`, extra checkouts, soak/ring gate, hold file, the djbclark-ade rollback claim and unhold guard, `ade-update --check --to <sha>` (target-aware verify, detached HEAD allowed when equal), event dedupe, `com.djbclark.ade-update-auto.plist` with `chosen = false` | merge; switching on is G.1/G.2 |
 | F5 | `frdminc/djbclark-ade` | fold `ade-sched reconcile` (systemd admission from #1510, merged) and `ade-tool-updates` into stages 5 and 6; retire the separate 04:30 timer | merge |
