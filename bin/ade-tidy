@@ -685,8 +685,8 @@ def _apply_waiting_report(row: dict, reports_dirs: list[str]) -> bool:
     reps = reports_for_slice(row.get("slice"), reports_dirs)
     if not reps:
         return False
-    reps_sorted = sorted(reps, key=lambda p: mtime(p) or 0.0, reverse=True)
-    for rep in reps_sorted:
+    # Only the newest round's report counts: an older round's stale `WAITING:` line must not pin a re-tasked worker (2026-12-18).
+    for rep in sorted(reps, key=lambda p: mtime(p) or 0.0, reverse=True)[:1]:
         wait = read_waiting_from_report(rep)
         if wait is None or wait.kind not in ("lead", "operator"):
             continue
@@ -724,7 +724,10 @@ def verdict(row: dict, text: str, card: bool, permit: str | None, reports_dirs: 
     if permit is not None:
         row["verdict"], row["reason"] = "waiting-on-operator", f"permission card: {permit}"
         return
-    if _apply_waiting_report(row, reports_dirs):
+    own = cls == "own-worker"
+    # A card, a BLOCKED line or a trailing question always wins over a `WAITING:` stub line (2026-12-18).
+    asking = card or (own and re.search(r"(^|\n)\s*BLOCKED:", text) is not None) or last_line.rstrip().endswith("?")
+    if not asking and _apply_waiting_report(row, reports_dirs):
         return
     if status == "running":
         row["verdict"], row["reason"] = "working", ""
@@ -732,7 +735,6 @@ def verdict(row: dict, text: str, card: bool, permit: str | None, reports_dirs: 
     rep = report_for(row.get("slice"), reports_dirs)
     ok, acked = report_done(rep)
     row["report"] = str(rep) if rep else None
-    own = cls == "own-worker"
     # evidence older than the last message sent to the agent is stale (a re-task): never "done"
     done_m = mtime(Path(f"{rep}.done")) if rep else None
     ack_m = mtime(Path(f"{rep}.done.ack")) if rep else None

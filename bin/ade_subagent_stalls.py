@@ -78,6 +78,9 @@ WAIT_KINDS = frozenset({
 WAIT_UNTIL_REQUIRED = frozenset({"quota", "tool", "backoff"})
 WAIT_CAP_KINDS = frozenset({"tool", "backoff"})
 WAIT_DEADLINE_KINDS = frozenset({"quota", "tool", "backoff"})
+# docs/wait-kinds.md V.1.a (2026-12-18): for an Agent-tool sub-agent only these kinds are read; any other kind on its stub is
+# ignored (today's rule), so an `operator`/`lead`/... line can never mask a sub-agent that died mid tool call.
+SUBAGENT_WAIT_KINDS = frozenset({"tool", "backoff"})
 WAIT_WHAT_MAX = 80
 WAIT_CI_FLOOR_MIN = 20.0
 WAIT_CI_DEFAULT_MIN = 45.0
@@ -1054,10 +1057,32 @@ def read_resumed(cfg: Config) -> dict:
     return valid_resumed(_load_state(cfg.state_dir / "seen.json", []).get("resumed"), cfg.now)
 
 
+def _is_num(v: Any) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def valid_wait_entry(entry: Any) -> bool:
+    """True when a saved wait record has every field the notify pass indexes (a hand-edited or older entry is dropped, never a
+    crash after sends: adversary review of PR 1572, finding 8, 2026-12-18)."""
+    if not isinstance(entry, dict):
+        return False
+    if not all(isinstance(entry.get(k), str) for k in ("report", "kind", "key", "bound_source")):
+        return False
+    if not all(_is_num(entry.get(k)) for k in ("first_seen", "bound_s", "deadline_ts")):
+        return False
+    return entry.get("until_ts") is None or _is_num(entry.get("until_ts"))
+
+
+def valid_waits(raw: Any) -> dict:
+    """The well-formed entries of a saved `waits` record."""
+    if not isinstance(raw, dict):
+        return {}
+    return {k: v for k, v in raw.items() if isinstance(k, str) and valid_wait_entry(v)}
+
+
 def read_waits_state(cfg: Config) -> dict:
     """Active wait records from `seen.json`, read without the lock (notify re-reads under the lock)."""
-    raw = _load_state(cfg.state_dir / "seen.json", []).get("waits")
-    return raw if isinstance(raw, dict) else {}
+    return valid_waits(_load_state(cfg.state_dir / "seen.json", []).get("waits"))
 
 
 def _same_wait_line(entry: dict, wait: WaitInfo | None) -> bool:
@@ -1149,6 +1174,8 @@ def scan(cfg: Config) -> ScanResult:
     for stub in stubs:
         wait = read_waiting_from_report(Path(stub.path))
         links = link_stub(stub, transcripts, prompts, cfg.reports_dir)
+        if links and wait is not None and wait.kind not in SUBAGENT_WAIT_KINDS:
+            wait = None                                     # V.1.a: not a sub-agent kind -> no line, today's rule
         if wait is None:
             if not links:
                 res.unlinked.append(stub.path)
@@ -1176,7 +1203,7 @@ def scan(cfg: Config) -> ScanResult:
                 continue
             pa = max(pending, key=lambda x: x.transcript.mtime)
             if terminal_same_wait:
-                if saved_entry.get("ended") == "death":
+                if saved_entry.get("ended") == "death" and pa.stalled:
                     _append_stall(res, cfg, stub, pa, resumed_box)
                 elif all(a.stalled for a in assessed):
                     _append_stall(res, cfg, stub, max(assessed, key=lambda x: x.transcript.mtime), resumed_box)
@@ -1187,7 +1214,7 @@ def scan(cfg: Config) -> ScanResult:
                     _append_stall(res, cfg, stub, max(assessed, key=lambda x: x.transcript.mtime), resumed_box)
                 continue
             first_seen, bound_s, bound_source, deadline_ts, slack_s = params
-            if wait.kind == "tool" and wait.until_ts is not None:
+            if wait.kind in WAIT_CAP_KINDS and wait.until_ts is not None:
                 cap_s = float(wait_bounds.get("until_cap", WAIT_SEED_BOUNDS["until_cap"])) * 60.0
                 death_ts = max(wait.until_ts, first_seen + cap_s) + 2.0 * slack_s
                 if cfg.now > death_ts:
@@ -1517,11 +1544,14 @@ def _wait_log_base(event: str, now: float, entry: dict) -> dict:
 def wait_notice_text(cfg: Config, tw: TrackedWait) -> str:
     """Informational Delayed notice for a lead or hermes-ping (docs/wait-kinds.md IV.5 & V.1.b; never a resume notice)."""
     who = f"worker {tw.agent_id}" if tw.agent_id else "worker"
+    # The report path and `<what>` are data from a stub, not instructions: scrub both and quote them (finding 6, 2026-12-18).
+    report = scrub_wait_what(tw.report, 300)
+    what = json.dumps(scrub_wait_what(tw.wait.what), ensure_ascii=True)
     until_part = f" (until {tw.wait.until_iso})" if tw.wait.until_iso else ""
     bound_min = tw.bound_s / 60.0
     return (
-        f"{cfg.repo}: wait-delayed ({tw.wait.kind}) for {who} (report {tw.report}): "
-        f"waiting {tw.age_min:.0f} min (bound {bound_min:.0f} min, {tw.bound_source}) on {tw.wait.what}{until_part}. "
+        f"{cfg.repo}: wait-delayed ({tw.wait.kind}) for {who} (report {report}): "
+        f"waiting {tw.age_min:.0f} min (bound {bound_min:.0f} min, {tw.bound_source}) on {what}{until_part}. "
         "Wait is delayed (not resumed automatically)."
     )
 
@@ -1813,8 +1843,7 @@ def notify(cfg: Config, stalls: list[Stall], *, scan_result: ScanResult | None =
 
         # Wait-kinds tracking & Delayed notices (docs/wait-kinds.md V.1.b, VI-A.1).
         if scan_result is not None:
-            raw_waits = data.get("waits")
-            waits: dict[str, dict] = raw_waits if isinstance(raw_waits, dict) else {}
+            waits: dict[str, dict] = valid_waits(data.get("waits"))
             worker_ended: dict[str, str] = {}
             live_waits: list[TrackedWait] = []
             for tw in scan_result.active_waits:
@@ -1847,7 +1876,13 @@ def notify(cfg: Config, stalls: list[Stall], *, scan_result: ScanResult | None =
                     rec["duration_s"] = duration_s
                     rec["end"] = end_reason
                     _append_waits_jsonl(cfg, rec)
-                if _wait_line_still_standing(cfg, entry):
+                # A tombstone keeps a wait that ended for good from re-arming on the same unchanged line (PR 1572 M3): the
+                # wait finished by itself, or an Agent-tool sub-agent's `tool`/`backoff` wait died or was interrupted. A
+                # transient end of a `paseo run` worker (`closed` across a daemon restart, archive then unarchive, `lost`)
+                # leaves no tombstone: the same standing line re-arms (adversary r2 R1, 2026-12-18).
+                permanent = end_reason == "self" or (
+                    str(entry.get("kind")) in SUBAGENT_WAIT_KINDS and end_reason in ("death", "cancelled"))
+                if permanent and _wait_line_still_standing(cfg, entry):
                     entry["ended"] = end_reason
                     entry["ended_at"] = cfg.now
                 else:

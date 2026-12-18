@@ -1930,3 +1930,28 @@ def test_waiting_line_ignored_when_absent_invalid_deep_done_or_other_kind(env, m
     for row in p["agents"]:
         assert "wait_kind" not in row
 
+
+
+def test_waiting_line_loses_to_blocked_question_and_older_rounds(env, monkeypatch):
+    """fix-1572 (adversary r2 finding 5, 2026-12-18): a card/BLOCKED/question wins; only the newest round's report counts."""
+    monkeypatch.setenv("ADE_WAITS_DIR", str(env.tmp / "waits"))
+    now = time.time()
+
+    (env.reports / "unit-s1.md").write_text("STATUS: working\nWAITING: lead need branch ruling\n")
+    env.worker(1, text="BLOCKED: which branch?")                  # BLOCKED line wins over the stub line
+
+    (env.reports / "unit-s2.md").write_text("STATUS: working\nWAITING: operator need a ruling\n")
+    env.worker(2, text="should I merge it?")                      # a trailing question wins
+
+    older = env.reports / "s3-report.md"
+    older.write_text("STATUS: working\nWAITING: lead stale round one\n")
+    os.utime(older, (now - 120 * 60, now - 120 * 60))
+    newer = env.reports / "s3-2-report.md"
+    newer.write_text("STATUS: working\nsecond round, no wait line\n")
+    os.utime(newer, (now - 5 * 60, now - 5 * 60))
+    env.worker(3, text="quiet")                                   # the newest round has no line: the old one must not pin it
+
+    rows = by_id(env.plan())
+    assert "wait_kind" not in rows["00000001"]
+    assert "wait_kind" not in rows["00000002"]
+    assert "wait_kind" not in rows["00000003"]

@@ -150,7 +150,13 @@ Per [wait-kinds.md](wait-kinds.md) migration step 2 (issue #1554), `bin/ade_suba
 - **Bounds and state:** bounds come from `~/.local/state/djbclark-ade/waits/bounds.json` (override `--waits-dir`), falling back to the
   seeds in [wait-kinds.md](wait-kinds.md) when missing, unreadable, or re-seeded. Active wait start times, delivery state, and terminal
   tombstones (retained until the report's `WAITING:` line changes or ends so an unchanged dead `tool` wait cannot restart its lifecycle)
-  live under `waits` in `seen.json`.
+  live under `waits` in `seen.json`. A tombstone is kept only when the wait ended by itself or a sub-agent's `tool`/`backoff` wait
+  died or was cancelled; a transient end of a `paseo run` worker (`closed`, `errored`, archived then unarchived, `lost`) leaves none, so
+  the standing line re-arms (2026-12-18). Saved entries that lack the fields the notify pass reads are dropped on load.
+- **Which kinds apply to an Agent-tool sub-agent (2026-12-18):** only `tool` and `backoff`, and only while a tool call is pending.
+  Any other kind on a linked sub-agent's stub is ignored (today's rule), so it never masks a sub-agent that died mid tool call.
+  `ade-tidy` reads `WAITING: lead`/`operator` from the newest report of a slice, with bounds from `ADE_WAITS_DIR` (default the
+  same waits directory).
 - **Delayed notices (`--notify`):** a wait past its bound is reported as `wait-delayed` (never as a stall and never sent a resume
   notice). Its informational notice goes through `ade_no_report.make_sender` (not the stall resume route) to the Paseo parent (for
   Agent-tool sub-agents with a pending tool call) or the launch-receipt lead (`~/.local/state/djbclark-ade/no-report/receipts/<agent>.json`,
@@ -175,7 +181,9 @@ ledger. To record already-known stalls and active waits without sending notices 
 ```
 
 A normal notification scan can exit 1 when stalls or `wait-delayed` stubs exist. The sweep records that status and the
-scanner's output in its launchd logs. The scan reads the 48-hour window of stubs and the matching
+scanner's output in its launchd logs, and (2026-12-18) counts a non-zero exit as a failed step: a healthy late `operator` wait
+makes `ade-agent-sweep` report a failed step on every 5-minute run until the wait ends, as a stalled sub-agent already did (the
+notice itself goes out once). The scan reads the 48-hour window of stubs and the matching
 transcripts. A run took 5 to 8 seconds on 2026-11-22 with 30 working stubs in the window.
 
 ## Limits

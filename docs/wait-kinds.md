@@ -139,6 +139,12 @@ resume could duplicate its work (the reason for the 2026-12-05 class gate).
 ***2.*** `bin/ade-tidy`: the list of "workers waiting on the lead and the operator" also takes `WAITING: lead` and
 `WAITING: operator` lines. A row shows the kind, the age and whether the wait is Delayed. It is still observe-only unless `--apply`.
 
+***a.*** (Shipped 2026-12-18.) Bounds are read from `bounds.json` in the waits directory: `ADE_WAITS_DIR`, else
+`~/.local/state/djbclark-ade/waits` (the stall tool's `--waits-dir` default is the same directory), with the seeds as fallback.
+Only the newest report of a slice is read, so an older round's stale line never pins a re-tasked worker. A pending permission
+card, a `BLOCKED:` line and a trailing question are judged first and win over the stub's `WAITING:` line, so such a worker still
+shows its question, never the wait row.
+
 ***3.*** `bin/gh-pr-wait`: no change needed to wait. Optional: a `--report PATH` flag that writes the `WAITING: ci` or
 `WAITING: review-bot` line when it starts and removes it when it ends, so a worker does not write it by hand.
 
@@ -293,6 +299,19 @@ live `WAITING:` line to its launch receipt (V.1.b.ii), reads `bounds.json` with 
 (exit 1, distinct JSON/text shape; [subagent-stalls.md](subagent-stalls.md)), delivers Delayed notices via
 `ade_no_report.make_sender` / `hermes-ping`, and logs `crossed`, `sent` and `ended` lines to `waits.jsonl`. Workers do not write
 the line yet, so behaviour without `WAITING:` lines is unchanged.
+
+***a.*** (2026-12-18, PR #1572 review.) For an Agent-tool sub-agent the stall tool reads only `tool` and `backoff` lines; any other
+kind on a linked sub-agent's stub is ignored, so an `operator` or `lead` line can never hide a sub-agent that died mid tool call.
+`backoff` gets the same death threshold as `tool`. A tombstone (an ended wait whose unchanged line must not restart its lifecycle)
+is kept only when the wait ended by itself, or a sub-agent's `tool`/`backoff` wait died or was interrupted. A transient end of a
+`paseo run` worker (`closed` across a daemon restart, archive then unarchive, `lost`) leaves none, so the standing line re-arms.
+Saved `seen.json` wait entries are validated on load; a malformed one is dropped. The Delayed notice quotes `<what>` and scrubs
+the report path.
+
+***b.*** `bin/ade-agent-sweep` runs the stall tool as a step and counts any non-zero exit as a failed step. A healthy `wait-delayed`
+stub (for example a late `operator` wait) makes the tool exit 1, as a stalled sub-agent already did, so the sweep reports a failed
+step on each 5-minute run until the wait ends. The notice goes out once; the repeated exit 1 is the scanner's status, not a new
+alert.
 
 ***3.*** Step 3: writers. The footer rule from V.5 (including that `<what>` stays fixed for one wait), and `gh-pr-wait --report`.
 
