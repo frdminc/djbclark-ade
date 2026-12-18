@@ -90,8 +90,10 @@ def latest_release():
 def coord_config(home):
     marker = Path(os.environ.get("ADE_COORD_ENROLLMENT_MARKER", home / ".local/state/ade-coord/enrollment.json"))
     enrollment = read_json(marker)
-    config = os.environ.get("ADE_COORD_CONFIG") or enrollment.get("config")
-    return bool(enrollment.get("config")), read_json(Path(config)) if isinstance(config, str) else {}
+    enrolled_config = enrollment.get("config")
+    enrolled = isinstance(enrolled_config, str) and Path(enrolled_config).is_absolute()
+    config = os.environ.get("ADE_COORD_CONFIG") or enrolled_config
+    return enrolled, read_json(Path(config)) if isinstance(config, str) and Path(config).is_absolute() else {}
 
 
 def credential_boundary(config):
@@ -204,7 +206,7 @@ def promotable(repo, snapshot):
         # A maintainer's live claim takes precedence over scheduled promotion.
         claimed = any(c.get("path") == str(repo.resolve()) and ade_claims.claim_state_active(c)
                       for c in ade_claims.list_claims(strict=True))
-    except (OSError, ValueError, RuntimeError, ade_claims.ClaimsUnreadableError):
+    except (OSError, ValueError, RuntimeError):
         return False
     return branch == "master" and origin in origins and dirty == 0 and not busy and not claimed
 
@@ -291,7 +293,7 @@ def sampler_state(is_mac, local_fresh):
     service = systemd_properties(f"{LABEL}.service", "Result", "ExecMainCode", "ExecMainStatus",
                                  "ExecMainExitTimestampMonotonic")
     last_exit = service.get("ExecMainExitTimestampMonotonic", "")
-    recent = last_exit.isdecimal() and 0 <= time.monotonic() - int(last_exit) / 1e6 <= 90
+    recent = last_exit.isdecimal() and int(last_exit) > 0 and 0 <= time.monotonic() - int(last_exit) / 1e6 <= 90
     success = recent and all(service.get(k) == v for k, v in
                              (("Result", "success"), ("ExecMainCode", "1"), ("ExecMainStatus", "0")))
     return timer.get("ActiveState", "unknown"), local_fresh and success
@@ -304,9 +306,13 @@ def sampler_start_argv(repo, is_mac):
             return None
         job = ade_sched.Job.from_plist(repo / "launchd" / f"{LABEL}.plist", ade=str(repo))
         rendered = ade_sched.render(job, backend)
-        if not rendered.files or any(p.is_symlink() or p.stat().st_uid != os.getuid()
-                                     or p.read_text() != body for p, body in rendered.files.items()):
+        if not rendered.files:
             return None
+        for path, body in rendered.files.items():
+            meta = path.lstat()
+            if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.getuid()
+                    or meta.st_mode & 0o022 or path.read_text() != body):
+                return None
         if is_mac:
             return ["launchctl", "bootstrap", f"gui/{os.getuid()}", str(next(iter(rendered.files)))]
         for unit in (f"{LABEL}.timer", f"{LABEL}.service"):

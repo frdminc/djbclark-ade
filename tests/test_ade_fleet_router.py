@@ -3,10 +3,10 @@ from __future__ import annotations
 
 import json
 import sys
-
-import pytest
 from pathlib import Path
 from typing import Any
+
+import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 BIN = ROOT / "bin"

@@ -270,3 +270,6 @@ def test_sampler_repair_requires_exact_ade_definition(monkeypatch, tmp_path):
     ]
     installed.write_text("foreign bytes")
     assert doctor.sampler_start_argv(tmp_path, True) is None
+    installed.write_text("own bytes")
+    installed.chmod(0o666)
+    assert doctor.sampler_start_argv(tmp_path, True) is None
