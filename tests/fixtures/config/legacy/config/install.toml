@@ -956,6 +956,20 @@ platforms = ["linux"]
 # that bin/route_agent.py reads fresh on a Linux lead host (2026-12-17, vps-hub after the bigmac evacuation).
 
 [[install.jobs]]
+name = "ade-fleet-doctor"
+kind = "ade-sched"
+owner = "djbclark-ade"
+class = "optional"
+chosen = false
+label = "com.djbclark.ade-fleet-doctor"
+plist = "config/launchd/com.djbclark.ade-fleet-doctor.plist"
+schedule = "StartInterval 900"
+command = "bin/ade-fleet doctor --all --fix --notify"
+set = ["__STATE__={home}/.local/state/djbclark-ade/fleet-doctor-job"]
+platforms = ["mac", "linux"]
+notes = "Opt in on each fleet host after operator approval. On Linux use the systemd user backend."
+
+[[install.jobs]]
 name = "ade-queue-age"
 kind = "ade-sched"
 owner = "djbclark-ade"
