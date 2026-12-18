@@ -1,0 +1,753 @@
+#!/usr/bin/env -S python3 -I
+"""ade-gh-ro-app-setup: operator-runnable setup for the read-only frdminc GitHub App.
+
+One-click GitHub App Manifest Flow (or `--import-existing` fallback) that creates or
+imports a strictly read-only GitHub App on `frdminc`, verifies the App's own registered
+permissions are strictly read-only (zero write/admin scopes, zero webhook events) before
+storing credentials via stdin-only `sudo-secretspec set`, verifies a freshly minted
+read-only installation token against `/rate_limit` (independent 5,000 REST + 5,000
+GraphQL/hr bucket), and notifies the owning ADE lead via `paseo send` with non-secret
+status only.
+
+Never prints, logs, or writes private key material or installation tokens to disk.
+
+Exit codes:
+  0  Credentials stored, live read-only token + rate limits verified, lead notified.
+  2  Invalid CLI arguments or usage error.
+  3  Preflight failed (missing tool, non-read manifest permission, or undeclared secret).
+  4  Operator cancelled (Ctrl+C) or timed out waiting for browser callback / installation.
+  5  GitHub App manifest conversion, App permission check, or installation discovery failed.
+  6  Secret storage (`sudo-secretspec set`) or round-trip signing check failed.
+  7  Post-flight live installation-token mint or `/rate_limit` verification failed.
+"""
+from __future__ import annotations
+
+import argparse
+import hmac
+import html
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from typing import Any, Mapping
+import urllib.error
+import urllib.parse
+import urllib.request
+
+try:
+    import tomllib  # Python 3.11+
+except ModuleNotFoundError:  # pragma: no cover
+    tomllib = None  # type: ignore[assignment]
+
+sys.dont_write_bytecode = True
+BIN = Path(__file__).resolve().parent
+REPO_ROOT = BIN.parent
+if str(BIN) not in sys.path:
+    sys.path.insert(0, str(BIN))
+
+import ade_gh_app_token as app_tok  # noqa: E402
+
+DEFAULT_ORG = "frdminc"
+DEFAULT_MANIFEST = REPO_ROOT / ".github" / "fleet-ro-app-manifest.json"
+DEFAULT_GITHUB_BASE = "https://github.com"
+DEFAULT_TIMEOUT_S = 600
+POLL_INTERVAL_S = 3.0
+MAX_CONSECUTIVE_POLL_ERRORS = 5
+
+_ORG_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$")
+_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,63}$")
+_CODE_RE = re.compile(r"^[A-Za-z0-9_.-]{8,256}$")
+_UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+_DECL_KEY_RE = re.compile(r"^\s*([A-Z][A-Z0-9_]*)\s*=", re.MULTILINE)
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+class SetupError(RuntimeError):
+    def __init__(self, exit_code: int, message: str) -> None:
+        super().__init__(message)
+        self.exit_code = exit_code
+
+
+class _DaemonThreadingHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+
+def validate_org(org: str) -> str:
+    cleaned = (org or "").strip()
+    if not _ORG_RE.fullmatch(cleaned):
+        raise SetupError(2, f"invalid GitHub org name: {org!r}")
+    return cleaned
+
+
+def validate_github_base(base: str) -> str:
+    cleaned = (base or DEFAULT_GITHUB_BASE).strip().rstrip("/")
+    parsed = urllib.parse.urlparse(cleaned)
+    if (
+        parsed.username
+        or parsed.password
+        or parsed.params
+        or parsed.query
+        or parsed.fragment
+        or parsed.path not in ("", "/")
+    ):
+        raise SetupError(2, f"refused malformed --github-base: {base!r}")
+    try:
+        port = parsed.port
+    except ValueError:
+        raise SetupError(2, f"refused invalid port in --github-base: {base!r}") from None
+    if parsed.scheme == "https" and parsed.hostname == "github.com" and port in (None, 443):
+        return "https://github.com"
+    if parsed.scheme == "http" and parsed.hostname in _LOOPBACK_HOSTS and port is not None:
+        return cleaned
+    raise SetupError(2, f"refused non-GitHub/non-loopback --github-base: {base!r}")
+
+
+def load_and_validate_manifest(path: Path) -> dict[str, Any]:
+    try:
+        raw = path.read_text(encoding="utf-8")
+        doc = json.loads(raw)
+    except (OSError, ValueError) as exc:
+        raise SetupError(3, f"cannot read manifest {path}: {exc}") from None
+    if not isinstance(doc, dict):
+        raise SetupError(3, f"manifest {path} must be a JSON object")
+    try:
+        app_tok.validate_read_only_permissions(doc.get("default_permissions"), label=f"manifest {path} default_permissions")
+    except app_tok.GhAppTokenError as exc:
+        raise SetupError(3, str(exc)) from None
+    events = doc.get("default_events")
+    if events != []:
+        raise SetupError(3, f"manifest {path} must have default_events=[]; got {events!r}")
+    hook = doc.get("hook_attributes")
+    if not isinstance(hook, dict) or hook.get("active") is not False:
+        raise SetupError(3, f"manifest {path} must have hook_attributes object with active=false")
+    return doc
+
+
+def validate_app_read_only_metadata(doc: Mapping[str, Any], *, label: str) -> None:
+    """Fail-closed check that a GitHub App's own registered scopes are strictly read-only."""
+    try:
+        app_tok.validate_read_only_permissions(doc.get("permissions"), label=f"{label} permissions")
+    except app_tok.GhAppTokenError as exc:
+        raise SetupError(5, str(exc)) from None
+    events = doc.get("events")
+    if events not in (None, []):
+        raise SetupError(5, f"refused {label} with non-empty subscribed events: {events!r}")
+
+
+def parse_declared_secret_names(toml_text: str) -> set[str]:
+    """Extract secret names declared under `[profiles.default]` only (fail closed on malformed TOML)."""
+    if tomllib is not None:
+        try:
+            doc = tomllib.loads(toml_text)
+        except ValueError as exc:
+            raise SetupError(3, f"cannot parse sudo-secretspec export-declarations TOML: {exc}") from None
+        profiles = doc.get("profiles")
+        default_prof = profiles.get("default") if isinstance(profiles, dict) else None
+        if not isinstance(default_prof, dict):
+            return set()
+        return {k for k in default_prof.keys() if isinstance(k, str)}
+
+    names: set[str] = set()
+    in_default = False
+    for line in toml_text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("["):
+            in_default = stripped == "[profiles.default]"
+            continue
+        if in_default:
+            m = _DECL_KEY_RE.match(line)
+            if m:
+                names.add(m.group(1))
+    return names
+
+
+def ss_assert_declared(
+    required_names: tuple[str, ...],
+    *,
+    secretspec_bin: str,
+) -> set[str]:
+    try:
+        p = subprocess.run(
+            [
+                secretspec_bin,
+                "export-declarations",
+                "--reason",
+                "preflight verify frdminc read-only GitHub App declarations",
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise SetupError(3, f"sudo-secretspec export-declarations failed ({type(exc).__name__})") from None
+    if p.returncode != 0:
+        raise SetupError(3, f"sudo-secretspec export-declarations exited {p.returncode}")
+    declared = parse_declared_secret_names(p.stdout)
+    missing = [name for name in required_names if name not in declared]
+    if missing:
+        raise SetupError(
+            3,
+            "missing sudo-secretspec declaration(s) in [profiles.default]: "
+            + ", ".join(missing)
+            + " (declare with `sudo-secretspec add <NAME> --optional --description ... --reason ...` first)",
+        )
+    return declared
+
+
+def ss_set_secret(
+    name: str,
+    value_bytes: bytes,
+    *,
+    reason: str,
+    secretspec_bin: str,
+) -> None:
+    if name not in app_tok.ALL_SECRET_NAMES:
+        raise SetupError(6, f"refused undeclared secret target {name!r}")
+    if not value_bytes or b"\x00" in value_bytes:
+        raise SetupError(6, f"refused empty or NUL-containing value for {name}")
+    try:
+        p = subprocess.run(
+            [secretspec_bin, "set", name, "--reason", reason],
+            input=value_bytes,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise SetupError(6, f"sudo-secretspec set {name} failed ({type(exc).__name__})") from None
+    if p.returncode != 0:
+        raise SetupError(6, f"sudo-secretspec set {name} exited {p.returncode}")
+
+
+def convert_app_manifest(code: str, *, api_base: str) -> dict[str, Any]:
+    if not _CODE_RE.fullmatch(code):
+        raise SetupError(5, "invalid manifest conversion code format")
+    base = app_tok.validate_api_base(api_base)
+    url = f"{base}/app-manifests/{urllib.parse.quote(code, safe='')}/conversions"
+    req = urllib.request.Request(
+        url,
+        data=b"",
+        headers={
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "ade-gh-ro-app-setup",
+        },
+        method="POST",
+    )
+    parsed = urllib.parse.urlparse(url)
+    opener = app_tok._build_opener(parsed)
+    try:
+        with opener.open(req, timeout=20.0) as resp:
+            raw = resp.read(2 * 1024 * 1024)
+    except urllib.error.HTTPError as exc:
+        raise SetupError(5, f"GitHub manifest conversion returned HTTP {exc.code}") from None
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise SetupError(5, f"GitHub manifest conversion failed ({type(exc).__name__})") from None
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        raise SetupError(5, "GitHub manifest conversion returned non-JSON") from None
+    if not isinstance(doc, dict):
+        raise SetupError(5, "GitHub manifest conversion returned non-object JSON")
+    validate_app_read_only_metadata(doc, label="converted GitHub App")
+    app_id = str(doc.get("id") or "").strip()
+    slug = str(doc.get("slug") or "").strip()
+    pem = doc.get("pem")
+    try:
+        app_id = app_tok.validate_numeric_id(app_id, "app_id")
+    except app_tok.GhAppTokenError as exc:
+        raise SetupError(5, str(exc)) from None
+    if not _SLUG_RE.fullmatch(slug):
+        raise SetupError(5, f"GitHub manifest conversion returned invalid slug: {slug!r}")
+    if not isinstance(pem, str) or "PRIVATE KEY" not in pem or len(pem.encode("utf-8")) > 16384:
+        raise SetupError(5, "GitHub manifest conversion response missing valid PEM material")
+    return {"app_id": app_id, "slug": slug, "pem_bytes": pem.encode("utf-8")}
+
+
+def find_org_installation_id(
+    app_id: str,
+    pem_bytes: bytes,
+    org: str,
+    *,
+    api_base: str,
+    openssl_bin: str,
+) -> str | None:
+    installs = app_tok.list_app_installations(
+        app_id,
+        pem_bytes,
+        api_base=api_base,
+        openssl_bin=openssl_bin,
+    )
+    target = org.lower()
+    for inst in installs:
+        acct = inst.get("account")
+        if isinstance(acct, dict) and str(acct.get("login") or "").lower() == target:
+            iid = str(inst.get("id") or "").strip()
+            if iid:
+                return app_tok.validate_numeric_id(iid, "installation_id")
+    return None
+
+
+def wait_for_org_installation(
+    app_id: str,
+    pem_bytes: bytes,
+    org: str,
+    *,
+    api_base: str,
+    openssl_bin: str,
+    timeout_s: float,
+    poll_interval_s: float = POLL_INTERVAL_S,
+) -> str:
+    deadline = time.monotonic() + timeout_s
+    consecutive_errors = 0
+    while True:
+        try:
+            iid = find_org_installation_id(
+                app_id,
+                pem_bytes,
+                org,
+                api_base=api_base,
+                openssl_bin=openssl_bin,
+            )
+            consecutive_errors = 0
+        except app_tok.GhAppTokenError as exc:
+            consecutive_errors += 1
+            if consecutive_errors >= MAX_CONSECUTIVE_POLL_ERRORS:
+                raise SetupError(5, f"failed polling installations for {org}: {exc}") from None
+            iid = None
+        if iid is not None:
+            return iid
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise SetupError(
+                4,
+                f"timed out after {int(timeout_s)}s waiting for GitHub App {app_id} installation on {org}",
+            )
+        time.sleep(min(poll_interval_s, remaining))
+
+
+def open_browser_url(url: str, *, no_browser: bool) -> None:
+    print(f"Open URL: {url}", flush=True)
+    if no_browser:
+        return
+    open_clean = BIN / "open-clean"
+    cmd = [str(open_clean), url] if open_clean.is_file() and os.access(open_clean, os.X_OK) else None
+    if cmd is None and sys.platform == "darwin" and shutil.which("open"):
+        cmd = ["open", url]
+    if cmd is None:
+        return
+    subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+
+def run_manifest_browser_flow(
+    manifest_doc: dict[str, Any],
+    *,
+    org: str,
+    github_base: str,
+    timeout_s: float,
+    no_browser: bool,
+) -> str:
+    state = secrets.token_urlsafe(24)
+    state_lock = threading.Lock()
+    result: dict[str, str | None] = {"code": None, "error": None}
+    done = threading.Event()
+    # Per GitHub App Manifest Flow spec, `?state=` is passed on the POST action URL and
+    # GitHub redirects to `redirect_url?code=<code>&state=<state>`, keeping `redirect_url` query-free.
+    post_url = f"{github_base}/organizations/{org}/settings/apps/new?state={urllib.parse.quote(state, safe='')}"
+
+    class CallbackHandler(BaseHTTPRequestHandler):
+        timeout = 10
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def _send_html(self, status: int, body: str) -> None:
+            data = body.encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urllib.parse.urlparse(self.path)
+            if parsed.path == "/start":
+                payload = dict(manifest_doc)
+                payload["redirect_url"] = f"http://127.0.0.1:{server.server_port}/callback"
+                manifest_json = json.dumps(payload, separators=(",", ":"))
+                page = (
+                    "<!doctype html><html><head><meta charset='utf-8'>"
+                    "<title>Create frdminc read-only GitHub App</title></head><body>"
+                    f"<h2>Creating strictly read-only GitHub App on {html.escape(org)}…</h2>"
+                    f"<form id='f' method='post' action='{html.escape(post_url, quote=True)}'>"
+                    f"<input type='hidden' name='manifest' value='{html.escape(manifest_json, quote=True)}'>"
+                    "<button type='submit'>Continue to GitHub</button>"
+                    "</form><script>document.getElementById('f').submit();</script></body></html>"
+                )
+                self._send_html(200, page)
+                return
+            if parsed.path == "/callback":
+                qs = urllib.parse.parse_qs(parsed.query)
+                got_state = (qs.get("state") or [""])[0]
+                code = (qs.get("code") or [""])[0]
+                if not hmac.compare_digest(got_state, state):
+                    self._send_html(403, "<h3>Invalid callback state.</h3>")
+                    return
+                with state_lock:
+                    if done.is_set():
+                        self._send_html(409, "<h3>Callback already consumed.</h3>")
+                        return
+                    if not _CODE_RE.fullmatch(code):
+                        result["error"] = "missing or invalid code in callback"
+                        done.set()
+                        self._send_html(400, "<h3>Missing authorization code.</h3>")
+                        return
+                    result["code"] = code
+                    done.set()
+                self._send_html(
+                    200,
+                    "<!doctype html><html><body style='font-family:sans-serif'>"
+                    "<h2>App manifest approved</h2>"
+                    "<p>Return to your terminal. Next, install the app on the organization when the install tab opens.</p>"
+                    "</body></html>",
+                )
+                return
+            self._send_html(404, "<h3>Not found.</h3>")
+
+    server = _DaemonThreadingHTTPServer(("127.0.0.1", 0), CallbackHandler)
+    server.timeout = 0.5
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.2}, daemon=True)
+    thread.start()
+    try:
+        start_url = f"http://127.0.0.1:{server.server_port}/start"
+        print(f"[step 1/3] Approve the read-only GitHub App manifest for {org} in your browser.", flush=True)
+        open_browser_url(start_url, no_browser=no_browser)
+        if not done.wait(timeout=timeout_s):
+            raise SetupError(4, f"timed out after {int(timeout_s)}s waiting for GitHub App manifest callback")
+        with state_lock:
+            code = result["code"]
+            err = result["error"]
+        if code:
+            return code
+        raise SetupError(5, str(err or "manifest callback finished without a conversion code"))
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+
+def resolve_notify_agent(explicit: str | None) -> str | None:
+    if explicit is not None:
+        cleaned = explicit.strip()
+        if not cleaned:
+            return None
+        if not _UUID_RE.fullmatch(cleaned):
+            raise SetupError(2, f"invalid --notify-agent UUID: {explicit!r}")
+        return cleaned
+    lead_of = BIN / "ade-lead-of"
+    if not (lead_of.is_file() and os.access(lead_of, os.X_OK)):
+        return None
+    try:
+        p = subprocess.run(
+            [str(lead_of), "djbclark-ade"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if p.returncode != 0:
+        return None
+    text = (p.stdout or "").strip()
+    m = re.search(
+        r"\b([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\b",
+        text,
+    )
+    if m:
+        return m.group(1)
+    return None
+
+
+def notify_lead(
+    agent_id: str | None,
+    *,
+    org: str,
+    minted: app_tok.MintedToken,
+    rate_limit: dict[str, Any],
+    paseo_bin: str = "paseo",
+) -> bool:
+    if not agent_id:
+        return False
+    if not shutil.which(paseo_bin):
+        return False
+    core = rate_limit.get("core") or {}
+    gql = rate_limit.get("graphql") or {}
+    perms_list = ",".join(sorted(minted.permissions.keys()))
+    msg = (
+        f"ade-gh-ro-app-setup complete: org={org} app_id={minted.app_id} "
+        f"installation_id={minted.installation_id} permissions=[{perms_list}] (all read) "
+        f"expires_at={minted.expires_at} core={core.get('remaining')}/{core.get('limit')} "
+        f"graphql={gql.get('remaining')}/{gql.get('limit')}. "
+        f"Credentials stored in sudo-secretspec ({', '.join(app_tok.ALL_SECRET_NAMES)})."
+    )
+    try:
+        p = subprocess.run(
+            [paseo_bin, "send", "--json", "--no-wait", "--behavior", "queue", "--", agent_id, msg],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+            check=False,
+        )
+        # Paseo exits 0 on immediate queue/accept and 5 when queued while target is busy.
+        return p.returncode in (0, 5)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def run_preflight(
+    *,
+    manifest_path: Path,
+    secretspec_bin: str | None,
+    openssl_bin: str | None,
+) -> tuple[dict[str, Any], str, str]:
+    try:
+        resolved_openssl = app_tok.resolve_openssl_bin(openssl_bin)
+        resolved_ss = app_tok.resolve_secretspec_bin(secretspec_bin)
+    except app_tok.GhAppTokenError as exc:
+        raise SetupError(3, str(exc)) from None
+    manifest_doc = load_and_validate_manifest(manifest_path)
+    ss_assert_declared(app_tok.ALL_SECRET_NAMES, secretspec_bin=resolved_ss)
+    return manifest_doc, resolved_openssl, resolved_ss
+
+
+def verify_postflight(
+    *,
+    api_base: str,
+    secretspec_bin: str,
+    openssl_bin: str,
+) -> tuple[app_tok.MintedToken, dict[str, Any]]:
+    try:
+        minted = app_tok.get_or_mint_token(
+            reason="post-flight verify frdminc read-only GitHub App token",
+            api_base=api_base,
+            secretspec_bin=secretspec_bin,
+            openssl_bin=openssl_bin,
+            force_refresh=True,
+        )
+        rate = app_tok.probe_rate_limit(minted.token, api_base=api_base)
+    except app_tok.GhAppTokenError as exc:
+        raise SetupError(7, f"post-flight token/rate_limit verification failed: {exc}") from None
+    core_limit = (rate.get("core") or {}).get("limit")
+    gql_limit = (rate.get("graphql") or {}).get("limit")
+    if not isinstance(core_limit, int) or core_limit < 5000:
+        raise SetupError(7, f"post-flight core rate_limit unexpectedly low: {core_limit!r}")
+    if not isinstance(gql_limit, int) or gql_limit < 5000:
+        raise SetupError(7, f"post-flight graphql rate_limit unexpectedly low: {gql_limit!r}")
+    return minted, rate
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="ade-gh-ro-app-setup",
+        description="Set up the strictly read-only frdminc GitHub App in sudo-secretspec.",
+    )
+    parser.add_argument("--org", default=DEFAULT_ORG, help="GitHub organization (default: frdminc)")
+    parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST, help="Path to read-only App manifest JSON")
+    parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_S, help="Browser/install timeout in seconds")
+    parser.add_argument("--dry-run", action="store_true", help="Run preflight and print plan without mutating anything")
+    parser.add_argument("--no-browser", action="store_true", help="Print URLs instead of launching browser")
+    parser.add_argument("--no-notify", action="store_true", help="Do not send completion notice via paseo send")
+    parser.add_argument("--notify-agent", default=None, help="Override Paseo agent UUID to notify on completion")
+    parser.add_argument("--import-existing", action="store_true", help="Import an existing App ID and PEM file")
+    parser.add_argument("--app-id", default=None, help="Existing numeric GitHub App ID (with --import-existing)")
+    parser.add_argument("--pem-file", type=Path, default=None, help="Path to existing App PEM file (with --import-existing)")
+    parser.add_argument("--installation-id", default=None, help="Optional numeric installation ID (with --import-existing)")
+    parser.add_argument("--api-base", default=os.environ.get(app_tok.ENV_API_BASE) or app_tok.DEFAULT_API_BASE)
+    parser.add_argument("--github-base", default=DEFAULT_GITHUB_BASE)
+    parser.add_argument("--secretspec-bin", default=None)
+    parser.add_argument("--openssl-bin", default=None)
+    parser.add_argument("--paseo-bin", default="paseo")
+    args = parser.parse_args(argv)
+
+    try:
+        if args.timeout <= 0:
+            raise SetupError(2, "--timeout must be a positive integer")
+        org = validate_org(args.org)
+        api_base = app_tok.validate_api_base(args.api_base)
+        github_base = validate_github_base(args.github_base)
+        notify_id = None if args.no_notify else resolve_notify_agent(args.notify_agent)
+
+        if args.import_existing:
+            if not args.app_id or not args.pem_file:
+                raise SetupError(2, "--import-existing requires --app-id and --pem-file")
+            try:
+                app_tok.validate_numeric_id(args.app_id, "app_id")
+                if args.installation_id is not None:
+                    app_tok.validate_numeric_id(args.installation_id, "installation_id")
+            except app_tok.GhAppTokenError as exc:
+                raise SetupError(2, str(exc)) from None
+
+        manifest_doc, resolved_openssl, resolved_ss = run_preflight(
+            manifest_path=args.manifest,
+            secretspec_bin=args.secretspec_bin,
+            openssl_bin=args.openssl_bin,
+        )
+
+        if args.dry_run:
+            summary = {
+                "dry_run": True,
+                "mode": "import-existing" if args.import_existing else "manifest-flow",
+                "org": org,
+                "manifest": str(args.manifest),
+                "app_name": manifest_doc.get("name"),
+                "permissions": manifest_doc.get("default_permissions"),
+                "secrets_declared": list(app_tok.ALL_SECRET_NAMES),
+                "api_base": api_base,
+                "github_base": github_base,
+                "notify_agent": notify_id,
+                "openssl_bin": resolved_openssl,
+                "secretspec_bin": resolved_ss,
+            }
+            print(json.dumps(summary, indent=2, sort_keys=True))
+            return 0
+
+        if args.import_existing:
+            app_id = app_tok.validate_numeric_id(args.app_id, "app_id")
+            try:
+                pem_bytes = args.pem_file.read_bytes()
+            except OSError as exc:
+                raise SetupError(2, f"cannot read --pem-file {args.pem_file}: {exc}") from None
+            if b"PRIVATE KEY" not in pem_bytes or len(pem_bytes) > 16384:
+                raise SetupError(2, "invalid PEM file (missing PRIVATE KEY header or >16 KiB)")
+            # Verify the imported App's own registered scopes are strictly read-only BEFORE storing PEM.
+            try:
+                app_meta = app_tok.get_app_metadata(
+                    app_id,
+                    pem_bytes,
+                    api_base=api_base,
+                    openssl_bin=resolved_openssl,
+                )
+            except app_tok.GhAppTokenError as exc:
+                raise SetupError(5, f"cannot verify imported GitHub App metadata via GET /app: {exc}") from None
+            validate_app_read_only_metadata(app_meta, label=f"imported GitHub App {app_id}")
+            slug = None
+        else:
+            code = run_manifest_browser_flow(
+                manifest_doc,
+                org=org,
+                github_base=github_base,
+                timeout_s=float(args.timeout),
+                no_browser=args.no_browser,
+            )
+            converted = convert_app_manifest(code, api_base=api_base)
+            app_id = converted["app_id"]
+            slug = converted["slug"]
+            pem_bytes = converted["pem_bytes"]
+
+        print(
+            f"[step 2/3] Storing {app_tok.SECRET_APP_ID} (app_id={app_id}) and {app_tok.SECRET_PRIVATE_KEY} in sudo-secretspec…",
+            flush=True,
+        )
+        ss_set_secret(
+            app_tok.SECRET_APP_ID,
+            app_id.encode("utf-8"),
+            reason=f"store read-only GitHub App ID for {org}",
+            secretspec_bin=resolved_ss,
+        )
+        ss_set_secret(
+            app_tok.SECRET_PRIVATE_KEY,
+            pem_bytes,
+            reason=f"store read-only GitHub App private key for {org}",
+            secretspec_bin=resolved_ss,
+        )
+        # Immediately verify the stored PEM signs a valid JWT via /dev/fd (never printing secret bytes).
+        try:
+            stored_pem = app_tok.ss_get_secret_bytes(
+                app_tok.SECRET_PRIVATE_KEY,
+                reason="verify stored frdminc read-only GitHub App key signs JWT",
+                secretspec_bin=resolved_ss,
+            )
+            app_tok.sign_app_jwt(app_id, stored_pem, openssl_bin=resolved_openssl)
+        except app_tok.GhAppTokenError as exc:
+            raise SetupError(6, f"stored private key failed JWT sign round-trip: {exc}") from None
+
+        if args.import_existing and args.installation_id:
+            installation_id = app_tok.validate_numeric_id(args.installation_id, "installation_id")
+        else:
+            if slug:
+                install_url = f"{github_base}/apps/{slug}/installations/new"
+                print(
+                    f"[step 3/3] Install {slug} on {org} (All repositories) in your browser; waiting for installation…",
+                    flush=True,
+                )
+                open_browser_url(install_url, no_browser=args.no_browser)
+            else:
+                print(f"[step 3/3] Checking existing installations of App {app_id} on {org}…", flush=True)
+            installation_id = wait_for_org_installation(
+                app_id,
+                stored_pem,
+                org,
+                api_base=api_base,
+                openssl_bin=resolved_openssl,
+                timeout_s=float(args.timeout),
+            )
+
+        ss_set_secret(
+            app_tok.SECRET_INSTALLATION_ID,
+            installation_id.encode("utf-8"),
+            reason=f"store read-only GitHub App installation ID for {org}",
+            secretspec_bin=resolved_ss,
+        )
+
+        minted, rate = verify_postflight(
+            api_base=api_base,
+            secretspec_bin=resolved_ss,
+            openssl_bin=resolved_openssl,
+        )
+        notified = notify_lead(
+            notify_id,
+            org=org,
+            minted=minted,
+            rate_limit=rate,
+            paseo_bin=args.paseo_bin,
+        )
+        core = rate.get("core") or {}
+        gql = rate.get("graphql") or {}
+        print(
+            f"ade-gh-ro-app-setup: OK org={org} app_id={minted.app_id} "
+            f"installation_id={minted.installation_id} "
+            f"core={core.get('remaining')}/{core.get('limit')} "
+            f"graphql={gql.get('remaining')}/{gql.get('limit')} "
+            f"notified={notified}",
+            flush=True,
+        )
+        return 0
+    except KeyboardInterrupt:
+        print("ade-gh-ro-app-setup: cancelled by operator", file=sys.stderr)
+        return 4
+    except app_tok.GhAppTokenError as exc:
+        print(f"ade-gh-ro-app-setup: error ({exc})", file=sys.stderr)
+        return 2
+    except SetupError as exc:
+        print(f"ade-gh-ro-app-setup: FAIL ({exc})", file=sys.stderr)
+        return exc.exit_code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

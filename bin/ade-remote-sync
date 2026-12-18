@@ -1,0 +1,305 @@
+#!/usr/bin/env python3
+"""ade-remote-sync: materialize remote worker report + done marker locally before waking the lead.
+
+Implements Phase 1B of docs/fleet-load-distribution.md (§V.B.5):
+- Reads `<localDonePath>.remote.json` sidecar written by lead-side `ade-worker-run --target-host`.
+- Checks/watches `remote_done_path` on `ssh_target` (or local test root when `transport == "local"`).
+- Atomically copies `remote_report_path` (strictly capped at 8 MiB, rejecting symlinks) into `local_report_path`
+  (mode 0600), THEN atomically writes `local_done_path` (preserving order so a woken lead never reads a stub).
+- With `--notify-lead`, dispatches the local completion wake AFTER both atomic writes succeed.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shlex
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+MAX_REPORT_BYTES = 8 * 1024 * 1024  # 8 MiB hard cap (§V.B.5)
+
+
+def atomic_write_bytes(dest: Path, data: bytes, mode: int = 0o600) -> None:
+    if dest.is_symlink():
+        raise RuntimeError(f"refusing to overwrite symlink destination: {dest}")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".tmp", dir=str(dest.parent))
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, dest)
+    except Exception:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def load_sidecar(sidecar_path: Path) -> dict[str, Any]:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(sidecar_path), flags)
+    except OSError as exc:
+        raise ValueError(f"cannot safely open sidecar (symlink/missing refused): {exc}") from exc
+    with os.fdopen(fd, "r", encoding="utf-8") as fh:
+        st = os.fstat(fh.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("sidecar must be a regular file")
+        if st.st_uid != os.getuid():
+            raise ValueError("sidecar must be owned by current user")
+        if st.st_mode & 0o022:
+            raise ValueError("sidecar must not be group- or world-writable")
+        raw = json.loads(fh.read())
+    if not isinstance(raw, dict):
+        raise ValueError("sidecar must be a JSON object")
+    required = ("remote_report_path", "remote_done_path", "local_report_path", "local_done_path")
+    for k in required:
+        v = raw.get(k)
+        if not isinstance(v, str) or not v.startswith("/") or ".." in Path(v).parts:
+            raise ValueError(f"invalid sidecar path {k!r}: {v!r}")
+    # Contain local writes strictly to the sidecar's own directory so a sidecar can never redirect
+    # local_report_path or local_done_path to overwrite arbitrary files elsewhere on disk.
+    sidecar_dir = sidecar_path.parent.resolve()
+    for lk in ("local_report_path", "local_done_path"):
+        lp = Path(raw[lk])
+        if lp.is_symlink() or lp.parent.resolve() != sidecar_dir:
+            raise ValueError(f"sidecar {lk} must reside in the same directory as the sidecar ({sidecar_dir})")
+    if raw.get("transport") == "local":
+        if os.environ.get("ADE_REMOTE_SYNC_ALLOW_LOCAL", "").strip() != "1":
+            raise ValueError("transport='local' is restricted to tests (set ADE_REMOTE_SYNC_ALLOW_LOCAL=1)")
+    else:
+        host = raw.get("ssh_target") or raw.get("host")
+        if not isinstance(host, str) or not host or host.startswith("-"):
+            raise ValueError(f"invalid sidecar ssh_target/host: {host!r}")
+    return raw
+
+
+def _read_remote_file_local(path_str: str, max_bytes: int) -> tuple[bool, bytes]:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path_str, flags)
+    except FileNotFoundError:
+        return False, b""
+    except OSError as exc:
+        if exc.errno == getattr(os, "ELOOP", 62) or Path(path_str).is_symlink():
+            raise RuntimeError(f"refusing symlink remote file: {path_str}") from exc
+        raise
+    with os.fdopen(fd, "rb") as fh:
+        st = os.fstat(fh.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise RuntimeError(f"refusing non-regular remote file: {path_str}")
+        if st.st_size > max_bytes:
+            raise RuntimeError(f"remote file {path_str} exceeds {max_bytes} byte cap ({st.st_size} bytes)")
+        data = fh.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise RuntimeError(f"remote file {path_str} exceeded {max_bytes} byte cap during read")
+    return True, data
+
+
+def _read_remote_file_ssh(ssh_target: str, path_str: str, max_bytes: int) -> tuple[bool, bytes]:
+    py_probe = "\n".join(
+        [
+            "import os, stat, sys",
+            "p = sys.argv[1]",
+            "lim = int(sys.argv[2])",
+            "flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)",
+            "try:",
+            "    fd = os.open(p, flags)",
+            "except FileNotFoundError:",
+            "    sys.exit(3)",
+            "except OSError:",
+            "    sys.exit(4)",
+            "with os.fdopen(fd, 'rb') as fh:",
+            "    st = os.fstat(fh.fileno())",
+            "    if not stat.S_ISREG(st.st_mode):",
+            "        sys.exit(4)",
+            "    if st.st_size > lim:",
+            "        sys.exit(5)",
+            "    data = fh.read(lim + 1)",
+            "    if len(data) > lim:",
+            "        sys.exit(5)",
+            "    sys.stdout.buffer.write(data)",
+        ]
+    )
+    remote_cmd = shlex.join(["python3", "-c", py_probe, path_str, str(max_bytes)])
+    ssh_bin = os.environ.get("ADE_REMOTE_SYNC_SSH_BIN", "ssh")
+    r = subprocess.run(
+        [
+            ssh_bin,
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=5",
+            "--",
+            ssh_target,
+            remote_cmd,
+        ],
+        capture_output=True,
+        timeout=30.0,
+        check=False,
+    )
+    if r.returncode == 3:
+        return False, b""
+    if r.returncode == 4:
+        raise RuntimeError(f"remote path is not a regular file (symlink refused): {path_str}")
+    if r.returncode == 5:
+        raise RuntimeError(f"remote file exceeds {max_bytes} byte cap: {path_str}")
+    if r.returncode != 0:
+        err = (r.stderr or b"").decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"ssh fetch of {path_str} from {ssh_target} failed (rc={r.returncode}): {err}")
+    if len(r.stdout) > max_bytes:
+        raise RuntimeError(f"remote stream exceeded {max_bytes} byte cap")
+    return True, r.stdout
+
+
+def fetch_remote_file(sidecar: dict[str, Any], remote_path: str, max_bytes: int = MAX_REPORT_BYTES) -> tuple[bool, bytes]:
+    if sidecar.get("transport") == "local":
+        return _read_remote_file_local(remote_path, max_bytes)
+    ssh_target = str(sidecar.get("ssh_target") or sidecar.get("host"))
+    return _read_remote_file_ssh(ssh_target, remote_path, max_bytes)
+
+
+def sync_once(sidecar: dict[str, Any], *, max_bytes: int = MAX_REPORT_BYTES) -> bool:
+    """If `remote_done_path` exists, atomically materialize `local_report_path` THEN `local_done_path`. Returns True if synced."""
+    done_exists, done_bytes = fetch_remote_file(sidecar, str(sidecar["remote_done_path"]), max_bytes=65536)
+    if not done_exists:
+        return False
+    rep_exists, rep_bytes = fetch_remote_file(sidecar, str(sidecar["remote_report_path"]), max_bytes=max_bytes)
+    if not rep_exists:
+        return False
+    atomic_write_bytes(Path(str(sidecar["local_report_path"])), rep_bytes, mode=0o600)
+    atomic_write_bytes(Path(str(sidecar["local_done_path"])), done_bytes, mode=0o600)
+    return True
+
+
+def mirror_ack_to_remote(sidecar: dict[str, Any], ack_bytes: bytes) -> None:
+    """Atomically write `<remote_done_path>.ack` on the target host so remote ade-tidy / archive-window unblock."""
+    remote_ack = f"{sidecar['remote_done_path']}.ack"
+    if sidecar.get("transport") == "local":
+        atomic_write_bytes(Path(remote_ack), ack_bytes, mode=0o600)
+        return
+    ssh_target = str(sidecar.get("ssh_target") or sidecar.get("host"))
+    py_write = (
+        "import os, sys, tempfile; from pathlib import Path; "
+        "dest=Path(sys.argv[1]); data=sys.stdin.buffer.read(); "
+        "dest.parent.mkdir(parents=True, exist_ok=True); "
+        "fd, tmp=tempfile.mkstemp(prefix='.'+dest.name+'.', suffix='.tmp', dir=str(dest.parent)); "
+        "f=os.fdopen(fd, 'wb'); f.write(data); f.flush(); os.fsync(f.fileno()); f.close(); "
+        "os.chmod(tmp, 0o600); os.replace(tmp, dest)"
+    )
+    remote_cmd = shlex.join(["python3", "-c", py_write, remote_ack])
+    ssh_bin = os.environ.get("ADE_REMOTE_SYNC_SSH_BIN", "ssh")
+    r = subprocess.run(
+        [
+            ssh_bin,
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=5",
+            "--",
+            ssh_target,
+            remote_cmd,
+        ],
+        input=ack_bytes,
+        capture_output=True,
+        timeout=30.0,
+        check=False,
+    )
+    if r.returncode != 0:
+        err = (r.stderr or b"").decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"ssh mirror ack to {ssh_target}:{remote_ack} failed (rc={r.returncode}): {err}")
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--sidecar", required=True, help="Path to <localDonePath>.remote.json")
+    mode = p.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--once", action="store_true", help="Check once and materialize if ready (exit 0 synced, 3 pending)")
+    mode.add_argument("--watch", action="store_true", help="Poll until remote_done_path materializes or --timeout expires")
+    mode.add_argument("--mirror-ack", metavar="LOCAL_ACK_FILE", help="Mirror an existing local .ack file to remote_done_path.ack")
+    p.add_argument("--timeout", type=float, default=1200.0)
+    p.add_argument("--poll", type=float, default=3.0)
+    p.add_argument("--max-bytes", type=int, default=MAX_REPORT_BYTES)
+    p.add_argument("--expect-local-done", metavar="PATH", help="Fail (exit 2) if sidecar local_done_path differs from PATH")
+    p.add_argument("--notify-lead", action="store_true", help="After materializing, send local completion notice to sidecar lead_id")
+    args = p.parse_args(argv)
+
+    try:
+        sidecar = load_sidecar(Path(args.sidecar))
+    except Exception as exc:  # noqa: BLE001
+        print(f"ade-remote-sync: bad sidecar: {exc}", file=sys.stderr)
+        return 2
+
+    if args.expect_local_done:
+        if os.path.realpath(str(sidecar["local_done_path"])) != os.path.realpath(args.expect_local_done):
+            print(
+                f"ade-remote-sync: sidecar local_done_path {sidecar['local_done_path']!r} != expected {args.expect_local_done!r}",
+                file=sys.stderr,
+            )
+            return 2
+
+    if args.mirror_ack:
+        try:
+            ack_bytes = Path(args.mirror_ack).read_bytes()
+            mirror_ack_to_remote(sidecar, ack_bytes)
+            return 0
+        except Exception as exc:  # noqa: BLE001
+            print(f"ade-remote-sync: mirror-ack failed: {exc}", file=sys.stderr)
+            return 1
+
+    if args.once:
+        try:
+            synced = sync_once(sidecar, max_bytes=args.max_bytes)
+            return 0 if synced else 3
+        except Exception as exc:  # noqa: BLE001
+            print(f"ade-remote-sync: {exc}", file=sys.stderr)
+            return 1
+
+    deadline = time.monotonic() + max(0.0, args.timeout)
+    poll = max(0.5, args.poll)
+    while True:
+        try:
+            if sync_once(sidecar, max_bytes=args.max_bytes):
+                if args.notify_lead and sidecar.get("lead_id") and sidecar.get("agent_id"):
+                    cn = Path(__file__).resolve().with_name("completion-notice")
+                    if cn.exists():
+                        cmd = [
+                            sys.executable,
+                            str(cn),
+                            "--send",
+                            "--requester",
+                            str(sidecar["lead_id"]),
+                            "--sender",
+                            str(sidecar["agent_id"]),
+                            "--title",
+                            str(sidecar.get("slice") or "remote-slice"),
+                            "--status",
+                            "DONE",
+                            "--report",
+                            str(sidecar["local_report_path"]),
+                        ]
+                        if sidecar.get("msg_id"):
+                            cmd.extend(["--msg-id", str(sidecar["msg_id"])])
+                        subprocess.run(cmd, capture_output=True, timeout=30.0, check=False)
+                return 0
+        except Exception as exc:  # noqa: BLE001
+            print(f"ade-remote-sync: transient sync error: {exc}", file=sys.stderr)
+        if time.monotonic() >= deadline:
+            print(f"ade-remote-sync: timed out after {args.timeout:g}s on {sidecar['remote_done_path']}", file=sys.stderr)
+            return 124
+        time.sleep(min(poll, max(0.1, deadline - time.monotonic())))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

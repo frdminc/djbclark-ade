@@ -22,6 +22,7 @@ unverified through that interface, even when its create hook requested auto_acce
 | Antigravity | `full-access` in exact catalog | Same; availability/entitlement gates unchanged |
 | Native Copilot | `allow-all` in exact catalog | No router row added; retired CLI remains retired |
 | Cursor | Advertised ACP toggle `auto_accept`, native option readback | CLI inspect lacking options cannot verify/repair it |
+| grok | Advertised ACP toggle `auto_accept` (un-retired 2026-12-08, @xai-official/grok; same fail-closed toggle check as Cursor) | CLI inspect lacking options cannot verify/repair it |
 | Pi | No invented mode: source returns an empty mode list | `bin/paseo_yolo.py` still reports it unverified (no readback); the `ade-yolo` plugin (2026-11-12 ruling: Pi never raises permission requests, assuming no UI-prompting Pi extension is installed) admits a ready, modeless Pi catalog explicitly, no other provider |
 | Hermes / other dynamic providers | Native unique `isUnattended` marker if actually available | Otherwise explicit unavailable; no invented ID or label reconstruction |
 | omp / OpenCode / retired client IDs | Refused by ordinary planner | No route reactivation |

@@ -4,10 +4,15 @@
 // a confirm sheet, Cancel default) on a row, and a Resume line per frozen app; none is ever pressed for you (B6: the sampler's auto-freeze list runs in Python, not here).
 import AppKit
 import Foundation
+import UniformTypeIdentifiers
 
-/// The window's frame (E6): closable (that is Wait), miniaturizable (it stays reachable from the Dock and acts on nothing), and it floats above other windows.
-let dialogStyleMask: NSWindow.StyleMask = [.titled, .closable, .miniaturizable]
+/// The window's frame (E6): closable (that is Wait), miniaturizable (it stays reachable from the Dock and acts on nothing), resizable vertically (width locked), and it floats above other windows.
+let dialogStyleMask: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable]
 let dialogWindowLevel: NSWindow.Level = .floating
+
+final class FlippedStackView: NSStackView {
+    override var isFlipped: Bool { true }
+}
 
 final class GuardedWindow: NSWindow {
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
@@ -25,13 +30,22 @@ final class Dialog: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let cfg: Config
     let runner: Runner
     var window: GuardedWindow!
-    var root = NSStackView()
+    var container = NSView()
+    var topStack = NSStackView()
+    var scrollView = NSScrollView()
+    var bodyStack = FlippedStackView()
+    var bottomStack = NSStackView()
+    var scrollHeightConstraint: NSLayoutConstraint?
+    var isProgrammaticResize = false
+    var userResizedHeight: CGFloat?
     var waitButton: NSButton?
     var snap = Snapshot(t: 0, load: nil, ncpu: nil, cpu5m: nil, holds: [], rows: [], more: 0, protectedHidden: 0, rssTrigger: false)
     var rows: [Row] = []        // the rows on screen: first-seen order, never re-sorted (mergeRows)
     var grace = ClickGrace()    // per-control-group click grace (a row, a Frozen entry, the bottom bar): one row's change never delays another row's click
-    var busyRows: Set<String> = []     // rows with an action in flight (queued, checking, freezing): their buttons are disabled, no other row's are
+    var busyRows: Set<String> = []     // rows with an action in flight (queued, checking, freezing, excluding): their buttons are disabled, no other row's are
     var busyEntries: Set<String> = []  // Frozen entries being resumed
+    var exceptionsList: ExceptionsList?
+    var exceptionsSheet: ExceptionsController?
     let freezeQueue = DispatchQueue(label: "ade.gui-hog.freeze")   // freezes run one after another (each takes frozen.lock): rapid clicks on several rows queue, none is lost
     var renderSig = ""          // what the last rebuild drew: an identical rebuild is skipped (it would only destroy a button mid-click)
     var lastBytes = Data()
@@ -46,25 +60,85 @@ final class Dialog: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var timer: Timer?
     let autoCloseS = 120.0            // E4 (K4): close 2 min after the hold ends
     let rowHeight: CGFloat = 36       // every row is this tall, whatever it shows
-    let statusWidth: CGFloat = 260    // the note or status label never changes the window width
-    let rootWidth: CGFloat = 1190     // the window width is fixed (required constraint): a sheet never re-centres under the pointer
-    let rowAreaWidth: CGFloat = 1158   // inner width of the lines below and above the rows
+    let statusWidth: CGFloat = 230    // the note or status label never changes the window width
+    let rootWidth: CGFloat = 1270     // the window width is fixed (required constraint): a sheet never re-centres under the pointer
+    let innerWidth: CGFloat = 1238    // rootWidth minus 16px left + 16px right inset
+    let rowAreaWidth: CGFloat = 1218  // innerWidth minus vertical scrollbar gutter
 
     init(_ cfg: Config) { self.cfg = cfg; self.runner = Runner(cfg) }
 
+    func installEditMenu() {
+        // Minimal App + Edit menu so Cmd+C/V/X/A work in the Exceptions sheet text field; no Quit item (Cmd+Q never bypasses Wait).
+        let mainMenu = NSMenu()
+        let appMenuItem = NSMenuItem()
+        appMenuItem.submenu = NSMenu(title: "ADE GUI Hog")
+        mainMenu.addItem(appMenuItem)
+        let editMenuItem = NSMenuItem()
+        let editMenu = NSMenu(title: "Edit")
+        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenuItem.submenu = editMenu
+        mainMenu.addItem(editMenuItem)
+        NSApp.mainMenu = mainMenu
+    }
+
     func applicationDidFinishLaunching(_ n: Notification) {
-    activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiatedAllowingIdleSystemSleep], reason: "ADE GUI Hog dialog is open: refresh and thaw clock")
-        window = GuardedWindow(contentRect: NSRect(x: 0, y: 0, width: 760, height: 300), styleMask: dialogStyleMask, backing: .buffered, defer: false)
+        installEditMenu()
+        activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiatedAllowingIdleSystemSleep], reason: "ADE GUI Hog dialog is open: refresh and thaw clock")
+        window = GuardedWindow(contentRect: NSRect(x: 0, y: 0, width: rootWidth, height: 400), styleMask: dialogStyleMask, backing: .buffered, defer: false)
         window.title = cfg.demo ? "ADE GUI Hog (demo)" : "A build is waiting: desktop apps are busy"
         window.level = dialogWindowLevel
         window.isReleasedWhenClosed = false
         window.delegate = self
-        root.orientation = .vertical
-        root.alignment = .leading
-        root.spacing = 8
-        root.edgeInsets = NSEdgeInsets(top: 16, left: 16, bottom: 16, right: 16)
-        root.widthAnchor.constraint(equalToConstant: rootWidth).isActive = true   // required priority: the window never grows or shrinks sideways
-        window.contentView = root
+        window.contentMinSize = NSSize(width: rootWidth, height: 320)
+        window.contentMaxSize = NSSize(width: rootWidth, height: 10_000)
+
+        for st in [topStack, bodyStack, bottomStack] as [NSStackView] {
+            st.orientation = .vertical
+            st.alignment = .leading
+            st.spacing = 8
+            st.translatesAutoresizingMaskIntoConstraints = false
+        }
+        scrollView.translatesAutoresizingMaskIntoConstraints = false
+        scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = false
+        scrollView.borderType = .noBorder
+        scrollView.drawsBackground = false
+        scrollView.scrollerStyle = .legacy
+        scrollView.autohidesScrollers = true
+        scrollView.documentView = bodyStack
+        scrollView.contentView.postsBoundsChangedNotifications = true
+        NotificationCenter.default.addObserver(self, selector: #selector(scrollBoundsChanged(_:)), name: NSView.boundsDidChangeNotification, object: scrollView.contentView)
+
+        container.autoresizingMask = [.width, .height]
+        container.addSubview(topStack)
+        container.addSubview(scrollView)
+        container.addSubview(bottomStack)
+        window.contentView = container
+
+        let sh = scrollView.heightAnchor.constraint(equalToConstant: 200)
+        sh.priority = .defaultHigh
+        scrollHeightConstraint = sh
+
+        NSLayoutConstraint.activate([
+            topStack.topAnchor.constraint(equalTo: container.topAnchor, constant: 16),
+            topStack.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 16),
+            topStack.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -16),
+            scrollView.topAnchor.constraint(equalTo: topStack.bottomAnchor, constant: 8),
+            scrollView.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 16),
+            scrollView.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -16),
+            sh,
+            bodyStack.topAnchor.constraint(equalTo: scrollView.contentView.topAnchor),
+            bodyStack.leadingAnchor.constraint(equalTo: scrollView.contentView.leadingAnchor),
+            bodyStack.widthAnchor.constraint(equalToConstant: rowAreaWidth),
+            bottomStack.topAnchor.constraint(equalTo: scrollView.bottomAnchor, constant: 8),
+            bottomStack.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 16),
+            bottomStack.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -16),
+            bottomStack.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -16),
+        ])
+
         refresh(force: true)
         window.center()
         // A window the sampler opens must not take the keyboard from whatever the operator is typing into (adversary round 1, finding 2):
@@ -83,6 +157,55 @@ final class Dialog: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self.refresh(force: false)
         }
         DispatchQueue.global().async { self.runner.thawDue(by: "dialog"); DispatchQueue.main.async { self.pollFrozen() } }   // F5b
+        refreshExceptions()
+    }
+
+    func windowDidResize(_ notification: Notification) {
+        if !isProgrammaticResize, let w = window {
+            userResizedHeight = w.contentLayoutRect.height
+            let bodyH = Double(bodyStack.fittingSize.height)
+            let viewH = Double(scrollView.contentView.bounds.height)
+            scrollView.autohidesScrollers = !(bodyH > viewH + 0.5)
+            let now = Date().timeIntervalSince1970
+            updateScrollClickGrace(now: now)
+            let bottomY = Int(w.frame.minY.rounded())
+            let liveTargetsEmpty = quitAllTargets(rows).filter { !isRowExcluded($0) }.isEmpty
+            grace.note("bottom", sig: "\(bottomY)|\(liveTargetsEmpty)", now: now)
+        }
+    }
+
+    @objc func scrollBoundsChanged(_ notification: Notification) {
+        if !isProgrammaticResize {
+            updateScrollClickGrace(now: Date().timeIntervalSince1970)
+        }
+    }
+
+    func updateScrollClickGrace(now: Double) {
+        let topY = window.map { Int($0.frame.maxY.rounded()) } ?? 0
+        let scrollY = Int(scrollView.contentView.bounds.origin.y.rounded())
+        for (i, r) in rows.enumerated() {
+            grace.note("row:" + r.appId, sig: rowScreenLayoutSig(r, index: i, snap, excluded: isRowExcluded(r), topY: topY, scrollY: scrollY), now: now)
+        }
+        for (i, e) in frozenEntries.enumerated() {
+            grace.note("entry:" + e.id, sig: "\(i)|\(rows.count)|\(topY)|\(scrollY)", now: now)
+        }
+    }
+
+    func refreshExceptions() {
+        DispatchQueue.global().async {
+            let list = self.runner.listExceptions()
+            DispatchQueue.main.async {
+                if let list = list, list != self.exceptionsList {
+                    self.exceptionsList = list
+                    self.rebuild()
+                }
+            }
+        }
+    }
+
+    func isRowExcluded(_ r: Row) -> Bool {
+        guard let list = exceptionsList else { return false }
+        return rowMatchesExceptionItems(r, list.user) || rowMatchesExceptionItems(r, list.shipped)
     }
 
     /// Ask the Python core what is frozen (off the main thread), and redraw when it changed. Never overlaps itself.
@@ -149,22 +272,31 @@ final class Dialog: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func allowed(_ key: String) -> Bool { grace.allowed(key, now: Date().timeIntervalSince1970) }
 
     func rebuild() {
-        let sig = "\(snap)|\(rows)|\(status.sorted(by: { $0.key < $1.key }))|\(frozenEntries)|\(noHoldSince != nil)|\(busyRows.sorted())|\(busyEntries.sorted())"
+        let excSig = exceptionsList.map { "\($0.user.count)|\($0.user.map { "\($0.kind.rawValue):\($0.value)" }.joined(separator: ","))|\($0.shipped.count)" } ?? ""
+        let sig = "\(snap)|\(rows)|\(status.sorted(by: { $0.key < $1.key }))|\(frozenEntries)|\(noHoldSince != nil)|\(busyRows.sorted())|\(busyEntries.sorted())|\(excSig)"
         if sig == renderSig { return }
         renderSig = sig
         let now = Date().timeIntervalSince1970
-        for v in root.arrangedSubviews { root.removeArrangedSubview(v); v.removeFromSuperview() }
-        // Everything above the rows is one fixed line, and every row has a fixed height: nothing a click could be aimed at ever moves when a build
-        // is held or released (adversary round 2, finding 1). The hold lines and notices sit BELOW the rows.
-        root.addArrangedSubview(label(headerLine(snap), size: 14, weight: .semibold, width: rowAreaWidth))
-        root.addArrangedSubview(NSBox.separator())
+        let savedScrollY = Double(scrollView.contentView.bounds.origin.y)
+
+        for st in [topStack, bodyStack, bottomStack] as [NSStackView] {
+            for v in st.arrangedSubviews { st.removeArrangedSubview(v); v.removeFromSuperview() }
+        }
+
+        // Fixed header above the scroll view: one fixed header line + column headers, never scrolled away.
+        topStack.addArrangedSubview(label(headerLine(snap), size: 14, weight: .semibold, width: innerWidth))
+        topStack.addArrangedSubview(NSBox.separator(width: innerWidth))
         let head = NSStackView(views: [label("App", size: 11, color: .secondaryLabelColor, width: 250), label("cores (5 min)", size: 11, color: .secondaryLabelColor, width: 85, align: .right),
                                        label("CPU now", size: 11, color: .secondaryLabelColor, width: 70, align: .right), label("RAM", size: 11, color: .secondaryLabelColor, width: 70, align: .right)])
         head.spacing = 10
-        root.addArrangedSubview(head)
+        topStack.addArrangedSubview(head)
+
+        // Scrollable middle: app rows, frozen apps, CPU load sources, and footer counts.
+        var rowExcludedFlags: [Bool] = []
         for (i, r) in rows.enumerated() {
-            let note = rowNote(r)
-            grace.note("row:" + r.appId, sig: rowLayoutSig(r, index: i, snap), now: now)
+            let excluded = isRowExcluded(r)
+            rowExcludedFlags.append(excluded)
+            let note = excluded ? "excluded (saved to gui-hog.toml)" : rowNote(r)
             let busy = busyRows.contains(r.appId)
             let dim: NSColor = note == nil ? .labelColor : .tertiaryLabelColor
             let nameBox = NSStackView(views: [label(r.name, weight: .medium, color: dim), label(r.bundleId.isEmpty ? "no bundle id" : r.bundleId, size: 10, color: .secondaryLabelColor)])
@@ -176,12 +308,18 @@ final class Dialog: NSObject, NSApplicationDelegate, NSWindowDelegate {
                                    label(fmtRAM(r.rssMb), color: dim, width: 70, align: .right)]
             if let n = note {
                 views.append(label(n, size: 11, color: .secondaryLabelColor, width: statusWidth))
+                if !excluded && r.present && r.hostsBuild && (rowExceptionTarget(r) != nil || r.rootPid > 1) {
+                    views.append(button("Exclude", tag: i, action: #selector(excludePressed(_:)), enabled: !busy))
+                }
             } else {
                 views.append(button("Quit", tag: i, action: #selector(quitPressed(_:)), enabled: !busy))
                 views.append(button("Force Quit…", tag: i, action: #selector(forcePressed(_:)), enabled: !busy))
                 if rowFreezeAllowed(r, snap) {
                     views.append(button("Freeze \(snap.freezeMinutes) min", tag: i, action: #selector(freezePressed(_:)), enabled: !busy))
                     views.append(button("Freeze…", tag: i, action: #selector(freezeIndefinitePressed(_:)), enabled: !busy))
+                }
+                if rowExceptionTarget(r) != nil || (r.present && r.rootPid > 1) {
+                    views.append(button("Exclude", tag: i, action: #selector(excludePressed(_:)), enabled: !busy))
                 }
                 views.append(label(status[r.appId] ?? "", size: 11, color: .secondaryLabelColor, width: statusWidth))
             }
@@ -191,42 +329,44 @@ final class Dialog: NSObject, NSApplicationDelegate, NSWindowDelegate {
             line.heightAnchor.constraint(equalToConstant: rowHeight).isActive = true
             line.clipsToBounds = true   // an app-controlled name in a tall-fonted script can never draw over, or push, a neighbouring row
             line.setClippingResistancePriority(.defaultLow, for: .vertical)
-            root.addArrangedSubview(line)
+            bodyStack.addArrangedSubview(line)
         }
         if !frozenEntries.isEmpty {
-            root.addArrangedSubview(NSBox.separator())
-            root.addArrangedSubview(label("Frozen (stopped, not quit): Resume undoes it", size: 11, color: .secondaryLabelColor))
+            bodyStack.addArrangedSubview(NSBox.separator(width: rowAreaWidth))
+            bodyStack.addArrangedSubview(label("Frozen (stopped, not quit): Resume undoes it", size: 11, color: .secondaryLabelColor))
             for (i, e) in frozenEntries.enumerated() {
-                grace.note("entry:" + e.id, sig: "\(i)|\(rows.count)", now: Double(now))
                 let line = NSStackView(views: [label(e.name, weight: .medium, width: 250), label(e.alive ? thawText(e, now: Int(now)) : "root is gone", size: 11, color: .secondaryLabelColor, width: 200),
                                                button("Resume", tag: i, action: #selector(resumePressed(_:)), enabled: !busyEntries.contains(e.id))])
                 if let k = frozenKeptText(e) { line.addArrangedSubview(label(k, size: 11, color: .secondaryLabelColor)) }
                 if let s = status["entry:" + e.id] { line.addArrangedSubview(label(s, size: 11, color: .secondaryLabelColor)) }
                 line.spacing = 10
                 line.alignment = .centerY
-                root.addArrangedSubview(line)
+                bodyStack.addArrangedSubview(line)
             }
         }
         if !snap.sources.isEmpty {   // Q2: what really uses the cores. Text rows only: this block builds no control, so nothing here can be frozen, quit or stopped
-            root.addArrangedSubview(NSBox.separator())
-            root.addArrangedSubview(label("What is using the CPU now (shown only; Freeze is offered on the app rows above)", size: 11, color: .secondaryLabelColor, width: rowAreaWidth))
-            for src in snap.sources.prefix(8) { root.addArrangedSubview(label(sourceLine(src), size: 11, width: rowAreaWidth)) }
-            if snap.sources.count > 8 || snap.sourcesMore > 0 { root.addArrangedSubview(label("+\(max(0, snap.sources.count - 8) + snap.sourcesMore) more sources", size: 11, color: .secondaryLabelColor, width: rowAreaWidth)) }
+            bodyStack.addArrangedSubview(NSBox.separator(width: rowAreaWidth))
+            bodyStack.addArrangedSubview(label("What is using the CPU now (shown only; Freeze is offered on the app rows above)", size: 11, color: .secondaryLabelColor, width: rowAreaWidth))
+            for src in snap.sources.prefix(8) { bodyStack.addArrangedSubview(label(sourceLine(src), size: 11, width: rowAreaWidth)) }
+            if snap.sources.count > 8 || snap.sourcesMore > 0 { bodyStack.addArrangedSubview(label("+\(max(0, snap.sources.count - 8) + snap.sourcesMore) more sources", size: 11, color: .secondaryLabelColor, width: rowAreaWidth)) }
         }
         var foot: [String] = []
         if snap.more > 0 { foot.append("+\(snap.more) more") }
         if snap.protectedHidden > 0 { foot.append("\(snap.protectedHidden) protected apps hidden") }
-        if !foot.isEmpty { root.addArrangedSubview(label(foot.joined(separator: " · "), size: 11, color: .secondaryLabelColor, width: rowAreaWidth)) }
-        root.addArrangedSubview(NSBox.separator())
+        if !foot.isEmpty { bodyStack.addArrangedSubview(label(foot.joined(separator: " · "), size: 11, color: .secondaryLabelColor, width: rowAreaWidth)) }
+
+        // Fixed footer below the scroll view: holds + action bar stay pinned on screen and never clip behind the Dock.
+        bottomStack.addArrangedSubview(NSBox.separator(width: innerWidth))
         if cfg.demo {
-            root.addArrangedSubview(label("DEMO: these apps are made up; no button touches anything.", color: .systemOrange, width: rowAreaWidth))
+            bottomStack.addArrangedSubview(label("DEMO: these apps are made up; no button touches anything.", color: .systemOrange, width: innerWidth))
         } else if snap.holds.isEmpty {
-            root.addArrangedSubview(label(cfg.manual ? "Opened by hand: no build is waiting." : "No build is waiting now.", color: .secondaryLabelColor, width: rowAreaWidth))
+            bottomStack.addArrangedSubview(label(cfg.manual ? "Opened by hand: no build is waiting." : "No build is waiting now.", color: .secondaryLabelColor, width: innerWidth))
         }
-        for h in snap.holds { root.addArrangedSubview(label(holdLine(h), color: .secondaryLabelColor, width: rowAreaWidth)) }
+        for h in snap.holds { bottomStack.addArrangedSubview(label(holdLine(h), color: .secondaryLabelColor, width: innerWidth)) }
+        let liveTargets = quitAllTargets(rows).filter { !isRowExcluded($0) }
         var bottom: [NSView] = []
         for (i, spec) in bottomButtons.enumerated() {
-            let b = button(spec.title, tag: i, action: #selector(bottomPressed(_:)), enabled: !(spec.action == .quitAll && quitAllTargets(rows).isEmpty))
+            let b = button(spec.title, tag: i, action: #selector(bottomPressed(_:)), enabled: !(spec.action == .quitAll && liveTargets.isEmpty))
             b.keyEquivalent = spec.keyEquivalent
             b.refusesFirstResponder = buttonRefusesFocus(spec.action)
             if spec.action == .wait { waitButton = b }
@@ -234,16 +374,63 @@ final class Dialog: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         let bar = NSStackView(views: bottom)
         bar.spacing = 12
-        root.addArrangedSubview(bar)
-        window?.layoutIfNeeded()
-        if let w = window, let c = w.contentView {
-            let topLeft = NSPoint(x: w.frame.minX, y: w.frame.maxY)   // a resize keeps the TOP-left fixed, so the rows above never move
-            w.setContentSize(c.fittingSize)
-            if w.isVisible { w.setFrameTopLeftPoint(topLeft) }
+        bottomStack.addArrangedSubview(bar)
+
+        topStack.layoutSubtreeIfNeeded()
+        bodyStack.layoutSubtreeIfNeeded()
+        bottomStack.layoutSubtreeIfNeeded()
+
+        let fixedHeight = Double(16 + topStack.fittingSize.height + 8 + 8 + bottomStack.fittingSize.height + 16)
+        let bodyHeight = Double(bodyStack.fittingSize.height)
+        var finalScrollY = 0
+        if let w = window {
+            let visible = (w.screen ?? NSScreen.main)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+            let titlebarH = max(0, Double(w.frame.height - w.contentLayoutRect.height))
+            let maxContentH = max(320.0, floor(Double(visible.height) * 0.85) - titlebarH)
+            let autoLayout = computeScrollLayout(fixedHeight: fixedHeight, bodyHeight: bodyHeight, maxWindowHeight: maxContentH)
+            let targetScrollH: Double
+            let targetTotalH: Double
+            let needsScroll: Bool
+            if let userH = userResizedHeight {
+                targetTotalH = min(max(320.0, Double(userH)), maxContentH)
+                targetScrollH = max(120.0, targetTotalH - fixedHeight)
+                needsScroll = bodyHeight > targetScrollH + 0.5
+            } else {
+                targetScrollH = autoLayout.scrollHeight
+                targetTotalH = autoLayout.totalHeight
+                needsScroll = autoLayout.needsScroll
+            }
+            scrollView.autohidesScrollers = !needsScroll
+            scrollHeightConstraint?.constant = CGFloat(targetScrollH)
+            isProgrammaticResize = true
+            let topLeft = NSPoint(x: w.frame.minX, y: w.frame.maxY)
+            if w.isVisible {
+                let frameH = targetTotalH + titlebarH
+                let originY = clampedWindowOriginY(topY: Double(topLeft.y), windowHeight: frameH, visibleMinY: Double(visible.minY), visibleMaxY: Double(visible.maxY))
+                w.setFrame(NSRect(x: w.frame.minX, y: CGFloat(originY), width: w.frame.width, height: CGFloat(frameH)), display: true)
+            } else {
+                w.setContentSize(NSSize(width: rootWidth, height: CGFloat(targetTotalH)))
+            }
+            isProgrammaticResize = false
+            w.layoutIfNeeded()
+            let clampedY = clampScrollOriginY(savedScrollY, contentHeight: bodyHeight, viewportHeight: Double(scrollView.contentView.bounds.height))
+            finalScrollY = Int(clampedY.rounded())
+            isProgrammaticResize = true
+            scrollView.contentView.scroll(to: NSPoint(x: 0, y: CGFloat(clampedY)))
+            scrollView.reflectScrolledClipView(scrollView.contentView)
+            isProgrammaticResize = false
         }
         if let w = waitButton, window?.isKeyWindow == true { window?.makeFirstResponder(w) }
-        let h = window?.contentView.map { Int($0.fittingSize.height) } ?? 0
-        grace.note("bottom", sig: "\(h)|\(quitAllTargets(rows).isEmpty)", now: now)   // the bottom bar moves only when the window's height changes
+        // Record ClickGrace AFTER frame clamping and scroll restoration so any upward frame clamp or scroll shift restarts grace.
+        let topY = window.map { Int($0.frame.maxY.rounded()) } ?? 0
+        let bottomY = window.map { Int($0.frame.minY.rounded()) } ?? 0
+        for (i, r) in rows.enumerated() {
+            grace.note("row:" + r.appId, sig: rowScreenLayoutSig(r, index: i, snap, excluded: rowExcludedFlags[i], topY: topY, scrollY: finalScrollY), now: now)
+        }
+        for (i, e) in frozenEntries.enumerated() {
+            grace.note("entry:" + e.id, sig: "\(i)|\(rows.count)|\(topY)|\(finalScrollY)", now: now)
+        }
+        grace.note("bottom", sig: "\(bottomY)|\(liveTargets.isEmpty)", now: now)
         grace.keepOnly(Set(rows.map { "row:" + $0.appId } + frozenEntries.map { "entry:" + $0.id } + ["bottom"]))
     }
 
@@ -265,6 +452,7 @@ final class Dialog: NSObject, NSApplicationDelegate, NSWindowDelegate {
             case .close(let c): finish(c)
             case .run(let argv): if !cfg.demo { _ = runner.gui(argv, timeout: 10) }
             case .confirmQuitAll: confirmQuitAll()
+            case .openExceptions: openExceptionsSheet()
             }
         }
     }
@@ -410,8 +598,53 @@ final class Dialog: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    @objc func excludePressed(_ sender: NSButton) {
+        guard sender.tag >= 0 && sender.tag < rows.count, allowed("row:" + rows[sender.tag].appId) else { return }
+        let r = rows[sender.tag]
+        guard !busyRows.contains(r.appId) else { return }
+        // Resolve the full non-truncated identity from the live process when available (snapshot strings clip at 80/200 chars).
+        var liveBid: String? = nil
+        var liveBp: String? = nil
+        if !cfg.demo, let want = r.rootStartEpoch, let have = liveStartEpoch(r.rootPid), abs(want - have) <= 1,
+           let app = NSRunningApplication(processIdentifier: pid_t(r.rootPid)), !app.isTerminated {
+            liveBid = app.bundleIdentifier
+            liveBp = app.bundleURL?.path
+        }
+        guard let target = resolvedExceptionTarget(r, liveBundleId: liveBid, liveBundlePath: liveBp) else {
+            status[r.appId] = "could not resolve full app identity; use Exceptions…"
+            rebuild()
+            return
+        }
+        busyRows.insert(r.appId)
+        status[r.appId] = "excluding…"
+        rebuild()
+        DispatchQueue.global().async {
+            let res = self.runner.addException(kind: target.kind, value: target.value)
+            let updated = self.runner.listExceptions()
+            DispatchQueue.main.async {
+                self.busyRows.remove(r.appId)
+                if let updated = updated { self.exceptionsList = updated }
+                self.status[r.appId] = res.code == 0 ? "excluded (saved)" : ("could not exclude" + (res.reason.isEmpty ? "" : ": \(res.reason)"))
+                self.rebuild()
+            }
+        }
+    }
+
+    func openExceptionsSheet() {
+        guard exceptionsSheet == nil else { return }
+        let ctrl = ExceptionsController(runner: runner, parentWindow: window) { [weak self] updated in
+            guard let self = self else { return }
+            if let updated = updated { self.exceptionsList = updated }
+            self.rebuild()
+        } onClose: { [weak self] in
+            self?.exceptionsSheet = nil
+        }
+        exceptionsSheet = ctrl
+        ctrl.present()
+    }
+
     func confirmQuitAll() {
-        let targets = quitAllTargets(rows)
+        let targets = quitAllTargets(rows).filter { !isRowExcluded($0) }
         guard !targets.isEmpty else { return }
         let a = NSAlert()
         a.alertStyle = .warning
@@ -430,11 +663,270 @@ final class Dialog: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 }
 
+final class ExceptionsController: NSObject {
+    let runner: Runner
+    weak var parentWindow: NSWindow?
+    let onChange: (ExceptionsList?) -> Void
+    let onClose: () -> Void
+    var sheet: NSWindow!
+    var kindPopup = NSPopUpButton()
+    var inputField = NSTextField()
+    var statusLabel = NSTextField(labelWithString: "")
+    var userHeader = NSTextField(labelWithString: "")
+    var userScroll = NSScrollView()
+    var userStack = FlippedStackView()
+    var shippedScroll = NSScrollView()
+    var shippedStack = FlippedStackView()
+    var currentList: ExceptionsList?
+    var busy = false
+    var listGeneration = 0
+    let sheetWidth: CGFloat = 700
+    let sheetHeight: CGFloat = 540
+    let innerW: CGFloat = 668
+    let scrollInnerW: CGFloat = 648
+
+    init(runner: Runner, parentWindow: NSWindow, onChange: @escaping (ExceptionsList?) -> Void, onClose: @escaping () -> Void) {
+        self.runner = runner
+        self.parentWindow = parentWindow
+        self.onChange = onChange
+        self.onClose = onClose
+    }
+
+    private func makeLabel(_ text: String, size: CGFloat = 12, weight: NSFont.Weight = .regular, color: NSColor = .labelColor, width: CGFloat? = nil) -> NSTextField {
+        let l = NSTextField(labelWithString: text)
+        l.font = .systemFont(ofSize: size, weight: weight)
+        l.textColor = color
+        l.lineBreakMode = .byTruncatingTail
+        l.maximumNumberOfLines = 1
+        if let w = width { l.widthAnchor.constraint(equalToConstant: w).isActive = true }
+        return l
+    }
+
+    private func makeScrollBox(_ scroll: NSScrollView, stack: FlippedStackView, height: CGFloat) {
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 6
+        stack.edgeInsets = NSEdgeInsets(top: 6, left: 8, bottom: 6, right: 8)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        scroll.hasVerticalScroller = true
+        scroll.hasHorizontalScroller = false
+        scroll.scrollerStyle = .legacy
+        scroll.autohidesScrollers = false
+        scroll.borderType = .bezelBorder
+        scroll.drawsBackground = true
+        scroll.documentView = stack
+        NSLayoutConstraint.activate([
+            scroll.widthAnchor.constraint(equalToConstant: innerW),
+            scroll.heightAnchor.constraint(equalToConstant: height),
+            stack.topAnchor.constraint(equalTo: scroll.contentView.topAnchor),
+            stack.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor),
+            stack.widthAnchor.constraint(equalToConstant: scrollInnerW),
+        ])
+    }
+
+    func present() {
+        sheet = NSWindow(contentRect: NSRect(x: 0, y: 0, width: sheetWidth, height: sheetHeight), styleMask: [.titled], backing: .buffered, defer: false)
+        sheet.title = "App Exceptions"
+        sheet.isReleasedWhenClosed = false
+
+        let root = NSStackView()
+        root.orientation = .vertical
+        root.alignment = .leading
+        root.spacing = 10
+        root.edgeInsets = NSEdgeInsets(top: 16, left: 16, bottom: 16, right: 16)
+
+        root.addArrangedSubview(makeLabel("App Exceptions", size: 15, weight: .semibold, width: innerW))
+        root.addArrangedSubview(makeLabel("Excluded apps are never listed, quit, or frozen. User exceptions are stored in ~/.config/load-watch/gui-hog.toml.", size: 11, color: .secondaryLabelColor, width: innerW))
+
+        for k in ExceptionKind.allCases { kindPopup.addItem(withTitle: k.label) }
+        kindPopup.widthAnchor.constraint(equalToConstant: 140).isActive = true
+        inputField.placeholderString = "com.example.App or /Applications/Example.app"
+        inputField.widthAnchor.constraint(equalToConstant: 330).isActive = true
+        inputField.target = self
+        inputField.action = #selector(addPressed(_:))
+        let pickBtn = NSButton(title: "Choose App…", target: self, action: #selector(chooseAppPressed(_:)))
+        let addBtn = NSButton(title: "Add", target: self, action: #selector(addPressed(_:)))
+        let addRow = NSStackView(views: [kindPopup, inputField, pickBtn, addBtn])
+        addRow.spacing = 8
+        addRow.alignment = .centerY
+        root.addArrangedSubview(addRow)
+
+        userHeader = makeLabel("User exceptions", size: 12, weight: .medium, width: innerW)
+        root.addArrangedSubview(userHeader)
+        makeScrollBox(userScroll, stack: userStack, height: 170)
+        root.addArrangedSubview(userScroll)
+
+        root.addArrangedSubview(makeLabel("Built-in exceptions (config/gui-hog.toml — read-only here)", size: 12, weight: .medium, width: innerW))
+        makeScrollBox(shippedScroll, stack: shippedStack, height: 140)
+        root.addArrangedSubview(shippedScroll)
+
+        root.addArrangedSubview(makeLabel("Hard floor (always protected): Dock, Finder, WindowServer, loginwindow, Control Center, /System, /usr.", size: 11, color: .secondaryLabelColor, width: innerW))
+
+        statusLabel = makeLabel("", size: 11, color: .secondaryLabelColor, width: innerW - 90)
+        let doneBtn = NSButton(title: "Done", target: self, action: #selector(donePressed(_:)))
+        let foot = NSStackView(views: [statusLabel, doneBtn])
+        foot.spacing = 10
+        foot.alignment = .centerY
+        root.addArrangedSubview(foot)
+
+        sheet.contentView = root
+        NSLayoutConstraint.activate([root.widthAnchor.constraint(equalToConstant: sheetWidth)])
+        sheet.layoutIfNeeded()
+        sheet.setContentSize(root.fittingSize)
+
+        reload()
+        parentWindow?.beginSheet(sheet) { _ in self.onClose() }
+    }
+
+    func reload() {
+        listGeneration += 1
+        let gen = listGeneration
+        statusLabel.stringValue = "Loading…"
+        DispatchQueue.global().async {
+            let list = self.runner.listExceptions()
+            DispatchQueue.main.async {
+                guard gen == self.listGeneration else { return }
+                self.currentList = list
+                self.render()
+                self.onChange(list)
+                if list == nil {
+                    self.statusLabel.stringValue = "Could not load exceptions."
+                } else if self.statusLabel.stringValue == "Loading…" {
+                    self.statusLabel.stringValue = ""
+                }
+            }
+        }
+    }
+
+    func render() {
+        for v in userStack.arrangedSubviews { userStack.removeArrangedSubview(v); v.removeFromSuperview() }
+        for v in shippedStack.arrangedSubviews { shippedStack.removeArrangedSubview(v); v.removeFromSuperview() }
+        guard let list = currentList else {
+            userStack.addArrangedSubview(makeLabel("Could not load exceptions list.", color: .systemRed, width: scrollInnerW - 16))
+            return
+        }
+        userHeader.stringValue = "User exceptions (\(list.localPath))"
+        if let err = list.localError, !err.isEmpty {
+            userStack.addArrangedSubview(makeLabel("Config error: \(err)", size: 11, color: .systemRed, width: scrollInnerW - 16))
+        }
+        if list.user.isEmpty {
+            userStack.addArrangedSubview(makeLabel("No user exceptions yet. Click Exclude on an app row or add one above.", size: 11, color: .secondaryLabelColor, width: scrollInnerW - 16))
+        } else {
+            for (i, item) in list.user.enumerated() {
+                let rm = NSButton(title: "Remove", target: self, action: #selector(removePressed(_:)))
+                rm.tag = i
+                rm.isEnabled = !busy
+                let row = NSStackView(views: [makeLabel(item.kind.label, size: 11, color: .secondaryLabelColor, width: 115),
+                                              makeLabel(item.value, size: 12, width: scrollInnerW - 220),
+                                              rm])
+                row.spacing = 8
+                row.alignment = .centerY
+                userStack.addArrangedSubview(row)
+            }
+        }
+        for item in list.shipped {
+            let row = NSStackView(views: [makeLabel(item.kind.label, size: 11, color: .secondaryLabelColor, width: 115),
+                                          makeLabel(item.value, size: 12, color: .secondaryLabelColor, width: scrollInnerW - 140)])
+            row.spacing = 8
+            row.alignment = .centerY
+            shippedStack.addArrangedSubview(row)
+        }
+    }
+
+    @objc func chooseAppPressed(_ sender: NSButton) {
+        let panel = NSOpenPanel()
+        panel.title = "Choose an application to exclude"
+        panel.directoryURL = URL(fileURLWithPath: "/Applications")
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.treatsFilePackagesAsDirectories = false
+        panel.allowedContentTypes = [.applicationBundle]
+        panel.beginSheetModal(for: sheet) { resp in
+            guard resp == .OK, let url = panel.url else { return }
+            let cleanName = sanitize(url.lastPathComponent, limit: 80)
+            if let rawBid = Bundle(url: url)?.bundleIdentifier {
+                let trimmedBid = rawBid.trimmingCharacters(in: .whitespacesAndNewlines)
+                let cleanBid = sanitize(trimmedBid, limit: 200)
+                if !trimmedBid.isEmpty && cleanBid == trimmedBid {
+                    self.kindPopup.selectItem(at: ExceptionKind.allCases.firstIndex(of: .bundleId) ?? 0)
+                    self.inputField.stringValue = cleanBid
+                    self.statusLabel.stringValue = "Picked \(cleanName) (\(cleanBid)). Click Add to save."
+                    return
+                }
+            }
+            let rawPath = url.path
+            let cleanPath = sanitize(rawPath, limit: 512)
+            if cleanPath != rawPath {
+                self.statusLabel.stringValue = "Selected app path contains disallowed invisible characters and cannot be saved."
+                return
+            }
+            self.kindPopup.selectItem(at: ExceptionKind.allCases.firstIndex(of: .bundlePath) ?? 2)
+            self.inputField.stringValue = cleanPath
+            self.statusLabel.stringValue = "Picked \(cleanPath). Click Add to save."
+        }
+    }
+
+    @objc func addPressed(_ sender: Any) {
+        guard !busy else { return }
+        let idx = max(0, min(kindPopup.indexOfSelectedItem, ExceptionKind.allCases.count - 1))
+        let kind = ExceptionKind.allCases[idx]
+        let val = inputField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !val.isEmpty else { statusLabel.stringValue = "Enter a bundle ID, prefix, or .app path first."; return }
+        let displayVal = sanitize(val, limit: 120)
+        busy = true
+        listGeneration += 1
+        let gen = listGeneration
+        statusLabel.stringValue = "Saving…"
+        render()
+        DispatchQueue.global().async {
+            let res = self.runner.addException(kind: kind, value: val)
+            let updated = self.runner.listExceptions()
+            DispatchQueue.main.async {
+                self.busy = false
+                if gen == self.listGeneration, let updated = updated { self.currentList = updated; self.onChange(updated) }
+                if res.code == 0 {
+                    self.inputField.stringValue = ""
+                    self.statusLabel.stringValue = res.reason.isEmpty ? "Added \(displayVal)." : "\(displayVal): \(res.reason)."
+                } else {
+                    self.statusLabel.stringValue = res.reason.isEmpty ? "Could not add exception." : res.reason
+                }
+                self.render()
+            }
+        }
+    }
+
+    @objc func removePressed(_ sender: NSButton) {
+        guard !busy, let list = currentList, sender.tag >= 0 && sender.tag < list.user.count else { return }
+        let item = list.user[sender.tag]
+        busy = true
+        listGeneration += 1
+        let gen = listGeneration
+        statusLabel.stringValue = "Removing…"
+        render()
+        DispatchQueue.global().async {
+            let res = self.runner.removeException(kind: item.kind, value: item.value)
+            let updated = self.runner.listExceptions()
+            DispatchQueue.main.async {
+                self.busy = false
+                if gen == self.listGeneration, let updated = updated { self.currentList = updated; self.onChange(updated) }
+                self.statusLabel.stringValue = res.code == 0 ? "Removed \(item.value)." : (res.reason.isEmpty ? "Could not remove exception." : res.reason)
+                self.render()
+            }
+        }
+    }
+
+    @objc func donePressed(_ sender: NSButton) {
+        parentWindow?.endSheet(sheet)
+    }
+}
+
 extension NSBox {
-    static func separator() -> NSBox {
+    static func separator(width: CGFloat = 1238) -> NSBox {
         let b = NSBox()
         b.boxType = .separator
-        b.widthAnchor.constraint(equalToConstant: 1158).isActive = true   // = rowAreaWidth (a static member has no access to the view controller)
+        b.widthAnchor.constraint(equalToConstant: width).isActive = true
         return b
     }
 }

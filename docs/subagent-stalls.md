@@ -1,7 +1,7 @@
 # Stalled sub-agent detector (2026-11-22)
 
 `bin/ade-subagent-stalls` (module `bin/ade_subagent_stalls.py`) finds Agent-tool sub-agents that died mid-run and tells the operator and the
-parent. It only reports and notifies: it never resumes, restarts, archives or kills anything. Zero model tokens.
+parent. It only reports and notifies: it never resumes, restarts, archives or kills anything itself (a live idle parent is told to resume, at most once per sub-agent and never after a quota or login death: see Classes below). Zero model tokens.
 
 ## Why
 
@@ -94,6 +94,39 @@ dropped from the state, so a recurrence pings as new. `--max-pings` (default 5) 
 included, so a mass orphaning drains over several runs, both at first and at the repeat; a stall without a slot keeps waiting;
 `--dry-run` prints what would be sent and writes nothing; **`--baseline`** records every stall found now as known and announces nothing, for
 the run that switches the watcher on (otherwise the first run pings every orphan of the last 48 hours). Both tools are called by the absolute paths `~/.local/bin/hermes-ping` and `~/.local/bin/paseo` (override: `--hermes-ping`, `--paseo`); nothing looks at PATH (the guard shim gets a fixed one, `/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin`, for its python3). When `--paseo` is omitted and `ADE_PASEO_TRANSPORT` is not `cli`, parent-idle inspects and in-process send-guard probes talk directly to Paseo's loopback daemon API via `bin/ade_paseo_client.py` (override target with `--daemon-url` or `ADE_PASEO_URL`), avoiding `paseo` CLI subprocesses; `--paseo` still selects the CLI binary path (used both for explicit CLI mode and for the actual `paseo send`). `suggested_action` is a shell-quoted command (`shlex.join`).
+
+## Classes and the gated resume notice (2026-12-05)
+
+Operator ruling on [issue 1297](https://github.com/djbclark/djbclark-ade/issues/1297) finding 4, after a consult: classify every stall,
+and let the class decide whether the parent is told to resume. The tool still resumes nothing itself; the parent, told, does. The idea
+comes from the AutoCraft pipeline's outcome rules (a first stop without progress continues once; the next one is a failure), described in
+our own words.
+
+| Class (`class` in `--json`) | Read from | Ping | Resume notice to the parent |
+|---|---|---|---|
+| `progress-stop` | any other stall: a tool result, an unfinished assistant turn, a pending call past its grace | yes | once per agent id |
+| `infra-kill` | the last tool result starts `Exit code 137` or `Exit code 144` (a killed process) | yes, with the exit code | once per agent id, naming the kill |
+| `api-error-quota` | Claude Code's synthetic API-error ending (credits, quota, login) | yes, "do not resume it until that is fixed" | never |
+| `work-failure` | the agent stalled again after its resume notice (its transcript was written after the notice) | yes, "stopped again" | never |
+
+- **Once per agent id.** A sent notice is recorded under `resumed` in `seen.json` (agent id, time, the transcript's mtime then) and is kept
+  14 days, even after the stall clears, so a die-resume-die loop cannot repeat the notice. The hermes ping still repeats per `--repeat-h`
+  and `--max-notices`; only the parent send is once. A change of class on the same stall entry (an agent that was resumed and stopped
+  again before any scan saw it healthy) is a new episode: its ping goes out at once with a fresh `--repeat-h`/`--max-notices` budget.
+- **Held notices.** Also no notice: a stub linked only by a bare path mention (`path-mention`), and every stall under `--no-resume-send`
+  (the off switch; pings continue).
+- **Check before resuming.** Every notice tells the parent to check `git status` and the report stub before the sub-agent repeats any
+  command that pushes, posts or sends. When the last Bash command matches a side-effect pattern (`git push`, a `gh` write, `gh api` with a
+  write method or fields, `paseo send`/`run`/`agent archive`, `sudo`, `curl` with a write method), the notice also names which pattern
+  it matched (judged on the command's whole text, every line, with backslash-continued lines joined into one), as a fixed label ("git push", "a gh write", ...), never the command's own text: that text is model-written and can carry
+  what an untrusted PR or page put in the sub-agent's context, and the parent treats this notice as a peer request (Cursor security
+  review, PR 1307). `--json` shows the command on one line, cut to 160 characters, as `last_command`, with `last_command_side_effect`, for a person who looks.
+- **Audit.** Each decision is one JSONL line in `~/.local/state/djbclark-ade/subagent-stalls/stall-audit.jsonl` (mode 0600): time,
+  agent id, report path, class, parent, action (`pinged`, `ping-failed`, `resume-sent`, `resume-send-failed`, `resume-held`) and a short
+  detail. No transcript text goes there. A held reason is logged once, not every run. It is the stall-frequency source the planned
+  `bin/ade-selfeval` will read.
+- **Not verified on real transcripts yet:** the exit-code text is read as Claude Code's Bash tool writes a failure ("Exit code N" first);
+  the tests use that shape. If a real kill shows a different shape, it stays `progress-stop`, which still gets the one notice.
 
 ## Scheduling
 

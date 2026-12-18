@@ -9,3 +9,8 @@ args = ["-y", "chrome-devtools-mcp@latest", "--autoConnect", "--no-usage-statist
 [servers.rfab]
 command = "ade-mcp-rfab"
 args = []
+
+# ExtraBar.app menu-bar helper: on demand only (0 calls in 30 days, one process per session). Keep ExtraBar.app installed.
+[servers.extrabar]
+command = "/Applications/ExtraBar.app/Contents/Helpers/extrabar-mcp"
+args = []

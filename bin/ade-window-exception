@@ -1,0 +1,20 @@
+#!/usr/bin/env -S python3 -I
+"""ade-window-exception: request, approve and list per-session context-window exceptions.
+
+    ade-window-exception request --window 600000 --reason "whole-corpus read" [--agent ID] [--ttl-hours H]
+    ade-window-exception approve ID     # operator: sudo-ask Allow dialog (a click); records only on success
+    ade-window-exception show ID | list
+
+Then `ade-self-session handoff --window-exception ID ...` launches the successor with
+CLAUDE_CODE_AUTO_COMPACT_WINDOW set. Default window stays 300000; no approval, no exception.
+Design, ledger and limits: docs/context-hygiene.md section 2a and bin/ade_window_exception.py.
+"""
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from ade_window_exception import main
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,5 @@
+---
+id: 49
+status: done
+---
+**ADE reliability bug-fix wave** (former Carried 94, 86, 78, 77, 75; 2026-11-26): fixed `bin/codex-env-policy-apply` ([issue 853](https://github.com/djbclark/djbclark-ade/issues/853)) to print `[shell_environment_policy.set]` `add`/`remove`/`change` key NAMES (never values) when `--allow-set-keys` permits explicit-set changes; eliminated the `tests/test_ade_tidy_prune.py::test_observe_reports_the_orphan_and_never_kills` Linux CI flake (PR #849 attempt 1: `os.getpid()` colliding with synthetic `SUP=39999`/`DAEMON=40000` inside `PID_MAX_LIMIT=4194304`, causing `own_tree()` to absorb `PROV`) by moving all synthetic PIDs above `4_194_304` with a regression test; verified and retired already-landed queue items #75 ([PR 789](https://github.com/djbclark/djbclark-ade/pull/789)), #77 ([PR 801](https://github.com/djbclark/djbclark-ade/pull/801)), and #78 ([PR 802](https://github.com/djbclark/djbclark-ade/pull/802) / [PR 968](https://github.com/djbclark/djbclark-ade/pull/968)).

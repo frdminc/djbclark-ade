@@ -358,6 +358,45 @@ The explicit pilot excludes arbitrary untracked filesystem writes; no hard
 filesystem fencing guarantee is made. Further adapters can supply independently
 verified remote retirement/census under the same evidence contract.
 
+## Planned automatic project-lead recovery
+
+The current `role recover` command is the controlled recovery primitive. The
+automatic controller is planned work. A project-lead lookup or supervisor
+alert alone provides no authority to replace an enrolled role.
+
+- Detect a verified archived or errored registered project lead. Read native
+  agent state and the authoritative role generation, owner, epoch and revision.
+  Require no pending permissions and fresh provider and quota evidence before
+  launching a candidate. Use a durable per-project recovery attempt to deduplicate
+  overlapping scans and launches, and resume that attempt after restart.
+- For an enrolled role, run the existing recovery primitive from the owner's
+  host outside the claim roots. Prefer a same-host candidate with a safe,
+  unclaimed starting cwd and no role label. Give it only recovery instructions
+  until the controller verifies the new owner, alias, claim projections,
+  checkpoint or worktree inventory, and repo-lead pointer. Verify current owner
+  and epoch through broker `role get` and check the successor's live repo-lead
+  lookup. `agent relationships` reports local configured edges and always
+  returns `current_owner_verified:false`. Preserve unprocessed inbox items.
+  Use the legacy succession path only for verified unenrolled ownership.
+- Publish a host-qualified lead result for enrolled repos. Resolve the broker's
+  active owner first, then inspect that exact UUID on its reported host and
+  server. Include host, server, UUID, generation, epoch and observed agent
+  state in the result. A closed local repo-lead record can return
+  `verified:true` for its own identity and still be obsolete. If the owner
+  host is unreachable, report the authoritative owner with liveness
+  unverified and block local replacement. Avoid offline registration of
+  remote UUIDs in the local daemon's lead record.
+- Pause and surface the exact blocker on unresolved archive or wake outcomes,
+  unknown process or job state, claim conflicts, stale routing evidence, or
+  unsupported cross-host resources. Reconcile a lost acknowledgement from
+  durable attempt state before retrying. Preserve both sessions and recoverable
+  work until authority is verified.
+- Prove single ownership on a disposable boundary with an errored lead holding a
+  claim, including duplicate scans, restart mid-recovery, an owner that resumes,
+  and lost archive or transfer receipts. Test lookup from another host with a
+  closed legacy lead record and an unreachable owner daemon. Then verify on
+  an enrolled same-host recovery pilot before enabling unattended execution.
+
 ## Evidence and instrumentation
 
 `ADE_COORD_METRICS` optionally records command, real request/response byte counts,
@@ -578,3 +617,32 @@ remain separate. No live-agent test or provider opening was performed here.
 The plugin minimum is >=0.16.0-beta.2, the audited compatible prerelease, rather
 than a stable-only minimum that might reject the running beta. This is a lower
 compatibility bound, not a software version pin or permission to upgrade/restart.
+
+## Disjoint fleet streams and daemon-only runtime IPC (`ade.fleet.v1.*`)
+
+Fleet health beacons, manual interactive-host state, and the shared frontier reservation
+ledger live on two dedicated streams under the disjoint `ade.fleet.v1.*` namespace so they
+never enter `ADE_COORD_V1` (`ade.v1.>`):
+
+- `ADE_FLEET_HEALTH_V1`: subjects `ade.fleet.v1.health.>`, `retention: "limits"`, `discard: "old"`,
+  `max_msgs_per_subject: 1`, `max_age: 5m`, `max_bytes: 4 MiB` (beacons capped at `32 KiB`).
+- `ADE_FLEET_STATE_V1`: subjects `ade.fleet.v1.interactive` and `ade.fleet.v1.frontier.ledger`,
+  `retention: "limits"`, `discard: "old"`, `max_msgs_per_subject: 64`, `max_age: 0`,
+  `max_bytes: 4 MiB` (each state payload capped at `24 KiB`, so `2 * 64 * 24 KiB = 3 MiB < 4 MiB`
+  and one key's history can never evict another key's latest record).
+
+Commands (`bin/ade-coord` accepts two-word admin commands and three-word fleet runtime commands):
+
+| Command | Transport | Request JSON | Result / Failure Contract |
+| --- | --- | --- | --- |
+| `broker provision-fleet` | Direct audited CLI only (refused on `coord.sock`) | `{"confirm": "ADE_FLEET_V1"}` | Creates missing fleet streams or validates existing specs (`{"streams": [...], "implicit": false}`). Rejects any other `confirm` with `INVALID`. |
+| `fleet doctor` | `coord.sock` or audited CLI (read-only) | `{}` | Validates both streams and rejects unsafe routing/mirrors (`{"streams": [...]}` or `FLEET_NOT_PROVISIONED` / `UNSUPPORTED`). |
+| `fleet health publish` | Persistent `coord.sock` only (never spawns `sudo-secretspec`) | `{"host": "<host>", "beacon": {...}, "generation": N}` | Publishes to `ade.fleet.v1.health.<host>` and updates `fleet_beacons.json` (`0600`); returns `{"ok": true, "host", "seq"}`. |
+| `fleet health list` | Persistent `coord.sock` only | `{"generation": N}` | Reads latest per-host beacons, updates `fleet_beacons.json` (`0600`), and returns `{"beacons": {...}, "updated_at"}`. |
+| `fleet state get` | Persistent `coord.sock` only | `{"key": "interactive"\|"frontier.ledger", "generation": N}` | Reads authoritative latest record via `last_by_subj`, updates `fleet_interactive_cache.json` (`0600`) for `interactive`, and returns `{"key", "seq", "record"}` (`seq: 0, record: null` if absent). |
+| `fleet state cas` | Persistent `coord.sock` only | `{"key": "interactive"\|"frontier.ledger", "expected_seq": N, "record": {...}, "generation": N}` | Publishes with JetStream `expect.lastSubjectSequence`; returns `{"key", "seq", "record"}` on success or rejects with `CAS_CONFLICT` carrying `current: {"seq", "record"}`. |
+
+All fleet runtime commands validate `generation` without loading the role registry, reject
+credential-shaped keys/values, and fail closed with `DAEMON_UNAVAILABLE` / `BROKER_UNAVAILABLE`
+(never falling back to spawning `sudo-secretspec`). The daemon heartbeat asynchronously
+refreshes `fleet_beacons.json` and `fleet_interactive_cache.json` (`0600`) in `state_dir`.

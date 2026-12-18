@@ -72,17 +72,40 @@ contains no live adversary marker; normal review and CI remain required.
 Output `pr_pending` records exact head/base/upstream/PR with `qualified=false`.
 The independent core-release qualification/journal adapter must invalidate prior
 qualification whenever head changes, then require exact-head CI and review.
-No merge, promotion, installation or activation is performed by this engine.
+`plan` and `apply` do not merge, promote, install, or activate.
+
+`patch` is the unattended exception for `paseo`, `baton`, `pr-radar`, and
+`session-recovery` only. It runs when `ADE_FORK_APP_TOKEN_CI=1` and `GH_TOKEN`
+is a token other than `GITHUB_TOKEN`. It opens a pull request only when the
+newest stable tag is a patch bump of the highest version tag already contained
+in the fork base. A minor, a major, a non-semver tag, or a base with no version
+tag does not push. After the pull request exists it reads branch protection and
+runs `gh pr merge --auto --merge` only when at least one required status check
+is configured. That arms GitHub's auto-merge; it does not install the build or
+restart a daemon. A missing required check leaves the pull request open and
+holds. The fork repository must allow auto-merge, or the arm fails closed.
 
 ## Workflow and rollout
 
 `.github/workflows/fork-sync.yml` runs synthetic Linux tests on the dedicated
 branch or manual dispatch, plus foundation tests when present. No cron, model,
-App integration, cross-repository mutation or token installation is enabled.
-After trusted enrollment and App provisioning, a separately reviewed daily/manual
-job can discover, stage, publish one PR, and let normal downstream CI run. It
-must retain held diagnostics and journal exact identities; missing token or
-authority must remain held rather than operational success.
+or token installation is enabled there.
+
+`.github/workflows/fork-patch-release.yml` is the daily and manual patch job.
+The job uses the `fork-sync` environment. `FORK_SYNC_APP_PRIVATE_KEY` is an
+environment secret, and `FORK_SYNC_APP_CLIENT_ID` is an environment variable.
+The environment's deployment branches are the default branch only, the same
+rule as `merge-gate`. A repository secret of that name would be readable by
+any dispatched workflow, so the key is not stored as one. The default-branch
+file also checks that branch out with credentials persistence off and mints a
+one-hour installation token on each run. The minted token is `GH_TOKEN`; the
+job unsets `GITHUB_TOKEN`. Each cloned fork gets a git identity before the
+merge commit. A missing key, a conflict, or a base branch with no required
+check fails the job. A release that is not a patch exits skipped and does not
+push. The job does not install or activate the resulting build. The App is
+provisioned outside this repository and installed on `frdminc` for `paseo`,
+`paseo-baton`, `paseo-plugins-omercnet`, and `paseo-session-recovery`. Until
+the environment and those credentials exist the job fails closed.
 
 Primary documentation: [Git push](https://git-scm.com/docs/git-push),
 [GitHub triggering workflows](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow).

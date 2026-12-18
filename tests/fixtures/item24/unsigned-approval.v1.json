@@ -1,0 +1,19 @@
+{
+  "action_request": {
+    "action_type": "pr-merge",
+    "head_sha": "0123456789abcdef0123456789abcdef01234567",
+    "pr": 1351,
+    "repo": "djbclark/djbclark-ade"
+  },
+  "unsigned_assertion": {
+    "type": "ade-operator-approval",
+    "v": 1,
+    "alg": "ed25519",
+    "key_id": "operator-djbclark-2026",
+    "action_type": "pr-merge",
+    "action_digest": "sha256:a7e4e8f93190cd7e7f769de6f669b742a69a43172103a7516ec39e0bffece2d1",
+    "iat": "2026-12-06T14:00:00Z",
+    "exp": "2026-12-06T14:05:00Z",
+    "nonce": "appr-20261206-example-0001"
+  }
+}

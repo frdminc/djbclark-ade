@@ -15,11 +15,14 @@ uses for a mechanical slice that can leave the Mac. Rules it enforces:
 
 Usage:
   cursor-cloud launch --repo URL --ref BRANCH (--prompt TEXT | --prompt-file F)
-                      [--model ID] [--name N] [--work-on-branch] [--plan]
+                      [--model ID] [--name N] [--work-on-branch] [--plan] [--dry-run]
   cursor-cloud status AGENT_ID
   cursor-cloud list [--limit N]
   cursor-cloud models
   cursor-cloud run AGENT_ID [RUN_ID]      # result text and pushed branches of a run
+  cursor-cloud stop AGENT_ID [RUN_ID] [--dry-run]   # cancel an active run
+  cursor-cloud archive AGENT_ID [--dry-run]         # soft-archive an agent
+  cursor-cloud delete AGENT_ID --yes [--dry-run]    # permanently delete an agent
   cursor-cloud usage AGENT_ID
 
 API: https://cursor.com/docs/cloud-agent/api/endpoints (v1, public beta; re-check on error).
@@ -34,6 +37,7 @@ import argparse
 import base64
 import json
 import os
+import re
 import sys
 import urllib.error
 import urllib.parse
@@ -43,6 +47,51 @@ from pathlib import Path
 DEFAULT_API = "https://api.cursor.com"
 KEY_NAME = "CURSOR_API_KEY"
 REASON = "cursor cloud agents launch"
+ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+_KNOWN_ERROR_CODES = frozenset({
+    "INVALID_ARGUMENT",
+    "UNAUTHENTICATED",
+    "UNAUTHORIZED",
+    "PERMISSION_DENIED",
+    "FORBIDDEN",
+    "NOT_FOUND",
+    "ALREADY_EXISTS",
+    "CONFLICT",
+    "RESOURCE_EXHAUSTED",
+    "RATE_LIMITED",
+    "TOO_MANY_REQUESTS",
+    "FAILED_PRECONDITION",
+    "ABORTED",
+    "BAD_REQUEST",
+    "UNAVAILABLE",
+    "INTERNAL",
+    "DEADLINE_EXCEEDED",
+})
+
+
+def _safe_error_code(raw: bytes) -> str | None:
+    """Extract only an allowlisted provider status code from a JSON error body; never emit response prose."""
+    try:
+        parsed = json.loads(raw.decode("utf-8", errors="strict"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    err_obj = parsed.get("error") if isinstance(parsed.get("error"), dict) else parsed
+    for field in ("status", "code"):
+        val = err_obj.get(field)
+        if isinstance(val, str):
+            norm = val.strip().upper().replace("-", "_")
+            if norm in _KNOWN_ERROR_CODES:
+                return norm
+    return None
+
+
+def validate_id(value: str, label: str = "id") -> str:
+    """Validate a path-segment identifier so no traversal, slash, or query can enter an API URL."""
+    if not isinstance(value, str) or not ID_RE.fullmatch(value) or value in (".", ".."):
+        sys.exit(f"cursor-cloud: invalid {label}")
+    return value
 
 
 def reexec_with_key(argv: list[str]) -> None:
@@ -105,8 +154,9 @@ def request(method: str, path: str, body: dict | None = None, key: str | None = 
         with urllib.request.build_opener(_NoRedirect).open(req, timeout=60) as resp:
             raw = resp.read()
     except urllib.error.HTTPError as e:
-        detail = e.read().decode(errors="replace")[:2000]
-        sys.exit(f"cursor-cloud: {method} {path} -> HTTP {e.code}: {detail}")
+        code = _safe_error_code(e.read())
+        suffix = f" ({code})" if code else ""
+        sys.exit(f"cursor-cloud: {method} {path} -> HTTP {e.code}{suffix}")
     return json.loads(raw) if raw else {}
 
 
@@ -131,9 +181,14 @@ def launch_body(a: argparse.Namespace) -> dict:
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
-    p = argparse.ArgumentParser(prog="cursor-cloud", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p = argparse.ArgumentParser(
+        prog="cursor-cloud",
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        allow_abbrev=False,
+    )
     sub = p.add_subparsers(dest="cmd", required=True)
-    s = sub.add_parser("launch", help="create an agent and start its first run")
+    s = sub.add_parser("launch", help="create an agent and start its first run", allow_abbrev=False)
     s.add_argument("--repo", required=True, help="repository URL, e.g. https://github.com/djbclark/djbclark-ade")
     s.add_argument("--ref", required=True, help="starting branch or commit")
     g = s.add_mutually_exclusive_group(required=True)
@@ -144,26 +199,55 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--work-on-branch", action="store_true", help="push to --ref itself instead of a new cursor/... branch")
     s.add_argument("--plan", action="store_true", help="start in plan mode")
     s.add_argument("--dry-run", action="store_true", help="print the request body and exit")
-    s = sub.add_parser("status", help="GET /v1/agents/{id}")
+    s = sub.add_parser("status", help="GET /v1/agents/{id}", allow_abbrev=False)
     s.add_argument("agent_id")
-    s = sub.add_parser("run", help="GET /v1/agents/{id}/runs/{runId}: status, result text, pushed branches")
+    s = sub.add_parser("run", help="GET /v1/agents/{id}/runs/{runId}: status, result text, pushed branches", allow_abbrev=False)
     s.add_argument("agent_id")
     s.add_argument("run_id", nargs="?", help="defaults to the agent's latestRunId")
-    s = sub.add_parser("usage", help="GET /v1/agents/{id}/usage")
+    s = sub.add_parser("stop", help="POST /v1/agents/{id}/runs/{runId}/cancel: cancel an active run", allow_abbrev=False)
     s.add_argument("agent_id")
-    s = sub.add_parser("followup", help="POST /v1/agents/{id}/runs: a new run on the same agent and branch")
+    s.add_argument("run_id", nargs="?", help="defaults to the agent's latestRunId")
+    s.add_argument("--dry-run", action="store_true", help="print the request target and exit")
+    s = sub.add_parser("archive", help="POST /v1/agents/{id}/archive: soft-archive an agent", allow_abbrev=False)
+    s.add_argument("agent_id")
+    s.add_argument("--dry-run", action="store_true", help="print the request target and exit")
+    s = sub.add_parser("delete", help="DELETE /v1/agents/{id}: permanently delete an agent and its history", allow_abbrev=False)
+    s.add_argument("agent_id")
+    s.add_argument("--yes", action="store_true", help="required confirmation for permanent deletion")
+    s.add_argument("--dry-run", action="store_true", help="print the request target and exit")
+    s = sub.add_parser("usage", help="GET /v1/agents/{id}/usage", allow_abbrev=False)
+    s.add_argument("agent_id")
+    s = sub.add_parser("followup", help="POST /v1/agents/{id}/runs: a new run on the same agent and branch", allow_abbrev=False)
     s.add_argument("agent_id")
     g = s.add_mutually_exclusive_group(required=True)
     g.add_argument("--prompt")
     g.add_argument("--prompt-file")
-    s = sub.add_parser("list", help="GET /v1/agents")
+    s = sub.add_parser("list", help="GET /v1/agents", allow_abbrev=False)
     s.add_argument("--limit", type=int, default=20)
-    sub.add_parser("models", help="GET /v1/models")
+    sub.add_parser("models", help="GET /v1/models", allow_abbrev=False)
     a = p.parse_args(argv)
+
+    if getattr(a, "agent_id", None) is not None:
+        validate_id(a.agent_id, "agent_id")
+    if getattr(a, "run_id", None) is not None:
+        validate_id(a.run_id, "run_id")
 
     if a.cmd == "launch" and a.dry_run:
         print(json.dumps(launch_body(a), indent=2))
         return 0
+    if a.cmd == "stop" and a.dry_run:
+        target = f"/v1/agents/{a.agent_id}/runs/{a.run_id or '<latestRunId>'}/cancel"
+        print(json.dumps({"method": "POST", "path": target}, indent=2))
+        return 0
+    if a.cmd == "archive" and a.dry_run:
+        print(json.dumps({"method": "POST", "path": f"/v1/agents/{a.agent_id}/archive"}, indent=2))
+        return 0
+    if a.cmd == "delete":
+        if a.dry_run:
+            print(json.dumps({"method": "DELETE", "path": f"/v1/agents/{a.agent_id}"}, indent=2))
+            return 0
+        if not a.yes:
+            sys.exit("cursor-cloud: delete permanently removes agent history; pass --yes to confirm")
     api_base()                            # a bad CURSOR_CLOUD_API stops here, before the key is fetched
     if not os.environ.get(KEY_NAME):
         reexec_with_key(argv)
@@ -176,7 +260,18 @@ def main(argv: list[str] | None = None) -> int:
         run_id = a.run_id or request("GET", f"/v1/agents/{a.agent_id}").get("latestRunId")
         if not run_id:
             sys.exit("cursor-cloud: the agent has no run yet")
+        validate_id(str(run_id), "run_id")
         out = request("GET", f"/v1/agents/{a.agent_id}/runs/{run_id}")
+    elif a.cmd == "stop":
+        run_id = a.run_id or request("GET", f"/v1/agents/{a.agent_id}").get("latestRunId")
+        if not run_id:
+            sys.exit("cursor-cloud: the agent has no run yet")
+        validate_id(str(run_id), "run_id")
+        out = request("POST", f"/v1/agents/{a.agent_id}/runs/{run_id}/cancel")
+    elif a.cmd == "archive":
+        out = request("POST", f"/v1/agents/{a.agent_id}/archive")
+    elif a.cmd == "delete":
+        out = request("DELETE", f"/v1/agents/{a.agent_id}")
     elif a.cmd == "usage":
         out = request("GET", f"/v1/agents/{a.agent_id}/usage")
     elif a.cmd == "followup":

@@ -1,0 +1,5 @@
+---
+id: 148
+status: open
+---
+**Parallel development: split hot files, claim slices by file, rebase DIRTY PRs, own ready queue** (operator `/steps`, 2026-12-06; design: [docs/parallel-dev.md](parallel-dev.md)): order of work (a) split `docs/queue.md` into one file per item under `docs/queue.d/` with `bin/ade-queue build --check` in CI (done 2026-12-06: `bin/ade-queue`, `docs/queue.d/`); the rest is still design, and the doc's section IX lists the open questions for the build PRs, (b) slice `files:`/`deps:` fields and overlap refusal in fan-out through `ade_claims new --files` plus a `bin/ade-hotfiles` measurement script, (c) `bin/ade-ready` after (a) and (b) (ready list from queue fragments and active claims, a slice dependency read from its PR; not beads), (d) re-measure `CONFLICTING` PRs and conflicts per merged PR, then build `bin/ade-rebase-worker` (mechanical resolvers, routed worker for the rest, `ade-merge-ready merge-now` with gates unchanged), (e) pilot GitHub's merge queue only after the repository is public in the `frdminc` org and `merge_group` triggers plus the `adversary-marker` gate are proven in a scratch repo.

@@ -1,0 +1,3 @@
+### Added
+
+- NO-REPORT detector (issue #1287, docs/no-report-detector.md): `bin/ade-worker-run` writes a launch receipt per worker (worker, lead, cwd, report and done paths, identity of the reserved stub), and `bin/ade-no-report-watch` (`bin/ade_no_report.py`) joins receipts to the live worker. When the first turn ended with the stub untouched, no done marker, an idle worker with no pending card, after a grace period and a fresh recheck, it writes the done marker with a `NO-REPORT:` first line and sends the lead one machine-generated notice (at most once per launch, never to a busy lead). It never retries, archives or edits the worker or its stub. The launchd job `ade-no-report-watch` is inventoried with `chosen = false`; nothing is installed by this change. (#1291)

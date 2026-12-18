@@ -399,3 +399,82 @@ def test_main_still_refuses_any_other_disappearing_key_even_with_a_remove_flag(t
     monkeypatch.setattr(sa, "merge", lambda live, t, h, roots=None, **kw: (kw["removed"].append("/env/A") or {"env": {}}, ["x"], []))
     rc = sa.main(["--home", HOME, "--live", str(lp), "--template", str(tp), "--apply", "--allow-env-remove", "A"])
     assert rc == 1 and json.loads(lp.read_text()) == lv and not list(tmp_path.glob("*.bak-*"))
+
+
+# R2c (issue #1301): a per-model "auto" beats the top-level autoCompactWindow, so it is rewritten to the ADE window.
+def _ms_tmpl():
+    return {"autoCompactWindow": 300000, "modelSettings": {"claude-sonnet-5-5": {"effortLevel": "high", "autoCompactWindow": 300000}}}
+
+
+def test_per_model_auto_becomes_the_ade_window_with_and_without_a_template_entry():
+    lv = {"autoCompactWindow": 300000, "modelSettings": {
+        "claude-sonnet-5-5": {"effortLevel": "high", "autoCompactWindow": "auto"},  # in the template
+        "claude-mythos-5-2": {"autoCompactWindow": "auto"},  # live only: the template's top-level window applies
+    }}
+    rw = []
+    m, added, skipped = _merge(lv, _ms_tmpl(), HOME, ROOTS, rewritten=rw)
+    assert m["modelSettings"]["claude-sonnet-5-5"] == {"effortLevel": "high", "autoCompactWindow": 300000}
+    assert m["modelSettings"]["claude-mythos-5-2"] == {"autoCompactWindow": 300000}
+    assert sorted(rw) == ["/modelSettings/claude-mythos-5-2/autoCompactWindow", "/modelSettings/claude-sonnet-5-5/autoCompactWindow"]
+    assert not any("autoCompactWindow" in x and "value differs" in x for x in skipped)
+    assert sum("autoCompactWindow" in x for x in added) == 2 and not any("auto\"" in x and "300000" in x for x in added)
+    assert sa.refuse_if_dropped(lv, m, rw) == []  # the rewrite is the one exempt value change
+    assert sa.refuse_if_dropped(lv, m) != []  # and only because the caller names it
+
+
+def test_a_numeric_per_model_window_is_a_deliberate_choice_and_stays():
+    lv = {"modelSettings": {"claude-sonnet-5-5": {"autoCompactWindow": 500000}, "claude-opus-5-5": {"autoCompactWindow": 1000000}}}
+    rw = []
+    m, _, skipped = _merge(lv, _ms_tmpl(), HOME, ROOTS, rewritten=rw)
+    assert m["modelSettings"]["claude-sonnet-5-5"]["autoCompactWindow"] == 500000 and rw == []
+    assert m["modelSettings"]["claude-opus-5-5"]["autoCompactWindow"] == 1000000
+    assert "/modelSettings/claude-sonnet-5-5/autoCompactWindow (value differs)" in skipped
+
+
+def test_auto_stays_when_the_template_has_no_window_and_a_missing_window_is_added():
+    lv = {"modelSettings": {"a": {"autoCompactWindow": "auto"}, "claude-sonnet-5-5": {"effortLevel": "high"}}}
+    m, _, _ = _merge(lv, {"modelSettings": {"claude-sonnet-5-5": {"autoCompactWindow": 300000}}}, HOME, ROOTS, rewritten=[])
+    assert m["modelSettings"]["a"] == {"autoCompactWindow": "auto"}  # nothing to replace it with: left alone
+    assert m["modelSettings"]["claude-sonnet-5-5"]["autoCompactWindow"] == 300000  # absent key under /modelSettings is added
+
+
+def test_auto_elsewhere_than_modelsettings_is_never_touched():
+    m, _, _ = _merge({"other": {"autoCompactWindow": "auto"}}, _ms_tmpl(), HOME, ROOTS, rewritten=[])
+    assert m["other"] == {"autoCompactWindow": "auto"}
+
+
+def test_main_end_to_end_rewrites_auto_applies_once_and_prints_no_values(tmp_path):
+    lv = {"autoCompactWindow": 300000, "plugins": {"keep": True},
+          "modelSettings": {"claude-sonnet-5-5": {"effortLevel": "high", "autoCompactWindow": "auto"}, "claude-haiku-5-5": {"autoCompactWindow": "auto"}}}
+    r, lp = _end_to_end(tmp_path, lv, _ms_tmpl(), "--apply", "--json")
+    assert r.returncode == 0, r.stderr
+    out = json.loads(lp.read_text())
+    assert {k: v["autoCompactWindow"] for k, v in out["modelSettings"].items()} == {"claude-sonnet-5-5": 300000, "claude-haiku-5-5": 300000}
+    assert out["plugins"] == {"keep": True} and len(list(tmp_path.glob("*.bak-*"))) == 1
+    rep = json.loads(r.stdout)
+    assert len(rep["rewritten"]) == 2 and rep["dropped"] == []
+    again = tmp_path / "again"
+    again.mkdir()
+    r2, lp2 = _end_to_end(again, out, _ms_tmpl(), "--apply")
+    assert r2.returncode == 0 and json.loads(lp2.read_text()) == out and not list(again.glob("*.bak-*"))  # second run: nothing to do
+
+
+def test_the_committed_template_gives_every_model_entry_300k_and_no_auto():
+    t = json.loads((BIN.parent / "agents" / "claude" / "settings.json.tmpl").read_text().replace(sa.HOME_TAG, "/h"))
+    assert t["autoCompactWindow"] == 300000 and t["modelSettings"]
+    assert all(e.get("autoCompactWindow") == 300000 for e in t["modelSettings"].values())
+
+
+def test_top_level_auto_becomes_the_ade_window_and_a_number_stays():
+    """Bot findings on PR 1332: the advisory for a top-level "auto" needs a working automatic remedy."""
+    rw = []
+    m, added, skipped = _merge({"autoCompactWindow": "auto"}, _ms_tmpl(), HOME, ROOTS, rewritten=rw)
+    assert m["autoCompactWindow"] == 300000 and rw == ["/autoCompactWindow"]
+    assert not any("/autoCompactWindow (value differs)" in x for x in skipped)
+    assert any(x.startswith("/autoCompactWindow") and "replaced" in x for x in added)
+    assert sa.refuse_if_dropped({"autoCompactWindow": "auto"}, m, rw) == []
+    rw = []
+    m, _, skipped = _merge({"autoCompactWindow": 500000}, _ms_tmpl(), HOME, ROOTS, rewritten=rw)
+    assert m["autoCompactWindow"] == 500000 and rw == [] and "/autoCompactWindow (value differs)" in skipped
+    m, _, _ = _merge({"autoCompactWindow": "auto"}, {"modelSettings": {}}, HOME, ROOTS, rewritten=[])
+    assert m["autoCompactWindow"] == "auto"  # the template has no window: nothing to replace it with

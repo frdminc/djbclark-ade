@@ -3,9 +3,12 @@
 Every test builds a throwaway repo directory in tmp_path (no git needed) and runs the real script on it
 with --repo, so the checkout's own CHANGELOG.md and changelog.d/ are never touched.
 """
+import shlex
 import subprocess
 import sys
 from pathlib import Path
+
+import yaml
 
 SCRIPT = Path(__file__).resolve().parent.parent / "bin" / "changelog-fold"
 REPO = SCRIPT.parent.parent
@@ -144,6 +147,31 @@ def test_check_accepts_valid_fragments_without_writing_or_deleting(tmp_path):
     r = run(repo, "--check")
     assert r.returncode == 0, r.stderr
     assert (repo / "CHANGELOG.md").read_text() == before and frags(repo) == ["a.md"]
+
+
+def test_linux_ci_checks_fragments_before_suite_selection_or_setup(tmp_path):
+    workflow = yaml.safe_load((REPO / ".github/workflows/test.yml").read_text())
+    assert workflow["name"] == "Tests"
+    steps = workflow["jobs"]["pytest-linux"]["steps"]
+    checkout = next(i for i, step in enumerate(steps) if step.get("uses", "").startswith("actions/checkout@"))
+    gate = steps[checkout + 1]
+    assert shlex.split(gate["run"]) == ["python3", "bin/changelog-fold", "--check"]
+    assert "if" not in gate and "continue-on-error" not in gate
+    assert any(step.get("id") == "suite" for step in steps[checkout + 2:])
+
+    name = "first-head.md"
+    placeholder = "### Fixed\n\n- validate fragments early (#PR)\n"
+    repo = make_repo(tmp_path, fragments={name: placeholder})
+    path = repo / "changelog.d" / name
+    rejected = run(repo, "--check")
+    assert rejected.returncode == 1 and name in rejected.stderr
+    assert path.read_text() == placeholder
+    stamped = placeholder.replace("(#PR)", "(#42)")
+    path.write_text(stamped)
+    accepted = run(repo, "--check")
+    assert accepted.returncode == 0, accepted.stderr
+    assert path.read_text() == stamped
+    assert (repo / "CHANGELOG.md").read_text() == EXISTING
 
 
 def test_entry_must_end_with_number_on_its_last_wrapped_line(tmp_path):

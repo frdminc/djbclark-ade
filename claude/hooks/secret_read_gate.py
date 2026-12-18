@@ -476,6 +476,16 @@ class Policy:
                 return r.name
         return None
 
+    def denying_rules(self, path: str) -> list:
+        """Every deny rule name a concrete absolute path hits; empty when an allow matches it (issue #1305)."""
+        if any(r.regex.fullmatch(path) for r in self.allow):
+            return []
+        names = []
+        for r in self.deny:
+            if r.name not in names and r.regex.fullmatch(path):
+                names.append(r.name)
+        return names
+
     def pattern_verdict(self, glob_str: str, prefix: str = "", dotfile: bool = True):
         """The deny rule name some path matching the glob (`prefix` taken literally) could hit with no allow covering
         it, or None. `dotfile` applies the shell's hidden-file rule; Grep's ripgrep runs with `--hidden`, so not there."""
@@ -1836,7 +1846,313 @@ def strings(obj):
                 yield s
 
 
-def check_command(ck: Checker, cmd: str, shell_tool: bool = True):
+# ---- ssh key use is not key reading (issue #1305, operator ruling 2026-12-05; docs/secret-deny.md C5) ----------------
+# `ssh -i ~/.ssh/KEY host` hands the key to ssh and never shows it to the agent. The exception below lets a key path
+# through only as the key argument of ssh/scp/sftp/rsync, and only for a command this strict parser fully understands:
+# anything it cannot parse, or cannot prove simple, keeps the ordinary block (fail closed). The key words are replaced
+# by `/dev/null` and the rest of the command is then checked by the ordinary gate, so every other word that names a
+# ~/.ssh path (a copied-out key, a `-E` log, a `-S` control path, a host argument) still blocks.
+SSH_USE_CMDS = ("ssh", "scp", "sftp", "rsync")
+SSH_FLAGS = {"ssh": frozenset("46aCfgKkNnqTtXxYy"), "scp": frozenset("346BCpqrT"), "sftp": frozenset("46aCpq")}
+SSH_VALS = {"ssh": frozenset("BbcDeiJLlmopRW"), "scp": frozenset("ciJloP"), "sftp": frozenset("ciJloP")}
+RSYNC_FLAGS = frozenset("avzhPnrtlpoDuHxcCqWgkSimL")
+RSYNC_LONG = frozenset({"archive", "recursive", "compress", "delete", "dry-run", "progress", "verbose", "partial",
+                        "human-readable", "stats", "itemize-changes", "times", "perms", "links", "update", "checksum",
+                        "quiet"})
+# `-o` keywords the exception accepts (anything else, `Include`, `Match`, `ProxyCommand`, `LocalCommand`, `PKCS11Provider`,
+# `KnownHostsCommand`, ..., refuses it). A keyword that names a path is still checked as a word afterwards.
+SSH_OK_KEYWORDS = frozenset({
+    "identityfile", "identitiesonly", "batchmode", "stricthostkeychecking", "connecttimeout", "connectionattempts",
+    "userknownhostsfile", "port", "user", "hostname", "serveraliveinterval", "serveralivecountmax",
+    "passwordauthentication", "pubkeyauthentication", "preferredauthentications", "compression",
+    "requesttty", "loglevel", "identityagent", "hostkeyalgorithms", "pubkeyacceptedalgorithms",
+    "ciphers", "macs", "kexalgorithms", "tcpkeepalive", "ipqos", "addressfamily", "bindaddress", "hashknownhosts",
+    "verifyhostkeydns", "updatehostkeys", "proxyjump", "kbdinteractiveauthentication", "numberofpasswordprompts"})
+SSH_RAW_BANNED = ("proxycommand", "localcommand", "knownhostscommand", "pkcs11", "securitykey")   # anywhere in the text
+SSH_KEY_RULES = frozenset({"~/.ssh/**", "id_rsa", "id_ecdsa", "id_ed25519", "*.key", "*-key.pem", "*.key.pem",
+                           "privkey*.pem"})   # the deny rules a private key under ~/.ssh may hit, and no other
+SSH_NOT_KEY_PREFIXES = ("config", "known_hosts", "authorized_keys")
+SSH_NOT_KEY_NAMES = ("environment", "rc")
+STRICT_BAD = frozenset(";&|<>()`\\{}*?[]!#\r\n\x00")
+STRICT_REDIR = frozenset({"2>/dev/null", ">/dev/null", "2>&1", "&>/dev/null"})
+KEY_BAD_CHARS = frozenset("$%*?[]{}\\'\"` \t\n\x00;&|<>()!#")
+JUMP_OK = re.compile(r"[A-Za-z0-9_.@:,-]+")
+SSH_OPT = re.compile(r"\s*([A-Za-z0-9]+)\s*(?:=\s*|\s+)(\S.*?)\s*")
+
+
+def _dollar_home(text: str, i: int):
+    """(replacement, next index) for `$HOME` / `${HOME}` at text[i], else None."""
+    if text.startswith("${HOME}", i):
+        end = i + 7
+    elif text.startswith("$HOME", i) and not (text[i + 5:i + 6].isalnum() or text[i + 5:i + 6] == "_"):
+        end = i + 5
+    else:
+        return None
+    if text[end:end + 1] in (":", "["):
+        return None   # `$HOME:a`, `${HOME}[1,-1]` are zsh modifiers, not the plain variable (adversary, 2026-12-05)
+    return os.path.expanduser("~"), end
+
+
+def strict_words(text: str, outer: bool):
+    """The shell words of one simple command, or None when anything is not plainly a word: a metacharacter, glob, brace,
+    backslash, backtick, `!`, `#`, newline, an unterminated quote, any `$` but `$HOME`/`${HOME}` (and those only when
+    `outer`: the text still goes through the shell), or a redirection other than a bare `>/dev/null`, `2>/dev/null`,
+    `2>&1`, `&>/dev/null` (dropped). Quoting is honoured, so `-i"~/.ssh/k"` is one word."""
+    words, val, raw = [], [], []
+    bad = quoted = has = False
+    i, n = 0, len(text)
+
+    def flush():
+        if not has:
+            return True
+        if bad:
+            if quoted or "".join(raw) not in STRICT_REDIR:
+                return False
+        else:
+            words.append("".join(val))
+        return True
+
+    while i < n:
+        c = text[i]
+        if c in " \t":
+            if not flush():
+                return None
+            val, raw, bad, quoted, has = [], [], False, False, False
+            i += 1
+            continue
+        has = True
+        if c == "'":
+            j = text.find("'", i + 1)
+            if j < 0:
+                return None
+            val.append(text[i + 1:j])
+            raw.append(text[i:j + 1])
+            quoted = True
+            i = j + 1
+        elif c == '"':
+            j = i + 1
+            quoted = True
+            raw.append('"')
+            while True:
+                if j >= n:
+                    return None
+                d = text[j]
+                if d == '"':
+                    break
+                if d in "`\\!":
+                    return None
+                if d == "$":
+                    rep = _dollar_home(text, j) if outer else None
+                    if rep is None:
+                        return None
+                    val.append(rep[0])
+                    j = rep[1]
+                    continue
+                val.append(d)
+                j += 1
+            raw.append('"')
+            i = j + 1
+        elif c == "$":
+            rep = _dollar_home(text, i) if outer else None
+            if rep is None:
+                return None
+            val.append(rep[0])
+            raw.append(text[i:rep[1]])
+            i = rep[1]
+        else:
+            if c in STRICT_BAD:
+                bad = True
+            val.append(c)
+            raw.append(c)
+            i += 1
+    if not flush():
+        return None
+    return words
+
+
+def ssh_key_ok(ck: Checker, v: str) -> bool:
+    """True when `v` is plainly one private key file under ~/.ssh: absolute or `~/`, no glob, variable, token or quote,
+    no trailing slash, not a directory, and every spelling of it (as typed, `..` collapsed, realpath of either) lies
+    under the home's .ssh, is not config/known_hosts/authorized_keys, and hits only key deny rules (`~/.ssh/**` among
+    them)."""
+    if not v or len(v) > MAX_TOKEN or v.endswith("/") or any(c in KEY_BAD_CHARS for c in v):
+        return False
+    if not (v.startswith("~/") or v.startswith("/")):
+        return False
+    p = expand_home(v)
+    if not os.path.isabs(p):
+        return False
+    cands = [os.path.normpath(p)]
+    try:
+        cands.append(os.path.realpath(p))
+        cands.append(os.path.realpath(cands[0]))
+    except (OSError, ValueError):
+        return False
+    dirs = [h.rstrip("/") + "/.ssh/" for h in home_forms()]
+    fold = ck.policy.fold
+    for c in cands:
+        key = c.lower() if fold else c
+        if not any(key.startswith(d.lower() if fold else d) for d in dirs):
+            return False
+        base = os.path.basename(key)
+        if base.startswith(SSH_NOT_KEY_PREFIXES) or base in SSH_NOT_KEY_NAMES or os.path.isdir(c):
+            return False
+        names = ck.policy.denying_rules(c)
+        if "~/.ssh/**" not in names or not set(names) <= SSH_KEY_RULES:
+            return False
+    return True
+
+
+def _ssh_opt(ch: str, val: str, keys: list, out: list, prefix: str) -> bool:
+    if ch == "i":
+        keys.append(val)
+        out.extend([prefix, "/dev/null"])
+        return True
+    if ch == "o":
+        m = SSH_OPT.fullmatch(val)
+        if not m:
+            return False
+        kw, v = m.group(1).lower(), m.group(2)
+        if kw not in SSH_OK_KEYWORDS:
+            return False
+        if kw == "identityfile":
+            keys.append(v)
+            out.extend([prefix, "IdentityFile=/dev/null"])
+            return True
+        if kw in ("proxyjump", "hostname", "user") and not (JUMP_OK.fullmatch(v) and not v.startswith("-")):
+            return False
+    elif ch == "J" and not (JUMP_OK.fullmatch(val) and not val.startswith("-")):
+        return False
+    out.extend([prefix, val])
+    return True
+
+
+def _ssh_parse(prog: str, args: list, keys: list, out: list, inner: bool = False) -> bool:
+    """getopt-style walk of ssh/scp/sftp arguments with a closed option table; an unknown option, `--`, an option after
+    the first positional, or (inside rsync's `-e`) any positional refuses. Key arguments go to `keys`."""
+    flags, vals = SSH_FLAGS[prog], SSH_VALS[prog]
+    pos = False
+    i = 0
+    while i < len(args):
+        w = args[i]
+        i += 1
+        if pos or not w.startswith("-") or w == "-":
+            if w.startswith("-") or inner:
+                return False
+            pos = True
+            out.append(w)
+            continue
+        if w == "--":
+            return False
+        j = 1
+        while j < len(w):
+            ch = w[j]
+            if ch in flags:
+                j += 1
+                continue
+            if ch not in vals:
+                return False
+            rest = w[j + 1:]
+            if rest == "":
+                if i >= len(args):
+                    return False
+                rest = args[i]
+                i += 1
+            if not _ssh_opt(ch, rest, keys, out, w[:j + 1]):
+                return False
+            break
+        else:
+            out.append(w)
+    return True
+
+
+def _rsync_parse(args: list, keys: list, out: list) -> bool:
+    pos = False
+    rsh = None
+    i = 0
+    while i < len(args):
+        w = args[i]
+        i += 1
+        if pos or not w.startswith("-") or w == "-":
+            if w.startswith("-"):
+                return False
+            pos = True
+            out.append(w)
+            continue
+        if w.startswith("--"):
+            name, eq, v = w[2:].partition("=")
+            if name == "rsh":
+                if not eq:
+                    if i >= len(args):
+                        return False
+                    v = args[i]
+                    i += 1
+                if rsh is not None:
+                    return False
+                rsh = v
+                continue
+            if eq or name not in RSYNC_LONG:
+                return False
+            out.append(w)
+            continue
+        j = 1
+        while j < len(w):
+            ch = w[j]
+            if ch in RSYNC_FLAGS:
+                j += 1
+                continue
+            if ch != "e" or rsh is not None:
+                return False
+            rsh = w[j + 1:]
+            if rsh == "":
+                if i >= len(args):
+                    return False
+                rsh = args[i]
+                i += 1
+            if j > 1:
+                out.append(w[:j])
+            break
+        else:
+            out.append(w)
+    if rsh is None:
+        return True   # no remote shell program named: no key
+    inner = strict_words(rsh, False)
+    if not inner or os.path.basename(inner[0]) != "ssh":
+        return False
+    if inner[0] != "ssh" and os.path.dirname(inner[0]) not in SAFE_BIN_DIRS:
+        return False
+    sub = []
+    if not _ssh_parse("ssh", inner[1:], keys, sub, inner=True):
+        return False
+    out.extend(["-e", shlex.join([inner[0]] + sub)])
+    return True
+
+
+def ssh_key_use_scrub(ck: Checker, cmd: str):
+    """The command with every ssh key argument replaced by `/dev/null` (plus its whitespace pieces as extra words) when
+    `cmd` is one simple ssh/scp/sftp/rsync command whose key arguments are all private keys under ~/.ssh; else None, and
+    the ordinary check runs on the original text."""
+    if ".ssh" not in cmd.lower():
+        return None
+    low = cmd.lower()
+    if any(b in low for b in SSH_RAW_BANNED):
+        return None
+    words = strict_words(cmd.strip(), True)
+    if not words:
+        return None
+    head = words[0]
+    prog = os.path.basename(head)
+    if prog not in SSH_USE_CMDS or (head != prog and os.path.dirname(head) not in SAFE_BIN_DIRS):
+        return None
+    keys, out = [], []
+    ok = _rsync_parse(words[1:], keys, out) if prog == "rsync" else _ssh_parse(prog, words[1:], keys, out)
+    if not ok or not keys or not all(ssh_key_ok(ck, k) for k in keys):
+        return None
+    pieces = [p for w in out if re.search(r"\s", w) for p in w.split()]
+    return " ".join(shlex.quote(w) for w in [head] + out + pieces)
+
+
+def check_command(ck: Checker, cmd: str, shell_tool: bool = True, ssh_use: bool = True):
     """Patch headers, then every literal word (cheap), then the glob words without `**` (a bounded walk, then their
     pattern), then those with `**` (the costly ones), each glob word within WORD_S under a shared FIRST_PASS_S cap;
     last, set-aside words are retried: pattern-only first, then a real walk with remaining budget when the pattern
@@ -1851,6 +2167,10 @@ def check_command(ck: Checker, cmd: str, shell_tool: bool = True):
     is three commands to Bash), and their headers are checked as well. Only a genuine patch payload (a non-shell tool
     such as Codex `apply_patch`) has its patch regions left out of the shell words, so a patch body that mentions
     `.env` passes there."""
+    if shell_tool and ssh_use:
+        scrubbed = ssh_key_use_scrub(ck, cmd)   # ssh key USE (issue #1305), not a read: see the comment above it
+        if scrubbed is not None:
+            cmd = scrubbed
     if PATCH_BEGIN.search(cmd):
         rest, headers = split_patch(cmd)
         shell = cmd if shell_tool else rest
@@ -1988,7 +2308,7 @@ def check(payload: dict, policy: Policy):
     elif isinstance(cmd, list):
         parts = [p for p in cmd if isinstance(p, str)]
     for part in parts:
-        found = check_command(ck, part, shell_tool=not patch_payload(tool, part))
+        found = check_command(ck, part, shell_tool=not patch_payload(tool, part), ssh_use=isinstance(cmd, str))
         if found:
             return (tool,) + found
     for s in strings({k: v for k, v in ti.items() if k != "command"}):
@@ -2051,6 +2371,11 @@ def main() -> int:
     shown = path if len(path) <= 200 else path[:200] + "..."
     sys.stderr.write("secret-read-gate: blocked %s on %s: deny rule %r in config/secret-deny.toml%s; see %s\n"
                      % (tool, shown.replace("\n", " "), rule, hint.replace("\n", " "), DOC))
+    ti = payload.get("tool_input")
+    cmd = ti.get("command") if isinstance(ti, dict) and tool in SHELL_TOOLS else None
+    if isinstance(cmd, str) and ".ssh" in cmd.lower() and re.search(r"(?:^|[\s;&|(/])(?:ssh|scp|sftp|rsync)(?:\s|$)", cmd):
+        sys.stderr.write("secret-read-gate: to use (not read) an ssh key, see %s C5: a Host entry with IdentityFile in "
+                         "~/.ssh/config, or the narrow `-i KEY` exception\n" % DOC)
     return 2
 
 

@@ -1,0 +1,3 @@
+[pi]
+# Install missing packages on every managed Pi host.
+required_packages = ["npm:@juicesharp/rpiv-ask-user-question"]

@@ -45,7 +45,16 @@ Async jobs (crawl, batch scrape, extract) stay on the backend that created
 them: the router remembers job id -> backend and rewrites absolute `url`/`next`
 links in responses to point back at itself.
 
+Unlimited-only selector (2026-12-04, bin/firecrawl_unlimited.py): a request with `X-Firecrawl-Providers:
+unlimited`, a search body with `"providers": "unlimited"`, or POST /ade/v1/search/unlimited is answered from an
+authorized local FTS5 corpus only, before any backend, fallback or sibling lane. It fails closed: no corpus is a
+503 "no unlimited route", a bad selector or unsupported route or field a 4xx, and nothing carrying a selector or
+under /ade/ is ever forwarded. GET /ade/v1/counters reads per-provider attempts and strict refusals.
+Without the selector nothing changes. docs/firecrawl-unlimited.md.
+
 Environment:
+  FIRECRAWL_ROUTER_UNLIMITED_CORPUS
+                               path to the authorized local FTS5 corpus for the selector (unset: 503)
   FIRECRAWL_SELFHOST_URL       primary base URL (required)
   FIRECRAWL_SELFHOST_API_KEY   primary bearer token (optional)
   FIRECRAWL_FALLBACK_URL       fallback base URL (default https://api.firecrawl.dev)
@@ -183,7 +192,12 @@ def _load_sanitize_module():
     return _load_sibling_module("firecrawl_sanitize", "firecrawl_sanitize.py")
 
 
+def _load_unlimited_module():
+    return _load_sibling_module("firecrawl_unlimited", "firecrawl_unlimited.py")
+
+
 _MIT_BRIDGE_MOD = _load_mit_bridge_module()
+_UNLIMITED_MOD = _load_unlimited_module()
 _OA_FALLBACK_MOD = _load_oa_fallback_module()
 _WILEY_TDM_MOD = _load_wiley_tdm_module()
 _SANITIZE_MOD = _load_sanitize_module()
@@ -733,7 +747,11 @@ class Router:
                  token: str = "", log=sys.stderr, extractor: Extractor | None = None,
                  search_timeout: float = 35.0, mit_bridge=None, oa_fallback=None,
                  wiley_tdm=None, sanitize: bool = True,
-                 no_cloud_llm_hosts: frozenset[str] = DEFAULT_NO_CLOUD_LLM_HOSTS):
+                 no_cloud_llm_hosts: frozenset[str] = DEFAULT_NO_CLOUD_LLM_HOSTS, unlimited=None):
+        # Strict "unlimited" selector (bin/firecrawl_unlimited.py). Always present when the module loads, so a
+        # selector-bearing request is refused or served locally even on a router built without a corpus.
+        self.unlimited = unlimited if unlimited is not None else (
+            _UNLIMITED_MOD.Unlimited("") if _UNLIMITED_MOD is not None else None)
         self.extractor = extractor
         if extractor:
             extractor.log = log
@@ -811,7 +829,34 @@ class Router:
             reply.body = json.dumps(doc).encode()
         return reply
 
+    def _selector_requested(self, path: str, headers: dict, body: bytes | None) -> bool:
+        if _UNLIMITED_MOD is not None:
+            return _UNLIMITED_MOD.selector_state(headers, path, body)[0] or \
+                _UNLIMITED_MOD.is_ade_route(path)
+        # Module missing: still fail closed on anything that could carry the selector (over-matching is fine).
+        raw = path.lower()
+        for _ in range(4):
+            raw = urllib.parse.unquote(raw).replace("\\", "/")
+        return ("/ade" in raw or any(k.lower() == "x-firecrawl-providers" for k in headers)
+                or ("search" in raw and (b"providers" in (body or b"").lower() or b"\\u" in (body or b"").lower())))
+
+    def _handle_unlimited(self, method: str, path: str, headers: dict, body: bytes | None) -> tuple[Reply, str]:
+        """Strict mode: answered locally, before any backend, cache or sibling lane can be reached."""
+        t0 = time.monotonic()
+        if self.unlimited is None:
+            reply = Reply(503, {"Content-Type": "application/json", "X-Firecrawl-Provider-Policy": "unlimited"},
+                          b'{"success":false,"code":"no_unlimited_route","error":"no unlimited route: selector module unavailable"}')
+        else:
+            status, hdrs, data = self.unlimited.handle(method, path, headers, body)
+            reply = Reply(status, hdrs, data)
+            if status == 200 and _UNLIMITED_MOD.canonical_route(path) != _UNLIMITED_MOD.COUNTERS_ROUTE:
+                reply = self._apply_sanitize("/v2/search", reply)
+        self._log(method, path, "local-unlimited", reply, t0, "strict")
+        return reply, "local-unlimited"
+
     def handle(self, method: str, path: str, headers: dict, body: bytes | None) -> tuple[Reply, str]:
+        if self._selector_requested(path, headers, body):
+            return self._handle_unlimited(method, path, headers, body)
         if self.extractor and method == "POST" and path.split("?", 1)[0].rstrip("/").lower().endswith("/scrape"):
             try:
                 doc = json.loads(body or b"{}")
@@ -963,9 +1008,11 @@ class Router:
         owner = self.owner(path)
         if owner is not None:
             b = self.backend(owner)
+            self._count_attempt(b.name)
             reply = self.rewrite(call(b, method, path, headers, body, timeout), b.name)
             self._log(method, path, b.name, reply, t0, "job owner")
             return reply, b.name
+        self._count_attempt("primary")
         first = call(self.primary, method, path, headers, body, timeout)
         reason = fallback_reason(path, first)
         bridge_log_note = ""
@@ -1051,6 +1098,7 @@ class Router:
                 note = f"{note}; {joined}" if note else joined
             self._log(method, path, "primary", first, t0, note)
             return self.rewrite(first, "primary"), "primary"
+        self._count_attempt("fallback")
         second = call(self.fallback, method, path, headers, body, timeout)
         if 200 <= second.status < 300 or first.status == 0:
             joined = "; ".join(extra_notes)
@@ -1062,6 +1110,11 @@ class Router:
             note = f"{note}; {'; '.join(extra_notes)}"
         self._log(method, path, "primary", first, t0, note)
         return self.rewrite(first, "primary"), "primary"
+
+    def _count_attempt(self, backend_name: str) -> None:
+        """Default-mode attempt counter per provider (counts only; changes no routing)."""
+        if self.unlimited is not None and _UNLIMITED_MOD is not None:
+            self.unlimited.counters.attempt(_UNLIMITED_MOD.BACKEND_PROVIDER.get(backend_name, backend_name))
 
     def _log(self, method, path, backend, reply, t0, note) -> None:
         status = reply.status or "ERR"
@@ -1102,7 +1155,13 @@ def make_handler(router: Router):
                 self._send(400, {"Content-Type": "application/json"},
                            b'{"success":false,"error":"firecrawl-router: request target must start with /"}')
                 return
-            reply, backend = router.handle(self.command, self.path, dict(self.headers), body)
+            hdrs_in = dict(self.headers)
+            # A repeated selector header collapses in dict(); rejoin so the strict check sees the repeat.
+            sel = self.headers.get_all("X-Firecrawl-Providers") or []
+            if sel:
+                hdrs_in = {k: v for k, v in hdrs_in.items() if k.lower() != "x-firecrawl-providers"}
+                hdrs_in["X-Firecrawl-Providers"] = ", ".join(sel)
+            reply, backend = router.handle(self.command, self.path, hdrs_in, body)
             if reply.status == 0:
                 self._send(502, {"Content-Type": "application/json"},
                            json.dumps({"success": False, "error": f"firecrawl-router: {reply.error}"}).encode())
@@ -1196,7 +1255,8 @@ def build_router(env, token: str) -> Router:
     return Router(primary, fallback, float(env.get("FIRECRAWL_ROUTER_TIMEOUT") or 120), token,
                   extractor=build_extractor(env), search_timeout=search_timeout,
                   mit_bridge=mit_bridge, oa_fallback=oa_fallback, wiley_tdm=wiley_tdm,
-                  sanitize=sanitize, no_cloud_llm_hosts=no_cloud_llm_hosts)
+                  sanitize=sanitize, no_cloud_llm_hosts=no_cloud_llm_hosts,
+                  unlimited=_UNLIMITED_MOD.build_unlimited(env) if _UNLIMITED_MOD is not None else None)
 
 
 def serve(router: Router, listen: str, require_loopback: bool = False) -> http.server.ThreadingHTTPServer:

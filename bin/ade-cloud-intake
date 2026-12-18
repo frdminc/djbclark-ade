@@ -1,0 +1,129 @@
+#!/usr/bin/env -S python3 -I -B
+"""ade-cloud-intake — Mac-side S9 verify-before-parse cloud intake diode.
+
+Commands:
+  register-session --session-id ID --lead-id UUID [--ttl S] [--challenge STR]
+  handle-hello     --file PATH [--sessions-file PATH] [--session-keys PATH]
+  handle-message   --file PATH --expected-to ID [--session-id ID] [--no-wake]
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import ade_cloud_inbox as inbox  # noqa: E402
+import ade_cloud_intake as intake  # noqa: E402
+
+EXIT_OK = 0
+EXIT_FAIL = 1
+EXIT_USAGE = 2
+
+
+def _emit(obj: dict, code: int = EXIT_OK) -> int:
+    sys.stdout.write(json.dumps(obj, indent=2, sort_keys=True, ensure_ascii=True) + "\n")
+    return code
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="ade-cloud-intake", description="S9 Mac-side cloud intake diode.")
+    p.add_argument("--sessions-file", type=Path, default=None)
+    p.add_argument("--inbox-db", type=Path, default=None)
+    p.add_argument("--static-keys", type=Path, default=None)
+    p.add_argument("--session-keys", type=Path, default=None)
+    p.add_argument("--audit-log", type=Path, default=None)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    p_reg = sub.add_parser("register-session", help="pre-register a cloud session with PoP challenge and bound lead")
+    p_reg.add_argument("--session-id", required=True)
+    p_reg.add_argument("--lead-id", required=True)
+    p_reg.add_argument("--ttl", type=int, default=14400)
+    p_reg.add_argument("--challenge", default=None)
+    p_reg.add_argument("--challenge-file", type=Path, default=None)
+    p_reg.add_argument("--challenge-stdin", action="store_true")
+    p_reg.add_argument("--now", type=int, default=None)
+
+    p_hello = sub.add_parser("handle-hello", help="verify PoP hello and bind ephemeral cloud session key")
+    p_hello.add_argument("--file", type=Path, required=True)
+    p_hello.add_argument("--now", type=int, default=None)
+
+    p_msg = sub.add_parser("handle-message", help="verify, atomically persist, and emit gated payload-free wake")
+    p_msg.add_argument("--file", type=Path, required=True)
+    p_msg.add_argument("--expected-to", required=True)
+    p_msg.add_argument("--expected-inbox", default=None)
+    p_msg.add_argument("--session-id", required=True)
+    p_msg.add_argument("--transport", choices=sorted(inbox.ALLOWED_TRANSPORTS), default="nats-wss")
+    p_msg.add_argument("--no-wake", action="store_true")
+    p_msg.add_argument(
+        "--allow-best-effort-wake",
+        action="store_true",
+        help="opt in to client-side pre-check wake (deferred by default pending daemon conditional-send RPC)",
+    )
+    p_msg.add_argument("--now", type=int, default=None)
+
+    try:
+        a = p.parse_args(argv)
+    except SystemExit as exc:
+        return EXIT_USAGE if exc.code else EXIT_OK
+
+    try:
+        if a.cmd == "register-session":
+            chal = a.challenge
+            if sum(bool(x) for x in (a.challenge, a.challenge_file, a.challenge_stdin)) > 1:
+                raise intake.CloudIntakeError("pass at most one of --challenge, --challenge-file, or --challenge-stdin")
+            if a.challenge_file is not None:
+                chal = a.challenge_file.read_text(encoding="utf-8").strip()
+            elif a.challenge_stdin:
+                chal = sys.stdin.read().strip()
+            res = intake.register_session(
+                session_id=a.session_id,
+                lead_id=a.lead_id,
+                ttl_sec=a.ttl,
+                challenge=chal,
+                sessions_file=a.sessions_file,
+                session_db=a.session_keys,
+                now_epoch=a.now,
+            )
+            return _emit(res, EXIT_OK)
+
+        if a.cmd == "handle-hello":
+            raw = a.file.read_text(encoding="utf-8")
+            res = intake.handle_hello(
+                raw,
+                sessions_file=a.sessions_file,
+                session_db=a.session_keys,
+                now_epoch=a.now,
+            )
+            return _emit(res, EXIT_OK)
+
+        if a.cmd == "handle-message":
+            raw = a.file.read_text(encoding="utf-8")
+            ok, res = intake.handle_inbound_message(
+                raw,
+                expected_to=a.expected_to,
+                expected_inbox=a.expected_inbox,
+                session_id=a.session_id,
+                transport=a.transport,
+                wake_lead=not a.no_wake,
+                allow_best_effort_wake=a.allow_best_effort_wake,
+                sessions_file=a.sessions_file,
+                inbox_db=a.inbox_db,
+                static_path=a.static_keys,
+                session_db=a.session_keys,
+                audit_log=a.audit_log,
+                now_epoch=a.now,
+            )
+            return _emit(res, EXIT_OK if ok else EXIT_FAIL)
+    except (intake.CloudIntakeError, inbox.CloudInboxError, OSError, UnicodeDecodeError) as exc:
+        return _emit({"ok": False, "error": str(exc)}, EXIT_USAGE)
+
+    return EXIT_USAGE
+
+
+if __name__ == "__main__":
+    sys.exit(main())

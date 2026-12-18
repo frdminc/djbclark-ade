@@ -23,7 +23,7 @@ Mechanism (verified against Paseo CLI & daemon on 2026-11-24):
   7. Un-archives without sending a prompt via `paseo agent reload --json -- ID` (daemon `refresh_agent_request` ->
      `unarchiveAgentState` + session reload from persistence), then polls `paseo agent inspect ID --json` until
      `Archived: false` (up to `--timeout`, default 15s) to prove it live before exiting 0 (exit 1 on failure/timeout).
-  8. When `--message TEXT` is passed, delivers it via `paseo send --json --no-wait -- ID TEXT` only after live proof.
+  8. When `--message TEXT` is passed, delivers it via `paseo send --json --no-wait --behavior queue -- ID TEXT` only after live proof.
 
 Exit codes:
   0  Revived and proven live, already live (idempotent), or `--dry-run` authorized
@@ -141,7 +141,7 @@ def paseo_reload(paseo: str = "paseo", timeout: float = 30.0) -> Callable[[str],
 
 
 def paseo_send_message(paseo: str = "paseo", timeout: float = 30.0) -> Callable[[str, str], str]:
-    """Deliver a post-revive message via `paseo send --json --no-wait -- ID TEXT` (argv list, never shell=True).
+    """Deliver a post-revive message via `paseo send --json --no-wait --behavior queue -- ID TEXT` (argv list, never shell=True).
 
     Accepts only `(rc == 0 and status in ("sent", "completed", "queued"))` or `(rc == 5 and status == "queued")`,
     returning the parsed delivery status string so callers can distinguish queued (ack still required) from sent.
@@ -151,7 +151,7 @@ def paseo_send_message(paseo: str = "paseo", timeout: float = 30.0) -> Callable[
     def _send(ident: str, text: str) -> str:
         try:
             proc = subprocess.run(
-                [paseo, "send", "--json", "--no-wait", "--", ident, text],
+                [paseo, "send", "--json", "--no-wait", "--behavior", "queue", "--", ident, text],
                 capture_output=True,
                 text=True,
                 timeout=cmd_timeout,

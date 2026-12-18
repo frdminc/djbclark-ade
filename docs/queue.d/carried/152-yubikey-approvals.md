@@ -1,0 +1,5 @@
+---
+id: 152
+status: open
+---
+**YubiKey approvals for agent actions** (operator, 2026-12-06; queued for AFTER the Apple smart-card/`pam_u2f` `sudo` path is proven live and the `sudo-ask grant` factor log exists): sign `ade-sign-approval` single-use approvals (item-24, [docs/signed-agent-message.md](signed-agent-message.md)) with an `ed25519-sk` key so a touch proves a human approved one named action; needs a design pass because the security-key signature format (flags + counter) differs from the plain Ed25519 path in `lib/ade-sign/`; also check git commit signing and push with `ed25519-sk` and whether Apple's `ssh` has the sk provider. A separate, opt-in "key present" window mode (root helper checks the key's serial, unplug revokes, 24 h cap) was weighed and **not recommended** (plugged-in equals NOPASSWD for every same-user agent; the 5C Nano stays inserted). Adversary findings to carry to the pam_u2f rollout: `/usr/local/lib` is user-owned (use a root-owned module dir and `authfile=/etc/u2f_mappings`). `/private/etc/SmartcardLogin.plist` and `/Library/Preferences/com.apple.security.smartcard` are protected in both denylists (PR #1389 and site PR #360).

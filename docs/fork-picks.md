@@ -32,7 +32,11 @@ a pick's `component` is an enrolled component and to find the component's `upstr
 
 Build numbering (operator, 2026-11-22): build 1 is the installed 0.17.1 cutover; the next build is 2.
 
-`carried` means "re-apply on every rebase onto newer upstream until upstream merges it". `queued` and `carried`
+`carried` means "re-apply on every rebase onto newer upstream until upstream merges it".
+For each listed platform, its earliest target build number is the starting build: target-filtered
+`list` and `apply` include the pick in that build and every later numbered build. Other platforms
+are excluded. `queued` and historical statuses retain exact target matching. Holds and trial
+requirements still apply; mark a carried pick `upstreamed` or `dropped` to stop carrying it. `queued` and `carried`
 are the **active** statuses: `list` (default), `apply` and `check-upstream` include them; the other statuses are history.
 
 ## Commands
@@ -49,11 +53,12 @@ bin/ade-fork-picks check-upstream [--component C] [--json]
 **list**: active entries by default; `--status` takes `queued`, `carried`, `landed` (any landed), `landed:N`,
 `landed:main`, `upstreamed`, `dropped` or `all`. Trial and hold entries are marked.
 
-**apply**: cherry-picks the active entries whose targets include T, in `order`, onto the branch checked out in WT, with
+**apply**: cherry-picks the active entries whose targets match T, in `order`, onto the branch checked out in WT, with
 `git cherry-pick -x`.
 
 - Refuses (exit 1, nothing changed) when WT is a dirty tree (untracked files count), is mid merge, rebase,
-  cherry-pick, revert or bisect, has a detached HEAD, or is a primary checkout rather than a linked worktree.
+  cherry-pick, revert or bisect, or has a detached HEAD. Use a linked worktree or a registered CoW pasture
+  with your own active ADE claim. An active claim on a linked worktree must also authorize the caller.
 - Fetches each entry's commit, branch or PR head from its repo with `git -C WT fetch` (timeout 600), into WT's object
   store only; no ref is created. Everything (each entry and the component's upstream tip) is fetched and every `expected_head` is checked before any commit is applied.
 - A **branch or PR entry** means the commits on its tip that are not on WT's HEAD (`HEAD..tip`, oldest first, merge
@@ -93,8 +98,9 @@ bin/ade-fork-picks check-upstream [--component C] [--json]
 
 **mark**: edits one entry's `status` line in the registry (a line-level edit; comments, order and other lines are
 untouched; `--note` appends to `notes`; control, format and line-separator characters are refused). The result is re-parsed and compared so nothing else can change. It refuses
-(exit 1) when the registry's repository checkout is a primary checkout, or the file is not in a git work tree: edit in
-a worktree and go through a PR (AGENTS.md order 9). The write is atomic (temp file beside, then `os.replace`).
+(exit 1) outside a linked worktree or a registered CoW pasture with your own active claim. It checks any active
+linked-worktree claim against the caller before writing. Make the change through a PR (AGENTS.md order 9).
+The write is atomic (temp file beside, then `os.replace`).
 
 **check-upstream**: read-only towards the registry. For each active entry:
 
@@ -124,7 +130,7 @@ reports; dropping an entry is `mark ID --status dropped|upstreamed` in a worktre
 | Code | Meaning |
 |---|---|
 | 0 | ok (apply: all applied or already present; check-upstream: no candidates) |
-| 1 | refused: a precondition failed (dirty or primary workspace, primary-checkout registry); nothing changed |
+| 1 | refused: a precondition failed (dirty or unclaimed primary workspace, unclaimed primary-checkout registry); nothing changed |
 | 2 | error: invalid registry, bad usage, fetch or tool failure, timeout; check-upstream with any check error (its JSON still lists candidates) |
 | 3 | apply stopped: a conflict (aborted, tree clean) or `head-moved` |
 | 4 | check-upstream found drop candidates |
@@ -133,7 +139,8 @@ reports; dropping an entry is `mark ID --status dropped|upstreamed` in a worktre
 
 Argv lists only (no `shell=True`); every network command has a timeout (600 s); `GIT_TERMINAL_PROMPT=0` and no
 credential in a registry URL; fetch only, never push; the registry is changed only by `mark`, atomically, and only in a
-linked worktree; `apply` only into a clean linked worktree on a branch; no `git stash`.
+linked worktree or registered CoW pasture that meets the claim checks above. `apply` also requires a clean tree on
+a branch. CoW provenance comes from the exact workspace path in Cow's local registry (`~/.cow/state.json`).
 
 Tests: `tests/test_ade_fork_picks.py` (temp git repos mapped to the GitHub URLs with `url.<path>.insteadOf`; `gh`
 stubbed; no network).

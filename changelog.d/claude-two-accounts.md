@@ -1,0 +1,6 @@
+### Fixed
+- With two Claude subscriptions behind one aiuse `pool_id` (a $200 Max 20x and a $20 Pro), `route_agent` no longer lets the other account's reading set the `claude` pool: only the live login's account (`oauthAccount.emailAddress` of `~/.claude.json`, cross-checked against cswap's `sequence.json`; a disagreement is unknown) funds a default launch, the rest are listed as `other_accounts`; an unknown active account keeps the old fail-closed fold (`bin/route_agent.py`, `tests/test_two_claude_accounts.py`) (#1313).
+- A tighter Paseo reading no longer strips the aiuse row's account identity, price-scaled floor and `other_accounts` when `_merge_pool` folds the two, and the reminder's `basis` names an explicit `[pools.ID]` override instead of `floor_percent` when it replaced the lines (`bin/route_agent.py`, `bin/quota_nudge.py`) (#1313).
+
+### Changed
+- `bin/quota_nudge.py` wrap-up lines are per account: derived from aiuse's price-scaled `floor_percent` (`config/quota-advisory.toml` `critical_floor_multiple` / `conserve_floor_multiple`: Max 5/15, Pro 20/60 percent left), with the global 10/30 as the fallback and an explicit `[pools.ID]` override still winning; the reminder names the account, binding window and lines (`docs/quota-advisory.md`, `docs/model-routing.md`, `skills/model-routing/SKILL.md`) (#1313).

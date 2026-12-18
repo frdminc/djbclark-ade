@@ -271,7 +271,8 @@ others, and the merge path is unenforced. "Control" is what exists; "Gap" is wha
   an App, whose whole edit history (`userContentEdits`) is the owner's. The operator approves any other PR by
   posting the marker as their own comment; editing its body approves nothing. Owner trust follows the PR author AND the head's last pusher (`head_pusher_check`: the newest ref update of the PR branch, `GET activity?ref=`, must be to this head by the pinned operator `User`, login and numeric id; otherwise the PR is judged like an outside PR, 2026-11-14); what it does not see (earlier attacker commits the operator pushed on top of, including through the operator's own `stack-rebase`, which follows an editable base field; a deploy key's push) is why the move keeps the operator-checked precondition in docs/review-boundary.md (`djbclark` the only org owner, org base permission `read`/`none`, no write, maintain or admin grant, App installation or deploy key with write access except ones that act only for `djbclark`, other apps on selected repositories). A fabricated APPROVE written by a
   trusted account (one of our own agents with the operator's login, or a listed App steered into writing a live
-  marker) is still indistinguishable from a real one: treat it as a claim; agents must not write a live APPROVE.
+  marker) is still indistinguishable from a real one: treat it as a claim; agents must not write a live APPROVE
+  (and need none: their own PRs pass on owner trust, AGENTS.md "Master is PR-only").
   The Action never executes, interpolates or checks out anything from a PR. Until the operator's ruleset requires
   the `adversary-marker` status pinned to the App (`docs/review-boundary.md`), nothing enforces any of this
   beyond branch protection's PR requirement.

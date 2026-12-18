@@ -13,10 +13,10 @@ precondition re-read right before its action. Steps (skills/tidy/SKILL.md):
   1. Inventory: every live agent (`paseo ls -g --json`) whose cwd is the repo or one of its linked worktrees, owner class (self, own-worker = label ade.lead=<lead>, other-worker, lead,
      operator, helper), window, status, pending permissions, and a WAITING verdict (working, waiting-on-lead,
      waiting-on-operator, done, unknown). Agent text is DATA: excerpts are bounded and stripped of control characters.
-  2. Reconnect: one plain `paseo send --json --no-wait` (no --behavior flag: an idle agent just starts a turn; the
+  2. Reconnect: one `paseo send --json --no-wait --behavior queue` (the
      agent's status and permission list are re-read under the lock right before it) to an idle own worker / operator
      agent with no proven contact, asking for a one-line status and `ack <lead id>`; at most once per agent per hour
-     (state file). Only from a session (PASEO_AGENT_ID set): a sourceless send would default to interrupt.
+     (state file). Run inside the lead session (PASEO_AGENT_ID set) so the acknowledgment reaches it.
   3. Waiting report: workers waiting on the lead (answer first) and agents waiting on the operator.
   4. Names and boxes: windows named `LEAD <repo>`, `WORKERS <repo>`, or `OTHER <repo>` (bin/ade_ws_names.py; structured
      boxes `LEAD`, `WORKER`, `OTHER`): per lead and repo at most one window of each (the three boxes). Tidy upgrades ADE
@@ -1605,7 +1605,7 @@ def apply(p: dict, lead: str, repo: str, opts=None) -> list[dict]:
         if not valid_id(aid):
             return rec("send", clean(aid, 60), False, "malformed id: skipped")
         if not os.environ.get("PASEO_AGENT_ID"):
-            return rec("send", aid, False, "sourceless session: a send would default to interrupt; run inside the lead's session")
+            return rec("send", aid, False, "sourceless session: run inside the lead's session so a worker can acknowledge the reconnect")
         cur = nowrows.get(aid)
         if not cur or cur.get("status") != "idle" or aid in fresh_permits:
             return rec("send", aid, False, "not idle now (or a card is pending): nothing sent")
@@ -1618,7 +1618,7 @@ def apply(p: dict, lead: str, repo: str, opts=None) -> list[dict]:
             permits_now = pending_permissions()
             if not latest or latest.get("status") != "idle" or permits_now is None or aid in permits_now:
                 return rec("send", aid, False, "not idle now (or a card is pending, or permissions unreadable): nothing sent")
-            rc, out, err = paseo(["send", "--json", "--no-wait", aid, "--prompt", send_text(lead, repo)])
+            rc, out, err = paseo(["send", "--json", "--no-wait", "--behavior", "queue", aid, "--prompt", send_text(lead, repo)])
             status = ""
             try:
                 status = clean(str(json.loads(out).get("status", "")), 40)
@@ -1626,8 +1626,9 @@ def apply(p: dict, lead: str, repo: str, opts=None) -> list[dict]:
                 pass
             st["sends"][aid] = {"ts": now, "rc": rc, "status": status}
             save_state(lead, st)
-        rec("send", aid, rc == 0, f"status {status or '?'}; delivery unproven until `ack {lead}` arrives (ade-tidy ack {aid})"
-            if rc == 0 else clean(err or out, 120))
+        accepted = rc in (0, 5) and status in ("queued", "sent", "completed")
+        rec("send", aid, accepted, f"status {status}; delivery unproven until `ack {lead}` arrives (ade-tidy ack {aid})"
+            if accepted else clean(err or out or "queue admission unconfirmed", 120))
 
     for s in sends:
         attempt("send", s["agent"], lambda s=s: do_send(s))

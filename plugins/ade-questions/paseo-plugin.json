@@ -1,0 +1,9 @@
+{
+  "id": "ade-questions",
+  "name": "ADE central questions (Phase 1a no-action pilot)",
+  "description": "One central, non-modal inbox for agent questions: non-blocking enqueue (single or batch), a private SQLite ledger, Tier A fail-closed settlement and a repeatable owner read/ack. Phase 1a settles informational questions only (authorizes: []).",
+  "version": "0.1.0",
+  "requirements": {
+    "paseo": ">=0.21.0"
+  }
+}

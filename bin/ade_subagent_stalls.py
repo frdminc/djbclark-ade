@@ -23,8 +23,10 @@ A pending tool call is not a stall: when the last message is an assistant `tool_
 cap) or the call's own `timeout` plus 5 minutes, whichever is longer.
 
 Notify mode only pings (`hermes-ping`) and, for a parent that is a live IDLE Paseo agent, sends it one resume instruction through the ADE
-send guard shim (`paseo send --json --no-wait -- <id>`; the shim redirects a handed-off parent, docs/archived-send-guard.md). It never resumes,
-restarts, archives or kills anything. Per stall, each action repeats at most once per `repeat_h` (6 h) and at most `max_notices` (2) times in
+send guard shim (`paseo send --json --no-wait --behavior queue -- <id>`; the shim redirects a handed-off parent, docs/archived-send-guard.md). It never resumes,
+restarts, archives or kills anything itself; the parent, told, does the resuming. Each stall has a class (2026-12-05, issue 1297): an
+API-error ending (credits, quota, login) and a second stall after a resume notice are never sent one, a resume notice goes out at most once
+per agent id (the `resumed` record in seen.json, kept 14 days), and every decision is one line in `<state>/stall-audit.jsonl`. Per stall, each action repeats at most once per `repeat_h` (6 h) and at most `max_notices` (2) times in
 all; `max_pings` caps pings and sends per run, repeats included. The state is `<state>/seen.json`, written atomically under a lock. Both tools are called by the absolute paths in `Config`: nothing
 here looks at PATH, and no function reads the real home unless `Config.home` is it.
 """
@@ -73,6 +75,48 @@ REPORT_LABEL = re.compile(r"(?im)^[ \t>]{0,6}(?:(?:[A-Za-z]?\d+[a-z]?[.)]|[-*])[
                           + _LEFT + _PATH + _END)
 ANY_REPORT_PATH = re.compile(_LEFT + _PATH + _END)
 
+# Stall classes (2026-12-05, operator ruling on issue 1297 finding 4: classify, and gate the resume notice by class).
+CLASS_PROGRESS = "progress-stop"      # the transcript went silent: a killed tool, a lost turn, a pending call past its grace
+CLASS_INFRA = "infra-kill"            # the last tool result reports a kill exit code: the process was killed, not the work wrong
+CLASS_API = "api-error-quota"         # Claude Code's synthetic API-error ending (credits, quota, authentication): never resumed
+CLASS_WORK = "work-failure"           # it stalled again after a resume notice was sent for it: the operator decides, no second resume
+RESUMABLE_CLASSES = frozenset({CLASS_PROGRESS, CLASS_INFRA})
+INFRA_EXIT_CODES = frozenset({137, 144})            # SIGKILL, and the code of the 2026-11-22 kill (docs/subagent-stalls.md)
+EXIT_CODE_RE = re.compile(r"\s*Exit code (\d{1,3})\b")
+RESUMED_KEEP_S = 14 * 86400.0                       # how long the once-per-agent resume record is kept
+MAX_COMMAND_SHOWN = 160
+MAX_CALL_LOOKBACK = 40       # records read back from the final tool results to find the calls that produced them
+# A last shell command that may have had an outward effect before it died: the resume notice tells the parent to check first.
+SIDE_EFFECT_RE = re.compile(
+    r"(?P<git_push>\bgit\s+(?:\S+\s+)*?push\b)"
+    r"|(?P<gh_write>\bgh\s+(?:pr|issue|release|repo|label|secret|workflow|run)\s+(?:create|merge|comment|edit|close|reopen|delete|review|ready|rerun|cancel|set)\b)"
+    r"|(?P<gh_api_write>\bgh\s+api\b.*(?:-X\s*|--method[\s=]+)(?:POST|PATCH|PUT|DELETE)\b|\bgh\s+api\b.*\s-[fF]\s)"
+    r"|(?P<paseo_write>\bpaseo\s+(?:send|run|agent\s+(?:archive|stop|update))\b)"
+    r"|(?P<sudo>\bsudo\b)"
+    r"|(?P<curl_write>\bcurl\b.*(?:-X\s*|--request[\s=]+)(?:POST|PATCH|PUT|DELETE)\b)",
+    re.IGNORECASE)
+# The words a notice may use for a side effect. The command itself is model-written transcript text (it can carry what an untrusted
+# PR or page put in the sub-agent's context), so it never enters a message to the parent or the operator: only one of these fixed
+# labels does (Cursor security review on PR 1307). The command, on one line and cut to MAX_COMMAND_SHOWN characters, stays in
+# `--json` (`last_command`) for a person who looks.
+SIDE_EFFECT_LABEL = {"git_push": "git push", "gh_write": "a gh write", "gh_api_write": "a gh api write",
+                     "paseo_write": "a paseo send, run or agent change", "sudo": "sudo", "curl_write": "a curl write"}
+
+
+CONTINUATION_RE = re.compile(r"\\\r?\n")
+
+
+def _one_line(command: str) -> str:
+    """`command` as one line: backslash-newline continuations joined (so `gh api ... \\` + `-X POST` is judged as one call) and every
+    other run of whitespace, newlines included, folded to one space."""
+    return " ".join(CONTINUATION_RE.sub(" ", command).split())
+
+
+def side_effect_label(command: str | None) -> str | None:
+    """The fixed label of the first side-effect pattern `command` matches, or None."""
+    m = SIDE_EFFECT_RE.search(CONTINUATION_RE.sub(" ", command or ""))
+    return SIDE_EFFECT_LABEL.get(m.lastgroup or "") if m else None
+
 
 class StallError(Exception):
     """A usage or environment error: exit 2."""
@@ -103,6 +147,7 @@ class Config:
     paseo_url: str | None = None           # optional explicit Paseo loopback daemon URL (ADE_PASEO_URL / --daemon-url)
     paseo_client: Any = None               # optional injected PaseoClient (for offline tests)
     use_daemon: bool = False               # True: use loopback daemon API (zero subprocesses) for inspect & send-guard probes
+    resume_send: bool = True               # False (--no-resume-send): never send a parent a resume notice; pings only
 
 
 def make_config(home: Path, **over: Any) -> Config:
@@ -322,6 +367,40 @@ def link_stub(stub: Stub, transcripts: list[Transcript], prompts: dict[Path, Any
 class LastMessage:
     kind: str                 # final | tool_pending | api_error | assistant | user
     tool_timeout_min: float | None = None
+    exit_code: int | None = None        # a `user` tool result that starts "Exit code N"
+    command: str | None = None          # the Bash command of the last tool call (pending, or the one whose result is last)
+    side_label: str | None = None       # the fixed side-effect label of that command, judged on its whole text
+
+
+def _tool_results(content: Any) -> list[tuple[str | None, int | None]]:
+    """(tool_use_id, exit code) of each tool_result block; the code is read from the first text of the block ("Exit code 137 ...")."""
+    out: list[tuple[str | None, int | None]] = []
+    if not isinstance(content, list):
+        return out
+    for block in content:
+        if not isinstance(block, dict) or block.get("type") != "tool_result":
+            continue
+        inner = block.get("content")
+        text = inner if isinstance(inner, str) else next(
+            (b.get("text") for b in inner if isinstance(b, dict) and isinstance(b.get("text"), str)), None) if isinstance(inner, list) else None
+        m = EXIT_CODE_RE.match(text[:200]) if isinstance(text, str) else None
+        tid = block.get("tool_use_id")
+        out.append((tid if isinstance(tid, str) else None, int(m.group(1)) if m else None))
+    return out
+
+
+
+
+def _bash_command(calls: list[dict]) -> tuple[str | None, str | None]:
+    """(command shown, side-effect label) for the Bash calls in `calls`: the first whose whole text matches a side-effect pattern (so a
+    finished `git push` beside a later call, or on a later line, is not missed), else the last. Continuation lines are joined before
+    matching. The command is shown on one line cut to MAX_COMMAND_SHOWN characters (in --json only); the label is one of
+    SIDE_EFFECT_LABEL's fixed words."""
+    cmds = [c["input"]["command"] for c in calls
+            if c.get("name") == "Bash" and isinstance(c.get("input"), dict) and isinstance(c["input"].get("command"), str)]
+    hit = next((c for c in cmds if SIDE_EFFECT_RE.search(CONTINUATION_RE.sub(" ", c))), None)
+    chosen = hit if hit is not None else (cmds[-1] if cmds else None)
+    return (_one_line(chosen)[:MAX_COMMAND_SHOWN] if chosen is not None else None), side_effect_label(hit)
 
 
 def _reverse_lines(path: Path):
@@ -354,7 +433,13 @@ def _reverse_lines(path: Path):
 
 def last_message(path: Path) -> LastMessage | None:
     """Classify the last user/assistant record (attachments, api-request and other bookkeeping records are not messages).
-    None when the file cannot be read or holds no message record within the tail cap."""
+    None when the file cannot be read or holds no message record within the tail cap. A final tool result is `user`, with the exit
+    code it reports and the Bash command of the call before it (the classifier and the resume notice read them)."""
+    user: LastMessage | None = None
+    ids: set[str] = set()                   # tool_use ids of the trailing tool results
+    codes: list[int] = []
+    calls_found: list[dict] = []
+    looked_back = 0
     try:
         for line in _reverse_lines(path):
             try:
@@ -363,11 +448,31 @@ def last_message(path: Path) -> LastMessage | None:
                 continue
             if not isinstance(rec, dict) or rec.get("type") not in ("assistant", "user"):
                 continue
-            if rec["type"] == "user":
-                return LastMessage("user")
             msg = rec.get("message") or {}
-            stop = msg.get("stop_reason")
             blocks = msg.get("content") if isinstance(msg.get("content"), list) else []
+            results = _tool_results(msg.get("content")) if rec["type"] == "user" else []
+            if user is not None:
+                # Before the final tool results: more results of the same batch (parallel calls are one record each), then the
+                # assistant records holding the calls that produced them, for their commands (read only by the classifier).
+                if results and not calls_found:
+                    ids.update(t for t, _ in results if t)
+                    codes.extend(c for _, c in results if c is not None)
+                    continue
+                looked_back += 1
+                calls = [b for b in blocks if isinstance(b, dict) and b.get("type") == "tool_use"] if rec["type"] == "assistant" else []
+                calls_found += [c for c in calls if not ids or c.get("id") in ids]
+                if rec["type"] != "assistant" or looked_back >= MAX_CALL_LOOKBACK or (
+                        not ids or ids <= {c.get("id") for c in calls_found}):
+                    break
+                continue
+            if rec["type"] == "user":
+                user = LastMessage("user")
+                if not results:
+                    return user                 # a plain prompt (a resume message, a hook text): no tool call to look back for
+                ids.update(t for t, _ in results if t)
+                codes.extend(c for _, c in results if c is not None)
+                continue
+            stop = msg.get("stop_reason")
             calls = [b for b in blocks if isinstance(b, dict) and b.get("type") == "tool_use"]
             # Claude Code writes synthetic assistant records (`model: "<synthetic>"`) with stop_reason `stop_sequence`: an API-error
             # ending ("out of usage credits", "Failed to authenticate", `isApiErrorMessage`) and the inner tool calls of the REPL and
@@ -377,15 +482,19 @@ def last_message(path: Path) -> LastMessage | None:
                 timeouts = [b["input"]["timeout"] for b in calls
                             if isinstance(b.get("input"), dict) and isinstance(b["input"].get("timeout"), (int, float))
                             and not isinstance(b["input"].get("timeout"), bool) and not b["input"].get("run_in_background")]
-                return LastMessage("tool_pending", max(timeouts) / 60000.0 if timeouts else None)
+                shown, label = _bash_command(calls)
+                return LastMessage("tool_pending", max(timeouts) / 60000.0 if timeouts else None, command=shown, side_label=label)
             if rec.get("isApiErrorMessage") or msg.get("model") == "<synthetic>":
                 return LastMessage("api_error")
             if stop in FINAL_STOP_REASONS:
                 return LastMessage("final")
             return LastMessage("assistant")
     except OSError:
-        return None
-    return None
+        pass
+    if user is not None:
+        user.exit_code = next((c for c in codes if c in INFRA_EXIT_CODES), codes[0] if codes else None)
+        user.command, user.side_label = _bash_command(calls_found)
+    return user
 
 
 @dataclass
@@ -453,12 +562,20 @@ class Stall:
     last_record: str
     link: str
     suggested_action: str
+    cls: str = CLASS_PROGRESS
+    exit_code: int | None = None
+    last_command: str | None = None
+    side_effect: bool = False
+    transcript_mtime: float = 0.0
+    side_label: str | None = None
 
     def as_dict(self) -> dict:
         return {"report": self.report, "session_id": self.session_id, "agent_id": self.agent_id, "transcript": self.transcript,
                 "idle_min": round(self.idle_min, 1), "parent_session": self.parent_session,
                 "parent_paseo_agent_id": self.parent_paseo_agent_id, "parent_live": self.parent_live,
-                "last_record": self.last_record, "link": self.link, "suggested_action": self.suggested_action}
+                "last_record": self.last_record, "link": self.link, "suggested_action": self.suggested_action,
+                "class": self.cls, "exit_code": self.exit_code, "last_command": self.last_command,
+                "last_command_side_effect": self.side_effect}
 
 
 @dataclass
@@ -470,27 +587,85 @@ class ScanResult:
     warnings: list[str] = field(default_factory=list)
 
 
-def resume_text(agent_id: str, report: str) -> str:
-    return (f"Sub-agent {agent_id} (report {report}) stopped mid-run: its transcript has not grown and its report has no .done. "
-            f"Resume it with SendMessage to {agent_id}: \"resume from where you stopped\" (it continues from its transcript).")
+CHECK_FIRST = ("Before it repeats any command that pushes, posts or sends, have it check `git status` and its report stub: "
+               "the command may have run before it died.")
 
 
-def resume_text_many(items: list[tuple[str, str]]) -> str:
-    """One message for a parent with several stalled sub-agents: (agent id, report) per line, at most MAX_LISTED."""
+def _death_note(cls: str, exit_code: int | None, label: str | None) -> str:
+    """What the detector read about the death, for the resume notice: the kill, and a side-effecting last command."""
+    parts = []
+    if cls == CLASS_INFRA and exit_code is not None:
+        parts.append(f"its last tool call was killed (exit code {exit_code})")
+    if label:
+        parts.append(f"its last command looked like {label}, so it may already have had an outward effect "
+                     "(the command itself is in ade-subagent-stalls --json)")
+    return ("; ".join(parts) + ". ") if parts else ""
+
+
+def resume_text(agent_id: str, report: str, note: str = "") -> str:
+    return (f"Sub-agent {agent_id} (report {report}) stopped mid-run: its transcript has not grown and its report has no .done. {note}"
+            f"Resume it with SendMessage to {agent_id}: \"resume from where you stopped\" (it continues from its transcript). {CHECK_FIRST} "
+            "This is the one resume notice for it: if it stops again, the operator is told instead.")
+
+
+def resume_text_many(items: list[tuple[str, str, str]]) -> str:
+    """One message for a parent with several stalled sub-agents: (agent id, report, death note) per line, at most MAX_LISTED."""
     if len(items) == 1:
         return resume_text(*items[0])
     lines = [f"{len(items)} of your sub-agents stopped mid-run (transcript silent, report has no .done). Resume each with SendMessage "
              "to its id, text \"resume from where you stopped\" (it continues from its transcript):"]
-    lines += [f"- {a} (report {r})" for a, r in items[:MAX_LISTED]]
+    lines += [f"- {a} (report {r}){': ' + n.strip() if n else ''}" for a, r, n in items[:MAX_LISTED]]
     if len(items) > MAX_LISTED:
         lines.append(f"- and {len(items) - MAX_LISTED} more: run ade-subagent-stalls")
+    lines.append(CHECK_FIRST + " This is the one resume notice for each: if one stops again, the operator is told instead.")
     return "\n".join(lines)
 
 
-def suggested_action(agent_id: str, report: str, session: str, paseo_id: str | None, live: bool) -> str:
+def suggested_action(agent_id: str, report: str, session: str, paseo_id: str | None, live: bool, cls: str = CLASS_PROGRESS,
+                     note: str = "", hold: str | None = None) -> str:
+    if cls == CLASS_API:
+        return f"do not resume {agent_id} until the quota or authentication problem that ended it is fixed (session {session})"
+    if cls == CLASS_WORK:
+        return f"{agent_id} stopped again after a resume notice: inspect its transcript before resuming it (session {session})"
+    if hold == "already-sent":
+        return (f"{agent_id} already got its one resume notice: check whether its parent resumed it before resuming it again "
+                f"(session {session})")
+    if hold == "weak-link":
+        return (f"confirm that {agent_id} owns {report} (it is linked only by a mention of the path) before resuming it "
+                f"(session {session})")
     if paseo_id and live:
-        return shlex.join(["paseo", "send", "--json", "--no-wait", "--", paseo_id, resume_text(agent_id, report)])
+        return shlex.join(["paseo", "send", "--json", "--no-wait", "--behavior", "queue", "--", paseo_id, resume_text(agent_id, report, note)])
     return f"SendMessage to {agent_id} from session {session} to resume"
+
+
+def classify(last: LastMessage | None, resumed: dict | None, transcript_mtime: float) -> str:
+    """The stall's class. `resumed` is this agent's entry in the once-per-agent resume record (seen.json `resumed`), or None: a
+    transcript written after that notice means the agent was resumed and stopped again, which is a work failure."""
+    if last is not None and last.kind == "api_error":
+        return CLASS_API
+    if isinstance(resumed, dict) and transcript_mtime > float(resumed.get("transcript_mtime", 0.0)) + 1.0:
+        return CLASS_WORK
+    if last is not None and last.kind == "user" and last.exit_code in INFRA_EXIT_CODES:
+        return CLASS_INFRA
+    return CLASS_PROGRESS
+
+
+def valid_resumed(raw: Any, now: float) -> dict:
+    """The entries of a `resumed` record that are well formed and not expired: a malformed or expired entry is dropped, never a crash
+    (adversary review of PR 1307), and the scan and notify judge expiry the same way."""
+    if not isinstance(raw, dict):
+        return {}
+    out = {}
+    for agent, e in raw.items():
+        if (isinstance(e, dict) and isinstance(e.get("at"), (int, float)) and not isinstance(e.get("at"), bool)
+                and isinstance(e.get("transcript_mtime", 0.0), (int, float)) and now - e["at"] <= RESUMED_KEEP_S):
+            out[agent] = e
+    return out
+
+
+def read_resumed(cfg: Config) -> dict:
+    """The once-per-agent resume record, read without the lock (the scan only classifies; notify re-reads it under the lock)."""
+    return valid_resumed(_load_state(cfg.state_dir / "seen.json", []).get("resumed"), cfg.now)
 
 
 def scan(cfg: Config) -> ScanResult:
@@ -501,6 +676,7 @@ def scan(cfg: Config) -> ScanResult:
         return res
     transcripts = index_transcripts(cfg, min(s.mtime for s in stubs) - LINK_MTIME_SLACK_S)
     prompts: dict[Path, str | None] = {}
+    resumed: dict | None = None
     for stub in stubs:
         links = link_stub(stub, transcripts, prompts, cfg.reports_dir)
         if not links:
@@ -512,11 +688,22 @@ def scan(cfg: Config) -> ScanResult:
         a = max(assessed, key=lambda x: x.transcript.mtime)
         t = a.transcript
         paseo_id, live = paseo_parent(cfg, t.session)
+        if resumed is None:
+            resumed = read_resumed(cfg)
+        cls = classify(a.last, resumed.get(t.agent_id), t.mtime)
+        command = a.last.command if a.last else None
+        label = a.last.side_label if a.last else None
+        side_effect = label is not None
+        exit_code = a.last.exit_code if a.last else None
+        note = _death_note(cls, exit_code, label)
         res.stalled.append(Stall(
             report=stub.path, session_id=t.session, agent_id=t.agent_id, transcript=str(t.path), idle_min=a.idle_min,
             parent_session=t.session, parent_paseo_agent_id=paseo_id, parent_live=live,
             last_record=a.last.kind if a.last else "unknown", link=a.how,
-            suggested_action=suggested_action(t.agent_id, stub.path, t.session, paseo_id, live)))
+            suggested_action=suggested_action(t.agent_id, stub.path, t.session, paseo_id, live, cls, note,
+                                              stall_hold(cls, a.how, t.agent_id, resumed)),
+            cls=cls, exit_code=exit_code, last_command=command, side_effect=side_effect, transcript_mtime=t.mtime,
+            side_label=label))
     return res
 
 
@@ -574,7 +761,49 @@ def ping_text(cfg: Config, s: Stall, handed_off_to: str | None = None) -> str:
     parent = s.parent_paseo_agent_id or s.parent_session
     note = (f"; parent was handed off to {handed_off_to} (resuming needs the predecessor's session, so no message was sent)"
             if handed_off_to else "")
+    note += CLASS_PING_NOTE.get(s.cls, "")
+    if s.cls == CLASS_INFRA and s.exit_code is not None:
+        note += f"; its last tool call was killed (exit code {s.exit_code})"
     return f"{cfg.repo}: stalled sub-agent {s.agent_id} (report {s.report}), idle {s.idle_min:.0f} min; parent {parent}{note}"
+
+
+CLASS_PING_NOTE = {
+    CLASS_API: f"; class {CLASS_API}: it ended on an API error (credits, quota or login); do not resume it until that is fixed, "
+               "so its parent was not told to",
+    CLASS_WORK: f"; class {CLASS_WORK}: it stopped again after its one resume notice, so its parent was not told again",
+}
+
+
+def stall_hold(cls: str, link: str, agent_id: str, resumed: dict) -> str | None:
+    """The holds that apply to the stall itself, whatever the run's flags: shared by the notice and the suggested action."""
+    if cls not in RESUMABLE_CLASSES:
+        return cls
+    if link == "path-mention":
+        return "weak-link"                  # linked only by a bare mention of the path: not sure enough to tell anyone to resume it
+    if agent_id in resumed:
+        return "already-sent"
+    return None
+
+
+def resume_hold(cfg: Config, s: Stall, resumed: dict) -> str | None:
+    """Why this stall gets no resume notice (a reason word), or None when it may get one. The notice is sent at most once per agent id."""
+    if not cfg.resume_send:
+        return "resume-send-off"
+    return stall_hold(s.cls, s.link, s.agent_id, resumed)
+
+
+def audit(cfg: Config, s: Stall, action: str, detail: str = "") -> None:
+    """One JSONL line per decision in `<state>/stall-audit.jsonl` (mode 0600): ids, class and action only, never transcript text."""
+    line = json.dumps({"time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(cfg.now)), "agent_id": s.agent_id, "report": s.report,
+                       "class": s.cls, "parent": s.parent_paseo_agent_id, "action": action, "detail": detail[:200]}, sort_keys=True)
+    try:  # the audit is a record, never a reason to lose the run's state (seen.json is written after it: adversary, PR 1307)
+        fd = os.open(cfg.state_dir / "stall-audit.jsonl", os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            os.write(fd, (line + "\n").encode())
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        print(f"ade-subagent-stalls: audit line not written ({exc})", file=sys.stderr)
 
 
 SENDER_OVERRIDE_ENV = ("PASEO_AGENT_ID", "ADE_ALLOW_ARCHIVED_SEND", "ADE_ALLOW_REPLACED_SEND")
@@ -699,8 +928,8 @@ def _send_argv_env(cfg: Config, parent: str, text: str) -> tuple[list[str], dict
             env[paseo_client.ENV_DAEMON_URL] = cfg.paseo_url
         elif not cfg.use_daemon and not (env.get(paseo_client.ENV_DAEMON_URL) or "").strip():
             env[paseo_client.ENV_TRANSPORT] = "cli"
-        return [str(cfg.paseo_guard), "send", "--json", "--no-wait", "--", parent, text], env
-    return [str(cfg.paseo), "send", "--json", "--no-wait", "--", parent, text], None
+        return [str(cfg.paseo_guard), "send", "--json", "--no-wait", "--behavior", "queue", "--", parent, text], env
+    return [str(cfg.paseo), "send", "--json", "--no-wait", "--behavior", "queue", "--", parent, text], None
 
 
 def notify(cfg: Config, stalls: list[Stall]) -> list[str]:
@@ -720,6 +949,11 @@ def notify(cfg: Config, stalls: list[Stall]) -> list[str]:
         data = _load_state(state_file, events)
         seen = data["stalls"]
         before = json.dumps(data, sort_keys=True)
+        resumed = valid_resumed(data.get("resumed"), cfg.now)
+        if resumed:
+            data["resumed"] = resumed
+        else:
+            data.pop("resumed", None)
         live_keys = {stall_key(s) for s in stalls}
         pings = 0
         run_state: dict = {"down": False, "inspects": 0}
@@ -755,6 +989,13 @@ def notify(cfg: Config, stalls: list[Stall]) -> list[str]:
                 continue
             if entry.get("baseline"):
                 continue
+            if entry.get("class") != s.cls:
+                # A new class is a new episode (a resumed agent that stopped again before any scan saw it healthy keeps its
+                # first stall's key): the operator hears of it at once, with its own ping budget (Codex on PR 1307).
+                if entry.get("class") is not None:
+                    for k in ("hermes_ping", "hermes_ping_count"):
+                        entry.pop(k, None)
+                entry["class"] = s.cls
             if _due(entry, "hermes_ping", cfg):
                 if cfg.dry_run:
                     events.append(f"dry-run: would hermes-ping: {ping_text(cfg, s)}")
@@ -771,9 +1012,21 @@ def notify(cfg: Config, stalls: list[Stall]) -> list[str]:
                     if proc is not None and proc.returncode == 0:
                         _record(entry, "hermes_ping", cfg.now)
                         events.append(f"pinged: {s.agent_id}")
+                        audit(cfg, s, "pinged")
                     elif proc is not None:
                         events.append(f"hermes-ping rc={proc.returncode} for {s.agent_id}: {(proc.stderr or '').strip()[:200]}")
-            if s.parent_paseo_agent_id and s.parent_live and _due(entry, "paseo_send", cfg):
+                        audit(cfg, s, "ping-failed", f"rc={proc.returncode}")
+            if not (s.parent_paseo_agent_id and s.parent_live):
+                continue
+            hold = resume_hold(cfg, s, resumed)
+            if hold is not None:
+                if not cfg.dry_run and entry.get("resume_hold") != hold:
+                    entry["resume_hold"] = hold          # logged once per reason, not every run
+                    audit(cfg, s, "resume-held", hold)
+                if cfg.dry_run:
+                    events.append(f"dry-run: no resume notice for {s.agent_id} ({hold})")
+                continue
+            if _due(entry, "paseo_send", cfg):
                 by_parent.setdefault(s.parent_paseo_agent_id, []).append((s, entry))
         sends = 0
         parents = sorted(by_parent)
@@ -786,7 +1039,7 @@ def notify(cfg: Config, stalls: list[Stall]) -> list[str]:
         next_cursor: str | None = None
         for parent in ordered_parents:
             group = by_parent[parent]
-            items = [(s.agent_id, s.report) for s, _ in group]
+            items = [(s.agent_id, s.report, _death_note(s.cls, s.exit_code, s.side_label)) for s, _ in group]
             if cfg.dry_run:
                 events.append(f"dry-run: would paseo send {parent} if idle ({len(items)} sub-agent(s))")
             elif sends >= cfg.max_pings:
@@ -815,11 +1068,16 @@ def notify(cfg: Config, stalls: list[Stall]) -> list[str]:
                 sends += 1
                 proc = _run_env(argv, env, events)
                 if proc is not None and proc.returncode == 0:
-                    for _, entry in group:
+                    for s, entry in group:
                         _record(entry, "paseo_send", cfg.now)
+                        resumed[s.agent_id] = {"at": cfg.now, "transcript_mtime": s.transcript_mtime, "report": s.report}
+                        audit(cfg, s, "resume-sent")
+                    data["resumed"] = resumed
                     events.append(f"sent resume instruction to {parent} ({len(items)} sub-agent(s))")
                 elif proc is not None:
                     events.append(f"paseo send rc={proc.returncode} to {parent}: {(proc.stderr or '').strip()[:200]}")
+                    for s, _ in group:
+                        audit(cfg, s, "resume-send-failed", f"rc={proc.returncode}")
             else:
                 events.append(f"parent {parent} is not an idle live agent: not messaged (retried next run)")
         if not cfg.dry_run:
@@ -830,7 +1088,8 @@ def notify(cfg: Config, stalls: list[Stall]) -> list[str]:
         if not cfg.dry_run:
             for s in stalls:
                 entry = seen.get(stall_key(s))
-                if entry and not entry.get("baseline") and not entry.get("hermes_ping") and not entry.get("paseo_send"):
+                if (entry and not entry.get("baseline") and not entry.get("hermes_ping") and not entry.get("paseo_send")
+                        and not entry.get("resume_hold")):
                     del seen[stall_key(s)]          # nothing delivered: not "seen", so the next run tries again
         for key in [k for k in seen if k not in live_keys]:
             del seen[key]                            # no longer stalled: a later stall of it is new
@@ -886,6 +1145,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--max-pings", type=int, default=5, help="at most this many hermes pings, and this many parent sends, per run (default 5), repeats included; the rest wait for the next run")
     ap.add_argument("--max-inspects", type=int, default=40,
                     help="at most this many `paseo agent inspect` and send-guard probes per run (default 40); none after the first timeout")
+    ap.add_argument("--no-resume-send", action="store_true",
+                    help="with --notify: never send a parent a resume notice, whatever the class; hermes pings only")
     ap.add_argument("--now", type=float, help=argparse.SUPPRESS)
     return ap
 
@@ -895,7 +1156,7 @@ def config_from_args(args: argparse.Namespace) -> Config:
     over: dict[str, Any] = {"stale_min": args.stale_min, "max_age_h": args.max_age_h, "tool_grace_min": args.tool_grace_min,
                             "repeat_h": args.repeat_h, "dry_run": args.dry_run, "baseline": args.baseline,
                             "max_pings": args.max_pings, "max_notices": args.max_notices,
-                            "max_inspects": args.max_inspects}
+                            "max_inspects": args.max_inspects, "resume_send": not args.no_resume_send}
     for opt, key in (("reports_dir", "reports_dir"), ("projects_dir", "projects_dir"), ("paseo_agents_dir", "paseo_agents_dir"),
                      ("state_dir", "state_dir")):
         if getattr(args, opt) is not None:

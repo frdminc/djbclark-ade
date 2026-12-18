@@ -908,12 +908,12 @@ class TestRoutingPolicy2026_10_15(unittest.TestCase):
         """Operator 2026-11-13: out of Fable for a window means wait, not degrade (the old test pinned the Opus fallback)."""
         q = {**IDLE, "codex": {"remaining": 0.0},
              "claude": {"remaining": 90.0, "sublimits": {"fable": 97.0}}}
-        self.assertEqual(r.route("frontier", quota=q, role="keeper").model, "fable --effort high")
+        self.assertEqual(r.route("frontier", quota=q, role="keeper").model, "claude-mythos-5-2 --effort high")
         q["claude"] = {"remaining": 90.0, "sublimits": {"fable": 4.0}}
         self.assertIsNone(r.route("frontier", quota=q, role="keeper"))
-        self.assertEqual(r.suggest_model(r.BY_NAME["claude"], "frontier", q["claude"]), "fable --effort high")
+        self.assertEqual(r.suggest_model(r.BY_NAME["claude"], "frontier", q["claude"]), "claude-mythos-5-2 --effort high")
         for svc in r.SERVICES:
-            self.assertFalse(any("xhigh" in m and "fable" in m for m in svc.models.values()), svc.name)
+            self.assertFalse(any("xhigh" in m and ("fable" in m or "mythos" in m) for m in svc.models.values()), svc.name)
 
     def test_codex_frontier_is_the_top_frontier_model(self):
         c = r.route("frontier", quota=IDLE)
@@ -1058,7 +1058,7 @@ class TestFrontierConservative2026_10_18(unittest.TestCase):
     def test_the_fable_floor_comes_from_the_frontier_gate(self):
         q = {**IDLE, "codex": {"remaining": 0.0}, "claude": {"remaining": 90.0, "sublimits": {"fable": 15.0}}}
         with mock.patch.dict(os.environ, self.gate_env()):
-            self.assertEqual(r.route("frontier", quota=q).model, "fable --effort high")
+            self.assertEqual(r.route("frontier", quota=q).model, "claude-mythos-5-2 --effort high")
         with mock.patch.dict(os.environ, self.gate_env(tighten_min_left=20.0)):      # a baseline may tighten
             self.assertIsNone(r.route("frontier", quota=q))              # Fable short: waits, never Opus (operator 2026-11-13)
 
@@ -1139,12 +1139,12 @@ class TestRoutingPolicyToml(unittest.TestCase):
     # Frozen expectation for three representative rows (behaviour-preserving refactor).
     EXPECTED: ClassVar[dict[str, dict[str, Any]]] = {
         "claude": {
-            "cli": "claude (Opus 5.5 @ high for judgment; Sonnet 5.5 for code; Fable only for frontier)",
+            "cli": "claude (Opus 5.5 @ high for judgment; Sonnet 5.5 for code; Mythos 5.2 only for frontier)",
             "good_at": {"judgment": 1, "frontier": 2, "code": 12, "research": 10,
                         "bulk": 32, "mechanical": 30, "ui-automation": 1},
             "billing": "subscription",
             "judgment_tier": True,
-            "models": {"judgment": "opus --effort high", "frontier": "fable --effort high",
+            "models": {"judgment": "opus --effort high", "frontier": "claude-mythos-5-2 --effort high",
                        "code": "sonnet --effort high", "research": "opus --effort high",
                        "bulk": "haiku --effort low", "mechanical": "haiku --effort low",
                        "ui-automation": "sonnet --effort high"},
@@ -1175,6 +1175,10 @@ class TestRoutingPolicyToml(unittest.TestCase):
             "agent": "cursor", "burn_first": True,
         },
     }
+
+    def setUp(self):
+        # The EXPECTED rows are the frozen fixture's; do not depend on the active policy or test order.
+        r.reload_policy(LEGACY_ROUTING)
 
     def tearDown(self):
         # Restore the repo policy after any test that reloads a temp file.
@@ -2691,6 +2695,71 @@ class TestQuotaFromAiuseAvailable(unittest.TestCase):
         self.assertEqual(quota["cursor"]["remaining"], 80.0)         # only cursor/auto was named
         self.assertIsNone(quota["cursor-auto"]["remaining"])
 
+    def test_claude_stale_hint_applies_only_to_the_named_account(self):
+        active = {"provider": "claude", "pool_family": "default", "account": "active@example.test",
+                  "usable_now": True, "headroom_percent": 80.0, "age_seconds": 1200.0}
+        inactive = dict(active, account="inactive@example.test", headroom_percent=60.0)
+        fable = dict(active, pool_family="fable", headroom_percent=55.0)
+        for account, login, headroom in (
+            (" INACTIVE@example.test ", active["account"], 80.0),
+            (" ACTIVE@example.test ", active["account"], None),
+            (" INACTIVE@example.test ", "", None),
+        ):
+            with self.subTest(account=account, login=login):
+                hint = {"provider": "claude", "pool_family": "default", "account": account}
+                path = self.write("claude.json", self.payload(
+                    [inactive, active, fable], fresh=False, stale_pools=[hint]))
+                quota, age, _ = self.load({"ROUTE_AGENT_AIUSE_JSON": str(path),
+                                           "ROUTE_AGENT_CLAUDE_ACTIVE_ACCOUNT": login,
+                                           "ROUTE_AGENT_PASEO": "off"})
+                self.assertEqual(r.plenty_remaining(quota["claude"]), headroom)
+                self.assertEqual(quota["claude"]["sublimits"]["fable"], 55.0)
+                self.assertEqual(age, 20.0)
+                if headroom is not None:
+                    self.assertEqual(quota["claude"]["age_s"], active["age_seconds"])
+                    self.assertIs(quota["claude"]["age_own"], True)
+
+    def test_claude_stale_hint_without_an_account_covers_the_family(self):
+        active = {"provider": "claude", "pool_family": "default", "account": "active@example.test",
+                  "usable_now": True, "headroom_percent": 80.0, "age_seconds": 20.0}
+        inactive = dict(active, account="inactive@example.test")
+        for identity in ({}, {"account": None}):
+            with self.subTest(identity=identity):
+                hint = {"provider": "claude", "pool_family": "default", **identity}
+                path = self.write("claude.json", self.payload(
+                    [active, inactive, dict(self.codex_row(), age_seconds=20)],
+                    fresh=False, stale_pools=[hint]))
+                quota, age, _ = self.load({"ROUTE_AGENT_AIUSE_JSON": str(path),
+                                           "ROUTE_AGENT_CLAUDE_ACTIVE_ACCOUNT": active["account"],
+                                           "ROUTE_AGENT_PASEO": "off"})
+                self.assertIsNone(quota["claude"]["remaining"])
+                self.assertEqual(quota["codex"]["remaining"], 55.0)
+                self.assertEqual(age, 20.0)
+
+    def test_invalid_claude_stale_hint_identity_keeps_the_payload_stale(self):
+        active = {"provider": "claude", "pool_family": "default", "account": "active@example.test",
+                  "usable_now": True, "headroom_percent": 80.0, "age_seconds": 20.0}
+        inactive = dict(active, account="inactive@example.test")
+        for name, account, sibling in (
+            ("malformed-hint", ["inactive@example.test"], inactive),
+            ("blank-hint", " ", inactive),
+            ("unmatched-hint", "elsewhere@example.test", inactive),
+            ("duplicate-match", active["account"], dict(inactive, account=" ACTIVE@example.test ")),
+            ("unidentified-sibling", active["account"], dict(inactive, account=None)),
+            ("malformed-sibling", active["account"], dict(inactive, account=42)),
+        ):
+            with self.subTest(name=name):
+                hint = {"provider": "claude", "pool_family": "default", "account": account}
+                path = self.write("claude.json", self.payload(
+                    [active, sibling, dict(self.codex_row(), age_seconds=20)],
+                    fresh=False, stale_pools=[hint]))
+                quota, age, _ = self.load({"ROUTE_AGENT_AIUSE_JSON": str(path),
+                                           "ROUTE_AGENT_CLAUDE_ACTIVE_ACCOUNT": active["account"],
+                                           "ROUTE_AGENT_PASEO": "off"})
+                self.assertIsNone(quota["claude"]["remaining"])
+                self.assertIsNone(quota["codex"]["remaining"])
+                self.assertGreater(age, r.STALE_SOFT)
+
     def test_fresh_false_without_a_usable_stale_pools_list_stays_fully_stale(self):
         good = {"provider": "antigravity", "pool_family": "gemini"}
         gem_row = {"provider": "antigravity", "pool_family": "gemini", "usable_now": True}
@@ -3446,7 +3515,7 @@ class TestFableWaitsNeverDegrades2026_11_13(unittest.TestCase):
     def test_suggest_model_never_substitutes_opus(self):
         for left in (97.0, 14.9, 0.0):
             model = r.suggest_model(r.BY_NAME["claude"], "frontier", {"sublimits": {"fable": left}})
-            self.assertEqual(model, "fable --effort high", left)
+            self.assertEqual(model, "claude-mythos-5-2 --effort high", left)
 
     def test_claude_is_not_a_frontier_candidate_while_fable_is_short(self):
         q = {**self.NO_OTHER, "claude": dict(self.SHORT)}

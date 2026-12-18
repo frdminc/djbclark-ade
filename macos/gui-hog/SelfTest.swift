@@ -81,12 +81,13 @@ func runSelfTest() -> Int32 {
     check(logArgv("quit", dash).contains("--app=-x") && logArgv("quit", dash).contains("--bundle-id=-y") && vetArgv(dash).contains("--bundle-id=-y"), "a value that starts with a dash stays one argument with its option")
 
     // the bottom row: Wait is leftmost, the default, and does nothing (E3, B4)
-    check(bottomButtons.map { $0.title } == ["Wait", "Ignore 1 h", "Quit All…"], "bottom buttons are Wait, Ignore, Quit All in that order")
+    check(bottomButtons.map { $0.title } == ["Wait", "Ignore 1 h", "Quit All…", "Exceptions…"], "bottom buttons are Wait, Ignore, Quit All, Exceptions in that order")
     check(bottomButtons[0].action == .wait, "Wait is the leftmost (the initial first responder)")
     check(bottomButtons.allSatisfy { $0.keyEquivalent.isEmpty }, "no bottom button has a key equivalent")
     check(effects(for: .wait) == [.close(0)], "Wait only closes: no argv, no quit, no signal")
     check(effects(for: .ignore) == [.run(["snooze", "--minutes", "60"]), .close(3)], "Ignore snoozes then leaves with code 3")
     check(effects(for: .quitAll) == [.confirmQuitAll], "Quit All asks first")
+    check(effects(for: .exceptions) == [.openExceptions], "Exceptions opens the exceptions sheet")
     check(swallowsKey(36) && swallowsKey(76) && swallowsKey(53) && !swallowsKey(49), "Return, Enter and Escape are swallowed; Space is not")
 
     // a stable window: rows keep first-seen order, buttons never move under the pointer, only Wait takes focus (adversary round 1, findings 1 and 2)
@@ -120,7 +121,7 @@ func runSelfTest() -> Int32 {
     let back = mergeRows(old: gap, new: Array(many.prefix(maxWindowRows)) + [mk("99", 3099, cores: 5)])
     check(back.count == maxWindowRows && back[2].appId == "12" && back[2].present && !back.contains(where: { $0.appId == "99" }), "at the cap, an absent app that returns keeps its slot: a new app in the same refresh does not overwrite it")
     check(!clickAllowed(lastLayout: 100.0, now: 100.3) && clickAllowed(lastLayout: 100.0, now: 100.8), "a click right after a re-layout is ignored")
-    check(!buttonRefusesFocus(.wait) && buttonRefusesFocus(.ignore) && buttonRefusesFocus(.quitAll) && buttonRefusesFocus(nil), "only Wait may take keyboard focus; row buttons never")
+    check(!buttonRefusesFocus(.wait) && buttonRefusesFocus(.ignore) && buttonRefusesFocus(.quitAll) && buttonRefusesFocus(.exceptions) && buttonRefusesFocus(nil), "only Wait may take keyboard focus; row buttons never")
 
     // Freeze (PR 3c): the buttons, the argv lists, the frozen list
     let fzJson = """
@@ -172,7 +173,7 @@ func runSelfTest() -> Int32 {
     let stRows = markFrozen(mergeRows(old: [], new: [mk("1", 1001, cores: 2), mk("2", 1002, cores: 1)]), rootPids: [1001])
     let stKept = clearStaleFrozen(["1": "frozen", "2": "frozen", "3": "frozen", "9": "quitting…"], rows: stRows)
     check(stKept["1"] == "frozen" && stKept["2"] == nil && stKept["3"] == nil && stKept["9"] == "quitting…", "a stale 'frozen' label is dropped once the row is not frozen; other labels stay")
-    check(dialogStyleMask.contains(.miniaturizable) && dialogStyleMask.contains(.closable) && dialogStyleMask.contains(.titled) && dialogWindowLevel == .floating, "the window can be minimized and closed and floats")
+    check(dialogStyleMask.contains(.miniaturizable) && dialogStyleMask.contains(.closable) && dialogStyleMask.contains(.titled) && dialogStyleMask.contains(.resizable) && dialogWindowLevel == .floating, "the window can be minimized, closed, resized vertically, and floats")
     check(!thawDueTick(0) && !thawDueTick(9) && thawDueTick(10) && !thawDueTick(11) && thawDueTick(20), "the dialog re-runs thaw --due every 10th 2 s tick")
     check(statusTitle(0) == "" && statusTitle(2) == "❄︎ 2", "menu-bar title")
 
@@ -221,6 +222,57 @@ func runSelfTest() -> Int32 {
     let ke = parseFrozen(Data(keptJson.utf8))
     check(ke?.first?.by == "auto" && ke?.first?.kept == ["CodexBarCLI", "xy"], "the frozen list carries who froze it and the processes the keep-running rule left running (sanitized)")
     check(ke.flatMap { frozenKeptText($0[0]) } == "frozen automatically · keeps running: CodexBarCLI, xy" && ke.flatMap { frozenKeptText($0[1]) } == nil, "the Frozen line says so, and says nothing for a plain click freeze")
+
+    // Scroll layout & window clamping (2026-12-06)
+    let fits = computeScrollLayout(fixedHeight: 150, bodyHeight: 300, maxWindowHeight: 700)
+    check(!fits.needsScroll && fits.scrollHeight == 300 && fits.totalHeight == 450, "small content fits without scrolling")
+    let tall = computeScrollLayout(fixedHeight: 150, bodyHeight: 900, maxWindowHeight: 700)
+    check(tall.needsScroll && tall.scrollHeight == 550 && tall.totalHeight == 700, "tall content clamps to maxWindowHeight and enables scroll")
+    let tight = computeScrollLayout(fixedHeight: 220, bodyHeight: 300, maxWindowHeight: 330)
+    check(tight.needsScroll && tight.scrollHeight == 110 && tight.totalHeight == 330, "tight screen budget never overrides maxWindowHeight")
+    check(clampScrollOriginY(250, contentHeight: 900, viewportHeight: 550) == 250, "valid scroll origin is preserved")
+    check(clampScrollOriginY(800, contentHeight: 900, viewportHeight: 550) == 350, "overshot scroll origin clamps to max scroll")
+    check(clampScrollOriginY(-10, contentHeight: 900, viewportHeight: 550) == 0, "negative scroll origin clamps to 0")
+    check(clampedWindowOriginY(topY: 850, windowHeight: 600, visibleMinY: 80, visibleMaxY: 900) == 250, "window inside visible frame keeps top pinned")
+    check(clampedWindowOriginY(topY: 500, windowHeight: 600, visibleMinY: 80, visibleMaxY: 900) == 80, "window never drops below visibleMinY (the Dock)")
+    check(clampedWindowOriginY(topY: 980, windowHeight: 600, visibleMinY: 80, visibleMaxY: 900) == 300, "window top never rises above visibleMaxY (the menu bar)")
+    let s1 = rowScreenLayoutSig(row, index: 0, snap0, excluded: false, topY: 800, scrollY: 0)
+    let s2 = rowScreenLayoutSig(row, index: 0, snap0, excluded: false, topY: 840, scrollY: 0)
+    let s3 = rowScreenLayoutSig(row, index: 0, snap0, excluded: false, topY: 800, scrollY: 40)
+    check(s1 != s2 && s1 != s3, "rowScreenLayoutSig changes on window top shift or scroll shift so ClickGrace restarts")
+
+    // Exceptions parsing, argv, and row matching (2026-12-06)
+    let longPath = "/Applications/" + String(repeating: "a", count: 240) + ".app"
+    let excJson = """
+    {"v":1,"local_path":"/Users/x/.config/load-watch/gui-hog.toml","shipped_path":"/repo/config/gui-hog.toml","local_error":null,
+     "user":{"bundle_ids":["com.example.Mine\\u202e"],"bundle_id_prefixes":["org.example."],"bundle_paths":["/Applications/Mine.app/","~/Applications/HomeApp.app","\(longPath)"],"exe_paths":[]},
+     "shipped":{"bundle_ids":["sh.paseo.desktop"],"bundle_id_prefixes":["org.pqrs.Karabiner"],"bundle_paths":[],"exe_paths":[]},
+     "hard":{"bundle_ids":["com.apple.dock"],"path_prefixes":["/System","/usr"],"exe_names":["dock"]}}
+    """
+    if let ex = parseExceptions(Data(excJson.utf8)) {
+        check(ex.user.count == 5 && ex.user[0] == ExceptionItem(kind: .bundleId, value: "com.example.Mine"), "exceptions parse and sanitize user entries")
+        check(ex.user.contains(ExceptionItem(kind: .bundlePath, value: longPath)), "exceptions preserve paths >200 chars up to 512 without truncation")
+        check(ex.shipped.count == 2 && ex.shipped[1] == ExceptionItem(kind: .bundleIdPrefix, value: "org.pqrs.Karabiner"), "exceptions parse shipped entries")
+        let karabiner = Row(appId: "55", name: "Karabiner-Elements", bundleId: "org.pqrs.Karabiner-Elements.Settings", bundlePath: "/Applications/Karabiner-Elements.app",
+                            rootPid: 55, rootStart: "s", rootStartEpoch: 5, cores5m: 0.1, cpuNow: 0, rssMb: 100, present: true, hostsBuild: false, frozen: false)
+        check(rowMatchesExceptionItems(karabiner, ex.shipped), "prefix exception matches Karabiner")
+        check(!rowMatchesExceptionItems(row, ex.user) && !rowMatchesExceptionItems(row, ex.shipped), "unlisted app does not match exceptions")
+        var byPath = row; byPath.bundleId = ""; byPath.bundlePath = "/Applications/Mine.app"
+        check(rowMatchesExceptionItems(byPath, ex.user), "bundle path exception matches even with trailing slash in exception")
+        var byHome = row; byHome.bundleId = ""; byHome.bundlePath = ("~/Applications/HomeApp.app" as NSString).expandingTildeInPath
+        check(rowMatchesExceptionItems(byHome, ex.user), "tilde bundle path exception matches expanded path")
+        check(rowExceptionTarget(row) == ExceptionItem(kind: .bundleId, value: "com.tinyspeck.slackmacgap"), "rowExceptionTarget prefers bundle id")
+        check(rowExceptionTarget(byPath) == ExceptionItem(kind: .bundlePath, value: "/Applications/Mine.app"), "rowExceptionTarget falls back to .app bundle path")
+        var clipped = row; clipped.bundleId = "com.example.truncated…"; clipped.bundlePath = "/Applications/LongName…"
+        check(rowExceptionTarget(clipped) == nil, "rowExceptionTarget refuses truncated snapshot values")
+        check(resolvedExceptionTarget(clipped, liveBundleId: "com.example.full.identifier", liveBundlePath: "/Applications/Full.app") == ExceptionItem(kind: .bundleId, value: "com.example.full.identifier"), "resolvedExceptionTarget uses live full identity")
+        check(resolvedExceptionTarget(clipped, liveBundleId: nil, liveBundlePath: "/Applications/Foo\u{200B}Bar.app") == nil, "resolvedExceptionTarget refuses live path altered by sanitize")
+        var innerPath = row; innerPath.bundleId = ""; innerPath.bundlePath = "/Applications/Mine.app/Contents/Info.plist"
+        check(rowExceptionTarget(innerPath) == nil, "rowExceptionTarget rejects inner paths inside .app")
+    } else { check(false, "version-1 exceptions JSON parses") }
+    check(parseExceptions(Data("{\"v\":2}".utf8)) == nil, "unknown exceptions version is refused")
+    check(exceptionsAddArgv(kind: .bundleId, value: "-evil") == ["exceptions", "add", "--bundle-id=-evil", "--by", "dialog"], "exceptions add joins value with =")
+    check(exceptionsRemoveArgv(kind: .bundlePath, value: "/Applications/X.app") == ["exceptions", "remove", "--bundle-path=/Applications/X.app", "--by", "dialog"], "exceptions remove joins value with =")
 
     if failed.isEmpty { print("ade-gui-hog self-test: ok (\(n) checks)"); return 0 }
     for f in failed { print("FAIL: \(f)") }

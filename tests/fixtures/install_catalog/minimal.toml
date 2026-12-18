@@ -10,7 +10,7 @@ update_argv = ["true"]
 probe = "python3 --version"
 probe_argv = ["python3", "--version"]
 presence = "python3"
-platforms = ["linux"]
+platforms = ["mac", "linux"]
 
 [[component]]
 id = "tool-b"
@@ -19,7 +19,7 @@ chosen = false
 summary = "unchosen offered"
 install = "UNKNOWN"
 presence = "definitely-not-on-path-xyz"
-platforms = ["linux"]
+platforms = ["mac", "linux"]
 
 [[component]]
 id = "tool-c"
@@ -29,7 +29,7 @@ summary = "chosen optional missing"
 install = "echo install-c"
 install_argv = ["true"]
 presence = "definitely-not-on-path-abc"
-platforms = ["linux"]
+platforms = ["mac", "linux"]
 
 [[component]]
 id = "tool-d"
@@ -39,7 +39,7 @@ install = "apt-get install -y tool-d"
 needs_system = true
 system_argv = ["apt-get", "install", "-y", "tool-d"]
 presence = "definitely-not-on-path-sys"
-platforms = ["linux"]
+platforms = ["mac", "linux"]
 
 [[key]]
 name = "EXAMPLE_API_KEY"

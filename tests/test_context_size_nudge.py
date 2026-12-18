@@ -954,3 +954,32 @@ def test_q122_standalone_posttooluse_and_compaction_flow(box, monkeypatch):
     assert "ade-herdr-handoff" not in msg2
     assert "skip Step 9" in msg2 and "`/new` then `/baton <exact Tier 1 pointer>` (or `/baton`)" in msg2
     assert len(pings) == 2 and "non-Paseo local mode" in pings[1] and "/new + /baton" in pings[1]
+
+
+def test_live_auto_window_is_flagged_once_per_session(box):
+    # Operator ruling 2026-12-05: 300k for almost all agents; a live per-model "auto" (Claude Code's own 400k
+    # prompt writes it back) is flagged, once per session id, naming the model.
+    box.hook.SETTINGS_PATH.write_text(json.dumps({
+        "autoCompactWindow": 300_000,
+        "modelSettings": {"claude-sonnet-5-5": {"autoCompactWindow": "auto"},
+                          "claude-opus-5-5": {"autoCompactWindow": 300_000}}}))
+    first = box(50_000)
+    assert 'autoCompactWindow "auto"' in first and "claude-sonnet-5-5" in first
+    assert "claude-opus-5-5" not in first
+    assert "ade-settings-apply --apply" in first
+    assert "auto_window" in [r["kind"] for r in box.records()]
+    assert 'autoCompactWindow "auto"' not in box(52_000)
+    assert 'autoCompactWindow "auto"' in box(50_000, sid="session-2")
+
+
+def test_top_level_auto_window_is_flagged(box):
+    box.hook.SETTINGS_PATH.write_text(json.dumps({"autoCompactWindow": "auto"}))
+    out = box(50_000)
+    assert "top-level" in out and "ade-settings-apply --apply" in out  # R2c rewrites the top-level key too
+
+
+def test_numeric_windows_are_not_flagged(box):
+    assert 'autoCompactWindow "auto"' not in box(50_000)
+    hook = box.hook
+    assert hook.auto_window_entries({"autoCompactWindow": 300_000, "modelSettings": {"m": {"autoCompactWindow": 1}}}) == []
+    assert hook.auto_window_entries(None) == []

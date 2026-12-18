@@ -43,14 +43,14 @@ For each request:
    merge gate counts a live APPROVE as the owner's, and `gh` here is the owner; `claude/hooks/adversary_marker_gate.py`
    denies it). So put the marker in your reply **and in every report file you write inside a fenced block** (a ``` fence on its own
    lines; never a raw marker line anywhere, since a report that holds one is a live marker to copy), with the real
-   40-hex head, so the verdict stays machine-readable in the report. **Only the operator applies a live marker** (an owner
+   40-hex head, so the verdict stays machine-readable in the report. **An agent's own PR (head pushed by the owner account) needs no marker and no operator step** (AGENTS.md "Master is PR-only": the lead merges it when ready and never asks anyone for a marker); a live marker is the operator's exception for outside or App-pushed PRs (an owner
    comment, `bin/ade-merge-ready approve-post`), or an agent the operator explicitly tells to; no teammate does it on its
    own, through `gh` or through that tool. The teammate's PR body states your verdict as prose (quote it as prose, never
    the fenced marker, which the Action would read as live inside a blockquote or a list indent), never as a live APPROVE marker. (A
    BLOCK marker is the exception the gate allows: it counts wherever it appears, fenced or not, so it may be
    relayed raw.)
    The merge gate (the `adversary-marker` Action, `bin/adversary_marker.py`) reads that marker and **not** your prose, so a verdict written only
-   as sentences is invisible to the gate (an owner-authored PR the operator pushed needs no APPROVE marker at all,
+   as sentences is invisible to the gate (an owner-authored, owner-pushed PR, which is every agent's own PR, needs no APPROVE marker at all,
    docs/review-boundary.md; the marker is for the outside-PR path and the record). Two mistakes hard-block the PR as
    `malformed`: `verdict` is exactly `APPROVE` or `BLOCK` in capitals ("APPROVE,
    no findings" maps to `APPROVE`), and `head` must be the **full 40-character

@@ -17,6 +17,7 @@ def lw_env(tmp_path, **extra_env):
     # HOME is a scratch directory: a `local` decision asks `$HOME/.local/bin/sudo-ask` (djbclark's Touch ID dialog), never the real one
     env = dict(os.environ, HOME=str(tmp_path / "home"), LW_STATE_DIR=str(tmp_path / "state"), LW_REGISTRY=str(tmp_path / "ci-only.tsv"))
     env.pop("ADE_APPROVAL_GATE_BIN", None)
+    env["LW_LINUX_CI_DEFAULT"] = "0"  # the Linux CI-first default is off unless a test asks for it (CI hosts have no sudo-ask)
     env.update(extra_env)
     return env
 
@@ -452,6 +453,7 @@ def ticket_module(tmp_path, monkeypatch, bgrun_rc=None, ask_rc=0, **kw):
     """load-watch with HOME, SUDO_ASK and BGRUN_BIN all in tmp_path; returns (module, bgrun calls file, sudo-ask calls file)."""
     lw = load_module()
     monkeypatch.delenv("ADE_APPROVAL_GATE_BIN", raising=False)
+    monkeypatch.setenv("LW_LINUX_CI_DEFAULT", "0")  # in-process `cmd_ci` checks never depend on the runner having (or lacking) sudo-ask
     monkeypatch.setattr(lw, "HOME", tmp_path / "home")
     monkeypatch.setattr(lw, "REGISTRY", tmp_path / "ci-only.tsv")  # never the real registry
     ask_calls = stub_sudo_ask(tmp_path, ask_rc)
@@ -1354,7 +1356,7 @@ def test_watcher_set_replaces_and_tells_the_old_one(tmp_path):
     calls = [json.loads(ln) for ln in log.read_text().splitlines()]
     assert calls[0] == ["agent", "inspect", "old", "--json"]
     assert calls[1] == ["agent", "update", "old", "--name=RETIRING Load watcher"]
-    assert calls[2][:7] == ["send", "--no-wait", "--json", "--behavior", "steer", "--", "old"]
+    assert calls[2][:7] == ["send", "--no-wait", "--json", "--behavior", "queue", "--", "old"]
     assert "no longer the load watcher" in calls[2][-1] and "B took over" in calls[2][-1]
     assert "RETIRED " in calls[2][-1]
     assert json.loads((tmp_path / "state" / "watcher.json").read_text())["target"] == "new"
@@ -1427,7 +1429,7 @@ def test_send_to_first_attempt_succeeds_without_retry(monkeypatch):
     argvs, pauses, timeouts = fake_send(monkeypatch, lw, [(0, "")])
     assert lw.send_to(PASEO_W, "hi") is True
     assert len(argvs) == 1 and not pauses and timeouts == [60]
-    assert argvs[0] == ["paseo-fake", "send", "--no-wait", "--json", "--behavior", "steer", "--", "agent-a", "hi"]
+    assert argvs[0] == ["paseo-fake", "send", "--no-wait", "--json", "--behavior", "queue", "--", "agent-a", "hi"]
 
 
 def test_send_to_text_starting_with_a_dash_stays_after_the_separator(monkeypatch):
@@ -1629,14 +1631,17 @@ def test_tell_watcher_skips_the_told_offender_and_stamps(tmp_path, monkeypatch):
     assert lw.tell_watcher("x.", False) is None  # no watcher registered
     lw.save_watcher({"channel": "paseo", "target": "agent-a"})
     assert lw.tell_watcher("x.", False, skip={"agent-a"}) is None and not sent
-    assert lw.tell_watcher("load 30.", False) is True
+    assert lw.tell_watcher("load 30.", False) == "sent"
     assert sent[0][0] == "agent-a" and "load 30." in sent[0][1] and lw.WATCHER_HOWTO in sent[0][1]
     assert "loadwatch" not in sent[0][1] and "load-watch ack ID" in sent[0][1]  # the instruction itself (R2-11)
     assert "last_ok" in json.loads((tmp_path / "watcher.json").read_text())
-    for st in ("failed", "queued"):
-        monkeypatch.setattr(lw, "paseo_send", lambda w, text, st=st: st)
-        assert lw.tell_watcher("y.", False) is False
-        assert "last_fail" in json.loads((tmp_path / "watcher.json").read_text())
+    monkeypatch.setattr(lw, "paseo_send", lambda w, text: "queued")
+    assert lw.tell_watcher("y.", False) == "queued"
+    record = json.loads((tmp_path / "watcher.json").read_text())
+    assert "last_queued" in record and "last_fail" not in record
+    monkeypatch.setattr(lw, "paseo_send", lambda w, text: "failed")
+    assert lw.tell_watcher("z.", False) == "failed"
+    assert "last_fail" in json.loads((tmp_path / "watcher.json").read_text())
     assert "queued, not delivered" in (tmp_path / "sample.log").read_text()
 
 
@@ -1798,30 +1803,25 @@ def _step4():
 
 def test_watch_step4_sends_only_sourced_idle_plain_and_rate_limited():
     """PR 888 round 2: a sourceless `paseo send` interrupts a running turn, so every send Step 4 adds needs a Paseo session,
-    an idle lead, no --behavior flag, a once-per-hour cap and a label source that exists (inspect has no labels)."""
+    an idle lead, explicit queue behavior, a once-per-hour cap and a label source that exists (inspect has no labels)."""
     s4 = _step4()
-    assert "$PASEO_AGENT_ID" in s4 and "sourceless" in s4 and "sends nothing" in s4
-    assert "never a `--behavior` flag" in s4 and "--behavior steer" not in s4
-    assert "paseo send --no-wait --json" in s4
+    assert "$PASEO_AGENT_ID" in s4 and "sends nothing" in s4
+    assert "paseo send --no-wait --json --behavior queue" in s4
     assert 'Status == "idle"' in s4
     assert "one such message per lead per hour" in s4 and "archive-asks.jsonl" in s4
     assert "SuccessionError" in s4 and "Archived: true" in s4 and "No current holder" in s4
     assert "carry no role or label" in s4 and 'labels["ade.lead"]' in s4 and "--label ade.lead=" in s4
-    # every `paseo send` in Step 4 is the plain no-wait form: no steer, no other behavior
     assert s4.count("--behavior") == 1
 
 
 def test_watch_step4_item1_sends_only_to_an_idle_blamed_agent():
-    """PR 888 round 3 MED 1: a sourced send is not safe to a running agent (steer falls back to replacing the turn, and every
-    sourced message clears pending permissions), so item 1 carries the same idle/no-card gate as item 3."""
+    """Item 1 carries the same idle, archive and pending-card checks as item 3."""
     s4 = _step4()
     item1 = s4[s4.index("1. **Steer future heavy runs"):s4.index("2. **Guard a misbehaving")]
     assert 'Status == "idle"' in item1 and "Archived: false" in item1 and "PendingPermissions == []" in item1
     assert "A blamed agent that is running is not messaged" in item1
     rules = s4[s4.index("**Send rules"):s4.index("1. **Steer future")]
-    assert "steer falls back to interrupt" in rules and "every sourced agent-message clears pending permissions" in rules
-    assert "defaults to interrupt and clears pending permissions" not in rules
-    assert "send only to an idle agent with no card" in rules
+    assert 'Status == "idle"' in rules and "Archived: false" in rules and "PendingPermissions == []" in rules
 
 
 def test_watch_step4_describes_prune_orphan_stop_and_unlocked_rate_record():
@@ -1834,11 +1834,9 @@ def test_watch_step4_describes_prune_orphan_stop_and_unlocked_rate_record():
 def test_watcher_howto_carries_the_send_rules():
     lw = load_module()
     h = lw.WATCHER_HOWTO
-    assert "$PASEO_AGENT_ID" in h and "never `--behavior`" in h and "sourceless send interrupts" in h
+    assert "$PASEO_AGENT_ID" in h and "--no-wait --behavior queue" in h
     assert "`Status` idle" in h and "at most one message per lead per hour" in h
     assert "never run `paseo agent archive` yourself" in h
-    # round 3 MED 1: a running blamed agent is listed, not messaged; any send to a running agent can replace its turn
-    assert "any send to a running agent can replace its turn" in h and "clears pending permissions" in h
     assert "a running blamed agent is listed for djbclark, not messaged" in h
     assert "reads `Status` idle, `Archived: false` and no pending permissions" in h
 
@@ -1891,14 +1889,14 @@ def test_watch_step4_and_howto_pin_each_send_gate_with_its_condition():
     assert "only when a fresh `paseo agent inspect ID --json` reads `Status == \"idle\"`, `Archived: false` and `PendingPermissions == []`" in item1
     assert "Never ask it to stop its current step." in item1
     rules = s4[s4.index("**Send rules"):s4.index("1. **Steer future")]
-    assert "a fresh `paseo agent inspect ID --json` must read `Status == \"idle\"`, `Archived: false` and `PendingPermissions == []` right before the send" in rules
-    assert "otherwise list the agent for djbclark and retry at the next incident" in rules
+    assert 'must show\n`Status == "idle"`, `Archived: false` and `PendingPermissions == []`' in rules
+    assert "List ineligible agents for the operator" in rules
     assert "and none while an earlier one is unacked and under 6 hours old" in s4
     assert "(observe first; `--apply` only from the watcher's own top-level session, never from a sub-agent)" in s4
     assert "An agent whose report was never read is paid work and is never a target." in s4
     assert "only one session at a time sends these messages (the standing watcher when one runs; any other `/watch load` session lists the lead for djbclark and sends nothing)" in s4
     h = load_module().WATCHER_HOWTO
-    assert "so send only when a fresh `paseo agent inspect ID --json` reads `Status` idle, `Archived: false` and no pending permissions" in h
+    assert "Send only when a fresh `paseo agent inspect ID --json` reads `Status` idle, `Archived: false` and no pending permissions" in h
     assert "(succession ledger; `paseo agent inspect ID --json` reads `Archived: false`, `Status` idle, no pending card;" in h
 
 
@@ -1929,3 +1927,125 @@ def test_single_instance_watcher_lifecycle_and_dann_boundary_codified():
     agents = (root / "AGENTS.md").read_text(encoding="utf-8")
     assert "Single-instance & retirement lifecycle (2026-11-30" in agents
     assert "Dann (`techno-euphora`) self-sufficiency boundary" in agents
+
+
+def test_resolve_bgrun_bin_falls_back_to_stable_local_bin_entry_point(tmp_path, monkeypatch):
+    """With no bgrun installed anywhere, the fallback is ~/.local/bin/bgrun, not a legacy site-private path."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    lw = load_module()
+    acct = tmp_path / "acct"
+    acct.mkdir()
+    assert lw.resolve_bgrun_bin(acct) == acct / ".local" / "bin" / "bgrun"
+
+
+# --- Linux hosts without sudo-ask: an undecided directory is implicit `ci` (operator, 2026-12-17) ---
+
+def _git_repo(tmp_path, name="repo"):
+    repo = tmp_path / name
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    return repo
+
+
+def test_linux_default_undecided_dir_is_implicit_ci(tmp_path):
+    repo = _git_repo(tmp_path)
+    chk = run(tmp_path, "ci", "check", str(repo), LW_LINUX_CI_DEFAULT="1")
+    assert chk.returncode == 0
+    mode, text, key = chk.stdout.rstrip("\n").split("\t")
+    assert (mode, key) == ("ci", f"implicit:{repo.resolve()}")
+    assert "linux host without sudo-ask: CI-first by default" in text
+    st = json.loads(run(tmp_path, "ci", "status", str(repo), "--json", LW_LINUX_CI_DEFAULT="1").stdout)
+    assert st["source"] == "implicit" and st["implicit"] is True and st["mode"] == "ci" and st["text"] == text
+    assert "(implicit)" in run(tmp_path, "ci", "status", str(repo), LW_LINUX_CI_DEFAULT="1").stdout
+    assert rows(tmp_path) == []  # nothing was recorded: it is a default, not a row
+
+
+def test_linux_default_off_leaves_undecided(tmp_path):
+    repo = _git_repo(tmp_path)
+    assert run(tmp_path, "ci", "check", str(repo)).returncode == 1  # the macOS behaviour, unchanged
+    st = json.loads(run(tmp_path, "ci", "status", str(repo), "--json").stdout)
+    assert (st["source"], st["implicit"], st["mode"]) == ("none", False, None)
+
+
+def test_linux_default_explicit_rows_win(tmp_path):
+    repo = _git_repo(tmp_path)
+    assert run(tmp_path, "ci", "decide", str(repo), "ci", "scripts/ci-run", LW_LINUX_CI_DEFAULT="1").returncode == 0
+    chk = run(tmp_path, "ci", "check", str(repo), LW_LINUX_CI_DEFAULT="1")
+    assert chk.stdout.split("\t")[:2] == ["ci", "scripts/ci-run"] and "implicit" not in chk.stdout
+    assert json.loads(run(tmp_path, "ci", "status", str(repo), "--json", LW_LINUX_CI_DEFAULT="1").stdout)["source"] == "explicit"
+    # an explicit `local` row (written by hand: this host cannot record one) also beats the default
+    other = _git_repo(tmp_path, "other")
+    (tmp_path / "ci-only.tsv").write_text(f"{rows(tmp_path)[0][0]}\tci\tscripts/ci-run\t2026-12-17\n{other.resolve()}\tlocal\tneeds Xcode\t2026-12-17\n")
+    assert run(tmp_path, "ci", "check", str(other), LW_LINUX_CI_DEFAULT="1").stdout.split("\t")[:2] == ["local", "needs Xcode"]
+
+
+def test_linux_default_lapsed_local_rows_become_implicit_ci(tmp_path):
+    repo = _git_repo(tmp_path)
+    top = os.path.realpath(repo)
+    for note in ("[window 1000] old window row", "[ticket 0badc0de] old ticket row"):  # lapsed: window in the past, no live ticket
+        (tmp_path / "ci-only.tsv").write_text(f"{top}\tlocal\t{note}\t2026-12-17\n")
+        chk = run(tmp_path, "ci", "check", str(repo), LW_LINUX_CI_DEFAULT="1")
+        assert chk.returncode == 0 and chk.stdout.split("\t")[0] == "ci" and chk.stdout.rstrip("\n").endswith(f"implicit:{top}"), note
+        assert "treating it as undecided" in chk.stderr
+        assert json.loads(run(tmp_path, "ci", "status", str(repo), "--json", LW_LINUX_CI_DEFAULT="1").stdout)["source"] == "implicit"
+        assert run(tmp_path, "ci", "check", str(repo)).returncode == 1  # forced off (the macOS behaviour): undecided, as before
+
+
+def test_incident_brief_says_an_implicit_ci_repo_defaults_to_ci(tmp_path, monkeypatch):
+    lw = load_module()
+    repo = {"top": "/r", "cores": 4.0, "bg_cores": 0.0, "rule": "", "remote": "", "ci": None, "ci_implicit": True}
+    assert "No recorded CI decision, but this host treats an undecided repo as `ci`" in lw.repo_line(repo)
+    assert "No CI decision yet." in lw.repo_line(dict(repo, ci_implicit=False))
+
+
+def test_linux_default_local_decide_has_no_dead_end_prompt(tmp_path):
+    repo = _git_repo(tmp_path)
+    r = run(tmp_path, "ci", "decide", str(repo), "local", "needs Xcode", LW_LINUX_CI_DEFAULT="1")
+    assert r.returncode == 1 and rows(tmp_path) == []
+    assert "cannot be recorded on this host" in r.stderr and "CI-first is the default" in r.stderr
+    assert "Ask djbclark" not in r.stderr and "Touch ID" not in r.stderr.replace("no Allow dialog or Touch ID", "")
+
+
+def test_linux_default_detection_with_fakes(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    (home / ".local" / "bin").mkdir(parents=True)
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("PATH", str(bindir))
+    monkeypatch.delenv("LW_LINUX_CI_DEFAULT", raising=False)
+    lw = load_module()
+    monkeypatch.setattr(lw.sys, "platform", "linux")
+    assert lw.implicit_ci_default() is True  # not macOS, no sudo-ask anywhere
+    fake = bindir / "sudo-ask"
+    fake.write_text("#!/bin/sh\nexit 0\n")
+    fake.chmod(0o755)
+    assert lw.implicit_ci_default() is False  # sudo-ask on PATH
+    fake.unlink()
+    assert lw.implicit_ci_default() is True
+    stub = home / ".local" / "bin" / "sudo-ask"
+    stub.write_text("#!/bin/sh\nexit 0\n")
+    stub.chmod(0o755)
+    assert lw.implicit_ci_default() is False  # sudo-ask at ~/.local/bin (the helper load-watch itself runs)
+    stub.unlink()
+    monkeypatch.setattr(lw.sys, "platform", "darwin")
+    assert lw.implicit_ci_default() is False  # macOS never defaults, even with no sudo-ask
+    monkeypatch.setenv("LW_LINUX_CI_DEFAULT", "1")
+    assert lw.implicit_ci_default() is True and lw.ci_effective("/x", {})[2] == "implicit"
+    monkeypatch.setenv("LW_LINUX_CI_DEFAULT", "0")
+    monkeypatch.setattr(lw.sys, "platform", "linux")
+    assert lw.implicit_ci_default() is False and lw.ci_effective("/x", {}) == ("", None, "none")
+
+
+def test_work_repos_sets_ci_implicit_from_the_real_function(monkeypatch):
+    """`work_repos` itself (not a hand-built row) marks an undecided repo `ci_implicit` on a host whose default is `ci`."""
+    monkeypatch.setenv("LW_LINUX_CI_DEFAULT", "1")
+    _, _, w = _work(monkeypatch, [(100, 1.0)], {"100": 1000}, {"100": "rustc"}, {"100": "/r/sudo"}, {"/r/sudo": "/r/sudo"})
+    assert w["repos"][0]["ci"] is None and w["repos"][0]["ci_implicit"] is True
+    monkeypatch.setenv("LW_LINUX_CI_DEFAULT", "0")
+    _, _, w = _work(monkeypatch, [(100, 1.0)], {"100": 1000}, {"100": "rustc"}, {"100": "/r/sudo"}, {"/r/sudo": "/r/sudo"})
+    assert w["repos"][0]["ci_implicit"] is False
+    monkeypatch.setenv("LW_LINUX_CI_DEFAULT", "1")
+    rows = {"/r/sudo": ["local", "", "2026-12-17"]}
+    _, _, w = _work(monkeypatch, [(100, 1.0)], {"100": 1000}, {"100": "rustc"}, {"100": "/r/sudo"}, {"/r/sudo": "/r/sudo"}, rows=rows)
+    assert w["repos"][0]["ci"] is not None and w["repos"][0]["ci_implicit"] is False
