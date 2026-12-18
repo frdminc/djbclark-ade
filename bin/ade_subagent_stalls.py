@@ -51,7 +51,11 @@ _BIN_DIR = str(Path(__file__).resolve().parent)
 if _BIN_DIR not in sys.path:
     sys.path.insert(0, _BIN_DIR)
 import ade_paseo_client as paseo_client  # noqa: E402
-from ade_send_origin import origin_env_for_argv  # noqa: E402 - Fork 15+ system send origin (docs/uparrow-smoke.md)
+try:  # Fork 15+ system send origin (docs/uparrow-smoke.md); a partial copy of bin/ (ade-selfeval's `-I` copy) just sends unmarked
+    from ade_send_origin import origin_env_for_argv
+except ImportError:
+    def origin_env_for_argv(label, argv, env=None, **kw):  # noqa: ARG001
+        return env
 
 STUB_FIRST_LINE = "STATUS: working"
 FINAL_STOP_REASONS = frozenset({"end_turn", "stop_sequence"})
