@@ -1016,18 +1016,27 @@ sys.stdout.write("# Cambridge Markdown\\n\\nConverted from HTML.\\n")
 
     def test_empty_mit_host_never_spawns_fetch_lane(self):
         url = {"url": "https://www.nature.com/articles/x.pdf"}
-        router = self._router(self._bridge(mode="pdf", mit_host=""), with_fallback=False)
+        router = self._router(self._bridge(mode="pdf", mit_host=""), with_fallback=True)
         reply, backend = self._post(router, "/v2/scrape", url)
         self.assertEqual(backend, "primary")
         self.assertEqual(reply.headers.get("X-Firecrawl-MIT-Bridge"), "skipped:mit-host-unset")
         self.assertFalse((self.log_dir / "fetch_argv.json").exists())
+        self.assertEqual(self.fallback.bodies, [])
 
-        # "all" mode still reaches the browser lane, which uses no SSH host.
-        router = self._router(self._bridge(mode="all", mit_host=""), with_fallback=False)
+        # "all" mode still reaches the browser lane, which uses no SSH host, and keeps fallback off.
+        router = self._router(self._bridge(mode="all", mit_host=""), with_fallback=True)
         reply, backend = self._post(router, "/v2/scrape", url)
         self.assertEqual(backend, "mit-browser")
         self.assertFalse((self.log_dir / "fetch_argv.json").exists())
         self.assertTrue((self.log_dir / "browser_argv.json").exists())
+        self.assertEqual(self.fallback.bodies, [])
+
+        # Even if browser lane also fails in "all" mode with empty mit_host, commercial fallback stays off.
+        router_down = self._router(self._bridge(mode="all", mit_host="", socks_port=9), with_fallback=True)
+        reply_down, backend_down = self._post(router_down, "/v2/scrape", url)
+        self.assertEqual(backend_down, "primary")
+        self.assertEqual(reply_down.headers.get("X-Firecrawl-MIT-Bridge"), "skipped:mit-host-unset;tunnel-down")
+        self.assertEqual(self.fallback.bodies, [])
 
     def test_build_mit_bridge_warns_on_empty_mit_host(self):
         mb = fr._MIT_BRIDGE_MOD
@@ -1042,6 +1051,45 @@ sys.stdout.write("# Cambridge Markdown\\n\\nConverted from HTML.\\n")
         log = io.StringIO()
         mb.build_mit_bridge({**env, "FIRECRAWL_ROUTER_MIT_HOST": "mit-test-host"}, log=log)
         self.assertNotIn("mit-host-unset", log.getvalue())
+
+    def test_mit_host_validation_and_single_token_argv(self):
+        mb = fr._MIT_BRIDGE_MOD
+        base_env = {
+            "FIRECRAWL_ROUTER_MIT_BRIDGE": "pdf",
+            "FIRECRAWL_ROUTER_MIT_SNAPSHOT": str(self.snap),
+            "FIRECRAWL_ROUTER_MIT_STATE_DIR": str(self.state_dir),
+        }
+        for bad_host in ("-mit", "-oProxyCommand=id", ".mit.edu", "..mit", "_mit", "a" * 254, "mit host", "mit;id"):
+            with self.subTest(bad_host=bad_host):
+                self.assertIsNone(mb.MIT_HOST_RE.fullmatch(bad_host))
+                log = io.StringIO()
+                self.assertIsNone(mb.build_mit_bridge({**base_env, "FIRECRAWL_ROUTER_MIT_HOST": bad_host}, log=log))
+                self.assertIn("invalid FIRECRAWL_ROUTER_MIT_HOST", log.getvalue())
+
+        for good_host in ("a", "0", "mit-test-host", "0box.mit.edu", "A_host-1.mit.edu", "a" * 253):
+            with self.subTest(good_host=good_host):
+                self.assertIsNotNone(mb.MIT_HOST_RE.fullmatch(good_host))
+                b = mb.build_mit_bridge({**base_env, "FIRECRAWL_ROUTER_MIT_HOST": good_host}, log=io.StringIO())
+                self.assertIsNotNone(b)
+                self.assertEqual(b.config.mit_host, good_host)
+
+        # Direct MitBridgeConfig with invalid mit_host fails closed without spawning or calling fallback.
+        for bad_host in ("-bad", ".bad"):
+            router_bad = self._router(self._bridge(mode="pdf", mit_host=bad_host), with_fallback=True)
+            reply, backend = self._post(router_bad, "/v2/scrape", {"url": "https://www.nature.com/articles/x.pdf"})
+            self.assertEqual((backend, reply.headers.get("X-Firecrawl-MIT-Bridge")), ("primary", "skipped:mit-host-invalid"))
+            self.assertFalse((self.log_dir / "fetch_argv.json").exists())
+            self.assertEqual(self.fallback.bodies, [])
+
+        # Configured host reaches fetch.py as a single --mit-host=VALUE token before --.
+        router = self._router(self._bridge(mode="pdf", mit_host="0box.mit.edu"), with_fallback=True)
+        reply, backend = self._post(router, "/v2/scrape", {"url": "https://www.nature.com/articles/x.pdf"})
+        self.assertEqual((reply.status, backend), (200, "mit-fetch"))
+        f_argv = json.loads((self.log_dir / "fetch_argv.json").read_text())
+        self.assertIn("--mit-host=0box.mit.edu", f_argv)
+        self.assertNotIn("--mit-host", f_argv)
+        self.assertLess(f_argv.index("--mit-host=0box.mit.edu"), f_argv.index("--"))
+        self.assertEqual(self.fallback.bodies, [])
 
     def test_non_enrolled_host_never_bridged(self):
         self.primary.reply = lambda b, p: (200, {"success": True, "data": {"markdown": "blocked", "metadata": {"statusCode": 429}}})
@@ -1106,6 +1154,97 @@ sys.stdout.write("# Cambridge Markdown\\n\\nConverted from HTML.\\n")
 
         self.assertFalse((self.log_dir / "fetch_argv.json").exists())
 
+    def test_fetcher_script_and_dir_owner_mode_checks(self):
+        import stat
+        mb = fr._MIT_BRIDGE_MOD
+        real_uid = self._os.getuid()
+        real_lstat = mb.os.lstat
+
+        def _fake_owner_lstat(target_path: str):
+            def _lstat(p):
+                st = real_lstat(p)
+                if str(p) == target_path:
+                    vals = list(st)
+                    vals[stat.ST_UID] = real_uid + 1
+                    return self._os.stat_result(vals)
+                return st
+            return _lstat
+
+        cases = (
+            ("fetch", "pdf", "fetch_bin", self.fetch_bin, "fetch_argv.json",
+             "https://www.nature.com/articles/x.pdf"),
+            ("browser", "all", "browser_bin", self.browser_bin, "browser_argv.json",
+             "https://www.cambridge.org/core/article"),
+        )
+        for label, mode, kw_name, good_bin, argv_log, url in cases:
+            if label == "browser":
+                self.primary.reply = lambda b, p: (200, {"success": True, "data": {
+                    "markdown": "wall", "metadata": {"statusCode": 429},
+                }})
+
+            # missing script
+            r = self._router(self._bridge(mode=mode, **{kw_name: str(self.root / f"missing_{label}.py")}), with_fallback=True)
+            reply, backend = self._post(r, "/v2/scrape", {"url": url})
+            self.assertEqual((backend, reply.headers.get("X-Firecrawl-MIT-Bridge")), ("primary", f"skipped:{label}-bin-missing"))
+
+            # symlink script
+            link_script = self.root / f"link_{label}.py"
+            link_script.symlink_to(good_bin)
+            r = self._router(self._bridge(mode=mode, **{kw_name: str(link_script)}), with_fallback=True)
+            reply, backend = self._post(r, "/v2/scrape", {"url": url})
+            self.assertEqual((backend, reply.headers.get("X-Firecrawl-MIT-Bridge")), ("primary", f"skipped:{label}-bin-symlink"))
+
+            # directory passed instead of regular file
+            not_reg = self.root / f"not_reg_{label}"
+            not_reg.mkdir(mode=0o700)
+            r = self._router(self._bridge(mode=mode, **{kw_name: str(not_reg)}), with_fallback=True)
+            reply, backend = self._post(r, "/v2/scrape", {"url": url})
+            self.assertEqual((backend, reply.headers.get("X-Firecrawl-MIT-Bridge")), ("primary", f"skipped:{label}-bin-not-regular"))
+
+            # group/world-writable script (0775, 0757, 0777)
+            for bad_mode in (0o775, 0o757, 0o777):
+                w_script = self.root / f"w_{label}_{oct(bad_mode)}.py"
+                w_script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                w_script.chmod(bad_mode)
+                r = self._router(self._bridge(mode=mode, **{kw_name: str(w_script)}), with_fallback=True)
+                reply, backend = self._post(r, "/v2/scrape", {"url": url})
+                self.assertEqual((backend, reply.headers.get("X-Firecrawl-MIT-Bridge")), ("primary", f"skipped:{label}-bin-writable"), (label, oct(bad_mode)))
+
+            # wrong owner on script
+            with unittest.mock.patch.object(mb.os, "lstat", side_effect=_fake_owner_lstat(good_bin)):
+                r = self._router(self._bridge(mode=mode, **{kw_name: good_bin}), with_fallback=True)
+                reply, backend = self._post(r, "/v2/scrape", {"url": url})
+                self.assertEqual((backend, reply.headers.get("X-Firecrawl-MIT-Bridge")), ("primary", f"skipped:{label}-bin-owner"))
+
+            # symlink parent directory
+            real_sub = self.root / f"real_dir_{label}"
+            real_sub.mkdir(mode=0o700)
+            inner = _write_exec(real_sub / f"{label}.py", "#!/bin/sh\nexit 0\n")
+            link_dir = self.root / f"link_dir_{label}"
+            link_dir.symlink_to(real_sub)
+            r = self._router(self._bridge(mode=mode, **{kw_name: str(link_dir / f"{label}.py")}), with_fallback=True)
+            reply, backend = self._post(r, "/v2/scrape", {"url": url})
+            self.assertEqual((backend, reply.headers.get("X-Firecrawl-MIT-Bridge")), ("primary", f"skipped:{label}-dir-symlink"))
+
+            # group/world-writable parent directory (0775, 0757, 0777)
+            for bad_mode in (0o775, 0o757, 0o777):
+                w_dir = self.root / f"wdir_{label}_{oct(bad_mode)}"
+                w_dir.mkdir(mode=0o700)
+                w_inner = _write_exec(w_dir / f"{label}.py", "#!/bin/sh\nexit 0\n")
+                w_dir.chmod(bad_mode)
+                r = self._router(self._bridge(mode=mode, **{kw_name: w_inner}), with_fallback=True)
+                reply, backend = self._post(r, "/v2/scrape", {"url": url})
+                self.assertEqual((backend, reply.headers.get("X-Firecrawl-MIT-Bridge")), ("primary", f"skipped:{label}-dir-writable"), (label, oct(bad_mode)))
+
+            # wrong owner on parent directory
+            with unittest.mock.patch.object(mb.os, "lstat", side_effect=_fake_owner_lstat(str(real_sub))):
+                r = self._router(self._bridge(mode=mode, **{kw_name: inner}), with_fallback=True)
+                reply, backend = self._post(r, "/v2/scrape", {"url": url})
+                self.assertEqual((backend, reply.headers.get("X-Firecrawl-MIT-Bridge")), ("primary", f"skipped:{label}-dir-owner"))
+
+            self.assertFalse((self.log_dir / argv_log).exists(), label)
+        self.assertEqual(self.fallback.bodies, [])
+
     def test_url_and_ssrf_refusals_never_spawn(self):
         router = self._router(self._bridge(mode="all"), with_fallback=False)
         bad_urls = (
@@ -1169,10 +1308,12 @@ sys.stdout.write("# Cambridge Markdown\\n\\nConverted from HTML.\\n")
             self.assertEqual(meta["proxyUsed"], "mit-bridge")
             self.assertEqual(meta["sourceURL"], "https://www.nature.com/articles/nature14539.pdf")
             self.assertNotIn("SUPERSECRET", json.dumps(doc))
-        # Verify fetch.py received --enrolled-only and -- before URL, and pdftotext received -l 15
+        # Verify fetch.py received --enrolled-only, --mit-host=VALUE, and -- before URL, and pdftotext received -l 15
         f_argv = json.loads((self.log_dir / "fetch_argv.json").read_text())
         self.assertIn("--enrolled-only", f_argv)
         self.assertIn("--artifact", f_argv)
+        self.assertIn("--mit-host=mit-test-host", f_argv)
+        self.assertNotIn("--mit-host", f_argv)
         self.assertEqual(f_argv[-2], "--")
         self.assertNotIn("Cookie", json.dumps(f_argv))
         p_argv = json.loads((self.log_dir / "pdftotext_argv.json").read_text())

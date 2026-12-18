@@ -13,7 +13,8 @@ def git(repo, *args):
 
 
 @pytest.fixture
-def published(tmp_path):
+def published(tmp_path, monkeypatch):
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
     remote, repo = tmp_path / "remote.git", tmp_path / "local"
     subprocess.run(["git", "init", "--bare", str(remote)], check=True, capture_output=True)
     subprocess.run(["git", "init", "-b", "topic", str(repo)], check=True, capture_output=True)
@@ -46,9 +47,29 @@ def advance(repo, remote, conflict=False):
     return git(peer, "rev-parse", "HEAD")
 
 
-def test_default_push_creates_same_branch(published):
+def test_plain_local_path_push_creates_same_branch(published):
     repo, remote = published
     result = commit(repo)
+    assert result.returncode == 0, result.stderr
+    assert git(remote, "rev-parse", "topic") == git(repo, "rev-parse", "HEAD")
+
+
+@pytest.mark.parametrize("style", ["file-url", "relative-path", "bare-directory"])
+def test_other_local_remote_styles_publish(published, style):
+    repo, remote = published
+    if style == "file-url":
+        url = remote.as_uri()
+    elif style == "relative-path":
+        url = "../remote.git"
+    else:
+        new_location = repo / remote.name
+        remote.rename(new_location)
+        remote = new_location
+        url = remote.name
+    git(repo, "remote", "set-url", "origin", url)
+
+    result = commit(repo)
+
     assert result.returncode == 0, result.stderr
     assert git(remote, "rev-parse", "topic") == git(repo, "rev-parse", "HEAD")
 
@@ -344,7 +365,7 @@ def test_repo_wide_legacy_target_is_refused_loudly(published):
 @pytest.mark.parametrize("url", ["https://github.com/CFEngine/core.git",
                                  "git@github.com:NorthernTechHQ/libntech.git"])
 @pytest.mark.parametrize("override", ["", "0", "1"])
-def test_automatic_push_obeys_upstream_gate_before_contacting_remote(published, url, override):
+def test_foreign_override_does_not_bypass_upstream_gate(published, url, override):
     import os
 
     repo, remote = published
@@ -352,7 +373,7 @@ def test_automatic_push_obeys_upstream_gate_before_contacting_remote(published, 
     (repo / "mine").write_text("own gated change\n")
     env = os.environ.copy()
     env["UPSTREAM_REVIEW_GATE_OFF"] = override
-    result = subprocess.run([str(SCRIPT), "gated", "mine"], cwd=repo,
+    result = subprocess.run([str(SCRIPT), "--allow-foreign-push", "gated", "mine"], cwd=repo,
                             capture_output=True, text=True, timeout=10, env=env)
     assert result.returncode == 3
     assert "upstream review gate refuses publishing" in result.stderr
@@ -377,6 +398,7 @@ def test_rebase_does_not_move_other_local_branches(published):
 # --- Forgejo remotes publish through git-forgejo (2026-11-21) -------------------------------
 
 import os
+import shlex
 import shutil
 import stat
 
@@ -389,7 +411,7 @@ def _shim_env(tmp_path, remote, url, with_forgejo):
     bindir = tmp_path / "shims"
     bindir.mkdir()
     log = tmp_path / "calls.log"
-    rewrite = f"-c url.{remote}.insteadOf={url}"
+    rewrite = "-c " + shlex.quote(f"url.{remote}.insteadOf={url}")
     # Only network subcommands are rewritten, so `git remote get-url` still shows the raw URL.
     (bindir / "git").write_text(
         "#!/bin/sh\n"
@@ -403,7 +425,7 @@ def _shim_env(tmp_path, remote, url, with_forgejo):
         f.chmod(f.stat().st_mode | stat.S_IXUSR)
     # Symlink only what the script needs, never whole directories: ~/.local/bin holds both python3
     # and the real git-forgejo on this Mac.
-    for tool in ("python3", "bash"):
+    for tool in ("python3", "bash", "sort", "wc", "xargs"):
         found = shutil.which(tool)
         assert found, tool
         (bindir / tool).symlink_to(found)
@@ -414,9 +436,9 @@ def _shim_env(tmp_path, remote, url, with_forgejo):
     return {**clean, "PATH": os.pathsep.join(dirs)}, log
 
 
-def _commit_env(repo, env):
+def _commit_env(repo, env, *flags):
     (repo / "mine").write_text("my change\n")
-    return subprocess.run([str(SCRIPT), "own change", "mine"], cwd=repo, env=env,
+    return subprocess.run([str(SCRIPT), *flags, "own change", "mine"], cwd=repo, env=env,
                           capture_output=True, text=True, timeout=60)
 
 
@@ -436,9 +458,14 @@ def test_forgejo_remote_publishes_through_git_forgejo(published, tmp_path):
     assert not any(c.startswith("plain ") for c in calls), calls
 
 
-def test_github_remote_still_uses_plain_git_push(published, tmp_path):
+@pytest.mark.parametrize("url", [
+    "https://github.com/FrdMinC/.github.git",
+    "git@github.com:pkb-rocks/example.git",
+    "ssh://git@GitHub.COM:22/djbclark/example.git/",
+    "git@forgejo-one-offs:djbclark/example.git",
+])
+def test_allowlisted_remote_uses_plain_git_push(published, tmp_path, url):
     repo, remote = published
-    url = "https://github.com/example/example.git"
     git(repo, "remote", "set-url", "origin", url)
     env, log = _shim_env(tmp_path, remote, url, with_forgejo=True)
 
@@ -479,7 +506,7 @@ def test_non_https_or_lookalike_hosts_stay_on_plain_git(published, tmp_path, url
     git(repo, "remote", "set-url", "origin", url)
     env, log = _shim_env(tmp_path, remote, url, with_forgejo=True)
 
-    result = _commit_env(repo, env)
+    result = _commit_env(repo, env, "--allow-foreign-push")
 
     assert result.returncode == 0, result.stderr
     assert not any(c.startswith("forgejo ") for c in log.read_text().splitlines())
@@ -545,3 +572,113 @@ def test_upstream_on_non_origin_remote_refuses_fallback_to_origin(published, tmp
     assert ok.returncode == 0, ok.stderr
     assert git(upstream, "rev-parse", "upstream-pr") == git(tree, "rev-parse", "HEAD")
     assert git(remote, "show-ref") == before_origin
+
+
+@pytest.mark.parametrize(("url", "target"), [
+    ("https://github.com/example/example.git", "github.com/example"),
+    ("git@forgejo-one-offs:example/repo.git", "forgejo-one-offs/example"),
+    ("https://github.com.example.invalid/frdminc/repo.git", "github.com.example.invalid/frdminc"),
+    ("ssh://git@forgejo.mit.edu/SIPB/repo.git", "forgejo.mit.edu/SIPB"),
+    ("https://forgejo-one-offs/djbclark/repo.git", "forgejo-one-offs/djbclark"),
+    ("https://xn--github-9za.com/frdminc/repo.git", "xn--github-9za.com/frdminc"),
+])
+def test_foreign_remote_is_refused_before_any_contact(published, tmp_path, url, target):
+    repo, remote = published
+    git(repo, "remote", "set-url", "origin", url)
+    env, log = _shim_env(tmp_path, remote, url, with_forgejo=True)
+
+    result = _commit_env(repo, env)
+
+    assert result.returncode == 3
+    assert "remote=origin" in result.stderr
+    assert target in result.stderr
+    assert "commit saved locally" in result.stderr
+    assert "--allow-foreign-push" in result.stderr
+    assert not log.exists()
+    assert git(repo, "log", "-1", "--format=%s") == "own change"
+
+
+@pytest.mark.parametrize(("url", "problem"), [
+    ("ssh://evil.com%2f@github.com/frdminc/x", "authority"),
+    ("ssh://evil.com%2F@github.com/frdminc/x", "authority"),
+    ("ssh://git%40other@github.com/frdminc/x", "authority"),
+    ("ssh://git@other@github.com/frdminc/x", "authority"),
+    (r"ssh://git\@github.com/frdminc/x", "authority"),
+    ("ssh://git name@github.com/frdminc/x", "authority"),
+    ("ssh://git\t@github.com/frdminc/x", "authority"),
+    ("git@other@github.com:frdminc/x", "authority"),
+    ("https://gıthub.com/frdminc/x", "authority"),
+    ("https://github.com/frdminc%2Fx", "repository path"),
+    ("https://github.com/frdminc/../foreign/x", "repository path"),
+    ("https://github.com/frdminc/./x", "repository path"),
+    ("https://github.com/frdminc/x?query", "repository path"),
+    ("https://github.com/frdminc/x#fragment", "repository path"),
+])
+def test_malformed_url_is_refused_even_with_foreign_override(published, tmp_path, url, problem):
+    repo, remote = published
+    git(repo, "remote", "set-url", "origin", url)
+    env, log = _shim_env(tmp_path, remote, url, with_forgejo=False)
+
+    result = _commit_env(repo, env)
+
+    assert result.returncode == 3, result.stderr
+    assert problem in result.stderr
+    assert not log.exists()
+    assert git(repo, "log", "-1", "--format=%s") == "own change"
+
+    (repo / "mine").write_text("another change\n")
+    overridden = subprocess.run(
+        [str(SCRIPT), "--allow-foreign-push", "override change", "mine"],
+        cwd=repo, env=env, capture_output=True, text=True, timeout=60,
+    )
+    assert overridden.returncode == 3, overridden.stderr
+    assert problem in overridden.stderr
+    assert not log.exists()
+
+
+@pytest.mark.parametrize("sentinel", ["DISABLED", "DISABLE", "no_push"])
+@pytest.mark.parametrize("flags", [(), ("--allow-foreign-push",)])
+def test_non_url_pushurl_disables_push(published, tmp_path, sentinel, flags):
+    repo, remote = published
+    git(repo, "remote", "set-url", "--push", "origin", sentinel)
+    env, log = _shim_env(tmp_path, remote, sentinel, with_forgejo=False)
+
+    result = _commit_env(repo, env, *flags)
+
+    assert result.returncode == 0, result.stderr
+    assert "push disabled for remote=origin" in result.stderr
+    assert not log.exists()
+    assert git(repo, "log", "-1", "--format=%s") == "own change"
+
+
+def test_foreign_override_is_logged_and_publishes(published, tmp_path):
+    repo, remote = published
+    url = "https://github.com/example/example.git"
+    git(repo, "remote", "set-url", "origin", url)
+    env, log = _shim_env(tmp_path, remote, url, with_forgejo=False)
+
+    result = _commit_env(repo, env, "--allow-foreign-push")
+
+    assert result.returncode == 0, result.stderr
+    assert "--allow-foreign-push permits remote=origin destination=github.com/example" in result.stderr
+    assert "push -- origin HEAD:refs/heads/topic" in log.read_text()
+    assert git(remote, "rev-parse", "topic") == git(repo, "rev-parse", "HEAD")
+
+
+@pytest.mark.parametrize("rewrite", ["insteadOf", "pushInsteadOf", "explicit pushurl"])
+def test_foreign_rewrite_is_checked(published, tmp_path, rewrite):
+    repo, remote = published
+    url = "https://github.com/example/example.git"
+    git(repo, "remote", "set-url", "origin", "https://github.com/frdminc/example.git")
+    if rewrite == "explicit pushurl":
+        git(repo, "remote", "set-url", "--push", "origin", "rewrite-this")
+        git(repo, "config", f"url.{url}.insteadOf", "rewrite-this")
+    else:
+        git(repo, "config", f"url.{url}.{rewrite}", "https://github.com/frdminc/example.git")
+    env, log = _shim_env(tmp_path, remote, url, with_forgejo=False)
+
+    result = _commit_env(repo, env)
+
+    assert result.returncode == 3
+    assert "github.com/example" in result.stderr
+    assert not log.exists()

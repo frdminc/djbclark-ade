@@ -1,7 +1,8 @@
 # Claude accounts without cswap: per-account profiles (2026-12-05)
 
-**Status:** design plus a helper (read-only except `prepare`; `bin/ade-claude-account`, `config/claude-accounts.toml`); no live wiring. The live
-`~/.paseo/config.json` and the one-time sign-in are the operator's (AGENTS.md order 11).
+**Status:** the MIT profile is configured on bigmac and can serve Opus, Sonnet, and Haiku 5.5.
+The helper (`bin/ade-claude-account`, `config/claude-accounts.toml`) is read-only except for `prepare`.
+The live `~/.paseo/config.json` and the one-time sign-in are the operator's (AGENTS.md order 11).
 **Ruling (operator, 2026-12-05):** "we should make use of the different accounts via djbclark-ade routing, not via cswap. cswap
 is only there as it may be useful for account data it provides. If this is actually not true ... we can just remove it."
 `com.djbclark.cswap-auto` was stopped and launchd-disabled the same day; site-public-djbclark `25681aa` keeps the role from
@@ -120,3 +121,18 @@ all ready, 1 not ready, 2 bad config), `provider ID`, `login ID`, and `prepare I
 (`oauthAccount.emailAddress` only), the Paseo provider's `env.CLAUDE_CONFIG_DIR`, and asks the Keychain whether the hashed item
 exists (attribute lookup, never `-w`, so no decryption and no prompt). It never writes `~/.paseo/config.json`, never signs in and
 never prints a credential. Tests: `tests/test_ade_claude_account.py`.
+
+## Routing
+
+The router uses `claude-mit` only with a ready profile and fresh aiuse quota for the account in
+`config/claude-accounts.toml`. The MIT subscription has its own 20% reserve floor and capacity.
+Its quota and reservations are separate from the default Claude subscription.
+
+`bin/route_agent.py plan --kinds code --account-pool claude-mit` restricts the plan to MIT.
+`--account-pool claude` selects the default account and waives its keeper low-bid cap.
+Separate-role restrictions, quota floors, freshness, model eligibility, and frontier
+reservation requirements still apply.
+
+On 2026-12-10, authenticated MIT launches served Opus, Sonnet, and Haiku 5.5. Claude Code rejected
+Mythos 5.2 and reported exhausted usage credits for Fable 5.2 by both full model ID and alias.
+The MIT route has frontier disabled pending a successful authenticated probe.

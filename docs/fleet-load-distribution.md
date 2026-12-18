@@ -645,3 +645,68 @@ Reviewed by `cedd126 (cedd1261-c45e-47a8-b2a8-444c58c6baf7)` (`antigravity/gemin
 | `MEDIUM-4` | MEDIUM | Phase 2C/2D canaries lacked negative security, streaming, anti-herd deduplication, and split-brain fault-injection gates. | Added explicit negative/fault-injection gate checklists to both Phase 2C and Phase 2D (§XII.F). |
 | `LOW-1` | LOW | Domain string `ade.fleet.exec.v1` vs `ADE-FLEET-EXEC-V1\x00`, unused `wait_s` in `admit`, and PR #1410/#1420 fast-forward omitted on `mac`/`vps-hub`. | Standardized on `ADE-FLEET-EXEC-V1\x00` + standard envelope fields, removed `wait_s` from `admit-check`, and added all-3-host fast-forward gate (§XII.B.1–2, §XII.D). |
 
+
+## XIII. Fleet drift detection and repair
+
+Run `bin/ade-fleet doctor` for the current host, `--all` for the entire configured
+fleet, or `--host HOST` for one configured host. Add `--json` for coverage, findings,
+repair outcomes, and notification failures. Exit 0 means no actionable findings
+remain, exit 1 means actionable drift remains, and exit 2 means the doctor, a
+repair, or notification delivery failed.
+
+- For each enrolled-expected host in scope, the observer checks live NATS beacon
+  freshness with the configured age and clock-skew bounds. A broker read failure
+  leaves remote beacon health unknown. Cached and local beacons cannot satisfy
+  the NATS check. Remote coverage uses NATS only. Each host's own job checks its
+  local beacon, CoordDaemon socket, daemon status and enrollment, credential
+  boundary, checkout and sampler. Linux-to-Mac SSH is deliberately absent.
+- Set `enrolled_expected = true` or `false` on a site overlay
+  `[[fleet.host]]` row to override the default derived from fleet eligibility.
+  The sampler logs a missing socket for an enrolled-expected host at most once
+  an hour. Provider parity uses the five core IDs in section XII.D, excluding
+  optional providers. The checkout reports dirty path counts, ahead/behind
+  relative to published `origin/master`, and ancestry for PRs #1410, #1420
+  and #1374. If the published commit is absent locally, exact counts require
+  a fetch. On macOS a fresh local beacon corroborates launchd's last exit 0.
+  On Linux systemd supplies the exit timestamp and status directly.
+- `--fix` may fast-forward clean, unclaimed canonical `master` to published
+  master after verifying ancestry, or start an inactive systemd sampler timer
+  that is enabled, has no recorded activation in the current systemd user
+  manager, and whose installed files match the canonical ADE render.
+  A disabled or previously active timer, or an unloaded launchd job, requires
+  operator action.
+  Launchd reports a manually booted-out job in the same way as other unloaded
+  jobs. An already-running job, a modified definition, and any repair requiring
+  an install or daemon reload require the operator. sudo-secretspec upgrades, credentials and Paseo plugin
+  changes likewise remain operator actions. Secret checks discard both
+  output streams and use the exit codes of the daemon's machine-mode read
+  and the plain source-get. sudo.17 can report success for a machine frame
+  representing an unset key. [sudo-secretspec broker source](https://github.com/frdminc/sudo-secretspec/blob/v0.21.1-sudo.17/sudo-secretspec-cli/src/broker.rs)
+- `--notify` queues each new actionable cause to the standing load-watch
+  watcher, with `hermes-ping` as fallback. A cause that grows gets another
+  notice after 24 hours. An observed recovery clears the episode. Deduplication
+  is local to each observer, so two observers can independently see the same
+  remote outage. Opt-in runs store state in
+  `~/.local/state/djbclark-ade/fleet-doctor/causes.json`. Selfeval emits one
+  `fleet-drift-repeat` escalation after 24 hours of continuous observations
+  for the episode. A gap exceeding 45 minutes breaks continuity. Notices include
+  the operator step and [tracking issue #1412](https://github.com/frdminc/djbclark-ade/issues/1412).
+- An ineligible explicit `route_agent.py plan --host HOST` request produces a
+  blocking `dispatch_warnings` entry and an empty dispatch command. The target
+  selection remains visible for diagnosis. An explicit host can be a hard
+  platform or locality requirement, so changing it takes a fresh plan.
+
+The [optional scheduler catalog entry](../config/ade.toml) runs
+`ade-fleet doctor --all --fix --notify` every 15 minutes. After merge and
+per-host operator approval, activate the job through [ade-sched](scheduling.md)
+on that host from its canonical checkout. Approval includes scheduled promotion
+of published master into the checkout used by the host's ADE tools. Use launchd
+on macOS and the systemd user backend on Linux. For a render preview, run from the canonical checkout:
+
+```sh
+bin/ade-sched --backend systemd render config/launchd/com.djbclark.ade-fleet-doctor.plist \
+  --set "__STATE__=$HOME/.local/state/djbclark-ade/fleet-doctor-job"
+```
+
+The same plist renders through the launchd backend on macOS. Leave the fleet
+frontier migration gated on #1412 and the host's doctor results.

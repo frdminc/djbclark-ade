@@ -5,6 +5,8 @@
 # and zero site-specific exec_paths. Per-host inventory lives strictly in the local
 # site overlay at ~/.config/djbclark-ade/fleet.toml (loaded by bin/ade_fleet_config.py).
 
+# Per-host enrollment expectations belong in the site overlay's [[fleet.host]]
+# rows. Set enrolled_expected explicitly when it differs from fleet eligibility.
 schema_version = 1
 
 [fleet]

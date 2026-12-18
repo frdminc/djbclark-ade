@@ -6,6 +6,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 ROOT = Path(__file__).resolve().parent.parent
 BIN = ROOT / "bin"
 if str(BIN) not in sys.path:
@@ -487,7 +489,8 @@ def test_concrete_model_catalog_gate_and_tradeoff_without_tier2() -> None:
     assert "rank_tradeoff_exceeded_fallback_local" in hp_drop.host_reason
 
 
-def test_cli_hard_constraint_unsatisfied_and_explicit_host_warnings(monkeypatch) -> None:
+@pytest.mark.parametrize("requested", ["dann", "bigmac"])
+def test_cli_hard_constraint_unsatisfied_and_explicit_host_warnings(monkeypatch, requested) -> None:
     """Unsatisfied --os/--require-cap on local fallback and ineligible --host warn loudly on stderr."""
     import io  # noqa: PLC0415
     from unittest import mock  # noqa: PLC0415
@@ -510,7 +513,7 @@ def test_cli_hard_constraint_unsatisfied_and_explicit_host_warnings(monkeypatch)
     with mock.patch("sys.stdout", out_buf), mock.patch("sys.stderr", err_buf):
         rc = ra.main([
             "plan", "--kinds", "code", "--lead", lead, "--slice", "s1", "--cwd", "/w",
-            "--os", "linux", "--require-cap", "gpu", "--host", "dann", "--json",
+            "--os", "linux", "--require-cap", "gpu", "--host", requested, "--json",
         ])
     assert rc == 0
     sl = json.loads(out_buf.getvalue())["slices"][0]
@@ -518,7 +521,9 @@ def test_cli_hard_constraint_unsatisfied_and_explicit_host_warnings(monkeypatch)
     assert "os_mismatch:macos!=linux" in sl["host_reason"]
     assert "missing_caps:gpu" in sl["host_reason"]
     err = err_buf.getvalue()
-    assert "requested --host dann ineligible" in err
+    assert f"requested --host {requested} ineligible" in err
+    assert any(f"requested --host {requested} ineligible" in warning for warning in sl["dispatch_warnings"])
+    assert not sl["dispatch"]
     assert "does not satisfy constraints" in err
 
     # Tier-2-only alternative exceeding max_host_rank_tradeoff must also fall back to primary-local.

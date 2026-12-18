@@ -95,7 +95,7 @@ DEFAULT_STATE_DIR = os.path.expanduser("~/.local/state/firecrawl-mit-bridge")
 DEFAULT_SOCKS_HOST = "127.0.0.1"
 DEFAULT_SOCKS_PORT = 18830
 
-MIT_HOST_RE = re.compile(r"^[A-Za-z0-9._-]{1,253}$")
+MIT_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$")
 SAFE_CLASS_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
 TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.I | re.S)
 CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
@@ -337,6 +337,42 @@ class SnapshotCache:
             self._key = key
             self._domains = domains
         return domains, ""
+
+
+def _vet_script_path(path: str, label: str) -> str:
+    """Verify a fetcher script and its parent directory are non-symlink, user-owned, and non-writable.
+
+    Returns '' when valid, else a short reason tag matching SnapshotCache conventions.
+    """
+    if not path:
+        return f"{label}-bin-missing"
+    try:
+        lst = os.lstat(path)
+    except OSError:
+        return f"{label}-bin-missing"
+    if stat.S_ISLNK(lst.st_mode):
+        return f"{label}-bin-symlink"
+    if not stat.S_ISREG(lst.st_mode):
+        return f"{label}-bin-not-regular"
+    uid = os.getuid()
+    if lst.st_uid != uid:
+        return f"{label}-bin-owner"
+    if lst.st_mode & 0o022 != 0:
+        return f"{label}-bin-writable"
+    parent = os.path.dirname(os.path.abspath(path))
+    try:
+        dst = os.lstat(parent)
+    except OSError:
+        return f"{label}-dir-missing"
+    if stat.S_ISLNK(dst.st_mode):
+        return f"{label}-dir-symlink"
+    if not stat.S_ISDIR(dst.st_mode):
+        return f"{label}-dir-not-dir"
+    if dst.st_uid != uid:
+        return f"{label}-dir-owner"
+    if dst.st_mode & 0o022 != 0:
+        return f"{label}-dir-writable"
+    return ""
 
 
 # ---- Subprocess hygiene: scrubbed env, bounded reads, killpg ---------------
@@ -1080,10 +1116,13 @@ class MitBridge:
         # Never fall through to fetch.py's own SSH host default: that would send our SSH agent to a name nobody chose.
         if not self.config.mit_host:
             return None, "mit-host-unset"
+        if not MIT_HOST_RE.fullmatch(self.config.mit_host):
+            return None, "mit-host-invalid"
         if self._in_cooldown(host, "mit-fetch"):
             return None, "cooldown"
-        if not os.path.isfile(self.config.fetch_bin):
-            return None, "fetch-bin-missing"
+        bin_err = _vet_script_path(self.config.fetch_bin, "fetch")
+        if bin_err:
+            return None, bin_err
         if not os.path.isfile(self.config.pdftotext_bin) or not os.access(self.config.pdftotext_bin, os.X_OK):
             return None, "pdftotext-missing"
         if not self._ensure_private_state_dir():
@@ -1109,7 +1148,7 @@ class MitBridge:
                 "--timeout",
                 str(self.config.fetch_cli_timeout),
             ]
-            argv.extend(["--mit-host", self.config.mit_host, "--", url])
+            argv.extend([f"--mit-host={self.config.mit_host}", "--", url])
             env = scrubbed_env(include_ssh_auth_sock=True, tmpdir=run_dir)
             res = run_bounded(
                 argv,
@@ -1159,8 +1198,9 @@ class MitBridge:
     ) -> tuple[object | None, str]:
         if self._in_cooldown(host, "mit-browser"):
             return None, "cooldown"
-        if not os.path.isfile(self.config.browser_bin):
-            return None, "browser-bin-missing"
+        bin_err = _vet_script_path(self.config.browser_bin, "browser")
+        if bin_err:
+            return None, bin_err
         if not self._tunnel_listening():
             self._set_cooldown(host, "mit-browser")
             return None, "tunnel-down"

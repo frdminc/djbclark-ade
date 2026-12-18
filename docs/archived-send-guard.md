@@ -1,5 +1,10 @@
 # Archived-send guard (ls-02, 2026-11-14)
 
+Use `bin/ade-send-registered` to send to a full UUID on a registered Paseo host. The
+guard resolves and verifies the server-qualified recipient before dispatch.
+The legacy CLI guard points callers to this command when the recipient is
+remote. [Registered-host messaging](cross-harness-messaging.md#paseo-agents-on-registered-hosts)
+
 Paseo un-archives and runs an archived agent that is sent a message. On 2026-11-14 the ex-lead 994234ba came back running
 (`Archived=false`) after a message reached it, and could act as a stale lead. #669 made the ADE tools follow a
 self-handoff's successor chain for the lead ids they pin; this guard covers the other path, a bare send to an id that a
@@ -240,6 +245,31 @@ atomic, so a message right after the drain's native archive can un-archive the p
 and blocks, so this relies on that plugin being installed. (c) Delivery to a draining owner is best-effort: if its provider is
 not open the fence refuses the open and the message is never processed; the role inbox or report path is the durable one, and
 the named ack of AGENTS.md order 10 tells the sender to re-send.
+
+### Cross-host transfers
+
+The guard accepts a transferred address only when the original has been archived
+and marked retired, its `ade.transferred_to` agrees with `ade.retired_to`, and the
+successor's `ade.transferred_from` points back to the original server and agent.
+Every send ends at an exact unarchived, live successor. An unavailable or
+ambiguous route, partial retirement, or mismatched backlink blocks a verified
+transfer. A destination backlink by itself cannot prove the source was retired.
+
+A full UUID missing on the local daemon can be found by checking the online
+registered servers for the original record. The guard prefers read-only
+`paseo inspect --server SERVER UUID --json` over the paired connection. It
+checks both IDs in the response and uses the same `--server` address for the
+queued send. If the CLI does not recognize `--server`, the guard uses the
+unique endpoint from `paseo host ls --json` after checking its authenticated
+`serverId`. An authentication or identity failure on the paired route blocks
+the redirect, and the guard never retries a send over a different transport.
+The decision reports `target_server_id` and either `target_via_registry` or
+the verified legacy `target_endpoint`.
+The PATH shim uses queue behavior when the host-scoped redirect omits a send
+behavior. Explicit steer or interrupt requests still require a fresh target
+decision. The Claude Bash and MCP backstop continues to block redirects into
+old addresses. Its reason identifies the verified successor and route for an
+explicit retry.
 
 CLI: `python3 bin/ade_send_guard.py TARGET` prints the decision as JSON and exits 4 for `refuse`, 3 for `redirect` (send to the printed `target`, never to the one you asked for: `guard X && paseo send X` stops), 0 for `pass`.
 

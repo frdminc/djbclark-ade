@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Mac clipboard receiver over bounded deletable `ADE_CLIP_V1` via ADE NATS coord.sock (2026-12-18,
+     docs/nats-coordination.md): pulls `ade.clip.v1.msg.mac_clip.*`, verifies Ed25519 `ADE-CLIP-V1\x00`
+     signature bound to `clip-host:<sender_host>` in static `sign-keys.toml`, enforces TTL/skew,
+     SQLite replay protection, and at-most-once local attempt tracking, pipes UTF-8 text to `clip`,
+     and commits `clip ack` (which erases the clipboard payload from `ADE_CLIP_V1`).
+     Runs 55 s of every 60 s via ade-job-run's shared admission lock so `ade-sched reconcile` can
+     cleanly reload or uninstall it without killing a copy in flight.
+     Inventoried in config/ade.toml [install.jobs] as `ade-clip-recv` (chosen = false: waits for
+     Fork 14 r7 / fae60843 enabling the ade-coord plugin on the Mac, #1412 step 4, per-host signing
+     key provisioning, and operator-approved `broker provision-clip`).
+     Not loaded by merging this file. `bin/ade-sched` fills __ADE__, __HOME__, __STATE__ and __ADMISSION__. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.djbclark.ade-clip-recv</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__ADE__/bin/ade-job-run</string><string>--lock-dir</string><string>__ADMISSION__</string><string>com.djbclark.ade-clip-recv</string><string>--</string>
+    <string>__ADE__/bin/ade-clip-recv</string>
+    <string>--watch</string>
+    <string>--interval</string><string>1</string>
+    <string>--duration</string><string>55</string>
+  </array>
+  <key>StartInterval</key><integer>60</integer>
+  <key>RunAtLoad</key><true/>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>__HOME__/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>LC_CTYPE</key><string>UTF-8</string>
+  </dict>
+  <key>StandardOutPath</key><string>__STATE__/recv.out</string>
+  <key>StandardErrorPath</key><string>__STATE__/recv.err</string>
+</dict>
+</plist>

@@ -519,10 +519,12 @@ def current_lead(lead: str) -> str:
 class _GuardedLead(tuple):
     """2-tuple `(target, blocked)` carrying `.remote_host` for cross-host redirects."""
     remote_host: str | None
+    remote_server: str | None
 
-    def __new__(cls, target: str, blocked: str | None, remote_host: str | None = None):
+    def __new__(cls, target: str, blocked: str | None, remote_host: str | None = None, remote_server: str | None = None):
         self = super().__new__(cls, (target, blocked))
         self.remote_host = remote_host
+        self.remote_server = remote_server
         return self
 
 
@@ -540,13 +542,12 @@ def guarded_lead(lead, paseo):
         return _GuardedLead(lead, None)
     if d.action == ade_send_guard.REFUSE:
         return _GuardedLead(lead, d.reason)
-    resolved_host = None
+    resolved_host, resolved_server = None, None
     if d.action == ade_send_guard.REDIRECT:
-        target_srv = getattr(d, "target_server_id", None)
-        if target_srv:
-            local_srv = ade_send_guard._local_server_id()
-            resolved_host = None if (local_srv and target_srv == local_srv) else str(target_srv)
-        return _GuardedLead(d.target, None, remote_host=resolved_host)
+        if getattr(d, "target_server_id", None):
+            resolved_host = d.target_endpoint
+            resolved_server = d.target_server_id if d.target_via_registry else None
+        return _GuardedLead(d.target, None, remote_host=resolved_host, remote_server=resolved_server)
     return _GuardedLead(lead, None)
 
 
@@ -564,12 +565,14 @@ def send_to_leads(items: list[dict], wake_id: str, report: dict) -> int:
         guarded = guarded_lead(lead, paseo)
         target, blocked = guarded
         target_host = getattr(guarded, "remote_host", None)
+        target_server = getattr(guarded, "remote_server", None)
         if blocked:  # ls-02: a send would un-archive and run it; the items stay open for the next wake
             report["leads"][lead] = {"status": "refused", "items": [i["id"] for i in its], "error": blocked[:200]}
             failed += 1
             continue
         host_args = ["--host", target_host] if target_host else []
-        rc, out, _ = run(paseo + host_args + ["agent", "inspect", target, "--json"], 20)
+        server_args = ["--server", target_server] if target_server else []
+        rc, out, _ = run(paseo + host_args + ["agent", "inspect", *server_args, target, "--json"], 20)
         try:
             inspected = json.loads(out)
         except ValueError:
@@ -577,13 +580,14 @@ def send_to_leads(items: list[dict], wake_id: str, report: dict) -> int:
         candidate = inspected.get("Id") if isinstance(inspected, dict) else None
         if (rc != 0 or not isinstance(candidate, str) or not AGENT_RE.fullmatch(candidate)
                 or not candidate.startswith(target) or inspected.get("Archived") is not False
+                or (target_server and (candidate != target or inspected.get("ServerId") != target_server))
                 or inspected.get("PendingPermissions") != []):
             report["leads"][lead] = {"status": "refused", "items": [i["id"] for i in its],
                                      "error": "inspect did not confirm an unarchived lead with no pending cards"}
             failed += 1
             continue
         target = candidate
-        rc, out, err = run(paseo + host_args + ["send", "--json", "--no-wait", "--behavior", "queue", "--", target, message_for(its, wake_id)], 60)
+        rc, out, err = run(paseo + host_args + ["send", *server_args, "--json", "--no-wait", "--behavior", "queue", "--", target, message_for(its, wake_id)], 60)
         status = None
         try:
             parsed = json.loads(out)

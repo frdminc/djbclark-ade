@@ -48,6 +48,9 @@ def save():
     data_path.write_text(json.dumps(d))
 if a[:3] == ["provider", "ls", "--json"]:
     print(json.dumps(d.get("providers", [])))
+elif a[:2] == ["status", "--json"] and "server_ids" in d:
+    print(json.dumps({"serverId": d["server_ids"].pop(0)}))
+    save()
 elif a[:3] == ["workspace", "ls", "--json"]:
     print(json.dumps(d["workspaces"]))
 elif a[:2] == ["workspace", "rename"]:
@@ -4060,7 +4063,12 @@ def test_own_pane_id_inside_a_paseo_agent_launches_as_that_agent(env, monkeypatc
 
 # -- Issue #1348: launch-time --reservation enforcement + automatic post-launch attach ------------------------------
 
-def _frontier_launch_env(tmp_path, monkeypatch, *, mutate_ledger_during_run: str | None = None):
+LOCAL_FRONTIER_SERVER = "srv_local_frontier"
+FOREIGN_FRONTIER_SERVER = "srv_foreign_frontier"
+
+
+def _frontier_launch_env(tmp_path, monkeypatch, *, mutate_ledger_during_run: str | None = None,
+                         server_ids: list[str | None] | None = None):
     """Explicit-env harness for frontier reservation tests: uses ADE_WORKER_RUN_PASEO + ADE_FRONTIER_RESERVATIONS
     (no PATH reordering)."""
     ledger_path = tmp_path / "ledger" / "frontier-reservations.json"
@@ -4075,6 +4083,8 @@ def _frontier_launch_env(tmp_path, monkeypatch, *, mutate_ledger_during_run: str
         "run_err": "Created workspace wks_fr01 - master (master)\n",
         "inspect_cwd": "/repo",
     }
+    if server_ids is not None:
+        data["server_ids"] = server_ids
     data_path.write_text(json.dumps(data))
     extra_run = ""
     if mutate_ledger_during_run == "corrupt":
@@ -4116,7 +4126,8 @@ def _frontier_launch_env(tmp_path, monkeypatch, *, mutate_ledger_during_run: str
 
 
 def _write_ledger_row(ledger_path: Path, *, rid: str = "fr-test-01", pool: str = "codex", state: str = "held",
-                      until_offset: float = 3600.0, holder: str = LEAD):
+                      until_offset: float = 3600.0, holder: str = LEAD, origin_server_id: str | None = None,
+                      target_server_id: str | None = None):
     import time as _t
     now = _t.time()
     row = {
@@ -4125,6 +4136,10 @@ def _write_ledger_row(ledger_path: Path, *, rid: str = "fr-test-01", pool: str =
     }
     if state == "settling":
         row.update(released_at=now - 5.0, settle_until=now + 1795.0)
+    if origin_server_id is not None:
+        row["origin_server_id"] = origin_server_id
+    if target_server_id is not None:
+        row["target_server_id"] = target_server_id
     ledger_path.parent.mkdir(parents=True, exist_ok=True)
     ledger_path.write_text(json.dumps({"schema": 1, "r": [row]}))
     return row
@@ -4223,6 +4238,184 @@ def test_frontier_launch_with_valid_reservation_launches_and_auto_attaches_consu
     saved = json.loads(ledger_path.read_text())["r"]
     assert saved[0]["id"] == "fr-ok-1" and saved[0]["consumers"] == [AGENT]
     assert any(c["argv"][0] == "run" for c in calls())
+
+
+def _named_claude_profile(tmp_path, monkeypatch, provider, *, checked_account=True):
+    """Install a provider declaration in the stub daemon home, with an isolated account directory."""
+    home = tmp_path / "operator-home"
+    monkeypatch.setenv("HOME", str(home))
+    account = home / ".claude-accounts" / ("pro" if checked_account else "different-account")
+    account.mkdir(parents=True, mode=0o700)
+    paseo_home = Path(os.environ["PASEO_HOME"])
+    paseo_home.mkdir()
+    config = {"agents": {"providers": {provider: {"extends": "claude", "env": {"CLAUDE_CONFIG_DIR": str(account)}}}}}
+    (paseo_home / "config.json").write_text(json.dumps(config))
+
+
+@pytest.mark.parametrize("model,pool,holder,diagnostic", [
+    ("fable", "claude-mit", LEAD, None),
+    ("claude-fable-5-2", "claude-mit", LEAD, None),
+    ("fable", "claude", LEAD, "is for pool 'claude', not 'claude-mit'"),
+    ("fable", "claude-mit", OTHER_LEAD, "not lead"),
+])
+def test_frontier_launch_uses_exact_named_claude_account_reservation(tmp_path, monkeypatch, capsys,
+                                                                    model, pool, holder, diagnostic):
+    ledger_path, _, calls = _frontier_launch_env(tmp_path, monkeypatch, server_ids=[LOCAL_FRONTIER_SERVER] * 2)
+    original = _write_ledger_row(ledger_path, rid="fr-mit", pool=pool, state="held", holder=holder,
+                                 origin_server_id=LOCAL_FRONTIER_SERVER, target_server_id=LOCAL_FRONTIER_SERVER)
+    mod = load_script(monkeypatch)
+    _, router = mod._frontier_modules()
+    provider = f"claude-mit/{model}"
+
+    def verified_profile(provider_spec, model_spec, *, kind):
+        assert (provider_spec, model_spec, kind) == (provider, "", "frontier")
+        # Exercise the future launcher contract even while live MIT Fable is disabled.
+        return "frontier", "claude-mit", None
+
+    monkeypatch.setattr(router, "classify_frontier_consumer", verified_profile)
+    rc = mod.main(["--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--reservation", "fr-mit", "--",
+                   "--provider", provider, "--label", "ade.kind=frontier", "--no-wait", "Review PR"])
+    streams = capsys.readouterr()
+    if diagnostic is not None:
+        assert rc == 1 and diagnostic in streams.err, streams.err
+        assert not calls()
+        assert json.loads(ledger_path.read_text())["r"] == [original]
+        return
+
+    assert rc == 0, streams.err
+    out = json.loads(streams.out)
+    assert out["agentId"] == AGENT and out["reservationId"] == "fr-mit" and out["reservationAttached"] is True
+    saved, = json.loads(ledger_path.read_text())["r"]
+    assert saved["pool"] == "claude-mit" and saved["consumers"] == [f"{LOCAL_FRONTIER_SERVER}:{AGENT}"]
+    launch, = [c["argv"] for c in calls() if c["argv"][0] == "run"]
+    assert launch[launch.index("--provider") + 1] == provider
+
+
+@pytest.mark.parametrize("provider,model,checked_account", [
+    ("claude-mit", "fable", True),
+    ("claude-mit", "claude-mythos-5-2", True),
+    ("claude-mit", "fable", False),
+    ("claude-unmapped", "fable", True),
+])
+def test_frontier_launch_refuses_unverified_claude_account_or_model(tmp_path, monkeypatch, provider,
+                                                                  model, checked_account):
+    ledger_path, run, calls = _frontier_launch_env(tmp_path, monkeypatch)
+    _named_claude_profile(tmp_path, monkeypatch, provider, checked_account=checked_account)
+    original = _write_ledger_row(ledger_path, rid="fr-mit", pool="claude-mit", state="held")
+    res = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--reservation", "fr-mit", "--",
+              "--provider", f"{provider}/{model}", "--label", "ade.kind=frontier", "--no-wait", "Review PR")
+    assert res.returncode == 1 and "cannot verify frontier launch" in res.stderr, res.stderr
+    assert not calls()
+    assert json.loads(ledger_path.read_text())["r"] == [original]
+
+
+@pytest.mark.parametrize("provider,pool,checked_account,diagnostic", [
+    ("claude-mit", "claude-mit", True, None),
+    ("claude-mit", "claude", True, "is for pool 'claude', not 'claude-mit'"),
+    ("claude-mit", "claude-mit", False, "Paseo profile does not prove the configured Claude account binding"),
+    ("claude-unmapped", "claude", True, "no dedicated Claude account binding"),
+])
+def test_ordinary_named_claude_launch_with_reservation_requires_verified_pool(
+    tmp_path, monkeypatch, capsys, provider, pool, checked_account, diagnostic,
+):
+    ledger_path, _, calls = _frontier_launch_env(tmp_path, monkeypatch, server_ids=[LOCAL_FRONTIER_SERVER] * 2)
+    _named_claude_profile(tmp_path, monkeypatch, provider, checked_account=checked_account)
+    original = _write_ledger_row(ledger_path, rid="fr-ordinary", pool=pool, state="held",
+                                 origin_server_id=LOCAL_FRONTIER_SERVER, target_server_id=LOCAL_FRONTIER_SERVER)
+    mod = load_script(monkeypatch)
+    _, router = mod._frontier_modules()
+    import ade_claude_account
+
+    # The profile and account binding use the actual config readers. Mock the
+    # identities so no credentials or installed account are needed in this test.
+    monkeypatch.setattr(router, "active_claude_account", lambda: "default@example.com")
+    monkeypatch.setattr(ade_claude_account, "status_row", lambda *args, **kwargs: {"ready": True})
+    rc = mod.main(["--lead", LEAD, "--slice", "code", "--cwd", "/repo", "--reservation", "fr-ordinary", "--",
+                   "--provider", provider, "--model", "claude-sonnet-5-5", "--no-wait", "Write code"])
+    streams = capsys.readouterr()
+    if diagnostic is not None:
+        assert rc == 1 and diagnostic in streams.err, streams.err
+        assert not calls()
+        assert json.loads(ledger_path.read_text())["r"] == [original]
+        return
+
+    assert rc == 0, streams.err
+    assert json.loads(streams.out)["reservationAttached"] is True
+    saved, = json.loads(ledger_path.read_text())["r"]
+    assert saved["pool"] == "claude-mit" and saved["consumers"] == [f"{LOCAL_FRONTIER_SERVER}:{AGENT}"]
+    launch, = [c["argv"] for c in calls() if c["argv"][0] == "run"]
+    assert launch[launch.index("--provider") + 1] == provider
+    assert launch[launch.index("--model") + 1] == "claude-sonnet-5-5"
+
+
+@pytest.mark.parametrize("origin,target,server_ids,diagnostic", [
+    (FOREIGN_FRONTIER_SERVER, LOCAL_FRONTIER_SERVER, [LOCAL_FRONTIER_SERVER], "not pinned to local Paseo server"),
+    (LOCAL_FRONTIER_SERVER, FOREIGN_FRONTIER_SERVER, [LOCAL_FRONTIER_SERVER], "not pinned to local Paseo server"),
+    (None, None, [LOCAL_FRONTIER_SERVER], "not pinned to local Paseo server"),
+    (LOCAL_FRONTIER_SERVER, LOCAL_FRONTIER_SERVER, [None], "cannot verify local Paseo server identity"),
+    (LOCAL_FRONTIER_SERVER, LOCAL_FRONTIER_SERVER, [LOCAL_FRONTIER_SERVER, FOREIGN_FRONTIER_SERVER],
+     "local Paseo server changed before claiming"),
+])
+def test_frontier_named_claude_requires_current_local_server_pin(
+    tmp_path, monkeypatch, capsys, origin, target, server_ids, diagnostic,
+):
+    ledger_path, _, calls = _frontier_launch_env(tmp_path, monkeypatch, server_ids=server_ids)
+    monkeypatch.setenv("ADE_FLEET_LOCAL_SERVER_ID", LOCAL_FRONTIER_SERVER)
+    original = _write_ledger_row(ledger_path, pool="claude-mit", origin_server_id=origin, target_server_id=target)
+    mod = load_script(monkeypatch)
+    _, router = mod._frontier_modules()
+    monkeypatch.setattr(router, "classify_frontier_consumer", lambda *a, **kw: ("frontier", "claude-mit", None))
+    rc = mod.main(["--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--reservation", original["id"], "--",
+                   "--provider", "claude-mit/fable", "--no-wait", "Review PR"])
+    assert rc == 1 and diagnostic in capsys.readouterr().err
+    assert not any(c["argv"][0] == "run" for c in calls())
+    assert json.loads(ledger_path.read_text())["r"] == [original]
+
+
+@pytest.mark.parametrize("extra_flags,provider_flags,diagnostic", [
+    (["--target-host", "remote-host", "--force-remote"], ["--provider", "claude-mit/fable"], "only launch locally"),
+    (["--on-behalf-of-lead", "--lead-server-id", FOREIGN_FRONTIER_SERVER, "--remote-frontier-claim-token", "remote-token"],
+     ["--provider", "claude-mit/fable"], "only launch locally"),
+    ([], [], "requires the verified named Claude provider"),
+])
+def test_frontier_named_claude_refuses_remote_or_unspecified_provider(
+    tmp_path, monkeypatch, capsys, extra_flags, provider_flags, diagnostic,
+):
+    ledger_path, _, calls = _frontier_launch_env(tmp_path, monkeypatch, server_ids=[LOCAL_FRONTIER_SERVER])
+    original = _write_ledger_row(ledger_path, pool="claude-mit", origin_server_id=LOCAL_FRONTIER_SERVER,
+                                 target_server_id=LOCAL_FRONTIER_SERVER)
+    mod = load_script(monkeypatch)
+    _, router = mod._frontier_modules()
+    if provider_flags:
+        monkeypatch.setattr(router, "classify_frontier_consumer", lambda *a, **kw: ("frontier", "claude-mit", None))
+
+    def unexpected_remote_launch(**kwargs):
+        pytest.fail("an account-pinned reservation reached remote provisioning")
+
+    monkeypatch.setattr(mod._fwr(), "launch_remote", unexpected_remote_launch)
+    rc = mod.main(["--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--reservation", original["id"], *extra_flags,
+                   "--", *provider_flags, "--no-wait", "Review PR"])
+    assert rc == 1 and diagnostic in capsys.readouterr().err
+    assert not any(c["argv"][0] == "run" for c in calls())
+    assert json.loads(ledger_path.read_text())["r"] == [original]
+
+
+def test_frontier_named_claude_rejects_pin_change_between_preflight_and_claim(tmp_path, monkeypatch):
+    ledger_path, _, _ = _frontier_launch_env(tmp_path, monkeypatch, server_ids=[LOCAL_FRONTIER_SERVER] * 2)
+    original = _write_ledger_row(ledger_path, pool="claude-mit", origin_server_id=LOCAL_FRONTIER_SERVER,
+                                 target_server_id=LOCAL_FRONTIER_SERVER)
+    mod = load_script(monkeypatch)
+    _, router = mod._frontier_modules()
+    monkeypatch.setattr(router, "classify_frontier_consumer", lambda *a, **kw: ("frontier", "claude-mit", None))
+    plan = mod.plan_frontier_reservation(
+        [("--provider", "claude-mit/fable")], original["id"], lead=LEAD, repo="repo", slice_name="rev1",
+    )
+    changed = dict(original, target_server_id=FOREIGN_FRONTIER_SERVER)
+    ledger_path.write_text(json.dumps({"schema": 1, "r": [changed]}))
+
+    with pytest.raises(mod.Refused, match="not pinned to local server"):
+        mod.claim_frontier_slot(plan)
+    assert json.loads(ledger_path.read_text())["r"] == [changed]
 
 
 def test_frontier_launch_accepts_shares_pool_peer_reservation_and_attaches(tmp_path, monkeypatch):

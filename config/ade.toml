@@ -338,6 +338,22 @@ access = "cli-only"
 # ui-automation (2026-11-21): Sonnet 5.5 at high; a lead re-plans onto Opus when an attempt fails (an escalation, not a second rank).
 models = { judgment = "opus --effort high", frontier = "claude-mythos-5-2 --effort high", code = "sonnet --effort high", research = "opus --effort high", bulk = "haiku --effort low", mechanical = "haiku --effort low", ui-automation = "sonnet --effort high" }
 
+[[service]]
+name = "claude-mit"
+agent = "claude-mit"
+cli = "Claude Code MIT account (profile claude-mit)"
+good_at = { judgment = 2, code = 13, research = 11, bulk = 32, mechanical = 30, ui-automation = 2 }
+fallback_kinds = ["bulk", "mechanical"]
+billing = "subscription"
+judgment_tier = true
+access = "cli-only"
+measured_only = true
+reserve_floor = 20.0
+note = "MIT Pro subscription profile; exact account binding in config/claude-accounts.toml"
+# Authenticated probes on 2026-12-10 served all three models below. Mythos 5.2 was
+# rejected; Fable 5.2 reported exhausted usage credits, so frontier stays disabled.
+models = { judgment = "claude-opus-5-5 --effort high", code = "claude-sonnet-5-5 --effort high", research = "claude-opus-5-5 --effort high", bulk = "claude-haiku-5-5 --effort low", mechanical = "claude-haiku-5-5 --effort low", ui-automation = "claude-sonnet-5-5 --effort high" }
+
 # The Claude Max plan's monthly API credits (an expiring dollar grant; aiuse labels the pool
 # "omp credits", provider `omp`). The omp executable is retired (2026-11-08); the intended
 # successor is Pi on Anthropic API (`paseo run --provider pi …` once pool acceptance lands),
@@ -692,9 +708,8 @@ spell = { codex = "{id}", opencode-go = "opencode-go/{id}" }
 cascade = 2
 pools = {}
 
-# Mythos 5.2 is the frontier role (operator 2026-12-06): same model as Fable 5.2 without its safeguards, reachable only on a
-# verified account (the default gmail login; `claude-mit` is not verified and is not a routed service). No alias: the
-# `claude` spell uses the full id because a `mythos` CLI alias is unverified.
+# Mythos 5.2 is the frontier role on the verified default Claude account (operator 2026-12-06).
+# The `claude` spell uses the full id because a `mythos` CLI alias is unverified.
 [model_tiers.model.claude-mythos-5-2]
 vendor = "claude"
 display = "Mythos 5.2"
@@ -1010,6 +1025,19 @@ probe_argv = ["bash", "-n", "{bin}/skill-everywhere"]
 presence = "skill-everywhere"
 platforms = ["mac", "linux"]
 notes = "Apply links the CLI; a follow-up --all sync is update_argv / later reconcile. Doctor syntax-checks the script (not --check --all)."
+
+[[install.component]]
+id = "ade-send-registered"
+class = "hard"
+summary = "Send guarded Paseo messages and verify acknowledgements across registered hosts"
+source = "bin/ade-send-registered"
+install = "symlink bin/ade-send-registered into ~/.local/bin"
+install_argv = ["{bin}/ade-user-install", "link", "ade-send-registered", "--root", "{root}", "--prefix", "{prefix}"]
+update = "repo pull (symlink target)"
+probe = "ade-send-registered --help"
+probe_argv = ["ade-send-registered", "--help"]
+presence = "ade-send-registered"
+platforms = ["mac", "linux"]
 
 [[install.component]]
 id = "firecrawl-router"
@@ -1670,6 +1698,20 @@ platforms = ["linux"]
 # that bin/route_agent.py reads fresh on a Linux lead host (2026-12-17, vps-hub after the bigmac evacuation).
 
 [[install.jobs]]
+name = "ade-fleet-doctor"
+kind = "ade-sched"
+owner = "djbclark-ade"
+class = "optional"
+chosen = false
+label = "com.djbclark.ade-fleet-doctor"
+plist = "config/launchd/com.djbclark.ade-fleet-doctor.plist"
+schedule = "StartInterval 900"
+command = "bin/ade-fleet doctor --all --fix --notify"
+set = ["__STATE__={home}/.local/state/djbclark-ade/fleet-doctor-job"]
+platforms = ["mac", "linux"]
+notes = "Opt in on each fleet host after operator approval. On Linux use the systemd user backend."
+
+[[install.jobs]]
 name = "ade-queue-age"
 kind = "ade-sched"
 owner = "djbclark-ade"
@@ -1799,6 +1841,20 @@ command = "bin/ade-no-report-watch"
 set = ["__STATE__={home}/.local/state/djbclark-ade/no-report"]
 platforms = ["mac"]
 notes = "NO-REPORT watcher (2026-12-04, issue #1287): reads the launch receipts bin/ade-worker-run writes and, when a worker's first turn ended with its reserved report stub untouched and no done marker, writes the done marker with a `NO-REPORT:` first line and sends the lead one notice (docs/no-report-detector.md). Zero-token; never retries, archives or edits a worker or its stub. Not chosen: the operator installs it."
+
+[[install.jobs]]
+name = "ade-clip-recv"
+kind = "ade-sched"
+owner = "djbclark-ade"
+class = "optional"
+chosen = false
+label = "com.djbclark.ade-clip-recv"
+plist = "config/launchd/com.djbclark.ade-clip-recv.plist"
+schedule = "StartInterval 60"
+command = "bin/ade-clip-recv --watch --interval 1 --duration 55"
+set = ["__STATE__={home}/.local/state/djbclark-ade/clip-recv"]
+platforms = ["mac"]
+notes = "Mac clipboard receiver for Linux `clip` over bounded deletable `ADE_CLIP_V1` via `coord.sock` (2026-12-18): verifies Ed25519 `ADE-CLIP-V1` signatures bound to `clip-host:<host>` in static `sign-keys.toml`, TTL/skew, SQLite replay store, and at-most-once attempt tracking before piping UTF-8 text to `clip`, then acks and erases the message from `ADE_CLIP_V1`. Zero-token; never logs clipboard text. Not chosen until Fork 14 r7 (`fae60843`) enables the ade-coord plugin on the Mac (#1412 step 4), per-host signing keys are provisioned, `ADE_CLIP_V1` is provisioned (`broker provision-clip`), and `mac_clip` is enrolled (docs/nats-coordination.md)."
 
 [[install.jobs]]
 name = "ade-tool-updates"

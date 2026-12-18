@@ -692,3 +692,88 @@ def test_an_empty_word_before_the_verb_does_not_hide_a_write(world, args):
     r = run(world, *args)
     assert r.returncode == 4 and calls(world) == []
     assert [row["state"] for row in audit_rows(world)] == ["refused"]
+
+
+# ---- issue #1345: flags before `api` and empty/dash words before `pr`/`issue`/`api` ----------------------------
+
+
+@pytest.mark.parametrize("args,verb,endpoint", [
+    (["-X", "POST", "api", "repos/o/r/issues/1/comments"], "POST", "repos/o/r/issues/1/comments"),
+    (["--method", "DELETE", "api", "repos/o/r/git/refs/heads/x"], "DELETE", "repos/o/r/git/refs/heads/x"),
+    (["--method=PATCH", "api", "repos/o/r/issues/1"], "PATCH", "repos/o/r/issues/1"),
+    (["-XPOST", "api", "repos/o/r/issues/1/comments"], "POST", "repos/o/r/issues/1/comments"),
+    (["-X=POST", "api", "repos/o/r/issues/1/comments"], "POST", "repos/o/r/issues/1/comments"),
+    (["-iXPOST", "api", "repos/o/r/issues/1/comments"], "POST", "repos/o/r/issues/1/comments"),
+    (["-f", "body=secret-text", "api", "repos/o/r/issues/1/comments"], "POST", "repos/o/r/issues/1/comments"),
+    (["-F", "body=@body.md", "api", "repos/o/r/issues/1/comments"], "POST", "repos/o/r/issues/1/comments"),
+    (["--raw-field", "body=secret-text", "api", "repos/o/r/issues/1/comments"], "POST", "repos/o/r/issues/1/comments"),
+    (["--field=body=secret-text", "api", "repos/o/r/issues/1/comments"], "POST", "repos/o/r/issues/1/comments"),
+    (["--input", "payload.json", "api", "repos/o/r/issues/1/comments"], "POST", "repos/o/r/issues/1/comments"),
+    (["--input", "-", "api", "repos/o/r/issues/1/comments"], "POST", "repos/o/r/issues/1/comments"),
+    (["-f", "query=mutation { addStar(input: {}) { clientMutationId } }", "api", "graphql"], "POST", "graphql"),
+    (["-f=query=mutation { addStar(input: {}) { clientMutationId } }", "api", "graphql"], "POST", "graphql"),
+    (["--silent", "repos/o/r/issues/1/comments", "api", "-X", "POST"], "POST", "repos/o/r/issues/1/comments"),
+    (["-i", "repos/o/r/issues/1/comments", "api", "-f", "body=secret-text"], "POST", "repos/o/r/issues/1/comments"),
+    (["--silent", "-X", "api", "POST", "repos/o/r/issues/1/comments"], "POST", "repos/o/r/issues/1/comments"),
+    (["-X", "POST", "api", "--", "repos/o/r/issues/1/comments"], "POST", "repos/o/r/issues/1/comments"),
+    (["-X", "GET", "api", "-X", "POST", "repos/o/r/issues"], "POST", "repos/o/r/issues"),
+    (["-R", "o/r", "api", "-X", "POST", "repos/o/r/issues/1/comments"], "POST", "repos/o/r/issues/1/comments"),
+    (["--unknown", "secret-val", "api", "-X", "POST", "repos/o/r/issues/1/comments"], "POST", "repos/o/r/issues/1/comments"),
+    (["--unknown", "graphql", "api", "-X", "POST", "repos/o/r/issues/1/comments"], "POST", "repos/o/r/issues/1/comments"),
+    (["", "api", "-X", "POST", "repos/o/r/issues/1/comments"], "POST", "repos/o/r/issues/1/comments"),
+    (["-", "api", "-X", "POST", "repos/o/r/issues/1/comments"], "POST", "repos/o/r/issues/1/comments"),
+])
+def test_api_write_with_flags_before_api_is_audited(world, args, verb, endpoint):
+    """Issue #1345 item 1: cobra passes flags placed before `api` to `api`'s flag parser, so those writes must be audited
+    without logging field values or non-api flag values as the endpoint."""
+    r = run(world, *args, stdin="{}" if "-" in args else None)
+    assert r.returncode == 0, r.stderr
+    rows = audit_rows(world)
+    assert [row["state"] for row in rows] == ["started", "done"]
+    assert rows[0]["sub"] == "api" and rows[0]["verb"] == verb and rows[0]["endpoint"] == endpoint
+    text = (world["tmp"] / ".local/state/djbclark-ade/gh-audit/writes.jsonl").read_text()
+    for word in ("secret-text", "secret-val"):
+        assert word not in text
+
+
+def test_refused_api_write_with_field_before_api_is_audited_as_refused(world):
+    """Issue #1345 item 1: a refused `gh -f body=APPROVE api ...` write must leave a `refused` audit line."""
+    r = run(world, "-f", "body=" + APPROVE, "api", "repos/o/r/issues/1/comments")
+    assert r.returncode == 4 and calls(world) == []
+    rows = audit_rows(world)
+    assert [row["state"] for row in rows] == ["refused"]
+    assert rows[0]["sub"] == "api" and rows[0]["verb"] == "POST" and rows[0]["endpoint"] == "repos/o/r/issues/1/comments"
+
+
+@pytest.mark.parametrize("args", [
+    ["-X", "GET", "api", "repos/o/r/issues", "-f", "state=open"],
+    ["-f", "state=open", "api", "-X", "GET", "repos/o/r/issues"],
+    ["-X", "POST", "api", "-X", "GET", "repos/o/r/issues"],
+    ["-f", "query=query { viewer { login } }", "api", "graphql"],
+    ["--paginate", "graphql", "api", "-f", "query=query { viewer { login } }"],
+    ["--unknown", "-X", "api", "repos/o/r/issues/1/comments"],
+])
+def test_api_reads_and_unknown_pre_api_flags_are_not_audited_as_writes(guard, args):
+    """Issue #1345 item 1: explicit GET overrides, GraphQL queries, and non-api flags whose values look like `-X` must not
+    produce false-positive audit records."""
+    assert guard.outward_write(args) is None
+
+
+@pytest.mark.parametrize("args,target,repo", [
+    (["", "pr", "merge", "5"], "5", None),
+    (["-", "pr", "merge", "5"], "5", None),
+    (["pr", "", "merge", "5"], "5", None),
+    (["pr", "-", "merge", "5"], "5", None),
+    (["--squash", "", "pr", "merge", "5"], "5", None),
+    (["-R", "", "pr", "merge", "5"], "5", ""),
+    (["-R", "-", "pr", "merge", "5"], "5", "-"),
+    (["-R", "", "", "pr", "merge", "5"], "5", ""),
+    (["-R", "o/r", "--squash", "5", "pr", "merge"], "5", "o/r"),
+    (["pr", "merge", "my-branch", "5"], None, None),
+])
+def test_pr_write_audit_handles_empty_and_dash_words_without_breaking_flag_values(guard, args, target, repo):
+    """Issue #1345 item 2 & follow-up: stray `""` or bare `-` words before the group/verb must not shadow the numeric target,
+    while `""` or `-` passed as a flag value (`-R ""`, `-R -`) stays paired with its flag."""
+    rec = guard.outward_write(args)
+    assert rec == {"sub": "pr", "verb": "merge", "target": target, "repo": repo}
+

@@ -124,6 +124,64 @@ def test_shared_nats_cas_ledger_retries_conflict_and_enforces_remote_claim_hands
     assert afr.reconciled(rel, now + 15.0) is True   # >= +5.0 s margin
 
 
+@pytest.mark.parametrize("origin, target, requested", [
+    ("srv_other", "srv_local", {}),
+    ("srv_local", "srv_other", {}),
+    ("srv_local", "srv_local", {"origin_server_id": "srv_other"}),
+    ("srv_local", "srv_local", {"target_server_id": "srv_other"}),
+])
+def test_pinned_claim_refuses_wrong_stored_or_requested_server(tmp_path, origin, target, requested):
+    path = tmp_path / "frontier.json"
+    backend = _MockNatsBackend()
+    row = afr.reserve(pool="claude-mit", holder="lead", peers=set(), cap=1, estimate_pct=10,
+                      origin_server_id=origin, target_server_id=target,
+                      now=1000, path=path, nats_backend=backend)
+    with pytest.raises(afr.Refused, match="not pinned to local server"):
+        afr.claim_launch(row["id"], claim_token="token", pinned_server_id="srv_local",
+                         now=1001, path=path, nats_backend=backend, **requested)
+    assert backend.cas_calls == 1
+    assert afr.read_state(path, nats_backend=backend)[0] == [row]
+
+
+def test_pinned_claim_rechecks_after_nats_cas_conflict(tmp_path, monkeypatch):
+    path = tmp_path / "frontier.json"
+    backend = _MockNatsBackend()
+    row = afr.reserve(pool="claude-mit", holder="lead", peers=set(), cap=1, estimate_pct=10,
+                      origin_server_id="srv_local", target_server_id="srv_local",
+                      now=1000, path=path, nats_backend=backend)
+    real_cas = backend.cas
+
+    def retarget(_seq, _record):
+        monkeypatch.setattr(backend, "cas", real_cas)
+        retargeted = afr.claim_launch(row["id"], claim_token="competing-claim",
+                                      target_server_id="srv_other", now=1001, path=path, nats_backend=backend)
+        assert retargeted["target_server_id"] == "srv_other"
+        assert afr.unclaim_launch(row["id"], claim_token="competing-claim",
+                                  now=1001, path=path, nats_backend=backend)
+        seq, record = backend.get()
+        raise afr.NatsCasConflict({"seq": seq, "record": record})
+
+    monkeypatch.setattr(backend, "cas", retarget)
+    with pytest.raises(afr.Refused, match="not pinned to local server"):
+        afr.claim_launch(row["id"], claim_token="pinned-claim", pinned_server_id="srv_local",
+                         now=1001, path=path, nats_backend=backend)
+    [stored] = afr.read_state(path, nats_backend=backend)[0]
+    assert stored["target_server_id"] == "srv_other"
+    assert "launch_claim" not in stored
+
+
+def test_pinned_claim_preserves_both_server_ids(tmp_path):
+    path = tmp_path / "frontier.json"
+    backend = _MockNatsBackend()
+    row = afr.reserve(pool="claude-mit", holder="lead", peers=set(), cap=1, estimate_pct=10,
+                      origin_server_id="srv_local", target_server_id="srv_local",
+                      now=1000, path=path, nats_backend=backend)
+    claimed = afr.claim_launch(row["id"], claim_token="token", pinned_server_id="srv_local",
+                               now=1001, path=path, nats_backend=backend)
+    assert claimed["launch_claim"] == "token"
+    assert claimed["origin_server_id"] == claimed["target_server_id"] == "srv_local"
+
+
 def test_nats_backend_fails_closed_when_broker_unavailable(tmp_path: Path) -> None:
     mirror = tmp_path / "frontier.json"
     down = _MockNatsBackend(fail_always=True)

@@ -3,7 +3,7 @@
 Covers Phase 2D verification gates:
 - Gate 3: external `paseo send` to a predecessor mid-handoff (`state == "transferring"`) is refused (`exit 4`)
   over both local and `--host` remote sends, never waking the predecessor.
-- Gate 5: cross-host redirect rewrites both `--host <target_server_id>` (injects when remote & absent, replaces
+- Gate 5: cross-host redirect rewrites both the verified `--host <endpoint>` (injects when remote & absent, replaces
   existing `--host`, strips `--host` when redirected back to local) and `<agent_id>`, while still refusing
   `--behavior steer|interrupt`, self-redirect, and invalid `target_server_id`.
 - Fail-closed successor verification before redirecting: archived, unknown, or unreachable successors on the
@@ -33,11 +33,15 @@ from test_ade_lead_succession import A, B, C, write_link  # noqa: E402
 from test_ade_paseo_guard import HELPER, sw  # noqa: E402,F401
 from test_archived_send_guard import world  # noqa: E402,F401
 
-REMOTE_AWARE_FAKE = """#!/usr/bin/env python3
+VPS_ENDPOINT = "wss://vps.example:7263"
+MAC_ENDPOINT = "wss://bigmac.example:7263"
+
+
+REMOTE_AWARE_FAKE = r"""#!/usr/bin/env python3
 import json, os, sys
 a = sys.argv[1:]
 with open(os.environ["FAKE_LOG"], "a") as f:
-    f.write(json.dumps({"argv": a}) + "\\n")
+    f.write(json.dumps({"argv": a, "host_env": os.environ.get("PASEO_HOST")}) + "\n")
 host = None
 rest = list(a)
 if len(rest) >= 2 and rest[0] == "--host":
@@ -46,18 +50,53 @@ if len(rest) >= 2 and rest[0] == "--host":
 elif rest and rest[0].startswith("--host="):
     host = rest[0].split("=", 1)[1]
     rest = rest[1:]
+defaults = {
+    "wss://vps.example:7263": "srv_VPS",
+    "wss://bigmac.example:7263": "srv_BIGMAC",
+}
+registry = json.loads(os.environ.get("FAKE_HOSTS", json.dumps([
+    {"targetDescription": endpoint, "serverId": server, "status": "online", "enabled": True}
+    for endpoint, server in defaults.items()
+])))
 unreachable = {h for h in os.environ.get("FAKE_UNREACHABLE_HOSTS", "").split(",") if h}
+if host in unreachable:
+    sys.stderr.write(f"dial {host}: connection refused\n")
+    sys.exit(1)
+if rest[:2] == ["host", "ls"]:
+    print(json.dumps(registry))
+    sys.exit(0)
+if rest[:2] == ["daemon", "status"]:
+    server = defaults.get(host) if host else os.environ.get("ADE_LOCAL_SERVER_ID", "srv_BIGMAC")
+    print(json.dumps({"serverId": server, "connectedDaemon": "reachable"}))
+    sys.exit(0)
 if rest[:2] == ["agent", "inspect"]:
-    if host and host in unreachable:
-        sys.stderr.write(f"dial {host}: connection refused\\n")
-        sys.exit(1)
+    routed_server = None
+    if rest[2:3] == ["--server"]:
+        if not os.environ.get("FAKE_NATIVE"):
+            sys.stderr.write("error: unknown option '--server'\n")
+            sys.exit(1)
+        if os.environ.get("FAKE_NATIVE_FAILURE"):
+            print(json.dumps({"error": {"code": os.environ["FAKE_NATIVE_FAILURE"]}}))
+            sys.exit(1)
+        routed_server = rest[3]
+        host = next((endpoint for endpoint, server in defaults.items() if server == routed_server), None)
+        rest = rest[:2] + rest[4:]
     agents = json.load(open(os.environ["FAKE_AGENTS"]))
+    if host:
+        agents = json.loads(os.environ.get("FAKE_REMOTE_AGENTS", "{}")).get(host, agents)
     hit = [k for k in agents if k == rest[2]] or [k for k in agents if k.startswith(rest[2])]
     if len(hit) == 1:
         v = agents[hit[0]]
-        print(json.dumps({"Id": hit[0], "ParentAgentId": None, **(v if isinstance(v, dict) else {"Archived": v})}))
+        row = {"Id": hit[0], "Status": "idle", "Labels": {}, "ParentAgentId": None,
+               **(v if isinstance(v, dict) else {"Archived": v})}
+        if routed_server:
+            row["ServerId"] = os.environ.get("FAKE_NATIVE_OBSERVED", routed_server)
+        print(json.dumps(row))
         sys.exit(0)
-    sys.stderr.write("Agent not found: %s\\n" % rest[2:3])
+    if routed_server:
+        print(json.dumps({"error": {"code": "AGENT_NOT_FOUND"}}))
+    else:
+        sys.stderr.write("Agent not found: %s\n" % rest[2:3])
     sys.exit(1)
 print("real paseo ran: " + " ".join(a))
 sys.exit(0)
@@ -166,35 +205,22 @@ def lead_sock():
 def test_rewrite_host_flag_injects_replaces_strips_and_respects_boundaries():
     helper = _load_guard_helper()
 
-    # Remote redirect with no existing --host injects at front.
-    assert helper.rewrite_host_flag(["send", B, "hi"], "srv_VPS", local_server_id="srv_MAC") == [
-        "--host",
-        "srv_VPS",
-        "send",
-        B,
-        "hi",
+    # Remote redirect injects the verified endpoint. A local redirect removes the selector.
+    assert helper.rewrite_host_flag(["send", B, "hi"], VPS_ENDPOINT) == [
+        "--host", VPS_ENDPOINT, "send", B, "hi",
     ]
-    # Replaces existing --host and collapses duplicates.
     assert helper.rewrite_host_flag(
-        ["--host", "srv_OLD", "send", "--host=srv_OLD2", B, "hi"],
-        "srv_VPS",
-        local_server_id="srv_MAC",
-    ) == ["--host", "srv_VPS", "send", B, "hi"]
-    # Strips --host when redirected back to local daemon.
+        ["--host", "srv_OLD", "send", "--host=srv_OLD2", B, "hi"], VPS_ENDPOINT
+    ) == ["--host", VPS_ENDPOINT, "send", B, "hi"]
+    assert helper.rewrite_host_flag(["--host", VPS_ENDPOINT, "send", "--host=srv_OTHER", B, "hi"], None) == [
+        "send", B, "hi",
+    ]
     assert helper.rewrite_host_flag(
-        ["--host", "srv_VPS", "send", "--host=srv_OTHER", B, "hi"],
-        "srv_MAC",
-        local_server_id="srv_MAC",
-    ) == ["send", B, "hi"]
-    # Never rewrites operands of value flags or tokens after `--`.
-    assert helper.rewrite_host_flag(
-        ["send", "--prompt", "--host", "--", B, "--host", "literal"],
-        "srv_VPS",
-        local_server_id="srv_MAC",
-    ) == ["--host", "srv_VPS", "send", "--prompt", "--host", "--", B, "--host", "literal"]
-    # Rejects unsafe/option-shaped server_id.
-    with pytest.raises(ValueError, match="unsafe target_server_id"):
-        helper.rewrite_host_flag(["send", B, "hi"], "--evil", local_server_id="srv_MAC")
+        ["send", "--prompt", "--host", "--", B, "--host", "literal"], VPS_ENDPOINT
+    ) == ["--host", VPS_ENDPOINT, "send", "--prompt", "--host", "--", B, "--host", "literal"]
+    for invalid in ("--evil", "srv_VPS", "wss://user:secret@example.test"):
+        with pytest.raises(ValueError, match="unsafe endpoint"):
+            helper.rewrite_host_flag(["send", B, "hi"], invalid)
 
 
 # --- Unit tests: ade_send_guard fleet lead fence & chaining ----------------------------------------------------------
@@ -266,7 +292,7 @@ def test_local_handoff_chained_to_cross_host_fleet_lead_redirects_to_final_host(
         env={"ADE_FLEET_COORD_SOCK": str(sock_path), "ADE_LOCAL_SERVER_ID": "srv_BIGMAC"},
     )
     assert p.returncode == 0
-    assert rsw.sends() == [["--host", "srv_VPS", "send", C, "chained hello"]]
+    assert rsw.sends() == [["--host", VPS_ENDPOINT, "send", "--behavior", "queue", C, "chained hello"]]
 
 
 # --- End-to-end shim tests (Phase 2D Gates 3 & 5) --------------------------------------------------------------------
@@ -322,14 +348,14 @@ def test_gate5_cross_host_redirect_rewrites_host_and_target_both_directions(rsw,
     # 1. Local send to A injects `--host srv_VPS` and rewrites A -> B.
     p1 = rsw.run("send", "--no-wait", A, "hello remote", env=env)
     assert p1.returncode == 0
-    assert rsw.sends() == [["--host", "srv_VPS", "send", "--no-wait", B, "hello remote"]]
+    assert rsw.sends() == [["--host", VPS_ENDPOINT, "send", "--behavior", "queue", "--no-wait", B, "hello remote"]]
     assert f"replaced by {B} on srv_VPS" in p1.stderr
 
     # 2. Remote send targeting old host replaces `--host` and rewrites A -> B.
     rsw.log.unlink(missing_ok=True)
     p2 = rsw.run("--host", "srv_OLD", "send", A, "hello again", env=env)
     assert p2.returncode == 0
-    assert rsw.sends() == [["--host", "srv_VPS", "send", B, "hello again"]]
+    assert rsw.sends() == [["--host", VPS_ENDPOINT, "send", "--behavior", "queue", B, "hello again"]]
 
     # 3. Redirect back to local host strips `--host` and rewrites B -> A (A live locally).
     rsw.live(**{A: False, B: True})
@@ -354,7 +380,7 @@ def test_gate5_cross_host_redirect_rewrites_host_and_target_both_directions(rsw,
         env={"ADE_FLEET_COORD_SOCK": str(sock_local), "ADE_LOCAL_SERVER_ID": "srv_BIGMAC"},
     )
     assert p3.returncode == 0
-    assert rsw.sends() == [["send", A, "welcome home"]]
+    assert rsw.sends() == [["send", "--behavior", "queue", A, "welcome home"]]
 
 
 def test_cross_host_redirect_refuses_archived_unknown_and_unreachable_successor(rsw, lead_sock):
@@ -383,7 +409,7 @@ def test_cross_host_redirect_refuses_archived_unknown_and_unreachable_successor(
     # 2. Remote daemon srv_VPS is unreachable -> MUST REFUSE fail-closed!
     rsw.live(**{A: True, B: False})
     rsw.log.unlink(missing_ok=True)
-    p_unreach = rsw.run("send", A, "remote down", env={**env, "FAKE_UNREACHABLE_HOSTS": "srv_VPS"})
+    p_unreach = rsw.run("send", A, "remote down", env={**env, "FAKE_UNREACHABLE_HOSTS": VPS_ENDPOINT})
     assert p_unreach.returncode == guard.EXIT_REFUSED
     assert "cannot verify fleet redirect successor" in p_unreach.stderr
     assert rsw.sends() == []
@@ -514,7 +540,7 @@ def test_coderabbit_hardening_unavailable_authority_archived_intermediate_prefix
         env={"ADE_FLEET_COORD_SOCK": str(sock_chain), "ADE_LOCAL_SERVER_ID": "srv_BIGMAC"},
     )
     assert p_chain.returncode == 0
-    assert rsw.sends() == [["--host", "srv_VPS", "send", C, "through archived B"]]
+    assert rsw.sends() == [["--host", VPS_ENDPOINT, "send", "--behavior", "queue", C, "through archived B"]]
 
     # And if final successor C is ALSO archived, still refuses fail-closed!
     rsw.live(**{A: True, B: True, C: True})
@@ -572,14 +598,14 @@ def test_coderabbit_hardening_unavailable_authority_archived_intermediate_prefix
     cn_loader.exec_module(cn_mod)
     cn_res = cn_mod.guard_target(A, str(rsw.bindir / "paseo"))
     assert cn_res == (B, None)
-    assert getattr(cn_res, "remote_host", None) == "srv_VPS"
+    assert getattr(cn_res, "remote_host", None) == VPS_ENDPOINT
 
     fw_loader = importlib.machinery.SourceFileLoader("fable_wait_p2d", str(ROOT / "bin" / "fable-wait"))
     fw_mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(fw_loader.name, fw_loader))
     fw_loader.exec_module(fw_mod)
     fw_res = fw_mod.guarded_lead(A, [str(rsw.bindir / "paseo")])
     assert fw_res == (B, None)
-    assert getattr(fw_res, "remote_host", None) == "srv_VPS"
+    assert getattr(fw_res, "remote_host", None) == VPS_ENDPOINT
 
 
 def _start_custom_coord_sock(sock_path: Path, handler):
@@ -671,3 +697,133 @@ def test_pre_phase2d_daemon_invalid_degrades_while_capable_daemon_fails_closed(r
                 st.set()
                 th.join(timeout=2)
 
+
+
+def transfer_source(destination_server="srv_VPS", destination=B, *, archived=True):
+    return {"Archived": archived, "Labels": {
+        "ade.retired": "1", "ade.retired_to": destination,
+        "ade.transferred_to": f"{destination_server}:{destination}",
+    }}
+
+
+def transfer_destination(source_server="srv_BIGMAC", source=A, *, archived=False):
+    return {"Archived": archived, "Labels": {"ade.transferred_from": f"{source_server}:{source}"}}
+
+
+def test_transfer_redirects_local_archive_via_verified_reciprocal_proof(rsw):
+    rsw.live(**{A: transfer_source()})
+    env = {"FAKE_REMOTE_AGENTS": json.dumps({VPS_ENDPOINT: {B: transfer_destination()}})}
+    p = rsw.run("send", "--behavior", "queue", A, "hello relocated agent", env=env)
+    assert p.returncode == 0, p.stderr
+    assert rsw.sends() == [["--host", VPS_ENDPOINT, "send", "--behavior", "queue", B, "hello relocated agent"]]
+    assert ["--host", VPS_ENDPOINT, "daemon", "status", "--json"] in rsw.calls()
+
+
+def test_discovers_full_old_uuid_on_source_and_redirects_back_to_local(rsw):
+    rsw.live(**{B: transfer_destination("srv_VPS")})
+    env = {"FAKE_REMOTE_AGENTS": json.dumps({
+        VPS_ENDPOINT: {A: transfer_source("srv_BIGMAC")},
+        MAC_ENDPOINT: {},
+    })}
+    p = rsw.run("send", "--no-wait", A, "you are here", env=env)
+    assert p.returncode == 0, p.stderr
+    assert rsw.sends() == [["send", "--behavior", "queue", "--no-wait", B, "you are here"]]
+
+
+def test_env_host_is_removed_when_redirecting_back_to_local(rsw):
+    rsw.live(**{B: transfer_destination("srv_VPS")})
+    env = {"PASEO_HOST": VPS_ENDPOINT, "FAKE_REMOTE_AGENTS": json.dumps({
+        VPS_ENDPOINT: {A: transfer_source("srv_BIGMAC")},
+    })}
+    p = rsw.run("send", "--behavior", "queue", A, "you are here", env=env)
+    assert p.returncode == 0, p.stderr
+    assert rsw.sends() == [["send", "--behavior", "queue", B, "you are here"]]
+    sent = [json.loads(line) for line in rsw.log.read_text().splitlines() if '"you are here"' in line]
+    assert sent[0]["host_env"] is None
+
+
+@pytest.mark.parametrize("old,new,overrides", [
+    (transfer_source(archived=False), transfer_destination(), {}),
+    (transfer_source(), transfer_destination(archived=True), {}),
+    (transfer_source(), transfer_destination(source=B), {}),
+    (transfer_source(), transfer_destination(), {"FAKE_UNREACHABLE_HOSTS": VPS_ENDPOINT}),
+    (transfer_source(), transfer_destination(), {"FAKE_HOSTS": json.dumps([
+        {"targetDescription": VPS_ENDPOINT, "serverId": "srv_VPS", "status": "online", "enabled": True},
+        {"targetDescription": VPS_ENDPOINT, "serverId": "srv_OTHER", "status": "online", "enabled": True},
+    ])}),
+    (transfer_source(), transfer_destination(), {"FAKE_HOSTS": json.dumps([
+        {"targetDescription": MAC_ENDPOINT, "serverId": "srv_VPS", "status": "online", "enabled": True},
+    ])}),
+])
+def test_transfer_refuses_partial_retirement_or_unverified_route(rsw, old, new, overrides):
+    rsw.live(**{A: old})
+    env = {"FAKE_REMOTE_AGENTS": json.dumps({VPS_ENDPOINT: {B: new}}), guard.ALLOW_ENV: A, **overrides}
+    p = rsw.run("send", "--behavior", "queue", A, "invalid transfer", env=env)
+    assert p.returncode == guard.EXIT_REFUSED
+    assert "cannot verify transfer redirect" in p.stderr
+    assert rsw.sends() == []
+
+
+def test_transfer_cycle_cannot_wake_either_archived_agent(rsw):
+    rsw.live(**{A: transfer_source()})
+    b = transfer_source("srv_BIGMAC", A)
+    b["Labels"]["ade.transferred_from"] = f"srv_BIGMAC:{A}"
+    p = rsw.run("send", "--behavior", "queue", A, "cycle", env={
+        "FAKE_REMOTE_AGENTS": json.dumps({VPS_ENDPOINT: {B: b}}),
+        guard.ALLOW_ENV: A,
+    })
+    assert p.returncode == guard.EXIT_REFUSED
+    assert "cyclic transfer retirement" in p.stderr
+    assert rsw.sends() == []
+
+
+def test_native_registry_takes_precedence_over_legacy_endpoint_auth(rsw):
+    rsw.live(**{A: transfer_source()})
+    env = {"FAKE_NATIVE": "1", "FAKE_UNREACHABLE_HOSTS": VPS_ENDPOINT,
+           "FAKE_REMOTE_AGENTS": json.dumps({VPS_ENDPOINT: {B: transfer_destination()}})}
+    p = rsw.run("send", "--behavior", "queue", A, "use registered route", env=env)
+    assert p.returncode == 0, p.stderr
+    assert rsw.sends() == [["send", "--server", "srv_VPS", "--behavior", "queue", B, "use registered route"]]
+    assert ["agent", "inspect", "--server", "srv_VPS", B, "--json"] in rsw.calls()
+    assert not any("--host" in call for call in rsw.calls())
+
+
+@pytest.mark.parametrize("broken", [
+    {"FAKE_NATIVE_FAILURE": "AUTH_REQUIRED"},
+    {"FAKE_NATIVE_OBSERVED": "srv_WRONG"},
+])
+def test_native_failure_does_not_retry_through_a_legacy_host(rsw, broken):
+    rsw.live(**{A: transfer_source()})
+    env = {"FAKE_NATIVE": "1", "FAKE_REMOTE_AGENTS": json.dumps({VPS_ENDPOINT: {B: transfer_destination()}}),
+           **broken}
+    p = rsw.run("send", A, "do not fall back", env=env)
+    assert p.returncode == guard.EXIT_REFUSED
+    assert rsw.sends() == []
+    assert not any("--host" in call for call in rsw.calls())
+
+
+def test_explicit_registered_source_and_discovery_use_same_verified_relocation(rsw):
+    rsw.live(**{B: transfer_destination("srv_VPS")})
+    env = {"FAKE_NATIVE": "1", "FAKE_UNREACHABLE_HOSTS": VPS_ENDPOINT,
+           "FAKE_HOSTS": json.dumps([{"serverId": "srv_VPS", "status": "online", "enabled": True}]),
+           "FAKE_REMOTE_AGENTS": json.dumps({VPS_ENDPOINT: {A: transfer_source("srv_BIGMAC")}, MAC_ENDPOINT: {}})}
+    for flags in (["--server", "srv_VPS"], ["--server=srv_VPS"], []):
+        rsw.log.unlink(missing_ok=True)
+        p = rsw.run("agent", "send", *flags, "--behavior", "queue", A, "rebind", env=env)
+        assert p.returncode == 0, p.stderr
+        assert rsw.sends() == [["agent", "send", "--behavior", "queue", B, "rebind"]]
+
+
+def test_explicit_registered_send_refuses_conflicting_ambient_host(rsw):
+    p = rsw.run("send", "--server", "srv_VPS", "--behavior", "queue", A, "conflicting host", env={
+        "FAKE_NATIVE": "1", "PASEO_HOST": MAC_ENDPOINT,
+    })
+    assert p.returncode == guard.EXIT_REFUSED
+    assert rsw.sends() == []
+
+
+def test_registered_cli_probe_never_resumes_an_archived_agent(rsw):
+    env = {"FAKE_NATIVE": "1", guard.ALLOW_ENV: A,
+           "FAKE_REMOTE_AGENTS": json.dumps({VPS_ENDPOINT: {A: {"Archived": True}}})}
+    p = rsw.run("send", "--server", "srv_VPS", "--behavior", "queue", A, "must not wake", env=env)
+    assert p.returncode == guard.EXIT_REFUSED and rsw.sends() == []

@@ -21,6 +21,10 @@ For another computer, select its host explicitly and
 transfer any needed files before launch; a local brief/report path is not shared storage.
 See [old way versus new way](../../docs/old-way-new-way.md), including plugin advice and the
 cross-host acceptance checks. Keep `{serverId, agentId}` together and prove receipt with an ack.
+Use `~/src/djbclark-ade/bin/ade-send-registered FULL-UUID --prompt TEXT` when the peer is on
+another host or its host is unknown. Use `ade-send-registered SENDER-UUID --ack MESSAGE-ID`
+to reply, and verify via `ade-send-registered EFFECTIVE-PEER-UUID --check-ack MESSAGE-ID --peer-server SERVER-ID`
+using the original receipt. Exit 5 means accepted. [Registered-host messaging](../../docs/cross-harness-messaging.md#paseo-agents-on-registered-hosts)
 For native MCP directory results, prefer `structuredContent` and filter to the relevant IDs/fields before emitting output;
 `content` often duplicates the same roster. Do not print an entire workspace/agent directory to select one entry.
 CLI schemas differ: `paseo ls --json` uses lowercase `id/provider/status`; `agent inspect --json` uses `Id/Provider/Status`.
@@ -79,7 +83,7 @@ A slice that edits code gets its own linked worktree (AGENTS.md order 9). Create
 `~/src/djbclark-ade/bin/ade-new-worktree --repo <repo> --name NAME [--issue N [--allow-duplicate]]` (fetches `origin`, resolves the base from
 the remote's own HEAD (`ls-remote`), else `refs/remotes/origin/HEAD`, else `origin/main`, then `origin/master`, refuses when none exists; when `--issue N` is passed for issue-tracked work, serializes with a repo-wide lock, checks local branches, recorded `branch.<name>.ade-issue` associations, live `origin` heads, and open GitHub PRs, refusing with exit 2 on any match or incomplete GitHub PR scan unless `--allow-duplicate` is passed to warn and proceed; makes
 `~/src/<repo>-NAME-wt` on branch `NAME`, records `branch.<branch>.ade-issue = N` when `--issue` is set, claims it for you, the caller (owner = your guard identity; pass `--ownerless` when a worker will own it, and `ade-worker-run --worktree` binds it at launch; a Paseo lead may instead keep the claim and pass `--rebind-claim`; a claim owned by a bare session, as in a REPL or Agent-tool sub-agent, cannot be delegated), and prints one JSON line with
-`path`, `branch`, `base`, `base_sha`, `claim_id` and, when `--issue` is given, `issue`). Never type a literal `origin/master` or `origin/main`: repos differ,
+`path`, `branch`, `base`, `base_sha`, `claim_id`, `node_deps` and, when `--issue` is given, `issue`; 2026-12-18: it never installs node dependencies by default, `node_deps` says `missing` (a lockfile and no `node_modules`) and its `next` field names the checked install, `ade-new-worktree --node-deps-only --path <wt>` (run it on an existing linked worktree, never the primary checkout; `--node-deps` does the same at creation). The checked install runs `npm ci --ignore-scripts` in that worktree only, with a scrubbed environment and a process-group kill after 600 s, and refuses, exit 6 with a JSON `reason`, for a `.npmrc` in the worktree root; an `npm-shrinkwrap.json` (npm ci prefers it to the lockfile); an unreadable lockfile or `package.json`; a `lockfileVersion` other than the integer 1, 2 or 3; a `workspaces` field or any `bundleDependencies`/`bundledDependencies` in `package.json` or in the lock's root entry; any spec that is not a strict ASCII semver range or a dot-free lower-case dist-tag (`[a-z][a-z0-9-]{0,63}`), or that contains `.tgz` or `.tar` anywhere (npm treats `x.tar-gz` as a tarball file), so git, GitHub-shorthand, `file:`, `link:`, URL, path, bare tarball name and `npm:` alias specs all fail in `dependencies`, `devDependencies`, `optionalDependencies`, `peerDependencies` or `overrides` (recursively) of `package.json` and of the lock's root entry, in the four dependency maps of every other lock entry, and in the v1 `requires` of every legacy entry (so a lockfile whose packages depend on `npm:` aliases is refused too); a lock key that is not a plain `node_modules/<name>` chain, or a v1 dependency name that is not a plain package name; or a lock entry that is `link` or bundled or lacks a `resolved` under `https://registry.npmjs.org/`, a non-empty `integrity` or an ASCII semver `version` (the JSON names the offending `key`). Do not hand-run a raw `npm ci`: it skips these checks. A success means only this: with npm 10.x (checked on 10.9.9), `--ignore-scripts`, the allowlisted environment and none of the refusals above, npm fetched registry tarballs for the dependencies it was given and ran no install-time script of its own. It does not cover the operator's own `~/.npmrc` or global npmrc, npm versions other than the one checked, or anything the checked files do not describe; and the registry packages it installed still execute later (a pre-commit hook loads them), so the dependencies were not reviewed). Never type a literal `origin/master` or `origin/main`: repos differ,
 and a hand-typed `git worktree add -b NAME PATH origin/<guess>` fails on the wrong guess; by hand, after
 `git -C <repo> fetch origin`, pass `refs/remotes/origin/HEAD` as the base and let git resolve it (the helper also checks
 it against the remote's own HEAD, since a stale `origin/HEAD` survives a renamed default branch). The slice works in that worktree (its absolute path is in
@@ -264,12 +268,17 @@ A lead that makes the claim before the worker exists runs `new --path <worktree>
   against its report paths.
 - `paseo ls -g --label ade.task=TASK` shows what runs; `paseo permit ls` the permission cards.
 - `paseo send --json --no-wait --behavior queue <id> --prompt "…"` queues a message
-  for a running slice. Ask for a named acknowledgment to prove delivery.
+  for a running slice. Ask for a named acknowledgment to prove delivery. For a registered-host slice
+  (another daemon), use `ade-send-registered` and check its correlated ack.
 - **Push on completion (2026-11-09, updated 2026-11-12):** after a slice writes `DONE` and touches `{done}`, it must
   `paseo send --json --no-wait --behavior queue` its requester `done: <title>, <PR URL>` (or
   `done: <title>, <status>[, <report>]`) plus `Please reply: ack <your agent id> <msg-id>`
   (footer rule 22). Prefer `bin/completion-notice --send --requester <lead-id>
   --title TITLE --pr URL` (or `--status` / `--report`) so the shape stays exact.
+  For reports across registered hosts, pass `--registered-hosts --msg-id ID`
+  and the lead's full UUID. The lead uses `--lead-ack --registered-hosts --worker UUID --msg-id ID`.
+  Pass `--done PATH` if both hosts can access the done file. The report sender
+  can verify the prompt ack against the effective lead UUID and server from the receipt.
   This is for `paseo run` slices. An Agent-tool sub-agent (its `{lead}` is `main`) skips it: the Agent tool returns its final
   message, and `completion-notice --send --requester main` is a no-op (2026-11-13).
   The worker ends its turn immediately after sending. Requesters prove delivery via dual routes (operator ruling 2026-11-12):
@@ -296,7 +305,8 @@ Three independent fixes in one repository, one review:
    plus the positional brief (agent and model from the plan; the brief names the slice's worktree `~/src/r-<name>-wt`
    as an absolute path).
 3. While they run, the lead does its own part (standing order 3), then `paseo wait` on each agent id.
-4. A BLOCKED report: answer with `paseo send --json --no-wait --behavior queue`, or re-brief under a new `--label ade.name=…`.
+4. A BLOCKED report: answer with `paseo send --json --no-wait --behavior queue` (same daemon) or the registered-host
+   `ade-send-registered` route, or re-brief under a new `--label ade.name=…`.
 5. Each DONE slice: confirm it validated its focused changed-file tests on the working machine before pushing (never open or update a PR with unrun tests or "validation deferred to CI"; if `bgrun` exits 3 on a focused changed-file suite, the build slice records `~/src/djbclark-ade/bin/load-watch ci decide DIR local WHY`, installs deps, and runs the focused suite through `bgrun` — CI-first applies only to inordinate installs or full platform builds, `docs/dispatch-footer.md` rule 16; read-only reviews stay under rule 29). Review its diff, push its branch, open the PR; one read-only review per PR through
    `bin/review-launch` (Claude) or a judgment `paseo run` brief that says change nothing, in the same
    WORKER box, its brief naming the slice's worktree.

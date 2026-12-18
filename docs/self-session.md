@@ -1007,8 +1007,11 @@ machine:
 ~/src/djbclark-ade/bin/ade-herdr-handoff --checkpoint /abs/path/HANDOFF.md --tier1 /abs/path/SESSION_LOG.md \
   [--kind claude|codex] [--model MODEL] [--effort LEVEL] [--mode MODE] [--cwd DIR] \
   [--title TEXT] [--name NAME] [--focus|--no-focus] [--start-timeout MS] [--prompt-timeout MS] \
-  [--state-dir DIR] [--herdr-bin PATH] [--dry-run] [--json]
+  [--state-dir DIR] [--claims-state-dir DIR] [--herdr-bin PATH] [--dry-run] [--json]
 ~/src/djbclark-ade/bin/ade-herdr-handoff --status /abs/path/handoff-ID.json [--json]
+~/src/djbclark-ade/bin/ade-herdr-handoff --rebind-claims /abs/path/handoff-ID.json \
+  --confirm-ownership [--owner-session SESSION_ID] [--predecessor-session SESSION_ID] \
+  [--tier1 PATH] [--state-dir DIR] [--claims-state-dir DIR] [--herdr-bin PATH] [--dry-run] [--json]
 ```
 
 1. **Strict caller detection & process-tree verification (`skills/herdr/SKILL.md` ADE rule 1).**
@@ -1027,6 +1030,7 @@ machine:
    `--mode` (`claude` only, default `bypassPermissions`), `--name` (`[a-z][a-z0-9_-]{0,31}`),
    `--title`, `--start-timeout` / `--prompt-timeout` (`1000..300000` ms), `--state-dir`
    (default `$ADE_HERDR_HANDOFF_STATE` or `~/.local/state/djbclark-ade/herdr-handoff`),
+   `--claims-state-dir` (default `$ADE_STATE_DIR` or `~/.local/state/ade`),
    `--herdr-bin` (default `$ADE_HERDR_BIN` or `PATH`, always resolved to an absolute path),
    `--checkpoint` (absolute path, regular UTF-8 non-empty file `<= 1 MiB`, symlinks refused
    via `O_NOFOLLOW`), `--tier1` (existing regular file, no control characters), `--cwd`
@@ -1062,24 +1066,74 @@ machine:
    kills, or exits the predecessor pane (`predecessor_preserved: true`), matching
    `skills/herdr/SKILL.md` safety rules. Writes an atomic `0o600` JSON record
    (`schema_version: 1`) recording `predecessor_pane_id`, `predecessor_shell_pid`,
-   `workspace_id`, `successor_tab_id`, `successor_pane_id`, `successor_agent_name`,
-   `checkpoint_path`, `preserved_checkpoint_path`, `checkpoint_sha256`, `tier1_path`,
-   `head`, `status` (`launched` | `failed` | `dry-run`), and error details scrubbed of
-   credentials before clipping. `--status RECORD` inspects a saved record (`O_NOFOLLOW`,
-   bounded read) with zero `herdr` calls. `--dry-run` validates preflight and prints planned
-   commands without writing state or mutating Herdr layout. If a caller passes a custom
-   `--state-dir`, it must include the resulting record path (or state directory) in the
-   handoff/report so the successor can locate the record beyond the default
-   `~/.local/state/djbclark-ade/herdr-handoff/`. **Resume provenance vs write authority:**
-   because `ade-herdr-handoff` submits the baton prompt itself rather than the operator typing
-   it, an agent-submitted `/baton <tier1>` prompt is NOT treated as operator consent under
-   `session-handoff` Exemption C. A matching `status: "launched"` record (`tier1_path` and
-   `successor_pane_id == $HERDR_PANE_ID`) establishes handoff provenance, not an autonomous
-   transfer of write authority: before its first project write, the successor runs
-   `session-handoff`'s live-owner check and stops to ask the operator whenever ownership is
-   ambiguous, another live owner exists, or no `session-handoff` exemption applies.
-5. **Exit codes.** `0` launched / dry-run / status ok; `1` operational or Herdr error;
-   `2` usage or input validation error; `4` refused by caller/process-tree/lock guard.
+   `predecessor_session_id`, `predecessor_claim_id`, `predecessor_claims` (active
+   `ade_claims` snapshot at launch time), `predecessor_claim_owners` (compare-and-swap
+   owner snapshot), `workspace_id`, `successor_tab_id`, `successor_pane_id`,
+   `successor_agent_name`, `checkpoint_path`, `preserved_checkpoint_path`,
+   `checkpoint_sha256`, `tier1_path`, `head`, `status` (`launched` | `failed` | `dry-run`),
+   and error details scrubbed of credentials before clipping. `--status RECORD` inspects a
+   saved record (`O_NOFOLLOW`, bounded read) with zero `herdr` calls. `--dry-run` validates
+   preflight and prints planned commands without writing state or mutating Herdr layout. If
+   a caller passes a custom `--state-dir`, it must include the resulting record path (or
+   state directory) in the handoff/report so the successor can locate the record beyond the
+   default `~/.local/state/djbclark-ade/herdr-handoff/`. **Resume provenance vs write
+   authority:** because `ade-herdr-handoff` submits the baton prompt itself rather than the
+   operator typing it, an agent-submitted `/baton <tier1>` prompt is NOT treated as operator
+   consent under `session-handoff` Exemption C. A matching `status: "launched"` record
+   (`tier1_path` and `successor_pane_id == $HERDR_PANE_ID`) establishes handoff provenance,
+   not an autonomous transfer of write authority: before its first project write, the
+   successor runs `session-handoff`'s live-owner check and stops to ask the operator
+   whenever ownership is ambiguous, another live owner exists, or no `session-handoff`
+   exemption applies.
+5. **Successor workspace claim rebind (`--rebind-claims`, Issue #1083).** Because Herdr
+   sessions do not carry `PASEO_AGENT_ID`, `ade_claims.py successor-of` does not apply.
+   After completing the live-owner / ownership confirmation check required in item 4, the
+   launched successor rebinds the predecessor's active `ade_claims` entries without manual
+   `release` + `new` via
+   `bin/ade-herdr-handoff --rebind-claims <record> --confirm-ownership [--tier1 <tier1>]`:
+   - Enforces the same Paseo-wins guard (`PASEO_AGENT_ID` refused with exit `4`), live
+     `herdr pane current --current` + OS ancestor `herdr pane process-info` verification,
+     and explicit `--confirm-ownership` attestation (refused with exit `4`,
+     `code: "ownership_unconfirmed"` without it, before any `herdr` call).
+   - Verifies `<record>` is a non-symlink `handoff-<16hex>.json` directly inside
+     `--state-dir` with `schema_version: 1`, `status: "launched"`, matching
+     `successor_pane_id`, `workspace_id`, `successor_tab_id`, and optional `--tier1`.
+   - Resolves the successor's own session ID (explicit `--owner-session`, else
+     `claude_identity` live registry before `CLAUDE_CODE_SESSION_ID`, else
+     `CODEX_THREAD_ID`) and refuses if it equals the predecessor's session ID or
+     `ADE_CLAIM_ID` (guarding against stale inherited env vars).
+   - Under the successor pane lock and `ade_claims`'s exclusive registry lock, atomically
+     rebinds every active, unexpired claim still owned by the predecessor (matching both
+     `predecessor_session_id` and `predecessor_claim_id` against `owner.session` /
+     `owner.record` — including additional worktrees created via `bin/ade-new-worktree`
+     when `ADE_CLAIM_ID` was set — plus CAS-verified `claim.id == predecessor_claim_id`) to
+     the successor's `owner.session` (clearing `owner.record`, updating
+     `owner.agent`/`owner.model`, keeping the same claim ID and `<git-dir>/ade-claim`
+     pointer, and appending a
+     `rebound from <pred> to <succ> by herdr-handoff <handoff_id>` `history` line). Leaves
+     released, merged, expired, allow-only, and third-party claims untouched.
+   - Verifies whether `ade_claims.caller_ident()` in the successor's environment already
+     resolves to `successor_session_id` (`guard_identity_active`). For Codex or other
+     non-Claude successors where `ade_claims.caller_ident()` does not read
+     `CODEX_THREAD_ID` (while git hooks guard `CODEX_*` agents), returns
+     `guard_identity_active: false`, `required_env: {"ADE_CLAIM_ID": "<successor_session_id>"}`,
+     `export_command`, and a stderr warning so the successor exports
+     `ADE_CLAIM_ID=<successor_session_id>` (recognized across all rebound claims via
+     `owner.session`) before committing or pushing.
+   - Persists `rebound_claims`, `claims_not_rebound`, `successor_session_id`,
+     `claims_rebound_at`, and `ownership_confirmed: true` back to the handoff record
+     atomically (`0o600`) while keeping `status: "launched"`, so re-runs are idempotent.
+   - Any predecessor claim taken over by another live owner before rebind (or any active
+     third-party claim on the handed-off `cwd`) is never stolen: it is listed in
+     `claims_not_rebound` and exits `4` (`status: "conflict"`, `code: "claims_not_rebound"`)
+     so the successor stops and resolves it with that owner.
+   - Legacy `launched` records written without `predecessor_session_id` /
+     `predecessor_claim_id` require explicit `--predecessor-session` and scope rebinding
+     strictly to the active claim at `record["cwd"]`. `--dry-run` previews planned rebinds
+     and conflicts without mutating claims or the record.
+6. **Exit codes.** `0` launched / dry-run / status / rebind-claims ok; `1` operational,
+   Herdr, or claim-write error; `2` usage or input validation error; `4` refused by
+   caller/process-tree/lock/ownership guard or claim conflict.
 
 ## I. Automatic `/loose` & LEAD lifecycle evaluation and per-handoff routing (2026-12-01, #1143)
 

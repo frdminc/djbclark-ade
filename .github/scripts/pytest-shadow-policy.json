@@ -1,0 +1,18 @@
+{
+  "schema": 1,
+  "family": "vm-container-skill-spacing",
+  "skill_paths": [
+    "skills/apple-container/SKILL.md",
+    "skills/kiri/SKILL.md",
+    "skills/tart/SKILL.md",
+    "skills/vm-and-containers/SKILL.md"
+  ],
+  "test_files": [
+    "tests/test_ade_roster.py",
+    "tests/test_ci_route_bgrun_contract.py",
+    "tests/test_effective_install_catalog.py",
+    "tests/test_instruction_lint.py",
+    "tests/test_skill_everywhere_all.py",
+    "tests/test_skill_frontmatter.py"
+  ]
+}

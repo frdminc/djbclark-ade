@@ -43,6 +43,7 @@ prose, and never read an exit status through a pipe: write `cmd > out.log 2>&1; 
 | Need | Skill |
 |---|---|
 | Split work across agents, collect reports | `fan-out` |
+| Find and message a peer across registered Paseo hosts | `agent-surfaces` |
 | Which model, effort or pool; quota | `model-routing` |
 | Replace this whole session or lead | `self-handoff` |
 | Tidy a repo's Paseo windows and workers | `tidy` |
@@ -139,4 +140,4 @@ non-zero exit is a finding, not a reason to stop the remaining checks.
 `--digest` cannot be combined with `--check-refs`: run them as two commands. For an
 onboarded repo, also re-run the "Verify" step of
 [references/onboard.md](references/onboard.md); every item there only reads (it checks
-`graft/INDEX.md` rather than running the graft CLI, which can rewrite hook files).
+`graft/INDEX.md` rather than running the graft CLI, which can rewrite hook files). <!-- optional: generated index -->

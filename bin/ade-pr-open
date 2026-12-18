@@ -10,8 +10,10 @@ exactly that). Write the placeholder `(#PR)` instead, commit and push the branch
 It runs `gh pr create` with your args, reads the new PR number from the URL gh prints, replaces
 the literal `(#PR)` at the end of a line of the branch's own fragment (bullets, wrapped ones on
 their last line; an optional final period is kept) with `(#N)`, runs `bin/changelog-fold --check`,
-and commits and pushes that one file with `bin/git-commit-own`. Nothing else is touched, and
-`changelog-fold --check` still rejects a leftover `(#PR)`, so skipping this helper fails CI.
+commits and pushes that one file with `bin/git-commit-own`, and cancels any active `pull_request`
+CI runs still queued or running on the superseded pre-fill head SHA (best-effort, so the filled
+head gets runner capacity immediately). Nothing else is touched, and `changelog-fold --check`
+still rejects a leftover `(#PR)`, so skipping this helper fails CI.
 
   --existing N   the PR already exists (a rerun after exit 4): skip `gh pr create`, use N.
   --message MSG  the fill-in commit message (default: "docs: fill changelog fragment PR number (#N)").
@@ -20,9 +22,15 @@ and commits and pushes that one file with `bin/git-commit-own`. Nothing else is 
 
 gh runs through libexec/agent-bin/gh (the adversary-marker shim, docs/adversary-gh-shim.md) by path,
 whatever PATH is, so a PR body is judged for a live APPROVE marker like any other `gh` write (a backstop: the PR needs no
-marker, and when it is ready its lead merges it with `bin/ade-merge-ready merge-now --prs N --yes`, never asking the operator for one; AGENTS.md "Master is PR-only"). Before
-any fragment edit the PR number is verified with `gh pr view N`: its head branch must be this branch
-and its repo the owner/repo of remote.origin.url, so a number from another repo or branch is never written.
+marker, and when it is ready its lead merges it with `bin/ade-merge-ready merge-now --prs N --yes`, never asking the operator for one; AGENTS.md "Master is PR-only"). When `remote.origin.url`
+still points to a moved/renamed GitHub repo (e.g. `djbclark/djbclark-ade` -> `frdminc/djbclark-ade`),
+`gh repo view <origin> --json nameWithOwner` resolves the canonical `owner/repo` so `gh pr create`
+gets `-R <canonical>` and `--head <branch>` (unqualified, since `-R` selects the canonical repo and
+`gh` does not support org prefixes in `--head`; omitted if `--head`/`-H` was already passed) and
+`gh pr view` / verification / obsolete-run cancellation target the canonical repo. Before any
+fragment edit the PR number is verified with `gh pr view N`: its head branch must be this branch
+and its repo the resolved owner/repo of remote.origin.url, so a number from another repo or branch
+is never written.
 
 Run it from the worktree of the branch, with the fragment committed and pushed (the PR needs the
 branch on the remote) and clean in the tree.
@@ -49,8 +57,17 @@ PR_URL = re.compile(r"^https?://\S+/pull/(\d+)\s*$", re.MULTILINE)
 HERE = Path(__file__).resolve().parent
 # The adversary-marker shim, by path: found and run whatever PATH is (docs/adversary-gh-shim.md).
 GH = str(HERE.parent / "libexec" / "agent-bin" / "gh")
-ORIGIN_REPO = re.compile(r"github\.com[:/]+([^/\s]+)/([^/\s]+?)(?:\.git)?/?$")
+ORIGIN_REPO = re.compile(r"(?:^|[@/])github\.com[:/]+([^/\s]+)/([^/\s]+?)(?:\.git)?/?$")
+REPO_SLUG = re.compile(r"^([^/\s]+)/([^/\s]+)$")
 PR_PAGE = re.compile(r"^https?://[^/]+/([^/]+)/([^/]+)/pull/(\d+)$")
+HEX_SHA = re.compile(r"^[0-9a-fA-F]{40}$")
+CANCELLABLE_RUN_STATUSES = frozenset({"queued", "in_progress", "waiting", "pending", "requested"})
+MAX_CANCEL_RUNS = 20
+CREATE_VALUE_FLAGS = frozenset({
+    "-t", "--title", "-b", "--body", "-F", "--body-file", "-B", "--base",
+    "-l", "--label", "-a", "--assignee", "-m", "--milestone", "-p", "--project",
+    "-r", "--reviewer", "-T", "--template", "--recover", "--attach",
+})
 
 
 GH_TIMEOUT = int(os.environ.get("ADE_PR_OPEN_GH_TIMEOUT", "900"))  # seconds for `gh pr create`; tests shorten it
@@ -94,14 +111,81 @@ def has_repo_flag(args):
     return any(a in ("-R", "--repo") or a.startswith(("--repo=", "-R")) for a in args)
 
 
-def verify(number, branch, root):
-    """None when PR `number` is on this branch and origin's repo; else the reason it is not."""
-    origin = run(["git", "-C", str(root), "config", "--get", "remote.origin.url"], root).stdout.strip()
+def has_head_flag(args):
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--":
+            break
+        if a in ("-H", "--head") or a.startswith(("--head=", "-H")):
+            return True
+        if a in CREATE_VALUE_FLAGS:
+            i += 2
+            continue
+        i += 1
+    return False
+
+
+def resolve_origin_repo(root):
+    """Resolve `remote.origin.url` to `(origin_pair, canonical_pair, redirected)`.
+
+    Queries `gh repo view <origin_owner>/<origin_repo> --json nameWithOwner` so a checkout whose
+    origin still points to a transferred/renamed GitHub repo resolves to the canonical owner/repo.
+    Falls back fail-closed to `origin_pair` if the lookup fails or returns unreadable output.
+    """
+    cfg = run(["git", "-C", str(root), "config", "--get", "remote.origin.url"], root)
+    origin = cfg.stdout.strip() if cfg.returncode == 0 else ""
     want = ORIGIN_REPO.search(origin)
     if not want:
-        return f"cannot read a github.com owner/repo from remote.origin.url ({origin!r})"
+        return None, None, False
+    origin_pair = (want.group(1), want.group(2))
+    origin_slug = f"{origin_pair[0]}/{origin_pair[1]}"
     try:
-        r = run([GH, "pr", "view", str(number), "--json", "number,headRefName,url"], root, timeout=120)
+        r = run([GH, "repo", "view", origin_slug, "--json", "nameWithOwner"], root, timeout=60)
+    except subprocess.TimeoutExpired:
+        return origin_pair, origin_pair, False
+    if r.returncode:
+        return origin_pair, origin_pair, False
+    try:
+        info = json.loads(r.stdout)
+        nwo = info.get("nameWithOwner") if isinstance(info, dict) else None
+    except ValueError:
+        return origin_pair, origin_pair, False
+    m = REPO_SLUG.match(nwo.strip()) if isinstance(nwo, str) else None
+    if not m:
+        return origin_pair, origin_pair, False
+    canon_pair = (m.group(1), m.group(2))
+    redirected = (canon_pair[0].lower(), canon_pair[1].lower()) != (origin_pair[0].lower(), origin_pair[1].lower())
+    return origin_pair, canon_pair, redirected
+
+
+def create_prefix_for(canon_pair, redirected, branch, gh_args):
+    """Extra `gh pr create` flags needed when origin points to a moved/renamed GitHub repo."""
+    if not redirected or not canon_pair:
+        return []
+    prefix = ["-R", f"{canon_pair[0]}/{canon_pair[1]}"]
+    if not has_head_flag(gh_args):
+        # Unqualified `<branch>`: `-R` already selects the canonical repo, and `gh pr create`
+        # does not support `<org>:<branch>` syntax for organization-owned repositories.
+        prefix.extend(["--head", branch])
+    return prefix
+
+
+def verify(number, branch, root, canon_pair=None, redirected=False):
+    """None when PR `number` is on this branch and origin's (resolved) repo; else the reason it is not."""
+    if canon_pair is None:
+        cfg = run(["git", "-C", str(root), "config", "--get", "remote.origin.url"], root)
+        origin = cfg.stdout.strip() if cfg.returncode == 0 else ""
+        want = ORIGIN_REPO.search(origin)
+        if not want:
+            return f"cannot read a github.com owner/repo from remote.origin.url ({origin!r})"
+        canon_pair = (want.group(1), want.group(2))
+    view_argv = [GH, "pr", "view", str(number)]
+    if redirected:
+        view_argv.extend(["-R", f"{canon_pair[0]}/{canon_pair[1]}"])
+    view_argv.extend(["--json", "number,headRefName,url"])
+    try:
+        r = run(view_argv, root, timeout=120)
     except subprocess.TimeoutExpired:
         return f"gh pr view {number} timed out"
     if r.returncode:
@@ -114,15 +198,92 @@ def verify(number, branch, root):
         return f"gh pr view {number} printed no readable number/headRefName/url"
     if got[0] != number or got[1] != branch:
         return f"PR #{number} is number {got[0]} with head branch {got[1]!r}, not this branch {branch!r}"
-    if got[2:] != (want.group(1).lower(), want.group(2).lower()):
-        return f"PR #{number} is in {got[2]}/{got[3]}, not origin's {want.group(1)}/{want.group(2)}"
+    if got[2:] != (canon_pair[0].lower(), canon_pair[1].lower()):
+        return f"PR #{number} is in {got[2]}/{got[3]}, not origin's {canon_pair[0]}/{canon_pair[1]}"
     return None
 
 
-def follow_up(number, label, branch, root, fragment, rel, message, existing):
+def cancel_obsolete_runs(canon_pair, branch, pre_fill_head, post_fill_head, root, label):
+    """Best-effort: cancel active pull_request CI runs for the superseded pre-fill head SHA.
+
+    Runs only after the fill commit is pushed (`pre_fill_head != post_fill_head`) so the
+    unfilled `(#PR)` head stops consuming runner capacity while the filled head runs.
+    Never fails the command: the PR is already open and the filled fragment is already pushed.
+    """
+    if not canon_pair or not HEX_SHA.match(pre_fill_head or "") or not HEX_SHA.match(post_fill_head or ""):
+        return []
+    if pre_fill_head.lower() == post_fill_head.lower():
+        return []
+    repo_slug = f"{canon_pair[0]}/{canon_pair[1]}"
+    list_argv = [
+        GH, "run", "list",
+        "-R", repo_slug,
+        "--commit", pre_fill_head,
+        "--branch", branch,
+        "--event", "pull_request",
+        "--limit", str(MAX_CANCEL_RUNS),
+        "--json", "databaseId,status,headSha,headBranch,event",
+    ]
+    try:
+        listed = run(list_argv, root, timeout=60)
+    except subprocess.TimeoutExpired:
+        print(f"ade-pr-open: note: {label}: timed out listing obsolete CI runs for {pre_fill_head[:8]}",
+              file=sys.stderr)
+        return []
+    if listed.returncode:
+        detail = listed.stderr.strip()[:200]
+        print(f"ade-pr-open: note: {label}: could not list obsolete CI runs for {pre_fill_head[:8]} "
+              f"(gh run list exited {listed.returncode}: {detail})", file=sys.stderr)
+        return []
+    try:
+        runs = json.loads(listed.stdout)
+    except ValueError:
+        return []
+    if not isinstance(runs, list):
+        return []
+    targets, seen = [], set()
+    for item in runs:
+        if not isinstance(item, dict):
+            continue
+        run_id = item.get("databaseId")
+        if not isinstance(run_id, int) or isinstance(run_id, bool) or run_id <= 0 or run_id in seen:
+            continue
+        sha = str(item.get("headSha") or "").lower()
+        if sha != pre_fill_head.lower() or sha == post_fill_head.lower():
+            continue
+        if item.get("headBranch") != branch or item.get("event") != "pull_request":
+            continue
+        status = str(item.get("status") or "").lower()
+        if status not in CANCELLABLE_RUN_STATUSES:
+            continue
+        seen.add(run_id)
+        targets.append(run_id)
+    cancelled = []
+    for run_id in targets[:MAX_CANCEL_RUNS]:
+        try:
+            res = run([GH, "run", "cancel", str(run_id), "-R", repo_slug], root, timeout=60)
+        except subprocess.TimeoutExpired:
+            print(f"ade-pr-open: note: {label}: timed out cancelling obsolete CI run {run_id}", file=sys.stderr)
+            continue
+        if res.returncode == 0:
+            cancelled.append(run_id)
+        else:
+            detail = res.stderr.strip()[:200]
+            print(f"ade-pr-open: note: {label}: could not cancel obsolete CI run {run_id} "
+                  f"(exited {res.returncode}: {detail})", file=sys.stderr)
+    if cancelled:
+        ids = ", ".join(str(i) for i in cancelled)
+        print(f"ade-pr-open: {label}: cancelled {len(cancelled)} obsolete pull_request CI run(s) "
+              f"for pre-fill head {pre_fill_head[:8]} ({ids})")
+    return cancelled
+
+
+def follow_up(number, label, branch, root, fragment, rel, message, existing, canon_pair=None):
     """Fill, check, commit and push the fragment of verified PR `number`; an exit code."""
     repair = f"repair: bin/ade-pr-open --existing {number} (from {root})"
     try:
+        pre_res = run(["git", "-C", str(root), "rev-parse", "HEAD"], root)
+        pre_fill_head = pre_res.stdout.strip() if pre_res.returncode == 0 else ""
         text = fragment.read_text(encoding="utf-8")
         new, count = fill(text, number)
         if count:
@@ -166,6 +327,9 @@ def follow_up(number, label, branch, root, fragment, rel, message, existing):
     except (OSError, UnicodeDecodeError, subprocess.TimeoutExpired) as exc:
         return fail(EXIT_FOLLOWUP, f"{label} is open but filling {rel} failed: {exc}; {repair}")
     print(f"ade-pr-open: {label}: filled {count} placeholder(s) in {rel} (or committed an earlier fill), checked, committed and pushed")
+    post_res = run(["git", "-C", str(root), "rev-parse", "HEAD"], root)
+    post_fill_head = post_res.stdout.strip() if post_res.returncode == 0 else ""
+    cancel_obsolete_runs(canon_pair, branch, pre_fill_head, post_fill_head, root, label)
     return EXIT_OK
 
 
@@ -212,8 +376,10 @@ def main(argv):
         if existing is not None:
             print(f"ade-pr-open: PR #{existing}: no changelog.d/ directory, nothing to fill")
             return EXIT_OK
+        _origin_pair, canon_pair, redirected = resolve_origin_repo(root)
+        create_prefix = create_prefix_for(canon_pair, redirected, branch, gh_args)
         try:
-            gh = run([GH, "pr", "create", *gh_args], root, timeout=GH_TIMEOUT)
+            gh = run([GH, "pr", "create", *create_prefix, *gh_args], root, timeout=GH_TIMEOUT)
         except subprocess.TimeoutExpired:
             return fail(EXIT_FOLLOWUP, f"gh pr create timed out; the PR may exist: check `gh pr list --head {branch}`")
         sys.stderr.write(gh.stderr)
@@ -239,12 +405,15 @@ def main(argv):
         return fail(EXIT_USAGE, f"{rel} has uncommitted changes ({dirty[:2].strip()}); commit and push it "
                     "first; nothing was created")
 
+    _origin_pair, canon_pair, redirected = resolve_origin_repo(root)
+    create_prefix = create_prefix_for(canon_pair, redirected, branch, gh_args)
+
     partial = 0  # gh's nonzero exit after it printed the PR URL
     if existing is not None:
         number = existing
     else:
         try:
-            gh = run([GH, "pr", "create", *gh_args], root, timeout=GH_TIMEOUT)
+            gh = run([GH, "pr", "create", *create_prefix, *gh_args], root, timeout=GH_TIMEOUT)
         except subprocess.TimeoutExpired:
             return fail(EXIT_FOLLOWUP, f"gh pr create timed out; the PR may exist: check `gh pr list --head {branch}`, "
                         "then run bin/ade-pr-open --existing N")
@@ -262,11 +431,11 @@ def main(argv):
                         "and run: bin/ade-pr-open --existing N")
         number, partial = int(found[0]), gh.returncode
     label = f"PR #{number}"
-    problem = verify(number, branch, root)
+    problem = verify(number, branch, root, canon_pair=canon_pair, redirected=redirected)
     if problem:
         return fail(EXIT_FOLLOWUP, f"{label} exists but was not verified, so {rel} is untouched: {problem}; "
                     f"fix that, then bin/ade-pr-open --existing {number}")
-    code = follow_up(number, label, branch, root, fragment, rel, message, existing is not None)
+    code = follow_up(number, label, branch, root, fragment, rel, message, existing is not None, canon_pair=canon_pair)
     if code == EXIT_OK and partial:
         return fail(EXIT_FOLLOWUP, f"{label} was created and {rel} is filled, but gh pr create exited {partial} "
                     "after creating it (labels, reviewers, assignees or an upload?): check the PR page")

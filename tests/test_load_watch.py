@@ -2049,3 +2049,208 @@ def test_work_repos_sets_ci_implicit_from_the_real_function(monkeypatch):
     rows = {"/r/sudo": ["local", "", "2026-12-17"]}
     _, _, w = _work(monkeypatch, [(100, 1.0)], {"100": 1000}, {"100": "rustc"}, {"100": "/r/sudo"}, {"/r/sudo": "/r/sudo"}, rows=rows)
     assert w["repos"][0]["ci"] is not None and w["repos"][0]["ci_implicit"] is False
+
+
+# --- Issue #1073: optional --ttl / --expires-at expiry on `load-watch ci decide` ---
+
+def test_ci_decide_ttl_records_checks_lists_and_expires(tmp_path, monkeypatch, capsys):
+    """Issue #1073: `ci decide --ttl` stores expires_at, honours before expiry, and reads inactive at/after expiry."""
+    repo = _git_repo(tmp_path)
+    top = os.path.realpath(repo)
+    lw, _, ask_calls = ticket_module(tmp_path, monkeypatch, bgrun_rc=1, ask_rc=0)
+    t0 = 1_800_000_000.0  # 2027-01-15T08:00:00Z
+    monkeypatch.setattr(lw, "now", lambda: t0)
+    monkeypatch.setattr(sys, "argv", ["load-watch", "ci", "decide", str(repo), "local", "temp review", "--ttl", "2h"])
+    assert lw.main(supervise=False) == 0
+    cap = capsys.readouterr()
+    exp_ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(t0) + 7200))
+    assert f"expires {exp_ts}" in cap.out
+    # sudo-ask dialog shows the expiry so djbclark approves the bounded scope
+    assert f"(expires {exp_ts})" in ask_calls.read_text()
+    # 5-column row written atomically to ci-only.tsv
+    saved = rows(tmp_path)
+    assert len(saved) == 1 and saved[0][:3] == [top, "local", "temp review"] and saved[0][4] == exp_ts
+
+    # Before expiry: active in ci check, ci status (--json & text), and ci list
+    monkeypatch.setattr(lw, "now", lambda: t0 + 7199.0)
+    monkeypatch.setattr(sys, "argv", ["load-watch", "ci", "check", str(repo)])
+    assert lw.main(supervise=False) == 0
+    assert capsys.readouterr().out.strip() == f"local\ttemp review\t{top}"
+
+    monkeypatch.setattr(sys, "argv", ["load-watch", "ci", "status", str(repo), "--json"])
+    assert lw.main(supervise=False) == 0
+    st = json.loads(capsys.readouterr().out)
+    assert (st["mode"], st["source"], st["expires_at"]) == ("local", "explicit", exp_ts)
+
+    monkeypatch.setattr(sys, "argv", ["load-watch", "ci", "status", str(repo)])
+    assert lw.main(supervise=False) == 0
+    assert f"expires {exp_ts}" in capsys.readouterr().out
+
+    monkeypatch.setattr(sys, "argv", ["load-watch", "ci", "list"])
+    assert lw.main(supervise=False) == 0
+    list_cols = capsys.readouterr().out.strip().split("\t")
+    assert list_cols[:3] == [top, "local", "temp review"] and list_cols[4:] == [exp_ts]
+
+    # Exact boundary (now == expires_at) and past expiry: inactive in ci check & ci status, marked expired in ci list
+    for cur_t in (t0 + 7200.0, t0 + 9000.0):
+        monkeypatch.setattr(lw, "now", lambda t=cur_t: t)
+        monkeypatch.setattr(sys, "argv", ["load-watch", "ci", "check", str(repo)])
+        assert lw.main(supervise=False) == 1
+        cap = capsys.readouterr()
+        assert cap.out == "" and "expired" in cap.err and "treating it as undecided" in cap.err
+
+        monkeypatch.setattr(sys, "argv", ["load-watch", "ci", "status", str(repo), "--json"])
+        assert lw.main(supervise=False) == 0
+        st = json.loads(capsys.readouterr().out)
+        assert (st["mode"], st["source"], st["expires_at"]) == (None, "none", None)
+
+        monkeypatch.setattr(sys, "argv", ["load-watch", "ci", "list"])
+        assert lw.main(supervise=False) == 0
+        assert capsys.readouterr().out.strip().split("\t")[4:] == [exp_ts, "expired"]
+
+    # On Linux without sudo-ask (implicit CI default), an expired row falls back to implicit `ci`
+    monkeypatch.setenv("LW_LINUX_CI_DEFAULT", "1")
+    monkeypatch.setattr(lw, "now", lambda: t0 + 7200.0)
+    monkeypatch.setattr(sys, "argv", ["load-watch", "ci", "check", str(repo)])
+    assert lw.main(supervise=False) == 0
+    cap = capsys.readouterr()
+    assert cap.out.split("\t")[0] == "ci" and cap.out.rstrip("\n").endswith(f"implicit:{top}")
+    assert "expired" in cap.err
+
+    # `ci rm` still removes an expired row cleanly
+    monkeypatch.setenv("LW_LINUX_CI_DEFAULT", "0")
+    monkeypatch.setattr(sys, "argv", ["load-watch", "ci", "rm", str(repo)])
+    assert lw.main(supervise=False) == 0
+    assert rows(tmp_path) == []
+
+
+def test_ci_decide_expires_at_flag_compound_ttl_and_validation(tmp_path):
+    """`--ttl` (bare seconds, compound units) and `--expires-at` (Z, offset, epoch) work; bad/past/conflicting flags exit 2 without prompting."""
+    repo = _git_repo(tmp_path)
+    calls = stub_sudo_ask(tmp_path, 0)
+
+    # Valid --expires-at forms (normalized to UTC ISO-8601 Z)
+    for raw, want in (
+        ("2099-01-01T12:00:00Z", "2099-01-01T12:00:00Z"),
+        ("2099-01-01T07:00:00-05:00", "2099-01-01T12:00:00Z"),
+        ("4070952000", "2099-01-01T12:00:00Z"),
+    ):
+        r = run(tmp_path, "ci", "decide", str(repo), "ci", "scripts/ci-run", "--expires-at", raw)
+        assert r.returncode == 0, (raw, r.stderr)
+        assert rows(tmp_path)[0][4] == want
+
+    # Valid --ttl compound and bare-second forms
+    for raw in ("1h30m", "90s", "7d", "120", "1.5h"):
+        r = run(tmp_path, "ci", "decide", str(repo), "ci", "scripts/ci-run", "--ttl", raw)
+        assert r.returncode == 0, (raw, r.stderr)
+        assert rows(tmp_path)[0][4].endswith("Z")
+
+    # Invalid flags exit 2 before touching the registry or prompting sudo-ask
+    (tmp_path / "ci-only.tsv").unlink()
+    calls.unlink(missing_ok=True)
+    for bad_ttl in ("0", "0s", "-10", "-1h", "0.5", "0.5s", "abc", "1y", "", "nan", "inf"):
+        r = run(tmp_path, "ci", "decide", str(repo), "local", "why", "--ttl", bad_ttl)
+        assert r.returncode == 2, (bad_ttl, r.stdout, r.stderr)
+    for bad_exp in ("2020-01-01T00:00:00Z", "2099-01-01T00:00:00", "2099-01-01", "not-a-date", "1000", ""):
+        r = run(tmp_path, "ci", "decide", str(repo), "local", "why", "--expires-at", bad_exp)
+        assert r.returncode == 2, (bad_exp, r.stdout, r.stderr)
+    assert run(tmp_path, "ci", "decide", str(repo), "local", "why", "--ttl", "1h", "--expires-at", "2099-01-01T00:00:00Z").returncode == 2
+    assert run(tmp_path, "ci", "check", str(repo), "--ttl", "1h").returncode == 2
+    assert not (tmp_path / "ci-only.tsv").exists() and not calls.exists()
+
+
+def test_ci_decide_ttl_backward_compat_and_fail_closed_corrupt_expires_at(tmp_path):
+    """Existing 3/4-column rows without expires_at stay permanent; dict/list helpers handle missing expires_at; corrupt expires_at fails closed."""
+    repo = _git_repo(tmp_path)
+    top = os.path.realpath(repo)
+    lw = load_module()
+    assert lw.row_expires_at(["local", "why", "2026-10-18"]) == ""
+    assert lw.row_expires_at({"mode": "local", "text": "why"}) == ""
+    assert lw.row_is_expired({"mode": "local", "text": "why"}) is False
+    assert lw.row_is_expired({"mode": "local", "expires_at": "2020-01-01T00:00:00Z"}) is True
+    assert lw.row_is_expired({"mode": "local", "expires_at": "2099-01-01T00:00:00Z"}) is False
+    assert lw.row_is_expired(["local", "why", "2026-10-18", "corrupt-ts"]) is True
+
+    # Existing 4-column row without expires_at stays permanent and 4 columns in `ci list`
+    (tmp_path / "ci-only.tsv").write_text(f"{top}\tlocal\tgrandfathered\t2026-10-18\n")
+    assert run(tmp_path, "ci", "check", str(repo)).returncode == 0
+    assert len(run(tmp_path, "ci", "list").stdout.strip().split("\t")) == 4
+    assert json.loads(run(tmp_path, "ci", "status", str(repo), "--json").stdout)["expires_at"] is None
+
+    # Corrupt non-empty expires_at fails closed in ci check and is marked expired in ci list
+    (tmp_path / "ci-only.tsv").write_text(f"{top}\tlocal\tbad expiry\t2026-12-18\tnot-a-timestamp\n")
+    chk = run(tmp_path, "ci", "check", str(repo))
+    assert chk.returncode == 1 and chk.stdout == "" and "expired" in chk.stderr
+    assert run(tmp_path, "ci", "list").stdout.strip().endswith("\tnot-a-timestamp\texpired")
+
+
+def test_ci_decide_ttl_row_cannot_extend_revive_promote_or_bypass_guards(tmp_path, monkeypatch):
+    """Adversary invariants: a time-limited row cannot be promoted to permanent, extended, or revived without fresh approval,
+    cannot extend an approval window, and an expired local row cannot shadow a covering `ci` glob."""
+    repo = _git_repo(tmp_path)
+    top = os.path.realpath(repo)
+    calls = stub_sudo_ask(tmp_path, 0)
+
+    # Record a TTL-bounded local decision
+    assert run(tmp_path, "ci", "decide", str(repo), "local", "short review", "--expires-at", "2099-01-01T00:00:00Z").returncode == 0
+    calls.unlink()
+    stub_sudo_ask(tmp_path, 1)  # deny further approvals
+
+    # Cannot promote to permanent, extend TTL, or edit note on a TTL row without approval
+    assert run(tmp_path, "ci", "decide", str(repo), "local", "permanent now").returncode == 1
+    assert run(tmp_path, "ci", "decide", str(repo), "local", "longer", "--expires-at", "2099-12-31T00:00:00Z").returncode == 1
+    assert len(calls.read_text().splitlines()) == 2
+    assert rows(tmp_path)[0][2] == "short review" and rows(tmp_path)[0][4] == "2099-01-01T00:00:00Z"
+
+    # Expired TTL local row cannot be revived without approval
+    (tmp_path / "ci-only.tsv").write_text(f"{top}\tlocal\told review\t2026-12-01\t2026-12-02T00:00:00Z\n")
+    calls.unlink()
+    assert run(tmp_path, "ci", "decide", str(repo), "local", "revived", "--ttl", "1h").returncode == 1
+    assert calls.exists() and rows(tmp_path)[0][4] == "2026-12-02T00:00:00Z"
+
+    # Approval window + --ttl: whichever expires first wins (TTL cannot extend window, and shorter TTL narrows window)
+    gate = tmp_path / "fakes" / "approval-gate"
+    out_win, exp_win = _gate_ok_out(3600)
+    stub_approval_gate(gate, 0, out=out_win)
+    (tmp_path / "ci-only.tsv").unlink()
+    assert run(tmp_path, "ci", "decide", str(repo), "local", "window+ttl", "--ttl", "24h", ADE_APPROVAL_GATE_BIN=str(gate)).returncode == 0
+    assert rows(tmp_path)[0][2] == f"[window {exp_win}] window+ttl" and len(rows(tmp_path)[0]) == 5
+    # Revoking the window invalidates the row even though --ttl 24h is still in the future
+    stub_approval_gate(gate, 1)
+    assert run(tmp_path, "ci", "check", str(repo), ADE_APPROVAL_GATE_BIN=str(gate)).returncode == 1
+
+    # Expired local row at `top` must NOT hide an active covering `DIR/*` `ci` row from approval-window guard
+    stub_approval_gate(gate, 0, out=out_win)
+    glob = os.path.dirname(top) + "/*"
+    (tmp_path / "ci-only.tsv").write_text(f"{glob}\tci\tscripts/ci-run\t2026-12-18\n{top}\tlocal\texpired\t2026-12-01\t2026-12-02T00:00:00Z\n")
+    calls.unlink(missing_ok=True)
+    r = run(tmp_path, "ci", "decide", str(repo), "local", "bypass?", ADE_APPROVAL_GATE_BIN=str(gate))
+    assert r.returncode == 1 and calls.exists()
+
+
+def test_ci_decide_ttl_ci_mode_work_repos_and_usage_text(tmp_path, monkeypatch):
+    """`ci` mode also supports TTL (expiring in ci check, ci-only check/list, and work_repos), and usage text documents --ttl/--expires-at."""
+    repo = _git_repo(tmp_path)
+    top = os.path.realpath(repo)
+    assert run(tmp_path, "ci", "decide", str(repo), "ci", "scripts/ci-run", "--expires-at", "2099-01-01T00:00:00Z").returncode == 0
+    assert run(tmp_path, "ci-only", "check", str(repo)).returncode == 0
+    assert top in run(tmp_path, "ci-only", "list").stdout
+
+    # Expired ci row is inactive in ci check, ci-only check, and ci-only list
+    (tmp_path / "ci-only.tsv").write_text(f"{top}\tci\tscripts/ci-run\t2026-12-01\t2026-12-02T00:00:00Z\n")
+    assert run(tmp_path, "ci", "check", str(repo)).returncode == 1
+    assert run(tmp_path, "ci-only", "check", str(repo)).returncode == 1
+    assert top not in run(tmp_path, "ci-only", "list").stdout
+
+    # work_repos treats an expired row as inactive (None)
+    monkeypatch.setenv("LW_LINUX_CI_DEFAULT", "1")
+    expired_rows = {"/r/sudo": ["local", "old", "2026-12-01", "2026-12-02T00:00:00Z"]}
+    _, _, w = _work(monkeypatch, [(100, 1.0)], {"100": 1000}, {"100": "rustc"}, {"100": "/r/sudo"}, {"/r/sudo": "/r/sudo"}, rows=expired_rows)
+    assert w["repos"][0]["ci"] is None and w["repos"][0]["ci_implicit"] is True
+
+    # Usage text documents --ttl and --expires-at
+    help_top = run(tmp_path, "--help").stdout
+    help_ci = run(tmp_path, "ci", "--help").stdout
+    assert "--ttl" in help_top and "--expires-at" in help_top
+    assert "--ttl" in help_ci and "--expires-at" in help_ci
+

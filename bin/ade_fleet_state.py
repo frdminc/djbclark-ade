@@ -561,6 +561,11 @@ class CoordFleetClient:
         finally:
             sock.close()
 
+    def daemon_available(self) -> bool:
+        """Probe a local-only daemon verb without depending on broker health."""
+        result, error = self._call("daemon stats", {})
+        return error is None and isinstance(result, dict) and result.get("running") is True
+
     def get_interactive_state(
         self,
         *,

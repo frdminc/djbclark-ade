@@ -32,6 +32,9 @@ holds the session.
 
 - **To a Paseo agent (from a Paseo agent)**: `paseo send --json --no-wait <id> --prompt '…'`. Ask
   for `ack <your id>`; the queue is acceptance, not proof.
+- **Across registered Paseo hosts**: use `~/src/djbclark-ade/bin/ade-send-registered <full-id> --prompt '…'`.
+  Use the receipt's effective agent, server, and message IDs for the
+  provenance-checked acknowledgement. [Registered-host messaging](../../docs/cross-harness-messaging.md#paseo-agents-on-registered-hosts)
 - **To a Paseo agent (from a herdr terminal agent)**: use `xmsg to-paseo --from-herdr <id> '…'`
   (binds/reuses your own pane via `herdr-pi`/`herdr-generic` and stamps `PASEO_AGENT_ID` so the
   target receives a verified `kind="agent-message"` and can reply directly via `paseo send`), or

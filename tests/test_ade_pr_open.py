@@ -48,19 +48,50 @@ def env(tmp_path):
     gh = shims / "gh"
     gh.write_text(f"""#!/bin/sh
 echo "$@" >> {log}
+if [ "$1 $2" = "repo view" ]; then
+  if [ -n "$FAKE_REPO_VIEW_FAIL" ]; then echo "gh: repo view failed" >&2; exit 1; fi
+  echo "{{\\"nameWithOwner\\": \\"${{FAKE_CANONICAL_REPO:-djbclark/djbclark-ade}}\\"}}"
+  exit 0
+fi
+if [ "$1 $2" = "run list" ]; then
+  if [ -n "$FAKE_RUN_LIST_FAIL" ]; then echo "gh: run list failed" >&2; exit 1; fi
+  if [ -n "$FAKE_RUNS_FILE" ]; then cat "$FAKE_RUNS_FILE"; else echo "[]"; fi
+  exit 0
+fi
+if [ "$1 $2" = "run cancel" ]; then
+  if [ -n "$FAKE_RUN_CANCEL_FAIL" ]; then echo "gh: run cancel failed" >&2; exit 1; fi
+  exit 0
+fi
 if [ "$1 $2" = "pr view" ]; then
-  echo "{{\\"number\\": $3, \\"headRefName\\": \\"${{FAKE_HEAD:-{BRANCH}}}\\", \\"url\\": \\"https://github.com/${{FAKE_REPO:-djbclark/djbclark-ade}}/pull/$3\\"}}"
+  echo "{{\\"number\\": $3, \\"headRefName\\": \\"${{FAKE_HEAD:-{BRANCH}}}\\", \\"url\\": \\"https://github.com/${{FAKE_REPO:-${{FAKE_CANONICAL_REPO:-djbclark/djbclark-ade}}}}/pull/$3\\"}}"
   exit 0
 fi
 [ -n "$FAKE_GH_SLEEP" ] && exec sleep "$FAKE_GH_SLEEP"
 if [ -n "$FAKE_GH_FAIL" ]; then echo "gh: boom" >&2; exit 1; fi
+if [ "$1 $2" = "pr create" ] && [ -n "$FAKE_REJECT_ORG_HEAD" ]; then
+  prev=""
+  for arg in "$@"; do
+    case "$prev" in
+      -H|--head)
+        case "$arg" in
+          "$FAKE_REJECT_ORG_HEAD":*) echo "gh: org prefix not supported in --head: $arg" >&2; exit 1 ;;
+        esac
+        ;;
+    esac
+    case "$arg" in
+      --head="$FAKE_REJECT_ORG_HEAD":*|-H"$FAKE_REJECT_ORG_HEAD":*)
+        echo "gh: org prefix not supported in --head: $arg" >&2; exit 1 ;;
+    esac
+    prev="$arg"
+  done
+fi
 if [ -n "$FAKE_GH_EXISTS" ]; then
   echo "a pull request for branch already exists:" >&2
-  echo "https://github.com/djbclark/djbclark-ade/pull/${{FAKE_PR:-901}}" >&2
+  echo "https://github.com/${{FAKE_CANONICAL_REPO:-djbclark/djbclark-ade}}/pull/${{FAKE_PR:-901}}" >&2
   exit 1
 fi
 echo "Creating pull request"
-echo "https://github.com/djbclark/djbclark-ade/pull/${{FAKE_PR:-901}}"
+echo "https://github.com/${{FAKE_CANONICAL_REPO:-djbclark/djbclark-ade}}/pull/${{FAKE_PR:-901}}"
 echo "hint: wait with gh event listen --resource https://github.com/o/r/pull/5"
 echo "  - It prints the first event as a JSON line and exits"
 [ -n "$FAKE_GH_AFTER" ] && {{ echo "gh: pull request update failed" >&2; exit 1; }}
@@ -173,12 +204,18 @@ def test_missing_or_dirty_fragment_is_refused_before_gh_runs(env):
 def test_existing_flag_reruns_the_fill_without_gh(env):
     repo, remote, log, e = env
     commit_fragment(repo, "### Fixed\n\n- one (#PR)\n")
+    pre_head = head(repo)
 
     r = open_pr(repo, e, "--existing", "42", "--message", "fill it")
 
     assert r.returncode == 0, r.stderr
-    calls = log.read_text().splitlines()  # only the verification read: no `pr create`
-    assert calls == ["pr view 42 --json number,headRefName,url"], calls
+    calls = log.read_text().splitlines()  # no `pr create`
+    assert not any(c.startswith("pr create") for c in calls), calls
+    assert calls[:2] == [
+        "repo view djbclark/djbclark-ade --json nameWithOwner",
+        "pr view 42 --json number,headRefName,url",
+    ], calls
+    assert len(calls) == 3 and f"run list -R djbclark/djbclark-ade --commit {pre_head}" in calls[2], calls
     assert "one (#42)" in (repo / FRAGMENT).read_text()
     assert git(repo, "log", "-1", "--format=%s") == "fill it"
 
@@ -213,7 +250,8 @@ def test_a_raw_live_approve_marker_in_the_body_is_refused_before_gh_runs(env):
     r = open_pr(repo, e, "--title", "T", "--body-file", str(repo / "body.md"))
 
     assert r.returncode == 3 and "gh pr create exited 4" in r.stderr
-    assert not log.exists()  # the shim refused; the real gh never ran
+    calls = log.read_text().splitlines() if log.exists() else []
+    assert not any(c.startswith("pr create") for c in calls), calls  # the shim refused; real `gh pr create` never ran
     assert "(#PR)" in (repo / FRAGMENT).read_text()
 
 
@@ -237,7 +275,8 @@ def test_the_shim_is_used_by_path_even_when_the_real_gh_is_not_on_path(env):
     git(repo, "commit", "--no-verify", "-m", "again")
     git(repo, "push", "origin", BRANCH)
     bad = open_pr(repo, e2, "--title", "T", "--body", marker(head(repo)))
-    assert bad.returncode == 3 and not log.exists()
+    calls = log.read_text().splitlines() if log.exists() else []
+    assert bad.returncode == 3 and not any(c.startswith("pr create") for c in calls), calls
 
 
 def test_gh_nonzero_after_the_url_still_fills_and_reports_exit_4(env):
@@ -367,3 +406,192 @@ def test_repo_without_changelog_dir_warns_and_opens_pr_via_shim(env):
     assert r2.returncode == 0, r2.stderr
     assert "warning: no changelog.d/ directory" in r2.stderr
     assert "nothing to fill" in r2.stdout
+
+
+def test_moved_origin_resolves_canonical_owner_for_create_verify_and_fill(env):
+    """Issue #1474 item 3: moved origin (djbclark/ -> frdminc/) resolves canonical repo for create, view, and fill."""
+    repo, remote, log, e = env
+    commit_fragment(repo, "### Fixed\n\n- moved origin (#PR)\n")
+
+    r = open_pr(
+        repo,
+        {**e, "FAKE_CANONICAL_REPO": "frdminc/djbclark-ade", "FAKE_REJECT_ORG_HEAD": "frdminc", "FAKE_PR": "1472"},
+        "--title", "Moved origin", "--body", "Body",
+    )
+
+    assert r.returncode == 0, r.stderr
+    calls = log.read_text().splitlines()
+    assert calls[0] == "repo view djbclark/djbclark-ade --json nameWithOwner", calls
+    assert (f"pr create -R frdminc/djbclark-ade --head {BRANCH} "
+            f"--title Moved origin --body Body") in calls, calls
+    assert "pr view 1472 -R frdminc/djbclark-ade --json number,headRefName,url" in calls, calls
+    text = (repo / FRAGMENT).read_text()
+    assert "- moved origin (#1472)\n" in text
+    assert check(repo).returncode == 0
+    assert git(remote, "rev-parse", BRANCH) == head(repo)
+
+
+def test_moved_origin_respects_caller_head_flag_and_handles_value_flags(env):
+    repo, remote, log, e = env
+    commit_fragment(repo, "### Fixed\n\n- one (#PR)\n")
+    e_moved = {**e, "FAKE_CANONICAL_REPO": "frdminc/djbclark-ade", "FAKE_REJECT_ORG_HEAD": "frdminc"}
+
+    r = open_pr(repo, e_moved, "--head", BRANCH, "--title", "T", "--body", "B")
+    assert r.returncode == 0, r.stderr
+    create_lines = [line for line in log.read_text().splitlines() if line.startswith("pr create ")]
+    assert create_lines == [f"pr create -R frdminc/djbclark-ade --head {BRANCH} --title T --body B"]
+
+    # A title starting with `-H` is a value of `--title`, not a `--head` flag.
+    log.unlink()
+    commit_fragment(repo, "### Fixed\n\n- two (#PR)\n")
+    r2 = open_pr(repo, e_moved, "--title", "-Hero", "--body", "B")
+    assert r2.returncode == 0, r2.stderr
+    create_lines2 = [line for line in log.read_text().splitlines() if line.startswith("pr create ")]
+    assert create_lines2 == [f"pr create -R frdminc/djbclark-ade --head {BRANCH} --title -Hero --body B"]
+
+
+def test_moved_origin_works_with_existing_and_still_rejects_unrelated_repo(env):
+    repo, remote, log, e = env
+    commit_fragment(repo, "### Fixed\n\n- one (#PR)\n")
+    e_moved = {**e, "FAKE_CANONICAL_REPO": "frdminc/djbclark-ade"}
+
+    bad = open_pr(repo, {**e_moved, "FAKE_REPO": "someone/else"}, "--existing", "1472")
+    assert bad.returncode == 4 and "not origin's frdminc/djbclark-ade" in bad.stderr
+    assert "(#PR)" in (repo / FRAGMENT).read_text()
+
+    ok = open_pr(repo, e_moved, "--existing", "1472")
+    assert ok.returncode == 0, ok.stderr
+    assert "one (#1472)" in (repo / FRAGMENT).read_text()
+    assert "pr view 1472 -R frdminc/djbclark-ade --json number,headRefName,url" in log.read_text().splitlines()
+
+
+def test_moved_origin_without_changelog_dir_passes_canonical_repo_and_head(env):
+    repo, remote, log, e = env
+    shutil.rmtree(repo / "changelog.d")
+    git(repo, "add", "-A")
+    git(repo, "commit", "--no-verify", "-m", "drop changelog.d")
+
+    r = open_pr(repo, {**e, "FAKE_CANONICAL_REPO": "frdminc/djbclark-ade", "FAKE_REJECT_ORG_HEAD": "frdminc"},
+                "--title", "External PR", "--body", "Body")
+
+    assert r.returncode == 0, r.stderr
+    calls = log.read_text().splitlines()
+    assert (f"pr create -R frdminc/djbclark-ade --head {BRANCH} "
+            f"--title External PR --body Body") in calls, calls
+
+
+def test_repo_view_failure_falls_back_fail_closed_to_origin_repo(env):
+    repo, remote, log, e = env
+    commit_fragment(repo, "### Fixed\n\n- one (#PR)\n")
+
+    # Without a verified redirect from repo view, a PR in another owner is refused fail-closed.
+    bad = open_pr(repo, {**e, "FAKE_REPO_VIEW_FAIL": "1", "FAKE_REPO": "frdminc/djbclark-ade"},
+                  "--title", "T", "--body", "B")
+    assert bad.returncode == 4 and "not origin's djbclark/djbclark-ade" in bad.stderr
+    assert "(#PR)" in (repo / FRAGMENT).read_text()
+
+    # Matching origin still succeeds even when repo view fails.
+    ok = open_pr(repo, {**e, "FAKE_REPO_VIEW_FAIL": "1"}, "--title", "T", "--body", "B")
+    assert ok.returncode == 0, ok.stderr
+    assert "one (#901)" in (repo / FRAGMENT).read_text()
+
+
+def test_cancels_obsolete_pull_request_runs_for_pre_fill_head_after_push(env, tmp_path):
+    """Issue #1072: cancel queued/in-progress pull_request CI runs on the superseded (#PR) head."""
+    repo, remote, log, e = env
+    commit_fragment(repo, "### Fixed\n\n- stop wasted ci (#PR)\n")
+    pre_head = head(repo)
+    runs_file = tmp_path / "runs.json"
+    runs_file.write_text(json.dumps([
+        {"databaseId": 1001, "status": "queued", "headSha": pre_head, "headBranch": BRANCH, "event": "pull_request"},
+        {"databaseId": 1002, "status": "in_progress", "headSha": pre_head, "headBranch": BRANCH, "event": "pull_request"},
+        {"databaseId": 1003, "status": "completed", "headSha": pre_head, "headBranch": BRANCH, "event": "pull_request"},
+        {"databaseId": 1004, "status": "in_progress", "headSha": pre_head, "headBranch": BRANCH, "event": "push"},
+        {"databaseId": 1005, "status": "queued", "headSha": pre_head, "headBranch": "other/branch", "event": "pull_request"},
+        {"databaseId": 1006, "status": "queued", "headSha": "b" * 40, "headBranch": BRANCH, "event": "pull_request"},
+        {"databaseId": 1001, "status": "queued", "headSha": pre_head, "headBranch": BRANCH, "event": "pull_request"},
+    ]))
+
+    r = open_pr(
+        repo,
+        {**e, "FAKE_CANONICAL_REPO": "frdminc/djbclark-ade", "FAKE_RUNS_FILE": str(runs_file)},
+        "--title", "T", "--body", "B",
+    )
+
+    assert r.returncode == 0, r.stderr
+    assert head(repo) != pre_head
+    calls = log.read_text().splitlines()
+    list_calls = [c for c in calls if c.startswith("run list ")]
+    cancel_calls = [c for c in calls if c.startswith("run cancel ")]
+    assert len(list_calls) == 1, calls
+    assert f"-R frdminc/djbclark-ade --commit {pre_head} --branch {BRANCH} --event pull_request" in list_calls[0]
+    assert cancel_calls == [
+        "run cancel 1001 -R frdminc/djbclark-ade",
+        "run cancel 1002 -R frdminc/djbclark-ade",
+    ], cancel_calls
+    assert "cancelled 2 obsolete pull_request CI run(s)" in r.stdout
+    assert "1001, 1002" in r.stdout
+
+
+def test_cancel_failure_is_best_effort_and_keeps_exit_0(env, tmp_path):
+    repo, remote, log, e = env
+    commit_fragment(repo, "### Fixed\n\n- one (#PR)\n")
+
+    r1 = open_pr(repo, {**e, "FAKE_RUN_LIST_FAIL": "1"}, "--title", "T", "--body", "B")
+    assert r1.returncode == 0, r1.stderr
+    assert "note:" in r1.stderr and "could not list obsolete CI runs" in r1.stderr
+    assert "one (#901)" in (repo / FRAGMENT).read_text()
+
+    commit_fragment(repo, "### Fixed\n\n- two (#PR)\n")
+    pre_head = head(repo)
+    runs_file = tmp_path / "runs_fail.json"
+    runs_file.write_text(json.dumps([
+        {"databaseId": 2001, "status": "queued", "headSha": pre_head, "headBranch": BRANCH, "event": "pull_request"},
+    ]))
+    r2 = open_pr(repo, {**e, "FAKE_RUNS_FILE": str(runs_file), "FAKE_RUN_CANCEL_FAIL": "1"},
+                 "--title", "T", "--body", "B")
+    assert r2.returncode == 0, r2.stderr
+    assert "note:" in r2.stderr and "could not cancel obsolete CI run 2001" in r2.stderr
+    assert "two (#901)" in (repo / FRAGMENT).read_text()
+
+
+def test_no_placeholder_and_failed_push_never_cancel_runs(env):
+    repo, remote, log, e = env
+    commit_fragment(repo, "### Fixed\n\n- already numbered (#7)\n")
+
+    r1 = open_pr(repo, e, "--title", "T", "--body", "B")
+    assert r1.returncode == 0, r1.stderr
+    assert "run list" not in log.read_text()
+    assert "run cancel" not in log.read_text()
+
+    log.unlink()
+    commit_fragment(repo, "### Fixed\n\n- needs fill (#PR)\n")
+    hook = remote / "hooks" / "pre-receive"
+    hook.write_text("#!/bin/sh\necho rejected >&2\nexit 1\n")
+    hook.chmod(0o755)
+    r2 = open_pr(repo, e, "--title", "T", "--body", "B")
+    assert r2.returncode == 4
+    assert "run list" not in log.read_text()
+    assert "run cancel" not in log.read_text()
+
+
+def test_moved_origin_ssh_url_resolves_canonical_owner(env):
+    repo, remote, log, e = env
+    ssh_url = "git@github.com:djbclark/djbclark-ade.git"
+    git(repo, "config", f"url.{remote}.insteadOf", ssh_url)
+    git(repo, "config", "remote.origin.url", ssh_url)
+    commit_fragment(repo, "### Fixed\n\n- ssh moved origin (#PR)\n")
+
+    r = open_pr(
+        repo,
+        {**e, "FAKE_CANONICAL_REPO": "frdminc/djbclark-ade", "FAKE_REJECT_ORG_HEAD": "frdminc"},
+        "--title", "SSH", "--body", "Body",
+    )
+
+    assert r.returncode == 0, r.stderr
+    calls = log.read_text().splitlines()
+    assert calls[0] == "repo view djbclark/djbclark-ade --json nameWithOwner", calls
+    assert f"pr create -R frdminc/djbclark-ade --head {BRANCH} --title SSH --body Body" in calls, calls
+    assert "ssh moved origin (#901)" in (repo / FRAGMENT).read_text()
+
+

@@ -101,6 +101,7 @@ def run_main(registry_path, *argv):
 
 
 GOOD_SHA = "a" * 40
+AUDITED = 'audited_base = "v0.21.1"'
 
 
 # ------------------------------------------------------------------ parsing
@@ -246,7 +247,9 @@ def test_shipped_registry_is_valid():
         ("paseo-cached-chat-timeline-sync", 10653),
     ):
         assert by_id[pid]["pr"] == pr_num and by_id[pid]["targets"] == ["desktop-build-4", "android-build-4"]
-        assert by_id[pid]["status"] == "landed:4" and len(by_id[pid]["expected_head"]) == 40
+        assert by_id[pid]["status"] == "upstreamed" and by_id[pid]["landed_in"] == [4]
+        assert len(by_id[pid]["expected_head"]) == 40
+        assert "absorbed by upstream v0.18-v0.21.1 (fork audit 2026-12-18)" in by_id[pid]["notes"]
     assert by_id["paseo-unistyles-cssom-portal-perf"]["pr"] == 10778
     assert by_id["paseo-unistyles-cssom-portal-perf"]["status"] == "upstreamed"
     assert by_id["paseo-ws-chunked-transfers"]["pr"] == 10651
@@ -263,7 +266,8 @@ def test_shipped_registry_is_valid():
     assert by_id["paseo-defer-archived-snapshots"]["trial_required"] is False
     assert by_id["paseo-slow-plugin-rpc-names"]["pr"] == 10074
     assert by_id["paseo-slow-plugin-rpc-names"]["targets"] == ["desktop-build-4"]
-    assert by_id["paseo-slow-plugin-rpc-names"]["status"] == "landed:4"
+    assert by_id["paseo-slow-plugin-rpc-names"]["status"] == "upstreamed"
+    assert by_id["paseo-slow-plugin-rpc-names"]["landed_in"] == [4]
     assert by_id["paseo-slow-plugin-rpc-names"]["trial_required"] is False
     assert by_id["paseo-unistyles-cssom-portal-perf"]["expected_head"] == "efd819959ef0113a1dc23af7bfe2db889725e703"
     assert "58.9s->3.7s" in by_id["paseo-ws-permessage-deflate"]["notes"]
@@ -271,16 +275,19 @@ def test_shipped_registry_is_valid():
     assert by_id["paseo-ws-chunked-transfers"]["order"] < by_id["paseo-ws-permessage-deflate"]["order"]
     assert by_id["paseo-android-idle-repaints"]["pr"] == 7556
     assert by_id["paseo-android-idle-repaints"]["targets"] == ["desktop-build-4", "android-build-4"]
-    assert by_id["paseo-android-idle-repaints"]["status"] == "landed:4"
+    assert by_id["paseo-android-idle-repaints"]["status"] == "upstreamed"
+    assert by_id["paseo-android-idle-repaints"]["landed_in"] == [4]
     assert by_id["paseo-android-idle-repaints"]["trial_required"] is False
-    for b4_id, sha in (
-        ("paseo-daemon-status-capabilities", "2c0194b850af7a82722344beffe6cd56369c3e09"),
-        ("paseo-agent-id-search-p2-fixes", "ce8101ba6773a6dab8a8e5feb88d554cf3010e86"),
-    ):
-        assert by_id[b4_id]["targets"] == ["desktop-build-4", "android-build-4"]
-        assert by_id[b4_id]["status"] == "landed:4"
-        assert "hold" not in by_id[b4_id]
-        assert by_id[b4_id]["commit"] == sha
+    status_caps = by_id["paseo-daemon-status-capabilities"]
+    assert status_caps["commit"] == "2c0194b850af7a82722344beffe6cd56369c3e09"
+    assert status_caps["targets"] == ["desktop-build-4", "android-build-4"]
+    # fork audit 2026-12-18: features/forkBuild are on frdminc/paseo main (fork-only, so not `upstreamed`)
+    assert status_caps["status"] == "landed:main" and status_caps["audited_base"] == "82ec7635e"
+    assert status_caps["landed_in"] == [4] and "hold" not in status_caps
+    p2_fixes = by_id["paseo-agent-id-search-p2-fixes"]
+    assert p2_fixes["commit"] == "ce8101ba6773a6dab8a8e5feb88d554cf3010e86"
+    assert p2_fixes["targets"] == ["desktop-build-4", "android-build-4", "desktop-build-14", "android-build-14"]
+    assert p2_fixes["status"] == "carried" and p2_fixes["landed_in"] == [4] and "hold" not in p2_fixes
     assert by_id["paseo-settings-search"]["repo"] == "frdminc/paseo"
     assert by_id["paseo-settings-search"]["branch"] == "restore-settings-search-9875"
     assert by_id["paseo-settings-search"]["expected_head"] == "abae01e058b9957a55bcf1b1900ce5d41e2249ae"
@@ -289,14 +296,18 @@ def test_shipped_registry_is_valid():
     assert by_id["paseo-settings-search"]["trial_required"] is False
     assert by_id["paseo-tab-deep-links"]["branch"] == "feat/tab-deep-links"
     assert by_id["paseo-tab-deep-links"]["expected_head"] == "bc244df242f7c55672bdc2b227ea873c66c1ccf9"
-    assert by_id["paseo-tab-deep-links"]["targets"] == ["desktop-build-4", "android-build-4"]
-    assert by_id["paseo-tab-deep-links"]["status"] == "landed:4"
+    assert by_id["paseo-tab-deep-links"]["targets"] == ["desktop-build-4", "android-build-4",
+                                                        "desktop-build-14", "android-build-14"]
+    assert by_id["paseo-tab-deep-links"]["status"] == "carried"
+    assert by_id["paseo-tab-deep-links"]["landed_in"] == [4]
     assert by_id["paseo-tab-deep-links"]["trial_required"] is False
     assert by_id["paseo-tab-deep-links"]["order"] == 70
     assert by_id["paseo-reveal-pin-active-workspace"]["branch"] == "feat/reveal-pin-active-workspace"
     assert by_id["paseo-reveal-pin-active-workspace"]["expected_head"] == "e9fa4100fd48bae8a9ffdec47b332428628f5ef0"
-    assert by_id["paseo-reveal-pin-active-workspace"]["targets"] == ["desktop-build-5", "android-build-5"]
-    assert by_id["paseo-reveal-pin-active-workspace"]["status"] == "landed:5"
+    assert by_id["paseo-reveal-pin-active-workspace"]["targets"] == ["desktop-build-5", "android-build-5",
+                                                                     "desktop-build-14", "android-build-14"]
+    assert by_id["paseo-reveal-pin-active-workspace"]["status"] == "carried"
+    assert by_id["paseo-reveal-pin-active-workspace"]["landed_in"] == [5]
     assert by_id["paseo-reveal-pin-active-workspace"]["trial_required"] is False
     assert by_id["paseo-reveal-pin-active-workspace"]["order"] == 71
     codex_pid = by_id["paseo-codex-parent-agent-id"]
@@ -305,7 +316,6 @@ def test_shipped_registry_is_valid():
     assert codex_pid["targets"] == ["desktop-build-13"]
     assert codex_pid["status"] == "carried" and codex_pid["trial_required"] is False
     assert "0b243cc19ab37dedb65865fdca51ec5b93692ca3" in codex_pid["notes"]
-    assert by_id["paseo-reveal-pin-active-workspace"]["status"] == "landed:5"
     assert "1e6f6023af886dc24cfb8612780dfec7486aaee6" in by_id["paseo-reveal-pin-active-workspace"]["notes"]
     assert "fork-android-v0.18.1-r1" in by_id["paseo-reveal-pin-active-workspace"]["notes"]
     for pid in (
@@ -318,7 +328,7 @@ def test_shipped_registry_is_valid():
         "paseo-android-idle-repaints",
         "paseo-tab-deep-links",
     ):
-        assert by_id[pid]["status"] == "landed:4"
+        assert by_id[pid]["landed_in"] == [4] and by_id[pid]["status"] != "landed:4"
         assert "6bde761055a4a75ef34ef1887a8cf11cb88b18cc" in by_id[pid]["notes"]
         if "android-build-4" in by_id[pid]["targets"]:
             assert "fork-android-v0.17.5-r1" in by_id[pid]["notes"]
@@ -376,6 +386,10 @@ def test_shipped_registry_is_valid():
     assert by_id["paseo-android-fork-release"]["status"] == "landed:2"
     assert "fork-android-v0.17.3-r2" in by_id["paseo-android-fork-release"]["notes"]
     assert by_id["paseo-about-fork-marker"]["status"] == "landed:2"
+    # 2026-12-18: these two are the only unaudited landed entries left; the lead asks fae60843 which are still wanted
+    assert {p["id"] for p in fp.landed_problems(entries)} == {"paseo-about-fork-marker", "paseo-android-fork-release"}
+    for pid in ("paseo-agent-id-search-p2-fixes", "paseo-tab-deep-links", "paseo-reveal-pin-active-workspace"):
+        assert "regressed at Fork 10" in by_id[pid]["notes"]
     for pid, pr_num, sha, targets in (
         ("paseo-agent-permission-boundary", 16, "f32e52e1beeb444e817bedf350dbf27b6d604ce8", ["desktop-build-13"]),
         ("paseo-codex-compact-rejected-input-recovery", 17, "8de4d364176981a215bbdfde2a12aef82eb75864", ["desktop-build-13"]),
@@ -477,7 +491,7 @@ def test_list_filters(tmp_path, capsys):
     path = registry(tmp_path,
                     pick("a-one", commit=GOOD_SHA, order=2),
                     pick("b-two", commit=GOOD_SHA, target="android-build-2", order=1),
-                    pick("c-three", commit=GOOD_SHA, status="landed:2"),
+                    pick("c-three", commit=GOOD_SHA, status="landed:2", extra=AUDITED),
                     pick("d-four", commit=GOOD_SHA, status="dropped"))
 
     def ids(*argv):
@@ -622,12 +636,12 @@ def reg_worktree(tmp_path):
 def test_mark_edits_only_the_status_line(reg_worktree, capsys):
     reg = reg_worktree["wt"] / "reg.toml"
     before = reg.read_text().splitlines()
-    assert run_main(reg, "mark", "first", "--status", "landed:2") == 0
+    assert run_main(reg, "mark", "first", "--status", "upstreamed") == 0
     after = reg.read_text().splitlines()
     changed = [(a, b) for a, b in zip(before, after, strict=False) if a != b]
     assert len(before) == len(after) and len(changed) == 1
-    assert changed[0][1] == 'status = "landed:2"  # trailing'
-    assert fp.load_registry(reg, FORKS)[0]["status"] == "landed:2"
+    assert changed[0][1] == 'status = "upstreamed"  # trailing'
+    assert fp.load_registry(reg, FORKS)[0]["status"] == "upstreamed"
     assert not list(reg.parent.glob(".reg.toml.*"))
 
 
@@ -740,7 +754,7 @@ def test_check_upstream_gh_failure_is_exit_2_with_json(world, tmp_path, fake_gh,
 
 
 def test_check_upstream_skips_non_queued_and_filters_component(world, tmp_path, fake_gh, capsys):
-    path = registry(tmp_path, pick("done", commit=world["single"], status="landed:2"))
+    path = registry(tmp_path, pick("done", commit=world["single"], status="landed:2", extra=AUDITED))
     assert run_main(path, "check-upstream", "--json") == 0
     assert json.loads(capsys.readouterr().out)["checked"] == []
     assert run_main(path, "check-upstream", "--component", "baton", "--json") == 0
@@ -788,7 +802,7 @@ def test_targets_list_and_single_target_match_list_filter(tmp_path, capsys):
 
 def test_list_default_includes_carried(tmp_path, capsys):
     path = registry(tmp_path, pick("q", commit=GOOD_SHA), pick("c", commit=GOOD_SHA, status="carried"),
-                    pick("m", commit=GOOD_SHA, status="landed:main"))
+                    pick("m", commit=GOOD_SHA, status="landed:main", extra=AUDITED))
     assert run_main(path, "list", "--json") == 0
     assert [p["id"] for p in json.loads(capsys.readouterr().out)["picks"]] == ["q", "c"]
     assert run_main(path, "list", "--json", "--status", "landed") == 0
@@ -837,7 +851,7 @@ def test_apply_skips_trial_and_held_unless_included(world, tmp_path, capsys):
 
 def test_apply_includes_carried_but_not_landed(world, tmp_path, capsys):
     path = registry(tmp_path, pick("carry", commit=world["single"], status="carried"),
-                    pick("done", branch="feat", status="landed:main"))
+                    pick("done", branch="feat", status="landed:main", extra=AUDITED))
     code, report = apply_json(path, world["wt"], capsys)
     assert [r["id"] for r in report["applied"]] == ["carry"]
 
@@ -1032,12 +1046,14 @@ def test_apply_head_moved_refuses_before_changing_anything(world, tmp_path, caps
     assert code == 0 and report["applied"][0]["commits"] == [world["f1"], world["f2"]]
 
 
-def test_mark_accepts_carried_and_landed_main(reg_worktree):
+def test_mark_accepts_carried_and_refuses_landed_main(reg_worktree, capsys):
     reg = reg_worktree["wt"] / "reg.toml"
-    assert run_main(reg, "mark", "first", "--status", "landed:main") == 0
+    before = reg.read_text()
+    assert run_main(reg, "mark", "first", "--status", "landed:main") == 1
+    assert "--landed-in" in capsys.readouterr().err and reg.read_text() == before
     assert run_main(reg, "mark", "second", "--status", "carried") == 0
     statuses = {e["id"]: e["status"] for e in fp.load_registry(reg, FORKS)}
-    assert statuses == {"first": "landed:main", "second": "carried"}
+    assert statuses == {"first": "queued", "second": "carried"}
 
 
 def test_check_upstream_includes_carried(world, tmp_path, fake_gh, capsys):
@@ -1113,7 +1129,7 @@ def test_unpinned_third_party_sources_are_rejected(tmp_path):
     ok = registry(tmp_path, pick("a", extra=f"pr = 5\n{pin}", repo="getpaseo/paseo"),
                   pick("b", branch="mine", repo="frdminc/paseo"),
                   pick("c", branch="mine", repo="djbclark/x"),
-                  pick("d", extra="pr = 6", repo="getpaseo/paseo", status="landed:main"))
+                  pick("d", extra=f"pr = 6\n{AUDITED}", repo="getpaseo/paseo", status="landed:main"))
     assert [e["id"] for e in fp.load_registry(ok, FORKS)] == ["a", "b", "c", "d"]
 
 
@@ -1137,7 +1153,7 @@ def test_mark_guard_refuses_when_a_multiline_note_hides_a_status_line(reg_worktr
 def test_mark_note_with_non_bmp_text_works_and_control_characters_are_refused(reg_worktree, capsys):
     """LOW-2: no traceback for a non-BMP note; control characters are a clean error."""
     reg = reg_worktree["wt"] / "reg.toml"
-    assert run_main(reg, "mark", "first", "--status", "landed:2", "--note", "party \U0001F389 ok") == 0
+    assert run_main(reg, "mark", "first", "--status", "upstreamed", "--note", "party \U0001F389 ok") == 0
     assert {e["id"]: e for e in fp.load_registry(reg, FORKS)}["first"]["notes"] == "party \U0001F389 ok"
     before = reg.read_text()
     for bad in ("a\x7fb", "a\x1bb", "a\ud800b"):
@@ -1475,3 +1491,130 @@ def test_apply_and_mark_allow_actively_claimed_cow_pasture_but_refuse_copied_poi
     assert fp.load_registry(linked_reg, FORKS)[0]["status"] == "queued"
     monkeypatch.setenv("PASEO_AGENT_ID", owner)
     assert run_main(linked_reg, "mark", "first", "--status", "dropped") == 0
+
+
+# ------------------------------------------------------------------ landed:N fails closed (2026-12-18)
+
+def landed_registry(tmp_path):
+    return registry(tmp_path,
+                    pick("wanted", commit=GOOD_SHA, status="landed:4"),
+                    pick("fine", commit=GOOD_SHA, status="carried", extra="landed_in = [4]"),
+                    pick("audited", commit=GOOD_SHA, status="landed:main", extra=AUDITED))
+
+
+def test_unaudited_landed_status_is_an_error_in_list(tmp_path, capsys):
+    path = landed_registry(tmp_path)
+    assert run_main(path, "list") == 2
+    captured = capsys.readouterr()
+    assert "ERROR wanted:" in captured.err and "audited_base" in captured.err and "landed_in" in captured.err
+    assert "fine" in captured.out and "ERROR audited" not in captured.err  # the listing is still printed
+    assert run_main(path, "list", "--json", "--status", "dropped") == 2  # whatever the filters
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["picks"] == [] and [e["id"] for e in payload["errors"]] == ["wanted"]
+    assert run_main(path, "check") == 2
+    assert capsys.readouterr().out.startswith("ERROR wanted: status 'landed:4' has no audited_base")
+    assert run_main(path, "check", "--json") == 2
+    assert [e["id"] for e in json.loads(capsys.readouterr().out)["errors"]] == ["wanted"]
+
+
+def test_check_passes_when_every_landed_entry_is_audited(tmp_path, capsys):
+    path = registry(tmp_path, pick("fine", commit=GOOD_SHA, status="carried", extra="landed_in = [4, \"main\"]"),
+                    pick("audited", commit=GOOD_SHA, status="landed:4", extra=AUDITED))
+    assert run_main(path, "check") == 0
+    assert "2 entries ok" in capsys.readouterr().out
+    assert run_main(path, "list", "--json", "--status", "all") == 0
+    assert json.loads(capsys.readouterr().out)["errors"] == []
+
+
+def test_apply_refuses_before_changing_anything_while_a_landed_entry_is_unaudited(world, tmp_path, capsys):
+    path = registry(tmp_path, pick("carry", commit=world["single"], status="carried"),
+                    pick("lapsed", commit=world["single"], status="landed:5"))
+    before = sh(world["wt"], "rev-parse", "HEAD")
+    assert run_main(path, "apply", "--target", "desktop-build-2", "--workspace", str(world["wt"])) == 2
+    err = capsys.readouterr().err
+    assert "apply refused" in err and "lapsed" in err and "landed_in" in err
+    assert sh(world["wt"], "rev-parse", "HEAD") == before
+
+
+def test_check_upstream_reports_unaudited_landed_as_registry_error(world, tmp_path, fake_gh, capsys):
+    path = registry(tmp_path, pick("carry", commit=world["single"], status="carried"),
+                    pick("lapsed", commit=world["single"], status="landed:5"))
+    assert run_main(path, "check-upstream", "--json") == 2
+    report = json.loads(capsys.readouterr().out)
+    assert report["checked"] == ["carry"]
+    assert [(e["id"], e["check"]) for e in report["errors"]] == [("lapsed", "registry")]
+
+
+def test_mark_refuses_landed_and_points_to_landed_in(reg_worktree, capsys):
+    reg = reg_worktree["wt"] / "reg.toml"
+    before = reg.read_text()
+    for status in ("landed:3", "landed:main"):
+        assert run_main(reg, "mark", "first", "--status", status) == 1
+        err = capsys.readouterr().err
+        assert "refused" in err and "--landed-in" in err and "carried" in err
+    assert reg.read_text() == before
+
+
+def test_mark_landed_in_adds_the_line_then_appends_without_duplicates(reg_worktree):
+    reg = reg_worktree["wt"] / "reg.toml"
+    before = reg.read_text().splitlines()
+    assert run_main(reg, "mark", "first", "--status", "carried", "--landed-in", "5") == 0
+    after = reg.read_text().splitlines()
+    assert [line for line in after if line not in before] == ['status = "carried"  # trailing', "landed_in = [5]"]
+    assert run_main(reg, "mark", "first", "--status", "carried", "--landed-in", "main") == 0
+    assert run_main(reg, "mark", "first", "--status", "carried", "--landed-in", "5") == 0
+    entry = {e["id"]: e for e in fp.load_registry(reg, FORKS)}["first"]
+    assert entry["landed_in"] == [5, "main"] and entry["status"] == "carried"
+    assert reg.read_text().count("landed_in") == 1
+    for bad in ("0", "x", "-1", "05"):
+        assert run_main(reg, "mark", "first", "--status", "carried", "--landed-in", bad) == 2
+
+
+def test_landed_in_validation(tmp_path):
+    for bad in ("[]", "[0]", '["x"]', "[4, 4]", "4", "[true]", "[4.5]"):
+        with pytest.raises(fp.RegistryError, match="landed_in"):
+            fp.load_registry(registry(tmp_path, pick("a", commit=GOOD_SHA, extra=f"landed_in = {bad}")), FORKS)
+    entry = fp.load_registry(registry(tmp_path, pick("a", commit=GOOD_SHA, status="carried",
+                                                      extra='landed_in = [2, 4, "main"]')), FORKS)[0]
+    assert entry["landed_in"] == [2, 4, "main"]
+    for bad in ('""', '"-x"', '"a b"', '4'):
+        with pytest.raises(fp.RegistryError, match="audited_base"):
+            fp.load_registry(registry(tmp_path, pick("a", commit=GOOD_SHA, status="landed:2",
+                                                      extra=f"audited_base = {bad}")), FORKS)
+
+
+def test_apply_includes_carried_picks_that_have_landed_in(world, tmp_path, capsys):
+    """The 2026-12-18 regression: a fork-only pick built in an old build is re-applied at every later build."""
+    path = registry(tmp_path,
+                    pick("history", commit=world["single"], status="carried", target="desktop-build-4",
+                         extra="landed_in = [4]"),
+                    pick("absorbed", branch="feat", status="upstreamed", target="desktop-build-4",
+                         extra="landed_in = [4]"))
+    assert run_main(path, "list", "--target", "desktop-build-14") == 0
+    assert capsys.readouterr().out.startswith("history  ")
+    assert run_main(path, "apply", "--target", "desktop-build-14", "--workspace", str(world["wt"]), "--json") == 0
+    report = json.loads(capsys.readouterr().out)
+    assert [r["id"] for r in report["applied"]] == ["history"]
+    assert report["applied"][0]["commits"] == [world["single"]]
+
+
+def test_trailing_newline_cannot_bypass_the_status_guard_or_other_patterns(tmp_path):
+    """`$` also matches before a trailing newline: a hand-edited `status = "landed:4\\n"` slipped past the guard."""
+    for kwargs in ({"status": "landed:4\\n"}, {"status": "carried\\n"}, {"target": "desktop-build-2\\n"},
+                   {"id": "a\\n"}, {"repo": "frdminc/paseo\\n"}):
+        with pytest.raises(fp.RegistryError):
+            fp.load_registry(registry(tmp_path, pick(**{"id": "a", "commit": GOOD_SHA, **kwargs})), FORKS)
+    with pytest.raises(fp.RegistryError, match="branch"):
+        fp.load_registry(registry(tmp_path, pick("a", branch="feat\\n")), FORKS)
+    for pattern in (fp.STATUS_RE, fp.MARK_RE, fp.ID_RE, fp.TARGET_RE, fp.BRANCH_RE, fp.OWNER_NAME_RE):
+        assert not pattern.match("carried\n") and not pattern.match("a/b\n") and not pattern.match("a\n")
+
+
+def test_edit_landed_in_keeps_crlf_line_endings():
+    text = ('[[pick]]\r\nid = "a"\r\nstatus = "carried"\r\nintent = "x"\r\n\r\n'
+            '[[pick]]\r\nid = "b"\r\nstatus = "carried"\r\nlanded_in = [3]  # keep\r\n')
+    added, built = fp.edit_landed_in(text, "a", 6)
+    assert built == [6] and 'status = "carried"\r\nlanded_in = [6]\r\n' in added
+    appended, built = fp.edit_landed_in(text, "b", "main")
+    assert built == [3, "main"] and 'landed_in = [3, "main"]  # keep\r\n' in appended
+    assert "\n" not in appended.replace("\r\n", "")

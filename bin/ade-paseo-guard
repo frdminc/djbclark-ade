@@ -3,7 +3,7 @@
 
 Four checks run in the `paseo` CLI path itself, whoever builds the command:
   1. Archived/replaced send guard (docs/archived-send-guard.md): judge `[global opts] [agent] send [opts] TARGET ...`,
-     pass, redirect to successor (rewriting `--host` on cross-host redirects), or refuse (exit 4). Fails closed (exit 4)
+     pass, redirect to successor (rewriting the server address on cross-host redirects), or refuse (exit 4). Fails closed (exit 4)
      on unexpected errors (`docs/fleet-load-distribution.md` §XII.E.3).
   2. Reversible provider-gated temporary steer workaround (2026-12-10, `bin/ade_temp_steer.py`, `bin/ade-temp-steer`):
      off by default (zero overhead); when enabled via `~/.local/state/djbclark-ade/temp-steer-workaround.json`, promotes
@@ -26,7 +26,6 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-import re
 import sys
 
 ROOT = Path(__file__).resolve().parent.parent  # the checkout this script lives in (through any symlink), never the cwd
@@ -34,53 +33,37 @@ sys.path.insert(0, str(ROOT / "bin"))
 sys.path.insert(0, str(ROOT / "claude" / "hooks"))
 EXIT_REFUSED = 4  # same as bin/ade_send_guard.py: the ADE report class for "blocked"
 SHIM_MARKER = b"# ade-paseo-shim:"  # in the first lines of every copy of libexec/agent-bin/paseo
-SERVER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
 
+def rewrite_host_flag(args: list[str], endpoint: str | None) -> list[str]:
+    """Route to a verified native endpoint, or strip the selector when returning to the local daemon."""
+    from ade_send_guard import cli_endpoint
 
-def _local_server_id(env=None) -> str | None:
-    """Read local Paseo serverId from `ADE_LOCAL_SERVER_ID` or `~/.paseo/server-id`."""
-    env_map = os.environ if env is None else env
-    explicit = (env_map.get("ADE_LOCAL_SERVER_ID") or "").strip()
-    if explicit and SERVER_ID_RE.fullmatch(explicit):
-        return explicit
-    home_override = (env_map.get("HOME") or "").strip()
-    base_home = Path(home_override).expanduser() if home_override else Path.home()
-    paseo_home = Path(env_map.get("PASEO_HOME") or (base_home / ".paseo")).expanduser()
-    try:
-        sid = (paseo_home / "server-id").read_text(encoding="utf-8").strip()
-        if sid and SERVER_ID_RE.fullmatch(sid):
-            return sid
-    except OSError:
-        pass
-    return None
-
-
-def rewrite_host_flag(args: list[str], target_server_id: str | None, *, local_server_id: str | None) -> list[str]:
-    """Phase 2D (`docs/fleet-load-distribution.md` §XII.E.3): inject/replace `--host <target_server_id>` when
-    redirecting to a remote daemon, or strip `--host` when redirected back to the local daemon.
-    Option-value aware (matches `archived_send_gate`) so operands of value flags are never rewritten."""
-    if not target_server_id:
-        return list(args)
-    if not SERVER_ID_RE.fullmatch(target_server_id):
-        raise ValueError(f"unsafe target_server_id for --host rewrite: {target_server_id!r}")
+    if endpoint is not None and not cli_endpoint(endpoint):
+        raise ValueError("unsafe endpoint for --host rewrite")
     import archived_send_gate as gate  # noqa: PLC0415
 
     value_opts = set(gate.VALUE_FLAGS) | {"--behavior", "--format", "--home"}
     out: list[str] = []
     i = 0
     replaced = False
-    is_local = bool(local_server_id and target_server_id == local_server_id)
+    is_local = endpoint is None
     while i < len(args):
         tok = args[i]
         if tok == "--":
             out.extend(args[i:])
             break
+        if tok == "--server":
+            i += 2
+            continue
+        if tok.startswith("--server="):
+            i += 1
+            continue
         if tok == "--host":
             if is_local:
                 i += 2  # strip `--host <val>`
                 continue
             if not replaced:
-                out.extend(["--host", target_server_id])
+                out.extend(["--host", endpoint])
                 replaced = True
             i += 2
             continue
@@ -89,7 +72,7 @@ def rewrite_host_flag(args: list[str], target_server_id: str | None, *, local_se
                 i += 1  # strip `--host=<val>`
                 continue
             if not replaced:
-                out.extend(["--host", target_server_id])
+                out.extend(["--host", endpoint])
                 replaced = True
             i += 1
             continue
@@ -104,7 +87,7 @@ def rewrite_host_flag(args: list[str], target_server_id: str | None, *, local_se
         out.append(tok)
         i += 1
     if not is_local and not replaced:
-        out = ["--host", target_server_id, *out]
+        out = ["--host", endpoint, *out]
     return out
 
 
@@ -160,6 +143,7 @@ def run(argv: list[str], env=None) -> int:
     if env is os.environ:  # the shim names the real paseo to this helper alone: not on to the probe or the send (a paseo may start a daemon)
         os.environ.pop("ADE_REAL_PASEO", None)
     args = list(argv)
+    clear_host = False
     try:
         idx, remote_host = send_target_and_host(args)
         if idx is not None:
@@ -167,7 +151,11 @@ def run(argv: list[str], env=None) -> int:
             target = args[idx]
             pc_mod = getattr(sg, "paseo_client", None)
             use_daemon = (remote_host is None) and pc_mod is not None and pc_mod.transport_mode(env=env) == "daemon"
-            d = sg.guard(target, paseo="paseo" if use_daemon else real, env=env, remote_host=remote_host, cli_paseo=real)
+            import archived_send_gate as gate
+            registered = gate.parse_paseo_command(args, shell=False).server_id
+            effective_host = remote_host if remote_host is not None else (env.get("PASEO_HOST") or "").strip() or None
+            d = sg.guard(target, paseo="paseo" if use_daemon and effective_host is None and registered is None else real,
+                         env=env, remote_host=effective_host, remote_server=registered, cli_paseo=real)
             if d.action == sg.REFUSE:
                 print(f"ade-paseo-guard: refused, nothing was sent: {d.reason}.", file=sys.stderr)
                 print(f"ade-paseo-guard: your own archived worker (launched by you or a lead you replaced) is resumed by a send without "
@@ -190,20 +178,25 @@ def run(argv: list[str], env=None) -> int:
                           f"Recheck eligibility for the successor and use bin/ade-revive if it needs revival.",
                           file=sys.stderr)
                     return EXIT_REFUSED
-                target_srv = getattr(d, "target_server_id", None)
-                if target_srv and not SERVER_ID_RE.fullmatch(str(target_srv)):
-                    print("ade-paseo-guard: refused, nothing was sent: invalid cross-host target_server_id.", file=sys.stderr)
-                    return EXIT_REFUSED
+                target_srv = d.target_server_id
                 where = f" on {target_srv}" if target_srv else ""
                 print(f"ade-paseo-guard: {target} was replaced by {d.target}{where}; sending to {d.target}", file=sys.stderr)
                 args[idx] = d.target
                 if target_srv:
-                    args = rewrite_host_flag(args, str(target_srv), local_server_id=_local_server_id(env))
+                    args = rewrite_host_flag(args, d.target_endpoint)
+                    clear_host = True
+                    send = args.index("send") + 1
+                    if d.target_via_registry:
+                        args[send:send] = ["--server", target_srv]
+                        send += 2
+                    if behavior is None:
+                        args[send:send] = ["--behavior", "queue"]
             elif (
                 d.action == sg.PASS
                 and not d.replaced_by
                 and not d.resumed
                 and remote_host is None
+                and registered is None
                 and not (env.get("PASEO_HOST") or "").strip()
             ):
                 # Reversible provider-gated temporary steer workaround (operator ruling 2026-12-10):
@@ -320,7 +313,10 @@ def run(argv: list[str], env=None) -> int:
     sys.stdout.flush()
     sys.stderr.flush()
     try:
-        os.execv(real, [real, *args])
+        if clear_host and "PASEO_HOST" in env:
+            os.execve(real, [real, *args], {k: v for k, v in env.items() if k != "PASEO_HOST"})
+        else:
+            os.execv(real, [real, *args])
     except OSError as exc:
         print(f"ade-paseo-guard: cannot run {real}: {exc}", file=sys.stderr)
         return 126

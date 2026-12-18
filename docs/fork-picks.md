@@ -23,7 +23,9 @@ a pick's `component` is an enrolled component and to find the component's `upstr
 | `exclude` | optional list of unique full 40-hex ids, `branch`/`pr` sources only. Commits in the range that apply must **not** pick (a v0.17.x release-branch changelog or version-cut commit that rides in a stack cut from a release branch). Each excluded commit is named in the output (`excluded_by_entry`: sha and scrubbed subject); an id outside the source's history stops the run before any pick (`exclude-unknown`), and one that needs no excluding is listed as `exclude_unused`, never dropped silently. Explicit on purpose: no subject-pattern guess about which commits are release commits |
 | `intent` | one line |
 | `target` or `targets` | one string or a list; each is `PLATFORM-build-N` (lowercase platform, build number from 1), e.g. `desktop-build-2`, `android-build-2` |
-| `status` | `queued`, `carried`, `landed:N` (landed in build N), `landed:main` (merged to the fork's main), `upstreamed`, `dropped` |
+| `status` | `queued`, `carried`, `upstreamed`, `dropped`; and the legacy `landed:N` / `landed:main`, **an error unless `audited_base` is set** (see "landed:N fails closed" below) |
+| `landed_in` | optional list of fork builds the pick was built into: ints (from 1) and/or `"main"`, unique. History only: it never changes whether `apply` picks the entry, which is what `status = "carried"` does |
+| `audited_base` | optional string, an upstream tag or sha. The only thing that lets a `landed:N` / `landed:main` entry pass: it records that someone checked the pick against the current base and found nothing left to carry (`landed:main` fits a pick that now sits on the fork's own main) |
 | `upstream` | optional credential-free https URL of an issue, PR or Discussion |
 | `order` | optional integer; apply and list sort by it (entries without one come last, in file order) |
 | `trial_required` | optional bool; apply skips the entry unless `--include-trial`. Keeps it from being promised to a build before a trial cherry-pick |
@@ -39,23 +41,46 @@ are excluded. `queued` and historical statuses retain exact target matching. Hol
 requirements still apply; mark a carried pick `upstreamed` or `dropped` to stop carrying it. `queued` and `carried`
 are the **active** statuses: `list` (default), `apply` and `check-upstream` include them; the other statuses are history.
 
+### `landed:N` fails closed (2026-12-18)
+
+`landed:N` was meant as "built into fork build N", but it is a history status, so `apply` and the active listing skip
+it. It was used for **fork-only features that were never upstreamed**, and at the next rebase onto a new upstream base
+they silently dropped out of the fork: seven picks lapsed (found 2026-12-10), then three more
+(`paseo-reveal-pin-active-workspace`, `paseo-tab-deep-links`, `paseo-agent-id-search-p2-fixes`, found 2026-12-18). The
+registry could not tell "built once" from "no longer needs carrying".
+
+The rule now: **build history goes in `landed_in`; a pick that is still wanted stays `carried`**, so `apply` re-applies it
+on every rebase until you mark it `upstreamed` or `dropped`. A `landed:N` or `landed:main` status stays parseable (old
+registries load) but is an **error** (exit 2) in `list`, `check`, `apply` and `check-upstream` unless the entry also has
+`audited_base`, the upstream tag or sha it was checked against. That makes the lapse impossible to do silently: the
+only way to stop carrying a pick is a status that says why (`upstreamed`, `dropped`) or an explicit audit. `mark` refuses
+to set `landed:N` / `landed:main` (exit 1) and points to `--status carried --landed-in N|main`. `landed_in` and
+`audited_base` are pure data: nothing reads `landed_in`, and `audited_base` is a claim, not something the tool verifies.
+
 ## Commands
 
 ```
 bin/ade-fork-picks list [--component C] [--target T] [--status S] [--json]
 bin/ade-fork-picks apply --target T --workspace WT [--dry-run] [--include-trial] [--include-held] [--json]
-bin/ade-fork-picks mark ID --status carried|landed:N|landed:main|upstreamed|dropped [--note TEXT]
+bin/ade-fork-picks mark ID --status carried|upstreamed|dropped [--note TEXT] [--landed-in N|main]
+bin/ade-fork-picks check [--json]
 bin/ade-fork-picks check-upstream [--component C] [--json]
 ```
 
 (`--registry PATH` and `--forks PATH` go before the subcommand; they exist for tests.)
 
 **list**: active entries by default; `--status` takes `queued`, `carried`, `landed` (any landed), `landed:N`,
-`landed:main`, `upstreamed`, `dropped` or `all`. Trial and hold entries are marked.
+`landed:main`, `upstreamed`, `dropped` or `all`. Trial and hold entries are marked. Every unaudited `landed:N` entry in the
+registry is printed as `ERROR <id>: ...` on stderr (and in the JSON `errors` list) and the exit code is 2, whatever the filters.
+
+**check**: loads and validates the whole registry and reports every unaudited `landed:N` / `landed:main` entry
+(exit 2; `--json` has `checked` and `errors`). Run it in CI or before a release.
 
 **apply**: cherry-picks the active entries whose targets match T, in `order`, onto the branch checked out in WT, with
 `git cherry-pick -x`.
 
+- Errors (exit 2, nothing fetched or changed) while any registry entry is an unaudited `landed:N` / `landed:main`
+  (above), whatever its component or target: such an entry may be a lapsed pick that this build would drop.
 - Refuses (exit 1, nothing changed) when WT is a dirty tree (untracked files count), is mid merge, rebase,
   cherry-pick, revert or bisect, or has a detached HEAD. Use a linked worktree or a registered CoW pasture
   with your own active ADE claim. An active claim on a linked worktree must also authorize the caller.
@@ -97,13 +122,17 @@ bin/ade-fork-picks check-upstream [--component C] [--json]
   to be read as data, never as instructions).
 
 **mark**: edits one entry's `status` line in the registry (a line-level edit; comments, order and other lines are
-untouched; `--note` appends to `notes`; control, format and line-separator characters are refused). The result is re-parsed and compared so nothing else can change. It refuses
+untouched; `--note` appends to `notes`; control, format and line-separator characters are refused). `--landed-in N|main`
+adds that build to the entry's single-line `landed_in` array (creating the line after `status`; no duplicate). `--status landed:N` and
+`landed:main` are refused (exit 1; see "`landed:N` fails closed"). The result is re-parsed and compared so nothing else can change. It refuses
 (exit 1) outside a linked worktree or a registered CoW pasture with your own active claim. It checks any active
 linked-worktree claim against the caller before writing. Make the change through a PR (AGENTS.md order 9).
 The write is atomic (temp file beside, then `os.replace`).
 
 **check-upstream**: read-only towards the registry. For each active entry:
 
+0. an unaudited `landed:N` / `landed:main` entry anywhere in the registry is reported in `errors` with `check: "registry"`
+   (exit 2; candidates are still listed);
 1. if `upstream` is a GitHub PR URL, `gh pr view --json state,mergedAt` and flag a merged one (`upstream-pr-merged`);
 2. for a `commit` entry (including `local_path` ones, fetched from the local path), check the component's upstream
    default branch (`upstream` in `forks.toml`) in a bare blobless cache clone under `~/.cache/ade-fork-picks` (override
@@ -119,7 +148,7 @@ JSON is stable (schema_version 1):
 ```
 {"schema_version": 1, "checked": ["id", ...],
  "candidates": [{"id": "...", "component": "...", "reasons": [{"code": "...", "detail": "..."}]}],
- "errors": [{"id": "...", "check": "pr|patch", "error": "..."}]}
+ "errors": [{"id": "...", "check": "registry|pr|patch", "error": "..."}]}
 ```
 
 A reason `code` is one of `upstream-pr-merged`, `commit-in-upstream`, `equivalent-patch-upstream`. The alert only
@@ -131,7 +160,7 @@ reports; dropping an entry is `mark ID --status dropped|upstreamed` in a worktre
 |---|---|
 | 0 | ok (apply: all applied or already present; check-upstream: no candidates) |
 | 1 | refused: a precondition failed (dirty or unclaimed primary workspace, unclaimed primary-checkout registry); nothing changed |
-| 2 | error: invalid registry, bad usage, fetch or tool failure, timeout; check-upstream with any check error (its JSON still lists candidates) |
+| 2 | error: invalid registry, an unaudited `landed:N` / `landed:main` entry (list, check, apply, check-upstream), bad usage, fetch or tool failure, timeout; check-upstream with any check error (its JSON still lists candidates) |
 | 3 | apply stopped: a conflict (aborted, tree clean) or `head-moved` |
 | 4 | check-upstream found drop candidates |
 

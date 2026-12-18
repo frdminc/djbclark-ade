@@ -6,14 +6,19 @@ Usage:
                     [--model MODEL] [--effort LEVEL] [--mode MODE] [--cwd DIR]
                     [--title TEXT] [--name NAME] [--focus|--no-focus]
                     [--start-timeout MS] [--prompt-timeout MS]
-                    [--state-dir DIR] [--herdr-bin PATH] [--dry-run] [--json]
+                    [--state-dir DIR] [--claims-state-dir DIR] [--herdr-bin PATH]
+                    [--dry-run] [--json]
   ade-herdr-handoff --status RECORD_PATH [--json]
+  ade-herdr-handoff --rebind-claims RECORD_PATH --confirm-ownership
+                    [--owner-session SESSION_ID] [--predecessor-session SESSION_ID]
+                    [--tier1 PATH] [--state-dir DIR] [--claims-state-dir DIR]
+                    [--herdr-bin PATH] [--dry-run] [--json]
 
 Exit codes:
-  0  launched, dry-run succeeded, or --status read cleanly
+  0  launched, dry-run succeeded, --status read cleanly, or --rebind-claims succeeded
   1  operational / Herdr failure (predecessor pane preserved; inspect record)
   2  usage or input validation error (no Herdr mutation)
-  4  refused by caller/lock guard (PASEO_AGENT_ID set, not in Herdr, pane mismatch, or handoff in progress)
+  4  refused by caller/lock/ownership guard (PASEO_AGENT_ID set, not in Herdr, pane mismatch, handoff in progress, unconfirmed ownership, or claim conflict)
 """
 from __future__ import annotations
 
@@ -29,6 +34,7 @@ from ade_herdr_handoff import (
     DEFAULT_START_TIMEOUT_MS,
     EXIT_ERROR,
     EXIT_OK,
+    EXIT_REFUSED,
     EXIT_USAGE,
     HerdrHandoffError,
     HerdrHandoffService,
@@ -42,8 +48,29 @@ def build_parser() -> argparse.ArgumentParser:
         description="Automated Herdr self-handoff for non-Paseo sessions inside a Herdr pane.",
     )
     p.add_argument("--status", metavar="RECORD", type=Path, help="inspect an existing handoff record JSON without calling Herdr")
+    p.add_argument(
+        "--rebind-claims",
+        metavar="RECORD",
+        type=Path,
+        help="rebind the predecessor's active ade_claims to the verified launched successor named by RECORD",
+    )
+    p.add_argument(
+        "--confirm-ownership",
+        action="store_true",
+        help="attest that session-handoff's live-owner / ownership confirmation check (docs/self-session.md Section H) passed before rebinding claims",
+    )
+    p.add_argument(
+        "--owner-session",
+        metavar="SESSION_ID",
+        help="explicit successor session id for --rebind-claims (default: Claude session registry / CLAUDE_CODE_SESSION_ID / CODEX_THREAD_ID)",
+    )
+    p.add_argument(
+        "--predecessor-session",
+        metavar="SESSION_ID",
+        help="predecessor session id for --rebind-claims (required only for legacy records without recorded predecessor identity; scoped to record cwd)",
+    )
     p.add_argument("--checkpoint", metavar="ABS_PATH", type=Path, help="absolute path to the Tier 2 checkpoint file")
-    p.add_argument("--tier1", metavar="PATH", type=Path, help="path to the Tier 1 pointer (SESSION_LOG.md) for /baton or $baton")
+    p.add_argument("--tier1", metavar="PATH", type=Path, help="path to the Tier 1 pointer (SESSION_LOG.md) for /baton or $baton (also optional cross-check for --rebind-claims)")
     p.add_argument("--kind", default="claude", help="successor TUI kind: claude (default) or codex")
     p.add_argument("--model", help="optional concrete model id or alias for the successor TUI")
     p.add_argument("--effort", help="optional reasoning/effort level (claude: low|medium|high|xhigh|max; codex: none|minimal|low|medium|high|xhigh)")
@@ -58,8 +85,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--start-timeout", type=int, default=DEFAULT_START_TIMEOUT_MS, metavar="MS", help="herdr agent start timeout in ms (default %(default)d)")
     p.add_argument("--prompt-timeout", type=int, default=DEFAULT_PROMPT_TIMEOUT_MS, metavar="MS", help="Python subprocess timeout in ms for non-waiting herdr agent prompt (default %(default)d)")
     p.add_argument("--state-dir", type=Path, help="state directory override (default: $ADE_HERDR_HANDOFF_STATE or ~/.local/state/djbclark-ade/herdr-handoff)")
+    p.add_argument("--claims-state-dir", type=Path, help="ade_claims state directory override (default: $ADE_STATE_DIR or ~/.local/state/ade)")
     p.add_argument("--herdr-bin", help="explicit path to herdr executable (default: $ADE_HERDR_BIN or PATH)")
-    p.add_argument("--dry-run", action="store_true", help="run preflight checks and print planned Herdr commands without mutating layout")
+    p.add_argument("--dry-run", action="store_true", help="run preflight checks and print planned Herdr commands or claim rebinds without mutating state")
     p.add_argument("--json", action="store_true", help="emit structured JSON output (always JSON on stdout)")
     return p
 
@@ -70,15 +98,29 @@ def main(argv: list[str] | None = None) -> int:
 
     service = HerdrHandoffService(
         state_dir=args.state_dir,
+        claims_state_dir=args.claims_state_dir,
         herdr_bin=args.herdr_bin,
         progress=lambda msg: print(msg, file=sys.stderr, flush=True),
     )
 
+    rebind_only_flags = (
+        args.confirm_ownership
+        or args.owner_session is not None
+        or args.predecessor_session is not None
+    )
+
     try:
+        if args.status is not None and args.rebind_claims is not None:
+            raise HerdrHandoffError(
+                "--status cannot be combined with --rebind-claims",
+                code="invalid_arguments",
+                exit_code=EXIT_USAGE,
+            )
+
         if args.status is not None:
-            if args.checkpoint is not None or args.tier1 is not None or args.dry_run:
+            if args.checkpoint is not None or args.tier1 is not None or args.dry_run or rebind_only_flags:
                 raise HerdrHandoffError(
-                    "--status cannot be combined with --checkpoint, --tier1, or --dry-run",
+                    "--status cannot be combined with --checkpoint, --tier1, --dry-run, or claim rebind flags",
                     code="invalid_arguments",
                     exit_code=EXIT_USAGE,
                 )
@@ -86,31 +128,61 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(record, indent=2, sort_keys=True))
             return EXIT_OK
 
-        if args.checkpoint is None or args.tier1 is None:
-            raise HerdrHandoffError(
-                "--checkpoint and --tier1 are required unless --status is passed",
-                code="missing_required_arguments",
-                exit_code=EXIT_USAGE,
+        if args.rebind_claims is not None:
+            if (
+                args.checkpoint is not None
+                or args.model is not None
+                or args.effort is not None
+                or args.mode is not None
+                or args.cwd is not None
+                or args.title is not None
+                or args.name is not None
+            ):
+                raise HerdrHandoffError(
+                    "--rebind-claims cannot be combined with launch flags (--checkpoint, --model, --effort, --mode, --cwd, --title, --name)",
+                    code="invalid_arguments",
+                    exit_code=EXIT_USAGE,
+                )
+            result = service.rebind_claims(
+                args.rebind_claims,
+                confirm_ownership=args.confirm_ownership,
+                owner_session=args.owner_session,
+                predecessor_session=args.predecessor_session,
+                tier1=args.tier1,
+                dry_run=args.dry_run,
             )
+        else:
+            if rebind_only_flags:
+                raise HerdrHandoffError(
+                    "--confirm-ownership, --owner-session, and --predecessor-session require --rebind-claims",
+                    code="invalid_arguments",
+                    exit_code=EXIT_USAGE,
+                )
+            if args.checkpoint is None or args.tier1 is None:
+                raise HerdrHandoffError(
+                    "--checkpoint and --tier1 are required unless --status or --rebind-claims is passed",
+                    code="missing_required_arguments",
+                    exit_code=EXIT_USAGE,
+                )
 
-        result = service.handoff(
-            checkpoint=args.checkpoint,
-            tier1=args.tier1,
-            kind=args.kind,
-            model=args.model,
-            effort=args.effort,
-            mode=args.mode,
-            cwd=args.cwd,
-            title=args.title,
-            name=args.name,
-            focus=args.focus,
-            start_timeout_ms=args.start_timeout,
-            prompt_timeout_ms=args.prompt_timeout,
-            dry_run=args.dry_run,
-        )
+            result = service.handoff(
+                checkpoint=args.checkpoint,
+                tier1=args.tier1,
+                kind=args.kind,
+                model=args.model,
+                effort=args.effort,
+                mode=args.mode,
+                cwd=args.cwd,
+                title=args.title,
+                name=args.name,
+                focus=args.focus,
+                start_timeout_ms=args.start_timeout,
+                prompt_timeout_ms=args.prompt_timeout,
+                dry_run=args.dry_run,
+            )
     except HerdrHandoffError as exc:
         payload = {
-            "status": "refused" if exc.exit_code == 4 else "error",
+            "status": "refused" if exc.exit_code == EXIT_REFUSED else "error",
             "code": exc.code,
             "reason": bounded(str(exc), 300),
         }
@@ -128,7 +200,12 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_ERROR
 
     print(json.dumps(result, indent=2, sort_keys=True))
-    return EXIT_OK if result.get("status") in ("launched", "dry-run") else EXIT_ERROR
+    status = result.get("status")
+    if status in ("launched", "dry-run", "rebound"):
+        return EXIT_OK
+    if status == "conflict":
+        return EXIT_REFUSED
+    return EXIT_ERROR
 
 
 if __name__ == "__main__":
