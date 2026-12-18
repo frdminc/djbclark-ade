@@ -1160,3 +1160,260 @@ def test_completion_source_error_survives_missing_reports_root(w, monkeypatch):
     statuses = []
     assert se.collect_completion_gaps(w.home, NOW, se.DAY, statuses) == []
     assert next(source for source in statuses if source.name == "agent-report-completion").state == "unreadable"
+
+
+# ---------------------------------------------------------------- Later 5-6 (issue #1557): permit-error, guard stopped-for-good, blocked --since, stale-cause pruning
+
+def permit_err(i: int, rule: str = "list:daemon answered HTTP 401", age: float = H, **extra) -> dict:
+    row = {
+        "time": z(NOW - age - i),
+        "agent": "",
+        "provider": "",
+        "tool": "",
+        "request": "",
+        "command": "",
+        "decision": "error",
+        "rule": rule,
+    }
+    row.update(extra)
+    return row
+
+
+def guard_row(label: str, event: str = "stopped-for-good", age: float = H, detail: str = "crash-loop; round 5 in 24 h") -> dict:
+    return {
+        "t": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(NOW - age)),
+        "label": label,
+        "event": event,
+        "detail": detail,
+    }
+
+
+def test_permit_error_repeat_threshold_window_and_hygiene(w, capsys):
+    two = records(permits=[permit_err(0), permit_err(1)])
+    three = records(permits=[permit_err(0), permit_err(1), permit_err(2)])
+    assert se.detect_permit_error_repeat(two, NOW) == []
+    got = se.detect_permit_error_repeat(three, NOW)
+    assert len(got) == 3
+    assert {e.cause for e in got} == {"permit-error:list:daemon_answered_HTTP_401"}
+    assert len({e.id for e in got}) == 3
+
+    # Holds, different rules below threshold, old rows, and future timestamps are ignored.
+    holds = records(permits=[permit(i, decision="hold") for i in range(6)])
+    assert se.detect_permit_error_repeat(holds, NOW) == []
+    mixed = records(permits=[permit_err(i, rule=f"list:err-{i}") for i in range(5)])
+    assert se.detect_permit_error_repeat(mixed, NOW) == []
+    old = records(permits=[permit_err(i, age=26 * H) for i in range(4)])
+    assert se.detect_permit_error_repeat(old, NOW) == []
+    assert len(se.detect_permit_error_repeat(old, NOW, window_s=48 * H)) == 4
+    future = records(permits=[permit_err(i, age=-5 * H) for i in range(4)])
+    assert se.detect_permit_error_repeat(future, NOW) == []
+
+    # Untrusted fields and token shapes never leak to stdout or state.
+    rows = [
+        permit_err(
+            i,
+            rule=f"allow-failed:HTTP 500 {TOKEN_GH}",
+            agent="agent1",
+            request=f"req-{TOKEN_SK}",
+            command=f"PWNED-CMD {TOKEN_AWS}",
+            provider="PWNED-PROVIDER",
+            tool="PWNED-TOOL",
+        )
+        for i in range(3)
+    ]
+    w.jsonl("djbclark-ade/approval-window/permits.jsonl", rows)
+    assert w.run("--json") == 1
+    out = capsys.readouterr().out
+    state_text = w.causes.read_text()
+    for text in (out, state_text):
+        assert "permit-error:allow-failed:HTTP_500" in text
+        for bad in (TOKEN_GH, TOKEN_SK, TOKEN_AWS, "PWNED-CMD", "PWNED-PROVIDER", "PWNED-TOOL"):
+            assert bad not in text
+
+
+def test_permit_error_repeat_dedup_and_tail_rollover(w, capsys, monkeypatch):
+    log = w.ade / "approval-window/permits.jsonl"
+    same = permit_err(0, age=H)
+    line_len = len((json.dumps(same) + "\n").encode("utf-8"))
+    monkeypatch.setattr(se, "TAIL_BYTES", line_len * 3 + 10)
+    w.jsonl("djbclark-ade/approval-window/permits.jsonl", [same, same, same])
+    assert w.run("--json") == 1
+    p1 = json.loads(capsys.readouterr().out)
+    causes1 = {c["cause"]: c for c in p1["causes"]}
+    assert causes1["permit-error:list:daemon_answered_HTTP_401"]["distinct_count"] == 3
+
+    # Repeat scan on unchanged file deduplicates cleanly (exit 0).
+    assert w.run("--json", now=NOW + 60) == 0
+    assert json.loads(capsys.readouterr().out)["causes"] == []
+
+    # Appending identical rows past tail rollover produces brand-new offset-bound IDs.
+    with open(log, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(same) + "\n")
+        fh.write(json.dumps(same) + "\n")
+    assert w.run("--since", "48h", "--json", now=NOW + 25 * H) == 1
+    p2 = json.loads(capsys.readouterr().out)
+    causes2 = {c["cause"]: c for c in p2["causes"]}
+    assert causes2["permit-error:list:daemon_answered_HTTP_401"]["distinct_count"] == 5
+
+
+def test_guard_stopped_for_good_detector_window_and_hygiene(w, capsys):
+    rows = [
+        guard_row("com.djbclark.job-a", "cooldown", age=3 * H),
+        guard_row("com.djbclark.job-a", "re-test", age=2 * H),
+        guard_row("com.djbclark.job-a", "passed", age=H),
+        guard_row("com.djbclark.job-a", "reset", age=H),
+        guard_row("com.djbclark.job-a", "released", age=H),
+        guard_row("com.djbclark.job-old", "stopped-for-good", age=30 * H),
+        guard_row("com.djbclark.job-future", "stopped-for-good", age=-5 * H),
+        guard_row("", "stopped-for-good", age=H),
+    ]
+    assert se.detect_guard_stopped_for_good(records(guard=rows), NOW) == []
+
+    # Widening window picks up the 30h-old stopped-for-good.
+    wider = se.detect_guard_stopped_for_good(records(guard=rows), NOW, window_s=48 * H)
+    assert [e.cause for e in wider] == ["guard-stopped-for-good:com.djbclark.job-old"]
+
+    # End-to-end with untrusted detail + token-shaped label: detail and secrets never leak, dry-run writes nothing.
+    live_rows = [
+        guard_row("com.djbclark.job-a", "stopped-for-good", age=2 * H, detail=f"PWNED-DETAIL {TOKEN_GH} {TOKEN_SK}"),
+        guard_row(f"com.djbclark.{TOKEN_AWS}\nforged", "stopped-for-good", age=H, detail="PWNED-DETAIL-2"),
+    ]
+    guard_log = w.jsonl("load-watch/guard.jsonl", live_rows)
+    before_bytes = guard_log.read_bytes()
+    assert w.run("--dry-run", "--json") == 1
+    dry_out = capsys.readouterr().out
+    assert not w.causes.exists()
+    assert guard_log.read_bytes() == before_bytes
+    assert "guard-stopped-for-good:com.djbclark.job-a" in dry_out
+    for bad in ("PWNED-DETAIL", TOKEN_GH, TOKEN_SK, TOKEN_AWS, "\nforged"):
+        assert bad not in dry_out
+
+    # Real run records and second run deduplicates cleanly.
+    assert w.run("--json") == 1
+    out = capsys.readouterr().out
+    state_text = w.causes.read_text()
+    for bad in ("PWNED-DETAIL", TOKEN_GH, TOKEN_SK, TOKEN_AWS):
+        assert bad not in out and bad not in state_text
+    assert w.run("--json", now=NOW + 60) == 0
+    assert json.loads(capsys.readouterr().out)["causes"] == []
+
+    # A second stopped-for-good after 24h grows distinct_count from 1 -> 2.
+    later = NOW + 25 * H
+    with open(guard_log, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({
+            "t": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(later - H)),
+            "label": "com.djbclark.job-a",
+            "event": "stopped-for-good",
+            "detail": "crash-loop again",
+        }) + "\n")
+    assert w.run("--json", now=later) == 1
+    grown_payload = json.loads(capsys.readouterr().out)
+    c = {x["cause"]: x for x in grown_payload["causes"]}["guard-stopped-for-good:com.djbclark.job-a"]
+    assert c["status"] == "grown" and c["distinct_count"] == 2 and c["previously_reported"] == 1
+
+
+def test_blocked_repeat_respects_since_window(w, capsys):
+    # Direct detector honors window_s (both shorter and longer than 7d).
+    aged_36h = [blocked(i, " waiting for deploy", age=36 * H) for i in range(3)]
+    assert se.detect_blocked_repeat(records(reports=aged_36h), NOW, window_s=24 * H) == []
+    assert len(se.detect_blocked_repeat(records(reports=aged_36h), NOW, window_s=48 * H)) == 3
+    aged_10d = [blocked(i, " waiting for deploy", age=10 * 24 * H) for i in range(3)]
+    assert se.detect_blocked_repeat(records(reports=aged_10d), NOW, window_s=7 * 24 * H) == []
+    assert len(se.detect_blocked_repeat(records(reports=aged_10d), NOW, window_s=14 * 24 * H)) == 3
+
+    # CLI --since bounds blocked-repeat (default 24h excludes 36h-old reports; 48h includes them; 2h excludes 5h-old).
+    for i in range(3):
+        w.report("lead", f"old{i}", "BLOCKED: waiting on external review", age=36 * H)
+    assert w.run("--dry-run", "--json") == 0
+    assert json.loads(capsys.readouterr().out)["causes"] == []
+    assert w.run("--since", "48h", "--dry-run", "--json") == 1
+    causes_48h = [c["cause"] for c in json.loads(capsys.readouterr().out)["causes"]]
+    assert len(causes_48h) == 1 and causes_48h[0].startswith("blocked:")
+
+    for i in range(3):
+        w.report("lead", f"recent{i}", "BLOCKED: missing build token", age=5 * H)
+    assert w.run("--since", "2h", "--dry-run", "--json") == 0
+    assert json.loads(capsys.readouterr().out)["causes"] == []
+    assert w.run("--since", "6h", "--dry-run", "--json") == 1
+    causes_6h = [c["cause"] for c in json.loads(capsys.readouterr().out)["causes"]]
+    assert len(causes_6h) == 1 and causes_6h[0].startswith("blocked:")
+
+    # Reports older than 7d are still found when --since exceeds 7d.
+    for i in range(3):
+        w.report("lead", f"ancient{i}", "BLOCKED: legacy infra freeze", age=10 * 24 * H)
+    assert w.run("--since", "14d", "--dry-run", "--json") == 1
+    causes_14d = [c["cause"] for c in json.loads(capsys.readouterr().out)["causes"]]
+    assert len(causes_14d) == 3
+
+
+def test_stale_cause_pruning_relations():
+    state = fresh_state()
+    se.apply_evidence(state, [ev("stale-c", 1, NOW), ev("active-c", 1, NOW)], NOW)
+    # Quiet for 29 days: neither cause is pruned yet.
+    se.apply_evidence(state, [], NOW + 29 * se.DAY)
+    assert set(state["causes"]) == {"stale-c", "active-c"}
+
+    # At 30 days: active-c fires again (kept), stale-c is pruned.
+    se.apply_evidence(state, [ev("active-c", 2, NOW + 30 * se.DAY)], NOW + 30 * se.DAY)
+    assert set(state["causes"]) == {"active-c"}
+
+    # If stale-c fires again after being pruned, it is reported as new.
+    reappeared = se.apply_evidence(state, [ev("stale-c", 2, NOW + 31 * se.DAY)], NOW + 31 * se.DAY)
+    assert [(r.cause, r.status) for r in reappeared] == [("stale-c", "new")]
+
+
+def test_stale_cause_with_unreported_growth_is_reported_before_pruning():
+    state = fresh_state()
+    se.apply_evidence(state, [ev("c", 1, NOW)], NOW)
+    # Growth inside the 24h gate: not reported yet.
+    assert se.apply_evidence(state, [ev("c", 2, NOW + H)], NOW + H) == []
+    # Even with a shorter prune window (12h), unreported growth must not be silently dropped before the 24h gate opens.
+    assert se.apply_evidence(state, [], NOW + 14 * H, prune_after_s=12 * H) == []
+    assert "c" in state["causes"]
+    # Once the 24h gate opens, the overdue growth is reported AND then the stale cause is pruned.
+    grown = se.apply_evidence(state, [], NOW + 25 * H, prune_after_s=12 * H)
+    assert [(r.cause, r.status, r.distinct_count, r.previously_reported) for r in grown] == [("c", "grown", 2, 1)]
+    assert "c" not in state["causes"]
+
+
+def test_stale_cause_pruning_cli_dry_run_and_unreadable_source(w, capsys):
+    w.jsonl("djbclark-ade/gh-audit/writes.jsonl", [ghw(i) for i in range(3)])
+    assert w.run() == 1
+    capsys.readouterr()
+    before = w.causes.read_bytes()
+
+    # After 31 days with --dry-run: reports pruned in memory, exits 0, leaves causes.json byte-identical.
+    later = NOW + 31 * se.DAY
+    assert w.run("--dry-run", "--json", now=later) == 0
+    dry_payload = json.loads(capsys.readouterr().out)
+    assert dry_payload["causes"] == []
+    assert dry_payload["pruned"] == ["gh-write-failed:pr-create"]
+    assert w.causes.read_bytes() == before
+
+    # If a source is unreadable on a degraded run (exit 3), stale causes are NOT pruned.
+    bad_src = w.ade / "approval-window/permits.jsonl"
+    bad_src.mkdir()
+    assert w.run("--json", now=later) == 3
+    degraded = json.loads(capsys.readouterr().out)
+    assert degraded["pruned"] == []
+    assert "gh-write-failed:pr-create" in json.loads(w.causes.read_text())["causes"]
+    bad_src.rmdir()
+
+    # On a healthy real run: exits 0, removes stale cause atomically, keeps 0o600 permissions, leaves no temp files.
+    assert w.run("--json", now=later) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["pruned"] == ["gh-write-failed:pr-create"]
+    assert json.loads(w.causes.read_text())["causes"] == {}
+    assert stat.S_IMODE(w.causes.stat().st_mode) == 0o600
+    assert [p.name for p in w.causes.parent.glob("causes.json.*") if not p.name.endswith(".lock")] == []
+
+    # --prune-after flag works and rejects invalid values with exit 2.
+    w.jsonl("load-watch/guard.jsonl", [guard_row("com.djbclark.job-x", "stopped-for-good", age=H)])
+    assert w.run() == 1
+    capsys.readouterr()
+    assert w.run("--prune-after", "7d", now=NOW + 8 * se.DAY) == 0
+    assert "PRUNED guard-stopped-for-good:com.djbclark.job-x" in capsys.readouterr().out
+    assert json.loads(w.causes.read_text())["causes"] == {}
+    assert w.run("--prune-after", "0") == 2
+    assert w.run("--prune-after", "bogus") == 2
+

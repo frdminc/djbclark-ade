@@ -81,7 +81,7 @@ PATH refusal, `~/.local/bin/git`, or any new refuse path.
 
 ### Commit and publish (2026-11-12)
 
-`git-commit-own [--no-push] [--staged] "MSG" [PATHS...]` commits the selected paths
+`git-commit-own [--no-push] [--allow-foreign-push] [--staged] "MSG" [PATHS...]` commits the selected paths
 or staged index, then publishes automatically. Do not follow a successful normal invocation with a redundant
 `git push`; inspect its publish receipt instead (`--no-push` deliberately opts out). Target precedence is an explicit
 publish ref (a branch name, `refs/heads/NAME`, or `HEAD:NAME`), then the
@@ -119,14 +119,28 @@ workspace contract also applies to the final checkout update.
 
 Before contacting a target, the helper resolves every push URL and applies the
 existing [upstream review gate](upstream-review-gate.md)'s shared `gated_url` policy.
-It also requires exactly one resolved push URL matching the resolved fetch URL.
+For a single resolved push URL, it checks the exact host and case-insensitive owner
+against [the push allowlist](../config/push-allowlist.toml). HTTPS, HTTP and SSH
+(including scp-style SSH and listed SSH aliases) use the host from the URL text.
+Authorities accept a hostname, an optional numeric port in scheme URLs, and an
+optional plain username. Repository paths must be an unescaped `OWNER/REPO`.
+Malformed authorities or repository paths cause exit 3, including with the override.
+SSH configuration, transport helpers, proxies, and hooks can affect routing after
+this URL-text check. The helper does not inspect those settings.
+A foreign destination causes exit 3 and leaves the commit local. For a deliberate
+foreign push, pass `--allow-foreign-push`; the helper logs the override to stderr.
+Local paths and local `file://` URLs can publish directly. A sentinel such as
+`DISABLED` skips publishing with exit 0.
+Publishing also requires exactly one resolved push URL matching the resolved fetch URL.
 Different fetch/push endpoints or multiple push URLs cause exit 3 before any
 remote contact, naming the remote and advising `--no-push` and explicit publishing.
 It refuses GitHub targets owned by CFEngine or NorthernTechHQ even though the push
-runs as a subprocess. This helper has no environment escape: the operator can use
+runs as a subprocess. The upstream review gate still applies with `--allow-foreign-push`: the operator can use
 `--no-push` and publish explicitly through the normal shell review gate and its
 operator-only override. Install this helper through the normal source-linked ADE path
-so its policy module is available; a missing policy fails publishing closed.
+so its policy module and allowlist are available. The allowlist is read relative
+to the installed script and requires Python 3.11 or later for TOML parsing.
+Missing policy files or a TOML parser failure prevent automatic network publishing.
 
 Publish failures exit **3** with `PUBLISH FAILED`, the remote, target ref and Git
 error on stderr; the successful local commit is retained (possibly rebased).

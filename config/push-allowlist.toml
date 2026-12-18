@@ -1,0 +1,8 @@
+# Resolved push URL hosts and owners for git-commit-own.
+[hosts]
+"github.com" = ["frdminc", "djbclark", "pkb-rocks"]
+"forgejo.mit.edu" = ["djbclark"]
+
+# SSH aliases match the literal hostname in the URL.
+[ssh_aliases]
+forgejo-one-offs = ["djbclark"]
