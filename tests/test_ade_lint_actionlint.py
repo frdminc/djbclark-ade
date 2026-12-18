@@ -29,6 +29,7 @@ from ade_lint import core, lang_actionlint  # noqa: E402 - needs the sys.path li
 
 GIT = shutil.which("git")
 BASH = shutil.which("bash")
+SLEEP = shutil.which("sleep")
 REAL_ACTIONLINT = shutil.which("actionlint")
 REAL_SHELLCHECK = shutil.which("shellcheck")
 MARKER = "ADE_LINT_MARKER_4711"  # stands for the content of a file ade-lint must never show
@@ -441,8 +442,9 @@ def test_a_workflow_name_with_a_control_character_stops_the_check(tmp_path, tool
 
 
 def test_a_tool_that_outlives_the_timeout_is_killed_with_its_helpers(tmp_path, monkeypatch):
+    assert SLEEP is not None
     pidfile = tmp_path / "helper.pid"
-    tool = _script(tmp_path / "tool", f'sleep 300 &\necho $! > "{pidfile}"\nwait\n')
+    tool = _script(tmp_path / "tool", f'{shlex.quote(SLEEP)} 300 &\necho $! > "{pidfile}"\nwait\n')
     monkeypatch.setattr(core, "TOOL_TIMEOUT", 1)
     started = time.monotonic()
     with pytest.raises(core.LintError, match="did not run"):
@@ -465,15 +467,20 @@ def test_a_signal_sent_to_ade_lint_kills_the_tool_and_its_helper(tmp_path, name)
     """GNU `timeout` and `bin/deadline` send SIGTERM to ade-lint only; the tool is in a session of its own."""
     import signal
 
+    assert SLEEP is not None
     pidfile, ready = tmp_path / "helper.pid", tmp_path / "ready"
     tools = tmp_path / "tools"
-    _script(tools / "actionlint", f'[ "$1" = -version ] && exit 0\nsleep 300 &\necho $! > "{pidfile}"\n'
-                                  f'touch "{ready}"\nwait\n')
+    _script(tools / "actionlint", f'[ "$1" = -version ] && exit 0\n{shlex.quote(SLEEP)} 300 &\n'
+                                  f'echo $! > "{pidfile}"\n: > "{ready}"\nwait\n')
+    git_dir = tmp_path / "gitbin"
+    git_dir.mkdir()
+    (git_dir / "git").symlink_to(GIT)
     repo = make_repo(tmp_path / "repo", {A: WORKFLOW})
     tmpdir = tmp_path / "tmp"
     tmpdir.mkdir()
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    env.update(PATH=os.pathsep.join([str(tools), os.path.dirname(GIT), "/usr/bin", "/bin"]), TMPDIR=str(tmpdir))
+    # Minimal PATH without /usr/bin or /bin (as on NixOS) so the test does not rely on ambient sleep/touch.
+    env.update(PATH=os.pathsep.join([str(tools), str(git_dir)]), TMPDIR=str(tmpdir))
     cmd = [sys.executable, str(ROOT / "bin" / "ade-lint"), "--lang", "actionlint", "--repo", str(repo)]
     with subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
         try:

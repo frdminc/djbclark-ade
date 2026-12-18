@@ -745,9 +745,11 @@ and sends strictly over local `coord.sock` to `ADE_CLIP_V1`:
   Refuses (never strips) invalid UTF-8, NUL (`\x00`), ESC (`0x1b`), all other C0 controls
   except TAB (`0x09`), LF (`0x0a`), and CR (`0x0d`), DEL (`0x7f`), and C1 controls
   (`U+0080`–`U+009F`) before signing or publishing, with a fixed error message that never
-  echoes payload bytes. Since 2026-12-18 (operator ruling, #1573 Part 2) it also refuses
-  Unicode bidi controls (`U+061C`, `U+200E`, `U+200F`, `U+202A`–`U+202E`, `U+2066`–`U+2069`)
-  and zero-width characters (`U+200B`, `U+200C`, `U+200D`, `U+2060`, `U+FEFF`).
+  echoes payload bytes. Since 2026-12-18 (operator ruling, #1573 Part 2; extended in #1603)
+  it also refuses Unicode bidi controls (`U+061C`, `U+200E`, `U+200F`, `U+202A`–`U+202E`,
+  `U+2066`–`U+2069`), zero-width characters (`U+200B`, `U+200C`, `U+200D`, `U+2060`,
+  `U+FEFF`), and invisible Unicode tag characters (`U+E0000`–`U+E007F`, including language
+  tag `U+E0001`, the ASCII tag block `U+E0020`–`U+E007E`, and cancel tag `U+E007F`).
   `ClipCarrier.publish` (`lib/ade-coord/clip.js`, text policy in `lib/ade-coord/clip-text-policy.js`)
   enforces the same refusal as defense in depth.
 - **Pre-flight route checks:** before publishing, checks enrollment (with strict ownership
@@ -803,9 +805,13 @@ Runs on macOS only (`--allow-non-darwin` exists for unit tests on Linux CI):
   validated sender host and role (printable ASCII, capped at 64 characters each) and the
   character count, never clipboard content. Values reach `/usr/bin/osascript` as the last two
   argv items read by an `on run argv` handler, so nothing is interpolated into a shell or an
-  AppleScript string (`--notify-bin` / `ADE_CLIP_NOTIFY_BIN` replace the executable for tests;
-  outside macOS, with no override, no notice is attempted). A notification failure (non-zero
-  exit, 5 s timeout, missing executable) logs `notify_failed msg=<id>` and sets
+  AppleScript string. **Notifier override policy (#1603):** on production macOS
+  (`sys.platform == "darwin"` without `--allow-non-darwin`), the ambient `ADE_CLIP_NOTIFY_BIN`
+  environment variable is ignored so the receiver always invokes `/usr/bin/osascript`;
+  `ADE_CLIP_NOTIFY_BIN` is honored only off macOS (e.g. Linux CI) or when `--allow-non-darwin`
+  is set, and explicit `--notify-bin` / `notify_bin_override` remains available for tests
+  (outside macOS, with no override, no notice is attempted). A notification failure (non-zero
+  exit, 5 s timeout, missing/invalid executable) logs `notify_failed msg=<id>` and sets
   `"notified": false` in the JSON summary; it never undoes, retries or blocks the delivery,
   and rejected or failed messages post no notice.
 - **Rate limits & log hygiene:** caps applies at `--max-per-tick` (default `3`) and
@@ -838,18 +844,21 @@ Runs on macOS only (`--allow-non-darwin` exists for unit tests on Linux CI):
   without notice and can mask truncation or escape-sequence tricks, while legitimate copies
   keep TAB, LF, CR, printable ASCII, and ordinary Unicode verbatim. Error and log messages
   are fixed and never echo payload bytes.
-- **Refuse bidi controls and zero-width characters (operator ruling 2026-12-18, #1573 Part 2):**
-  sender, carrier and receiver also refuse (never strip) Unicode bidi controls (`U+061C`, `U+200E`,
-  `U+200F`, `U+202A`–`U+202E`, `U+2066`–`U+2069`) and zero-width characters (`U+200B`, `U+200C`,
-  `U+200D`, `U+2060`, `U+FEFF`); the receiver acks `rejected` with the fixed reason
-  `bidi_or_zero_width`, never copying or echoing. These can reorder or hide text so a pasted
-  command reads differently from what runs (Trojan Source style). The set includes ZWJ
-  (`U+200D`) and ZWNJ (`U+200C`), so emoji ZWJ sequences (family and skin-tone emoji) and
-  some Persian/Indic text cannot be relayed; send those another way. `bin/ade_clip.py`
+- **Refuse bidi controls, zero-width characters, and Unicode tag characters (operator ruling
+  2026-12-18, #1573 Part 2; extended in #1603):** sender, carrier and receiver also refuse
+  (never strip) Unicode bidi controls (`U+061C`, `U+200E`, `U+200F`, `U+202A`–`U+202E`,
+  `U+2066`–`U+2069`), zero-width characters (`U+200B`, `U+200C`, `U+200D`, `U+2060`,
+  `U+FEFF`), and invisible Unicode tag characters (`U+E0000`–`U+E007F`, including language
+  tag `U+E0001`, ASCII tag block `U+E0020`–`U+E007E`, and cancel tag `U+E007F`); the receiver
+  acks `rejected` with the fixed reason `bidi_or_zero_width`, never copying or echoing.
+  These can reorder or hide text/instructions so a pasted command or prompt reads differently
+  from what runs (Trojan Source and Unicode-tag smuggling). The set includes ZWJ (`U+200D`)
+  and ZWNJ (`U+200C`), so emoji ZWJ sequences (family and skin-tone emoji) and some
+  Persian/Indic text cannot be relayed; send those another way. `bin/ade_clip.py`
   (`FORBIDDEN_CONTROL_RE`, `FORBIDDEN_FORMAT_RE`) and `lib/ade-coord/clip-text-policy.js` keep
-  the identical refused set, pinned by `tests/test_ade_clip.py`
-  (`AdeClipRefusedSetParityTests`, which loads the JS module with plain `node`) and
-  `lib/ade-coord/test/unit-clip-text-policy.test.js`.
+  the identical refused set across all Unicode scalar values `U+0000`–`U+10FFFF`, pinned by
+  `tests/test_ade_clip.py` (`AdeClipRefusedSetParityTests`, which loads the JS module with
+  plain `node`) and `lib/ade-coord/test/unit-clip-text-policy.test.js`.
 - **Consent model (operator ruling 2026-12-18, "paste is consent plus notice"):** a sender
   holding an enrolled host key can write the Mac clipboard without a per-delivery approval;
   the compensating controls are the refusals above, the rate caps, the Ed25519 host binding,

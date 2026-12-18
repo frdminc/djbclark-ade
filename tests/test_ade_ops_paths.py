@@ -497,6 +497,7 @@ def test_merge_skill_ledger_concurrent_and_refuses_symlinks(tmp_path: Path) -> N
         assert p.stdin is not None
         p.stdin.write(payload)
         p.stdin.close()
+        p.stdin = None
         procs.append(p)
 
     for p in procs:
@@ -732,3 +733,42 @@ def test_cli_ade_root_bad_arguments(tmp_path: Path) -> None:
         assert r.returncode == 2 and "usage:" in r.stderr, (argv, r.stderr)
     r = _run_cli("ade-root", env={"ADE_ROOT": "~otheruser/x"})
     assert r.returncode == 1 and "ade_ops_paths:" in r.stderr
+
+
+def test_ade_root_and_dev_checkout_recursive_readonly_tree(tmp_path: Path) -> None:
+    """ade_root(), ade_dev_checkout(), ade_path(), and CLI work against a recursively `chmod -R a-w` copy."""
+    import stat
+
+    ro = _mk_root(tmp_path / "ade-ro")
+    (ro / "config").mkdir()
+    (ro / "config" / "marker.txt").write_text("ok\n", encoding="utf-8")
+
+    def _set_writable(root: Path, writable: bool) -> None:
+        entries = list(root.rglob("*"))
+        order = (
+            [root, *[e for e in entries if e.is_dir()], *[e for e in entries if not e.is_dir()]]
+            if writable
+            else [*[e for e in entries if not e.is_dir()], *reversed([e for e in entries if e.is_dir()]), root]
+        )
+        for p in order:
+            if p.is_symlink():
+                continue
+            mode = p.stat().st_mode
+            os.chmod(p, (mode | stat.S_IWUSR) if writable else (mode & ~(stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH)))
+
+    _set_writable(ro, False)
+    try:
+        home = tmp_path / "home"
+        env = _clean_env(home, ADE_ROOT=str(ro))
+        assert ops.ade_root(env=env, home=home, start=tmp_path / "other") == ro.resolve()
+        assert ops.ade_dev_checkout(env=env, home=home, start=tmp_path / "other") == ro.resolve()
+        assert ops.ade_path("config", "marker.txt", env=env, home=home).read_text(encoding="utf-8") == "ok\n"
+
+        r_root = _run_cli("ade-root", env={"HOME": str(home), "ADE_ROOT": str(ro)})
+        assert r_root.returncode == 0 and Path(r_root.stdout.strip()) == ro.resolve(), r_root.stderr
+        r_dev = _run_cli("ade-dev-checkout", env={"HOME": str(home), "ADE_ROOT": str(ro)})
+        assert r_dev.returncode == 0 and Path(r_dev.stdout.strip()) == ro.resolve(), r_dev.stderr
+        assert not list(ro.rglob("__pycache__"))
+    finally:
+        _set_writable(ro, True)
+

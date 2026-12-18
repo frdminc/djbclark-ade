@@ -1,17 +1,13 @@
 
 schema_version = 1
 [gates.frontier]
-frontier1_per_wave = 99
 frontier1_judged = 1
 frontier2_judged = 1
-frontier2_per_wave = 1
-frontier1_agent_calls_per_day = 4
+frontier1_agent_calls_per_day = 99
 frontier1_min_left = 1.0
 frontier1_window_min_left = 30.0
 frontier2_min_left = 60.0
 [gates.floors.frontier]
-frontier1_per_wave = { loosen = "higher", bound = 2 }
 frontier1_judged = { loosen = "higher", bound = 1 }
 frontier2_judged = { loosen = "higher", bound = 1 }
-frontier2_per_wave = { loosen = "higher", bound = 1 }
 frontier1_agent_calls_per_day = { loosen = "higher", bound = 4 }

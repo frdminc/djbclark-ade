@@ -552,32 +552,6 @@ class TestQuotaFamilyIsolation(unittest.TestCase):
                              "remaining_percent": left, "headroom_percent": left,
                              "state": "ok" if left > 1 else "exhausted"}]}
 
-    def test_canary_first_caps_each_blind_pool_at_one_and_prints_max(self):
-        services = [r.Service(name, name, {"research": 1}, "subscription", max_parallel=4,
-                              agent="antigravity" if name == "antigravity-neon" else "pi",     # not the never_route name `antigravity`
-                              models={"research": "zai/glm-5.3-flash"})
-                    for name in ("antigravity-neon", "openai_api", "zai")]
-        services.append(r.Service("zai-alias", "alias", {"research": 1}, "subscription",
-                                  shares_pool="zai", agent="pi", max_parallel=4,
-                                  models={"research": "zai/glm-5.3-flash"}))
-        quota = {s.name: {"remaining": 80} for s in services}
-        with mock.patch.object(r, "discover", return_value=services), \
-                mock.patch.object(r, "operator_disabled", return_value=set()), \
-                mock.patch.object(r, "pi_unaccepted_services", return_value=set()), \
-                mock.patch.object(r, "load_snapshot", return_value=(quota, 60)):
-            rows = r.plan(["research"] * 6, quota=quota)
-            names = [c.service.name for _, c in rows if c]
-            self.assertEqual(sorted(names), ["antigravity-neon", "openai_api", "zai"])
-            out = io.StringIO()
-            with contextlib.redirect_stdout(out):
-                self.assertEqual(r.main(["plan", "--kinds", "research,research", "--json"]), 0)
-            self.assertEqual(json.loads(out.getvalue())["canary_pool_max"],
-                             {"antigravity": 1, "openai_api": 1, "zai": 1})
-            out = io.StringIO()
-            with contextlib.redirect_stdout(out):
-                self.assertEqual(r.main(["plan", "--kinds", "research"]), 0)
-            self.assertIn("canary pool zai: max=1", out.getvalue())
-
     def test_dispatch_model_mapping_selects_explicit_policy_family(self):
         self.assertEqual(r.map_agent_to_provider("claude", "sonnet"), ("claude", "default"))
         self.assertEqual(r.map_agent_to_provider("claude", "fable"), ("claude", "default"))
@@ -716,13 +690,6 @@ class TestPlanWave(unittest.TestCase):
     """`plan` spreads one wave over pools and re-plans from live headroom."""
 
     Q: ClassVar[dict[str, Any]] = {**IDLE, "cursor-auto": {"remaining": 90.0}}
-
-    def test_wave_respects_max_parallel_then_spills_to_the_next_pool(self):
-        rows = r.plan(["code"] * 5, quota=self.Q)
-        names = [c.service.name for _, c in rows]
-        cap = next(s for s in r.SERVICES if s.name == "cursor-auto").max_parallel
-        self.assertEqual(names[:cap], ["cursor-auto"] * cap)
-        self.assertNotEqual(names[cap], "cursor-auto")
 
     def test_replan_follows_a_pool_that_just_drained(self):
         before = r.plan(["code"], quota=self.Q)[0][1].service.name
@@ -941,17 +908,14 @@ class TestFrontierConservative2026_10_18(unittest.TestCase):
             if kind not in ("frontier", "judgment", "code", "bulk", "mechanical", "research", "ui-automation"):
                 self.assertNotEqual(c.service.name if c else None, "codex", kind)
 
-    def test_a_closed_baseline_puts_at_most_one_frontier_slice_on_each_pool(self):
-        with mock.patch.dict(os.environ, self.gate_env(closed=True)):
-            rows = r.plan(["frontier"] * 4, quota=IDLE)
-        names = [c.service.name if c else None for _, c in rows]
-        self.assertEqual(names, ["codex", "claude", None, None])
-
-    def test_the_standing_baseline_puts_two_frontier_slices_on_claude_and_one_on_codex(self):
-        with mock.patch.dict(os.environ, self.gate_env()):       # the shipped gates.toml copy, a fresh Claude reading
-            rows = r.plan(["frontier"] * 4, quota=IDLE)
-        names = [c.service.name if c else None for _, c in rows]
-        self.assertEqual(names, ["codex", "claude", "claude", None])
+    def test_judged_allowance_does_not_limit_frontier_wave_size(self):
+        quota = {**IDLE, "claude": {"remaining": 100.0, "sublimits": {"fable": 100.0}}}
+        with mock.patch.object(r, "kind_rows", return_value=[]):
+            for closed in (True, False):
+                with self.subTest(closed=closed), mock.patch.dict(os.environ, self.gate_env(closed=closed)):
+                    rows = r.plan(["frontier"] * 4, quota=quota)
+                    self.assertEqual([choice.service.name for _, choice in rows],
+                                     ["codex", "claude", "claude", "claude"])
 
     def test_judgment_slices_after_a_frontier_slice_stay_on_claude(self):
         rows = r.plan(["frontier", "judgment", "judgment"], quota=IDLE)
@@ -994,72 +958,19 @@ class TestFrontierConservative2026_10_18(unittest.TestCase):
         return {"GATES_TOML": str(tmp / "gates.toml"), "ROUTE_AGENT_AIUSE": "off", "AIUSE_SNAPSHOT": str(tmp / "no-snapshot.json"),
                 "ROUTE_AGENT_PASEO": "off", "ROUTE_AGENT_PASEO_USAGE_JSON": str(usage) if usage else ""}
 
-    @staticmethod
-    def claude_slices() -> int:
-        rows = r.plan(["frontier"] * 3, quota=IDLE)
-        return sum(1 for _, c in rows if c and c.service.name == "claude")
-
-    def test_the_standing_per_wave_cap_needs_a_fresh_known_claude_reading_above_its_floors(self):
-        """Operator ruling 2026-10-27: the stop signal STOPS the allowance; a stale or missing reading fails closed. Since 2026-11-07 the
-        reading is the merged snapshot's (aiuse plus `paseo usage ls`), so a Paseo report that is not `available` is unknown and fails
-        closed too. The planner is the only per-wave limit a lead sees, so its 2-per-wave claude cap falls back to the closed 1."""
-        for claude, want in (("fresh", 2), ("tight", 1), ("stale", 1), ("unknown", 1), (None, 1)):
-            with self.subTest(claude=claude), mock.patch.dict(os.environ, self.gate_env(claude=claude)):
-                self.assertEqual(self.claude_slices(), want)
-                codex = [c.service.name if c else None for _, c in r.plan(["frontier"] * 3, quota={**IDLE, "claude": {"remaining": 0.0}})]
-                self.assertEqual(codex.count("codex"), 1)           # codex's cap is 1 whatever the Claude reading says
-
-    def test_frontier_per_wave_on_claude_with_a_fresh_a_stale_and_an_unknown_reading(self):
-        """The slice's three cases (brief E7 1c), on frontier_per_wave itself: fresh grants the standing 2, stale and an unknown
-        Paseo report give the closed 1; the reason is the one judged_pool_block names."""
-        import ade_gates
-        for claude, want, why in (("fresh", 2, None), ("stale", 1, "min old"), ("unknown", 1, "report unavailable")):
-            with self.subTest(claude=claude), mock.patch.dict(os.environ, self.gate_env(claude=claude)):
-                gate = r.frontier_gate()
-                self.assertEqual(r.frontier_per_wave("claude", gate, IDLE), want)
-                block = ade_gates.judged_pool_block(1, gate, datetime.now(UTC), r.claude_quota_state(), None)
-                self.assertTrue(block is None if why is None else why in block, block)
-
-    def test_a_fresh_aiuse_claude_reading_grants_and_an_unknown_paseo_report_does_not_take_it_away(self):
-        """aiuse stays the primary reading: a fresh aiuse claude row with the Fable cap grants; an unavailable Paseo report beside
-        it is recorded (`paseo_unknown`), never a loosening and never a block of a known reading."""
-        tmp = Path(tempfile.mkdtemp(prefix="ragate-aiuse-"))
-        (tmp / "aiuse.json").write_text(json.dumps({"fresh": True, "age_seconds": 60, "available": [
-            {"provider": "claude", "pool_family": "default", "usable_now": True, "headroom_percent": 64.0, "age_seconds": 60,
-             "binding_window": "weekly"},
-            {"provider": "claude", "pool_family": "fable", "usable_now": True, "headroom_percent": 55.0, "age_seconds": 60}]}))
-        env = {**self.gate_env(claude="unknown"), "ROUTE_AGENT_AIUSE_JSON": str(tmp / "aiuse.json")}
-        with mock.patch.dict(os.environ, env):
-            state = r.claude_quota_state()
-            self.assertEqual((state["remaining"], state["fable_left"], state["unknown"]), (64.0, 55.0, None))
-            self.assertIn("report unavailable", state["paseo_unknown"])
-            self.assertEqual(r.frontier_per_wave("claude", r.frontier_gate(), IDLE), 2)
-        (tmp / "aiuse.json").write_text(json.dumps({"fresh": True, "age_seconds": 60, "available": [
-            {"provider": "claude", "pool_family": "default", "usable_now": True, "headroom_percent": 64.0, "age_seconds": 2400}]}))
-        with mock.patch.dict(os.environ, env):
-            self.assertEqual(r.frontier_per_wave("claude", r.frontier_gate(), IDLE), 1)     # a 40-minute-old row is stale
-
-    def test_the_standing_per_wave_cap_for_a_non_claude_pool_needs_its_reading_at_the_floor(self):
-        gate = {"frontier2_per_wave": 3.0, "frontier2_judged": 1.0, "frontier2_min_left": 60.0}
-        self.assertEqual(r.frontier_per_wave("codex", gate, {"codex": {"remaining": 60.0}}), 3)
-        self.assertEqual(r.frontier_per_wave("codex", gate, {"codex": {"remaining": 59.9}}), 1)
-        self.assertEqual(r.frontier_per_wave("codex", gate, {}), 1)
-        self.assertEqual(r.frontier_per_wave("codex", gate, {"codex": {"remaining": 90.0}}), 3)
-        self.assertEqual(r.frontier_per_wave("codex", {**gate, "frontier2_judged": 0.0}, {"codex": {"remaining": 90.0}}), 1)
-
-    def test_the_standing_baseline_lets_a_wave_put_two_frontier_slices_on_claude_but_still_one_on_codex(self):
-        with mock.patch.dict(os.environ, self.gate_env()):           # the shipped gates.toml [frontier] (2026-10-27)
-            rows = r.plan(["frontier"] * 5, quota=IDLE)
-        self.assertEqual([c.service.name if c else None for _, c in rows], ["codex", "claude", "claude", None, None])
-        with mock.patch.dict(os.environ, self.gate_env(closed=True)):
-            rows = r.plan(["frontier"] * 5, quota=IDLE)
-        self.assertEqual([c.service.name if c else None for _, c in rows], ["codex", "claude", None, None, None])
+    def test_frontier_wave_debits_each_astra_estimate(self):
+        quota = {"codex": {"remaining": 95.0}}
+        excluded = set(r.BY_NAME) - {"codex"}
+        with mock.patch.object(r, "kind_rows", return_value=[]):
+            rows = r.plan(["frontier"] * 3, quota=quota, repo="tendcf", exclude=excluded)
+        self.assertEqual([choice.service.name if choice else None for _, choice in rows],
+                         ["codex", "codex", None])
 
     def test_the_fable_floor_comes_from_the_frontier_gate(self):
         q = {**IDLE, "codex": {"remaining": 0.0}, "claude": {"remaining": 90.0, "sublimits": {"fable": 15.0}}}
         with mock.patch.dict(os.environ, self.gate_env()):
             self.assertEqual(r.route("frontier", quota=q).model, "claude-mythos-5-2 --effort high")
-        with mock.patch.dict(os.environ, self.gate_env(tighten_min_left=20.0)):      # a baseline may tighten
+        with mock.patch.object(r, "frontier_gate", return_value={**r.frontier_gate(), "frontier1_min_left": 20.0}):
             self.assertIsNone(r.route("frontier", quota=q))              # Fable short: waits, never Opus (operator 2026-11-13)
 
     def test_the_policy_no_longer_carries_the_moved_keys(self):
@@ -1067,15 +978,7 @@ class TestFrontierConservative2026_10_18(unittest.TestCase):
         self.assertNotIn("fable_min_left", r.POLICY["routing"])
         with mock.patch.dict(os.environ, self.gate_env()):
             gate = r.policy_public()["frontier_gate"]
-        self.assertEqual((gate["frontier1_per_wave"], gate["frontier2_per_wave"], gate["frontier1_min_left"]), (2.0, 1.0, 15.0))
-
-    def test_per_wave_key_by_pool(self):
-        """frontier1_per_wave is the claude pool's, frontier2_per_wave every other pool's (codex's max_parallel = 1 hides it in plan)."""
-        gate = {"frontier1_per_wave": 2.0, "frontier2_per_wave": 1.0, "frontier1_judged": 1.0, "frontier2_judged": 1.0,
-                "frontier1_min_left": 10.0, "frontier2_min_left": 60.0}
-        with mock.patch.dict(os.environ, self.gate_env()):
-            self.assertEqual([r.frontier_per_wave(p, gate, IDLE) for p in ("claude", "codex", "cursor-auto", "unknown")], [2, 1, 1, 1])
-            self.assertEqual(r.frontier_per_wave("codex", {**gate, "frontier1_per_wave": 1.0, "frontier2_per_wave": 3.0}, IDLE), 3)
+        self.assertEqual(gate["frontier1_min_left"], 15.0)
 
     def test_dispatch_line_uses_the_acp_agent_name(self):
         svc = r.BY_NAME["cursor-auto"]            # the aiuse name is cursor-auto, the Paseo provider is cursor
@@ -1148,7 +1051,7 @@ class TestRoutingPolicyToml(unittest.TestCase):
                        "code": "sonnet --effort high", "research": "opus --effort high",
                        "bulk": "haiku --effort low", "mechanical": "haiku --effort low",
                        "ui-automation": "sonnet --effort high"},
-            "pool": None, "max_parallel": 4, "agent": "", "burn_first": False,
+            "pool": None, "agent": "", "burn_first": False,
         },
         "codex": {
             "cli": ("codex (newest gpt-*-astra for frontier; newest gpt-*-sol for judgment/code/research/ui-automation; "
@@ -1162,7 +1065,7 @@ class TestRoutingPolicyToml(unittest.TestCase):
                        "code": "gpt-*-sol --effort medium", "bulk": "gpt-*-luna --effort low",
                        "mechanical": "gpt-*-luna --effort low", "research": "gpt-*-sol --effort high",
                        "ui-automation": "gpt-*-sol --effort high"},
-            "pool": ("codex", "default"), "max_parallel": 1,
+            "pool": ("codex", "default"),
             "agent": "codex", "burn_first": False,
         },
         "cursor-auto": {
@@ -1171,7 +1074,7 @@ class TestRoutingPolicyToml(unittest.TestCase):
             "billing": "subscription",
             "judgment_tier": False,
             "models": {"code": "default", "mechanical": "default", "bulk": "default", "research": "default"},
-            "pool": ("cursor", "auto"), "max_parallel": 2,
+            "pool": ("cursor", "auto"),
             "agent": "cursor", "burn_first": True,
         },
     }
@@ -1202,7 +1105,6 @@ class TestRoutingPolicyToml(unittest.TestCase):
             self.assertEqual(svc.judgment_tier, expect["judgment_tier"], name)
             self.assertEqual(svc.models, expect["models"], name)
             self.assertEqual(svc.pool, expect["pool"], name)
-            self.assertEqual(svc.max_parallel, expect["max_parallel"], name)
             self.assertEqual(svc.agent, expect["agent"], name)
             self.assertEqual(svc.burn_first, expect["burn_first"], name)
 
@@ -1769,9 +1671,8 @@ class TestCodexEverydayKinds(unittest.TestCase):
         self.assertEqual(r.route("frontier", quota=at_floor).service.name, "codex")
         mid = self.drained(codex={"remaining": 49.0})                 # a fixed 49, independent of the plenty gate (20 since 2026-11-13)
         self.assertIsNone(r.route("frontier", quota=mid))             # uncalibrated, 49% is below what dispatch will demand
-        # the positive control (adversary R4): the plenty gate (20 since 2026-11-13) does not reach frontier inside route();
-        # with a calibrated history the planner hands codex a frontier slice BELOW the gate (19, median 10 fits above
-        # min_headroom 15), and at a fixed 49 (median 20)
+        # Calibrated history can reduce the estimate below the everyday gate. Isolate that behavior
+        # from the independent frontier2_min_left floor.
         for quota, pct in ((low, 10.0), (mid, 20.0)):
             state = Path(tempfile.mkdtemp(prefix="route-hist-"))
             (state / "task" / "jobs").mkdir(parents=True)
@@ -1781,7 +1682,8 @@ class TestCodexEverydayKinds(unittest.TestCase):
             r._FRONTIER_HISTORY_MEMO.clear()
             self.addCleanup(r._FRONTIER_HISTORY_MEMO.clear)
             with mock.patch.dict(os.environ, {"ROUTE_AGENT_CALIBRATED_FLOOR": "on", "SESSION_FINDER_STATE": str(state / "sf")}), \
-                    mock.patch.object(r, "ACP_DISPATCH_STATE", state):
+                    mock.patch.object(r, "ACP_DISPATCH_STATE", state), \
+                    mock.patch.object(r, "frontier_gate", return_value={**r.frontier_gate(), "frontier2_min_left": 15}):
                 self.assertEqual(r.route("frontier", quota=quota).service.name, "codex", quota)
 
     def test_astra_is_frontier_only_in_the_profile(self):
@@ -1806,10 +1708,32 @@ class TestCodexEverydayKinds(unittest.TestCase):
         only = self.drained(codex={"remaining": 100.0}, cursor={"remaining": 90.0})
         self.assertEqual(r.route("code", quota=only).service.name, "codex")   # r13 beats cursor r20
 
-    def test_a_wave_puts_one_slice_on_codex(self):
-        q = self.drained(codex={"remaining": 100.0})
-        rows = r.plan(["code", "code", "code"], quota=q)
-        self.assertEqual([c.service.name if c else None for _, c in rows].count("codex"), 1)
+    def test_everyday_wave_stops_at_the_subscription_floor(self):
+        quota = self.drained(codex={"remaining": 39.0, "windows": {"5h": 39.0}})
+        with mock.patch.object(r, "kind_rows", return_value=[]):
+            rows = r.plan(["code"] * 4, quota=quota)
+        self.assertEqual([choice.service.name if choice else None for _, choice in rows],
+                         ["codex", "codex", None, None])
+
+    def test_everyday_wave_does_not_infer_a_debit_from_frontier_config(self):
+        quota = self.drained(codex={"remaining": 23.0})
+        with mock.patch.object(r, "base_floors", return_value={"codex:frontier": 60.0}), \
+                mock.patch.object(r, "kind_rows", return_value=[]):
+            rows = r.plan(["code"] * 3, quota=quota)
+        self.assertEqual([choice.service.name for _, choice in rows], ["codex"] * 3)
+
+    def test_default_codex_wave_admits_six_slices_from_eighty_percent(self):
+        quota = self.drained(codex={"remaining": 80.0})
+        with mock.patch.object(r, "kind_rows", return_value=[]):
+            rows = r.plan(["code"] * 7, quota=quota)
+        self.assertEqual([choice.service.name if choice else None for _, choice in rows],
+                         ["codex"] * 6 + [None])
+
+    def test_default_codex_wave_refuses_at_or_below_the_floor(self):
+        for remaining in (r.PLENTY_MIN, r.PLENTY_MIN - 1):
+            with self.subTest(remaining=remaining):
+                quota = self.drained(codex={"remaining": remaining})
+                self.assertEqual(r.plan(["code"], quota=quota), [("code", None)])
 
     def test_policy_json_and_md_carry_the_constant_and_the_gated_kinds(self):
         pub = r.policy_public()
@@ -3365,7 +3289,7 @@ class TestAntigravityNeonAndCarbonFrontierSlices(unittest.TestCase):
         )
         # Pool-level exclude_pools propagates across shares_pool (Neon <-> Carbon on google:gemini),
         # while per-service exclude keeps sibling/parent slots routable.
-        q_with_grok = {**q, "cursor-grok": {"remaining": 56.0}}
+        q_with_grok = {**q, "cursor-grok": {"remaining": 60.0}}
         for excluded in ("antigravity-neon", "antigravity-carbon"):
             picked = r.route("frontier", quota=q_with_grok, exclude_pools={excluded})
             self.assertIsNotNone(picked)

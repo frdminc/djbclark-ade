@@ -1,0 +1,2 @@
+### Fixed
+- `ade-subagent-stalls` wait-kinds follow-ups (#1600): prevent receipt-linked `paseo run` worker `backoff` waits from writing permanent tombstones on `closed`/`errored`/`archived`, guard the `WAIT_CAP_KINDS` death threshold with `pa.stalled` so fresh transcripts do not count toward death, and validate wait-state numeric fields (`slack_s`, `crossed_at`, `hold_started_at`, `last_seen`, and core timestamps/bounds) for type, finiteness, and non-negativity on load (#1635).

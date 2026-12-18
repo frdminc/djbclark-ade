@@ -16,7 +16,8 @@
     },
     "routing": {
       "type": "object",
-      "description": "Projected from legacy config/routing.toml [routing] (identity)."
+      "description": "Projected from legacy config/routing.toml [routing] (identity).",
+      "properties": { "canary_pools": { "deprecated": true } }
     },
     "lead": {
       "type": "object",
@@ -24,7 +25,8 @@
     },
     "dispatch": {
       "type": "object",
-      "description": "Projected from legacy config/routing.toml [dispatch]."
+      "description": "Projected from legacy config/routing.toml [dispatch].",
+      "properties": { "inflight_cap": { "deprecated": true } }
     },
     "substrate": {
       "type": "object",
@@ -74,7 +76,8 @@
           "name": {
             "type": "string",
             "minLength": 1
-          }
+          },
+          "max_parallel": { "deprecated": true }
         },
         "additionalProperties": true
       }
@@ -94,16 +97,12 @@
           "description": "Effective frontier thresholds after the same floor/default clamping as bin/ade_gates.py.",
           "additionalProperties": false,
           "properties": {
+            "frontier1_per_wave": { "deprecated": true },
+            "frontier2_per_wave": { "deprecated": true },
             "frontier1_judged": {
               "type": "number"
             },
             "frontier2_judged": {
-              "type": "number"
-            },
-            "frontier1_per_wave": {
-              "type": "number"
-            },
-            "frontier2_per_wave": {
               "type": "number"
             },
             "frontier1_agent_calls_per_day": {
@@ -128,6 +127,8 @@
               "type": "object",
               "additionalProperties": false,
               "properties": {
+                "frontier1_per_wave": { "deprecated": true },
+                "frontier2_per_wave": { "deprecated": true },
                 "frontier1_judged": {
                   "type": "object",
                   "properties": {
@@ -141,30 +142,6 @@
                   "additionalProperties": false
                 },
                 "frontier2_judged": {
-                  "type": "object",
-                  "properties": {
-                    "loosen": {
-                      "type": "string"
-                    },
-                    "bound": {
-                      "type": "number"
-                    }
-                  },
-                  "additionalProperties": false
-                },
-                "frontier1_per_wave": {
-                  "type": "object",
-                  "properties": {
-                    "loosen": {
-                      "type": "string"
-                    },
-                    "bound": {
-                      "type": "number"
-                    }
-                  },
-                  "additionalProperties": false
-                },
-                "frontier2_per_wave": {
                   "type": "object",
                   "properties": {
                     "loosen": {

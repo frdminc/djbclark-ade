@@ -161,7 +161,7 @@ def run(argv: list[str], env=None) -> int:
                 print(f"ade-paseo-guard: your own archived worker (launched by you or a lead you replaced) is resumed by a send without "
                       f"asking anyone (ruling 2026-11-21); any other needs the operator, naming the agent: {sg.ALLOW_ENV}=<its full id> "
                       f"resumes an archived one, {sg.ALLOW_REPLACED_ENV}=<its full id> sends to a replaced one that is still live; "
-                      f"neither covers a cyclic ledger.", file=sys.stderr)
+                      f"neither covers a cyclic ledger or a transferred agent.", file=sys.stderr)
                 return EXIT_REFUSED
             if d.action == sg.REDIRECT and d.target == (env.get("PASEO_AGENT_ID") or "").strip():
                 print(f"ade-paseo-guard: refused, nothing was sent: {target} was replaced by {d.target}, which is the caller itself; "
@@ -182,11 +182,14 @@ def run(argv: list[str], env=None) -> int:
                 where = f" on {target_srv}" if target_srv else ""
                 print(f"ade-paseo-guard: {target} was replaced by {d.target}{where}; sending to {d.target}", file=sys.stderr)
                 args[idx] = d.target
-                if target_srv:
+                if target_srv or getattr(d, "target_route_resolved", False):
                     args = rewrite_host_flag(args, d.target_endpoint)
                     clear_host = True
-                    send = args.index("send") + 1
-                    if d.target_via_registry:
+                    parsed_after = gate.parse_paseo_command(args, shell=False)
+                    if parsed_after.kind != "send" or parsed_after.verb_index is None:
+                        raise ValueError("cannot locate send verb after route rewrite")
+                    send = parsed_after.verb_index + 1
+                    if target_srv and d.target_via_registry:
                         args[send:send] = ["--server", target_srv]
                         send += 2
                     if behavior is None:

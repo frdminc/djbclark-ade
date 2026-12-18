@@ -1058,7 +1058,7 @@ def read_resumed(cfg: Config) -> dict:
 
 
 def _is_num(v: Any) -> bool:
-    return isinstance(v, (int, float)) and not isinstance(v, bool)
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v >= 0.0
 
 
 def valid_wait_entry(entry: Any) -> bool:
@@ -1070,7 +1070,11 @@ def valid_wait_entry(entry: Any) -> bool:
         return False
     if not all(_is_num(entry.get(k)) for k in ("first_seen", "bound_s", "deadline_ts")):
         return False
-    return entry.get("until_ts") is None or _is_num(entry.get("until_ts"))
+    if "slack_s" in entry and not _is_num(entry["slack_s"]):
+        return False
+    if "last_seen" in entry and not _is_num(entry["last_seen"]):
+        return False
+    return all(entry.get(k) is None or _is_num(entry.get(k)) for k in ("until_ts", "crossed_at", "hold_started_at"))
 
 
 def valid_waits(raw: Any) -> dict:
@@ -1092,7 +1096,7 @@ def _same_wait_line(entry: dict, wait: WaitInfo | None) -> bool:
     saved_until = entry.get("until_ts")
     if saved_until is None and wait.until_ts is None:
         return True
-    if isinstance(saved_until, (int, float)) and not isinstance(saved_until, bool) and wait.until_ts is not None:
+    if _is_num(saved_until) and wait.until_ts is not None:
         return abs(float(saved_until) - wait.until_ts) < 1.0
     return False
 
@@ -1119,10 +1123,11 @@ def _resolve_wait_params(wait: WaitInfo, report: str, saved_waits: dict, wait_bo
     saved = saved_waits.get(wid) if isinstance(saved_waits, dict) else None
     if (isinstance(saved, dict)
             and not saved.get("ended")
-            and isinstance(saved.get("first_seen"), (int, float)) and not isinstance(saved.get("first_seen"), bool)
-            and isinstance(saved.get("bound_s"), (int, float)) and not isinstance(saved.get("bound_s"), bool)
-            and isinstance(saved.get("deadline_ts"), (int, float)) and not isinstance(saved.get("deadline_ts"), bool)
-            and isinstance(saved.get("bound_source"), str)):
+            and _is_num(saved.get("first_seen"))
+            and _is_num(saved.get("bound_s"))
+            and _is_num(saved.get("deadline_ts"))
+            and isinstance(saved.get("bound_source"), str)
+            and ("slack_s" not in saved or _is_num(saved["slack_s"]))):
         first_seen = float(saved["first_seen"])
         bound_s = float(saved["bound_s"])
         bound_source = saved["bound_source"]
@@ -1217,7 +1222,7 @@ def scan(cfg: Config) -> ScanResult:
             if wait.kind in WAIT_CAP_KINDS and wait.until_ts is not None:
                 cap_s = float(wait_bounds.get("until_cap", WAIT_SEED_BOUNDS["until_cap"])) * 60.0
                 death_ts = max(wait.until_ts, first_seen + cap_s) + 2.0 * slack_s
-                if cfg.now > death_ts:
+                if cfg.now > death_ts and pa.stalled:
                     _append_stall(res, cfg, stub, pa, resumed_box)
                     continue
             paseo_id, live = paseo_parent(cfg, pa.transcript.session)
@@ -1881,7 +1886,10 @@ def notify(cfg: Config, stalls: list[Stall], *, scan_result: ScanResult | None =
                 # transient end of a `paseo run` worker (`closed` across a daemon restart, archive then unarchive, `lost`)
                 # leaves no tombstone: the same standing line re-arms (adversary r2 R1, 2026-12-18).
                 permanent = end_reason == "self" or (
-                    str(entry.get("kind")) in SUBAGENT_WAIT_KINDS and end_reason in ("death", "cancelled"))
+                    entry.get("link") != "receipt"
+                    and str(entry.get("kind")) in SUBAGENT_WAIT_KINDS
+                    and end_reason in ("death", "cancelled")
+                )
                 if permanent and _wait_line_still_standing(cfg, entry):
                     entry["ended"] = end_reason
                     entry["ended_at"] = cfg.now

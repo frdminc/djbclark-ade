@@ -1,0 +1,2 @@
+### Changed
+- `gh-pr-wait` (`bin/gh_pr_infra.py`): classify `--for checks` timeouts and statuses into `active_timeout`, `queued_timeout`, `mixed_active_queued_timeout`, `terminal_failure`, `marker_pending`, and `unknown_metadata` (including same-head Actions workflow runs before rollup registration), emitting bounded structured JSON (`classification`, `check_breakdown`, `resumable`, validated same-repo `run_url` / `check_urls`) without changing exit codes or merge evidence (#1622)

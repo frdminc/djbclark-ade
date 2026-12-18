@@ -37,6 +37,9 @@ VPS_ENDPOINT = "wss://vps.example:7263"
 MAC_ENDPOINT = "wss://bigmac.example:7263"
 
 
+OTHER_ENDPOINT = "wss://other.example:7263"
+
+
 REMOTE_AWARE_FAKE = r"""#!/usr/bin/env python3
 import json, os, sys
 a = sys.argv[1:]
@@ -50,10 +53,10 @@ if len(rest) >= 2 and rest[0] == "--host":
 elif rest and rest[0].startswith("--host="):
     host = rest[0].split("=", 1)[1]
     rest = rest[1:]
-defaults = {
+defaults = json.loads(os.environ.get("FAKE_DEFAULTS", json.dumps({
     "wss://vps.example:7263": "srv_VPS",
     "wss://bigmac.example:7263": "srv_BIGMAC",
-}
+})))
 registry = json.loads(os.environ.get("FAKE_HOSTS", json.dumps([
     {"targetDescription": endpoint, "serverId": server, "status": "online", "enabled": True}
     for endpoint, server in defaults.items()
@@ -65,7 +68,7 @@ if host in unreachable:
 if rest[:2] == ["host", "ls"]:
     print(json.dumps(registry))
     sys.exit(0)
-if rest[:2] == ["daemon", "status"]:
+if rest[:2] == ["daemon", "status"] or rest[:1] == ["status"]:
     server = defaults.get(host) if host else os.environ.get("ADE_LOCAL_SERVER_ID", "srv_BIGMAC")
     print(json.dumps({"serverId": server, "connectedDaemon": "reachable"}))
     sys.exit(0)
@@ -87,10 +90,12 @@ if rest[:2] == ["agent", "inspect"]:
     hit = [k for k in agents if k == rest[2]] or [k for k in agents if k.startswith(rest[2])]
     if len(hit) == 1:
         v = agents[hit[0]]
-        row = {"Id": hit[0], "Status": "idle", "Labels": {}, "ParentAgentId": None,
+        row = {"Id": hit[0], "Status": "idle", "Labels": {}, "ParentAgentId": None, "PendingPermissions": [],
                **(v if isinstance(v, dict) else {"Archived": v})}
         if routed_server:
             row["ServerId"] = os.environ.get("FAKE_NATIVE_OBSERVED", routed_server)
+            if os.environ.get("FAKE_NATIVE_OBSERVED_ID"):
+                row["Id"] = os.environ["FAKE_NATIVE_OBSERVED_ID"]
         print(json.dumps(row))
         sys.exit(0)
     if routed_server:
@@ -98,6 +103,9 @@ if rest[:2] == ["agent", "inspect"]:
     else:
         sys.stderr.write("Agent not found: %s\n" % rest[2:3])
     sys.exit(1)
+if "send" in rest and "--json" in a:
+    print(json.dumps({"status": "queued"}))
+    sys.exit(0)
 print("real paseo ran: " + " ".join(a))
 sys.exit(0)
 """
@@ -791,6 +799,7 @@ def test_native_registry_takes_precedence_over_legacy_endpoint_auth(rsw):
 @pytest.mark.parametrize("broken", [
     {"FAKE_NATIVE_FAILURE": "AUTH_REQUIRED"},
     {"FAKE_NATIVE_OBSERVED": "srv_WRONG"},
+    {"FAKE_NATIVE_OBSERVED_ID": C},
 ])
 def test_native_failure_does_not_retry_through_a_legacy_host(rsw, broken):
     rsw.live(**{A: transfer_source()})
@@ -827,3 +836,505 @@ def test_registered_cli_probe_never_resumes_an_archived_agent(rsw):
            "FAKE_REMOTE_AGENTS": json.dumps({VPS_ENDPOINT: {A: {"Archived": True}}})}
     p = rsw.run("send", "--server", "srv_VPS", "--behavior", "queue", A, "must not wake", env=env)
     assert p.returncode == guard.EXIT_REFUSED and rsw.sends() == []
+
+
+# --- Issue #1575 follow-ups (Medium 1-3, Low 1-8) -------------------------------------------------------------------
+
+
+def _load_script(name: str, rel_path: str):
+    loader = importlib.machinery.SourceFileLoader(name, str(ROOT / rel_path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def test_transfer_allows_closed_unarchived_destination_and_refuses_non_live_status(rsw):
+    """Medium 1 & Medium 3: `closed` (unarchived) is a resting state; `error`/`unknown`/None refuse."""
+    rsw.live(**{A: transfer_source()})
+    dest_closed = {**transfer_destination(), "Status": "closed"}
+    env = {"FAKE_NATIVE": "1", "FAKE_REMOTE_AGENTS": json.dumps({VPS_ENDPOINT: {B: dest_closed}})}
+    p = rsw.run("send", "--behavior", "queue", A, "ack closed worker", env=env)
+    assert p.returncode == 0, p.stderr
+    assert rsw.sends() == [["send", "--server", "srv_VPS", "--behavior", "queue", B, "ack closed worker"]]
+
+    for bad_status in ("error", "unknown", None):
+        rsw.log.unlink(missing_ok=True)
+        dest_bad = {**transfer_destination(), "Status": bad_status}
+        env_bad = {"FAKE_NATIVE": "1", "FAKE_REMOTE_AGENTS": json.dumps({VPS_ENDPOINT: {B: dest_bad}})}
+        p_bad = rsw.run("send", "--behavior", "queue", A, "must refuse", env=env_bad)
+        assert p_bad.returncode == guard.EXIT_REFUSED
+        assert "transfer destination is not live" in p_bad.stderr
+        assert rsw.sends() == []
+
+
+def test_enrolled_owner_refuses_transfer_evidence_but_not_bare_retired_label(rsw, monkeypatch):
+    """Medium 2: enrolled owner refuses on `ade.transferred_to`, not on `ade.retired` alone."""
+    from types import SimpleNamespace
+
+    fake_coord = SimpleNamespace(
+        message_owner=lambda target: A if target in ("lead_repo", C) else None,
+        message_owner_address=lambda target: {"agent": A, "server": "srv_BIGMAC"} if target in ("lead_repo", C) else None,
+    )
+    monkeypatch.setattr(guard, "_coord", lambda: fake_coord)
+    paseo_bin = str(rsw.bindir / "paseo")
+    base_env = {**rsw.env, "ADE_LOCAL_SERVER_ID": "srv_BIGMAC"}
+    for k, v in base_env.items():
+        monkeypatch.setenv(k, v)
+
+    # Bare `ade.retired=1` (e.g. normal local self-handoff before coord owner moves) must NOT refuse.
+    rsw.live(**{A: {"Archived": False, "Status": "idle", "Labels": {"ade.retired": "1", "ade.retired_to": B}}})
+    d_retired = guard.guard("lead_repo", paseo=paseo_bin, env=base_env, fleet_leads=[])
+    assert d_retired.action == guard.REDIRECT and d_retired.target == A
+
+    # Actual `ade.transferred_to` evidence on an enrolled owner MUST refuse.
+    rsw.live(**{A: {"Archived": False, "Status": "idle", "Labels": {"ade.transferred_to": f"srv_VPS:{B}"}}})
+    d_xfer = guard.guard("lead_repo", paseo=paseo_bin, env=base_env, fleet_leads=[])
+    assert d_xfer.action == guard.REFUSE
+    assert "transfer retirement evidence; reconcile authority" in d_xfer.reason
+
+
+def test_find_remote_transfer_refuses_uuid_present_on_two_servers(rsw):
+    """Medium 3: a full UUID absent locally and present on two registered servers is refused."""
+    rsw.live()
+    defaults = {VPS_ENDPOINT: "srv_VPS", OTHER_ENDPOINT: "srv_OTHER", MAC_ENDPOINT: "srv_BIGMAC"}
+    env = {
+        "FAKE_NATIVE": "1",
+        "ADE_LOCAL_SERVER_ID": "srv_BIGMAC",
+        "FAKE_DEFAULTS": json.dumps(defaults),
+        "FAKE_REMOTE_AGENTS": json.dumps({
+            VPS_ENDPOINT: {A: transfer_source("srv_BIGMAC")},
+            OTHER_ENDPOINT: {A: transfer_source("srv_BIGMAC")},
+            MAC_ENDPOINT: {},
+        }),
+    }
+    p = rsw.run("send", "--behavior", "queue", A, "ambiguous uuid", env=env)
+    assert p.returncode == guard.EXIT_REFUSED
+    assert "multiple registered Paseo daemons" in p.stderr
+    assert rsw.sends() == []
+
+
+def test_transfer_two_hop_chain_remote_and_back_to_local(rsw):
+    """Medium 3: two-hop transfer chains (A->B->C remote, A->B->C local, and broken hop 2)."""
+    defaults = {VPS_ENDPOINT: "srv_VPS", OTHER_ENDPOINT: "srv_OTHER", MAC_ENDPOINT: "srv_BIGMAC"}
+    hop1 = {**transfer_source("srv_OTHER", C), "Labels": {
+        "ade.retired": "1",
+        "ade.retired_to": C,
+        "ade.transferred_to": f"srv_OTHER:{C}",
+        "ade.transferred_from": f"srv_BIGMAC:{A}",
+    }}
+    hop2 = transfer_destination("srv_VPS", B)
+
+    # 1. Two-hop remote chain (native --server and legacy --host)
+    rsw.live(**{A: transfer_source("srv_VPS", B)})
+    base_env = {
+        "ADE_LOCAL_SERVER_ID": "srv_BIGMAC",
+        "FAKE_DEFAULTS": json.dumps(defaults),
+        "FAKE_REMOTE_AGENTS": json.dumps({VPS_ENDPOINT: {B: hop1}, OTHER_ENDPOINT: {C: hop2}, MAC_ENDPOINT: {}}),
+    }
+    p_native = rsw.run("send", "--behavior", "queue", A, "two hops native", env={**base_env, "FAKE_NATIVE": "1"})
+    assert p_native.returncode == 0, p_native.stderr
+    assert rsw.sends() == [["send", "--server", "srv_OTHER", "--behavior", "queue", C, "two hops native"]]
+
+    rsw.log.unlink(missing_ok=True)
+    p_legacy = rsw.run("send", "--behavior", "queue", A, "two hops legacy", env=base_env)
+    assert p_legacy.returncode == 0, p_legacy.stderr
+    assert rsw.sends() == [["--host", OTHER_ENDPOINT, "send", "--behavior", "queue", C, "two hops legacy"]]
+    server_probes = [c for c in rsw.calls() if c[:3] == ["agent", "inspect", "--server"]]
+    assert len(server_probes) == 1
+
+    # 2. Two-hop returning back to local (A on srv_BIGMAC -> B on srv_VPS -> C on srv_BIGMAC)
+    hop1_home = {**transfer_source("srv_BIGMAC", C), "Labels": {
+        "ade.retired": "1",
+        "ade.retired_to": C,
+        "ade.transferred_to": f"srv_BIGMAC:{C}",
+        "ade.transferred_from": f"srv_BIGMAC:{A}",
+    }}
+    rsw.live(**{A: transfer_source("srv_VPS", B), C: hop2})
+    rsw.log.unlink(missing_ok=True)
+    p_home = rsw.run("send", "--behavior", "queue", A, "two hops home", env={
+        "FAKE_NATIVE": "1",
+        "ADE_LOCAL_SERVER_ID": "srv_BIGMAC",
+        "FAKE_DEFAULTS": json.dumps(defaults),
+        "FAKE_REMOTE_AGENTS": json.dumps({VPS_ENDPOINT: {B: hop1_home}, OTHER_ENDPOINT: {}, MAC_ENDPOINT: {}}),
+    })
+    assert p_home.returncode == 0, p_home.stderr
+    assert rsw.sends() == [["send", "--behavior", "queue", C, "two hops home"]]
+
+    # 3. Broken second hop (mismatched backlink on C) fails closed
+    rsw.live(**{A: transfer_source("srv_VPS", B)})
+    rsw.log.unlink(missing_ok=True)
+    bad_hop2 = transfer_destination("srv_BIGMAC", A)  # should point to srv_VPS:B
+    p_bad = rsw.run("send", "--behavior", "queue", A, "broken hop 2", env={
+        "FAKE_NATIVE": "1",
+        "ADE_LOCAL_SERVER_ID": "srv_BIGMAC",
+        "FAKE_DEFAULTS": json.dumps(defaults),
+        "FAKE_REMOTE_AGENTS": json.dumps({VPS_ENDPOINT: {B: hop1}, OTHER_ENDPOINT: {C: bad_hop2}, MAC_ENDPOINT: {}}),
+    })
+    assert p_bad.returncode == guard.EXIT_REFUSED
+    assert "backlink does not match" in p_bad.stderr
+    assert rsw.sends() == []
+
+
+def test_completion_notice_registered_server_redirect_send_and_lead_ack(rsw, lead_sock, tmp_path, monkeypatch):
+    """Medium 3 & Low 7: completion-notice `--server` inspect/send/lead-ack + post-redirect route reporting."""
+    cn_mod = _load_script("completion_notice_1575", "bin/completion-notice")
+    paseo_bin = str(rsw.bindir / "paseo")
+
+    # 1. inspect_agent with remote_server checks matching ServerId and Id
+    rsw.live(**{A: transfer_source()})
+    remote_agents = json.dumps({VPS_ENDPOINT: {B: transfer_destination()}})
+    for k, v in {
+        **rsw.env,
+        "FAKE_NATIVE": "1",
+        "FAKE_REMOTE_AGENTS": remote_agents,
+        "ADE_LOCAL_SERVER_ID": "srv_BIGMAC",
+    }.items():
+        monkeypatch.setenv(k, v)
+    assert cn_mod.inspect_agent(B, paseo=paseo_bin, remote_server="srv_VPS") == ("idle", False)
+    monkeypatch.setenv("FAKE_NATIVE_OBSERVED", "srv_WRONG")
+    assert cn_mod.inspect_agent(B, paseo=paseo_bin, remote_server="srv_VPS") == ("unknown", None)
+    monkeypatch.delenv("FAKE_NATIVE_OBSERVED", raising=False)
+    monkeypatch.setenv("FAKE_NATIVE_OBSERVED_ID", C)
+    assert cn_mod.inspect_agent(B, paseo=paseo_bin, remote_server="srv_VPS") == ("unknown", None)
+    monkeypatch.delenv("FAKE_NATIVE_OBSERVED_ID", raising=False)
+
+    # 2. guard_target & --send over native --server
+    g = cn_mod.guard_target(A, paseo_bin)
+    assert g == (B, None)
+    assert g.remote_server == "srv_VPS" and g.remote_host is None
+    assert cn_mod.send_argv(B, "hi", paseo=paseo_bin, remote_server="srv_VPS") == [
+        paseo_bin, "send", "--server", "srv_VPS", "--json", "--no-wait", "--behavior", "queue", "--", B, "hi",
+    ]
+    rsw.log.unlink(missing_ok=True)
+    rc_send = cn_mod.main([
+        "--send", "--paseo", paseo_bin, "--requester", A, "--title", "Slice",
+        "--status", "DONE", "--sender", C, "--msg-id", "m-server",
+    ])
+    assert rc_send == 5
+    sent = rsw.sends()
+    assert len(sent) == 1 and sent[0][:9] == ["send", "--server", "srv_VPS", "--json", "--no-wait", "--behavior", "queue", "--", B]
+    assert not any("--host" in call for call in rsw.calls())
+
+    # 3. --lead-ack with native --server redirect reports remote_server (and no stale remote_host)
+    rsw.live(**{A: False})
+    sock_vps = lead_sock([{
+        "repo": "djbclark-ade", "epoch": 20, "state": "active",
+        "owner": {"host": "vps-hub", "server_id": "srv_VPS", "agent_id": B},
+        "candidate": None,
+        "predecessor": {"host": "bigmac", "server_id": "srv_BIGMAC", "agent_id": A},
+    }])
+    monkeypatch.setenv("ADE_FLEET_COORD_SOCK", str(sock_vps))
+    done_path = tmp_path / "slice.done"
+    done_path.write_text("done\n", encoding="utf-8")
+    rsw.log.unlink(missing_ok=True)
+    rc_ack, res_ack = cn_mod.lead_ack(
+        worker=A, msg_id="m-ack-srv", done=str(done_path), timeout=2.0,
+        paseo=paseo_bin, post_ack_timeout=0.05, post_ack_wake_window=0.01,
+    )
+    assert rc_ack == 0
+    assert res_ack["routes"] == ["disk", "prompt"]
+    assert res_ack.get("remote_server") == "srv_VPS"
+    assert "remote_host" not in res_ack
+    assert ["agent", "inspect", "--server", "srv_VPS", B, "--json"] in rsw.calls()
+    assert any(c[:9] == ["send", "--server", "srv_VPS", "--json", "--no-wait", "--behavior", "queue", "--", B] for c in rsw.sends())
+
+
+def test_completion_notice_lead_ack_reports_post_redirect_route(rsw, lead_sock, tmp_path, monkeypatch):
+    """Low 7: result['remote_host']/result['remote_server'] reflects post-redirect destination, not pre-redirect."""
+    cn_mod = _load_script("completion_notice_low7", "bin/completion-notice")
+    paseo_bin = str(rsw.bindir / "paseo")
+    rsw.live(**{A: False, B: False})
+    remote_agents = json.dumps({VPS_ENDPOINT: {A: False, B: False}})
+    for k, v in {
+        **rsw.env,
+        "FAKE_REMOTE_AGENTS": remote_agents,
+        "ADE_LOCAL_SERVER_ID": "srv_BIGMAC",
+    }.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.delenv("FAKE_NATIVE", raising=False)
+
+    # Case A: local worker A redirected via legacy --host to VPS_ENDPOINT -> result reports VPS_ENDPOINT.
+    sock_to_vps = lead_sock([{
+        "repo": "djbclark-ade", "epoch": 21, "state": "active",
+        "owner": {"host": "vps-hub", "server_id": "srv_VPS", "agent_id": B},
+        "candidate": None,
+        "predecessor": {"host": "bigmac", "server_id": "srv_BIGMAC", "agent_id": A},
+    }])
+    monkeypatch.setenv("ADE_FLEET_COORD_SOCK", str(sock_to_vps))
+    done_a = tmp_path / "a.done"
+    done_a.write_text("done\n", encoding="utf-8")
+    rc_a, res_a = cn_mod.lead_ack(
+        worker=A, msg_id="m-a", done=str(done_a), timeout=2.0,
+        paseo=paseo_bin, post_ack_timeout=0.0,
+    )
+    assert rc_a == 0 and res_a["routes"] == ["disk", "prompt"]
+    assert res_a.get("remote_host") == VPS_ENDPOINT
+
+    # Case B: remote sidecar (srv_VPS) worker A redirected back to local srv_BIGMAC -> no stale remote_host.
+    sock_to_local = lead_sock([{
+        "repo": "djbclark-ade", "epoch": 22, "state": "active",
+        "owner": {"host": "bigmac", "server_id": "srv_BIGMAC", "agent_id": B},
+        "candidate": None,
+        "predecessor": {"host": "vps-hub", "server_id": "srv_VPS", "agent_id": A},
+    }])
+    monkeypatch.setenv("ADE_FLEET_COORD_SOCK", str(sock_to_local))
+    done_b = tmp_path / "b.done"
+    done_b.write_text("done\n", encoding="utf-8")
+    Path(f"{done_b}.remote.json").write_text(json.dumps({"server_id": "srv_VPS"}), encoding="utf-8")
+    rc_b, res_b = cn_mod.lead_ack(
+        worker=A, msg_id="m-b", done=str(done_b), timeout=2.0,
+        paseo=paseo_bin, post_ack_timeout=0.0,
+    )
+    assert rc_b == 0 and res_b["routes"] == ["disk", "prompt"]
+    assert "remote_host" not in res_b and "remote_server" not in res_b
+
+
+def test_fable_wait_registered_server_redirect_and_id_mismatch(rsw, tmp_path, monkeypatch):
+    """Medium 3: fable-wait `--server` branch + refusal on ServerId/Id mismatch."""
+    fw_mod = _load_script("fable_wait_1575", "bin/fable-wait")
+    paseo_bin = str(rsw.bindir / "paseo")
+    rsw.live(**{A: transfer_source()})
+    remote_agents = json.dumps({VPS_ENDPOINT: {B: transfer_destination()}})
+    for k, v in {
+        **rsw.env,
+        "FAKE_NATIVE": "1",
+        "FAKE_REMOTE_AGENTS": remote_agents,
+        "ADE_LOCAL_SERVER_ID": "srv_BIGMAC",
+        "FABLE_WAIT_PASEO": paseo_bin,
+        "FABLE_WAIT_STATE_DIR": str(tmp_path / "fw-state"),
+    }.items():
+        monkeypatch.setenv(k, v)
+
+    gl = fw_mod.guarded_lead(A, [paseo_bin])
+    assert gl == (B, None)
+    assert gl.remote_server == "srv_VPS" and gl.remote_host is None
+
+    item = {"id": "fw-20261218T120000Z-abcdef", "lead": A, "title": "Check Fable", "kind": "deferred"}
+    report: dict = {"leads": {}}
+    rsw.log.unlink(missing_ok=True)
+    failed = fw_mod.send_to_leads([item], "wake1", report)
+    assert failed == 0
+    assert report["leads"][A]["status"] == "queued"
+    assert report["leads"][A]["sent_to"] == B
+    assert ["agent", "inspect", "--server", "srv_VPS", B, "--json"] in rsw.calls()
+    assert any(c[:9] == ["send", "--server", "srv_VPS", "--json", "--no-wait", "--behavior", "queue", "--", B] for c in rsw.sends())
+    assert not any("--host" in call for call in rsw.calls())
+
+    # If post-guard --server inspect returns a mismatched Id or ServerId, refuse and send nothing.
+    for mismatch in ({"FAKE_NATIVE_OBSERVED_ID": C}, {"FAKE_NATIVE_OBSERVED": "srv_WRONG"}):
+        rsw.log.unlink(missing_ok=True)
+        monkeypatch.setattr(fw_mod, "guarded_lead", lambda _lead, _p: fw_mod._GuardedLead(B, None, remote_server="srv_VPS"))
+        for mk, mv in mismatch.items():
+            monkeypatch.setenv(mk, mv)
+        bad_report: dict = {"leads": {}}
+        assert fw_mod.send_to_leads([item], "wake2", bad_report) == 1
+        assert bad_report["leads"][A]["status"] == "refused"
+        assert rsw.sends() == []
+        for mk in mismatch:
+            monkeypatch.delenv(mk, raising=False)
+
+
+def test_parse_paseo_command_handles_server_before_and_after_verb(rsw):
+    """Low 1: `--server` before the verb (`paseo --server S send T`) is recognized as a send."""
+    gate = _load_script("archived_send_gate_low1", "claude/hooks/archived_send_gate.py")
+
+    p1 = gate.parse_paseo_command(["--server", "srv_VPS", "send", A, "hi"], shell=False)
+    assert (p1.kind, p1.target_index, p1.server_id, p1.verb_index) == ("send", 3, "srv_VPS", 2)
+
+    p2 = gate.parse_paseo_command(["--server=srv_VPS", "send", A, "hi"], shell=False)
+    assert (p2.kind, p2.target_index, p2.server_id, p2.verb_index) == ("send", 2, "srv_VPS", 1)
+
+    p3 = gate.parse_paseo_command(["agent", "--server", "srv_VPS", "send", A, "hi"], shell=False)
+    assert (p3.kind, p3.target_index, p3.server_id, p3.verb_index) == ("send", 4, "srv_VPS", 3)
+
+    # End-to-end shim: `paseo --server srv_VPS send <archived A> hi` must be refused, not bypassed!
+    env = {"FAKE_NATIVE": "1", "FAKE_REMOTE_AGENTS": json.dumps({VPS_ENDPOINT: {A: {"Archived": True}}})}
+    p_shim = rsw.run("--server", "srv_VPS", "send", "--behavior", "queue", A, "must refuse", env=env)
+    assert p_shim.returncode == guard.EXIT_REFUSED
+    assert rsw.sends() == []
+
+
+def test_fleet_redirect_without_target_server_id_strips_original_remote_route(rsw, lead_sock, monkeypatch):
+    """Low 2: a fleet redirect without `target_server_id` clears `--host`/`--server`/`PASEO_HOST`."""
+    rsw.live(**{A: True, B: False})
+    sock_no_srv = lead_sock([{
+        "repo": "djbclark-ade", "epoch": 30, "state": "active",
+        "owner": {"host": "bigmac", "agent_id": B},  # no server_id -> verified locally
+        "candidate": None,
+        "predecessor": {"host": "vps-hub", "server_id": "srv_VPS", "agent_id": A},
+    }])
+    env = {"ADE_FLEET_COORD_SOCK": str(sock_no_srv), "ADE_LOCAL_SERVER_ID": "srv_BIGMAC", "FAKE_NATIVE": "1"}
+
+    for argv, extra_env in (
+        (["--host", VPS_ENDPOINT, "send", "--behavior", "queue", A, "from host"], {}),
+        (["send", "--server", "srv_VPS", "--behavior", "queue", A, "from server"], {}),
+        (["send", "--behavior", "queue", A, "from env"], {"PASEO_HOST": VPS_ENDPOINT}),
+    ):
+        rsw.log.unlink(missing_ok=True)
+        p = rsw.run(*argv, env={**env, **extra_env})
+        assert p.returncode == 0, p.stderr
+        assert rsw.sends() == [["send", "--behavior", "queue", B, argv[-1]]]
+        sent_recs = [json.loads(line) for line in rsw.log.read_text().splitlines() if argv[-1] in line]
+        assert sent_recs[0]["host_env"] is None
+
+    # completion-notice.guard_target also clears remote_host when fleet redirect has no target_server_id.
+    cn_mod = _load_script("completion_notice_low2", "bin/completion-notice")
+    for k, v in {**rsw.env, **env}.items():
+        monkeypatch.setenv(k, v)
+    g = cn_mod.guard_target(A, str(rsw.bindir / "paseo"), remote_host=VPS_ENDPOINT)
+    assert g == (B, None)
+    assert g.remote_host is None and g.remote_server is None
+
+
+def test_cli_endpoint_rejects_cleartext_ws_and_tcp_schemes(rsw):
+    """Low 3: legacy route rejects clear-text `ws://` and `tcp://`, accepting only `wss://` and `ssh://`."""
+    assert guard.cli_endpoint("ws://vps.example:7263") is None
+    assert guard.cli_endpoint("tcp://vps.example:7263") is None
+    assert guard.cli_endpoint("wss://vps.example:7263") == "wss://vps.example:7263"
+    assert guard.cli_endpoint("ssh://vps.example:22") == "ssh://vps.example:22"
+    assert guard.cli_endpoint("ssh://alice@vps.example:22") == "ssh://alice@vps.example:22"
+
+    rsw.live(**{A: transfer_source()})
+    cleartext_hosts = json.dumps([
+        {"targetDescription": "ws://vps.example:7263", "serverId": "srv_VPS", "status": "online", "enabled": True},
+    ])
+    p = rsw.run("send", "--behavior", "queue", A, "no cleartext", env={
+        "FAKE_HOSTS": cleartext_hosts,
+        "FAKE_REMOTE_AGENTS": json.dumps({"ws://vps.example:7263": {B: transfer_destination()}}),
+    })
+    assert p.returncode == guard.EXIT_REFUSED
+    assert rsw.sends() == []
+
+
+def test_verify_fleet_redirect_catches_unexpected_exception_and_completion_notice_fails_closed(rsw, lead_sock, monkeypatch):
+    """Low 4: unexpected exception inside `_verify_fleet_redirect` fails closed instead of reaching completion-notice."""
+    rsw.live(**{A: True, B: False})
+    sock = lead_sock([{
+        "repo": "djbclark-ade", "epoch": 31, "state": "active",
+        "owner": {"host": "vps-hub", "server_id": "srv_VPS", "agent_id": B},
+        "candidate": None,
+        "predecessor": {"host": "bigmac", "server_id": "srv_BIGMAC", "agent_id": A},
+    }])
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("unexpected verify crash")
+
+    monkeypatch.setattr(guard, "_inspect_remote", boom)
+    d = guard._verify_fleet_redirect(
+        guard.Decision(guard.REDIRECT, B, "moved", target_server_id="srv_VPS"),
+        paseo=str(rsw.bindir / "paseo"),
+        env={**rsw.env, "ADE_LOCAL_SERVER_ID": "srv_BIGMAC"},
+    )
+    assert d.action == guard.REFUSE and "RuntimeError" in d.reason
+
+    # completion-notice.guard_target MUST block (never fail open) when _verify_fleet_redirect hits RuntimeError.
+    cn_mod = _load_script("completion_notice_low4", "bin/completion-notice")
+    for k, v in {**rsw.env, "ADE_FLEET_COORD_SOCK": str(sock), "ADE_LOCAL_SERVER_ID": "srv_BIGMAC"}.items():
+        monkeypatch.setenv(k, v)
+    target, blocked = cn_mod.guard_target(A, str(rsw.bindir / "paseo"))
+    assert target == A and blocked is not None and "RuntimeError" in blocked
+
+
+def test_transfer_refusal_states_no_operator_override_applies(rsw, monkeypatch):
+    """Low 5: transfer refusal explicitly states that no operator override applies."""
+    rsw.live(**{A: transfer_source(archived=False)})
+    env = {
+        "FAKE_NATIVE": "1",
+        "FAKE_REMOTE_AGENTS": json.dumps({VPS_ENDPOINT: {B: transfer_destination()}}),
+        guard.ALLOW_ENV: A,
+    }
+    for k, v in {**rsw.env, **env}.items():
+        monkeypatch.setenv(k, v)
+    d = guard.guard(A, paseo=str(rsw.bindir / "paseo"), env={**rsw.env, **env}, fleet_leads=[])
+    assert d.action == guard.REFUSE
+    assert "no operator override" in d.reason.lower()
+
+    p = rsw.run("send", "--behavior", "queue", A, "no override", env=env)
+    assert p.returncode == guard.EXIT_REFUSED
+    assert "no operator override" in p.stderr.lower()
+    assert "transferred agent" in p.stderr.lower()
+
+
+def test_shim_redirect_inserts_flags_after_parsed_send_verb_not_option_value(rsw):
+    """Low 6: shim uses parser's verb index instead of `args.index('send')`."""
+    rsw.live(**{A: transfer_source()})
+    remote_agents = json.dumps({VPS_ENDPOINT: {B: transfer_destination()}})
+
+    # Legacy route: `--format send` precedes verb `send`.
+    p_leg = rsw.run("--format", "send", "send", A, "hello", env={"FAKE_REMOTE_AGENTS": remote_agents})
+    assert p_leg.returncode == 0, p_leg.stderr
+    assert rsw.sends() == [["--host", VPS_ENDPOINT, "--format", "send", "send", "--behavior", "queue", B, "hello"]]
+
+    # Native route: `--format send` precedes verb `send`.
+    rsw.log.unlink(missing_ok=True)
+    p_nat = rsw.run("--format", "send", "send", A, "hello", env={"FAKE_NATIVE": "1", "FAKE_REMOTE_AGENTS": remote_agents})
+    assert p_nat.returncode == 0, p_nat.stderr
+    assert rsw.sends() == [["--format", "send", "send", "--server", "srv_VPS", "--behavior", "queue", B, "hello"]]
+
+
+def test_hook_and_shim_agree_on_enrolled_uuid_under_server_flag(rsw, monkeypatch):
+    """Low 8a: hook (`paseo='paseo'`, daemon mode) and shim (`paseo=real`, cli mode) treat an enrolled UUID identically under `--server`."""
+    from types import SimpleNamespace
+
+    fake_coord = SimpleNamespace(
+        message_owner=lambda target: A if target == A else None,
+        message_owner_address=lambda target: {"agent": A, "server": "srv_VPS"} if target == A else None,
+    )
+    monkeypatch.setattr(guard, "_coord", lambda: fake_coord)
+    monkeypatch.setattr(guard, "_local_server_id", lambda *_a, **_k: "srv_BIGMAC")
+
+    paseo_bin = str(rsw.bindir / "paseo")
+    rsw.live()
+    # Remove ADE_PASEO_TRANSPORT so the hook path genuinely runs with transport_mode == "daemon".
+    base_env = {
+        k: v for k, v in rsw.env.items() if k != "ADE_PASEO_TRANSPORT"
+    }
+    base_env.update({
+        "FAKE_NATIVE": "1",
+        "FAKE_REMOTE_AGENTS": json.dumps({VPS_ENDPOINT: {A: {"Archived": False, "Status": "idle"}}}),
+        "ADE_LOCAL_SERVER_ID": "srv_BIGMAC",
+    })
+
+    # Matching `--server srv_VPS`: BOTH hook (default daemon mode paseo="paseo") and shim (cli path) PASS!
+    d_hook_ok = guard.guard(A, paseo="paseo", cli_paseo=paseo_bin, env=base_env, remote_server="srv_VPS", fleet_leads=[])
+    d_shim_ok = guard.guard(A, paseo=paseo_bin, cli_paseo=paseo_bin, env=base_env, remote_server="srv_VPS", fleet_leads=[])
+    assert d_hook_ok.action == guard.PASS and d_shim_ok.action == guard.PASS
+
+    # Wrong `--server srv_OTHER`: BOTH hook and shim REFUSE naming srv_VPS!
+    d_hook_bad = guard.guard(A, paseo="paseo", cli_paseo=paseo_bin, env=base_env, remote_server="srv_OTHER", fleet_leads=[])
+    d_shim_bad = guard.guard(A, paseo=paseo_bin, cli_paseo=paseo_bin, env=base_env, remote_server="srv_OTHER", fleet_leads=[])
+    assert d_hook_bad.action == guard.REFUSE and d_hook_bad.server_id == "srv_VPS"
+    assert d_shim_bad.action == guard.REFUSE and d_shim_bad.server_id == "srv_VPS"
+
+    # Without `--server`: hook (daemon mode) REFUSES naming srv_VPS!
+    d_hook_no_srv = guard.guard(A, paseo="paseo", cli_paseo=paseo_bin, env=base_env, fleet_leads=[])
+    assert d_hook_no_srv.action == guard.REFUSE and d_hook_no_srv.server_id == "srv_VPS"
+
+
+def test_unknown_uuid_skips_local_and_probes_remote_servers_concurrently(rsw, monkeypatch):
+    """Low 8b: unknown-UUID lookup skips local server and probes remaining registered servers concurrently."""
+    import threading
+
+    defaults = {VPS_ENDPOINT: "srv_VPS", OTHER_ENDPOINT: "srv_OTHER", MAC_ENDPOINT: "srv_BIGMAC"}
+    probed: list[str] = []
+    barrier = threading.Barrier(2, timeout=2.0)
+
+    def fake_inspect_remote(_paseo, server, _ident, _env, _endpoints=None, **_kw):
+        probed.append(server)
+        barrier.wait()  # Raises BrokenBarrierError if servers are probed serially!
+        return None, None, True
+
+    monkeypatch.setattr(guard, "_inspect_remote", fake_inspect_remote)
+    paseo_bin = str(rsw.bindir / "paseo")
+    env = {
+        **rsw.env,
+        "ADE_LOCAL_SERVER_ID": "srv_BIGMAC",
+        "FAKE_DEFAULTS": json.dumps(defaults),
+    }
+    res = guard._find_remote_transfer(A, paseo=paseo_bin, env=env, fleet_leads=[])
+    assert res is None
+    assert set(probed) == {"srv_VPS", "srv_OTHER"}
+    assert "srv_BIGMAC" not in probed
+

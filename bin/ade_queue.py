@@ -27,8 +27,9 @@ different items), so the directory is part of the identity and numbers stay as t
 `id` is digits with an optional lowercase letter (`147`, `0a`) and must equal the file name's prefix. `status` must agree
 with the directory: carried=open, stale=stale, closed=closed, done=done. `order` is an integer, default 0 (omit it).
 Lists are written in flow style (`[]`,
-`["a", "b"]`); a key outside id/status/files/deps is an error, so a typo is caught. The body starts after the closing `---`;
-rendered, the item is `<id>. <body>`. A body line at column 0 must not look like an item number or a heading.
+`["a", "b"]`); a key outside id/status/order/files/deps is an error, so a typo is caught. The body starts after the closing
+`---`; rendered, the item is `<id>. <body>`. A body has no blank lines, no `---` lines, no unindented continuation lines,
+and no line at column 0 that looks like an item number or a heading.
 
 Render order: by `order` (lowest first, default 0), and within equal `order` by number: Carried newest first (the order the
 file always claimed), every other section oldest first. A new item has no `order`, so it lands at the top of Carried. `order`
@@ -58,6 +59,7 @@ import argparse
 import difflib
 import os
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -193,13 +195,22 @@ def check_body(body: str, where: str) -> list[str]:
     problems: list[str] = []
     if not body.strip():
         return ["%s: empty body" % where]
-    if ITEM_LINE_RE.match(body.split("\n", 1)[0]):
+    lines = body.split("\n")
+    if ITEM_LINE_RE.match(lines[0]):
         problems.append("%s: the body must not start with its own item number (it is added on render)" % where)
-    for n, line in enumerate(body.split("\n"), 1):
+    for n, line in enumerate(lines, 1):
+        if not line.strip():
+            problems.append("%s: body line %d is blank (an item body is one paragraph with no blank lines)" % (where, n))
+            continue
+        if line.strip() == "---":
+            problems.append("%s: body line %d is a `---` line (not allowed in an item body)" % (where, n))
+            continue
         if n > 1 and ITEM_LINE_RE.match(line):
             problems.append("%s: body line %d at column 0 looks like another item number" % (where, n))
-        if re.match(r"^#{1,6} ", line):
+        elif re.match(r"^#{1,6} ", line):
             problems.append("%s: body line %d at column 0 looks like a heading" % (where, n))
+        elif n > 1 and line[0] not in " \t":
+            problems.append("%s: body line %d is not indented (continuation lines must start with a space or tab)" % (where, n))
     return problems
 
 
@@ -212,46 +223,63 @@ def queue_dir(repo: Path) -> Path:
 
 
 def read_text(path: Path) -> str:
-    return path.read_text(encoding="utf-8")
+    fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(fd, "r", encoding="utf-8") as fh:
+        return fh.read()
 
 
 def load(repo: Path) -> tuple[str, dict[str, str], dict[str, list[Item]]]:
     """Return (header, section texts, items by section), validated. Raises QueueError with every problem."""
+    docs_dir = repo / "docs"
     qd = queue_dir(repo)
     problems: list[str] = []
-    if qd.is_symlink() or (repo / "docs").is_symlink():
+    if docs_dir.is_symlink():
+        raise QueueError(["%s: a symlink (not followed)" % docs_dir])
+    if qd.is_symlink():
         raise QueueError(["%s: a symlink (not followed)" % qd])
     if not qd.is_dir():
         raise QueueError(["%s: no such directory" % qd])
     header_path = qd / "_header.md"
     header = ""
-    if header_path.is_file() and not header_path.is_symlink():
+    if header_path.is_symlink():
+        problems.append("docs/queue.d/_header.md: a symlink (not followed)")
+    elif header_path.is_file():
         try:
             header = read_text(header_path).strip("\n")
         except (OSError, UnicodeDecodeError) as e:
             problems.append("docs/queue.d/_header.md: unreadable (%s)" % e)
     else:
-        problems.append("docs/queue.d/_header.md: missing (or a symlink, which is not followed)")
+        problems.append("docs/queue.d/_header.md: missing")
+    symlinked_entries: set[str] = set()
     for entry in sorted(qd.iterdir()):
+        if entry.name == "_header.md":
+            continue
         if entry.name.startswith(".") and not entry.name.endswith(".md"):
             continue                                   # .DS_Store, editor swap files (a hidden .md is still reported)
         if entry.is_symlink():
+            symlinked_entries.add(entry.name)
             problems.append("docs/queue.d/%s: a symlink (not followed; fragments are regular files)" % entry.name)
         elif entry.is_dir():
             if entry.name not in SECTIONS:
                 problems.append("docs/queue.d/%s: not a section directory (one of %s)" % (entry.name, ", ".join(SECTIONS)))
-        elif entry.name not in ("_header.md", "README.md"):
+        elif entry.name != "README.md":
             problems.append("docs/queue.d/%s: stray file (fragments live in a section directory)" % entry.name)
     texts: dict[str, str] = {}
     items: dict[str, list[Item]] = {}
     for sec in SECTIONS:
         sdir = qd / sec
         items[sec] = []
+        if sdir.is_symlink():
+            if sec not in symlinked_entries:
+                problems.append("docs/queue.d/%s: a symlink (not followed)" % sec)
+            continue
         if not sdir.is_dir():
             problems.append("docs/queue.d/%s: missing section directory" % sec)
             continue
         sp = sdir / "_section.md"
-        if sp.is_file() and not sp.is_symlink():
+        if sp.is_symlink():
+            problems.append("docs/queue.d/%s/_section.md: a symlink (not followed)" % sec)
+        elif sp.is_file():
             try:
                 texts[sec] = read_text(sp).strip("\n")
             except (OSError, UnicodeDecodeError) as e:
@@ -346,14 +374,17 @@ def render(header: str, texts: dict[str, str], items: dict[str, list[Item]]) -> 
 # ------------------------------------------------------------------------------------------------
 
 def atomic_write(path: Path, text: str) -> None:
+    try:
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode):
+            raise OSError("%s is a symlink (not followed)" % path)
+        mode = st.st_mode & 0o777
+    except FileNotFoundError:
+        mode = 0o644                               # mkstemp makes 0600; a generated doc is world-readable like its siblings
     fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(text)
-        try:
-            mode = path.stat().st_mode & 0o777
-        except OSError:
-            mode = 0o644                               # mkstemp makes 0600; a generated doc is world-readable like its siblings
         os.chmod(tmp, mode)
         os.replace(tmp, str(path))
     except BaseException:
@@ -547,12 +578,25 @@ def assign_orders(sec: str, ids: Sequence[str]) -> dict[str, int]:
 def write_fragment(path: Path, sec: str, id_: str, body: str, order: int = 0) -> None:
     extra = "order: %d\n" % order if order else ""
     text = "---\nid: %s\nstatus: %s\n%s---\n%s\n" % (id_, STATUS_OF[sec], extra, body)
-    path.write_text(text, encoding="utf-8")
+    atomic_write(path, text)
 
 
 def cmd_split(repo: Path, source: str | None, suffix_dups: bool = False) -> int:
-    src = Path(source) if source else repo / "docs" / "queue.md"
+    docs_dir = repo / "docs"
+    src = Path(source) if source else docs_dir / "queue.md"
     qd = queue_dir(repo)
+    if docs_dir.is_symlink():
+        print("ade-queue: %s is a symlink (not followed)" % docs_dir, file=sys.stderr)
+        return EXIT_USAGE
+    if qd.is_symlink():
+        print("ade-queue: %s is a symlink (not followed)" % qd, file=sys.stderr)
+        return EXIT_USAGE
+    if src.is_symlink():
+        print("ade-queue: %s is a symlink; replace it with a regular file (not followed)" % src, file=sys.stderr)
+        return EXIT_USAGE
+    if qd.exists() and not qd.is_dir():
+        print("ade-queue: %s is not a directory" % qd, file=sys.stderr)
+        return EXIT_USAGE
     if qd.is_dir() and any(p.name not in ("README.md",) for p in qd.iterdir()):
         print("ade-queue: %s already holds fragments; split is a one-off migration" % qd, file=sys.stderr)
         return EXIT_BAD
@@ -566,13 +610,21 @@ def cmd_split(repo: Path, source: str | None, suffix_dups: bool = False) -> int:
         for p in e.problems:
             print("ade-queue: " + p, file=sys.stderr)
         return EXIT_BAD
+    body_problems: list[str] = []
+    for sec in SECTIONS:
+        for id_, body in items[sec]:
+            body_problems.extend(check_body(body, "%s item %s" % (sec, id_)))
+    if body_problems:
+        for p in body_problems:
+            print("ade-queue: " + p, file=sys.stderr)
+        return EXIT_BAD
     qd.mkdir(parents=True, exist_ok=True)
-    (qd / "_header.md").write_text(header + "\n", encoding="utf-8")
+    atomic_write(qd / "_header.md", header + "\n")
     count = 0
     for sec in SECTIONS:
         sdir = qd / sec
         sdir.mkdir(exist_ok=True)
-        (sdir / "_section.md").write_text(texts[sec] + "\n", encoding="utf-8")
+        atomic_write(sdir / "_section.md", texts[sec] + "\n")
         orders = assign_orders(sec, [i for i, _ in items[sec]])
         for id_, body in items[sec]:
             write_fragment(sdir / ("%s-%s.md" % (id_, slugify(body))), sec, id_, body, orders.get(id_, 0))
@@ -645,8 +697,12 @@ def cmd_new(repo: Path, text: str, slug: str | None, sec: str) -> int:
     if not SLUG_RE.match(slug) or len(slug) > 80:
         print("ade-queue: --slug must be lowercase letters, digits and hyphens", file=sys.stderr)
         return EXIT_USAGE
+    target = repo / "docs" / "queue.md"
+    if target.is_symlink():
+        print("ade-queue: %s is a symlink; replace it with a regular file (not followed)" % target, file=sys.stderr)
+        return EXIT_USAGE
     path = queue_dir(repo) / sec / ("%s-%s.md" % (next_id, slug))
-    if path.exists():
+    if path.exists() or path.is_symlink():
         print("ade-queue: %s exists" % path, file=sys.stderr)
         return EXIT_BAD
     write_fragment(path, sec, next_id, body)

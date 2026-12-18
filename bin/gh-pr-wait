@@ -51,18 +51,21 @@ Operational invariants:
     deleting; that check-then-delete sequence is non-atomic (a closed PR could be reopened
     in the brief window before delete).
 
-Runner capacity (`--for checks`, bin/gh_pr_infra.py, issue #1144; reruns and cancels only in djbclark/ and frdminc/):
+Runner capacity & check-wait classification (`--for checks`, bin/gh_pr_infra.py, issues #1144, #1270; reruns and cancels only in djbclark/ and frdminc/):
   - Every failed job never got a runner (zero steps and the acquisition annotation): the failed jobs are rerun once
     (run attempt 1 only; `--no-auto-rerun` turns this off), then the verdict is `infra_not_acquired` (exit 1), not
     `checks_failed`.
-  - If every pending check was unstarted in the last rollup, the legacy timeout reason is
-    `timeout_queued_runner_capacity` (exit 8). Neither that reason nor the runner_queue
-    observation establishes that runner capacity caused the wait.
-  - Check timeouts include `last_observed_check_state` for the returned head: runner_queue,
-    checks_in_progress, adversary_marker_pending, or unknown. The marker label requires an
-    explicit pending status in that rollup. ADE's normal adversary marker posts terminal
-    success or failure only, so its absence does not establish a marker wait. These are
-    observations, not fresh reads or merge verdicts. The timeout code and reason are unchanged.
+  - If every pending check or unregistered same-head workflow run was unstarted in the last observation, the legacy
+    timeout reason is `timeout_queued_runner_capacity` (exit 8). Neither that reason nor the runner_queue observation
+    establishes that runner capacity caused the wait, and healthy active tests never trigger runner fallback.
+  - Check timeouts include `last_observed_check_state` (`runner_queue`, `checks_in_progress`,
+    `adversary_marker_pending`, or `unknown`) and all `--for checks` JSON results include bounded structured status:
+    `classification` (`active_timeout`, `queued_timeout`, `mixed_active_queued_timeout`, `terminal_failure`,
+    `marker_pending`, `unknown_metadata`, `checks_passed`, `infra_not_acquired`, `pr_closed`, `pr_merged`),
+    `check_breakdown` (active/queued/marker/unknown/workflow-run counts), `resumable` (true on healthy resumable
+    timeouts so leads can continue another wait slice), and validated same-repo `run_url` / `check_urls` (capped at 5).
+    The marker label requires an explicit pending `adversary-marker` StatusContext with CI otherwise green. These are
+    bounded observations, never merge verdicts, and stale heads, empty rollups, or timeouts never declare pass.
   - While checks are pending, `queued` pull_request runs of older heads of this PR, with no job started, are cancelled
     (`--no-cancel-superseded` turns this off); in-progress work is never cancelled.
 
@@ -1140,6 +1143,9 @@ class EvalDecision:
         default_factory=lambda: {"total": 0, "passed": 0, "failed": 0, "pending": 0}
     )
     active_workflow_runs: int = 0
+    active_workflow_runs_detail: tuple[tuple[int, str], ...] = ()
+    unresolved_fail_runs: tuple[tuple[int, str], ...] = ()
+    infra_run_ids: tuple[int, ...] = ()
 
 
 def evaluate_pr(
@@ -1303,35 +1309,219 @@ def _apply_infra_policy(
     log(f"infra_not_acquired: runs {', '.join(str(r) for r, _ in runs)} got no runner (no test ran); "
         f"{gh_pr_infra.FALLBACK_HINT}")
     return EvalDecision(
-        done=True, ok=False, exit_code=EXIT_FAIL, reason="infra_not_acquired", checks_summary=dec.checks_summary
+        done=True,
+        ok=False,
+        exit_code=EXIT_FAIL,
+        reason="infra_not_acquired",
+        checks_summary=dec.checks_summary,
+        infra_run_ids=tuple(r for r, _ in runs),
     )
 
 
-def _timeout_details(for_mode: str, pr: dict[str, Any], log_fn) -> tuple[str, str | None]:
-    """Return the legacy timeout reason and a display-only check observation."""
+def _timeout_details(
+    for_mode: str,
+    pr: dict[str, Any],
+    log_fn,
+    *,
+    active_workflow_runs: tuple[tuple[int, str], ...] = (),
+    unresolved_fail_runs: tuple[tuple[int, str], ...] = (),
+) -> tuple[str, str | None]:
+    """Return the legacy timeout reason and display-only check observation."""
     if for_mode != "checks":
         return "timeout", None
-    summary, valid, tuples = summarize_checks(pr)
-    if not valid or summary["failed"]:
-        return "timeout", "unknown"
+    _, valid, tuples = summarize_checks(pr)
+    info = gh_pr_infra.classify_check_wait(
+        tuples,
+        rollup_valid=valid,
+        pr_state=pr_state_name(pr),
+        head_sha=str(pr.get("headRefOid") or ""),
+        reason="timeout",
+        active_workflow_runs=active_workflow_runs,
+        unresolved_fail_runs=unresolved_fail_runs,
+    )
+    if info["queue_log_count"] > 0 and log_fn:
+        log_fn(
+            f"queue observation: {info['queue_log_count']} pending {info['queue_log_unit']} "
+            "had not started in the last observed snapshot"
+        )
+    return info["legacy_reason"], info["last_observed_check_state"]
 
-    head = pr.get("headRefOid")
-    has_head = pr_state_name(pr) == "OPEN" and isinstance(head, str) and bool(HEAD_SHA_RE.fullmatch(head))
-    only, n = gh_pr_infra.queued_only(tuples)
-    if only:
-        log_fn(f"queue observation: {n} pending check(s) had not started in the last observed snapshot")
-        return "timeout_queued_runner_capacity", "runner_queue" if has_head else "unknown"
-    if not has_head:
-        return "timeout", "unknown"
 
-    if any(kind == "CheckRun" and state == "IN_PROGRESS" for kind, _, state, _ in tuples):
-        return "timeout", "checks_in_progress"
-    if summary["pending"] == 1 and any(
-        kind == "StatusContext" and name == "adversary-marker" and state in STATUS_PENDING_STATES
-        for kind, name, state, _ in tuples
+def collect_check_urls(
+    pr: dict[str, Any],
+    pr_ref: PRRef,
+    *,
+    classification: str,
+    active_workflow_runs: tuple[tuple[int, str], ...] = (),
+    unresolved_fail_runs: tuple[tuple[int, str], ...] = (),
+    infra_run_ids: tuple[int, ...] = (),
+) -> tuple[str | None, list[str]]:
+    """Collect bounded, validated same-repo run/check URLs prioritized by wait classification."""
+    if classification in (
+        gh_pr_infra.CLASSIFICATION_UNKNOWN_METADATA,
+        gh_pr_infra.CLASSIFICATION_CHECKS_PASSED,
+        "pr_closed",
+        "pr_merged",
     ):
-        return "timeout", "adversary_marker_pending"
-    return "timeout", "unknown"
+        return None, []
+
+    failed_urls: list[str] = []
+    active_urls: list[str] = []
+    queued_urls: list[str] = []
+    marker_urls: list[str] = []
+
+    rollup = pr.get("statusCheckRollup")
+    if isinstance(rollup, list):
+        for entry in rollup:
+            if not isinstance(entry, dict):
+                continue
+            typename = entry.get("__typename")
+            tname = typename if isinstance(typename, str) else ""
+            is_status_ctx = tname == "StatusContext" or ("context" in entry and "status" not in entry)
+            if is_status_ctx:
+                raw_url = entry.get("targetUrl") or entry.get("detailsUrl")
+                url = gh_pr_infra.sanitize_same_repo_url(raw_url, pr_ref)
+                if not url:
+                    continue
+                st_raw = entry.get("state")
+                st = st_raw.strip().upper() if isinstance(st_raw, str) else ""
+                ctx_name = str(entry.get("context") or "")
+                if st in STATUS_PENDING_STATES:
+                    if ctx_name == "adversary-marker":
+                        marker_urls.append(url)
+                elif st not in STATUS_PASS_STATES:
+                    failed_urls.append(url)
+            else:
+                raw_url = entry.get("detailsUrl") or entry.get("html_url")
+                url = gh_pr_infra.sanitize_same_repo_url(raw_url, pr_ref)
+                if not url:
+                    continue
+                st_raw = entry.get("status")
+                status = st_raw.strip().upper() if isinstance(st_raw, str) else ""
+                conc_raw = entry.get("conclusion")
+                conclusion = conc_raw.strip().upper() if isinstance(conc_raw, str) else ""
+                if status != "COMPLETED":
+                    st_l = status.lower()
+                    if st_l in gh_pr_infra.ACTIVE_STATUSES:
+                        active_urls.append(url)
+                    elif st_l in gh_pr_infra.QUEUED_STATUSES:
+                        queued_urls.append(url)
+                elif conclusion not in CHECK_PASS_CONCLUSIONS:
+                    failed_urls.append(url)
+
+    wf_fail_urls = [
+        u for rid, _ in unresolved_fail_runs if (u := gh_pr_infra.workflow_run_url(pr_ref, rid))
+    ]
+    wf_infra_urls = [
+        u for rid in infra_run_ids if (u := gh_pr_infra.workflow_run_url(pr_ref, rid))
+    ]
+    wf_active_urls = [
+        u
+        for rid, st in active_workflow_runs
+        if str(st or "").strip().lower() in gh_pr_infra.ACTIVE_STATUSES
+        and (u := gh_pr_infra.workflow_run_url(pr_ref, rid))
+    ]
+    wf_queued_urls = [
+        u
+        for rid, st in active_workflow_runs
+        if str(st or "").strip().lower() in gh_pr_infra.QUEUED_STATUSES
+        and (u := gh_pr_infra.workflow_run_url(pr_ref, rid))
+    ]
+
+    if classification == gh_pr_infra.CLASSIFICATION_TERMINAL_FAILURE:
+        candidates = failed_urls + wf_fail_urls
+    elif classification == gh_pr_infra.CLASSIFICATION_INFRA_NOT_ACQUIRED:
+        candidates = wf_infra_urls + failed_urls
+    elif classification == gh_pr_infra.CLASSIFICATION_ACTIVE_TIMEOUT:
+        candidates = active_urls + wf_active_urls
+    elif classification == gh_pr_infra.CLASSIFICATION_MIXED_ACTIVE_QUEUED_TIMEOUT:
+        candidates = active_urls + wf_active_urls + queued_urls + wf_queued_urls
+    elif classification == gh_pr_infra.CLASSIFICATION_QUEUED_TIMEOUT:
+        candidates = queued_urls + wf_queued_urls
+    elif classification == gh_pr_infra.CLASSIFICATION_MARKER_PENDING:
+        candidates = marker_urls
+    else:
+        candidates = []
+
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for u in candidates:
+        if u not in seen:
+            seen.add(u)
+            deduped.append(u)
+            if len(deduped) >= gh_pr_infra.MAX_STATUS_URLS:
+                break
+    return (deduped[0] if deduped else None), deduped
+
+
+def _apply_checks_status(
+    res: dict[str, Any],
+    pr_ref: PRRef,
+    for_mode: str,
+    last_pr: dict[str, Any],
+    last_dec: EvalDecision | None,
+    reason: str,
+    log_fn,
+) -> None:
+    """Populate legacy timeout fields and bounded #1270 structured status on `--for checks` results."""
+    if for_mode != "checks":
+        return
+    _, valid, tuples = summarize_checks(last_pr)
+    active_wf = last_dec.active_workflow_runs_detail if last_dec is not None else ()
+    fail_wf = last_dec.unresolved_fail_runs if last_dec is not None else ()
+    infra_ids = last_dec.infra_run_ids if last_dec is not None else ()
+    info = gh_pr_infra.classify_check_wait(
+        tuples,
+        rollup_valid=valid,
+        pr_state=pr_state_name(last_pr),
+        head_sha=str(last_pr.get("headRefOid") or ""),
+        reason=reason,
+        active_workflow_runs=active_wf,
+        unresolved_fail_runs=fail_wf,
+    )
+    if reason == "timeout" and info["queue_log_count"] > 0 and log_fn:
+        log_fn(
+            f"queue observation: {info['queue_log_count']} pending {info['queue_log_unit']} "
+            "had not started in the last observed snapshot"
+        )
+    res["reason"] = info["legacy_reason"]
+    if info["last_observed_check_state"] is not None:
+        res["last_observed_check_state"] = info["last_observed_check_state"]
+    res["classification"] = info["classification"]
+    res["check_breakdown"] = info["check_breakdown"]
+    res["resumable"] = info["resumable"]
+    run_url, check_urls = collect_check_urls(
+        last_pr,
+        pr_ref,
+        classification=info["classification"],
+        active_workflow_runs=active_wf,
+        unresolved_fail_runs=fail_wf,
+        infra_run_ids=infra_ids,
+    )
+    res["run_url"] = run_url
+    res["check_urls"] = check_urls
+
+
+def _merge_last_dec(
+    prev_pr: dict[str, Any],
+    prev_dec: EvalDecision | None,
+    eff_pr: dict[str, Any],
+    dec: EvalDecision,
+    deadline_mono: float,
+) -> EvalDecision:
+    """Keep the previous same-head workflow observation if the current re-read was cut off by the wait deadline."""
+    if prev_dec is None or dec.active_workflow_runs_detail or dec.unresolved_fail_runs:
+        return dec
+    cut_off = dec.reason == "checks_workflow_runs_timeout" or (
+        dec.reason == "checks_workflow_runs_error" and time.monotonic() >= deadline_mono
+    )
+    if not cut_off:
+        return dec
+    prev_head = str(prev_pr.get("headRefOid") or "").strip().lower()
+    cur_head = str(eff_pr.get("headRefOid") or "").strip().lower()
+    if prev_head and prev_head == cur_head:
+        return prev_dec
+    return dec
 
 
 def _evaluate_with_workflow_runs(
@@ -1360,11 +1550,11 @@ def _evaluate_core(
     event_review_ids: set[str] | None = None,
     log_fn=None,
 ) -> tuple[EvalDecision, dict[str, Any], bool]:
-    """Evaluate PR state and, before returning `checks_passed`, cross-check active Actions workflow runs.
+    """Evaluate PR state and cross-check active Actions workflow runs before passing or on empty rollups.
 
     Returns (decision, effective_pr_data, is_rate_limited). Only queries `actions/runs` when
-    `statusCheckRollup` already looks all-green, keeping API use minimal during normal pending ticks.
-    Logs only numeric run IDs and allowlisted statuses (never untrusted workflow names).
+    `statusCheckRollup` is empty or already looks all-green, keeping API use minimal during normal
+    pending ticks. Logs only numeric run IDs and allowlisted statuses (never untrusted workflow names).
     If a previously active or non-passing completed run is seen on the head SHA, reconciles
     against a fresh `fetch_pr_state` read before allowing `checks_passed`.
     """
@@ -1374,6 +1564,96 @@ def _evaluate_core(
         event_review_ids=event_review_ids,
         log_fn=log_fn,
     )
+    hard_fail_conclusions = frozenset({"FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED"})
+
+    if ev_state.for_mode == "checks" and dec.reason == "checks_pending_empty":
+        head = str(pr_data.get("headRefOid") or "").strip()
+        if HEAD_SHA_RE.fullmatch(head):
+            t_runs = call_timeout(deadline_mono)
+            if t_runs is None:
+                return (
+                    EvalDecision(
+                        done=False,
+                        reason="checks_workflow_runs_timeout",
+                        checks_summary=dec.checks_summary,
+                    ),
+                    pr_data,
+                    False,
+                )
+            snap, runs_err, rl = fetch_active_workflow_runs(pr_ref, head, timeout=t_runs)
+            if runs_err is not None or snap is None:
+                if log_fn:
+                    log_fn(f"warning: {runs_err}; continuing wait (fail-closed)")
+                return (
+                    EvalDecision(
+                        done=False,
+                        reason="checks_workflow_runs_error",
+                        checks_summary=dec.checks_summary,
+                    ),
+                    pr_data,
+                    rl,
+                )
+            head_lc = head.lower()
+            snap_hard_fails = [(rid, conc) for rid, conc in snap.completed if conc in hard_fail_conclusions]
+            if snap_hard_fails:
+                ev_state.seen_unresolved_fail_ids.setdefault(head_lc, set()).update(
+                    rid for rid, _ in snap_hard_fails
+                )
+            if any(conc == "STARTUP_FAILURE" for _, conc in snap_hard_fails):
+                return (
+                    EvalDecision(
+                        done=True,
+                        ok=False,
+                        exit_code=EXIT_FAIL,
+                        reason="checks_failed",
+                        checks_summary=dec.checks_summary,
+                        unresolved_fail_runs=tuple(snap_hard_fails),
+                    ),
+                    pr_data,
+                    False,
+                )
+            if snap.active:
+                seen_for_head = ev_state.seen_active_run_ids.setdefault(head_lc, set())
+                for rid, _ in snap.active:
+                    seen_for_head.add(rid)
+                shown = ", ".join(
+                    f"run {rid}={st}" for rid, st in snap.active[:MAX_WORKFLOW_RUN_LOG_ITEMS]
+                )
+                if len(snap.active) > MAX_WORKFLOW_RUN_LOG_ITEMS:
+                    shown += f", +{len(snap.active) - MAX_WORKFLOW_RUN_LOG_ITEMS} more"
+                sig = f"empty:{head_lc}:{len(snap.active)}:{shown}"
+                if log_fn and ev_state.noted_active_runs_sig != sig:
+                    ev_state.noted_active_runs_sig = sig
+                    log_fn(
+                        f"checks_pending_workflow_runs: statusCheckRollup is empty while {len(snap.active)} "
+                        f"Actions workflow run(s) are active on head {head[:12] or 'unknown'} "
+                        f"({shown}); continuing wait"
+                    )
+                return (
+                    EvalDecision(
+                        done=False,
+                        reason="checks_pending_workflow_runs",
+                        checks_summary=dec.checks_summary,
+                        active_workflow_runs=len(snap.active),
+                        active_workflow_runs_detail=tuple(snap.active),
+                        unresolved_fail_runs=tuple(snap_hard_fails),
+                    ),
+                    pr_data,
+                    False,
+                )
+            if snap_hard_fails:
+                return (
+                    EvalDecision(
+                        done=False,
+                        reason="checks_pending_rollup_sync",
+                        checks_summary=dec.checks_summary,
+                        unresolved_fail_runs=tuple(snap_hard_fails),
+                    ),
+                    pr_data,
+                    False,
+                )
+        return dec, pr_data, False
+
     if not (ev_state.for_mode == "checks" and dec.done and dec.ok and dec.reason == "checks_passed"):
         return dec, pr_data, False
 
@@ -1400,12 +1680,13 @@ def _evaluate_core(
             pr_data,
             rl,
         )
-    hard_fail_conclusions = frozenset({"FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED"})
     # Record any observed hard-failure IDs immediately BEFORE any early wait return (active runs or
     # queued confirming checks), so a failure pushed onto page 2 on a later tick is never forgotten.
-    snap_hard_fails = [rid for rid, conc in snap.completed if conc in hard_fail_conclusions]
-    if snap_hard_fails:
-        ev_state.seen_unresolved_fail_ids.setdefault(head_lc, set()).update(snap_hard_fails)
+    snap_hard_fail_pairs = [(rid, conc) for rid, conc in snap.completed if conc in hard_fail_conclusions]
+    if snap_hard_fail_pairs:
+        ev_state.seen_unresolved_fail_ids.setdefault(head_lc, set()).update(
+            rid for rid, _ in snap_hard_fail_pairs
+        )
 
     if snap.active:
         # P2 guard: if a completed STARTUP_FAILURE is already observed on this same open head alongside
@@ -1418,6 +1699,7 @@ def _evaluate_core(
                     exit_code=EXIT_FAIL,
                     reason="checks_failed",
                     checks_summary=dec.checks_summary,
+                    unresolved_fail_runs=tuple(snap_hard_fail_pairs),
                 ),
                 pr_data,
                 False,
@@ -1444,6 +1726,8 @@ def _evaluate_core(
                 reason="checks_pending_workflow_runs",
                 checks_summary=dec.checks_summary,
                 active_workflow_runs=len(snap.active),
+                active_workflow_runs_detail=tuple(snap.active),
+                unresolved_fail_runs=tuple(snap_hard_fail_pairs),
             ),
             pr_data,
             False,
@@ -1481,6 +1765,7 @@ def _evaluate_core(
             else:
                 completed_list.append((rid, conc_one))
                 completed_ids.add(rid)
+        comp_hard_fails = [(rid, conc) for rid, conc in completed_list if conc in hard_fail_conclusions]
         if any(conc == "STARTUP_FAILURE" for _, conc in completed_list):
             return (
                 EvalDecision(
@@ -1489,6 +1774,7 @@ def _evaluate_core(
                     exit_code=EXIT_FAIL,
                     reason="checks_failed",
                     checks_summary=dec.checks_summary,
+                    unresolved_fail_runs=tuple(comp_hard_fails),
                 ),
                 pr_data,
                 False,
@@ -1506,6 +1792,8 @@ def _evaluate_core(
                     reason="checks_pending_workflow_runs",
                     checks_summary=dec.checks_summary,
                     active_workflow_runs=len(still_active),
+                    active_workflow_runs_detail=tuple(still_active),
+                    unresolved_fail_runs=tuple(comp_hard_fails),
                 ),
                 pr_data,
                 False,
@@ -1529,7 +1817,12 @@ def _evaluate_core(
         t_confirm = call_timeout(deadline_mono)
         if t_confirm is None:
             return (
-                EvalDecision(done=False, reason="checks_workflow_runs_timeout", checks_summary=dec.checks_summary),
+                EvalDecision(
+                    done=False,
+                    reason="checks_workflow_runs_timeout",
+                    checks_summary=dec.checks_summary,
+                    unresolved_fail_runs=tuple(hard_fail_runs),
+                ),
                 pr_data,
                 False,
             )
@@ -1545,6 +1838,7 @@ def _evaluate_core(
                     done=False,
                     reason="checks_workflow_runs_error",
                     checks_summary=dec.checks_summary,
+                    unresolved_fail_runs=tuple(hard_fail_runs),
                 ),
                 pr_data,
                 confirm_rl,
@@ -1571,6 +1865,7 @@ def _evaluate_core(
                     exit_code=EXIT_FAIL,
                     reason="checks_failed",
                     checks_summary=confirm_dec.checks_summary,
+                    unresolved_fail_runs=tuple(hard_fail_runs),
                 ),
                 confirm_pr,
                 False,
@@ -1591,6 +1886,7 @@ def _evaluate_core(
                         exit_code=EXIT_FAIL,
                         reason="checks_failed",
                         checks_summary=confirm_dec.checks_summary,
+                        unresolved_fail_runs=tuple(hard_fail_runs),
                     ),
                     confirm_pr,
                     False,
@@ -1609,6 +1905,7 @@ def _evaluate_core(
                     done=False,
                     reason="checks_pending_rollup_sync",
                     checks_summary=confirm_dec.checks_summary,
+                    unresolved_fail_runs=tuple(hard_fail_runs),
                 ),
                 confirm_pr,
                 False,
@@ -2285,6 +2582,7 @@ def _run_event_stream(
 
     events_received = 0
     last_pr: dict[str, Any] = {}
+    last_dec: EvalDecision | None = None
     last_event: dict[str, Any] | None = None
     last_checks: dict[str, int] = {"total": 0, "passed": 0, "failed": 0, "pending": 0}
     seen_event_ids: list[str] = []
@@ -2293,9 +2591,6 @@ def _run_event_stream(
     ev_state.last_read_mono = ev_state.last_read_mono or 0.0
 
     def _finish(ok: bool, exit_code: int, reason: str) -> tuple[dict[str, Any], int, None]:
-        check_state = None
-        if reason == "timeout":
-            reason, check_state = _timeout_details(for_mode, last_pr, log_fn)
         deleted = session.close()
         res: dict[str, Any] = {
             "ok": ok,
@@ -2311,8 +2606,7 @@ def _run_event_stream(
             "subscription_id": session.sub_id,
             "subscription_deleted": deleted,
         }
-        if check_state is not None:
-            res["last_observed_check_state"] = check_state
+        _apply_checks_status(res, pr_ref, for_mode, last_pr, last_dec, reason, log_fn)
         if for_mode == "any":
             res["event"] = last_event
         return res, exit_code, None
@@ -2465,6 +2759,7 @@ def _run_event_stream(
             )
             ev_state.last_read_mono = time.monotonic()
             last_pr = eff_pr
+            last_dec = dec
             last_checks = dec.checks_summary
             if dec.done:
                 return _finish(dec.ok, dec.exit_code, dec.reason)
@@ -2556,6 +2851,7 @@ def _run_event_stream(
                         )
                         log_fn(f"rate limit hit; backing off {ev_state.rate_backoff_s:g}s")
                 elif pr_data is not None:
+                    prev_pr = last_pr
                     last_pr = pr_data
                     dec, eff_pr, runs_rl = _evaluate_with_workflow_runs(
                         pr_ref,
@@ -2566,6 +2862,7 @@ def _run_event_stream(
                         log_fn=log_fn,
                     )
                     ev_state.last_read_mono = time.monotonic()
+                    last_dec = _merge_last_dec(prev_pr, last_dec, eff_pr, dec, deadline_mono)
                     last_pr = eff_pr
                     last_checks = dec.checks_summary
                     if dec.done:
@@ -2618,6 +2915,7 @@ def _run_event_stream(
                         )
                         log_fn(f"rate limit hit; backing off {ev_state.rate_backoff_s:g}s")
                     elif pr_data is not None:
+                        prev_pr = last_pr
                         last_pr = pr_data
                         dec, eff_pr, runs_rl = _evaluate_with_workflow_runs(
                             pr_ref,
@@ -2628,6 +2926,7 @@ def _run_event_stream(
                             log_fn=log_fn,
                         )
                         ev_state.last_read_mono = time.monotonic()
+                        last_dec = _merge_last_dec(prev_pr, last_dec, eff_pr, dec, deadline_mono)
                         last_pr = eff_pr
                         last_checks = dec.checks_summary
                         if dec.done:
@@ -2697,6 +2996,7 @@ def _run_poll_fallback(
         )
 
     last_pr: dict[str, Any] = {}
+    last_dec: EvalDecision | None = None
     last_checks: dict[str, int] = {"total": 0, "passed": 0, "failed": 0, "pending": 0}
 
     def _sleep_until(target_mono: float) -> bool:
@@ -2713,9 +3013,6 @@ def _run_poll_fallback(
                 cancel.raise_immediately = False
 
     def _poll_result(ok: bool, exit_code: int, reason: str) -> tuple[dict[str, Any], int]:
-        check_state = None
-        if reason == "timeout":
-            reason, check_state = _timeout_details(for_mode, last_pr, log_fn)
         res: dict[str, Any] = {
             "ok": ok,
             "mode": "poll-fallback",
@@ -2730,8 +3027,7 @@ def _run_poll_fallback(
             "subscription_id": None,
             "subscription_deleted": False,
         }
-        if check_state is not None:
-            res["last_observed_check_state"] = check_state
+        _apply_checks_status(res, pr_ref, for_mode, last_pr, last_dec, reason, log_fn)
         if for_mode == "any":
             res["event"] = None
         return res, exit_code
@@ -2759,6 +3055,7 @@ def _run_poll_fallback(
                 )
                 log_fn(f"rate limit hit; backing off {ev_state.rate_backoff_s:g}s")
         elif pr_data is not None:
+            prev_pr = last_pr
             last_pr = pr_data
             dec, eff_pr, runs_rl = _evaluate_with_workflow_runs(
                 pr_ref,
@@ -2768,6 +3065,7 @@ def _run_poll_fallback(
                 log_fn=log_fn,
             )
             ev_state.last_read_mono = time.monotonic()
+            last_dec = _merge_last_dec(prev_pr, last_dec, eff_pr, dec, deadline_mono)
             last_pr = eff_pr
             last_checks = dec.checks_summary
             if dec.done:
@@ -2792,13 +3090,17 @@ def _run_poll_fallback(
 def _format_human(res: dict[str, Any]) -> str:
     check_state = res.get("last_observed_check_state")
     status = "timeout" if check_state is not None else ("ok" if res["ok"] else "fail")
+    classification = res.get("classification")
+    cls_part = f" classification={classification}" if classification else ""
     observation = f" last_observed_check_state={check_state}" if check_state is not None else ""
+    run_url = res.get("run_url")
+    url_part = f" run_url={run_url}" if run_url else ""
     head = (res.get("head") or "")[:12] or "-"
     cs = res.get("checks_summary") or {}
     checks_s = f"{cs.get('passed', 0)}/{cs.get('total', 0)}(fail={cs.get('failed', 0)},pend={cs.get('pending', 0)})"
     return (
         f"gh-pr-wait: {status} mode={res['mode']} for={res['for']} reason={res['reason']} "
-        f"state={res.get('state') or '-'} head={head} checks={checks_s}{observation} "
+        f"state={res.get('state') or '-'} head={head} checks={checks_s}{cls_part}{observation}{url_part} "
         f"events={res.get('events_received', 0)} elapsed={res.get('elapsed_s', 0.0):.1f}s "
         f"{res['pr_url']}"
     )
@@ -3044,7 +3346,14 @@ def _build_wait_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Do not self-supervise via `bin/deadline`",
     )
-    parser.add_argument("--json", action="store_true", help="Emit one structured JSON object on stdout")
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help=(
+            "Emit one bounded structured JSON object on stdout (in `--for checks`, includes head SHA, "
+            "classification, check_breakdown, resumable, and validated same-repo run_url/check_urls)"
+        ),
+    )
     parser.add_argument("-q", "--quiet", action="store_true", help="Suppress stderr diagnostics")
     return parser
 

@@ -4,8 +4,8 @@
     ade-new-worktree --repo NAME_OR_PATH --name SLUG [--branch BRANCH]
                      [--issue N [--allow-duplicate]]
                      [--owner-agent ID | --ownerless] [--root DIR]
-                     [--node-deps] [--claims-bin PATH] [--gh-bin PATH]
-    ade-new-worktree --node-deps-only --path EXISTING_LINKED_WORKTREE
+                     [--node-deps] [--claims-bin PATH] [--gh-bin PATH] [--npm-bin PATH]
+    ade-new-worktree --node-deps-only --path EXISTING_LINKED_WORKTREE [--npm-bin PATH]
 
 A lead once typed `git worktree add -b X PATH origin/main` into a repo whose default is `master`
 (the docs showed a literal `origin/master`, so the example was copied and edited by guess). This
@@ -55,7 +55,7 @@ tool resolves the base instead of guessing it:
      not a plain `node_modules/<name>` chain (v1: a dependency name that is not a plain package name), or an entry (v2/v3
      `packages`, v1 `dependencies` tree, recursively) that is `link`, `bundled` or `inBundle`, or lacks a `resolved` starting
      `https://registry.npmjs.org/`, a non-empty string `integrity` or a plain ASCII semver `version`;
-     (f) npm is not on PATH (`npm-not-found`).
+     (f) npm is not on PATH, or an explicit --npm-bin is missing or not executable (`npm-not-found`).
      An npm failure or timeout is "action": "failed", exit 6. Nothing is removed: the worktree and claim stay.
      A success means only this: with npm 10.x (checked on 10.9.9), `--ignore-scripts`, the allowlisted environment and none of the refusals above, npm fetched registry tarballs for the dependencies it was given and ran no install-time script of its own. It does not cover the operator's own `~/.npmrc` or global npmrc, npm versions other than the one checked, or anything the checked files do not describe; and the registry packages it installed still execute later (a pre-commit hook loads them), so the dependencies were not reviewed.
   6. print one JSON line: {"path", "branch", "base", "base_sha", "claim_id", "repo", "node_deps"} (plus "issue" when --issue is
@@ -69,7 +69,7 @@ existing work mentioning issue N, refusing with exit 2 before creating anything 
 --branch defaults to SLUG. --root is made absolute and may not lie inside the checkout or any linked worktree of the repo. GIT_DIR,
 GIT_WORK_TREE, GIT_COMMON_DIR and the other repository-location variables are dropped from the
 environment of every child git and of the claim call.
---claims-bin replaces bin/ade_claims.py (tests). Network git runs with GIT_TERMINAL_PROMPT=0.
+--claims-bin replaces bin/ade_claims.py, --gh-bin replaces gh, and --npm-bin replaces npm (tests). Network git runs with GIT_TERMINAL_PROMPT=0.
 A worktree whose claim (or add) then fails or times out is kept and named in the error, never deleted.
 
 exit codes 0 done; 2 usage/preflight refusal or no resolvable base (nothing created); 3 fetch or
@@ -96,6 +96,7 @@ NET_TIMEOUT = 120
 ADD_TIMEOUT = 900
 GH_TIMEOUT = 30
 NPM_TIMEOUT = 600
+NPM_BIN = "npm"
 NPM_REGISTRY_PREFIX = "https://registry.npmjs.org/"
 NPM_ENV_KEEP = ("PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TERM")
 EXIT_NODE_DEPS = 6
@@ -657,7 +658,7 @@ def npm_env() -> dict[str, str]:
     return env
 
 
-def node_deps(wt: Path, *, install: bool) -> dict:
+def node_deps(wt: Path, *, install: bool, npm_bin: str | None = None) -> dict:
     """The node-deps step. Never raises. Default: report only. install=True (--node-deps): `npm ci` in the new worktree."""
     try:
         lock = wt / "package-lock.json"
@@ -682,9 +683,14 @@ def node_deps(wt: Path, *, install: bool) -> dict:
             return _node_deps_stop("refused", problem[0], problem[1] + "; npm runs prepare scripts of git and directory "
                                    "dependencies even with --ignore-scripts; inspect, then install by hand if you trust it",
                                    key=problem[2])
-        npm = shutil.which("npm")
+        npm_spec = NPM_BIN if npm_bin is None else npm_bin
+        if not isinstance(npm_spec, str) or not npm_spec.strip():
+            return _node_deps_stop("refused", "npm-not-found", "npm binary path is empty")
+        npm = shutil.which(npm_spec)
         if not npm:
-            return _node_deps_stop("refused", "npm-not-found", "npm not found on PATH")
+            detail = "npm not found on PATH" if npm_spec == "npm" else f"npm binary not found or not executable: {npm_spec!r}"
+            return _node_deps_stop("refused", "npm-not-found", detail)
+        npm = os.path.abspath(npm)
         argv = [npm, "ci", "--ignore-scripts", "--no-audit", "--no-fund", "--prefix", str(wt)]
         proc = subprocess.Popen(argv, cwd=wt, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 text=True, errors="replace", env=npm_env(), start_new_session=True)
@@ -808,7 +814,7 @@ def run(a: argparse.Namespace) -> dict:
         print(f"ade-new-worktree: claim {cid} has no owner; bind it before the first commit: python3 -I "
               f"{HERE / 'ade_claims.py'} bind-owner --id {cid} --owner-agent <agent id>", file=sys.stderr)
     res = {"path": str(wt), "branch": branch, "base": base, "base_sha": sha, "claim_id": cid, "repo": str(main),
-           "node_deps": node_deps(wt, install=a.node_deps)}
+           "node_deps": node_deps(wt, install=a.node_deps, npm_bin=a.npm_bin)}
     if issue is not None:
         res["issue"] = issue
     return res
@@ -833,13 +839,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--root", help="directory for the worktree (default ~/src)")
     ap.add_argument("--claims-bin", help="ade_claims.py replacement (default: bin/ade_claims.py next to this tool)")
     ap.add_argument("--gh-bin", help="gh CLI replacement (tests; default: gh)")
+    ap.add_argument("--npm-bin", help="npm CLI replacement (tests; default: npm)")
     a = ap.parse_args(argv)
     try:
         if a.node_deps_only:
             if not a.path or a.repo or a.name:
                 raise Refusal("--node-deps-only takes --path WORKTREE and nothing that creates a worktree (--repo, --name)")
             wt = linked_worktree(a.path)
-            out = {"path": str(wt), "node_deps": node_deps(wt, install=True)}
+            out = {"path": str(wt), "node_deps": node_deps(wt, install=True, npm_bin=a.npm_bin)}
         elif a.path:
             raise Refusal("--path is only for --node-deps-only")
         elif not a.repo or not a.name:

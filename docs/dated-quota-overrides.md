@@ -273,7 +273,7 @@ cursor and opencode-go read 0%, `google:claude_gpt` 100% / 100%. No ADE service 
 **Candidate:** a curated row, provisionally `antigravity-claude`, with `pool = ["antigravity", "claude_gpt"]`,
 `agent = "antigravity"`, models from `paseo provider models antigravity` (the effort is part of the id, for example
 `claude-sonnet-5-5-low` as aiuse-79 called it; the Opus 5.5 ids still need to be read from that list),
-`billing = "subscription"`, `access = "cli-only"`, `max_parallel = 1`. It would take `code` and `research`, ranked
+`billing = "subscription"` and `access = "cli-only"`. It would take `code` and `research`, ranked
 a few steps behind `claude` for those kinds. As Anthropic pressure (pace 1.75×) raises claude's penalty, `route()`
 would move some of those slices to it. It is **not** `judgment_tier`: the adversary, merge-gate reviews and
 judgment stay on Anthropic Opus under the routing policy. It is not a frontier pool either.

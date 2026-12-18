@@ -411,7 +411,6 @@ def test_remote_frontier_claim_verify_and_attach_integration(tmp_path: Path) -> 
         pool="claude",
         holder=lead,
         peers=set(),
-        cap=1,
         estimate_pct=15.0,
         origin_server_id="srv_bigmac",
         target_server_id="srv_vps",

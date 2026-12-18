@@ -509,6 +509,7 @@ def launch_remote(
     no_footer: bool,
     force_remote: bool,
     mcp_list: list[str],
+    operator_override: str | None = None,
     reservation_id: str | None,
     frontier_plan: Any,
     paseo_flags: list[str],
@@ -747,6 +748,8 @@ def launch_remote(
             remote_argv += ["--mcp", m]
         if reservation_id:
             remote_argv += ["--reservation", reservation_id]
+        if operator_override is not None:
+            remote_argv += ["--operator-override", operator_override]
         if frontier_claim_token:
             remote_argv += ["--remote-frontier-claim-token", frontier_claim_token]
         clean_paseo_flags = list(paseo_flags)

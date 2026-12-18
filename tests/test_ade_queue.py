@@ -512,11 +512,12 @@ def test_a_symlinked_section_text_file_is_refused(tmp_path):
     repo = make_repo(tmp_path / "w", SAMPLE)
     sp = repo / "docs" / "queue.d" / "carried" / "_section.md"
     real = tmp_path / "real-section.md"
-    real.write_text("## Carried\n", encoding="utf-8")
+    real.write_text("SECRET-SECTION-HEADING\n", encoding="utf-8")
     sp.unlink()
     sp.symlink_to(real)
     r = run("validate", repo=repo)
-    assert r.returncode == 1 and "_section.md" in r.stderr and "missing" in r.stderr
+    assert r.returncode == 1 and "_section.md" in r.stderr and "symlink" in r.stderr
+    assert "SECRET-SECTION-HEADING" not in r.stdout + r.stderr
 
 
 def test_an_existing_generated_file_keeps_its_mode(tmp_path):
@@ -548,3 +549,149 @@ def test_a_hidden_md_fragment_is_reported_not_silently_dropped(tmp_path):
     (repo / "docs" / "queue.d" / "carried" / ".150-x.md").write_text("---\nid: 150\nstatus: open\n---\n**Hidden**\n", encoding="utf-8")
     r = run("validate", repo=repo)
     assert r.returncode == 1 and ".150-x.md" in r.stderr
+
+
+def test_a_symlinked_section_directory_is_skipped_and_never_read(tmp_path):
+    repo = make_repo(tmp_path / "w", SAMPLE)
+    outside = tmp_path / "outside-stale"
+    (repo / "docs" / "queue.d" / "stale").rename(outside)
+    (outside / "_section.md").write_text("NOT A HEADING\n", encoding="utf-8")
+    (outside / "9-bad.md").write_text("---\nid: SECRET-DIR-ID\nstatus: stale\n---\n**Bad**\n", encoding="utf-8")
+    (repo / "docs" / "queue.d" / "stale").symlink_to(outside)
+    r = run("validate", repo=repo)
+    assert r.returncode == 1 and "docs/queue.d/stale: a symlink" in r.stderr
+    assert "SECRET-DIR-ID" not in r.stdout + r.stderr
+    assert "stale/_section.md" not in r.stderr
+    assert "9-bad.md" not in r.stderr
+    b = run("build", repo=repo)
+    assert b.returncode == 1 and not (repo / "docs" / "queue.md").exists()
+    assert "SECRET-DIR-ID" not in b.stdout + b.stderr
+
+
+def test_split_refuses_symlinked_queue_md_queue_d_and_docs(tmp_path):
+    # 1) symlinked docs/queue.md
+    r1 = tmp_path / "r1"
+    (r1 / "docs").mkdir(parents=True)
+    secret = tmp_path / "secret-queue.md"
+    secret.write_text(OLD, encoding="utf-8")
+    (r1 / "docs" / "queue.md").symlink_to(secret)
+    res = run("split", "--suffix-duplicates", repo=r1)
+    assert res.returncode == 2 and "symlink" in res.stderr
+    assert not (r1 / "docs" / "queue.d").exists()
+
+    # 2) symlinked docs/queue.d
+    r2 = tmp_path / "r2"
+    (r2 / "docs").mkdir(parents=True)
+    (r2 / "docs" / "queue.md").write_text(OLD, encoding="utf-8")
+    outside_qd = tmp_path / "outside-qd"
+    outside_qd.mkdir()
+    (r2 / "docs" / "queue.d").symlink_to(outside_qd)
+    res = run("split", "--suffix-duplicates", repo=r2)
+    assert res.returncode == 2 and "symlink" in res.stderr
+    assert list(outside_qd.iterdir()) == []
+
+    # 3) symlinked docs/
+    r3 = tmp_path / "r3"
+    r3.mkdir()
+    outside_docs = tmp_path / "outside-docs"
+    outside_docs.mkdir()
+    (outside_docs / "queue.md").write_text(OLD, encoding="utf-8")
+    (r3 / "docs").symlink_to(outside_docs)
+    res = run("split", "--suffix-duplicates", repo=r3)
+    assert res.returncode == 2 and "symlink" in res.stderr
+    assert not (outside_docs / "queue.d").exists()
+
+
+def test_build_and_new_refuse_symlinked_queue_md_without_mutating(tmp_path):
+    repo = make_repo(tmp_path / "w", SAMPLE)
+    secret = tmp_path / "secret.txt"
+    secret.write_text("SECRET-CONTENT\n", encoding="utf-8")
+    target = repo / "docs" / "queue.md"
+    target.symlink_to(secret)
+
+    r_build = run("build", repo=repo)
+    assert r_build.returncode == 2 and "symlink" in r_build.stderr
+    assert target.is_symlink() and secret.read_text(encoding="utf-8") == "SECRET-CONTENT\n"
+
+    before_frags = sorted(p.name for p in (repo / "docs" / "queue.d" / "carried").iterdir())
+    r_new = run("new", "--text", "**Fresh item**", repo=repo)
+    assert r_new.returncode == 2 and "symlink" in r_new.stderr
+    assert target.is_symlink() and secret.read_text(encoding="utf-8") == "SECRET-CONTENT\n"
+    assert sorted(p.name for p in (repo / "docs" / "queue.d" / "carried").iterdir()) == before_frags
+
+
+def test_symlinked_header_docs_dir_and_hidden_top_level_md(tmp_path):
+    # 1) symlinked _header.md
+    r1 = make_repo(tmp_path / "r1", SAMPLE)
+    outside_h = tmp_path / "outside-header.md"
+    outside_h.write_text("# SECRET-HEADER\n", encoding="utf-8")
+    hp = r1 / "docs" / "queue.d" / "_header.md"
+    hp.unlink()
+    hp.symlink_to(outside_h)
+    res = run("validate", repo=r1)
+    assert res.returncode == 1 and "_header.md: a symlink" in res.stderr
+    assert "SECRET-HEADER" not in res.stdout + res.stderr
+
+    # 2) symlinked docs/
+    r2 = make_repo(tmp_path / "r2", SAMPLE)
+    outside_docs = tmp_path / "outside-docs-dir"
+    (r2 / "docs").rename(outside_docs)
+    (r2 / "docs").symlink_to(outside_docs)
+    res = run("validate", repo=r2)
+    assert res.returncode == 1 and "symlink" in res.stderr
+    assert "docs: a symlink" in res.stderr and "queue.d: a symlink" not in res.stderr
+
+    # 3) hidden top-level .md in docs/queue.d/
+    r3 = make_repo(tmp_path / "r3", SAMPLE)
+    (r3 / "docs" / "queue.d" / ".hidden.md").write_text("stray\n", encoding="utf-8")
+    res = run("validate", repo=r3)
+    assert res.returncode == 1 and ".hidden.md" in res.stderr
+
+
+@pytest.mark.parametrize("body,needle", [
+    ("**One**\n\n   second paragraph", "blank"),
+    ("**One**\n   \n   second paragraph", "blank"),
+    ("**One**\n---\n   after rule", "`---`"),
+    ("**One**\n   ---\n   after indented rule", "`---`"),
+    ("**One**\nunindented continuation", "not indented"),
+])
+def test_bad_fragment_body_lines_rejected_uniformly(tmp_path, body, needle):
+    # validate, build, build --check
+    repo = make_repo(tmp_path / "v", {"carried": [("1", "**Valid**")]})
+    _frag(repo, "carried", "5-bad.md", "---\nid: 5\nstatus: open\n---\n%s\n" % body)
+    rv = run("validate", repo=repo)
+    assert rv.returncode == 1 and needle in rv.stderr, rv.stderr
+    rb = run("build", repo=repo)
+    assert rb.returncode == 1 and needle in rb.stderr and not (repo / "docs" / "queue.md").exists()
+    rc = run("build", "--check", repo=repo)
+    assert rc.returncode == 1 and needle in rc.stderr
+
+    # new
+    repo_new = make_repo(tmp_path / "n", {"carried": [("1", "**Valid**")]})
+    rn = run("new", "--text", body, repo=repo_new)
+    assert rn.returncode == 1 and needle in rn.stderr, rn.stderr
+    assert not list((repo_new / "docs" / "queue.d" / "carried").glob("2-*.md"))
+
+
+@pytest.mark.parametrize("extra_lines,needle", [
+    ("\n   second paragraph\n", "blank"),
+    ("   ---\n   after rule\n", "`---`"),
+])
+def test_split_rejects_bad_item_bodies_before_writing_fragments(tmp_path, extra_lines, needle):
+    repo = tmp_path / "split_bad"
+    (repo / "docs").mkdir(parents=True)
+    legacy = (
+        "# Queue\n\n"
+        "## Carried\n\n"
+        "1. **One**\n"
+        + extra_lines
+        + "\n## Stale\n\n"
+        "## Done\n\n"
+        "## Closed\n"
+    )
+    (repo / "docs" / "queue.md").write_text(legacy, encoding="utf-8")
+    rs = run("split", repo=repo)
+    assert rs.returncode == 1 and needle in rs.stderr, rs.stderr
+    assert not (repo / "docs" / "queue.d").exists()
+
+

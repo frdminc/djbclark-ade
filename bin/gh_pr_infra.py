@@ -1,9 +1,11 @@
-"""gh_pr_infra: gh-pr-wait's handling of GitHub-hosted runner capacity (issue #1144; docs/ci-runners.md section F).
+"""gh_pr_infra: gh-pr-wait's handling of GitHub-hosted runner capacity and check-wait status (#1144, #1270; docs/ci-runners.md section F).
 
     infra_failed_runs     are ALL failed checks jobs that never got a runner (zero steps + acquisition annotation)?
     rerun_once            `rerun-failed-jobs`, only for run attempt 1, once per run on this machine
     cancel_superseded     cancel `queued` pull_request runs of older heads of this PR; never one with started work
     queued_only           are the pending checks all waiting for a runner?
+    classify_check_wait   classify `--for checks` status/timeout into active, queued, mixed, terminal failure, marker pending, or unknown metadata
+    sanitize_same_repo_url validate a same-repo GitHub Actions/check URL for bounded status output
 
 Every read fails closed: anything unreadable, truncated or unexpected leaves GitHub alone and the caller's verdict as it
 was. Reruns and cancels happen only in repositories of AUTO_ACTION_OWNERS. Only numeric ids are logged: names from
@@ -24,12 +26,41 @@ import ci_capacity_fallback as ccf  # noqa: E402
 AUTO_ACTION_OWNERS = ("djbclark", "frdminc")
 PASSING = ("success", "skipped", "neutral")
 UNSTARTED = ("queued", "waiting", "pending")
+QUEUED_STATUSES = frozenset(("queued", "waiting", "pending", "requested"))
+ACTIVE_STATUSES = frozenset(("in_progress",))
 HOSTED_RUNNER_GROUPS = ("github actions", "default")
 SELF_HOSTED_NOTE_RE = re.compile(r"\bself[- ]hosted\b", re.IGNORECASE)
+HEAD_SHA_RE = re.compile(r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})\Z")
+_PRINTABLE_ASCII_RE = re.compile(r"^[\x21-\x7e]+\Z")
+_REPO_CHECK_URL_SUFFIX_RE = re.compile(
+    r"^(?:"
+    r"actions/runs/[1-9][0-9]*(?:/(?:job|attempts)/[1-9][0-9]*)?"
+    r"|runs/[1-9][0-9]*"
+    r"|pull/[1-9][0-9]*/checks(?:\?check_run_id=[1-9][0-9]*)?"
+    r"|commit/(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})/checks"
+    r")\Z"
+)
 RERUN_SETTLE_S = 120.0
 MAX_RUNS = 10          # failed runs examined per verdict, and superseded runs cancelled per sweep
 MAX_JOBS = 40          # non-passing jobs examined per verdict
+MAX_STATUS_URLS = 5    # bounded check/run URLs emitted in structured JSON status
+MAX_STATUS_URL_LEN = 256
 FALLBACK_HINT = "surface the fallback: bin/load-watch ci fallback (docs/ci-runners.md sections F and G)"
+
+CLASSIFICATION_ACTIVE_TIMEOUT = "active_timeout"
+CLASSIFICATION_QUEUED_TIMEOUT = "queued_timeout"
+CLASSIFICATION_MIXED_ACTIVE_QUEUED_TIMEOUT = "mixed_active_queued_timeout"
+CLASSIFICATION_TERMINAL_FAILURE = "terminal_failure"
+CLASSIFICATION_MARKER_PENDING = "marker_pending"
+CLASSIFICATION_UNKNOWN_METADATA = "unknown_metadata"
+CLASSIFICATION_CHECKS_PASSED = "checks_passed"
+CLASSIFICATION_INFRA_NOT_ACQUIRED = "infra_not_acquired"
+RESUMABLE_CLASSIFICATIONS = frozenset((
+    CLASSIFICATION_ACTIVE_TIMEOUT,
+    CLASSIFICATION_QUEUED_TIMEOUT,
+    CLASSIFICATION_MIXED_ACTIVE_QUEUED_TIMEOUT,
+    CLASSIFICATION_MARKER_PENDING,
+))
 
 
 def auto_actions_allowed(owner, host="github.com"):
@@ -233,3 +264,205 @@ def cancel_superseded(api, pr_ref, head_sha, timeout, log_fn):
         if ok:
             done.append(run_id)
     return done
+
+
+def sanitize_same_repo_url(url, pr_ref):
+    """Validate and canonicalize a same-repo GitHub Actions/check web URL, or return None.
+
+    Rejects foreign hosts, non-HTTPS schemes, userinfo, fragments, control/non-ASCII bytes,
+    path traversal, oversized strings, and non-check/run paths.
+    """
+    if not isinstance(url, str) or pr_ref is None:
+        return None
+    raw = url.strip()
+    if not raw or len(raw) > MAX_STATUS_URL_LEN or not _PRINTABLE_ASCII_RE.fullmatch(raw):
+        return None
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+    except ValueError:
+        return None
+    if parsed.scheme != "https" or parsed.fragment or "@" in parsed.netloc:
+        return None
+    want_host = str(getattr(pr_ref, "host", "") or "").strip().lower()
+    want_owner = str(getattr(pr_ref, "owner", "") or "").strip()
+    want_repo = str(getattr(pr_ref, "repo", "") or "").strip()
+    if not want_host or not want_owner or not want_repo:
+        return None
+    if parsed.netloc.lower() != want_host:
+        return None
+    segments = parsed.path.split("/")
+    if len(segments) < 4 or segments[0] != "" or ".." in segments:
+        return None
+    if segments[1].lower() != want_owner.lower() or segments[2].lower() != want_repo.lower():
+        return None
+    suffix_path = "/".join(segments[3:])
+    suffix = f"{suffix_path}?{parsed.query}" if parsed.query else suffix_path
+    if not _REPO_CHECK_URL_SUFFIX_RE.fullmatch(suffix):
+        return None
+    return f"https://{want_host}/{want_owner}/{want_repo}/{suffix}"
+
+
+def workflow_run_url(pr_ref, run_id):
+    """Build a canonical same-repo GitHub Actions workflow run URL from a validated numeric ID."""
+    if pr_ref is None or not _is_id(run_id):
+        return None
+    host = str(getattr(pr_ref, "host", "") or "").strip().lower()
+    owner = str(getattr(pr_ref, "owner", "") or "").strip()
+    repo = str(getattr(pr_ref, "repo", "") or "").strip()
+    if not host or not owner or not repo:
+        return None
+    return f"https://{host}/{owner}/{repo}/actions/runs/{int(run_id)}"
+
+
+def classify_check_wait(
+    check_tuples,
+    *,
+    rollup_valid,
+    pr_state,
+    head_sha,
+    reason,
+    active_workflow_runs=(),
+    unresolved_fail_runs=(),
+):
+    """Classify `--for checks` wait status without altering merge verdicts or exit codes.
+
+    Distinguishes:
+      - active_timeout: healthy check(s) or same-head workflow run(s) actively running past wait budget
+      - queued_timeout: all pending checks/runs waiting to start (queued/waiting/pending/requested)
+      - mixed_active_queued_timeout: both actively running and queued pending checks/runs exist
+      - terminal_failure: latest-head hard failure (exit 1 or observed alongside pending checks on timeout)
+      - marker_pending: CI green on current head, waiting solely on pending `adversary-marker` status
+      - unknown_metadata: missing/malformed rollup, invalid head, non-open PR on timeout, empty rollup with
+        no workflow runs, unrecognized check status, or ambiguous pending status contexts
+      - checks_passed / infra_not_acquired / pr_closed / pr_merged for non-timeout terminal outcomes
+    """
+    failed_checks = 0
+    active_checks = 0
+    queued_checks = 0
+    unknown_checks = 0
+    marker_pending = 0
+    other_status_pending = 0
+
+    if rollup_valid:
+        for kind, name, state, conclusion in check_tuples:
+            if kind == "CheckRun":
+                if state != "COMPLETED":
+                    st_l = str(state or "").strip().lower()
+                    if st_l in ACTIVE_STATUSES:
+                        active_checks += 1
+                    elif st_l in QUEUED_STATUSES:
+                        queued_checks += 1
+                    else:
+                        unknown_checks += 1
+                elif str(conclusion or "").strip().lower() not in PASSING:
+                    failed_checks += 1
+            elif kind == "StatusContext":
+                if state in ("PENDING", "EXPECTED"):
+                    if name == "adversary-marker":
+                        marker_pending += 1
+                    else:
+                        other_status_pending += 1
+                elif state != "SUCCESS":
+                    failed_checks += 1
+
+    active_runs = 0
+    queued_runs = 0
+    unknown_runs = 0
+    for _rid, st in active_workflow_runs:
+        st_l = str(st or "").strip().lower()
+        if st_l in ACTIVE_STATUSES:
+            active_runs += 1
+        elif st_l in QUEUED_STATUSES:
+            queued_runs += 1
+        else:
+            unknown_runs += 1
+
+    active_total = active_checks + active_runs
+    queued_total = queued_checks + queued_runs
+    unknown_pending_total = unknown_checks + unknown_runs + other_status_pending
+    breakdown = {
+        "active": active_total,
+        "queued": queued_total,
+        "marker_pending": marker_pending,
+        "unknown_pending": unknown_pending_total,
+        "active_workflow_runs": len(active_workflow_runs),
+    }
+
+    has_valid_head = isinstance(head_sha, str) and bool(HEAD_SHA_RE.fullmatch(head_sha.strip()))
+    is_open = str(pr_state or "").strip().upper() == "OPEN"
+    has_unresolved_fail = bool(unresolved_fail_runs)
+
+    if reason not in ("timeout", "timeout_queued_runner_capacity"):
+        if reason == "infra_not_acquired":
+            cls = CLASSIFICATION_INFRA_NOT_ACQUIRED
+        elif reason == "checks_failed":
+            cls = CLASSIFICATION_TERMINAL_FAILURE if (rollup_valid or has_unresolved_fail) else CLASSIFICATION_UNKNOWN_METADATA
+        elif reason in ("checks_passed", "checks_empty_allowed"):
+            cls = CLASSIFICATION_CHECKS_PASSED
+        elif reason in ("pr_closed", "pr_merged"):
+            cls = reason
+        else:
+            cls = CLASSIFICATION_UNKNOWN_METADATA
+        return {
+            "classification": cls,
+            "legacy_reason": reason,
+            "last_observed_check_state": None,
+            "resumable": False,
+            "check_breakdown": breakdown,
+            "queue_log_count": 0,
+            "queue_log_unit": "check(s)",
+        }
+
+    # Timeout classification (fail-closed: never declare pass from stale head, empty rollup, or timeout).
+    legacy_reason = "timeout"
+    check_state = "unknown"
+    cls = CLASSIFICATION_UNKNOWN_METADATA
+    queue_log_count = 0
+    queue_log_unit = "check(s)"
+
+    if not rollup_valid:
+        pass
+    elif failed_checks > 0 or has_unresolved_fail:
+        cls = CLASSIFICATION_TERMINAL_FAILURE if (has_valid_head and is_open) else CLASSIFICATION_UNKNOWN_METADATA
+    else:
+        rollup_only_queued, rollup_pending_n = queued_only(check_tuples)
+        if rollup_only_queued and active_runs == 0 and unknown_runs == 0:
+            legacy_reason = "timeout_queued_runner_capacity"
+            queue_log_count = rollup_pending_n
+            queue_log_unit = "check(s)"
+            if has_valid_head and is_open:
+                check_state = "runner_queue"
+                cls = CLASSIFICATION_QUEUED_TIMEOUT
+            else:
+                check_state = "unknown"
+                cls = CLASSIFICATION_UNKNOWN_METADATA
+        elif not has_valid_head or not is_open:
+            pass
+        elif unknown_checks > 0 or unknown_runs > 0:
+            pass
+        elif active_total > 0 and queued_total > 0:
+            check_state = "checks_in_progress"
+            cls = CLASSIFICATION_MIXED_ACTIVE_QUEUED_TIMEOUT
+        elif active_total > 0:
+            check_state = "checks_in_progress"
+            cls = CLASSIFICATION_ACTIVE_TIMEOUT
+        elif queued_runs > 0 and queued_checks == 0 and marker_pending == 0 and other_status_pending == 0:
+            legacy_reason = "timeout_queued_runner_capacity"
+            check_state = "runner_queue"
+            cls = CLASSIFICATION_QUEUED_TIMEOUT
+            queue_log_count = queued_runs
+            queue_log_unit = "workflow run(s)"
+        elif marker_pending > 0 and queued_total == 0 and other_status_pending == 0:
+            check_state = "adversary_marker_pending"
+            cls = CLASSIFICATION_MARKER_PENDING
+
+    return {
+        "classification": cls,
+        "legacy_reason": legacy_reason,
+        "last_observed_check_state": check_state,
+        "resumable": cls in RESUMABLE_CLASSIFICATIONS,
+        "check_breakdown": breakdown,
+        "queue_log_count": queue_log_count,
+        "queue_log_unit": queue_log_unit,
+    }
+

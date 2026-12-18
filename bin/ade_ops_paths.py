@@ -49,6 +49,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping
 
+sys.dont_write_bytecode = True
+
 DEFAULT_TENDCF_OPS_ROOT_NAME = "tendcf-ops"
 LEGACY_OPS_ROOT_NAME = "ops"
 TENDCF_PRIVATE_PREFIX = "tendcf-private-"

@@ -256,12 +256,23 @@ def load_fork_catalog(path: Path | None = None) -> ForkCatalog:
             s = str(item or "").strip().lower()
             if s:
                 cat_ids.add(s)
-        raw_npm = comp.get("npm_packages")
-        if isinstance(raw_npm, list):
+        if "npm_packages" in comp:
+            raw_npm = comp["npm_packages"]
+            if not isinstance(raw_npm, list):
+                raise ValueError(
+                    f"npm_packages must be a list for component {cid or '<unknown>'}"
+                )
             for item in raw_npm:
-                pkg = _npm_pkg_name(str(item or ""))
-                if pkg:
-                    npm_pkgs.add(pkg)
+                if not isinstance(item, str):
+                    raise ValueError(
+                        f"invalid npm_packages entry for component {cid or '<unknown>'}: {item!r}"
+                    )
+                pkg = _npm_pkg_name(item)
+                if not pkg:
+                    raise ValueError(
+                        f"invalid npm_packages entry for component {cid or '<unknown>'}: {item!r}"
+                    )
+                npm_pkgs.add(pkg)
         for key in ("fork", "upstream"):
             slug = normalize_github_slug(str(comp.get(key) or ""))
             if slug:
@@ -274,12 +285,19 @@ def load_fork_catalog(path: Path | None = None) -> ForkCatalog:
     )
 
 
+def _unparseable_npm_reason(raw: str) -> str:
+    summary = " ".join(raw.split())[:120]
+    return f"unparseable npm spec ({summary})" if summary else "unparseable npm spec"
+
+
 def is_protected_app(name: str, catalog: ForkCatalog) -> tuple[bool, str]:
     raw = (name or "").strip().lower()
     if not raw:
-        return False, ""
+        return True, "empty app/package spec"
     key = _npm_pkg_name(raw)
-    candidates = (raw,) if not key or key == raw else (raw, key)
+    if not key:
+        return True, _unparseable_npm_reason(raw)
+    candidates = (raw,) if key == raw else (raw, key)
     for candidate in candidates:
         if candidate in catalog.protected_apps:
             return True, f"protected fork/app ({candidate})"
@@ -308,18 +326,54 @@ def is_fork_git_source(source: str, catalog: ForkCatalog) -> tuple[bool, str]:
     return False, ""
 
 
+_NPM_PKG_NAME_RE = re.compile(r"^(?:@[a-z0-9][a-z0-9._~-]*/)?[a-z0-9][a-z0-9._~-]*\Z")
+_NPM_VERSION_SPEC_RE = re.compile(r"^[a-z0-9*^~<>=|+. _-]+\Z")
+
+
 def _npm_pkg_name(raw_pkg: str) -> str:
-    """Strip optional `npm:` prefix and trailing `@version` specifier while preserving `@scope/name`."""
+    """Return lowercase registry package name from an npm spec, or "" if unparseable.
+
+    Accepts plain or `npm:`-prefixed registry package names with an optional simple
+    `@<version-or-dist-tag>` specifier (preserving `@scope/name`). Rejects non-registry
+    sources that npm accepts (tarball URLs/files, `npm:` aliases, `github:`/`git+` refs,
+    GitHub `owner/repo` shorthand, `file:`/local paths) and malformed specs so callers
+    can fail closed.
+    """
     pkg = (raw_pkg or "").strip().lower()
     if pkg.startswith("npm:"):
-        pkg = pkg[4:].strip()
+        pkg = pkg[4:]
+        if not pkg or pkg[0].isspace():
+            return ""
+    if not pkg:
+        return ""
+
     if pkg.startswith("@"):
         scope, sep, rest = pkg.partition("/")
-        if sep:
-            name = rest.split("@", 1)[0].strip()
-            return f"{scope}/{name}" if len(scope) > 1 and name else ""
-        return pkg
-    return pkg.split("@", 1)[0].strip()
+        if not sep or not rest:
+            return ""
+        name_part, at, version_spec = rest.partition("@")
+        candidate = f"{scope}/{name_part}"
+    else:
+        candidate, at, version_spec = pkg.partition("@")
+
+    if not _NPM_PKG_NAME_RE.fullmatch(candidate):
+        return ""
+    if ".." in candidate or ".tgz" in candidate or ".tar" in candidate:
+        return ""
+
+    if at:
+        spec = version_spec.strip()
+        if (
+            not spec
+            or ".." in spec
+            or ".tgz" in spec
+            or ".tar" in spec
+            or not _NPM_VERSION_SPEC_RE.fullmatch(spec)
+            or not any(c.isalnum() or c == "*" for c in spec)
+        ):
+            return ""
+
+    return candidate
 
 
 def is_pi_goal_source(source: str) -> bool:
@@ -329,7 +383,7 @@ def is_pi_goal_source(source: str) -> bool:
         return False
     low = raw.lower()
     if low.startswith("npm:"):
-        return _npm_pkg_name(raw[4:]) == "pi-goal"
+        return _npm_pkg_name(raw) == "pi-goal"
     slug = normalize_github_slug(raw)
     if slug and slug.endswith("/pi-goal"):
         return True
@@ -344,7 +398,9 @@ def is_fork_pi_extension(source: str, catalog: ForkCatalog) -> tuple[bool, str]:
     if is_local_source(raw):
         return True, "local extension path"
     if raw.lower().startswith("npm:"):
-        pkg = _npm_pkg_name(raw[4:])
+        pkg = _npm_pkg_name(raw)
+        if not pkg:
+            return True, _unparseable_npm_reason(raw)
         if pkg.startswith(("@djbclark/", "@frdminc/")):
             return True, f"owned npm scope ({pkg})"
         if pkg in catalog.protected_apps:

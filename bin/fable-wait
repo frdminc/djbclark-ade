@@ -544,9 +544,9 @@ def guarded_lead(lead, paseo):
         return _GuardedLead(lead, d.reason)
     resolved_host, resolved_server = None, None
     if d.action == ade_send_guard.REDIRECT:
-        if getattr(d, "target_server_id", None):
+        if getattr(d, "target_server_id", None) or getattr(d, "target_route_resolved", False):
             resolved_host = d.target_endpoint
-            resolved_server = d.target_server_id if d.target_via_registry else None
+            resolved_server = d.target_server_id if (getattr(d, "target_server_id", None) and d.target_via_registry) else None
         return _GuardedLead(d.target, None, remote_host=resolved_host, remote_server=resolved_server)
     return _GuardedLead(lead, None)
 

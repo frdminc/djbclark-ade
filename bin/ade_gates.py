@@ -1,6 +1,6 @@
 """ade_gates: the frontier-model allowance, from code defaults and config/gates.toml [frontier] (docs/gates.md).
 
-Imported by bin/route_agent.py (the planner's per-wave cap; Choice.dispatch → paseo run) and
+Imported by bin/route_agent.py (frontier quota floors; Choice.dispatch → paseo run) and
 claude/hooks/frontier_agent_gate.py (the Agent-tool hook). The acp-dispatch grant path was deleted 2026-11-14.
 Not a program. Since 2026-11-07 (slim-down E7) this is the
 frontier half only: the Claude quota gates (the fleet governor, the quota guard, the gate profile tool and their
@@ -15,7 +15,6 @@ tree still projects legacy `config/gates.toml` (and `GATES_TOML` isolates that d
   load_frontier(now) -> (thresholds, info)                 the effective [frontier] gate
   read_guard_state() -> dict | None                        the Claude reading for the allowance (route_agent.claude_quota_state)
   judged_guard_block(state, t, now) -> str | None          why claude's judged frontier use is not allowed now, or None
-  judged_pool_block(family, t, now, state, remaining)      the same for either family: one copy for the hook and route_agent
   frontier_reason(text) -> (reason, problem)               a `frontier-reason` line, checked
 
 The code default (FRONTIER_DEFAULTS) is the FAIL-SAFE, all closed: no judged use, one frontier slice per pool per wave,
@@ -42,12 +41,10 @@ from zoneinfo import ZoneInfo
 FRONTIER_DEFAULTS = {
     "frontier1_judged": 0.0,                 # 1 = an agent may pick the claude frontier model on its own judgment
     "frontier2_judged": 0.0,                 # same for the codex frontier model
-    "frontier1_per_wave": 1.0,               # frontier slices in flight per wave on the claude pool
-    "frontier2_per_wave": 1.0,               # same on the codex pool
     "frontier1_agent_calls_per_day": 0.0,    # Agent-tool frontier-1 calls allowed without asking per New York day (0: always ask)
     "frontier1_min_left": 15.0,              # percent of the frontier-1 (Fable) cap that must be left (the old guard's watch_fable)
     "frontier1_window_min_left": 30.0,       # percent left on the tightest Claude window (was the quota guard's tight level)
-    "frontier2_min_left": 60.0,              # percent left on the codex binding window
+    "frontier2_min_left": 60.0,              # percent left on the binding window of non-Claude frontier pools
 }
 FRONTIER_REASON_MIN, FRONTIER_REASON_MAX = 10, 200
 GUARD_STATE_MAX_AGE_S = 30 * 60              # a Claude reading older than this proves nothing about the window
@@ -227,16 +224,3 @@ def judged_guard_block(state: Any, t: dict[str, float], now: datetime) -> str | 
     if fable < t.get("frontier1_min_left", FRONTIER_DEFAULTS["frontier1_min_left"]):
         return f"the frontier-1 cap has {fable:g}% left (floor {t['frontier1_min_left']:g}%)"
     return None
-
-
-def judged_pool_block(family: int, t: dict[str, float], now: datetime, guard_state: Any, remaining: Any) -> str | None:
-    """Why the allowance's cap checks fail for frontier `family` (1 claude, 2 codex and the other pools), or None when they pass.
-    claude: `judged_guard_block` on the Claude reading. Other pools: the pool reading at least `frontier2_min_left`. One copy for
-    the hook's grant and route_agent's per-wave cap."""
-    if family == 1:
-        return judged_guard_block(guard_state, t, now)
-    floor = t["frontier2_min_left"]
-    if is_num(remaining) and remaining >= floor:
-        return None
-    return f"the codex pool has {'no reading' if not is_num(remaining) else f'{remaining:g}% left'} (floor {floor:g}%)"
-

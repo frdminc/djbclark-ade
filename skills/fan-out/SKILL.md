@@ -199,6 +199,8 @@ rd-01, 2026-11-14; for `frontier`, `Choice.dispatch` carries `--reservation '<re
 the brief yourself. For parallel same-pool waves, re-plan (or stagger) so combined floor estimates stay under remaining. Create a workspace only with native `paseo workspace create` or
 `paseo run --new-workspace …` when deliberate — ordinary dispatch never mints workspaces; the one routine mint is the
 lead's first launch of a run, which opens its WORKER box (above).
+Operator, 2026-12-18: “3. No count cap” for Astra and “We should also remove any other agent parallel limits.” Size waves by quota headroom and machine-load admission. For an operator-authorized frontier floor bypass, reserve with `--operator-override "<reason quoting the operator>"`. The worker gets `ade.frontier_override=1` from the reservation. The same flag on `ade-worker-run` audits the launch. See [the reservation contract](../../docs/gates.md).
+
 When tracking a fan-out in Progress, start the run from the lead's worktree.
 Use `paseo-progress ticket add "Slice title" --estimate <minutes>` there once
 per slice and capture each printed ticket ID. Insert `--progress-ticket T01`

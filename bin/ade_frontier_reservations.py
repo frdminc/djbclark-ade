@@ -1,17 +1,14 @@
 """The shared, machine-wide frontier-capacity reservation ledger (2026-12-05; docs/gates.md "Frontier reservations").
 
-`route_agent.py plan` judges a slice against the CURRENT quota reading and the per-wave cap of ONE plan call, so two repos planning
-at the same moment could both take the last frontier slot (the tendcf lead's cross-family review rule was blocked on this). This
-ledger is the missing shared state: one flock'd JSON file every lead on the machine reads and writes.
+The ledger serializes frontier headroom reservations across leads and concurrent plans.
 
 A reservation is a row `{id, kind, pool, holder, repo, slice, consumers, estimate_pct, created, until, state, released_at,
 settle_until}`:
 
-* `held`: the consumer is launching or running. It counts against the machine-wide concurrent cap of its pool
-  (`route_agent.frontier_per_wave`) and its `estimate_pct` is subtracted from the pool's headroom. It stays held THROUGH COMPLETION:
+* `held`: the consumer is launching or running. Its `estimate_pct` is subtracted from the pool's headroom. It stays held THROUGH COMPLETION:
   until `release` (the consumer finished) or `until` (a TTL ceiling, `renew` extends it), never just until launch.
 * `settling`: released, but the pool's quota reading may not yet include what the consumer spent. The estimate keeps being
-  subtracted from headroom (the slot is free again, so the cap no longer counts it) until a reading CAPTURED AFTER `released_at`
+  subtracted from headroom until a reading CAPTURED AFTER `released_at`
   arrives (refreshed reconciliation: the next plan re-reads fresh quota instead of trusting the estimate). An unreconciled
   `settling` row is NEVER silently dropped on timeout: once `settle_until <= now` (`SETTLE_MAX_S`) passes without a post-release
   reading (`not reconciled(row, reading_at)`), its estimate stays subtracted AND admission fails closed (`reserve` refuses with
@@ -26,16 +23,18 @@ settle_until}`:
 Locking and storage copy bin/load-watch's agent reservations: an exclusive flock on `<ledger>.lock`, a write to a temp file in the
 same directory, fsync, then `os.replace`. Fail closed (the one deliberate difference): a ledger that exists but does not parse or
 fails the schema is NEVER treated as empty and never overwritten; every caller gets a `LedgerError` and refuses frontier work.
-A ledger that does not exist is empty. Nothing here imports route_agent: the caller supplies the cap, the peer pool names and an
+A ledger that does not exist is empty. Nothing here imports route_agent: the caller supplies the peer pool names and an
 `admit` callback, so the module is testable alone.
 """
 from __future__ import annotations
 
 import contextlib
+from datetime import datetime, timezone
 import fcntl
 import json
 import math
 import os
+import stat
 import random
 import sys
 import time
@@ -63,7 +62,7 @@ class LedgerError(Exception):
 
 
 class Refused(Exception):
-    """`reserve` was refused (cap or headroom); `reason` says which."""
+    """`reserve` was refused; `reason` says which."""
 
     def __init__(self, reason: str) -> None:
         super().__init__(reason)
@@ -227,6 +226,18 @@ def _epoch(x: Any) -> bool:
     return _num(x) and 0 <= x < MAX_EPOCH
 
 
+OVERRIDABLE_FRONTIER_FLOORS = frozenset({
+    "frontier1_min_left", "frontier1_window_min_left", "frontier2_min_left",
+})
+
+
+def _valid_override_gates(gates: Any) -> bool:
+    return gates is None or (
+        isinstance(gates, list)
+        and all(isinstance(gate, str) and gate in OVERRIDABLE_FRONTIER_FLOORS for gate in gates)
+    )
+
+
 def _valid_launch_claim(val: Any) -> bool:
     return val is None or (isinstance(val, str) and bool(val))
 
@@ -270,6 +281,8 @@ def _valid_row(x: Any) -> bool:
             and isinstance(x.get("consumers"), list) and all(isinstance(c, str) and c for c in x["consumers"])
             and all(isinstance(x.get(k, ""), str) for k in ("repo", "slice"))
             and _valid_launch_claim(x.get("launch_claim"))
+            and _valid_override_gates(x.get("operator_override"))
+            and isinstance(x.get("override_pending", False), bool)
             and _valid_optional_server_id(x.get("origin_server_id"))
             and _valid_optional_server_id(x.get("target_server_id"))
             and (x["state"] == "held" or (_epoch(x.get("released_at")) and _epoch(x.get("settle_until")))))
@@ -894,8 +907,41 @@ def new_id(now: float) -> str:
     return f"fr-{int(now * 1000):x}-{random.randrange(1 << 24):06x}"
 
 
-def reserve(*, pool: str, holder: str, peers: set[str] | frozenset[str], cap: int | Callable[[list[dict[str, Any]]], int],
-            estimate_pct: float,
+def audit_operator_override(*, holder: str, pool: str, model: str, gates: list[str],
+                            reason: str, reservation: str, operation: str) -> None:
+    """Append one bounded private JSONL record before an audited override can launch."""
+    if len(reason) > 500:
+        reason = reason[:486] + " … [truncated]"
+    path = Path.home() / ".local/state/djbclark-ade/frontier-overrides.jsonl"
+    record = (json.dumps({
+        "utc": datetime.now(timezone.utc).isoformat(), "holder": holder, "pool": pool,
+        "model": model, "bypassed_gates": gates, "reason": reason,
+        "reservation": reservation, "operation": operation,
+        "paseo_agent_id": os.environ.get("PASEO_AGENT_ID"), "ppid": os.getppid(), "cwd": os.getcwd(),
+    }) + "\n").encode()
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1:
+                raise OSError("audit file is not a private regular file owned by the caller")
+            os.fchmod(fd, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            size = os.fstat(fd).st_size
+            if os.write(fd, record) != len(record):
+                os.ftruncate(fd, size)
+                raise OSError("short audit write")
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        raise Refused(f"frontier override audit failed: {exc}") from exc
+
+
+def reserve(*, pool: str, holder: str, peers: set[str] | frozenset[str], estimate_pct: float,
+            audit_override: Callable[[dict[str, Any]], None] | None = None,
+            override_gates: list[str] | None = None,
             ttl: float = DEFAULT_TTL_S, repo: str = "", slice_: str = "", consumers: list[str] | None = None,
             kind: str = "frontier", admit: Callable[[list[dict[str, Any]]], str | None] | None = None,
             unreserved: Callable[[list[dict[str, Any]]], list[dict[str, Any]]] | None = None,
@@ -943,22 +989,7 @@ def reserve(*, pool: str, holder: str, peers: set[str] | frozenset[str], cap: in
                 "refresh quota via `aiuse --available --live` so a post-release reading reconciles them"
             )
         extra = list(unreserved(keep)) if unreserved is not None else []
-        extra_pool = [x for x in extra if x.get("pool") in names]
         effective = counted + extra
-        limit = cap(effective) if callable(cap) else cap
-        held = [x for x in keep if x["state"] == "held" and x["pool"] in names]
-        used_slots = len(held) + len(extra_pool)
-        if used_slots >= limit:
-            who_held = [f"{x['holder']} ({x['repo'] or '-'}/{x['slice'] or '-'})" for x in held]
-            if extra_pool:
-                who_unres = [f"unreserved:{x['id']} ({x.get('provider') or x.get('pool')})" for x in extra_pool]
-                who = ", ".join(who_held + who_unres) or "-"
-                raise Refused(
-                    f"cap: {used_slots} frontier consumer(s) active on {pool} "
-                    f"({len(held)} held reservation(s), {len(extra_pool)} unreserved live agent(s); cap {limit}): {who}"
-                )
-            who = ", ".join(who_held) or "-"
-            raise Refused(f"cap: {len(held)} frontier reservation(s) held on {pool} (cap {limit}): {who}")
         if admit is not None:
             why = admit(effective)
             if why:
@@ -976,13 +1007,34 @@ def reserve(*, pool: str, holder: str, peers: set[str] | frozenset[str], cap: in
             "consumers": clean_consumers, "estimate_pct": float(estimate_pct), "created": t_commit,
             "until": t_commit + ttl, "state": "held",
         }
+        if audit_override is not None:
+            row["override_pending"] = True
+            row["operator_override"] = list(override_gates or [])
         if origin_server_id:
             row["origin_server_id"] = origin_server_id
         if eff_target_server_id:
             row["target_server_id"] = eff_target_server_id
         return keep + [row], wm, row, True
 
-    return _run_atomic_tx(path, nats_backend, tx)
+    row = _run_atomic_tx(path, nats_backend, tx)
+    if audit_override is None:
+        return row
+
+    def finish_audit(rows: list[dict[str, Any]], wm: dict[str, float], *, success: bool):
+        index = next((i for i, current in enumerate(rows) if current == row), None)
+        if index is None:
+            raise Refused("pending override reservation changed before audit finalization")
+        updated = dict(row)
+        updated.pop("override_pending")
+        replacement = [updated] if success else []
+        return rows[:index] + replacement + rows[index + 1:], wm, updated, True
+
+    try:
+        audit_override(row)
+    except Refused:
+        _run_atomic_tx(path, nats_backend, lambda rows, wm: finish_audit(rows, wm, success=False))
+        raise
+    return _run_atomic_tx(path, nats_backend, lambda rows, wm: finish_audit(rows, wm, success=True))
 
 
 def claim_launch(rid: str, *, claim_token: str, holder: str | None = None,
@@ -1015,6 +1067,8 @@ def claim_launch(rid: str, *, claim_token: str, holder: str | None = None,
         row = dict(keep[idx])
         if row["state"] != "held":
             raise Refused(f"frontier reservation {rid!r} is in state {row['state']!r}, not 'held'")
+        if row.get("override_pending"):
+            raise Refused(f"frontier reservation {rid!r} is awaiting override audit")
         if row.get("launch_claim") or row["consumers"]:
             raise Refused(
                 f"frontier reservation {rid!r} is already claimed/assigned "
@@ -1244,7 +1298,7 @@ def attach(rid: str, consumers: list[str], *, holder: str | None = None, claim_t
 
     def fn(row: dict[str, Any], t: float) -> dict[str, Any] | None:
         attached_ok["ok"] = False
-        if row["state"] != "held" or row["until"] <= t:
+        if row["state"] != "held" or row["until"] <= t or row.get("override_pending"):
             return row
         pending = row.get("launch_claim")
         if claim_token is None:

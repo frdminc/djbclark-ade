@@ -69,10 +69,6 @@ def test_codex_prepaid_credits_are_isolated_from_subscription():
     assert pools["codex"]["remaining"] == 96.0   # subscription window keeps its headroom despite $0 API credits
 
 
-def test_codex_subscription_is_not_an_openai_api_canary():
-    assert r.canary_pool(r.BY_NAME["codex"]) is None
-
-
 def test_one_account_is_unchanged_by_the_merge():
     pool = r._providers_from_accounts([ACCOUNT_B], 60)["claude"]
     assert pool["remaining"] == 60 and pool["windows"]["weekly"] == 70 and pool["windows"]["session"] == 60

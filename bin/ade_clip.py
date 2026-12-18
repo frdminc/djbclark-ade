@@ -5,7 +5,10 @@ Uses the dedicated bounded, deletable `ADE_CLIP_V1` JetStream carrier over local
 domain-separated Ed25519 signatures (`ADE-CLIP-V1\\x00` via `bin/ade_sign.py` and
 `lib/ade-sign`), static key-registry host binding (`clip-host:<sender_host>`),
 TTL/future-skew checks, SQLite replay protection, at-most-once local attempt
-tracking, and per-tick/per-minute apply rate limits. Never logs clipboard text.
+tracking, per-tick/per-minute apply rate limits, fail-closed text validation
+(refusing NUL, terminal controls, bidi controls, zero-width, and Unicode tag
+characters `U+E0000`–`U+E007F`), and consent-by-paste plus a best-effort local
+macOS after-delivery notification (validated metadata only, never clipboard text).
 """
 from __future__ import annotations
 
@@ -67,11 +70,14 @@ HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 # Forbidden terminal control characters (NUL checked separately; TAB 0x09, LF 0x0A, CR 0x0D allowed):
 # C0 0x01-0x08, 0x0B-0x0C, 0x0E-0x1F (includes ESC 0x1B), DEL 0x7F, and C1 U+0080-U+009F.
 FORBIDDEN_CONTROL_RE = re.compile(r"[\x01-\x08\x0b\x0c\x0e-\x1f\x7f\u0080-\u009f]")
-# Forbidden Unicode bidi controls and zero-width characters (operator ruling 2026-12-18, #1573 Part 2):
-# U+061C, U+200B-U+200F, U+202A-U+202E, U+2060, U+2066-U+2069, U+FEFF. Refused, never stripped. Note this also
-# refuses ZWJ (U+200D) and ZWNJ (U+200C), so emoji ZWJ sequences and some Persian/Indic text cannot be relayed.
-# `lib/ade-coord/clip.js` (`hasForbiddenClipFormatChar`) keeps the identical set; both test suites pin it.
-FORBIDDEN_FORMAT_RE = re.compile("[\u061c\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]")
+# Forbidden Unicode bidi controls, zero-width characters (operator ruling 2026-12-18, #1573 Part 2), and
+# invisible Unicode tag characters U+E0000-U+E007F (#1603: language tag U+E0001, ASCII tag block
+# U+E0020-U+E007E, cancel tag U+E007F, and reserved code points in the block):
+# U+061C, U+200B-U+200F, U+202A-U+202E, U+2060, U+2066-U+2069, U+FEFF, U+E0000-U+E007F.
+# Refused, never stripped. Note this also refuses ZWJ (U+200D) and ZWNJ (U+200C), so emoji ZWJ sequences
+# and some Persian/Indic text cannot be relayed.
+# `lib/ade-coord/clip-text-policy.js` (`hasForbiddenClipFormatChar`) keeps the identical set; both test suites pin it.
+FORBIDDEN_FORMAT_RE = re.compile("[\u061c\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff\U000e0000-\U000e007f]")
 FORMAT_CHARS_REASON = "bidi_or_zero_width"
 NOTIFY_TIMEOUT_S = 5.0
 NOTIFY_FIELD_MAX = 64
@@ -407,7 +413,7 @@ def socket_rpc(sock_path: Path, command: str, body: dict[str, Any], *, generatio
 
 
 def validate_input_bytes(raw: bytes, *, max_bytes: int = MAX_CLIP_BYTES) -> tuple[str, int, str]:
-    """Validate raw clipboard bytes. Refuses oversized input, NUL, forbidden control bytes, and invalid UTF-8."""
+    """Validate raw clipboard bytes. Refuses (never strips) oversized input, NUL, invalid UTF-8, forbidden control bytes, bidi controls, zero-width characters, and Unicode tag characters (U+E0000-U+E007F)."""
     if not isinstance(raw, (bytes, bytearray)):
         raise ClipError("expected raw bytes")
     data = bytes(raw)
@@ -422,7 +428,9 @@ def validate_input_bytes(raw: bytes, *, max_bytes: int = MAX_CLIP_BYTES) -> tupl
     if FORBIDDEN_CONTROL_RE.search(text):
         raise ClipError("clipboard payload contains forbidden control bytes (refused, never stripped)")
     if FORBIDDEN_FORMAT_RE.search(text):
-        raise ClipError("clipboard payload contains bidi control or zero-width characters (refused, never stripped)")
+        raise ClipError(
+            "clipboard payload contains bidi control, zero-width, or Unicode tag characters (refused, never stripped)"
+        )
     return text, len(data), sha256_hex(data)
 
 
@@ -1031,10 +1039,20 @@ def post_clip_notification(
 
     The text comes only from the already-validated sender host and role plus the character count; clipboard
     content is never part of it. Values go to `osascript` as argv items read by `on run argv`, never through a shell
-    or an AppleScript string. Returns False on any failure (never raises): a notification failure must not undo or
-    block the delivery.
+    or an AppleScript string.
+
+    Notifier override policy (#1603): ambient `ADE_CLIP_NOTIFY_BIN` is ignored on production macOS
+    (`sys.platform == "darwin"` with `allow_non_darwin=False`) so deliveries always invoke `/usr/bin/osascript`;
+    `ADE_CLIP_NOTIFY_BIN` is honored only off macOS or when `allow_non_darwin=True`, while explicit
+    `notify_bin_override` remains available for unit tests. Returns False on subprocess, OS, timeout, or path
+    value errors so a notification failure never undoes or blocks the delivery.
     """
-    raw = notify_bin_override if notify_bin_override is not None else os.environ.get("ADE_CLIP_NOTIFY_BIN", "").strip()
+    env_notify_bin = (
+        os.environ.get("ADE_CLIP_NOTIFY_BIN", "").strip()
+        if (sys.platform != "darwin" or allow_non_darwin)
+        else ""
+    )
+    raw = notify_bin_override.strip() if notify_bin_override is not None else env_notify_bin
     if raw:
         notify_bin = str(Path(raw).expanduser())
     elif sys.platform == "darwin" and not allow_non_darwin:
@@ -1061,7 +1079,7 @@ def post_clip_notification(
             env=_safe_clip_env(),
             check=False,
         )
-    except (subprocess.TimeoutExpired, OSError):
+    except (subprocess.SubprocessError, OSError, ValueError):
         return False
     return proc.returncode == 0
 
@@ -1252,7 +1270,7 @@ def recv_once(
     now_ms: int | None = None,
     log_stream: Any = None,
 ) -> dict[str, Any]:
-    """Pull ADE_CLIP_V1 messages, verify Ed25519 signature + host binding + replay, apply at most once, and ack."""
+    """Pull ADE_CLIP_V1 messages, verify Ed25519 signature + host binding + text policy + replay, apply at most once (paste is consent, no per-delivery approval), ack, and post a best-effort local macOS notice on success."""
     if not allow_non_darwin and sys.platform != "darwin":
         raise NoRouteError("ade-clip-recv runs on macOS only")
     role_id = safe_token(role_id, "role_id")
@@ -1680,7 +1698,7 @@ def main_send(argv: list[str] | None = None) -> int:
 def main_recv(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="ade-clip-recv",
-        description="Pull Ed25519-signed clipboard messages from ADE_CLIP_V1 on the Mac and apply at most once via clip.",
+        description="Pull Ed25519-signed clipboard messages from ADE_CLIP_V1 on the Mac, apply at most once via clip (no per-delivery approval), and post a local macOS notice.",
     )
     parser.add_argument("--role", default=os.environ.get("ADE_CLIP_ROLE", DEFAULT_ROLE), help=f"Mac coord role to pull (default: {DEFAULT_ROLE})")
     parser.add_argument("--limit", default=str(DEFAULT_RECV_LIMIT), help=f"Max messages per pull (default: {DEFAULT_RECV_LIMIT})")
@@ -1694,7 +1712,7 @@ def main_recv(argv: list[str] | None = None) -> int:
     parser.add_argument("--duration", default=str(DEFAULT_RECV_DURATION_S), help=f"Watch duration seconds; 0 runs until signal (default: {DEFAULT_RECV_DURATION_S:g})")
     parser.add_argument("--clip-bin", default=None, help="Explicit path to local clip executable (or ADE_CLIP_BIN)")
     parser.add_argument("--coord-bin", default=None, help="Explicit path to bin/ade-coord executable (or ADE_CLIP_COORD_BIN)")
-    parser.add_argument("--notify-bin", default=None, help="Explicit osascript-compatible executable for the after-delivery notice (or ADE_CLIP_NOTIFY_BIN); for tests")
+    parser.add_argument("--notify-bin", default=None, help="Explicit osascript-compatible executable for the after-delivery notice (tests; env ADE_CLIP_NOTIFY_BIN is honored only off macOS or with --allow-non-darwin)")
     parser.add_argument("--sock", default=None, help="Explicit coord.sock path override (or ADE_CLIP_COORD_SOCK)")
     parser.add_argument("--allow-non-darwin", action="store_true", help="Allow running outside macOS (for unit tests)")
     parser.add_argument("--json", action="store_true", dest="as_json", help="Emit safe structured JSON summary on stdout")

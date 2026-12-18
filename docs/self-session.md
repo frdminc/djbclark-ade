@@ -313,18 +313,36 @@ from the running Paseo daemon, then resolves its workspace from the live registr
 the window as the workspace, so the names can be identical. If a required field cannot be
 verified, the location reads `unverified`. Re-run `finish` to refresh it without repeating the archive.
 
-`finish` pins the verified successor's active workspace when the daemon provides pin state. It keeps
-an existing pin in place and verifies a new pin from the daemon's response for the exact workspace ID.
-A repeated `finish` keeps the original target and retries only while pin confirmation is missing.
-After a verified pin, a manual unpin stays in effect. When the original window cannot be read back
-or the successor moves, the record keeps the last verified pin as history without reporting a current pin.
-It adds a current-work subtitle to a bare `LEAD <repo>` window when the recorded repo lead owns the
-window, the live tab title supplies a usable topic, the daemon proves automation set the generic title,
-and the window has no independent live peers. The native title lock protects operator-titled windows.
-Older daemons without title provenance, custom titles, and shared windows keep their current names.
-The `successor_workspace_discovery` record reports pin and subtitle outcomes. An unavailable pin or
-subtitle is advisory and leaves retirement complete. `finish` reads the new location after a subtitle
-request, then checks the lead window title before printing the final location line.
+**Successor workspace discovery (2026-12-18, #1457 / #1582 / #1588).** `finish` pins the verified
+successor's active workspace only when `record['repo_lead']` proves this successor is the recorded
+repo lead, the live agent listing confirms no independent top-level peers (`shared-window`), and the
+daemon provides pin state. Non-lead successors and shared windows skip both pinning and subtitling
+(`reason: "not-repo-lead"` or `"shared-window"`). It keeps an existing pin in place and verifies a
+new pin from the daemon's response for the exact workspace ID. A repeated `finish` keeps the original
+target and retries only while pin confirmation is missing; after a verified pin, a manual unpin stays
+in effect (`status: "unpinned"`). When the original window cannot be read back or the successor moves,
+the record keeps the last verified pin (`last_verified_pinned_at`) as history without reporting a
+current pin.
+
+For an already standardized bare `LEAD <repo>` window, `finish` may append a current-work subtitle
+`LEAD <repo> (<work>)` when the same repo-lead and solo-window checks pass, the live tab title matches
+`identity.title` and supplies a usable topic, and the daemon descriptor reports `titleSource: "automation"`.
+Before calling `paseo workspace rename`, `finish` acquires `ade-worker-run`'s locks in `rename-lead`'s
+exact order (`$ADE_WORKER_RUN_STATE/<successor>.lock`, then `_global.lock`, with a short bounded wait
+so contention stays advisory) and performs a fresh check-then-act `paseo workspace ls` read under that
+lock to re-verify exact `LEAD <repo>` name and `titleSource: "automation"`. This serializes against
+`ade-worker-run rename-lead` and `ade-tidy`, but remains a check-then-act guard rather than an unproven
+atomic daemon refusal (a concurrent operator UI rename outside the lock remains a narrow race). Whether
+a live Paseo daemon preserves `titleSource: "automation"` or flips it to `"user"` after a CLI
+`paseo workspace rename` (which would turn later `rename-lead` calls into no-ops) remains an unverified
+host-side check. On a repeat `finish`, if the window still holds the previously verified subtitle name,
+`finish` preserves `title: {"status": "verified", "name": "..."}` rather than overwriting it with
+`not-generic-title` (and if the window is later renamed away or temporarily unreadable, `last_verified_name`
+is preserved as history). Older daemons without `titleSource` provenance, custom/operator-titled windows,
+non-lead successors, and shared windows keep their current names. The `successor_workspace_discovery`
+record reports pin and subtitle outcomes; an unavailable pin, lock contention, or subtitle failure is
+advisory and leaves retirement complete. `finish` re-reads the location after a subtitle request, then
+reuses the live workspace/agent snapshot for `lead_window` before printing the final location line.
 
 Once the predecessor is archived, `finish` rebinds every active, unexpired `ade_claims` claim the predecessor owned to the successor (cl-succ, 2026-11-15): same claim id, a `history` line `rebound from <predecessor> by self-handoff <token>`, ids saved as `rebound_claims` in the record (a failure as `claims_rebind_error`; it never fails `finish`, and a re-run retries it). The rebind is `ade_claims.py successor-of` (docs/git-guard.md) and is refused unless the record is `archived` and names this agent as successor. `finish` also records the predecessor's active claim ids just before it archives (`predecessor_claims`, merged on every look, never shrunk; `finish` also scans the claims' own `history` for a plugin rebind away from the predecessor, so an archive done by someone else before `finish` ran, or a re-run after `archive-unknown`, is covered too). A claim in that list that is not the successor's afterwards was rebound to another agent created in its workspace by the ade-claim plugin (operator ruling Q4) between the archive and `finish`: `finish` does not take it back from that live agent and does not hide it, it lists it as `claims_not_rebound` (id, owner) in the record and the progress output; resolve it with that owner (release + new). Released, merged, expired or deleted claims are normal endings and not listed. Never `release` and re-`new` a claim after a self-handoff.
 
@@ -593,8 +611,9 @@ Two steps of `finish` run after the archive is confirmed (and again on a re-run 
    `rename-unarchived-predecessor`, `name-readback-mismatch` (failed, retried by a re-run of `finish`). A record from before st-01
    has no `identity` and is left alone. A later handoff never inherits a `RETIRED ...` name as a title (a revived retired agent
    handing off falls through to the chain record).
-2. **Advise the lead window.** After workspace discovery, `finish` reads `paseo workspace ls` and accepts either
-   `LEAD <repo>` or `LEAD <repo> (<work>)`. It uses the live successor workspace ID when verified. The fallback
+2. **Advise the lead window (updated 2026-12-18, #1582 / #1588).** After workspace discovery, `finish` reuses the live
+   workspace listing (or reads `paseo workspace ls` when location was unverified) and accepts either `LEAD <repo>` or
+   `LEAD <repo> (<work>)`. It uses the live successor workspace ID when verified. The fallback
    window is the record's `workspace` for an `existing` placement; for a `new-local` one (the
    predecessor's workspace had vanished, so the successor has a window of its own) it is the `workspaceId` in the successor's daemon
    state file `<home>/agents/*/<id>.json`, and when that cannot be read the advice is given anyway (`rename-advised`, `reason`
@@ -608,10 +627,13 @@ Two steps of `finish` run after the archive is confirmed (and again on a re-run 
    fitting within `NAME_LIMIT`; multi-repo, malformed, missing, symlinked or unreadable files omit it without failing `finish`),
    `command` appends `--repo <repo>`. When `identity.title` is a non-placeholder, non-derived, non-bootstrap, non-`RETIRED`, non-bare-`LEAD <repo>`
    title, `command` appends a cleaned, `NAME_LIMIT`-bounded, shell-quoted `--window-middle <middle>`. The stderr progress hint only
-   appends optional `[--window-middle "WORK"]` and/or `[--repo REPO]` placeholders for whichever flags were not already filled in. It only
-   observes: `rename-lead` resolves the window from the calling lead's own agent record and takes its own lock, so the successor runs
-   it itself (SKILL `self-handoff`, `skills/self-handoff/SKILL.md`). The separate completion discovery check can subtitle an
-   already standardized `LEAD <repo>` window with verified automation provenance and an independent peer census.
+   appends optional `[--window-middle "WORK"]` and/or `[--repo REPO]` placeholders for whichever flags were not already filled in.
+   General automatic renaming of unstandardized or operator-titled windows remains judged not worth the risk to the operator's sidebar:
+   `advise_lead_window` only observes and advises `rename-lead`, which resolves the window from the calling lead's own agent record and
+   takes its own lock, so the successor runs it itself (SKILL `self-handoff`, `skills/self-handoff/SKILL.md`). The narrow exception in
+   completion discovery (#1582 / #1588) only appends a topic subtitle to an already standardized bare `LEAD <repo>` window owned by
+   the sole recorded repo lead with verified `titleSource: "automation"` and no independent live peers, serialized under `rename-lead`'s
+   own lock order (`$ADE_WORKER_RUN_STATE/<successor>.lock`, then `_global.lock`).
 
 ### C0c. Manual succession link (`ade-self-session link`) and repo-keyed lead lookup (`bin/ade-lead-of`, 2026-11-26)
 

@@ -32,8 +32,9 @@ ENV_NO_ARG_LONG = frozenset({
     b"--ignore-signal",
     b"--list-signal-handling",
 })
-ENV_ARG_LONG = frozenset({b"--unset", b"--chdir"})
+ENV_ARG_LONG = frozenset({b"--argv0", b"--unset", b"--chdir"})
 ENV_PREFIX_LONG = (
+    b"--argv0=",
     b"--unset=",
     b"--chdir=",
     b"--block-signal=",
@@ -87,7 +88,7 @@ def _shell_shebang(line: bytes) -> bool:
             for idx, ch in enumerate(short):
                 if ch in b"i0v":
                     continue
-                if ch in b"uCP":
+                if ch in b"auCP":
                     if idx + 1 >= len(short):
                         if not tokens:
                             return False

@@ -119,3 +119,108 @@ def test_hooks_and_ade_update_run_cleanly_from_readonly_non_git_copy(tmp_path):
         assert not list(ro.rglob("*.pyc")), ".pyc leaked into read-only tree"
     finally:
         _chmod_tree(ro, writable=True)
+
+
+def _copy_minimal_ade_tree(dest: Path) -> Path:
+    """Create a self-contained non-git ADE copy with bin/, claude/hooks/, config/, and skills/."""
+    dest.mkdir(parents=True, exist_ok=True)
+    ignore = shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo", ".git")
+    for sub in ("bin", "claude/hooks", "config"):
+        shutil.copytree(REPO / sub, dest / sub, ignore=ignore, symlinks=True)
+    sample_skill = dest / "skills" / "sample-ro"
+    sample_skill.mkdir(parents=True)
+    (sample_skill / "SKILL.md").write_text(
+        "---\nname: sample-ro\ndescription: Read-only ADE_ROOT sample skill.\n---\n",
+        encoding="utf-8",
+    )
+    return dest
+
+
+def test_core_readonly_tools_honor_readonly_ade_root_with_zero_writes(tmp_path):
+    """With ADE_ROOT pointing at a `chmod -R a-w` copy, core read-only helpers run cleanly and write nothing."""
+    ro = _copy_minimal_ade_tree(tmp_path / "ade-ro")
+    assert not list(ro.rglob("__pycache__"))
+
+    _chmod_tree(ro, writable=False)
+    try:
+        fake_home = tmp_path / "fake-home"
+        fake_home.mkdir(exist_ok=True)
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("PYTHONDONTWRITEBYTECODE", "PYTHONPYCACHEPREFIX", "ADE_DEV_CHECKOUT", "SKILL_EVERYWHERE_ADE")
+        }
+        env["HOME"] = str(fake_home)
+        env["XDG_STATE_HOME"] = str(tmp_path / "xdg-state")
+        env["ADE_ROOT"] = str(ro)
+
+        # 1. ade_ops_paths CLI resolves ADE_ROOT and ade-dev-checkout from the read-only copy.
+        for subcmd in ("ade-root", "ade-dev-checkout"):
+            res = subprocess.run(
+                [sys.executable, str(ro / "bin" / "ade_ops_paths.py"), subcmd],
+                capture_output=True, text=True, env=env, timeout=30, check=False,
+            )
+            assert res.returncode == 0, f"{subcmd} failed: {res.stderr}"
+            assert Path(res.stdout.strip()) == ro.resolve()
+
+        # 2. ade-config check & get honor ADE_ROOT (even when invoked from the live checkout) without writing.
+        for argv in (
+            [sys.executable, str(REPO / "bin" / "ade-config"), "check", "--json", "--home", str(fake_home)],
+            [sys.executable, str(ro / "bin" / "ade-config"), "get", "schema_version", "--home", str(fake_home)],
+        ):
+            res = subprocess.run(argv, capture_output=True, text=True, env=env, timeout=30, check=False)
+            assert res.returncode == 0, f"{argv} failed: {res.stdout}\n{res.stderr}"
+            if "check" in argv:
+                payload = json.loads(res.stdout)
+                assert payload["ok"] is True
+                assert str(ro.resolve()) in str(payload["provenance"])
+
+        # 3. ade-roster honors ADE_ROOT (even when invoked from the live checkout) and lists the sample skill.
+        roster = subprocess.run(
+            [sys.executable, str(REPO / "bin" / "ade-roster")],
+            capture_output=True, text=True, env=env, timeout=30, check=False,
+        )
+        assert roster.returncode == 0, roster.stderr
+        assert "sample-ro" in roster.stdout
+
+        # 4. ade-approval-window status runs cleanly from the read-only copy (0=open, 1=closed; never crashes).
+        aw = subprocess.run(
+            [sys.executable, str(ro / "bin" / "ade-approval-window"), "status", "--json"],
+            capture_output=True, text=True, env=env, timeout=30, check=False,
+        )
+        assert aw.returncode in (0, 1), aw.stderr
+        assert "open" in json.loads(aw.stdout)
+
+        assert not list(ro.rglob("__pycache__")), "bytecode cache leaked into read-only ADE_ROOT"
+        assert not list(ro.rglob("*.pyc")), ".pyc leaked into read-only ADE_ROOT"
+    finally:
+        _chmod_tree(ro, writable=True)
+
+
+def test_core_readonly_tools_suppress_bytecode_even_on_writable_ade_root(tmp_path):
+    """Even on a writable ADE_ROOT copy (without -B / PYTHONDONTWRITEBYTECODE), core tools create no __pycache__."""
+    tree = _copy_minimal_ade_tree(tmp_path / "ade-rw")
+    fake_home = tmp_path / "fake-home"
+    fake_home.mkdir(exist_ok=True)
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("PYTHONDONTWRITEBYTECODE", "PYTHONPYCACHEPREFIX", "ADE_DEV_CHECKOUT", "SKILL_EVERYWHERE_ADE")
+    }
+    env["HOME"] = str(fake_home)
+    env["XDG_STATE_HOME"] = str(tmp_path / "xdg-state")
+    env["ADE_ROOT"] = str(tree)
+
+    for argv in (
+        [sys.executable, str(tree / "bin" / "ade_ops_paths.py"), "ade-root"],
+        [sys.executable, str(tree / "bin" / "ade-config"), "check", "--home", str(fake_home)],
+        [sys.executable, str(tree / "bin" / "ade-roster")],
+        [sys.executable, str(tree / "bin" / "ade-approval-window"), "status", "--json"],
+    ):
+        res = subprocess.run(argv, capture_output=True, text=True, env=env, timeout=30, check=False)
+        ok_codes = (0, 1) if "ade-approval-window" in argv[1] else (0,)
+        assert res.returncode in ok_codes, f"{argv} failed rc={res.returncode}: {res.stderr}"
+
+    assert not list(tree.rglob("__pycache__")), f"__pycache__ created in writable ADE_ROOT: {list(tree.rglob('__pycache__'))}"
+    assert not list(tree.rglob("*.pyc")), f".pyc created in writable ADE_ROOT: {list(tree.rglob('*.pyc'))}"
+

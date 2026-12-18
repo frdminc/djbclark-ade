@@ -233,6 +233,8 @@ FAKE_GH_SCRIPT = textwrap.dedent(
             resp = cfg["workflow_runs"]
         else:
             resp = {"total_count": 0, "workflow_runs": []}
+        if isinstance(resp, dict) and resp.get("sleep"):
+            time.sleep(float(resp["sleep"]))
         if isinstance(resp, dict) and resp.get("error"):
             print(resp["error"], file=sys.stderr)
             raise SystemExit(int(resp.get("rc", 1)))
@@ -1933,3 +1935,430 @@ def test_checks_startup_failure_fails_immediately_even_with_active_or_queued_che
     )
     assert rb.returncode == 1, rb.stderr
     assert json.loads(rb.stdout)["reason"] == "checks_failed"
+
+
+# --- Issue #1270: end-to-end active/queued/mixed/terminal/marker/unknown classification tests ---
+
+def test_1270_e2e_older_head_canceled_while_current_pending(tmp_path):
+    """Case (1): canceled/failed run on older head never fails or passes current pending head."""
+    old_sha = "1" * 40
+    cur_sha = "2" * 40
+    cfg = {
+        "created_sub_id": "sub_1270_old_cancel",
+        "create_http_status": 201,
+        "pr_views": [
+            pr_state(
+                head=cur_sha,
+                checks=[
+                    {"__typename": "CheckRun", "name": "fast", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                ],
+            ),
+        ],
+        "workflow_runs_seq": [
+            {
+                "total_count": 3,
+                "workflow_runs": [
+                    {"id": 100, "status": "completed", "conclusion": "cancelled", "head_sha": old_sha},
+                    {"id": 101, "status": "completed", "conclusion": "failure", "head_sha": old_sha},
+                    {"id": 200, "status": "in_progress", "head_sha": cur_sha},
+                ],
+            },
+        ],
+    }
+    env, _ = make_env(tmp_path, cfg, extra_env={"GH_PR_WAIT_TEST_MIN_INTERVAL": "0.05"})
+    r = run_wait(
+        ["https://github.com/djbclark/demo/pull/42", "--for", "checks", "--timeout", "0.4s", "--no-deadline", "--no-cancel-superseded", "--no-auto-rerun", "--json"],
+        env,
+    )
+    assert r.returncode == 8, r.stderr
+    res = json.loads(r.stdout)
+    assert res["ok"] is False
+    assert res["head"] == cur_sha
+    assert res["reason"] == "timeout"
+    assert res["last_observed_check_state"] == "checks_in_progress"
+    assert res["classification"] == "active_timeout"
+    assert res["resumable"] is True
+    assert res["run_url"] == "https://github.com/djbclark/demo/actions/runs/200"
+    assert res["check_urls"] == ["https://github.com/djbclark/demo/actions/runs/200"]
+    assert res["check_breakdown"]["active"] == 1
+    assert res["check_breakdown"]["active_workflow_runs"] == 1
+
+
+def test_1270_e2e_latest_head_hard_failure_exit_and_timeout(tmp_path):
+    """Case (2): latest-head hard failure reports terminal_failure on immediate exit, mixed-pending timeout, and lagging-rollup timeout."""
+    sha = "3" * 40
+    fail_url = "https://github.com/djbclark/demo/actions/runs/555/job/666"
+
+    # (a) Immediate exit 1 on latest-head hard failure with validated detailsUrl
+    cfg_imm = {
+        "created_sub_id": "sub_1270_fail_imm",
+        "create_http_status": 201,
+        "pr_views": [
+            pr_state(
+                head=sha,
+                checks=[
+                    {
+                        "__typename": "CheckRun",
+                        "name": "untrusted-fail-name",
+                        "status": "COMPLETED",
+                        "conclusion": "FAILURE",
+                        "detailsUrl": fail_url,
+                    },
+                ],
+            ),
+        ],
+    }
+    env_imm, _ = make_env(tmp_path / "imm", cfg_imm)
+    r_imm = run_wait(
+        ["https://github.com/djbclark/demo/pull/42", "--for", "checks", "--timeout", "2s", "--no-deadline", "--no-cancel-superseded", "--no-auto-rerun", "--json"],
+        env_imm,
+    )
+    assert r_imm.returncode == 1, r_imm.stderr
+    res_imm = json.loads(r_imm.stdout)
+    assert res_imm["ok"] is False
+    assert res_imm["head"] == sha
+    assert res_imm["reason"] == "checks_failed"
+    assert res_imm["classification"] == "terminal_failure"
+    assert res_imm["resumable"] is False
+    assert res_imm["run_url"] == fail_url
+    assert "untrusted-fail-name" not in r_imm.stdout + r_imm.stderr
+
+    # (b) Hard failure alongside queued sibling hitting timeout -> terminal_failure (never queued_timeout)
+    cfg_mix = {
+        "create_error": {"stderr": "HTTP 403 Forbidden", "rc": 1},
+        "pr_views": [
+            pr_state(
+                head=sha,
+                checks=[
+                    {
+                        "__typename": "CheckRun",
+                        "name": "linux",
+                        "status": "COMPLETED",
+                        "conclusion": "FAILURE",
+                        "detailsUrl": fail_url,
+                    },
+                    {
+                        "__typename": "CheckRun",
+                        "name": "macos",
+                        "status": "QUEUED",
+                        "detailsUrl": "https://github.com/djbclark/demo/actions/runs/555/job/667",
+                    },
+                ],
+            ),
+        ],
+    }
+    env_mix, _ = make_env(tmp_path / "mix", cfg_mix, extra_env={"GH_PR_WAIT_TEST_MIN_INTERVAL": "0.05"})
+    r_mix = run_wait(
+        ["https://github.com/djbclark/demo/pull/42", "--for", "checks", "--fallback-interval", "0.05", "--timeout", "0.35s", "--no-deadline", "--no-cancel-superseded", "--no-auto-rerun", "--json"],
+        env_mix,
+    )
+    assert r_mix.returncode == 8, r_mix.stderr
+    res_mix = json.loads(r_mix.stdout)
+    assert res_mix["reason"] == "timeout"
+    assert res_mix["last_observed_check_state"] == "unknown"
+    assert res_mix["classification"] == "terminal_failure"
+    assert res_mix["resumable"] is False
+    assert res_mix["run_url"] == fail_url
+
+    # (c) Lagging rollup with unresolved hard-failing Actions run timing out -> terminal_failure + canonical run_url
+    cfg_lag = {
+        "create_error": {"stderr": "HTTP 403 Forbidden", "rc": 1},
+        "pr_views": [
+            pr_state(
+                head=sha,
+                checks=[{"__typename": "CheckRun", "name": "fast", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+            ),
+        ],
+        "workflow_runs_seq": [
+            {
+                "total_count": 1,
+                "workflow_runs": [
+                    {"id": 303, "status": "completed", "conclusion": "failure", "head_sha": sha},
+                ],
+            },
+        ],
+    }
+    env_lag, _ = make_env(tmp_path / "lag", cfg_lag, extra_env={"GH_PR_WAIT_TEST_MIN_INTERVAL": "0.05"})
+    r_lag = run_wait(
+        ["https://github.com/djbclark/demo/pull/42", "--for", "checks", "--fallback-interval", "0.05", "--timeout", "0.35s", "--no-deadline", "--no-cancel-superseded", "--no-auto-rerun", "--json"],
+        env_lag,
+    )
+    assert r_lag.returncode == 8, r_lag.stderr
+    res_lag = json.loads(r_lag.stdout)
+    assert res_lag["ok"] is False
+    assert res_lag["classification"] == "terminal_failure"
+    assert res_lag["resumable"] is False
+    assert res_lag["run_url"] == "https://github.com/djbclark/demo/actions/runs/303"
+
+
+def test_1270_e2e_current_workflow_exists_before_rollup_registration(tmp_path):
+    """Case (3): empty rollup with an active same-head Actions workflow run waits and reports active_timeout + run_url."""
+    sha = "4" * 40
+    cfg = {
+        "create_error": {"stderr": "HTTP 403 Forbidden", "rc": 1},
+        "pr_views": [pr_state(head=sha, checks=[])],
+        "workflow_runs_seq": [
+            {
+                "total_count": 1,
+                "workflow_runs": [
+                    {"id": 701, "name": "UNTRUSTED WORKFLOW NAME", "status": "in_progress", "head_sha": sha},
+                ],
+            },
+        ],
+    }
+    env, _ = make_env(tmp_path / "empty_active", cfg, extra_env={"GH_PR_WAIT_TEST_MIN_INTERVAL": "0.05"})
+    r = run_wait(
+        ["https://github.com/djbclark/demo/pull/42", "--for", "checks", "--fallback-interval", "0.05", "--timeout", "0.35s", "--no-deadline", "--no-cancel-superseded", "--no-auto-rerun", "--json"],
+        env,
+    )
+    assert r.returncode == 8, r.stderr
+    res = json.loads(r.stdout)
+    assert res["ok"] is False
+    assert res["head"] == sha
+    assert res["reason"] == "timeout"
+    assert res["last_observed_check_state"] == "checks_in_progress"
+    assert res["classification"] == "active_timeout"
+    assert res["resumable"] is True
+    assert res["run_url"] == "https://github.com/djbclark/demo/actions/runs/701"
+    assert res["check_breakdown"]["active"] == 1
+    assert res["check_breakdown"]["active_workflow_runs"] == 1
+    assert "UNTRUSTED WORKFLOW NAME" not in r.stdout + r.stderr
+
+
+def test_1270_e2e_queue_only_timeout(tmp_path):
+    """Case (4): queue-only timeout preserves legacy reason/exit 8 and emits queued_timeout + run_url."""
+    sha = "5" * 40
+    queued_url = "https://github.com/djbclark/demo/actions/runs/801/job/802"
+    cfg = {
+        "created_sub_id": "sub_1270_queue_only",
+        "create_http_status": 201,
+        "pr_views": [
+            pr_state(
+                head=sha,
+                checks=[
+                    {"__typename": "CheckRun", "name": "linux", "status": "QUEUED", "detailsUrl": queued_url},
+                    {"__typename": "CheckRun", "name": "macos", "status": "WAITING"},
+                ],
+            ),
+        ],
+    }
+    env, _ = make_env(tmp_path, cfg, extra_env={"GH_PR_WAIT_TEST_MIN_INTERVAL": "0.05"})
+    r = run_wait(
+        ["https://github.com/djbclark/demo/pull/42", "--for", "checks", "--timeout", "0.4s", "--no-deadline", "--no-cancel-superseded", "--no-auto-rerun", "--json"],
+        env,
+    )
+    assert r.returncode == 8, r.stderr
+    res = json.loads(r.stdout)
+    assert res["ok"] is False
+    assert res["head"] == sha
+    assert res["reason"] == "timeout_queued_runner_capacity"
+    assert res["last_observed_check_state"] == "runner_queue"
+    assert res["classification"] == "queued_timeout"
+    assert res["resumable"] is True
+    assert res["run_url"] == queued_url
+    assert res["check_breakdown"]["active"] == 0
+    assert res["check_breakdown"]["queued"] == 2
+
+
+def test_1270_e2e_mixed_active_and_queued_timeout(tmp_path):
+    """Case (5): mixed active + queued timeout reports mixed_active_queued_timeout and rejects foreign URLs."""
+    sha = "6" * 40
+    active_url = "https://github.com/djbclark/demo/actions/runs/901/job/902"
+    queued_url = "https://github.com/djbclark/demo/actions/runs/901/job/903"
+    cfg = {
+        "create_error": {"stderr": "HTTP 403 Forbidden", "rc": 1},
+        "pr_views": [
+            pr_state(
+                head=sha,
+                checks=[
+                    {"__typename": "CheckRun", "name": "linux", "status": "IN_PROGRESS", "detailsUrl": active_url},
+                    {"__typename": "CheckRun", "name": "macos", "status": "QUEUED", "detailsUrl": queued_url},
+                    {"__typename": "CheckRun", "name": "evil", "status": "QUEUED", "detailsUrl": "https://evil.example.com/phish"},
+                ],
+            ),
+        ],
+    }
+    env, _ = make_env(tmp_path, cfg, extra_env={"GH_PR_WAIT_TEST_MIN_INTERVAL": "0.05"})
+    r = run_wait(
+        ["https://github.com/djbclark/demo/pull/42", "--for", "checks", "--fallback-interval", "0.05", "--timeout", "0.35s", "--no-deadline", "--no-cancel-superseded", "--no-auto-rerun", "--json"],
+        env,
+    )
+    assert r.returncode == 8, r.stderr
+    res = json.loads(r.stdout)
+    assert res["ok"] is False
+    assert res["head"] == sha
+    assert res["reason"] == "timeout"
+    assert res["last_observed_check_state"] == "checks_in_progress"
+    assert res["classification"] == "mixed_active_queued_timeout"
+    assert res["resumable"] is True
+    assert res["check_breakdown"]["active"] == 1
+    assert res["check_breakdown"]["queued"] == 2
+    assert res["run_url"] == active_url
+    assert res["check_urls"] == [active_url, queued_url]
+    assert "evil.example.com" not in r.stdout + r.stderr
+
+
+def test_1270_e2e_marker_pending_timeout(tmp_path):
+    """Case (6): CI green with adversary-marker pending reports marker_pending and resumable=True."""
+    sha = "7" * 40
+    marker_url = "https://github.com/djbclark/demo/actions/runs/950"
+    cfg = {
+        "create_error": {"stderr": "HTTP 403 Forbidden", "rc": 1},
+        "pr_views": [
+            pr_state(
+                head=sha,
+                checks=[
+                    {"__typename": "CheckRun", "name": "pytest-linux", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                    {"__typename": "StatusContext", "context": "adversary-marker", "state": "PENDING", "targetUrl": marker_url},
+                ],
+            ),
+        ],
+    }
+    env, _ = make_env(tmp_path, cfg, extra_env={"GH_PR_WAIT_TEST_MIN_INTERVAL": "0.05"})
+    r = run_wait(
+        ["https://github.com/djbclark/demo/pull/42", "--for", "checks", "--fallback-interval", "0.05", "--timeout", "0.35s", "--no-deadline", "--no-cancel-superseded", "--no-auto-rerun", "--json"],
+        env,
+    )
+    assert r.returncode == 8, r.stderr
+    res = json.loads(r.stdout)
+    assert res["ok"] is False
+    assert res["head"] == sha
+    assert res["reason"] == "timeout"
+    assert res["last_observed_check_state"] == "adversary_marker_pending"
+    assert res["classification"] == "marker_pending"
+    assert res["resumable"] is True
+    assert res["check_breakdown"]["marker_pending"] == 1
+    assert res["run_url"] == marker_url
+
+
+def test_1270_e2e_ambiguous_metadata_never_passes(tmp_path):
+    """Case (7): empty rollup (no runs), malformed rollup, and actions/runs API error all exit 8 unknown_metadata."""
+    sha = "8" * 40
+
+    # (a) Empty rollup with zero Actions runs -> never declares pass
+    cfg_empty = {
+        "create_error": {"stderr": "HTTP 403 Forbidden", "rc": 1},
+        "pr_views": [pr_state(head=sha, checks=[])],
+        "workflow_runs_seq": [{"total_count": 0, "workflow_runs": []}],
+    }
+    env_e, _ = make_env(tmp_path / "empty", cfg_empty, extra_env={"GH_PR_WAIT_TEST_MIN_INTERVAL": "0.05"})
+    re = run_wait(
+        ["https://github.com/djbclark/demo/pull/42", "--for", "checks", "--fallback-interval", "0.05", "--timeout", "0.35s", "--no-deadline", "--no-cancel-superseded", "--no-auto-rerun", "--json"],
+        env_e,
+    )
+    assert re.returncode == 8, re.stderr
+    res_e = json.loads(re.stdout)
+    assert res_e["ok"] is False
+    assert res_e["classification"] == "unknown_metadata"
+    assert res_e["last_observed_check_state"] == "unknown"
+    assert res_e["resumable"] is False
+    assert res_e["run_url"] is None
+
+    # (b) Malformed rollup -> unknown_metadata
+    bad_pr = pr_state(head=sha)
+    bad_pr["statusCheckRollup"] = "corrupt"  # type: ignore[assignment]
+    cfg_bad = {
+        "create_error": {"stderr": "HTTP 403 Forbidden", "rc": 1},
+        "pr_views": [bad_pr],
+    }
+    env_b, _ = make_env(tmp_path / "bad", cfg_bad, extra_env={"GH_PR_WAIT_TEST_MIN_INTERVAL": "0.05"})
+    rb = run_wait(
+        ["https://github.com/djbclark/demo/pull/42", "--for", "checks", "--fallback-interval", "0.05", "--timeout", "0.35s", "--no-deadline", "--no-cancel-superseded", "--no-auto-rerun", "--json"],
+        env_b,
+    )
+    assert rb.returncode == 8, rb.stderr
+    res_b = json.loads(rb.stdout)
+    assert res_b["ok"] is False
+    assert res_b["classification"] == "unknown_metadata"
+    assert res_b["resumable"] is False
+    assert res_b["run_url"] is None
+
+    # (c) Green rollup + actions/runs 502 API error -> fail closed as unknown_metadata, never pass
+    cfg_err = {
+        "create_error": {"stderr": "HTTP 403 Forbidden", "rc": 1},
+        "pr_views": [
+            pr_state(
+                head=sha,
+                checks=[{"__typename": "CheckRun", "name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+            ),
+        ],
+        "workflow_runs_seq": [{"error": "HTTP 502 Bad Gateway", "rc": 1}],
+    }
+    env_err, _ = make_env(tmp_path / "err", cfg_err, extra_env={"GH_PR_WAIT_TEST_MIN_INTERVAL": "0.05"})
+    r_err = run_wait(
+        ["https://github.com/djbclark/demo/pull/42", "--for", "checks", "--fallback-interval", "0.05", "--timeout", "0.35s", "--no-deadline", "--no-cancel-superseded", "--no-auto-rerun", "--json"],
+        env_err,
+    )
+    assert r_err.returncode == 8, r_err.stderr
+    res_err = json.loads(r_err.stdout)
+    assert res_err["ok"] is False
+    assert res_err["classification"] == "unknown_metadata"
+    assert res_err["resumable"] is False
+    assert res_err["run_url"] is None
+
+
+def test_1270_e2e_empty_rollup_preserves_workflow_on_deadline_error(tmp_path):
+    """If an earlier tick observed an active workflow behind an empty rollup, a deadline-cutoff read preserves it."""
+    sha = "9" * 40
+    cfg = {
+        "create_error": {"stderr": "HTTP 403 Forbidden", "rc": 1},
+        "pr_views": [pr_state(head=sha, checks=[])],
+        "workflow_runs_seq": [
+            {"total_count": 1, "workflow_runs": [{"id": 7711, "head_sha": sha, "status": "in_progress", "conclusion": None}]},
+            {"sleep": 1.0, "total_count": 1, "workflow_runs": [{"id": 7711, "head_sha": sha, "status": "in_progress", "conclusion": None}]},
+        ],
+    }
+    env, _ = make_env(tmp_path, cfg, extra_env={"GH_PR_WAIT_TEST_MIN_INTERVAL": "0.05"})
+    r = run_wait(
+        [
+            "https://github.com/djbclark/demo/pull/42",
+            "--for",
+            "checks",
+            "--fallback-interval",
+            "0.05",
+            "--timeout",
+            "0.45s",
+            "--no-deadline",
+            "--no-cancel-superseded",
+            "--no-auto-rerun",
+            "--json",
+        ],
+        env,
+    )
+    assert r.returncode == 8, r.stderr
+    res = json.loads(r.stdout)
+    assert res["ok"] is False
+    assert res["head"] == sha
+    assert res["classification"] == "active_timeout"
+    assert res["resumable"] is True
+    assert res["run_url"] == "https://github.com/djbclark/demo/actions/runs/7711"
+
+
+def test_1270_empty_rollup_returns_workflow_timeout_when_deadline_exhausted():
+    """Empty-rollup workflow check returns checks_workflow_runs_timeout when call_timeout() is None."""
+    mod = load_module()
+    sha = "a" * 40
+    pr_ref = mod.PRRef(
+        host="github.com",
+        owner="djbclark",
+        repo="demo",
+        number=42,
+        url="https://github.com/djbclark/demo/pull/42",
+    )
+    pr_data = pr_state(head=sha, checks=[])
+    ev_state = mod.EvalState(for_mode="checks")
+    prev_dec = mod.EvalDecision(
+        done=False,
+        reason="checks_pending_workflow_runs",
+        active_workflow_runs=1,
+        active_workflow_runs_detail=((7711, "in_progress"),),
+    )
+    expired = time.monotonic() - 1.0
+    dec, eff_pr, rl = mod._evaluate_core(pr_ref, pr_data, ev_state, deadline_mono=expired)
+    assert rl is False
+    assert dec.reason == "checks_workflow_runs_timeout"
+    merged = mod._merge_last_dec(pr_data, prev_dec, eff_pr, dec, expired)
+    assert merged is prev_dec
+
+
+
