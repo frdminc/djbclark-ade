@@ -40,13 +40,13 @@ SCHEMA_VERSION = 1
 NETWORK_TIMEOUT = 600
 LOCAL_TIMEOUT = 120
 
-ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]*\Z")
 COMMIT_RE = re.compile(r"^[0-9a-f]{40}\Z")  # \Z: `$` also accepts a trailing newline, which never matches a commit
-OWNER_NAME_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)/([A-Za-z0-9._-]+)$")
-BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
-TARGET_RE = re.compile(r"^[a-z][a-z0-9]*-build-[1-9][0-9]*$")
-STATUS_RE = re.compile(r"^(queued|carried|landed:([1-9][0-9]*|main)|upstreamed|dropped)$")
-MARK_RE = re.compile(r"^(carried|upstreamed|dropped)$")  # landed:N is refused by mark (see do_mark)
+OWNER_NAME_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)/([A-Za-z0-9._-]+)\Z")
+BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*\Z")
+TARGET_RE = re.compile(r"^[a-z][a-z0-9]*-build-[1-9][0-9]*\Z")
+STATUS_RE = re.compile(r"^(queued|carried|landed:([1-9][0-9]*|main)|upstreamed|dropped)\Z")
+MARK_RE = re.compile(r"^(carried|upstreamed|dropped)\Z")  # landed:N is refused by mark (see do_mark)
 LANDED_RE = re.compile(r"^landed:([1-9][0-9]*|main)\Z")
 LANDED_IN_ARG_RE = re.compile(r"^([1-9][0-9]*|main)\Z")
 AUDITED_BASE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/+@-]{0,99}\Z")  # an upstream tag or sha
@@ -55,7 +55,7 @@ OWN_ORGS = {"frdminc", "djbclark"}  # branches of these owners may be unpinned; 
 # Unicode categories never allowed in notes and replaced in third-party text: control, format (bidi
 # overrides, zero-width, BOM), line and paragraph separators (U+2028/9) and surrogates.
 BAD_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs"})
-PR_RE = re.compile(r"^https://github\.com/[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9._-]+/pull/[0-9]+/?$")
+PR_RE = re.compile(r"^https://github\.com/[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9._-]+/pull/[0-9]+/?\Z")
 FIELDS = {"id", "component", "repo", "commit", "branch", "pr", "local_path", "expected_head", "intent",
           "target", "targets", "status", "upstream", "order", "notes", "trial_required", "hold", "exclude",
           "landed_in", "audited_base"}
@@ -834,12 +834,12 @@ def check_patch(entry: dict[str, Any], upstream: str) -> dict[str, str] | None:
 
 
 def do_check_upstream(registry: Path, forks: Path, component: str | None) -> tuple[int, dict[str, Any]]:
-    entries = [e for e in load_registry(registry, forks) if e["status"] in ACTIVE
-               and (component is None or e["component"] == component)]
+    loaded = load_registry(registry, forks)
+    entries = [e for e in loaded if e["status"] in ACTIVE and (component is None or e["component"] == component)]
     upstreams = {row["id"]: row["upstream"] for row in _forks_rows(forks)}
     candidates: list[dict[str, Any]] = []
     errors: list[dict[str, str]] = [{"id": p["id"], "check": "registry", "error": p["error"]}
-                                    for p in landed_problems(load_registry(registry, forks))]
+                                    for p in landed_problems(loaded)]
     for entry in entries:
         reasons: list[dict[str, str]] = []
         try:

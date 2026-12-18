@@ -1596,3 +1596,25 @@ def test_apply_includes_carried_picks_that_have_landed_in(world, tmp_path, capsy
     report = json.loads(capsys.readouterr().out)
     assert [r["id"] for r in report["applied"]] == ["history"]
     assert report["applied"][0]["commits"] == [world["single"]]
+
+
+def test_trailing_newline_cannot_bypass_the_status_guard_or_other_patterns(tmp_path):
+    """`$` also matches before a trailing newline: a hand-edited `status = "landed:4\\n"` slipped past the guard."""
+    for kwargs in ({"status": "landed:4\\n"}, {"status": "carried\\n"}, {"target": "desktop-build-2\\n"},
+                   {"id": "a\\n"}, {"repo": "frdminc/paseo\\n"}):
+        with pytest.raises(fp.RegistryError):
+            fp.load_registry(registry(tmp_path, pick(**{"id": "a", "commit": GOOD_SHA, **kwargs})), FORKS)
+    with pytest.raises(fp.RegistryError, match="branch"):
+        fp.load_registry(registry(tmp_path, pick("a", branch="feat\\n")), FORKS)
+    for pattern in (fp.STATUS_RE, fp.MARK_RE, fp.ID_RE, fp.TARGET_RE, fp.BRANCH_RE, fp.OWNER_NAME_RE):
+        assert not pattern.match("carried\n") and not pattern.match("a/b\n") and not pattern.match("a\n")
+
+
+def test_edit_landed_in_keeps_crlf_line_endings():
+    text = ('[[pick]]\r\nid = "a"\r\nstatus = "carried"\r\nintent = "x"\r\n\r\n'
+            '[[pick]]\r\nid = "b"\r\nstatus = "carried"\r\nlanded_in = [3]  # keep\r\n')
+    added, built = fp.edit_landed_in(text, "a", 6)
+    assert built == [6] and 'status = "carried"\r\nlanded_in = [6]\r\n' in added
+    appended, built = fp.edit_landed_in(text, "b", "main")
+    assert built == [3, "main"] and 'landed_in = [3, "main"]  # keep\r\n' in appended
+    assert "\n" not in appended.replace("\r\n", "")
