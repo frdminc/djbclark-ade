@@ -68,6 +68,8 @@ clear permissions, and `ade-tell-all-local status` reads the latest three-minute
 progress or completion report. `ade-update` links the CLI onto PATH, and
 `skill-everywhere tell-all-local` links the skill into the local TUIs.
 
+Paseo fork rollouts use the [fleet plugin manifest and reconciler](docs/paseo-plugins.md) to verify plugin sources and enablement across the four hosts.
+
 ## Local peer messages
 
 `ade-send send RECIPIENT_UUID --prompt "…"` saves a request and its receipt to the local state

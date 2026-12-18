@@ -1890,3 +1890,164 @@ def test_wait_notice_quotes_what_and_scrubs_the_report_path(w):
     tw = res1.active_waits[0]
     tw.report = "/tmp/a-report.md ghp_" + "A" * 36
     assert "ghp_" + "A" * 36 not in ss.wait_notice_text(cfg1, tw)
+
+
+# ------------------------------------------------------------------ issue-1600 (wait-kinds LOW follow-ups)
+
+@pytest.mark.parametrize("transition", ["closed", "errored", "archived", "local_archived"])
+def test_paseo_worker_backoff_wait_leaves_no_tombstone_and_rearms(w, transition):
+    """Issue #1600 (1): a `paseo run` worker's `backoff` wait (link == 'receipt') must not write a permanent
+    tombstone when the worker goes closed/errored or is archived and later unarchived."""
+    until = _iso_utc(NOW + 60 * MIN)
+    rep = w.stub(f"worker-backoff-{transition}-report.md",
+                 first=f"STATUS: working\nWAITING: backoff rate limit until {until}")
+    _write_receipt(w, rep, worker=WAIT_WORKER, lead=WAIT_LEAD)
+    state_path = w.home / ".local/state/djbclark-ade/subagent-stalls/seen.json"
+    inspect = w.paseo.parent / "inspect.json"
+
+    cfg0 = w.cfg(now=NOW)
+    res0 = ss.scan(cfg0)
+    assert len(res0.active_waits) == 1 and res0.active_waits[0].link == "receipt"
+    ss.notify(cfg0, [], scan_result=res0)
+
+    if transition == "local_archived":
+        w.paseo_agent(agent_id=WAIT_WORKER, archived=True)
+    elif transition == "archived":
+        inspect.write_text(json.dumps({"Archived": True, "Status": "idle"}))
+    else:
+        inspect.write_text(json.dumps({"Archived": False, "Status": transition}))
+    cfg1 = w.cfg(now=NOW + 10 * MIN)
+    ss.notify(cfg1, [], scan_result=ss.scan(cfg1))
+    state1 = json.loads(state_path.read_text())
+    assert state1.get("waits", {}) == {}                      # no permanent tombstone for a receipt worker
+
+    if transition == "local_archived":
+        w.paseo_agent(agent_id=WAIT_WORKER, archived=False)
+    else:
+        inspect.write_text(json.dumps({"Archived": False, "Status": "idle"}))
+    cfg2 = w.cfg(now=NOW + 20 * MIN)
+    res2 = ss.scan(cfg2)
+    assert len(res2.active_waits) == 1                        # re-armed on the unchanged line
+    ss.notify(cfg2, res2.stalled, scan_result=res2)
+    cfg3 = w.cfg(now=NOW + 66 * MIN)                          # past until (60m) + 5m backoff slack
+    res3 = ss.scan(cfg3)
+    assert len(res3.wait_delayed) == 1
+
+
+@pytest.mark.parametrize("kind", ["backoff", "tool"])
+def test_fresh_transcript_past_death_threshold_does_not_count_as_stalled(w, kind):
+    """Issue #1600 (2): death threshold requires `pa.stalled` so a fresh transcript does not trigger death."""
+    until = _iso_utc(NOW + 30 * MIN)
+    rep = w.stub(f"fresh-{kind}-death-report.md", first=f"STATUS: working\nWAITING: {kind} retry sleep until {until}")
+    tpath = w.transcript(rep, idle_min=1, tail="tool_use")
+    w.paseo_agent()
+    cfg0 = w.cfg(now=NOW)
+    res0 = ss.scan(cfg0)
+    assert res0.stalled == [] and len(res0.active_waits) == 1
+    ss.notify(cfg0, res0.stalled, scan_result=res0)
+
+    # Past max(until=30m, cap=120m) + 2*5m slack = 130m, but transcript was just updated (fresh: 1 min idle).
+    later = NOW + 131 * MIN
+    os.utime(tpath, (later - 1 * MIN, later - 1 * MIN))
+    res1 = ss.scan(w.cfg(now=later))
+    assert res1.stalled == []
+    assert len(res1.active_waits) == 1 and len(res1.wait_delayed) == 1
+
+    # Once the transcript actually goes stale past tool_grace_min (35m), death triggers as expected.
+    res2 = ss.scan(w.cfg(now=later + 40 * MIN))
+    assert len(res2.stalled) == 1 and res2.wait_delayed == []
+
+
+def _valid_wait_record(**overrides):
+    base = {
+        "report": "/tmp/x-report.md",
+        "kind": "backoff",
+        "key": "retry",
+        "bound_source": "until",
+        "first_seen": NOW,
+        "last_seen": NOW + 60.0,
+        "bound_s": 600.0,
+        "deadline_ts": NOW + 600.0,
+        "until_ts": NOW + 300.0,
+        "slack_s": 300.0,
+        "crossed_at": None,
+        "hold_started_at": None,
+    }
+    base.update(overrides)
+    return base
+
+
+@pytest.mark.parametrize("field", ["slack_s", "crossed_at", "hold_started_at"])
+@pytest.mark.parametrize("bad_val", [
+    True,
+    False,
+    float("nan"),
+    float("inf"),
+    float("-inf"),
+    -1,
+    -0.01,
+    "123",
+    [],
+    {},
+])
+def test_valid_wait_entry_rejects_malformed_optional_numeric_fields(field, bad_val):
+    """Issue #1600 (3): reject bools, NaN/Inf, negative numbers, and wrong types on slack_s/crossed_at/hold_started_at."""
+    assert ss.valid_wait_entry(_valid_wait_record())
+    assert not ss.valid_wait_entry(_valid_wait_record(**{field: bad_val}))
+
+
+@pytest.mark.parametrize("field", ["first_seen", "bound_s", "deadline_ts", "until_ts", "last_seen"])
+@pytest.mark.parametrize("bad_val", [True, False, float("nan"), float("inf"), float("-inf"), -1.0, "10"])
+def test_valid_wait_entry_rejects_nonfinite_negative_and_bool_core_fields(field, bad_val):
+    assert not ss.valid_wait_entry(_valid_wait_record(**{field: bad_val}))
+
+
+def test_valid_wait_entry_accepts_zero_and_none_boundaries():
+    assert ss.valid_wait_entry(_valid_wait_record(slack_s=0, crossed_at=0.0, hold_started_at=0))
+    assert ss.valid_wait_entry(_valid_wait_record(crossed_at=NOW + 700.0, hold_started_at=NOW + 710.0))
+    # Omitting optional fields is valid, while explicit None is rejected for slack_s (not nullable).
+    rec_no_opt = _valid_wait_record()
+    for k in ("slack_s", "crossed_at", "hold_started_at"):
+        rec_no_opt.pop(k)
+    assert ss.valid_wait_entry(rec_no_opt)
+    assert not ss.valid_wait_entry(_valid_wait_record(slack_s=None))
+    assert not ss.valid_wait_entry(_valid_wait_record(last_seen=None))
+
+
+def test_malformed_slack_crossed_and_hold_records_are_dropped_on_load(w):
+    """Issue #1600 (3): malformed slack_s/crossed_at/hold_started_at in seen.json are dropped instead of trusted."""
+    rep = w.stub("malformed-fields-report.md", first="STATUS: working\nWAITING: infra waiting for github")
+    _write_receipt(w, rep)
+    parsed = ss.read_waiting_from_report(Path(rep))
+    assert parsed is not None
+    wid = ss.wait_id(rep, parsed.kind, parsed.key)
+    state_path = w.home / ".local/state/djbclark-ade/subagent-stalls/seen.json"
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    # Write a record colliding on the live wid with a boolean slack_s and negative crossed_at, plus NaN/Inf/str entries.
+    bad_waits = {
+        wid: _valid_wait_record(report=rep, kind=parsed.kind, key=parsed.key,
+                                bound_source="tuned", until_ts=None, slack_s=True, crossed_at=-5.0),
+        "other|infra|nan": _valid_wait_record(hold_started_at=float("nan")),
+        "other|infra|inf": _valid_wait_record(crossed_at=float("inf")),
+        "other|infra|str": _valid_wait_record(slack_s="300"),
+    }
+    state_path.write_text(json.dumps({"version": 1, "stalls": {}, "waits": bad_waits}))
+    cfg0 = w.cfg(now=NOW)
+    assert ss.read_waits_state(cfg0) == {}
+
+    # Scan and notify recover cleanly: recompute fresh params and persist only valid entries.
+    sent: list[tuple[str, str]] = []
+    sender = lambda lead, text: (sent.append((lead, text)), "later")[1]
+    res0 = ss.scan(w.cfg(now=NOW, wait_sender=sender))
+    assert len(res0.active_waits) == 1 and res0.active_waits[0].slack_s == 0.0
+    ss.notify(w.cfg(now=NOW, wait_sender=sender), [], scan_result=res0)
+
+    cfg1 = w.cfg(now=NOW + 31 * MIN, wait_sender=sender)
+    res1 = ss.scan(cfg1)
+    ss.notify(cfg1, [], scan_result=res1)
+    waits = json.loads(state_path.read_text())["waits"]
+    assert list(waits.keys()) == [wid]
+    assert ss.valid_wait_entry(waits[wid])
+    assert waits[wid]["crossed_at"] == NOW + 31 * MIN
+    assert waits[wid]["hold_started_at"] == NOW + 31 * MIN
+

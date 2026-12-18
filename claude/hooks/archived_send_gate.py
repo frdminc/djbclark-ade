@@ -435,7 +435,7 @@ def _one(words: list[str], depth: int, *, controls: bool = False, inherited_rout
         if controls and not _has_shell_prefix(prefix):
             continue
         invocation = parse_paseo_command(words[i + 1:])
-        kind, j, host, behavior, alternate_home, server_id = invocation
+        kind, j, host, behavior, alternate_home, server_id, _verb_index = invocation
         if kind != "send" and not (kind == "stop" and controls):
             break
         if alternate_home and not controls:
@@ -447,7 +447,8 @@ def _one(words: list[str], depth: int, *, controls: bool = False, inherited_rout
             opaque = alternate_home or inherited_route or _routing_override(prefix)
             found.append(Hit(target or "", allow, replaced, None if host is None else host.translate(restore),
                              behavior=behavior, opaque=opaque,
-                             alternate_home=alternate_home, verb=kind, server_id=server_id))
+                             alternate_home=alternate_home, verb=kind,
+                             server_id=None if server_id is None else server_id.translate(restore)))
         break
     return found
 
@@ -469,6 +470,18 @@ def _host_option(args: list[str], idx: int) -> tuple[str | None, int]:
             return args[idx + 1], idx + 2
         return "", idx + 1
     if w.startswith(HOST_FLAG + "="):
+        return w.split("=", 1)[1], idx + 1
+    return None, idx
+
+
+def _server_option(args: list[str], idx: int) -> tuple[str | None, int]:
+    """If args[idx] is `--server VAL` or `--server=VAL`, return (VAL, next_idx); else (None, idx)."""
+    w = args[idx]
+    if w == "--server":
+        if idx + 1 < len(args):
+            return args[idx + 1], idx + 2
+        return "", idx + 1
+    if w.startswith("--server="):
         return w.split("=", 1)[1], idx + 1
     return None, idx
 
@@ -497,6 +510,7 @@ class PaseoCommand(NamedTuple):
     behavior: str | None = None
     alternate_home: bool = False
     server_id: str | None = None
+    verb_index: int | None = None
 
 
 def _scan(args: list[str], shell: bool = True) -> tuple[int | None, bool, str | None, str | None, str | None]:
@@ -517,13 +531,10 @@ def _scan(args: list[str], shell: bool = True) -> tuple[int | None, bool, str | 
             host = hval
             j = nxt
             continue
-        if a == "--server":
-            server_id = args[j + 1] if j + 1 < len(args) else ""
-            j += 2
-            continue
-        if a.startswith("--server="):
-            server_id = a.split("=", 1)[1]
-            j += 1
+        sval, snxt = _server_option(args, j)
+        if sval is not None:
+            server_id = sval
+            j = snxt
             continue
         if a == "--":
             k = j + 1
@@ -555,7 +566,7 @@ def _target_index(args: list[str]) -> int | None:
 
 def parse_paseo_command(args: list[str], shell: bool = True) -> PaseoCommand:
     """Parse options around `paseo [agent] send` or `paseo agent stop`."""
-    i, agent, host, alternate = 0, False, None, False
+    i, agent, host, server_id, alternate = 0, False, None, None, False
     while i < len(args):
         word = args[i]
         if _daemon_option(word):
@@ -567,10 +578,16 @@ def parse_paseo_command(args: list[str], shell: bool = True) -> PaseoCommand:
             host = hval
             i = nxt
             continue
+        sval, snxt = _server_option(args, i)
+        if sval is not None:
+            server_id = sval
+            i = snxt
+            continue
         if word in {"send", "stop"}:
-            target, other, post_host, behavior, server_id = _scan(args[i + 1:], shell)
+            target, other, post_host, behavior, post_server = _scan(args[i + 1:], shell)
             return PaseoCommand(word, None if target is None else i + 1 + target,
-                                post_host if post_host is not None else host, behavior, alternate or other, server_id)
+                                post_host if post_host is not None else host, behavior, alternate or other,
+                                post_server if post_server is not None else server_id, verb_index=i)
         if word == "agent" and not agent:
             agent = True
             i += 1

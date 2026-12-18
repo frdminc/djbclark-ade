@@ -220,6 +220,29 @@ def test_env_split_string_shebangs_with_operand_options(tmp_path, capsys):
     ]
 
 
+def test_env_argv0_shebangs(tmp_path, capsys):
+    files = {
+        "argv0_short": "#!/usr/bin/env -S -a mysh bash\n",
+        "argv0_attached": "#!/usr/bin/env -S -amysh sh\n",
+        "argv0_combined": "#!/usr/bin/env -S -ia mysh dash\n",
+        "argv0_long": "#!/usr/bin/env -S --argv0 mysh bash\n",
+        "argv0_eq": "#!/usr/bin/env -S --argv0=mysh /bin/sh -eu\n",
+        "argv0_no_s": "#!/usr/bin/env -a mysh bash\n",
+        "argv0_missing_cmd": "#!/usr/bin/env -S -a bash\n",
+        "argv0_long_missing_cmd": "#!/usr/bin/env -S --argv0 bash\n",
+        "argv0_non_shell": "#!/usr/bin/env -S -a bash zsh\n",
+        "argv0_eq_non_shell": "#!/usr/bin/env -S --argv0=bash python3\n",
+        "argv0_after_end": "#!/usr/bin/env -S -- -a bash\n",
+    }
+    repo = make_repo(tmp_path / "repo", files)
+    assert _lint(repo, "--list") == core.CLEAN
+    assert capsys.readouterr().out.splitlines() == [
+        f"shell\t{rel}" for rel in (
+            "argv0_attached", "argv0_combined", "argv0_eq", "argv0_long", "argv0_no_s", "argv0_short",
+        )
+    ]
+
+
 def test_warning_pass_scrubs_workflow_commands_and_control_characters(tmp_path, monkeypatch, capfd):
     directory = tmp_path / "tools"
     _script(directory / "shellcheck", """if [ "$1" = --version ]; then exit 0; fi

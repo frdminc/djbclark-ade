@@ -43,6 +43,9 @@ Checks (finding `check` ids):
                         tmux, superset, paradev, tuicommander, tuios, cow pasture, relay.py, acp-run, acp-dispatch):
                         case-insensitive, word-bounded (`orchestration` and `orcas` do not hit);
                         the names `herdr4paseo` and `paseo4herdr` are exempt. One finding per line.
+  size           warn   a file of 96 KiB or more (SIZE_WARN_BYTES): Codex truncates project instructions at
+                        `project_doc_max_bytes` (target 262144, docs/codex-doc-budget.md); trim or split
+                        it before it bites. Never an error, so CI does not fail on growth.
   heading-skill  warn   a heading whose slug equals a skill name, or starts with one followed by
                         `-`: the skill already documents that topic, so the heading is likely a
                         stale copy of it. Skill names are the `skills/*/` folders with a SKILL.md
@@ -104,6 +107,9 @@ DEFAULT_FILES = ("AGENTS.md", "CLAUDE.md", "GEMINI.md")
 READ_CAP = 2 << 20  # read at most 2 MiB of one file
 MIN_DUP_CHARS = 80
 TREE_MIN_LINES = 2
+# Codex's `project_doc_max_bytes` target is 262144 (docs/codex-doc-budget.md): 2 x (a project doc this big
+# + the ~14 KB global doc) still fits it, so a file past this is the early warning, not a failure.
+SIZE_WARN_BYTES = 96 * 1024
 
 FENCE_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})")
 TREE_RE = re.compile(r"^[\s│|]*(?:├──|└──|\|--|`--|\+--)")
@@ -807,6 +813,17 @@ class Linter:
                              "names D7 sweep term(s): %s" % ", ".join(found), ln)
         return cands
 
+    def lint_size(self, path, abs_path):
+        """Warn when one instruction file is past SIZE_WARN_BYTES (stat only; the graft block counts)."""
+        try:
+            size = os.stat(abs_path).st_size
+        except OSError:
+            return
+        if size >= SIZE_WARN_BYTES:
+            self.add("size", "warn", path, 1,
+                     "%d bytes (>= %d): Codex project_doc_max_bytes budget; trim or split"
+                     % (size, SIZE_WARN_BYTES), "size")
+
     def lint_duplicates(self, per_file):
         """per_file: [(path, [(text, start, end)])] in file order; one finding per cross-file text."""
         where = {}
@@ -1068,6 +1085,8 @@ def run(argv):
         files.append(shown)
         lines = mask_graft(text.replace("\r\n", "\n").split("\n"))
         per_file.append((shown, linter.lint_file(shown, lines, abs_path=path)))
+        if not args.refs_only:
+            linter.lint_size(shown, path)
     if not args.refs_only:
         linter.lint_duplicates(per_file)
 

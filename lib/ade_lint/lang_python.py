@@ -37,7 +37,10 @@ def select(root: Path, tracked: Sequence[str]) -> list[str]:
 
 
 def tracked_python_files(root: Path) -> list[str]:
-    return select(root, core.tracked_files(root))
+    files = select(root, core.tracked_files(root))
+    for rel in files:
+        core.check_utf8_path(rel)
+    return files
 
 
 def ruff_command(find: Callable[[str], str | None] | None = None) -> list[str] | None:

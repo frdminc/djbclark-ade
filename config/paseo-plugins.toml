@@ -1,0 +1,489 @@
+# Fleet policy for Paseo Fork 15 and later (2026-12-18).
+# Empty git refs follow remote HEAD at install time. Registry entries follow their source.
+schema_version = 1
+
+[[plugin]]
+id = "ade-claim"
+kind = "ade"
+source = "local"
+url = ""
+ref = ""
+path = "~/src/djbclark-ade/plugins/ade-claim"
+fork = false
+enabled = true
+
+[[plugin]]
+id = "ade-codex-plan"
+kind = "ade"
+source = "local"
+url = ""
+ref = ""
+path = "~/src/djbclark-ade/plugins/ade-codex-plan"
+fork = false
+enabled = true
+
+[[plugin]]
+id = "ade-coord"
+kind = "ade"
+source = "local"
+url = ""
+ref = ""
+path = "~/src/djbclark-ade/plugins/ade-coord"
+fork = false
+enabled = true
+
+[[plugin]]
+id = "ade-questions"
+kind = "ade"
+source = "local"
+url = ""
+ref = ""
+path = "~/src/djbclark-ade/plugins/ade-questions"
+fork = false
+enabled = true
+
+[[plugin]]
+id = "ade-retired-guard"
+kind = "ade"
+source = "local"
+url = ""
+ref = ""
+path = "~/src/djbclark-ade/plugins/ade-retired-guard"
+fork = false
+enabled = true
+
+[[plugin]]
+id = "ade-window-name"
+kind = "ade"
+source = "local"
+url = ""
+ref = ""
+path = "~/src/djbclark-ade/plugins/ade-window-name"
+fork = false
+enabled = true
+
+[[plugin]]
+id = "ade-yolo"
+kind = "ade"
+source = "local"
+url = ""
+ref = ""
+path = "~/src/djbclark-ade/plugins/ade-yolo"
+fork = false
+enabled = true
+
+[[plugin]]
+id = "baton"
+kind = "owned"
+source = "git"
+url = "https://github.com/frdminc/paseo-baton.git"
+ref = ""
+path = "."
+fork = true
+enabled = true
+
+[[plugin]]
+id = "better-paseo"
+kind = "owned"
+source = "git"
+url = "https://github.com/frdminc/better-paseo.git"
+ref = ""
+path = "."
+fork = true
+enabled = true
+
+[[plugin]]
+id = "dann-workspace-accent"
+kind = "owned"
+source = "git"
+url = "https://github.com/frdminc/paseo-plugin-dann-workspace-accent.git"
+ref = ""
+path = "."
+fork = false
+enabled = true
+
+[[plugin]]
+id = "herald"
+kind = "owned"
+source = "git"
+url = "https://github.com/frdminc/paseo-plugins-gpambrozio.git"
+ref = "dogfood/herald-local-0.9.0"
+path = "herald"
+fork = true
+enabled = true
+
+[[plugin]]
+id = "herdr-harness"
+kind = "owned"
+source = "git"
+url = "https://github.com/frdminc/paseo4herdr.git"
+ref = "next"
+path = "plugin"
+fork = true
+enabled = true
+
+[[plugin]]
+id = "paseo-runner"
+kind = "owned"
+source = "git"
+url = "https://github.com/frdminc/paseo-runner.git"
+ref = ""
+path = "."
+fork = false
+enabled = true
+
+[[plugin]]
+id = "pr-radar"
+kind = "owned"
+source = "git"
+url = "https://github.com/frdminc/paseo-plugins-omercnet.git"
+ref = ""
+path = "pr-radar"
+fork = true
+enabled = true
+
+[[plugin]]
+id = "questions-please"
+kind = "owned"
+source = "git"
+url = "https://github.com/frdminc/paseo-plugin-questions-please.git"
+ref = ""
+path = "."
+fork = false
+enabled = true
+
+[[plugin]]
+id = "session-recovery"
+kind = "owned"
+source = "git"
+url = "https://github.com/frdminc/paseo-session-recovery.git"
+ref = ""
+path = "."
+fork = true
+enabled = true
+
+[[plugin]]
+id = "transcript-search"
+kind = "owned"
+source = "git"
+url = "https://github.com/frdminc/paseo-transcript-search.git"
+ref = ""
+path = "."
+fork = true
+enabled = true
+
+[[plugin]]
+id = "go-to-session"
+kind = "owned"
+source = "git"
+url = "https://github.com/frdminc/paseo-go-to-session.git"
+ref = "master"
+path = "."
+fork = false
+enabled = true
+
+[[plugin]]
+id = "claude-code-entrypoint-env"
+kind = "upstream"
+source = "registry"
+url = "https://plugins.paseo.sh/getpaseo/claude-code-entrypoint-env"
+ref = ""
+path = "."
+fork = false
+enabled = true
+
+[[plugin]]
+id = "forges"
+kind = "upstream"
+source = "registry"
+url = "npm:@xpufx/paseo-forges"
+ref = ""
+path = "."
+fork = false
+enabled = true
+
+[[plugin]]
+id = "github-board"
+kind = "upstream"
+source = "registry"
+url = "https://plugins.paseo.sh/gpambrozio/github-board"
+ref = ""
+path = "."
+fork = false
+enabled = true
+
+[[plugin]]
+id = "paseo-chat-polish"
+kind = "upstream"
+source = "registry"
+url = "https://plugins.paseo.sh/lthieu96/chat-polish"
+ref = ""
+path = "."
+fork = false
+enabled = true
+
+[[plugin]]
+id = "paseo-session-guard"
+kind = "upstream"
+source = "registry"
+url = "https://plugins.paseo.sh/tomgrin10/session-guard"
+ref = ""
+path = "."
+fork = false
+enabled = true
+
+[[plugin]]
+id = "paseo-sidechat"
+kind = "upstream"
+source = "registry"
+url = "https://plugins.paseo.sh/moyf/sidechat"
+ref = ""
+path = "."
+fork = false
+enabled = true
+
+[[plugin]]
+id = "paseo-switcher"
+kind = "upstream"
+source = "registry"
+url = "https://plugins.paseo.sh/tomgrin10/switcher"
+ref = ""
+path = "."
+fork = false
+enabled = true
+
+[[plugin]]
+id = "progress"
+kind = "upstream"
+source = "registry"
+url = "https://plugins.paseo.sh/stevecastaneda/progress"
+ref = ""
+path = "."
+fork = false
+enabled = true
+
+[[plugin]]
+id = "resources"
+kind = "upstream"
+source = "registry"
+url = "https://plugins.paseo.sh/zedobaia/resources"
+ref = ""
+path = "plugins/resources"
+fork = false
+enabled = true
+
+[[plugin]]
+id = "skills"
+kind = "upstream"
+source = "registry"
+url = "https://plugins.paseo.sh/gpambrozio/skills"
+ref = ""
+path = "."
+fork = false
+enabled = true
+
+[[plugin]]
+id = "switch-provider"
+kind = "upstream"
+source = "registry"
+url = "https://plugins.paseo.sh/anh-chu/switch-provider"
+ref = ""
+path = "."
+fork = false
+enabled = true
+
+[[plugin]]
+id = "tell-agent"
+kind = "upstream"
+source = "registry"
+url = "https://plugins.paseo.sh/omercnet/tell-agent"
+ref = ""
+path = "."
+fork = false
+enabled = true
+
+[[plugin]]
+id = "transfer"
+kind = "upstream"
+source = "registry"
+url = "https://plugins.paseo.sh/tomgrin10/transfer"
+ref = ""
+path = "."
+fork = false
+enabled = true
+
+[[plugin]]
+id = "vitals"
+kind = "upstream"
+source = "registry"
+url = "https://plugins.paseo.sh/tomgrin10/vitals"
+ref = ""
+path = "."
+fork = false
+enabled = true
+
+[[plugin]]
+id = "cross-daemon"
+kind = "upstream"
+source = "registry"
+url = "https://plugins.paseo.sh/maxwell-01/cross-daemon"
+ref = ""
+path = "."
+fork = false
+enabled = false
+state = "off"
+
+[[plugin]]
+id = "fresh-worktrees"
+kind = "upstream"
+source = "registry"
+url = "npm:@omercnet/paseo-fresh-worktrees"
+ref = ""
+path = "."
+fork = false
+enabled = false
+state = "off"
+
+[[plugin]]
+id = "paseo-cafe"
+kind = "upstream"
+source = "registry"
+url = "https://plugins.paseo.sh/paseo-cafe/cafe"
+ref = ""
+path = "."
+fork = false
+enabled = false
+state = "off"
+
+[[plugin]]
+id = "reopen-archived"
+kind = "upstream"
+source = "git"
+url = "https://github.com/saratscheff/paseo-reopen-archived.git"
+ref = ""
+path = "."
+fork = false
+enabled = false
+state = "off"
+
+[[plugin]]
+id = "session-janitor"
+kind = "upstream"
+source = "registry"
+url = "https://plugins.paseo.sh/sm1ee/session-janitor"
+ref = ""
+path = "."
+fork = false
+enabled = false
+state = "off"
+
+[[plugin]]
+id = "usage-auto-resume"
+kind = "upstream"
+source = "registry"
+url = "https://plugins.paseo.sh/babo-jeonguk/usage-auto-resume"
+ref = ""
+path = "."
+fork = false
+enabled = false
+state = "off"
+
+[[plugin]]
+id = "herdr-sleeper"
+kind = "owned"
+source = "local"
+url = ""
+ref = ""
+path = ""
+fork = false
+enabled = false
+state = "off"
+verify = "mac"
+
+[[plugin]]
+id = "agent-monitor"
+kind = "upstream"
+source = "registry"
+url = "https://plugins.paseo.sh/omercnet/agent-monitor"
+ref = ""
+path = "."
+fork = false
+enabled = false
+state = "off"
+
+[[plugin]]
+id = "agent-tabs"
+kind = "upstream"
+source = "registry"
+url = "https://plugins.paseo.sh/m190/agent-tabs"
+ref = ""
+path = "."
+fork = false
+enabled = false
+state = "off"
+
+[[plugin]]
+id = "conversation-folders"
+kind = "upstream"
+source = "registry"
+url = "https://plugins.paseo.sh/cocean001/conversation-folders"
+ref = ""
+path = "."
+fork = false
+enabled = false
+state = "off"
+
+[[plugin]]
+id = "paseo-deck"
+kind = "upstream"
+source = "registry"
+url = "https://plugins.paseo.sh/minleev5/paseo-deck"
+ref = ""
+path = "plugin"
+fork = false
+enabled = false
+state = "off"
+
+[[plugin]]
+id = "paseo-workspace-organizer"
+kind = "upstream"
+source = "registry"
+url = "https://plugins.paseo.sh/ajma/workspace-organizer"
+ref = ""
+path = "."
+fork = false
+enabled = false
+state = "off"
+
+[[plugin]]
+id = "project-groups"
+kind = "upstream"
+source = "registry"
+url = "https://plugins.paseo.sh/topar12/project-groups"
+ref = ""
+path = "."
+fork = false
+enabled = false
+state = "off"
+
+[[plugin]]
+id = "spaces"
+kind = "upstream"
+source = "registry"
+url = "https://plugins.paseo.sh/multiplehats/spaces"
+ref = ""
+path = "."
+fork = false
+enabled = false
+state = "off"
+
+[[plugin]]
+id = "workspace-navigator"
+kind = "upstream"
+source = "registry"
+url = "https://plugins.paseo.sh/yeyan00/workspace-navigator"
+ref = ""
+path = "."
+fork = false
+enabled = false
+state = "off"

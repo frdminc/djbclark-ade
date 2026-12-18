@@ -25,8 +25,8 @@ EXIT CODES (the highest one that applies)
   0  clean, or the repo has no file of any language checked
   1  findings
   2  a check could not run (usage, not a git repo, git or linter failure, unreadable input, a refused linter
-     config, a tracked file reached through a symlinked directory, a non-UTF-8 indexed path, or a filename with
-     newlines or control characters under `--list` without `--null`)
+     config, a tracked file reached through a symlinked directory, a selected file with a non-UTF-8 path, or a
+     filename with newlines or control characters under `--list` without `--null`)
   3  a tool the repo's files need is not available (also: it does not answer `--version`)
 """
 from __future__ import annotations
@@ -49,18 +49,37 @@ def language_names() -> list[str]:
     return sorted(p.stem.removeprefix("lang_") for p in (LIB / "ade_lint").glob("lang_*.py"))
 
 
-def run_language(name: str, root: Path, tracked: list[str], list_only: bool, end: str = "\n",
-                 *, strict_workflows: bool = False) -> int:
+def list_languages(names: list[str], root: Path, tracked: list[str], end: str) -> int:
+    """Validate every requested language's selected paths before writing stdout, so a refusal emits no partial lines."""
+    null = end == "\0"
+    lines: list[str] = []
+    status = core.CLEAN
+    for name in names:
+        try:
+            module = importlib.import_module(f"ade_lint.lang_{name}")
+            files = module.select(root, tracked)
+            for rel in files:
+                core.check_list_path(rel, null=null)
+            lines.extend(f"{name}\t{rel}{end}" for rel in files)
+        except core.LintError as e:
+            print(f"ade-lint: {name}: {e}", file=sys.stderr, flush=True)
+            status = max(status, e.code)
+        except Exception:  # noqa: BLE001 - a broken module must fail the gate and let the other languages still run
+            traceback.print_exc()
+            print(f"ade-lint: {name}: the check crashed", file=sys.stderr, flush=True)
+            status = max(status, core.FAILED)
+    if status == core.CLEAN:
+        for line in lines:
+            sys.stdout.write(line)
+    return status
+
+
+def run_language(name: str, root: Path, tracked: list[str], *, strict_workflows: bool = False) -> int:
     try:
         module = importlib.import_module(f"ade_lint.lang_{name}")
         files = module.select(root, tracked)
-        if list_only:
-            null = end == "\0"
-            for rel in files:
-                core.check_list_path(rel, null=null)
-            for rel in files:
-                sys.stdout.write(f"{name}\t{rel}{end}")
-            return core.CLEAN
+        for rel in files:
+            core.check_utf8_path(rel)
         if not files:
             print(f"ade-lint: {name}: no files", file=sys.stderr, flush=True)
             return core.CLEAN
@@ -132,9 +151,11 @@ def main(argv: list[str]) -> int:
     skipped = sorted(set(args.skip or []) & set(wanted))
     if skipped and not args.list:
         print(f"ade-lint: skipped (--skip): {', '.join(skipped)}", file=sys.stderr, flush=True)
-    return max((run_language(name, root, tracked, args.list, end, strict_workflows=args.strict_workflows)
-                for name in known
-                if name in wanted and name not in skipped), default=core.CLEAN)
+    selected_languages = [name for name in known if name in wanted and name not in skipped]
+    if args.list:
+        return list_languages(selected_languages, root, tracked, end)
+    return max((run_language(name, root, tracked, strict_workflows=args.strict_workflows)
+                for name in selected_languages), default=core.CLEAN)
 
 
 def run() -> int:

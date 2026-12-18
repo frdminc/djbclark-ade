@@ -570,6 +570,8 @@ def lead_ack(
         else wait_for_idle(worker, timeout=timeout, paseo=paseo)
     )
     post_ack_settled: bool | None = None
+    eff_host: str | None = remote_host
+    eff_server: str | None = None
     if is_idle:
         ack_msg = f"ack {worker} {msg_id}"
         guarded = (
@@ -609,8 +611,10 @@ def lead_ack(
     }
     if ack_file:
         result["ack_file"] = ack_file
-    if remote_host:
-        result["remote_host"] = remote_host
+    if eff_server:
+        result["remote_server"] = eff_server
+    elif eff_host:
+        result["remote_host"] = eff_host
     if post_ack_settled is not None:
         result["post_ack_settled"] = post_ack_settled
         if not post_ack_settled:
@@ -787,9 +791,9 @@ def guard_target(requester: str, paseo: str, *, remote_host: str | None = None) 
     resolved_host, resolved_server = remote_host, None
     if d.action == ade_send_guard.REDIRECT:
         print(f"completion-notice: {d.reason}", file=sys.stderr)
-        if getattr(d, "target_server_id", None):
+        if getattr(d, "target_server_id", None) or getattr(d, "target_route_resolved", False):
             resolved_host = d.target_endpoint
-            resolved_server = d.target_server_id if d.target_via_registry else None
+            resolved_server = d.target_server_id if (getattr(d, "target_server_id", None) and d.target_via_registry) else None
     return _GuardedTarget(d.target, None, remote_host=resolved_host, remote_server=resolved_server)
 
 

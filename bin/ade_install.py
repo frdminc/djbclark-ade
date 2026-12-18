@@ -2059,6 +2059,36 @@ def observe_pi_pools(
     )
 
 
+def observe_codex_doc_budget(*, home: Path | None = None) -> Observation | None:
+    """Codex instruction-budget drift (docs/codex-doc-budget.md); read-only.
+
+    ``missing`` when ``project_doc_max_bytes`` is absent or below the target (the daily
+    updater unit ``55-codex-doc-budget`` or ``ade-codex-doc-budget fix`` repairs it),
+    ``error`` for an unreadable/malformed ``config.toml``, ``ok`` otherwise. ``None``
+    when the host has no Codex home. ``home`` is the user's home (tests pass a temp one);
+    ``None`` reads ``$CODEX_HOME`` or ``~/.codex``.
+    """
+    import ade_codex_doc_budget as budget  # noqa: PLC0415
+
+    codex_dir = (home / ".codex") if home is not None else budget.codex_home()
+    try:
+        report = budget.check(codex_dir, scan=False)
+    except budget.BudgetError as e:
+        return Observation("settings", "codex-doc-budget", "error", str(e))
+    if report["status"] == "not-installed":
+        return None
+    detail = (
+        f"{budget.KEY}={report['limit']} ({'set' if report['key_present'] else 'key absent, Codex default'}), "
+        f"target {report['target']}, largest combined {report.get('largest_combined', 0)} bytes"
+    )
+    if report["status"] == "below":
+        return Observation(
+            "settings", "codex-doc-budget", "missing",
+            detail + "; fix: bin/ade-codex-doc-budget fix (the daily updater does this)",
+        )
+    return Observation("settings", "codex-doc-budget", "ok", detail)
+
+
 def observe_client_wiring(
     *,
     root: Path,
@@ -2270,6 +2300,11 @@ def doctor(
         obs.append(pools_obs)
         # Advisory warn stays exit 0; only a broken acceptance file fails doctor.
         if pools_obs.status == "error":
+            hard_missing += 1
+    codex_budget = observe_codex_doc_budget(home=wiring_home)
+    if codex_budget is not None:
+        obs.append(codex_budget)
+        if codex_budget.status in ("missing", "error"):
             hard_missing += 1
     pi_paths = observe_pi_extension_paths(home=wiring_home)
     if pi_paths is not None:

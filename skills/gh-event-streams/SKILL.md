@@ -83,15 +83,30 @@ In `--for checks`, a genuine empty `statusCheckRollup` (`[]`) waits (`checks_pen
 rather than falsely declaring success right after a push; pass `--allow-empty-checks` only
 when a PR genuinely has no checks. Malformed or missing rollups always fail closed.
 
-## Runner Capacity (`--for checks`)
+## Runner Capacity & Timeout Classification (`--for checks`)
 
 Reruns and cancels happen only in `djbclark/` and `frdminc/` repositories (`bin/gh_pr_infra.py`).
 
 - **`infra_not_acquired`** (exit 1) is not a test failure: every failed job ran zero steps and carries the runner
   acquisition annotation. First the failed jobs of a run attempt 1 are rerun once, logged (`--no-auto-rerun` to
   turn that off). On the final verdict, use the fallback in `docs/ci-runners.md` sections F and G; do not "fix" code.
-- **`timeout_queued_runner_capacity`** (exit 8): at the timeout every pending check was still queued. Queued time
-  still counts toward `--timeout`; re-wait or use the fallback.
+- **Bounded JSON status & timeout classifications (exit codes unchanged):** `--for checks --json` includes `head`,
+  `classification`, `check_breakdown` (`active`, `queued`, `marker_pending`, `unknown_pending`,
+  `active_workflow_runs`), `resumable`, and validated same-repo `run_url` / `check_urls` (capped at 5), alongside
+  legacy `reason` and `last_observed_check_state`:
+  - `active_timeout` (exit 8, `resumable: true`): healthy test(s) or unregistered same-head workflow run(s) actively
+    running past `--timeout`. Never treat as a red run or trigger runner fallback; resume with another `gh-pr-wait` slice.
+  - `queued_timeout` (exit 8, `resumable: true`, legacy `reason: timeout_queued_runner_capacity`): every pending
+    check or unregistered same-head workflow run was still unstarted (`queued`/`waiting`/`pending`/`requested`).
+  - `mixed_active_queued_timeout` (exit 8, `resumable: true`, legacy `reason: timeout`): both actively running and
+    queued work exist simultaneously (`check_breakdown` gives both counts; never triggers runner fallback).
+  - `terminal_failure` (exit 1 on `checks_failed`, or exit 8 with `resumable: false` if a latest-head hard failure
+    is already present alongside pending checks or a lagging rollup).
+  - `marker_pending` (exit 8, `resumable: true`): CI checks on the current head are green and only the
+    `adversary-marker` commit status is explicitly `PENDING`/`EXPECTED`.
+  - `unknown_metadata` (exit 8, `resumable: false`): missing/malformed rollup, invalid head, empty rollup with no
+    observed workflow runs, unrecognized check status, or API error. Stale heads, empty rollups, and timeouts never
+    declare pass.
 - **Superseded heads:** while checks are pending, `queued` `pull_request` runs of this PR's older heads with no job
   started are cancelled (`--no-cancel-superseded` to turn that off). In-progress work is never cancelled; GitHub has no
   conditional cancel, so a job that starts between the last re-read and the cancel can still be stopped.

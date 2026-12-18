@@ -251,20 +251,30 @@ the named ack of AGENTS.md order 10 tells the sender to re-send.
 The guard accepts a transferred address only when the original has been archived
 and marked retired, its `ade.transferred_to` agrees with `ade.retired_to`, and the
 successor's `ade.transferred_from` points back to the original server and agent.
-Every send ends at an exact unarchived, live successor. An unavailable or
-ambiguous route, partial retirement, or mismatched backlink blocks a verified
-transfer. A destination backlink by itself cannot prove the source was retired.
+Every send ends at an exact unarchived, non-retired successor in a live or resting
+state (`idle`, `running`, `initializing`, or `closed`; never archived, retired, or
+in `error`). An unavailable or ambiguous route, partial retirement, or mismatched
+backlink blocks a verified transfer; no operator override (`ADE_ALLOW_ARCHIVED_SEND`
+or `ADE_ALLOW_REPLACED_SEND`) applies to a transferred agent. A destination backlink
+by itself cannot prove the source was retired. If an enrolled coordination role
+owner carries `ade.transferred_to` evidence, the guard refuses the send so authority
+can be reconciled (bare `ade.retired` without `ade.transferred_to` does not trigger
+that refusal during a normal local self-handoff).
 
 A full UUID missing on the local daemon can be found by checking the online
-registered servers for the original record. The guard prefers read-only
-`paseo inspect --server SERVER UUID --json` over the paired connection. It
-checks both IDs in the response and uses the same `--server` address for the
-queued send. If the CLI does not recognize `--server`, the guard uses the
-unique endpoint from `paseo host ls --json` after checking its authenticated
-`serverId`. An authentication or identity failure on the paired route blocks
-the redirect, and the guard never retries a send over a different transport.
-The decision reports `target_server_id` and either `target_via_registry` or
-the verified legacy `target_endpoint`.
+registered servers (excluding the local server, queried concurrently) for the
+original record; a UUID present on multiple registered daemons is refused. The guard
+prefers read-only `paseo agent inspect --server SERVER UUID --json` over the paired
+connection. It checks both `ServerId` and `Id` in the response and uses the same
+`--server` address for the queued send. If the CLI does not recognize `--server`,
+the guard uses the unique authenticated-transport endpoint (`wss://` or `ssh://`,
+never clear-text `ws://` or `tcp://`) from `paseo host ls --json` after checking
+its authenticated `serverId`. An authentication or identity failure on the paired
+route blocks the redirect, and the guard never retries a send over a different
+transport. The decision reports `target_server_id` and either `target_via_registry`
+or the verified legacy `target_endpoint` (and clears prior `--host`/`--server`/
+`PASEO_HOST` selectors when a fleet or transfer redirect resolves to the local
+daemon).
 The PATH shim uses queue behavior when the host-scoped redirect omits a send
 behavior. Explicit steer or interrupt requests still require a fresh target
 decision. The Claude Bash and MCP backstop continues to block redirects into
