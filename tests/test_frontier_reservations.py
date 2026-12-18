@@ -2124,10 +2124,99 @@ def test_auto_release_cross_host_consumers_use_the_peer_census_and_fail_closed(c
     assert seen and all(host == "srv_peer" and archived is True for host, archived in seen)
 
 
-def test_auto_release_refuses_a_bare_consumer_on_a_row_that_targets_another_host(path):
-    row = take(path, consumers=["bare-1"], target_server_id="srv_peer", origin_server_id="srv_me")
-    got = r._reservation_consumer_census(row, {})
-    assert got[0] is None and "not host-qualified" in got[1]
+def test_auto_release_bare_consumer_on_a_targeted_row_needs_the_target_to_be_this_host(path, monkeypatch):
+    row = take(path, consumers=["bare-1"], target_server_id="srv_me", origin_server_id="srv_me")
+    cli_rows = ([_agent("bare-1", "closed")], "canned")
+    monkeypatch.setattr(r, "_read_all_paseo_rows", lambda bypass_memo=False: cli_rows)
+    # the target is the local daemon: the bare id is looked up in the local census (Codex P2 on #1643)
+    monkeypatch.setattr(r, "_local_paseo_server_id", lambda: "srv_me")
+    assert r._reservation_consumer_census(row, {}) == ({"bare-1": "closed"}, None)
+    # the target is another host, or the local id cannot be read: fail closed, never the local census
+    for local in ("srv_other", None):
+        monkeypatch.setattr(r, "_local_paseo_server_id", lambda local=local: local)
+        got = r._reservation_consumer_census(row, {})
+        assert got[0] is None and "not verified to be this host" in got[1]
+
+
+def test_auto_release_settles_a_bare_consumer_on_a_local_target_row_end_to_end(path, monkeypatch):
+    row = take(path, consumers=["bare-1"], target_server_id="srv_me", origin_server_id="srv_me")
+    monkeypatch.setattr(r, "_read_all_paseo_rows", lambda bypass_memo=False: ([_agent("bare-1", "archived", archived=True)], "c"))
+    monkeypatch.setattr(r, "_local_paseo_server_id", lambda: "srv_me")
+    cache: dict = {}
+    out = led.auto_release_terminal(lambda x: r._reservation_consumer_census(x, cache), now=T0 + 1, path=path)
+    assert out[0]["released"] is True and led.read_rows(path)[0]["state"] == "settling"
+    assert row["id"] == led.read_rows(path)[0]["id"]
+
+
+def test_auto_release_census_runs_outside_the_ledger_lock(path, monkeypatch):
+    """#1643 MEDIUM: a slow `paseo ls` census must not make concurrent attach/renew/release/reserve fail with 'lock busy'."""
+    monkeypatch.setattr(led, "LOCK_WAIT_S", 0.3)        # a census under the lock would make these raise LedgerError
+    target = take(path, holder="A", consumers=["c1"])
+    other = take(path, holder="B", consumers=["z"])
+    seen: dict[str, Any] = {}
+
+    def slow_census(row):
+        if row["id"] == target["id"]:
+            seen["attach"] = led.attach(other["id"], ["z2"], now=T0 + 1, path=path)
+            seen["renew"] = led.renew(other["id"], 7200.0, now=T0 + 1, path=path)
+            seen["reserve"] = take(path, holder="C", now=T0 + 1)
+            seen["release"] = led.release(other["id"], now=T0 + 1, path=path)
+        return {"c1": "closed"}, None
+
+    out = led.auto_release_terminal(slow_census, now=T0 + 1, path=path)
+    assert set(seen) == {"attach", "renew", "reserve", "release"} and all(v is not None for v in seen.values())
+    by_id = {d["id"]: d for d in out}
+    assert by_id[target["id"]]["released"] is True
+    assert by_id[other["id"]]["released"] is False                  # its consumers were not all named by this census
+    states = {x["id"]: x["state"] for x in led.read_rows(path)}
+    assert states[target["id"]] == "settling" and states[other["id"]] == "settling"      # the latter by the manual release
+
+
+@pytest.mark.parametrize("change", ["attach", "renew", "release"])
+def test_auto_release_does_not_settle_a_row_that_changed_during_the_census(path, change):
+    row = take(path, consumers=["c1"])
+
+    def census(_row):
+        if change == "attach":
+            led.attach(row["id"], ["c2"], now=T0 + 1, path=path)
+        elif change == "renew":
+            led.renew(row["id"], 20000.0, now=T0 + 1, path=path)
+        else:
+            led.release(row["id"], now=T0 + 1, path=path)
+        return {"c1": "closed"}, None
+
+    out = led.auto_release_terminal(census, now=T0 + 1, path=path)
+    assert out[0]["released"] is False and out[0]["blocked"] == "changed"
+    now_row = led.read_rows(path)[0]
+    assert "auto_released" not in now_row and not _audit_lines(path)
+    assert now_row["state"] == ("settling" if change == "release" else "held")
+    if change == "attach":                      # still eligible on the next pass, with the full consumer set
+        again = led.auto_release_terminal(lambda x: ({c: "closed" for c in x["consumers"]}, None), now=T0 + 2, path=path)
+        assert again[0]["released"] is True and led.read_rows(path)[0]["auto_released"]["consumers"] == {"c1": "closed", "c2": "closed"}
+
+
+def test_auto_release_audit_file_is_mode_0600_even_with_a_loose_umask(path):
+    import os
+    take(path, consumers=["c1"])
+    old = os.umask(0)
+    try:
+        led.auto_release_terminal(lambda _x: ({"c1": "closed"}, None), now=T0 + 1, path=path)
+    finally:
+        os.umask(old)
+    audit = path.with_name(led.AUTO_RELEASE_AUDIT_NAME)
+    assert audit.stat().st_mode & 0o777 == 0o600
+
+
+def test_only_frontier_paths_run_the_auto_release_census(cli, monkeypatch):
+    calls: list[str] = []
+    monkeypatch.setattr(r, "_auto_release_finished_reservations", lambda reading_at, *, label: calls.append(label) or [])
+    cli("plan", "--kinds", "code,judgment", "--json")
+    cli("adjust", "--kinds", "code", "--dry-run", "--json")
+    assert calls == []
+    cli("plan", "--kinds", "frontier", "--json")
+    cli("ls")
+    cli("reserve", "--kinds", "frontier", "--pool", "codex", "--holder", "ME", "--estimate", "5")
+    assert calls == ["plan", "ls", "reserve"]
 
 
 def test_auto_release_ledger_unusable_is_a_note_not_a_failure(cli, path):

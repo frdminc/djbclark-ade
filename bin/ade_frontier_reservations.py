@@ -1326,6 +1326,7 @@ def _append_auto_release_audit(canon: Path, record: dict[str, Any]) -> str | Non
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1:
                 raise OSError("audit file is not a private regular file owned by the caller")
+            os.fchmod(fd, 0o600)
             fcntl.flock(fd, fcntl.LOCK_EX)
             if os.write(fd, line) != len(line):
                 raise OSError("short audit write")
@@ -1347,44 +1348,65 @@ def auto_release_terminal(
     consumer that is running or idle, has an unknown status, was not found, or could not be inspected leaves the row `held`
     (fail closed), as does a row with no consumers, a pending `launch_claim` or a pending override. A settled row carries
     `auto_released = {at, consumers}` and one line goes to `frontier-auto-releases.jsonl` beside the ledger. Idempotent:
-    a `settling` row is never a candidate. Cheap when there is nothing to do: an unlocked read finds no candidate and
-    returns `[]` without locking or calling `census`. Returns one decision per candidate:
-    `{id, released, blocked, reason, consumers}`. Raises `LedgerError` like any ledger operation."""
+    a `settling` row is never a candidate.
+
+    The census is slow (`paseo ls -a`, a peer host), so it NEVER runs under the ledger lock: (1) an unlocked snapshot read
+    picks the candidate rows (none: return `[]` without locking or calling `census`); (2) `census` runs on each snapshot row
+    with no lock held; (3) one short transaction re-reads the ledger and settles a row ONLY if it is still exactly the
+    snapshot row (same state, consumers, TTL, claim and override: any `attach`, `renew`, `release`, claim or expiry in between
+    changes it) and the census named every consumer terminal; a changed row stays held and is reported `blocked: "changed"`.
+    Returns one decision per candidate: `{id, released, blocked, reason, consumers}`. Raises `LedgerError` like any ledger
+    operation."""
     t0 = time.time() if now is None else now
-    rows0, _ = read_state(path, nats_backend=nats_backend)
-    if not any(_is_auto_release_candidate(x, t0) for x in rows0):
+    snapshot, _ = read_state(path, nats_backend=nats_backend)
+    seen_rows = {x["id"]: dict(x) for x in snapshot if _is_auto_release_candidate(x, t0)}
+    if not seen_rows:
         return []
-    decisions: list[dict[str, Any]] = []
+    verdicts: dict[str, dict[str, Any]] = {}
+    for rid, x in seen_rows.items():                # no lock held: a slow census cannot starve attach/renew/release/reserve
+        try:
+            statuses, why = census(dict(x))
+        except Exception as exc:  # noqa: BLE001 - any census failure must leave the slot held
+            statuses, why = None, f"consumer census raised {exc.__class__.__name__}"
+        release_it, blocked, reason, seen = _auto_release_verdict(x, statuses, why)
+        verdicts[rid] = {"id": rid, "pool": x["pool"], "holder": x["holder"], "released": release_it,
+                         "blocked": blocked, "reason": reason, "consumers": seen}
+    if not any(v["released"] for v in verdicts.values()):
+        return list(verdicts.values())
+    final: dict[str, dict[str, Any]] = {}
 
     def tx(raw_rows: list[dict[str, Any]], raw_wm: dict[str, float]):
-        decisions.clear()                           # a NATS CAS retry re-runs the transaction
+        final.clear()                               # a NATS CAS retry re-runs the transaction
+        final.update({rid: dict(v) for rid, v in verdicts.items()})
         t = time.time() if now is None else now
         keep, wm = _prune_for_write(raw_rows, raw_wm, t, reading_at)
         out: list[dict[str, Any]] = []
+        wrote = False
+        present: set[str] = set()
         for x in keep:
-            if not _is_auto_release_candidate(x, t):
+            present.add(x["id"])
+            d = final.get(x["id"])
+            if d is None or not d["released"]:
                 out.append(x)
                 continue
-            try:
-                statuses, why = census(dict(x))
-            except Exception as exc:  # noqa: BLE001 - any census failure must leave the slot held
-                statuses, why = None, f"consumer census raised {exc.__class__.__name__}"
-            release_it, blocked, reason, seen = _auto_release_verdict(x, statuses, why)
-            decisions.append({"id": x["id"], "pool": x["pool"], "holder": x["holder"], "released": release_it,
-                              "blocked": blocked, "reason": reason, "consumers": seen})
-            if not release_it:
+            if x != seen_rows[x["id"]] or not _is_auto_release_candidate(x, t):
+                d.update(released=False, blocked="changed", reason="reservation changed while the consumer census ran")
                 out.append(x)
                 continue
             t_commit = time.time() if now is None else now
             settled = dict(x)
             settled.update(state="settling", released_at=t_commit, settle_until=t_commit + SETTLE_MAX_S,
-                           auto_released={"at": t_commit, "consumers": dict(seen)})
+                           auto_released={"at": t_commit, "consumers": dict(d["consumers"])})
             out.append(settled)
-        return out, wm, None, any(d["released"] for d in decisions)
+            wrote = True
+        for rid, d in final.items():                # a row pruned or dropped meanwhile cannot be settled
+            if d["released"] and rid not in present:
+                d.update(released=False, blocked="changed", reason="reservation disappeared while the consumer census ran")
+        return out, wm, None, wrote
 
     _run_atomic_tx(path, nats_backend, tx)
     canon = _canonical_ledger_path(path)
-    for d in decisions:
+    for d in final.values():
         if d["released"]:
             err = _append_auto_release_audit(canon, {
                 "utc": datetime.now(timezone.utc).isoformat(), "reservation": d["id"], "pool": d["pool"],
@@ -1392,7 +1414,7 @@ def auto_release_terminal(
                 "paseo_agent_id": os.environ.get("PASEO_AGENT_ID")})
             if err:
                 d["audit_error"] = err
-    return list(decisions)
+    return list(final.values())
 
 
 def renew(rid: str, ttl: float, *, holder: str | None = None, now: float | None = None,

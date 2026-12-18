@@ -5959,7 +5959,7 @@ def _consumer_status(hit: dict[str, Any]) -> tuple[str | None, str | None]:
     return str(hit["status"]).strip().lower(), None
 
 
-def _reservation_consumer_census(row: dict[str, Any], cache: dict[str | None, tuple[list[Any] | None, str]],
+def _reservation_consumer_census(row: dict[str, Any], cache: dict[Any, Any],
                                  ) -> tuple[dict[str, str] | None, str | None]:
     """`({consumer id: status}, None)` for every consumer of a held reservation, from the `paseo ls -a` census of its host
     (the local daemon for a bare id, the paired peer for `<server_id>:<agent_id>`), or `(None, why)` when any consumer cannot
@@ -5969,7 +5969,13 @@ def _reservation_consumer_census(row: dict[str, Any], cache: dict[str | None, tu
     for cid in row.get("consumers") or []:
         sid, aid = _ledger.parse_consumer(cid)
         if sid is None and row.get("target_server_id"):
-            return None, f"consumer {cid!r} is not host-qualified on a reservation targeting {row['target_server_id']!r}"
+            # a bare id on a targeted row means the target's own census, which is the local daemon only when the target
+            # IS the local server (named-Claude and NATS rows record the local id as target); anything unproven fails closed
+            if "local-server" not in cache:
+                cache["local-server"] = _local_paseo_server_id()
+            if cache["local-server"] != row["target_server_id"]:
+                return None, (f"consumer {cid!r} is not host-qualified and the reservation targets "
+                              f"{row['target_server_id']!r}, which is not verified to be this host")
         if sid not in cache:
             cache[sid] = (_read_all_paseo_rows(bypass_memo=True) if sid is None
                           else _read_remote_paseo_rows(sid, include_archived=True))
@@ -5999,7 +6005,7 @@ def _auto_release_finished_reservations(reading_at: Any, *, label: str) -> list[
     `release` would, before the caller reads the ledger. Fail closed and never raise: a census that cannot name every
     consumer leaves the row held and says why on stderr (a consumer that is simply still running stays quiet)."""
     try:
-        cache: dict[str | None, tuple[list[Any] | None, str]] = {}
+        cache: dict[Any, Any] = {}
         decisions = _ledger.auto_release_terminal(
             lambda row: _reservation_consumer_census(row, cache), reading_at=reading_at)
     except _ledger.LedgerError as exc:
@@ -6015,8 +6021,8 @@ def _auto_release_finished_reservations(reading_at: Any, *, label: str) -> list[
                   f"every consumer finished ({cons}); settling like `release`", file=sys.stderr)
             if d.get("audit_error"):
                 print(f"route_agent {label}: auto-release audit line not written ({d['audit_error']})", file=sys.stderr)
-        elif d["blocked"] == "incomplete":
-            print(f"route_agent {label}: reservation {d['id']} left held, consumer census incomplete: {d['reason']}",
+        elif d["blocked"] in ("incomplete", "changed"):
+            print(f"route_agent {label}: reservation {d['id']} left held ({d['blocked']}): {d['reason']}",
                   file=sys.stderr)
     return decisions
 
@@ -6029,7 +6035,8 @@ def _ledger_for_plan(
     `loaded_at` is the clock taken before `quota` was loaded. When a consumer finished since the last reading (or a pruned
     release watermark is newer than the reading), the quota is re-read fresh (past the 30 s memo). `now` is sampled AFTER
     the census completes so settlement deadlines crossed during census are caught at admission time."""
-    _auto_release_finished_reservations(reading_epoch(quota, loaded_at), label="plan")
+    if need_census:                                 # frontier kinds only: a code/judgment plan never pays for the census
+        _auto_release_finished_reservations(reading_epoch(quota, loaded_at), label="plan")
     now = time.time()
     ledger = _ledger.view(now=now, reading_at=reading_epoch(quota, loaded_at))
     if ledger.error is None and (
@@ -6201,10 +6208,9 @@ def _ledger_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -
         quota, age = load_snapshot()
         reading_at = reading_epoch(quota, loaded_at)
         now = time.time()
-        if cmd in ("ls", "reserve"):
+        if cmd == "ls":
             _auto_release_finished_reservations(reading_at, label=cmd)
             now = time.time()
-        if cmd == "ls":
             v_pre = _ledger.view(now=now, reading_at=reading_at)
             if v_pre.error:
                 print(f"route_agent ls: {v_pre.error}", file=sys.stderr)
@@ -6326,6 +6332,7 @@ def _ledger_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -
             origin_srv = st_data["serverId"].strip()
             if not target_srv:
                 target_srv = origin_srv
+        _auto_release_finished_reservations(reading_at, label="reserve")
         row = _ledger.reserve(pool=svc.name, holder=holder, peers=reservation_peers(svc.name, quota),
                               audit_override=audit_override if override is not None else None,
                               override_gates=bypassed_gates if override is not None else None,
