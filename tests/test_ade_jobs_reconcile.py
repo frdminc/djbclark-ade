@@ -932,7 +932,11 @@ def _fake_paseo_run(store: Path):
     return run
 
 
-def test_paseo_create_argv_shape_and_timezone_refuse(fake, tmp_path):
+def test_paseo_create_argv_shape_and_timezone_refuse(fake, tmp_path, monkeypatch):
+    copied = tmp_path / "zoneinfo" / "Europe" / "Paris"
+    copied.parent.mkdir(parents=True)
+    copied.write_bytes(b"TZif")  # a copied zone file (not a link) names no zone, so the refusal below still holds
+    monkeypatch.setattr(S, "LOCALTIME_PATH", str(copied))
     root = _mini_catalog(tmp_path)
     catalog = ai.load_catalog(root=root)
     row = next(j for j in catalog.jobs if j["name"] == "context-budget")
@@ -948,9 +952,129 @@ def test_paseo_create_argv_shape_and_timezone_refuse(fake, tmp_path):
     assert S.paseo_schedule_delete_argv("context-budget") == [
         "paseo", "schedule", "delete", "--name", "context-budget",
     ]
-    env_no_tz = {k: v for k, v in fake.env.items() if k != "ADE_TIMEZONE"}
+    env_no_tz = {k: v for k, v in fake.env.items() if k not in ("ADE_TIMEZONE", "TZ")}
     with pytest.raises(S.SchedError, match="timezone"):
         S.paseo_schedule_create_argv(row, ade=root, env=env_no_tz)
+
+
+def test_paseo_create_argv_falls_back_to_host_zone(fake, tmp_path, monkeypatch):
+    root = _mini_catalog(tmp_path)
+    catalog = ai.load_catalog(root=root)
+    row = next(j for j in catalog.jobs if j["name"] == "context-budget")
+    zone = tmp_path / "share" / "zoneinfo" / "America" / "Chicago"
+    zone.parent.mkdir(parents=True)
+    zone.write_bytes(b"TZif")
+    link = tmp_path / "localtime"
+    link.symlink_to(zone)
+    monkeypatch.setattr(S, "LOCALTIME_PATH", str(link))
+    env_no_tz = {k: v for k, v in fake.env.items() if k not in ("ADE_TIMEZONE", "TZ")}
+    argv = S.paseo_schedule_create_argv(row, ade=root, env=env_no_tz)
+    assert argv[argv.index("--timezone") + 1] == "America/Chicago"
+    # TZ in the job's environment beats /etc/localtime.
+    argv = S.paseo_schedule_create_argv(row, ade=root, env={**env_no_tz, "TZ": "Europe/Berlin"})
+    assert argv[argv.index("--timezone") + 1] == "Europe/Berlin"
+    # ADE_TIMEZONE still wins over the host zone.
+    argv = S.paseo_schedule_create_argv(row, ade=root, env=fake.env)
+    assert argv[argv.index("--timezone") + 1] == "America/New_York"
+
+
+def _zone_file(root, *parts):
+    target = root.joinpath(*parts)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(b"TZif")
+    return target
+
+
+def test_host_timezone_missing_link_is_utc(tmp_path):
+    assert S.host_timezone(tmp_path / "no-localtime", env={}) == "UTC"
+
+
+@pytest.mark.parametrize("tz,want", [
+    ("Europe/Berlin", "Europe/Berlin"),
+    (":America/New_York", "America/New_York"),
+    ("UTC", "UTC"),
+    ("EST5EDT,M3.2.0,M11.1.0", None),  # a POSIX rule names no IANA zone: refuse, never UTC
+    ("posix/Europe/Paris", None),
+    ("Europe/Pa ris", None),
+])
+def test_host_timezone_tz_wins_over_localtime(tmp_path, tz, want):
+    link = tmp_path / "localtime"
+    link.symlink_to(_zone_file(tmp_path, "zoneinfo", "Asia", "Tokyo"))
+    assert S.host_timezone(link, env={"TZ": tz}) == want
+    # TZ set but unusable never falls through to UTC, even with no /etc/localtime.
+    assert S.host_timezone(tmp_path / "no-localtime", env={"TZ": tz}) == want
+
+
+def test_host_timezone_tz_absolute_path(tmp_path):
+    zone = _zone_file(tmp_path, "usr", "share", "zoneinfo", "Africa", "Nairobi")
+    assert S.host_timezone(tmp_path / "x", env={"TZ": f":{zone}"}) == "Africa/Nairobi"
+    assert S.host_timezone(tmp_path / "x", env={"TZ": str(tmp_path / "gone" / "zoneinfo" / "Africa" / "Nairobi")}) is None
+
+
+def test_host_timezone_tz_path_that_is_a_link(tmp_path):
+    # TZ=:/etc/localtime: the TZ path is itself a symlink, read like /etc/localtime (one hop, then realpath).
+    link = tmp_path / "etc-localtime"
+    link.symlink_to(_zone_file(tmp_path, "usr", "share", "zoneinfo", "Asia", "Kolkata"))
+    assert S.host_timezone(tmp_path / "x", env={"TZ": f":{link}"}) == "Asia/Kolkata"
+    dangling = tmp_path / "dangling"
+    dangling.symlink_to(tmp_path / "gone" / "zoneinfo" / "Asia" / "Kolkata")
+    assert S.host_timezone(tmp_path / "x", env={"TZ": f":{dangling}"}) is None
+
+
+def test_host_timezone_empty_tz(tmp_path):
+    link = tmp_path / "localtime"
+    link.symlink_to(_zone_file(tmp_path, "zoneinfo", "Asia", "Tokyo"))
+    assert S.host_timezone(link, env={"TZ": ""}) == "UTC"  # libc runs UTC; never falls through to /etc/localtime
+    assert S.host_timezone(link, env={"TZ": ":"}) is None
+
+
+def test_host_timezone_macos_zoneinfo_default_layout(tmp_path):
+    # macOS: /etc/localtime -> /var/db/timezone/zoneinfo/America/New_York, and that zoneinfo dir links on to
+    # /usr/share/zoneinfo.default, so a full realpath has no /zoneinfo/ segment; the one-hop read names the zone.
+    real = tmp_path / "usr" / "share" / "zoneinfo.default"
+    _zone_file(real, "America", "New_York")
+    dbdir = tmp_path / "var" / "db" / "timezone"
+    dbdir.mkdir(parents=True)
+    (dbdir / "zoneinfo").symlink_to(real)
+    link = tmp_path / "localtime"
+    link.symlink_to(dbdir / "zoneinfo" / "America" / "New_York")
+    assert S.host_timezone(link, env={}) == "America/New_York"
+
+
+def test_host_timezone_relative_and_alias_links(tmp_path):
+    zone = _zone_file(tmp_path, "usr", "share", "zoneinfo", "Europe", "Paris")
+    etc = tmp_path / "etc"
+    etc.mkdir()
+    rel = etc / "localtime"
+    rel.symlink_to("../usr/share/zoneinfo/Europe/Paris")
+    assert S.host_timezone(rel, env={}) == "Europe/Paris"
+    assert zone.exists()
+
+
+@pytest.mark.parametrize("kind", ["copied-under-zoneinfo", "posix", "no-zoneinfo", "bad-name", "dangling", "directory"])
+def test_host_timezone_refuses_what_it_cannot_name(tmp_path, kind):
+    link = tmp_path / "localtime"
+    if kind == "copied-under-zoneinfo":
+        link = _zone_file(tmp_path, "zoneinfo", "Europe", "Paris")  # a regular file, even under zoneinfo/: the islink guard
+    elif kind == "dangling":
+        link.symlink_to(tmp_path / "gone" / "zoneinfo" / "Europe" / "Paris")  # names a zone, but libc would run UTC
+    elif kind == "directory":
+        (tmp_path / "zoneinfo" / "America").mkdir(parents=True)
+        link.symlink_to(tmp_path / "zoneinfo" / "America")
+    else:
+        target = {
+            "posix": ("zoneinfo", "posix", "Europe", "Paris"),
+            "no-zoneinfo": ("tz", "Europe", "Paris"),
+            "bad-name": ("zoneinfo", "Europe", "Pa ris"),
+        }[kind]
+        link.symlink_to(_zone_file(tmp_path, *target))
+    assert S.host_timezone(link, env={}) is None
+
+
+def test_host_timezone_reads_utc_link(tmp_path):
+    link = tmp_path / "localtime"
+    link.symlink_to(_zone_file(tmp_path, "store", "tzdata", "share", "zoneinfo", "UTC"))
+    assert S.host_timezone(link, env={}) == "UTC"
 
 
 def test_paseo_missing_mode_blocked(fake, tmp_path):

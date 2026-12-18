@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""50-codex — update standalone native Codex CLI and Codex plugin marketplaces.
+"""50-codex — update native Codex, refresh Paseo's catalog, and update marketplaces.
 
 Positive allowlist: only runs the official standalone installer when `codex`
 resolves inside `~/.codex/packages/standalone/`, so self-built forks, npm
@@ -7,14 +7,21 @@ installs, and Homebrew installs are never overwritten.
 """
 from __future__ import annotations
 
+import json
 import os
+import re
 import shutil
+import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 
 import ade_fork_guard
 
 DRY_RUN = os.environ.get("ADE_DRY_RUN") == "1"
 CODEX_INSTALL_URL = "https://chatgpt.com/codex/install.sh"
+# Leave time for the download, installer and marketplace steps within the runner's 600 s budget.
+CATALOG_TIMEOUT = 110
+PENDING_NAME = "codex-catalog-refresh-needed.json"
 
 
 def run(argv: list[str], *, input_text: str | None = None, env: dict[str, str] | None = None, timeout: int = 240):
@@ -38,46 +45,182 @@ def is_standalone_codex(codex_path: str) -> bool:
         return False
 
 
+def pending_path() -> Path:
+    state_dir = os.environ.get("ADE_UPDATE_STATE_DIR", "").strip()
+    if state_dir:
+        return Path(state_dir).expanduser() / PENDING_NAME
+    xdg_state = os.environ.get("XDG_STATE_HOME", "").strip()
+    base = Path(xdg_state).expanduser() if xdg_state else Path.home() / ".local" / "state"
+    return base / "djbclark-ade" / "tool-updates" / PENDING_NAME
+
+
+def read_pending(path: Path) -> tuple[str, str | None] | None:
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    if isinstance(record, dict):
+        home = record.get("paseo_home")
+        codex = record.get("codex_bin")
+        if isinstance(home, str) and Path(home).is_absolute() and "\0" not in home and (
+            codex is None or isinstance(codex, str)
+        ):
+            return home, codex
+    raise ValueError("invalid pending refresh record")
+
+
+def save_pending(path: Path, paseo_home: str, codex_bin: str | None, reason: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    record = {
+        "paseo_home": paseo_home,
+        "codex_bin": codex_bin,
+        "reason": reason,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as temp:
+            temp_path = Path(temp.name)
+            json.dump(record, temp)
+            temp.write("\n")
+            temp.flush()
+            os.fsync(temp.fileno())
+        os.replace(temp_path, path)
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
+
+
+def diagnostic_failure(stdout: str) -> tuple[str, str] | None:
+    try:
+        diagnostic = json.loads(stdout)
+    except ValueError as exc:
+        if isinstance(exc, json.JSONDecodeError):
+            return "invalid diagnostic JSON", f"{exc.msg} at line {exc.lineno} column {exc.colno}"
+        return "invalid diagnostic JSON", ""
+    if not isinstance(diagnostic, dict):
+        return "diagnostic JSON is not an object", ""
+    if diagnostic.get("provider") != "codex":
+        return "diagnostic provider mismatch (expected codex)", ""
+    detail = diagnostic.get("diagnostic")
+    if not isinstance(detail, str):
+        return "missing or invalid diagnostic text", ""
+
+    lines = detail.rstrip().splitlines()
+    if len(lines) >= 2 and lines[-1].strip() == "Status: Ready" and re.fullmatch(
+        r"Models: [1-9][0-9]*", lines[-2].strip()
+    ):
+        return None
+
+    # The snapshot fields come after the base diagnostic. Report only those labeled fields.
+    fields = {}
+    for line in lines:
+        label, _, value = line.strip().partition(":")
+        if label in ("Status", "Models", "Error"):
+            visible = "".join(ch if ch.isprintable() else " " for ch in value)
+            fields[label] = " ".join(visible.split())[:120]
+    summary = ", ".join(f"{label}: {fields.get(label, 'missing')}" for label in ("Status", "Models"))
+    if "Error" in fields:
+        summary += f", Error: {fields['Error']}"
+    return "Paseo did not report a ready, nonempty Codex catalog", summary
+
+
+def refresh_paseo_catalog(state: Path, paseo_home: str, codex_bin: str | None) -> int:
+    if DRY_RUN:
+        print("WOULD_UPDATE codex-catalog (local Paseo provider diagnostic)")
+        return 0
+
+    paseo = shutil.which("paseo")
+    if not paseo:
+        print("SKIPPED codex-catalog (paseo not on PATH)")
+        failure = ("paseo not on PATH", "")
+    else:
+        env = dict(os.environ, PASEO_HOME=paseo_home)
+        env.pop("PASEO_HOST", None)
+        result = run([paseo, "provider", "diagnostic", "codex", "--json"], env=env, timeout=CATALOG_TIMEOUT)
+        if result.returncode:
+            reason = (
+                f"Paseo diagnostic timed out after {CATALOG_TIMEOUT}s"
+                if result.returncode == 124
+                else f"Paseo diagnostic exited {result.returncode}"
+            )
+            failure = (reason, ade_fork_guard.first_detail_line(result))
+        else:
+            failure = diagnostic_failure(result.stdout)
+
+    if failure is not None:
+        reason, detail = failure
+        # Only the reason category goes into the record. Diagnostic text can contain private values.
+        try:
+            save_pending(state, paseo_home, codex_bin, reason)
+        except OSError as exc:
+            print(f"FAILED codex-catalog (could not save refresh-needed state: {exc.strerror})")
+        summary = f"; {detail}" if detail else ""
+        print(f"FAILED codex-catalog (refresh-needed: {reason}{summary})")
+        return 1
+
+    try:
+        state.unlink(missing_ok=True)
+    except OSError as exc:
+        print(f"FAILED codex-catalog (could not clear refresh-needed state: {exc.strerror})")
+        return 1
+    print("UPDATED codex-catalog (local Paseo provider diagnostic)")
+    return 0
+
+
+def update_standalone(codex_bin: str) -> int:
+    if DRY_RUN:
+        print(f"WOULD_UPDATE codex-cli (standalone installer for {codex_bin})")
+        return 0
+
+    curl_bin = shutil.which("curl")
+    if not curl_bin:
+        print("FAILED codex-cli (curl not on PATH)")
+        return 1
+    dl = run([curl_bin, "-fsSL", CODEX_INSTALL_URL], timeout=60)
+    if dl.returncode != 0 or not dl.stdout.strip():
+        print(f"FAILED codex-cli download (rc={dl.returncode}): {ade_fork_guard.first_detail_line(dl)}")
+        return 1
+    env = dict(os.environ, CODEX_NON_INTERACTIVE="1")
+    sh_bin = shutil.which("sh") or "/bin/sh"
+    inst = run([sh_bin, "-s"], input_text=dl.stdout, env=env, timeout=240)
+    if inst.returncode != 0:
+        print(f"FAILED codex-cli standalone installer: {ade_fork_guard.first_detail_line(inst)}")
+        return 1
+    print("UPDATED codex-cli (standalone installer)")
+    return 0
+
+
 def main() -> int:
-    # Fail closed if forks.toml is missing or malformed, matching every other unit.
+    state = pending_path()
+    try:
+        pending = read_pending(state)
+    except (OSError, ValueError):
+        print("FAILED codex-catalog (cannot read refresh-needed state)")
+        return 1
+    codex_bin = shutil.which("codex")
+    # Match Paseo's default local home and keep retries bound to the profile that failed.
+    target = pending or (os.path.abspath(os.path.expanduser(os.environ.get("PASEO_HOME", "~/.paseo"))), codex_bin)
+    if os.environ.get("ADE_CODEX_REFRESH_ONLY") == "1":
+        return refresh_paseo_catalog(state, *target)
+
+    # Fail closed on installer and marketplace updates if forks.toml is missing or malformed.
     catalog = ade_fork_guard.load_fork_catalog()
     is_prot, prot_reason = ade_fork_guard.is_protected_app("codex", catalog)
-    if is_prot:
-        print(f"SKIPPED codex ({prot_reason})")
-        return 0
-
-    codex_bin = shutil.which("codex")
-    if not codex_bin:
-        print("SKIPPED codex (codex not on PATH)")
-        return 0
+    if is_prot or not codex_bin:
+        print(f"SKIPPED codex ({prot_reason if is_prot else 'codex not on PATH'})")
+        return refresh_paseo_catalog(state, *target) if pending else 0
 
     rc = 0
-
+    refresh = pending is not None
     if is_standalone_codex(codex_bin):
-        if DRY_RUN:
-            print(f"WOULD_UPDATE codex-cli (standalone installer for {codex_bin})")
-        else:
-            curl_bin = shutil.which("curl")
-            sh_bin = shutil.which("sh") or "/bin/sh"
-            if not curl_bin:
-                print("FAILED codex-cli (curl not on PATH)")
-                rc = 1
-            else:
-                dl = run([curl_bin, "-fsSL", CODEX_INSTALL_URL], timeout=60)
-                if dl.returncode != 0 or not dl.stdout.strip():
-                    print(f"FAILED codex-cli download (rc={dl.returncode}): {ade_fork_guard.first_detail_line(dl)}")
-                    rc = 1
-                else:
-                    env = dict(os.environ)
-                    env["CODEX_NON_INTERACTIVE"] = "1"
-                    inst = run([sh_bin, "-s"], input_text=dl.stdout, env=env, timeout=240)
-                    if inst.returncode != 0:
-                        print(f"FAILED codex-cli standalone installer: {ade_fork_guard.first_detail_line(inst)}")
-                        rc = 1
-                    else:
-                        print("UPDATED codex-cli (standalone installer)")
+        rc = update_standalone(codex_bin)
+        refresh = refresh or rc == 0
     else:
         print(f"SKIPPED codex-cli ({codex_bin} is not under {standalone_root()})")
+
+    if refresh:
+        rc |= refresh_paseo_catalog(state, *target)
 
     if DRY_RUN:
         print("WOULD_UPDATE codex-marketplaces (codex plugin marketplace upgrade)")

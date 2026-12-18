@@ -56,6 +56,8 @@ Each doc carries its own summary.
 | [docs/no-report-detector.md](docs/no-report-detector.md) | `bin/ade-no-report-watch` + launch receipts from `bin/ade-worker-run` (2026-12-04, Issue #1287): tells the lead once when a worker's first turn ends with its report stub untouched (`NO-REPORT:` done marker + one notice); never retries, archives or edits; launchd job inventoried `chosen = false` |
 | [docs/subagent-stalls.md](docs/subagent-stalls.md) | `bin/ade-subagent-stalls` (2026-11-22): finds Agent-tool sub-agents that died mid-run (a `STATUS: working` report stub with no `.done` whose transcript went silent), `--notify` pings via `hermes-ping` and tells an idle live Paseo parent; never resumes or kills itself; stalls carry a class (2026-12-05: `progress-stop`, `infra-kill`, `api-error-quota`, `work-failure`) and the parent's resume notice goes out at most once per sub-agent and never after a quota/login death or a second stall, audited in `stall-audit.jsonl`; `bin/ade-agent-sweep` schedules `--notify` on macOS, superseding the `fleet-watch` hook at cutover |
 | [docs/selfeval.md](docs/selfeval.md) | `bin/ade-selfeval` + `bin/ade_selfeval.py` (2026-12-06, issue #1297 Step B): zero-token, read-only finder of recurring problems across local operational records (stalls via `ade_subagent_stalls.scan`, report `BLOCKED:` lines and unacked `.done` markers, load-watch incidents, approval-window `hold` records, gh-audit `failed` writes): six detectors name a cause key (never an item), a cause is reported only when new or grown (24 h), state in `~/.local/state/djbclark-ade/selfeval/causes.json` (0600, atomic, locked), evidence is ids and paths only with a token-shape scrub; exit 0/1/2/3; `--dry-run` writes nothing; no scheduling, model step or GitHub write yet ("Later") |
+| [docs/queue-age.md](docs/queue-age.md) | `bin/ade-queue-age` + `bin/ade_queue_age.py` (2026-12-17, Plan C `WATCH all` queue-age observer): strictly read-only finder of stranded queued messages from `paseo agent queue --json` (needs `queueReadinessApi`): `held-idle` (held while the agent is idle, e.g. a `sender.kind=user` item after a Stop), `stuck-idle` (not drained while idle) and `aged-running` (older than its delivery-class budget), per host (`--host`, an unavailable host is reported not fatal), scrubbed 60-char previews, exit 0/1/2/3; `--notify` sends each new finding once, batched, to the watcher from `load-watch watcher show` (else `hermes-ping`) with dedup state in `~/.local/state/djbclark-ade/queue-age/seen.json`; never resends, steers, cancels or clicks; the same item is notified at most once per `--renotify-after` (3600 s); scheduled every 300 s by the job `com.djbclark.ade-queue-age` |
+| [docs/memory-eval.md](docs/memory-eval.md) | `bin/ade-memory-eval`: read-only, zero-token health check for Markdown memory stores (2026-12-14) |
 | [docs/claude-account-profiles.md](docs/claude-account-profiles.md) | design + helper (2026-12-05; read-only except `prepare`: profile dir, plus its parent only when that is missing): Claude accounts chosen by routing, not cswap: per-account `CLAUDE_CONFIG_DIR` profiles as Paseo profile providers (`bin/ade-claude-account status\|provider\|login\|prepare`, `config/claude-accounts.toml`), who still reads cswap (aiuse, CodexBar), removal path, the operator's one-time sign-in |
 | [docs/claude-codemode-worker.md](docs/claude-codemode-worker.md) | `bin/claude-codemode-worker` (2026-11-28): one interactive `claude` session with Code Mode as a background worker (brief file in, report file out; paseo terminal or pty), result JSON with `code_mode_active`, trust caveats, and the benchmark verdict (no measured saving) |
 | [docs/ade-verifycmd.md](docs/ade-verifycmd.md) | ADE-native verify-until-pass (verifyCmd) design (2026-11-10): register argv, exit semantics, deadline/handoff; #425 rejected goal-mode |
@@ -184,6 +186,9 @@ The weakness is accepted (docs/threat-model.md section 5 item 9; docs/code-revie
    (keeping Paseo parent metadata; proposed separate-workspace label `INTERACTIVE <repo> (<task>)`), include the exact
    designation `{<7-char> (<full-UUID>) <project>/<window>/<tab>}` and workspace ID for the actual tab/window the human
    needs, and say where the interaction occurs (e.g., phone overlay vs Paseo tab) ([docs/ref-labels.md](docs/ref-labels.md), [docs/workspace-layout.md](docs/workspace-layout.md)).
+   Pair every Paseo designator with its live UI-visible name (operator ruling 2026-12-10).
+   Use the computer name with `srv_…`, project name with `prj_…`, workspace sidebar title with `wks_…`,
+   and tab title with the agent UUID. Use `?` when live readback cannot verify a name.
 6. **Flag best-practice deviations** and propose the improvement, but don't
    relitigate decisions the operator made knowingly.
 7. **Routing discipline**: route per `bin/route_agent.py policy --md`, the one copy of the numbers (2026-11-07: built
@@ -233,11 +238,11 @@ The weakness is accepted (docs/threat-model.md section 5 item 9; docs/code-revie
    ack proves delivery. For sourceless notices, `sent` or `completed` confirms delivery at the transport.
    Answer a peer in its own inbox. Record the original message and ACK deadline. On expiry, reconcile receipts
    and inspect the recipient. At most one short queued reminder may refer to the original message if the
-   recipient is idle and has no pending card. While the recipient runs, Class 3 acks/telemetry stay queued until idle,
-   whereas aged Class 1 (`120 s`) and Class 2 (`240–300 s`, batched) requests promote only to cooperative
+   recipient is idle and has no pending card. While the recipient runs, aged Class 1 (`120 s`), Class 2 (`240–300 s`,
+   batched) and Class 3 acks/FYIs (`600 s`, ruled 2026-12-17) requests promote only to cooperative
    tool-boundary soft steer (or ADE's `PostToolUse` doorbell on non-steerable providers, never destructive
-   `session.interrupt()`) when no pending card or `ade.nosteer_until` lease holds (`2026-12-10`,
-   [the messaging policy](docs/messaging-architecture.md); pending daemon/hook implementation — until live, queued sends remain queued).
+   `session.interrupt()`) when no pending card or `ade.nosteer_until` lease holds, cross-host peers included
+   (`2026-12-10`, [the messaging policy](docs/messaging-architecture.md); fork 13 carries the queue picks; Class 1/2 promotion and the doorbell are not yet live-tested; Class 3 and cross-host promotion wait on a Paseo fork change, not live; a send with no `PASEO_AGENT_ID` (scripts, launchd, Hermes) stays held after a Stop until a fork build with `frdminc/paseo#35` runs and ADE senders pass `--origin`).
    Route a 30-minute operator-facing SLA breach to the standing watcher first. Local control exceptions,
    permission boundaries and retry details are in [the messaging policy](docs/messaging-architecture.md)
    and [orchestration practices, section 5a](docs/orchestration-practices.md#5a-messages-between-agents-agentsmd-order-10-re-based-2026-11-09).
@@ -279,10 +284,11 @@ The weakness is accepted (docs/threat-model.md section 5 item 9; docs/code-revie
 
 13. **Questions for the operator go through `/steps`, unasked** (operator, 2026-11-21: "When an agent has questions for
     me, automatically run /steps unless our upcoming alternative non-blocking universal questions system is being used").
-    Whenever you would end a turn or a post with questions or decisions for djbclark, load
-    [skills/steps/SKILL.md](skills/steps/SKILL.md) and walk them one at a time, recommendation first; never ask whether
-    to run it. A worker or sub-agent sends its question to its lead (order 10); the lead decides what these orders and its
-    standing permissions already cover and runs `/steps` on the rest. A pick authorizes only the action its label names:
+    As soon as a question or decision genuinely needs djbclark, start the walk with [skills/steps/SKILL.md](skills/steps/SKILL.md).
+    Ask the first question immediately if he has what he needs to choose. Follow the skill's earlier-message
+    requirements for material he needs to see first. If the runtime has no working chooser, use the numbered text
+    fallback, recommendation first, and wait for his answer. A worker or sub-agent sends its question to its lead (order 10),
+    who checks standing permissions and runs `/steps` on the rest. A pick authorizes only the action its label names:
     a step that needs the operator's own yes (a daemon restart, a live-boundary swap, a change outside this repo under
     order 11) needs its own explicit option, in every runtime; standing permissions need none, on their
     own conditions (order 2 pushes; the lead's merge of a ready PR, see the "Master is PR-only" bullet; starting or

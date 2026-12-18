@@ -641,6 +641,10 @@ def _build_supervised_argv(
         out.append("--delete-on-exit")
     if args.keep_subscription:
         out.append("--keep-subscription")
+    if args.no_auto_rerun:
+        out.append("--no-auto-rerun")
+    if args.no_cancel_superseded:
+        out.append("--no-cancel-superseded")
     if args.allow_empty_checks:
         out.append("--allow-empty-checks")
     if args.json:

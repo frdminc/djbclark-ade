@@ -1416,6 +1416,49 @@ def test_finish_waits_for_a_stable_idle_window_then_archives(setup):
     only_reads_and_archive(native)
 
 
+def test_finish_reports_live_successor_location_and_refreshes_it(setup, monkeypatch):
+    service, native, path = finished_up_to_archive(setup)
+    monkeypatch.setattr(ss.socket, 'gethostname', lambda: 'bigmac.example')
+    original_native = service.native
+    successor_workspace = 'wks_0123456789abcdef'
+    native.workspaces.append({'workspaceId': successor_workspace, 'name': 'LEAD p (routing)'})
+    native.rows[SUCC]['Name'] = 'Stale tab before finish repairs identity'
+
+    def with_live_workspace(*args, **kwargs):
+        rows = original_native(*args, **kwargs)
+        if args == ('agent', 'ls', '-g'):
+            return [{**row, 'workspaceId': successor_workspace} if row['id'] == SUCC else row for row in rows]
+        return rows
+
+    monkeypatch.setattr(service, 'native', with_live_workspace)
+    messages = []
+    service.progress = messages.append
+    result = service.finish(path)
+    assert result['successor_location'] == {
+        'status': 'verified', 'computer': 'bigmac', 'workspace_name': 'LEAD p (routing)',
+        'workspace_id': successor_workspace, 'window_name': 'LEAD p (routing)',
+        'tab_name': 'Lead (self-handoff successor)',
+    }
+    assert messages[-1] == (
+        'Successor on bigmac → workspace LEAD p (routing) (wks_0123456789abcdef) '
+        '→ window LEAD p (routing) → tab Lead (self-handoff successor)'
+    )
+
+    native.workspaces.pop()
+    assert service.finish(path)['successor_location']['status'] == 'unverified'
+    assert json.loads(path.read_text())['successor_location']['workspace_name'] is None
+
+    def hostname_unavailable():
+        raise OSError('hostname unavailable')
+
+    monkeypatch.setattr(ss.socket, 'gethostname', hostname_unavailable)
+    result = service.finish(path)
+    assert result['status'] == 'archived'
+    assert result['successor_location']['status'] == 'unverified'
+    assert result['successor_location']['computer'] is None
+    assert native.archived == 1
+
+
 def test_a_busy_sample_restarts_the_window(setup):
     service, native, path = finished_up_to_archive(setup)
     native.status_at = lambda now: 'running' if 30 <= now < 40 else 'idle'  # idle 30 s, busy 10 s, idle again
@@ -3831,6 +3874,92 @@ def test_modeless_and_unsupported_target_providers_refused(setup, target):
     assert native.created == 0
 
 
+HERMES_ROW = {'provider': 'hermes', 'enabled': 'Enabled', 'status': 'available',
+              'modes': "Default, Accept Edits, Don't Ask, Full access"}
+HERMES_NATIVE_MODES = [{'id': 'ask'}, {'id': 'workspace_session'}, {'id': 'session'}, {'id': 'full-access'}]
+
+
+def _hermes_setup(setup, *, pred_modes=None, host='bigmac'):
+    service, native, checkpoint = _cross_setup(
+        setup, pred_provider='hermes', pred_model='anthropic:claude-opus-5-5', pred_mode='full-access',
+        pred_modes=copy.deepcopy(HERMES_NATIVE_MODES if pred_modes is None else pred_modes),
+        providers=[copy.deepcopy(HERMES_ROW)],
+        succ_modes=copy.deepcopy(HERMES_NATIVE_MODES),
+    )
+    native.model_catalogs['hermes'] = ['hermes-4', 'anthropic:claude-opus-5-5']
+    service.host_resolver = lambda _env: host
+    return service, native, checkpoint
+
+
+def test_hermes_to_hermes_self_handoff_reaches_successor_creation(setup):
+    service, native, checkpoint = _hermes_setup(setup)
+    record = service.handoff(checkpoint, quiesced=True)
+    call = run_args(native)
+    assert call[call.index('--provider') + 1] == 'hermes/anthropic:claude-opus-5-5'
+    assert call[call.index('--mode') + 1] == 'full-access'
+    assert native.created == 1
+    assert record['provider'] == 'hermes' and record['model'] == 'anthropic:claude-opus-5-5'
+    assert record['mode_plan']['provider'] == 'hermes' and record['mode_plan']['mode_id'] == 'full-access'
+    assert record['mode_plan']['evidence'] == 'source-and-catalog'
+    assert record['status'] == 'awaiting-ack'
+    assert 'cross_provider' not in record
+    # Readback stays mandatory: a drifted successor mode is refused at accept.
+    path = Path(record['record'])
+    native.rows[SUCC]['Mode'] = 'ask'
+    with pytest.raises(ss.SessionError, match='unattended mode not verified'):
+        accept(service, record, path)
+    native.rows[SUCC]['Mode'] = 'full-access'
+    assert accept(service, record, path)['status'] == 'acknowledged'
+
+
+def test_hermes_to_hermes_self_handoff_on_mac_is_refused_before_creation(setup):
+    service, native, checkpoint = _hermes_setup(setup, host='mac')
+    with pytest.raises(ss.SessionError, match=r"hermes successor refused: .*target host 'mac' refused"):
+        service.handoff(checkpoint, quiesced=True)
+    assert native.created == 0
+
+
+def test_hermes_auto_migration_refused_on_mac_falls_back_to_bigmac(setup, monkeypatch):
+    import ade_fleet_leads
+
+    service, native, checkpoint = _hermes_setup(setup)
+    service.env.update(ADE_LOCAL_HOST='bigmac', ADE_LOCAL_SERVER_ID='srv_BIGMAC')
+    monkeypatch.setattr(ade_fleet_leads, 'check_cross_host_handoff_preflight',
+                        lambda *args, **kwargs: {'ok': True, 'blockers': []})
+    service.fleet_host_selector = lambda _repo, _cwd: ('mac', 'srv_MAC')
+    record = service.handoff(checkpoint, quiesced=True, headless=True, migrate_host='auto')
+    assert record['fleet_migration']['outcome'] == 'local_fallback'
+    assert 'hermes_host_refused:mac' in record['fleet_migration']['blockers']
+    assert 'fleet_transfer' not in record
+    assert native.created == 1 and '--host' not in run_args(native)
+
+
+def test_hermes_host_check_reads_lead_launch_hosts_and_fails_closed(setup, monkeypatch):
+    import socket
+
+    service, _native, _checkpoint = setup
+    service.env['ADE_LOCAL_HOST'] = 'bigmac'
+    monkeypatch.setattr(socket, 'gethostname', lambda: 'BigMac.local')
+    service.hermes_host_check()
+    service.hermes_host_check('bigmac')
+    with pytest.raises(ss.SessionError, match="target host 'mac' refused"):
+        service.hermes_host_check('mac')  # a remote target is judged by its own host, not this one
+    monkeypatch.setattr(socket, 'gethostname', lambda: 'mac.local')
+    with pytest.raises(ss.SessionError, match="target host 'mac' refused"):
+        service.hermes_host_check()
+    monkeypatch.setattr(socket, 'gethostname', lambda: 'localhost')
+    with pytest.raises(ss.SessionError, match='cannot be determined'):
+        service.hermes_host_check()
+
+
+def test_hermes_predecessor_without_full_access_is_refused_before_creation(setup):
+    service, native, checkpoint = _hermes_setup(
+        setup, pred_modes=[m for m in HERMES_NATIVE_MODES if m['id'] != 'full-access'])
+    with pytest.raises(ss.SessionError, match='supported unattended successor mode unavailable'):
+        service.handoff(checkpoint, quiesced=True)
+    assert native.created == 0
+
+
 def test_cross_provider_thinking_inheritance_follows_existing_rules(setup):
     service, native, checkpoint = _cross_setup(setup, succ_modes=[{'id': 'full-access'}])
     native.rows[PRED]['Thinking'] = 'high'
@@ -6224,6 +6353,224 @@ def _codex_handoff_setup(setup):
     return service, native, record, Path(record['record'])
 
 
+@pytest.fixture
+def scope_handoff(setup, monkeypatch):
+    import ade_lifecycle
+
+    service, native, checkpoint = _cross_setup(
+        setup,
+        pred_provider='codex',
+        pred_model='gpt-6-sol',
+        pred_mode='full-access',
+        pred_modes=[{'id': 'default'}, {'id': 'full-access'}],
+        succ_modes=[{'id': 'default'}, {'id': 'full-access'}],
+    )
+    monkeypatch.setattr(ade_lifecycle, '_load_snapshot_with_env', lambda *_: {})
+    kinds = []
+
+    def route_plan(argv, kwargs):
+        kind = argv[argv.index('--kinds') + 1]
+        kinds.append(kind)
+        model = 'gpt-6-luna' if kind == 'bulk' else 'gpt-6-sol'
+        output = {'stale': False, 'slices': [
+            {'service': 'codex', 'agent': 'codex', 'model': f'{model} --effort low', 'remaining': 86},
+        ]}
+        return subprocess.CompletedProcess(argv, 0, json.dumps(output), '')
+
+    native.route_plan_fn = route_plan
+    return service, native, checkpoint, kinds
+
+
+@pytest.mark.parametrize(('title', 'heading', 'labels', 'kind', 'thinking'), [
+    ('Research InfraFix IaC repair for tendcf, nix2cf, fiefd',
+     'TendCF / Fiefd Master Implementation Plan & Research Closeout', {}, 'judgment', 'high'),
+    ('Research InfraFix IaC repair', 'Watch CI', {}, 'bulk', 'low'),
+    ('Watch CI', 'TendCF / Fiefd Master Implementation Plan', {}, 'bulk', 'low'),
+    ('Watch CI', 'Watch CI', {'ade.box': 'LEAD', 'ade.repo': 'tendcf'}, 'judgment', 'high'),
+    ('Watch CI', 'Watch CI', {'ade.box': 'LEAD', 'ade.lead': PRED}, 'bulk', 'low'),
+])
+def test_handoff_floor_uses_structured_lead_or_corroborated_scope(scope_handoff, title, heading, labels, kind, thinking):
+    service, native, checkpoint, kinds = scope_handoff
+    native.rows[PRED].update(Name=title, Labels=labels)
+    checkpoint.write_text(
+        f'---\nrepo: tendcf\n---\n\n# Handoff: {heading}\n\n## Where We Are\n'
+        'The implementation plan is merged. Verify one pending site item and retire.\n',
+        encoding='utf-8',
+    )
+    record = service.handoff(checkpoint, quiesced=True, work_profile='external_waits')
+    routing = record['lifecycle_routing']
+    assert kinds == [kind] and routing['selected']['kind'] == kind
+    assert routing['work_profile'] == 'external_waits'
+    assert routing['judgment_floor'] == (kind == 'judgment')
+    assert record['thinking'] == thinking
+    if routing['protected_brief']:
+        assert routing['scope_profile'] == 'complex_code'
+        assert not record['identity'].get('project_lead')
+
+
+def test_handoff_scope_attestation_and_live_upgrade_check(scope_handoff):
+    service, native, checkpoint, kinds = scope_handoff
+    record = service.handoff(checkpoint, quiesced=True, work_profile='external_waits', scope_profile='complex_code')
+    path = Path(record['record'])
+    assert kinds == ['judgment']
+    assert record['lifecycle_routing']['attested_scope_profile'] == 'complex_code'
+    with pytest.raises(ss.SessionError, match='ack must attest the whole-checkpoint scope_profile'):
+        accept(service, record, path)
+    assert service.status(path)['status'] == 'awaiting-ack'
+    ack_path = service.state / 'ack.json'
+    ack = json.loads(ack_path.read_text(encoding='utf-8'))
+    ack['scope_profile'] = 'complex_code'
+    ack_path.write_text(json.dumps(ack), encoding='utf-8')
+    assert service.accept(path, ack_path)['ack']['scope_profile'] == 'complex_code'
+    assert service.check_scope(path, 'complex_code')['status'] == 'scope-ok'
+    native.rows[SUCC]['Thinking'] = 'low'
+    result = service.check_scope(path, 'complex_code')
+    assert result['status'] == 'scope-upgrade-required'
+    assert result['recommended_handoff_args'] == [
+        '--work-profile', 'complex_code', '--scope-profile', 'complex_code', '--quiesced',
+    ]
+    assert native.archived == 0
+
+
+def test_wait_only_route_requires_upgrade_for_expanded_work(scope_handoff, monkeypatch, capsys):
+    service, native, checkpoint, kinds = scope_handoff
+    record = service.handoff(checkpoint, quiesced=True, work_profile='external_waits')
+    path = Path(record['record'])
+    assert kinds == ['bulk'] and record['thinking'] == 'low'
+    accept(service, record, path)
+    assert service.check_scope(path, 'external_waits')['status'] == 'scope-ok'
+    before = path.read_bytes()
+    assert service.check_scope(path, 'routine_code')['status'] == 'scope-upgrade-required'
+    assert service.check_scope(path, 'complex_code')['status'] == 'scope-upgrade-required'
+    assert path.read_bytes() == before and native.archived == 0
+
+    import importlib.machinery
+    import importlib.util
+
+    cli_path = str(Path(ss.__file__).with_name('ade-self-session'))
+    loader = importlib.machinery.SourceFileLoader('ade_self_session_scope_cli', cli_path)
+    cli = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(cli)
+    monkeypatch.setattr(cli, 'Service', lambda *_args, **_kwargs: service)
+    monkeypatch.setattr(sys, 'argv', [
+        'ade-self-session', 'check-scope', '--record', str(path), '--work-profile', 'complex_code',
+    ])
+    assert cli.main() == 1
+    assert json.loads(capsys.readouterr().out)['status'] == 'scope-upgrade-required'
+
+
+def test_automatic_handoff_rejects_lower_explicit_effort_and_checkpoint_drift(scope_handoff):
+    service, native, checkpoint, kinds = scope_handoff
+    with pytest.raises(ss.SessionError, match='requires judgment and high effort'):
+        service.handoff(
+            checkpoint, quiesced=True, work_profile='external_waits', scope_profile='complex_code',
+            requested_thinking='low',
+        )
+    assert kinds == [] and native.created == 0
+
+    original_route = native.route_plan_fn
+
+    def route_changes_checkpoint(argv, kwargs):
+        checkpoint.write_text('# A different plan\n', encoding='utf-8')
+        return original_route(argv, kwargs)
+
+    native.route_plan_fn = route_changes_checkpoint
+    with pytest.raises(ss.SessionError, match='checkpoint changed after route selection'):
+        service.handoff(checkpoint, quiesced=True, work_profile='external_waits')
+    assert kinds == ['bulk'] and native.created == 0
+
+
+@pytest.mark.parametrize(('body', 'kind'), [
+    ('# Self-handoff\n\n## Implementation Plan and Research\n', 'judgment'),
+    ('# Self-handoff\n\nImplementation Plan and Research\n-------\n', 'judgment'),
+    ('# Self-handoff\n\n````markdown\n```\n## Implementation Plan and Research\n````\n', 'bulk'),
+    ('# Self-handoff\n\n~~~markdown\n## Implementation Plan and Research\n~~~\n', 'bulk'),
+])
+def test_handoff_scope_checks_body_headings_outside_fences(scope_handoff, body, kind):
+    service, native, checkpoint, kinds = scope_handoff
+    native.rows[PRED]['Name'] = 'Research InfraFix IaC repair'
+    checkpoint.write_text('---\nrepo: tendcf\n---\n\n' + body, encoding='utf-8')
+    service.handoff(checkpoint, quiesced=True, work_profile='external_waits')
+    assert kinds == [kind]
+
+
+@pytest.mark.parametrize('replacement_state', ['creation-refused', 'successor-archived'])
+def test_automatic_replacement_inherits_scope_and_reruns_the_router(scope_handoff, replacement_state):
+    service, native, checkpoint, kinds = scope_handoff
+    if replacement_state == 'creation-refused':
+        native.run_result = (1, '', envelope('INVALID_MODEL', 'catalog changed'))
+    first = service.handoff(checkpoint, quiesced=True, work_profile='external_waits', scope_profile='complex_code')
+    path = Path(first['record'])
+    if replacement_state == 'successor-archived':
+        native.rows[SUCC].update(Archived=True, Status='closed')
+        assert service.reconcile(path)['status'] == 'successor-archived'
+    else:
+        assert first['status'] == 'creation-refused'
+    native.run_result = None
+    replacement = service.handoff(checkpoint, quiesced=True)
+    assert replacement['token'] != first['token'] and kinds == ['judgment', 'judgment']
+    routing = replacement['lifecycle_routing']
+    assert (routing['work_profile'], routing['scope_profile'], routing['attested_scope_profile']) == (
+        'external_waits', 'complex_code', 'complex_code',
+    )
+    assert routing['judgment_floor'] is True and replacement['thinking'] == 'high'
+
+
+def test_automatic_replacement_revalidates_changed_checkpoint_without_weakening_scope(scope_handoff):
+    service, native, checkpoint, kinds = scope_handoff
+    native.rows[PRED]['Name'] = 'Research InfraFix IaC repair'
+    checkpoint.write_text('# Research implementation plan\n', encoding='utf-8')
+    native.run_result = (1, '', envelope('INVALID_MODEL', 'catalog changed'))
+    first = service.handoff(checkpoint, quiesced=True, work_profile='external_waits', scope_profile='complex_code')
+    assert first['lifecycle_routing']['protected_brief'] is True
+
+    checkpoint.write_text('# Watch CI\n', encoding='utf-8')
+    native.run_result = None
+    with pytest.raises(ss.SessionError, match='changed checkpoint requires a fresh --scope-profile'):
+        service.handoff(checkpoint, quiesced=True)
+    assert kinds == ['judgment'] and native.created == 0
+
+    replacement = service.handoff(checkpoint, quiesced=True, scope_profile='external_waits')
+    routing = replacement['lifecycle_routing']
+    assert routing['protected_brief'] is False and routing['judgment_floor'] is True
+    assert routing['scope_profile'] == 'complex_code'
+    assert routing['attested_scope_profile'] == 'external_waits'
+    assert replacement['checkpoint_sha256'] != first['checkpoint_sha256']
+    assert kinds == ['judgment', 'judgment']
+
+
+def test_pending_automatic_handoff_refuses_changed_work_profile(scope_handoff):
+    service, native, checkpoint, kinds = scope_handoff
+    first = service.handoff(checkpoint, quiesced=True, work_profile='external_waits')
+    with pytest.raises(ss.SessionError, match='different work profile; no create replayed'):
+        service.handoff(checkpoint, quiesced=True, work_profile='complex_code')
+    assert service.handoff(checkpoint, quiesced=True, work_profile='external_waits') == first
+    assert kinds == ['bulk'] and native.created == 1
+
+
+def test_effort_capable_judgment_requires_actual_readback(scope_handoff):
+    service, native, checkpoint, _ = scope_handoff
+    record = service.handoff(checkpoint, quiesced=True, work_profile='complex_code')
+    path = Path(record['record'])
+    native.rows[SUCC].pop('Thinking')
+    with pytest.raises(ss.SessionError, match='judgment effort is unverified; preserve predecessor'):
+        accept(service, record, path)
+    assert service.status(path)['status'] == 'awaiting-ack' and native.archived == 0
+
+    # Older automatic records could request no effort and mistake missing
+    # Codex readback for capability evidence. Only a proven Pi plan is modeless.
+    record['thinking'] = None
+    service.save(path, record)
+    assert service.check_scope(path, 'complex_code')['status'] == 'scope-unverified'
+    pi_record = {
+        'thinking': None,
+        'mode_plan': {'mechanism': 'modeless-pi', 'evidence': 'source-modeless', 'mode_id': None},
+    }
+    assert ss.verified_modeless_pi(pi_record, {'Provider': 'pi', 'AvailableModes': []}) is True
+    assert ss.verified_modeless_pi(pi_record, {'Provider': 'codex', 'AvailableModes': []}) is False
+    assert ss.verified_modeless_pi({'thinking': None}, {'Provider': 'pi', 'AvailableModes': []}) is False
+
+
 def test_accept_still_rejects_model_or_thinking_mismatch(setup):
     service, native, record, path = _codex_handoff_setup(setup)
     native.rows[SUCC]['Model'] = 'gpt-6-sol'
@@ -6310,3 +6657,105 @@ def test_finish_post_accept_still_rejects_safety_and_invalid_model_drift(setup, 
     assert native.archived == 0
     assert native.rows[PRED]['Archived'] is False
 
+
+
+PILOT_PROVIDER = 'hermes-djbclark-ade'
+
+
+def _named_hermes_setup(setup, *, repo='djbclark-ade', box='LEAD', host='bigmac'):
+    service, native, checkpoint = _hermes_setup(setup, host=host)
+    native.rows[PRED]['Labels'] = {'ade.repo': repo, 'ade.box': box}
+    native.providers.append({**HERMES_ROW, 'provider': PILOT_PROVIDER})
+    native.model_catalogs[PILOT_PROVIDER] = ['anthropic:claude-opus-5-5']
+    return service, native, checkpoint
+
+
+def test_pilot_handoff_uses_named_profile_and_verifies_auto_accept(setup, monkeypatch):
+    service, native, checkpoint = _named_hermes_setup(setup)
+    record = service.handoff(checkpoint, quiesced=True)
+    assert run_args(native)[run_args(native).index('--provider') + 1] == (
+        PILOT_PROVIDER + '/anthropic:claude-opus-5-5'
+    )
+    assert record['thinking'] == 'high'
+    assert record['mode_plan']['provider'] == PILOT_PROVIDER
+    assert record['mode_plan']['mechanism'] == 'control'
+    assert '--mode' not in run_args(native)
+    options = {'auto_accept': False}
+    monkeypatch.setattr(service, 'hermes_successor_options', lambda *_: options)
+    with pytest.raises(ss.SessionError, match='unattended mode not verified'):
+        accept(service, record, Path(record['record']))
+    options['auto_accept'] = True
+    assert accept(service, record, Path(record['record']))['status'] == 'acknowledged'
+
+
+def test_pilot_handoff_refuses_mac_before_launch(setup):
+    service, native, checkpoint = _named_hermes_setup(setup, host='mac')
+    with pytest.raises(ss.SessionError, match="target host 'mac' refused"):
+        service.handoff(checkpoint, quiesced=True)
+    assert native.created == 0
+
+
+@pytest.mark.parametrize('repo,box', [('elsewhere', 'LEAD'), ('djbclark-ade', 'WORKER')])
+def test_named_hermes_refuses_other_repos_and_workers(setup, repo, box):
+    service, native, checkpoint = _named_hermes_setup(setup, repo=repo, box=box)
+    with pytest.raises(ss.SessionError, match='matching enrolled repo lead'):
+        service.handoff(checkpoint, quiesced=True, requested_provider=PILOT_PROVIDER + '/anthropic:claude-opus-5-5')
+    assert native.created == 0
+
+
+@pytest.fixture
+def removed_hermes_profile(tmp_path, monkeypatch):
+    import ade_lead_profiles
+
+    config = tmp_path / 'config'
+    config.mkdir()
+    (config / 'lead-profiles.toml').write_text('[lead_profiles]\n')
+    monkeypatch.setattr(ade_lead_profiles, 'ROOT', tmp_path)
+
+
+@pytest.mark.parametrize('requested_provider', [None, 'hermes/anthropic:claude-opus-5-5'])
+def test_removed_hermes_profile_rolls_back_to_bare_hermes(setup, removed_hermes_profile, requested_provider):
+    service, native, checkpoint = _named_hermes_setup(setup)
+    native.rows[PRED].update(Provider=PILOT_PROVIDER, Mode=None, AvailableModes=[])
+    record = service.handoff(checkpoint, quiesced=True, requested_provider=requested_provider)
+    flags = run_args(native)
+    assert flags[flags.index('--provider') + 1] == 'hermes/anthropic:claude-opus-5-5'
+    assert flags[flags.index('--mode') + 1] == 'full-access'
+    assert 'Hermes may omit PASEO_AGENT_ID' in flags[-1]
+    assert record['mode_plan']['evidence'] == 'source-pending-readback'
+    path = Path(record['record'])
+    native.rows[SUCC]['Mode'] = 'ask'
+    with pytest.raises(ss.SessionError, match='unattended mode not verified'):
+        accept(service, record, path)
+    assert native.rows[PRED]['Archived'] is False
+    native.rows[SUCC]['Mode'] = 'full-access'
+    assert accept(service, record, path)['status'] == 'acknowledged'
+
+
+@pytest.mark.parametrize('repo,box,host,expected', [
+    ('djbclark-ade', 'LEAD', 'mac', "target host 'mac' refused"),
+    ('djbclark-ade', 'WORKER', 'bigmac', 'same-provider successor only'),
+    ('other-repo', 'LEAD', 'bigmac', 'same-provider successor only'),
+])
+def test_removed_hermes_profile_does_not_admit_other_rollback_targets(
+    setup, removed_hermes_profile, repo, box, host, expected,
+):
+    service, native, checkpoint = _named_hermes_setup(setup, repo=repo, box=box, host=host)
+    native.rows[PRED].update(Provider=PILOT_PROVIDER, Mode=None, AvailableModes=[])
+    service.env['ADE_LOCAL_HOST'] = 'bigmac'
+    with pytest.raises(ss.SessionError, match=expected):
+        service.handoff(checkpoint, quiesced=True, requested_provider='hermes/anthropic:claude-opus-5-5')
+    assert native.created == 0
+
+
+@pytest.mark.parametrize('error_type', [OSError, ValueError])
+def test_hermes_successor_options_wraps_transport_errors(setup, monkeypatch, error_type):
+    service, _native, _checkpoint = setup
+    client = ss._load_sibling('ade_paseo_client')
+
+    def unavailable(**kwargs):
+        raise error_type('internal transport failure')
+
+    monkeypatch.setattr(client, 'PaseoClient', unavailable)
+    with pytest.raises(ss.SessionError, match='^Hermes successor provider options unavailable$'):
+        service.hermes_successor_options(SUCC, PILOT_PROVIDER)

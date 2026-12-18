@@ -73,13 +73,15 @@ class Paseo:
 
 
 @pytest.fixture
-def world(tmp_path):
+def world(tmp_path, monkeypatch):
+    monkeypatch.setattr(lead_of.socket, "gethostname", lambda: "BigMac.local")
     home = tmp_path / "paseo-home"
     home.mkdir()
     checkout = tmp_path / "secretspec-all"
     checkout.mkdir()
     w = {"state": tmp_path / "state", "rdir": tmp_path / "state" / "repo-leads", "home": home, "checkout": checkout,
-         "ws": tmp_path / "ws", "env": {"HOME": str(tmp_path), "PASEO_HOME": str(home)}}
+         "ws": tmp_path / "ws", "env": {"HOME": str(tmp_path), "PASEO_HOME": str(home),
+                                         "ADE_LOCAL_HOST": "bigmac"}}  # Hermes leads open only on bigmac (2026-12-13)
     return w
 
 
@@ -254,57 +256,74 @@ def test_missing_checkout_is_an_error(world, tmp_path):
         px.ensure(world)
 
 
-# --- the routed launch -------------------------------------------------------------------------------------------------------
+# --- the [lead_launch] launch (operator 2026-12-13: every repo lead is a Hermes agent) ---------------------------------------
+
+HERMES_FLAGS = ["--provider", "hermes/anthropic:claude-opus-5-5", "--thinking", "high", "--mode", "full-access",
+                "--label", "ade.kind=judgment", "--no-wait"]
 
 
-def _plan_json(dispatch, **extra):
-    row = {"kind": "judgment", "agent": "claude", "model": "opus --effort high", "dispatch": dispatch, "dispatch_warnings": []}
-    return json.dumps({"stale": False, "slices": [{**row, **extra}]})
-
-
-def _runner(stdout, rc=0):
+def _runner(stdout, rc=0, record=None):
     seen = {}
 
     def run(argv, **kw):
         seen["argv"], seen["kw"] = argv, kw
+        if record is not None:
+            record.append(list(argv))
         return subprocess.CompletedProcess(argv, rc, stdout, "")
     run.seen = seen
     return run
 
 
-GOOD_DISPATCH = ("/x/ade-worker-run --lead " + A + " --slice lead-r --cwd /c -- --provider claude/opus-5 --thinking high "
-                 "--mode bypassPermissions --label ade.kind=judgment --no-wait")
+def _config_root(tmp_path, body):
+    root = tmp_path / "cfgroot"
+    (root / "config").mkdir(parents=True)
+    (root / "config" / "ade.schema.json").write_bytes((ROOT / "config" / "ade.schema.json").read_bytes())
+    (root / "config" / "ade.toml").write_text("schema_version = 1\n" + body)
+    home = tmp_path / "cfghome"
+    home.mkdir()
+    return root, home
 
 
-def test_plan_uses_the_router_flags_verbatim():
-    run = _runner(_plan_json(GOOD_DISPATCH))
-    flags = lead_of.plan_lead_launch("r", cwd="/c", lead_hint=A, runner=run)
-    assert flags == ["--provider", "claude/opus-5", "--thinking", "high", "--mode", "bypassPermissions", "--label", "ade.kind=judgment", "--no-wait"]
-    argv = run.seen["argv"]
-    assert "route_agent.py" in argv[1] and argv[2] == "plan" and "judgment" in argv and "--json" in argv
+def test_plan_builds_the_hermes_flags_from_the_shipped_lead_launch_table(tmp_path):
+    flags = lead_of.plan_lead_launch("r", cwd="/c", lead_hint=A, env={"HOME": str(tmp_path)})
+    assert flags == HERMES_FLAGS
 
 
-@pytest.mark.parametrize("payload, rc, msg", [
-    ('{"stale": true, "slices": []}', 0, "evidence is stale"),
-    (_plan_json(None, service=None, agent=None, model=None, why="all judgment pools below floor"), 0,
-     "no eligible lead route.*all judgment pools below floor"),
-    (_plan_json(None, service="claude"), 0, "evidence malformed"),
-    ('{"stale": false, "slices": [{"dispatch": null}]}', 0, "evidence malformed"),
-    ('{"stale": false, "slices": []}', 0, "evidence malformed"),
-    ("not json", 0, "evidence malformed"),
-    ("", 1, "router plan failed"),
-    (_plan_json("cursor-cloud launch --repo <url>"), 0, "no `paseo run` flags"),
-    (_plan_json(GOOD_DISPATCH, dispatch_warnings=["model family claude-opus did not resolve"]), 0, "dispatch warnings"),
+def test_plan_follows_the_table_and_never_runs_the_router(tmp_path, monkeypatch):
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: pytest.fail("the planner must not run any subprocess"))
+    root, home = _config_root(tmp_path, '[lead_launch]\nprovider = "hermes"\nmodel = "anthropic:claude-opus-6"\n'
+                                       'thinking = "medium"\nmode = "full-access"\nhosts = ["bigmac"]\n')
+    flags = lead_of.plan_lead_launch("r", cwd="/c", lead_hint=A, env={"HOME": str(home)}, root=root, home=home)
+    assert flags[:6] == ["--provider", "hermes/anthropic:claude-opus-6", "--thinking", "medium", "--mode", "full-access"]
+
+
+@pytest.mark.parametrize("body", [
+    "",                                                                                    # table missing
+    '[lead_launch]\nprovider = "hermes"\nmodel = "m"\nthinking = "high"\n',              # key missing
+    '[lead_launch]\nprovider = "hermes"\nmodel = ""\nthinking = "high"\nmode = "m"\n',    # empty value
+    '[lead_launch]\nprovider = "hermes"\nmodel = "m x"\nthinking = "high"\nmode = "m"\n',  # not a plain token
 ])
-def test_plan_refuses_unusable_router_answers(payload, rc, msg):
-    with pytest.raises(lead_of.EnsureError, match=msg):
-        lead_of.plan_lead_launch("r", cwd="/c", lead_hint=A, runner=_runner(payload, rc))
+def test_missing_or_malformed_lead_launch_fails_closed(tmp_path, body):
+    root, home = _config_root(tmp_path, body)
+    with pytest.raises(lead_of.EnsureError, match="no lead opened"):
+        lead_of.plan_lead_launch("r", cwd="/c", lead_hint=A, env={"HOME": str(home)}, root=root, home=home)
 
 
-def test_plan_ignores_only_the_caller_mismatch_warning():
-    warn = f"lead {A} is not the caller's own id ({B}): ade-worker-run refuses it unless --on-behalf-of-lead is passed"
-    flags = lead_of.plan_lead_launch("r", cwd="/c", lead_hint=A, runner=_runner(_plan_json(GOOD_DISPATCH, dispatch_warnings=[warn])))
-    assert "--no-wait" in flags
+def test_unknown_lead_launch_key_fails_closed(tmp_path):
+    root, home = _config_root(tmp_path, '[lead_launch]\nprovider = "h"\nmodel = "m"\nthinking = "t"\nmode = "x"\nextra = "y"\n')
+    with pytest.raises(lead_of.EnsureError, match="no lead opened"):
+        lead_of.plan_lead_launch("r", cwd="/c", lead_hint=A, env={"HOME": str(home)}, root=root, home=home)
+
+
+def test_ensure_uses_the_default_planner_and_dry_run_prints_the_hermes_flags(world):
+    px = Paseo({A: {"Archived": True}})
+    record(world)
+    out = lead_of.ensure_repo_lead(
+        "secretspec-all", inspect=px.inspect, list_agents=px.list_agents, launch=px.launch, dry_run=True,
+        cwd=str(world["checkout"]), state_dir=world["state"], repo_leads_dir=world["rdir"], home=world["home"],
+        ws_state_dir=world["ws"], env=world["env"])
+    assert out["status"] == "dry-run" and out["flags"] == HERMES_FLAGS
+    assert "--provider hermes/anthropic:claude-opus-5-5" in out["message"] and px.launches == []
 
 
 def test_launch_is_a_top_level_paseo_run_without_the_callers_agent_variables():
@@ -325,6 +344,225 @@ def test_launch_is_a_top_level_paseo_run_without_the_callers_agent_variables():
 def test_launch_refuses_a_failed_or_unusable_launch(out, rc):
     with pytest.raises(lead_of.EnsureError):
         lead_of.launch_top_level_lead("r", cwd="/c", flags=list(FLAGS), brief="B", predecessor=None, runner=_runner(out, rc))
+
+
+def test_the_launcher_itself_sends_nothing_after_the_run():
+    new = str(uuid.uuid4())
+    calls = []
+
+    def run(argv, **kw):
+        calls.append(list(argv))
+        return subprocess.CompletedProcess(argv, 0, json.dumps({"agentId": new}), "")
+    got = lead_of.launch_top_level_lead("r", cwd="/c", flags=list(HERMES_FLAGS), brief="BRIEF", predecessor=None, runner=run)
+    assert got == new and len(calls) == 1 and calls[0][1] == "run"
+
+
+def test_send_lead_identity_queues_one_message_without_the_callers_agent_variables():
+    new = str(uuid.uuid4())
+    calls = []
+
+    def run(argv, **kw):
+        calls.append((list(argv), kw))
+        return subprocess.CompletedProcess(argv, 0, "{}", "")
+    assert lead_of.send_lead_identity(new, env={"PATH": "/usr/bin", "PASEO_AGENT_ID": B}, runner=run) is True
+    argv, kw = calls[0]
+    assert argv[:7] == ["paseo", "send", "--json", "--no-wait", "--behavior", "queue", "--"] and argv[7] == new
+    assert f"export PASEO_AGENT_ID={new}" in argv[8] and "PASEO_AGENT_ID" not in kw["env"]
+
+
+@pytest.mark.parametrize("exc", [OSError("x"), subprocess.TimeoutExpired("paseo", 1), RuntimeError("boom")])
+def test_a_failed_id_send_warns_and_returns_false(exc, capsys):
+    def run(argv, **kw):
+        raise exc
+    assert lead_of.send_lead_identity(str(uuid.uuid4()), runner=run) is False
+    assert "follow-up could not be queued" in capsys.readouterr().err
+
+
+def test_a_nonzero_id_send_returns_false(capsys):
+    assert lead_of.send_lead_identity(str(uuid.uuid4()), runner=_runner("", 1)) is False
+    assert "follow-up could not be queued" in capsys.readouterr().err
+
+
+def test_ensure_tells_a_hermes_lead_its_id_after_it_is_recorded(world):
+    px = Paseo({A: {"Archived": True}})
+    record(world)
+    told = []
+
+    def identify(new_id, **kw):
+        # the lead is already recorded when the message goes out
+        rec = lead_of.read_repo_lead("secretspec-all", repo_leads_dir=world["rdir"], state_dir=world["state"], home=world["home"], env=world["env"])
+        told.append((new_id, rec and rec["lead"]))
+        return True
+    px.plan = lambda repo, *, cwd, lead_hint, env=None: list(HERMES_FLAGS)
+    out = px.ensure(world, identify=identify)
+    assert out["status"] == "opened" and out["identity_message"] is True
+    assert told == [(out["lead"], out["lead"])]
+
+
+def test_ensure_sends_no_id_message_for_a_non_hermes_lead_or_a_dry_run(world):
+    px = Paseo({A: {"Archived": True}})
+    record(world)
+    told = []
+    out = px.ensure(world, identify=lambda *a, **k: told.append(1))  # FLAGS are claude
+    assert out["identity_message"] is None and told == []
+    px2 = Paseo({A: {"Archived": True}})
+    px2.plan = lambda repo, *, cwd, lead_hint, env=None: list(HERMES_FLAGS)
+    px2.ensure(world, identify=lambda *a, **k: told.append(1), dry_run=True)
+    assert told == [] and px2.launches == []
+
+
+def test_the_lead_brief_tells_a_hermes_lead_about_its_agent_id():
+    brief = lead_of.lead_brief("r", "/c", None, "closed")
+    assert "PASEO_AGENT_ID" in brief and "follow-up" in brief
+
+
+# --- Hermes runs on bigmac only (operator ruling 2026-12-13) -------------------------------------------------------------
+
+LAUNCH_BODY = '[lead_launch]\nprovider = "hermes"\nmodel = "m"\nthinking = "high"\nmode = "full-access"\n'
+
+
+def test_the_shipped_lead_launch_table_allows_bigmac_only(tmp_path):
+    assert lead_of.load_lead_hosts({"HOME": str(tmp_path)}) == ("bigmac",)
+    assert "hosts" not in lead_of.load_lead_launch({"HOME": str(tmp_path)})  # the planner's keys stay the four launch keys
+
+
+@pytest.mark.parametrize("hosts", [
+    None,                 # missing
+    "[]",                 # empty
+    '"bigmac"',           # not a list
+    '[""]',               # empty name
+    '["BigMac"]',         # not lowercase
+    '["big mac"]',        # not a plain token
+    '["local"]',          # a placeholder, no host
+    '["bigmac", 1]',      # not a string
+])
+def test_missing_or_malformed_hosts_fails_closed(tmp_path, hosts):
+    root, home = _config_root(tmp_path, LAUNCH_BODY + (f"hosts = {hosts}\n" if hosts is not None else ""))
+    for fn in (lead_of.load_lead_hosts, lead_of.load_lead_launch):
+        with pytest.raises(lead_of.EnsureError, match="no lead opened"):
+            fn({"HOME": str(home)}, root=root, home=home)
+    with pytest.raises(lead_of.EnsureError, match="no lead opened"):
+        lead_of.check_hermes_host("hermes", "bigmac", env={"HOME": str(home)}, root=root, home=home)
+
+
+def test_schema_rejects_empty_lead_hosts_before_launch_validation(tmp_path):
+    import ade_config
+
+    root, home = _config_root(tmp_path, LAUNCH_BODY + 'hosts = []\n')
+    with pytest.raises(ade_config.ConfigError, match=r'lead_launch.hosts: array has too few items'):
+        ade_config.load_effective(root=root, home=home, domains={'routing'}, environ={})
+
+
+def test_lead_launch_ignores_routing_policy_and_local_config(tmp_path):
+    root, home = _config_root(tmp_path, LAUNCH_BODY + 'hosts = ["bigmac"]\n')
+    local_config = home / ".config" / "djbclark-ade" / "local.toml"
+    local_config.parent.mkdir(parents=True)
+    override = LAUNCH_BODY.replace('"hermes"', '"codex"') + 'hosts = ["bigmac", "mac"]\n'
+    local_config.write_text("schema_version = 1\n" + override)
+    routing_policy = tmp_path / "routing.toml"
+    routing_policy.write_text(override)
+    env = {"HOME": str(home), "ROUTING_POLICY": str(routing_policy)}
+    assert lead_of.load_lead_hosts(env, root=root, home=home) == ("bigmac",)
+    assert lead_of.load_lead_launch(env, root=root, home=home)["provider"] == "hermes"
+    with pytest.raises(lead_of.EnsureError, match="target host 'mac' refused"):
+        lead_of.check_hermes_host("hermes", "mac", env=env, root=root, home=home)
+
+
+def test_local_host_name_uses_the_short_lowercased_os_hostname(monkeypatch):
+    monkeypatch.setenv("ADE_LOCAL_HOST", "bigmac")
+    monkeypatch.setattr(lead_of.socket, "gethostname", lambda: "Mac.example.org")
+    assert lead_of.local_host_name() == "mac"
+    monkeypatch.setattr(lead_of.socket, "gethostname", lambda: "localhost")
+    assert lead_of.local_host_name() is None
+
+    def boom():
+        raise OSError("no name")
+    monkeypatch.setattr(lead_of.socket, "gethostname", boom)
+    assert lead_of.local_host_name() is None
+
+
+def test_check_hermes_host_allows_bigmac_and_refuses_everything_else(tmp_path):
+    env = {"HOME": str(tmp_path)}
+    lead_of.check_hermes_host("hermes", "bigmac", env=env)
+    lead_of.check_hermes_host("hermes", "BigMac.local", env=env)
+    lead_of.check_hermes_host("claude", "mac", env=env)  # only a Hermes launch is guarded
+    lead_of.check_hermes_host(None, None, env=env)
+    with pytest.raises(lead_of.EnsureError, match=r"hermes leads run only on \['bigmac'\].*target host 'mac' refused"):
+        lead_of.check_hermes_host("Hermes", "mac", env=env)
+    for unknown in (None, "", "local", "localhost", "-x"):
+        with pytest.raises(lead_of.EnsureError, match="cannot be determined"):
+            lead_of.check_hermes_host("hermes", unknown, env=env)
+
+
+@pytest.mark.parametrize("flags,provider", [
+    (["--provider", " Hermes /model"], "Hermes"),
+    (["--provider=Hermes-Pilot\t/model"], "Hermes-Pilot"),
+    (["--provider=Hermes\ufeff/model"], "Hermes"),
+])
+def test_flags_provider_normalizes_whitespace_before_the_host_guard(flags, provider, tmp_path):
+    assert lead_of._flags_provider(flags) == provider
+    with pytest.raises(lead_of.EnsureError, match="target host 'mac' refused"):
+        lead_of.check_hermes_host(f" {provider} ", "mac", env={"HOME": str(tmp_path)})
+
+
+def _on(world, host):
+    return {**world, "env": {**world["env"], "ADE_LOCAL_HOST": host}}
+
+
+def test_ensure_refuses_a_hermes_lead_on_mac_and_dry_run_says_the_same(world, monkeypatch):
+    monkeypatch.setattr(lead_of.socket, "gethostname", lambda: "mac.local")
+    px = Paseo({A: {"Archived": True}})
+    record(world)
+    mac = _on(world, "bigmac")  # disagreeing fleet metadata cannot bypass the guard
+    for dry in (True, False):
+        with pytest.raises(lead_of.EnsureError, match="target host 'mac' refused; no lead opened"):
+            lead_of.ensure_repo_lead(
+                "secretspec-all", inspect=px.inspect, list_agents=px.list_agents, launch=px.launch, dry_run=dry,
+                cwd=str(mac["checkout"]), state_dir=mac["state"], repo_leads_dir=mac["rdir"], home=mac["home"],
+                ws_state_dir=mac["ws"], env=mac["env"])
+    px.plan = lambda *a, **k: ["--provider=Hermes/model"]  # injected mixed-case providers are guarded too
+    with pytest.raises(lead_of.EnsureError, match="target host 'mac' refused"):
+        px.ensure(mac)
+    assert px.launches == [] and recorded(world) == A
+
+
+def test_ensure_opens_a_hermes_lead_on_bigmac(world):
+    px = Paseo({A: {"Archived": True}})
+    record(world)
+    px.plan = lambda repo, *, cwd, lead_hint, env=None: list(HERMES_FLAGS)
+    out = px.ensure(world, identify=lambda *a, **k: True)
+    assert out["status"] == "opened" and px.launches[0]["flags"] == HERMES_FLAGS
+
+
+def test_ensure_host_resolver_is_injectable_and_an_unknown_host_is_refused(world):
+    px = Paseo({A: {"Archived": True}})
+    record(world)
+    px.plan = lambda repo, *, cwd, lead_hint, env=None: list(HERMES_FLAGS)
+    with pytest.raises(lead_of.EnsureError, match="cannot be determined"):
+        px.ensure(world, host_resolver=lambda _env: None)
+    with pytest.raises(lead_of.EnsureError, match="target host 'mac' refused"):
+        px.ensure(world, host_resolver=lambda _env: "mac")
+    assert px.launches == []
+    out = px.ensure(_on(world, "mac"), host_resolver=lambda _env: "bigmac", identify=lambda *a, **k: True)
+    assert out["status"] == "opened"
+
+
+def test_ensure_still_opens_a_non_hermes_lead_on_mac(world):
+    px = Paseo({A: {"Archived": True}})
+    record(world)
+    assert px.ensure(_on(world, "mac"))["status"] == "opened"  # FLAGS are claude: the guard is Hermes-only
+
+
+def test_ensure_fails_closed_when_the_hosts_list_is_missing(world, tmp_path, monkeypatch):
+    root, home = _config_root(tmp_path, LAUNCH_BODY)
+    real = lead_of.load_lead_hosts
+    monkeypatch.setattr(lead_of, "load_lead_hosts", lambda env=None, **k: real(env, root=root, home=home))
+    px = Paseo({A: {"Archived": True}})
+    record(world)
+    px.plan = lambda repo, *, cwd, lead_hint, env=None: list(HERMES_FLAGS)
+    with pytest.raises(lead_of.EnsureError, match="no lead opened"):  # the schema requires `hosts`, the loader re-checks it
+        px.ensure(world)
+    assert px.launches == [] and recorded(world) == A
 
 
 # --- the text a dead end now carries -----------------------------------------------------------------------------------------
@@ -613,12 +851,6 @@ def test_a_stale_record_of_unknown_state_refuses(world):
     with pytest.raises(lead_of.EnsureError, match="cannot"):
         px.ensure(world)
     assert px.launches == []
-
-
-def test_plan_refuses_stale_evidence_even_with_a_usable_slice():
-    payload = json.dumps({"stale": True, "slices": [{"kind": "judgment", "dispatch": GOOD_DISPATCH, "dispatch_warnings": []}]})
-    with pytest.raises(lead_of.EnsureError, match="stale"):
-        lead_of.plan_lead_launch("r", cwd="/c", lead_hint=A, runner=_runner(payload))
 
 
 def test_ensure_refuses_a_closed_unarchived_lead_held_by_another_owner(world, monkeypatch):
@@ -936,3 +1168,24 @@ def test_cli_list_check_follows_succession_before_advertising_ensure(world, monk
     assert rc == lead_of.EXIT_OK and len(rows) == 1
     assert rows[0]["lead"] == A and rows[0]["effective_lead"] == C
     assert rows[0]["state"] == "live" and "ensure_command" not in rows[0]
+
+
+def test_registered_repo_uses_profile_and_model_override(tmp_path):
+    root, home = _config_root(tmp_path, LAUNCH_BODY + 'hosts = ["bigmac"]\n')
+    (root / "config/lead-profiles.toml").write_text(
+        '[lead_profiles]\npilot = {model = "anthropic:other-model"}\n',
+    )
+    env = {"HOME": str(home)}
+    flags = lead_of.plan_lead_launch("pilot", cwd="/c", lead_hint=A, env=env, root=root, home=home)
+    assert flags[:2] == ["--provider", "hermes-pilot/anthropic:other-model"]
+    flags = lead_of.plan_lead_launch("another", cwd="/c", lead_hint=A, env=env, root=root, home=home)
+    assert flags[:2] == ["--provider", "hermes/m"]
+    lead_of.check_hermes_host("Hermes-Pilot", "BigMac.local", env=env, root=root, home=home)
+    with pytest.raises(lead_of.EnsureError, match="target host 'mac' refused"):
+        lead_of.check_hermes_host("Hermes-Pilot", "mac", env=env, root=root, home=home)
+
+
+def test_shipped_pilot_inherits_lead_model(tmp_path):
+    flags = lead_of.plan_lead_launch("djbclark-ade", cwd="/c", lead_hint=A, env={"HOME": str(tmp_path)})
+    assert flags[:2] == ["--provider", "hermes-djbclark-ade/anthropic:claude-opus-5-5"]
+    assert "--mode" not in flags

@@ -37,6 +37,8 @@ except ModuleNotFoundError:  # pragma: no cover
 DEFAULT_STALE_S = 90.0
 DEFAULT_FUTURE_SKEW_S = 10.0
 DEFAULT_MAX_RANK_TRADEOFF = 2
+# Mirrors config/fleet.toml [fleet.profiles.headless] admit_per_core; used only when a beacon omits `admit_per_core`.
+DEFAULT_HEADLESS_ADMIT_PER_CORE = 2.0
 RANK_BOUNDED_KINDS = frozenset({"judgment", "code", "research", "ui-automation"})
 HEAVY_CAPS = frozenset({"xcode", "swift", "browser", "tart", "apple-container"})
 BACKGROUND_LINUX_KINDS = frozenset({"bulk", "mechanical", "research", "code", "lead"})
@@ -55,6 +57,10 @@ class HostPlacement:
     selected_service: str | None = None
     selected_model: str | None = None
     constraint_warnings: list[str] = field(default_factory=list)
+    # True when no eligible host may take the slice now because every candidate, the caller's own host
+    # included, is over its load ceiling. `target_host` then names the caller's host only so consumers
+    # that need a name keep working; a launcher must queue or refuse, never start the worker there.
+    deferred: bool = False
 
 
 def local_host_name() -> str:
@@ -349,7 +355,7 @@ def _capacity_score(
         elif host_os == "macos" and cap_gb >= 32.0:
             load_limit = 6.0
         else:
-            load_limit = 5.0
+            load_limit = DEFAULT_HEADLESS_ADMIT_PER_CORE
     load_headroom = max(0.0, min(1.0, (load_limit - lpc) / load_limit))
 
     raw_mem_avail = _safe_float(beacon.get("mem_avail_mb"))
@@ -639,6 +645,15 @@ def _check_local_constraints(
     return violations
 
 
+def _over_load_ceiling(reasons: list[str] | None) -> bool:
+    """True when a host's rejection reasons say its beacon refused new workers for load."""
+    for r in reasons or []:
+        head, _, tail = str(r).partition(":")
+        if head == "admit_workers_refused" and "load" in {x.strip() for x in tail.split(",")}:
+            return True
+    return False
+
+
 def _local_fallback_placement(
     *,
     chost: str,
@@ -653,8 +668,24 @@ def _local_fallback_placement(
     selected_model: str | None = None,
 ) -> HostPlacement:
     rej = dict(rejected or {})
+    over = _over_load_ceiling(rej.get(chost))
     violations = _check_local_constraints(local_hcfg, caller_os, eff_os, required_caps)
     eff_reason = reason
+    if over:
+        # Every other host was ruled out and the caller's own host is over its load ceiling too:
+        # placing the worker here is the pile-on the ceiling exists to stop. Queue or refuse instead.
+        return HostPlacement(
+            target_host=chost,
+            target_server_id=local_srv,
+            is_remote=False,
+            host_tier="deferred",
+            host_reason=f"all_hosts_over_load_ceiling_defer({reason})",
+            host_candidates_rejected=rej,
+            selected_service=selected_service,
+            selected_model=selected_model,
+            constraint_warnings=violations,
+            deferred=True,
+        )
     if violations:
         eff_reason = f"{reason};constraint_unsatisfied:{','.join(violations)}"
         existing = list(rej.get(chost) or [])

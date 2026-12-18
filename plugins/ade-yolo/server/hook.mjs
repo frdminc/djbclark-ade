@@ -1,5 +1,5 @@
 import { applyRefBotEnv, applyYoloToCreateRequest, controlsConfig,assertAttachOnlyOpen, assertNotRetired, assertResumeConfig, assertResumeIdentity, isAttachOnly, isAttachOnlyCreate,
-  isExempt, isLegacyAgent, isTransientCatalogHydrating, providerId } from "./yolo-lib.mjs";
+  isExempt, isLegacyAgent, isTransientCatalogHydrating, providerId, usesAutoAcceptControl } from "./yolo-lib.mjs";
 
 const DEFAULT_HYDRATION_ATTEMPTS = 10;
 const MAX_HYDRATION_ATTEMPTS = 20;
@@ -29,10 +29,7 @@ async function nativeEvidence(paseo, config, retry = {}) {
     if (delayMs > 0) await sleep(delayMs);
   }
   let controls;
-  // cursor and grok (un-retired 2026-12-08) are ACP providers whose unattended
-  // path is the advertised auto_accept toggle, not a mode: fetch the controls
-  // so the planner can fail closed on the real toggle.
-  if (["cursor", "grok"].includes(provider) && catalog.status === "ready") {
+  if (usesAutoAcceptControl(provider) && catalog.status === "ready") {
     if (!paseo.providers.listControls) throw new Error("ade-yolo: native controls API unavailable");
     controls = await paseo.providers.listControls(controlsConfig(config, catalog));
   }
