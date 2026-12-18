@@ -46,6 +46,21 @@ const FUTURE_SKEW_MS = 60 * 1000;
 const MAX_AGENTS = 2000;
 const MAX_DEPTH = 5;
 
+const RETIRED_POSITIVE = new Set(["1", "true", "yes"]);
+
+/**
+ * True only for an explicit positive `ade.retired` value ("1", "true", "yes", trimmed, case-insensitive; or
+ * boolean true / number 1). A cleared label ("0", "false", "") is not retired. Same rule as
+ * plugins/ade-retired-guard/server/retired-lib.mjs `isPositiveRetiredLabel`, inlined so this model stays
+ * dependency free.
+ */
+function isRetired(labels) {
+  if (!labels || typeof labels !== "object" || !Object.hasOwn(labels, "ade.retired")) return false;
+  const raw = labels["ade.retired"];
+  if (raw === true || raw === 1) return true;
+  return typeof raw === "string" && RETIRED_POSITIVE.has(raw.trim().toLowerCase());
+}
+
 function label(labels, key, max = MAX_LABEL) {
   if (!labels || typeof labels !== "object") return "";
   const value = Object.hasOwn(labels, key) ? labels[key] : undefined;
@@ -77,7 +92,7 @@ export function normalizeAgent(raw, workspaceTitles = new Map()) {
     workspace: workspaceId ? sanitizeText(workspaceTitles.get(workspaceId), MAX_LABEL) : "",
     parentId: sanitizeId(labels[PARENT_LABEL]) || "",
     archived: typeof raw.archivedAt === "string" && raw.archivedAt !== "",
-    retired: label(labels, "ade.retired") !== "",
+    retired: isRetired(labels),
     box: label(labels, "ade.box"),
     repo: label(labels, "ade.repo"),
     kind: label(labels, "ade.kind"),

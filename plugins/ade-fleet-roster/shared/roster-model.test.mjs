@@ -373,3 +373,16 @@ test("rows carry actionKind so styling never depends on label text", () => {
   assert.equal(rows.find((r) => r.id === "e1").actionKind, "error");
   assert.equal(rows.find((r) => r.id === "healthy").actionKind, null);
 });
+
+test("only an explicit positive ade.retired label marks an agent retired", () => {
+  for (const value of ["1", "true", "yes", " TRUE ", true, 1]) {
+    assert.equal(normalizeAgent(agent("r", { labels: { "ade.retired": value } })).retired, true, String(value));
+  }
+  for (const value of ["0", "false", "no", "", "retired-to-x"]) {
+    assert.equal(normalizeAgent(agent("r", { labels: { "ade.retired": value } })).retired, false, String(value));
+  }
+  assert.equal(normalizeAgent(agent("r", { labels: { "ade.retired_to": "x" } })).retired, false);
+  // A cleared retirement does not hide a running agent in Idle / Closed.
+  const raws = [agent("run", { status: "running", labels: { "ade.retired": "0" } })];
+  assert.deepEqual(idsIn(buildRoster(raws, { seen: memorySeen(raws) }), "in_progress"), ["run"]);
+});

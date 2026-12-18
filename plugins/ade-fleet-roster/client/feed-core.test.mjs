@@ -187,3 +187,32 @@ test("removals and upserts coalesce into one published state", async () => {
   assert.deepEqual(h.states.at(-1).agents.map((a) => a.id).sort(), ["a2", "a3"]);
   stop();
 });
+
+test("a snapshot page does not overwrite a newer live update or resurrect a live removal", async () => {
+  const gate = deferred();
+  const { paseo, emit } = fakePaseo({
+    firstList: async () => firstPage(["a1"], { hasMore: true, nextCursor: "c1" }),
+    laterPages: [gate.promise],
+  });
+  const h = harness();
+  const stop = startFleetFeed(paseo, h.options);
+  await tick();
+  emit({ kind: "upsert", agent: { id: "a2", labels: {}, status: "running" } }); // newer than the pending page
+  emit({ kind: "remove", agentId: "a3" }); // removed while the page that lists it is in flight
+  await tick();
+  gate.resolve({
+    entries: [
+      { agent: { id: "a2", labels: {}, status: "idle" }, project: null }, // stale snapshot of a2
+      entry("a3"), // stale snapshot of the removed agent
+    ],
+    pageInfo: { hasMore: false, nextCursor: null, prevCursor: null },
+  });
+  await tick();
+  await tick();
+  h.flush();
+  const last = h.states.at(-1);
+  assert.equal(last.status, "ready");
+  assert.deepEqual(last.agents.map((a) => a.id).sort(), ["a1", "a2"], "a3 stays removed");
+  assert.equal(last.agents.find((a) => a.id === "a2").status, "running", "the live state wins");
+  stop();
+});

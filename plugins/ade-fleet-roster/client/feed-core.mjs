@@ -30,6 +30,9 @@ export function startFleetFeed(paseo, { onState, delayMs = PUBLISH_DELAY_MS, set
   let timer = null;
   let workspaceTitles = new Map();
   const byId = new Map();
+  // Ids touched by a live update (upsert or remove) since the start. A snapshot page that resolves later is
+  // older than any such update, so it must not overwrite the newer state or resurrect a removed agent.
+  const liveTouched = new Set();
   let release = null;
   let unsubscribe = null;
 
@@ -45,11 +48,22 @@ export function startFleetFeed(paseo, { onState, delayMs = PUBLISH_DELAY_MS, set
     }, delayMs);
   };
 
+  const mergePage = (entries) => {
+    for (const entry of entries) {
+      if (!liveTouched.has(entry.agent.id)) byId.set(entry.agent.id, entry.agent);
+    }
+  };
+
   async function load() {
     // Register the live listener first so no update between the snapshot and the subscription is lost.
     unsubscribe = paseo.agents.subscribe((update) => {
-      if (update.kind === "upsert") byId.set(update.agent.id, update.agent);
-      else if (update.kind === "remove") byId.delete(update.agentId);
+      if (update.kind === "upsert") {
+        liveTouched.add(update.agent.id);
+        byId.set(update.agent.id, update.agent);
+      } else if (update.kind === "remove") {
+        liveTouched.add(update.agentId);
+        byId.delete(update.agentId);
+      }
       publish();
     });
     let first;
@@ -72,12 +86,12 @@ export function startFleetFeed(paseo, { onState, delayMs = PUBLISH_DELAY_MS, set
       release = null;
       return;
     }
-    for (const entry of first.entries) byId.set(entry.agent.id, entry.agent);
+    mergePage(first.entries);
     let cursor = first.pageInfo.hasMore ? first.pageInfo.nextCursor : null;
     for (let page = 1; cursor && page < MAX_PAGES && !stopped; page += 1) {
       try {
         const next = await paseo.agents.list({ page: { limit: PAGE_LIMIT, cursor } });
-        for (const entry of next.entries) byId.set(entry.agent.id, entry.agent);
+        mergePage(next.entries);
         cursor = next.pageInfo.hasMore ? next.pageInfo.nextCursor : null;
       } catch {
         partial = true;
