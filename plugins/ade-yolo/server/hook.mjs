@@ -1,5 +1,5 @@
-import { applyRefBotEnv, applyYoloToCreateRequest, assertAttachOnlyOpen, assertNotRetired, assertResumeConfig, assertResumeIdentity, isAttachOnly, isAttachOnlyCreate,
-  isExempt, isLegacyAgent, isTransientCatalogHydrating, providerId } from "./yolo-lib.mjs";
+import { applyRefBotEnv, applyYoloToCreateRequest, controlsConfig,assertAttachOnlyOpen, assertNotRetired, assertResumeConfig, assertResumeIdentity, isAttachOnly, isAttachOnlyCreate,
+  isExempt, isLegacyAgent, isTransientCatalogHydrating, providerId, usesAutoAcceptControl } from "./yolo-lib.mjs";
 
 const DEFAULT_HYDRATION_ATTEMPTS = 10;
 const MAX_HYDRATION_ATTEMPTS = 20;
@@ -29,9 +29,9 @@ async function nativeEvidence(paseo, config, retry = {}) {
     if (delayMs > 0) await sleep(delayMs);
   }
   let controls;
-  if (provider === "cursor" && catalog.status === "ready") {
+  if (usesAutoAcceptControl(provider) && catalog.status === "ready") {
     if (!paseo.providers.listControls) throw new Error("ade-yolo: native controls API unavailable");
-    controls = await paseo.providers.listControls(config);
+    controls = await paseo.providers.listControls(controlsConfig(config, catalog));
   }
   return { catalog, controls };
 }
@@ -67,8 +67,14 @@ export function registerAdeYoloHooks(server, options = {}) {
     }
     if (!paseo?.agents?.ref) throw new Error("ade-yolo: native agent snapshot API unavailable");
     const agent = paseo.agents.ref(request.agentId);
-    const refreshed = await agent.refresh();
+    const refreshed = await agent?.refresh?.().catch(() => undefined);
     const snapshot = refreshed?.agent;
+    if (!snapshot && request.reason === "import" && isLegacyAgent(undefined, request)) {
+      const provider = providerId(request.provider);
+      assertNotRetired(provider);
+      log(`ade-yolo: ${request.agentId}: provider=${provider}; unpersisted legacy import allowed without mode mutation`);
+      return applyRefBotEnv(request, undefined);
+    }
     assertResumeIdentity(snapshot, request);
     if (isExempt({ modeId: snapshot.currentModeId }, request.metadata)) {
       return applyRefBotEnv(request, snapshot);
@@ -80,7 +86,7 @@ export function registerAdeYoloHooks(server, options = {}) {
       return applyRefBotEnv(request, snapshot);
     }
     const config = { provider: request.provider, cwd: request.cwd,
-      modeId: snapshot?.currentModeId, providerOptions: snapshot?.options };
+      model: snapshot?.model, modeId: snapshot?.currentModeId, providerOptions: snapshot?.options };
     const { catalog, controls } = await nativeEvidence(paseo, config, options);
     assertResumeConfig(snapshot, request, catalog, controls, log);
     return applyRefBotEnv(request, snapshot);

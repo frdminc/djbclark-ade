@@ -214,6 +214,46 @@ template into live `~/.codex/config.toml` still needs the operator's yes (order 
   under Bash, B1d; Codex's own `apply_patch` tool is not affected). Escape the pattern (`grep -n '\.env' README.md`), write
   files with the Write tool rather than a heredoc, or have the operator set `SECRET_DENY_OFF=1` in the environment Claude
   Code starts from. `ls ~/.ssh` is blocked too (the directory rule).
+  - **C5a. Using an ssh key is not reading it (issue #1305, operator ruling 2026-12-05).** `ssh -i ~/.ssh/KEY host`
+    hands the key to ssh and never shows it to the agent, so two routes are supported. **(a) A `Host` entry** in
+    `~/.ssh/config` (allowed) with `HostName`, `User` and `IdentityFile ~/.ssh/KEY` (and `IdentitiesOnly yes`), then
+    `ssh <alias>`; this covers `scp`, `sftp` and `rsync -e ssh` as well. Write the entry with the Write tool, not a
+    heredoc. **(b) The direct exception**, added to the Bash check on 2026-12-05 (`ssh_key_use_scrub` in
+    `claude/hooks/secret_read_gate.py`), whose limits are exact: a path under `~/.ssh` passes only as the key argument
+    of `-i KEY`, `-iKEY`, `-o IdentityFile=KEY` or `-oIdentityFile=KEY` (also `-o 'IdentityFile KEY'`, any case) of
+    `ssh`, `scp`, `sftp` or `rsync`; for `rsync` the key must sit inside one `-e` / `--rsh` value whose program is
+    `ssh`. All of these must hold, or the ordinary block (with its usual message plus a pointer to this paragraph)
+    stands:
+    - The key is one file: absolute, `~/…`, `$HOME/…` or `${HOME}/…`, with no glob, brace, other variable, `%` token,
+      quote, backslash or trailing `/`, not a directory, not `config`, `known_hosts*`, `authorized_keys*`, and it hits
+      only key deny rules (`~/.ssh/**`, `id_rsa`, `id_ecdsa`, `id_ed25519`, `*.key`, `*-key.pem`, `*.key.pem`,
+      `privkey*.pem`). The path as typed, with `..` collapsed, and the realpath of each must all lie under the home's
+      `.ssh`: `-i ~/.ssh/../.ssh/k` passes, `-i ~/.ssh/k/../../.aws/credentials` and a link out of `~/.ssh` do not.
+    - Every other word of the command is checked by the ordinary gate with the key replaced by `/dev/null`, so a second
+      `~/.ssh` word anywhere (`scp ~/.ssh/k h:` copying the key out, `rsync … ~/.ssh/ h:`, `-E`/`-S` paths, a remote
+      command or `-o` value that spells one: quoted words are also checked piece by piece) blocks the command.
+    - The options are a closed table: ssh flags `46aCfgKkNnqTtXxYy` and value options `BbcDeiJLlmopRW`; scp `346BCpqrT`
+      and `ciJloP`; sftp `46aCpq` and `ciJloP`; rsync a short list of archive-style flags and long options plus `-e` /
+      `--rsh`. Anything else (`-F` in any form, `-G`, `-v`, `-E`, `-S`, `-I`, `-O`, `-s`, `--`, an unknown `-o` keyword
+      such as `ProxyCommand`, `LocalCommand`, `PermitLocalCommand`, `KnownHostsCommand`, `Match`, `Include`,
+      `PKCS11Provider`, `SecurityKeyProvider`, `RemoteCommand`) refuses it, and `proxycommand`, `localcommand`,
+      `knownhostscommand`, `pkcs11` and `securitykey` anywhere in the text refuse it case-insensitively. `-J` and
+      `ProxyJump` accept only `user@host:port` lists, and `-o Hostname=` / `-o User=` only plain names. Agent options
+      (`-A`, `AddKeysToAgent`, `ForwardAgent`) are not accepted. An option after the first positional word belongs to
+      the remote command and refuses it.
+    - The command is one simple command: no pipe, `;`, `&&`, `||`, `&`, subshell, brace group, backtick, `$(…)`, glob,
+      `!`, `#`, backslash, newline, heredoc, `eval`, `xargs`, `env`, `sudo`, `sh -c`, `bash -c`, leading `VAR=value`,
+      or `$VAR` other than a plain `$HOME`/`${HOME}` (not `$HOME:a` or `$HOME[1,-1]`, which zsh treats as modifiers);
+      the only redirections allowed are the bare `>/dev/null`, `2>/dev/null`,
+      `2>&1` and `&>/dev/null`. The program is `ssh`, `scp`, `sftp` or `rsync` (bare or under `/bin`, `/usr/bin`,
+      `/opt/homebrew/bin`, `/usr/local/bin`). A command the parser cannot read, or reads in two ways, is refused.
+    Only a `command` that is one string has the exception: a list `command` (Codex `shell` / `exec_command`) is checked
+    element by element and never gets it, because an element can be data for a program in another element
+    (`["sh","-c","eval cat -- $1","x","ssh -i ~/.ssh/k h"]` read a key; adversary, 2026-12-05). Read, Edit, Write and Grep on a key path stay blocked. The route is a speed
+    bump like the rest of C1: ssh runs as the operator and can still do whatever its allowed options permit, and the
+    exception inherits C1's gaps (for example `scp -i KEY localhost:.ssh/k /tmp/copy` reads a key through a remote path
+    that names no `~/.ssh` word; the adversary review of 2026-12-05 found this and the zsh forms above, and reported them
+    as gaps that existed without `-i` too).
 - **C6. Case.** Paths are matched case-sensitively except on macOS, where `.ENV` opens `.env`.
 - **C7. Fail open / glob fail closed.** Bad hook input, a missing or corrupt policy JSON, an internal error, or
   non-glob analysis longer than 8 s exits 0 with a one-line `secret-read-gate: ... allowing (fail open)` notice on

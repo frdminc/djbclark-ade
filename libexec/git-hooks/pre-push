@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # ade-git-guard: the pre-push hook (O2, 2026-10-25; PR 59). Installed as a chain-preserving stub by `ade-git-guard install`
 # (or lazily by the shim); the stub execs THIS file by absolute path. git runs it with `REMOTE URL` and one stdin line per ref:
 # `<local ref> <local oid> <remote ref> <remote oid>`; exit 1 aborts the push. It refuses a push to `refs/heads/<b>` while

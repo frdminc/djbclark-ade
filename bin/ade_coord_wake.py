@@ -93,7 +93,7 @@ def wake(cfg,role,*,protocol=call,native_call=native):
             prompt=f"ADE durable inbox changed for role {role}. Read the inbox under current authority. This wake is not intake, understanding or processed proof."
             started=time.monotonic()
             try:
-                answer=native_call(["send","--json","--no-wait",target,"--prompt",prompt])
+                answer=native_call(["send", "--json", "--no-wait", "--behavior", "queue", target, "--prompt", prompt])
                 if answer.get("status") not in ("queued","sent","completed"):raise CoordinationError("WAKE_NATIVE_OUTCOME_UNKNOWN")
             except Exception:  # noqa: BLE001 - an unconfirmed wake send is reported unknown-no-retry and never retried
                 return {"status":"unknown-no-retry","wake_id":wake_id,"processed":False}

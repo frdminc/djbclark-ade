@@ -1,0 +1,5 @@
+---
+id: 151
+status: open
+---
+**claude-mit follow-ups from PRs #1362/#1374** (2026-12-07; queued only, adversary and CodeRabbit notes): (1) add `claude-mit` to `[routing].never_route` in `config/ade.toml` until the account-keyed `[[service]]` of the PR 1313 follow-up exists, but first run `route_agent.py plan` to see whether discovery really treats the enabled profile provider as a pool (check discovery with `route_agent.py services`, then selection with `plan --kinds ...`; `route_agent.py show` lists quota entries, not services, so the adversary's claim is unproven); (2) `bin/paseo_yolo.py` keeps two copies of the provider-to-mode table (`YOLO_MODE_BY_PROVIDER` and the inline `source_modes`): make one, or add a test that ties them to each other and to `YOLO_BY_PROVIDER` in `plugins/ade-yolo/server/yolo-lib.mjs`; (3) a new Claude account needs an ade-yolo table entry before Paseo will launch it: `docs/claude-account-profiles.md` section E now says so, and `ade-claude-account status` could check it; (4) `claude-mcp-chrome-devtools` (an `extends: claude` profile with its own `command`) stays refused by ade-yolo on purpose.

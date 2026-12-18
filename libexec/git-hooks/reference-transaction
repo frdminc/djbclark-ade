@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # ade-git-guard: the reference-transaction hook (O2, 2026-10-25; PR 59). Installed into a repository as a chain-preserving
 # stub by `ade-git-guard install` (or lazily by the shim); the stub execs THIS file by absolute path, so there is one copy.
 #

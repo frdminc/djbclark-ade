@@ -32,6 +32,12 @@ def test_registry_ships_chrome_devtools_without_env() -> None:
     assert "env" not in json.dumps(m.claude_config(reg, ["chrome-devtools"]))
 
 
+def test_registry_ships_extrabar_on_demand_and_codex_template_omits_it() -> None:
+    reg = m.load_registry()
+    assert reg["extrabar"] == {"command": "/Applications/ExtraBar.app/Contents/Helpers/extrabar-mcp", "args": []}
+    assert "extrabar" not in (ROOT / "agents" / "codex" / "config.toml.tmpl").read_text()
+
+
 def test_registry_rejects_env_and_bad_entries(tmp_path: Path) -> None:
     bad = tmp_path / "r.toml"
     _ = bad.write_text('[servers.x]\ncommand = "c"\nenv = { K = "v" }\n')

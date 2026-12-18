@@ -476,6 +476,11 @@ def _make_finish_fixture(tmp_path, pred_id, succ_id, events, *, archive_refusals
                 "",
             )
         if cmd[4:6] == ["agent", "ls"]:
+            if ("archive", pred_id) in events:
+                events.append(("successor_listed", succ_id))
+                return subprocess.CompletedProcess(
+                    cmd, 0, json.dumps([{"id": succ_id, "status": "running"}]), ""
+                )
             events.append(("listed", pred_id))
             return subprocess.CompletedProcess(
                 cmd, 0, json.dumps([{"id": pred_id, "status": "idle"}, {"id": succ_id, "status": "running"}]), ""
@@ -511,7 +516,8 @@ def _make_finish_fixture(tmp_path, pred_id, succ_id, events, *, archive_refusals
     return state_dir, paseo_home, ckpt, fake_runner, record
 
 
-def test_self_session_finish_captures_before_final_guards_and_refreshes_after_refusal(tmp_path):
+def test_self_session_finish_captures_before_final_guards_and_refreshes_after_refusal(tmp_path, monkeypatch):
+    monkeypatch.setattr(ss.socket, "gethostname", lambda: "test-host")
     events = []
     capture_dir = tmp_path / "captures"
     pred_id = "11111111-1111-4111-8111-111111111111"
@@ -557,6 +563,7 @@ def test_self_session_finish_captures_before_final_guards_and_refreshes_after_re
         ("capture", 2),
         ("listed", pred_id),
         ("archive", pred_id),
+        ("successor_listed", succ_id),
     ]
     assert out["transcript_capture"]["update_count"] == 18
     assert "new work after refusal" in cap.load_capture(pred_id, store_dir=capture_dir)["content"]

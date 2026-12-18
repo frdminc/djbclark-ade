@@ -2848,8 +2848,10 @@ def _stubs_in_dir(hooks_dir: Path, *, accept_legacy_pre_push: bool = False) -> b
     invokes `HOOKS_SRC` by absolute path) and each stub is executable (git ignores hooks without the executable bit).
     A forged script that only embeds `STUB_MARK` (or exits 0) is not the ade identity.
     `accept_legacy_pre_push=True` (used only by `_local_hooks_path_decision`, never by `_stubs_present` / `_lazy_install`)
-    accepts the immediate pre-#1176 `pre-push` stub so repos with `core.hooksPath` are not refused before re-installing,
+    accepts the old shebang where its interpreter exists, and the immediate pre-#1176 `pre-push` stub,
+    so repos with `core.hooksPath` are not refused before re-installing,
     while `_lazy_install` still upgrades existing non-hooksPath repos to the `unset GIT_*` stub."""
+    accept_old_shebang = accept_legacy_pre_push and os.access("/bin/bash", os.X_OK)
     for name in HOOK_NAMES:
         path = hooks_dir / name
         try:
@@ -2857,7 +2859,10 @@ def _stubs_in_dir(hooks_dir: Path, *, accept_legacy_pre_push: bool = False) -> b
                 return False
             with open(path, "r", encoding="utf-8", errors="replace") as f:
                 have = f.read()
-            if have != _stub_text(name) and not (
+            want = _stub_text(name)
+            if accept_old_shebang and have.startswith("#!/bin/bash\n"):
+                have = "#!/usr/bin/env bash\n" + have.removeprefix("#!/bin/bash\n")
+            if have != want and not (
                 accept_legacy_pre_push and name == "pre-push" and have == _stub_text(name, scrub_pre_push_env=False)
             ):
                 return False
@@ -3419,7 +3424,7 @@ def hook_push(remote: str, url: str, text: str, env: Optional[dict[str, str]] = 
 
 def _stub_text(name: str, *, scrub_pre_push_env: bool = True) -> str:
     lines = [
-        "#!/bin/bash",
+        "#!/usr/bin/env bash",
         f"{STUB_MARK} (installed by `ade-git-guard install`, 2026-10-25). The logic is the ade checkout's own hook, run by",
         f"# absolute path: one copy. An older hook of this name was kept as {name}.pre-ade and runs after ours.",
         "# A missing checkout fails open (exit 0).",

@@ -32,3 +32,6 @@ skills/*/.paseo-managed-files.json
 
 # Paseo baton plugin handoff files.
 .paseo/
+
+# SwiftPM build caches stray tools can drop in a worktree.
+/.build/

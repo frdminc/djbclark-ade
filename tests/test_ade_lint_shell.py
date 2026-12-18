@@ -1,6 +1,7 @@
 """Shell discovery, ShellCheck's result codes, and the config and source boundaries."""
 from __future__ import annotations
 
+import json
 import os
 import shutil
 from pathlib import Path
@@ -22,6 +23,10 @@ def fake_shellcheck(tmp_path, monkeypatch):
     tool = _script(directory / "shellcheck", """if [ "${SHELLCHECK_OPTS+x}" ] || IFS= read -r ignored; then exit 99; fi
 if [ "$1" = --version ]; then exit "${FAKE_VERSION_RC:-0}"; fi
 printf '%s\n' "$@" >> "$FAKE_SHELLCHECK_LOG"
+if [ "$3" = info ]; then
+  printf '%s\n' "${FAKE_INFO_JSON:-[]}"
+  exit "${FAKE_INFO_RC:-0}"
+fi
 exit "${FAKE_SHELLCHECK_RC:-0}"
 """)
     monkeypatch.setenv("FAKE_SHELLCHECK_LOG", str(log))
@@ -59,9 +64,11 @@ def test_result_codes_and_safe_arguments(tmp_path, fake_shellcheck, monkeypatch,
     monkeypatch.setenv("FAKE_SHELLCHECK_RC", str(tool_rc))
     repo = make_repo(tmp_path / "repo", {"-": "#!/bin/sh\n", "-x.sh": "", "@args.bash": "", "regular.sh": ""})
     assert _lint(repo) == gate_rc
-    assert log.read_text().splitlines() == [
-        "--norc", "-S", "warning", "--", "./-", "./-x.sh", "./@args.bash", "regular.sh",
-    ]
+    files = ["--", "./-", "./-x.sh", "./@args.bash", "regular.sh"]
+    expected = ["--norc", "-S", "warning", *files]
+    if tool_rc in (0, 1):
+        expected.extend(["--norc", "-S", "info", "-f", "json", *files])
+    assert log.read_text().splitlines() == expected
 
 
 def test_tool_from_target_is_ignored_and_unavailable_is_not_clean(tmp_path, monkeypatch):
@@ -91,9 +98,12 @@ def test_nearest_config_selected_and_discovery_disabled(tmp_path, fake_shellchec
         "a.sh": "", "sub/b.sh": "", "sub/.shellcheckrc": "external-sources=false shell=dash\n",
     })
     assert _lint(repo) == core.CLEAN
+    root_args = ["--exclude=2154", "--enable=check-unassigned-uppercase", "--source-path=lib dir", "--", "a.sh"]
     assert log.read_text().splitlines() == [
-        "--norc", "-S", "warning", "--exclude=2154", "--enable=check-unassigned-uppercase", "--source-path=lib dir",
-        "--", "a.sh", "--norc", "-S", "warning", "--shell=dash", "--", "sub/b.sh",
+        "--norc", "-S", "warning", *root_args,
+        "--norc", "-S", "info", "-f", "json", *root_args,
+        "--norc", "-S", "warning", "--shell=dash", "--", "sub/b.sh",
+        "--norc", "-S", "info", "-f", "json", "--shell=dash", "--", "sub/b.sh",
     ]
 
 
@@ -158,3 +168,24 @@ def test_real_shellcheck_uses_config_but_never_opens_a_host_source(tmp_path, mon
     assert _lint(repo) == core.FINDINGS
     out = capfd.readouterr().out
     assert "SC1144" in out and "SC2154" in out
+
+
+def test_info_findings_are_advisory_and_sanitized(tmp_path, fake_shellcheck, monkeypatch, capsys):
+    monkeypatch.setenv("FAKE_INFO_RC", "1")
+    monkeypatch.setenv("FAKE_INFO_JSON", json.dumps([
+        {"file": "a.sh", "line": 1, "column": 2, "level": "info", "code": 2086,
+         "message": "quote this\n::error::fake\x1b"},
+        {"level": "warning"},
+    ]))
+    assert _lint(make_repo(tmp_path / "repo", {"a.sh": ""})) == core.CLEAN
+    shown = capsys.readouterr()
+    assert shown.out.splitlines() == ["ade-lint: shell: a.sh:1:2: info SC2086: quote this?::error::fake?"]
+    assert "1 advisory finding(s)" in shown.err
+
+
+@pytest.mark.parametrize(("rc", "report"), [("2", "[]"), ("1", "[]"), ("0", "{}")])
+def test_info_process_failures_remain_visible(tmp_path, fake_shellcheck, monkeypatch, capsys, rc, report):
+    monkeypatch.setenv("FAKE_INFO_RC", rc)
+    monkeypatch.setenv("FAKE_INFO_JSON", report)
+    assert _lint(make_repo(tmp_path / "repo", {"a.sh": ""})) == core.FAILED
+    assert "ShellCheck info pass could not check" in capsys.readouterr().err

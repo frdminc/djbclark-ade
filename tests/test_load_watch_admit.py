@@ -707,6 +707,7 @@ def real_admit(lw, monkeypatch, capsys, snaps, agents, tmp_path, cap=20):
 
     monkeypatch.setattr(lw, "vm_snapshot", snap)
     monkeypatch.setattr(lw, "count_agents", ps)
+    monkeypatch.setattr(lw, "power_probe", lambda ncpu=None, **kw: lw.power_healthy_default(ncpu))
     monkeypatch.setattr(lw.os, "getloadavg", lambda: (0.1, 0.1, 0.1))
     monkeypatch.setattr(lw.time, "sleep", sleeps.append)
     ticks = iter(range(0, 1000, 2))  # monotonic advances 2 s per call: the sample window

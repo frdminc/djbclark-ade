@@ -7,8 +7,8 @@ description: >-
   each answer before the next. Use for /steps (optionally with item numbers or
   a topic), /steps plan (interview before writing a plan), "step me through it",
   "one at a time", "walk me through" a list of items or pending decisions.
-  Also run it unasked whenever you have questions or decisions for the
-  operator (operator rule 2026-11-21), unless the operator has amended
+  Start the walk immediately, without a slash command, when a question or decision
+  needs the operator (ruling reaffirmed 2026-12-13), unless the operator has amended
   djbclark-ade AGENTS.md order 13 to put the queue 67 central questions system
   live for you.
 ---
@@ -22,9 +22,10 @@ Grok Bot: a rendered copy `ade-steps` in `/home/box/agent-data/workflows/` (skil
 target, synced nightly by `/home/box/agent-data/shared/skills-sync/sync.sh`; 2026-10-23).
 
 **Run it unasked** (operator rule 2026-11-21, universal: "When an agent has questions for me, automatically run
-/steps unless our upcoming alternative non-blocking universal questions system is being used"). Any turn or post
-that would end with questions or decisions for djbclark runs this skill on them instead; never ask "shall I run
-/steps?". A worker sends its question to its lead (order 10); the lead decides what the orders and its standing
+/steps unless our upcoming alternative non-blocking universal questions system is being used"). Start the walk
+as soon as a question or decision genuinely needs djbclark. Ask the first question in the same turn when he has
+what he needs to choose. Show any material he needs to review first, following Prompt tool rule 3a and
+section 2 rule 6a. A worker sends its question to its lead (order 10); the lead decides what the orders and its standing
 permissions already cover and runs `/steps` on the rest. Exception: the central questions system (djbclark-ade queue 67, `docs/central-questions-plan.md`)
 is live only once the operator amends AGENTS.md order 13 to say so, and an agent is "enrolled" when that amendment
 names it by role or repo (ids change at every launch and handoff); until then, `/steps` (not live as of 2026-11-21). After it, an enrolled agent's question goes there. Detail: `site-private/memory/feedback_questions_run_steps.md`.
@@ -40,16 +41,18 @@ prompt tool is the walk. (A runtime without a native chooser uses the numbered
 one-at-a-time fallback in rule 4 of "Prompt tool" below, not a full-queue dump.
 Grok Bot is not such a runtime: it has a question widget, rule 5.)
 
-## Prompt tool (pick once per session)
+## Prompt tool
 
 Use the native chooser your runtime actually has. Do not invent a second UX.
 
 1. **Claude Code, Cursor, Pi, and any agent with
    `AskUserQuestion`:** the native arrow-key chooser (`AskUserQuestion` on
    Claude-class agents). Keep using it even if you also have something else.
-   Pi is the sole third-party TUI (2026-11-08, queue item 36); it has no
-   OpenCode-style `question` tool — use `AskUserQuestion` when present, else
-   the numbered one-at-a-time fallback in rule 4 below.
+   Pi is the sole third-party TUI (2026-11-08, queue item 36). Its chooser is
+   `ask_user_question` (the rpiv package, docs/pi-services.md), not
+   `AskUserQuestion`: follow section 2a, with `header` at most 16 characters,
+   labels at most 60, 2–4 options, and no option labelled `Other`,
+   `Type something.` or `Next`. Without that tool, use rule 4.
 2. **Hermes:** `clarify`. On Telegram that is a native card: the **question**
    in the message, and **one full-width button per choice whose label is the
    choice text** (not `1`/`2`/`3`), plus "✏️ Other (type answer)".
@@ -57,15 +60,22 @@ Use the native chooser your runtime actually has. Do not invent a second UX.
    text. If the card fails to render, Hermes already falls back to a numbered
    list — do not pre-empt that with prose options of your own.
 3. **Codex:** for the terminal arrow-key picklist, use the native
-   `request_user_input` chooser when the current mode permits it. It rejects
-   calls in Default mode with `request_user_input is unavailable in Default
-   mode`; explain that Plan mode is required and wait for the operator to
-   switch modes. The agent cannot switch collaboration mode itself.
+   `request_user_input` chooser when it is available in Plan Mode. If the
+   chooser is absent, disabled in Default mode, or otherwise unavailable to the
+   operator, present the same decision immediately using rule 4. Wait for the
+   answer to that decision in the current conversation. This also covers an
+   automatic `/steps` when the Paseo `ade-codex-plan` plugin has not switched
+   modes. While in Plan Mode with a working chooser, finish
+   asking all `/steps` questions via `request_user_input` first; the moment
+   questions are complete and you are ready to begin implementation, call
+   `ade_codex_exit_plan_mode` (when available from the `ade-codex-plan`
+   plugin) so `plan_mode` toggles off for the next turn and Paseo starts
+   implementation in normal mode automatically. Without that tool, the agent
+   cannot switch collaboration mode itself.
    `request_user_input_async` is a different surface: an `accepted` response
    establishes submission, not a visible arrow-key picklist. Use it only when
    the client is known to display its question UI. If the operator reports no
-   chooser, report the mode limitation rather than reissuing asynchronous
-   questions, sleeping, or claiming a choice is waiting in a visible picker.
+   chooser, use rule 4 for the same pending item with the same option numbers.
    Keep unanswered decisions pending. A preselected option or elapsed time is
    not an answer. Honor the native tool's question schema and limits.
 3a. **Antigravity under Paseo (updated 2026-11-24):**
@@ -86,24 +96,28 @@ Use the native chooser your runtime actually has. Do not invent a second UX.
      blocking queued `paseo send` delivery and keeping quiet gates stuck —
      contradicting the earlier assumption that it returns an empty `A1:` in
      ~1 s.
-   - **Keep Plan Mode active and pre-card prose single-line with no `Ref:` (`~/CLAUDE.md` item 11, updated 2026-12-01):**
+   - **Keep Plan Mode active and emit zero pre-card prose in the same turn as `ask_question` (`~/CLAUDE.md` item 11, updated 2026-12-10):**
      1. Under `gemini-pro-orchestrator*` (`cortex/core/planexecute`), calling `exit_plan_mode`
         switches the turn to `gemini-flash-worker-agy`, whose execution prompt forbids asking
         the user questions and silently drops `ask_question` calls. Keep Plan Mode active
         across **all** `ask_question` cards and call `exit_plan_mode` only after the final
         answer (or call `enter_plan_mode` before the next card).
-     2. Even inside Plan Mode, multi-section (`**I.**`/`**II.**`) prose or a `Ref:` line
-        before `ask_question` can cause Gemini to hit `<EOS>` without emitting the tool call
-        (`docs/ref-labels.md` Part B item 1). Keep pre-card text to one short line (rule 2.5)
-        and reserve `Ref:` strictly for the turn-ending closing reply.
+     2. Inside Plan Mode, emitting **any** pre-card prose in the same assistant turn before
+        `ask_question` — even a single short queue line with markdown links — can cause Gemini
+        (`gemini-pro-orchestrator` Carbon, observed 2026-12-10) to terminate on `<EOS>` without
+        emitting the `ask_question` tool call. Emit `ask_question` as the turn's first output
+        with zero pre-card text; send any queue list or clickable links needed *before* deciding
+        (rule 2.6a) in an earlier message (non-decision summary links may wait for the closing
+        summary), note `(Queued #N)` briefly inside `question`, and reserve `Ref:` strictly for the
+        turn-ending closing reply.
    - **Recovery (`"2 then 1"` ruling, 2026-11-23):** to recover a session stuck
-     in a hung `ask_question` turn, run `bin/ade-unstick-ask` (dry-run by
-     default; `--apply` to act), which tries `paseo send --behavior steer`
-     first and only falls back to canceling the active turn
-     (`paseo agent stop`) if steer does not unstick it.
-4. **No native chooser (no `AskUserQuestion`/`clarify` tool in the
-   function list, or Antigravity under a Paseo build/host known to lack ACP
-   elicitation, rule 3a; and not Grok Bot, which has rule 5):** the walk falls back
+     in a hung `ask_question` turn, verify the stall with `bin/ade-unstick-ask --check --only-agent UUID`.
+     Check [local control eligibility](../../docs/messaging-architecture.md#eligible-local-control).
+     Use `bin/ade-unstick-ask --apply --only-agent UUID` with the same verified agent only after
+     obtaining explicit operator authorization for the stop fallback.
+4. **No working chooser** (including Codex Default mode under rule 3, a runtime
+   without a question tool, or the Antigravity cases in rule 3a; Grok Bot uses
+   rule 5): the walk falls back
    to a numbered text walk, still one
    item per message, still recommendation first. Do NOT refuse with a one-line
    "I cannot prompt" and stop. Instead:
@@ -119,10 +133,9 @@ Use the native chooser your runtime actually has. Do not invent a second UX.
       Keep it to a single short paragraph — do not re-dump the whole queue
       every turn.
    4. This fallback is for runtimes **without a working** picker only (rule 3a
-      counts). Any agent that
-      HAS `AskUserQuestion` / `clarify` keeps using it (rules
-      1–3 above) and never drops to this text fallback; Grok Bot keeps its
-      widget (rule 5).
+      counts). Agents with a working native picker keep using it. If a picker
+      becomes available between items, use it for the next item. Keep the
+      current question pending until there is an explicit answer or `stop`.
 5. **Grok Bot** (djbclark's cloud assistant on its own Linux box, 2026-10-23):
    the question widget, `SendToUser` with type `"widget"`. It is a native
    chooser, not the rule 4 fallback: one question per widget, the widget ends

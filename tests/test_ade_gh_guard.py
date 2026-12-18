@@ -23,7 +23,11 @@ FENCED = "example:\n```\n%s\n```\n" % APPROVE
 
 FAKE = """#!/usr/bin/env python3
 import hashlib, json, os, sys
-rec = {"argv": sys.argv[1:], "env": sorted(k for k in os.environ if k.startswith("ADE_")), "cwd": os.getcwd()}
+try:
+    cwd = os.getcwd()
+except OSError:
+    cwd = None
+rec = {"argv": sys.argv[1:], "env": sorted(k for k in os.environ if k.startswith("ADE_")), "cwd": cwd}
 if os.environ.get("FAKE_READ_STDIN"):
     raw = sys.stdin.buffer.read()
     rec["stdin"] = raw.decode("utf-8", "replace") if len(raw) < 100000 else ""
@@ -31,6 +35,14 @@ if os.environ.get("FAKE_READ_STDIN"):
     rec["stdin_sha256"] = hashlib.sha256(raw).hexdigest()
 with open(os.environ["FAKE_LOG"], "a") as f:
     f.write(json.dumps(rec) + "\\n")
+if os.environ.get("FAKE_SLEEP"):
+    import time
+    time.sleep(float(os.environ["FAKE_SLEEP"]))
+if os.environ.get("FAKE_SIGNAL"):
+    import signal
+    if int(os.environ["FAKE_SIGNAL"]) != signal.SIGKILL:
+        signal.signal(int(os.environ["FAKE_SIGNAL"]), signal.SIG_DFL)
+    os.kill(os.getpid(), int(os.environ["FAKE_SIGNAL"]))
 sys.exit(int(os.environ.get("FAKE_EXIT", "0")))
 """
 
@@ -308,6 +320,42 @@ def test_a_write_the_gate_cannot_read_is_refused_and_a_read_is_not(guard, monkey
     assert execs and execs[0][1:] == ["pr", "view", "5"]
 
 
+@pytest.mark.parametrize("args", [
+    ["pr", "-R", "o/r", "merge", "5", "--body-file", "rel.md"],
+    ["pr", "--repo", "o/r", "revert", "5", "--body-file", "rel.md"],
+    ["pr", "-R", "o/r", "comment", "5", "--body-file", "rel.md"],
+])
+def test_a_write_with_a_flag_before_its_verb_is_refused_when_the_cwd_is_unreadable(guard, monkeypatch, world, args):
+    """Cursor Bugbot on PR 1322: getcwd can fail while relative files stay readable (EACCES on a parent); a write the loose
+    regex misses because a flag value sits between group and verb must still be refused, not run unjudged."""
+    (world["work"] / "rel.md").write_text(APPROVE)
+    monkeypatch.chdir(world["work"])
+
+    def no_cwd():
+        raise PermissionError(13, "Permission denied")
+    monkeypatch.setattr(os, "getcwd", no_cwd)
+    execs = []
+    monkeypatch.setattr(os, "execv", lambda path, argv: execs.append(argv))
+    env = {"PATH": str(world["bin"]), "ADE_REAL_GH": str(world["bin"] / "gh"), "ADE_GH_AUDIT": "0"}
+    assert guard.run(args, env=env) == guard.EXIT_REFUSED
+    assert execs == []
+
+
+def test_a_write_refused_because_the_gate_cannot_read_it_is_recorded(guard, monkeypatch, world):
+    """Adversary re-review of PR 1307 (N5): every refused write gets its `refused` line, this path too."""
+    import adversary_marker_gate as gate
+
+    def boom(*a, **k):
+        raise RuntimeError("cannot parse")
+    monkeypatch.setattr(gate, "judge", boom)
+    monkeypatch.setattr(os, "execv", lambda path, argv: None)
+    log = world["tmp"] / "audit.jsonl"
+    env = {"PATH": str(world["bin"]), "ADE_REAL_GH": str(world["bin"] / "gh"), "ADE_GH_AUDIT_FILE": str(log)}
+    assert guard.run(["pr", "comment", "5", "--body", "bodytextword"], env=env) == guard.EXIT_REFUSED
+    rows = [json.loads(line) for line in log.read_text().splitlines()]
+    assert [r["state"] for r in rows] == ["refused"] and "bodytextword" not in json.dumps(rows)
+
+
 def test_the_helper_pops_the_real_gh_variable_and_runs_the_real_gh_by_its_path(guard, monkeypatch, world):
     seen = []
     monkeypatch.setattr(os, "execv", lambda path, argv: seen.append((path, argv, os.environ.get("ADE_REAL_GH"))))
@@ -360,3 +408,287 @@ def test_q117_shim_argv_never_expands_backticks_or_command_substitutions(world):
     # Direct `--body-file` on a doc whose example markers are properly fenced/inline still passes.
     assert run(world, "pr", "create", "--title", "t", "--body-file", "docs/code-review.md").returncode == 0
     assert len(calls(world)) == 4
+
+
+# ---- outward-write audit (2026-12-05, issue 1297 finding 7) ---------------------------------------------------
+
+
+def audit_rows(world):
+    path = world["tmp"] / ".local/state/djbclark-ade/gh-audit/writes.jsonl"
+    return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+@pytest.mark.parametrize("args", [
+    ["pr", "comment", "12", "--body", "secret-ish body text"],
+    ["issue", "create", "--title", "a title", "--body", "b"],
+    ["-R", "o/r", "pr", "merge", "12", "--squash"],
+    ["api", "-X", "PATCH", "repos/o/r/issues/1", "-f", "state=closed"],
+    ["api", "repos/o/r/issues/1/comments", "-f", "body=prose"],
+])
+def test_an_outward_write_gets_a_started_and_a_done_line_with_no_body_text(world, args):
+    r = run(world, *args)
+    assert r.returncode == 0, r.stderr
+    assert [c["argv"] for c in calls(world)] == [args]
+    rows = audit_rows(world)
+    assert [row["state"] for row in rows] == ["started", "done"]
+    assert rows[0]["id"] == rows[1]["id"]
+    text = (world["tmp"] / ".local/state/djbclark-ade/gh-audit/writes.jsonl").read_text()
+    for word in ("secret-ish", "a title", "prose", "closed"):
+        assert word not in text
+    assert (world["tmp"] / ".local/state/djbclark-ade/gh-audit/writes.jsonl").stat().st_mode & 0o077 == 0
+
+
+def test_a_failed_write_is_recorded_as_failed_and_its_exit_status_is_kept(world):
+    r = run(world, "pr", "comment", "9", "--body", "x", env_extra={"FAKE_EXIT": "5"})
+    assert r.returncode == 5
+    rows = audit_rows(world)
+    assert [row["state"] for row in rows] == ["started", "failed"] and rows[1]["exit"] == 5
+
+
+@pytest.mark.parametrize("args", [["pr", "view", "1"], ["issue", "list"], ["api", "repos/o/r/pulls/1"],
+                                  ["api", "-X", "GET", "repos/o/r/issues", "-f", "state=open"]])
+def test_a_read_is_not_audited(world, args):
+    assert run(world, *args).returncode == 0
+    assert audit_rows(world) == []
+
+
+def test_a_refused_write_is_recorded_as_refused_and_nothing_runs(world):
+    r = run(world, "pr", "comment", "1", "--body", APPROVE)
+    assert r.returncode == 4
+    assert calls(world) == []
+    assert [row["state"] for row in audit_rows(world)] == ["refused"]
+
+
+def test_an_audit_that_cannot_be_written_never_stops_the_write(world):
+    blocker = world["tmp"] / "not-a-dir"
+    blocker.write_text("")
+    r = run(world, "pr", "comment", "1", "--body", "x", env_extra={"ADE_GH_AUDIT_FILE": str(blocker / "w.jsonl")})
+    assert r.returncode == 0
+    assert [c["argv"] for c in calls(world)] == [["pr", "comment", "1", "--body", "x"]]
+
+
+def test_the_audit_can_be_turned_off(world):
+    assert run(world, "pr", "comment", "1", "--body", "x", env_extra={"ADE_GH_AUDIT": "0"}).returncode == 0
+    assert audit_rows(world) == [] and len(calls(world)) == 1
+
+
+@pytest.mark.parametrize("args,endpoint,target", [
+    (["api", "-f", "body=confidential/design notes", "repos/o/r/issues/1/comments"], "repos/o/r/issues/1/comments", None),
+    (["api", "--method", "PATCH", "-H", "Accept: x/y", "repos/o/r/pulls/2"], "repos/o/r/pulls/2", None),
+    (["api", "-XPOST", "--raw-field=title=a/b", "repos/o/r/issues"], "repos/o/r/issues", None),
+    (["pr", "comment", "--body", "42 and 7", "7"], None, "7"),
+    (["pr", "comment", "7", "--body", "42"], None, "7"),
+    (["issue", "close", "-c", "see/also", "#9"], None, "9"),
+    (["pr", "review", "-a", "12"], None, "12"),
+    (["pr", "review", "-r", "12", "-b", "fix 42"], None, "12"),
+    (["pr", "merge", "-s", "-d", "34"], None, "34"),
+    (["issue", "develop", "-c", "56"], None, "56"),                  # -c/-l are switches for `issue develop` (issue #1316)
+    (["issue", "develop", "-l", "56"], None, "56"),
+    (["pr", "create", "-a", "someone", "-t", "42"], None, None),
+])
+def test_flag_values_are_never_taken_for_the_endpoint_or_the_target(world, args, endpoint, target):
+    """Codex on PR 1307: a value given to a flag before the positional must not be logged as the endpoint or the target."""
+    assert run(world, *args).returncode == 0
+    rows = audit_rows(world)
+    assert [r["state"] for r in rows] == ["started", "done"]
+    if endpoint is not None:
+        assert rows[0]["endpoint"] == endpoint
+    else:
+        assert rows[0]["target"] == target
+    logged = json.dumps([[r.get(k) for k in ("sub", "verb", "endpoint", "target", "repo")] for r in rows])
+    for word in ("confidential", "Accept", "title=", "42", "see/also"):
+        assert word not in logged
+
+
+@pytest.mark.parametrize("sig", [2, 9, 15])
+def test_a_write_whose_gh_dies_of_a_signal_ends_the_caller_the_same_way(world, sig):
+    """Adversary reviews of PR 1307: a shell loop stops on ^C only when its child died of SIGINT, not when it exited 130; a gh killed
+    by SIGKILL must not read as 126 "cannot run" (a caller would retry a write that may have happened)."""
+    r = run(world, "pr", "close", "1", env_extra={"FAKE_SIGNAL": str(sig)})
+    assert r.returncode == -sig
+    rows = audit_rows(world)
+    assert [row["state"] for row in rows] == ["started", "failed"] and rows[1]["signal"] == sig
+
+
+def test_ctrl_c_stops_a_shell_loop_of_writes(world):
+    """^C reaches the whole foreground group; bash leaves the loop only when its child died of SIGINT (adversary, PR 1307)."""
+    import signal
+    import time
+    script = world["tmp"] / "loop.sh"
+    script.write_text(f'for n in 1 2 3; do "{SHIM}" pr close "$n"; done\necho loop-finished\n')
+    proc = subprocess.Popen(["bash", str(script)], cwd=world["work"], env={**world["env"], "FAKE_SLEEP": "5"},
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+    deadline = time.time() + 20
+    while not world["log"].exists() and time.time() < deadline:
+        time.sleep(0.05)
+    os.killpg(proc.pid, signal.SIGINT)
+    out, _ = proc.communicate(timeout=30)
+    assert "loop-finished" not in out
+    assert len(calls(world)) == 1
+
+
+@pytest.mark.parametrize("sig", ["SIGINT", "SIGTERM"])
+def test_a_signal_sent_to_the_waiter_alone_stops_gh(world, sig):
+    """Adversary re-review of PR 1307 (N2): `kill -INT <pid>` of the waiter alone must still stop the write, as it did with exec."""
+    import signal
+    import time
+    proc = subprocess.Popen([str(SHIM), "pr", "close", "1"], cwd=world["work"], env={**world["env"], "FAKE_SLEEP": "20"},
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+    deadline = time.time() + 20
+    while not world["log"].exists() and time.time() < deadline:
+        time.sleep(0.05)
+    started = time.time()
+    proc.send_signal(getattr(signal, sig))
+    proc.communicate(timeout=30)
+    assert time.time() - started < 10
+    assert proc.returncode == -getattr(signal, sig)
+    assert [row["state"] for row in audit_rows(world)] == ["started", "failed"]
+
+
+def test_a_removed_working_directory_never_stops_a_write(world, tmp_path):
+    """Adversary review of PR 1307: os.getcwd() failing must run gh, not return 126."""
+    gone = tmp_path / "gone"
+    gone.mkdir()
+    code = (f"import os, subprocess, sys; os.chdir({str(gone)!r}); os.rmdir({str(gone)!r}); "
+            f"sys.exit(subprocess.run([{str(SHIM)!r}, 'pr', 'merge', '5', '--squash']).returncode)")
+    r = subprocess.run([sys.executable, "-c", code], env=world["env"], capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr
+    assert [c["argv"] for c in calls(world)] == [["pr", "merge", "5", "--squash"]]
+
+
+@pytest.mark.parametrize("args,code", [
+    (["pr", "merge", "5", "--squash", "--body", APPROVE], 4),
+    (["pr", "revert", "5", "--body", APPROVE], 4),
+    (["pr", "comment", "5", "--body-file", "rel.md"], 4),      # a relative file cannot be read with no working directory
+    (["pr", "merge", "5", "--squash"], 0),
+])
+def test_a_removed_working_directory_still_judges_a_body(world, tmp_path, args, code):
+    """Issue #1310: `pr merge`/`pr revert` bodies are judged; with no cwd the marker is still found, and a plain merge still runs."""
+    gone = tmp_path / "gone"
+    gone.mkdir()
+    py = (f"import os, subprocess, sys; os.chdir({str(gone)!r}); os.rmdir({str(gone)!r}); "
+          f"sys.exit(subprocess.run([{str(SHIM)!r}, *sys.argv[1:]]).returncode)")
+    r = subprocess.run([sys.executable, "-c", py, *args], env=world["env"], capture_output=True, text=True, timeout=60)
+    assert r.returncode == code, r.stderr
+    assert bool(calls(world)) is (code == 0)
+
+
+@pytest.mark.parametrize("args,audited", [
+    (["pr", "new", "--title", "t", "--body", "b"], True),
+    (["issue", "new", "--title", "t", "--body", "b"], True),
+    (["pr", "revert", "12"], True),
+    (["api", "graphql", "-f", "query=query { viewer { login } }"], False),
+    (["api", "graphql", "-f", "query=mutation { addStar(input: {}) { clientMutationId } }"], True),
+    (["api", "graphql", "-F", "query=@q.graphql"], True),
+    (["api", "graphql", "-f", "query=# a note\nmutation { addStar(input: {}) { clientMutationId } }"], True),
+    (["api", "graphql", "-f", "query=fragment F on Issue { id } mutation M { x }"], True),
+    (["api", "graphql", "-f", "query=query A { a } mutation B { b }", "-f", "operationName=B"], True),
+    (["api", "graphql", "-f", "query=query { viewer { login } }  # read only"], False),
+    (["api", "graphql", "-f", 'query=query A { a(s: "#") } mutation M { b }', "-f", "operationName=M"], True),   # issue #1316
+    (["label", "create", "x", "--description", "api", "-X", "POST", "SOMETEXT"], False),
+    (["api", "-X=GET", "repos/o/r"], False),
+])
+def test_the_write_classifier_on_aliases_graphql_and_stray_words(world, args, audited):
+    assert run(world, *args).returncode == 0
+    assert bool(audit_rows(world)) is audited
+
+
+def test_a_write_with_a_value_flag_before_its_verb_is_judged(world):
+    """Issue #1323 item 7: `gh pr --subject x merge ...` is a merge to gh; the shim must judge it, not pass it as a read."""
+    r = run(world, "pr", "--subject", "x", "merge", "5", "--body", APPROVE)
+    assert r.returncode == 4 and calls(world) == []
+
+
+def test_a_ctrl_c_taken_around_the_mask_unblocks_the_signals_and_records_that_gh_never_ran(guard, monkeypatch, world):
+    """Issue #1323 item 4: a KeyboardInterrupt raised right after SIG_BLOCK used to escape with the signals still blocked, so the
+    helper exited 130 instead of dying of SIGINT; it must leave the mask as it found it and close the `started` line."""
+    import signal
+    real_mask = signal.pthread_sigmask
+    before = real_mask(signal.SIG_BLOCK, [])
+    fired = []
+
+    def audit_then_interrupt(path, rec):
+        ok = guard_audit(path, rec)
+        if not fired:
+            fired.append(True)
+            raise KeyboardInterrupt
+        return ok
+    guard_audit = guard.audit_line
+    monkeypatch.setattr(guard, "audit_line", audit_then_interrupt)
+    monkeypatch.setattr(os, "fork", lambda: pytest.fail("forked after the interrupt"))
+    log = world["tmp"] / "audit.jsonl"
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            guard.run_audited(str(world["bin"] / "gh"), ["pr", "close", "1"], log, {"sub": "pr", "verb": "close"})
+        assert real_mask(signal.SIG_BLOCK, []) == before
+    finally:
+        real_mask(signal.SIG_SETMASK, before)
+    rows = [json.loads(line) for line in log.read_text().splitlines()]
+    assert [r["state"] for r in rows] == ["started", "failed"] and rows[1]["ran"] is False
+
+
+def test_the_unaudited_fallback_gives_sigint_its_default_action_before_unmasking(guard, monkeypatch, world):
+    """Issue #1323 item 5: when the `started` line cannot be written, the fallback exec lifts the mask; a ^C held by it must kill
+    the helper as it would kill gh, not raise a KeyboardInterrupt traceback."""
+    import signal
+    seen = []
+    monkeypatch.setattr(guard, "audit_line", lambda path, rec: False)
+    monkeypatch.setattr(os, "execv", lambda path, argv: seen.append(signal.getsignal(signal.SIGINT)))
+    old = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        guard.run_audited(str(world["bin"] / "gh"), ["pr", "close", "1"], world["tmp"] / "a.jsonl", {"sub": "pr"})
+    except Exception:  # noqa: BLE001 - execv is a stub, so run_audited carries on past it; only the exec matters here
+        pass
+    finally:
+        signal.signal(signal.SIGINT, old)
+    assert seen and seen[0] is signal.SIG_DFL
+
+
+def test_a_ctrl_c_raised_from_inside_the_block_call_still_restores_the_callers_mask(guard, monkeypatch, world):
+    """Adversary review of the #1323 fix: CPython runs pending handlers right after `pthread_sigmask` blocks, so a ^C that came
+    just before it raises from inside that call with the signals already blocked; the caller's mask must still come back."""
+    import signal
+    real_mask = signal.pthread_sigmask
+    before = real_mask(signal.SIG_BLOCK, [])
+
+    def block_then_interrupt(how, sigs):
+        old = real_mask(how, sigs)
+        if how == signal.SIG_BLOCK and set(sigs) == set(guard.FORWARDED):
+            raise KeyboardInterrupt
+        return old
+    monkeypatch.setattr(signal, "pthread_sigmask", block_then_interrupt)
+    log = world["tmp"] / "audit.jsonl"
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            guard.run_audited(str(world["bin"] / "gh"), ["pr", "close", "1"], log, {"sub": "pr", "verb": "close"})
+        assert real_mask(signal.SIG_BLOCK, []) == before
+    finally:
+        real_mask(signal.SIG_SETMASK, before)
+    assert not log.exists()
+
+
+@pytest.mark.parametrize("args,verb", [
+    (["pr", "--squash", "5", "merge"], "merge"),
+    (["pr", "-d", "5", "merge"], "merge"),
+    (["issue", "--edit-last", "5", "comment"], "comment"),
+    (["--squash", "5", "pr", "merge"], "merge"),
+])
+def test_a_switch_before_the_verb_does_not_hide_a_write_from_the_audit(world, args, verb):
+    """Adversary review of the #1323 fix: cobra takes any flag before the verb as taking the next word, so `gh pr --squash 5 merge`
+    merges #5; the audit must record it like any other write."""
+    assert run(world, *args).returncode == 0
+    rows = audit_rows(world)
+    assert [r["state"] for r in rows] == ["started", "done"] and rows[0]["verb"] == verb and rows[0]["target"] == "5"
+
+
+@pytest.mark.parametrize("args", [
+    ["pr", "", "comment", "5", "--body", APPROVE],
+    ["", "pr", "comment", "5", "--body", APPROVE],
+    ["pr", "-", "comment", "5", "--body", APPROVE],
+])
+def test_an_empty_word_before_the_verb_does_not_hide_a_write(world, args):
+    """Adversary re-review of the #1323 fix: cobra skips an empty word and a bare `-` when it looks for the group and verb, so
+    `gh pr "" comment ...` comments; the shim must judge it (and audit it) rather than pass it as a read."""
+    r = run(world, *args)
+    assert r.returncode == 4 and calls(world) == []
+    assert [row["state"] for row in audit_rows(world)] == ["refused"]

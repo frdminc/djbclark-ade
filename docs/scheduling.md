@@ -56,12 +56,25 @@ Checked-in ADE jobs under `config/launchd/` include `com.djbclark.deadline-sweep
 `launchd/com.djbclark.load-watch.plist` is also inventoried (S4b).
 ```
 
+`com.djbclark.aiuse-sample` (2026-12-17, Linux only) runs `aiuse sample` every 180 s so the quota snapshot that
+`bin/route_agent.py` reads stays fresh on a Linux lead host; a Mac gets the same job from site-public's `site_agents`
+role. Install: `ade-sched install config/launchd/com.djbclark.aiuse-sample.plist --set __STATE__=$HOME/.local/state/aiuse`.
+The router reads a snapshot older than 25 min (`STALE_SOFT`) as stale, and aiuse's default sampling is hourly when
+idle, so a lead host also sets `[sampling] idle_interval` and `active_interval` to 1200 in `~/.config/aiuse/config.toml`.
+
+`com.djbclark.ade-queue-age` (2026-12-17, Mac and Linux, operator `/steps`) runs `bin/ade-queue-age --notify` every 300 s
+through `ade-job-run`: it tells the registered watcher once about each new aged or held peer message on this host (else
+hermes-ping), never the message text ([queue-age.md](queue-age.md)). Exit 1 means findings, not a failure; the exit codes are unchanged, so a systemd user unit shows `failed` (and journals `Failed with result 'exit-code'`) after every run that has findings, which is expected: nothing pages on a failed `--user` unit and the timer keeps firing. The job log is in `~/.local/state/djbclark-ade/queue-age-job/run.log`, apart from the tool's own 0700 state directory `queue-age/`. Installed on every Mac and Linux host that runs reconcile, by
+`ade-sched reconcile --yes` from `config/ade.toml [install.jobs]`; `--origin queue-age` is added once a fork build with
+`frdminc/paseo#35` runs.
+
 ### Five-minute agent sweep on macOS
 
 [`launchd/com.djbclark.ade-agent-sweep.plist`](../launchd/com.djbclark.ade-agent-sweep.plist)
 uses `ade-job-run` and `StartInterval=300` to run [`bin/ade-agent-sweep`](../bin/ade-agent-sweep).
-Each tick runs `ade-supervisor-scan`, `ade-progress scan --yes`, and
-`ade-subagent-stalls --notify` in that order. Each step gets up to 180 seconds.
+Each tick runs `ade-supervisor-scan`, `ade-progress scan --yes`,
+`ade-subagent-stalls --notify`, and `ade-lead-of check --notify` (a stale repo-lead record with a live lead the
+record does not name, one `hermes-ping` per record, never an idle repo or an unresolvable lead; [self-session C0c](self-session.md)) in that order. Each step gets up to 180 seconds.
 A failed, unstartable, or timed-out step is logged, and the sweep continues. A nonzero
 child exit makes the sweep exit 1, including the stalls scanner's exit 1 when stalls exist.
 Each monitor keeps its existing state. The sweep defaults `ADE_PASEO_CACHE_TTL` to `10` for
@@ -325,7 +338,7 @@ Remove: `bin/ade-sched uninstall com.djbclark.ade-helper-prune`.
 - **Paseo** (`kind=paseo`, ADE-owned, expected): reconcile plans create when the label is absent,
   adopts the ledger when live without ownership, skips when live+ledger match, and deletes only
   ledger-owned retired/dropped rows. Missing `--mode` or create fields (schedule, provider, cwd,
-  prompt; timezone from inventory or `ADE_TIMEZONE`) blocks. Foreign/unknown paseo schedules are
+  prompt; timezone from inventory, `ADE_TIMEZONE`, or the host's own zone from `TZ` or the `/etc/localtime` symlink) blocks. Foreign/unknown paseo schedules are
   never unloaded without ledger authority. Injectable `paseo_run` (same pattern as
   `paseo_schedule_names`).
 - Dependency/site services stay report-only. Host write backends are complete for S4b
@@ -398,7 +411,7 @@ paseo schedule delete --name NAME
 
 (`delete --name` matches create's `--name`; shape fixed here when the live CLI was unavailable.)
 Always pass an explicit `--mode` (`auto` for Claude, `auto-review` for Codex). Model id is the
-operator's pick (`provider` in inventory); timezone is inventory `timezone=` or `ADE_TIMEZONE`
+operator's pick (`provider` in inventory); timezone is inventory `timezone=`, else `ADE_TIMEZONE`, else the host's own IANA zone: `TZ` if set, else the `/etc/localtime` symlink, read one hop first and then fully resolved (2026-12-17: a fresh Mac blocked on it; no `/etc/localtime` at all means `UTC`, libc's default and NixOS's when `time.timeZone` is unset; an empty `TZ` means `UTC` and a `TZ` path that is a symlink is read like `/etc/localtime`; a POSIX `TZ` rule, a copied file, a dangling link, a directory or a `posix/`/`right/` zone still blocks)
 (Mac IANA: `readlink /etc/localtime | sed 's|.*/zoneinfo/||'`). Unchosen optionals stay quiet.
 
 **context-budget** (C69, hard; nightly) — inventory-driven; equivalent manual create:
@@ -532,8 +545,9 @@ crontab; fetch it at run time with `sudo-secretspec get`); a relative program; a
 
 Files are written atomically (a temp file beside, then `os.replace`) with mode 0600. The crontab is never rewritten from a
 bad read: `crontab -l` exit 1 with "no crontab" on stderr means empty; any other failure is exit 1 and nothing is written.
-Foreign crontab lines and other labels' blocks are kept; installing twice leaves one block. A systemd install removes a
-cron block of the same label; a systemd job that loses its schedule has its old timer disabled and removed.
+Foreign crontab lines and other labels' blocks are kept; installing twice leaves one block. The low-level systemd `install` removes a
+cron block of the same label; the native admission install (`install_systemd_native`) never writes the crontab and defers
+instead (see "Native systemd admission"). A systemd job that loses its schedule has its old timer disabled and removed.
 
 **Worktree guard.** When `__ADE__` defaulted to the checkout ade_sched.py lives in and that checkout is a linked git
 worktree (its `.git` file names a gitdir with a `commondir`), install refuses with exit 2 unless `--ade` / `ade=` is given;
@@ -637,7 +651,7 @@ evidence must prove all launch paths participate, per-job activity is idle,
 and future triggers are safely drained. Busy/unknown jobs and the updater's own
 running service defer without stopping work. A fleet idle snapshot is insufficient.
 Before 2026-11-12 no native adapter existed and production deferred every install and removal; the launchd adapter below
-is the first.
+is the first, and the systemd adapter (2026-12-17) admits the absent-job case.
 
 ### Native Paseo admission (2026-11-17)
 
@@ -706,6 +720,8 @@ non-blocking `flock` on `<lock dir>/LABEL.lock` and keeps it for the whole run (
 inherited by the exec'd command, so it lives as long as the command; a child started with `close_fds=True` does not inherit it). If it cannot, because
 reconcile holds the lock exclusively, it logs one line to the job's stderr and exits 0 without running the command (launchd
 tries again on its own schedule). If the lock cannot be used for any other reason the command is not run (exit 75).
+
+**Exception (2026-12-17): `com.djbclark.aiuse-sample`.** The Linux-only sampler job (`config/launchd/com.djbclark.aiuse-sample.plist`, added by #1506) is not wrapper-routed: its `ProgramArguments` run `__HOME__/.local/bin/aiuse sample` directly, with no `ade-job-run`, no `--lock-dir` and so no admission lock (unlike `config/launchd/com.djbclark.pr-policy.plist`, which starts with the wrapper). `config/ade.toml [install.jobs]` states no reason for skipping it. What the files show is that the job mirrors aiuse's own Mac launchd job (`frdminc/aiuse` `packaging/launchd/com.djbclark.aiuse.plist`, the same direct `aiuse sample` every 180 s), so it is a plain third-party sampler rather than an ADE command; the admission rules below (shared run lock, loaded-job proof, `migrate-wrapper`) do not cover it.
 
 For a **loaded** job, `launchd_admission(wrapped=...)` admits a reload or a removal only when all of these hold, each read
 at admission: (a) the INSTALLED plist bytes parse and route every launch through the wrapper (`ProgramArguments` is
@@ -818,8 +834,10 @@ device, socket, directory or symlink to one is listed with source `non-regular`:
 omits it, so a missing job is still reported missing) and `scan_live` adds one note per entry, which `reconcile` and `diff`
 print as a report line; nothing is ever unloaded for it.
 
-**systemd, cron and paseo keep the conservative default** (installs and removals defer, exit 6): no adapter proves their
-launch paths yet. A paseo step on a launchd host also keeps it, and so does `--no-activate` (the adapter needs `launchctl`).
+**cron and paseo keep the conservative default** (installs and removals defer, exit 6): no adapter proves their
+launch paths yet. **systemd** has a narrower adapter (installs of an absent job only; reload, replace and removal still
+defer): see "Native systemd admission (2026-12-17)" below. A paseo step on a launchd host also keeps the default, and so
+does `--no-activate` (the adapters need an activating backend).
 Direct low-level `install`/`uninstall` are outside this contract; callers must not treat those paths as proof of global
 admission.
 
@@ -842,3 +860,60 @@ or removal, including same-label changes. The old ownership record stays intact.
 Automatic migration remains unavailable until an old-backend adapter can drain,
 verify absence (distinguishing unknown from absent), and only then install the
 new backend. No fallback to cron is introduced for unavailable user managers.
+
+### Native systemd admission (2026-12-17)
+
+Until this adapter, `ade-sched reconcile --yes` and `ade-install apply --yes` on Linux/systemd returned exit 6 with
+`shared admission incomplete; launch paths do not all participate` for **every** absent job (vps-hub, 2026-12-17: deadline-sweep,
+pr-policy, ade-update-check, harden-check, keys-check, ade-progress, ade-tool-updates), so only a low-level
+`bin/ade-sched install PLIST --set ... --ade DIR` could create one. With `native_admission=True`, the **systemd** backend
+(activation on) now installs `systemd_admission` as the `admission` callback and routes installs through
+`install_systemd_native`, so one command converges a host to `config/ade.toml [install.jobs]`. An explicit `admission`
+argument still wins, and no environment variable or CLI flag selects or bypasses the native path. Cron keeps the
+conservative default.
+
+Like launchd, only the write that cannot kill or overwrite is admitted (case 1 of the launchd list: the **absent job**):
+
+1. **Admitted**: an `install` step where neither `LABEL.service` nor `LABEL.timer` exists in the user unit directory
+   (`os.path.lexists`: not even a dangling symlink) **and** `systemctl --user show --no-pager UNIT -p LoadState -p
+   ActiveState` reports `LoadState=not-found`, `ActiveState=inactive` for both units. Both queries are read-only.
+2. **Fail closed**: any other answer defers untouched (a unit loaded from another directory, masked, active) and so does
+   any failure of the query itself: no `systemctl`, a timeout, output missing a field, or an unreachable user bus.
+3. **Reload, replace and remove defer** exactly as on launchd (exit 6, `jobs-deferred.json`): an installed job whose
+   units drifted, an installed but inactive timer, a rename or a retirement. An unlink or `os.replace` cannot be
+   compare-and-swap against another writer, and a restart of a running timer or service is not paid-work-safe.
+   Adoption of matching units stays a ledger-only record with no admission.
+4. **A cron trigger of the label defers** (the migration rule above: a cron-to-systemd move needs a drain of the old
+   backend, which no adapter does). When a `crontab` binary exists the adapter runs the read-only `crontab -l` and defers
+   (`cron trigger of LABEL exists; backend migration needs a drain`) if an `ade-sched:LABEL` block, or a BEGIN line
+   without its END, is there. `crontab -l` rc 1 with "no crontab" means empty; any other failure defers (fail closed). No
+   `crontab` binary means no cron trigger to find: that depends on `PATH` (or `ADE_SCHED_CRONTAB`) at reconcile time, so a
+   reconcile run with a `PATH` that lacks `crontab` cannot see a block an earlier install wrote. The crontab is never written.
+
+**The write.** `install_systemd_native` takes the label's exclusive writer lock without waiting (a run or another ADE
+writer holding it is a defer, never a wait), re-checks that both unit paths are still absent, creates each unit with
+`create_exclusive_fd` (an `O_EXCL` temp file hard-linked to the target, never `os.replace`; mode 0600; it returns the open descriptor), then runs the same
+activation as `install` (`daemon-reload`, `enable`, `restart`). It re-reads the crontab read-only under the writer lock
+and, as well, the shared crontab lock (taken after the writer lock; nothing takes them in the reverse order, so a low-level
+cron install cannot add a block between the re-check and the creates) and defers on a cron block of the label (item 4). If
+that lock file cannot be made or opened (`OSError`), the install defers too (nothing is written yet). It
+never writes the crontab, so it cannot migrate a job from cron. The
+linger gate and the linked-worktree guard of `install` apply unchanged. If a unit path appeared since admission, nothing
+is overwritten: a unit this call already created (if any) is unlinked again only if `lstat(path)` still names the inode of the
+descriptor this call keeps open for it (`fstat(fd)`, `st_dev`/`st_ino`). The open descriptor keeps the inode allocated, so
+a file another writer created in its place cannot share its number (ext4 and xfs reuse freed numbers at once) and is left
+alone. The check and the unlink are two syscalls, so a swap inside that gap is not excluded. The pending ledger intent is rolled back
+and the step defers. If activation fails, the step is `failed` with **no** `disable`, `stop` or unlink: the created
+files stay and are named in the failure, and the next reconcile sees them as an installed job (case 3 above).
+
+**User bus environment.** `systemctl --user` needs `XDG_RUNTIME_DIR` and a systemd user bus. `detect` already runs every
+systemctl call (probe, admission query, activation, status) through `systemd_env`, which sets
+`XDG_RUNTIME_DIR=/run/user/UID` when it is unset and `/run/user/UID/bus` exists. It now also **replaces**
+`DBUS_SESSION_BUS_ADDRESS` with `unix:path=/run/user/UID/bus` in that case (before, an inherited address survived through
+`setdefault`): without `XDG_RUNTIME_DIR`, `systemctl --user` falls back to that address, and an agent tool's own
+non-systemd bus gives `Process org.freedesktop.systemd1 exited with status 1` (seen on vps-hub, 2026-12-17). A caller that
+already has `XDG_RUNTIME_DIR` is left alone.
+
+**Not covered.** A unit another writer creates between the `show` query and the exclusive create (the create re-checks
+under the writer lock and defers), and a writer outside ADE that enables a unit after the files are created.
+Tests: `tests/test_ade_sched_systemd_admission.py` (a fake `systemctl` backed by marker files).

@@ -169,9 +169,8 @@ alive and is not the handoff's author):
    session-guard and usage-auto-resume plugins (2026-11-06); there is no
    resume CLI to invent.
 3. If the work is unfinished and the agent id still exists, message it with
-   `paseo send <id> --prompt "…" --json --no-wait` (never `--behavior steer`
-   on an idle agent, `~/CLAUDE.md` item 4; ask for
-   `ack <your id>` when delivery matters). If the agent is gone, re-launch with
+   `paseo send <id> --prompt "…" --json --no-wait --behavior queue`
+   (ask for `ack <your id>` when delivery matters). If the agent is gone, re-launch with
    `paseo run` under a **new** `ade.name` / brief, never a shim `resume`.
    Otherwise start any handoff-supplied waiter command as **its own
    `run_in_background` Bash call**, one per job, then carry on with the resume

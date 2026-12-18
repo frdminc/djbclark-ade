@@ -62,6 +62,26 @@ runtime paths are unchanged by this foundation.
    `paseo-local-upgrade`. Verify desktop/CLI/daemon/plugin identities together,
    constrain future and staged upstream installers, preserve quiescence and the
    separately required initial cutover/daemon-interruption authorization.
+   Before accepting each upgraded host, run plugin commands as that host's
+   daemon/service account with `PASEO_HOME` bound to the daemon's effective
+   `data_root` read from its running supervisor; unset inherited `PASEO_HOST`
+   and `PASEO_AGENT_ID` so the CLI cannot select a different profile. Inventory
+   every installed plugin with `paseo plugin ls --json` and
+   `paseo plugin update --all --check --json`.
+   Run `ade-tool-updates --only 30-paseo-plugins --dry-run`, then
+   `ade-tool-updates --only 30-paseo-plugins` after daemon readiness. This updates
+   non-fork remote plugins; it deliberately does not install a fork's unreviewed
+   default-branch tip. For each installed Paseo plugin mapped to a fork in
+   `config/forks.toml`, record its source and revision, select its latest
+   qualified version on the configured channel, and update through the fork's
+   reviewed install path. For directory
+   plugins, record the owning source/snapshot identity and verify it is current
+   through that owner's deployment path. Recheck the complete inventory and hold
+   the host if any plugin remains stale, errors, or has no verifiable owner or
+   target. A skipped fork or directory plugin is not a passing update result.
+   On `mac`, require `vitals` at least `1.3.1` and a no-update result from
+   `paseo plugin update vitals --check --json`; the desktop upgrade alone cannot
+   advance it. Record per-host plugin receipts beside the runtime identity check.
 6. **CFEngine/libntech:** coordinate with its lead, consume the existing tendcf
    overlay, inventory shipped changes outside it, test the coupled dependency
    closure, preserve strict JSON/embedded NUL/backslash/Mustache/CMDB guarantees

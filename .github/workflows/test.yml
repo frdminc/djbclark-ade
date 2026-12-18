@@ -62,7 +62,9 @@ jobs:
   pytest-linux:
     if: ${{ github.event.inputs.context_only != 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # 2026-12-07: the 21k-test suite passed in 44m41s on one runner. Other
+    # runners reached 99–100% before the 45-minute job cap canceled them.
+    timeout-minutes: 60
 
     steps:
       # fetch-depth 0 so we can diff against the PR base / push before SHA for the
@@ -72,8 +74,13 @@ jobs:
         with:
           fetch-depth: 0
 
-      # Keep the job name pytest-linux always green on docs/changelog-only changes so
-      # required checks stay satisfied without a ruleset edit. context-policy still runs.
+      # Reject unstamped PR fragments before installing tools, including when
+      # the suite selector would normally skip a changelog-only change.
+      - name: Validate changelog fragments
+        run: python3 bin/changelog-fold --check
+
+      # Keep pytest-linux reporting on docs/changelog-only changes so valid ones
+      # satisfy required checks without a ruleset edit. context-policy still runs.
       # Allowlist: CHANGELOG.md, changelog.d/**, docs/** — see docs/ci-notes.md.
       - name: Decide whether the full suite is required
         id: suite
@@ -156,6 +163,21 @@ jobs:
         with:
           node-version: 24
 
+      # actions/setup-node installs under /opt/hostedtoolcache (0777 on GitHub-hosted
+      # ubuntu-latest runners) and Debian/Ubuntu /usr/local/bin is 2775 root:staff,
+      # both of which bin/ade_sign.py's fail-closed ancestor check intentionally rejects.
+      # Install the verified Node 24 binary into root-owned /usr/bin/node (0755 under
+      # 0755 /usr/bin) so resolve_trusted_node() succeeds without relaxing directory checks.
+      - name: Expose trusted Node 24 binary for signing tests
+        if: steps.suite.outputs.needed == 'true'
+        run: |
+          set -eu
+          node_src="$(command -v node)"
+          sudo install -m 0755 -o root -g root "$node_src" /usr/bin/node
+          /usr/bin/node -p "process.versions.node"
+          /usr/bin/node --test lib/ade-sign/test/ade_sign.test.js
+          python3 -c 'import sys; sys.path.insert(0, "bin"); import ade_sign; print("trusted node:", ade_sign.resolve_trusted_node())'
+
       - name: Prepare CI-only CJS fixture compiler
         if: steps.suite.outputs.needed == 'true'
         timeout-minutes: 10
@@ -194,6 +216,11 @@ jobs:
           repo: ${{ github.workspace }}
       - name: Roster generation succeeds (stored rows are published separately)
         run: python3 bin/ade-roster > /dev/null
+
+      # docs/queue.md is generated from docs/queue.d/ (docs/parallel-dev.md section III). This runs here, not only in
+      # pytest-linux, because a docs-only diff short-circuits that job.
+      - name: Queue fragments are valid and docs/queue.md is what they render
+        run: python3 bin/ade-queue build --check
 
       # S6 (2026-11-12): the hardening policy is valid on every change, and the
       # observe-only drift report is printed for the operator. Read-only: no

@@ -17,7 +17,7 @@ Canonical copy: `~/src/djbclark-ade/skills/retro/` (git: `~/src/djbclark-ade`). 
 3. Write a short retrospective with these headings, each item labelled per standing order 5 (`A1`, `A2`, ...):
    - **What shipped**: grouped by theme, each with its PR number.
    - **What recurred**: the same failure, conflict or review finding in more than one PR or handoff.
-   - **What to queue**: concrete items for `docs/queue.md` (check it first so nothing is duplicated).
+   - **What to queue**: concrete items for `docs/queue.md` (check it first so nothing is duplicated; add one with `bin/ade-queue new`, since the file is generated from `docs/queue.d/`).
    - **Instruction-file rules worth adding**: only rules a recurring problem justifies, each naming the file it belongs in.
 4. Optionally format the result with the `report` skill.
 

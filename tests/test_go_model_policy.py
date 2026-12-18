@@ -20,7 +20,29 @@ def test_economical_luna_is_not_gated_just_for_a_lower_monthly_allotment():
     assert policy.refusal("opencode-go/gpt-6-luna", timeout=1800) is None
 
 
-@pytest.mark.parametrize("model", ["grok-4.7", "kimi-k3", "deepseek-v4-pro", "glm-5.3", "kimi-k2.7-code"])
+def test_high_allowance_go_workhorses_are_routine():
+    for model in ("hy4-flash", "hy4", "glm-5.3", "glm-5.3-flash", "mimo-v2.6-flash"):
+        assert policy.classification("opencode-go/" + model) == "routine"
+        assert policy.refusal("opencode-go/" + model, timeout=1800) is None
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "grok-4.7",
+        "kimi-k3",
+        "kimi-k3.1-pro",
+        "deepseek-v4-pro",
+        "kimi-k2.7-code",
+        "minimax-m4",
+        "glm-5.4",
+        "qwen4-max",
+        "step-5",
+        "gemini-4-argon",
+        "mimo-v2.6-pro",
+        "hy4-preview",
+    ],
+)
 def test_known_costly_models_require_explicit_advice(model):
     assert "advisory-only" in policy.refusal("opencode-go/" + model, timeout=600)
 

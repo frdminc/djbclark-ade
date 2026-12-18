@@ -1,0 +1,6 @@
+---
+id: 68
+status: open
+order: 13
+---
+**Quota-probe freshness, not acceptance of stale quota** (operator via PR-Radar lead, 2026-11-17): diagnose why `antigravity/gemini` (formerly `antigravity/gemini_argon`, retired and removed 2026-11-30) and `pi/codex_api` observations miss their effective freshness windows; make the existing refresh path reliable and observable with per-family last attempt/success/authoritative observation, bounded retries and owner notification, preserving healthy pools and current fail-closed routing. Distinguish a stalled subscription probe from stale authoritative cash: a fresh Costs fetch cannot renew an old console balance or establish account funding. Inspect the existing runtime/source and `pi-stale-continuity-design` before adding anything; no recurring model polling, no stale flag flip, no routing/acceptance bypass or replacement controller. The operator floated a 20-minute freshness limit but has not selected it; retain current limits while measuring cadence/jitter/consumption, then review per-family age limits and stricter near-floor/canary or metered-pool requirements separately. Credential-backed repair remains gated on genuinely green managed-credential preflight; source-only investigation can continue.

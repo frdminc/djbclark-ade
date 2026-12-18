@@ -276,7 +276,7 @@ def test_other_leads_workers_and_leads_untouched(env):
     r = env.run(apply=True)
     assert r.returncode == 0, r.stderr
     sent = [c for c in env.calls() if c[0] == "send"]
-    assert not any(c[3].startswith(("00000002", OTHER_LEAD[:8])) for c in sent)
+    assert not any(c[5].startswith(("00000002", OTHER_LEAD[:8])) for c in sent)
     assert not [c for c in env.calls() if c[:2] == ["agent", "archive"]]
 
 
@@ -286,8 +286,8 @@ def test_send_idle_only_once_per_hour_never_steer(env):
     env.agent("00000003-0000-0000-0000-000000000000", W_USER, "asks", text="Which one?")  # waits on the operator: nothing
     assert env.run(apply=True).returncode == 0
     sends = [c for c in env.calls() if c[0] == "send"]
-    assert len(sends) == 1 and sends[0][:3] == ["send", "--json", "--no-wait"] and "--behavior" not in sends[0]
-    assert sends[0][3] == "00000001-0000-0000-0000-000000000000"
+    assert len(sends) == 1 and sends[0][:5] == ["send", "--json", "--no-wait", "--behavior", "queue"]
+    assert sends[0][5] == "00000001-0000-0000-0000-000000000000"
     text = sends[0][sends[0].index("--prompt") + 1]
     assert f"ack {LEAD}" in text and "ack 0000" not in text
     env.calls_path.unlink()

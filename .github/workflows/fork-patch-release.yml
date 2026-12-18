@@ -1,0 +1,72 @@
+name: Fork patch release
+on:
+  schedule:
+    - cron: "17 13 * * *"
+  workflow_dispatch:
+    inputs:
+      component:
+        description: paseo, baton, pr-radar, session-recovery, or all
+        required: false
+        default: all
+        type: string
+permissions:
+  contents: read
+jobs:
+  patch:
+    # The private key is an environment secret. The fork-sync environment must
+    # allow only the default branch, matching merge-gate. A dispatched ref can
+    # replace this file, but it cannot read that secret from any other ref.
+    # The condition and the checkout ref below are for the default-branch file.
+    environment: fork-sync
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the default branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - name: Mint a fresh fork-sync App token
+        id: app-token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ vars.FORK_SYNC_APP_CLIENT_ID }}
+          private-key: ${{ secrets.FORK_SYNC_APP_PRIVATE_KEY }}
+          owner: frdminc
+          repositories: |
+            paseo
+            paseo-baton
+            paseo-plugins-omercnet
+            paseo-session-recovery
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Open patch pull requests and arm auto-merge
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          COMPONENT: ${{ github.event.inputs.component || 'all' }}
+        shell: bash
+        run: |
+          set -eu
+          case "${COMPONENT}" in
+            all) ids="paseo baton pr-radar session-recovery" ;;
+            paseo|baton|pr-radar|session-recovery) ids="${COMPONENT}" ;;
+            *)
+              printf '%s\n' '{"status":"held","reason":"patch_component_not_enrolled","authorized":false}'
+              exit 1
+              ;;
+          esac
+          unset GITHUB_TOKEN || true
+          export ADE_FORK_APP_TOKEN_CI=1
+          gh auth setup-git
+          rc=0
+          for id in ${ids}; do
+            fork_url="$(python3 -c 'import sys; sys.path.insert(0, "bin"); from ade_forks import load_policy; print({r["id"]: r["fork"] for r in load_policy()}[sys.argv[1]])' "${id}")"
+            work="$(mktemp -d)"
+            git clone --no-tags "${fork_url}" "${work}"
+            git -C "${work}" config user.name ade-fork-sync
+            git -C "${work}" config user.email ade-fork-sync@users.noreply.github.com
+            if ! bin/ade-fork-sync patch --id "${id}" --workspace "${work}"; then
+              rc=1
+            fi
+          done
+          exit "${rc}"

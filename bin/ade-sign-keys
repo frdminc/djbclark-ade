@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+"""ade-sign-keys — manage the item-24 public-key registries (no private-key import/export).
+
+Subcommands:
+  list    List all registered public keys (static TOML + dynamic session SQLite)
+  add     Register a canonical SPKI PEM public key (static store requires --confirm)
+  revoke  Revoke a key_id explicitly (static store requires --confirm)
+  keygen  Generate a local Ed25519 keypair to 0600 private and public files (no-clobber)
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ade_sign
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="ade-sign-keys", description=__doc__)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("list", help="List registered public keys")
+
+    s_add = sub.add_parser("add", help="Register a canonical SPKI PEM public key")
+    s_add.add_argument("--key-id", required=True)
+    s_add.add_argument("--from-id", required=True, help="Owner sender id")
+    s_add.add_argument("--owner-type", choices=ade_sign.ALLOWED_OWNER_TYPES, default=None)
+    s_add.add_argument("--provenance", choices=ade_sign.ALLOWED_PROVENANCE, required=True)
+    s_add.add_argument("--pubkey-file", type=Path, required=True)
+    s_add.add_argument("--expires", required=True, help="UTC ISO-8601 expiry (YYYY-MM-DDTHH:MM:SSZ)")
+    s_add.add_argument("--store", choices=("static", "session"), default="static")
+    s_add.add_argument("--confirm", action="store_true", help="Operator confirmation required for static store writes")
+
+    s_rev = sub.add_parser("revoke", help="Revoke a registered key_id")
+    s_rev.add_argument("--key-id", required=True)
+    s_rev.add_argument("--confirm", action="store_true", help="Operator confirmation required for static store revokes")
+
+    s_kg = sub.add_parser("keygen", help="Generate an Ed25519 keypair locally to no-clobber files")
+    s_kg.add_argument("--private-out", type=Path, required=True, help="Destination 0600 private PEM path")
+    s_kg.add_argument("--public-out", type=Path, required=True, help="Destination public PEM path")
+
+    a = p.parse_args(argv)
+    try:
+        if a.cmd == "list":
+            return ade_sign.emit_json({"ok": True, "keys": ade_sign.list_keys()}, 0)
+
+        if a.cmd == "add":
+            if a.store == "static" and not a.confirm:
+                return ade_sign.emit_json(
+                    {
+                        "ok": False,
+                        "failure_class": "key",
+                        "reason": "static key registry mutation requires --confirm",
+                    },
+                    2,
+                )
+            owner_type = a.owner_type or ("operator" if a.provenance == "operator" else "agent")
+            pubkey_text = ade_sign._read_regular_nofollow(a.pubkey_file, failure_class="key")
+            rec = ade_sign.add_key(
+                key_id=a.key_id,
+                owner_type=owner_type,
+                owner_id=a.from_id,
+                provenance=a.provenance,
+                public_key=pubkey_text,
+                expires=a.expires,
+                store=a.store,
+            )
+            return ade_sign.emit_json(
+                {
+                    "ok": True,
+                    "key": {
+                        "key_id": rec.key_id,
+                        "owner_type": rec.owner_type,
+                        "owner_id": rec.owner_id,
+                        "provenance": rec.provenance,
+                        "created": rec.created,
+                        "expires": rec.expires,
+                        "revoked": rec.revoked,
+                        "source": rec.source,
+                    },
+                },
+                0,
+            )
+
+        if a.cmd == "revoke":
+            existing = ade_sign.lookup_key(a.key_id)
+            if existing.source == "static" and not a.confirm:
+                return ade_sign.emit_json(
+                    {
+                        "ok": False,
+                        "failure_class": "key",
+                        "reason": "static key revocation requires --confirm",
+                    },
+                    2,
+                )
+            rec = ade_sign.revoke_key(a.key_id)
+            return ade_sign.emit_json(
+                {"ok": True, "key_id": rec.key_id, "revoked": rec.revoked, "source": rec.source},
+                0,
+            )
+
+        if a.cmd == "keygen":
+            if a.private_out.resolve() == a.public_out.resolve():
+                return ade_sign.emit_json(
+                    {"ok": False, "failure_class": "key", "reason": "private and public destinations must differ"},
+                    2,
+                )
+            kp = ade_sign.generate_keypair()
+            try:
+                ade_sign._create_exclusive_private(a.private_out, kp["private_key_pem"], failure_class="key")
+            except OSError as exc:
+                raise ade_sign.SignError("key", "failed to write private key") from exc
+            try:
+                ade_sign._create_exclusive_private(a.public_out, kp["public_key_pem"], failure_class="key")
+            except Exception as exc:
+                try:
+                    os.unlink(a.private_out)
+                except OSError:
+                    pass
+                if isinstance(exc, ade_sign.SignError):
+                    raise
+                raise ade_sign.SignError("key", "failed to write public key") from exc
+            return ade_sign.emit_json(
+                {
+                    "ok": True,
+                    "private_out": str(a.private_out),
+                    "public_out": str(a.public_out),
+                    "public_key_b64": kp["public_key_b64"],
+                },
+                0,
+            )
+    except ade_sign.SignError as exc:
+        return ade_sign.emit_json({"ok": False, "failure_class": exc.failure_class, "reason": exc.message}, 1)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

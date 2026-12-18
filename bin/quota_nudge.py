@@ -81,6 +81,31 @@ def save_profile(pool, name=None, until=None, path=None):
             os.unlink(tmp)
 
 
+def _num(x):
+    return type(x) in (int, float) and math.isfinite(x)
+
+
+def derived_limits(info, defaults):
+    """Per-account (critical_left, conserve_left) from the account's price-scaled aiuse floor, or None.
+
+    A wrap-up/handoff costs roughly fixed ABSOLUTE tokens, so the percent remaining that must trigger it scales with
+    the plan: aiuse's `floor_percent` is clamp(reserve_usd / monthly_price * 100, 2, 20) (the $10 reserve is 5% of a
+    $200 Max 20x and 20% of a $20 Pro). critical = floor * `critical_floor_multiple`, conserve = floor *
+    `conserve_floor_multiple` (both set in `[thresholds]`; absent or invalid means no derivation). None when the pool
+    reports no usable `floor_percent`, so the global `critical_left`/`conserve_left` stay the fallback."""
+    floor = info.get("floor_percent")
+    cmul, smul = defaults.get("critical_floor_multiple"), defaults.get("conserve_floor_multiple")
+    if not (_num(floor) and 0 < floor <= 100 and _num(cmul) and _num(smul) and 0 < cmul < smul):
+        return None
+    critical, conserve = min(floor * cmul, 100.0), min(floor * smul, 100.0)
+    return (critical, conserve) if 0 <= critical < conserve <= 100 else None
+
+
+def _level(left, critical, conserve):
+    return "critical" if left <= critical else "conserve" if left <= conserve else "ok"
+
+
+
 def report(quota, *, profiles=None, config=CONFIG):
     with config.open("rb") as handle:
         cfg = tomllib.load(handle)
@@ -90,24 +115,47 @@ def report(quota, *, profiles=None, config=CONFIG):
     profiles = load_profiles() if profiles is None else profiles
     result = []
     for pool in sorted(set(quota) | set(profiles)):
-        limits = {**defaults, **cfg.get("pools", {}).get(pool, {})}
+        info = quota.get(pool)
+        if not isinstance(info, dict):
+            info = {}
+        # precedence: global values < the account's price-scaled floor < an explicit [pools.ID] override
+        derived = derived_limits(info, defaults)
+        base = dict(defaults)
+        if derived:
+            base["critical_left"], base["conserve_left"] = derived
+        override = cfg.get("pools", {}).get(pool, {})
+        limits = {**base, **override}
+        # name the source of the lines actually used: an explicit `[pools.ID]` value replaces the derived/global one
+        basis = "floor_percent" if derived else "global"
+        overridden = {"critical_left", "conserve_left"} & set(override)
+        if overridden:
+            basis = "pool override" if len(overridden) == 2 else f"{basis} + pool override"
         critical, conserve, max_age = (limits[k] for k in
                                        ("critical_left", "conserve_left", "max_age_seconds"))
         if not (all(type(x) in (int, float) and math.isfinite(x)
                     for x in (critical, conserve, max_age))
                 and 0 <= critical < conserve <= 100 and max_age >= 0):
             raise ValueError("invalid advisory thresholds")
-        info = quota.get(pool)
-        if not isinstance(info, dict):
-            info = {}
         left, age = info.get("remaining"), info.get("age_s")
         known = (type(left) in (int, float) and math.isfinite(left) and 0 <= left <= 100
                  and type(age) in (int, float) and math.isfinite(age) and 0 <= age <= max_age)
-        level = ("unknown" if not known else "critical" if left <= critical
-                 else "conserve" if left <= conserve else "ok")
+        level, window = "unknown", None
+        if known:
+            level = _level(left, critical, conserve)
+            # `remaining` is already the tightest window (aiuse's headroom is the least over every window, the weekly
+            # one included, which is the real depletion risk on a small plan); name the window that binds
+            measured = [(pct, label) for label, pct in sorted((info["windows"] if isinstance(info.get("windows"), dict) else {}).items())
+                        if _num(pct) and 0 <= pct <= 100]
+            if level != "ok" and measured:
+                window = min(measured)[1]
+            elif level != "ok":
+                window = info.get("binding_window")
         result.append({"pool": pool, "level": level,
                        "remaining_percent": left if known else None,
-                       "profile": profiles.get(pool)})
+                       "profile": profiles.get(pool),
+                       "account": info.get("account") if isinstance(info.get("account"), str) else None, "window": window,
+                       "critical_left": critical, "conserve_left": conserve,
+                       "basis": basis})
     return result
 
 
@@ -115,7 +163,7 @@ def print_reminder(quota):
     """Always advisory: even unavailable config/state cannot block a batch."""
     try:
         rows = report(quota)
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
         print("[quota advisory] unavailable; check quota sources/config")
         return
     print("[quota advisory] batch reminder (print-only)")
@@ -124,7 +172,18 @@ def print_reminder(quota):
     for row in rows:
         left = row["remaining_percent"]
         text = "unmeasured/stale" if left is None else f"{left:g}% left"
-        print(f"  {row['pool']}: {row['level']} ({text})")
+        detail = [x for x in (row.get("account"),
+                              f"binding {row['window']}" if row.get("window") else None,
+                              f"lines {row['critical_left']:g}/{row['conserve_left']:g} ({row['basis']})")
+                  if x]
+        print(f"  {row['pool']}: {row['level']} ({text}) [{'; '.join(detail)}]")
+        info = quota.get(row["pool"])
+        others = info.get("other_accounts") if isinstance(info, dict) else None
+        for other in others if isinstance(others, list) else []:
+            if not isinstance(other, dict):
+                continue
+            print(f"    not launchable by default: {other.get('account')} "
+                  f"({other.get('remaining')}% left, {other.get('binding_window')})")
         if row["profile"]:
             p = row["profile"]
             print(f"    operator profile: {p['name']} until {p['until']} (advisory only)")

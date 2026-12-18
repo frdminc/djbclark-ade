@@ -396,7 +396,7 @@ def test_reftable_backend_is_guarded_too(tmp_path, state):
 def test_a_500_ref_fetch_starts_no_python_and_costs_little_beside_a_hookless_fetch(tmp_path, state):
     """Measured 2026-10-25 (git 2.56): a fetch of N changed refs opens N reference transactions. The stub matches stdin with
     bash's own regex, so none of the 500 starts Python (a fork-free path), and the fetch costs about what a hookless one does
-    (same machine, same moment: a loose bound, since the suite runs on a loaded Mac). `gc.auto=0` keeps the auto-gc's
+    (same machine, same moment: a loose bound, since the suite runs on a loaded Mac). `maintenance.auto=false` keeps automatic maintenance's
     `pack-refs` (which does name refs/heads/main) out of the count."""
     up = tmp_path / "big.git"
     ok(state, ["init", "-q", "-b", "main", "--bare", str(up)], tmp_path)
@@ -418,7 +418,7 @@ def test_a_500_ref_fetch_starts_no_python_and_costs_little_beside_a_hookless_fet
         ok(state, ["--git-dir", str(up), "update-ref", "--stdin"], tmp_path,
            stdin="".join(f"update refs/heads/b{i} {new}\n" for i in range(500)))
         t0 = time.time()
-        r = git(state, ["-c", "gc.auto=0", "fetch", "-q", "origin"], repo, **kw)
+        r = git(state, ["-c", "gc.auto=0", "-c", "maintenance.auto=false", "fetch", "-q", "origin"], repo, **kw)
         took = time.time() - t0
         assert r.returncode == 0, r.stderr
         assert ok(state, ["rev-parse", "refs/remotes/origin/b499"], repo) == new
@@ -570,15 +570,40 @@ def test_a_failed_lazy_install_never_fails_the_command(tmp_path, state):
     assert r.returncode == 0, r.stderr
 
 
+def test_shipped_hooks_and_generated_stubs_find_bash_on_path():
+    for hook in HOOK_REF.parent.iterdir():
+        assert hook.read_text().splitlines()[0] == "#!/usr/bin/env bash"
+        assert ade_claims._stub_text(hook.name).splitlines()[0] == "#!/usr/bin/env bash"
+
+
+@pytest.mark.parametrize("old_bash_available", [True, False])
+def test_custom_hooks_path_recognizes_old_stubs_only_with_executable_bash(tmp_path, monkeypatch, old_bash_available):
+    for name in ade_claims.HOOK_NAMES:
+        path = tmp_path / name
+        path.write_text(ade_claims._stub_text(name).replace("#!/usr/bin/env bash", "#!/bin/bash", 1))
+        path.chmod(0o755)
+    real_access = os.access
+
+    def access(path, mode):
+        if path == "/bin/bash":
+            assert mode == os.X_OK
+            return old_bash_available
+        return real_access(path, mode)
+
+    monkeypatch.setattr(ade_claims.os, "access", access)
+    assert ade_claims._stubs_in_dir(tmp_path, accept_legacy_pre_push=True) is old_bash_available
+    assert not ade_claims._stubs_in_dir(tmp_path)
+
+
 def test_hooks_and_stubs_parse_under_bash_3_2(tmp_path):
     for p in (HOOK_REF, HOOK_PUSH):
-        assert subprocess.run(["/bin/bash", "-n", str(p)], capture_output=True).returncode == 0
+        assert subprocess.run(["bash", "-n", str(p)], capture_output=True).returncode == 0
         assert p.stat().st_mode & stat.S_IXUSR
         assert "declare -A" not in p.read_text()
     for name in ("reference-transaction", "pre-push"):
         stub = tmp_path / f"stub-{name}"
         stub.write_text(ade_claims._stub_text(name))
-        assert subprocess.run(["/bin/bash", "-n", str(stub)], capture_output=True).returncode == 0
+        assert subprocess.run(["bash", "-n", str(stub)], capture_output=True).returncode == 0
 
 
 # --------------------------------------------------------------------------------------------
@@ -651,7 +676,7 @@ def test_r10_f2_an_included_file_that_sets_hooks_path_is_refused_because_git_fol
 def _stub_with_hook(w, name, body):
     """Point the INSTALLED stub of `name` at a scratch hook with `body` (the stub still does everything else)."""
     fake = w.tmp / f"fake-{name}"
-    fake.write_text("#!/bin/bash\n" + body + "\n")
+    fake.write_text("#!/usr/bin/env bash\n" + body + "\n")
     fake.chmod(0o755)
     stub = w.repo / ".git" / "hooks" / name
     text = stub.read_text()
@@ -791,21 +816,21 @@ def test_r11_f2_an_origin_question_that_fails_only_for_the_hook_does_not_switch_
 @pytest.mark.parametrize("n", range(1, 9))                  # the exec path's length mod 8 decides the kernel's padding
 @pytest.mark.parametrize("argv0", ["", "x"])
 def test_r11_f3_proc_args_returns_the_exact_argv_whatever_the_first_word_is_and_the_exec_paths_length(tmp_path, argv0, n):
-    # Vary the path length through the directory name and keep the link named "sleep": a uutils
-    # multicall binary (ubuntu-26.04) refuses to run under any other name. umask= keeps Python 3.14
-    # off posix_spawn, which rejects an empty argv[0] (the "" case) before the kernel sees it.
-    link = tmp_path / ("s" * n) / "sleep"
+    # Vary the exec path length while using a program that accepts any argv[0].
+    # umask= keeps Python 3.14 off posix_spawn, which rejects an empty argv[0].
+    link = tmp_path / ("s" * n) / "python"
     link.parent.mkdir()
-    link.symlink_to(shutil.which("sleep"))
-    p = subprocess.Popen([argv0, "30"], executable=str(link), umask=0o022)
+    link.symlink_to(sys.executable)
+    args = [argv0, "-c", "import time; time.sleep(30)"]
+    p = subprocess.Popen(args, executable=str(link), umask=0o022)
     try:
         got = None
         for _ in range(100):
             got = ade_claims._proc_args(p.pid)
-            if got is not None and got[1] == [argv0, "30"]:
+            if got is not None and got[1] == args:
                 break
             time.sleep(0.05)
-        assert got is not None and got[1] == [argv0, "30"], got
+        assert got is not None and got[1] == args, got
     finally:
         p.kill()
         p.wait()
@@ -883,7 +908,7 @@ def _acp_env(tmp_path, command=None):
     home = tmp_path / "acphome"
     guard = home / ".cache" / "acp-run" / "git-identity-guard.sh"
     guard.parent.mkdir(parents=True)
-    guard.write_text("#!/bin/bash\nexit 0\n")
+    guard.write_text("#!/usr/bin/env bash\nexit 0\n")
     guard.chmod(0o755)
     return str(guard), {"HOME": str(home),
                         **_count_env([("hook.acp-run-identity.event", "reference-transaction"),
@@ -922,7 +947,7 @@ def test_acp_parameter_transport_is_allowed_but_extra_hooks_and_cli_copies_are_n
 def test_r11_f6_the_exemption_is_those_two_pairs_from_the_environment_and_nothing_else(world, tmp_path):
     guard, extra = _acp_env(tmp_path)
     other = tmp_path / "other.sh"
-    other.write_text("#!/bin/bash\nexit 0\n")
+    other.write_text("#!/usr/bin/env bash\nexit 0\n")
     cases = {
         "another command value": {**extra, "GIT_CONFIG_VALUE_1": str(other)},
         "the event pair through -c": None,

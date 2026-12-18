@@ -1,0 +1,144 @@
+#!/usr/bin/env -S python3 -I
+"""firecrawl-unlimited-mcp — an ADE-owned, local-only MCP tool: `unlimited_search`.
+
+Launched as `firecrawl-router -- firecrawl-unlimited-mcp`: the router sets FIRECRAWL_API_URL (its own loopback
+address) and a per-process FIRECRAWL_API_KEY, and this server only ever POSTs to that router's
+/ade/v1/search/unlimited route. The router answers from an authorized local corpus and never calls an upstream
+provider for it (bin/firecrawl_unlimited.py, docs/firecrawl-unlimited.md). It is separate from the npm
+`firecrawl-mcp`, which we do not fork; the two coexist as different tools. A request that the router cannot
+serve locally comes back as a tool error ("no unlimited route"); there is no fallback here.
+
+MCP stdio transport: newline-delimited JSON-RPC on stdin/stdout, logs on stderr only.
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import json
+import os
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+PROTOCOL_VERSION = "2025-11-25"  # newest we speak; a client asking for an older one we know gets that one back
+SUPPORTED_VERSIONS = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
+SERVER_INFO = {"name": "firecrawl-unlimited", "version": "0.1.0"}
+ROUTE = "/ade/v1/search/unlimited"
+
+TOOL = {
+    "name": "unlimited_search",
+    "title": "Unlimited-only local search",
+    "description": (
+        "Search ONLY an authorized local corpus. No upstream search provider is ever called, so the tool is "
+        "neither rate-limited nor count-limited. If no eligible local corpus exists it fails with 'no unlimited "
+        "route' and does not fall back to a limited provider. Query text is literal (no bangs or operators)."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "query": {"type": "string", "minLength": 1, "maxLength": 512,
+                      "description": "Words to look for in the local corpus."},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 20, "default": 5,
+                      "description": "Maximum results."},
+        },
+        "required": ["query"],
+        "additionalProperties": False,
+    },
+}
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *_a, **_k):
+        return None
+
+
+def _base_url(env) -> str:
+    raw = (env.get("FIRECRAWL_API_URL") or "").rstrip("/")
+    p = urllib.parse.urlsplit(raw)
+    host = p.hostname or ""
+    try:
+        loop = host == "localhost" or ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        loop = False
+    if p.scheme != "http" or not loop or p.username or p.password:
+        raise ValueError("FIRECRAWL_API_URL must be the router's loopback http address")
+    return raw
+
+
+def call_search(args: dict, env=os.environ, timeout: float = 30.0) -> tuple[bool, str]:
+    """POST to the router; (is_error, text). Never raises for an HTTP error status."""
+    try:
+        base = _base_url(env)
+    except ValueError as exc:
+        return True, f"no unlimited route: {exc}"
+    unknown = sorted(set(args) - {"query", "limit"})
+    if unknown:
+        return True, "unsupported argument(s): " + ", ".join(str(k)[:40] for k in unknown)
+    key = env.get("FIRECRAWL_API_KEY") or ""
+    req = urllib.request.Request(
+        base + ROUTE, data=json.dumps({**args, "providers": "unlimited"}).encode(), method="POST",
+        headers={"Content-Type": "application/json", "X-Firecrawl-Providers": "unlimited",
+                 **({"Authorization": f"Bearer {key}"} if key else {})})
+    # No environment proxy: the query and the router's bearer token go to the loopback router or nowhere.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            return False, resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        return True, exc.read().decode("utf-8", "replace")
+    except (urllib.error.URLError, OSError) as exc:
+        return True, f"no unlimited route: router unreachable ({type(exc).__name__})"
+
+
+def handle(msg: dict, env=os.environ) -> dict | None:
+    mid, method = msg.get("id"), msg.get("method")
+    if mid is None:  # notification: no reply
+        return None
+
+    def ok(result):
+        return {"jsonrpc": "2.0", "id": mid, "result": result}
+
+    def err(code, text):
+        return {"jsonrpc": "2.0", "id": mid, "error": {"code": code, "message": text}}
+
+    if method == "initialize":
+        asked = (msg.get("params") or {}).get("protocolVersion")
+        version = asked if asked in SUPPORTED_VERSIONS else PROTOCOL_VERSION
+        return ok({"protocolVersion": version, "capabilities": {"tools": {}}, "serverInfo": SERVER_INFO})
+    if method == "ping":
+        return ok({})
+    if method == "tools/list":
+        return ok({"tools": [TOOL]})
+    if method == "tools/call":
+        params = msg.get("params") or {}
+        if params.get("name") != TOOL["name"]:
+            return err(-32602, "unknown tool")
+        args = params.get("arguments")
+        if not isinstance(args, dict):
+            return err(-32602, "arguments must be an object")
+        is_error, text = call_search(args, env)
+        return ok({"content": [{"type": "text", "text": text}], "isError": is_error})
+    return err(-32601, "method not found")
+
+
+def main() -> int:
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(msg, dict):
+            continue
+        reply = handle(msg)
+        if reply is not None:
+            sys.stdout.write(json.dumps(reply, separators=(",", ":")) + "\n")
+            sys.stdout.flush()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

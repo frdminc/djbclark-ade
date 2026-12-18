@@ -1,0 +1,5 @@
+---
+id: 39
+status: done
+---
+**RAM relief Priority 3 of 3: zero-subprocess Paseo daemon polling and 5-minute `launchd` consolidation** (former Carried 90; 2026-11-24/25): shipped stdlib `bin/ade_paseo_client.py` + 10 converted ADE pollers + unified `ade_approval_window.py` ([PR 981](https://github.com/djbclark/djbclark-ade/pull/981), [docs/ram-relief-p3.md](ram-relief-p3.md)), converted `site-public-djbclark` `fleet-watch` (`phantom_watch`) + `fleet_watch_paseo.py` ([site-djbclark#313](https://github.com/djbclark/site-djbclark/pull/313)), removed the event-driven claim-collision Node spawn in `plugins/ade-claim/server/hook.mjs` and scheduled Electron Node spawns in `bin/ade-pin-workspaces` ([PR 987](https://github.com/djbclark/djbclark-ade/pull/987)), consolidated the 5-minute macOS monitors into `bin/ade-agent-sweep` / `com.djbclark.ade-agent-sweep` ([PR 988](https://github.com/djbclark/djbclark-ade/pull/988)), removed the duplicate `fleet-watch` stalls call ([site-djbclark#315](https://github.com/djbclark/site-djbclark/pull/315)), and completed the live `launchd` cutover on `bigmac` (2026-11-25).

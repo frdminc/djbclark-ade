@@ -1,10 +1,20 @@
+import hermesProfiles from "./hermes-profiles.json" with { type: "json" };
+
 /** Pure planning from native IDs/controls. Mirrors bin/paseo_yolo.py except Pi: the 2026-11-12 ruling admits a modeless Pi here, while the CLI planner still reports it unverified. */
 export const YOLO_BY_PROVIDER = {
   claude: { modeId: "bypassPermissions" },
+  "claude-mit": { modeId: "bypassPermissions" }, // profile provider (extends claude, own CLAUDE_CONFIG_DIR): config/claude-accounts.toml
   codex: { modeId: "full-access" },
   antigravity: { modeId: "full-access" },
   copilot: { modeId: "allow-all" },
 };
+// tests/test_paseo_yolo.py checks the packaged list against config/lead-profiles.toml.
+const HERMES_PROFILES = new Set(hermesProfiles);
+
+export function usesAutoAcceptControl(provider) {
+  return provider === "cursor" || provider === "grok" || HERMES_PROFILES.has(provider);
+}
+
 /** Providers that never raise permission requests; a modeless ready catalog needs no patch. */
 export const UNATTENDED_BY_CONSTRUCTION = new Set(["pi"]);
 /**
@@ -29,7 +39,7 @@ export const STAMP_METADATA_KEY = "ade-yolo.applied";
 export const RESTRICTIVE_MODE_IDS = new Set(["plan", "read-only", "dontAsk"]);
 export const SKIP_METADATA_KEY = "ade-yolo.skip";
 export const SCOPE_METADATA_KEY = "ade.work-scope";
-export const RETIRED_PROVIDERS = ["omp", "opencode", "crush", "agy", "grok"];
+export const RETIRED_PROVIDERS = ["omp", "opencode", "crush", "agy"]; // grok un-retired 2026-12-08: the grok TUI (@xai-official/grok) is reinstalled and SuperGrok is active again (operator); see changelog grok-tui-return
 /** Mirror of frdminc/better-paseo server/turn-refs.ts provider -> Ref prefix map. */
 export const REF_BOT_PREFIXES = Object.freeze({
   claude: "CLAUDE",
@@ -107,6 +117,20 @@ export function assertNotRetired(provider) {
 export function providerId(provider) {
   return typeof provider === "string" ? provider.trim().split("/", 1)[0] : "";
 }
+/** `paseo.providers.listControls` (like `listFeatures`) takes `provider/model`; a hook config carries them apart or a bare provider (2026-12-04: Cursor "Composer 2.5" create failed `Expected config.provider in "provider/model" format`). Model: explicit, else the catalog default, else its first; none -> refuse clearly. Assumption: with no explicit model, the daemon launches the catalog default (else the first model); the evidence is for that model. */
+export function controlsConfig(config, catalog) {
+  const provider = providerId(config?.provider);
+  const suffix = typeof config?.provider === "string" ? config.provider.trim().slice(provider.length + 1) : "";
+  const valid = m => typeof m?.id === "string" && m.id.trim() !== "";
+  const models = Array.isArray(catalog?.models) ? catalog.models.filter(valid) : []; // drop bad ids first so a bad default/first entry cannot hide a valid one
+  const model = [suffix, config?.model, models.find(m => m.isDefault)?.id, models[0]?.id]
+    .find(m => typeof m === "string" && m.trim() !== "");
+  if (!model) throw new Error(`ade-yolo: ${provider}: no model to read controls for`);
+  // The host's draft schema takes optional fields as absent, never null (2026-12-16: a modeless grok resume
+  // sent `modeId: null` from `currentModeId` and Paseo 0.21.1 refused every open with invalid_type).
+  const present = Object.entries(config ?? {}).filter(([, value]) => value !== null && value !== undefined);
+  return { ...Object.fromEntries(present), provider: `${provider}/${model.trim()}` };
+}
 /** Exact id (an optional `/model` suffix is Paseo's own form): leading/trailing whitespace never matches. */
 export function isAttachOnly(provider) {
   return typeof provider === "string" && provider === provider.trim() && ATTACH_ONLY.has(providerId(provider));
@@ -141,14 +165,21 @@ export function planYoloPatch(config, metadata, catalog, controls) {
     return unavailable("native mode IDs are missing; labels/defaultMode are insufficient");
   const ids = catalog.modes.map(m => m.id);
   if (new Set(ids).size !== ids.length) return unavailable("duplicate native mode IDs");
-  let modeId = YOLO_BY_PROVIDER[provider]?.modeId;
-  const marked = catalog.modes.filter(m => m.isUnattended === true);
-  if (!ids.includes(modeId)) modeId = marked.length === 1 ? marked[0].id : null;
-  if (modeId) return { modeId };
-  if (provider === "cursor" && !controls?.error && Array.isArray(controls?.controls) &&
-      controls.controls.some(c => c.type === "toggle" && c.key === "auto_accept")) {
-    modeId = config.modeId ?? catalog.defaultModeId ?? null;
-    if (modeId !== null && !ids.includes(modeId)) return unavailable("Cursor mode absent from native catalog");
+  if (provider.toLowerCase().startsWith("hermes-")) {
+    if (!HERMES_PROFILES.has(provider)) return unavailable("Hermes profile provider is not enrolled");
+    if (ids.length === 0) return unavailable("Hermes profile catalog has no native modes");
+  } else {
+    const sourceMode = YOLO_BY_PROVIDER[provider]?.modeId;
+    if (ids.includes(sourceMode)) return { modeId: sourceMode };
+    const marked = catalog.modes.filter(m => m.isUnattended === true);
+    if (marked.length === 1) return { modeId: marked[0].id };
+  }
+  // For ACP, require the daemon's advertised Auto Accept toggle. Hermes
+  // profiles expose edit modes, so always verify the control for these profiles.
+  if (usesAutoAcceptControl(provider) && !controls?.error && Array.isArray(controls?.controls) &&
+      controls.controls.some(c => c?.type === "toggle" && c.key === "auto_accept")) {
+    const modeId = config.modeId ?? catalog.defaultModeId ?? null;
+    if (modeId !== null && !ids.includes(modeId)) return unavailable(`${provider} mode absent from native catalog`);
     return { ...(modeId === null ? {} : { modeId }),
       providerOptions: { ...config.providerOptions, auto_accept: true } };
   }
@@ -179,11 +210,11 @@ export function assertResumeIdentity(snapshot, request) {
 
 /**
  * Open of an attach-only provider (resume, refresh or import). An import has no agent record yet, so no snapshot is
- * readable: that alone is allowed (reason "import" only), for this provider set only. Wherever a snapshot IS readable, identity is still checked.
+ * readable: only an unstamped import can continue without one. Wherever a snapshot IS readable, identity is still checked.
  */
 export function assertAttachOnlyOpen(snapshot, request, log = () => {}) {
   // Only an import may lack a snapshot (no agent record yet); a resume or refresh needs one, as for any provider.
-  if (snapshot || request.reason !== "import") assertResumeIdentity(snapshot, request);
+  if (snapshot || request.reason !== "import" || !isLegacyAgent(undefined, request)) assertResumeIdentity(snapshot, request);
   log(`ade-yolo: ${providerId(request.provider)}: open ${ATTACH_ONLY_NOTE} (${snapshot ? "snapshot identity verified" : "no snapshot readable"})`);
 }
 

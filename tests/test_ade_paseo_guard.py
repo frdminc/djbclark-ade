@@ -69,7 +69,8 @@ def sw(world, tmp_path):  # noqa: F811
     world.log = tmp_path / "fake.log"
     world.override_log = tmp_path / "state" / "overrides.jsonl"
     world.env = {**world.env, "PATH": f"{AGENT_BIN}:{world.bindir}:{os.environ['PATH']}", "FAKE_LOG": str(world.log),
-                 "ADE_SEND_GUARD_LOG": str(world.override_log), "ADE_PYTHON": sys.executable}
+                 "ADE_SEND_GUARD_LOG": str(world.override_log), "ADE_PYTHON": sys.executable,
+                 "ADE_NO_TEMP_STEER": "1"}
     for k in (guard.ALLOW_ENV, guard.ALLOW_REPLACED_ENV, guard.SENDER_ENV, "FAKE_LABELS", "FAKE_LS_FAIL",
               "ADE_REAL_PASEO", "BASH_ENV", "ENV"):  # a startup file may rewrite PATH
         world.env.pop(k, None)
@@ -135,6 +136,25 @@ def test_a_replaced_target_is_redirected_and_the_real_paseo_receives_the_success
     assert f"{A} was replaced by {D}; sending to {D}" in p.stderr
 
 
+@pytest.mark.parametrize("flags", [("--behavior", "steer"), ("--behavior=interrupt",)])
+def test_control_is_refused_on_a_redirect_without_reloading(sw, flags):
+    write_link(sw.state, sw.home, A, B)
+    sw.live(**{A: True, B: False})
+    result = sw.run("send", "--json", A, *flags, "--prompt", "hold")
+    assert result.returncode == guard.EXIT_REFUSED
+    assert B in result.stderr and "bin/ade-revive" in result.stderr
+    assert not sw.sends()
+    assert not any("reload" in argv for argv in sw.calls())
+
+
+def test_redirect_ignores_behavior_shaped_prompt_values(sw):
+    write_link(sw.state, sw.home, A, B)
+    sw.live(**{A: True, B: False})
+    result = sw.run("send", "--behavior", "queue", A, "--prompt", "--behavior=interrupt")
+    assert result.returncode == 0
+    assert sw.sends() == [["send", "--behavior", "queue", B, "--prompt", "--behavior=interrupt"]]
+
+
 def test_a_resurrected_ex_lead_is_redirected_too(sw):
     write_link(sw.state, sw.home, A, B)
     sw.live(**{A: False, B: False})
@@ -172,11 +192,17 @@ def test_a_message_that_holds_another_id_never_counts_as_a_target(sw):
 
 def test_the_other_daemon_options_pass_through_unjudged(sw):
     sw.live(**{A: True})
-    for argv in (["send", "--host", "other:6767", "--", A, "hi"], ["send", "--host=other", A, "hi"], ["send", "--home", "/x/.paseo", A, "hi"],
-                 ["--host", "other:6767", "send", A, "hi"], ["--home=/x", "agent", "send", A, "hi"]):
+    # --home (isolated local test home) still passes through unjudged.
+    for argv in (["send", "--home", "/x/.paseo", A, "hi"], ["--home=/x", "agent", "send", A, "hi"]):
         sw.log.unlink(missing_ok=True)
         p = sw.run(*argv)
         assert p.returncode == 0 and sw.calls() == [argv], argv  # no inspect call, argv as given
+    # --host (remote daemon) IS now inspected on the remote daemon and refused when Archived (CRITICAL-3 / ls-02).
+    for argv in (["send", "--host", "other:6767", "--", A, "hi"], ["send", "--host=other", A, "hi"],
+                 ["--host", "other:6767", "send", A, "hi"]):
+        sw.log.unlink(missing_ok=True)
+        p = sw.run(*argv)
+        assert p.returncode == 4 and sw.sends() == [], argv
 
 
 def test_a_global_option_before_the_verb_is_parsed_like_the_hook(sw):
@@ -387,8 +413,8 @@ def test_a_missing_python_fails_open(sw):
     assert p.returncode == 0 and sw.sends() == [["send", A, "hi"]] and "unguarded" in p.stderr
 
 
-def test_an_error_inside_the_guard_fails_open(sw, tmp_path):
-    """A copy of the checkout whose decision module raises: the send still reaches the real paseo, with a note."""
+def test_an_error_inside_the_guard_fails_closed(sw, tmp_path):
+    """Phase 2D (§XII.E.3): a guard exception on `send` fails closed (exit 4, nothing sent) instead of running unguarded."""
     copy = tmp_path / "checkout"
     for rel in ("libexec/agent-bin/paseo", "bin/ade-paseo-guard", "claude/hooks/archived_send_gate.py"):
         (copy / rel).parent.mkdir(parents=True, exist_ok=True)
@@ -397,8 +423,8 @@ def test_an_error_inside_the_guard_fails_open(sw, tmp_path):
                                                     "REFUSE = REDIRECT = 'x'\n")
     sw.live(**{A: True})
     p = sw.run("send", A, "hi", shim=copy / "libexec/agent-bin/paseo", env={"PATH": f"{copy}/libexec/agent-bin:{sw.bindir}:/usr/bin:/bin"})
-    assert p.returncode == 0 and sw.sends() == [["send", A, "hi"]]
-    assert "RuntimeError: boom; running paseo unguarded" in p.stderr and "Traceback" not in p.stderr
+    assert p.returncode == 4 and sw.sends() == []
+    assert "RuntimeError: boom; failing closed" in p.stderr and "Traceback" not in p.stderr
 
 
 def test_the_probe_never_re_enters_the_shim(sw, tmp_path):
@@ -827,9 +853,15 @@ def test_calling_the_shim_by_its_path_is_guarded_even_when_the_startup_file_reor
 def test_a_daemon_selector_after_the_target_is_not_judged_and_the_word_is_not_rewritten(sw):
     write_link(sw.state, sw.home, A, B)
     sw.live(**{A: True, B: False})
-    for argv in (["send", A, "--host", "vps:6767", "hi"], ["send", A, "hi", "--home=/x"], ["agent", "--host", "x", "send", A, "hi"]):
+    # --home after the target is unjudged.
+    sw.log.unlink(missing_ok=True)
+    argv_home = ["send", A, "hi", "--home=/x"]
+    assert sw.run(*argv_home).returncode == 0 and sw.calls() == [argv_home]
+    # --host anywhere in option position is inspected on the remote daemon and refused when Archived (CRITICAL-3 / ls-02),
+    # never rewritten using local handoff records.
+    for argv in (["send", A, "--host", "vps:6767", "hi"], ["agent", "--host", "x", "send", A, "hi"]):
         sw.log.unlink(missing_ok=True)
-        assert sw.run(*argv).returncode == 0 and sw.calls() == [argv]  # not redirected, not refused, no inspect
+        assert sw.run(*argv).returncode == 4 and sw.sends() == [], argv
     sw.log.unlink(missing_ok=True)
     assert sw.run("send", "--", A, "--host", "x").returncode == 0 and sw.sends() == [["send", "--", B, "--host", "x"]]  # after `--` it is text
 
@@ -962,3 +994,16 @@ def test_the_shim_itself_reads_no_startup_file(sw, tmp_path):
     rc.write_text(f"echo x > {marker}\n")
     p = sw.run("ls", env={"BASH_ENV": str(rc), "ENV": str(rc)}, timeout=30)
     assert p.returncode == 0 and not marker.exists()
+
+
+def test_the_helper_never_puts_a_non_id_redirect_target_into_paseos_argv(sw, monkeypatch):
+    """D (adversary review of PR 1331 round 2): whatever redirect the guard decides, only a full agent id reaches `paseo send`."""
+    mod = load_helper()
+    seen = []
+    monkeypatch.setattr(guard, "guard", lambda target, **k: guard.Decision(guard.REDIRECT, "--host=evil.example", "enrolled"))
+    monkeypatch.setattr(os, "execv", lambda real, argv: seen.append(argv))
+    rc = mod.run(["send", A, "hi"], env={"PATH": str(sw.bindir), "ADE_REAL_PASEO": f"{sw.bindir}/paseo"})
+    assert rc == mod.EXIT_REFUSED and seen == []
+    monkeypatch.setattr(guard, "guard", lambda target, **k: guard.Decision(guard.REDIRECT, B, "enrolled"))
+    mod.run(["send", A, "hi"], env={"PATH": str(sw.bindir), "ADE_REAL_PASEO": f"{sw.bindir}/paseo"})
+    assert seen and seen[0][-2:] == [B, "hi"]

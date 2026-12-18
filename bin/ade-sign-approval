@@ -1,0 +1,57 @@
+#!/usr/bin/env python3
+"""ade-sign-approval — operator-only signing of an item-24 high-impact approval assertion.
+
+Requires a static operator key registered in sign-keys.toml (provenance='operator') and
+reads the canonical action request JSON (which MUST include action_type) from --action-file.
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ade_sign
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="ade-sign-approval", description=__doc__)
+    p.add_argument("--key-id", required=True, help="Registered static operator key_id")
+    p.add_argument("--action-file", type=Path, required=True, help="Path to canonical action request JSON")
+    p.add_argument("--action-type", default=None, help="Optional assertion check against action_request.action_type")
+    p.add_argument(
+        "--exp",
+        type=int,
+        default=ade_sign.APPROVAL_DEFAULT_TTL_SEC,
+        help="Short validity in seconds (default 300, max 900)",
+    )
+    p.add_argument(
+        "--private-key-env",
+        default="ADE_OPERATOR_APPROVAL_PRIVATE_KEY_PEM",
+        help="Environment variable holding operator Ed25519 PKCS8 PEM",
+    )
+    p.add_argument(
+        "--private-key-file",
+        type=Path,
+        default=None,
+        help="Optional 0600 non-symlink operator key PEM file",
+    )
+    a = p.parse_args(argv)
+    try:
+        raw_action = ade_sign._read_regular_nofollow(a.action_file, failure_class="version")
+        signed = ade_sign.sign_approval(
+            raw_action,
+            key_id=a.key_id,
+            action_type=a.action_type,
+            exp_seconds=a.exp,
+            private_key_env=a.private_key_env,
+            private_key_file=a.private_key_file,
+        )
+        return ade_sign.emit_json(signed, 0)
+    except ade_sign.SignError as exc:
+        return ade_sign.emit_json({"ok": False, "failure_class": exc.failure_class, "reason": exc.message}, 1)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

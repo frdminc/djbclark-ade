@@ -133,6 +133,7 @@ class FakeUnixPaseoDaemon:
         self.ws_requests: List[Dict[str, Any]] = []
         self.hellos: List[Dict[str, Any]] = []
         self.updated_labels: List[tuple] = []
+        self.updated_features: List[tuple] = []
         self.archived_ids: List[str] = []
         self.allowed_requests: List[tuple] = []
         self._stop = threading.Event()
@@ -311,7 +312,11 @@ class FakeUnixPaseoDaemon:
             lbl = dict(a.get("labels") or {})
             lbl.update(args.get("labels") or {})
             a["labels"] = lbl
-            self.updated_labels.append((aid, dict(args.get("labels") or {})))
+            if args.get("labels"):
+                self.updated_labels.append((aid, dict(args.get("labels") or {})))
+            feats = (args.get("settings") or {}).get("features") or {}
+            for fk, fv in feats.items():
+                self.updated_features.append((aid, fk, fv))
             return {"jsonrpc": "2.0", "id": rid, "result": {"content": [], "structuredContent": {"success": True}}}
         if tool == "archive_agent":
             aid = str(args.get("agentId") or "")
@@ -512,6 +517,32 @@ class FakeUnixPaseoDaemon:
                             },
                         },
                     )
+            elif mtype == "set_agent_feature_request":
+                aid = str(inner.get("agentId") or "")
+                a = self._find_agent(aid)
+                if a is None:
+                    self._ws_send_json(
+                        conn,
+                        {
+                            "type": "session",
+                            "message": {
+                                "type": "set_agent_feature_response",
+                                "payload": {"requestId": rid, "agentId": aid, "accepted": False, "error": "Agent not found"},
+                            },
+                        },
+                    )
+                else:
+                    self.updated_features.append((aid, inner.get("featureId"), inner.get("value")))
+                    self._ws_send_json(
+                        conn,
+                        {
+                            "type": "session",
+                            "message": {
+                                "type": "set_agent_feature_response",
+                                "payload": {"requestId": rid, "agentId": aid, "accepted": True, "error": None},
+                            },
+                        },
+                    )
             elif mtype == "archive_agent_request":
                 aid = str(inner.get("agentId") or "")
                 a = self._find_agent(aid)
@@ -693,6 +724,57 @@ def test_discover_daemon_target_from_config_and_env(tmp_path: Path) -> None:
     # Explicit ADE_PASEO_URL overrides config.json
     t_env = pc.discover_daemon_target(paseo_home=paseo_home, env={"ADE_PASEO_URL": "unix:///tmp/override.sock"})
     assert (t_env.kind, t_env.socket_path) == ("unix", "/tmp/override.sock")
+
+
+@pytest.mark.parametrize("listen", ["127.0.0.1:7263", "unix:///tmp/paseo.sock"])
+def test_discover_daemon_target_prefers_live_pid_file(tmp_path, listen):
+    (tmp_path / "paseo.pid").write_text(json.dumps({"pid": os.getpid(), "listen": listen}))
+    (tmp_path / "config.json").write_text(json.dumps({"daemon": {"listen": "127.0.0.1:8123"}}))
+    assert pc.discover_daemon_target(paseo_home=tmp_path, env={}) == pc._parse_listen_string(listen)
+    env = {"ADE_PASEO_URL": "http://127.0.0.1:8124"}
+    assert pc.discover_daemon_target(paseo_home=tmp_path, env=env).port == 8124
+    assert pc.discover_daemon_target("http://127.0.0.1:8125", paseo_home=tmp_path, env=env).port == 8125
+
+
+@pytest.mark.parametrize("error,expected_port", [(ProcessLookupError, 8123), (PermissionError, 7263)])
+def test_discover_daemon_target_pid_liveness(tmp_path, monkeypatch, error, expected_port):
+    (tmp_path / "paseo.pid").write_text(json.dumps({"pid": 42, "listen": "127.0.0.1:7263"}))
+    (tmp_path / "config.json").write_text(json.dumps({"daemon": {"listen": "127.0.0.1:8123"}}))
+
+    def kill(pid, signal):
+        assert (pid, signal) == (42, 0)
+        raise error
+
+    monkeypatch.setattr(pc.os, "kill", kill)
+    assert pc.discover_daemon_target(paseo_home=tmp_path, env={}).port == expected_port
+
+
+@pytest.mark.parametrize("contents", [
+    "not-json",
+    "[]",
+    '{"pid": true, "listen": "127.0.0.1:7263"}',
+    '{"pid": 0, "listen": "127.0.0.1:7263"}',
+    '{"pid": -1, "listen": "127.0.0.1:7263"}',
+    '{"pid": 9999999999999999999999, "listen": "127.0.0.1:7263"}',
+])
+def test_discover_daemon_target_ignores_malformed_pid_file(tmp_path, contents):
+    (tmp_path / "paseo.pid").write_text(contents)
+    (tmp_path / "config.json").write_text(json.dumps({"daemon": {"listen": "127.0.0.1:8123"}}))
+    assert pc.discover_daemon_target(paseo_home=tmp_path, env={}).port == 8123
+    (tmp_path / "config.json").write_text(json.dumps({"daemon": {"listen": "0.0.0.0:8123"}}))
+    assert pc.discover_daemon_target(paseo_home=tmp_path, env={}) == pc._parse_listen_string(pc.DEFAULT_LISTEN)
+
+
+def test_discover_daemon_target_ignores_symlink_and_non_loopback_pid_file(tmp_path):
+    pid_file = tmp_path / "paseo.pid"
+    real_file = tmp_path / "other.pid"
+    real_file.write_text(json.dumps({"pid": os.getpid(), "listen": "127.0.0.1:7263"}))
+    pid_file.symlink_to(real_file)
+    (tmp_path / "config.json").write_text(json.dumps({"daemon": {"listen": "127.0.0.1:8123"}}))
+    assert pc.discover_daemon_target(paseo_home=tmp_path, env={}).port == 8123
+    pid_file.unlink()
+    pid_file.write_text(json.dumps({"pid": os.getpid(), "listen": "0.0.0.0:7263"}))
+    assert pc.discover_daemon_target(paseo_home=tmp_path, env={}).port == 8123
 
 
 def test_read_local_auth_ignores_symlinks_and_never_leaks_secret(tmp_path: Path) -> None:
@@ -1557,3 +1639,45 @@ def test_workspace_pin_rejects_invalid_ack(monkeypatch, reply, message):
     monkeypatch.setattr(ws, "rpc", lambda *args, **kwargs: (reply, []))
     with pytest.raises(pc.DaemonError, match=message):
         ws.set_workspace_pinned("wks_1")
+
+
+def test_set_agent_feature_mcp_and_ws_fallback(tmp_path: Path) -> None:
+    aid = "11111111-1111-4111-8111-111111111111"
+    with FakeUnixPaseoDaemon(tmp_path / "mcp.sock", agents=[_sample_agent(aid)]) as daemon:
+        client = pc.PaseoClient(url=daemon.url, timeout=5.0)
+        res = client.set_agent_feature(aid, "plan_mode", True)
+        assert res["success"] is True
+        assert daemon.updated_features == [(aid, "plan_mode", True)]
+        assert daemon.mcp_calls[-1] == {
+            "tool": "update_agent",
+            "arguments": {"agentId": aid, "settings": {"features": {"plan_mode": True}}},
+        }
+
+    # HTTP 401 with localCredential falls back cleanly to /ws set_agent_feature_request
+    paseo_home = tmp_path / ".paseo"
+    paseo_home.mkdir()
+    (paseo_home / "local-credential").write_text("cred-abc\n")
+    with FakeUnixPaseoDaemon(
+        tmp_path / "ws.sock",
+        agents=[_sample_agent(aid)],
+        fail_http_status=401,
+        require_local_cred="cred-abc",
+    ) as daemon:
+        client = pc.PaseoClient(url=daemon.url, paseo_home=paseo_home, env={}, timeout=5.0)
+        res = client.set_agent_feature(aid, "plan_mode", True)
+        assert res["success"] is True
+        assert daemon.updated_features == [(aid, "plan_mode", True)]
+        assert any(r.get("type") == "set_agent_feature_request" and r.get("featureId") == "plan_mode" for r in daemon.ws_requests)
+        with pytest.raises(pc.DaemonError, match="Agent not found"):
+            client.set_agent_feature("99999999-9999-4999-8999-999999999999", "plan_mode", True)
+
+
+@pytest.mark.parametrize("reply", [
+    {"accepted": False, "error": "unsupported"},
+    {"accepted": True, "agentId": "other-id"},
+])
+def test_ws_set_agent_feature_rejects_bad_ack(monkeypatch, reply: Dict[str, Any]) -> None:
+    ws = pc.WsClient("ws://127.0.0.1:7263/ws")
+    monkeypatch.setattr(ws, "rpc", lambda *args, **kwargs: (reply, []))
+    with pytest.raises(pc.DaemonError, match="set_agent_feature not confirmed"):
+        ws.set_agent_feature("11111111-1111-4111-8111-111111111111", "plan_mode", True)

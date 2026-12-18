@@ -1,0 +1,2 @@
+### Added
+- Added the "unlimited-only" search selector: `X-Firecrawl-Providers: unlimited`, a `providers` body field or `POST /ade/v1/search/unlimited` makes `bin/firecrawl-router` answer from an authorized local FTS5 corpus only, failing closed with "no unlimited route" before any upstream, fallback or cache is reached; per-provider attempt and strict-refusal counters at `GET /ade/v1/counters`; the ADE-owned `bin/firecrawl-unlimited-mcp` tool `unlimited_search`; `docs/firecrawl-unlimited.md` (#1295).

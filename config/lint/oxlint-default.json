@@ -1,3 +1,8 @@
 {
-  "categories": { "correctness": "error" }
+  "categories": { "correctness": "error" },
+  "rules": {
+    "eslint/no-constructor-return": "error",
+    "eslint/no-self-compare": "error",
+    "eslint/no-unreachable-loop": "error"
+  }
 }

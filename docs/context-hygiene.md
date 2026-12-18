@@ -188,6 +188,84 @@ unanimous to keep 300,000. Raise it only per model or launch, on evidence (for
 example Fable at about 400k after 20+ compactions in one session), never
 globally. See `~/ops/site-private-djbclark/memory/feedback_self_compact.md`.
 
+**Per-model windows (2026-12-05, issue #1301; the "400k limit" some sessions showed).** The 300,000
+above is the top-level `autoCompactWindow`, and Claude Code ranks a per-model value above it: a
+window saved for the current model in `modelSettings[<model>].autoCompactWindow` beats the top-level
+key in the same file ([model-config docs](https://code.claude.com/docs/en/model-config)).
+The value `"auto"` there means "the window Anthropic tuned for this model". For a model with a native
+1M window, `auto` is **400K**, so the session compacts near 367K and its context readout shows a
+400k limit ([Compaction near 400K on a 1M model](https://code.claude.com/docs/en/model-config#compaction-near-400k-on-a-1m-model)).
+Claude Code itself wrote those `"auto"` entries into `~/.claude/settings.json` (its one-time
+"Autocompact now defaults to 400k tokens" prompt, or `/autocompact auto`), not our template, so on
+2026-12-05 about a dozen entries (`claude-sonnet-5-5`, `claude-opus-5-5`, `claude-fable-5*`, haiku,
+mythos, older opus) silently overrode the 300k. Precedence, highest first (same docs): the
+`CLAUDE_CODE_AUTO_COMPACT_WINDOW` env var, the `--autocompact` flag for one launch (it beats every
+settings scope), settings scopes by their usual order (managed first), and within one file the
+per-model `modelSettings` entry (`/autocompact N`) over the top-level `autoCompactWindow`; with none
+set, the model default (`auto`).
+
+The fix is in `bin/ade-settings-apply` (`docs/claude-settings-apply.md`, rule R2c): the template
+gives every `modelSettings` entry `"autoCompactWindow": 300000`, and the apply rewrites a live
+per-model value that is exactly `"auto"` to the template's window for that model, else the
+template's top-level 300000, also for models the template does not list. A live number (a window
+chosen with `/autocompact 500k`) is a deliberate choice and is never touched. `ade update` re-applies
+this, so an `auto` that Claude Code writes again (a fresh model id, the 400k prompt) is corrected at
+the next update, not at once; answer that prompt with **Keep** or close it.
+`context_size_nudge.py` and `context-watch` still read `"auto"` as unset (section 6 item 2), so they
+scored such a session against 267k while Claude Code compacted near 367k; with no `"auto"` left in
+live settings the two agree.
+
+### 2a. Per-session window exception (built 2026-12-05, issue #1301 part 2)
+
+Operator decision 2026-12-05: build the launch-time exception. The default stays 300000 everywhere; one
+session can run larger only through a request, a fresh operator approval, and a handoff. No approval, no
+exception (fail closed). Nothing in the live `~/.claude` changes and no setting persists.
+
+1. **Request** (the agent that wants the room): `bin/ade-window-exception request --window 600000 --reason "<why>"`
+   (`--agent` defaults to `PASEO_AGENT_ID`; window `300001..1000000`; reason one line, 200 characters; a request
+   is valid 24 h by default, `--ttl-hours`). It prints an id `wx-<12 hex>`.
+2. **Approve** (the operator, one click on Allow): `bin/ade-window-exception approve ID` shows agent, window, expiry
+   and the reason in a `sudo-ask --no-window -k` Allow dialog (same design as `ade-merge-ready approve-post`: scrubbed
+   env, never skipped by a flag, env var or open approval window, never a pasted GO line) and records the approval only
+   when it succeeds. The real gate here is the mouse click on Allow: sudo-ask ends with `sudo -k /usr/bin/printf`,
+   which is NOPASSWD on this machine, so no Touch ID is asked (2026-12-05, PR 1325 review F2). sudo-ask and the
+   ledger directory are found through the password database, never `$HOME` (an agent can repoint it), and a missing
+   sudo-ask REFUSES: there is no `sudo -k /usr/bin/true` fallback, which is NOPASSWD here, shows no text and would
+   record an approval nobody gave (F1). The reason is limited so the dialog is never cut at sudo-ask's 700
+   characters (an apostrophe costs 4 there, F3). The agent runs the command itself (`~/CLAUDE.md` item 10); the
+   operator clicks.
+3. **Launch**: `bin/ade-self-session handoff --window-exception ID ...` checks, before anything is created, that
+   the exception is approved, unexpired, unused and bound to the handing-off agent, and that the successor is
+   Claude. Then `paseo agent run --env CLAUDE_CODE_AUTO_COMPACT_WINDOW=<window> --label ade.window_exception=ID`.
+   The env var beats every settings scope, `--autocompact`, `/autocompact` and `modelSettings`
+   ([model-config](https://code.claude.com/docs/en/model-config)); `--autocompact` is not used because Paseo
+   cannot pass a Claude CLI flag. The handoff record carries `window_exception`, the successor prompt says so, and
+   the ledger line `consumed` (single use) names the successor. Single use is taken BEFORE the launch: under the
+   ledger lock the handoff appends `reserved` (bound to the handoff token), and `reserved` is not usable. A launch
+   that times out, returns a bad receipt or fails to write `consumed` leaves the exception spent (it is never released
+   to `approved`): the agent files a new request and the operator approves it again (F4). A later handoff of that successor starts at 300000
+   again unless it gets its own exception.
+4. **Ledger**: `~/.local/state/djbclark-ade/window-exceptions/ledger.jsonl` (`ADE_WINDOW_EXCEPTION_STATE`
+   overrides), append-only, mode 0600, flock-guarded: `requested` (agent, window, reason, expiry, digest),
+   `approved` (digest must match; `approved_by`), `reserved` (digest, handoff token), `consumed` (successor; only after a `reserved` line carrying the same handoff token). The first valid `requested` line for an id wins;
+   an approval with another digest, torn or absurdly nested lines and unreadable files grant nothing. It is a record, not a lock
+   against a same-user agent that edits the file; the dialog is what the operator actually approves.
+5. **Readers**: the hook already reads the session's own `CLAUDE_CODE_AUTO_COMPACT_WINDOW` (it is a child of the
+   session). 2026-12-05 fix: it now parses what Claude Code parses (`600000`, `500k`, `1M`, below 100000 counts as
+   100000, junk and `0` ignored) where it used to take only a plain whole number, so a numeric exception sets the
+   wall, boundary and hard tiers exactly (600000 gives wall 567k, 1M gives 967k). `bin/context-watch` cannot see
+   another agent's env, so for a Paseo agent that is the `consumed` successor of an exception it scores against the
+   ledger's window (`compaction_wall(..., launched_window)`) and the line gains `window exception wx-...` (JSON
+   `window_exception`). Anything unknown stays on the default.
+
+Limits, stated: (a) the ledger window is the LAUNCH value; Paseo may drop `--env` on a resume or daemon restart
+(inferred, memory note `reference_paseo_claude_context_window_controls`, untested), after which Claude compacts at the default
+again while `context-watch` still shows the exception; only the session's own hook is exact then. (b) `--env` on
+`paseo agent run` for a Claude agent is not yet proven live end to end; the tests prove the argv, the ledger and the
+readers, not Claude Code's behaviour. (c) The exception cannot exceed the model's own window (a 200k model stays
+200k: the hook caps it). (d) Option 1 of the earlier proposal, the operator typing `/autocompact N`, stays his own
+manual path.
+
 ## 3. Archived: native OpenCode compaction (not a live TUI)
 
 > **Archive (2026-11-09).** OpenCode is not a current TUI under the Pi-only
@@ -268,16 +346,27 @@ an existing permanent row of the same mode (a new reason or note) stay ungated; 
 
 ```bash
 ~/src/djbclark-ade/bin/load-watch ci decide /absolute/worktree local "Small offline focused checks; full matrix on GitHub"
-~/ops/site-private/bin/bgrun bin/pytest -q tests/test_go_context_plugin.py
+~/.local/bin/bgrun bin/pytest -q tests/test_go_context_plugin.py
 # Hook suites share a module basename: run separately to avoid import collisions.
-~/ops/site-private/bin/bgrun bin/pytest -q tests/test_context_size_nudge.py
-~/ops/site-private/bin/bgrun bin/pytest -q claude/hooks/handoff-tools/tests/test_context_size_nudge.py
+~/.local/bin/bgrun bin/pytest -q tests/test_context_size_nudge.py
+~/.local/bin/bgrun bin/pytest -q claude/hooks/handoff-tools/tests/test_context_size_nudge.py
 ```
+
+### Linux hosts without `sudo-ask` default to `ci` (operator ruling, 2026-12-17)
+
+`sudo-ask` (Allow dialog + Touch ID) is Mac-only, so a host that is not macOS and has no `sudo-ask` (not on `PATH`, not at
+`~/.local/bin/sudo-ask`; for example `vps-hub`) can never record `local` or `pending`. There an undecided directory counts as
+decided `ci` (implicit, reason "linux host without sudo-ask: CI-first by default (operator 2026-12-17)"): `load-watch ci check DIR`
+prints `ci`, the reason and the key `implicit:DIR`, and `load-watch ci status DIR [--json]` labels it `source: implicit`
+(`explicit` for a recorded row, `none` for undecided). `bgrun` then takes its normal `ci` path (a full build goes to CI, a targeted
+run stays here) and no longer prints the `local` / `approve-local` Touch ID hints, so agents need not hand-record `ci` per worktree.
+An explicit recorded row (`ci` with a real CI command, or a hand-written `local`) still wins; `ci decide DIR local|pending` there exits 1
+and says CI is the default; macOS and any host with `sudo-ask` are unchanged. `LW_LINUX_CI_DEFAULT=1|0` forces the default on or off (tests).
 
 ### macOS CI fallback (operator ruling, 2026-11-12)
 
 CI remains first. A macOS job that is especially slow on CI, or failed/was cancelled,
-may run locally through `~/ops/site-private-djbclark/bin/bgrun` only at 1-minute
+may run locally through `~/.local/bin/bgrun` only at 1-minute
 machine load <=16 **and** without host memory pressure. Linux/other heavy jobs stay on CI;
 a macOS PR leg still requires an explicit request. Slots and parallelism caps remain in force.
 
@@ -321,7 +410,7 @@ and arguments when `BG_CI_JOB` is unset. The fallback is evaluated per invocatio
 
 ```bash
 ~/src/djbclark-ade/bin/load-watch ci record /absolute/worktree --job xcode-tests --platform macos --attempt RUN-JOB-ID --result cancelled
-BG_CI_PLATFORM=macos BG_CI_JOB=xcode-tests ~/ops/site-private-djbclark/bin/bgrun swift test
+BG_CI_PLATFORM=macos BG_CI_JOB=xcode-tests ~/.local/bin/bgrun swift test
 ```
 
 ## 5. Primary sources (archived OpenCode docs)
@@ -339,9 +428,9 @@ BG_CI_PLATFORM=macos BG_CI_JOB=xcode-tests ~/ops/site-private-djbclark/bin/bgrun
 
 ## 6. Live readout: `bin/context-watch` (2026-10-28; nudge bands 2026-11-09)
 
-`bin/context-watch` prints, for each running Claude Code agent, its context size against the
-compaction ceiling that actually triggers, fullest first. Do **not** trust Paseo Desktop's own
-context meter for headroom: it divides by the model-manifest window (often 1M) and ignores
+`bin/context-watch` lists Paseo agents with measured context, fullest first, and includes an
+unknown row when it cannot read an agent's size. Claude's ceiling is its auto-compaction wall.
+For Claude, Paseo Desktop's own meter divides by the model-manifest window (often 1M) and ignores
 `autoCompactWindow` (upstream [getpaseo/paseo#4949](https://github.com/getpaseo/paseo/issues/4949),
 open 2026-10-28). The meter fix belongs upstream; this tool is the in-repo live readout that
 scores against the real autoCompact wall and labels the nudge tier the Claude hook would use.
@@ -362,7 +451,7 @@ hook's `_tiers`; `early` only when
 `--json` (list of records for scripts; adds `nudge_band`, `nudge_level`, `nudge_growth`,
 `paseo_window`, `paseo_pct`), `--min-pct N` (hide emptier agents and unknown sizes; compared
 unrounded), `--min-band BAND` (hide agents below `ok|early|boundary|hard|wall` and every
-unknown size), `--source auto|paseo|recent`, `--recent-minutes M` (both numbers finite and not
+unknown size), `--source auto|paseo|pi|recent`, `--recent-minutes M` (both numbers finite and not
 negative, else exit 2). Read-only, writes not even bytecode, exit 0 always (2 for bad usage).
 Titles and cwd go through `context-watch`'s `clean_text` (copied from the removed `fleet.py`,
 2026-11-06) onto one line; ids must be uuids. It is not wired into `fleet-watch` or
@@ -379,20 +468,36 @@ Titles and cwd go through `context-watch`'s `clean_text` (copied from the remove
    minus `AUTO_COMPACT_BUFFER` (33,000). Window = min(configured, model window). Configured: `CLAUDE_CODE_AUTO_COMPACT_WINDOW`
    of the `context-watch` process (assumed to beat settings), else `modelSettings[<model>].autoCompactWindow`,
    else `autoCompactWindow` of `~/.claude/settings.json` (300,000 today, so 267,000); `"auto"` counts as
-   unset. Model window: 1M for a `[1m]` id, 200k for Haiku (Claude Code caps the window at the model's),
+   unset (Claude Code itself uses 400K for `auto` on a native 1M model, so a live `"auto"` makes this
+   readout understate the real ceiling; `ade-settings-apply` rewrites it, section 2). Model window: 1M for a `[1m]` id, 200k for Haiku (Claude Code caps the window at the model's),
    unknown for any other id; the model comes from the provider string (`claude/<model>`), else the
    transcript's newest assistant record. With neither: 1M when settings `model` carries `[1m]`, else
    the hook's 300k fallback (267k; this readout guessed 200k before 2026-11-21 and so disagreed with the
    hook). Not read, because unknowable from outside: the agent's own env (the hook, a child of the
    session, does see it), project settings, `--autocompact`.
-3. **Which agents.** `paseo ls -g --background --json` supplies the agent ids and titles for every `claude...`
-   provider; it carries no session id, so the session is `persistence.sessionId` in
+3. **Which agents.** `paseo ls -g --background --json` supplies the agent IDs and titles, including background
+   agents. For Claude, the session is `persistence.sessionId` in
    `~/.paseo/agents/*/<agent id>.json` and the transcript is `~/.claude/projects/*/<sessionId>.jsonl`.
    An agent with no state file prints `?`: the newest transcript of its cwd is not guessed because
    several agents share a cwd. If `paseo` is missing, fails or prints no JSON, the fallback lists
    top-level transcripts modified in the last 30 minutes (id = session id, title = cwd basename),
    which also covers Claude Code outside Paseo (a bare terminal). `--source recent` forces it.
-4. **Tests.** `tests/test_context_watch.py` runs the script against a scratch HOME, `PASEO_HOME`
+4. **Pi (2026-12-13, issue #1475).** `--source pi` filters the Paseo listing to Pi seats.
+   The reader verifies the native handle and session ID in Paseo's local state when available.
+   Without a handle, it checks `~/.pi/agent/sessions/--<cwd-slug>--/` for the closest session header
+   timestamp within 120 seconds of the agent's creation time. The header cwd must match. The newer
+   file wins a timestamp tie. JSON records the lookup as `transcript_match: "native-handle"` or
+   `"cwd-start"`. The lifecycle evaluator uses its verified native Pi reader, which also estimates
+   tokens from messages added after the last persisted usage.
+   The reader walks backward along the active transcript branch to the latest usable assistant
+   `usage.totalTokens`, skipping a partial final line. A compaction or context edit after the last
+   usage invalidates the older measurement. Paseo's `LastUsage` is cumulative and is excluded.
+   The ceiling is the route's model window from reported metadata, Pi's `models.json`, or a known
+   exact route catalog such as ClinePass. A missing ceiling leaves the token count visible with
+   `pct: null` and `reason: "unknown-ceiling:pi"`. Rows with no size carry `size: "unknown"` and
+   a provider-qualified reason such as `no-transcript:pi` or `unsupported-provider:codex`. Pi has
+   no Claude nudge band, so `--min-band` filters those rows out.
+5. **Tests.** `tests/test_context_watch.py` runs the script against a scratch HOME, `PASEO_HOME`
    and a fake `paseo` (`CONTEXT_WATCH_PASEO`).
 
 ## 7. Fresh-session cost: `bin/context-budget-check` (2026-10-18; a Paseo schedule since 2026-11-06)
@@ -402,7 +507,12 @@ and `~`), compares the totals and the memory, skills and MCP rows with their bud
 `~/.local/state/context-budget/<date>.json`, and sends one `hermes-ping` line on a breach or a rise. `--instruction-lint`
 adds `bin/instruction-lint`'s counts, report-only (over each measured directory, so `~` covers `~/AGENTS.md` and
 `~/.cursor/rules/home-agents.mdc`; or run `bin/instruction-lint --root ~` / pass those paths as FILE args — `~` in a
-FILE expands). Exit 0 ok, 1 breach or rise, 3 a directory it could not measure. It
+FILE expands). `--skill-dirs` (2026-12-10, issue #1454) adds a read-only cross-TUI skill-directory audit over
+`~/.agents/skills`, `~/.codex/skills`, `~/.claude/skills`, `~/.gemini/skills`, and `~/.local/share/skill-everywhere/skills`
+(`CONTEXT_BUDGET_HOME` overrides `~` in tests), reporting entry/valid/dir/dangling counts and capped (`<= 16 KiB` non-blocking
+read) YAML frontmatter bytes without altering the exit code or sending standalone pings; `--skill-dirs-only` runs only that
+audit without calling `claude`, writing state, or pinging (exiting 0 when clean, 1 when dangling symlinks or `> 100` valid skills
+are present). Exit 0 ok, 1 breach or rise, 3 a directory it could not measure. It
 runs nightly as a Paseo schedule (J3): the `paseo schedule create` line is in the script's module docstring; the launchd job and its
 `install`/`uninstall` subcommands were removed 2026-11-06 (E5). Tests: `tests/test_context_budget_check.py`.
 
