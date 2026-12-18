@@ -1,0 +1,458 @@
+{
+  "schema_version": 1,
+  "repo": "frdminc/djbclark-ade",
+  "snapshot_date": "2026-12-18",
+  "window_utc": {
+    "start": "2026-12-04T14:27:15.216038+00:00",
+    "end": "2026-12-18T14:27:15.216038+00:00"
+  },
+  "total_runs": 4630,
+  "jobs_sampled_runs": 252,
+  "est_total_runner_min_14d": 38963.2,
+  "tests_share_pct": 95.1,
+  "tests_by_event_runner_min_14d": {
+    "pull_request": 29563.7,
+    "push": 7499.3,
+    "workflow_dispatch": 0.0
+  },
+  "runs_by_trigger": {
+    "workflow_run": 1138,
+    "pull_request": 2160,
+    "push:other_branch": 297,
+    "push:master": 933,
+    "workflow_dispatch": 71,
+    "schedule": 24,
+    "push:ci/run/*": 7
+  },
+  "runs_by_conclusion": {
+    "success": 3780,
+    "failure": 374,
+    "cancelled": 416,
+    "queued": 6,
+    "startup_failure": 3,
+    "skipped": 46,
+    "in_progress": 5
+  },
+  "workflows": [
+    {
+      "workflow": "Adversary marker",
+      "runs": 1215,
+      "completed_runs": 1212,
+      "sampled_runs": 8,
+      "mean_exec_min_per_run": 0.29,
+      "est_runner_min_14d": 351.0,
+      "method": "sampled-mean x completed_runs"
+    },
+    {
+      "workflow": "Tests",
+      "runs": 1140,
+      "completed_runs": 1134,
+      "sampled_runs": 150,
+      "est_runner_min_14d": 37063.0,
+      "method": "stratum-weighted by (is_dec18, event, conclusion)"
+    },
+    {
+      "workflow": "Gitleaks",
+      "runs": 1131,
+      "completed_runs": 1130,
+      "sampled_runs": 8,
+      "mean_exec_min_per_run": 0.15,
+      "est_runner_min_14d": 169.5,
+      "method": "sampled-mean x completed_runs"
+    },
+    {
+      "workflow": "NATS coordination conformance",
+      "runs": 287,
+      "completed_runs": 287,
+      "sampled_runs": 8,
+      "mean_exec_min_per_run": 2.76,
+      "est_runner_min_14d": 791.0,
+      "method": "sampled-mean x completed_runs"
+    },
+    {
+      "workflow": "Roster",
+      "runs": 249,
+      "completed_runs": 249,
+      "sampled_runs": 8,
+      "mean_exec_min_per_run": 0.13,
+      "est_runner_min_14d": 32.7,
+      "method": "sampled-mean x completed_runs"
+    },
+    {
+      "workflow": "Router quota taxonomy",
+      "runs": 222,
+      "completed_runs": 222,
+      "sampled_runs": 8,
+      "mean_exec_min_per_run": 0.43,
+      "est_runner_min_14d": 94.4,
+      "method": "sampled-mean x completed_runs"
+    },
+    {
+      "workflow": "NATS runtime distribution",
+      "runs": 165,
+      "completed_runs": 164,
+      "sampled_runs": 8,
+      "mean_exec_min_per_run": 1.86,
+      "est_runner_min_14d": 305.4,
+      "method": "sampled-mean x completed_runs"
+    },
+    {
+      "workflow": "NATS backup recovery",
+      "runs": 80,
+      "completed_runs": 80,
+      "sampled_runs": 8,
+      "mean_exec_min_per_run": 0.27,
+      "est_runner_min_14d": 21.5,
+      "method": "sampled-mean x completed_runs"
+    },
+    {
+      "workflow": "Self-session evidence",
+      "runs": 57,
+      "completed_runs": 57,
+      "sampled_runs": 8,
+      "mean_exec_min_per_run": 0.4,
+      "est_runner_min_14d": 22.7,
+      "method": "sampled-mean x completed_runs"
+    },
+    {
+      "workflow": "Pi extension paths",
+      "runs": 34,
+      "completed_runs": 34,
+      "sampled_runs": 8,
+      "mean_exec_min_per_run": 0.26,
+      "est_runner_min_14d": 8.9,
+      "method": "sampled-mean x completed_runs"
+    },
+    {
+      "workflow": "NATS integration",
+      "runs": 28,
+      "completed_runs": 28,
+      "sampled_runs": 8,
+      "mean_exec_min_per_run": 0.26,
+      "est_runner_min_14d": 7.2,
+      "method": "sampled-mean x completed_runs"
+    },
+    {
+      "workflow": "Fork patch release",
+      "runs": 8,
+      "completed_runs": 8,
+      "sampled_runs": 8,
+      "mean_exec_min_per_run": 0.16,
+      "est_runner_min_14d": 1.3,
+      "method": "sampled-mean x completed_runs"
+    },
+    {
+      "workflow": "Linux CI",
+      "runs": 7,
+      "completed_runs": 7,
+      "sampled_runs": 7,
+      "mean_exec_min_per_run": 12.38,
+      "est_runner_min_14d": 86.7,
+      "method": "sampled-mean x completed_runs"
+    },
+    {
+      "workflow": "Pi manual providers",
+      "runs": 2,
+      "completed_runs": 2,
+      "sampled_runs": 2,
+      "mean_exec_min_per_run": 0.6,
+      "est_runner_min_14d": 1.2,
+      "method": "sampled-mean x completed_runs"
+    },
+    {
+      "workflow": "Gitleaks Mirror SHA Scan",
+      "runs": 2,
+      "completed_runs": 2,
+      "sampled_runs": 2,
+      "mean_exec_min_per_run": 2.96,
+      "est_runner_min_14d": 5.9,
+      "method": "sampled-mean x completed_runs"
+    },
+    {
+      "workflow": "Fork Journal transactions",
+      "runs": 2,
+      "completed_runs": 2,
+      "sampled_runs": 2,
+      "mean_exec_min_per_run": 0.21,
+      "est_runner_min_14d": 0.4,
+      "method": "sampled-mean x completed_runs"
+    },
+    {
+      "workflow": "ADE CI shadow synthetic smoke",
+      "runs": 1,
+      "completed_runs": 1,
+      "sampled_runs": 1,
+      "mean_exec_min_per_run": 0.37,
+      "est_runner_min_14d": 0.4,
+      "method": "sampled-mean x completed_runs"
+    }
+  ],
+  "key_jobs": {
+    "Tests / pytest-linux": {
+      "sample_n": 145,
+      "exec_p50_min": 37.23,
+      "exec_p90_min": 46.52,
+      "exec_mean_min": 28.02,
+      "queue_normal_p50_sec": 2.0,
+      "queue_normal_p90_sec": 85.0,
+      "queue_dec18_p50_sec": 826.0,
+      "queue_dec18_p90_sec": 4749.0,
+      "queue_dec18_max_sec": 5892.0
+    },
+    "Tests / context-policy": {
+      "sample_n": 145,
+      "exec_p50_min": 1.75,
+      "exec_p90_min": 2.35,
+      "exec_mean_min": 1.67,
+      "queue_normal_p50_sec": 2.0,
+      "queue_normal_p90_sec": 59.0,
+      "queue_dec18_p50_sec": 806.0,
+      "queue_dec18_p90_sec": 4448.0,
+      "queue_dec18_max_sec": 6760.0
+    },
+    "Gitleaks / Gitleaks": {
+      "sample_n": 8,
+      "exec_p50_min": 0.13,
+      "exec_p90_min": 0.17,
+      "exec_mean_min": 0.15,
+      "queue_normal_p50_sec": 2.0,
+      "queue_normal_p90_sec": 135.0,
+      "queue_dec18_p50_sec": 2698.0,
+      "queue_dec18_p90_sec": 6377.0,
+      "queue_dec18_max_sec": 6377.0
+    },
+    "Adversary marker / resolve": {
+      "sample_n": 8,
+      "exec_p50_min": 0.12,
+      "exec_p90_min": 0.13,
+      "exec_mean_min": 0.12,
+      "queue_normal_p50_sec": 2.0,
+      "queue_normal_p90_sec": 2.0,
+      "queue_dec18_p50_sec": 0.0,
+      "queue_dec18_p90_sec": 0.0,
+      "queue_dec18_max_sec": 0.0
+    },
+    "NATS coordination conformance / protocol": {
+      "sample_n": 8,
+      "exec_p50_min": 2.17,
+      "exec_p90_min": 2.53,
+      "exec_mean_min": 2.28,
+      "queue_normal_p50_sec": 2.0,
+      "queue_normal_p90_sec": 2.0,
+      "queue_dec18_p50_sec": 0.0,
+      "queue_dec18_p90_sec": 0.0,
+      "queue_dec18_max_sec": 0.0
+    },
+    "NATS coordination conformance / plugin-loader": {
+      "sample_n": 8,
+      "exec_p50_min": 0.47,
+      "exec_p90_min": 0.52,
+      "exec_mean_min": 0.47,
+      "queue_normal_p50_sec": 2.0,
+      "queue_normal_p90_sec": 3.0,
+      "queue_dec18_p50_sec": 0.0,
+      "queue_dec18_p90_sec": 0.0,
+      "queue_dec18_max_sec": 0.0
+    },
+    "NATS runtime distribution / runtime": {
+      "sample_n": 8,
+      "exec_p50_min": 0.47,
+      "exec_p90_min": 0.58,
+      "exec_mean_min": 0.47,
+      "queue_normal_p50_sec": 2.0,
+      "queue_normal_p90_sec": 22.0,
+      "queue_dec18_p50_sec": 8.0,
+      "queue_dec18_p90_sec": 8.0,
+      "queue_dec18_max_sec": 8.0
+    },
+    "NATS runtime distribution / deployment-package": {
+      "sample_n": 8,
+      "exec_p50_min": 1.4,
+      "exec_p90_min": 1.57,
+      "exec_mean_min": 1.39,
+      "queue_normal_p50_sec": 2.0,
+      "queue_normal_p90_sec": 6.0,
+      "queue_dec18_p50_sec": 24.0,
+      "queue_dec18_p90_sec": 24.0,
+      "queue_dec18_max_sec": 24.0
+    },
+    "Router quota taxonomy / routing": {
+      "sample_n": 8,
+      "exec_p50_min": 0.43,
+      "exec_p90_min": 0.45,
+      "exec_mean_min": 0.42,
+      "queue_normal_p50_sec": 1.0,
+      "queue_normal_p90_sec": 2.0,
+      "queue_dec18_p50_sec": 95.0,
+      "queue_dec18_p90_sec": 95.0,
+      "queue_dec18_max_sec": 95.0
+    },
+    "NATS backup recovery / isolated-recovery": {
+      "sample_n": 8,
+      "exec_p50_min": 0.27,
+      "exec_p90_min": 0.32,
+      "exec_mean_min": 0.27,
+      "queue_normal_p50_sec": 2.0,
+      "queue_normal_p90_sec": 2.0,
+      "queue_dec18_p50_sec": 22.0,
+      "queue_dec18_p90_sec": 3478.0,
+      "queue_dec18_max_sec": 4040.0
+    },
+    "Roster / publish": {
+      "sample_n": 8,
+      "exec_p50_min": 0.13,
+      "exec_p90_min": 0.17,
+      "exec_mean_min": 0.13,
+      "queue_normal_p50_sec": 2.0,
+      "queue_normal_p90_sec": 61.0,
+      "queue_dec18_p50_sec": 6.0,
+      "queue_dec18_p90_sec": 6.0,
+      "queue_dec18_max_sec": 6.0
+    },
+    "Self-session evidence / focused": {
+      "sample_n": 8,
+      "exec_p50_min": 0.4,
+      "exec_p90_min": 0.45,
+      "exec_mean_min": 0.4,
+      "queue_normal_p50_sec": 2.0,
+      "queue_normal_p90_sec": 2.0,
+      "queue_dec18_p50_sec": 0.0,
+      "queue_dec18_p90_sec": 0.0,
+      "queue_dec18_max_sec": 0.0
+    },
+    "Linux CI / pytest (tests/)": {
+      "sample_n": 7,
+      "exec_p50_min": 12.18,
+      "exec_p90_min": 25.85,
+      "exec_mean_min": 12.38,
+      "queue_normal_p50_sec": 0.0,
+      "queue_normal_p90_sec": 0.0,
+      "queue_dec18_p50_sec": 459.0,
+      "queue_dec18_p90_sec": 1155.0,
+      "queue_dec18_max_sec": 4380.0
+    }
+  },
+  "waste_indicators": {
+    "tests_pr_runs": 904,
+    "tests_pr_distinct_branches": 244,
+    "tests_pr_runs_per_pr": 3.7,
+    "tests_pr_superseded_in_flight": 471,
+    "tests_pr_superseded_ran_to_finish_pre_1571": 392,
+    "tests_pr_non_final_heads": 660,
+    "duplicate_push_plus_pr_same_sha": {
+      "NATS coordination conformance": 79,
+      "Router quota taxonomy": 61,
+      "NATS backup recovery": 16,
+      "Pi extension paths": 4,
+      "total": 160
+    },
+    "superseded_in_flight_workflows_without_concurrency": {
+      "NATS coordination conformance": 45,
+      "Router quota taxonomy": 19,
+      "NATS runtime distribution": 18,
+      "NATS backup recovery": 10,
+      "Self-session evidence": 10,
+      "NATS integration": 3,
+      "Pi extension paths": 2,
+      "Pi manual providers": 1,
+      "total": 108
+    },
+    "ci_run_offloads": {
+      "runs": 7,
+      "all_on_2026_12_18_after_0442z_shim_fix": true,
+      "cancelled": 7,
+      "unconsumed_heuristic_count": 7,
+      "unconsumed_heuristic": "100% cancelled before completion AND 100% duplicated a target commit SHA with an already-active or completed pull_request Tests run",
+      "burned_runner_min_before_cancel": 86.7,
+      "duplicate_of_existing_pr_sha": 7
+    }
+  },
+  "prs_14d": {
+    "created": 244,
+    "merged": 236,
+    "file_categories": {
+      "narrow_code_1_to_4_files": 107,
+      "broad_code_5plus_files": 88,
+      "skills_md_plus_docs_only": 14,
+      "docs_changelog_root_only": 34,
+      "workflow_only": 1
+    }
+  },
+  "daily_runs_utc": {
+    "2026-12-04": {
+      "total_runs": 19,
+      "tests_runs": 5,
+      "ci_run_branches": 0
+    },
+    "2026-12-05": {
+      "total_runs": 658,
+      "tests_runs": 169,
+      "ci_run_branches": 0
+    },
+    "2026-12-06": {
+      "total_runs": 713,
+      "tests_runs": 178,
+      "ci_run_branches": 0
+    },
+    "2026-12-07": {
+      "total_runs": 443,
+      "tests_runs": 103,
+      "ci_run_branches": 0
+    },
+    "2026-12-08": {
+      "total_runs": 219,
+      "tests_runs": 64,
+      "ci_run_branches": 0
+    },
+    "2026-12-09": {
+      "total_runs": 489,
+      "tests_runs": 107,
+      "ci_run_branches": 0
+    },
+    "2026-12-10": {
+      "total_runs": 258,
+      "tests_runs": 70,
+      "ci_run_branches": 0
+    },
+    "2026-12-11": {
+      "total_runs": 134,
+      "tests_runs": 29,
+      "ci_run_branches": 0
+    },
+    "2026-12-12": {
+      "total_runs": 37,
+      "tests_runs": 10,
+      "ci_run_branches": 0
+    },
+    "2026-12-13": {
+      "total_runs": 157,
+      "tests_runs": 40,
+      "ci_run_branches": 0
+    },
+    "2026-12-14": {
+      "total_runs": 211,
+      "tests_runs": 48,
+      "ci_run_branches": 0
+    },
+    "2026-12-15": {
+      "total_runs": 46,
+      "tests_runs": 13,
+      "ci_run_branches": 0
+    },
+    "2026-12-16": {
+      "total_runs": 89,
+      "tests_runs": 25,
+      "ci_run_branches": 0
+    },
+    "2026-12-17": {
+      "total_runs": 308,
+      "tests_runs": 86,
+      "ci_run_branches": 0
+    },
+    "2026-12-18": {
+      "total_runs": 849,
+      "tests_runs": 193,
+      "ci_run_branches": 7
+    }
+  }
+}
