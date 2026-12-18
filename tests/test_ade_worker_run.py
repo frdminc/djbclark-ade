@@ -1139,6 +1139,44 @@ def test_footer_line_is_appended_to_the_brief_once(env):
     assert (ROOT / "docs/dispatch-footer.md").is_file() and str(ROOT) in FOOTER_LINE  # an absolute path from the repo root
 
 
+@pytest.mark.parametrize("ticket", [None, "T03"])
+def test_footer_names_lead_progress_destination(env, ticket):
+    env.state(LEAD, LEAD_WKS)
+    state_path = env.home / "agents/proj" / f"{LEAD}.json"
+    state = json.loads(state_path.read_text())
+    state_path.write_text(json.dumps({**state, "cwd": "/repo/lead worktree"}))
+    extra = ["--progress-ticket", ticket] if ticket else []
+    result = env.run(
+        "--lead", LEAD, "--slice", "a", "--cwd", "/repo",
+        *extra, "--", "--no-wait", "BRIEF",
+    )
+    assert result.returncode == 0, result.stderr
+    brief = run_argv(env)[-1]
+    expected = (
+        f"BRIEF\n\n{ftail(env, 'a')}\n\nLead Progress destination: "
+        f"PASEO_WORKSPACE_ID={LEAD_WKS}, worktree '/repo/lead worktree'."
+    )
+    assert brief.startswith(expected)
+    if ticket:
+        assert f"Assigned Progress ticket: {ticket}." in brief
+        assert (
+            f"(cd '/repo/lead worktree' && PASEO_WORKSPACE_ID={LEAD_WKS} "
+            f"paseo-progress ticket update {ticket} <flags>)"
+        ) in brief
+    else:
+        assert brief == expected
+
+
+def test_progress_ticket_without_lead_destination_keeps_delivery_footer(env):
+    result = env.run(
+        "--lead", LEAD, "--slice", "a", "--cwd", "/repo",
+        "--progress-ticket", "T03", "--", "--no-wait", "BRIEF",
+    )
+    assert result.returncode == 0, result.stderr
+    assert "Progress ticket updates unavailable" in result.stderr
+    assert run_argv(env)[-1] == f"BRIEF\n\n{ftail(env, 'a')}"
+
+
 def test_footer_not_doubled_when_the_brief_already_names_it(env):
     brief = f"BRIEF {ROOT}/docs/dispatch-footer.md"
     env.run("--lead", LEAD, "--slice", "a", "--window-middle", "Wave 7", "--cwd", "/repo", "--", "--no-wait", brief)

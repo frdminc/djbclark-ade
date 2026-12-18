@@ -129,7 +129,7 @@ The generated window and tab phrases and any title an agent chooses itself must 
 The env-stripped launch has no caller workspace, so each `--new-workspace` launch makes its own window, and archiving an agent keeps its window. `bin/ade-worker-run` does the whole recipe, so use it for every worker:
 
 ```bash
-ade-worker-run --lead LEAD --slice NAME [--window-middle "Wave 7"] [--repo NAME] [--cwd ~/src/<repo>] [--worktree <slice worktree>] [--no-footer] -- \
+ade-worker-run --lead LEAD --slice NAME [--window-middle "Wave 7"] [--repo NAME] [--cwd ~/src/<repo>] [--worktree <slice worktree>] [--progress-ticket ID] [--no-footer] -- \
   <the paseo run arguments of the launch above: --provider … --mode … --no-wait "$(cat brief-with-footer.md)">
 # a worker the OPERATOR asked you for interactively ("open a new sonnet tab to …"): a tab in your own LEAD window
 ade-worker-run --lead LEAD --slice NAME --placement lead -- <the same paseo run arguments>      # alias --interactive
@@ -199,6 +199,14 @@ rd-01, 2026-11-14; for `frontier`, `Choice.dispatch` carries `--reservation '<re
 the brief yourself. For parallel same-pool waves, re-plan (or stagger) so combined floor estimates stay under remaining. Create a workspace only with native `paseo workspace create` or
 `paseo run --new-workspace …` when deliberate — ordinary dispatch never mints workspaces; the one routine mint is the
 lead's first launch of a run, which opens its WORKER box (above).
+When tracking a fan-out in Progress, start the run from the lead's worktree.
+Use `paseo-progress ticket add "Slice title" --estimate <minutes>` there once
+per slice and capture each printed ticket ID. Insert `--progress-ticket T01`
+before the dispatch command's `--` separator, using the ID for that slice.
+Local workers use the footer's lead worktree and workspace ID to update that
+ticket. For a remote worker, update the ticket from the lead's worktree as its
+reports arrive. Reports, `.done` and acknowledgements still govern delivery.
+
 For a by-hand launch only (`ade-worker-run` sets the workspace itself; pass none of these flags after `--`; its own `--cwd` from the plan line stays): agent-origin runs, or runs with `PASEO_WORKSPACE_ID` set, must explicitly select a workspace:
 `--cwd` alone inherits the parent agent's workspace and directory. Pass `--workspace` (validated against
 `paseo workspace ls --json` and `-C` / `--cwd`) and never emit `--new-workspace` on an ordinary launch.

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Launch a lead's worker into its WORKER box (or LEAD or OTHER box), and archive a box safely.
 
-  ade-worker-run --lead ID --slice NAME [--window-middle WORK] [--repo NAME] [--cwd DIR] [--worktree DIR] [--rebind-claim] [--no-footer]
+  ade-worker-run --lead ID --slice NAME [--window-middle WORK] [--repo NAME] [--cwd DIR] [--worktree DIR] [--rebind-claim] [--progress-ticket ID] [--no-footer]
                  [--brief-file PATH|-] [--placement worker|lead|other | --interactive | --other] -- <paseo run args...>
   ade-worker-run archive-window --lead ID [--window-middle WORK] [--repo NAME] [--placement worker|other] [--idle-handled] [--dry-run]
   ade-worker-run rename-main --lead ID [--window-middle WORK] [--repo NAME]      (alias: rename-lead)
@@ -1145,6 +1145,29 @@ def add_footer_values(rest: list[str], values: dict[str, str], created: bool = F
     return [*rest[:-1], f"{rest[-1]}\n\n{line}"]
 
 
+def add_progress_footer(rest: list[str], lead: str, ticket: str | None) -> list[str]:
+    """Use the lead's Paseo record, never the launching shell or the worker's cwd."""
+    state = state_file(lead) or {}
+    workspace = state.get("workspaceId")
+    worktree = state.get("cwd")
+    if not (
+        isinstance(workspace, str) and WKS_RE.fullmatch(workspace)
+        and isinstance(worktree, str) and os.path.isabs(worktree)
+        and not has_control_char(worktree)
+    ):
+        if ticket:
+            sys.stderr.write("ade-worker-run: Progress ticket updates unavailable: lead workspace or worktree unknown\n")
+        return rest
+
+    destination = f"Lead Progress destination: PASEO_WORKSPACE_ID={workspace}, worktree {shlex.quote(worktree)}."
+    if ticket:
+        destination += (
+            f" Assigned Progress ticket: {ticket}. Run the footer's updates with this command prefix:\n"
+            f"(cd {shlex.quote(worktree)} && PASEO_WORKSPACE_ID={workspace} paseo-progress ticket update {ticket} <flags>)"
+        )
+    return [*rest[:-1], f"{rest[-1]}\n\n{destination}"]
+
+
 def has_control_char(p: str) -> bool:
     """True when the path holds a control, format or line/paragraph-separator character (a newline, U+2028 or U+2029 would split the
     brief line that names it; U+202E reverses how the rest of the path reads)."""
@@ -2040,6 +2063,9 @@ def _launch(opts, rest: list[str], paseo_env_stack: contextlib.ExitStack) -> int
     lead, name = opts.lead, opts.slice
     check_names(lead, name)
     check_caller(lead, opts.on_behalf_of_lead)
+    progress_ticket = getattr(opts, "progress_ticket", None)
+    if progress_ticket is not None and not re.fullmatch(r"T[0-9]+", progress_ticket):
+        raise Refused("--progress-ticket must be a Progress ticket ID such as T01")
     coord_mod = None
     lead_role = None
     coord_msg_id = None
@@ -2170,6 +2196,8 @@ def _launch(opts, rest: list[str], paseo_env_stack: contextlib.ExitStack) -> int
         if rem_rc == 75:
             return 75
         if rem_rc == 0 and rem_out is not None:
+            if progress_ticket:
+                sys.stderr.write("ade-worker-run: lead Progress ticket updates require a local worker; update this ticket from the lead\n")
             print(json.dumps(rem_out))
             return 0
         # rem_rc == -1: auto-pinned to local; apply deferred --mcp resolution locally before falling through.
@@ -2220,6 +2248,8 @@ def _launch(opts, rest: list[str], paseo_env_stack: contextlib.ExitStack) -> int
             msg_id=coord_msg_id,
             defer_wake_to_sync=bool(getattr(opts, "defer_wake_to_sync", False)),
         )
+        if not lead_server_id:
+            rest = add_progress_footer(rest, lead, progress_ticket)
     worktree = opts.worktree or (cwd if opts.cwd and wsn.linked_worktree(cwd) else None)  # named in the tab, never used as a path
     raw_claim_path = (os.path.realpath(check_path_text("--worktree", os.path.expanduser(opts.worktree)))
                       if opts.worktree else (cwd if opts.cwd and wsn.linked_worktree(cwd) else None))
@@ -2746,6 +2776,7 @@ def main(argv: list[str]) -> int:
         p.add_argument("--repo")
         p.add_argument("--cwd", type=os.path.expanduser)  # a leading `~` is the caller's home even when no shell expanded it (--cwd=~/x, a quoted ~)
         p.add_argument("--no-footer", action="store_true")
+        p.add_argument("--progress-ticket", metavar="ID", help="lead Progress ticket for a local worker's footer (for example T01)")
         p.add_argument("--worktree", help="the worktree the worker writes in, named in its tab (`[wt: <dir>]`); a --cwd that is a "
                        "linked worktree is named without this")
         p.add_argument("--rebind-claim", action="store_true",
