@@ -127,6 +127,20 @@ unrouted with the reason, and `reserve` exits 1; non-frontier kinds plan as befo
 D5. **Held through completion (not just launch).** A reservation stays `held` until `release` (the consumer finished) or its
 `until` (the `--ttl` ceiling, default 3 h, max 24 h; `renew` extends). It is not released by launching. Archive or close the finished frontier worker when releasing its reservation so it does not remain counted as an unreserved live frontier consumer. Expiry is the backstop for
 a holder that died; `ls --check-holders` adds `holder_live` from `paseo ls` for a human to judge, and does not reap.
+**Auto-release when every consumer has finished (Issue #1631, 2026-12-18).** A holder that forgets `release` no longer keeps
+the slot for the whole TTL. Lazily, at the start of `ls`, `plan`/`adjust` and `reserve`, `route_agent.py` reads the ledger and,
+for each live `held` row that has bound `consumers`, no pending `launch_claim` and no pending operator override, takes a
+`paseo ls -a -g` census (fresh, not memoised; the paired peer's census for a `<server_id>:<agent_id>` consumer). When EVERY
+consumer is `closed` or archived (`archived` / `archivedAt`), the row becomes `settling` under the ledger lock exactly as
+`release` does (`released_at` = now, estimate kept until a post-release reading, D6) and carries
+`auto_released = {at, consumers: {id: status}}`; one JSONL line (`reservation`, `pool`, `holder`, `consumers` with their
+statuses, `operation: "auto-release"`) is appended to `frontier-auto-releases.jsonl` beside the ledger, and a stderr note names
+the reservation and consumers. It fails closed: a consumer that is `running`, `idle` or `initializing` keeps the row held
+(quiet, the normal case); a consumer that is missing from the census, listed twice, malformed, in any other status (`error`
+included: only `closed` and archived are terminal), unreachable (host offline, unreadable `paseo ls`) or a bare id on a row that
+targets another host leaves the row held and the stderr note gives the reason; a row with zero consumers is never touched (use
+`release`). There is no daemon and no hook. An already settling row is not a candidate, so a second pass changes nothing, and a
+later manual `release` is the usual no-op. `ls --json` shows the settled row as `state: "settling"`.
 D6. **Refreshed reconciliation (Issue #1348).** `release` turns a row `settling`: the estimate keeps being subtracted from headroom until a quota reading OF THAT POOL, CAPTURED AFTER the release, exists (`reading_at >= released_at`; the pool's own
 `age_s` gives its capture time, only when `load_snapshot` marked it `age_own`: an age copied from the payload or the snapshot file proves nothing, and a missing age never reconciles; the clock is taken before the snapshot load, since the age is measured inside it). An unreconciled `settling` row is **never silently dropped on timeout**: once `SETTLE_MAX_S` (30 minutes, `settle_until <= now`) passes without a verified post-release reading, its estimate stays subtracted AND admission fails closed (`reserve` exits 75 and `plan`/`adjust` unroute `frontier` on that pool and its `shares_pool` peers, naming the timed-out reservation id(s) and telling the caller to run `aiuse --available --live`). **Pruning invariant & reconciliation watermark:** a write (`reserve`, `release`, `renew`, `attach`) prunes a `settling` row ONLY when it is BOTH `reconciled(row, reading_at)` AND past `settle_until` (never early before `settle_until`, and never on timeout while unreconciled), and advances the pool's `reconciled_at` watermark in the ledger to `max(released_at)` of pruned releases so another in-flight caller holding an older or unverified quota snapshot still fails closed until its own reading covers the watermark. While any release is unreconciled (or a watermark is newer than the reading), `plan` and `adjust`
 re-read the quota past `route_agent`'s 30 s memo instead of trusting the reserved estimate; once a newer reading arrives the

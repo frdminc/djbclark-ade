@@ -5946,6 +5946,81 @@ def _holder_of(args: argparse.Namespace, parser: argparse.ArgumentParser) -> str
     return holder
 
 
+def _consumer_status(hit: dict[str, Any]) -> tuple[str | None, str | None]:
+    """`(status, error)` of one `paseo ls -a` row for auto-release: `archived` (archived flag or `archivedAt`), else the
+    Paseo status word lower-cased (`closed`, `idle`, `running`, `error`, ...). Malformed archive or status fields: error."""
+    is_live, err = _validate_archived_and_status(hit)
+    if err is not None:
+        return None, err
+    if is_live:
+        return str(hit["status"]).strip().lower(), None
+    if hit.get("archived") is True or hit.get("archivedAt") is not None:
+        return "archived", None
+    return str(hit["status"]).strip().lower(), None
+
+
+def _reservation_consumer_census(row: dict[str, Any], cache: dict[str | None, tuple[list[Any] | None, str]],
+                                 ) -> tuple[dict[str, str] | None, str | None]:
+    """`({consumer id: status}, None)` for every consumer of a held reservation, from the `paseo ls -a` census of its host
+    (the local daemon for a bare id, the paired peer for `<server_id>:<agent_id>`), or `(None, why)` when any consumer cannot
+    be inspected: unreadable or offline host, malformed row, duplicate id, consumer missing, or a bare consumer on a row
+    that targets another host (#1631: the caller leaves the reservation held)."""
+    out: dict[str, str] = {}
+    for cid in row.get("consumers") or []:
+        sid, aid = _ledger.parse_consumer(cid)
+        if sid is None and row.get("target_server_id"):
+            return None, f"consumer {cid!r} is not host-qualified on a reservation targeting {row['target_server_id']!r}"
+        if sid not in cache:
+            cache[sid] = (_read_all_paseo_rows(bypass_memo=True) if sid is None
+                          else _read_remote_paseo_rows(sid, include_archived=True))
+        rows, why = cache[sid]
+        host = sid or "local"
+        if not isinstance(rows, list):
+            return None, f"Paseo census on {host} unreadable: {why}"
+        hits = []
+        for item in rows:
+            if not isinstance(item, dict):
+                return None, f"Paseo census on {host} has a non-object agent entry"
+            if item.get("id") == aid:
+                hits.append(item)
+        if not hits:
+            return None, f"consumer {cid!r} not found in the Paseo census on {host}"
+        if len(hits) > 1:
+            return None, f"consumer {cid!r} appears {len(hits)} times in the Paseo census on {host}"
+        status, err = _consumer_status(hits[0])
+        if err is not None:
+            return None, f"consumer {cid!r}: {err}"
+        out[cid] = status
+    return out, None
+
+
+def _auto_release_finished_reservations(reading_at: Any, *, label: str) -> list[dict[str, Any]]:
+    """Lazy auto-release (#1631): settle every held frontier reservation whose consumers are ALL closed or archived, as
+    `release` would, before the caller reads the ledger. Fail closed and never raise: a census that cannot name every
+    consumer leaves the row held and says why on stderr (a consumer that is simply still running stays quiet)."""
+    try:
+        cache: dict[str | None, tuple[list[Any] | None, str]] = {}
+        decisions = _ledger.auto_release_terminal(
+            lambda row: _reservation_consumer_census(row, cache), reading_at=reading_at)
+    except _ledger.LedgerError as exc:
+        print(f"route_agent {label}: auto-release skipped, ledger unusable: {exc}", file=sys.stderr)
+        return []
+    except Exception as exc:  # noqa: BLE001 - a lazy convenience must never break plan, reserve or ls
+        print(f"route_agent {label}: auto-release skipped ({exc.__class__.__name__}: {exc})", file=sys.stderr)
+        return []
+    for d in decisions:
+        cons = ", ".join(f"{c}={st}" for c, st in sorted(d["consumers"].items()))
+        if d["released"]:
+            print(f"route_agent {label}: auto-released reservation {d['id']} (holder {d['holder']}, {d['pool']}): "
+                  f"every consumer finished ({cons}); settling like `release`", file=sys.stderr)
+            if d.get("audit_error"):
+                print(f"route_agent {label}: auto-release audit line not written ({d['audit_error']})", file=sys.stderr)
+        elif d["blocked"] == "incomplete":
+            print(f"route_agent {label}: reservation {d['id']} left held, consumer census incomplete: {d['reason']}",
+                  file=sys.stderr)
+    return decisions
+
+
 def _ledger_for_plan(
     quota: dict[str, Any], age: float | None, loaded_at: float, *, need_census: bool = False,
 ) -> tuple[dict[str, Any], float | None, Any, list[dict[str, Any]] | None, str | None, float]:
@@ -5954,6 +6029,7 @@ def _ledger_for_plan(
     `loaded_at` is the clock taken before `quota` was loaded. When a consumer finished since the last reading (or a pruned
     release watermark is newer than the reading), the quota is re-read fresh (past the 30 s memo). `now` is sampled AFTER
     the census completes so settlement deadlines crossed during census are caught at admission time."""
+    _auto_release_finished_reservations(reading_epoch(quota, loaded_at), label="plan")
     now = time.time()
     ledger = _ledger.view(now=now, reading_at=reading_epoch(quota, loaded_at))
     if ledger.error is None and (
@@ -6125,6 +6201,9 @@ def _ledger_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -
         quota, age = load_snapshot()
         reading_at = reading_epoch(quota, loaded_at)
         now = time.time()
+        if cmd in ("ls", "reserve"):
+            _auto_release_finished_reservations(reading_at, label=cmd)
+            now = time.time()
         if cmd == "ls":
             v_pre = _ledger.view(now=now, reading_at=reading_at)
             if v_pre.error:

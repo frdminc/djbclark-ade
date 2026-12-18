@@ -17,6 +17,9 @@ settle_until}`:
   `row -> epoch | None`, so each pool is judged by ITS OWN reading's capture time, not the payload's); unknown means "not yet
   reconciled". Pruning invariant: a write may prune a `settling` row ONLY when it is BOTH `reconciled(row, reading_at)` AND past
   `settle_until` (never early before `settle_until`, and never on timeout while unreconciled).
+* Auto-release (#1631): `auto_release_terminal` settles a `held` row exactly as `release` does when EVERY attached consumer is
+  `closed` or archived (a caller-supplied census; anything unreadable, unknown, live or absent leaves it held). Lazy: the callers
+  are the ledger readers (`route_agent.py ls`, `plan`, `reserve`), not a daemon or hook.
 * `consumers` are the full agent ids that actually draw on the pool (`reserve --consumer`, `attach` after launch), so one
   coordinator can prove which consumers hold a pool (`ls --pool P --json`).
 
@@ -53,6 +56,9 @@ LOCK_WAIT_S = 20.0                                # > default ROUTE_AGENT_PASEO_
 CLOCK_SKEW_MARGIN_S = 5.0                         # cross-host reconciliation clock-skew margin (docs/fleet-load-distribution.md §VIII)
 NATS_CAS_MAX_RETRIES = 8                          # CAS retry bound on concurrent cross-host ledger updates
 STATES = ("held", "settling")
+TERMINAL_CONSUMER_STATUSES = frozenset({"closed", "archived"})   # the only statuses that count as "finished" for auto-release
+LIVE_CONSUMER_STATUSES = frozenset({"initializing", "idle", "running"})   # known not-finished statuses; any other word is "unknown"
+AUTO_RELEASE_AUDIT_NAME = "frontier-auto-releases.jsonl"          # beside the ledger: one line per auto-release
 MAX_EPOCH = 1e11                                  # year 5138: anything past it is corrupt, not a timestamp
 Reading = float | Callable[[dict[str, Any]], float | None] | None
 
@@ -242,6 +248,13 @@ def _valid_launch_claim(val: Any) -> bool:
     return val is None or (isinstance(val, str) and bool(val))
 
 
+def _valid_auto_released(val: Any) -> bool:
+    """Optional `{at, consumers: {id: status}}` record `auto_release_terminal` leaves on the row it settled (#1631)."""
+    return val is None or (
+        isinstance(val, dict) and _epoch(val.get("at")) and isinstance(val.get("consumers"), dict)
+        and all(isinstance(k, str) and k and isinstance(v, str) and v for k, v in val["consumers"].items()))
+
+
 def qualify_consumer(agent_id: str, server_id: str | None = None) -> str:
     """Return host-qualified `<server_id>:<agent_id>` when `server_id` is provided and not already qualified."""
     aid = agent_id.strip()
@@ -281,6 +294,7 @@ def _valid_row(x: Any) -> bool:
             and isinstance(x.get("consumers"), list) and all(isinstance(c, str) and c for c in x["consumers"])
             and all(isinstance(x.get(k, ""), str) for k in ("repo", "slice"))
             and _valid_launch_claim(x.get("launch_claim"))
+            and _valid_auto_released(x.get("auto_released"))
             and _valid_override_gates(x.get("operator_override"))
             and isinstance(x.get("override_pending", False), bool)
             and _valid_optional_server_id(x.get("origin_server_id"))
@@ -1273,6 +1287,112 @@ def release(rid: str, *, unused: bool = False, holder: str | None = None, now: f
         return row
     got = _mutate(rid, fn, now=now, holder=holder, path=path, reading_at=reading_at, nats_backend=nats_backend)
     return None if unused and got is not None and got["state"] != "held" else got
+
+
+def _is_auto_release_candidate(row: dict[str, Any], now: float) -> bool:
+    """A live `held` row with bound consumers and no pending launch or override: the only kind auto-release may settle."""
+    return (row["state"] == "held" and row["until"] > now and bool(row["consumers"])
+            and not row.get("launch_claim") and not row.get("override_pending"))
+
+
+def _auto_release_verdict(row: dict[str, Any], statuses: Any, why: str | None) -> tuple[bool, str, str, dict[str, str]]:
+    """`(release, blocked, reason, statuses)`: release only when the census names EVERY consumer with a terminal status.
+    `blocked` is "" (released), "live" (a consumer is still running/idle: the normal case) or "incomplete" (census unusable)."""
+    if why or not isinstance(statuses, dict):
+        return False, "incomplete", why or "consumer census returned no statuses", {}
+    clean: dict[str, str] = {}
+    for cid in row["consumers"]:
+        st = statuses.get(cid)
+        if not isinstance(st, str) or not st.strip():
+            return False, "incomplete", f"no status for consumer {cid!r}", {}
+        clean[cid] = st.strip().lower()
+    active = {c: st for c, st in clean.items() if st not in TERMINAL_CONSUMER_STATUSES}
+    if not active:
+        return True, "", "all consumers terminal", clean
+    unknown = {c: st for c, st in active.items() if st not in LIVE_CONSUMER_STATUSES}
+    if unknown:
+        return False, "incomplete", "unknown consumer status: " + ", ".join(f"{c}={st}" for c, st in unknown.items()), clean
+    return False, "live", "consumer(s) still active: " + ", ".join(f"{c}={st}" for c, st in active.items()), clean
+
+
+def _append_auto_release_audit(canon: Path, record: dict[str, Any]) -> str | None:
+    """Append one JSONL line beside the ledger. Best effort (the settled row itself carries the same facts); returns an error text."""
+    path = canon.with_name(AUTO_RELEASE_AUDIT_NAME)
+    line = (json.dumps(record, sort_keys=True) + "\n").encode()
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1:
+                raise OSError("audit file is not a private regular file owned by the caller")
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            if os.write(fd, line) != len(line):
+                raise OSError("short audit write")
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        return f"{path}: {exc.__class__.__name__}"
+    return None
+
+
+def auto_release_terminal(
+    census: Callable[[dict[str, Any]], tuple[dict[str, str] | None, str | None]], *,
+    now: float | None = None, reading_at: Reading = None, path: Path | None = None, nats_backend: Any = None,
+) -> list[dict[str, Any]]:
+    """Settle every `held` reservation whose consumers are ALL terminal, exactly as `release` would (#1631).
+
+    `census(row)` returns `({consumer_id: status}, None)` or `(None, why)`. Only `closed` and `archived` are terminal; a
+    consumer that is running or idle, has an unknown status, was not found, or could not be inspected leaves the row `held`
+    (fail closed), as does a row with no consumers, a pending `launch_claim` or a pending override. A settled row carries
+    `auto_released = {at, consumers}` and one line goes to `frontier-auto-releases.jsonl` beside the ledger. Idempotent:
+    a `settling` row is never a candidate. Cheap when there is nothing to do: an unlocked read finds no candidate and
+    returns `[]` without locking or calling `census`. Returns one decision per candidate:
+    `{id, released, blocked, reason, consumers}`. Raises `LedgerError` like any ledger operation."""
+    t0 = time.time() if now is None else now
+    rows0, _ = read_state(path, nats_backend=nats_backend)
+    if not any(_is_auto_release_candidate(x, t0) for x in rows0):
+        return []
+    decisions: list[dict[str, Any]] = []
+
+    def tx(raw_rows: list[dict[str, Any]], raw_wm: dict[str, float]):
+        decisions.clear()                           # a NATS CAS retry re-runs the transaction
+        t = time.time() if now is None else now
+        keep, wm = _prune_for_write(raw_rows, raw_wm, t, reading_at)
+        out: list[dict[str, Any]] = []
+        for x in keep:
+            if not _is_auto_release_candidate(x, t):
+                out.append(x)
+                continue
+            try:
+                statuses, why = census(dict(x))
+            except Exception as exc:  # noqa: BLE001 - any census failure must leave the slot held
+                statuses, why = None, f"consumer census raised {exc.__class__.__name__}"
+            release_it, blocked, reason, seen = _auto_release_verdict(x, statuses, why)
+            decisions.append({"id": x["id"], "pool": x["pool"], "holder": x["holder"], "released": release_it,
+                              "blocked": blocked, "reason": reason, "consumers": seen})
+            if not release_it:
+                out.append(x)
+                continue
+            t_commit = time.time() if now is None else now
+            settled = dict(x)
+            settled.update(state="settling", released_at=t_commit, settle_until=t_commit + SETTLE_MAX_S,
+                           auto_released={"at": t_commit, "consumers": dict(seen)})
+            out.append(settled)
+        return out, wm, None, any(d["released"] for d in decisions)
+
+    _run_atomic_tx(path, nats_backend, tx)
+    canon = _canonical_ledger_path(path)
+    for d in decisions:
+        if d["released"]:
+            err = _append_auto_release_audit(canon, {
+                "utc": datetime.now(timezone.utc).isoformat(), "reservation": d["id"], "pool": d["pool"],
+                "holder": d["holder"], "consumers": d["consumers"], "operation": "auto-release",
+                "paseo_agent_id": os.environ.get("PASEO_AGENT_ID")})
+            if err:
+                d["audit_error"] = err
+    return list(decisions)
 
 
 def renew(rid: str, ttl: float, *, holder: str | None = None, now: float | None = None,
