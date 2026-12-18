@@ -92,8 +92,10 @@ Use the native chooser your runtime actually has. Do not invent a second UX.
    - **Check `agy --version` before calling `ask_question`.** On `agy 1.6.0`
      (Homebrew cask on mac and bigmac as of 2026-12-18), use rule 4's numbered text
      walk. Use native `ask_question` only where `agy` is a version known to send
-     `elicitation/create` (1.5.11 verified). Treat a newer, unverified version
-     as unknown: text walk, until someone verifies it and records it here.
+     `elicitation/create` (1.5.11 verified). Any other version, older or newer,
+     an `agy --version` that fails, or doubt that the `agy` Paseo launches is the
+     one on your PATH, counts as unknown: text walk, until someone verifies that
+     version and records it here.
    - A hung `ask_question` blocks queued `paseo send` delivery and keeps quiet
      gates stuck (first seen 2026-11-23 on `cf860294-66f9-4421-a013-a29eea3800f1`;
      three times on mac 2026-12-18, one lasting 22 min); it never returns an empty
