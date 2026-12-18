@@ -12,6 +12,7 @@ channel = "stable"
 strategy = "merge"
 compatibility_group = "paseo-runtime"
 catalog_ids = ["paseo"]
+npm_packages = ["@getpaseo/cli"]
 required_features = ["archive-target-identity", "pi-prompt-lifecycle", "plugin-compatibility"]
 
 [[component]]
