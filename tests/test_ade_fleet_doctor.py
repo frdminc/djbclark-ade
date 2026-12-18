@@ -71,6 +71,8 @@ def test_local_socket_checks_daemon_and_enrollment(monkeypatch, tmp_path, config
     monkeypatch.setattr(doctor, "check_sampler", lambda *_: None)
     monkeypatch.setattr(state, "read_local_beacon", lambda **_: beacon("local", 100))
     monkeypatch.setattr(state.CoordFleetClient, "list_beacons", lambda *_, **__: ({}, None))
+    for key in ("ADE_COORD_CONFIG", "ADE_COORD_ENROLLMENT_MARKER", "ADE_FLEET_COORD_SOCK"):
+        monkeypatch.delenv(key, raising=False)
     directory = tmp_path / ".local/state/ade-coord"
     directory.mkdir(parents=True)
     (directory / "enrollment.json").write_text(json.dumps({"config": str(tmp_path / "cfg.json")}))
@@ -187,7 +189,7 @@ def test_only_auto_repairs_run_and_notices_dedupe(monkeypatch, tmp_path, config)
     monkeypatch.setattr(doctor, "scan", scan)
     monkeypatch.setattr(doctor, "notify", lambda item: notified.append(item) or True)
     monkeypatch.setattr(doctor.time, "time", lambda: NOW)
-    path = tmp_path / doctor.STATE_FILE
+    path = tmp_path / doctor.FLEET_STATE_FILE
     path.parent.mkdir(parents=True)
     read = argparse.Namespace(fix=False, notify=False)
     assert doctor.process(read, config, ["local"], "local", tmp_path)[0] == findings

@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import os
 import platform
 import re
@@ -22,14 +21,12 @@ import ade_fleet_config as fleet
 import ade_fleet_state as state
 import ade_queue_age as notifications
 import ade_sched
-from ade_selfeval import atomic_write, locked
+from ade_selfeval import FLEET_MAX_GAP, FLEET_STATE_FILE, atomic_write, load_fleet_causes, locked
 
 BIN = Path(__file__).resolve().parent
 LABEL = "com.djbclark.load-watch"
 ISSUE = "https://github.com/frdminc/djbclark-ade/issues/1412"
 RELEASE = "https://api.github.com/repos/frdminc/sudo-secretspec/releases/latest"
-STATE_FILE = ".local/state/djbclark-ade/fleet-doctor/causes.json"
-MAX_GAP = 45 * 60  # three scheduled observations
 CORE_PROVIDERS = {"antigravity", "claude", "claude-mit", "codex", "pi"}
 REQUIRED_COMMITS = {
     1410: "5642f233b22542fd5e1afd4fa85fb19d1a23b7c1",
@@ -426,7 +423,7 @@ def record_causes(previous, findings, observed, now):
     pending = []
     for key, item in current.items():
         prior = previous.get(key, {})
-        if not 0 <= now - prior.get("last_seen", -MAX_GAP) <= MAX_GAP:
+        if not 0 <= now - prior.get("last_seen", -FLEET_MAX_GAP) <= FLEET_MAX_GAP:
             prior = {}
         row = {**prior, "first_seen": prior.get("first_seen", now), "last_seen": now}
         peak = prior.get("notified_magnitude", 0)
@@ -450,23 +447,6 @@ def notify(item):
     return run(["hermes-ping", message]).returncode == 0
 
 
-def load_causes(path):
-    if not path.exists():
-        return {}
-    raw = read_json(path)
-    causes = raw.get("causes")
-    if raw.get("version") != 1 or not isinstance(causes, dict):
-        raise ValueError("Invalid fleet doctor cause state")
-    for cause, row in causes.items():
-        if (not re.fullmatch(r"fleet\.[a-z_0-9]+\.[a-zA-Z0-9_-][a-zA-Z0-9_.-]*", cause)
-                or not isinstance(row, dict)
-                or any(type(row.get(key)) not in (int, float) or not math.isfinite(row[key])
-                       for key in ("first_seen", "last_seen"))
-                or any(type(row.get(key, 0)) not in (int, float) for key in ("notified_at", "notified_magnitude"))):
-            raise ValueError("Invalid fleet doctor cause record")
-    return causes
-
-
 def process(args, config, hosts, local, home):
     now = time.time()
     findings, repairs, observed = scan(config, hosts, local, home, now)
@@ -478,8 +458,8 @@ def process(args, config, hosts, local, home):
             findings, _, observed = scan(config, hosts, local, home, time.time())
     failed = []
     if args.notify or args.fix:
-        path = home / STATE_FILE
-        prior = load_causes(path)
+        path = home / FLEET_STATE_FILE
+        prior = load_fleet_causes(path)
         causes, pending = record_causes(prior, findings, observed, time.time())
         for item in pending if args.notify else ():
             if notify(item):
@@ -499,7 +479,7 @@ def command(args):
         if args.host and args.host != local and config.host_by_name(args.host) is None:
             raise ValueError("Unknown fleet host")
         if args.fix or args.notify:
-            path = home / STATE_FILE
+            path = home / FLEET_STATE_FILE
             path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             with locked(path):
                 findings, outcomes, failed = process(args, config, hosts, local, home)

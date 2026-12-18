@@ -32,6 +32,8 @@ KEEP_EVIDENCE = 50                 # newest evidence entries kept per cause
 GROW_AFTER_S = 24 * 3600.0         # a cause is reported again only after this long since it was last reported
 TAIL_BYTES = 8 * 1024 * 1024       # a JSONL source is read from its last 8 MiB only (bounded memory)
 DAY = 86400.0
+FLEET_STATE_FILE = ".local/state/djbclark-ade/fleet-doctor/causes.json"
+FLEET_MAX_GAP = 45 * 60  # three scheduled observations
 
 # detector thresholds (docs/selfeval.md "Detectors")
 STALL_MIN = 3                      # same class, within the window
@@ -641,6 +643,26 @@ def collect_completion_gaps(home: Path, now: float, window_s: float, statuses: l
     return gaps
 
 
+def load_fleet_causes(path: Path) -> dict[str, dict]:
+    if not path.exists():
+        return {}
+    with path.open() as stream:
+        raw = json.loads(stream.read(1024 * 1024))
+    if not isinstance(raw, dict):
+        raise ValueError("Invalid fleet doctor cause state")
+    causes = raw.get("causes")
+    if raw.get("version") != 1 or not isinstance(causes, dict):
+        raise ValueError("Invalid fleet doctor cause state")
+    for cause, row in causes.items():
+        if (not re.fullmatch(r"fleet\.[a-z_0-9]+\.[a-zA-Z0-9_-][a-zA-Z0-9_.-]*", cause)
+                or not isinstance(row, dict)
+                or any(type(row.get(key)) not in (int, float) or not math.isfinite(row[key])
+                       for key in ("first_seen", "last_seen"))
+                or any(type(row.get(key, 0)) not in (int, float) for key in ("notified_at", "notified_magnitude"))):
+            raise ValueError("Invalid fleet doctor cause record")
+    return causes
+
+
 def load_records(home: Path, now: float, window_s: float) -> Records:
     rec = Records()
     st = rec.statuses
@@ -655,14 +677,12 @@ def load_records(home: Path, now: float, window_s: float) -> Records:
     rec.cloud_inbox = collect_cloud_inbox(home, now, st)
     rec.sign_audits = collect_sign_audits(home, st)
     rec.completion_gaps = collect_completion_gaps(home, now, window_s, st)
-    from ade_fleet_doctor import STATE_FILE as fleet_state_file, load_causes
-
-    doctor_state = home / fleet_state_file
+    doctor_state = home / FLEET_STATE_FILE
     source = SourceStatus("fleet-doctor", str(doctor_state))
     st.append(source)
     try:
         if doctor_state.exists():
-            rec.fleet_drift = load_causes(doctor_state)
+            rec.fleet_drift = load_fleet_causes(doctor_state)
         else:
             source.state = "absent"
     except (OSError, ValueError):
@@ -864,12 +884,10 @@ def detect_sign_verify_failed_repeat(records: Records, now: float, window_s: flo
 
 def detect_fleet_drift_repeat(records: Records, now: float) -> list[Evidence]:
     """Escalate one continuous episode that is still being observed after 24 hours."""
-    from ade_fleet_doctor import MAX_GAP
-
     return [Evidence(f"fleet-drift-repeat:{key}", f"{key}:{row['first_seen']}",
                      row["first_seen"] + DAY, f"{key} persisted over 24 hours")
             for key, row in records.fleet_drift.items()
-            if 0 <= now - row["last_seen"] <= MAX_GAP
+            if 0 <= now - row["last_seen"] <= FLEET_MAX_GAP
             and row["last_seen"] - row["first_seen"] > DAY]
 
 
