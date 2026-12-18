@@ -1320,3 +1320,72 @@ def test_auto_freeze_skips_power_starved_even_with_pageins_blip(world):
     held = [{"pid": 999, "caller": "bgrun", "refused_since": T0 - 600, "refused": ["pageins", "power-starved"]}]
     res = gf.auto_freeze_step({}, world.state, apps, held, T0, c, my_uid=ME, ops=world.ops)
     assert res is None and not world.ops.sent
+
+
+# ---- issue #1560 (Carried 138): thaw --all --stopped-apps when ps fails -----------------------------------------------------------------------
+@pytest.mark.parametrize("effect,want", [
+    (lambda argv, **kw: subprocess.CompletedProcess(argv, 1, "", "ps: permission denied\n"), "exit 1"),
+    (lambda argv, **kw: (_ for _ in ()).throw(subprocess.TimeoutExpired(argv, 20)), "ps timed out"),
+    (lambda argv, **kw: subprocess.CompletedProcess(argv, -9, "", ""), "signal 9"),
+    (lambda argv, **kw: (_ for _ in ()).throw(FileNotFoundError(2, "No such file or directory", "ps")), "ps could not run"),
+])
+def test_cmd_thaw_stopped_apps_catches_ps_failure_without_traceback(tmp_path, monkeypatch, capsys, effect, want):
+    import argparse
+    monkeypatch.setattr(gf.subprocess, "run", effect)
+    a = argparse.Namespace(due=False, all=True, stale=False, stopped_apps=True, yes=False, by="cli")
+    rc = gf.cmd_thaw(a, tmp_path)
+    io = capsys.readouterr()
+    assert rc == gf.REFUSED and io.err == ""
+    out = json.loads(io.out)
+    assert out["ok"] is False and out["code"] == gf.REFUSED and "ps" in out["reason"] and want in out["reason"]
+
+
+def test_cmd_thaw_stopped_apps_catches_ps_info_failure(world, monkeypatch, capsys):
+    import argparse
+    world.ops.procs[5002]["state"] = "T"
+    world.ops.info_error = True
+    monkeypatch.setattr(gf, "Ops", lambda *a, **k: world.ops)
+    a = argparse.Namespace(due=False, all=True, stale=False, stopped_apps=True, yes=True, by="cli")
+    rc = gf.cmd_thaw(a, world.state)
+    io = capsys.readouterr()
+    assert rc == gf.REFUSED and io.err == ""
+    out = json.loads(io.out)
+    assert out["ok"] is False and out["code"] == gf.REFUSED and "ps timed out" in out["reason"]
+
+
+def test_cli_thaw_stopped_apps_handles_ps_failure_cleanly(tmp_path):
+    fake_bin = tmp_path / "fakebin"
+    fake_bin.mkdir()
+    fake_ps = fake_bin / "ps"
+    fake_ps.write_text("#!/bin/sh\necho 'ps: simulated failure' >&2\nexit 1\n")
+    fake_ps.chmod(0o755)
+    env = dict(os.environ, LW_STATE_DIR=str(tmp_path), PATH=f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}")
+    for extra in ((), ("--yes",)):
+        r = subprocess.run([sys.executable, str(BIN / "gui-hog"), "thaw", "--all", "--stopped-apps", *extra],
+                           capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL, timeout=60)
+        assert r.returncode == gf.REFUSED
+        assert "Traceback" not in r.stderr and "Traceback" not in r.stdout
+        out = json.loads(r.stdout)
+        assert out["ok"] is False and out["code"] == gf.REFUSED
+        assert "ps failed" in out["reason"] and "exit 1" in out["reason"] and "simulated failure" in out["reason"]
+
+
+def test_guard_preserves_single_arg_oserror_message(world, monkeypatch, capsys):
+    import argparse
+    monkeypatch.setattr(gf, "thaw_all", lambda *a, **k: (_ for _ in ()).throw(OSError("ps timed out")))
+    a = argparse.Namespace(entry=None, all=True, by="cli", json=True)
+    rc = gf._guard(gf.cmd_resume)(a, world.state)
+    out = json.loads(capsys.readouterr().out)
+    assert rc == gf.REFUSED and out["ok"] is False and out["reason"] == "ps timed out"
+
+
+def test_ops_info_distinguishes_gone_pid_from_ps_error(monkeypatch):
+    monkeypatch.setattr(gf.os.path, "isdir", lambda p: False)
+    monkeypatch.setattr(gf.subprocess, "run", lambda argv, **kw: subprocess.CompletedProcess(argv, 1, "", ""))
+    assert gf.Ops(my_uid=ME).info([4242]) == {}
+    monkeypatch.setattr(gf.subprocess, "run", lambda argv, **kw: subprocess.CompletedProcess(argv, 1, "", "ps: cannot allocate memory\n"))
+    with pytest.raises(OSError, match="cannot allocate memory"):
+        gf.Ops(my_uid=ME).info([4242])
+    monkeypatch.setattr(gf.subprocess, "run", lambda argv, **kw: subprocess.CompletedProcess(argv, 2, "", ""))
+    with pytest.raises(OSError, match="exit 2"):
+        gf.Ops(my_uid=ME).info([4242])

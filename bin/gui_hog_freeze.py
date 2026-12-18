@@ -95,6 +95,14 @@ class Ops:
     def __init__(self, my_uid=None):
         self.my_uid = os.getuid() if my_uid is None else my_uid
 
+    @staticmethod
+    def _ps_err(r):
+        if r.returncode < 0:
+            return f"ps was killed by signal {-r.returncode}"
+        err_lines = (getattr(r, "stderr", "") or "").strip().splitlines()
+        err = gh.clean(err_lines[0], 120) if err_lines else ""
+        return f"ps failed (exit {r.returncode}: {err})" if err else f"ps failed (exit {r.returncode})"
+
     def table(self, timeout=20):
         """(table, rss_kb, ttys, states): {pid: (ppid, uid, cores, command)}, {pid: KB}, {pid with a tty}, {pid: ps state}; as load-watch's
         ps_table. Raises OSError when ps fails (a nonzero exit: an empty table is not "no processes") or times out."""
@@ -103,8 +111,10 @@ class Ops:
                                timeout=timeout, env=dict(os.environ, LC_ALL="C"), check=False)
         except subprocess.TimeoutExpired as e:
             raise OSError("ps timed out") from e
+        except OSError as e:
+            raise OSError(f"ps could not run: {e.strerror or e}") from e
         if r.returncode != 0:
-            raise OSError(f"ps failed (exit {r.returncode})")
+            raise OSError(self._ps_err(r))
         table, rss, ttys, states = {}, {}, set(), {}
         for line in r.stdout.splitlines():
             parts = line.split(None, 8)
@@ -143,8 +153,12 @@ class Ops:
                                    timeout=5, env=dict(os.environ, LC_ALL="C", TZ="UTC"), check=False)
             except subprocess.TimeoutExpired as e:
                 raise OSError("ps timed out") from e
+            except OSError as e:
+                raise OSError(f"ps could not run: {e.strerror or e}") from e
             if r.returncode < 0:   # ps itself was killed (memory pressure): an empty answer is not "everything is gone"
-                raise OSError(f"ps was killed by signal {-r.returncode}")
+                raise OSError(self._ps_err(r))
+            if r.returncode != 0 and (r.returncode > 1 or (getattr(r, "stderr", "") or "").strip()):
+                raise OSError(self._ps_err(r))
             for line in r.stdout.splitlines():
                 parts = line.split(None, 3)
                 if len(parts) == 4 and parts[0].isdigit() and parts[1].isdigit():
@@ -1026,7 +1040,7 @@ def _guard(fn):
         try:
             return fn(a, state_dir)
         except OSError as e:
-            return _fail(Refusal(REFUSED, f"{e.strerror or type(e).__name__}"), as_json=getattr(a, "json", True))
+            return _fail(Refusal(REFUSED, f"{e.strerror or str(e) or type(e).__name__}"), as_json=getattr(a, "json", True))
     run.__name__ = fn.__name__
     return run
 
@@ -1074,7 +1088,10 @@ def cmd_thaw(a, state_dir):
             return OK
         if a.stopped_apps:
             ops = Ops()
-            recs = stopped_apps(ops)
+            try:
+                recs = stopped_apps(ops)
+            except OSError as e:
+                raise Refusal(REFUSED, f"cannot list stopped apps: {e.strerror or str(e) or type(e).__name__}") from e
             for r in recs:
                 print(f"stopped: pid {r['pid']} {r['exe']}")
             if not recs:
