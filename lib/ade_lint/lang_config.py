@@ -60,6 +60,7 @@ MAX_INT_DIGITS = 4300  # matches CPython 3.11+ int_max_str_digits default; enfor
 MAX_YAML_ALIAS_NODES = 100_000
 MAX_YAML_EVENTS = 500_000
 MAX_YAML_SEXAGESIMAL_COLONS = 8
+MAX_YAML_DIRECTIVE_DIGITS = 9  # matches libyaml MAX_NUMBER_LENGTH for %YAML major/minor version numbers
 MAX_MESSAGE_CHARS = 500
 
 # Terminal-safety cleaning: strip C0, DEL, C1, Unicode line separators and bidi controls so no repo string can inject
@@ -506,7 +507,7 @@ def _yaml_safe_loader(yaml_mod: Any) -> type[Any]:
       plain data without importing, executing, or fetching anything.
     - Refuses `!!python/...` (`tag:yaml.org,2002:python/...`) and `!python/...` tags.
     """
-    base = getattr(yaml_mod, "CSafeLoader", yaml_mod.SafeLoader)
+    base = getattr(yaml_mod, "CSafeLoader", None) or yaml_mod.SafeLoader
     key = (id(yaml_mod), base)
     cached = _YAML_LOADER_CACHE.get(key)
     if cached is not None:
@@ -514,6 +515,32 @@ def _yaml_safe_loader(yaml_mod: Any) -> type[Any]:
 
     class SafeConfigLoader(base):
         pass
+
+    if hasattr(base, "scan_yaml_directive_number"):
+        def scan_yaml_directive_number(self: Any, start_mark: Any) -> int:
+            ch = self.peek()
+            if not ("0" <= ch <= "9"):
+                raise yaml_mod.scanner.ScannerError(
+                    "while scanning a directive",
+                    start_mark,
+                    f"expected a digit, but found {ch!r}",
+                    self.get_mark(),
+                )
+            length = 0
+            while "0" <= self.peek(length) <= "9":
+                length += 1
+                if length > MAX_YAML_DIRECTIVE_DIGITS:
+                    raise yaml_mod.scanner.ScannerError(
+                        "while scanning a %YAML directive",
+                        start_mark,
+                        "found extremely long version number",
+                        self.get_mark(),
+                    )
+            value = int(self.prefix(length))
+            self.forward(length)
+            return value
+
+        SafeConfigLoader.scan_yaml_directive_number = scan_yaml_directive_number
 
     def construct_bounded_int(loader: Any, node: Any) -> Any:
         raw = loader.construct_scalar(node)
@@ -755,18 +782,17 @@ def _check_yaml(
     depth_limit = MAX_NESTING if max_depth is None else max_depth
     alias_limit = MAX_YAML_ALIAS_NODES if max_alias_nodes is None else max_alias_nodes
     event_limit = MAX_YAML_EVENTS if max_events is None else max_events
-    base_loader = getattr(yaml_mod, "CSafeLoader", yaml_mod.SafeLoader)
+    safe_loader = _yaml_safe_loader(yaml_mod)
     pre = _check_yaml_stream(
         text,
         yaml_mod,
-        base_loader,
+        safe_loader,
         max_depth=depth_limit,
         max_alias_nodes=alias_limit,
         max_events=event_limit,
     )
     if pre is not None:
         return pre
-    safe_loader = _yaml_safe_loader(yaml_mod)
     loader = safe_loader(text)
     try:
         while loader.check_node():

@@ -225,6 +225,81 @@ def test_null_without_list_is_a_usage_error(tmp_path, tools):
     assert tools.all_calls() == []
 
 
+@pytest.mark.parametrize("weird", ["odd\nname.py", "odd\n::error::spoof.py", "bad\x1b[31m.py", "cr\rname.py"])
+def test_list_without_null_refuses_newline_and_control_characters(tmp_path, tools, capsys, weird):
+    repo = make_repo(tmp_path / "repo", {"a.py": "", weird: ""})
+    assert _lint(["--repo", str(repo), "--list"]) == core.FAILED
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert "--null" in err and "the check crashed" not in err
+    assert tools.all_calls() == []
+    assert _lint(["--repo", str(repo), "--list", "--null"]) == core.CLEAN
+    assert capsys.readouterr().out == f"python\ta.py\0python\t{weird}\0"
+
+
+@pytest.mark.parametrize("extra_args", [["--list"], ["--list", "--null"]])
+def test_non_utf8_tracked_path_is_refused_cleanly(tmp_path, tools, monkeypatch, capsys, extra_args):
+    repo = make_repo(tmp_path / "repo", {"a.py": ""})
+    real_git = core._git
+
+    def fake_git(directory: Path, *args: str, avoid: Path | None = None) -> bytes:
+        if args[:2] == ("ls-files", "-z"):
+            return b"a.py\0bad\xffname.py\0"
+        return real_git(directory, *args, avoid=avoid)
+
+    monkeypatch.setattr(core, "_git", fake_git)
+    assert _lint(["--repo", str(repo), *extra_args]) == core.FAILED
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert "UTF-8" in err
+    assert "Traceback" not in err and "the check crashed" not in err
+
+
+def test_non_utf8_filename_on_disk_refused_without_traceback(tmp_path):
+    repo = make_repo(tmp_path / "repo", {"a.py": ""})
+    bad_path = os.fsencode(repo) + b"/bad\xff.py"
+    try:
+        with open(bad_path, "wb") as fh:
+            fh.write(b"x = 1\n")
+    except OSError:
+        pytest.skip("filesystem refuses non-UTF-8 file names")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    subprocess.run([GIT, "-C", str(repo), "add", "-A"], check=True, capture_output=True, env=env)
+    for flags in (["--list"], ["--list", "--null"]):
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "bin" / "ade-lint"), "--lang", "python", "--repo", str(repo), *flags],
+            capture_output=True, text=True, check=False, env=env,
+        )
+        assert proc.returncode == core.FAILED
+        assert proc.stdout == ""
+        assert "UTF-8" in proc.stderr
+        assert "Traceback" not in proc.stderr and "the check crashed" not in proc.stderr
+
+
+@pytest.mark.parametrize("helper", ["run_tool", "read_tool"])
+def test_child_tools_receive_devnull_stdin(tmp_path, helper):
+    captured = tmp_path / f"stdin_{helper}.txt"
+    reader = _script(tmp_path / f"reader_{helper}", f'cat > "{captured}"\n')
+    call = (
+        f"assert core.run_tool([{str(reader)!r}], Path({str(tmp_path)!r})) == 0"
+        if helper == "run_tool"
+        else f"assert core.read_tool([{str(reader)!r}], Path({str(tmp_path)!r})).returncode == 0"
+    )
+    driver = (
+        f"import sys; from pathlib import Path; sys.path.insert(0, {str(ROOT / 'lib')!r}); "
+        f"from ade_lint import core; {call}"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", driver],
+        input=b"CALLER_SECRET_STDIN\n",
+        capture_output=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr.decode("utf-8", "replace")
+    assert captured.read_text() == ""
+
+
+
 def test_a_tracked_directory_replaced_by_a_file_is_not_an_error(tmp_path, tools):
     repo = make_repo(tmp_path / "repo", {"a.py": "", "d/b.py": ""})
     shutil.rmtree(repo / "d")

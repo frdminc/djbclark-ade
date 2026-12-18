@@ -163,7 +163,7 @@ def first_detail_line(proc: subprocess.CompletedProcess[str], limit: int = 240) 
     return lines[0][:limit] if lines else f"exit {proc.returncode}"
 
 OWNED_GITHUB_ORGS = frozenset({"djbclark", "frdminc"})
-PROTECTED_APP_IDS = frozenset({"paseo", "hermes", "hermes-agent"})
+PROTECTED_APP_IDS = frozenset({"paseo", "@getpaseo/cli", "hermes", "hermes-agent"})
 LOCAL_CLAUDE_MARKETPLACES = frozenset({"local", "djbclark-ade", "macroscope-local"})
 
 _GITHUB_SSH_RE = re.compile(r"^(?:git@|ssh://git@)github\.com[:/](?P<owner>[^/]+)/(?P<repo>[^/\s#?]+?)(?:\.git)?/?$", re.I)
@@ -173,13 +173,14 @@ _GITHUB_SLUG_RE = re.compile(r"^(?P<owner>[A-Za-z0-9_.-]+)/(?P<repo>[A-Za-z0-9_.
 
 @dataclass(frozen=True)
 class ForkCatalog:
-    """Normalized set of protected component IDs, catalog IDs, and GitHub slugs."""
+    """Normalized set of protected component IDs, catalog IDs, GitHub slugs, and npm packages."""
 
     component_ids: frozenset[str] = field(default_factory=frozenset)
     catalog_ids: frozenset[str] = field(default_factory=frozenset)
     github_slugs: frozenset[str] = field(default_factory=frozenset)
     owned_orgs: frozenset[str] = OWNED_GITHUB_ORGS
     protected_apps: frozenset[str] = PROTECTED_APP_IDS
+    npm_packages: frozenset[str] = field(default_factory=frozenset)
 
 
 def normalize_github_slug(value: str) -> str | None:
@@ -244,6 +245,7 @@ def load_fork_catalog(path: Path | None = None) -> ForkCatalog:
     comp_ids: set[str] = set()
     cat_ids: set[str] = set()
     slugs: set[str] = set()
+    npm_pkgs: set[str] = set()
     for comp in data.get("component") or []:
         if not isinstance(comp, dict):
             continue
@@ -254,6 +256,12 @@ def load_fork_catalog(path: Path | None = None) -> ForkCatalog:
             s = str(item or "").strip().lower()
             if s:
                 cat_ids.add(s)
+        raw_npm = comp.get("npm_packages")
+        if isinstance(raw_npm, list):
+            for item in raw_npm:
+                pkg = _npm_pkg_name(str(item or ""))
+                if pkg:
+                    npm_pkgs.add(pkg)
         for key in ("fork", "upstream"):
             slug = normalize_github_slug(str(comp.get(key) or ""))
             if slug:
@@ -262,17 +270,25 @@ def load_fork_catalog(path: Path | None = None) -> ForkCatalog:
         component_ids=frozenset(comp_ids),
         catalog_ids=frozenset(cat_ids),
         github_slugs=frozenset(slugs),
+        npm_packages=frozenset(npm_pkgs),
     )
 
 
 def is_protected_app(name: str, catalog: ForkCatalog) -> tuple[bool, str]:
-    key = (name or "").strip().lower()
-    if not key:
+    raw = (name or "").strip().lower()
+    if not raw:
         return False, ""
-    if key in catalog.protected_apps:
-        return True, f"protected fork/app ({key})"
-    if key in catalog.component_ids or key in catalog.catalog_ids:
-        return True, f"listed in config/forks.toml ({key})"
+    key = _npm_pkg_name(raw)
+    candidates = (raw,) if not key or key == raw else (raw, key)
+    for candidate in candidates:
+        if candidate in catalog.protected_apps:
+            return True, f"protected fork/app ({candidate})"
+        if (
+            candidate in catalog.component_ids
+            or candidate in catalog.catalog_ids
+            or candidate in catalog.npm_packages
+        ):
+            return True, f"listed in config/forks.toml ({candidate})"
     return False, ""
 
 
@@ -293,14 +309,17 @@ def is_fork_git_source(source: str, catalog: ForkCatalog) -> tuple[bool, str]:
 
 
 def _npm_pkg_name(raw_pkg: str) -> str:
-    """Strip an optional trailing `@version` specifier while preserving `@scope/name`."""
-    pkg = raw_pkg.strip().lower()
+    """Strip optional `npm:` prefix and trailing `@version` specifier while preserving `@scope/name`."""
+    pkg = (raw_pkg or "").strip().lower()
+    if pkg.startswith("npm:"):
+        pkg = pkg[4:].strip()
     if pkg.startswith("@"):
         scope, sep, rest = pkg.partition("/")
         if sep:
-            return f"{scope}/{rest.split('@', 1)[0]}"
+            name = rest.split("@", 1)[0].strip()
+            return f"{scope}/{name}" if len(scope) > 1 and name else ""
         return pkg
-    return pkg.split("@", 1)[0]
+    return pkg.split("@", 1)[0].strip()
 
 
 def is_pi_goal_source(source: str) -> bool:
@@ -328,7 +347,9 @@ def is_fork_pi_extension(source: str, catalog: ForkCatalog) -> tuple[bool, str]:
         pkg = _npm_pkg_name(raw[4:])
         if pkg.startswith(("@djbclark/", "@frdminc/")):
             return True, f"owned npm scope ({pkg})"
-        if pkg in catalog.component_ids or pkg in catalog.catalog_ids:
+        if pkg in catalog.protected_apps:
+            return True, f"protected fork/app ({pkg})"
+        if pkg in catalog.component_ids or pkg in catalog.catalog_ids or pkg in catalog.npm_packages:
             return True, f"listed in config/forks.toml ({pkg})"
         return False, ""
     return is_fork_git_source(raw, catalog)

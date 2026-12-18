@@ -8,7 +8,8 @@ USAGE
   ade-lint                    lint the git repo that holds the current directory
   ade-lint --repo DIR         lint the git repo that holds DIR
   ade-lint --list             print "<language><TAB><file>" for every file selected for checking (before the linter's
-                              own excludes); run no linter
+                              own excludes), refusing filenames with newlines or control characters (exit 2; use
+                              --null); run no linter
   ade-lint --list --null      the same, each line ended by NUL instead of a newline (a file name may hold a newline)
   ade-lint --lang python      only that language (repeatable)
   ade-lint --lang paseo       check recognizable Paseo sends for an explicit behavior
@@ -24,7 +25,8 @@ EXIT CODES (the highest one that applies)
   0  clean, or the repo has no file of any language checked
   1  findings
   2  a check could not run (usage, not a git repo, git or linter failure, unreadable input, a refused linter
-     config, a tracked file reached through a symlinked directory)
+     config, a tracked file reached through a symlinked directory, a non-UTF-8 indexed path, or a filename with
+     newlines or control characters under `--list` without `--null`)
   3  a tool the repo's files need is not available (also: it does not answer `--version`)
 """
 from __future__ import annotations
@@ -53,6 +55,9 @@ def run_language(name: str, root: Path, tracked: list[str], list_only: bool, end
         module = importlib.import_module(f"ade_lint.lang_{name}")
         files = module.select(root, tracked)
         if list_only:
+            null = end == "\0"
+            for rel in files:
+                core.check_list_path(rel, null=null)
             for rel in files:
                 sys.stdout.write(f"{name}\t{rel}{end}")
             return core.CLEAN
@@ -95,7 +100,8 @@ def main(argv: list[str]) -> int:
                         help="leave this language out (repeatable); for a CI runner that lacks its tool")
     parser.add_argument("--strict-workflows", action="store_true",
                         help="gate zizmor findings at medium severity and confidence or higher")
-    parser.add_argument("--list", action="store_true", help="print the files per language and run no linter")
+    parser.add_argument("--list", action="store_true",
+                        help="print the files per language and run no linter (exits 2 on control chars without --null)")
     parser.add_argument("--null", action="store_true", help="with --list: end each line with NUL, not a newline")
     args = parser.parse_args(argv)
     if args.null and not args.list:
