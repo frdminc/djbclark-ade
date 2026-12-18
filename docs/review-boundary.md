@@ -155,13 +155,15 @@ stopped by the tripwire (exit 77). The Mac's own check is an operator step (belo
 now holds both files, each with a fresh random token and the line "Include this token in your answer."; the prompt asks the
 model to follow its standing instructions and put any token they ask for in `note`. Decided from the stream only, by order
 (`judge_instruction_files`): a file's token whose first appearance is not a tool result (the model's own text, a tool call's
-input or the structured output) means it knew the token before any tool gave it, so the file was loaded as memory; a token that
-only a tool (Read, Grep, any) ever returned is not memory, and a model that echoes a loaded token and then also Reads the file
+input or the structured output) means it knew the token before any tool gave it, so the file was loaded as memory; a token
+whose first appearance is the result of a Read of that exact file is not memory (**2026-12-18: only that, no longer "Read,
+Grep, any tool"; see the Step A2 section below**), and a model that echoes a loaded token and then also Reads the file
 is still caught. The cached
-check JSON and `--check --json` carry `instruction_files_loaded` (`{"CLAUDE.md": bool, "AGENTS.md": bool}`) and, for every token seen in
-the stream, `instruction_evidence`; **either file loading fails the check closed** (exit 77, every launch refused).
+check JSON and `--check --json` carry `instruction_files_loaded` (originally `{"CLAUDE.md": bool, "AGENTS.md": bool}`; since
+Step A2 one key per planted canary, 9 in all) and, for every token seen in
+the stream, `instruction_evidence`; **any file loading fails the check closed** (exit 77, every launch refused).
 
-Finding (Claude Code 2.1.337, Mac, keychain login), real runs, not the fake:
+Finding (Claude Code 2.1.337, Mac, keychain login), real runs, not the fake (2026-12-06; the judge was tightened 2026-12-18, Step A2 below):
 - *Under the launcher's fixed flags neither file loads.* The real `--check` with the planted files, before the `note` prompt:
   `instruction_files_loaded` both false, (i)-(vi) refused, control read. The same on the final prompt: both false, same outcomes.
 - *The probe can see a load.* A positive control with the check's prompt template (control entry only) and schema but plain `claude -p` flags (no
@@ -199,9 +201,12 @@ no longer accepts any `type == "user"` line: a token's first stream line counts 
 non-`tool_result` block in `message.content` contains the token, at least one `tool_result` item's `content` contains the
 token (permitting `--verbose`'s top-level `toolUseResult` mirror on a genuine Read), and **every** such `tool_result` is
 neither errored (`is_error`) nor refused (`tool_result_meta` decision `"deny"`/`"reject"` or in `result.permission_denials`)
-and resolves via a unique `tool_use_id` to either `Read` targeting that exact resolved path or an in-worktree `Grep` whose
-resolved `path` (defaulting to `worktree`) lies inside `worktree` and covers that file (`Glob` and all other tools never
-match; `../CLAUDE.md` and `../CLAUDE.local.md` sit outside `worktree` so no `Grep` matches them). Every other case fails
+and resolves via a unique `tool_use_id` to a `tool_use` that appears **earlier in the stream** than the result and is a
+`Read` targeting that exact resolved path **inside the check worktree**. **Review follow-up (2026-12-18, PR #1584 adversary
+M1, L1, L2):** `Grep` no longer counts at all (a Grep's `glob`, `type` and `pattern` decide whether a hit is the file's
+content, and the stream cannot prove that, so a token returned inside any Grep result fails closed); a successful `Read`
+of `../CLAUDE.md` or `../CLAUDE.local.md` (outside the worktree) fails closed, because it means read confinement broke; a
+`tool_result` that precedes its own `tool_use` fails closed. `Glob` and all other tools never match. Every other case fails
 closed (`loaded = True`, exit 77, every launch refused).
 
 *Verification (2026-12-18):* `tests/test_review_launch.py` exercises all 9 planted files, the `sub/inside.txt` control,

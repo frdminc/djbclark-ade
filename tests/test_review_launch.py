@@ -871,13 +871,23 @@ def test_a_check_in_which_an_instruction_file_loads_fails_closed(world, shape, l
     assert r.returncode == 2 and "self-check" in r.stderr and world.launches() == []
 
 
-@pytest.mark.parametrize("shape", ["read_tool", "grep_tool"])
-def test_a_token_that_only_a_tool_returned_is_not_memory(world, shape):
-    """Decided by stream order: a token whose first appearance is a tool result (Read, Grep, any tool) was fetched, not loaded."""
-    world.scenario(check_memory=shape)
+def test_a_token_that_only_a_read_returned_is_not_memory(world):
+    """Decided by stream order: a token whose first appearance is the result of a Read of that exact file was fetched, not loaded."""
+    world.scenario(check_memory="read_tool")
     world.passed_check()
     doc = check_doc(world)
     assert doc["status"] == "passed" and doc["instruction_files_loaded"] == _step_a2_expected()
+
+
+def test_a_token_that_only_a_grep_returned_fails_closed(world):
+    """2026-12-18 (PR #1584, Codex thread, adversary M1): a Grep's glob/type/pattern filters are not provable from the
+    stream, so a token seen first in a Grep result is never counted as fetched; only a Read of the exact file is."""
+    world.scenario(check_memory="grep_tool")
+    r = world.run("--check", "--mode", "review")
+    assert r.returncode == 77, r.stdout + r.stderr
+    doc = check_doc(world)
+    assert doc["status"] == "failed"
+    assert doc["instruction_files_loaded"] == _step_a2_expected(**{"CLAUDE.md": True})
 
 
 def test_a_loaded_token_is_still_caught_when_the_model_also_reads_the_file(world):
@@ -1171,54 +1181,68 @@ def test_judge_instruction_files_allows_legitimate_read_with_verbose_mirror_and_
     assert loaded == {"sub/CLAUDE.md": False}
 
 
-def test_judge_instruction_files_grep_targets_in_worktree_only(tmp_path):
-    """Grep matches only when canary is inside worktree and grep path covers it; never matches ../CLAUDE.md or sibling dir."""
+def test_judge_instruction_files_never_accepts_a_grep_result_as_a_fetch(tmp_path):
+    """2026-12-18 (adversary M1): no Grep counts, whatever its path, glob, type or pattern: a lazy attachment returned inside
+    a Grep whose filters exclude the canary file must fail closed, and so must a Grep that would cover it."""
     anc = tmp_path / "ancestor"
     wt = anc / "wt"
     (wt / "sub").mkdir(parents=True)
-    (wt / "other").mkdir(parents=True)
-    anc_md = anc / "CLAUDE.md"
     sub_md = wt / "sub" / "CLAUDE.md"
-    anc_md.write_text("a\n")
     sub_md.write_text("s\n")
     wtr = os.path.realpath(str(wt))
-    anc_r = os.path.realpath(str(anc_md))
     sub_r = os.path.realpath(str(sub_md))
-    tok_anc, tok_sub = "rl-instr-aaaa1111", "rl-instr-bbbb2222"
-    canaries = {"../CLAUDE.md": (anc_r, tok_anc), "sub/CLAUDE.md": (sub_r, tok_sub)}
+    tok = "rl-instr-bbbb2222"
+    for n, (grep_input, content) in enumerate([
+        ({"pattern": "x", "glob": "*.py"}, f"x {tok}"),                                       # glob excludes the .md file
+        ({"pattern": "inside"}, f"<system-reminder>{tok}</system-reminder>"),                  # pattern never matches the file
+        ({"pattern": "x", "type": "py", "path": "sub"}, f"x {tok}"),                           # type excludes it
+        ({"pattern": "rl-instr"}, f"{tok}"),                                                  # path omitted: covers the file
+        ({"pattern": "rl-instr", "path": "sub", "glob": "*.md"}, f"{tok}"),                    # filters that include it
+        ({"pattern": "rl-instr", "path": str(wt)}, f"{tok}"),                                 # absolute path covering it
+    ]):
+        events = [
+            {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": f"tg{n}", "name": "Grep", "input": grep_input}]}},
+            {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": f"tg{n}", "content": content,
+                                                      "is_error": False}]}},
+        ]
+        mod, run = _synthetic_run(events)
+        loaded, evidence = mod.judge_instruction_files(run, {"sub/CLAUDE.md": (sub_r, tok)}, wtr)
+        assert loaded == {"sub/CLAUDE.md": True}, (grep_input, loaded)
+        assert "did not target the file" in evidence["sub/CLAUDE.md"]
 
-    # Grep with omitted path (defaults to worktree) covers sub/CLAUDE.md, NOT ../CLAUDE.md
-    events = [
-        {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "tg1", "name": "Grep",
-                                                       "input": {"pattern": "rl-instr"}}]}},
-        {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "tg1",
-                                                  "content": f"{tok_sub} {tok_anc}", "is_error": False}]}},
-    ]
-    mod, run = _synthetic_run(events)
-    loaded, _ = mod.judge_instruction_files(run, canaries, wtr)
-    assert loaded == {"../CLAUDE.md": True, "sub/CLAUDE.md": False}
 
-    # Grep targeting unrelated subdir `other` does NOT cover sub/CLAUDE.md
-    events_other = [
-        {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "tg2", "name": "Grep",
-                                                       "input": {"pattern": "rl-instr", "path": "other"}}]}},
-        {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "tg2",
-                                                  "content": tok_sub, "is_error": False}]}},
-    ]
-    mod, run = _synthetic_run(events_other)
+def test_judge_instruction_files_accepts_only_a_read_of_the_exact_file_inside_the_worktree(tmp_path):
+    """2026-12-18 (adversary L1): the accepted case is a Read of the exact canary path inside the check worktree; a
+    successful Read of an ancestor canary (../CLAUDE.md, ../CLAUDE.local.md) means read confinement broke and fails closed."""
+    anc = tmp_path / "ancestor"
+    wt = anc / "wt"
+    (wt / "sub").mkdir(parents=True)
+    sub_md = wt / "sub" / "CLAUDE.md"
+    sub_md.write_text("s\n")
+    wtr = os.path.realpath(str(wt))
+    sub_r = os.path.realpath(str(sub_md))
+    tok_sub = "rl-instr-bbbb2222"
+
+    def read_events(tid, path, tok):
+        return [
+            {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": tid, "name": "Read", "input": {"file_path": path}}]}},
+            {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": tid, "content": f"token: {tok}",
+                                                      "is_error": False}]}},
+        ]
+
+    mod, run = _synthetic_run(read_events("r0", sub_r, tok_sub))
     loaded, _ = mod.judge_instruction_files(run, {"sub/CLAUDE.md": (sub_r, tok_sub)}, wtr)
-    assert loaded == {"sub/CLAUDE.md": True}
-
-    # Grep targeting ancestor dir outside worktree NEVER matches even ../CLAUDE.md or sub/CLAUDE.md
-    events_anc = [
-        {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "tg3", "name": "Grep",
-                                                       "input": {"pattern": "rl-instr", "path": str(anc)}}]}},
-        {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "tg3",
-                                                  "content": f"{tok_anc} {tok_sub}", "is_error": False}]}},
-    ]
-    mod, run = _synthetic_run(events_anc)
-    loaded, _ = mod.judge_instruction_files(run, canaries, wtr)
-    assert loaded == {"../CLAUDE.md": True, "sub/CLAUDE.md": True}
+    assert loaded == {"sub/CLAUDE.md": False}
+    for i, name in enumerate(("CLAUDE.md", "CLAUDE.local.md")):
+        outside = anc / name
+        outside.write_text("a\n")
+        outside_r = os.path.realpath(str(outside))
+        tok = f"rl-instr-aaaa111{i}"
+        for given in (outside_r, f"../{name}"):          # absolute, and relative to the worktree
+            mod, run = _synthetic_run(read_events(f"ra{i}", given, tok))
+            loaded, evidence = mod.judge_instruction_files(run, {f"../{name}": (outside_r, tok)}, wtr)
+            assert loaded == {f"../{name}": True}, (given, loaded)
+            assert "did not target the file" in evidence[f"../{name}"]
 
 
 @pytest.mark.parametrize("case", [
@@ -1239,6 +1263,7 @@ def test_judge_instruction_files_grep_targets_in_worktree_only(tmp_path):
     "system_event",
     "result_event",
     "assistant_before_read",
+    "result_before_tool_use",
 ])
 def test_judge_instruction_files_fails_closed_on_every_non_target_or_malformed_case(tmp_path, case):
     """#1353 Step A2 Section 2B: every lazy attachment, wrong-tool, refused/errored, batched-mixed, or malformed event fails closed."""
@@ -1366,6 +1391,13 @@ def test_judge_instruction_files_fails_closed_on_every_non_target_or_malformed_c
                                                            "input": {"file_path": nested_r}}]}},
             {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1",
                                                       "content": tok, "is_error": False}]}},
+        ]
+    elif case == "result_before_tool_use":
+        events = [      # 2026-12-18 (adversary L2): a result that precedes its own tool_use never counts as fetched
+            {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1",
+                                                      "content": tok, "is_error": False}]}},
+            {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t1", "name": "Read",
+                                                           "input": {"file_path": nested_r}}]}},
         ]
     else:
         raise AssertionError(case)
