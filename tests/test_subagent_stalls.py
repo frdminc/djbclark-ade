@@ -1586,3 +1586,133 @@ def test_wait_delayed_uses_real_make_sender_and_holds_on_open_card(w, monkeypatc
     assert len(sent_events) == 1 and sent_events[0]["route"] == "paseo"
 
 
+def test_dead_tool_wait_retains_tombstone_until_wait_line_changes(w):
+    """Regression for PR #1572 (4974227083): an unchanged dead tool wait must not restart its lifecycle on the next sweep."""
+    until = _iso_utc(NOW + 180 * MIN)                         # exceeds 120m until_cap; death threshold = 190m
+    rep = w.stub("dead-tombstone-report.md", first=f"STATUS: working\nWAITING: tool big build until {until}")
+    tpath = w.transcript(rep, idle_min=10, tail="tool_use")
+    w.paseo_agent()
+    sent: list[tuple[str, str]] = []
+    sender = lambda lead, text: (sent.append((lead, text)), "sent")[1]
+
+    # Sweep 0 (t=0): active wait
+    cfg0 = w.cfg(now=NOW, wait_sender=sender)
+    res0 = ss.scan(cfg0)
+    assert res0.stalled == [] and res0.wait_delayed == [] and len(res0.active_waits) == 1
+    ss.notify(cfg0, res0.stalled, scan_result=res0)
+
+    # Sweep 1 (t=126m): past cap + slack -> wait-delayed, one lead notice
+    cfg1 = w.cfg(now=NOW + 126 * MIN, wait_sender=sender)
+    res1 = ss.scan(cfg1)
+    assert res1.stalled == [] and len(res1.wait_delayed) == 1
+    ss.notify(cfg1, res1.stalled, scan_result=res1)
+    assert len(sent) == 1
+
+    # Sweep 2 (t=191m): past death threshold -> stalled, ended(death)
+    cfg2 = w.cfg(now=NOW + 191 * MIN, wait_sender=sender)
+    res2 = ss.scan(cfg2)
+    assert len(res2.stalled) == 1 and res2.wait_delayed == []
+    ss.notify(cfg2, res2.stalled, scan_result=res2)
+    assert [e["event"] for e in _waits_log(w)] == ["crossed", "sent", "ended"]
+    assert _waits_log(w)[2]["end"] == "death"
+
+    # Sweep 3 (t=196m): transcript & report UNCHANGED -> must STAY stalled, never restart wait-delayed or resend notice
+    cfg3 = w.cfg(now=NOW + 196 * MIN, wait_sender=sender)
+    res3 = ss.scan(cfg3)
+    assert len(res3.stalled) == 1 and res3.wait_delayed == [] and res3.active_waits == []
+    ss.notify(cfg3, res3.stalled, scan_result=res3)
+    assert len(sent) == 1
+    assert [e["event"] for e in _waits_log(w)] == ["crossed", "sent", "ended"]
+
+    # Sweep 4 (t=201m): worker resumes and writes a different wait -> old tombstone cleared, new wait starts cleanly
+    new_until = _iso_utc(NOW + 260 * MIN)
+    Path(rep).write_text(f"STATUS: working\nWAITING: tool fresh suite until {new_until}\n")
+    os.utime(rep, (NOW + 200 * MIN, NOW + 200 * MIN))
+    os.utime(tpath, (NOW + 200 * MIN, NOW + 200 * MIN))
+    cfg4 = w.cfg(now=NOW + 201 * MIN, wait_sender=sender)
+    res4 = ss.scan(cfg4)
+    assert res4.stalled == [] and res4.wait_delayed == [] and len(res4.active_waits) == 1
+    ss.notify(cfg4, res4.stalled, scan_result=res4)
+    state = json.loads((w.home / ".local/state/djbclark-ade/subagent-stalls/seen.json").read_text())
+    assert len(state["waits"]) == 1 and res4.active_waits[0].wid in state["waits"]
+
+
+def test_wait_delayed_unknown_persists_when_hermes_ping_fails(w):
+    """Regression for PR #1572 (4974227096): unknown Paseo outcome must persist even if fallback hermes-ping fails."""
+    rep = w.stub("unknown-fail-report.md", first="STATUS: working\nWAITING: infra waiting for github")
+    _write_receipt(w, rep)
+    paseo_calls: list[str] = []
+
+    def sender(lead: str, text: str) -> str:
+        paseo_calls.append(lead)
+        return "unknown"
+
+    cfg0 = w.cfg(now=NOW, wait_sender=sender)
+    ss.notify(cfg0, [], scan_result=ss.scan(cfg0))
+
+    # Sweep 1 (+31m): Paseo returns unknown, fallback hermes-ping fails -> must persist unknown
+    (w.hermes.parent / "rc").write_text("1")
+    cfg1 = w.cfg(now=NOW + 31 * MIN, wait_sender=sender)
+    ss.notify(cfg1, [], scan_result=ss.scan(cfg1))
+    assert len(paseo_calls) == 1
+    assert len(w.calls(w.hermes)) == 1
+    assert [e for e in _waits_log(w) if e["event"] == "sent"] == []
+
+    # Sweep 2 (+36m): hermes-ping still fails -> MUST NOT retry Paseo, only retries fallback ping
+    cfg2 = w.cfg(now=NOW + 36 * MIN, wait_sender=sender)
+    ss.notify(cfg2, [], scan_result=ss.scan(cfg2))
+    assert len(paseo_calls) == 1
+    assert len(w.calls(w.hermes)) == 2
+
+    # Sweep 3 (+41m): hermes-ping recovers -> delivers fallback once, logs sent(hermes-ping), still 1 Paseo attempt
+    (w.hermes.parent / "rc").write_text("0")
+    cfg3 = w.cfg(now=NOW + 41 * MIN, wait_sender=sender)
+    ss.notify(cfg3, [], scan_result=ss.scan(cfg3))
+    assert len(paseo_calls) == 1
+    assert len(w.calls(w.hermes)) == 3
+    sent_events = [e for e in _waits_log(w) if e["event"] == "sent"]
+    assert len(sent_events) == 1 and sent_events[0]["route"] == "hermes-ping"
+
+    # Sweep 4 (+46m): quiet (neither Paseo nor hermes-ping repeats)
+    cfg4 = w.cfg(now=NOW + 46 * MIN, wait_sender=sender)
+    ss.notify(cfg4, [], scan_result=ss.scan(cfg4))
+    assert len(paseo_calls) == 1
+    assert len(w.calls(w.hermes)) == 3
+
+
+def test_wait_delayed_unknown_persists_when_hermes_ping_deferred_by_cap(w):
+    """Regression for PR #1572 (4974227096): unknown Paseo outcome must persist even if fallback ping hits max_pings cap."""
+    # One un-parented stalled sub-agent consumes the single hermes-ping slot (pings=1, sends=0) on sweep 1.
+    stalled_rep = w.stub("blocker-stall-report.md")
+    w.transcript(stalled_rep, idle_min=30, tail="tool_result")
+    wait_rep = w.stub("unknown-cap-report.md", first="STATUS: working\nWAITING: infra waiting for github")
+    _write_receipt(w, wait_rep)
+    paseo_calls: list[str] = []
+
+    def sender(lead: str, text: str) -> str:
+        paseo_calls.append(lead)
+        return "unknown"
+
+    cfg0 = w.cfg(now=NOW, max_pings=1, wait_sender=sender)
+    res0 = ss.scan(cfg0)
+    ss.notify(cfg0, [], scan_result=res0)                     # register active wait without pinging the stall yet
+
+    # Sweep 1 (+31m): stall takes the 1 ping slot; wait tries Paseo -> unknown; fallback ping deferred by ping cap
+    cfg1 = w.cfg(now=NOW + 31 * MIN, max_pings=1, wait_sender=sender)
+    res1 = ss.scan(cfg1)
+    ss.notify(cfg1, res1.stalled, scan_result=res1)
+    assert len(paseo_calls) == 1
+    assert len(w.calls(w.hermes)) == 1                        # only the stall was pinged
+    assert [e for e in _waits_log(w) if e["event"] == "sent"] == []
+
+    # Sweep 2 (+36m): stall is already pinged, so ping slot is free -> retries ONLY fallback hermes-ping, NEVER Paseo
+    cfg2 = w.cfg(now=NOW + 36 * MIN, max_pings=1, wait_sender=sender)
+    res2 = ss.scan(cfg2)
+    ss.notify(cfg2, res2.stalled, scan_result=res2)
+    assert len(paseo_calls) == 1
+    assert len(w.calls(w.hermes)) == 2
+    sent_events = [e for e in _waits_log(w) if e["event"] == "sent"]
+    assert len(sent_events) == 1 and sent_events[0]["route"] == "hermes-ping"
+
+
+

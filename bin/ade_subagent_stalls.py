@@ -1060,12 +1060,40 @@ def read_waits_state(cfg: Config) -> dict:
     return raw if isinstance(raw, dict) else {}
 
 
+def _same_wait_line(entry: dict, wait: WaitInfo | None) -> bool:
+    """True when `wait` carries the same wait identity (kind, key, and `until` timestamp) as `entry`."""
+    if wait is None or wait.kind != entry.get("kind") or wait.key != entry.get("key"):
+        return False
+    saved_until = entry.get("until_ts")
+    if saved_until is None and wait.until_ts is None:
+        return True
+    if isinstance(saved_until, (int, float)) and not isinstance(saved_until, bool) and wait.until_ts is not None:
+        return abs(float(saved_until) - wait.until_ts) < 1.0
+    return False
+
+
+def _wait_line_still_standing(cfg: Config, entry: dict) -> bool:
+    """True when `entry`'s report is still a live stub carrying the exact same `WAITING:` line."""
+    report = str(entry.get("report", ""))
+    if not report or Path(report + ".done").exists() or Path(report + ".stall-ack").exists():
+        return False
+    rep_path = Path(report)
+    try:
+        st = rep_path.stat()
+    except OSError:
+        return False
+    if (cfg.now - st.st_mtime) / 3600.0 > cfg.max_age_h:
+        return False
+    return _same_wait_line(entry, read_waiting_from_report(rep_path))
+
+
 def _resolve_wait_params(wait: WaitInfo, report: str, saved_waits: dict, wait_bounds: dict[str, float],
                          now: float, max_age_h: float) -> tuple[float, float, str, float, float] | None:
     """Return `(first_seen, bound_s, bound_source, deadline_ts, slack_s)`, reusing frozen start-time values when saved."""
     wid = wait_id(report, wait.kind, wait.key)
     saved = saved_waits.get(wid) if isinstance(saved_waits, dict) else None
     if (isinstance(saved, dict)
+            and not saved.get("ended")
             and isinstance(saved.get("first_seen"), (int, float)) and not isinstance(saved.get("first_seen"), bool)
             and isinstance(saved.get("bound_s"), (int, float)) and not isinstance(saved.get("bound_s"), bool)
             and isinstance(saved.get("deadline_ts"), (int, float)) and not isinstance(saved.get("deadline_ts"), bool)
@@ -1133,6 +1161,11 @@ def scan(cfg: Config) -> ScanResult:
         if wait_bounds is None:
             wait_bounds = load_wait_bounds(cfg.waits_dir)
             saved_waits = read_waits_state(cfg)
+        wid = wait_id(stub.path, wait.kind, wait.key)
+        saved_entry = (saved_waits or {}).get(wid)
+        terminal_same_wait = (
+            isinstance(saved_entry, dict) and bool(saved_entry.get("ended")) and _same_wait_line(saved_entry, wait)
+        )
         if links:
             assessed = [assess(cfg, t, how) for t, how in links]
             pending = [a for a in assessed if a.last is not None and a.last.kind == "tool_pending"]
@@ -1142,6 +1175,12 @@ def scan(cfg: Config) -> ScanResult:
                     _append_stall(res, cfg, stub, max(assessed, key=lambda x: x.transcript.mtime), resumed_box)
                 continue
             pa = max(pending, key=lambda x: x.transcript.mtime)
+            if terminal_same_wait:
+                if saved_entry.get("ended") == "death":
+                    _append_stall(res, cfg, stub, pa, resumed_box)
+                elif all(a.stalled for a in assessed):
+                    _append_stall(res, cfg, stub, max(assessed, key=lambda x: x.transcript.mtime), resumed_box)
+                continue
             params = _resolve_wait_params(wait, stub.path, saved_waits or {}, wait_bounds, cfg.now, cfg.max_age_h)
             if params is None:
                 if all(a.stalled for a in assessed):
@@ -1175,6 +1214,8 @@ def scan(cfg: Config) -> ScanResult:
         if wait.kind == "tool":
             # V.1.a: a `tool` wait whose transcript shows no pending call is a mismatch -> today's rule.
             res.unlinked.append(stub.path)
+            continue
+        if terminal_same_wait:
             continue
         params = _resolve_wait_params(wait, stub.path, saved_waits or {}, wait_bounds, cfg.now, cfg.max_age_h)
         if params is None:
@@ -1791,21 +1832,32 @@ def notify(cfg: Config, stalls: list[Stall], *, scan_result: ScanResult | None =
             for wid in list(waits):
                 if wid in live_wids:
                     continue
-                entry = waits.pop(wid)
-                if not isinstance(entry, dict) or entry.get("baseline"):
+                entry = waits.get(wid)
+                if not isinstance(entry, dict):
+                    waits.pop(wid, None)
+                    continue
+                if entry.get("ended"):
+                    if not _wait_line_still_standing(cfg, entry):
+                        waits.pop(wid, None)
                     continue
                 end_reason, end_time = _classify_ended_wait(cfg, entry, stalled_by_report, worker_ended)
-                duration_s = max(0.0, round(end_time - float(entry.get("first_seen", cfg.now)), 3))
-                rec = _wait_log_base("ended", cfg.now, entry)
-                rec["duration_s"] = duration_s
-                rec["end"] = end_reason
-                _append_waits_jsonl(cfg, rec)
+                if not entry.get("baseline"):
+                    duration_s = max(0.0, round(end_time - float(entry.get("first_seen", cfg.now)), 3))
+                    rec = _wait_log_base("ended", cfg.now, entry)
+                    rec["duration_s"] = duration_s
+                    rec["end"] = end_reason
+                    _append_waits_jsonl(cfg, rec)
+                if _wait_line_still_standing(cfg, entry):
+                    entry["ended"] = end_reason
+                    entry["ended_at"] = cfg.now
+                else:
+                    waits.pop(wid, None)
 
             wait_sender_fn = None
             for tw in live_waits:
                 wid = tw.wid
                 entry = waits.get(wid)
-                if not isinstance(entry, dict):
+                if not isinstance(entry, dict) or entry.get("ended"):
                     entry = {
                         "report": tw.report,
                         "kind": tw.wait.kind,
@@ -1842,11 +1894,13 @@ def notify(cfg: Config, stalls: list[Stall], *, scan_result: ScanResult | None =
                     _append_waits_jsonl(cfg, _wait_log_base("crossed", cfg.now, entry))
 
                 notice_msg = wait_notice_text(cfg, tw)
+                hermes_tried = False
 
                 def _try_hermes(reason: str, _entry: dict = entry, _msg: str = notice_msg, _tw: TrackedWait = tw) -> bool:
-                    nonlocal pings
+                    nonlocal pings, hermes_tried
                     if _entry.get("hermes_pinged_at") is not None:
                         return True
+                    hermes_tried = True
                     if cfg.dry_run:
                         events.append(f"dry-run: would hermes-ping wait-delayed ({_tw.wait.kind}, {reason}): {_msg}")
                         return False
@@ -1870,7 +1924,13 @@ def notify(cfg: Config, stalls: list[Stall], *, scan_result: ScanResult | None =
                     return False
 
                 if entry.get("lead_sent_at") is None:
-                    if tw.receiver_paseo_id is None:
+                    prior_outcome = entry.get("lead_outcome")
+                    if prior_outcome in ("refused", "unknown"):
+                        # V.1.b.i: `unknown` (and guard `refused`) is never retried through Paseo; retry only fallback hermes-ping.
+                        if _try_hermes(prior_outcome):
+                            entry["lead_sent_at"] = cfg.now
+                            entry["lead_route"] = "hermes-ping"
+                    elif tw.receiver_paseo_id is None:
                         if _try_hermes("no-receiver"):
                             entry["lead_sent_at"] = cfg.now
                             entry["lead_route"] = "hermes-ping"
@@ -1897,10 +1957,12 @@ def notify(cfg: Config, stalls: list[Stall], *, scan_result: ScanResult | None =
                             _append_waits_jsonl(cfg, rec_sent)
                             events.append(f"sent wait-delayed ({tw.wait.kind}) notice to {tw.receiver_paseo_id}")
                         elif outcome in ("refused", "unknown"):
+                            if outcome == "unknown":
+                                sends += 1
+                            entry["lead_outcome"] = outcome
                             if _try_hermes(outcome):
                                 entry["lead_sent_at"] = cfg.now
                                 entry["lead_route"] = "hermes-ping"
-                                entry["lead_outcome"] = outcome
                         else:
                             if entry.get("hold_started_at") is None:
                                 entry["hold_started_at"] = cfg.now
@@ -1909,7 +1971,7 @@ def notify(cfg: Config, stalls: list[Stall], *, scan_result: ScanResult | None =
                                 _try_hermes("hold-limit")
 
                 # V.1.b.iii: for an `operator` wait, send exactly one hermes-ping in the `crossed` sweep.
-                if tw.wait.kind == "operator" and entry.get("hermes_pinged_at") is None:
+                if tw.wait.kind == "operator" and entry.get("hermes_pinged_at") is None and not hermes_tried:
                     _try_hermes("operator")
 
             if waits:
@@ -1951,9 +2013,14 @@ def render_text(res: ScanResult) -> str:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(prog="ade-subagent-stalls", description=__doc__.split("\n\n")[0])
-    ap.add_argument("--json", action="store_true", help="print the stalled sub-agents as a JSON list")
-    ap.add_argument("--notify", action="store_true", help="hermes-ping each new stall; paseo send an idle live Paseo parent (notify only)")
+    ap = argparse.ArgumentParser(
+        prog="ade-subagent-stalls",
+        description=__doc__.split("\n\n")[0],
+        epilog="Exit 0 nothing stalled or wait-delayed, 1 stalled sub-agents or wait-delayed stubs found, 2 error.",
+    )
+    ap.add_argument("--json", action="store_true", help="print stalled sub-agents and wait-delayed stubs as a JSON list")
+    ap.add_argument("--notify", action="store_true",
+                    help="hermes-ping each new stall, paseo send idle live Paseo parents, log waits.jsonl, and send wait-delayed notices (notify only)")
     ap.add_argument("--dry-run", action="store_true", help="with --notify: print what would be sent; send nothing, write no state")
     ap.add_argument("--stale-min", type=float, default=10.0, help="minutes without transcript growth (default 10)")
     ap.add_argument("--max-age-h", type=float, default=48.0, help="skip stubs older than this many hours (default 48)")
@@ -1965,8 +2032,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--projects-dir", type=Path)
     ap.add_argument("--paseo-agents-dir", type=Path)
     ap.add_argument("--state-dir", type=Path)
-    ap.add_argument("--no-report-dir", type=Path)
-    ap.add_argument("--waits-dir", type=Path)
+    ap.add_argument("--no-report-dir", type=Path, help="directory holding no-report launch receipts (default: <home>/.local/state/djbclark-ade/no-report)")
+    ap.add_argument("--waits-dir", type=Path, help="directory holding waits.jsonl and bounds.json (default: <home>/.local/state/djbclark-ade/waits)")
     ap.add_argument("--hermes-ping", type=Path, help="absolute path of hermes-ping (default: <home>/.local/bin/hermes-ping)")
     ap.add_argument("--paseo", type=Path, help="absolute path of paseo (default: <home>/.local/bin/paseo)")
     ap.add_argument("--daemon-url", default=None, help="Paseo loopback daemon URL for zero-subprocess inspect/guard probes")
@@ -1975,7 +2042,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--max-notices", type=int, default=2,
                     help="announce a stall at most this many times per action (default 2: the first and one repeat); then it is quiet")
     ap.add_argument("--baseline", action="store_true",
-                    help="with --notify: record every stall found now as known, announce nothing (switching the watcher on; they are never pinged)")
+                    help="with --notify: record every stall and active wait found now as known, announce nothing (switching the watcher on)")
     ap.add_argument("--max-pings", type=int, default=5, help="at most this many hermes pings, and this many parent sends, per run (default 5), repeats included; the rest wait for the next run")
     ap.add_argument("--max-inspects", type=int, default=40,
                     help="at most this many `paseo agent inspect` and send-guard probes per run (default 40); none after the first timeout")
