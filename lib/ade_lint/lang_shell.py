@@ -10,6 +10,7 @@ import subprocess
 import sys
 from collections.abc import Sequence
 from pathlib import Path
+from typing import TextIO
 
 from ade_lint import core
 
@@ -22,20 +23,87 @@ INLINE_DISABLE = re.compile(rb"(?<![\w-])disable=['\"]?([a-zA-Z0-9,-]+)")
 PARSE_ERRORS = {"1070", "1071", "1072", "1073", "1088", "1089"}
 ENABLE = re.compile(r"[a-z-]+(?:,[a-z-]+)*")
 ENV_ASSIGNMENT = re.compile(rb"[A-Za-z_][A-Za-z_0-9]*=")
+ENV_NO_ARG_LONG = frozenset({
+    b"--ignore-environment",
+    b"--null",
+    b"--debug",
+    b"--block-signal",
+    b"--default-signal",
+    b"--ignore-signal",
+    b"--list-signal-handling",
+})
+ENV_ARG_LONG = frozenset({b"--unset", b"--chdir"})
+ENV_PREFIX_LONG = (
+    b"--unset=",
+    b"--chdir=",
+    b"--block-signal=",
+    b"--default-signal=",
+    b"--ignore-signal=",
+)
+
+
+def _split_shebang_args(raw: bytes) -> list[bytes]:
+    try:
+        return [token.encode("latin-1") for token in shlex.split(raw.decode("latin-1"))]
+    except ValueError:
+        return raw.split()
 
 
 def _shell_shebang(line: bytes) -> bool:
-    words = line[2:].split()
-    if not words:
+    stripped = line[2:].strip()
+    if not stripped:
         return False
-    executable, *args = words
-    if executable.rsplit(b"/", 1)[-1] == b"env":
-        for arg in args:
-            if arg in {b"-S", b"--split-string", b"-i", b"--ignore-environment", b"--"} or ENV_ASSIGNMENT.match(arg):
+    parts = stripped.split(None, 1)
+    executable = parts[0]
+    if executable.rsplit(b"/", 1)[-1] != b"env":
+        return executable.rsplit(b"/", 1)[-1] in SHELLS
+    if len(parts) < 2:
+        return False
+    tokens = _split_shebang_args(parts[1])
+    options_ended = False
+    while tokens:
+        arg = tokens.pop(0)
+        if options_ended:
+            if ENV_ASSIGNMENT.match(arg):
                 continue
             return arg.rsplit(b"/", 1)[-1] in SHELLS
-        return False
-    return executable.rsplit(b"/", 1)[-1] in SHELLS
+        if arg == b"--":
+            options_ended = True
+            continue
+        if arg in (b"-", b"-S", b"--split-string") or arg in ENV_NO_ARG_LONG or arg.startswith(ENV_PREFIX_LONG):
+            continue
+        if arg.startswith(b"--split-string="):
+            extra = arg[len(b"--split-string="):]
+            if extra:
+                tokens = _split_shebang_args(extra) + tokens
+            continue
+        if arg in ENV_ARG_LONG:
+            if not tokens:
+                return False
+            tokens.pop(0)
+            continue
+        if arg.startswith(b"-") and not arg.startswith(b"--"):
+            short = arg[1:]
+            for idx, ch in enumerate(short):
+                if ch in b"i0v":
+                    continue
+                if ch in b"uCP":
+                    if idx + 1 >= len(short):
+                        if not tokens:
+                            return False
+                        tokens.pop(0)
+                    break
+                if ch == ord(b"S"):
+                    extra = short[idx + 1:]
+                    if extra:
+                        tokens = _split_shebang_args(extra) + tokens
+                    break
+                return False
+            continue
+        if ENV_ASSIGNMENT.match(arg):
+            continue
+        return arg.rsplit(b"/", 1)[-1] in SHELLS
+    return False
 
 
 def select(root: Path, tracked: Sequence[str]) -> list[str]:
@@ -120,6 +188,19 @@ def _groups(root: Path, files: Sequence[str]) -> dict[tuple[str, ...], list[str]
     return groups
 
 
+def _emit_cleaned(data: bytes, stream: TextIO) -> None:
+    """Print ShellCheck output cleaned of control characters and GitHub workflow-command prefixes."""
+    text = data.decode("utf-8", "replace")
+    if not text:
+        return
+    for raw_line in text.splitlines():
+        cleaned = core.diagnostic_line(raw_line).replace("##[", "#?[")
+        if cleaned.strip():
+            print(f"ade-lint: shell: {cleaned}", file=stream, flush=True)
+        else:
+            print("", file=stream, flush=True)
+
+
 def _info_pass(tool: str, root: Path, args: Sequence[str], batch: Sequence[str]) -> int:
     proc = core.read_tool([tool, "--norc", "-S", "info", "-f", "json", *args, "--", *batch], root,
                           omit_env=("SHELLCHECK_OPTS",), stdin=subprocess.DEVNULL)
@@ -130,7 +211,7 @@ def _info_pass(tool: str, root: Path, args: Sequence[str], batch: Sequence[str])
             raise ValueError
         lines = [
             core.diagnostic_line(f"{entry['file']}:{entry['line']}:{entry['column']}: "
-                                 f"info SC{entry['code']}: {entry['message']}")
+                                 f"info SC{entry['code']}: {entry['message']}").replace("##[", "#?[")
             for entry in report if entry["level"] == "info"
         ]
     except (KeyError, ValueError, TypeError):
@@ -154,8 +235,11 @@ def check(root: Path, files: Sequence[str]) -> int | core.Checked:
     advisory = 0
     for args, group in groups.items():
         for batch in core.batches(group):
-            rc = core.run_tool([tool, "--norc", "-S", "warning", *args, "--", *batch], root,
-                               omit_env=("SHELLCHECK_OPTS",), stdin=subprocess.DEVNULL)
+            proc = core.read_tool([tool, "--norc", "-S", "warning", *args, "--", *batch], root,
+                                  omit_env=("SHELLCHECK_OPTS",), stdin=subprocess.DEVNULL)
+            _emit_cleaned(proc.stdout, sys.stdout)
+            _emit_cleaned(proc.stderr, sys.stderr)
+            rc = proc.returncode
             if rc not in (0, 1):
                 print(f"ade-lint: shell: ShellCheck could not check (exit {rc})", file=sys.stderr, flush=True)
                 result = core.FAILED
