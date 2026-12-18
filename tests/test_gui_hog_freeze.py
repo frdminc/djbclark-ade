@@ -1354,12 +1354,10 @@ def test_cmd_thaw_stopped_apps_catches_ps_info_failure(world, monkeypatch, capsy
 
 
 def test_cli_thaw_stopped_apps_handles_ps_failure_cleanly(tmp_path):
-    fake_bin = tmp_path / "fakebin"
-    fake_bin.mkdir()
-    fake_ps = fake_bin / "ps"
+    fake_ps = tmp_path / "fake-ps"
     fake_ps.write_text("#!/bin/sh\necho 'ps: simulated failure' >&2\nexit 1\n")
     fake_ps.chmod(0o755)
-    env = dict(os.environ, LW_STATE_DIR=str(tmp_path), PATH=f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}")
+    env = dict(os.environ, LW_STATE_DIR=str(tmp_path), LW_GUI_HOG_PS_BIN=str(fake_ps))
     for extra in ((), ("--yes",)):
         r = subprocess.run([sys.executable, str(BIN / "gui-hog"), "thaw", "--all", "--stopped-apps", *extra],
                            capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL, timeout=60)
@@ -1368,6 +1366,12 @@ def test_cli_thaw_stopped_apps_handles_ps_failure_cleanly(tmp_path):
         out = json.loads(r.stdout)
         assert out["ok"] is False and out["code"] == gf.REFUSED
         assert "ps failed" in out["reason"] and "exit 1" in out["reason"] and "simulated failure" in out["reason"]
+    missing_env = dict(os.environ, LW_STATE_DIR=str(tmp_path), LW_GUI_HOG_PS_BIN=str(tmp_path / "no-such-ps"))
+    r2 = subprocess.run([sys.executable, str(BIN / "gui-hog"), "thaw", "--all", "--stopped-apps", "--yes"],
+                        capture_output=True, text=True, env=missing_env, stdin=subprocess.DEVNULL, timeout=60)
+    assert r2.returncode == gf.REFUSED and "Traceback" not in r2.stderr and "Traceback" not in r2.stdout
+    out2 = json.loads(r2.stdout)
+    assert out2["ok"] is False and out2["code"] == gf.REFUSED and "ps could not run" in out2["reason"]
 
 
 def test_guard_preserves_single_arg_oserror_message(world, monkeypatch, capsys):

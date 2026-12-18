@@ -92,8 +92,9 @@ def _num(x):
 class Ops:
     """Everything that touches processes. `table` is load-watch's ps table, `info` the identity of live pids, `kill` a signal."""
 
-    def __init__(self, my_uid=None):
+    def __init__(self, my_uid=None, ps_bin=None):
         self.my_uid = os.getuid() if my_uid is None else my_uid
+        self.ps_bin = (str(ps_bin) if ps_bin is not None else os.environ.get("LW_GUI_HOG_PS_BIN", "")).strip() or "ps"
 
     @staticmethod
     def _ps_err(r):
@@ -107,7 +108,7 @@ class Ops:
         """(table, rss_kb, ttys, states): {pid: (ppid, uid, cores, command)}, {pid: KB}, {pid with a tty}, {pid: ps state}; as load-watch's
         ps_table. Raises OSError when ps fails (a nonzero exit: an empty table is not "no processes") or times out."""
         try:
-            r = subprocess.run(["ps", "-axo", "pid=,ppid=,uid=,%cpu=,state=,pri=,rss=,tty=,command="], capture_output=True, text=True,
+            r = subprocess.run([self.ps_bin, "-axo", "pid=,ppid=,uid=,%cpu=,state=,pri=,rss=,tty=,command="], capture_output=True, text=True,
                                timeout=timeout, env=dict(os.environ, LC_ALL="C"), check=False)
         except subprocess.TimeoutExpired as e:
             raise OSError("ps timed out") from e
@@ -149,7 +150,7 @@ class Ops:
         for i in range(0, len(pids), 200):
             chunk = pids[i:i + 200]
             try:
-                r = subprocess.run(["ps", "-o", "pid=,uid=,state=,lstart=", "-p", ",".join(map(str, chunk))], capture_output=True, text=True,
+                r = subprocess.run([self.ps_bin, "-o", "pid=,uid=,state=,lstart=", "-p", ",".join(map(str, chunk))], capture_output=True, text=True,
                                    timeout=5, env=dict(os.environ, LC_ALL="C", TZ="UTC"), check=False)
             except subprocess.TimeoutExpired as e:
                 raise OSError("ps timed out") from e
