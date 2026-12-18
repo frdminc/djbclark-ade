@@ -539,6 +539,74 @@ class AdeClipSenderTests(unittest.TestCase):
         self.assertNotIn("report publish", [c for c, _ in broker.commands])
         self.assertIn("clip publish", [c for c, _ in broker.commands])
 
+    def test_sender_refuses_forbidden_control_bytes_without_echo_and_allows_tab_lf_cr_unicode(self) -> None:
+        """Part of #1573: sender refuses ESC, C0 (except TAB/LF/CR), DEL, C1, and NUL before signing/publishing."""
+        # Exhaustive unit check over every codepoint U+0000..U+009F.
+        allowed_c0 = {0x09, 0x0A, 0x0D}
+        for cp in range(0x00, 0x20):
+            sample = f"CANARY_SENDER_{cp:02x}{chr(cp)}tail".encode("utf-8")
+            if cp in allowed_c0:
+                text, byte_len, _digest = ade_clip.validate_input_bytes(sample)
+                self.assertEqual(text.encode("utf-8"), sample)
+                self.assertEqual(byte_len, len(sample))
+            else:
+                with self.assertRaises(ade_clip.ClipError) as ctx:
+                    ade_clip.validate_input_bytes(sample)
+                self.assertNotIn("CANARY_SENDER_", str(ctx.exception))
+                if cp == 0x00:
+                    self.assertIn("NUL byte", str(ctx.exception))
+                else:
+                    self.assertIn("forbidden control bytes", str(ctx.exception))
+
+        for cp in [0x7F, *range(0x80, 0xA0)]:
+            sample = f"CANARY_SENDER_{cp:02x}{chr(cp)}tail".encode("utf-8")
+            with self.assertRaises(ade_clip.ClipError) as ctx:
+                ade_clip.validate_input_bytes(sample)
+            self.assertIn("forbidden control bytes", str(ctx.exception))
+            self.assertNotIn("CANARY_SENDER_", str(ctx.exception))
+
+        # TAB, LF, CR, printable ASCII, and ordinary Unicode (including U+00A0 NBSP) pass verbatim.
+        ok_text = "\tline1\r\nline2 — € \u00a0 日本語 🚀"
+        ok_bytes = ok_text.encode("utf-8")
+        validated, blen, _sha = ade_clip.validate_input_bytes(ok_bytes)
+        self.assertEqual(validated, ok_text)
+        self.assertEqual(blen, len(ok_bytes))
+
+        # End-to-end sender CLI check: refuses before touching coord.sock and never echoes payload.
+        state, _cfg, _mf, marker = _write_coord_env(self.root)
+        fx = _setup_signing_fixture(self.root)
+        broker = FakeClipCoordBroker(state / "coord.sock")
+        self.addCleanup(broker.close)
+        broker.add_role("mac_clip", host="bigmac", server="srv-mac")
+
+        cli_cases = [
+            ("esc", b"SEND_SECRET_7741\x1b[31mred\x1b[0m"),
+            ("c0_bel", b"SEND_SECRET_7741\x07"),
+            ("c0_vt", b"SEND_SECRET_7741\x0b"),
+            ("c0_ff", b"SEND_SECRET_7741\x0c"),
+            ("del", b"SEND_SECRET_7741\x7f"),
+            ("c1_80", "SEND_SECRET_7741\u0080".encode("utf-8")),
+            ("c1_csi", "SEND_SECRET_7741\u009b31m".encode("utf-8")),
+            ("c1_9f", "SEND_SECRET_7741\u009f".encode("utf-8")),
+            ("nul", b"SEND_SECRET_7741\x00"),
+        ]
+        for label, payload in cli_cases:
+            res = self._run_send_cli(
+                payload,
+                env_extra={
+                    "ADE_COORD_ENROLLMENT_MARKER": str(marker),
+                    "ADE_SIGN_KEYS_TOML": str(fx["keys_toml"]),
+                    "ADE_CLIP_PRIVATE_KEY_FILE": str(fx["priv_paths"]["vps-hub"]),
+                },
+                args=["--json"],
+            )
+            self.assertEqual(res.returncode, 1, label)
+            self.assertNotIn(b"SEND_SECRET_7741", res.stdout, label)
+            self.assertNotIn(b"SEND_SECRET_7741", res.stderr, label)
+        # Must fail before touching coord.sock or publishing anything.
+        self.assertEqual(broker.commands, [])
+        self.assertEqual(broker.clip_msgs, {})
+
 
 class AdeClipReceiverSecurityAndAtMostOnceTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -1194,6 +1262,85 @@ else:
                 replay_store=replay_store,
             )
         self.assertEqual(str(ctx.exception), "ttl_out_of_range")
+
+    def test_receiver_rejects_signed_forbidden_control_bytes_without_copy_or_echo(self) -> None:
+        """Part of #1573: receiver rejects signed ESC/C0/DEL/C1/NUL with fixed reason, never copies or echoes; allows TAB/LF/CR/Unicode."""
+        broker_dir = self.root / "broker_ctrl"
+        broker_dir.mkdir(mode=0o700)
+        sock_path = broker_dir / "coord.sock"
+        broker = FakeClipCoordBroker(sock_path, daemon_identity={"host": "bigmac", "server": "srv-mac"})
+        self.addCleanup(broker.close)
+        broker.add_role("mac_clip", host="bigmac", server="srv-mac")
+        broker.add_role("clip_vps_hub", host="vps-hub", server="srv-linux")
+
+        fx = _setup_signing_fixture(self.root)
+        env_dir = self.root / "ctrl_env"
+        env_dir.mkdir()
+        _, _, _, marker = _write_coord_env(env_dir, host="bigmac", server="srv-mac")
+
+        out_bytes = self.root / "ctrl_out.bin"
+        out_meta = self.root / "ctrl_meta.json"
+        count_file = self.root / "ctrl_calls.log"
+        fake_clip = _make_fake_clip(self.root / "fake-clip-ctrl", out_bytes, out_meta, rc=0, count_file=count_file)
+
+        # Signed bad payloads representing every refused class (bypassing sender validation).
+        bad_cases = [
+            ("clip-ctrl-esc", "RECV_SECRET_4412\x1b]52;c;ZXY=\x07", "control_bytes"),
+            ("clip-ctrl-c0-soh", "RECV_SECRET_4412\x01", "control_bytes"),
+            ("clip-ctrl-c0-bel", "RECV_SECRET_4412\x07", "control_bytes"),
+            ("clip-ctrl-c0-vt", "RECV_SECRET_4412\x0b", "control_bytes"),
+            ("clip-ctrl-c0-ff", "RECV_SECRET_4412\x0c", "control_bytes"),
+            ("clip-ctrl-c0-us", "RECV_SECRET_4412\x1f", "control_bytes"),
+            ("clip-ctrl-del", "RECV_SECRET_4412\x7f", "control_bytes"),
+            ("clip-ctrl-c1-80", "RECV_SECRET_4412\u0080", "control_bytes"),
+            ("clip-ctrl-c1-csi", "RECV_SECRET_4412\u009b31m", "control_bytes"),
+            ("clip-ctrl-c1-9f", "RECV_SECRET_4412\u009f", "control_bytes"),
+            ("clip-ctrl-nul", "RECV_SECRET_4412\x00", "payload_contains_nul"),
+        ]
+        for mid, payload_text, _want_reason in bad_cases:
+            broker.put_clip_msg("mac_clip", mid, _make_signed_envelope(fx, payload_text, msg_id=mid))
+
+        proc = subprocess.run(
+            [
+                sys.executable, str(ROOT / "bin" / "ade-clip-recv"),
+                "--once", "--limit", "20", "--allow-non-darwin",
+                "--sock", str(sock_path), "--clip-bin", str(fake_clip), "--json",
+            ],
+            capture_output=True, text=True, env=self._recv_env(marker, fx), timeout=25, check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        summary = json.loads(proc.stdout)
+        self.assertEqual(summary["applied"], [])
+        self.assertFalse(count_file.exists(), "clip must never be invoked for forbidden control bytes")
+        self.assertFalse(out_bytes.exists())
+        self.assertNotIn("RECV_SECRET_4412", proc.stdout)
+        self.assertNotIn("RECV_SECRET_4412", proc.stderr)
+
+        reasons_by_id = {entry["message_id"]: entry["reason"] for entry in summary["rejected"]}
+        for mid, _payload_text, want_reason in bad_cases:
+            self.assertEqual(reasons_by_id.get(mid), want_reason, mid)
+            ack = broker.clip_acks.get(("mac_clip", mid))
+            self.assertIsNotNone(ack, mid)
+            self.assertEqual(ack["record"]["disposition"], "rejected", mid)
+            self.assertIs(ack["record"]["applied"], False, mid)
+            self.assertIn(("mac_clip", mid), broker.deleted_msgs, mid)
+
+        # Valid signed payload with TAB, LF, CR, printable ASCII, and ordinary Unicode is applied verbatim.
+        ok_text = "\tline1\r\nline2 — € \u00a0 日本語 🚀"
+        broker.put_clip_msg("mac_clip", "clip-ctrl-ok", _make_signed_envelope(fx, ok_text, msg_id="clip-ctrl-ok"))
+        proc_ok = subprocess.run(
+            [
+                sys.executable, str(ROOT / "bin" / "ade-clip-recv"),
+                "--once", "--allow-non-darwin",
+                "--sock", str(sock_path), "--clip-bin", str(fake_clip), "--json",
+            ],
+            capture_output=True, text=True, env=self._recv_env(marker, fx), timeout=20, check=False,
+        )
+        self.assertEqual(proc_ok.returncode, 0, proc_ok.stderr)
+        ok_summary = json.loads(proc_ok.stdout)
+        self.assertEqual(len(ok_summary["applied"]), 1)
+        self.assertEqual(out_bytes.read_bytes(), ok_text.encode("utf-8"))
+        self.assertEqual(broker.clip_acks[("mac_clip", "clip-ctrl-ok")]["record"]["disposition"], "processed")
 
 
 class AdeClipSchedInventoryTests(unittest.TestCase):

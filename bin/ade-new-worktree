@@ -4,7 +4,8 @@
     ade-new-worktree --repo NAME_OR_PATH --name SLUG [--branch BRANCH]
                      [--issue N [--allow-duplicate]]
                      [--owner-agent ID | --ownerless] [--root DIR]
-                     [--claims-bin PATH] [--gh-bin PATH]
+                     [--node-deps] [--claims-bin PATH] [--gh-bin PATH]
+    ade-new-worktree --node-deps-only --path EXISTING_LINKED_WORKTREE
 
 A lead once typed `git worktree add -b X PATH origin/main` into a repo whose default is `master`
 (the docs showed a literal `origin/master`, so the example was copied and edited by guess). This
@@ -26,7 +27,42 @@ tool resolves the base instead of guessing it:
      names another owner; a bare session id or `ADE_CLAIM_ID` becomes `--owner-session`, a Paseo id `--owner-agent`; `--ownerless` (a lead that binds the worker later with `ade_claims.py bind-owner`) records
      none and prints the exact bind-owner line. No resolvable identity and neither flag: refusal, exit 2, before anything is created
      (a claim with no owner makes the creator's first `git-commit-own` refuse, 2026-12-05);
-  5. print one JSON line: {"path", "branch", "base", "base_sha", "claim_id", "repo"} (plus "issue" when --issue is given).
+  5. node dependencies (2026-12-18, reworked after two review rounds): never installed by default
+     (`docs/paseo-workspace-setup.md`: no heavy install at worktree creation, outside bgrun and load-watch). When the worktree has a
+     `package-lock.json` (or an `npm-shrinkwrap.json`) and no `node_modules`, the JSON says so: "node_deps" {"action": "missing",
+     "detail", "next": "<this tool> --node-deps-only --path <wt>"} and `next` is printed on stderr. No raw `npm` command is ever
+     advertised: a hand-run one skips every refusal below and runs with the caller's whole environment. `node_modules` is never
+     shared or symlinked (an `npm ci` in a linked worktree emptied the primary checkout's).
+     `--node-deps` (at creation) or `--node-deps-only --path WT` (on an existing worktree, which must be a LINKED worktree: never the
+     primary checkout, never a subdirectory) opts in: `npm ci --ignore-scripts --no-audit --no-fund --prefix WT` runs in that
+     worktree only, in its own process group (the whole group is killed after 600 s), stdin closed, with an allowlisted environment
+     (PATH, HOME, locale, TMPDIR, TERM; no tokens, no `npm_config_*`, no `GIT_*`, no NODE_OPTIONS).
+     `--ignore-scripts` alone does NOT make an install inert: npm runs the `prepare` script of git and directory dependencies, and a
+     repo `.npmrc` can name programs to run (`git=./evil.sh`). So the step refuses ("action": "refused", a "reason", the offending
+     "key" when there is one, exit 6) when:
+     (a) `.npmrc` exists in the worktree root (`repo-npmrc`);
+     (b) `npm-shrinkwrap.json` exists, because npm ci prefers it to package-lock.json (`shrinkwrap-present`);
+     (c) `package-lock.json` or `package.json` is unreadable or not a JSON object (`lockfile-unreadable`, `package-json-unreadable`;
+     a lock `packages` or root `""` entry that is not an object is `non-registry-dependency`);
+     (d) `lockfileVersion` is not the integer 1, 2 or 3 (`lockfile-unsupported`);
+     (e) `non-registry-dependency`: `package.json` or the lock's root `""` entry has a `workspaces` field or a truthy
+     `bundleDependencies`/`bundledDependencies`; or a spec that is not a strict ASCII semver range or a dot-free lower-case
+     dist-tag (`[a-z][a-z0-9-]{0,63}`), or that contains `.tgz` or `.tar` anywhere (npm treats `x.tar-gz` as a tarball file): git,
+     GitHub shorthand, `file:`, `link:`, URL, path, bare tarball name and `npm:` alias specs fail; checked in `dependencies`, `devDependencies`, `optionalDependencies`,
+     `peerDependencies` or `overrides` (recursively) of `package.json` and of the lock's root entry, in the four dependency maps of
+     EVERY other lock entry (npm clones a git spec found there and runs its `prepare` despite --ignore-scripts), and in the v1
+     `requires` of every legacy entry (so a lockfile whose packages depend on `npm:` aliases is refused too); or a lock key that is
+     not a plain `node_modules/<name>` chain (v1: a dependency name that is not a plain package name), or an entry (v2/v3
+     `packages`, v1 `dependencies` tree, recursively) that is `link`, `bundled` or `inBundle`, or lacks a `resolved` starting
+     `https://registry.npmjs.org/`, a non-empty string `integrity` or a plain ASCII semver `version`;
+     (f) npm is not on PATH (`npm-not-found`).
+     An npm failure or timeout is "action": "failed", exit 6. Nothing is removed: the worktree and claim stay.
+     A success means only this: with npm 10.x (checked on 10.9.9), `--ignore-scripts`, the allowlisted environment and none of the refusals above, npm fetched registry tarballs for the dependencies it was given and ran no install-time script of its own. It does not cover the operator's own `~/.npmrc` or global npmrc, npm versions other than the one checked, or anything the checked files do not describe; and the registry packages it installed still execute later (a pre-commit hook loads them), so the dependencies were not reviewed.
+  6. print one JSON line: {"path", "branch", "base", "base_sha", "claim_id", "repo", "node_deps"} (plus "issue" when --issue is
+     given). "node_deps" is {"action": "skipped" | "missing" | "npm-ci" | "refused" | "failed", "detail": "..."} ("missing" also
+     carries "next"; "refused" and "failed" a "reason": repo-npmrc | shrinkwrap-present | lockfile-unreadable |
+     package-json-unreadable | lockfile-unsupported | non-registry-dependency | npm-not-found | timeout | npm-ci-failed | error, and "key" for a lockfile entry). With
+     --node-deps-only the JSON is {"path", "node_deps"}.
 
 --issue N checks local/remote branches (after fetch) and open GitHub PRs (when origin is on github.com) for
 existing work mentioning issue N, refusing with exit 2 before creating anything unless --allow-duplicate is passed.
@@ -36,9 +72,9 @@ environment of every child git and of the claim call.
 --claims-bin replaces bin/ade_claims.py (tests). Network git runs with GIT_TERMINAL_PROMPT=0.
 A worktree whose claim (or add) then fails or times out is kept and named in the error, never deleted.
 
-exit codes: 0 done; 2 usage/preflight refusal or no resolvable base (nothing created); 3 fetch or
+exit codes 0 done; 2 usage/preflight refusal or no resolvable base (nothing created); 3 fetch or
 ls-remote failed or timed out (a failed lookup never falls back to a possibly stale local origin/HEAD); 4 `git worktree add` failed or timed out (a partial worktree may
-remain); 5 worktree created but the claim failed or timed out.
+remain); 5 worktree created but the claim failed or timed out; 6 `--node-deps`/`--node-deps-only` was refused or failed (the worktree, claim and full JSON, with the reason, are still printed).
 """
 from __future__ import annotations
 
@@ -47,6 +83,9 @@ import fcntl
 import json
 import os
 import re
+import shlex
+import shutil
+import signal
 import subprocess
 import sys
 from contextlib import ExitStack, contextmanager
@@ -56,6 +95,30 @@ from urllib.parse import urlparse
 NET_TIMEOUT = 120
 ADD_TIMEOUT = 900
 GH_TIMEOUT = 30
+NPM_TIMEOUT = 600
+NPM_REGISTRY_PREFIX = "https://registry.npmjs.org/"
+NPM_ENV_KEEP = ("PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TERM")
+EXIT_NODE_DEPS = 6
+_NUM = r"(?:0|[1-9][0-9]*)"
+_PRE = r"(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+# semver.org 2.0.0, ASCII only, matched with fullmatch (no `$`, so no trailing newline), no leading zeros
+SEMVER_RE = re.compile(rf"{_NUM}\.{_NUM}\.{_NUM}(?:-{_PRE}(?:\.{_PRE})*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?", re.ASCII)
+_X = r"(?:0|[1-9][0-9]*|[xX*])"
+_BUILD = r"[0-9A-Za-z-]+"
+_PARTIAL = rf"{_X}(?:\.{_X}(?:\.{_X}(?:-{_PRE}(?:\.{_PRE})*)?(?:\+{_BUILD}(?:\.{_BUILD})*)?)?)?"
+_COMPARATOR = rf"(?:<=|>=|<|>|=|~>|~|\^)?{_PARTIAL}"
+_SET = rf"(?:{_COMPARATOR}(?: +{_COMPARATOR})*|{_PARTIAL} +- +{_PARTIAL})"
+# a strict ASCII semver range (comparators, hyphen ranges, `||`), the empty spec (npm reads it as `*`), or a dot-free lower-case dist-tag
+SPEC_RE = re.compile(rf"{_SET}(?: *\|\| *{_SET})*|[a-z][a-z0-9-]{{0,63}}|", re.ASCII)
+# npm-package-arg calls a spec a FILE when it matches /[.](?:tgz|tar.gz|tar)$/i, with an unescaped `.` in `tar.gz`
+# (so `x.tar-gz` and the valid semver `1.0.0-a.tarXgz` are files): refuse any `.tgz` or `.tar` anywhere, as a second layer
+NPM_FILE_RE = re.compile(r"[.](?:tgz|tar)", re.IGNORECASE)
+MAX_SPEC = 256
+_NAME = r"(?:@[A-Za-z0-9_][A-Za-z0-9._~-]*/)?[A-Za-z0-9_][A-Za-z0-9._~-]*"
+NAME_RE = re.compile(_NAME, re.ASCII)
+LOCK_KEY_RE = re.compile(rf"node_modules/{_NAME}(?:/node_modules/{_NAME})*", re.ASCII)
+SPEC_FIELDS = ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies")
+LOCK_VERSIONS = (1, 2, 3)
 GH_PR_LIMIT = 1000
 MAX_ISSUE_DIGITS = 10
 SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
@@ -467,6 +530,209 @@ def claim(path: Path, claims_bin: str, owner_flags: list[str], branch: str, issu
     return Path(out[-1].strip()).stem if out else ""
 
 
+def registry_spec(spec: object) -> bool:
+    """True only for what npm classes as a registry version, range or dist-tag: a strict ASCII semver range or a dot-free
+    lower-case dist-tag (`SPEC_RE`), nothing that npm-package-arg could take for a tarball file name. So no git, URL, path, alias,
+    shorthand or `x.tgz`-like spec."""
+    return (isinstance(spec, str) and len(spec) <= MAX_SPEC and SPEC_RE.fullmatch(spec) is not None
+            and NPM_FILE_RE.search(spec) is None)
+
+
+def spec_problems(prefix: str, node: dict, *, root: bool = True) -> list[tuple[str, str]]:
+    """(key, why) for each spec of one package.json, lock root entry (root) or lock package entry that can name something other
+    than a registry range. A package entry's own `workspaces`/`bundleDependencies` are the registry tarball's business, not read."""
+    bad: list[tuple[str, str]] = []
+
+    def walk(path: str, value: object) -> None:
+        if isinstance(value, dict):
+            for k, v in value.items():
+                walk(f"{path}.{k}", v)
+        elif not registry_spec(value):
+            bad.append((f"{prefix}{path}", f"spec {str(value)[:80]!r} is not a plain registry range or dist-tag"))
+
+    if root:
+        if "workspaces" in node:
+            bad.append((f"{prefix}workspaces", "workspaces field"))
+        for f in ("bundleDependencies", "bundledDependencies"):
+            if node.get(f):
+                bad.append((f"{prefix}{f}", "bundled dependencies"))
+    for f in SPEC_FIELDS + (("overrides",) if root else ()):
+        if f in node:
+            if isinstance(node[f], dict):
+                walk(f, node[f])
+            else:
+                bad.append((f"{prefix}{f}", "not an object"))
+    return bad
+
+
+def lockfile_problem(lock: Path, manifest: Path | None = None) -> tuple[str, str, str | None] | None:
+    """Why `npm ci` on this lockfile is not safe to run unasked, else None: (reason, detail, offending key or None).
+    A strict allowlist on every non-root entry (v2/v3 `packages` and the v1 `dependencies` tree): a plain `node_modules/<name>`
+    chain key, a `resolved` under the npm registry, a non-empty `integrity` and a plain semver `version`, no link or bundled
+    entry, and registry-only specs in the entry's own `dependencies`, `optionalDependencies`, `peerDependencies`,
+    `devDependencies` (and v1 `requires`), because npm clones a git spec found there and runs its `prepare`. With
+    `manifest`, also the root specs of package.json and of the lock's root entry (npm installs from package.json even when the lock
+    entry looks clean), and only lockfileVersion 1, 2 or 3."""
+    try:
+        data = json.loads(lock.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        return "lockfile-unreadable", f"package-lock.json is unreadable ({type(e).__name__})", None
+    if not isinstance(data, dict):
+        return "lockfile-unreadable", "package-lock.json is not a JSON object", None
+    lv = data.get("lockfileVersion")
+    if type(lv) is not int or lv not in LOCK_VERSIONS:
+        return "lockfile-unsupported", f"lockfileVersion {str(lv)[:20]!r} is not the integer 1, 2 or 3", None
+    bad: list[tuple[str, str]] = []
+
+    def entry_problem(node: object) -> str | None:
+        if not isinstance(node, dict):
+            return "entry is not an object"
+        if node.get("link"):
+            return "link entry"
+        if node.get("bundled") or node.get("inBundle"):
+            return "bundled entry (no registry tarball of its own)"
+        resolved, integrity, version = node.get("resolved"), node.get("integrity"), node.get("version")
+        if not isinstance(resolved, str) or not resolved:
+            return "no resolved"
+        if not resolved.startswith(NPM_REGISTRY_PREFIX):
+            return f"resolved is not a {NPM_REGISTRY_PREFIX} tarball: {resolved[:80]}"
+        if not isinstance(integrity, str) or not integrity:
+            return "no integrity"
+        if not isinstance(version, str) or not SEMVER_RE.fullmatch(version):
+            return f"version is not plain semver: {str(version)[:80]}"
+        return None
+
+    def walk_legacy(prefix: str, deps: object) -> None:
+        if deps is None:
+            return
+        if not isinstance(deps, dict):
+            bad.append((prefix.rstrip(">"), "dependencies is not an object"))
+            return
+        for k, v in deps.items():
+            if NAME_RE.fullmatch(str(k)) is None:
+                bad.append((f"{prefix}{k}", "dependency name is not a plain package name"))
+            elif (why := entry_problem(v)):
+                bad.append((f"{prefix}{k}", why))
+            else:
+                bad.extend(spec_problems(f"package-lock.json#dependencies[{prefix}{k}].", {"dependencies": v.get("requires", {})},
+                                         root=False))
+                walk_legacy(f"{prefix}{k}>", v.get("dependencies"))
+
+    pk = data.get("packages")
+    if "packages" in data and not isinstance(pk, dict):
+        bad.append(("packages", "packages is not an object"))
+    if isinstance(pk, dict) and "" in pk and not isinstance(pk[""], dict):
+        bad.append(('packages[""]', "root entry is not an object"))
+    if isinstance(pk, dict):
+        for k, v in pk.items():
+            if k == "":  # the root project
+                continue
+            if not isinstance(k, str) or LOCK_KEY_RE.fullmatch(k) is None:
+                bad.append((str(k), "lock key is not a plain node_modules/<name> chain (workspace-local or path-like entry)"))
+            elif (why := entry_problem(v)):
+                bad.append((k, why))
+            else:
+                bad.extend(spec_problems(f"package-lock.json#packages[{k!r}].", v, root=False))
+    walk_legacy("", data.get("dependencies"))
+    if isinstance(pk, dict) and isinstance(pk.get(""), dict):
+        bad.extend(spec_problems('package-lock.json#packages[""].', pk[""]))
+    if manifest is not None:
+        try:
+            pkg = json.loads(manifest.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            return "package-json-unreadable", f"package.json is unreadable ({type(e).__name__})", None
+        if not isinstance(pkg, dict):
+            return "package-json-unreadable", "package.json is not a JSON object", None
+        bad.extend(spec_problems("package.json#", pkg))
+    if bad:
+        key, why = bad[0]
+        more = f" (+{len(bad) - 1} more)" if len(bad) > 1 else ""
+        return "non-registry-dependency", f"lockfile entry {key!r}: {why}{more}", key
+    return None
+
+
+def npm_env() -> dict[str, str]:
+    env = {k: os.environ[k] for k in NPM_ENV_KEEP if k in os.environ}
+    env["npm_config_update_notifier"] = "false"
+    return env
+
+
+def node_deps(wt: Path, *, install: bool) -> dict:
+    """The node-deps step. Never raises. Default: report only. install=True (--node-deps): `npm ci` in the new worktree."""
+    try:
+        lock = wt / "package-lock.json"
+        shrink = wt / "npm-shrinkwrap.json"
+        if not lock.is_file() and not os.path.lexists(shrink):
+            return {"action": "skipped", "detail": "no package-lock.json"}
+        if (wt / "node_modules").exists() or (wt / "node_modules").is_symlink():
+            return {"action": "skipped", "detail": "node_modules already present in the worktree"}
+        nxt = f"{shlex.quote(str(HERE / 'ade-new-worktree'))} --node-deps-only --path {shlex.quote(str(wt))}"
+        if not install:
+            print(f"ade-new-worktree: {wt} has a lockfile but no node_modules; to install it with the checks (repo .npmrc, "
+                  f"shrinkwrap and non-registry dependency refusals, scrubbed environment): {nxt}", file=sys.stderr)
+            return {"action": "missing", "next": nxt,
+                    "detail": "lockfile present, node_modules not installed (installs are opt-in: --node-deps, or the `next` command)"}
+        if os.path.lexists(wt / ".npmrc"):
+            return _node_deps_stop("refused", "repo-npmrc", "the worktree has a .npmrc: npm reads it as project config and it can "
+                                   "name programs to run (git=...); inspect it and install by hand if you trust it")
+        if os.path.lexists(shrink):
+            return _node_deps_stop("refused", "shrinkwrap-present", "the worktree has an npm-shrinkwrap.json: npm ci installs from "
+                                   "it in preference to package-lock.json and it is not checked here")
+        if (problem := lockfile_problem(lock, wt / "package.json")):
+            return _node_deps_stop("refused", problem[0], problem[1] + "; npm runs prepare scripts of git and directory "
+                                   "dependencies even with --ignore-scripts; inspect, then install by hand if you trust it",
+                                   key=problem[2])
+        npm = shutil.which("npm")
+        if not npm:
+            return _node_deps_stop("refused", "npm-not-found", "npm not found on PATH")
+        argv = [npm, "ci", "--ignore-scripts", "--no-audit", "--no-fund", "--prefix", str(wt)]
+        proc = subprocess.Popen(argv, cwd=wt, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, errors="replace", env=npm_env(), start_new_session=True)
+        try:
+            out, err = proc.communicate(timeout=NPM_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)  # npm's nested npm and git children too
+            except OSError:
+                pass
+            proc.communicate()
+            return _node_deps_stop("failed", "timeout", f"npm ci timed out after {NPM_TIMEOUT}s and its process group was killed")
+        if proc.returncode != 0:
+            return _node_deps_stop("failed", "npm-ci-failed", f"npm ci failed (rc={proc.returncode}): {(err or out).strip()[-300:]}")
+        return {"action": "npm-ci", "detail": f"npm ci --ignore-scripts in {wt}"}
+    except Exception as e:  # noqa: BLE001  after the claim the contract is JSON, never a traceback
+        return _node_deps_stop("failed", "error", f"{type(e).__name__}: {e}"[:300])
+
+
+def _node_deps_stop(action: str, reason: str, detail: str, key: str | None = None) -> dict:
+    print(f"ade-new-worktree: --node-deps {action} ({reason}): {detail}", file=sys.stderr)
+    res = {"action": action, "reason": reason, "detail": detail}
+    if key is not None:
+        res["key"] = key
+    return res
+
+
+def linked_worktree(spec: str) -> Path:
+    """The top level of an existing LINKED worktree (never the primary checkout, never a subdirectory); raises Refusal."""
+    p = Path(spec).expanduser()
+    if not p.is_dir():
+        raise Refusal(f"--path is not a directory: {p}")
+    try:
+        top = git(p, "rev-parse", "--show-toplevel")
+        gdir = git(p, "rev-parse", "--path-format=absolute", "--git-dir")
+        common = git(p, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    except subprocess.TimeoutExpired as e:
+        raise Refusal(f"git rev-parse timed out in {p}", 2) from e
+    if top.returncode or gdir.returncode or common.returncode:
+        raise Refusal(f"not a git worktree: {p}")
+    if Path(top.stdout.strip()).resolve() != p.resolve():
+        raise Refusal(f"--path must be the top level of a worktree, not a subdirectory: {p}")
+    if Path(gdir.stdout.strip()).resolve() == Path(common.stdout.strip()).resolve():
+        raise Refusal(f"{p} is a primary checkout, not a linked worktree: refusing (an install there would change the "
+                      "checkout every other worktree starts from)")
+    return p.resolve()
+
+
 def run(a: argparse.Namespace) -> dict:
     if not SLUG_RE.match(a.name):
         raise Refusal(f"--name must match {SLUG_RE.pattern}: {a.name!r}")
@@ -541,7 +807,8 @@ def run(a: argparse.Namespace) -> dict:
     if owner_flags == ["--ownerless"]:
         print(f"ade-new-worktree: claim {cid} has no owner; bind it before the first commit: python3 -I "
               f"{HERE / 'ade_claims.py'} bind-owner --id {cid} --owner-agent <agent id>", file=sys.stderr)
-    res = {"path": str(wt), "branch": branch, "base": base, "base_sha": sha, "claim_id": cid, "repo": str(main)}
+    res = {"path": str(wt), "branch": branch, "base": base, "base_sha": sha, "claim_id": cid, "repo": str(main),
+           "node_deps": node_deps(wt, install=a.node_deps)}
     if issue is not None:
         res["issue"] = issue
     return res
@@ -549,8 +816,8 @@ def run(a: argparse.Namespace) -> dict:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="ade-new-worktree", description=__doc__.split("\n\n")[0])
-    ap.add_argument("--repo", required=True, help="repo name (under ~/src) or path to a checkout")
-    ap.add_argument("--name", required=True, help="slug: worktree is <root>/<repo>-<slug>-wt")
+    ap.add_argument("--repo", help="repo name (under ~/src) or path to a checkout (required unless --node-deps-only)")
+    ap.add_argument("--name", help="slug: worktree is <root>/<repo>-<slug>-wt (required unless --node-deps-only)")
     ap.add_argument("--branch", help="new branch name (default: the slug)")
     ap.add_argument("--issue", help="GitHub issue number (N or #N): refuse if an open PR or branch already mentions it")
     ap.add_argument("--allow-duplicate", action="store_true",
@@ -558,17 +825,32 @@ def main(argv: list[str] | None = None) -> int:
     g = ap.add_mutually_exclusive_group()
     g.add_argument("--ownerless", action="store_true", help="claim with no owner; bind it later (default: the caller's guard identity)")
     g.add_argument("--owner-agent", help="agent id that owns the claim (default: the caller's guard identity)")
+    ap.add_argument("--node-deps", action="store_true",
+                    help="opt in: run the checked `npm ci --ignore-scripts` in the new worktree (exit 6 when refused: repo .npmrc, npm-shrinkwrap.json, lockfile entry outside the registry allowlist)")
+    ap.add_argument("--node-deps-only", action="store_true",
+                    help="no worktree is created: run the same checked install in an existing LINKED worktree given by --path")
+    ap.add_argument("--path", help="the existing linked worktree for --node-deps-only")
     ap.add_argument("--root", help="directory for the worktree (default ~/src)")
     ap.add_argument("--claims-bin", help="ade_claims.py replacement (default: bin/ade_claims.py next to this tool)")
     ap.add_argument("--gh-bin", help="gh CLI replacement (tests; default: gh)")
     a = ap.parse_args(argv)
     try:
-        out = run(a)
+        if a.node_deps_only:
+            if not a.path or a.repo or a.name:
+                raise Refusal("--node-deps-only takes --path WORKTREE and nothing that creates a worktree (--repo, --name)")
+            wt = linked_worktree(a.path)
+            out = {"path": str(wt), "node_deps": node_deps(wt, install=True)}
+        elif a.path:
+            raise Refusal("--path is only for --node-deps-only")
+        elif not a.repo or not a.name:
+            raise Refusal("--repo and --name are required (unless --node-deps-only)")
+        else:
+            out = run(a)
     except Refusal as e:
         print(f"ade-new-worktree: {e}", file=sys.stderr)
         return e.rc
     print(json.dumps(out, sort_keys=True))
-    return 0
+    return EXIT_NODE_DEPS if out.get("node_deps", {}).get("action") in ("refused", "failed") else 0
 
 
 if __name__ == "__main__":

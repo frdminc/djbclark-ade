@@ -1,0 +1,2 @@
+### Security
+- **ADE NATS clipboard relay control-byte refusal (part of #1573):** refuse (never strip) clipboard payloads containing ESC (`0x1b`), other C0 controls except TAB/LF/CR, DEL (`0x7f`), or C1 controls (`U+0080`–`U+009F`) on sender (`ade-clip-send`), carrier (`lib/ade-coord/clip.js`), and receiver (`ade-clip-recv`, acked `rejected` with fixed reason `control_bytes`), preserving NUL refusal and never echoing payload bytes (#1578)

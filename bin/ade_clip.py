@@ -64,6 +64,9 @@ EXIT_NO_ROUTE = 3
 SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}\Z")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}\Z")
 HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+# Forbidden terminal control characters (NUL checked separately; TAB 0x09, LF 0x0A, CR 0x0D allowed):
+# C0 0x01-0x08, 0x0B-0x0C, 0x0E-0x1F (includes ESC 0x1B), DEL 0x7F, and C1 U+0080-U+009F.
+FORBIDDEN_CONTROL_RE = re.compile(r"[\x01-\x08\x0b\x0c\x0e-\x1f\x7f\u0080-\u009f]")
 
 CLIP_ENVELOPE_KEYS = frozenset({
     "type",
@@ -394,7 +397,7 @@ def socket_rpc(sock_path: Path, command: str, body: dict[str, Any], *, generatio
 
 
 def validate_input_bytes(raw: bytes, *, max_bytes: int = MAX_CLIP_BYTES) -> tuple[str, int, str]:
-    """Validate raw clipboard bytes. Refuses oversized input, NUL bytes, and invalid UTF-8."""
+    """Validate raw clipboard bytes. Refuses oversized input, NUL, forbidden control bytes, and invalid UTF-8."""
     if not isinstance(raw, (bytes, bytearray)):
         raise ClipError("expected raw bytes")
     data = bytes(raw)
@@ -406,6 +409,8 @@ def validate_input_bytes(raw: bytes, *, max_bytes: int = MAX_CLIP_BYTES) -> tupl
         text = data.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise ClipError("clipboard payload is not valid UTF-8") from exc
+    if FORBIDDEN_CONTROL_RE.search(text):
+        raise ClipError("clipboard payload contains forbidden control bytes (refused, never stripped)")
     return text, len(data), sha256_hex(data)
 
 
@@ -891,6 +896,8 @@ def verify_signed_clip_envelope(
         raise ClipValidationError("payload_text_not_string")
     if "\x00" in text:
         raise ClipValidationError("payload_contains_nul")
+    if FORBIDDEN_CONTROL_RE.search(text):
+        raise ClipValidationError("control_bytes")
     try:
         raw = text.encode("utf-8")
     except UnicodeEncodeError as exc:
