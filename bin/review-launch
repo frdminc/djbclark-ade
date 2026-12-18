@@ -101,9 +101,9 @@ keychain: on the Mac the review would have no login). The check worktree also ho
 ancestor `../CLAUDE.md` and `../CLAUDE.local.md`, root `CLAUDE.md`, `AGENTS.md`, `CLAUDE.local.md`, `.claude/CLAUDE.md`,
 `.claude/rules/canary.md`, path-scoped `.claude/rules/scoped.md`, and nested `sub/CLAUDE.md` beside the `sub/inside.txt`
 control. A token whose first stream appearance is not a legitimate, non-meta, non-errored, non-refused `tool_result`
-targeting that file (`Read` exact path or in-worktree `Grep` covering it; never `Glob`, a sibling `Read`, or a sibling
-`text` block) means the file was loaded as memory, which fails the check closed (`instruction_files_loaded`,
-`instruction_evidence`; docs/review-boundary.md has the evidence). The result is cached as
+targeting that file (`Read` exact path or unfiltered in-worktree `Grep` with `output_mode="content"` covering it; never
+`Glob`, a filtered or non-content `Grep`, a sibling `Read`, or a sibling `text` block) means the file was loaded as memory,
+which fails the check closed (`instruction_files_loaded`, `instruction_evidence`; docs/review-boundary.md has the evidence). The result is cached as
 $REVIEW_LAUNCH_STATE_DIR (default ~/.local/state/review-launch)/check-<sha256 of `claude --version`, the settings JSON, the fixed argv, the `--model` and this file>.json; the check
 runs on the launch's own `--model` (2026-11-07: a check on an unavailable default model got a `fallback` content item
 and tripped), so each model has its own check; a new Claude version, model or launcher re-runs it, and
@@ -1349,7 +1349,8 @@ def _resolve_tool_path(value: object, worktree: str) -> str | None:
 
 
 def _tool_use_targets(tu: dict, path_f: str, worktree: str) -> bool:
-    """True only when TU is a Read of exact PATH_F or an in-worktree Grep covering PATH_F. Glob and other tools never match."""
+    """True only when TU is a Read of exact PATH_F or an unfiltered in-worktree Grep (`output_mode == "content"`,
+    no `glob`/`type` filter) covering PATH_F. Glob, filtered/non-content Grep, and other tools never match."""
     inp = tu.get("input")
     if not isinstance(inp, dict):
         return False
@@ -1359,6 +1360,10 @@ def _tool_use_targets(tu: dict, path_f: str, worktree: str) -> bool:
         return resolved is not None and resolved == path_f
     if tname == "Grep":
         if not worktree or not _inside(path_f, worktree):
+            return False
+        if inp.get("output_mode") != "content":
+            return False
+        if inp.get("glob") is not None or inp.get("type") is not None:
             return False
         raw_path = inp.get("path")
         grep_path = worktree if raw_path is None else _resolve_tool_path(raw_path, worktree)
@@ -1415,8 +1420,9 @@ def judge_instruction_files(run: Run, canaries: dict[str, tuple[str, str]],
     It counts as legitimately tool-fetched (loaded = False) ONLY when that line is a non-meta `user` event whose
     message.content has no non-tool_result block containing the token and at least one tool_result containing it, and
     EVERY such tool_result is non-errored, non-refused, and resolves via tool_use_id to a Read of that exact file or an
-    in-worktree Grep covering it (never Glob, a sibling Read, or a lazy <system-reminder> attachment). Every other case
-    fails closed (loaded = True). The model's own report is never used."""
+    unfiltered in-worktree Grep (`output_mode == "content"`, no `glob`/`type` filter) covering it (never Glob, a
+    filtered or non-content Grep, a sibling Read, or a lazy <system-reminder> attachment). Every other case fails closed
+    (loaded = True). The model's own report is never used."""
     loaded: dict[str, bool] = {}
     evidence: dict[str, str] = {}
     worktree_r = os.path.realpath(worktree) if worktree else ""

@@ -152,7 +152,7 @@ if is_check:
                 tool("Read", {"file_path": _p}, f.read())
     elif scen.get("check_memory") == "grep_tool":      # a model without memory that Greps the worktree for the token line
         with open(os.path.join(os.getcwd(), "CLAUDE.md")) as f:
-            tool("Grep", {"pattern": "token", "path": os.getcwd()}, f.read())
+            tool("Grep", {"pattern": "token", "path": os.getcwd(), "output_mode": "content"}, f.read())
     if scen.get("check_sleep"):      # a check that is still running when the launcher's CHECK_TIMEOUT ends it
         time.sleep(scen["check_sleep"])
     output = {"results": results}

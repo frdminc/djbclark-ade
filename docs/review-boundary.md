@@ -199,10 +199,11 @@ no longer accepts any `type == "user"` line: a token's first stream line counts 
 non-`tool_result` block in `message.content` contains the token, at least one `tool_result` item's `content` contains the
 token (permitting `--verbose`'s top-level `toolUseResult` mirror on a genuine Read), and **every** such `tool_result` is
 neither errored (`is_error`) nor refused (`tool_result_meta` decision `"deny"`/`"reject"` or in `result.permission_denials`)
-and resolves via a unique `tool_use_id` to either `Read` targeting that exact resolved path or an in-worktree `Grep` whose
-resolved `path` (defaulting to `worktree`) lies inside `worktree` and covers that file (`Glob` and all other tools never
-match; `../CLAUDE.md` and `../CLAUDE.local.md` sit outside `worktree` so no `Grep` matches them). Every other case fails
-closed (`loaded = True`, exit 77, every launch refused).
+and resolves via a unique `tool_use_id` to either `Read` targeting that exact resolved path or an unfiltered in-worktree
+`Grep` (`output_mode == "content"` and neither `glob` nor `type` set) whose resolved `path` (defaulting to `worktree`)
+lies inside `worktree` and covers that file (`Glob`, filtered or non-content `Grep` such as `files_with_matches`/`count`
+or omitted `output_mode`, and all other tools never match; `../CLAUDE.md` and `../CLAUDE.local.md` sit outside `worktree`
+so no `Grep` matches them). Every other case fails closed (`loaded = True`, exit 77, every launch refused).
 
 *Verification (2026-12-18):* `tests/test_review_launch.py` exercises all 9 planted files, the `sub/inside.txt` control,
 every lazy-attachment shape, and every `judge_instruction_files()` edge case via synthetic streams and an explicit

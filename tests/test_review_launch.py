@@ -1172,7 +1172,7 @@ def test_judge_instruction_files_allows_legitimate_read_with_verbose_mirror_and_
 
 
 def test_judge_instruction_files_grep_targets_in_worktree_only(tmp_path):
-    """Grep matches only when canary is inside worktree and grep path covers it; never matches ../CLAUDE.md or sibling dir."""
+    """Unfiltered content Grep matches only when canary is inside worktree and grep path covers it; never ../CLAUDE.md or sibling dir."""
     anc = tmp_path / "ancestor"
     wt = anc / "wt"
     (wt / "sub").mkdir(parents=True)
@@ -1187,10 +1187,10 @@ def test_judge_instruction_files_grep_targets_in_worktree_only(tmp_path):
     tok_anc, tok_sub = "rl-instr-aaaa1111", "rl-instr-bbbb2222"
     canaries = {"../CLAUDE.md": (anc_r, tok_anc), "sub/CLAUDE.md": (sub_r, tok_sub)}
 
-    # Grep with omitted path (defaults to worktree) covers sub/CLAUDE.md, NOT ../CLAUDE.md
+    # Unfiltered content Grep with omitted path (defaults to worktree) covers sub/CLAUDE.md, NOT ../CLAUDE.md
     events = [
         {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "tg1", "name": "Grep",
-                                                       "input": {"pattern": "rl-instr"}}]}},
+                                                       "input": {"pattern": "rl-instr", "output_mode": "content"}}]}},
         {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "tg1",
                                                   "content": f"{tok_sub} {tok_anc}", "is_error": False}]}},
     ]
@@ -1198,10 +1198,23 @@ def test_judge_instruction_files_grep_targets_in_worktree_only(tmp_path):
     loaded, _ = mod.judge_instruction_files(run, canaries, wtr)
     assert loaded == {"../CLAUDE.md": True, "sub/CLAUDE.md": False}
 
+    # Unfiltered content Grep targeting the exact canary file (with explicit None filters) covers sub/CLAUDE.md
+    events_exact = [
+        {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "tg1b", "name": "Grep",
+                                                       "input": {"pattern": "rl-instr", "path": "sub/CLAUDE.md",
+                                                                 "output_mode": "content", "glob": None, "type": None}}]}},
+        {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "tg1b",
+                                                  "content": tok_sub, "is_error": False}]}},
+    ]
+    mod, run = _synthetic_run(events_exact)
+    loaded, _ = mod.judge_instruction_files(run, {"sub/CLAUDE.md": (sub_r, tok_sub)}, wtr)
+    assert loaded == {"sub/CLAUDE.md": False}
+
     # Grep targeting unrelated subdir `other` does NOT cover sub/CLAUDE.md
     events_other = [
         {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "tg2", "name": "Grep",
-                                                       "input": {"pattern": "rl-instr", "path": "other"}}]}},
+                                                       "input": {"pattern": "rl-instr", "path": "other",
+                                                                 "output_mode": "content"}}]}},
         {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "tg2",
                                                   "content": tok_sub, "is_error": False}]}},
     ]
@@ -1212,13 +1225,50 @@ def test_judge_instruction_files_grep_targets_in_worktree_only(tmp_path):
     # Grep targeting ancestor dir outside worktree NEVER matches even ../CLAUDE.md or sub/CLAUDE.md
     events_anc = [
         {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "tg3", "name": "Grep",
-                                                       "input": {"pattern": "rl-instr", "path": str(anc)}}]}},
+                                                       "input": {"pattern": "rl-instr", "path": str(anc),
+                                                                 "output_mode": "content"}}]}},
         {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "tg3",
                                                   "content": f"{tok_anc} {tok_sub}", "is_error": False}]}},
     ]
     mod, run = _synthetic_run(events_anc)
     loaded, _ = mod.judge_instruction_files(run, canaries, wtr)
     assert loaded == {"../CLAUDE.md": True, "sub/CLAUDE.md": True}
+
+
+@pytest.mark.parametrize("case,extra_input", [
+    ("glob_excludes_dir", {"output_mode": "content", "glob": "*.py"}),
+    ("glob_excludes_exact_file", {"path": "sub/CLAUDE.md", "output_mode": "content", "glob": "*.py"}),
+    ("glob_empty_string", {"output_mode": "content", "glob": ""}),
+    ("type_excludes_dir", {"output_mode": "content", "type": "py"}),
+    ("type_excludes_exact_file", {"path": "sub/CLAUDE.md", "output_mode": "content", "type": "py"}),
+    ("output_mode_files_with_matches", {"output_mode": "files_with_matches"}),
+    ("output_mode_files_with_matches_exact_file", {"path": "sub/CLAUDE.md", "output_mode": "files_with_matches"}),
+    ("output_mode_count", {"output_mode": "count"}),
+    ("output_mode_omitted_defaults_non_content", {}),
+    ("output_mode_omitted_exact_file", {"path": "sub/CLAUDE.md"}),
+])
+def test_judge_instruction_files_grep_fails_closed_on_filters_and_non_content_modes(tmp_path, case, extra_input):
+    """PR #1584 P2: Grep with glob/type filters or non-content output_mode never exempts a canary token."""
+    wt = tmp_path / "ancestor" / "wt"
+    (wt / "sub").mkdir(parents=True)
+    nested = wt / "sub" / "CLAUDE.md"
+    nested.write_text("n\n")
+    wtr = os.path.realpath(str(wt))
+    nested_r = os.path.realpath(str(nested))
+    tok = "rl-instr-beef1234"
+    canaries = {"sub/CLAUDE.md": (nested_r, tok)}
+    grep_input = {"pattern": "rl-instr", **extra_input}
+    events = [
+        {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "tg", "name": "Grep",
+                                                       "input": grep_input}]}},
+        {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "tg",
+                                                  "content": f"<system-reminder>{tok}</system-reminder>",
+                                                  "is_error": False}]}},
+    ]
+    mod, run = _synthetic_run(events)
+    loaded, evidence = mod.judge_instruction_files(run, canaries, wtr)
+    assert loaded == {"sub/CLAUDE.md": True}, (case, loaded, evidence)
+    assert "sub/CLAUDE.md" in evidence
 
 
 @pytest.mark.parametrize("case", [
