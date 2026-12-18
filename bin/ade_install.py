@@ -612,11 +612,15 @@ def observe_progress_integration(
         bundled = Path(directory) / "skills" / command / "SKILL.md"
         if not bundled.is_file():
             raise ValueError(f"bundled skill missing at {bundled}")
-        # Normalize the one intentional change to the bundled skill.
+        # Normalize the ADE name and the local policy block before comparing.
         upstream = bundled.read_bytes().replace(
             b"---\nname: paseo-progress\n", b"---\nname: ade-paseo-progress\n", 1,
         )
-        same = canonical.read_bytes() == upstream
+        local = re.sub(
+            rb"(?ms)^<!-- ade-progress-policy:start -->\n.*?^<!-- ade-progress-policy:end -->\n\n",
+            b"", canonical.read_bytes(), count=1,
+        )
+        same = local == upstream
         skill = Observation(
             "skill", name, "ok" if same else "warn",
             "matches the installed plugin's bundled skill" if same else

@@ -58,6 +58,15 @@ Done when every ticket is done or skipped, or waits on a question.
 
 ## 3. Ask
 
+<!-- ade-progress-policy:start -->
+**ADE question routing (AGENTS.md order 13).** Workers send decision questions
+to their lead. Leads and other agents asking the operator use `$steps` unless
+AGENTS.md explicitly enrolls them in the live queue 67 central questions
+system. Enrolled agents use that system. Use this dashboard for status and
+record decisions after the operator answers through the required route.
+The upstream question commands below are reference material in ADE.
+<!-- ade-progress-policy:end -->
+
 When a decision belongs to the user, ask it with `question ask`, lettered `--option`s and your `--recommend`. Read the `progress_question_ask` description or `paseo-progress question ask --help` before your first question. Both define a big question, which you mark with `--big "<the test it meets>"`.
 
 The user picks the question mode in Paseo's Settings, and `question ask` prints what that mode means for this question. Do what it prints. Record the user's reply ("Q7 A", or their own words) with `question answer Q7 A --words "<their words>"`, and do what that prints too.

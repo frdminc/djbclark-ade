@@ -2369,7 +2369,13 @@ def test_progress_integration_observes_daemon_selected_skill(tmp_path, monkeypat
     plugin = tmp_path / "selected-plugin"
     canonical = root / "skills/ade-paseo-progress/SKILL.md"
     canonical.parent.mkdir(parents=True)
-    canonical_text = "---\nname: ade-paseo-progress\n---\ncanonical"
+    canonical_text = (
+        "---\nname: ade-paseo-progress\n---\n"
+        "<!-- ade-progress-policy:start -->\n"
+        "Local question policy.\n"
+        "<!-- ade-progress-policy:end -->\n\n"
+        "canonical"
+    )
     canonical.write_text(canonical_text)
     bundled = plugin / "skills/paseo-progress/SKILL.md"
     if bundled_text is not None:
