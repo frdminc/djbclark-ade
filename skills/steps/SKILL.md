@@ -78,27 +78,32 @@ Use the native chooser your runtime actually has. Do not invent a second UX.
    chooser, use rule 4 for the same pending item with the same option numbers.
    Keep unanswered decisions pending. A preselected option or elapsed time is
    not an answer. Honor the native tool's question schema and limits.
-3a. **Antigravity under Paseo (updated 2026-12-18):**
-   - **The `agy` version decides it, not Paseo (root cause found 2026-12-18 by the
-     Paseo LEAD with a raw ACP wire capture, no Paseo involved).** Every current
-     Paseo build on our hosts (fork 13 r5 and fork 14 r7, `0.21.1`) advertises ACP
-     form elicitation (`clientCapabilities.elicitation.form`, upstream #11135; the
-     old option name `elicitationForms` was retired in fork 8, so a search for that
-     name finds nothing and proves nothing).
-     **`agy 1.6.0` never sends `elicitation/create`** for `ask_question`: the tool
-     call stays `pending` and the turn hangs silently in `Status=running` with
-     `PendingPermissions=[]`. `agy 1.5.11` sends it at once, and the card shows
-     within seconds (verified on vps-primary 2026-12-18).
-   - **Check `agy --version` before calling `ask_question`.** On `agy 1.6.0`
-     (Homebrew cask on mac and bigmac as of 2026-12-18), use rule 4's numbered text
-     walk. Use native `ask_question` only where `agy` is a version known to send
-     `elicitation/create` (1.5.11 verified). Any other version, older or newer,
-     an `agy --version` that fails, or doubt that the `agy` Paseo launches is the
-     one on your PATH, counts as unknown: text walk, until someone verifies that
-     version and records it here.
+3a. **Antigravity under Paseo (updated 2026-12-18, corrected the same day):**
+   - **Native `ask_question` works on `agy 1.6.0`.** Call it directly when it is
+     in your tool list. Every current Paseo build on our hosts (fork 13 r5, fork 14
+     r7, `0.21.1`) advertises ACP form elicitation
+     (`clientCapabilities.elicitation.form`). The old option name `elicitationForms`
+     was retired in fork 8, so a search for it finds nothing and proves nothing.
+     Verified 2026-12-18: `agy 1.6.0` sends `elicitation/create` on mac (auto and
+     default modes), on bigmac (auto mode) and on vps-hub.
+   - **The one known trigger for a hang is a PreToolUse hook that answers
+     `{"decision":"ask"}`, on `agy` 1.5.27 or later**
+     ([google-antigravity/antigravity-cli#2395](https://github.com/google-antigravity/antigravity-cli/issues/2395)).
+     Such a hook sends `ask_question` to the tool-confirmation path, which never
+     sends `elicitation/create`. The tool call stays `pending` and the turn hangs
+     silently in `Status=running` with `PendingPermissions=[]`. `agy` 1.5.26 and
+     earlier ignore that answer.
+     On mac and bigmac the cause was leftover Orca hook files from before Orca
+     1.4.266: `~/.orca/agent-hooks/antigravity-hook.sh` and
+     `~/.gemini/config/hooks.json`, a wildcard (`"*"`) PreToolUse matcher. Orca.app
+     had been uninstalled, but these files stayed. They were patched to print empty
+     stdout on PreToolUse, matching upstream stablyai/orca#44660.
+     If `ask_question` hangs, check `~/.gemini/config/hooks.json` (and any hook it
+     runs) for a PreToolUse hook printing `{"decision":"ask"}`. Until that is fixed,
+     use rule 4's numbered text walk on that host.
    - A hung `ask_question` blocks queued `paseo send` delivery and keeps quiet
      gates stuck (first seen 2026-11-23 on `cf860294-66f9-4421-a013-a29eea3800f1`;
-     three times on mac 2026-12-18, one lasting 22 min); it never returns an empty
+     three times on mac 2026-12-18, one lasting 22 min). It never returns an empty
      `A1:` by itself.
    - **Keep Plan Mode active and emit zero pre-card prose in the same turn as `ask_question` (`~/CLAUDE.md` item 11, updated 2026-12-10):**
      1. Under `gemini-pro-orchestrator*` (`cortex/core/planexecute`), calling `exit_plan_mode`

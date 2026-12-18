@@ -291,10 +291,11 @@ any other provider id (ACP-backed such as copilot, cursor, hermes, cline, grok; 
     declaring it "unfetchable". Surface the failure explicitly (URL, host/publisher, error) and offer to coordinate fixing it
     (e.g. with the MITnet routing lead to enroll the domain or repair the fetch path); see `skills/research/SKILL.md` item 7a
     and [docs/mcp-servers.md](mcp-servers.md).
-12. **Recovering Antigravity sessions hung in `ask_question` (`"2 then 1"` ruling, 2026-11-23).** When the Antigravity CLI never sends
-    ACP `elicitation/create` (`agy 1.6.0`, root cause found 2026-12-18; current Paseo builds all advertise form elicitation),
-    Antigravity's `ask_question` hangs indefinitely in `Status=running` with `PendingPermissions=[]`, blocking queued
-    `paseo send` delivery (which `agy` versions work: `skills/steps/SKILL.md` rule 3a). Verify the stall with
+12. **Recovering Antigravity sessions hung in `ask_question` (`"2 then 1"` ruling, 2026-11-23).** When a PreToolUse hook
+    answers `{"decision":"ask"}` on `agy` 1.5.27 or later (google-antigravity/antigravity-cli#2395; on mac and bigmac,
+    leftover pre-1.4.266 Orca hook files, fixed 2026-12-18), the Antigravity CLI never sends ACP `elicitation/create`.
+    `ask_question` then hangs indefinitely in `Status=running` with `PendingPermissions=[]`, blocking queued `paseo send`
+    delivery (the hook check and the text-walk fallback: `skills/steps/SKILL.md` rule 3a). Verify the stall with
     `bin/ade-unstick-ask --check --only-agent UUID`. A local steer must qualify under
     [the control policy](messaging-architecture.md#eligible-local-control). Use the same verified UUID with
     `bin/ade-unstick-ask --apply --only-agent UUID` after obtaining explicit operator authorization for the stop fallback.
