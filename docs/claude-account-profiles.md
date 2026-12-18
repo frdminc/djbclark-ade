@@ -104,8 +104,8 @@ real directories owned by you (Claude creates transcripts at 755 inside it); `st
    in a terminal and finish the browser OAuth as **djbclark@mit.edu**. This is the only interactive step.
 2. Add the `claude-mit` provider JSON (`bin/ade-claude-account provider pro`) under `agents.providers` in `~/.paseo/config.json`,
    then `paseo reload` (not a daemon restart).
-3. Add the provider id to the ade-yolo tables (`YOLO_BY_PROVIDER` in `plugins/ade-yolo/server/yolo-lib.mjs`; `YOLO_MODE_BY_PROVIDER` and
-   `source_modes` in `bin/paseo_yolo.py`; mode `bypassPermissions`, like `claude`) and merge that. Without it Paseo refuses an ordinary create with
+3. Add the provider id to `YOLO_BY_PROVIDER` in `plugins/ade-yolo/server/yolo-lib.mjs` and `YOLO_MODE_BY_PROVIDER` in
+   `bin/paseo_yolo.py`, using mode `bypassPermissions` like `claude`, and merge the change. Without it Paseo refuses an ordinary create with
    `ade-yolo: <id>: no source-backed/catalog-marked unattended mode or supported control` (2026-12-07: `claude-mit`, PR #1374). The plugin runs from
    its registered source (`paseo plugin ls` shows the directory; today the master checkout, although `plugins/ade-yolo/README.md` still describes a
    pinned-worktree install): update that source, run `paseo plugin disable ade-yolo` then `paseo plugin enable ade-yolo`, and confirm a new

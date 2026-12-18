@@ -12,7 +12,9 @@
 # the copilot reserve row was removed 2026-11-06 (slim-down E9: the copilot CLI retired; Paseo's
 # Copilot provider replaces it); the grok CLI's SuperGrok pool retired 2026-11-07 (subscription
 # cancelled in favour of Cursor; grok-bot is Cursor-billed and never a slice target);
-# 2026-11-08: Hermes is never a target. Legacy omp/OpenCode transports are archived;
+# 2026-11-08: Hermes is never a worker/slice target (still true: `[routing].never_route` keeps `hermes`); repo LEADs
+# are the one exception and launch on `[lead_launch]` below (operator 2026-12-13: "we want to move all LEADs to be
+# hermes agents"). Legacy omp/OpenCode transports are archived;
 # Pi uses separately accepted Z.ai and retained Cursor profiles. API credit billing
 # blocks are not subscription exhaustion, and never authorize an archived fallback.
 # Current automatic pools: Claude, Codex, Cursor (vendor Auto, Pi Composer and cloud),
@@ -268,6 +270,20 @@ effort = "high"
 pipeline_model = "sonnet"
 pipeline_effort = "medium"
 fable_lead = true
+
+[lead_launch]
+# How `bin/ade-lead-of ensure` opens a repo lead (operator 2026-12-13: "we want to move all LEADs to be hermes agents").
+# One table, so a model change is a one-line edit. Flags: `--provider PROVIDER/MODEL --thinking T --mode M`. Proven live
+# 2026-12-13: `paseo run --new-workspace local --cwd ~/src/aiuse --provider hermes/anthropic:claude-opus-5-5
+# --thinking high --mode full-access` created a Hermes lead. Never a worker/slice route: `[routing].never_route` keeps hermes.
+provider = "hermes"
+model = "anthropic:claude-opus-5-5"
+thinking = "high"
+mode = "full-access"
+# Operator ruling 2026-12-13: Hermes runs on bigmac ONLY, never on mac (a hermes/* Paseo agent on mac spawns an unmanaged
+# Hermes gateway that breaks bigmac Telegram). `ensure` and a Hermes self-handoff refuse (fail closed) any Hermes launch
+# whose target host (short hostname, lowercased; the remote daemon's host for a fleet launch) is not listed here.
+hosts = ["bigmac"]
 
 [substrate]
 # Pools `route_agent.py substrate` may name although aiuse's [disabled_services] switches them

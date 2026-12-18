@@ -767,6 +767,28 @@ def _pi_configured_ceiling(provider: str, model: str) -> int | None:
     return None
 
 
+def _pi_model_ceiling(model: str, snapshot: Mapping[str, Any] | None) -> int | None:
+    provider, _, model_id = model.partition("/")
+    if not model_id:
+        return None
+    for key in ("runtimeInfo", "config"):
+        block = snapshot.get(key) if snapshot else None
+        if isinstance(block, dict) and block.get("model") == model:
+            if (ceiling := _context_window(block)) is not None:
+                return ceiling
+    if (ceiling := _pi_configured_ceiling(provider, model_id)) is not None:
+        return ceiling
+    if provider in _PI_GO_PROVIDERS:
+        return _PI_GO_CONTEXT_WINDOWS.get(model_id)
+    if provider in {"clinepass", "clinepass-t-e", "clinepass-dclark-us"}:
+        catalog = Path(__file__).resolve().parents[1] / "pi-extensions" / "clinepass" / "models.json"
+        with contextlib.suppress(OSError, ValueError):
+            for entry in json.loads(catalog.read_text()):
+                if isinstance(entry, dict) and entry.get("id") == model_id:
+                    return _context_window(entry)
+    return None
+
+
 def _non_claude_ceiling(
     provider: str | None,
     model: str | None,
@@ -782,17 +804,10 @@ def _non_claude_ceiling(
         return NON_CLAUDE_CONTEXT_WINDOWS[prov]
     mod = (model or "").strip()
     if prov == "pi" and mod:
-        model_provider, _, model_id = mod.partition("/")
-        if model_id:
-            for key in ("runtimeInfo", "config"):
-                block = snapshot.get(key) if snapshot else None
-                if isinstance(block, dict) and block.get("model") == mod:
-                    if (ceiling := _context_window(block)) is not None:
-                        return ceiling
-            if (ceiling := _pi_configured_ceiling(model_provider, model_id)) is not None:
-                return ceiling
-        if model_provider in _PI_GO_PROVIDERS:
-            return _PI_GO_CONTEXT_WINDOWS.get(model_id)
+        if (ceiling := _pi_model_ceiling(mod, snapshot)) is not None:
+            return ceiling
+        if mod.partition("/")[0] in _PI_GO_PROVIDERS:
+            return None
         mod = mod.rsplit("/", 1)[-1].lower()
         if mod.startswith("gemini-"):
             return 512_000
@@ -896,11 +911,15 @@ def _agy_session_id(paseo_home: Path, agent_id: str | None) -> str | None:
 def _pi_prompt_tokens(usage: Any) -> int | None:
     if not isinstance(usage, dict):
         return None
+    total = usage.get("totalTokens")
+    if type(total) is int and 0 < total <= sys.maxsize:
+        return total
     # Pi records uncached input, cache reads, cache writes, and assistant output separately.
     # The assistant's own output remains in active context for the next turn.
     parts = (usage.get("input"), usage.get("cacheRead", 0), usage.get("cacheWrite", 0), usage.get("output", 0))
     if all(type(value) is int and value >= 0 for value in parts):
-        return sum(parts) or None
+        total = sum(parts)
+        return total if 0 < total <= sys.maxsize else None
     return None
 
 
@@ -975,20 +994,206 @@ def _read_pi_context(stream, session_id: str) -> int | None:
     return math.ceil(active_bytes / _BYTES_PER_TOKEN) if active_bytes else None
 
 
-def _pi_transcript_tokens(snapshot: Mapping[str, Any]) -> int | None:
+def _pi_native_transcript(snapshot: Mapping[str, Any]) -> tuple[Path, str] | None:
     persistence = snapshot.get("persistence")
     if not isinstance(persistence, dict):
         return None
     handle, session = persistence.get("nativeHandle"), persistence.get("sessionId")
     if not isinstance(handle, str) or not isinstance(session, str) or not _UUID.fullmatch(session):
         return None
-    home = Path.home()
+    relative = Path(handle).relative_to(Path.home())
     sessions = _PI_AGENT_DIR / "sessions"
-    relative = Path(handle).relative_to(home)
-    if not relative.is_relative_to(sessions) or relative.suffix != ".jsonl":
+    if not relative.is_relative_to(sessions) or ".." in relative.parts or relative.suffix != ".jsonl":
+        raise ValueError("Pi transcript handle is outside the sessions directory")
+    return relative, session
+
+
+def _pi_transcript_tokens(snapshot: Mapping[str, Any]) -> int | None:
+    native = _pi_native_transcript(snapshot)
+    if native is None:
         return None
-    with _open_regular_beneath(home, relative) as stream:
+    relative, session = native
+    with _open_regular_beneath(Path.home(), relative) as stream:
         return _read_pi_context(stream, session)
+
+
+_PI_START_TOLERANCE_SECONDS = 120
+_PI_TAIL_BLOCK_BYTES = 64 * 1024
+
+
+def _pi_timestamp(value: Any) -> datetime.datetime | None:
+    if isinstance(value, str):
+        with contextlib.suppress(ValueError):
+            timestamp = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+            if timestamp.tzinfo is not None:
+                return timestamp
+    return None
+
+
+def _pi_header(stream) -> dict[str, Any]:
+    raw = stream.readline(_PI_TAIL_BLOCK_BYTES + 1)
+    if len(raw) > _PI_TAIL_BLOCK_BYTES:
+        raise ValueError("Pi transcript header exceeds the read limit")
+    row = json.loads(raw)
+    if not isinstance(row, dict) or row.get("type") != "session":
+        raise ValueError("expected a Pi session header")
+    return row
+
+
+def _pi_nearest_transcript(
+    cwd: Any, created_at: Any, session_id: Any,
+) -> tuple[Path, str] | None:
+    created = _pi_timestamp(created_at)
+    if created is None or not isinstance(cwd, str):
+        return None
+    cwd = os.path.normpath(os.path.expanduser(cwd))
+    if not os.path.isabs(cwd):
+        return None
+    directory = _PI_AGENT_DIR / "sessions" / ("--" + cwd.lstrip("/").replace("/", "-") + "--")
+    home = Path.home()
+    best = None
+    with _open_directory_beneath(home, directory) as fd, os.scandir(fd) as entries:
+        for entry in entries:
+            session = entry.name.removesuffix(".jsonl").rpartition("_")[2]
+            if (not entry.name.endswith(".jsonl") or not _UUID.fullmatch(session)
+                    or (isinstance(session_id, str) and _UUID.fullmatch(session_id) and session != session_id)):
+                continue
+            relative = directory / entry.name
+            try:
+                with _open_regular_beneath(home, relative) as stream:
+                    header = _pi_header(stream)
+                    mtime = os.fstat(stream.fileno()).st_mtime_ns
+            except (OSError, ValueError, RecursionError):
+                continue
+            start = _pi_timestamp(header.get("timestamp"))
+            # The slash-to-dash slug can collide across distinct working directories.
+            if start is None or header.get("id") != session or header.get("cwd") != cwd:
+                continue
+            distance = abs((start - created).total_seconds())
+            candidate = (distance, -mtime, relative, session)
+            if distance <= _PI_START_TOLERANCE_SECONDS and (best is None or candidate < best):
+                best = candidate
+    return (best[2], best[3]) if best is not None else None
+
+
+def _pi_tail_records(stream):
+    """Yield the last complete records first, with bounded I/O on large transcripts."""
+    header_end = stream.tell()
+    end = stream.seek(0, os.SEEK_END)
+    lower = max(header_end, end - _PI_TRANSCRIPT_LIMIT)
+    carry = b""
+    last_line = True
+    while end > lower:
+        start = max(lower, end - _PI_TAIL_BLOCK_BYTES)
+        stream.seek(start)
+        lines = (stream.read(end - start) + carry).split(b"\n")
+        carry = lines.pop(0)
+        if len(carry) > _PI_LINE_LIMIT:
+            raise ValueError("Pi transcript line exceeds the scan limit")
+        if start == header_end:
+            lines.insert(0, carry)
+        for line in reversed(lines):
+            if len(line) > _PI_LINE_LIMIT:
+                raise ValueError("Pi transcript line exceeds the scan limit")
+            if line:
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    if not last_line:
+                        raise
+                else:
+                    if not isinstance(row, dict):
+                        raise ValueError("expected a Pi transcript object")
+                    yield row
+            last_line = False
+        end = start
+
+
+def _pi_route(provider: Any, model: Any) -> str:
+    if isinstance(provider, str) and provider and isinstance(model, str) and model:
+        return f"{provider}/{model}"
+    return ""
+
+
+def _pi_latest_usage(stream) -> tuple[int | None, str, str]:
+    parent = None
+    first = True
+    model = ""
+    for row in _pi_tail_records(stream):
+        if not first and (parent is None or row.get("id") != parent):
+            if parent is None:
+                break
+            continue
+        first = False
+        parent = row.get("parentId")
+        kind = row.get("type")
+        if kind == "compaction":
+            return None, model, "compacted"
+        if kind in ("context_edit", "branch_summary"):
+            break  # Older usage does not measure the edited or summarized prompt.
+        if kind == "model_change" and not model:
+            model = _pi_route(row.get("provider"), row.get("modelId"))
+        message = row.get("message")
+        if kind != "message" or not isinstance(message, dict) or message.get("role") != "assistant":
+            continue
+        if message.get("stopReason") in ("aborted", "error"):
+            continue
+        total = _pi_prompt_tokens(message.get("usage"))
+        if total is not None:
+            return total, model or _pi_route(message.get("provider"), message.get("model")), "ok"
+        break
+    return None, model, "no-usage"
+
+
+def _pi_sample_from_transcript(location: tuple[Path, str]) -> dict[str, Any]:
+    relative, session = location
+    home = Path.home()
+    with _open_regular_beneath(home, relative) as stream:
+        if _pi_header(stream).get("id") != session:
+            raise ValueError("Pi session header does not match the session ID")
+        tokens, model, status = _pi_latest_usage(stream)
+    return dict(session=session, transcript=str(home / relative), status=status, tokens=tokens, model=model)
+
+
+def pi_context_sample(agent: Mapping[str, Any], paseo_home: Path) -> dict[str, Any]:
+    """Read Pi's last persisted usage and exact model window for the fleet readout."""
+    model = agent["provider"].partition("/")[2]
+    snapshot: Mapping[str, Any] = {}
+    sample = dict(session=None, transcript=None, status="no-transcript", tokens=None, transcript_match=None)
+    try:
+        try:
+            snapshot = _context_agent_snapshot(paseo_home, agent["id"], "pi") or {}
+        except FileNotFoundError:
+            pass
+        native = None
+        with contextlib.suppress(ValueError):
+            native = _pi_native_transcript(snapshot)
+        if native is not None:
+            with contextlib.suppress(FileNotFoundError):
+                sample.update(_pi_sample_from_transcript(native), transcript_match="native-handle")
+        if sample["transcript"] is None:
+            persistence = snapshot.get("persistence")
+            known_id = persistence.get("sessionId") if isinstance(persistence, dict) else None
+            nearest = _pi_nearest_transcript(
+                snapshot.get("cwd") or agent.get("cwd"),
+                snapshot.get("createdAt") or agent.get("createdAt"), known_id,
+            )
+            if nearest is not None:
+                sample.update(_pi_sample_from_transcript(nearest), transcript_match="cwd-start")
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, RecursionError):
+        sample["status"] = "unreadable"
+    native_model = sample.pop("model", "")
+    model = model or native_model
+    if not model:
+        for key in ("runtimeInfo", "config"):
+            block = snapshot.get(key)
+            if isinstance(block, dict) and isinstance(block.get("model"), str) and block["model"]:
+                model = block["model"]
+                break
+    sample["ceiling"] = _context_window(agent) or _pi_model_ceiling(model, snapshot)
+    return sample
 
 
 def _read_agy_context(stream) -> int | None:

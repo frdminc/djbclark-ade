@@ -4,6 +4,7 @@ import os
 import stat
 import subprocess
 import sys
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -198,7 +199,7 @@ def test_class0_control_enforces_ade_lead_lineage_and_local_transport(world):
     assert revoked["items"] == []
 
 
-def test_aging_coalescing_and_class3_exclusion(world):
+def test_aging_coalescing_and_class3_default_600s(world):
     root, daemon = world
     bell.send_request(root, daemon, SENDER, TARGET, "blocking question", REQUEST,
                       delivery_class=1, now=T0)
@@ -208,12 +209,81 @@ def test_aging_coalescing_and_class3_exclusion(world):
                       delivery_class=3, now=T0)
     # At +60s nothing has aged enough
     assert bell.check_inbox(root, daemon, TARGET, now=T0 + timedelta(seconds=60))["items"] == []
-    # At +120s Class 1 surfaces; Class 2 waits until 240s; Class 3 never surfaces
+    # At +120s Class 1 surfaces; Class 2 waits until 240s; Class 3 waits until 600s
     at_120 = bell.check_inbox(root, daemon, TARGET, now=T0 + timedelta(seconds=120))
     assert [i["id"] for i in at_120["items"]] == [REQUEST]
-    # At +240s Class 1 and Class 2 coalesce into one ordered batch; Class 3 still excluded
+    # At +240s Class 1 and Class 2 coalesce into one ordered batch; Class 3 still not due
     at_240 = bell.check_inbox(root, daemon, TARGET, now=T0 + timedelta(seconds=240))
     assert [i["id"] for i in at_240["items"]] == [REQUEST, REQUEST_2]
+    at_599 = bell.check_inbox(root, daemon, TARGET, now=T0 + timedelta(seconds=599))
+    assert [i["id"] for i in at_599["items"]] == [REQUEST, REQUEST_2]
+    # At +600s the Class 3 item joins the same ordered batch (operator ruling 2026-12-17)
+    at_600 = bell.check_inbox(root, daemon, TARGET, now=T0 + timedelta(seconds=600))
+    assert [(i["id"], i["delivery_class"], i["max_queue_wait_s"]) for i in at_600["items"]] == [
+        (REQUEST, 1, 120), (REQUEST_2, 2, 240), (REQUEST_3, 3, 600),
+    ]
+
+
+def test_class3_override_and_explicit_queue_only(world):
+    root, daemon = world
+    bell.send_request(root, daemon, SENDER, TARGET, "slow fyi", REQUEST,
+                      delivery_class=3, max_queue_wait_s=900, now=T0)
+    bell.send_request(root, daemon, SENDER, TARGET, "never mid-turn", REQUEST_2,
+                      delivery_class=3, max_queue_wait_s=bell.QUEUE_ONLY, now=T0)
+    stored = json.loads((root / REQUEST / "request.json").read_text())
+    assert stored["max_queue_wait_s"] == 900
+    stored_qo = json.loads((root / REQUEST_2 / "request.json").read_text())
+    assert stored_qo["max_queue_wait_s"] is None  # null, never Infinity, on disk
+    # Safe retry of the queue-only request replays the receipt
+    assert bell.send_request(root, daemon, SENDER, TARGET, "never mid-turn", REQUEST_2,
+                             delivery_class=3, max_queue_wait_s=bell.QUEUE_ONLY, now=T0)["max_queue_wait_s"] is None
+    with pytest.raises(bell.DoorbellError, match="different content"):
+        bell.send_request(root, daemon, SENDER, TARGET, "never mid-turn", REQUEST_2,
+                          delivery_class=3, now=T0)
+    # Override below the 600 s floor, and queue-only on other classes, are rejected
+    with pytest.raises(bell.DoorbellError, match="Class 3 must be >= 600"):
+        bell.send_request(root, daemon, SENDER, TARGET, "early", REQUEST_3,
+                          delivery_class=3, max_queue_wait_s=599, now=T0)
+    for cls in (0, 1, 2):
+        with pytest.raises(bell.DoorbellError, match="only Class 3"):
+            bell.send_request(root, daemon, SENDER, TARGET, "qo", REQUEST_3, delivery_class=cls,
+                              authority="operator" if cls == 0 else None,
+                              max_queue_wait_s=bell.QUEUE_ONLY, now=T0)
+    with pytest.raises(bell.DoorbellError, match="non-negative finite"):
+        bell.send_request(root, daemon, SENDER, TARGET, "nan", REQUEST_3,
+                          delivery_class=3, max_queue_wait_s=float("nan"), now=T0)
+    # 600 s: the override waits to 900 s; the queue-only item never surfaces
+    at_600 = bell.check_inbox(root, daemon, TARGET, now=T0 + timedelta(seconds=600))
+    assert at_600["items"] == []
+    at_900 = bell.check_inbox(root, daemon, TARGET, now=T0 + timedelta(seconds=900))
+    assert [i["id"] for i in at_900["items"]] == [REQUEST]
+    far = bell.check_inbox(root, daemon, TARGET, now=T0 + timedelta(days=3))
+    assert [i["id"] for i in far["items"]] == [REQUEST]
+    # A tampered Class 3 record below the floor or with Infinity never surfaces
+    req_path = root / REQUEST / "request.json"
+    tampered = json.loads(req_path.read_text())
+    tampered["max_queue_wait_s"] = 0
+    bell.write_atomic_json(req_path, tampered)
+    assert bell.check_inbox(root, daemon, TARGET, now=T0 + timedelta(days=3))["items"] == []
+    tampered["max_queue_wait_s"] = float("inf")
+    req_path.write_text(json.dumps(tampered))
+    assert bell.check_inbox(root, daemon, TARGET, now=T0 + timedelta(days=3))["items"] == []
+
+
+def test_class3_keeps_guards_and_transport_exclusion(world):
+    root, daemon = world
+    bell.send_request(root, daemon, SENDER, TARGET, "local c3", REQUEST,
+                      delivery_class=3, origin_transport="local", now=T0)
+    for transport in ("cloud", "nats", "holepunch", "github"):
+        bell.send_request(root, daemon, SENDER, TARGET, f"{transport} c3", str(uuid.uuid4()),
+                          delivery_class=3, origin_transport=transport, now=T0)
+    due = T0 + timedelta(seconds=600)
+    assert [i["id"] for i in bell.check_inbox(root, daemon, TARGET, now=due)["items"]] == [REQUEST]
+    daemon.labels[TARGET] = {"ade.nosteer_until": bell.utc_now_iso(due + timedelta(seconds=60))}
+    assert bell.check_inbox(root, daemon, TARGET, now=due)["reason"] == "nosteer_until"
+    daemon.labels[TARGET] = {}
+    daemon.cards[TARGET] = [{"id": "ask-1"}]
+    assert bell.check_inbox(root, daemon, TARGET, now=due)["reason"] == "pending_permission"
 
 
 def test_inbox_enforces_pending_cards_nosteer_external_review_and_transports(world):
@@ -317,7 +387,7 @@ def test_r2_security_hardening_and_edge_cases(world, monkeypatch):
     with pytest.raises(bell.DoorbellError, match="integer 0, 1, 2, or 3"):
         bell.send_request(root, daemon, SENDER, TARGET, "bool", REQUEST_2,
                           delivery_class=True, now=T0)
-    with pytest.raises(bell.DoorbellError, match="does not take max_queue_wait_s"):
+    with pytest.raises(bell.DoorbellError, match="must be >= 600"):
         bell.send_request(root, daemon, SENDER, TARGET, "c3", REQUEST_2,
                           delivery_class=3, max_queue_wait_s=0, now=T0)
     with pytest.raises(bell.DoorbellError, match="explicit authority"):

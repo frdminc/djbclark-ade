@@ -6,6 +6,7 @@ acceptance test T8). It automates README "Update (this machine)":
 
     ade-update                  apply: pull, relink missing skills, link repo tools onto PATH, check symlinks, print the changelog delta
     ade-update --check          report only ("would" wording); changes nothing in the tree, links or state
+    ade-update --fix-links      repair only the canonical checkout's ~/.claude commands, agents and hooks
     ade-update --json           the same report as one JSON object on stdout
     ade-update --repo PATH      the checkout (default ~/src/djbclark-ade); must be the top of its work tree
     ade-update --state PATH     where the applied revision is recorded (default ~/.local/state/ade/applied for the
@@ -47,12 +48,13 @@ Steps, in order:
    directory whose name is not [A-Za-z0-9][A-Za-z0-9._-]* is skipped and reported (skill-everywhere
    reads a leading `-` as a mode flag).
 3. `CLAUDE.md` is a symlink to `AGENTS.md` in the repo, and every entry of `claude/{commands,agents,
-   hooks}` is linked from `~/.claude/<kind>/`. Reported with the fix, never changed here; outside the
+   hooks}` is linked from `~/.claude/<kind>/`. The regular update reports these user links with their fixes; outside the
    canonical checkout the `~/.claude` rows are counted only (they belong to the canonical one). `--check` on a
    checkout that is behind also lists the entries upstream adds under `claude/{commands,agents,hooks}` as
    "new upstream" links (JSON `claude_links.new_upstream`; not counted as problems, no fix yet), the same as
    upstream-only skills; apply pulls first, so it reports them with their fix. `CLAUDE.md` is a property of the
    checkout (symlink state), not of upstream, and is not evaluated at the upstream revision.
+
 3a. Compare `.claude/helpers/graft-hooks.cjs` with `~/.claude/helpers/graft-hooks.cjs`. In the canonical
    checkout, --check reports missing/differing copies with the fix command; apply backs up the old copy
    as `*.bak-<UTC stamp>` and atomically replaces it with a regular file, mode 0755. Bytes come from
@@ -98,6 +100,13 @@ Steps, in order:
    upgraded by the old updater still gets its fragments once. Then the new HEAD is written to the
    state file (temp file beside, `os.replace`), unless a skill link stayed unresolved.
 
+`--fix-links` runs separately from the update steps. It creates the missing Claude links and repairs links
+to removed destinations or another ADE checkout. It preserves displaced entries in a private timestamped
+directory under `~/.local/state/djbclark-ade/link-backups/` and reports the backup path. A live foreign
+symlink or a redirected target directory requires manual inspection. JSON `link_fixes` lists changed and
+skipped paths and the backup count. The mode does not fetch, change settings, or run skill-everywhere.
+Exit 10 means a link still needs attention, and exit 4 means a filesystem or checkout error.
+
 Exit codes: 0 current (and nothing wrong), 10 behind (--check) or a skill link (a link skill-everywhere leaves alone included, on the first run), CLAUDE.md or
 ~/.claude link or graft helper copy is missing/unresolved, or a ~/.local/bin tool link (3d) is missing/stale (--check) or
 unresolved (a regular file, a foreign symlink, a failed link; apply creates and repairs the rest and exits 0), 2 usage or a local modification blocks the pull, 3 the branch
@@ -107,10 +116,13 @@ or timeout, any other `git merge --ff-only` failure, `skill-everywhere` not foun
 result for a skill, the state file cannot be written).
 """
 import argparse
+import errno
+import fcntl
 import hashlib
 import json
 import os
 import re
+import runpy
 import shlex
 import stat
 import subprocess
@@ -856,6 +868,125 @@ def check_claude_links(repo, upstream_rev=None):
     return {"ok": ok, "problems": problems, "new_upstream": new_upstream}
 
 
+def claude_link_can_move(dest, repo):
+    """Real entries are backed up. Live symlinks must belong to an ADE checkout."""
+    if not dest.is_symlink():
+        return True
+    try:
+        dest.stat()
+    except OSError as e:
+        if e.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+            return True
+        raise
+    first_hop = dest.parent / os.readlink(dest)
+    target = Path(os.path.normpath(first_hop))
+    if target.parts[-3:] != ("claude", dest.parent.name, dest.name):
+        return False
+    root = target.parents[2].resolve()
+    if first_hop.parent.resolve() != root / "claude" / dest.parent.name:
+        return False
+    return root == repo or ((root / ".git").exists() and (root / "bin/ade-update").is_file()
+                            and (root / "skills").is_dir())
+
+
+def install_claude_link(src, dest, backup):
+    if backup is not None:
+        backup.parent.mkdir(exist_ok=True)
+        dest.rename(backup)
+    try:
+        # Exclusive creation preserves any entry another installer puts here.
+        dest.symlink_to(src)
+    except FileExistsError:
+        raise
+    except OSError as link_error:
+        if backup is not None:
+            try:
+                dest.lstat()
+            except FileNotFoundError:
+                try:
+                    backup.rename(dest)
+                except OSError as restore_error:
+                    raise OSError(f"{link_error}; could not restore {backup}: {restore_error}") from link_error
+        raise
+
+
+def fix_claude_links(rep, repo):
+    if repo != canonical_repo():
+        raise Stop(EXIT_DIRTY, "--fix-links requires the canonical checkout")
+    rc, top, _ = git(repo, "rev-parse", "--show-toplevel")
+    if rc != 0 or Path(top.strip()).resolve() != repo:
+        raise Stop(EXIT_ERROR, f"{repo} is not the top of a git work tree")
+
+    home = Path.home().resolve()
+    claude = home / ".claude"
+    backup_parent = home / ".local/state/djbclark-ade/link-backups"
+    backup_dir = None
+    result = rep.d["link_fixes"] = {"changed": [], "skipped": [], "backed_up": 0, "backup_dir": None}
+    failed = False
+
+    # Serialize repairs from concurrent invocations without adding a lock file to either tree.
+    try:
+        lock = os.open(repo, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            for problem in check_claude_links(repo)["problems"]:
+                dest = claude / Path(problem["path"]).relative_to(Path.home() / ".claude")
+                src = repo / "claude" / dest.relative_to(claude)
+                row = {"path": str(dest), "source": str(src)}
+                backup = None
+                try:
+                    if claude.is_symlink() or dest.parent.is_symlink():
+                        row["reason"] = "redirected target directory; inspect it"
+                    elif (repo / "claude").is_symlink() or src.parent.is_symlink():
+                        row["reason"] = "redirected source directory; inspect it"
+                    elif not src.exists() or not src.resolve().is_relative_to(repo):
+                        row["reason"] = "source missing or outside the checkout; inspect it"
+                    elif not claude_link_can_move(dest, repo):
+                        row["reason"] = "live foreign symlink; inspect it"
+                    else:
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        if dest.is_symlink() or dest.exists():
+                            if backup_dir is None:
+                                if backup_parent.resolve() != backup_parent:
+                                    raise OSError(f"redirected backup directory: {backup_parent}")
+                                backup_parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                                stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+                                backup_dir = Path(tempfile.mkdtemp(prefix=f"{stamp}-", dir=backup_parent))
+                            backup = backup_dir / dest.relative_to(claude)
+                        install_claude_link(src, dest, backup)
+                except (OSError, RuntimeError) as e:
+                    row["reason"] = str(e)
+                    failed = True
+
+                if backup is not None and (backup.is_symlink() or backup.exists()):
+                    result["backup_dir"] = str(backup_dir)
+                    result["backed_up"] += 1
+                    row["backup"] = str(backup)
+                backup_note = f" (backup: {row['backup']})" if "backup" in row else ""
+                if "reason" in row:
+                    result["skipped"].append(row)
+                    rep.say(f"skipped: {dest}: {row['reason']}{backup_note}")
+                else:
+                    result["changed"].append(row)
+                    rep.say(f"linked: {dest} -> {src}{backup_note}")
+            if backup_dir is not None:
+                for kind_dir in backup_dir.iterdir():
+                    if not any(kind_dir.iterdir()):
+                        kind_dir.rmdir()
+                if not result["backed_up"]:
+                    backup_dir.rmdir()
+        finally:
+            os.close(lock)
+    except (OSError, RuntimeError) as e:
+        raise Stop(EXIT_ERROR, f"cannot inspect or lock Claude link repairs: {e}") from e
+
+    rep.say(f"Claude links: {len(result['changed'])} linked, {result['backed_up']} backed up, "
+            f"{len(result['skipped'])} skipped")
+    if failed:
+        return EXIT_ERROR
+    return EXIT_BEHIND if result["skipped"] else EXIT_OK
+
+
 # --- PATH links for repo tools ------------------------------------------------------------
 
 def ade_link_root(dest):
@@ -1401,6 +1532,18 @@ def update(rep, args, repo):
     return EXIT_BEHIND if problems else EXIT_OK
 
 
+def plugin_report(rep, repo, here):
+    # Read-only runs must leave no import cache beside the installed script.
+    module = here / "bin" / "ade_local_plugins.py"
+    try:
+        observe = runpy.run_path(str(module))["run_local_plugins"]
+    except OSError:
+        rep.d.update(plugin_schema=1, plugin_fingerprint_scheme=None, plugin_daemon_epoch=None,
+                     plugins=[], plugin_observation_error="plugin observer unavailable")
+    else:
+        observe(rep.d, repo, git_env=git_env())
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="ade-update", description="Keep this machine's djbclark-ade checkout current; install the canonical graft helper copy.",
                                  epilog="Exit: 0 current, 10 behind/missing links (skill, ~/.claude, ~/.local/bin tool)/helper drift (--check) or unresolved, 2 dirty tree, "
@@ -1408,6 +1551,8 @@ def main(argv=None):
                                         "skill-everywhere (not found, failed or incomplete), graft helper or state-file error.")
     ap.add_argument("--repo", default=DEFAULT_REPO, help=f"the checkout (default {DEFAULT_REPO})")
     ap.add_argument("--check", action="store_true", help="report only; change nothing, exit 10 when behind, links missing or graft helper differs")
+    ap.add_argument("--fix-links", action="store_true",
+                    help="repair only canonical ~/.claude commands, agents and hooks; back up displaced entries")
     ap.add_argument("--auto", action="store_true",
                     help="S4: observe-only (--check + keys) then exit 5 unless --apply-checkout "
                          "(or ADE_UPDATE_AUTO_APPLY=1) ff-only updates this checkout, or --apply "
@@ -1425,6 +1570,8 @@ def main(argv=None):
     ap.add_argument("--state", default=None, help=f"applied-revision record (default {DEFAULT_STATE}; a non-canonical "
                     "--repo defaults to its own record beside it)")
     args = ap.parse_args(argv)
+    if args.fix_links and (args.check or args.auto or args.apply or args.apply_checkout):
+        ap.error("--fix-links cannot be combined with --check, --auto, --apply or --apply-checkout")
     if args.auto and args.check:
         print("ade-update: --auto and --check are mutually exclusive", file=sys.stderr)
         return 2
@@ -1449,16 +1596,21 @@ def main(argv=None):
     if args.state is None:
         args.state = default_state(repo)
     here = Path(__file__).resolve().parent.parent
-    if here != canonical_repo():  # R5-3: the trust root is wherever the running ade-update resolves to
+    if not args.fix_links and here != canonical_repo():  # R5-3: trust root for the sibling skill-everywhere
         print(f"ade-update: warning: ade-update runs from {here}, not the canonical checkout {canonical_repo()}; "
               "its sibling skill-everywhere is the one that runs", file=sys.stderr)
     rep = Report(repo, os.path.expanduser(args.state), args.check)
+    if args.fix_links:
+        rep.d["mode"] = "fix-links"
+        del rep.d["state_file"]
     try:
-        code = update(rep, args, repo)
+        code = fix_claude_links(rep, repo) if args.fix_links else update(rep, args, repo)
     except Stop as s:
         code = s.code
         rep.d["error"] = s.message
         rep.say(f"ade-update: {s.message}")
+    if args.check and args.json:
+        plugin_report(rep, repo, here)
     rep.d["exit"] = code
     rep.emit(args.json)
     return code

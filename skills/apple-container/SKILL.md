@@ -32,7 +32,7 @@ container system status    # must report "status running"
 ## C. Silent exit-0 XPC trap (`bgrun-container-guard`)
 
 - **Critical failure mode:** When `container-apiserver` drops XPC mid-command, `container run` can print `Error: interrupted: "XPC connection error: Connection invalid"` on stderr and **still exit `0`**!
-- **Always run builds/tests through `~/ops/site-private-djbclark/bin/bgrun`** (after `load-watch ci decide <dir> local "<why>"`). `bgrun` automatically executes commands starting with `container ...` through `~/ops/site-public-djbclark/bin/bgrun-container-guard`, which converts hidden XPC errors into exit `70`.
+- **Always run builds/tests through `~/.local/bin/bgrun`** (after `load-watch ci decide <dir> local "<why>"`). `bgrun` automatically executes commands starting with `container ...` through `~/ops/site-public-djbclark/bin/bgrun-container-guard`, which converts hidden XPC errors into exit `70`.
 - Still verify fresh timestamps/outputs on expected artifacts (for example `linuxgate/out/<sha>/progress.log`), not exit status alone!
 
 ## D. Resource sizing, builds, and Tailscale route repair

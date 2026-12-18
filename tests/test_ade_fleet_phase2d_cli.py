@@ -408,6 +408,15 @@ def test_ensure_repo_lead_fails_closed_on_configured_authority_outage_and_uses_r
     assert (thost2, tsrv2, is_rem2) == ("vps-hub", "srv_VPS", True)
 
 
+    fake_snap["beacons"]["vps-hub"]["providers_available"].append("hermes")
+    local, _, _ = _fleet_hermes_ensure(tmp_path, local=("bigmac", "srv_BIGMAC"), target=None, dry_run=True)
+    assert local.get("status") == "dry-run" and local["target_host"] == "bigmac", local
+
+    fake_snap["beacons"]["bigmac"]["providers_available"].append("hermes")
+    remote, _, _ = _fleet_hermes_ensure(tmp_path, local=("mac", "srv_MAC"), target=None, dry_run=True)
+    assert remote.get("status") == "dry-run" and remote["target_host"] == "bigmac", remote
+
+
 # --- Part 2: `ade-self-session` cross-host handoff, accept CAS, rollback, Tier-1 SESSION_LOG.md ---------------------
 
 
@@ -857,3 +866,137 @@ def test_ssh_fleet_artifact_stager_executes_cleanly_through_posix_sh(tmp_path: P
     saved = json.loads(Path(staged["record"]).read_text(encoding="utf-8"))
     assert saved["token"] == tok and saved["status"] == "awaiting-ack"
 
+
+
+def test_fleet_ensure_tells_a_hermes_lead_its_id_only_after_commit_and_activation(tmp_path: Path):
+    store = _MockLeadStore()
+    repo_dir = tmp_path / "demo"
+    repo_dir.mkdir()
+    home = tmp_path / "paseo-home"
+    home.mkdir()
+    state = tmp_path / "state"
+    # Hermes leads run on bigmac only (2026-12-13): this mac opens one on the remote bigmac daemon.
+    env = {"HOME": str(tmp_path), "PASEO_HOME": str(home), "ADE_LOCAL_SERVER_ID": "srv_MAC", "ADE_LOCAL_HOST": "mac"}
+    events: list[str] = []
+    launched_id = str(uuid.uuid4())
+
+    def _launch(repo, *, cwd, flags, brief, predecessor, paseo="paseo", env=None):
+        events.append("launch_standby")
+        return launched_id
+
+    def _activate(agent_id, brief, *, paseo="paseo", remote_host=None, env=None):
+        events.append("activate")
+        _, cur, _ = store.get_lead("demo")
+        assert cur is not None and cur["state"] == "active"
+
+    def _identify(agent_id, *, paseo="paseo", remote_host=None, env=None):
+        events.append("identify")
+        _, cur, _ = store.get_lead("demo")
+        assert agent_id == launched_id and remote_host == "srv_BIGMAC" and cur["state"] == "active"
+        return True
+
+    opened = lead_of.ensure_repo_lead(
+        "demo", inspect=lambda _i: (_ for _ in ()).throw(LookupError()), list_agents=lambda: [],
+        plan=lambda repo, *, cwd, lead_hint, env=None: ["--provider", "hermes/anthropic:claude-opus-5-5", "--no-wait"],
+        launch=_launch, cwd=str(repo_dir), state_dir=state, repo_leads_dir=state / "repo-leads", home=home, env=env,
+        fleet_lead_client=store, fleet_host_selector=lambda _r, _c: ("bigmac", "srv_BIGMAC"),
+        host_resolver=lambda _env: "mac",
+        fleet_inspect_owner=lambda _o: "absent", fleet_activate=_activate, fleet_archive=lambda *a, **k: True,
+        fleet_now_ms=lambda: 1_700_000_000_000, identify=_identify,
+    )
+    assert opened["status"] == "opened" and opened["identity_message"] is True
+    assert events == ["launch_standby", "activate", "identify"]
+
+
+# --- Hermes runs on bigmac only (operator ruling 2026-12-13) -------------------------------------------------------------
+
+
+def _fleet_hermes_ensure(tmp_path: Path, *, local: tuple[str, str], target: tuple[str, str] | None, dry_run: bool = False,
+                         plan: Any = None, store: _MockLeadStore | None = None, owner_state: str = "absent") -> tuple[dict[str, Any], _MockLeadStore, list[list[str]]]:
+    """A fleet `ensure` with the default (config, Hermes) planner unless `plan` is given; `local`/`target` = (host, server id)."""
+    store = store if store is not None else _MockLeadStore()
+    repo_dir = tmp_path / "demo"
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    home = tmp_path / "paseo-home"
+    home.mkdir(exist_ok=True)
+    state = tmp_path / "state"
+    env = {"HOME": str(tmp_path), "PASEO_HOME": str(home), "ADE_LOCAL_SERVER_ID": local[1], "ADE_LOCAL_HOST": local[0]}
+    launches: list[list[str]] = []
+
+    def _launch(repo, *, cwd, flags, brief, predecessor, paseo="paseo", env=None):
+        launches.append(list(flags))
+        return str(uuid.uuid4())
+
+    kw: dict[str, Any] = {} if plan is None else {"plan": plan}
+    try:
+        res = lead_of.ensure_repo_lead(
+            "demo", inspect=lambda _i: (_ for _ in ()).throw(LookupError()), list_agents=lambda: [], launch=_launch,
+            cwd=str(repo_dir), dry_run=dry_run, state_dir=state, repo_leads_dir=state / "repo-leads", home=home, env=env,
+            fleet_lead_client=store, host_resolver=lambda _env: local[0],
+            fleet_host_selector=(lambda _r, _c: target) if target is not None else None,
+            fleet_inspect_owner=lambda _o: owner_state,
+            fleet_activate=lambda *a, **k: None, fleet_archive=lambda *a, **k: True,
+            fleet_now_ms=lambda: 1_700_000_000_000, identify=lambda *a, **k: True, **kw)
+    except lead_of.EnsureError as exc:
+        res = {"error": str(exc)}
+    return res, store, launches
+
+
+def test_fleet_hermes_lead_on_the_remote_bigmac_opens_from_mac(tmp_path: Path):
+    res, store, launches = _fleet_hermes_ensure(tmp_path, local=("mac", "srv_MAC"), target=("bigmac", "srv_BIGMAC"))
+    assert res.get("status") == "opened" and res["host"] == "bigmac", res
+    assert launches and launches[0][1].startswith("hermes/")
+
+
+@pytest.mark.parametrize("provider", ["hermes", "hermes-demo"])
+def test_fleet_hermes_lead_falls_back_to_local_bigmac_when_mac_is_selected(tmp_path: Path, provider):
+    res, store, launches = _fleet_hermes_ensure(
+        tmp_path, local=("BigMac.local", "srv_BIGMAC"), target=("mac", "srv_MAC"),
+        plan=lambda *a, **k: ["--provider", f"{provider}/model"],
+    )
+    assert res.get("status") == "opened" and res["host"] == "bigmac" and res["server_id"] == "srv_BIGMAC", res
+    assert store.get_lead("demo")[1]["owner"]["host"] == "bigmac"
+    assert launches == [["--provider", f"{provider}/model"]]
+
+
+@pytest.mark.parametrize("target", [("", "srv_X"), ("vps-hub", "srv_VPS")])
+@pytest.mark.parametrize("provider", ["Hermes", "Hermes-Demo"])
+def test_fleet_custom_hermes_plan_refused_before_any_cas_on_mac(tmp_path: Path, target, provider):
+    res, store, launches = _fleet_hermes_ensure(
+        tmp_path, local=("mac", "srv_MAC"), target=target,
+        plan=lambda *a, **k: ["--provider", f"{provider}/model"],
+    )
+    assert "refused" in res.get("error", ""), res
+    assert store.get_lead("demo") == (0, None, None) and launches == []
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+@pytest.mark.parametrize("state, expected", [("active", "live"), ("creating", "in_progress")])
+def test_fleet_existing_lead_or_fence_takes_precedence_over_host_guard(tmp_path: Path, dry_run, state, expected):
+    store = _MockLeadStore()
+    owner = {"agent_id": str(uuid.uuid4()), "host": "bigmac", "server_id": "srv_BIGMAC"}
+    store.cas_lead("demo", 0, {"repo": "demo", "epoch": 1, "state": state, "owner": owner,
+                              "candidate": {"fence_deadline_ms": 1_700_000_090_000} if state == "creating" else None})
+    before = store.get_lead("demo")
+    res, _, launches = _fleet_hermes_ensure(
+        tmp_path, local=("mac", "srv_MAC"), target=("mac", "srv_MAC"), dry_run=dry_run,
+        plan=lambda *a, **k: pytest.fail("must report the fleet owner or fence before planning"),
+        store=store, owner_state="live",
+    )
+    assert res.get("status") == expected and res["epoch"] == 1, res
+    if expected == "live":
+        assert res["lead"] == owner["agent_id"] and res["host"] == "bigmac"
+    assert store.get_lead("demo") == before and launches == []
+
+
+def test_fleet_hermes_dry_run_on_mac_is_refused_and_on_bigmac_reports_the_lead(tmp_path: Path):
+    res, store, launches = _fleet_hermes_ensure(tmp_path, local=("mac", "srv_MAC"), target=("mac", "srv_MAC"), dry_run=True)
+    assert "target host 'mac' refused" in res.get("error", ""), res
+    ok, _store, _l = _fleet_hermes_ensure(tmp_path / "b", local=("bigmac", "srv_BIGMAC"), target=("bigmac", "srv_BIGMAC"),
+                                          dry_run=True)
+    assert ok.get("status") == "dry-run" and ok["flags"][1].startswith("hermes/"), ok
+    hermes_plan = lambda repo, *, cwd, lead_hint, env=None: ["--provider", "hermes/x", "--no-wait"]  # noqa: E731
+    res2, store2, _l2 = _fleet_hermes_ensure(tmp_path / "c", local=("mac", "srv_MAC"), target=("mac", "srv_MAC"),
+                                            dry_run=True, plan=hermes_plan)
+    assert "target host 'mac' refused" in res2.get("error", ""), res2
+    assert store.get_lead("demo") == store2.get_lead("demo") == (0, None, None) and launches == []

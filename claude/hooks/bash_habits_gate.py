@@ -39,6 +39,7 @@
    open` and `open-clean` pass; so do `xdg-open`, `opencode`, `open` as an argument or in quotes. Since 2026-12-05 Claude Code gets
    `updatedInput` with that word changed to the absolute path of bin/open-clean (found from this file's realpath), under the
    same conditions as rule 1; else the denial names the exact corrected command.
+   macOS only (2026-12-17): `bare_open` is always false where `_bsd_userland()` is false, since `open-clean` exits 2 off macOS.
 
 7. `gh run watch` / `gh pr checks --watch` (deny, 2026-11-14) and a parallel `gh` fan-out
    (warning). Every agent shares one GitHub token with a 5000/h API quota (REST and GraphQL are counted separately); four `gh run watch`
@@ -64,6 +65,13 @@
    and pass. A deliberate `"$(cat FILE)"` is denied too (assign it first: `ID=$(cat f); paseo send "$ID" ...`, or
    pass `--brief-file FILE` to `ade-worker-run`).
 
+Platform (2026-12-17): rules 1, 3 and 6 (and the BSD-xargs and BSD-`ls` special cases of the rewrite) are about this Mac's BSD
+userland, so they apply only where `_bsd_userland()` is true: `sys.platform == "darwin"`. On Linux the host's `sed`, `stat`,
+`ls`, ... are GNU, bare `sed` and `stat -c` are right, and no `g` twin exists. Tests (and an operator on one host pretending
+to be another) override the decision with `BASH_HABITS_PLATFORM=darwin|linux`. Every other rule (zsh words, pipe status,
+`paseo send`, heredocs, `gh`, recursive grep) is about zsh or our own policy and applies everywhere. Bare `open` (rule 6) is
+macOS-only too: `open-clean` exists only for the Mac `open`.
+
 Words inside quotes, heredoc bodies and comments do not count. Fails open on any parse error.
 The tool table is separate from bin/gnu-tools-check's, which flags every long option on its
 basics (its job is to find code to review); a hook that blocks a live command must not guess.
@@ -81,6 +89,18 @@ from functools import lru_cache
 from typing import NamedTuple
 
 sys.dont_write_bytecode = True
+
+PLATFORM_ENV = "BASH_HABITS_PLATFORM"
+
+
+def _bsd_userland() -> bool:
+    """True when the host's command-line tools are BSD (macOS), the only place rules 1 and 3 hold. `BASH_HABITS_PLATFORM`
+    (`darwin` or `linux`) overrides `sys.platform` for tests; any other value is ignored."""
+    forced = os.environ.get(PLATFORM_ENV, "").strip().lower()
+    if forced in ("darwin", "linux"):
+        return forced == "darwin"
+    return sys.platform == "darwin"
+
 
 FILTERS = frozenset({"tail", "head", "cut", "sort", "uniq", "column", "cat", "less", "more",
                      "tee", "tr", "gtr", "fold", "nl", "fmt", "wc", "gsed", "sed"})
@@ -496,7 +516,9 @@ def option_words(args: list[str], takes: frozenset = frozenset()) -> list[str]:
 
 
 def gnu_only(tool: str, args: list[str]) -> str | None:
-    """The first GNU-only option `tool` is given, or None (see the table above)."""
+    """The first GNU-only option `tool` is given, or None (see the table above). Always None off macOS: the tools are GNU there."""
+    if not _bsd_userland():
+        return None
     if tool == "find":
         for i, a in enumerate(args):
             if a in ("-exec", "-execdir", "-ok", "-okdir"):
@@ -561,7 +583,11 @@ def bare_open(stage: str) -> bool:
     """True when the stage's command word is `open` or `/usr/bin/open` (past VAR=x, wrappers,
     sudo/xargs/timeout) and nothing scrubs the environment first: `env -i`, `env -` or
     `env --ignore-environment` before it make it a clean launch. `xdg-open`, `opencode` and
-    `open` as an argument never match: only the command word does."""
+    `open` as an argument never match: only the command word does. Always False off macOS: `open` is the Mac launcher
+    whose environment leak `bin/open-clean` (macOS only) closes; on Linux `open` is `openvt` or a distro alias, and the
+    rewrite would send the command to a tool that exits 2."""
+    if not _bsd_userland():
+        return False
     w = words(stage)
     scrubbed = False
     while w:
@@ -2062,7 +2088,7 @@ def plan_fixes(cmd: str) -> Fix:
         xa = xargs_args(mask[a:b], XARGS_NAMES)
         if xa and not _xargs_resolved(xa):
             return Fix(None, False, (), (), (), ())      # an xargs option this gate does not know: the inner command is not located
-    if _gate_sed_count(fixed):
+    if _bsd_userland() and _gate_sed_count(fixed):
         out, sed_safe = plan_sed_fix(fixed)
         if out is None:
             return Fix(None, False, (), (), (), ())
@@ -2073,6 +2099,8 @@ def plan_fixes(cmd: str) -> Fix:
         names.append("`gsed`")
         also.append("write `gsed`, not bare `sed`")
     for kind in ("gnu", "open"):
+        if kind == "gnu" and not _bsd_userland():
+            continue
         if _gate_modern_counts(fixed)[0 if kind == "gnu" else 1]:
             out = _plan_words(fixed, kind)
             if out is None:
@@ -2252,7 +2280,7 @@ def check(cmd: str) -> tuple[str | None, str | None]:
         # control operators split pipelines; the pipe splits stages
         for pipeline in re.split(r"&&|\|\||;|\n|&", view):
             for stage in re.split(r"\|&?", pipeline):
-                if command_word(stage)[0] == "sed":
+                if command_word(stage)[0] == "sed" and _bsd_userland():
                     return SED_REASON, None
                 tool, args = command_word(stage)
                 if tree_grep(tool, args):

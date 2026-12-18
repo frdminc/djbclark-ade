@@ -542,6 +542,28 @@ Pass `--ade` only with a durable checkout (`~/src/djbclark-ade`); never with a l
   `libexec` install argv. Opt-in privilege step:
   `--declarations PATH --run-install` (never puts secret values on argv).
 
+### Paseo host parity
+
+Run `ade-user-install host-parity --json` as the Paseo user to preview the shared
+user-level baseline. The macOS and NixOS provisioning adapters use the same
+command with `--apply`, the local canonical ADE checkout, and a PATH that
+includes `~/.local/bin`. GNU sed and coreutils must already be present. The
+installer checks the binary family before making a `gsed` or `gdate` alias.
+`--instructions` overrides the default
+`~/ops/site-public-djbclark/home-agents.md` source.
+
+The command links the home instructions, core ADE tools and transfer-related
+skills. It merges the canonical baseline into Claude and Codex hook settings
+and enables ADE's two native Pi extensions. Use `--claude-account pro` when
+preparing the configured Pro profile. Existing custom entries retain their
+settings. Profile collisions, unmanaged link destinations and invalid
+settings fail before apply. The JSON `changed` field reports actual writes.
+
+Verify the effective agent PATH through the daemon's own launch environment.
+Check and trust the Codex hooks in the native hook review, then verify with a
+fresh session. Provider sign-in, runtime restarts and daemon configurations
+are separate operations.
+
 ## E. Recorded recipes (2026-11-09)
 
 | id | apply path |
@@ -619,6 +641,9 @@ New-machine setup steps:
 1. Install the `kokoro-cli` package (`uv tool install kokoro-cli`, the automated catalog scope verified observe-only by `kokoro --version`), then run the required manual asset fetch `kokoro setup --model int8` once to download the ONNX model and voices (verify assets with `kokoro doctor`; note `kokoro doctor` creates its recordings directory and returns exit `0` even if assets are missing).
 2. Install Herald: once [gpambrozio/paseo-plugins#126](https://github.com/gpambrozio/paseo-plugins/pull/126) merges and releases, prefer the registry-reviewed route `paseo plugin add gpambrozio/herald` (or the direct npm route `paseo plugin install npm:@gpambrozio/paseo-herald`, which follows npm rather than registry pins); until then, use the interim owner-managed fork install `paseo plugin install git:frdminc/paseo-plugins-gpambrozio:herald --ref feat/herald-kokoro-tts` (keep it owner-managed while on a branch, as `paseo plugin update` can target the repo's default HEAD).
 3. Configure speech settings via Herald's Paseo Settings UI (Engine: `kokoro`, Voice: `am_echo`, Rate: `1.5` / Fast) — or if editing `~/.paseo/plugin-settings/herald/speech.json` directly, preserve any existing keys inside Paseo's required version-1 envelope: `{"version": 1, "values": {"engine": "kokoro", "kokoroVoice": "am_echo", "rate": "1.5"}}` (Paseo rejects flat JSON objects). In `~/.paseo/plugin-data/herald/config.json` (or the Herald UI), leave `{"summarizer": {"prompt": ""}}` blank so Herald inherits its spoken-form default prompt.
+   Speech engine is per host (2026-12-13): the Kokoro setting above is for the Mac, which has speakers. A headless Linux daemon host (for example vps-hub) has no `say` and no audio, so Herald's default engine `say` fails on every announcement; set that host's `speech.json` to `{"version": 1, "values": {"engine": "web"}}` (the connected client speaks) and never `kokoro` there. Herald is third-party, so the fix is the setting, not a patch.
+
+**`session-recovery` installs once per host (2026-12-13).** This is separate from Herald. Run `paseo plugin install git:frdminc/paseo-session-recovery` only when `paseo plugin ls --json` lists no `session-recovery`; when one exists, leave it: it is a held fork install (`config/forks.toml`, excluded from the daily updater, `docs/ade-tool-updates.md`), so updates follow that fork policy, never an ad hoc `paseo plugin update`, which would pull unreleased code from the fork's default branch. A second `install` (for example after the remote moved from `djbclark/` to `frdminc/`) makes Paseo create another `~/.paseo/plugins/session-recovery/<uuid>/checkout`; vps-hub carried two (`72f8b4a8`, 2026-11-29, and `7420a540`, 2026-11-30) and only the one `plugin ls` names is loaded. The extra directory is dead weight, not a second worker.
 
 ## H. Next units
 
