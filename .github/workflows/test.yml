@@ -18,6 +18,14 @@ on:
 permissions:
   contents: read
 
+# CI run reduction (2026-12-18, queue backlog of 100+ runs on shared frdminc hosted runners):
+# a pull request keeps one Tests run, the newest head (a new push cancels the superseded run);
+# a master push keeps one running and only the newest pending (GitHub replaces an older pending
+# run in the same group); a manual dispatch is never grouped with anything else.
+concurrency:
+  group: tests-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || (github.event_name == 'push' && github.ref || format('dispatch-{0}', github.run_id)) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   pytest:
     # On request only (operator, 2026-10-29: "Nothing needs to use macos unless specifically
