@@ -84,7 +84,8 @@ def _git(directory: Path, *args: str, avoid: Path | None = None) -> bytes:
     env = {k: v for k, v in os.environ.items() if k not in GIT_LOCATION_VARS}
     argv = [git, "-C", str(directory), "-c", "core.fsmonitor=false", *args]
     try:
-        p = subprocess.run(argv, env=env, capture_output=True, timeout=GIT_TIMEOUT, check=False)
+        p = subprocess.run(argv, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=GIT_TIMEOUT,
+                           check=False)
     except (OSError, subprocess.TimeoutExpired) as e:
         raise LintError(f"git {args[0]} in {directory} did not run: {e}") from e
     if p.returncode != 0:
@@ -107,14 +108,17 @@ def repo_root(directory: Path) -> Path:
 def tracked_files(root: Path) -> list[str]:
     """Repo-relative paths of tracked regular files on disk. Symlinks, submodules and deleted files are left out.
 
-    A file reached through a symlinked directory (it may be any file on the machine), or listed under a path git never
-    checks out (`..`, `.git`, absolute), refuses the whole run."""
+    A file reached through a symlinked directory (it may be any file on the machine), a non-UTF-8 path, or a path git
+    never checks out (`..`, `.git`, absolute) refuses the whole run."""
     files: set[str] = set()
     plain: set[str] = set()  # directories under the root already seen not to be symlinks
     for raw in _git(root, "ls-files", "-z").split(b"\0"):
         if not raw:
             continue
-        rel = os.fsdecode(raw)
+        try:
+            rel = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            raise LintError(f"the index of {root} lists {raw!r}, a path that is not valid UTF-8; refusing") from None
         parts = rel.split("/")
         if os.path.isabs(rel) or any(part == ".." or part.casefold() == ".git" for part in parts):
             raise LintError(f"the index of {root} lists {rel!r}, a path git never checks out; refusing")
@@ -152,6 +156,19 @@ def diagnostic_line(text: str) -> str:
     return "".join(char if char.isprintable() else "?" for char in text)
 
 
+def check_list_path(rel: str, *, null: bool) -> None:
+    """Refuse non-UTF-8 surrogates always, and control or line-break characters under `--list` without `--null`."""
+    try:
+        rel.encode("utf-8")
+    except UnicodeEncodeError:
+        raw = rel.encode("utf-8", "surrogateescape")
+        raise LintError(f"refused file name {raw!r}: path is not valid UTF-8") from None
+    if not null and any(ord(c) < 32 or 0x7F <= ord(c) <= 0x9F or c in "\u2028\u2029" for c in rel):
+        raise LintError(
+            f"refused file name {rel!r} with --list without --null (contains a control character); pass --null"
+        )
+
+
 def file_argument(name: str) -> str:
     """A repo file name as a linter argument. ruff up to 0.16 reads `@name` as a file of more arguments, even after
     `--` and when `@name` exists, so a repo could have any file of the machine linted, and quoted; every version
@@ -174,19 +191,21 @@ def batches(files: Sequence[str], limit: int = BATCH_CHARS) -> Iterator[list[str
         yield batch
 
 
-def _tool(argv: Sequence[str], root: Path, capture: bool, *, omit_env: Sequence[str] = (), stdin: int | None = None,
-          cwd: Path | None = None) -> subprocess.CompletedProcess[bytes]:
+def _tool(argv: Sequence[str], root: Path, capture: bool, *, omit_env: Sequence[str] = (),
+          stdin: int | None = subprocess.DEVNULL, cwd: Path | None = None) -> subprocess.CompletedProcess[bytes]:
     """Run a linter at the repo root, or in `cwd` (a copy of some of the repo's files). The child's PATH is the safe one
     for `root` either way, so a tool that starts a helper (by name) cannot pick one up from the repo.
 
-    The tool runs in a session of its own and on a timeout, an error or an interrupt the whole process group is killed:
+    Child tools receive `/dev/null` on stdin by default so they never read or block on the caller's stdin. The tool
+    runs in a session of its own and on a timeout, an error or an interrupt the whole process group is killed:
     `subprocess.run` kills only the direct child, and a helper it started (`uvx` -> actionlint -> shellcheck) would stay
     behind, running."""
     env = {k: v for k, v in os.environ.items() if k not in omit_env}
     env["PATH"] = os.pathsep.join(safe_path_entries(root))
     pipe = subprocess.PIPE if capture else None
+    effective_stdin = subprocess.DEVNULL if stdin is None else stdin
     try:
-        with subprocess.Popen(list(argv), cwd=cwd or root, env=env, stdin=stdin, stdout=pipe, stderr=pipe,
+        with subprocess.Popen(list(argv), cwd=cwd or root, env=env, stdin=effective_stdin, stdout=pipe, stderr=pipe,
                               start_new_session=True) as proc:
             try:
                 out, err = proc.communicate(timeout=TOOL_TIMEOUT)
@@ -199,14 +218,14 @@ def _tool(argv: Sequence[str], root: Path, capture: bool, *, omit_env: Sequence[
         raise LintError(f"{argv[0]} did not run: {e}") from e
 
 
-def run_tool(argv: Sequence[str], root: Path, *, omit_env: Sequence[str] = (), stdin: int | None = None,
-             cwd: Path | None = None) -> int:
+def run_tool(argv: Sequence[str], root: Path, *, omit_env: Sequence[str] = (),
+             stdin: int | None = subprocess.DEVNULL, cwd: Path | None = None) -> int:
     """Run a linter, its output going straight to ours. Returns its exit status."""
     return _tool(argv, root, capture=False, omit_env=omit_env, stdin=stdin, cwd=cwd).returncode
 
 
-def read_tool(argv: Sequence[str], root: Path, *, omit_env: Sequence[str] = (), stdin: int | None = None,
-              cwd: Path | None = None) -> subprocess.CompletedProcess[bytes]:
+def read_tool(argv: Sequence[str], root: Path, *, omit_env: Sequence[str] = (),
+              stdin: int | None = subprocess.DEVNULL, cwd: Path | None = None) -> subprocess.CompletedProcess[bytes]:
     """Run a linter and keep its output, which is not shown unless the caller shows it."""
     return _tool(argv, root, capture=True, omit_env=omit_env, stdin=stdin, cwd=cwd)
 

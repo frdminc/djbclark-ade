@@ -28,6 +28,7 @@ sys.path.insert(0, str(ROOT / "lib"))
 from ade_lint import core, lang_actionlint  # noqa: E402 - needs the sys.path line above
 
 GIT = shutil.which("git")
+BASH = shutil.which("bash")
 REAL_ACTIONLINT = shutil.which("actionlint")
 REAL_SHELLCHECK = shutil.which("shellcheck")
 MARKER = "ADE_LINT_MARKER_4711"  # stands for the content of a file ade-lint must never show
@@ -699,6 +700,7 @@ def test_actionlint_findings_survive_zizmor_failure_in_advisory_mode(tmp_path, t
         assert "1 file(s), findings" in err
 
 
+@pytest.mark.skipif(BASH is None, reason="bash is not on PATH")
 @pytest.mark.parametrize(("strict", "languages", "want"), [
     ("false", (), ["python3"]),
     ("false", ("CONFIG",), ["uv", "run", "--no-project", "--no-config", "--with", "pyyaml", "python"]),
@@ -722,7 +724,7 @@ def test_composite_action_validates_workflow_mode_and_installs_selected_tools(tm
            "ADE_LINT_STRICT_WORKFLOWS": strict, "ADE_LINT_SWIFT": "false"}
     env.update({f"ADE_LINT_{lang}": "true" if lang in languages else "false"
                 for lang in ("PYTHON", "ACTIONLINT", "CONFIG")})
-    run = subprocess.run(["/bin/bash", "-c", script], env=env, capture_output=True, text=True, check=False)
+    run = subprocess.run([BASH, "-c", script], env=env, capture_output=True, text=True, check=False)
     if want is None:
         assert run.returncode == core.FAILED
         assert "strict-workflows must be true or false" in run.stdout
@@ -732,3 +734,8 @@ def test_composite_action_validates_workflow_mode_and_installs_selected_tools(tm
             want.append("--strict-workflows")
         assert run.returncode == core.CLEAN, run.stderr
         assert run.stdout.splitlines() == want
+
+
+def test_actionlint_tests_do_not_hardcode_bin_bash():
+    assert '"/bin/' + 'bash"' not in Path(__file__).read_text()
+

@@ -1,0 +1,3 @@
+### Fixed
+
+- Hardened `ade-lint` follow-ups from Carried 144 and 146 (a/h/j/k/l): defaulted child tool and `git` subprocesses to `stdin=DEVNULL`, refused non-UTF-8 tracked paths cleanly instead of crashing under `--list`/`--null`, refused control/newline filenames under `--list` without `--null`, parsed `env -S` operand options in shell shebang discovery, capped pure-Python PyYAML `%YAML` directive version digits to match libyaml, scrubbed ShellCheck warning-pass output against workflow-command injection, and replaced hardcoded `/bin/bash` with `shutil.which("bash")` in the actionlint test (#1567)

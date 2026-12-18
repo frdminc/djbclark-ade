@@ -215,3 +215,45 @@ def test_real_forks_policy_pr_radar_has_tag_prefix_and_rejects_bad_tag_prefix(tm
         )
         with pytest.raises(forks.PolicyError, match="tag_prefix"):
             forks.load_policy(p)
+
+
+def test_real_forks_policy_paseo_has_npm_packages_and_rejects_bad_npm_packages(tmp_path):
+    rows = forks.load_policy()
+    paseo = next(r for r in rows if r["id"] == "paseo")
+    assert paseo["npm_packages"] == ["@getpaseo/cli"]
+    assert paseo["catalog_ids"] == ["paseo"]
+    for bad in (
+        '"@getpaseo/cli"',
+        '[""]',
+        '["@getpaseo/cli@0.21.1"]',
+        '["@GetPaseo/cli"]',
+        '["@scope/"]',
+        '["@scope/../evil"]',
+        '["@getpaseo/cli", "@getpaseo/cli"]',
+        '[123]',
+    ):
+        p = tmp_path / "bad_npm.toml"
+        p.write_text(
+            'schema_version = 1\n[[component]]\nid = "x"\nowner = "djbclark-ade"\n'
+            'upstream = "https://github.com/o/r"\nfork = "https://github.com/f/r"\n'
+            f'channel = "stable"\nstrategy = "merge"\nnpm_packages = {bad}\n'
+            'compatibility_group = "g"\ncatalog_ids = []\nrequired_features = ["f"]\n',
+            encoding="utf-8",
+        )
+        with pytest.raises(forks.PolicyError, match="npm_packages"):
+            forks.load_policy(p)
+    dup = tmp_path / "dup_npm.toml"
+    dup.write_text(
+        'schema_version = 1\n'
+        '[[component]]\nid = "x"\nowner = "djbclark-ade"\n'
+        'upstream = "https://github.com/o/r"\nfork = "https://github.com/f/r"\n'
+        'channel = "stable"\nstrategy = "merge"\nnpm_packages = ["@getpaseo/cli"]\n'
+        'compatibility_group = "g"\ncatalog_ids = []\nrequired_features = ["f"]\n'
+        '[[component]]\nid = "y"\nowner = "djbclark-ade"\n'
+        'upstream = "https://github.com/o/r2"\nfork = "https://github.com/f/r2"\n'
+        'channel = "stable"\nstrategy = "merge"\nnpm_packages = ["@getpaseo/cli"]\n'
+        'compatibility_group = "g"\ncatalog_ids = []\nrequired_features = ["f"]\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(forks.PolicyError, match="enrolled twice"):
+        forks.load_policy(dup)

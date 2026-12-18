@@ -18,6 +18,7 @@ from urllib.parse import urlsplit
 
 POLICY_PATH = Path(__file__).resolve().parent.parent / "config" / "forks.toml"
 IDENTIFIER = re.compile(r"^[a-z0-9][a-z0-9._-]*\Z")
+NPM_PACKAGE = re.compile(r"^(?:@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*\Z")
 TAG_PREFIX = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*\Z")
 BRANCH_CHANNEL_REF = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._/-]*\Z")
 
@@ -43,7 +44,8 @@ def _valid_channel(value: object) -> bool:
 STRATEGIES = {"merge", "patch-queue", "master-snapshot"}
 FIELDS = {
     "id", "owner", "upstream", "fork", "channel", "tag_prefix", "strategy",
-    "compatibility_group", "catalog_ids", "required_features", "patch_manifest",
+    "compatibility_group", "catalog_ids", "npm_packages", "required_features",
+    "patch_manifest",
 }
 
 
@@ -65,6 +67,7 @@ def load_policy(path: Path | None = None) -> list[dict[str, Any]]:
         raise PolicyError("fork policy requires a nonempty component array")
     ids: set[str] = set()
     catalog_ids: set[str] = set()
+    enrolled_npm_packages: set[str] = set()
     for row in rows:
         if not isinstance(row, dict) or set(row) - FIELDS:
             raise PolicyError("unknown fork component fields")
@@ -100,6 +103,24 @@ def load_policy(path: Path | None = None) -> list[dict[str, Any]]:
             if cid in catalog_ids:
                 raise PolicyError(f"catalog id enrolled twice: {cid}")
             catalog_ids.add(cid)
+        npm_packages = row.get("npm_packages")
+        if npm_packages is not None:
+            if not isinstance(npm_packages, list):
+                raise PolicyError(f"npm_packages must be an array for {row['id']}")
+            if (
+                any(
+                    not isinstance(v, str)
+                    or not NPM_PACKAGE.fullmatch(v)
+                    or ".." in v
+                    for v in npm_packages
+                )
+                or len(set(npm_packages)) != len(npm_packages)
+            ):
+                raise PolicyError(f"invalid or duplicate npm_packages for {row['id']}")
+            for pkg in npm_packages:
+                if pkg in enrolled_npm_packages:
+                    raise PolicyError(f"npm package enrolled twice: {pkg}")
+                enrolled_npm_packages.add(pkg)
         manifest = row.get("patch_manifest")
         if row["strategy"] == "patch-queue" and not isinstance(manifest, str):
             raise PolicyError(f"patch-queue requires patch_manifest for {row['id']}")

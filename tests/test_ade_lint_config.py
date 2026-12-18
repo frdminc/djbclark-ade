@@ -185,7 +185,7 @@ def test_valid_json_and_jsonc_pass(tmp_path, capsys):
 @pytest.mark.parametrize(
     ("name", "content", "want_loc"),
     [
-        ("trailing.json", '{"a": 1,}\n', "trailing.json:1:8:"),
+        ("trailing.json", '{"a": 1,}\n', "trailing.json:1:8:" if sys.version_info >= (3, 13) else "trailing.json:1:9:"),
         ("comment.json", "// no comments in strict json\n{}\n", "comment.json:1:1:"),
         ("empty.json", "   \n", "empty.json:2:1:"),
         ("bad_token.json", '{\n  "a": broken\n}\n', "bad_token.json:2:8:"),
@@ -835,3 +835,36 @@ def test_apple_python39_bounds_huge_decimal_integers_fast(tmp_path):
         assert "space_octal.yml:1:4: YAML integer exceeds limit (4300 digits)" in proc.stdout
         assert "tab_sign_octal.yml:1:4: YAML integer exceeds limit (4300 digits)" in proc.stdout
         assert "key_octal.yml:1:3: YAML integer exceeds limit (4300 digits)" in proc.stdout
+
+
+def test_hostile_yaml_long_directive_version_capped_in_pure_python_loader(tmp_path, monkeypatch, capsys):
+    import yaml
+
+    monkeypatch.delattr(yaml, "CSafeLoader", raising=False)
+    repo = make_repo(
+        tmp_path / "repo",
+        {
+            "long_minor.yml": "%YAML 1." + ("0" * 50_000) + "\n---\na: 1\n",
+            "long_major.yml": "%YAML " + ("1" * 50_000) + ".1\n---\na: 1\n",
+            "ten_digits.yml": "%YAML 1.0000000000\n---\na: 1\n",
+            "multidoc_long.yml": "---\na: 1\n...\n%YAML 1." + ("0" * 50_000) + "\n---\nb: 2\n",
+            "valid_directive.yml": "%YAML 1.2\n---\na: 1\n",
+            "quoted_directive.yml": 'msg: "hello\n%YAML 1.' + ("0" * 20) + '\nworld"\n',
+        },
+    )
+
+    t0 = time.monotonic()
+    rc = _lint(repo)
+    elapsed = time.monotonic() - t0
+
+    assert rc == core.FINDINGS
+    assert elapsed < 2.0
+    out, err = capsys.readouterr()
+    for bad in ("long_minor.yml", "long_major.yml", "ten_digits.yml", "multidoc_long.yml"):
+        assert f"{bad}:" in out
+        assert "extremely long version number" in out
+    assert "parser error" not in out
+    assert "valid_directive.yml" not in out
+    assert "quoted_directive.yml" not in out
+    assert "6 file(s), findings" in err
+
