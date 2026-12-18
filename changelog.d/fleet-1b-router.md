@@ -1,0 +1,3 @@
+### Added
+
+- **Joint `(model pool x host)` fleet router (`bin/ade_fleet_router.py`, `bin/route_agent.py plan`)**: Read local cached beacons (`< 50 ms`, zero live SSH in `plan`), enforce hard host gates (eligibility, online peer, `-10 s .. 90 s` beacon validity, `admit_workers_ok`, OS/capability/private-repo/Phase-1 transport), preserve 100% pool-primary `frontier` selection, bound quality-sensitive rank tradeoff (`max_host_rank_tradeoff = 2`), add `--host`/`--os`/`--require-cap`/`--local-only` flags, emit host placement fields in `plan --json`, and inject `--target-host` into `Choice.dispatch` when remote (#1373).

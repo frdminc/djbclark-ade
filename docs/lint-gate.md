@@ -65,7 +65,8 @@ can load the companion action from the exact commit that defines the reusable wo
 the workflow can use it to keep those revisions together.
 
 The workflow detects languages from the caller's tracked files. It uses ShellCheck from the runner or
-installs it with apt, supplies ruff, `actionlint-py`, and `pyyaml` through uv in the ADE checkout
+installs it with apt, and uses uv in the ADE checkout to supply ruff for Python, `actionlint-py` and
+`zizmor` for workflows, and `pyyaml` for config syntax
 (`--no-project --no-config`), and installs oxlint for JavaScript and TypeScript through npm with
 `--ignore-scripts` in a runner temporary directory. Tool versions float. For Swift it tries to find
 `swiftc` and install SwiftLint from Homebrew. With a working `swiftc` alone, the gate runs the syntax
@@ -73,11 +74,17 @@ check and warns that the SwiftLint rules did not run. Without a working `swiftc`
 passes `--skip swift`.
 
 The gate runs against the caller checkout with `bin/ade-lint --repo`. Exit 1, 2, or 3 fails the job.
+To enforce the zizmor threshold in CI, pass `strict-workflows: true` to the reusable workflow or composite action.
+The composite action accepts the literal values `true` and `false`; the default is `false`.
 The caller checkout must satisfy the [trusted-clone assumptions](#running-it-on-a-repo-you-do-not-trust).
 Use an ordinary `pull_request` event for fork PRs and leave caller code and artifacts unexecuted before
 the lint step.
 
 ## What is checked
+
+**Paseo** (`ade-lint --lang paseo`) is opt-in. It checks tracked Python argv expressions and direct shell commands
+that statically identify a Paseo send. Pass an explicit `--behavior queue` for routine messages. The check does
+not execute scripts, expand shell variables or decide whether a local control message is authorized.
 
 **Files:** `git ls-files` in the target. Untracked files, deleted files, symlinks and submodules are not checked. The
 whole run is refused (exit 2) when a tracked file is reached through a symlinked directory (it could be any file on the
@@ -148,12 +155,20 @@ directory (GitHub reads no other), through `actionlint` (from PATH, else `uvx --
 - **shellcheck and pyflakes:** actionlint runs them on `run:` scripts when it can find them. Here that is when they are on
   PATH outside the target repo, named by absolute path (the summary line says which, or that `run:` scripts are not
   checked). shellcheck goes through a wrapper (written in the temporary directory) that adds `--severity=warning`, so only
-  errors and warnings count and style notes (SC2086 and the like) do not, and `--norc`. pyflakes has no config.
+  errors and warnings count and info diagnostics (SC2086 and the like) do not, and `--norc`. pyflakes has no config.
   Which of them ran decides what a clean run means: CI (`ubuntu`: shellcheck 0.9.0, no pyflakes) and your machine can
   differ.
 - Summary and exit codes: 0 clean, 1 findings (`actionlint` exit 1), 2 any other `actionlint` exit (2 usage, 3 a fatal
   error such as an unreadable config or file), 3 neither `actionlint` nor `uvx` on PATH, or one that cannot answer
   `-version`.
+- **zizmor:** audits those same workflows in the temporary copy, offline, using no config files or inline ignores.
+  The audit reports findings with at least medium severity and medium confidence. To make those findings fail the
+  gate, run `ade-lint --lang actionlint --strict-workflows --repo DIR`. `unpinned-uses` findings from the audit
+  are always listed as advisory regardless of severity, confidence, or mode. Without zizmor on PATH, the default
+  advisory audit is skipped with a message and strict mode exits 3. An audit that runs but fails exits 2.
+  In advisory mode, if actionlint already reported findings (exit 1), an incomplete zizmor audit is reported
+  and actionlint's findings status is retained.
+  The repository baseline has two findings at the threshold, so strict mode is opt-in while they are triaged.
 
 `bin/py-lint` stays as the alias for **this repo only**, with its config pinned and ruff's own flags and exit codes
 (`bin/py-lint --fix`); see [post-edit-check.md](post-edit-check.md).
@@ -161,6 +176,8 @@ directory (GitHub reads no other), through `actionlint` (from PATH, else `uvx --
 **Shell** (`lib/ade_lint/lang_shell.py`) checks tracked `*.sh`, `*.bash`, and extensionless files with a first-line
 `sh`, `bash`, or `dash` shebang, including common `env` forms. ShellCheck comes from PATH and runs with
 `-S warning` for warnings and errors. Ubuntu's hosted `ubuntu-latest` runner already provides it.
+A second pass uses `-S info` with the same source and config restrictions. It displays only info-level diagnostics
+and prints an advisory count. The existing warning/error gate determines whether ShellCheck findings fail the gate.
 
 The nearest regular `.shellcheckrc` at or below the repo root applies to each script. The gate translates
 `disable` (individual numeric check IDs), `enable`, `shell`, and `source-path` (one directory per directive,
@@ -181,7 +198,8 @@ root, never with `--fix`, and `ade-lint` prints its diagnostics itself (`file:li
 - Every other file is checked with [config/lint/oxlint-default.json](../config/lint/oxlint-default.json): oxlint's
   `correctness` category as errors, with oxlint's default plugins (eslint, typescript, unicorn, oxc) and no ignore
   files (`--no-ignore`: every tracked file selected is read, `.gitignore`d or not). Style, `suspicious` and `pedantic`
-  rules, the type-aware linter and `tsc` are not run. D5 of queue item 140 adds more rules.
+  categories, the type-aware linter and `tsc` are not enabled. The default also gates three specific ESLint rules
+  for likely logic errors: `no-constructor-return`, `no-self-compare` and `no-unreachable-loop`.
 - Excludes (`ignorePatterns`, `.eslintignore`) can skip files under a repo config: oxlint's own count of files read
   (`number_of_files`) is compared with the files selected, and the summary says `X of N file(s) checked` and a warning
   gives the cause. This is exact; an exit status does not change.
@@ -192,7 +210,7 @@ root, never with `--fix`, and `ade-lint` prints its diagnostics itself (`file:li
   modules is no bug. `.ts` files are not given to node. The summary line names how many `.js` files were left out.
   A syntax error is a finding (exit 1); any other node exit status is exit 2.
 
-This repo's own `.oxlintrc.json` sets the same category and ignores the two copies of the hook helper that `graft init` writes
+This repo's own `.oxlintrc.json` sets the same category and rules and ignores the two copies of the hook helper that `graft init` writes
 (upstream's layout; the next `graft init` would undo an edit). A config of your own may be untracked (as for ruff); a
 symlink and every `extends` target must be tracked.
 

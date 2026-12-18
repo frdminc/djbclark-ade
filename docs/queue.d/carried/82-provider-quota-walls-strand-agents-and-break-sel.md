@@ -1,0 +1,6 @@
+---
+id: 82
+status: open
+order: 4
+---
+**Provider quota walls strand agents and break self-handoff** (operator 2026-11-20): a Pi agent on `xai-oauth/grok-4.7` hit `402 "Grok Build usage balance exhausted"` and entered `Status: error`, so it cannot run any turn — including `ade-self-session handoff` — and its handoff never completes. Observed on b0b47ad8 (former ADE lead) and c06e74fa (take-over-stuck); both had durable work, so the current lead archived them and wrote handoff records under `~/.local/state/djbclark-ade/self-session/`. Separately a `codex/gpt-6-astra` worker hit the ChatGPT usage limit, so the paseo-merge-ruling instruction edit (item 5) did NOT land and needs redoing on a working provider. Two gaps the lead should close: (a) a stuck predecessor's handoff has no operator-free path today — the successor cannot be launched by the self-session helper because that helper is same-provider/model only and the provider is dead (Carried 59), and no fallback switches a stuck Pi role to a live provider; (b) `ade-pi-stuck`/the supervisor should distinguish a provider 402 quota wall from other errors and name the provider, so a quota stop is not mistaken for a lost agent. Handoff records cite titles, not numbers (the peer renumbered its items 90–103 on pi-pool-freshness).

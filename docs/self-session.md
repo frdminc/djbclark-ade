@@ -89,7 +89,7 @@ performs it itself, including successor launch; no operator typing is required.
 Finish other writes/background jobs and prepare the briefing, then:
 
 ```
-bin/ade-self-session handoff --checkpoint /absolute/path/brief.md --quiesced [--predecessor AGENT_ID] [--provider PROVIDER/MODEL | --work-profile PROFILE | --auto-route] [--allow-scarce-pool] [--thinking LEVEL] [--title TEXT] [--role ROLE] [--goal TEXT] [--reason TEXT] [--worktree PATH ...]
+bin/ade-self-session handoff --checkpoint /absolute/path/brief.md --quiesced [--predecessor AGENT_ID] [--provider PROVIDER/MODEL | --work-profile PROFILE | --auto-route] [--scope-profile PROFILE] [--allow-scarce-pool] [--thinking LEVEL] [--title TEXT] [--role ROLE] [--goal TEXT] [--reason TEXT] [--worktree PATH ...] [--window-exception ID]
 ```
 
 `--quiesced` attests that other jobs/writes are finished. A running predecessor
@@ -148,7 +148,7 @@ cross-provider `X -> pi`) stay fail-closed (they remain on `--route-kind` /
 predecessor + catalog uses the `modeless-pi` (`source-modeless`) plan and verifies
 `AvailableModes == []` at accept and finish; live
 `provider ls` entries that expose non-placeholder display labels only admit
-providers in `paseo_yolo.YOLO_MODE_BY_PROVIDER` (`claude`, `codex`,
+providers in `paseo_yolo.YOLO_MODE_BY_PROVIDER` (`claude`, `claude-mit`, `codex`,
 `antigravity`, `copilot`) with exact native `AvailableModes` + `Mode` readback
 verified by `accept` and `finish`. A duplicate `handoff` call with a different `--provider` is refused
 (unless replacing a terminal `creation-refused` record after confirming no
@@ -198,8 +198,9 @@ same inheritance rule applies (`high` transfers cleanly between Claude and
 Antigravity; if the predecessor's level is unsupported by the target model,
 Paseo rejects it pre-create with `INVALID_THINKING_OPTION` -> `creation-refused`,
 which replays cleanly once `--thinking` is passed). The level is recorded in the
-transaction record as `thinking` and checked against live `Thinking` readback
-at `accept`/`finish` when concrete and reported; a duplicate call with a
+transaction record as `thinking` and checked strictly against live `Thinking` readback
+at `accept` when concrete and reported (at `finish`, after `accept` succeeded, a valid same-provider
+model/thinking switch is allowed and audited in `post_accept_model_change`); a duplicate call with a
 different explicit level is refused, never replayed. `compact` has no such option.
 
 ### C-id. The successor keeps the predecessor's title and chain labels (st-01, 2026-11-14)
@@ -292,7 +293,11 @@ anything else fails closed) whose concrete id equals the readback: Paseo resolve
 alias such as `opus` to `claude-opus-5-5` at launch. The gate re-resolves from the
 current config at verify time; the record's informational `resolved_model` (written at
 handoff when the launch model is an alias) is never read by it. If Claude moves an alias
-before `config/ade.toml` follows, finish blocks until the config catches up. It does not
+before `config/ade.toml` follows, `accept` blocks until the config catches up. Once `accept`
+(and any required first-turn verification) has succeeded, `finish` keeps all identity, provider,
+cwd, parent, permission, health, and unattended-mode checks strict, while allowing a live
+same-provider switch to another valid concrete model or thinking level and recording it under
+`post_accept_model_change` without mutating the original `model`/`thinking` fields (2026-12-07). It does not
 claim to prove semantic comprehension: the trusted successor explicitly attests
 that it read and accepts the briefing and scope.
 
@@ -302,9 +307,17 @@ The successor runs this once after `accept`; it does the waiting itself (2026-11
 bin/ade-self-session finish --record /absolute/state/handoff-PREDECESSOR_UUID.json [--stable S] [--wait-timeout S] [--poll S]
 ```
 
+The final progress line and the JSON `successor_location` report the local computer name,
+Paseo workspace name and ID, window name, and tab name. `finish` reads the exact successor
+from the running Paseo daemon, then resolves its workspace from the live registry. Paseo exposes
+the window as the workspace, so the names can be identical. If a required field cannot be
+verified, the location reads `unverified`. Re-run `finish` to refresh it without repeating the archive.
+
 Once the predecessor is archived, `finish` rebinds every active, unexpired `ade_claims` claim the predecessor owned to the successor (cl-succ, 2026-11-15): same claim id, a `history` line `rebound from <predecessor> by self-handoff <token>`, ids saved as `rebound_claims` in the record (a failure as `claims_rebind_error`; it never fails `finish`, and a re-run retries it). The rebind is `ade_claims.py successor-of` (docs/git-guard.md) and is refused unless the record is `archived` and names this agent as successor. `finish` also records the predecessor's active claim ids just before it archives (`predecessor_claims`, merged on every look, never shrunk; `finish` also scans the claims' own `history` for a plugin rebind away from the predecessor, so an archive done by someone else before `finish` ran, or a re-run after `archive-unknown`, is covered too). A claim in that list that is not the successor's afterwards was rebound to another agent created in its workspace by the ade-claim plugin (operator ruling Q4) between the archive and `finish`: `finish` does not take it back from that live agent and does not hide it, it lists it as `claims_not_rebound` (id, owner) in the record and the progress output; resolve it with that owner (release + new). Released, merged, expired or deleted claims are normal endings and not listed. Never `release` and re-`new` a claim after a self-handoff.
 
 **Multi-worktree / non-Git-parent claim ownership (`--worktree PATH`, 2026-11-29).** When a lead's cwd is a non-Git parent directory (`head: null`) managing multiple child git worktrees, pass repeatable `--worktree /abs/path` to `handoff` so ownership is audited before launching the successor: each path is canonicalized to its git worktree root via `ade_claims.find_workspace`, its HEAD and claim state (`owned-by-predecessor` or `unclaimed`) are recorded under `intended_worktrees`, any path with an active (unexpired) claim held by another owner (live or archived) **refuses** `handoff` fail-closed before creation, and `finish` re-checks each entry into `intended_worktrees_status` (`owned-by-successor`, `unclaimed`, or `conflict`; a reconciliation error is recorded separately as `intended_worktrees_error` without overwriting `claims_rebind_error`). Replacing a `creation-refused` record or running `retry` inherits the recorded `intended_worktrees` list and re-audits it. After `finish` confirms `status: archived`, distinguish three claim states: (1) `rebound_claims` non-empty — those claims are already yours (never `release` and re-`new`); (2) `claims_not_rebound` non-empty or an intended worktree in `conflict` — **STOP** and resolve with the listed owner before writing there; (3) `predecessor_claims` and `rebound_claims` both empty (or an intended worktree marked `unclaimed`, for example under a non-Git parent whose child worktrees had no prior registry entries) — this is **unclaimed, not a conflict** and does not require operator intervention: verify worktree paths, checkpoint SHAs, `ade_claims.py list`, and live peers, register exclusive claims via `ade_claims.py new`, and confirm by registry readback (stopping on any active unexpired claim held by another owner, live or archived).
+
+**Per-session context-window exception (`--window-exception ID`, 2026-12-05, issue #1301 part 2).** A Claude successor can start with a window above the 300000 default only through an exception the operator approved in a sudo-ask Allow dialog (`bin/ade-window-exception request`, then `approve`; [docs/context-hygiene.md](context-hygiene.md) section 2a). `handoff` refuses fail-closed, before creating anything, unless the id is approved, unexpired, unused (a `reserved` one counts as used: the single use is taken under the ledger lock before the launch and a failed launch needs a new request) and bound to the handing-off agent and the successor provider is Claude. It then adds `--env CLAUDE_CODE_AUTO_COMPACT_WINDOW=<window> --label ade.window_exception=ID` to `paseo agent run`, records `window_exception` on the handoff record, names the exception in the successor prompt and marks it consumed in the ledger (`~/.local/state/djbclark-ade/window-exceptions/ledger.jsonl`) once the successor exists (a ledger write failure is a warning in the record, never an undo of the handoff; `reconcile` of an ambiguous creation consumes the reserved exception for the recovered successor and retries a failed consume). A repeat of the same `handoff` command returns the existing record (the exception is checked only once a new launch is certain), and one whose existing record did not use that id is refused.
 
 **Pre-archive transcript capture (`transcript_capture`, 2026-11-29).** `finish` runs `ade_transcript_capture.capture_agent` as a **best-effort** step before archiving (and again on an archived re-run if an earlier capture failed or was missed). Capture is **never a retirement blocker**: if `transcript_capture.status == "error"`, `finish` still completes retirement (`status: "archived"`), records `recoverable: true` and the exact `recovery` command (including `PASEO_HOME=...` and `--store-dir ...` when non-default), and emits a non-fatal stderr warning. Capture is recoverable separately after archive because Paseo's `/ws` `fetch_agent_timeline_request` loads archived agents via `ensureAgentLoaded(..., { purpose: "history" })`, and `PaseoClient.get_agent_activity` automatically falls back from `/mcp/agents` HTTP 401 to authenticated `/ws` when `daemon.auth.password` is enabled and only `<PASEO_HOME>/local-credential` is available (reporting projected row count as `updateCount` to match MCP's unit in unlimited mode; in explicit `limit` mode the WS header reads `Showing N recent activities (limited to L)` and `updateCount` reports the shown count `<= L`, whereas MCP reports total rows).
 
@@ -613,14 +626,71 @@ Two steps of `finish` run after the archive is confirmed (and again on a re-run 
    ```bash
    ~/src/djbclark-ade/bin/ade-lead-of REPO [--json] [--allow-unverified]
    ~/src/djbclark-ade/bin/ade-lead-of set REPO AGENT_ID [--cwd DIR] [--offline] [--json]
-   ~/src/djbclark-ade/bin/ade-lead-of list [--json]
+   ~/src/djbclark-ade/bin/ade-lead-of list [--json] [--check]
+   ~/src/djbclark-ade/bin/ade-lead-of ensure REPO [--cwd DIR] [--dry-run] [--json]
    ```
+   `ensure` (operator ruling 2026-12-05, docs/archived-send-guard.md) is the default when the repo has no live lead: it
+   re-checks the recorded lead live under this same lock and, only when it is closed, archived or gone (and no live candidate
+   exists), opens and records a fresh top-level Hermes lead (`source: auto-open`). The launch settings and host allowlist
+   come from the repository's `[lead_launch]` in `config/ade.toml`. Both `ROUTING_POLICY` and the user overlay
+   (`~/.config/djbclark-ade/local.toml`) are ignored for this table so the bigmac-only policy has one authority. The local
+   guard uses the normalized OS hostname (`socket.gethostname()`) and ignores `ADE_LOCAL_HOST`. An unknown hostname
+   or a target outside `[lead_launch].hosts` fails closed, including in dry runs. Fleet ensure reports an existing live
+   owner or unexpired create/transfer fence before planning. For a new Hermes lead it asks the router for Hermes on the
+   allowed hosts and falls back to the local daemon when the local hostname is allowed. A Hermes self-handoff from a
+   disallowed host is refused, and a proposed fleet move to a disallowed host falls back to a local handoff. Once opened,
+   the lead is told its agent ID by a queued message, since Hermes sets no `PASEO_AGENT_ID`. Exit `0` means `opened` or a
+   successful `--dry-run`, `4` means the repo is already covered (`live`, `candidate`, or `enrolled`), and `1` means
+   `ensure` could not safely decide or open. Automation should read the `--json` `status` field. `list --check` adds
+   each lead's live state.
    Resolution checks the repo-keyed record first (following `ade_lead_succession` and confirming `Archived: false` via Paseo ->
    `verified: true`, exit `0`). When no live verified record exists, it discovers live non-worker candidates via structured
    metadata (`ade.repo` + lead labels, registered `LEAD` window in `ade_ws_names`), `ade.chain` + `cwd`, or `LEAD`/`MAIN`
    window display names — always returning `verified: false` (exit `3` for a single unverified fallback unless `--allow-unverified`
    is set, exit `1` for none or ambiguous multiple candidates, exit `2` for usage/validation error). Unverified guesses are
    never used to auto-redirect sends.
+3. **Dead repo leads (2026-12-05).** The guard above kept `repo-leads/djbclark-ade.json` naming an archived lead with no recorded
+   successor for two days while the real lead chain finished three handoffs (each `skipped-not-repo-lead`). The guard still protects
+   a live lead; a **dead** one is now replaced by `finish` (never by `link`, which has its own forced `--repo` path).
+   `Service.stale_repo_lead_to_replace` (`bin/ade_self_session.py`) requires all of, each read from Paseo at that moment:
+   a. the recorded lead, its resolved succession end, and every agent reachable from them through **any** readable
+      `handoff-<id>.json` of this home (any status or age: an unfinished, `archive-unknown` or over-an-hour-old record is not a
+      link for the succession readers, yet still hides a live agent) are confirmed `Archived: true` (`ade_lead_of.assess_repo_lead`
+      state `stale`; Paseo unreadable, an agent Paseo does not know, an unreadable handoff record, a missing `Archived` flag, a
+      chain over 64 hops or a cyclic ledger all keep the guard, fail closed);
+   b. the finishing record came from `handoff` (`identity.labels['ade.chain']` present; it only excludes records without an
+      identity block, such as operator links), its successor is `Archived: false`, neither successor nor predecessor (its own
+      `ade.retired` stamp ignored, since `finish` sets it) is a worker row (`ade.lead`, `slice`, parent agent, watcher role,
+      `ade.box` other than `LEAD`, internal), the successor's own `ade.repo` label or cwd (worktrees resolve to their main
+      checkout) names the same repo as the record, and the predecessor's names it or nothing. Window and tab names are human
+      labels and are never evidence;
+   c. no other live agent of the repo exists in `agent ls -g --background` (live rows only: `-a` adds every archived agent, 7 MB and 6 s on
+      2026-12-05) besides successor and predecessor, neither a lead-looking one (`discover_live_candidates`, a heuristic over
+      labels) nor **any** live non-worker top-level agent whose `ade.repo` label or cwd names the repo
+      (`ade_lead_of.live_rivals_in_repo`; a fresh lead that never handed off has no lead label, chain or registered window, and
+      must keep the record; a listed background row counts too; a failed listing counts as "unknown"): with a rival the operator
+      picks with `link --operator-attested`. The record only ever moves from the lead it names right now (compare-and-swap below),
+      never from an unrelated session; one the listing still does not show stays the residual risk.
+   Then `advance_repo_lead(..., takeover_of=<dead lead>)` swaps the record under the per-repo lock only if it still names exactly
+   that lead (compare-and-swap), with `source: "finish-stale-takeover"` and `replaced_lead: <dead lead>`; `record['repo_lead']` is
+   `{"status": "recorded", "source": "finish-stale-takeover", "replaced": "<dead lead>", ...}` and survives an idempotent re-run.
+   A refused takeover is the unchanged `skipped-not-repo-lead`.
+   **Detection without a finish:** `bin/ade-lead-of check [REPO ...] [--json]` is read-only and classes every recorded repo lead as
+   `live`, `stale`, `missing` (Paseo does not know the agent), `unknown` or `error`; exit `4` when any record is stale or missing,
+   `3` when only unverifiable, `0` when all are live. A stale row prints the remedy (with the single live candidate when there is one):
+   `ade-self-session link --predecessor DEAD --successor NEW --operator-attested --repo REPO`. `check --notify` hermes-pings a record
+   only when it is really stale: state `stale` (lead and every handoff successor proven archived) **and** a live lead-looking
+   candidate of the repo exists that the record does not name. Never a `missing` lead (Paseo cannot resolve it: it can be a role
+   held on another host) and never a repo with no live lead (an idle repo whose last lead archived itself); both stay visible in
+   plain `check`. One ping per (repo, recorded lead): at most 3 pings per run; ledger `<state-dir>/repo-lead-stale-notices.json`,
+   rewritten after each delivered ping and dropped only on a positive `live` row, or when the record is gone on a run over every
+   record, so an outage or a run limited to some repos never causes repeats. A ledger that cannot be written (a symlink, an
+   OSError) stops the pings of that run and exits `1`, so the sweep logs a failure instead of repeating the same pings every five
+   minutes. `--dry-run` writes and sends nothing; exit `0` unless a ping or the ledger failed. The single live candidate is named
+   in the remedy only for a proven-dead lead, and the operator verifies it first. It is the fourth step of `bin/ade-agent-sweep`
+   ([scheduling.md](scheduling.md)): notify-only, it never writes a repo-lead record.
+   Not done, on purpose: no check in `accept` (it would add Paseo calls to every handoff acceptance; the five-minute sweep gives
+   the early signal), and a `missing` lead is reported but never auto-replaced.
 
 ### C0d. Instruction-file SHA-256 digest (`instruction_digest`, Issue #1106)
 
@@ -871,13 +941,14 @@ action before ending its turn:
 1. **Caller & standing-watcher guard.** Resolves the caller's full lowercase UUID
    from `$PASEO_AGENT_ID` (or `--self ID` for testing). When `$PASEO_AGENT_ID` is
    unset inside a bound Herdr agent pane (`$HERDR_PANE_ID` set; added 2026-11-29),
-   resolves the pane's `terminal_id` via `herdr agent list --json` and looks up
+   resolves the pane's `terminal_id` via `herdr agent list` and looks up
    a single live non-archived Paseo binding via
    `paseo ls -g --label ade.herdr-terminal=<terminal_id> --json` matching the
    expected provider (`herdr-pi` or `herdr-generic`), failing closed with exit 4
    if Herdr lookup fails, the pane is a plain shell, or zero/multiple bindings
    exist (never creates a binding and never guesses; `sweep --all` from a plain
-   Herdr operator shell keeps working without a binding). Verifies the caller via
+   Herdr operator shell keeps working without a binding; fixed 2026-12-05: the lookup is plain `herdr agent list`, since herdr
+   0.9.5 exits 2 on `--json`, and the bare Herdr session binds its pane first with `bin/xmsg herdr-bind --self`). Verifies the caller via
    `paseo agent inspect <self> --json`, and refuses if missing, invalid, already
    archived, or if the caller holds the registered standing watch/unstick role
    (`bin/load-watch watcher show --json`, mirroring `skills/loose/SKILL.md` Rule 4).
@@ -905,7 +976,7 @@ action before ending its turn:
    `${ADE_ARCHIVE_REQUEST_DIR:-~/.local/state/djbclark-ade/archive-requests}/<self-id>.json`
    (`agent_id`, `target_id`, `target_kind`, `request_id`, `reason`,
    `requested_at`, `home`, `status`), then sends the request via
-   `paseo send --json --no-wait -- <target> "<message>"` (no `--behavior`),
+   `paseo send --json --no-wait --behavior queue -- <target> "<message>"`,
    asking the target to archive `<self-id>` without `--force` once idle with no
    pending permissions and ending `Please reply: ack <self-id> <request-id>`.
    End the turn immediately afterwards so the session goes idle.
@@ -1021,6 +1092,61 @@ bin/ade-self-session lifecycle --work-profile <done|external_waits|coordination|
   [--non-top-level] [--provider PROVIDER[/MODEL]] [--thinking LEVEL] [--role ROLE] [--cwd DIR] [--record-decision]
 ```
 
-1. **Pre-compaction cost/quality decision (`bin/ade_lifecycle.py`):** compares actual context utilization/headroom (auto-probed via `bin/context-watch --json` when omitted, with provider-specific active-transcript fallbacks for Antigravity and Pi/OpenCode sessions and fail-closed `unknown` when a transcript or model ceiling cannot be verified), expected next-work growth, compaction cost (~150k tokens) against cold-start + checkpoint + working-knowledge transfer cost, active transactions, and standing roles (`load-watch watcher show --json` with disk/chain fail-closed verification and merged disk/chain `ade.role`). `~81%` is an illustrative usual transfer zone for durable external-wait tails, not an unconditional cutoff: fresh successors (`< 60%`), active in-flight transactions below the wall (`< 88%`), deep `complex_code` working knowledge below the wall, and unavailable/stale/below-floor successor pools stay in-session (`keep_working`, or `compact` at `>= 88%` wall). When context utilization cannot be measured (`context.pct` is `null`, `compaction_risk: "unknown"`), top-level sessions that do not select `finish_archive` (including `done` sessions blocked by a standing role or unreadable claims) return the distinct `keep_working_context_unknown` decision (rather than `keep_working`) so callers never report an unmeasured session as verified-healthy. Standing roles and unreadable `ade_claims` never receive `finish_archive`.
+1. **Pre-compaction cost/quality decision (`bin/ade_lifecycle.py`):** compares actual context utilization/headroom (auto-probed via `bin/context-watch --json` when omitted, with provider-specific context readers for Codex, Antigravity, and Pi/OpenCode; Codex prefers its active rollout to recognize compaction, then uses an available native used/window pair from Paseo if the rollout is absent, and an input-only reading has unknown utilization without an explicit ceiling), expected next-work growth, compaction cost (~150k tokens) against cold-start + checkpoint + working-knowledge transfer cost, active transactions, and standing roles (`load-watch watcher show --json` with disk/chain fail-closed verification and merged disk/chain `ade.role`). `~81%` is an illustrative usual transfer zone for durable external-wait tails, not an unconditional cutoff: fresh successors (`< 60%`), active in-flight transactions below the wall (`< 88%`), deep `complex_code` working knowledge below the wall, and unavailable/stale/below-floor successor pools stay in-session (`keep_working`, or `compact` at `>= 88%` wall). When context utilization cannot be measured (`context.pct` is `null`, `compaction_risk: "unknown"`), top-level sessions that do not select `finish_archive` (including `done` sessions blocked by a standing role or unreadable claims) return the distinct `keep_working_context_unknown` decision (rather than `keep_working`) so callers never report an unmeasured session as verified-healthy. Standing roles and unreadable `ade_claims` never receive `finish_archive`.
 2. **Per-handoff route & effective router floor:** passing `--work-profile <PROFILE>` (or `--auto-route`) to `bin/ade-self-session handoff` evaluates eligible pools via `bin/route_agent.py plan --json` against each pool's **effective router floor** (`max(default_floor=15%, reserve_floor, plenty_min, estimate_floor, repo_scope_floor)` — surfacing why e.g. `codex` at 20% remaining is below its `estimate_floor(codex:judgment)=25%` even while above `aiuse`'s 5% display floor). Cheaper qualified leads are preferred for `external_waits`/`coordination`; `complex_code`/`security_review` escalate to `judgment`; frontier models (`astra`, `fable`) are never automatically selected or inherited on handoff (explicit `--provider PROVIDER/MODEL` is required); unattended mode is verified via `mode_plan` (keeping non-Pi -> Pi cross-provider handoffs blocked unless explicitly requested); and `lifecycle_routing` is recorded on the handoff transaction (and `--record-decision` appends an atomic `0600` `O_NOFOLLOW` JSONL line with 1 MiB tail rotation to `<state-dir>/lifecycle-decisions.jsonl`).
 3. **Canonical YAML `goal:` serialization & validation:** `claude/hooks/handoff-tools/session_log.py` serializes frontmatter with `width=10000` for single-line scalars and YAML `|` block scalars for multiline strings so long or multiline `goal:` values never wrap into multiline unquoted plain scalars, and `bin/ade_handoff_verify.py` rejects multiline unquoted `goal:` scalars (while accepting YAML `>` / `|` block scalars including indent-before-chomp headers like `>2-` and balanced internal quotes) to align with `bin/ade_self_session.py:checkpoint_frontmatter_goal`.
+
+### Routing scope and scope changes
+
+Give `handoff` both the remaining `--work-profile` and a `--scope-profile` based on the whole checkpoint. A brief can have
+an `external_waits` tail inside a `complex_code` research or architecture session. The router uses the more demanding
+profile. A structured top-level `ade.box=LEAD` or recognized lead role keeps judgment routing and high effort where the
+target exposes an effort setting. On older briefs, a research, architecture, implementation plan, or migration plan
+signal in both a checkpoint heading outside fenced examples and the predecessor's live tab title also raises the floor. Title evidence cannot
+assign a lead role or lower the floor. Scope validation binds the routing decision to the checkpoint's preserved bytes.
+
+The successor reviews the entire checkpoint and includes the declared `scope_profile` in its acknowledgement when the
+transaction records an `attested_scope_profile`. If the scope cannot be attested, preserve the predecessor and report the
+disagreement. Protected routes require confirmed high effort at acceptance or a verified modeless Pi plan. An automatic
+replacement reroutes with the prior scope floor. A changed checkpoint requires a fresh `--scope-profile` if the prior
+attempt attested one. Replaying a pending attempt with a different work profile is refused.
+
+When a later request expands the work, check the active handoff before starting the expanded work.
+
+```sh
+bin/ade-self-session check-scope --record /absolute/path/handoff-PREDECESSOR_UUID.json --work-profile complex_code
+```
+
+`scope-ok` exits 0. `scope-upgrade-required` exits 1 and supplies `recommended_handoff_args` for routing the expanded
+scope. `scope-unverified` exits 1 when automatic-route evidence or required effort readback is missing. The check is read-only and uses live
+successor model and effort readback. A successor already verified at judgment and high effort can accept work at that
+level without a second handoff.
+
+### H.1 Delegating from a Herdr pane (2026-12-05)
+
+A Herdr-hosted session has no `$PASEO_AGENT_ID`, so it cannot be a Paseo lead until its pane has a Paseo binding. To hand work
+to a new Paseo tab: `route_agent.py plan ... --cwd ~/src/REPO` (no `--lead`; in a Herdr pane it emits `--lead <your pane id>`, as does
+`--lead none` or `herdr`), then run the `Choice.dispatch` line as printed. `ade-worker-run --lead herdr|none|<pane id>` (another pane's id needs `--on-behalf-of-lead`) binds the pane to
+its Paseo agent through `bin/xmsg herdr-bind --pane <pane> --json` (`bin/ade_herdr_lead.py`; reuses a live `herdr-pi` /
+`herdr-generic` binding, creates one when the pane runs a detected agent, never for a plain shell) and launches with that
+agent id as `ade.lead`, so worker reports and acks reach the pane through the binding. Fails closed (exit 1, nothing launched)
+when `$HERDR_PANE_ID` is unset, the bind fails or returns no agent id. Inside a Paseo agent (`$PASEO_AGENT_ID` set), `herdr`,
+`none` and that session's own `$HERDR_PANE_ID` all mean the agent itself: its own id, no binding, with or without
+`--on-behalf-of-lead`; only a different pane id is bound. `rename-main` still takes a full id. Finishing: `bin/ade-request-archive` resolves the same binding.
+
+## J. Fenced cross-host headless lead migration (Phase 2D, 2026-12-09)
+
+Headless repo leads can relocate across enrolled fleet hosts (`bigmac`, `vps-hub`, `mac`) at natural boundaries (`bin/ade-lead-of ensure` and `bin/ade-self-session handoff`) using single-epoch `ADE_FLEET_LEADS_V1` CAS authority (see [`docs/fleet-load-distribution.md`](fleet-load-distribution.md) §XII.E). Human-opened unlabeled chats and hardware-bound repos with `.ade/fleet.toml` `lead_host = "local"` always stay local.
+
+```sh
+# Opt in as a headless lead and allow fleet host placement on handoff
+bin/ade-self-session handoff --checkpoint FILE --quiesced --headless --migrate-host auto
+
+# Step 3 recovery if the remote successor fails to accept before fence_deadline_ms (120 s)
+bin/ade-self-session rollback-fleet --record /abs/state/handoff-PREDECESSOR_UUID.json
+```
+
+1. **Step 0 preflight & artifact staging (`--migrate-host auto`).** Checks explicit `ade.lead_mode=headless` opt-in, `.ade/fleet.toml` `lead_host`, clean git worktree, empty stash, clean/pushed submodules, zero unpushed commits (including detached `HEAD`), zero active local `ade_claims`, and zero in-flight workers or unacked `.done` markers. Any blocker degrades cleanly to a normal local handoff (`fleet_migration.outcome: "local_fallback"`). When another headless host is selected via `ade_fleet_router.select_host_for_slice(kind="lead", ...)`, the checkpoint, Tier-1 `SESSION_LOG.md` (`/baton`), and transaction record are staged and SHA-256 verified on the destination host with destination-valid paths before fencing the predecessor; staging failure likewise falls back cleanly to a local handoff without fencing.
+2. **Step 1 fence & standby spawn.** `begin_lead_transfer()` CAS-transitions `ADE_FLEET_LEADS_V1` from `active(E, owner=P)` to `transferring(E, candidate={target_host, target_server_id, attempt_id, fence_deadline_ms: now+120s})`. While `transferring`, `bin/ade-paseo-guard` / `bin/ade_send_guard.py` refuses external sends to `P` (`exit 4`). The successor `S` is spawned in standby on `--host <target_server_id>` with destination-valid checkpoint/record/ack paths, `ade.lead_mode=headless`, and `ade.predecessor_server`.
+3. **Step 2 atomic `accept` & Step 3 cross-host `finish` / `rollback-fleet`.** `S` runs `bin/ade-self-session accept` on its own host, executing the sole atomic NATS CAS `transferring(E, attempt_id) -> active(E+1, owner=S, predecessor=P)`. Once committed, `bin/ade-self-session finish` on `S`'s host verifies `S` locally and retires `P` on `P`'s daemon via `--host <predecessor_server_id>` (if `P`'s host is temporarily unreachable across a network blip after `S`'s commit, `finish` records `predecessor_retirement: "deferred_to_predecessor_reconciler"` so `P`'s own host reconciler archives `P` locally). If `S` never commits before `fence_deadline_ms`, `P` runs `bin/ade-self-session rollback-fleet --record FILE`, which CAS-bumps `epoch` to `E+1` (`status: "predecessor-restored"`), permanently fencing any late `S` whose `accept` then fails closed.
+

@@ -11,6 +11,8 @@ USAGE
                               own excludes); run no linter
   ade-lint --list --null      the same, each line ended by NUL instead of a newline (a file name may hold a newline)
   ade-lint --lang python      only that language (repeatable)
+  ade-lint --lang paseo       check recognizable Paseo sends for an explicit behavior
+  ade-lint --strict-workflows fail on qualifying zizmor workflow findings
   ade-lint --skip swift       every language except that one (repeatable); for a runner without its tool
 
 A language runs only when the repo has tracked files for it. Each language is discovered from its
@@ -45,7 +47,8 @@ def language_names() -> list[str]:
     return sorted(p.stem.removeprefix("lang_") for p in (LIB / "ade_lint").glob("lang_*.py"))
 
 
-def run_language(name: str, root: Path, tracked: list[str], list_only: bool, end: str = "\n") -> int:
+def run_language(name: str, root: Path, tracked: list[str], list_only: bool, end: str = "\n",
+                 *, strict_workflows: bool = False) -> int:
     try:
         module = importlib.import_module(f"ade_lint.lang_{name}")
         files = module.select(root, tracked)
@@ -56,7 +59,8 @@ def run_language(name: str, root: Path, tracked: list[str], list_only: bool, end
         if not files:
             print(f"ade-lint: {name}: no files", file=sys.stderr, flush=True)
             return core.CLEAN
-        result = module.check(root, files)
+        check_options = {"strict_workflows": True} if name == "actionlint" and strict_workflows else {}
+        result = module.check(root, files, **check_options)
         checked: int | None = len(files)
         if isinstance(result, core.Checked):
             result, checked = result
@@ -89,6 +93,8 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--lang", action="append", metavar="NAME", help="check only this language (repeatable)")
     parser.add_argument("--skip", action="append", metavar="NAME",
                         help="leave this language out (repeatable); for a CI runner that lacks its tool")
+    parser.add_argument("--strict-workflows", action="store_true",
+                        help="gate zizmor findings at medium severity and confidence or higher")
     parser.add_argument("--list", action="store_true", help="print the files per language and run no linter")
     parser.add_argument("--null", action="store_true", help="with --list: end each line with NUL, not a newline")
     args = parser.parse_args(argv)
@@ -98,7 +104,7 @@ def main(argv: list[str]) -> int:
     if not known:
         print(f"ade-lint: no language module in {LIB / 'ade_lint'}", file=sys.stderr)
         return core.FAILED
-    wanted = args.lang or known
+    wanted = args.lang or [name for name in known if name != "paseo"]
     unknown = sorted((set(wanted) | set(args.skip or [])) - set(known))
     if unknown:
         print(f"ade-lint: unknown language: {', '.join(unknown)} (known: {', '.join(known)})", file=sys.stderr)
@@ -120,7 +126,8 @@ def main(argv: list[str]) -> int:
     skipped = sorted(set(args.skip or []) & set(wanted))
     if skipped and not args.list:
         print(f"ade-lint: skipped (--skip): {', '.join(skipped)}", file=sys.stderr, flush=True)
-    return max((run_language(name, root, tracked, args.list, end) for name in known
+    return max((run_language(name, root, tracked, args.list, end, strict_workflows=args.strict_workflows)
+                for name in known
                 if name in wanted and name not in skipped), default=core.CLEAN)
 
 

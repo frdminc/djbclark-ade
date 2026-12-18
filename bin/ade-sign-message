@@ -1,0 +1,52 @@
+#!/usr/bin/env python3
+"""ade-sign-message — sign an item-24 agent message envelope (docs/signed-agent-message.md).
+
+Reads strict UTF-8 envelope fields JSON (`{"to": {"id": "..."}, "payload": ...}`) from stdin and
+writes a signed v1 envelope JSON object to stdout. Refuses to run when --key-id is not registered
+or when no private key is supplied via environment (sudo-secretspec run) or a 0600 key file.
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ade_sign
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="ade-sign-message", description=__doc__)
+    p.add_argument("--key-id", required=True, help="Registered key_id to sign with")
+    p.add_argument("--exp", type=int, default=None, help="Validity window in seconds")
+    p.add_argument("--kind", choices=ade_sign.ALLOWED_KINDS, default=None, help="Message kind: live or report")
+    p.add_argument(
+        "--private-key-env",
+        default="ADE_SIGN_PRIVATE_KEY_PEM",
+        help="Environment variable holding Ed25519 PKCS8 PEM (default: ADE_SIGN_PRIVATE_KEY_PEM)",
+    )
+    p.add_argument(
+        "--private-key-file",
+        type=Path,
+        default=None,
+        help="Path to 0600 non-symlink Ed25519 PKCS8 PEM (e.g. cloud ephemeral key in /dev/shm)",
+    )
+    a = p.parse_args(argv)
+    try:
+        raw = ade_sign.read_bounded_stdin()
+        signed = ade_sign.sign_message(
+            raw,
+            key_id=a.key_id,
+            exp_seconds=a.exp,
+            kind=a.kind,
+            private_key_env=a.private_key_env,
+            private_key_file=a.private_key_file,
+        )
+        return ade_sign.emit_json(signed, 0)
+    except ade_sign.SignError as exc:
+        return ade_sign.emit_json({"ok": False, "failure_class": exc.failure_class, "reason": exc.message}, 1)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

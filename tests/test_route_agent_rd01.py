@@ -46,7 +46,7 @@ def _unset(env):
 def _run(*argv, env=None):
     """Run `route_agent.main(argv)` on the idle quota fixture; return (exit code, stdout, stderr)."""
     out, err = io.StringIO(), io.StringIO()
-    env = {"PASEO_AGENT_ID": ""} if env is None else env
+    env = {"PASEO_AGENT_ID": "", "ADE_FLEET_ENABLED": "0"} if env is None else {"ADE_FLEET_ENABLED": "0", **env}
     with mock.patch.object(r, "load_snapshot", return_value=(IDLE, 60.0)), \
             mock.patch.object(r, "operator_disabled", return_value=set()), \
             mock.patch.dict("os.environ", {k: v for k, v in env.items() if v is not None}), \
@@ -78,18 +78,23 @@ def test_every_kind_dispatches_through_ade_worker_run():
         assert argv[0] == LAUNCHER and not argv[0].startswith("~"), s["dispatch"]
         assert argv[1:5] == ["--lead", LEAD, "--slice", f"s{i}"], s["dispatch"]
         assert argv[5:7] == ["--cwd", WINDOW]
-        assert argv[7] == "--" and argv[8] == "--provider", s["dispatch"]
+        if s["kind"] == "frontier":
+            assert argv[7:9] == ["--reservation", "<reservation>"], s["dispatch"]
+            assert argv[9] == "--" and argv[10] == "--provider", s["dispatch"]
+            assert any("no --reservation" in w for w in s["dispatch_warnings"])
+        else:
+            assert argv[7] == "--" and argv[8] == "--provider", s["dispatch"]
+            assert s["dispatch_warnings"] == []
         assert argv[-1] == "--no-wait"
-        assert "paseo" not in argv and "run" not in argv[:8]
-        assert s["dispatch_warnings"] == []
+        assert "paseo" not in argv and "run" not in argv[:10]
 
 
 def test_a_complete_placement_has_no_warning_and_no_bare_paseo_run():
     slices, err = _slices("plan", "--kinds", "frontier", "--slice", "review", "--lead", LEAD, "--cwd", WINDOW,
-                          "--window-middle", "tendcf-review", "--worker-repo", "tendcf")
+                          "--window-middle", "tendcf-review", "--worker-repo", "tendcf", "--reservation", "fr-bound-1")
     d = slices[0]["dispatch"]
     assert d.startswith(f"{LAUNCHER} --lead {LEAD} --slice review --window-middle tendcf-review --repo tendcf "
-                        "--cwd /Users/x/src/repo -- --provider ")
+                        "--cwd /Users/x/src/repo --reservation fr-bound-1 -- --provider ")
     assert not d.startswith("paseo run")
     assert slices[0]["dispatch_warnings"] == []
     assert "WARNING: slice" not in err
@@ -98,10 +103,10 @@ def test_a_complete_placement_has_no_warning_and_no_bare_paseo_run():
 def test_missing_placement_warns_in_json_and_on_stderr_and_keeps_placeholders():
     slices, err = _slices("plan", "--kinds", "frontier")
     s = slices[0]
-    assert s["dispatch"].startswith(f"{LAUNCHER} --lead '<lead>' --slice '<slice>' -- --provider ")
+    assert s["dispatch"].startswith(f"{LAUNCHER} --lead '<lead>' --slice '<slice>' --reservation '<reservation>' -- --provider ")
     assert not s["dispatch"].startswith("paseo run")
     joined = " ".join(s["dispatch_warnings"])
-    assert "no lead id" in joined and "no slice name" in joined and "no --cwd" in joined
+    assert "no lead id" in joined and "no slice name" in joined and "no --cwd" in joined and "no --reservation" in joined
     for w in s["dispatch_warnings"]:
         assert f"WARNING: slice 1 (frontier): {w}" in err
 
@@ -131,7 +136,11 @@ def test_old_json_keys_are_unchanged_and_the_new_key_is_additive():
     slices, _ = _slices("plan", "--kinds", "code,research", "--slice", "a", "--slice", "b", "--lead", LEAD, "--cwd", "/w")
     for s in slices:
         assert OLD_KEYS <= set(s)
-        assert set(s) - OLD_KEYS == {"dispatch_warnings", "skipped", "barred", "model_note"}
+        assert set(s) - OLD_KEYS == {
+            "dispatch_warnings", "skipped", "barred", "model_note",
+            "target_host", "target_server_id", "host_tier", "host_reason", "host_candidates_rejected",
+            "deferred",  # Dispatch consumers can tell when fleet load requires the slice to wait.
+        }
         assert s["service"] and s["agent"] and s["model"] is not None and isinstance(s["why"], str)
 
 

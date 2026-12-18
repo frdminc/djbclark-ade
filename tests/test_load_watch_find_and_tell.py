@@ -142,7 +142,7 @@ def test_a_sustained_spike_is_attributed_by_cwd_and_told_by_paseo_send(tmp_path,
     assert r["cores"] == pytest.approx(3.2)
     to_a = [s for s in m.sent() if s[-2] == "aaaaaaaa-1111"]
     assert len(to_a) == 1
-    assert to_a[0][:6] == ["send", "--no-wait", "--json", "--behavior", "steer", "--"]
+    assert to_a[0][:6] == ["send", "--no-wait", "--json", "--behavior", "queue", "--"]
     assert r["id"] in to_a[0][-1] and r["brief"] in to_a[0][-1]
     assert Path(r["brief"]).exists() and "ade-build" in Path(r["brief"]).read_text()
     assert "told it" in m.pinged()
@@ -156,6 +156,16 @@ def test_a_sustained_spike_is_attributed_by_cwd_and_told_by_paseo_send(tmp_path,
     assert any("did not guess" in t for t in to_w)                      # the watcher hears it too
     assert any("load-watch " + r["id"] in t for t in to_w)              # and the incident
     assert all("As the load watcher" in t for t in to_w)                # with the instruction itself (R2-11)
+
+
+def test_same_watcher_and_offender_get_one_admitted_incident_notice(tmp_path, monkeypatch):
+    m = Spike(tmp_path, monkeypatch, send_status="queued")
+    m.lw.save_watcher({"channel": "paseo", "target": "aaaaaaaa-1111"})
+    m.spike()
+    incident = m.incidents()[0]
+    matching = [argv for argv in m.sent() if argv[-2] == incident["agent_id"] and incident["id"] in argv[-1]]
+    assert len(matching) == 1
+    assert incident["delivery"] == "queued" and incident["relayed"] is False
 
 
 def test_a_queued_send_is_logged_not_delivered_and_offers_the_fixer(tmp_path, monkeypatch):

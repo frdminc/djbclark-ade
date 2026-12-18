@@ -174,17 +174,41 @@ def test_without_auto_rerun_the_verdict_is_immediate_and_real_failures_are_uncha
     assert api.posts == [] and real.posts == []
 
 
-@pytest.mark.parametrize("status,reason", [
-    ("QUEUED", "timeout_queued_runner_capacity"), ("WAITING", "timeout_queued_runner_capacity"),
-    ("IN_PROGRESS", "timeout"), ("COMPLETED", "timeout")])
-def test_a_queued_only_timeout_says_so(status, reason):
+@pytest.mark.parametrize("status,conclusion,expected", [
+    ("QUEUED", "", ("timeout_queued_runner_capacity", "runner_queue")),
+    ("WAITING", "", ("timeout_queued_runner_capacity", "runner_queue")),
+    ("IN_PROGRESS", "", ("timeout", "checks_in_progress")),
+    ("COMPLETED", "SUCCESS", ("timeout", "unknown")),
+    ("UNRECOGNIZED", "", ("timeout", "unknown")),
+])
+def test_timeout_observes_checks_without_changing_legacy_reason(status, conclusion, expected):
     log = []
-    assert wait._timeout_reason("checks", _pr(status, "SUCCESS"), log.append) == reason
-    assert bool(log) is (reason != "timeout")
+    assert wait._timeout_details("checks", _pr(status, conclusion), log.append) == expected
+    assert bool(log) is (expected[0] != "timeout")
+
+
+@pytest.mark.parametrize("head", [OLD, "", "x" * 40, "head\nextra"])
+def test_active_observation_requires_a_valid_snapshot_head(head):
+    pr = {**_pr("IN_PROGRESS"), "headRefOid": head}
+    expected = "checks_in_progress" if head == OLD else "unknown"
+    assert wait._timeout_details("checks", pr, lambda _: None) == ("timeout", expected)
+
+
+def test_adversary_marker_must_be_the_only_pending_status_context():
+    marker = {"__typename": "StatusContext", "context": "adversary-marker", "state": "PENDING"}
+    pr = _pr("COMPLETED", "SUCCESS")
+    pr["statusCheckRollup"].append(marker)
+    assert wait._timeout_details("checks", pr, lambda _: None) == ("timeout", "adversary_marker_pending")
+
+    pr["statusCheckRollup"].append({"__typename": "StatusContext", "context": "other", "state": "EXPECTED"})
+    assert wait._timeout_details("checks", pr, lambda _: None) == ("timeout", "unknown")
+
+    pr["statusCheckRollup"] = [{"__typename": "CheckRun", "name": "adversary-marker", "status": "QUEUED"}]
+    assert wait._timeout_details("checks", pr, lambda _: None) == ("timeout_queued_runner_capacity", "runner_queue")
 
 
 def test_review_waits_keep_the_plain_timeout():
-    assert wait._timeout_reason("review", _pr("QUEUED"), lambda m: None) == "timeout"
+    assert wait._timeout_details("review", _pr("QUEUED"), lambda _: None) == ("timeout", None)
 
 
 def test_mixed_failed_and_queued_checks_keep_plain_timeout():
@@ -198,7 +222,7 @@ def test_mixed_failed_and_queued_checks_keep_plain_timeout():
         ],
     }
     log = []
-    assert wait._timeout_reason("checks", pr, log.append) == "timeout"
+    assert wait._timeout_details("checks", pr, log.append) == ("timeout", "unknown")
     assert log == []
 
 

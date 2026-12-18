@@ -1,0 +1,2 @@
+### Fixed
+- `bin/ade-self-session finish` now allows a live same-provider model or thinking switch that occurred after `accept` succeeded (recording it in `post_accept_model_change` without mutating `model`/`thinking`, and clearing any prior `finish` readback `native_error`), while keeping `accept` strict and keeping all provider, cwd, parent, archive, permission, health, valid-model, and unattended-mode checks strict at `finish` (#1393).

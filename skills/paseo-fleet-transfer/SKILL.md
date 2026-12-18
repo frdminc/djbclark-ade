@@ -14,6 +14,14 @@ transfer.
 
 ## Phase 1 — Provision destination parity
 
+- Before copying or importing, run `ade-host-parity --expect-server SERVER_ID`
+  on the destination as the Paseo user. Run it from the destination Paseo
+  environment on macOS and pass `--claude-config-dir` for every named Claude
+  profile being moved. The check confirms the Linux daemon process's PATH.
+  Save its JSON privately, require exit 0, and pass the report to
+  `ade-tell-all-local transfer-plan --dest-parity-report PATH`. A report is
+  valid for 15 minutes and binds to one destination server ID. Repair any
+  finding and rerun before import.
 - Deploy the matching Paseo fork and plugins. On NixOS, check the
   `services.paseo` configuration and verify agent processes land in
   `agents.slice`. Install Pi and the providers used by the source chains.
@@ -38,7 +46,7 @@ transfer.
 
 ## Phase 2 — Classify and quiesce the source
 
-1. Inventory source agents with `paseo ls -g --json`. Exclude Herald helpers
+1. Inventory agents on the explicit source daemon with `paseo agent ls -g --json`. Exclude Herald helpers
    identified by `herald.role=summarizer` or the exact title `Herald summary`.
    Use structured roles, reporting links and workspace boxes to classify
    quiet sets, active chains and closed finished workers.

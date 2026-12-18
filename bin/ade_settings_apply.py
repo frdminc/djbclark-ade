@@ -24,7 +24,13 @@ Only ADE-owned parts are applied (operator ruling 2026-11-15, queue "st-apply"):
   R3. dry-run by default (key-path diff, never values). ``--apply`` copies the live file to
       ``settings.json.bak-<UTC stamp>`` (mode kept), then writes a temp file beside and ``os.replace``s it onto the
       realpath. It refuses (exit 1, nothing written) if any live key path would disappear, except exactly the
-      ``/env/NAME`` paths that R2b removed (named with ``--allow-env-remove`` and reported by ``merge``).
+      ``/env/NAME`` paths that R2b removed (named with ``--allow-env-remove`` and reported by ``merge``), and exactly
+      the ``/modelSettings/<model>/autoCompactWindow`` paths that R2c rewrote.
+  R2c. ``modelSettings[<model>].autoCompactWindow`` of exactly ``"auto"`` is rewritten to the ADE window (the template's entry
+      for that model, else the template's top-level ``autoCompactWindow``, 300000). Claude Code saves ``"auto"`` itself (the
+      one-time "Autocompact now defaults to 400k tokens" prompt, ``/autocompact auto``) and a per-model value beats the
+      top-level key, so ``auto`` silently turns the 300k window into the model's 400k default (2026-12-05, issue #1301).
+      Any other live value (a number saved with ``/autocompact 500k``) is a deliberate choice and stays untouched.
 
 Exit 0 ok (including "nothing to do"), 1 refused, 2 usage or unreadable input. The whole live file is read, but no value is printed
 except the `/sandbox` block a dry-run would add; `--render-template` refuses a secret-shaped key or value (key paths only in the message).
@@ -144,8 +150,17 @@ def secret_paths(d, p="") -> list:
     return out
 
 
+def ade_window(tmpl: dict, model: str):
+    """The ADE auto-compact window for a model: the template's per-model entry, else its top-level value, else None."""
+    ent = (tmpl.get("modelSettings") or {}).get(model)
+    for v in (ent.get("autoCompactWindow") if isinstance(ent, dict) else None, tmpl.get("autoCompactWindow")):
+        if isinstance(v, int) and not isinstance(v, bool) and v > 0:
+            return v
+    return None
+
+
 def merge(live: dict, tmpl: dict, home: str, roots=None, allow_env_add: Iterable[str] = (),
-          allow_env_remove: Iterable[str] = (), removed: list | None = None):
+          allow_env_remove: Iterable[str] = (), removed: list | None = None, rewritten: list | None = None):
     """Return (merged, added, not_applied): added/not_applied are lists of key-path strings.
 
     allow_env_add names env keys that may be added (in the template, absent from live, also when live has no env block);
@@ -153,7 +168,9 @@ def merge(live: dict, tmpl: dict, home: str, roots=None, allow_env_add: Iterable
     auto-adding or dropping an env key is exactly the adversary A1 concern ADD_ABSENT avoids, so each is a narrow,
     caller-named opt-in (mirrors codex-env-policy-apply --allow-set-keys). A removal is also appended to ``added`` as
     a path string, and its path is appended to ``removed`` when a list is given, so the caller can exempt exactly
-    those paths from the "live key would disappear" refusal. Values are never changed or reported.
+    those paths from the "live key would disappear" refusal. Values are never changed or reported, with one exception
+    (R2c): a live ``modelSettings[<model>].autoCompactWindow`` or top-level ``autoCompactWindow`` of exactly ``"auto"``
+    becomes the ADE window, and its path is appended to ``rewritten`` when a list is given (the caller exempts it from the same refusal).
     """
     allow_add, allow_remove = frozenset(allow_env_add), frozenset(allow_env_remove)
     roots = default_roots(home) if roots is None else roots
@@ -226,6 +243,28 @@ def merge(live: dict, tmpl: dict, home: str, roots=None, allow_env_add: Iterable
         elif a != b:
             skipped.append(f"{p} (value differs)")
     walk(live, tmpl, merged, "")
+    # R2c: a per-model "auto" beats the top-level autoCompactWindow, so it is the one live value the apply replaces
+    ms = merged.get("modelSettings")
+    for model, ent in (ms.items() if isinstance(ms, dict) else ()):
+        if not isinstance(ent, dict) or ent.get("autoCompactWindow") != "auto":
+            continue
+        win = ade_window(tmpl, model)
+        if win is None:
+            continue
+        path = f"/modelSettings/{model}/autoCompactWindow"
+        ent["autoCompactWindow"] = win
+        skipped[:] = [x for x in skipped if x != f"{path} (value differs)"]
+        added.append(f"{path} (\"auto\" replaced by the ADE window)")
+        if rewritten is not None:
+            rewritten.append(path)
+    # R2c, top level: a live top-level "auto" (Claude Code's own 400k prompt writes it back) becomes the template's window
+    top = tmpl.get("autoCompactWindow")
+    if (merged.get("autoCompactWindow") == "auto" and isinstance(top, int) and not isinstance(top, bool) and top > 0):
+        merged["autoCompactWindow"] = top
+        skipped[:] = [x for x in skipped if x != "/autoCompactWindow (value differs)"]
+        added.append('/autoCompactWindow ("auto" replaced by the ADE window)')
+        if rewritten is not None:
+            rewritten.append("/autoCompactWindow")
     lr = ((live.get("sandbox") or {}).get("filesystem") or {}).get("denyRead")
     tr = ((tmpl.get("sandbox") or {}).get("filesystem") or {}).get("denyRead")
     if isinstance(lr, list) and isinstance(tr, list):
@@ -330,7 +369,9 @@ def main(argv=None) -> int:
         print(f"ade-settings-apply: cannot read inputs: {e.__class__.__name__}: {e}", file=sys.stderr)
         return 2
     removed: list = []
-    merged, added, skipped = merge(live, tmpl, home, allow_env_add=a.allow_env_add, allow_env_remove=a.allow_env_remove, removed=removed)
+    rewritten: list = []
+    merged, added, skipped = merge(live, tmpl, home, allow_env_add=a.allow_env_add, allow_env_remove=a.allow_env_remove, removed=removed,
+                                   rewritten=rewritten)
     if a.render_template:
         bad = secret_paths(merged)
         if bad:
@@ -338,8 +379,8 @@ def main(argv=None) -> int:
             return 1
         print(unrender(json.dumps(merged, indent=2, ensure_ascii=False), home))
         return 0
-    dropped = refuse_if_dropped(live, merged, removed)
-    rep = {"live": str(live_p), "added": added, "removed": removed, "not_applied": skipped, "dropped": dropped, "applied": False, "backup": None,
+    dropped = refuse_if_dropped(live, merged, [*removed, *rewritten])
+    rep = {"live": str(live_p), "added": added, "removed": removed, "rewritten": rewritten, "not_applied": skipped, "dropped": dropped, "applied": False, "backup": None,
            "sandbox_added": merged.get("sandbox") if "sandbox" not in live else None}
     rc = 0
     if dropped:

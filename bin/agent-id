@@ -201,6 +201,9 @@ def resolve(agent_id: str) -> dict:
         "window_paseo_or_tab_herdr": herdr_tab if herdr_tab != "?" else ws_name,
         "tab_paseo_or_pane_herdr": herdr_pane if herdr_pane != "?" else paseo_tab_name(inspect),
     }
+    workspace_id = state.get("workspaceId")
+    if isinstance(workspace_id, str) and workspace_id and (ws_name != "?" or herdr_ws == "?"):
+        rec["workspace_id"] = workspace_id
     if session:
         rec["sendmessage_name"] = session["name"]
     return rec
@@ -217,8 +220,12 @@ def main(argv: list[str] | None = None) -> int:
     if as_json:
         print(json.dumps(rec, indent=1))
     else:
-        print(f"agent  : {rec['agent_id']}")
-        print(f"workspace : {rec['workspace']}")
+        agent, workspace = rec["agent_id"], rec["workspace"]
+        if rec.get("workspace_id"):
+            agent = f"{agent[:7]} ({agent})"
+            workspace = f"{workspace} ({rec['workspace_id']})"
+        print(f"agent  : {agent}")
+        print(f"workspace : {workspace}")
         print(f"window (Paseo) / tab (herdr): {rec['window_paseo_or_tab_herdr']}")
         print(f"tab (Paseo) / pane (herdr): {rec['tab_paseo_or_pane_herdr']}")
         if "sendmessage_name" in rec:

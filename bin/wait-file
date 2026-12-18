@@ -43,6 +43,22 @@ if [ "$dir" = / ]; then
 fi
 [ -d "$dir" ] || { echo "wait-file: directory '$dir' does not exist, so '$path' never will" >&2; exit 2; }
 
+# Phase 1B remote worker sync hook (docs/fleet-load-distribution.md §V.B.5): if a `.remote.json` sidecar
+# sits beside PATH, materialize the remote report + done marker locally before checking readiness.
+remote_sidecar="${path}.remote.json"
+if [ -f "$remote_sidecar" ] && [ ! -e "$path" ]; then
+  self_dir=$(cd "$(dirname "$0")" && pwd -P)
+  remote_sync="${self_dir}/ade-remote-sync"
+  if [ -x "$remote_sync" ]; then
+    echo "wait-file: detected remote sidecar $remote_sidecar; syncing up to ${timeout}s" >&2
+    "$remote_sync" --sidecar "$remote_sidecar" --expect-local-done "$path" --watch --timeout "$timeout"
+    sync_rc=$?
+    if [ "$sync_rc" -ne 0 ]; then
+      exit "$sync_rc"
+    fi
+  fi
+fi
+
 echo "wait-file: waiting up to ${timeout}s${timeout_note} for $path${match:+ to match /$match/}" >&2
 ready() {
   if [ -n "$match" ]; then

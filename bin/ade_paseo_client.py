@@ -854,7 +854,7 @@ class McpClient:
         prompt: str,
         *,
         active_turn_behavior: Optional[str] = None,
-        notify_on_finish: Optional[bool] = None,
+        notify_on_finish: Optional[bool] = False,
     ) -> Dict[str, Any]:
         args: Dict[str, Any] = {"agentId": agent_id, "prompt": prompt}
         if active_turn_behavior is not None:
@@ -1390,6 +1390,27 @@ class WsClient:
         if payload.get("accepted") is not True:
             err = str(payload.get("error") or "update_agent rejected")[:160]
             raise DaemonError(f"update_agent not confirmed: {err}")
+        return {"success": True, **payload}
+
+    def set_agent_feature(
+        self,
+        agent_id: str,
+        feature_id: str,
+        value: Any,
+        *,
+        timeout: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Set a runtime provider feature over `/ws` (`set_agent_feature_request` -> `set_agent_feature_response`)."""
+        req: Dict[str, Any] = {
+            "type": "set_agent_feature_request",
+            "agentId": agent_id,
+            "featureId": feature_id,
+            "value": value,
+        }
+        payload, _ = self.rpc(req, expected_type="set_agent_feature_response", timeout=timeout)
+        if payload.get("accepted") is not True or payload.get("agentId") not in (None, agent_id):
+            err = str(payload.get("error") or "set_agent_feature rejected")[:160]
+            raise DaemonError(f"set_agent_feature not confirmed: {err}")
         return {"success": True, **payload}
 
     def archive_agent(self, agent_id: str, *, timeout: Optional[float] = None) -> Dict[str, Any]:
@@ -2064,6 +2085,12 @@ class PaseoClient:
         return self._mcp_or_ws(
             lambda: self.mcp.update_agent(agent_id, labels=lbl),
             lambda ws: ws.update_agent(agent_id, labels=lbl, timeout=self.timeout),
+        )
+
+    def set_agent_feature(self, agent_id: str, feature_id: str, value: Any) -> Dict[str, Any]:
+        return self._mcp_or_ws(
+            lambda: self.mcp.update_agent(agent_id, settings={"features": {feature_id: value}}),
+            lambda ws: ws.set_agent_feature(agent_id, feature_id, value, timeout=self.timeout),
         )
 
     def archive_agent(self, agent_id: str, *, force: bool = False) -> None:

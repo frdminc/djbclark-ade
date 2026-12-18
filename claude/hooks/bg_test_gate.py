@@ -31,7 +31,6 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 
 BG = "~/.local/bin/bgrun"
-LEGACY_BG = "~/ops/site-private/bin/bgrun"
 
 TEST_WORD = (
     r"(?:pytest|py\.test|tox|nox|run_tests\w*\.py|xcodebuild|swift-(?:test|build)"
@@ -244,8 +243,8 @@ def main() -> int:
     try:
         if should_deny(cmd):
             reason = (
-                f"Tests run through bgrun, not bare: {BG} <your command> (or legacy {LEGACY_BG}; "
-                "bare `bg` is the shell job-control builtin, so use an accepted full path). bgrun caps "
+                f"Tests run through bgrun, not bare: {BG} <your command> (bare `bg` is "
+                "the shell job-control builtin, so use the full path). bgrun caps "
                 "parallelism, runs at utility QoS and takes one of two machine-wide test slots; a bare "
                 "run of a full suite sent the load average to 220 on 2026-10-08. Run the changed files "
                 "first (--lf -x); run the full suite only when asked."

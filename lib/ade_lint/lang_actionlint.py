@@ -18,6 +18,7 @@ this is a guard against a change there) and `--severity=warning` (correctness, n
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import shlex
@@ -102,7 +103,59 @@ def _refuse_control_characters(files: Sequence[str]) -> None:
                                  "was not run")
 
 
-def check(root: Path, files: Sequence[str]) -> int:
+AUDIT_LEVELS = {"Informational": 0, "Low": 1, "Medium": 2, "High": 3}
+AUDIT_THRESHOLD = AUDIT_LEVELS["Medium"]
+
+
+def _audit_batch(tool: str, root: Path, work: Path, batch: Sequence[str]) -> list[tuple[str, bool]]:
+    proc = core.read_tool([tool, "--offline", "--no-config", "--no-ignores", "--strict-collection",
+                           "--format=json-v1", "--no-exit-codes", "--", *batch], root, cwd=work,
+                          omit_env=("GH_TOKEN", "GITHUB_TOKEN", "ZIZMOR_GITHUB_TOKEN", "ZIZMOR_CONFIG",
+                                     "ZIZMOR_OFFLINE", "ZIZMOR_NO_ONLINE_AUDITS"))
+    if proc.returncode:
+        detail = core.diagnostic_line(proc.stderr.decode("utf-8", "replace").strip()[-1000:])
+        raise core.LintError(f"zizmor could not audit (exit {proc.returncode}): {detail}")
+    diagnostics = []
+    try:
+        report = json.loads(proc.stdout)
+        if not isinstance(report, list):
+            raise ValueError
+        for finding in report:
+            ident = finding["ident"]
+            levels = finding["determinations"]
+            confidence, severity = levels["confidence"], levels["severity"]
+            meets_threshold = min(AUDIT_LEVELS[confidence], AUDIT_LEVELS[severity]) >= AUDIT_THRESHOLD
+            if ident != "unpinned-uses" and not meets_threshold:
+                continue
+            location = next(loc for loc in finding["locations"] if loc["symbolic"]["kind"] == "Primary")
+            file = location["symbolic"]["key"]["Local"]["verbatim_path"]
+            if file not in batch:
+                raise ValueError
+            row = location["concrete"]["location"]["start_point"]["row"] + 1
+            line = core.diagnostic_line(f"{file}:{row}: {ident} "
+                                        f"({severity.lower()} severity, {confidence.lower()} confidence): "
+                                        f"{finding['desc']}")
+            diagnostics.append((line, ident != "unpinned-uses"))
+    except (KeyError, StopIteration, TypeError, ValueError):
+        raise core.LintError("zizmor returned an invalid JSON v1 report") from None
+    return diagnostics
+
+
+def _audit(tool: str, root: Path, work: Path, files: Sequence[str], strict: bool) -> int:
+    candidates = advisory = 0
+    for batch in core.batches(files):
+        for line, meets_threshold in _audit_batch(tool, root, work, batch):
+            gates = strict and meets_threshold
+            print(f"ade-lint: zizmor: {'finding' if gates else 'advisory'}: {line}", flush=True)
+            candidates += meets_threshold
+            advisory += not meets_threshold
+    mode = "gating" if strict else "advisory"
+    print(f"ade-lint: zizmor: {candidates} medium-or-higher finding(s) ({mode}), "
+          f"{advisory} unpinned-uses advisory finding(s)", file=sys.stderr, flush=True)
+    return core.FINDINGS if strict and candidates else core.CLEAN
+
+
+def check(root: Path, files: Sequence[str], *, strict_workflows: bool = False) -> int:
     runner = None
     for program, *rest in ACTIONLINT_CHOICES:
         found = core.find_tool(program, root)
@@ -118,6 +171,9 @@ def check(root: Path, files: Sequence[str]) -> int:
     config = repo_config(root)  # first: it refuses an unsafe config before anything runs
     shellcheck = core.find_tool("shellcheck", root)
     pyflakes = core.find_tool("pyflakes", root)
+    zizmor = core.find_tool("zizmor", root)
+    if strict_workflows and zizmor is None:
+        raise core.LintError("zizmor is not on PATH outside the target repo; install zizmor", core.NO_TOOL)
     with tempfile.TemporaryDirectory(prefix="ade-lint-actionlint-") as tmp:
         base = Path(os.path.realpath(tmp))
         work = base / PROJECT
@@ -146,4 +202,14 @@ def check(root: Path, files: Sequence[str]) -> int:
             elif rc != 0:  # 2: bad command line; 3: a fatal error, such as a config actionlint cannot read
                 print(f"ade-lint: actionlint: actionlint could not check (exit {rc})", file=sys.stderr, flush=True)
                 result = max(result, core.FAILED)
+        if zizmor is not None:
+            try:
+                result = max(result, _audit(zizmor, root, work, files, strict_workflows))
+            except core.LintError as error:
+                if strict_workflows or result != core.FINDINGS:
+                    raise
+                print(f"ade-lint: zizmor: advisory audit incomplete: {error}", file=sys.stderr, flush=True)
+        else:
+            print("ade-lint: zizmor: advisory audit skipped (zizmor is not on PATH outside the target repo)",
+                  file=sys.stderr, flush=True)
         return result

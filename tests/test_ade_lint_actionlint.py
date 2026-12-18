@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import importlib.machinery
 import importlib.util
+import json
 import os
 import shlex
 import shutil
@@ -19,6 +20,7 @@ import time
 from pathlib import Path
 
 import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
@@ -31,7 +33,7 @@ REAL_SHELLCHECK = shutil.which("shellcheck")
 MARKER = "ADE_LINT_MARKER_4711"  # stands for the content of a file ade-lint must never show
 ORIGINAL_PATH = os.environ.get("PATH", os.defpath)
 FIND_TOOL = core.find_tool  # the real lookup, whatever a fixture puts in its place
-FAKE_NAMES = ("actionlint", "uvx", "shellcheck", "pyflakes")
+FAKE_NAMES = ("actionlint", "uvx", "shellcheck", "pyflakes", "zizmor")
 WORKFLOW = "on: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo hi\n"
 A = ".github/workflows/a.yml"
 # Logs `VERSION|cwd` for the version question, else `CALL|cwd|arg|arg...` plus the files under the cwd, the content of
@@ -601,3 +603,132 @@ def test_real_shellcheck_follows_no_source_so_an_endless_file_is_harmless(tmp_pa
     started = time.monotonic()
     rc, _ = _real(make_repo(tmp_path / "zero", {A: WORKFLOW.replace("echo hi", script)}), capfd)
     assert rc == core.CLEAN and time.monotonic() - started < 4
+
+
+def _audit_finding(rule: str, severity: str, confidence: str, desc: str = "example") -> dict:
+    return {
+        "ident": rule,
+        "desc": desc,
+        "determinations": {"severity": severity, "confidence": confidence},
+        "locations": [{
+            "symbolic": {"kind": "Primary", "key": {"Local": {"verbatim_path": A}}},
+            "concrete": {"location": {"start_point": {"row": 5}}},
+        }],
+    }
+
+
+@pytest.mark.parametrize(("strict", "expected"), [(False, core.CLEAN), (True, core.FINDINGS)])
+def test_zizmor_threshold_and_safe_execution(tmp_path, tools, monkeypatch, capsys, strict, expected):
+    repo = _repo(tmp_path, {A: WORKFLOW, ".github/zizmor.yml": "unsafe config"})
+    (repo / ".gitignore").write_text("*\n")
+    monkeypatch.setenv("GH_TOKEN", "token")
+    monkeypatch.setenv("ZIZMOR_CONFIG", "host-config")
+    monkeypatch.setenv("ZIZMOR_OFFLINE", "false")
+    monkeypatch.setenv("ZIZMOR_NO_ONLINE_AUDITS", "false")
+    monkeypatch.setenv("ZIZMOR_REPORT", json.dumps([
+        _audit_finding("unpinned-uses", "Low", "Low"),
+        _audit_finding("at-threshold", "Medium", "Medium", "extra\n::error::fake\x1b"),
+        _audit_finding("severity-too-low", "Low", "High"),
+        _audit_finding("confidence-too-low", "High", "Low"),
+    ]))
+    _script(tools.directory / "zizmor", """\
+test "$#" = 8 &&
+test "$1 $2 $3 $4 $5 $6 $7" = "--offline --no-config --no-ignores --strict-collection --format=json-v1 --no-exit-codes --" &&
+test "$8" = ".github/workflows/a.yml" &&
+test -f "$8" && test ! -e .git && test ! -e .github/zizmor.yml &&
+test "${GH_TOKEN+x}${ZIZMOR_CONFIG+x}${ZIZMOR_OFFLINE+x}${ZIZMOR_NO_ONLINE_AUDITS+x}" = "" || exit 2
+printf '%s' "$ZIZMOR_REPORT"
+""")
+    flags = ["--strict-workflows"] if strict else []
+    assert _lint(["--repo", str(repo), *flags]) == expected
+    shown = capsys.readouterr()
+    assert f"advisory: {A}:6: unpinned-uses" in shown.out
+    label = "finding" if strict else "advisory"
+    assert f"{label}: {A}:6: at-threshold (medium severity, medium confidence): extra?::error::fake?" in shown.out
+    assert "too-low" not in shown.out
+    assert "1 medium-or-higher finding(s)" in shown.err
+
+
+def test_zizmor_pins_alone_do_not_fail_strict_mode(tmp_path, tools, capsys):
+    report = json.dumps([_audit_finding("unpinned-uses", "High", "High")])
+    _script(tools.directory / "zizmor", f"printf '%s' {shlex.quote(report)}\n")
+    assert _lint(["--repo", str(_repo(tmp_path)), "--strict-workflows"]) == core.CLEAN
+    assert "unpinned-uses advisory finding(s)" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("body", ["exit 2\n", "printf '{}'\n", "printf '[{}]'\n"])
+def test_zizmor_invalid_run_is_a_tool_failure(tmp_path, tools, capsys, body):
+    _script(tools.directory / "zizmor", body)
+    assert _lint(["--repo", str(_repo(tmp_path))]) == core.FAILED
+    assert "zizmor" in capsys.readouterr().err
+
+
+def test_strict_mode_requires_zizmor_outside_the_target(tmp_path, tools, capsys):
+    repo = _repo(tmp_path)
+    _script(repo / "zizmor", "exit 99\n")
+    assert _lint(["--repo", str(repo), "--strict-workflows"]) == core.NO_TOOL
+    assert "zizmor is not on PATH outside the target repo" in capsys.readouterr().err
+
+
+@real
+@pytest.mark.skipif(shutil.which("zizmor") is None, reason="zizmor is not on PATH")
+def test_real_zizmor_json_controls_strict_mode(tmp_path, clean_env, capfd):
+    unpinned = WORKFLOW.replace("run: echo hi", "uses: actions/checkout@v7")
+    restricted = unpinned.replace("on: push\n", "on: push\npermissions: {}\n")
+    restricted = restricted.replace("uses: actions/checkout@v7",
+                                    "uses: actions/checkout@v7\n        with:\n          persist-credentials: false")
+    repo = _repo(tmp_path, {A: restricted})
+    args = ["--repo", str(repo), "--strict-workflows"]
+    assert _lint(args) == core.CLEAN
+    assert "unpinned-uses" in capfd.readouterr().out
+    (repo / A).write_text(restricted.replace("permissions: {}\n", ""))
+    assert _lint(args) == core.FINDINGS
+    assert "excessive-permissions" in capfd.readouterr().out
+
+
+@pytest.mark.parametrize(("flags", "expected"), [([], core.FINDINGS), (["--strict-workflows"], core.FAILED)])
+def test_actionlint_findings_survive_zizmor_failure_in_advisory_mode(tmp_path, tools, monkeypatch, capsys,
+                                                                  flags, expected):
+    monkeypatch.setenv("FAKE_RC", "1")
+    _script(tools.directory / "zizmor", "exit 1\n")
+    assert _lint(["--repo", str(_repo(tmp_path)), *flags]) == expected
+    err = capsys.readouterr().err
+    assert "zizmor could not audit" in err
+    if not flags:
+        assert "advisory audit incomplete" in err
+        assert "1 file(s), findings" in err
+
+
+@pytest.mark.parametrize(("strict", "languages", "want"), [
+    ("false", (), ["python3"]),
+    ("false", ("CONFIG",), ["uv", "run", "--no-project", "--no-config", "--with", "pyyaml", "python"]),
+    ("true", ("ACTIONLINT",), ["uv", "run", "--no-project", "--no-config", "--with", "actionlint-py",
+                              "--with", "zizmor", "python"]),
+    ("false", ("PYTHON", "ACTIONLINT", "CONFIG"), [
+        "uv", "run", "--no-project", "--no-config", "--with", "ruff", "--with", "actionlint-py", "--with",
+        "zizmor", "--with", "pyyaml", "python",
+    ]),
+    ("yes", ("ACTIONLINT",), None),
+    ("True", (), None),
+])
+def test_composite_action_validates_workflow_mode_and_installs_selected_tools(tmp_path, strict, languages, want):
+    action_dir = ROOT / ".github" / "actions" / "ade-lint"
+    action = yaml.safe_load((action_dir / "action.yml").read_text())
+    script = next(step["run"] for step in action["runs"]["steps"] if step["name"] == "Run bin/ade-lint")
+    tools = tmp_path / "bin"
+    for tool in ("python3", "uv"):
+        _script(tools / tool, f"printf '%s\\n' {tool} \"$@\"\n")
+    env = {"PATH": str(tools), "ADE_ACTION_PATH": str(action_dir), "ADE_LINT_REPO": str(tmp_path),
+           "ADE_LINT_STRICT_WORKFLOWS": strict, "ADE_LINT_SWIFT": "false"}
+    env.update({f"ADE_LINT_{lang}": "true" if lang in languages else "false"
+                for lang in ("PYTHON", "ACTIONLINT", "CONFIG")})
+    run = subprocess.run(["/bin/bash", "-c", script], env=env, capture_output=True, text=True, check=False)
+    if want is None:
+        assert run.returncode == core.FAILED
+        assert "strict-workflows must be true or false" in run.stdout
+    else:
+        want = [*want, "bin/ade-lint", "--repo", str(tmp_path)]
+        if strict == "true":
+            want.append("--strict-workflows")
+        assert run.returncode == core.CLEAN, run.stderr
+        assert run.stdout.splitlines() == want

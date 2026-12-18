@@ -19,7 +19,8 @@ and commits and pushes that one file with `bin/git-commit-own`. Nothing else is 
                  -R/--repo is refused: the PR must be on this checkout's origin repo.
 
 gh runs through libexec/agent-bin/gh (the adversary-marker shim, docs/adversary-gh-shim.md) by path,
-whatever PATH is, so a PR body is judged for a live APPROVE marker like any other `gh` write. Before
+whatever PATH is, so a PR body is judged for a live APPROVE marker like any other `gh` write (a backstop: the PR needs no
+marker, and when it is ready its lead merges it with `bin/ade-merge-ready merge-now --prs N --yes`, never asking the operator for one; AGENTS.md "Master is PR-only"). Before
 any fragment edit the PR number is verified with `gh pr view N`: its head branch must be this branch
 and its repo the owner/repo of remote.origin.url, so a number from another repo or branch is never written.
 

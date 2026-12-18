@@ -147,6 +147,11 @@ def shebang_line(path: Path) -> bytes:
     return first if first.startswith(b"#!") else b""
 
 
+def diagnostic_line(text: str) -> str:
+    """Render one tool diagnostic without untrusted control characters or line breaks."""
+    return "".join(char if char.isprintable() else "?" for char in text)
+
+
 def file_argument(name: str) -> str:
     """A repo file name as a linter argument. ruff up to 0.16 reads `@name` as a file of more arguments, even after
     `--` and when `@name` exists, so a repo could have any file of the machine linted, and quoted; every version

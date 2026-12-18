@@ -158,7 +158,14 @@ def test_files_without_a_repo_config_use_the_shipped_default(tmp_path, tools):
     assert _config(argv) == DEFAULT and _files(argv) == ["a.js", "sub/b.ts"]
     assert "--no-ignore" in argv and "--disable-nested-config" in argv and "--fix" not in argv
     assert {c for c, _ in tools.all_calls()} == {str(repo.resolve())}
-    assert json.loads(lang_js.DEFAULT_CONFIG.read_text()) == {"categories": {"correctness": "error"}}
+    assert json.loads(lang_js.DEFAULT_CONFIG.read_text()) == {
+        "categories": {"correctness": "error"},
+        "rules": {
+            "eslint/no-constructor-return": "error",
+            "eslint/no-self-compare": "error",
+            "eslint/no-unreachable-loop": "error",
+        },
+    }
 
 
 def test_the_nearest_repo_config_decides_per_file(tmp_path, tools):
@@ -498,3 +505,12 @@ def test_real_oxlint_writes_nothing_in_the_repo(tmp_path, real):
     before = {p: p.read_bytes() for p in repo.rglob("*") if p.is_file() and ".git" not in p.parts}
     assert _lint(repo) == core.FINDINGS
     assert {p: p.read_bytes() for p in repo.rglob("*") if p.is_file() and ".git" not in p.parts} == before
+
+
+def test_real_oxlint_gates_extra_correctness_rules_under_the_shipped_config(tmp_path, real, capfd):
+    source = "export function choose(x) { return x === x ? 1 : 0; }\n"
+    repo = make_repo(tmp_path / "repo", {"a.js": source})
+    assert _lint(repo) == core.FINDINGS
+    assert "eslint(no-self-compare)" in capfd.readouterr().out
+    (repo / ".oxlintrc.json").write_text('{"rules": {"no-self-compare": "off"}}')
+    assert _lint(repo) == core.CLEAN

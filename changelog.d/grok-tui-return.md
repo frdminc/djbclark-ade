@@ -1,0 +1,3 @@
+### Added
+
+- grok TUI return (operator 2026-12-08): the standalone xAI grok CLI (`@xai-official/grok`, `grok agent --always-approve stdio`, retired 2026-11-07 in slim E9c when SuperGrok was cancelled) is reinstalled and SuperGrok is active again, so `grok` leaves `bin/paseo_yolo.py` and `plugins/ade-yolo/server/yolo-lib.mjs` `RETIRED_PROVIDERS` and becomes an ordinary direct `paseo run --provider grok/...` route again; `plugins/ade-yolo/README.md` follows and `tests/test_paseo_yolo.py` drops the `Grok` literal case. `[routing].never_route` still keeps `grok` out of `route_agent` dispatch until a `[[service]]` row says otherwise; grok-bot is unchanged. (#1417)

@@ -1,0 +1,85 @@
+#!/usr/bin/env -S python3 -I
+"""ade-claude-account: readiness of the extra Claude accounts djbclark-ade routing launches without cswap (read-only, except `prepare`: profile dir, plus its parent only when that is missing).
+
+usage:
+  ade-claude-account status [ID] [--json] [--config FILE]   one row per account in config/claude-accounts.toml; exit 0 when
+                                                             every shown account is ready, 1 when one is not, 2 on bad config
+  ade-claude-account provider ID [--config FILE]             print the `agents.providers.<paseo_provider>` JSON to add to
+                                                             ~/.paseo/config.json (the operator adds it; this never writes it)
+  ade-claude-account prepare ID [--config FILE]              (exit 3, nothing written, on a REFUSED path) create the profile dir 0700 and link settings.json, CLAUDE.md (required)
+                                                             and agents/skills/commands/rules (optional) from ~/.claude INTO the
+                                                             profile; never writes ~/.claude or signs in; run it BEFORE `login`
+  ade-claude-account login ID [--config FILE]                print the one-time sign-in command (a browser OAuth step the
+                                                             operator runs; this never runs it)
+
+Design and sources: docs/claude-account-profiles.md. Nothing here reads or prints a credential.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import shlex
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ade_claude_account as A  # noqa: E402
+
+
+def _pick(accounts: list[A.Account], wanted: str | None) -> list[A.Account]:
+    if wanted is None:
+        return accounts
+    found = [a for a in accounts if a.id == wanted]
+    if not found:
+        raise A.AccountConfigError(f"no [[account]] with id {wanted!r} (have: {', '.join(a.id for a in accounts) or 'none'})")
+    return found
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="ade-claude-account", description=__doc__.split("\n\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    for name in ("status", "provider", "login", "prepare"):
+        p = sub.add_parser(name)
+        p.add_argument("id", nargs="?" if name == "status" else None)
+        p.add_argument("--config", type=Path, default=A.DEFAULT_CONFIG)
+        if name == "status":
+            p.add_argument("--json", action="store_true")
+    args = ap.parse_args(argv)
+    try:
+        chosen = _pick(A.load_accounts(args.config), args.id)
+    except A.AccountConfigError as exc:
+        print(f"ade-claude-account: {exc}", file=sys.stderr)
+        return 2
+    if args.cmd == "provider":
+        acct = chosen[0]
+        print(json.dumps({"agents": {"providers": {acct.paseo_provider: A.provider_entry(acct)}}}, indent=2))
+        return 0
+    if args.cmd == "prepare":
+        try:
+            print("\n".join(A.prepare(chosen[0])))
+        except A.PrepareRefused as exc:
+            print(f"ade-claude-account: {exc}", file=sys.stderr)
+            return 3
+        return 0
+    if args.cmd == "login":
+        print(shlex.join(A.login_command(chosen[0])))
+        return 0
+    rows = [A.status_row(a) for a in chosen]
+    if args.json:
+        print(json.dumps(rows, indent=2))
+    else:
+        for r in rows:
+            failed = [k for k, ok in r["checks"].items() if not ok]
+            print(f"{r['id']}: {'ready' if r['ready'] else 'NOT ready'} ({r['email']}, provider {r['paseo_provider']}, {r['config_dir']})")
+            missing = [n for n, ok in r["optional_links"].items() if not ok]
+            if missing:
+                print(f"  not linked (advisory): {', '.join(missing)}")
+            if failed:
+                print(f"  failing: {', '.join(failed)}")
+            if r["next"]:
+                print(f"  {r['next']}")
+    return 0 if all(r["ready"] for r in rows) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

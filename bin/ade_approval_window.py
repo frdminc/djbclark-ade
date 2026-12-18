@@ -208,8 +208,9 @@ QUESTION_STEMS = ("question", "elicit", "askuser", "userinput", "exitplan", "ent
 # the diskutil/dscl/security verb lists). Substrings are matched case-folded anywhere in a path or command string.
 TRIPWIRES = ("sudoers", "pam.d", "usr/lib/pam", "sudo.conf", "sudo-ask-grant", "sudo-ask-granted", "/db/sudo-ask",
              "secretspec", "com.apple.tcc", "tcc.db", "library/keychains", ".keychain", "dslocal",
-             "/usr/local/libexec", "/usr/local/sbin", "/var/log/sudo-ask")
-NAME_DENY = frozenset("visudo csrutil nvram tccutil fdesetup passwd pwpolicy profiles systemsetup dseditgroup sysadminctl "
+             "/usr/local/libexec", "/usr/local/sbin", "/var/log/sudo-ask",
+             "usr/local/lib/security", "u2f_mappings", "smartcardlogin.plist", "com.apple.security.smartcard")
+NAME_DENY = frozenset("visudo csrutil nvram tccutil sc_auth pamu2fcfg fdesetup passwd pwpolicy profiles systemsetup dseditgroup sysadminctl "
                       "fdisk gpt asr sudo-secretspec sudo-ask-granted sntp ntpdate su login at batch chroot "
                       "tendcf tendcf-validate tendcf-agent fiefd fief".split())
 NAME_DENY_PREFIX = ("newfs_", "mkfs")
@@ -225,12 +226,16 @@ DSCL_READ = frozenset({"read", "readall", "readpl", "readpli", "list", "search",
 SECURITY_OK = frozenset({"find-certificate", "find-identity", "show-keychain-info", "verify-cert", "error", "help",
                          "list-keychains"})
 LAUNCHCTL_RUNS = frozenset({"submit", "asuser", "bootstrap", "load", "enable", "kickstart"})
-# Path roots the site helper protects (site-public-djbclark roles/sudo_ask_grant/files/sudo-ask-granted at f6dd14ba, PROTECTED and
+# Path roots the site helper protects (site-public-djbclark roles/sudo_ask_grant/files/sudo-ask-granted at 101a4a78, PR #360, PROTECTED and
 # PROTECTED_RE, incl. the persistence paths a root process could use to outlive the window). Compared on a case-folded realpath.
 PROTECTED = (
     "/private/etc/sudoers", "/private/etc/sudoers.d", "/private/etc/sudo.conf", "/private/etc/pam.d", "/usr/lib/pam",
+    "/usr/local/lib/security", "/private/etc/u2f_mappings", "/usr/local/etc/u2f_mappings",
+    "/private/etc/smartcardlogin.plist", "/library/preferences/com.apple.security.smartcard",
     "/private/var/db/sudo-ask", "/private/var/log/sudo-ask-grant.log", "/usr/local/libexec", "/usr/local/sbin",
     "/private/var/db/dslocal", "/library/application support/com.apple.tcc", "/private/var/db/tcc", "/library/keychains",
+    "/usr/local/bin", "/library/privilegedhelpertools", "/opt/sudo-secretspec-test",
+    "/library/preferences/com.apple.loginwindow", "/library/preferences/loginwindow",
     "/library/launchdaemons", "/library/launchagents", "/library/startupitems", "/private/var/at", "/usr/lib/cron",
     "/private/etc/periodic", "/private/etc/zshenv", "/private/etc/zprofile", "/private/etc/zshrc", "/private/etc/profile",
     "/private/etc/bashrc", "/private/var/root", "/private/etc/ssh", "/library/security/securityagentplugins",
@@ -241,7 +246,9 @@ _REL_PROTECTED_STATE_RE = re.compile(
     re.I,
 )
 PROTECTED_RE = (r"^/private/etc/paths(\.d(/|$)|$)", r"/users/[^/]+/library/application support/com\.apple\.tcc(/|$)",
-                r"/users/[^/]+/library/keychains(/|$)", r"(^|/)login\.keychain[^/]*$", r"^/dev/r?disk",
+                r"/users/[^/]+/library/keychains(/|$)", r"(^|/)login\.keychain[^/]*$",
+                r"^/library/preferences/(com\.apple\.)?loginwindow[^/]*$",
+                r"^/library/preferences/com\.apple\.security\.smartcard[^/]*$", r"^/dev/r?disk",
                 r"/(?:users|home)/[^/]+/\.local/state/(?:fiefd|tendcf)(/|$)",
                 r"/(?:users|home)/[^/]+/\.cfagent(/|$)")
 # Commands the site helper treats as read-only (no protected-path check on their arguments; the tripwire strings still apply).
@@ -1975,7 +1982,8 @@ def _request_cwd(req: "Request") -> Optional[str]:
     return None
 
 
-GATE_MARKERS = ("Frontier sub-agent:",)          # the text of claude/hooks/frontier_agent_gate.py's ask (`_ask`)
+GATE_MARKERS = ("Frontier sub-agent:",)
+PASEO_CONTROL_MARKER = "Paseo local control:"          # the text of claude/hooks/frontier_agent_gate.py's ask (`_ask`)
 SUBAGENT_TOOLS = frozenset({"agent", "task"})   # Claude's sub-agent launch tools (the frontier gate matches "Agent", "Task")
 FIEFD_TENDCF_PROGRAMS = frozenset({"tendcf", "tendcf-validate", "tendcf-agent", "fiefd", "fief"})
 _INTERPRETER_FIEFD_TENDCF_RE = re.compile(
@@ -2075,6 +2083,29 @@ def _is_fiefd_tendcf_consent(req: Request, compact: str) -> bool:
     return bool(FIEFD_TENDCF_CONSENT_RE.search(card_text))
 
 
+def _paseo_control_card(req: Request, commands: List[str]) -> bool:
+    tool = re.sub(r"[^a-z0-9]", "", req.name.casefold())
+    if "paseo" in tool:
+        if tool.endswith(("agentstop", "stopagent", "cancelagent")):
+            return True
+        if tool.endswith("sendagentprompt") and (req.input or {}).get("activeTurnBehavior") == "interrupt":
+            return True
+    candidates = [command for command in commands if "paseo" in command]
+    if not candidates:
+        return False
+    hook_dir = str(Path(__file__).resolve().parent.parent / "claude" / "hooks")
+    sys.path.insert(0, hook_dir)
+    try:
+        from archived_send_gate import targets_in_command  # noqa: PLC0415
+
+        return any(hit.verb == "stop" or hit.behavior == "interrupt"
+                   for command in candidates for hit in targets_in_command(command, controls=True))
+    except (ImportError, ValueError):
+        return True  # An unavailable parser cannot establish that this card is safe to clear.
+    finally:
+        sys.path.remove(hook_dir)
+
+
 def decide(req: Request, home: Optional[str] = None) -> Decision:
     """Allow or keep pending. Window state is the caller's business (`sweep`, the hook)."""
     home = home or os.path.expanduser("~")
@@ -2099,6 +2130,8 @@ def decide(req: Request, home: Optional[str] = None) -> Decision:
     reason_fields = json.dumps([req.title, req.description, req.detail, req.metadata], default=str)
     if any(marker in reason_fields for marker in GATE_MARKERS):
         return hold("gate:ade")
+    if PASEO_CONTROL_MARKER in reason_fields or _paseo_control_card(req, commands):
+        return hold("gate:paseo-control")
     if _is_fiefd_tendcf_consent(req, compact):
         return hold("gate:fiefd-tendcf")
     why = _unreadable(req, commands, paths, texts)

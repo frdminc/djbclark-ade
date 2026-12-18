@@ -1,0 +1,1428 @@
+#!/usr/bin/env python3
+"""ade-cloud-creds — S9 Phase 2 NATS Operator-JWT credential manager for ade-nats-cloud.
+
+Mints, verifies, and revokes single-session NATS v2 User JWTs for the air-gapped
+`ade-nats-cloud` edge broker without placing any signing seed on `vps-hub`, in
+process argv, or on stdout:
+
+  bin/ade-cloud-creds init-hierarchy --out-dir DIR
+  bin/ade-cloud-creds mint --session-id ID --creds-out FILE [--account-pub A...] [--ttl SEC] [--seed-file FILE] [--state-file FILE]
+  bin/ade-cloud-creds verify --jwt-file FILE --account-pub A... [--signing-pub A...] --session-id ID [--now EPOCH]
+  bin/ade-cloud-creds revoke --account-jwt-file FILE (--user-pub U... | --session-id ID) --out-jwt FILE [--operator-pub O...] [--seed-file FILE] [--state-file FILE]
+
+Signing seeds travel only through `sudo-secretspec` environment variables
+(`ADE_NATS_CLOUD_ACCOUNT_SIGNING_SEED` for `mint`, `ADE_NATS_CLOUD_OPERATOR_SIGNING_SEED`
+for `revoke`) or an owner-only `0600` `--seed-file` under trusted ancestors; never CLI argv.
+Generated secrets from Node travel only over a private pipe FD (`ADE_CLOUD_SECRET_FD`), never stdout.
+Note: NATS Server enforces `payload <= 256 KiB` and `subs <= 8`; `data = 10 MiB` is advisory in
+NATS Server v2.15.3 and cumulative byte caps are enforced by JetStream `max_bytes` and `ade-cloud-intake`.
+Exit codes: 0 ok; 1 verification/crypto/I/O failure; 2 usage or policy refusal.
+"""
+from __future__ import annotations
+
+import argparse
+import ctypes
+import errno
+import fcntl
+import glob
+import json
+import os
+import re
+import secrets
+import stat
+import subprocess
+import sys
+import unicodedata
+from pathlib import Path
+from typing import Any
+
+sys.dont_write_bytecode = True
+
+EXIT_OK = 0
+EXIT_FAIL = 1
+EXIT_REFUSED = 2
+
+HERE = Path(__file__).resolve().parent
+REPO_ROOT = HERE.parent
+CREDS_CLI_JS = REPO_ROOT / "lib" / "ade-cloud" / "creds-cli.js"
+
+MIN_NODE_MAJOR = 22
+NODE_TIMEOUT_SEC = 30
+MAX_FILE_BYTES = 512 * 1024
+MAX_JWT_BYTES = 128 * 1024                # per-JWT ceiling (4 JWTs + state <= 1.02 MiB << 4 MiB bridge cap)
+MAX_STATE_BYTES = MAX_FILE_BYTES - 16384  # hard write ceiling strictly below read cap
+PRUNE_EXPIRED_GRACE_SEC = 86400           # prune sessions expired >24h ago while preserving live revocations
+
+SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+NKEY_PUB_RE = re.compile(r"^[OAU][A-Z2-7]{55}$")
+NKEY_SEED_RE = re.compile(r"^S[OAU][A-Z2-7]{56}$")
+
+TRUSTED_NODE_PATHS = (
+    "/opt/homebrew/bin/node",
+    "/usr/local/bin/node",
+    "/usr/bin/node",
+)
+TRUSTED_HOSTED_NODE_GLOBS = (
+    "/opt/hostedtoolcache/node/*/x64/bin/node",
+    "/opt/hostedtoolcache/node/*/arm64/bin/node",
+)
+_HOMEBREW_ROOT = Path("/opt/homebrew")
+_MACOS_OS_ALIAS_NAMES: frozenset[str] = frozenset({"var", "tmp", "etc"})
+_DIR_OPEN_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+
+_NODE_VERSION_CACHE: dict[str, bool] = {}
+
+
+class CredsError(ValueError):
+    def __init__(self, message: str, exit_code: int = EXIT_REFUSED) -> None:
+        super().__init__(message)
+        self.exit_code = exit_code
+
+
+def default_state_file() -> Path:
+    env = os.environ.get("ADE_CLOUD_CREDS_STATE", "").strip()
+    if env:
+        return Path(env)
+    return Path.home() / ".local" / "state" / "djbclark-ade" / "cloud-creds" / "sessions.json"
+
+
+def _is_macos_homebrew_admin_dir(anc: Path, ast: os.stat_result) -> bool:
+    if sys.platform != "darwin" or ast.st_gid != 80:
+        return False
+    return anc == _HOMEBREW_ROOT or _HOMEBREW_ROOT in anc.parents
+
+
+def _is_trusted_executable(candidate: str) -> str | None:
+    euid = os.geteuid()
+    try:
+        real = Path(os.path.realpath(candidate))
+        st = os.stat(real)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode) or not os.access(str(real), os.X_OK):
+        return None
+    if (stat.S_IMODE(st.st_mode) & 0o022) != 0 or st.st_uid not in (0, euid):
+        return None
+    for anc in reversed(real.parents):
+        try:
+            ast = os.lstat(anc)
+        except OSError:
+            return None
+        if stat.S_ISLNK(ast.st_mode) or not stat.S_ISDIR(ast.st_mode) or ast.st_uid not in (0, euid):
+            return None
+        amode = stat.S_IMODE(ast.st_mode)
+        if (amode & 0o002) != 0:
+            return None
+        if (amode & 0o020) != 0 and not _is_macos_homebrew_admin_dir(anc, ast):
+            return None
+    return str(real)
+
+
+def _node_meets_min_version(node_bin: str) -> bool:
+    cached = _NODE_VERSION_CACHE.get(node_bin)
+    if cached is not None:
+        return cached
+    try:
+        proc = subprocess.run(
+            [node_bin, "-p", "process.versions.node"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            env={"HOME": os.environ.get("HOME", "")},
+            check=False,
+        )
+        ok = False
+        if proc.returncode == 0:
+            major_str = proc.stdout.strip().split(".", 1)[0]
+            ok = major_str.isdigit() and int(major_str) >= MIN_NODE_MAJOR
+    except (OSError, subprocess.TimeoutExpired):
+        ok = False
+    _NODE_VERSION_CACHE[node_bin] = ok
+    return ok
+
+
+def resolve_trusted_node() -> str:
+    explicit = os.environ.get("ADE_CLOUD_NODE_BIN", "").strip()
+    if explicit:
+        resolved = _is_trusted_executable(explicit)
+        if resolved is None:
+            raise CredsError("ADE_CLOUD_NODE_BIN is not a trusted executable", EXIT_FAIL)
+        if not _node_meets_min_version(resolved):
+            raise CredsError(f"ADE_CLOUD_NODE_BIN must be Node >= {MIN_NODE_MAJOR}", EXIT_FAIL)
+        return resolved
+    candidates: list[str] = list(TRUSTED_NODE_PATHS)
+    for pattern in TRUSTED_HOSTED_NODE_GLOBS:
+        candidates.extend(sorted(glob.glob(pattern), reverse=True))
+    for path in candidates:
+        resolved = _is_trusted_executable(path)
+        if resolved is not None and _node_meets_min_version(resolved):
+            return resolved
+    raise CredsError(f"no trusted node >= {MIN_NODE_MAJOR} executable found; set ADE_CLOUD_NODE_BIN", EXIT_FAIL)
+
+
+def _open_trusted_dir_fd(path: Path, label: str, *, create: bool = False, mode: int = 0o700) -> tuple[int, Path]:
+    """Walk directory path directly from '/' using O_NOFOLLOW|O_DIRECTORY without calling realpath()."""
+    if ".." in path.parts:
+        raise CredsError(f"refusing {label} containing '..' traversal")
+    abs_p = Path(os.path.abspath(str(path)))
+    parts = abs_p.parts[1:]
+    euid = os.geteuid()
+    cur_fd = os.open("/", _DIR_OPEN_FLAGS)
+    try:
+        for idx, part in enumerate(parts):
+            if part in ("", ".", ".."):
+                raise CredsError(f"unsafe {label} path component: {part!r}")
+            try:
+                nxt = os.open(part, _DIR_OPEN_FLAGS, dir_fd=cur_fd)
+            except FileNotFoundError:
+                if not create:
+                    raise CredsError(f"{label} directory missing: {abs_p}") from None
+                try:
+                    os.mkdir(part, mode, dir_fd=cur_fd)
+                except FileExistsError:
+                    pass
+                except OSError as exc:
+                    raise CredsError(f"cannot create {label} directory {part}: {exc.strerror}", EXIT_FAIL) from exc
+                _fsync_dir_fd(cur_fd)
+                try:
+                    nxt = os.open(part, _DIR_OPEN_FLAGS, dir_fd=cur_fd)
+                except OSError as exc:
+                    raise CredsError(f"refusing unsafe {label} component {part}: {exc.strerror}") from exc
+            except OSError as exc:
+                if sys.platform == "darwin" and idx == 0 and part in _MACOS_OS_ALIAS_NAMES:
+                    lst = os.lstat(part, dir_fd=cur_fd)
+                    lt = os.readlink(part, dir_fd=cur_fd) if stat.S_ISLNK(lst.st_mode) else ""
+                    if stat.S_ISLNK(lst.st_mode) and lst.st_uid == 0 and lt in (f"private/{part}", f"/private/{part}"):
+                        priv_fd = os.open("private", _DIR_OPEN_FLAGS, dir_fd=cur_fd)
+                        try:
+                            nxt = os.open(part, _DIR_OPEN_FLAGS, dir_fd=priv_fd)
+                        finally:
+                            os.close(priv_fd)
+                    else:
+                        raise CredsError(f"refusing symlinked {label} component: /{part}") from exc
+                else:
+                    raise CredsError(f"refusing symlink or non-directory {label} component {part}: {exc.strerror}") from exc
+            st = os.fstat(nxt)
+            if not stat.S_ISDIR(st.st_mode) or st.st_uid not in (0, euid):
+                os.close(nxt)
+                raise CredsError(f"untrusted owner on {label} directory component: {part}")
+            smode = stat.S_IMODE(st.st_mode)
+            if (smode & 0o022) != 0 and not (bool(smode & stat.S_ISVTX) and st.st_uid == 0):
+                os.close(nxt)
+                raise CredsError(f"group/world-writable {label} directory component rejected: {part}")
+            # On create=True write paths, sync the containing directory for every user-owned child
+            # (including under root-owned sticky parents like /tmp) so concurrent mkdirs are durable.
+            if create and st.st_uid == euid:
+                _fsync_dir_fd(cur_fd)
+            os.close(cur_fd)
+            cur_fd = nxt
+        return cur_fd, abs_p
+    except BaseException:
+        os.close(cur_fd)
+        raise
+
+
+def _read_regular_in_dir(parent_fd: int, name: str, label: str, *, require_private_0600: bool = False) -> str | None:
+    """Read a regular non-symlink file from parent_fd; returns None if FileNotFoundError."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(name, flags, dir_fd=parent_fd)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise CredsError(f"cannot open {label}: {exc.strerror}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise CredsError(f"{label} must be a regular non-symlink file")
+        if require_private_0600:
+            if st.st_uid != os.geteuid():
+                raise CredsError(f"{label} must be owned by the current user")
+            if (stat.S_IMODE(st.st_mode) & 0o077) != 0:
+                raise CredsError(f"{label} must not be group/world readable or writable (expected 0600)")
+        if st.st_size > MAX_FILE_BYTES:
+            raise CredsError(f"{label} exceeds {MAX_FILE_BYTES} byte limit")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(MAX_FILE_BYTES + 1)
+        if len(raw) > MAX_FILE_BYTES:
+            raise CredsError(f"{label} exceeds {MAX_FILE_BYTES} byte limit")
+        try:
+            return raw.decode("utf-8", "strict")
+        except UnicodeDecodeError as exc:
+            raise CredsError(f"{label} must be valid UTF-8") from exc
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _read_regular_file(path: Path, label: str, *, require_private_0600: bool = False) -> str:
+    if not path.name or path.name in (".", ".."):
+        raise CredsError(f"invalid {label} filename")
+    parent_fd, _ = _open_trusted_dir_fd(path.parent, f"{label} parent", create=False)
+    try:
+        data = _read_regular_in_dir(parent_fd, path.name, label, require_private_0600=require_private_0600)
+        if data is None:
+            raise CredsError(f"cannot open {label}: No such file or directory")
+        return data
+    finally:
+        os.close(parent_fd)
+
+
+def _dir_file_key(dir_fd: int, name: str) -> tuple[int, int, str]:
+    """Directory+name identity using NFD-normalized case-folded basenames (catches APFS/HFS+ Unicode & case aliases)."""
+    st = os.fstat(dir_fd)
+    return (st.st_dev, st.st_ino, unicodedata.normalize("NFD", name).casefold())
+
+
+def _fsync_dir_fd(dir_fd: int) -> None:
+    """Persist directory entry mutations (mkdir/link/rename/unlink) durably; never swallow errors."""
+    os.fsync(dir_fd)
+
+
+def _rename_noreplace_dir_fd(parent_fd: int, src_name: str, dst_name: str) -> None:
+    """Atomically rename directory without replacing an existing destination (including an empty dir)."""
+    src_b = os.fsencode(src_name)
+    dst_b = os.fsencode(dst_name)
+    libc = ctypes.CDLL(None, use_errno=True)
+    if sys.platform == "darwin" and hasattr(libc, "renameatx_np"):
+        RENAME_EXCL = 0x00000004
+        fn = libc.renameatx_np
+        fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        fn.restype = ctypes.c_int
+        rc = fn(parent_fd, src_b, parent_fd, dst_b, RENAME_EXCL)
+        if rc != 0:
+            err = ctypes.get_errno()
+            if err == errno.EEXIST:
+                raise FileExistsError(err, os.strerror(err), dst_name)
+            raise OSError(err, os.strerror(err), dst_name)
+        return
+    if sys.platform.startswith("linux"):
+        RENAME_NOREPLACE = 1
+        if hasattr(libc, "renameat2"):
+            fn = libc.renameat2
+            fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+            fn.restype = ctypes.c_int
+            rc = fn(parent_fd, src_b, parent_fd, dst_b, RENAME_NOREPLACE)
+        elif hasattr(libc, "syscall"):
+            import platform
+            arch = platform.machine().lower()
+            sys_nr = {"x86_64": 316, "aarch64": 276, "arm64": 276}.get(arch)
+            if sys_nr is None:
+                raise CredsError(f"unsupported Linux arch {arch!r} without renameat2 wrapper", EXIT_FAIL)
+            fn = libc.syscall
+            fn.argtypes = [ctypes.c_long, ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+            fn.restype = ctypes.c_long
+            rc = fn(sys_nr, parent_fd, src_b, parent_fd, dst_b, RENAME_NOREPLACE)
+        else:
+            raise CredsError("platform lacks atomic no-replace directory rename primitive", EXIT_FAIL)
+        if rc != 0:
+            err = ctypes.get_errno()
+            if err == errno.EEXIST:
+                raise FileExistsError(err, os.strerror(err), dst_name)
+            raise OSError(err, os.strerror(err), dst_name)
+        return
+    raise CredsError("platform lacks atomic no-replace directory rename primitive", EXIT_FAIL)
+
+
+def _write_in_dir_fd(
+    parent_fd: int,
+    name: str,
+    content: str,
+    label: str,
+    *,
+    mode: int,
+    exclusive: bool = True,
+    created_log: list[tuple[int, str]] | None = None,
+) -> None:
+    """Write content atomically via temp file + fsync + link (exclusive) or replace + dir fsync."""
+    if not exclusive:
+        try:
+            st = os.lstat(name, dir_fd=parent_fd)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                raise CredsError(f"refusing to replace non-regular {label}")
+        except FileNotFoundError:
+            pass
+    tmp_name = f".{name}.{secrets.token_hex(6)}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(tmp_name, flags, mode, dir_fd=parent_fd)
+    except OSError as exc:
+        raise CredsError(f"cannot create temporary file for {label}: {exc.strerror}", EXIT_FAIL) from exc
+    published = False
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "wb") as fh:
+            fd = -1
+            fh.write(content.encode("utf-8"))
+            fh.flush()
+            os.fsync(fh.fileno())
+        if exclusive:
+            try:
+                os.link(tmp_name, name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+            except FileExistsError as exc:
+                raise CredsError(f"refusing to overwrite existing {label}: {name}") from exc
+            if created_log is not None:
+                created_log.append((parent_fd, name))
+            published = True
+            os.unlink(tmp_name, dir_fd=parent_fd)
+        else:
+            os.replace(tmp_name, name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+            published = True
+        _fsync_dir_fd(parent_fd)
+    except BaseException:
+        if fd >= 0:
+            os.close(fd)
+        if not published:
+            try:
+                os.unlink(tmp_name, dir_fd=parent_fd)
+            except OSError:
+                pass
+        raise
+
+
+def _load_seed(env_var: str, seed_file: Path | None, expected_prefix: str) -> str:
+    if seed_file is not None:
+        raw = _read_regular_file(seed_file, "--seed-file", require_private_0600=True).strip()
+    else:
+        raw = os.environ.get(env_var, "").strip()
+        if not raw:
+            raise CredsError(f"missing signing seed: run via sudo-secretspec ({env_var}) or pass --seed-file")
+    if not NKEY_SEED_RE.fullmatch(raw) or not raw.startswith(expected_prefix):
+        raise CredsError(f"signing seed must be a valid 58-char NATS {expected_prefix}... seed")
+    return raw
+
+
+def _run_node_bridge(
+    op: str,
+    payload: dict[str, Any],
+    *,
+    signing_seed: str | None = None,
+    expect_secret_channel: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    if not CREDS_CLI_JS.is_file():
+        raise CredsError("lib/ade-cloud/creds-cli.js missing", EXIT_FAIL)
+    node_bin = resolve_trusted_node()
+    env = {"HOME": os.environ.get("HOME", "")}
+    if signing_seed is not None:
+        env["ADE_CLOUD_SIGNING_SEED"] = signing_seed
+
+    secret_r = -1
+    secret_w = -1
+    pass_fds: tuple[int, ...] = ()
+    if expect_secret_channel:
+        secret_r, secret_w = os.pipe()
+        os.set_inheritable(secret_w, True)
+        env["ADE_CLOUD_SECRET_FD"] = str(secret_w)
+        pass_fds = (secret_w,)
+
+    try:
+        try:
+            proc = subprocess.Popen(
+                [node_bin, str(CREDS_CLI_JS), op],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+                pass_fds=pass_fds,
+            )
+        except OSError as exc:
+            raise CredsError(f"failed to invoke NATS credential bridge: {exc}", EXIT_FAIL) from exc
+        if secret_w >= 0:
+            os.close(secret_w)
+            secret_w = -1
+        try:
+            stdout_b, _ = proc.communicate(
+                input=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
+                timeout=NODE_TIMEOUT_SEC,
+            )
+        except subprocess.TimeoutExpired as exc:
+            proc.kill()
+            proc.communicate()
+            raise CredsError("NATS credential bridge timed out", EXIT_FAIL) from exc
+
+        secret_data: dict[str, Any] | None = None
+        if secret_r >= 0:
+            chunks: list[bytes] = []
+            while True:
+                buf = os.read(secret_r, 65536)
+                if not buf:
+                    break
+                chunks.append(buf)
+            secret_raw = b"".join(chunks).decode("utf-8", "strict").strip()
+            if secret_raw:
+                secret_data = json.loads(secret_raw)
+    finally:
+        if secret_w >= 0:
+            os.close(secret_w)
+        if secret_r >= 0:
+            os.close(secret_r)
+
+    try:
+        data = json.loads(stdout_b.decode("utf-8", "strict"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise CredsError("NATS credential bridge emitted invalid output", EXIT_FAIL) from exc
+    if proc.returncode != 0 or not isinstance(data, dict) or not data.get("ok"):
+        err = data.get("error") if isinstance(data, dict) else None
+        raise CredsError(str(err or "NATS credential operation failed"), EXIT_FAIL)
+    if expect_secret_channel and not isinstance(secret_data, dict):
+        raise CredsError("NATS credential bridge omitted private secret payload", EXIT_FAIL)
+    return data, secret_data
+
+
+def _is_account_nkey(val: Any) -> bool:
+    return isinstance(val, str) and bool(NKEY_PUB_RE.fullmatch(val)) and val.startswith("A")
+
+
+def _recovery_jwt_name(state_name: str, acct_pub: str) -> str:
+    if not _is_account_nkey(acct_pub):
+        raise CredsError("invalid Account NKey for recovery sidecar name", EXIT_FAIL)
+    return f".{state_name}.{acct_pub}.recovery.jwt"
+
+
+def _overflow_seal_name(state_name: str, acct_pub: str) -> str:
+    if not _is_account_nkey(acct_pub):
+        raise CredsError("invalid Account NKey for overflow seal name", EXIT_FAIL)
+    return f".{state_name}.{acct_pub}.overflow-seal.json"
+
+
+def _is_reserved_sidecar_name(name_cf: str) -> bool:
+    return name_cf.endswith(".recovery.jwt") or name_cf.endswith(".overflow-seal.json")
+
+
+def _assert_jwt_size(jwt_str: str, label: str) -> str:
+    body = jwt_str.strip() + "\n"
+    if len(body.encode("utf-8")) > MAX_JWT_BYTES:
+        raise CredsError(f"{label} exceeds {MAX_JWT_BYTES} byte ceiling", EXIT_FAIL)
+    return body
+
+
+def _load_state_locked(parent_fd: int, state_name: str) -> dict[str, Any]:
+    raw = _read_regular_in_dir(parent_fd, state_name, "state file", require_private_0600=True)
+    if raw is None:
+        return {"v": 2, "sessions": {}, "accounts": {}}
+    try:
+        parsed = json.loads(raw)
+    except ValueError as exc:
+        raise CredsError("state file is corrupt JSON", EXIT_FAIL) from exc
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("sessions"), dict):
+        raise CredsError("state file schema invalid", EXIT_FAIL)
+    # Fail closed on legacy registries lacking authoritative per-account revocation history
+    # or containing unresolved legacy pending_jwt journals.
+    if parsed.get("v") != 2 or not isinstance(parsed.get("accounts"), dict):
+        raise CredsError(
+            "unsupported legacy state file without v2 authoritative accounts history; "
+            "cannot safely recover complete revocation baseline",
+            EXIT_FAIL,
+        )
+    allowed_acct_keys = {"last_iat", "revocations", "pending_revoke"}
+    required_pend_keys = {"user_pub", "out_jwt_path", "jwt", "iat", "revoked_at"}
+    for acct_pub, acct_val in parsed["accounts"].items():
+        if not _is_account_nkey(acct_pub):
+            raise CredsError(f"invalid account key in state file: {acct_pub!r}", EXIT_FAIL)
+        if not isinstance(acct_val, dict):
+            raise CredsError(f"malformed account entry in state file: {acct_pub}", EXIT_FAIL)
+        if "pending_jwt" in acct_val:
+            raise CredsError(
+                f"unsupported unresolved legacy pending_jwt journal for account {acct_pub}; "
+                "refusing mutation until reconciled",
+                EXIT_FAIL,
+            )
+        extra = set(acct_val) - allowed_acct_keys
+        if extra:
+            raise CredsError(f"unexpected account state keys {sorted(extra)} for {acct_pub}", EXIT_FAIL)
+        last_iat = acct_val.get("last_iat")
+        revs = acct_val.get("revocations")
+        if type(last_iat) is not int or last_iat <= 0 or not isinstance(revs, dict):
+            raise CredsError(f"malformed last_iat/revocations in account state for {acct_pub}", EXIT_FAIL)
+        for r_pub, r_ts in revs.items():
+            if not isinstance(r_pub, str) or type(r_ts) is not int or r_ts <= 0:
+                raise CredsError(f"malformed revocation entry in account state for {acct_pub}", EXIT_FAIL)
+        if "pending_revoke" in acct_val:
+            pend = acct_val["pending_revoke"]
+            if not isinstance(pend, dict) or set(pend) != required_pend_keys:
+                raise CredsError(f"malformed pending_revoke journal keys for account {acct_pub}", EXIT_FAIL)
+            if (
+                not isinstance(pend["user_pub"], str)
+                or not NKEY_PUB_RE.fullmatch(pend["user_pub"])
+                or not pend["user_pub"].startswith("U")
+                or not isinstance(pend["out_jwt_path"], str)
+                or not pend["out_jwt_path"]
+                or not isinstance(pend["jwt"], str)
+                or not pend["jwt"]
+                or type(pend["iat"]) is not int
+                or pend["iat"] <= 0
+                or type(pend["revoked_at"]) is not int
+                or pend["revoked_at"] <= 0
+                or pend["iat"] != last_iat
+                or revs.get(pend["user_pub"]) != pend["revoked_at"]
+            ):
+                raise CredsError(f"inconsistent pending_revoke metadata for account {acct_pub}", EXIT_FAIL)
+    return parsed
+
+
+def _prune_and_encode_state(state: dict[str, Any]) -> str:
+    """Prune expired completed sessions while preserving all live revocations, and enforce MAX_STATE_BYTES."""
+    import time
+    cutoff = int(time.time()) - PRUNE_EXPIRED_GRACE_SEC
+    sessions = state.get("sessions")
+    if isinstance(sessions, dict):
+        expired_keys = [
+            sid
+            for sid, rec in sessions.items()
+            if isinstance(rec, dict)
+            and isinstance(rec.get("exp"), int)
+            and rec["exp"] < cutoff
+            and rec.get("status") != "pending"
+        ]
+        for sid in expired_keys:
+            sessions.pop(sid, None)
+    encoded = json.dumps(state, indent=2, sort_keys=True) + "\n"
+    if len(encoded.encode("utf-8")) > MAX_STATE_BYTES:
+        raise CredsError(
+            f"session state exceeds {MAX_STATE_BYTES} byte capacity cap; archive expired revocations before continuing",
+            EXIT_FAIL,
+        )
+    return encoded
+
+
+def cmd_init_hierarchy(a: argparse.Namespace) -> dict[str, Any]:
+    out_dir = a.out_dir
+    if not out_dir.name or out_dir.name in (".", ".."):
+        raise CredsError("invalid --out-dir name")
+    parent_fd, abs_parent = _open_trusted_dir_fd(out_dir.parent, "--out-dir parent", create=True, mode=0o755)
+    abs_out = abs_parent / out_dir.name
+    stage_name = f".ade-init-{secrets.token_hex(6)}"
+    stage_fd = -1
+    priv_fd = -1
+    pub_fd = -1
+    try:
+        try:
+            os.lstat(out_dir.name, dir_fd=parent_fd)
+            raise CredsError(f"refusing to overwrite existing --out-dir: {abs_out}")
+        except FileNotFoundError:
+            pass
+
+        res, sec = _run_node_bridge("init-hierarchy", {}, expect_secret_channel=True)
+        assert sec is not None
+        priv_sec = sec["private"]
+        pub = res["public"]
+        priv_files = {
+            "operator.nk": priv_sec["operator_seed"] + "\n",
+            "sys-account.nk": priv_sec["sys_account_seed"] + "\n",
+            "bridge-account.nk": priv_sec["bridge_account_seed"] + "\n",
+            "cloud-account.nk": priv_sec["cloud_account_seed"] + "\n",
+            "cloud-signing.nk": priv_sec["cloud_signing_seed"] + "\n",
+            "sys-admin.creds": priv_sec["sys_user_creds"],
+            "mac-intake.creds": priv_sec["bridge_user_creds"],
+        }
+        pub_files = {
+            "operator.jwt": pub["operator_jwt"] + "\n",
+            "sys.jwt": pub["sys_jwt"] + "\n",
+            "bridge.jwt": pub["bridge_jwt"] + "\n",
+            "cloud.jwt": pub["cloud_jwt"] + "\n",
+            "resolver_preload.json": json.dumps(pub["resolver_preload"], indent=2, sort_keys=True) + "\n",
+        }
+
+        # Stage entire tree in a sibling temp dir and commit via ONE atomic directory rename + fsync.
+        os.mkdir(stage_name, 0o755, dir_fd=parent_fd)
+        stage_fd = os.open(stage_name, _DIR_OPEN_FLAGS, dir_fd=parent_fd)
+        os.mkdir("private", 0o700, dir_fd=stage_fd)
+        os.mkdir("public", 0o755, dir_fd=stage_fd)
+        priv_fd = os.open("private", _DIR_OPEN_FLAGS, dir_fd=stage_fd)
+        pub_fd = os.open("public", _DIR_OPEN_FLAGS, dir_fd=stage_fd)
+
+        for name, body in priv_files.items():
+            _write_in_dir_fd(priv_fd, name, body, f"private/{name}", mode=0o600, exclusive=True)
+        for name, body in pub_files.items():
+            _write_in_dir_fd(pub_fd, name, body, f"public/{name}", mode=0o644, exclusive=True)
+
+        _fsync_dir_fd(priv_fd)
+        _fsync_dir_fd(pub_fd)
+        os.close(priv_fd)
+        priv_fd = -1
+        os.close(pub_fd)
+        pub_fd = -1
+        _fsync_dir_fd(stage_fd)
+        os.close(stage_fd)
+        stage_fd = -1
+
+        try:
+            _rename_noreplace_dir_fd(parent_fd, stage_name, out_dir.name)
+        except FileExistsError as exc:
+            raise CredsError(f"refusing to overwrite existing --out-dir: {abs_out}") from exc
+        _fsync_dir_fd(parent_fd)
+
+        written_priv = [str(abs_out / "private" / name) for name in priv_files]
+        written_pub = [str(abs_out / "public" / name) for name in pub_files]
+        return {
+            "ok": True,
+            "action": "init-hierarchy",
+            "operator_pub": pub["operator_pub"],
+            "sys_account_pub": pub["sys_account_pub"],
+            "bridge_account_pub": pub["bridge_account_pub"],
+            "cloud_account_pub": pub["cloud_account_pub"],
+            "cloud_signing_pub": pub["cloud_signing_pub"],
+            "sys_user_pub": pub["sys_user_pub"],
+            "bridge_user_pub": pub["bridge_user_pub"],
+            "private_files": written_priv,
+            "public_files": written_pub,
+        }
+    except BaseException:
+        if priv_fd >= 0:
+            os.close(priv_fd)
+            priv_fd = -1
+        if pub_fd >= 0:
+            os.close(pub_fd)
+            pub_fd = -1
+        if stage_fd >= 0:
+            os.close(stage_fd)
+            stage_fd = -1
+        try:
+            sfd = os.open(stage_name, _DIR_OPEN_FLAGS, dir_fd=parent_fd)
+        except OSError:
+            sfd = -1
+        if sfd >= 0:
+            try:
+                for sub in ("private", "public"):
+                    try:
+                        sub_fd = os.open(sub, _DIR_OPEN_FLAGS, dir_fd=sfd)
+                    except OSError:
+                        continue
+                    try:
+                        for entry in os.listdir(sub_fd):
+                            try:
+                                os.unlink(entry, dir_fd=sub_fd)
+                            except OSError:
+                                pass
+                    finally:
+                        os.close(sub_fd)
+                    try:
+                        os.rmdir(sub, dir_fd=sfd)
+                    except OSError:
+                        pass
+            finally:
+                os.close(sfd)
+            try:
+                os.rmdir(stage_name, dir_fd=parent_fd)
+            except OSError:
+                pass
+        raise
+    finally:
+        if priv_fd >= 0:
+            os.close(priv_fd)
+        if pub_fd >= 0:
+            os.close(pub_fd)
+        if stage_fd >= 0:
+            os.close(stage_fd)
+        os.close(parent_fd)
+
+
+def cmd_mint(a: argparse.Namespace) -> dict[str, Any]:
+    if not SESSION_ID_RE.fullmatch(a.session_id):
+        raise CredsError("--session-id must match ^[A-Za-z0-9_-]{8,64}$")
+    if a.ttl < 60 or a.ttl > 43200:
+        raise CredsError("--ttl must be between 60 and 43200 seconds (12h hard cap)")
+    if a.account_pub and (not NKEY_PUB_RE.fullmatch(a.account_pub) or not a.account_pub.startswith("A")):
+        raise CredsError("--account-pub must be a 56-char Account NKey (A...)")
+    if not a.creds_out.name or a.creds_out.name in (".", ".."):
+        raise CredsError("invalid --creds-out filename")
+
+    seed = _load_seed("ADE_NATS_CLOUD_ACCOUNT_SIGNING_SEED", a.seed_file, "SA")
+    state_path = a.state_file if a.state_file is not None else default_state_file()
+    if not state_path.name or state_path.name in (".", ".."):
+        raise CredsError("invalid --state-file filename")
+
+    # Serialize uniqueness check, issuance, state persistence, and .creds publication under state flock.
+    state_dir_fd, _ = _open_trusted_dir_fd(state_path.parent, "state parent", create=True, mode=0o700)
+    lock_fd = -1
+    creds_dir_fd = -1
+    try:
+        lock_name = f".{state_path.name}.lock"
+        creds_dir_fd, abs_creds_parent = _open_trusted_dir_fd(a.creds_out.parent, "--creds-out parent", create=True, mode=0o700)
+
+        # Reject path aliasing between --creds-out, --state-file, lock file, and any sidecar/seal file.
+        creds_key = _dir_file_key(creds_dir_fd, a.creds_out.name)
+        if creds_key in (
+            _dir_file_key(state_dir_fd, state_path.name),
+            _dir_file_key(state_dir_fd, lock_name),
+        ) or (
+            creds_key[:2] == _dir_file_key(state_dir_fd, state_path.name)[:2]
+            and _is_reserved_sidecar_name(creds_key[2])
+        ):
+            raise CredsError("--creds-out must not alias --state-file, its lock file, or recovery/seal sidecar")
+
+        lock_fd = os.open(lock_name, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600, dir_fd=state_dir_fd)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+
+        state = _load_state_locked(state_dir_fd, state_path.name)
+        if a.account_pub:
+            try:
+                os.lstat(_overflow_seal_name(state_path.name, a.account_pub), dir_fd=state_dir_fd)
+                raise CredsError(
+                    "account has an active overflow seal from revocations exceeding MAX_JWT_BYTES; "
+                    "refusing to mint credentials on this account"
+                )
+            except FileNotFoundError:
+                pass
+        existing = state["sessions"].get(a.session_id)
+        if isinstance(existing, dict):
+            # Refuse reminting if the session is unrevoked, has a pending revocation,
+            # or its account has an unfinished pending revocation journal entry, sidecar, or overflow seal.
+            acct_pub_chk = existing.get("account_pub") if isinstance(existing.get("account_pub"), str) else None
+            acct_rec = state["accounts"].get(acct_pub_chk) if acct_pub_chk else None
+            sidecar_exists = False
+            seal_exists = False
+            if acct_pub_chk:
+                try:
+                    os.lstat(_recovery_jwt_name(state_path.name, acct_pub_chk), dir_fd=state_dir_fd)
+                    sidecar_exists = True
+                except FileNotFoundError:
+                    pass
+                try:
+                    os.lstat(_overflow_seal_name(state_path.name, acct_pub_chk), dir_fd=state_dir_fd)
+                    seal_exists = True
+                except FileNotFoundError:
+                    pass
+            if seal_exists:
+                raise CredsError(
+                    "account has an active overflow seal from revocations exceeding MAX_JWT_BYTES; "
+                    "refusing to mint credentials on this account"
+                )
+            has_pending_rev = (
+                bool(existing.get("revocation_pending"))
+                or sidecar_exists
+                or (isinstance(acct_rec, dict) and isinstance(acct_rec.get("pending_revoke"), dict))
+            )
+            if has_pending_rev:
+                raise CredsError(
+                    f"session_id {a.session_id!r} has an unpublished pending revocation; "
+                    "finish publishing the revocation before minting another credential"
+                )
+            if not existing.get("revoked", False):
+                # Never auto-discard an ambiguous pending mint (a published .creds could have been
+                # moved away before crash): if the exact (user_pub, jti) exists at creds_path,
+                # promote to active; otherwise fail closed requiring explicit revocation.
+                if existing.get("status") == "pending":
+                    prev_creds_str = existing.get("creds_path")
+                    if (
+                        isinstance(prev_creds_str, str)
+                        and isinstance(existing.get("account_pub"), str)
+                        and isinstance(existing.get("user_pub"), str)
+                        and isinstance(existing.get("jti"), str)
+                    ):
+                        try:
+                            raw_prev = _read_regular_file(Path(prev_creds_str), "pending creds", require_private_0600=True)
+                            ver_req: dict[str, Any] = {
+                                "session_id": a.session_id,
+                                "account_pub": existing["account_pub"],
+                                "jwt_or_creds": raw_prev,
+                                "require_matching_seed": True,
+                            }
+                            if isinstance(existing.get("issuer_pub"), str):
+                                ver_req["signing_pub"] = existing["issuer_pub"]
+                            ver_res, _ = _run_node_bridge("verify-user", ver_req)
+                            if ver_res.get("user_pub") == existing["user_pub"] and ver_res.get("jti") == existing["jti"]:
+                                existing["status"] = "active"
+                                _write_in_dir_fd(
+                                    state_dir_fd,
+                                    state_path.name,
+                                    _prune_and_encode_state(state),
+                                    "state file",
+                                    mode=0o600,
+                                    exclusive=False,
+                                )
+                        except CredsError:
+                            pass
+                    raise CredsError(
+                        f"session_id {a.session_id!r} has an unfinished or active pending mint "
+                        "(revoke it before minting another)"
+                    )
+                raise CredsError(
+                    f"active credential already exists for session_id {a.session_id!r} "
+                    "(revoke it before minting another)"
+                )
+
+        try:
+            os.lstat(a.creds_out.name, dir_fd=creds_dir_fd)
+            raise CredsError(f"refusing to overwrite existing --creds-out: {abs_creds_parent / a.creds_out.name}")
+        except FileNotFoundError:
+            pass
+
+        req: dict[str, Any] = {"session_id": a.session_id, "ttl_sec": a.ttl}
+        if a.account_pub:
+            req["account_pub"] = a.account_pub
+        res, sec = _run_node_bridge("mint-user", req, signing_seed=seed, expect_secret_channel=True)
+        assert sec is not None
+        mint_acct_pub = res.get("account_pub")
+        if _is_account_nkey(mint_acct_pub):
+            try:
+                os.lstat(_overflow_seal_name(state_path.name, mint_acct_pub), dir_fd=state_dir_fd)
+                raise CredsError(
+                    "account has an active overflow seal from revocations exceeding MAX_JWT_BYTES; "
+                    "refusing to mint credentials on this account"
+                )
+            except FileNotFoundError:
+                pass
+
+        # Persist state BEFORE publishing .creds on disk (enforcing MAX_STATE_BYTES first) so
+        # no crash or interrupt can ever produce an untracked credential or overflow the registry.
+        prior_users: list[str] = []
+        if isinstance(existing, dict):
+            prev = existing.get("prior_user_pubs")
+            if isinstance(prev, list):
+                prior_users.extend(str(x) for x in prev)
+            if isinstance(existing.get("user_pub"), str):
+                prior_users.append(existing["user_pub"])
+        creds_abs_str = str(abs_creds_parent / a.creds_out.name)
+        state["sessions"][a.session_id] = {
+            "session_id": a.session_id,
+            "user_pub": res["user_pub"],
+            "prior_user_pubs": prior_users,
+            "account_pub": res["account_pub"],
+            "issuer_pub": res["issuer_pub"],
+            "jti": res["jti"],
+            "iat": res["iat"],
+            "exp": res["exp"],
+            "creds_path": creds_abs_str,
+            "revoked": False,
+            "status": "pending",
+        }
+        pending_encoded = _prune_and_encode_state(state)
+        _write_in_dir_fd(
+            state_dir_fd,
+            state_path.name,
+            pending_encoded,
+            "state file",
+            mode=0o600,
+            exclusive=False,
+        )
+
+        _write_in_dir_fd(creds_dir_fd, a.creds_out.name, sec["creds"], "--creds-out", mode=0o600, exclusive=True)
+
+        state["sessions"][a.session_id]["status"] = "active"
+        _write_in_dir_fd(
+            state_dir_fd,
+            state_path.name,
+            _prune_and_encode_state(state),
+            "state file",
+            mode=0o600,
+            exclusive=False,
+        )
+
+        return {
+            "ok": True,
+            "action": "mint",
+            "session_id": res["session_id"],
+            "user_pub": res["user_pub"],
+            "account_pub": res["account_pub"],
+            "issuer_pub": res["issuer_pub"],
+            "jti": res["jti"],
+            "iat": res["iat"],
+            "nbf": res["nbf"],
+            "exp": res["exp"],
+            "creds_path": str(abs_creds_parent / a.creds_out.name),
+            "pub_allow": res["pub_allow"],
+            "sub_allow": res["sub_allow"],
+            "limits": res["limits"],
+            "advisory_limits": res["advisory_limits"],
+            "allowed_connection_types": res["allowed_connection_types"],
+        }
+    finally:
+        if creds_dir_fd >= 0:
+            os.close(creds_dir_fd)
+        if lock_fd >= 0:
+            os.close(lock_fd)
+        os.close(state_dir_fd)
+
+
+def cmd_verify(a: argparse.Namespace) -> dict[str, Any]:
+    if not SESSION_ID_RE.fullmatch(a.session_id):
+        raise CredsError("--session-id must match ^[A-Za-z0-9_-]{8,64}$")
+    if not NKEY_PUB_RE.fullmatch(a.account_pub) or not a.account_pub.startswith("A"):
+        raise CredsError("--account-pub must be a 56-char Account NKey (A...)")
+    if a.signing_pub and (not NKEY_PUB_RE.fullmatch(a.signing_pub) or not a.signing_pub.startswith("A")):
+        raise CredsError("--signing-pub must be a 56-char Account NKey (A...)")
+    raw_jwt = _read_regular_file(a.jwt_file, "--jwt-file", require_private_0600=False)
+    req: dict[str, Any] = {
+        "session_id": a.session_id,
+        "account_pub": a.account_pub,
+        "jwt_or_creds": raw_jwt,
+    }
+    if a.signing_pub:
+        req["signing_pub"] = a.signing_pub
+    if a.now is not None:
+        req["now"] = a.now
+    res, _ = _run_node_bridge("verify-user", req)
+    return {
+        "ok": True,
+        "action": "verify",
+        "session_id": res["session_id"],
+        "user_pub": res["user_pub"],
+        "account_pub": res["account_pub"],
+        "issuer_pub": res["issuer_pub"],
+        "jti": res["jti"],
+        "iat": res["iat"],
+        "nbf": res["nbf"],
+        "exp": res["exp"],
+        "allowed_connection_types": res["allowed_connection_types"],
+    }
+
+
+def cmd_revoke(a: argparse.Namespace) -> dict[str, Any]:
+    if bool(a.user_pub) == bool(a.session_id):
+        raise CredsError("pass exactly one of --user-pub or --session-id")
+    if not a.out_jwt.name or a.out_jwt.name in (".", ".."):
+        raise CredsError("invalid --out-jwt filename")
+    if a.operator_pub and (not NKEY_PUB_RE.fullmatch(a.operator_pub) or not a.operator_pub.startswith("O")):
+        raise CredsError("--operator-pub must be a 56-char Operator NKey (O...)")
+
+    op_seed = _load_seed("ADE_NATS_CLOUD_OPERATOR_SIGNING_SEED", a.seed_file, "SO")
+    state_path = a.state_file if a.state_file is not None else default_state_file()
+    if not state_path.name or state_path.name in (".", ".."):
+        raise CredsError("invalid --state-file filename")
+
+    # Lock state first, then authoritative --out-jwt lock, rejecting aliased paths before locking.
+    out_dir_fd, abs_out_parent = _open_trusted_dir_fd(a.out_jwt.parent, "--out-jwt parent", create=True, mode=0o755)
+    out_lock_fd = -1
+    state_dir_fd = -1
+    state_lock_fd = -1
+    try:
+        state_dir_fd, _ = _open_trusted_dir_fd(state_path.parent, "state parent", create=True, mode=0o700)
+        out_lock_name = f".{a.out_jwt.name}.lock"
+        state_lock_name = f".{state_path.name}.lock"
+
+        out_key = _dir_file_key(out_dir_fd, a.out_jwt.name)
+        state_key = _dir_file_key(state_dir_fd, state_path.name)
+        out_lock_key = _dir_file_key(out_dir_fd, out_lock_name)
+        state_lock_key = _dir_file_key(state_dir_fd, state_lock_name)
+        if len({out_key, state_key, out_lock_key, state_lock_key}) < 4 or (
+            out_key[:2] == state_key[:2] and _is_reserved_sidecar_name(out_key[2])
+        ):
+            raise CredsError("--out-jwt, --state-file, recovery/seal sidecar, and lock files must be distinct paths")
+
+        state_lock_fd = os.open(
+            state_lock_name,
+            os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+            dir_fd=state_dir_fd,
+        )
+        fcntl.flock(state_lock_fd, fcntl.LOCK_EX)
+
+        out_lock_fd = os.open(
+            out_lock_name,
+            os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+            dir_fd=out_dir_fd,
+        )
+        # Double-check lock inode identity (guards hard-linked lock files before taking second flock).
+        st_sl = os.fstat(state_lock_fd)
+        st_ol = os.fstat(out_lock_fd)
+        if (st_sl.st_dev, st_sl.st_ino) == (st_ol.st_dev, st_ol.st_ino):
+            raise CredsError("lock files for --out-jwt and --state-file alias the same inode")
+        fcntl.flock(out_lock_fd, fcntl.LOCK_EX)
+
+        state = _load_state_locked(state_dir_fd, state_path.name)
+        user_pub = a.user_pub
+        min_rev_epoch = 0
+        expected_account_pubs: set[str] = set()
+        if a.session_id:
+            if not SESSION_ID_RE.fullmatch(a.session_id):
+                raise CredsError("--session-id must match ^[A-Za-z0-9_-]{8,64}$")
+            entry = state["sessions"].get(a.session_id)
+            if not isinstance(entry, dict) or not isinstance(entry.get("user_pub"), str):
+                raise CredsError(f"unknown session_id in state file: {a.session_id}")
+            user_pub = entry["user_pub"]
+            if isinstance(entry.get("iat"), int):
+                min_rev_epoch = max(min_rev_epoch, entry["iat"] + 1)
+            if isinstance(entry.get("account_pub"), str):
+                expected_account_pubs.add(entry["account_pub"])
+        assert user_pub is not None
+        if not NKEY_PUB_RE.fullmatch(user_pub) or not user_pub.startswith("U"):
+            raise CredsError("--user-pub must be a 56-char User NKey (U...)")
+        # Bind revocation to tracked account_pub and issuance time for both --session-id and --user-pub.
+        for rec in state["sessions"].values():
+            if isinstance(rec, dict) and rec.get("user_pub") == user_pub:
+                if isinstance(rec.get("iat"), int):
+                    min_rev_epoch = max(min_rev_epoch, rec["iat"] + 1)
+                if isinstance(rec.get("account_pub"), str):
+                    expected_account_pubs.add(rec["account_pub"])
+        if len(expected_account_pubs) > 1:
+            raise CredsError("inconsistent tracked account_pub values for target user_pub", EXIT_FAIL)
+        expected_account_pub = next(iter(expected_account_pubs), None)
+
+        acct_jwt = _read_regular_file(a.account_jwt_file, "--account-jwt-file", require_private_0600=False)
+        existing_out_jwt = _read_regular_in_dir(out_dir_fd, a.out_jwt.name, "--out-jwt", require_private_0600=False)
+
+        # Peek account_pub from input JWT (verified cryptographically inside Node bridge) to look up
+        # authoritative per-account revocation history independent of output filename.
+        # Strictly require canonical Account NKey (A...) before using it in any filename lookup.
+        in_parts = acct_jwt.strip().split(".")
+        auth_account_state = None
+        peek_sub = None
+        if len(in_parts) == 3:
+            import base64
+            try:
+                seg = in_parts[1] + "=" * ((4 - len(in_parts[1]) % 4) % 4)
+                val = json.loads(base64.urlsafe_b64decode(seg).decode("utf-8")).get("sub")
+                if _is_account_nkey(val):
+                    peek_sub = val
+                    auth_account_state = state["accounts"].get(peek_sub)
+            except (ValueError, UnicodeDecodeError):
+                pass
+
+        # Load any authenticated sidecar recovery JWT and signed overflow seal persisted outside the bounded registry.
+        sidecar_name = _recovery_jwt_name(state_path.name, peek_sub) if isinstance(peek_sub, str) else None
+        sidecar_jwt = (
+            _read_regular_in_dir(state_dir_fd, sidecar_name, "recovery sidecar JWT", require_private_0600=True)
+            if sidecar_name is not None
+            else None
+        )
+        seal_name = _overflow_seal_name(state_path.name, peek_sub) if isinstance(peek_sub, str) else None
+        overflow_seal = (
+            _read_regular_in_dir(state_dir_fd, seal_name, "overflow seal", require_private_0600=True)
+            if seal_name is not None
+            else None
+        )
+
+        # Reconcile any interrupted write-ahead pending_revoke through full cryptographic and
+        # output-history verification inside the Node bridge (rebasing monotonically if a newer
+        # verified input, existing output, or recovery sidecar supersedes the pending claim).
+        out_jwt_abs_str = str(abs_out_parent / a.out_jwt.name)
+        if isinstance(auth_account_state, dict) and isinstance(auth_account_state.get("pending_revoke"), dict):
+            pend = auth_account_state["pending_revoke"]
+            if pend["user_pub"] != user_pub:
+                raise CredsError(
+                    "authoritative account state has an unpublished pending revocation for another user; "
+                    "re-run revoke for the pending user to finish publishing first",
+                    EXIT_FAIL,
+                )
+            if pend["out_jwt_path"] != out_jwt_abs_str:
+                raise CredsError(
+                    f"pending revocation is bound to output path {pend['out_jwt_path']!r}; "
+                    "re-run with the same --out-jwt path to complete publication",
+                    EXIT_FAIL,
+                )
+            vreq: dict[str, Any] = {
+                "account_jwt": acct_jwt,
+                "pending_jwt": pend["jwt"],
+                "user_pub": user_pub,
+                "expected_iat": pend["iat"],
+                "expected_revoked_at": pend["revoked_at"],
+                "min_revocation_epoch": min_rev_epoch,
+                "max_jwt_bytes": MAX_JWT_BYTES,
+                "authoritative_account_state": {
+                    "last_iat": auth_account_state["last_iat"],
+                    "revocations": auth_account_state["revocations"],
+                },
+            }
+            if expected_account_pub is not None:
+                vreq["expected_account_pub"] = expected_account_pub
+            if existing_out_jwt is not None:
+                vreq["existing_out_jwt"] = existing_out_jwt
+            if sidecar_jwt is not None:
+                vreq["recovery_jwt"] = sidecar_jwt
+            if overflow_seal is not None:
+                vreq["overflow_seal"] = overflow_seal
+            if a.operator_pub:
+                vreq["operator_pub"] = a.operator_pub
+            vres, _ = _run_node_bridge("reconcile-pending-revoke", vreq, signing_seed=op_seed)
+
+            acct_pub_v = vres["account_pub"]
+            if vres.get("overflow"):
+                _write_in_dir_fd(
+                    state_dir_fd,
+                    _overflow_seal_name(state_path.name, acct_pub_v),
+                    str(vres["overflow_seal"]).strip() + "\n",
+                    "overflow seal",
+                    mode=0o600,
+                    exclusive=False,
+                )
+                raise CredsError(
+                    f"rebased account JWT exceeds {MAX_JWT_BYTES} byte ceiling "
+                    f"({vres['merged_jwt_bytes']} bytes); signed overflow seal persisted to block rollback",
+                    EXIT_FAIL,
+                )
+            final_jwt = vres["account_jwt"]
+            final_jwt_body = _assert_jwt_size(final_jwt, "rebased account JWT")
+            rec_name = _recovery_jwt_name(state_path.name, acct_pub_v)
+            # If migrating from a legacy v1 seal, atomically upgrade the on-disk seal to v2 BEFORE
+            # writing sidecar or pending_revoke so an interruption before publication never strands recovery.
+            if vres.get("migrated_v2_seal"):
+                _write_in_dir_fd(
+                    state_dir_fd,
+                    _overflow_seal_name(state_path.name, acct_pub_v),
+                    str(vres["migrated_v2_seal"]).strip() + "\n",
+                    "overflow seal",
+                    mode=0o600,
+                    exclusive=False,
+                )
+            # If rebased onto a verified superseding snapshot, first durably preserve the signed
+            # rebased account JWT in a 0600 sidecar file outside the 512 KiB registry cap so even
+            # a registry capacity refusal retains the full authenticated recovery artifact.
+            if vres.get("rebased"):
+                _write_in_dir_fd(
+                    state_dir_fd,
+                    rec_name,
+                    final_jwt_body,
+                    "recovery sidecar JWT",
+                    mode=0o600,
+                    exclusive=False,
+                )
+                state["accounts"][acct_pub_v] = {
+                    "last_iat": vres["iat"],
+                    "revocations": vres["all_revocations"],
+                    "pending_revoke": {
+                        "user_pub": user_pub,
+                        "out_jwt_path": out_jwt_abs_str,
+                        "jwt": final_jwt,
+                        "iat": vres["iat"],
+                        "revoked_at": vres["revoked_at"],
+                    },
+                }
+                encoded_rebased = _prune_and_encode_state(state)
+                _write_in_dir_fd(
+                    state_dir_fd,
+                    state_path.name,
+                    encoded_rebased,
+                    "state file",
+                    mode=0o600,
+                    exclusive=False,
+                )
+
+            _write_in_dir_fd(
+                out_dir_fd,
+                a.out_jwt.name,
+                final_jwt_body,
+                "--out-jwt",
+                mode=0o644,
+                exclusive=False,
+            )
+            state["accounts"][acct_pub_v] = {
+                "last_iat": vres["iat"],
+                "revocations": vres["all_revocations"],
+            }
+            for rec in state["sessions"].values():
+                if isinstance(rec, dict) and rec.get("user_pub") == user_pub:
+                    rec["revoked"] = True
+                    rec["revoked_at"] = vres["revoked_at"]
+                    rec.pop("revocation_pending", None)
+            _write_in_dir_fd(
+                state_dir_fd,
+                state_path.name,
+                _prune_and_encode_state(state),
+                "state file",
+                mode=0o600,
+                exclusive=False,
+            )
+            for cleanup_name in (rec_name, _overflow_seal_name(state_path.name, acct_pub_v)):
+                try:
+                    os.unlink(cleanup_name, dir_fd=state_dir_fd)
+                    _fsync_dir_fd(state_dir_fd)
+                except FileNotFoundError:
+                    pass
+            return {
+                "ok": True,
+                "action": "revoke",
+                "recovered_pending": True,
+                "rebased": bool(vres.get("rebased")),
+                "account_pub": acct_pub_v,
+                "operator_pub": vres["operator_pub"],
+                "revoked_user_pub": user_pub,
+                "revoked_at": vres["revoked_at"],
+                "iat": vres["iat"],
+                "revocation_count": vres["revocation_count"],
+                "claims_update_subject": vres["claims_update_subject"],
+                "out_jwt_path": out_jwt_abs_str,
+            }
+
+        req: dict[str, Any] = {
+            "account_jwt": acct_jwt,
+            "user_pub": user_pub,
+            "min_revocation_epoch": min_rev_epoch,
+            "max_jwt_bytes": MAX_JWT_BYTES,
+        }
+        if expected_account_pub is not None:
+            req["expected_account_pub"] = expected_account_pub
+        if auth_account_state is not None:
+            req["authoritative_account_state"] = auth_account_state
+        if existing_out_jwt is not None:
+            req["existing_out_jwt"] = existing_out_jwt
+        if sidecar_jwt is not None:
+            req["recovery_jwt"] = sidecar_jwt
+        if overflow_seal is not None:
+            req["overflow_seal"] = overflow_seal
+        if a.operator_pub:
+            req["operator_pub"] = a.operator_pub
+
+        res, _ = _run_node_bridge("revoke-user", req, signing_seed=op_seed)
+
+        # Write-ahead journal: enforce MAX_JWT_BYTES (recording a signed O(1) overflow seal on breach)
+        # and MAX_STATE_BYTES BEFORE exposing --out-jwt, keeping session revoked=False until published.
+        acct_pub = res["account_pub"]
+        if res.get("overflow"):
+            _write_in_dir_fd(
+                state_dir_fd,
+                _overflow_seal_name(state_path.name, acct_pub),
+                str(res["overflow_seal"]).strip() + "\n",
+                "overflow seal",
+                mode=0o600,
+                exclusive=False,
+            )
+            raise CredsError(
+                f"signed account JWT exceeds {MAX_JWT_BYTES} byte ceiling "
+                f"({res['merged_jwt_bytes']} bytes); signed overflow seal persisted to block rollback",
+                EXIT_FAIL,
+            )
+        acct_jwt_body = _assert_jwt_size(res["account_jwt"], "signed account JWT")
+        if res.get("migrated_v2_seal"):
+            _write_in_dir_fd(
+                state_dir_fd,
+                _overflow_seal_name(state_path.name, acct_pub),
+                str(res["migrated_v2_seal"]).strip() + "\n",
+                "overflow seal",
+                mode=0o600,
+                exclusive=False,
+            )
+        state["accounts"][acct_pub] = {
+            "last_iat": res["iat"],
+            "revocations": res["all_revocations"],
+            "pending_revoke": {
+                "user_pub": user_pub,
+                "out_jwt_path": out_jwt_abs_str,
+                "jwt": res["account_jwt"],
+                "iat": res["iat"],
+                "revoked_at": res["revoked_at"],
+            },
+        }
+        for rec in state["sessions"].values():
+            if isinstance(rec, dict) and rec.get("user_pub") == user_pub:
+                rec["revocation_pending"] = True
+        state_payload_pending = _prune_and_encode_state(state)
+        _write_in_dir_fd(
+            state_dir_fd,
+            state_path.name,
+            state_payload_pending,
+            "state file",
+            mode=0o600,
+            exclusive=False,
+        )
+
+        _write_in_dir_fd(
+            out_dir_fd,
+            a.out_jwt.name,
+            acct_jwt_body,
+            "--out-jwt",
+            mode=0o644,
+            exclusive=False,
+        )
+
+        # Only after --out-jwt is durably written and dir-fsynced: clear pending_revoke,
+        # mark revoked=True, and idempotently unlink any leftover recovery/seal sidecar.
+        state["accounts"][acct_pub].pop("pending_revoke", None)
+        for rec in state["sessions"].values():
+            if isinstance(rec, dict) and rec.get("user_pub") == user_pub:
+                rec["revoked"] = True
+                rec["revoked_at"] = res["revoked_at"]
+                rec.pop("revocation_pending", None)
+        _write_in_dir_fd(
+            state_dir_fd,
+            state_path.name,
+            _prune_and_encode_state(state),
+            "state file",
+            mode=0o600,
+            exclusive=False,
+        )
+        for cleanup_name in (
+            _recovery_jwt_name(state_path.name, acct_pub),
+            _overflow_seal_name(state_path.name, acct_pub),
+        ):
+            try:
+                os.unlink(cleanup_name, dir_fd=state_dir_fd)
+                _fsync_dir_fd(state_dir_fd)
+            except FileNotFoundError:
+                pass
+
+        return {
+            "ok": True,
+            "action": "revoke",
+            "account_pub": res["account_pub"],
+            "operator_pub": res["operator_pub"],
+            "revoked_user_pub": res["revoked_user_pub"],
+            "revoked_at": res["revoked_at"],
+            "iat": res["iat"],
+            "revocation_count": res["revocation_count"],
+            "claims_update_subject": res["claims_update_subject"],
+            "out_jwt_path": str(abs_out_parent / a.out_jwt.name),
+        }
+    finally:
+        if state_lock_fd >= 0:
+            os.close(state_lock_fd)
+        if state_dir_fd >= 0:
+            os.close(state_dir_fd)
+        if out_lock_fd >= 0:
+            os.close(out_lock_fd)
+        os.close(out_dir_fd)
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(
+        prog="ade-cloud-creds",
+        description="S9 Phase 2 NATS Operator-JWT credential manager for ade-nats-cloud",
+        allow_abbrev=False,
+    )
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s_init = sub.add_parser("init-hierarchy", allow_abbrev=False)
+    s_init.add_argument("--out-dir", type=Path, required=True)
+
+    s_mint = sub.add_parser("mint", allow_abbrev=False)
+    s_mint.add_argument("--session-id", required=True)
+    s_mint.add_argument("--creds-out", type=Path, required=True)
+    s_mint.add_argument("--account-pub", default=None)
+    s_mint.add_argument("--ttl", type=int, default=14400)
+    s_mint.add_argument("--seed-file", type=Path, default=None)
+    s_mint.add_argument("--state-file", type=Path, default=None)
+
+    s_ver = sub.add_parser("verify", allow_abbrev=False)
+    s_ver.add_argument("--jwt-file", type=Path, required=True)
+    s_ver.add_argument("--account-pub", required=True)
+    s_ver.add_argument("--signing-pub", default=None)
+    s_ver.add_argument("--session-id", required=True)
+    s_ver.add_argument("--now", type=int, default=None)
+
+    s_rev = sub.add_parser("revoke", allow_abbrev=False)
+    s_rev.add_argument("--account-jwt-file", type=Path, required=True)
+    s_rev.add_argument("--user-pub", default=None)
+    s_rev.add_argument("--session-id", default=None)
+    s_rev.add_argument("--out-jwt", type=Path, required=True)
+    s_rev.add_argument("--operator-pub", default=None)
+    s_rev.add_argument("--seed-file", type=Path, default=None)
+    s_rev.add_argument("--state-file", type=Path, default=None)
+
+    try:
+        a = p.parse_args(argv)
+    except SystemExit as exc:
+        return EXIT_REFUSED if exc.code else EXIT_OK
+
+    try:
+        if a.cmd == "init-hierarchy":
+            out = cmd_init_hierarchy(a)
+        elif a.cmd == "mint":
+            out = cmd_mint(a)
+        elif a.cmd == "verify":
+            out = cmd_verify(a)
+        else:
+            out = cmd_revoke(a)
+        print(json.dumps(out, indent=2, sort_keys=True))
+        return EXIT_OK
+    except CredsError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, indent=2, sort_keys=True))
+        return exc.exit_code
+    except OSError as exc:
+        print(json.dumps({"ok": False, "error": f"filesystem error: {exc}"}, indent=2, sort_keys=True))
+        return EXIT_FAIL
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

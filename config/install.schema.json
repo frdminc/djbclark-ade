@@ -103,6 +103,13 @@
               "minLength": 1
             }
           },
+          "system_argv_arch": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
           "platforms": {
             "type": "array",
             "items": {
@@ -240,7 +247,7 @@
               "timezone": {
                 "type": "string",
                 "minLength": 1,
-                "description": "IANA timezone for paseo schedule create; ADE_TIMEZONE used when omitted"
+                "description": "IANA timezone for paseo schedule create; ADE_TIMEZONE used when omitted, else the host zone (TZ, then the /etc/localtime symlink; none = UTC)"
               },
               "provider": {
                 "type": "string",

@@ -1,0 +1,16 @@
+# Claude subscription accounts that djbclark-ade routing launches WITHOUT touching the machine-wide login
+# (operator ruling 2026-12-05: accounts are chosen by routing, not by cswap). Read by bin/ade-claude-account.
+#
+# The DEFAULT login (whatever `~/.claude.json` says; today the Max 20x djbclark@gmail.com) is not listed: it is the
+# plain `claude` Paseo provider. Each [[account]] below is an ADDITIONAL account that lives in its own
+# CLAUDE_CONFIG_DIR and is exposed as a Paseo profile provider (`extends = "claude"`, `env.CLAUDE_CONFIG_DIR`).
+# Claude Code keeps credentials per config dir (own `.credentials.json`; on macOS its own hashed Keychain item), so a
+# session in that dir never changes, and never reads, the default login (docs/claude-account-profiles.md has the sources).
+
+[[account]]
+id = "pro"                                   # short name for the CLI: ade-claude-account status pro
+email = "djbclark@mit.edu"                   # the account that must be signed in there (aiuse `account` field)
+plan = "Pro $20"                             # display only
+config_dir = "~/.claude-accounts/pro"        # absolute after ~ expansion; the exact string exported as CLAUDE_CONFIG_DIR
+paseo_provider = "claude-mit"                # id under agents.providers in ~/.paseo/config.json
+label = "Claude (MIT)"

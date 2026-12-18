@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import shlex
 import stat
@@ -119,6 +120,26 @@ def _groups(root: Path, files: Sequence[str]) -> dict[tuple[str, ...], list[str]
     return groups
 
 
+def _info_pass(tool: str, root: Path, args: Sequence[str], batch: Sequence[str]) -> int:
+    proc = core.read_tool([tool, "--norc", "-S", "info", "-f", "json", *args, "--", *batch], root,
+                          omit_env=("SHELLCHECK_OPTS",), stdin=subprocess.DEVNULL)
+    try:
+        report = json.loads(proc.stdout)
+        if (proc.returncode not in (0, 1) or not isinstance(report, list)
+                or (proc.returncode == 1 and not report)):
+            raise ValueError
+        lines = [
+            core.diagnostic_line(f"{entry['file']}:{entry['line']}:{entry['column']}: "
+                                 f"info SC{entry['code']}: {entry['message']}")
+            for entry in report if entry["level"] == "info"
+        ]
+    except (KeyError, ValueError, TypeError):
+        raise core.LintError(f"ShellCheck info pass could not check (exit {proc.returncode})") from None
+    for line in lines:
+        print(f"ade-lint: shell: {line}", flush=True)
+    return len(lines)
+
+
 def check(root: Path, files: Sequence[str]) -> int | core.Checked:
     tool = core.find_tool("shellcheck", root)
     if tool is None:
@@ -130,6 +151,7 @@ def check(root: Path, files: Sequence[str]) -> int | core.Checked:
     if probe.returncode:
         raise core.LintError(f"`shellcheck --version` failed (exit {probe.returncode})", core.NO_TOOL)
     result = core.CLEAN
+    advisory = 0
     for args, group in groups.items():
         for batch in core.batches(group):
             rc = core.run_tool([tool, "--norc", "-S", "warning", *args, "--", *batch], root,
@@ -137,6 +159,9 @@ def check(root: Path, files: Sequence[str]) -> int | core.Checked:
             if rc not in (0, 1):
                 print(f"ade-lint: shell: ShellCheck could not check (exit {rc})", file=sys.stderr, flush=True)
                 result = core.FAILED
-            elif rc == 1:
+                continue
+            if rc == 1:
                 result = max(result, core.FINDINGS)
+            advisory += _info_pass(tool, root, args, batch)
+    print(f"ade-lint: shell: ShellCheck info: {advisory} advisory finding(s)", file=sys.stderr, flush=True)
     return core.Checked(result, None) if result == core.FAILED else result

@@ -1,0 +1,1665 @@
+# source_id: S010
+# url: https://github.com/djbclark/djbclark-ade
+# content_type: text/plain
+# http_status: 200
+# final_url: https://github.com/djbclark/djbclark-ade
+# via_proxy: false
+
+=== route_agent.py policy --md ===
+# Routing policy
+
+Source: `/Users/djbclark/src/djbclark-ade/config/ade.toml`
+
+## Services × kinds
+
+| service | judgment | frontier | code | bulk | research | mechanical | github | realtime-web | api-only | ui-automation |
+|---|---|---|---|---|---|---|---|---|---|---|
+| claude | r1 `opus --effort high` | r2 `claude-mythos-5-2 --effort high` | r12 `sonnet --effort high` | r32 `haiku --effort low` | r10 `opus --effort high` | r30 `haiku --effort low` | — | — | — | r1 `sonnet --effort high` |
+| omp | r2 `anthropic/claude-opus-5-5 --effort high` | — | r13 `anthropic/claude-sonnet-5-5 --effort high` | r35 `anthropic/claude-haiku-5-5 --effort low` | — | — | — | — | r1 `anthropic/claude-sonnet-5-5 --effort high` | — |
+| codex | r3 `gpt-*-sol --effort high` | r1 `gpt-*-astra --effort high` | r13 `gpt-*-sol --effort medium` | r20 `gpt-*-luna --effort low` | r13 `gpt-*-sol --effort high` | r12 `gpt-*-luna --effort low` | — | — | — | r4 `gpt-*-sol --effort high` |
+| opencode-zen-free | — | — | r45 | r5 | — | r5 | — | — | — | — |
+| opencode-go | — | — | — | r2 `opencode-go/minimax-m3` | — | r1 `opencode-go/gpt-6-luna --effort low` | — | — | — | — |
+| cursor-auto | — | — | r14 `default` | r6 `default` | r12 `default` | r4 `default` | — | — | — | — |
+| cursor | — | — | r20 `cursor/composer-2.5` | r18 `cursor/composer-2.5` | r18 `cursor/composer-2.5` | r10 `cursor/composer-2.5` | — | — | — | — |
+| cursor-grok | — | r6 `grok-*` | — | — | r14 `grok-*` | — | — | — | — | — |
+| zai | — | — | — | r8 `zai/glm-5.3-flash --effort high` | r18 `zai/glm-5.3-flash --effort high` | r9 `zai/glm-5.3-flash --effort low` | — | — | — | — |
+| cursor-cloud | — | — | r24 `claude-sonnet-5-5` | r26 `claude-haiku-5-5` | r22 `claude-sonnet-5-5` | r18 `claude-haiku-5-5` | — | — | — | — |
+| antigravity-neon | r2 `gemini-*-neon --effort high` | r3 `gemini-*-neon --effort high` | r13 `gemini-*-neon --effort high` | — | r11 `gemini-*-neon --effort high` | — | — | — | — | r2 `gemini-*-neon --effort high` |
+| antigravity-carbon | r5 `gemini-*-carbon --effort high` | r4 `gemini-*-carbon --effort high` | — | — | r15 `gemini-*-carbon --effort high` | — | — | — | — | — |
+| clinepass | r40 `clinepass/cline-pass/kimi-k3.1-pro` | — | r40 `clinepass/cline-pass/glm-5.3-flash` | r40 `clinepass/cline-pass/mimo-v2.6-flash` | r38 `clinepass/cline-pass/mimo-v2.6-pro` | r40 `clinepass/cline-pass/mimo-v2.6-flash` | — | — | — | — |
+| go | r38 `opencode-go/kimi-k3.1-pro` | — | r38 `opencode-go/glm-5.3-flash` | r38 `opencode-go/hy4-flash` | r36 `opencode-go/hy4` | r38 `opencode-go/hy4-flash` | — | — | — | — |
+| venice | r50 `venice/openai-gpt-62-astra` | — | r50 `venice/z-ai-glm-5-3` | r50 `venice/qwen-3-8-flash` | r50 `venice/openai-gpt-62-sol` | — | — | — | — | — |
+| rfab | r50 `rfab/openai:gpt-6.2-astra` | — | r50 `rfab/openai:gpt-6.2-sol` | r50 `rfab/openrouter:deepseek/deepseek-v4.1-flash` | — | — | — | — | — | — |
+| opencode-zen | — | — | r50 | r50 | — | — | — | — | — | — |
+
+## Pools
+
+| service | Paseo provider (agent) | billing | note |
+|---|---|---|---|
+| claude | claude | subscription | orchestration pool (the default gmail login: Mythos 5.2 plus Cyber Verification on Opus/Sonnet, same model names, so security work other agents refuse goes here: operator 2026-12-06); frontier runs Mythos 5.2, assumed to share the Fable sublimit until aiuse shows its own window; Fable is a sublimit of the SAME weekly window (at most 50% of it), not a separate allowance |
+| omp (retired) | omp | credits | Claude Max monthly API credits (expiring grant); API-only work first, then judgment (adversary rounds), else code/bulk so the credits are spent before the reset. Row stays retired until Pi Anthropic acceptance. |
+| codex | codex | subscription | Codex/ChatGPT monthly subscription windows (pool family default), isolated from OpenAI API prepaid credits; frontier astra one per wave, everyday kinds (sol/luna) only while the subscription window is fresh and >= plenty_min |
+| opencode-zen-free (retired) | none (API pool) | free | free half of opencode-zen; usable by Claude via the opencode TUI and by Hermes as a direct API provider |
+| opencode-go (retired) | opencode | subscription | Go Plus shares one monthly allowance; bulk and mechanical only, never code; costly models require bounded read-only advice (config/go-model-policy.json) |
+| cursor-auto | cursor | subscription | Cursor Auto/Composer pool; monthly, use-it-or-lose-it |
+| cursor | pi | subscription | Composer 2.5 through the retained vendor CLI; Cursor owns inner tools, so direct Pi-hook tasks exclude this route |
+| cursor-grok | cursor | subscription | The newest xAI Grok model on Cursor's third-party model pool (operator 2026-11-21: research lead and reviewer, skills/research 1b). Not the never-routed standalone grok CLI, and never the GrokBot Chief-of-Staff pool (grok-bot stays in never_route). |
+| zai | pi | subscription | Direct Pi tool loop; fresh named Z.ai quota required; no API/subscription or other-account inference |
+| cursor-cloud | `cursor-cloud launch` (not a Paseo provider) | subscription | Cursor Cloud Agent: leaves the Mac, pushes a branch, lead opens the PR; API price on the Cursor pool |
+| antigravity-neon | antigravity | subscription | Gemini 4 Neon at high effort, up to 512K context in Antigravity (1M is the Gemini API figure); Google AI Ultra 20x since 2026-11-21: one shared google:gemini 5-hour + weekly window for every Gemini model (2026-11-30: only Neon and Carbon remain in Antigravity Gemini pool routing; non-Gemini claude_gpt pool unaffected). A normal frontier, judgment, code, research and ui-automation pool (operator 2026-11-21), canary max=1 until a turn succeeds. |
+| antigravity-carbon | antigravity | subscription | Gemini 4 Carbon at high effort, up to 512K context in Antigravity (1M is the Gemini API figure); shares the google:gemini 5-hour + weekly window with antigravity-neon on Google AI Ultra 20x (2026-11-30: only Neon and Carbon remain in Antigravity Gemini pool routing; non-Gemini claude_gpt pool unaffected). Ranked behind Neon for everyday efficiency (~32% higher token cost per task), selectable for deep architecture, security and research slices. |
+| clinepass | none (API pool) | subscription | Hermes-usable API pool; watch the burn alert; never a slice target outside its repo scope |
+| go | pi | subscription | OpenCode Go via Pi (shares opencode-go quota; techno-euphora-lead open-weights substrate only) |
+| venice | none (API pool) | prepaid | Venice.ai via Pi, specific operator approval only (ADE_ALLOW_VENICE=1; Dann agents exempt) |
+| rfab | none (API pool) | prepaid | Reality Fabricator via Pi, explicit operator request only |
+| opencode-zen (retired) | opencode | prepaid | paid half of opencode-zen; prepaid tier retired 2026-08-23 |
+
+## Gates and caps
+
+| key | value |
+|---|---|
+| keeper reserved pools | claude |
+| keeper low-bid floor | 60% |
+| keeper low-bid families | sonnet, haiku |
+| routing.never_route | agy, aider, alibaba, antigravity, cline, clinepass, copilot, crush, devin, go, goose, grok, grok-bot, hermes, kiro, muse, pi, qwen, rfab, venice, venicecode, zcode |
+| routing.repo_scoped (overrides never_route for that repo) | clinepass: techno-euphora only, >= 40% left; go: techno-euphora only, >= 40% left |
+| dispatch.operator_gated | hermes, venice, rfab |
+| dispatch.fable_gated_efforts | xhigh, max |
+| dispatch.inflight_cap | (none) |
+| dispatch.estimate_floor | codex:frontier=60.0, codex:judgment=25.0, codex=10.0, claude=8.0 |
+| dispatch.frontier_models | gpt-*-astra, fable, mythos |
+| dispatch.frontier_slice_models | gemini-*-neon, gemini-*-neon-high, gemini-*-carbon, gemini-*-carbon-high, grok-* |
+| gates.frontier1_per_wave / frontier2_per_wave | 2 / 1 |
+| routing.plenty_min | 20 |
+| gates.frontier1_min_left | 15 |
+| gates.frontier1_window_min_left | 30 |
+| gates.frontier2_min_left | 60 |
+| routing.burn_first_min | 40.0 |
+| routing.burn_first_waste_min | 30.0 |
+| routing.pace_penalty_above | 1.5 |
+| routing.pace_penalty | 6.0 |
+| routing.pace_penalty_judgment_factor | 0.5 |
+
+## Lead / orchestrator session
+
+The session that dispatches slices runs on this; a Fable 5.2 lead is allowed (`[lead].fable_lead = true`, operator 2026-11-07; set it to false for the 2026-10-23 never-a-Fable-lead rule).
+
+| key | value |
+|---|---|
+| lead.model | opus |
+| lead.effort | high |
+| lead.pipeline_model | sonnet |
+| lead.pipeline_effort | medium |
+| lead.fable_lead | true |
+
+pipeline lead: sonnet at medium; high for judgment turns (`/effort high`, or the Paseo `--thinking` setting; back to the pipeline effort afterwards).
+
+
+=== paseo provider ls --json ===
+[
+  {
+    "provider": "claude",
+    "label": "Claude",
+    "status": "available",
+    "enabled": "Enabled",
+    "defaultMode": "auto",
+    "modes": "Plan Mode, Always Ask, Accept File Edits, Auto mode, Bypass"
+  },
+  {
+    "provider": "codex",
+    "label": "Codex",
+    "status": "available",
+    "enabled": "Enabled",
+    "defaultMode": "auto-review",
+    "modes": "Default Permissions, Auto-review, Full Access"
+  },
+  {
+    "provider": "copilot",
+    "label": "Copilot",
+    "status": "unavailable",
+    "enabled": "Disabled",
+    "defaultMode": "https://agentclientprotocol.com/protocol/session-modes#agent",
+    "modes": ""
+  },
+  {
+    "provider": "opencode",
+    "label": "OpenCode",
+    "status": "unavailable",
+    "enabled": "Disabled",
+    "defaultMode": "default",
+    "modes": ""
+  },
+  {
+    "provider": "pi",
+    "label": "Pi",
+    "status": "available",
+    "enabled": "Enabled",
+    "defaultMode": "default",
+    "modes": ""
+  },
+  {
+    "provider": "omp",
+    "label": "Oh My Pi",
+    "status": "unavailable",
+    "enabled": "Disabled",
+    "defaultMode": "full",
+    "modes": ""
+  },
+  {
+    "provider": "antigravity",
+    "label": "Antigravity",
+    "status": "available",
+    "enabled": "Enabled",
+    "defaultMode": "full-access",
+    "modes": "Default, Accept edits, Auto, Plan, Full access"
+  },
+  {
+    "provider": "goose",
+    "label": "goose (Bedrock Scout)",
+    "status": "unavailable",
+    "enabled": "Disabled",
+    "defaultMode": "default",
+    "modes": ""
+  },
+  {
+    "provider": "hermes",
+    "label": "Hermes",
+    "status": "available",
+    "enabled": "Enabled",
+    "defaultMode": "default",
+    "modes": "Default, Accept Edits, Don't Ask, Full access"
+  },
+  {
+    "provider": "muse",
+    "label": "Muse Code",
+    "status": "unavailable",
+    "enabled": "Disabled",
+    "defaultMode": "default",
+    "modes": ""
+  },
+  {
+    "provider": "herdr-generic",
+    "label": "Generic (Herdr)",
+    "status": "available",
+    "enabled": "Enabled",
+    "defaultMode": "default",
+    "modes": ""
+  },
+  {
+    "provider": "herdr-pi",
+    "label": "Pi (Herdr)",
+    "status": "available",
+    "enabled": "Enabled",
+    "defaultMode": "default",
+    "modes": ""
+  },
+  {
+    "provider": "cline",
+    "label": "Cline",
+    "status": "unavailable",
+    "enabled": "Disabled",
+    "defaultMode": "default",
+    "modes": ""
+  },
+  {
+    "provider": "grok",
+    "label": "Grok",
+    "status": "available",
+    "enabled": "Enabled",
+    "defaultMode": "default",
+    "modes": ""
+  },
+  {
+    "provider": "cursor",
+    "label": "Cursor",
+    "status": "available",
+    "enabled": "Enabled",
+    "defaultMode": "default",
+    "modes": "Agent, Plan, Ask"
+  },
+  {
+    "provider": "gemini",
+    "label": "Gemini CLI",
+    "status": "unavailable",
+    "enabled": "Disabled",
+    "defaultMode": "default",
+    "modes": ""
+  },
+  {
+    "provider": "qwen-code",
+    "label": "Qwen Code",
+    "status": "unavailable",
+    "enabled": "Disabled",
+    "defaultMode": "default",
+    "modes": ""
+  },
+  {
+    "provider": "claude-mcp-chrome-devtools",
+    "label": "Claude + chrome-devtools",
+    "status": "available",
+    "enabled": "Enabled",
+    "defaultMode": "auto",
+    "modes": "Plan Mode, Always Ask, Accept File Edits, Auto mode, Bypass"
+  },
+  {
+    "provider": "claude-mit",
+    "label": "Claude (MIT)",
+    "status": "available",
+    "enabled": "Enabled",
+    "defaultMode": "auto",
+    "modes": "Plan Mode, Always Ask, Accept File Edits, Auto mode, Bypass"
+  }
+]
+
+
+=== docs/model-rankings.md ===
+# Model rankings — frontier vs near-frontier (snapshot)
+
+**2026-11-19** snapshot. This is the record that tells routing which models are *frontier*
+(the gated allowance: `--kind frontier` only, "advises, never edits") and which are *near-frontier*
+(strong everyday picks, ungated, used for judgment/code at high effort). Live checks update
+this page; it is linked from `docs/model-routing.md` and `config/ade.toml` `[dispatch].frontier_models`.
+
+Search done 2026-11-19: the Artificial Analysis Coding Agent Index and Intelligence Index, plus community
+consensus (the operator's own 2026-11-19 table as a cross-check). Scores move daily; dates on every number.
+
+## A. Current standings (what "rank" means today)
+
+Coding-agent strength (Artificial Analysis **Coding Agent Index**, 2026-11-19):
+
+| Model | Coding-agent index | Intelligence index | Notes |
+| --- | --- | --- | --- |
+| Gemini 4 Neon | 59 | 61 | #1 on coding-agent; mid Gemini tier, not the top "Carbon" |
+| Claude Fable 5.2 | 58 | 65 | tied coding #2; **#1 Intelligence**; slower + pricier |
+| Claude Opus 5.5 | 58 | 59 | tied with Fable on coding; edges Neon on Terminal-Bench 4.1 / FrontierCode 2.0 |
+| GPT-6.2 Astra | 53 | 62 | step behind on coding-agent, #2 Intelligence |
+| Gemini 4 Carbon | (leads some indices) | — | top Gemini tier; e.g. leads ArtificialWatch |
+| GPT-6.2 Sol | (value tier) | — | strong value vs Astra |
+| older gens (Fable 5.0/5.1, GPT-6 Astra, GPT-6.1 Sol) | trail | — | superseded; keep only where still routed |
+
+Cost per coding-agent task (why lower tiers still win everyday work): Neon ~$6.86 vs Fable ~$15.47.
+API list price (1M in/out): Neon $3/$15, Opus $4/$20. Fable is much slower on Intelligence tasks
+(~42 min vs ~14 Astra, ~22 Neon).
+
+## B. Frontier vs near-frontier (the decision, 2026-11-19)
+
+**Frontier** = a model you reserve for the hardest advisory work and spend the Frontier allowance on
+(`[gates.frontier]`). The cut is: **top band of the coding-agent index (≥ ~53 on the agentic index) AND a
+vendor's top/flagship model**, i.e. the model its vendor puts out as the apex, not a value cut-down.
+
+1. **Claude Fable 5.2** — frontier-1 (claude). Intelligence #1, coding tied #1-2.
+2. **GPT-6 Astra family (6 → 6.1 → 6.2)** — frontier-2 (codex). Intelligence #2, coding 53.
+3. **Gemini 4 Neon** — *new* frontier on antigravity. Coding-agent #1, near-top Intelligence, near-half Fable's cost.
+   Promoted 2026-11-21 to `antigravity-neon` (`good_at frontier = 3`, `judgment = 2`, `code = 13`, `research = 11`,
+   `ui-automation = 2`). Note: an earlier Neon probe on 2026-11-19 returned `Resource has been exhausted` at 4.8 % use,
+   and `antigravity` remains a canary pool.
+4. **Gemini 4 Carbon** — *new* frontier on antigravity. Top Gemini tier (leads some indices); routed as
+   `antigravity-carbon` (2026-11-30, sharing `google:gemini` with `antigravity-neon`, ranked behind Neon for cost).
+
+**Near-frontier** = the band right below: strong, cheaper, the everyday high-effort picks. Not gated;
+they are the judgment/code/frontier-fallback workhorses.
+
+1. **Claude Opus 5.5** — coding tied with Fable (58) but ~half the cost; the judgment workhorse, not a
+   spend-the-allowance model.
+2. **GPT-6.x Sol** — value frontier-adjacent everyday code.
+3. **Claude Sonnet 5.5** — everyday code.
+
+*Pruned 2026-11-30 (section C): Gemini 4 Argon (retired from `agy models`) and Gemini 4 Hydrogen (unrouted; only Neon and Carbon are routed on `antigravity`).*
+
+### Why Opus stays near-frontier, not frontier
+
+Opus 5.5 scores 58 on the coding-agent index (tied with Fable) but is materially cheaper and faster, so
+it is the *default judgment* tier, not a gated "spend the allowance" apex. Frontier is not "highest score,
+period" — it is "apex model you save for the rare hardest call", which on current boards is the *fixed-cost
+flagship* (Fable/Astra/Neon/Carbon), while the near-frontier band is the *value apex* (Opus, Sol, Sonnet).
+
+## C. Pruning rule
+
+- Every model reachable through any routing pool stays listed, tagged **frontier** or **near-frontier**.
+- A model is dropped from the table only when it is **not routed for any kind** (retired/superseded/never-route),
+  i.e. it could never be picked — not merely because it ranks low. Low-but-routed models (a cheap bulk/mechanical
+  tier) keep a one-line row so the lookup stays complete.
+- Older generations (Fable 5.0/5.1, GPT-6 Astra, GPT-6.1 Sol, Gemini 3.x) are pruned to "superseded" rows and
+  drop their detailed columns once nothing routes to them.
+
+## D. Refresh procedure (periodic; script-owned)
+
+1. Search the shared Firecrawl MCP first (`firecrawl_search`, then `firecrawl_scrape` on a hit), never the paid
+   `mcp__claude_ai_Firecrawl__*`. Query the current coding-agent / intelligence leaderboards (Artificial Analysis
+   Coding Agent Index + Intelligence Index, plus one community board for consensus).
+2. Cross-check against the operator's latest table and against `paseo provider models <p>` / `agy models` for what
+   actually exists in each vendor family (a rank means nothing if the model isn't reachable on this machine).
+3. Re-classify each reachable model as frontier vs near-frontier using the B cut, re-price from the board or API
+   list, and update `[dispatch].frontier_models` when the frontier set changes (a new apex model, or a dropped one).
+4. Record the snapshot date and a `Prior art / docs checked` note; keep every citation and the counter-evidence (a
+   board that disagrees) so the page stays an audit, not a vibes table.
+
+Implemented as `bin/ade-model-rankings refresh` (zero-token; scrapes both boards through the self-hosted Firecrawl
+API, rewrites section A above and `docs/model-rankings.data.json`), run by the weekly launchd job
+`com.djbclark.ade-model-rankings`; `bin/ade-model-rankings check` is the stale/incomplete drift guard. Per
+`~/CLAUDE.md` order 13 this is a script, never a recurring model prompt.
+
+=== docs/model-routing.md ===
+# Model and effort routing
+
+Snapshot **2026-11-09** (model tiers as data; rewritten by slim-down E7 on 2026-11-08; the 2026-08-23 service matrix, the
+per-service effort tables and the dated policy updates that were here are in git history). Goal: know which models are
+reachable through which pool on this machine, which budget each spends, and route every slice by vendor × model ×
+effort × context window. The method is the `model-routing` skill (`skills/model-routing/SKILL.md`); this page is the
+record of what feeds it and why. Percentages drift constantly: re-probe, never trust a page for balances.
+
+**2026-12-06 operator ruling, Mythos replaces Fable on every verified Claude account:** the router's `claude` service (the
+default `djbclark@gmail.com` login, which has Mythos access) takes `frontier` slices on **Mythos 5.2** (`claude-mythos-5-2`)
+instead of Fable 5.2: same model, no safeguard interventions, same price. `[model_tiers.vendor.claude].roles.frontier`, the
+service's `models.frontier` and `[dispatch].frontier_models` (`mythos` added next to `fable`) carry it. The `claude-mit` profile
+(`config/claude-accounts.toml`) is not verified, is not a routed service, and stays on Fable if anyone launches it by hand.
+That gmail login also has Cyber Verification on Opus 5.5 and Sonnet 5.5 (same model names, fewer refusals): **security work
+another agent refuses or trips on is routed to the `claude` service (`opus`/`sonnet`, `mythos` for frontier), not retried
+elsewhere.** Trade-off the operator accepted: Mythos use requires 30-day data retention by default (ZDR only for eligible Cyber
+Verification customers who already had it). Open pick, reversible: Mythos is assumed to bill the same `fable` sublimit
+(`pools.frontier`) and the `fable-wait` list; change `pool_family`/`label_has` once aiuse shows a Mythos window of its own.
+
+**2026-11-13 operator ruling, Fable short:** "If we are out of Fable use for a time period we should wait, not automatically
+degrade. If we already automatically degraded, we should make a list of stuff for Fable 5.2 to check on when it comes back,
+and we should have a timer to start up work 1 minute after the next time window starts." A claude `frontier` slice is Fable or
+it waits (other frontier families are not a degrade); `bin/fable-wait` keeps the list and arms the one-shot wake
+(`skills/model-routing/SKILL.md` D3a, `docs/scheduling.md`).
+
+Current operator decision: Pi is the sole general-purpose third-party TUI; vendor monthly-plan clients and Hermes remain. The legacy omp/OpenCode transport rows below are marked `retired = true` in policy, so they cannot win automatic dispatch. Their pool metadata is preserved for a validated Pi migration. Pi catalog discovery remains disabled in the generic router to avoid merging independent vendor pools. See [migration evidence and acceptance](tui-security-and-pi-migration.md); API checks and vendor subscription allowances stay distinct.
+
+## A. Where the numbers live
+
+A1. `config/ade.toml` (kinds, each pool's ranks per kind and suggested `--model [--effort]`, the quality band, the
+plenty gate, burn-first and pace knobs, the never-route list and aliases, dispatch gates and estimate floors, the lead's
+model) and `config/ade.toml [gates.frontier]` (the frontier allowance, `docs/gates.md`). Print both with
+`bin/route_agent.py policy --md` (or `policy` for JSON); no other file restates them.
+Model frontier vs near-frontier classification and the current standings snapshot live in
+[`docs/model-rankings.md`](model-rankings.md) (the ranking page; linked from `[dispatch].frontier_models`).
+Since **2026-11-10**, runtime routing reads these values through
+`ade_config.load_effective`: a valid `config/ade.toml` replaces the legacy base
+when present, and `~/.config/djbclark-ade/local.toml` overlays it per leaf
+(service arrays replace whole). `ROUTING_POLICY` isolates the routing domain
+from unified/local routing values. Invalid inputs stop initialization; the final
+overlaid routing policy retains the legacy shape/default validation. `policy`
+reports base/local source provenance. Explicit `load_policy(path)` and
+`reload_policy(path)` remain isolated legacy reads. The router's tier helpers
+use one validated effective model-tier snapshot, refreshed by default reload;
+`MODEL_TIERS_TOML` isolates that domain and preserves its legacy default fallback.
+See [config precedence](config-migration.md).
+A2. `bin/route_agent.py plan --kinds …` applies them to the live quota and prints one `ade-worker-run --lead … --slice … --cwd … [--target-host HOST] -- --provider … --no-wait` line per slice (rd-01, 2026-11-14; `--lead` defaults to `$PASEO_AGENT_ID`; a missing input leaves `<lead>` / `<slice>` and fills `dispatch_warnings`; `route` still prints the bare `paseo run` template); fleet placement flags `--host auto|local|<name>`, `--local-only`, `--os any|macos|linux`, and `--require-cap CAP` select target hosts via `bin/ade_fleet_router.py` when `[fleet].enabled = true` (or when an explicit `--host <name>` canary override is passed; see [docs/fleet-load-distribution.md](fleet-load-distribution.md) §V.A);
+`route`, `show`, `services [--check-models]`, `calibrate`, `substrate` and `hermes-chain` are its other commands.
+A2.1. **Keeper quota reservation (2026-12-02, #1209).** `[routing.reserved_pools].keeper` names the keeper's quota
+pools. The shipped policy reserves `claude`, including services that share that pool. Use `route --role keeper`
+or `plan --role keeper` to route a keeper seat within its reservation without the transient cap. All normal quota
+and routing gates still apply. The main thought-thread seat uses `--role thought-thread` or its existing
+`--role techno-euphora-lead`, which keeps it off the keeper pool. List other thought-thread role names in
+`[routing.keeper_low_bid].separate_roles`.
+
+Transient workers may use the keeper pool when every quota window has a fresh reading and at least 60% headroom.
+`[routing.keeper_low_bid]` configures that floor and the allowed model families. Sonnet and Haiku profiles keep their
+models. Judgment and frontier slices, Opus profiles (including Claude's research profile), and unprofiled
+work skip the pool. Plans show the cap on a selected route or the reason the pool was skipped. The cap uses
+a quota snapshot, so running workers can still spend quota after a plan is printed. Omitting or emptying
+`[routing.reserved_pools]` disables the reservation.
+
+The router uses the static reservation today. Automatic derivation from live seat placement is follow-up work
+using the seat-to-pool lookup tracked in [aiuse #69](https://github.com/djbclark/aiuse/issues/69).
+
+A2a. **Unattended dispatch (2026-11-12):** `Choice.dispatch` adds the provider-native mode from `[dispatch].unattended_modes`: Claude `bypassPermissions`, Codex and Antigravity `full-access`. Pi reports no selectable modes in `paseo provider ls --json`, so no mode is passed. This prevents workers from inheriting Default permissions.
+A2b. **PR Radar adapter (2026-11-14):** `bin/pr-radar-route` is the routing script of the pr-radar Paseo plugin (a third-party
+plugin; it runs the script with its context JSON on stdin and reads launch overrides from stdout). It is the **single
+implementation**: pr-radar's `examples/pr-radar-route.py` is not a copy of this file (omercnet/paseo-plugins#618 replaced
+the synced copy with a self-contained 55-line example, on purpose; nothing keeps the two byte-identical). This script stays
+stdlib only, no ADE imports. The PR-signal to kind mapping lives in `pick_kind` (operator
+ruling 2026-11-14): `reviewRequestedFromMe` or `isSecurity` is `judgment`, `authorKind == "bot"` is `bulk`, everything
+else (Issues-tab items included) is `code`. It runs `route_agent.py route --kind K [--repo NAME] --json`, 25 s timeout
+(`NAME` is the bare lowercase repo name, dropped when outside `[a-z0-9._-]` or starting with `-`; it only selects
+`[dispatch.repo_overrides]`: the adapter passes no `--cwd`, so the repo scope reads the adapter's own cwd and a repo-scoped pool such as
+clinepass is refused unless PR Radar runs it from that repository), and prints `{provider, model,
+thinkingOptionId, modeId, reason}` parsed from the routed `dispatch` line; `modeId` stays as routed (yolo for every PR, bot
+and non-owner authors included) and `contextMode`/`profile` (pr-radar's field names) are never set; a template value
+(`<id from: …>`, any `<` or `>`) in the dispatch is refused, never passed on. Router choice: `$PR_RADAR_ROUTE_AGENT`
+(tests), else the sibling `route_agent.py` when the script's parent has `config/routing.toml` (an ADE checkout or
+worktree), else `~/src/djbclark-ade/bin/route_agent.py`, else the sibling (vendored copy). Only the named fields of the
+context are read; titles and comments are untrusted and never forwarded. On failure (bad stdin, timeout, router non-zero
+exit: its exit code, and as reason its JSON `reason` on stdout (the no-headroom case) with the last stderr line after it, else its
+stderr; unparsable answer; template dispatch or value, `cursor-cloud launch …` included) stdout stays empty and pr-radar falls back to its
+defaults. Tests: `tests/test_pr_radar_route.py` (stubbed router, no live quota).
+A3. **Monthly `good_at` re-rank (2026-11-10):** `route_agent.py calibrate --json --since 30` proposes rank
+deltas from recent dispatch outcomes. The optional Paseo schedule `routing-recalibrate` (Day 1 09:00,
+`--mode auto`) applies those suggestions; inventory + create line in `docs/scheduling.md` and
+`config/ade.toml [install.jobs]` (Carried #33 residual; launchd job retired in slim-down E5).
+
+A4. **Canary waves (2026-11-12):** `[routing].canary_pools` names antigravity, openai_api and zai, whose meters cannot establish exhaustion before a refusal. Each `plan` assigns at most one agent per named pool, including aliases, and prints per-pool max=1 (`canary_pool_max` in JSON). The lead must observe one successful canary turn, re-probe quota/refusals, and only then expand within the normal `max_parallel`. The planner does not attest live canary success; another plan is not permission to launch a second unproven canary. No elapsed-time release is used.
+
+A4a. **Antigravity is never routed through Pi (operator 2026-11-21).** "I think we need to keep the antigravity paseo provider/agy, Pi only seems to work with agy API pre-paid money or something. For now we should remove antigravity from pi and route to the native antigravity adapter in paseo." Every Antigravity route (the `antigravity-neon` and `antigravity-carbon` pools, `ui-automation` r2 included) dispatches `--provider antigravity/<id>` on Paseo's native provider. `config/pi-pool-acceptance.toml` has `[pools.antigravity] accepted = false`, `provider_models("pi")` drops `antigravity/*` (`PI_EXCLUDED_NAMESPACES`), `bin/pi_defaults.py` skips such a model, and `tests/test_pi_defaults.py::test_no_pi_pool_resolves_to_an_antigravity_model` pins it.
+
+A5. **Model families: the newest version, automatically (operator 2026-11-21).** Ruling: "the newest version of agents are always used, eg astra should have automatically routed to 6.2, not 6.0, as soon as 6.2 was released" and "we never need to judge newer versions of agents, we can just assume they are better". A `[[service]].models` id with `*` or `?` (`gpt-*-astra`, `gpt-*-sol`, `gpt-*-luna`, `gemini-*-neon`, `gemini-*-carbon`, `grok-*` on `cursor-grok`, B4a) names a family; `route_agent.py plan`/`route`/`adjust` resolve it, once per process, to the newest id `paseo provider models <provider> --json` lists. The order is by **version**, read from the numbers the `*` stands for (`6.2` > `6.1` > `6`, `4` > `3.8`, `6.10` > `6.9`), never lexical (`bin/model_family.py`). The `*` matches version text only (1-3 digits per dotted part), so `gpt-*-sol` never picks `gpt-7-mini-sol`, `-lite`, `-flash`, `-preview` or a dated id as the newest of its line, and `?` is one digit; a different line is a different family and is named explicitly. There is no canary or eval gate for a newer release. Catalog entries may also declare `thinkingOptionIds` (Paseo's `antigravity` catalog moved from embedded `-high` ids to bare ids + `thinkingOptionIds`, 2026-11-23): `--effort L` maps to `--thinking L` (checked against non-empty `thinkingOptionIds`, warning if unlisted), and a legacy `-<effort>` family suffix (`gemini-*-neon-high`) with no direct id match strips `-<effort>` against entries whose `thinkingOptionIds` includes `<effort>` to emit `--thinking <effort>`. A plain id is a literal and keeps working: Pi pools (`zai`, `cursor`, `clinepass`) and Cursor Cloud stay literal because `bin/pi_defaults.py` and `config/pi-pool-acceptance.toml` pin physical ids, and claude's `opus`/`sonnet`/`haiku`/`fable` are CLI aliases the CLI maps itself. A `[dispatch].frontier_models` token with `*` is a family too (`gpt-*-astra` makes `gpt-6.2-astra` frontier the day it resolves). Optional per-family hold, unset by default: `[routing.model_holds."gpt-*-sol"]` with `model`, `until` (YYYY-MM-DD, the last day it holds) and `reason`; an expired hold is ignored and the plan says so. The catalog unreadable (or no id matching): the last id recorded in `~/.local/state/djbclark-ade/route-model-resolved.json` (`ROUTE_AGENT_MODEL_STATE`), and the plan prints `model: ...` saying it is from state; with no record the family string stays in the launch line and `dispatch_warnings` says so. `route_agent.py models [--json]` lists every family with its newest id, and `show` prints a line for a family whose newest id changed (`CHANGED from X at T`), is held, or fell back to state. Tests: `tests/test_model_family.py`; `ROUTE_AGENT_MODEL_CATALOG_JSON=<file>` (JSON `{provider: [id | {id, thinkingOptionIds}]}`) is the suite's canned catalog.
+
+## B. The pools (J2 pool audit, `docs/slim/log.md`, 2026-11-06; grok retired 2026-11-07)
+
+| Pool (router service) | Paseo provider | Billing | Notes |
+|---|---|---|---|
+| B1. `claude` | claude | subscription (5-hour and weekly windows; Fable a <=50% sublimit of the weekly) | the lead's own pool; Opus judgment, Sonnet code, Fable frontier (Fable short: wait for the window, never Opus; 2026-11-13, `bin/fable-wait`) |
+| B2. `omp` (retired transport) | omp, disabled | the Claude Max plan's monthly API credits (an expiring grant) | `api-only` first, then judgment (adversary rounds), code, bulk; skipped while omp has no enabled Anthropic login |
+| B3. `codex` | codex | subscription: ChatGPT/Codex monthly plan windows (aiuse `openai:codex`, pool family `default`), isolated from the separate `openai_api` prepaid credits (operator ruling + live proof 2026-11-28: `gpt-6.2-astra` runs on the monthly plan while API credits are $0; supersedes the 2026-11-17 split) | the newest `gpt-*-astra` for frontier only; the newest `gpt-*-sol` (family, A5; gpt-6.2-sol today) for judgment, code (rank 13, ahead of `cursor-auto`'s 14), research and `ui-automation` (rank 4), and `gpt-*-luna` for bulk/mechanical, only while the subscription window is fresh and at least `plenty_min`; all seven kinds share one `max_parallel = 1` lane per wave since they bill the same subscription pool |
+| B3a. `codex-subscription` (merged into B3, 2026-11-28) | codex | retired split row | merged back into B3 (`codex`, `pool = ["codex", "default"]`) once live verification confirmed `gpt-*-astra` and `gpt-*-sol` bill the monthly Codex subscription rather than OpenAI API prepaid credits |
+| B4. `cursor-auto`, `cursor` | cursor | subscription (Auto and third-party sublimits) | Auto is burn-first; GrokBot's separate Cursor pool (`grok-bot`) is never a target |
+| B4a. `cursor-grok` | cursor (Paseo's native provider, `cursor-agent`) | subscription: draws the Cursor third-party pool (`shares_pool = "cursor"`, the `cursor` row's reading, as `cursor-cloud` does) | **operator 2026-11-21** (`skills/research` 1b: research lead and reviewer are the latest xAI model): `models = { frontier, research } = grok-*`, a family (A5) resolved to the newest `grok-N.M` in `paseo provider models cursor --json` (grok-4.7 on 2026-11-21; Paseo lists grok-4.7/4.6/4.5, the effort variants are `agent --list-models`' business). frontier r6 (`judgment_tier`; the last of the frontier tail: Neon r3, then `antigravity-carbon` r4, then cursor-grok), research r14, `max_parallel = 1`. For a `frontier` slice a pool whose frontier model is not a `frontier_models` model (this row, Neon, and Carbon) is a slice-only pool: it never gets the burn-first bonus (computed or static) and forms the frontier tail (`_frontier_tail`): the tail sorts behind every other frontier pool (Astra, Fable) that has room, whatever the pressure or pace penalty says, and inside the tail by static rank (Neon r3, Carbon r4, cursor-grok r6), not by pressure; a tail pool takes a frontier slice only when no earlier pool has room (adversary PR 899 MED-1 rounds 1 and 2; `test_the_frontier_tail_is_neon_then_carbon_then_grok`). A repo's declared `frontier_order` (`[dispatch.repo_overrides.REPO]`) is an operator override of the tail order, with the limits of A2c: it ranks only among pools that passed every gate (`pool_fits`, the quality band, a profile; a tight pool still loses), and it sorts after any `fallback_after` ordering. A repo that lists `cursor-grok`, `antigravity-neon`, or `antigravity-carbon` ahead of codex routes frontier there when they pass the gates (`test_a_repo_frontier_order_overrides_the_slice_only_sort`). That order binds kind `frontier` only: for `research` (r14, behind claude 10, Neon 11, Composer 12, codex 13, ahead of Carbon 15) the burn bonus still applies, so an underspent Cursor pool can make grok the research pick (at 85% left, 14 + 1.5 - 4 = 11.5 beats claude at 70%, 13). A research lead gets the grok dispatch line from `plan --kinds research`, never a hand-built one (`skills/research` 1b); `route_agent.py models` only reads the newest id. `[dispatch].frontier_slice_models` carries `gemini-*-neon`, `gemini-*-carbon`, and `grok-*`, matched against the whole model id (`grok-4.7`, not `grok-4.7-fast` or `grok-3-mini`), so `adjust` does not refuse it for `frontier`; it is not a `frontier_models` token (no frontier floor/gate). `grok` and `grok-bot` stay in `never_route`: this is neither the retired standalone xAI CLI nor the GrokBot Chief-of-Staff pool. If `paseo provider models cursor` lists no grok id (the cursor login lapsed, 2026-11-21 morning) and the state file has no earlier one, the family is `unresolved`, `dispatch_warnings` says so, and nothing is invented; after a good resolution a lapsed login keeps the last id from state (A5, `plan` prints "from state"). `cursor-grok` has no `ready_probe`: the missing Cursor reading normally closes the pool first, but if aiuse still reads the pool while the CLI login has lapsed, the dispatch fails at launch, not at plan time (adversary PR 899 r3 note 4). |
+| B5. `cursor-cloud` | none (`bin/cursor-cloud launch`) | API price on the Cursor pool | leaves the Mac, pushes a branch; the deleted acp-dispatch shim stopped launching it with Paseo |
+| B6. `opencode-go`, `opencode-zen-free` (retired transport) | opencode, disabled | Go Plus subscription (one shared monthly allowance); the free zen models | bulk and mechanical, never code (djbclark 2026-10-30); section F |
+| B7. `antigravity-neon` | antigravity | Google subscription: **Google AI Ultra 20x since 2026-11-21**; draws the shared `google:gemini` 5-hour + weekly pool | **promoted 2026-11-21** (operator, Neon A3/A4 + Q3; canary passed 2026-11-21, lead 8ec213c7): a normal pool at Neon high (never `xhigh`): frontier r3, judgment r2, `ui-automation` r2, research r11, code r13; `fallback_after` and the research `fallback_kinds` last-resort are dropped, so it competes on rank. Canary pool (one agent until a turn succeeds). Dispatches the newest `gemini-*-neon --effort high` (a family, A5; `gemini-4-neon` with `--thinking high` via `thinkingOptionIds`; `xhigh` is the provider's max effort and nothing routes to it). A Neon probe on 2026-11-19 returned `Resource has been exhausted` at 4.8 % window use ([docs/model-rankings.md](model-rankings.md) B3). **Context is up to 512K tokens in Antigravity**; the 1M is the Gemini API figure (<https://antigravity.google/docs/models>, read 2026-11-21), and the Pi Google-OAuth route (1M/262K, `config/pi-pool-acceptance.toml`) is switched off, A4a |
+| B7a. `antigravity-carbon` | antigravity | shares the shared `google:gemini` 5-hour + weekly pool via `shares_pool = "antigravity-neon"` | **added 2026-11-30** (operator: keep only Neon and Carbon in Antigravity Gemini pool routing, leaving the separate `claude_gpt` pool unaffected; retired `antigravity-argon` was removed 2026-11-30). Dispatches the newest `gemini-*-carbon --effort high` (`gemini-4-carbon` with `--thinking high` via `thinkingOptionIds`): frontier r4, judgment r5, research r15 (ranked behind Neon for everyday efficiency because Carbon consumes ~32% more tokens/cost per task; selectable for deep architecture, security, and research slices). For any window (or scalar reading when no windows apply) where Carbon has fewer than 3 comparable measurements, `pool_fits` also bounds it by `antigravity-neon`'s measured history on `google:gemini`. In `adjust`, holds extend across `shares_pool` peers that also fall short on that shared window (whereas a service-specific shortfall holds only that service); in `plan`/`adjust`, `--exclude antigravity-neon` skips only Neon (other higher-ranked pools still compete), whereas `--exclude-pool antigravity-neon` skips both Neon and Carbon after a shared `google:gemini` quota refusal |
+| B8. `clinepass`, `hermes` | none; hermes | Cline-pass API; the operator's assistant | never a delegation target; ClinePass is the Hermes/Dann lifeline (`substrate`, `hermes-chain`). `never_route` binds the curated `clinepass` row too (since 2026-11-22; before it only discovered services were checked, and tendcf's `wearos-watch-research` slice was planned onto clinepass). Sole exception, B8a. Per-model burn and defaults: [open-weights-routing.md](open-weights-routing.md) |
+| B9. `opencode-zen` (paid) | opencode | prepaid | retired until an operator top-up |
+
+B8a. **Repo scope for the cline pool (operator 2026-11-02; implemented 2026-11-22).** "Only the techno-euphora project and Hermes may route to the Go and cline pools", with a cline slice refused under 40% clinepass headroom (tunable). `config/ade.toml` `[routing.repo_scoped.clinepass]` (`repos = ["techno-euphora"]`, `min_headroom = 40.0`) is the one way past `never_route`: `route` and `plan` read the repository of the slice's `--cwd` (`repo_of`: the git origin remote's name, else the git common dir's parent; the directory name, `--repo` and the slice name are never read; `route` without `--cwd` reads the caller's cwd; the programmatic `route(scope_repo=)`, `plan(scope_repo=)` and `adjust(scope_repo=)` default to None, so a caller that passes none gets no scoped pool, and their retry paths pass it on, 2026-11-22) and refuse the pool for any other repository, for a cwd that is no git repository (fail closed), for a pool with no reading and under the floor. Hermes is not a slice target and needs no row. The Pi pool acceptance still applies on top (B8b), so techno-euphora reaches clinepass only once the operator flips `[pools.clinepass] accepted` in `config/pi-pool-acceptance.toml`. `plan --json` and `route --json` carry a `barred` list naming each pool refused and why, on a refusal (no pool chosen) as well as on a chosen slice; `policy` and `policy --md` print `routing.repo_scoped`; `show` flags `[never_route]` and `[repo-scoped: ...]` pools. `opencode-go` has the same ruling but is `retired` (2026-11-08), so it is not routed at all and has no scope row (add one the day it returns).
+
+B8b. **Pi pool acceptance in `route`/`plan` (2026-11-22).** A `[[service]]` with `agent = "pi"` that has no row, or `accepted = false`, in `config/pi-pool-acceptance.toml` is no candidate of `route`, `plan` or `adjust` ([pi-defaults.md](pi-defaults.md) B4; before, only `bin/pi-default` read the file). An unreadable or malformed file leaves every Pi service unaccepted. `route_agent.load_pi_acceptance` is the one reader (`bin/ade-pi-pools` calls it).
+
+B8c. **Manual Pi access to Venice.ai and Reality Fabricator (2026-11-25; Venice guard enforced 2026-12-07).**
+The `venice` and `rfab` rows are visible in policy as references for explicit
+operator selection. Both appear in `routing.never_route` and
+`dispatch.operator_gated`. The operator gate takes precedence over repository
+scope, model availability, quota and Pi pool acceptance. Per the 2026-12-07
+operator ruling (`342df0b0` incident), **never launch or switch to Venice.ai
+(`pi/venice*/*` or `venice*`) without specific operator approval for Venice** —
+a generic `"override gates"` reply never authorizes Venice. **Exception:** Dann
+agents (real host/OS-uid `dann`, a real git checkout of `techno-euphora`, or a
+persisted/enrolled Dann role `ade.role`/`ade.coord.role`) may call Venice
+without operator approval. Enforced in code by `bin/ade_venice_guard.py` across
+`bin/ade-worker-run` (local only; remote `--target-host` non-Dann Venice
+refused), `bin/ade-paseo-guard` (`libexec/agent-bin/paseo` for `run`,
+`agent run|create|update`, and `schedule create|update`, failing closed),
+`bin/ade_self_session.py`, and `bin/paseo-set-model` (`ADE_ALLOW_VENICE=1` for
+one explicitly approved launch; `--env`/`-e` overrides for `ADE_ALLOW_VENICE`
+and `VENICE_API_KEY` are refused, and `ADE_ALLOW_VENICE` is unconditionally
+stripped before invoking real `paseo` or child helpers so it never leaks to
+spawned agents or daemons). See [Pi services](pi-services.md#veniceai-and-reality-fabricator-manual-access-2026-11-25).
+
+B9a. **Antigravity models and dated changes (updated 2026-11-30).** As of `agy` `1.5.20` (`paseo provider models antigravity --json`, read 2026-11-30), Antigravity lists Neon (`low`/`medium`/`high`/`xhigh`), Carbon (`low`/`medium`/`high`), Hydrogen (`low`/`medium`/`high`/`xhigh`), the three Orchestrator presets (`gemini-pro-orchestrator-neon`, `gemini-pro-orchestrator`, `gemini-pro-orchestrator-argon`), and non-Gemini Claude Opus 5.5 and Sonnet 5.5; direct `gemini-4-argon`, `gemini-3.8-flash`, and `gpt-oss-120b-medium` are gone on 2026-11-30. **Routing policy (`2026-11-30`):** only **Gemini 4 Neon** (`antigravity-neon`, B7) and **Gemini 4 Carbon** (`antigravity-carbon`, B7a, sharing `google:gemini` via `shares_pool`) are routed on Antigravity's Gemini pool; retired Argon (`antigravity-argon` removed), Hydrogen, Flash, and Orchestrator are excluded from Antigravity Gemini pool routing, while Antigravity's separate non-Gemini `claude_gpt` pool remains untouched and unrouted. On **2026-12-01** the Gemini API price of Carbon and Argon rises from $2/$10 to $4/$20 per 1M tokens (Neon stays $3/$15, Hydrogen $1.50/$7.50; <https://aistudio.google.com/docs/pricing>); that touches only an API-key path, which the router never uses (SKILL C7), not the subscription windows.
+
+B10. Retired from the router: agy (the agy TUI; Google's plan is the antigravity provider), copilot (the CLI; Paseo's
+Copilot provider replaces it, no router row), zai/zcode, alibaba/qwen, devin, crush, kiro, cline, goose, muse, aider,
+venicecode, pi (2026-11-06), grok (the SuperGrok CLI, 2026-11-07). They are `never_route`, so an aiuse account or a Paseo
+provider row with their name never becomes an unprofiled service. `github` and `realtime-web` remain kinds with no pool,
+and `api-only` survives only on the archived `omp` row, so the unprofiled-kind diagnostic ignores retired pools.
+
+**Frontier order is a cost ordering.** `codex` carries `frontier = 1` and `claude = 2`, so a frontier slice usually
+goes to the astra family even though `model-tiers` ranks Fable 5.2 above it: astra is the cheaper frontier
+family, and the Fable gate plus `[dispatch.repo_overrides.REPO].frontier_order` still decide when Fable takes one
+(2026-11-16, operator decision). It is a preference **inside the score**, not a hard precedence: a Codex window at 20%
+scores worse than a fresh Claude one, so Fable can win. The config says both, because an unexplained inversion reads
+as a bug.
+
+**An unprofiled kind says so.** `bin/route_agent.py route --kind github` answers `no pool profiles github: declared
+kind, no live pool ranks it`, not "no pool has room": those kinds lost their only pools with copilot and the Grok CLI
+(2026-11-06/07). The diagnostic names the reason rather than claiming a pool was busy.
+
+## C. The registry: `paseo provider ls --json` (2026-11-07)
+
+C1. `route_agent.py` builds the service list from the curated rows plus `paseo provider ls --json` rows whose `enabled`
+is `"Enabled"` and whose `status` is `available` (read with a 15 s timeout; never raises). Right after the daemon starts a
+row reads `loading`: the call is repeated twice, 3 s apart, and a row still loading is treated as absent with a note on
+stderr. Names pass through `[routing].aliases` (Paseo's `opencode` provider is the `opencode-go` pool) and
+`never_route`. It replaced the deleted acp-run's agent table, the non-ACP headless list and Orca's roster.
+C2. `paseo provider models <provider> --json` gives the provider's model ids; `route_agent.py services --check-models`
+checks every suggested model against it (exit 1 when one is not listed, 2 when Paseo cannot list a provider). Not yet run
+against the Mac's daemon: run it there after the merge.
+
+## D. Quota: aiuse first, `paseo usage ls --json` second
+
+D0. **Family matching (2026-11-12):** quota rows and snapshot windows count only for the declared `pool = [provider, family]` or primary `pool_family`. Unknown/missing family metadata cannot authorize a family-scoped route. Cursor’s `grok_bot` allowance never funds Composer or Auto: `cursor` conservatively retains the policy’s included `third_party` family (actual Composer billing-family validation remains separate) and `cursor-auto` claims `auto`. Antigravity `gemini` and `claude_gpt` do not substitute for one another (and any foreign or retired family such as legacy `gemini_argon` is ignored). Claude `default` supplies shared headroom; `fable` and `model_sublimits` constrain only that model, never create shared headroom. Providers with one unnamed pool retain null-family readings. Dispatch eligibility loads quota for every scoped/measured service, including Claude code; model-to-pool mapping names the explicit shared/default or included family. Native Paseo report/account IDs are not inferred as quota families; familyless reports remain unknown.
+
+D1. `aiuse --available --json` stays the primary reading (it applies the operator's credits override, Admin API
+readings and grant expiry at read time; 20 s timeout, memoised 30 s; the snapshot file is the fallback).
+When the payload is `fresh: false` and `stale_pools` names only some rows, just those rows are re-judged, and a row keeps its
+own reading only when all of these hold: its provider is `antigravity` (`STALE_REUSE_PROVIDERS`, the one pool whose aiuse fresh
+limit sits below its query gate); it is a usable row with no `error`, blocked `state` or `reading_expired`; its own age is at
+most 20 minutes (`STALE_REUSE_MAX_AGE`: the 900 s gate plus one 180 s sampler step) and its headroom at least 50%
+(`STALE_REUSE_MIN_LEFT`); and **no Paseo agent on that provider is live or was created since the reading**
+(`paseo ls -a -g --json`, any `provider` path segment equal to it, so `pi/antigravity/...` counts; `created` has only coarse
+relative units, so its smallest possible age is used; an unreadable list counts as busy; `ROUTE_AGENT_PASEO_LS_JSON` feeds
+canned output in tests). The last condition is the 2026-11-12 burst-drain guard: nothing reserves pool room for a slice already
+dispatched, so a reading that predates a dispatch is not trusted, and a wave's second `plan` reads the pool unknown again. Any
+other row reads unknown, as before. Why the reuse exists: aiuse's antigravity fresh limit is 600 s but the pool is queried at most
+every 900 s (agy answers fast probes with 429s) and `aiuse --live` cannot beat that gate, so a healthy reused reading was stale
+about a third of the time and `plan` refused research with Gemini at 100% (2026-11-21, twice). The plan's quota source line says
+`reused reading kept for ...`.
+D2. `paseo usage ls --json` is the second source: one report per `sourceId`. A report whose `report.status` is
+`available` gives its windows (`remainingPct`, else 100 − `usedPct`; `resetsAt`) and `balances` (`remaining`/`limit` as a
+percentage), a window naming Fable being the Claude Fable cap; any other status (`unavailable` with a `problem`, `error`),
+or a report whose `windows` or `balances` is not a list, is **unknown, never a pass**. A `balances` entry with a positive
+`limit` counts as one more window of the pool, so a nearly spent balance can only make the pool read tighter (it errs safe). `icon` (inline SVG) and `loginErrors` are dropped. A report older than 25 minutes keeps only
+an exhausted window, as aiuse's own `fresh` rule does.
+D3. The two merge per pool by the same rule aiuse's own rows use (`_merge_pool`): the tightest known reading wins and an
+unknown never loosens or replaces a reading. `route_agent.py show` and the `quota_source.pools` field of
+`plan --json`/`route --json` say which source each pool came from (`aiuse`, `snapshot`, `paseo`, `aiuse+paseo`).
+D3a. **Accounts of one pool (rq-37, 2026-11-15; PR 708 Lows 3 and 4).** Rows and reports are told apart by the account
+they read, not by the pool key. aiuse `--available` rows carry `account`, an email label that is **not** an identity (one
+email can sit in two organizations): a row is identified only when it also names an organization (`ORG_FIELDS` in
+`_aiuse_identity`), and aiuse emits none today, so every aiuse row is unidentified and folds as another account. Paseo
+reports carry `id` (`claude:<account>`; `sourceId` is only the provider). Nothing matches an aiuse account to a Paseo
+account: the two sources fold as readings of one quota per pool key, not per account. A non-cap row or report of an identified account and
+family that repeats what is already folded under the key is one reading of one quota: known beats unknown (`_merge_caps`).
+Any other second row (a different account, or one with no account at all, which cannot be shown to be the same) folds as
+**another account** (`_merge_pool(accounts=True)`, `_folds_as_accounts`): the tighter figure, a window either cannot measure
+stays None, and an unreadable row leaves an `(unmeasured)` None window so the measured account cannot open the plenty
+gate alone. A Fable cap row is no account of its own, so `cap_only` is gone. An unreadable Paseo report of another account
+adds that same marker to a measured pool (before, it was dropped and the pool could open on the other account).
+**Claude, two subscriptions (2026-12-05):** aiuse gives the $200 Max 20x and the $20 Pro the same `pool_id`/family, and a
+default `claude` launch runs as the live login, so the tightest-wins fold above let an idle or exhausted Pro
+account set the Max account's headroom (and the reverse). `route_agent.active_claude_account()` reads the LIVE login's
+email (`oauthAccount.emailAddress` of `~/.claude.json`), cross-checked against cswap's `sequence.json` record (stale after
+an in-session `/login`: a disagreement is unknown; `ROUTE_AGENT_CLAUDE_ACTIVE_ACCOUNT` is a fixture override, empty =
+unknown) and
+`_active_claude_rows` lets only that account's rows build the `claude` pool; the others ride along as `other_accounts`
+(information, never headroom). An active account absent from `--available` leaves the pool unreadable, not the other
+account's. Unknown active account keeps the fold above. The pool entry also carries `account`, `floor_percent`,
+`headroom_above_floor_percent`, `monthly_price` for the per-account wrap-up lines of `docs/quota-advisory.md`.
+A2c. **Default frontier order (rq-37, 2026-11-15; PR 708 Low 5; updated 2026-11-30).** `plan --kinds frontier` orders the pools that passed
+every gate by `[dispatch.repo_overrides.REPO] frontier_order` when the repository declares one (only tendcf: Astra,
+Fable, Neon, Carbon). `REPO` is the explicit `--repo`, else the repository of `--cwd` (`override_repo_of`, 2026-11-22; it used to be the
+planner's own cwd, so a lead planning tendcf slices from another repository got neither the order nor tendcf's `estimate_floor`). A repository with none (the default, and no `--repo`) has no order: the router's score decides, so a
+claude burn-first bonus can put Fable ahead of a usable Astra, and any `fallback_after` pool always sorts behind the pools it
+sits behind. The no-order default is intended (a fixed order is a per-repository rule, not a fleet rule); it is pinned by
+`tests/test_route_agent_rt01.py`. One exception: the frontier tail (`_frontier_tail`: Neon r3, Carbon r4, cursor-grok r6) is never ordered by
+score. It sorts behind every other frontier pool (Astra, Fable) that has room, and inside the tail it sorts by static rank
+(Neon r3, Carbon r4, cursor-grok r6), not by pressure, B4a.
+A2d. **Profile skip (rt-bulk, 2026-11-15):** `route` and `plan` pass over a pool with no model profile for the kind (no `models[kind]`: its line would carry a `--provider` placeholder that `dispatch_warnings` blocks) and name it under `skipped` (an additive key of the plan and route JSON; a queued slice's reason lists the same pools); the placeholder and its warning are emitted only when no pool that can take the kind has a profile, and a profiled pool with no headroom queues the slice instead.
+D4. Pausing a session at a quota limit and continuing it after the reset is the Paseo plugins' job (session-guard,
+usage-auto-resume; PLAN D4). The fleet governor (`level` → no claude code slices), the quota guard (`ok/watch/tight/
+critical` and its state file) and gate profiles (the `away` profile) were deleted on 2026-11-07.
+
+## E. The frontier allowance's Claude reading
+
+E1. `ade_gates.read_guard_state()` returns `route_agent.claude_quota_state()`: the merged snapshot's `claude` entry (its
+tightest window, the Fable sublimit, the reading's own age, the source, and why it is unknown when it is). The allowance
+passes for claude only while that reading is under 30 minutes old, known, at least `frontier1_window_min_left` (30) on the
+tightest window (the old quota guard's tight level) and at least `frontier1_min_left` (15, the old guard's Fable stop) on the
+Fable cap; otherwise the
+closed rules apply (one frontier slice per pool per wave, an Agent-tool Fable call asks). Details: `docs/gates.md`.
+
+## F. OpenCode Go cost policy (2026-10-25; refreshed 2026-12-06)
+
+This records the retired OpenCode transport policy, not a Pi enforcement guarantee. The bounded Pi Go smoke is not automatic-routing or continuation acceptance; preserve cost/context policy while evaluating the replacement. Hermes direct API/substrate configuration is unchanged (its ClinePass fallback list moved off deprecated `deepseek-v4-flash` on 2026-12-06). See [open-weights-routing.md](open-weights-routing.md) for the December 2026 cross-service open-weights matrix (`opencode-go`, `clinepass`, `zai`, `venice`, and peers).
+
+The October audit found real work plus expensive-model and large-context burn; Go is not free. Legacy `opencode-go` routing chooses MiniMax M3 for bulk and GPT-6 Luna for mechanical work, never a code slice (djbclark 2026-10-30), while the `techno-euphora-lead` Pi `go` service uses strict `open_weights = true` defaults (`hy4-flash` bulk/mechanical, `glm-5.3-flash` code, `hy4` research, `kimi-k3.1-pro` judgment, updated 2026-12-06). In `config/go-model-policy.json` (refreshed 2026-12-06), `hy4-flash`, `hy4`, and `glm-5.3` (`$200` Go / `$400` Go Plus cap) are classified `routine_models`, while `kimi-k3.1-pro`, `kimi-k3`, `minimax-m4`, `glm-5.4`, `qwen4-max`, `step-5`, `gemini-4-argon`, `grok-4.7`, `deepseek-v4-pro`, `mimo-v2.6-pro`, and `hy4-preview` stay `advisory_models` (`bin/go_model_policy.py` enforces `--perm read-only`, timeout, and context caps for callers of that policy helper — originally the retired `acp-dispatch` / OpenCode path — best effort since the 2026-11-07 internal-trust ruling; Pi `go` dispatches via `paseo run --provider pi/<model>` do **not** pass `--perm` and do not run judgment slices read-only). Raw native model selection bypasses the dispatch gate, so this is a local orchestration policy, not a provider billing cap. Keep briefs short (OpenCode exposes no smaller context window); the Go plugin compacts early (`docs/context-hygiene.md`).
+
+## G. Model tiers as data (2026-11-09)
+
+G1. Design: `docs/history/model-tiers-design.md`. This slice ships the file, the loader (`bin/model_tiers.py`), the CLI
+(`bin/ade-model-tiers`) and the first readers (`route_agent`, `load_effective`). Full consumer migration (routing.toml
+`@role` placeholders, render, literal scan) stays later.
+Runtime adoption **2026-11-10**: router tier reporting, frontier tokens, sublimit
+families and judgment fallback consume the final effective `[model_tiers]` tree.
+Malformed overlays fail before publishing runtime state. Explicit legacy-file readers remain isolated;
+`ade-model-tiers promote|set` now writes the unified production subtree.
+G2. Today's table (re-check with `bin/ade-model-tiers show`):
+
+| role | claude (rank 1) | codex (rank 2) |
+| --- | --- | --- |
+| frontier | `claude-mythos-5-2` | `gpt-6-astra` |
+| judgment | `claude-opus-5-5` (`opus`) | `gpt-6.1-sol` |
+| everyday | `claude-sonnet-5-5` (`sonnet`) | `gpt-6.1-sol` |
+| bulk | `claude-haiku-5-5` (`haiku`) | `gpt-6-luna` |
+
+G3. Succession: `ade-model-tiers promote --vendor V --new ID --reason TEXT [--cascade N] [--dry-run]` shifts the ladder
+(default cascade 2: new → frontier, old frontier → judgment; the displaced judgment goes to `[former]`). `set` changes
+one role without shifting. On the default unified source, the writer regenerates only `[model_tiers…]`, preserves every
+byte outside that subtree, and atomically replaces the file; comments between the tier tables are regenerated, not
+preserved. Explicit `MODEL_TIERS_TOML` paths retain the legacy whole-file format. No secrets, no network. Edit in a
+claimed worktree; the merge is the atomic apply. The projection-drift test canonicalizes regenerated tier formatting on
+both sides and compares all other bytes exactly. After an intentional tier change, carry the new tier data into the
+frozen `tests/fixtures/config/legacy/config/model-tiers.toml` fixture as well; otherwise that test correctly reports
+the production/fixture drift.
+G4. Untiered models are listed in `[dispatch].frontier_models` (or `[dispatch].frontier_slice_models`, e.g. `gemini-*-neon`, `gemini-*-carbon`, `grok-*`) as families (e.g. `gpt-*-astra`; a `*` stands for a version, A5); frontier matching is the
+union of `[dispatch].frontier_models` and every spelling/alias of each tiered vendor's frontier role.
+
+## H. Reasons kept from the earlier matrix
+
+H1. 2026-10-18: four astra slices at once emptied codex's 5-hour window, so the frontier models are reached only as the `frontier` kind (`route_agent.py plan`), capped per plan, and in-flight slices reserved their estimated quota per service (acp-dispatch, gone 2026-11-14; now re-plan before each launch, model-routing D5).
+H2. 2026-10-20: the Claude weekly window ran out 2.6 days before its reset; Opus sub-agents (~53%) and a Fable lead
+(~30%) were the burn. Hence `[lead]` (Opus judgment lead, Sonnet pipeline lead, never Fable: operator 2026-10-23) and
+adversary rounds on omp first at that time (that client was archived 2026-11-08 and is no longer a fallback). Since 2026-11-07 (operator) Fable leads are allowed for now: the one line to flip back is
+`fable_lead = true` in `[lead]` of `config/ade.toml` (false or absent restores never-a-Fable-lead).
+H3. 2026-11-01: a cheap model as the daily coding driver was checked against Terminal-Bench 4.0 and this repo's own
+review of Flash-written code (four BLOCKs): code stays on tier-1 models (Sonnet 5.5, the newest GPT sol, Gemini 4 Neon); cheap models only for
+bulk and mechanical work a stronger model reviews. **Carried out 2026-11-21 (operator, Neon A7):** `codex` code rank 15 -> 13 (ahead of `cursor-auto`'s 14),
+`zai` lost its `code` rank and model (Z.ai keeps mechanical, bulk and research), and `[routing].quality_max_rank_gap.code` went 10 -> 8, so with claude's
+rank 12 as the best the code band ends at 20 (`cursor` stays, `zai` and `cursor-cloud` (24) are outside). `antigravity-neon` joined code at 13 (A3/A4).
+
+## Predictive quota signals (W7, 2026-11-12)
+
+`python3 bin/quota_signals.py --wave-start <previous-wave-start-ISO-time>` reads
+`aiuse --available --json` and `paseo usage ls --json` using bounded argv-list
+subprocesses, then prints JSON schema 1 with `pools[]`. Each pool has `routable`,
+`conserve`, `surplus`, `reason`, and per-window projections. This is advisory
+measurement eligibility: `routable` does not grant model/task eligibility or
+permission to spend. No launchd, fleet-watch, router, notification or state writes
+are wired in W7. Defaults and expected independent pools live in
+[`config/quota-signals.toml`](../config/quota-signals.toml).
+
+Per-pool `collected_at` must be within `max_age_seconds`, not in the future, and
+strictly newer than the supplied previous wave start (PR 571 E1a). Envelope
+freshness never substitutes for that timestamp. A stale, missing, ambiguous-account,
+unknown-window or exhausted pool is unroutable. Missing configured pools remain
+visible even though aiuse's available-only response omits exhausted pools. Unknown
+or failed Paseo data cannot create entitlement; fresh aiuse can stand alone.
+Only explicitly mapped sources constrain split pools; a provider aggregate must
+not grant quota to an independent Antigravity family. Model sublimits do not
+exhaust a shared pool: both aiuse and Paseo exclude Fable windows from the shared
+cap. aiuse windows with another explicit pool_family are skipped; model-only
+windows apply only to a model sublimit pool. Model pools also retain windows
+of their declared shared_pool_family parent (from the model-cap window or row); parent exhaustion/unknown readings
+and forecasts still bind the model. Filtering to zero applicable windows
+leaves the pool unknown and unroutable. Cursor total/auto/third_party included
+usage and grok_bot are explicit expected pools. A healthy Grok Bot reading never
+hides absent or exhausted Auto/Composer pools (2026-11-12 incident).
+
+For a clocked window, estimated consumption per minute is
+`pace_ratio * 100 / window_minutes`. Projected remainder at reset is current
+remainder minus that rate times minutes from collection to reset. A tighter
+Paseo reading reduces each aiuse window by the difference between the aiuse
+binding headroom and Paseo's tighter cap; this is deliberately pessimistic when
+window identities differ. Stale Paseo reports retain only a zero veto, until a
+known reset passes. Early, missing or non-finite pace produces no prediction.
+Any forecast deficit above `conserve_deficit_percent` signals `conserve`.
+`surplus` requires projected unused headroom above `surplus_min_percent` within
+`surplus_horizon_hours`, every window forecastable, and no projected negative remainder in any window
+(even a deficit smaller than the conservation alert threshold).
+Missing pace alone does not invalidate a fresh quota measurement. These linear
+forecasts assume steady spending and do not reserve in-flight sibling usage; frontier slots alone are reserved, through the machine-wide ledger of `docs/gates.md` section D (2026-12-05).
+
+Offline replay uses `--aiuse-json PATH --paseo-json PATH --now ISO-TIME`; the
+sanitized fixtures under `tests/fixtures/quota-signals/` document both inputs.
+Exit 0 means JSON was produced, including unknown pools; exit 2 means invalid
+arguments/config. Collector failures become unknown measurements, never a pass.
+
+A Z.ai 429 code 1302 is a request-rate limit, not exhaustion (PR 571 E1b): this
+script does not convert errors into exhausted quota or relax the five-agent
+concurrency rule. W8 (below) owns adjustment/restoration. W9/W10 retain the operator's
+seed at `claude/hooks/quota_nudge.py` (the brief's `bin/` path does not exist).
+Its useful freshness and silent-on-missing-state principles are preserved here;
+its session nudges, profile state and locks remain untouched for those units.
+
+## Launch-time pool adjustment and restoration (W8, 2026-11-12)
+
+`bin/route_agent.py adjust --kinds code,bulk [--dry-run] [--json] [--exclude …] [--exclude-pool …]` plans a wave like `plan`
+and adds memory (`bin/route_adjust.py`; state and change log in `~/.local/state/ade/route-adjust/`,
+`$ADE_ROUTE_ADJUST_DIR` overrides). It reads the same merged quota (`aiuse --available --json` plus
+`paseo usage ls --json` via `load_snapshot`) as `plan`; it does not call `quota_signals.py`, whose output stays advisory.
+
+Method, per kind. The kind's last routed pool is *held off* when its reading drops below its floor (the router's
+`min_headroom`, a reserve's own floor, codex's `plenty_min` for an everyday kind, claude's Fable sublimit floor for
+`frontier`) or when the slice no longer fits (`pool_usable`). When a pool falls short, any `shares_pool` peers on the
+same quota window that also fail `short_reason` receive their own independent hold entries so each pool's dwell,
+restore margin, and early restore apply independently, while a service-specific shortfall holds only that service. New
+launches of that kind then go to the next pool the router would pick (`plan`'s quality band, wave caps and frontier
+gates all still apply; held pools are *avoided*, not excluded, so the band's anchor stays where plain `plan` puts it
+and a shared shortfall cannot bounce onto a sibling alias on the same exhausted pool). The tracked pool of a kind is the one its first
+slice in a wave gets; later slices of the same kind neither move it nor log. Holds are keyed by repository too
+(`repo:kind`), because the estimate floors are repo-scoped. A held pool is restored only
+when it reads at least `restore_margin` points above its floor AND has been held `min_dwell_seconds`, so a pool
+hovering at its floor does not flap; the margin is applied to every reading and then the router's own `pool_usable`
+is asked, so it sits on the floor that actually binds (estimate floors and measured history included). With no
+acceptable other pool, an usable held pool is restored early (`plan(kind_exclude=…)` is soft, and also yields when
+the only alternative would be refused), so a hold never strands a kind.
+
+Rules, each tested offline with fixture quota:
+
+1. A snapshot with no readings or older than `max_age_seconds` changes no hold and releases none (the E1a
+   per-pool `collected_at` rule still stands: re-read with `aiuse --available --live --json` before a wave). A pool
+   with no reading is never displaced: absence of data is not a shortfall.
+2. A `frontier` slice is never silently downgraded. If the route would run on a non-frontier model `adjust` prints
+   `REFUSED`, logs a `refuse` event, leaves the kind's state alone and exits 3. A move to another frontier pool is allowed. "Frontier model" is a `[dispatch].frontier_models`/model-tiers token (`is_frontier_model`) or a `[dispatch].frontier_slice_models` family (`is_frontier_slice_model`, whole-id match: `gemini-*-neon`, `gemini-*-carbon`, legacy `gemini-*-neon-high` / `gemini-*-carbon-high`, `grok-*`): Neon (r3, 2026-11-21) and Carbon (r4, 2026-11-30) stay out of `frontier_models`, which would otherwise floor and gate every Neon/Carbon judgment slice too, so `adjust` does not refuse a Neon or Carbon frontier route.
+   Since 2026-11-13 claude's short Fable sublimit no longer produces such a route: `suggest_model` never swaps in Opus and
+   `route` does not offer claude for `frontier` while Fable is short (operator: wait, do not degrade; `plan` prints
+   `WAIT for Fable 5.2 ...` with the window's reset, `bin/fable-wait` keeps the list and the one-shot wake), so this refusal
+   is the backstop for a profile that names a cheaper frontier model.
+3. `[routing.adjust].never_target` (omp, always, whatever the file says) is excluded from every kind and checked again
+   on the result by exact match on the pool name, its agent and the model's provider prefix, or an `omp-` family name
+   (never a substring: `cursor/composer-2.5` is allowed). Rules 2 and 3 also hold with `enabled = false`.
+4. Running agents are never touched: the output is a launch line for a NEW `paseo run`. No hook, daemon or schedule
+   calls `adjust`; the lead runs it where it ran `plan` (D1).
+5. A hold expires after `max_hold_seconds` even without a fresh reading; a timestamp in the future counts as expired.
+6. State is `state.json` (atomic replace; a corrupt or wrongly typed file reads as no holds), written under a lock
+   that gives up after 30 s (then `adjust` plans read-only and says so). The log and lock refuse symlinks, and
+   `$ADE_ROUTE_ADJUST_DIR` must be absolute.
+
+Every change is one JSON line in `changes.jsonl` and one `adjust: {…}` line on stderr: `route` (first pool for a
+kind), `switch` (from, to, why), `restore` (from, to), `hold` (a hold placed with no route line to carry it),
+`expire`, `refuse` (once per change, not per call), and `release` (a pool is eligible again without being chosen). `adjust --status` prints the saved holds; `--dry-run` writes nothing. `[routing.adjust].enabled =
+false` makes `adjust` plain `plan` plus rules 2 and 3 (no state, no log). Config keys and defaults: `config/ade.toml [routing.adjust]`. Known limits (adversary round 2): the tracked pool follows the wave as planned, so a wave-cap on another kind
+can make a hold yield early or log a `switch` that quota did not cause; a hold is never pruned except by expiry. Not built:
+effort or model-tier changes inside a pool (`docs/dynamic-model-effort.md` G4, still gated), automatic calls from other tools, and
+cross-kind promotion (a kind never moves to a different kind's pools).
+
+
+=== docs/open-weights-routing.md ===
+# Open-weights model service routing guide
+
+**Snapshot: 2026-12-06.** Comparative routing matrix and quota-burn mechanics for the open-weights and open-ecosystem model services reachable from this machine (`opencode-go`, `clinepass`, `zai`, `venice`) plus major external peers (`synthetic.new`, MiniMax M-Plan, Alibaba Bailian, Kimi Membership, Chutes / NanoGPT).
+
+Policy numbers and defaults live in [`config/ade.toml`](../config/ade.toml), [`config/go-model-policy.json`](../config/go-model-policy.json), and [`config/pi-pool-acceptance.toml`](../config/pi-pool-acceptance.toml). This document explains *why* the same model can be a workhorse on one subscription and a quota trap on another.
+
+## Methodology
+
+Coding agents re-send repository context on every turn, so headline 3:1 blended token prices misstate real burn. All loop-burn figures below model a typical **80% cached read / 15% fresh input / 5% output** coding-agent mix per 1M total tokens, sourced directly on 2026-12-06 from:
+
+- OpenCode Go live catalog API (`https://opencode.ai/zen/go/v1/models`) and docs (`https://opencode.ai/docs/go`)
+- ClinePass official docs & Reference Pricing (`https://docs.cline.bot/getting-started/clinepass.md`)
+- Venice.ai live catalog API (`https://api.venice.ai/api/v1/models`)
+- Synthetic.new live catalog API (`https://api.synthetic.new/openai/v1/models`)
+- Z.ai GLM Coding Plan documentation (official token credit multipliers and off-peak rules)
+
+---
+
+## 1. OpenCode Go (`opencode-go` / Pi `go`)
+
+**Plans & metering:** Go (`$10/mo`), Go Plus (`$40/mo`), Go Teams (`$20/member/mo`, `+$5` over Go per model). All paid models draw from **one shared percentage pool** (20% rolling 5-hour cap, 50% weekly cap resetting Mon 00:00 UTC, 100% monthly cap), but OpenCode assigns **different monthly dollar caps per model** (`$15` to `$200` on Go; `$60` to `$400` on Go Plus). Spending `$1` on a `$15`-cap model drains your shared percentage **4× faster** than on a `$60`-cap model and **13.3× faster** than on a `$200`-cap model.
+
+### Live burn highlights (2026-12-06)
+
+| Model | Open weights | In / Out / Cache Read ($/1M) | Go / Plus Cap ($) | Loop burn (% of Go / Plus per 1M tok) | Notes |
+| --- | --- | --- | --- | --- | --- |
+| `hy4-flash` | Yes | 0.07 / 0.281 / 0.003 | 100 / 200 | **0.027% / 0.013%** | Best explore/bulk; no peak surcharge |
+| `deepseek-v4.1-flash` | Yes | 0.15 / 0.60 / 0.003 | 100 / 200 | 0.055% / 0.027% | 2× weekday UTC peak (`01–04`, `06–10`); 9.1% T-Bench 4.0 |
+| `mimo-v2.6-flash` | Yes | 0.14 / 0.28 / 0.0028 | 60 / 120 | 0.062% / 0.031% | High volume, slower (~35 tok/s) |
+| `glm-5.3-flash` | Yes | 0.15 / 0.50 / 0.03 | 60 / 180 | **0.119% / 0.040%** | Best daily coding workhorse (32.8% T-Bench 4.0) |
+| `glm-5.3` | Yes | 1.40 / 4.40 / 0.26 | **200 / 400** | **0.319% / 0.160%** | Promoted to `routine_models` (cheaper % than `hy4` on Go) |
+| `hy4` | Yes | 0.834 / 2.501 / 0.042 | 60 / **240** | 0.473% / **0.118%** | Best step-up open coding/research (31.2% FrontierCode 2.0, 98 tok/s); beats `glm-5.3` on Go Plus |
+| `mimo-v2.6-pro` | Yes | 0.435 / 0.87 / 0.0036 | **15 / 60** | 0.744% / 0.186% | Penalized by `$15` Go cap (much better on ClinePass) |
+| `kimi-k3.1-pro` | Yes | 2.00 / 10.00 / 0.20 | **60 / 120** | **1.600% / 0.800%** | Upgraded from `$15` to `$60` Go cap; top open-weights escalation (67.2% T-Bench 4.0, 60.8% SciCode) |
+| `minimax-m4` | No (`false`) | 0.80 / 3.10 / 0.05 | 15 / 60 | 2.100% / **0.525%** | Flips cheaper than `kimi-k3.1-pro` on Go Plus (~146 tok/s, 47 AA Index, 33% FrontierCode 2.0) |
+| `step-5` | No (`false`) | 1.00 / 2.70 / 0.10 | 15 / 60 | 2.433% / 0.608% | Mid-cost closed reasoning (40.4 AA Index, 110 tok/s) |
+| `qwen4-max` | No (`false`) | 1.50 / 4.50 / 0.075 | 15 / 60 | 3.400% / 0.850% | Fast closed runner-up (48.5% T-Bench 4.0, 88 tok/s) |
+| `glm-5.4` | No (`false`) | 1.40 / 4.40 / 0.26 | **15 / 60** | **4.253% / 1.063%** | Quota trap on Go (13.3× faster burn than `glm-5.3`); use on Z.ai instead |
+| `gemini-4-argon` | No (`false`) | 4.00 / 20.00 / 0.20 | 15 / 60 | **11.733% / 2.933%** | Highest general reasoning on Go (47.7 AA Index), extreme burn; closed-weights |
+
+### Routing matrix (OpenCode Go)
+
+| Category | Best Overall (Full Go Catalog) | Best Overall (Strict `open_weights = true`) | Best Value | Strong Alternative (Value / Volume) |
+| --- | --- | --- | --- | --- |
+| **(a) Coding** | `kimi-k3.1-pro` (or `minimax-m4` on Go Plus) | **`kimi-k3.1-pro`** | **`glm-5.3-flash`** | **`hy4`** (step-up; best on Go Plus) / **`hy4-flash`** (bulk) / `glm-5.3` (`$200` cap) |
+| **(b) Code Research** | `gemini-4-argon` (one-shot) / `kimi-k3.1-pro` (repo traversal) | **`kimi-k3.1-pro`** | **`hy4`** (depth) / **`glm-5.3-flash`** (daily) | `step-5` (closed) / `hy4-flash` (bulk scan) |
+
+**Strict open-weights roles (`techno-euphora-lead`):** `config/ade.toml` pins the Pi `go` service exclusively to `open_weights = true` models: `hy4-flash` (`bulk`, `mechanical`), `glm-5.3-flash` (`code`), `hy4` (`research`), and `kimi-k3.1-pro` (`judgment`).
+
+---
+
+## 2. ClinePass (`clinepass`)
+
+**Plan & metering:** `$9.99/mo` flat subscription with **three shared rolling windows** (5-hour, weekly, monthly; ~2–5× standard API rate). Unlike OpenCode Go, ClinePass has **no per-model dollar-cap distortion** — usage meters directly against its published Reference Pricing table.
+
+### Two hidden drivers on ClinePass
+
+1. **Cache-write surcharges apply only to Kimi and Qwen:** `kimi-k3.1-pro` (`$2.00` 5m / `$4.00` 1h CW), `kimi-k3` (`$3/$6`), `qwen3.8-max` (`$2.50`), and `qwen3.7-max` (`$3.125`) pay cache writes, while `glm-5.3*`, `mimo-v2.6*`, `minimax-m3*`, and `deepseek-v4*` carry **zero cache-write surcharge**.
+2. **Low cached-read prices dominate agent-loop value** (relative loop burn vs `glm-5.3-flash = 1.00×`):
+   - `mimo-v2.6-flash`: **0.52×** (`$0.14/$0.28`, `$0.0028` CR, zero peak penalty)
+   - `deepseek-v4.1-flash` / `-1017`: **0.77× off-peak / 1.54× peak** (2× weekday UTC peak)
+   - `minimax-m3.1-flash`: **0.90×** (`$0.15/$0.60`, `$0.015` CR, 29–32 AA Index, 82–200 tok/s)
+   - `glm-5.3-flash`: **1.00×** (`$0.15/$0.50`, `$0.030` CR, 32.8% T-Bench 4.0, 91.2% GPQA)
+   - **`mimo-v2.6-pro`**: **1.56×** (`$0.435/$0.87`, `$0.0036` CR, 60.9% SciCode — 8.6× cheaper than Kimi K3.1 Pro!)
+   - `deepseek-v4-pro`: **3.02× off-peak / 6.03× peak** (`$0.66/$1.98`, `$0.022` CR, 90.1% GPQA)
+   - **`glm-5.3`**: **8.92×** (major trap on ClinePass — barely ahead of Flash on T-Bench 4.0 at nearly 9× the burn)
+   - `qwen3.8-max`: **11.34×** (closed-weights, cache-write taxed; `$2.50` CW applied to 15% fresh input)
+   - `kimi-k3.1-pro`: **13.43×** assuming the `$2.00` 5-minute cache-write rate on the 15% fresh tokens (~**17.6×** with `$4.00` 1-hour cache writes; escalation only, still strictly beats `kimi-k3` at **20.14×** at 5m CW / ~**26.4×** at 1h CW)
+
+### Routing matrix (ClinePass — 15-model catalog; no `Hy4`, `MiniMax-M4`, `GLM-5.4`, `Step 5`, or `Qwen4-Max`)
+
+| Category | Best Overall | Best Value | Strong Alternative (Value / Volume) |
+| --- | --- | --- | --- |
+| **(a) Coding** | **`cline-pass/kimi-k3.1-pro`** | **`cline-pass/glm-5.3-flash`** (accuracy) / **`cline-pass/minimax-m3.1-flash`** (speed, 0.90×) | **`cline-pass/mimo-v2.6-pro`** (step-up, 1.56×) / **`cline-pass/mimo-v2.6-flash`** (bulk, 0.52×) |
+| **(b) Code Research** | **`cline-pass/kimi-k3.1-pro`** | **`cline-pass/mimo-v2.6-pro`** (depth, 60.9% SciCode, 1.56×) / **`cline-pass/glm-5.3-flash`** (daily) | **`cline-pass/deepseek-v4-pro`** (off-peak only, 3.0×) / **`cline-pass/mimo-v2.6-flash`** (bulk scan) |
+
+**Avoid on ClinePass:** `cline-pass/glm-5.3` (8.9× Flash), `cline-pass/kimi-k3` (strictly dominated by `kimi-k3.1-pro`), `qwen3.7-max` (17.4×), `minimax-m3` past 512K (2× context cliff), `muse-spark-1.3-contributor` (trains on data, closed-weights), and deprecated `deepseek-v4-flash` / `glm-5.2` / `kimi-k2.6` / `kimi-k2.7-code`.
+
+---
+
+## 3. Z.ai GLM Coding Plan (`zai`)
+
+**Plans & metering:** Lite (`$18/mo`, `2k/10k` credits 5h/week), Pro (`$80/mo`, `12k/60k`), Max (`$168/mo`, `28k/140k`); currently disabled in `aiuse` since 2026-11-21 until a plan is active. Official credit formula uses explicit token multipliers plus a **50% off-peak & all-weekend credit discount** (peak is Mon–Fri `06:00–10:00 UTC` / `14:00–18:00 UTC+8`):
+
+- **`GLM-5.4`:** `4.6` input / `1.1` cached / `16` output (closed-weights Loop Transformer; 44.2% T-Bench 4.1, 42 AA Index)
+- `GLM-5.3`: `6.9` input / `1.7` cached / `24` output (open-weights; 41.2% T-Bench 4.1)
+- **`GLM-5.3-Flash`:** `2.3` input / `0.56` cached / `8` output (open-weights; 2× cheaper than 5.4, 3× cheaper than 5.3)
+
+**Routing:** Exact inverse of OpenCode Go — **`zai/glm-5.4`** is **33% cheaper per credit than `glm-5.3`** and smarter, so `glm-5.4` is Best Overall for both Coding and Code Research on Z.ai (avoid `max` reasoning in tight loops due to long thinking traces). Keep **`zai/glm-5.3-flash`** as Best Value for daily loops and bulk (respect ~5 concurrent agents to avoid HTTP 429 code `1302`).
+
+---
+
+## 4. Venice.ai (`venice`, operator-gated prepaid)
+
+**Billing:** Pure per-token USD/credits (`100 credits = $1`, Pro Plus `$68`, Max `$200`) — zero cap-cliff distortion, zero 5h/weekly lockouts, ZDR default, plus hardware-attested **`e2ee-*` TEE** endpoints.
+
+| Category | Best Overall (Open Ecosystem) | Best Value | Confidential (`e2ee-*` TEE) |
+| --- | --- | --- | --- |
+| **(a) Coding** | **`venice/minimax-m4`** (`$1.00/$3.875`, 146 tok/s) / **`venice/kimi-k3-1-pro`** (`$2/$10`) | **`venice/z-ai-glm-5-3-flash`** (`$0.15/$0.50`) / **`venice/hy4`** (`$1.04/$3.13`) | `venice/e2ee-glm-5-3-flash` (`$0.16/$0.54`, +7%) |
+| **(b) Code Research** | **`venice/minimax-m4`** / **`venice/kimi-k3-1-pro`** | **`venice/hy4`** / **`venice/z-ai-glm-5-3-flash`** | `venice/e2ee-kimi-k3-1-pro-p` (`$2.50/$12.50`) |
+| **Bulk / Explore** | `venice/qwen-4-35b-a3b` (`$0.04/$0.30`, 500K) | `venice/xiaomi-mimo-v2-6-flash` (`$0.14/$0.28`, 1M) | `venice/e2ee-deepseek-v4-1-flash-1017` (`$0.30/$1.20`) |
+
+---
+
+## 5. External Open-Weights Subscription Peers
+
+| Service | Pricing & Quota Shape | Best Overall | Best Value / Unique Edge | Trade-off |
+| --- | --- | --- | --- | --- |
+| **Synthetic.new** | Go `$9` / Std `$30` / Big `$90` / Bigger `$300`; weekly rolling regen (~2% / 3.4h, no 5h lockout) | `Kimi-K3.1-Pro` (~47M tok on Go) | `GLM-5.3-Flash` (~305M tok, 6.5× Kimi); **Infinite Mode** unmetered `DeepSeek-V4.1-Flash` on Big+ | 13-model catalog; 512K ctx cap |
+| **MiniMax M-Plan** | Go `$22` / Explore `$55` / Build `$132` / Scale `$200`; 5h + weekly (`0.5×` off-peak; Scale drops 5h) | `MiniMax-M4` | `MiniMax-M3.1-Flash` | Best route for sustained `MiniMax-M4` without Go's `$15` cap; single-lab |
+| **Alibaba Bailian** | ¥60–¥600/mo (~`$8–$80+`); 5h + weekly + monthly; strong cache discounts | `Qwen4-Max` / cross-hosted `GLM`/`Kimi` | Qwen ecosystem + cache economics | Disabled in local `aiuse`; `Qwen4-Max` weights closed |
+| **Kimi Membership** | Plus `$19` / Pro `$39` / Max `$99` / Ultra `$199`; 5h + shared pool | `Kimi K3.1 Pro` | High-volume Kimi loops | Single-lab; Kimi Code client lacks OpenCode session headers |
+| **Chutes / NanoGPT** | `$3–$8/mo` or PAYG (600+ models on NanoGPT incl. TEE) | `Kimi K3.1 Pro` / `MiniMax-M4` / `Hy4` | Lowest raw token prices | Quantization/context compression risks on long coding loops |
+
+---
+
+## 6. ADE Configuration Mapping (2026-12-06)
+
+- **`config/ade.toml` (`[[service]] name = "go"`):** strict `open_weights = true` defaults for `techno-euphora-lead` (`hy4-flash` bulk/mechanical, `glm-5.3-flash` code, `hy4` research, `kimi-k3.1-pro` judgment).
+- **`config/ade.toml` (`[[service]] name = "clinepass"`):** `mimo-v2.6-flash` bulk/mechanical, `glm-5.3-flash` code, `mimo-v2.6-pro` research, `kimi-k3.1-pro` judgment.
+- **`config/ade.toml` (`[hermes.models].clinepass`):** `["cline-pass/mimo-v2.6-flash", "cline-pass/glm-5.3-flash", "cline-pass/minimax-m3.1-flash"]` (replaces deprecated `cline-pass/deepseek-v4-flash`).
+- **`config/go-model-policy.json`:** refreshed to `2026-12-06`, promoting `glm-5.3` (`$200/$400` cap) alongside `hy4` and `hy4-flash` into `routine_models`, while keeping `kimi-k3.1-pro`, `minimax-m4`, `glm-5.4`, `qwen4-max`, `step-5`, `gemini-4-argon`, `mimo-v2.6-pro`, and `hy4-preview` in `advisory_models`.
+
+
+=== config/pi-pool-acceptance.toml ===
+# Pi pool acceptance for automatic routing (`ade/auto`, `bin/pi-default`).
+# Snapshot: 2026-11-09. Queue Carried #36 / docs/pi-defaults.md.
+#
+# Fail closed: a Pi [[service]] in config/ade.toml (`agent = "pi"`) with no
+# row here, or with `accepted = false`, cannot win automatic routing. Manual
+# model pins are unchanged. The operator flips `accepted = true` per pool after
+# continuation, quota freshness, identity and failure-handling acceptance
+# (docs/pi-defaults.md, docs/pi-services.md). `bin/ade-pi-pools check` reports
+# readiness for every routing Pi service.
+#
+# Rows below that are not yet `agent = "pi"` services are the acceptance
+# checklist for manual Pi paths; they stay out of auto until both accepted here
+# and added to the routing shortlist.
+
+[pools.cursor]
+accepted = true
+# 2026-11-08: live Composer 2.5 path (docs/pi-defaults.md D3–D5)
+note = "retained Cursor subscription CLI bridge"
+
+[pools.zai]
+accepted = true
+# 2026-11-08: Flash native-tools mechanical + shortlist (docs/pi-defaults.md B1, D3)
+note = "Z.ai Coding Plan GLM 5.3 Flash"
+
+[pools.grok]
+accepted = false
+# 2026-11-08: basic tool check only; continuation/quota/identity pending (docs/pi-services.md)
+note = "xAI subscription via Pi; manual only until accepted"
+
+[pools.antigravity]
+accepted = false
+# 2026-11-21 (operator): "I think we need to keep the antigravity paseo provider/agy, Pi only seems to work with agy API
+# pre-paid money or something. For now we should remove antigravity from pi and route to the native antigravity adapter in
+# paseo." Antigravity work goes through Paseo's native `antigravity` provider (the antigravity-neon and antigravity-carbon
+# services); no Pi pool carries an antigravity/* model (route_agent.PI_EXCLUDED_NAMESPACES). Accepted 2026-11-19 before this.
+note = "Google OAuth via Pi; switched off 2026-11-21: route Antigravity through Paseo's native antigravity provider"
+
+[pools.sipb]
+accepted = false
+# 2026-11-08: parked; full-ADE task completion did not pass (docs/pi-services.md)
+note = "SIPB shared GPU"
+
+[pools.go]
+accepted = false
+accepted_for_roles = ["techno-euphora-lead"]
+# Operator ruling 2026-11-30 (#1102): off by default for non-Dann agents; auto-routable for techno-euphora-lead only.
+note = "Pi Go path (opencode-go-*); accepted for techno-euphora-lead role only, off for all other agents"
+
+[pools.clinepass]
+accepted = false
+accepted_for_roles = ["techno-euphora-lead"]
+# Operator ruling 2026-11-30 (#1102): off by default for non-Dann agents; auto-routable for techno-euphora-lead only.
+note = "Pi ClinePass path; accepted for techno-euphora-lead role only, off for all other agents"
+
+[pools.venice]
+accepted = false
+# Operator ruling 2026-12-07 (342df0b0 incident): never call Venice without specific operator approval
+# (a generic "override gates" never authorizes Venice; enforced by bin/ade_venice_guard.py via
+# ADE_ALLOW_VENICE=1). Exception: Dann agents may call Venice without operator approval.
+note = "Venice.ai via Pi; operator-gated — requires specific operator approval for Venice (ADE_ALLOW_VENICE=1); Dann agents exempt"
+
+[pools.rfab]
+accepted = false
+note = "Reality Fabricator (rfab.ai) via Pi; operator-gated — use only when explicitly asked, agents may recommend"
+
+# Per-role substrate constraints (operator ruling 2026-11-30, #1102).
+# When a caller passes `--role <name>` (or `ade-self-session` reads `ade.role`), automatic routing
+# and quota-scarce rerouting are restricted strictly to `allowed_pools` (failing closed rather than
+# silently moving an open-weights seat onto a closed-weights provider).
+[roles.techno-euphora-lead]
+allowed_pools = ["go", "clinepass"]
+open_weights_only = true
+note = "Operator ruling 2026-11-30: Dann techno-euphora lead runs only on open-weights Pi pools (opencode-go-*, clinepass-*, DeepSeek Flash preferred); closed-weights models require explicit operator override."
+
+
+=== config/ade.toml ===
+# config/ade.toml: unified ADE config, schema_version=1 (docs/config-migration.md).
+# Generated by `ade-config export-unified` from the legacy domain files; sections keep their
+# comments. `ade-config export-unified --check` reports drift from a regenerated copy.
+
+schema_version = 1
+
+# --- from config/routing.toml ---
+# Machine-readable routing policy. Consumed by bin/route_agent.py and
+# (formerly also bin/acp-dispatch). Edit here; do not restate the data in Python.
+# Profiles from docs/model-routing.md "Which AI for which work", rewritten
+# 2026-10-15 to the operator's routing policy and narrowed 2026-10-18: Claude
+# Fable 5.2 and codex's top frontier model (gpt-6-astra today) are reached
+# only through the `frontier` kind, one slice per pool per wave (two on claude under the standing
+# allowance of 2026-10-27 while the Claude reading passes, docs/gates.md); judgment is
+# Opus 5.5 at high first, and codex gpt-6.1-sol at high as a lower-ranked,
+# eligible pool while its quota is plentiful (operator 2026-10-25); everyday work goes to the
+# OTHER pools, plus codex's everyday
+# models (never astra) while its quota is plentiful (`plenty_min`, operator 2026-10-25);
+# the copilot reserve row was removed 2026-11-06 (slim-down E9: the copilot CLI retired; Paseo's
+# Copilot provider replaces it); the grok CLI's SuperGrok pool retired 2026-11-07 (subscription
+# cancelled in favour of Cursor; grok-bot is Cursor-billed and never a slice target);
+# 2026-11-08: Hermes is never a target. Legacy omp/OpenCode transports are archived;
+# Pi uses separately accepted Z.ai and retained Cursor profiles. API credit billing
+# blocks are not subscription exhaustion, and never authorize an archived fallback.
+# Current automatic pools: Claude, Codex, Cursor (vendor Auto, Pi Composer and cloud),
+# Z.ai through Pi, and the native Antigravity Neon/Carbon pool (`google:gemini`).
+# Other named rows preserve historical policy or reserved substrate metadata.
+# `models` is the `--model [--effort L]` suggestion per kind (the model `route_agent.py plan` hands the launcher; `acp-dispatch` is gone), ids as
+# `paseo provider models <agent> --json` lists them (`route_agent.py services --check-models`);
+# `agent` is the Paseo provider when it differs from the pool name.
+
+# Google AI Ultra 20x / Pro and the separately billed Gemini API are distinct.
+# `antigravity-neon` and `antigravity-carbon` share the `google:gemini` pool via
+# Paseo's native `antigravity` provider, while the non-Gemini `claude_gpt` pool
+# stays separate and unrouted; the Pi community OAuth integration is off (`accepted = false`).
+
+[routing]
+# Before-refusal blind spots: one canary per pool; lead verifies a successful turn before scaling.
+canary_pools = ["antigravity", "openai_api", "zai"]
+# Kinds of work. Deliberately few — a taxonomy nobody can apply is worse than
+# a coarse one that gets used.
+# `api-only` (operator 2026-10-19): work that needs the Claude API and cannot run through a
+# TUI or ACP (SDK paths such as a Claude API call (a model chain is `paseo run`'s job), a verdict classifier,
+# a batch or API-only job). omp's Claude API credits are
+# eligible (pi's OpenAI API pool was retired 2026-11-06); select the provider appropriate for the SDK. The caller makes the API
+# call itself and `route_agent.py route --kind api-only` reports capacity.
+# `github` and `realtime-web` have no pool since copilot (2026-11-06) and the grok CLI (2026-11-07) retired: a route for
+# them finds nothing; they stay kinds so a lead's plan names them rather than failing on an unknown kind.
+kinds = ["judgment", "frontier", "code", "bulk", "research", "mechanical", "github", "realtime-web", "api-only", "ui-automation"]
+# `ui-automation` (operator 2026-11-21, Neon A3): driving a local GUI or a headless Playwright browser. Deterministic test code is
+# `code`; a real logged-in browser is the Coding bot (route down today, skills/model-routing C8a). claude r1 is Sonnet 5.5 at high
+# (escalate to Opus on a failed attempt), antigravity-neon r2, codex r4 while its plenty gate holds.
+# burn_first services (use-it-or-lose-it pools) win a tie-sized margin while
+# they hold at least this much headroom. Static `burn_first = true` on a
+# [[service]] is only a fallback when expected waste at reset is unknown
+# (operator /steps 1.6, 2026-10-18: prefer computed burn_first).
+burn_first_min = 40.0
+burn_first_bonus = 4.0
+# Expected unused share of the binding window at reset (percent points). At or
+# above this, the pool gets burn_first_bonus even with burn_first = false
+# (2026-10-18: codex weekly at 82% left while burning 3.2×; the retired agy Claude/GPT
+# weekly hit its cap minutes after a "41% left" reading).
+burn_first_waste_min = 30.0
+# When the binding window's pace_ratio is above this, add pace_penalty to the
+# rank (judgment/frontier take pace_penalty_judgment_factor — capability still
+# dominates). 2026-10-18.
+pace_penalty_above = 1.5
+pace_penalty = 6.0
+# Half-penalty factor for judgment/frontier pace (2026-10-18 review finding 5b).
+pace_penalty_judgment_factor = 0.5
+# Quality band (2026-10-18, plektra lead with djbclark's approval): a code or judgment slice
+# never goes to a pool more than this many good_at rank steps worse than the best pool eligible
+# for the kind, quota aside (reserves and excluded pools don't set the best). Headroom,
+# burn-first and pace reorder pools inside the band; they never pull a much weaker tier in.
+# Case: with the r11-r20 code pools at their headroom floors, code went to Gemini Flash (r40).
+# Nothing in the band has room: no route (keep it queued until a reset, or exclude by hand).
+# 2026-11-21 (operator, Neon A7/H3): code 10 -> 8, so zai (22) and cursor-cloud (24) sit outside the band of the r12 best; ui-automation 6.
+quality_max_rank_gap = { code = 8, judgment = 10, ui-automation = 6 }
+# Model families (operator 2026-11-21: "the newest version of agents are always used ... astra should have automatically routed
+# to 6.2, not 6.0, as soon as 6.2 was released"). A `[[service]].models` id with `*` or `?` (`gpt-*-astra`, `gemini-*-neon`)
+# names a FAMILY: `route_agent.py plan`/`route` resolve it to the newest id `paseo provider models <agent> --json` lists, by
+# version order (6.2 > 6.1 > 6, 4 > 3.8; bin/model_family.py), never lexical, with no canary or eval gate for a newer release.
+# Catalog unreadable: the last id recorded in state (and the plan says so). `route_agent.py models` (and `show`) report a family
+# whose newest id changed. A plain id is a literal and keeps working (Pi pools and Cursor stay literal: bin/pi_defaults.py and
+# config/pi-pool-acceptance.toml pin their physical ids). `[routing.model_holds]` below is the one way to keep an older id.
+#
+# Optional per-family hold, unset by default (no hold on gpt-6.2-sol); `until` is the last day it holds, then the newest id returns:
+# [routing.model_holds."gpt-*-sol"]
+# model = "gpt-6.1-sol"
+# until = "2026-12-01"
+# reason = "why the newest id is not wanted yet"
+# Most `frontier` slices one wave puts on a single pool, and the Fable sublimit below which claude is not offered for
+# frontier (the slice waits for the Fable window, never Opus: operator 2026-11-13), are `frontier1_per_wave`/
+# `frontier2_per_wave` and `frontier1_min_left` in config/gates.toml [frontier] (docs/gates.md).
+# Pools with `plenty_kinds` (codex's everyday kinds, operator 2026-10-25: "if we have lots of codex
+# quota and it is the best of available options we can use it for non-frontier") are eligible for
+# those kinds only while the binding headroom (the tightest window of the pool, 5-hour and weekly
+# alike) is at least this many percent; below it, or with no fresh reading, codex is frontier-only
+# again, so a wave cannot empty the 5-hour window the way four astra slices did on 2026-10-18.
+# Lowered from 50 to 20 (operator 2026-11-13: "change the codex gate quota from 50% to 20%"); the
+# [frontier] floors in config/gates.toml are unchanged.
+plenty_min = 20.0
+# Curated profiles overlay discovery (`paseo provider ls --json` plus the quota snapshot's pools); anything
+# discovered without one gets default_profile so a newly-added provider is routable rather than invisible.
+default_profile = { bulk = 60, mechanical = 60 }
+# Never a routable service, whatever aiuse or Paseo lists (the [discovery] table until 2026-11-07, slim-down E7):
+# hermes is the operator's own assistant (operator 2026-10-15). clinepass: reserved as the lifeline/substrate of BOTH
+# Hermes and Dann (operator 2026-10-23), never a slice target, except for the repo scope of
+# [routing.repo_scoped] below (operator 2026-11-02). A name here is never a candidate of `route`/`plan`, curated
+# `[[service]]` row or discovered (until 2026-11-22 only discovery applied it, so the curated clinepass row still
+# routed: tendcf's wearos-watch-research slice went to clinepass). Retired TUIs whose accounts aiuse still reports or
+# whose providers Paseo still lists (slim-down E9, 2026-11-06; grok 2026-11-07): no curated row drives them, so
+# discovery must not surface them as unprofiled, dispatchable services (`antigravity` here holds the
+# provider's separate `claude_gpt` pool and unrouted Gemini models: Hydrogen, Flash, Orchestrator,
+# and retired Argon; only Neon and Carbon are routed via `antigravity-neon` and `antigravity-carbon`).
+# grok-bot is the Cursor-billed Chief of
+# Staff's pool, never a slice target. Names the dispatch gate holds for approval ([dispatch].operator_gated) are
+# never discovered either.
+never_route = ["hermes", "clinepass", "go", "antigravity", "alibaba", "devin", "copilot", "pi", "crush", "kiro",
+               "cline", "agy", "qwen", "goose", "zcode", "muse", "aider", "venicecode", "venice", "rfab", "grok", "grok-bot"]
+# Discovery names the provider or TUI; aiuse names the account behind it. An alias folds a provider or fork name onto
+# the curated service that already covers it, so it never becomes a second entry (Paseo's `opencode` provider is the
+# Go pool). The retired TUIs have no alias: they are `never_route` above.
+aliases = { claude-agent-teams = "claude", openclaude = "claude", opencode = "opencode-go", kimi = "opencode-go" }
+
+# The keeper and thought-thread seats must use separate quota pools (#1209).
+[routing.reserved_pools]
+keeper = ["claude"]
+
+# Transient workers may use a reserved pool with fresh headroom at or above this floor.
+# An Opus or frontier profile is skipped; a Sonnet or Haiku profile keeps its model.
+[routing.keeper_low_bid]
+min_headroom = 60.0
+model_families = ["sonnet", "haiku"]
+separate_roles = ["techno-euphora-lead"]
+
+# Repo scope: a pool named here is a candidate ONLY for a slice whose --cwd resolves (git origin remote name, else the
+# git common dir's parent; `repo_of`) to one of its `repos`, lower case. It overrides `never_route` for that pool and nothing
+# else: the Pi pool acceptance (config/pi-pool-acceptance.toml) and the quota gates still apply. Fail closed: a cwd whose
+# repo cannot be determined, a repo not listed, an unmeasured pool or one under `min_headroom` percent (the tightest
+# window) is refused, and the refusal is named in the plan's `barred` list. The slice name is never read.
+# clinepass (operator 2026-11-02, site-private memory feedback_go_cline_pools_scoped_to_techno_euphora_hermes): only the
+# techno-euphora project and Hermes may route to the cline pool, so the 2026-10-23 lifeline protection of Hermes and Dann
+# stays: refused under 40% headroom (tunable here). Hermes is not a slice target (`never_route`), so it needs no entry.
+# opencode-go carries the same ruling (techno-euphora and Hermes only; bulk/mechanical, never code) but is `retired`
+# (2026-11-08), so it is not routed at all and has no entry here; add `[routing.repo_scoped.opencode-go]` the day it returns.
+[routing.repo_scoped.clinepass]
+repos = ["techno-euphora"]
+min_headroom = 40.0
+
+# Pi OpenCode-Go path (operator 2026-11-30, #1102): same techno-euphora repo scope + 40% floor,
+# plus per-role Pi acceptance (`config/pi-pool-acceptance.toml` `[pools.go] accepted_for_roles = ["techno-euphora-lead"]`).
+# Legacy `opencode-go` (`agent = "opencode"`) remains retired; `go` (`agent = "pi"`) shares its quota pool.
+[routing.repo_scoped.go]
+repos = ["techno-euphora"]
+min_headroom = 40.0
+
+# Launch-time pool adjustment with restoration (W8, 2026-11-12; `route_agent.py adjust`, bin/route_adjust.py).
+# A kind's last routed pool that falls below its floor is held off and NEW launches of that kind go to the next
+# eligible pool; it returns once it is `restore_margin` points above its floor and held at least `min_dwell_seconds`
+# (hysteresis); with no other pool an usable held pool is restored early. Never touches a running agent; never
+# downgrades a `frontier` slice (refused and reported); never targets `never_target` (omp is always in it).
+# `enabled = false` makes `adjust` plain `plan` plus the two hard rules above (no state, no log).
+[routing.adjust]
+enabled = true
+restore_margin = 10.0
+min_dwell_seconds = 900
+# A hold older than this expires even without a fresh reading; a snapshot older than max_age_seconds
+# neither holds nor releases anything.
+max_hold_seconds = 21600
+max_age_seconds = 1500
+never_target = ["omp"]
+
+# Calibrate report thresholds (route_agent.py calibrate; monthly AI re-rank).
+# Operator /steps 1.5, 2026-10-18: outcome field + AI re-ranking, not human.
+[calibrate]
+# Minimum finished dispatches in a service×kind before suggesting a rank change.
+min_outcomes = 5
+# Other services eligible for that kind required before a peer-median suggestion
+# (2026-10-18 review finding 3b: a single peer auto-awards ±delta).
+min_peers = 2
+# Done-rate points below the peer-median for that kind → suggest +5 rank (worse).
+suggest_worse_below = 25.0
+suggest_worse_delta = 5
+# Done-rate points above the peer-median → suggest −3 rank (better).
+suggest_better_above = 15.0
+suggest_better_delta = 3
+
+[dispatch]
+# Manual access on explicit operator request only. These names cannot take an automatic
+# route even when a repository scope or Pi acceptance entry would otherwise allow them.
+operator_gated = ["hermes", "venice", "rfab"]
+# Fable at xhigh/max should almost never run (operator 2026-10-18): the same approval gate, keyed
+# ACP_OPERATOR_APPROVED=fable-xhigh. NOT ENFORCED since 2026-11-14 (the gate was bin/acp-dispatch's gate_policy); it is an
+# instruction, and `policy --md` only prints it. Fable at high is the frontier route_agent.py suggests.
+fable_gated_efforts = ["xhigh", "max"]
+# Substring match on --model (case-insensitive): these only run with --kind frontier
+# (operator 2026-10-18; route-override did not skip this; the `--kind frontier` check left with bin/acp-dispatch, 2026-11-14, so route_agent's planner is the only gate).
+# A token with `*` is a family (`gpt-*-astra` matches gpt-6-astra and gpt-6.2-astra alike, 2026-11-21).
+frontier_models = ["gpt-*-astra", "fable", "mythos"]
+# Models that MAY take a `frontier` slice without being a `frontier_models` model (operator 2026-11-21: Neon is frontier r3; 2026-11-30: Carbon r4 added on the shared Gemini pool); the cursor-grok service's newest Grok likewise.
+# `route_agent.py adjust` accepts them under its never-downgrade rule; unlike `frontier_models` they carry no frontier
+# estimate floor, and a Neon/Carbon judgment/code/research slice is not a frontier model; the per-wave frontier cap still counts a Neon/Carbon
+# `frontier` slice, because it is keyed on the kind and the pool, not on the model. `_slice_token_matches` matches the WHOLE
+# model-id token (ignoring separated `--effort` flags, like `is_frontier_model`: `grok-*` is grok-4.7, not grok-4.7-fast or
+# grok-3-mini); both `gemini-*-neon` / `gemini-*-carbon` (separated `--effort`, Paseo `thinkingOptionIds`) and legacy `-high` shapes are
+# kept so either id shape matches — legacy `*-xhigh` stays excluded, while separated-effort specs match on the
+# base model id (`gemini-*-neon`, `gemini-*-carbon`).
+frontier_slice_models = ["gemini-*-neon", "gemini-*-neon-high", "gemini-*-carbon", "gemini-*-carbon-high", "grok-*"]
+# Optional hard cap per service. Empty on purpose (operator 2026-10-18: the in-flight quota reservation replaced
+# `codex = 1`). Since 2026-11-14 nothing enforces this table (`route_agent.py policy` only prints it) and nothing
+# reads `ACP_DISPATCH_INFLIGHT`: the reservation and the cap went with bin/acp-dispatch (docs/slim/log.md, Lost on purpose).
+inflight_cap = {}
+# Flags a dispatch line needs for the agent to accept the model at all (none since crush retired, 2026-11-06).
+extra = {}
+# Provider-native unattended IDs (2026-11-12); Pi reports no selectable modes, so omit it.
+unattended_modes = { claude = "bypassPermissions", codex = "full-access", antigravity = "full-access" }
+
+# When there is no measured history, floor the brief-size default (operator 2026-10-18:
+# gpt-6-astra median 65% of codex's 5-hour window across 4 measured slices).
+# 2026-10-19: the codex plan changed (Plus to the $100 plan, aiuse "prolite"); this
+# floor awaits re-calibration from `route_agent.py calibrate`. Value unchanged.
+# A key `SERVICE:frontier` floors only a slice on a [dispatch].frontier_models model;
+# `SERVICE:KIND` floors that kind and wins over plain `SERVICE`, which floors every other
+# slice (2026-10-25: codex's everyday models, luna and 6.1-sol, are not astra; 10.0 is a guess
+# until `calibrate` has measured slices). History is matched on kind and effort too, so a
+# floor holds until three comparable slices are measured, never on another kind's or effort's.
+# `codex:judgment` = 25.0 (2026-10-25): the first judgment slices on gpt-6.1-sol at high have no
+# measurement, and codex's plain 10.0 is a guess for medium `code` that would reserve too little
+# for a review at high. 25.0 is a guess as well, chosen on the high side; `calibrate` replaces it.
+[dispatch.estimate_floor]
+"codex:frontier" = 60.0
+"codex:judgment" = 25.0
+codex = 10.0
+claude = 8.0
+
+# Repo-scoped override of the floors above (operator djbclark, 2026-11-01: "For tendcf/nix2cf only, allow astra down to a
+# lower floor"): in these repositories astra counts as usable down to 20% of Codex quota left, so a fallback stands in only below that. The repository is the last path part of the `origin` remote of the `-C` directory (the repo the plan is for; acp-dispatch, which passed it, is gone)
+# (a worktree such as ~/src/tendcf-foo-wt has its repository's remote; with no remote, the directory's name), or `route_agent.py plan --repo NAME` / the cwd.
+# The override REPLACES the `SERVICE:frontier` floor and is also its CAP: a measured median (3+ comparable slices) still
+# wins over the default floor everywhere, but here the estimate never exceeds 20 (a median of 70 is read as 20, a median
+# of 2 stays 2), for the scalar estimate, each window's estimate, (until 2026-11-14) acp-dispatch's in-flight reservation and the fallback predicate.
+# Every other repository keeps the floors above. Accepted risk (adversary 2026-11-01 F4): the key is the NAME only, so any
+# checkout named tendcf or nix2cf gets it; the effect is quota policy on this machine, nothing more.
+[dispatch.repo_overrides.tendcf.estimate_floor]
+"codex:frontier" = 20.0
+
+# `frontier_order` (rt-01, 2026-11-14): the repository's declared frontier reviewer order, as [[service]] names. tendcf's
+# standing rule 3 originally named Astra, then Fable, then Argon; Argon retired 2026-11-30, so Neon then Carbon stand in behind Astra and Fable. `route_agent.py plan --kinds frontier --repo tendcf` sorts the pools that
+# already passed every gate (open, fit, Fable window, fallback) by this order, unlisted pools after listed ones, and the score
+# only inside a position; it never admits a closed pool (codex at quota is skipped, the next listed pool leads). A name that
+# is no [[service]] fails the policy load (`route_agent.py` and `ade-config check` alike, overlays included). Without it the score
+# decides (a claude burn-first bonus can put Fable ahead of a usable Astra). The order does not apply model-family independence:
+# for a Codex-authored slice pass `plan --exclude codex` (tendcf's rule counts only Fable or Neon/Carbon then).
+[dispatch.repo_overrides.tendcf]
+frontier_order = ["codex", "claude", "antigravity-neon", "antigravity-carbon"]
+
+[dispatch.repo_overrides.nix2cf.estimate_floor]
+"codex:frontier" = 20.0
+
+# The orchestrating (lead) session's own model (operator 2026-10-23; incident and rule in
+# skills/model-routing/SKILL.md "Lead / orchestrator sessions"). Everything above routes
+# dispatched slices; this is the session that dispatches them. `model` at `effort` by default,
+# `pipeline_model` at `pipeline_effort` when the session only drives a pipeline (PR loops, waiters,
+# merges; djbclark 2026-10-23: Sonnet 5.5 at medium, high only for judgment turns; effort changes on
+# 5.5 keep the prompt cache). `pipeline_effort` is optional (default high). Printed by `route_agent.py policy`.
+# `fable_lead` (operator 2026-11-07: "Fable leads are allowed for now, with an easy way to turn them off later"): true
+# lets a lead session run on Fable 5.2 (no relaunch-on-Opus note from claude/hooks/context_size_nudge.py). Set it to
+# false, or delete the line, to restore the 2026-10-23 rule: never a Fable lead (Fable only through the `fable-deep`
+# sub-agent or a `frontier` slice).
+
+[lead]
+model = "opus"
+effort = "high"
+pipeline_model = "sonnet"
+pipeline_effort = "medium"
+fable_lead = true
+
+[substrate]
+# Pools `route_agent.py substrate` may name although aiuse's [disabled_services] switches them
+# off (aiuse does not collect a disabled pool, so it reads as unmeasured). clinepass only: the
+# lifeline/substrate of Hermes and Dann (operator 2026-10-23). Any other disabled pool is
+# never chosen; with nothing left the command prints `no usable substrate` and exits 6.
+lifeline = ["clinepass"]
+
+[hermes]
+# Hermes names the provider differently from aiuse for the paid pool.
+provider_name = { clinepass = "cline" }
+# Concrete models per Hermes-usable provider, cheapest-capable first within
+# each. Only providers with access == "api" may appear: everything else is
+# reachable solely through its own vendor CLI.
+
+[hermes.models]
+opencode-zen-free = ["deepseek-v4-flash-free", "hy3-free", "nemotron-3.5-lightning-free"]
+# 2026-12-06 (/steps): replaced deprecated cline-pass/deepseek-v4-flash and older minimax-m3
+# with zero-peak, low-cache-read ClinePass workhorses (docs/open-weights-routing.md).
+clinepass = ["cline-pass/mimo-v2.6-flash", "cline-pass/glm-5.3-flash", "cline-pass/minimax-m3.1-flash"]
+
+[[service]]
+name = "claude"
+pool_family = "default"
+cli = "claude (Opus 5.5 @ high for judgment; Sonnet 5.5 for code; Mythos 5.2 only for frontier)"
+# bulk/mechanical are a structural LAST RESORT (`fallback_kinds`, 2026-11-16): they are taken
+# only when no other eligible pool can, because the weekly pool is the scarce one, kept for
+# judgment and code. The ranks are what a last-resort pool would score; Haiku is the bulk model.
+# frontier 2: Fable is the best frontier model but the scarce, expensive family, so astra usually
+# takes a frontier slice first by cost -- a preference inside the score, not a hard order; the
+# gates still admit Fable when a reason is judged (docs/gates.md), and frontier_order overrides
+# this per repo.
+good_at = { judgment = 1, frontier = 2, code = 12, research = 10, bulk = 32, mechanical = 30, ui-automation = 1 }
+fallback_kinds = ["bulk", "mechanical"]
+# research 10: Opus at high; the old "no research row" rule is gone (2026-11-16).
+billing = "subscription"
+note = "orchestration pool (the default gmail login: Mythos 5.2 plus Cyber Verification on Opus/Sonnet, same model names, so security work other agents refuse goes here: operator 2026-12-06); frontier runs Mythos 5.2, assumed to share the Fable sublimit until aiuse shows its own window; Fable is a sublimit of the SAME weekly window (at most 50% of it), not a separate allowance"
+judgment_tier = true
+access = "cli-only"
+# Code on Sonnet 5.5 (operator 2026-10-18: "claude should be in a code pool, it's just fable
+# that shouldn't be"); rank 12 keeps the use-it-or-lose-it pools first.
+# This replaces the 2026-10-15 "no code row" rule; Fable stays frontier-only. Research has a row
+# since 2026-11-16 (Opus at high). Fable at xhigh is never
+# suggested: it remains an operator-approved run (2026-10-18).
+# ui-automation (2026-11-21): Sonnet 5.5 at high; a lead re-plans onto Opus when an attempt fails (an escalation, not a second rank).
+models = { judgment = "opus --effort high", frontier = "claude-mythos-5-2 --effort high", code = "sonnet --effort high", research = "opus --effort high", bulk = "haiku --effort low", mechanical = "haiku --effort low", ui-automation = "sonnet --effort high" }
+
+# The Claude Max plan's monthly API credits (an expiring dollar grant; aiuse labels the pool
+# "omp credits", provider `omp`). The omp executable is retired (2026-11-08); the intended
+# successor is Pi on Anthropic API (`paseo run --provider pi …` once pool acceptance lands),
+# or any ANTHROPIC_API_KEY path. Operator 2026-10-19 lifted the 2026-10-15 per-run gate: a
+# normal tier, used with discernment. First for `api-only` work (rank 1), otherwise `code`
+# and `bulk` slices so the grant is fully spent before it expires; never left unspent. Code
+# ranks behind claude (12) and ahead of Cursor. `grant_days` makes the router treat the pool
+# as an expiring grant: it earns the burn-first bonus while it holds more than
+# burn_first_waste_min points above an even spend over the grant period (a pool far from
+# exhausted late in the month), see route_agent.py.
+[[service]]
+name = "omp"
+retired = true # 2026-11-08: executable retired; Pi Anthropic API acceptance is blocked, not a subscription failure.
+cli = "retired omp (Claude API credits → Pi Anthropic API once accepted; was anthropic/claude-sonnet-5-5)"
+good_at = { api-only = 1, judgment = 2, code = 13, bulk = 35 }
+billing = "credits"
+# Adversary rounds and other judgment slices (operator 2026-10-23): Opus 5.5 at high on the API credits
+# rather than on the shared Claude weekly window that ran out 2.6 days early on 2026-10-20. Rank 2 puts
+# it behind claude (1) in a plain `route`, ahead once claude is drained or an under-spent grant earns
+# the burn-first bonus; the bigteam adversary names it explicitly. judgment_tier makes it eligible for
+# judgment (frontier stays claude/codex: omp has no frontier row).
+judgment_tier = true
+note = "Claude Max monthly API credits (expiring grant); API-only work first, then judgment (adversary rounds), else code/bulk so the credits are spent before the reset. Row stays retired until Pi Anthropic acceptance."
+grant_days = 30
+# ready_probe kept for the historical omp Anthropic login check (route_agent.py
+# omp_anthropic_ready); the executable is retired, so the probe cannot clear automatic routing.
+ready_probe = "omp-anthropic"
+max_parallel = 2
+access = "cli-only"
+models = { api-only = "anthropic/claude-sonnet-5-5 --effort high", judgment = "anthropic/claude-opus-5-5 --effort high", code = "anthropic/claude-sonnet-5-5 --effort high", bulk = "anthropic/claude-haiku-5-5 --effort low" }
+
+[[service]]
+name = "codex"
+cli = "codex (newest gpt-*-astra for frontier; newest gpt-*-sol for judgment/code/research/ui-automation; newest gpt-*-luna for bulk/mechanical on the ChatGPT/Codex subscription)"
+# The Codex/ChatGPT monthly subscription windows (aiuse `openai:codex`, pool family `default`) gate
+# the Codex CLI models — gpt-*-astra, gpt-*-sol, and gpt-*-luna. Live-verified 2026-11-28 (operator
+# ruling: `gpt-6.2-astra` runs on the monthly plan while OpenAI API prepaid credits are at $0).
+# `pool = ["codex", "default"]` keeps the separate `openai_api` prepaid credits row isolated so a $0
+# API credit balance never poisons the subscription headroom, and malformed/contradictory identity
+# rows still fail closed.
+# frontier rank 1 is a COST ordering, not a model-quality claim: astra takes a frontier slice
+# before Fable because the astra family is the cheaper one. model-tiers still ranks Fable 5.2
+# above astra, so this inverts the tier order on purpose (2026-11-16). Per-repo exceptions:
+# [dispatch.repo_overrides.REPO].frontier_order.
+# code 15 -> 13 (2026-11-21, Neon A7/H3): codex's gpt-*-sol goes ahead of cursor-auto (14) for code; ties neon (13) on rank.
+good_at = { frontier = 1, judgment = 3, code = 13, research = 13, ui-automation = 4, mechanical = 12, bulk = 20 }
+billing = "subscription"
+pool = ["codex", "default"]
+agent = "codex"
+note = "Codex/ChatGPT monthly subscription windows (pool family default), isolated from OpenAI API prepaid credits; frontier astra one per wave, everyday kinds (sol/luna) only while the subscription window is fresh and >= plenty_min"
+judgment_tier = true
+max_parallel = 1
+# Tolerated rather than committed: OpenAI neither permits nor
+# prohibits subscription use inside a non-OpenAI tool, and
+# tolerated is fine. The real reason to keep it out of Hermes's
+# chain is capability, not licensing — these are among the
+# strongest coding models available here, so the weekly pool is
+# worth reserving for coding judgment rather than spending on
+# background agent turns.
+access = "cli-only"
+# Everyday kinds (operator 2026-10-25, updated 2026-11-28): `plenty_kinds` makes those kinds
+# eligible only while the subscription pool has a fresh reading of at least [routing].plenty_min
+# percent; below it (or with no fresh reading) codex is frontier-only again.
+# gpt-*-astra stays frontier-only (`[dispatch].frontier_models`).
+plenty_kinds = ["judgment", "code", "bulk", "mechanical", "research", "ui-automation"]
+# Families, not pinned ids (2026-11-21): the newest `gpt-*-astra` / `gpt-*-sol` / `gpt-*-luna` the codex provider lists (gpt-6.2-astra and gpt-6.2-sol
+# today), see [routing]. Pin an older id only with a [routing.model_holds] entry.
+models = { frontier = "gpt-*-astra --effort high", judgment = "gpt-*-sol --effort high", code = "gpt-*-sol --effort medium", bulk = "gpt-*-luna --effort low", mechanical = "gpt-*-luna --effort low", research = "gpt-*-sol --effort high", ui-automation = "gpt-*-sol --effort high" }
+
+# opencode-zen-free is NOT a separate provider — it is the free subset of
+# opencode-zen's models. Kept as its own row because the free and paid
+# halves have different billing and different eligibility, which is the
+# distinction that actually drives routing. Claude reaches both through
+# the `opencode` TUI; Hermes reaches the free half as an API provider.
+[[service]]
+name = "opencode-zen-free"
+retired = true # 2026-11-08: old OpenCode transport retired; Pi Zen credential/route acceptance pending.
+cli = "opencode (zen free models)"
+good_at = { bulk = 5, mechanical = 5, code = 45 }
+billing = "free"
+note = "free half of opencode-zen; usable by Claude via the opencode TUI and by Hermes as a direct API provider"
+access = "api"
+agent = "opencode"
+
+[[service]]
+name = "opencode-go"
+retired = true # 2026-11-08: old OpenCode transport retired; Pi passed a bounded smoke, automatic routing still pending.
+cli = "opencode (go tier)"
+# No `code` rank or model (djbclark 2026-10-30): no code slice ever goes to opencode-go, so
+# `route`/`plan` never name it for code. DeepSeek V4.1 Flash stays only the main-loop
+# substrate model (`route_agent.py substrate`, DANN_SUBSTRATE), never a dispatched code slice.
+good_at = { bulk = 2, mechanical = 1 }
+billing = "subscription"
+note = "Go Plus shares one monthly allowance; bulk and mechanical only, never code; costly models require bounded read-only advice (config/go-model-policy.json)"
+agent = "opencode"
+models = { bulk = "opencode-go/minimax-m3", mechanical = "opencode-go/gpt-6-luna --effort low" }
+
+# GrokBot (the cloud Chief of Staff) runs on its own separate Cursor pool since
+# 2026-10-18 (operator, after the $60 Cursor plan). aiuse reports it as the separate provider
+# `grok-bot` ("Grok Bot Weekly", no cli_binary): it has no [[service]] here and is never a
+# routing target ([routing].never_route). The two Cursor services below
+# are Cursor Auto and third-party routing, unchanged; do not route into the GrokBot pool.
+# Cursor reports two model sublimits of one monthly total: the Auto pool
+# (Cursor's own models) and the third-party pool. They drain at very
+# different rates (2026-10-15: auto 75% left, third-party 11% left), so
+# the Auto pool is its own routing entry; the provider row keeps the rest.
+[[service]]
+name = "cursor-auto"
+cli = "cursor (Auto pool)"
+good_at = { code = 14, mechanical = 4, bulk = 6, research = 12 }
+billing = "subscription"
+note = "Cursor Auto/Composer pool; monthly, use-it-or-lose-it"
+burn_first = true
+pool = ["cursor", "auto"]
+max_parallel = 2
+agent = "cursor"
+models = { code = "default", mechanical = "default", bulk = "default", research = "default" }
+
+[[service]]
+name = "cursor"
+pool_family = "third_party"
+cli = "pi (retained Cursor subscription CLI bridge)"
+ready_probe = "pi"
+good_at = { code = 20, mechanical = 10, bulk = 18, research = 18 }
+billing = "subscription"
+note = "Composer 2.5 through the retained vendor CLI; Cursor owns inner tools, so direct Pi-hook tasks exclude this route"
+agent = "pi"
+measured_only = true
+burn_first = true
+models = { code = "cursor/composer-2.5", mechanical = "cursor/composer-2.5", bulk = "cursor/composer-2.5", research = "cursor/composer-2.5" }
+
+[[service]]
+name = "cursor-grok"
+cli = "cursor-agent via Paseo's native cursor provider (newest Grok)"
+good_at = { frontier = 6, research = 14 }
+billing = "subscription"
+judgment_tier = true
+note = "The newest xAI Grok model on Cursor's third-party model pool (operator 2026-11-21: research lead and reviewer, skills/research 1b). Not the never-routed standalone grok CLI, and never the GrokBot Chief-of-Staff pool (grok-bot stays in never_route)."
+shares_pool = "cursor"        # the Cursor third-party pool reading (the `cursor` row), as cursor-cloud does
+max_parallel = 1
+agent = "cursor"
+models = { frontier = "grok-*", research = "grok-*" }
+
+# Pi direct-model profile, 2026-11-08. Ranks are conservative fitness priors, not benchmark scores.
+# Flash receives 3x the Coding Plan quota of GLM-5.3; use high for substantive work rather than
+# the former blanket low setting. No judgment/frontier claim follows from a basic smoke.
+[[service]]
+name = "zai"
+cli = "pi (Z.ai Coding Plan)"
+ready_probe = "pi"
+agent = "pi"
+# No `code` rank since 2026-11-21 (operator, Neon A7/H3: cheap models stay on bulk and mechanical work a stronger model reviews).
+good_at = { mechanical = 9, bulk = 8, research = 18 }
+billing = "subscription"
+access = "cli-only"
+measured_only = true
+max_parallel = 2
+note = "Direct Pi tool loop; fresh named Z.ai quota required; no API/subscription or other-account inference"
+models = { mechanical = "zai/glm-5.3-flash --effort low", bulk = "zai/glm-5.3-flash --effort high", research = "zai/glm-5.3-flash --effort high" }
+
+# Cursor Cloud Agents (bin/cursor-cloud, 2026-10-20; `cursor-cloud launch` directly since the acp-dispatch
+# Paseo shim, 2026-11-07, which `route_agent.py` prints as the dispatch line): the slice
+# runs in Cursor's cloud and pushes a cursor/... branch; the lead reviews and opens the PR
+# (never autoCreatePR). Billed at API price against the same Cursor pool as the third-party
+# row (aiuse reports one `cursor` provider; shares_pool copies that reading). Ranked behind
+# every local Cursor row and never frontier or judgment: eligible after local agents at the
+# same cost tier, and it is no kind's default. Model ids: `bin/cursor-cloud models`.
+[[service]]
+name = "cursor-cloud"
+cli = "cursor-cloud (Cursor Cloud Agents)"
+good_at = { code = 24, bulk = 26, mechanical = 18, research = 22 }
+billing = "subscription"
+note = "Cursor Cloud Agent: leaves the Mac, pushes a branch, lead opens the PR; API price on the Cursor pool"
+shares_pool = "cursor"
+max_parallel = 2
+models = { code = "claude-sonnet-5-5", bulk = "claude-haiku-5-5", mechanical = "claude-haiku-5-5", research = "claude-sonnet-5-5" }
+
+[[service]]
+name = "antigravity-neon"
+cli = "antigravity (Gemini 4 Neon at high: frontier r3, judgment r2, ui-automation r2, research r11, code r13)"
+# Promoted 2026-11-21 (operator, Neon A3/A4 + Q3; canary passed 2026-11-21, lead 8ec213c7): neon at high (not xhigh) is a normal pool,
+# no longer a fallback behind codex and claude (`fallback_after` dropped) nor a last-resort research pool (`fallback_kinds` dropped;
+# research r11 competes on rank). Added 2026-11-19 at argon's ranks.
+good_at = { frontier = 3, judgment = 2, code = 13, research = 11, ui-automation = 2 }
+billing = "subscription"
+note = "Gemini 4 Neon at high effort, up to 512K context in Antigravity (1M is the Gemini API figure); Google AI Ultra 20x since 2026-11-21: one shared google:gemini 5-hour + weekly window for every Gemini model (2026-11-30: only Neon and Carbon remain in Antigravity Gemini pool routing; non-Gemini claude_gpt pool unaffected). A normal frontier, judgment, code, research and ui-automation pool (operator 2026-11-21), canary max=1 until a turn succeeds."
+judgment_tier = true
+pool = ["antigravity", "gemini"]
+window = "Gemini 5-hour"
+max_parallel = 1
+access = "cli-only"
+agent = "antigravity"
+models = { frontier = "gemini-*-neon --effort high", judgment = "gemini-*-neon --effort high", code = "gemini-*-neon --effort high", research = "gemini-*-neon --effort high", ui-automation = "gemini-*-neon --effort high" }
+
+[[service]]
+name = "antigravity-carbon"
+cli = "antigravity (Gemini 4 Carbon at high: frontier r4, judgment r5, research r15)"
+good_at = { frontier = 4, judgment = 5, research = 15 }
+billing = "subscription"
+note = "Gemini 4 Carbon at high effort, up to 512K context in Antigravity (1M is the Gemini API figure); shares the google:gemini 5-hour + weekly window with antigravity-neon on Google AI Ultra 20x (2026-11-30: only Neon and Carbon remain in Antigravity Gemini pool routing; non-Gemini claude_gpt pool unaffected). Ranked behind Neon for everyday efficiency (~32% higher token cost per task), selectable for deep architecture, security and research slices."
+judgment_tier = true
+shares_pool = "antigravity-neon"
+window = "Gemini 5-hour"
+max_parallel = 1
+access = "cli-only"
+agent = "antigravity"
+models = { frontier = "gemini-*-carbon --effort high", judgment = "gemini-*-carbon --effort high", research = "gemini-*-carbon --effort high" }
+
+[[service]]
+name = "clinepass"
+cli = "cline-pass API (Hermes/Dann substrate; no TUI)"
+good_at = { bulk = 40, code = 40, judgment = 40, mechanical = 40, research = 38 }
+billing = "subscription"
+# An API-key bundle we hold, so Hermes may call it directly. The
+# old blanket never_bulk rule was retired 2026-08-24 in favour of
+# the measured burn-rate alert (agent_stats.py burn). It is in [routing].never_route (lifeline of Hermes and Dann,
+# operator 2026-10-23) and `route`/`plan` apply that to this curated row too (2026-11-22; the stale claim that aiuse's
+# [disabled_services] kept it out of `plan` since 2026-10-08 stopped being true). The one way in is the repo scope
+# [routing.repo_scoped.clinepass] (techno-euphora, 40% floor, operator 2026-11-02), and even there the Pi pool acceptance
+# (config/pi-pool-acceptance.toml, `[pools.clinepass] accepted = false`) keeps it out until the operator flips it.
+note = "Hermes-usable API pool; watch the burn alert; never a slice target outside its repo scope"
+access = "api"
+agent = "pi"
+# 2026-12-06 (/steps): flat reference-pricing burn on ClinePass (no Go per-model $ cap) makes
+# GLM-5.3 (8.9x Flash loop burn) a trap; MiMo-V2.6-Pro (1.56x, $0.0036 CR, 60.9% SciCode) and
+# GLM-5.3-Flash / MiMo-V2.6-Flash fit daily loops, with Kimi K3.1 Pro reserved for judgment
+# escalation (docs/open-weights-routing.md).
+models = { bulk = "clinepass/cline-pass/mimo-v2.6-flash", mechanical = "clinepass/cline-pass/mimo-v2.6-flash", code = "clinepass/cline-pass/glm-5.3-flash", judgment = "clinepass/cline-pass/kimi-k3.1-pro", research = "clinepass/cline-pass/mimo-v2.6-pro" }
+
+# Pi OpenCode Go pool (operator 2026-11-30, #1102): shares `opencode-go` quota while legacy `opencode-go`
+# (`agent = "opencode"`) stays retired. Gated by `[routing].never_route`, `[routing.repo_scoped.go]`
+# (`techno-euphora`, 40% floor), and `config/pi-pool-acceptance.toml` (`[pools.go] accepted = false`,
+# `accepted_for_roles = ["techno-euphora-lead"]`), so non-Dann agents never auto-route to it.
+[[service]]
+name = "go"
+cli = "pi (OpenCode Go subscription pool; techno-euphora-lead role only)"
+ready_probe = "pi"
+agent = "pi"
+shares_pool = "opencode-go"
+good_at = { bulk = 38, code = 38, judgment = 38, mechanical = 38, research = 36 }
+billing = "subscription"
+measured_only = true
+note = "OpenCode Go via Pi (shares opencode-go quota; techno-euphora-lead open-weights substrate only)"
+# 2026-12-06 (/steps): strict open_weights=true defaults on OpenCode Go (techno-euphora-lead):
+# Hy4-Flash ($100/$200 cap, zero peak) for bulk/mechanical, GLM-5.3-Flash for code, Hy4 for
+# research, and Kimi K3.1 Pro ($60/$120 cap) for judgment (docs/open-weights-routing.md).
+models = { bulk = "opencode-go/hy4-flash", mechanical = "opencode-go/hy4-flash", code = "opencode-go/glm-5.3-flash", judgment = "opencode-go/kimi-k3.1-pro", research = "opencode-go/hy4" }
+
+# Operator-gated Pi catalog rows (2026-11-25). Profiles are for reference.
+[[service]]
+name = "venice"
+cli = "pi (Venice.ai)"
+good_at = { judgment = 50, code = 50, research = 50, bulk = 50 }
+billing = "prepaid"
+note = "Venice.ai via Pi, specific operator approval only (ADE_ALLOW_VENICE=1; Dann agents exempt)"
+access = "api"
+agent = "pi"
+models = { judgment = "venice/openai-gpt-62-astra", code = "venice/z-ai-glm-5-3", research = "venice/openai-gpt-62-sol", bulk = "venice/qwen-3-8-flash" }
+
+[[service]]
+name = "rfab"
+cli = "pi (Reality Fabricator)"
+good_at = { judgment = 50, code = 50, bulk = 50 }
+billing = "prepaid"
+note = "Reality Fabricator via Pi, explicit operator request only"
+access = "api"
+agent = "pi"
+models = { judgment = "rfab/openai:gpt-6.2-astra", code = "rfab/openai:gpt-6.2-sol", bulk = "rfab/openrouter:deepseek/deepseek-v4.1-flash" }
+
+# The paid half of the same provider. Retired with the prepaid tier, not
+# because the provider is unusable — restoring it is a top-up decision.
+[[service]]
+name = "opencode-zen"
+cli = "opencode (zen paid models)"
+good_at = { code = 50, bulk = 50 }
+billing = "prepaid"
+note = "paid half of opencode-zen; prepaid tier retired 2026-08-23"
+retired = true
+agent = "opencode"
+
+# --- from config/gates.toml ---
+# The frontier-model allowance, versioned in git (2026-10-27; docs/gates.md). Read by bin/ade_gates.py `load_frontier`
+# for bin/route_agent.py (the planner's per-wave cap; Choice.dispatch → paseo run)
+# and claude/hooks/frontier_agent_gate.py (Agent-tool frontier calls). The acp-dispatch grant path was deleted 2026-11-14.
+#
+# Since 2026-11-07 (slim-down E7) the gates domain holds the frontier half only: the Claude quota gates ([governor],
+# [quota_guard], the gate profiles and their floors) were deleted with the fleet governor, the quota guard and the
+# gate profile tool. Pausing at a quota limit and resuming after the reset is the session-guard and usage-auto-resume
+# Paseo plugins' job; the Claude reading the allowance judges comes from route_agent's merged quota snapshot
+# (`aiuse --available --json` plus `paseo usage ls --json`).
+#
+# The code default (ade_gates.FRONTIER_DEFAULTS) is all-closed: a missing or unreadable file, or a [frontier] table
+# holding a non-number, means closed and the hook asks. There is no env override of these numbers.
+
+[gates.frontier]
+# The standing allowance (2026-10-27, operator: "Frontier model use should still be open when required").
+frontier1_judged = 1               # 1 = an agent may pick the claude frontier model (Fable) on its own judgment, with a reason; 0 = closed
+frontier2_judged = 1               # same for the codex frontier model (gpt-6-astra)
+frontier1_per_wave = 2             # frontier slices per wave on the claude pool
+frontier2_per_wave = 1             # same on the codex pool (astra's 5-hour window holds about one hard slice, 2026-10-18)
+frontier1_agent_calls_per_day = 4  # Agent-tool frontier-1 calls allowed without asking, per America/New_York day (0: always ask)
+frontier1_min_left = 15.0          # percent of the frontier-1 (Fable) cap that must be left (15 since 2026-11-07: the old guard stopped judged Fable below it)
+frontier1_window_min_left = 30.0   # percent left on the tightest Claude window (the old quota guard's tight level: the stop signal)
+frontier2_min_left = 60.0          # percent left on the codex binding window before judged frontier-2 use
+
+# -- floors -------------------------------------------------------------------------------------------------------
+#
+# A "higher is looser" key (every key but `*_min_left`) may sit in [frontier] up to its bound here; a value above the
+# bound takes the all-closed code default instead (bin/ade_gates.py `baseline_limit`). A `*_min_left` key is never looser
+# (lower) than its code default, whatever this table says. The bounds equal the ruled standing values.
+
+[gates.floors.frontier]
+frontier1_judged = { loosen = "higher", bound = 1 }
+frontier2_judged = { loosen = "higher", bound = 1 }
+frontier1_per_wave = { loosen = "higher", bound = 2 }
+frontier2_per_wave = { loosen = "higher", bound = 1 }     # astra's 5-hour window holds about one hard slice (2026-10-18)
+frontier1_agent_calls_per_day = { loosen = "higher", bound = 4 }
+
+# --- from config/model-tiers.toml ---
+# Model tiers: roles → concrete models per vendor (docs/history/model-tiers-design.md).
+# Snapshot 2026-11-09: projects today's config/ade.toml / route_agent policy tables.
+# Edit production via `bin/ade-model-tiers promote|set` in a claimed workspace; merge by PR.
+# Untiered pools (minimax, glm, grok, …) stay as literal or family ids in config/ade.toml [dispatch].
+
+[model_tiers.meta]
+schema = 1
+updated = "2026-11-13"
+
+# Vendor rank by acclaimed coding quality, best first (operator 2026-10-26).
+[model_tiers.rank]
+order = ["claude", "codex"]
+since = "2026-10-26"
+reason = "djbclark 2026-10-26: Fable (Mythos 5.2 from 2026-12-06, same model) is the top frontier coding model; codex astra is the acclaimed second"
+
+[model_tiers.vendor.claude]
+# A model string belongs here when it matches; an UNKNOWN id that matches is treated as frontier
+# (strictest) until promote/set names it.
+family = '^(anthropic/|claude/|omp/anthropic/)?(claude-[a-z]+-[0-9][\w.\[\]-]*|opus|sonnet|haiku|fable)$'
+roles = { frontier = "claude-mythos-5-2", judgment = "claude-opus-5-5", everyday = "claude-sonnet-5-5", bulk = "claude-haiku-5-5" }
+spell = { claude = "{alias}", claude-code = "{alias}", paseo = "{id}", omp = "anthropic/{id}", agy = "{id}", cursor = "{id}", copilot = "{id_dotted}" }
+cascade = 2
+pools = { frontier = { pool_family = "fable", quota_scope = "model_sublimit", label_has = "Fable" } }
+
+# `roles` below name the ids of the 2026-10 snapshot and stay literal on purpose: model_tiers CLASSIFIES an id into a tier
+# (frontier_tokens, display); it never picks the model to launch. Launch ids come from the `[[service]].models` families
+# (gpt-*-astra, gpt-*-sol), resolved to the newest catalog id by bin/model_family.py, and `[dispatch].frontier_models`
+# carries `gpt-*-astra`, so gpt-6.2-astra is frontier the day it resolves (operator 2026-11-21).
+[model_tiers.vendor.codex]
+family = '^(opencode-go/)?gpt-[0-9][\w.-]*$'
+roles = { frontier = "gpt-6-astra", judgment = "gpt-6.1-sol", everyday = "gpt-6.1-sol", bulk = "gpt-6-luna" }
+spell = { codex = "{id}", opencode-go = "opencode-go/{id}" }
+cascade = 2
+pools = {}
+
+# Mythos 5.2 is the frontier role (operator 2026-12-06): same model as Fable 5.2 without its safeguards, reachable only on a
+# verified account (the default gmail login; `claude-mit` is not verified and is not a routed service). No alias: the
+# `claude` spell uses the full id because a `mythos` CLI alias is unverified.
+[model_tiers.model.claude-mythos-5-2]
+vendor = "claude"
+display = "Mythos 5.2"
+
+[model_tiers.model.claude-fable-5-2]
+vendor = "claude"
+alias = "fable"
+display = "Fable 5.2"
+
+[model_tiers.model.claude-opus-5-5]
+vendor = "claude"
+alias = "opus"
+display = "Opus 5.5"
+
+[model_tiers.model.claude-sonnet-5-5]
+vendor = "claude"
+alias = "sonnet"
+display = "Sonnet 5.5"
+spellings = { copilot = "claude-sonnet-5.5" }
+
+[model_tiers.model.claude-haiku-5-5]
+vendor = "claude"
+alias = "haiku"
+display = "Haiku 5.5"
+
+[model_tiers.model.gpt-6-astra]
+vendor = "codex"
+display = "GPT-6 Astra"
+
+[model_tiers.model."gpt-6.1-sol"]
+vendor = "codex"
+display = "GPT-6.1 Sol"
+
+[model_tiers.model.gpt-6-luna]
+vendor = "codex"
+display = "GPT-6 Luna"
+
+# Ids that held a role and no longer do. promote appends here.
+[model_tiers.former]
+"claude-fable-5-2" = { vendor = "claude", last_role = "frontier", until = "2026-12-06" }
+"claude-fable-5-1" = { vendor = "claude", last_role = "frontier", until = "2026-11-13" }
+
+# --- from config/install.toml ---
+# Install catalog values (legacy schema_version=1), captured 2026-11-09.

@@ -254,8 +254,8 @@ pages. On a host with the `model-routing` skill (effort folded into it 2026-11-0
    unfinished / agent still running = wait, do not re-dispatch; missing report
    = no-report; first line `BLOCKED:` = blocked). A quota stop is paused and
    resumed by Paseo's session-guard and usage-auto-resume plugins since
-   2026-11-06. Reach a running slice with
-   `paseo send <id> --prompt "…" --behavior steer --json --no-wait` and ask for
+   2026-11-06. Queue a message to the slice with
+   `paseo send <id> --prompt "…" --behavior queue --json --no-wait` and ask for
    `ack <your id>` (standing order 10). Claude Code refuses a
    sub-agent Write to a basename starting with `report`, `summary`,
    `findings` or `analysis`: a sub-agent writer writes `draft.md` in the run
@@ -277,9 +277,12 @@ pages. On a host with the `model-routing` skill (effort folded into it 2026-11-0
    Then `python3 -I scripts/research_check.py probe <each report file>`:
    exit 0 means every probed route can search, exit 1 lists the ones that
    cannot. The lead's own probe uses its own tools and walks the full web
-   ladder before declaring a route dead: the client's MCP rungs (Firecrawl,
-   `exa`, `parallel-search`, `jina`), built-in WebSearch/WebFetch, Composio
-   (`paper-search` for papers). `bin/ade-web` provides the bounded shell ladder (search/fetch/check);
+   ladder before declaring a route dead: built-in Google Search first whenever
+   the runtime provides direct access (such as Antigravity's native `search_web`
+   Google Search grounding tool, 2026-12-10; still open and save cited URLs with
+   a fetch tool because grounding summaries and snippets are leads, not verbatim
+   evidence), then the client's MCP rungs (Firecrawl, `exa`, `parallel-search`,
+   `jina`), built-in WebSearch/WebFetch, Composio (`paper-search` for papers). `bin/ade-web` provides the bounded shell ladder (search/fetch/check);
    see [web access](references/web-access.md) for providers, attempts and exits.
    Fix a harness failure at the root in `~/src/djbclark-ade` (code, not only
    docs); do not just route around it, then say what you changed.

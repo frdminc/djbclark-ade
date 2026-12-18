@@ -7,6 +7,10 @@ on:
         description: Trusted branch, tag, or commit of djbclark/djbclark-ade
         type: string
         default: master
+      strict-workflows:
+        description: Fail on zizmor findings at medium severity and confidence or higher
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -34,3 +38,4 @@ jobs:
         uses: ./ade/.github/actions/ade-lint
         with:
           repo: ${{ github.workspace }}/caller
+          strict-workflows: ${{ inputs.strict-workflows }}

@@ -1,0 +1,71 @@
+#!/usr/bin/env -S python3 -I
+"""ade-temp-steer: toggle the reversible provider-gated temporary queue->steer workaround.
+
+Usage:
+  ade-temp-steer on [--reason TEXT]
+  ade-temp-steer off
+  ade-temp-steer status [--json]
+
+Manages `~/.local/state/djbclark-ade/temp-steer-workaround.json` (mode `0600`).
+Only Claude, Codex, and Pi recipients with `Status == "running"` and `PendingPermissions == []`
+are ever eligible; Antigravity, Hermes, pending cards, external reviewers, redirected sends,
+and remote hosts always stay on `queue`.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import sys
+
+sys.dont_write_bytecode = True
+BIN = Path(__file__).resolve().parent
+if str(BIN) not in sys.path:
+    sys.path.insert(0, str(BIN))
+
+import ade_temp_steer as ts  # noqa: E402
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="ade-temp-steer")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_on = sub.add_parser("on", help="enable provider-gated temporary queue->steer workaround (Claude/Codex/Pi only)")
+    p_on.add_argument("--reason", default="operator temporary workaround 2026-12-10 until Paseo Fork 13 PRs #18/#19")
+
+    sub.add_parser("off", help="disable the temporary workaround immediately")
+
+    p_st = sub.add_parser("status", help="show current workaround status")
+    p_st.add_argument("--json", action="store_true")
+
+    args = parser.parse_args(argv)
+    try:
+        if args.cmd == "on":
+            path = ts.write_state(True, reason=args.reason)
+            print(f"ade-temp-steer: ENABLED (providers={sorted(ts.STEERABLE_PROVIDERS)}, state={path})")
+            return 0
+        if args.cmd == "off":
+            path = ts.write_state(False)
+            print(f"ade-temp-steer: DISABLED (removed {path})")
+            return 0
+    except (ValueError, OSError) as exc:
+        print(f"ade-temp-steer: FAIL ({exc})", file=sys.stderr)
+        return 1
+
+    enabled, providers, path = ts.is_enabled()
+    doc = {
+        "enabled": enabled,
+        "providers": sorted(providers),
+        "allowlist": sorted(ts.STEERABLE_PROVIDERS),
+        "state_file": str(path),
+    }
+    if args.json:
+        print(json.dumps(doc, indent=2, sort_keys=True))
+    else:
+        state_str = "ENABLED" if enabled else "DISABLED"
+        print(f"ade-temp-steer: {state_str} providers={doc['providers']} state={path}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

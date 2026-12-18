@@ -432,7 +432,7 @@ def verdict(env, agents):
         if remote:
             why = ("it names a remote server this hook cannot check" if local_id
                    else "it names a server and ~/.paseo/server-id could not be read to compare it")
-            reply = ("If it asks something of you or requests an ack, answer it by paseo send to "
+            reply = ("If it asks something of you or requests an ack, answer it by paseo send --behavior queue to "
                      f"{sender} (AGENTS.md order 10), then carry on. The hook cannot check a remote id's state; "
                      "if archived_send_gate refuses the send, answer the agent's successor instead.")
         else:

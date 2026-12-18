@@ -4,6 +4,9 @@ inputs:
   repo:
     description: Absolute path to the Git checkout to lint
     required: true
+  strict-workflows:
+    description: Fail on zizmor findings at medium severity and confidence or higher
+    default: 'false'
 
 runs:
   using: composite
@@ -100,6 +103,7 @@ runs:
         ADE_LINT_REPO: ${{ inputs.repo }}
         ADE_LINT_PYTHON: ${{ steps.languages.outputs.python }}
         ADE_LINT_ACTIONLINT: ${{ steps.languages.outputs.actionlint }}
+        ADE_LINT_STRICT_WORKFLOWS: ${{ inputs.strict-workflows }}
         ADE_LINT_SWIFT: ${{ steps.languages.outputs.swift }}
         ADE_LINT_CONFIG: ${{ steps.languages.outputs.config }}
       run: |
@@ -109,19 +113,27 @@ runs:
           packages+=(--with ruff)
         fi
         if [ "$ADE_LINT_ACTIONLINT" = true ]; then
-          packages+=(--with actionlint-py)
+          packages+=(--with actionlint-py --with zizmor)
         fi
         if [ "$ADE_LINT_CONFIG" = true ]; then
           packages+=(--with pyyaml)
         fi
 
-        skip=()
+        lint_args=()
+        case "$ADE_LINT_STRICT_WORKFLOWS" in
+          true) lint_args+=(--strict-workflows) ;;
+          false) ;;
+          *)
+            echo "::error title=ade-lint::strict-workflows must be true or false"
+            exit 2
+            ;;
+        esac
         if [ "$ADE_LINT_SWIFT" = true ] && ! swiftc --version >/dev/null 2>&1; then
-          skip=(--skip swift)
+          lint_args+=(--skip swift)
           echo "::warning title=ade-lint swift::no working swiftc on this runner: the Swift files were not linted"
         fi
 
         if [ "${#packages[@]}" -gt 0 ]; then
-          exec uv run --no-project --no-config "${packages[@]}" python bin/ade-lint --repo "$ADE_LINT_REPO" "${skip[@]}"
+          exec uv run --no-project --no-config "${packages[@]}" python bin/ade-lint --repo "$ADE_LINT_REPO" "${lint_args[@]}"
         fi
-        exec python3 bin/ade-lint --repo "$ADE_LINT_REPO" "${skip[@]}"
+        exec python3 bin/ade-lint --repo "$ADE_LINT_REPO" "${lint_args[@]}"

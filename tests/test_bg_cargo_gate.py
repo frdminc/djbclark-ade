@@ -190,3 +190,13 @@ assert.equal(requiresBg(`${bad}/tendcf-public-acme/bin/bgrun cargo test`), true)
         capture_output=True, text=True, timeout=20, env=env,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_cargo_gate_message_names_only_the_stable_bgrun_entry_point():
+    """The denial text tells agents to run ~/.local/bin/bgrun, never a legacy site-private path."""
+    text = (ROOT / "opencode-plugins/bg-cargo-gate.js").read_text()
+    reason = next(line for line in text.splitlines() if line.startswith("const reason = "))
+    assert "~/.local/bin/bgrun" in reason
+    assert "site-private" not in reason
+    assert "legacy" not in reason
+    assert "site-private" not in (ROOT / "opencode-plugins/bg-cargo-gate.md").read_text()

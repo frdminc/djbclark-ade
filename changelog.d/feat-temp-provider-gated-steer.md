@@ -1,0 +1,3 @@
+### Added
+
+- Reversible provider-gated temporary `queue` -> `steer` workaround in `bin/ade-paseo-guard` (`bin/ade_temp_steer.py`, `bin/ade-temp-steer on|off|status`, `tests/test_ade_temp_steer.py`): when explicitly enabled via `~/.local/state/djbclark-ade/temp-steer-workaround.json`, promotes local non-redirected `paseo send --behavior queue` (or omitted behavior) to `--behavior steer` only for running Claude, Codex, or Pi recipients with `PendingPermissions == []`, not `ade.kind=external-review`, and no active `ade.nosteer_until` lease, while keeping Antigravity, Hermes, pending cards, and remote sends on `queue` (#1450)

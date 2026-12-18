@@ -27,6 +27,7 @@ fi
 mkdir -p "$STATE_DIR"
 LOG="$STATE_DIR/supervisor.log"
 NOTIFIED="$STATE_DIR/notified"
+UNREAD_COUNTS="$STATE_DIR/unread-counts"
 now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 
 ping_operator_once() {   # once per cause per outage; only a successful ping marks it as reported
@@ -124,9 +125,18 @@ rm -f "$err"
 # send retries next run and a condition that clears frees its key. A degraded run cannot re-check anything, so it keeps
 # the keys it already had.
 pending="$STATE_DIR/.notified.$$"
+pending_unread="$STATE_DIR/.unread-counts.$$"
 msg="$(printf '%s' "$json" | python3 -c '
 import json, os, sys
 notified_path, pending_path, scan_rc, recipient = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
+unread_path, pending_unread_path = sys.argv[5], sys.argv[6]
+raw_thresh = (os.environ.get("ADE_SUPERVISOR_UNREAD_THRESHOLD") or "").strip()
+try:
+    unread_threshold = int(raw_thresh) if raw_thresh else 3
+except ValueError:
+    unread_threshold = 3
+if unread_threshold < 1:
+    unread_threshold = 3
 try:
     d = json.load(sys.stdin) if scan_rc == 0 else None
 except Exception:
@@ -138,6 +148,15 @@ try:
     told = set(raw_told) if isinstance(raw_told, list) else set()      # a corrupt file is empty, never a set of its characters
 except Exception:
     told = set()
+try:
+    raw_unread = json.load(open(unread_path))
+    unread_counts = {
+        k: v for k, v in raw_unread.items()
+        if isinstance(k, str) and k and isinstance(v, int) and not isinstance(v, bool) and v >= 0
+    } if isinstance(raw_unread, dict) else {}
+except Exception:
+    unread_counts = {}
+next_unread_counts = dict(unread_counts)
 items = []                                  # (key, text): every condition true now; text None = no notice
 carry = []                                  # keys already told that this run cannot re-check
 if d is None:
@@ -162,7 +181,24 @@ else:
         items.append((recipient + "|scan|broken",
                       "ade-pi-stuck printed a stuck list this scan cannot read — the watch is blind"))
         carry = sorted(told)
+        next_unread_counts = dict(unread_counts)
     else:
+        if not d.get("quota_error"):
+            raw_unread_mapped = d.get("unread_mapped")
+            if raw_unread_mapped is None:
+                raw_unread_mapped = []
+            if isinstance(raw_unread_mapped, list):
+                next_unread_counts = {}
+                for acct in raw_unread_mapped:
+                    if not isinstance(acct, str) or not acct:
+                        continue
+                    count = unread_counts.get(acct, 0) + 1
+                    next_unread_counts[acct] = count
+                    if count >= unread_threshold:
+                        items.append((recipient + "|unread-mapped|%s" % acct,
+                                      "mapped account %s missing from aiuse for %d consecutive scans — its Pi agents cannot be judged" % (acct, count)))
+                    else:
+                        sys.stderr.write("ade-supervisor-scan: mapped account %s transiently unread (%d/%d scans)\n" % (acct, count, unread_threshold))
         plan = []                               # the re-handoff this run WOULD do; nothing here performs one (Carried 70)
         for ps in stuck:
             pfamily = ps.get("family") or "pi"                            # an entry from an older ade-pi-stuck is a Pi one
@@ -197,10 +233,12 @@ seen = {key for key, _ in items}
 items += [(key, None) for key in carry if key not in seen]
 with open(pending_path, "w") as fh:
     json.dump(list(dict.fromkeys(k for k, _ in items)), fh)              # one entry per key, in order
+with open(pending_unread_path, "w") as fh:
+    json.dump(next_unread_counts, fh, sort_keys=True)
 new = [text for key, text in items if text and key not in told]
 if new:
     print("supervisor scan: %d new finding(s) - %s" % (len(new), "; ".join(new)))
-' "$NOTIFIED" "$pending" "$scan_rc" "${send_to:--}" 2>>"$LOG")"
+' "$NOTIFIED" "$pending" "$scan_rc" "${send_to:--}" "$UNREAD_COUNTS" "$pending_unread" 2>>"$LOG")"
 
 # Re-handoff stays a dry run by default (operator, 2026-11-19; live executor updated 2026-11-26, Carried 70): log what
 # this scan would move and where, and do not archive or relaunch anything. ADE_SUPERVISOR_REHANDOFF=live invokes
@@ -229,26 +267,32 @@ if [ -f "$pending.plan" ]; then
 fi
 
 send_failed=0
-delivered=0
+accepted=0
 if [ -n "$refused" ]; then
     send_failed=1
     printf '%s ade-supervisor-scan: not sending to %s: %s\n' "$(now)" "$LEAD" "$refused" >>"$LOG"
 elif [ -n "$msg" ] && [ -n "$send_to" ]; then
     printf '%s to %s: %s\n' "$(now)" "$send_to" "$msg" >>"$LOG"
-    paseo send --json --no-wait -- "$send_to" "$msg" >>"$LOG" 2>&1
+    send_json="$(paseo send --json --no-wait --behavior queue -- "$send_to" "$msg" 2>>"$LOG")"
     rc=$?
-    # 0 = delivered, 5 = accepted and queued by Paseo (the normal agent-to-agent case: ~/CLAUDE.md item 10 and
-    # docs/orchestration-practices.md 5a state that contract; ADE 10 relies on it for every send).
-    if [ "$rc" -ne 0 ] && [ "$rc" -ne 5 ]; then
-        send_failed=1
-        printf '%s ade-supervisor-scan: send to %s failed (exit %s)\n' "$(now)" "$send_to" "$rc" >>"$LOG"
-    else
-        delivered=1
+    printf '%s\n' "$send_json" >>"$LOG"
+    if { [ "$rc" -eq 0 ] || [ "$rc" -eq 5 ]; } && python3 -c '
+import json, sys
+try:
+    result = json.load(sys.stdin)
+except ValueError:
+    sys.exit(1)
+sys.exit(0 if isinstance(result, dict) and result.get("status") in ("queued", "sent", "completed") else 1)
+' <<<"$send_json"; then
+        accepted=1
         if [ -n "${env_hint_marker:-}" ] && [ ! -f "$env_hint_marker" ]; then
             printf '%s ade-supervisor-scan: ADE_SUPERVISOR_LEAD still names %s; update it to %s\n' \
                 "$(now)" "$LEAD" "$send_to" >>"$LOG"
             : >"$env_hint_marker"
         fi
+    else
+        send_failed=1
+        printf '%s ade-supervisor-scan: send to %s not confirmed (exit %s)\n' "$(now)" "$send_to" "$rc" >>"$LOG"
     fi
 fi
 
@@ -260,11 +304,12 @@ if [ "$send_failed" -eq 1 ]; then
     else
         printf '%s ade-supervisor-scan: quiet run, nothing lost (%s)\n' "$(now)" "${refused:-send failed}" >>"$LOG"
     fi
-    rm -f "$pending"                     # keep the old state and retry next run
+    rm -f "$pending" "$pending_unread"   # keep the old state and retry next run
     exit 0
 fi
-if [ "$delivered" -eq 1 ]; then
+if [ "$accepted" -eq 1 ]; then
     rm -f "$STATE_DIR"/.lead-unreachable.*      # a delivery proves the lead is reachable for every cause
 fi
 [ -f "$pending" ] && mv -f "$pending" "$NOTIFIED"
+[ -f "$pending_unread" ] && mv -f "$pending_unread" "$UNREAD_COUNTS"
 exit 0

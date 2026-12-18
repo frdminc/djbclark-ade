@@ -1,0 +1,128 @@
+#!/usr/bin/env -S python3 -I
+"""ade-gh-ro-token: run read-only GitHub commands with the independent frdminc GitHub App token.
+
+Usage:
+  ade-gh-ro-token run [--reason TEXT] [--refresh] [--openssl-bin PATH] [--secretspec-bin PATH] -- COMMAND [ARGS...]
+  ade-gh-ro-token status [--json] [--refresh] [--reason TEXT] [--openssl-bin PATH] [--secretspec-bin PATH]
+
+Injects `GH_TOKEN` (and clears `GITHUB_TOKEN`) directly into the child process using a
+cached or freshly minted strictly read-only installation token from `sudo-secretspec`
+(`FRDMINC_FLEET_RO_GH_APP_ID`, `FRDMINC_FLEET_RO_GH_APP_INSTALLATION_ID`,
+`FRDMINC_FLEET_RO_GH_APP_PRIVATE_KEY`). Never prints or logs the private key or token.
+
+Exit codes:
+  0    Success (or child exit code for `run`).
+  1    `status` failed to mint or probe `/rate_limit`.
+  2    Invalid CLI arguments.
+  3    `run` failed to mint read-only token before launching child.
+  126  Child command could not be executed.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+sys.dont_write_bytecode = True
+BIN = Path(__file__).resolve().parent
+if str(BIN) not in sys.path:
+    sys.path.insert(0, str(BIN))
+
+import ade_gh_app_token as app_tok  # noqa: E402
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    try:
+        minted = app_tok.get_or_mint_token(
+            reason=args.reason,
+            force_refresh=args.refresh,
+            openssl_bin=args.openssl_bin,
+            secretspec_bin=args.secretspec_bin,
+        )
+        api_base = os.environ.get(app_tok.ENV_API_BASE) or app_tok.DEFAULT_API_BASE
+        rate = app_tok.probe_rate_limit(minted.token, api_base=api_base)
+    except app_tok.GhAppTokenError as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc)}, sort_keys=True))
+        else:
+            print(f"ade-gh-ro-token: FAIL ({exc})", file=sys.stderr)
+        return 1
+
+    out = {
+        "ok": True,
+        "app_id": minted.app_id,
+        "installation_id": minted.installation_id,
+        "expires_at": minted.expires_at,
+        "permissions": minted.permissions,
+        "rate_limit": rate,
+    }
+    if args.json:
+        print(json.dumps(out, indent=2, sort_keys=True))
+    else:
+        core = rate.get("core") or {}
+        gql = rate.get("graphql") or {}
+        print(
+            f"ade-gh-ro-token: OK app_id={minted.app_id} installation_id={minted.installation_id} "
+            f"expires_at={minted.expires_at} core={core.get('remaining')}/{core.get('limit')} "
+            f"graphql={gql.get('remaining')}/{gql.get('limit')}"
+        )
+    return 0
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    cmd = list(args.command or [])
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+    if not cmd:
+        print("ade-gh-ro-token run: missing command after --", file=sys.stderr)
+        return 2
+    try:
+        minted = app_tok.get_or_mint_token(
+            reason=args.reason,
+            force_refresh=args.refresh,
+            openssl_bin=args.openssl_bin,
+            secretspec_bin=args.secretspec_bin,
+        )
+    except app_tok.GhAppTokenError as exc:
+        print(f"ade-gh-ro-token: cannot mint read-only token ({exc})", file=sys.stderr)
+        return 3
+    child_env = dict(os.environ)
+    child_env["GH_TOKEN"] = minted.token
+    child_env.pop("GITHUB_TOKEN", None)
+    try:
+        p = subprocess.run(cmd, env=child_env, check=False)
+        return p.returncode
+    except OSError as exc:
+        print(f"ade-gh-ro-token: cannot execute {cmd[0]}: {exc}", file=sys.stderr)
+        return 126
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="ade-gh-ro-token")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_status = sub.add_parser("status", help="verify installation token and print non-secret rate limits")
+    p_status.add_argument("--json", action="store_true")
+    p_status.add_argument("--refresh", action="store_true")
+    p_status.add_argument("--reason", default="verify frdminc read-only GitHub App quota")
+    p_status.add_argument("--openssl-bin", default=None)
+    p_status.add_argument("--secretspec-bin", default=None)
+    p_status.set_defaults(func=cmd_status)
+
+    p_run = sub.add_parser("run", help="run a command with GH_TOKEN set to the read-only installation token")
+    p_run.add_argument("--refresh", action="store_true")
+    p_run.add_argument("--reason", default="run read-only GitHub command with frdminc App token")
+    p_run.add_argument("--openssl-bin", default=None)
+    p_run.add_argument("--secretspec-bin", default=None)
+    p_run.add_argument("command", nargs=argparse.REMAINDER)
+    p_run.set_defaults(func=cmd_run)
+
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

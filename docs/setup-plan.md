@@ -335,6 +335,8 @@ Keys are saved with `sudo-secretspec`, and also through Paseo if it has a secure
 
 ## S4. Updates and keeping everything current
 
+Re-based 2026-12-17 on what exists, across hosts: [fleet-auto-update.md](fleet-auto-update.md) (design; queue Carried 161).
+
 Current implementation updates the ADE checkout and skill links only; catalog
 dependency `update_argv` entries are recorded but not executed by `just update`.
 `ade-install update-plan` / `just update-plan` now describes configured

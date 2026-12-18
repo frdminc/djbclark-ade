@@ -1,0 +1,125 @@
+#!/usr/bin/env -S python3 -I -B
+"""ade-cloud-inbox — read, list, ingest, and acknowledge verified S9 cloud messages.
+
+Enforces mandatory <untrusted-cloud-message> framing, adversary/relay marker stripping,
+ACID verify-and-persist ingestion, and pre-plumbed S5a gate_verdict metadata.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import ade_cloud_inbox as inbox  # noqa: E402
+
+EXIT_OK = 0
+EXIT_FAIL = 1
+EXIT_USAGE = 2
+
+
+def _emit(obj: dict, code: int = EXIT_OK) -> int:
+    sys.stdout.write(json.dumps(obj, indent=2, sort_keys=True, ensure_ascii=True) + "\n")
+    return code
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="ade-cloud-inbox", description="Read and manage verified S9 cloud inbox messages.")
+    p.add_argument("--inbox-db", type=Path, default=None, help="override SQLite WAL inbox DB path")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    p_list = sub.add_parser("list", help="list inbox metadata only (no untrusted payload text)")
+    p_list.add_argument("--to", dest="receiver_id", help="filter by receiver_id")
+    p_list.add_argument("--unread-only", action="store_true")
+    p_list.add_argument("--limit", type=int, default=50)
+    p_list.add_argument("--json", action="store_true")
+
+    p_read = sub.add_parser("read", help="read one verified message inside <untrusted-cloud-message> fencing")
+    p_read.add_argument("--id", required=True, dest="inbox_id")
+    p_read.add_argument("--no-mark-read", action="store_true")
+    p_read.add_argument("--json", action="store_true")
+
+    p_ack = sub.add_parser("ack", help="mark a verified inbox message acknowledged")
+    p_ack.add_argument("--id", required=True, dest="inbox_id")
+
+    sub.add_parser("sync-meta", help="reconcile payload-free unacked metadata projection from inbox.db")
+
+    p_ing = sub.add_parser("ingest", help="verify an item-24 envelope and atomically persist to inbox (non-NATS transports; use ade-cloud-intake for nats-wss)")
+    p_ing.add_argument("--envelope-file", type=Path, required=True, help="JSON file containing signed envelope")
+    p_ing.add_argument("--expected-to", required=True)
+    p_ing.add_argument("--expected-inbox", default=None)
+    p_ing.add_argument("--transport", choices=sorted(inbox.DIRECT_INGEST_TRANSPORTS), default="github-relay")
+    p_ing.add_argument("--session-id", default=None)
+    p_ing.add_argument("--static-keys", type=Path, default=None)
+    p_ing.add_argument("--session-keys", type=Path, default=None)
+    p_ing.add_argument("--audit-log", type=Path, default=None)
+    p_ing.add_argument("--now", type=int, default=None)
+
+    try:
+        a = p.parse_args(argv)
+    except SystemExit as exc:
+        return EXIT_USAGE if exc.code else EXIT_OK
+
+    try:
+        if a.cmd == "list":
+            rows = inbox.list_messages(
+                receiver_id=a.receiver_id,
+                unread_only=a.unread_only,
+                limit=a.limit,
+                inbox_db=a.inbox_db,
+            )
+            if a.json:
+                return _emit({"ok": True, "count": len(rows), "messages": rows})
+            for r in rows:
+                state = "ACK" if r["acked_at"] else ("READ" if r["read_at"] else "NEW")
+                flags = f" flags={','.join(r['marker_flags'])}" if r["marker_flags"] else ""
+                print(
+                    f"{r['inbox_id']}  {state:4s}  from={r['sender_id']} ({r['provenance']})  "
+                    f"via={r['transport']}  verdict={r['gate_verdict']}{flags}"
+                )
+            return EXIT_OK
+
+        if a.cmd == "read":
+            res = inbox.read_message(a.inbox_id, mark_read=not a.no_mark_read, inbox_db=a.inbox_db)
+            if a.json:
+                return _emit(res)
+            print(res["fenced"])
+            return EXIT_OK
+
+        if a.cmd == "ack":
+            return _emit(inbox.ack_message(a.inbox_id, inbox_db=a.inbox_db))
+
+        if a.cmd == "sync-meta":
+            db_path = a.inbox_db or inbox.default_inbox_db()
+            if not db_path.exists():
+                return _emit({"ok": False, "error": f"inbox db not found: {db_path}"}, EXIT_FAIL)
+            meta = inbox.sync_unacked_meta(db_path)
+            return _emit({"ok": True, "action": "sync-meta", "meta_path": str(meta)}, EXIT_OK)
+
+        if a.cmd == "ingest":
+            raw = a.envelope_file.read_text(encoding="utf-8")
+            ok, res = inbox.ingest_signed_envelope(
+                raw,
+                expected_to=a.expected_to,
+                expected_inbox=a.expected_inbox,
+                transport=a.transport,
+                session_id=a.session_id,
+                inbox_db=a.inbox_db,
+                static_path=a.static_keys,
+                session_db=a.session_keys,
+                audit_log=a.audit_log,
+                now_epoch=a.now,
+            )
+            return _emit(res, EXIT_OK if ok else EXIT_FAIL)
+    except (inbox.CloudInboxError, OSError, UnicodeDecodeError) as exc:
+        return _emit({"ok": False, "error": str(exc)}, EXIT_USAGE)
+
+    return EXIT_USAGE
+
+
+if __name__ == "__main__":
+    sys.exit(main())
