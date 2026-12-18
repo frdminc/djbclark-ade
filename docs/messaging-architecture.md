@@ -36,13 +36,13 @@ cooperative tool-boundary soft `steer` (never destructive `replaceRunning` /
 | **Class 0** | Immediate control / safety / abort (`stop`, `hold`, artifact retraction, `load-watch`) | `0 s` | Eligible local `control`, `safety`, `unstick`, or `operator` requests soft-steer at the next safe tool boundary immediately. |
 | **Class 1** | Blocking synchronous peer dependency (`blocking_sender = true`: parked `BLOCKED:` / `WAITING: lead` / synchronous peer query) | `120 s` (2 min) | Starts queued so short turns finish untouched; at `120 s` on an eligible turn, auto-promotes to tool-boundary soft `steer` (or ADE's `PostToolUse` doorbell on non-steerable providers). |
 | **Class 2** | Actionable asynchronous handoff or blocker (`done:` notice, failing CI `change-request-update`) | `240–300 s` (4–5 min) | Auto-promotes to tool-boundary soft `steer` after `240–300 s` only on eligible long turns, coalescing all aged Class 1/2 items into one boundary batch so concurrent completions never trigger back-to-back steers. |
-| **Class 3** | Informational / non-blocking (`ack`, routine telemetry; also the default for an omitted `deliveryClass` on a non-human peer message) | `600 s` (10 min; operator `/steps`, 2026-12-17) | Starts queued and drains passively on `idle` (paired with the carried `frdminc/paseo` fork pick for `getpaseo/paseo#12576` scoping `Stop`-hold to `source === null` human prompts while draining `source !== null` peer/system items on `idle`); at `600 s` on an eligible turn it auto-promotes to tool-boundary soft `steer` (or the `PostToolUse` doorbell), coalesced with aged Class 1/2 items, with the same guards as Class 1/2. **Paseo-side promotion is pending the fork change; not live.** An explicit `maxQueueWait` may override the Class 3 wait (never below `600 s` in the doorbell); `null` / infinite keeps one item strictly queue-only. |
+| **Class 3** | Informational / non-blocking (`ack`, routine telemetry; also the default for an omitted `deliveryClass` on a non-human peer message) | `600 s` (10 min; operator `/steps`, 2026-12-17) | Starts queued and drains passively on `idle` (paired with the carried `frdminc/paseo` fork pick for `getpaseo/paseo#12576` scoping `Stop`-hold to `source === null` human prompts while draining `source !== null` peer/system items on `idle`); at `600 s` on an eligible turn it auto-promotes to tool-boundary soft `steer` (or the `PostToolUse` doorbell), coalesced with aged Class 1/2 items, with the same guards as Class 1/2. **Paseo-side promotion is pending the fork change (Fork 15+, `frdminc/paseo` `#37`/`#38`); not live until Fork 15 runs on a host and `bin/ade-uparrow-smoke` case `e` passes there.** An explicit `maxQueueWait` may override the Class 3 wait (never below `600 s` in the doorbell); `null` / infinite keeps one item strictly queue-only. |
 
 Cross-host peer messages (paired-host daemons) get the same aged promotion by
 class (operator `/steps`, 2026-12-17). Today the fork's `soft-steer.ts`
 (`frdminc/paseo` main `bf0ec3e4b`, `computeSteerEligibleAt`) returns `null` for
 `hasRemoteServerId`, a non-local `originTransport` and Class 3, so a cross-host
-message still waits for the operator's GUI up-arrow click. The change was
+message still waits for the operator's GUI up-arrow click. Fork 15 carries that change; `bin/ade-uparrow-smoke --peer-host` (case `f`) is its first check. The change was
 requested from the Paseo-lane agent on 2026-12-17; until it ships and is picked
 into the running fork build, treat all three cases as queue-only. The
 Cloud/NATS/Holepunch/GitHub exclusion below is unchanged: only paired-host Paseo
@@ -122,6 +122,14 @@ cross-owner resurrection, and changing trust anchors or enrollment.
    Status 2026-12-17: the `#12576` and soft-steer picks are live in fork 13 on vps-hub and mac (mac: `paseo agent queue --json` readiness readback)
    and passed a Stop-held peer drain smoke test on vps-hub (aged soft-steer promotion untested); sourceless sends are still held as human prompts (see the
    [roadmap Plan C status](agent-operations-roadmap.md#plan-c--idle-time-message-delivery-with-watch-fallback)).
+   **Never press up-arrow (operator ruling 2026-12-18, ADE side).** On Fork 15+ (`frdminc/paseo` `#35`, capability `features.systemMessageOrigin` in
+   `paseo daemon status --json`) a send marked `--origin <label>` / `PASEO_SEND_ORIGIN` is a non-human `system` item: it queues, is never
+   Stop-held and drains on idle. ADE senders that can run without `PASEO_AGENT_ID` (scripts, launchd, Hermes-side tools) now mark their sends
+   through one helper, `bin/ade_send_origin.py` (label `ade:<tool>`; the `paseo` PATH shim adds `ade:cli` as a fallback), which checks the
+   capability once per daemon (disk-cached, 10 min) and silently sends unmarked on an older daemon, so on fork 13 nothing changes and a
+   sourceless send still waits for the click. The operator's own typed text drains after a Stop too once the fork drops the human-item Stop-hold
+   (operator `/steps` 2026-12-18, "everything auto-drains"). Nothing here is live until Fork 15 is on a host: per host, `bin/ade-uparrow-smoke`
+   ([uparrow-smoke.md](uparrow-smoke.md)) is the gate, and `ade-queue-age` alerts on any `held-idle` item ([queue-age.md](queue-age.md)).
 4. Track upstream changes and keep the fork picks until the released behavior
    passes queue, Stop-held peer auto-drain, Codex `Compact` recovery,
    pending-card, and acknowledgment regression checks.

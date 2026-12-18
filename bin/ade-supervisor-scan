@@ -273,7 +273,13 @@ if [ -n "$refused" ]; then
     printf '%s ade-supervisor-scan: not sending to %s: %s\n' "$(now)" "$LEAD" "$refused" >>"$LOG"
 elif [ -n "$msg" ] && [ -n "$send_to" ]; then
     printf '%s to %s: %s\n' "$(now)" "$send_to" "$msg" >>"$LOG"
-    send_json="$(paseo send --json --no-wait --behavior queue -- "$send_to" "$msg" 2>>"$LOG")"
+    # Fork 15+: no sending agent here, so mark the send as an ADE system message (never Stop-held); empty on an older daemon
+    origin="$(python3 "$(cd "$(dirname "$0")" && pwd)/ade_send_origin.py" value ade:supervisor-scan 2>/dev/null || true)"
+    if [ -n "$origin" ]; then
+        send_json="$(PASEO_SEND_ORIGIN="$origin" paseo send --json --no-wait --behavior queue -- "$send_to" "$msg" 2>>"$LOG")"
+    else
+        send_json="$(paseo send --json --no-wait --behavior queue -- "$send_to" "$msg" 2>>"$LOG")"
+    fi
     rc=$?
     printf '%s\n' "$send_json" >>"$LOG"
     if { [ "$rc" -eq 0 ] || [ "$rc" -eq 5 ]; } && python3 -c '

@@ -45,6 +45,13 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Self
 
+sys.path[:0] = [d for d in (os.path.dirname(os.path.realpath(__file__)),) if d not in sys.path]   # python3 -I has no script dir
+try:  # Fork 15+ system send origin (docs/uparrow-smoke.md); a copy of this script without its sibling helper just sends unmarked
+    from ade_send_origin import origin_env_for_argv
+except ImportError:
+    def origin_env_for_argv(label, argv, env=None, **kw):  # noqa: ARG001
+        return env
+
 LABEL = "com.djbclark.fable-wait"
 FABLE_WINDOW_IDS = ("weekly_model_fable", "weekly")      # the Fable window, else the claude weekly window (both reset together)
 WAKE_DELAY = 60                                          # seconds after the window resets
@@ -185,6 +192,7 @@ def open_items() -> list[dict]:
 
 def run(cmd: list[str], timeout: float) -> tuple[int, str, str]:
     env = {k: v for k, v in os.environ.items() if k not in SESSION_ENV}     # a wake has no session identity
+    env = origin_env_for_argv("ade:fable-wait", cmd, env)  # Fork 15+: a system send, never Stop-held
     try:
         r = subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=timeout, env=env, stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:

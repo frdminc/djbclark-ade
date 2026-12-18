@@ -120,18 +120,33 @@ def kinds(fake, *argv):
 
 # ---------------------------------------------------------------- classification
 
-def test_held_idle_found_after_grace():
-    f = Fake({"local": world([item(age=61, held=True, sender="user")], readiness())})
+def test_held_idle_is_an_alert_with_no_grace():
+    """Up-arrow-zero policy (2026-12-18): a held item on an idle agent is always a bug, so even a 5 s old one is reported."""
+    f = Fake({"local": world([item(age=5, held=True, sender="user")], readiness())})
     code, doc = kinds(f)
     assert code == 1
     assert [x["kind"] for x in doc["findings"]] == ["held-idle"]
-    assert doc["findings"][0]["advice"].startswith("needs a human up-arrow click")
+    assert doc["findings"][0]["advice"].startswith("ALERT: a held item on an idle agent")
+    assert doc["findings"][0]["severity"] == "alert"
+    assert doc["thresholds"]["graceS"] == 0.0
+
+
+def test_other_kinds_are_warnings_not_alerts():
+    f = Fake({"local": world([item(age=900)], readiness())})
+    assert kinds(f)[1]["findings"][0]["severity"] == "warn"
 
 
 @pytest.mark.parametrize("age,expect", [(59, 0), (60, 0), (60.5, 1)])
-def test_grace_edge(age, expect):
+def test_grace_edge_when_set_for_an_old_daemon(age, expect):
     f = Fake({"local": world([item(age=age, held=True)], readiness())})
-    assert kinds(f)[0] == expect
+    assert kinds(f, "--grace", "60")[0] == expect
+
+
+def test_alert_wording_reaches_the_notices():
+    held = qa.Finding(kind="held-idle", host="local", agent_id="a1", agent_name="n", item_id="i1", seq=1, age_s=7.0,
+                      delivery_class=3, sender_kind="user", held=True, preview="p", advice=qa.ADVICE["held-idle"], context={})
+    assert "- ALERT [held-idle]" in qa.notice_text([held])
+    assert "ALERT queue-age" in qa.hermes_line([held])
 
 
 def test_grace_flag_overrides():

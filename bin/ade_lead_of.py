@@ -65,6 +65,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from ade_lead_profiles import is_hermes_profile, is_hermes_provider, profile_launch  # noqa: E402
 import ade_lead_succession as succ  # noqa: E402
 import ade_paseo_client as paseo_client  # noqa: E402
+from ade_send_origin import origin_env_for_argv  # noqa: E402 - Fork 15+ system send origin (docs/uparrow-smoke.md)
 import ade_ws_names as ws_names  # noqa: E402
 
 REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -1655,7 +1656,7 @@ def send_lead_identity(agent_id: str, *, paseo: str = "paseo", remote_host: str 
         host_prefix = ["--host", remote_host]
     argv = [paseo, *host_prefix, "send", "--json", "--no-wait", "--behavior", "queue", "--", agent_id, identity_followup(agent_id)]
     try:
-        proc = runner(argv, env=_launch_env(env), capture_output=True, text=True, timeout=60, check=False)
+        proc = runner(argv, env=origin_env_for_argv("ade:lead-of", argv, _launch_env(env)), capture_output=True, text=True, timeout=60, check=False)
         ok = proc.returncode in (0, 5)
     except Exception:  # noqa: BLE001 - never let a failed notice orphan an opened lead
         ok = False
@@ -1685,7 +1686,7 @@ def activate_standby_lead(
         host_prefix = ["--host", remote_host]
     argv = [paseo, *host_prefix, "send", "--json", "--no-wait", "--behavior", "queue", "--", agent_id, brief]
     try:
-        proc = runner(argv, env=_launch_env(env), capture_output=True, text=True, timeout=60, check=False)
+        proc = runner(argv, env=origin_env_for_argv("ade:lead-of", argv, _launch_env(env)), capture_output=True, text=True, timeout=60, check=False)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise EnsureError(f"committed lead {agent_id} but activation send failed ({type(exc).__name__})") from None
     if proc.returncode not in (0, 5):

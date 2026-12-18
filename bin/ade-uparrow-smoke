@@ -1,0 +1,19 @@
+#!/usr/bin/env -S python3 -I
+"""ade-uparrow-smoke: per-host "never press up-arrow" acceptance gate (Fork 15 rollout). See docs/uparrow-smoke.md.
+
+  ade-uparrow-smoke run --host NAME [--peer-host URL --self-url URL] [--quick] [--json]
+
+Starts a throwaway scratch agent on the host, sends one item of each kind, checks each arrives with no GUI action, runs a final
+read-only ade-queue-age scan, archives everything. Exit 0 all delivered, 1 something not delivered, 2 usage, 3 daemon unreadable or
+scratch agent could not start (fail closed). Writes a JSON receipt (schema ade.uparrow-smoke.receipt/v1).
+"""
+import os
+import sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+
+from ade_uparrow_smoke import main  # noqa: E402
+
+if __name__ == "__main__":
+    sys.exit(main())

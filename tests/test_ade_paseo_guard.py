@@ -31,11 +31,14 @@ a = sys.argv[1:]
 rec = {"argv": a, "real_env": os.environ.get("ADE_REAL_PASEO"), "depth": os.environ.get("ADE_PASEO_SHIM_DEPTH"),
        "hops": os.environ.get("ADE_PASEO_SHIM_HOPS"), "pid": os.environ.get("ADE_PASEO_SHIM_PID"),
        "hops_pid": os.environ.get("ADE_PASEO_SHIM_HOPS_PID"), "me": os.getpid(), "total": os.environ.get("ADE_PASEO_SHIM_TOTAL"),
-       "total_t": os.environ.get("ADE_PASEO_SHIM_TOTAL_T")}
+       "total_t": os.environ.get("ADE_PASEO_SHIM_TOTAL_T"), "origin": os.environ.get("PASEO_SEND_ORIGIN")}
 if "--stdin" in a:
     rec["stdin"] = sys.stdin.read()
 with open(os.environ["FAKE_LOG"], "a") as f:
     f.write(json.dumps(rec) + "\\n")
+if a[:2] == ["daemon", "status"]:  # the capability probe of bin/ade_send_origin.py
+    print(json.dumps({"daemonVersion": "0.21.1", "features": {"systemMessageOrigin": os.environ.get("FAKE_ORIGIN_FEATURE") == "1"}}))
+    sys.exit(0)
 agents = json.load(open(os.environ["FAKE_AGENTS"]))
 if a[:2] == ["agent", "inspect"]:
     hit = [k for k in agents if k == a[2]] or [k for k in agents if k.startswith(a[2])]  # an exact id, else a unique prefix
@@ -70,8 +73,9 @@ def sw(world, tmp_path):  # noqa: F811
     world.override_log = tmp_path / "state" / "overrides.jsonl"
     world.env = {**world.env, "PATH": f"{AGENT_BIN}:{world.bindir}:{os.environ['PATH']}", "FAKE_LOG": str(world.log),
                  "ADE_SEND_GUARD_LOG": str(world.override_log), "ADE_PYTHON": sys.executable,
-                 "ADE_NO_TEMP_STEER": "1"}
-    for k in (guard.ALLOW_ENV, guard.ALLOW_REPLACED_ENV, guard.SENDER_ENV, "FAKE_LABELS", "FAKE_LS_FAIL",
+                 "ADE_NO_TEMP_STEER": "1", "ADE_SEND_ORIGIN_OFF": "", "ADE_STATE_DIR": str(tmp_path / "ade-state"),
+                 "FAKE_ORIGIN_FEATURE": "1"}
+    for k in (guard.ALLOW_ENV, guard.ALLOW_REPLACED_ENV, guard.SENDER_ENV, "FAKE_LABELS", "FAKE_LS_FAIL", "PASEO_SEND_ORIGIN",
               "ADE_REAL_PASEO", "BASH_ENV", "ENV"):  # a startup file may rewrite PATH
         world.env.pop(k, None)
     world.live()
@@ -797,7 +801,8 @@ def test_the_real_paseo_path_reaches_no_real_paseo_not_even_on_a_send(sw):
     sw.live(**{A: False})
     assert sw.run("send", A, "hi").returncode == 0
     recs = [json.loads(x) for x in sw.log.read_text().splitlines()]
-    assert len(recs) == 2 and all(r["real_env"] is None for r in recs)  # the inspect probe and the send
+    assert all(r["real_env"] is None for r in recs)  # every call, the capability probe too, runs without it
+    assert [r["argv"][0] for r in recs if r["argv"][:2] != ["daemon", "status"]] == ["agent", "send"]  # the inspect probe and the send
 
 
 def test_a_copy_of_the_shim_named_as_real_paseo_is_skipped_not_run(sw, tmp_path):
@@ -1007,3 +1012,39 @@ def test_the_helper_never_puts_a_non_id_redirect_target_into_paseos_argv(sw, mon
     monkeypatch.setattr(guard, "guard", lambda target, **k: guard.Decision(guard.REDIRECT, B, "enrolled"))
     mod.run(["send", A, "hi"], env={"PATH": str(sw.bindir), "ADE_REAL_PASEO": f"{sw.bindir}/paseo"})
     assert seen and seen[0][-2:] == [B, "hi"]
+
+
+# --- Fork 15+ system send origin (docs/uparrow-smoke.md, 2026-12-18) -------------------------------------------------------
+
+def _send_origin_seen(sw):
+    """The PASEO_SEND_ORIGIN each recorded real `send` call ran with."""
+    recs = [json.loads(x) for x in sw.log.read_text().splitlines()]
+    return [r["origin"] for r in recs if "send" in r["argv"] and r["argv"][:2] != ["agent", "inspect"]]
+
+
+def test_a_sourceless_send_gets_the_ade_cli_origin_when_the_daemon_takes_one(sw):
+    sw.live(**{A: False})
+    p = sw.run("send", "--json", "--no-wait", "--", A, "hello")
+    assert p.returncode == 0
+    assert _send_origin_seen(sw) == ["ade:cli"]
+
+
+def test_an_old_daemon_leaves_a_sourceless_send_exactly_as_it_was(sw):
+    sw.live(**{A: False})
+    p = sw.run("send", "--json", "--no-wait", "--", A, "hello", env={"FAKE_ORIGIN_FEATURE": "0"})
+    assert p.returncode == 0
+    assert _send_origin_seen(sw) == [None]
+
+
+def test_a_send_from_an_agent_or_with_its_own_origin_is_not_relabelled(sw):
+    sw.live(**{A: False})
+    sw.run("send", "--json", "--no-wait", "--", A, "hello", env={guard.SENDER_ENV: B})
+    sw.run("send", "--origin", "mine", "--json", "--no-wait", "--", A, "hello")
+    sw.run("send", "--json", "--no-wait", "--", A, "hello", env={"PASEO_SEND_ORIGIN": "ade:chosen"})
+    assert _send_origin_seen(sw) == [None, None, "ade:chosen"]
+
+
+def test_a_non_send_never_probes_the_daemon_for_an_origin(sw):
+    sw.live(**{A: False})
+    sw.run("ls", "--json")
+    assert sw.calls() == [["ls", "--json"]]

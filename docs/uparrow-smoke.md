@@ -1,0 +1,113 @@
+# uparrow-smoke: the per-host "never press up-arrow" gate (2026-12-18)
+
+`bin/ade-uparrow-smoke` (wrapper) + `bin/ade_uparrow_smoke.py` (module) + `bin/ade_send_origin.py` (shared helper).
+
+Operator ruling 2026-12-18: *"We need to make sure that the djbclark-ade and the next paseo fork release fully fix the up arrow issue. I want
+to never have to manually hit an up arrow."* In `/steps` the operator picked "everything auto-drains": even their own queued typed text goes in
+once the agent is idle after a Stop. A Stop halts only the current turn. The daemon half is `frdminc/paseo` Fork 15 (`#35` `--origin`, `#33`,
+`#34`, `#36`, `#37`, `#38`, and the removal of the human-item Stop-hold). This repo owns two things: ADE's own senders mark their sends so they are
+never mistaken for a human prompt, and a per-host test proves the whole chain without a GUI action. Nothing is "live" on a host until this
+tool exits 0 there.
+
+## I. The CLI
+
+```
+ade-uparrow-smoke run --host NAME [--peer-host URL --self-url URL] [--quick] [--json]
+                      [--provider claude/haiku] [--mode M] [--class1-wait 120] [--class3-wait S] [--idle-wait 60] [--poll 3]
+                      [--sender AGENT-UUID] [--paseo BIN] [--out FILE]
+```
+
+| Exit | Meaning |
+|---|---|
+| 0 | every case that ran was delivered with no click, and the final `ade-queue-age` scan shows 0 `held-idle` and 0 `stuck-idle` |
+| 1 | a case was not delivered, a case failed to set up, or the scan found a `held-idle` or `stuck-idle` item |
+| 2 | usage error (nothing started) |
+| 3 | fail closed: the daemon is unreadable (`paseo daemon status --json`) or the scratch agent could not start |
+
+`--host local` (or this machine's name) uses the local daemon; any other value is a daemon URL passed as `paseo --host`. `--quick` skips case `e`
+(600 s). `--class3-wait S` shortens case `e` through the fork's `--max-queue-wait`. Run it in the background with a long timeout: a full run is
+about 15 minutes, `--quick` about 6.
+
+**It sends only to its own scratch agents.** It starts a throwaway agent (default `claude/haiku`, the cheapest tier, label `ade.kind=smoke`,
+a unique scratch directory under `~/.local/state/djbclark-ade/uparrow-smoke/` and a `--new-workspace local` workspace, found again by that directory when the run output carries no workspace id), and a second scratch agent as the peer sender when
+neither `--sender` nor `$PASEO_AGENT_ID` names one. A `finally` block always archives the agents and their workspaces (falling back to `agent stop`
+then `archive --force`, then `workspace archive`) and removes the scratch directory, even when a case fails or the tool is interrupted. It never
+restarts a daemon and never touches another agent's queue; the final `ade-queue-age` scan is read-only and host-wide, so a stranded item of
+another agent also fails the gate (that is the point: nobody should need to click).
+
+## II. Cases
+
+| Id | Kind | What it proves | Expected on fork 13 (`vps-hub` baseline) |
+|---|---|---|---|
+| `a` | `peer_idle` | a peer message to an idle agent drains by itself (`idle_drain`) | pass |
+| `b` | `peer_long_class1` | a Class 1 peer message during a long turn (many separate `sleep 20` tool calls, so tool boundaries exist) soft-steers at about 120 s (`soft_steer`) | pass |
+| `c` | `sourceless_after_stop` | a send with no `PASEO_AGENT_ID` (a script or launchd job), marked through `ade_send_origin`, queued during a long turn that is then Stopped, drains once the agent is idle | **fail** (held as a human prompt) |
+| `d` | `human_after_stop` | a human-source prompt (no origin at all) queued during a long turn that is then Stopped drains once idle: the operator's "everything auto-drains" | **fail** (held until the GUI click) |
+| `e` | `peer_long_class3` | a Class 3 peer item during a long turn soft-steers at about 600 s (skipped by `--quick`) | fail (queue-only) |
+| `f` | `cross_host` | a cross-host peer item is promoted (needs `--peer-host` and `--self-url`; skipped otherwise; not verifiable until a Fork 15 pair exists) | fail (queue-only) |
+
+Cases `c` and `d` queue the item **while a long turn runs and then Stop it** (`paseo agent stop`): that is the moment a fork 13 daemon holds
+a human-source item for the GUI up-arrow (an item sent to an agent that is already idle just starts a turn and would prove nothing; the first
+draft of this tool did that and wrongly passed on fork 13). A case that cannot set that up is reported `delivered: false` with the reason in
+`detail`, never silently passed.
+
+**Delivered** means the case's nonce is in the agent's timeline (`paseo logs`) and no `paseo agent queue` item still carries it. The
+**mechanism** is `soft_steer` or `doorbell` only if the long turn's own final reply (an `assistant_message` `long-done <marker>`) was not yet in
+the timeline when the item appeared (`soft_steer` when the agent `canSteer`, else `doorbell`); anything else that arrived is `idle_drain`; an
+undelivered item is `none`. (An idle drain starts a turn, so reading "running" after delivery would prove nothing.)
+
+## III. Receipt
+
+Written atomically with mode 0600 to `~/.local/state/djbclark-ade/uparrow-smoke/receipt-<host>-<run>.json` (or `--out`); `--json` also prints it.
+
+```
+{"schema": "ade.uparrow-smoke.receipt/v1", "run_id", "host", "provider", "quick", "started_at", "finished_at", "duration_s",
+ "daemon": {"daemonVersion", "forkBuild", "serverId", "hostname", "queueReadinessApi", "systemMessageOrigin"},
+ "cases": [{"id", "kind", "nonce", "sent_at", "delivered_at", "delivered": true|false|null, "mechanism", "wait_s", "detail",
+            "skipped", "receipt": {"status", "extra"}}],
+ "failed": ["c", "d"], "queue_age": {"ok", "held_idle", "stuck_idle", "findings", "scratch_held_or_stuck", "agents"},
+ "cleanup": [{"role", "agent", "workspace", "agent_archived", "workspace_archived"}],
+ "result": "pass" | "fail" | "error", "exit": 0|1|3, "error": "..."}
+```
+
+`delivered: null` with `skipped: true` is a case that was not asked for (`--quick`, no `--peer-host`); it never counts as a pass or a failure.
+A rollout gate should require `exit == 0`, `daemon.systemMessageOrigin == true`, and (for a release that claims cross-host) case `f` delivered.
+
+## IV. The `--origin` helper
+
+`bin/ade_send_origin.py` decides whether a send may be marked as a non-human `system` origin. Fork 15's `paseo send --origin LABEL`
+(`PASEO_SEND_ORIGIN`) queues the item, never Stop-holds it, drains it on idle and does not un-archive its target. The helper:
+
+- **Feature detection without `--help`** (home rule 6): `paseo [--host H] daemon status --json` must report `features.systemMessageOrigin: true`.
+  The verdict is memoised per process and cached on disk (`$ADE_STATE_DIR/send-origin/`, 0600, atomic; 600 s when positive, 60 s when negative
+  or when the probe failed; keyed by the paseo binary, host and `PASEO_HOME`/`PASEO_HOST`), because the probe takes about 4 s.
+- **Silent fallback:** on an older daemon, an unreadable status, a bad label or any error it returns the environment unchanged, so the send goes
+  out exactly as before. It never raises and never blocks a send. `ADE_SEND_ORIGIN_OFF=1` turns it off (the test suite sets it).
+- **Environment, not a flag:** it sets `PASEO_SEND_ORIGIN=<label>`. The fork CLI uses it only when `PASEO_AGENT_ID` is unset, so a tool run by an
+  agent keeps that agent as the sender and an old CLI ignores the variable; with `PASEO_AGENT_ID` set the helper returns at once without probing.
+  A preset `PASEO_SEND_ORIGIN` is kept.
+- **Labels** are `ade:<tool>` (`^[a-z0-9][a-z0-9:._-]{0,47}$`).
+- **Shim fallback:** `libexec/agent-bin/paseo` (via `bin/ade-paseo-guard`) adds `ade:cli` to any send that has no agent id and no origin, so a
+  sender this repo does not own (a Hermes-side script, a hand-written loop) is covered on any host with the shim on `PATH`.
+- CLI: `ade_send_origin.py value LABEL [--host H]` prints the label only when supported (for shell callers); `status [--host H]` prints JSON.
+
+Senders migrated (each passes `env=origin_env_for_argv("ade:<tool>", argv, env)` or the bash equivalent): `ade-revive` (`ade:revive`),
+`ade_subagent_stalls` (`ade:subagent-stalls`), `ade-net-resume` (`ade:net-resume`), `ade_cloud_intake` (`ade:cloud-intake`), `ade_lead_of`
+(`ade:lead-of`), `completion-notice` (`ade:completion-notice`), `deadline` (`ade:deadline`), `fable-wait` (`ade:fable-wait`), `ade-progress`
+(`ade:progress`), `load-watch` (`ade:load-watch`), `ade-gh-ro-app-setup` (`ade:gh-ro-app-setup`), `ade-operator-run` (`ade:operator-run`),
+`ade-unstick-ask` (`ade:unstick-ask`), `ade_coord_wake` (`ade:coord-wake`), `xmsg` (`ade:xmsg`), `ade_tell_all_local` (`ade:tell-all-local`),
+`ade_queue_age` (`ade:queue-age`), `ade-supervisor-scan` (`ade:supervisor-scan`).
+
+Not migrated, on purpose: `ade_request_archive`, `ade-send-registered`, `ade_doorbell`, `ade-tidy` (they send as an agent: `PASEO_AGENT_ID` is
+set, so they are peer messages already); `ade-cloud-relay` (GitHub comments, not a Paseo send); `ade_paseo_client.send_agent_prompt` (MCP, no caller);
+`hermes-ping` and `hermes send` live in `site-private-djbclark`, outside this repo (order 11): **proposal** for that repo, export
+`PASEO_SEND_ORIGIN=$(python3 ~/src/djbclark-ade/bin/ade_send_origin.py value hermes:ping)` before its `paseo send`, or rely on the shim fallback.
+
+## V. Fork 13 baseline and expectations
+
+Run against `vps-hub` (fork 13, no `systemMessageOrigin`) before Fork 15: cases `a` and `b` pass; `c` and `d` fail (held), `e` and `f` are expected
+to fail or be skipped; the final scan shows the held items as `held-idle`. That failing baseline is the proof the test can fail; the same command
+must exit 0 on a Fork 15 host. The recorded baseline of the first run is in the PR that added this tool.
+
+Related: [messaging-architecture.md](messaging-architecture.md) (classes, promotion), [queue-age.md](queue-age.md) (the `held-idle` alert),
+[peer-trust.md](peer-trust.md).

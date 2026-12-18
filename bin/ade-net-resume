@@ -25,6 +25,7 @@ import uuid
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ade_lead_succession as succ  # noqa: E402
 import ade_paseo_client as paseo_client  # noqa: E402
+from ade_send_origin import origin_env_for_argv  # noqa: E402 - Fork 15+ system send origin (docs/uparrow-smoke.md)
 
 CLI_TIMEOUT = 15
 RESERVE_MARGIN = 1
@@ -257,7 +258,8 @@ class Scanner:
 
     def cli(self, *args, accepted=False):
         try:
-            result = subprocess.run(["paseo", *args], capture_output=True, text=True,
+            argv = ["paseo", *args]
+            result = subprocess.run(argv, capture_output=True, text=True, env=origin_env_for_argv("ade:net-resume", argv),
                                     timeout=min(CLI_TIMEOUT, self.remaining()), check=False)
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise ScanError("Paseo unavailable or timed out") from exc

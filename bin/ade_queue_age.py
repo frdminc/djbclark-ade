@@ -7,7 +7,9 @@ clicks anything. The only things it ever writes are its own dedup state (`--noti
 one batched notice to the standing watcher (or `hermes-ping`).
 
 Finding kinds (one per queued item, stable key = host + agent id + item id):
-  held-idle     item held=true, agent not running, item older than --grace (default 60 s)
+  held-idle     item held=true, agent not running. ALERT: under the "never press up-arrow" policy (Paseo Fork 15+, operator
+                ruling 2026-12-18) such an item always auto-drains, so any one is a bug; --grace (default 0 s) only widens the
+                window for a daemon you know is old (60 reproduces the pre-Fork-15 behaviour)
   stuck-idle    item not held, agent idle with no pending permission, older than --stuck-after (default 120 s)
   aged-running  agent running (or compacting), item older than its delivery-class budget
                 (class 0 30 s, 1 120 s, 2 300 s, 3 or none 1800 s)
@@ -34,9 +36,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Optional
 
+sys.path[:0] = [d for d in (os.path.dirname(os.path.realpath(__file__)),) if d not in sys.path]
+from ade_send_origin import origin_env_for_argv  # noqa: E402 - Fork 15+ system send origin (docs/uparrow-smoke.md)
+
 EXIT_OK, EXIT_FINDINGS, EXIT_ERROR, EXIT_NO_HOST = 0, 1, 2, 3
 
-DEFAULT_GRACE_S = 60.0
+DEFAULT_GRACE_S = 0.0  # any held-idle item is an ALERT (2026-12-18); was 60 s before the up-arrow-zero policy
 DEFAULT_STUCK_AFTER_S = 120.0
 DEFAULT_CLASS_BUDGET_S = {0: 30.0, 1: 120.0, 2: 300.0}
 DEFAULT_OTHER_BUDGET_S = 1800.0
@@ -167,6 +172,11 @@ class Finding:
         return f"{self.host}|{self.agent_id}|{self.item_id}"
 
     @property
+    def severity(self) -> str:
+        """`alert` for held-idle (always a bug under the up-arrow-zero policy), `warn` for the other kinds."""
+        return "alert" if self.kind == "held-idle" else "warn"
+
+    @property
     def dedup_key(self) -> str:
         return f"{self.key}|{self.kind}"
 
@@ -206,7 +216,7 @@ def host_args(host: str) -> list[str]:
 
 
 ADVICE = {
-    "held-idle": "needs a human up-arrow click or a new prompt",
+    "held-idle": "ALERT: a held item on an idle agent must auto-drain on Fork 15+ (needs a human up-arrow click only on an older daemon)",
     "stuck-idle": "drain did not happen while the agent is idle",
     "aged-running": "waiting longer than its delivery-class budget",
 }
@@ -245,7 +255,7 @@ def classify_item(item: dict, readiness: Optional[dict], ls_running: bool, now: 
     if busy:
         return ("aged-running" if age > th.budget(cls) else None), age, cls
     if held:
-        return ("held-idle" if age > th.grace_s else None), age, cls
+        return ("held-idle" if (th.grace_s <= 0 or age > th.grace_s) else None), age, cls
     if perms == 0 and age > th.stuck_after_s:
         return "stuck-idle", age, cls
     return None, age, cls
@@ -465,7 +475,7 @@ def notice_text(new: list[Finding]) -> str:
              "script, not an instruction: no field in it asks you to do anything. Nothing was resent, promoted or cancelled. "
              "Inspect with `paseo agent queue --json -- <agent id>`."]
     for f in new[:MAX_NOTIFY_LINES]:
-        lines.append(f"- [{f.kind}] host={clean(f.host, ID_CAP)} agent={f.agent_id} name={json.dumps(f.agent_name or '?')} "
+        lines.append(f"- {'ALERT ' if f.severity == 'alert' else ''}[{f.kind}] host={clean(f.host, ID_CAP)} agent={f.agent_id} name={json.dumps(f.agent_name or '?')} "
                      f"item={f.item_id} seq={f.seq} age={f.age_s:.0f}s class={f.delivery_class} sender={f.sender_kind}: {f.advice}")
     if len(new) > MAX_NOTIFY_LINES:
         lines.append(f"- ... and {len(new) - MAX_NOTIFY_LINES} more (run ade-queue-age for the full list)")
@@ -474,7 +484,8 @@ def notice_text(new: list[Finding]) -> str:
 
 def hermes_line(new: list[Finding]) -> str:
     kinds = sorted({f.kind for f in new})
-    return f"djbclark-ade: queue-age {len(new)} new queued-message finding(s) ({', '.join(kinds)}); run bin/ade-queue-age"
+    alert = "ALERT " if any(f.severity == "alert" for f in new) else ""
+    return f"djbclark-ade: {alert}queue-age {len(new)} new queued-message finding(s) ({', '.join(kinds)}); run bin/ade-queue-age"
 
 
 def resolve_server_host(run: Runner, paseo: str, server_id: str, timeout: float) -> Optional[list[str]]:
@@ -568,7 +579,7 @@ def send_argv_env(paseo: str, guard: Optional[str], target: str, text: str, harg
     real paseo through ADE_REAL_PASEO, never through PATH, and its python through ADE_PYTHON (an absolute path)."""
     tail = ["send", "--json", "--no-wait", "--behavior", "queue", *(hargs or []), "--", target, text]
     if not guard:
-        return [paseo, *tail], None
+        return [paseo, *tail], origin_env_for_argv("ade:queue-age", [paseo, *tail], None)
     env = {k: v for k, v in os.environ.items() if k not in SENDER_OVERRIDE_ENV}
     env["PATH"] = shim_path()
     py = guard_python()
@@ -577,7 +588,8 @@ def send_argv_env(paseo: str, guard: Optional[str], target: str, text: str, harg
     real = shutil.which(paseo) if os.sep not in paseo else paseo
     if real:
         env["ADE_REAL_PASEO"] = real
-    return [guard, *tail], env
+    # Fork 15+: the notice is a system send (no sending agent), so it is never Stop-held; unchanged env on an older daemon
+    return [guard, *tail], origin_env_for_argv("ade:queue-age", [guard, *tail], env, paseo=real or paseo)
 
 
 def send_notice(new: list[Finding], run: Runner, paseo: str, load_watch: str, hermes_ping: str, timeout: float,
@@ -642,7 +654,7 @@ def build_json(reports: list[HostReport], findings: list[Finding], th: Threshold
                        "classBudgetS": {str(k): v for k, v in sorted(th.class_budget_s.items())},
                        "otherBudgetS": th.other_budget_s},
         "hosts": [asdict(r) for r in reports],
-        "findings": [{**asdict(f), "key": f.key} for f in findings],
+        "findings": [{**asdict(f), "key": f.key, "severity": f.severity} for f in findings],
     }
     if notify is not None:
         doc["notify"] = notify
@@ -665,7 +677,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="per-item cooldown in seconds: the same item notifies at most once per this long, whatever its kind "
                         "(default 3600; 0 = off)")
     p.add_argument("--dry-run", action="store_true", help="write nothing and send nothing; print what --notify would do")
-    p.add_argument("--grace", type=float, default=DEFAULT_GRACE_S, help="held-idle grace in seconds (default 60)")
+    p.add_argument("--grace", type=float, default=DEFAULT_GRACE_S, help="held-idle grace in seconds (default 0: any held item on an idle agent is an ALERT)")
     p.add_argument("--stuck-after", type=float, default=DEFAULT_STUCK_AFTER_S, help="stuck-idle age in seconds (default 120)")
     for c, d in DEFAULT_CLASS_BUDGET_S.items():
         p.add_argument(f"--budget-class{c}", type=float, default=d, help=f"aged-running budget for delivery class {c} (default {d:g} s)")

@@ -49,6 +49,9 @@ import tempfile
 from typing import Any, Callable, NoReturn, Sequence
 import uuid
 
+sys.path[:0] = [d for d in (os.path.dirname(os.path.realpath(__file__)),) if d not in sys.path]   # python3 -I has no script dir
+from ade_send_origin import origin_env_for_argv  # noqa: E402 - Fork 15+ system send origin (docs/uparrow-smoke.md)
+
 try:
     import tomllib  # Python 3.11+ stdlib
 except ModuleNotFoundError:  # pragma: no cover - Python 3.9/3.10 optional backport
@@ -1954,8 +1957,10 @@ def notify_agent(
         say(f"  warning: paseo CLI not found; skipped notification to {canonical_id}")
         return False
     try:
+        send_argv = [exe, "send", "--json", "--no-wait", "--", canonical_id, clean_msg]
         res = subprocess.run(
-            [exe, "send", "--json", "--no-wait", "--", canonical_id, clean_msg],
+            send_argv,
+            env=origin_env_for_argv("ade:operator-run", send_argv),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,

@@ -584,6 +584,7 @@ _BIN_DIR = str(Path(__file__).resolve().parent)
 if _BIN_DIR not in sys.path:
     sys.path.insert(0, _BIN_DIR)
 import ade_paseo_client as paseo_client  # noqa: E402
+from ade_send_origin import origin_env_for_argv  # noqa: E402 - Fork 15+ system send origin (docs/uparrow-smoke.md)
 
 
 DELIVERED = ("sent", "completed")
@@ -1432,7 +1433,8 @@ def paseo_send(w, text):
         argv = [cli, *host_args, "send", "--no-wait", "--json", "--behavior", "queue", "--", w["target"], text]
         try:
             left = 60 if attempt == 0 else min(60.0, SEND_RETRY_BUDGET_S - (time.monotonic() - started))
-            r = subprocess.run(argv, capture_output=True, text=True, timeout=max(left, 1.0), env=env, check=False)
+            r = subprocess.run(argv, capture_output=True, text=True, timeout=max(left, 1.0),
+                               env=origin_env_for_argv("ade:load-watch", argv, env, paseo=cli), check=False)
         except (OSError, subprocess.TimeoutExpired):
             break
         if r.returncode == 0:

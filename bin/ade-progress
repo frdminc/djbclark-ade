@@ -72,6 +72,7 @@ def tool(env_key: str, name: str) -> list[str] | None:
 
 def run(cmd: list[str], timeout: float, cwd: str | None = None) -> tuple[int, str]:
     env = {k: v for k, v in os.environ.items() if k not in SESSION_ENV}   # no inherited session identity on a send
+    env = origin_env_for_argv("ade:progress", cmd, env)  # Fork 15+: a system send, never Stop-held
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, cwd=cwd, env=env, stdin=subprocess.DEVNULL, check=False)
     except subprocess.TimeoutExpired:
@@ -320,6 +321,7 @@ _BIN_DIR = str(Path(__file__).resolve().parent)
 if _BIN_DIR not in sys.path:
     sys.path.insert(0, _BIN_DIR)
 import ade_paseo_client as paseo_client  # noqa: E402
+from ade_send_origin import origin_env_for_argv  # noqa: E402 - Fork 15+ system send origin (docs/uparrow-smoke.md)
 
 
 def _use_daemon() -> bool:

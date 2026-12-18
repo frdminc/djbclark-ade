@@ -10,11 +10,13 @@ import subprocess
 import time
 import uuid
 from ade_coord import call, CoordinationError, authority, _sibling, metric
+from ade_send_origin import origin_env_for_argv
 
 def native(argv):
     paseo_bin=(os.environ.get("ADE_PASEO_BIN") or "").strip() or "paseo"
     try:
-        result=subprocess.run([paseo_bin,*argv],capture_output=True,text=True,timeout=10, check=False)
+        full=[paseo_bin,*argv]
+        result=subprocess.run(full,capture_output=True,text=True,timeout=10, check=False,env=origin_env_for_argv("ade:coord-wake",full))
         data=json.loads(result.stdout)
         if result.returncode not in (0,5):raise ValueError()
         return data

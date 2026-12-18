@@ -36,6 +36,10 @@ os.environ["ADE_NO_REPORT_DIR"] = str(_SCHED_ROOT / "no-report")
 # Keep fleet routing off by default across the unit-test suite so tests never read ~/.config/djbclark-ade/fleet.toml
 # or call `paseo host ls` on a fleet-enabled developer machine; fleet router tests opt in explicitly.
 os.environ["ADE_FLEET_ENABLED"] = "0"
+# bin/ade_send_origin.py (2026-12-18) asks the live daemon whether it takes a system send origin (Fork 15+) before an ADE sender
+# adds one. Off in tests so no suite spawns `paseo daemon status` or reads the host's capability cache; the origin tests
+# (tests/test_ade_send_origin.py, tests/test_ade_uparrow_smoke.py) delete the variable per test and inject a fake probe.
+os.environ["ADE_SEND_ORIGIN_OFF"] = "1"
 # route_agent.load_snapshot() runs `aiuse --available --json` unless a snapshot is pinned (2026-10-20).
 # Off in tests so the suite never depends on, or spawns, the host's real aiuse;
 # test_route_agent.py's TestQuotaFromAiuseAvailable turns it on per test.

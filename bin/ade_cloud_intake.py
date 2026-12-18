@@ -31,6 +31,7 @@ if str(HERE) not in sys.path:
 
 import ade_cloud_inbox as inbox  # noqa: E402
 import ade_sign  # noqa: E402
+from ade_send_origin import origin_env_for_argv  # noqa: E402 - Fork 15+ system send origin (docs/uparrow-smoke.md)
 
 POP_DOMAIN = "ade-cloud-pop-v1\n"
 SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
@@ -468,9 +469,10 @@ def _default_paseo_status(lead_id: str) -> dict[str, Any]:
 
 
 def _default_paseo_send(lead_id: str, message: str) -> tuple[bool, str]:
+    argv = ["paseo", "send", "--no-wait", lead_id, message]
     proc = subprocess.run(
-        ["paseo", "send", "--no-wait", lead_id, message],
-        env=_sanitized_paseo_env(),
+        argv,
+        env=origin_env_for_argv("ade:cloud-intake", argv, _sanitized_paseo_env()),
         capture_output=True,
         text=True,
         timeout=15,

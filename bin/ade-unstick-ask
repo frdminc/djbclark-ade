@@ -43,6 +43,9 @@ import time
 from typing import Any
 import uuid
 
+sys.path[:0] = [d for d in (os.path.dirname(os.path.realpath(__file__)),) if d not in sys.path]   # python3 -I has no script dir
+from ade_send_origin import origin_env_for_argv  # noqa: E402 - Fork 15+ system send origin (docs/uparrow-smoke.md)
+
 EXIT_OK = 0
 EXIT_ERROR = 1
 EXIT_USAGE = 2
@@ -307,8 +310,10 @@ class PaseoClient:
 
     def run_raw(self, *args: str) -> subprocess.CompletedProcess[str]:
         try:
+            argv = [self.paseo_bin, *args]
             return subprocess.run(
-                [self.paseo_bin, *args],
+                argv,
+                env=origin_env_for_argv("ade:unstick-ask", argv),
                 capture_output=True,
                 text=True,
                 timeout=self.timeout,

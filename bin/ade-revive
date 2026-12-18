@@ -47,6 +47,7 @@ from typing import Any, Callable, Mapping
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ade_lead_succession as succ  # noqa: E402
 import ade_send_guard as sg  # noqa: E402
+from ade_send_origin import origin_env_for_argv  # noqa: E402 - Fork 15+ system send origin (docs/uparrow-smoke.md)
 
 EXIT_OK = 0
 EXIT_ERROR = 1
@@ -150,12 +151,14 @@ def paseo_send_message(paseo: str = "paseo", timeout: float = 30.0) -> Callable[
 
     def _send(ident: str, text: str) -> str:
         try:
+            send_argv = [paseo, "send", "--json", "--no-wait", "--behavior", "queue", "--", ident, text]
             proc = subprocess.run(
-                [paseo, "send", "--json", "--no-wait", "--behavior", "queue", "--", ident, text],
+                send_argv,
                 capture_output=True,
                 text=True,
                 timeout=cmd_timeout,
                 check=False,
+                env=origin_env_for_argv("ade:revive", send_argv),
             )
         except subprocess.TimeoutExpired as exc:
             raise OSError(f"paseo send timed out after {cmd_timeout:g}s") from exc

@@ -79,6 +79,7 @@ from pathlib import Path
 
 sys.path[:0] = [d for d in (os.path.dirname(os.path.realpath(__file__)),) if d not in sys.path]   # python3 -I has no script dir
 import ade_sched  # noqa: E402
+from ade_send_origin import origin_env_for_argv  # noqa: E402 - Fork 15+ system send origin (docs/uparrow-smoke.md)
 
 HOME = Path.home()
 ADE = Path(__file__).resolve().parent.parent
@@ -644,9 +645,10 @@ def relay_rc(owner: str, text: str) -> tuple[int, str]:
         with open(path, "w", encoding="utf-8") as fh:
             fh.write(text)
         try:
+            send_cmd = paseo_cmd("send", owner, "--prompt-file", path, "--behavior", "queue", "--no-wait", "--json")
             r = subprocess.run(
-                paseo_cmd("send", owner, "--prompt-file", path, "--behavior", "queue", "--no-wait", "--json"),
-                capture_output=True, text=True, timeout=90, env=clean_env(), check=False,
+                send_cmd,
+                capture_output=True, text=True, timeout=90, env=origin_env_for_argv("ade:deadline", send_cmd, clean_env()), check=False,
             )
         except subprocess.TimeoutExpired:
             return 124, "relay timeout after 90s"

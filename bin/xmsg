@@ -33,6 +33,9 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+sys.path[:0] = [d for d in (os.path.dirname(os.path.realpath(__file__)),) if d not in sys.path]
+from ade_send_origin import origin_env_for_argv  # noqa: E402 - Fork 15+ system send origin (docs/uparrow-smoke.md)
+
 EXIT_DELIVERED, EXIT_FAILED, EXIT_USAGE, EXIT_EXISTS, EXIT_ACCEPTED = 0, 1, 2, 3, 5
 DELIVERED = {"sent", "completed"}
 HERDR_TERMINAL_LABEL = "ade.herdr-terminal"
@@ -349,7 +352,8 @@ def to_paseo(
     body_text = text.rstrip("\n") + "\n\n" + reply_instructions(my_id, reply_file, reply_name)
     paseo_bin = os.environ.get("ADE_PASEO_BIN") or "paseo"
     argv = [paseo_bin, "send", "--json", "--no-wait", "--behavior", "queue", "--prompt", body_text, "--", agent_id]
-    r = subprocess.run(argv, capture_output=True, text=True, env=send_env, check=False)
+    r = subprocess.run(argv, capture_output=True, text=True, check=False,
+                       env=origin_env_for_argv("ade:xmsg", argv, send_env))
     try:
         body = json.loads(r.stdout)
     except ValueError:

@@ -57,6 +57,7 @@ from typing import Any, Sequence
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from ade_send_origin import origin_env_for_argv  # noqa: E402 - Fork 15+ system send origin (docs/uparrow-smoke.md)
 
 # SendMessage names for the parent of a Claude Code Agent-tool sub-agent. They are not Paseo agent ids:
 # `paseo send` to them fails with "Agent not found: main" (2026-11-13), and the Agent tool already
@@ -795,7 +796,8 @@ def guard_target(requester: str, paseo: str, *, remote_host: str | None = None) 
 
 def run_send(argv: Sequence[str]) -> tuple[int, str, str]:
     try:
-        r = subprocess.run(list(argv), capture_output=True, text=True, timeout=60, check=False)
+        r = subprocess.run(list(argv), capture_output=True, text=True, timeout=60, check=False,
+                           env=origin_env_for_argv("ade:completion-notice", argv))
     except (OSError, subprocess.TimeoutExpired) as e:
         return 1, "", f"{type(e).__name__}: {e}"
     return r.returncode, r.stdout or "", r.stderr or ""

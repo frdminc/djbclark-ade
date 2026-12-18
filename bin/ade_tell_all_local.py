@@ -30,6 +30,7 @@ import ade_coord
 from ade_fleet_router import local_host_name
 import ade_lead_of
 import ade_host_parity
+from ade_send_origin import origin_env_for_argv
 import ade_lead_succession as succession
 import ade_send_guard
 import ade_ws_names as ws_names
@@ -604,11 +605,11 @@ def queue_message(client, target, prompt, env):
         daemon_target = client.target
         host = daemon_target.socket_path if daemon_target.kind == "unix" else daemon_target.host_header
     try:
+        argv = ["paseo", "--host", host, "send", "--no-wait", "--json", "--behavior", "queue", target, "--prompt", prompt]
         result = subprocess.run(
-            ["paseo", "--host", host, "send", "--no-wait", "--json", "--behavior", "queue",
-             target, "--prompt", prompt],
+            argv,
             capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=10, check=False, env=env,
+            timeout=10, check=False, env=origin_env_for_argv("ade:tell-all-local", argv, env),
         )
     except subprocess.TimeoutExpired:
         return "send outcome unknown (timeout)"

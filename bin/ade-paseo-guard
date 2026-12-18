@@ -310,10 +310,31 @@ def run(argv: list[str], env=None) -> int:
     if env is os.environ:
         os.environ.pop("ADE_ALLOW_VENICE", None)
         os.environ.pop("ADE_ALLOW_PEER_PERMIT", None)
+    # Fork 15+ system send origin (docs/uparrow-smoke.md, operator ruling 2026-12-18 "never press up-arrow"): a send with no sending
+    # agent, no explicit origin and no PASEO_SEND_ORIGIN gets the label `ade:cli` when the daemon says it takes one, so it queues,
+    # is never Stop-held and drains on idle. Any doubt (old daemon, probe failure) leaves the send exactly as it was. Never fatal.
+    origin_env = None
+    try:
+        if (
+            "--origin" not in args
+            and not (env.get("PASEO_AGENT_ID") or "").strip()
+            and not (env.get("PASEO_SEND_ORIGIN") or "").strip()
+        ):
+            o_idx, o_host = send_target_and_host(args)
+            if o_idx is not None:
+                import ade_send_origin as sorigin  # noqa: PLC0415
+
+                o_env = sorigin.origin_env("ade:cli", dict(env), paseo=real, host_args=["--host", o_host] if o_host else [])
+                if o_env.get(sorigin.ENV_VAR):
+                    origin_env = o_env
+    except Exception:  # noqa: BLE001 - detection never breaks a send
+        origin_env = None
     sys.stdout.flush()
     sys.stderr.flush()
     try:
-        if clear_host and "PASEO_HOST" in env:
+        if origin_env is not None:
+            os.execve(real, [real, *args], {k: v for k, v in origin_env.items() if not (clear_host and k == "PASEO_HOST")})
+        elif clear_host and "PASEO_HOST" in env:
             os.execve(real, [real, *args], {k: v for k, v in env.items() if k != "PASEO_HOST"})
         else:
             os.execv(real, [real, *args])

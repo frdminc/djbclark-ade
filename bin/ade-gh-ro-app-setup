@@ -53,6 +53,7 @@ if str(BIN) not in sys.path:
     sys.path.insert(0, str(BIN))
 
 import ade_gh_app_token as app_tok  # noqa: E402
+from ade_send_origin import origin_env_for_argv  # noqa: E402 - Fork 15+ system send origin (docs/uparrow-smoke.md)
 
 DEFAULT_ORG = "frdminc"
 DEFAULT_MANIFEST = REPO_ROOT / ".github" / "fleet-ro-app-manifest.json"
@@ -506,8 +507,10 @@ def notify_lead(
         f"Credentials stored in sudo-secretspec ({', '.join(app_tok.ALL_SECRET_NAMES)})."
     )
     try:
+        send_argv = [paseo_bin, "send", "--json", "--no-wait", "--behavior", "queue", "--", agent_id, msg]
         p = subprocess.run(
-            [paseo_bin, "send", "--json", "--no-wait", "--behavior", "queue", "--", agent_id, msg],
+            send_argv,
+            env=origin_env_for_argv("ade:gh-ro-app-setup", send_argv),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,

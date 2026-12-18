@@ -51,6 +51,7 @@ _BIN_DIR = str(Path(__file__).resolve().parent)
 if _BIN_DIR not in sys.path:
     sys.path.insert(0, _BIN_DIR)
 import ade_paseo_client as paseo_client  # noqa: E402
+from ade_send_origin import origin_env_for_argv  # noqa: E402 - Fork 15+ system send origin (docs/uparrow-smoke.md)
 
 STUB_FIRST_LINE = "STATUS: working"
 FINAL_STOP_REASONS = frozenset({"end_turn", "stop_sequence"})
@@ -928,8 +929,10 @@ def _send_argv_env(cfg: Config, parent: str, text: str) -> tuple[list[str], dict
             env[paseo_client.ENV_DAEMON_URL] = cfg.paseo_url
         elif not cfg.use_daemon and not (env.get(paseo_client.ENV_DAEMON_URL) or "").strip():
             env[paseo_client.ENV_TRANSPORT] = "cli"
-        return [str(cfg.paseo_guard), "send", "--json", "--no-wait", "--behavior", "queue", "--", parent, text], env
-    return [str(cfg.paseo), "send", "--json", "--no-wait", "--behavior", "queue", "--", parent, text], None
+        argv = [str(cfg.paseo_guard), "send", "--json", "--no-wait", "--behavior", "queue", "--", parent, text]
+        return argv, origin_env_for_argv("ade:subagent-stalls", argv, env, paseo=str(cfg.paseo or "paseo"))
+    argv = [str(cfg.paseo), "send", "--json", "--no-wait", "--behavior", "queue", "--", parent, text]
+    return argv, origin_env_for_argv("ade:subagent-stalls", argv, None, paseo=str(cfg.paseo))
 
 
 def notify(cfg: Config, stalls: list[Stall]) -> list[str]:
