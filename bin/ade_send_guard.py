@@ -1314,7 +1314,7 @@ def guard(target: str, paseo: str = "paseo", env=None, log_path: Path | None = N
                 return _verify_fleet_redirect(ident_fence, paseo=paseo, env=env, home=eff_home, cli_paseo=cli_paseo)
     try:
         record = _record(inspect_fn, target) if not target.startswith("-") else None
-    except Exception as probe_exc:  # Preserve the legacy local inspection failure policy.
+    except Exception as probe_exc:  # noqa: BLE001 - legacy local inspect failure policy; replayed to `decide` below
         record = None
         # One inspect failure per decision: `decide` must see this same failure for the target (and so fail open as before),
         # not run a second `paseo agent inspect` that would time out again (ade_subagent_stalls marks Paseo down on the first).
