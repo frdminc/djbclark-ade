@@ -781,3 +781,28 @@ only; no live vault, terminal session or provider call was made.
    when launched under `sudo-secretspec run`. A replaced key needs no
    re-delivery. If a Paseo/TUI secure store is later probed and proven, a writer
    (value on stdin or environment inside `run`, never argv) is a separate unit.
+
+### Managed Paseo advisor profiles
+
+After the managed host has a running local Paseo daemon and its provider catalogs
+are ready, preview with `bin/ade-install paseo-profiles --dry-run` and reconcile
+with `bin/ade-install paseo-profiles --yes`. Use `--home DIR` for a non-default
+local daemon. This is the post-daemon provisioning step, separate from CLI
+installation. Provisioners can run it again after upgrades.
+
+Version-controlled definitions live in [paseo-profiles.toml](../config/paseo-profiles.toml).
+The reconciler checks the daemon's exact provider, model, mode and thinking-option
+IDs. It reports unsupported profiles and leaves existing profiles outside the
+supported managed set in place. It merges by the `ade-advisor-*` IDs declared in
+the file, retaining unrelated profiles and config. The daemon applies and persists
+the profile-only patch without restarting. The command confirms live
+`list_profiles` and disk readback. A repeat with identical state performs no
+config write. Provision serially with settings edits because the upstream profile
+array patch has no compare-and-swap. If Agent MCP or local configuration RPC is
+unavailable, provisioning fails and never restarts the daemon.
+
+A Paseo profile is a preset, not launch authorization. For ADE dispatch, select
+the advisor through the normal live router and load admission before using the
+preset. Use the Astra profile only for an explicitly eligible frontier dispatch
+at high effort, with current quota above the route's floor. Do not copy a preset
+directly into agent creation to bypass ADE admission or routing.

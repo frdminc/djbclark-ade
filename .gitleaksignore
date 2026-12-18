@@ -2,3 +2,7 @@
 4bd21c77c04b652434f91860ac17e39a7f333340:tests/test_ade_cloud_relay.py:generic-api-key:245
 # Fake duplicate-key sentinel in a superseded PR #1356 commit (renamed/split in follow-up); not a real key.
 7ff66496f050bf8bab425fe2354a3cbca72c3e62:lib/ade-sign/test/ade_sign.test.js:generic-api-key:30
+# localStorage key name for the Fleet roster viewer state (PR #1478 commit 6dfb08f), not a credential.
+6dfb08f343ca3cc5f59ef49f18285342c95cdfa7:plugins/ade-fleet-roster/shared/roster-model.mjs:generic-api-key:400
+# localStorage key name for the Fleet roster viewer state (PR #1478 commit 3704c72), not a credential.
+3704c72dbfde68b4acd7f998ff969f6add82e4ab:plugins/ade-fleet-roster/shared/roster-model.mjs:generic-api-key:405

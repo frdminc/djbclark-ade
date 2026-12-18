@@ -49,6 +49,13 @@ IP="$(tart ip --wait 60 my-work-vm)"
    - **Linux guest:** `sudo mount -t virtiofs com.apple.virtio-fs.automount /mnt/shared && sudo mount --bind /mnt/shared/<name> /<name>` (or mount `<name>` directly where supported).
 4. **Load accounting:** Run VM workloads via `~/.local/bin/bgrun` after recording `load-watch ci decide <dir> local "<why>"`. `load-watch` rolls `com.apple.Virtualization.VirtualMachine` XPC helper PIDs into the launching `tart run` / `bgrun` process tree.
 
+5. **macOS guest rehearsals (installer/upgrade/rollback across reboots)** — learned 2026-12-13 rehearsing `sudo-secretspec` .5 → .16 → .5 (`secretspec` skill, `references/broker.md`):
+   - Stock `macos-golden-gate-base` ships `/private/etc/sudoers.d/admin-nopasswd` at mode 0640; `chmod 0440` it before anything checks `visudo -c`.
+   - Guest `/private/tmp` is cleared at boot. Keep state that must survive a reboot or a cold clone in `/Users/Shared`.
+   - `--dir=name:path` appears in a macOS guest at `/Volumes/My Shared Files/<name>`; quote the space. Homebrew 7 reads a local bottle path as a tap name unless `HOMEBREW_DEVELOPER=1`, and `tart exec -t` gives it a TTY, so set `HOMEBREW_NO_ASK=1` (an upgrade that adds a dependency otherwise waits at `[y/n]` until your timeout).
+   - `tart exec` can hang while the guest agent starts; give each readiness probe a timeout and treat a timeout as not ready.
+   - Launch the driver detached on the host (`nohup … > log 2>&1 </dev/null &`) and wait on the log. A driver killed with its launching session runs its cleanup `trap`, deletes the VM and leaves no evidence.
+
 ## D. Orchard & `vmnet` / Tailscale coexistence on `bigmac`
 
 1. **Authenticated TLS loopback Orchard only:** `com.djbclark.orchard-dev` runs via `~/.orchard/orchard-launch.py` on `https://127.0.0.1:6120` with a random 32-char bootstrap token and pinned controller cert (`~/.orchard/orchard.yml`, details in `~/ops/site-public-djbclark/roles/tart_route/README.md`).

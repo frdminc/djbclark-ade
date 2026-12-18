@@ -1,0 +1,58 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "jsx": "react-jsx",
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "allowJs": false,
+    "types": [
+      "node"
+    ],
+    "paths": {
+      "@getpaseo/plugin/client": [
+        "../../../paseo/packages/plugin/src/client/index.ts"
+      ],
+      "@getpaseo/plugin/client/ui": [
+        "../../../paseo/packages/plugin/src/client/ui.ts"
+      ],
+      "@getpaseo/client": [
+        "../../../paseo/packages/client/src/index.ts"
+      ],
+      "@getpaseo/protocol/*": [
+        "../../../paseo/packages/protocol/src/*.ts"
+      ],
+      "react": [
+        "../../../paseo/node_modules/@types/react"
+      ],
+      "react/jsx-runtime": [
+        "../../../paseo/node_modules/@types/react/jsx-runtime"
+      ],
+      "react-native": [
+        "../../../paseo/node_modules/react-native"
+      ],
+      "zod": [
+        "../../../paseo/node_modules/zod"
+      ],
+      "use-sync-external-store/shim/with-selector": [
+        "../../../paseo/node_modules/@types/use-sync-external-store/shim/with-selector"
+      ]
+    },
+    "lib": [
+      "ES2023",
+      "DOM"
+    ],
+    "typeRoots": [
+      "../../../paseo/node_modules/@types"
+    ]
+  },
+  "include": [
+    "index.client.tsx",
+    "client/**/*.tsx",
+    "client/**/*.ts",
+    "client/**/*.d.mts",
+    "shared/**/*.d.mts"
+  ]
+}

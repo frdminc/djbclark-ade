@@ -129,7 +129,6 @@ LEAD_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
 SLICE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 WKS_RE = re.compile(r"wks_[A-Za-z0-9]+")
 CREATED_RE = re.compile(r"^Created workspace (wks_[A-Za-z0-9]+) - ", re.M)
-NAME_LIMIT = wsn.NAME_LIMIT
 CLI_TIMEOUT = 60
 MAX_BRIEF_BYTES = 64 * 1024  # raw --brief-file cap: safely below Linux 128 KiB per-arg MAX_ARG_STRLEN and macOS ARG_MAX after footer/cwd lines
 MAX_FINAL_ARG_BYTES = 100 * 1024  # encoded single-arg ceiling checked before reserving a report stub or execing paseo
@@ -222,8 +221,7 @@ def paseo_json(args: list[str]):
 
 def build_name(kind: str, repo: str, work: str) -> str:
     try:
-        if work and (not work.isprintable() or work.strip() != work or len(work) >= NAME_LIMIT):
-            raise ValueError("window work must be trimmed and printable with fewer than 100 characters")
+        wsn.check_work(work)
         return wsn.build(kind, repo)
     except ValueError as e:
         raise Refused(str(e)) from e
@@ -1826,15 +1824,15 @@ def check_venice_launch_guard(
 
 def plan_frontier_reservation(
     options: list[tuple[str, str]], reservation_id: str | None, *, lead: str, repo: str | None, slice_name: str,
-    remote_claim_token: str | None = None, local_server_id: str | None = None,
+    remote_claim_token: str | None = None, local_server_id: str | None = None, target_host: str | None = None,
 ) -> FrontierPlan | None:
     """Preflight frontier reservation requirements before placement/workspace work (HIGH-1, MEDIUM-2/3/4/5, LOW-7/8).
 
     Returns a `FrontierPlan` (to be atomically claimed right before `paseo run`) when this launch requires or binds a
     reservation, or None for an ordinary non-frontier launch with no `--reservation`. Fails closed (`Refused`) on
     billing/backend/account `--env`/`-e` overrides (checked BEFORE early non-frontier return), non-allowlisted `--env`/`-e`
-    on frontier launches, indeterminate frontier-capable selections (unset model on codex/claude, unmapped profiles like
-    claude-mit/fable), an isolated test ledger targeting the live Paseo daemon, missing/unknown/expired/non-held/
+    on frontier launches, indeterminate frontier-capable selections (an unset model or an account profile without a
+    verified routing pool), an isolated test ledger targeting the live Paseo daemon, missing/unknown/expired/non-held/
     wrong-holder/wrong-pool/already-claimed reservations, or an unreadable ledger.
     """
     # Always screen billing/backend/account env overrides before any early non-frontier return (Round-4 MEDIUM-5).
@@ -1861,10 +1859,24 @@ def plan_frontier_reservation(
     _check_frontier_ledger_isolation(led)
     check_pool = target_pool
     if check_pool is None and (provider_spec or model_spec):
-        base_prov, mod = ra._split_provider_model(provider_spec, model_spec)
-        mapped = ra.dispatch_service_name(base_prov, mod) if base_prov else ""
-        if mapped in ra.BY_NAME:
-            check_pool = mapped
+        head, _, inline_model = provider_spec.partition("/")
+        stem, root, _, _ = ra._resolve_provider_ancestry(head)
+        named_claude = ra._is_named_claude_profile(stem) or (stem != "claude" and (
+            root == "claude" or stem.startswith("claude-")
+        ))
+        if named_claude:
+            # An ordinary model may carry an explicit reservation, but provider
+            # ancestry alone proves neither its billing account nor its pool.
+            account = ra._configured_claude_accounts().get(stem)
+            if account is None or root != "claude" or head.strip().lower() != stem:
+                raise Refused(f"cannot verify frontier reservation pool for {head!r}: no dedicated Claude account binding")
+            if reason := ra._named_claude_binding_block(account):
+                raise Refused(f"cannot verify frontier reservation pool for {head!r}: {reason}")
+            check_pool = stem
+        elif root:
+            mapped = ra.dispatch_service_name(root, model_spec or inline_model.strip())
+            if mapped in ra.BY_NAME:
+                check_pool = mapped
     hint = _reserve_hint(check_pool, lead=lead, repo=repo, slice_name=slice_name, default_ttl=led.DEFAULT_TTL_S)
     if rid is None:
         raise Refused(f"frontier launch on pool {target_pool!r} requires --reservation <ID>; {hint}")
@@ -1891,6 +1903,15 @@ def plan_frontier_reservation(
             f"frontier reservation {rid!r} is for pool {row['pool']!r}, not {check_pool!r} "
             f"(peers: {', '.join(sorted(peers))}); {hint}"
         )
+    pinned_server_id = None
+    if ra._is_named_claude_profile(row["pool"]):
+        if check_pool != row["pool"]:
+            raise Refused(f"frontier reservation {rid!r} requires the verified named Claude provider {row['pool']!r}")
+        if remote_claim_token or (target_host and target_host not in ("local", _fwr()._local_host_name())):
+            raise Refused(f"frontier reservation {rid!r} for a named Claude account can only launch locally")
+        pinned_server_id = _verified_local_paseo_server_id()
+        if row.get("origin_server_id") != pinned_server_id or row.get("target_server_id") != pinned_server_id:
+            raise Refused(f"frontier reservation {rid!r} is not pinned to local Paseo server {pinned_server_id!r}")
     if remote_claim_token:
         if not local_server_id:
             raise Refused("target-side --remote-frontier-claim-token requires local server_id (failing closed)")
@@ -1914,7 +1935,15 @@ def plan_frontier_reservation(
             f"frontier reservation {rid!r} is already claimed/assigned "
             f"(consumers={row['consumers']}); {hint}"
         )
-    return FrontierPlan(rid, allowed_holders, peers, hint)
+    return FrontierPlan(rid, allowed_holders, peers, hint, target_server_id=pinned_server_id)
+
+
+def _verified_local_paseo_server_id() -> str:
+    status = paseo_json(["status", "--json"])
+    server_id = status.get("serverId") if isinstance(status, dict) else None
+    if not isinstance(server_id, str) or not server_id.strip() or ":" in server_id:
+        raise Refused("cannot verify local Paseo server identity for a named Claude reservation")
+    return server_id.strip()
 
 
 def claim_frontier_slot(plan: FrontierPlan) -> tuple[str, str]:
@@ -1924,6 +1953,8 @@ def claim_frontier_slot(plan: FrontierPlan) -> tuple[str, str]:
     a successor lead launched using a predecessor's reservation in `lineage(lead)`."""
     led, _ = _frontier_modules()
     _check_frontier_ledger_isolation(led)
+    if plan.target_server_id and _verified_local_paseo_server_id() != plan.target_server_id:
+        raise Refused(f"local Paseo server changed before claiming frontier reservation {plan.reservation_id!r}")
     token = str(uuid.uuid4())
     try:
         claimed = led.claim_launch(
@@ -1932,6 +1963,7 @@ def claim_frontier_slot(plan: FrontierPlan) -> tuple[str, str]:
             holder=None,
             allowed_holders=plan.allowed_holders,
             peers=plan.peers,
+            pinned_server_id=plan.target_server_id,
         )
     except led.Refused as exc:
         raise Refused(f"{exc.reason}; {plan.hint}") from exc
@@ -2087,7 +2119,7 @@ def _launch(opts, rest: list[str], paseo_env_stack: contextlib.ExitStack) -> int
         local_srv_for_claim = _fwr()._resolve_local_server_id({}, paseo_json, prefer_live_paseo=True) or None
     frontier_plan = plan_frontier_reservation(
         canonical_options, getattr(opts, "reservation", None), lead=lead, repo=repo, slice_name=name,
-        remote_claim_token=remote_claim_token, local_server_id=local_srv_for_claim,
+        remote_claim_token=remote_claim_token, local_server_id=local_srv_for_claim, target_host=target_host,
     )
     report_info: dict[str, str] | None = None
     report_generated = False
@@ -2152,7 +2184,7 @@ def _launch(opts, rest: list[str], paseo_env_stack: contextlib.ExitStack) -> int
             brief = rest[bi] if bi is not None else ""
             frontier_plan = plan_frontier_reservation(
                 canonical_options, getattr(opts, "reservation", None), lead=lead, repo=repo, slice_name=name,
-                remote_claim_token=remote_claim_token, local_server_id=local_srv_for_claim,
+                remote_claim_token=remote_claim_token, local_server_id=local_srv_for_claim, target_host=target_host,
             )
 
     def drop_stub() -> None:

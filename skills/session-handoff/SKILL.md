@@ -95,12 +95,16 @@ read.
    to lead — verify its claims against the repo before trusting them.
    The helper does all of this mechanically and prefers a fresher
    authenticated repo mirror automatically — it is
-   `claude/hooks/handoff-tools/session_log.py` in this skill's own repo
-   (`~/.claude/hooks/handoff-tools` symlinks to it), **not** on `PATH`
-   and **not** in `bin/`, and `read` needs `--state-root` as well as `--dir`:
+   `claude/hooks/handoff-tools/session_log.py` in this skill's own repo.
+   Run it from the source checkout through `uv` so clean seats can use it
+   without a hook installation or local PyYAML environment. Substitute the
+   absolute checkout path if it lives outside `~/src/djbclark-ade`.
+   `--no-config` keeps a checkout-local `uv.toml` from choosing the PyYAML source
+   (`--no-project` alone does not stop configuration discovery).
+   The `read` command needs both `--state-root` and `--dir`.
 
-       ~/.claude/hooks/handoff-tools/.venv/bin/python \
-         ~/.claude/hooks/handoff-tools/session_log.py read \
+       uv run --no-config --no-project --with pyyaml python \
+         ~/src/djbclark-ade/claude/hooks/handoff-tools/session_log.py read \
          --state-root ~/.local/state/handoffs \
          --dir ~/.local/state/handoffs/<repo>/<task> \
          [--repo-dir <repo-checkout>]
@@ -249,8 +253,8 @@ freshness-filtered `discover` subcommand instead (#1183):
 
 1. Run:
 
-       ~/.claude/hooks/handoff-tools/.venv/bin/python \
-         ~/.claude/hooks/handoff-tools/session_log.py discover \
+       uv run --no-config --no-project --with pyyaml python \
+         ~/src/djbclark-ade/claude/hooks/handoff-tools/session_log.py discover \
          --state-root ~/.local/state/handoffs [--max-age-days 7] [--repo-dir <repo>]
 
    By default this returns only fresh chains (`<= 7` days old, newest first),
@@ -276,8 +280,8 @@ freshness-filtered `discover` subcommand instead (#1183):
 Use the helper — it owns caps, sidecar folding, atomicity, git anchoring,
 and pointer bookkeeping so you don't have to get them right by hand:
 
-    ~/.claude/hooks/handoff-tools/.venv/bin/python \
-      ~/.claude/hooks/handoff-tools/session_log.py write \
+    uv run --no-config --no-project --with pyyaml python \
+      ~/src/djbclark-ade/claude/hooks/handoff-tools/session_log.py write \
       --state-root ~/.local/state/handoffs
 
 with the JSON payload on stdin (`session_id`, `writer`, `chain`,

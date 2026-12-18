@@ -100,6 +100,26 @@ def test_a_complete_placement_has_no_warning_and_no_bare_paseo_run():
     assert "WARNING: slice" not in err
 
 
+@pytest.mark.parametrize("command", ["plan", "adjust"])
+@pytest.mark.parametrize("work", ["x" * 100, "x" * 150, " padded", "bad\tlabel"])
+def test_invalid_window_middle_emits_no_dispatch(command, work, capsys, monkeypatch):
+    monkeypatch.setattr(r, "load_snapshot", lambda: pytest.fail("invalid label reached quota planning"))
+    with pytest.raises(SystemExit) as raised:
+        r.main([command, "--kinds", "code", "--window-middle", work, "--json"])
+    captured = capsys.readouterr()
+    assert raised.value.code == 2
+    assert captured.out == ""
+    assert "window work must be trimmed and printable with fewer than 100 characters" in captured.err
+
+
+def test_window_middle_99_characters_is_preserved():
+    work = "x" * 99
+    slices, _ = _slices("plan", "--kinds", "code", "--lead", LEAD, "--slice", "a", "--cwd", WINDOW,
+                        "--window-middle", work)
+    argv = shlex.split(slices[0]["dispatch"])
+    assert argv[argv.index("--window-middle") + 1] == work
+
+
 def test_missing_placement_warns_in_json_and_on_stderr_and_keeps_placeholders():
     slices, err = _slices("plan", "--kinds", "frontier")
     s = slices[0]

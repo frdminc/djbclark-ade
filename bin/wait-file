@@ -59,10 +59,15 @@ if [ -f "$remote_sidecar" ] && [ ! -e "$path" ]; then
   fi
 fi
 
+# GNU grep/tail are ggrep/gtail on the Mac (Homebrew) and plain grep/tail on Linux (2026-12-18: on
+# vps-hub `--match` could only time out, because ggrep is not installed there).
+GREP=$(command -v ggrep || command -v grep)
+TAIL=$(command -v gtail || command -v tail)
+
 echo "wait-file: waiting up to ${timeout}s${timeout_note} for $path${match:+ to match /$match/}" >&2
 ready() {
   if [ -n "$match" ]; then
-    [ -f "$path" ] && ggrep -qE -- "$match" "$path"
+    [ -f "$path" ] && "$GREP" -qE -- "$match" "$path"
   elif [ -n "$nonempty" ]; then
     [ -s "$path" ]
   else
@@ -77,4 +82,4 @@ until ready; do
   fi
   sleep 2
 done
-gtail -n 5 "$path"
+"$TAIL" -n 5 "$path"

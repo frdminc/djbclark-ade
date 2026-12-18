@@ -43,7 +43,9 @@ only through the `fable-deep` sub-agent or a `frontier` slice). `policy --md` pr
 telling a Fable session to relaunch on Opus while it is true. `[lead]`'s `model`/`pipeline_model` (Opus 5.5 high, Sonnet 5.5
 medium for a pipeline-only lead) stay the defaults.
 A6a. **Mythos 5.2 is the frontier model on the default (gmail) Claude login (operator 2026-12-06)**, in place of Fable: read A1/A5/
-A6/D3/D3a with "Fable" meaning Mythos there (same model, same sublimit assumption), except the `fable-deep` sub-agent, whose definition stays `model: fable` (Fable 5.2); the `claude-mit` login has no Mythos. Security
+A6/D3/D3a with "Fable" meaning Mythos there (same model, same sublimit assumption), except the `fable-deep` sub-agent,
+whose definition stays `model: fable` (Fable 5.2). For explicit account selection and the verified MIT models, see
+[Claude account profile routing](../../docs/claude-account-profiles.md#routing). Security
 work other agents refuse (exploit analysis, vulnerability triage, red-team) goes to the `claude` service: that login has Cyber
 Verification on Opus and Sonnet under their normal names. Details: `docs/model-routing.md`.
 A7. Agent-tool sub-agents: the model alias only (`haiku`, `sonnet`, `opus`, `fable`); `CLAUDE_CODE_SUBAGENT_MODEL=sonnet`

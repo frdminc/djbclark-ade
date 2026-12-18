@@ -71,6 +71,12 @@ def check_repo(repo: str) -> str:
     return repo
 
 
+def check_work(work: str) -> str:
+    if work and (not work.isprintable() or work.strip() != work or len(work) >= NAME_LIMIT):
+        raise ValueError(f"window work must be trimmed and printable with fewer than {NAME_LIMIT} characters")
+    return work
+
+
 def build(kind: str, repo: str, work: str | None = None) -> str:
     """Build a display name from a structured box. Older callers may still pass work."""
     if kind not in DISPLAY_KIND:

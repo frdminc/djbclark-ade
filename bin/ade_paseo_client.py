@@ -1370,6 +1370,14 @@ class WsClient:
         )
         if payload.get("agentId") not in (None, agent_id):
             raise DaemonError("permission resolution agentId mismatch")
+        # Fail closed (2026-12-18): a matching reply is not enough. Paseo echoes the applied outcome as
+        # `resolution` (`AgentPermissionResponse`, `behavior: "allow" | "deny"`; server/session.ts
+        # `agent_permission_resolved`), so an allow only counts when the daemon says it applied that behavior.
+        sent = response.get("behavior")
+        if sent is not None:
+            resolution = payload.get("resolution")
+            if not isinstance(resolution, dict) or resolution.get("behavior") != sent:
+                raise DaemonError("permission resolution outcome mismatch")
         return payload
 
     def update_agent(
