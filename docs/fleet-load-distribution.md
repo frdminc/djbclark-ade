@@ -670,10 +670,14 @@ repair, or notification delivery failed.
   a fetch. On macOS a fresh local beacon corroborates launchd's last exit 0.
   On Linux systemd supplies the exit timestamp and status directly.
 - `--fix` may fast-forward clean, unclaimed canonical `master` to published
-  master after verifying ancestry, or activate an inactive sampler whose
-  installed files match the canonical ADE render. A running job, a modified
-  definition, and any repair requiring an install or daemon reload require
-  the operator. sudo-secretspec upgrades, credentials and Paseo plugin
+  master after verifying ancestry, or start an inactive systemd sampler timer
+  that is enabled, has no recorded activation in the current systemd user
+  manager, and whose installed files match the canonical ADE render.
+  A disabled or previously active timer, or an unloaded launchd job, requires
+  operator action.
+  Launchd reports a manually booted-out job in the same way as other unloaded
+  jobs. An already-running job, a modified definition, and any repair requiring
+  an install or daemon reload require the operator. sudo-secretspec upgrades, credentials and Paseo plugin
   changes likewise remain operator actions. Secret checks discard both
   output streams and use the exit codes of the daemon's machine-mode read
   and the plain source-get. sudo.17 can report success for a machine frame
@@ -695,8 +699,9 @@ repair, or notification delivery failed.
 The [optional scheduler catalog entry](../config/ade.toml) runs
 `ade-fleet doctor --all --fix --notify` every 15 minutes. After merge and
 per-host operator approval, activate the job through [ade-sched](scheduling.md)
-on that host from its canonical checkout. Use launchd on macOS and the systemd
-user backend on Linux. For a render preview, run from the canonical checkout:
+on that host from its canonical checkout. Approval includes scheduled promotion
+of published master into the checkout used by the host's ADE tools. Use launchd
+on macOS and the systemd user backend on Linux. For a render preview, run from the canonical checkout:
 
 ```sh
 bin/ade-sched --backend systemd render config/launchd/com.djbclark.ade-fleet-doctor.plist \

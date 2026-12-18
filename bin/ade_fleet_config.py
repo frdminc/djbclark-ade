@@ -451,6 +451,10 @@ def _validate_profile(table: Any, where: str, *, require_all: bool) -> dict[str,
     return out
 
 
+def valid_host_name(name: str) -> bool:
+    return _HOST_NAME_RE.fullmatch(name) is not None
+
+
 def _validate_host(entry: Any, index: int, source: str) -> HostConfig:
     where = f"{source}: [[fleet.host]][{index}]"
     if not isinstance(entry, dict):
@@ -461,7 +465,7 @@ def _validate_host(entry: Any, index: int, source: str) -> HostConfig:
         raise FleetConfigError(f"{where}: missing required key(s): {missing}")
 
     name = _require_nonempty_str(entry, "name", where)
-    if not _HOST_NAME_RE.fullmatch(name):
+    if not valid_host_name(name):
         raise FleetConfigError(f"{where}: invalid host name {name!r}")
     if name == "none":
         raise FleetConfigError(f"{where}: host name 'none' is reserved")

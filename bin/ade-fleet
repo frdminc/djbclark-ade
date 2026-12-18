@@ -1472,6 +1472,12 @@ def cmd_frontier_migrate(args: argparse.Namespace) -> int:
 # CLI entrypoint
 # ---------------------------------------------------------------------------
 
+def cmd_doctor(args: argparse.Namespace) -> int:
+    from ade_fleet_doctor import command
+
+    return command(args)
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="ade-fleet",
@@ -1507,9 +1513,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_status.add_argument("--json", action="store_true")
     p_status.set_defaults(func=cmd_status)
 
-    from ade_fleet_doctor import add_parser
-
-    add_parser(sub)
+    p_doctor = sub.add_parser("doctor", help="diagnose fleet drift and optionally repair local drift")
+    scope = p_doctor.add_mutually_exclusive_group()
+    scope.add_argument("--all", action="store_true")
+    scope.add_argument("--host")
+    p_doctor.add_argument("--json", action="store_true")
+    p_doctor.add_argument("--fix", action="store_true")
+    p_doctor.add_argument("--notify", action="store_true")
+    p_doctor.set_defaults(func=cmd_doctor)
 
     p_probe = sub.add_parser("probe", help="inspect fleet beacons (bounded SSH fallback only with --refresh)")
     p_probe.add_argument("--refresh", action="store_true", help="fetch fresh beacons from SSH-reachable peers")

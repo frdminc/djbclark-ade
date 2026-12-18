@@ -148,7 +148,7 @@ def check_secrets(add, config):
     key_failures = {}
     for key in ("ADE_NATS_URL", "ADE_NATS_TOKEN"):
         argv = [executable, *(["--pool", pool] if pool else []), "get", key,
-                "--reason=ade-coord daemon broker connection"]
+                "--reason=ade-fleet doctor credential presence check"]
         safe_env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin:/run/current-system/sw/bin"}
         machine = run([*argv, "--machine"], discard=True, cwd="/", env=safe_env)
         if machine.returncode:
@@ -173,7 +173,8 @@ def check_secrets(add, config):
 
 def git(repo, *args, timeout=10):
     return run(["git", "--no-optional-locks", "-C", str(repo), *args], timeout=timeout,
-               env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+               env={**{key: value for key, value in os.environ.items() if not key.startswith("GIT_")},
+                    "GIT_TERMINAL_PROMPT": "0"})
 
 
 def checkout_snapshot(repo):
@@ -201,7 +202,7 @@ def promotable(repo, snapshot):
                for suffix in ("", ".git")}
     try:
         # A maintainer's live claim takes precedence over scheduled promotion.
-        claimed = any(c.get("path") == str(repo.resolve()) and ade_claims.claim_state_active(c)
+        claimed = any(ade_claims.same_path(c.get("path"), repo) and ade_claims.claim_state_active(c)
                       for c in ade_claims.list_claims(strict=True))
     except (OSError, ValueError, RuntimeError):
         return False
@@ -297,12 +298,15 @@ def sampler_state(is_mac, local_fresh):
 
 
 def sampler_start_argv(repo, is_mac):
-    backend = "launchd" if is_mac else "systemd"
+    # A missing launchd job looks the same after bootout and after a load failure.
+    if is_mac:
+        return None
+    timer = f"{LABEL}.timer"
     try:
         if not promotable(repo, checkout_snapshot(repo)):
             return None
         job = ade_sched.Job.from_plist(repo / "launchd" / f"{LABEL}.plist", ade=str(repo))
-        rendered = ade_sched.render(job, backend)
+        rendered = ade_sched.render(job, "systemd")
         if not rendered.files:
             return None
         for path, body in rendered.files.items():
@@ -310,14 +314,19 @@ def sampler_start_argv(repo, is_mac):
             if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.getuid()
                     or meta.st_mode & 0o022 or path.read_text() != body):
                 return None
-        if is_mac:
-            return ["launchctl", "bootstrap", f"gui/{os.getuid()}", str(next(iter(rendered.files)))]
-        for unit in (f"{LABEL}.timer", f"{LABEL}.service"):
-            props = systemd_properties(unit, "FragmentPath", "DropInPaths", "NeedDaemonReload")
-            if (Path(props.get("FragmentPath", "")) not in rendered.files
+        for unit in (f"{LABEL}.service", timer):
+            props = systemd_properties(unit, "FragmentPath", "DropInPaths", "NeedDaemonReload",
+                                       "ActiveState", "UnitFileState", "ActiveEnterTimestampMonotonic")
+            fragment = Path(props.get("FragmentPath", ""))
+            if (fragment.name != unit or fragment not in rendered.files
                     or props.get("DropInPaths") != "" or props.get("NeedDaemonReload") != "no"):
                 return None
-        return ["systemctl", "--user", "start", f"{LABEL}.timer"]
+        # A previously active timer may have been stopped without disabling it.
+        if (props.get("ActiveState") != "inactive"
+                or props.get("UnitFileState") not in ("enabled", "enabled-runtime")
+                or props.get("ActiveEnterTimestampMonotonic") != "0"):
+            return None
+        return ["systemctl", "--user", "start", timer]
     except (OSError, ValueError, ade_sched.SchedError):
         return None
 
@@ -325,8 +334,7 @@ def sampler_start_argv(repo, is_mac):
 def start_sampler(repo, is_mac):
     try:
         with ade_sched.writer_lock(LABEL, None, None):
-            status, _ = sampler_state(is_mac, False)
-            argv = sampler_start_argv(repo, is_mac) if status == "inactive" else None
+            argv = sampler_start_argv(repo, is_mac)
             return bool(argv and run(argv).returncode == 0)
     except ade_sched.SchedError:
         return False
@@ -338,7 +346,8 @@ def check_sampler(add, repairs, repo, is_mac, local_fresh):
         auto = status == "inactive" and sampler_start_argv(repo, is_mac) is not None
         finding = add("load_watch_unloaded", "auto" if auto else "operator",
                       f"Sampler job state is {status}",
-                      "Check the user scheduler, then activate the canonical load-watch job with load-watch install")
+                      "Start the enabled ADE timer" if auto else
+                      "Check whether the sampler was stopped deliberately before restoring it with load-watch install")
         if auto:
             repairs.append(Repair(finding.cause, lambda: start_sampler(repo, is_mac)))
     elif not successful:
@@ -397,7 +406,11 @@ def scan(config, hosts, local, home, now):
                     add("coord_daemon_unresponsive", "operator", "CoordDaemon failed its local socket probe",
                         "Inspect CoordDaemon logs and restart the daemon with operator approval")
                 check_secrets(add, coord)
+            checkout_start = len(findings)
             check_checkout(add, repairs, repo)
+            if not any(item.cause in {f"fleet.checkout_remote_unknown.{host}", f"fleet.checkout_unavailable.{host}"}
+                       for item in findings[checkout_start:]):
+                observed.add((host, "checkout_remote"))
             check_sampler(add, repairs, repo, platform.system() == "Darwin", local_fresh)
         beacon = local_beacon if host == local else (beacons or {}).get(host)
         if entry and not entry.excluded and fresh(beacon, host, config, now):
@@ -413,7 +426,8 @@ def scan(config, hosts, local, home, now):
 
 def cause_scope(cause):
     kind, host = cause.removeprefix("fleet.").split(".", 1)
-    return host, {"no_beacon": "nats", "provider_parity": "catalog"}.get(kind, "local")
+    return host, {"no_beacon": "nats", "provider_parity": "catalog",
+                  "checkout_behind": "checkout_remote", "checkout_ahead": "checkout_remote"}.get(kind, "local")
 
 
 def record_causes(previous, findings, observed, now):
@@ -448,6 +462,8 @@ def notify(item):
 
 
 def process(args, config, hosts, local, home):
+    path = home / FLEET_STATE_FILE
+    prior = load_fleet_causes(path) if args.notify or args.fix else {}
     now = time.time()
     findings, repairs, observed = scan(config, hosts, local, home, now)
     outcomes = {}
@@ -458,8 +474,6 @@ def process(args, config, hosts, local, home):
             findings, _, observed = scan(config, hosts, local, home, time.time())
     failed = []
     if args.notify or args.fix:
-        path = home / FLEET_STATE_FILE
-        prior = load_fleet_causes(path)
         causes, pending = record_causes(prior, findings, observed, time.time())
         for item in pending if args.notify else ():
             if notify(item):
@@ -475,6 +489,8 @@ def command(args):
         config = fleet.load_fleet_config(overlay_path=args.overlay)
         home = Path.home()
         local = config.detect_local_host()
+        if not fleet.valid_host_name(local):
+            raise ValueError("Invalid local fleet host name")
         hosts = sorted({local, *(host.name for host in config.hosts)}) if args.all else [args.host or local]
         if args.host and args.host != local and config.host_by_name(args.host) is None:
             raise ValueError("Unknown fleet host")
@@ -504,14 +520,3 @@ def command(args):
     if failed or not all(outcomes.values()):
         return 2
     return int(any(item.fix_class != "info" for item in findings))
-
-
-def add_parser(sub):
-    parser = sub.add_parser("doctor", help="diagnose fleet drift and optionally repair local drift")
-    scope = parser.add_mutually_exclusive_group()
-    scope.add_argument("--all", action="store_true")
-    scope.add_argument("--host")
-    parser.add_argument("--json", action="store_true")
-    parser.add_argument("--fix", action="store_true")
-    parser.add_argument("--notify", action="store_true")
-    parser.set_defaults(func=command)

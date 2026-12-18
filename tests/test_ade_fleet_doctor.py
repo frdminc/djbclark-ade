@@ -44,6 +44,8 @@ def config():
 
 
 def test_beacons_local_and_remote_catalog(monkeypatch, tmp_path, config):
+    for key in ("ADE_COORD_CONFIG", "ADE_COORD_ENROLLMENT_MARKER", "ADE_FLEET_COORD_SOCK"):
+        monkeypatch.delenv(key, raising=False)
     monkeypatch.setattr(doctor, "check_secrets", lambda *_: None)
     monkeypatch.setattr(doctor, "check_checkout", lambda *_: None)
     monkeypatch.setattr(doctor, "check_sampler", lambda *_: None)
@@ -206,7 +208,7 @@ def test_growing_or_recovered_cause_and_escalation():
     item = doctor.Finding(key, "warning", "auto", "behind", "fast-forward", 8)
     prior = {key: {"first_seen": NOW - 90000, "last_seen": NOW - 900,
                    "notified_at": NOW - 90000, "notified_magnitude": 1}}
-    scope = {("local", "local")}
+    scope = {("local", "checkout_remote")}
     current, notices = doctor.record_causes(prior, [item], scope, NOW)
     assert notices == [item]
     evidence = selfeval.detect_fleet_drift_repeat(selfeval.Records(fleet_drift=current), NOW)
@@ -259,19 +261,80 @@ def test_notify_prefers_watcher_and_retries_with_hermes(monkeypatch):
     assert item.issue in called[-1][-1]
 
 
-def test_sampler_repair_requires_exact_ade_definition(monkeypatch, tmp_path):
-    installed = tmp_path / "load-watch.plist"
-    installed.write_text("own bytes")
+def test_launchd_bootout_is_operator_only(monkeypatch, tmp_path):
+    monkeypatch.setattr(doctor, "sampler_state", lambda *_: ("inactive", False))
+    findings = []
+    repairs = []
+    doctor.check_sampler(lambda *row: findings.append(row), repairs, tmp_path, True, False)
+    assert findings[0][:2] == ("load_watch_unloaded", "operator")
+    assert not repairs
+
+
+@pytest.fixture
+def systemd_render(monkeypatch, tmp_path):
+    units = {f"{doctor.LABEL}.{suffix}": tmp_path / f"{doctor.LABEL}.{suffix}"
+             for suffix in ("timer", "service")}
+    for path in units.values():
+        path.write_text("own bytes")
     monkeypatch.setattr(doctor, "promotable", lambda *_: True)
     monkeypatch.setattr(doctor, "checkout_snapshot", lambda *_: None)
     monkeypatch.setattr(doctor.ade_sched.Job, "from_plist", lambda *_, **__: None)
     monkeypatch.setattr(doctor.ade_sched, "render",
-                        lambda *_: argparse.Namespace(files={installed: "own bytes"}))
-    assert doctor.sampler_start_argv(tmp_path, True) == [
-        "launchctl", "bootstrap", f"gui/{doctor.os.getuid()}", str(installed),
-    ]
-    installed.write_text("foreign bytes")
-    assert doctor.sampler_start_argv(tmp_path, True) is None
-    installed.write_text("own bytes")
-    installed.chmod(0o666)
-    assert doctor.sampler_start_argv(tmp_path, True) is None
+                        lambda *_: argparse.Namespace(files=dict.fromkeys(units.values(), "own bytes")))
+    return units
+
+
+@pytest.mark.parametrize(("overrides", "safe"), [
+    ({}, True), ({"UnitFileState": "enabled-runtime"}, True),
+    ({"UnitFileState": "disabled"}, False), ({"UnitFileState": "masked"}, False),
+    ({"UnitFileState": ""}, False), ({"ActiveState": "active"}, False),
+    ({"ActiveEnterTimestampMonotonic": "5000000"}, False),
+    ({"DropInPaths": "/foreign.conf"}, False), ({"NeedDaemonReload": "yes"}, False),
+    ({"FragmentPath": "/foreign.timer"}, False),
+])
+def test_systemd_sampler_repair_is_guarded(monkeypatch, tmp_path, systemd_render, overrides, safe):
+    def properties(unit, *keys):
+        result = {"FragmentPath": str(systemd_render[unit]), "DropInPaths": "",
+                  "NeedDaemonReload": "no", "ActiveState": "inactive", "UnitFileState": "enabled",
+                  "ActiveEnterTimestampMonotonic": "0"}
+        if unit.endswith(".timer"):
+            result.update(overrides)
+        return result
+
+    monkeypatch.setattr(doctor, "systemd_properties", properties)
+    start = doctor.sampler_start_argv(tmp_path, False)
+    assert start == (["systemctl", "--user", "start", f"{doctor.LABEL}.timer"] if safe else None)
+    if safe:
+        installed = systemd_render[f"{doctor.LABEL}.timer"]
+        installed.write_text("foreign bytes")
+        assert doctor.sampler_start_argv(tmp_path, False) is None
+        installed.write_text("own bytes")
+        installed.chmod(0o666)
+        assert doctor.sampler_start_argv(tmp_path, False) is None
+
+
+def test_fast_forward_refuses_claim_under_another_spelling(monkeypatch, tmp_path):
+    repo = tmp_path / "canonical"
+    repo.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(repo, target_is_directory=True)
+    monkeypatch.setattr(doctor, "checkout_snapshot", lambda _: (
+        "master", "https://github.com/frdminc/djbclark-ade.git", 0, False,
+    ))
+    monkeypatch.setattr(doctor.ade_claims, "list_claims", lambda **_: [{"path": str(alias), "state": "active"}])
+    monkeypatch.setattr(doctor.ade_claims, "claim_state_active", lambda _: True)
+    monkeypatch.setattr(doctor, "git", lambda *_: pytest.fail("claimed checkout must never reach Git repair"))
+    assert not doctor.promotable(repo, doctor.checkout_snapshot(repo))
+    assert not doctor.fast_forward(repo, "a" * 40)
+
+
+def test_git_probe_ignores_repo_overrides(monkeypatch, tmp_path):
+    monkeypatch.setenv("GIT_DIR", "/foreign")
+    monkeypatch.setenv("GIT_WORK_TREE", "/foreign-tree")
+    def run(argv, *, env, **kwargs):
+        assert argv[:4] == ["git", "--no-optional-locks", "-C", str(tmp_path)]
+        assert "GIT_DIR" not in env and "GIT_WORK_TREE" not in env
+        assert env["GIT_TERMINAL_PROMPT"] == "0"
+
+    monkeypatch.setattr(doctor, "run", run)
+    doctor.git(tmp_path, "status")
