@@ -159,8 +159,16 @@ def test_tendcf_orders_astra_before_fable_while_both_are_open_other_repos_keep_t
 
 
 @pytest.mark.usefixtures("unrestricted_frontier")
-def test_the_plan_honours_the_order_and_still_fills_the_next_pool_in_order():
+def test_the_plan_honours_the_order_and_still_fills_the_next_pool_in_order(monkeypatch):
+    monkeypatch.setattr(r, "kind_rows", lambda *_: [])
+    assert r.default_frontier_estimate("codex", OPEN, "tendcf") == 20.0
+
     plan = r.plan(["frontier", "frontier"], quota=OPEN, repo="tendcf")
+    assert [c.service.name for _, c in plan] == ["codex", "codex"]  # second starts with 70%
+
+    # The first Codex estimate leaves 55%, below the 60% frontier floor.
+    limited = {**OPEN, "codex": {**OPEN["codex"], "remaining": 75.0}}
+    plan = r.plan(["frontier", "frontier"], quota=limited, repo="tendcf")
     assert [c.service.name for _, c in plan] == ["codex", "claude"]
 
 
