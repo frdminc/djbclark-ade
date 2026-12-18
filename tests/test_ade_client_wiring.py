@@ -142,6 +142,9 @@ def good_codex_text(home: Path) -> str:
     lazy_cmd = str(home / ".local" / "libexec" / "ade" / "mcp-lazy")
     lazy_args = ["--id", "chrome-devtools", "--idle", "600", "--", "/opt/homebrew/bin/npx", *CDT_ARGS]
     return (
+        # A healthy host carries the Codex instruction budget (docs/codex-doc-budget.md);
+        # without it, doctor's settings/codex-doc-budget row reads `missing` and fails.
+        "project_doc_max_bytes = 262144\n"
         f'[mcp_servers.firecrawl]\nurl = "{FC}"\n'
         f'[mcp_servers.basic-memory]\nurl = "{BM}"\n'
         f'[mcp_servers.chrome-devtools]\ncommand = "{lazy_cmd}"\nargs = {json.dumps(lazy_args)}\n'
