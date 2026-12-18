@@ -14,7 +14,8 @@ Timing snapshot **2026-11-09** (measured on `pytest-linux` for PR #324 / run 426
 On PRs, the prose-only rule in section C still applies. On pushes to `master`, the full suite runs if the
 push changes `.github/**`, `bin/adversary_marker.py`, `bin/ade_sign.py`, `lib/ade-sign/**`,
 `lib/ade-coord/**`, `claude/hooks/**`, or `libexec/**`, or if Git cannot compare the push
-endpoints. Scheduled runs and dispatches without `context_only` run the full Linux suite.
+endpoints. Each pushed commit gets its own concurrency group so a later low-risk push cannot replace
+a queued high-risk run. Scheduled runs and dispatches without `context_only` run the full Linux suite.
 
 ## B. Why `pytest-linux` is ~11 minutes
 

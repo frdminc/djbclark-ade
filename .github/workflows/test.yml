@@ -20,12 +20,11 @@ on:
 permissions:
   contents: read
 
-# CI run reduction (2026-12-18, queue backlog of 100+ runs on shared frdminc hosted runners):
-# a pull request keeps one Tests run, the newest head (a new push cancels the superseded run);
-# a master push keeps one running and only the newest pending (GitHub replaces an older pending
-# run in the same group). Scheduled runs and manual dispatches each have their own group.
+# A pull request keeps its newest Tests run. Master pushes group by commit so
+# a later low-risk push cannot replace a pending high-risk run. Scheduled runs
+# and manual dispatches each have their own group.
 concurrency:
-  group: tests-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || (github.event_name == 'push' && github.ref || format('{0}-{1}', github.event_name, github.run_id)) }}
+  group: tests-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || (github.event_name == 'push' && format('push-{0}', github.sha) || format('{0}-{1}', github.event_name, github.run_id)) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
