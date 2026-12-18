@@ -1113,3 +1113,476 @@ def test_a_side_effect_on_a_later_line_of_the_command_is_labelled(w):
 def test_a_command_continued_with_a_backslash_is_judged_as_one_call(command, label):
     """Adversary re-review of PR 1307 (N4): a backslash-continued write is one call and gets its label; separate lines do not join."""
     assert ss.side_effect_label(command) == label
+
+
+# ------------------------------------------------------------------ wait-kinds step 2 (issue #1554, docs/wait-kinds.md)
+
+WAIT_WORKER = "aaaaaaaa-bbbb-4ccc-8ddd-111111111111"
+WAIT_LEAD = "bbbbbbbb-cccc-4ddd-8eee-222222222222"
+
+
+def _iso_utc(ts: float) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
+
+
+def _write_receipt(w: World, report: str, worker: str = WAIT_WORKER, lead: str = WAIT_LEAD, created_at: float = NOW - 600) -> Path:
+    rd = w.home / ".local/state/djbclark-ade/no-report/receipts"
+    rd.mkdir(parents=True, exist_ok=True)
+    p = rd / f"{worker}.json"
+    p.write_text(json.dumps({
+        "version": 1, "launch_id": "launch-1", "agent_id": worker, "lead": lead,
+        "cwd": "/tmp/work", "slice": "s1", "workspace_id": "wks_1",
+        "report": report, "done": report + ".done", "stub": None,
+        "created_at": created_at, "state": "reported",
+    }))
+    return p
+
+
+def _waits_log(w: World) -> list[dict]:
+    p = w.home / ".local/state/djbclark-ade/waits/waits.jsonl"
+    return [json.loads(line) for line in p.read_text().splitlines() if line.strip()] if p.exists() else []
+
+
+def test_parse_waiting_line_all_ten_kinds():
+    until = _iso_utc(NOW + 30 * MIN)
+    for kind in ("ci", "review-bot", "lead", "operator", "peer-ack", "quota", "load-admit", "tool", "backoff", "infra"):
+        suffix = f" until {until}" if kind in ("quota", "tool", "backoff") else ""
+        what = "frdminc/djbclark-ade#1554 head 52aeaab" if kind in ("ci", "review-bot") else f"waiting for {kind}"
+        info = ss.parse_waiting_line(f"WAITING: {kind} {what}{suffix}")
+        assert info is not None, kind
+        assert info.kind == kind
+        assert info.what == what
+        if kind in ("ci", "review-bot"):
+            assert info.key == "frdminc/djbclark-ade#1554@52aeaab"
+        else:
+            assert len(info.key) == 16 and kind not in info.key
+        if suffix:
+            assert info.until_iso == until and info.until_ts == pytest.approx(NOW + 30 * MIN)
+        else:
+            assert info.until_iso is None and info.until_ts is None
+
+
+@pytest.mark.parametrize("line", [
+    "WAITING: unknown-kind foo",
+    "WAITING: lead",
+    "WAITING: tool running pytest",                            # until required
+    "WAITING: backoff sleeping 60s",                          # until required
+    "WAITING: quota anthropic pool",                          # until required
+    "WAITING: tool pytest until 2026-12-05T18:40+02:00",      # non-Z offset
+    "WAITING: tool pytest until 2026-02-30T10:00Z",           # invalid date
+    "WAITING: ci pr#1 until 2026-13-01T00:00Z",               # malformed timestamp
+    "Not a waiting line at all",
+])
+def test_parse_waiting_line_rejects_invalid(line):
+    assert ss.parse_waiting_line(line) is None
+
+
+def test_read_waiting_from_report_lines_1_to_5_and_lifecycle(tmp_path):
+    p = tmp_path / "r-report.md"
+    p.write_text("STATUS: working\n\n\n\nWAITING: lead line five\nbody\n")
+    w5 = ss.read_waiting_from_report(p)
+    assert w5 is not None and w5.kind == "lead" and w5.what == "line five"
+
+    p.write_text("STATUS: working\n2\n3\n4\n5\nWAITING: lead line six\n")
+    assert ss.read_waiting_from_report(p) is None
+
+    p.write_text("BLOCKED: need input\nWAITING: lead ignored\n")
+    assert ss.read_waiting_from_report(p) is None
+
+    p.write_text("STATUS: working\nWAITING: lead ignored\nfinished\nDONE\n")
+    assert ss.read_waiting_from_report(p) is None
+
+    p.write_text("STATUS: working\nWAITING: lead ignored\n")
+    (tmp_path / "r-report.md.done").write_text("")
+    assert ss.read_waiting_from_report(p) is None
+
+
+def test_wait_what_scrubs_tokens_control_chars_and_truncates_to_80():
+    # Dynamically assembled token shapes (never commit literal secret tokens).
+    tok_gh = "gh" + "p_" + "A" * 20
+    tok_sk = "sk" + "-" + "B" * 20
+    tok_aws = "AK" + "IA" + "0" * 16
+    tok_jwt = "ey" + "J" + "a" * 10 + "." + "b" * 10
+    raw = f"check\x1b[31m {tok_gh} {tok_sk} {tok_aws} {tok_jwt} " + "x" * 120
+    info = ss.parse_waiting_line(f"WAITING: infra {raw}")
+    assert info is not None
+    assert len(info.what) <= 80
+    for leaked in (tok_gh, tok_sk, tok_aws, tok_jwt, "\x1b"):
+        assert leaked not in info.what
+    assert "[redacted]" in info.what
+
+
+def test_load_wait_bounds_reads_tuned_values_and_falls_back_on_seed_mismatch_or_corrupt(tmp_path):
+    d = tmp_path / "waits"
+    d.mkdir()
+    assert ss.load_wait_bounds(d)["lead"] == 60.0
+    (d / "bounds.json").write_text("{not json")
+    assert ss.load_wait_bounds(d)["lead"] == 60.0
+    (d / "bounds.json").write_text(json.dumps({
+        "kinds": {
+            "lead": {"value": 90.0, "seed": 60.0},
+            "infra": {"value": 50.0, "seed": 999.0},          # mismatched seed -> reset to 30.0
+            "tool": {"value": 1.0, "seed": 5.0},              # below deadline seed floor -> clamped/kept >= 5.0
+        },
+        "until_cap": {"value": 180.0, "seed": 120.0},
+    }))
+    b = ss.load_wait_bounds(d)
+    assert b["lead"] == 90.0
+    assert b["infra"] == 30.0
+    assert b["tool"] >= 5.0
+    assert b["until_cap"] == 180.0
+
+
+def test_no_waiting_line_behaves_identically_to_today(w):
+    # paseo run stub with a launch receipt but NO WAITING: line stays unlinked as today
+    rep = w.stub("worker-report.md")
+    _write_receipt(w, rep)
+    res = ss.scan(w.cfg())
+    assert res.unlinked == [rep] and res.stalled == [] and res.wait_delayed == []
+    # Agent-tool sub-agent with invalid WAITING: line is judged identically to today
+    rep2 = w.stub("agent-report.md", first="STATUS: working\nWAITING: bogus foo")
+    w.transcript(rep2, idle_min=40, tail="tool_use")
+    res2 = ss.scan(w.cfg())
+    assert [s.report for s in res2.stalled] == [rep2] and res2.wait_delayed == []
+
+
+def test_agent_tool_wait_overrides_tool_grace_and_becomes_wait_delayed(w):
+    until = _iso_utc(NOW + 50 * MIN)
+    rep = w.stub("long-test-report.md", first=f"STATUS: working\nWAITING: tool pytest full suite until {until}")
+    w.transcript(rep, idle_min=40, tail="tool_use")
+    w.paseo_agent()
+    sent: list[tuple[str, str]] = []
+
+    def fake_sender(lead: str, text: str) -> str:
+        sent.append((lead, text))
+        return "sent"
+
+    # At NOW (first sight): 40m pending tool_use does NOT stall (until is 50m away; bound is 55m).
+    cfg0 = w.cfg(now=NOW, wait_sender=fake_sender)
+    res0 = ss.scan(cfg0)
+    assert res0.stalled == [] and res0.wait_delayed == [] and len(res0.active_waits) == 1
+    ss.notify(cfg0, res0.stalled, scan_result=res0)
+    assert sent == [] and w.sends() == [] and w.calls(w.hermes) == []
+
+    # At NOW + 56m (past until + 5m slack): wait-delayed, NOT stalled, lead gets notice (not resume), waits.jsonl records crossed+sent.
+    cfg1 = w.cfg(now=NOW + 56 * MIN, wait_sender=fake_sender)
+    res1 = ss.scan(cfg1)
+    assert res1.stalled == [] and len(res1.wait_delayed) == 1
+    d = res1.wait_delayed[0]
+    assert d.state == "wait-delayed" and d.wait.kind == "tool" and d.bound_source == "until"
+    ss.notify(cfg1, res1.stalled, scan_result=res1)
+    assert len(sent) == 1 and sent[0][0] == PARENT_PASEO
+    assert "resume" not in sent[0][1].lower() or "not resumed" in sent[0][1].lower()
+    assert w.sends() == []                                    # never uses the stall resume route
+    log = _waits_log(w)
+    assert [e["event"] for e in log] == ["crossed", "sent"]
+    assert log[1]["route"] == "paseo"
+    log_path = w.home / ".local/state/djbclark-ade/waits/waits.jsonl"
+    assert stat.S_IMODE(log_path.stat().st_mode) == 0o600
+    assert "pytest full suite" not in log_path.read_text()    # VI-A.1.c: no <what> text in waits.jsonl
+
+
+def test_tool_wait_until_cap_and_death_threshold(w):
+    until = _iso_utc(NOW + 180 * MIN)                         # exceeds 120m until_cap
+    rep = w.stub("capped-report.md", first=f"STATUS: working\nWAITING: tool big build until {until}")
+    w.transcript(rep, idle_min=10, tail="tool_use")
+    w.paseo_agent()
+    sent: list[tuple[str, str]] = []
+    cfg0 = w.cfg(now=NOW, wait_sender=lambda lead, text: (sent.append((lead, text)), "sent")[1])
+    res0 = ss.scan(cfg0)
+    ss.notify(cfg0, res0.stalled, scan_result=res0)
+
+    # At NOW + 126m (past 120m cap + 5m slack): wait-delayed with bound_source="cap"
+    cfg1 = w.cfg(now=NOW + 126 * MIN, wait_sender=lambda lead, text: (sent.append((lead, text)), "sent")[1])
+    res1 = ss.scan(cfg1)
+    assert res1.stalled == [] and len(res1.wait_delayed) == 1
+    assert res1.wait_delayed[0].bound_source == "cap"
+    ss.notify(cfg1, res1.stalled, scan_result=res1)
+
+    # At NOW + 191m (past max(until=180m, cap=120m) + 2*5m = 190m): transitions to death (stalled + ended death)
+    cfg2 = w.cfg(now=NOW + 191 * MIN, wait_sender=lambda lead, text: "sent")
+    res2 = ss.scan(cfg2)
+    assert len(res2.stalled) == 1 and res2.wait_delayed == []
+    ss.notify(cfg2, res2.stalled, scan_result=res2)
+    ended = [e for e in _waits_log(w) if e["event"] == "ended"]
+    assert len(ended) == 1 and ended[0]["end"] == "death"
+
+
+def test_tool_wait_without_pending_call_and_non_pending_subagent_fall_back(w):
+    until = _iso_utc(NOW + 50 * MIN)
+    rep1 = w.stub("mismatch-report.md", first=f"STATUS: working\nWAITING: tool pytest until {until}")
+    w.transcript(rep1, idle_min=30, tail="tool_result")       # no pending call -> falls back to stall rule
+    res1 = ss.scan(w.cfg())
+    assert [s.report for s in res1.stalled] == [rep1] and res1.wait_delayed == []
+
+    rep2 = w.stub("lead-subagent-report.md", first="STATUS: working\nWAITING: lead waiting for answer")
+    w.transcript(rep2, idle_min=30, tail="tool_result", agent="a111111111111111")
+    res2 = ss.scan(w.cfg())
+    assert rep2 in [s.report for s in res2.stalled]           # Agent-tool sub-agent with no pending call uses today's rule
+
+    rep3 = w.stub("paseo-tool-report.md", first=f"STATUS: working\nWAITING: tool pytest until {until}")
+    _write_receipt(w, rep3)
+    res3 = ss.scan(w.cfg())
+    assert rep3 in res3.unlinked                              # tool wait with no transcript -> falls back to unlinked
+
+
+def test_quota_wait_horizon_rejects_too_far_reset(w):
+    far = _iso_utc(NOW + 48 * 3600)                           # > max_age_h - 3*15m (47h15m) -> invalid
+    rep_far = w.stub("far-quota-report.md", first=f"STATUS: working\nWAITING: quota pool reset until {far}")
+    _write_receipt(w, rep_far)
+    assert rep_far in ss.scan(w.cfg()).unlinked
+
+    ok_until = _iso_utc(NOW + 2 * 3600)
+    rep_ok = w.stub("ok-quota-report.md", first=f"STATUS: working\nWAITING: quota pool reset until {ok_until}")
+    _write_receipt(w, rep_ok, worker="cccccccc-dddd-4eee-8fff-333333333333")
+    cfg0 = w.cfg(now=NOW)
+    res0 = ss.scan(cfg0)
+    assert rep_ok not in res0.unlinked and res0.wait_delayed == []
+    ss.notify(cfg0, res0.stalled, scan_result=res0)
+    # Past until + 15m slack -> wait-delayed with bound_source="until"
+    res1 = ss.scan(w.cfg(now=NOW + 2 * 3600 + 16 * MIN))
+    assert len(res1.wait_delayed) == 1 and res1.wait_delayed[0].bound_source == "until"
+
+
+def test_paseo_run_worker_joins_launch_receipt_notifies_lead_and_logs_self_end(w):
+    rep = w.stub("paseo-worker-report.md", first="STATUS: working\nWAITING: lead need approval on API")
+    _write_receipt(w, rep, worker=WAIT_WORKER, lead=WAIT_LEAD)
+    sent: list[tuple[str, str]] = []
+    sender = lambda lead, text: (sent.append((lead, text)), "sent")[1]
+
+    cfg0 = w.cfg(now=NOW, wait_sender=sender)
+    res0 = ss.scan(cfg0)
+    assert res0.unlinked == [] and res0.stalled == [] and res0.wait_delayed == []
+    assert len(res0.active_waits) == 1 and res0.active_waits[0].link == "receipt"
+    ss.notify(cfg0, res0.stalled, scan_result=res0)
+
+    # Past 60m lead bound -> wait-delayed, joins receipt lead, sends once
+    cfg1 = w.cfg(now=NOW + 61 * MIN, wait_sender=sender)
+    res1 = ss.scan(cfg1)
+    assert len(res1.wait_delayed) == 1
+    assert res1.wait_delayed[0].receiver_paseo_id == WAIT_LEAD and res1.wait_delayed[0].agent_id == WAIT_WORKER
+    ss.notify(cfg1, res1.stalled, scan_result=res1)
+    assert len(sent) == 1 and sent[0][0] == WAIT_LEAD and "need approval on API" in sent[0][1]
+
+    # Next sweep still delayed -> no duplicate notice
+    cfg2 = w.cfg(now=NOW + 66 * MIN, wait_sender=sender)
+    res2 = ss.scan(cfg2)
+    ss.notify(cfg2, res2.stalled, scan_result=res2)
+    assert len(sent) == 1
+
+    # Worker removes WAITING: line (or moves to DONE) at NOW + 68m -> ended self with duration from report mtime
+    Path(rep).write_text("STATUS: working\ncontinuing\n")
+    os.utime(rep, (NOW + 68 * MIN, NOW + 68 * MIN))
+    cfg3 = w.cfg(now=NOW + 71 * MIN, wait_sender=sender)
+    res3 = ss.scan(cfg3)
+    ss.notify(cfg3, res3.stalled, scan_result=res3)
+    log = _waits_log(w)
+    assert [e["event"] for e in log] == ["crossed", "sent", "ended"]
+    assert log[2]["end"] == "self" and log[2]["duration_s"] == pytest.approx(68 * MIN)
+
+
+@pytest.mark.parametrize("outcome", ["refused", "unknown", "no-receipt"])
+def test_wait_delayed_fallbacks_to_hermes_ping_and_never_retries_paseo(w, outcome):
+    rep = w.stub(f"{outcome}-report.md", first="STATUS: working\nWAITING: infra waiting for github")
+    if outcome != "no-receipt":
+        _write_receipt(w, rep)
+    calls: list[str] = []
+
+    def sender(lead: str, text: str) -> str:
+        calls.append(lead)
+        return outcome
+
+    cfg0 = w.cfg(now=NOW, wait_sender=sender)
+    res0 = ss.scan(cfg0)
+    ss.notify(cfg0, res0.stalled, scan_result=res0)
+
+    cfg1 = w.cfg(now=NOW + 31 * MIN, wait_sender=sender)
+    res1 = ss.scan(cfg1)
+    ss.notify(cfg1, res1.stalled, scan_result=res1)
+    assert len(w.calls(w.hermes)) == 1
+    assert len(calls) == (0 if outcome == "no-receipt" else 1)
+
+    # Next sweep: neither Paseo nor hermes-ping repeats
+    cfg2 = w.cfg(now=NOW + 36 * MIN, wait_sender=sender)
+    res2 = ss.scan(cfg2)
+    ss.notify(cfg2, res2.stalled, scan_result=res2)
+    assert len(w.calls(w.hermes)) == 1
+    assert len(calls) == (0 if outcome == "no-receipt" else 1)
+    sent_events = [e for e in _waits_log(w) if e["event"] == "sent"]
+    assert len(sent_events) == 1 and sent_events[0]["route"] == "hermes-ping"
+
+
+def test_wait_delayed_later_hold_limit_escalates_and_still_sends_when_lead_idle(w):
+    rep = w.stub("held-report.md", first="STATUS: working\nWAITING: infra waiting for daemon")
+    _write_receipt(w, rep)
+    mode = {"val": "later"}
+    sent: list[str] = []
+
+    def sender(lead: str, text: str) -> str:
+        if mode["val"] == "sent":
+            sent.append(lead)
+        return mode["val"]
+
+    cfg0 = w.cfg(now=NOW, wait_sender=sender)
+    ss.notify(cfg0, [], scan_result=ss.scan(cfg0))
+
+    # Crossed at +31m (infra bound = 30m, so hold limit = min(30m, 60m) = 30m): lead busy -> held, no ping yet
+    cfg1 = w.cfg(now=NOW + 31 * MIN, wait_sender=sender)
+    ss.notify(cfg1, [], scan_result=ss.scan(cfg1))
+    assert w.calls(w.hermes) == [] and sent == []
+
+    # Held past hold limit (+31m + 31m = +62m): escalates via hermes-ping, logs sent(route="hermes-ping")
+    cfg2 = w.cfg(now=NOW + 62 * MIN, wait_sender=sender)
+    ss.notify(cfg2, [], scan_result=ss.scan(cfg2))
+    assert len(w.calls(w.hermes)) == 1 and sent == []
+
+    # Lead becomes idle at +67m: Paseo send succeeds, logs sent(route="paseo"); no second hermes-ping
+    mode["val"] = "sent"
+    cfg3 = w.cfg(now=NOW + 67 * MIN, wait_sender=sender)
+    ss.notify(cfg3, [], scan_result=ss.scan(cfg3))
+    assert len(w.calls(w.hermes)) == 1 and len(sent) == 1
+    routes = [e["route"] for e in _waits_log(w) if e["event"] == "sent"]
+    assert routes == ["hermes-ping", "paseo"]
+
+
+def test_operator_wait_sends_exactly_one_hermes_ping_immediately_in_crossed_sweep(w):
+    rep = w.stub("op-wait-report.md", first="STATUS: working\nWAITING: operator need /steps decision")
+    _write_receipt(w, rep)
+    mode = {"val": "later"}
+
+    def sender(lead: str, text: str) -> str:
+        return mode["val"]
+
+    cfg0 = w.cfg(now=NOW, wait_sender=sender)
+    ss.notify(cfg0, [], scan_result=ss.scan(cfg0))
+
+    # Crossed at +12h + 1m while lead is busy (later): operator STILL gets hermes-ping immediately!
+    cfg1 = w.cfg(now=NOW + 12 * 3600 + 60, wait_sender=sender)
+    ss.notify(cfg1, [], scan_result=ss.scan(cfg1))
+    assert len(w.calls(w.hermes)) == 1
+
+    # Next sweep lead refuses: NO second hermes-ping!
+    mode["val"] = "refused"
+    cfg2 = w.cfg(now=NOW + 12 * 3600 + 360, wait_sender=sender)
+    ss.notify(cfg2, [], scan_result=ss.scan(cfg2))
+    assert len(w.calls(w.hermes)) == 1
+
+
+def test_waits_jsonl_end_reasons_cancelled_and_lost(w):
+    # 1. paseo run worker archived with line standing -> cancelled
+    rep_arch = w.stub("arch-report.md", first="STATUS: working\nWAITING: lead waiting")
+    _write_receipt(w, rep_arch, worker=WAIT_WORKER)
+    cfg0 = w.cfg(now=NOW)
+    ss.notify(cfg0, [], scan_result=ss.scan(cfg0))
+    w.paseo_agent(session="other-sess", agent_id=WAIT_WORKER, archived=True)
+    cfg1 = w.cfg(now=NOW + 5 * MIN)
+    ss.notify(cfg1, [], scan_result=ss.scan(cfg1))
+
+    # 2. muted via .stall-ack -> lost
+    rep_ack = w.stub("ack-report.md", first="STATUS: working\nWAITING: infra waiting")
+    _write_receipt(w, rep_ack, worker="dddddddd-eeee-4fff-8000-444444444444")
+    cfg2 = w.cfg(now=NOW + 10 * MIN)
+    ss.notify(cfg2, [], scan_result=ss.scan(cfg2))
+    Path(rep_ack + ".stall-ack").write_text("")
+    cfg3 = w.cfg(now=NOW + 15 * MIN)
+    ss.notify(cfg3, [], scan_result=ss.scan(cfg3))
+
+    # 3. tool wait ending with errored tool_result -> cancelled
+    until = _iso_utc(NOW + 60 * MIN)
+    rep_err = w.stub("err-tool-report.md", first=f"STATUS: working\nWAITING: tool run tests until {until}")
+    tpath = w.transcript(rep_err, idle_min=1, tail="tool_use")
+    cfg4 = w.cfg(now=NOW + 20 * MIN)
+    ss.notify(cfg4, [], scan_result=ss.scan(cfg4))
+    # Append an errored tool_result to the transcript
+    with open(tpath, "a") as f:
+        f.write(json.dumps({
+            "type": "user",
+            "timestamp": _iso_utc(NOW + 24 * MIN),
+            "message": {"role": "user", "content": [{"type": "tool_result", "is_error": True, "content": "Exit code 1\nfailed"}]},
+        }) + "\n")
+    os.utime(tpath, (NOW + 24 * MIN, NOW + 24 * MIN))
+    cfg5 = w.cfg(now=NOW + 25 * MIN)
+    ss.notify(cfg5, [], scan_result=ss.scan(cfg5))
+
+    ended = {(e["report"], e["end"]) for e in _waits_log(w) if e["event"] == "ended"}
+    assert (rep_arch, "cancelled") in ended
+    assert (rep_ack, "lost") in ended
+    assert (rep_err, "cancelled") in ended
+
+
+def test_cli_json_and_text_emit_wait_delayed_and_exit_1(w):
+    until = _iso_utc(NOW - 10 * MIN)                          # already past until + 5m slack
+    rep = w.stub("cli-wait-report.md", first=f"STATUS: working\nWAITING: backoff rate limit until {until}")
+    _write_receipt(w, rep)
+    r_json = cli(w, "--json")
+    assert r_json.returncode == 1, r_json.stderr
+    rows = json.loads(r_json.stdout)
+    assert len(rows) == 1 and rows[0]["state"] == "wait-delayed"
+    assert rows[0]["wait_kind"] == "backoff" and rows[0]["report"] == rep
+    r_txt = cli(w)
+    assert r_txt.returncode == 1 and "WAIT-DELAYED (backoff)" in r_txt.stdout
+
+
+def test_paseo_run_worker_errored_status_logs_death_and_clean_tool_result_logs_self(w):
+    # 1. paseo run worker status -> errored with WAITING: line standing logs ended(death)
+    rep = w.stub("errored-worker-report.md", first="STATUS: working\nWAITING: ci org/repo#9 head 1234567")
+    _write_receipt(w, rep, worker=WAIT_WORKER, lead=WAIT_LEAD)
+    cfg0 = w.cfg(now=NOW)
+    ss.notify(cfg0, [], scan_result=ss.scan(cfg0))
+    (w.paseo.parent / "inspect.json").write_text(json.dumps({"Archived": False, "Status": "errored"}))
+    cfg1 = w.cfg(now=NOW + 10 * MIN)
+    ss.notify(cfg1, [], scan_result=ss.scan(cfg1))
+
+    # 2. tool wait finishing with clean tool_result logs ended(self) at tool_result timestamp
+    until = _iso_utc(NOW + 60 * MIN)
+    rep_ok = w.stub("ok-tool-report.md", first=f"STATUS: working\nWAITING: tool pytest until {until}")
+    tpath = w.transcript(rep_ok, idle_min=1, tail="tool_use")
+    cfg2 = w.cfg(now=NOW + 15 * MIN)
+    ss.notify(cfg2, [], scan_result=ss.scan(cfg2))
+    with open(tpath, "a") as f:
+        f.write(json.dumps({
+            "type": "user",
+            "timestamp": _iso_utc(NOW + 20 * MIN),
+            "message": {"role": "user", "content": [{"type": "tool_result", "content": "all passed"}]},
+        }) + "\n")
+    os.utime(tpath, (NOW + 20 * MIN, NOW + 20 * MIN))
+    cfg3 = w.cfg(now=NOW + 22 * MIN)
+    ss.notify(cfg3, [], scan_result=ss.scan(cfg3))
+
+    ended = {(e["report"], e["end"]): e["duration_s"] for e in _waits_log(w) if e["event"] == "ended"}
+    assert (rep, "death") in ended
+    assert ended[(rep_ok, "self")] == pytest.approx(5 * MIN)
+
+
+def test_wait_delayed_uses_real_make_sender_and_holds_on_open_card(w, monkeypatch):
+    """End-to-end check of ade_no_report.make_sender (V.1.b.i): holds when lead has an open card, sends once card clears."""
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: w.home))
+    monkeypatch.setenv("ADE_SELF_SESSION_STATE", str(w.home / "self-session"))
+    monkeypatch.setenv("PASEO_HOME", str(w.home / "paseo-home"))
+    monkeypatch.setenv("ADE_SEND_GUARD_LOG", str(w.home / "send-guard.log"))
+    rep = w.stub("real-sender-report.md", first="STATUS: working\nWAITING: lead need design check")
+    _write_receipt(w, rep, worker=WAIT_WORKER, lead=WAIT_LEAD)
+
+    # First sight
+    (w.paseo.parent / "inspect.json").write_text(json.dumps({"Archived": False, "Status": "idle", "PendingPermissions": []}))
+    cfg0 = w.cfg(now=NOW)
+    ss.notify(cfg0, [], scan_result=ss.scan(cfg0))
+
+    # Past 60m bound, but lead has an open permission/question card -> make_sender returns "later", nothing sent!
+    (w.paseo.parent / "inspect.json").write_text(json.dumps({
+        "Archived": False, "Status": "idle", "PendingPermissions": [{"id": "card-1"}],
+    }))
+    cfg1 = w.cfg(now=NOW + 61 * MIN)
+    ss.notify(cfg1, [], scan_result=ss.scan(cfg1))
+    assert w.sends() == []
+
+    # Card clears -> make_sender sends once via paseo_guard and logs sent(route="paseo")
+    (w.paseo.parent / "inspect.json").write_text(json.dumps({"Archived": False, "Status": "idle", "PendingPermissions": []}))
+    cfg2 = w.cfg(now=NOW + 66 * MIN)
+    ss.notify(cfg2, [], scan_result=ss.scan(cfg2))
+    assert len(w.sends()) == 1 and w.sends()[0][-2] == WAIT_LEAD
+    assert "need design check" in w.sends()[0][-1]
+    sent_events = [e for e in _waits_log(w) if e["event"] == "sent"]
+    assert len(sent_events) == 1 and sent_events[0]["route"] == "paseo"
+
+
