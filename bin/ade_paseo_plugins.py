@@ -1,0 +1,443 @@
+"""Audit and reconcile the fleet's Paseo plugin policy."""
+from __future__ import annotations
+
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import tempfile
+import tomllib
+from contextlib import nullcontext
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import urlsplit
+
+NAME = re.compile(r"[a-z0-9][a-z0-9._-]*")
+OWNED_URL = re.compile(r"https://github\.com/frdminc/[a-z0-9][a-z0-9._-]*", re.I)
+COMMIT = re.compile(r"[a-f0-9]{40}")
+EXPECTED = ("source", "url", "ref", "path", "enabled")
+COORD_PATH = "~/.local/share/djbclark-ade/coord/current/plugins/ade-coord"
+
+
+def load_manifest(raw: bytes) -> list[dict]:
+    data = tomllib.loads(raw.decode())
+    rows = data.get("plugin")
+    if type(data.get("schema_version")) is not int or data["schema_version"] != 1:
+        raise ValueError("expected schema_version = 1")
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("expected at least one [[plugin]]")
+    seen = set()
+    for row in rows:
+        pid = row.get("id")
+        if not isinstance(pid, str) or not NAME.fullmatch(pid) or pid in seen:
+            raise ValueError(f"invalid or duplicate plugin id: {pid!r}")
+        seen.add(pid)
+        if row.get("kind") not in ("ade", "owned", "upstream"):
+            raise ValueError(f"{pid}: invalid kind")
+        if row.get("source") not in ("git", "local", "registry"):
+            raise ValueError(f"{pid}: invalid source")
+        if any(type(row.get(key)) is not bool for key in ("fork", "enabled")):
+            raise ValueError(f"{pid}: fork and enabled must be booleans")
+        for key in ("url", "ref", "path"):
+            value = row.get(key)
+            if not isinstance(value, str) or (key != "path" and any(c.isspace() for c in value)):
+                raise ValueError(f"{pid}: invalid {key}")
+        scope = row.get("host_scope")
+        if scope is not None and (
+            not isinstance(scope, list) or not scope
+            or any(not isinstance(host, str) or not NAME.fullmatch(host) for host in scope)
+            or len(set(scope)) != len(scope)
+        ):
+            raise ValueError(f"{pid}: invalid host_scope")
+        if row.get("verify", "mac") != "mac" or (
+            "state" in row and (row["state"] != "off" or row["enabled"])
+        ):
+            raise ValueError(f"{pid}: invalid verify or state marker")
+        validate_source(row)
+    return rows
+
+
+def validate_source(row: dict) -> None:
+    pid, source, url, ref, path = (row[key] for key in ("id", "source", "url", "ref", "path"))
+    protected = row["kind"] in ("ade", "owned") or row["fork"]
+    if protected and source == "registry":
+        raise ValueError(f"{pid}: owned installs cannot use a registry")
+    if protected and source == "git" and not OWNED_URL.fullmatch(url):
+        raise ValueError(f"{pid}: expected an explicit https://github.com/frdminc/ remote")
+    if ref and (source != "git" or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._/-]*", ref)):
+        raise ValueError(f"{pid}: invalid git ref")
+    if source == "local":
+        if url or (path and not path.startswith(("/", "~/"))):
+            raise ValueError(f"{pid}: expected a local absolute or home-relative path")
+    else:
+        if path and (path.startswith("/") or ".." in Path(path).parts or ":" in path):
+            raise ValueError(f"{pid}: expected a repository-relative plugin path")
+        if url and not valid_remote(source, url):
+            raise ValueError(f"{pid}: invalid source URL")
+    if row["enabled"] and "verify" not in row:
+        if not (path if source == "local" else url and path):
+            raise ValueError(f"{pid}: missing install source")
+
+
+def valid_remote(source: str, url: str) -> bool:
+    if source == "registry" and re.fullmatch(r"npm:(?:@[\w.-]+/)?[\w.-]+", url):
+        return True
+    parsed = urlsplit(url)
+    return bool(
+        parsed.scheme == "https" and parsed.hostname and not parsed.username
+        and not parsed.password and not parsed.query and not parsed.fragment
+        and (source != "registry" or len(parsed.path.strip("/").split("/")) >= 2)
+    )
+
+
+def read_map(path: Path, *, optional: bool = False) -> dict:
+    try:
+        data = json.loads(path.read_text())
+    except FileNotFoundError:
+        if optional:
+            return {}
+        raise
+    if not isinstance(data, dict):
+        raise ValueError(f"expected a JSON object in {path.name}")
+    return data
+
+
+def cli(home: Path, *args: str) -> str:
+    env = {**os.environ, "PASEO_HOME": str(home)}
+    env.pop("PASEO_HOST", None)
+    proc = subprocess.run(
+        ["paseo", "plugin", *args, "--json"],
+        env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=180, check=False,
+    )
+    if proc.returncode:
+        # CLI output can include remote URLs or preparation logs containing credentials.
+        raise RuntimeError(f"paseo plugin {args[0]} exited {proc.returncode}")
+    return proc.stdout
+
+
+def snapshot(home: Path) -> dict[str, dict]:
+    config = read_map(home / "config.json")
+    configured = config.get("plugins", {})
+    sources = read_map(home / "plugins" / "sources.json", optional=True)
+    listing = json.loads(cli(home, "ls"))
+    if isinstance(listing, dict):
+        listing = listing.get("plugins")
+    if not isinstance(listing, list) or not isinstance(configured, dict):
+        raise ValueError("invalid Paseo inventory")
+    if any(not isinstance(record, dict) for record in sources.values()):
+        raise ValueError("invalid Paseo source record")
+    live = {}
+    for row in listing:
+        if not isinstance(row, dict) or not isinstance(row.get("id"), str):
+            raise ValueError("invalid Paseo inventory row")
+        pid = row["id"]
+        if pid in live or type(row.get("enabled")) is not bool:
+            raise ValueError(f"invalid or duplicate Paseo inventory row for {pid}")
+        live[pid] = row
+    if not configured.keys() <= live.keys():
+        raise ValueError("Paseo configuration differs from daemon inventory")
+    for pid, row in configured.items():
+        if (
+            not isinstance(row, dict)
+            or type(row.get("enabled", True)) is not bool
+            or row.get("enabled", True) != live[pid]["enabled"]
+            or row.get("path") != live[pid].get("path")
+        ):
+            raise ValueError(f"{pid}: Paseo enablement differs from daemon inventory")
+    return {
+        pid: observed(live.get(pid, {}), sources.get(pid, {}), config.get("pluginsEnabled", True))
+        for pid in live.keys() | sources.keys()
+    }
+
+
+def observed(row: dict, record: dict, plugins_enabled: bool = True) -> dict:
+    installation = row.get("installation") or {}
+    identity = installation.get("identity") or {}
+    binding = record.get("registry") or identity.get("registry")
+    has_binding = "registry" in record or "registry" in identity
+    kind = record.get("kind", identity.get("kind"))
+    if kind is None and record.get("remote"):
+        kind = "git"  # Legacy Git metadata omitted kind.
+    source = {"directory": "local", "git": "git", "npm": "registry"}.get(kind)
+    url = record.get("remote") or identity.get("remote")
+    path = (identity.get("path") or row.get("path")) if source == "local" else identity.get("pluginPath")
+    if has_binding:
+        source = "registry"
+        if isinstance(binding, dict) and isinstance(binding.get("url"), str) and isinstance(binding.get("id"), str):
+            url = binding["url"].rstrip("/") + "/" + binding["id"]
+    elif kind == "npm" and identity.get("packageName"):
+        url = "npm:" + identity["packageName"]
+    status = row.get("status")
+    if (row.get("enabled") and not plugins_enabled) or status in ("failed", "error", "incompatible"):
+        status = "error"
+    else:
+        status = "ok" if status in ("running", "ok") else "unknown"
+    revision = installation.get("currentRevision")
+    return {
+        "installed": bool(row), "enabled": row.get("enabled", False), "status": status,
+        "source": source, "url": url, "ref": record.get("ref"),
+        "commit": revision if kind == "git" else None, "registry": binding,
+        "path": path,
+        "_registry_present": has_binding, "_git_remote": identity.get("remote"),
+        "_kind_conflict": bool(record and identity and kind != identity.get("kind")),
+    }
+
+
+def remote_key(url: str) -> str:
+    return url.removesuffix(".git").lower() if url.startswith("https://github.com/") else url
+
+
+def ref_matches(expected: dict, actual: dict) -> bool:
+    ref = expected["ref"]
+    if not ref:
+        return True
+    if COMMIT.fullmatch(ref):
+        return actual["commit"] == ref
+    if actual["ref"]:
+        return actual["ref"] == ref and bool(actual["commit"])
+    # Newer Paseo versions retain the installed commit but omit the install selector.
+    branch = ref if ref.startswith("refs/") else f"refs/heads/{ref}"
+    tag = ref if ref.startswith("refs/") else f"refs/tags/{ref}"
+    proc = subprocess.run(
+        ["git", "ls-remote", "--", expected["url"], branch, tag, tag + "^{}"],
+        env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20, check=False,
+    )
+    refs = dict(line.split("\t")[::-1] for line in proc.stdout.splitlines() if "\t" in line)
+    return proc.returncode == 0 and bool(actual["commit"]) and actual["commit"] == (
+        refs.get(branch) or refs.get(tag + "^{}") or refs.get(tag)
+    )
+
+
+def assess(plugin: dict, expected: dict, actual: dict) -> tuple[str, str]:
+    protected = plugin["kind"] in ("ade", "owned") or plugin["fork"]
+    remotes = [actual["_git_remote"]]
+    if actual["source"] == "git":
+        remotes.append(actual["url"])
+    if protected and (
+        actual["_registry_present"] or any(remote and not OWNED_URL.fullmatch(remote) for remote in remotes)
+    ):
+        return "upstream_binding", "protected plugin has a registry binding or non-frdminc remote"
+    if not expected["enabled"]:
+        if actual["enabled"]:
+            return "should_be_off", "disabled by fleet policy"
+        return "ok", ""
+    if not actual["installed"]:
+        return "missing", "plugin is absent"
+    if plugin.get("verify"):
+        return "drift_source", "source awaits Mac verification"
+    if actual["source"] != expected["source"] or actual["_kind_conflict"]:
+        return "drift_source", "source type differs"
+    if expected["source"] == "local":
+        path = actual["path"]
+        if not path or Path(path).resolve() != Path(expected["path"]).expanduser().resolve():
+            return "drift_source", "directory differs"
+    else:
+        urls = [actual["url"]]
+        if expected["source"] == "git":
+            urls.extend(remote for remote in remotes if remote)
+        if any(not url or remote_key(url) != remote_key(expected["url"]) for url in urls):
+            return "drift_source", "source URL differs"
+        if actual["path"] != expected["path"]:
+            return "drift_source", "plugin subdirectory differs"
+    try:
+        if not ref_matches(expected, actual):
+            return "drift_ref", "installed revision or selector differs"
+    except (OSError, subprocess.SubprocessError):
+        return "drift_ref", "ref lookup failed"
+    if not actual["enabled"]:
+        return "disabled", "plugin is disabled"
+    if actual["status"] != "ok":
+        return "errored", "plugin has no healthy daemon status"
+    return "ok", ""
+
+
+def inventory(manifest: list[dict], current: dict, host: str) -> list[dict]:
+    outcomes = []
+    for plugin in manifest:
+        pid = plugin["id"]
+        expected = {key: plugin[key] for key in EXPECTED}
+        if pid == "ade-coord" and Path(COORD_PATH).expanduser().is_dir():
+            expected["path"] = COORD_PATH
+        actual = current.get(pid) or observed({}, {})
+        in_scope = host in plugin["host_scope"] if "host_scope" in plugin else True
+        state, detail = assess(plugin, expected, actual) if in_scope else ("ok", "outside host scope")
+        outcomes.append({
+            "id": pid, "kind": plugin["kind"], "in_scope": in_scope,
+            "expected": expected, "actual": {k: v for k, v in actual.items() if not k.startswith("_")},
+            "state": state, "action": "none", "detail": detail,
+        })
+    declared = {p["id"] for p in manifest}
+    for pid in sorted(current.keys() - declared):
+        actual = current[pid]
+        if actual["enabled"]:
+            outcomes.append({
+                "id": pid, "kind": "upstream", "in_scope": True,
+                "expected": dict(source=None, url=None, ref=None, path=None, enabled=False),
+                "actual": {k: v for k, v in actual.items() if not k.startswith("_")},
+                "state": "should_be_off", "action": "none",
+                "detail": "enabled plugin is absent from the fleet manifest",
+            })
+    return outcomes
+
+
+def plan(plugin: dict, row: dict) -> tuple[str, list[list[str]]]:
+    pid, state, expected = row["id"], row["state"], row["expected"]
+    if state == "ok" or not plugin:
+        return "none", []
+    if not expected["enabled"]:
+        if row["actual"]["enabled"]:
+            return "disabled", [["disable", pid]]
+        return "none", []
+    if plugin.get("verify"):
+        return "none", []
+    if state == "disabled":
+        return "enabled", [["enable", pid]]
+    if state == "errored":
+        return "none", []
+    source, url, ref, path = (expected[key] for key in EXPECTED[:-1])
+    if source == "local":
+        local = Path(path).expanduser()
+        if not (local / "paseo-plugin.json").is_file():
+            row["detail"] += "; local plugin manifest unavailable"
+            return "none", []
+        target = str(local)
+    elif source == "git":
+        target = "git:" + url
+        if path != ".":
+            target += ":" + path
+    else:
+        target = url.removeprefix("https://")
+    install = ["install", "--id", pid]
+    if ref:
+        install += ["--ref", ref]
+    install.append(target)
+    if row["actual"]["installed"]:
+        return "migrated", [["remove", pid], install]
+    return "installed", [install]
+
+
+def reconcile(manifest: list[dict], receipt: dict, home: Path, dry_run: bool) -> None:
+    declared = {p["id"]: p for p in manifest}
+    actions = {}
+    for row in receipt["plugins"]:
+        action, commands = plan(declared.get(row["id"], {}), row)
+        if not commands:
+            continue
+        if dry_run:
+            row["action"] = "skipped_dry_run"
+            row["detail"] += f"; would be {action}"
+            continue
+        receipt["restart_required"] = True
+        try:
+            for command in commands:
+                cli(home, *command)
+            actions[row["id"]] = (action, "")
+            row["action"] = action
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            detail = f"{command[0]} failed: {exc}"
+            actions[row["id"]] = ("failed", detail)
+            row.update(action="failed", detail=detail)
+            # Do not let a partial migration trigger more removals.
+            break
+    if receipt["restart_required"]:
+        fresh = inventory(manifest, snapshot(home), receipt["host"])
+        for row in fresh:
+            if row["id"] in actions:
+                action, detail = actions[row["id"]]
+                row["action"] = action
+                if detail:
+                    row["detail"] = detail
+        receipt["plugins"] = fresh
+
+
+def write_receipt(path: Path, output: str) -> None:
+    path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as handle:
+        temp = Path(handle.name)
+        try:
+            handle.write(output)
+            handle.flush()
+            os.fsync(handle.fileno())
+            os.replace(temp, path)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    subparsers = parser.add_subparsers(dest="mode", required=True)
+    for mode in ("verify", "reconcile", "check"):
+        sub = subparsers.add_parser(mode)
+        sub.add_argument("--manifest", type=Path, required=True)
+        if mode != "check":
+            sub.add_argument("--paseo-home", type=Path)
+            sub.add_argument("--host")
+            sub.add_argument("--json", action="store_true", required=True)
+        if mode == "reconcile":
+            sub.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        manifest_path = args.manifest.expanduser().resolve()
+        raw = manifest_path.read_bytes()
+        manifest = load_manifest(raw)
+    except (AttributeError, OSError, ValueError) as exc:
+        print(f"Invalid manifest: {exc}", file=sys.stderr)
+        return 2
+    if args.mode == "check":
+        return 0
+    host = args.host or socket.gethostname().split(".", 1)[0].lower()
+    if not NAME.fullmatch(host):
+        parser.error("invalid --host name")
+    home = (args.paseo_home or Path(os.environ.get("PASEO_HOME") or "~/.paseo")).expanduser().resolve()
+    dry_run = getattr(args, "dry_run", False)
+    receipt = {
+        "schema": "ade.paseo-plugins.receipt/v1", "mode": args.mode, "host": host,
+        "paseo_home": str(home), "manifest_path": str(manifest_path),
+        "manifest_sha256": hashlib.sha256(raw).hexdigest(),
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "ok": False, "restart_required": False, "plugins": [],
+    }
+    error = None
+    try:
+        # Share the lock for every reconcile against the same Paseo home.
+        mutate = args.mode == "reconcile" and not dry_run
+        lock = (home / ".ade-plugin-reconcile.lock").open("a") if mutate else nullcontext()
+        with lock as handle:
+            if handle:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            receipt["plugins"] = inventory(manifest, snapshot(home), host)
+            if args.mode == "reconcile":
+                reconcile(manifest, receipt, home, dry_run)
+    except (AttributeError, OSError, TypeError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        error = str(exc)
+        receipt["error"] = error
+    rows = receipt["plugins"]
+    summary = {
+        "ok": sum(r["in_scope"] and r["state"] == "ok" for r in rows),
+        "drift": sum(r["in_scope"] and r["state"] != "ok" for r in rows),
+        "failed": sum(r["action"] == "failed" for r in rows),
+        "out_of_scope": sum(not r["in_scope"] for r in rows),
+    }
+    receipt["summary"] = summary
+    receipt["ok"] = error is None and not (summary["drift"] or summary["failed"])
+    output = json.dumps(receipt) + "\n"
+    try:
+        receipt_path = Path.home() / ".local/state/djbclark-ade/paseo-plugins" / f"receipt-{host}.json"
+        write_receipt(receipt_path, output)
+    except OSError as exc:
+        print(f"Cannot write Paseo plugin receipt: {exc}", file=sys.stderr)
+        receipt.update(ok=False, error=str(exc))
+        print(json.dumps(receipt))
+        return 4 if receipt["restart_required"] else 3
+    print(output, end="")
+    if summary["failed"] or (error is not None and receipt["restart_required"]):
+        return 4
+    if error is not None:
+        return 3
+    return 0 if receipt["ok"] else 1

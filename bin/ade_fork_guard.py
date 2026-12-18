@@ -355,9 +355,22 @@ def is_fork_pi_extension(source: str, catalog: ForkCatalog) -> tuple[bool, str]:
     return is_fork_git_source(raw, catalog)
 
 
-def is_fork_paseo_plugin(plugin: dict[str, Any], catalog: ForkCatalog) -> tuple[bool, str]:
+def load_paseo_protected_ids() -> frozenset[str]:
+    """Read the bundled fleet policy even when the legacy catalog is overridden."""
+    from ade_paseo_plugins import load_manifest
+
+    manifest = Path(__file__).resolve().parent.parent / "config" / "paseo-plugins.toml"
+    plugins = load_manifest(manifest.read_bytes())
+    return frozenset(p["id"] for p in plugins if p["kind"] in ("ade", "owned") or p["fork"])
+
+
+def is_fork_paseo_plugin(
+    plugin: dict[str, Any], catalog: ForkCatalog, protected_ids: frozenset[str] | None = None,
+) -> tuple[bool, str]:
     """Judge a Paseo plugin row (from `plugin ls --json` or `plugin update --all --check --json`)."""
     pid = str(plugin.get("id") or "").strip().lower()
+    if pid in (load_paseo_protected_ids() if protected_ids is None else protected_ids):
+        return True, f"protected by the Paseo fleet manifest ({pid})"
     if pid in catalog.component_ids or pid in catalog.catalog_ids or f"paseo-plugin-{pid}" in catalog.catalog_ids:
         return True, f"listed in config/forks.toml ({pid})"
 

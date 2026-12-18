@@ -2,6 +2,7 @@
 # deployed fixes. All enrolled catalog commands are held until a qualified
 # adapter lands. No live installation, Cafe, Brew or updater settings change.
 schema_version = 1
+# Paseo updater also protects owned IDs from config/paseo-plugins.toml.
 
 [[component]]
 id = "paseo"

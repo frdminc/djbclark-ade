@@ -86,6 +86,8 @@ jobs:
       # the suite selector would normally skip a changelog-only change.
       - name: Validate changelog fragments
         run: python3 bin/changelog-fold --check
+      - name: Check Paseo plugin manifest
+        run: bin/ade-paseo-plugins check --manifest config/paseo-plugins.toml
 
       # Keep pytest-linux reporting on docs/changelog-only changes so valid ones
       # satisfy required checks without a ruleset edit. context-policy still runs.
