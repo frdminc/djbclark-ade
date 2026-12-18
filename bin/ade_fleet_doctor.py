@@ -326,7 +326,7 @@ def sampler_start_argv(repo, is_mac):
                 or props.get("UnitFileState") not in ("enabled", "enabled-runtime")
                 or props.get("ActiveEnterTimestampMonotonic") != "0"):
             return None
-        return ["systemctl", "--user", "start", timer]
+        return ["systemctl", "--user", "--job-mode=fail", "start", timer]
     except (OSError, ValueError, ade_sched.SchedError):
         return None
 

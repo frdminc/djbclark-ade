@@ -303,7 +303,7 @@ def test_systemd_sampler_repair_is_guarded(monkeypatch, tmp_path, systemd_render
 
     monkeypatch.setattr(doctor, "systemd_properties", properties)
     start = doctor.sampler_start_argv(tmp_path, False)
-    assert start == (["systemctl", "--user", "start", f"{doctor.LABEL}.timer"] if safe else None)
+    assert start == (["systemctl", "--user", "--job-mode=fail", "start", f"{doctor.LABEL}.timer"] if safe else None)
     if safe:
         installed = systemd_render[f"{doctor.LABEL}.timer"]
         installed.write_text("foreign bytes")
