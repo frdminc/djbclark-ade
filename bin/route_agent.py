@@ -6294,14 +6294,16 @@ def main(argv: list[str] | None = None) -> int:
                     repo_name=_repo_slug,
                 )
                 fleet_placements[i] = hp
-                if getattr(hp, "deferred", False):
-                    c.fleet_defer = f"no fleet host can take it now: the caller's host is over its load ceiling ({hp.host_reason})"
-                elif hp.target_host:
-                    wave_host_reserved[hp.target_host] = wave_host_reserved.get(hp.target_host, 0) + 1
-                if req_host not in ("auto", "local") and (req_host != hp.target_host or c.placement is None
-                                                          or c.service.acp_agent == "cursor-cloud" or getattr(hp, "deferred", False)):
+                if req_host not in ("auto", "local") and (
+                    req_host != hp.target_host or hp.host_tier in ("local", "deferred")
+                    or c.placement is None or c.service.acp_agent == "cursor-cloud"
+                ):
                     c.fleet_host_warning = (f"Do not dispatch: requested --host {req_host} ineligible "
                                             f"({hp.host_reason}); repair placement or replan with another host")
+                if getattr(hp, "deferred", False):
+                    c.fleet_defer = f"no fleet host can take it now: the caller's host is over its load ceiling ({hp.host_reason})"
+                elif hp.target_host and not c.fleet_host_warning:
+                    wave_host_reserved[hp.target_host] = wave_host_reserved.get(hp.target_host, 0) + 1
                 if getattr(hp, "constraint_warnings", None):
                     print(
                         f"WARNING: slice {i + 1} ({k}): fallback host {hp.target_host} does not satisfy "
