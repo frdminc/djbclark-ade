@@ -140,7 +140,7 @@ def cli(home: Path, *args: str, group: str = "plugin") -> str:
     env = {**os.environ, "PASEO_HOME": str(home)}
     env.pop("PASEO_HOST", None)
     proc = subprocess.run(
-        ["paseo", group, *args, "--json"],
+        [os.environ.get("ADE_PASEO_BIN", "paseo"), group, *args, "--json"],
         env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=180, check=False,
     )
     if proc.returncode:
@@ -260,9 +260,10 @@ def remote_key(url: str) -> str:
 
 def probe(argv: list[str], *, env: dict | None = None) -> str:
     """Run a bounded read or disposable Git fetch without disclosing command output."""
+    executable = os.environ.get(f"ADE_{argv[0].upper()}_BIN", argv[0])
     try:
         proc = subprocess.run(
-            argv, env=env, stdin=subprocess.DEVNULL, capture_output=True,
+            [executable, *argv[1:]], env=env, stdin=subprocess.DEVNULL, capture_output=True,
             text=True, timeout=30, check=False,
         )
     except (OSError, UnicodeError, subprocess.SubprocessError) as exc:
@@ -461,6 +462,8 @@ def plan(plugin: dict, row: dict, pin_capable: bool) -> tuple[str, list[list[str
     if state == "ok" or not plugin:
         return "none", []
     if not expected["enabled"]:
+        if state == "upstream_binding" and row["actual"]["installed"]:
+            return "removed", [["remove", pid]]
         if row["actual"]["enabled"]:
             return "disabled", [["disable", pid]]
         return "none", []
@@ -667,7 +670,7 @@ def run_host(
                 receipt["mutation_summary"] = [
                     {key: row.get(key) for key in ("id", "action", "detail")}
                     for row in prior.get("plugins", []) if row.get("action") in (
-                        "installed", "migrated", "enabled", "disabled", "failed",
+                        "installed", "migrated", "enabled", "disabled", "removed", "failed",
                     )
                 ]
         preserve_prior = False

@@ -2,6 +2,7 @@
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -128,9 +129,12 @@ def fleet(tmp_path):
     }))
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
-    for name, script in (("paseo", FAKE_PASEO), ("git", FAKE_GIT), ("curl", FAKE_CURL)):
+    executables = {}
+    for name, script in (("paseo", FAKE_PASEO), ("git", FAKE_GIT), ("curl", FAKE_CURL),
+                         ("npm", "raise SystemExit(99)\n")):
         executable = fake_bin / name
-        executable.write_text("#!/usr/bin/env python3\n" + script)
+        executable.write_text(f"#!{sys.executable}\n" + script)
+        executables[f"ADE_{name.upper()}_BIN"] = str(executable)
         executable.chmod(0o755)
     manifest = tmp_path / "plugins.toml"
     manifest.write_text(f'''
@@ -165,7 +169,7 @@ fork = false
 enabled = true
 host_scope = ["mac"]
 ''')
-    env = {**os.environ, "HOME": str(home), "PATH": f"{fake_bin}:{os.environ['PATH']}",
+    env = {**os.environ, **executables, "HOME": str(home),
            "PASEO_HOST": "never-contact-this", "PASEO_HOME": "/never-read-this",
            "FAKE_PLUGIN_HOME": str(paseo_home)}
     return home, paseo_home, manifest, env
@@ -518,3 +522,25 @@ def test_plugin_named_sources_in_flat_and_wrapped_records(fleet, wrapped):
     _, result = run(fleet, "verify")
     assert result["plugins"][0]["state"] == "ok"
     assert result["plugins"][0]["actual"]["url"] == REMOTE
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_off_protected_plugin_with_forbidden_binding_is_removed(fleet, enabled):
+    _, home, manifest, _ = fleet
+    path = home / "config.json"
+    config = json.loads(path.read_text())
+    config["plugins"]["example"]["enabled"] = enabled
+    path.write_text(json.dumps(config))
+    manifest.write_text(manifest.read_text().replace("enabled = true", 'enabled = false\nstate = "off"', 1))
+
+    code, initial = run(fleet, "verify")
+    assert code == 1 and initial["plugins"][0]["state"] == "upstream_binding"
+    code, reconciled = run(fleet, "reconcile")
+    row = reconciled["plugins"][0]
+    assert code == 0 and row["state"] == "ok" and row["action"] == "removed"
+    assert not row["actual"]["installed"]
+    assert ["remove", "example"] in [
+        json.loads(line) for line in (home / "calls").read_text().splitlines()
+    ]
+    assert run(fleet, "verify")[0] == 0
+    assert run(fleet, "check")[0] == 0
