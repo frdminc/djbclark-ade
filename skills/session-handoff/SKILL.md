@@ -99,9 +99,11 @@ read.
    Run it from the source checkout through `uv` so clean seats can use it
    without a hook installation or local PyYAML environment. Substitute the
    absolute checkout path if it lives outside `~/src/djbclark-ade`.
+   `--no-config` keeps a checkout-local `uv.toml` from choosing the PyYAML source
+   (`--no-project` alone does not stop configuration discovery).
    The `read` command needs both `--state-root` and `--dir`.
 
-       uv run --no-project --with pyyaml python \
+       uv run --no-config --no-project --with pyyaml python \
          ~/src/djbclark-ade/claude/hooks/handoff-tools/session_log.py read \
          --state-root ~/.local/state/handoffs \
          --dir ~/.local/state/handoffs/<repo>/<task> \
@@ -251,7 +253,7 @@ freshness-filtered `discover` subcommand instead (#1183):
 
 1. Run:
 
-       uv run --no-project --with pyyaml python \
+       uv run --no-config --no-project --with pyyaml python \
          ~/src/djbclark-ade/claude/hooks/handoff-tools/session_log.py discover \
          --state-root ~/.local/state/handoffs [--max-age-days 7] [--repo-dir <repo>]
 
@@ -278,7 +280,7 @@ freshness-filtered `discover` subcommand instead (#1183):
 Use the helper — it owns caps, sidecar folding, atomicity, git anchoring,
 and pointer bookkeeping so you don't have to get them right by hand:
 
-    uv run --no-project --with pyyaml python \
+    uv run --no-config --no-project --with pyyaml python \
       ~/src/djbclark-ade/claude/hooks/handoff-tools/session_log.py write \
       --state-root ~/.local/state/handoffs
 
