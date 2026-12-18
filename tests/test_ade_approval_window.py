@@ -571,10 +571,22 @@ def test_wire_connection_error_and_unconfirmed_allow():
 
 
 @pytest.mark.parametrize("url", ["https://127.0.0.1:7263/mcp/agents", "http://example.com/mcp/agents", "http://127.0.0.1:7263/mcp",
-                                 "http://127.0.0.1:7263/mcp/agents?callerAgentId=x", "http://10.0.0.5:7263/mcp/agents"])
+                                 "http://127.0.0.1:7263/mcp/agents?callerAgentId=x", "http://10.0.0.5:7263/mcp/agents",
+                                 "ws://127.0.0.1:7263/ws", "http://127.0.0.1:7263", "http://127.0.0.1:7263/",
+                                 "unix:///tmp/paseo.sock#ws"])
 def test_only_the_loopback_agent_route_is_used(url):
+    # Only `http://<loopback>:<port>/mcp/agents` (or a local unix socket) is accepted: a bare http base URL, a
+    # `ws://` URL and a `#ws`-pinned unix URL are refused, so the responder never talks to a route it did not validate.
     with pytest.raises(W.DaemonError):
         W.McpDaemon(url, opener=FakeHttp())
+
+
+@pytest.mark.parametrize("url", ["unix:///tmp/paseo.sock", "unix:///tmp/paseo.sock#mcp"])
+def test_unix_socket_urls_are_accepted_and_drop_the_mcp_pin(url):
+    daemon = W.McpDaemon(url, opener=FakeHttp())
+    assert daemon.url == "unix:///tmp/paseo.sock"
+    assert daemon._client.target.kind == "unix"
+    assert not daemon._client.target.mcp_only
 
 
 def test_wire_end_to_end_sweep(tmp_path):
