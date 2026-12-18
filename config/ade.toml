@@ -338,6 +338,22 @@ access = "cli-only"
 # ui-automation (2026-11-21): Sonnet 5.5 at high; a lead re-plans onto Opus when an attempt fails (an escalation, not a second rank).
 models = { judgment = "opus --effort high", frontier = "claude-mythos-5-2 --effort high", code = "sonnet --effort high", research = "opus --effort high", bulk = "haiku --effort low", mechanical = "haiku --effort low", ui-automation = "sonnet --effort high" }
 
+[[service]]
+name = "claude-mit"
+agent = "claude-mit"
+cli = "Claude Code MIT account (profile claude-mit)"
+good_at = { judgment = 2, code = 13, research = 11, bulk = 32, mechanical = 30, ui-automation = 2 }
+fallback_kinds = ["bulk", "mechanical"]
+billing = "subscription"
+judgment_tier = true
+access = "cli-only"
+measured_only = true
+reserve_floor = 20.0
+note = "MIT Pro subscription profile; exact account binding in config/claude-accounts.toml"
+# Authenticated probes on 2026-12-10 served all three models below. Mythos 5.2 was
+# rejected; Fable 5.2 reported exhausted usage credits, so frontier stays disabled.
+models = { judgment = "claude-opus-5-5 --effort high", code = "claude-sonnet-5-5 --effort high", research = "claude-opus-5-5 --effort high", bulk = "claude-haiku-5-5 --effort low", mechanical = "claude-haiku-5-5 --effort low", ui-automation = "claude-sonnet-5-5 --effort high" }
+
 # The Claude Max plan's monthly API credits (an expiring dollar grant; aiuse labels the pool
 # "omp credits", provider `omp`). The omp executable is retired (2026-11-08); the intended
 # successor is Pi on Anthropic API (`paseo run --provider pi …` once pool acceptance lands),
@@ -692,9 +708,8 @@ spell = { codex = "{id}", opencode-go = "opencode-go/{id}" }
 cascade = 2
 pools = {}
 
-# Mythos 5.2 is the frontier role (operator 2026-12-06): same model as Fable 5.2 without its safeguards, reachable only on a
-# verified account (the default gmail login; `claude-mit` is not verified and is not a routed service). No alias: the
-# `claude` spell uses the full id because a `mythos` CLI alias is unverified.
+# Mythos 5.2 is the frontier role on the verified default Claude account (operator 2026-12-06).
+# The `claude` spell uses the full id because a `mythos` CLI alias is unverified.
 [model_tiers.model.claude-mythos-5-2]
 vendor = "claude"
 display = "Mythos 5.2"

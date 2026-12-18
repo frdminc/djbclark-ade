@@ -989,12 +989,18 @@ def claim_launch(rid: str, *, claim_token: str, holder: str | None = None,
                  allowed_holders: set[str] | frozenset[str] | None = None,
                  peers: set[str] | frozenset[str] | None = None,
                  origin_server_id: str | None = None, target_server_id: str | None = None,
+                 pinned_server_id: str | None = None,
                  now: float | None = None, path: Path | None = None, nats_backend: Any = None) -> dict[str, Any]:
-    """Atomically bind a single owner-authorized launch to active `held` reservation `rid` under local flock or NATS CAS."""
+    """Atomically bind a single owner-authorized launch to active `held` reservation `rid` under local flock or NATS CAS.
+
+    A host-pinned launch requires both stored server IDs to match its verified local server before any change.
+    """
     if not isinstance(claim_token, str) or not claim_token:
         raise ValueError("claim_token must be a non-empty string")
     if not _valid_optional_server_id(origin_server_id) or not _valid_optional_server_id(target_server_id):
         raise ValueError("origin_server_id and target_server_id must be non-empty strings without ':'")
+    if not _valid_optional_server_id(pinned_server_id):
+        raise ValueError("pinned_server_id must be a non-empty string without ':'")
     owners = set(allowed_holders) if allowed_holders is not None else ({holder} if holder else None)
 
     def tx(raw_rows: list[dict[str, Any]], raw_wm: dict[str, float]):
@@ -1020,6 +1026,13 @@ def claim_launch(rid: str, *, claim_token: str, holder: str | None = None,
             raise Refused(f"frontier reservation {rid!r} is held by {row['holder']!r}, not {holder or sorted(owners)!r}")
         if peers is not None and row["pool"] not in peers:
             raise Refused(f"frontier reservation {rid!r} is for pool {row['pool']!r}, not {sorted(peers)}")
+        if pinned_server_id is not None and (
+            row.get("origin_server_id") != pinned_server_id
+            or row.get("target_server_id") != pinned_server_id
+            or origin_server_id not in (None, pinned_server_id)
+            or target_server_id not in (None, pinned_server_id)
+        ):
+            raise Refused(f"frontier reservation {rid!r} is not pinned to local server {pinned_server_id!r}")
         row["launch_claim"] = claim_token
         if origin_server_id:
             row["origin_server_id"] = origin_server_id

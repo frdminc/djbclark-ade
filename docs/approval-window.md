@@ -281,19 +281,54 @@ the daemon, writes no log line, and the hook prints nothing.
 
 ## IV. How it answers (Paseo's interface, read from source on 2026-11-22)
 
-Paseo's loopback Agent MCP route, `POST http://127.0.0.1:7263/mcp/agents` (`daemon.listen` in `~/.paseo/config.json`; stateless
-streamable HTTP, no session; `packages/server/src/server/bootstrap.ts:1537`, open when no daemon password is set, as here):
+Primary route (read from source on 2026-11-22): Paseo's loopback Agent MCP route, `POST http://127.0.0.1:7263/mcp/agents`
+(`daemon.listen` in `~/.paseo/config.json`; stateless streamable HTTP, no session; `packages/server/src/server/bootstrap.ts:1537`,
+open when no daemon password is set):
 
 - `list_pending_permissions` (`packages/server/src/server/agent/tools/paseo-tools.ts:3211`) returns every pending request of every
   agent with the whole request: `name`, `kind`, `title`, `description`, `input`, `detail`, `metadata`.
-- `respond_to_permission` (`paseo-tools.ts:3245`) takes the exact `agentId`, `requestId` and `{behavior: "allow"}`.
+- `respond_to_permission` (`paseo-tools.ts:3245`) takes the exact `agentId`, `requestId` and `{behavior: "allow"}`, and answers
+  `{success: true}`; anything else is an error and nothing counts as approved.
 
 Why not the CLI: `paseo permit ls --json` rows carry only `id`, `agentId`, `name` and `description`
 (`packages/cli/src/commands/permit/ls.ts:8-14, 28-38`). A Claude Bash request has no description, and its command lives in `input`
 and `detail` (`providers/claude/agent.ts:5030-5067`; Paseo does not forward the SDK's decision reason), so the CLI cannot tell
 `rm -rf /` from `ls`. `paseo permit allow AGENT REQUEST` (`permit/allow.ts`) matches request ids by prefix; the MCP tool is exact.
-The responder refuses any daemon URL that is not `http://<loopback>/mcp/agents`, bypasses proxies, and treats any unreadable
-answer as an error with nothing approved.
+
+Fallback for a password-enabled daemon (PR #1277, 2026-12-18; `McpDaemon` in `bin/ade_approval_window.py` now builds the shared
+`PaseoClient` of `bin/ade_paseo_client.py` instead of a bare `McpClient`):
+
+***1.*** **Credential.** The MCP request carries a credential only when `PASEO_PASSWORD` is set (as a bearer header). The token in
+`~/.paseo/local-credential` (path from `PASEO_HOME`; read as a bounded regular file) is never sent over MCP. A daemon with a
+password answers the MCP request with HTTP 401. Only when the credential is a `localCredential` token, the client then falls back
+to the daemon's `/ws` WebSocket (`ws://127.0.0.1:7263/ws`, or the unix socket), where Paseo accepts that token in the `hello`
+frame (`packages/server/src/server/session-admission-auth.ts:23`; the daemon writes the file at start-up, `bootstrap.ts:1674`).
+The token is read by the client and never printed, logged, copied or put in the audit line. A 401 with no `localCredential`,
+or any other MCP failure, is an error: nothing is approved. After the first 401 the client keeps using `/ws` for its lifetime
+(the `watch` loop), so it does not retry MCP on every sweep.
+
+***2.*** **Listing on the `/ws` path.** The WebSocket has no `list_pending_permissions`, so the client pages `fetch_agents_request`
+(`include_background` and `include_archived` both on, cursor-paginated, no 50/200 cap) and reads each agent snapshot's
+`pendingPermissions`, wrapping each as `{agentId, status, request}`; the same `parse_pending` and the same `decide` rules then
+judge it. Known cost, accepted (2026-12-18): this pages through every agent, archived ones included, on every sweep (60 s
+under the launchd job), so it is slower and heavier than the one MCP call. Archived agents are listed so a request left on one is
+still seen; narrowing the listing is possible but is not done.
+
+***3.*** **Answering on the `/ws` path.** The client sends `agent_permission_response` with `{behavior: "allow"}` and waits for the
+`agent_permission_resolved` reply with the same `requestId`. Paseo answers with `{agentId, requestId, resolution}`, where
+`resolution` is the applied `AgentPermissionResponse` (`packages/server/src/server/session.ts`, the `agent_permission_resolved`
+reply after `respondToAgentPermission`; `agent-sdk-types.ts` `AgentPermissionResponse`). The allow is confirmed only when
+`agentId` matches (or is absent) **and** `resolution.behavior` equals the `behavior` sent (2026-12-18); a reply with another
+outcome, a missing or malformed `resolution`, or no reply before the timeout raises an error and the request is not counted as
+allowed (`ade_paseo_client.WsClient.respond_to_permission`). A daemon that omits `resolution` would therefore never confirm: that
+fails closed, and is a limit of the reply shape rather than a check that can be done another way.
+
+***4.*** **Accepted URLs.** `McpDaemon` accepts `http://<loopback>:<port>/mcp/agents` (the default) or a local unix socket
+(`unix:///path`). A `#mcp` pin on a unix URL is accepted and dropped (2026-12-18), because the client needs both transports for the
+fallback; a `#ws` pin, a `ws://` URL, a bare `http://<loopback>:<port>` and any other path, scheme, query, fragment, embedded
+credential or non-loopback host are refused with `DaemonError` before any request is made (`parse_daemon_url`; the checks are in
+`tests/test_ade_approval_window.py::test_only_the_loopback_agent_route_is_used` and `test_unix_socket_urls_are_accepted_and_drop_the_mcp_pin`).
+The responder bypasses proxies and treats any unreadable answer as an error with nothing approved.
 
 ```sh
 bin/ade-approval-window status [--json]            # exit 0 open, 1 closed; never contacts the daemon
