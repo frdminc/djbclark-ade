@@ -4,7 +4,7 @@
     ade-new-worktree --repo NAME_OR_PATH --name SLUG [--branch BRANCH]
                      [--issue N [--allow-duplicate]]
                      [--owner-agent ID | --ownerless] [--root DIR]
-                     [--no-node-deps] [--claims-bin PATH] [--gh-bin PATH]
+                     [--node-deps] [--claims-bin PATH] [--gh-bin PATH]
 
 A lead once typed `git worktree add -b X PATH origin/main` into a repo whose default is `master`
 (the docs showed a literal `origin/master`, so the example was copied and edited by guess). This
@@ -26,22 +26,20 @@ tool resolves the base instead of guessing it:
      names another owner; a bare session id or `ADE_CLAIM_ID` becomes `--owner-session`, a Paseo id `--owner-agent`; `--ownerless` (a lead that binds the worker later with `ade_claims.py bind-owner`) records
      none and prints the exact bind-owner line. No resolvable identity and neither flag: refusal, exit 2, before anything is created
      (a claim with no owner makes the creator's first `git-commit-own` refuse, 2026-12-05);
-  5. node dependencies (2026-12-18; fail soft, never changes the exit code): when the worktree has a `package-lock.json`
-     (a fresh worktree has no `node_modules`, so a pre-commit hook whose prettier plugins load from the repo's
-     `package.json` failed its first commit with "Cannot find package 'prettier-plugin-toml'"), `npm` is on PATH and
-     `--no-node-deps` is absent: if the source checkout (the one --repo names) has a `node_modules` directory and a
-     `package-lock.json` byte-identical to the worktree's, `<wt>/node_modules` becomes a symlink to it (fast, no network),
-     but only when `git check-ignore` says the symlink is ignored: a `.gitignore` pattern `node_modules/` (trailing slash)
-     matches a directory and NOT a symlink, so the symlink would show as untracked and be swept up by a careless
-     `git add -A`; in that case the symlink is removed again and `npm ci` runs instead (a real directory is covered by
-     both patterns; no shared `.git/info/exclude` is edited). Otherwise `npm ci --prefix <wt> --ignore-scripts --no-audit
-     --no-fund` runs in the worktree (argv list, stdin closed, 600 s timeout, no prompts). `--ignore-scripts` because this
-     runs unasked on every new worktree, possibly of a third-party repo: dependency lifecycle scripts are not executed
-     (run `npm rebuild` by hand when a package needs a postinstall). An npm failure, timeout or a failed link is a warning
-     on stderr and `"action": "failed"` in the JSON; the worktree stays.
+  5. node dependencies (2026-12-18, reworked after review): never installed by default (`docs/paseo-workspace-setup.md`: no
+     heavy install at worktree creation, outside bgrun and load-watch). When the worktree has a `package-lock.json`, the JSON
+     says so: "node_deps" {"action": "missing", "detail", "command": "npm ci --ignore-scripts --prefix <wt>"} and the command is
+     printed on stderr. `node_modules` is never shared or symlinked (an `npm ci` in a linked worktree emptied the primary
+     checkout's). `--node-deps` opts in: `npm ci --ignore-scripts --no-audit --no-fund --prefix <wt>` runs in the NEW worktree
+     only, in its own process group (the whole group is killed after 600 s), stdin closed, with an allowlisted environment (PATH,
+     HOME, locale, TMPDIR; no tokens, no `npm_config_*`, no `GIT_*`). `--ignore-scripts` alone does NOT make an install inert: npm
+     runs `prepare` scripts of git dependencies, and a repo `.npmrc` can name programs to run (`git=./evil.sh`). So it refuses,
+     with "action": "refused", a "reason" and exit 6, when (a) the worktree has a `.npmrc`, or (b) the lockfile is unreadable or any
+     dependency is not a plain `https://registry.npmjs.org/` tarball (git, file, link/workspace, http or other-URL specs).
+     An npm failure or timeout is "action": "failed", exit 6. Nothing is removed: the worktree and claim stay.
   6. print one JSON line: {"path", "branch", "base", "base_sha", "claim_id", "repo", "node_deps"} (plus "issue" when --issue is
-     given). "node_deps" is {"action": "linked" | "npm-ci" | "skipped" | "failed", "detail": "..."}; skipped covers
-     `--no-node-deps`, no package-lock.json, `npm not found` and an existing node_modules.
+     given). "node_deps" is {"action": "skipped" | "missing" | "npm-ci" | "refused" | "failed", "detail": "..."} ("missing" also
+     carries "command", "refused" a "reason": repo-npmrc | non-registry-dependency | lockfile-unreadable | npm-not-found).
 
 --issue N checks local/remote branches (after fetch) and open GitHub PRs (when origin is on github.com) for
 existing work mentioning issue N, refusing with exit 2 before creating anything unless --allow-duplicate is passed.
@@ -51,9 +49,9 @@ environment of every child git and of the claim call.
 --claims-bin replaces bin/ade_claims.py (tests). Network git runs with GIT_TERMINAL_PROMPT=0.
 A worktree whose claim (or add) then fails or times out is kept and named in the error, never deleted.
 
-exit codes (unchanged by the node-deps step): 0 done; 2 usage/preflight refusal or no resolvable base (nothing created); 3 fetch or
+exit codes 0 done; 2 usage/preflight refusal or no resolvable base (nothing created); 3 fetch or
 ls-remote failed or timed out (a failed lookup never falls back to a possibly stale local origin/HEAD); 4 `git worktree add` failed or timed out (a partial worktree may
-remain); 5 worktree created but the claim failed or timed out.
+remain); 5 worktree created but the claim failed or timed out; 6 `--node-deps` was refused or failed (the worktree, claim and full JSON, with the reason, are still printed).
 """
 from __future__ import annotations
 
@@ -63,6 +61,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 from contextlib import ExitStack, contextmanager
@@ -73,6 +72,9 @@ NET_TIMEOUT = 120
 ADD_TIMEOUT = 900
 GH_TIMEOUT = 30
 NPM_TIMEOUT = 600
+NPM_REGISTRY_PREFIX = "https://registry.npmjs.org/"
+NPM_ENV_KEEP = ("PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TERM")
+EXIT_NODE_DEPS = 6
 GH_PR_LIMIT = 1000
 MAX_ISSUE_DIGITS = 10
 SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
@@ -484,55 +486,99 @@ def claim(path: Path, claims_bin: str, owner_flags: list[str], branch: str, issu
     return Path(out[-1].strip()).stem if out else ""
 
 
-def _node_deps_failed(detail: str) -> dict:
-    print(f"ade-new-worktree: warning: node dependencies not installed: {detail}", file=sys.stderr)
-    return {"action": "failed", "detail": detail}
-
-
-def node_deps(wt: Path, main: Path, *, skip: bool) -> dict:
-    """Make a fresh worktree's `node_modules` usable. Never raises: {"action": linked|npm-ci|skipped|failed, "detail"}."""
-    if skip:
-        return {"action": "skipped", "detail": "--no-node-deps"}
-    lock = wt / "package-lock.json"
-    if not lock.is_file():
-        return {"action": "skipped", "detail": "no package-lock.json"}
-    npm = shutil.which("npm")
-    if not npm:
-        return {"action": "skipped", "detail": "npm not found"}
-    link = wt / "node_modules"
-    if link.exists() or link.is_symlink():
-        return {"action": "skipped", "detail": "node_modules already present in the worktree"}
-    note = ""
-    src_nm, src_lock = main / "node_modules", main / "package-lock.json"
+def lockfile_problem(lock: Path) -> tuple[str, str] | None:
+    """Why `npm ci` on this lockfile is not safe to run unasked, else None: unreadable, or a dependency that is not a plain
+    registry tarball (git, file, link/workspace, http or other-URL specs run code or leave the registry): (reason, detail)."""
     try:
-        shareable = src_nm.is_dir() and src_lock.is_file() and src_lock.read_bytes() == lock.read_bytes()
-    except OSError:
-        shareable = False
-    if shareable:
+        data = json.loads(lock.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        return "lockfile-unreadable", f"package-lock.json is unreadable ({type(e).__name__})"
+    if not isinstance(data, dict):
+        return "lockfile-unreadable", "package-lock.json is not a JSON object"
+    bad: list[str] = []
+
+    def check(name: str, node: object, legacy: bool) -> None:
+        if not isinstance(node, dict):
+            return
+        resolved, version = node.get("resolved"), node.get("version")
+        if node.get("link"):
+            bad.append(f"{name} (link/workspace)")
+        elif isinstance(resolved, str) and not resolved.startswith(NPM_REGISTRY_PREFIX):
+            bad.append(f"{name} ({resolved[:80]})")
+        elif legacy and isinstance(version, str) and re.search(r"[:/]", version):
+            bad.append(f"{name} ({version[:80]})")
+        elif resolved is not None and not isinstance(resolved, str):
+            bad.append(f"{name} (non-string resolved)")
+        if legacy:
+            for k, v in (node.get("dependencies") or {}).items():
+                check(f"{name}>{k}", v, True)
+
+    pk = data.get("packages")
+    if isinstance(pk, dict):
+        for k, v in pk.items():
+            if k:  # "" is the root project
+                check(k, v, False)
+    deps = data.get("dependencies")
+    if isinstance(deps, dict):
+        for k, v in deps.items():
+            check(k, v, True)
+    if bad:
+        return "non-registry-dependency", (f"{len(bad)} dependenc{'y is' if len(bad) == 1 else 'ies are'} not a registry tarball: "
+                                           + ", ".join(bad[:3]))
+    return None
+
+
+def npm_env() -> dict[str, str]:
+    env = {k: os.environ[k] for k in NPM_ENV_KEEP if k in os.environ}
+    env["npm_config_update_notifier"] = "false"
+    return env
+
+
+def node_deps(wt: Path, *, install: bool) -> dict:
+    """The node-deps step. Never raises. Default: report only. install=True (--node-deps): `npm ci` in the new worktree."""
+    try:
+        lock = wt / "package-lock.json"
+        if not lock.is_file():
+            return {"action": "skipped", "detail": "no package-lock.json"}
+        if (wt / "node_modules").exists() or (wt / "node_modules").is_symlink():
+            return {"action": "skipped", "detail": "node_modules already present in the worktree"}
+        cmd = f"npm ci --ignore-scripts --prefix {wt}"
+        if not install:
+            print(f"ade-new-worktree: {wt} has a package-lock.json but no node_modules; to install (opt-in, review the "
+                  f"lockfile first): {cmd}   (or rerun with --node-deps)", file=sys.stderr)
+            return {"action": "missing", "detail": "package-lock.json present, node_modules not installed (installs are opt-in: --node-deps)",
+                    "command": cmd}
+        if os.path.lexists(wt / ".npmrc"):
+            return _node_deps_stop("refused", "repo-npmrc", "the worktree has a .npmrc: npm reads it as project config and it can name "
+                                   "programs to run (git=...); inspect it, then run the command by hand if you trust it", cmd)
+        if (problem := lockfile_problem(lock)):
+            return _node_deps_stop("refused", problem[0], problem[1] + "; npm runs prepare scripts of git dependencies "
+                                   "even with --ignore-scripts; inspect, then run the command by hand if you trust it", cmd)
+        npm = shutil.which("npm")
+        if not npm:
+            return _node_deps_stop("refused", "npm-not-found", "npm not found on PATH", cmd)
+        argv = [npm, "ci", "--ignore-scripts", "--no-audit", "--no-fund", "--prefix", str(wt)]
+        proc = subprocess.Popen(argv, cwd=wt, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, errors="replace", env=npm_env(), start_new_session=True)
         try:
-            link.symlink_to(src_nm.resolve(), target_is_directory=True)
-            ign = git(wt, "check-ignore", "-q", "node_modules")
-        except (OSError, subprocess.TimeoutExpired) as e:
-            link.unlink(missing_ok=True)
-            return _node_deps_failed(f"could not link node_modules from {src_nm}: {e}")
-        if ign.returncode == 0:
-            return {"action": "linked", "detail": f"node_modules -> {src_nm.resolve()} (package-lock.json identical)"}
-        link.unlink(missing_ok=True)
-        note = ("; the symlink would not be ignored by git (a `node_modules/` pattern does not match a symlink), "
-                "so npm ci ran instead of linking")
-    cmd = [npm, "ci", "--prefix", str(wt), "--ignore-scripts", "--no-audit", "--no-fund"]
-    env = {**clean_env(), "npm_config_update_notifier": "false"}
-    try:
-        r = subprocess.run(cmd, cwd=wt, check=False, capture_output=True, text=True, stdin=subprocess.DEVNULL,
-                           timeout=NPM_TIMEOUT, env=env)
-    except subprocess.TimeoutExpired:
-        return _node_deps_failed(f"npm ci timed out after {NPM_TIMEOUT}s{note}; run `npm ci --prefix {wt}` by hand")
-    except OSError as e:
-        return _node_deps_failed(f"could not run npm: {e}{note}")
-    if r.returncode != 0:
-        tail = (r.stderr or r.stdout).strip()[-300:]
-        return _node_deps_failed(f"npm ci failed (rc={r.returncode}): {tail}{note}; run `npm ci --prefix {wt}` by hand")
-    return {"action": "npm-ci", "detail": f"npm ci --ignore-scripts in {wt}{note}"}
+            out, err = proc.communicate(timeout=NPM_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)  # npm's nested npm and git children too
+            except OSError:
+                pass
+            proc.communicate()
+            return _node_deps_stop("failed", "timeout", f"npm ci timed out after {NPM_TIMEOUT}s and its process group was killed", cmd)
+        if proc.returncode != 0:
+            return _node_deps_stop("failed", "npm-ci-failed", f"npm ci failed (rc={proc.returncode}): {(err or out).strip()[-300:]}", cmd)
+        return {"action": "npm-ci", "detail": f"npm ci --ignore-scripts in {wt}"}
+    except Exception as e:  # after the claim the contract is JSON, never a traceback
+        return _node_deps_stop("failed", "error", f"{type(e).__name__}: {e}"[:300], f"npm ci --ignore-scripts --prefix {wt}")
+
+
+def _node_deps_stop(action: str, reason: str, detail: str, cmd: str) -> dict:
+    print(f"ade-new-worktree: --node-deps {action} ({reason}): {detail}", file=sys.stderr)
+    return {"action": action, "reason": reason, "detail": detail, "command": cmd}
 
 
 def run(a: argparse.Namespace) -> dict:
@@ -610,7 +656,7 @@ def run(a: argparse.Namespace) -> dict:
         print(f"ade-new-worktree: claim {cid} has no owner; bind it before the first commit: python3 -I "
               f"{HERE / 'ade_claims.py'} bind-owner --id {cid} --owner-agent <agent id>", file=sys.stderr)
     res = {"path": str(wt), "branch": branch, "base": base, "base_sha": sha, "claim_id": cid, "repo": str(main),
-           "node_deps": node_deps(wt, main, skip=a.no_node_deps)}
+           "node_deps": node_deps(wt, install=a.node_deps)}
     if issue is not None:
         res["issue"] = issue
     return res
@@ -627,8 +673,8 @@ def main(argv: list[str] | None = None) -> int:
     g = ap.add_mutually_exclusive_group()
     g.add_argument("--ownerless", action="store_true", help="claim with no owner; bind it later (default: the caller's guard identity)")
     g.add_argument("--owner-agent", help="agent id that owns the claim (default: the caller's guard identity)")
-    ap.add_argument("--no-node-deps", action="store_true",
-                    help="skip the node_modules step (symlink to the source checkout's, else `npm ci`) for a worktree with a package-lock.json")
+    ap.add_argument("--node-deps", action="store_true",
+                    help="opt in: run `npm ci --ignore-scripts` in the new worktree (refused with exit 6 for a repo .npmrc or a non-registry dependency)")
     ap.add_argument("--root", help="directory for the worktree (default ~/src)")
     ap.add_argument("--claims-bin", help="ade_claims.py replacement (default: bin/ade_claims.py next to this tool)")
     ap.add_argument("--gh-bin", help="gh CLI replacement (tests; default: gh)")
@@ -639,7 +685,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ade-new-worktree: {e}", file=sys.stderr)
         return e.rc
     print(json.dumps(out, sort_keys=True))
-    return 0
+    return EXIT_NODE_DEPS if out.get("node_deps", {}).get("action") in ("refused", "failed") else 0
 
 
 if __name__ == "__main__":
