@@ -1709,11 +1709,18 @@ class TestCodexEverydayKinds(unittest.TestCase):
         self.assertEqual(r.route("code", quota=only).service.name, "codex")   # r13 beats cursor r20
 
     def test_everyday_wave_stops_at_the_subscription_floor(self):
-        quota = self.drained(codex={"remaining": 40.0, "windows": {"5h": 40.0}})
+        quota = self.drained(codex={"remaining": 39.0, "windows": {"5h": 39.0}})
         with mock.patch.object(r, "kind_rows", return_value=[]):
             rows = r.plan(["code"] * 4, quota=quota)
         self.assertEqual([choice.service.name if choice else None for _, choice in rows],
                          ["codex", "codex", None, None])
+
+    def test_everyday_wave_does_not_infer_a_debit_from_frontier_config(self):
+        quota = self.drained(codex={"remaining": 23.0})
+        with mock.patch.object(r, "base_floors", return_value={"codex:frontier": 60.0}), \
+                mock.patch.object(r, "kind_rows", return_value=[]):
+            rows = r.plan(["code"] * 3, quota=quota)
+        self.assertEqual([choice.service.name for _, choice in rows], ["codex"] * 3)
 
     def test_a_wave_can_put_multiple_everyday_slices_on_codex(self):
         q = self.drained(codex={"remaining": 100.0})

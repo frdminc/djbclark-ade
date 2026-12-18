@@ -249,8 +249,6 @@ def test_plan_without_a_ledger_argument_is_unchanged(closed_gate):
 
 @pytest.fixture
 def cli(closed_gate, path, monkeypatch):
-    # Reconciliation tests isolate accounting from the production frontier floor.
-    monkeypatch.setattr(r, "frontier_gate", lambda: {**r.ade_gates.FRONTIER_DEFAULTS, "frontier2_min_left": 0.0})
     monkeypatch.setenv("ADE_FRONTIER_RESERVATIONS", str(path))
     monkeypatch.setenv("ADE_ROUTE_ADJUST_DIR", str(path.parent / "adjust"))
     monkeypatch.setenv("PASEO_AGENT_ID", "ME")
@@ -293,7 +291,14 @@ def test_sequential_reserves_stop_at_the_floor(cli, monkeypatch):
     monkeypatch.setattr(r, "kind_rows", lambda *a, **kw: [])
     cli.state["quota"] = dict(IDLE, codex={"remaining": 65.0})
     args = ("reserve", "--kinds", "frontier", "--pool", "codex", "--estimate", "2")
-    assert [cli(*args, "--holder", str(i))[0] for i in range(4)] == [0, 0, 75, 75]
+    assert [cli(*args, "--holder", str(i))[0] for i in range(4)] == [0, 0, 0, 75]
+
+
+def test_default_astra_estimate_is_admitted_at_full_quota(cli, monkeypatch):
+    monkeypatch.setattr(r, "kind_rows", lambda *a, **kw: [])
+    rc, out, err = cli("reserve", "--kinds", "frontier", "--pool", "codex", "--json")
+    assert rc == 0, err
+    assert json.loads(out)["estimate_pct"] == 60.0
 
 
 def test_override_accounts_for_a_settling_estimate(cli, tmp_path, monkeypatch):
@@ -301,13 +306,13 @@ def test_override_accounts_for_a_settling_estimate(cli, tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setattr(r, "kind_rows", lambda *a, **kw: [])
     cli.state["quota"] = dict(IDLE, codex={"remaining": 80.0, "age_s": 30.0, "age_own": True})
-    args = ("reserve", "--kinds", "frontier", "--pool", "codex")
-    rc, row, err = cli(*args, "--estimate", "20")
+    args = ("reserve", "--kinds", "frontier", "--pool", "codex", "--repo", "tendcf")
+    rc, row, err = cli(*args, "--estimate", "25")
     assert rc == 0, err
     assert cli("release", row.strip())[0] == 0
     assert cli(*args, "--estimate", "10")[0] == 75
     assert cli(*args, "--estimate", "10", "--operator-override", "Operator approved")[0] == 0
-    assert cli(*args, "--estimate", "10", "--operator-override", "Operator approved")[0] == 75
+    assert cli(*args, "--estimate", "50", "--operator-override", "Operator approved")[0] == 75
 
 
 def test_override_audits_after_reservation_admission_and_rolls_back_on_failure(path):
@@ -944,7 +949,7 @@ def test_unreserved_frontier_slice_model_blocks_shared_pool_peers_and_covered_co
 
 def test_unreserved_consumer_subtracts_headroom_even_when_slot_cap_has_room(cli, monkeypatch):
     monkeypatch.setattr(r, "kind_rows", lambda *a, **kw: [])
-    gate = {**r.ade_gates.FRONTIER_DEFAULTS, "frontier1_window_min_left": 0.0}
+    gate = {**r.ade_gates.FRONTIER_DEFAULTS, "frontier1_window_min_left": 15.0}
     with mock.patch.object(r, "frontier_gate", return_value=gate):
         # claude has 25% remaining; 1 unreserved fable subtracts 8% -> 17% left; requesting 20% must fail headroom!
         cli.state["quota"] = dict(IDLE, claude={"remaining": 25.0, "sublimits": {"fable": 80.0},
