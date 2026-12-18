@@ -65,7 +65,7 @@ djbclark-ade `AGENTS.md`). Where the upstream text below disagrees, these win.
    labels and the delivery footer apply. Use `herdr agent start` only when the
    operator asks for it by name, and never in a workspace another writer holds,
    in a claimed worktree you do not own, or in a shared checkout (`~/src/<repo>`).
-4. **Builds and tests in a pane** still go through `~/ops/site-private-djbclark/bin/bgrun`
+4. **Builds and tests in a pane** still go through `~/.local/bin/bgrun`
    (after `load-watch ci decide`): `pane run` is not a way around it.
 
 """

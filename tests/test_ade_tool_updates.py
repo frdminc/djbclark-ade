@@ -412,6 +412,8 @@ def test_dropin_40_claude_plugins_never_passes_yes_and_skips_local_marketplaces(
 def test_dropin_50_codex_uses_positive_standalone_allowlist_and_skips_forks_and_npm(tmp_path: Path, monkeypatch, capsys) -> None:
     monkeypatch.setenv("ADE_FORKS_TOML", str(FORKS_TOML))
     monkeypatch.setenv("ADE_DRY_RUN", "0")
+    monkeypatch.setenv("ADE_UPDATE_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.delenv("ADE_CODEX_REFRESH_ONLY", raising=False)
     standalone = tmp_path / "standalone"
     real_standalone = standalone / "current" / "bin" / "codex"
     real_standalone.parent.mkdir(parents=True)
@@ -439,6 +441,203 @@ def test_dropin_50_codex_uses_positive_standalone_allowlist_and_skips_forks_and_
     assert "SKIPPED codex-cli" in out
     assert [str(fork_bin), "plugin", "marketplace", "upgrade"] in calls
     assert not any("install.sh" in " ".join(c) for c in calls)
+
+
+@pytest.fixture
+def codex_update(tmp_path, monkeypatch):
+    monkeypatch.setenv("ADE_FORKS_TOML", str(FORKS_TOML))
+    monkeypatch.setenv("ADE_DRY_RUN", "0")
+    monkeypatch.setenv("ADE_UPDATE_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.delenv("ADE_CODEX_REFRESH_ONLY", raising=False)
+    monkeypatch.setenv("PASEO_HOST", "remote.example:7263")
+    monkeypatch.setenv("PASEO_HOME", "/local/paseo")
+    mod = _load_script_module("dropin_50_codex_refresh", DROPIN_DIR / "50-codex")
+    monkeypatch.setattr(mod, "is_standalone_codex", lambda _: True)
+    monkeypatch.setattr(mod.shutil, "which", lambda name: f"/bin/{name}")
+    return mod, tmp_path / "state" / "codex-catalog-refresh-needed.json"
+
+
+def codex_diagnostic(detail, provider="codex"):
+    return json.dumps({"provider": provider, "diagnostic": detail})
+
+
+@pytest.mark.parametrize(
+    "stdout, refresh_rc, expected_reason, summary",
+    [
+        (codex_diagnostic("Codex\r\n  Models: 9\r\n  Status: Ready\r\n"), 0, None, ""),
+        (codex_diagnostic("  Models: 9\n  Status: Error: discovery failed " + "x" * 500 + "\n  Error: runtime"),
+         0, "nonempty", "Status: Error: discovery failed"),
+        (codex_diagnostic("  Models: 9\n  Status: Ready\n  Models: 0\n  Status: Ready"), 0, "nonempty", "Models: 0"),
+        (codex_diagnostic("  Models: —\n  Status: Unavailable"), 0, "nonempty", "Status: Unavailable, Models: —"),
+        (codex_diagnostic("  Models: —\n  Status: Loading"), 0, "nonempty", "Status: Loading, Models: —"),
+        ("{invalid", 0, "invalid diagnostic JSON", "line 1 column"),
+        ("[]", 0, "diagnostic JSON is not an object", ""),
+        (codex_diagnostic("", "claude"), 0, "provider mismatch", "expected codex"),
+        (codex_diagnostic(None), 0, "invalid diagnostic text", ""),
+        ("", 1, "diagnostic exited 1", "daemon unreachable"),
+        ("", 124, "timed out after 110s", ""),
+    ],
+)
+def test_dropin_50_codex_refreshes_local_catalog_after_install(
+    codex_update, monkeypatch, capsys, stdout, refresh_rc, expected_reason, summary,
+) -> None:
+    mod, state = codex_update
+    calls = []
+
+    def run(argv, *, env=None, timeout, **kw):
+        calls.append(argv)
+        if argv[0] == "/bin/curl":
+            return _cp(stdout="installer", rc=0)
+        if argv[0] == "/bin/sh":
+            return _cp()
+        if argv[0] == "/bin/paseo":
+            assert "PASEO_HOST" not in env
+            assert env["PASEO_HOME"] == "/local/paseo"
+            assert timeout == 110
+            return _cp(stdout=stdout, stderr="daemon unreachable" if refresh_rc else "", rc=refresh_rc)
+        return _cp()
+
+    monkeypatch.setattr(mod, "run", run)
+    assert mod.main() == int(expected_reason is not None)
+    assert calls == [
+        ["/bin/curl", "-fsSL", mod.CODEX_INSTALL_URL],
+        ["/bin/sh", "-s"],
+        ["/bin/paseo", "provider", "diagnostic", "codex", "--json"],
+        ["/bin/codex", "plugin", "marketplace", "upgrade"],
+    ]
+    out = capsys.readouterr().out
+    if expected_reason is None:
+        assert "UPDATED codex-catalog" in out
+        assert not state.exists()
+        return
+    line, = [line for line in out.splitlines() if line.startswith("FAILED codex-catalog")]
+    assert "refresh-needed:" in line and expected_reason in line and summary in line
+    assert len(line) < 470
+    if "discovery failed" in stdout:
+        assert "Error: runtime" in line
+    record = json.loads(state.read_text())
+    assert set(record) == {"paseo_home", "codex_bin", "reason", "updated_at"}
+    assert record["paseo_home"] == "/local/paseo"
+    assert record["codex_bin"] == "/bin/codex"
+    assert expected_reason in record["reason"]
+    assert record["updated_at"].endswith("+00:00")
+    assert "discovery failed" not in record["reason"]
+    assert "daemon unreachable" not in record["reason"]
+    assert state.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize(
+    "case, pending, expected_calls, expected_rc",
+    [
+        ("refresh-only", True, ["paseo"], 0),
+        ("refresh-only", False, ["paseo"], 0),
+        ("no-codex", True, ["paseo"], 0),
+        ("protected", True, ["paseo"], 0),
+        ("non-standalone", True, ["paseo", "codex"], 0),
+        ("no-curl", True, ["paseo", "codex"], 1),
+        ("download-failure", True, ["curl", "paseo", "codex"], 1),
+        ("download-failure", False, ["curl", "codex"], 1),
+        ("installer-failure", True, ["curl", "sh", "paseo", "codex"], 1),
+        ("installer-failure", False, ["curl", "sh", "codex"], 1),
+        ("no-paseo", False, ["curl", "sh", "codex"], 1),
+        ("no-paseo", True, ["curl", "sh", "codex"], 1),
+        ("dry-run", False, [], 0),
+        ("dry-run", True, [], 0),
+    ],
+)
+def test_dropin_50_codex_recovers_pending_refresh(
+    codex_update, monkeypatch, capsys, case, pending, expected_calls, expected_rc,
+) -> None:
+    mod, state = codex_update
+    if pending:
+        mod.save_pending(state, "/previous/paseo", "/previous/codex", "older failure")
+        saved = state.read_bytes()
+    if case == "refresh-only":
+        monkeypatch.setenv("ADE_CODEX_REFRESH_ONLY", "1")
+        monkeypatch.setenv("ADE_FORKS_TOML", "/not-used-in-refresh-only")
+    elif case == "dry-run":
+        monkeypatch.setattr(mod, "DRY_RUN", True)
+    elif case == "non-standalone":
+        monkeypatch.setattr(mod, "is_standalone_codex", lambda _: False)
+    elif case == "protected":
+        monkeypatch.setattr(mod.ade_fork_guard, "is_protected_app", lambda *_: (True, "protected"))
+    missing = {"no-codex": "codex", "no-curl": "curl", "no-paseo": "paseo"}.get(case)
+    monkeypatch.setattr(mod.shutil, "which", lambda name: None if name == missing else f"/bin/{name}")
+    calls = []
+
+    def run(argv, **kwargs):
+        name = Path(argv[0]).name
+        calls.append(name)
+        if name == "curl":
+            return _cp(stdout="installer", rc=int(case == "download-failure"))
+        if name == "sh":
+            return _cp(rc=int(case == "installer-failure"))
+        if name == "paseo":
+            assert kwargs["env"]["PASEO_HOME"] == ("/previous/paseo" if pending else "/local/paseo")
+            assert "PASEO_HOST" not in kwargs["env"]
+            return _cp(stdout=codex_diagnostic("  Models: 1\n  Status: Ready"))
+        return _cp()
+
+    monkeypatch.setattr(mod, "run", run)
+    assert mod.main() == expected_rc
+    assert calls == expected_calls
+    out = capsys.readouterr().out
+    if case == "no-paseo":
+        assert "SKIPPED codex-catalog (paseo not on PATH)" in out
+        assert "FAILED codex-catalog (refresh-needed: paseo not on PATH)" in out
+        assert json.loads(state.read_text())["reason"] == "paseo not on PATH"
+    elif case == "dry-run":
+        assert "WOULD_UPDATE codex-catalog" in out
+        if pending:
+            assert state.read_bytes() == saved
+        else:
+            assert not state.exists()
+    else:
+        assert not state.exists()
+
+
+def test_dropin_50_codex_preserves_pending_on_replace_failure(codex_update, monkeypatch, capsys) -> None:
+    mod, state = codex_update
+    mod.save_pending(state, "/local/paseo", "/bin/codex", "older failure")
+    saved = state.read_bytes()
+    monkeypatch.setenv("ADE_CODEX_REFRESH_ONLY", "1")
+    monkeypatch.setattr(mod, "run", lambda *_, **kw: _cp(rc=1))
+
+    def fail_replace(source, target):
+        assert source.parent == target.parent == state.parent
+        raise OSError(5, "replace failed")
+
+    monkeypatch.setattr(mod.os, "replace", fail_replace)
+    assert mod.main() == 1
+    assert "could not save refresh-needed state" in capsys.readouterr().out
+    assert state.read_bytes() == saved
+    assert list(state.parent.iterdir()) == [state]
+
+
+def test_dropin_50_codex_refuses_unreadable_pending_record(codex_update, monkeypatch, capsys) -> None:
+    mod, state = codex_update
+    state.parent.mkdir()
+    state.write_text('{"paseo_home": "relative"}')
+    monkeypatch.setattr(mod, "run", lambda *_, **kw: pytest.fail("unexpected subprocess"))
+    assert mod.main() == 1
+    assert "cannot read refresh-needed state" in capsys.readouterr().out
+    assert state.read_text() == '{"paseo_home": "relative"}'
+
+
+def test_dropin_50_codex_reports_pending_clear_failure(codex_update, monkeypatch, capsys) -> None:
+    mod, state = codex_update
+    mod.save_pending(state, "/local/paseo", "/bin/codex", "older failure")
+    monkeypatch.setenv("ADE_CODEX_REFRESH_ONLY", "1")
+    monkeypatch.setattr(mod, "run", lambda *_, **kw: _cp(stdout=codex_diagnostic("  Models: 1\n  Status: Ready")))
+
+    def fail_unlink(path, *, missing_ok=False):
+        assert path == state and missing_ok
+        raise OSError(5, "unlink failed")
+
+    monkeypatch.setattr(Path, "unlink", fail_unlink)
+    assert mod.main() == 1
+    assert "could not clear refresh-needed state" in capsys.readouterr().out
+    assert state.is_file()
 
 
 def test_runner_skips_when_host_updater_lock_is_held(tmp_path: Path) -> None:

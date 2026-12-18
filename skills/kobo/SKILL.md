@@ -61,6 +61,6 @@ Companion repository for prior art, QA harness (`qa/Justfile`), and Paseo e-ink 
 
 ## 5. ADE Build, Port & Device QA Discipline
 
-1. **Builds & tests:** Run local checks through `~/ops/site-private-djbclark/bin/bgrun` (`load-watch ci decide` first); run heavy container/cross-compile builds on CI.
+1. **Builds & tests:** Run local checks through `~/.local/bin/bgrun` (`load-watch ci decide` first); run heavy container/cross-compile builds on CI.
 2. **Ports & Paseo scripts:** Register persistent ports or `ephemeral_processes` patterns in `~/ops/site-public-djbclark/registry/ports.yml`. Follow `~/src/djbclark-ade/docs/paseo-workspace-setup.md` (on-demand `type: "service"` scripts on `${HOST:-127.0.0.1}:${PASEO_PORT}` only; never `worktree.setup`, `worktree.teardown`, or `worktree.terminals`). When binding `127.0.0.1:${PASEO_PORT}`, expose it to the Kobo only over `ssh -N -R 127.0.0.1:<kobo-port>:127.0.0.1:${PASEO_PORT} root@<kobo-ip>`, Tailscale Serve, or an authenticated LAN proxy.
 3. **Device QA protocol:** Follow `~/src/djbclark-ade/docs/qa-harness.md` (`qa/README.md`, `qa/SETUP.md`, `qa/Justfile` with explicit `<target>`), announce hardware use with `🚨📱🚨 USING — <host> — <why> — ~N min`, and include the full 4-field Paseo designation + interaction venue on HITL turns.

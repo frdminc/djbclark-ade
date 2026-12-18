@@ -1,0 +1,2 @@
+### Changed
+- `config/fork-picks.toml`: carries `frdminc/paseo#36` (daemon.log audit line for system-origin sends, order 149) and `frdminc/paseo#37` (Class 3 soft-steer after 600 s plus paired-host peer promotion, order 150; operator ruling 2026-12-17) and `frdminc/paseo#38` (paired cross-host peers floored at Class 1, 120 s; Class 0 local-only; order 151, which must ship with #37), all merged to `frdminc/paseo:main` and targeted at desktop build 14 (#1517).

@@ -1536,11 +1536,14 @@ def parse_canonical_rest(args: list[str], *, require_brief: bool = True) -> tupl
                 raise Refused(f"{flag} cannot be empty")
             explicit_models.append(value.strip())
         elif flag == "--provider":
+            # JavaScript trim also treats the Unicode BOM as whitespace.
+            if any(c.isspace() or c == "\ufeff" for c in value):
+                raise Refused("--provider must not contain whitespace")
             if "/" in value:
                 head, tail = value.split("/", 1)
-                if not head.strip() or not tail.strip():
+                if not head or not tail:
                     raise Refused(f"invalid --provider {value!r}: use <provider> or <provider>/<model>")
-                prov_models.append(tail.strip())
+                prov_models.append(tail)
     if prov_models and explicit_models and prov_models[-1] != explicit_models[-1]:
         raise Refused(
             f"conflicting model options: --provider specifies {prov_models[-1]!r}, "
@@ -1844,6 +1847,8 @@ def plan_frontier_reservation(
         led, ra = _frontier_modules()
     except Exception as exc:  # noqa: BLE001 - fail closed if reservation enforcement modules cannot load
         raise Refused(f"cannot load frontier reservation modules, failing closed: {exc}") from exc
+    if ra.is_hermes_lead_provider(provider_spec.partition("/")[0]):
+        raise Refused("Hermes providers are reserved for repo leads")
     verdict, target_pool, cls_err = ra.classify_frontier_consumer(
         provider_spec, model_spec, kind="frontier" if is_frontier_kind else None,
     )

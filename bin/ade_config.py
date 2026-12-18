@@ -69,6 +69,7 @@ LEGACY_PROJECTION: tuple[tuple[str, str, str], ...] = (
 
 ROUTING_DOMAIN_KEYS: frozenset[str] = frozenset({
     "routing", "lead", "dispatch", "substrate", "hermes", "calibrate", "service",
+    "lead_launch",  # 2026-12-13: how `ade-lead-of ensure` launches a repo lead (Hermes provider); never a slice route
 })
 
 KNOWN_TOP_LEVEL: frozenset[str] = frozenset({
@@ -936,7 +937,7 @@ _SCHEMA_TYPES = {
     "boolean": lambda v: isinstance(v, bool),
 }
 _SCHEMA_ANNOTATIONS = {"$schema", "$id", "title", "description"}
-_SCHEMA_ASSERTIONS = {"type", "const", "required", "properties", "additionalProperties", "items", "minLength"}
+_SCHEMA_ASSERTIONS = {"type", "const", "required", "properties", "additionalProperties", "items", "minLength", "minItems"}
 
 
 def _check_schema_node(node: Any, path: str) -> None:
@@ -951,8 +952,9 @@ def _check_schema_node(node: Any, path: str) -> None:
         isinstance(node["required"], list) and all(isinstance(k, str) for k in node["required"])
     ):
         raise ConfigError(f"{path}: schema required must be a string array")
-    if "minLength" in node and (type(node["minLength"]) is not int or node["minLength"] < 0):
-        raise ConfigError(f"{path}: invalid schema minLength")
+    for key in ("minLength", "minItems"):
+        if key in node and (type(node[key]) is not int or node[key] < 0):
+            raise ConfigError(f"{path}: invalid schema {key}")
     props = node.get("properties", {})
     if not isinstance(props, dict):
         raise ConfigError(f"{path}: schema properties must be an object")
@@ -992,6 +994,8 @@ def validate_tree(data: Any, schema: dict[str, Any], *, label: str, partial: boo
         raise ConfigError(f"{label}: must equal {schema['const']!r}")
     if isinstance(data, str) and len(data) < schema.get("minLength", 0):
         raise ConfigError(f"{label}: string is too short")
+    if isinstance(data, list) and len(data) < schema.get("minItems", 0):
+        raise ConfigError(f"{label}: array has too few items")
     if isinstance(data, dict):
         for key in schema.get("required", []):
             if key not in data and not (partial and key == "schema_version"):

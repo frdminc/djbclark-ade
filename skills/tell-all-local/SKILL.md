@@ -67,7 +67,10 @@ completion. The three scheduled reports at +3m, +6m, and +9m use zero LLM tokens
 for monitoring. Leave the polling to the process and act on its exit. It checks
 for idle and clear permissions before a send. An accepted queue receipt stays
 pending until the peer acknowledges it in its own timeline. Local TUI
-processes outside the Paseo identity mapping appear by process ID.
+processes outside the Paseo identity mapping appear by process ID; on macOS,
+environment lookup falls back to `KERN_PROCARGS2` when `ps eww` omits
+`PASEO_AGENT_ID`, and the PID-1 `hermes gateway` background service daemon is
+excluded from standalone TUI blocking.
 Run from a local Paseo agent when the installed host or CLI requires a sender
 for queue delivery. A standalone shell can use queue delivery on versions
 that support [messages without an agent sender](https://github.com/getpaseo/paseo/pull/11169).
@@ -97,8 +100,14 @@ broadcast. Read-only previews and status checks are safe during that wait.
 
 ### 1. Plan and preflight on the source
 
-Run `ade-tell-all-local transfer-plan --lead LEAD_ID --dest-server SERVER_ID
---dest-root /absolute/destination/root --output transfer.json --json`.
+Run `ade-host-parity --expect-server SERVER_ID` as the destination Paseo user,
+adding `--claude-config-dir` for any named profiles in the transfer. Save
+the successful JSON through an authenticated channel. Within 15 minutes, run
+`ade-tell-all-local transfer-plan --lead LEAD_ID --dest-server SERVER_ID
+--dest-root /absolute/destination/root --dest-parity-report PARITY_JSON
+--output transfer.json --json`. Inspect `destination_parity` and require exit
+0 before opening a destination import. `transfer-rebind --apply` independently
+rechecks parity before updating labels, pins or orientation messages.
 Repeat `--lead` for multiple chains. Use repeatable `--repo` or `--all` to plan
 a wider set. Use the server ID from `paseo host ls --json`. The manifest
 contains workspace paths, titles and session IDs. Carry this private file to

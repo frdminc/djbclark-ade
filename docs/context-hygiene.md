@@ -346,16 +346,27 @@ an existing permanent row of the same mode (a new reason or note) stay ungated; 
 
 ```bash
 ~/src/djbclark-ade/bin/load-watch ci decide /absolute/worktree local "Small offline focused checks; full matrix on GitHub"
-~/ops/site-private/bin/bgrun bin/pytest -q tests/test_go_context_plugin.py
+~/.local/bin/bgrun bin/pytest -q tests/test_go_context_plugin.py
 # Hook suites share a module basename: run separately to avoid import collisions.
-~/ops/site-private/bin/bgrun bin/pytest -q tests/test_context_size_nudge.py
-~/ops/site-private/bin/bgrun bin/pytest -q claude/hooks/handoff-tools/tests/test_context_size_nudge.py
+~/.local/bin/bgrun bin/pytest -q tests/test_context_size_nudge.py
+~/.local/bin/bgrun bin/pytest -q claude/hooks/handoff-tools/tests/test_context_size_nudge.py
 ```
+
+### Linux hosts without `sudo-ask` default to `ci` (operator ruling, 2026-12-17)
+
+`sudo-ask` (Allow dialog + Touch ID) is Mac-only, so a host that is not macOS and has no `sudo-ask` (not on `PATH`, not at
+`~/.local/bin/sudo-ask`; for example `vps-hub`) can never record `local` or `pending`. There an undecided directory counts as
+decided `ci` (implicit, reason "linux host without sudo-ask: CI-first by default (operator 2026-12-17)"): `load-watch ci check DIR`
+prints `ci`, the reason and the key `implicit:DIR`, and `load-watch ci status DIR [--json]` labels it `source: implicit`
+(`explicit` for a recorded row, `none` for undecided). `bgrun` then takes its normal `ci` path (a full build goes to CI, a targeted
+run stays here) and no longer prints the `local` / `approve-local` Touch ID hints, so agents need not hand-record `ci` per worktree.
+An explicit recorded row (`ci` with a real CI command, or a hand-written `local`) still wins; `ci decide DIR local|pending` there exits 1
+and says CI is the default; macOS and any host with `sudo-ask` are unchanged. `LW_LINUX_CI_DEFAULT=1|0` forces the default on or off (tests).
 
 ### macOS CI fallback (operator ruling, 2026-11-12)
 
 CI remains first. A macOS job that is especially slow on CI, or failed/was cancelled,
-may run locally through `~/ops/site-private-djbclark/bin/bgrun` only at 1-minute
+may run locally through `~/.local/bin/bgrun` only at 1-minute
 machine load <=16 **and** without host memory pressure. Linux/other heavy jobs stay on CI;
 a macOS PR leg still requires an explicit request. Slots and parallelism caps remain in force.
 
@@ -399,7 +410,7 @@ and arguments when `BG_CI_JOB` is unset. The fallback is evaluated per invocatio
 
 ```bash
 ~/src/djbclark-ade/bin/load-watch ci record /absolute/worktree --job xcode-tests --platform macos --attempt RUN-JOB-ID --result cancelled
-BG_CI_PLATFORM=macos BG_CI_JOB=xcode-tests ~/ops/site-private-djbclark/bin/bgrun swift test
+BG_CI_PLATFORM=macos BG_CI_JOB=xcode-tests ~/.local/bin/bgrun swift test
 ```
 
 ## 5. Primary sources (archived OpenCode docs)

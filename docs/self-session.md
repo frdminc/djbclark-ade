@@ -631,10 +631,18 @@ Two steps of `finish` run after the archive is confirmed (and again on a re-run 
    ```
    `ensure` (operator ruling 2026-12-05, docs/archived-send-guard.md) is the default when the repo has no live lead: it
    re-checks the recorded lead live under this same lock and, only when it is closed, archived or gone (and no live candidate
-   exists), opens a fresh routed top-level lead and records it (`source: auto-open`); exit `0` means `opened` (or a successful
-   `--dry-run`), `4` means nothing was opened because the repo is already covered (`live`, `candidate`, or `enrolled`,
-   including a remote coordination owner when no local lead exists), and `1` means `ensure` could not safely decide or open
-   (automation should read the `--json` `status` field). `list --check` adds each lead's live state.
+   exists), opens and records a fresh top-level Hermes lead (`source: auto-open`). The launch settings and host allowlist
+   come from the repository's `[lead_launch]` in `config/ade.toml`. Both `ROUTING_POLICY` and the user overlay
+   (`~/.config/djbclark-ade/local.toml`) are ignored for this table so the bigmac-only policy has one authority. The local
+   guard uses the normalized OS hostname (`socket.gethostname()`) and ignores `ADE_LOCAL_HOST`. An unknown hostname
+   or a target outside `[lead_launch].hosts` fails closed, including in dry runs. Fleet ensure reports an existing live
+   owner or unexpired create/transfer fence before planning. For a new Hermes lead it asks the router for Hermes on the
+   allowed hosts and falls back to the local daemon when the local hostname is allowed. A Hermes self-handoff from a
+   disallowed host is refused, and a proposed fleet move to a disallowed host falls back to a local handoff. Once opened,
+   the lead is told its agent ID by a queued message, since Hermes sets no `PASEO_AGENT_ID`. Exit `0` means `opened` or a
+   successful `--dry-run`, `4` means the repo is already covered (`live`, `candidate`, or `enrolled`), and `1` means
+   `ensure` could not safely decide or open. Automation should read the `--json` `status` field. `list --check` adds
+   each lead's live state.
    Resolution checks the repo-keyed record first (following `ade_lead_succession` and confirming `Archived: false` via Paseo ->
    `verified: true`, exit `0`). When no live verified record exists, it discovers live non-worker candidates via structured
    metadata (`ade.repo` + lead labels, registered `LEAD` window in `ade_ws_names`), `ade.chain` + `cwd`, or `LEAD`/`MAIN`
