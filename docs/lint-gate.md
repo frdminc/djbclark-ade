@@ -11,8 +11,8 @@ formatting or type check. This repo runs it in the `context-policy` job of `.git
 ```sh
 ade-lint                      # the git repo holding the current directory
 ade-lint --repo ~/src/NAME    # another repo (a subdirectory means its whole repo)
-ade-lint --list               # "<language><TAB><file>" for each file selected for checking (before ruff's own excludes)
-ade-lint --list --null        # the same, each line ended by NUL: a file name may hold a newline
+ade-lint --list               # "<language><TAB><file>" for each selected file (exits 2 on control chars; use --null)
+ade-lint --list --null        # the same, each line ended by NUL: a file name may hold a newline or control char
 ade-lint --lang python        # one language (repeatable)
 ade-lint --skip swift         # every language but that one (repeatable)
 ade-lint --lang swift         # Swift only (needs a Swift toolchain)
@@ -24,7 +24,7 @@ ade-lint --lang swift         # Swift only (needs a Swift toolchain)
 |---|---|
 | 0 | clean, or the repo has no file of any language checked |
 | 1 | findings |
-| 2 | a check could not run: usage, not a git repo, git or linter failure, unreadable input, a refused linter config, a tracked file reached through a symlinked directory |
+| 2 | a check could not run: usage, not a git repo, git or linter failure, unreadable input, a refused linter config, a tracked file reached through a symlinked directory, a non-UTF-8 indexed path, or a selected filename with newlines or control characters under `--list` without `--null` |
 | 3 | a tool the repo's files need is not available, or does not answer `--version` (a `uvx` that cannot fetch ruff) |
 
 A failed command is never read as "nothing found". A language runs only when the repo has tracked files for it, and one
@@ -88,7 +88,10 @@ not execute scripts, expand shell variables or decide whether a local control me
 
 **Files:** `git ls-files` in the target. Untracked files, deleted files, symlinks and submodules are not checked. The
 whole run is refused (exit 2) when a tracked file is reached through a symlinked directory (it could be any file on the
-machine) or the index lists a path git never checks out (absolute, or with a `..` or `.git` part).
+machine), when the index lists a non-UTF-8 path (2026-12-18: refused cleanly in all modes rather than crashing under
+`--list` or `--null`), or when the index lists a path git never checks out (absolute, or with a `..` or `.git` part).
+Under `--list` without `--null`, a selected filename containing a newline or control character is refused with exit 2
+(2026-12-18; pass `--null` for NUL-delimited output).
 
 **Python** (`lib/ade_lint/lang_python.py`): `*.py` and extensionless files whose first line is a python shebang, through
 `ruff check` (`ruff` from PATH, else `uvx ruff`).
@@ -255,7 +258,8 @@ or reading repo linter configs.
 ## Running it on a repo you do not trust
 
 `ade-lint` runs no program from the target repo: tools come only from absolute PATH entries outside it (the linter gets
-that same trimmed PATH), git runs with `core.fsmonitor` off (`git ls-files` would otherwise run the command the repo's
+that same trimmed PATH), child linters and `git` receive `/dev/null` on stdin (2026-12-18), git runs with
+`core.fsmonitor` off (`git ls-files` would otherwise run the command the repo's
 git config names), and ruff has no plugins. It writes nothing there: ruff runs with `--no-cache --no-fix --no-fix-only`,
 whatever the config says. A file whose name starts with `@` or `-` is passed as `./name`: ruff up to 0.16 reads `@name` as a
 file of arguments (even after `--`), which would lint, and quote, any file it lists, and any version reads `-` as
@@ -270,8 +274,9 @@ The target repo can still influence the result and the output:
 - `requires-python` changes the Python version the default rules assume.
 
 - ShellCheck always runs with `--norc`, and the gate passes only the settings it validated. ShellCheck skips
-  ambient rc files and EditorConfig, receives no `SHELLCHECK_OPTS`, and has closed input. Its source allowlist
-  is the selected scripts in the same invocation. Untracked files, symlink aliases resolving outside that
+  ambient rc files and EditorConfig, receives no `SHELLCHECK_OPTS`, and has closed input. Warning-pass output is
+  captured and cleaned of control characters and `::`/`##[` workflow-command prefixes before printing (2026-12-18). Its
+  source allowlist is the selected scripts in the same invocation. Untracked files, symlink aliases resolving outside that
   allowlist, and paths outside the checkout cannot become source inputs. A repo can choose dialect and checks
   through the permitted config and native inline directives. Scripts may redirect source lookup and suppress
   individual diagnostics with inline annotations. Blanket, range and parser-error suppressions are refused in scripts as
@@ -433,7 +438,9 @@ Hard safety caps (all exit 2, never stopping the remaining files):
   and integer literals are explicitly capped at `MAX_INT_DIGITS = 4,300` digits before `int()` conversion in JSON/JSONC
   (`parse_int`) and for all YAML `!!int` scalars (`construct_bounded_int`, on the unstripped value after removing `_`
   and at most one leading sign/base prefix), in addition to catching Python 3.11+'s `int_max_str_digits` `ValueError`
-  across all formats — preventing quadratic integer conversion even on Apple's Python 3.9.
+  across all formats — preventing quadratic integer conversion even on Apple's Python 3.9. Pure-Python PyYAML
+  `SafeLoader` also caps `%YAML` directive version numbers at `MAX_YAML_DIRECTIVE_DIGITS = 9` digits, matching libyaml's
+  `CSafeLoader` (2026-12-18).
 - **Nesting depth:** `MAX_NESTING = 128`, enforced by linear pre-scanners before `json.loads` and `tomllib.loads`
   (plus an iterative post-parse depth walk for TOML dotted keys like `a.b.c... = 1`) and by a streaming `yaml.parse`
   pre-pass before `yaml.load_all`.
