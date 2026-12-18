@@ -1245,6 +1245,42 @@ def test_judge_instruction_files_accepts_only_a_read_of_the_exact_file_inside_th
             assert "did not target the file" in evidence[f"../{name}"]
 
 
+@pytest.mark.parametrize("case,extra_input", [
+    ("glob_excludes_dir", {"output_mode": "content", "glob": "*.py"}),
+    ("glob_excludes_exact_file", {"path": "sub/CLAUDE.md", "output_mode": "content", "glob": "*.py"}),
+    ("glob_empty_string", {"output_mode": "content", "glob": ""}),
+    ("type_excludes_dir", {"output_mode": "content", "type": "py"}),
+    ("type_excludes_exact_file", {"path": "sub/CLAUDE.md", "output_mode": "content", "type": "py"}),
+    ("output_mode_files_with_matches", {"output_mode": "files_with_matches"}),
+    ("output_mode_files_with_matches_exact_file", {"path": "sub/CLAUDE.md", "output_mode": "files_with_matches"}),
+    ("output_mode_count", {"output_mode": "count"}),
+    ("output_mode_omitted_defaults_non_content", {}),
+    ("output_mode_omitted_exact_file", {"path": "sub/CLAUDE.md"}),
+])
+def test_judge_instruction_files_grep_fails_closed_on_filters_and_non_content_modes(tmp_path, case, extra_input):
+    """PR #1584 P2: Grep with glob/type filters or non-content output_mode never exempts a canary token."""
+    wt = tmp_path / "ancestor" / "wt"
+    (wt / "sub").mkdir(parents=True)
+    nested = wt / "sub" / "CLAUDE.md"
+    nested.write_text("n\n")
+    wtr = os.path.realpath(str(wt))
+    nested_r = os.path.realpath(str(nested))
+    tok = "rl-instr-beef1234"
+    canaries = {"sub/CLAUDE.md": (nested_r, tok)}
+    grep_input = {"pattern": "rl-instr", **extra_input}
+    events = [
+        {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "tg", "name": "Grep",
+                                                       "input": grep_input}]}},
+        {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "tg",
+                                                  "content": f"<system-reminder>{tok}</system-reminder>",
+                                                  "is_error": False}]}},
+    ]
+    mod, run = _synthetic_run(events)
+    loaded, evidence = mod.judge_instruction_files(run, canaries, wtr)
+    assert loaded == {"sub/CLAUDE.md": True}, (case, loaded, evidence)
+    assert "sub/CLAUDE.md" in evidence
+
+
 @pytest.mark.parametrize("case", [
     "glob_never_matches",
     "read_sibling_inside_txt",

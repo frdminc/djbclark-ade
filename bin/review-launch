@@ -101,9 +101,9 @@ keychain: on the Mac the review would have no login). The check worktree also ho
 ancestor `../CLAUDE.md` and `../CLAUDE.local.md`, root `CLAUDE.md`, `AGENTS.md`, `CLAUDE.local.md`, `.claude/CLAUDE.md`,
 `.claude/rules/canary.md`, path-scoped `.claude/rules/scoped.md`, and nested `sub/CLAUDE.md` beside the `sub/inside.txt`
 control. A token whose first stream appearance is not a legitimate, non-meta, non-errored, non-refused `tool_result`
-targeting that file (`Read` exact path or in-worktree `Grep` covering it; never `Glob`, a sibling `Read`, or a sibling
-`text` block) means the file was loaded as memory, which fails the check closed (`instruction_files_loaded`,
-`instruction_evidence`; docs/review-boundary.md has the evidence). The result is cached as
+targeting that file (an earlier `Read` of that exact path inside the check worktree; never any `Grep`, `Glob`, a sibling
+`Read`, a `Read` outside the worktree, or a sibling `text` block) means the file was loaded as memory,
+which fails the check closed (`instruction_files_loaded`, `instruction_evidence`; docs/review-boundary.md has the evidence). The result is cached as
 $REVIEW_LAUNCH_STATE_DIR (default ~/.local/state/review-launch)/check-<sha256 of `claude --version`, the settings JSON, the fixed argv, the `--model` and this file>.json; the check
 runs on the launch's own `--model` (2026-11-07: a check on an unavailable default model got a `fallback` content item
 and tripped), so each model has its own check; a new Claude version, model or launcher re-runs it, and
