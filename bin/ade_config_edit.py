@@ -42,7 +42,7 @@ KEY_METADATA_FIELDS = frozenset({"create_url", "verify", "expiry", "notes"})
 # W16 (2026-11-12): bounded string-array and choice writes. Anything not listed stays refused.
 KEY_ARRAY_FIELDS = frozenset({"verify_argv", "components"})
 COMPONENT_ARRAY_FIELDS = frozenset({"install_argv", "update_argv", "probe_argv", "system_argv",
-                                    "system_argv_darwin", "platforms"})
+                                    "system_argv_darwin", "system_argv_arch", "platforms"})
 JOB_ARRAY_FIELDS = frozenset({"set", "platforms"})
 CHOICE_FIELDS = frozenset({"chosen"})
 PLATFORM_NAMES = frozenset({"mac", "linux"})

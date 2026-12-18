@@ -344,10 +344,11 @@ def test_a_sub_account_pool_maps_each_named_account_and_not_the_bare_prefix(tmp_
 
 
 def test_an_unlisted_pool_stays_unmapped(tmp_path: Path) -> None:
-    """A provider aiuse has no pool for cannot be judged, and is still reported rather than assumed healthy."""
-    agents = [{"id": "x1", "name": "xai", "provider": "pi/xai-oauth/grok-4.7", "status": "running"}]
+    """A provider aiuse has no mapping for cannot be judged, and is still reported as unmapped."""
+    agents = [{"id": "o1", "name": "or", "provider": "pi/openrouter/deepseek-v4-pro", "status": "running"}]
     report = _run(tmp_path, _pools(**{"openai:openai_api": (50.0, True, False)}), agents=agents)
-    assert report["unmapped"] == ["xai-oauth"]
+    assert report["unmapped"] == ["openrouter"]
+    assert report["unread_mapped"] == []
     assert report["all_pi"][0]["headroom_percent"] is None
 
 
@@ -683,3 +684,19 @@ def test_aiuse_timeout_env_validation(monkeypatch) -> None:
     for bad in ("0", "-5", "nan", "inf", "999", "not-a-number"):
         monkeypatch.setenv("ADE_PI_STUCK_AIUSE_TIMEOUT", bad)
         assert mod.aiuse_timeout() == 30.0
+
+
+def test_mapped_account_absent_from_partial_snapshot_reports_unread_mapped_not_unmapped(tmp_path: Path) -> None:
+    """Known mapped accounts (e.g. opencode-go-djbclark, xai-oauth) omitted from a partial aiuse snapshot
+    go to unread_mapped rather than unmapped, while bare sub-account prefixes and unlisted vendors stay unmapped."""
+    agents = [
+        {"id": "g1", "name": "go djbclark", "provider": "pi/opencode-go-djbclark/deepseek-v4.1-flash", "status": "idle"},
+        {"id": "g2", "name": "go bare", "provider": "pi/opencode-go/deepseek-v4-pro", "status": "idle"},
+        {"id": "x1", "name": "grok", "provider": "pi/xai-oauth/grok-4.7", "status": "running"},
+        {"id": "c1", "name": "cline te", "provider": "pi/clinepass-t-e/deepseek-v4-pro", "status": "running"},
+        {"id": "r1", "name": "or", "provider": "pi/openrouter/deepseek-v4-pro", "status": "running"},
+    ]
+    report = _run(tmp_path, _pools(**{"openai:openai_api": (50.0, True, False)}), agents=agents)
+    assert report["unmapped"] == ["opencode-go", "openrouter"]
+    assert report["unread_mapped"] == ["clinepass-t-e", "opencode-go-djbclark", "xai-oauth"]
+    assert report["stuck"] == []

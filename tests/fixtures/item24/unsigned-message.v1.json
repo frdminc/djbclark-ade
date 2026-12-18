@@ -1,0 +1,26 @@
+{
+  "type": "ade-agent-message",
+  "v": 1,
+  "alg": "ed25519",
+  "from": {
+    "type": "agent",
+    "id": "cloud:cursor:session-example-01",
+    "key_id": "cloud-session-example-01"
+  },
+  "provenance": "cloud",
+  "kind": "report",
+  "to": {
+    "id": "lead:djbclark-ade",
+    "inbox": "ade.cloud.in.session-example-01.msg"
+  },
+  "iat": "2026-12-06T14:00:00Z",
+  "exp": "2026-12-07T02:00:00Z",
+  "nonce": "msg-20261206-example-0001",
+  "payload_hash": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+  "payload": {
+    "branch": "cursor/example-slice",
+    "commit": "0123456789abcdef0123456789abcdef01234567",
+    "status": "done",
+    "summary": "Unsigned golden fixture example (no key material)."
+  }
+}

@@ -19,6 +19,11 @@
     gui-hog frozen [--json]     the frozen entries
     gui-hog suggest [--days N] [--json]   (Q1) read the history (freeze-result events, would-show lines) and PROPOSE apps for the never-auto list
                                 ([freeze.auto] skip) and the always-freeze list ([freeze.auto] always), with the evidence; read-only, edits nothing
+    gui-hog exceptions list [--json]      show user (~/.config/load-watch/gui-hog.toml), built-in (config/gui-hog.toml), and hard-floor exceptions
+    gui-hog exceptions add (--bundle-id ID | --bundle-id-prefix P | --bundle-path PATH | --exe-path PATH)
+                                add an app exception to ~/.config/load-watch/gui-hog.toml (never listed, quit, or frozen)
+    gui-hog exceptions remove (--bundle-id ID | --bundle-id-prefix P | --bundle-path PATH | --exe-path PATH)
+                                remove a user-added app exception from ~/.config/load-watch/gui-hog.toml (exit 3 for built-in/hard-floor entries)
 
 `status`, `vet`, `show` and `demo` signal nothing. The Swift dialog quits and force-quits through NSRunningApplication, only after `vet` exits 0 and its own
 identity re-check. Reads and writes ~/.local/state/load-watch/ (LW_STATE_DIR) and reads config/gui-hog.toml.
@@ -90,6 +95,18 @@ def main(argv=None):
     p = sub.add_parser("suggest", help="propose never-auto and always-freeze apps from the measured history (read-only)")
     p.add_argument("--days", type=int, default=None, help="how far back to read (default [suggest] days)")
     p.add_argument("--json", action="store_true")
+    p = sub.add_parser("exceptions", help="list, add, or remove excluded/protected app exceptions")
+    esub = p.add_subparsers(dest="exc_cmd", required=True)
+    ep = esub.add_parser("list", help="list user, built-in, and hard-floor protected exceptions")
+    ep.add_argument("--json", action="store_true")
+    for verb, help_s in (("add", "add a user exception to ~/.config/load-watch/gui-hog.toml"),
+                         ("remove", "remove a user exception from ~/.config/load-watch/gui-hog.toml")):
+        ep = esub.add_parser(verb, help=help_s)
+        ep.add_argument("--bundle-id", action="append", default=[])
+        ep.add_argument("--bundle-id-prefix", action="append", default=[])
+        ep.add_argument("--bundle-path", action="append", default=[])
+        ep.add_argument("--exe-path", action="append", default=[])
+        ep.add_argument("--by", default="cli")
     gui_hog_freeze.add_subcommands(sub)   # freeze, resume, thaw, frozen (PR 3c)
     a = ap.parse_args(argv)
     if hasattr(a, "func"):
@@ -120,6 +137,50 @@ def main(argv=None):
         sug = gui_hog_savings.suggest(cfg, gui_hog_savings.read_events(STATE_DIR, days, now), gui_hog_savings.read_would_show(STATE_DIR, days, now))
         print(json.dumps(sug, indent=1) if a.json else "\n".join(gui_hog_savings.suggest_lines(sug, days)))
         return 0
+    if a.cmd == "exceptions":
+        if a.exc_cmd == "list":
+            ex = gui_hog.read_exceptions()
+            if a.json:
+                print(json.dumps(ex, indent=1))
+            else:
+                print(f"User exceptions ({ex['local_path']}):")
+                if ex["local_error"]:
+                    print(f"  ERROR: {ex['local_error']}")
+                any_user = False
+                for kind in gui_hog.PROTECTED_KINDS:
+                    for val in ex["user"][kind]:
+                        print(f"  {kind}: {val}")
+                        any_user = True
+                if not any_user and not ex["local_error"]:
+                    print("  (none)")
+                print(f"Built-in exceptions ({ex['shipped_path']}):")
+                for kind in gui_hog.PROTECTED_KINDS:
+                    for val in ex["shipped"][kind]:
+                        print(f"  {kind}: {val}")
+                print(f"Hard floor (code): {', '.join(ex['hard']['bundle_ids'])} | paths: {', '.join(ex['hard']['path_prefixes'])}")
+            return 0
+        entries = ([("bundle_ids", x) for x in a.bundle_id] + [("bundle_id_prefixes", x) for x in a.bundle_id_prefix]
+                   + [("bundle_paths", x) for x in a.bundle_path] + [("exe_paths", x) for x in a.exe_path])
+        if a.exc_cmd == "add":
+            code, info = gui_hog.add_exceptions(entries)
+            if code == 0 and info.get("added"):
+                for item in info["added"]:
+                    try:
+                        gui_hog.events_append(STATE_DIR, "exception-add", by=a.by, kind=item["kind"], value=item["value"])
+                    except OSError:
+                        pass
+            print(json.dumps(info, separators=(",", ":")))
+            return code
+        if a.exc_cmd == "remove":
+            code, info = gui_hog.remove_exceptions(entries)
+            if code == 0 and info.get("removed"):
+                for item in info["removed"]:
+                    try:
+                        gui_hog.events_append(STATE_DIR, "exception-remove", by=a.by, kind=item["kind"], value=item["value"])
+                    except OSError:
+                        pass
+            print(json.dumps(info, separators=(",", ":")))
+            return code
     if a.cmd == "vet":
         code, why, info = gui_hog.vet(a.pid, a.start, a.bundle_id, a.bundle_path, state_dir=STATE_DIR, my_uid=os.getuid(), cfg=cfg)
         print(json.dumps({"ok": code == 0, "code": code, "reason": why, **info}, separators=(",", ":")))

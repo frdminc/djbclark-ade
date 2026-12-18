@@ -54,7 +54,10 @@ note = "Pi ClinePass path; accepted for techno-euphora-lead role only, off for a
 
 [pools.venice]
 accepted = false
-note = "Venice.ai via Pi; operator-gated — use only when explicitly asked, agents may recommend"
+# Operator ruling 2026-12-07 (342df0b0 incident): never call Venice without specific operator approval
+# (a generic "override gates" never authorizes Venice; enforced by bin/ade_venice_guard.py via
+# ADE_ALLOW_VENICE=1). Exception: Dann agents may call Venice without operator approval.
+note = "Venice.ai via Pi; operator-gated — requires specific operator approval for Venice (ADE_ALLOW_VENICE=1); Dann agents exempt"
 
 [pools.rfab]
 accepted = false

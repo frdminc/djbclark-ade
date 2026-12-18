@@ -172,13 +172,31 @@ class RequestTests(Base):
         self.assertEqual(req.get_method(), "POST")
 
     def test_http_error_exits_with_status(self) -> None:
-        err = urllib.error.HTTPError("http://x", 403, "Forbidden", {}, io.BytesIO(b"nope"))  # type: ignore[arg-type]
+        err = urllib.error.HTTPError("http://x", 403, "Forbidden", {}, io.BytesIO(b"nope private free-text"))  # type: ignore[arg-type]
         with self.assertRaises(SystemExit) as cm:
             self.call(err, "GET", "/v1/agents/abc", key=FAKE_KEY)
         msg = str(cm.exception.code)
         self.assertIn("HTTP 403", msg)
-        self.assertIn("nope", msg)
         self.assertIn("/v1/agents/abc", msg)
+        self.assertNotIn("nope", msg)
+        self.assertNotIn("private free-text", msg)
+
+    def test_http_error_omits_json_prose_but_keeps_allowlisted_code(self) -> None:
+        raw = json.dumps({
+            "error": {
+                "status": "PERMISSION_DENIED",
+                "message": f"sensitive prompt text and {FAKE_KEY}",
+            },
+            "echo": "private-field-value",
+        }).encode()
+        err = urllib.error.HTTPError("http://x", 403, "Forbidden", {}, io.BytesIO(raw))  # type: ignore[arg-type]
+        with self.assertRaises(SystemExit) as cm:
+            self.call(err, "POST", "/v1/agents", key=FAKE_KEY)
+        msg = str(cm.exception.code)
+        self.assertIn("HTTP 403 (PERMISSION_DENIED)", msg)
+        self.assertNotIn(FAKE_KEY, msg)
+        self.assertNotIn("sensitive prompt text", msg)
+        self.assertNotIn("private-field-value", msg)
 
     def test_empty_body_returns_empty_dict(self) -> None:
         out, _ = self.call(fake_response(b""), "GET", "/v1/models", key=FAKE_KEY)
@@ -459,6 +477,65 @@ class CliTests(Base):
         self.assertEqual(body["prompt"], {"text": "go"})
         self.assertIs(body["autoCreatePR"], False)
         self.assertEqual(json.loads(out), {"agent": {"id": "bc-9"}})
+
+    def test_stop_with_explicit_run_id(self) -> None:
+        _ = self.check_call(["stop", "bc-123", "run-7"], ("POST", "/v1/agents/bc-123/runs/run-7/cancel"))
+
+    def test_stop_uses_latest_run_id(self) -> None:
+        responses = [{"id": "bc-123", "latestRunId": "run-42"}, {"status": "CANCELLED"}]
+        with patch.object(self.cc, "request", side_effect=responses) as req:
+            rc, out = self.run_main(["stop", "bc-123"], env={"CURSOR_API_KEY": FAKE_KEY})
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            [c.args for c in req.call_args_list],
+            [("GET", "/v1/agents/bc-123"), ("POST", "/v1/agents/bc-123/runs/run-42/cancel")],
+        )
+        self.assertEqual(json.loads(out), {"status": "CANCELLED"})
+
+    def test_stop_dry_run_skips_api_and_reexec(self) -> None:
+        with patch.object(self.cc, "request", side_effect=AssertionError("must not call API")):
+            rc, out = self.run_main(["stop", "bc-123", "run-9", "--dry-run"], env={})
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(out), {"method": "POST", "path": "/v1/agents/bc-123/runs/run-9/cancel"})
+
+    def test_archive_posts_archive_endpoint(self) -> None:
+        _ = self.check_call(["archive", "bc-123"], ("POST", "/v1/agents/bc-123/archive"))
+
+    def test_archive_dry_run(self) -> None:
+        with patch.object(self.cc, "request", side_effect=AssertionError("must not call API")):
+            rc, out = self.run_main(["archive", "bc-123", "--dry-run"], env={})
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(out), {"method": "POST", "path": "/v1/agents/bc-123/archive"})
+
+    def test_delete_requires_yes_flag(self) -> None:
+        with patch.object(self.cc, "request", side_effect=AssertionError("must not call API")), \
+                self.assertRaises(SystemExit) as cm:
+            _ = self.run_main(["delete", "bc-123"], env={"CURSOR_API_KEY": FAKE_KEY})
+        self.assertNotIn(cm.exception.code, (0, None))
+        self.assertIn("--yes", str(cm.exception.code))
+
+    def test_delete_rejects_abbreviated_yes_flag(self) -> None:
+        with patch.object(self.cc, "request", side_effect=AssertionError("must not call API")), \
+                contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm:
+            _ = self.run_main(["delete", "bc-123", "--y"], env={"CURSOR_API_KEY": FAKE_KEY})
+        self.assertEqual(cm.exception.code, 2)
+
+    def test_delete_dry_run_without_yes(self) -> None:
+        with patch.object(self.cc, "request", side_effect=AssertionError("must not call API")):
+            rc, out = self.run_main(["delete", "bc-123", "--dry-run"], env={})
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(out), {"method": "DELETE", "path": "/v1/agents/bc-123"})
+
+    def test_delete_with_yes_calls_delete_endpoint(self) -> None:
+        _ = self.check_call(["delete", "bc-123", "--yes"], ("DELETE", "/v1/agents/bc-123"))
+
+    def test_invalid_ids_rejected_before_api(self) -> None:
+        for bad in ("../evil", "bc-1?x=1", "bc-1/runs", "..", "."):
+            with self.subTest(bad=bad), patch.object(
+                self.cc, "request", side_effect=AssertionError("must not call API")
+            ), self.assertRaises(SystemExit) as cm:
+                _ = self.run_main(["status", bad], env={"CURSOR_API_KEY": FAKE_KEY})
+            self.assertNotIn(cm.exception.code, (0, None))
 
 
 if __name__ == "__main__":

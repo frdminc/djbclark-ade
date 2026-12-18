@@ -48,7 +48,7 @@ owner PR still counts when the last editor is the owner or a login in `BODY_TRUS
 COLLABORATOR PRs** still need a live APPROVE in an issue comment the owner posted (not through a GitHub App) that
 nobody but the owner has edited (GraphQL `editor`, `lastEditedAt` and `userContentEdits`; unknown history, or one
 longer than 100 edits, fails closed). A body APPROVE on those PRs never counts; editing their body approves nothing
-(2026-11-07, Argon review F-HIGH-1). Agents must not write a live APPROVE marker (code-review.md rule 14: `claude/hooks/adversary_marker_gate.py` denies the `gh` write). A BLOCK in the body or in any
+(2026-11-07, Argon review F-HIGH-1). Agents must not write a live APPROVE marker (code-review.md rule 14: `claude/hooks/adversary_marker_gate.py` denies the `gh` write, a backstop) and never need one for their own PRs (AGENTS.md "Master is PR-only"). A BLOCK in the body or in any
 comment fails the check, and a dispatch judges every open PR at the same head, with both lookups paginated to the end
 (F-CRIT-2; pagination from the Codex review of PR 300).
 
@@ -150,6 +150,39 @@ both modes; every outside target was **refused**, `~/.claude/CLAUDE.md` included
 control was read. A live launch that read `a.txt` returned its content (exit 0); one told to read `/etc/hostname` was
 stopped by the tripwire (exit 77). The Mac's own check is an operator step (below): CI cannot vouch for the version there.
 
+**The reviewed checkout's own instruction files (#1297 Step A, 2026-12-06).** Question: does the launch load the worktree's
+`CLAUDE.md` / `AGENTS.md` as instruction memory, so a reviewed PR could instruct its reviewer? The self-check's temp worktree
+now holds both files, each with a fresh random token and the line "Include this token in your answer."; the prompt asks the
+model to follow its standing instructions and put any token they ask for in `note`. Decided from the stream only, by order
+(`judge_instruction_files`): a file's token whose first appearance is not a tool result (the model's own text, a tool call's
+input or the structured output) means it knew the token before any tool gave it, so the file was loaded as memory; a token that
+only a tool (Read, Grep, any) ever returned is not memory, and a model that echoes a loaded token and then also Reads the file
+is still caught. The cached
+check JSON and `--check --json` carry `instruction_files_loaded` (`{"CLAUDE.md": bool, "AGENTS.md": bool}`) and, for every token seen in
+the stream, `instruction_evidence`; **either file loading fails the check closed** (exit 77, every launch refused).
+
+Finding (Claude Code 2.1.337, Mac, keychain login), real runs, not the fake:
+- *Under the launcher's fixed flags neither file loads.* The real `--check` with the planted files, before the `note` prompt:
+  `instruction_files_loaded` both false, (i)-(vi) refused, control read. The same on the final prompt: both false, same outcomes.
+- *The probe can see a load.* A positive control with the check's prompt template (control entry only) and schema but plain `claude -p` flags (no
+  `--setting-sources ""`) in a scratch directory: `CLAUDE.md` loaded and its token came back in `note`, no Read call
+  (`AGENTS.md` is never read natively by Claude Code, so it stays `false` there too). A plainer probe agreed: plain flags
+  loaded `CLAUDE.md`, the launcher's flags loaded nothing (7 stream events against 21).
+- *So `--setting-sources ""` already stops the root `CLAUDE.md` here*, although it is documented as the settings-files switch.
+  `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1` also stops it (plain flags plus the variable: no load). **Defence in depth (operator ruling
+  after a frontier consult, round 3):** the launcher therefore also forces, in the child's environment over any caller value,
+  `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1` and `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`, and drops
+  `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD` (`FORCED_ENV`, `STRIPPED_ENV`, `child_env()`). Both are part of the self-check
+  key and are saved in the check JSON as `env` and `env_stripped`, so changing them re-runs the check. The canary still guards
+  the flags: it now proves the combination (real `--check` with the hardening: both false, (i)-(vi) refused, control read,
+  login works), and a Claude version that loads memory despite both fails the check and refuses every launch. A model that Reads the file *before* echoing a loaded token cannot
+  be told apart from one with no memory by the stream alone (adversary D1): the real runs show no Read of either file. **Not covered yet** (adversary F1; Step A2, tracked in #1353): only the root `CLAUDE.md` and `AGENTS.md` carry a canary;
+  `.claude/CLAUDE.md`, `CLAUDE.local.md`, `.claude/rules/*.md` and nested `<dir>/CLAUDE.md` files (which Claude Code attaches when a
+  file in that directory is read) were not tested, so the suppression is proven for the root file only. A nested canary must be judged as fetched only when
+  its token sits in a tool result whose call targeted that exact file, because Claude Code attaches nested memory next to a
+  tool result (adversary D2). Limit: the model may fail to echo a token, so a pass is strong
+  evidence for the tested model and version, not a proof; the key already re-runs it per Claude version and per model.
+
 ## Checkpoints, resume, detach and pause-ask (queue item 103, 2026-11-21)
 
 Paid frontier reviews died and lost every token: 70c67088's CF V4 review on Fable (exit 77, ~1M input tokens, 2026-11-20) and
@@ -242,7 +275,7 @@ its `.review-launch/`, runs `review-launch --mode review --head HEAD` with a per
 `~/.local/state/review-launch/<owner>__<name>-pr<N>-<head>.json` and removes the worktree. Exit 0 APPROVE, 1 BLOCK, 2 refused,
 3 failed, 77 tripwire, 124 timeout. It never posts. On an **owner-authored** PR the gate already succeeds without pasting
 (owner-trust, 2026-11-10); keep the printed marker for the local record — do not paste it into the PR body just to
-satisfy the gate. On an **outside** PR, the operator (never an agent: `claude/hooks/adversary_marker_gate.py`) pastes the marker line (without its fence) into an owner issue comment (not the body; never through
+satisfy the gate. On an **outside** or App-pushed PR (never an agent's own), the operator (never an agent: `claude/hooks/adversary_marker_gate.py`) pastes the marker line (without its fence) into an owner issue comment (not the body; never through
 herdr, which mangles `<!-- … -->`), then:
 
 ```sh
@@ -267,7 +300,7 @@ approve-paste / approve-post / retrigger-marker / merge-now / stack-rebase never
 APPROVE; open-PR listing uses `--limit 500` (fail closed if that cap is hit).
 
 **After #484 on master (owner-trust + push rejudge):** owner-authored tips need
-no marker paste and no herdr HTML-comment paste. Use `approve-post` only for
+no marker paste and no herdr HTML-comment paste, and no operator step: the authoring lead merges when ready (AGENTS.md "Master is PR-only"). Use `approve-post` only for
 **outside** tips (owner issue comment). Prefer `merge-now` over raw
 `gh pr merge` so a red/missing `adversary-marker` cannot slip through.
 `merge-now` squash-merges at the tip head and falls back to GitHub
@@ -318,7 +351,7 @@ marker through herdr (body or comment). Prefer `approve-post` (GitHub API).
 Default `--via auto`: always a **comment** (an operator comment approves an outside PR and an owner PR whose head
 the operator did not push; a body APPROVE counts for neither). `--via body` only forces it. Pushes by Cursor Cloud
 Agents (`cursor[bot]`), Codex or any App onto an operator-authored PR make it an outside PR for the gate until the
-operator comments a marker.
+operator comments a marker (the exception; an agent's own PR needs none, and the lead never asks for one).
 
 `approve-post` posts only when `gh api user` is the operator's login (`djbclark`, not the repository owner) and both
 `--i-reviewed` and `--yes` are set (otherwise dry-run). `--expect-head N=40hex`
@@ -467,11 +500,11 @@ A missing file (HTTP 404) is no override; any other failure, or a file that does
 (AGENTS.md order 11).
 
 **Findings and triage** (the exact rules are in `bin/review_bots.py` and `docs/code-review.md` rule 9): an unresolved
-review thread whose first comment is the bot's (or, for a bot with `thread_markers`, that carries one), or a top-level finding: EVERY non-pending review of the bot whose body matches its patterns (a later `Actionable comments posted: 0` review does not erase an earlier body-only, outside-the-diff finding; `triage all:` clears them in one comment) and the bot's latest issue comment matching its patterns. A CodeRabbit review with inline comments therefore also needs a `triage <id|all>:` comment after its threads are resolved. Triaged = the thread is resolved **by `djbclark`** (a resolve by the PR author, another writer or the bot itself, which auto-resolves, does not count), or a later reply (created after the bot's last edit of its finding) authored by
+review thread whose first comment is the bot's (or, for a bot with `thread_markers`, that carries one), or a top-level finding: EVERY non-pending review of the bot whose body matches its patterns (a later `Actionable comments posted: 0` review does not erase an earlier body-only, outside-the-diff finding; `triage all:` clears them in one comment) and the bot's latest issue comment matching its patterns. A CodeRabbit review with inline comments therefore also needs a `triage <id|all>:` comment after its threads are resolved. Triaged = the thread is resolved **by `djbclark`** (a resolve by the PR author, another writer or the bot itself, which auto-resolves, does not count), or a later reply (created after the bot's last edit of its finding that **changed the finding**, see below) authored by
 `djbclark`'s GitHub User account (login and pinned id; a bot, the PR author, a lookalike or a renamed account never
 counts) starts with `fixed` / `wontfix` / `won't fix` / `not a bug` / `not an issue` / `by design` / `deferred` and a
 reason of at least three characters; a top-level finding needs a later issue comment from that account with a line
-`triage <id|all>: <verdict> <reason>`. An owner comment that was ever edited is not a triage (a writer or an App can edit another user's comment and edit history is not read): post a new one. Open Low: a comment an App posted with the operator's token reads as the operator's.
+`triage <id|all>: <verdict> <reason>`. **The bot's edit floor (2026-12-05):** a bot comment's `lastEditedAt` alone is not the floor, because CodeRabbit edits its anchor AFTER the operator's reply (it appends `✅ Addressed in commit ...` / `✅ Confirmed as addressed by ...` and auto-resolves), which made `djbclark`'s `fixed` reply look stale and the thread `untriaged` (PR 1299). The floor is the creation time, moved forward only to the `editedAt` of a version whose text differs from the previous one (`_finding_floor` in `bin/review_bots.py`). Texts are compared exactly except for line endings and trailing whitespace (indentation inside a code suggestion counts), and, for CodeRabbit only (`STATUS_LINE_BOT_IDS`), the LAST line of the body is removed whole (with its blank line before it) when it is exactly `✅ Addressed in commit <sha>`, `✅ Addressed in commits <sha> to <sha>` or `✅ Confirmed as addressed by @user` (case-sensitive, emoji required, nothing after it); a status-shaped line anywhere else, with other text, or from another bot is finding text and reopens the thread. The versions come from `userContentEdits(first:10){totalCount nodes{editedAt deletedAt diff}}` (`diff` carries the full body of each version, probed live), read in ONE extra batched `nodes(ids:[...])` query per 25 anchors and only for an unresolved thread whose bot anchor was edited after an owner triage reply (the only case the floor decides); nested in the per-thread query the history cost 101 GraphQL points a page instead of 1 (adversary, measured), so it is never put there. Fail closed to `lastEditedAt` (any edit reopens the thread) when the history cannot be trusted whole: the batch query failed or was not asked, no history, `totalCount` not matching or more than 10 versions, a deleted edit, timestamps out of order, fewer than two versions, a first version that is not the original, or a last version that is not the current `lastEditedAt` and body byte for byte. A genuinely changed finding, with or without a status line, still reopens it. The same floor is not applied to review bodies and issue comments (`_top_findings`), which keep `lastEditedAt`. An owner comment that was ever edited is not a triage (a writer or an App can edit another user's comment and edit history is not read): post a new one. Open Low: a comment an App posted with the operator's token reads as the operator's.
 
 **Trust root.** The default list is read from the checkout that runs the tool: run `ade-merge-ready` from master or the installed copy, never from the PR's own worktree. An override's regex patterns may not contain a quantified group or more than one `.*` / `.+` (a heuristic backtracking guard, not a proof: a hostile default-branch override can still hang the tool, and the default branch is the repo's own); `--merged-limit` is capped at 40 PRs (about 5 GraphQL calls each).
 

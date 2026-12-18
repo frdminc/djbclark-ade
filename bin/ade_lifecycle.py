@@ -10,7 +10,7 @@ Implements operator requirements (2026-12-01, Issue #1143):
    remaining work profile and fresh quota/cost — preferring cheaper qualified leads for watch and
    external-wait tails, escalating only for complex code/security decisions, surfacing the
    effective router floor (not merely aiuse's display floor), and NEVER inheriting frontier
-   `astra` or `fable` automatically.
+   `astra`, `fable` or `mythos` automatically.
 4. Safety invariants: preserve unattended (`yolo`) mode, standing watcher roles, and never force
    or archive before explicit successor acknowledgement.
 5. Observable structured decision records persisted atomically (`0600`, `O_NOFOLLOW`, bounded size).
@@ -82,6 +82,8 @@ WORK_PROFILE_MAX_EFFORT: dict[str, str] = {
 
 EFFORT_RANK: dict[str, int] = {"low": 1, "medium": 2, "high": 3, "max": 4, "ultracode": 4}
 LEAD_MIN_EFFORT = "high"
+JUDGMENT_EFFORTS = frozenset({LEAD_MIN_EFFORT, "xhigh", "max", "ultracode"})
+JUDGMENT_PROFILES = frozenset({"complex_code", "security_review"})
 
 
 def is_lead_role(role: str | None) -> bool:
@@ -95,7 +97,7 @@ def is_lead_role(role: str | None) -> bool:
     return bool(tokens and (tokens[0] == "lead" or tokens[-1] == "lead"))
 
 # Frontier-only model markers that MUST NEVER be automatically selected or inherited on handoff.
-FRONTIER_MODEL_MARKERS = ("astra", "fable")
+FRONTIER_MODEL_MARKERS = ("astra", "fable", "mythos")
 
 DEFAULT_QUOTA_FLOOR = 15.0
 DEFAULT_COMPACTION_COST_TOKENS = 150_000
@@ -175,7 +177,7 @@ def _require_finite_float(
 
 
 def is_frontier_model(model: str | None) -> bool:
-    """True when `model` names a frontier-only model (`astra`, `fable`) barred from automatic handoff."""
+    """True when `model` names a frontier-only model (`astra`, `fable`, `mythos`) barred from automatic handoff."""
     if not isinstance(model, str) or not model.strip():
         return False
     low = model.strip().lower()
@@ -212,6 +214,7 @@ def cap_thinking_for_profile(
     work_profile: str,
     *,
     role: str | None = None,
+    require_judgment: bool = False,
 ) -> str | None:
     """Bound an explicit router reasoning effort for `work_profile` (enforcing `high` floor for leads).
 
@@ -219,7 +222,7 @@ def cap_thinking_for_profile(
     """
     if thinking is None or not isinstance(thinking, str) or not _THINKING_RE.fullmatch(thinking):
         return None
-    if is_lead_role(role):
+    if is_lead_role(role) or require_judgment:
         cur_r = EFFORT_RANK.get(thinking.lower())
         min_r = EFFORT_RANK[LEAD_MIN_EFFORT]
         if cur_r is not None and cur_r < min_r:
@@ -389,6 +392,7 @@ def evaluate_handoff_route(
     current_model: str | None = None,
     current_thinking: str | None = None,
     role: str | None = None,
+    require_judgment: bool = False,
     excluded_pools: Sequence[str] = (),
     runner: Callable[..., Any] | None = None,
     env: Mapping[str, str] | None = None,
@@ -398,7 +402,7 @@ def evaluate_handoff_route(
 ) -> dict[str, Any]:
     """Evaluate the best available eligible successor route for `work_profile` on a handoff.
 
-    Never selects `astra` or `fable`. Enforces effective router floors, fresh quota, role pool
+    Never selects `astra`, `fable` or `mythos`. Enforces effective router floors, fresh quota, role pool
     constraints, and unattended mode verification (`mode_verifier` when provided).
     """
     if work_profile not in VALID_WORK_PROFILES:
@@ -415,7 +419,7 @@ def evaluate_handoff_route(
             "candidates_evaluated": [],
             "reason": "no-route-needed-for-done-profile",
         }
-    if lead_floor:
+    if lead_floor or require_judgment:
         # Operator ruling (2026-12-01, home rule 32): a lead makes merge, adversary, and install
         # judgments and must never step down below judgment / high effort regardless of work_profile.
         kinds = ("judgment",)
@@ -474,55 +478,50 @@ def evaluate_handoff_route(
             argv.extend(("--role", role))
         for pool in excluded:
             argv.extend(("--exclude", pool))
-        try:
-            res = run_fn(argv, env=run_env, capture_output=True, text=True, timeout=60)
-            if res.returncode != 0:
-                return None
-            return json.loads(res.stdout)
-        except (OSError, subprocess.TimeoutExpired, ValueError, TypeError):
-            return None
+        res = run_fn(argv, env=run_env, capture_output=True, text=True, timeout=60)
+        if res.returncode != 0:
+            raise OSError("router plan failed")
+        return json.loads(res.stdout)
 
     evaluated: list[dict[str, Any]] = []
-    stale_seen = False
-
     for kind in kinds:
         excluded = set(base_excluded)
         for _ in range(MAX_ROUTE_CANDIDATE_ATTEMPTS):
-            data = _call_planner(kind, sorted(excluded))
-            if not isinstance(data, dict):
+            refusal = None
+            try:
+                data = _call_planner(kind, sorted(excluded))
+            except (OSError, subprocess.TimeoutExpired):
+                refusal = "router-unavailable"
+            except (ValueError, TypeError):
+                refusal = "router-invalid-plan"
+            else:
+                if not isinstance(data, dict) or type(data.get("stale")) is not bool:
+                    refusal = "router-invalid-plan"
+                elif data["stale"]:
+                    refusal = "quota-snapshot-stale"
+                else:
+                    slices = data.get("slices")
+                    if not isinstance(slices, list) or len(slices) != 1 or not isinstance(slices[0], dict):
+                        refusal = "router-invalid-plan"
+            if refusal:
                 evaluated.append({
                     "kind": kind,
                     "service": None,
                     "accepted": False,
-                    "reject_reason": "router-unavailable",
-                })
-                break
-            if data.get("stale") is not False:
-                stale_seen = True
-                evaluated.append({
-                    "kind": kind,
-                    "service": None,
-                    "accepted": False,
-                    "reject_reason": "quota-snapshot-stale",
-                })
-                break
-            slices = data.get("slices")
-            if not isinstance(slices, list) or len(slices) != 1 or not isinstance(slices[0], dict):
-                evaluated.append({
-                    "kind": kind,
-                    "service": None,
-                    "accepted": False,
-                    "reject_reason": "router-invalid-plan",
+                    "reject_reason": refusal,
                 })
                 break
             row = slices[0]
             svc_name = row.get("service")
             if not isinstance(svc_name, str) or not svc_name or not _SAFE_POOL_RE.fullmatch(svc_name):
+                unrouted = all(key in row and row[key] is None for key in ("service", "agent", "model", "dispatch"))
+                why = row.get("why")
                 evaluated.append({
                     "kind": kind,
                     "service": None,
                     "accepted": False,
-                    "reject_reason": str(row.get("why") or "no-eligible-pool"),
+                    "reject_reason": "no-eligible-pool" if unrouted else "router-invalid-plan",
+                    "detail": " ".join(why.split())[:240] if unrouted and isinstance(why, str) else None,
                     "barred": row.get("barred") if isinstance(row.get("barred"), list) else [],
                 })
                 break
@@ -547,7 +546,25 @@ def evaluate_handoff_route(
                 excluded.add(svc_name)
                 continue
             target_provider, target_model, routed_effort = parsed
-            target_thinking = cap_thinking_for_profile(routed_effort, work_profile, role=role)
+            target_thinking = cap_thinking_for_profile(
+                routed_effort, work_profile, role=role, require_judgment=require_judgment,
+            )
+            if (
+                (lead_floor or require_judgment)
+                and (
+                    (target_thinking is None and target_provider != "pi")
+                    or (target_thinking is not None and target_thinking.lower() not in JUDGMENT_EFFORTS)
+                )
+            ):
+                evaluated.append({
+                    "kind": kind,
+                    "service": svc_name,
+                    "accepted": False,
+                    "reject_reason": "unverified-judgment-effort",
+                    **floor_info,
+                })
+                excluded.add(svc_name)
+                continue
 
             if role_allowed is not None and svc_name not in role_allowed:
                 evaluated.append({
@@ -670,7 +687,9 @@ def evaluate_handoff_route(
                 ),
             }
 
-    reason = "quota-snapshot-stale" if stale_seen else "no-eligible-successor-route"
+    refusals = {candidate["reject_reason"] for candidate in evaluated}
+    reason = next((reason for reason in ("quota-snapshot-stale", "router-invalid-plan", "router-unavailable")
+                   if reason in refusals), "no-eligible-successor-route")
     return {
         "work_profile": work_profile,
         "eligible": False,
@@ -683,10 +702,9 @@ def evaluate_handoff_route(
 
 
 # Conservative default context ceilings for non-Claude Paseo providers when `ContextWindow` is not explicitly reported.
-# Antigravity Gemini models expose up to 512k context in Antigravity (`docs/model-routing.md`); Codex defaults to ~272k.
+# Antigravity Gemini models expose up to 512k context in Antigravity (`docs/model-routing.md`).
 NON_CLAUDE_CONTEXT_WINDOWS: dict[str, int] = {
     "antigravity": 512_000,
-    "codex": 272_000,
 }
 
 
@@ -749,6 +767,28 @@ def _pi_configured_ceiling(provider: str, model: str) -> int | None:
     return None
 
 
+def _pi_model_ceiling(model: str, snapshot: Mapping[str, Any] | None) -> int | None:
+    provider, _, model_id = model.partition("/")
+    if not model_id:
+        return None
+    for key in ("runtimeInfo", "config"):
+        block = snapshot.get(key) if snapshot else None
+        if isinstance(block, dict) and block.get("model") == model:
+            if (ceiling := _context_window(block)) is not None:
+                return ceiling
+    if (ceiling := _pi_configured_ceiling(provider, model_id)) is not None:
+        return ceiling
+    if provider in _PI_GO_PROVIDERS:
+        return _PI_GO_CONTEXT_WINDOWS.get(model_id)
+    if provider in {"clinepass", "clinepass-t-e", "clinepass-dclark-us"}:
+        catalog = Path(__file__).resolve().parents[1] / "pi-extensions" / "clinepass" / "models.json"
+        with contextlib.suppress(OSError, ValueError):
+            for entry in json.loads(catalog.read_text()):
+                if isinstance(entry, dict) and entry.get("id") == model_id:
+                    return _context_window(entry)
+    return None
+
+
 def _non_claude_ceiling(
     provider: str | None,
     model: str | None,
@@ -764,17 +804,10 @@ def _non_claude_ceiling(
         return NON_CLAUDE_CONTEXT_WINDOWS[prov]
     mod = (model or "").strip()
     if prov == "pi" and mod:
-        model_provider, _, model_id = mod.partition("/")
-        if model_id:
-            for key in ("runtimeInfo", "config"):
-                block = snapshot.get(key) if snapshot else None
-                if isinstance(block, dict) and block.get("model") == mod:
-                    if (ceiling := _context_window(block)) is not None:
-                        return ceiling
-            if (ceiling := _pi_configured_ceiling(model_provider, model_id)) is not None:
-                return ceiling
-        if model_provider in _PI_GO_PROVIDERS:
-            return _PI_GO_CONTEXT_WINDOWS.get(model_id)
+        if (ceiling := _pi_model_ceiling(mod, snapshot)) is not None:
+            return ceiling
+        if mod.partition("/")[0] in _PI_GO_PROVIDERS:
+            return None
         mod = mod.rsplit("/", 1)[-1].lower()
         if mod.startswith("gemini-"):
             return 512_000
@@ -878,11 +911,15 @@ def _agy_session_id(paseo_home: Path, agent_id: str | None) -> str | None:
 def _pi_prompt_tokens(usage: Any) -> int | None:
     if not isinstance(usage, dict):
         return None
+    total = usage.get("totalTokens")
+    if type(total) is int and 0 < total <= sys.maxsize:
+        return total
     # Pi records uncached input, cache reads, cache writes, and assistant output separately.
     # The assistant's own output remains in active context for the next turn.
     parts = (usage.get("input"), usage.get("cacheRead", 0), usage.get("cacheWrite", 0), usage.get("output", 0))
     if all(type(value) is int and value >= 0 for value in parts):
-        return sum(parts) or None
+        total = sum(parts)
+        return total if 0 < total <= sys.maxsize else None
     return None
 
 
@@ -957,20 +994,206 @@ def _read_pi_context(stream, session_id: str) -> int | None:
     return math.ceil(active_bytes / _BYTES_PER_TOKEN) if active_bytes else None
 
 
-def _pi_transcript_tokens(snapshot: Mapping[str, Any]) -> int | None:
+def _pi_native_transcript(snapshot: Mapping[str, Any]) -> tuple[Path, str] | None:
     persistence = snapshot.get("persistence")
     if not isinstance(persistence, dict):
         return None
     handle, session = persistence.get("nativeHandle"), persistence.get("sessionId")
     if not isinstance(handle, str) or not isinstance(session, str) or not _UUID.fullmatch(session):
         return None
-    home = Path.home()
+    relative = Path(handle).relative_to(Path.home())
     sessions = _PI_AGENT_DIR / "sessions"
-    relative = Path(handle).relative_to(home)
-    if not relative.is_relative_to(sessions) or relative.suffix != ".jsonl":
+    if not relative.is_relative_to(sessions) or ".." in relative.parts or relative.suffix != ".jsonl":
+        raise ValueError("Pi transcript handle is outside the sessions directory")
+    return relative, session
+
+
+def _pi_transcript_tokens(snapshot: Mapping[str, Any]) -> int | None:
+    native = _pi_native_transcript(snapshot)
+    if native is None:
         return None
-    with _open_regular_beneath(home, relative) as stream:
+    relative, session = native
+    with _open_regular_beneath(Path.home(), relative) as stream:
         return _read_pi_context(stream, session)
+
+
+_PI_START_TOLERANCE_SECONDS = 120
+_PI_TAIL_BLOCK_BYTES = 64 * 1024
+
+
+def _pi_timestamp(value: Any) -> datetime.datetime | None:
+    if isinstance(value, str):
+        with contextlib.suppress(ValueError):
+            timestamp = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+            if timestamp.tzinfo is not None:
+                return timestamp
+    return None
+
+
+def _pi_header(stream) -> dict[str, Any]:
+    raw = stream.readline(_PI_TAIL_BLOCK_BYTES + 1)
+    if len(raw) > _PI_TAIL_BLOCK_BYTES:
+        raise ValueError("Pi transcript header exceeds the read limit")
+    row = json.loads(raw)
+    if not isinstance(row, dict) or row.get("type") != "session":
+        raise ValueError("expected a Pi session header")
+    return row
+
+
+def _pi_nearest_transcript(
+    cwd: Any, created_at: Any, session_id: Any,
+) -> tuple[Path, str] | None:
+    created = _pi_timestamp(created_at)
+    if created is None or not isinstance(cwd, str):
+        return None
+    cwd = os.path.normpath(os.path.expanduser(cwd))
+    if not os.path.isabs(cwd):
+        return None
+    directory = _PI_AGENT_DIR / "sessions" / ("--" + cwd.lstrip("/").replace("/", "-") + "--")
+    home = Path.home()
+    best = None
+    with _open_directory_beneath(home, directory) as fd, os.scandir(fd) as entries:
+        for entry in entries:
+            session = entry.name.removesuffix(".jsonl").rpartition("_")[2]
+            if (not entry.name.endswith(".jsonl") or not _UUID.fullmatch(session)
+                    or (isinstance(session_id, str) and _UUID.fullmatch(session_id) and session != session_id)):
+                continue
+            relative = directory / entry.name
+            try:
+                with _open_regular_beneath(home, relative) as stream:
+                    header = _pi_header(stream)
+                    mtime = os.fstat(stream.fileno()).st_mtime_ns
+            except (OSError, ValueError, RecursionError):
+                continue
+            start = _pi_timestamp(header.get("timestamp"))
+            # The slash-to-dash slug can collide across distinct working directories.
+            if start is None or header.get("id") != session or header.get("cwd") != cwd:
+                continue
+            distance = abs((start - created).total_seconds())
+            candidate = (distance, -mtime, relative, session)
+            if distance <= _PI_START_TOLERANCE_SECONDS and (best is None or candidate < best):
+                best = candidate
+    return (best[2], best[3]) if best is not None else None
+
+
+def _pi_tail_records(stream):
+    """Yield the last complete records first, with bounded I/O on large transcripts."""
+    header_end = stream.tell()
+    end = stream.seek(0, os.SEEK_END)
+    lower = max(header_end, end - _PI_TRANSCRIPT_LIMIT)
+    carry = b""
+    last_line = True
+    while end > lower:
+        start = max(lower, end - _PI_TAIL_BLOCK_BYTES)
+        stream.seek(start)
+        lines = (stream.read(end - start) + carry).split(b"\n")
+        carry = lines.pop(0)
+        if len(carry) > _PI_LINE_LIMIT:
+            raise ValueError("Pi transcript line exceeds the scan limit")
+        if start == header_end:
+            lines.insert(0, carry)
+        for line in reversed(lines):
+            if len(line) > _PI_LINE_LIMIT:
+                raise ValueError("Pi transcript line exceeds the scan limit")
+            if line:
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    if not last_line:
+                        raise
+                else:
+                    if not isinstance(row, dict):
+                        raise ValueError("expected a Pi transcript object")
+                    yield row
+            last_line = False
+        end = start
+
+
+def _pi_route(provider: Any, model: Any) -> str:
+    if isinstance(provider, str) and provider and isinstance(model, str) and model:
+        return f"{provider}/{model}"
+    return ""
+
+
+def _pi_latest_usage(stream) -> tuple[int | None, str, str]:
+    parent = None
+    first = True
+    model = ""
+    for row in _pi_tail_records(stream):
+        if not first and (parent is None or row.get("id") != parent):
+            if parent is None:
+                break
+            continue
+        first = False
+        parent = row.get("parentId")
+        kind = row.get("type")
+        if kind == "compaction":
+            return None, model, "compacted"
+        if kind in ("context_edit", "branch_summary"):
+            break  # Older usage does not measure the edited or summarized prompt.
+        if kind == "model_change" and not model:
+            model = _pi_route(row.get("provider"), row.get("modelId"))
+        message = row.get("message")
+        if kind != "message" or not isinstance(message, dict) or message.get("role") != "assistant":
+            continue
+        if message.get("stopReason") in ("aborted", "error"):
+            continue
+        total = _pi_prompt_tokens(message.get("usage"))
+        if total is not None:
+            return total, model or _pi_route(message.get("provider"), message.get("model")), "ok"
+        break
+    return None, model, "no-usage"
+
+
+def _pi_sample_from_transcript(location: tuple[Path, str]) -> dict[str, Any]:
+    relative, session = location
+    home = Path.home()
+    with _open_regular_beneath(home, relative) as stream:
+        if _pi_header(stream).get("id") != session:
+            raise ValueError("Pi session header does not match the session ID")
+        tokens, model, status = _pi_latest_usage(stream)
+    return dict(session=session, transcript=str(home / relative), status=status, tokens=tokens, model=model)
+
+
+def pi_context_sample(agent: Mapping[str, Any], paseo_home: Path) -> dict[str, Any]:
+    """Read Pi's last persisted usage and exact model window for the fleet readout."""
+    model = agent["provider"].partition("/")[2]
+    snapshot: Mapping[str, Any] = {}
+    sample = dict(session=None, transcript=None, status="no-transcript", tokens=None, transcript_match=None)
+    try:
+        try:
+            snapshot = _context_agent_snapshot(paseo_home, agent["id"], "pi") or {}
+        except FileNotFoundError:
+            pass
+        native = None
+        with contextlib.suppress(ValueError):
+            native = _pi_native_transcript(snapshot)
+        if native is not None:
+            with contextlib.suppress(FileNotFoundError):
+                sample.update(_pi_sample_from_transcript(native), transcript_match="native-handle")
+        if sample["transcript"] is None:
+            persistence = snapshot.get("persistence")
+            known_id = persistence.get("sessionId") if isinstance(persistence, dict) else None
+            nearest = _pi_nearest_transcript(
+                snapshot.get("cwd") or agent.get("cwd"),
+                snapshot.get("createdAt") or agent.get("createdAt"), known_id,
+            )
+            if nearest is not None:
+                sample.update(_pi_sample_from_transcript(nearest), transcript_match="cwd-start")
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, RecursionError):
+        sample["status"] = "unreadable"
+    native_model = sample.pop("model", "")
+    model = model or native_model
+    if not model:
+        for key in ("runtimeInfo", "config"):
+            block = snapshot.get(key)
+            if isinstance(block, dict) and isinstance(block.get("model"), str) and block["model"]:
+                model = block["model"]
+                break
+    sample["ceiling"] = _context_window(agent) or _pi_model_ceiling(model, snapshot)
+    return sample
 
 
 def _read_agy_context(stream) -> int | None:
@@ -1026,6 +1249,104 @@ def _agy_transcript_tokens(paseo_home: Path, agent_id: str | None) -> int | None
     return measured
 
 
+_CODEX_ROLLOUT_TAIL_BYTES = 4 * 1024 * 1024
+_CODEX_SESSION_META_BYTES = 256 * 1024
+
+
+def _codex_rollout_context(stream, session_id: str) -> tuple[int | None, int | None]:
+    """Read the newest complete native usage pair for the active Codex thread."""
+    header = stream.readline(_CODEX_SESSION_META_BYTES + 1)
+    if len(header) > _CODEX_SESSION_META_BYTES:
+        raise ValueError("Codex session metadata exceeds the read limit")
+    meta = json.loads(header)
+    payload = meta.get("payload") if isinstance(meta, dict) else None
+    if not isinstance(payload, dict) or meta.get("type") != "session_meta" or payload.get("id") != session_id:
+        raise ValueError("Codex rollout does not belong to the requested session")
+
+    size = stream.seek(0, os.SEEK_END)
+    offset = max(len(header), size - _CODEX_ROLLOUT_TAIL_BYTES)
+    stream.seek(offset)
+    tail = stream.read(size - offset)
+    if offset > len(header):
+        # The first line may start in the middle of a record.
+        tail = tail.partition(b"\n")[2]
+    # A concurrent writer can leave a truncated final record.
+    lines = tail.split(b"\n")[:-1]
+    for line in reversed(lines):
+        if not any(marker in line for marker in (b'"token_count"', b'"compacted"', b'"context_compacted"')):
+            continue
+        record = json.loads(line)
+        if not isinstance(record, dict):
+            continue
+        event = record.get("payload")
+        if record.get("type") == "compacted" or (
+            record.get("type") == "event_msg" and isinstance(event, dict) and event.get("type") == "context_compacted"
+        ):
+            return None, None
+        if record.get("type") != "event_msg" or not isinstance(event, dict) or event.get("type") != "token_count":
+            continue
+        info = event.get("info")
+        if info is None:  # Codex also emits token-count events with no measurement.
+            continue
+        if not isinstance(info, dict):
+            return None, None
+        usage = info.get("last_token_usage")
+        used = usage.get("total_tokens") if isinstance(usage, dict) else None
+        maximum = info.get("model_context_window")
+        if type(used) is int and used > 0 and type(maximum) is int and maximum > 0:
+            return used, maximum
+        return None, None
+    return None, None
+
+
+def _codex_context(
+    source: Mapping[str, Any],
+    paseo_home: Path,
+    agent_id: str | None,
+    codex_home: Path,
+) -> tuple[int | None, int | None]:
+    usage = source.get("LastUsage") or source.get("lastUsage")
+    usage = usage if isinstance(usage, Mapping) else {}
+    explicit_window = _context_window(source)
+    try:
+        snapshot = _context_agent_snapshot(paseo_home, agent_id, "codex")
+        if snapshot is not None:
+            sessions = set()
+            for key in ("persistence", "runtimeInfo"):
+                block = snapshot.get(key)
+                session = block.get("sessionId") if isinstance(block, dict) else None
+                if isinstance(session, str) and _UUID.fullmatch(session):
+                    sessions.add(session)
+            if len(sessions) != 1:
+                return None, explicit_window
+            session_id = next(iter(sessions))
+            # The configured sessions root may be a symlink. The rollout and dated
+            # directories under it must be regular entries in that trusted root.
+            sessions_root = (codex_home / "sessions").resolve(strict=True)
+            rollouts = list(sessions_root.glob(f"????/??/??/rollout-*-{session_id}.jsonl"))
+            if len(rollouts) > 1:
+                return None, explicit_window
+            if rollouts:
+                # The daemon may retain lastUsage across compaction. The local
+                # rollout can invalidate that pair until the next measurement.
+                with _open_regular_beneath(sessions_root, rollouts[0].relative_to(sessions_root)) as stream:
+                    return _codex_rollout_context(stream, session_id)
+    except FileNotFoundError:
+        pass  # No local freshness evidence (e.g. a remote daemon).
+    except (OSError, ValueError, RecursionError):
+        return None, explicit_window
+
+    used = usage.get("ContextWindowUsedTokens", usage.get("contextWindowUsedTokens"))
+    maximum = usage.get("ContextWindowMaxTokens", usage.get("contextWindowMaxTokens"))
+    if type(used) is int and used > 0 and type(maximum) is int and maximum > 0:
+        return used, maximum
+
+    # Older inspect results expose the last input, with cached tokens already
+    # included. Report what is known without inventing a model-wide denominator.
+    reported_input = usage.get("InputTokens", usage.get("inputTokens"))
+    return (reported_input if type(reported_input) is int and reported_input > 0 else None), explicit_window
+
+
 def probe_non_claude_context(
     source: Mapping[str, Any] | None,
     *,
@@ -1033,8 +1354,9 @@ def probe_non_claude_context(
     model: str | None = None,
     agent_id: str | None = None,
     paseo_home: Path | None = None,
+    codex_home: Path | None = None,
 ) -> tuple[int | None, int | None]:
-    """Return context tokens and ceiling, using native transcript usage for Pi and Antigravity."""
+    """Return context tokens and ceiling, preferring provider-native measurements."""
     if not isinstance(source, Mapping):
         return None, None
     prov_raw = provider or (source.get("Provider") if isinstance(source.get("Provider"), str) else None)
@@ -1043,6 +1365,9 @@ def probe_non_claude_context(
         return None, None
     mod_raw = model or (source.get("Model") if isinstance(source.get("Model"), str) else None)
     state_home = paseo_home or Path(os.environ.get("PASEO_HOME") or Path.home() / ".paseo")
+    if prov == "codex":
+        native_home = codex_home or Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+        return _codex_context(source, state_home, agent_id, native_home)
     if prov == "pi":
         snapshot = None
         with contextlib.suppress(OSError, ValueError, RecursionError):
@@ -1106,6 +1431,7 @@ def evaluate_lifecycle(
     cwd: str | Path = ".",
     lead_id: str = "",
     role: str | None = None,
+    require_judgment: bool = False,
     excluded_pools: Sequence[str] = (),
     compaction_cost_tokens: int = DEFAULT_COMPACTION_COST_TOKENS,
     cold_start_cost_tokens: int = DEFAULT_COLD_START_COST_TOKENS,
@@ -1305,6 +1631,7 @@ def evaluate_lifecycle(
             current_model=current_model,
             current_thinking=current_thinking,
             role=role,
+            require_judgment=require_judgment,
             excluded_pools=excluded_pools,
             runner=runner,
             env=env,

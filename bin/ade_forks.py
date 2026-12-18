@@ -17,8 +17,29 @@ from typing import Any
 from urllib.parse import urlsplit
 
 POLICY_PATH = Path(__file__).resolve().parent.parent / "config" / "forks.toml"
-IDENTIFIER = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
-TAG_PREFIX = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
+IDENTIFIER = re.compile(r"^[a-z0-9][a-z0-9._-]*\Z")
+TAG_PREFIX = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*\Z")
+BRANCH_CHANNEL_REF = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._/-]*\Z")
+
+
+def _valid_channel(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    if IDENTIFIER.fullmatch(value):
+        return True
+    if value.startswith("branch:"):
+        branch = value.removeprefix("branch:")
+        if (
+            not BRANCH_CHANNEL_REF.fullmatch(branch)
+            or branch.endswith("/")
+            or branch.endswith(".")
+            or ".." in branch
+            or "//" in branch
+        ):
+            return False
+        parts = branch.split("/")
+        return all(part and not part.startswith(".") and not part.endswith(".lock") for part in parts)
+    return False
 STRATEGIES = {"merge", "patch-queue", "master-snapshot"}
 FIELDS = {
     "id", "owner", "upstream", "fork", "channel", "tag_prefix", "strategy",
@@ -47,10 +68,12 @@ def load_policy(path: Path | None = None) -> list[dict[str, Any]]:
     for row in rows:
         if not isinstance(row, dict) or set(row) - FIELDS:
             raise PolicyError("unknown fork component fields")
-        for key in ("id", "owner", "channel", "compatibility_group"):
+        for key in ("id", "owner", "compatibility_group"):
             value = row.get(key)
             if not isinstance(value, str) or not IDENTIFIER.fullmatch(value):
                 raise PolicyError(f"invalid fork component {key}")
+        if not _valid_channel(row.get("channel")):
+            raise PolicyError("invalid fork component channel")
         if row["id"] in ids:
             raise PolicyError(f"duplicate fork id: {row['id']}")
         ids.add(row["id"])

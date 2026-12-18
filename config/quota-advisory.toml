@@ -1,9 +1,16 @@
 # Advisory only; no routing/gate/acceptance effects. Percent REMAINING.
 [thresholds]
+# Global fallback lines, used when a pool reports no price-scaled floor.
 critical_left = 10
 conserve_left = 30
 max_age_seconds = 1500
+# Per-account lines (2026-12-05): a handoff costs roughly fixed absolute tokens, so the percent left that must trigger
+# it scales with the plan. When aiuse reports `floor_percent` for the pool's account (clamp(reserve_usd / price * 100,
+# 2, 20): 5 on a $200 Max 20x, 20 on a $20 Pro), critical = floor * critical_floor_multiple and conserve = floor *
+# conserve_floor_multiple (Max 5/15, Pro 20/60). Remove both keys to use only the global values.
+critical_floor_multiple = 1
+conserve_floor_multiple = 3
 
-# Optional per-pool overrides, keyed by the id printed by route_agent.py show:
+# Optional per-pool overrides, keyed by the id printed by route_agent.py show (an explicit override beats the floor):
 # [pools.antigravity]
 # conserve_left = 40

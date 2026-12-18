@@ -1,0 +1,2 @@
+### Fixed
+- Added automatic `dangling_retired_step()` cleanup in `bin/skill-everywhere` (`--all` / `--check --all`) to detect and prune dangling symlinks (and retired ADE Grok Bot copies) pointing into any currently present managed skill root while preserving foreign links, real directories, and links to absent checkouts, and added read-only cross-TUI skill-directory auditing (`--skill-dirs`, `--skill-dirs-only`) to `bin/context-budget-check` (#1455).

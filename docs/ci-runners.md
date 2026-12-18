@@ -1,9 +1,11 @@
-# CI runners: WarpBuild is fallback-only
+# CI runners: GitHub-hosted for public repos and WarpBuild for private repos
 
-**Update 2026-11-25 (operator ruling via Paseo fork build 3 lead `afd98dd (afd98ddc-8604-4b0e-ac1b-13f7b58e6c62)`):** *"Let's change the rules to only use warpbuild if github isn't available or is failing. As I recall the speedup was not that substantial?"*
+**Update 2026-12-14.** Treat the `forgejo.mit.edu/djbclark/*` namespace as lost. The `SIPB/*` upstreams on `forgejo.mit.edu` remain public. Recovery recreates those repositories from local checkout history in private `frdminc` repositories, subject to a clean history scan and name availability. GitHub Actions CI for private organization repositories uses WarpBuild. Public repositories default to free GitHub-hosted runners. The public fallback policy below still applies. This is a runner decision for future CI changes. Review imported workflows before enabling them and track Forgejo registry and Hyades deployment recovery separately.
 
-- **Active rule:** Default and stay on GitHub-hosted runners (`macos-26` for macOS and `ubuntu-latest` for Linux, both free on public repos). Use [WarpBuild](https://www.warpbuild.com/docs/ci/quick-start) **only as a fallback when GitHub-hosted runners are unavailable or failing** (for example: a GitHub Actions runner outage, missing runner capacity/architecture, or a job that OOMs or fails on the GitHub-hosted runner's 3 vCPU / 7 GB spec).
-- **Speedup promotion rule removed:** The prior `> 10 min` and `>= 1.5x` (50% faster) promotion gate is retired. Do not move passing GitHub-hosted jobs to WarpBuild for speed alone; revert fallback jobs back to GitHub-hosted once GitHub runners are available and passing.
+**Update 2026-11-25 (public runner policy, operator ruling via Paseo fork build 3 lead `afd98dd (afd98ddc-8604-4b0e-ac1b-13f7b58e6c62)`):** *"Let's change the rules to only use warpbuild if github isn't available or is failing. As I recall the speedup was not that substantial?"*
+
+- **Public repositories:** Default and stay on GitHub-hosted runners (`macos-26` for macOS and `ubuntu-latest` for Linux, both free on public repos). Use [WarpBuild](https://www.warpbuild.com/docs/ci/quick-start) **only as a fallback when GitHub-hosted runners are unavailable or failing** (for example: a GitHub Actions runner outage, missing runner capacity/architecture, or a job that OOMs or fails on the GitHub-hosted runner's 3 vCPU / 7 GB spec).
+- **Speedup promotion rule removed:** The prior `> 10 min` and `>= 1.5x` (50% faster) promotion gate is retired. Move a public job back to GitHub-hosted when the runner is available and passing.
 - On 2026-11-25, Paseo's `fork-desktop-build.yml` was also switched from `warp-macos-26-arm64-6x` back to free GitHub-hosted `macos-26`.
 
 **History (superseded defaults):** On 2026-11-22 (operator ruling via lead `4184015 (41840155-eb9e-4a7d-b449-a3b439d0daee)`), all four `frdminc` repos with any WarpBuild job (`warpbuild-pilot`, `tendcf`, `paseo`, `sudo-secretspec`; all public) were audited (**US$4.83 in 30 days**, 11 jobs, 71 billed minutes, 91% macOS 6x/12x, all from branch-only or one-off pilot workflows, none from default-branch CI) and moved to free runners (`sudo-secretspec` `ci/base` `linux-ci.yml`, `paseo` `fork-desktop-build.yml`; `warpbuild-pilot` `test.yml` is `workflow_dispatch` only; `tendcf` `spike/macos-check8-warp` deleted). The WarpBuild **spend cap is an operator-chosen target of US$10/month** for the `frdminc` org (2026-11-22), **not yet set**: the WarpBuild sign-in was refused, so an agent could not set it, and a hard-cap setting is unconfirmed (the operator sets it in the console at <https://app.warpbuild.com>; per-job cost is on Insights > Spend, CI tab; the app may offer only budget alerts, so confirm the setting exists before relying on it). Billing rounds each job up to whole minutes with a 1-minute floor.
@@ -12,7 +14,7 @@ The earlier **2026-11-13** snapshot (which promoted jobs `> 10 min` and `>= 1.5x
 
 ## A. Labels (WarpBuild's own mapping, `mcp__warpbuild__suggest_runner_labels`)
 
-Use a `warp-*` label only as a fallback when GitHub-hosted runners are unavailable or failing; mapping `ubuntu-latest` or `macos-26` to WarpBuild for jobs GitHub-hosted runners already run costs more than free.
+Use the corresponding `warp-*` label for private organization CI and for eligible public jobs during a GitHub-hosted runner outage or capacity failure.
 
 | GitHub-hosted | WarpBuild |
 |---|---|
@@ -22,8 +24,8 @@ Use a `warp-*` label only as a fallback when GitHub-hosted runners are unavailab
 | `macos-15` | `warp-macos-15-arm64-6x` |
 | `macos-14` | `warp-macos-14-arm64-6x` |
 
-Public list prices ([WarpBuild cloud runners](https://www.warpbuild.com/docs/ci/cloud-runners), page updated 2026-11-25, read
-2026-12-01), the rates in `config/ci-capacity.toml`: `warp-macos-26-arm64-6x` (6 vCPU, 14 GB) **USD 0.08/min**, the same for the
+Public list prices ([WarpBuild cloud runners](https://www.warpbuild.com/docs/ci/cloud-runners), page updated 2026-12-08, read
+2026-12-14), the rates in `config/ci-capacity.toml`: `warp-macos-26-arm64-6x` (6 vCPU, 14 GB) **USD 0.08/min**, the same for the
 macOS 15 and 14 6x runners; the Ubuntu x64 4x runners (4 vCPU, 16 GB) USD 0.008/min. WarpBuild's `warp-macos-latest-arm64-6x`
 aliases **macOS 15**, not 26, so use versioned `warp-*` labels only. Hosted `macos-latest` is mapped to the macOS 26 runner here;
 pin `macos-26` or `macos-15` in a workflow when the OS version matters. Prices change: re-read the page before relying on a quote.
@@ -31,15 +33,15 @@ pin `macos-26` or `macos-15` in a workflow when the OS version matters. Prices c
 Same-size mapping for other labels; go bigger (`8x`, `12x`) only when a smaller runner cannot complete the job (for example, OOM). Change only `runs-on`.
 Leave self-hosted labels and `runs-on` expressions alone and list them in the PR.
 
-## B. How to use WarpBuild as a fallback
+## B. Configuring WarpBuild
 
-1. Confirm GitHub-hosted runners are actually unavailable or failing for the job (record the outage, error, OOM, or failed run link). Do not switch passing jobs for speed.
-2. The WarpBuild GitHub app must be installed on the **organization** and have access to the repository. A personal-account repo cannot use WarpBuild (section C).
+1. For a public job, record the outage, error, OOM, or failed run link before switching to WarpBuild.
+2. The WarpBuild GitHub app must be installed on the **organization** and have access to the repository. Select only the eligible repositories in the app and runner group. A personal-account repo cannot use WarpBuild (section C).
 3. Public repo: the org's Default runner group (id 1, where WarpBuild registers) must allow public repositories
    (`gh api -X PATCH orgs/<org>/actions/runner-groups/1 -F allows_public_repositories=true`, needs `admin:org`: add it with
    `gh auth refresh -s admin:org` and drop it afterwards, or use the web UI). That opens every runner in the group to every repo the group
-   reaches, so also set group 1 to `visibility=selected` listing only the fallback repos, and install the app on "Only select repositories".
-4. Edit `runs-on` on only the affected secret-free job(s), confirm the fallback job starts on a `warp-*` runner, and switch `runs-on` back to GitHub-hosted once GitHub-hosted runners recover or the job passes there.
+   reaches, so set group 1 to `visibility=selected` with eligible private CI repositories and public fallback repositories. Install the app on "Only select repositories".
+4. Set `runs-on` on eligible read-only, secret-free jobs and confirm a job starts on the expected `warp-*` runner. Return public fallback jobs to GitHub-hosted capacity after recovery.
 5. MCP server (user scope): `claude mcp add --transport http --scope user warpbuild https://mcp.warpbuild.com/mcp && claude mcp login warpbuild`
    (the old `docs/apply-toolchain-prompt.md` is archived under `docs/history/`, so the entry lives here). Prefer `--scope local` in the repo
    being configured, or `claude mcp remove warpbuild` after setup: at user scope its vendor-written instructions load into every session, and
@@ -79,9 +81,9 @@ value: the UUID first stored there got 403 from `/runner_instance` and `/reports
 
 ## E. Cost and exposure
 
-WarpBuild bills per minute; the 4x Linux and 6x macOS sizes cost more per minute than GitHub-hosted (free on public repos) and are only used as a fallback when GitHub-hosted runners are unavailable or failing. Moving a job gives WarpBuild (a third party) its VM, so it sees every secret and token in the job.
+WarpBuild bills per job in whole minutes with a one-minute minimum. Before enabling private CI, estimate the sum across jobs, matrix legs, retries and scheduled runs against the USD 10/month organization target. Bound runtimes with `timeout-minutes` and cancel superseded runs. The USD 2/job and USD 10/month limits in `config/ci-capacity.toml` govern the fallback dispatcher. Direct workflow runs require their own controls in GitHub and WarpBuild. WarpBuild runs the VM and can see the job's secrets and tokens.
 
-1. **Never move** a job that has `secrets.*`, an `environment:` or any write permission, whatever its duration (here: `adversary-marker.yml`
+1. **Never move** a job that has `secrets.*`, an `environment:` or any write permission, in either private CI or public fallback (examples: `adversary-marker.yml`
    `marker`, the merge gate, and `roster.yml` `publish`). Only read-only, secret-free jobs qualify.
 2. Public repo: Settings -> Actions -> General -> "Approval for running fork pull request workflows from contributors" -> "Require approval
    for all external contributors". It covers fork `pull_request` runs only: never run `pull_request_target`, `workflow_run` or `issue_comment`
@@ -197,7 +199,7 @@ The repository provides **nothing**: no script path and no fixed command line. T
 of `head_sha`:
 
 ```bash
-BG_CI_PLATFORM=macos BG_CI_JOB=<fallback_job> ~/ops/site-private-djbclark/bin/bgrun <the repo's own local test command>
+BG_CI_PLATFORM=macos BG_CI_JOB=<fallback_job> ~/.local/bin/bgrun <the repo's own local test command>
 ```
 
 **Trust, isolation, and branch boundary (fail closed):**

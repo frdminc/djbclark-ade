@@ -1,0 +1,18 @@
+#!/usr/bin/env -S python3 -I
+"""ade-no-report-watch: tell the lead when a worker's first turn ends with its report stub untouched (issue #1287).
+
+  ade-no-report-watch [scan] [--grace-s 90] [--max-age-h 48] [--dry-run] [--json]
+  ade-no-report-watch list [--json]
+
+One pass over the launch receipts `ade-worker-run` writes. It never retries, archives or edits a worker or its stub. See
+docs/no-report-detector.md.
+"""
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+
+from ade_no_report import main  # noqa: E402
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,2 @@
+### Changed
+- `extrabar` MCP server is on demand only: `config/mcp-registry.toml` expects `on-demand` for claude, codex and cursor-agent (state `per-session`), `config/mcp-on-demand.toml` carries its command for `ade-worker-run --mcp extrabar`, and the Codex template no longer registers it. It spawned one `extrabar-mcp` per client session (26 alive, about 3 load per core) for 0 calls in 30 days (#1342).

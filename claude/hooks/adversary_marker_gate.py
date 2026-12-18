@@ -12,7 +12,7 @@ Denied: a command that runs a `gh` write and sends a LIVE APPROVE marker.
   * a `gh` write is a simple command (after `;`, `&&`, `|`, `(`, a newline, a shell keyword such as `if`/`then`/`do`/`while`,
     behind wrappers by basename such as `env`, `command`, `sudo`, `timeout`, `xargs`, `watch`, `parallel`, `find -exec`,
     `time`, a full-path `bg`, assignments, `cd`/`pushd DIR` (undone at `)`)) whose first two positional words, flags between them
-    allowed (`gh pr -R o/r edit`), are `pr|issue create|new|edit|comment|review|close|reopen`, or `gh api` with a body
+    allowed (`gh pr -R o/r edit`), are `pr|issue create|new|edit|comment|review|close|reopen` or `pr merge|revert`, or `gh api` with a body
     flag (`-f`/`-F`/`--field`/`--raw-field`/`--input`, attached forms too) at ANY endpoint, graphql included. Code-bearing
     strings (`bash -c`/`-lc`/`-ec "..."`, `eval "..."`, `$( ... )` inside a double-quoted word, three levels deep) are read
     again; a script heredoc that names `gh pr edit` or `gh api -f` counts, and one fed to a shell (`bash <<'EOF'`) is run
@@ -43,7 +43,7 @@ without naming `gh pr`/`gh api`); a body or body-file path held in a variable se
 a body file made by a command the hook does not read (`cp live.md b.md && gh ... --body-file b.md`); a `cd` in a shell function; a `cd` target set in another tool call or built by a command substitution (`cd $D`, `cd $(pwd)/sub`; `D=sub; cd $D` in one command is expanded); `gh pr create --fill*`
 (the body comes from commit messages); a `gh alias`; `git -C DIR`; a heredoc script in another language (`python3 - <<EOF`: its text is scanned, its file operands are not); more than three levels of `bash -c`; obfuscated markers
 (`$'\\x3c'`, a shell-built `verdict` key beside a decoy BLOCK); a text over 70,000 characters is scanned only up to there (GitHub rejects a body over 65,536). `bin/ade-merge-ready
-approve-post` is the operator's path: this hook does not see it (it is not a `gh` command), and only the operator, or an agent
+approve-post` is the operator's path, for outside or App-pushed PRs only (an agent's own PR needs no marker: AGENTS.md "Master is PR-only"): this hook does not see it (it is not a `gh` command), and only the operator, or an agent
 the operator tells to, runs it. An agent that wants the verdict recorded puts the marker in its report inside a fenced block.
 
 Failure modes (stated): fails OPEN, with a one-line stderr diagnostic that a hook on exit 0 does not show, for bad stdin,
@@ -94,7 +94,8 @@ PLAIN_FEEDERS = {"cat", "echo", "printf"}
 ENV_REF = re.compile(r"\$(?:\{(\w+)\}|(\w+))")
 U_ESCAPE = re.compile(r"\\u[0-9a-fA-F]{4}")
 ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-TEXT_VERBS = {"create", "new", "edit", "comment", "review", "close", "reopen"}
+# `pr revert --body` is a new PR's body; `pr merge --body` is the merge commit's (issue #1310).
+TEXT_VERBS = {"create", "new", "edit", "comment", "review", "close", "reopen", "merge", "revert"}
 SHELLS = {"bash", "sh", "zsh", "dash", "ksh"}
 RESERVED = {"if", "then", "else", "elif", "do", "while", "until", "!", "{", "coproc", "time", "case", "in"}
 SHELL_C = re.compile(r"^-[A-Za-z]*c$")
@@ -105,10 +106,17 @@ GH_VALUE_FLAGS = {"-R", "--repo", "--hostname", "-H", "--header", "-X", "--metho
                   "--cache", "-b", "--body", "-F", "--body-file", "-f", "--field", "--raw-field", "--input", "-T",
                   "--title", "--base", "-B", "--head", "--assignee", "-a", "--label", "-l", "--milestone", "-m",
                   "--project", "-p", "--reviewer", "--comment", "-c", "--reason", "-r"}
+# Before the verb, gh's parser (cobra) takes every `--flag` without `=` and every two-letter `-x` as taking the next word, since
+# the leaf command's flags are not known yet; only help (and `--version` at the root) is a switch there, and an empty word or a bare
+# `-` is skipped, not taken as the group or verb (issue #1323 item 7: `gh pr --subject x merge 5`; `gh pr "" comment`).
+PRE_VERB_SWITCHES = {"-h", "--help"}
+# Short flags that are switches for one verb although another verb gives them a value (`pr merge -m` is --merge, `pr review -r`
+# is --request-changes): the same table as the gh shim's VERB_SWITCHES, for the verbs whose bodies this gate reads.
+VERB_SWITCHES = {("pr", "review"): frozenset({"-a", "-c", "-r"}), ("pr", "merge"): frozenset({"-m", "-r", "-s", "-d"})}
 API_BODY_FLAG = re.compile(r"-[fF]|--field|--raw-field|--input")
 # the loose forms (a script's argv list, an unparseable command): `gh` then a group and a verb, quotes and commas between
 GH_TEXT_LOOSE = re.compile(r"""(?<![\w.-])gh['",\s]+(?:-\S+\s+)*(?:pr|issue)['",\s]+(?:-\S+\s+)*"""
-                           r"""(?:create|new|edit|comment|review|close|reopen)(?![\w-])""")
+                           r"""(?:create|new|edit|comment|review|close|reopen|merge|revert)(?![\w-])""")
 GH_API_LOOSE = re.compile(r"""(?<![\w.-])gh['",\s]+(?:-\S+\s+)*api(?![\w-])""")
 API_FLAG_LOOSE = re.compile(r"""(?<![\w-])(?:-[fF]|--field|--raw-field|--input)""")
 
@@ -324,11 +332,18 @@ def gh_invocation(words):
     args = words[i + 1:]
     pos, skip = [], False
     for a in args:
+        pre_verb = not pos or (len(pos) == 1 and pos[0] != "api")   # before the verb: cobra's rule (an endpoint is not a verb)
         if skip:
             skip = False
+        elif a == "--" and pre_verb:
+            break                                    # cobra ends its group/verb search at `--`: gh then runs no verb
         elif a.startswith("-"):
-            skip = a in GH_VALUE_FLAGS
-        else:
+            if pre_verb:
+                switches = PRE_VERB_SWITCHES | ({"--version"} if not pos else set())
+                skip = a not in switches and "=" not in a and (a.startswith("--") or len(a) == 2)
+            else:
+                skip = a in GH_VALUE_FLAGS
+        elif a or not pre_verb:
             pos.append(a)
     return (pos[0] if pos else "", pos[1] if len(pos) > 1 else "", args, i)
 
@@ -675,15 +690,17 @@ def sub_files(word: str):
     return sub_files_for_inners(substitutions(word))
 
 
-def prefix_stripped(words):
+def prefix_stripped(words, group: str = "", verb: str = ""):
     """The texts a write's words send: a flag prefix glued before a fence (`--body="```...`, `-b"```...`, `-f body=```...`)
-    is not part of the body (a prefix before anything else is, and stays)."""
+    is not part of the body (a prefix before anything else is, and stays). A verb's own switches (`pr merge -m`) take no value,
+    so the word after one is judged as a word of its own (issue #1323 item 6)."""
+    value_flags = GH_VALUE_FLAGS - VERB_SWITCHES.get((group, verb), frozenset())
     out, prev = [], ""
     for w in words:
         if prev in ("-f", "-F", "--field", "--raw-field"):
             m = KEY_PREFIX.match(w)
         else:                                  # a value of a flag (`--body "-b```..."`) is the body itself
-            m = FLAG_PREFIX.match(w) if w.startswith("-") and prev not in GH_VALUE_FLAGS else None
+            m = FLAG_PREFIX.match(w) if w.startswith("-") and prev not in value_flags else None
         out.append(w[m.end():] if m else w)
         prev = w
     return out
@@ -787,7 +804,7 @@ def collect(command: str, cwd: str, scan: Scan, depth: int = 0) -> None:
         for seg, g in gh:
             if g and is_write(g[0], g[1], g[2]):
                 own.update(g[2])
-                for shown in prefix_stripped(g[2]):
+                for shown in prefix_stripped(g[2], g[0], g[1]):
                     scan.add(shown, force=True)
                 for f in operand_files(g[0], g[2]):
                     scan.add_file(f, seg["cwd"], operand=True)
@@ -824,7 +841,7 @@ def collect_argv(argv: list[str], cwd: str, scan: Scan, stdin_path: str | None =
     if not (g and is_write(g[0], g[1], g[2])):
         return
     scan.write = scan.token_write = True
-    for shown in prefix_stripped(g[2]):
+    for shown in prefix_stripped(g[2], g[0], g[1]):
         scan.add(shown, force=True)
     for f in operand_files(g[0], g[2]):
         scan.add_file(f, cwd, operand=True)
@@ -877,8 +894,10 @@ def reason_for(found: str) -> str:
     return ("Adversary marker gate: this `gh` write carries %s. An agent never writes a live APPROVE marker to a PR body "
             "or comment (AGENTS.md \"Code review\" item 1, docs/code-review.md rules 1 and 14): the merge gate counts it "
             "as the owner's, and `gh` here is the owner. Put the marker in your report inside a fenced block (a BLOCK "
-            "marker and a fenced example pass this gate) and state the verdict in the PR body as prose; only the "
-            "operator applies a live marker (an owner comment, `bin/ade-merge-ready approve-post`; docs/review-boundary.md). "
+            "marker and a fenced example pass this gate) and state the verdict in the PR body as prose. Your own PR needs no "
+            "marker and no operator step: when it is ready, merge it yourself with `bin/ade-merge-ready merge-now --prs N --yes` "
+            "(AGENTS.md \"Master is PR-only\") and never ask the operator for a marker; a live marker is only the operator's, for outside "
+            "or App-pushed PRs (docs/review-boundary.md). This gate is a backstop against careless text. "
             "To lift the gate, the operator sets ADVERSARY_MARKER_GATE_OFF=1 in the Claude environment." % found)
 
 

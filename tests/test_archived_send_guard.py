@@ -287,8 +287,8 @@ def test_an_unknown_target_and_an_unreadable_paseo_fail_open(world):
     (f"{{ paseo send -- {A} hi; }}", [(A, None)]),
     (f"if paseo send -- {A} hi; then echo ok; fi", [(A, None)]),
     (f"x=$(paseo send -- {A} hi)", [(A, None)]),
-    (f"paseo send --home /elsewhere/.paseo {A} hi", []),  # another daemon: not this ledger
-    (f"paseo send --host other:6767 -- {A} hi", []),
+    (f"paseo send --home /elsewhere/.paseo {A} hi", []),  # another local home: not this ledger
+    (f"paseo send --host other:6767 -- {A} hi", [(A, None)]),  # --host is judged against remote daemon (CRITICAL-3)
     (f"cat > brief.md <<'EOF'\npaseo send {A} hi\nEOF\ngit status", []),  # a heredoc body is text
     (f"bash -lc 'paseo send --json -- {A} hi'", [(A, None)]),  # combined -lc / -ec flags
     (f"zsh -ec \"paseo send {A} hi\"", [(A, None)]),
@@ -308,8 +308,8 @@ def test_an_unknown_target_and_an_unreadable_paseo_fail_open(world):
     (f"sudo -u bb bash -c 'paseo send -- {A} hi'", [(A, None)]),
     (f"paseo --json send {A} hi", [(A, None)]),  # a global option before the verb
     (f"paseo -o json agent send {A} hi", [(A, None)]),
-    (f"paseo --host=other send {A} hi", []),
-    (f"paseo send --host=other {A} hi", []),
+    (f"paseo --host=other send {A} hi", [(A, None)]),
+    (f"paseo send --host=other {A} hi", [(A, None)]),
     (f"paseo send --image a.png {A} hi", [(A, None)]),
     # global options after the verb and after `agent` too (adversary M1 on #696)
     (f"paseo send -o json {A} hi", [(A, None)]),
@@ -324,10 +324,10 @@ def test_an_unknown_target_and_an_unreadable_paseo_fail_open(world):
     (f"paseo -qo json send {A} hi", [(A, None)]),
     (f"paseo --json agent -qo json send -- {A} hi", [(A, None)]),
     (f"paseo send {A} --json hi", [(A, None)]),
-    # an explicit daemon selector anywhere in option position is not judged (adversary L1)
-    (f"paseo send {A} --host vps:6767 hi", []),
+    # --home anywhere in option position is unjudged; --host anywhere in option position IS judged remotely (CRITICAL-3)
+    (f"paseo send {A} --host vps:6767 hi", [(A, None)]),
     (f"paseo send {A} hi --home=/x", []),
-    (f"paseo agent --host x send {A} hi", []),
+    (f"paseo agent --host x send {A} hi", [(A, None)]),
     (f"paseo agent send {A} --home /x hi", []),
     (f"paseo send -- {A} --host vps:6767", [(A, None)]),  # after `--` it is message text
     (f"paseo send {A} ADE_ALLOW_ARCHIVED_SEND={A}", [(A, None)]),  # the override is not a word of the message
@@ -1206,3 +1206,97 @@ def test_archived_successor_refusal_lists_candidate_and_swallows_lookup_errors(w
     d3 = decide(world, D, {D: True}, find_candidates=explode)
     assert d3.action == guard.REFUSE and d3.target == D
 
+
+
+@pytest.mark.parametrize("command,behavior", [
+    (f"paseo send --prompt '' {A} --behavior queue", "queue"),
+    (f"paseo send --prompt '|' {A} --behavior=steer", "steer"),
+    (f"paseo send --behavior queue {A} '>' --behavior=interrupt", "interrupt"),
+    (f"paseo send --prompt='--behavior=steer' {A} --behavior=queue", "queue"),
+    (f"paseo send -- {A} --behavior=interrupt", None),
+    (f"paseo send {A} 2> --behavior=steer", None),
+    (f"paseo --home /tmp/separate send --behavior steer -- {A} hi", "steer"),
+    (f"paseo -qo json agent --host=another:4444 send {A} hi --behavior=steer", "steer"),
+    (f"paseo send --behavior steer --behavior=queue {A}", "queue"),
+])
+def test_behavior_scan_respects_real_option_positions(command, behavior):
+    hit, = gate.targets_in_command(command, controls=True)
+    assert hit.behavior == behavior
+
+
+def test_control_never_follows_a_succession_redirect(world):
+    write_link(world.state, world.home, A, B)
+    world.live(**{A: True, B: False})
+    note = denial(run_hook(world, "Bash", {"command": f"paseo send --behavior steer -- {A} hi"}))
+    assert "Recheck the successor" in note and "bin/ade-revive" in note
+
+
+@pytest.mark.parametrize("prefix", ["paseo --host other:7263", "paseo --home /tmp/test", "ssh example paseo",
+                                    "PASEO_HOST=other:7263 paseo"])
+def test_control_refuses_unverified_daemon_routes(world, prefix):
+    note = denial(run_hook(world, "Bash", {"command": f"{prefix} send --behavior steer -- {A} hi"}))
+    assert "verified local daemon" in note
+
+
+def test_local_steer_preserves_the_pending_card_and_lease(world):
+    world.env[guard.SENDER_ENV] = B
+    recipient = {"Archived": False, "Status": "running", "PendingPermissions": [], "Labels": {}}
+    sender = {"Archived": False, "Labels": {}}
+    command = {"command": f"paseo send --behavior steer -- {A} hold"}
+    world.live(**{A: recipient, B: sender})
+    assert run_hook(world, "Bash", command) is None
+    recipient["PendingPermissions"] = [{"id": "card"}]
+    world.live(**{A: recipient, B: sender})
+    assert "pending card" in denial(run_hook(world, "Bash", command))
+    recipient["PendingPermissions"] = []
+    recipient["Labels"] = {"ade.nosteer_until": "2099-12-01T00:00:00Z"}
+    world.live(**{A: recipient, B: sender})
+    assert "lease" in denial(run_hook(world, "Bash", command))
+    recipient["Labels"] = {}
+    sender["Labels"] = {"ade.kind": "external-review"}
+    world.live(**{A: recipient, B: sender})
+    assert "external reviewer" in denial(run_hook(world, "Bash", command))
+
+
+@pytest.mark.parametrize("command", [
+    f"paseo agent stop {A}",
+    f">paseo.log paseo agent stop {A}",
+    f"2>&1 paseo agent stop {A}",
+    f"watch -n 1 'paseo agent stop {A}'",
+    f"paseo send --behavior interrupt -- {A} hold",
+])
+def test_stop_and_interrupt_ask_for_operator_approval(world, command):
+    world.live(**{A: {"Archived": False, "PendingPermissions": []}})
+    result = run_hook(world, "Bash", {"command": command})
+    assert result["hookSpecificOutput"]["permissionDecision"] == "ask"
+
+
+def test_control_refuses_inherited_and_mcp_host_routes(world):
+    command = {"command": f"paseo send --behavior steer -- {A} hi"}
+    assert "verified local daemon" in denial(run_hook(world, "Bash", command, env={**world.env, "PASEO_HOST": "other:7263"}))
+    mcp = {"agentId": A, "prompt": "hold", "activeTurnBehavior": "steer", "serverId": "srv_remote"}
+    assert "verified local daemon" in denial(run_hook(world, "mcp__paseo__send_agent_prompt", mcp))
+
+
+@pytest.mark.parametrize("command", [
+    f"PASEO_HOST=remote:7263 bash -c 'paseo send --behavior steer -- {A} hold'",
+    f"export PASEO_HOST=remote:7263; paseo send --behavior steer -- {A} hold",
+    f"unset PASEO_AGENT_ID; paseo send --behavior steer -- {A} hold",
+    f"env -u PASEO_AGENT_ID paseo send --behavior steer -- {A} hold",
+])
+def test_control_refuses_shell_routes_that_change_daemon_or_sender(world, command):
+    assert "verified local daemon" in denial(run_hook(world, "Bash", {"command": command}))
+
+
+def test_steer_does_not_assume_labels_omitted_by_legacy_inspect_are_empty(world):
+    world.env[guard.SENDER_ENV] = B
+    world.live(**{A: {"Archived": False, "Status": "running", "PendingPermissions": []}, B: False})
+    command = {"command": f"paseo send --behavior steer -- {A} hold"}
+    assert "verified sender and recipient labels" in denial(run_hook(world, "Bash", command))
+
+
+def test_mcp_cancel_asks_for_operator_approval(world):
+    result = run_hook(world, "mcp__paseo__cancel_agent", {"agentId": A})
+    assert result["hookSpecificOutput"]["permissionDecision"] == "ask"
+    settings = (ROOT / "agents" / "claude" / "settings.json.tmpl").read_text()
+    assert "Bash|mcp__.*send_agent_prompt|mcp__paseo__cancel_agent" in settings

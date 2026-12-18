@@ -57,7 +57,8 @@ def write_fake_gh(tmp: Path, script: str) -> Path:
 def run(gh: Path, *args: str) -> subprocess.CompletedProcess[str]:
     # The marker self-heal state file must never land in the real home directory.
     env = {**os.environ, "ADE_MERGE_READY_STATE": str(gh.parent / "marker-state.json"),
-           "ADE_STATE_DIR": str(gh.parent / "claims-state")}
+           "ADE_STATE_DIR": str(gh.parent / "claims-state"),
+           "ADE_GH_CACHE_DIR": str(gh.parent / "gh-cache")}
     return subprocess.run(
         [sys.executable, "-I", str(SCRIPT), "--gh", str(gh), *args],
         capture_output=True,
@@ -72,6 +73,7 @@ def _run_confirmed(monkeypatch, capsys, gh: Path, *args: str) -> subprocess.Comp
     mod = _load_module()
     monkeypatch.setattr(mod, "confirm_approve_post", lambda repo, rows: None)
     monkeypatch.setenv("ADE_MERGE_READY_STATE", str(gh.parent / "marker-state.json"))
+    monkeypatch.setenv("ADE_GH_CACHE_DIR", str(gh.parent / "gh-cache"))
     rc = mod.main(["--gh", str(gh), *args])
     cap = capsys.readouterr()
     return subprocess.CompletedProcess(args, rc, cap.out, cap.err)

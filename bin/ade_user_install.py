@@ -681,12 +681,12 @@ def main(argv: list[str] | None = None) -> int:
         prog="ade-user-install",
         description=(
             "User-scoped uv/just/cursor-cli fetch, Hermes installer wrap, "
-            "repo bin/ symlink, or Linux sudo-secretspec staging into ~/.local."
+            "repo bin/ symlink, Linux sudo-secretspec staging, or shared ADE host provisioning."
         ),
     )
     p.add_argument(
         "tool",
-        choices=("uv", "just", "cursor-cli", "hermes", "link", "sudo-secretspec"),
+        choices=("uv", "just", "cursor-cli", "hermes", "link", "sudo-secretspec", "host-parity"),
         help="what to install",
     )
     p.add_argument(
@@ -717,22 +717,48 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     p.add_argument("--dry-run", action="store_true", help="print planned action; change nothing")
+    p.add_argument("--apply", action="store_true", help="apply the host-parity plan (default: read-only)")
+    p.add_argument("--instructions", type=Path, help="canonical home instruction file for host-parity")
+    p.add_argument("--claude-account", action="append", default=[], help="configured Claude profile to prepare (repeatable)")
     p.add_argument("--json", action="store_true")
     args = p.parse_args(argv)
+    if args.apply and args.dry_run:
+        p.error("--apply and --dry-run are mutually exclusive")
+    if args.tool != "host-parity" and (args.apply or args.instructions or args.claude_account):
+        p.error("--apply, --instructions and --claude-account apply to host-parity only")
+    if args.tool == "host-parity" and (args.name or args.declarations or args.run_install):
+        p.error("host-parity takes no bin name or SecretSpec staging flags")
     try:
-        result = run_tool(
-            args.tool,
-            root=Path(args.root) if args.root else None,
-            prefix=Path(args.prefix) if args.prefix else None,
-            dry_run=args.dry_run,
-            link_name=args.name,
-            declarations=Path(args.declarations) if args.declarations else None,
-            run_install=args.run_install,
-        )
+        if args.tool == "host-parity":
+            import ade_parity_install
+
+            home = Path.home().resolve()
+            instructions = args.instructions or home / "ops/site-public-djbclark/home-agents.md"
+            try:
+                result = ade_parity_install.provision(
+                    Path(args.root or REPO_ROOT).expanduser().resolve(),
+                    home,
+                    Path(args.prefix or home / ".local/bin").expanduser().resolve(),
+                    instructions.expanduser().resolve(),
+                    args.claude_account,
+                    apply=args.apply,
+                )
+            except (OSError, ValueError) as exc:
+                raise UserInstallError(f"host-parity refused: {exc}") from None
+        else:
+            result = run_tool(
+                args.tool,
+                root=Path(args.root) if args.root else None,
+                prefix=Path(args.prefix) if args.prefix else None,
+                dry_run=args.dry_run,
+                link_name=args.name,
+                declarations=Path(args.declarations) if args.declarations else None,
+                run_install=args.run_install,
+            )
     except UserInstallError as e:
         print(str(e), file=sys.stderr)
         return 2
-    if args.json:
+    if args.json or args.tool == "host-parity":
         json.dump(result, sys.stdout, indent=2, sort_keys=True)
         sys.stdout.write("\n")
     else:

@@ -1,0 +1,28 @@
+{
+  "valid": [
+    {
+      "name": "basic-key-sort-and-integers",
+      "raw": "{ \"b\": 2, \"a\": [true, false, null, -42, 0, 9007199254740991] }",
+      "canonical": "{\"a\":[true,false,null,-42,0,9007199254740991],\"b\":2}"
+    },
+    {
+      "name": "utf16-code-unit-sort-order",
+      "raw": "{\"\\ue000\":1,\"\\ud83d\\ude00\":2,\"a\":3,\"Z\":4}",
+      "canonical": "{\"Z\":4,\"a\":3,\"😀\":2,\"\ue000\":1}"
+    },
+    {
+      "name": "nested-objects",
+      "raw": "{\"z\":{\"b\":1,\"a\":2},\"a\":{\"d\":3,\"c\":4}}",
+      "canonical": "{\"a\":{\"c\":4,\"d\":3},\"z\":{\"a\":2,\"b\":1}}"
+    }
+  ],
+  "invalid": [
+    { "name": "duplicate-key", "raw": "{\"a\":1,\"a\":2}" },
+    { "name": "float-fractional", "raw": "{\"a\":1.5}" },
+    { "name": "float-dot-zero", "raw": "{\"a\":1.0}" },
+    { "name": "scientific-exponent", "raw": "{\"a\":1e3}" },
+    { "name": "negative-zero", "raw": "{\"a\":-0}" },
+    { "name": "unsafe-integer", "raw": "{\"a\":9007199254740992}" },
+    { "name": "lone-surrogate", "raw": "{\"a\":\"\\ud800\"}" }
+  ]
+}

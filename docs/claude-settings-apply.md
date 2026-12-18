@@ -22,6 +22,15 @@ when the template and the live file exist. Operator ruling 2026-11-15; lead ruli
    `--apply` does not run the secret scan on it (the template is tracked and reviewed). `sandbox.filesystem.denyRead` is a union like `permissions.deny`. An
    existing live value is never overwritten or removed. A differing scalar (`model`, `deniedMcpServers`) is only listed as
    "template differs, not applied". One branch (`walk` in `merge`) to drop if the add-absent rule is withdrawn.
+3b. **Per-model auto-compact window (R2c, 2026-12-05, issue #1301).** A live `modelSettings.<model>.autoCompactWindow` of exactly
+   `"auto"` is rewritten to the ADE window: the template's value for that model, else the template's top-level `autoCompactWindow`
+   (300000), including models the template does not list. Reason: Claude Code ranks a per-model value above the top-level
+   key and `"auto"` means the model's own default (400K on a native 1M model), so the `"auto"` entries Claude Code writes
+   itself (its one-time 400k prompt, `/autocompact auto`) overrode the 300k. The template carries `"autoCompactWindow": 300000`
+   on every `modelSettings` entry, so a missing key is added by the add-absent rule too. A live top-level `autoCompactWindow` of exactly `"auto"` is rewritten to the template's top-level window the same way (PR 1332, bot findings). A live number, such as `/autocompact
+   500k` saved, is a deliberate choice and is only listed ("value differs"). It is the one existing live value the apply
+   replaces: `merge(..., rewritten=[...])` returns the paths, `--apply` exempts exactly those from the "key path would disappear"
+   refusal, and `--json` reports them under `rewritten`. Key paths only are printed, never values; `ade update` re-applies it.
 4. **Dry-run by default**, key paths only (never values), except the full `/sandbox` block when it would be added (it changes Bash
    behaviour for every new session). `--apply` copies live to `settings.json.bak-<UTC stamp>` (mode kept), writes a temp file beside
    and `os.replace`s it onto the realpath, and refuses (exit 1, nothing written) if a live key path would disappear.

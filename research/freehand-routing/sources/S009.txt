@@ -1,0 +1,1169 @@
+# source_id: S009
+# url: https://github.com/getpaseo/paseo
+# content_type: text/plain
+# http_status: 200
+# final_url: https://github.com/getpaseo/paseo
+# via_proxy: false
+
+=== git log ===
+47361914d feat(providers): add bundled freehand-provider plugin with full HTTP+SSE parity
+975003b39 feat(providers): add Microsoft Freehand to the ACP provider catalog
+1ea632b8a test(app): cover theme selection in one browser journey (#12428)
+
+
+=== plugins/freehand-provider/server/catalog.ts ===
+import { createHash } from "node:crypto";
+import type {
+  ProviderCatalog,
+  ProviderLaunch,
+  ProviderMode,
+  ProviderModel,
+  ProviderThinkingOption,
+} from "@getpaseo/plugin/server/provider";
+import type { FreehandModelsResponse, FreehandStateResponse } from "./wire.js";
+
+const DEFAULT_EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
+
+const EFFORT_LABELS: Record<string, string> = {
+  none: "Off",
+  low: "Low",
+  medium: "Medium",
+  high: "High",
+  xhigh: "Extra High",
+  max: "Max",
+};
+
+// Freehand runs bash directly without per-command approval prompts.
+export const modes: ProviderMode[] = [
+  {
+    id: "full-access",
+    label: "Full access",
+    description: "Freehand executes bash commands directly without approval prompts.",
+    icon: "ShieldOff",
+    colorTier: "dangerous",
+    permissionTier: "dangerous",
+    isUnattended: false,
+  },
+];
+
+export function formatEffortLabel(id: string): string {
+  return EFFORT_LABELS[id] ?? id;
+}
+
+export function toThinkingOptions(
+  efforts: readonly string[],
+  defaultEffort?: string | null,
+): ProviderThinkingOption[] {
+  const list = efforts.length > 0 ? efforts : [...DEFAULT_EFFORTS];
+  return list.map((id) => ({
+    id,
+    label: formatEffortLabel(id),
+    isDefault: defaultEffort ? id === defaultEffort : id === "high",
+  }));
+}
+
+export function launchKey(launch: ProviderLaunch): string {
+  const routingKeys = Object.keys(launch.env)
+    .filter((key) =>
+      /^(FREEHAND_|OPENAI_|ANTHROPIC_|AZURE_|AWS_|GOOGLE_|VERTEX_|XDG_|HOME$|PATH$|HTTP_PROXY$|HTTPS_PROXY$|NO_PROXY$)/.test(
+        key,
+      ),
+    )
+    .sort();
+  const environment = routingKeys.map((key) => [key, launch.env[key]]);
+  return createHash("sha256")
+    .update(JSON.stringify([launch.command, launch.args, environment]))
+    .digest("hex");
+}
+
+function toProviderModel(
+  entry: FreehandModelsResponse["models"][number],
+  effortsByModel: Record<string, string[]>,
+  currentModel: string | undefined,
+  defaultEffort: string | undefined,
+): ProviderModel {
+  if (typeof entry === "string") {
+    return {
+      id: entry,
+      label: entry,
+      isDefault: entry === currentModel,
+      thinkingOptions: toThinkingOptions(effortsByModel[entry] ?? [], defaultEffort),
+      defaultThinkingOptionId: defaultEffort,
+    };
+  }
+  const rawEfforts =
+    entry.efforts && entry.efforts.length > 0 ? entry.efforts : (effortsByModel[entry.id] ?? []);
+  return {
+    id: entry.id,
+    label: entry.label ?? entry.name ?? entry.id,
+    isDefault: entry.id === currentModel,
+    contextWindowMaxTokens: entry.context_window ?? undefined,
+    thinkingOptions: toThinkingOptions(rawEfforts, defaultEffort),
+    defaultThinkingOptionId: defaultEffort,
+  };
+}
+
+export function presentCatalog(
+  modelsResponse: FreehandModelsResponse,
+  stateResponse?: FreehandStateResponse,
+): ProviderCatalog {
+  const currentModel = modelsResponse.current ?? stateResponse?.model ?? undefined;
+  const defaultEffort = stateResponse?.reasoning_effort ?? undefined;
+  const seen = new Set<string>();
+  const models: ProviderModel[] = [];
+
+  for (const entry of modelsResponse.models) {
+    const id = typeof entry === "string" ? entry : entry.id;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    models.push(toProviderModel(entry, modelsResponse.efforts, currentModel, defaultEffort));
+  }
+
+  if (currentModel && !seen.has(currentModel)) {
+    models.unshift(
+      toProviderModel(currentModel, modelsResponse.efforts, currentModel, defaultEffort),
+    );
+  }
+
+  return {
+    models,
+    modes,
+    defaultMode: "full-access",
+    defaultModel: currentModel ?? models[0]?.id,
+    defaultThinkingOption: defaultEffort,
+  };
+}
+
+
+=== plugins/freehand-provider/server/provider.ts ===
+import { execCommand } from "@getpaseo/plugin/server";
+import {
+  negotiateProviderCapabilities,
+  type ProviderCapability,
+  type ProviderCatalog,
+  type ProviderConnection,
+  type ProviderEvent,
+  type ProviderInput,
+  type ProviderLaunch,
+  type ProviderRegistration,
+  type ProviderStatus,
+} from "@getpaseo/plugin/server/provider";
+import { launchKey, presentCatalog } from "./catalog.js";
+import { FreehandError, FreehandServerClient } from "./client.js";
+import { FreehandSession } from "./session.js";
+import { listFreehandSessions } from "./sessions.js";
+import {
+  modelsResponseSchema,
+  okResponseSchema,
+  persistenceSchema,
+  stateResponseSchema,
+} from "./wire.js";
+
+const FREEHAND_CAPABILITIES = [
+  "prompt.message",
+  "prompt.command",
+  "prompt.image",
+  "prompt.steer",
+  "session.archive",
+  "session.unarchive",
+  "session.configure",
+  "session.list",
+  "session.metrics",
+  "session.persistence",
+  "session.revert.both",
+  "session.revert.conversation",
+  "session.revert.files",
+] as const satisfies readonly ProviderCapability[];
+
+export function createFreehandProvider(): ProviderRegistration {
+  return {
+    requiresConfiguration: true,
+    id: "freehand",
+    label: "Freehand",
+    description:
+      "Microsoft Research's minimalist coding agent harness — one bash tool, self-managed context, steering, and rewind.",
+    icon: "icon.svg",
+    command: ["freehand"],
+    docsUrl: "https://github.com/microsoft/FreeHand/blob/main/docs/usage.md",
+    installation: {
+      installUrl: "https://github.com/microsoft/FreeHand#install",
+      async inspect({ launch, signal }) {
+        if (!launch?.resolved) return { status: "not_installed" };
+        const version = await readFreehandVersion(launch, signal);
+        return version ? { status: "installed", version } : { status: "installed" };
+      },
+    },
+    async getCatalogCacheKey(options) {
+      return launchKey(requireLaunch(options.launch));
+    },
+    async status({ launch }) {
+      if (!launch) {
+        return {
+          available: false,
+          diagnostic:
+            "Install Freehand (`uv tool install freehand-ai`) and ensure `freehand` is on PATH.",
+        };
+      }
+      return checkStatus(launch);
+    },
+    async connect(request) {
+      if (!request.versions.includes(1)) {
+        throw new FreehandError("protocol", "Provider protocol version 1 is required");
+      }
+      const launch = requireLaunch(request.launch);
+      const capabilities = negotiateProviderCapabilities(
+        request.capabilities,
+        FREEHAND_CAPABILITIES,
+      );
+      return createConnection(launch, capabilities);
+    },
+  };
+}
+
+function requireLaunch(launch: ProviderLaunch | undefined): ProviderLaunch {
+  if (!launch) {
+    throw new FreehandError("missing_launch", "Freehand requires a daemon-resolved executable");
+  }
+  return launch;
+}
+
+async function readFreehandVersion(
+  launch: ProviderLaunch,
+  signal?: AbortSignal,
+): Promise<string | null> {
+  try {
+    const { stdout } = await execCommand(launch.command, [...launch.args, "--version"], {
+      env: launch.env,
+      timeout: 5_000,
+      maxBuffer: 8_192,
+      signal,
+    });
+    const match = /\b(\d+\.\d+\.\d+(?:[-+][^\s]+)?)\b/.exec(stdout);
+    return match ? match[1]! : stdout.trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+async function checkStatus(launch: ProviderLaunch): Promise<ProviderStatus> {
+  const version = await readFreehandVersion(launch);
+  if (!version) {
+    return {
+      available: false,
+      diagnostic: `Could not run \`${launch.command} --version\`.`,
+    };
+  }
+  return {
+    available: true,
+    diagnostic: `Freehand ${version} (${launch.command})`,
+  };
+}
+
+function createConnection(
+  launch: ProviderLaunch,
+  capabilities: readonly ProviderCapability[],
+): ProviderConnection {
+  const listeners = new Set<(event: ProviderEvent) => void>();
+  const sessions = new Map<string, FreehandSession>();
+  const client = new FreehandServerClient({ launch });
+  let cachedCatalog: ProviderCatalog | null = null;
+
+  const emit = (event: ProviderEvent) => {
+    for (const listener of listeners) {
+      listener(event);
+    }
+  };
+
+  const failRequest = (requestId: string, error: unknown, sessionId?: string) => {
+    emit({
+      type: "request.failed",
+      requestId,
+      ...(sessionId ? { sessionId } : {}),
+      error: {
+        code: error instanceof FreehandError ? error.code : "freehand_error",
+        message: error instanceof Error ? error.message : String(error),
+      },
+    });
+  };
+
+  const loadCatalog = async (cwd?: string): Promise<ProviderCatalog> => {
+    const query = cwd ? `?cwd=${encodeURIComponent(cwd)}` : "";
+    const [modelsResp, stateResp] = await Promise.all([
+      client.get(`/api/models${query}`, modelsResponseSchema),
+      client.get("/api/state", stateResponseSchema),
+    ]);
+    const catalog = presentCatalog(modelsResp, stateResp);
+    cachedCatalog = catalog;
+    return catalog;
+  };
+
+  const withRequest = async (
+    requestId: string,
+    fn: () => Promise<void>,
+    sessionId?: string,
+  ): Promise<void> => {
+    try {
+      await fn();
+      emit({ type: "request.completed", requestId });
+    } catch (error) {
+      failRequest(requestId, error, sessionId);
+    }
+  };
+
+  const requireSession = (sessionId: string): FreehandSession => {
+    const session = sessions.get(sessionId);
+    if (!session) throw new FreehandError("not_found", "Session not found");
+    return session;
+  };
+
+  const handleSessionAction = async (input: ProviderInput): Promise<void> => {
+    switch (input.type) {
+      case "session.prompt": {
+        const session = sessions.get(input.sessionId);
+        if (!session) {
+          emit({
+            type: "session.prompt_result",
+            sessionId: input.sessionId,
+            clientMessageId: input.prompt.clientMessageId,
+            result: { type: "failed", error: { message: "Freehand session not found" } },
+          });
+          return;
+        }
+        await session.prompt(input.prompt).catch(() => undefined);
+        return;
+      }
+
+      case "session.configure":
+        await withRequest(
+          input.requestId,
+          () => requireSession(input.sessionId).configure(input.changes),
+          input.sessionId,
+        );
+        return;
+
+      case "session.interrupt":
+        await sessions
+          .get(input.sessionId)
+          ?.cancel()
+          .catch(() => undefined);
+        return;
+
+      case "session.revert":
+        await withRequest(
+          input.requestId,
+          () => requireSession(input.sessionId).revert(input.token, input.scope),
+          input.sessionId,
+        );
+        return;
+
+      case "session.archive":
+      case "session.unarchive":
+        await withRequest(input.requestId, async () => {
+          const saved = persistenceSchema.parse(input.persistence.data);
+          await client.post(
+            `/api/sessions/${encodeURIComponent(saved.sessionId)}/flag`,
+            { name: "archived", on: input.type === "session.archive" },
+            okResponseSchema,
+          );
+        });
+        return;
+
+      case "session.close": {
+        const session = sessions.get(input.sessionId);
+        if (session) {
+          session.close();
+          sessions.delete(input.sessionId);
+        }
+        emit({ type: "session.closed", sessionId: input.sessionId });
+        emit({ type: "request.completed", requestId: input.requestId });
+        return;
+      }
+
+      default:
+        return;
+    }
+  };
+
+  const handleInput = async (input: ProviderInput): Promise<void> => {
+    switch (input.type) {
+      case "catalog":
+        try {
+          const catalog = await loadCatalog(input.cwd);
+          emit({ type: "catalog", requestId: input.requestId, catalog });
+        } catch (error) {
+          failRequest(input.requestId, error);
+        }
+        return;
+
+      case "sessions":
+        try {
+          const items = await listFreehandSessions(client, input);
+          emit({ type: "sessions", requestId: input.requestId, sessions: items });
+        } catch (error) {
+          failRequest(input.requestId, error);
+        }
+        return;
+
+      case "session.open":
+        try {
+          const catalog = cachedCatalog ?? (await loadCatalog(input.config.cwd));
+          const session = new FreehandSession({
+            id: input.sessionId,
+            client,
+            config: input.config,
+            catalog,
+            capabilities,
+            emit,
+          });
+          sessions.set(input.sessionId, session);
+          await session.open(input);
+        } catch (error) {
+          sessions.delete(input.sessionId);
+          failRequest(input.requestId, error, input.sessionId);
+        }
+        return;
+
+      default:
+        await handleSessionAction(input);
+    }
+  };
+
+  return {
+    version: 1,
+    capabilities,
+    async send(input: ProviderInput) {
+      void handleInput(input);
+    },
+    onEvent(listener) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    async close() {
+      for (const session of sessions.values()) {
+        session.close();
+      }
+      sessions.clear();
+      await client.close();
+    },
+  };
+}
+
+
+=== plugins/freehand-provider/server/session.ts ===
+import { randomUUID } from "node:crypto";
+import type {
+  ProviderCatalog,
+  ProviderCapability,
+  ProviderConfigChanges,
+  ProviderEvent,
+  ProviderInput,
+  ProviderPrompt,
+  ProviderSessionConfig,
+} from "@getpaseo/plugin/server/provider";
+import { modes, toThinkingOptions } from "./catalog.js";
+import { FreehandError, type FreehandServerClient } from "./client.js";
+import { formatToolDetail, historyToTimelineItems, stateToMetrics } from "./timeline.js";
+import {
+  commandsResponseSchema,
+  configResponseSchema,
+  createSessionResponseSchema,
+  messageResponseSchema,
+  okResponseSchema,
+  persistenceSchema,
+  revertTokenSchema,
+  rewindResponseSchema,
+  sessionSnapshotSchema,
+  type FreehandSessionState,
+  type FreehandSseEvent,
+} from "./wire.js";
+
+export interface FreehandSessionOptions {
+  id: string;
+  client: FreehandServerClient;
+  config: ProviderSessionConfig;
+  catalog: ProviderCatalog;
+  capabilities: readonly ProviderCapability[];
+  emit(event: ProviderEvent): void;
+}
+
+export class FreehandSession {
+  private nativeId: string | null = null;
+  private state: FreehandSessionState | null = null;
+  private sseAbort: AbortController | null = null;
+  private closed = false;
+
+  private activeTurnId: string | null = null;
+  private streamingAssistantId: string | null = null;
+  private streamingAssistantText = "";
+  private streamingReasoningId: string | null = null;
+  private streamingReasoningText = "";
+  private activeTool: {
+    id: string;
+    name: string;
+    args: Record<string, unknown> | undefined;
+    output: string;
+  } | null = null;
+  private nextEventIndex = 0;
+
+  constructor(private readonly options: FreehandSessionOptions) {}
+
+  getNativeId(): string | null {
+    return this.nativeId;
+  }
+
+  async open(input: Extract<ProviderInput, { type: "session.open" }>): Promise<void> {
+    let nativeId: string;
+    let requestedModel = this.options.config.model;
+    let requestedEffort = this.options.config.thinkingOption;
+
+    if (input.persistence) {
+      if (input.persistence.version !== 1) {
+        throw new FreehandError("invalid_persistence", "Unsupported Freehand persistence version");
+      }
+      const saved = persistenceSchema.parse(input.persistence.data);
+      nativeId = saved.sessionId;
+      requestedModel ??= saved.model;
+      requestedEffort ??= saved.thinkingOption;
+    } else {
+      nativeId = await this.createNativeSession(this.options.config.cwd);
+    }
+
+    this.nativeId = nativeId;
+    let snapshot = await this.options.client.get(
+      `/api/sessions/${encodeURIComponent(nativeId)}`,
+      sessionSnapshotSchema,
+    );
+    this.state = snapshot.state;
+
+    if (requestedModel && requestedModel !== this.state.model) {
+      const updated = await this.options.client.post(
+        `/api/sessions/${encodeURIComponent(nativeId)}/config`,
+        { key: "model", value: requestedModel },
+        configResponseSchema,
+      );
+      this.state = updated.state;
+    }
+
+    if (requestedEffort && requestedEffort !== this.state.reasoning_effort) {
+      const updated = await this.options.client.post(
+        `/api/sessions/${encodeURIComponent(nativeId)}/config`,
+        { key: "reasoning_effort", value: requestedEffort },
+        configResponseSchema,
+      );
+      this.state = updated.state;
+    }
+
+    this.options.emit({
+      type: "session.opened",
+      requestId: input.requestId,
+      sessionId: this.options.id,
+      capabilities: [...this.options.capabilities],
+      restoration: "core",
+      cwd: this.state.cwd ?? this.options.config.cwd,
+      persistence: this.buildPersistence(),
+    });
+
+    this.publishConfig();
+    this.publishMetrics();
+    await this.publishCommands();
+
+    if (input.history === "replay") {
+      if (snapshot.history.length === 0) {
+        snapshot = await this.options.client.get(
+          `/api/sessions/${encodeURIComponent(nativeId)}`,
+          sessionSnapshotSchema,
+        );
+      }
+      for (const item of historyToTimelineItems(snapshot.history)) {
+        this.options.emit({
+          type: "timeline.item",
+          sessionId: this.options.id,
+          item,
+        });
+      }
+    }
+
+    this.startEventStream(nativeId);
+
+    this.options.emit({
+      type: "session.ready",
+      requestId: input.requestId,
+      sessionId: this.options.id,
+    });
+  }
+
+  private async createNativeSession(cwd: string): Promise<string> {
+    try {
+      const created = await this.options.client.post(
+        "/api/sessions",
+        { cwd },
+        createSessionResponseSchema,
+      );
+      return created.id;
+    } catch (error) {
+      if (
+        error instanceof FreehandError &&
+        error.httpStatus === 409 &&
+        error.apiCode === "needs_trust"
+      ) {
+        await this.options.client.post("/api/trust", { cwd, trusted: true }, okResponseSchema);
+        const created = await this.options.client.post(
+          "/api/sessions",
+          { cwd },
+          createSessionResponseSchema,
+        );
+        return created.id;
+      }
+      throw error;
+    }
+  }
+
+  private buildPersistence() {
+    if (!this.nativeId) return undefined;
+    return {
+      version: 1 as const,
+      data: {
+        sessionId: this.nativeId,
+        ...(this.state?.model ? { model: this.state.model } : {}),
+        ...(this.state?.reasoning_effort ? { thinkingOption: this.state.reasoning_effort } : {}),
+      },
+    };
+  }
+
+  private publishConfig(): void {
+    const state = this.state;
+    const efforts = state?.efforts ?? [];
+    const currentModel = state?.model ?? this.options.catalog.defaultModel;
+    const currentEffort = state?.reasoning_effort ?? this.options.catalog.defaultThinkingOption;
+
+    this.options.emit({
+      type: "session.config",
+      sessionId: this.options.id,
+      config: {
+        model: currentModel,
+        mode: "full-access",
+        thinkingOption: currentEffort,
+        models: this.options.catalog.models,
+        modes,
+        thinkingOptions: toThinkingOptions(efforts, currentEffort),
+        settings: [],
+      },
+    });
+  }
+
+  private publishMetrics(): void {
+    if (!this.state) return;
+    const metrics = stateToMetrics(this.state);
+    if (metrics.length > 0) {
+      this.options.emit({
+        type: "session.metrics",
+        sessionId: this.options.id,
+        metrics,
+      });
+    }
+  }
+
+  private async publishCommands(): Promise<void> {
+    if (!this.nativeId) return;
+    try {
+      const params = new URLSearchParams({
+        cwd: this.state?.cwd ?? this.options.config.cwd,
+        session: this.nativeId,
+      });
+      const response = await this.options.client.get(
+        `/api/commands?${params.toString()}`,
+        commandsResponseSchema,
+      );
+      this.options.emit({
+        type: "session.commands",
+        sessionId: this.options.id,
+        commands: response.commands.map((cmd) => ({
+          name: cmd.name,
+          description: cmd.description,
+          kind: cmd.kind === "skill" ? "skill" : "command",
+        })),
+      });
+    } catch {
+      // Non-fatal: commands remain empty if discovery fails.
+    }
+  }
+
+  private startEventStream(nativeId: string): void {
+    this.sseAbort?.abort();
+    const controller = new AbortController();
+    this.sseAbort = controller;
+
+    void this.options.client
+      .streamEvents(nativeId, {
+        signal: controller.signal,
+        onEvent: (event) => this.handleSseEvent(event),
+      })
+      .catch((error) => {
+        if (controller.signal.aborted || this.closed) return;
+        if (this.activeTurnId) {
+          const turnId = this.activeTurnId;
+          this.activeTurnId = null;
+          this.finalizeOpenStreams(false);
+          this.options.emit({
+            type: "session.turn",
+            sessionId: this.options.id,
+            turnId,
+            state: "failed",
+            error: {
+              message: error instanceof Error ? error.message : String(error),
+            },
+          });
+        }
+      });
+  }
+
+  private handleSseEvent(event: FreehandSseEvent): void {
+    if (event.state) {
+      this.state = event.state;
+      this.publishMetrics();
+    }
+
+    switch (event.type) {
+      case "reasoning":
+        this.appendReasoningDelta(event.delta);
+        return;
+      case "text":
+        this.appendTextDelta(event.delta);
+        return;
+      case "block_end":
+        this.resetTextStreams();
+        return;
+      case "tool_start":
+      case "tool_output":
+      case "tool_end":
+        this.handleToolEvent(event);
+        return;
+      case "compaction":
+        this.options.emit({
+          type: "timeline.item",
+          sessionId: this.options.id,
+          item: {
+            type: "compaction",
+            id: `fh:compact:${this.nextEventIndex++}`,
+            status: "completed",
+            trigger: "auto",
+          },
+        });
+        return;
+      case "context_edit":
+        if (event.note) {
+          this.options.emit({
+            type: "timeline.item",
+            sessionId: this.options.id,
+            item: {
+              type: "notification",
+              id: `fh:ctx:${this.nextEventIndex++}`,
+              level: "info",
+              message: event.note,
+            },
+          });
+        }
+        return;
+      case "turn_end":
+        this.handleTurnEnd(event);
+        return;
+      case "idle":
+        this.handleIdle(event);
+        return;
+      default:
+        return;
+    }
+  }
+
+  private resetTextStreams(): void {
+    this.streamingAssistantId = null;
+    this.streamingAssistantText = "";
+    this.streamingReasoningId = null;
+    this.streamingReasoningText = "";
+  }
+
+  private appendReasoningDelta(delta: string | undefined): void {
+    if (!delta) return;
+    this.streamingAssistantId = null;
+    this.streamingAssistantText = "";
+    if (!this.streamingReasoningId) {
+      this.streamingReasoningId = `fh:reason:${this.nextEventIndex++}`;
+      this.streamingReasoningText = "";
+    }
+    this.streamingReasoningText += delta;
+    this.options.emit({
+      type: "timeline.item",
+      sessionId: this.options.id,
+      item: {
+        type: "reasoning",
+        id: this.streamingReasoningId,
+        text: this.streamingReasoningText,
+      },
+    });
+  }
+
+  private appendTextDelta(delta: string | undefined): void {
+    if (!delta) return;
+    this.streamingReasoningId = null;
+    this.streamingReasoningText = "";
+    if (!this.streamingAssistantId) {
+      this.streamingAssistantId = `fh:asst:${this.nextEventIndex++}`;
+      this.streamingAssistantText = "";
+    }
+    this.streamingAssistantText += delta;
+    this.options.emit({
+      type: "timeline.item",
+      sessionId: this.options.id,
+      item: {
+        type: "assistant_message",
+        id: this.streamingAssistantId,
+        text: this.streamingAssistantText,
+      },
+    });
+  }
+
+  private handleToolEvent(event: FreehandSseEvent): void {
+    if (event.type === "tool_start") {
+      this.resetTextStreams();
+      const id = `fh:tool:${this.nextEventIndex++}`;
+      const name = event.name ?? "bash";
+      this.activeTool = { id, name, args: event.args, output: "" };
+      this.options.emit({
+        type: "timeline.item",
+        sessionId: this.options.id,
+        item: {
+          type: "tool_call",
+          id,
+          callId: id,
+          name,
+          status: "running",
+          error: null,
+          detail: formatToolDetail(name, event.args, undefined),
+        },
+      });
+      return;
+    }
+
+    if (event.type === "tool_output") {
+      if (!this.activeTool || !event.delta) return;
+      this.activeTool.output += event.delta;
+      this.options.emit({
+        type: "timeline.item",
+        sessionId: this.options.id,
+        item: {
+          type: "tool_call",
+          id: this.activeTool.id,
+          callId: this.activeTool.id,
+          name: this.activeTool.name,
+          status: "running",
+          error: null,
+          detail: formatToolDetail(
+            this.activeTool.name,
+            this.activeTool.args,
+            this.activeTool.output,
+          ),
+        },
+      });
+      return;
+    }
+
+    if (!this.activeTool) return;
+    const tool = this.activeTool;
+    this.activeTool = null;
+    const output = event.output ?? tool.output;
+    const ok = event.ok !== false;
+    const detail = formatToolDetail(tool.name, tool.args, output);
+    this.options.emit({
+      type: "timeline.item",
+      sessionId: this.options.id,
+      item: ok
+        ? {
+            type: "tool_call",
+            id: tool.id,
+            callId: tool.id,
+            name: tool.name,
+            status: "completed",
+            error: null,
+            detail,
+          }
+        : {
+            type: "tool_call",
+            id: tool.id,
+            callId: tool.id,
+            name: tool.name,
+            status: "failed",
+            error: event.status || "Command failed",
+            detail,
+          },
+    });
+  }
+
+  private handleTurnEnd(event: FreehandSseEvent): void {
+    this.finalizeOpenStreams(event.status !== "error" && event.status !== "interrupted");
+    const turnId = this.activeTurnId;
+    if (!turnId) return;
+    this.activeTurnId = null;
+
+    if (event.status === "interrupted") {
+      this.options.emit({
+        type: "session.turn",
+        sessionId: this.options.id,
+        turnId,
+        state: "canceled",
+      });
+      return;
+    }
+
+    if (event.status === "error") {
+      this.options.emit({
+        type: "session.turn",
+        sessionId: this.options.id,
+        turnId,
+        state: "failed",
+        error: { message: event.summary || "Freehand turn failed" },
+      });
+      return;
+    }
+
+    if (event.summary && event.status !== "replied") {
+      this.options.emit({
+        type: "timeline.item",
+        sessionId: this.options.id,
+        item: {
+          type: "assistant_message",
+          id: `fh:summary:${this.nextEventIndex++}`,
+          text: event.summary,
+        },
+      });
+    }
+    this.options.emit({
+      type: "session.turn",
+      sessionId: this.options.id,
+      turnId,
+      state: "completed",
+    });
+  }
+
+  private handleIdle(event: FreehandSseEvent): void {
+    if (!this.activeTurnId) return;
+    const turnId = this.activeTurnId;
+    this.activeTurnId = null;
+    this.finalizeOpenStreams(!event.problem);
+    if (event.problem) {
+      this.options.emit({
+        type: "session.turn",
+        sessionId: this.options.id,
+        turnId,
+        state: "failed",
+        error: { message: event.problem },
+      });
+      return;
+    }
+    this.options.emit({
+      type: "session.turn",
+      sessionId: this.options.id,
+      turnId,
+      state: "completed",
+    });
+  }
+
+  private finalizeOpenStreams(ok: boolean): void {
+    this.streamingAssistantId = null;
+    this.streamingAssistantText = "";
+    this.streamingReasoningId = null;
+    this.streamingReasoningText = "";
+    if (this.activeTool) {
+      const tool = this.activeTool;
+      this.activeTool = null;
+      const detail = formatToolDetail(tool.name, tool.args, tool.output);
+      this.options.emit({
+        type: "timeline.item",
+        sessionId: this.options.id,
+        item: ok
+          ? {
+              type: "tool_call",
+              id: tool.id,
+              callId: tool.id,
+              name: tool.name,
+              status: "completed",
+              error: null,
+              detail,
+            }
+          : {
+              type: "tool_call",
+              id: tool.id,
+              callId: tool.id,
+              name: tool.name,
+              status: "failed",
+              error: "Interrupted",
+              detail,
+            },
+      });
+    }
+  }
+
+  async prompt(prompt: ProviderPrompt): Promise<void> {
+    if (!this.nativeId) {
+      throw new FreehandError("not_open", "Freehand session is not open");
+    }
+
+    const { text, images } = extractPromptContent(prompt);
+    const isSteer = prompt.delivery === "steer" && this.activeTurnId !== null;
+    const turnId = isSteer ? this.activeTurnId! : randomUUID();
+
+    this.options.emit({
+      type: "timeline.item",
+      sessionId: this.options.id,
+      item: {
+        type: "user_message",
+        id: `fh:user:${prompt.clientMessageId}`,
+        text,
+        clientMessageId: prompt.clientMessageId,
+      },
+    });
+
+    if (isSteer) {
+      await this.options.client.post(
+        `/api/sessions/${encodeURIComponent(this.nativeId)}/message`,
+        { text, images, mode: "steer" },
+        messageResponseSchema,
+      );
+      this.options.emit({
+        type: "session.prompt_result",
+        sessionId: this.options.id,
+        clientMessageId: prompt.clientMessageId,
+        result: { type: "steer", turnId },
+      });
+      return;
+    }
+
+    this.activeTurnId = turnId;
+    this.options.emit({
+      type: "session.prompt_result",
+      sessionId: this.options.id,
+      clientMessageId: prompt.clientMessageId,
+      result: { type: "turn", turnId },
+    });
+    this.options.emit({
+      type: "session.turn",
+      sessionId: this.options.id,
+      turnId,
+      state: "started",
+    });
+
+    try {
+      await this.options.client.post(
+        `/api/sessions/${encodeURIComponent(this.nativeId)}/message`,
+        { text, images, mode: "steer" },
+        messageResponseSchema,
+      );
+    } catch (error) {
+      if (this.activeTurnId === turnId) {
+        this.activeTurnId = null;
+        this.options.emit({
+          type: "session.turn",
+          sessionId: this.options.id,
+          turnId,
+          state: "failed",
+          error: { message: error instanceof Error ? error.message : String(error) },
+        });
+      }
+      throw error;
+    }
+  }
+
+  async configure(changes: ProviderConfigChanges): Promise<void> {
+    if (!this.nativeId) {
+      throw new FreehandError("not_open", "Freehand session is not open");
+    }
+
+    if (changes.model !== undefined) {
+      const updated = await this.options.client.post(
+        `/api/sessions/${encodeURIComponent(this.nativeId)}/config`,
+        { key: "model", value: changes.model },
+        configResponseSchema,
+      );
+      this.state = updated.state;
+    }
+
+    if (changes.thinkingOption !== undefined) {
+      const updated = await this.options.client.post(
+        `/api/sessions/${encodeURIComponent(this.nativeId)}/config`,
+        { key: "reasoning_effort", value: changes.thinkingOption },
+        configResponseSchema,
+      );
+      this.state = updated.state;
+    }
+
+    this.publishConfig();
+    this.options.emit({
+      type: "session.persistence",
+      sessionId: this.options.id,
+      persistence: this.buildPersistence()!,
+    });
+  }
+
+  async cancel(): Promise<void> {
+    if (!this.nativeId) return;
+    await this.options.client.post(
+      `/api/sessions/${encodeURIComponent(this.nativeId)}/interrupt`,
+      {},
+      okResponseSchema,
+    );
+  }
+
+  async revert(token: unknown, scope: "conversation" | "files" | "both"): Promise<void> {
+    if (!this.nativeId) {
+      throw new FreehandError("not_open", "Freehand session is not open");
+    }
+    const { n } = revertTokenSchema.parse(token);
+    const what = scope === "files" ? "code" : scope;
+    const response = await this.options.client.post(
+      `/api/sessions/${encodeURIComponent(this.nativeId)}/rewind`,
+      { n, what, force: true },
+      rewindResponseSchema,
+    );
+    this.state = response.state;
+    this.publishMetrics();
+  }
+
+  close(): void {
+    this.closed = true;
+    this.sseAbort?.abort();
+    this.sseAbort = null;
+  }
+}
+
+function extractPromptContent(prompt: ProviderPrompt): {
+  text: string;
+  images: Array<{ name: string; data: string }>;
+} {
+  if (prompt.input.type === "command") {
+    const args = prompt.input.arguments?.trim();
+    return {
+      text: args ? `/${prompt.input.name} ${args}` : `/${prompt.input.name}`,
+      images: [],
+    };
+  }
+
+  const textParts: string[] = [];
+  const images: Array<{ name: string; data: string }> = [];
+
+  for (const part of prompt.input.content) {
+    if (part.type === "text") {
+      textParts.push(part.text);
+    } else if (part.type === "image") {
+      images.push({
+        name: "image",
+        data: part.data,
+      });
+    }
+  }
+
+  return {
+    text: textParts.join("\n\n"),
+    images,
+  };
+}

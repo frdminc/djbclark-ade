@@ -1,0 +1,2 @@
+### Changed
+- `skills/model-routing/references/fallback-chains-inventory.md`: refreshed sections c, d, e, and h against live `~/.hermes/config.yaml`, `~/.hermes/cron/jobs.json`, `~/.litellm/config.yaml`, launchd `ai-model-switch`/`litellm`, and `chains-check.py` (2026-12-09 full sweep; unpinned `memory-curator-decision-reminder`, updated compression/MoA to `cline-pass/glm-5.3-flash`, removed stale `go-glm-flash` note) (#1427).

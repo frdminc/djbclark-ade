@@ -69,9 +69,7 @@ flagship* (Fable/Astra/Neon/Carbon), while the near-frontier band is the *value 
 
 ## D. Refresh procedure (periodic; script-owned)
 
-1. Search the shared Firecrawl MCP first (`firecrawl_search`, then `firecrawl_scrape` on a hit), never the paid
-   `mcp__claude_ai_Firecrawl__*`. Query the current coding-agent / intelligence leaderboards (Artificial Analysis
-   Coding Agent Index + Intelligence Index, plus one community board for consensus).
+1. For interactive refreshes, use built-in Google Search first when directly available (such as Antigravity `search_web`, `2026-12-10`), else search the shared Firecrawl MCP (`firecrawl_search`, then `firecrawl_scrape` on a hit; never the paid `mcp__claude_ai_Firecrawl__*`; the unattended `com.djbclark.ade-model-rankings` job continues scraping through the self-hosted Firecrawl API). Query the current coding-agent / intelligence leaderboards (Artificial Analysis Coding Agent Index + Intelligence Index, plus one community board for consensus).
 2. Cross-check against the operator's latest table and against `paseo provider models <p>` / `agy models` for what
    actually exists in each vendor family (a rank means nothing if the model isn't reachable on this machine).
 3. Re-classify each reachable model as frontier vs near-frontier using the B cut, re-price from the board or API

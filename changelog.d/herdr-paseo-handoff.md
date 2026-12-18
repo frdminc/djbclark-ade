@@ -1,0 +1,2 @@
+### Fixed
+- A Herdr-hosted session (`HERDR_PANE_ID`, no `PASEO_AGENT_ID`) can hand work to a Paseo tab again: `bin/ade-request-archive` resolves its pane with plain `herdr agent list` (herdr 0.9.5 exits 2 on `--json`, the form #1092 shipped and its test stub encoded), `route_agent.py plan` emits `--lead <pane id>` instead of a lead `ade-worker-run` refuses (`--lead none`), and `bin/ade-worker-run --lead herdr|none|<pane id>` binds the pane to its Paseo agent via `bin/xmsg herdr-bind` (new `bin/ade_herdr_lead.py`), failing closed when no pane or binding exists (#1303).

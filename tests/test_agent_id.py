@@ -102,6 +102,7 @@ def test_paseo_agent_resolves_workspace_from_state_file_and_tab_from_name(env):
     assert rec == {
         "agent_id": FULL,
         "workspace": "LEAD djbclark-ade (Wave 7)",
+        "workspace_id": WSID,
         "window_paseo_or_tab_herdr": "LEAD djbclark-ade (Wave 7)",
         "tab_paseo_or_pane_herdr": "worker pr-fixes a7664646",
     }
@@ -114,8 +115,8 @@ def test_text_output_has_all_four_lines(env):
     r = _run(e, FULL)
     assert r.returncode == 0
     assert r.stdout.splitlines() == [
-        f"agent  : {FULL}",
-        "workspace : LEAD djbclark-ade (Wave 7)",
+        f"agent  : {FULL[:7]} ({FULL})",
+        f"workspace : LEAD djbclark-ade (Wave 7) ({WSID})",
         "window (Paseo) / tab (herdr): LEAD djbclark-ade (Wave 7)",
         "tab (Paseo) / pane (herdr): worker pr-fixes a7664646",
     ]
@@ -165,7 +166,7 @@ def test_no_paseo_and_no_herdr_binary_gives_clean_question_marks(env):
     assert r.returncode == 0
     assert "Traceback" not in r.stderr and r.stderr == ""
     assert r.stdout.splitlines()[1:] == [
-        "workspace : ?",
+        f"workspace : ? ({WSID})",
         "window (Paseo) / tab (herdr): ?",
         "tab (Paseo) / pane (herdr): ?",
     ]

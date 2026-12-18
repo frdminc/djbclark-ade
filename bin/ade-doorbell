@@ -1,0 +1,5 @@
+#!/usr/bin/env python3
+"""Command line entry point for ADE's local request doorbell and {inbox} check."""
+from ade_doorbell import main
+
+raise SystemExit(main())

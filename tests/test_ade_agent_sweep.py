@@ -25,6 +25,7 @@ EXPECTED = [
     ["ade-supervisor-scan"],
     ["ade-progress", "scan", "--yes"],
     ["ade-subagent-stalls", "--notify"],
+    ["ade-lead-of", "check", "--notify"],
 ]
 FAKE_STEP = """\
 #!/usr/bin/env python3
@@ -79,10 +80,10 @@ def test_children_run_in_order_with_shared_ttl(harness, overrides, ttl):
     proc, rows = harness("--json", extra_env=overrides)
     assert proc.returncode == 0, proc.stderr
     assert [row["argv"] for row in rows] == EXPECTED
-    assert [row["ttl"] for row in rows] == [ttl] * 3
+    assert [row["ttl"] for row in rows] == [ttl] * 4
     summary = json.loads(proc.stdout)
     assert summary["paseo_cache_ttl"] == ttl
-    assert [step["status"] for step in summary["steps"]] == ["ok"] * 3
+    assert [step["status"] for step in summary["steps"]] == ["ok"] * 4
     assert all(f"{name} stdout" in proc.stderr for name, *_ in EXPECTED)
 
 
@@ -91,8 +92,8 @@ def test_nonzero_exit_is_logged_and_later_steps_run(harness):
     assert proc.returncode == 1
     assert [row["argv"] for row in rows] == EXPECTED
     steps = json.loads(proc.stdout)["steps"]
-    assert [row["returncode"] for row in steps] == [7, 0, 0]
-    assert [row["status"] for row in steps] == ["failed", "ok", "ok"]
+    assert [row["returncode"] for row in steps] == [7, 0, 0, 0]
+    assert [row["status"] for row in steps] == ["failed", "ok", "ok", "ok"]
     assert "ade-supervisor-scan: exit status 7" in proc.stderr
     assert "fake monitor stderr" in proc.stderr
 
@@ -106,7 +107,7 @@ def test_only_keeps_order_and_deduplicates(harness, dry_run):
     summary = json.loads(proc.stdout)
     assert summary["dry_run"] is dry_run
     assert [row["step"] for row in summary["steps"]] == ["ade-progress", "ade-subagent-stalls"]
-    assert [row["argv"] for row in rows] == ([] if dry_run else EXPECTED[1:])
+    assert [row["argv"] for row in rows] == ([] if dry_run else EXPECTED[1:3])
     if dry_run:
         assert all(row["status"] == "planned" and row["returncode"] is None for row in summary["steps"])
         assert proc.stderr == ""
@@ -115,8 +116,8 @@ def test_only_keeps_order_and_deduplicates(harness, dry_run):
 def test_plain_dry_run_and_invalid_selection(harness):
     proc, rows = harness("--dry-run")
     assert proc.returncode == 0 and rows == []
-    assert len(proc.stdout.splitlines()) == 3
-    assert proc.stdout.count(f"{TTL}=10") == 3
+    assert len(proc.stdout.splitlines()) == 4
+    assert proc.stdout.count(f"{TTL}=10") == 4
     proc, rows = harness("--only", "unknown")
     assert proc.returncode == 2 and rows == []
     assert "invalid choice" in proc.stderr
@@ -149,7 +150,7 @@ def test_launch_error_and_timeout_are_isolated(sweep, monkeypatch, capsys, error
     assert sweep.main(["--json"]) == 1
     out, err = capsys.readouterr()
     assert seen == EXPECTED
-    assert [row["status"] for row in json.loads(out)["steps"]] == [status, "ok", "ok"]
+    assert [row["status"] for row in json.loads(out)["steps"]] == [status, "ok", "ok", "ok"]
     assert f"ade-supervisor-scan: {diagnostic}" in err
 
 

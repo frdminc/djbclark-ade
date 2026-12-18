@@ -1346,3 +1346,12 @@ def test_issue_1105_record_lookup_hardening_and_resilience(hook, tmp_path, monke
     )
     assert nudge._resolve_session_role(sess) == "keeper"
     assert sess["ade_role"] == "keeper"
+
+
+@pytest.mark.parametrize("model", ["claude-mythos-5-2", "claude-mythos-5-2[1m]"])
+def test_a_mythos_session_is_named_as_mythos_not_fable(model):
+    """Mythos 5.2 is the frontier model since 2026-12-06: the reason and the note name it, never Fable."""
+    target = nudge._successor_target(model)
+    assert target == (nudge.SUCCESSOR_OPUS, "this session runs on Mythos")
+    note = nudge._successor_note(target, mode="local")
+    assert "Mythos process" in note and "Fable" not in note

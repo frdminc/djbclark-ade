@@ -60,9 +60,9 @@ compatibility flag (validated and ignored now that generated window titles are `
    `--handled`).
 3. **C. Waiting on the OPERATOR** — question cards and permission cards; list them for the operator with the
    (bounded) question text. Do not answer them yourself.
-4. **D. Reconnect** — one plain `paseo send --json --no-wait` (no `--behavior` flag, only to an idle agent whose status
-   and permission list are re-read under the lock right before, at most once per agent per hour; only from the lead's
-   session, since a sourceless send defaults to interrupt) asking for a one-line status and `ack <lead id>`. A send is not delivery
+4. **D. Reconnect** — one `paseo send --json --no-wait --behavior queue` from the lead's session
+   to an idle agent, at most once per agent per hour. Re-read status and pending permissions under the lock immediately before enqueueing.
+   Ask for a one-line status and `ack <lead id>`. A send is not delivery
    (AGENTS.md order 10): when the agent's `ack <lead id>` reaches you, run `bin/ade-tidy ack <agent id>`; an agent
    with a send older than 6 hours and no recorded ack shows as unreached (`D#u`): tell the operator, re-route.
 5. **E. Window names** — `paseo workspace rename` to `LEAD <repo>`, `WORKERS <repo>`, or `OTHER <repo>`; historical ADE templates (`MAIN|WORKERS|USER|LEAD|WORKER|OTHER <repo> (<work>)` and legacy `workers <middle> <lead id>`,
@@ -132,5 +132,5 @@ archives and kills, and logs one JSON line per archive or kill to `~/.local/stat
 
 1. Run `--apply` inside a worker or reviewer sub-agent (lifecycle actions are top-level only; `ade-tidy` refuses it for a labelled worker).
 2. Archive LEAD, an operator's agent without a yes, another lead's agent or window, or anything still running.
-3. Steer a working agent, or message an agent waiting on a card (the operator clears the card; re-send afterwards).
+3. Steer a working agent during tidy, or message an agent waiting on a card. Leave questions and permissions to the operator and reconcile the original receipt before considering a reminder.
 4. Treat the exit code of `paseo send` as delivery.

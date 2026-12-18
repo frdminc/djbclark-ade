@@ -6,6 +6,7 @@
     load-watch incidents [-n N]             the incident ledger, newest last
     load-watch ack ID "what you did"        the agent's answer to a brief (recorded in the ledger)
     load-watch ci list|check DIR|rm DIR       the CI-first decisions `bg` reads
+    load-watch ci status DIR [--json]         the decision `bg` would act on, labelled explicit|implicit|none (exit 0 even when undecided)
     load-watch ci decide DIR ci "CI CMD"|local "why"|pending "note"   (`local` and `pending` need djbclark's approval: Allow dialog + Touch ID)
     load-watch ci record DIR --job NAME --platform macos|linux|other --attempt ID --result failure|cancelled|success|slow
     load-watch ci route DIR --job NAME --platform macos|linux|other [--slow] [--branch REF]
@@ -48,7 +49,7 @@ work is never pinned on a daemon or shell above the agent; a process that joins 
 goes to the operator with its process line, even when another agent was told in the same sample. No `paseo`, a failed
 `paseo ls` or an attribution crash is an operator notice too ("could not name the agent"), never an exception that stops
 the sampler. For each agent above LW_MIN_CORES (1.5) cores it writes a brief,
-sends the agent one line naming it (`paseo send --no-wait --json --behavior steer`, its `.status` read, never the exit
+sends the agent one line naming it (`paseo send --no-wait --json --behavior queue`, its `.status` read, never the exit
 code: `sent` is delivered, `queued` is logged "queued, not delivered"), and sends one hermes-ping (with a ready
 `paseo run --provider cursor/default …` line for a fixer unless the line was `sent`). An agent or repo is not told again
 for LW_COOLDOWN_H (6) hours (by agent, and by the repos its processes worked in). The brief names the
@@ -76,11 +77,11 @@ Load watcher (djbclark, 2026-10-20): `watcher set` registers one Paseo agent (`-
 reached by `paseo send`. Every incident, every sustained load no agent explains or several could, and every guard trip
 is also sent to it, with one paragraph saying what to do (WATCHER_HOWTO, which replaced the load watcher's role skill on 2026-11-06),
 so an agent with a model investigates. One record (watcher.json): `set` replaces the last watcher and tells it so. A
-record from before 2026-11-06 with the relay channel reaches nobody: `watcher show` says so (exit 1); re-register. A
-send that is not `sent` is stamped `last_fail`, never fatal (2026-10-23: a send that fails with the exact code
+record from before 2026-11-06 with the relay channel reaches nobody: `watcher show` says so (exit 1); re-register.
+Queued notices are stamped `last_queued`, and failed sends are stamped `last_fail`, never fatal (2026-10-23: a send that fails with the exact code
 DAEMON_UNREACHABLE, DAEMON_CONNECTION_LOST, DAEMON_NOT_READY or DAEMON_NOT_RUNNING, a daemon restart, is retried twice,
 5 s apart, inside 30 s, and once one send has given up the rest of that process make one attempt each; any other
-failure gets one attempt); the watcher is skipped for an incident only when it is the blamed agent and the line was `sent`.
+failure gets one attempt); the watcher is skipped for an incident only when it is the blamed agent and the original notice was accepted.
 Unexplained sustained load reaches the watcher at most hourly (WATCHER_NOCPU_S), Hermes every LW_COOLDOWN_H.
 
 Compressor churn (2026-10-23, djbclark's memory-thrash follow-up): `admit` only refuses to START work while the
@@ -122,7 +123,9 @@ That row is time-limited: its text starts `[ticket ID]` (the ticket that recorde
 Otherwise, for the exact same non-glob, non-`ci`-override `local` scope, an open sudo-ask approval window (`approval-gate check --gate load-watch-ci-local`, exit 0 with valid `ttl >= 1` and `expires_epoch > now`; binary from `ADE_APPROVAL_GATE_BIN` or `~/.local/bin/approval-gate`, fail closed; 2026-11-23) also stands in for the dialog (logged `lw-local-approval-window`). That row is time-limited too: its text starts `[window <expires_epoch>] `, `ci check` treats it as undecided once `now >= expires_epoch` or `approval-gate check` no longer succeeds (expired or revoked), and editing its note cannot promote it to permanent. Any fallback dialog runs `sudo-ask --no-window -k` (failing closed if an older `sudo-ask` rejects `--no-window`), so excluded or fail-closed decisions never silently bypass via `--gate sudo-ask`.
 `pending`: runs here but `bg` reminds the agent to investigate (repos seeded from 7 days of `bg` use); recording one is gated exactly like `local`
 (operator, 2026-11-15; an existing row of the same mode only changes its note; `ci` is never gated).
-No row: `bg` refuses (exit 3) until the agent investigates offloading (GitHub runners: `forgejo-ci` skill section 6 item 6) and decides.
+Linux without sudo-ask (operator, 2026-12-17: "Make load-watch accept CI-only on Linux"): a host that is not macOS AND has no `sudo-ask` (PATH or `~/.local/bin`) can never record `local` or `pending`, so an
+undecided directory there counts as decided `ci` (implicit: `ci check` prints `ci TAB <reason> TAB implicit:DIR`; `ci status DIR [--json]` says `source: implicit`); an explicit row, `ci` or not, still wins; macOS is unchanged; `LW_LINUX_CI_DEFAULT=1|0` forces it for tests. `ci decide ... local|pending` there exits 1 and says CI is the default.
+No row (macOS, or a host with `sudo-ask`): `bg` refuses (exit 3) until the agent investigates offloading (GitHub runners: `forgejo-ci` skill section 6 item 6) and decides.
 A git worktree or cow pasture with no row of its own takes its main repo's row; a key ending in `/*`
 covers every repo under that directory. Older 3-column rows (repo, CI command, date) read as `ci`.
 Admission (operator, 2026-10-19): `admit` is the dispatcher-facing predicate a launcher calls before it
@@ -257,7 +260,7 @@ def resolve_bgrun_bin(home=None):
     found = _ops_paths.find_trusted_bgrun(home=h)
     if found is not None:
         return found
-    return h / "ops/site-private-djbclark/bin/bgrun"
+    return h / ".local/bin/bgrun"
 
 
 BGRUN_BIN = resolve_bgrun_bin()  # `bgrun approve-local check DIR`: is a live any-command Touch-ID ticket covering DIR
@@ -582,7 +585,8 @@ if _BIN_DIR not in sys.path:
 import ade_paseo_client as paseo_client  # noqa: E402
 
 
-DELIVERED = ("sent", "completed")  # `paseo send` .status words that mean the line arrived; `queued` does not
+DELIVERED = ("sent", "completed")
+ACCEPTED = (*DELIVERED, "queued")
 
 
 def paseo_cli():
@@ -905,6 +909,7 @@ def work_repos(g, session_top, parent, cmds):
     out = sorted(repos.values(), key=lambda r: -r["cores"])
     for r in out:
         r["ci"] = decision(r["top"], rows)[1]
+        r["ci_implicit"] = r["ci"] is None and implicit_ci_default()  # no row, but this host treats undecided as `ci` (the brief says so)
         r["remote"] = forgejo_remote(r["top"])
     return {"repos": out, "unmapped": round(unmapped, 2), "guess": guess}
 
@@ -1019,6 +1024,47 @@ def decision(top, rows):
     return "", None
 
 
+LINUX_CI_DEFAULT_REASON = "linux host without sudo-ask: CI-first by default (operator 2026-12-17)"
+
+
+def implicit_ci_default():
+    """True on a host where an undecided directory counts as decided `ci` (operator, 2026-12-17: "Make load-watch accept CI-only on Linux").
+    `local` and `pending` need `sudo-ask` (Allow dialog + Touch ID), which is Mac-only, so a host that is not macOS AND has no `sudo-ask`
+    (not on PATH, not at ~/.local/bin/sudo-ask) can never record one; the prompt for them was a dead end. `LW_LINUX_CI_DEFAULT=1|0`
+    forces it on or off (tests); anything else means detect. macOS never takes the default by detection."""
+    forced = os.environ.get("LW_LINUX_CI_DEFAULT", "")
+    if forced in ("0", "1"):
+        return forced == "1"
+    if sys.platform == "darwin":
+        return False
+    return shutil.which("sudo-ask") is None and not (SUDO_ASK.is_file() and os.access(SUDO_ASK, os.X_OK))
+
+
+def ci_effective(top, rows):
+    """(key, row, source) deciding `top` for `bg`: source `explicit` (a recorded, still valid row; wins over everything), `implicit` (no usable row and
+    `implicit_ci_default()`: key `implicit:<top>`, row `["ci", LINUX_CI_DEFAULT_REASON]`) or `none` (undecided: key "", row None). A `local` row whose ticket or
+    approval window has lapsed is treated as no row (stderr says so), so on a Mac it is undecided and on such a Linux host it is the implicit `ci`."""
+    key, row = decision(top, rows)
+    if row is not None:
+        # a ticket row needs a live ticket over the directory being run (a linked worktree may sit outside the ticket's scope) and over the row's own key
+        if row[0] == "local" and TICKET_ROW.match(row[1]) and (live_bgrun_ticket(top) is None or (key != top and live_bgrun_ticket(key) is None)):
+            print(f"load-watch: the `local` decision for {key} was recorded under a bgrun approval ticket, and no live ticket covers {top} now (expired or "
+                  "revoked); treating it as undecided", file=sys.stderr)
+            row = None
+        # a window row lasts only until its recorded expires_epoch AND while the approval window remains open (so revocation invalidates it too)
+        elif row[0] == "local" and (wm := WINDOW_ROW.match(row[1])):
+            win_exp = int(wm.group(1))
+            if now() >= win_exp or approval_gate_covers(APPROVAL_GATE_NAME) is None:
+                print(f"load-watch: the `local` decision for {key} was recorded under an approval window (expires {win_exp}), and that window is no longer "
+                      "open (expired or revoked); treating it as undecided", file=sys.stderr)
+                row = None
+    if row is not None:
+        return key, row, "explicit"
+    if implicit_ci_default():
+        return f"implicit:{top}", ["ci", LINUX_CI_DEFAULT_REASON], "implicit"
+    return "", None, "none"
+
+
 def repo_line(r):
     """One repo's Forgejo remote, CI decision and whether it ran under bg."""
     where = (f"It has a Forgejo remote: `{r['remote']}` (MIT/SIPB CI)." if r["remote"] else
@@ -1036,12 +1082,14 @@ def repo_line(r):
             and not r["rule"] else "." if r["bg_cores"] else ", which refuses builds there; something bypassed it.")
     elif mode:
         verdict = f"Decision: `{mode}` ({text}). {ran}."
+    elif r.get("ci_implicit"):
+        verdict = f"No recorded CI decision, but this host treats an undecided repo as `ci` (implicit, CI-first by default). {ran}."
     else:
         verdict = f"No CI decision yet. {ran}."
     return f"{where} {verdict}"
 
 
-def brief(inc, g, work, load1, ncpu):
+def brief(inc, g, work, load1, ncpu, power=None):
     s = g["session"]
     procs = "\n".join(f"{i}. {process_label(p)}, {p['cores']} cores: `{p['cmd'][:200]}`"
                       for i, p in enumerate(sorted(g["procs"], key=lambda p: -p["cores"])[:8], 1))
@@ -1074,9 +1122,23 @@ def brief(inc, g, work, load1, ncpu):
     else:
         step4 = ("4. Nothing to register: every repo above already has a decision (`ci` or `local`). If `bg` let "
                  "heavy work through that it should have refused, say so in your ack.")
+    power_banner = ""
+    core_note = f"{ncpu} cores"
+    if isinstance(power, dict):
+        rec_c = power.get("recommended_cores")
+        if isinstance(rec_c, int) and 0 < rec_c < ncpu:
+            core_note = f"{ncpu} cores ({rec_c} recommended, mask {power.get('recommended_mask')}/{power.get('full_mask')})"
+        if power.get("power_starved") and power.get("gate_enabled", True):
+            power_banner = (
+                f"\n**POWER-STARVED:** `power-starved: {power.get('summary') or 'host power gate triggered'}`\n\n"
+                "Measured host power/scheduler readings indicate the machine is power-starved. "
+                "Elevated load here is consistent with power starvation or withheld cores rather than this session's "
+                "processes being the primary cause; check the charger, battery, and `kern.sched_recommended_cores` "
+                "before treating these processes as the culprit.\n"
+            )
     return f"""# load-watch incident {inc}
-
-Written {stamp()} by `~/src/djbclark-ade/bin/load-watch` (no model). Load was {load1:.1f} on {ncpu} cores
+{power_banner}
+Written {stamp()} by `~/src/djbclark-ade/bin/load-watch` (no model). Load was {load1:.1f} on {core_note}
 (threshold {LOAD_PER_CORE} per core) for {SUSTAIN_S / 60:g}+ min, and your session
 ({s.get('agent')} `{s.get('name') or s['id']}`, cwd `{s.get('cwd')}`) used about {g['cores']:.1f} cores of it:
 
@@ -1094,7 +1156,7 @@ Written {stamp()} by `~/src/djbclark-ade/bin/load-watch` (no model). Load was {l
    wrapper that pushes `ci/run/<slug>` to free GitHub runners; Forgejo/Hyades only for MIT/SIPB work).
 3. Pushing branches to a repo djbclark does not own, or creating a Forgejo repo, is outward-facing: ask
    djbclark first (one AskUserQuestion, or hermes-ping if no one is watching your session). Light work that
-   cannot move (a single small test file) goes through `~/ops/site-private/bin/bgrun` instead.
+   cannot move (a single small test file) goes through `~/.local/bin/bgrun` instead.
 {step4}
 5. If you are a fresh agent dispatched on this brief, the session that ran the work is gone: djbclark
    dispatched you after agreeing to a CI copy, so steps 2-4 are yours.
@@ -1102,19 +1164,31 @@ Written {stamp()} by `~/src/djbclark-ade/bin/load-watch` (no model). Load was {l
 """
 
 
-def notify(inc, g, top, path, load1, ncpu, dry):
+def notify(inc, g, top, path, load1, ncpu, dry, power=None):
     """Tell the blamed agent by `paseo send` (its `.status` read, never the exit code) and Hermes. Returns (status, ping):
     status is `sent` or `completed` (delivered, DELIVERED), `queued` (accepted, not delivered), `failed`, or `dry`."""
     s = g["session"]
     cmd = sorted(g["procs"], key=lambda p: -p["cores"])[0]["cmd"][:60] if g["procs"] else "the session itself"
-    line = (f"load-watch {inc}: load {load1:.0f} on {ncpu} cores for {SUSTAIN_S / 60:g}+ min; your processes used "
-            f"~{g['cores']:.1f} cores ({cmd}). After your current step, read {path} and act on it.")
+    starved = isinstance(power, dict) and power.get("power_starved") and power.get("gate_enabled", True)
+    if starved:
+        psummary = power.get("summary") or "power gate triggered"
+        line = (f"load-watch {inc}: power-starved ({psummary}); load {load1:.0f} on {ncpu} cores for {SUSTAIN_S / 60:g}+ min "
+                f"(your processes used ~{g['cores']:.1f} cores: {cmd}; host power starvation is likely primary, not your process). "
+                f"After your current step, read {path}.")
+    else:
+        line = (f"load-watch {inc}: load {load1:.0f} on {ncpu} cores for {SUSTAIN_S / 60:g}+ min; your processes used "
+                f"~{g['cores']:.1f} cores ({cmd}). After your current step, read {path} and act on it.")
     status = "dry" if dry else paseo_send({"channel": "paseo", "target": s["id"]}, line)
     who = f"{s.get('agent')} {s.get('name') or s['id']}"
     told = ("told it" if status in DELIVERED else
             {"queued": "paseo send queued it, not delivered", "dry": "dry run"}.get(status, f"could not reach it (paseo send: {status})"))
-    ping = (f"djbclark-ade: load-watch {inc}: {who} used ~{g['cores']:.1f} cores at load {load1:.0f} "
-            f"({cmd}); {told}; brief {path}")
+    if starved:
+        psummary = power.get("summary") or "power gate triggered"
+        ping = (f"djbclark-ade: load-watch {inc}: power-starved: {psummary}; load {load1:.0f} "
+                f"(active session {who} ~{g['cores']:.1f} cores, {cmd} — likely secondary to power starvation); {told}; brief {path}")
+    else:
+        ping = (f"djbclark-ade: load-watch {inc}: {who} used ~{g['cores']:.1f} cores at load {load1:.0f} "
+                f"({cmd}); {told}; brief {path}")
     if status not in (*DELIVERED, "dry"):  # the code-slice pick (route_agent.py plan; Wave 6: native paseo run)
         cwd = top or s.get("cwd") or str(HOME)
         # paseo run: prompt is positional and required; no --prompt-file (send has that).
@@ -1139,7 +1213,7 @@ WATCHER_HOWTO = (
     "| head -20` and `/usr/bin/top -l 2 -s 5 -o cpu -n 20` by full path, since some agent shells shadow ps and top; "
     "`~/src/djbclark-ade/bin/load-watch status`, `incidents -n 5`, and `admit --json` for memory churn and free memory). "
     "Map a heavy process to its Paseo agent by working directory (`paseo ls -g --background --json`, `paseo agent inspect ID`); if it was "
-    "not told and a fresh `paseo agent inspect ID --json` reads `Status` idle, `Archived: false` and no pending permissions, send it one line with `paseo send --no-wait --json ID \"...\"` and read `.status` (`queued` is not delivered); "
+    "not told and a fresh `paseo agent inspect ID --json` reads `Status` idle, `Archived: false` and no pending permissions, send it one line with `paseo send --no-wait --json --behavior queue ID \"...\"` and read `.status` (`queued` is not delivered); "
     "a running one is listed for djbclark, not messaged. "
     "Load without CPU is processes stuck in state U, swap, or a pile at background priority. Never kill, stop or throttle "
     "another agent's or djbclark's work without his yes: steer future runs to CI (`load-watch ci decide`), guard a "
@@ -1149,9 +1223,8 @@ WATCHER_HOWTO = (
     "`bin/ade-tidy prune`), never archive, or ask about archiving, an agent with no `ade.lead` label (list it), and ask a worker's current owning lead "
     "(succession ledger; `paseo agent inspect ID --json` reads `Archived: false`, `Status` idle, no pending card; at most one "
     "message per lead per hour) to archive it, ending `Please reply: ack <your id>`. Send (to a blamed agent or a lead) only "
-    "from a Paseo session with `$PASEO_AGENT_ID` set, plain `--no-wait`, never `--behavior`: a sourceless send interrupts, and "
-    "any send to a running agent can replace its turn (steer falls back to interrupt) while every sourced message clears pending "
-    "permissions, so send only when a fresh `paseo agent inspect ID --json` reads `Status` idle, `Archived: false` and no pending "
+    "from a Paseo session with `$PASEO_AGENT_ID` set, using `--no-wait --behavior queue`. "
+    "Send only when a fresh `paseo agent inspect ID --json` reads `Status` idle, `Archived: false` and no pending "
     "permissions; a running blamed agent is listed for djbclark, not messaged. "
     "Dann (`techno-euphora`) is self-sufficient and runs its own watchers: step in on Dann agents only if Dann's own "
     "watchers cannot fix the problem, and coordinate with them. "
@@ -1224,8 +1297,7 @@ def send_status(r):
 
 
 def paseo_send(w, text):
-    """One line into a Paseo agent: `paseo send --no-wait --json --behavior steer -- ID TEXT` (steer, so a running turn
-    takes it without being torn down; `--` so text starting with `-` is never read as an option). Returns the `.status`
+    """One line into a Paseo agent: `paseo send --no-wait --json --behavior queue -- ID TEXT` (the daemon holds it while a turn runs). Returns the `.status`
     word: `sent` (delivered), `queued` (accepted for delivery after two quiet seconds: logged "queued, not delivered"),
     another status word, "unknown" (exit 0 and no readable status), or "failed" (no `paseo`, an error, a timeout). Retries up
     to SEND_RETRIES times, SEND_RETRY_PAUSE_S apart and inside SEND_RETRY_BUDGET_S, but only when the failure's error code
@@ -1235,11 +1307,29 @@ def paseo_send(w, text):
     global _paseo_down
     cli = w.get("paseo_cli") or paseo_cli()
     env = paseo_env(w.get("paseo_home"))
-    argv = [cli, "send", "--no-wait", "--json", "--behavior", "steer", "--", w["target"], text]
     retries = 0 if _paseo_down else SEND_RETRIES
     started = time.monotonic()
     status = "failed"
+    resolved_host = None
     for attempt in range(retries + 1):
+        host_args = []
+        if w.get("server_id"):
+            if resolved_host is None:
+                rem = max(1.0, SEND_RETRY_BUDGET_S - (time.monotonic() - started))
+                target_host = _resolve_paseo_host_for_server_id(cli, str(w["server_id"]), env=env, timeout=min(5.0, rem))
+                if target_host == "__MISSING__":
+                    log(f"paseo_send: watcher server_id {w['server_id']!r} not found in local daemon or paired hosts")
+                    return "failed"
+                if target_host == "__TRANSIENT__":
+                    if attempt >= retries or time.monotonic() - started + SEND_RETRY_PAUSE_S >= SEND_RETRY_BUDGET_S:
+                        _paseo_down = True
+                        break
+                    time.sleep(SEND_RETRY_PAUSE_S)
+                    continue
+                resolved_host = target_host
+            if resolved_host:
+                host_args = ["--host", resolved_host]
+        argv = [cli, *host_args, "send", "--no-wait", "--json", "--behavior", "queue", "--", w["target"], text]
         try:
             left = 60 if attempt == 0 else min(60.0, SEND_RETRY_BUDGET_S - (time.monotonic() - started))
             r = subprocess.run(argv, capture_output=True, text=True, timeout=max(left, 1.0), env=env, check=False)
@@ -1264,8 +1354,8 @@ def send_to(w, text):
 
 
 def tell_watcher(text, dry, skip=()):
-    """Tell the registered watcher, unless it is one of `skip` (the blamed session already got the brief).
-    Returns True/False for sent or failed, None when there is no watcher or it was skipped."""
+    """Tell the registered watcher unless it already has an accepted incident notice.
+    Returns Paseo's status, or None when there is no watcher or it was skipped."""
     w = watcher()
     if not w or w["target"] in skip:
         return None
@@ -1273,11 +1363,11 @@ def tell_watcher(text, dry, skip=()):
         print(f"watcher {w['channel']} {w['target']}: {text}")
         return None
     st = paseo_send(w, f"load-watch, to the load watcher: {text} {WATCHER_HOWTO}")
-    ok = st in DELIVERED
-    w["last_ok" if ok else "last_fail"] = stamp()
+    stamp_key = {"sent": "last_ok", "completed": "last_ok", "queued": "last_queued"}
+    w[stamp_key.get(st, "last_fail")] = stamp()
     save_watcher(w)
     log(f"watcher {w['target']} " + ("queued, not delivered" if st == "queued" else st))
-    return ok
+    return st
 
 
 def _retiring_tab_name(name):
@@ -1346,6 +1436,7 @@ def cmd_watcher(a):
         print(json.dumps(w, indent=1) if a.json else
               f"{w['channel']} {w['target']} ({w.get('name') or '-'}, cwd {w.get('cwd') or '-'}) since {w.get('since')}"
               + (f"; last told {w['last_ok']}" if w.get("last_ok") else "")
+              + (f"; last queued {w['last_queued']}" if w.get("last_queued") else "")
               + (f"; last failed {w['last_fail']}" if w.get("last_fail") else ""))
         return 0
     if a.op == "clear":
@@ -1366,7 +1457,7 @@ def cmd_watcher(a):
         st = paseo_send(w, a.target or "load-watch test: this agent is the registered load watcher.")
         print({"sent": "sent to", "completed": "sent to", "queued": "queued, not delivered, for"}.get(
             st, f"could not reach ({st})") + f" {w['channel']} {w['target']}")
-        return 0 if st in (*DELIVERED, "queued") else 1
+        return 0 if st in ACCEPTED else 1
     # set: from --paseo, else this process's own Paseo agent
     target = a.paseo or os.environ.get("PASEO_AGENT_ID")
     if not target:
@@ -1375,6 +1466,8 @@ def cmd_watcher(a):
         return 2
     new = {"channel": "paseo", "target": target, "name": a.name, "cwd": a.cwd or os.getcwd(), "chain": a.chain,
            "since": stamp(), "paseo_cli": paseo_cli(), "paseo_home": os.environ.get("PASEO_HOME")}
+    if getattr(a, "server_id", None):
+        new["server_id"] = a.server_id
     save_watcher(new)
     print(f"load watcher: {new['channel']} {target}")
     if w and w["target"] != target:
@@ -1385,7 +1478,7 @@ def cmd_watcher(a):
         else:
             if retire_st == "renamed":
                 print(f"renamed old watcher tab to {retire_detail}")
-            told = send_to(
+            stand_down = paseo_send(
                 w,
                 f"load-watch: you are no longer the load watcher; {new['name'] or target} took over at "
                 f"{new['since']}. Stop any load-watch follow-up you were running. Check whether anything else "
@@ -1393,7 +1486,10 @@ def cmd_watcher(a):
                 f"before archiving (or have the lead archive); if you still handle other ongoing watch "
                 f"functions, rename your tab to briefly describe them.",
             )
-            print(f"{'told' if told else 'could not reach'} the old watcher")
+            if stand_down == "queued":
+                print("queued the stand-down message for the old watcher")
+            else:
+                print(f"{'told' if stand_down in DELIVERED else 'could not reach'} the old watcher")
     return 0
 
 
@@ -1922,14 +2018,660 @@ def prune_cooldowns(cd, t):
     return {k: v for k, v in cd.items() if t - v < max(COOLDOWN_S, own.get(k, 0))}
 
 
+# ---- power gate (2026-12-06, bigmac power-starved incident) ----------------------------------------------
+# Reads macOS AC adapter wattage, battery state/level, and kern.sched_recommended_cores to detect a power-starved
+# Mac before load-watch admits new work or blames processes for a scheduler-withheld-core load spike.
+# Bounded subprocess timeouts (<= 2 s), absolute binary paths, fail-safe degradation on non-macOS or desktop Macs.
+PMSET_BIN = "/usr/bin/pmset"
+SYSCTL_BIN = "/usr/sbin/sysctl"
+POWER_PROBE_TIMEOUT_S = 2.0
+POWER_MIN_AC_WATTS_DEFAULT = 90
+POWER_MIN_BATT_PCT_DEFAULT = 20
+POWER_AC_FALL_WINDOW_S = 3600.0  # 60 minutes on AC
+POWER_AC_FALL_DROP_PCT = 2       # >= 2 percentage points drop while on AC
+
+
+def power_gate_enabled(ignore_power=False):
+    """True unless --ignore-power or LOAD_WATCH_POWER_GATE=0/false/no/off."""
+    if ignore_power:
+        return False
+    raw = os.environ.get("LOAD_WATCH_POWER_GATE", "1").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
+def _power_env_threshold(primary, fallback, default):
+    for name in (primary, fallback):
+        raw = os.environ.get(name, "").strip()
+        if raw:
+            try:
+                val = float(raw)
+                if math.isfinite(val) and val >= 0:
+                    return val
+            except ValueError:
+                pass
+            return default
+    return default
+
+
+def power_min_ac_watts():
+    """Advisory AC adapter wattage threshold (default 90 W; 0 disables; env LOAD_WATCH_MIN_AC_WATTS).
+    Surfaced as a diagnostic warning on healthy hosts and included in power-starved reasons only when
+    corroborated by low battery, battery falling/discharging on AC, or withheld cores."""
+    return _power_env_threshold("LOAD_WATCH_MIN_AC_WATTS", "LW_MIN_AC_WATTS", float(POWER_MIN_AC_WATTS_DEFAULT))
+
+
+def power_min_batt_pct():
+    """Minimum battery percentage (default 20%; 0 disables; env LOAD_WATCH_MIN_BATT_PCT)."""
+    return _power_env_threshold("LOAD_WATCH_MIN_BATT_PCT", "LW_MIN_BATT_PCT", float(POWER_MIN_BATT_PCT_DEFAULT))
+
+
+def parse_pmset_ac(text):
+    """Parse `/usr/bin/pmset -g ac` output into {ac_attached: bool|None, wattage_w: int|None}."""
+    if not isinstance(text, str) or not text.strip():
+        return {"ac_attached": None, "wattage_w": None}
+    m = re.search(r"\bWattage\s*=\s*(\d+)\s*W\b", text, re.I)
+    if m:
+        return {"ac_attached": True, "wattage_w": int(m.group(1))}
+    low = text.lower()
+    if "no adapter attached" in low:
+        return {"ac_attached": False, "wattage_w": None}
+    if re.search(r"\b(AdapterID|Family Code|Current|Voltage)\s*=", text, re.I):
+        return {"ac_attached": True, "wattage_w": None}
+    return {"ac_attached": None, "wattage_w": None}
+
+
+def parse_pmset_batt(text):
+    """Parse `/usr/bin/pmset -g batt` output into {source, has_battery, battery_pct, battery_state}."""
+    if not isinstance(text, str) or not text.strip():
+        return {"source": None, "has_battery": False, "battery_pct": None, "battery_state": None}
+    source = None
+    if re.search(r"drawing from\s+'ac power'", text, re.I):
+        source = "ac"
+    elif re.search(r"drawing from\s+'battery power'", text, re.I):
+        source = "battery"
+    has_battery = False
+    battery_pct = None
+    battery_state = None
+    m_line = re.search(r"InternalBattery[^\n]*", text, re.I)
+    if m_line:
+        line = m_line.group(0)
+        if not re.search(r"\bpresent:\s*false\b", line, re.I):
+            has_battery = True
+            m_pct = re.search(r"\b(\d{1,3})%", line)
+            if m_pct:
+                pct = int(m_pct.group(1))
+                if 0 <= pct <= 100:
+                    battery_pct = pct
+            low = line.lower()
+            if "not charging" in low:
+                battery_state = "not_charging"
+            elif "discharging" in low:
+                battery_state = "discharging"
+            elif "finishing charge" in low:
+                battery_state = "finishing_charge"
+            elif "charged" in low:
+                battery_state = "charged"
+            elif "charging" in low:
+                battery_state = "charging"
+            if source is None and "ac attached" in low:
+                source = "ac"
+    return {"source": source, "has_battery": has_battery, "battery_pct": battery_pct, "battery_state": battery_state}
+
+
+def parse_recommended_cores(text, ncpu):
+    """Parse `/usr/sbin/sysctl -n kern.sched_recommended_cores` bitmask into core count and withheld flag."""
+    ncpu = max(1, int(ncpu or 1))
+    full_mask = (1 << ncpu) - 1
+    if not isinstance(text, str):
+        return {"recommended_mask": None, "recommended_cores": None, "full_mask": full_mask, "cores_withheld": False}
+    s = text.strip()
+    if not re.fullmatch(r"(?:0x[0-9a-fA-F]+|\d+)", s):
+        return {"recommended_mask": None, "recommended_cores": None, "full_mask": full_mask, "cores_withheld": False}
+    try:
+        mask = int(s, 0)
+    except ValueError:
+        return {"recommended_mask": None, "recommended_cores": None, "full_mask": full_mask, "cores_withheld": False}
+    if mask <= 0 or mask > full_mask:
+        return {"recommended_mask": None, "recommended_cores": None, "full_mask": full_mask, "cores_withheld": False}
+    rec_cores = bin(mask).count("1")
+    cores_withheld = 0 < rec_cores < ncpu
+    return {"recommended_mask": mask, "recommended_cores": rec_cores, "full_mask": full_mask, "cores_withheld": cores_withheld}
+
+
+def effective_core_count(ncpu, power=None):
+    """Use recommended_cores when valid (1 <= recommended_cores <= ncpu), falling back to ncpu otherwise."""
+    ncpu = max(1, int(ncpu or 1))
+    if isinstance(power, dict):
+        rec = power.get("recommended_cores")
+        if isinstance(rec, int) and not isinstance(rec, bool) and 1 <= rec <= ncpu:
+            return rec
+    return ncpu
+
+
+def _run_power_cmd(argv, timeout=POWER_PROBE_TIMEOUT_S):
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=timeout, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return r.stdout if r.returncode == 0 else None
+
+
+@contextlib.contextmanager
+def _power_state_lock():
+    """Best-effort exclusive flock on STATE_DIR/power.lock; fails open cleanly if STATE_DIR is unwritable."""
+    lock = None
+    try:
+        import fcntl
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        lock = open(STATE_DIR / "power.lock", "a")
+        fcntl.flock(lock, fcntl.LOCK_EX)
+    except (ImportError, OSError):
+        if lock is not None:
+            try:
+                lock.close()
+            except OSError:
+                pass
+            lock = None
+    try:
+        yield
+    finally:
+        if lock is not None:
+            try:
+                lock.close()
+            except OSError:
+                pass
+
+
+def _power_state_load():
+    try:
+        s = json.loads((STATE_DIR / "power.json").read_text())
+        return s if isinstance(s, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _power_state_save(data):
+    tmp = STATE_DIR / f"power.json.tmp{os.getpid()}"
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(json.dumps(data))
+        tmp.replace(STATE_DIR / "power.json")
+    except OSError:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+
+def track_falling_on_ac(has_battery, source, battery_pct, battery_state, t=None, persist=True):
+    """Track battery falling while on AC power using a rolling 60-minute baseline.
+    Returns (falling_on_ac: bool, ac_peak_pct: int|None).
+    Resets when battery rises or source leaves AC."""
+    t = now() if t is None else t
+    with _power_state_lock():
+        if not has_battery:
+            if persist:
+                _power_state_save({"ac_samples": [], "last_pct": None, "last_t": t, "last_source": source})
+            return False, None
+        if source != "ac":
+            if persist:
+                _power_state_save({"ac_samples": [], "last_pct": battery_pct, "last_t": t, "last_source": source})
+            return False, None
+        discharging_on_ac = battery_state == "discharging"
+        prev = _power_state_load()
+        last_pct = prev.get("last_pct") if isinstance(prev.get("last_pct"), int) and not isinstance(prev.get("last_pct"), bool) else None
+        last_source = prev.get("last_source")
+        raw_samples = prev.get("ac_samples")
+        samples = []
+        if last_source == "ac":
+            if isinstance(raw_samples, list):
+                for item in raw_samples:
+                    if (isinstance(item, list) and len(item) == 2 and _num(item[0])
+                            and isinstance(item[1], int) and not isinstance(item[1], bool)
+                            and 0 <= t - item[0] <= POWER_AC_FALL_WINDOW_S):
+                        samples.append([float(item[0]), item[1]])
+            else:
+                peak_pct = prev.get("ac_peak_pct") if isinstance(prev.get("ac_peak_pct"), int) and not isinstance(prev.get("ac_peak_pct"), bool) else None
+                peak_t = prev.get("ac_peak_t") if _num(prev.get("ac_peak_t")) else None
+                if peak_pct is not None and peak_t is not None and 0 <= t - peak_t <= POWER_AC_FALL_WINDOW_S:
+                    samples.append([float(peak_t), peak_pct])
+        dropped = False
+        peak_pct = None
+        if battery_pct is not None:
+            if last_source == "ac" and last_pct is not None and battery_pct > last_pct:
+                samples = [[float(t), battery_pct]]
+            else:
+                if samples and samples[-1][1] == battery_pct:
+                    samples[-1][0] = float(t)
+                else:
+                    samples.append([float(t), battery_pct])
+                if len(samples) > 200:
+                    samples = samples[-200:]
+                peak_pct = max(p for _, p in samples)
+                if peak_pct - battery_pct >= POWER_AC_FALL_DROP_PCT:
+                    dropped = True
+        if persist:
+            _power_state_save({
+                "ac_samples": samples,
+                "last_pct": battery_pct,
+                "last_t": t,
+                "last_source": "ac",
+            })
+        return (discharging_on_ac or dropped), (peak_pct if dropped else None)
+
+
+def evaluate_power(info, ncpu, *, min_ac_watts=None, min_batt_pct=None, gate_enabled=True):
+    """Evaluate measured power fields against thresholds and produce reasons + human summary."""
+    ncpu = max(1, int(ncpu or 1))
+    raw_min_w = power_min_ac_watts() if min_ac_watts is None else min_ac_watts
+    raw_min_b = power_min_batt_pct() if min_batt_pct is None else min_batt_pct
+    min_w = float(raw_min_w) if _num(raw_min_w) and raw_min_w >= 0 else float(POWER_MIN_AC_WATTS_DEFAULT)
+    min_b = float(raw_min_b) if _num(raw_min_b) and raw_min_b >= 0 else float(POWER_MIN_BATT_PCT_DEFAULT)
+    has_battery = bool(info.get("has_battery"))
+    ac_attached = info.get("ac_attached")
+    wattage_w = info.get("wattage_w")
+    source = info.get("source")
+    battery_pct = info.get("battery_pct")
+    battery_state = info.get("battery_state")
+    falling_on_ac = bool(info.get("falling_on_ac"))
+    ac_peak_pct = info.get("ac_peak_pct")
+    rec_mask = info.get("recommended_mask")
+    rec_cores = info.get("recommended_cores")
+    full_mask = info.get("full_mask", (1 << ncpu) - 1)
+    cores_withheld = bool(info.get("cores_withheld"))
+
+    stress_reasons = []
+    stress_details = []
+    if has_battery and _num(battery_pct) and min_b > 0 and battery_pct < min_b:
+        stress_reasons.append("low_battery")
+        state_str = f" {battery_state}" if battery_state else ""
+        stress_details.append(f"battery {battery_pct}%{state_str} < {int(min_b) if min_b.is_integer() else min_b:g}%")
+    if falling_on_ac:
+        stress_reasons.append("falling_on_ac")
+        if battery_state == "discharging" and _num(battery_pct):
+            stress_details.append(f"battery {battery_pct}% discharging on AC")
+        elif _num(ac_peak_pct) and _num(battery_pct):
+            stress_details.append(f"battery falling on AC ({ac_peak_pct}%->{battery_pct}%)")
+        else:
+            stress_details.append("battery falling on AC")
+    if cores_withheld and rec_cores is not None:
+        stress_reasons.append("cores_withheld")
+        stress_details.append(f"recommended cores {rec_cores}/{ncpu} (mask {rec_mask}/{full_mask})")
+
+    low_watts = (
+        has_battery
+        and (ac_attached or source == "ac")
+        and _num(wattage_w)
+        and min_w > 0
+        and wattage_w < min_w
+    )
+    low_watts_detail = (
+        f"adapter {wattage_w}W < {int(min_w) if min_w.is_integer() else min_w:g}W"
+        if low_watts else ""
+    )
+    warnings = ["low_watts"] if low_watts else []
+
+    # Low adapter wattage alone (e.g. a 60W USB-C PD charger keeping a Mac at 100% with all cores
+    # active) is advisory context, not power starvation. Only refuse power-starved when corroborated
+    # by actual stress (low_battery, falling_on_ac, or cores_withheld).
+    if stress_reasons:
+        reasons = (["low_watts"] if low_watts else []) + stress_reasons
+        details = ([low_watts_detail] if low_watts_detail else []) + stress_details
+    else:
+        reasons = []
+        details = []
+
+    out = dict(info)
+    out.update(
+        full_mask=full_mask,
+        effective_cores=effective_core_count(ncpu, info),
+        power_starved=bool(reasons),
+        reasons=reasons,
+        summary=", ".join(details),
+        warnings=warnings,
+        warning_summary=low_watts_detail,
+        gate_enabled=bool(gate_enabled),
+        min_ac_watts=int(min_w) if min_w.is_integer() else min_w,
+        min_batt_pct=int(min_b) if min_b.is_integer() else min_b,
+    )
+    return out
+
+
+def power_healthy_default(ncpu=None, gate_enabled=True):
+    """Healthy power reading for non-macOS hosts or LW_FAKE_* tests that do not fake power."""
+    ncpu = max(1, int(ncpu or os.cpu_count() or 1))
+    full_mask = (1 << ncpu) - 1
+    return {
+        "platform_supported": sys.platform == "darwin",
+        "ac_attached": None,
+        "wattage_w": None,
+        "source": None,
+        "has_battery": False,
+        "battery_pct": None,
+        "battery_state": None,
+        "falling_on_ac": False,
+        "ac_peak_pct": None,
+        "recommended_mask": full_mask,
+        "recommended_cores": ncpu,
+        "full_mask": full_mask,
+        "cores_withheld": False,
+        "effective_cores": ncpu,
+        "power_starved": False,
+        "reasons": [],
+        "summary": "",
+        "warnings": [],
+        "warning_summary": "",
+        "gate_enabled": bool(gate_enabled),
+        "min_ac_watts": int(power_min_ac_watts()) if power_min_ac_watts().is_integer() else power_min_ac_watts(),
+        "min_batt_pct": int(power_min_batt_pct()) if power_min_batt_pct().is_integer() else power_min_batt_pct(),
+    }
+
+
+def power_probe(ncpu=None, *, t=None, persist=True, ignore_power=False):
+    """Probe macOS power/adapter/battery/recommended-cores state; degrade gracefully on non-darwin or errors."""
+    ncpu = max(1, int(ncpu or os.cpu_count() or 1))
+    t = now() if t is None else t
+    gate_on = power_gate_enabled(ignore_power)
+    full_mask = (1 << ncpu) - 1
+    if sys.platform != "darwin":
+        return evaluate_power({
+            "platform_supported": False,
+            "ac_attached": None,
+            "wattage_w": None,
+            "source": None,
+            "has_battery": False,
+            "battery_pct": None,
+            "battery_state": None,
+            "falling_on_ac": False,
+            "ac_peak_pct": None,
+            "recommended_mask": None,
+            "recommended_cores": None,
+            "full_mask": full_mask,
+            "cores_withheld": False,
+        }, ncpu, gate_enabled=gate_on)
+
+    ac_out = _run_power_cmd([PMSET_BIN, "-g", "ac"])
+    batt_out = _run_power_cmd([PMSET_BIN, "-g", "batt"])
+    cores_out = _run_power_cmd([SYSCTL_BIN, "-n", "kern.sched_recommended_cores"])
+
+    ac = parse_pmset_ac(ac_out) if ac_out is not None else {"ac_attached": None, "wattage_w": None}
+    batt = parse_pmset_batt(batt_out) if batt_out is not None else {"source": None, "has_battery": False, "battery_pct": None, "battery_state": None}
+    rec = parse_recommended_cores(cores_out, ncpu) if cores_out is not None else {
+        "recommended_mask": None, "recommended_cores": None, "full_mask": full_mask, "cores_withheld": False
+    }
+    if batt_out is None or (batt["source"] is None and not batt["has_battery"]):
+        falling, ac_peak_pct = False, None
+    else:
+        falling, ac_peak_pct = track_falling_on_ac(
+            batt["has_battery"], batt["source"], batt["battery_pct"], batt["battery_state"], t=t, persist=persist
+        )
+    info = {
+        "platform_supported": True,
+        "ac_attached": ac["ac_attached"],
+        "wattage_w": ac["wattage_w"],
+        "source": batt["source"],
+        "has_battery": batt["has_battery"],
+        "battery_pct": batt["battery_pct"],
+        "battery_state": batt["battery_state"],
+        "falling_on_ac": falling,
+        "ac_peak_pct": ac_peak_pct,
+        "recommended_mask": rec["recommended_mask"],
+        "recommended_cores": rec["recommended_cores"],
+        "full_mask": rec["full_mask"],
+        "cores_withheld": rec["cores_withheld"],
+    }
+    return evaluate_power(info, ncpu, gate_enabled=gate_on)
+
+
+def power_public_dict(power):
+    """Compact JSON-serializable view of a power probe result."""
+    if not isinstance(power, dict):
+        return None
+    keys = ("ac_attached", "wattage_w", "source", "has_battery", "battery_pct", "battery_state",
+            "falling_on_ac", "recommended_cores", "recommended_mask", "full_mask", "cores_withheld",
+            "power_starved", "reasons", "summary", "warnings", "warning_summary", "gate_enabled")
+    return {k: power.get(k) for k in keys if k in power}
+
+
+def format_power_status(power, ncpu):
+    """Format a human-readable power summary line for `load-watch status`."""
+    if not isinstance(power, dict):
+        return None
+    parts = []
+    if power.get("wattage_w") is not None:
+        parts.append(f"AC {power['wattage_w']}W")
+    elif power.get("ac_attached") is True or power.get("source") == "ac":
+        parts.append("AC attached")
+    elif power.get("source") == "battery" or power.get("ac_attached") is False:
+        parts.append("on battery")
+    if power.get("has_battery") and power.get("battery_pct") is not None:
+        st_str = f" {power['battery_state']}" if power.get("battery_state") else ""
+        parts.append(f"battery {power['battery_pct']}%{st_str}")
+    if power.get("recommended_cores") is not None:
+        parts.append(f"recommended cores {power['recommended_cores']}/{ncpu} (mask {power.get('recommended_mask')}/{power.get('full_mask')})")
+    if not parts and not power.get("power_starved"):
+        return None
+    line = "  power: " + (", ".join(parts) if parts else "unavailable")
+    if power.get("power_starved"):
+        flag = "POWER-STARVED" if power.get("gate_enabled", True) else "POWER-STARVED [gate disabled]"
+        line += f" — {flag} ({power.get('summary') or ', '.join(power.get('reasons') or [])})"
+    elif power.get("warning_summary"):
+        line += f" (advisory: {power['warning_summary']})"
+    return line
+
+
+def _resolve_paseo_host_for_server_id(cli, server_id, env=None, timeout=5.0):
+    """Resolve a paired Paseo host URL for `server_id`.
+
+    Returns "" if local daemon, URL if paired remote, "__MISSING__" if both probes succeeded without a match,
+    or "__TRANSIENT__" if a probe failed transiently so `paseo_send` can retry.
+    """
+    status_ok = False
+    hosts_ok = False
+    per_to = max(1.0, float(timeout))
+    try:
+        st_r = subprocess.run([cli, "status", "--json"], capture_output=True, text=True, timeout=per_to, env=env, check=False)
+        if st_r.returncode == 0:
+            st_d = json.loads(st_r.stdout or "{}")
+            if isinstance(st_d, dict):
+                status_ok = True
+                if st_d.get("serverId") == server_id:
+                    return ""
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    try:
+        hl_r = subprocess.run([cli, "host", "ls", "--json"], capture_output=True, text=True, timeout=per_to, env=env, check=False)
+        if hl_r.returncode == 0:
+            rows = json.loads(hl_r.stdout or "[]")
+            if isinstance(rows, list):
+                hosts_ok = True
+                for row in rows:
+                    if isinstance(row, dict) and row.get("serverId") == server_id:
+                        td = row.get("targetDescription")
+                        if isinstance(td, str) and td:
+                            return td
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return "__MISSING__" if (status_ok and hosts_ok) else "__TRANSIENT__"
+
+
+def fleet_mod():
+    """bin/load_watch_fleet.py, imported lazily so a broken module never stops sampling or admit."""
+    d = str(Path(__file__).resolve().parent)
+    if d not in sys.path:
+        sys.path.insert(0, d)
+    import load_watch_fleet
+    return load_watch_fleet
+
+
+def resolve_active_profile(st=None, now_ts=None):
+    """Resolve dynamic interactive/headless profile, falling back cleanly to legacy module constants when unconfigured."""
+    fallback = {
+        "active": False,
+        "load_per_core": LOAD_PER_CORE,
+        "admit_per_core": ADMIT_PER_CORE,
+        "boost_per_core": ADMIT_BOOST_PER_CORE,
+        "max_compressor_s": ADMIT_CHURN_PAGES_S,
+        "min_free_mb": ADMIT_MIN_FREE_MB,
+        "max_swapins_s": ADMIT_SWAPINS_S,
+        "max_agents": ADMIT_MAX_AGENTS,
+        "gui_hog": os.environ.get("LW_GUI_HOG", "").strip() != "0",
+    }
+    try:
+        fm = fleet_mod()
+        wake_until = float((st or {}).get("wake_clamp_until", 0.0))
+        return fm.resolve_profile(
+            now_ts=now_ts,
+            wake_clamp_until=wake_until,
+            ram_mb=physical_ram_mb(),
+            fallback_defaults=fallback,
+        )
+    except Exception:  # noqa: BLE001 - fleet profile helper must never crash load-watch
+        return fallback
+
+
+def _list_live_agents_for_fleet():
+    """Single Paseo agent listing reused for `running_agents`, `running_agent_ids`, `active_frontier_agents`,
+    and pre-query `agent_census_ts_ms` (docs/fleet-load-distribution.md §XII.C.2)."""
+    census_ts_ms = int(time.time() * 1000)
+    try:
+        if _paseo_use_daemon():
+            rows = paseo_client.PaseoClient(timeout=5).list_agents(
+                include_background=True, include_archived=False, cli_rows=True, use_cache=True
+            )
+        else:
+            r = subprocess.run([paseo_cli(), *PASEO_LS], capture_output=True, text=True, timeout=5, env=paseo_env(), check=False)
+            rows = json.loads(r.stdout) if r.returncode == 0 else None
+    except Exception:  # noqa: BLE001
+        return None, [], [], census_ts_ms
+    if not isinstance(rows, list):
+        return None, [], [], census_ts_ms
+    running = 0
+    running_ids = []
+    frontier = []
+    for row in rows:
+        if not isinstance(row, dict) or row.get("status") not in LIVE_AGENT_STATUSES:
+            continue
+        running += 1
+        aid = row.get("id")
+        if isinstance(aid, str) and aid.strip() and len(running_ids) < 32:
+            running_ids.append(aid.strip())
+        labels = row.get("labels") if isinstance(row.get("labels"), dict) else {}
+        if labels.get("ade.kind") == "frontier" or labels.get("ade.launch_claim"):
+            frontier.append({
+                "agent_id": aid,
+                "provider": row.get("provider"),
+                "launch_claim": labels.get("ade.launch_claim"),
+            })
+    return running, frontier, running_ids, census_ts_ms
+
+
+def fleet_beacon_tick(st, t, load1, ncpu, churn, prof, dry):
+    """Write beacon.json (0600) and publish via persistent coord.sock IPC (never blocks sampling)."""
+    if not prof.get("active"):
+        return
+    fm = fleet_mod()
+    host_entry = prof.get("host_entry") or {}
+    slice_name = host_entry.get("cgroup_slice") or "agents.slice"
+    cgroup_mem = fm.read_linux_cgroup_memory(slice_name)
+    power = fm.read_macos_power()
+    mem_avail = None
+    pageins_s = None
+    swapins_s = None
+    try:
+        snap = vm_snapshot()
+        if snap:
+            mem_avail = snap.get("free_mb")
+            prev_t = st.get("fleet_vm_prev_t")
+            prev_pi = st.get("fleet_pagein_prev")
+            prev_si = st.get("fleet_swapin_prev")
+            cur_pi = snap.get("pageins")
+            cur_si = snap.get("swapins")
+            st["fleet_vm_prev_t"] = t
+            st["fleet_pagein_prev"] = cur_pi
+            st["fleet_swapin_prev"] = cur_si
+            if _num(prev_t) and 0 < t - prev_t < MAX_GAP_S:
+                dt = t - prev_t
+                if _num(prev_pi) and _num(cur_pi) and cur_pi >= prev_pi:
+                    pageins_s = (cur_pi - prev_pi) / dt
+                if _num(prev_si) and _num(cur_si) and cur_si >= prev_si:
+                    swapins_s = (cur_si - prev_si) / dt
+    except ReadFailed:
+        mem_avail = None
+    census_res = _list_live_agents_for_fleet()
+    if len(census_res) >= 4:
+        running, frontier_agents, running_agent_ids, census_ts_ms = census_res[:4]
+    else:
+        running, frontier_agents = census_res[:2]
+        running_agent_ids, census_ts_ms = [], int(t * 1000)
+    reserved = reservations_active() if ADMIT_RESERVE_S > 0 else 0
+    reserved_ids = reservations_active_ids() if ADMIT_RESERVE_S > 0 else []
+    catalog = fm.read_provider_catalog_cached(
+        STATE_DIR, paseo_cli=paseo_cli(), paseo_env=paseo_env(), now_ts=t, non_blocking=True
+    )
+    beacon = fm.build_beacon(
+        profile=prof,
+        load1=load1,
+        cores=ncpu,
+        mem_total_mb=physical_ram_mb(),
+        mem_avail_mb=mem_avail,
+        churn_pages_s=churn,
+        pageins_s=pageins_s,
+        swapins_s=swapins_s,
+        running_agents=running,
+        running_agent_ids=running_agent_ids,
+        agent_census_ts_ms=census_ts_ms,
+        reserved_agents=reserved,
+        reserved_reservation_ids=reserved_ids,
+        active_frontier_agents=frontier_agents,
+        catalog=catalog,
+        cgroup_mem=cgroup_mem,
+        power=power,
+        now_ts=t,
+        home=HOME,
+    )
+    fm.write_and_publish_beacon(STATE_DIR, beacon, dry_run=dry, log_fn=log, state=st, now_ts=t)
+
+
 def cmd_sample(a):
     st = load_state()
     t = now()
     load1 = os.getloadavg()[0]
     ncpu = os.cpu_count() or 1
-    hot = load1 / ncpu >= LOAD_PER_CORE
-    gap = t - st.get("t", 0)
+    power = None
+    try:  # a power probe problem must never stop load sampling
+        power = power_probe(ncpu, t=t, persist=not a.dry_run)
+    except Exception as e:  # noqa: BLE001
+        log(f"power probe error: {e!r}")
+    eff_cores = effective_core_count(ncpu, power)
+    power_starved = isinstance(power, dict) and bool(power.get("power_starved")) and bool(power.get("gate_enabled", True))
+    prev_t = st.get("t", 0)
+    gap = t - prev_t
     st["t"] = t
+    if power is not None:
+        st["power"] = power_public_dict(power)
+    try:
+        fm = fleet_mod()
+        if prev_t == 0 or gap >= fm.WAKE_GAP_S:
+            st["wake_at"] = t
+            st["wake_clamp_until"] = max(float(st.get("wake_clamp_until", 0.0)), t + fm.WAKE_CLAMP_S)
+            st["wake_needs_fresh"] = True
+        if st.get("wake_needs_fresh"):
+            wake_at = float(st.get("wake_at", 0.0))
+            if fm.interactive_state_fresh_since(wake_at):
+                st["wake_needs_fresh"] = False
+            elif t >= float(st.get("wake_clamp_until", 0.0)):
+                # Only extend clamp past 60 s if NATS coord daemon is actually enrolled/expected
+                # AND within WAKE_CLAMP_MAX_S (300 s) of wake_at so an unreachable broker cannot
+                # pin a headless Mac interactive forever.
+                if fm.discover_coord_sock() is not None and (t - wake_at) < fm.WAKE_CLAMP_MAX_S:
+                    st["wake_clamp_until"] = min(t + fm.WAKE_CLAMP_S, wake_at + fm.WAKE_CLAMP_MAX_S)
+                else:
+                    st["wake_needs_fresh"] = False
+    except Exception:  # noqa: BLE001
+        pass
+    prof = resolve_active_profile(st=st, now_ts=t)
+    hot = load1 / eff_cores >= prof["load_per_core"]
     churn = None
     try:  # a churn problem must never stop load sampling
         churn = churn_read(st, t)
@@ -1950,6 +2692,11 @@ def cmd_sample(a):
     if table is None:  # a stall this bad is itself a hot sample: keep the streak going, add no CPU data
         log(f"ps timed out or failed at load {load1:.0f}; sample counted, no CPU data")
         st["streak"] = st.get("streak", 0) + hot
+        if prof.get("active"):
+            try:
+                fleet_beacon_tick(st, t, load1, eff_cores, churn, prof, a.dry_run)
+            except Exception as e:  # noqa: BLE001 - beacon write must never stop load sampling
+                log(f"fleet beacon error: {e!r}")
         save_state(st)
         return 0
     try:
@@ -1994,7 +2741,7 @@ def cmd_sample(a):
     st["load1"] = load1
     st["cooldown"] = prune_cooldowns(st.get("cooldown", {}), t)
     try:  # the GUI-hog window and dry-run trigger (docs/gui-hog-dialog.md, PR 3a): never stops load sampling
-        gui_hog_tick(st, t, table, load1, a.dry_run)
+        gui_hog_tick(st, t, table, load1, a.dry_run, enabled=prof["gui_hog"])
     except Exception as e:  # noqa: BLE001
         log(f"gui-hog error: {e!r}")
     try:
@@ -2010,7 +2757,9 @@ def cmd_sample(a):
     except Exception as e:  # noqa: BLE001
         log(f"mds probe error: {e!r}")
     if a.verbose:
-        print(f"load {load1:.1f}/{ncpu} hot={hot} streak={st['streak']}")
+        core_str = f"{eff_cores}/{ncpu}" if eff_cores != ncpu else f"{ncpu}"
+        p_note = f" power_starved=({power['summary']})" if power_starved else ""
+        print(f"load {load1:.1f}/{core_str} hot={hot} streak={st['streak']}{p_note}")
     if hot and t - st["hot_since"] >= SUSTAIN_S:
         use, span = window(st, skip_vm=bool(vm))
         parent = ppids(st, table)
@@ -2049,17 +2798,27 @@ def cmd_sample(a):
             path = STATE_DIR / "briefs" / f"{inc}.md"
             if not a.dry_run:
                 path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(brief(inc, g, work, load1, ncpu))
-            delivery, ping = notify(inc, g, top, path, load1, ncpu, a.dry_run)
+                path.write_text(brief(inc, g, work, load1, ncpu, power))
+            delivery, ping = notify(inc, g, top, path, load1, ncpu, a.dry_run, power)
             watched = tell_watcher(ping.removeprefix("djbclark-ade: ") + ".", a.dry_run,
-                                   skip={s["id"]} if delivery in DELIVERED else ())
+                                   skip={s["id"]} if delivery in ACCEPTED else ())
             rec = {"id": inc, "t": stamp(t), "load1": round(load1, 1), "ncpu": ncpu, "cores": round(g["cores"], 2),
                    "agent": s.get("agent"), "session": s.get("name") or s["id"], "agent_id": s["id"],
                    "cwd": s.get("cwd"), "repo": top, "repo_guess": work["guess"],
                    "repos": [{k: r[k] for k in ("top", "cores", "bg_cores", "rule")} for r in work["repos"]],
                    "procs": sorted(g["procs"], key=lambda p: -p["cores"])[:8],
                    "relayed": delivery in DELIVERED, "delivery": delivery,
-                   "watcher_told": watched, "brief": str(path), "dry_run": a.dry_run}
+                   "watcher_told": watched in DELIVERED if watched is not None else None,
+                   "watcher_delivery": watched, "brief": str(path), "dry_run": a.dry_run}
+            if power is not None:
+                rec["power"] = power_public_dict(power)
+                if power.get("recommended_cores") is not None:
+                    rec["recommended_cores"] = power["recommended_cores"]
+            if power_starved:
+                rec["power_starved"] = True
+                rec["cause_label"] = "power-starved"
+                rec["power_reasons"] = list(power["reasons"])
+                rec["power_summary"] = power["summary"]
             if vm and vm in g["procs"]:
                 rec["virtualization"] = vm
                 if "mem_churn_pages_s" in g:
@@ -2078,30 +2837,31 @@ def cmd_sample(a):
         if a.verbose or a.dry_run:
             for row in loose[:5]:
                 print(f"unattributed: {process_label(row)} {row['cores']} cores {row['cmd'][:100]}")
-        unsure_told = unsure_notice(st, t, unsure, load1, ncpu, a.dry_run)
+        unsure_told = unsure_notice(st, t, unsure, load1, ncpu, a.dry_run, power)
         # work matched to no agent, at least MIN_CORES in one process: the operator hears it with the process lines,
         # whether or not an agent was told in this sample (2026-11-06 review: a told agent must not hide it)
         heavy = [r for r in loose if r["cores"] >= MIN_CORES]
         if (why_none or heavy or not (told or unsure_told or vm_explained)) and not st.get("loose_logged"):
             why = not_cpu(window(st)[0] if vm else use, span, ncpu)
             tops = "; ".join(f"{r['cores']} {r['cmd'][:60]}" for r in loose[:3])
-            log(("sustained load, no agent attribution (" + why_none + "); " if why_none else
+            p_prefix = f"power-starved: {power['summary']}; " if power_starved else ""
+            log(p_prefix + ("sustained load, no agent attribution (" + why_none + "); " if why_none else
                  f"sustained load, {sum(r['cores'] for r in heavy):.1f} cores matched to no agent; " if heavy else
                  "sustained load, no agent session above threshold; ") + why + "; top: " + tops)
             st["loose_logged"] = True
             # 2026-10-18: load 90 from memory starvation and a hung AFS aklog blamed no agent and told no one
             if why_none:  # no `paseo`, a failed `paseo ls`, a crash: the operator hears it, with the top processes
-                msg = (f"load {load1:.0f} on {ncpu} cores for {SUSTAIN_S / 60:g}+ min and load-watch could not name the "
+                msg = (f"{p_prefix}load {load1:.0f} on {ncpu} cores for {SUSTAIN_S / 60:g}+ min and load-watch could not name the "
                        f"agent behind it: {why_none}; top: {tops or 'none'}; {why}")
                 key = "noattrib"
             elif heavy:
-                msg = (f"load {load1:.0f} on {ncpu} cores for {SUSTAIN_S / 60:g}+ min; ~{sum(r['cores'] for r in heavy):.1f} "
+                msg = (f"{p_prefix}load {load1:.0f} on {ncpu} cores for {SUSTAIN_S / 60:g}+ min; ~{sum(r['cores'] for r in heavy):.1f} "
                        f"cores ran in processes matched to no Paseo agent: "
                         + "; ".join(vm_description(r) if "helper_pids" in r else
                                     f"{process_label(r)} {r['cores']} cores `{r['cmd'][:80]}`" for r in heavy[:4]) + f"; {why}")
                 key = "loose"
             else:
-                msg = (f"load {load1:.0f} on {ncpu} cores for {SUSTAIN_S / 60:g}+ min, and no agent's build and no single "
+                msg = (f"{p_prefix}load {load1:.0f} on {ncpu} cores for {SUSTAIN_S / 60:g}+ min, and no agent's build and no single "
                        f"process above {MIN_CORES:g} cores explains it; {why}")
                 key = "nocpu"
             if a.dry_run:
@@ -2110,6 +2870,11 @@ def cmd_sample(a):
                 operator_notice(st, t, key, msg)
     elif not hot:
         st.pop("loose_logged", None)
+    if prof.get("active"):
+        try:
+            fleet_beacon_tick(st, t, load1, eff_cores, churn, prof, a.dry_run)
+        except Exception as e:  # noqa: BLE001 - beacon write must never stop load sampling
+            log(f"fleet beacon error: {e!r}")
     save_state(st)
     return 0
 
@@ -2142,10 +2907,10 @@ def gui_hog_thaw_due(dry, t):
             log("gui-hog: menu-bar item started")
 
 
-def gui_hog_tick(st, t, table, load1, dry):
+def gui_hog_tick(st, t, table, load1, dry, enabled=True):
     """Every sample, whatever the load (C3): the per-app 5-minute window, then the decision (K1); a `show` is logged to gui-hog/dry-run.jsonl and, in a GUI
-    session with a fresh bundle, starts the dialog detached (3b, C5: never waited on, never built here). LW_GUI_HOG=0: off."""
-    if os.environ.get("LW_GUI_HOG", "").strip() == "0":
+    session with a fresh bundle, starts the dialog detached (3b, C5: never waited on, never built here). LW_GUI_HOG=0 or headless profile: off."""
+    if not enabled or os.environ.get("LW_GUI_HOG", "").strip() == "0":
         st.pop("apps", None)
         st.pop("app_meta", None)
         return
@@ -2173,12 +2938,14 @@ def operator_notice(st, t, key, msg):
             cd[key + "-watcher"] = t
 
 
-def unsure_notice(st, t, unsure, load1, ncpu, dry):
+def unsure_notice(st, t, unsure, load1, ncpu, dry, power=None):
     """Work that joined several Paseo agents (they share its cwd or repo) is never guessed: per cwd with at least
     MIN_CORES, the operator notice gets the process lines and the candidate agents. Returns how many were reported."""
     by = {}
     for r in unsure:
         by.setdefault(r["cwd"], []).append(r)
+    starved = isinstance(power, dict) and power.get("power_starved") and power.get("gate_enabled", True)
+    p_prefix = f"power-starved: {power['summary']}; " if starved else ""
     n = 0
     for cwd, rows in sorted(by.items(), key=lambda kv: -sum(r["cores"] for r in kv[1])):
         cores = sum(r["cores"] for r in rows)
@@ -2187,7 +2954,7 @@ def unsure_notice(st, t, unsure, load1, ncpu, dry):
         cands = list(dict.fromkeys(c for r in rows for c in r["candidates"]))
         procs = "; ".join(f"pid {r['pid']} {r['cores']} cores `{r['cmd'][:80]}`"
                           for r in sorted(rows, key=lambda r: -r["cores"])[:4])
-        msg = (f"load {load1:.0f} on {ncpu} cores for {SUSTAIN_S / 60:g}+ min; ~{cores:.1f} cores ran in `{cwd}`, which "
+        msg = (f"{p_prefix}load {load1:.0f} on {ncpu} cores for {SUSTAIN_S / 60:g}+ min; ~{cores:.1f} cores ran in `{cwd}`, which "
                f"{len(cands)} Paseo agents share, so load-watch did not guess which to tell: {procs}; candidates: "
                + ", ".join(cands[:8]) + (f" (+{len(cands) - 8} more)" if len(cands) > 8 else ""))
         n += 1
@@ -2220,11 +2987,49 @@ def not_cpu(use, span, ncpu):
 
 def cmd_status(a):
     st = load_state()
+    ncpu = os.cpu_count() or 1
+    power = power_probe(ncpu, persist=False)
+    eff_cores = effective_core_count(ncpu, power)
+    load1 = float(st.get("load1", 0))
     samples = st.get("samples") or st.get("vm_samples", [])
     vm = vm_window(samples, samples[-1].get("vm", {"tart": []})) if samples else None
     use, span = window(st, skip_vm=bool(vm))
-    print(f"load1 {st.get('load1', 0):.1f} on {os.cpu_count()} cores; hot for {now() - st['hot_since'] if st.get('hot_since') else 0:.0f}/{SUSTAIN_S:.0f} s, {st.get('streak', 0)} samples "
+    hot_for_s = max(0.0, now() - st["hot_since"]) if st.get("hot_since") else 0.0
+    if getattr(a, "json", False):
+        rec = {
+            "load1": round(load1, 2),
+            "cores": ncpu,
+            "effective_cores": eff_cores,
+            "per_core": round(load1 / eff_cores, 2),
+            "hot_for_s": round(hot_for_s, 1),
+            "sustain_s": SUSTAIN_S,
+            "streak": st.get("streak", 0),
+            "threshold_per_core": LOAD_PER_CORE,
+            "power": power_public_dict(power),
+            "power_starved": bool(power.get("power_starved")),
+        }
+        if power.get("recommended_cores") is not None:
+            rec["recommended_cores"] = power["recommended_cores"]
+            rec["recommended_mask"] = power["recommended_mask"]
+            rec["full_mask"] = power["full_mask"]
+        if power.get("power_starved"):
+            rec["power_reasons"] = list(power["reasons"])
+            rec["power_summary"] = power["summary"]
+        if st.get("churn_pages_s") is not None:
+            rec["churn_pages_s"] = st["churn_pages_s"]
+        rec["cooldowns"] = {
+            k: stamp(v + {'mds': MDS_COOLDOWN_S}.get(k, WATCHER_NOCPU_S if k.endswith('-watcher') else COOLDOWN_S))
+            for k, v in st.get("cooldown", {}).items()
+        }
+        print(json.dumps(rec))
+        return 0
+    rec_note = (f" ({power['recommended_cores']} recommended, mask {power['recommended_mask']}/{power['full_mask']})"
+                if power.get("recommended_cores") is not None and power["recommended_cores"] < ncpu else "")
+    print(f"load1 {load1:.1f} on {ncpu} cores{rec_note}; hot for {hot_for_s:.0f}/{SUSTAIN_S:.0f} s, {st.get('streak', 0)} samples "
           f"(threshold {LOAD_PER_CORE}/core, {MIN_CORES} cores per session, cooldown {COOLDOWN_S / 3600:g} h)")
+    p_line = format_power_status(power, ncpu)
+    if p_line:
+        print(p_line)
     for pid, (secs, _, cmd) in sorted(use.items(), key=lambda kv: -kv[1][0])[:8]:
         print(f"  {secs / span if span else 0:5.2f} cores  pid {pid}  {cmd[:110]}")
     if vm:
@@ -2252,8 +3057,9 @@ def incidents():
 def cmd_incidents(a):
     for r in incidents()[-a.n:]:
         ack = f"  ack: {r['ack']}" if r.get("ack") else ""
+        ps = "  [power-starved]" if r.get("power_starved") else ""
         print(f"{r['id']}  {r['t']}  load {r['load1']}  {r['agent']} {r['session']}  {r['cores']} cores  "
-              f"{r.get('repo') or r.get('cwd')}  told={r.get('delivery') or r.get('relayed')}{ack}")
+              f"{r.get('repo') or r.get('cwd')}  told={r.get('delivery') or r.get('relayed')}{ps}{ack}")
     return 0
 
 
@@ -2574,6 +3380,11 @@ def approve_local_decision(top, text, mode="local"):
     msg = f"load-watch ci decide: record {mode.upper()} (skip CI-first) for {top} because: {text}"
     if not (SUDO_ASK.is_file() and os.access(SUDO_ASK, os.X_OK)):
         local_approval_log(f"lw-{mode}-unavailable", top, text, mode)
+        if implicit_ci_default():  # a Linux host without sudo-ask: `local`/`pending` can never be recorded here, and the default is already `ci`
+            print(f"load-watch: a `{mode}` decision cannot be recorded on this host (no sudo-ask: no Allow dialog or Touch ID); nothing was recorded. "
+                  "CI-first is the default here: validate on CI, or record `ci` with the command that runs it on CI "
+                  f"(`load-watch ci decide {top} ci \"CMD\"`). Work that must run on the Mac is a Mac session's.", file=sys.stderr)
+            return False
         print(f"load-watch: recording a `{mode}` decision needs djbclark's approval (Allow dialog and Touch ID), and {SUDO_ASK} is missing or "
               "not executable, so nothing was recorded. Ask djbclark.", file=sys.stderr)
         return False
@@ -2648,7 +3459,7 @@ def cmd_ci(a):
             argv.append("--dry-run")
         return _ccf.main(argv)
     if not a.dir:
-        print("load-watch ci check|rm|decide needs DIR", file=sys.stderr)
+        print("load-watch ci check|status|rm|decide needs DIR", file=sys.stderr)
         return 2
     top = a.dir.rstrip("/") if a.dir.endswith("/*") else (git_top(a.dir) or os.path.realpath(a.dir))
     if a.op in ("record", "route"):
@@ -2700,22 +3511,18 @@ def cmd_ci(a):
         else:
             print("\t".join(map(str, ci_job_route(top, a.platform, a.job, a.slow, branch=a.branch))))
         return 0
-    if a.op == "check":  # bg: "mode<TAB>text<TAB>key", exit 1 when undecided
-        key, row = decision(top, rows)
+    if a.op in ("check", "status"):  # check, for bg: "mode<TAB>text<TAB>key", exit 1 when undecided; an implicit `ci` has key `implicit:DIR`
+        key, row, source = ci_effective(top, rows)
+        if a.op == "status":  # same decision, labelled: source is explicit | implicit | none; exit 0 even when undecided
+            info = {"dir": top, "mode": row[0] if row else None, "text": row[1] if row else None, "key": key or None,
+                    "source": source, "implicit": source == "implicit"}
+            if a.json:
+                print(json.dumps(info, sort_keys=True))
+            else:
+                print(f"{top}: " + (f"{row[0]} ({source}): {row[1]}" if row else "undecided (no CI-first decision)"))
+            return 0
         if row is None:
             return 1
-        # a ticket row needs a live ticket over the directory being run (a linked worktree may sit outside the ticket's scope) and over the row's own key
-        if row[0] == "local" and TICKET_ROW.match(row[1]) and (live_bgrun_ticket(top) is None or (key != top and live_bgrun_ticket(key) is None)):
-            print(f"load-watch: the `local` decision for {key} was recorded under a bgrun approval ticket, and no live ticket covers {top} now (expired or "
-                  "revoked); treating it as undecided", file=sys.stderr)
-            return 1
-        # a window row lasts only until its recorded expires_epoch AND while the approval window remains open (so revocation invalidates it too)
-        if row[0] == "local" and (wm := WINDOW_ROW.match(row[1])):
-            win_exp = int(wm.group(1))
-            if now() >= win_exp or approval_gate_covers(APPROVAL_GATE_NAME) is None:
-                print(f"load-watch: the `local` decision for {key} was recorded under an approval window (expires {win_exp}), and that window is no longer "
-                      "open (expired or revoked); treating it as undecided", file=sys.stderr)
-                return 1
         print(f"{row[0]}\t{row[1]}\t{key}")
         return 0
     if a.op == "decide":
@@ -3018,7 +3825,18 @@ def _proc_snapshot():
     free_kb = mem.get("MemAvailable", mem.get("MemFree"))
     if free_kb is None or not all(k in vm for k in ("pswpin", "pswpout", "pgmajfault")):
         raise ReadFailed("/proc counters missing")
-    return {"free_mb": free_kb / 1024, "compress": vm["pswpin"] + vm["pswpout"], "pageins": vm["pgmajfault"], "swapins": vm["pswpin"]}
+    free_mb = free_kb / 1024
+    try:
+        prof = resolve_active_profile()
+        if prof.get("active"):
+            host_entry = prof.get("host_entry") or {}
+            slice_name = host_entry.get("cgroup_slice") or "agents.slice"
+            cg = fleet_mod().read_linux_cgroup_memory(slice_name)
+            if cg is not None and cg.get("slice_avail_mb") is not None:
+                free_mb = min(free_mb, float(cg["slice_avail_mb"]))
+    except Exception:  # noqa: BLE001 - cgroup probe must never break Linux /proc readings
+        pass
+    return {"free_mb": free_mb, "compress": vm["pswpin"] + vm["pswpout"], "pageins": vm["pgmajfault"], "swapins": vm["pswpin"]}
 
 
 def vm_snapshot():
@@ -3117,11 +3935,22 @@ def admit_memory(fake_load, fake_churn, fake_mem, polls, max_agents=0):
     return m
 
 
-def admit_reading(fake, polls):
-    """(load1, cores, per_core) now; `fake` is _fake_loads() and `polls` how many reads came before."""
+def admit_power(ncpu, fake_load, fake_churn, fake_mem, *, ignore_power=False, t=None):
+    """Power reading for `admit`. When LW_FAKE_* test hooks are active without faking power,
+    returns a healthy default so existing load/memory tests stay isolated from host battery state."""
+    gate_on = power_gate_enabled(ignore_power)
+    if fake_load or fake_churn or any(fake_mem.values()):
+        return power_healthy_default(ncpu, gate_enabled=gate_on)
+    return power_probe(ncpu, t=t, persist=True, ignore_power=ignore_power)
+
+
+def admit_reading(fake, polls, power=None):
+    """(load1, cores, per_core) now; `fake` is _fake_loads() and `polls` how many reads came before.
+    Normalizes load1 by effective_core_count(cores, power) (recommended_cores when valid, else cores)."""
     load1 = fake[min(polls, len(fake) - 1)] if fake else os.getloadavg()[0]
     cores = os.cpu_count() or 1
-    return load1, cores, load1 / cores
+    eff = effective_core_count(cores, power)
+    return load1, cores, load1 / eff
 
 
 def admit_limit(base, churn, boost=ADMIT_BOOST_PER_CORE, boost_churn=ADMIT_BOOST_CHURN_PAGES_S):
@@ -3202,6 +4031,20 @@ def reservations_active(now_t=None):
     """Number of unexpired agent reservations (an unlocked read: it only reports; `agent_reserve` decides)."""
     now_t = now() if now_t is None else now_t
     return sum(1 for x in _res_read() if x["until"] > now_t)
+
+
+def reservations_active_ids(now_t=None):
+    """Active unexpired reservation IDs (up to 32) so Phase 2C anti-herd leases never double-count target admit holds."""
+    now_t = now() if now_t is None else now_t
+    out = []
+    for x in _res_read():
+        if x["until"] > now_t:
+            rid = x.get("id")
+            if isinstance(rid, str) and rid.strip():
+                out.append(rid.strip())
+                if len(out) >= 32:
+                    break
+    return out
 
 
 def _res_locked(fn):
@@ -3325,11 +4168,11 @@ def cmd_release(a):
     return 0 if found else EX_NOINPUT
 
 
-def admit_refusals(per_core, limit, m, lim):
-    """Names of the gates that refuse: load, compressor, free_mem, swapins, pageins, agents, and `memory_unreadable` /
-    `agents_unreadable` (vm_stat or ps exists but the read failed or timed out: that is likeliest exactly when the
-    machine is starving, so it refuses). A reading whose tool is absent altogether (None, no failure) never
-    refuses; it is reported as `unreadable`. The agent cap 0 is off."""
+def admit_refusals(per_core, limit, m, lim, power=None):
+    """Names of the gates that refuse: load, compressor, free_mem, swapins, pageins, agents, power-starved,
+    and `memory_unreadable` / `agents_unreadable` (vm_stat or ps exists but the read failed or timed out: that is
+    likeliest exactly when the machine is starving, so it refuses). A reading whose tool is absent altogether
+    (None, no failure) never refuses; it is reported as `unreadable`. The agent cap 0 is off."""
     out = []
     if per_core > limit:
         out.append("load")
@@ -3356,6 +4199,8 @@ def admit_refusals(per_core, limit, m, lim):
             out.append("pageins")
     if lim["max_agents"] and m["agents"] is not None and m["agents"] + m.get("reserved", 0) >= lim["max_agents"]:
         out.append("agents")
+    if isinstance(power, dict) and power.get("gate_enabled", True) and power.get("power_starved"):
+        out.append("power-starved")
     if "memory" in m["failed"]:
         out.append("memory_unreadable")
     if "agents" in m["failed"] and lim["max_agents"]:
@@ -3441,13 +4286,23 @@ def parse_refused_since(raw, t, cap):
     return (max(epoch, floor), None)
 
 
-def admit_record(load1, cores, per_core, limit, waited, m, lim, calm_for=None, overrode=None, refused_since=None):
+def admit_record(load1, cores, per_core, limit, waited, m, lim, calm_for=None, overrode=None, refused_since=None, power=None):
     """The admit result fields; adds the watcher's streak and hot_for_s when its state.json is fresh. `overrode` (the starvation valve
     let this caller through): the soft refusals it overrode; the record is `ok` with forced=starved and overrode=[...]."""
-    refused = admit_refusals(per_core, limit, m, lim)
+    refused = admit_refusals(per_core, limit, m, lim, power=power)
     held = bool(refused) and overrode is None
     rec = {"status": "hot" if held else "ok", "load1": round(load1, 2),
            "per_core": round(per_core, 2), "cores": cores, "max_per_core": limit, "waited_s": int(waited)}
+    if isinstance(power, dict):
+        if power.get("recommended_cores") is not None:
+            rec["recommended_cores"] = power["recommended_cores"]
+            rec["recommended_mask"] = power["recommended_mask"]
+            rec["full_mask"] = power["full_mask"]
+        rec["power"] = power_public_dict(power)
+        if power.get("power_starved"):
+            rec["power_starved"] = True
+            rec["power_reasons"] = list(power["reasons"])
+            rec["power_summary"] = power["summary"]
     if held:
         rec["refused"] = refused
     if overrode is not None:
@@ -3514,6 +4369,8 @@ def admit_line(rec):
         if "refused_since" in rec:
             line += f" refused_since={rec['refused_since']}"
     line += f" load1={rec['load1']:g} per_core={rec['per_core']:.2f} cores={rec['cores']}"
+    if rec.get("recommended_cores") is not None and rec["recommended_cores"] < rec["cores"]:
+        line += f" recommended_cores={rec['recommended_cores']}/{rec['cores']} mask={rec.get('recommended_mask')}/{rec.get('full_mask')}"
     if "mem_churn_pages_s" in rec:
         line += f" mem_churn={rec['mem_churn_pages_s']}"
     if "free_mb" in rec:
@@ -3540,6 +4397,8 @@ def admit_line(rec):
             line += f" max_swapins={rec['max_swapins_s']:g}"
         if "agents" in rec["refused"]:
             line += f" max_agents={rec['max_agents']}"
+        if "power-starved" in rec["refused"] and rec.get("power_summary"):
+            line += f" power_starved=({rec['power_summary']})"
     if rec.get("reservation"):
         line += f" reservation={rec['reservation']} (release it: load-watch release {rec['reservation']}; --no-reserve to only check)"
     if "hot_for_s" in rec:
@@ -3622,6 +4481,10 @@ def admit_log_entry(rec, lim, caller="", wait=0.0):
          "waited_s": rec.get("waited_s"), "wait_s": wait, "caller": caller}
     if "refused_since" in rec:
         e["refused_since"] = rec["refused_since"]
+    if "recommended_cores" in rec:
+        e["recommended_cores"] = rec["recommended_cores"]
+    if "power_reasons" in rec:
+        e["power_reasons"] = rec["power_reasons"]
     return e
 
 
@@ -3812,11 +4675,32 @@ def cmd_admit(a):
 
 
 def _cmd_admit(a):
-    lim = {"churn": getattr(a, "max_mem_churn", ADMIT_CHURN_PAGES_S), "min_free_mb": getattr(a, "min_free_mb", ADMIT_MIN_FREE_MB),
-           "max_pageins": getattr(a, "max_pageins", ADMIT_PAGEINS_S), "max_swapins": getattr(a, "max_swapins", ADMIT_SWAPINS_S),
-           "swapins_corroborated": ADMIT_SWAPINS_CORROBORATED_S, "max_agents": getattr(a, "max_agents", 0)}
-    if (not (math.isfinite(a.wait) and math.isfinite(a.max_per_core) and all(math.isfinite(v) for v in lim.values()))
-            or a.wait < 0 or a.max_per_core <= 0 or lim["churn"] <= 0 or lim["max_pageins"] <= 0 or lim["max_swapins"] <= 0
+    raw_churn = getattr(a, "max_mem_churn", None)
+    raw_free = getattr(a, "min_free_mb", None)
+    raw_swap = getattr(a, "max_swapins", None)
+    raw_agents_arg = getattr(a, "max_agents", 0)
+    raw_boost = getattr(a, "boost_per_core", None)
+    raw_boost_churn = getattr(a, "boost_max_churn", None)
+
+    def _resolve_limits():
+        p = resolve_active_profile(st=load_state())
+        mpc = p["admit_per_core"] if a.max_per_core is None else a.max_per_core
+        ma = p["max_agents"] if raw_agents_arg is None else raw_agents_arg
+        lmap = {
+            "churn": p["max_compressor_s"] if raw_churn is None else raw_churn,
+            "min_free_mb": p["min_free_mb"] if raw_free is None else raw_free,
+            "max_pageins": getattr(a, "max_pageins", ADMIT_PAGEINS_S),
+            "max_swapins": p["max_swapins_s"] if raw_swap is None else raw_swap,
+            "swapins_corroborated": ADMIT_SWAPINS_CORROBORATED_S,
+            "max_agents": ma,
+        }
+        bst = p["boost_per_core"] if raw_boost is None else raw_boost
+        bst_c = p["max_compressor_s"] if raw_boost_churn is None else raw_boost_churn
+        return p, mpc, lmap, bst, bst_c
+
+    prof, max_per_core, lim, boost, boost_churn = _resolve_limits()
+    if (not (math.isfinite(a.wait) and math.isfinite(max_per_core) and all(math.isfinite(v) for v in lim.values()))
+            or a.wait < 0 or max_per_core <= 0 or lim["churn"] <= 0 or lim["max_pageins"] <= 0 or lim["max_swapins"] <= 0
             or lim["min_free_mb"] < 0 or lim["max_agents"] < 0):
         print("load-watch admit: --wait must be a finite number, 0 or more, --max-per-core, --max-mem-churn, "
               "--max-pageins and --max-swapins finite and above 0, --min-free-mb and --max-agents 0 or more", file=sys.stderr)
@@ -3833,34 +4717,59 @@ def _cmd_admit(a):
               "LW_ADMIT_POLL_S or LW_ADMIT_STAGGER_S (finite, stagger 0 <= min <= max <= 60)", file=sys.stderr)
         return 2
     poll = max(1.0, poll)  # never a busy loop on a machine that is already hot
-    boost = getattr(a, "boost_per_core", ADMIT_BOOST_PER_CORE)
-    boost_churn = getattr(a, "boost_max_churn", ADMIT_BOOST_CHURN_PAGES_S)
     if not (math.isfinite(boost) and math.isfinite(boost_churn)) or boost < 0 or boost_churn <= 0:
         print("load-watch admit: --boost-per-core and --boost-max-churn must be finite (0 turns the boost off)",
               file=sys.stderr)
         return 2
-    hard_load = max(boost, a.max_per_core)  # the boost line: above it the starvation valve never lets a caller through
+    hard_load = max(boost, max_per_core)  # the boost line: above it the starvation valve never lets a caller through
     if fake and not fake_churn:
         boost = 0  # a faked load with no faked churn reads churn 0 (not a measurement): never boosts
     measured = not fake or bool(fake_churn) or any(fake_mem.values())  # a defaulted fake reading is not an observation
     reserve_on = bool(lim["max_agents"]) and ADMIT_RESERVE_S > 0 and not getattr(a, "no_reserve", False)  # records one
 
+    ignore_power = bool(getattr(a, "ignore_power", False))
+    raw_max_agents = getattr(a, "max_agents", 0)
+    is_worker_admit = (raw_max_agents is None) or (isinstance(raw_max_agents, int) and raw_max_agents > 0)
+
     def read(polls):
-        load1, cores, per_core = admit_reading(fake, polls)
+        nonlocal prof, max_per_core, lim, boost, boost_churn, hard_load, reserve_on
+        if polls > 0:
+            n_prof, n_max_per_core, n_lim, n_boost, n_boost_churn = _resolve_limits()
+            if (math.isfinite(n_max_per_core) and n_max_per_core > 0
+                    and math.isfinite(n_boost) and n_boost >= 0
+                    and math.isfinite(n_boost_churn) and n_boost_churn > 0):
+                prof, max_per_core, lim, boost, boost_churn = n_prof, n_max_per_core, n_lim, n_boost, n_boost_churn
+                if fake and not fake_churn:
+                    boost = 0
+                hard_load = max(boost, max_per_core)
+                reserve_on = bool(lim["max_agents"]) and ADMIT_RESERVE_S > 0 and not getattr(a, "no_reserve", False)
+        ncpu = os.cpu_count() or 1
+        power = admit_power(ncpu, fake, fake_churn, fake_mem, ignore_power=ignore_power)
+        load1, cores, per_core = admit_reading(fake, polls, power=power)
         m = admit_memory(fake, fake_churn, fake_mem, polls, lim["max_agents"])
         if lim["max_agents"]:
             m["reserved"] = reservations_active() if ADMIT_RESERVE_S > 0 else 0   # counted whenever the cap is evaluated, reserving or not
+        if prof.get("active") and power_gate_enabled(ignore_power) and not (fake or fake_churn or any(fake_mem.values())):
+            try:
+                fm = fleet_mod()
+                w_ref, b_ref = fm.evaluate_power_gate(prof, fm.read_macos_power())
+                pow_ref = w_ref if is_worker_admit else b_ref
+                if pow_ref:
+                    m.setdefault("extra", []).extend(pow_ref)
+            except Exception:  # noqa: BLE001
+                pass
         calm_for = None
         if measured:  # every real reading feeds the shared clock, boost or not (a hot one must reset it for everyone)
             t = now()
-            # judged with the module defaults only: one caller's loose flags must not start the shared calm clock for others
-            since = calm_note(t, memory_calm(m["churn"], m["free_mb"], m["pageins_s"]))
-            if boost and boost > a.max_per_core:
+            # judged with the active profile defaults only: one caller's loose flags must not start the shared calm clock for others
+            since = calm_note(t, memory_calm(m["churn"], m["free_mb"], m["pageins_s"],
+                                             boost_churn=prof["max_compressor_s"], min_free=prof["min_free_mb"]))
+            if boost and boost > max_per_core:
                 calm_for = (t - since) if since is not None else None
         # the boost needs an unbroken calm run of at least ADMIT_BOOST_CALM_S (churn None: no boost either)
-        limit = admit_limit(a.max_per_core, m["churn"] if calm_for is not None and calm_for >= ADMIT_BOOST_CALM_S else None,
+        limit = admit_limit(max_per_core, m["churn"] if calm_for is not None and calm_for >= ADMIT_BOOST_CALM_S else None,
                             boost, boost_churn)
-        return load1, cores, per_core, m, limit, calm_for
+        return load1, cores, per_core, m, limit, calm_for, power
 
     caller = admit_caller()
     if getattr(a, "supervise", False) and a.wait > 0:
@@ -3889,10 +4798,10 @@ def _cmd_admit(a):
         elif since_epoch is not None:
             credit = max(0.0, t_wall - since_epoch)
     while True:
-        load1, cores, per_core, m, limit, calm_for = read(polls)
+        load1, cores, per_core, m, limit, calm_for, power = read(polls)
         polls += 1
         waited = mono() - start
-        if not admit_refusals(per_core, limit, m, lim) and polls > 1:
+        if not admit_refusals(per_core, limit, m, lim, power=power) and polls > 1:
             # the load fell while we waited: stagger so queued dispatchers do not all start in the same second,
             # then look again (someone else may have started in the meantime)
             # (never past the --wait budget: deferred records and rearm timeouts only budget that much)
@@ -3900,16 +4809,16 @@ def _cmd_admit(a):
             left = a.wait - waited
             if left > 0:
                 nap(min(random.uniform(lo, hi), left))
-            load1, cores, per_core, m, limit, calm_for = read(polls)
+            load1, cores, per_core, m, limit, calm_for, power = read(polls)
             polls += 1
             waited = mono() - start
-        refused = admit_refusals(per_core, limit, m, lim)
+        refused = admit_refusals(per_core, limit, m, lim, power=power)
         if not refused and reserve_on:
             live = m["agents"] if (fake or fake_churn or any(fake_mem.values())) else count_agents
             why, rid = agent_reserve(lim["max_agents"], live, ADMIT_RESERVE_S)
             if why:
                 m["extra"] = [why]
-                refused = admit_refusals(per_core, limit, m, lim)
+                refused = admit_refusals(per_core, limit, m, lim, power=power)
             else:
                 m["reservation"] = rid
         # Starvation valve (2026-11-14): only a waiting caller (`--wait S`; the clock is per call, so bg, which calls `--wait CHUNK`, gets it only after 300 s inside one chunk; a bare check reports the truth),
@@ -3947,11 +4856,15 @@ def _cmd_admit(a):
                   + (f" pageins={m['pageins_s']:.0f} (limit {lim['max_pageins']:g})" if m["pageins_s"] is not None else "")
                   + (f" swapins={m['swapins_s']:.0f} (limit {lim['max_swapins']:g})" if m.get("swapins_s") is not None else "")
                   + (f" agents={m['agents']} (cap {lim['max_agents']})" if m["agents"] is not None else "")
+                  + (f" power_starved=({power['summary']})" if "power-starved" in refused and power and power.get("summary") else "")
                   + f", {int(waited)}s of {a.wait:g}s", file=sys.stderr)
             next_note += 60.0
         dl_beat()
         nap(max(0.0, min(poll, a.wait - waited)))
-    rec = admit_record(load1, cores, per_core, limit, waited, m, lim, calm_for, overrode=forced, refused_since=used_since)
+    rec = admit_record(load1, cores, per_core, limit, waited, m, lim, calm_for, overrode=forced, refused_since=used_since, power=power)
+    if prof.get("active"):
+        rec["profile"] = prof["profile"]
+        rec["interactive"] = bool(prof["interactive"])
     print(json.dumps(rec) if a.json else admit_line(rec), flush=True)
     admit_log(rec, lim, caller, a.wait)
     return 0 if rec["status"] == "ok" else EX_TEMPFAIL
@@ -3984,7 +4897,8 @@ def main(supervise=False):
     p = sub.add_parser("sample")
     p.add_argument("--dry-run", action="store_true", help="attribute and print; no brief, paseo send, ping or cooldown")
     p.add_argument("-v", "--verbose", action="store_true")
-    sub.add_parser("status")
+    p = sub.add_parser("status")
+    p.add_argument("--json", action="store_true", help="print status as one JSON object")
     p = sub.add_parser("incidents")
     p.add_argument("-n", type=int, default=20)
     p = sub.add_parser("ack")
@@ -4000,7 +4914,7 @@ def main(supervise=False):
     p.add_argument("limits", nargs="*", metavar="KEY=VALUE")
     p.add_argument("--note")
     p = sub.add_parser("ci")
-    p.add_argument("op", choices=["list", "check", "decide", "rm", "record", "route", "fallback"])
+    p.add_argument("op", choices=["list", "check", "status", "decide", "rm", "record", "route", "fallback"])
     p.add_argument("dir", nargs="?")
     p.add_argument("mode", nargs="?", choices=MODES)
     p.add_argument("text", nargs="?", metavar="CMD_OR_REASON")
@@ -4031,43 +4945,43 @@ def main(supervise=False):
     p.add_argument("--pressure-json", default=None)
     p.add_argument("--now", type=float, default=None)
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--json", action="store_true", help="ci status: one JSON object")
     p.add_argument("--config", default=None)
     p = sub.add_parser("renew")
     p.add_argument("id", metavar="RESERVATION", help="extend an agent reservation by LW_RESERVE_S from now")
     p = sub.add_parser("release")
     p.add_argument("id", metavar="RESERVATION", help="the `reservation` id an `admit --max-agents --json` printed")
     p = sub.add_parser("admit")
-    p.add_argument("--max-per-core", type=float, default=ADMIT_PER_CORE, metavar="N",
-                   help=f"admit when 1-minute load per core is at most N (default {ADMIT_PER_CORE:g}; env LW_ADMIT_PER_CORE, 0.01 or more)")
-    p.add_argument("--max-mem-churn", type=float, default=ADMIT_CHURN_PAGES_S, metavar="N",
+    p.add_argument("--max-per-core", type=float, default=None, metavar="N",
+                   help=f"admit when 1-minute load per core is at most N (default {ADMIT_PER_CORE:g} or active fleet profile; env LW_ADMIT_PER_CORE, 0.01 or more)")
+    p.add_argument("--max-mem-churn", type=float, default=None, metavar="N",
                    help=f"and compressor churn (pages compressed + decompressed per second, sampled over ~{ADMIT_MEM_WINDOW_S:g} s) "
-                        f"is at most N (default {ADMIT_CHURN_PAGES_S:g}, env LW_MAX_COMPRESSOR_S; 20000 from 2026-11-01 to 2026-11-13, 60000 before)")
-    p.add_argument("--min-free-mb", type=float, default=ADMIT_MIN_FREE_MB, metavar="N",
-                   help=f"and available memory (free + file-backed + purgeable pages on macOS, MemAvailable on Linux) is at least N MB (default {ADMIT_MIN_FREE_MB:g} here: "
-                        f"35 MB per GiB of RAM above 4 GiB, clamped to 300..1000, 1000 when the RAM cannot be read; env LW_MIN_FREE_MB)")
+                        f"is at most N (default {ADMIT_CHURN_PAGES_S:g} or active fleet profile, env LW_MAX_COMPRESSOR_S)")
+    p.add_argument("--min-free-mb", type=float, default=None, metavar="N",
+                   help=f"and available memory (free + file-backed + purgeable pages on macOS, MemAvailable / cgroup slice on Linux) is at least N MB (default {ADMIT_MIN_FREE_MB:g} or active fleet profile; env LW_MIN_FREE_MB)")
     p.add_argument("--max-pageins", type=float, default=ADMIT_PAGEINS_S, metavar="N",
                    help=f"and pageins per second are at most N (default {ADMIT_PAGEINS_S:g}, env LW_MAX_PAGEINS_S). A lower line, "
                         f"{ADMIT_PAGEINS_CORROBORATED_S:g}/s (env LW_MAX_PAGEINS_CORROBORATED_S), also refuses, but only when free memory "
                         f"is below the floor, compressor churn is above its admit limit, or swap-ins are above "
                         f"{ADMIT_SWAPINS_CORROBORATED_S:g}/s (env LW_SWAPINS_CORROBORATED_S)")
-    p.add_argument("--max-swapins", type=float, default=ADMIT_SWAPINS_S, metavar="N",
-                   help=f"and swap-ins per second (vm_stat Swapins, /proc/vmstat pswpin) are at most N (default {ADMIT_SWAPINS_S:g}, env "
+    p.add_argument("--max-swapins", type=float, default=None, metavar="N",
+                   help=f"and swap-ins per second (vm_stat Swapins, /proc/vmstat pswpin) are at most N (default {ADMIT_SWAPINS_S:g} or active fleet profile, env "
                         f"LW_MAX_SWAPINS_S; a host that cannot read the counter has this gate off). Swap-ins above "
                         f"{ADMIT_SWAPINS_CORROBORATED_S:g}/s (env LW_SWAPINS_CORROBORATED_S) also corroborate the lower pageins line")
-    p.add_argument("--max-agents", type=int, nargs="?", const=ADMIT_MAX_AGENTS, default=0, metavar="N",
+    p.add_argument("--max-agents", type=int, nargs="?", const=None, default=0, metavar="N",
                    help=f"and fewer than N live Paseo agents (`paseo ls -g --background --json`, status running or "
                         f"initializing) are alive machine-wide. OFF unless given (0 = off), because only a caller that "
                         f"STARTS agents may be gated by it; `bg` test runs must never be. "
-                        f"Bare `--max-agents` means {ADMIT_MAX_AGENTS} (env LW_MAX_AGENTS; 0 there = off)")
+                        f"Bare `--max-agents` means {ADMIT_MAX_AGENTS} or active fleet profile (env LW_MAX_AGENTS; 0 there = off)")
     p.add_argument("--no-reserve", action="store_true",
                    help=f"with --max-agents, do not record a reservation for an admission (a pure check); otherwise an "
                         f"admission counts as one agent for LW_RESERVE_S ({ADMIT_RESERVE_S:g}) seconds, so concurrent "
                         f"dispatchers cannot all be admitted under the cap")
-    p.add_argument("--boost-per-core", type=float, default=ADMIT_BOOST_PER_CORE, metavar="N",
+    p.add_argument("--boost-per-core", type=float, default=None, metavar="N",
                    help=f"while churn is at most --boost-max-churn, admit up to N per core instead "
-                        f"(default {ADMIT_BOOST_PER_CORE:g}; 0 turns the boost off)")
-    p.add_argument("--boost-max-churn", type=float, default=ADMIT_BOOST_CHURN_PAGES_S, metavar="N",
-                   help=f"the churn (pages/s) up to which the boost applies (default {ADMIT_BOOST_CHURN_PAGES_S:g})")
+                        f"(default {ADMIT_BOOST_PER_CORE:g} or active fleet profile; 0 turns the boost off)")
+    p.add_argument("--boost-max-churn", type=float, default=None, metavar="N",
+                   help=f"the churn (pages/s) up to which the boost applies (default {ADMIT_BOOST_CHURN_PAGES_S:g} or active fleet profile)")
     p.add_argument("--wait", type=float, default=0, metavar="SECONDS",
                    help="poll every 15 s for up to SECONDS before giving up with exit 75 (0: a pure check)")
     p.add_argument("--refused-since", default=None, metavar="EPOCH",
@@ -4077,6 +4991,8 @@ def main(supervise=False):
     p.add_argument("--no-deadline", action="store_true",
                    help="with --wait: do not register the wait with bin/deadline (default: admit-wait-<pid>, budget min(--wait, 30 min) + 60 s, "
                         "owner $PASEO_AGENT_ID, heartbeat per poll; on expiry the waiter's own process group is killed and admit answers 75)")
+    p.add_argument("--ignore-power", action="store_true",
+                   help="disable the macOS power gate (battery percent, falling on AC, withheld cores; AC watts advisory unless corroborated) for this check; env LOAD_WATCH_POWER_GATE=0 also disables it")
     p.add_argument("--json", action="store_true")
     p = sub.add_parser("admit-log", help="the admit tuning log (one JSON line per admit call)")
     p.add_argument("op", choices=["summary"])
@@ -4085,6 +5001,7 @@ def main(supervise=False):
     p.add_argument("op", choices=["set", "show", "clear", "test"])
     p.add_argument("target", nargs="?", help="clear: only if it is this target; test: the text to send")
     p.add_argument("--paseo", metavar="AGENT_ID", help="set: a Paseo agent (default: $PASEO_AGENT_ID)")
+    p.add_argument("--server-id", metavar="SERVER_ID", help="set: Paseo serverId hosting the watcher (for cross-host delivery)")
     p.add_argument("--name", help="set: a label for the session")
     p.add_argument("--cwd", help="set: the session's directory (default: the current one)")
     p.add_argument("--chain", help="set: its session-handoff chain, for /baton")

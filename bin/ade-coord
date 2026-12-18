@@ -37,10 +37,11 @@ run_managed = _coord().run_managed
 job_status = _coord().job_status
 materialize = _coord().materialize
 CoordinationError = _coord().CoordinationError
+FleetConflict = _coord().FleetConflict
 try:
-    if len(sys.argv) != 3:
-        raise CoordinationError("COMMAND_PAIR_REQUIRED")
     command = " ".join(sys.argv[1:])
+    if len(sys.argv) != 3 and command not in _coord().FLEET_RUNTIME_COMMANDS:
+        raise CoordinationError("COMMAND_PAIR_REQUIRED")
     try:
         if command == "inbox pull":
             payload = "" if sys.stdin.isatty() else sys.stdin.read()
@@ -103,6 +104,8 @@ try:
 except Exception as error:  # noqa: BLE001 - CLI boundary: every failure becomes an opaque JSON error code, never a traceback
     code = str(error) if isinstance(error, CoordinationError) else "UNKNOWN"
     details = {"code": code}
+    if isinstance(error, FleetConflict):
+        details["current"] = error.current
     if sys.argv[1:] == ["inbox", "pull"]:
         if code == "ROLE_ID_REQUIRED":
             details["hint"] = 'Run from the enrolled lead session or pipe JSON with "role_id".'

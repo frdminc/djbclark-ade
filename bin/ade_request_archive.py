@@ -6,7 +6,7 @@ its own Paseo UUID, refuses if it holds the standing load-watcher role, resolves
 target (explicit `--to`, owning lead via `--lead` / `ade.lead` / `ParentAgentId` followed through
 `ade_lead_succession.effective_lead`, standing watcher from `load-watch watcher show --json`, or
 `supervisor/lead`), checks `Archived: false` on the target (fail closed), atomically records the
-request (`0o600`, `schema_version: 1`), and sends an archive request via `paseo send --json --no-wait`.
+request (`0o600`, `schema_version: 1`), and sends an archive request via `paseo send --json --no-wait --behavior queue`.
 
 The target lead or standing watcher fulfills pending requests with `bin/ade-request-archive sweep`
 (observe-only unless `--apply`), guarding against `getpaseo/paseo#9668` (`paseo ls -g --json` exact
@@ -420,7 +420,7 @@ def write_atomic_json(path: Path, payload: dict[str, Any], mode: int = 0o600) ->
 
 
 def parse_send_status(stdout: str, rc: int) -> str:
-    """Extract `.status` from `paseo send --json --no-wait` stdout."""
+    """Extract `.status` from `paseo send --json --no-wait --behavior queue` stdout."""
     try:
         parsed = json.loads(stdout or "")
     except (ValueError, TypeError):
@@ -769,7 +769,8 @@ class ArchiveRequestService:
         Never creates a new binding and never guesses when multiple live bindings match.
         """
         try:
-            herdr_proc = self._run_cmd([self.herdr_bin, "agent", "list", "--json"], env=self.env, timeout=15)
+            # `herdr agent list` takes no flags (`usage: herdr agent list`, herdr 0.9.5: `--json` exits 2) and always prints JSON.
+            herdr_proc = self._run_cmd([self.herdr_bin, "agent", "list"], env=self.env, timeout=15)
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise ArchiveRequestRefused(
                 f"caller has {HERDR_PANE_ENV}={pane_id} but no PASEO_AGENT_ID, and herdr lookup failed: {exc}"
@@ -777,20 +778,20 @@ class ArchiveRequestService:
         if herdr_proc.returncode != 0:
             detail = bounded_text(herdr_proc.stderr or herdr_proc.stdout)
             raise ArchiveRequestRefused(
-                f"caller has {HERDR_PANE_ENV}={pane_id} but no PASEO_AGENT_ID, and `herdr agent list --json` "
+                f"caller has {HERDR_PANE_ENV}={pane_id} but no PASEO_AGENT_ID, and `herdr agent list` "
                 f"exited {herdr_proc.returncode}" + (f": {detail}" if detail else "")
             )
         try:
             herdr_parsed = json.loads(herdr_proc.stdout)
         except ValueError:
             raise ArchiveRequestRefused(
-                f"caller has {HERDR_PANE_ENV}={pane_id} but `herdr agent list --json` returned non-JSON output"
+                f"caller has {HERDR_PANE_ENV}={pane_id} but `herdr agent list` returned non-JSON output"
             ) from None
         result_obj = herdr_parsed.get("result") if isinstance(herdr_parsed, dict) else None
         raw_agents = result_obj.get("agents") if isinstance(result_obj, dict) else None
         if not isinstance(raw_agents, list):
             raise ArchiveRequestRefused(
-                f"caller has {HERDR_PANE_ENV}={pane_id} but `herdr agent list --json` returned an unexpected shape"
+                f"caller has {HERDR_PANE_ENV}={pane_id} but `herdr agent list` returned an unexpected shape"
             )
         matches = [
             row
@@ -1021,7 +1022,7 @@ class ArchiveRequestService:
         write_atomic_json(record_path, record, mode=0o600)
 
         message = build_archive_message(self_id, request_id, clean_reason, record_path)
-        argv = [self.paseo_bin, "send", "--json", "--no-wait", "--", target_id, message]
+        argv = [self.paseo_bin, "send", "--json", "--no-wait", "--behavior", "queue", "--", target_id, message]
         send_env = self._paseo_env()
         send_env["PASEO_AGENT_ID"] = self_id
         proc = self._run_cmd(argv, env=send_env, timeout=60)

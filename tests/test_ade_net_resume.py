@@ -21,8 +21,8 @@ ERROR = "[System Error] There was a network issue connecting to the server, plea
 @pytest.fixture
 def fake(tmp_path, monkeypatch):
     data = {"agents": {
-        LEAD: {"Id": LEAD, "ParentAgentId": None, "Archived": False, "Status": "running", "Provider": "codex"},
-        CHILD: {"Id": CHILD, "ParentAgentId": LEAD, "Archived": False, "Status": "error", "Provider": "antigravity", "UpdatedAt": "2026-11-12T20:00:00Z"},
+        LEAD: {"Id": LEAD, "ParentAgentId": None, "Archived": False, "PendingPermissions": [], "Status": "running", "Provider": "codex"},
+        CHILD: {"Id": CHILD, "ParentAgentId": LEAD, "Archived": False, "PendingPermissions": [], "Status": "error", "Provider": "antigravity", "UpdatedAt": "2026-11-12T20:00:00Z"},
     }, "logs": ERROR, "send_rc": 5, "activity": []}
     fixture = tmp_path / "fixture.json"
     sent = tmp_path / "sent.jsonl"
@@ -49,6 +49,7 @@ elif a[:1] == ['logs']:
         print(d['logs'])
 elif a[:1] == ['send']:
     with open(os.environ['FAKE_SENT'], 'a') as f: f.write(json.dumps(a)+'\\n')
+    print(json.dumps({'status': d.get('send_status', 'queued')}))
     sys.exit(d['send_rc'])
 else: sys.exit(9)
 ''')
@@ -143,7 +144,7 @@ def test_dry_run_then_apply_and_stale_error_dedup(fake):
     assert not sent.exists()
     assert scan() == 0
     args = json.loads(sent.read_text())
-    assert args == ["send", "--json", "--no-wait", "--", CHILD, M["PROMPT"]]
+    assert args == ["send", "--json", "--no-wait", "--behavior", "queue", "--", CHILD, M["PROMPT"]]
     assert scan() == 0
     assert len(sent.read_text().splitlines()) == 1
     assert '"action": "submitted"' in (state / "events.jsonl").read_text()
@@ -261,7 +262,8 @@ def test_corrupt_state_and_overlapping_scanners_fail_closed(fake):
     assert not sent.exists()
 
 
-def test_status_changes_after_probe(fake, monkeypatch):
+@pytest.mark.parametrize("change", [{"Status": "running"}, {"PendingPermissions": [{"id": "card"}]}, {"PendingPermissions": None}])
+def test_status_changes_after_probe(fake, monkeypatch, change):
     _, scan, sent, _ = fake
     original = Scanner.inspect
     calls = 0
@@ -270,7 +272,8 @@ def test_status_changes_after_probe(fake, monkeypatch):
         result = original(self, aid)
         if aid == CHILD:
             calls += 1
-            if calls >= 3: result["Status"] = "running"
+            if calls >= 3:
+                result.update(change)
         return result
     monkeypatch.setattr(Scanner, "inspect", inspect)
     assert scan() == 0
@@ -570,7 +573,7 @@ def test_d2_resume_after_reset_dry_run_then_apply(quota):
     assert quota["actions"]() == ["quota-wait", "would-resume-quota"]
     assert not quota["sent"].exists()
     assert quota["scan"]() == 0
-    assert json.loads(quota["sent"].read_text()) == ["send", "--json", "--no-wait", "--", CHILD, M["QUOTA_PROMPT"]]
+    assert json.loads(quota["sent"].read_text()) == ["send", "--json", "--no-wait", "--behavior", "queue", "--", CHILD, M["QUOTA_PROMPT"]]
     assert quota["actions"]() == ["quota-wait", "would-resume-quota", "reserved", "submitted"]
     assert quota["scan"]() == 0  # One reserved row per error event: never a second send.
     assert len(quota["sent"].read_text().splitlines()) == 1
@@ -739,7 +742,7 @@ def test_d7_one_resume_per_pool_per_scan_and_a_gap_between_scans(quota):
     assert quota["actions"](CHILD) == quota["actions"](CHILD2) == ["quota-wait"]
     quota["clock"](at(20, 35))
     quota["put"](reset_account())
-    sent_to = lambda: [json.loads(line)[4] for line in quota["sent"].read_text().splitlines()]
+    sent_to = lambda: [json.loads(line)[-2] for line in quota["sent"].read_text().splitlines()]
     assert quota["scan"]() == 0
     assert sent_to() == [CHILD]
     assert quota["scan"](quota_per_pool=5) == 0  # Even a larger per-scan cap cannot beat the ledger gap.
@@ -981,7 +984,7 @@ def test_malformed_quota_wait_does_not_stop_the_network_pass(fake, quota):
     rows = [json.loads(line) for line in path.read_text().splitlines()]
     del rows[0]["resets_at"]
     path.write_text("".join(json.dumps(r) + "\n" for r in rows))
-    quota["data"]["agents"][MIDDLE] = {"Id": MIDDLE, "ParentAgentId": LEAD, "Archived": False, "Status": "error",
+    quota["data"]["agents"][MIDDLE] = {"Id": MIDDLE, "ParentAgentId": LEAD, "Archived": False, "PendingPermissions": [], "Status": "error",
                                        "Provider": "antigravity", "UpdatedAt": "2026-11-12T20:00:00Z"}
     quota["data"]["logs"] = ERROR  # The network error is the last line for the antigravity agent
     assert quota["scan"](only_agents=[MIDDLE]) == 0
@@ -1111,7 +1114,7 @@ def handed_off(fake, tmp_path, monkeypatch):
     monkeypatch.setenv("ADE_SELF_SESSION_STATE", str(ledger))
     monkeypatch.setenv("PASEO_HOME", str(home))
     data["agents"][LEAD]["Archived"] = True
-    data["agents"][NEW_LEAD] = {"Id": NEW_LEAD, "ParentAgentId": None, "Archived": False, "Status": "running", "Provider": "codex"}
+    data["agents"][NEW_LEAD] = {"Id": NEW_LEAD, "ParentAgentId": None, "Archived": False, "PendingPermissions": [], "Status": "running", "Provider": "codex"}
     return data, scan, sent, state, ledger, home
 
 
@@ -1119,7 +1122,7 @@ def test_pinned_archived_lead_follows_its_successor(handed_off):
     data, scan, sent, state, ledger, home = handed_off
     link(ledger, home, LEAD, NEW_LEAD)
     assert scan() == 0  # the child still has ParentAgentId LEAD (the archived predecessor)
-    assert json.loads(sent.read_text()) == ["send", "--json", "--no-wait", "--", CHILD, M["PROMPT"]]
+    assert json.loads(sent.read_text()) == ["send", "--json", "--no-wait", "--behavior", "queue", "--", CHILD, M["PROMPT"]]
     assert json.loads((state / "events.jsonl").read_text().splitlines()[-1])["lead"] == NEW_LEAD
 
 
@@ -1134,7 +1137,7 @@ def test_three_step_chain_covers_a_child_of_the_middle_lead(handed_off):
 
 def test_a_stranger_leads_child_is_still_not_resumed(handed_off):
     data, scan, sent, state, ledger, home = handed_off
-    data["agents"][STRANGER] = {"Id": STRANGER, "ParentAgentId": None, "Archived": False, "Status": "running", "Provider": "codex"}
+    data["agents"][STRANGER] = {"Id": STRANGER, "ParentAgentId": None, "Archived": False, "PendingPermissions": [], "Status": "running", "Provider": "codex"}
     data["agents"][CHILD]["ParentAgentId"] = STRANGER
     link(ledger, home, LEAD, NEW_LEAD)
     assert scan() == 0 and not sent.exists()
@@ -1507,7 +1510,7 @@ def test_r2_completed_successor_outcomes(quota, monkeypatch, tmp_path, pred, des
     q["put"](exhausted_account());assert q["scan"](transition_below=40)==0
     link(ledger,home,pred,NEW_LEAD)
     q["data"]["agents"][pred]["Archived"]=True
-    q["data"]["agents"][NEW_LEAD]={"Id":NEW_LEAD,"ParentAgentId":None,"Archived":False,"Status":"running","Provider":"pi","Model":"opencode-go-dclark/model"}
+    q["data"]["agents"][NEW_LEAD]={"Id":NEW_LEAD,"ParentAgentId":None,"Archived":False,"PendingPermissions":[],"Status":"running","Provider":"pi","Model":"opencode-go-dclark/model"}
     dest=dict(account([window("ok", destination or 0)], provider="opencode-go"), account="dclark")
     if destination is None:dest["windows"].append(None)
     q["put"](exhausted_account(),dest);assert q["scan"](transition_below=40)==0
@@ -1697,14 +1700,14 @@ def test_lead_file_reads_first_nonempty_line_and_tracks_updates_each_tick(fake, 
     new_child = "00000000-0000-0000-0000-000000000099"
     data["agents"][LEAD]["Archived"] = True
     data["agents"][NEW_LEAD] = {"Id": NEW_LEAD, "ParentAgentId": None, "Archived": False, "Status": "running", "Provider": "antigravity"}
-    data["agents"][new_child] = {"Id": new_child, "ParentAgentId": NEW_LEAD, "Archived": False, "Status": "error",
+    data["agents"][new_child] = {"Id": new_child, "ParentAgentId": NEW_LEAD, "Archived": False, "PendingPermissions": [], "Status": "error",
                                  "Provider": "antigravity", "UpdatedAt": "2026-11-12T20:00:00Z"}
     fixture.write_text(json.dumps(data))
     lead_file.write_text(NEW_LEAD + "\n")
 
     assert scanner.scan() == 0
     sends = [json.loads(line) for line in sent.read_text().splitlines()]
-    assert len(sends) == 2 and sends[1][4] == new_child
+    assert len(sends) == 2 and sends[1][-2] == new_child
     assert json.loads((state / "events.jsonl").read_text().splitlines()[-1])["lead"] == NEW_LEAD
 
 
@@ -1718,7 +1721,7 @@ def test_lead_file_combines_with_completed_succession_chain(handed_off, tmp_path
     lead_file.write_text(LEAD + "\n")
     fixture.write_text(json.dumps(data))
     assert Scanner(state=state, apply=True, lead_file=lead_file).scan() == 0
-    assert json.loads(sent.read_text()) == ["send", "--json", "--no-wait", "--", CHILD, M["PROMPT"]]
+    assert json.loads(sent.read_text()) == ["send", "--json", "--no-wait", "--behavior", "queue", "--", CHILD, M["PROMPT"]]
 
     # Case 2: lead file already updated to NEW_LEAD -> lineage() still covers CHILD whose ParentAgentId is LEAD.
     sent.unlink()
@@ -1726,7 +1729,7 @@ def test_lead_file_combines_with_completed_succession_chain(handed_off, tmp_path
     lead_file.write_text(NEW_LEAD + "\n")
     fixture.write_text(json.dumps(data))
     assert Scanner(state=state, apply=True, lead_file=lead_file).scan() == 0
-    assert json.loads(sent.read_text()) == ["send", "--json", "--no-wait", "--", CHILD, M["PROMPT"]]
+    assert json.loads(sent.read_text()) == ["send", "--json", "--no-wait", "--behavior", "queue", "--", CHILD, M["PROMPT"]]
 
 
 @pytest.mark.parametrize("case", ["missing", "symlink", "directory", "oversized", "empty", "malformed", "bad-utf8"])

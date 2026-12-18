@@ -1,0 +1,5 @@
+---
+id: 43
+status: done
+---
+**Decouple Paseo workspace/window/tab display names from agent metadata** (former Carried 126; 2026-11-25 operator ruling): display names are now human-facing UI labels only (kept current with clear beginnings `LEAD`/`WORKER`/`OTHER <repo> (<work>)` and concise `worker <slice> [wt: ...]` tabs without embedding the 36-char lead UUID), never parsed as authoritative inter-agent metadata; `bin/ade_ws_names.py` stores structured `entries` (`box`, `repo`, `lead`, `cwd`, `work`) alongside `"windows"` in `<lead>.windows.json`, `bin/ade-worker-run` emits `ade.box`/`ade.repo` labels and no longer refuses `--placement lead`, box reuse, or `archive-window` on human-renamed windows, `bin/ade_self_session.py` records durable `retired` state and `ade.retired`/`ade.retired_to` labels, and `bin/ade-tidy`, `bin/ade_ws_autoname.py`, `plugins/ade-window-name`, `bin/ade-archive-retired`, `bin/ade-pin-interactive`, and `bin/ade-pin-workspaces` classify from structured metadata first ([docs/workspace-layout.md](workspace-layout.md)).

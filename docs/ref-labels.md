@@ -140,20 +140,24 @@ character up to 35, two up to 1295, three characters from 1296 (`100`) on.
    the decisions log cover the questions that come up. Write one when a second
    TUI gets enforcement.
 
-## Paseo agent and tab references (operator rulings 2026-11-23, 2026-11-25, 2026-11-26)
+## Paseo agent and tab references (operator rulings 2026-11-23 through 2026-12-10)
 
 Whenever referencing a Paseo agent or tab in replies or reports, **always** give
 all four fields (see also [docs/agent-identity.md](agent-identity.md) and `bin/agent-id`):
 
 1. **Tab-tooltip 7-char prefix + full agent ID** formatted as `<7-char> (<full-UUID>)`, e.g. `86df0a5 (86df0a5f-33ea-4365-999c-74ab63cc173a)` (matches the truncated 7-char ID shown in Paseo's tab tooltip while preserving the unambiguous full UUID; never a bare short ID alone)
-2. **Workspace ID** (`wks_…`)
+2. **Workspace sidebar name and ID** (for example, `WORKER djbclark-ade (post-hold)` with its `wks_…` ID)
 3. **Window name** (the Paseo workspace/window title, e.g. `WORKER djbclark-ade (post-hold)`)
 4. **Tab name** (the agent tab title, e.g. `worker <slice> <lead-id> [wt: <worktree>]`)
+
+Pair designators with their live UI-visible names. Put the computer name next to a `srv_…` ID,
+the project name next to a `prj_…` ID, and the workspace title next to a `wks_…` ID.
+Use `?` if live readback cannot verify a name.
 
 **Human-interaction starts and `WORKER` boundary (operator rulings 2026-11-26, relayed via `bdd829d (bdd829df-939a-459a-878d-51caa5f20f5f)`):**
 
 1. Whenever starting something that requires the human to interact — including existing/ordinary starts, not just handoffs — always include the exact Paseo designation `{<7-char-prefix> (<full-agent-UUID>) <project>/<window>/<tab>}` plus the workspace ID (`wks_…`) for the **actual** tab/window the human needs, and explicitly state **where the interaction occurs** (for example, phone overlay vs Paseo tab). Example:
-   `{d4ab1e4 (d4ab1e4f-4334-4056-b09e-b9480e3e1f70) plektra-djbclark/WORKER plektra-djbclark (workers)/worker HandQA Neon qualification}`, workspace `wks_b06299d82e6672e7` (interaction occurs in the phone overlay / Paseo tab).
+   `{d4ab1e4 (d4ab1e4f-4334-4056-b09e-b9480e3e1f70) plektra-djbclark/WORKER plektra-djbclark (workers)/worker HandQA Neon qualification}`, workspace `WORKER plektra-djbclark (workers)` (`wks_b06299d82e6672e7`). Use the phone overlay for the interaction.
 2. Reserve `WORKER` nomenclature strictly for subagents the operator will **never** need to interact with directly. When a child session requires human attention (e.g., HandQA), open it as a descriptively named tab in the **launching agent's window** when practical, keeping the parent relationship in Paseo metadata and still providing the full designation, workspace ID, and interaction venue. If a separate workspace is needed, `INTERACTIVE <repo> (<task>)` is a proposed human-facing label (proposed only; reserving `WORKER` for non-interactive subagents is the operator's ruling; see [docs/workspace-layout.md](workspace-layout.md)).
 
 ## Local file links (operator ruling 2026-12-01)
@@ -162,7 +166,8 @@ Always format local file references in operator-facing replies as explicit
 absolute markdown links (`[label](file:///abs/path)` or
 `[label](file:///abs/path#L10-L20)`), and avoid bare or relative filenames
 inside `ask_question` prompts (put clickable links in the single-line prose
-before the question card, per `skills/steps/SKILL.md` rule 2.5).
+before the question card, per `skills/steps/SKILL.md` rule 2.5, or in an earlier
+message under `skills/steps/SKILL.md` rule 3a.2 for Antigravity Plan Mode).
 
 Why: Paseo's `assistant-file-links` resolves bare or relative filename tokens
 against the agent's `cwd`. For `cwd: ~` leads (and any lead working in a
@@ -202,8 +207,21 @@ their prefix from the lead's prefix or a per-slice override):
 ## Scope
 
 This page covers ADE-managed agents. The operator's global instruction files
-(`~/.claude/CLAUDE.md` item 8, `cursor/home-agents.mdc`) are edited only by
-Claude Opus 5.5+, the newest Codex Astra (gpt-6-astra) or Gemini Neon (operator
-2026-11-22 originally named "gemini neon and argon ... with neon taking precidnce"; Argon retired 2026-11-30 and was removed from routing); the 2026-11-17 migration to this
-convention was applied by a Codex Astra agent, and `AGENTS.md` standing order 5
-is migrated in PR #778 (merge after this PR).
+(`~/.claude/CLAUDE.md`, `~/CLAUDE.md`, `home-agents.md`, and
+`cursor/home-agents.mdc`) use Claude Opus 5.5+, the newest Codex Astra, or
+Gemini Neon (else Carbon); if unavailable, use `paseo run` per the home
+instructions, then any capable editor if those routes are unavailable. Do not
+use another Anthropic route. The 2026-11-17 migration to this convention was
+applied by a Codex Astra agent, and `AGENTS.md` standing order 5 is migrated in
+PR #778.
+
+## Part C — copy-ready agent handoffs
+
+When a peer-agent message is pasted into a session, decide whether the source
+agent needs a reply. If it does, provide the exact, clean reply in a Markdown
+fenced code block so the operator can copy it. The first line inside the block
+identifies the sender's host, interface, repo, and agent name, then `->` or `→`,
+then the receiving interface and agent name when known; use `?` for unknown
+fields. Example: `workstation paseo djbclark-ade antigravity → cloud chatgpt reviewer`.
+Use the approved clipboard helper only when appropriate under home instruction
+rule 15. A direct Paseo send remains the route when the peer has an agent ID.

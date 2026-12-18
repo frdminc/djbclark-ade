@@ -1,0 +1,62 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/djbclark/djbclark-ade/config/schemas/operator-approval.v1.schema.json",
+  "title": "ADE Item-24 Operator Approval Assertion (v1)",
+  "description": "Structural schema for v1 operator approval assertions. Strict RFC 8785 integer-only lexeme rules, static operator-key enforcement, expected action_type binding, single-use SQLite consumption, and Ed25519 verification are enforced by bin/ade-check-approval.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "type",
+    "v",
+    "alg",
+    "key_id",
+    "action_type",
+    "action_digest",
+    "iat",
+    "exp",
+    "nonce",
+    "sig"
+  ],
+  "properties": {
+    "type": {
+      "const": "ade-operator-approval"
+    },
+    "v": {
+      "type": "integer",
+      "const": 1
+    },
+    "alg": {
+      "const": "ed25519"
+    },
+    "key_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+    },
+    "action_type": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._:/-]{1,128}$"
+    },
+    "action_digest": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "iat": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+    },
+    "exp": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+    },
+    "nonce": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._:-]{8,128}$"
+    },
+    "sig": {
+      "type": "string",
+      "minLength": 88,
+      "maxLength": 88,
+      "pattern": "^[A-Za-z0-9+/]{85}[AQgw]==$"
+    }
+  }
+}

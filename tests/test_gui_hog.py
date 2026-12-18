@@ -74,6 +74,31 @@ def test_parse_lsappinfo_fixture():
     assert by[500]["name"] == 'Evil "quoted" \u202eapp'   # quotes and a bidi mark survive parsing; `clean` is what strips them
 
 
+def test_parse_lsappinfo_in_front_does_not_overwrite_previous_entry():
+    """Regression (2026-12-06): `lsappinfo list` appends `(in front)` to the frontmost app's header line.
+    Previously `_HEAD` failed to match it, causing the frontmost app (e.g. Google Chrome) to overwrite the
+    previous entry's bundle_id/bundle_path/pid while keeping the previous entry's display name (Karabiner-Elements)."""
+    sample = (
+        '169) "Karabiner-Elements" ASN:0x0-0x405b057:\n'
+        '    bundleID="org.pqrs.Karabiner-Elements.Settings"\n'
+        '    bundle path="/Applications/Karabiner-Elements.app"\n'
+        '    executable path="/Applications/Karabiner-Elements.app/Contents/MacOS/Karabiner-Elements"\n'
+        '    pid = 27506 token=[sess=100021 uid:502,502,502] type="Foreground" flavor=3\n'
+        '170) "Google Chrome" ASN:0x0-0x4329325: (in front)\n'
+        '    bundleID="com.google.Chrome"\n'
+        '    bundle path="/Applications/Google Chrome.app"\n'
+        '    executable path="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"\n'
+        '    pid = 72437 token=[sess=100021 uid:502,502,502] type="Foreground" flavor=3\n'
+    )
+    ents = gh.parse_lsappinfo(sample)
+    by = {e["pid"]: e for e in ents}
+    assert set(by) == {27506, 72437}
+    assert by[27506]["name"] == "Karabiner-Elements"
+    assert by[27506]["bundle_id"] == "org.pqrs.Karabiner-Elements.Settings"
+    assert by[72437]["name"] == "Google Chrome"
+    assert by[72437]["bundle_id"] == "com.google.Chrome"
+
+
 @pytest.mark.parametrize("text", ["", "garbage\nmore garbage", "1) no asn line\n pid = 4 type=\"Foreground\"", "\x00\x01"])
 def test_parse_lsappinfo_never_raises_on_nonsense(text):
     assert gh.parse_lsappinfo(text) == []
@@ -234,9 +259,18 @@ def reason(bid=None, bundle="/Applications/Foo.app", exe=None, uid=ME, config=No
 @pytest.mark.parametrize("bid,expected", [("com.mitchellh.ghostty", "cfg:bundle-id"), ("COM.MITCHELLH.GHOSTTY", "cfg:bundle-id"),
                                           ("com.jetbrains.intellij", "cfg:bundle-id-prefix"), ("sh.paseo.desktop.helper", "cfg:bundle-id"),
                                           ("com.apple.dt.Xcode", "cfg:bundle-id"), ("io.tailscale.ipn.macsys", "cfg:bundle-id"),
+                                          ("org.pqrs.Karabiner-Elements.Settings", "cfg:bundle-id-prefix"),
+                                          ("org.pqrs.Karabiner-Core-Service", "cfg:bundle-id-prefix"),
+                                          ("org.pqrs.Karabiner-Console-User-Server", "cfg:bundle-id-prefix"),
+                                          ("org.pqrs.Karabiner-EventViewer", "cfg:bundle-id-prefix"),
                                           ("com.tinyspeck.slackmacgap", None), ("com.example.ghostty", None)])
 def test_protected_by_bundle_id(bid, expected):
     assert reason(bid) == expected
+
+
+def test_karabiner_protected_by_bundle_path():
+    assert reason(None, "/Applications/Karabiner-Elements.app") == "cfg:bundle-path"
+    assert reason(None, "/Applications/Karabiner-EventViewer.app") == "cfg:bundle-path"
 
 
 def test_protected_by_bundle_path_matches_components_not_text_prefixes():
@@ -327,6 +361,12 @@ def show(held, apps, snooze=None, last=None, config=None):
     ([hold(600, ("agents",))], BUSY, None, None, False, "not-relievable"),
     ([hold(600, ("agents", "pageins"))], BUSY, None, None, True, "show"),
     ([hold(600, ("memory_unreadable",))], BUSY, None, None, False, "not-relievable"),
+    ([hold(600, ("power-starved",))], BUSY, None, None, False, "not-relievable"),
+    ([hold(600, ("pageins", "power-starved"))], BUSY, None, None, False, "not-relievable"),
+    ([hold(600, ("load", "power-starved"))], BUSY, None, None, False, "not-relievable"),
+    ([hold(600, ("pageins", "low_battery"))], BUSY, None, None, False, "not-relievable"),
+    ([hold(600, ("pageins", "on_battery"))], BUSY, None, None, False, "not-relievable"),
+    ([hold(600, ("power-starved",), pid=11), hold(500, ("load",), pid=12)], BUSY, None, None, True, "show"),
     ([hold(10), hold(500, ("swapins",), pid=12)], BUSY, None, None, True, "show"),   # any one old, relievable hold
     ([hold(600)], [app("A", 0.749, 1000)], None, None, False, "below-threshold"),
     ([hold(600)], [app("A", 0.75, 1000)], None, None, True, "show"),
@@ -812,6 +852,26 @@ def test_tick_needs_a_hold_of_three_minutes_a_relievable_gate_and_enough_app_use
     prot = World(tmp_path / "prot", cores=9.0, rss_mb=9000, protected=True)
     prot.hold(NOW)
     assert prot.tick(NOW)["reason"] == "below-threshold"          # Ghostty's bundle id: protected apps never count
+
+
+def test_open_dialog_snapshot_clears_holds_when_only_power_starved_remains(tmp_path):
+    import fcntl
+    w = World(tmp_path)
+    w.hold(NOW, age=600, refused=("load",))
+    assert w.tick(NOW)["show"]
+    assert json.loads((w.state / "gui-hog" / "snapshot.json").read_text())["holds"]
+    # Simulate an already-open dialog holding dialog.lock, then the hold becomes power-starved only.
+    fd = os.open(w.state / "gui-hog" / "dialog.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        w.hold(NOW + 20, age=620, refused=("power-starved",))
+        d = w.tick(NOW + 20)
+        assert not d["show"] and d["reason"] == "not-relievable"
+        snap = json.loads((w.state / "gui-hog" / "snapshot.json").read_text())
+        assert snap["holds"] == []
+    finally:
+        os.close(fd)
+    assert gh.hold_relievable({"refused": None}, cfg()) is False
 
 
 def test_apps_under_the_callers_of_a_waiting_admit_are_excluded(tmp_path):

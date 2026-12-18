@@ -1,0 +1,11 @@
+#!/usr/bin/env -S python3 -I
+"""Validate a project's rollout hook file (.ade/rollout.toml) for skills/rollout; read-only."""
+from pathlib import Path
+import sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from ade_rollout_check import main  # noqa: E402
+
+if __name__ == "__main__":
+    raise SystemExit(main())

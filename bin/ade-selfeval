@@ -1,0 +1,19 @@
+#!/usr/bin/env -S python3 -I
+"""ade-selfeval: find recurring problems across local operational records and report only causes that are new or have grown. See docs/selfeval.md.
+
+  ade-selfeval [--json] [--since 24h] [--dry-run] [--home DIR]
+
+Read-only on everything it scans; zero model tokens; no network. It writes only its own cause state
+(~/.local/state/djbclark-ade/selfeval/causes.json), never under --dry-run.
+Exit 0 nothing new or grown, 1 new or grown causes reported, 2 usage error, 3 a source is unreadable or causes.json is corrupt.
+"""
+import os
+import sys
+
+sys.dont_write_bytecode = True      # `-I` does not stop .pyc writes: a run (dry or not) must create nothing but its own state
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+
+from ade_selfeval import main  # noqa: E402
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -542,8 +542,9 @@ def _successor_target(model):
     transcript tail had no assistant record) or any other model gets None, i.e. a plain /new, never a same-model or
     upward successor (adversary 2026-10-23, observation 8 and round 2 L4)."""
     base = (model or "").split("[", 1)[0]
-    if base.startswith("claude-fable") and not _fable_lead_allowed():
-        return SUCCESSOR_OPUS, "this session runs on Fable"
+    if base.startswith(("claude-fable", "claude-mythos")) and not _fable_lead_allowed():
+        family = "Mythos" if base.startswith("claude-mythos") else "Fable"
+        return SUCCESSOR_OPUS, f"this session runs on {family}"
     return None
 
 
@@ -588,7 +589,42 @@ def model_window(model):
     return DEFAULT_MODEL_WINDOW if "haiku" in name else None
 
 
-def compaction_wall(settings=None, model=None):
+def auto_window_entries(settings):
+    """Where the live settings still carry `autoCompactWindow: "auto"` (operator ruling 2026-12-05: 300k for almost
+    all agents). Claude Code's own prompt can put it back; "auto" lets a session run to ~367k while `compaction_wall`
+    scores it at 267k, so the compaction the hook promised never fires. Returns "top-level" and/or model ids."""
+    found = []
+    if not isinstance(settings, dict):
+        return found
+    if settings.get("autoCompactWindow") == "auto":
+        found.append("top-level")
+    per_model = settings.get("modelSettings")
+    if isinstance(per_model, dict):
+        found += sorted(m for m, ent in per_model.items()
+                        if isinstance(ent, dict) and ent.get("autoCompactWindow") == "auto")
+    return found
+
+
+def _auto_window_message(entries):
+    shown = ", ".join(entries[:4]) + (f" (+{len(entries) - 4} more)" if len(entries) > 4 else "")
+    return ('Context-window setting drifted: the live ~/.claude/settings.json has autoCompactWindow "auto" '
+            f"({shown}). Claude Code then compacts near 367k, past the 300k window this hook scores, so a "
+            "handoff or compaction you rely on may never fire. Ask the lead to run `bin/ade-settings-apply --apply` "
+            "(rule R2c turns each into 300000). An exception to 300k needs the operator-approved window exception.")
+
+
+def env_window(raw):
+    """The window `CLAUDE_CODE_AUTO_COMPACT_WINDOW` really gives (code.claude.com/docs/en/model-config): a token
+    count, or from Claude Code v2.1.304 `200k` / `1M`; a number below 100000 counts as the 100k minimum; anything
+    unparseable is ignored by Claude Code (None here too). Plain int() read only whole numbers and dropped `500k`."""
+    m = re.fullmatch(r"\s*(\d{1,12})\s*([kKmM]?)\s*", raw) if isinstance(raw, str) else None
+    if not m:
+        return None
+    value = int(m.group(1)) * {"": 1, "k": 1_000, "m": 1_000_000}[m.group(2).lower()]
+    return _window(max(value, 100_000)) if value > 0 else None
+
+
+def compaction_wall(settings=None, model=None, launched_window=None):
     """Tokens at which Claude Code auto-compacts this session: its window minus AUTO_COMPACT_BUFFER.
 
     Window = min(the configured window, the model's window). Configured: CLAUDE_CODE_AUTO_COMPACT_WINDOW of this
@@ -597,14 +633,15 @@ def compaction_wall(settings=None, model=None):
     when the id names one; else 1M when settings `model` carries `[1m]`; else the AUTO_COMPACT_WINDOW fallback
     (300k, today's 267k wall). Not knowable here, so not read: project-level settings, `--autocompact`, the
     `modelSettings` key format beyond an exact model id, the window of any model but Haiku/`[1m]` ids.
+    `launched_window` (2026-12-05, issue #1301): the window an approved per-session exception launched ANOTHER
+    session with (bin/context-watch passes it from the exception ledger, which can name only the launch value);
+    it replaces this process's env, which says nothing about another session (the hook itself passes None).
     `settings` None reads SETTINGS_PATH."""
     if settings is None:
         settings = read_settings()
-    configured = None
-    try:
-        configured = _window(int(os.environ.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "")))
-    except ValueError:
-        pass
+    configured = _window(launched_window)
+    if configured is None:
+        configured = env_window(os.environ.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW", ""))
     per_model = settings.get("modelSettings")
     per_model = per_model.get(model) if isinstance(per_model, dict) and model else None
     if configured is None and isinstance(per_model, dict):
@@ -813,6 +850,7 @@ def _successor_note(successor, in_paseo=None, mode=None):
     resolved = _resolve_mode(mode=mode, in_paseo=in_paseo)
     spec, why = successor
     model_name = spec.split("/", 1)[1]
+    family = why.rsplit(None, 1)[-1]   # "Fable" or "Mythos", from _successor_target's reason
     if resolved == "paseo":
         return (
             f" Note: {why}; switching to `{spec}` is advisory and requires explicit operator "
@@ -826,12 +864,12 @@ def _successor_note(successor, in_paseo=None, mode=None):
             f" Note: {why}; after writing the local handoff (Steps 0-7), launch the Herdr successor "
             f"with `~/src/djbclark-ade/bin/ade-herdr-handoff --checkpoint <abs-tier2-path> "
             f"--tier1 <exact-tier1-pointer> --model {model_name}` (or, instead of `/new` in this "
-            f"Fable process, let the operator relaunch `claude --model {model_name}` and resume "
+            f"{family} process, let the operator relaunch `claude --model {model_name}` and resume "
             "with `/baton <exact Tier 1 pointer>` (or `/baton`))."
         )
     return (
         f" Note: {why}; after writing the local handoff (Steps 0-7), instead of `/new` in this "
-        f"Fable process, let the operator relaunch `claude --model {model_name}` and resume with "
+        f"{family} process, let the operator relaunch `claude --model {model_name}` and resume with "
         "`/baton <exact Tier 1 pointer>` (or `/baton`)."
     )
 
@@ -1306,8 +1344,11 @@ def _check_state(data, event, session_id, transcript_path):
 
     # This session's real wall (settings read once, the model from the transcript tail): every
     # handoff/compact tier below derives from it. Anything unreadable: today's 267k fallback.
+    auto_entries = []
     try:
-        wall = compaction_wall(read_settings(), _last_assistant_model(transcript_path))
+        live_settings = read_settings()
+        auto_entries = auto_window_entries(live_settings)
+        wall = compaction_wall(live_settings, _last_assistant_model(transcript_path))
     except Exception:
         wall = AUTO_COMPACT_WALL
     session_state["wall"] = wall
@@ -1405,6 +1446,11 @@ def _check_state(data, event, session_id, transcript_path):
             messages.append((_post_compact_handoff_message(total, handoff_due,
                                                           successor=get_successor(), wall=wall, mode=mode),
                              "post_compact_handoff_due"))
+
+    # Once per session id: the live settings drifted back to "auto" (see auto_window_entries).
+    if auto_entries and not session_state.get("auto_window_flagged"):
+        session_state["auto_window_flagged"] = True
+        messages.append((_auto_window_message(auto_entries), "auto_window"))
 
     if messages:
         message = "\n".join(text for text, _ in messages)
