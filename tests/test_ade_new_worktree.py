@@ -1149,3 +1149,106 @@ def test_node_deps_accepts_plain_registry_ranges_in_every_field(tmp_path, env):
     r = run_tool(env, co, "--node-deps", ident=npm_env(tmp_path))
     assert r.returncode == 0, r.stderr
     assert json.loads(r.stdout)["node_deps"]["action"] == "npm-ci"
+
+
+# --- round 5: specs of every lock entry, bare tarball names, lock key shape ---
+
+OK_ENTRY = {"version": "1.0.0", "resolved": REG + "a/-/a-1.0.0.tgz", "integrity": "sha512-AAAA"}
+
+
+def check_lock(tmp_path, lock: dict, manifest: str = PKG_OK):
+    mod = _load_tool()
+    (tmp_path / "package-lock.json").write_text(json.dumps(lock))
+    (tmp_path / "package.json").write_text(manifest)
+    return mod.lockfile_problem(tmp_path / "package-lock.json", tmp_path / "package.json")
+
+
+def lock3(**entries):
+    return {"lockfileVersion": 3, "packages": {"": {"name": "x"}, **entries}}
+
+
+@pytest.mark.parametrize("field", ["dependencies", "optionalDependencies", "peerDependencies", "devDependencies"])
+@pytest.mark.parametrize("spec", ["git+file:///tmp/evil#abc", "github:x/y#abc", "x/y", "file:../a", "https://example.com/a.tgz",
+                                  "npm:other@1.0.0", "x.tgz", "../x"])
+def test_node_deps_refuses_a_non_registry_spec_in_a_non_root_lock_entry(tmp_path, field, spec):
+    """npm clones a git spec found in a lock entry's own dependency map and runs its prepare despite --ignore-scripts."""
+    prob = check_lock(tmp_path, lock3(**{"node_modules/y": {**OK_ENTRY, field: {"x": spec}}, "node_modules/x": OK_ENTRY}))
+    assert prob and prob[0] == "non-registry-dependency", prob
+    assert prob[2] == f"package-lock.json#packages['node_modules/y'].{field}.x", prob
+
+
+def test_node_deps_refuses_a_non_object_dependency_map_in_a_lock_entry(tmp_path):
+    prob = check_lock(tmp_path, lock3(**{"node_modules/y": {**OK_ENTRY, "dependencies": "github:x/y"}}))
+    assert prob and prob[2] == "package-lock.json#packages['node_modules/y'].dependencies", prob
+
+
+def test_node_deps_allows_plain_ranges_in_lock_entries_and_keeps_bundle_and_workspaces_fields_of_registry_entries(tmp_path):
+    entry = {**OK_ENTRY, "dependencies": {"x": "^1.0.0", "z": ">=1.0.0 <2", "t": "latest"}, "optionalDependencies": {"o": "1.x || 2.x"},
+             "peerDependencies": {"p": "*"}, "bundleDependencies": ["x"], "workspaces": ["w"]}
+    assert check_lock(tmp_path, lock3(**{"node_modules/y": entry, "node_modules/x": OK_ENTRY})) is None
+
+
+def test_node_deps_refuses_v1_requires_and_nested_requires(tmp_path):
+    prob = check_lock(tmp_path, {"lockfileVersion": 1, "dependencies": {"y": {**OK_ENTRY, "requires": {"x": "git+file:///tmp/e#abc"}},
+                                                                          "x": OK_ENTRY}})
+    assert prob and prob[0] == "non-registry-dependency" and prob[2].endswith("[y].dependencies.x"), prob
+    nested = {"lockfileVersion": 1, "dependencies": {"y": {**OK_ENTRY, "dependencies": {"x": {**OK_ENTRY, "requires": {"q": "x.tgz"}}}}}}
+    prob = check_lock(tmp_path, nested)
+    assert prob and prob[2].endswith("[y>x].dependencies.q"), prob
+    ok = {"lockfileVersion": 1, "dependencies": {"y": {**OK_ENTRY, "requires": {"x": "^1.0.0"}}, "x": OK_ENTRY}}
+    assert check_lock(tmp_path, ok) is None
+
+
+def test_node_deps_checks_the_legacy_tree_of_a_v3_lock_too(tmp_path):
+    lock = lock3(**{"node_modules/y": OK_ENTRY})
+    lock["dependencies"] = {"y": {**OK_ENTRY, "requires": {"x": "github:x/y"}}}
+    prob = check_lock(tmp_path, lock)
+    assert prob and prob[2].endswith("[y].dependencies.x"), prob
+
+
+def test_node_deps_git_spec_in_a_non_root_entry_stops_before_npm_runs(tmp_path, env):
+    lock = lock3(**{"node_modules/y": {**OK_ENTRY, "dependencies": {"x": "git+file:///tmp/e#abc"}}, "node_modules/x": OK_ENTRY})
+    co = make_node_clone(tmp_path, lock=json.dumps(lock))
+    r = run_tool(env, co, "--node-deps", ident=npm_env(tmp_path))
+    nd = json.loads(r.stdout)["node_deps"]
+    assert r.returncode == 6 and nd["action"] == "refused" and nd["reason"] == "non-registry-dependency", nd
+    assert npm_calls(tmp_path) is None
+
+
+@pytest.mark.parametrize("spec", ["x.tgz", "X.TGZ", "x.tar.gz", "x.tar", "foo.gz", "./x", "../x", "x@1", "a/b", "a:b", "a#b", "a\\b",
+                                  "１.０", "1.0\n", "é"])
+def test_node_deps_refuses_bare_tarball_and_other_non_registry_specs(tmp_path, spec):
+    for field in ("dependencies", "optionalDependencies"):
+        prob = check_lock(tmp_path, lock3(), manifest=pkg(**{field: {"x": spec}}))
+        assert prob and prob[2] == f"package.json#{field}.x", (spec, prob)
+    prob = check_lock(tmp_path, lock3(), manifest=pkg(overrides={"x": {"y": spec}}))
+    assert prob and prob[2] == "package.json#overrides.x.y", (spec, prob)
+
+
+def test_node_deps_bare_tarball_in_the_worktree_is_refused_end_to_end(tmp_path, env):
+    co = make_node_clone(tmp_path, files={"package.json": pkg(dependencies={"a": "x.tgz"}), "x.tgz": "not really"})
+    r = run_tool(env, co, "--node-deps", ident=npm_env(tmp_path))
+    nd = json.loads(r.stdout)["node_deps"]
+    assert r.returncode == 6 and nd["key"] == "package.json#dependencies.a", nd
+    assert npm_calls(tmp_path) is None
+
+
+@pytest.mark.parametrize("key", ["node_modules/../a", "node_modules/a/../b", "node_modules/./a", "node_modules/", "node_modules/a//b",
+                                 "node_modules/.bin/x", "node_modules/a/node_modules", "node_modules/a/b", "node_modules/@s",
+                                 "node_modules/@s/n/x", "../node_modules/a", "node_modules/a\\b", "node_modules/a\n", "node_modules/ａ",
+                                 "node_modules/a/node_modules/../b", "a", "packages/app"])
+def test_node_deps_refuses_lock_keys_that_are_not_plain_node_modules_chains(tmp_path, key):
+    prob = check_lock(tmp_path, lock3(**{key: OK_ENTRY}))
+    assert prob and prob[0] == "non-registry-dependency" and prob[2] == key, (key, prob)
+
+
+@pytest.mark.parametrize("key", ["node_modules/a", "node_modules/@scope/name", "node_modules/a-b.c_d~e", "node_modules/a/node_modules/b",
+                                 "node_modules/@s/n/node_modules/@t/m/node_modules/x", "node_modules/Legacy_Name"])
+def test_node_deps_accepts_plain_lock_key_chains(tmp_path, key):
+    assert check_lock(tmp_path, lock3(**{key: OK_ENTRY})) is None
+
+
+@pytest.mark.parametrize("name", ["../a", "a/b", ".bin", "", "a\n", "@s", "@s/"])
+def test_node_deps_refuses_a_v1_dependency_name_that_is_not_a_package_name(tmp_path, name):
+    prob = check_lock(tmp_path, {"lockfileVersion": 1, "dependencies": {name: OK_ENTRY}})
+    assert prob and prob[0] == "non-registry-dependency", (name, prob)
