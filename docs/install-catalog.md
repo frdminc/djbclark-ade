@@ -542,6 +542,28 @@ Pass `--ade` only with a durable checkout (`~/src/djbclark-ade`); never with a l
   `libexec` install argv. Opt-in privilege step:
   `--declarations PATH --run-install` (never puts secret values on argv).
 
+### Paseo host parity
+
+Run `ade-user-install host-parity --json` as the Paseo user to preview the shared
+user-level baseline. The macOS and NixOS provisioning adapters use the same
+command with `--apply`, the local canonical ADE checkout, and a PATH that
+includes `~/.local/bin`. GNU sed and coreutils must already be present. The
+installer checks the binary family before making a `gsed` or `gdate` alias.
+`--instructions` overrides the default
+`~/ops/site-public-djbclark/home-agents.md` source.
+
+The command links the home instructions, core ADE tools and transfer-related
+skills. It merges the canonical baseline into Claude and Codex hook settings
+and enables ADE's two native Pi extensions. Use `--claude-account pro` when
+preparing the configured Pro profile. Existing custom entries retain their
+settings. Profile collisions, unmanaged link destinations and invalid
+settings fail before apply. The JSON `changed` field reports actual writes.
+
+Verify the effective agent PATH through the daemon's own launch environment.
+Check and trust the Codex hooks in the native hook review, then verify with a
+fresh session. Provider sign-in, runtime restarts and daemon configurations
+are separate operations.
+
 ## E. Recorded recipes (2026-11-09)
 
 | id | apply path |

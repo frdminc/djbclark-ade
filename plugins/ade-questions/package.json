@@ -1,0 +1,11 @@
+{
+  "name": "@djbclark/paseo-plugin-ade-questions",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "test": "node --test --experimental-sqlite server/*.test.mjs shared/*.test.mjs client/*.test.mjs"
+  }
+}

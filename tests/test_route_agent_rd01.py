@@ -139,6 +139,7 @@ def test_old_json_keys_are_unchanged_and_the_new_key_is_additive():
         assert set(s) - OLD_KEYS == {
             "dispatch_warnings", "skipped", "barred", "model_note",
             "target_host", "target_server_id", "host_tier", "host_reason", "host_candidates_rejected",
+            "deferred",  # Dispatch consumers can tell when fleet load requires the slice to wait.
         }
         assert s["service"] and s["agent"] and s["model"] is not None and isinstance(s["why"], str)
 

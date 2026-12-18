@@ -25,7 +25,7 @@ import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, BinaryIO, Callable, Iterator
 
 STATE_VERSION = 1
 KEEP_EVIDENCE = 50                 # newest evidence entries kept per cause
@@ -41,6 +41,8 @@ DONE_MIN_AGE_S = 2 * 3600.0        # a `.done` with no `.done.ack` for at least 
 INCIDENT_MIN_AGE_S = 3600.0        # a load-watch incident unacknowledged for at least this long
 INCIDENT_MAX_AGE_S = 7 * DAY       # older ones are history, not a live problem
 PERMIT_MIN = 5                     # same kept-pending kind, within the window
+SILENT_SUCCESS_GRACE_S = 900
+COMPLETION_MTIME_SKEW_NS = 2 * 10**9  # coarse timestamps and a last report edit just after touch
 GHFAIL_MIN = 3                     # same `sub verb` failed, within the window
 CLOUD_UNACKED_MIN_AGE_S = 2 * 3600.0   # an unacked S9 cloud inbox message aged at least this long
 CLOUD_UNACKED_MAX_AGE_S = 7 * DAY      # older unacked cloud inbox rows are history, not a live wait
@@ -257,6 +259,7 @@ class Records:
     cloud_inbox: list[dict] = field(default_factory=list)     # {inbox_id, received_at, transport} (metadata only)
     sign_audits: list[dict] = field(default_factory=list)     # sign-audit/verify.jsonl rows (metadata only)
     statuses: list[SourceStatus] = field(default_factory=list)
+    completion_gaps: list[Evidence] = field(default_factory=list)
 
 
 def collect_cloud_inbox(home: Path, now: float, statuses: list[SourceStatus]) -> list[dict]:
@@ -470,6 +473,173 @@ def collect_reports(home: Path, now: float, window_s: float, statuses: list[Sour
     return reports, dones
 
 
+@contextlib.contextmanager
+def open_completion_file(path: Path) -> Iterator[BinaryIO]:
+    """Avoid following symlink claims or blocking on a non-regular artifact."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise OSError(errno.EINVAL, "not a regular file")
+        yield f
+
+
+def recent_completion(now: float, when: float, window_s: float) -> bool:
+    return SILENT_SUCCESS_GRACE_S <= now - when <= window_s
+
+
+def final_report(path: Path) -> bool:
+    with open_completion_file(path) as f:
+        first = f.readline(512).strip()
+        if first.lower().startswith(b"status: working"):
+            return False
+        if first.startswith(b"BLOCKED:"):
+            return True
+        # Reports can be large. Read both edges and discard any partial leading tail line.
+        offset = max(0, f.seek(0, os.SEEK_END) - 8192)
+        f.seek(max(0, offset - 1))
+        if offset and f.read(1) != b"\n":
+            f.readline()
+        lines = [line.strip() for line in f.read(8192).split(b"\n") if line.strip()]
+    return bool(lines and (lines[-1] == b"DONE" or
+                           (len(lines) >= 2 and lines[-2] == b"DONE" and lines[-1].startswith(b"AC_DONE:"))))
+
+
+def report_gap(kind: str, path: Path, event: str | int, when: float) -> Evidence:
+    return Evidence(f"silent-success:{kind}", f"completion:{short_hash(f'{path}|{event}', 16)}", when,
+                    f"claim lacks evidence ({kind}) report={path}")
+
+
+def record_completion_error(source: SourceStatus, exc: OSError) -> None:
+    source.state = "unreadable"
+    source.detail = errno.errorcode.get(exc.errno or 0, "OSError")
+    source.skipped_lines += 1
+
+
+def regular_mtime_ns(path: Path) -> int | None:
+    """A missing, rotated away, or non-regular marker is not evidence."""
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        return None
+    return st.st_mtime_ns if stat.S_ISREG(st.st_mode) else None
+
+
+def launch_marker_associations(home: Path, root: Path) -> dict[Path, Path]:
+    """Read explicit local marker associations even when no completion notice was sent."""
+    receipts = home / ".local/state/djbclark-ade/no-report/receipts"
+    if receipts.is_symlink() or receipts.parent.is_symlink() or not receipts.is_dir():
+        return {}
+
+    import ade_no_report as no_report
+
+    associations = {}
+    for path in sorted(receipts.glob("*.json")):
+        if not no_report.AGENT_ID_RE.fullmatch(path.stem):
+            continue
+        launch = no_report.load_receipt(path)
+        if launch is None:
+            continue
+        try:
+            report = Path(launch["report"]).relative_to(root.absolute())
+        except ValueError:
+            continue
+        marker = Path(launch["done"]).name
+        if len(report.parts) == 2 and ".." not in report.parts and marker not in ("", "..", report.name):
+            associations[root / report.with_name(marker)] = root / report
+    return associations
+
+
+def notice_has_marker(marker: Path, version: object, sent_ns: int) -> bool:
+    oldest = (version if type(version) is int and 0 < version < 2**63 else sent_ns) - COMPLETION_MTIME_SKEW_NS
+    current = regular_mtime_ns(marker)
+    if current is not None and current >= oldest:
+        return True
+
+    # A rotated marker must belong to this send's round. A newer current marker can arrive during the grace period.
+    prefix = marker.name + ".r"
+    for old in marker.parent.glob("*.r*"):
+        if old.name.startswith(prefix) and old.name[len(prefix):].isdigit():
+            mtime = regular_mtime_ns(old)
+            if mtime is not None and oldest <= mtime <= sent_ns + COMPLETION_MTIME_SKEW_NS:
+                return True
+    return False
+
+
+def collect_completion_gaps(home: Path, now: float, window_s: float, statuses: list[SourceStatus]) -> list[Evidence]:
+    root = home / ".local/state/agent-reports"
+    source = SourceStatus("agent-report-completion", str(root))
+    statuses.append(source)
+    gaps = []
+    try:
+        associations = launch_marker_associations(home, root)
+    except OSError as exc:
+        record_completion_error(source, exc)
+        associations = {}
+    journal = home / ".local/state/djbclark-ade/completion-notice/sent.jsonl"
+    receipts = read_jsonl("completion-notice-sent", journal, statuses)
+    for row in receipts:
+        relative, msg_id, sent_ns = row.get("report"), row.get("id"), row.get("time_ns")
+        if not isinstance(relative, str) or "\x00" in relative or not isinstance(msg_id, str) or not SAFE_ID_RE.fullmatch(msg_id):
+            continue
+        relative = Path(relative)
+        if relative.is_absolute() or len(relative.parts) != 2 or ".." in relative.parts:
+            continue
+        if type(sent_ns) is not int or not 0 < sent_ns < 2**63 or sent_ns / 1e9 > now + SKEW_S:
+            continue
+        report = root / relative
+        name = row.get("marker", report.name + ".done")
+        if not isinstance(name, str) or "\x00" in name or name in ("", ".", "..", report.name) or "/" in name:
+            continue
+        marker = report.with_name(name)
+        associations[marker] = report
+        if not recent_completion(now, sent_ns / 1e9, window_s):
+            continue
+        try:
+            if report.parent.is_symlink():
+                continue
+            if notice_has_marker(marker, row.get("report_mtime_ns"), sent_ns):
+                continue
+            gaps.append(report_gap("notice-without-done", report, msg_id, sent_ns / 1e9))
+        except OSError as exc:
+            record_completion_error(source, exc)
+
+    try:
+        for marker in sorted(set(root.glob("*/*-report.md.done")) | associations.keys()):
+            if marker.parent.is_symlink():
+                continue
+            try:
+                mtime_ns = regular_mtime_ns(marker)
+                if mtime_ns is None:
+                    continue
+                when = mtime_ns / 1e9
+                if not recent_completion(now, when, window_s):
+                    continue
+                try:
+                    with open_completion_file(marker) as f:
+                        if f.read(10) == b"NO-REPORT:":
+                            continue
+                except OSError as exc:
+                    if exc.errno in (errno.ELOOP, errno.EINVAL):
+                        continue  # an entry was replaced with a non-regular artifact during the scan
+                    raise
+                report = associations.get(marker, marker.with_suffix(""))
+                try:
+                    final = final_report(report)
+                except FileNotFoundError:
+                    final = False
+                if not final:
+                    gaps.append(report_gap("done-without-final-report", report, mtime_ns, when))
+            except FileNotFoundError:
+                continue  # a retask can rotate a marker while the scan is in progress
+            except OSError as exc:
+                record_completion_error(source, exc)
+        if source.state == "ok" and not root.exists():
+            source.state = "absent"
+    except OSError as exc:
+        record_completion_error(source, exc)
+    return gaps
+
+
 def load_records(home: Path, now: float, window_s: float) -> Records:
     rec = Records()
     st = rec.statuses
@@ -483,6 +653,7 @@ def load_records(home: Path, now: float, window_s: float) -> Records:
     rec.ghwrites = read_jsonl("gh-audit-writes", ade / "gh-audit/writes.jsonl", st)
     rec.cloud_inbox = collect_cloud_inbox(home, now, st)
     rec.sign_audits = collect_sign_audits(home, st)
+    rec.completion_gaps = collect_completion_gaps(home, now, window_s, st)
     return rec
 
 
@@ -599,6 +770,21 @@ def detect_gh_write_failed_repeat(records: Records, now: float, window_s: float 
     return [ev for grp in _group(items).values() if len(grp) >= GHFAIL_MIN for ev in grp]
 
 
+def detect_silent_success(records: Records, now: float, window_s: float = DAY) -> list[Evidence]:
+    """Find starts without a terminal audit row and unsupported completion claims."""
+    closed = {r["id"] for r in records.ghwrites if r.get("state") in ("done", "failed") and isinstance(r.get("id"), str)}
+    out = list(records.completion_gaps)
+    for row in records.ghwrites:
+        wid = row.get("id")
+        if row.get("state") != "started" or not isinstance(wid, str) or not SAFE_ID_RE.fullmatch(wid) or wid in closed:
+            continue
+        when = parse_time(row.get("time"))
+        if when is not None and recent_completion(now, when, window_s):
+            out.append(Evidence("silent-success:gh-write-unpaired-started", f"ghwrite:{wid}", when,
+                                f"claim lacks evidence (gh-write-unpaired-started) id={wid}"))
+    return out
+
+
 def detect_cloud_inbox_unacked(records: Records, now: float) -> list[Evidence]:
     """An unacknowledged S9 cloud inbox message aged CLOUD_UNACKED_MIN_AGE_S..CLOUD_UNACKED_MAX_AGE_S -> `cloud-inbox-unacked`."""
     out: list[Evidence] = []
@@ -670,10 +856,11 @@ DETECTORS: tuple[tuple[str, Callable[..., list[Evidence]]], ...] = (
     ("incident-lingers", detect_incident_lingers),
     ("permit-kept-repeat", detect_permit_kept_repeat),
     ("gh-write-failed-repeat", detect_gh_write_failed_repeat),
+    ("silent-success", detect_silent_success),
     ("cloud-inbox-unacked", detect_cloud_inbox_unacked),
     ("sign-verify-failed-repeat", detect_sign_verify_failed_repeat),
 )
-WINDOWED = {"stall-repeat", "permit-kept-repeat", "gh-write-failed-repeat", "sign-verify-failed-repeat"}     # take --since; the others have their own fixed windows
+WINDOWED = {"stall-repeat", "permit-kept-repeat", "gh-write-failed-repeat", "sign-verify-failed-repeat", "silent-success"}     # take --since; the others have their own fixed windows
 
 
 def run_detectors(records: Records, now: float, window_s: float) -> list[Evidence]:

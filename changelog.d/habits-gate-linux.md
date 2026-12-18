@@ -1,0 +1,3 @@
+### Fixed
+
+- **Bash habits gate applies its BSD-vs-GNU rules only on macOS (`claude/hooks/bash_habits_gate.py`)**: On a Linux host (GNU userland) the gate no longer denies valid GNU commands such as `stat -c '%y %n' FILE` or `ls -la --time-style=+%H:%M:%S FILE` with a "use gstat (brew)" message, and no longer rewrites or denies bare `sed` (rule 1) or rewrites a GNU-only option to a `g` twin that does not exist there (rule 3). One helper, `_bsd_userland()` (`sys.platform == "darwin"`), decides it, overridable with `BASH_HABITS_PLATFORM=darwin|linux` (tests); the zsh, pipe-status, `paseo send`, heredoc, `gh` and recursive-grep rules are unchanged on every platform. (#1508)

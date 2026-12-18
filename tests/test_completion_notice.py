@@ -1,12 +1,15 @@
 """bin/completion-notice: required push-on-completion message shape and paseo-send argv (no relay)."""
 from __future__ import annotations
 
+import hashlib
 import importlib.machinery
 import importlib.util
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
@@ -1157,3 +1160,164 @@ def test_lead_ack_post_ack_inspect_failure_fails_closed(tmp_path):
 
 
 
+
+
+@pytest.mark.parametrize(("status", "enrolled", "transport_rc", "expected_rc", "recorded"), [
+    ("queued", False, 5, 5, True),
+    ("sent", False, 0, 0, True),
+    ("completed", False, 0, 0, True),
+    ("rejected", False, 1, 1, False),
+    ("broker-accepted", True, 0, 0, True),
+    ("local-buffered", True, 0, 5, False),
+])
+def test_send_records_receipt_only_after_transport_acceptance(
+    tmp_path, monkeypatch, status, enrolled, transport_rc, expected_rc, recorded,
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    report = tmp_path / ".local/state/agent-reports/lead/slice-report.md"
+    report.parent.mkdir(parents=True)
+    report.write_text("Private report body\nDONE\n")
+    message_id = "report:round/2"
+    result = {"status": status, "msg_id": message_id}
+    monkeypatch.setattr(mod._coord(), "notice", lambda *a, **kw: result if enrolled else None)
+    monkeypatch.setattr(mod, "run_send", lambda argv: (transport_rc, json.dumps(result), ""))
+    args = ["--send", "--requester", REQUESTER, "--title", "Private title", "--status", "DONE",
+            "--sender", SENDER, "--report", str(report), "--msg-id", message_id]
+    assert mod.main(args) == expected_rc
+    audit = tmp_path / ".local/state/djbclark-ade/completion-notice/sent.jsonl"
+    assert audit.exists() == recorded
+    if recorded:
+        row = json.loads(audit.read_text())
+        assert set(row) == {"time_ns", "id", "report", "marker", "report_mtime_ns"}
+        assert row["id"] == hashlib.sha256(message_id.encode()).hexdigest()[:24]
+        assert row["report"] == "lead/slice-report.md"
+        assert row["marker"] == "slice-report.md.done"
+        assert row["report_mtime_ns"] == report.stat().st_mtime_ns
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_send_receipt_records_custom_marker(tmp_path, monkeypatch, explicit):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("ADE_NO_REPORT_DIR", raising=False)
+    report = tmp_path / ".local/state/agent-reports/lead/slice-report.md"
+    report.parent.mkdir(parents=True)
+    marker = report.with_name("slice.finished")
+    if not explicit:
+        no_report = mod._load_sibling("ade_no_report")
+        no_report.write_receipt(agent_id=SENDER, lead=REQUESTER, cwd=str(tmp_path), report=str(report),
+                                done=str(marker), stub=None)
+    monkeypatch.setattr(mod._coord(), "notice", lambda *a, **kw: None)
+    monkeypatch.setattr(mod, "run_send", lambda argv: (0, '{"status":"sent"}', ""))
+    args = ["--send", "--requester", REQUESTER, "--title", "Slice", "--status", "DONE",
+            "--sender", SENDER, "--report", str(report)]
+    if explicit:
+        args += ["--done", str(marker)]
+    assert mod.main(args) == 0
+    row = json.loads((tmp_path / ".local/state/djbclark-ade/completion-notice/sent.jsonl").read_text())
+    assert row["marker"] == marker.name
+
+
+@pytest.mark.parametrize(("failure", "status", "transport_rc", "expected_rc"), [
+    ("home", "sent", 0, 0),
+    ("home", "queued", 5, 5),
+    ("import", "sent", 0, 0),
+    ("syntax", "queued", 5, 5),
+    ("file_none", "sent", 0, 0),
+    ("launch_lookup", "queued", 5, 5),
+    ("missing_msg_id", "broker-accepted", 0, 0),
+    ("wrong_msg_id_type", "broker-accepted", 0, 0),
+    ("write", "queued", 5, 5),
+])
+def test_receipt_failures_preserve_transport_stdout_and_exit(
+    tmp_path, monkeypatch, capsys, failure, status, transport_rc, expected_rc,
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("ADE_NO_REPORT_DIR", raising=False)
+    report = tmp_path / ".local/state/agent-reports/lead/slice-report.md"
+    report.parent.mkdir(parents=True)
+    report.write_text("DONE\n")
+    enrolled = None
+    if status == "broker-accepted":
+        enrolled = {"status": status}
+        if failure == "wrong_msg_id_type":
+            enrolled["msg_id"] = 42
+    monkeypatch.setattr(mod, "_coord", lambda: SimpleNamespace(notice=lambda *a, **kw: enrolled, CoordinationError=RuntimeError))
+    monkeypatch.setattr(mod, "run_send", lambda argv: (transport_rc, json.dumps({"status": status}), ""))
+    args = ["--send", "--requester", REQUESTER, "--title", "Slice", "--status", "DONE",
+            "--sender", SENDER, "--report", str(report), "--msg-id", TEST_MSG_ID]
+
+    with monkeypatch.context() as no_audit:
+        no_audit.setattr(mod, "record_sent_notice", lambda *a: None)
+        assert mod.main(args) == expected_rc
+        expected = capsys.readouterr().out
+
+    def raise_error(error):
+        def fail(*a, **kw):
+            raise error
+        return fail
+
+    with monkeypatch.context() as fault:
+        if failure == "home":
+            fault.setattr(Path, "home", raise_error(RuntimeError("HOME unavailable")))
+        elif failure in {"import", "syntax"}:
+            kind = ImportError if failure == "import" else SyntaxError
+            fault.setattr(mod, "_load_sibling", raise_error(kind("launch module unavailable")))
+        elif failure == "file_none":
+            cached = ModuleType("ade_no_report")
+            cached.__file__ = None
+            fault.setitem(sys.modules, "ade_no_report", cached)
+        elif failure == "launch_lookup":
+            no_report = mod._load_sibling("ade_no_report")
+            fault.setattr(no_report, "receipt_path", raise_error(no_report.NoReportError("lookup failed")))
+        elif failure == "write":
+            fault.setattr(mod.os, "write", raise_error(OSError("journal write failed")))
+        assert mod.main(args) == expected_rc
+    assert capsys.readouterr().out == expected
+    if failure in {"file_none", "missing_msg_id", "wrong_msg_id_type"}:
+        audit = tmp_path / ".local/state/djbclark-ade/completion-notice/sent.jsonl"
+        assert json.loads(audit.read_text())["report"] == "lead/slice-report.md"
+
+
+@pytest.mark.parametrize("report_arg", [None, "~/.local/state/agent-reports/lead/slice-report.md"])
+def test_pr_only_and_tilde_notices_capture_local_receipts(tmp_path, monkeypatch, report_arg):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("ADE_NO_REPORT_DIR", raising=False)
+    report = tmp_path / ".local/state/agent-reports/lead/slice-report.md"
+    report.parent.mkdir(parents=True)
+    if report_arg is None:
+        mod._load_sibling("ade_no_report").write_receipt(
+            agent_id=SENDER, lead=REQUESTER, cwd=str(tmp_path), report=str(report),
+            done=str(report.with_name("custom.finished")), stub=None,
+        )
+    report.write_text("DONE\n")
+    monkeypatch.setattr(mod._coord(), "notice", lambda *a, **kw: None)
+    monkeypatch.setattr(mod, "run_send", lambda argv: (0, '{"status":"sent"}', ""))
+    args = ["--send", "--requester", REQUESTER, "--title", "Slice", "--pr", "https://github.com/example/repo/pull/42",
+            "--sender", SENDER, "--msg-id", TEST_MSG_ID]
+    if report_arg is not None:
+        args += ["--report", report_arg]
+    assert mod.main(args) == 0
+    row = json.loads((tmp_path / ".local/state/djbclark-ade/completion-notice/sent.jsonl").read_text())
+    assert row["report"] == "lead/slice-report.md"
+    assert row["marker"] == ("custom.finished" if report_arg is None else "slice-report.md.done")
+
+
+@pytest.mark.parametrize("preexisting", [False, True])
+def test_receipt_writer_sets_private_mode_only_on_new_directories(tmp_path, monkeypatch, preexisting):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    report = tmp_path / ".local/state/agent-reports/lead/slice-report.md"
+    report.parent.mkdir(parents=True)
+    report.write_text("DONE\n")
+    state = tmp_path / ".local/state/djbclark-ade"
+    if preexisting:
+        state.mkdir()
+        state.chmod(0o755)
+    old_umask = os.umask(0o022)
+    try:
+        mod.record_sent_notice(str(report), TEST_MSG_ID, SENDER, str(report) + ".done")
+    finally:
+        os.umask(old_umask)
+    journal = state / "completion-notice/sent.jsonl"
+    assert state.stat().st_mode & 0o777 == (0o755 if preexisting else 0o700)
+    assert journal.parent.stat().st_mode & 0o777 == 0o700
+    assert journal.stat().st_mode & 0o777 == 0o600

@@ -48,8 +48,8 @@ Probed live from `bigmac` on 2026-12-06:
 | Host | OS / Arch | CPU / RAM | Paseo Daemon (`serverId`, ver) | Available Paseo Providers | `djbclark-ade` / `load-watch` / `bgrun` | NATS (`ade-coord`) | Outbound SSH |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | **`bigmac`** | macOS arm64 | 10 cores / 64 GiB | `srv_3QHQeiJniWBD`, `0.19.1` | `claude`, `codex`, `pi`, `antigravity`, `cursor`, `hermes`, `herdr-*`, `claude-mcp-chrome-devtools` | All present; `load-watch` launchd 20 s sampler active | Enrolled (`enrollment.json` present) | `mac` OK, `vps-hub` OK |
-| **`mac`** | macOS arm64 | 8 cores / 16 GiB | `srv_Tx7RCZhoP1fs`, `0.19.1` | `claude`, `codex`, `pi`, `grok`, `herdr-omp` (`antigravity` unavailable, `cursor` error) | `djbclark-ade`, `load-watch` present; `bgrun` via site checkout | Not yet enrolled *(Phase 1 prereq)* | `bigmac` OK, `vps-hub` OK |
-| **`vps-hub`** | NixOS Linux x86_64 | 8 cores / 24 GiB (`agents.slice` `MemoryMax=18G`) | `srv_N-kMZYxz7uv1`, `0.19.2` | `claude`, `codex`, `pi`, `antigravity`, `hermes`, `grok`, `claude-mcp-chrome-devtools` (`cursor` error) | `djbclark-ade` + `bgrun` present; `load-watch` not yet in `~/.local/bin` or systemd timer *(Phase 1 prereq)* | Enrolled (`enrollment.json` present) | `bigmac` FAIL, `mac` FAIL (asymmetric boundary) |
+| **`mac`** | macOS arm64 | 8 cores / 16 GiB | `srv_Tx7RCZhoP1fs`, `0.21.1` fork 13 (2026-12-17) | `claude`, `codex`, `pi`, `grok`, `herdr-omp` (`antigravity` unavailable, `cursor` error) | `djbclark-ade`, `load-watch` present; `bgrun` via site checkout | Not yet enrolled *(Phase 1 prereq)* | `bigmac` OK, `vps-hub` OK |
+| **`vps-hub`** | NixOS Linux x86_64 | 8 cores / 24 GiB (`agents.slice` `MemoryMax=18G`) | `srv_N-kMZYxz7uv1`, `0.21.1` fork 13 (2026-12-17) | `claude`, `codex`, `pi`, `antigravity`, `hermes`, `grok`, `claude-mcp-chrome-devtools` (`cursor` error) | `djbclark-ade` + `bgrun` present; `load-watch` not yet in `~/.local/bin` or systemd timer *(Phase 1 prereq)* | Enrolled (`enrollment.json` present) | `bigmac` FAIL, `mac` FAIL (asymmetric boundary) |
 | **`dann`** *(excluded)* | Linux x86_64 | 6 cores / 12 GiB | `srv_DIviLykMZPIM`, `0.18.1` | `opencode` only | No `djbclark-ade` | Not enrolled | n/a |
 
 ### Key architectural consequences of the live topology
@@ -217,9 +217,9 @@ Stored in `ade.fleet.v1.interactive` and mirrored locally at `~/.local/state/djb
 
 | Knob | Interactive Mac (`host == interactive_host`) | Headless Mac (`host != interactive_host`) | Headless Linux (`vps-hub`) |
 | --- | --- | --- | --- |
-| `LW_ADMIT_PER_CORE` | `2.5` (keeps UI responsive) | `5.0` (`bigmac` 64G: `6.0`) | `5.0` |
-| `LW_BOOST_PER_CORE` *(calm boost cap)* | **`2.5`** (prevents 10-min calm boost from overriding `2.5` back to `5.0`) | `5.0` (`bigmac` 64G: `6.0`) | `5.0` |
-| `LW_LOAD_PER_CORE` (steer) | `3.5` | `6.0` | `6.0` |
+| `LW_ADMIT_PER_CORE` | `2.5` (keeps UI responsive) | `2.0` (`bigmac` 64G: `6.0`; lowered from `5.0` 2026-12-13) | `2.0` (lowered from `5.0` 2026-12-13) |
+| `LW_BOOST_PER_CORE` *(calm boost cap)* | **`2.5`** (prevents 10-min calm boost from overriding `2.5` back to `5.0`) | `2.0` (`bigmac` 64G: `6.0`) | `2.0` |
+| `LW_LOAD_PER_CORE` (steer) | `3.5` | `3.0` (`bigmac` 64G: `6.0`) | `3.0` |
 | `LW_MAX_AGENTS` | `bigmac`: `6`, `mac`: `4` | `bigmac`: `20`, `mac`: `10` | `14` |
 | `LW_MIN_FREE_MB` | `bigmac`: `2048`, `mac`: `1024` | `bigmac`: `980`, `mac`: `420` | `min(host_avail_mb, slice_avail_mb) >= 2048` (cgroup v2 `memory.max - (memory.current - inactive_file)`, corroborated by PSI `memory.pressure` `full avg10`) |
 | `LW_MAX_COMPRESSOR_S` | `15000` | `30000` | n/a (Linux) |
@@ -228,7 +228,13 @@ Stored in `ade.fleet.v1.interactive` and mirrored locally at `~/.local/state/djb
 | `bgrun` `BG_CPUS` | `2` | `bigmac`: `4`, `mac`: `3` | `4` |
 | `bgrun` `BG_TEST_SLOTS` | `1` | `bigmac`: `3`, `mac`: `2` | `2` |
 | `bgrun` `BG_GRADLE_SLOTS` | `1` (machine-wide invariant) | `1` (machine-wide invariant) | `1` (machine-wide invariant) |
-| `bgrun` `BG_MAX_LOAD_PER_CORE` | `2.5` | `5.0` | `5.0` |
+| `bgrun` `BG_MAX_LOAD_PER_CORE` | `2.5` | `2.0` (profile value; `bgrun` still defaults `5.0` until site-public passes it) | `2.0` (same) |
+
+**Headless load ceiling (2026-12-13).** A headless host also runs a Paseo daemon. On 2026-12-13 the 8-core Linux host sat at load 18-37 (2.25-4.6/core) under the old `5.0`/core line (load 40 admitted); the daemon's event loop stalled (36.6 s) and 30 s RPCs timed out. `2.0`/core is load 16 on 8 cores, below the observed stall point, and the calm boost is capped at the same line so it cannot lift it again. The beacon's `admit_workers_ok` and `admit_builds_ok` both read this line, so the worker router (`ade_fleet_router`) and the build offloader (`bg-fleet-offload`, which skips a host whose `admit_builds_ok` is false) stop sending work there together. A host that needs a different line sets `admit_per_core_headless` / `boost_per_core_headless` on its `[[fleet.host]]` row of the site overlay. The `>= 64 GB` headless-macOS line (`6.0`) is a separate, older choice and was left alone.
+
+The headless steer threshold is the greater of the profile default and the host's resolved admission threshold. Explicit `LW_*` environment values still take precedence.
+
+**Overflow and refusal.** A host whose beacon refuses for `load` is rejected by `filter_candidate_hosts`; work goes to the next eligible host. When nothing else is eligible and the caller's own host is over its line too (the usual case for a Linux caller, which has no remote transport in Phase 1), `select_host_for_slice` returns `deferred=True` (`host_tier = "deferred"`, `host_reason = all_hosts_over_load_ceiling_defer(...)`) instead of the local fallback. `route_agent.py plan` adds a `DEFER, do not launch yet` line to that slice's `dispatch_warnings` (which blocks the dispatch) and `"deferred": true` to its JSON; the lead queues the slice and re-plans when `ade-fleet status` shows a host under its line. A pinned `--host local`, a non-load refusal (memory, agent cap), and the slices `route_agent.py` pins local itself (frontier without the NATS ledger, a bare `paseo run` template) still fall back locally as before; `bin/ade_lead_of.py` does not read `deferred` either. The check reads the last beacon, so a stalled `load-watch` that last published `load` keeps deferring until it publishes again.
 
 **Cross-host `load-watch` incident notifications on headless hosts:**
 - `load-watch` on `vps-hub` and `mac` still steers blamed local agents directly on its own daemon.
@@ -394,7 +400,7 @@ bgrun <CMD...>
 ## VII. How This Covers All Other Projects
 
 1. **Zero-touch adoption for all repos using ADE:**
-   - Every repo lead already calls `~/src/djbclark-ade/bin/route_agent.py plan` + `bin/ade-worker-run` (`skills/fan-out` §3) and `~/ops/site-private-djbclark/bin/bgrun` (`~/AGENTS.md` item 34).
+   - Every repo lead already calls `~/src/djbclark-ade/bin/route_agent.py plan` + `bin/ade-worker-run` (`skills/fan-out` §3) and `~/.local/bin/bgrun` (`~/AGENTS.md` item 34).
    - Once Phase 1 passes canary verification on `djbclark-ade` and flips `fleet.enabled = true`, **every project (`tendcf`, `plektra`, `cfengine-all`, `site-public-djbclark`, `paseo`, `techno-euphora`, `stayturgid`, etc.) automatically distributes workers and eligible local builds**.
 2. **Docs, skill, and lead heads-up (at Phase 1C cutover):**
    - Update `skills/fan-out/SKILL.md` (document `--host`, `--os`, `--local-only`, `.remote.json`, and cross-host `--lead-ack`).
@@ -445,7 +451,7 @@ bgrun <CMD...>
 1. **`vps-hub`:**
    - Provision `ADE_FLEET_HEALTH_V1` and `ADE_FLEET_STATE_V1` JetStream streams on the NATS broker (`ade.fleet.v1.*`, disjoint from `ADE_COORD_V1`).
    - Symlink `~/src/djbclark-ade/bin/load-watch` → `~/.local/bin/load-watch` and install systemd user timer (`load-watch install --backend systemd`, 20 s sampler publishing `beacon.json` via `coord.sock`).
-   - Symlink `~/ops/site-private-djbclark/bin/bgrun` → `~/.local/bin/bgrun` (verify Linux `flock` mode) and confirm `ade-yolo` plugin is running.
+   - Ensure `~/.local/bin/bgrun` exists, as a symlink to the site's real `bin/bgrun` (verify Linux `flock` mode) and confirm `ade-yolo` plugin is running.
 2. **`mac`:**
    - Enroll `mac` in NATS `ade-coord` (required for shared Phase-1B frontier ledger + real-time beacons/interactive state).
    - Verify `~/.local/bin/bgrun`, `load-watch` launchd job, and `ade-yolo` plugin are active.
@@ -560,7 +566,7 @@ Preserves the asymmetric SSH boundary (`vps-hub` receives **zero** SSH keys into
 
 1. **Scoring formula (Phase 2A shipped in [#1420](https://github.com/djbclark/djbclark-ade/pull/1420), incorporating `HIGH-2` fixes):**
    - `free_ratio * 2.0 + load_headroom * 1.0 + mem_headroom * 1.0 + warm_repo_bonus + affinity_bonus - pressure_penalty` (unclamped — no `max(0.0, score)` floor so heavily penalized hosts rank below `0.0` instead of tying alphabetically onto `bigmac`), where:
-     - `load_headroom = clamp((load_limit - lpc) / load_limit, 0, 1)` normalized by the host's active `admit_per_core` (`2.5` interactive, `6.0` headless `>= 32 GiB` macOS, `5.0` otherwise).
+     - `load_headroom = clamp((load_limit - lpc) / load_limit, 0, 1)` normalized by the host's active `admit_per_core` (`2.5` interactive, `6.0` headless `>= 32 GiB` macOS, `2.0` otherwise).
      - `mem_headroom = 0.4 * (eff_avail / eff_total) + 0.6 * min(1.0, eff_avail / 16384 MiB)` checking `beacon.get("mem_avail_mb") is not None` (never masking host OOM `0.0` with `slice_avail`).
      - `pressure_penalty` (capped at `0.75`): linear ramps on macOS `compressor_churn_pages_s` (`5k..30k → 0.35`), `pageins_s` (`1k..4k → 0.25`), `swapins_s` (`50..300 → 0.25`), and Linux `slice_psi_full_avg10` (`5..50 → 0.50`).
      - `warm_repo_bonus = +0.20` (tie-breaker that avoids sticky dogpiling) when canonical repo identity (`override_repo_of(args)` in `bin/route_agent.py`, resolving linked worktrees like `tendcf-feature-wt` → `tendcf` and omitted `--cwd`) matches `beacon["warm_repos"]` (populated by `scan_warm_repos()`, mtime-prioritized up to `256` slugs, non-symlink 1-level scan of `repo_roots`, excluding `*-wt`).
