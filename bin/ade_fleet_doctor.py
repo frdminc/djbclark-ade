@@ -274,7 +274,7 @@ def fresh(beacon, host, config, now):
 
 
 def systemd_properties(unit, *keys):
-    proc = run(["systemctl", "--user", "show", unit, *[f"--property={key}" for key in keys]])
+    proc = run(["systemctl", "--user", "show", "--all", unit, *[f"--property={key}" for key in keys]])
     return ade_sched.parse_systemd_show(proc.stdout) if proc.returncode == 0 else {}
 
 
