@@ -54,7 +54,7 @@ draft of this tool did that and wrongly passed on fork 13). A case that cannot s
 **Delivered** means the case's nonce is in the agent's timeline (`paseo logs`) and no `paseo agent queue` item still carries it. Cases `b`,
 `e` and `f` (the promotion cases) also need **`promoted: true`**: the item reached the long turn while it was still running, shown by the turn
 carrying on after the item (a further `sleep` tool call, or the turn's own `long-done <marker>` assistant reply, later in the timeline than the
-item; the prompt quotes `long-done`, so only an assistant message counts). Look-out time is 100 s after delivery. The **mechanism** is `soft_steer`
+item; the prompt quotes `long-done`, so only an assistant message counts). The look-out time is 80 s after delivery (`CONTINUE_S`). The **mechanism** is `soft_steer`
 (the agent `canSteer`) or `doorbell` only for a promoted item; an item that arrived after the long turn had ended (the model batched the sleeps,
 gave up, hit a tool error) is an `idle_drain`, the case fails with "no promotion shown" (`promoted: false`, `delivered: true`), and so does a long
 turn that never ran as designed; an undelivered item is `none`. This keeps a host without Class 3 or cross-host promotion from passing `e`/`f`
@@ -70,7 +70,7 @@ Written atomically with mode 0600 to `~/.local/state/djbclark-ade/uparrow-smoke/
  "cases": [{"id", "kind", "nonce", "sent_at", "delivered_at", "delivered": true|false|null, "mechanism", "promoted" (b/e/f only), "wait_s", "detail",
             "skipped", "receipt": {"status", "extra"}}],
  "failed": ["c", "d"], "queue_age": {"ok", "held_idle", "stuck_idle", "findings", "scratch_held_or_stuck", "agents"},
- "cleanup": [{"role", "agent", "workspace", "agent_archived", "workspace_archived"}],
+ "cleanup": [{"role", "agent", "workspace", "scratch_dir", "agent_archived", "workspace_archived"}],
  "result": "pass" | "fail" | "error", "exit": 0|1|3, "error": "..."}
 ```
 
@@ -100,8 +100,8 @@ A rollout gate should require `exit == 0`, `daemon.systemMessageOrigin == true`,
   un-archives, so such a send stays a human-style send.
   A marked send runs as a child process (so the one refusal can be retried): signals to the shim go on to the child, a child killed by a
   signal exits `128 + signal`, and stderr streams through. A send that already carries `PASEO_SEND_ORIGIN` gets the same retry; an archived
-  resume drops a preset one; a `--prompt-file` that is not a regular file (`/dev/stdin`, `<(...)`) is never marked, since a retry could not
-  re-read it.
+  resume drops a preset one; a `--prompt-file` that is not a regular file (`/dev/stdin`, `<(...)`) is never marked by the shim, since a retry could not
+  re-read it (a preset origin still applies, with no retry).
 - CLI: `ade_send_origin.py value LABEL [--host H]` prints the label only when supported (for shell callers); `status [--host H]` prints JSON.
 
 Senders migrated (each passes `env=origin_env_for_argv("ade:<tool>", argv, env)` or the bash equivalent): `ade-revive` (`ade:revive`),

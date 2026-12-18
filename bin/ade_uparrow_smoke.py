@@ -14,12 +14,14 @@ Cases (id, kind):
   f cross_host             a cross-host peer item, only with `--peer-host URL`
 
 Delivered means: the case's nonce shows in the agent's timeline AND no queue item still carries it. Mechanism: `idle_drain`
-(delivered while the agent was not running), `soft_steer` (delivered while it was running and could steer), `doorbell`
-(delivered while it was running and cannot steer: ADE's PostToolUse doorbell path), `none` (not delivered).
+(delivered after the agent went idle, or, for b/e/f, after the long turn had ended: no promotion shown), `soft_steer` (reached the
+running long turn, which then carried on; the agent could steer), `doorbell` (the same, but it cannot steer: ADE's PostToolUse
+doorbell path), `none` (not delivered). The promotion cases b/e/f also need `promoted: true` (a further `sleep` tool call or the
+turn's own `long-done` reply after the item), else they fail.
 
 Receipt: schema `ade.uparrow-smoke.receipt/v1`, written atomically (0600) under ~/.local/state/djbclark-ade/uparrow-smoke/.
 It ends with a read-only `ade-queue-age` scan of the host that must show 0 held-idle and 0 stuck-idle.
-Exit 0 everything delivered and the scan clean; 1 something was not delivered or the scan found held-idle/stuck-idle;
+Exit 0 everything delivered (and promoted, for b/e/f) and the scan clean; 1 something was not delivered or the scan found held-idle/stuck-idle;
 2 usage error; 3 the daemon is unreadable or the scratch agent could not start (fail closed).
 The scratch agent, its sender twin and their workspaces are always archived, even on failure and on SIGTERM/SIGHUP/SIGINT
 (SIGKILL cannot be caught); a cleanup that fails turns a pass into exit 1.
@@ -654,7 +656,7 @@ def main(argv: Sequence[str] | None = None, *, runner: Runner = default_runner, 
     else:
         print(f"ade-uparrow-smoke: {receipt['result']} on {receipt['host']} (exit {code}); receipt {path}")
         for c in receipt["cases"]:
-            state = "skipped" if c.get("skipped") else ("delivered" if c["delivered"] else "NOT DELIVERED")
+            state = "skipped" if c.get("skipped") else ("NOT DELIVERED" if not c["delivered"] else "NOT PROMOTED" if c.get("promoted") is False else "delivered")
             print(f"  {c['id']} {c['kind']}: {state} via {c['mechanism']} {c.get('detail', '')}".rstrip())
         qa = receipt["queue_age"]
         print(f"  queue-age: held-idle={qa.get('held_idle')} stuck-idle={qa.get('stuck_idle')} {qa.get('error', '')}".rstrip())

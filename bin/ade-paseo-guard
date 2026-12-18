@@ -153,15 +153,18 @@ def run_marked(real: str, args: list[str], env: dict) -> tuple[int, str]:
     import signal  # noqa: PLC0415
     import threading  # noqa: PLC0415
 
-    proc = subprocess.Popen([real, *args], env=env, stderr=subprocess.PIPE, text=True)  # noqa: S603
+    proc = subprocess.Popen([real, *args], env=env, stderr=subprocess.PIPE, encoding="utf-8", errors="replace")  # noqa: S603
     kept: list[str] = []
 
     def pump() -> None:
         for line in proc.stderr:  # type: ignore[union-attr]
             kept.append(line)
             if ORIGIN_UNSUPPORTED_MSG not in line:  # that one error is answered by the retry, not shown
-                sys.stderr.write(line)
-                sys.stderr.flush()
+                try:
+                    sys.stderr.write(line)
+                    sys.stderr.flush()
+                except OSError:  # the caller closed its stderr: keep draining, or a chatty child would block on a full pipe
+                    pass
 
     reader = threading.Thread(target=pump, daemon=True)
     reader.start()
