@@ -916,15 +916,18 @@ def stopped_apps(ops):
     return sorted(out, key=lambda r: r["pid"])
 
 
-def thaw_stopped_apps(ops, recs):
-    """SIGCONT the listed processes after the same identity check. Returns the pids resumed."""
+def thaw_stopped_apps(ops, recs, failed=None):
+    """SIGCONT the listed processes after the same identity check. Returns the pids resumed. A pid whose identity could not be read (ps
+    failed or timed out) or whose signal failed (EPERM) is neither resumed nor proven gone: it is appended to `failed` (when given) and no
+    signal goes to it. A gone or replaced pid (a mismatch) is settled, not a failure."""
     sent = []
     for rec in recs:
         try:
             if _signal_one(ops, rec, signal.SIGCONT) in ("sent", "sent-exe-changed"):
                 sent.append(rec["pid"])
         except OSError:
-            pass
+            if failed is not None:
+                failed.append(rec["pid"])
     return sent
 
 
@@ -1101,7 +1104,13 @@ def cmd_thaw(a, state_dir):
             if not a.yes and (not sys.stdin.isatty() or input("Resume all of these? Type yes: ").strip() != "yes"):
                 print("gui-hog: not confirmed; nothing sent", file=sys.stderr)
                 return REFUSED
-            print(json.dumps({"ok": True, "resumed": thaw_stopped_apps(ops, recs)}))
+            failed = []
+            resumed = thaw_stopped_apps(ops, recs, failed)
+            if failed:   # ids only: a pid that was neither resumed nor proven gone may still be stopped
+                print(json.dumps({"ok": False, "code": REFUSED, "reason": "could not verify or resume pids " + ",".join(map(str, failed)),
+                                  "resumed": resumed, "unfinished": failed}))
+                return REFUSED
+            print(json.dumps({"ok": True, "resumed": resumed}))
             return OK
         done, left = thaw_all(state_dir, by=a.by)
     except Refusal as r:

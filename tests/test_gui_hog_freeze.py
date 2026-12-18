@@ -1353,6 +1353,30 @@ def test_cmd_thaw_stopped_apps_catches_ps_info_failure(world, monkeypatch, capsy
     assert out["ok"] is False and out["code"] == gf.REFUSED and "ps timed out" in out["reason"]
 
 
+def test_cmd_thaw_stopped_apps_refuses_when_identity_read_fails_after_the_listing(world, monkeypatch, capsys):
+    import argparse
+    world.ops.procs[5002]["state"] = "T"
+    real_info, calls = world.ops.info, []
+
+    def info(pids):   # the listing's read works; the per-process identity read before each SIGCONT fails
+        calls.append(list(pids))
+        if len(calls) > 1:
+            raise OSError("ps timed out")
+        return real_info(pids)
+
+    monkeypatch.setattr(world.ops, "info", info)
+    monkeypatch.setattr(gf, "Ops", lambda *a, **k: world.ops)
+    a = argparse.Namespace(due=False, all=True, stale=False, stopped_apps=True, yes=True, by="cli")
+    rc = gf.cmd_thaw(a, world.state)
+    io = capsys.readouterr()
+    last = io.out.strip().splitlines()[-1]
+    out = json.loads(last)
+    assert rc == gf.REFUSED and len(calls) >= 2 and io.err == ""
+    assert out["ok"] is False and out["code"] == gf.REFUSED and out["resumed"] == [] and out["unfinished"] == [5002]
+    assert "5002" in out["reason"] and "ps timed out" not in out["reason"]
+    assert world.ops.sent_to(5002) == [] and world.ops.sent == []
+
+
 def test_cli_thaw_stopped_apps_handles_ps_failure_cleanly(tmp_path):
     fake_ps = tmp_path / "fake-ps"
     fake_ps.write_text("#!/bin/sh\necho 'ps: simulated failure' >&2\nexit 1\n")
