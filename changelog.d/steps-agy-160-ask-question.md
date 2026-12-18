@@ -1,0 +1,1 @@
+`skills/steps` rule 3a and orchestration practices item 12: an Antigravity `ask_question` hang is caused by `agy 1.6.0` never sending ACP `elicitation/create`, not by a Paseo build without `elicitationForms` (a name retired in fork 8). Agents check `agy --version` and use the text walk on 1.6.0 (2026-12-18).
