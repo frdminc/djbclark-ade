@@ -1216,7 +1216,9 @@ def test_node_deps_git_spec_in_a_non_root_entry_stops_before_npm_runs(tmp_path, 
 
 
 @pytest.mark.parametrize("spec", ["x.tgz", "X.TGZ", "x.tar.gz", "x.tar", "foo.gz", "./x", "../x", "x@1", "a/b", "a:b", "a#b", "a\\b",
-                                  "１.０", "1.0\n", "é"])
+                                  "１.０", "1.0\n", "é",
+                                  "x.tar-gz", "x.tar_gz", "1.0.0-a.tarXgz", "x.TAR gz", "1.tar+gz", "x.tar*gz", "a.tar|gz", "x.tar~gz",
+                                  "foo.tar", "1.0.0+a.tgz", "Latest", "v1.0.0", "1.0.0 ", " 1.0.0", "^ 1.0.0", "1.0.0-", "1.0.0.0", "$x"])
 def test_node_deps_refuses_bare_tarball_and_other_non_registry_specs(tmp_path, spec):
     for field in ("dependencies", "optionalDependencies"):
         prob = check_lock(tmp_path, lock3(), manifest=pkg(**{field: {"x": spec}}))
@@ -1252,3 +1254,42 @@ def test_node_deps_accepts_plain_lock_key_chains(tmp_path, key):
 def test_node_deps_refuses_a_v1_dependency_name_that_is_not_a_package_name(tmp_path, name):
     prob = check_lock(tmp_path, {"lockfileVersion": 1, "dependencies": {name: OK_ENTRY}})
     assert prob and prob[0] == "non-registry-dependency", (name, prob)
+
+
+# --- round 6: strict grammar (semver range or dot-free dist-tag), npm's loose tarball regex, non-object packages ---
+
+@pytest.mark.parametrize("spec", ["x.tar-gz", "x.tar_gz", "1.0.0-a.tarXgz", "x.TAR gz", "X.TGZ", "foo.tar", "x.tar.gz", "x.tgz"])
+def test_node_deps_refuses_tarball_like_specs_in_the_lock_root_and_in_non_root_entries(tmp_path, spec):
+    root = {"": {"name": "x", "dependencies": {"x": spec}}}
+    prob = check_lock(tmp_path, {"lockfileVersion": 3, "packages": root})
+    assert prob and prob[2] == 'package-lock.json#packages[""].dependencies.x', (spec, prob)
+    prob = check_lock(tmp_path, lock3(**{"node_modules/y": {**OK_ENTRY, "dependencies": {"x": spec}}}))
+    assert prob and prob[2] == "package-lock.json#packages['node_modules/y'].dependencies.x", (spec, prob)
+    prob = check_lock(tmp_path, {"lockfileVersion": 1, "dependencies": {"y": {**OK_ENTRY, "requires": {"x": spec}}}})
+    assert prob and prob[2].endswith("[y].dependencies.x"), (spec, prob)
+
+
+@pytest.mark.parametrize("spec", ["x.tar-gz", "1.0.0-a.tarXgz", "X.TGZ", "foo.tar"])
+def test_node_deps_loose_tarball_name_in_the_worktree_is_refused_end_to_end(tmp_path, env, spec):
+    co = make_node_clone(tmp_path, files={"package.json": pkg(dependencies={"a": spec}), spec: "not really"})
+    r = run_tool(env, co, "--node-deps", ident=npm_env(tmp_path))
+    nd = json.loads(r.stdout)["node_deps"]
+    assert r.returncode == 6 and nd["key"] == "package.json#dependencies.a", nd
+    assert npm_calls(tmp_path) is None
+
+
+@pytest.mark.parametrize("spec", ["^1.0.0", "~2.1", "~>1.2", "*", "x", "1", "1.x", "1.2.x", ">=1.0.0 <2", "1.x || 2.x", "<1.0.0||>=2.0.0",
+                                  "1.0.0 - 2.0.0", "1.0.0-beta.2", "^1.0.0-rc.1+b.2", "1.2.3", "latest", "next", "beta-2", "", "a"])
+def test_node_deps_accepts_strict_semver_ranges_and_dot_free_dist_tags(spec):
+    assert _load_tool().registry_spec(spec), spec
+
+
+@pytest.mark.parametrize("pk_value", [[], "x", None, [{"resolved": "git+ssh://x/y.git"}]])
+def test_node_deps_refuses_a_lock_whose_packages_is_not_an_object(tmp_path, pk_value):
+    prob = check_lock(tmp_path, {"lockfileVersion": 3, "packages": pk_value})
+    assert prob and prob[0] == "non-registry-dependency" and prob[2] == "packages", prob
+
+
+def test_node_deps_refuses_a_lock_whose_root_entry_is_not_an_object(tmp_path):
+    prob = check_lock(tmp_path, {"lockfileVersion": 3, "packages": {"": []}})
+    assert prob and prob[2] == 'packages[""]', prob

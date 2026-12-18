@@ -42,12 +42,13 @@ tool resolves the base instead of guessing it:
      "key" when there is one, exit 6) when:
      (a) `.npmrc` exists in the worktree root (`repo-npmrc`);
      (b) `npm-shrinkwrap.json` exists, because npm ci prefers it to package-lock.json (`shrinkwrap-present`);
-     (c) `package-lock.json` or `package.json` is unreadable or not a JSON object (`lockfile-unreadable`, `package-json-unreadable`);
+     (c) `package-lock.json` or `package.json` is unreadable or not a JSON object (`lockfile-unreadable`, `package-json-unreadable`;
+     a lock `packages` or root `""` entry that is not an object is `non-registry-dependency`);
      (d) `lockfileVersion` is not the integer 1, 2 or 3 (`lockfile-unsupported`);
      (e) `non-registry-dependency`: `package.json` or the lock's root `""` entry has a `workspaces` field or a truthy
-     `bundleDependencies`/`bundledDependencies`; or a spec that is not a plain registry version, range or dist-tag (only the
-     characters `0-9A-Za-z._+*^~<>=| -`, no leading `.`, no `.tgz`/`.tar`/`.gz` suffix: git, GitHub shorthand, `file:`, `link:`, URL,
-     path, bare tarball name and `npm:` alias specs fail) in `dependencies`, `devDependencies`, `optionalDependencies`,
+     `bundleDependencies`/`bundledDependencies`; or a spec that is not a strict ASCII semver range or a dot-free lower-case
+     dist-tag (`[a-z][a-z0-9-]{0,63}`), or that contains `.tgz` or `.tar` anywhere (npm treats `x.tar-gz` as a tarball file): git,
+     GitHub shorthand, `file:`, `link:`, URL, path, bare tarball name and `npm:` alias specs fail; checked in `dependencies`, `devDependencies`, `optionalDependencies`,
      `peerDependencies` or `overrides` (recursively) of `package.json` and of the lock's root entry, in the four dependency maps of
      EVERY other lock entry (npm clones a git spec found there and runs its `prepare` despite --ignore-scripts), and in the v1
      `requires` of every legacy entry (so a lockfile whose packages depend on `npm:` aliases is refused too); or a lock key that is
@@ -102,8 +103,17 @@ _NUM = r"(?:0|[1-9][0-9]*)"
 _PRE = r"(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
 # semver.org 2.0.0, ASCII only, matched with fullmatch (no `$`, so no trailing newline), no leading zeros
 SEMVER_RE = re.compile(rf"{_NUM}\.{_NUM}\.{_NUM}(?:-{_PRE}(?:\.{_PRE})*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?", re.ASCII)
-SPEC_RE = re.compile(r"[0-9A-Za-z._+*^~<>=| -]*", re.ASCII)
-TARBALL_SUFFIXES = (".tgz", ".tar", ".gz")
+_X = r"(?:0|[1-9][0-9]*|[xX*])"
+_BUILD = r"[0-9A-Za-z-]+"
+_PARTIAL = rf"{_X}(?:\.{_X}(?:\.{_X}(?:-{_PRE}(?:\.{_PRE})*)?(?:\+{_BUILD}(?:\.{_BUILD})*)?)?)?"
+_COMPARATOR = rf"(?:<=|>=|<|>|=|~>|~|\^)?{_PARTIAL}"
+_SET = rf"(?:{_COMPARATOR}(?: +{_COMPARATOR})*|{_PARTIAL} +- +{_PARTIAL})"
+# a strict ASCII semver range (comparators, hyphen ranges, `||`), the empty spec (npm reads it as `*`), or a dot-free lower-case dist-tag
+SPEC_RE = re.compile(rf"{_SET}(?: *\|\| *{_SET})*|[a-z][a-z0-9-]{{0,63}}|", re.ASCII)
+# npm-package-arg calls a spec a FILE when it matches /[.](?:tgz|tar.gz|tar)$/i, with an unescaped `.` in `tar.gz`
+# (so `x.tar-gz` and the valid semver `1.0.0-a.tarXgz` are files): refuse any `.tgz` or `.tar` anywhere, as a second layer
+NPM_FILE_RE = re.compile(r"[.](?:tgz|tar)", re.IGNORECASE)
+MAX_SPEC = 256
 _NAME = r"(?:@[A-Za-z0-9_][A-Za-z0-9._~-]*/)?[A-Za-z0-9_][A-Za-z0-9._~-]*"
 NAME_RE = re.compile(_NAME, re.ASCII)
 LOCK_KEY_RE = re.compile(rf"node_modules/{_NAME}(?:/node_modules/{_NAME})*", re.ASCII)
@@ -521,10 +531,11 @@ def claim(path: Path, claims_bin: str, owner_flags: list[str], branch: str, issu
 
 
 def registry_spec(spec: object) -> bool:
-    """True only for what npm classes as a registry version, range or dist-tag: a short allowlist of characters (no `:` `/` `\\`
-    `@` `#`, so no git, URL, path, alias or shorthand), no leading `.`, and no tarball file name such as `x.tgz`."""
-    return (isinstance(spec, str) and SPEC_RE.fullmatch(spec) is not None and not spec.startswith(".")
-            and not spec.lower().endswith(TARBALL_SUFFIXES))
+    """True only for what npm classes as a registry version, range or dist-tag: a strict ASCII semver range or a dot-free
+    lower-case dist-tag (`SPEC_RE`), nothing that npm-package-arg could take for a tarball file name. So no git, URL, path, alias,
+    shorthand or `x.tgz`-like spec."""
+    return (isinstance(spec, str) and len(spec) <= MAX_SPEC and SPEC_RE.fullmatch(spec) is not None
+            and NPM_FILE_RE.search(spec) is None)
 
 
 def spec_problems(prefix: str, node: dict, *, root: bool = True) -> list[tuple[str, str]]:
@@ -608,6 +619,10 @@ def lockfile_problem(lock: Path, manifest: Path | None = None) -> tuple[str, str
                 walk_legacy(f"{prefix}{k}>", v.get("dependencies"))
 
     pk = data.get("packages")
+    if "packages" in data and not isinstance(pk, dict):
+        bad.append(("packages", "packages is not an object"))
+    if isinstance(pk, dict) and "" in pk and not isinstance(pk[""], dict):
+        bad.append(('packages[""]', "root entry is not an object"))
     if isinstance(pk, dict):
         for k, v in pk.items():
             if k == "":  # the root project
