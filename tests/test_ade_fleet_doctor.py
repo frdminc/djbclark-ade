@@ -242,23 +242,33 @@ def test_catalog_schedule_renders_for_both_backends(tmp_path):
     assert "<integer>900</integer>" in doctor.ade_sched.render_launchd(job)
 
 
-def test_notify_prefers_watcher_and_retries_with_hermes(monkeypatch):
+@pytest.mark.parametrize("route", ["watcher", "send-failed", "shim-missing"])
+def test_notify_prefers_guarded_watcher_and_falls_back(monkeypatch, tmp_path, route):
     item = doctor.Finding("fleet.coord_unenrolled.mac", "warning", "operator", "missing", "enroll")
     monkeypatch.setattr(doctor.notifications, "watcher_target", lambda *_: ("watcher", ["--host", "test"]))
     monkeypatch.setattr(doctor.notifications, "watcher_live", lambda *_: True)
-    monkeypatch.setattr(doctor.notifications, "guard_usable", lambda _: True)
-    monkeypatch.setattr(doctor.notifications, "send_argv_env",
-                        lambda *args: (["guard", args[2], args[3]], {}))
+    if route == "shim-missing":
+        monkeypatch.setattr(doctor.notifications, "GUARD_SHIM", tmp_path / "paseo")
+    guard = str(doctor.notifications.GUARD_SHIM)
     called = []
 
     def run(argv, **kwargs):
         called.append(argv)
-        return subprocess.CompletedProcess(argv, int(argv[0] == "guard"), "")
+        return subprocess.CompletedProcess(argv, int(route == "send-failed" and argv[0] == guard), "")
 
     monkeypatch.setattr(doctor, "run", run)
     assert doctor.notify(item)
-    assert [argv[0] for argv in called] == ["guard", "hermes-ping"]
-    assert item.issue in called[-1][-1]
+    expected_routes = {
+        "watcher": [guard],
+        "send-failed": [guard, "hermes-ping"],
+        "shim-missing": ["hermes-ping"],
+    }
+    assert [argv[0] for argv in called] == expected_routes[route]
+    if route != "shim-missing":
+        assert called[0][1:-1] == [
+            "send", "--json", "--no-wait", "--behavior", "queue", "--host", "test", "--", "watcher",
+        ]
+    assert all(item.issue in argv[-1] for argv in called)
 
 
 def test_launchd_bootout_is_operator_only(monkeypatch, tmp_path):

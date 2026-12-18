@@ -451,7 +451,7 @@ def notify(item):
     message = f"Fleet doctor {item.cause} — {item.detail}. {item.step}. Tracking issue {item.issue}"
     run_notice = notifications.real_run
     target = notifications.watcher_target(run_notice, str(BIN / "load-watch"), 8)
-    guard = notifications.shim_path()
+    guard = str(notifications.GUARD_SHIM)
     if target and notifications.guard_usable(guard):
         watcher, host_args = target
         if notifications.watcher_live(run_notice, "paseo", watcher, 8, host_args):
