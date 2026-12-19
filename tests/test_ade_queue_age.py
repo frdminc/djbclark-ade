@@ -232,6 +232,18 @@ def test_dispatching_uses_dispatch_start_regardless_of_agent_status(running, dis
         )
 
 
+@pytest.mark.parametrize(("attempted", "expected_age"), [(iso(130), 130), ("invalid", 160)])
+def test_dispatch_attempt_timestamp_takes_precedence_when_valid(attempted, expected_age):
+    queued = item(age=900, state="dispatching")
+    queued.update(dispatchAttemptedAt=attempted, dispatchStartedAt=iso(160))
+    fake = Fake({"local": world([queued], readiness())})
+    code, doc = kinds(fake)
+    assert code == 1
+    finding, = doc["findings"]
+    assert (finding["age_s"], finding["age_from"]) == (expected_age, "dispatch")
+    assert finding["advice"] == "dispatch did not complete"
+
+
 @pytest.mark.parametrize("dispatch_start", [None, "invalid"])
 def test_dispatching_falls_back_to_enqueue_time(dispatch_start):
     queued = item(age=121, state="dispatching")
@@ -277,6 +289,7 @@ def test_dispatching_notice_includes_position_and_dedups(tmp_path):
     line, = [line for line in notice[8].splitlines() if line.startswith("- ")]
     assert "[stuck-dispatching]" in line
     assert "item=stalled seq=75 pos=2/2 age=500s age_from=enqueued" in line
+    assert "Age counted from enqueue may include queue wait" in line
 
 
 def test_archived_agents_skipped():

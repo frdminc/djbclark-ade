@@ -42,9 +42,10 @@ The other three kinds apply when `state` is absent or `queued`. Comparisons are 
 approximated by the item's age because the queue payload carries no idle-since time. Context printed with each finding:
 `steerBlockedReason`, `pendingPermissionsCount`, the sender kind (an item with `sender.kind=user` is what a `paseo send` without
 `PASEO_AGENT_ID` makes, for example from a launchd script; the 2026-12-17 smoke test showed these stay held after a Stop until a human clicks),
-the delivery class and the age. If a payload has no `readiness`, the agent's `ls` status stands in for it. For a dispatching item, age starts at a valid
-`dispatchStartedAt` if supplied. The current Paseo queue payload exposes only `enqueuedAt`, so the observer falls
-back to it and shows `age_from=enqueued`. That age may include time spent waiting before dispatch. Items without a
+the delivery class and the age. If a payload has no `readiness`, the agent's `ls` status stands in for it. For a dispatching item, the observer supports a valid
+`dispatchAttemptedAt` or `dispatchStartedAt`, in that order, if a future daemon exposes either field. Paseo records
+`dispatchAttemptedAt` internally, and the current public queue payload exposes only `enqueuedAt`. The observer uses
+it with `age_from=enqueued` and explains that the age may include queue wait. Items without a
 usable timestamp are ignored. A `pendingPermissionsCount` that is not an integer reads as unknown, and an unknown count is never reported
 as `stuck-idle`. Every displayed field (agent name, item id, agent id, sender kind, steer reason) is reduced to one clean line: control
 characters (ESC, CR, LF and the like) become spaces, ids keep only `[A-Za-z0-9_.:-]`, and everything is length-capped, so a hostile daemon

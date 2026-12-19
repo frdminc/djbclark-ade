@@ -244,7 +244,9 @@ def classify_item(item: dict, readiness: Optional[dict], ls_running: bool, now: 
     age_from = None
     started = None
     if state == "dispatching":
-        started = parse_ts(item.get("dispatchStartedAt"))
+        started = parse_ts(item.get("dispatchAttemptedAt"))
+        if started is None:
+            started = parse_ts(item.get("dispatchStartedAt"))
         age_from = "dispatch" if started is not None else "enqueued"
     if started is None:
         started = parse_ts(item.get("enqueuedAt"))
@@ -301,13 +303,16 @@ def make_findings(host: str, agent: dict, queue: dict, now: float, th: Threshold
                 "is_running": bool(readiness.get("isRunning")),
                 "is_compacting": bool(readiness.get("isCompacting")),
             }
+        advice = ADVICE[kind]
+        if age_from == "enqueued":
+            advice = "in dispatching state. Age counted from enqueue may include queue wait"
         text = item.get("text")
         out.append(Finding(
             kind=kind, host=host, agent_id=agent_id, agent_name=clean(agent.get("name") or "", NAME_CAP),
             item_id=safe_id(item.get("id")),
             seq=item.get("seq") if isinstance(item.get("seq"), int) and not isinstance(item.get("seq"), bool) else None,
             age_s=round(age, 1), delivery_class=cls, sender_kind=safe_id(sender.get("kind"), SENDER_CAP),
-            held=bool(item.get("held")), preview=preview(text), advice=ADVICE[kind], context=ctx,
+            held=bool(item.get("held")), preview=preview(text), advice=advice, context=ctx,
             position=position, depth=depth, age_from=age_from,
             self_notice=isinstance(text, str) and text.lstrip().startswith(NOTICE_MARKER),
         ))
@@ -644,7 +649,7 @@ def render_table(reports: list[HostReport], findings: list[Finding]) -> str:
     if not findings:
         lines.append("no queue-age findings")
         return "\n".join(lines)
-    cols = ["KIND", "HOST", "AGENT", "NAME", "SEQ", "POSITION", "AGE", "CLS", "SENDER", "HELD", "ITEM", "PREVIEW"]
+    cols = ["KIND", "HOST", "AGENT", "NAME", "SEQ", "POS", "AGE", "CLS", "SENDER", "HELD", "ITEM", "PREVIEW"]
     rows = [cols] + [[
         f.kind, f.host, f.agent_id, f.agent_name[:24], "" if f.seq is None else str(f.seq), f"pos={f.position}/{f.depth}",
         f"{f.age_s:.0f}s" + (f" age_from={f.age_from}" if f.age_from else ""),
