@@ -165,7 +165,14 @@ async function connectClient(hostArg) {
       if (!endpoint) throw new Error(`Paseo daemon at ${home} reported no listen or owner endpoint`);
       if (!instance?.ownerEndpoint) {
         if (typeof serverMod.readLocalCredentialForTarget === "function") {
-          localCredential = await serverMod.readLocalCredentialForTarget(home, endpoint).catch(() => undefined);
+          // Depending on the build this returns the credential or a promise of it (0.21.1 is
+          // synchronous, so `.catch` on its result threw). `await` accepts both; a throw or a
+          // rejection means no credential.
+          try {
+            localCredential = await serverMod.readLocalCredentialForTarget(home, endpoint);
+          } catch {
+            localCredential = undefined;
+          }
         } else {
           localCredential = readLegacyLocalCredential(home);
         }
@@ -177,7 +184,11 @@ async function connectClient(hostArg) {
   const c = makeClient(endpoint, {
     clientId: `paseo-set-model-${process.pid}`,
     ...(password ? { password } : {}),
-    ...(localCredential ? { legacyLocalCredential: localCredential } : {}),
+    // @getpaseo/client 0.20/0.21 reads `localCredential` (a function); 0.22 reads the string
+    // `legacyLocalCredential`. Each client ignores the key it does not know.
+    ...(localCredential
+      ? { localCredential: () => localCredential, legacyLocalCredential: localCredential }
+      : {}),
     connectTimeoutMs: 15_000,
     reconnect: { enabled: false },
   });

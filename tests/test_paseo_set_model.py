@@ -72,7 +72,7 @@ import fs from "node:fs";
 const D = process.env.FAKE_DAEMON;
 const load = () => JSON.parse(fs.readFileSync(D + "/agents.json", "utf8"));
 export function createHostClient(connection, config = {}) {
-  fs.appendFileSync(D + "/connect.log", JSON.stringify({ connection, clientId: config.clientId, hasPassword: Boolean(config.password) }) + "\\n");
+  fs.appendFileSync(D + "/connect.log", JSON.stringify({ connection, clientId: config.clientId, hasPassword: Boolean(config.password), legacyLocalCredential: config.legacyLocalCredential ?? null, localCredential: typeof config.localCredential === "function" ? (config.localCredential() ?? null) : null }) + "\\n");
   let seq = 0;
   return {
     async connect() {
@@ -720,6 +720,37 @@ class TestNodeHalf(unittest.TestCase):
         self.assertTrue(connects[0]["clientId"].startswith("paseo-set-model-"))
         self.assertEqual(connects[1]["connection"], "wss://remote.example:7263")
         self.assertEqual(connects[2]["connection"], "wss://remote.example:7263")
+
+    def test_bundled_layout_accepts_sync_or_async_local_credential_reader(self):
+        # Paseo 0.21.1 made readLocalCredentialForTarget synchronous; `.catch` on its result threw.
+        # The credential must reach both client keys: `localCredential` (0.20/0.21) and `legacyLocalCredential` (0.22).
+        token = "A" * 43
+        variants = {
+            "sync": f'export function readLocalCredentialForTarget() {{ return "{token}"; }}',
+            "async": f'export async function readLocalCredentialForTarget() {{ return "{token}"; }}',
+            "sync-throw": 'export function readLocalCredentialForTarget() { throw new Error("no credential"); }',
+            "async-reject": 'export async function readLocalCredentialForTarget() { throw new Error("no credential"); }',
+        }
+        for name, reader in variants.items():
+            with self.subTest(reader=name):
+                scope = self.root / f"bundled-cred-{name}" / "@getpaseo"
+                bundled_dist = _make_bundled_layout(scope)
+                (scope / "server" / "dist" / "server" / "server" / "daemon-files.js").write_text(
+                    'export function resolvePaseoHome(env = process.env) { return env.PASEO_HOME || "/fake/home/.paseo"; }\n'
+                    'export async function waitForDaemonReady() { return { listen: "127.0.0.1:7263" }; }\n'
+                    + reader + "\n"
+                )
+                log = self.daemon / "connect.log"
+                if log.exists():
+                    log.unlink()
+                r = self.run_cli("get", "aaaaaaa", "--json", dist=bundled_dist)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertNotIn("is not a function", r.stderr)
+                connect = json.loads(log.read_text().splitlines()[0])
+                self.assertEqual(connect["connection"], "127.0.0.1:7263")
+                expected = token if name in ("sync", "async") else None
+                self.assertEqual(connect["legacyLocalCredential"], expected)
+                self.assertEqual(connect["localCredential"], expected)
 
     def test_bundled_cli_list_paginates_next_cursor_without_has_more(self):
         bundled_dist = _make_bundled_layout(self.root / "bundled-paged" / "@getpaseo")
