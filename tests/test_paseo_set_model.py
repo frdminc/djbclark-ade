@@ -72,7 +72,7 @@ import fs from "node:fs";
 const D = process.env.FAKE_DAEMON;
 const load = () => JSON.parse(fs.readFileSync(D + "/agents.json", "utf8"));
 export function createHostClient(connection, config = {}) {
-  fs.appendFileSync(D + "/connect.log", JSON.stringify({ connection, clientId: config.clientId, hasPassword: Boolean(config.password), legacyLocalCredential: config.legacyLocalCredential ?? null }) + "\\n");
+  fs.appendFileSync(D + "/connect.log", JSON.stringify({ connection, clientId: config.clientId, hasPassword: Boolean(config.password), legacyLocalCredential: config.legacyLocalCredential ?? null, localCredential: typeof config.localCredential === "function" ? (config.localCredential() ?? null) : null }) + "\\n");
   let seq = 0;
   return {
     async connect() {
@@ -723,6 +723,7 @@ class TestNodeHalf(unittest.TestCase):
 
     def test_bundled_layout_accepts_sync_or_async_local_credential_reader(self):
         # Paseo 0.21.1 made readLocalCredentialForTarget synchronous; `.catch` on its result threw.
+        # The credential must reach both client keys: `localCredential` (0.20/0.21) and `legacyLocalCredential` (0.22).
         token = "A" * 43
         variants = {
             "sync": f'export function readLocalCredentialForTarget() {{ return "{token}"; }}',
@@ -749,6 +750,7 @@ class TestNodeHalf(unittest.TestCase):
                 self.assertEqual(connect["connection"], "127.0.0.1:7263")
                 expected = token if name in ("sync", "async") else None
                 self.assertEqual(connect["legacyLocalCredential"], expected)
+                self.assertEqual(connect["localCredential"], expected)
 
     def test_bundled_cli_list_paginates_next_cursor_without_has_more(self):
         bundled_dist = _make_bundled_layout(self.root / "bundled-paged" / "@getpaseo")
