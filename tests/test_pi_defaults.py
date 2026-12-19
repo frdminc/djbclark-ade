@@ -92,8 +92,31 @@ def test_physical_pools_remain_distinct():
     # provider-only or Grok Bot quota must never stand in for this family.
     assert router.map_agent_to_provider("pi", MODELS[1]) == ("cursor", "third_party")
     assert router.pool_service(*router.map_agent_to_provider("pi", MODELS[1])) == "cursor"
+    assert router.map_agent_to_provider("pi", "anthropic/claude-sonnet-5-5") == ("omp", "claude")
+    assert router.pool_service(*router.map_agent_to_provider("pi", "anthropic/claude-sonnet-5-5")) == "anthropic"
+    assert router.dispatch_service_name("pi", "anthropic/claude-sonnet-5-5") == "anthropic"
+    assert router.pool_service("omp", None) is None
     assert router.pool_service("cursor", "grok_bot") is None
     assert router.map_agent_to_provider("pi", "ade/auto") is None
+
+
+def test_pi_anthropic_pool_routes_accepted_kinds_with_native_tools_and_never_frontier():
+    anth_models = [
+        *MODELS,
+        "anthropic/claude-opus-5-5",
+        "anthropic/claude-sonnet-5-5",
+        "anthropic/claude-haiku-5-5",
+    ]
+    quota = {"anthropic": reading(99), "cursor": reading(50), "zai": reading(50)}
+    api = defaults.choose("api-only", anth_models, quota=quota, native_tools=True)
+    assert (api["service"], api["model_id"], api["thinking"]) == ("anthropic", "anthropic/claude-sonnet-5-5", "high")
+    judg = defaults.choose("judgment", anth_models, quota=quota, native_tools=True)
+    assert (judg["service"], judg["model_id"], judg["thinking"]) == ("anthropic", "anthropic/claude-opus-5-5", "high")
+    code = defaults.choose("code", anth_models, quota=quota, native_tools=True)
+    assert (code["service"], code["model_id"], code["thinking"]) == ("anthropic", "anthropic/claude-sonnet-5-5", "high")
+    bulk = defaults.choose("bulk", anth_models, quota={"anthropic": reading(99)}, native_tools=True)
+    assert (bulk["service"], bulk["model_id"], bulk["thinking"]) == ("anthropic", "anthropic/claude-haiku-5-5", "low")
+    assert defaults.choose("frontier", anth_models, quota=quota)["service"] is None
 
 
 def test_confirmed_failure_latch_survives_fresh_positive_quota_until_cleared():

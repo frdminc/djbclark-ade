@@ -43,15 +43,15 @@ def write_acceptance(tmp_path, text: str) -> Path:
     return path
 
 
-def test_shipped_file_accepts_only_the_live_cursor_and_zai_shortlist():
+def test_shipped_file_accepts_only_the_live_cursor_zai_and_anthropic_shortlist():
     rows = pools.load_acceptance(REPO / "config" / "pi-pool-acceptance.toml")
-    assert rows["cursor"]["accepted"] is True and rows["zai"]["accepted"] is True
+    assert rows["anthropic"]["accepted"] is True and rows["cursor"]["accepted"] is True and rows["zai"]["accepted"] is True
     # antigravity was accepted 2026-11-19 and switched off 2026-11-21 (operator: native Paseo antigravity provider only)
     for name in ("antigravity", "grok", "sipb", "go", "clinepass", "venice", "rfab"):
         assert rows[name]["accepted"] is False
     # clinepass and go dispatch through Pi (`agent = "pi"`) with per-role grants only,
     # staying globally unaccepted (`accepted = false`) so the fail-closed gate reports them.
-    assert set(pools.routing_pi_services()) == {"clinepass", "cursor", "go", "zai"}
+    assert set(pools.routing_pi_services()) == {"anthropic", "clinepass", "cursor", "go", "zai"}
     code, status, blocking = pools.check_auto(REPO / "config" / "pi-pool-acceptance.toml")
     assert not any(row["blocks_auto"] for row in status if row["pool"] in {"venice", "rfab"})
     assert code == 2 and blocking == ["clinepass", "go"]
@@ -67,15 +67,15 @@ note = "revoked for test"
 accepted = true
 """)
     monkeypatch.setenv("PI_POOL_ACCEPTANCE", str(path))
-    assert pools.unaccepted_auto_services() == {"clinepass", "cursor", "go"}
+    assert pools.unaccepted_auto_services() == {"anthropic", "clinepass", "cursor", "go"}
     code, _, blocking = pools.check_auto()
-    assert code == 2 and blocking == ["clinepass", "cursor", "go"]
+    assert code == 2 and blocking == ["anthropic", "clinepass", "cursor", "go"]
     result = defaults.choose("research", MODELS, quota={"cursor": reading(90), "zai": reading(80)})   # zai has no code since 2026-11-21
     assert result["service"] == "zai"
     result = defaults.choose("research", MODELS, quota={"cursor": reading(90), "zai": reading(90)},
                              excluded={"zai"})
     assert result["service"] is None
-    assert "unaccepted pool(s): clinepass, cursor, go" in result["reason"]
+    assert "unaccepted pool(s): anthropic, clinepass, cursor, go" in result["reason"]
     assert "pi-pool-acceptance.toml" in result["reason"]
 
 
@@ -85,13 +85,13 @@ def test_missing_acceptance_row_for_a_routing_pi_service_fails_closed(monkeypatc
 accepted = true
 """)
     monkeypatch.setenv("PI_POOL_ACCEPTANCE", str(path))
-    assert pools.unaccepted_auto_services() == {"clinepass", "cursor", "go"}
+    assert pools.unaccepted_auto_services() == {"anthropic", "clinepass", "cursor", "go"}
     assert pools.check_auto()[0] == 2
 
 
 def test_missing_acceptance_file_blocks_every_routing_pi_service(monkeypatch, tmp_path):
     monkeypatch.setenv("PI_POOL_ACCEPTANCE", str(tmp_path / "absent.toml"))
-    assert pools.unaccepted_auto_services() == {"clinepass", "cursor", "go", "zai"}
+    assert pools.unaccepted_auto_services() == {"anthropic", "clinepass", "cursor", "go", "zai"}
     assert pools.check_auto()[0] == 2
     assert defaults.choose("code", MODELS, quota={"cursor": reading(90), "zai": reading(90)})["service"] is None
 

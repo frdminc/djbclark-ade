@@ -137,11 +137,11 @@ class TestCalibrate(unittest.TestCase):
         )
 
     def test_suggestions_respect_min_and_thresholds(self):
-        # Three code-eligible services (min_peers=2 others): omp poor,
+        # Three code-eligible services (min_peers=2 others): anthropic poor,
         # cursor-auto and cursor good.
         for i in range(6):
             _write_job(self.root, f"bad{i}", "j", self._rec(
-                agent="omp", model="anthropic/claude-sonnet-5-5", kind="code",
+                agent="pi", model="anthropic/claude-sonnet-5-5", kind="code",
                 status="no-report" if i < 5 else "done",
                 failure="NO-REPORT: exit 1",
             ))
@@ -164,7 +164,7 @@ class TestCalibrate(unittest.TestCase):
         with restorable_transport_policy():
             report = r.calibrate_report(state_dir=self.root, now=self.now, min_n=5)
         sug = {(s["service"], s["suggest_rank_delta"]) for s in report["suggestions"]}
-        self.assertIn(("omp", r.CALIBRATE_SUGGEST_WORSE_DELTA), sug)
+        self.assertIn(("anthropic", r.CALIBRATE_SUGGEST_WORSE_DELTA), sug)
         self.assertIn(("cursor-auto", -r.CALIBRATE_SUGGEST_BETTER_DELTA), sug)
         self.assertIn(("cursor", -r.CALIBRATE_SUGGEST_BETTER_DELTA), sug)
         self.assertFalse(any(s["service"] == "opencode-go" for s in report["suggestions"]))
@@ -186,15 +186,15 @@ class TestCalibrate(unittest.TestCase):
         # Raw table: 6 done + 6 quota = 50% done_rate; suggestion basis = 100%.
         for i in range(6):
             _write_job(self.root, f"ok{i}", "j", self._rec(
-                agent="omp", model="anthropic/claude-sonnet-5-5", kind="code", status="done",
+                agent="pi", model="anthropic/claude-sonnet-5-5", kind="code", status="done",
             ))
         for i in range(6):
             _write_job(self.root, f"q{i}", "j", self._rec(
-                agent="omp", model="anthropic/claude-sonnet-5-5", kind="code",
+                agent="pi", model="anthropic/claude-sonnet-5-5", kind="code",
                 status="no-report",
-                failure="NO-REPORT: quota (omp): exit 1",
+                failure="NO-REPORT: quota (anthropic): exit 1",
             ))
-        # Two peers at ~50% so omp's filtered 100% is clearly better.
+        # Two peers at ~50% so anthropic's filtered 100% is clearly better.
         for i in range(6):
             _write_job(self.root, f"p1{i}", "j", self._rec(
                 agent="cursor", model="default", kind="code",
@@ -209,12 +209,12 @@ class TestCalibrate(unittest.TestCase):
             ))
         with restorable_transport_policy():
             report = r.calibrate_report(state_dir=self.root, now=self.now, min_n=5)
-        omp = next(g for g in report["groups"] if g["service"] == "omp")
-        self.assertEqual(omp["n"], 12)
-        self.assertEqual(omp["done"], 6)
-        self.assertEqual(omp["done_rate"], 50.0)
-        self.assertEqual(omp["quota_stop"], 6)
-        sug = next(s for s in report["suggestions"] if s["service"] == "omp")
+        anth = next(g for g in report["groups"] if g["service"] == "anthropic")
+        self.assertEqual(anth["n"], 12)
+        self.assertEqual(anth["done"], 6)
+        self.assertEqual(anth["done_rate"], 50.0)
+        self.assertEqual(anth["quota_stop"], 6)
+        sug = next(s for s in report["suggestions"] if s["service"] == "anthropic")
         self.assertEqual(sug["done_rate"], 100.0)
         self.assertEqual(sug["n"], 6)
         self.assertEqual(sug["suggest_rank_delta"], -r.CALIBRATE_SUGGEST_BETTER_DELTA)

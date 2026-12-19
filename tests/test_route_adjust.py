@@ -344,9 +344,10 @@ class TestHardRules(Base):
         return ra._refusal(r, "code", choice, self.cfg)
 
     def test_never_target_is_exact_not_a_substring(self):
-        # A1: "composer" contains "omp"; the Pi Composer pool must stay routable.
+        # A1: "composer" contains "omp"; the Pi Composer pool and accepted Pi anthropic pool must stay routable.
         self.assertIsNone(self.refusal("cursor", "cursor/composer-2.5", agent="pi"))
         self.assertIsNone(self.refusal("cursor", "composer-2.5"))
+        self.assertIsNone(self.refusal("anthropic", "anthropic/claude-sonnet-5-5", agent="pi"))
         self.assertIn("never_target", self.refusal("x", "omp/claude-opus"))        # provider prefix
         self.assertIn("never_target", self.refusal("omp", "m"))                    # name
         self.assertIn("never_target", self.refusal("x", "m", agent="omp"))         # agent

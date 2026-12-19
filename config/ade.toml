@@ -22,10 +22,10 @@ schema_version = 1
 # 2026-11-08: Hermes is never a worker/slice target (still true: `[routing].never_route` keeps `hermes`); repo LEADs
 # are the one exception and launch on `[lead_launch]` below (operator 2026-12-13: "we want to move all LEADs to be
 # hermes agents"). Legacy omp/OpenCode transports are archived;
-# Pi uses separately accepted Z.ai and retained Cursor profiles. API credit billing
+# Pi uses separately accepted Z.ai, retained Cursor, and Anthropic API profiles. API credit billing
 # blocks are not subscription exhaustion, and never authorize an archived fallback.
 # Current automatic pools: Claude, Codex, Cursor (vendor Auto, Pi Composer and cloud),
-# Z.ai through Pi, and the native Antigravity Neon/Carbon pool (`google:gemini`).
+# Z.ai and Anthropic API (Claude Max monthly credits) through Pi, and the native Antigravity Neon/Carbon pool (`google:gemini`).
 # Other named rows preserve historical policy or reserved substrate metadata.
 # `models` is the `--model [--effort L]` suggestion per kind (the model `route_agent.py plan` hands the launcher; `acp-dispatch` is gone), ids as
 # `paseo provider models <agent> --json` lists them (`route_agent.py services --check-models`);
@@ -41,8 +41,9 @@ schema_version = 1
 # a coarse one that gets used.
 # `api-only` (operator 2026-10-19): work that needs the Claude API and cannot run through a
 # TUI or ACP (SDK paths such as a Claude API call (a model chain is `paseo run`'s job), a verdict classifier,
-# a batch or API-only job). omp's Claude API credits are
-# eligible (pi's OpenAI API pool was retired 2026-11-06); select the provider appropriate for the SDK. The caller makes the API
+# a batch or API-only job). The Claude Max monthly API credit grant (`anthropic`, via Pi Anthropic API since
+# 2026-12-19; pi's OpenAI API pool was retired 2026-11-06 and remains pay-as-you-go unaccepted) is eligible;
+# select the provider appropriate for the SDK. The caller makes the API
 # call itself and `route_agent.py route --kind api-only` reports capacity.
 # `github` and `realtime-web` have no pool since copilot (2026-11-06) and the grok CLI (2026-11-07) retired: a route for
 # them finds nothing; they stay kinds so a lead's plan names them rather than failing on an unknown kind.
@@ -111,9 +112,12 @@ default_profile = { bulk = 60, mechanical = 60 }
 # provider's separate `claude_gpt` pool and unrouted Gemini models: Hydrogen, Flash, Orchestrator,
 # and retired Argon; only Neon and Carbon are routed via `antigravity-neon` and `antigravity-carbon`).
 # grok-bot is the Cursor-billed Chief of
-# Staff's pool, never a slice target. Names the dispatch gate holds for approval ([dispatch].operator_gated) are
+# Staff's pool, never a slice target. `pi` stays here to keep the bare `pi` transport / OpenAI PAYG row from
+# generic discovery (curated `agent = "pi"` services such as `cursor`, `zai`, and `anthropic` route by their own
+# service names); `omp` keeps the retired binary name out of discovery while `anthropic` claims `pool = ["omp", "claude"]`.
+# Names the dispatch gate holds for approval ([dispatch].operator_gated) are
 # never discovered either.
-never_route = ["hermes", "clinepass", "go", "antigravity", "alibaba", "devin", "copilot", "pi", "crush", "kiro",
+never_route = ["hermes", "clinepass", "go", "antigravity", "alibaba", "devin", "copilot", "pi", "omp", "crush", "kiro",
                "cline", "agy", "qwen", "goose", "zcode", "muse", "aider", "venicecode", "venice", "rfab", "grok", "grok-bot"]
 # Discovery names the provider or TUI; aiuse names the account behind it. An alias folds a provider or fork name onto
 # the curated service that already covers it, so it never becomes a second entry (Paseo's `opencode` provider is the
@@ -156,7 +160,9 @@ min_headroom = 40.0
 # A kind's last routed pool that falls below its floor is held off and NEW launches of that kind go to the next
 # eligible pool; it returns once it is `restore_margin` points above its floor and held at least `min_dwell_seconds`
 # (hysteresis); with no other pool an usable held pool is restored early. Never touches a running agent; never
-# downgrades a `frontier` slice (refused and reported); never targets `never_target` (omp is always in it).
+# downgrades a `frontier` slice (refused and reported); never targets `never_target` (retired `omp` stays in it
+# permanently so `adjust` never launches the retired binary, while the accepted Pi `anthropic` service can take
+# normal adjustment failover as an expiring credit grant).
 # `enabled = false` makes `adjust` plain `plan` plus the two hard rules above (no state, no log).
 [routing.adjust]
 enabled = true
@@ -348,33 +354,36 @@ note = "MIT Pro subscription profile; exact account binding in config/claude-acc
 # rejected; Fable 5.2 reported exhausted usage credits, so frontier stays disabled.
 models = { judgment = "claude-opus-5-5 --effort high", code = "claude-sonnet-5-5 --effort high", research = "claude-opus-5-5 --effort high", bulk = "claude-haiku-5-5 --effort low", mechanical = "claude-haiku-5-5 --effort low", ui-automation = "claude-sonnet-5-5 --effort high" }
 
-# The Claude Max plan's monthly API credits (an expiring dollar grant; aiuse labels the pool
-# "omp credits", provider `omp`). The omp executable is retired (2026-11-08); the intended
-# successor is Pi on Anthropic API (`paseo run --provider pi …` once pool acceptance lands),
-# or any ANTHROPIC_API_KEY path. Operator 2026-10-19 lifted the 2026-10-15 per-run gate: a
-# normal tier, used with discernment. First for `api-only` work (rank 1), otherwise `code`
-# and `bulk` slices so the grant is fully spent before it expires; never left unspent. Code
-# ranks behind claude (12) and ahead of Cursor. `grant_days` makes the router treat the pool
-# as an expiring grant: it earns the burn-first bonus while it holds more than
-# burn_first_waste_min points above an even spend over the grant period (a pool far from
-# exhausted late in the month), see route_agent.py.
+# The Claude Max plan's monthly API credits (an expiring $200 dollar grant; aiuse reports the pool
+# as provider `omp`, pool_id `anthropic:claude_api`, pool_family `claude`, window_id `claude-cloud-credits`).
+# The legacy `omp` executable retired on 2026-11-08; accepted on Pi Anthropic API on 2026-12-19
+# (operator ruling 2026-12-19; config/pi-pool-acceptance.toml `[pools.anthropic] accepted = true`).
+# Operator 2026-10-19 lifted the 2026-10-15 per-run gate: a normal tier, used with discernment.
+# First for `api-only` work (rank 1), otherwise `judgment` (adversary rounds, rank 2), `code` (rank 13,
+# behind claude 12 and ahead of cursor-auto 14), and `bulk` (rank 35) so the expiring grant is spent
+# before reset; no `frontier` row (Fable/Mythos stays on the gated claude/codex/antigravity frontier paths,
+# docs/gates.md). `pool = ["omp", "claude"]` binds only aiuse's `anthropic:claude_api` (`omp`/`claude`)
+# credit grant and keeps unrelated familyless `paseo usage` `omp:opencode-go.*` reports isolated.
+# `grant_days` makes the router treat the pool as an expiring grant: it earns the burn-first bonus while
+# it holds more than burn_first_waste_min points above an even spend over the grant period (a pool far
+# from exhausted late in the month), see route_agent.py.
 [[service]]
-name = "omp"
-retired = true # 2026-11-08: executable retired; Pi Anthropic API acceptance is blocked, not a subscription failure.
-cli = "retired omp (Claude API credits → Pi Anthropic API once accepted; was anthropic/claude-sonnet-5-5)"
+name = "anthropic"
+cli = "pi (Claude Max monthly API credits via Anthropic API)"
+ready_probe = "pi"
+agent = "pi"
+pool = ["omp", "claude"]
 good_at = { api-only = 1, judgment = 2, code = 13, bulk = 35 }
 billing = "credits"
 # Adversary rounds and other judgment slices (operator 2026-10-23): Opus 5.5 at high on the API credits
 # rather than on the shared Claude weekly window that ran out 2.6 days early on 2026-10-20. Rank 2 puts
 # it behind claude (1) in a plain `route`, ahead once claude is drained or an under-spent grant earns
-# the burn-first bonus; the bigteam adversary names it explicitly. judgment_tier makes it eligible for
-# judgment (frontier stays claude/codex: omp has no frontier row).
+# the burn-first bonus. judgment_tier makes it eligible for judgment (frontier stays on claude/codex/
+# antigravity: anthropic has no frontier row).
 judgment_tier = true
-note = "Claude Max monthly API credits (expiring grant); API-only work first, then judgment (adversary rounds), else code/bulk so the credits are spent before the reset. Row stays retired until Pi Anthropic acceptance."
+measured_only = true
+note = "Claude Max monthly API credits (expiring grant, aiuse omp/claude) via Pi Anthropic API; API-only work first, then judgment (adversary rounds), else code/bulk so the credits are spent before the reset."
 grant_days = 30
-# ready_probe kept for the historical omp Anthropic login check (route_agent.py
-# omp_anthropic_ready); the executable is retired, so the probe cannot clear automatic routing.
-ready_probe = "omp-anthropic"
 access = "cli-only"
 models = { api-only = "anthropic/claude-sonnet-5-5 --effort high", judgment = "anthropic/claude-opus-5-5 --effort high", code = "anthropic/claude-sonnet-5-5 --effort high", bulk = "anthropic/claude-haiku-5-5 --effort low" }
 

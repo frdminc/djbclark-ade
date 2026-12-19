@@ -53,7 +53,8 @@ not a fixed preference for Z.ai or whichever provider has the largest percentage
 | Qualified Pi path | Uses | Effort |
 | --- | --- | --- |
 | Retained Cursor CLI, Composer 2.5 | Code, research, bulk, mechanical when its inner tools are suitable | Provider-managed |
-| Z.ai Coding Plan, GLM 5.3 Flash | Direct Pi code, research, bulk, mechanical | High for substantive work; low for mechanical |
+| Z.ai Coding Plan, GLM 5.3 Flash | Direct Pi research, bulk, mechanical | High for substantive work; low for mechanical |
+| Anthropic API (Claude Max monthly credits, `anthropic`) | Direct Pi `api-only` (first), judgment (Opus 5.5), code (Sonnet 5.5), bulk (Haiku 5.5); no frontier | High for api-only/judgment/code; low for bulk |
 
 B2. These are conservative fitness priors plus the recorded basic service
 checks, not a comparative runtime benchmark. Cursor describes Composer 2.5's
@@ -66,12 +67,14 @@ supports keeping Flash in the shortlist rather than replacing it with Minimax
 merely because the latter also passed a smoke. None of these sources tests this
 exact Pi/Paseo integration, and public token prices are not subscription costs.
 
-B3. Judgment and frontier keep the stronger, separately metered vendor routes
-and existing gates. No judgment qualification is inferred for the two Pi rows.
+B3. Frontier keeps the stronger, separately metered vendor routes
+and existing gates (no `frontier` row on Pi pools). No judgment qualification is inferred for Cursor or Z.ai;
+`anthropic` (`agent = "pi"`, accepted 2026-12-19) carries `judgment_tier = true` (Opus 5.5 at high, rank 2,
+drawing the Claude Max monthly API credit grant reported by `aiuse` as `omp`/`claude`).
 Go awaits account scoping. Antigravity is off Pi (operator 2026-11-21): it routes only through Paseo's native `antigravity` provider, `accepted = false`, no `antigravity/*` model in any Pi pool ([pi-services.md](pi-services.md)). Grok subscription and Antigravity OAuth paths passed
 basic native tool checks on 2026-11-08; their continuation, quota and routing
 acceptance remain separate work ([service status](pi-services.md)). Neither is
-added to this automatic shortlist by those checks. OpenAI API and Anthropic API
+added to this automatic shortlist by those checks. OpenAI API (`openai/*`, pay-as-you-go with exhausted monthly credits as of 2026-12-19, unaccepted) and Anthropic API
 billing blocks remain separate from
 Codex and Claude subscriptions. SIPB is parked. Disabled/reserved pools and
 archived TUIs are never automatic fallbacks. Hermes's chain is unchanged.
@@ -84,7 +87,8 @@ after continuation, quota freshness, identity and failure-handling acceptance
 for that pool. `config/pi-pool-acceptance.toml` also supports `[roles.<role>]` with `allowed_pools = [...]` and `open_weights_only = true` (enforced against `route_agent.OPEN_WEIGHTS_POOLS`; a role named in `accepted_for_roles` without a `[roles.<role>]` row fails closed): when `--role <role>` is supplied (or `ade.role` matches during `ade-self-session` quota-scarce rerouting), automatic routing is restricted strictly to `allowed_pools` (for example, `techno-euphora-lead` is scoped to `["go", "clinepass"]` and never auto-reroutes to closed weights without an explicit operator `--provider` / `--allow-scarce-pool` override). Under the 2026-11-30 operator ruling (`/steps 2/4`), pools listed in an active role's `allowed_pools` that carry a `judgment` profile in `config/ade.toml` (`go` r38, `clinepass` r40) may also serve `kind == "judgment"` for that role without granting global `judgment_tier` or opening `frontier`. `bin/ade-pi-pools check` exits 0 when every routing Pi service is globally
 accepted, and exits 2 with the blocking names otherwise; `ls` lists checklist
 rows and any per-role grants (`(roles: ...)`). Cursor and Z.ai are globally accepted as of the
-2026-11-08 live path (D3–D5); `go` and `clinepass` stay `accepted = false` globally (`accepted_for_roles = ["techno-euphora-lead"]` only). **`bin/route_agent.py route`, `plan` and `adjust` apply the same gate since 2026-11-22**: an unaccepted Pi service is no candidate there either, and an unreadable acceptance file leaves every Pi service unaccepted (fail closed; [model-routing.md](model-routing.md) B8b).
+2026-11-08 live path (D3–D5), and Anthropic API (`anthropic`, Claude Max monthly API credits) is globally
+accepted as of 2026-12-19 (operator ruling, [pi-services.md](pi-services.md)); `go` and `clinepass` stay `accepted = false` globally (`accepted_for_roles = ["techno-euphora-lead"]` only). **`bin/route_agent.py route`, `plan` and `adjust` apply the same gate since 2026-11-22**: an unaccepted Pi service is no candidate there either, and an unreadable acceptance file leaves every Pi service unaccepted (fail closed; [model-routing.md](model-routing.md) B8b).
 
 B4a. **Doctor advisory (2026-11-10).** `ade-install doctor` / `just install-doctor`
 observes the same acceptance file: it `warn`s naming every still-UNACCEPTED
@@ -169,6 +173,8 @@ Under the 2026-11-08 Pi-only third-party TUI ruling, everything except `claude`,
 | Cursor | `cursor/composer-2.5` (and `cursor/auto`, etc.) | Yes (`cursor` CLI bridge extension) | Subscription (Cursor `third_party` / `auto` pools) | Globally accepted for `ade/auto`; Cursor owns its inner tool loop (`--native-tools` excludes it). |
 | Cline / ClinePass | `clinepass/cline-pass/deepseek-v4.1-flash`, `clinepass-t-e/cline-pass/deepseek-v4.1-flash-1017`, `.../glm-5.3` | **Yes** (`--no-extensions` removes `clinepass`!) | Subscription (ClinePass bundle) | `clinepass` vs `clinepass-t-e` target the primary vs `techno-euphora` accounts; auto-routable only for `ade.role=techno-euphora-lead` (`[pools.clinepass] accepted_for_roles`), off for all other roles unless explicitly requested. |
 | Z.ai | `zai/glm-5.3-flash` (also `glm-5.2`, `glm-5-turbo`) | Built-in / standard Pi | Subscription (Z.ai Coding Plan) | Globally accepted for `ade/auto` (`mechanical`, `bulk`, `research`; no `code` since 2026-11-21). |
+| Anthropic API | `anthropic/claude-opus-5-5`, `anthropic/claude-sonnet-5-5`, `anthropic/claude-haiku-5-5` | Built-in / standard Pi | Expiring grant (Claude Max monthly API credits, `aiuse` `omp`/`claude`) | Globally accepted 2026-12-19 (`api-only`, `judgment`, `code`, `bulk`; no `frontier`); replaces retired `omp` row. |
+| OpenAI API | `openai/gpt-6-luna`, `openai/gpt-6.3-astra`, etc. | Built-in / standard Pi | **Metered PAYG API** (`openai:openai_api` credits exhausted as of 2026-12-19) | Not accepted for automatic routing; manual only pending operator billing decision ([pi-services.md](pi-services.md)). |
 | Gemini / Antigravity | Native Paseo `antigravity` provider (NOT Pi `antigravity/*`); `google/gemini-*` under Pi | Built-in | Native `antigravity`: Google AI Pro/Ultra subscription; Pi `google/*`: **metered API** | Operator ruling 2026-11-21: keep `antigravity` on Paseo's native `antigravity` provider (off Pi; `PI_EXCLUDED_NAMESPACES`). Standalone `agy` CLI retired 2026-11-06. |
 | DeepSeek | `deepseek/deepseek-flash`, `deepseek/deepseek-v4-pro` | Built-in | **Metered API** | Prefer `opencode-go-*` or `clinepass-*` subscriptions for DeepSeek Flash rather than direct metered `deepseek/*`. |
 | Venice / rfab | `venice/*`, `rfab` (`bin/ade-mcp-rfab` / Pi) | Extension / MCP | **Metered / operator-gated** | Operator-gated (`[dispatch].operator_gated`, `accepted = false`): manual only when explicitly asked. |

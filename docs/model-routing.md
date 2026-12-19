@@ -29,7 +29,7 @@ and we should have a timer to start up work 1 minute after the next time window 
 it waits (other frontier families are not a degrade); `bin/fable-wait` keeps the list and arms the one-shot wake
 (`skills/model-routing/SKILL.md` D3a, `docs/scheduling.md`).
 
-Current operator decision: Pi is the sole general-purpose third-party TUI; vendor monthly-plan clients and Hermes remain. The legacy omp/OpenCode transport rows below are marked `retired = true` in policy, so they cannot win automatic dispatch. Their pool metadata is preserved for a validated Pi migration. Pi catalog discovery remains disabled in the generic router to avoid merging independent vendor pools. See [migration evidence and acceptance](tui-security-and-pi-migration.md); API checks and vendor subscription allowances stay distinct.
+Current operator decision: Pi is the sole general-purpose third-party TUI; vendor monthly-plan clients and Hermes remain. The legacy OpenCode transport rows (`opencode-go`, `opencode-zen-free`, `opencode-zen`) remain marked `retired = true` in policy, and retired `omp` stays in `[routing].never_route` and `[routing.adjust].never_target`; the Claude Max monthly API credit grant now routes via the globally accepted Pi `anthropic` service (2026-12-19). Pi catalog discovery remains disabled (`"pi"` in `[routing].never_route`) to avoid merging independent vendor pools. See [migration evidence and acceptance](tui-security-and-pi-migration.md) and [Pi services](pi-services.md); API checks and vendor subscription allowances stay distinct.
 
 ## A. Where the numbers live
 
@@ -105,7 +105,7 @@ A5. **Model families: the newest version, automatically (operator 2026-11-21).**
 | Pool (router service) | Paseo provider | Billing | Notes |
 |---|---|---|---|
 | B1. `claude` | claude | subscription (5-hour and weekly windows; Fable a <=50% sublimit of the weekly) | the lead's own pool; Opus judgment, Sonnet code, Fable frontier (Fable short: wait for the window, never Opus; 2026-11-13, `bin/fable-wait`) |
-| B2. `omp` (retired transport) | omp, disabled | the Claude Max plan's monthly API credits (an expiring grant) | `api-only` first, then judgment (adversary rounds), code, bulk; skipped while omp has no enabled Anthropic login |
+| B2. `anthropic` (replaces retired `omp`, 2026-12-19) | `pi` (`pi/anthropic/claude-*`) | the Claude Max plan's monthly API credits (`aiuse` `omp`/`claude`, `anthropic:claude_api`, expiring grant) | `api-only` first (r1, Sonnet 5.5 high), then judgment (r2, Opus 5.5 high), code (r13, Sonnet 5.5 high), bulk (r35, Haiku 5.5 low); no frontier row; `pool = ["omp", "claude"]` isolates it from familyless `paseo usage` `omp:opencode-go.*` reports; `measured_only = true`, `ready_probe = "pi"`, globally accepted in `config/pi-pool-acceptance.toml` |
 | B3. `codex` | codex | subscription: ChatGPT/Codex monthly plan windows (aiuse `openai:codex`, pool family `default`), isolated from the separate `openai_api` prepaid credits (operator ruling + live proof 2026-11-28: `gpt-6.2-astra` runs on the monthly plan while API credits are $0; supersedes the 2026-11-17 split) | the newest `gpt-*-astra` for frontier only; the newest `gpt-*-sol` (family, A5; gpt-6.2-sol today) for judgment, code (rank 13, ahead of `cursor-auto`'s 14), research and `ui-automation` (rank 4), and `gpt-*-luna` for bulk/mechanical, only while the subscription window is fresh and at least `plenty_min` |
 | B3a. `codex-subscription` (merged into B3, 2026-11-28) | codex | retired split row | merged back into B3 (`codex`, `pool = ["codex", "default"]`) once live verification confirmed `gpt-*-astra` and `gpt-*-sol` bill the monthly Codex subscription rather than OpenAI API prepaid credits |
 | B4. `cursor-auto`, `cursor` | cursor | subscription (Auto and third-party sublimits) | Auto is burn-first; GrokBot's separate Cursor pool (`grok-bot`) is never a target |
@@ -145,9 +145,10 @@ B9a. **Antigravity models and dated changes (updated 2026-11-30).** As of `agy` 
 
 B10. Retired from the router: agy (the agy TUI; Google's plan is the antigravity provider), copilot (the CLI; Paseo's
 Copilot provider replaces it, no router row), zai/zcode, alibaba/qwen, devin, crush, kiro, cline, goose, muse, aider,
-venicecode, pi (2026-11-06), grok (the SuperGrok CLI, 2026-11-07). They are `never_route`, so an aiuse account or a Paseo
+venicecode, pi (bare transport / OpenAI PAYG, 2026-11-06; curated `agent = "pi"` services route by their own service names),
+omp (retired binary, 2026-11-08; replaced by Pi `anthropic` on 2026-12-19), grok (the SuperGrok CLI, 2026-11-07). They are `never_route`, so an aiuse account or a Paseo
 provider row with their name never becomes an unprofiled service. `github` and `realtime-web` remain kinds with no pool,
-and `api-only` survives only on the archived `omp` row, so the unprofiled-kind diagnostic ignores retired pools.
+while `api-only` routes to `anthropic` (`pi/anthropic/claude-sonnet-5-5`).
 
 **Frontier order is a cost ordering.** `codex` carries `frontier = 1` and `claude = 2`, so a frontier slice usually
 goes to the astra family even though `model-tiers` ranks Fable 5.2 above it: astra is the cheaper frontier
@@ -381,9 +382,9 @@ Rules, each tested offline with fixture quota:
    `route` does not offer claude for `frontier` while Fable is short (operator: wait, do not degrade; `plan` prints
    `WAIT for Fable 5.2 ...` with the window's reset, `bin/fable-wait` keeps the list and the one-shot wake), so this refusal
    is the backstop for a profile that names a cheaper frontier model.
-3. `[routing.adjust].never_target` (omp, always, whatever the file says) is excluded from every kind and checked again
+3. `[routing.adjust].never_target` (retired `omp`, always, whatever the file says) is excluded from every kind and checked again
    on the result by exact match on the pool name, its agent and the model's provider prefix, or an `omp-` family name
-   (never a substring: `cursor/composer-2.5` is allowed). Rules 2 and 3 also hold with `enabled = false`.
+   (never a substring: `cursor/composer-2.5` is allowed). The accepted Pi `anthropic` service (2026-12-19) is not in `never_target` and may take adjustment failover for its profiled kinds. Rules 2 and 3 also hold with `enabled = false`.
 4. Running agents are never touched: the output is a launch line for a NEW `paseo run`. No hook, daemon or schedule
    calls `adjust`; the lead runs it where it ran `plan` (D1).
 5. A hold expires after `max_hold_seconds` even without a fresh reading; a timestamp in the future counts as expired.

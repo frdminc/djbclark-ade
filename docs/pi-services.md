@@ -123,12 +123,60 @@ acceptance. No proxy service or credential is installed by this module.
 The migration investigation established native Pi tool/report completion for
 Go, Z.ai, and DeepSeek, and Google tool calls followed by a later completed
 response. Google free-tier multi-step runs need pacing. OpenAI API spending
-and Anthropic API balance were independently blocked; their vendor monthly
+and Anthropic API balance were independently blocked in 2026-11-08; their vendor monthly
 pools are separate. Zen free rejected its free quota. OpenRouter's tested
 shared free models did not establish a reliable task loop. ClinePass automatic
 spending remains reserved for Hermes/Hindsight (manual Pi exception below).
 These observations are dated acceptance results, not universal entitlement
 or billing guarantees. Runtime profiles require their own smoke checks.
+
+## Anthropic API and OpenAI API acceptance check (2026-12-19)
+
+**Anthropic API (`anthropic`, globally accepted 2026-12-19):** Operator ruling
+(2026-12-19) accepted Pi's built-in `anthropic` provider for automatic routing
+(`config/pi-pool-acceptance.toml` `[pools.anthropic] accepted = true`) and
+replaced the retired `omp` `[[service]]` row with `[[service]] name = "anthropic"`
+(`agent = "pi"`, `ready_probe = "pi"`, `measured_only = true`,
+`pool = ["omp", "claude"]`, `grant_days = 30`). Live acceptance evidence:
+
+- **Identity / billing:** `~/.pi/agent/auth.json` configures `anthropic` via
+  `sudo-secretspec get ANTHROPIC_API_KEY` (no literal key). Two turns on
+  `pi/anthropic/claude-sonnet-5-5` debited the Claude Max monthly API credit
+  grant reported by `aiuse` as `omp` (`pool_id = "anthropic:claude_api"`,
+  `pool_family = "claude"`, `window_id = "claude-cloud-credits"`): `spent_usd`
+  moved `$1.22 -> $1.37` and `balance_usd` moved `$198.78 -> $198.63`
+  (`headroom_percent` `99.39 -> 99.315`).
+- **Continuation:** A 2-turn Paseo session launched via
+  `paseo run --provider pi/anthropic/claude-sonnet-5-5 --thinking low` recalled
+  a turn-1 nonce verbatim on a `paseo send` follow-up and archived cleanly.
+- **Quota freshness & isolation:** `aiuse --available --live --json` refreshed
+  the grant in 7.5 s (`fresh: true`). Declaring `pool = ["omp", "claude"]` maps
+  `aiuse`'s `omp/claude` row to `anthropic` while keeping familyless
+  `paseo usage ls` `omp:opencode-go.*` reports isolated so they cannot poison
+  the Anthropic credit balance.
+- **Failure handling:** An invalid model ID (`claude-nonexistent-acceptance-probe`)
+  exited 1 with Anthropic's HTTP 404 `not_found_error` and no silent fallback;
+  `pi-extensions/dynamic-defaults/index.mjs` latches confirmed billing/quota
+  failures (`credit balance is too low`, `insufficient_quota`) via
+  `bin/pi-default --block-service`, and `route_agent.py` fails closed on missing
+  or stale quota or acceptance state.
+- **Scope:** Ranked for `api-only` (1), `judgment` (2, Opus 5.5 high), `code`
+  (13, Sonnet 5.5 high), and `bulk` (35, Haiku 5.5 low); no `frontier` row
+  (Fable/Mythos stays on the gated frontier routes in `docs/gates.md`).
+
+**OpenAI API (`openai/*`, NOT accepted 2026-12-19):** Live audit found that
+`~/.pi/agent/auth.json` holds a literal 164-character `openai` API key (not
+brokered through `sudo-secretspec`), while `aiuse` reports `openai:openai_api`
+prepaid credits ("OpenAI API credits", renewing 2027-01-16) at **0.0%
+exhausted** and the `pi` `payg_api` row (`usable_now: false`, `balance_usd: null`,
+30-day org spend `$186.21`) explicitly notes `"OpenAI organization API spend, not
+remaining credit or Codex subscription quota; funding balance unknown."` A
+minimal `pi --provider openai --model gpt-6-luna --thinking off` call returned
+`OK` (exit 0), confirming live pay-as-you-go billing with no tracked remaining
+grant balance, while deprecated `openai/gpt-5-nano` failed cleanly with HTTP 404
+`model_not_found` (exit 1). OpenAI therefore remains out of automatic routing
+and `[pools.openai]` is not accepted; Codex subscription work stays on Paseo's
+native `codex` provider (`openai:codex`).
 
 ## Venice.ai and Reality Fabricator manual access (2026-11-25)
 

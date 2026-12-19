@@ -106,7 +106,7 @@ def restorable_transport_policy():
     These synthetic fixtures do not describe the current operator policy;
     TestPiConsolidationPolicy checks the actual retirement decision separately.
     """
-    legacy = {"omp", "opencode-go", "opencode-zen-free"}
+    legacy = {"opencode-go", "opencode-zen-free"}
     services = tuple(replace(s, retired=False) if s.name in legacy else s for s in r.SERVICES)
     with mock.patch.object(r, "SERVICES", services), mock.patch.object(
             r, "BY_NAME", {s.name: s for s in services}):
@@ -120,15 +120,26 @@ class RestorableTransportPolicyCase(unittest.TestCase):
 
 class TestPiConsolidationPolicy(unittest.TestCase):
     def test_removed_transports_cannot_win_even_with_full_pools(self):
-        for name in ("omp", "opencode-go", "opencode-zen-free", "opencode-zen"):
+        self.assertNotIn("omp", r.BY_NAME)
+        self.assertIn("omp", r.NEVER_ROUTE)
+        self.assertIn("pi", r.NEVER_ROUTE)
+        for name in ("opencode-go", "opencode-zen-free", "opencode-zen"):
             service = r.BY_NAME[name]
             self.assertTrue(service.retired, name)
             for kind in r.KINDS:
                 self.assertFalse(service.eligible(kind, any_headroom=True), (name, kind))
-        for kind in r.KINDS:
-            choice = r.route(kind, quota=IDLE)
-            if choice:
-                self.assertNotIn(choice.service.acp_agent, ("omp", "opencode"))
+        full = {**IDLE, "omp": {"remaining": 100.0}, "anthropic": {"remaining": 99.0, "age_s": 0}}
+        with mock.patch.object(r, "paseo_providers", return_value={"pi", "claude", "codex", "cursor"}):
+            for kind in r.KINDS:
+                choice = r.route(kind, quota=full)
+                if choice:
+                    self.assertNotIn(choice.service.acp_agent, ("omp", "opencode"))
+                    self.assertNotEqual(choice.service.name, "omp")
+            api = r.route("api-only", quota=full)
+            self.assertIsNotNone(api)
+            self.assertEqual(api.service.name, "anthropic")
+            self.assertEqual(api.service.acp_agent, "pi")
+        # Unmeasured anthropic fails closed for api-only too.
         self.assertIsNone(r.route("api-only", quota=IDLE))
 
 
@@ -190,11 +201,13 @@ class TestDegradation(RestorableTransportPolicyCase):
             r.route("vibes", quota=IDLE)
 
     def test_every_kind_is_servable(self):
-        for kind in r.KINDS:
-            if kind in ("github", "realtime-web"):      # copilot (2026-11-06) and the grok CLI (2026-11-07), their pools, retired
-                self.assertIsNone(r.route(kind, quota=IDLE), kind)
-                continue
-            self.assertIsNotNone(r.route(kind, quota=IDLE), kind)
+        q = {**IDLE, "anthropic": {"remaining": 99.0, "age_s": 0}}
+        with mock.patch.object(r, "paseo_providers", return_value={"pi", "claude", "codex", "cursor"}):
+            for kind in r.KINDS:
+                if kind in ("github", "realtime-web"):      # copilot (2026-11-06) and the grok CLI (2026-11-07), their pools, retired
+                    self.assertIsNone(r.route(kind, quota=q), kind)
+                    continue
+                self.assertIsNotNone(r.route(kind, quota=q), kind)
 
     def test_alternatives_exclude_the_winner(self):
         c = r.route("bulk", quota=IDLE)
@@ -210,8 +223,9 @@ class TestDiscovery(unittest.TestCase):
 
     def test_discovery_includes_curated_services(self):
         names = {s.name for s in r.discover(IDLE)}
-        for curated in ("claude", "codex", "cursor-auto", "omp"):
+        for curated in ("claude", "codex", "cursor-auto", "anthropic"):
             self.assertIn(curated, names)
+        self.assertNotIn("omp", names)
 
     def test_unknown_provider_becomes_routable_conservatively(self):
         found = r.discover({**IDLE, "brand-new-vendor": {"remaining": 80.0}})
@@ -1767,106 +1781,105 @@ class TestOmpReadyRoster(RestorableTransportPolicyCase):
 
     def setUp(self):
         super().setUp()
-        patcher = mock.patch.dict(os.environ, {"ROUTE_AGENT_OMP_READY": "1"})
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        self.enterContext(mock.patch.object(r, "paseo_providers", return_value={"pi", "claude", "codex", "cursor"}))
 
-    def test_a_measured_full_omp_pool_beats_another_measured_idle_pool_for_bulk(self):
+    def test_a_measured_full_anthropic_pool_beats_another_measured_idle_pool_for_bulk(self):
         q = {**{k: {"remaining": 0.0} for k in IDLE},
-             "fresh-pool": {"remaining": 99.0}, "murky-pool": {}, "omp": {"remaining": 100.0}}
-        self.assertEqual(r.route("bulk", quota=q).service.name, "omp")
-        # ...and a drained omp leaves the original ordering alone.
-        q["omp"] = {"remaining": 0.0}
+             "fresh-pool": {"remaining": 99.0}, "murky-pool": {},
+             "anthropic": {"remaining": 100.0, "age_s": 0}}
+        self.assertEqual(r.route("bulk", quota=q).service.name, "anthropic")
+        # ...and a drained anthropic leaves the original ordering alone.
+        q["anthropic"] = {"remaining": 0.0, "age_s": 0}
         self.assertEqual(r.route("bulk", quota=q, need_profile=False).service.name, "fresh-pool")
 
-    def test_omp_is_the_room_when_every_other_code_pool_is_drained(self):
+    def test_anthropic_is_the_room_when_every_other_code_pool_is_drained(self):
         drained = {k: {"remaining": 1.0} for k in IDLE}
-        self.assertIsNone(r.plan(["code"], quota={**drained, "omp": {"remaining": 1.0}})[0][1])
-        c = r.plan(["code"], quota={**drained, "omp": {"remaining": 100.0}})[0][1]
+        self.assertIsNone(r.plan(["code"], quota={**drained, "anthropic": {"remaining": 1.0, "age_s": 0}})[0][1])
+        c = r.plan(["code"], quota={**drained, "anthropic": {"remaining": 100.0, "age_s": 0}})[0][1]
         self.assertIsNotNone(c)
-        self.assertEqual(c.service.name, "omp")
+        self.assertEqual(c.service.name, "anthropic")
 
-    def test_omp_with_room_is_inside_the_2026_10_18_quality_band(self):
-        """omp (code r13) is within quality_max_rank_gap of the band's best (r11), so with credits
-        left the case no longer queues; with omp drained it still does."""
+    def test_anthropic_with_room_is_inside_the_2026_10_18_quality_band(self):
+        """anthropic (code r13) is within quality_max_rank_gap of the band's best (r12), so with credits
+        left the case no longer queues; with anthropic drained it still does."""
         case = TestQualityBand.CASE
-        c = r.route("code", quota={**case, "omp": {"remaining": 100.0}})
+        c = r.route("code", quota={**case, "anthropic": {"remaining": 100.0, "age_s": 0}})
         self.assertIsNotNone(c)
-        self.assertEqual(c.service.name, "omp")
-        self.assertIsNone(r.route("code", quota={**case, "omp": {"remaining": 1.0}}))
+        self.assertEqual(c.service.name, "anthropic")
+        self.assertIsNone(r.route("code", quota={**case, "anthropic": {"remaining": 1.0, "age_s": 0}}))
         self.assertIn("quality_max_rank_gap",
-                      r.unrouted_why("code", {**case, "omp": {"remaining": 1.0}}))
+                      r.unrouted_why("code", {**case, "anthropic": {"remaining": 1.0, "age_s": 0}}))
 
 
 class TestOmpCreditsTier(RestorableTransportPolicyCase):
-    """Operator 2026-10-19: omp (the Claude Max plan's monthly API credits) is a normal tier, no
-    per-run approval: `api-only` work first, code/bulk so the grant is spent before it expires."""
+    """Operator 2026-10-19 & 2026-12-19: `anthropic` (Pi Anthropic API backed by Claude Max monthly API
+    credits, aiuse `omp`/`claude`) is a normal tier, no per-run approval: `api-only` work first,
+    judgment/code/bulk so the grant is spent before it expires."""
 
-    # Credits 100% left, expiring 16 days out of a 30-day grant (omp's real snapshot shape: a
+    # Credits 100% left, expiring 16 days out of a 30-day grant (when pace is absent: a
     # reset date, no window_minutes, no pace). Relative to now: the router reads the clock.
     @property
     def EXPIRY(self):
         return (datetime.now(UTC) + timedelta(days=16)).isoformat()
 
     def quota(self, remaining=99.7, **over):
-        q = {**IDLE, "omp": {"remaining": remaining, "resets_at": self.EXPIRY,
-                             "window_minutes": None, "pace_ratio": None}}
+        q = {**IDLE, "anthropic": {"remaining": remaining, "age_s": 0, "resets_at": self.EXPIRY,
+                                   "window_minutes": None, "pace_ratio": None}}
         q.update(over)
         return q
 
     def setUp(self):
         super().setUp()
-        patcher = mock.patch.dict(os.environ, {"ROUTE_AGENT_OMP_READY": "1"})
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        self.enterContext(mock.patch.object(r, "paseo_providers", return_value={"pi", "claude", "codex", "cursor"}))
 
-    def test_omp_is_no_longer_gated_anywhere(self):
-        self.assertNotIn("omp", r.OPERATOR_GATED)
-        self.assertNotIn("omp", r.POLICY["dispatch"]["operator_gated"])
+    def test_anthropic_is_no_longer_gated_anywhere(self):
+        self.assertNotIn("anthropic", r.OPERATOR_GATED)
+        self.assertNotIn("anthropic", r.POLICY["dispatch"]["operator_gated"])
         self.assertIn("hermes", r.POLICY["dispatch"]["operator_gated"])
 
-    def test_omp_is_eligible_for_code_and_bulk_without_operator_approval(self):
+    def test_anthropic_is_eligible_for_code_and_bulk_without_operator_approval(self):
         env = {k: v for k, v in os.environ.items() if k != "ACP_OPERATOR_APPROVED"}
         with mock.patch.dict(os.environ, env, clear=True):
-            svc = r.BY_NAME["omp"]
-            self.assertTrue(svc.eligible("code"))
-            self.assertTrue(svc.eligible("bulk"))
-            self.assertTrue(svc.eligible("api-only"))
-            self.assertTrue(svc.eligible("judgment"))     # adversary rounds, 2026-10-23
-            self.assertFalse(svc.eligible("frontier"))
-            self.assertIn("omp", {s.name for s in r.discover(self.quota())})
+            svc = r.BY_NAME["anthropic"]
+            q = self.quota()
+            self.assertTrue(svc.eligible("code", q))
+            self.assertTrue(svc.eligible("bulk", q))
+            self.assertTrue(svc.eligible("api-only", q))
+            self.assertTrue(svc.eligible("judgment", q))     # adversary rounds, 2026-10-23
+            self.assertFalse(svc.eligible("frontier", q))
+            self.assertIn("anthropic", {s.name for s in r.discover(q)})
 
-    def test_omp_takes_judgment_on_opus_when_claude_is_drained_and_never_frontier(self):
-        """Adversary rounds go to omp (2026-10-23): Opus 5.5 at high on the credits. With claude
-        drained it is the only judgment pool left; frontier never lands on omp."""
+    def test_anthropic_takes_judgment_on_opus_when_claude_is_drained_and_never_frontier(self):
+        """Adversary rounds go to anthropic (2026-10-23, Pi-accepted 2026-12-19): Opus 5.5 at high on
+        the API credits. With claude drained it wins judgment; frontier never lands on anthropic."""
         drained = self.quota(claude={"remaining": 0.0})
         c = r.route("judgment", quota=drained)
-        self.assertEqual(c.service.name, "omp")
+        self.assertEqual(c.service.name, "anthropic")
         self.assertEqual(c.model, "anthropic/claude-opus-5-5 --effort high")
-        self.assertNotIn("omp", {s.name for s in r.SERVICES if s.eligible("frontier")})
-        self.assertEqual(r.route("judgment", quota=self.quota(omp={"remaining": 0.0}), role="keeper").service.name, "claude")
+        self.assertNotIn("anthropic", {s.name for s in r.SERVICES if s.eligible("frontier", any_headroom=True)})
+        self.assertEqual(r.route("judgment", quota=self.quota(anthropic={"remaining": 0.0, "age_s": 0}), role="keeper").service.name, "claude")
 
     def test_api_only_is_a_kind_for_the_api_billing_pool(self):
         self.assertIn("api-only", r.KINDS)
-        self.assertEqual([s.name for s in r.SERVICES if s.eligible("api-only")], ["omp"])
+        self.assertEqual([s.name for s in r.SERVICES if s.eligible("api-only", any_headroom=True)], ["anthropic"])
         c = r.route("api-only", quota=self.quota())
         self.assertIsNotNone(c)
-        self.assertEqual(c.service.name, "omp")
+        self.assertEqual(c.service.name, "anthropic")
         self.assertIn("claude", c.model)
         self.assertEqual(c.kind, "api-only")
 
     def test_api_only_ignores_the_acp_readiness_probe(self):
-        """api-only is the caller's own API call, so a broken omp login does not block it."""
-        with mock.patch.dict(os.environ, {"ROUTE_AGENT_OMP_READY": "0"}):
-            self.assertEqual(r.route("api-only", quota=self.quota()).service.name, "omp")
+        """api-only is the caller's own API call, so a disabled Pi provider in Paseo does not block it."""
+        with mock.patch.object(r, "paseo_providers", return_value={"claude", "codex"}):
+            self.assertEqual(r.route("api-only", quota=self.quota()).service.name, "anthropic")
 
-    def test_omp_gets_code_slices_so_the_credits_are_spent(self):
-        # Every other code pool at its floor: omp, with the grant untouched, takes the slice.
+    def test_anthropic_gets_code_slices_so_the_credits_are_spent(self):
+        # Every other code pool at its floor: anthropic, with the grant untouched, takes the slice.
         q = {name: {"remaining": 0.0} for name in IDLE}
         q["claude"] = {"remaining": 10.0}
         q = self.quota(**{k: v for k, v in q.items()})
         c = r.route("code", quota=q)
-        self.assertEqual(c.service.name, "omp")
+        self.assertEqual(c.service.name, "anthropic")
         self.assertEqual(c.model, "anthropic/claude-sonnet-5-5 --effort high")
 
     def test_unspent_grant_far_ahead_of_an_even_spend_earns_the_burn_bonus(self):
@@ -1874,7 +1887,7 @@ class TestOmpCreditsTier(RestorableTransportPolicyCase):
         waste = r.grant_waste(99.7, self.EXPIRY, 30)
         self.assertAlmostEqual(waste, 99.7 - 100 * 16 / 30, delta=1.0)
         c = r.route("code", quota=self.quota())
-        self.assertEqual(c.service.name, "omp")
+        self.assertEqual(c.service.name, "anthropic")
         self.assertIn("burn before reset", c.why)
 
     def test_grant_waste_is_zero_when_spending_on_schedule_and_none_when_unknown(self):
@@ -1887,18 +1900,18 @@ class TestOmpCreditsTier(RestorableTransportPolicyCase):
 
     def test_late_month_unspent_credits_win_code_over_a_healthy_pool(self):
         soon = (datetime.now(UTC) + timedelta(days=3)).isoformat()
-        q = self.quota(omp={"remaining": 90.0, "resets_at": soon,
-                            "window_minutes": None, "pace_ratio": None})
+        q = self.quota(anthropic={"remaining": 90.0, "age_s": 0, "resets_at": soon,
+                                  "window_minutes": None, "pace_ratio": None})
         q["claude"] = {"remaining": 60.0}
         c = r.route("code", quota=q)
-        self.assertEqual(c.service.name, "omp")
+        self.assertEqual(c.service.name, "anthropic")
         self.assertIn("burn before reset", c.why)
 
-    def test_not_ready_omp_is_skipped_for_dispatch_kinds_but_not_for_api_only(self):
-        with mock.patch.dict(os.environ, {"ROUTE_AGENT_OMP_READY": "0"}):
+    def test_not_ready_pi_skips_anthropic_for_dispatch_kinds_but_not_for_api_only(self):
+        with mock.patch.object(r, "paseo_providers", return_value={"claude", "codex"}):
             for kind in ("code", "bulk"):
                 c = r.route(kind, quota=self.quota())
-                self.assertNotEqual(c.service.name if c else None, "omp", kind)
+                self.assertNotEqual(c.service.name if c else None, "anthropic", kind)
 
     def test_readiness_probe_reads_only_an_enabled_anthropic_login(self):
         import sqlite3
@@ -1937,7 +1950,7 @@ class TestQuotaFromAiuseAvailable(unittest.TestCase):
              "windows": [{"label": "weekly", "remaining_percent": 60.0, "pool_family": "default",
                           "headroom_percent": 60.0, "state": "ok"}]},
             {"provider": "omp", "age_seconds": 30, "windows": [
-                {"label": "omp credits", "remaining_percent": 2.0, "headroom_percent": 2.0,
+                {"label": "omp credits", "pool_family": "claude", "remaining_percent": 2.0, "headroom_percent": 2.0,
                  "state": "tight", "resets_at": (now + timedelta(days=19)).isoformat()}]},
         ]
 
@@ -1964,39 +1977,40 @@ class TestQuotaFromAiuseAvailable(unittest.TestCase):
         return quota, age, err.getvalue()
 
     def test_override_row_wins_over_the_snapshot_file(self):
-        # the file says omp is nearly empty; aiuse's read-time override says 80% left,
+        # the file says anthropic (omp/claude) is nearly empty; aiuse's read-time override says 80% left,
         # and 3.8-only fields (expires_at, burn_before_reset, source) are tolerated
-        row = {"provider": "omp", "age_seconds": 5, "expires_at": "2026-11-08T00:00:00Z",
+        row = {"provider": "omp", "pool_family": "claude", "age_seconds": 5, "expires_at": "2026-11-08T00:00:00Z",
                "burn_before_reset": True, "source": "override",
-               "windows": [{"label": "omp credits", "remaining_percent": 80.0,
+               "windows": [{"label": "omp credits", "pool_family": "claude", "remaining_percent": 80.0,
                             "headroom_percent": 80.0, "state": "ok", "source": "override",
                             "resets_at": "2026-11-08T00:00:00+00:00"}]}
         path = self.write("a.json", self.payload([row]))
         quota, age, _ = self.load({"ROUTE_AGENT_AIUSE_JSON": str(path)})
-        self.assertEqual(quota["omp"]["remaining"], 80.0)
+        self.assertEqual(quota["anthropic"]["remaining"], 80.0)
         self.assertEqual(r.QuotaSource.kind, "canned")
         self.assertEqual(age, 20.0)
         self.assertIsNone(r.quota_source_info()["fallback_reason"])
 
     def test_row_without_3_8_fields_still_loads(self):
-        row = {"provider": "omp", "windows": [{"label": "omp credits", "headroom_percent": 55.0}]}
+        row = {"provider": "omp", "pool_family": "claude",
+               "windows": [{"label": "omp credits", "pool_family": "claude", "headroom_percent": 55.0}]}
         path = self.write("a.json", self.payload([row]))
         quota, _, _ = self.load({"ROUTE_AGENT_AIUSE_JSON": str(path)})
-        self.assertEqual(quota["omp"]["remaining"], 55.0)
+        self.assertEqual(quota["anthropic"]["remaining"], 55.0)
 
     def test_pool_missing_from_available_reads_exhausted_not_unknown(self):
         path = self.write("a.json", self.payload([]))
         quota, _, _ = self.load({"ROUTE_AGENT_AIUSE_JSON": str(path)})
         self.assertEqual(quota["codex"]["remaining"], 0.0)
-        self.assertEqual(quota["omp"]["remaining"], 0.0)
+        self.assertEqual(quota["anthropic"]["remaining"], 0.0)
 
     def test_reading_expired_row_is_unknown(self):
-        row = {"provider": "omp", "age_seconds": 5, "reading_expired": True,
-               "windows": [{"label": "omp credits", "remaining_percent": 90.0,
+        row = {"provider": "omp", "pool_family": "claude", "age_seconds": 5, "reading_expired": True,
+               "windows": [{"label": "omp credits", "pool_family": "claude", "remaining_percent": 90.0,
                             "headroom_percent": 90.0, "state": "ok"}]}
         path = self.write("a.json", self.payload([row]))
         quota, _, _ = self.load({"ROUTE_AGENT_AIUSE_JSON": str(path)})
-        self.assertIsNone(quota["omp"]["remaining"])
+        self.assertIsNone(quota["anthropic"]["remaining"])
 
     def test_missing_aiuse_falls_back_to_the_file_and_says_so(self):
         with mock.patch.object(r.shutil, "which", return_value=None):
@@ -2115,7 +2129,8 @@ class TestQuotaFromAiuseAvailable(unittest.TestCase):
         self.assertEqual(quota["codex"]["remaining"], 100.0)
 
     def test_unknown_or_nonfinite_age_does_not_zero_absent_pools_and_rows_are_stale(self):
-        row = {"provider": "omp", "windows": [{"label": "c", "headroom_percent": 70.0}]}
+        row = {"provider": "omp", "pool_family": "claude",
+               "windows": [{"label": "c", "pool_family": "claude", "headroom_percent": 70.0}]}
         for name, extra in (("nan", {"age_seconds": float("nan")}),
                             ("none", {"age_seconds": None}),
                             ("negative", {"age_seconds": -5})):
@@ -2124,7 +2139,7 @@ class TestQuotaFromAiuseAvailable(unittest.TestCase):
                 path = self.write("age.json", r.json.dumps(payload))
                 quota, _, _ = self.load({"ROUTE_AGENT_AIUSE_JSON": str(path)})
                 self.assertEqual(quota["codex"]["remaining"], 60.0)   # not zeroed
-                self.assertIsNone(quota["omp"]["remaining"])           # stale row
+                self.assertIsNone(quota["anthropic"]["remaining"])     # stale row
 
     def test_stale_payload_does_not_zero_absent_pools(self):
         path = self.write("old.json", self.payload([], age_seconds=r.STALE_SOFT + 100))
@@ -2141,11 +2156,11 @@ class TestQuotaFromAiuseAvailable(unittest.TestCase):
         self.assertEqual(quota["codex"]["remaining"], 0.0)
 
     def test_subprocess_with_valid_rows(self):
-        body = r.json.dumps(self.payload([{"provider": "omp", "windows": [
-            {"label": "c", "headroom_percent": 42.0, "state": "ok"}]}]))
+        body = r.json.dumps(self.payload([{"provider": "omp", "pool_family": "claude", "windows": [
+            {"label": "c", "pool_family": "claude", "headroom_percent": 42.0, "state": "ok"}]}]))
         quota, _age, _ = self.load({"ROUTE_AGENT_AIUSE_BIN": self.fake_aiuse(body, 0)})
         self.assertEqual(r.QuotaSource.kind, "aiuse")
-        self.assertEqual(quota["omp"]["remaining"], 42.0)
+        self.assertEqual(quota["anthropic"]["remaining"], 42.0)
         self.assertEqual(quota["codex"]["remaining"], 0.0)
 
     def test_timeout_falls_back_quickly(self):
@@ -2189,8 +2204,8 @@ class TestQuotaFromAiuseAvailable(unittest.TestCase):
             "#!/bin/sh\n"
             f"n=$(cat {shlex.quote(str(counter))}); n=$((n+1)); echo $n > {shlex.quote(str(counter))}\n"
             "cat <<EOF\n"
-            '{"age_seconds": 5, "available": [{"provider": "omp", "age_seconds": 5, "windows": '
-            '[{"label": "c", "headroom_percent": $((n*10))}]}]}\n'
+            '{"age_seconds": 5, "available": [{"provider": "omp", "pool_family": "claude", "age_seconds": 5, "windows": '
+            '[{"label": "c", "pool_family": "claude", "headroom_percent": $((n*10))}]}]}\n'
             "EOF\n")
         script.chmod(0o755)
         return str(script)
@@ -2200,15 +2215,15 @@ class TestQuotaFromAiuseAvailable(unittest.TestCase):
         clock = [1000.0]
         with mock.patch.object(r.time, "monotonic", side_effect=lambda: clock[0]):
             q1, age1, _ = self.load({"ROUTE_AGENT_AIUSE_BIN": exe})
-            self.assertEqual(q1["omp"]["remaining"], 10.0)
+            self.assertEqual(q1["anthropic"]["remaining"], 10.0)
             self.assertEqual(age1, 5.0)
             clock[0] += 20
             q2, age2, _ = self.load({"ROUTE_AGENT_AIUSE_BIN": exe})
-            self.assertEqual(q2["omp"]["remaining"], 10.0)      # the old reading ...
+            self.assertEqual(q2["anthropic"]["remaining"], 10.0)      # the old reading ...
             self.assertEqual(age2, 25.0)                         # ... aged by the elapsed time
             clock[0] += 20
             q3, age3, _ = self.load({"ROUTE_AGENT_AIUSE_BIN": exe})
-            self.assertEqual(q3["omp"]["remaining"], 20.0)      # a fresh spawn
+            self.assertEqual(q3["anthropic"]["remaining"], 20.0)      # a fresh spawn
             self.assertEqual(age3, 5.0)
 
     def test_cached_reading_goes_stale_as_it_ages(self):
@@ -2314,13 +2329,43 @@ class TestQuotaFromAiuseAvailable(unittest.TestCase):
         self.assertEqual(quota["codex"]["remaining"], 0.0)
 
     def test_row_carries_binding_window_and_operator_gate(self):
-        row = {"provider": "omp", "usable_now": True, "headroom_percent": 33.0,
+        row = {"provider": "omp", "pool_family": "claude", "usable_now": True, "headroom_percent": 33.0,
                "binding_window": "omp credits", "available_at": None,
                "requires_operator_approval": True}
         quota, _, _ = self.load({"ROUTE_AGENT_AIUSE_JSON": str(self.rows_payload([row]))})
-        self.assertEqual(quota["omp"]["remaining"], 33.0)
-        self.assertEqual(quota["omp"]["binding_window"], "omp credits")
-        self.assertTrue(quota["omp"]["requires_operator_approval"])
+        self.assertEqual(quota["anthropic"]["remaining"], 33.0)
+        self.assertEqual(quota["anthropic"]["binding_window"], "omp credits")
+        self.assertTrue(quota["anthropic"]["requires_operator_approval"])
+
+    def test_paseo_familyless_omp_opencode_go_report_does_not_poison_anthropic_credits(self):
+        """Regression (2026-12-19): Paseo's `sourceId: omp`, `id: omp:opencode-go.<hash>` report carries
+        OpenCode Go windows with no pool_family. Because `anthropic` claims `pool = ["omp", "claude"]`,
+        only aiuse's `omp/claude` grant funds `anthropic` and Paseo's familyless `omp` row is ignored."""
+        aiuse_row = {
+            "provider": "omp", "vendor": "anthropic", "pool_id": "anthropic:claude_api",
+            "pool_family": "claude", "usable_now": True, "headroom_percent": 99.3, "age_seconds": 7.0,
+            "windows": [{"label": "credits", "pool_family": "claude", "remaining_percent": 99.3,
+                         "headroom_percent": 99.3, "resets_at": "2027-01-08T00:00:00+00:00",
+                         "window_minutes": 43800, "pace_ratio": 0.02}],
+        }
+        paseo_rows = [{
+            "sourceId": "omp",
+            "id": "omp:opencode-go.8c8bdcc86c7d960097aff2257f7bd509",
+            "fetchedAt": datetime.now(UTC).isoformat(),
+            "report": {
+                "status": "available",
+                "windows": [{"id": "rolling-5h", "label": "5 Hour limit", "remainingPct": 20}],
+                "balances": [],
+            },
+        }]
+        paseo_file = self.write("paseo-usage.json", paseo_rows)
+        quota, _, _ = self.load({
+            "ROUTE_AGENT_AIUSE_JSON": str(self.rows_payload([aiuse_row])),
+            "ROUTE_AGENT_PASEO_USAGE_JSON": str(paseo_file),
+        })
+        self.assertEqual(quota["anthropic"]["remaining"], 99.3)
+        self.assertNotIn("5 Hour limit", quota["anthropic"]["windows"])
+        self.assertNotIn("omp", quota)
 
     def test_live_aiuse_matches_the_file_read(self):
         # opt-in: spawns the host's real aiuse and reads ~/.cache/aiuse (conftest keeps the
@@ -2413,7 +2458,7 @@ class TestQuotaFromAiuseAvailable(unittest.TestCase):
             "junk", {"provider": 3}, {"provider": ""}, {"provider": "grok", "pool_family": 7}])
         quota, _, _ = self.load({"ROUTE_AGENT_AIUSE_JSON": str(path)})
         self.assertEqual(r.QuotaSource.kind, "canned")
-        self.assertEqual(quota["omp"]["remaining"], 70.0)
+        self.assertEqual(quota["anthropic"]["remaining"], 70.0)
         self.assertNotIn("grok", quota)
 
     def test_excluded_is_not_consulted_on_the_file_fallback(self):
@@ -2443,12 +2488,12 @@ class TestQuotaFromAiuseAvailable(unittest.TestCase):
 
     # -- Codex P2s: the payload's `fresh` marker, and row validation ------------------------
 
-    GOOD_ROW: ClassVar[dict[str, Any]] = {"provider": "omp", "usable_now": True, "headroom_percent": 70.0}
+    GOOD_ROW: ClassVar[dict[str, Any]] = {"provider": "omp", "pool_family": "claude", "usable_now": True, "headroom_percent": 70.0}
 
     def test_fresh_false_reads_every_row_unknown_and_zeroes_nothing(self):
         path = self.write("f.json", self.payload([self.GOOD_ROW], fresh=False, age_seconds=5))
         quota, age, _ = self.load({"ROUTE_AGENT_AIUSE_JSON": str(path)})
-        self.assertIsNone(quota["omp"]["remaining"])
+        self.assertIsNone(quota["anthropic"]["remaining"])
         self.assertEqual(quota["codex"]["remaining"], 60.0)        # absent pool not zeroed
         self.assertGreater(age, r.STALE_SOFT)
         self.assertIn("fresh=False", r.quota_source_info()["detail"])
@@ -2472,7 +2517,7 @@ class TestQuotaFromAiuseAvailable(unittest.TestCase):
              self.gemini_row()], fresh=False, age_seconds=830.0,
             stale_pools=stale))
         quota, age, _ = self.load({"ROUTE_AGENT_AIUSE_JSON": str(path)})
-        self.assertEqual(quota["omp"]["remaining"], 70.0)
+        self.assertEqual(quota["anthropic"]["remaining"], 70.0)
         self.assertEqual(quota["codex"]["remaining"], 55.0)
         self.assertIsNone(quota["antigravity-neon"]["remaining"])     # the listed pool reads unknown
         self.assertEqual(age, 830.0)                                 # the payload's own age, not forced stale
@@ -2504,7 +2549,7 @@ class TestQuotaFromAiuseAvailable(unittest.TestCase):
         quota = self.stale_gemini_quota(age_seconds=700.0)
         self.assertEqual(quota["antigravity-neon"]["remaining"], 100.0)
         self.assertEqual(quota["antigravity-neon"]["age_s"], 700.0)
-        self.assertEqual(quota["omp"]["remaining"], 70.0)
+        self.assertEqual(quota["anthropic"]["remaining"], 70.0)
         self.assertIn("reused reading kept for antigravity/gemini", r.quota_source_info()["detail"])
 
     def test_a_reused_reading_opens_research_when_nothing_else_has_room(self):
@@ -2609,11 +2654,11 @@ class TestQuotaFromAiuseAvailable(unittest.TestCase):
             self.assertIsNone(quota["antigravity-neon"]["remaining"], env)
 
     def test_a_listed_pool_is_unknown_and_a_pool_absent_from_a_young_payload_still_reads_spent(self):
-        stale = [{"provider": "omp", "pool_family": None}]
+        stale = [{"provider": "omp", "pool_family": "claude"}]
         path = self.write("sp.json", self.payload(
             [self.GOOD_ROW], fresh=False, age_seconds=5, stale_pools=stale))
         quota, _, _ = self.load({"ROUTE_AGENT_AIUSE_JSON": str(path)})
-        self.assertIsNone(quota["omp"]["remaining"])
+        self.assertIsNone(quota["anthropic"]["remaining"])
         self.assertEqual(quota["codex"]["remaining"], 0.0)            # absent from a young payload: spent
 
     def test_stale_pools_does_not_stale_a_family_it_does_not_name(self):
@@ -2717,7 +2762,7 @@ class TestQuotaFromAiuseAvailable(unittest.TestCase):
                         "available": [self.GOOD_ROW, self.codex_row(), gem_row], **extra}
                 path = self.write("fs.json", r.json.dumps(body))
                 quota, age, _ = self.load({"ROUTE_AGENT_AIUSE_JSON": str(path)})
-                self.assertIsNone(quota["omp"]["remaining"])
+                self.assertIsNone(quota["anthropic"]["remaining"])
                 self.assertIsNone(quota["codex"]["remaining"])
                 self.assertGreater(age, r.STALE_SOFT)
                 self.assertIn("read as stale", r.quota_source_info()["detail"])
@@ -2756,19 +2801,19 @@ class TestQuotaFromAiuseAvailable(unittest.TestCase):
     def test_an_ageless_unlisted_row_reads_stale_in_per_pool_mode(self):
         """Adversary 2026-11-13 F3: it must not borrow the young snapshot's age."""
         stale = [{"provider": "antigravity", "pool_family": "gemini"}]
-        ageless = {"provider": "omp", "usable_now": True, "headroom_percent": 70.0}
+        ageless = {"provider": "omp", "pool_family": "claude", "usable_now": True, "headroom_percent": 70.0}
         path = self.write("ageless.json", self.payload(
             [ageless, dict(self.codex_row(), age_seconds=20), dict(self.gemini_row(), age_seconds=r.STALE_REUSE_MAX_AGE + 100)],
             fresh=False, age_seconds=30.0, stale_pools=stale))
         quota, _, _ = self.load({"ROUTE_AGENT_AIUSE_JSON": str(path)})
-        self.assertIsNone(quota["omp"]["remaining"])
+        self.assertIsNone(quota["anthropic"]["remaining"])
         self.assertEqual(quota["codex"]["remaining"], 55.0)   # a row with its own age keeps it
         self.assertIsNone(quota["antigravity-neon"]["remaining"])
 
     def test_fresh_true_with_young_age_behaves_as_before(self):
         path = self.write("f.json", self.payload([self.GOOD_ROW], fresh=True, age_seconds=5))
         quota, _, _ = self.load({"ROUTE_AGENT_AIUSE_JSON": str(path)})
-        self.assertEqual(quota["omp"]["remaining"], 70.0)
+        self.assertEqual(quota["anthropic"]["remaining"], 70.0)
         self.assertEqual(quota["codex"]["remaining"], 0.0)
 
     def test_no_fresh_key_uses_the_age_rule(self):
@@ -2777,8 +2822,8 @@ class TestQuotaFromAiuseAvailable(unittest.TestCase):
         old = self.write("o.json", r.json.dumps({**base, "age_seconds": r.STALE_SOFT + 60}))
         q_young, _, _ = self.load({"ROUTE_AGENT_AIUSE_JSON": str(young)})
         q_old, _, _ = self.load({"ROUTE_AGENT_AIUSE_JSON": str(old)})
-        self.assertEqual(q_young["omp"]["remaining"], 70.0)
-        self.assertIsNone(q_old["omp"]["remaining"])
+        self.assertEqual(q_young["anthropic"]["remaining"], 70.0)
+        self.assertIsNone(q_old["anthropic"]["remaining"])
 
     def test_invalid_row_falls_back_to_the_file_with_nothing_zeroed(self):
         bad_rows = {

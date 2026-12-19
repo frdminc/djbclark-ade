@@ -1318,6 +1318,7 @@ def test_observe_pi_pools_warns_unaccepted_quiet_on_accepted(tmp_path):
     path = root / "config" / "pi-pool-acceptance.toml"
     path.parent.mkdir(parents=True)
     path.write_text(
+        "[pools.anthropic]\naccepted = true\n"
         "[pools.cursor]\naccepted = true\n"
         "[pools.zai]\naccepted = true\n"
         "[pools.grok]\naccepted = false\n"
@@ -1333,6 +1334,7 @@ def test_observe_pi_pools_warns_unaccepted_quiet_on_accepted(tmp_path):
     assert "UNACCEPTED" in o.detail
     assert "never writes accepted=true" in o.detail
     # Accepted shortlist stays quiet in the warn text.
+    assert "anthropic" not in o.detail.lower()
     assert "cursor" not in o.detail.lower()
     assert "zai" not in o.detail.lower()
     assert path.read_bytes() == before
@@ -1345,6 +1347,7 @@ def test_observe_pi_pools_ok_when_all_accepted(tmp_path):
     path.parent.mkdir(parents=True)
     # Cover every routing Pi service so status_rows has no unaccepted routing gap.
     path.write_text(
+        "[pools.anthropic]\naccepted = true\n"
         "[pools.cursor]\naccepted = true\n"
         "[pools.zai]\naccepted = true\n"
         "[pools.clinepass]\naccepted = true\n"
@@ -1400,6 +1403,7 @@ def test_shipped_acceptance_warns_checklist_quiet_on_cursor_zai():
     assert o is not None and o.status == "warn"
     for name in ("grok", "sipb", "go"):  # antigravity accepted 2026-11-19
         assert name in o.detail
+    assert "anthropic" not in o.detail.lower()
     assert "cursor" not in o.detail.lower()
     assert "zai" not in o.detail.lower()
     assert path.read_bytes() == before

@@ -22,6 +22,14 @@ accepted = true
 # 2026-11-08: Flash native-tools mechanical + shortlist (docs/pi-defaults.md B1, D3)
 note = "Z.ai Coding Plan GLM 5.3 Flash"
 
+[pools.anthropic]
+accepted = true
+# 2026-12-19 (operator ruling relayed by tendcf lead dd024d68): live acceptance passed on Pi Anthropic API
+# (ANTHROPIC_API_KEY via sudo-secretspec): 2-turn Paseo continuation on pi/anthropic/claude-sonnet-5-5,
+# verified debit against aiuse's Claude Max monthly API credit grant (omp/claude, anthropic:claude_api:
+# $198.78 -> $198.63, fresh 7.5s reading), and clean fail-closed 404/latch failure handling.
+note = "Claude Max monthly API credits via Pi Anthropic API (aiuse omp/claude)"
+
 [pools.grok]
 accepted = false
 # 2026-11-08: basic tool check only; continuation/quota/identity pending (docs/pi-services.md)

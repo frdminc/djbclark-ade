@@ -253,8 +253,19 @@ def test_clinepass_in_scope_still_needs_the_pi_acceptance(accept):
 def test_the_live_acceptance_file_keeps_clinepass_off_automatic_routing(monkeypatch):
     monkeypatch.delenv("PI_POOL_ACCEPTANCE", raising=False)
     assert "clinepass" in r.pi_unaccepted_services()
+    assert "anthropic" not in r.pi_unaccepted_services()
     assert "cursor" not in r.pi_unaccepted_services() and "zai" not in r.pi_unaccepted_services()
     assert chosen("bulk", drained(clinepass=100.0), "techno-euphora") is None
+
+
+def test_never_route_pi_and_omp_block_bare_names_without_blocking_accepted_anthropic(accept, pi_ready):
+    assert "pi" in r.NEVER_ROUTE and "omp" in r.NEVER_ROUTE
+    accept(ACCEPT_ALL + "\n[pools.anthropic]\naccepted = true\n")
+    quota = drained(anthropic=99.0)
+    quota["anthropic"].update(age_s=0.0, windows={"credits": 99.0})
+    assert chosen("api-only", quota, "djbclark-ade") == "anthropic"
+    accept(ACCEPT_ALL + "\n[pools.anthropic]\naccepted = false\n")
+    assert chosen("api-only", quota, "djbclark-ade") is None
 
 
 def test_ade_pi_pools_reads_the_acceptance_through_the_routers_loader(accept):

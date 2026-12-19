@@ -1136,7 +1136,7 @@ AIUSE_POOL_ID_ALIASES: dict[tuple[str, str], tuple[str, str | None]] = {
     ("google", "gemini"): ("antigravity", "gemini"),
     ("openai", "codex"): ("codex", "default"),
     ("anthropic", "subscription"): ("claude", "default"),
-    ("anthropic", "claude_api"): ("omp", None),
+    ("anthropic", "claude_api"): ("omp", "claude"),
     ("opencode", "go"): ("opencode-go", None),
 }
 
@@ -4073,8 +4073,8 @@ def _unrouted_why(kind: str, quota: dict[str, Any] | None = None,
     best = quality_best(kind, svcs, excluded, quota, need_profile=True)
     if gap is None or best is None:
         # "no room" would be a lie when no pool profiles the kind at all: `github` and
-        # `realtime-web` lost their only pools with copilot and the Grok CLI (2026-11-06/07),
-        # and `api-only` survives only on the archived omp pool. Say which it is.
+        # `realtime-web` lost their only pools with copilot and the Grok CLI (2026-11-06/07).
+        # Say which it is.
         profiled = [s.name for s in discover(quota or {})
                     if kind in s.good_at and not s.retired and not s.hermes_only]
         if not profiled:
@@ -5368,7 +5368,7 @@ def map_agent_to_provider(agent: str, model: str | None) -> tuple[str, str | Non
         if provider == "openai":
             return "pi", "codex_api"
         if provider == "anthropic":
-            return "omp", None
+            return "omp", "claude"
         return None
     if agent == "cursor":
         if not model or model in ("default", "auto"):
