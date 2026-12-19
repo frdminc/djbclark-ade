@@ -351,11 +351,15 @@ def test_cross_host_case_is_skipped_without_a_peer_host(tmp_path, monkeypatch):
     assert f["skipped"] and "no --peer-host" in f["detail"]
 
 
-def test_cross_host_case_sends_an_explicit_class_1_item_to_the_peer_host(tmp_path, monkeypatch):
+@pytest.mark.parametrize("run_id", [None, "f00dbeef"])  # "f00dbeef": every nonce then reads "SMK-f…" (the CI flake of 2026-12-19)
+def test_cross_host_case_sends_an_explicit_class_1_item_to_the_peer_host(tmp_path, monkeypatch, run_id):
+    if run_id:
+        monkeypatch.setattr(smoke.secrets, "token_hex", lambda n: run_id)
     d, _, path = patched_run(tmp_path, monkeypatch, False, "--quick", "--peer-host", "10.0.0.9:7263", "--self-url", "10.0.0.5:7263")
     f = by_id(json.loads(path.read_text()))["f"]
     assert not f.get("skipped")
-    sends = [c for c in d.calls if "send" in c and "-f" in c[-1] and "--" in c]
+    # Match case f's own nonce, not a bare "-f": a random run id starting with "f" puts "-f" in every case's nonce (1 run in 16).
+    sends = [c for c in d.calls if "send" in c and "--" in c and re.search(r"\bSMK-[0-9a-f]{8}-f\b", c[-1])]
     assert len(sends) == 1
     argv = sends[0]
     assert argv[argv.index("--host") + 1] == "10.0.0.5:7263"
