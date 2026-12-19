@@ -315,7 +315,10 @@ Use the Paseo provider ID followed by the exact model ID shown by inspect.
 For Pi, the model ID can itself contain slashes. The Paseo provider must match
 the original record. If the operator also changed the thinking level, include
 `--thinking LEVEL` with the exact live value. The attestation must contain
-nonblank text and is limited to 1024 characters.
+nonblank text and is limited to 1024 characters. When the record requires judgment
+effort, set the successor to an eligible thinking level such as `high` in Paseo
+first, and pass that level with `--thinking` if it changed. The verified modeless
+Pi exemption also applies here.
 
 The command reads the existing successor and updates the locked record only
 while it is awaiting its initial acknowledgement. It appends the previous

@@ -7191,6 +7191,37 @@ def test_operator_attested_reroute_then_accept(setup, thinking):
     assert accepted['route_changes'] == [change]
 
 
+@pytest.mark.parametrize(('observed', 'requested'), [
+    ('low', None), ('low', 'low'), ('low', 'high'), ('high', 'low'),
+])
+def test_reroute_refuses_below_judgment_floor(setup, observed, requested):
+    service, native, record, path = _codex_handoff_setup(setup)
+    record['lifecycle_routing'] = {'judgment_floor': True}
+    service.save(path, record)
+    before = path.read_bytes()
+    native.rows[SUCC].update(Model='gpt-6-sol', Thinking=observed)
+
+    with pytest.raises(ss.SessionError, match='set thinking to a judgment effort first; lower it after accept'):
+        service.reroute(path, model='codex/gpt-6-sol', thinking=requested, operator_attested='Approved')
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize('change_thinking', [False, True])
+def test_reroute_at_judgment_floor_then_accept(setup, change_thinking):
+    service, native, record, path = _codex_handoff_setup(setup)
+    record['lifecycle_routing'] = {'judgment_floor': True}
+    record['thinking'] = 'xhigh' if change_thinking else 'high'
+    service.save(path, record)
+    native.rows[SUCC].update(Model='gpt-6-sol', Thinking='high')
+
+    result = service.reroute(path, model='codex/gpt-6-sol',
+                             thinking='high' if change_thinking else None, operator_attested='Approved')
+    assert result['thinking'] == 'high'
+    assert result['route_changes'][0]['thinking_from'] == record['thinking']
+    assert result['lifecycle_routing']['judgment_floor'] is True
+    assert accept(service, record, path)['status'] == 'acknowledged'
+
+
 def test_pi_reroute_cli_accepts_a_model_id_with_slashes(setup, monkeypatch, capsys):
     import importlib.machinery
     import importlib.util
@@ -7203,6 +7234,8 @@ def test_pi_reroute_cli_accepts_a_model_id_with_slashes(setup, monkeypatch, caps
         checkpoint, quiesced=True, requested_provider='pi/clinepass/cline-pass/deepseek-v4.1-flash',
     )
     path = Path(record['record'])
+    record['lifecycle_routing'] = {'judgment_floor': True}
+    service.save(path, record)
     native.rows[SUCC]['Model'] = 'opencode-go-t-e/deepseek-v4.1-flash'
     cli_path = str(Path(ss.__file__).with_name('ade-self-session'))
     loader = importlib.machinery.SourceFileLoader('ade_self_session_reroute_cli', cli_path)

@@ -354,7 +354,9 @@ bigmac with its configured model and thinking level. See [Hermes lead profiles](
 When the transaction records `attested_scope_profile`, read the whole checkpoint and include the confirmed `scope_profile` in the acknowledgement. If active work expands, run `bin/ade-self-session check-scope --record RECORD --work-profile PROFILE` before starting it. Follow the suggested handoff route on `scope-upgrade-required`. If the route cannot be verified, establish an eligible route before proceeding with the expanded work.
 If the operator deliberately changes the live successor's model before its initial
 acknowledgement, use [the operator-attested reroute command](../../docs/self-session.md#record-an-operator-approved-route-change-before-acceptance)
-with the exact observed route on the same Paseo provider. Then have the successor retry `accept`.
+with the exact observed route on the same Paseo provider. For a judgment handoff
+that exposes thinking, set an eligible level in Paseo first and pass the new level
+with `--thinking`. Then have the successor retry `accept`.
 
 Creation is pending, not completion: the exact successor reads and acknowledges the preserved
 checkpoint and next action with `accept` (fast-forward commits on the repo branch between `handoff`

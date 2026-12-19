@@ -3574,7 +3574,17 @@ class Service:
             if (row.get('Archived') is not False or row.get('Provider') != provider
                     or row.get('Model') != new_model):
                 raise SessionError('live successor provider or model readback mismatch')
-            if thinking is not None and row.get('Thinking') != thinking:
+            observed_thinking = row.get('Thinking')
+            routing = record.get('lifecycle_routing')
+            if isinstance(routing, dict) and routing.get('judgment_floor') is True:
+                from ade_lifecycle import JUDGMENT_EFFORTS
+
+                live_judgment = isinstance(observed_thinking, str) and observed_thinking.lower() in JUDGMENT_EFFORTS
+                requested_judgment = thinking is None or thinking.lower() in JUDGMENT_EFFORTS
+                modeless = thinking is None and verified_modeless_pi(record, row)
+                if not requested_judgment or not (live_judgment or modeless):
+                    raise SessionError('set thinking to a judgment effort first; lower it after accept')
+            if thinking is not None and observed_thinking != thinking:
                 raise SessionError('live successor thinking level readback mismatch')
 
             new_thinking = record.get('thinking') if thinking is None else thinking
