@@ -159,7 +159,7 @@ def test_an_unknown_repository_is_refused(accept):
 
 def test_the_floor_refusal_says_why(accept):
     c = r.route("bulk", quota=dict(IDLE, clinepass=clinepass_reading(30.0)), scope_repo="techno-euphora")
-    assert any("clinepass: no bindable Pi account with measured headroom above its floor" in n for n in c.barred)
+    assert any("clinepass-t-e has 30% left, below its 40% floor" in n for n in c.barred)
 
 
 # -- the cwd is what scopes: git repo of --cwd, never a directory name or a slice name -------------------------------------
@@ -250,7 +250,7 @@ def test_clinepass_in_scope_still_needs_the_pi_acceptance(accept):
     assert chosen("bulk", quota, "techno-euphora") == "clinepass"
     accept(ACCEPT_NO_CLINEPASS)
     assert chosen("bulk", quota, "techno-euphora") is None
-    c = r.route("bulk", quota=dict(IDLE, clinepass=clinepass_reading(100.0)), scope_repo="techno-euphora")
+    c = r.route("bulk", quota=dict(IDLE, clinepass=clinepass_reading(30.0)), scope_repo="techno-euphora")
     assert any("clinepass: Pi pool not accepted" in n for n in c.barred)
 
 

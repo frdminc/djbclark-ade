@@ -80,8 +80,84 @@ def test_clinepass_plan_binds_the_best_account_above_its_floors(bound_routing, r
 ])
 def test_clinepass_plan_reports_missing_account_binding(bound_routing, quota):
     assert r.plan(["judgment"], quota=quota, account_pool="clinepass", **bound_routing) == [("judgment", None)]
-    assert "clinepass: no bindable Pi account with measured headroom above its floor" in r.barred_notes(
-        "judgment", quota, **bound_routing)
+    assert any(note.startswith("clinepass: no bindable Pi account")
+               for note in r.barred_notes("judgment", quota, **bound_routing))
+
+
+def test_configured_clinepass_model_has_no_unbound_fallback(bound_routing):
+    assert r.suggest_model(r.BY_NAME["clinepass"], "judgment", _reading(95)) == ""
+
+
+def test_non_primary_label_cannot_bind_the_generic_provider(bound_routing, monkeypatch):
+    providers = r.POLICY["routing"]["account_providers"]["clinepass"]
+    monkeypatch.setitem(providers, "t-e", "clinepass")
+    quota = _account_quota("clinepass", ("t-e", 95))
+    assert r.route("judgment", quota=quota, account_pool="clinepass", **bound_routing) is None
+
+
+def test_account_requiring_operator_approval_cannot_bind(bound_routing):
+    quota = r._providers_from_available([
+        {"provider": "clinepass", "account": "t-e", "headroom_percent": 99,
+         "usable_now": True, "requires_operator_approval": True, "age_seconds": 0}
+    ], 0)
+    assert r.route("judgment", quota=quota, account_pool="clinepass", **bound_routing) is None
+
+
+def test_account_labeled_exclusion_closes_the_entire_go_pool(bound_routing):
+    quota = {}
+    r._apply_excluded(quota, [
+        {"provider": "opencode-go", "account": account, "reason": "operator: hold"}
+        for account in ("dclark", "djbclark")
+    ])
+    assert quota["opencode-go"]["excluded"] is True
+    assert quota["opencode-go"]["remaining"] == 0
+    chain = r.substrate_chain(quota, accounts=[{
+        "provider": "opencode-go", "windows": [{"remaining_percent": 85, "window_minutes": 43200}],
+    }], file_age=0, disabled=set())
+    go = next(entry for entry in chain if entry["pool"] == "opencode-go")
+    assert (go["role"], go["usable"], go["remaining"]) == ("exhausted", False, 0)
+
+
+@pytest.mark.parametrize(("cap", "expected"), [(5, None), (60, 60)])
+def test_paseo_cap_tightens_go_even_when_another_aiuse_account_is_lower(bound_routing, cap, expected):
+    quota = _account_quota("opencode-go", ("dclark", 85), ("djbclark", 41))
+    r._fold_paseo(quota, {"opencode-go": _reading(cap)})
+    choice = r.route("code", quota=quota, account_pool="go", **bound_routing)
+    assert (choice.remaining if choice else None) == expected
+    if choice is not None:
+        assert choice.model == "opencode-go-dclark/glm-5.3-flash"
+
+
+def test_unattributed_usage_cap_and_unknown_window_are_applied_to_pi_accounts(bound_routing, monkeypatch):
+    monkeypatch.setattr(r, "_providers_from_accounts", lambda *_: {"opencode-go": _reading(5)})
+    rows = [
+        {"provider": "opencode-go", "account": "dclark", "headroom_percent": 85, "age_seconds": 0},
+        {"provider": "other", "headroom_percent": 85, "windows": [{}], "age_seconds": 0},
+    ]
+    assert r.route("code", quota=r._providers_from_available(rows, 0), account_pool="go", **bound_routing) is None
+    rows[1] = {"provider": "opencode-go", "error": "collector unavailable"}
+    assert r.route("code", quota=r._providers_from_available(rows, 0), account_pool="go", **bound_routing) is None
+
+
+def test_reservations_debit_go_and_its_alias_once(bound_routing):
+    quota = _account_quota("opencode-go", ("dclark", 65), ("djbclark", 45))
+    quota["go"] = dict(quota["opencode-go"])
+    debited = r.subtract_reservations(quota, [{"pool": "opencode-go", "estimate_pct": 20}])
+    for key in ("go", "opencode-go"):
+        reading = debited[key]["pi_account_readings"]["dclark"]
+        assert reading["remaining"] == reading["windows"]["weekly"] == 45
+        assert quota[key]["pi_account_readings"]["dclark"]["remaining"] == 65
+    choice = r.route("code", quota=debited, account_pool="go", **bound_routing)
+    assert choice is not None and choice.remaining == 45
+
+
+def test_clinepass_wave_debit_blocks_the_next_slice_below_the_floor(bound_routing, monkeypatch):
+    monkeypatch.setattr(r, "configured_everyday_estimate", lambda *_: 30)
+    quota = _account_quota("clinepass", ("t-e", 45))
+    args = {"quota": quota, "account_pool": "clinepass", **bound_routing}
+    (_, first), (_, second) = r.plan(["judgment", "judgment"], **args)
+    assert first is not None and first.remaining == 45
+    assert second is None
 
 
 def test_pi_auto_checks_the_bound_account_in_the_catalog(bound_routing):

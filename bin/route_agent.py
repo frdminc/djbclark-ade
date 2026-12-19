@@ -1107,8 +1107,6 @@ def candidate_block(svc: Service, quota: dict[str, Any] | None, scope_repo: str 
                 return f"{svc.name}: {left:.0f}% left, under its {scope.min_headroom:g}% repo-scope floor"
     elif svc.name in NEVER_ROUTE:
         return f"{svc.name}: never_route"
-    if (quota or {}).get(svc.name, {}).get("pi_account_block"):
-        return f"{svc.name}: no bindable Pi account with measured headroom above its floor"
     if _is_named_claude_profile(svc.acp_agent):
         if reason := _named_claude_block(svc, (quota or {}).get(svc.name) or {}):
             return reason
@@ -1123,6 +1121,8 @@ def candidate_block(svc: Service, quota: dict[str, Any] | None, scope_repo: str 
         off = pi_unaccepted_services(role=role) if pi_unaccepted is None else pi_unaccepted
         if svc.name in off:
             return f"{svc.name}: Pi pool not accepted for automatic routing (config/pi-pool-acceptance.toml)"
+        if reason := (quota or {}).get(svc.name, {}).get("pi_account_block"):
+            return f"{svc.name}: {reason}"
     return None
 
 
@@ -1534,6 +1534,24 @@ def _tighter(a: float | None, b: float | None) -> float | None:
     return min(vals) if vals else None
 
 
+def _tighten_pi_accounts(info: dict[str, Any], cap: dict[str, Any]) -> None:
+    """Apply a reading shared by the pool without conflating individual account quotas."""
+    readings = info.get("pi_account_readings")
+    if not readings:
+        return
+    windows = cap.get("windows") or {}
+    tightened = {}
+    for account, reading in readings.items():
+        adjusted = dict(reading)
+        if reading.get("remaining") is not None:
+            adjusted["remaining"] = _tighter(reading["remaining"], cap.get("remaining"))
+        # Preserve unknown windows from either source. A shared reading cannot
+        # fill in account-specific data that the collector could not measure.
+        adjusted["windows"] = _merge_windows(reading.get("windows"), windows)
+        tightened[account] = adjusted
+    info["pi_account_readings"] = tightened
+
+
 def _providers_from_available(rows: list[Any], age: float | None, *, claude_account: str | None = None) -> dict[str, Any]:
     """Fold `aiuse --available --json` rows into per-service pools.
 
@@ -1677,14 +1695,17 @@ def _providers_from_available(rows: list[Any], age: float | None, *, claude_acco
         pools[key] = dict(pools[key], pi_account_readings=readings)
     for fkey, rem in foreign:
         cur = pools.get(fkey)
-        if cur is not None and cur.get("remaining") is not None and rem < cur["remaining"]:
-            cur["remaining"] = rem
+        if cur is not None:
+            _tighten_pi_accounts(cur, {"remaining": rem})
+            if cur.get("remaining") is not None and rem < cur["remaining"]:
+                cur["remaining"] = rem
     if other_claude and "claude" in pools:
         pools["claude"]["other_accounts"] = other_claude      # information only: a default launch cannot use them
     for key, entry in pools.items():
         if key_provider.get(key) in errored:
             # the error row's pool family is unknown, so every pool its provider built stays unknown for the plenty gate
             entry["windows"] = {**entry["windows"], UNMEASURED_WINDOW: None}
+            _tighten_pi_accounts(entry, {"windows": {UNMEASURED_WINDOW: None}})
     return pools
 
 
@@ -2472,12 +2493,14 @@ def _fold_paseo(providers: dict[str, Any], paseo: dict[str, Any]) -> None:
                 if UNMEASURED_WINDOW in (entry.get("windows") or {}):
                     # Paseo read several accounts and one could not be measured: that holds for the aiuse reading too
                     prior["windows"] = {**(prior.get("windows") or {}), UNMEASURED_WINDOW: None}
+                    _tighten_pi_accounts(prior, {"windows": {UNMEASURED_WINDOW: None}})
             continue
         if prior is None or prior.get("unknown"):
             providers[key] = {k: v for k, v in entry.items() if k != "unknown"}
             QuotaSource.pools[key] = "paseo"
             continue
         _merge_pool(providers, key, entry)
+        _tighten_pi_accounts(providers[key], entry)
         QuotaSource.pools[key] = f"{QuotaSource.pools.get(key) or QuotaSource.kind}+paseo"
 
 
@@ -2500,12 +2523,6 @@ def _apply_excluded(providers: dict[str, Any], excluded: Any) -> None:
         if key is None:
             continue
         prior = providers.get(key) or {"windows": {}, "sublimits": {}, "remaining": None}
-        account = row.get("account")
-        if key in PI_ACCOUNT_POOLS.values() and isinstance(account, str) and account:
-            readings = dict(prior.get("pi_account_readings") or {})
-            readings.pop(account, None)
-            providers[key] = dict(prior, pi_account_readings=readings)
-            continue
         entry = dict(prior, excluded=True, reason=row.get("reason"))
         if family in SUBLIMIT_FAMILIES and key == name:
             entry["sublimits"] = _merge_caps(prior.get("sublimits"), {family: 0.0})
@@ -3329,18 +3346,27 @@ def subtract_reservations(quota: dict[str, Any], rows: list[dict[str, Any]]) -> 
             info = out.get(name)
             if not isinstance(info, dict):
                 continue
-            if info.get("remaining") is not None:
-                info["remaining"] = max(0.0, float(info["remaining"]) - est)
-            wins = info.get("windows")
-            if isinstance(wins, dict):
-                info["windows"] = {k: (None if v is None else max(0.0, float(v) - est)) for k, v in wins.items()}
-            subs = info.get("sublimits")
-            if isinstance(subs, dict):
-                info["sublimits"] = {
-                    k: (max(0.0, float(v) - est) if isinstance(v, (int, float)) and not isinstance(v, bool) else v)
-                    for k, v in subs.items()
-                }
+            _debit_reading(info, est)
+            if readings := info.get("pi_account_readings"):
+                # The Go alias and its parent can share the original readings.
+                info["pi_account_readings"] = {account: dict(reading) for account, reading in readings.items()}
+                for reading in info["pi_account_readings"].values():
+                    _debit_reading(reading, est)
     return out
+
+
+def _debit_reading(info: dict[str, Any], est: float) -> None:
+    if info.get("remaining") is not None:
+        info["remaining"] = max(0.0, float(info["remaining"]) - est)
+    wins = info.get("windows")
+    if isinstance(wins, dict):
+        info["windows"] = {k: (None if v is None else max(0.0, float(v) - est)) for k, v in wins.items()}
+    subs = info.get("sublimits")
+    if isinstance(subs, dict):
+        info["sublimits"] = {
+            k: (max(0.0, float(v) - est) if isinstance(v, (int, float)) and not isinstance(v, bool) else v)
+            for k, v in subs.items()
+        }
 
 
 _CLAUDE_ACCOUNT_PROFILES_CACHE: set[str] | None = None
@@ -4025,16 +4051,18 @@ class Choice:
 
 def _bound_pi_account(svc: Service, kind: str, info: dict[str, Any], *,
                      min_headroom: float, repo: str | None,
-                     available_models: set[str] | None = None) -> dict[str, Any] | None:
+                     available_models: set[str] | None = None) -> dict[str, Any]:
     """Select a measured account that can fund this exact Pi model."""
     mappings = (POLICY.get("routing") or {}).get("account_providers") or {}
     providers = mappings.get(svc.name) if isinstance(mappings, dict) else None
     spec = svc.models.get(kind, "")
+    reason = "no bindable Pi account with measured headroom above its floor"
     if not isinstance(providers, dict) or not spec.partition("/")[2] or info.get("excluded"):
-        return None
+        return dict(info, pi_account_block=reason)
     scope = REPO_SCOPED.get(svc.name)
     floor = max(min_headroom, scope.min_headroom if scope else 0)
     candidates = []
+    shortfalls = []
     for account, reading in (info.get("pi_account_readings") or {}).items():
         provider = providers.get(account)
         if not isinstance(provider, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", provider):
@@ -4042,15 +4070,24 @@ def _bound_pi_account(svc: Service, kind: str, info: dict[str, Any], *,
         if provider == PI_ACCOUNT_POOLS[svc.name] and account != "primary":
             continue
         left = _pct(plenty_remaining(reading))
-        if left is None or left <= 0 or left < max(floor, reading.get("floor_percent") or 0):
+        if left is None:
             continue
         bound = dict(reading, pi_account_provider=provider)
         model = suggest_model(svc, kind, bound).split()[0]
         if pi_excluded(model) or (available_models is not None and model not in available_models):
             continue
-        if pool_fits(svc, kind, bound, min_headroom=floor, repo=repo):
+        required = max(floor, svc.reserve_floor, reading.get("floor_percent") or 0)
+        if left < required:
+            shortfalls.append((left, provider, required))
+            continue
+        if left > 0 and pool_fits(svc, kind, bound, min_headroom=floor, repo=repo):
             candidates.append((left, provider, bound))
-    return max(candidates, key=lambda row: row[:2])[2] if candidates else None
+    if candidates:
+        return max(candidates, key=lambda row: row[:2])[2]
+    if shortfalls:
+        left, provider, required = max(shortfalls)
+        reason += f" ({provider} has {left:g}% left, below its {required:g}% floor)"
+    return dict(info, pi_account_block=reason)
 
 
 def _pi_routing_quota(services: list[Service], kind: str, quota: dict[str, Any], *,
@@ -4062,9 +4099,8 @@ def _pi_routing_quota(services: list[Service], kind: str, quota: dict[str, Any],
         if svc.acp_agent != "pi" or svc.name not in PI_ACCOUNT_POOLS or not svc.models.get(kind):
             continue
         info = quota.get(svc.name) or quota.get(PI_ACCOUNT_POOLS[svc.name]) or {}
-        bound = _bound_pi_account(svc, kind, info, min_headroom=min_headroom, repo=repo,
-                                 available_models=available_models)
-        out[svc.name] = bound or dict(info, pi_account_block=True)
+        out[svc.name] = _bound_pi_account(svc, kind, info, min_headroom=min_headroom, repo=repo,
+                                          available_models=available_models)
     return out
 
 
@@ -4969,12 +5005,10 @@ class WaveQuota:
             if position >= index:
                 break
             quota = subtract_reservations(quota, [row])
-        quota = _pi_routing_quota([svc], kind, quota, min_headroom=min_headroom, repo=repo)
-        info = quota.get(svc.name) or {}
-        if info.get("pi_account_block"):
-            return None
+        routing_quota = _pi_routing_quota([svc], kind, quota, min_headroom=min_headroom, repo=repo)
+        info = routing_quota.get(svc.name) or {}
         estimate = wave_estimate(svc, kind, info, repo)
-        if not pool_usable(svc, kind, quota, min_headroom=min_headroom, repo=repo):
+        if not pool_usable(svc, kind, routing_quota, min_headroom=min_headroom, repo=repo):
             return None
         if kind == "frontier" and (plenty_remaining(info) is None or not frontier_estimate_fits(svc, info, estimate)):
             return None
@@ -4986,7 +5020,8 @@ class WaveQuota:
                 continue
             if row["pool"] in peers:
                 later = row["service"]
-                if not pool_usable(later, row["kind"], quota, min_headroom=min_headroom, repo=repo):
+                later_quota = _pi_routing_quota([later], row["kind"], quota, min_headroom=min_headroom, repo=repo)
+                if not pool_usable(later, row["kind"], later_quota, min_headroom=min_headroom, repo=repo):
                     return None
                 if row["kind"] == "frontier" and not frontier_estimate_fits(
                         later, quota.get(later.name) or {}, row["estimate_pct"]):
@@ -5136,6 +5171,8 @@ def plan(kinds: list[str], *, quota: dict[str, Any] | None = None,
         if choice is not None:
             svc = choice.service
             info = (quota or {}).get(svc.name) or {}
+            if svc.acp_agent == "pi" and svc.name in PI_ACCOUNT_POOLS:
+                info = {**info, "remaining": choice.remaining}
             estimate = wave_estimate(svc, kind, info, repo)
             if estimate is not None or wave_quota is not None:
                 debit = {"pool": svc.name, "estimate_pct": estimate or 0.0, "kind": kind, "service": svc}
