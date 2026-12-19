@@ -232,7 +232,7 @@ def test_sampler_missing_socket_throttle(monkeypatch, tmp_path):
 def test_catalog_schedule_renders_for_both_backends(tmp_path):
     catalog = tomllib.loads((ROOT / "config/ade.toml").read_text())
     row = next(item for item in catalog["install"]["jobs"] if item["name"] == "ade-fleet-doctor")
-    assert row["chosen"] is False
+    assert row["chosen"] is True  # operator approval 2026-12-18
     job = doctor.ade_sched.Job.from_plist(ROOT / row["plist"], ade=str(ROOT),
                                          subst={"__STATE__": str(tmp_path)})
     assert job.interval == 900

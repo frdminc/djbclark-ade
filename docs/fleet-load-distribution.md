@@ -698,8 +698,8 @@ repair, or notification delivery failed.
   platform or locality requirement, so changing it takes a fresh plan.
 
 The [optional scheduler catalog entry](../config/ade.toml) runs
-`ade-fleet doctor --all --fix --notify` every 15 minutes. After merge and
-per-host operator approval, activate the job through [ade-sched](scheduling.md)
+`ade-fleet doctor --all --fix --notify` every 15 minutes. With the operator
+approval of 2026-12-18 (below), activate the job through [ade-sched](scheduling.md)
 on that host from its canonical checkout. Approval includes scheduled promotion
 of published master into the checkout used by the host's ADE tools. Use launchd
 on macOS and the systemd user backend on Linux. For a render preview, run from the canonical checkout:
@@ -711,3 +711,18 @@ bin/ade-sched --backend systemd render config/launchd/com.djbclark.ade-fleet-doc
 
 The same plist renders through the launchd backend on macOS. Leave the fleet
 frontier migration gated on #1412 and the host's doctor results.
+
+Operator approval, 2026-12-18 (`/steps`): the full job (`--all --fix --notify`)
+is chosen for vps-hub, mac and bigmac (`chosen = true` in `config/ade.toml`).
+Each host installs it from its own canonical checkout with
+`bin/ade-sched install config/launchd/com.djbclark.ade-fleet-doctor.plist --set "__STATE__=$HOME/.local/state/djbclark-ade/fleet-doctor-job"`.
+What that means on each host:
+
+- The first `--fix` run happens at install on both backends (launchd `RunAtLoad`; the systemd render's timer
+  has `OnActiveSec=1s`). Each run can fast-forward the
+  canonical checkout to published master, under the guards above (origin allowlist, clean `master`, no claim,
+  `--ff-only`).
+- On Linux the systemd user install needs lingering (`loginctl enable-linger`); without it, `ade-sched` exits 69.
+- The catalog row carries no host list, so the three-host scope is this approval, not config. Until a mac or
+  Linux host installs the job, `ade-install doctor` reports it `missing` there. For that reason the installs
+  follow the merge directly.
