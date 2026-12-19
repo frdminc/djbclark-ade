@@ -2,7 +2,7 @@
 
 Use `bin/ade-vm-reaper scan --json` to see the running local VMs, their leases,
 idle time, and any reason a stop is held. `load-watch status` lists overdue rows
-and running VMs with missing or stale leases. When present, these rows appear
+and running VMs with opaque workloads and missing leases, or with stale leases. When present, these rows appear
 under `vm_idle_offenders` in `load-watch status --json`.
 Absent tools are skipped. The reaper issues graceful stop commands and preserves
 VM disks, images and state. Route VM work to bigmac.
@@ -13,7 +13,8 @@ ADE has no executable VM launch path. Its skills instruct callers to acquire a
 lease before starting or using a VM. Use a distinct owner for each concurrent
 job. Touch the lease during work, for example once a minute for a long job.
 When work ends, finish detached tasks and explicitly stop the VM before releasing
-the lease. Use a cleanup trap in scripts and delete only your ephemeral clones.
+the lease. Use a cleanup trap in scripts, retry a contended lease release a few times, and
+delete only your ephemeral clones.
 The reaper is a backstop for forgotten VMs.
 
 ```sh
@@ -58,13 +59,15 @@ The five-minute cadence can extend the time before shutdown.
 A lease or workload in use yields `in-use`. For opaque guests this verdict
 also covers unknown workload state, including stale, unreleased leases. A release
 certifies that the guest has finished its work. For a guest without a verified boot identity, a
-release older than the grace plus two five-minute sweeps is stale and the scan
+release older than the grace plus three five-minute sweeps is stale and the scan
 reports a hold for manual verification. Podman's `last_up` reflects its last
 shutdown and serves as a lifecycle marker. With idle evidence, the verdict
 changes from `idle-grace` to `idle-overdue` at the grace boundary, or to
 `unleased-overdue` when no lease exists. An awake shared Kiri engine can appear
 overdue while its own sleep is pending. Scans and dry-runs read existing
-observations and leave the state untouched.
+observations and leave the state untouched. Apply drops completed leases, or
+leases whose open holders were all untouched for over 24 hours, only after
+a successful backend inventory shows the VM absent.
 
 ## Enable the scheduled job
 
@@ -78,7 +81,7 @@ bin/ade-sched --set "__STATE__=$HOME/.local/state/djbclark-ade/vm-reaper-job" \
 bin/ade-sched status com.djbclark.ade-vm-reaper
 ```
 
-Stop attempts append one line with the backend, name, timestamp and outcome to
+Stop attempts and lease drops each append a line with the backend, name, timestamp and outcome to
 `${XDG_STATE_HOME:-$HOME/.local/state}/djbclark-ade/vm-reaper/actions.jsonl`.
 
 Exit codes are 0 for no overdue rows (or no stops on apply), 1 for overdue rows

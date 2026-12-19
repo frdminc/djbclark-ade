@@ -20,6 +20,8 @@ import tomllib
 CONFIG = Path(__file__).resolve().parents[1] / "config" / "ade.toml"
 OVERDUE = {"idle-overdue", "unleased-overdue"}
 REAP_CADENCE = 300
+STALE_RELEASE_HOLD = "stale release; verify"
+ABANDONED_LEASE_AGE = 24 * 60 * 60
 LOCK_TIMEOUT = 5
 
 
@@ -192,9 +194,11 @@ def omarchy():
     from ade_try_omarchy import detect_vm_processes
 
     info = detect_vm_processes()
+    if info["note"]:
+        return [], "try-omarchy: process inventory unavailable"
     if not info["vm_running"]:
-        return []
-    return [VM("try-omarchy", "Try Omarchy", hold="GUI VM requires operator shutdown")]
+        return [], None
+    return [VM("try-omarchy", "Try Omarchy", hold="GUI VM requires operator shutdown")], None
 
 
 def inventory():
@@ -205,7 +209,7 @@ def inventory():
             results = dict(zip(installed, pool.map(probe, installed)))
     # Try Omarchy ships as a macOS app and has no backend executable on PATH.
     if sys.platform == "darwin":
-        results["try-omarchy"] = (omarchy(), None)
+        results["try-omarchy"] = omarchy()
     return results
 
 
@@ -293,7 +297,7 @@ def stale_release(holders, now, grace):
     # A release for an opaque guest has no verified boot token. Bound how
     # long it can authorize stopping another VM under the same name.
     return (bool(holders) and all("released_at" in h for h in holders.values())
-            and now - max(h["released_at"] for h in holders.values()) > grace + 2 * REAP_CADENCE)
+            and now - max(h["released_at"] for h in holders.values()) > grace + 3 * REAP_CADENCE)
 
 
 def classify(vm, holders, observation, now, grace):
@@ -333,12 +337,12 @@ def kiri_peers_clear():
     return not agents
 
 
-def audit(root, vm, result):
+def audit(root, backend, name, action, result):
     path = root / "vm-reaper"
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
     with os.fdopen(os.open(path / "actions.jsonl", os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "a") as stream:
-        print(json.dumps({"at": time.time(), "backend": vm.backend, "name": vm.name,
-                          "action": "stop", "result": result}), file=stream)
+        print(json.dumps({"at": time.time(), "backend": backend, "name": name,
+                          "action": action, "result": result}), file=stream)
 
 
 def inspect(root, grace, *, apply=False):
@@ -358,7 +362,6 @@ def inspect(root, grace, *, apply=False):
         errors = [error for _, error in probes.values() if error]
         output, observations = [], {}
         stopped = False
-        leases_changed = False
         for tool, (vms, _) in probes.items():
             for vm in vms:
                 holders = leases.get(vm.key, {})
@@ -370,9 +373,9 @@ def inspect(root, grace, *, apply=False):
                        "live_lease": any(live_lease(h, now, grace) for h in holders.values()),
                        "stale_open_lease": any("released_at" not in h and not live_lease(h, now, grace)
                                                for h in holders.values()),
-                       "idle_seconds": idle, "verdict": verdict, "hold": vm.hold}
+                       "idle_seconds": idle, "verdict": verdict, "busy": vm.busy, "hold": vm.hold}
                 if vm.busy is None and stale_release(holders, now, grace):
-                    row["hold"] = "stale release; verify"
+                    row["hold"] = STALE_RELEASE_HOLD
                 elif verdict == "in-use" and vm.busy is None and not vm.hold:
                     row["hold"] = "workload status unavailable without a completed lease"
                 if vm.backend == "kiri-k8s" and verdict in OVERDUE and not kiri_peers_clear():
@@ -396,37 +399,43 @@ def inspect(root, grace, *, apply=False):
                         continue
                 except (ProbeError, ValueError, KeyError) as exc:
                     errors.append(f"{vm.key}: {exc}")
-                    audit(root, vm, "probe-failed")
+                    audit(root, vm.backend, vm.name, "stop", "probe-failed")
                     observations.pop(vm.key, None)
                     continue
                 try:
                     command(*vm.stop, timeout=60)
                 except (ProbeError, ValueError, KeyError) as exc:
                     errors.append(f"{vm.key}: {exc}")
-                    audit(root, vm, "failed")
+                    audit(root, vm.backend, vm.name, "stop", "failed")
                 else:
-                    audit(root, vm, "stopped")
+                    audit(root, vm.backend, vm.name, "stop", "stopped")
                     row["stopped"] = True
                     observations.pop(vm.key, None)
                     leases.pop(vm.key, None)
                     write_state(leases_path, leases)
                     stopped = True
         if apply:
-            # Drop completed leases only when their backend successfully
-            # confirms absence. Retain open leases for a start still pending.
+            # Successful inventory must confirm absence. An open lease can
+            # belong to a job that has acquired it but has yet to boot.
             backend_tool = {"container-system": "container", "lima": "limactl",
                             "kiri-machine": "kiri", "kiri-engine": "kiri",
                             "kiri-k8s": "kiri"}
             seen = {vm.key for vms, _ in probes.values() for vm in vms}
+            dropped = []
             for key, holders in list(leases.items()):
-                backend = key.split("/", 1)[0]
+                backend, _, name = key.partition("/")
                 tool = backend_tool.get(backend, backend)
-                if tool in probes and probes[tool][1] is None and key not in seen:
-                    if holders and all("released_at" in holder for holder in holders.values()):
-                        del leases[key]
-                        leases_changed = True
-        if leases_changed:
-            write_state(leases_path, leases)
+                if tool not in probes or probes[tool][1] is not None or key in seen or not holders:
+                    continue
+                open_holders = [h for h in holders.values() if "released_at" not in h]
+                if any(now - h["touched_at"] <= ABANDONED_LEASE_AGE for h in open_holders):
+                    continue
+                del leases[key]
+                dropped.append((backend, name, "abandoned" if open_holders else "released"))
+            if dropped:
+                write_state(leases_path, leases)
+                for backend, name, result in dropped:
+                    audit(root, backend, name, "lease-drop", result)
         if apply and observations != previous:
             write_state(observations_path, observations)
     overdue = any(row["verdict"] in OVERDUE for row in output)

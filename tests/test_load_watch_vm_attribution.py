@@ -309,20 +309,32 @@ def test_status_reports_vm_leases_and_survives_malformed_state(monkeypatch, tmp_
     monkeypatch.setattr(lw, "power_probe", lambda *_args, **_kwargs: {})
     monkeypatch.setattr(lw, "calm_load", lambda: {})
     monkeypatch.setattr(reaper.time, "time", lambda: 2000)
-    monkeypatch.setattr(reaper, "inventory", lambda: {"limactl": ([
-        reaper.VM("lima", "overdue"),
-        reaper.VM("lima", "unknown"),
-        reaper.VM("lima", "stale"),
-        reaper.VM("lima", "active"),
-    ], None)})
+    monkeypatch.setattr(reaper, "inventory", lambda: {
+        "limactl": ([
+            reaper.VM("lima", "overdue"),
+            reaper.VM("lima", "unknown"),
+            reaper.VM("lima", "stale"),
+            reaper.VM("lima", "released"),
+            reaper.VM("lima", "active"),
+        ], None),
+        "kiri": ([reaper.VM("kiri-engine", "engine", busy=True),
+                  reaper.VM("kiri-engine", "idle-engine", busy=False)], None),
+        "podman": ([reaper.VM("podman", "build", busy=True)], None),
+        "container": ([reaper.VM("container-system", "apiserver", busy=True),
+                       reaper.VM("container", "opaque")], None),
+    })
     path = reaper.state_root() / "vm-leases" / "leases.json"
     path.parent.mkdir(parents=True)
     state = {
         "lima/overdue": {"job": {"touched_at": 990, "released_at": 1000}},
         "lima/stale": {"job": {"touched_at": 1000}},
+        "lima/released": {"job": {"touched_at": 1, "released_at": 100}},
         "lima/active": {"job": {"touched_at": 1900}},
     }
     path.write_text(json.dumps({"lima/overdue": []} if malformed else state))
+    path.with_name("idle.json").write_text(json.dumps({
+        "kiri-engine/idle-engine": {"since": 1000, "seen": 1999, "activity": 0, "lifecycle": None},
+    }))
 
     assert lw.cmd_status(SimpleNamespace(json=False)) == 0
     out = capsys.readouterr().out
@@ -333,7 +345,10 @@ def test_status_reports_vm_leases_and_survives_malformed_state(monkeypatch, tmp_
         assert "VM lima overdue: idle-overdue 1000s" in out
         assert "VM lima unknown: unleased (workload unknown)" in out
         assert "VM lima stale: stale open lease" in out
-        assert "VM lima active" not in out
+        assert "VM lima released: stale release; verify\n" in out
+        assert "VM container opaque: unleased (workload unknown)" in out
+        for quiet in ("lima active", "kiri-engine", "podman build", "container-system apiserver"):
+            assert f"VM {quiet}" not in out
 
     assert lw.cmd_status(SimpleNamespace(json=True)) == 0
     data = json.loads(capsys.readouterr().out)
@@ -342,4 +357,5 @@ def test_status_reports_vm_leases_and_survives_malformed_state(monkeypatch, tmp_
     else:
         assert {row["name"]: row["status"] for row in data["vm_idle_offenders"]} == {
             "overdue": "idle-overdue", "unknown": "unleased (workload unknown)", "stale": "stale open lease",
+            "released": "stale release; verify", "opaque": "unleased (workload unknown)",
         }

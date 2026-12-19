@@ -3093,15 +3093,19 @@ def not_cpu(use, span, ncpu):
 def vm_idle_offenders():
     """Probe only on explicit status, outside the sampling/admission loop."""
     try:
-        from ade_vm_reaper import OVERDUE, grace_seconds, inspect, state_root
+        from ade_vm_reaper import OVERDUE, STALE_RELEASE_HOLD, grace_seconds, inspect, state_root
 
         rows, _, _ = inspect(state_root(), grace_seconds())
         offenders = []
         for row in rows:
+            if row["backend"] == "kiri-engine":
+                continue
             status = row["verdict"]
-            if status == "in-use" and row["stale_open_lease"]:
+            if row["hold"] == STALE_RELEASE_HOLD:
+                status = STALE_RELEASE_HOLD
+            elif status == "in-use" and row["stale_open_lease"]:
                 status = "stale open lease"
-            elif status == "in-use" and not row["live_lease"]:
+            elif status == "in-use" and row["busy"] is None and not row["live_lease"]:
                 status = "unleased (workload unknown)"
             elif status not in OVERDUE:
                 continue
@@ -3165,7 +3169,7 @@ def cmd_status(a):
     if vm:
         print(f"  {vm_description(vm)} (last sample)")
     for row in offenders:
-        hold = f" ({row['hold']})" if row["hold"] else ""
+        hold = f" ({row['hold']})" if row["hold"] and row["hold"] != row["status"] else ""
         idle = f" {row['idle_seconds']}s" if row["idle_seconds"] is not None else ""
         print(f"  VM {row['backend']} {row['name']}: {row['status']}{idle}{hold}")
     if st.get("churn_pages_s") is not None:

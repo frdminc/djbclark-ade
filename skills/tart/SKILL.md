@@ -33,7 +33,11 @@ Canonical source: `skills/tart/SKILL.md` (linked globally by `bin/skill-everywhe
          tart stop "$VM_NAME" || true
          tart delete "$VM_NAME" || true
        fi
-       ade-vm-reaper lease release --backend tart --name "$VM_NAME" --owner "$VM_LEASE_OWNER"
+       for release_attempt in 1 2 3; do
+         ade-vm-reaper lease release --backend tart --name "$VM_NAME" --owner "$VM_LEASE_OWNER" && return 0
+         [ "$release_attempt" = 3 ] || sleep 2
+       done
+       return 1
      }
      trap cleanup_vm EXIT
      TART_NO_AUTO_PRUNE=1 tart clone ghcr.io/cirruslabs/macos-golden-gate-base:latest "$VM_NAME" || exit

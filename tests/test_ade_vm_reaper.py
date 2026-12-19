@@ -303,3 +303,45 @@ def test_failed_reprobe_audits_without_stop_attempt(tmp_path, monkeypatch):
     assert rc == 3 and errors
     audit = json.loads((tmp_path / "vm-reaper" / "actions.jsonl").read_text())
     assert audit["result"] == "probe-failed"
+
+
+@pytest.mark.parametrize("age,verdict", [(899, "idle-grace"), (900, "idle-overdue"),
+                                          (1799, "idle-overdue"), (1800, "idle-overdue"),
+                                          (1801, "in-use")])
+def test_opaque_release_allows_three_more_sweeps(age, verdict):
+    vm = reaper.VM("lima", "box")
+    holders = {"job": {"touched_at": 990, "released_at": 1000}}
+    assert reaper.classify(vm, holders, None, 1000 + age, 900)[0] == verdict
+
+
+def test_reap_audits_abandoned_leases_only_after_confirmed_absence(host):
+    fake, cli, _, _, root, _ = host
+    fake("limactl", {("list", "--json"): (0, '{"name":"live","status":"Running"}')})
+    fake("tart", {("list", "--format", "json"): (1, "")})
+    now = time.time()
+    old = {"touched_at": now - 90000}
+    recent = {"touched_at": now - 600}
+    path = root / "vm-leases" / "leases.json"
+    path.parent.mkdir(parents=True)
+    records = {
+        "lima/abandoned": {"a": old, "b": {**old, "released_at": now - 800}},
+        "lima/pending": {"a": old, "b": recent},
+        "lima/live": {"a": old},
+        "lima/released": {"a": {**old, "released_at": now - 1}},
+        "tart/failed-probe": {"a": old},
+        "podman/backend-absent": {"a": old},
+    }
+    path.write_text(json.dumps(records))
+    assert cli("reap").returncode == 3
+    assert json.loads(path.read_text()) == records
+    audit = root / "vm-reaper" / "actions.jsonl"
+    assert not audit.exists()
+    assert cli("reap", "--apply").returncode == 3
+    assert set(json.loads(path.read_text())) == {
+        "lima/pending", "lima/live", "tart/failed-probe", "podman/backend-absent",
+    }
+    assert {(row["backend"], row["name"], row["action"], row["result"])
+            for row in map(json.loads, audit.read_text().splitlines())} == {
+        ("lima", "abandoned", "lease-drop", "abandoned"),
+        ("lima", "released", "lease-drop", "released"),
+    }
