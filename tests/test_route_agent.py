@@ -1913,6 +1913,17 @@ class TestOmpCreditsTier(RestorableTransportPolicyCase):
                 c = r.route(kind, quota=self.quota())
                 self.assertNotEqual(c.service.name if c else None, "anthropic", kind)
 
+    def test_anthropic_measured_only_refuses_ageless_and_approval_required_readings(self):
+        """Pins M4 (`measured_only = true`): a reading without age_s or with requires_operator_approval
+        must not route `api-only` or `code` to `anthropic`."""
+        drained = {name: {"remaining": 0.0} for name in IDLE}
+        for bad in ({"remaining": 99.0},
+                    {"remaining": 99.0, "age_s": 0, "requires_operator_approval": True}):
+            q = {**drained, "anthropic": bad}
+            for kind in ("api-only", "code"):
+                c = r.route(kind, quota=q)
+                self.assertNotEqual(c.service.name if c else None, "anthropic", (bad, kind))
+
     def test_readiness_probe_reads_only_an_enabled_anthropic_login(self):
         import sqlite3
         import tempfile
@@ -2348,16 +2359,28 @@ class TestQuotaFromAiuseAvailable(unittest.TestCase):
                          "headroom_percent": 99.3, "resets_at": "2027-01-08T00:00:00+00:00",
                          "window_minutes": 43800, "pace_ratio": 0.02}],
         }
-        paseo_rows = [{
-            "sourceId": "omp",
-            "id": "omp:opencode-go.8c8bdcc86c7d960097aff2257f7bd509",
-            "fetchedAt": datetime.now(UTC).isoformat(),
-            "report": {
-                "status": "available",
-                "windows": [{"id": "rolling-5h", "label": "5 Hour limit", "remainingPct": 20}],
-                "balances": [],
+        paseo_rows = [
+            {
+                "sourceId": "omp",
+                "id": "omp:opencode-go.8c8bdcc86c7d960097aff2257f7bd509",
+                "fetchedAt": datetime.now(UTC).isoformat(),
+                "report": {
+                    "status": "available",
+                    "windows": [{"id": "rolling-5h", "label": "5 Hour limit", "remainingPct": 20}],
+                    "balances": [],
+                },
             },
-        }]
+            {
+                "sourceId": "anthropic",
+                "id": "anthropic:foreign",
+                "fetchedAt": datetime.now(UTC).isoformat(),
+                "report": {
+                    "status": "available",
+                    "windows": [{"id": "foreign", "label": "foreign", "remainingPct": 90}],
+                    "balances": [],
+                },
+            },
+        ]
         paseo_file = self.write("paseo-usage.json", paseo_rows)
         quota, _, _ = self.load({
             "ROUTE_AGENT_AIUSE_JSON": str(self.rows_payload([aiuse_row])),
@@ -2365,6 +2388,7 @@ class TestQuotaFromAiuseAvailable(unittest.TestCase):
         })
         self.assertEqual(quota["anthropic"]["remaining"], 99.3)
         self.assertNotIn("5 Hour limit", quota["anthropic"]["windows"])
+        self.assertNotIn("foreign", quota["anthropic"]["windows"])
         self.assertNotIn("omp", quota)
 
     def test_live_aiuse_matches_the_file_read(self):

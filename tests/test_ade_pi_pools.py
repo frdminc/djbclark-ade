@@ -49,6 +49,8 @@ def test_shipped_file_accepts_only_the_live_cursor_zai_and_anthropic_shortlist()
     # antigravity was accepted 2026-11-19 and switched off 2026-11-21 (operator: native Paseo antigravity provider only)
     for name in ("antigravity", "grok", "sipb", "go", "clinepass", "venice", "rfab"):
         assert rows[name]["accepted"] is False
+    # OpenAI stays unaccepted (pay-as-you-go with no verified balance meter; pins M2).
+    assert not (rows.get("openai") or {}).get("accepted")
     # clinepass and go dispatch through Pi (`agent = "pi"`) with per-role grants only,
     # staying globally unaccepted (`accepted = false`) so the fail-closed gate reports them.
     assert set(pools.routing_pi_services()) == {"anthropic", "clinepass", "cursor", "go", "zai"}

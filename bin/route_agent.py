@@ -858,6 +858,8 @@ def pool_service(provider: str, family: str | None) -> str | None:
         if svc.pool == (provider, family):
             return svc.name
     primary = next((s for s in SERVICES if s.name == provider), None)
+    if primary and primary.pool is not None:
+        return None
     if primary and primary.pool_family is not None:
         if family == primary.pool_family:
             return provider
@@ -2350,7 +2352,7 @@ def usage_from_paseo(rows: list[Any], now: datetime | None = None) -> dict[str, 
         family = row.get("pool_family")
         if key in ("claude", "codex") and family is None:
             family = "default"
-        scoped = any((svc.name == key and svc.pool_family)
+        scoped = any((svc.name == key and (svc.pool_family or svc.pool))
                      or (svc.pool and svc.pool[0] == key) for svc in SERVICES)
         if scoped:
             if family in SUBLIMIT_FAMILIES:

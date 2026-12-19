@@ -139,8 +139,8 @@ replaced the retired `omp` `[[service]]` row with `[[service]] name = "anthropic
 (`agent = "pi"`, `ready_probe = "pi"`, `measured_only = true`,
 `pool = ["omp", "claude"]`, `grant_days = 30`). Live acceptance evidence:
 
-- **Identity / billing:** `~/.pi/agent/auth.json` configures `anthropic` via
-  `sudo-secretspec get ANTHROPIC_API_KEY` (no literal key). Two turns on
+- **Identity / billing:** Pi's `anthropic` provider resolves `ANTHROPIC_API_KEY`
+  through `sudo-secretspec`. Two turns on
   `pi/anthropic/claude-sonnet-5-5` debited the Claude Max monthly API credit
   grant reported by `aiuse` as `omp` (`pool_id = "anthropic:claude_api"`,
   `pool_family = "claude"`, `window_id = "claude-cloud-credits"`): `spent_usd`
@@ -164,19 +164,18 @@ replaced the retired `omp` `[[service]]` row with `[[service]] name = "anthropic
   (13, Sonnet 5.5 high), and `bulk` (35, Haiku 5.5 low); no `frontier` row
   (Fable/Mythos stays on the gated frontier routes in `docs/gates.md`).
 
-**OpenAI API (`openai/*`, NOT accepted 2026-12-19):** Live audit found that
-`~/.pi/agent/auth.json` holds a literal 164-character `openai` API key (not
-brokered through `sudo-secretspec`), while `aiuse` reports `openai:openai_api`
-prepaid credits ("OpenAI API credits", renewing 2027-01-16) at **0.0%
-exhausted** and the `pi` `payg_api` row (`usable_now: false`, `balance_usd: null`,
-30-day org spend `$186.21`) explicitly notes `"OpenAI organization API spend, not
-remaining credit or Codex subscription quota; funding balance unknown."` A
-minimal `pi --provider openai --model gpt-6-luna --thinking off` call returned
-`OK` (exit 0), confirming live pay-as-you-go billing with no tracked remaining
-grant balance, while deprecated `openai/gpt-5-nano` failed cleanly with HTTP 404
-`model_not_found` (exit 1). OpenAI therefore remains out of automatic routing
-and `[pools.openai]` is not accepted; Codex subscription work stays on Paseo's
-native `codex` provider (`openai:codex`).
+**OpenAI API (`openai/*`, NOT accepted 2026-12-19):** Pi's `openai` provider
+bills pay-as-you-go/prepaid OpenAI API credit; `aiuse` lists `openai:openai_api`
+monthly credits as exhausted (`0.0%`, renewing `2027-01-16`) and the `pi` row
+(`billing_kind: payg_api`) as unavailable with no verified balance meter
+(`usable_now: false`, `balance_usd: null`), so `openai/*` stays unaccepted
+until `aiuse` records a verified balance. A minimal
+`pi --provider openai --model gpt-6-luna --thinking off` call returned `OK`
+(exit 0), confirming live pay-as-you-go billing, while deprecated
+`openai/gpt-5-nano` failed cleanly with HTTP 404 `model_not_found` (exit 1).
+OpenAI therefore remains out of automatic routing and `[pools.openai]` is not
+accepted; Codex subscription work stays on Paseo's native `codex` provider
+(`openai:codex`).
 
 ## Venice.ai and Reality Fabricator manual access (2026-11-25)
 

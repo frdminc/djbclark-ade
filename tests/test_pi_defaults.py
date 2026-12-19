@@ -95,7 +95,9 @@ def test_physical_pools_remain_distinct():
     assert router.map_agent_to_provider("pi", "anthropic/claude-sonnet-5-5") == ("omp", "claude")
     assert router.pool_service(*router.map_agent_to_provider("pi", "anthropic/claude-sonnet-5-5")) == "anthropic"
     assert router.dispatch_service_name("pi", "anthropic/claude-sonnet-5-5") == "anthropic"
+    assert router.shared_pool_peers({"anthropic:claude_api"}, strict=True) == {"anthropic"}
     assert router.pool_service("omp", None) is None
+    assert router.pool_service("anthropic", None) is None
     assert router.pool_service("cursor", "grok_bot") is None
     assert router.map_agent_to_provider("pi", "ade/auto") is None
 
