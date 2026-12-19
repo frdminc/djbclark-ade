@@ -72,7 +72,10 @@ jobs:
     runs-on: ubuntu-latest
     # 2026-12-07: the 21k-test suite passed in 44m41s on one runner. Other
     # runners reached 99–100% before the 45-minute job cap canceled them.
-    timeout-minutes: 60
+    # 2026-12-19: the 24k-test suite took 59m55s (run 50490481722, PR 1668; pytest
+    # alone 3570 s), and run 50498399941 (PR 1670) was canceled at 60m18s. 75 is a
+    # stopgap until duration-balanced shards (issue 1269) cut the wall clock.
+    timeout-minutes: 75
 
     steps:
       # fetch-depth 0 so we can diff against the PR base / push before SHA for the
