@@ -5,7 +5,12 @@ description: Migrate a fleet of Paseo agent chains and worktrees across hosts us
 
 # Paseo fleet transfer
 
-Use one controller outside the chains being moved. Keep a private ledger of
+Use one controller outside the chains being moved. For automated, resumable
+execution of these phases with an atomic per-stage ledger, use
+`bin/ade-transfer` (contract and CLI flags in
+[docs/ade-transfer.md](../../docs/ade-transfer.md)), which wraps
+`ade-host-parity`, `ade-tell-all-local`, `paseo-set-model`, `ade-coord`,
+`ade-lead-of`, and `ade_send_guard.py`. Keep a private ledger of
 source and destination server IDs, workspace paths, HEADs, session and agent
 IDs, and role owners. Copy and verify before retiring originals. Keep
 destination execution fenced until the source runtimes are closed and
