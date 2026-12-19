@@ -1,5 +1,7 @@
 # Research Evaluation: Would a `djbclark-ade` MCP Server Be Useful? (2026-12-18)
 
+> **Superseded in part (2026-12-19):** this is a dated snapshot. Where it says Hermes or Hermes leads run on `bigmac`, that was the pre-migration architecture. The Hermes host is now the single host in `config/ade.toml [lead_launch].hosts` (`vps-hub` since the 2026-12-19 migration, #1655).
+
 **Snapshot date:** `2026-12-18`  
 **Issue:** [`frdminc/djbclark-ade#1131`](https://github.com/frdminc/djbclark-ade/issues/1131) (*"Queue (low priority): Evaluate whether a djbclark-ade MCP server would be useful"*)  
 **Scope:** Research-only architectural evaluation grounded in `frdminc/djbclark-ade` (`origin/master` as of `2026-12-18`) and primary Model Context Protocol (MCP) specification / client-runtime developments. **Zero code, configuration, `AGENTS.md`, `docs/queue.md`, or runtime changes are made here.**

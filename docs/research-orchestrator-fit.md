@@ -1,5 +1,7 @@
 # Orchestrator & Controller Fit Evaluation: Claude Code TUI vs. Paseo vs. Hermes vs. Claude Code Mode vs. Pi Durable Execution (2026-12-18)
 
+> **Superseded in part (2026-12-19):** this is a dated snapshot. Where it says Hermes or Hermes leads run on `bigmac`, that was the pre-migration architecture. The Hermes host is now the single host in `config/ade.toml [lead_launch].hosts` (`vps-hub` since the 2026-12-19 migration, #1655).
+
 **Snapshot date:** `2026-12-18`  
 **Issue:** [`frdminc/djbclark-ade#810`](https://github.com/frdminc/djbclark-ade/issues/810) (*"Evaluate orchestrator/controller fit: Claude Code TUI vs Paseo vs Hermes (+ Claude TUI in code mode)"*, plus the `2026-11-19` operator addition on borrowing from Pi durable execution)  
 **Scope:** Read-only architectural evaluation grounded in `frdminc/djbclark-ade` (`origin/master` at `09b79675`, `2026-12-18`) and live primary-source verification of Claude Code, Paseo, Hermes Agent, and Pi (`pi-durable` and `codemode`). **Zero code, configuration, `AGENTS.md`, `docs/queue.md`, or runtime mutations are made here.**

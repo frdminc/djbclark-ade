@@ -198,11 +198,11 @@ def test_hermes_match_reports_hosts_and_remote_auth():
     assert cp_json.returncode == 0, cp_json.stderr
     matches = json.loads(cp_json.stdout)["matches"]
     hermes = next(m for m in matches if m["id"] == "hermes")
-    assert hermes["hosts"] == ["bigmac"]
+    assert hermes["hosts"] == ["vps-hub"]
     assert hermes["remote_auth"]["keys"] == ["Authorization", "HERMES_MCP_TOKEN"]
 
     cp_txt = _run("approvals", "--client", "codex")
     assert cp_txt.returncode == 0, cp_txt.stderr
-    assert "hosts: bigmac" in cp_txt.stdout
+    assert "hosts: vps-hub" in cp_txt.stdout
     assert "HERMES_MCP_TOKEN" in cp_txt.stdout
 

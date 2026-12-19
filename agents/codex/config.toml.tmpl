@@ -394,7 +394,7 @@ command = "cow"
 args = ["mcp"]
 
 # [mcp_servers.hermes] is intentionally omitted from the host-agnostic base template:
-# the local Hermes MCP bridge (127.0.0.1:18790/mcp) runs only on the Hermes host (site_hermes_host / bigmac).
+# the local Hermes MCP bridge (127.0.0.1:18790/mcp) runs only on the Hermes host (site_hermes_host; vps-hub since 2026-12-19).
 # agents/codex/modify_merge.py adds loopback on the Hermes host, or a Tailscale Funnel HTTPS route with a
 # sudo-secretspec http_headers_helper reading $HERMES_MCP_TOKEN when --hermes-mcp-url is configured on
 # non-Hermes hosts (and omits it elsewhere so non-Hermes hosts do not point at a dead loopback port).

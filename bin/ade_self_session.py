@@ -1558,7 +1558,7 @@ class Service:
 
     def hermes_host_check(self, target_host=None):
         """Refuse (SessionError) a Hermes successor unless its host is in `[lead_launch].hosts` (operator ruling 2026-12-13:
-        bigmac only). `target_host` is a remote daemon's host; None uses this machine's OS hostname.
+        one host only, vps-hub since 2026-12-19). `target_host` is a remote daemon's host; None uses this machine's OS hostname.
         An undeterminable host or a missing `hosts` list is refused (fail closed)."""
         lead_of = _load_sibling('ade_lead_of')
         host = target_host
@@ -1576,7 +1576,7 @@ class Service:
         plan = self._mode_plan(source, requested, target_provider=target_provider, target_model=target_model,
                                explicit_pi_model=explicit_pi_model, hermes_rollback=hermes_rollback)
         if is_hermes_provider(source['Provider'] if target_provider is None else target_provider):
-            # Operator ruling 2026-12-13: Hermes runs on bigmac ONLY (a hermes/* agent on mac breaks bigmac Telegram), so a
+            # Operator ruling 2026-12-13: Hermes runs on ONE host only (a hermes/* agent elsewhere breaks Telegram), so a
             # Hermes successor plan is refused before any creation unless this machine is a `[lead_launch].hosts` host.
             self.hermes_host_check()
         return plan
@@ -2742,7 +2742,7 @@ class Service:
                     )
                     hermes_refusal = None
                     if is_remote and lead_of_mod.is_hermes_provider(launch_source['Provider']):
-                        try:  # a Hermes successor moves only to a Hermes host (operator ruling 2026-12-13: bigmac only)
+                        try:  # a Hermes successor moves only to a Hermes host (operator ruling 2026-12-13: one host only)
                             self.hermes_host_check(t_host or '')
                         except SessionError as exc:
                             hermes_refusal = str(exc)

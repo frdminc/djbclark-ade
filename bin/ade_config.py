@@ -970,7 +970,7 @@ _SCHEMA_TYPES = {
     "boolean": lambda v: isinstance(v, bool),
 }
 _SCHEMA_ANNOTATIONS = {"$schema", "$id", "title", "description", "deprecated"}
-_SCHEMA_ASSERTIONS = {"type", "const", "required", "properties", "additionalProperties", "items", "minLength", "minItems"}
+_SCHEMA_ASSERTIONS = {"type", "const", "required", "properties", "additionalProperties", "items", "minLength", "minItems", "maxItems"}
 
 
 def _check_schema_node(node: Any, path: str) -> None:
@@ -985,7 +985,7 @@ def _check_schema_node(node: Any, path: str) -> None:
         isinstance(node["required"], list) and all(isinstance(k, str) for k in node["required"])
     ):
         raise ConfigError(f"{path}: schema required must be a string array")
-    for key in ("minLength", "minItems"):
+    for key in ("minLength", "minItems", "maxItems"):
         if key in node and (type(node[key]) is not int or node[key] < 0):
             raise ConfigError(f"{path}: invalid schema {key}")
     props = node.get("properties", {})
@@ -1029,6 +1029,8 @@ def validate_tree(data: Any, schema: dict[str, Any], *, label: str, partial: boo
         raise ConfigError(f"{label}: string is too short")
     if isinstance(data, list) and len(data) < schema.get("minItems", 0):
         raise ConfigError(f"{label}: array has too few items")
+    if isinstance(data, list) and "maxItems" in schema and len(data) > schema["maxItems"]:
+        raise ConfigError(f"{label}: array has too many items")
     if isinstance(data, dict):
         for key in schema.get("required", []):
             if key not in data and not (partial and key == "schema_version"):

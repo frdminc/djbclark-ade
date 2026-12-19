@@ -274,10 +274,12 @@ provider = "hermes"
 model = "anthropic:claude-opus-5-5"
 thinking = "high"
 mode = "full-access"
-# Operator ruling 2026-12-13: Hermes runs on bigmac ONLY, never on mac (a hermes/* Paseo agent on mac spawns an unmanaged
-# Hermes gateway that breaks bigmac Telegram). `ensure` and a Hermes self-handoff refuse (fail closed) any Hermes launch
-# whose target host (short hostname, lowercased; the remote daemon's host for a fleet launch) is not listed here.
-hosts = ["bigmac"]
+# Hermes runs on exactly one host (operator ruling 2026-12-13: two Hermes gateways on one bot token break Telegram; a
+# hermes/* Paseo agent on another host spawns an unmanaged gateway). `ensure` and a Hermes self-handoff refuse (fail
+# closed) any Hermes launch whose target host (short hostname, lowercased; the remote daemon's host for a fleet launch)
+# is not listed here. 2026-12-19: the Hermes install moved from bigmac to vps-hub (hard flip at cutover, never a
+# dual-run; migration lead 18069c53, site-djbclark .ade/rollout.toml).
+hosts = ["vps-hub"]
 
 [substrate]
 # Pools `route_agent.py substrate` may name although aiuse's [disabled_services] switches them
