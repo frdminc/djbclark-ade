@@ -709,7 +709,7 @@ install = "paseo plugin install git:https://github.com/frdminc/better-paseo.git"
 update = "Managed via config/forks.toml (id=better-paseo); opted out of paseo-cafe auto-updates"
 probe = "UNKNOWN"
 platforms = ["mac", "linux"]
-notes = "2026-12-01: Turn Reference IDs landed on frdminc/better-paseo main @ 6b718d4abba32ca6a507675d6ce173ca141f217f (fork PR https://github.com/frdminc/better-paseo/pull/1; upstream PR https://github.com/RoundRedDot/better-paseo/pull/86). Enabled live via ~/.paseo/plugin-settings/better-paseo/presentation.json (turnReferences: true, turnReferencesDir: /Users/djbclark/.local/state/djbclark-ade/refs); shares GLOBAL.count and issued.log (5-column TSV with optional <turnId>) under POSIX flock with bin/ref."
+notes = "2026-12-01: Turn Reference IDs landed on frdminc/better-paseo main @ 6b718d4abba32ca6a507675d6ce173ca141f217f (fork PR https://github.com/frdminc/better-paseo/pull/1; upstream PR https://github.com/RoundRedDot/better-paseo/pull/86). Shares GLOBAL.count and issued.log (5-column TSV with optional <turnId>) under POSIX flock with bin/ref once enabled via ~/.paseo/plugin-settings/better-paseo/presentation.json (turnReferences: true, absolute per-host turnReferencesDir). Correction 2026-12-18 (issue https://github.com/frdminc/djbclark-ade/issues/1648): the earlier claim that this was enabled live was wrong; mac and vps-hub ran upstream RoundRedDot Better Paseo 1.9.0 with no turnReferences setting. The fork sync onto upstream 1.9.0 is https://github.com/frdminc/better-paseo/pull/3; the fork install plus turnReferences ride the Fork 15 Paseo rollout (mac, bigmac, vps-hub, dann)."
 
 [[component]]
 id = "paseo-plugin-claude-code-entrypoint-env"
