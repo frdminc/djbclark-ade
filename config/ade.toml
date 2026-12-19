@@ -2072,6 +2072,9 @@ label = "acpdispatch.n2maskform.reset"
 notes = "C19 one-shot"
 
 # --- from config/context-budget.toml ---
+[vm_reaper]
+grace_seconds = 900
+
 [context_budget]
 # Budgets for bin/context-budget-check: what a fresh Claude Code session may cost before the first
 # prompt, in tokens, as `claude -p "/context"` reports it (2026-10-18; Fable review of the
@@ -2096,6 +2099,3 @@ grow_alert = 2000       # a rise of this many tokens in any row (or the total) s
 # loading the global instructions a second time. A little headroom over the 10k default.
 [context_budget.budget."~"]
 memory = 12000
-
-[vm_reaper]
-grace_seconds = 900
