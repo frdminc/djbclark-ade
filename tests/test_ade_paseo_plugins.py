@@ -81,6 +81,8 @@ elif action in ("enable", "disable"):
 else:
     raise AssertionError(action)
 
+if action == "install" and (home / "install-keeps-upstream").exists():
+    sources["example"]["remote"] = "https://github.com/RoundRedDot/better-paseo.git"
 config_path.write_text(json.dumps(config))
 sources_path.write_text(json.dumps(sources))
 if action == "install" and (home / "install-creates-settings").exists():
@@ -879,3 +881,103 @@ def test_repo_manifest_declares_better_paseo_turn_references():
     expanded = ade_paseo_plugins.expand_settings(row["settings"])
     refs = expanded["presentation"]["turnReferencesDir"]
     assert os.path.isabs(refs) and refs.endswith("/.local/state/djbclark-ade/refs") and "~" not in refs
+
+
+# --- the declared-settings write is gated on a fresh, running install of the manifest source ----
+
+def seed_off(fleet):
+    """Saved settings that must survive untouched: turnReferences explicitly false."""
+    return seed_settings(fleet, {"turnReferences": False, "accent": "host"})
+
+
+def test_failed_install_keeps_turn_references_off_and_verify_reports_drift(fleet):
+    _, paseo_home, _, _ = fleet
+    declare(fleet)
+    path = seed_off(fleet)
+    before = path.read_bytes()
+    (paseo_home / "fail-install").touch()
+    code, receipt = run(fleet, "reconcile")
+    row = example_row(receipt)
+    assert code == 4 and row["action"] == "failed" and row["state"] == "missing"
+    assert row["settings_state"] == "blocked_missing" and "settings_blocked_missing" in row["detail"]
+    assert path.read_bytes() == before
+    code, receipt = run(fleet, "verify")
+    row = example_row(receipt)
+    assert code == 1 and row["state"] == "missing" and row["settings_state"] == "blocked_missing"
+    assert json.loads(path.read_text())["values"]["turnReferences"] is False
+
+
+def test_failed_source_preflight_keeps_upstream_and_settings_untouched(fleet):
+    _, paseo_home, _, _ = fleet
+    declare(fleet)
+    path = seed_off(fleet)
+    before = path.read_bytes()
+    (paseo_home / "git-unavailable").touch()
+    code, receipt = run(fleet, "reconcile")
+    row = example_row(receipt)
+    assert code == 1 and row["state"] == "upstream_binding"
+    assert "source preflight failed" in row["detail"]
+    assert row["settings_state"] == "blocked_upstream_binding"
+    assert "settings_blocked_upstream_binding" in row["detail"]
+    assert calls_of(paseo_home) == [["disable", "off"]]  # only the unrelated off plugin
+    assert path.read_bytes() == before
+    code, receipt = run(fleet, "verify")
+    assert code == 1 and example_row(receipt)["state"] == "upstream_binding"
+    assert json.loads(path.read_text())["values"]["turnReferences"] is False
+
+
+def test_migration_that_leaves_an_upstream_source_never_enables_turn_references(fleet, private_tmp):
+    _, paseo_home, _, _ = fleet
+    declare(fleet)
+    path = seed_off(fleet)
+    (paseo_home / "install-keeps-upstream").touch()
+    code, receipt = run(fleet, "reconcile")
+    row = example_row(receipt)
+    assert code == 1 and row["action"] == "migrated" and row["state"] == "upstream_binding"
+    assert row["settings_state"] == "blocked_upstream_binding"
+    assert "plugin settings preserved" in row["detail"]
+    assert json.loads(path.read_text()) == {"version": 1, "values": {"turnReferences": False, "accent": "host"}}
+    assert list(private_tmp.iterdir()) == []
+
+
+def test_runtime_disabled_install_does_not_activate_settings(fleet):
+    _, paseo_home, _, _ = fleet
+    converge(fleet)
+    config = json.loads((paseo_home / "config.json").read_text())
+    config["pluginsEnabled"] = False  # like dann today: right source, daemon not running plugins
+    (paseo_home / "config.json").write_text(json.dumps(config))
+    declare(fleet)
+    path = seed_off(fleet)
+    before = path.read_bytes()
+    code, receipt = run(fleet, "verify")
+    row = example_row(receipt)
+    assert code == 1 and row["state"] == "errored" and row["settings_state"] == "blocked_errored"
+    assert "settings_blocked_errored" in row["detail"]
+    code, receipt = run(fleet, "reconcile")
+    row = example_row(receipt)
+    assert code == 1 and row["state"] == "errored" and row["action"] == "none"
+    assert path.read_bytes() == before and calls_of(paseo_home) == []
+    assert not receipt["restart_required"]
+
+
+def test_disabled_plugin_gets_settings_only_after_it_is_enabled(fleet):
+    _, paseo_home, _, _ = fleet
+    converge(fleet)
+    config = json.loads((paseo_home / "config.json").read_text())
+    config["plugins"]["example"]["enabled"] = False
+    (paseo_home / "config.json").write_text(json.dumps(config))
+    declare(fleet)
+    path = seed_off(fleet)
+    code, receipt = run(fleet, "verify")
+    row = example_row(receipt)
+    assert code == 1 and row["state"] == "disabled" and row["settings_state"] == "blocked_disabled"
+    code, receipt = run(fleet, "reconcile", "--dry-run")
+    assert example_row(receipt)["action"] == "skipped_dry_run"
+    assert json.loads(path.read_text())["values"]["turnReferences"] is False
+    code, receipt = run(fleet, "reconcile")
+    row = example_row(receipt)
+    assert code == 0 and row["state"] == "ok" and row["settings_state"] == "ok"
+    assert row["action"] == "enabled" and "settings applied" in row["detail"]
+    assert ["enable", "example"] in calls_of(paseo_home)
+    assert json.loads(path.read_text())["values"]["turnReferences"] is True
+    assert receipt["restart_required"]

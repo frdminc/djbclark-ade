@@ -474,7 +474,16 @@ def inventory(
         if in_scope and plugin.get("settings"):
             declared = expand_settings(plugin["settings"])
             outcome["settings"] = declared
-            if state == "ok" and home is not None:
+            outcome["settings_state"] = "ok"
+            if state != "ok":
+                # The Stop hook trusts the settings file, so declared settings (turnReferences)
+                # are written only for a running install of the manifest's source.
+                outcome["settings_state"] = f"blocked_{state}"
+                outcome["detail"] = "; ".join(filter(None, (
+                    detail, f"settings_blocked_{state}: declared settings wait for an "
+                    "ok install of the manifest source",
+                )))
+            elif home is not None:
                 try:
                     drift = settings_drift(home, plugin)
                 except ValueError as exc:
@@ -482,6 +491,7 @@ def inventory(
                     outcome["settings_error"] = str(exc)
                 if drift:
                     outcome["state"] = "settings_drift"
+                    outcome["settings_state"] = "drift"
                     outcome["detail"] = "settings differ: " + ", ".join(drift)
         outcomes.append(outcome)
     declared = {p["id"] for p in manifest}
@@ -726,39 +736,52 @@ def run_commands(
     return "plugin settings preserved" if backup is not None else ""
 
 
+def refresh_inventory(manifest: list[dict], receipt: dict, home: Path, actions: dict) -> None:
+    """Re-read Paseo's state and lay this run's actions over it."""
+    fresh = inventory(manifest, snapshot(home), receipt["host"], receipt["pin_capable"], home)
+    for row in fresh:
+        if row["id"] in actions:
+            action, detail = actions[row["id"]]
+            row["action"] = action
+            if detail:
+                row["detail"] = "; ".join(filter(None, (row["detail"], detail)))
+    receipt["plugins"] = fresh
+    apply_pin_guards(receipt, receipt["pin_migrations_unconfirmed"])
+
+
 def reconcile_settings(
     manifest: list[dict], receipt: dict, home: Path, dry_run: bool,
     attempted: list[dict], actions: dict,
-) -> None:
-    """Merge declared plugin settings into installed plugins (no restart needed)."""
+) -> bool:
+    """Merge declared plugin settings (no restart needed); True if a write was attempted.
+
+    Gate: only a row whose fresh inventory in this run is `ok` (or differs only in its settings)
+    gets them, i.e. the installed source matches the manifest and the plugin is running.
+    Every other state leaves the saved settings exactly as they are.
+    """
     declared = {p["id"]: p for p in manifest if p.get("settings")}
+    touched = False
     for row in receipt["plugins"]:
         plugin = declared.get(row["id"])
-        if not plugin or not row["in_scope"] or not row["expected"]["enabled"]:
+        if not plugin or not row["in_scope"] or row["state"] != "settings_drift" or plugin.get("verify"):
             continue
-        if row["action"] in ("failed", "skipped_dry_run") or plugin.get("verify"):
+        if row["action"] == "failed":
             continue
-        if not (row["actual"]["installed"] or row["action"] in ("installed", "migrated")):
-            continue
-        try:
-            drift = settings_drift(home, plugin)
-        except ValueError as exc:
-            drift = [str(exc)]
-        if not drift:
-            continue
+        drift = row["detail"].removeprefix("settings differ: ")
         if dry_run:
             row["action"] = "skipped_dry_run"
-            row["detail"] = "; ".join(filter(None, (row["detail"], "would apply settings: " + ", ".join(drift))))
+            row["detail"] += "; would apply settings"
             continue
         attempt = {"id": row["id"], "action": "settings_applied", "detail": ""}
+        attempted.append(attempt)
+        touched = True
         try:
             written = apply_settings(home, plugin)
         except (OSError, ValueError) as exc:
-            detail = f"settings failed: {exc}"
+            detail = f"settings failed: {exc} ({drift})"
             actions[row["id"]] = ("failed", detail)
             row.update(action="failed", detail=detail)
             attempt.update(action="failed", detail=detail)
-            attempted.append(attempt)
             continue
         note = "settings applied: " + ", ".join(written)
         done, earlier = actions.get(row["id"], ("settings_applied", ""))
@@ -767,7 +790,7 @@ def reconcile_settings(
         actions[row["id"]] = (done, "; ".join(filter(None, (earlier, note))))
         row["action"] = done
         attempt["detail"] = note
-        attempted.append(attempt)
+    return touched
 
 
 def reconcile(
@@ -776,7 +799,6 @@ def reconcile(
     declared = {p["id"]: p for p in manifest}
     actions = {}
     pin_capable = receipt["pin_capable"]
-    failed = False
     for row in receipt["plugins"]:
         action, commands = plan(declared.get(row["id"], {}), row, pin_capable)
         if not commands:
@@ -811,20 +833,12 @@ def reconcile(
             row.update(action="failed", detail=detail)
             attempt.update(action="failed", detail=detail)
             # Do not let a partial migration trigger more removals.
-            failed = True
             break
-    if not failed:
-        reconcile_settings(manifest, receipt, home, dry_run, attempted, actions)
     if attempted:
-        fresh = inventory(manifest, snapshot(home), receipt["host"], pin_capable, home)
-        for row in fresh:
-            if row["id"] in actions:
-                action, detail = actions[row["id"]]
-                row["action"] = action
-                if detail:
-                    row["detail"] = "; ".join(filter(None, (row["detail"], detail)))
-        receipt["plugins"] = fresh
-        apply_pin_guards(receipt, receipt["pin_migrations_unconfirmed"])
+        # Declared settings are gated on this fresh read, never on the pre-action plan.
+        refresh_inventory(manifest, receipt, home, actions)
+    if reconcile_settings(manifest, receipt, home, dry_run, attempted, actions):
+        refresh_inventory(manifest, receipt, home, actions)
 
 
 def ensure_private_parent(path: Path) -> None:
