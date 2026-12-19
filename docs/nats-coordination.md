@@ -312,6 +312,13 @@ must be gone after retirement. For verified Paseo `0.18.1+` runtimes across
 The gate calls **`paseo daemon status --json`** and checks top-level
 `daemonVersion`/`serverId`, then checks inspected Provider and post-archive
 `Status == "closed"`.
+A readback without both fields (a busy daemon answers `DAEMON_REQUEST_TIMEOUT`
+or a connection timeout with local fields only) is unknown, not a different
+version: the gate re-reads it up to 3 times (1 s, then 2 s apart, each read
+bounded by a 30 s timeout, so about 93 s at most while the handoff locks are
+held) and then fails `DAEMON_STATUS_UNAVAILABLE`, which is safe to retry on the
+same attempt before draining starts. Only a complete readback naming another
+version is `RUNNING_DAEMON_CONTRACT_MISMATCH`.
 
 An acknowledged self-handoff can refresh a stale daemon-version contract on
 the same pending attempt before draining starts. The original active broker

@@ -27,8 +27,8 @@ SUPPORTED_RETIREMENT_PROVIDERS = ("antigravity", "claude", "codex", "pi")
 MAX_CHECKPOINT_BYTES = 8 * 1024 * 1024
 
 
-DAEMON_STATUS_ATTEMPTS = 4
-DAEMON_STATUS_BACKOFF_S = 2.0
+DAEMON_STATUS_ATTEMPTS = 3
+DAEMON_STATUS_BACKOFF_S = 1.0
 
 
 def _status_complete(status):
@@ -42,7 +42,7 @@ def _status_complete(status):
 
 def native(*args):
     if args == ("daemon-status",):
-        return _native_daemon_status()
+        return _native_daemon_status_once()
     started = time.monotonic()
     try:
         argv = ["paseo", "agent", *args, "--json"]
@@ -53,36 +53,41 @@ def native(*args):
         raise CoordinationError("NATIVE_RETIREMENT_UNKNOWN") from None
 
 
-def _native_daemon_status(*, attempts=DAEMON_STATUS_ATTEMPTS, backoff=DAEMON_STATUS_BACKOFF_S, run=subprocess.run, sleep=time.sleep):
-    """`paseo daemon status --json`, re-read while the daemon is too busy to answer.
+def _native_daemon_status_once(*, run=subprocess.run):
+    """One `paseo daemon status --json` read; a failed or unparsable read is None (unknown).
+
+    Re-reading is `_live_daemon_status`'s job, so every native_call (this one, the
+    self-session bridge, test doubles) gets the same bounded retry.
+    """
+    started = time.monotonic()
+    try:
+        result = run(["paseo", "daemon", "status", "--json"], capture_output=True, text=True, timeout=30, check=True)
+        status = json.loads(result.stdout)
+    except Exception:  # noqa: BLE001 - fails closed: an unreadable status is unknown, never a mismatch
+        return None
+    metric("native daemon-status", time.monotonic() - started, 0, len(result.stdout))
+    return status
+
+
+def _live_daemon_status(native_call, *, attempts=DAEMON_STATUS_ATTEMPTS, backoff=DAEMON_STATUS_BACKOFF_S, sleep=time.sleep):
+    """Live status from an injected or real native_call, re-read while the daemon is too busy to answer.
 
     A loaded daemon answers with local fields only plus a `note` (DAEMON_REQUEST_TIMEOUT,
     "Cannot connect ... Connection timed out") and no `daemonVersion`. That is an unknown
-    readback, not a different version, so it is retried and then reported as
-    DAEMON_STATUS_UNAVAILABLE, never compared against a contract.
+    readback, not a different version: it is re-read (sleeping backoff, then 2*backoff)
+    and then reported as DAEMON_STATUS_UNAVAILABLE, never compared against a contract.
+    A native_call that raises CoordinationError counts as one incomplete read.
     """
     for attempt in range(attempts):
-        started = time.monotonic()
         try:
-            result = run(["paseo", "daemon", "status", "--json"], capture_output=True, text=True, timeout=30, check=True)
-            status = json.loads(result.stdout)
-        except Exception:  # noqa: BLE001 - fails closed: a failed or unparsable readback is retried, then unknown
-            status = None
-        else:
-            metric("native daemon-status", time.monotonic() - started, 0, len(result.stdout))
-        if _status_complete(status):
-            return status
+            live = native_call("daemon-status")
+        except CoordinationError:
+            live = None
+        if _status_complete(live):
+            return live
         if attempt + 1 < attempts:
             sleep(backoff * (2 ** attempt))
     raise CoordinationError("DAEMON_STATUS_UNAVAILABLE")
-
-
-def _live_daemon_status(native_call):
-    """Live status from an injected or real native_call; an incomplete readback is unknown, not a mismatch."""
-    live = native_call("daemon-status")
-    if not _status_complete(live):
-        raise CoordinationError("DAEMON_STATUS_UNAVAILABLE")
-    return live
 
 
 def census(path, *, timeout=30):
