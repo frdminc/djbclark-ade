@@ -203,9 +203,10 @@ def test_verified_named_frontier_uses_own_scope_and_rechecks_binding(monkeypatch
     assert "no fresh account-matched Fable sublimit" in refusals[0]
 
     quota[MIT].update(sublimits={"fable": 59}, sublimit_ages={"fable": 25})
-    [first, second] = ra.plan(["frontier", "frontier"], quota=quota, account_pool=MIT)
-    assert first[1].service.name == MIT
-    assert second == ("frontier", None)
+    monkeypatch.setattr(ra, "kind_rows", lambda *_: [])
+    assert ra.default_frontier_estimate(MIT, quota) == 3.0
+    plan = ra.plan(["frontier", "frontier"], quota=quota, account_pool=MIT)
+    assert [choice.service.name for _, choice in plan] == [MIT, MIT]
     remaining = ra.subtract_reservations(quota, [{"pool": MIT, "estimate_pct": 10}])
     assert remaining["claude"] == quota["claude"]
     assert remaining[MIT]["sublimits"]["fable"] == 49
@@ -222,6 +223,17 @@ def test_verified_named_frontier_uses_own_scope_and_rechecks_binding(monkeypatch
     providers[MIT]["env"] = {"CLAUDE_CONFIG_DIR": str(Path(acct.config_dir).parent / "rebound")}
     assert ra.classify_frontier_consumer(f"{MIT}/fable", provider_meta=providers)[0] == "indeterminate"
     assert ra.route("code", quota=quota, account_pool=MIT) is None
+
+
+def test_named_frontier_wave_charges_the_fable_sublimit(monkeypatch, quota, frontier_service):
+    monkeypatch.setattr(ra, "kind_rows", lambda *_: [{"measured_usage_pct": 35.0}] * 3)
+    quota[MIT].update(remaining=90, windows={"5-hour": 90, "weekly": 94},
+                      sublimits={"fable": 59}, sublimit_ages={"fable": 25})
+    assert ra.default_frontier_estimate(MIT, quota) == 35.0
+    plan = ra.plan(["frontier", "frontier"], quota=quota, account_pool=MIT)
+    assert plan[0][1].service.name == frontier_service.name
+    # The first slice leaves 55% on the tightest account window but 24% of Fable.
+    assert plan[1] == ("frontier", None)
 
 
 def test_named_plan_refuses_a_remote_pin(monkeypatch, quota, capsys):

@@ -8,3 +8,10 @@ brew_prefix = "/opt/homebrew"
 
 [signal]
 account = "+15555550100"
+
+# Reserved companion hint (not read by template rendering; copy/pass to
+# agents/codex/modify_merge.py --hermes-mcp-url on non-Hermes hosts that
+# connect over the site's Tailscale Funnel HTTPS route, with HERMES_MCP_TOKEN
+# resolved via sudo-secretspec). Omit to leave [mcp_servers.hermes] absent.
+# [hermes]
+# mcp_url = "https://hermes-host.tailnet.ts.net/hermes/mcp"

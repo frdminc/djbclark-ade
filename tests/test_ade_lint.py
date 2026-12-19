@@ -237,43 +237,106 @@ def test_list_without_null_refuses_newline_and_control_characters(tmp_path, tool
     assert capsys.readouterr().out == f"python\ta.py\0python\t{weird}\0"
 
 
-@pytest.mark.parametrize("extra_args", [["--list"], ["--list", "--null"]])
+@pytest.mark.parametrize("extra_args", [[], ["--list"], ["--list", "--null"]])
 def test_non_utf8_tracked_path_is_refused_cleanly(tmp_path, tools, monkeypatch, capsys, extra_args):
     repo = make_repo(tmp_path / "repo", {"a.py": ""})
-    real_git = core._git
-
-    def fake_git(directory: Path, *args: str, avoid: Path | None = None) -> bytes:
-        if args[:2] == ("ls-files", "-z"):
-            return b"a.py\0bad\xffname.py\0"
-        return real_git(directory, *args, avoid=avoid)
-
-    monkeypatch.setattr(core, "_git", fake_git)
+    monkeypatch.setattr(core, "tracked_files", lambda _root: ["a.py", "bad\udcffname.py"])
     assert _lint(["--repo", str(repo), *extra_args]) == core.FAILED
     out, err = capsys.readouterr()
     assert out == ""
     assert "UTF-8" in err
     assert "Traceback" not in err and "the check crashed" not in err
+    assert tools.all_calls() == []
 
 
-def test_non_utf8_filename_on_disk_refused_without_traceback(tmp_path):
-    repo = make_repo(tmp_path / "repo", {"a.py": ""})
-    bad_path = os.fsencode(repo) + b"/bad\xff.py"
+def test_list_refusal_on_later_language_emits_no_partial_stdout(tmp_path, tools, capsys):
+    repo = make_repo(tmp_path / "repo", {"a.json": "{}\n", "odd\nname.py": "x = 1\n"})
+    assert _load().main(["--repo", str(repo), "--lang", "config", "--lang", "python", "--list"]) == core.FAILED
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert "--null" in err and "the check crashed" not in err
+    assert tools.all_calls() == []
+    assert _load().main(["--repo", str(repo), "--lang", "config", "--lang", "python", "--list", "--null"]) == core.CLEAN
+    assert capsys.readouterr().out == "config\ta.json\0python\todd\nname.py\0"
+
+
+@pytest.mark.parametrize("extra_args", [["--list"], ["--list", "--null"]])
+def test_list_non_utf8_on_later_language_emits_no_partial_stdout(tmp_path, tools, monkeypatch, capsys, extra_args):
+    repo = make_repo(tmp_path / "repo", {"a.json": "{}\n", "a.py": "x = 1\n"})
+    monkeypatch.setattr(core, "tracked_files", lambda _root: ["a.json", "a.py", "bad\udcff.py"])
+    assert _load().main(["--repo", str(repo), "--lang", "config", "--lang", "python", *extra_args]) == core.FAILED
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert "UTF-8" in err and "Traceback" not in err and "the check crashed" not in err
+    assert tools.all_calls() == []
+
+
+def test_non_utf8_unselected_tracked_path_does_not_fail_other_languages(tmp_path, tools, monkeypatch, capsys):
+    repo = make_repo(tmp_path / "repo", {"a.json": "{}\n", "a.py": "x = 1\n"})
+    monkeypatch.setattr(core, "tracked_files", lambda _root: ["a.json", "a.py", "asset\udcff.bin", "bad\udcff.py"])
+    # Config selects only a.json, so unrelated non-UTF-8 files (including bad\xff.py) do not block it.
+    assert _load().main(["--repo", str(repo), "--lang", "config", "--list"]) == core.CLEAN
+    assert capsys.readouterr().out == "config\ta.json\n"
+    assert _load().main(["--repo", str(repo), "--lang", "config"]) == core.CLEAN
+    capsys.readouterr()
+    # Python selects bad\xff.py, so it still fails closed.
+    assert _lint(["--repo", str(repo)]) == core.FAILED
+    out, err = capsys.readouterr()
+    assert out == "" and "UTF-8" in err
+    assert tools.all_calls() == []
+    # When only an unselected non-UTF-8 file is tracked, all default languages succeed.
+    monkeypatch.setattr(core, "tracked_files", lambda _root: ["a.json", "a.py", "asset\udcff.bin"])
+    assert _load().main(["--repo", str(repo), "--list"]) == core.CLEAN
+    assert capsys.readouterr().out == "config\ta.json\npython\ta.py\n"
+    assert _lint(["--repo", str(repo)]) == core.CLEAN
+    assert _files(tools.calls()[0][1]) == ["a.py"]
+
+
+def test_non_utf8_filename_on_disk_refused_without_traceback(tmp_path, tools, capsys):
+    repo = make_repo(tmp_path / "repo", {"a.json": "{}\n", "a.py": "x = 1\n"})
+    unselected = os.fsencode(repo) + b"/asset\xff.bin"
+    plain_extless = os.fsencode(repo) + b"/plain\xff"
+    bad_py = os.fsencode(repo) + b"/bad\xff.py"
+    bad_shebang = os.fsencode(repo) + b"/script\xff"
     try:
-        with open(bad_path, "wb") as fh:
-            fh.write(b"x = 1\n")
+        with open(unselected, "wb") as fh:
+            fh.write(b"\x00\x01binary")
+        with open(plain_extless, "wb") as fh:
+            fh.write(b"just data\n")
     except OSError:
         pytest.skip("filesystem refuses non-UTF-8 file names")
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     subprocess.run([GIT, "-C", str(repo), "add", "-A"], check=True, capture_output=True, env=env)
-    for flags in (["--list"], ["--list", "--null"]):
+    # Unselected non-UTF-8 files (with or without extension) do not block any language.
+    assert _load().main(["--repo", str(repo), "--list"]) == core.CLEAN
+    assert capsys.readouterr().out == "config\ta.json\npython\ta.py\n"
+    assert _lint(["--repo", str(repo)]) == core.CLEAN
+    assert _files(tools.calls()[0][1]) == ["a.py"]
+    # Selected non-UTF-8 Python file fails closed in every mode without traceback or partial stdout.
+    with open(bad_py, "wb") as fh:
+        fh.write(b"x = 1\n")
+    subprocess.run([GIT, "-C", str(repo), "add", "-A"], check=True, capture_output=True, env=env)
+    for flags in (["--lang", "python", "--list"], ["--lang", "python", "--list", "--null"],
+                  ["--lang", "config", "--lang", "python", "--list"], ["--lang", "python"]):
         proc = subprocess.run(
-            [sys.executable, str(ROOT / "bin" / "ade-lint"), "--lang", "python", "--repo", str(repo), *flags],
+            [sys.executable, str(ROOT / "bin" / "ade-lint"), "--repo", str(repo), *flags],
             capture_output=True, text=True, check=False, env=env,
         )
         assert proc.returncode == core.FAILED
         assert proc.stdout == ""
         assert "UTF-8" in proc.stderr
         assert "Traceback" not in proc.stderr and "the check crashed" not in proc.stderr
+    # Non-UTF-8 extensionless script with python shebang also fails closed when python is selected,
+    # while config alone still succeeds.
+    os.unlink(bad_py)
+    with open(bad_shebang, "wb") as fh:
+        fh.write(b"#!/usr/bin/env python3\nx = 1\n")
+    subprocess.run([GIT, "-C", str(repo), "add", "-A"], check=True, capture_output=True, env=env)
+    assert _load().main(["--repo", str(repo), "--lang", "config"]) == core.CLEAN
+    capsys.readouterr()
+    assert _lint(["--repo", str(repo), "--list"]) == core.FAILED
+    out, err = capsys.readouterr()
+    assert out == "" and "UTF-8" in err
 
 
 @pytest.mark.parametrize("helper", ["run_tool", "read_tool"])

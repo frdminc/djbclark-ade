@@ -1139,6 +1139,78 @@ def test_footer_line_is_appended_to_the_brief_once(env):
     assert (ROOT / "docs/dispatch-footer.md").is_file() and str(ROOT) in FOOTER_LINE  # an absolute path from the repo root
 
 
+@pytest.mark.parametrize(
+    ("ticket", "path", "quoted"),
+    [
+        (None, "/repo/lead worktree", "'/repo/lead worktree'"),
+        ("T03", "/repo/lead worktree", "'/repo/lead worktree'"),
+        ("T03", "/repo/lead's $(touch marker)", """'/repo/lead'"'"'s $(touch marker)'"""),
+    ],
+)
+def test_footer_names_lead_progress_destination(env, ticket, path, quoted):
+    env.state(LEAD, LEAD_WKS)
+    state_path = env.home / "agents/proj" / f"{LEAD}.json"
+    state = json.loads(state_path.read_text())
+    state_path.write_text(json.dumps({**state, "cwd": path}))
+    extra = ["--progress-ticket", ticket] if ticket else []
+    result = env.run(
+        "--lead", LEAD, "--slice", "a", "--cwd", "/repo",
+        *extra, "--", "--no-wait", "BRIEF",
+    )
+    assert result.returncode == 0, result.stderr
+    brief = run_argv(env)[-1]
+    expected = f"BRIEF\n\n{ftail(env, 'a')}"
+    if ticket:
+        assert brief.startswith(
+            f"{expected}\n\nLead Progress destination: "
+            f"PASEO_WORKSPACE_ID={LEAD_WKS}, worktree {quoted}."
+        )
+        assert f"Assigned Progress ticket: {ticket}." in brief
+        assert (
+            f"(cd {quoted} && PASEO_WORKSPACE_ID={LEAD_WKS} "
+            f"paseo-progress ticket update {ticket} <flags>)"
+        ) in brief
+    else:
+        assert brief == expected
+
+
+def test_bad_progress_ticket_is_rejected_before_launch(env):
+    result = env.run(
+        "--lead", LEAD, "--slice", "a", "--cwd", "/repo",
+        "--progress-ticket", "T1;x", "--", "--no-wait", "BRIEF",
+    )
+    assert result.returncode == 1
+    assert "--progress-ticket must be a Progress ticket ID" in result.stderr
+    assert not env.calls()
+
+
+@pytest.mark.parametrize(
+    ("extra", "reason"),
+    [
+        (["--no-footer"], "because --no-footer was passed"),
+        (["--on-behalf-of-lead", "--lead-server-id", "srv_remote"], "for a remote lead"),
+    ],
+)
+def test_ignored_progress_ticket_reports_why(env, extra, reason):
+    result = env.run(
+        "--lead", LEAD, "--slice", "a", "--cwd", "/repo",
+        "--progress-ticket", "T03", *extra, "--", "--no-wait", "BRIEF",
+    )
+    assert result.returncode == 0, result.stderr
+    assert f"ignoring --progress-ticket {reason}" in result.stderr
+    assert "Lead Progress destination" not in run_argv(env)[-1]
+
+
+def test_progress_ticket_without_lead_destination_keeps_delivery_footer(env):
+    result = env.run(
+        "--lead", LEAD, "--slice", "a", "--cwd", "/repo",
+        "--progress-ticket", "T03", "--", "--no-wait", "BRIEF",
+    )
+    assert result.returncode == 0, result.stderr
+    assert "Progress ticket updates unavailable" in result.stderr
+    assert run_argv(env)[-1] == f"BRIEF\n\n{ftail(env, 'a')}"
+
+
 def test_footer_not_doubled_when_the_brief_already_names_it(env):
     brief = f"BRIEF {ROOT}/docs/dispatch-footer.md"
     env.run("--lead", LEAD, "--slice", "a", "--window-middle", "Wave 7", "--cwd", "/repo", "--", "--no-wait", brief)
@@ -4535,6 +4607,27 @@ def test_frontier_launch_unclaims_only_on_pre_exec_failure_and_persists_claim_on
     assert "no creation request is in flight on the daemon" in res_uncertain.stderr
     assert json.loads(ledger_path.read_text())["r"][0].get("launch_claim")
     assert (tmp_path / "reports" / LEAD / "rev-rc0-report.md").exists()
+
+
+def test_operator_override_launch_is_audited_and_labelled(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    ledger_path, run, calls = _frontier_launch_env(tmp_path, monkeypatch)
+    row = _write_ledger_row(ledger_path, rid="fr-override")
+    row["operator_override"] = ["frontier2_min_left"]
+    ledger_path.write_text(json.dumps({"schema": 1, "r": [row]}))
+    args = ("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--reservation", row["id"])
+    launch_flags = ("--", "--provider", "codex/gpt-6.2-astra", "--no-wait", "Review PR")
+    blank = run(*args, "--operator-override", " ", *launch_flags)
+    assert blank.returncode == 1 and "non-empty reason" in blank.stderr
+    reason = "Operator approved frontier floor override"
+    result = run(*args, "--operator-override", reason, *launch_flags)
+    assert result.returncode == 0, result.stderr
+    launched, = [call["argv"] for call in calls() if call["argv"][0] == "run"]
+    assert "ade.frontier_override=1" in launched
+    audit = tmp_path / ".local/state/djbclark-ade/frontier-overrides.jsonl"
+    record, = [json.loads(line) for line in audit.read_text().splitlines()]
+    assert record["operation"] == "launch" and record["reason"] == reason
+    assert record["model"] == "gpt-6.2-astra" and record["reservation"] == row["id"]
 
 
 def test_frontier_launch_stamps_launch_claim_label_and_refuses_spoofed_claim_label(tmp_path, monkeypatch):

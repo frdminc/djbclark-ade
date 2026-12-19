@@ -23,7 +23,7 @@ sys.path.insert(0, str(BIN))
 import ade_gates as g  # noqa: E402
 
 NOW = datetime(2026, 10, 26, 16, 0, 0, tzinfo=UTC)      # 12:00 PM EDT, a Monday
-STANDING = {"frontier1_judged": 1.0, "frontier2_judged": 1.0, "frontier1_per_wave": 2.0, "frontier2_per_wave": 1.0,
+STANDING = {"frontier1_judged": 1.0, "frontier2_judged": 1.0,
             "frontier1_agent_calls_per_day": 4.0, "frontier1_min_left": 15.0, "frontier1_window_min_left": 30.0,
             "frontier2_min_left": 60.0}     # the 2026-10-27 ruling; the window floor since 2026-11-07
 
@@ -83,19 +83,18 @@ def test_the_shipped_baseline_loads_as_the_standing_allowance(fenv):
 def test_a_closed_frontier_baseline_is_the_code_default(fenv_closed):
     t, info = front()
     assert t == g.FRONTIER_DEFAULTS and info["profile"] is None
-    assert (t["frontier1_per_wave"], t["frontier2_per_wave"], t["frontier1_min_left"]) == (1, 1, 15)
+    assert t["frontier1_min_left"] == 15
 
 
 def test_a_gates_toml_baseline_past_its_floor_bound_is_replaced_by_the_code_default(fenv):
     fenv.write_text(fenv.read_text().replace("frontier1_agent_calls_per_day = 4 ", "frontier1_agent_calls_per_day = 5 ", 1)
-                    .replace("frontier1_per_wave = 2 ", "frontier1_per_wave = 3 ", 1)
                     .replace("frontier1_min_left = 15.0 ", "frontier1_min_left = 1.0 ", 1)
                     .replace("frontier1_window_min_left = 30.0 ", "frontier1_window_min_left = 5.0 ", 1))
     t, info = front()
-    assert (t["frontier1_agent_calls_per_day"], t["frontier1_per_wave"], t["frontier1_min_left"]) == (0, 1, 15)
+    assert (t["frontier1_agent_calls_per_day"], t["frontier1_min_left"]) == (0, 15)
     assert t["frontier1_window_min_left"] == 30
-    assert (t["frontier1_judged"], t["frontier2_judged"], t["frontier2_per_wave"]) == (1, 1, 1)
-    assert set(info["baseline_guarded"]) == {"frontier1_agent_calls_per_day", "frontier1_per_wave", "frontier1_min_left",
+    assert (t["frontier1_judged"], t["frontier2_judged"]) == (1, 1)
+    assert set(info["baseline_guarded"]) == {"frontier1_agent_calls_per_day", "frontier1_min_left",
                                              "frontier1_window_min_left"}
 
 
@@ -110,7 +109,7 @@ def test_a_missing_frontier_floor_table_still_guards_every_frontier_key(fenv):
     fenv.write_text(fenv.read_text().replace("[floors.frontier]", "[floors.unused]", 1))
     t, info = front()
     assert t == g.FRONTIER_DEFAULTS
-    assert set(info["baseline_guarded"]) == {"frontier1_judged", "frontier2_judged", "frontier1_per_wave",
+    assert set(info["baseline_guarded"]) == {"frontier1_judged", "frontier2_judged",
                                              "frontier1_agent_calls_per_day"}
 
 
@@ -128,7 +127,6 @@ def test_a_non_numeric_floor_bound_closes_that_key(fenv, bound):
     fenv.write_text(fenv.read_text().replace(floor, f'frontier1_agent_calls_per_day = {{ loosen = "higher", bound = {bound} }}', 1))
     t, info = front()
     assert t["frontier1_agent_calls_per_day"] == 0 and set(info["baseline_guarded"]) == {"frontier1_agent_calls_per_day"}
-    assert t["frontier1_per_wave"] == 2
 
 
 def test_a_gates_toml_that_is_a_fifo_is_unusable_not_a_hang(tmp_path, monkeypatch):
@@ -188,13 +186,6 @@ def test_judged_guard_block_age_and_floor_boundaries():
     assert g.judged_guard_block({**STATE_OK, "remaining": 40.0}, {**STANDING, "frontier1_window_min_left": 45.0}, NOW)
     for bad in (None, [], "ok", 7):
         assert "missing or unreadable" in g.judged_guard_block(bad, STANDING, NOW)
-
-
-def test_judged_pool_block_for_the_codex_family_reads_the_pool_remaining():
-    assert g.judged_pool_block(2, STANDING, NOW, None, 60.0) is None
-    assert "59.9% left" in g.judged_pool_block(2, STANDING, NOW, None, 59.9)
-    assert "no reading" in g.judged_pool_block(2, STANDING, NOW, None, None)
-    assert g.judged_pool_block(1, STANDING, NOW, STATE_OK, None) is None
 
 
 @pytest.mark.parametrize("text, ok", [("a" * 9, False), ("a" * 10, True), ("  " + "a" * 200 + "  ", True), ("a" * 201, False),

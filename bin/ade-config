@@ -24,8 +24,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
+
+sys.dont_write_bytecode = True  # `-I` does not stop .pyc writes; read-only ADE_ROOT must stay clean
 
 BIN = Path(__file__).resolve().parent
 if str(BIN) not in sys.path:
@@ -34,6 +37,7 @@ if str(BIN) not in sys.path:
 import ade_config as ac  # noqa: E402
 import ade_config_edit as ace  # noqa: E402
 import ade_config_export as acx  # noqa: E402
+import ade_ops_paths as _ade_paths  # noqa: E402
 
 
 def _print_json(obj: object) -> None:
@@ -41,9 +45,22 @@ def _print_json(obj: object) -> None:
     sys.stdout.write("\n")
 
 
+def _resolve_root(raw_root: str | None) -> Path | None:
+    if raw_root:
+        return Path(raw_root)
+    if os.environ.get(_ade_paths.ADE_ROOT_ENV) or os.environ.get(_ade_paths.SKILLS_ALIAS_ENV):
+        return _ade_paths.ade_root(start=__file__)
+    return None
+
+
 def cmd_check(args: argparse.Namespace) -> int:
+    try:
+        root = _resolve_root(args.root)
+    except _ade_paths.OpsPathError as exc:
+        print(f"ade-config: {exc}", file=sys.stderr)
+        return 1
     errors, effective = ac.check(
-        root=Path(args.root) if args.root else None,
+        root=root,
         home=Path(args.home) if args.home else None,
     )
     if args.json:
@@ -74,11 +91,11 @@ def cmd_check(args: argparse.Namespace) -> int:
 def cmd_get(args: argparse.Namespace) -> int:
     try:
         effective = ac.load_effective(
-            root=Path(args.root) if args.root else None,
+            root=_resolve_root(args.root),
             home=Path(args.home) if args.home else None,
         )
         value = ac.get_path(effective.data, args.path)
-    except ac.ConfigError as e:
+    except (ac.ConfigError, _ade_paths.OpsPathError) as e:
         print(str(e), file=sys.stderr)
         return 1
     if args.json:
@@ -94,10 +111,10 @@ def cmd_get(args: argparse.Namespace) -> int:
 def cmd_diff(args: argparse.Namespace) -> int:
     try:
         changes = ac.local_diff(
-            root=Path(args.root) if args.root else None,
+            root=_resolve_root(args.root),
             home=Path(args.home) if args.home else None,
         )
-    except ac.ConfigError as e:
+    except (ac.ConfigError, _ade_paths.OpsPathError) as e:
         print(str(e), file=sys.stderr)
         return 1
     payload = [{"path": c.path, "before": c.before, "after": c.after} for c in changes]
@@ -119,12 +136,12 @@ def cmd_set(args: argparse.Namespace) -> int:
             args.path,
             value,
             target=args.target,
-            root=Path(args.root) if args.root else None,
+            root=_resolve_root(args.root),
             home=Path(args.home) if args.home else None,
             dry_run=args.dry_run,
             create_key=args.create_key,
         )
-    except ac.ConfigError as e:
+    except (ac.ConfigError, _ade_paths.OpsPathError) as e:
         print(str(e), file=sys.stderr)
         return 1
     payload = {
@@ -156,8 +173,8 @@ def cmd_set(args: argparse.Namespace) -> int:
 
 
 def cmd_export_unified(args: argparse.Namespace) -> int:
-    root = Path(args.root) if args.root else ac.repo_root_from_here()
     try:
+        root = _resolve_root(args.root) or ac.repo_root_from_here()
         if args.check:
             code, message = acx.check_unified(root)
             print(f"ade-config export-unified: {message}", file=sys.stderr if code else sys.stdout)
@@ -167,7 +184,7 @@ def cmd_export_unified(args: argparse.Namespace) -> int:
             return 0
         sys.stdout.write(acx.generate_unified(root))
         return 0
-    except (ac.ConfigError, OSError) as e:
+    except (ac.ConfigError, _ade_paths.OpsPathError, OSError) as e:
         print(str(e), file=sys.stderr)
         return 1
 

@@ -264,6 +264,7 @@ precondition was failing for site-djbclark):**
    rest itself: on a clean tree it rebases onto the remote and pushes; on a dirty tree that is
    behind, it refuses with exit 3 and keeps the commit local: then ask the operator.
 2. `genv -C ~/ops/site-private git-commit-own "memory: handoff <repo>/<filename>" memory/handoffs/<repo>/<filename>`
+   (`genv` is GNU `env` from coreutils on macOS; on Linux, where there is no `genv`, use plain `env -C`)
    — never bare `git commit` (`~/CLAUDE.md` items 1 and 21); `git-commit-own` rejects absolute paths
    outside its cwd repo, so pass the path relative to that repo. A memory-only commit of your own
    file; NOTHING else staged (other agents' files under `memory/handoffs/` may be untracked or
@@ -276,8 +277,8 @@ precondition was failing for site-djbclark):**
 0. If the repo's `.pre-commit-config.yaml` runs prettier, run `npx --no-install prettier --write
    <handoff file>` first: its check hook rejects the commit otherwise (2026-10-13, aiuse).
 1. `genv -C <repo-root> git-commit-own --no-push "docs: handoff <slug>" docs/handoffs/<file>` — never
-   bare `git commit`; `<repo-root>` is the repo or worktree you are in, and the path is relative to
-   it. Handoff-only commit; nothing else staged.
+   bare `git commit` (on Linux use `env -C`: `genv` is the macOS name of GNU `env`); `<repo-root>` is
+   the repo or worktree you are in, and the path is relative to it. Handoff-only commit; nothing else staged.
 2. Push that commit to a remote he owns (his fork or his repo) without asking, with
    `git -C <repo-root> push <owned-remote> HEAD:<branch>`. (`git-commit-own` without `--no-push` is
    also the publish path, but only when the branch's pushRef or upstream is his own remote.) Do not

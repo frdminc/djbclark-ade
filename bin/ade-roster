@@ -25,6 +25,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+sys.dont_write_bytecode = True  # `-I` does not stop .pyc writes; read-only ADE_ROOT must stay clean
+
 START = "<!-- roster:start -->"
 END = "<!-- roster:end -->"
 _SENTENCE = re.compile(r"(?<!\be\.g)(?<!\bi\.e)(?<!\bvs)[.?](?=\s|$)")
@@ -187,15 +189,34 @@ def split_readme(text: str) -> tuple[str, str, str] | None:
     return text[:a], text[a:b], text[b:]
 
 
+def _default_root() -> Path:
+    """Resolve default root: `ADE_ROOT` / `SKILL_EVERYWHERE_ADE` via `ade_ops_paths` when set, else checkout beside this file."""
+    bin_dir = Path(__file__).resolve().parent
+    if os.environ.get("ADE_ROOT") or os.environ.get("SKILL_EVERYWHERE_ADE"):
+        if str(bin_dir) not in sys.path:
+            sys.path.insert(0, str(bin_dir))
+        import ade_ops_paths as _ade_paths  # noqa: E402, PLC0415
+
+        return _ade_paths.ade_root(start=__file__)
+    return bin_dir.parent
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="ade-roster", description=__doc__.split("\n\n")[0])
-    ap.add_argument("--root", default=str(Path(__file__).resolve().parent.parent), help="repository root")
+    ap.add_argument("--root", default=None, help="repository root (default: ADE_ROOT if set, else checkout beside bin/ade-roster)")
     ap.add_argument("--link-prefix", default="", help="prefix for generated source links")
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="exit 1 when README.md's roster block is stale")
     mode.add_argument("--write", action="store_true", help="rewrite README.md's roster block")
     args = ap.parse_args(argv)
-    root = Path(args.root)
+    if args.root is not None:
+        root = Path(args.root)
+    else:
+        try:
+            root = _default_root()
+        except ValueError as exc:
+            print(f"ade-roster: {exc}", file=sys.stderr)
+            return 2
     if not (root / "skills").is_dir() or not (root / "bin").is_dir():
         print(f"ade-roster: {root} has no skills/ or bin/", file=sys.stderr)
         return 2

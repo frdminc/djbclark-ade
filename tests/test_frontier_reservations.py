@@ -14,6 +14,7 @@ import sys
 import textwrap
 import time
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 import pytest
@@ -34,30 +35,23 @@ def path(tmp_path) -> Path:
     return tmp_path / "ledger" / "frontier-reservations.json"
 
 
-def take(path, holder="A", pool="codex", cap=1, now=T0, **kw):
-    return led.reserve(pool=pool, holder=holder, peers=set(), cap=cap, estimate_pct=kw.pop("estimate_pct", 20.0),
+def take(path, holder="A", pool="codex", now=T0, **kw):
+    return led.reserve(pool=pool, holder=holder, peers=set(), estimate_pct=kw.pop("estimate_pct", 20.0),
                        now=now, path=path, **kw)
 
 
 # -- the ledger module ----------------------------------------------------------------------------------------------
 
-def test_reserve_records_a_row_and_the_cap_refuses_the_next(path):
+def test_reserve_records_parallel_rows(path):
     row = take(path, repo="tendcf", slice_="rev1", consumers=["agent-1"])
     assert row["state"] == "held" and row["consumers"] == ["agent-1"] and row["until"] == T0 + led.DEFAULT_TTL_S
-    with pytest.raises(led.Refused, match=r"cap: 1 frontier reservation\(s\) held on codex .*A \(tendcf/rev1\)"):
-        take(path, holder="B")
-    assert [x["id"] for x in led.read_rows(path)] == [row["id"]]
-    take(path, holder="B", pool="claude")                      # another pool is another slot
+    second = take(path, holder="B")
+    assert [x["id"] for x in led.read_rows(path)] == [row["id"], second["id"]]
 
 
-def test_shared_quota_peers_share_one_slot(path):
-    take(path, pool="antigravity-neon", holder="A")
-    with pytest.raises(led.Refused, match="cap"):
-        led.reserve(pool="antigravity-carbon", holder="B", peers={"antigravity-neon"}, cap=1, estimate_pct=5, now=T0, path=path)
 
-
-def test_two_processes_race_for_the_last_slot_and_exactly_one_wins(path, tmp_path):
-    """Six processes release at once on a go-file; the check and the write share the flock, so exactly `cap` win."""
+def test_concurrent_reservations_check_headroom_under_lock(path, tmp_path):
+    """Six processes release at once on a go-file; the check and the write share the flock, so exactly two fit."""
     script = tmp_path / "racer.py"
     script.write_text(textwrap.dedent(f"""
         import sys, time
@@ -68,7 +62,8 @@ def test_two_processes_race_for_the_last_slot_and_exactly_one_wins(path, tmp_pat
         while not go.exists():
             pass
         try:
-            led.reserve(pool="codex", holder=sys.argv[1], peers=set(), cap=2, estimate_pct=1.0, path=Path(sys.argv[3]))
+            led.reserve(pool="codex", holder=sys.argv[1], peers=set(), estimate_pct=1.0, path=Path(sys.argv[3]),
+                        admit=lambda rows: "headroom" if sum(x["estimate_pct"] for x in rows) + 1 > 2 else None)
         except led.Refused:
             sys.exit(3)
         except led.LedgerError as exc:
@@ -86,8 +81,7 @@ def test_two_processes_race_for_the_last_slot_and_exactly_one_wins(path, tmp_pat
 
 def test_a_reservation_expires_at_its_ttl_and_the_slot_frees(path):
     take(path, ttl=60)
-    with pytest.raises(led.Refused):
-        take(path, holder="B", now=T0 + 59)
+    assert len(led.view(now=T0 + 59, path=path).rows) == 1
     row = take(path, holder="B", now=T0 + 61)                 # expired: pruned on this write
     assert [x["holder"] for x in led.read_rows(path)] == ["B"] and row["holder"] == "B"
     assert led.view(now=T0 + 61 + led.DEFAULT_TTL_S + 1, path=path).rows == []
@@ -110,10 +104,10 @@ def test_release_frees_the_slot_but_the_estimate_counts_until_a_newer_reading(pa
     assert led.is_settling_timed_out(rel, past, T0 + 50) is True
     assert led.is_settling_timed_out(rel, past, T0 + 100) is False
     with pytest.raises(led.Refused, match=rf"timed out.*{row['id']}.*aiuse --available --live"):
-        take(path, holder="C", cap=2, now=past, reading_at=None)
+        take(path, holder="C", now=past, reading_at=None)
     # once a verified post-release reading arrives past settle_until, view drops it and the next write prunes it
     assert [x["state"] for x in led.view(now=past, reading_at=T0 + 100, path=path).rows] == ["held"]
-    take(path, holder="C", cap=2, now=past, reading_at=T0 + 100)
+    take(path, holder="C", now=past, reading_at=T0 + 100)
     assert [x["state"] for x in led.read_rows(path)] == ["held", "held"]
 
 
@@ -212,8 +206,8 @@ def test_baseline_plan_takes_codex_then_claude(closed_gate):
 
 
 def test_plan_does_not_offer_the_slot_another_holder_reserved(closed_gate):
-    rows = r.plan(["frontier", "frontier"], quota=IDLE, reservations=[row_for("codex", "OTHER")], holder="ME")
-    assert names(rows) == ["claude", None]
+    rows = r.plan(["frontier", "frontier"], quota=IDLE, reservations=[row_for("codex", "OTHER", est=60.0)], holder="ME")
+    assert names(rows)[0] == "claude"
 
 
 def test_plan_does_not_count_the_planning_holders_own_reservation(closed_gate):
@@ -222,7 +216,7 @@ def test_plan_does_not_count_the_planning_holders_own_reservation(closed_gate):
 
 
 def test_plan_with_no_holder_counts_every_reservation(closed_gate):
-    assert names(r.plan(["frontier"], quota=IDLE, reservations=[row_for("codex", "ME")])) == ["claude"]
+    assert names(r.plan(["frontier"], quota=IDLE, reservations=[row_for("codex", "ME", est=60.0)])) == ["claude"]
 
 
 def test_a_settling_reservation_frees_the_slot_but_still_subtracts_headroom(closed_gate):
@@ -282,13 +276,160 @@ def cli(closed_gate, path, monkeypatch):
     return run
 
 
+def test_frontier_window_history_debits_wave_and_reservation(cli, monkeypatch):
+    neon = "antigravity-neon"
+    monkeypatch.setattr(r, "kind_rows", lambda *_: [{"measured_usage_windows": {"weekly": 40.0}}] * 3)
+    cli.state["quota"] = {neon: {"remaining": 99.0, "windows": {"weekly": 99.0}}}
+    excluded = set(r.BY_NAME) - {neon}
+    assert names(r.plan(["frontier"] * 2, quota=cli.state["quota"], exclude=excluded)) == [neon, None]
+    rc, out, err = cli("reserve", "--kinds", "frontier", "--pool", neon, "--json")
+    assert rc == 0, err
+    assert json.loads(out)["estimate_pct"] == 40.0
+    assert cli("reserve", "--kinds", "frontier", "--pool", neon)[0] == 75
+
+
+def test_fleet_plan_moves_debit_when_placement_changes_pool(cli, monkeypatch):
+    import ade_fleet_router as fleet
+
+    neon = "antigravity-neon"
+    cli.state["quota"] = {
+        "codex": {"remaining": 100.0},
+        "claude": {"remaining": 90.0, "sublimits": {"fable": 80.0}},
+        neon: {"remaining": 75.0, "windows": {"weekly": 75.0}},
+    }
+    monkeypatch.setattr(r, "kind_rows", lambda svc, *_: [{"measured_usage_pct": 20.0}] * 3 if svc.name == neon else [])
+    monkeypatch.setattr(fleet, "load_fleet_snapshot", lambda: {"settings": {"enabled": False}, "beacons": {}})
+    seen = []
+
+    def select(**kwargs):
+        candidates = [candidate["service"] for candidate in kwargs["ranked_candidates"]]
+        seen.append(candidates)
+        selected = neon if neon in candidates else candidates[0]
+        return fleet.HostPlacement("local", None, False, "local", "fixture", selected_service=selected)
+
+    monkeypatch.setattr(fleet, "select_host_for_slice", select)
+    rc, out, err = cli("plan", "--kinds", "frontier,frontier", "--local-only", "--json")
+    assert rc == 0, err
+    assert [row["service"] for row in json.loads(out)["slices"]] == [neon, "claude"]
+    assert seen[0][0] == "codex" and neon in seen[0]
+    assert neon not in seen[1]
+
+
+def test_two_astra_reservations_fit_at_the_same_time(cli, monkeypatch):
+    monkeypatch.setattr(r, "frontier_gate", lambda: dict(r.ade_gates.FRONTIER_DEFAULTS))
+    monkeypatch.setattr(r, "kind_rows", lambda *a, **kw: [])
+    for holder in ("first", "second"):
+        rc, _, err = cli("reserve", "--kinds", "frontier", "--pool", "codex",
+                         "--holder", holder, "--estimate", "20")
+        assert rc == 0, err
+    rows = json.loads(cli("ls", "--pool", "codex", "--json")[1])
+    assert {row["holder"] for row in rows} == {"first", "second"}
+
+
+def test_sequential_reserves_stop_at_the_floor(cli, monkeypatch):
+    monkeypatch.setattr(r, "frontier_gate", lambda: dict(r.ade_gates.FRONTIER_DEFAULTS))
+    monkeypatch.setattr(r, "kind_rows", lambda *a, **kw: [])
+    cli.state["quota"] = dict(IDLE, codex={"remaining": 65.0})
+    args = ("reserve", "--kinds", "frontier", "--pool", "codex", "--estimate", "2")
+    assert [cli(*args, "--holder", str(i))[0] for i in range(4)] == [0, 0, 0, 75]
+
+
+def test_default_astra_estimate_is_admitted_at_full_quota(cli, monkeypatch):
+    monkeypatch.setattr(r, "kind_rows", lambda *a, **kw: [])
+    rc, out, err = cli("reserve", "--kinds", "frontier", "--pool", "codex", "--json")
+    assert rc == 0, err
+    assert json.loads(out)["estimate_pct"] == 60.0
+
+
+def test_override_accounts_for_a_settling_estimate(cli, tmp_path, monkeypatch):
+    monkeypatch.setattr(r, "frontier_gate", lambda: dict(r.ade_gates.FRONTIER_DEFAULTS))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(r, "kind_rows", lambda *a, **kw: [])
+    cli.state["quota"] = dict(IDLE, codex={"remaining": 80.0, "age_s": 30.0, "age_own": True})
+    args = ("reserve", "--kinds", "frontier", "--pool", "codex", "--repo", "tendcf")
+    rc, row, err = cli(*args, "--estimate", "25")
+    assert rc == 0, err
+    assert cli("release", row.strip())[0] == 0
+    assert cli(*args, "--estimate", "10")[0] == 75
+    assert cli(*args, "--estimate", "10", "--operator-override", "Operator approved")[0] == 0
+    assert cli(*args, "--estimate", "50", "--operator-override", "Operator approved")[0] == 75
+
+
+def test_override_audits_after_reservation_admission_and_rolls_back_on_failure(path):
+    def audit(row):
+        assert led.read_rows(path) == [row]
+        with pytest.raises(led.Refused, match="awaiting override audit"):
+            led.claim_launch(row["id"], holder=row["holder"], claim_token="token", path=path, now=T0)
+        raise led.Refused("audit failed")
+
+    with pytest.raises(led.Refused, match="audit failed"):
+        take(path, audit_override=audit, override_gates=["frontier2_min_left"])
+    assert led.read_rows(path) == []
+
+
+def test_operator_override_bypasses_floor_and_writes_one_audit_line(cli, tmp_path, monkeypatch):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(r, "kind_rows", lambda *a, **kw: [])
+    monkeypatch.setattr(r, "frontier_gate", lambda: {**r.ade_gates.FRONTIER_DEFAULTS, "frontier2_min_left": 70})
+    cli.state["quota"] = dict(IDLE, codex={"remaining": 65.0})
+    args = ("reserve", "--kinds", "frontier", "--pool", "codex", "--estimate", "20", "--json")
+    rc, _, err = cli(*args)
+    assert rc == 75 and "frontier2_min_left" in err
+    reason = 'Operator: "1. Yes, logged override (Recommended)"' + "x" * 1000
+    rc, out, err = cli(*args, "--operator-override", reason)
+    assert rc == 0, err
+    row = json.loads(out)
+    assert row["operator_override"] == ["frontier2_min_left"]
+    audit = tmp_path / ".local/state/djbclark-ade/frontier-overrides.jsonl"
+    record, = [json.loads(line) for line in audit.read_text().splitlines()]
+    assert audit.stat().st_mode & 0o777 == 0o600
+    assert record["utc"].endswith("+00:00") and record["holder"] == "ME"
+    assert record["pool"] == "codex" and "astra" in record["model"]
+    assert record["reservation"] == row["id"] and record["reason"].endswith("… [truncated]")
+    assert record["reason"].startswith(reason[:100]) and len(record["reason"]) <= 500
+    assert record["bypassed_gates"] == ["frontier2_min_left"]
+    assert record["paseo_agent_id"] == "ME" and record["ppid"] > 0 and record["cwd"] == str(Path.cwd())
+
+
+@pytest.mark.parametrize("failure", ["census", "quota", "ledger", "production-census-fixture", "stale", "blank"])
+def test_operator_override_preserves_fail_closed_checks(cli, path, tmp_path, monkeypatch, failure):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    reason = "Operator authorized the floor bypass"
+    if failure == "census":
+        cli.state["agents_file"].write_text("{")
+    elif failure == "quota":
+        cli.state["quota"] = dict(IDLE, codex={"remaining": None, "unknown": "unreadable"})
+    elif failure == "stale":
+        cli.state["quota"] = dict(IDLE, codex={"remaining": 100.0, "age_s": r.STALE_SOFT + 1})
+    elif failure == "ledger":
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{")
+    elif failure == "production-census-fixture":
+        monkeypatch.delenv("ADE_FRONTIER_RESERVATIONS")
+        monkeypatch.setattr(led, "DEFAULT_LEDGER_PATH", tmp_path / ".local/state/djbclark-ade/frontier-reservations.json")
+    else:
+        reason = " "
+    rc, _, err = cli("reserve", "--kinds", "frontier", "--pool", "codex", "--operator-override", reason)
+    if failure == "blank":
+        assert rc == 2 and "non-empty reason" in err
+    elif failure == "ledger":
+        assert rc == 1 and "ledger unusable" in err
+    elif failure == "quota":
+        assert rc == 75 and "quota unreadable" in err
+    elif failure == "stale":
+        assert rc == 75 and "quota stale" in err
+    else:
+        assert rc == 75 and "census" in err
+    assert not (tmp_path / ".local/state/djbclark-ade/frontier-overrides.jsonl").exists()
+
+
 def test_cli_reserve_release_ls_roundtrip(cli):
     rc, out, _ = cli("reserve", "--kinds", "frontier", "--pool", "codex", "--repo", "tendcf", "--slice", "rev1",
                      "--consumer", "agent-1", "--json")
     row = json.loads(out)
     assert rc == 0 and row["holder"] == "ME" and row["estimate_pct"] > 0 and row["consumers"] == ["agent-1"]
-    rc, _, err = cli("reserve", "--kinds", "frontier", "--pool", "codex", "--holder", "OTHER")
-    assert rc == 75 and "cap: 1" in err and "ME (tendcf/rev1)" in err
+    rc, _, err = cli("reserve", "--kinds", "frontier", "--pool", "codex", "--holder", "OTHER", "--estimate", "100")
+    assert rc == 75 and "headroom" in err
     rc, out, _ = cli("ls", "--pool", "codex", "--json")
     assert rc == 0 and [x["id"] for x in json.loads(out)] == [row["id"]]
     assert cli("attach", row["id"], "--consumer", "agent-2")[0] == 0
@@ -430,13 +571,13 @@ def test_a_write_never_prunes_a_reconciled_settling_row_early(path):
     assert led.view(now=T0 + 21, reading_at=T0 + 5, path=path).rows[0]["state"] == "settling"
 
 
-def test_the_cap_may_be_a_callable_of_the_counted_rows_and_admit_sees_only_unreconciled_rows(path):
-    row = take(path, cap=1)
+def test_admit_sees_only_unreconciled_rows(path):
+    row = take(path)
     led.release(row["id"], now=T0 + 10, path=path)
     seen = []
-    take(path, holder="B", cap=lambda rows: seen.append([x["id"] for x in rows]) or 1, reading_at=lambda r: T0 + 50, now=T0 + 60,
+    take(path, holder="B", reading_at=lambda r: T0 + 50, now=T0 + 60,
          admit=lambda rows: seen.append(("admit", [x["id"] for x in rows])))
-    assert seen == [[], ("admit", [])]                                              # reconciled: neither the cap nor admit counts it
+    assert seen == [("admit", [])]                                              # reconciled: admit does not count it
 
 
 def test_release_renew_attach_with_the_wrong_holder_change_nothing(path):
@@ -534,7 +675,7 @@ def test_cli_the_reading_clock_is_taken_before_the_snapshot_load(cli, path, monk
     capture too late, so a release made DURING the load looked reconciled. Fake clock: the load takes 100 s."""
     clock = {"t": T0}
     monkeypatch.setattr(time, "time", lambda: clock["t"])
-    row = led.reserve(pool="codex", holder="OTHER", peers=set(), cap=1, estimate_pct=30.0, now=T0, path=path)
+    row = led.reserve(pool="codex", holder="OTHER", peers=set(), estimate_pct=30.0, now=T0, path=path)
     led.release(row["id"], now=T0 + 50, path=path)                          # released while the snapshot is loading
 
     def slow_load(bypass_memo=False):
@@ -576,7 +717,7 @@ def test_clock_is_sampled_after_acquiring_the_ledger_lock(path, monkeypatch):
             yield
 
     monkeypatch.setattr(led, "_locked", slow_lock)
-    row = led.reserve(pool="codex", holder="A", peers=set(), cap=1, estimate_pct=10.0, ttl=100.0, path=path)
+    row = led.reserve(pool="codex", holder="A", peers=set(), estimate_pct=10.0, ttl=100.0, path=path)
     assert row["created"] == T0 + 10.0 and row["until"] == T0 + 110.0
     rel = led.release(row["id"], path=path)
     assert rel is not None and rel["released_at"] == T0 + 20.0
@@ -686,10 +827,10 @@ def test_timed_out_unreconciled_settling_blocks_shared_pool_peers_not_other_pool
     led.release(row["id"], now=T0 + 10, path=path)
     past = T0 + 10 + led.SETTLE_MAX_S + 1
     with pytest.raises(led.Refused, match=rf"{row['id']}.*aiuse --available --live"):
-        led.reserve(pool="antigravity-carbon", holder="B", peers={"antigravity-neon"}, cap=1,
+        led.reserve(pool="antigravity-carbon", holder="B", peers={"antigravity-neon"},
                     estimate_pct=3.0, now=past, reading_at=None, path=path)
     # Different pool (claude) is not blocked, and does not prune the timed-out antigravity row
-    cl = led.reserve(pool="claude", holder="B", peers=set(), cap=1, estimate_pct=8.0,
+    cl = led.reserve(pool="claude", holder="B", peers=set(), estimate_pct=8.0,
                      now=past, reading_at=None, path=path)
     assert cl["pool"] == "claude"
     assert {x["id"] for x in led.read_rows(path)} == {row["id"], cl["id"]}
@@ -780,9 +921,9 @@ def test_unreserved_live_frontier_consumers_occupy_slot_subtract_headroom_and_su
          "labels": {"ade.interactive": "1"}},
     ])
 
-    # 1. reserve on codex refuses by cap (1 unreserved >= cap 1) and names rogue-astra-1
+    # 1. reserve on codex charges the unreserved Astra estimate and refuses on headroom
     rc, _, err = cli("reserve", "--kinds", "frontier", "--pool", "codex", "--holder", "ME")
-    assert rc == 75 and "rogue-astra-1" in err and "unreserved" in err
+    assert rc == 75 and "headroom" in err
 
     # 2. plan and adjust skip codex and pick claude instead
     rc, out, _ = cli("plan", "--kinds", "frontier", "--json")
@@ -805,28 +946,29 @@ def test_unreserved_live_frontier_consumers_occupy_slot_subtract_headroom_and_su
 
 
 def test_unreserved_frontier_slice_model_blocks_shared_pool_peers_and_covered_consumer_is_not_double_counted(cli, monkeypatch):
+    monkeypatch.setattr(r, "frontier_gate", lambda: dict(r.ade_gates.FRONTIER_DEFAULTS))
     monkeypatch.setattr(r, "kind_rows", lambda *a, **kw: [])
     # Unreserved antigravity/gemini-4-neon with ade.kind=frontier blocks BOTH antigravity-neon AND antigravity-carbon
     cli.set_agents([
         {"id": "rogue-neon-f", "provider": "antigravity/gemini-4-neon", "status": "running", "archivedAt": None,
          "labels": {"ade.kind": "frontier", "ade.repo": "tendcf", "slice": "rev-neon"}},
     ])
+    cli.state["quota"] = dict(IDLE, **{"antigravity-carbon": {"remaining": 61.0}})
     rc, _, err = cli("reserve", "--kinds", "frontier", "--pool", "antigravity-carbon", "--holder", "ME")
-    assert rc == 75 and "rogue-neon-f" in err
+    assert rc == 75 and "headroom" in err
     ls_carbon = json.loads(cli("ls", "--pool", "antigravity-carbon", "--json")[1])
     assert [x["id"] for x in ls_carbon] == ["rogue-neon-f"]
 
     # When a live frontier agent IS in an active held reservation's consumers list, it is NOT double-counted
     cli.set_agents([])
-    gate_two = {**r.ade_gates.FRONTIER_DEFAULTS, "frontier1_per_wave": 2, "frontier1_judged": 1}
-    with mock.patch.object(r, "frontier_gate", return_value=gate_two), \
-            mock.patch.object(r.ade_gates, "judged_pool_block", return_value=None):
+    gate = {**r.ade_gates.FRONTIER_DEFAULTS, "frontier1_judged": 1}
+    with mock.patch.object(r, "frontier_gate", return_value=gate):
         cli.state["quota"] = dict(IDLE, claude={"remaining": 90.0, "sublimits": {"fable": 80.0},
                                                 "sublimit_ages": {"fable": 5.0}, "age_s": 5.0, "age_own": True})
         rc, out, _ = cli("reserve", "--kinds", "frontier", "--pool", "claude", "--holder", "A",
                          "--consumer", "covered-fable-1", "--estimate", "8", "--json")
         assert rc == 0
-        # Now covered-fable-1 is live in Paseo: cap=2, 1 held + 0 unreserved = 1 < 2 -> second reserve succeeds!
+        # Now covered-fable-1 is live in Paseo: 1 held + 0 unreserved = 1 < 2 -> second reserve succeeds!
         cli.set_agents([
             {"id": "covered-fable-1", "provider": "claude-mcp-graft/claude-fable-5-2", "status": "running",
              "archivedAt": None, "labels": {"ade.kind": "frontier"}},
@@ -841,15 +983,14 @@ def test_unreserved_frontier_slice_model_blocks_shared_pool_peers_and_covered_co
             {"id": "covered-fable-1", "provider": "codex/gpt-6.2-astra", "status": "running", "archivedAt": None, "labels": {}},
         ])
         rc, _, err = cli("reserve", "--kinds", "frontier", "--pool", "codex", "--holder", "C")
-        assert rc == 75 and "covered-fable-1" in err
+        assert rc == 75 and "headroom" in err
         assert [x["id"] for x in json.loads(cli("ls", "--pool", "codex", "--json")[1])] == ["covered-fable-1"]
 
 
 def test_unreserved_consumer_subtracts_headroom_even_when_slot_cap_has_room(cli, monkeypatch):
     monkeypatch.setattr(r, "kind_rows", lambda *a, **kw: [])
-    gate_two = {**r.ade_gates.FRONTIER_DEFAULTS, "frontier1_per_wave": 2, "frontier1_judged": 1}
-    with mock.patch.object(r, "frontier_gate", return_value=gate_two), \
-            mock.patch.object(r.ade_gates, "judged_pool_block", return_value=None):
+    gate = {**r.ade_gates.FRONTIER_DEFAULTS, "frontier1_window_min_left": 15.0}
+    with mock.patch.object(r, "frontier_gate", return_value=gate):
         # claude has 25% remaining; 1 unreserved fable subtracts 8% -> 17% left; requesting 20% must fail headroom!
         cli.state["quota"] = dict(IDLE, claude={"remaining": 25.0, "sublimits": {"fable": 80.0},
                                                 "sublimit_ages": {"fable": 5.0}, "age_s": 5.0, "age_own": True})
@@ -858,7 +999,7 @@ def test_unreserved_consumer_subtracts_headroom_even_when_slot_cap_has_room(cli,
         ])
         rc, _, err = cli("reserve", "--kinds", "frontier", "--pool", "claude", "--holder", "ME", "--estimate", "20")
         assert rc == 75 and "headroom" in err and "17.0% left" in err
-        # Requesting 15% fits in 17% left and slot cap (1 < 2)
+        # Requesting 15% fits in 17% left
         rc, _, err = cli("reserve", "--kinds", "frontier", "--pool", "claude", "--holder", "ME", "--estimate", "15")
         assert rc == 0, err
 
@@ -904,9 +1045,8 @@ def test_malformed_paseo_census_payload_fails_closed(cli, tmp_path, monkeypatch)
 def test_single_held_row_credits_at_most_one_live_frontier_consumer_and_counts_excess_as_unreserved(cli, monkeypatch):
     """HIGH-1: manual attach / reserve --consumer adding multiple live IDs to 1 held row credits only 1; excess is unreserved."""
     monkeypatch.setattr(r, "kind_rows", lambda *a, **kw: [])
-    gate_two = {**r.ade_gates.FRONTIER_DEFAULTS, "frontier1_per_wave": 2, "frontier1_judged": 1}
-    with mock.patch.object(r, "frontier_gate", return_value=gate_two), \
-            mock.patch.object(r.ade_gates, "judged_pool_block", return_value=None):
+    gate = {**r.ade_gates.FRONTIER_DEFAULTS, "frontier1_judged": 1}
+    with mock.patch.object(r, "frontier_gate", return_value=gate):
         cli.state["quota"] = dict(IDLE, claude={"remaining": 90.0, "sublimits": {"fable": 80.0},
                                                 "sublimit_ages": {"fable": 5.0}, "age_s": 5.0, "age_own": True})
         rc, out, _ = cli("reserve", "--kinds", "frontier", "--pool", "claude", "--holder", "A",
@@ -916,9 +1056,9 @@ def test_single_held_row_credits_at_most_one_live_frontier_consumer_and_counts_e
             {"id": "fable-1", "provider": "claude/claude-fable-5-2", "status": "running", "archivedAt": None, "labels": {}},
             {"id": "fable-2", "provider": "claude/claude-fable-5-2", "status": "running", "archivedAt": None, "labels": {}},
         ])
-        # 1 held slot + 1 excess unreserved live agent = 2 >= cap 2 -> next reserve refused!
-        rc, _, err = cli("reserve", "--kinds", "frontier", "--pool", "claude", "--holder", "B", "--estimate", "8")
-        assert rc == 75 and "fable-2" in err and "unreserved" in err
+        # Both the reservation and the excess live agent consume Fable headroom.
+        rc, _, err = cli("reserve", "--kinds", "frontier", "--pool", "claude", "--holder", "B", "--estimate", "75")
+        assert rc == 75 and "headroom" in err
         ls_rows = json.loads(cli("ls", "--pool", "claude", "--json")[1])
         assert [(x["state"], x["id"]) for x in ls_rows] == [("held", json.loads(out)["id"]), ("unreserved", "fable-2")]
 
@@ -1030,13 +1170,13 @@ def test_pruned_release_watermark_blocks_inflight_caller_with_older_or_unverifie
     clock = {"t": T0}
     monkeypatch.setattr(time, "time", lambda: clock["t"])
     monkeypatch.setattr(led.time, "time", lambda: clock["t"])
-    row = led.reserve(pool="codex", holder="A", peers=set(), cap=1, estimate_pct=20.0, now=T0, path=path)
+    row = led.reserve(pool="codex", holder="A", peers=set(), estimate_pct=20.0, now=T0, path=path)
     led.release(row["id"], now=T0 + 100, path=path)
     past = T0 + 100 + led.SETTLE_MAX_S + 10
     clock["t"] = past
 
     # Caller B has a fresh post-release reading -> prunes codex row while reserving claude, recording codex watermark = T0 + 100
-    led.reserve(pool="claude", holder="B", peers=set(), cap=1, estimate_pct=8.0, now=past,
+    led.reserve(pool="claude", holder="B", peers=set(), estimate_pct=8.0, now=past,
                 reading_at=lambda r: T0 + 200, path=path)
     rows_after, wm = led.read_state(path)
     assert [x["pool"] for x in rows_after] == ["claude"] and wm == {"codex": T0 + 100}
@@ -1059,7 +1199,7 @@ def test_pruned_release_watermark_blocks_inflight_caller_with_older_or_unverifie
 
 def test_reserve_rechecks_settlement_deadline_against_post_census_clock(path, monkeypatch):
     """MEDIUM-3: a settling row crossing settle_until DURING the census callback still fails admission closed."""
-    row = led.reserve(pool="codex", holder="A", peers=set(), cap=1, estimate_pct=20.0, now=T0, path=path)
+    row = led.reserve(pool="codex", holder="A", peers=set(), estimate_pct=20.0, now=T0, path=path)
     rel = led.release(row["id"], now=T0 + 100, path=path)
     clock = {"t": rel["settle_until"] - 1.0}  # 1 s before timeout at lock acquisition
     monkeypatch.setattr(led.time, "time", lambda: clock["t"])
@@ -1069,7 +1209,7 @@ def test_reserve_rechecks_settlement_deadline_against_post_census_clock(path, mo
         return []
 
     with pytest.raises(led.Refused, match=rf"timed out.*{row['id']}"):
-        led.reserve(pool="codex", holder="B", peers=set(), cap=1, estimate_pct=20.0,
+        led.reserve(pool="codex", holder="B", peers=set(), estimate_pct=20.0,
                     unreserved=slow_census, reading_at=None, path=path)
     assert [x["id"] for x in led.read_rows(path)] == [row["id"]]
 
@@ -1123,7 +1263,7 @@ def test_pending_launch_claim_blocks_release_and_survives_ttl_expiry(cli, path, 
     clock = {"t": T0}
     monkeypatch.setattr(time, "time", lambda: clock["t"])
     monkeypatch.setattr(led.time, "time", lambda: clock["t"])
-    row = led.reserve(pool="codex", holder="LEAD-A", peers=set(), cap=1, estimate_pct=20.0, ttl=60.0, now=T0, path=path)
+    row = led.reserve(pool="codex", holder="LEAD-A", peers=set(), estimate_pct=60.0, ttl=60.0, now=T0, path=path)
     led.claim_launch(row["id"], claim_token="tok-1", allowed_holders={"LEAD-A"}, peers={"codex"}, now=T0 + 5, path=path)
 
     # Both release and release --unused must refuse while launch_claim is pending (CLI exit 75)
@@ -1141,8 +1281,9 @@ def test_pending_launch_claim_blocks_release_and_survives_ttl_expiry(cli, path, 
     clock["t"] = past
     assert led.is_held(led.read_rows(path)[0], past) is True
     assert [x["id"] for x in led.view(now=past, path=path).rows] == [row["id"]]
-    with pytest.raises(led.Refused, match="cap"):
-        led.reserve(pool="codex", holder="LEAD-B", peers=set(), cap=1, estimate_pct=20.0, now=past, path=path)
+    with pytest.raises(led.Refused, match="charged"):
+        led.reserve(pool="codex", holder="LEAD-B", peers=set(), estimate_pct=20.0, now=past, path=path,
+                    admit=lambda rows: "pending launch is charged" if rows else None)
     assert [x["id"] for x in led.read_rows(path)] == [row["id"]]
     # Even same-holder plan sees the pending launch claim as occupied
     rc, out, _ = cli("plan", "--kinds", "frontier", "--holder", "LEAD-A", "--exclude", "claude",
@@ -1158,7 +1299,7 @@ def test_pending_launch_claim_blocks_release_and_survives_ttl_expiry(cli, path, 
 
 def test_attach_refuses_tokenless_when_claimed_and_enforces_strict_binding(cli, path):
     """Round-2 MEDIUM-5: tokenless attach fails on pending launch_claim; token attach rejects competing consumers and clears claim."""
-    row = led.reserve(pool="codex", holder="LEAD-A", peers=set(), cap=1, estimate_pct=20.0, ttl=600.0, now=T0, path=path)
+    row = led.reserve(pool="codex", holder="LEAD-A", peers=set(), estimate_pct=20.0, ttl=600.0, now=T0, path=path)
     led.claim_launch(row["id"], claim_token="tok-1", allowed_holders={"LEAD-A"}, peers={"codex"}, now=T0 + 1, path=path)
 
     # Tokenless attach (API + CLI) must fail while launch_claim is pending
@@ -1239,7 +1380,7 @@ def test_adjust_recomputes_clock_after_lock_wait_and_on_lock_busy(cli, path, tmp
     import route_adjust as ra
 
     monkeypatch.setenv("ADE_ROUTE_ADJUST_DIR", str(tmp_path / "adj"))
-    row = led.reserve(pool="codex", holder="A", peers=set(), cap=1, estimate_pct=20.0, now=T0, path=path)
+    row = led.reserve(pool="codex", holder="A", peers=set(), estimate_pct=20.0, now=T0, path=path)
     rel = led.release(row["id"], now=T0 + 100, path=path)
     # Before lock wait: 5s before settlement deadline
     clock = {"t": rel["settle_until"] - 5.0}
@@ -1326,15 +1467,15 @@ def test_unreserved_consumer_estimate_is_conservative_against_repo_label(cli, mo
     assert rows2[0]["estimate_pct"] == 85.0
 
 
-def test_claude_frontier_per_wave_uses_subtracted_headroom(cli, monkeypatch):
+def test_claude_frontier_floor_uses_subtracted_headroom(cli, monkeypatch):
     """CodeRabbit #4816582943: Claude cap-2 check evaluates against subtracted quota headroom, not raw snapshot."""
     monkeypatch.setattr(r, "kind_rows", lambda *a, **kw: [])
-    gate_two = {**r.ade_gates.FRONTIER_DEFAULTS, "frontier1_per_wave": 2, "frontier1_judged": 1,
+    gate = {**r.ade_gates.FRONTIER_DEFAULTS, "frontier1_judged": 1,
                 "frontier1_window_min_left": 30.0, "frontier1_min_left": 15.0}
     now_iso = r.ade_gates.iso(r.datetime.now(r.UTC))
     raw_state = {"checked_at": now_iso, "source": "aiuse", "remaining": 35.0, "fable_left": 50.0,
                  "windows": {"weekly": 35.0}, "unknown": None, "paseo_unknown": None}
-    with mock.patch.object(r, "frontier_gate", return_value=gate_two), \
+    with mock.patch.object(r, "frontier_gate", return_value=gate), \
             mock.patch.object(r, "claude_quota_state", return_value=raw_state):
         # Raw Claude = 35% (>= 30% -> cap 2), 1 unreserved Fable subtracts 8% -> 27% (< 30% -> cap drops to 1!)
         cli.state["quota"] = dict(IDLE, claude={"remaining": 35.0, "windows": {"weekly": 35.0},
@@ -1345,7 +1486,7 @@ def test_claude_frontier_per_wave_uses_subtracted_headroom(cli, monkeypatch):
              "archivedAt": None, "labels": {}},
         ])
         rc, _, err = cli("reserve", "--kinds", "frontier", "--pool", "claude", "--holder", "ME", "--estimate", "8")
-        assert rc == 75 and "cap:" in err and "cap 1" in err
+        assert rc == 75 and "frontier1_window_min_left" in err
 
 
 # -- Round-3 adversary regression tests ---------------------------------------------------------------------------
@@ -1377,7 +1518,7 @@ def test_recover_launch_handles_verified_consumer_and_settle_even_past_ttl(cli, 
         led.recover_launch("fr-x", holder="LEAD-A", consumer="a1", path=path)
 
     # Case 1: Stuck claim past original TTL where agent DID spawn with matching ade.launch_claim
-    row = led.reserve(pool="codex", holder="LEAD-A", peers=set(), cap=1, estimate_pct=20.0, ttl=60.0, now=T0, path=path)
+    row = led.reserve(pool="codex", holder="LEAD-A", peers=set(), estimate_pct=20.0, ttl=60.0, now=T0, path=path)
     led.claim_launch(row["id"], claim_token="tok-spawn", allowed_holders={"LEAD-A"}, peers={"codex"}, now=T0 + 5, path=path)
     clock["t"] = T0 + 200.0  # past original until (T0 + 60)
 
@@ -1426,7 +1567,7 @@ def test_recover_launch_handles_verified_consumer_and_settle_even_past_ttl(cli, 
 
     # Case 2 (MEDIUM-3): Positive recovery where original TTL elapses DURING verification still commits unexpired hold from t_commit!
     clock["t"] = T0 + 300.0
-    row_mid = led.reserve(pool="claude", holder="LEAD-A", peers=set(), cap=1, estimate_pct=8.0, ttl=10.0, now=clock["t"], path=path)
+    row_mid = led.reserve(pool="claude", holder="LEAD-A", peers=set(), estimate_pct=8.0, ttl=10.0, now=clock["t"], path=path)
     led.claim_launch(row_mid["id"], claim_token="tok-mid", allowed_holders={"LEAD-A"}, peers={"claude"}, now=clock["t"] + 1, path=path)
 
     def slow_verify(_row, _cid):
@@ -1441,7 +1582,7 @@ def test_recover_launch_handles_verified_consumer_and_settle_even_past_ttl(cli, 
 
     # Case 3 (Round-5 HIGH-1): --settle requires --operator-confirmed and transitions stuck pending claim to `settling` (NEVER drops!)
     clock["t"] = T0 + 500.0
-    row2 = led.reserve(pool="antigravity-neon", holder="LEAD-A", peers=set(), cap=1, estimate_pct=15.0, ttl=60.0, now=clock["t"], path=path)
+    row2 = led.reserve(pool="antigravity-neon", holder="LEAD-A", peers=set(), estimate_pct=15.0, ttl=60.0, now=clock["t"], path=path)
     led.claim_launch(row2["id"], claim_token="tok-settle", allowed_holders={"LEAD-A"}, peers={"antigravity-neon"}, now=clock["t"] + 1, path=path)
     clock["t"] += 200.0  # past original until
     # Without --operator-confirmed, even with empty census, --settle MUST refuse and keep launch_claim charged!
@@ -1504,50 +1645,6 @@ def test_symlink_ledger_and_lock_are_rejected_and_parent_dir_is_canonicalized(tm
     assert not via_alias.is_symlink()
 
 
-def test_claude_frontier_per_wave_closes_cap_when_adjusted_snapshot_missing_required_fields():
-    """Round-3 MEDIUM-5 & Round-4 MEDIUM-6: never fall back to raw Claude readings or missing Fable age."""
-    gate_two = {**r.ade_gates.FRONTIER_DEFAULTS, "frontier1_per_wave": 2, "frontier1_judged": 1,
-                "frontier1_window_min_left": 30.0, "frontier1_min_left": 15.0}
-    now_iso = r.ade_gates.iso(r.datetime.now(r.UTC))
-    raw_state = {"checked_at": now_iso, "source": "aiuse", "remaining": 60.0, "fable_left": 50.0,
-                 "windows": {"weekly": 60.0}, "unknown": None, "paseo_unknown": None}
-    with mock.patch.object(r, "claude_quota_state", return_value=raw_state):
-        # 1. Adjusted snapshot with unmeasured window -> plenty_remaining is None -> cap closes to 1
-        q_unmeasured = {"claude": {"remaining": 50.0, "windows": {"5h": None, "weekly": 50.0},
-                                   "sublimits": {"fable": 40.0}, "sublimit_ages": {"fable": 60.0}}}
-        assert r.frontier_per_wave("claude", gate_two, q_unmeasured) == 1
-        # 2. Subtracted snapshot lacking sublimits.fable -> cap closes to 1 (no fallback to raw fable_left=50)
-        q_no_fable = r.subtract_reservations({"claude": {"remaining": 50.0, "windows": {"weekly": 50.0}}},
-                                             [{"pool": "claude", "estimate_pct": 8.0}])
-        assert r.frontier_per_wave("claude", gate_two, q_no_fable, adjusted=True) == 1
-        # 3. Snapshot with sublimits={"fable": None} -> cap closes to 1
-        q_null_fable = {"claude": {"remaining": 50.0, "windows": {"weekly": 50.0},
-                                   "sublimits": {"fable": None}, "sublimit_ages": {"fable": 60.0}}}
-        assert r.frontier_per_wave("claude", gate_two, q_null_fable) == 1
-        # 4. Snapshot missing sublimit_ages map or missing "fable" age key -> cap closes to 1 (Round-4 MEDIUM-6)
-        q_missing_age_map = {"claude": {"remaining": 50.0, "windows": {"weekly": 50.0}, "sublimits": {"fable": 40.0}}}
-        assert r.frontier_per_wave("claude", gate_two, q_missing_age_map) == 1
-        q_empty_age_map = {"claude": {"remaining": 50.0, "windows": {"weekly": 50.0},
-                                      "sublimits": {"fable": 40.0}, "sublimit_ages": {}}}
-        assert r.frontier_per_wave("claude", gate_two, q_empty_age_map) == 1
-        # 5. Snapshot with stale or None Fable sublimit age -> cap closes to 1
-        q_stale_fable = {"claude": {"remaining": 50.0, "windows": {"weekly": 50.0},
-                                    "sublimits": {"fable": 40.0}, "sublimit_ages": {"fable": 2400.0}}}
-        assert r.frontier_per_wave("claude", gate_two, q_stale_fable) == 1
-        q_none_fable_age = {"claude": {"remaining": 50.0, "windows": {"weekly": 50.0},
-                                       "sublimits": {"fable": 40.0}, "sublimit_ages": {"fable": None}}}
-        assert r.frontier_per_wave("claude", gate_two, q_none_fable_age) == 1
-        # 6. Explicit empty quota snapshot -> cap closes to 1
-        assert r.frontier_per_wave("claude", gate_two, {}) == 1
-        # 7. Complete fresh adjusted snapshot above floors -> cap 2 still opens!
-        q_good = r.subtract_reservations(
-            {"claude": {"remaining": 50.0, "windows": {"weekly": 50.0},
-                        "sublimits": {"fable": 40.0}, "sublimit_ages": {"fable": 60.0}}},
-            [{"pool": "claude", "estimate_pct": 8.0}],
-        )
-        assert r.frontier_per_wave("claude", gate_two, q_good, adjusted=True) == 2
-
-
 def test_claude_fable_sublimit_capture_age_blocks_reconciliation_and_watermark(path):
     """Round-3 & Round-4 MEDIUM-6: missing, borrowed, older, or stale Fable sublimit capture age blocks Claude reconciliation."""
     # Fresh Claude default row (age 5s) merged with OLDER (pre-release, non-stale) Fable cap row (age 600s)
@@ -1563,7 +1660,7 @@ def test_claude_fable_sublimit_capture_age_blocks_reconciliation_and_watermark(p
     rel_at = T0 + 100.0
     read_old = r.reading_epoch(pools_old, now)
     assert read_old({"pool": "claude"}) == pytest.approx(now - 600.0)
-    row = led.reserve(pool="claude", holder="A", peers=set(), cap=1, estimate_pct=8.0, now=T0, path=path)
+    row = led.reserve(pool="claude", holder="A", peers=set(), estimate_pct=8.0, now=T0, path=path)
     rel = led.release(row["id"], now=rel_at, path=path)
     assert led.reconciled(rel, read_old) is False
     assert led.stale_watermarks_for({"claude": rel_at}, read_old) == {"claude": rel_at}
@@ -1664,8 +1761,8 @@ def test_coderabbit_round3_edge_cases(cli, path, monkeypatch):
     rc2, _, err2 = cli("plan", "--kinds", "frontier,frontier", "--lead", lead, "--reservation", "fr-only")
     assert rc2 == 2 and "single-use frontier slot" in err2
 
-    # 4. Same-holder plan counts an already-assigned hold (non-empty consumers) against the cap
-    assigned = {**row_for("codex", "ME"), "consumers": ["live-astra-1"]}
+    # 4. Same-holder plan counts an already-assigned hold (non-empty consumers) against quota
+    assigned = {**row_for("codex", "ME", est=60.0), "consumers": ["live-astra-1"]}
     rows = r.plan(["frontier"], quota=IDLE, reservations=[assigned], holder="ME",
                   exclude={"claude", "antigravity-neon", "antigravity-carbon", "cursor-grok"})
     assert rows[0][1] is None
@@ -1850,3 +1947,290 @@ def test_production_paseo_home_rejects_case_distinct_dir_and_pins_canonical_subp
     assert r._paseo_config_providers() == {}
     err_nosuch = led.production_daemon_error()
     assert err_nosuch is not None and "PASEO_HOME" in err_nosuch
+
+
+# -- auto-release of a held reservation whose consumers all finished (#1631) -----------------------------------------
+
+def _agent(aid, status, *, archived_at=None, archived=None):
+    row = {"id": aid, "provider": "codex/gpt-6.2-astra", "status": status, "archivedAt": archived_at, "labels": {}}
+    if archived is not None:
+        row["archived"] = archived
+    return row
+
+
+def _reserve_with(cli, *consumers, holder="OTHER", pool="codex", estimate="10"):
+    argv = ["reserve", "--kinds", "frontier", "--pool", pool, "--holder", holder, "--estimate", estimate, "--json"]
+    for c in consumers:
+        argv += ["--consumer", c]
+    rc, out, err = cli(*argv)
+    assert rc == 0, err
+    return json.loads(out)["id"]
+
+
+def _ledger_row(path, rid):
+    return next(x for x in led.read_rows(path) if x["id"] == rid)
+
+
+def _audit_lines(path):
+    audit = path.with_name(led.AUTO_RELEASE_AUDIT_NAME)
+    return [json.loads(x) for x in audit.read_text().splitlines()] if audit.exists() else []
+
+
+def test_auto_release_settles_a_held_row_when_every_consumer_is_closed_or_archived(cli, path):
+    rid = _reserve_with(cli, "c-closed", "c-arch", "c-arch-bool")
+    cli.set_agents([_agent("c-closed", "closed"), _agent("c-arch", "idle", archived_at="2026-12-18T00:00:00Z"),
+                    _agent("c-arch-bool", "running", archived=True)])
+    rc, out, err = cli("ls", "--json")
+    assert rc == 0, err
+    shown = json.loads(out)
+    assert [x["state"] for x in shown] == ["settling"]
+    row = _ledger_row(path, rid)
+    assert row["state"] == "settling" and row["released_at"] > 0 and row["settle_until"] == row["released_at"] + led.SETTLE_MAX_S
+    assert row["auto_released"]["consumers"] == {"c-closed": "closed", "c-arch": "archived", "c-arch-bool": "archived"}
+    assert f"auto-released reservation {rid}" in err and "c-closed=closed" in err
+    lines = _audit_lines(path)
+    assert len(lines) == 1 and lines[0]["reservation"] == rid and lines[0]["operation"] == "auto-release"
+    assert lines[0]["consumers"] == row["auto_released"]["consumers"]
+
+
+def test_auto_release_matches_a_manual_release_and_is_idempotent(cli, path):
+    rid = _reserve_with(cli, "c1")
+    cli.set_agents([_agent("c1", "closed")])
+    assert cli("ls")[0] == 0
+    first = _ledger_row(path, rid)
+    rc, _, err = cli("ls")
+    assert rc == 0 and "auto-released" not in err
+    cli("plan", "--kinds", "frontier", "--json")
+    cli("reserve", "--kinds", "frontier", "--pool", "claude", "--holder", "ME", "--estimate", "5")
+    assert _ledger_row(path, rid) == first                     # released_at and the audit record are not rewritten
+    assert len(_audit_lines(path)) == 1
+    # `release` after the auto-release is the usual idempotent no-op
+    assert cli("release", rid)[0] == 0 and _ledger_row(path, rid) == first
+
+
+def test_auto_release_keeps_the_slot_while_any_consumer_is_still_running_or_idle(cli, path):
+    rid = _reserve_with(cli, "c-done", "c-live")
+    for live in ("running", "idle", "initializing"):
+        cli.set_agents([_agent("c-done", "closed"), _agent("c-live", live)])
+        rc, _, err = cli("ls")
+        assert rc == 0 and "auto-released" not in err and "left held" not in err      # a live consumer is the normal case: quiet
+        assert _ledger_row(path, rid)["state"] == "held" and not _audit_lines(path)
+    cli.set_agents([_agent("c-done", "closed"), _agent("c-live", "closed")])
+    assert cli("plan", "--kinds", "frontier", "--json")[0] == 0           # plan reaches the same release path
+    assert _ledger_row(path, rid)["state"] == "settling"
+
+
+@pytest.mark.parametrize("census", ["missing", "unknown-status", "error-status", "bad-archived", "no-status", "duplicate",
+                                    "unreadable", "not-an-array"])
+def test_auto_release_fails_closed_when_the_consumer_census_is_incomplete(cli, path, census):
+    rid = _reserve_with(cli, "c1", "c2")
+    good = _agent("c1", "closed")
+    if census == "unreadable":
+        r.os.environ["ROUTE_AGENT_PASEO_LS_JSON"] = str(path.parent / "nope.json")
+    elif census == "not-an-array":
+        (path.parent / "paseo-ls.json").write_text("{}")
+    else:
+        cli.set_agents({
+            "missing": [good],
+            "unknown-status": [good, _agent("c2", "teleporting")],
+            "error-status": [good, _agent("c2", "error")],
+            "bad-archived": [good, {**_agent("c2", "closed"), "archived": "yes"}],
+            "no-status": [good, {"id": "c2", "provider": "codex/gpt-6.2-astra", "labels": {}}],
+            "duplicate": [good, _agent("c2", "closed"), _agent("c2", "closed")],
+        }[census])
+    cli("ls")
+    cli("plan", "--kinds", "frontier", "--json")
+    cli("reserve", "--kinds", "frontier", "--pool", "claude", "--holder", "ME", "--estimate", "5")
+    row = _ledger_row(path, rid)
+    assert row["state"] == "held" and "auto_released" not in row and not _audit_lines(path)
+
+
+def test_auto_release_logs_why_an_incomplete_census_left_the_row_held(cli, path):
+    rid = _reserve_with(cli, "c1", "c2")
+    cli.set_agents([_agent("c1", "closed")])
+    rc, _, err = cli("ls")
+    assert rc == 0 and f"reservation {rid} left held" in err and "consumer 'c2' not found" in err
+    cli.set_agents([_agent("c1", "closed"), _agent("c2", "teleporting")])
+    assert "unknown consumer status: c2=teleporting" in cli("ls")[2]
+
+
+def test_auto_release_never_touches_a_row_with_no_consumers(cli, path):
+    rid = _reserve_with(cli)
+    cli.set_agents([_agent("anything", "closed")])
+    rc, _, err = cli("ls")
+    assert rc == 0 and "auto-released" not in err
+    assert _ledger_row(path, rid)["state"] == "held" and not _audit_lines(path)
+
+
+def test_auto_release_skips_pending_launch_claims_and_expired_rows(path):
+    pending = take(path, holder="A", consumers=["c1"])
+    claimed = take(path, holder="B", consumers=[])
+    led.claim_launch(claimed["id"], claim_token="tok", holder="B", path=path)
+    calls: list[str] = []
+
+    def census(row):
+        calls.append(row["id"])
+        return {c: "closed" for c in row["consumers"]}, None
+
+    out = led.auto_release_terminal(census, now=T0 + 10, path=path)
+    assert [d["id"] for d in out] == [pending["id"]] and calls == [pending["id"]]
+    assert {x["id"]: x["state"] for x in led.read_rows(path)} == {pending["id"]: "settling", claimed["id"]: "held"}
+
+
+def test_auto_release_ignores_an_expired_held_row_and_does_not_call_the_census(path):
+    row = take(path, consumers=["c1"])
+    calls: list[str] = []
+    out = led.auto_release_terminal(lambda r_: calls.append(r_["id"]) or ({"c1": "closed"}, None),
+                                    now=T0 + led.DEFAULT_TTL_S + 1, path=path)
+    assert out == [] and calls == [] and led.read_rows(path)[0]["id"] == row["id"]
+
+
+def test_auto_release_ledger_census_exception_or_bad_shape_keeps_the_row_held(path):
+    row = take(path, consumers=["c1"])
+
+    def boom(_row):
+        raise RuntimeError("paseo exploded")
+
+    out = led.auto_release_terminal(boom, now=T0 + 1, path=path)
+    assert out[0]["released"] is False and out[0]["blocked"] == "incomplete" and "RuntimeError" in out[0]["reason"]
+    for bad in (({}, None), (None, None), ({"c1": ""}, None), ({"c1": 3}, None), (None, "host offline")):
+        got = led.auto_release_terminal(lambda _r, b=bad: b, now=T0 + 1, path=path)
+        assert got[0]["released"] is False and got[0]["blocked"] == "incomplete"
+    assert led.read_rows(path)[0]["state"] == "held" and led.read_rows(path)[0]["id"] == row["id"]
+    ok = led.auto_release_terminal(lambda _r: ({"c1": "Closed "}, None), now=T0 + 2, path=path)
+    assert ok[0]["released"] is True and led.read_rows(path)[0]["auto_released"]["consumers"] == {"c1": "closed"}
+
+
+def test_auto_release_cross_host_consumers_use_the_peer_census_and_fail_closed(cli, path, monkeypatch):
+    rid = _reserve_with(cli, "srv_peer:remote-1", "local-1")
+    cli.set_agents([_agent("local-1", "closed")])
+    seen: list[tuple[str, bool]] = []
+    peer_rows: dict[str, Any] = {"v": (None, "target_server_id 'srv_peer' is not online (failing closed)")}
+
+    def remote(server_id, include_archived=False):
+        seen.append((server_id, include_archived))
+        return peer_rows["v"]
+
+    monkeypatch.setattr(r, "_read_remote_paseo_rows", remote)
+    rc, _, err = cli("ls")
+    assert rc == 0 and "Paseo census on srv_peer unreadable" in err and _ledger_row(path, rid)["state"] == "held"
+    peer_rows["v"] = ([_agent("remote-1", "running")], "remote-paseo")
+    assert cli("ls")[0] == 0 and _ledger_row(path, rid)["state"] == "held"
+    peer_rows["v"] = ([_agent("remote-1", "closed")], "remote-paseo")
+    assert cli("ls")[0] == 0
+    row = _ledger_row(path, rid)
+    assert row["state"] == "settling"
+    assert row["auto_released"]["consumers"] == {"srv_peer:remote-1": "closed", "local-1": "closed"}
+    assert seen and all(host == "srv_peer" and archived is True for host, archived in seen)
+
+
+def test_auto_release_bare_consumer_on_a_targeted_row_needs_the_target_to_be_this_host(path, monkeypatch):
+    row = take(path, consumers=["bare-1"], target_server_id="srv_me", origin_server_id="srv_me")
+    cli_rows = ([_agent("bare-1", "closed")], "canned")
+    monkeypatch.setattr(r, "_read_all_paseo_rows", lambda bypass_memo=False: cli_rows)
+    # the target is the local daemon: the bare id is looked up in the local census (Codex P2 on #1643)
+    monkeypatch.setattr(r, "_local_paseo_server_id", lambda: "srv_me")
+    assert r._reservation_consumer_census(row, {}) == ({"bare-1": "closed"}, None)
+    # the target is another host, or the local id cannot be read: fail closed, never the local census
+    for local in ("srv_other", None):
+        monkeypatch.setattr(r, "_local_paseo_server_id", lambda local=local: local)
+        got = r._reservation_consumer_census(row, {})
+        assert got[0] is None and "not verified to be this host" in got[1]
+
+
+def test_auto_release_settles_a_bare_consumer_on_a_local_target_row_end_to_end(path, monkeypatch):
+    row = take(path, consumers=["bare-1"], target_server_id="srv_me", origin_server_id="srv_me")
+    monkeypatch.setattr(r, "_read_all_paseo_rows", lambda bypass_memo=False: ([_agent("bare-1", "archived", archived=True)], "c"))
+    monkeypatch.setattr(r, "_local_paseo_server_id", lambda: "srv_me")
+    cache: dict = {}
+    out = led.auto_release_terminal(lambda x: r._reservation_consumer_census(x, cache), now=T0 + 1, path=path)
+    assert out[0]["released"] is True and led.read_rows(path)[0]["state"] == "settling"
+    assert row["id"] == led.read_rows(path)[0]["id"]
+
+
+def test_auto_release_census_runs_outside_the_ledger_lock(path, monkeypatch):
+    """#1643 MEDIUM: a slow `paseo ls` census must not make concurrent attach/renew/release/reserve fail with 'lock busy'."""
+    monkeypatch.setattr(led, "LOCK_WAIT_S", 0.3)        # a census under the lock would make these raise LedgerError
+    target = take(path, holder="A", consumers=["c1"])
+    other = take(path, holder="B", consumers=["z"])
+    seen: dict[str, Any] = {}
+
+    def slow_census(row):
+        if row["id"] == target["id"]:
+            seen["attach"] = led.attach(other["id"], ["z2"], now=T0 + 1, path=path)
+            seen["renew"] = led.renew(other["id"], 7200.0, now=T0 + 1, path=path)
+            seen["reserve"] = take(path, holder="C", now=T0 + 1)
+            seen["release"] = led.release(other["id"], now=T0 + 1, path=path)
+        return {"c1": "closed"}, None
+
+    out = led.auto_release_terminal(slow_census, now=T0 + 1, path=path)
+    assert set(seen) == {"attach", "renew", "reserve", "release"} and all(v is not None for v in seen.values())
+    by_id = {d["id"]: d for d in out}
+    assert by_id[target["id"]]["released"] is True
+    assert by_id[other["id"]]["released"] is False                  # its consumers were not all named by this census
+    states = {x["id"]: x["state"] for x in led.read_rows(path)}
+    assert states[target["id"]] == "settling" and states[other["id"]] == "settling"      # the latter by the manual release
+
+
+@pytest.mark.parametrize("change", ["attach", "renew", "release"])
+def test_auto_release_does_not_settle_a_row_that_changed_during_the_census(path, change):
+    row = take(path, consumers=["c1"])
+
+    def census(_row):
+        if change == "attach":
+            led.attach(row["id"], ["c2"], now=T0 + 1, path=path)
+        elif change == "renew":
+            led.renew(row["id"], 20000.0, now=T0 + 1, path=path)
+        else:
+            led.release(row["id"], now=T0 + 1, path=path)
+        return {"c1": "closed"}, None
+
+    out = led.auto_release_terminal(census, now=T0 + 1, path=path)
+    assert out[0]["released"] is False and out[0]["blocked"] == "changed"
+    now_row = led.read_rows(path)[0]
+    assert "auto_released" not in now_row and not _audit_lines(path)
+    assert now_row["state"] == ("settling" if change == "release" else "held")
+    if change == "attach":                      # still eligible on the next pass, with the full consumer set
+        again = led.auto_release_terminal(lambda x: ({c: "closed" for c in x["consumers"]}, None), now=T0 + 2, path=path)
+        assert again[0]["released"] is True and led.read_rows(path)[0]["auto_released"]["consumers"] == {"c1": "closed", "c2": "closed"}
+
+
+def test_auto_release_audit_file_is_mode_0600_even_with_a_loose_umask(path):
+    import os
+    take(path, consumers=["c1"])
+    old = os.umask(0)
+    try:
+        led.auto_release_terminal(lambda _x: ({"c1": "closed"}, None), now=T0 + 1, path=path)
+    finally:
+        os.umask(old)
+    audit = path.with_name(led.AUTO_RELEASE_AUDIT_NAME)
+    assert audit.stat().st_mode & 0o777 == 0o600
+
+
+def test_only_frontier_paths_run_the_auto_release_census(cli, monkeypatch):
+    calls: list[str] = []
+    monkeypatch.setattr(r, "_auto_release_finished_reservations", lambda reading_at, *, label: calls.append(label) or [])
+    cli("plan", "--kinds", "code,judgment", "--json")
+    cli("adjust", "--kinds", "code", "--dry-run", "--json")
+    assert calls == []
+    cli("plan", "--kinds", "frontier", "--json")
+    cli("ls")
+    cli("reserve", "--kinds", "frontier", "--pool", "codex", "--holder", "ME", "--estimate", "5")
+    assert calls == ["plan", "ls", "reserve"]
+
+
+def test_auto_release_ledger_unusable_is_a_note_not_a_failure(cli, path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{bad")
+    assert r._auto_release_finished_reservations(None, label="ls") == []
+    assert path.read_text() == "{bad"
+
+
+def test_auto_released_row_keeps_charging_headroom_until_a_fresher_reading(cli, path):
+    cli.state["quota"] = dict(IDLE, codex={"remaining": 80.0, "age_s": 600.0, "age_own": True})
+    rid = _reserve_with(cli, "c1", pool="codex", estimate="30")
+    cli.set_agents([_agent("c1", "closed")])
+    rc, _, err = cli("reserve", "--kinds", "frontier", "--pool", "codex", "--holder", "ME")
+    assert rc == 75 and "headroom" in err and _ledger_row(path, rid)["state"] == "settling"
+    cli.state["quota"] = dict(IDLE, codex={"remaining": 80.0, "age_s": 0.0, "age_own": True})
+    assert cli("reserve", "--kinds", "frontier", "--pool", "codex", "--holder", "ME")[0] == 0

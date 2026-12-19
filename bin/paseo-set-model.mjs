@@ -1,8 +1,10 @@
-// paseo-set-model.mjs: the node half of bin/paseo-set-model. Runs inside Paseo's bundled Electron
-// node (ELECTRON_RUN_AS_NODE=1) and talks to the daemon through the bundled CLI's own client:
-//   set <agent-id-or-prefix> <[provider/]model> [--dry-run]   switch a live agent's model in place
-//   autoaccept <agent-id-or-prefix> [--dry-run]               turn auto_accept ON for that agent
-//   list                                                     print every agent the daemon knows, as JSON
+// paseo-set-model.mjs: the node half of bin/paseo-set-model. Runs inside Paseo's Electron node
+// (ELECTRON_RUN_AS_NODE=1) or plain node (for unpacked @getpaseo/cli installs) and talks to the
+// daemon through the CLI's client (or sibling @getpaseo/client on bundled 0.20+/0.21+ builds):
+//   set <agent-id-or-prefix> <[provider/]model> [--dry-run] [--host HOST]   switch model in place
+//   get <agent-id-or-prefix> [--json] [--host HOST]                         inspect current model
+//   autoaccept <agent-id-or-prefix> [--dry-run]                             turn auto_accept ON
+//   list [--host HOST]                                                      list all agents as JSON
 // The daemon's set_agent_model_request is what the Paseo UI's model picker sends; the CLI has no
 // command for it (docs/upstream-issues.md section 17). `autoaccept` uses the daemon's
 // set_agent_feature_request (client.setAgentFeature(agentId, featureId, value)), which is the same
@@ -10,17 +12,28 @@
 // always open other agents that are part of you with the paseo 'Auto accept permission prompts'
 // enabled", and clicking a toggle is not a mechanism an agent can rely on.
 // Exit codes: 0 ok, 1 error, 2 usage, 3 no such agent, 4 the re-fetch shows another model.
-// PASEO_SET_MODEL_CLI_DIST: the bundled CLI's dist directory (set by the launcher).
-import { pathToFileURL } from "node:url";
+// PASEO_SET_MODEL_CLI_DIST: the resolved @getpaseo/cli dist directory (set by the launcher).
+// PASEO_PASSWORD, if set, is forwarded for authentication to explicit --host / PASEO_HOST endpoints
+// (matching upstream `paseo` CLI behavior). `autoaccept` refuses both --host and PASEO_HOST because
+// its post-write verification reads local ~/.paseo state files.
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 
 const DIST = process.env.PASEO_SET_MODEL_CLI_DIST;
 if (!DIST) { console.error("error: PASEO_SET_MODEL_CLI_DIST is not set"); process.exit(1); }
-const load = (rel) => import(pathToFileURL(path.join(DIST, rel)).href);
+const loadFrom = (base, rel) => import(pathToFileURL(path.join(base, rel)).href);
+const load = (rel) => loadFrom(DIST, rel);
 
 // A leading `provider/` on a model names a provider; only these are treated as one, because an
 // omp model id is itself `anthropic/claude-…` and must pass through whole.
-const PROVIDERS = new Set(["claude", "codex", "opencode", "omp", "copilot", "gemini", "cursor"]);
+const PROVIDERS = new Set(["claude", "codex", "opencode", "omp", "copilot", "gemini", "cursor", "pi"]);
+const USAGE =
+  "usage: paseo-set-model.mjs set <agent> <[provider/]model> [--dry-run] [--host HOST]"
+  + " | get <agent> [--json] [--host HOST]"
+  + " | autoaccept <agent> [--dry-run]"
+  + " | list [--host HOST]";
 
 const modelOf = (a) => a.model ?? a.config?.model ?? a.runtimeInfo?.model ?? "?";
 const summary = (a) => ({
@@ -33,16 +46,177 @@ const summary = (a) => ({
   ...(a.parentAgentId ? { parentAgentId: a.parentAgentId } : {}),
 });
 
-const [cmd, ...rest] = process.argv.slice(2);
-if (cmd !== "set" && cmd !== "list" && cmd !== "autoaccept") {
-  console.error("usage: paseo-set-model.mjs set <agent> <[provider/]model> [--dry-run] | autoaccept <agent> [--dry-run] | list");
+const hasControlChars = (s) => {
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+};
+
+function parseArgv(raw) {
+  let host;
+  const remaining = [];
+  for (let i = 0; i < raw.length; i++) {
+    const tok = raw[i];
+    if (tok === "--host" || tok.startsWith("--host=")) {
+      if (host !== undefined) return null;
+      let val;
+      if (tok === "--host") {
+        if (i + 1 >= raw.length) return null;
+        val = raw[++i];
+      } else {
+        val = tok.slice("--host=".length);
+      }
+      if (!val || !val.trim() || val.startsWith("-") || hasControlChars(val)) return null;
+      host = val;
+    } else {
+      remaining.push(tok);
+    }
+  }
+  const [cmd, ...rest] = remaining;
+  if (cmd !== "set" && cmd !== "get" && cmd !== "list" && cmd !== "autoaccept") return null;
+  const flags = rest.filter((x) => x.startsWith("-"));
+  const pos = rest.filter((x) => !x.startsWith("-"));
+  if (cmd === "set" && (pos.length !== 2 || flags.some((f) => f !== "--dry-run"))) return null;
+  if (cmd === "get" && (pos.length !== 1 || flags.some((f) => f !== "--json"))) return null;
+  if (cmd === "autoaccept" && (host !== undefined || pos.length !== 1 || flags.some((f) => f !== "--dry-run"))) return null;
+  if (cmd === "list" && (pos.length !== 0 || flags.length !== 0)) return null;
+  return { cmd, pos, flags, host };
+}
+
+const parsed = parseArgv(process.argv.slice(2));
+if (!parsed) {
+  console.error(USAGE);
   process.exit(2);
 }
-const flags = rest.filter((x) => x.startsWith("--"));
-const pos = rest.filter((x) => !x.startsWith("--"));
-if (flags.some((f) => f !== "--dry-run" || cmd === "list") || (cmd === "set" && pos.length !== 2) || (cmd === "autoaccept" && pos.length !== 1) || (cmd === "list" && pos.length)) {
-  console.error("usage: paseo-set-model.mjs set <agent> <[provider/]model> [--dry-run] | autoaccept <agent> [--dry-run] | list");
+const { cmd, pos, flags, host } = parsed;
+if (cmd === "autoaccept" && (process.env.PASEO_HOST ?? "").trim()) {
+  console.error("error: autoaccept reads local ~/.paseo state files and does not support PASEO_HOST");
   process.exit(2);
+}
+
+const LEGACY_LOCAL_CREDENTIAL_PATTERN = /^[A-Za-z0-9_-]{43}$/;
+function readLegacyLocalCredential(home) {
+  try {
+    const token = fs.readFileSync(path.join(home, "local-credential"), "utf8").trim();
+    return LEGACY_LOCAL_CREDENTIAL_PATTERN.test(token) ? token : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function importFirst(base, candidates) {
+  let lastErr;
+  for (const rel of candidates) {
+    try {
+      return await loadFrom(base, rel);
+    } catch (e) {
+      if (e?.code === "ERR_MODULE_NOT_FOUND") {
+        lastErr = e;
+        continue;
+      }
+      throw e;
+    }
+  }
+  throw lastErr ?? new Error(`cannot resolve module under ${base}`);
+}
+
+async function connectClient(hostArg) {
+  try {
+    const { connectToDaemon } = await load("utils/client.js");
+    const { selectDaemonTarget } = await load("utils/daemon-target.js");
+    const targetOpts = hostArg ? { host: hostArg } : {};
+    const c = await connectToDaemon({ target: selectDaemonTarget(targetOpts) });
+    return { client: c, classic: true };
+  } catch (e) {
+    if (e?.code !== "ERR_MODULE_NOT_FOUND") throw e;
+  }
+
+  // Bundled @getpaseo/cli (>= 0.20): connect via sibling @getpaseo/client and @getpaseo/server.
+  const scopeDir = path.resolve(DIST, "../..");
+  const clientMod = await importFirst(scopeDir, [
+    "client/dist/node/index.js",
+    "client/dist/node/lean.js",
+  ]);
+  const makeClient = clientMod.createHostClient ?? clientMod.createLeanHostClient;
+  if (typeof makeClient !== "function") {
+    throw new Error(`@getpaseo/client under ${scopeDir} exports neither createHostClient nor createLeanHostClient`);
+  }
+
+  let endpoint = hostArg;
+  let localCredential;
+  if (!endpoint) {
+    if (process.env.PASEO_HOME && process.env.PASEO_HOST) {
+      throw new Error("PASEO_HOME and PASEO_HOST are both set. Choose --host explicitly or unset one.");
+    }
+    if (process.env.PASEO_HOST) {
+      endpoint = process.env.PASEO_HOST;
+    } else {
+      const serverMod = await importFirst(scopeDir, [
+        "server/dist/server/server/daemon-files.js",
+        "server/dist/server/server/daemon-instance.js",
+      ]);
+      const home = typeof serverMod.resolvePaseoHome === "function"
+        ? serverMod.resolvePaseoHome(process.env)
+        : (process.env.PASEO_HOME || path.join(os.homedir(), ".paseo"));
+      const instance = await serverMod.waitForDaemonReady(home, { timeoutMs: 15_000 });
+      endpoint = instance?.ownerEndpoint ?? instance?.listen;
+      if (!endpoint) throw new Error(`Paseo daemon at ${home} reported no listen or owner endpoint`);
+      if (!instance?.ownerEndpoint) {
+        if (typeof serverMod.readLocalCredentialForTarget === "function") {
+          localCredential = await serverMod.readLocalCredentialForTarget(home, endpoint).catch(() => undefined);
+        } else {
+          localCredential = readLegacyLocalCredential(home);
+        }
+      }
+    }
+  }
+
+  const password = process.env.PASEO_PASSWORD || undefined;
+  const c = makeClient(endpoint, {
+    clientId: `paseo-set-model-${process.pid}`,
+    ...(password ? { password } : {}),
+    ...(localCredential ? { legacyLocalCredential: localCredential } : {}),
+    connectTimeoutMs: 15_000,
+    reconnect: { enabled: false },
+  });
+  try {
+    await c.connect();
+    return { client: c, classic: false };
+  } catch (err) {
+    await c.close().catch(() => {});
+    throw err;
+  }
+}
+
+const MAX_LIST_PAGES = 1000;
+
+async function listAllAgents(c, classic) {
+  const filter = { includeArchived: true, includeBackground: true };
+  if (classic) {
+    try {
+      const { fetchAllAgents } = await load("utils/agent-directory.js");
+      return await fetchAllAgents(c, { filter });
+    } catch (e) {
+      if (e?.code !== "ERR_MODULE_NOT_FOUND") throw e;
+    }
+  }
+  const all = [];
+  let cursor;
+  const seenCursors = new Set();
+  for (let page = 0; page < MAX_LIST_PAGES; page++) {
+    const payload = await c.fetchAgents(cursor ? { filter, cursor } : { filter });
+    const entries = Array.isArray(payload?.entries) ? payload.entries : [];
+    for (const entry of entries) all.push(entry?.agent ?? entry);
+    const nextCursor = payload?.pageInfo?.nextCursor || payload?.nextCursor;
+    if (typeof nextCursor !== "string" || nextCursor.length === 0 || seenCursors.has(nextCursor)) {
+      return all;
+    }
+    seenCursors.add(nextCursor);
+    cursor = nextCursor;
+  }
+  throw new Error(`fetchAgents exceeded ${MAX_LIST_PAGES} pages without completing`);
 }
 
 let client;
@@ -51,13 +225,23 @@ let code = 1;
 // every exit goes through here: `process.exit` inside the work would skip the `finally` that closes the client and could
 // cut off a large `list` JSON still queued in the stdout pipe (Codex pass 1 on PR 31, P1)
 async function work() {
-  const { connectToDaemon } = await load("utils/client.js");
-  const { selectDaemonTarget } = await load("utils/daemon-target.js");
-  client = await connectToDaemon({ target: selectDaemonTarget({}) });
+  const connected = await connectClient(host);
+  client = connected.client;
   if (cmd === "list") {
-    const { fetchAllAgents } = await load("utils/agent-directory.js");
-    const agents = await fetchAllAgents(client, { filter: { includeArchived: true, includeBackground: true } });
+    const agents = await listAllAgents(client, connected.classic);
     console.log(JSON.stringify(agents.map(summary), null, 1));
+    return 0;
+  }
+  if (cmd === "get") {
+    const [id] = pos;
+    const got = await client.fetchAgent({ agentId: id });
+    if (!got) { console.error(`no agent ${id}`); return 3; }
+    const a = got.agent;
+    if (flags.includes("--json")) {
+      console.log(JSON.stringify(summary(a)));
+    } else {
+      console.log(`agent ${a.id.slice(0, 7)} provider=${a.provider} status=${a.status} model=${modelOf(a)}`);
+    }
     return 0;
   }
   if (cmd === "autoaccept") {
@@ -69,8 +253,6 @@ async function work() {
     // write-only RPC whose response carries only accepted/error. So the current value and the
     // re-check are read from the agent's OWN state file (~/.paseo/agents/<cwd-slug>/<id>.json),
     // which is what the daemon and the UI both persist to. Read-only; this script never writes it.
-    const fs = await import("node:fs");
-    const os = await import("node:os");
     const [agentId] = pos;
     const got = await client.fetchAgent({ agentId });
     if (!got) { console.error(`no agent ${agentId}`); return 3; }

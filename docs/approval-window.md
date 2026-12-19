@@ -103,12 +103,14 @@ deny, they do not ask.
 
 ***a3.*** *`fiefd`/`tendcf` consent, CLI, and baseline/state paths* (rules `gate:fiefd-tendcf`, `denylist:*`; 2026-12-01,
 `docs/tendcf-module-readiness.md` §6.1 P6 / `fiefd` `docs/04` §4.1): to prevent same-UID self-approval of host-native
-capsules, any tool whose name belongs to `tendcf`/`fiefd`/`fief`, any card whose title/description/non-`cwd` metadata
-describes a `tendcf`/`fiefd`/`fief` consent, baseline, apply, activation, convergence, rollback, adopt, capsule, or
-enforcement decision, any command invoking `tendcf`, `tendcf-validate`, `tendcf-agent`, `fiefd`, or `fief` (directly, via
-`python -m`, or via package runners such as `uv`/`pipx`/`uvx`), and any write to `~/.local/state/{fiefd,tendcf}`,
-`~/.cfagent`, or `/var/db/{tendcf,fiefd}` stay pending for explicit human approval. Normal development commands inside
-`~/src/tendcf` or `~/src/fiefd` (such as `git` or `pytest`) are unaffected.
+capsules, any tool whose name belongs to `tendcf`/`fiefd`/`fief`, any card whose title/description/non-`cwd` metadata or
+explicit input consent fields (`reason`, `target`, `consent`, `governance`, `gate`, `action`, `subject`) describe a
+`tendcf`/`fiefd`/`fief` consent, governance, covered-signer, grant/revoke/privilege, baseline, apply, activation,
+convergence, rollback, adopt, capsule, or enforcement decision, any command invoking `tendcf`, `tendcf-*`, `fiefd`,
+`fiefd-*`, `fief`, or `fief-*` (directly, via `python -m`/`-c` including underscore modules, via `parallel`, or via
+package runners such as `uv`/`pipx`/`uvx`), and any write to `~/.local/state/{fiefd,tendcf}`, `~/.cfagent`, or
+`/var/db/{tendcf,fiefd}` stay pending for explicit human approval. Normal development commands inside `~/src/tendcf` or
+`~/src/fiefd` (such as `git`, `rg`, or `pytest`, including Claude Code's Bash `description` field) are unaffected.
 
 ***b.*** *Unreadable* (rule `unreadable:*`): a command tool (Bash, CodexBash, `execute`, any request with a `command` field) with no
 command text, a file tool (Write, Edit, Read, `CodexFileChange`, ...) with no path, a request with no input, detail or title at

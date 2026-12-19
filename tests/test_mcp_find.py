@@ -191,3 +191,18 @@ def test_never_reads_client_configs_or_secrets(tmp_path):
     cp = _run("browser", "--client", "claude", "--json", env_override={"HOME": str(tmp_path)})
     assert cp.returncode == 0, cp.stderr
     assert secret not in cp.stdout and secret not in cp.stderr
+
+
+def test_hermes_match_reports_hosts_and_remote_auth():
+    cp_json = _run("approvals", "--client", "codex", "--json")
+    assert cp_json.returncode == 0, cp_json.stderr
+    matches = json.loads(cp_json.stdout)["matches"]
+    hermes = next(m for m in matches if m["id"] == "hermes")
+    assert hermes["hosts"] == ["bigmac"]
+    assert hermes["remote_auth"]["keys"] == ["Authorization", "HERMES_MCP_TOKEN"]
+
+    cp_txt = _run("approvals", "--client", "codex")
+    assert cp_txt.returncode == 0, cp_txt.stderr
+    assert "hosts: bigmac" in cp_txt.stdout
+    assert "HERMES_MCP_TOKEN" in cp_txt.stdout
+

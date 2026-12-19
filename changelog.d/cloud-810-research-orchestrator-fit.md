@@ -1,0 +1,2 @@
+### Added
+- Dated (`2026-12-18`) orchestrator/controller fit evaluation in `docs/research-orchestrator-fit.md` comparing Claude Code TUI, Paseo, Hermes (standalone vs. Hermes-inside-Paseo repo LEADs), Claude Code Mode, and Pi durable execution (`earendil-works/pi` `packages/durable`), grounded in `origin/master` and live primary docs with borrow/reject verdicts and prior-art search log (Issue #810) (#1644).

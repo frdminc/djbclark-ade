@@ -2,7 +2,7 @@
 """30-paseo-plugins — update all installed non-fork Paseo plugins (enabled & disabled).
 
 Never touches Paseo.app or restarts the Paseo daemon. Skips local directory
-plugins, `config/forks.toml` entries, and `djbclark/*` / `frdminc/*` git remotes.
+plugins, fleet-protected IDs, `config/forks.toml` entries, and owned git remotes.
 """
 from __future__ import annotations
 
@@ -38,6 +38,11 @@ def main() -> int:
         return 0
 
     catalog = ade_fork_guard.load_fork_catalog()
+    try:
+        protected_ids = ade_fork_guard.load_paseo_protected_ids()
+    except (OSError, ValueError) as exc:
+        print(f"FAILED paseo-plugins policy: {exc}")
+        return 1
 
     enabled_by_id: dict[str, bool] = {}
     ls_by_id: dict[str, dict] = {}
@@ -76,9 +81,9 @@ def main() -> int:
         if not pid:
             continue
 
-        is_fork, reason = ade_fork_guard.is_fork_paseo_plugin(entry, catalog)
+        is_fork, reason = ade_fork_guard.is_fork_paseo_plugin(entry, catalog, protected_ids)
         if not is_fork and pid in ls_by_id:
-            is_fork, reason = ade_fork_guard.is_fork_paseo_plugin(ls_by_id[pid], catalog)
+            is_fork, reason = ade_fork_guard.is_fork_paseo_plugin(ls_by_id[pid], catalog, protected_ids)
         if is_fork:
             print(f"SKIPPED paseo-plugin {pid} ({reason})")
             continue

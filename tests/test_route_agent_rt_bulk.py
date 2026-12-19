@@ -18,7 +18,7 @@ KINDS = ("bulk", "code", "research")
 
 
 def _svc(name, models, rank=1):
-    return r.Service(name, name, {k: rank for k in KINDS}, "subscription", models=dict(models), max_parallel=4)
+    return r.Service(name, name, {k: rank for k in KINDS}, "subscription", models=dict(models))
 
 
 def _route(kind, services, quota=None, **kw):
@@ -79,13 +79,6 @@ def test_a_full_held_or_disabled_profiled_pool_queues_instead_of_handing_out_the
     bare, good = _svc("aaa-bare", {}), _svc("zzz-good", {"bulk": "m1x"})
     assert _route("bulk", [bare, good], exclude={"zzz-good"}) is None
     assert _route("bulk", [bare, good], avoid={"zzz-good"}) is None
-
-
-def test_wave_cap_queues_the_next_bulk_slice_not_the_placeholder():
-    bare = _svc("aaa-bare", {})
-    good = r.Service("zzz-good", "zzz-good", {k: 1 for k in KINDS}, "subscription", models={"bulk": "m1x"}, max_parallel=1)
-    rows = _plan(["bulk", "bulk"], [bare, good])
-    assert rows[0][1].service.name == "zzz-good" and rows[1][1] is None
 
 
 def test_a_queued_slice_names_the_skipped_pools():

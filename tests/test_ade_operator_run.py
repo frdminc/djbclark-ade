@@ -120,15 +120,25 @@ def _read_calls(calls_log: Path) -> list[dict[str, Any]]:
     return [json.loads(line) for line in calls_log.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
-def _make_fake_paseo(tmp_path: Path, *, exit_code: int = 5) -> tuple[Path, Path]:
-    calls_log = tmp_path / "paseo-calls.jsonl"
-    exe = tmp_path / "fake-paseo"
+def _make_fake_paseo(
+    tmp_path: Path,
+    *,
+    name: str = "fake-paseo",
+    exit_code: int = 5,
+    stdout: str | None = None,
+) -> tuple[Path, Path]:
+    calls_log = tmp_path / f"{name}-calls.jsonl"
+    exe = tmp_path / name
+    if stdout is None:
+        default_status = "queued" if exit_code == 5 else "sent"
+        stdout = json.dumps({"status": default_status}) + "\n"
     exe.write_text(
         f"#!{sys.executable}\n"
         "import json, sys\n"
         "from pathlib import Path\n"
         f"with Path({str(calls_log)!r}).open('a', encoding='utf-8') as fh:\n"
         "    fh.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+        f"sys.stdout.write({stdout!r})\n"
         f"sys.exit({exit_code})\n",
         encoding="utf-8",
     )
@@ -136,9 +146,17 @@ def _make_fake_paseo(tmp_path: Path, *, exit_code: int = 5) -> tuple[Path, Path]
     return exe, calls_log
 
 
-def _make_fake_lead_of(tmp_path: Path, *, stdout: str = VALID_UUID + "\n", exit_code: int = 0) -> tuple[Path, Path]:
-    calls_log = tmp_path / "lead-of-calls.jsonl"
-    exe = tmp_path / "fake-ade-lead-of"
+def _make_fake_lead_of(
+    tmp_path: Path,
+    *,
+    name: str = "fake-ade-lead-of",
+    stdout: str | None = None,
+    exit_code: int = 0,
+) -> tuple[Path, Path]:
+    calls_log = tmp_path / f"{name}-calls.jsonl"
+    exe = tmp_path / name
+    if stdout is None:
+        stdout = json.dumps({"repo": "djbclark-ade", "lead": VALID_UUID, "verified": True, "state": "live"}) + "\n"
     exe.write_text(
         f"#!{sys.executable}\n"
         "import json, sys\n"
@@ -423,13 +441,13 @@ def test_getpass_sudo_secretspec_stdin_only_readback_notify_and_report(tmp_path:
         assert secret_val not in json.dumps(c["argv"])
     assert json.loads(ss_store.read_text(encoding="utf-8"))["PLEKTRA_API_KEY"] == secret_val
 
-    # Verify paseo send --json --no-wait -- <uuid> <non-secret-msg>.
+    # Verify paseo send --json --no-wait --behavior queue -- <uuid> <non-secret-msg>.
     paseo_records = _read_calls(paseo_calls)
     assert len(paseo_records) == 1
-    assert paseo_records[0][:5] == ["send", "--json", "--no-wait", "--", VALID_UUID]
-    assert expected_sha8 in paseo_records[0][5]
-    assert secret_val not in paseo_records[0][5]
-    assert existing_client not in paseo_records[0][5]
+    assert paseo_records[0][:7] == ["send", "--json", "--no-wait", "--behavior", "queue", "--", VALID_UUID]
+    assert expected_sha8 in paseo_records[0][7]
+    assert secret_val not in paseo_records[0][7]
+    assert existing_client not in paseo_records[0][7]
 
     # Verify atomic private report (0600) with zero secrets.
     assert stat.S_IMODE(report_path.stat().st_mode) == 0o600
@@ -458,7 +476,7 @@ def test_file_base64_and_text_file_with_non_sudo_secretspec(tmp_path: Path, caps
     bin_file.write_bytes(raw_bytes)
     bin_file.chmod(0o600)
 
-    txt_val = "synthetic-utf8-peer-token"
+    txt_val = "-".join(("synthetic", "utf8", "peer", "token"))
     txt_file = tmp_path / "token.txt"
     txt_file.write_text(f"  {txt_val}\n", encoding="utf-8")
     txt_file.chmod(0o600)
@@ -495,9 +513,19 @@ def test_file_base64_and_text_file_with_non_sudo_secretspec(tmp_path: Path, caps
     )
 
     cfg = mod.RunnerConfig(secretspec_bin=str(sp_exe))
-    # Prompted path supports surrounding quotes (drag-and-drop).
-    rc = mod.run_manifest(manifest_path, cfg, input_fn=lambda _p: f"'{bin_file}'")
+    # Prompted path supports surrounding quotes (drag-and-drop); manifest file_path requires explicit confirmation.
+    seen_prompts: list[str] = []
+    answers = iter([f"'{bin_file}'", "y"])
+
+    def _input_fn(prompt: str) -> str:
+        seen_prompts.append(prompt)
+        return next(answers)
+
+    rc = mod.run_manifest(manifest_path, cfg, input_fn=_input_fn)
     assert rc == 0
+    assert len(seen_prompts) == 2
+    assert "provider=keyring" in seen_prompts[0] and "profile=prod" in seen_prompts[0]
+    assert str(txt_file) in seen_prompts[1] and "provider=keyring" in seen_prompts[1]
 
     captured = capsys.readouterr()
     assert expected_b64 not in captured.out
@@ -680,9 +708,11 @@ def test_store_failure_exit_6_and_readback_mismatch_exit_7_with_failure_notify(t
 
     records = _read_calls(paseo_calls)
     assert len(records) == 2
-    assert "exit_code=6" in records[0][5]
-    assert "exit_code=7" in records[1][5]
-    assert verify_input not in records[1][5]
+    assert records[0][:7] == ["send", "--json", "--no-wait", "--behavior", "queue", "--", VALID_UUID]
+    assert records[1][:7] == ["send", "--json", "--no-wait", "--behavior", "queue", "--", VALID_UUID]
+    assert "exit_code=6" in records[0][7]
+    assert "exit_code=7" in records[1][7]
+    assert verify_input not in records[1][7]
 
 
 def test_postflight_file_mode_rejects_wrong_mode_and_symlink(tmp_path: Path):
@@ -779,8 +809,8 @@ def test_dry_run_previews_without_mutating_vault_steps_paseo_or_report(tmp_path:
     assert not step_marker.exists()
     assert not report_path.exists()
     assert not paseo_calls.exists()
-    # Only read-only export-declarations ran; zero set calls.
-    assert [c["cmd"] for c in _read_calls(ss_calls)] == ["export-declarations"]
+    # Zero live vault reads or writes during --dry-run (never triggers Touch ID / sudo-ask).
+    assert _read_calls(ss_calls) == []
 
 
 def test_cli_env_var_injection_and_lead_of_resolution(tmp_path: Path):
@@ -790,7 +820,10 @@ def test_cli_env_var_injection_and_lead_of_resolution(tmp_path: Path):
         declarations_toml='[profiles.default]\nCERT_B64 = {}\n',
     )
     paseo_exe, paseo_calls = _make_fake_paseo(tmp_path, exit_code=0)
-    lead_exe, lead_calls = _make_fake_lead_of(tmp_path, stdout=f"lead: {OTHER_UUID}\n")
+    lead_exe, lead_calls = _make_fake_lead_of(
+        tmp_path,
+        stdout=json.dumps({"repo": "djbclark-ade", "lead": OTHER_UUID, "verified": True, "state": "live"}) + "\n",
+    )
 
     cert_file = tmp_path / "env-cert.bin"
     cert_bytes = b"synthetic-env-injected-secret-bytes"
@@ -816,6 +849,7 @@ def test_cli_env_var_injection_and_lead_of_resolution(tmp_path: Path):
 
     res = subprocess.run(
         [sys.executable, str(BIN_SCRIPT), str(manifest_path)],
+        input="y\n",
         capture_output=True,
         text=True,
         env=env,
@@ -825,11 +859,11 @@ def test_cli_env_var_injection_and_lead_of_resolution(tmp_path: Path):
     assert expected_b64 not in res.stderr
     assert json.loads(ss_store.read_text(encoding="utf-8"))["CERT_B64"] == expected_b64
     assert [c["cmd"] for c in _read_calls(ss_calls)] == ["export-declarations", "set", "get"]
-    assert _read_calls(lead_calls) == [["djbclark-ade"]]
+    assert _read_calls(lead_calls) == [["get", "djbclark-ade", "--json"]]
     paseo_records = _read_calls(paseo_calls)
     assert len(paseo_records) == 1
-    assert paseo_records[0][:5] == ["send", "--json", "--no-wait", "--", OTHER_UUID]
-    assert expected_b64 not in paseo_records[0][5]
+    assert paseo_records[0][:7] == ["send", "--json", "--no-wait", "--behavior", "queue", "--", OTHER_UUID]
+    assert expected_b64 not in paseo_records[0][7]
 
 
 def test_vault_get_error_paths_detach_causes_and_never_leak_secret(tmp_path: Path):
@@ -902,7 +936,7 @@ def test_file_secret_edge_cases_symlink_empty_oversize_non_utf8_and_cancel(tmp_p
     )
     cfg = mod.RunnerConfig(sudo_secretspec_bin=str(ss_exe))
 
-    # Symlinked source file refused with EXIT_USAGE (2).
+    # Symlinked source file refused with EXIT_USAGE (2) after confirmation.
     real_f = tmp_path / "real.bin"
     real_f.write_bytes(b"abc")
     sym_f = tmp_path / "sym.bin"
@@ -913,7 +947,7 @@ def test_file_secret_edge_cases_symlink_empty_oversize_non_utf8_and_cancel(tmp_p
         name="sym-src.json",
     )
     with pytest.raises(mod.StepError) as exc_sym:
-        mod.run_manifest(m_sym, cfg)
+        mod.run_manifest(m_sym, cfg, input_fn=lambda _p: "y")
     assert exc_sym.value.code == mod.EXIT_USAGE
 
     # Empty source file refused with EXIT_USAGE (2).
@@ -925,7 +959,7 @@ def test_file_secret_edge_cases_symlink_empty_oversize_non_utf8_and_cancel(tmp_p
         name="empty-src.json",
     )
     with pytest.raises(mod.StepError) as exc_empty:
-        mod.run_manifest(m_empty, cfg)
+        mod.run_manifest(m_empty, cfg, input_fn=lambda _p: "y")
     assert exc_empty.value.code == mod.EXIT_USAGE
 
     # Oversized source file refused with EXIT_USAGE (2).
@@ -941,7 +975,7 @@ def test_file_secret_edge_cases_symlink_empty_oversize_non_utf8_and_cancel(tmp_p
         name="big-src.json",
     )
     with pytest.raises(mod.StepError) as exc_big:
-        mod.run_manifest(m_big, cfg)
+        mod.run_manifest(m_big, cfg, input_fn=lambda _p: "y")
     assert exc_big.value.code == mod.EXIT_USAGE
 
     # Non-UTF-8 file with source='file' refused with EXIT_USAGE (2) suggesting file_base64.
@@ -953,7 +987,7 @@ def test_file_secret_edge_cases_symlink_empty_oversize_non_utf8_and_cancel(tmp_p
         name="non-utf8-src.json",
     )
     with pytest.raises(mod.StepError) as exc_bin:
-        mod.run_manifest(m_bin, cfg)
+        mod.run_manifest(m_bin, cfg, input_fn=lambda _p: "y")
     assert exc_bin.value.code == mod.EXIT_USAGE
     assert "file_base64" in str(exc_bin.value)
 
@@ -1034,7 +1068,7 @@ def test_preflight_postflight_command_missing_backend_and_notify_override(tmp_pa
     assert rc == 0
     paseo_records = _read_calls(paseo_calls)
     assert len(paseo_records) == 1
-    assert paseo_records[0][4] == OTHER_UUID
+    assert paseo_records[0][:7] == ["send", "--json", "--no-wait", "--behavior", "queue", "--", OTHER_UUID]
 
 
 def test_dry_run_skips_preflight_command_subprocesses(tmp_path: Path, monkeypatch, capsys):
@@ -1146,5 +1180,600 @@ def test_skip_if_present_enforces_min_len_and_max_len_bounds(tmp_path: Path):
     assert stored["VALID_KEY"] == "ok-length-val"
     set_targets = [c["target"] for c in _read_calls(ss_calls) if c["cmd"] == "set"]
     assert set_targets == ["SHORT_KEY", "LONG_KEY"]
+
+
+def test_dry_run_skips_live_vault_reads_and_help_documents_behavior(tmp_path: Path, monkeypatch, capsys):
+    """Issue #1576 (1): --dry-run skips export-declarations, secret_present, skip_if_present, and file_path reads."""
+    mod = _load_runner()
+    ss_exe, ss_calls, _ = _make_fake_vault(tmp_path, declarations_toml="[profiles.default]\n")
+    missing_file = tmp_path / "does-not-exist.bin"
+
+    manifest_path = _write_manifest(
+        tmp_path,
+        {
+            "version": 1,
+            "task": "dry-run-no-vault",
+            "preflight": [
+                {"kind": "secret_declared", "label": "decl-check", "name": "UNDECLARED_A"},
+                {"kind": "secret_present", "label": "present-check", "name": "MISSING_B"},
+            ],
+            "secrets": [
+                {"name": "UNDECLARED_A", "source": "getpass", "skip_if_present": True},
+                {"name": "FILE_SECRET", "source": "file_base64", "file_path": str(missing_file), "skip_if_present": True},
+            ],
+            "postflight": [
+                {"kind": "secret_present", "label": "post-check", "name": "UNDECLARED_A"},
+            ],
+        },
+        name="dry-no-vault.json",
+    )
+
+    def _forbid_run(*args, **kwargs):
+        raise AssertionError(f"subprocess.run must not be invoked for vault reads in --dry-run: {args}")
+
+    monkeypatch.setattr(mod.subprocess, "run", _forbid_run)
+    rc = mod.run_manifest(manifest_path, mod.RunnerConfig(dry_run=True, sudo_secretspec_bin=str(ss_exe)))
+    assert rc == 0
+    assert _read_calls(ss_calls) == []
+    out = capsys.readouterr().out
+    assert "skipped in dry-run" in out
+    assert "skip_if_present check skipped in dry-run" in out
+
+    monkeypatch.undo()
+    help_res = subprocess.run([sys.executable, str(BIN_SCRIPT), "--help"], capture_output=True, text=True)
+    assert help_res.returncode == 0
+    assert "live vault reads" in help_res.stdout
+    assert "Touch ID" in help_res.stdout
+
+    skill_text = SKILL_MD.read_text(encoding="utf-8")
+    assert "Touch ID" in skill_text
+    assert "export-declarations" in skill_text
+
+
+@pytest.mark.parametrize(
+    ("exit_code", "stdout", "expected_ok"),
+    [
+        (0, '{"status": "sent"}\n', True),
+        (0, '{"status": "completed"}\n', True),
+        (0, '{"status": "queued"}\n', True),
+        (5, '{"status": "queued"}\n', True),
+        (0, '{"data": {"status": "queued"}}\n', False),
+        (5, '{"data": {"status": "queued"}}\n', False),
+        (0, '{"status": "error", "data": {"status": "queued"}}\n', False),
+        (5, '{"status": "error", "data": {"status": "queued"}}\n', False),
+        (0, "", False),
+        (0, "not-json\n", False),
+        (0, '{"status": "failed"}\n', False),
+        (0, '{"ok": true}\n', False),
+        (5, '{"status": "sent"}\n', False),
+        (5, '{"status": "error"}\n', False),
+        (5, "plain text\n", False),
+        (1, '{"status": "sent"}\n', False),
+        (4, '{"status": "queued"}\n', False),
+    ],
+)
+def test_notify_agent_behavior_queue_and_json_receipt_validation(
+    tmp_path: Path, exit_code: int, stdout: str, expected_ok: bool
+):
+    """Issue #1576 (2): notify_agent passes --behavior queue and verifies top-level JSON receipt + exit code."""
+    mod = _load_runner()
+    paseo_exe, paseo_calls = _make_fake_paseo(tmp_path, exit_code=exit_code, stdout=stdout)
+    ok = mod.notify_agent(
+        VALID_UUID,
+        "summary ok",
+        config=mod.RunnerConfig(paseo_bin=str(paseo_exe)),
+    )
+    assert ok is expected_ok
+    calls = _read_calls(paseo_calls)
+    assert len(calls) == 1
+    assert calls[0][:7] == ["send", "--json", "--no-wait", "--behavior", "queue", "--", VALID_UUID]
+
+
+def test_resolve_notify_agent_requires_verified_structured_json(tmp_path: Path):
+    """Issue #1576 (3): resolve_notify_agent requires verified: true, matching repo, state == 'live', and canonical UUID."""
+    mod = _load_runner()
+    manifest = {"notify": {"repo": "djbclark-ade"}}
+    workspace_uuid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+    stale_uuid = "99999999-8888-4777-8666-555555555555"
+
+    # Verified JSON with other UUIDs appearing earlier in the object must pick `lead`, never the first UUID.
+    rich_json = json.dumps(
+        {
+            "workspace_id": workspace_uuid,
+            "stale_record": stale_uuid,
+            "repo": "djbclark-ade",
+            "verified": True,
+            "state": "live",
+            "lead": OTHER_UUID,
+        }
+    )
+    lead_ok, calls_ok = _make_fake_lead_of(tmp_path, name="lead-ok", stdout=rich_json + "\n")
+    assert mod.resolve_notify_agent(manifest, mod.RunnerConfig(lead_of_bin=str(lead_ok))) == OTHER_UUID
+    assert _read_calls(calls_ok) == [["get", "djbclark-ade", "--json"]]
+
+    # Prose output, unverified JSON, missing/mismatched repo, non-live/missing state, or invalid UUID must return None.
+    bad_outputs = [
+        f"djbclark-ade: {VALID_UUID[:7]} ({VALID_UUID}) [verified]\n",
+        json.dumps({"repo": "djbclark-ade", "lead": VALID_UUID, "verified": False, "state": "live"}) + "\n",
+        json.dumps({"repo": "djbclark-ade", "lead": VALID_UUID, "state": "live"}) + "\n",
+        json.dumps({"lead": VALID_UUID, "verified": True, "state": "live"}) + "\n",
+        json.dumps({"repo": None, "lead": VALID_UUID, "verified": True, "state": "live"}) + "\n",
+        json.dumps({"repo": "other-repo", "lead": VALID_UUID, "verified": True, "state": "live"}) + "\n",
+        json.dumps({"repo": "djbclark-ade", "lead": VALID_UUID, "verified": True}) + "\n",
+        json.dumps({"repo": "djbclark-ade", "lead": VALID_UUID, "verified": True, "state": "archived"}) + "\n",
+        json.dumps({"repo": "djbclark-ade", "lead": VALID_UUID, "verified": True, "state": "gone"}) + "\n",
+        json.dumps({"repo": "djbclark-ade", "lead": VALID_UUID, "verified": True, "state": "closed"}) + "\n",
+        json.dumps({"repo": "djbclark-ade", "lead": VALID_UUID, "verified": True, "state": "error"}) + "\n",
+        json.dumps({"repo": "djbclark-ade", "lead": VALID_UUID, "verified": True, "state": "unknown"}) + "\n",
+        json.dumps({"repo": "djbclark-ade", "lead": "--not-a-uuid", "verified": True, "state": "live"}) + "\n",
+        json.dumps([VALID_UUID]) + "\n",
+    ]
+    for idx, out in enumerate(bad_outputs):
+        lead_bad, _ = _make_fake_lead_of(tmp_path, name=f"lead-bad-{idx}", stdout=out)
+        assert mod.resolve_notify_agent(manifest, mod.RunnerConfig(lead_of_bin=str(lead_bad))) is None
+
+
+@pytest.mark.parametrize(
+    "bad_provider",
+    [
+        "dotenv:///tmp/leaked.env",
+        "dotenv://.env",
+        "dotenv",
+        "file:///tmp/out",
+        "file",
+        "env",
+        "null",
+        "plaintext",
+        "../keyring",
+        "custom://vault",
+        "onepassword://vault",
+        "1password",
+        "bitwarden",
+        "aws-secrets-manager",
+        "gcp-secret-manager",
+        "azure-key-vault",
+    ],
+)
+def test_provider_restriction_rejects_plaintext_and_file_providers(tmp_path: Path, bad_provider: str):
+    """Issue #1576 (4a): _PROVIDER_RE and verified allowlist disallow dotenv://, URIs, and unverified providers."""
+    mod = _load_runner()
+    manifest_path = _write_manifest(
+        tmp_path,
+        {
+            "version": 1,
+            "task": "bad-provider",
+            "secretspec": {"backend": "secretspec", "provider": bad_provider},
+            "secrets": [{"name": "API_KEY"}],
+        },
+        name="bad-prov.json",
+    )
+    with pytest.raises(mod.StepError) as exc_info:
+        mod.load_and_validate_manifest(manifest_path)
+    assert exc_info.value.code == mod.EXIT_USAGE
+    assert "disallowed" in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    "good_provider",
+    ["keyring", "onepassword", "lastpass", "pass", "gopass", "vault", "openbao", "bw", "bws", "awssm", "gcsm", "akv"],
+)
+def test_provider_allowlist_accepts_verified_secretspec_providers(tmp_path: Path, good_provider: str):
+    """Verified SecretSpec bare vault provider names are accepted."""
+    mod = _load_runner()
+    manifest_path = _write_manifest(
+        tmp_path,
+        {
+            "version": 1,
+            "task": "good-provider",
+            "secretspec": {"backend": "secretspec", "provider": good_provider},
+            "secrets": [{"name": "API_KEY"}],
+        },
+        name=f"good-prov-{good_provider}.json",
+    )
+    loaded = mod.load_and_validate_manifest(manifest_path)
+    assert loaded["secrets"][0]["provider"] == good_provider
+
+
+def test_prompts_display_vault_target_and_provider_before_input(tmp_path: Path, capsys):
+    """Issue #1576 (4b): getpass and file prompts clearly show backend, profile, provider (or source config), and cwd."""
+    mod = _load_runner()
+    proj_dir = tmp_path / "proj"
+    proj_dir.mkdir()
+    (proj_dir / "secretspec.toml").write_text('[profiles.dev]\nMY_KEY = {}\n', encoding="utf-8")
+    sp_exe, _, _ = _make_fake_vault(tmp_path, name="fake-sp-prompt")
+    manifest_path = _write_manifest(
+        tmp_path,
+        {
+            "version": 1,
+            "task": "show-target",
+            "secretspec": {
+                "backend": "secretspec",
+                "profile": "dev",
+                "provider": "keyring",
+                "cwd": str(proj_dir),
+            },
+            "secrets": [{"name": "MY_KEY", "source": "getpass"}],
+        },
+        name="show-target.json",
+    )
+
+    seen_prompts: list[str] = []
+    synthetic_val = "-".join(("entered", "val", "9911"))
+
+    def _capture_getpass(prompt: str) -> str:
+        seen_prompts.append(prompt)
+        return synthetic_val
+
+    rc = mod.run_manifest(
+        manifest_path,
+        mod.RunnerConfig(secretspec_bin=str(sp_exe)),
+        getpass_fn=_capture_getpass,
+    )
+    assert rc == 0
+    assert len(seen_prompts) == 1
+    assert "secretspec" in seen_prompts[0]
+    assert "profile=dev" in seen_prompts[0]
+    assert "provider=keyring" in seen_prompts[0]
+    assert str(proj_dir) in seen_prompts[0]
+    out = capsys.readouterr().out
+    assert "target: MY_KEY -> secretspec (profile=dev, provider=keyring" in out
+    assert synthetic_val not in out
+
+    # Omitted provider on secretspec explains where secretspec resolves its provider from.
+    manifest_default_prov = _write_manifest(
+        tmp_path,
+        {
+            "version": 1,
+            "task": "show-default-prov",
+            "secretspec": {
+                "backend": "secretspec",
+                "profile": "dev",
+                "cwd": str(proj_dir),
+            },
+            "secrets": [{"name": "MY_KEY", "source": "getpass"}],
+        },
+        name="show-default-prov.json",
+    )
+    default_prompts: list[str] = []
+    rc2 = mod.run_manifest(
+        manifest_default_prov,
+        mod.RunnerConfig(secretspec_bin=str(sp_exe)),
+        getpass_fn=lambda p: (default_prompts.append(p), synthetic_val)[1],
+    )
+    assert rc2 == 0
+    assert len(default_prompts) == 1
+    assert "secretspec.toml" in default_prompts[0]
+    assert str(proj_dir / "secretspec.toml") in default_prompts[0]
+
+
+def test_manifest_file_path_requires_explicit_operator_confirmation(tmp_path: Path):
+    """Issue #1576 (5): manifest file_path must be explicitly confirmed before reading or storing."""
+    mod = _load_runner()
+    ss_exe, ss_calls, _ = _make_fake_vault(
+        tmp_path,
+        declarations_toml='[profiles.default]\nREQ_FILE = {}\nOPT_FILE = {}\n',
+    )
+    cfg = mod.RunnerConfig(sudo_secretspec_bin=str(ss_exe))
+
+    # Point at a nonexistent file: declining must fail EXIT_CANCELLED (4) BEFORE opening the file (which would be EXIT_USAGE).
+    unopened_path = tmp_path / "must-not-be-opened.key"
+    m_req = _write_manifest(
+        tmp_path,
+        {
+            "version": 1,
+            "task": "confirm-file-req",
+            "secrets": [{"name": "REQ_FILE", "source": "file_base64", "file_path": str(unopened_path)}],
+        },
+        name="confirm-req.json",
+    )
+
+    for response in ("", "n", "no", "maybe"):
+        seen: list[str] = []
+        with pytest.raises(mod.StepError) as exc_dec:
+            mod.run_manifest(m_req, cfg, input_fn=lambda p, r=response, s=seen: (s.append(p), r)[1])
+        assert exc_dec.value.code == mod.EXIT_CANCELLED
+        assert len(seen) == 1
+        assert str(unopened_path) in seen[0]
+        assert "sudo-secretspec" in seen[0]
+
+    def _raise_eof(_p: str) -> str:
+        raise EOFError()
+
+    with pytest.raises(mod.StepError) as exc_eof:
+        mod.run_manifest(m_req, cfg, input_fn=_raise_eof)
+    assert exc_eof.value.code == mod.EXIT_CANCELLED
+
+    # Optional manifest file_path declined skips cleanly with zero vault set calls.
+    m_opt = _write_manifest(
+        tmp_path,
+        {
+            "version": 1,
+            "task": "confirm-file-opt",
+            "secrets": [{"name": "OPT_FILE", "source": "file", "file_path": str(unopened_path), "optional": True}],
+        },
+        name="confirm-opt.json",
+    )
+    assert mod.run_manifest(m_opt, cfg, input_fn=lambda _p: "n") == 0
+    assert [c for c in _read_calls(ss_calls) if c["cmd"] == "set"] == []
+
+
+@pytest.mark.parametrize(
+    "bad_fragment",
+    [
+        "\rConfirm reading file /tmp/harmless.txt [y/N]: \x1b[2K",
+        "\x1b[31mfake\x1b[0m",
+        "\nfake-line",
+        "\x7fdel",
+        "\x9b2K",
+        "\u202etxt.gnp",
+        "\u2028linesep",
+    ],
+)
+def test_manifest_paths_reject_control_and_bidi_characters(tmp_path: Path, bad_fragment: str):
+    """Adversary Finding 1: file_path and cwd reject control/ESC/bidi chars at validation (exit 2)."""
+    mod = _load_runner()
+    spoofed = f"/tmp/real-dir/{bad_fragment}"
+
+    manifests = [
+        {
+            "version": 1,
+            "task": "spoof-file-path",
+            "secrets": [{"name": "MY_KEY", "source": "file_base64", "file_path": spoofed}],
+        },
+        {
+            "version": 1,
+            "task": "spoof-default-cwd",
+            "secretspec": {"backend": "secretspec", "cwd": spoofed},
+            "secrets": [{"name": "MY_KEY", "source": "getpass"}],
+        },
+        {
+            "version": 1,
+            "task": "spoof-secret-cwd",
+            "secretspec": {"backend": "secretspec"},
+            "secrets": [{"name": "MY_KEY", "source": "getpass", "cwd": spoofed}],
+        },
+        {
+            "version": 1,
+            "task": "spoof-step-cwd",
+            "steps": [{"label": "s1", "argv": ["true"], "cwd": spoofed}],
+        },
+        {
+            "version": 1,
+            "task": "spoof-pre-path",
+            "preflight": [{"kind": "path_exists", "path": spoofed}],
+        },
+        {
+            "version": 1,
+            "task": "spoof-post-path",
+            "postflight": [{"kind": "file_mode", "path": spoofed, "mode": "0600"}],
+        },
+    ]
+    for idx, doc in enumerate(manifests):
+        p = _write_manifest(tmp_path, doc, name=f"spoof-{idx}.json")
+        with pytest.raises(mod.StepError) as exc_info:
+            mod.load_and_validate_manifest(p)
+        assert exc_info.value.code == mod.EXIT_USAGE
+        assert "control" in str(exc_info.value).lower()
+
+
+def test_prompts_escape_paths_and_never_emit_raw_control_or_bidi_chars(tmp_path: Path):
+    """Adversary Finding 1: even direct helper calls quote paths safely and never emit raw control/bidi chars."""
+    mod = _load_runner()
+    hostile_cwd = "/tmp/real\r\x1b[2K\u202efake"
+    target = mod._format_vault_target(
+        {"backend": "secretspec", "profile": "dev", "provider": "keyring", "cwd": hostile_cwd}
+    )
+    assert "\r" not in target
+    assert "\x1b" not in target
+    assert "\u202e" not in target
+
+    # Direct call to read_secret_from_file with unvalidated hostile file_path fails closed before prompting.
+    prompted: list[str] = []
+    with pytest.raises(mod.StepError) as exc_info:
+        mod.read_secret_from_file(
+            {
+                "name": "MY_KEY",
+                "source": "file_base64",
+                "file_path": "/tmp/real\r\x1b[2Kfake",
+                "backend": "sudo-secretspec",
+                "profile": "default",
+                "optional": False,
+                "max_file_bytes": 1024,
+            },
+            encode_base64=True,
+            input_fn=lambda p: (prompted.append(p), "n")[1],
+        )
+    assert exc_info.value.code == mod.EXIT_USAGE
+    assert prompted == []
+
+    # Clean file_path is quoted in the confirmation prompt and contains no raw control chars.
+    clean_file = tmp_path / "clean.bin"
+    clean_prompts: list[str] = []
+    with pytest.raises(mod.StepError) as exc_cancel:
+        mod.read_secret_from_file(
+            {
+                "name": "MY_KEY",
+                "source": "file_base64",
+                "file_path": str(clean_file),
+                "backend": "sudo-secretspec",
+                "profile": "default",
+                "optional": False,
+                "max_file_bytes": 1024,
+            },
+            encode_base64=True,
+            input_fn=lambda p: (clean_prompts.append(p), "n")[1],
+        )
+    assert exc_cancel.value.code == mod.EXIT_CANCELLED
+    assert len(clean_prompts) == 1
+    assert repr(str(clean_file)) in clean_prompts[0]
+    assert not any(ord(ch) < 32 or ord(ch) == 127 for ch in clean_prompts[0])
+
+
+def test_manifest_depth_size_and_node_caps_exit_cleanly_without_traceback(tmp_path: Path):
+    """Issue #1576 (6): deeply nested or oversized manifests exit 2 cleanly without a Python traceback."""
+    mod = _load_runner()
+
+    # Deeply nested manifest (depth 2000, well above Python's recursion limit) exits 2 with no traceback.
+    deep_path = tmp_path / "deep.json"
+    deep_path.write_text('{"a":' * 2000 + "1" + "}" * 2000, encoding="utf-8")
+    deep_path.chmod(0o600)
+    res_deep = subprocess.run([sys.executable, str(BIN_SCRIPT), str(deep_path)], capture_output=True, text=True)
+    assert res_deep.returncode == mod.EXIT_USAGE
+    assert "Traceback" not in res_deep.stderr
+    assert "nesting depth" in res_deep.stderr
+
+    # Moderate nesting above MAX_MANIFEST_DEPTH (e.g., 40) also exits 2 cleanly.
+    mid_path = tmp_path / "mid-deep.json"
+    mid_path.write_text('{"a":' * 40 + "1" + "}" * 40, encoding="utf-8")
+    mid_path.chmod(0o600)
+    res_mid = subprocess.run([sys.executable, str(BIN_SCRIPT), str(mid_path)], capture_output=True, text=True)
+    assert res_mid.returncode == mod.EXIT_USAGE
+    assert "Traceback" not in res_mid.stderr
+    assert "nesting depth" in res_mid.stderr
+
+    # Oversized manifest (> MAX_MANIFEST_BYTES) exits 2 cleanly with no traceback.
+    big_path = tmp_path / "oversized.json"
+    big_path.write_text('{"version": 1, "task": "big", "description": "' + "a" * (mod.MAX_MANIFEST_BYTES + 128) + '"}', encoding="utf-8")
+    big_path.chmod(0o600)
+    res_big = subprocess.run([sys.executable, str(BIN_SCRIPT), str(big_path)], capture_output=True, text=True)
+    assert res_big.returncode == mod.EXIT_USAGE
+    assert "Traceback" not in res_big.stderr
+    assert "size limit" in res_big.stderr
+
+    # Wide manifest exceeding MAX_MANIFEST_NODES exits 2 cleanly.
+    wide_path = tmp_path / "wide.json"
+    wide_path.write_text("{" + '"version": 1, "task": "w", "extra": [' + ",".join(["1"] * (mod.MAX_MANIFEST_NODES + 5)) + "]}", encoding="utf-8")
+    wide_path.chmod(0o600)
+    with pytest.raises(mod.StepError) as exc_wide:
+        mod.load_and_validate_manifest(wide_path)
+    assert exc_wide.value.code == mod.EXIT_USAGE
+    assert "structure size" in str(exc_wide.value)
+
+    # Braces/brackets inside JSON strings must NOT count toward nesting depth.
+    str_braces = _write_manifest(
+        tmp_path,
+        {"version": 1, "task": "string-braces", "description": "{" * 60 + '\\"' + "[" * 60},
+        name="string-braces.json",
+    )
+    loaded = mod.load_and_validate_manifest(str_braces)
+    assert loaded["task"] == "string-braces"
+
+
+def test_sudo_secretspec_profile_provider_rejection_and_report_on_failure(tmp_path: Path):
+    """Issue #1576 (7): sudo-secretspec rejects non-default profile/provider on get/set (allows read-only secret_declared profile); --report-json writes on runtime failure."""
+    mod = _load_runner()
+
+    # Non-default profile or provider override on sudo-secretspec get/set targets fails closed with EXIT_USAGE (2).
+    bad_manifests = [
+        {"version": 1, "task": "ss-prof-def", "secretspec": {"backend": "sudo-secretspec", "profile": "staging"}},
+        {"version": 1, "task": "ss-prov-def", "secretspec": {"backend": "sudo-secretspec", "provider": "keyring"}},
+        {"version": 1, "task": "ss-prof-sec", "secrets": [{"name": "MY_KEY", "backend": "sudo-secretspec", "profile": "prod"}]},
+        {"version": 1, "task": "ss-prov-sec", "secrets": [{"name": "MY_KEY", "backend": "sudo-secretspec", "provider": "keyring"}]},
+        {"version": 1, "task": "ss-prof-pre-get", "preflight": [{"kind": "secret_present", "name": "MY_KEY", "profile": "prod"}]},
+        {"version": 1, "task": "ss-prof-post", "postflight": [{"kind": "secret_present", "name": "MY_KEY", "profile": "prod"}]},
+    ]
+    for idx, doc in enumerate(bad_manifests):
+        p = _write_manifest(tmp_path, doc, name=f"bad-ss-{idx}.json")
+        with pytest.raises(mod.StepError) as exc_bad:
+            mod.load_and_validate_manifest(p)
+        assert exc_bad.value.code == mod.EXIT_USAGE
+        assert "sudo-secretspec" in str(exc_bad.value)
+
+    # Read-only preflight `secret_declared` on sudo-secretspec DOES support non-default profiles because export-declarations returns all profiles.
+    ss_decl, _, _ = _make_fake_vault(
+        tmp_path,
+        name="ss-decl-prod",
+        declarations_toml='[profiles.default]\nDEF_KEY = {}\n[profiles.prod]\nPROD_ONLY_KEY = {}\n',
+    )
+    m_decl_ok = _write_manifest(
+        tmp_path,
+        {
+            "version": 1,
+            "task": "ss-decl-prod-ok",
+            "preflight": [{"kind": "secret_declared", "name": "PROD_ONLY_KEY", "profile": "prod"}],
+        },
+        name="ss-decl-prod-ok.json",
+    )
+    assert mod.run_manifest(m_decl_ok, mod.RunnerConfig(sudo_secretspec_bin=str(ss_decl))) == 0
+
+    m_decl_miss = _write_manifest(
+        tmp_path,
+        {
+            "version": 1,
+            "task": "ss-decl-prod-miss",
+            "preflight": [{"kind": "secret_declared", "name": "DEF_KEY", "profile": "prod"}],
+        },
+        name="ss-decl-prod-miss.json",
+    )
+    with pytest.raises(mod.StepError) as exc_decl_miss:
+        mod.run_manifest(m_decl_miss, mod.RunnerConfig(sudo_secretspec_bin=str(ss_decl)))
+    assert exc_decl_miss.value.code == mod.EXIT_PREFLIGHT
+
+    # Mixed-backend manifest: secretspec defaults (prod/keyring) + one sudo-secretspec item inheriting default/None.
+    mixed = _write_manifest(
+        tmp_path,
+        {
+            "version": 1,
+            "task": "mixed-backends",
+            "secretspec": {"backend": "secretspec", "profile": "prod", "provider": "keyring"},
+            "secrets": [
+                {"name": "SP_KEY"},
+                {"name": "SUDO_KEY", "backend": "sudo-secretspec"},
+            ],
+        },
+        name="mixed.json",
+    )
+    loaded = mod.load_and_validate_manifest(mixed)
+    assert loaded["secrets"][0]["profile"] == "prod"
+    assert loaded["secrets"][0]["provider"] == "keyring"
+    assert loaded["secrets"][1]["profile"] == "default"
+    assert loaded["secrets"][1]["provider"] is None
+
+    # --report-json writes private (0600) non-secret report on post-validation runtime failures.
+    ss_fail, _, _ = _make_fake_vault(tmp_path, name="ss-report-fail", set_exit_code=1)
+    paseo_exe, _ = _make_fake_paseo(tmp_path, name="paseo-report-fail", exit_code=0)
+    fail_report_path = tmp_path / "fail-report.json"
+    m_fail = _write_manifest(
+        tmp_path,
+        {
+            "version": 1,
+            "task": "report-on-fail",
+            "secrets": [{"name": "TEST_SECRET"}],
+            "notify": {"agent_id": VALID_UUID, "on_failure": True},
+        },
+        name="report-fail.json",
+    )
+    entered_secret = "-".join(("fail", "report", "val", "4455"))
+    with pytest.raises(mod.StepError) as exc_fail:
+        mod.run_manifest(
+            m_fail,
+            mod.RunnerConfig(
+                sudo_secretspec_bin=str(ss_fail),
+                paseo_bin=str(paseo_exe),
+                report_json=fail_report_path,
+            ),
+            getpass_fn=lambda _p: entered_secret,
+        )
+    assert exc_fail.value.code == mod.EXIT_STORE
+    assert fail_report_path.is_file()
+    assert stat.S_IMODE(fail_report_path.stat().st_mode) == 0o600
+    raw_report = fail_report_path.read_text(encoding="utf-8")
+    assert entered_secret not in raw_report
+    report_obj = json.loads(raw_report)
+    assert report_obj["task"] == "report-on-fail"
+    assert report_obj["exit_code"] == mod.EXIT_STORE
+    assert report_obj["phase"] == "secrets"
+    assert report_obj["notified"] is True
+    assert report_obj["measurements"] == []
+
+    # Invalid manifest (EXIT_USAGE before execution) does NOT write --report-json.
+    unused_report = tmp_path / "unused-report.json"
+    bad_m = _write_manifest(tmp_path, {"version": 999, "task": "bad-ver"}, name="bad-ver.json")
+    with pytest.raises(mod.StepError) as exc_ver:
+        mod.run_manifest(bad_m, mod.RunnerConfig(report_json=unused_report))
+    assert exc_ver.value.code == mod.EXIT_USAGE
+    assert not unused_report.exists()
+
+
 
 

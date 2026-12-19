@@ -214,14 +214,17 @@ usage_30d = { claude_calls = 0, claude_sessions = 0, codex_calls = 0, codex_sess
 id = "hermes"
 transport = "local-http"
 url = "http://127.0.0.1:18790/mcp"
+# Keep in parity with config/ade.toml [lead_launch].hosts (pinned by tests/test_mcp_registry.py).
+hosts = ["bigmac"]
 owner = "launchd:com.djbclark.hermes-mcp-bridge"
 state = "shared-safe"
 auth = { kind = "none", keys = [], store = "none" }
+remote_auth = { kind = "bearer", keys = ["Authorization", "HERMES_MCP_TOKEN"], store = "sudo-secretspec" }
 capabilities = ["messaging", "telegram", "discord", "approvals"]
 expected = { codex = "user" }
 footprint_label = "shared"
 doc = "docs/mcp-servers.md#hermes-added-2026-08-23"
-notes = "Shared loopback bridge to Hermes messaging gateway and approval queue."
+notes = "Shared loopback bridge to Hermes messaging gateway and approval queue on the Hermes host (bigmac only); non-Hermes hosts omit it or connect over the site's Tailscale Funnel HTTPS route with HERMES_MCP_TOKEN from sudo-secretspec."
 
 [server.measured]
 measured_at = "2026-11-21"

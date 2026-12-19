@@ -19,6 +19,7 @@ import stat
 import subprocess
 import tempfile
 import time
+import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -37,6 +38,7 @@ WAKE_CLAMP_MAX_S = 300.0
 COORD_SOCK_TIMEOUT_S = 1.5
 COORD_WARN_THROTTLE_S = 300.0
 MAX_BEACON_BYTES = 32 * 1024
+MAX_ADE_UPDATE_BYTES = 2048
 
 DEFAULT_INTERACTIVE_PROFILE: dict[str, Any] = {
     "admit_per_core": 2.5,
@@ -949,6 +951,238 @@ def scan_warm_repos(
     return sorted(k for k, _ in top)
 
 
+_HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}\Z")
+_SAFE_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+_ISO_TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})\Z")
+_SECRET_VALUE_RE = re.compile(
+    r"(?:"
+    r"sk-[A-Za-z0-9_-]{8,}"
+    r"|gh[pousr]_[A-Za-z0-9]{12,}"
+    r"|github_pat_[A-Za-z0-9_]{12,}"
+    r"|AKIA[0-9A-Z]{16}"
+    r"|xox[baprs]-[A-Za-z0-9-]{10,}"
+    r"|AIza[0-9A-Za-z_-]{10,}"
+    r"|npm_[A-Za-z0-9]{16,}"
+    r"|pypi-[A-Za-z0-9_-]{16,}"
+    r"|-----BEGIN\s"
+    r"|eyJ[A-Za-z0-9_-]{8,}\.eyJ"
+    r"|(?i:\bbearer\s+\S+)"
+    r"|(?i:\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|secret|password|passwd|credential)\s*[:=]\s*\S+)"
+    r")"
+)
+_DROP_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"})
+_OPAQUE_TOKEN_RE = re.compile(r"^[A-Za-z0-9+/=]{44,}\Z")
+_PRIORITY_TOOLS: tuple[str, ...] = (
+    "claude", "codex", "pi", "agy", "graft", "cswap", "just", "aiuse", "hermes",
+)
+
+
+def _valid_hex_sha(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    return s.lower() if _HEX_SHA_RE.fullmatch(s) else None
+
+
+def _looks_like_secret(text: str) -> bool:
+    if _SECRET_VALUE_RE.search(text):
+        return True
+    for tok in text.split():
+        cleaned = tok.strip(",.;:()[]{}\"'")
+        if _OPAQUE_TOKEN_RE.fullmatch(cleaned):
+            has_alpha = any(c.isalpha() for c in cleaned)
+            has_digit = any(c.isdigit() for c in cleaned)
+            if has_alpha and has_digit:
+                return True
+    return False
+
+
+def _sanitize_update_str(raw: Any, *, max_len: int, redact_token: str | None = None) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    cleaned = " ".join(ch for ch in raw.splitlines()[0:1] if ch).strip() if "\n" in raw else raw.strip()
+    cleaned = re.sub(r"[\x00-\x1f\x7f-\x9f]+", " ", cleaned)
+    # Drop format/line-separator/private/surrogate characters (zero-width, bidi
+    # overrides, U+2028/2029) outright: they have no place in a version string, and
+    # this runs on the receiving side of a beacon too (ade-fleet status versions).
+    cleaned = "".join(ch for ch in cleaned if unicodedata.category(ch) not in _DROP_CATEGORIES)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if not cleaned:
+        return None
+    if _looks_like_secret(cleaned):
+        return redact_token
+    if len(cleaned) > max_len:
+        cleaned = cleaned[:max_len].rstrip()
+    return cleaned or None
+
+
+def _resolve_update_state_path(
+    home: Path | None = None,
+    state_path: Path | None = None,
+) -> Path:
+    if state_path is not None:
+        return Path(state_path)
+    env_dir = os.environ.get("ADE_UPDATE_AUTO_STATE_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser() / "update-auto.json"
+    base_home = Path.home() if home is None else Path(home)
+    return base_home / ".local" / "state" / "djbclark-ade" / "update-auto.json"
+
+
+def _ade_update_json_size(block: dict[str, Any]) -> int:
+    return len(json.dumps(block, sort_keys=True).encode("utf-8"))
+
+
+def build_ade_update_block(run_record: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Build a strictly allowlisted, secret-free, < 2 KiB ``ade_update`` beacon block.
+
+    Accepts either a full ``update-auto.json`` run record or a pre-shaped ``ade_update`` dict.
+    Never runs external probes and never copies arbitrary/unrecognized fields.
+    """
+    if not isinstance(run_record, dict):
+        return None
+
+    # Support full run records (with nested `ade_update` / `before` / `after`) and direct dicts.
+    nested = run_record.get("ade_update")
+    after = run_record.get("after")
+    before = run_record.get("before")
+    src = nested if isinstance(nested, dict) else (
+        after if isinstance(after, dict) else (
+            before if isinstance(before, dict) else run_record
+        )
+    )
+
+    ade_head = _valid_hex_sha(src.get("ade_head"))
+    if ade_head is None and isinstance(src.get("ade_checkout"), dict):
+        ade_head = _valid_hex_sha(src["ade_checkout"].get("head"))
+
+    ops_heads: dict[str, str] = {}
+    raw_ops = src.get("ops_heads")
+    if isinstance(raw_ops, dict):
+        for k in sorted(raw_ops):
+            if isinstance(k, str) and _SAFE_KEY_RE.fullmatch(k) and len(ops_heads) < 16:
+                sha = _valid_hex_sha(raw_ops[k])
+                if sha is not None:
+                    ops_heads[k] = sha
+    elif isinstance(src.get("ops_checkouts"), dict):
+        for k in sorted(src["ops_checkouts"]):
+            row = src["ops_checkouts"][k]
+            if isinstance(k, str) and _SAFE_KEY_RE.fullmatch(k) and isinstance(row, dict) and len(ops_heads) < 16:
+                sha = _valid_hex_sha(row.get("head"))
+                if sha is not None:
+                    ops_heads[k] = sha
+
+    raw_paseo = src.get("paseo") if isinstance(src.get("paseo"), dict) else {}
+    raw_store_match = raw_paseo.get("running_store_path_matches")
+    store_match = raw_store_match if isinstance(raw_store_match, bool) else None
+    paseo = {
+        "version": _sanitize_update_str(raw_paseo.get("version"), max_len=48),
+        "fork_build": _sanitize_update_str(raw_paseo.get("fork_build"), max_len=64),
+        "running_store_path_matches": store_match,
+    }
+
+    tools: dict[str, str] = {}
+    raw_tools = src.get("tools")
+    if isinstance(raw_tools, dict):
+        ordered_keys = [k for k in _PRIORITY_TOOLS if k in raw_tools] + [
+            k for k in sorted(raw_tools) if k not in _PRIORITY_TOOLS
+        ]
+        for k in ordered_keys:
+            if not isinstance(k, str) or not _SAFE_KEY_RE.fullmatch(k) or len(k) > 32:
+                continue
+            val = _sanitize_update_str(raw_tools[k], max_len=40)
+            if val is not None:
+                tools[k] = val
+            if len(tools) >= 24:
+                break
+
+    privileged: dict[str, dict[str, Any]] = {}
+    raw_priv = src.get("privileged")
+    if isinstance(raw_priv, dict):
+        for k in sorted(raw_priv):
+            if not isinstance(k, str) or not _SAFE_KEY_RE.fullmatch(k) or len(k) > 32:
+                continue
+            row = raw_priv[k]
+            if not isinstance(row, dict):
+                continue
+            raw_pin = row.get("pin_ok")
+            pin_ok = raw_pin if isinstance(raw_pin, bool) else None
+            ver = _sanitize_update_str(row.get("version"), max_len=48)
+            privileged[k] = {"version": ver, "pin_ok": pin_ok}
+            if len(privileged) >= 8:
+                break
+
+    raw_last = src.get("last_run")
+    if not isinstance(raw_last, dict):
+        raw_last = run_record.get("last_run") if isinstance(run_record.get("last_run"), dict) else {}
+    raw_ts = raw_last.get("ts") or run_record.get("updated_at")
+    ts_val = raw_ts.strip() if isinstance(raw_ts, str) and _ISO_TS_RE.fullmatch(raw_ts.strip()) else None
+    outcome_val = _sanitize_update_str(
+        raw_last.get("outcome") or run_record.get("status"),
+        max_len=32,
+    )
+    target_val = _valid_hex_sha(raw_last.get("target_commit") or run_record.get("target_commit"))
+    last_run = {
+        "ts": ts_val,
+        "outcome": outcome_val,
+        "target_commit": target_val,
+    }
+
+    raw_hold = src.get("hold") if "hold" in src else run_record.get("hold")
+    hold = _sanitize_update_str(raw_hold, max_len=120, redact_token="[redacted]")
+
+    block: dict[str, Any] = {
+        "ade_head": ade_head,
+        "ops_heads": ops_heads,
+        "paseo": paseo,
+        "tools": tools,
+        "privileged": privileged,
+        "last_run": last_run,
+        "hold": hold,
+    }
+
+    # Strictly enforce < 2 KiB (< MAX_ADE_UPDATE_BYTES) serialized JSON.
+    if _ade_update_json_size(block) >= MAX_ADE_UPDATE_BYTES:
+        if isinstance(block["hold"], str) and len(block["hold"]) > 60:
+            block["hold"] = block["hold"][:60].rstrip()
+    if _ade_update_json_size(block) >= MAX_ADE_UPDATE_BYTES:
+        if isinstance(block["ade_head"], str):
+            block["ade_head"] = block["ade_head"][:12]
+        if isinstance(block["last_run"].get("target_commit"), str):
+            block["last_run"]["target_commit"] = block["last_run"]["target_commit"][:12]
+        block["ops_heads"] = {k: v[:12] for k, v in block["ops_heads"].items()}
+    if _ade_update_json_size(block) >= MAX_ADE_UPDATE_BYTES:
+        # Drop non-priority tools first, then trim from the back until strictly under 2 KiB.
+        tool_keys = [k for k in _PRIORITY_TOOLS if k in block["tools"]] + [
+            k for k in sorted(block["tools"]) if k not in _PRIORITY_TOOLS
+        ]
+        while tool_keys and _ade_update_json_size(block) >= MAX_ADE_UPDATE_BYTES:
+            drop_k = tool_keys.pop()
+            block["tools"].pop(drop_k, None)
+    if _ade_update_json_size(block) >= MAX_ADE_UPDATE_BYTES:
+        ops_keys = sorted(block["ops_heads"])
+        while ops_keys and _ade_update_json_size(block) >= MAX_ADE_UPDATE_BYTES:
+            block["ops_heads"].pop(ops_keys.pop(), None)
+    if _ade_update_json_size(block) >= MAX_ADE_UPDATE_BYTES:
+        priv_keys = sorted(block["privileged"])
+        while priv_keys and _ade_update_json_size(block) >= MAX_ADE_UPDATE_BYTES:
+            block["privileged"].pop(priv_keys.pop(), None)
+
+    return block
+
+
+def read_ade_update_block(
+    home: Path | None = None,
+    *,
+    state_path: Path | None = None,
+) -> dict[str, Any] | None:
+    """Read local ``update-auto.json`` safely (no probes) and return the < 2 KiB ``ade_update`` block."""
+    raw = _load_json_safe(_resolve_update_state_path(home=home, state_path=state_path))
+    if raw is None:
+        return None
+    return build_ade_update_block(raw)
+
+
 def build_beacon(
     *,
     profile: dict[str, Any],
@@ -970,6 +1204,8 @@ def build_beacon(
     reserved_reservation_ids: list[str] | None = None,
     now_ts: float | None = None,
     home: Path | None = None,
+    ade_update: dict[str, Any] | None = None,
+    update_state_path: Path | None = None,
 ) -> dict[str, Any]:
     t = time.time() if now_ts is None else now_ts
     host_entry = profile.get("host_entry") or {}
@@ -1034,6 +1270,12 @@ def build_beacon(
         if isinstance(x, str) and x.strip()
     ][:32]
 
+    update_block = (
+        build_ade_update_block(ade_update)
+        if ade_update is not None
+        else read_ade_update_block(home=home, state_path=update_state_path)
+    )
+
     return {
         "schema_version": BEACON_SCHEMA_VERSION,
         "host": profile["host"],
@@ -1074,6 +1316,7 @@ def build_beacon(
         "mcp_profiles": list(catalog.get("mcp_profiles") or []),
         "provider_catalogs": dict(catalog.get("provider_catalogs") or {}),
         "warm_repos": warm_repos,
+        "ade_update": update_block,
         "admit_workers_ok": len(worker_refused) == 0,
         "admit_builds_ok": len(build_refused) == 0,
         "refused_reasons": all_refused,

@@ -1,14 +1,25 @@
 #!/usr/bin/env python3
-"""S4 ``update --auto``: observe-only by default; opt-in apply paths.
+"""S4 ``update --auto``: observe-only by default; opt-in apply and F2 inventory paths.
 
-    ade-update-auto [--repo PATH] [--json] [--apply-checkout] [--apply]
+    ade-update-auto [--repo PATH] [--json] [--inventory [--no-write-state] [--no-fetch]]
+                    [--apply-checkout] [--apply]
     ade-update --auto [--apply-checkout|--apply] …
 
-Always runs observe-only steps (``ade-update --check`` + ``ade-install keys``).
+With ``--inventory`` (fleet-auto-update F2, stage 1 read-only):
+- Collects read-only inventory for this host: ``djbclark-ade`` checkout and
+  ``ade-update --check --json``, extra primary ``~/ops`` checkouts, ``ade-sched
+  diff --json``, ``ade-install doctor --json``, Paseo daemon status and plugins,
+  Section A tool versions, privileged component versions (``--version`` only,
+  never secret values), and ``update-auto.hold`` status.
+- Atomically updates ``<state>/update-auto.json`` (mode 0600, preserving prior
+  apply ``last_run`` records) with a secret-free ``< 2 KiB`` ``ade_update``
+  summary for ``load-watch`` / ``ade-fleet status --versions`` unless
+  ``--no-write-state`` is passed. Always exits 0 (read-only observe).
 
-Without ``--apply-checkout`` / ``--apply`` (and without ``ADE_UPDATE_AUTO_APPLY=1``):
-exits 5 naming that this run was observe-only. Daily behind-check remains
-``ade-update-check`` / ``just update-check-install``.
+Without ``--inventory``, ``--apply-checkout``, or ``--apply`` (and without
+``ADE_UPDATE_AUTO_APPLY=1``): runs observe-only steps (``ade-update --check`` +
+``ade-install keys``) and exits 5 naming that this run was observe-only. Daily
+behind-check remains ``ade-update-check`` / ``just update-check-install``.
 
 With ``--apply-checkout`` / env: when ``--check`` reports behind (rc 10), runs
 bare ``ade-update`` for **this checkout only** (option 1). When already current
@@ -30,19 +41,47 @@ With ``--apply`` (options 2-3, operator ruling 2026-11-12): the scheduled apply.
   (``ADE_UPDATE_HERMES_PING`` overrides the tool path; a missing/failing ping
   tool is recorded, never raised).
 
+External binaries can be injected for tests via explicit env vars
+(``ADE_UPDATE_BIN``, ``ADE_INSTALL_BIN``, ``ADE_SCHED_BIN``, ``ADE_GIT_BIN``,
+``PASEO_CLI``, ``ADE_SYSTEMCTL_BIN``, ``ADE_UPDATE_TOOL_<NAME>_BIN``) without
+reordering PATH. These are TEST SEAMS (2026-12-18): whoever can set the scheduler
+environment already runs code as this user, so they add no privilege, but they
+are not an operator interface.
+
+``sudo-ask`` and ``sudo-secretspec`` are NEVER executed to learn a version
+(2026-12-18): ``sudo-ask --version`` would open a Touch ID approval dialog and
+``sudo-secretspec`` is the live privileged broker (AGENTS.md order 12). Their
+version comes from the install path (nix store, Homebrew keg) or is ``unknown``
+with the path, a short content hash and the mtime.
+
 This command never installs or loads a launchd/systemd/cron job; the daily
 check job stays check-only and no apply plist exists in this repository.
 """
 from __future__ import annotations
 
 import argparse
+import contextlib
+import errno
+import fcntl
+import hashlib
 import json
 import os
+import platform
+import re
+import shutil
+import socket
+import stat
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
+
+try:
+    import tomllib  # type: ignore[import-not-found]
+except ModuleNotFoundError:  # pragma: no cover - Python < 3.11 fallback
+    tomllib = None  # type: ignore[assignment]
 
 EXIT_OK = 0
 EXIT_USAGE = 2
@@ -56,18 +95,103 @@ DEFAULT_STATE_DIR = Path(
 )
 NOT_IMPLEMENTED = (
     "ade-update-auto: this run was observe-only (--check + keys). Pass "
-    "--apply (scheduled apply: mid-turn skip + durable deferral + dependency "
-    "update_argv + doctor retry + failure ping) or --apply-checkout "
-    "(or ADE_UPDATE_AUTO_APPLY=1) to ff-only update this checkout when behind; "
-    "daily check remains just update-check-install (never auto-applies)."
+    "--inventory (stage 1 read-only inventory), --apply (scheduled apply: "
+    "mid-turn skip + durable deferral + dependency update_argv + doctor retry "
+    "+ failure ping), or --apply-checkout (or ADE_UPDATE_AUTO_APPLY=1) to "
+    "ff-only update this checkout when behind; daily check remains just "
+    "update-check-install (never auto-applies)."
 )
 # Machine-wide live agents; statuses that mean an agent is mid-turn.
 PASEO_LS = ("ls", "-g", "--background", "--json")
 MID_TURN_STATUSES = ("running", "initializing")
+SECTION_A_TOOLS: tuple[str, ...] = (
+    "claude", "codex", "pi", "agy", "graft", "cswap", "just", "aiuse", "hermes",
+)
+PRIVILEGED_COMPONENTS: tuple[str, ...] = ("sudo-secretspec", "sudo-ask")
+DEFAULT_OPS_CHECKOUT_NAMES: tuple[str, ...] = (
+    "site-public-djbclark",
+    "site-private-djbclark",
+    "stayturgid",
+)
+_HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}\Z")
+_SEMVER_RE = re.compile(r"(?<![A-Za-z0-9.])v?(\d+\.\d+(?:\.\d+)?(?:[-+][A-Za-z0-9._-]+)?)")
+_NIX_STORE_RE = re.compile(r"/nix/store/[a-z0-9]{32}-[^\s;\"'/]+")
 
 
 def _here() -> Path:
-    return Path(__file__).resolve().parent
+    file_path = globals().get("__file__")
+    if isinstance(file_path, str) and file_path:
+        return Path(file_path).resolve().parent
+    loader = globals().get("__loader__")
+    loader_path = getattr(loader, "path", None)
+    if isinstance(loader_path, str) and loader_path:
+        return Path(loader_path).resolve().parent
+    return Path.cwd() / "bin"
+
+
+def _default_state_dir() -> Path:
+    env = (os.environ.get("ADE_UPDATE_AUTO_STATE_DIR") or "").strip()
+    if env:
+        return Path(env).expanduser()
+    return Path.home() / ".local" / "state" / "djbclark-ade"
+
+
+def _default_hold_file() -> Path:
+    env = (os.environ.get("ADE_UPDATE_AUTO_HOLD_FILE") or "").strip()
+    if env:
+        return Path(env).expanduser()
+    return Path.home() / ".config" / "ade" / "update-auto.hold"
+
+
+def _default_ops_dir() -> Path:
+    env = (os.environ.get("ADE_UPDATE_OPS_DIR") or "").strip()
+    if env:
+        return Path(env).expanduser()
+    return Path.home() / "ops"
+
+
+def _canonical_repo() -> Path:
+    """Resolve the trusted canonical djbclark-ade checkout (never self-locates).
+
+    Matches ``bin/ade-update`` ``canonical_repo()``: checks explicit
+    ``ADE_UPDATE_CANONICAL_REPO`` (test seam), then ``ade_ops_paths.ade_dev_checkout(self_locate=False)``
+    (``$ADE_DEV_CHECKOUT`` > ``$ADE_ROOT`` > ``$SKILL_EVERYWHERE_ADE`` parent > ``~/src/djbclark-ade``).
+    """
+    explicit = (os.environ.get("ADE_UPDATE_CANONICAL_REPO") or "").strip()
+    if explicit:
+        return Path(explicit).expanduser().resolve()
+    here_str = str(_here())
+    if here_str not in sys.path:
+        sys.path.insert(0, here_str)
+    try:
+        import ade_ops_paths as _ade_paths  # noqa: PLC0415
+
+        return _ade_paths.ade_dev_checkout(self_locate=False).resolve()
+    except Exception:  # noqa: BLE001 — fallback when ade_ops_paths unavailable
+        pass
+    ade = (os.environ.get("SKILL_EVERYWHERE_ADE") or "").strip()
+    home = Path(os.path.expanduser(ade)).parent if ade else Path(os.path.expanduser(DEFAULT_REPO))
+    return home.resolve()
+
+
+def _is_canonical_repo(repo: Path, canonical_repo: Path | None = None) -> bool:
+    try:
+        target = canonical_repo.expanduser().resolve() if canonical_repo is not None else _canonical_repo()
+        return repo.expanduser().resolve() == target
+    except OSError:
+        return False
+
+
+def _env_bin(env_var: str, default: str) -> str:
+    val = (os.environ.get(env_var) or "").strip()
+    return val if val else default
+
+
+def _tool_bin(name: str, overrides: dict[str, str] | None = None) -> str:
+    if overrides and name in overrides and overrides[name]:
+        return str(overrides[name])
+    env_key = "ADE_UPDATE_TOOL_" + re.sub(r"[^A-Za-z0-9]+", "_", name).upper() + "_BIN"
+    return _env_bin(env_key, name)
 
 
 def _env_apply() -> bool:
@@ -75,7 +199,7 @@ def _env_apply() -> bool:
     return v in ("1", "true", "yes", "on")
 
 
-def _cli_env() -> dict:
+def _cli_env() -> dict[str, str]:
     """Environment for a `paseo` call: PASEO_AGENT_ID unset so the daemon does
     not wrap a send as agent-to-agent text (same pattern as load-watch)."""
     return {k: v for k, v in os.environ.items() if k not in ("PASEO_AGENT_ID", "PASEO_AGENT_CWD")}
@@ -132,14 +256,77 @@ def _hermes_ping(msg: str, tool: str | None = None) -> dict[str, Any]:
     return {"tool": path, "rc": r.returncode}
 
 
+def _read_safe_text(path: Path, *, max_bytes: int = 256 * 1024) -> str | None:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        if st.st_uid != os.getuid():
+            return None
+        if st.st_mode & 0o022:
+            return None
+        if st.st_size > max_bytes:
+            return None
+        chunks: list[bytes] = []
+        remaining = max_bytes
+        while remaining > 0:
+            chunk = os.read(fd, min(65536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks).decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def _read_existing_state(path: Path) -> dict[str, Any] | None:
+    raw = _read_safe_text(path)
+    if raw is None:
+        return None
+    try:
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else None
+    except ValueError:
+        return None
+
+
+def _ensure_state_dir(parent: Path) -> None:
+    """Create ``parent`` if missing; chmod 0700 only a directory this tool owns.
+
+    The default state dir is the tool's own, so it is chmodded; a caller-supplied
+    ``--state-path`` parent is chmodded only when this call created it, never when it
+    already existed (it may be the caller's home or a shared directory).
+    """
+    try:
+        is_default = parent.expanduser().resolve() == _default_state_dir().expanduser().resolve()
+    except OSError:
+        is_default = False
+    created = not parent.exists()
+    parent.mkdir(parents=True, exist_ok=True)
+    if is_default or created:
+        try:
+            os.chmod(parent, 0o700)
+        except OSError:
+            pass
+
+
 def _write_state(path: Path, payload: dict[str, Any]) -> None:
-    """Atomic durable record: deferrals and the applying intent land on disk
-    before any write, so an interrupted run leaves its state readable."""
-    path.parent.mkdir(parents=True, exist_ok=True)
+    """Atomic durable record (mode 0600): deferrals, intent, and inventory land
+    on disk atomically so an interrupted run leaves its state readable."""
+    _ensure_state_dir(path.parent)
     text = json.dumps(payload, indent=2, sort_keys=True) + "\n"
     fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", dir=str(path.parent))
     tmp = Path(tmp_name)
     try:
+        os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(text)
             fh.flush()
@@ -151,16 +338,869 @@ def _write_state(path: Path, payload: dict[str, Any]) -> None:
         raise
 
 
-def _now() -> str:
-    import time
+class StateLockTimeout(RuntimeError):
+    """The update-auto.json lock stayed held past the caller's wait budget."""
 
+
+@contextlib.contextmanager
+def _state_lock(path: Path, *, timeout: float = 30.0):
+    """Exclusive flock on a sibling ``<state>.lock`` (never the record itself, which
+    is replaced atomically). Polls so a stuck holder costs ``timeout`` seconds, not a hang."""
+    _ensure_state_dir(path.parent)
+    lock_path = path.with_name(path.name + ".lock")
+    fd = os.open(
+        str(lock_path),
+        os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+        0o600,
+    )
+    try:
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as exc:
+                if exc.errno not in (errno.EAGAIN, errno.EACCES):
+                    raise
+                if time.monotonic() >= deadline:
+                    raise StateLockTimeout(f"{lock_path} held by another run") from exc
+                time.sleep(0.05)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def _update_state(
+    path: Path,
+    mutate: Any,
+    *,
+    lock_timeout: float = 30.0,
+) -> dict[str, Any] | None:
+    """Locked read-modify-write: re-read the record under the lock, let
+    ``mutate(existing_or_None)`` return the new payload (or None to skip the write),
+    then write it atomically. Concurrent runs serialize instead of overwriting each
+    other with a stale copy."""
+    with _state_lock(path, timeout=lock_timeout):
+        payload = mutate(_read_existing_state(path))
+        if payload is not None:
+            _write_state(path, payload)
+        return payload
+
+
+def _now() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
-def _run(argv: list[str], *, timeout: int = 600) -> subprocess.CompletedProcess[str]:
+def _run(
+    argv: list[str],
+    *,
+    timeout: int = 600,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(  # noqa: S603 — argv list only
-        argv, capture_output=True, text=True, check=False, timeout=timeout,
+        argv, capture_output=True, text=True, check=False, timeout=timeout, env=env,
     )
+
+
+def _run_safe(
+    run: Any,
+    argv: list[str],
+    *,
+    timeout: int = 30,
+    env: dict[str, str] | None = None,
+) -> tuple[subprocess.CompletedProcess[str] | None, str | None]:
+    try:
+        if env is not None:
+            try:
+                return run(argv, timeout=timeout, env=env), None
+            except TypeError:
+                return run(argv, timeout=timeout), None
+        return run(argv, timeout=timeout), None
+    except FileNotFoundError:
+        return None, f"missing: {argv[0]}"
+    except subprocess.TimeoutExpired:
+        return None, f"timed out after {timeout}s"
+    except OSError as exc:
+        return None, f"exec failed ({exc.__class__.__name__})"
+
+
+def _load_build_ade_update_block() -> Any:
+    here_str = str(_here())
+    if here_str not in sys.path:
+        sys.path.insert(0, here_str)
+    import load_watch_fleet as lwf  # noqa: PLC0415
+
+    return lwf.build_ade_update_block
+
+
+def _extract_version(text: str) -> str | None:
+    if not text:
+        return None
+    first_lines = [ln.strip() for ln in text.splitlines() if ln.strip()][:3]
+    joined = " ".join(first_lines)
+    m = _SEMVER_RE.search(joined)
+    if m:
+        return m.group(1)[:40]
+    if first_lines:
+        token = re.sub(r"[\x00-\x1f\x7f]+", " ", first_lines[0]).strip()
+        if token:
+            return token[:40]
+    return None
+
+
+def _read_hold_file(hold_file: Path) -> str | None:
+    text = _read_safe_text(hold_file, max_bytes=4096)
+    if text is None:
+        return None
+    for line in text.splitlines():
+        cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", line).strip()
+        if cleaned:
+            return cleaned[:120]
+    return "held"
+
+
+def _git_inspect_checkout(
+    path: Path,
+    *,
+    git_bin: str,
+    run: Any,
+    fetch: bool = False,
+) -> dict[str, Any]:
+    """Inspect a git checkout's head/branch/upstream/ahead/behind/dirty state.
+
+    When ``fetch=True`` and an upstream tracking branch is configured, runs
+    ``git fetch --quiet -- <remote>`` first so remote-tracking refs are current
+    (never modifies the working tree, index, or local branches); fetch failures
+    are reported as ``state="error"`` rather than ``"current"``.
+    """
+    base: dict[str, Any] = {
+        "path": str(path),
+        "present": False,
+        "head": None,
+        "branch": None,
+        "upstream": None,
+        "fetched": None,
+        "behind": None,
+        "ahead": None,
+        "dirty_count": None,
+        "state": "missing",
+    }
+    if not path.is_dir():
+        return base
+    if not (path / ".git").exists():
+        base["state"] = "not_git"
+        return base
+    base["present"] = True
+
+    def _git(*args: str, timeout: int = 15, no_locks: bool = True) -> tuple[subprocess.CompletedProcess[str] | None, str | None]:
+        prefix = [git_bin, "--no-optional-locks", "-c", "core.fsmonitor=false"] if no_locks else [git_bin, "-c", "core.fsmonitor=false"]
+        return _run_safe(
+            run,
+            [*prefix, "-C", str(path), *args],
+            timeout=timeout,
+        )
+
+    r_head, err = _git("rev-parse", "HEAD")
+    if err or r_head is None or r_head.returncode != 0:
+        base["state"] = "error"
+        base["error"] = err or (r_head.stderr.strip()[:120] if r_head else "rev-parse failed")
+        return base
+    head_s = (r_head.stdout or "").strip()
+    if _HEX_SHA_RE.fullmatch(head_s):
+        base["head"] = head_s.lower()
+
+    r_br, _ = _git("rev-parse", "--abbrev-ref", "HEAD")
+    branch = (r_br.stdout or "").strip() if r_br and r_br.returncode == 0 else None
+    base["branch"] = branch
+
+    r_st, _ = _git("status", "--porcelain")
+    if r_st and r_st.returncode == 0:
+        base["dirty_count"] = sum(1 for ln in r_st.stdout.splitlines() if ln.strip())
+
+    if branch == "HEAD":
+        base["state"] = "detached"
+        return base
+
+    r_up, _ = _git("rev-parse", "--abbrev-ref", "@{u}")
+    if not r_up or r_up.returncode != 0 or not (r_up.stdout or "").strip():
+        base["state"] = "no_upstream"
+        return base
+    upstream = r_up.stdout.strip()
+    base["upstream"] = upstream
+
+    if fetch:
+        remote = ""
+        if branch:
+            r_rem, _ = _git("config", "--get", f"branch.{branch}.remote")
+            if r_rem and r_rem.returncode == 0:
+                remote = (r_rem.stdout or "").strip()
+        if not remote and "/" in upstream:
+            remote = upstream.split("/", 1)[0].strip()
+        if not remote or remote.startswith("-") or any(ch.isspace() for ch in remote):
+            base["fetched"] = False
+            base["state"] = "error"
+            base["error"] = f"git fetch failed: invalid remote for upstream {upstream}"
+            return base
+        r_fetch, f_err = _git("fetch", "--quiet", "--", remote, timeout=60, no_locks=False)
+        if f_err or r_fetch is None or r_fetch.returncode != 0:
+            detail = f_err or (
+                " ".join((r_fetch.stderr or r_fetch.stdout or "").split())[:120]
+                if r_fetch
+                else "fetch failed"
+            )
+            base["fetched"] = False
+            base["state"] = "error"
+            base["error"] = f"git fetch {remote} failed: {detail}"
+            return base
+        base["fetched"] = True
+
+    r_cnt, _ = _git("rev-list", "--left-right", "--count", "HEAD...@{u}")
+    if r_cnt and r_cnt.returncode == 0:
+        parts = (r_cnt.stdout or "").strip().split()
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            ahead, behind = int(parts[0]), int(parts[1])
+            base["ahead"] = ahead
+            base["behind"] = behind
+            if ahead and behind:
+                base["state"] = "diverged"
+            elif behind:
+                base["state"] = "behind"
+            elif ahead:
+                base["state"] = "ahead"
+            else:
+                base["state"] = "current"
+            return base
+    base["state"] = "error"
+    return base
+
+
+def _discover_ops_checkouts(
+    repo: Path,
+    ops_dir: Path,
+    *,
+    allow_repo_config: bool = False,
+) -> list[tuple[str, Path]]:
+    """Return [(name, path), ...] for extra primary checkouts (canonical config [update_auto] or defaults)."""
+    configured: list[tuple[str, Path]] = []
+    toml_path = repo / "config" / "ade.toml"
+    if allow_repo_config and tomllib is not None and toml_path.is_file():
+        raw = _read_safe_text(toml_path, max_bytes=512 * 1024)
+        if raw is not None:
+            try:
+                cfg = tomllib.loads(raw)
+            except ValueError:
+                cfg = {}
+            ua = cfg.get("update_auto") if isinstance(cfg, dict) else None
+            rows = ua.get("checkouts") if isinstance(ua, dict) else None
+            if isinstance(rows, list):
+                repo_resolved = repo.resolve()
+                for entry in rows:
+                    name = ""
+                    cpath: Path | None = None
+                    if isinstance(entry, str) and entry.strip():
+                        cpath = Path(entry.strip()).expanduser()
+                        name = cpath.name
+                    elif isinstance(entry, dict) and isinstance(entry.get("path"), str):
+                        cpath = Path(entry["path"].strip()).expanduser()
+                        name = str(entry.get("name") or cpath.name).strip()
+                    if cpath is None or not name:
+                        continue
+                    try:
+                        if cpath.resolve() == repo_resolved:
+                            continue
+                    except OSError:
+                        pass
+                    configured.append((name, cpath))
+    if configured:
+        return configured
+    return [(name, ops_dir / name) for name in DEFAULT_OPS_CHECKOUT_NAMES]
+
+
+def _probe_ade_update_check(repo: Path, *, update_bin: Path, run: Any) -> dict[str, Any]:
+    if not update_bin.is_file():
+        return {"rc": None, "error": f"missing: {update_bin}"}
+    r, err = _run_safe(
+        run,
+        [str(update_bin), "--check", "--json", "--repo", str(repo)],
+        timeout=120,
+    )
+    if err or r is None:
+        return {"rc": None, "error": err or "failed"}
+    out: dict[str, Any] = {"rc": r.returncode}
+    try:
+        data = json.loads(r.stdout or "")
+    except ValueError:
+        data = None
+    if isinstance(data, dict):
+        for key in (
+            "repo_state", "behind", "ahead", "blocked_by",
+            "head_before", "upstream_head", "plugin_fingerprint",
+        ):
+            if key in data:
+                out[key] = data[key]
+    elif r.returncode not in (0, 10):
+        out["error"] = " ".join((r.stderr or r.stdout or "").split())[:160] or f"exit {r.returncode}"
+    return out
+
+
+def _probe_sched_diff(repo: Path, *, sched_bin: Path, run: Any) -> dict[str, Any]:
+    if not sched_bin.is_file():
+        return {"rc": None, "ok": None, "error": f"missing: {sched_bin}"}
+    r, err = _run_safe(
+        run,
+        [str(sched_bin), "diff", "--json", "--root", str(repo)],
+        timeout=30,
+    )
+    if err or r is None:
+        return {"rc": None, "ok": None, "error": err or "failed"}
+    try:
+        data = json.loads(r.stdout or "")
+    except ValueError:
+        data = None
+    if isinstance(data, dict):
+        drift = data.get("drift") if isinstance(data.get("drift"), list) else []
+        live = data.get("live") if isinstance(data.get("live"), list) else []
+        fail_count = sum(1 for row in drift if isinstance(row, dict) and row.get("fail"))
+        return {
+            "rc": r.returncode,
+            "ok": bool(data.get("ok")) if isinstance(data.get("ok"), bool) else (r.returncode == 0),
+            "backend": data.get("backend"),
+            "live_count": len(live),
+            "drift_count": len(drift),
+            "fail_count": fail_count,
+        }
+    return {
+        "rc": r.returncode,
+        "ok": None,
+        "error": " ".join((r.stderr or r.stdout or "").split())[:160] or f"exit {r.returncode}",
+    }
+
+
+def _probe_install_doctor(repo: Path, *, install_bin: Path, run: Any) -> dict[str, Any]:
+    if not install_bin.is_file():
+        return {"rc": None, "ok": None, "error": f"missing: {install_bin}"}
+    r, err = _run_safe(
+        run,
+        [str(install_bin), "doctor", "--json", "--root", str(repo)],
+        timeout=60,
+    )
+    if err or r is None:
+        return {"rc": None, "ok": None, "error": err or "failed"}
+    try:
+        data = json.loads(r.stdout or "")
+    except ValueError:
+        data = None
+    if isinstance(data, dict):
+        obs = data.get("observations") if isinstance(data.get("observations"), list) else []
+        failed_ids = [
+            str(o.get("id"))
+            for o in obs
+            if isinstance(o, dict) and o.get("status") not in ("ok", "pass", "present", "skipped") and o.get("id")
+        ][:20]
+        return {
+            "rc": r.returncode,
+            "ok": bool(data.get("ok")) if isinstance(data.get("ok"), bool) else (r.returncode == 0),
+            "observation_count": len(obs),
+            "failed_ids": failed_ids,
+        }
+    return {
+        "rc": r.returncode,
+        "ok": None,
+        "error": " ".join((r.stderr or r.stdout or "").split())[:160] or f"exit {r.returncode}",
+    }
+
+
+def _check_paseo_store_path_linux(*, systemctl_bin: str, run: Any) -> bool | None:
+    """On NixOS Linux, compare running paseo.service store path against unit ExecStart."""
+    if platform.system().lower() != "linux":
+        return None
+    r, err = _run_safe(
+        run,
+        [systemctl_bin, "show", "-p", "ExecStart", "-p", "MainPID", "paseo.service"],
+        timeout=5,
+    )
+    if err or r is None or r.returncode != 0:
+        return None
+    exec_line = ""
+    main_pid = 0
+    for line in (r.stdout or "").splitlines():
+        if line.startswith("ExecStart="):
+            exec_line = line[len("ExecStart="):]
+        elif line.startswith("MainPID="):
+            val = line[len("MainPID="):].strip()
+            if val.isdigit():
+                main_pid = int(val)
+    m_unit = _NIX_STORE_RE.search(exec_line)
+    if not m_unit or main_pid <= 0:
+        return None
+    unit_store_path = m_unit.group(0)
+    running_paths: list[str] = []
+    try:
+        exe_real = os.readlink(f"/proc/{main_pid}/exe")
+        running_paths.extend(_NIX_STORE_RE.findall(exe_real))
+    except OSError:
+        pass
+    try:
+        cmdline_raw = Path(f"/proc/{main_pid}/cmdline").read_bytes().decode("utf-8", errors="replace")
+        running_paths.extend(_NIX_STORE_RE.findall(cmdline_raw.replace("\x00", " ")))
+    except OSError:
+        pass
+    if not running_paths:
+        return None
+    return unit_store_path in running_paths
+
+
+def _probe_paseo(
+    *,
+    paseo_bin: str,
+    systemctl_bin: str,
+    run: Any,
+    store_path_check: Any = None,
+) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "reachable": False,
+        "server_id": None,
+        "version": None,
+        "fork_build": None,
+        "running_store_path_matches": None,
+        "plugins": [],
+    }
+    env = _cli_env()
+    r, err = _run_safe(run, [paseo_bin, "daemon", "status", "--json"], timeout=10, env=env)
+    if err or r is None or r.returncode != 0:
+        out["error"] = err or (" ".join((r.stderr or r.stdout or "").split())[:120] if r else "unavailable")
+    else:
+        try:
+            data = json.loads(r.stdout or "")
+        except ValueError:
+            data = None
+        if isinstance(data, dict):
+            out["reachable"] = True
+            sid = data.get("serverId") or data.get("server_id")
+            ver = data.get("daemonVersion") or data.get("version")
+            fb = data.get("forkBuild") or data.get("fork_build")
+            out["server_id"] = str(sid).strip() if isinstance(sid, str) and sid.strip() else None
+            out["version"] = str(ver).strip()[:48] if isinstance(ver, str) and ver.strip() else None
+            out["fork_build"] = str(fb).strip()[:64] if isinstance(fb, str) and fb.strip() else None
+        else:
+            out["error"] = "paseo daemon status printed non-object JSON"
+
+    r_pl, err_pl = _run_safe(run, [paseo_bin, "plugin", "ls", "--json"], timeout=10, env=env)
+    if not err_pl and r_pl is not None and r_pl.returncode == 0:
+        try:
+            prows = json.loads(r_pl.stdout or "")
+        except ValueError:
+            prows = None
+        if isinstance(prows, list):
+            names: list[str] = []
+            for row in prows:
+                if isinstance(row, dict):
+                    name = row.get("name") or row.get("id")
+                    enabled = row.get("enabled")
+                    status = str(row.get("status") or "").lower()
+                    if isinstance(name, str) and name.strip():
+                        if enabled is False and status != "running":
+                            continue
+                        names.append(name.strip())
+                elif isinstance(row, str) and row.strip():
+                    names.append(row.strip())
+            out["plugins"] = sorted(set(names))[:64]
+
+    if store_path_check is not None:
+        res = store_path_check()
+        out["running_store_path_matches"] = res if isinstance(res, bool) else None
+    else:
+        out["running_store_path_matches"] = _check_paseo_store_path_linux(
+            systemctl_bin=systemctl_bin, run=run,
+        )
+    return out
+
+
+def _probe_tool_version(binary: str, *, run: Any) -> str | None:
+    r, err = _run_safe(run, [binary, "--version"], timeout=5)
+    if err or r is None or r.returncode != 0:
+        return None
+    return _extract_version((r.stdout or "").strip() or (r.stderr or "").strip())
+
+
+_CELLAR_RE = re.compile(r"/Cellar/(?P<formula>[^/]+)/(?P<ver>[^/]+)/")
+_HASH_MAX_BYTES = 64 * 1024 * 1024
+
+
+def _which_static(binary: str) -> str | None:
+    """Resolve ``binary`` to a file path WITHOUT executing it (PATH lookup only)."""
+    if "/" in binary:
+        return binary if os.path.isfile(binary) else None
+    return shutil.which(binary)
+
+
+def _version_from_install_path(name: str, real: str) -> str | None:
+    """Version embedded in a package path (nix store output or Homebrew keg), else None."""
+    m = re.search(r"/nix/store/[a-z0-9]{32}-(?P<pname>[^/]+)/", real)
+    if m:
+        pname = m.group("pname")
+        prefix = name + "-"
+        if pname.startswith(prefix) and len(pname) > len(prefix):
+            return pname[len(prefix):][:48]
+    m = _CELLAR_RE.search(real)
+    if m and m.group("formula") == name:
+        return m.group("ver")[:48]
+    return None
+
+
+def _probe_privileged_component(name: str, binary: str) -> dict[str, Any]:
+    """Version of a privileged component WITHOUT ever executing it.
+
+    ``sudo-ask`` has no ``--version`` (any other argument opens a Touch ID approval
+    dialog) and ``sudo-secretspec`` is the live privileged broker (AGENTS.md order 12),
+    so neither is run to learn a version. The version comes from the resolved install
+    path (nix store output, Homebrew keg); otherwise it is ``unknown`` and the row
+    carries the path, a short content hash and the mtime so drift is still visible.
+    """
+    row: dict[str, Any] = {"version": None, "pin_ok": None}
+    found = _which_static(binary)
+    if found is None:
+        return row
+    try:
+        real = os.path.realpath(found)
+    except OSError:
+        real = found
+    row["path"] = real
+    ver = _version_from_install_path(name, real)
+    row["version"] = ver if ver else "unknown"
+    try:
+        st = os.stat(real)
+        row["mtime"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(st.st_mtime))
+        if ver is None and stat.S_ISREG(st.st_mode) and st.st_size <= _HASH_MAX_BYTES:
+            h = hashlib.sha256()
+            with open(real, "rb") as fh:
+                for chunk in iter(lambda: fh.read(65536), b""):
+                    h.update(chunk)
+            row["sha256"] = h.hexdigest()[:16]
+    except OSError:
+        pass
+    return row
+
+
+def _inventory_last_run(existing_state: dict[str, Any] | None, ts: str) -> dict[str, Any]:
+    """Preserve a prior apply ``last_run``; otherwise record this inventory observation."""
+    prev_last = existing_state.get("last_run") if isinstance(existing_state, dict) else None
+    prev_outcome = prev_last.get("outcome") if isinstance(prev_last, dict) else None
+    if isinstance(prev_last, dict) and prev_outcome and prev_outcome not in ("inventory", "observed"):
+        return {
+            "ts": prev_last.get("ts"),
+            "outcome": prev_outcome,
+            "target_commit": prev_last.get("target_commit"),
+        }
+    if isinstance(existing_state, dict) and existing_state.get("status") not in (None, "", "inventory"):
+        return {
+            "ts": existing_state.get("updated_at"),
+            "outcome": existing_state.get("status"),
+            "target_commit": existing_state.get("target_commit"),
+        }
+    return {"ts": ts, "outcome": "inventory", "target_commit": None}
+
+
+def collect_inventory(
+    *,
+    repo: Path,
+    run: Any = _run,
+    update_bin: Path | None = None,
+    install_bin: Path | None = None,
+    sched_bin: Path | None = None,
+    git_bin: str | None = None,
+    paseo_bin: str | None = None,
+    systemctl_bin: str | None = None,
+    ops_dir: Path | None = None,
+    hold_file: Path | None = None,
+    tool_bins: dict[str, str] | None = None,
+    store_path_check: Any = None,
+    host_name: str | None = None,
+    existing_state: dict[str, Any] | None = None,
+    fetch: bool = True,
+    canonical_repo: Path | None = None,
+) -> dict[str, Any]:
+    """Run stage 1 (observe) read-only inventory for this host.
+
+    Refreshes remote-tracking refs via ``git fetch`` on extra primary checkouts
+    when ``fetch=True`` (never modifies working trees, local branches, links,
+    jobs, or packages, and never reads secret values). Config-executing probes
+    (``ade-install doctor``, ``ade-sched diff``, and ``config/ade.toml`` reads)
+    run ONLY when ``repo`` matches the canonical checkout.
+    """
+    ts = _now()
+    upd = update_bin or Path(_env_bin("ADE_UPDATE_BIN", str(_here() / "ade-update")))
+    inst = install_bin or Path(_env_bin("ADE_INSTALL_BIN", str(_here() / "ade-install")))
+    sched = sched_bin or Path(_env_bin("ADE_SCHED_BIN", str(_here() / "ade-sched")))
+    git = git_bin or _env_bin("ADE_GIT_BIN", "git")
+    paseo = paseo_bin or _env_bin("PASEO_CLI", "paseo")
+    sctl = systemctl_bin or _env_bin("ADE_SYSTEMCTL_BIN", "systemctl")
+    ops_base = ops_dir or _default_ops_dir()
+    hold_path = hold_file or _default_hold_file()
+    is_canonical = _is_canonical_repo(repo, canonical_repo)
+
+    hname = host_name or (os.environ.get("LW_HOST_NAME") or "").strip() or socket.gethostname().split(".")[0]
+    os_name = "macos" if platform.system().lower() == "darwin" else platform.system().lower()
+
+    ade_git = _git_inspect_checkout(repo, git_bin=git, run=run, fetch=False)
+    ade_check = _probe_ade_update_check(repo, update_bin=upd, run=run)
+    ade_head = ade_git.get("head") or (
+        str(ade_check["head_before"]).lower()
+        if isinstance(ade_check.get("head_before"), str)
+        and _HEX_SHA_RE.fullmatch(ade_check["head_before"].strip())
+        else None
+    )
+
+    ops_checkouts: dict[str, dict[str, Any]] = {}
+    ops_heads: dict[str, str] = {}
+    for name, cpath in _discover_ops_checkouts(repo, ops_base, allow_repo_config=is_canonical):
+        info = _git_inspect_checkout(cpath, git_bin=git, run=run, fetch=fetch)
+        ops_checkouts[name] = info
+        if isinstance(info.get("head"), str):
+            ops_heads[name] = info["head"]
+
+    if is_canonical:
+        jobs = _probe_sched_diff(repo, sched_bin=sched, run=run)
+        doctor = _probe_install_doctor(repo, install_bin=inst, run=run)
+    else:
+        jobs = {
+            "rc": None,
+            "ok": None,
+            "status": "skipped_non_canonical_repo",
+            "error": "skipped ade-sched diff: --repo is not the canonical checkout",
+        }
+        doctor = {
+            "rc": None,
+            "ok": None,
+            "status": "skipped_non_canonical_repo",
+            "error": "skipped ade-install doctor: --repo is not the canonical checkout",
+        }
+    paseo_info = _probe_paseo(
+        paseo_bin=paseo,
+        systemctl_bin=sctl,
+        run=run,
+        store_path_check=store_path_check,
+    )
+
+    tools: dict[str, str | None] = {}
+    compact_tools: dict[str, str] = {}
+    for tname in SECTION_A_TOOLS:
+        ver = _probe_tool_version(_tool_bin(tname, tool_bins), run=run)
+        tools[tname] = ver
+        if ver is not None:
+            compact_tools[tname] = ver
+
+    privileged: dict[str, dict[str, Any]] = {}
+    for cname in PRIVILEGED_COMPONENTS:
+        privileged[cname] = _probe_privileged_component(cname, _tool_bin(cname, tool_bins))
+
+    hold = _read_hold_file(hold_path)
+
+    last_run = _inventory_last_run(existing_state, ts)
+
+    raw_beacon_summary = {
+        "ade_head": ade_head,
+        "ops_heads": ops_heads,
+        "paseo": {
+            "version": paseo_info.get("version"),
+            "fork_build": paseo_info.get("fork_build"),
+            "running_store_path_matches": paseo_info.get("running_store_path_matches"),
+        },
+        "tools": compact_tools,
+        "privileged": privileged,
+        "last_run": last_run,
+        "hold": hold,
+    }
+    build_block = _load_build_ade_update_block()
+    ade_update_block = build_block(raw_beacon_summary)
+
+    return {
+        "schema_version": 1,
+        "stage": "observe",
+        "read_only": True,
+        "canonical_repo": is_canonical,
+        "ts": ts,
+        "host": hname,
+        "os": os_name,
+        "arch": platform.machine().lower(),
+        "repo": str(repo),
+        "ade_head": ade_head,
+        "ade_checkout": ade_git,
+        "ade_update_check": ade_check,
+        "ops_checkouts": ops_checkouts,
+        "ops_heads": ops_heads,
+        "jobs": jobs,
+        "doctor": doctor,
+        "paseo": paseo_info,
+        "tools": tools,
+        "privileged": privileged,
+        "hold": hold,
+        "last_run": last_run,
+        "ade_update": ade_update_block,
+    }
+
+
+def _observe_post_apply_versions(
+    *,
+    repo: Path,
+    run: Any = _run,
+    ops_dir: Path | None = None,
+    hold_file: Path | None = None,
+) -> dict[str, Any]:
+    """Lightweight local (no-fetch) version snapshot taken after --apply mutates checkout/deps."""
+    git = _env_bin("ADE_GIT_BIN", "git")
+    paseo = _env_bin("PASEO_CLI", "paseo")
+    sctl = _env_bin("ADE_SYSTEMCTL_BIN", "systemctl")
+    ops_base = ops_dir or _default_ops_dir()
+    hold_path = hold_file or _default_hold_file()
+    is_canonical = _is_canonical_repo(repo)
+
+    ade_git = _git_inspect_checkout(repo, git_bin=git, run=run, fetch=False)
+    ade_head = ade_git.get("head")
+
+    ops_heads: dict[str, str] = {}
+    for name, cpath in _discover_ops_checkouts(repo, ops_base, allow_repo_config=is_canonical):
+        info = _git_inspect_checkout(cpath, git_bin=git, run=run, fetch=False)
+        if isinstance(info.get("head"), str):
+            ops_heads[name] = info["head"]
+
+    paseo_info = _probe_paseo(paseo_bin=paseo, systemctl_bin=sctl, run=run)
+
+    tools: dict[str, str] = {}
+    for tname in SECTION_A_TOOLS:
+        ver = _probe_tool_version(_tool_bin(tname), run=run)
+        if ver is not None:
+            tools[tname] = ver
+
+    privileged: dict[str, dict[str, Any]] = {}
+    for cname in PRIVILEGED_COMPONENTS:
+        privileged[cname] = _probe_privileged_component(cname, _tool_bin(cname))
+
+    hold = _read_hold_file(hold_path)
+    return {
+        "ts": _now(),
+        "ade_head": ade_head,
+        "ops_heads": ops_heads,
+        "paseo": {
+            "version": paseo_info.get("version"),
+            "fork_build": paseo_info.get("fork_build"),
+            "running_store_path_matches": paseo_info.get("running_store_path_matches"),
+        },
+        "tools": tools,
+        "privileged": privileged,
+        "hold": hold,
+    }
+
+
+def run_inventory(
+    *,
+    repo: Path,
+    as_json: bool = False,
+    write_state: bool = True,
+    state_path: Path | None = None,
+    run: Any = _run,
+    update_bin: Path | None = None,
+    install_bin: Path | None = None,
+    sched_bin: Path | None = None,
+    git_bin: str | None = None,
+    paseo_bin: str | None = None,
+    systemctl_bin: str | None = None,
+    ops_dir: Path | None = None,
+    hold_file: Path | None = None,
+    tool_bins: dict[str, str] | None = None,
+    store_path_check: Any = None,
+    host_name: str | None = None,
+    fetch: bool = True,
+    canonical_repo: Path | None = None,
+    lock_timeout: float = 10.0,
+) -> int:
+    state = state_path or (_default_state_dir() / "update-auto.json")
+    existing = _read_existing_state(state)
+    inv = collect_inventory(
+        repo=repo,
+        run=run,
+        update_bin=update_bin,
+        install_bin=install_bin,
+        sched_bin=sched_bin,
+        git_bin=git_bin,
+        paseo_bin=paseo_bin,
+        systemctl_bin=systemctl_bin,
+        ops_dir=ops_dir,
+        hold_file=hold_file,
+        tool_bins=tool_bins,
+        store_path_check=store_path_check,
+        host_name=host_name,
+        existing_state=existing,
+        fetch=fetch,
+        canonical_repo=canonical_repo,
+    )
+    inv["state_path"] = str(state)
+    inv["state_written"] = False
+
+    if write_state:
+        # The probes above can take minutes; re-read and write under the lock so a
+        # concurrent --apply's `applying`/`applied` record is merged, never overwritten.
+        def _mutate(existing_now: dict[str, Any] | None) -> dict[str, Any]:
+            record: dict[str, Any] = dict(existing_now) if isinstance(existing_now, dict) else {}
+            last_run = _inventory_last_run(existing_now, inv["ts"])
+            inv["last_run"] = last_run
+            inv["ade_update"] = _load_build_ade_update_block()({**inv["ade_update"], "last_run": last_run})
+            record["schema_version"] = 1
+            record["updated_at"] = inv["ts"]
+            record["repo"] = str(repo)
+            if record.get("status") in (None, ""):
+                record["status"] = "inventory"
+            record["before"] = {
+                "ts": inv["ts"],
+                "ade_head": inv["ade_head"],
+                "ops_heads": inv["ops_heads"],
+                "paseo": inv["paseo"],
+                "tools": inv["tools"],
+                "privileged": inv["privileged"],
+                "jobs": inv["jobs"],
+                "doctor": inv["doctor"],
+                "hold": inv["hold"],
+            }
+            record["last_run"] = last_run
+            record["hold"] = inv["hold"]
+            record["ade_update"] = inv["ade_update"]
+            return record
+
+        try:
+            _update_state(state, _mutate, lock_timeout=lock_timeout)
+            inv["state_written"] = True
+        except StateLockTimeout as exc:
+            inv["state_skipped"] = str(exc)
+
+    if as_json:
+        json.dump(inv, sys.stdout, indent=2, sort_keys=True)
+        sys.stdout.write("\n")
+    else:
+        head_s = (inv["ade_head"] or "-")[:8]
+        paseo = inv["paseo"]
+        p_ver = paseo.get("version") or "-"
+        if paseo.get("fork_build"):
+            p_ver = f"{p_ver} ({paseo['fork_build']})"
+        print(f"ade-update-auto --inventory: host={inv['host']} os={inv['os']} ade_head={head_s}")
+        print(f"  paseo: {p_ver}  store_match={paseo.get('running_store_path_matches')}")
+        ops_str = ", ".join(f"{k}={v[:8]}" for k, v in sorted(inv["ops_heads"].items())) or "-"
+        print(f"  ops_heads: {ops_str}")
+        tools_str = " ".join(f"{k}={v}" for k, v in sorted(inv["tools"].items()) if v) or "-"
+        print(f"  tools: {tools_str}")
+        priv_str = " ".join(
+            f"{k}={v.get('version') or '-'}" for k, v in sorted(inv["privileged"].items())
+        ) or "-"
+        print(f"  privileged: {priv_str}")
+        print(
+            f"  jobs_ok={inv['jobs'].get('ok')}  doctor_ok={inv['doctor'].get('ok')}  "
+            f"hold={inv['hold'] or '-'}"
+        )
+        if inv.get("state_skipped"):
+            print(f"  state not written: {inv['state_skipped']}")
+    return EXIT_OK
 
 
 def run_auto(  # noqa: PLR0912 — one linear S4 pipeline, kept readable
@@ -175,6 +1215,7 @@ def run_auto(  # noqa: PLR0912 — one linear S4 pipeline, kept readable
     paseo_ls: Any = None,
     ping_fn: Any = None,
     state_path: Path | None = None,
+    refresh_observations: Any = None,
 ) -> int:
     report: dict[str, Any] = {
         "repo": str(repo),
@@ -191,10 +1232,97 @@ def run_auto(  # noqa: PLR0912 — one linear S4 pipeline, kept readable
         "keys_rc": None,
         "notes": [],
     }
-    update = update_bin or (_here() / "ade-update")
-    install = install_bin or (_here() / "ade-install")
-    state = state_path or (DEFAULT_STATE_DIR / "update-auto.json")
+    update = update_bin or Path(_env_bin("ADE_UPDATE_BIN", str(_here() / "ade-update")))
+    install = install_bin or Path(_env_bin("ADE_INSTALL_BIN", str(_here() / "ade-install")))
+    state = state_path or (_default_state_dir() / "update-auto.json")
     report["state_path"] = str(state)
+    writes_attempted = False
+
+    def _save_run_state(extra: dict[str, Any], *, refresh_versions: bool = False) -> None:
+        # Slow observation first, outside the lock; the read-merge-write below is locked
+        # so a concurrent --inventory cannot overwrite this record with a stale copy.
+        refreshed: dict[str, Any] | None = None
+        if refresh_versions:
+            if refresh_observations is not None:
+                try:
+                    cand = refresh_observations()
+                    if isinstance(cand, dict):
+                        refreshed = cand
+                except Exception:  # noqa: BLE001 — never fail an already-finished apply
+                    refreshed = None
+            elif run is _run:
+                try:
+                    refreshed = _observe_post_apply_versions(repo=repo, run=_run)
+                except Exception:  # noqa: BLE001 — never fail an already-finished apply
+                    refreshed = None
+
+        def _mutate(existing: dict[str, Any] | None) -> dict[str, Any]:
+            merged: dict[str, Any] = {}
+            if isinstance(existing, dict):
+                for keep in ("before", "after", "ade_update", "hold", "ring", "deferred_nights"):
+                    if keep in existing:
+                        merged[keep] = existing[keep]
+            ts = _now()
+            merged.update(extra)
+            merged["updated_at"] = ts
+            merged["repo"] = str(repo)
+            outcome = str(extra.get("status") or "")
+            target_commit = extra.get("target_commit")
+
+            if refresh_versions:
+                if refreshed is not None:
+                    if target_commit is None and outcome in ("applied", "applied_with_link_debt"):
+                        target_commit = refreshed.get("ade_head")
+                    last_run = {
+                        "ts": ts,
+                        "outcome": outcome,
+                        "target_commit": target_commit,
+                    }
+                    merged["last_run"] = last_run
+                    merged["after"] = refreshed
+                    merged["hold"] = refreshed.get("hold")
+                    merged["ade_update"] = _load_build_ade_update_block()({
+                        **refreshed,
+                        "last_run": last_run,
+                    })
+                else:
+                    # Could not refresh observations after writes: invalidate stale pre-apply
+                    # versions rather than advertising pre-update heads/tools as current.
+                    last_run = {
+                        "ts": ts,
+                        "outcome": outcome,
+                        "target_commit": target_commit,
+                    }
+                    merged["last_run"] = last_run
+                    merged.pop("after", None)
+                    if isinstance(merged.get("ade_update"), dict) or isinstance(merged.get("before"), dict):
+                        merged["ade_update"] = _load_build_ade_update_block()({
+                            "ade_head": None,
+                            "ops_heads": {},
+                            "paseo": {
+                                "version": None,
+                                "fork_build": None,
+                                "running_store_path_matches": None,
+                            },
+                            "tools": {},
+                            "privileged": {},
+                            "last_run": last_run,
+                            "hold": merged.get("hold"),
+                        })
+            else:
+                last_run = {
+                    "ts": ts,
+                    "outcome": outcome,
+                    "target_commit": target_commit,
+                }
+                merged["last_run"] = last_run
+                if isinstance(merged.get("ade_update"), dict):
+                    upd_block = dict(merged["ade_update"])
+                    upd_block["last_run"] = last_run
+                    merged["ade_update"] = _load_build_ade_update_block()(upd_block)
+            return merged
+
+        _update_state(state, _mutate)
 
     def fail(detail: str, rc: int) -> int:
         report["status"] = "failed"
@@ -203,13 +1331,14 @@ def run_auto(  # noqa: PLR0912 — one linear S4 pipeline, kept readable
             f"djbclark-ade scheduled update FAILED on {repo}: {detail} "
             f"(evidence: {state})"
         )
-        _write_state(state, {
-            "updated_at": _now(),
-            "repo": str(repo),
-            "status": "failed",
-            "detail": detail,
-            "report": {k: v for k, v in report.items() if k != "notes"},
-        })
+        _save_run_state(
+            {
+                "status": "failed",
+                "detail": detail,
+                "report": {k: v for k, v in report.items() if k != "notes"},
+            },
+            refresh_versions=writes_attempted,
+        )
         return rc
 
     def pre_fail(detail: str, rc: int) -> int:
@@ -271,24 +1400,21 @@ def run_auto(  # noqa: PLR0912 — one linear S4 pipeline, kept readable
         if report["deferred_reason"]:
             report["status"] = "deferred"
             report["notes"].append(f"deferred: {report['deferred_reason']} (rerun later; exit 6)")
-            _write_state(state, {
-                "updated_at": _now(),
-                "repo": str(repo),
+            _save_run_state({
                 "status": "deferred",
                 "reason": report["deferred_reason"],
                 "behind": behind,
             })
             return _emit(report, as_json, EXIT_DEFERRED)
         # Persist pending intent BEFORE writes (contract 4; full ledger is S4b/W21).
-        _write_state(state, {
-            "updated_at": _now(),
-            "repo": str(repo),
+        _save_run_state({
             "status": "applying",
             "behind": behind,
             "mid_turn_checked": True,
         })
 
     if behind:
+        writes_attempted = True
         try:
             apply = run([str(update), "--repo", str(repo)], timeout=900)
         except subprocess.TimeoutExpired:
@@ -330,6 +1456,7 @@ def run_auto(  # noqa: PLR0912 — one linear S4 pipeline, kept readable
         )
 
     # Dependency updates with evidence + scoped doctor + one retry (ade-install update).
+    writes_attempted = True
     try:
         deps = run(
             [str(install), "update", "--root", str(repo), "--yes", "--json"],
@@ -370,12 +1497,13 @@ def run_auto(  # noqa: PLR0912 — one linear S4 pipeline, kept readable
         f"scheduled apply complete: {checkout_note}; dependency update_argv executed "
         "with evidence (no apply plist installed by this repository)"
     )
-    _write_state(state, {
-        "updated_at": _now(),
-        "repo": str(repo),
-        "status": report["status"],
-        "deps_exit": report["deps_exit"],
-    })
+    _save_run_state(
+        {
+            "status": report["status"],
+            "deps_exit": report["deps_exit"],
+        },
+        refresh_versions=True,
+    )
     return _emit(report, as_json, EXIT_OK if report["status"] == "applied" else 10)
 
 
@@ -406,11 +1534,46 @@ def _emit(report: dict[str, Any], as_json: bool, rc: int) -> int:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         prog="ade-update-auto",
-        description="S4 update --auto: observe-only, --apply-checkout for this repo, "
-                    "or --apply for the scheduled apply (mid-turn skip + failure ping).",
+        description="S4 update --auto: stage 1 --inventory (read-only), observe-only, "
+                    "--apply-checkout for this repo, or --apply for the scheduled apply "
+                    "(mid-turn skip + failure ping).",
     )
     ap.add_argument("--repo", default=DEFAULT_REPO, help=f"checkout (default {DEFAULT_REPO})")
     ap.add_argument("--json", action="store_true", help="print one JSON object")
+    ap.add_argument(
+        "--inventory",
+        action="store_true",
+        help="stage 1 read-only inventory (checkouts, ade-sched diff, ade-install doctor, "
+             "Paseo daemon/plugins, Section A tools, privileged versions, hold status) and "
+             "locked atomic update-auto.json refresh for the fleet beacon (skipped, not failed, when "
+             "a concurrent run holds the lock); never executes sudo-ask or sudo-secretspec; exits 0",
+    )
+    ap.add_argument(
+        "--no-write-state",
+        action="store_true",
+        help="with --inventory, skip writing update-auto.json",
+    )
+    ap.add_argument(
+        "--no-fetch",
+        action="store_true",
+        help="with --inventory, skip git fetch on extra primary ~/ops checkouts",
+    )
+    ap.add_argument(
+        "--state-path",
+        default=None,
+        help="override path to update-auto.json state file (a sibling update-auto.json.lock is "
+             "created; an existing parent directory is never chmodded)",
+    )
+    ap.add_argument(
+        "--ops-dir",
+        default=None,
+        help="override directory containing extra primary ~/ops checkouts",
+    )
+    ap.add_argument(
+        "--hold-file",
+        default=None,
+        help="override path to update-auto.hold file",
+    )
     ap.add_argument(
         "--apply-checkout",
         action="store_true",
@@ -425,13 +1588,36 @@ def main(argv: list[str] | None = None) -> int:
              "evidence and one doctor retry, hermes-ping on failure; installs no job",
     )
     args = ap.parse_args(argv)
+    if args.inventory and (args.apply or args.apply_checkout):
+        print(
+            "ade-update-auto: --inventory is mutually exclusive with --apply / --apply-checkout",
+            file=sys.stderr,
+        )
+        return EXIT_USAGE
     repo = Path(args.repo).expanduser()
     if not repo.is_dir():
         print(f"ade-update-auto: not a directory: {repo}", file=sys.stderr)
         return EXIT_USAGE
+    state_path = Path(args.state_path).expanduser() if args.state_path else None
+    if args.inventory:
+        ops_dir = Path(args.ops_dir).expanduser() if args.ops_dir else None
+        hold_file = Path(args.hold_file).expanduser() if args.hold_file else None
+        return run_inventory(
+            repo=repo,
+            as_json=args.json,
+            write_state=not args.no_write_state,
+            state_path=state_path,
+            ops_dir=ops_dir,
+            hold_file=hold_file,
+            fetch=not args.no_fetch,
+        )
     apply = bool(args.apply_checkout or _env_apply())
     return run_auto(
-        repo=repo, as_json=args.json, apply_checkout=apply, apply_full=args.apply,
+        repo=repo,
+        as_json=args.json,
+        apply_checkout=apply,
+        apply_full=args.apply,
+        state_path=state_path,
     )
 
 

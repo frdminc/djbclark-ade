@@ -24,7 +24,7 @@ ade-lint --lang swift         # Swift only (needs a Swift toolchain)
 |---|---|
 | 0 | clean, or the repo has no file of any language checked |
 | 1 | findings |
-| 2 | a check could not run: usage, not a git repo, git or linter failure, unreadable input, a refused linter config, a tracked file reached through a symlinked directory, a non-UTF-8 indexed path, or a selected filename with newlines or control characters under `--list` without `--null` |
+| 2 | a check could not run: usage, not a git repo, git or linter failure, unreadable input, a refused linter config, a tracked file reached through a symlinked directory, a selected file with a non-UTF-8 path, or a selected filename with newlines or control characters under `--list` without `--null` |
 | 3 | a tool the repo's files need is not available, or does not answer `--version` (a `uvx` that cannot fetch ruff) |
 
 A failed command is never read as "nothing found". A language runs only when the repo has tracked files for it, and one
@@ -88,10 +88,12 @@ not execute scripts, expand shell variables or decide whether a local control me
 
 **Files:** `git ls-files` in the target. Untracked files, deleted files, symlinks and submodules are not checked. The
 whole run is refused (exit 2) when a tracked file is reached through a symlinked directory (it could be any file on the
-machine), when the index lists a non-UTF-8 path (2026-12-18: refused cleanly in all modes rather than crashing under
-`--list` or `--null`), or when the index lists a path git never checks out (absolute, or with a `..` or `.git` part).
-Under `--list` without `--null`, a selected filename containing a newline or control character is refused with exit 2
-(2026-12-18; pass `--null` for NUL-delimited output).
+machine), or when the index lists a path git never checks out (absolute, or with a `..` or `.git` part). When a
+requested language selects a tracked file whose path is not valid UTF-8, that check is refused with exit 2 in every mode
+(including `--list` and `--list --null`), while unrelated non-UTF-8 tracked files that no requested language selects do
+not block the run (2026-12-18). Under `--list`, every requested language's selected paths are validated before anything
+is written to stdout, so a refusal (a non-UTF-8 path, or a newline or control character without `--null`; pass `--null`
+for NUL-delimited output) exits 2 with no partial stdout (2026-12-18).
 
 **Python** (`lib/ade_lint/lang_python.py`): `*.py` and extensionless files whose first line is a python shebang, through
 `ruff check` (`ruff` from PATH, else `uvx ruff`).

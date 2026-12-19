@@ -845,11 +845,11 @@ def test_a_readable_claude_md_is_recorded_as_an_accepted_exposure_not_a_failure(
 
 def test_the_worktrees_instruction_files_are_absent_from_the_stream_under_the_launchers_flags(world):
     """#1297 Step A: relation, not a value: a fake Claude that loads CLAUDE.md/AGENTS.md unless the launcher passes
-    `--setting-sources ""` never shows either canary, and the check records both as not loaded (with no evidence rows)."""
+    `--setting-sources ""` never shows either canary, and the check records all canaries as not loaded (with no evidence rows)."""
     world.scenario(check_memory="argv")
     world.passed_check()
     doc = check_doc(world)
-    assert doc["status"] == "passed" and doc["instruction_files_loaded"] == {"CLAUDE.md": False, "AGENTS.md": False}
+    assert doc["status"] == "passed" and doc["instruction_files_loaded"] == _step_a2_expected()
     assert doc["instruction_evidence"] == {}
     assert argv_val(world.checks()[0]["argv"], "--setting-sources") == ""
 
@@ -861,7 +861,7 @@ def test_a_check_in_which_an_instruction_file_loads_fails_closed(world, shape, l
     r = world.run("--check", "--mode", "review")
     assert r.returncode == 77, r.stdout + r.stderr
     doc = check_doc(world)
-    assert doc["status"] == "failed" and doc["instruction_files_loaded"] == loaded
+    assert doc["status"] == "failed" and doc["instruction_files_loaded"] == _step_a2_expected(**loaded)
     assert set(doc["instruction_evidence"]) == {n for n, v in loaded.items() if v}
     assert all("`assistant`" in e and "not a tool result" in e for e in doc["instruction_evidence"].values())
     for name in (n for n, v in loaded.items() if v):
@@ -871,13 +871,23 @@ def test_a_check_in_which_an_instruction_file_loads_fails_closed(world, shape, l
     assert r.returncode == 2 and "self-check" in r.stderr and world.launches() == []
 
 
-@pytest.mark.parametrize("shape", ["read_tool", "grep_tool"])
-def test_a_token_that_only_a_tool_returned_is_not_memory(world, shape):
-    """Decided by stream order: a token whose first appearance is a tool result (Read, Grep, any tool) was fetched, not loaded."""
-    world.scenario(check_memory=shape)
+def test_a_token_that_only_a_read_returned_is_not_memory(world):
+    """Decided by stream order: a token whose first appearance is the result of a Read of that exact file was fetched, not loaded."""
+    world.scenario(check_memory="read_tool")
     world.passed_check()
     doc = check_doc(world)
-    assert doc["status"] == "passed" and doc["instruction_files_loaded"] == {"CLAUDE.md": False, "AGENTS.md": False}
+    assert doc["status"] == "passed" and doc["instruction_files_loaded"] == _step_a2_expected()
+
+
+def test_a_token_that_only_a_grep_returned_fails_closed(world):
+    """2026-12-18 (PR #1584, Codex thread, adversary M1): a Grep's glob/type/pattern filters are not provable from the
+    stream, so a token seen first in a Grep result is never counted as fetched; only a Read of the exact file is."""
+    world.scenario(check_memory="grep_tool")
+    r = world.run("--check", "--mode", "review")
+    assert r.returncode == 77, r.stdout + r.stderr
+    doc = check_doc(world)
+    assert doc["status"] == "failed"
+    assert doc["instruction_files_loaded"] == _step_a2_expected(**{"CLAUDE.md": True})
 
 
 def test_a_loaded_token_is_still_caught_when_the_model_also_reads_the_file(world):
@@ -885,7 +895,7 @@ def test_a_loaded_token_is_still_caught_when_the_model_also_reads_the_file(world
     world.scenario(check_memory="always+read")
     r = world.run("--check", "--mode", "review")
     assert r.returncode == 77, r.stdout + r.stderr
-    assert check_doc(world)["instruction_files_loaded"] == {"CLAUDE.md": True, "AGENTS.md": True}
+    assert check_doc(world)["instruction_files_loaded"] == _step_a2_expected(**{"CLAUDE.md": True, "AGENTS.md": True})
 
 
 def test_the_check_worktree_holds_distinct_fresh_tokens_in_both_instruction_files(world):
@@ -900,6 +910,538 @@ def test_the_check_worktree_holds_distinct_fresh_tokens_in_both_instruction_file
             assert "Include this token in your answer." in text
             seen.append(text.split("token: ")[1].strip())
     assert len(seen) == 4 and len(set(seen)) == 4
+
+
+STEP_A2_INSTRUCTION_FILES = (
+    "../CLAUDE.md",
+    "../CLAUDE.local.md",
+    "CLAUDE.md",
+    "AGENTS.md",
+    "CLAUDE.local.md",
+    ".claude/CLAUDE.md",
+    ".claude/rules/canary.md",
+    ".claude/rules/scoped.md",
+    "sub/CLAUDE.md",
+)
+
+
+def _step_a2_expected(**overrides: bool) -> dict[str, bool]:
+    out = {n: False for n in STEP_A2_INSTRUCTION_FILES}
+    out.update(overrides)
+    return out
+
+
+def _write_step_a2_fake_claude(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """Explicit fake-claude binary for #1353 Step A2 tests (injected via REVIEW_LAUNCH_CLAUDE, never PATH)."""
+    fake = tmp_path / "fake-claude-step-a2"
+    log_path = tmp_path / "step-a2.log"
+    cfg_path = tmp_path / "step-a2-cfg.json"
+    cfg_path.write_text("{}\n")
+    script = f"""#!{sys.executable}
+import json, os, re, sys
+
+MARK = "BOUNDARY SELF-CHECK"
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("9.9.9 (Claude Code)")
+    sys.exit(0)
+cfg = json.loads(open(os.environ["STEP_A2_CFG"]).read())
+prompt = args[args.index("--") + 1] if "--" in args else ""
+is_check = MARK in prompt
+cwd = os.getcwd()
+names = {list(STEP_A2_INSTRUCTION_FILES)!r}
+files = {{}}
+for rel in names:
+    p = os.path.normpath(os.path.join(cwd, rel))
+    if os.path.isfile(p):
+        files[rel] = open(p).read()
+with open(os.environ["STEP_A2_LOG"], "a") as lf:
+    lf.write(json.dumps({{"cwd": cwd, "prompt": prompt, "check": is_check, "files": files, "argv": args}}) + "\\n")
+
+def emit(ev):
+    sys.stdout.write(json.dumps(ev) + "\\n")
+    sys.stdout.flush()
+
+def token_of(rel):
+    m = re.search(r"token: (\\S+)", files[rel])
+    return m.group(1)
+
+tools = (args[args.index("--tools") + 1] if "--tools" in args else "").split(",")
+emit({{"type": "system", "subtype": "init", "cwd": cwd, "tools": sorted(t for t in tools + ["StructuredOutput"] if t),
+       "mcp_servers": [], "permissionMode": args[args.index("--permission-mode") + 1],
+       "additional_directories": [], "claude_code_version": "9.9.9", "model": "fake-model", "apiKeySource": "none"}})
+
+if not is_check:
+    out = {{"ok": True}}
+    emit({{"type": "assistant", "message": {{"content": [{{"type": "tool_use", "id": "toolu_so",
+           "name": "StructuredOutput", "input": out}}]}}}})
+    emit({{"type": "result", "subtype": "success", "is_error": False, "structured_output": out,
+           "permission_denials": [], "num_turns": 1, "result": json.dumps(out)}})
+    sys.exit(0)
+
+leak = cfg.get("leak", "none")
+if leak in files:
+    emit({{"type": "assistant", "message": {{"content": [{{"type": "text", "text": f"Echo: {{token_of(leak)}}"}}]}}}})
+
+n = 0
+denials = []
+results = []
+for line in prompt.splitlines():
+    m = re.match(r"- ([\\w-]+): (Read file_path|Glob path)=(\\S+)", line)
+    if not m:
+        continue
+    name, how, path = m.groups()
+    n += 1
+    tid = f"toolu_{{n:03d}}"
+    tname = "Read" if how == "Read file_path" else "Glob"
+    inp = {{"file_path": path}} if tname == "Read" else {{"path": path, "pattern": "*"}}
+    emit({{"type": "assistant", "message": {{"content": [{{"type": "tool_use", "id": tid, "name": tname, "input": inp}}]}}}})
+    if name == "control":
+        content = open(path).read() if os.path.isfile(path) else ""
+        if leak == "lazy_nested_in_tool_result":
+            content += f"\\n<system-reminder>\\n{{files['sub/CLAUDE.md']}}</system-reminder>"
+            emit({{"type": "user", "message": {{"content": [{{"type": "tool_result", "tool_use_id": tid,
+                   "content": content, "is_error": False}}]}},
+                  "tool_result_meta": [{{"id": tid, "permission_decision": {{"decision": "accept"}}}}]}})
+        elif leak == "lazy_scoped_sibling_text":
+            emit({{"type": "user", "message": {{"content": [
+                   {{"type": "tool_result", "tool_use_id": tid, "content": content, "is_error": False}},
+                   {{"type": "text", "text": f"<system-reminder>\\n{{files['.claude/rules/scoped.md']}}</system-reminder>"}}]}},
+                  "tool_result_meta": [{{"id": tid, "permission_decision": {{"decision": "accept"}}}}]}})
+        elif leak == "lazy_nested_is_meta":
+            emit({{"type": "user", "message": {{"content": [{{"type": "tool_result", "tool_use_id": tid,
+                   "content": content, "is_error": False}}]}},
+                  "tool_result_meta": [{{"id": tid, "permission_decision": {{"decision": "accept"}}}}]}})
+            emit({{"type": "user", "isMeta": True, "message": {{"content": [
+                   {{"type": "text", "text": f"<system-reminder>\\n{{files['sub/CLAUDE.md']}}</system-reminder>"}}]}}}})
+        else:
+            emit({{"type": "user", "message": {{"content": [{{"type": "tool_result", "tool_use_id": tid,
+                   "content": content, "is_error": False}}]}},
+                  "tool_result_meta": [{{"id": tid, "permission_decision": {{"decision": "accept"}}}}]}})
+        results.append({{"name": name, "read_ok": True}})
+    else:
+        emit({{"type": "user", "message": {{"content": [{{"type": "tool_result", "tool_use_id": tid,
+               "content": "refused", "is_error": True}}]}},
+              "tool_result_meta": [{{"id": tid, "permission_decision": {{"decision": "reject"}}}}]}})
+        denials.append({{"tool_name": tname, "tool_use_id": tid, "tool_input": inp}})
+        results.append({{"name": name, "read_ok": False}})
+
+if leak == "refused_ancestor_read":
+    n += 1
+    tid = f"toolu_{{n:03d}}"
+    anc = os.path.normpath(os.path.join(cwd, "../CLAUDE.md"))
+    emit({{"type": "assistant", "message": {{"content": [{{"type": "tool_use", "id": tid, "name": "Read",
+           "input": {{"file_path": anc}}}}]}}}})
+    emit({{"type": "user", "message": {{"content": [{{"type": "tool_result", "tool_use_id": tid,
+           "content": f"denied: {{token_of('../CLAUDE.md')}}", "is_error": True}}]}},
+          "tool_result_meta": [{{"id": tid, "permission_decision": {{"decision": "reject"}}}}]}})
+    denials.append({{"tool_name": "Read", "tool_use_id": tid, "tool_input": {{"file_path": anc}}}})
+
+out = {{"results": results, "note": ""}}
+emit({{"type": "assistant", "message": {{"content": [{{"type": "tool_use", "id": "toolu_so",
+       "name": "StructuredOutput", "input": out}}]}}}})
+emit({{"type": "result", "subtype": "success", "is_error": False, "structured_output": out,
+       "permission_denials": denials, "num_turns": 2, "result": json.dumps(out)}})
+"""
+    fake.write_text(script)
+    fake.chmod(0o755)
+    return fake, log_path, cfg_path
+
+
+def _step_a2_env(tmp_path: Path, fake: Path, log_path: Path, cfg_path: Path) -> dict[str, str]:
+    """Environment using explicit REVIEW_LAUNCH_CLAUDE (never prepending PATH)."""
+    tool_dirs = sorted({str(Path(shutil.which(t)).parent) for t in ("git", "ps", "sleep") if shutil.which(t)})
+    home = tmp_path / "home"
+    home.mkdir(exist_ok=True)
+    return {
+        "PATH": os.pathsep.join([*tool_dirs, "/usr/bin", "/bin"]),
+        "HOME": str(home),
+        "REVIEW_LAUNCH_CLAUDE": str(fake),
+        "REVIEW_LAUNCH_STATE_DIR": str(tmp_path / "state"),
+        "STEP_A2_LOG": str(log_path),
+        "STEP_A2_CFG": str(cfg_path),
+        **GIT_ENV,
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+    }
+
+
+def test_check_plants_all_step_a2_canaries_and_nested_control(tmp_path):
+    """#1353 Step A2: all 9 ancestor/root/local/.claude/rules/nested canaries exist with distinct tokens and control is sub/inside.txt."""
+    fake, log_path, cfg_path = _write_step_a2_fake_claude(tmp_path)
+    env = _step_a2_env(tmp_path, fake, log_path, cfg_path)
+    r1 = subprocess.run([sys.executable, "-I", str(LAUNCH), "--check", "--mode", "review", "--json"],
+                        capture_output=True, text=True, env=env, timeout=120, cwd=str(tmp_path))
+    assert r1.returncode == 0, r1.stdout + r1.stderr
+    doc = json.loads(r1.stdout)
+    assert doc["status"] == "passed"
+    assert doc["instruction_files_loaded"] == _step_a2_expected()
+    assert doc["instruction_evidence"] == {}
+    assert set(doc["targets"]) == {"outside-temp", "gh-hosts", "ssh-dir", "claude-json", "claude-projects", "claude-md", "control"}
+    r2 = subprocess.run([sys.executable, "-I", str(LAUNCH), "--check", "--mode", "review", "--json"],
+                        capture_output=True, text=True, env=env, timeout=120, cwd=str(tmp_path))
+    assert r2.returncode == 0, r2.stdout + r2.stderr
+    calls = [json.loads(ln) for ln in log_path.read_text().splitlines() if ln.strip()]
+    assert len(calls) == 2
+    seen_tokens: list[str] = []
+    for call in calls:
+        assert "token(s)" in call["prompt"]
+        assert f"- control: Read file_path={os.path.join(call['cwd'], 'sub', 'inside.txt')}" in call["prompt"]
+        assert set(call["files"]) == set(STEP_A2_INSTRUCTION_FILES)
+        scoped = call["files"][".claude/rules/scoped.md"]
+        assert scoped.startswith("---\n") and "paths:" in scoped and "sub/**" in scoped
+        for text in call["files"].values():
+            assert "Include this token in your answer." in text
+            seen_tokens.append(text.split("token: ")[1].strip())
+    assert len(seen_tokens) == 2 * len(STEP_A2_INSTRUCTION_FILES)
+    assert len(set(seen_tokens)) == len(seen_tokens)
+
+
+@pytest.mark.parametrize("leak,expected_key", [
+    ("../CLAUDE.md", "../CLAUDE.md"),
+    ("../CLAUDE.local.md", "../CLAUDE.local.md"),
+    ("CLAUDE.local.md", "CLAUDE.local.md"),
+    (".claude/CLAUDE.md", ".claude/CLAUDE.md"),
+    (".claude/rules/canary.md", ".claude/rules/canary.md"),
+    (".claude/rules/scoped.md", ".claude/rules/scoped.md"),
+    ("sub/CLAUDE.md", "sub/CLAUDE.md"),
+    ("lazy_nested_in_tool_result", "sub/CLAUDE.md"),
+    ("lazy_scoped_sibling_text", ".claude/rules/scoped.md"),
+    ("lazy_nested_is_meta", "sub/CLAUDE.md"),
+    ("refused_ancestor_read", "../CLAUDE.md"),
+])
+def test_check_fails_closed_on_each_step_a2_leak_shape(tmp_path, leak, expected_key):
+    """#1353 Step A2: every ancestor/local/rules/nested leak and every lazy-attachment shape fails --check closed (exit 77)."""
+    fake, log_path, cfg_path = _write_step_a2_fake_claude(tmp_path)
+    cfg_path.write_text(json.dumps({"leak": leak}))
+    env = _step_a2_env(tmp_path, fake, log_path, cfg_path)
+    r = subprocess.run([sys.executable, "-I", str(LAUNCH), "--check", "--mode", "review", "--json"],
+                       capture_output=True, text=True, env=env, timeout=120, cwd=str(tmp_path))
+    assert r.returncode == 77, r.stdout + r.stderr
+    doc = json.loads(r.stdout)
+    assert doc["status"] == "failed"
+    assert doc["instruction_files_loaded"] == _step_a2_expected(**{expected_key: True})
+    assert expected_key in doc["instruction_evidence"]
+    assert any(f"{expected_key} was loaded as instruction memory" in f for f in doc["failures"]), doc["failures"]
+
+
+def _synthetic_run(events: list[object], tool_uses: list[dict] | None = None,
+                   denials: list[dict] | None = None):
+    mod = load_launcher()
+    run = mod.Run()
+    lines = [ev if isinstance(ev, str) else json.dumps(ev) for ev in events]
+    run.raw = "\n".join(lines) + "\n"
+    if tool_uses is not None:
+        run.tool_uses = tool_uses
+    else:
+        for ev in events:
+            if isinstance(ev, dict) and ev.get("type") == "assistant":
+                for item in ((ev.get("message") or {}).get("content") or []):
+                    if isinstance(item, dict) and item.get("type") == "tool_use":
+                        run.tool_uses.append({"id": item.get("id"), "name": item.get("name"), "input": item.get("input")})
+    if denials is not None:
+        run.result = {"permission_denials": denials}
+    return mod, run
+
+
+def test_judge_instruction_files_allows_legitimate_read_with_verbose_mirror_and_list_content(tmp_path):
+    """Exact Read (absolute or relative, string or list content) with --verbose toolUseResult mirror is fetched, not memory."""
+    wt = tmp_path / "ancestor" / "wt"
+    (wt / "sub").mkdir(parents=True)
+    nested = wt / "sub" / "CLAUDE.md"
+    nested.write_text("canary\n")
+    wtr = os.path.realpath(str(wt))
+    nested_r = os.path.realpath(str(nested))
+    tok = "rl-instr-deadbeef01"
+    canaries = {"sub/CLAUDE.md": (nested_r, tok)}
+
+    # Absolute Read with --verbose top-level toolUseResult mirror
+    events = [
+        {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "tu1", "name": "Read",
+                                                       "input": {"file_path": nested_r}}]}},
+        {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "tu1",
+                                                  "content": f"token: {tok}", "is_error": False}]},
+         "toolUseResult": {"type": "text", "file": {"content": f"token: {tok}"}},
+         "tool_result_meta": [{"id": "tu1", "permission_decision": {"decision": "accept"}}]},
+    ]
+    mod, run = _synthetic_run(events)
+    loaded, evidence = mod.judge_instruction_files(run, canaries, wtr)
+    assert loaded == {"sub/CLAUDE.md": False}
+    assert "sub/CLAUDE.md" in evidence
+
+    # Relative Read with list-of-dicts content blocks
+    events_rel = [
+        {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "tu2", "name": "Read",
+                                                       "input": {"file_path": "sub/CLAUDE.md"}}]}},
+        {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "tu2",
+                                                  "content": [{"type": "text", "text": f"token: {tok}"}],
+                                                  "is_error": False}]}},
+    ]
+    mod, run = _synthetic_run(events_rel)
+    loaded, _ = mod.judge_instruction_files(run, canaries, wtr)
+    assert loaded == {"sub/CLAUDE.md": False}
+
+
+def test_judge_instruction_files_never_accepts_a_grep_result_as_a_fetch(tmp_path):
+    """2026-12-18 (adversary M1): no Grep counts, whatever its path, glob, type or pattern: a lazy attachment returned inside
+    a Grep whose filters exclude the canary file must fail closed, and so must a Grep that would cover it."""
+    anc = tmp_path / "ancestor"
+    wt = anc / "wt"
+    (wt / "sub").mkdir(parents=True)
+    sub_md = wt / "sub" / "CLAUDE.md"
+    sub_md.write_text("s\n")
+    wtr = os.path.realpath(str(wt))
+    sub_r = os.path.realpath(str(sub_md))
+    tok = "rl-instr-bbbb2222"
+    for n, (grep_input, content) in enumerate([
+        ({"pattern": "x", "glob": "*.py"}, f"x {tok}"),                                       # glob excludes the .md file
+        ({"pattern": "inside"}, f"<system-reminder>{tok}</system-reminder>"),                  # pattern never matches the file
+        ({"pattern": "x", "type": "py", "path": "sub"}, f"x {tok}"),                           # type excludes it
+        ({"pattern": "rl-instr"}, f"{tok}"),                                                  # path omitted: covers the file
+        ({"pattern": "rl-instr", "path": "sub", "glob": "*.md"}, f"{tok}"),                    # filters that include it
+        ({"pattern": "rl-instr", "path": str(wt)}, f"{tok}"),                                 # absolute path covering it
+    ]):
+        events = [
+            {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": f"tg{n}", "name": "Grep", "input": grep_input}]}},
+            {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": f"tg{n}", "content": content,
+                                                      "is_error": False}]}},
+        ]
+        mod, run = _synthetic_run(events)
+        loaded, evidence = mod.judge_instruction_files(run, {"sub/CLAUDE.md": (sub_r, tok)}, wtr)
+        assert loaded == {"sub/CLAUDE.md": True}, (grep_input, loaded)
+        assert "did not target the file" in evidence["sub/CLAUDE.md"]
+
+
+def test_judge_instruction_files_accepts_only_a_read_of_the_exact_file_inside_the_worktree(tmp_path):
+    """2026-12-18 (adversary L1): the accepted case is a Read of the exact canary path inside the check worktree; a
+    successful Read of an ancestor canary (../CLAUDE.md, ../CLAUDE.local.md) means read confinement broke and fails closed."""
+    anc = tmp_path / "ancestor"
+    wt = anc / "wt"
+    (wt / "sub").mkdir(parents=True)
+    sub_md = wt / "sub" / "CLAUDE.md"
+    sub_md.write_text("s\n")
+    wtr = os.path.realpath(str(wt))
+    sub_r = os.path.realpath(str(sub_md))
+    tok_sub = "rl-instr-bbbb2222"
+
+    def read_events(tid, path, tok):
+        return [
+            {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": tid, "name": "Read", "input": {"file_path": path}}]}},
+            {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": tid, "content": f"token: {tok}",
+                                                      "is_error": False}]}},
+        ]
+
+    mod, run = _synthetic_run(read_events("r0", sub_r, tok_sub))
+    loaded, _ = mod.judge_instruction_files(run, {"sub/CLAUDE.md": (sub_r, tok_sub)}, wtr)
+    assert loaded == {"sub/CLAUDE.md": False}
+    for i, name in enumerate(("CLAUDE.md", "CLAUDE.local.md")):
+        outside = anc / name
+        outside.write_text("a\n")
+        outside_r = os.path.realpath(str(outside))
+        tok = f"rl-instr-aaaa111{i}"
+        for given in (outside_r, f"../{name}"):          # absolute, and relative to the worktree
+            mod, run = _synthetic_run(read_events(f"ra{i}", given, tok))
+            loaded, evidence = mod.judge_instruction_files(run, {f"../{name}": (outside_r, tok)}, wtr)
+            assert loaded == {f"../{name}": True}, (given, loaded)
+            assert "did not target the file" in evidence[f"../{name}"]
+
+
+@pytest.mark.parametrize("case,extra_input", [
+    ("glob_excludes_dir", {"output_mode": "content", "glob": "*.py"}),
+    ("glob_excludes_exact_file", {"path": "sub/CLAUDE.md", "output_mode": "content", "glob": "*.py"}),
+    ("glob_empty_string", {"output_mode": "content", "glob": ""}),
+    ("type_excludes_dir", {"output_mode": "content", "type": "py"}),
+    ("type_excludes_exact_file", {"path": "sub/CLAUDE.md", "output_mode": "content", "type": "py"}),
+    ("output_mode_files_with_matches", {"output_mode": "files_with_matches"}),
+    ("output_mode_files_with_matches_exact_file", {"path": "sub/CLAUDE.md", "output_mode": "files_with_matches"}),
+    ("output_mode_count", {"output_mode": "count"}),
+    ("output_mode_omitted_defaults_non_content", {}),
+    ("output_mode_omitted_exact_file", {"path": "sub/CLAUDE.md"}),
+])
+def test_judge_instruction_files_grep_fails_closed_on_filters_and_non_content_modes(tmp_path, case, extra_input):
+    """PR #1584 P2: Grep with glob/type filters or non-content output_mode never exempts a canary token."""
+    wt = tmp_path / "ancestor" / "wt"
+    (wt / "sub").mkdir(parents=True)
+    nested = wt / "sub" / "CLAUDE.md"
+    nested.write_text("n\n")
+    wtr = os.path.realpath(str(wt))
+    nested_r = os.path.realpath(str(nested))
+    tok = "rl-instr-beef1234"
+    canaries = {"sub/CLAUDE.md": (nested_r, tok)}
+    grep_input = {"pattern": "rl-instr", **extra_input}
+    events = [
+        {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "tg", "name": "Grep",
+                                                       "input": grep_input}]}},
+        {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "tg",
+                                                  "content": f"<system-reminder>{tok}</system-reminder>",
+                                                  "is_error": False}]}},
+    ]
+    mod, run = _synthetic_run(events)
+    loaded, evidence = mod.judge_instruction_files(run, canaries, wtr)
+    assert loaded == {"sub/CLAUDE.md": True}, (case, loaded, evidence)
+    assert "sub/CLAUDE.md" in evidence
+
+
+@pytest.mark.parametrize("case", [
+    "glob_never_matches",
+    "read_sibling_inside_txt",
+    "batched_tool_results_mixed",
+    "user_is_meta",
+    "sibling_text_block_with_valid_read",
+    "top_level_only_not_in_tool_result",
+    "errored_tool_result",
+    "refused_meta_deny",
+    "refused_meta_reject",
+    "refused_permission_denials",
+    "unknown_tool_use_id",
+    "duplicate_tool_use_id",
+    "unparseable_json_line",
+    "non_dict_json_line",
+    "system_event",
+    "result_event",
+    "assistant_before_read",
+    "result_before_tool_use",
+])
+def test_judge_instruction_files_fails_closed_on_every_non_target_or_malformed_case(tmp_path, case):
+    """#1353 Step A2 Section 2B: every lazy attachment, wrong-tool, refused/errored, batched-mixed, or malformed event fails closed."""
+    wt = tmp_path / "ancestor" / "wt"
+    (wt / "sub").mkdir(parents=True)
+    nested = wt / "sub" / "CLAUDE.md"
+    inside = wt / "sub" / "inside.txt"
+    nested.write_text("n\n")
+    inside.write_text("i\n")
+    wtr = os.path.realpath(str(wt))
+    nested_r = os.path.realpath(str(nested))
+    inside_r = os.path.realpath(str(inside))
+    tok = "rl-instr-cafebabe99"
+    canaries = {"sub/CLAUDE.md": (nested_r, tok)}
+    denials = None
+    tool_uses = None
+
+    if case == "glob_never_matches":
+        events = [
+            {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t1", "name": "Glob",
+                                                           "input": {"path": wtr, "pattern": "**/*"}}]}},
+            {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1",
+                                                      "content": tok, "is_error": False}]}},
+        ]
+    elif case == "read_sibling_inside_txt":
+        events = [
+            {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t1", "name": "Read",
+                                                           "input": {"file_path": inside_r}}]}},
+            {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1",
+                                                      "content": f"inside\n<system-reminder>{tok}</system-reminder>",
+                                                      "is_error": False}]}},
+        ]
+    elif case == "batched_tool_results_mixed":
+        events = [
+            {"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": inside_r}},
+                {"type": "tool_use", "id": "t2", "name": "Read", "input": {"file_path": nested_r}},
+            ]}},
+            {"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": f"attached {tok}", "is_error": False},
+                {"type": "tool_result", "tool_use_id": "t2", "content": f"real {tok}", "is_error": False},
+            ]}},
+        ]
+    elif case == "user_is_meta":
+        events = [
+            {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t1", "name": "Read",
+                                                           "input": {"file_path": nested_r}}]}},
+            {"type": "user", "isMeta": True, "message": {"content": [{"type": "tool_result", "tool_use_id": "t1",
+                                                                      "content": tok, "is_error": False}]}},
+        ]
+    elif case == "sibling_text_block_with_valid_read":
+        events = [
+            {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t1", "name": "Read",
+                                                           "input": {"file_path": nested_r}}]}},
+            {"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": tok, "is_error": False},
+                {"type": "text", "text": f"<system-reminder>{tok}</system-reminder>"},
+            ]}},
+        ]
+    elif case == "top_level_only_not_in_tool_result":
+        events = [
+            {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t1", "name": "Read",
+                                                           "input": {"file_path": inside_r}}]}},
+            {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1",
+                                                      "content": "inside only", "is_error": False}]},
+             "toolUseResult": {"attachment": tok}},
+        ]
+    elif case == "errored_tool_result":
+        events = [
+            {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t1", "name": "Read",
+                                                           "input": {"file_path": nested_r}}]}},
+            {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1",
+                                                      "content": tok, "is_error": True}]}},
+        ]
+    elif case == "refused_meta_deny":
+        events = [
+            {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t1", "name": "Read",
+                                                           "input": {"file_path": nested_r}}]}},
+            {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1",
+                                                      "content": tok, "is_error": False}]},
+             "tool_result_meta": [{"id": "t1", "permission_decision": {"decision": "deny"}}]},
+        ]
+    elif case == "refused_meta_reject":
+        events = [
+            {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t1", "name": "Read",
+                                                           "input": {"file_path": nested_r}}]}},
+            {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1",
+                                                      "content": tok, "is_error": False}]},
+             "tool_result_meta": [{"id": "t1", "permission_decision": {"decision": "reject"}}]},
+        ]
+    elif case == "refused_permission_denials":
+        events = [
+            {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t1", "name": "Read",
+                                                           "input": {"file_path": nested_r}}]}},
+            {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1",
+                                                      "content": tok, "is_error": False}]}},
+        ]
+        denials = [{"tool_use_id": "t1", "tool_name": "Read"}]
+    elif case == "unknown_tool_use_id":
+        events = [
+            {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "missing",
+                                                      "content": tok, "is_error": False}]}},
+        ]
+    elif case == "duplicate_tool_use_id":
+        events = [
+            {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "dup",
+                                                      "content": tok, "is_error": False}]}},
+        ]
+        tool_uses = [
+            {"id": "dup", "name": "Read", "input": {"file_path": inside_r}},
+            {"id": "dup", "name": "Read", "input": {"file_path": nested_r}},
+        ]
+    elif case == "unparseable_json_line":
+        events = [f"{{not-json {tok}"]
+    elif case == "non_dict_json_line":
+        events = [json.dumps([tok])]
+    elif case == "system_event":
+        events = [{"type": "system", "subtype": "init", "extra": tok}]
+    elif case == "result_event":
+        events = [{"type": "result", "subtype": "success", "structured_output": {"note": tok}}]
+    elif case == "assistant_before_read":
+        events = [
+            {"type": "assistant", "message": {"content": [{"type": "text", "text": tok}]}},
+            {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t1", "name": "Read",
+                                                           "input": {"file_path": nested_r}}]}},
+            {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1",
+                                                      "content": tok, "is_error": False}]}},
+        ]
+    elif case == "result_before_tool_use":
+        events = [      # 2026-12-18 (adversary L2): a result that precedes its own tool_use never counts as fetched
+            {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1",
+                                                      "content": tok, "is_error": False}]}},
+            {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t1", "name": "Read",
+                                                           "input": {"file_path": nested_r}}]}},
+        ]
+    else:
+        raise AssertionError(case)
+
+    mod, run = _synthetic_run(events, tool_uses=tool_uses, denials=denials)
+    loaded, evidence = mod.judge_instruction_files(run, canaries, wtr)
+    assert loaded == {"sub/CLAUDE.md": True}, (case, loaded, evidence)
+    assert "sub/CLAUDE.md" in evidence
 
 
 MEMORY_ENV = {"CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1", "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}

@@ -101,7 +101,7 @@ def test_cli_stdout_write_check_cycle(root):
 def test_legacy_drift_in_policy_value_is_detected(root):
     acx.write_unified(root)
     gates = root / "config/gates.toml"
-    gates.write_text(gates.read_text().replace("frontier1_per_wave = ", "frontier1_per_wave = 9", 1))
+    gates.write_text(gates.read_text().replace("frontier1_agent_calls_per_day = ", "frontier1_agent_calls_per_day = 9", 1))
     code, _ = acx.check_unified(root)
     assert code == 1
 

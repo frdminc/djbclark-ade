@@ -5,7 +5,10 @@ Uses the dedicated bounded, deletable `ADE_CLIP_V1` JetStream carrier over local
 domain-separated Ed25519 signatures (`ADE-CLIP-V1\\x00` via `bin/ade_sign.py` and
 `lib/ade-sign`), static key-registry host binding (`clip-host:<sender_host>`),
 TTL/future-skew checks, SQLite replay protection, at-most-once local attempt
-tracking, and per-tick/per-minute apply rate limits. Never logs clipboard text.
+tracking, per-tick/per-minute apply rate limits, fail-closed text validation
+(refusing NUL, terminal controls, bidi controls, zero-width, and Unicode tag
+characters `U+E0000`–`U+E007F`), and consent-by-paste plus a best-effort local
+macOS after-delivery notification (validated metadata only, never clipboard text).
 """
 from __future__ import annotations
 
@@ -67,6 +70,19 @@ HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 # Forbidden terminal control characters (NUL checked separately; TAB 0x09, LF 0x0A, CR 0x0D allowed):
 # C0 0x01-0x08, 0x0B-0x0C, 0x0E-0x1F (includes ESC 0x1B), DEL 0x7F, and C1 U+0080-U+009F.
 FORBIDDEN_CONTROL_RE = re.compile(r"[\x01-\x08\x0b\x0c\x0e-\x1f\x7f\u0080-\u009f]")
+# Forbidden Unicode bidi controls, zero-width characters (operator ruling 2026-12-18, #1573 Part 2), and
+# invisible Unicode tag characters U+E0000-U+E007F (#1603: language tag U+E0001, ASCII tag block
+# U+E0020-U+E007E, cancel tag U+E007F, and reserved code points in the block):
+# U+061C, U+200B-U+200F, U+202A-U+202E, U+2060, U+2066-U+2069, U+FEFF, U+E0000-U+E007F.
+# Refused, never stripped. Note this also refuses ZWJ (U+200D) and ZWNJ (U+200C), so emoji ZWJ sequences
+# and some Persian/Indic text cannot be relayed.
+# `lib/ade-coord/clip-text-policy.js` (`hasForbiddenClipFormatChar`) keeps the identical set; both test suites pin it.
+FORBIDDEN_FORMAT_RE = re.compile("[\u061c\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff\U000e0000-\U000e007f]")
+FORMAT_CHARS_REASON = "bidi_or_zero_width"
+NOTIFY_TIMEOUT_S = 5.0
+NOTIFY_FIELD_MAX = 64
+NOTIFY_TITLE = "ADE clipboard"
+NOTIFY_OSASCRIPT = "/usr/bin/osascript"
 
 CLIP_ENVELOPE_KEYS = frozenset({
     "type",
@@ -397,7 +413,7 @@ def socket_rpc(sock_path: Path, command: str, body: dict[str, Any], *, generatio
 
 
 def validate_input_bytes(raw: bytes, *, max_bytes: int = MAX_CLIP_BYTES) -> tuple[str, int, str]:
-    """Validate raw clipboard bytes. Refuses oversized input, NUL, forbidden control bytes, and invalid UTF-8."""
+    """Validate raw clipboard bytes. Refuses (never strips) oversized input, NUL, invalid UTF-8, forbidden control bytes, bidi controls, zero-width characters, and Unicode tag characters (U+E0000-U+E007F)."""
     if not isinstance(raw, (bytes, bytearray)):
         raise ClipError("expected raw bytes")
     data = bytes(raw)
@@ -411,6 +427,10 @@ def validate_input_bytes(raw: bytes, *, max_bytes: int = MAX_CLIP_BYTES) -> tupl
         raise ClipError("clipboard payload is not valid UTF-8") from exc
     if FORBIDDEN_CONTROL_RE.search(text):
         raise ClipError("clipboard payload contains forbidden control bytes (refused, never stripped)")
+    if FORBIDDEN_FORMAT_RE.search(text):
+        raise ClipError(
+            "clipboard payload contains bidi control, zero-width, or Unicode tag characters (refused, never stripped)"
+        )
     return text, len(data), sha256_hex(data)
 
 
@@ -898,6 +918,8 @@ def verify_signed_clip_envelope(
         raise ClipValidationError("payload_contains_nul")
     if FORBIDDEN_CONTROL_RE.search(text):
         raise ClipValidationError("control_bytes")
+    if FORBIDDEN_FORMAT_RE.search(text):
+        raise ClipValidationError(FORMAT_CHARS_REASON)
     try:
         raw = text.encode("utf-8")
     except UnicodeEncodeError as exc:
@@ -996,6 +1018,70 @@ def _classify_clip_result(returncode: int, stderr_bytes: bytes) -> tuple[str, bo
     ):
         return "applied_verify_warned", True
     return "failed", False
+
+
+def _notify_field(value: Any) -> str:
+    """Printable-ASCII-only, length-capped notification field (validated token/host values only)."""
+    text = value if isinstance(value, str) else ""
+    text = "".join(ch for ch in text if 0x20 < ord(ch) < 0x7F)
+    return text[:NOTIFY_FIELD_MAX] or "unknown"
+
+
+def post_clip_notification(
+    sender_host: str,
+    sender_role: str,
+    char_count: int,
+    *,
+    notify_bin_override: str | None = None,
+    allow_non_darwin: bool = False,
+) -> bool:
+    """Post a local macOS notification after a delivery (operator ruling 2026-12-18, #1573 Part 2).
+
+    The text comes only from the already-validated sender host and role plus the character count; clipboard
+    content is never part of it. Values go to `osascript` as argv items read by `on run argv`, never through a shell
+    or an AppleScript string.
+
+    Notifier override policy (#1603): ambient `ADE_CLIP_NOTIFY_BIN` is ignored on production macOS
+    (`sys.platform == "darwin"` with `allow_non_darwin=False`) so deliveries always invoke `/usr/bin/osascript`;
+    `ADE_CLIP_NOTIFY_BIN` is honored only off macOS or when `allow_non_darwin=True`, while explicit
+    `notify_bin_override` remains available for unit tests. Returns False on subprocess, OS, timeout, or path
+    value errors so a notification failure never undoes or blocks the delivery.
+    """
+    env_notify_bin = (
+        os.environ.get("ADE_CLIP_NOTIFY_BIN", "").strip()
+        if (sys.platform != "darwin" or allow_non_darwin)
+        else ""
+    )
+    raw = notify_bin_override.strip() if notify_bin_override is not None else env_notify_bin
+    if raw:
+        notify_bin = str(Path(raw).expanduser())
+    elif sys.platform == "darwin" and not allow_non_darwin:
+        notify_bin = NOTIFY_OSASCRIPT
+    else:
+        return False
+    host = _notify_field(sender_host)
+    role = _notify_field(sender_role)
+    count = char_count if isinstance(char_count, int) and char_count >= 0 else 0
+    message = f"Clipboard from {host} ({role}) — {count} chars"
+    argv = [
+        notify_bin,
+        "-e", "on run argv",
+        "-e", "display notification (item 1 of argv) with title (item 2 of argv)",
+        "-e", "end run",
+        message,
+        NOTIFY_TITLE,
+    ]
+    try:
+        proc = subprocess.run(
+            argv,
+            capture_output=True,
+            timeout=NOTIFY_TIMEOUT_S,
+            env=_safe_clip_env(),
+            check=False,
+        )
+    except (subprocess.SubprocessError, OSError, ValueError):
+        return False
+    return proc.returncode == 0
 
 
 def _acquire_recv_lock(replay_db: Path, role_id: str) -> int | None:
@@ -1175,6 +1261,7 @@ def recv_once(
     minute_window: deque[float] | None = None,
     clip_bin_override: str | None = None,
     coord_bin_override: str | None = None,
+    notify_bin_override: str | None = None,
     sock_override: str | None = None,
     static_keys_path: Path | None = None,
     replay_db_path: Path | None = None,
@@ -1183,7 +1270,7 @@ def recv_once(
     now_ms: int | None = None,
     log_stream: Any = None,
 ) -> dict[str, Any]:
-    """Pull ADE_CLIP_V1 messages, verify Ed25519 signature + host binding + replay, apply at most once, and ack."""
+    """Pull ADE_CLIP_V1 messages, verify Ed25519 signature + host binding + text policy + replay, apply at most once (paste is consent, no per-delivery approval), ack, and post a best-effort local macOS notice on success."""
     if not allow_non_darwin and sys.platform != "darwin":
         raise NoRouteError("ade-clip-recv runs on macOS only")
     role_id = safe_token(role_id, "role_id")
@@ -1398,6 +1485,15 @@ def recv_once(
                 "sha256_prefix": sha_prefix,
             }
             if did_apply:
+                # Consent-by-paste plus notice (operator ruling 2026-12-18): no approval step; tell the operator after.
+                notified = post_clip_notification(
+                    sender_host,
+                    sender_role,
+                    len(raw_bytes.decode("utf-8")),
+                    notify_bin_override=notify_bin_override,
+                    allow_non_darwin=allow_non_darwin,
+                )
+                entry["notified"] = notified
                 applied_list.append(entry)
                 if log_stream is not None:
                     print(
@@ -1405,6 +1501,8 @@ def recv_once(
                         f"bytes={len(raw_bytes)} sha256={sha_prefix}",
                         file=log_stream,
                     )
+                    if not notified:
+                        print(f"ade-clip-recv: notify_failed msg={msg_id} (delivery stands)", file=log_stream)
             else:
                 failed_list.append({**entry, "clip_rc": clip_rc})
                 if log_stream is not None:
@@ -1438,6 +1536,7 @@ def recv_watch(
     duration_s: float = DEFAULT_RECV_DURATION_S,
     clip_bin_override: str | None = None,
     coord_bin_override: str | None = None,
+    notify_bin_override: str | None = None,
     sock_override: str | None = None,
     static_keys_path: Path | None = None,
     replay_db_path: Path | None = None,
@@ -1480,6 +1579,7 @@ def recv_watch(
                     minute_window=minute_window,
                     clip_bin_override=clip_bin_override,
                     coord_bin_override=coord_bin_override,
+                    notify_bin_override=notify_bin_override,
                     sock_override=sock_override,
                     static_keys_path=static_keys_path,
                     replay_db_path=replay_db_path,
@@ -1598,7 +1698,7 @@ def main_send(argv: list[str] | None = None) -> int:
 def main_recv(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="ade-clip-recv",
-        description="Pull Ed25519-signed clipboard messages from ADE_CLIP_V1 on the Mac and apply at most once via clip.",
+        description="Pull Ed25519-signed clipboard messages from ADE_CLIP_V1 on the Mac, apply at most once via clip (no per-delivery approval), and post a local macOS notice.",
     )
     parser.add_argument("--role", default=os.environ.get("ADE_CLIP_ROLE", DEFAULT_ROLE), help=f"Mac coord role to pull (default: {DEFAULT_ROLE})")
     parser.add_argument("--limit", default=str(DEFAULT_RECV_LIMIT), help=f"Max messages per pull (default: {DEFAULT_RECV_LIMIT})")
@@ -1612,6 +1712,7 @@ def main_recv(argv: list[str] | None = None) -> int:
     parser.add_argument("--duration", default=str(DEFAULT_RECV_DURATION_S), help=f"Watch duration seconds; 0 runs until signal (default: {DEFAULT_RECV_DURATION_S:g})")
     parser.add_argument("--clip-bin", default=None, help="Explicit path to local clip executable (or ADE_CLIP_BIN)")
     parser.add_argument("--coord-bin", default=None, help="Explicit path to bin/ade-coord executable (or ADE_CLIP_COORD_BIN)")
+    parser.add_argument("--notify-bin", default=None, help="Explicit osascript-compatible executable for the after-delivery notice (tests; env ADE_CLIP_NOTIFY_BIN is honored only off macOS or with --allow-non-darwin)")
     parser.add_argument("--sock", default=None, help="Explicit coord.sock path override (or ADE_CLIP_COORD_SOCK)")
     parser.add_argument("--allow-non-darwin", action="store_true", help="Allow running outside macOS (for unit tests)")
     parser.add_argument("--json", action="store_true", dest="as_json", help="Emit safe structured JSON summary on stdout")
@@ -1635,6 +1736,7 @@ def main_recv(argv: list[str] | None = None) -> int:
                 duration_s=duration_s,
                 clip_bin_override=args.clip_bin,
                 coord_bin_override=args.coord_bin,
+                notify_bin_override=args.notify_bin,
                 sock_override=args.sock,
                 allow_non_darwin=args.allow_non_darwin,
                 log_stream=sys.stderr,
@@ -1648,6 +1750,7 @@ def main_recv(argv: list[str] | None = None) -> int:
                 max_per_minute=max_per_minute,
                 clip_bin_override=args.clip_bin,
                 coord_bin_override=args.coord_bin,
+                notify_bin_override=args.notify_bin,
                 sock_override=args.sock,
                 allow_non_darwin=args.allow_non_darwin,
                 log_stream=sys.stderr,

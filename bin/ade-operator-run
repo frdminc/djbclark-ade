@@ -12,7 +12,22 @@ Usage:
 Solves:
   run operator secret entry and interactive local steps from a non-secret JSON manifest
   using getpass, file-to-base64, stdin-only secretspec or sudo-secretspec set, preflight
-  and postflight checks, deterministic exit codes, and paseo send --no-wait notification.
+  and postflight checks, deterministic exit codes, and paseo send --json --no-wait
+  --behavior queue notification with structured JSON receipt verification.
+
+Notes:
+  - `--dry-run` skips live vault reads (`sudo-secretspec export-declarations`,
+    `secret_present`, `skip_if_present`), manifest `file_path` reads, subprocess
+    commands/steps, notifications, and report writes so it never triggers Touch ID /
+    `sudo-ask` or mutates state.
+  - `sudo-secretspec` read/write operations (`secrets`, `secret_present`) support
+    `profile="default"` only and do not accept `provider` overrides (use
+    `backend="secretspec"` for multi-profile writes or explicit vault providers;
+    read-only `preflight` `secret_declared` checks may specify any profile because
+    `export-declarations` returns all profiles).
+  - `--report-json` writes an atomic private (`0600`) non-secret JSON report on success
+    and on post-validation runtime failures in live mode (skipped in `--dry-run` and on
+    CLI/manifest validation errors).
 
 Environment overrides (explicit binary injection without mutating PATH):
   ADE_OPERATOR_SUDO_SECRETSPEC_BIN  Override path to `sudo-secretspec` binary.
@@ -47,6 +62,7 @@ import subprocess
 import sys
 import tempfile
 from typing import Any, Callable, NoReturn, Sequence
+import unicodedata
 import uuid
 
 sys.path[:0] = [d for d in (os.path.dirname(os.path.realpath(__file__)),) if d not in sys.path]   # python3 -I has no script dir
@@ -64,6 +80,8 @@ SCRIPT_NAME = "ade-operator-run"
 SCHEMA_VERSION = 1
 DEFAULT_TIMEOUT_SEC = 45
 MAX_MANIFEST_BYTES = 256 * 1024
+MAX_MANIFEST_DEPTH = 32
+MAX_MANIFEST_NODES = 10_000
 DEFAULT_MAX_FILE_BYTES = 1024 * 1024
 HARD_MAX_FILE_BYTES = 16 * 1024 * 1024
 
@@ -85,16 +103,39 @@ _VALID_SOURCES = frozenset({"getpass", "file_base64", "file"})
 _VALID_PREFLIGHT_KINDS = frozenset({"binary", "path_exists", "secret_declared", "secret_present", "command"})
 _VALID_POSTFLIGHT_KINDS = frozenset({"secret_present", "file_mode", "path_exists", "command"})
 
+# Only verified encrypted-at-rest read/write vault providers from SecretSpec's provider catalog
+# (bare scheme names only — no URIs such as `onepassword://vault` or `dotenv://...`) are allowed.
+# Plaintext/file/env/null providers (`dotenv`, `file`, `env`, `null`) are refused fail-closed.
+_ALLOWED_PROVIDERS = frozenset({
+    "keyring",
+    "onepassword",
+    "lastpass",
+    "pass",
+    "gopass",
+    "protonpass",
+    "passbolt",
+    "keeper",
+    "doppler",
+    "vault",
+    "openbao",
+    "bw",
+    "bws",
+    "awssm",
+    "awsps",
+    "gcsm",
+    "akv",
+    "scaleway",
+    "setec",
+    "infisical",
+})
+
 _SECRET_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,127}$")
 _PROFILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-_PROVIDER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,63}$")
+_PROVIDER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _TASK_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _SHA8_RE = re.compile(r"^[0-9a-f]{8}$")
 _MODE_RE = re.compile(r"^0?[0-7]{3,4}$")
-_UUID_SEARCH_RE = re.compile(
-    r"\b([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\b"
-)
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
 
 # Keys forbidden anywhere in a manifest because they indicate embedded secret values.
@@ -267,8 +308,31 @@ def _is_strict_int(val: Any) -> bool:
     return isinstance(val, int) and not isinstance(val, bool)
 
 
+def _is_unsafe_display_char(ch: str) -> bool:
+    """True for ASCII/C1 control characters, Unicode format/bidi characters (Cf), and line/paragraph separators."""
+    code = ord(ch)
+    if code < 32 or code == 127:
+        return True
+    return unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp")
+
+
+def _contains_unsafe_display_chars(text: str) -> bool:
+    return any(_is_unsafe_display_char(ch) for ch in text)
+
+
+def _safe_display_path(path: str | Path) -> str:
+    """Quote a path with repr() and escape any remaining control or Unicode format/bidi characters."""
+    quoted = repr(str(path))
+    if not _contains_unsafe_display_chars(quoted):
+        return quoted
+    return "".join(f"\\u{ord(ch):04x}" if _is_unsafe_display_char(ch) else ch for ch in quoted)
+
+
 def _sanitize_text(text: str) -> str:
-    return _CTRL_RE.sub(" ", text).strip()
+    cleaned = _CTRL_RE.sub(" ", text)
+    if _contains_unsafe_display_chars(cleaned):
+        cleaned = "".join(" " if _is_unsafe_display_char(ch) else ch for ch in cleaned)
+    return cleaned.strip()
 
 
 def _validate_secret_name(name: Any, *, where: str = "secret name") -> str:
@@ -287,8 +351,15 @@ def _validate_profile(profile: Any, *, where: str = "profile") -> str:
 
 
 def _validate_provider(provider: Any, *, where: str = "provider") -> str:
-    if not isinstance(provider, str) or not _PROVIDER_RE.fullmatch(provider):
-        raise StepError(EXIT_USAGE, f"invalid {where}: {provider!r}")
+    if not isinstance(provider, str) or not _PROVIDER_RE.fullmatch(provider) or provider not in _ALLOWED_PROVIDERS:
+        raise StepError(
+            EXIT_USAGE,
+            f"invalid or disallowed {where}: {provider!r} "
+            f"(only bare SecretSpec vault provider names are allowed; URIs such as onepassword://vault or dotenv:// "
+            f"and plaintext/file/env providers are disallowed; "
+            f"allowed vault providers: {', '.join(sorted(_ALLOWED_PROVIDERS))})",
+            fix="use an approved bare vault provider such as 'keyring' or omit provider to use secretspec.toml/user defaults",
+        )
     return provider
 
 
@@ -296,6 +367,69 @@ def _validate_backend(backend: Any, *, where: str = "backend") -> str:
     if not isinstance(backend, str) or backend not in _VALID_BACKENDS:
         raise StepError(EXIT_USAGE, f"invalid {where}: expected one of {sorted(_VALID_BACKENDS)}, got {backend!r}")
     return backend
+
+
+def _validate_backend_options(
+    backend: str,
+    profile: str,
+    provider: str | None,
+    *,
+    where: str,
+    allow_nondefault_profile: bool = False,
+) -> None:
+    """Enforce backend-specific constraints (sudo-secretspec get/set support default profile only and no provider override)."""
+    if backend == "sudo-secretspec":
+        if profile != "default" and not allow_nondefault_profile:
+            raise StepError(
+                EXIT_USAGE,
+                f"{where}: sudo-secretspec backend only supports profile='default' (got {profile!r}); "
+                "sudo-secretspec get/set do not accept --profile",
+                fix="omit profile (or set profile='default') for sudo-secretspec, or use backend='secretspec'",
+            )
+        if provider is not None:
+            raise StepError(
+                EXIT_USAGE,
+                f"{where}: sudo-secretspec backend does not support provider overrides (got {provider!r})",
+                fix="omit provider for sudo-secretspec, or use backend='secretspec'",
+            )
+
+
+def _resolve_item_backend_profile_provider(
+    item: dict[str, Any],
+    *,
+    default_backend: str,
+    default_profile: str,
+    default_provider: str | None,
+    where: str,
+    allow_provider: bool = True,
+    allow_nondefault_profile: bool = False,
+) -> tuple[str, str, str | None]:
+    backend = _validate_backend(item.get("backend", default_backend), where=f"{where}.backend")
+    if item.get("profile") is not None:
+        profile = _validate_profile(item["profile"], where=f"{where}.profile")
+    elif backend == "sudo-secretspec" and default_backend != "sudo-secretspec" and not allow_nondefault_profile:
+        profile = "default"
+    else:
+        profile = default_profile
+
+    if allow_provider:
+        if item.get("provider") is not None:
+            provider = _validate_provider(item["provider"], where=f"{where}.provider")
+        elif backend == "sudo-secretspec" and default_backend != "sudo-secretspec":
+            provider = None
+        else:
+            provider = default_provider
+    else:
+        provider = None
+
+    _validate_backend_options(
+        backend,
+        profile,
+        provider,
+        where=where,
+        allow_nondefault_profile=allow_nondefault_profile,
+    )
+    return backend, profile, provider
 
 
 def _validate_nonempty_str(val: Any, *, where: str) -> str:
@@ -353,33 +487,83 @@ def validate_agent_id(agent_id: str) -> str:
     return str(parsed)
 
 
-def _scan_manifest_for_secrets(obj: Any, path: str = "$") -> None:
-    """Fail closed if any manifest key or string value carries secret material."""
-    if isinstance(obj, dict):
-        for raw_key, val in obj.items():
-            if not isinstance(raw_key, str):
-                raise StepError(EXIT_USAGE, f"manifest keys must be strings at {path}")
-            norm_key = raw_key.strip().lower().replace("-", "_")
-            if norm_key in _FORBIDDEN_SECRET_KEYS:
+def _check_json_nesting_depth(
+    text: str,
+    *,
+    max_depth: int = MAX_MANIFEST_DEPTH,
+    label: str = "manifest",
+) -> None:
+    """Iteratively reject JSON payloads whose object/array nesting exceeds `max_depth`."""
+    depth = 0
+    in_string = False
+    escape = False
+    for ch in text:
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in ("{", "["):
+            depth += 1
+            if depth > max_depth:
                 raise StepError(
                     EXIT_USAGE,
-                    f"manifest must not contain secret values (forbidden key {raw_key!r} at {path})",
-                    fix="remove secret values from the manifest; collect secrets at runtime via getpass or file_base64",
+                    f"{label} exceeds maximum JSON nesting depth ({max_depth})",
+                    fix=f"simplify the {label} structure (maximum nesting depth is {max_depth})",
                 )
-            _scan_manifest_for_secrets(val, f"{path}.{raw_key}")
-    elif isinstance(obj, list):
-        for idx, item in enumerate(obj):
-            _scan_manifest_for_secrets(item, f"{path}[{idx}]")
-    elif isinstance(obj, str):
-        if "\x00" in obj:
-            raise StepError(EXIT_USAGE, f"manifest string at {path} contains a NUL byte")
-        for label, pat in _SECRET_LITERAL_PATTERNS:
-            if pat.search(obj):
-                raise StepError(
-                    EXIT_USAGE,
-                    f"manifest must not contain secret values (detected {label} pattern at {path})",
-                    fix="remove literal secrets from the manifest; pass only non-secret names, paths, and sha8 fingerprints",
-                )
+        elif ch in ("}", "]"):
+            depth = max(0, depth - 1)
+
+
+def _scan_manifest_for_secrets(obj: Any) -> None:
+    """Iteratively fail closed if any manifest key/value carries secrets or exceeds depth/node limits."""
+    stack: list[tuple[Any, str, int]] = [(obj, "$", 0)]
+    nodes = 0
+    while stack:
+        cur, path, depth = stack.pop()
+        nodes += 1
+        if nodes > MAX_MANIFEST_NODES:
+            raise StepError(
+                EXIT_USAGE,
+                f"manifest exceeds maximum structure size ({MAX_MANIFEST_NODES} nodes)",
+                fix="reduce the number of entries in the manifest",
+            )
+        if depth > MAX_MANIFEST_DEPTH:
+            raise StepError(
+                EXIT_USAGE,
+                f"manifest exceeds maximum JSON nesting depth ({MAX_MANIFEST_DEPTH})",
+                fix=f"simplify the manifest structure (maximum nesting depth is {MAX_MANIFEST_DEPTH})",
+            )
+        if isinstance(cur, dict):
+            for raw_key, val in cur.items():
+                if not isinstance(raw_key, str):
+                    raise StepError(EXIT_USAGE, f"manifest keys must be strings at {path}")
+                norm_key = raw_key.strip().lower().replace("-", "_")
+                if norm_key in _FORBIDDEN_SECRET_KEYS:
+                    raise StepError(
+                        EXIT_USAGE,
+                        f"manifest must not contain secret values (forbidden key {raw_key!r} at {path})",
+                        fix="remove secret values from the manifest; collect secrets at runtime via getpass or file_base64",
+                    )
+                stack.append((val, f"{path}.{raw_key}", depth + 1))
+        elif isinstance(cur, list):
+            for idx, item in enumerate(cur):
+                stack.append((item, f"{path}[{idx}]", depth + 1))
+        elif isinstance(cur, str):
+            if "\x00" in cur:
+                raise StepError(EXIT_USAGE, f"manifest string at {path} contains a NUL byte")
+            for label, pat in _SECRET_LITERAL_PATTERNS:
+                if pat.search(cur):
+                    raise StepError(
+                        EXIT_USAGE,
+                        f"manifest must not contain secret values (detected {label} pattern at {path})",
+                        fix="remove literal secrets from the manifest; pass only non-secret names, paths, and sha8 fingerprints",
+                    )
 
 
 def _reject_unknown_keys(obj: dict[str, Any], allowed: frozenset[str], *, where: str) -> None:
@@ -489,7 +673,19 @@ def _normalize_optional_path(val: Any, *, where: str) -> str | None:
     if val is None:
         return None
     text = _validate_nonempty_str(val, where=where)
-    return str(Path(text).expanduser())
+    if _contains_unsafe_display_chars(text):
+        raise StepError(
+            EXIT_USAGE,
+            f"{where} must not contain control or Unicode format/bidi characters",
+            fix=f"remove control or hidden Unicode format characters from {where}",
+        )
+    normalized = str(Path(text).expanduser())
+    if _contains_unsafe_display_chars(normalized):
+        raise StepError(
+            EXIT_USAGE,
+            f"{where} expanded to a path containing control or Unicode format/bidi characters",
+        )
+    return normalized
 
 
 def load_and_validate_manifest(path: Path, *, default_timeout: int = DEFAULT_TIMEOUT_SEC) -> dict[str, Any]:
@@ -502,12 +698,21 @@ def load_and_validate_manifest(path: Path, *, default_timeout: int = DEFAULT_TIM
         label="manifest",
     )
     try:
-        doc = json.loads(raw_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError) as exc:
+        raw_text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
         raise StepError(
             EXIT_USAGE,
             f"invalid JSON in manifest {path} ({type(exc).__name__})",
             fix=f"verify {path} is valid UTF-8 JSON",
+        ) from None
+    _check_json_nesting_depth(raw_text, max_depth=MAX_MANIFEST_DEPTH, label=f"manifest {path}")
+    try:
+        doc = json.loads(raw_text)
+    except (ValueError, RecursionError) as exc:
+        raise StepError(
+            EXIT_USAGE,
+            f"invalid JSON in manifest {path} ({type(exc).__name__})",
+            fix=f"verify {path} is valid UTF-8 JSON within nesting limit ({MAX_MANIFEST_DEPTH})",
         ) from None
     if not isinstance(doc, dict):
         raise StepError(EXIT_USAGE, f"manifest {path} must be a JSON object")
@@ -550,6 +755,7 @@ def load_and_validate_manifest(path: Path, *, default_timeout: int = DEFAULT_TIM
         if ss_defaults_raw.get("provider") is not None
         else None
     )
+    _validate_backend_options(default_backend, default_profile, default_provider, where="manifest.secretspec")
     default_cwd = _normalize_optional_path(ss_defaults_raw.get("cwd"), where="manifest.secretspec.cwd")
     default_decl_file = _normalize_optional_path(
         ss_defaults_raw.get("declarations_file"),
@@ -573,7 +779,13 @@ def load_and_validate_manifest(path: Path, *, default_timeout: int = DEFAULT_TIM
         fix = _sanitize_text(_validate_nonempty_str(item["fix"], where=f"{where}.fix")) if item.get("fix") is not None else None
         norm: dict[str, Any] = {"kind": kind, "label": label, "fix": fix}
         if kind == "binary":
-            norm["name"] = _validate_nonempty_str(item.get("name"), where=f"{where}.name")
+            bin_name = _validate_nonempty_str(item.get("name"), where=f"{where}.name")
+            if _contains_unsafe_display_chars(bin_name):
+                raise StepError(
+                    EXIT_USAGE,
+                    f"{where}.name must not contain control or Unicode format/bidi characters",
+                )
+            norm["name"] = bin_name
         elif kind == "path_exists":
             norm["path"] = _normalize_optional_path(item.get("path"), where=f"{where}.path")
             if norm["path"] is None:
@@ -592,8 +804,15 @@ def load_and_validate_manifest(path: Path, *, default_timeout: int = DEFAULT_TIM
                 norm["mode_str"], norm["mode_int"] = None, None
         elif kind == "secret_declared":
             norm["name"] = _validate_secret_name(item.get("name"), where=f"{where}.name")
-            norm["backend"] = _validate_backend(item.get("backend", default_backend), where=f"{where}.backend")
-            norm["profile"] = _validate_profile(item.get("profile", default_profile), where=f"{where}.profile")
+            norm["backend"], norm["profile"], _ = _resolve_item_backend_profile_provider(
+                item,
+                default_backend=default_backend,
+                default_profile=default_profile,
+                default_provider=default_provider,
+                where=where,
+                allow_provider=False,
+                allow_nondefault_profile=True,
+            )
             norm["cwd"] = _normalize_optional_path(item.get("cwd"), where=f"{where}.cwd") or default_cwd
             norm["declarations_file"] = (
                 _normalize_optional_path(item.get("declarations_file"), where=f"{where}.declarations_file")
@@ -606,12 +825,13 @@ def load_and_validate_manifest(path: Path, *, default_timeout: int = DEFAULT_TIM
             )
         elif kind == "secret_present":
             norm["name"] = _validate_secret_name(item.get("name"), where=f"{where}.name")
-            norm["backend"] = _validate_backend(item.get("backend", default_backend), where=f"{where}.backend")
-            norm["profile"] = _validate_profile(item.get("profile", default_profile), where=f"{where}.profile")
-            norm["provider"] = (
-                _validate_provider(item["provider"], where=f"{where}.provider")
-                if item.get("provider") is not None
-                else default_provider
+            norm["backend"], norm["profile"], norm["provider"] = _resolve_item_backend_profile_provider(
+                item,
+                default_backend=default_backend,
+                default_profile=default_profile,
+                default_provider=default_provider,
+                where=where,
+                allow_provider=True,
             )
             norm["cwd"] = _normalize_optional_path(item.get("cwd"), where=f"{where}.cwd") or default_cwd
             norm["reason"] = (
@@ -641,12 +861,13 @@ def load_and_validate_manifest(path: Path, *, default_timeout: int = DEFAULT_TIM
         source = item.get("source", "getpass")
         if not isinstance(source, str) or source not in _VALID_SOURCES:
             raise StepError(EXIT_USAGE, f"{where}.source must be one of {sorted(_VALID_SOURCES)}")
-        backend = _validate_backend(item.get("backend", default_backend), where=f"{where}.backend")
-        profile = _validate_profile(item.get("profile", default_profile), where=f"{where}.profile")
-        provider = (
-            _validate_provider(item["provider"], where=f"{where}.provider")
-            if item.get("provider") is not None
-            else default_provider
+        backend, profile, provider = _resolve_item_backend_profile_provider(
+            item,
+            default_backend=default_backend,
+            default_profile=default_profile,
+            default_provider=default_provider,
+            where=where,
+            allow_provider=True,
         )
         cwd = _normalize_optional_path(item.get("cwd"), where=f"{where}.cwd") or default_cwd
         decl_file = (
@@ -775,12 +996,13 @@ def load_and_validate_manifest(path: Path, *, default_timeout: int = DEFAULT_TIM
         norm = {"kind": kind, "label": label, "fix": fix}
         if kind == "secret_present":
             norm["name"] = _validate_secret_name(item.get("name"), where=f"{where}.name")
-            norm["backend"] = _validate_backend(item.get("backend", default_backend), where=f"{where}.backend")
-            norm["profile"] = _validate_profile(item.get("profile", default_profile), where=f"{where}.profile")
-            norm["provider"] = (
-                _validate_provider(item["provider"], where=f"{where}.provider")
-                if item.get("provider") is not None
-                else default_provider
+            norm["backend"], norm["profile"], norm["provider"] = _resolve_item_backend_profile_provider(
+                item,
+                default_backend=default_backend,
+                default_profile=default_profile,
+                default_provider=default_provider,
+                where=where,
+                allow_provider=True,
             )
             norm["cwd"] = _normalize_optional_path(item.get("cwd"), where=f"{where}.cwd") or default_cwd
             norm["reason"] = (
@@ -970,12 +1192,20 @@ def _load_declared_names(
                 fix="verify sudo-secretspec health and declarations store",
                 phase="preflight",
             )
+        raw_out = res.stdout or b""
+        if len(raw_out) > MAX_MANIFEST_BYTES:
+            raise StepError(
+                EXIT_PREFLIGHT,
+                f"sudo-secretspec export-declarations output exceeds size limit ({len(raw_out)} > {MAX_MANIFEST_BYTES} bytes)",
+                fix="verify sudo-secretspec declarations store",
+                phase="preflight",
+            )
         parse_err: str | None = None
         names: frozenset[str] = frozenset()
         try:
-            text = (res.stdout or b"").decode("utf-8")
+            text = raw_out.decode("utf-8")
             names = _parse_declared_names(text, profile)
-        except (UnicodeDecodeError, ValueError) as exc:
+        except (UnicodeDecodeError, ValueError, RecursionError) as exc:
             parse_err = type(exc).__name__
         if parse_err is not None:
             raise StepError(
@@ -1000,7 +1230,7 @@ def _load_declared_names(
     names = frozenset()
     try:
         names = _parse_declared_names(raw.decode("utf-8"), profile)
-    except (UnicodeDecodeError, ValueError) as exc:
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
         parse_err = type(exc).__name__
     if parse_err is not None:
         raise StepError(
@@ -1258,14 +1488,38 @@ def _validate_secret_value(val: str, spec: dict[str, Any]) -> str:
     return val
 
 
+def _format_vault_target(spec: dict[str, Any]) -> str:
+    """Return a concise non-secret description of the vault backend, profile, provider, and cwd."""
+    backend = spec["backend"]
+    if backend == "sudo-secretspec":
+        return "sudo-secretspec (profile=default)"
+    cwd = spec.get("cwd")
+    provider = spec.get("provider")
+    if provider:
+        provider_desc = provider
+    elif cwd:
+        provider_desc = f"default (from {_safe_display_path(Path(cwd) / 'secretspec.toml')} or user config)"
+    else:
+        provider_desc = "default (from ./secretspec.toml or user config)"
+    parts = [
+        f"profile={spec['profile']}",
+        f"provider={provider_desc}",
+    ]
+    if cwd:
+        parts.append(f"cwd={_safe_display_path(cwd)}")
+    return f"secretspec ({', '.join(parts)})"
+
+
 def read_secret_from_getpass(
     spec: dict[str, Any],
     *,
     getpass_fn: Callable[[str], str] = getpass.getpass,
 ) -> str | None:
-    """Prompt the operator without terminal echo; returns None if optional and left blank."""
+    """Prompt the operator without terminal echo; shows vault target/provider before prompting."""
     name = spec["name"]
-    prompt = f"{spec['prompt']} [{name}]: "
+    target_desc = _format_vault_target(spec)
+    say(f"  target: {name} -> {target_desc}")
+    prompt = f"{spec['prompt']} [{name} -> {target_desc}]: "
     try:
         first = getpass_fn(prompt)
     except (KeyboardInterrupt, EOFError):
@@ -1281,7 +1535,7 @@ def read_secret_from_getpass(
         )
     if spec["confirm"]:
         try:
-            second = getpass_fn(f"Confirm {spec['prompt']} [{name}]: ")
+            second = getpass_fn(f"Confirm {spec['prompt']} [{name} -> {target_desc}]: ")
         except (KeyboardInterrupt, EOFError):
             raise StepError(EXIT_CANCELLED, f"operator cancelled confirmation for {name}", phase="secrets") from None
         if not hmac.compare_digest(first.encode("utf-8"), second.encode("utf-8")):
@@ -1300,12 +1554,14 @@ def read_secret_from_file(
     encode_base64: bool,
     input_fn: Callable[[str], str] = input,
 ) -> str | None:
-    """Read secret bytes from a regular file (fixed or prompted path) and optionally base64-encode in memory."""
+    """Read secret bytes from a regular file (explicitly confirmed if manifest-supplied) and optionally base64-encode."""
     name = spec["name"]
+    target_desc = _format_vault_target(spec)
+    say(f"  target: {name} -> {target_desc}")
     raw_path = spec.get("file_path")
     if raw_path is None:
         try:
-            entered = input_fn(f"{spec['prompt']} [{name}]: ")
+            entered = input_fn(f"{spec['prompt']} [{name} -> {target_desc}]: ")
         except (KeyboardInterrupt, EOFError):
             raise StepError(EXIT_CANCELLED, f"operator cancelled file prompt for {name}", phase="secrets") from None
         cleaned = entered.strip()
@@ -1322,7 +1578,36 @@ def read_secret_from_file(
             )
         file_path = Path(cleaned).expanduser()
     else:
-        file_path = Path(raw_path).expanduser()
+        raw_str = str(raw_path)
+        file_path = Path(raw_str).expanduser()
+        if _contains_unsafe_display_chars(raw_str) or _contains_unsafe_display_chars(str(file_path)):
+            raise StepError(
+                EXIT_USAGE,
+                f"manifest file_path for {name} must not contain control or Unicode format/bidi characters",
+                phase="secrets",
+            )
+        safe_path = _safe_display_path(file_path)
+        confirm_prompt = (
+            f"Confirm reading file {safe_path} ({spec['source']}) "
+            f"to store as {name} -> {target_desc}? [y/N]: "
+        )
+        try:
+            reply = input_fn(confirm_prompt)
+        except (KeyboardInterrupt, EOFError):
+            raise StepError(
+                EXIT_CANCELLED,
+                f"operator cancelled file confirmation for {name}",
+                phase="secrets",
+            ) from None
+        if reply.strip().lower() not in ("y", "yes"):
+            if spec["optional"]:
+                say(f"  skipped optional secret {name} (operator declined reading {safe_path})")
+                return None
+            raise StepError(
+                EXIT_CANCELLED,
+                f"operator declined reading manifest file_path {safe_path} for {name}",
+                phase="secrets",
+            )
 
     raw_bytes = _read_regular_file_bounded(
         file_path,
@@ -1334,7 +1619,7 @@ def read_secret_from_file(
     if not raw_bytes:
         raise StepError(
             EXIT_USAGE,
-            f"source file for {name} is empty ({file_path})",
+            f"source file for {name} is empty ({_safe_display_path(file_path)})",
             phase="secrets",
         )
     if encode_base64:
@@ -1546,18 +1831,24 @@ def run_preflight(manifest: dict[str, Any], config: RunnerConfig) -> None:
             say(f"  ok: backend {backend} ({exe})")
             checked_backends.add(backend)
         if secret["verify_declared"]:
-            assert_declared(
-                secret["name"],
-                backend=backend,
-                reason=secret["reason"],
-                profile=secret["profile"],
-                cwd=secret["cwd"],
-                declarations_file=secret["declarations_file"],
-                config=config,
-                cache=decl_cache,
-                fix=secret.get("fix"),
-            )
-            say(f"  ok: declared {secret['name']} ({backend}, profile={secret['profile']})")
+            if config.dry_run and backend == "sudo-secretspec":
+                say(
+                    f"  [dry-run] preflight: would check declaration of {secret['name']} "
+                    "via sudo-secretspec export-declarations (skipped in dry-run)"
+                )
+            else:
+                assert_declared(
+                    secret["name"],
+                    backend=backend,
+                    reason=secret["reason"],
+                    profile=secret["profile"],
+                    cwd=secret["cwd"],
+                    declarations_file=secret["declarations_file"],
+                    config=config,
+                    cache=decl_cache,
+                    fix=secret.get("fix"),
+                )
+                say(f"  ok: declared {secret['name']} ({backend}, profile={secret['profile']})")
 
     for check in manifest["preflight"]:
         kind = check["kind"]
@@ -1576,21 +1867,33 @@ def run_preflight(manifest: dict[str, Any], config: RunnerConfig) -> None:
             m = _check_path_exists(check, error_code=EXIT_PREFLIGHT, phase="preflight")
             say(f"  ok: {check['label']} ({m.value})")
         elif kind == "secret_declared":
-            assert_declared(
-                check["name"],
-                backend=check["backend"],
-                reason=check["reason"],
-                profile=check["profile"],
-                cwd=check["cwd"],
-                declarations_file=check["declarations_file"],
-                config=config,
-                cache=decl_cache,
-                fix=check.get("fix"),
-            )
-            say(f"  ok: {check['label']} ({check['name']} declared in {check['backend']})")
+            if config.dry_run and check["backend"] == "sudo-secretspec":
+                say(
+                    f"  [dry-run] preflight {check['label']}: would check declaration of "
+                    f"{check['name']} via sudo-secretspec export-declarations (skipped in dry-run)"
+                )
+            else:
+                assert_declared(
+                    check["name"],
+                    backend=check["backend"],
+                    reason=check["reason"],
+                    profile=check["profile"],
+                    cwd=check["cwd"],
+                    declarations_file=check["declarations_file"],
+                    config=config,
+                    cache=decl_cache,
+                    fix=check.get("fix"),
+                )
+                say(f"  ok: {check['label']} ({check['name']} declared in {check['backend']})")
         elif kind == "secret_present":
-            m = _check_secret_present(check, config=config, error_code=EXIT_PREFLIGHT, phase="preflight")
-            say(f"  ok: {check['label']} ({m.value})")
+            if config.dry_run:
+                say(
+                    f"  [dry-run] preflight {check['label']}: would verify {check['name']} "
+                    f"via {check['backend']} get (skipped in dry-run)"
+                )
+            else:
+                m = _check_secret_present(check, config=config, error_code=EXIT_PREFLIGHT, phase="preflight")
+                say(f"  ok: {check['label']} ({m.value})")
         elif kind == "command":
             if config.dry_run:
                 say(f"  [dry-run] preflight {check['label']}: would run {check['argv']!r} (skipped in dry-run)")
@@ -1647,36 +1950,26 @@ def run_secrets(
         backend = spec["backend"]
         source = spec["source"]
 
+        if config.dry_run:
+            target_desc = _format_vault_target(spec)
+            skip_note = "; skip_if_present check skipped in dry-run" if spec["skip_if_present"] else ""
+            if source in ("file_base64", "file") and spec["file_path"] is not None:
+                say(
+                    f"  [dry-run] would confirm reading {_safe_display_path(spec['file_path'])} ({source}) and store "
+                    f"{name} -> {target_desc} (stdin only{skip_note})"
+                )
+            else:
+                say(
+                    f"  [dry-run] would collect {name} via {source} and store "
+                    f"{name} -> {target_desc} (stdin only{skip_note})"
+                )
+            continue
+
         if spec["skip_if_present"]:
             present, cur_len, cur_sha8 = _is_secret_already_present(spec, config)
             if present:
                 say(f"  skip: {name} already present in {backend} (len={cur_len}, sha8={cur_sha8})")
                 continue
-
-        if config.dry_run:
-            if source in ("file_base64", "file") and spec["file_path"] is not None:
-                # Validate readable/non-empty/bounds in memory without printing content or calling set.
-                val = read_secret_from_file(spec, encode_base64=(source == "file_base64"), input_fn=input_fn)
-                if val is not None:
-                    vault_set(
-                        backend,
-                        name,
-                        val,
-                        reason=spec["reason"],
-                        profile=spec["profile"],
-                        provider=spec.get("provider"),
-                        cwd=spec.get("cwd"),
-                        config=config,
-                        dry_run=True,
-                        fix=spec.get("fix"),
-                    )
-                    del val
-            else:
-                say(
-                    f"  [dry-run] would collect {name} via {source} and store via "
-                    f"{backend} set {name} (stdin only, profile={spec['profile']})"
-                )
-            continue
 
         if source == "getpass":
             val = read_secret_from_getpass(spec, getpass_fn=getpass_fn)
@@ -1888,7 +2181,7 @@ def atomic_write_private(target: Path, content: str, *, mode: int = 0o600, dry_r
 
 
 def resolve_notify_agent(manifest: dict[str, Any], config: RunnerConfig) -> str | None:
-    """Resolve Paseo target UUID from CLI --notify-agent, manifest.notify.agent_id, or ade-lead-of."""
+    """Resolve Paseo target UUID from CLI --notify-agent, manifest.notify.agent_id, or `ade-lead-of get --json`."""
     if config.notify_agent is not None:
         return validate_agent_id(config.notify_agent)
     notify = manifest.get("notify") or {}
@@ -1905,7 +2198,7 @@ def resolve_notify_agent(manifest: dict[str, Any], config: RunnerConfig) -> str 
         return None
     try:
         res = subprocess.run(
-            [lead_of, repo],
+            [lead_of, "get", repo, "--json"],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -1917,13 +2210,57 @@ def resolve_notify_agent(manifest: dict[str, Any], config: RunnerConfig) -> str 
         say(f"  warning: ade-lead-of lookup failed for repo {repo}")
         return None
     if res.returncode != 0:
-        say(f"  warning: ade-lead-of {repo} exited {res.returncode}; skipped notification")
+        say(f"  warning: ade-lead-of get {repo} --json exited {res.returncode}; skipped notification")
         return None
-    match = _UUID_SEARCH_RE.search((res.stdout or "").strip())
-    if not match:
-        say(f"  warning: ade-lead-of {repo} returned no canonical agent UUID; skipped notification")
+    raw_out = (res.stdout or "").strip()
+    if not raw_out or len(raw_out.encode("utf-8", errors="replace")) > MAX_MANIFEST_BYTES:
+        say(f"  warning: ade-lead-of get {repo} --json returned empty or oversized output; skipped notification")
         return None
-    return validate_agent_id(match.group(1))
+    try:
+        _check_json_nesting_depth(raw_out, max_depth=MAX_MANIFEST_DEPTH, label="ade-lead-of output")
+        data = json.loads(raw_out)
+    except (StepError, ValueError, RecursionError):
+        say(f"  warning: ade-lead-of get {repo} --json returned invalid JSON; skipped notification")
+        return None
+    if not isinstance(data, dict):
+        say(f"  warning: ade-lead-of get {repo} --json returned non-object JSON; skipped notification")
+        return None
+    if data.get("verified") is not True:
+        say(f"  warning: ade-lead-of get {repo} --json did not return a verified live lead; skipped notification")
+        return None
+    if data.get("repo") != repo:
+        say(f"  warning: ade-lead-of get {repo} --json returned missing or mismatched repo; skipped notification")
+        return None
+    if data.get("state") != "live":
+        say(f"  warning: ade-lead-of get {repo} --json returned non-live state {data.get('state')!r}; skipped notification")
+        return None
+    raw_lead = data.get("lead")
+    if not isinstance(raw_lead, str):
+        say(f"  warning: ade-lead-of get {repo} --json returned no canonical lead UUID; skipped notification")
+        return None
+    try:
+        return validate_agent_id(raw_lead)
+    except StepError:
+        say(f"  warning: ade-lead-of get {repo} --json returned invalid lead UUID; skipped notification")
+        return None
+
+
+def _parse_paseo_send_status(raw_stdout: str | None) -> str | None:
+    """Extract the top-level `.status` string from a `paseo send --json` receipt, or None if invalid/missing."""
+    text = (raw_stdout or "").strip()
+    if not text or len(text.encode("utf-8", errors="replace")) > MAX_MANIFEST_BYTES:
+        return None
+    try:
+        _check_json_nesting_depth(text, max_depth=MAX_MANIFEST_DEPTH, label="paseo send receipt")
+        parsed = json.loads(text)
+    except (StepError, ValueError, RecursionError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    status = parsed.get("status")
+    if isinstance(status, str) and status.strip():
+        return status.strip()
+    return None
 
 
 def notify_agent(
@@ -1933,7 +2270,7 @@ def notify_agent(
     config: RunnerConfig,
     timeout: int = 15,
 ) -> bool:
-    """Send a boring non-secret summary (state, lengths, sha8 only) via `paseo send --json --no-wait`."""
+    """Send a boring non-secret summary (state, lengths, sha8 only) via `paseo send --json --no-wait --behavior queue`."""
     if not agent_id:
         return False
     canonical_id = validate_agent_id(agent_id)
@@ -1957,24 +2294,34 @@ def notify_agent(
         say(f"  warning: paseo CLI not found; skipped notification to {canonical_id}")
         return False
     try:
-        send_argv = [exe, "send", "--json", "--no-wait", "--", canonical_id, clean_msg]
+        send_argv = [exe, "send", "--json", "--no-wait", "--behavior", "queue", "--", canonical_id, clean_msg]
         res = subprocess.run(
             send_argv,
             env=origin_env_for_argv("ade:operator-run", send_argv),
             stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
+            text=True,
             timeout=timeout,
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
         say(f"  warning: paseo send to {canonical_id} timed out or failed")
         return False
-    # Paseo returns 0 (delivered) or 5 (accepted and queued for delivery).
-    if res.returncode not in (0, 5):
-        say(f"  warning: paseo send to {canonical_id} exited {res.returncode}")
+    status = _parse_paseo_send_status(res.stdout)
+    # Order 10: verify structured JSON receipt alongside exit code.
+    # Accepted only when (rc == 0 and status in sent/completed/queued) or (rc == 5 and status == queued).
+    accepted = (res.returncode == 0 and status in ("sent", "completed", "queued")) or (
+        res.returncode == 5 and status == "queued"
+    )
+    if not accepted:
+        status_desc = _sanitize_text(status) if status else "missing-or-invalid-json-receipt"
+        say(f"  warning: paseo send to {canonical_id} not accepted (rc={res.returncode}, status={status_desc})")
         return False
-    say(f"  notify: queued summary to {canonical_id}")
+    if status == "queued":
+        say(f"  notify: queued summary to {canonical_id} (status=queued; admission only)")
+    else:
+        say(f"  notify: delivered summary to {canonical_id} (status={status})")
     return True
 
 
@@ -1984,7 +2331,15 @@ def build_parser() -> argparse.ArgumentParser:
         description="Manifest-driven operator-script runner enforcing vault secret isolation and deterministic exit codes.",
     )
     parser.add_argument("manifest", help="Path to temporary non-secret JSON task manifest.")
-    parser.add_argument("--dry-run", action="store_true", help="Run preflight and preview actions without mutating state.")
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help=(
+            "Validate manifest and preview actions without mutating state or performing live vault reads "
+            "(skips sudo-secretspec export-declarations, secret_present, skip_if_present, manifest file_path reads, "
+            "command checks, steps, notifications, and report writes; never triggers Touch ID / sudo-ask)."
+        ),
+    )
     parser.add_argument(
         "--notify-agent",
         default=None,
@@ -2019,7 +2374,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--report-json",
         default=None,
-        help="Optional path to atomically write a private (0600) non-secret JSON summary.",
+        help=(
+            "Optional path to atomically write a private (0600) non-secret JSON summary "
+            "(written on success and on post-validation runtime failures in live mode; "
+            "skipped in --dry-run and on CLI/manifest validation errors)."
+        ),
     )
     return parser
 
@@ -2041,6 +2400,7 @@ def run_manifest(
     task = manifest["task"]
     target_agent = resolve_notify_agent(manifest, config)
     notify_on_failure = bool((manifest.get("notify") or {}).get("on_failure", False))
+    report_attempted = False
 
     try:
         run_preflight(manifest, config)
@@ -2066,6 +2426,7 @@ def run_manifest(
                     for m in all_measurements
                 ],
             }
+            report_attempted = True
             atomic_write_private(
                 config.report_json,
                 json.dumps(report_payload, indent=2, sort_keys=True) + "\n",
@@ -2076,12 +2437,33 @@ def run_manifest(
         say(f"VERDICT: {summary}")
         return EXIT_OK
     except StepError as exc:
+        fail_notified = False
         if notify_on_failure and target_agent and not config.dry_run and exc.code != EXIT_USAGE:
             fail_msg = (
                 f"{SCRIPT_NAME} [{task}]: failed "
                 f"(exit_code={exc.code}, phase={exc.phase or 'unknown'})"
             )
-            notify_agent(target_agent, fail_msg, config=config)
+            fail_notified = notify_agent(target_agent, fail_msg, config=config)
+        if config.report_json is not None and not config.dry_run and not report_attempted:
+            fail_report = {
+                "runner": SCRIPT_NAME,
+                "version": SCHEMA_VERSION,
+                "task": task,
+                "mode": "live",
+                "exit_code": exc.code,
+                "phase": exc.phase or "unknown",
+                "notified": fail_notified,
+                "measurements": [],
+            }
+            try:
+                atomic_write_private(
+                    config.report_json,
+                    json.dumps(fail_report, indent=2, sort_keys=True) + "\n",
+                    mode=0o600,
+                    dry_run=False,
+                )
+            except StepError:
+                say(f"  warning: failed to write failure report to {config.report_json}")
         raise
 
 

@@ -1,7 +1,9 @@
 # Wait kinds: one vocabulary for "this agent is waiting" (design, 2026-12-05)
 
-**Status: ruled by the operator on 2026-12-05 (section VIII); PR #1338 review follow-ups (#1339) folded in on 2026-12-18.**
-Still paper as of 2026-12-18: no tool reads or writes a `WAITING:` line yet, and the footer contract
+**Status: ruled by the operator on 2026-12-05 (section VIII); PR #1338 review follow-ups (#1339) folded in and migration step 2
+(readers: `bin/ade_subagent_stalls.py` and `bin/ade-tidy`, issue #1554) shipped on 2026-12-18.**
+As of 2026-12-18, `bin/ade_subagent_stalls.py` and `bin/ade-tidy` read `WAITING:` lines (with `paseo run` launch-receipt join,
+`wait-delayed` output/notices, `bounds.json` reads, and `waits.jsonl` logging); no writer emits the line yet, and the footer contract
 ([dispatch-footer.md](dispatch-footer.md)) changes only at migration step 3 (section VII). Source: issue #1297, finding 2 and
 Step C. The idea comes from AutoCraft's design notes (storytold/autocraft `docs/pipeline.md`, sections on item states and waits).
 It is described here in our own words; no code or text was copied from it.
@@ -118,9 +120,9 @@ not idle and returns `later`, which the hold limit in iii bounds.) A send that t
 unexpected code (`unknown`, `make_sender` in `bin/ade_no_report.py`) is not retried through Paseo, since it may have arrived;
 the notice also goes by `hermes-ping`, so it is not lost.
 
-***ii.*** The receiver: for an Agent-tool sub-agent, its live Paseo parent. For a `paseo run` worker, which the stall tool
-reports as unlinked today, migration step 2 adds the join: the launch receipt
-`~/.local/state/djbclark-ade/no-report/receipts/<agent id>.json` names the worker, its lead and its report.
+***ii.*** The receiver: for an Agent-tool sub-agent, its live Paseo parent. For a `paseo run` worker (otherwise reported as unlinked
+when no `WAITING:` line is present), migration step 2 (shipped 2026-12-18) joins the launch receipt
+`~/.local/state/djbclark-ade/no-report/receipts/<agent id>.json`, which names the worker, its lead and its report.
 
 ***iii.*** No Paseo receiver (no receipt, a parent outside Paseo), a guard refusal, an `unknown` send, or a notice held under
 `later` past the hold limit (the shorter of one bound or one hour; this also catches an archived lead read as not idle when the
@@ -136,6 +138,12 @@ resume could duplicate its work (the reason for the 2026-12-05 class gate).
 
 ***2.*** `bin/ade-tidy`: the list of "workers waiting on the lead and the operator" also takes `WAITING: lead` and
 `WAITING: operator` lines. A row shows the kind, the age and whether the wait is Delayed. It is still observe-only unless `--apply`.
+
+***a.*** (Shipped 2026-12-18.) Bounds are read from `bounds.json` in the waits directory: `ADE_WAITS_DIR`, else
+`~/.local/state/djbclark-ade/waits` (the stall tool's `--waits-dir` default is the same directory), with the seeds as fallback.
+Only the newest report of a slice is read, so an older round's stale line never pins a re-tasked worker. A pending permission
+card, a `BLOCKED:` line and a trailing question are judged first and win over the stub's `WAITING:` line, so such a worker still
+shows its question, never the wait row.
 
 ***3.*** `bin/gh-pr-wait`: no change needed to wait. Optional: a `--report PATH` flag that writes the `WAITING: ci` or
 `WAITING: review-bot` line when it starts and removes it when it ends, so a worker does not write it by hand.
@@ -285,9 +293,25 @@ tuner that cannot do its job is seen, not silently trusted.
 
 ***1.*** Step 1 (this document): the ruling. Nothing changes in behaviour.
 
-***2.*** Step 2: readers first. `ade_subagent_stalls.py` and `ade-tidy` learn the line, with tests that a stub without the line is
-judged exactly as before. The stall tool also learns to join a `paseo run` worker's stub to its launch receipt (V.1.b.ii).
-Workers do not write the line yet, so nothing changes in practice.
+***2.*** Step 2 (shipped 2026-12-18, issue #1554): readers first. `ade_subagent_stalls.py` and `ade-tidy` read `WAITING:` lines,
+with tests that a stub without the line is judged exactly as before. The stall tool joins a `paseo run` worker's stub carrying a
+live `WAITING:` line to its launch receipt (V.1.b.ii), reads `bounds.json` with seed fallback, reports late waits as `wait-delayed`
+(exit 1, distinct JSON/text shape; [subagent-stalls.md](subagent-stalls.md)), delivers Delayed notices via
+`ade_no_report.make_sender` / `hermes-ping`, and logs `crossed`, `sent` and `ended` lines to `waits.jsonl`. Workers do not write
+the line yet, so behaviour without `WAITING:` lines is unchanged.
+
+***a.*** (2026-12-18, PR #1572 review.) For an Agent-tool sub-agent the stall tool reads only `tool` and `backoff` lines; any other
+kind on a linked sub-agent's stub is ignored, so an `operator` or `lead` line can never hide a sub-agent that died mid tool call.
+`backoff` gets the same death threshold as `tool`. A tombstone (an ended wait whose unchanged line must not restart its lifecycle)
+is kept only when the wait ended by itself, or a sub-agent's `tool`/`backoff` wait died or was interrupted. A transient end of a
+`paseo run` worker (`closed` across a daemon restart, archive then unarchive, `lost`) leaves none, so the standing line re-arms.
+Saved `seen.json` wait entries are validated on load; a malformed one is dropped. The Delayed notice quotes `<what>` and scrubs
+the report path.
+
+***b.*** `bin/ade-agent-sweep` runs the stall tool as a step and counts any non-zero exit as a failed step. A healthy `wait-delayed`
+stub (for example a late `operator` wait) makes the tool exit 1, as a stalled sub-agent already did, so the sweep reports a failed
+step on each 5-minute run until the wait ends. The notice goes out once; the repeated exit 1 is the scanner's status, not a new
+alert.
 
 ***3.*** Step 3: writers. The footer rule from V.5 (including that `<what>` stays fixed for one wait), and `gh-pr-wait --report`.
 

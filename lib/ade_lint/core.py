@@ -105,20 +105,28 @@ def repo_root(directory: Path) -> Path:
     return Path(out)
 
 
+def _safe_path_text(path: Path | str) -> str:
+    """Path for error messages: plain text when valid UTF-8, else repr of raw filesystem bytes."""
+    text = str(path)
+    try:
+        text.encode("utf-8")
+        return text
+    except UnicodeEncodeError:
+        return repr(os.fsencode(path))
+
+
 def tracked_files(root: Path) -> list[str]:
     """Repo-relative paths of tracked regular files on disk. Symlinks, submodules and deleted files are left out.
 
-    A file reached through a symlinked directory (it may be any file on the machine), a non-UTF-8 path, or a path git
-    never checks out (`..`, `.git`, absolute) refuses the whole run."""
+    A file reached through a symlinked directory (it may be any file on the machine) or listed under a path git
+    never checks out (`..`, `.git`, absolute) refuses the whole run. Non-UTF-8 paths are kept as surrogate-escaped
+    strings here and refused by `check_utf8_path` whenever a requested language selects them."""
     files: set[str] = set()
     plain: set[str] = set()  # directories under the root already seen not to be symlinks
     for raw in _git(root, "ls-files", "-z").split(b"\0"):
         if not raw:
             continue
-        try:
-            rel = raw.decode("utf-8")
-        except UnicodeDecodeError:
-            raise LintError(f"the index of {root} lists {raw!r}, a path that is not valid UTF-8; refusing") from None
+        rel = os.fsdecode(raw)
         parts = rel.split("/")
         if os.path.isabs(rel) or any(part == ".." or part.casefold() == ".git" for part in parts):
             raise LintError(f"the index of {root} lists {rel!r}, a path git never checks out; refusing")
@@ -127,7 +135,7 @@ def tracked_files(root: Path) -> list[str]:
         except (FileNotFoundError, NotADirectoryError):
             continue
         except OSError as e:
-            raise LintError(f"cannot stat tracked file {rel}: {e}") from e
+            raise LintError(f"cannot stat tracked file {rel!r}: {e}") from e
         if not stat.S_ISREG(mode):
             continue
         for depth in range(1, len(parts)):
@@ -147,7 +155,7 @@ def shebang_line(path: Path) -> bytes:
         with path.open("rb") as fh:
             first = fh.readline(256)
     except OSError as e:
-        raise LintError(f"cannot read {path}: {e}") from e
+        raise LintError(f"cannot read {_safe_path_text(path)}: {e}") from e
     return first if first.startswith(b"#!") else b""
 
 
@@ -156,13 +164,18 @@ def diagnostic_line(text: str) -> str:
     return "".join(char if char.isprintable() else "?" for char in text)
 
 
-def check_list_path(rel: str, *, null: bool) -> None:
-    """Refuse non-UTF-8 surrogates always, and control or line-break characters under `--list` without `--null`."""
+def check_utf8_path(rel: str) -> None:
+    """Refuse a path that is not valid UTF-8 (e.g. surrogate-escaped bytes from `git ls-files`)."""
     try:
         rel.encode("utf-8")
     except UnicodeEncodeError:
         raw = rel.encode("utf-8", "surrogateescape")
         raise LintError(f"refused file name {raw!r}: path is not valid UTF-8") from None
+
+
+def check_list_path(rel: str, *, null: bool) -> None:
+    """Refuse non-UTF-8 surrogates always, and control or line-break characters under `--list` without `--null`."""
+    check_utf8_path(rel)
     if not null and any(ord(c) < 32 or 0x7F <= ord(c) <= 0x9F or c in "\u2028\u2029" for c in rel):
         raise LintError(
             f"refused file name {rel!r} with --list without --null (contains a control character); pass --null"

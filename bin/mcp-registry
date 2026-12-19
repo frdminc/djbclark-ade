@@ -50,10 +50,12 @@ def _cell(text: str) -> str:
 def _format_endpoint(row: dict[str, Any]) -> str:
     transport = row["transport"]
     owner = row["owner"]
+    hosts = row.get("hosts")
+    host_note = f" on {', '.join(hosts)}" if hosts else ""
     if transport == "local-http":
         p = urlsplit(row["url"])
         ep = f"{p.hostname}:{p.port}{p.path}" if p.port else f"{p.hostname}{p.path}"
-        return f"local `{ep}` ({owner})"
+        return f"local `{ep}`{host_note} ({owner})"
     if transport == "remote-http":
         p = urlsplit(row["url"])
         ep = f"{p.hostname}{p.path}"
@@ -62,7 +64,7 @@ def _format_endpoint(row: dict[str, Any]) -> str:
         args = row.get("args", [])
         shown_args = " ".join(args[:2]) + (" …" if len(args) > 2 else "")
         cmd = row["command"] + (f" {shown_args}" if shown_args else "")
-        return f"stdio `{cmd}` ({owner})"
+        return f"stdio `{cmd}`{host_note} ({owner})"
     return f"injected ({owner})"
 
 
@@ -81,8 +83,7 @@ def _format_footprint(row: dict[str, Any]) -> str:
     return "—"
 
 
-def _format_auth(row: dict[str, Any]) -> str:
-    auth = row["auth"]
+def _format_auth_spec(auth: dict[str, Any]) -> str:
     kind = auth["kind"]
     keys = auth.get("keys") or []
     store = auth.get("store", "none")
@@ -98,6 +99,15 @@ def _format_auth(row: dict[str, Any]) -> str:
     if store not in ("none", "client-oauth"):
         parts.append(f"({store})")
     return " ".join(parts)
+
+
+def _format_auth(row: dict[str, Any]) -> str:
+    local = _format_auth_spec(row["auth"])
+    remote_auth = row.get("remote_auth")
+    if remote_auth:
+        local_label = "none locally" if local == "none" else f"local {local}"
+        return f"{local_label}; remote {_format_auth_spec(remote_auth)}"
+    return local
 
 
 def _format_client_cell(row: dict[str, Any], tui: str) -> str:

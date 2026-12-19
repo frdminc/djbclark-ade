@@ -31,6 +31,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
+sys.dont_write_bytecode = True
+
 _BIN_DIR = str(Path(__file__).resolve().parent)
 if _BIN_DIR not in sys.path:
     sys.path.insert(0, _BIN_DIR)
@@ -1155,7 +1157,7 @@ def _parallel_text_is_destructive(text: str) -> bool:
         return True
     if re.search(r"(?<![\w.$~-])rsync\b[^;&|]*--del", text):
         return True
-    if re.search(r"(?<![\w.$~-])(?:tendcf(?:-validate|-agent)?|fiefd?)(?![\w.-])", text, re.I):
+    if re.search(r"(?<![\w.$~-])(?:tendcf(?:[-_][\w-]+)?|fiefd?(?:[-_][\w-]+)?)(?![\w.-])", text, re.I):
         return True
     return False
 
@@ -1764,7 +1766,7 @@ class _Scan:
             if not pchain:
                 continue
             pprog, pargs = _name(sub[pchain[-1]]), sub[pchain[-1] + 1:]
-            if pprog.casefold() in FIEFD_TENDCF_PROGRAMS:
+            if _is_fiefd_tendcf_program(pprog):
                 self.note("deny", "parallel " + pprog.casefold())
                 return
             if pprog in SHELLS or "{" in pprog:
@@ -1897,7 +1899,7 @@ class _Scan:
             base_low = base.casefold()
             # fiefd/tendcf binaries are user-installed (~/.local/bin, ~/.cargo/bin, .venv/bin, etc.) and macOS is
             # case-insensitive: hold any command-position invocation regardless of directory or case (P6).
-            if i in at and base_low in FIEFD_TENDCF_PROGRAMS:
+            if i in at and _is_fiefd_tendcf_program(base_low):
                 self.note("deny", base_low)
                 continue
             if not (i in at or base not in COMMAND_POSITION_ONLY):
@@ -1986,11 +1988,18 @@ GATE_MARKERS = ("Frontier sub-agent:",)
 PASEO_CONTROL_MARKER = "Paseo local control:"          # the text of claude/hooks/frontier_agent_gate.py's ask (`_ask`)
 SUBAGENT_TOOLS = frozenset({"agent", "task"})   # Claude's sub-agent launch tools (the frontier gate matches "Agent", "Task")
 FIEFD_TENDCF_PROGRAMS = frozenset({"tendcf", "tendcf-validate", "tendcf-agent", "fiefd", "fief"})
+FIEFD_TENDCF_PREFIXES = ("tendcf-", "tendcf_", "fiefd-", "fiefd_", "fief-", "fief_")
 _INTERPRETER_FIEFD_TENDCF_RE = re.compile(
-    r"(?:\b(?:tendcf(?:-validate|-agent)?|fiefd?)\b|\.local/state/(?:fiefd|tendcf)|\.cfagent|/var/db/(?:tendcf|fiefd))",
+    r"(?:(?<![a-z0-9_])(?:tendcf(?:[-_][a-z0-9_-]+)?|fiefd?(?:[-_][a-z0-9_-]+)?)(?![a-z0-9_])"
+    r"|\.local/state/(?:fiefd|tendcf)|\.cfagent|/var/db/(?:tendcf|fiefd))",
     re.I,
 )
 _PEP508_SPLIT_RE = re.compile(r"[=<>!~@\[;]")
+
+
+def _is_fiefd_tendcf_program(name: str) -> bool:
+    low = name.casefold()
+    return low in FIEFD_TENDCF_PROGRAMS or low.startswith(FIEFD_TENDCF_PREFIXES)
 
 
 def _norm_pkg_token(raw: str) -> str:
@@ -2006,13 +2015,13 @@ def _python_fiefd_tendcf_hit(args: List[str]) -> Optional[str]:
             break
         if re.fullmatch(r"-[A-Za-z]*m", a) and k + 1 < len(args):
             mod = _norm_pkg_token(args[k + 1])
-            if mod in FIEFD_TENDCF_PROGRAMS:
+            if _is_fiefd_tendcf_program(mod):
                 return "python -m " + mod
         else:
             m_att = re.fullmatch(r"-[A-Za-z]*?m(.+)", a)
             if m_att:
                 mod = _norm_pkg_token(m_att.group(1))
-                if mod in FIEFD_TENDCF_PROGRAMS:
+                if _is_fiefd_tendcf_program(mod):
                     return "python -m " + mod
         if re.fullmatch(r"-[A-Za-z]*c", a) and k + 1 < len(args):
             if _INTERPRETER_FIEFD_TENDCF_RE.search(args[k + 1]):
@@ -2035,24 +2044,28 @@ def _runner_fiefd_tendcf_hit(runner: str, args: List[str]) -> Optional[str]:
             if sub:
                 return runner + " " + sub
         pkg = _norm_pkg_token(a)
-        if pkg in FIEFD_TENDCF_PROGRAMS:
+        if _is_fiefd_tendcf_program(pkg):
             return runner + " " + pkg
     return None
 
 
 # Tool names and non-path card text belonging to fiefd/tendcf consent or privileged convergence (fiefd docs/04 §4.1, P6).
-_FIEFD_TENDCF_TOOL_RE = re.compile(r"(?:^|[^a-z0-9])(?:tendcf(?:-validate|-agent)?|fiefd?)(?:$|[^a-z0-9])", re.I)
+_FIEFD_TENDCF_TOOL_RE = re.compile(r"(?:^|[^a-z0-9])(?:tendcf(?:[-_][a-z0-9_-]+)?|fiefd?(?:[-_][a-z0-9_-]+)?)(?:$|[^a-z0-9])", re.I)
 _FIEF_CAMEL_TOOL_RE = re.compile(r"(?:^|[^A-Za-z0-9])[Ff]ief(?:$|[^a-z0-9])|(?<=[a-z0-9])Fief(?:$|[^a-z0-9])")
 _CONSENT_ACTIONS = (
-    r"(?:consent|approv(?:al|e)|baseline|see-and-refuse|validator(?:-held)?|"
+    r"(?:consent|approv(?:al|e)|authoriz(?:e|ation)|baseline|see-and-refuse|validator(?:-held)?|"
+    r"covered-signer|govern(?:ance)?|grant|revoke|privileg(?:e|ed)|promot(?:e|ion)|reconcil(?:e|iation)|"
     r"apply|activat(?:e|ion)|converg(?:e|ence)|rollback|adopt|capsule|enforc(?:e|ement))"
 )
+_FIEFD_TENDCF_STEM = r"(?:tendcf(?:[-_][a-z0-9_-]+)?|fiefd?(?:[-_][a-z0-9_-]+)?)"
 FIEFD_TENDCF_CONSENT_RE = re.compile(
-    rf"\b(?:tendcf(?:-validate|-agent)?|fiefd?)\b[^\n]{{0,80}}\b{_CONSENT_ACTIONS}\b"
-    rf"|\b{_CONSENT_ACTIONS}\b[^\n]{{0,80}}\b(?:tendcf(?:-validate|-agent)?|fiefd?)\b",
+    rf"(?<![a-z0-9_]){_FIEFD_TENDCF_STEM}(?![a-z0-9_])[^\n]{{0,80}}\b{_CONSENT_ACTIONS}\b"
+    rf"|\b{_CONSENT_ACTIONS}\b[^\n]{{0,80}}(?<![a-z0-9_]){_FIEFD_TENDCF_STEM}(?![a-z0-9_])",
     re.I,
 )
 _CONSENT_SKIP_KEYS = PATH_KEYS | frozenset({"worktreepath"})
+# Explicit consent/governance input fields (excludes `command`, `description`, paths, and file content to avoid dev false positives).
+_CONSENT_INPUT_KEYS = frozenset({"reason", "target", "consent", "governance", "gate", "action", "subject"})
 
 
 def _strip_consent_skip_fields(obj: Any, depth: int = 0) -> Any:
@@ -2069,6 +2082,16 @@ def _strip_consent_skip_fields(obj: Any, depth: int = 0) -> Any:
     return obj
 
 
+def _consent_input_fields(inp: Any) -> Any:
+    if not isinstance(inp, dict):
+        return None
+    picked = {
+        k: v for k, v in inp.items()
+        if str(k).replace("_", "").casefold() in _CONSENT_INPUT_KEYS
+    }
+    return picked or None
+
+
 def _is_fiefd_tendcf_consent(req: Request, compact: str) -> bool:
     if ("tendcf" in compact or "fiefd" in compact
             or _FIEFD_TENDCF_TOOL_RE.search(req.name) or _FIEF_CAMEL_TOOL_RE.search(req.name)):
@@ -2077,7 +2100,13 @@ def _is_fiefd_tendcf_consent(req: Request, compact: str) -> bool:
     # here so normal dev work like `rg baseline ~/src/tendcf` or `git -C ~/src/fiefd apply ...` is not falsely held.
     title_for_consent = "" if req.title.startswith("Run command: ") else req.title
     card_text = json.dumps(
-        [title_for_consent, req.description, _strip_consent_skip_fields(req.detail), _strip_consent_skip_fields(req.metadata)],
+        [
+            title_for_consent,
+            req.description,
+            _strip_consent_skip_fields(req.detail),
+            _strip_consent_skip_fields(req.metadata),
+            _consent_input_fields(req.input),
+        ],
         default=str,
     )
     return bool(FIEFD_TENDCF_CONSENT_RE.search(card_text))

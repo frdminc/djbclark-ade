@@ -5,14 +5,14 @@ USAGE
   ade-fleet interactive show [--json]
   ade-fleet interactive set <host|none> [--reason TEXT] [--no-sync] [--no-thaw] [--json]
   ade-fleet interactive _apply-mirror
-  ade-fleet status [--json]
+  ade-fleet status [versions] [--versions] [--json]
   ade-fleet doctor [--json] [--host H | --all] [--fix] [--notify]
   ade-fleet probe [--refresh] [--json]
   ade-fleet gc [--days N] [--dry-run] [--worktree-root DIR ...] [--json]
   ade-fleet check-repo --repo DIR [--json]
   ade-fleet frontier migrate [--dry-run] [--allow-settling] [--ledger PATH] [--json]
 
-Design: docs/fleet-load-distribution.md (§III, §IV.A–C).
+Design: docs/fleet-load-distribution.md (§III, §IV.A–C) and docs/fleet-auto-update.md (§C.7).
 All subprocess invocations use argv lists only (never shell=True). External
 binaries can be injected for tests via explicit env vars (ADE_FLEET_SSH_BIN,
 ADE_FLEET_GIT_BIN, ADE_FLEET_PASEO_BIN, ADE_FLEET_GUI_HOG_BIN) without
@@ -643,7 +643,141 @@ def _host_status_row(
         "refused_reasons": b.get("refused_reasons") or [],
         "admit": admit,
         "state_drifted": _beacon_interactive_drifted(beacon, auth_rec),
+        "ade_update": _normalize_ade_update(b.get("ade_update")),
     }
+
+
+_ADE_UPDATE_KEYS = ("ade_head", "ops_heads", "paseo", "tools", "privileged", "last_run", "hold")
+_ADE_UPDATE_MAX_RAW_BYTES = 16 * 1024
+
+
+def _normalize_ade_update(raw: Any) -> dict[str, Any] | None:
+    """Normalize a remote beacon's optional ``ade_update`` block (legacy-beacon safe).
+
+    The block arrives from another host (NATS, cache, ssh) and is printed to the
+    operator's terminal, so it is untrusted (2026-12-18): only the seven known keys
+    are looked at (no nested ``ade_update``/``before``/``after`` redirection), and the
+    sender's own allow-list builder re-applies key regexes, hex-sha and ISO checks,
+    secret redaction, control/C1/format/bidi/zero-width stripping and per-field
+    length caps. An oversize or unparsable block, or a missing builder, yields None
+    (shown as ``-``), never raw text.
+    """
+    if not isinstance(raw, dict):
+        return None
+    try:
+        if len(json.dumps(raw, default=str).encode("utf-8", "replace")) > _ADE_UPDATE_MAX_RAW_BYTES:
+            return None
+        import load_watch_fleet as lwf  # noqa: PLC0415
+
+        block = lwf.build_ade_update_block({k: raw.get(k) for k in _ADE_UPDATE_KEYS if k in raw})
+    except Exception:  # noqa: BLE001 — a hostile block must never break `status`
+        return None
+    if not isinstance(block, dict):
+        return None
+    for key in ("paseo", "last_run"):
+        if not isinstance(block.get(key), dict):
+            return None
+    return block
+
+
+def _host_versions_row(status_row: dict[str, Any]) -> dict[str, Any]:
+    upd = status_row.get("ade_update")
+    upd_d = upd if isinstance(upd, dict) else {}
+    paseo = upd_d.get("paseo") if isinstance(upd_d.get("paseo"), dict) else {
+        "version": None,
+        "fork_build": None,
+        "running_store_path_matches": None,
+    }
+    last_run = upd_d.get("last_run") if isinstance(upd_d.get("last_run"), dict) else {
+        "ts": None,
+        "outcome": None,
+        "target_commit": None,
+    }
+    return {
+        "host": status_row["host"],
+        "server_id": status_row["server_id"],
+        "role": status_row["role"],
+        "os": status_row["os"],
+        "arch": status_row["arch"],
+        "beacon_source": status_row["beacon_source"],
+        "beacon_age_s": status_row["beacon_age_s"],
+        "beacon_valid": status_row["beacon_valid"],
+        "beacon_reason": status_row["beacon_reason"],
+        "ade_head": upd_d.get("ade_head"),
+        "ops_heads": dict(upd_d.get("ops_heads") or {}),
+        "paseo": paseo,
+        "tools": dict(upd_d.get("tools") or {}),
+        "privileged": dict(upd_d.get("privileged") or {}),
+        "last_run": last_run,
+        "hold": upd_d.get("hold"),
+        "ade_update": upd,
+    }
+
+
+def _fmt_ops_heads(ops_heads: dict[str, str]) -> str:
+    if not ops_heads:
+        return "-"
+    parts: list[str] = []
+    for name in sorted(ops_heads):
+        short_name = name[:-len("-djbclark")] if name.endswith("-djbclark") else name
+        parts.append(f"{short_name}:{ops_heads[name][:7]}")
+    return ",".join(parts)
+
+
+def _fmt_paseo_version(paseo: dict[str, Any]) -> str:
+    ver = paseo.get("version")
+    fb = paseo.get("fork_build")
+    match = paseo.get("running_store_path_matches")
+    if not ver and not fb:
+        return "-"
+    out = str(ver or "?")
+    if fb:
+        out = f"{out} ({fb})"
+    if match is False:
+        out = f"{out} !store"
+    return out
+
+
+def _fmt_tools_summary(tools: dict[str, str]) -> str:
+    if not tools:
+        return "-"
+    priority = ("claude", "codex", "pi", "agy", "graft", "aiuse", "just", "cswap", "hermes")
+    keys = [k for k in priority if k in tools] + [k for k in sorted(tools) if k not in priority]
+    shown = [f"{k}={tools[k]}" for k in keys[:5]]
+    if len(keys) > 5:
+        shown.append(f"+{len(keys) - 5}")
+    return " ".join(shown)
+
+
+def _fmt_privileged_summary(privileged: dict[str, Any]) -> str:
+    if not privileged:
+        return "-"
+    parts: list[str] = []
+    for comp in sorted(privileged):
+        row = privileged[comp]
+        if not isinstance(row, dict):
+            continue
+        ver = row.get("version")
+        pin = row.get("pin_ok")
+        if ver is None and pin is None:
+            continue
+        pin_s = "ok" if pin is True else ("drift" if pin is False else "?")
+        parts.append(f"{comp}={ver or '-'}({pin_s})")
+    return " ".join(parts) if parts else "-"
+
+
+def _fmt_last_run(last_run: dict[str, Any]) -> str:
+    outcome = last_run.get("outcome")
+    ts = last_run.get("ts")
+    target = last_run.get("target_commit")
+    if not outcome and not ts:
+        return "-"
+    out = str(outcome or "?")
+    if isinstance(ts, str) and len(ts) >= 16:
+        out = f"{out}@{ts[:16]}Z" if ts.endswith("Z") else f"{out}@{ts[:16]}"
+    if isinstance(target, str) and target:
+        out = f"{out}({target[:7]})"
+    return out
 
 
 def _print_table(headers: list[str], rows: list[list[str]]) -> None:
@@ -688,6 +822,49 @@ def cmd_status(args: argparse.Namespace) -> int:
         )
         for h in config.hosts
     ]
+
+    versions_view = bool(getattr(args, "versions", False) or getattr(args, "view", None) == "versions")
+    if versions_view:
+        vrows = [_host_versions_row(r) for r in rows]
+        vpayload = {
+            "view": "versions",
+            "enabled": config.enabled,
+            "interactive_host": interactive_host,
+            "interactive_source": eff["source"],
+            "local_host": local_host,
+            "nats_error": nats_err,
+            "hosts": vrows,
+        }
+        if args.json:
+            print(json.dumps(vpayload, indent=2))
+            return 0
+
+        print(
+            f"fleet versions: enabled={config.enabled}  "
+            f"interactive_host={interactive_host} ({eff['source']})  local={local_host}"
+        )
+        if not vrows:
+            print("No hosts configured (site overlay ~/.config/djbclark-ade/fleet.toml absent or empty).")
+            return 0
+
+        headers = ["HOST", "ROLE", "ADE_HEAD", "OPS", "PASEO", "TOOLS", "PRIVILEGED", "LAST_RUN", "HOLD"]
+        vtable: list[list[str]] = []
+        for vr in vrows:
+            head_s = vr["ade_head"][:8] if isinstance(vr["ade_head"], str) and vr["ade_head"] else "-"
+            hold_s = vr["hold"][:36] if isinstance(vr["hold"], str) and vr["hold"] else "-"
+            vtable.append([
+                vr["host"],
+                vr["role"],
+                head_s,
+                _fmt_ops_heads(vr["ops_heads"]),
+                _fmt_paseo_version(vr["paseo"]),
+                _fmt_tools_summary(vr["tools"]),
+                _fmt_privileged_summary(vr["privileged"]),
+                _fmt_last_run(vr["last_run"]),
+                hold_s,
+            ])
+        _print_table(headers, vtable)
+        return 0
 
     payload = {
         "enabled": config.enabled,
@@ -1509,7 +1686,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_iapply = isub.add_parser("_apply-mirror", help="apply interactive-host mirror JSON from stdin")
     p_iapply.set_defaults(func=cmd_interactive_apply_mirror)
 
-    p_status = sub.add_parser("status", help="show unified fleet host status from local and cached beacons")
+    p_status = sub.add_parser(
+        "status",
+        help="show unified fleet host status (or 'versions' view) from local and cached beacons",
+    )
+    p_status.add_argument(
+        "view",
+        nargs="?",
+        choices=("versions",),
+        default=None,
+        help="optional view ('versions' shows per-host ade_update checkout/tool/paseo/privileged versions)",
+    )
+    p_status.add_argument(
+        "--versions",
+        action="store_true",
+        help="show per-host ade_update versions view (same as `ade-fleet status versions`)",
+    )
     p_status.add_argument("--json", action="store_true")
     p_status.set_defaults(func=cmd_status)
 

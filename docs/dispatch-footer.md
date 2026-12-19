@@ -43,3 +43,22 @@ The `acp-dispatch footer` helper left with the Wave 6 shim deletion (2026-11-14,
 30. **Standalone sessions finishing cleanly use `bin/ade-request-archive` (2026-11-23).** A top-level session finishing with no successor runs `~/src/djbclark-ade/bin/ade-request-archive --reason "<reason>"` right before ending its turn so its owning lead or the standing watch/unstick lead archives it cleanly once idle (`docs/self-session.md` section G). Dispatched workers (`paseo run` slices) still follow rule 22 (`bin/completion-notice --send`) and let their owning lead archive them after `completion-notice` ack unless explicitly instructed otherwise (rule 15).
 
 31. **Local-only work.** Use `git-commit-own --no-push` for work that must stay local.
+
+
+32. **Dispatch workers use Progress only to update the lead's assigned ticket.**
+    Run only `paseo-progress ticket update` for the supplied ticket. Workers
+    leave `question ask`, `start` and `finish` to the lead and route their
+    questions through the lead under AGENTS.md order 13, even if the
+    `ade-paseo-progress` skill is loaded. Use the
+    command prefix in the footer. Replace `<flags>` with
+    `--status working --stage Build` at start, a stage or note at major
+    milestones (for example `--stage Verify`), and `--status done` after
+    writing the completed report. If the slice is blocked, use
+    `--status blocked --note "reason"` when reporting the blocker.
+    Run each update from the lead's worktree with the lead's
+    `PASEO_WORKSPACE_ID`. Keep your own `PASEO_AGENT_ID` so Progress can show
+    when you are working. Use a subshell as shown in the footer to limit the
+    directory and environment change to the command. Treat a failed update
+    as advisory and continue to write the report and `.done` and send the
+    completion notice. The report, `.done` and acknowledgement are the
+    delivery record. With no assigned ticket, skip these updates.

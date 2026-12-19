@@ -74,6 +74,11 @@ from ade_request_archive import (  # noqa: E402
     coordination_archive_reason,
     workspace_claim_reason,
 )
+from ade_subagent_stalls import (  # noqa: E402
+    load_wait_bounds,
+    read_waiting_from_report,
+    wait_bound_for,
+)
 
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 WKS_RE = re.compile(r"wks_[A-Za-z0-9]+")
@@ -667,6 +672,48 @@ def last_activity(agent_id: str) -> float:
 ACTIVITY_MARGIN = 90  # seconds of reply latency tolerated between the worker's completion (or the lead's ack) and its last activity
 
 
+def waits_dir() -> Path:
+    env = os.environ.get("ADE_WAITS_DIR")
+    return Path(env) if env else Path.home() / ".local/state/djbclark-ade/waits"
+
+
+def _apply_waiting_report(row: dict, reports_dirs: list[str]) -> bool:
+    """If the worker's report carries a live `WAITING: lead` or `WAITING: operator` line on lines 1-5, populate
+    row['verdict'], row['reason'] (kind, age, Delayed status, scrubbed `<what>`), and wait metadata (docs/wait-kinds.md V.2)."""
+    if not reports_dirs:
+        return False
+    reps = reports_for_slice(row.get("slice"), reports_dirs)
+    if not reps:
+        return False
+    # Only the newest round's report counts: an older round's stale `WAITING:` line must not pin a re-tasked worker (2026-12-18).
+    for rep in sorted(reps, key=lambda p: mtime(p) or 0.0, reverse=True)[:1]:
+        wait = read_waiting_from_report(rep)
+        if wait is None or wait.kind not in ("lead", "operator"):
+            continue
+        now = time.time()
+        started_at = mtime(rep)
+        if started_at is None:
+            started_at = now
+        bounds = load_wait_bounds(waits_dir())
+        calc = wait_bound_for(wait, started_at, bounds)
+        if calc is None:
+            continue
+        _bound_s, _source, deadline_ts, _slack_s = calc
+        age_min = max(0.0, (now - started_at) / 60.0)
+        delayed = now >= deadline_ts
+        age_str = f"{age_min / 60.0:.1f}h" if age_min >= 120.0 else f"{age_min:.0f}m"
+        row["report"] = str(rep)
+        row["wait_kind"] = wait.kind
+        row["wait_what"] = wait.what
+        row["wait_until"] = wait.until_iso
+        row["wait_age_min"] = round(age_min, 1)
+        row["wait_delayed"] = delayed
+        row["verdict"] = "waiting-on-lead" if wait.kind == "lead" else "waiting-on-operator"
+        row["reason"] = f"WAITING:{wait.kind} age {age_str} ({'Delayed' if delayed else 'on-time'}): {wait.what}"
+        return True
+    return False
+
+
 def verdict(row: dict, text: str, card: bool, permit: str | None, reports_dirs: list[str], handled: set[str],
             logstate: str = "ok", retask_log: bool = False, receipt: bool = False) -> None:
     """Fill row['verdict'], row['reason'] (bounded excerpt) and row['verified_done']. Order matters: a question, a
@@ -677,13 +724,17 @@ def verdict(row: dict, text: str, card: bool, permit: str | None, reports_dirs: 
     if permit is not None:
         row["verdict"], row["reason"] = "waiting-on-operator", f"permission card: {permit}"
         return
+    own = cls == "own-worker"
+    # A card, a BLOCKED line or a trailing question always wins over a `WAITING:` stub line (2026-12-18).
+    asking = card or (own and re.search(r"(^|\n)\s*BLOCKED:", text) is not None) or last_line.rstrip().endswith("?")
+    if not asking and _apply_waiting_report(row, reports_dirs):
+        return
     if status == "running":
         row["verdict"], row["reason"] = "working", ""
         return
     rep = report_for(row.get("slice"), reports_dirs)
     ok, acked = report_done(rep)
     row["report"] = str(rep) if rep else None
-    own = cls == "own-worker"
     # evidence older than the last message sent to the agent is stale (a re-task): never "done"
     done_m = mtime(Path(f"{rep}.done")) if rep else None
     ack_m = mtime(Path(f"{rep}.done.ack")) if rep else None

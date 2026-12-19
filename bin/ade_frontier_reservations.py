@@ -1,17 +1,14 @@
 """The shared, machine-wide frontier-capacity reservation ledger (2026-12-05; docs/gates.md "Frontier reservations").
 
-`route_agent.py plan` judges a slice against the CURRENT quota reading and the per-wave cap of ONE plan call, so two repos planning
-at the same moment could both take the last frontier slot (the tendcf lead's cross-family review rule was blocked on this). This
-ledger is the missing shared state: one flock'd JSON file every lead on the machine reads and writes.
+The ledger serializes frontier headroom reservations across leads and concurrent plans.
 
 A reservation is a row `{id, kind, pool, holder, repo, slice, consumers, estimate_pct, created, until, state, released_at,
 settle_until}`:
 
-* `held`: the consumer is launching or running. It counts against the machine-wide concurrent cap of its pool
-  (`route_agent.frontier_per_wave`) and its `estimate_pct` is subtracted from the pool's headroom. It stays held THROUGH COMPLETION:
+* `held`: the consumer is launching or running. Its `estimate_pct` is subtracted from the pool's headroom. It stays held THROUGH COMPLETION:
   until `release` (the consumer finished) or `until` (a TTL ceiling, `renew` extends it), never just until launch.
 * `settling`: released, but the pool's quota reading may not yet include what the consumer spent. The estimate keeps being
-  subtracted from headroom (the slot is free again, so the cap no longer counts it) until a reading CAPTURED AFTER `released_at`
+  subtracted from headroom until a reading CAPTURED AFTER `released_at`
   arrives (refreshed reconciliation: the next plan re-reads fresh quota instead of trusting the estimate). An unreconciled
   `settling` row is NEVER silently dropped on timeout: once `settle_until <= now` (`SETTLE_MAX_S`) passes without a post-release
   reading (`not reconciled(row, reading_at)`), its estimate stays subtracted AND admission fails closed (`reserve` refuses with
@@ -20,22 +17,27 @@ settle_until}`:
   `row -> epoch | None`, so each pool is judged by ITS OWN reading's capture time, not the payload's); unknown means "not yet
   reconciled". Pruning invariant: a write may prune a `settling` row ONLY when it is BOTH `reconciled(row, reading_at)` AND past
   `settle_until` (never early before `settle_until`, and never on timeout while unreconciled).
+* Auto-release (#1631): `auto_release_terminal` settles a `held` row exactly as `release` does when EVERY attached consumer is
+  `closed` or archived (a caller-supplied census; anything unreadable, unknown, live or absent leaves it held). Lazy: the callers
+  are the ledger readers (`route_agent.py ls`, `plan`, `reserve`), not a daemon or hook.
 * `consumers` are the full agent ids that actually draw on the pool (`reserve --consumer`, `attach` after launch), so one
   coordinator can prove which consumers hold a pool (`ls --pool P --json`).
 
 Locking and storage copy bin/load-watch's agent reservations: an exclusive flock on `<ledger>.lock`, a write to a temp file in the
 same directory, fsync, then `os.replace`. Fail closed (the one deliberate difference): a ledger that exists but does not parse or
 fails the schema is NEVER treated as empty and never overwritten; every caller gets a `LedgerError` and refuses frontier work.
-A ledger that does not exist is empty. Nothing here imports route_agent: the caller supplies the cap, the peer pool names and an
+A ledger that does not exist is empty. Nothing here imports route_agent: the caller supplies the peer pool names and an
 `admit` callback, so the module is testable alone.
 """
 from __future__ import annotations
 
 import contextlib
+from datetime import datetime, timezone
 import fcntl
 import json
 import math
 import os
+import stat
 import random
 import sys
 import time
@@ -54,6 +56,9 @@ LOCK_WAIT_S = 20.0                                # > default ROUTE_AGENT_PASEO_
 CLOCK_SKEW_MARGIN_S = 5.0                         # cross-host reconciliation clock-skew margin (docs/fleet-load-distribution.md §VIII)
 NATS_CAS_MAX_RETRIES = 8                          # CAS retry bound on concurrent cross-host ledger updates
 STATES = ("held", "settling")
+TERMINAL_CONSUMER_STATUSES = frozenset({"closed", "archived"})   # the only statuses that count as "finished" for auto-release
+LIVE_CONSUMER_STATUSES = frozenset({"initializing", "idle", "running"})   # known not-finished statuses; any other word is "unknown"
+AUTO_RELEASE_AUDIT_NAME = "frontier-auto-releases.jsonl"          # beside the ledger: one line per auto-release
 MAX_EPOCH = 1e11                                  # year 5138: anything past it is corrupt, not a timestamp
 Reading = float | Callable[[dict[str, Any]], float | None] | None
 
@@ -63,7 +68,7 @@ class LedgerError(Exception):
 
 
 class Refused(Exception):
-    """`reserve` was refused (cap or headroom); `reason` says which."""
+    """`reserve` was refused; `reason` says which."""
 
     def __init__(self, reason: str) -> None:
         super().__init__(reason)
@@ -227,8 +232,27 @@ def _epoch(x: Any) -> bool:
     return _num(x) and 0 <= x < MAX_EPOCH
 
 
+OVERRIDABLE_FRONTIER_FLOORS = frozenset({
+    "frontier1_min_left", "frontier1_window_min_left", "frontier2_min_left",
+})
+
+
+def _valid_override_gates(gates: Any) -> bool:
+    return gates is None or (
+        isinstance(gates, list)
+        and all(isinstance(gate, str) and gate in OVERRIDABLE_FRONTIER_FLOORS for gate in gates)
+    )
+
+
 def _valid_launch_claim(val: Any) -> bool:
     return val is None or (isinstance(val, str) and bool(val))
+
+
+def _valid_auto_released(val: Any) -> bool:
+    """Optional `{at, consumers: {id: status}}` record `auto_release_terminal` leaves on the row it settled (#1631)."""
+    return val is None or (
+        isinstance(val, dict) and _epoch(val.get("at")) and isinstance(val.get("consumers"), dict)
+        and all(isinstance(k, str) and k and isinstance(v, str) and v for k, v in val["consumers"].items()))
 
 
 def qualify_consumer(agent_id: str, server_id: str | None = None) -> str:
@@ -270,6 +294,9 @@ def _valid_row(x: Any) -> bool:
             and isinstance(x.get("consumers"), list) and all(isinstance(c, str) and c for c in x["consumers"])
             and all(isinstance(x.get(k, ""), str) for k in ("repo", "slice"))
             and _valid_launch_claim(x.get("launch_claim"))
+            and _valid_auto_released(x.get("auto_released"))
+            and _valid_override_gates(x.get("operator_override"))
+            and isinstance(x.get("override_pending", False), bool)
             and _valid_optional_server_id(x.get("origin_server_id"))
             and _valid_optional_server_id(x.get("target_server_id"))
             and (x["state"] == "held" or (_epoch(x.get("released_at")) and _epoch(x.get("settle_until")))))
@@ -894,8 +921,41 @@ def new_id(now: float) -> str:
     return f"fr-{int(now * 1000):x}-{random.randrange(1 << 24):06x}"
 
 
-def reserve(*, pool: str, holder: str, peers: set[str] | frozenset[str], cap: int | Callable[[list[dict[str, Any]]], int],
-            estimate_pct: float,
+def audit_operator_override(*, holder: str, pool: str, model: str, gates: list[str],
+                            reason: str, reservation: str, operation: str) -> None:
+    """Append one bounded private JSONL record before an audited override can launch."""
+    if len(reason) > 500:
+        reason = reason[:486] + " … [truncated]"
+    path = Path.home() / ".local/state/djbclark-ade/frontier-overrides.jsonl"
+    record = (json.dumps({
+        "utc": datetime.now(timezone.utc).isoformat(), "holder": holder, "pool": pool,
+        "model": model, "bypassed_gates": gates, "reason": reason,
+        "reservation": reservation, "operation": operation,
+        "paseo_agent_id": os.environ.get("PASEO_AGENT_ID"), "ppid": os.getppid(), "cwd": os.getcwd(),
+    }) + "\n").encode()
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1:
+                raise OSError("audit file is not a private regular file owned by the caller")
+            os.fchmod(fd, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            size = os.fstat(fd).st_size
+            if os.write(fd, record) != len(record):
+                os.ftruncate(fd, size)
+                raise OSError("short audit write")
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        raise Refused(f"frontier override audit failed: {exc}") from exc
+
+
+def reserve(*, pool: str, holder: str, peers: set[str] | frozenset[str], estimate_pct: float,
+            audit_override: Callable[[dict[str, Any]], None] | None = None,
+            override_gates: list[str] | None = None,
             ttl: float = DEFAULT_TTL_S, repo: str = "", slice_: str = "", consumers: list[str] | None = None,
             kind: str = "frontier", admit: Callable[[list[dict[str, Any]]], str | None] | None = None,
             unreserved: Callable[[list[dict[str, Any]]], list[dict[str, Any]]] | None = None,
@@ -943,22 +1003,7 @@ def reserve(*, pool: str, holder: str, peers: set[str] | frozenset[str], cap: in
                 "refresh quota via `aiuse --available --live` so a post-release reading reconciles them"
             )
         extra = list(unreserved(keep)) if unreserved is not None else []
-        extra_pool = [x for x in extra if x.get("pool") in names]
         effective = counted + extra
-        limit = cap(effective) if callable(cap) else cap
-        held = [x for x in keep if x["state"] == "held" and x["pool"] in names]
-        used_slots = len(held) + len(extra_pool)
-        if used_slots >= limit:
-            who_held = [f"{x['holder']} ({x['repo'] or '-'}/{x['slice'] or '-'})" for x in held]
-            if extra_pool:
-                who_unres = [f"unreserved:{x['id']} ({x.get('provider') or x.get('pool')})" for x in extra_pool]
-                who = ", ".join(who_held + who_unres) or "-"
-                raise Refused(
-                    f"cap: {used_slots} frontier consumer(s) active on {pool} "
-                    f"({len(held)} held reservation(s), {len(extra_pool)} unreserved live agent(s); cap {limit}): {who}"
-                )
-            who = ", ".join(who_held) or "-"
-            raise Refused(f"cap: {len(held)} frontier reservation(s) held on {pool} (cap {limit}): {who}")
         if admit is not None:
             why = admit(effective)
             if why:
@@ -976,13 +1021,34 @@ def reserve(*, pool: str, holder: str, peers: set[str] | frozenset[str], cap: in
             "consumers": clean_consumers, "estimate_pct": float(estimate_pct), "created": t_commit,
             "until": t_commit + ttl, "state": "held",
         }
+        if audit_override is not None:
+            row["override_pending"] = True
+            row["operator_override"] = list(override_gates or [])
         if origin_server_id:
             row["origin_server_id"] = origin_server_id
         if eff_target_server_id:
             row["target_server_id"] = eff_target_server_id
         return keep + [row], wm, row, True
 
-    return _run_atomic_tx(path, nats_backend, tx)
+    row = _run_atomic_tx(path, nats_backend, tx)
+    if audit_override is None:
+        return row
+
+    def finish_audit(rows: list[dict[str, Any]], wm: dict[str, float], *, success: bool):
+        index = next((i for i, current in enumerate(rows) if current == row), None)
+        if index is None:
+            raise Refused("pending override reservation changed before audit finalization")
+        updated = dict(row)
+        updated.pop("override_pending")
+        replacement = [updated] if success else []
+        return rows[:index] + replacement + rows[index + 1:], wm, updated, True
+
+    try:
+        audit_override(row)
+    except Refused:
+        _run_atomic_tx(path, nats_backend, lambda rows, wm: finish_audit(rows, wm, success=False))
+        raise
+    return _run_atomic_tx(path, nats_backend, lambda rows, wm: finish_audit(rows, wm, success=True))
 
 
 def claim_launch(rid: str, *, claim_token: str, holder: str | None = None,
@@ -1015,6 +1081,8 @@ def claim_launch(rid: str, *, claim_token: str, holder: str | None = None,
         row = dict(keep[idx])
         if row["state"] != "held":
             raise Refused(f"frontier reservation {rid!r} is in state {row['state']!r}, not 'held'")
+        if row.get("override_pending"):
+            raise Refused(f"frontier reservation {rid!r} is awaiting override audit")
         if row.get("launch_claim") or row["consumers"]:
             raise Refused(
                 f"frontier reservation {rid!r} is already claimed/assigned "
@@ -1221,6 +1289,134 @@ def release(rid: str, *, unused: bool = False, holder: str | None = None, now: f
     return None if unused and got is not None and got["state"] != "held" else got
 
 
+def _is_auto_release_candidate(row: dict[str, Any], now: float) -> bool:
+    """A live `held` row with bound consumers and no pending launch or override: the only kind auto-release may settle."""
+    return (row["state"] == "held" and row["until"] > now and bool(row["consumers"])
+            and not row.get("launch_claim") and not row.get("override_pending"))
+
+
+def _auto_release_verdict(row: dict[str, Any], statuses: Any, why: str | None) -> tuple[bool, str, str, dict[str, str]]:
+    """`(release, blocked, reason, statuses)`: release only when the census names EVERY consumer with a terminal status.
+    `blocked` is "" (released), "live" (a consumer is still running/idle: the normal case) or "incomplete" (census unusable)."""
+    if why or not isinstance(statuses, dict):
+        return False, "incomplete", why or "consumer census returned no statuses", {}
+    clean: dict[str, str] = {}
+    for cid in row["consumers"]:
+        st = statuses.get(cid)
+        if not isinstance(st, str) or not st.strip():
+            return False, "incomplete", f"no status for consumer {cid!r}", {}
+        clean[cid] = st.strip().lower()
+    active = {c: st for c, st in clean.items() if st not in TERMINAL_CONSUMER_STATUSES}
+    if not active:
+        return True, "", "all consumers terminal", clean
+    unknown = {c: st for c, st in active.items() if st not in LIVE_CONSUMER_STATUSES}
+    if unknown:
+        return False, "incomplete", "unknown consumer status: " + ", ".join(f"{c}={st}" for c, st in unknown.items()), clean
+    return False, "live", "consumer(s) still active: " + ", ".join(f"{c}={st}" for c, st in active.items()), clean
+
+
+def _append_auto_release_audit(canon: Path, record: dict[str, Any]) -> str | None:
+    """Append one JSONL line beside the ledger. Best effort (the settled row itself carries the same facts); returns an error text."""
+    path = canon.with_name(AUTO_RELEASE_AUDIT_NAME)
+    line = (json.dumps(record, sort_keys=True) + "\n").encode()
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1:
+                raise OSError("audit file is not a private regular file owned by the caller")
+            os.fchmod(fd, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            if os.write(fd, line) != len(line):
+                raise OSError("short audit write")
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        return f"{path}: {exc.__class__.__name__}"
+    return None
+
+
+def auto_release_terminal(
+    census: Callable[[dict[str, Any]], tuple[dict[str, str] | None, str | None]], *,
+    now: float | None = None, reading_at: Reading = None, path: Path | None = None, nats_backend: Any = None,
+) -> list[dict[str, Any]]:
+    """Settle every `held` reservation whose consumers are ALL terminal, exactly as `release` would (#1631).
+
+    `census(row)` returns `({consumer_id: status}, None)` or `(None, why)`. Only `closed` and `archived` are terminal; a
+    consumer that is running or idle, has an unknown status, was not found, or could not be inspected leaves the row `held`
+    (fail closed), as does a row with no consumers, a pending `launch_claim` or a pending override. A settled row carries
+    `auto_released = {at, consumers}` and one line goes to `frontier-auto-releases.jsonl` beside the ledger. Idempotent:
+    a `settling` row is never a candidate.
+
+    The census is slow (`paseo ls -a`, a peer host), so it NEVER runs under the ledger lock: (1) an unlocked snapshot read
+    picks the candidate rows (none: return `[]` without locking or calling `census`); (2) `census` runs on each snapshot row
+    with no lock held; (3) one short transaction re-reads the ledger and settles a row ONLY if it is still exactly the
+    snapshot row (same state, consumers, TTL, claim and override: any `attach`, `renew`, `release`, claim or expiry in between
+    changes it) and the census named every consumer terminal; a changed row stays held and is reported `blocked: "changed"`.
+    Returns one decision per candidate: `{id, released, blocked, reason, consumers}`. Raises `LedgerError` like any ledger
+    operation."""
+    t0 = time.time() if now is None else now
+    snapshot, _ = read_state(path, nats_backend=nats_backend)
+    seen_rows = {x["id"]: dict(x) for x in snapshot if _is_auto_release_candidate(x, t0)}
+    if not seen_rows:
+        return []
+    verdicts: dict[str, dict[str, Any]] = {}
+    for rid, x in seen_rows.items():                # no lock held: a slow census cannot starve attach/renew/release/reserve
+        try:
+            statuses, why = census(dict(x))
+        except Exception as exc:  # noqa: BLE001 - any census failure must leave the slot held
+            statuses, why = None, f"consumer census raised {exc.__class__.__name__}"
+        release_it, blocked, reason, seen = _auto_release_verdict(x, statuses, why)
+        verdicts[rid] = {"id": rid, "pool": x["pool"], "holder": x["holder"], "released": release_it,
+                         "blocked": blocked, "reason": reason, "consumers": seen}
+    if not any(v["released"] for v in verdicts.values()):
+        return list(verdicts.values())
+    final: dict[str, dict[str, Any]] = {}
+
+    def tx(raw_rows: list[dict[str, Any]], raw_wm: dict[str, float]):
+        final.clear()                               # a NATS CAS retry re-runs the transaction
+        final.update({rid: dict(v) for rid, v in verdicts.items()})
+        t = time.time() if now is None else now
+        keep, wm = _prune_for_write(raw_rows, raw_wm, t, reading_at)
+        out: list[dict[str, Any]] = []
+        wrote = False
+        present: set[str] = set()
+        for x in keep:
+            present.add(x["id"])
+            d = final.get(x["id"])
+            if d is None or not d["released"]:
+                out.append(x)
+                continue
+            if x != seen_rows[x["id"]] or not _is_auto_release_candidate(x, t):
+                d.update(released=False, blocked="changed", reason="reservation changed while the consumer census ran")
+                out.append(x)
+                continue
+            t_commit = time.time() if now is None else now
+            settled = dict(x)
+            settled.update(state="settling", released_at=t_commit, settle_until=t_commit + SETTLE_MAX_S,
+                           auto_released={"at": t_commit, "consumers": dict(d["consumers"])})
+            out.append(settled)
+            wrote = True
+        for rid, d in final.items():                # a row pruned or dropped meanwhile cannot be settled
+            if d["released"] and rid not in present:
+                d.update(released=False, blocked="changed", reason="reservation disappeared while the consumer census ran")
+        return out, wm, None, wrote
+
+    _run_atomic_tx(path, nats_backend, tx)
+    canon = _canonical_ledger_path(path)
+    for d in final.values():
+        if d["released"]:
+            err = _append_auto_release_audit(canon, {
+                "utc": datetime.now(timezone.utc).isoformat(), "reservation": d["id"], "pool": d["pool"],
+                "holder": d["holder"], "consumers": d["consumers"], "operation": "auto-release",
+                "paseo_agent_id": os.environ.get("PASEO_AGENT_ID")})
+            if err:
+                d["audit_error"] = err
+    return list(final.values())
+
+
 def renew(rid: str, ttl: float, *, holder: str | None = None, now: float | None = None,
           reading_at: Reading = None, path: Path | None = None, nats_backend: Any = None) -> dict[str, Any] | None:
     """Push a held row's `until` to now + ttl (never shortening it). None: not an active held reservation."""
@@ -1244,7 +1440,7 @@ def attach(rid: str, consumers: list[str], *, holder: str | None = None, claim_t
 
     def fn(row: dict[str, Any], t: float) -> dict[str, Any] | None:
         attached_ok["ok"] = False
-        if row["state"] != "held" or row["until"] <= t:
+        if row["state"] != "held" or row["until"] <= t or row.get("override_pending"):
             return row
         pending = row.get("launch_claim")
         if claim_token is None:

@@ -296,3 +296,263 @@ def test_ghes_host_is_refused_for_auto_rerun_and_cancel(tmp_path):
     assert not infra.rerun_once(api, ghes_pr, tmp_path, 5, 1, 5, log.append)
     assert infra.cancel_superseded(api, ghes_pr, HEAD, 5, log.append) == []
     assert api.posts == []
+
+
+# --- Issue #1270: active/queued/mixed/terminal/marker/unknown classification & URL validation ---
+
+def test_1270_classify_older_head_canceled_while_current_pending():
+    """Case (1): older-head cancel leaves current head pending and classifies as active_timeout."""
+    rows = [_run(1, OLD, "queued", 1), _run(4, HEAD, "in_progress", 10)]
+    api = Api(_sweep_routes(rows))
+    assert infra.cancel_superseded(api, PR, HEAD, 5, lambda _: None) == [1]
+    assert api.posts == ["actions/runs/1/cancel"]
+
+    res = infra.classify_check_wait(
+        [("CheckRun", "pytest-linux", "IN_PROGRESS", "")],
+        rollup_valid=True,
+        pr_state="OPEN",
+        head_sha=HEAD,
+        reason="timeout",
+    )
+    assert res["classification"] == "active_timeout"
+    assert res["legacy_reason"] == "timeout"
+    assert res["last_observed_check_state"] == "checks_in_progress"
+    assert res["resumable"] is True
+    assert res["check_breakdown"] == {
+        "active": 1,
+        "queued": 0,
+        "marker_pending": 0,
+        "unknown_pending": 0,
+        "active_workflow_runs": 0,
+    }
+
+
+def test_1270_classify_latest_head_hard_failure():
+    """Case (2): latest-head hard failure classifies as terminal_failure on fail exit and on timeout."""
+    # (a) Direct checks_failed exit
+    res_fail = infra.classify_check_wait(
+        [("CheckRun", "pytest-linux", "COMPLETED", "FAILURE")],
+        rollup_valid=True,
+        pr_state="OPEN",
+        head_sha=HEAD,
+        reason="checks_failed",
+    )
+    assert res_fail["classification"] == "terminal_failure"
+    assert res_fail["resumable"] is False
+    assert res_fail["last_observed_check_state"] is None
+
+    # (b) Hard failure alongside queued sibling when timeout fires (never queued_timeout!)
+    res_mixed_fail = infra.classify_check_wait(
+        [
+            ("CheckRun", "pytest-linux", "COMPLETED", "FAILURE"),
+            ("CheckRun", "macos", "QUEUED", ""),
+        ],
+        rollup_valid=True,
+        pr_state="OPEN",
+        head_sha=HEAD,
+        reason="timeout",
+    )
+    assert res_mixed_fail["classification"] == "terminal_failure"
+    assert res_mixed_fail["legacy_reason"] == "timeout"
+    assert res_mixed_fail["last_observed_check_state"] == "unknown"
+    assert res_mixed_fail["resumable"] is False
+    assert res_mixed_fail["queue_log_count"] == 0
+
+    # (c) Unresolved hard-failing Actions run on same head while rollup lags
+    res_lag = infra.classify_check_wait(
+        [("CheckRun", "fast", "COMPLETED", "SUCCESS")],
+        rollup_valid=True,
+        pr_state="OPEN",
+        head_sha=HEAD,
+        reason="timeout",
+        unresolved_fail_runs=((303, "FAILURE"),),
+    )
+    assert res_lag["classification"] == "terminal_failure"
+    assert res_lag["resumable"] is False
+
+
+def test_1270_classify_current_workflow_before_rollup_registration():
+    """Case (3): same-head workflow run before rollup registration classifies active, queued, or mixed."""
+    res_active = infra.classify_check_wait(
+        [],
+        rollup_valid=True,
+        pr_state="OPEN",
+        head_sha=HEAD,
+        reason="timeout",
+        active_workflow_runs=((701, "in_progress"),),
+    )
+    assert res_active["classification"] == "active_timeout"
+    assert res_active["legacy_reason"] == "timeout"
+    assert res_active["last_observed_check_state"] == "checks_in_progress"
+    assert res_active["resumable"] is True
+    assert res_active["check_breakdown"]["active"] == 1
+    assert res_active["check_breakdown"]["active_workflow_runs"] == 1
+
+    res_queued = infra.classify_check_wait(
+        [("CheckRun", "fast", "COMPLETED", "SUCCESS")],
+        rollup_valid=True,
+        pr_state="OPEN",
+        head_sha=HEAD,
+        reason="timeout",
+        active_workflow_runs=((702, "queued"),),
+    )
+    assert res_queued["classification"] == "queued_timeout"
+    assert res_queued["legacy_reason"] == "timeout_queued_runner_capacity"
+    assert res_queued["last_observed_check_state"] == "runner_queue"
+    assert res_queued["resumable"] is True
+    assert res_queued["queue_log_count"] == 1
+
+    res_mixed = infra.classify_check_wait(
+        [],
+        rollup_valid=True,
+        pr_state="OPEN",
+        head_sha=HEAD,
+        reason="timeout",
+        active_workflow_runs=((701, "in_progress"), (702, "queued")),
+    )
+    assert res_mixed["classification"] == "mixed_active_queued_timeout"
+    assert res_mixed["legacy_reason"] == "timeout"
+    assert res_mixed["last_observed_check_state"] == "checks_in_progress"
+    assert res_mixed["resumable"] is True
+    assert res_mixed["check_breakdown"]["active"] == 1
+    assert res_mixed["check_breakdown"]["queued"] == 1
+
+
+def test_1270_classify_queue_only_timeout():
+    """Case (4): all pending checks stuck queued/waiting reports queued_timeout."""
+    res = infra.classify_check_wait(
+        [
+            ("CheckRun", "linux", "QUEUED", ""),
+            ("CheckRun", "macos", "WAITING", ""),
+            ("CheckRun", "lint", "COMPLETED", "SUCCESS"),
+        ],
+        rollup_valid=True,
+        pr_state="OPEN",
+        head_sha=HEAD,
+        reason="timeout",
+    )
+    assert res["classification"] == "queued_timeout"
+    assert res["legacy_reason"] == "timeout_queued_runner_capacity"
+    assert res["last_observed_check_state"] == "runner_queue"
+    assert res["resumable"] is True
+    assert res["check_breakdown"]["active"] == 0
+    assert res["check_breakdown"]["queued"] == 2
+    assert res["queue_log_count"] == 2
+
+
+def test_1270_classify_mixed_active_and_queued_timeout():
+    """Case (5): mixed active + queued timeout reports mixed_active_queued_timeout without runner-capacity reason."""
+    res = infra.classify_check_wait(
+        [
+            ("CheckRun", "linux", "IN_PROGRESS", ""),
+            ("CheckRun", "macos", "QUEUED", ""),
+        ],
+        rollup_valid=True,
+        pr_state="OPEN",
+        head_sha=HEAD,
+        reason="timeout",
+    )
+    assert res["classification"] == "mixed_active_queued_timeout"
+    assert res["legacy_reason"] == "timeout"
+    assert res["last_observed_check_state"] == "checks_in_progress"
+    assert res["resumable"] is True
+    assert res["check_breakdown"]["active"] == 1
+    assert res["check_breakdown"]["queued"] == 1
+    assert res["queue_log_count"] == 0
+
+
+@pytest.mark.parametrize("marker_state", ["PENDING", "EXPECTED"])
+def test_1270_classify_marker_pending(marker_state):
+    """Case (6): CI green with adversary-marker pending classifies as marker_pending."""
+    res = infra.classify_check_wait(
+        [
+            ("CheckRun", "pytest-linux", "COMPLETED", "SUCCESS"),
+            ("StatusContext", "adversary-marker", marker_state, ""),
+        ],
+        rollup_valid=True,
+        pr_state="OPEN",
+        head_sha=HEAD,
+        reason="timeout",
+    )
+    assert res["classification"] == "marker_pending"
+    assert res["legacy_reason"] == "timeout"
+    assert res["last_observed_check_state"] == "adversary_marker_pending"
+    assert res["resumable"] is True
+    assert res["check_breakdown"]["marker_pending"] == 1
+
+
+@pytest.mark.parametrize(
+    "tuples,rollup_valid,pr_state,head_sha",
+    [
+        ([], False, "OPEN", HEAD),                                                     # malformed rollup
+        ([("CheckRun", "linux", "IN_PROGRESS", "")], True, "OPEN", ""),               # missing head
+        ([("CheckRun", "linux", "IN_PROGRESS", "")], True, "OPEN", "not-a-sha"),      # invalid head
+        ([("CheckRun", "linux", "IN_PROGRESS", "")], True, "CLOSED", HEAD),           # non-open PR
+        ([], True, "OPEN", HEAD),                                                      # empty rollup, no runs
+        ([("CheckRun", "linux", "COMPLETED", "SUCCESS")], True, "OPEN", HEAD),        # all-green on timeout
+        ([("CheckRun", "linux", "UNRECOGNIZED", "")], True, "OPEN", HEAD),            # unknown check status
+        (
+            [
+                ("CheckRun", "linux", "COMPLETED", "SUCCESS"),
+                ("StatusContext", "adversary-marker", "PENDING", ""),
+                ("StatusContext", "other", "EXPECTED", ""),
+            ],
+            True,
+            "OPEN",
+            HEAD,
+        ),
+    ],
+    ids=[
+        "malformed-rollup",
+        "missing-head",
+        "invalid-head",
+        "non-open",
+        "empty-rollup",
+        "green-on-timeout",
+        "unrecognized-status",
+        "marker-plus-other",
+    ],
+)
+def test_1270_classify_ambiguous_metadata_fails_closed(tuples, rollup_valid, pr_state, head_sha):
+    """Case (7): missing, stale, or ambiguous metadata always yields unknown_metadata and resumable=False."""
+    res = infra.classify_check_wait(
+        tuples,
+        rollup_valid=rollup_valid,
+        pr_state=pr_state,
+        head_sha=head_sha,
+        reason="timeout",
+    )
+    assert res["classification"] == "unknown_metadata"
+    assert res["resumable"] is False
+
+
+def test_1270_sanitize_same_repo_url_allows_only_canonical_check_and_run_urls():
+    """URL sanitization accepts same-repo Actions/check URLs and rejects foreign, injected, or oversized URLs."""
+    assert infra.sanitize_same_repo_url(
+        "https://github.com/frdminc/demo/actions/runs/12345/job/67890", PR
+    ) == "https://github.com/frdminc/demo/actions/runs/12345/job/67890"
+    assert infra.sanitize_same_repo_url(
+        "https://github.com/frdminc/demo/runs/67890", PR
+    ) == "https://github.com/frdminc/demo/runs/67890"
+    assert infra.sanitize_same_repo_url(
+        "https://github.com/frdminc/demo/pull/7/checks?check_run_id=67890", PR
+    ) == "https://github.com/frdminc/demo/pull/7/checks?check_run_id=67890"
+    assert infra.workflow_run_url(PR, 999) == "https://github.com/frdminc/demo/actions/runs/999"
+
+    for bad in (
+        "https://evil.example.com/frdminc/demo/actions/runs/12345",
+        "http://github.com/frdminc/demo/actions/runs/12345",
+        "https://github.com/other/demo/actions/runs/12345",
+        "https://github.com/frdminc/demo/actions/runs/12345?evil=1",
+        "https://github.com/frdminc/demo/actions/runs/12345\nINJECT",
+        "https://github.com/frdminc/demo/actions/runs/../issues/1",
+        "https://user@github.com/frdminc/demo/actions/runs/12345",
+        "https://github.com/frdminc/demo/actions/runs/12345#frag",
+        "https://[bad::host/frdminc/demo/actions/runs/12345",
+        "https://[::1]extra/frdminc/demo/actions/runs/12345",
+        "",
+        None,
+    ):
+        assert infra.sanitize_same_repo_url(bad, PR) is None
+
+

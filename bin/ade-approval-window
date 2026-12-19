@@ -10,6 +10,7 @@ Design, the policy and the threat notes: docs/approval-window.md. The logic is b
 import os
 import sys
 
+sys.dont_write_bytecode = True  # `-I` does not stop .pyc writes; read-only ADE_ROOT must stay clean
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import ade_approval_window  # noqa: E402
 

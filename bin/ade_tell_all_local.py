@@ -11,7 +11,8 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import ctypes
-from dataclasses import dataclass
+from dataclasses import dataclass, field as dataclass_field
+import hashlib
 import json
 import math
 import os
@@ -140,34 +141,85 @@ def assignment_owners(config, *, server=None):
     return owners
 
 
+HERALD_HELPER_TITLE = "Herald summary"
+RESUMABLE_DELIVERY_STATUSES = {"acknowledged", "queued", "sent", "completed"}
+RESUME_MAX_AGE_INTERVALS = 3
+RESUME_MIN_MAX_AGE_SECONDS = 1800.0
+RESUME_FUTURE_SKEW_SECONDS = 60.0
+
+
+def resume_max_age_seconds(args):
+    explicit = getattr(args, "resume_max_age", None)
+    if explicit is not None:
+        return float(explicit)
+    interval = float(getattr(args, "interval", 180) or 180)
+    return max(RESUME_MAX_AGE_INTERVALS * interval, RESUME_MIN_MAX_AGE_SECONDS)
+
+
+def _row_labels(row):
+    return mapping(row.get("labels") if isinstance(row.get("labels"), dict) else row.get("Labels"))
+
+
+def is_herald_summarizer(row, labels=None):
+    """Match Herald TTS summarizer helpers per docs/ref-labels.md Part B.1."""
+    if labels is None:
+        labels = _row_labels(row)
+    if "herald.role" in labels:
+        return labels.get("herald.role") == "summarizer"
+    title = row.get("title")
+    if not isinstance(title, str) or not title:
+        title = row.get("name")
+    if title != HERALD_HELPER_TITLE:
+        return False
+    return any(
+        isinstance(parent, str) and bool(parent.strip())
+        for parent in (
+            labels.get("paseo.parent-agent-id"),
+            row.get("parentAgentId"),
+            row.get("ParentAgentId"),
+        )
+    )
+
+
+def message_digest(message):
+    return hashlib.sha256(message.encode("utf-8")).hexdigest() if isinstance(message, str) else ""
+
+
 @dataclass
 class Snapshot:
     agents: dict
     windows: dict
     permissions: dict
     caller: str
+    excluded_helpers: dict = dataclass_field(default_factory=dict)
 
     @classmethod
     def read(cls, client, server, caller):
         agents = {}
+        excluded_helpers = {}
         for row in client.list_agents(include_background=True, include_archived=False):
             ident = agent_id(row.get("id"))
             if ident and local_row(row, server) and row.get("archivedAt") is None:
-                agents[ident] = row
+                if is_herald_summarizer(row):
+                    excluded_helpers[ident] = row
+                else:
+                    agents[ident] = row
         windows = local_workspaces(client, server)
-        return cls(agents, windows, permissions_by_agent(client, server), caller)
+        return cls(agents, windows, permissions_by_agent(client, server), caller, excluded_helpers)
 
     def status(self, ident):
         return self.agents.get(ident, {}).get("status", "unavailable")
 
-    def describe(self, ident):
-        row = self.agents.get(ident, {})
+    def describe(self, ident, *, row=None):
+        if row is None:
+            row = self.agents.get(ident, {})
         workspace = clean(row.get("workspaceId")) or "?"
+        status = row.get("status", "unavailable") if row else self.status(ident)
         return {
             "id": ident, "short_id": ident[:7], "workspace_id": workspace,
             "window": clean(self.windows.get(workspace, {}).get("name")) or "?",
             "tab": clean(row.get("title") or row.get("name")) or "?",
-            "status": clean(self.status(ident)),
+            "status": clean(status),
             "provider": clean(row.get("provider")) or "?",
         }
 
@@ -215,6 +267,8 @@ def helper_reason(row, labels):
     herald_role = clean(labels.get("herald.role"), 40)
     if herald_role:
         return f"helper (label herald.role={herald_role})"
+    if is_herald_summarizer(row, labels):
+        return "helper (Herald summary)"
     if truthy_label(labels.get("ade.retired")):
         return "retired (label ade.retired)"
     return ""
@@ -224,7 +278,7 @@ def worker_reason(ident, row, assignments):
     """Classify real workers from structured placement and ownership metadata."""
     if row.get("background") is True:
         return "worker (background=true)"
-    labels = mapping(row.get("labels") if isinstance(row.get("labels"), dict) else row.get("Labels"))
+    labels = _row_labels(row)
     box = str(labels.get("ade.box") or "").strip().upper()
     if box in {"WORKER", "WORKERS"}:
         return f"worker (label ade.box={box})"
@@ -253,7 +307,7 @@ def worker_reason(ident, row, assignments):
 
 
 def broadcast_exclusion_reason(ident, row, assignments, non_worker):
-    labels = mapping(row.get("labels") if isinstance(row.get("labels"), dict) else row.get("Labels"))
+    labels = _row_labels(row)
     reason = helper_reason(row, labels)
     if not reason and non_worker:
         return worker_reason(ident, row, assignments)
@@ -588,6 +642,115 @@ class Delivery:
     message_id: str
     status: str
     plan_mode: str = ""
+    ack_sender: str = ""
+
+
+def load_resume_deliveries(
+    directory_fd,
+    *,
+    mode,
+    server=None,
+    leads=(),
+    message_sha256="",
+    fleet=False,
+    max_age=RESUME_MIN_MAX_AGE_SECONDS,
+    now=None,
+):
+    """Read and validate acknowledged/in-flight deliveries from latest.json for --resume."""
+    empty = {} if fleet else []
+    try:
+        saved, file_stat = _bounded_json_with_stat(LATEST, MAX_MANIFEST, dir_fd=directory_fd)
+    except FileNotFoundError:
+        return empty
+    except ValueError:
+        return empty
+    current_time = time.time() if now is None else float(now)
+    if "written_at" in saved:
+        written_at = saved["written_at"]
+        if (isinstance(written_at, bool)
+                or not isinstance(written_at, (int, float))
+                or not math.isfinite(written_at)):
+            raise ValueError(
+                "latest.json has an invalid written_at timestamp; rerun without --resume to start fresh"
+            )
+        recorded_at = float(written_at)
+    else:
+        recorded_at = float(file_stat.st_mtime)
+    age = current_time - recorded_at
+    if age < -RESUME_FUTURE_SKEW_SECONDS:
+        raise ValueError(
+            f"latest.json timestamp is {-age:.0f}s in the future "
+            f"(skew limit {int(RESUME_FUTURE_SKEW_SECONDS)}s); rerun without --resume to start fresh"
+        )
+    if age > max_age:
+        raise ValueError(
+            f"latest.json is too old to --resume (age {int(age)}s > max {int(max_age)}s); "
+            "rerun without --resume to start fresh or raise --resume-max-age"
+        )
+    if saved.get("mode") != mode:
+        return empty
+    if fleet:
+        if saved.get("scope") != "fleet":
+            return empty
+    else:
+        if saved.get("scope") == "fleet":
+            return empty
+        saved_server = saved.get("server_id")
+        if saved_server is not None and server is not None and saved_server != server:
+            return empty
+        saved_leads = saved.get("leads")
+        if saved_leads is not None or leads:
+            if not isinstance(saved_leads, list) or not all(isinstance(item, str) for item in saved_leads):
+                return empty
+            if sorted(saved_leads) != sorted(leads):
+                return empty
+    if mode != "quiet":
+        saved_digest = saved.get("message_sha256")
+        if saved_digest is not None and message_sha256 and saved_digest != message_sha256:
+            return empty
+    saved_caller = saved.get("caller")
+    if saved_caller is not None:
+        if not isinstance(saved_caller, str) or (saved_caller != "" and not agent_id(saved_caller)):
+            return empty
+        ack_sender = agent_id(saved_caller) or "operator"
+    else:
+        ack_sender = ""
+    raw_deliveries = saved.get("deliveries")
+    if not isinstance(raw_deliveries, list):
+        return empty
+    by_server = defaultdict(list)
+    seen = set()
+    for entry in raw_deliveries:
+        if not isinstance(entry, dict):
+            continue
+        target = agent_id(entry.get("target"))
+        status = entry.get("status")
+        msg_id = entry.get("message_id")
+        raw_covered = entry.get("covered")
+        if (not target or status not in RESUMABLE_DELIVERY_STATUSES
+                or not safe_text(msg_id, 128) or any(ch.isspace() for ch in msg_id)
+                or not isinstance(raw_covered, list) or not raw_covered):
+            continue
+        covered = {agent_id(item) for item in raw_covered if isinstance(item, str)} - {""}
+        if len(covered) != len(raw_covered):
+            continue
+        plan_mode = clean(entry.get("plan_mode"), 40) if isinstance(entry.get("plan_mode"), str) else ""
+        if fleet:
+            box_server = entry.get("server_id")
+            if not isinstance(box_server, str) or not box_server:
+                continue
+            key = (box_server, target, msg_id)
+            if key in seen:
+                continue
+            seen.add(key)
+            by_server[box_server].append(Delivery(target, covered, msg_id, status, plan_mode, ack_sender))
+        else:
+            key = (target, msg_id)
+            if key in seen:
+                continue
+            seen.add(key)
+            by_server[None].append(Delivery(target, covered, msg_id, status, plan_mode, ack_sender))
+    return dict(by_server) if fleet else by_server[None]
 
 
 def send_environment(caller):
@@ -764,7 +927,7 @@ def server_id(value):
     return value
 
 
-def bounded_regular(path, limit, *, dir_fd=None):
+def _bounded_regular_with_stat(path, limit, *, dir_fd=None):
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     with os.fdopen(os.open(path, flags, dir_fd=dir_fd), "rb") as stream:
         info = os.fstat(stream.fileno())
@@ -773,13 +936,24 @@ def bounded_regular(path, limit, *, dir_fd=None):
         data = stream.read(limit + 1)
     if len(data) > limit:
         raise ValueError("JSON file exceeded the read limit")
+    return data, info
+
+
+def bounded_regular(path, limit, *, dir_fd=None):
+    data, _ = _bounded_regular_with_stat(path, limit, dir_fd=dir_fd)
     return data
 
 
-def bounded_json(path, limit, *, dir_fd=None):
-    value = json.loads(bounded_regular(path, limit, dir_fd=dir_fd))
+def _bounded_json_with_stat(path, limit, *, dir_fd=None):
+    data, info = _bounded_regular_with_stat(path, limit, dir_fd=dir_fd)
+    value = json.loads(data)
     if not isinstance(value, dict):
         raise ValueError("expected a JSON object")
+    return value, info
+
+
+def bounded_json(path, limit, *, dir_fd=None):
+    value, _ = _bounded_json_with_stat(path, limit, dir_fd=dir_fd)
     return value
 
 
@@ -1663,21 +1837,66 @@ class Monitor:
         self.initial_scope = None
         self.assignments = {}
         self.skipped = {}
+        self._seeded = False
 
-    def record_skip(self, ident, reason, *, status_override=None):
-        desc = (
-            dict(self.snapshot.describe(ident))
-            if ident in self.snapshot.agents
-            else dict(self.previous.get(
+    def _mode_name(self):
+        return "quiet" if self.args.quiet else ("idle" if getattr(self.args, "idle_only", False) else "broadcast")
+
+    def seed_deliveries(self, deliveries):
+        existing = {(d.target, d.message_id) for d in self.deliveries}
+        for delivery in deliveries:
+            key = (delivery.target, delivery.message_id)
+            if key not in existing:
+                existing.add(key)
+                self.deliveries.append(delivery)
+
+    def seed_from_latest(self, directory_fd):
+        if self._seeded:
+            return
+        self._seeded = True
+        deliveries = load_resume_deliveries(
+            directory_fd,
+            mode=self._mode_name(),
+            server=self.server,
+            leads=self.args.lead,
+            message_sha256=message_digest(getattr(self.args, "message", None)),
+            fleet=False,
+            max_age=resume_max_age_seconds(self.args),
+        )
+        self.seed_deliveries(deliveries)
+
+    def record_skip(self, ident, reason, *, status_override=None, row=None):
+        if row is not None:
+            desc = dict(self.snapshot.describe(ident, row=row))
+        elif ident in self.snapshot.agents:
+            desc = dict(self.snapshot.describe(ident))
+        else:
+            desc = dict(self.previous.get(
                 ident, {"id": ident, "short_id": ident[:7], "workspace_id": "?", "window": "?", "tab": "?", "status": "unavailable", "provider": "?"}
             ))
-        )
         if status_override is not None:
             desc["status"] = clean(status_override) or desc["status"]
         self.skipped[ident] = {
             "agent": desc,
             "reason": clean(reason, 240),
         }
+
+    def _clear_vanished_ephemeral(self, assignments):
+        acknowledged = self.acknowledged()
+        for ident in sorted(self.required):
+            if ident in acknowledged or ident in assignments:
+                continue
+            row = self.snapshot.agents.get(ident)
+            status = self.snapshot.status(ident)
+            if row is not None and status != "closed":
+                continue
+            has_live_delivery = any(
+                ident in delivery.covered and self.snapshot.status(delivery.target) in LIVE
+                for delivery in self.deliveries
+            )
+            if not has_live_delivery:
+                self.required.discard(ident)
+                self.record_skip(ident, f"vanished ({status})", status_override=status)
 
     def refresh(self):
         if self.remote:
@@ -1703,7 +1922,7 @@ class Monitor:
                 for rows in disk.values():
                     for row in rows:
                         ident = agent_id(row.get("id"))
-                        if ident and ident not in topology_agents:
+                        if ident and ident not in topology_agents and not is_herald_summarizer(row):
                             topology_agents[ident] = row
                 scope, _, _, _, windows, _ = select_transfer(
                     self.snapshot.windows, topology_agents, config, leads=self.args.lead)
@@ -1712,13 +1931,30 @@ class Monitor:
                     self.initial_scope = set(scope)
         else:
             scope = self.snapshot.agents.keys()
-        self.running = {ident for ident in scope if
-                        ident != caller and self.snapshot.status(ident) in ACTIVE}
+        # Only Herald summarizers (excluded in Snapshot.read) bypass the quiet gate;
+        # other running helpers (Handoff-writer, internal, retired, non-summarizer Herald) still block quiet.
+        self.running = {
+            ident for ident in scope
+            if ident != caller and self.snapshot.status(ident) in ACTIVE
+        }
         if idle_only:
             if not self.initialized:
                 self.initialized = True
+                for ident, row in sorted(self.snapshot.excluded_helpers.items()):
+                    if ident == caller or (scoped and ident not in scope):
+                        continue
+                    reason = helper_reason(row, _row_labels(row))
+                    if reason:
+                        self.record_skip(ident, reason, row=row)
+                for delivery in self.deliveries:
+                    if delivery.status != "acknowledged":
+                        for ident in delivery.covered:
+                            if ident != caller and (not scoped or ident in scope):
+                                self.required.add(ident)
                 for ident in sorted(scope):
                     if ident == caller or ident not in self.snapshot.agents:
+                        continue
+                    if ident in self.required:
                         continue
                     row = self.snapshot.agents[ident]
                     status = self.snapshot.status(ident)
@@ -1734,6 +1970,13 @@ class Monitor:
                         continue
                     self.required.add(ident)
         elif self.args.quiet:
+            if not self.initialized:
+                self.initialized = True
+                for delivery in self.deliveries:
+                    if delivery.status != "acknowledged":
+                        for ident in delivery.covered:
+                            if ident != caller and (not scoped or ident in scope):
+                                self.required.add(ident)
             self.required.update(self.running)
             for worker, owner in assignments.items():
                 if worker != caller and (not scoped or (worker in scope and owner in scope)) and self.snapshot.status(owner) in LIVE:
@@ -1748,6 +1991,7 @@ class Monitor:
                     if reason:
                         self.required.discard(ident)
                         self.record_skip(ident, reason)
+            self._clear_vanished_ephemeral(assignments)
         else:
             already_covered = set(self.acknowledged())
             for delivery in self.deliveries:
@@ -1763,6 +2007,7 @@ class Monitor:
                     continue
                 self.skipped.pop(ident, None)
                 self.required.add(ident)
+            self._clear_vanished_ephemeral(assignments)
         routing = Routing(self.snapshot, assignments)
         self.groups = defaultdict(set)
         self.caller_owned = set()
@@ -1779,6 +2024,8 @@ class Monitor:
                 self.previous[target] = self.snapshot.describe(target)
             else:
                 target, reason = self.routes_for_missing(worker)
+                self.previous.setdefault(worker, self.snapshot.describe(worker))
+                self.previous.setdefault(target, self.snapshot.describe(target))
             self.routes[worker] = {"target": target, "via": reason}
             if target == self.caller:
                 self.caller_owned.add(worker)
@@ -1792,18 +2039,20 @@ class Monitor:
                 return delivery.target, "previous delivery"
         return worker, "unavailable"
 
-    def ack_text(self, message_id):
-        return f"ack {self.caller or 'operator'} {message_id}"
+    def ack_text(self, message_id, *, sender=None):
+        who = sender or self.caller or "operator"
+        return f"ack {who} {message_id}"
 
     def check_ack(self, delivery):
         if not getattr(self.args, "idle_only", False) and self.snapshot.status(delivery.target) not in LIVE:
             return False
+        expected = self.ack_text(delivery.message_id, sender=delivery.ack_sender or None)
         try:
             # The recipient replies in its timeline without waking the caller.
             for entries, _, _ in self.client.iter_agent_timeline_pages(delivery.target, limit=35):
                 for entry in entries:
                     item = mapping(entry.get("item", entry))
-                    if item.get("type") == "assistant_message" and self.ack_text(delivery.message_id) in (
+                    if item.get("type") == "assistant_message" and expected in (
                         line.strip() for line in str(item.get("text") or "").splitlines()
                     ):
                         return True
@@ -1821,7 +2070,7 @@ class Monitor:
         else:
             self.groups.pop(target, None)
 
-    def _final_eligibility_check(self, target, non_worker):
+    def _final_eligibility_check(self, target, non_worker, *, allow_running=False):
         """Run fresh send-guard, inspect, worker, and permission checks before mutating/sending."""
         try:
             location = {"remote_host": self.client.endpoint} if self.remote else {}
@@ -1840,11 +2089,14 @@ class Monitor:
             reason = broadcast_exclusion_reason(target, info, self.assignments, non_worker)
             if reason:
                 return None, reason, fresh_status
+            allowed_statuses = {"idle", "running"} if allow_running else {"idle"}
             if (agent_id(info.get("id")) != target or not local_row(info, self.server)
-                    or info.get("archivedAt") is not None or fresh_status != "idle"
+                    or info.get("archivedAt") is not None or fresh_status not in allowed_statuses
                     or info.get("pendingPermissions") != []
                     or permissions_by_agent(self.client, self.server).get(target)):
-                return None, "fresh idle and permission check did not pass", fresh_status
+                msg = ("fresh status and permission check did not pass" if allow_running
+                       else "fresh idle and permission check did not pass")
+                return None, msg, fresh_status
             return info, "", fresh_status
         except (DaemonError, ade_coord.CoordinationError, succession.SuccessionError, OSError):
             return None, "Paseo or ownership data unavailable during final send check", None
@@ -1862,24 +2114,28 @@ class Monitor:
         idle_only = bool(getattr(self.args, "idle_only", False))
         non_worker = bool(getattr(self.args, "non_worker", False))
         delay = float(getattr(self.args, "delay", 0.0) or 0.0)
+        allowed_statuses = {"idle"} if idle_only else {"idle", "running"}
         sent_in_pass = 0
         for target, workers in list(sorted(self.groups.items())):
             waiting = workers - acknowledged - attempted[target]
             if not waiting:
                 continue
 
-            if self.snapshot.status(target) != "idle" or self.snapshot.permissions.get(target):
-                reason = "pending_permissions before send" if self.snapshot.permissions.get(target) else f"became {self.snapshot.status(target)} before send"
+            status = self.snapshot.status(target)
+            if status not in allowed_statuses or self.snapshot.permissions.get(target):
+                reason = "pending_permissions before send" if self.snapshot.permissions.get(target) else f"became {status} before send"
                 if idle_only:
                     self._skip_waiting(target, waiting, reason)
                 else:
-                    self.blocked[target] = "waiting for an idle target with no pending permissions"
+                    self.blocked[target] = "waiting for an idle or running target with no pending permissions"
                 continue
             if sent_in_pass > 0 and delay > 0:
                 self.sleep(delay)
             if self.remote:
                 self.client.verify_server()
-            info, fail_reason, fresh_status = self._final_eligibility_check(target, non_worker)
+            info, fail_reason, fresh_status = self._final_eligibility_check(
+                target, non_worker, allow_running=not idle_only,
+            )
             if info is None:
                 if idle_only:
                     self._skip_waiting(target, waiting, fail_reason, status_override=fresh_status)
@@ -1937,11 +2193,13 @@ class Monitor:
         for pid, proc in processes.items():
             if proc.name in PROVIDERS or (diagnose and proc.name in {"bgrun", "gh-pr-wait"}):
                 pid_agents[pid] = process_agent(pid)
-        acknowledged = self.acknowledged() if kind != "plan" else set()
-        pending = self.required - self.caller_owned if kind == "plan" else self.pending()
-        mode_name = "quiet" if self.args.quiet else ("idle" if getattr(self.args, "idle_only", False) else "broadcast")
+        acknowledged = self.acknowledged() if (kind != "plan" or self.deliveries) else set()
+        pending = (self.required - self.caller_owned) if (kind == "plan" and not self.deliveries) else self.pending()
+        mode_name = self._mode_name()
         payload = {
             "kind": kind, "mode": mode_name,
+            "server_id": self.server, "caller": self.caller,
+            "written_at": int(time.time()),
             "elapsed_seconds": round(self.clock() - start, 2),
             "report": number, "max_reports": getattr(self.args, "max_reports", 0),
             "interval_seconds": getattr(self.args, "interval", 0),
@@ -1965,6 +2223,8 @@ class Monitor:
                 for delivery in self.deliveries
             ],
         }
+        if self.args.message is not None:
+            payload["message_sha256"] = message_digest(self.args.message)
         if self.skipped or getattr(self.args, "idle_only", False) or getattr(self.args, "non_worker", False):
             payload["skipped"] = [self.skipped[ident] for ident in sorted(self.skipped)]
         if self.args.lead:
@@ -2007,6 +2267,8 @@ class Monitor:
 
 def run_monitor(monitor, directory, directory_fd):
     args = monitor.args
+    if getattr(args, "resume", False):
+        monitor.seed_from_latest(directory_fd)
     start = monitor.clock()
     number = 0
     while True:
@@ -2034,12 +2296,14 @@ class FleetIdleSweep:
 
     def __init__(self, local):
         self.args = local.args
+        self.caller = local.caller
         self.clock = local.clock
         self.sleep = local.sleep
         self.monitors = {local.server: (local_host_name(), local)}
         self.excluded = []
         self.unavailable = {}
         self.failures = {}
+        self._seeded = False
         if local_host_name().casefold() in DANN_HOSTS:
             return
         try:
@@ -2087,6 +2351,21 @@ class FleetIdleSweep:
             monitor = Monitor(self.args, client, local.caller, clock=self.clock, sleep=self.sleep, server=ident)
             self.monitors[ident] = (host, monitor)
 
+    def seed_from_latest(self, directory_fd):
+        if self._seeded:
+            return
+        self._seeded = True
+        by_server = load_resume_deliveries(
+            directory_fd,
+            mode="idle",
+            message_sha256=message_digest(getattr(self.args, "message", None)),
+            fleet=True,
+            max_age=resume_max_age_seconds(self.args),
+        )
+        for server, (_, monitor) in self.monitors.items():
+            if server in by_server:
+                monitor.seed_deliveries(by_server[server])
+
     def _each(self, method):
         def invoke(item):
             server, (_, monitor) = item
@@ -2115,11 +2394,15 @@ class FleetIdleSweep:
         return bool(self.unavailable or self.failures or any(m.pending() for _, m in self.monitors.values()))
 
     def report(self, kind, number, start, *, diagnose=False, writers=None):
-        combined = {"kind": kind, "mode": "idle", "scope": "fleet", "report": number,
+        combined = {"kind": kind, "mode": "idle", "scope": "fleet", "caller": self.caller,
+                    "written_at": int(time.time()),
+                    "report": number,
                     "elapsed_seconds": round(self.clock() - start, 2),
                     "interval_seconds": self.args.interval, "max_reports": self.args.max_reports,
                     "hosts": [], "excluded_hosts": self.excluded,
                     "unavailable_hosts": list(self.unavailable.values())}
+        if self.args.message is not None:
+            combined["message_sha256"] = message_digest(self.args.message)
         keys = ("running", "local_tui_processes_without_paseo_id", "caller_owned",
                 "plan", "acknowledged", "pending", "deliveries", "skipped")
         if diagnose:
@@ -2260,6 +2543,12 @@ def parse_args(argv):
             command.add_argument("--interval", type=positive, default=180)
             command.add_argument("--max-reports", type=reports, default=3)
             command.add_argument("--poll-seconds", type=positive, default=5)
+            command.add_argument("--resume", action="store_true",
+                                 help="seed acknowledged and in-flight deliveries from latest.json "
+                                      "(rejects state older than --resume-max-age, default max(3 * --interval, 1800)s)")
+            command.add_argument("--resume-max-age", type=positive, default=None,
+                                 help="maximum age in seconds of latest.json accepted by --resume "
+                                      "(default: max(3 * --interval, 1800))")
     reset = subcommands.add_parser("reset-plan-mode", help="clear Plan Mode on one verified idle local Codex tab")
     reset.add_argument("agent", type=lead_argument)
     reset.add_argument("--json", action="store_true")
@@ -2326,6 +2615,12 @@ def main(argv=None):
         if args.command == "idle" and not args.local_only and not args.lead:
             monitor = FleetIdleSweep(monitor)
         if args.command == "plan" or args.dry_run:
+            if getattr(args, "resume", False) and args.command != "plan":
+                try:
+                    with state_directory(args.state_dir) as fd:
+                        monitor.seed_from_latest(fd)
+                except FileNotFoundError:
+                    pass
             monitor.refresh()
             plan = monitor.report("plan", 0, monitor.clock())
             show(plan, args.json)

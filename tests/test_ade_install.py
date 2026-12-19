@@ -2361,3 +2361,44 @@ def test_catalog_rejects_unknown_platform_names(tmp_path, bad):
     path.write_text(text)
     with pytest.raises(Exception, match="platforms must be drawn from"):
         ai.load_catalog(root=root)
+
+
+@pytest.mark.parametrize("bundled_text", ["canonical", "upstream update", None])
+def test_progress_integration_observes_daemon_selected_skill(tmp_path, monkeypatch, bundled_text):
+    root = tmp_path / "repo"
+    plugin = tmp_path / "selected-plugin"
+    canonical = root / "skills/ade-paseo-progress/SKILL.md"
+    canonical.parent.mkdir(parents=True)
+    canonical_text = (
+        "---\nname: ade-paseo-progress\n---\n"
+        "<!-- ade-progress-policy:start -->\n"
+        "Local question policy.\n"
+        "<!-- ade-progress-policy:end -->\n\n"
+        "canonical"
+    )
+    canonical.write_text(canonical_text)
+    bundled = plugin / "skills/paseo-progress/SKILL.md"
+    if bundled_text is not None:
+        bundled.parent.mkdir(parents=True)
+        bundled.write_text(f"---\nname: paseo-progress\n---\n{bundled_text}")
+
+    monkeypatch.setattr(ai, "_probe_executable_missing", lambda name: False)
+    monkeypatch.setattr(ai.shutil, "which", lambda name: None)
+
+    def run(argv, cwd):
+        assert argv == ["paseo", "plugin", "ls", "progress", "--json"]
+        assert cwd == root
+        return subprocess.CompletedProcess(
+            argv, 0, json.dumps([{"id": "progress", "path": str(plugin)}]), "",
+        )
+
+    skill, command = ai.observe_progress_integration(root, runner=run, probe_timeout_s=1)
+    if bundled_text == "canonical":
+        assert skill.status == "ok"
+    else:
+        assert skill.status == "warn"
+        assert ("drift" if bundled_text else "bundled skill missing") in skill.detail
+    assert command.status == "warn"
+    assert skill.id == "ade-paseo-progress"
+    assert command.id == "paseo-progress"
+    assert canonical.read_text() == canonical_text

@@ -37,8 +37,6 @@ import ade_install_catalog as _catalog  # noqa: E402
 FRONTIER_DEFAULTS: dict[str, float] = {
     "frontier1_judged": 0.0,
     "frontier2_judged": 0.0,
-    "frontier1_per_wave": 1.0,
-    "frontier2_per_wave": 1.0,
     "frontier1_agent_calls_per_day": 0.0,
     "frontier1_min_left": 15.0,
     "frontier1_window_min_left": 30.0,
@@ -240,7 +238,7 @@ def project_routing_domain(legacy: dict[str, Any]) -> dict[str, Any]:
 # Parity tests extract that function without importing live routing initialization.
 SERVICE_KEYS = frozenset({
     "name", "cli", "good_at", "billing", "note", "never_bulk", "retired",
-    "judgment_tier", "access", "hermes_only", "burn_first", "pool", "pool_family", "max_parallel",
+    "judgment_tier", "access", "hermes_only", "burn_first", "pool", "pool_family", "max_parallel",  # accepted for old policy files
     "agent", "models", "reserve_floor", "measured_only", "grant_days", "ready_probe",
     "shares_pool", "plenty_kinds", "fallback_after", "fallback_kinds", "window",
 })
@@ -393,6 +391,7 @@ def raw_legacy_gates(path: Path) -> tuple[dict[str, Any], str | None]:
     """
     cfg, err = try_read_toml(path)
     cfg = cfg or {}
+    _ignore_agent_limits({"gates": cfg})
     frontier = cfg.get("frontier")
     if not isinstance(frontier, dict) or not frontier or not all(is_num(v) for v in frontier.values()):
         err = err or f"{path}: [frontier] is missing, empty or holds a non-number"
@@ -573,6 +572,36 @@ def _validate_catalog_domains(data: dict[str, Any], path: Path) -> None:
             raise ConfigError(str(error)) from error
 
 
+_WARNED_DEPRECATED_LIMITS: set[str] = set()
+
+
+def _ignore_agent_limits(data: dict[str, Any]) -> None:
+    def discard(table: Any, keys: tuple[str, ...]) -> None:
+        if not isinstance(table, dict):
+            return
+        for key in keys:
+            if key not in table:
+                continue
+            del table[key]
+            if key not in _WARNED_DEPRECATED_LIMITS:
+                print(f"ade-config: deprecated agent limit {key} is ignored", file=sys.stderr)
+                _WARNED_DEPRECATED_LIMITS.add(key)
+
+    discard(data.get("routing"), ("canary_pools",))
+    discard(data.get("dispatch"), ("inflight_cap",))
+    services = data.get("service")
+    if isinstance(services, list):
+        for service in services:
+            discard(service, ("max_parallel",))
+    gates = data.get("gates")
+    if isinstance(gates, dict):
+        keys = ("frontier1_per_wave", "frontier2_per_wave")
+        discard(gates.get("frontier"), keys)
+        floors = gates.get("floors")
+        if isinstance(floors, dict):
+            discard(floors.get("frontier"), keys)
+
+
 def load_effective(
     *,
     root: Path | None = None,
@@ -668,6 +697,7 @@ def load_effective(
         reject_duplicate_services(raw.get("service"), label=str(new_path))
         _validate_catalog_domains(raw, new_path)
         validate_context_budget(raw, path=new_path)
+        _ignore_agent_limits(raw)
         data = _domain_view(raw, selected)
         data["schema_version"] = SCHEMA_VERSION
         provenance["new_config"] = str(new_path)
@@ -757,6 +787,8 @@ def load_effective(
                 data.update(projected)
                 provenance["context_budget_source"] = str(path)
 
+    _ignore_agent_limits(data)
+
     # --- local override ---
     if using_local:
         local = read(local_path)
@@ -766,6 +798,7 @@ def load_effective(
         reject_duplicate_services(local.get("service"), label=str(local_path))
         _validate_catalog_domains(local, local_path)
         validate_context_budget(local, path=local_path)
+        _ignore_agent_limits(local)
         merge_src = _domain_view(local, selected)
         merge_src.pop("schema_version", None)
         if routing_env:
@@ -936,7 +969,7 @@ _SCHEMA_TYPES = {
     "number": is_num,
     "boolean": lambda v: isinstance(v, bool),
 }
-_SCHEMA_ANNOTATIONS = {"$schema", "$id", "title", "description"}
+_SCHEMA_ANNOTATIONS = {"$schema", "$id", "title", "description", "deprecated"}
 _SCHEMA_ASSERTIONS = {"type", "const", "required", "properties", "additionalProperties", "items", "minLength", "minItems"}
 
 

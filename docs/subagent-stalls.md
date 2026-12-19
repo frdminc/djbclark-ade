@@ -52,15 +52,28 @@ resumed or relaunched agent): the stub is stalled only when every one of them is
 
 ## Output and exit codes
 
-`ade-subagent-stalls [--json] [--stale-min N] [--max-age-h N] [--tool-grace-min N] [--home DIR] [--daemon-url URL]`
+`ade-subagent-stalls [--json] [--stale-min N] [--max-age-h N] [--tool-grace-min N] [--home DIR] [--daemon-url URL] [--no-report-dir DIR] [--waits-dir DIR]`
 
-- Plain text, or `--json`: a list of `{report, session_id, agent_id, transcript, idle_min, parent_session, parent_paseo_agent_id,
-  parent_live, last_record, link, suggested_action}`. `parent_paseo_agent_id` is the Paseo agent whose Claude session is the transcript's
-  session (read from `~/.paseo/agents/*/*.json`; null when none). `suggested_action` is `SendMessage to <agent_id> from session <parent> to
-  resume`, or, when the parent is a live (not archived) Paseo agent, `paseo send --json --no-wait <parent> "..."`.
-- Exit 0 nothing stalled, 1 something is (unlinked stubs alone do not count), 2 error (bad option, hermes-ping missing with `--notify`).
+- Plain text: `STALLED sub-agent ...` blocks for stalled sub-agents, `WAIT-DELAYED (<kind>) ...` blocks for stubs whose live `WAITING:`
+  line has passed its Delayed bound (2026-12-18, [wait-kinds.md](wait-kinds.md)), `unlinked stub ...` lines, and a summary line
+  (including `, <N> wait-delayed` when any delayed waits are present).
+- `--json`: a single JSON list containing stall rows followed by `wait-delayed` rows (2026-12-18).
+  - **Stall row:** `{report, session_id, agent_id, transcript, idle_min, parent_session, parent_paseo_agent_id, parent_live, last_record,
+    link, suggested_action, class, exit_code, last_command, last_command_side_effect}`. `parent_paseo_agent_id` is the Paseo agent whose
+    Claude session is the transcript's session (read from `~/.paseo/agents/*/*.json`; null when none). `suggested_action` is
+    `SendMessage to <agent_id> from session <parent> to resume`, or, when the parent is a live (not archived) Paseo agent,
+    `paseo send --json --no-wait --behavior queue -- <parent> "..."` (unless held by class or guard).
+  - **Delayed-wait row (`state: "wait-delayed"`, 2026-12-18):** `{state, report, wait_kind, wait_what, wait_until, wait_key, first_seen,
+    age_min, bound_min, bound_source, agent_id, transcript, session_id, parent_paseo_agent_id, parent_live, link}`. Check
+    `row.get("state") == "wait-delayed"` to distinguish a delayed healthy wait from a dead worker (stall rows omit `state` and carry
+    `class`). `wait_what` is token-scrubbed and cut to 80 characters; `link` is `"receipt"` for a `paseo run` worker joined through its
+    launch receipt, `"none"` when unjoined, or the transcript link kind (`"path"`, `"session+description"`, etc.) for an Agent-tool
+    sub-agent.
+- Exit `0` nothing stalled and no `wait-delayed` stubs (unlinked stubs alone do not count), `1` at least one stalled sub-agent **or**
+  `wait-delayed` stub (2026-12-18; inspect `state == "wait-delayed"` in `--json` or `WAIT-DELAYED` vs `STALLED` in plain text to tell a
+  delayed wait from a dead worker), `2` error (bad option, `hermes-ping` missing with `--notify`).
 - The resume itself is the lead's act: `SendMessage` to the sub-agent id, "resume from where you stopped" (the Agent tool's resume path;
-  the footer hook's resume guard tells the same story at the next launch).
+  the footer hook's resume guard tells the same story at the next launch). A `wait-delayed` stub never gets a resume notice.
 
 ## `--notify`
 
@@ -128,6 +141,32 @@ our own words.
 - **Not verified on real transcripts yet:** the exit-code text is read as Claude Code's Bash tool writes a failure ("Exit code N" first);
   the tests use that shape. If a real kill shows a different shape, it stays `progress-stop`, which still gets the one notice.
 
+## Wait-kinds (`WAITING:`) support (2026-12-18)
+
+Per [wait-kinds.md](wait-kinds.md) migration step 2 (issue #1554), `bin/ade_subagent_stalls.py` reads an optional
+`WAITING: <kind> <what> [until <UTC ISO-8601, Z>]` line on lines 1–5 of a live `STATUS: working` stub (no `.done`, not ending in
+`DONE`):
+
+- **Bounds and state:** bounds come from `~/.local/state/djbclark-ade/waits/bounds.json` (override `--waits-dir`), falling back to the
+  seeds in [wait-kinds.md](wait-kinds.md) when missing, unreadable, or re-seeded. Active wait start times, delivery state, and terminal
+  tombstones (retained until the report's `WAITING:` line changes or ends so an unchanged dead `tool` wait cannot restart its lifecycle)
+  live under `waits` in `seen.json`. A tombstone is kept only when the wait ended by itself or a sub-agent's `tool`/`backoff` wait
+  died or was cancelled; a transient end of a `paseo run` worker (`closed`, `errored`, archived then unarchived, `lost`) leaves none, so
+  the standing line re-arms (2026-12-18). Saved entries that lack the fields the notify pass reads are dropped on load.
+- **Which kinds apply to an Agent-tool sub-agent (2026-12-18):** only `tool` and `backoff`, and only while a tool call is pending.
+  Any other kind on a linked sub-agent's stub is ignored (today's rule), so it never masks a sub-agent that died mid tool call.
+  `ade-tidy` reads `WAITING: lead`/`operator` from the newest report of a slice, with bounds from `ADE_WAITS_DIR` (default the
+  same waits directory).
+- **Delayed notices (`--notify`):** a wait past its bound is reported as `wait-delayed` (never as a stall and never sent a resume
+  notice). Its informational notice goes through `ade_no_report.make_sender` (not the stall resume route) to the Paseo parent (for
+  Agent-tool sub-agents with a pending tool call) or the launch-receipt lead (`~/.local/state/djbclark-ade/no-report/receipts/<agent>.json`,
+  override `--no-report-dir`, for `paseo run` workers). No receiver, a guard `refused`, an `unknown` send outcome (persisted before
+  attempting fallback so Paseo is never retried even if `hermes-ping` fails or hits `--max-pings`), or a `later` hold past
+  `min(bound, 1 h)` falls back to `hermes-ping`; an `operator` wait sends at most one `hermes-ping` in the `crossed` sweep.
+- **Event log:** `--notify` appends `crossed`, `sent` (with `route`: `"paseo"` or `"hermes-ping"`), and `ended` (`self`, `death`,
+  `cancelled`, or `lost`) records to `<waits-dir>/waits.jsonl` (mode `0600`, never recording `<what>` text).
+- **Backward compatibility:** a stub with no `WAITING:` line (or an invalid one) is judged identically to before.
+
 ## Scheduling
 
 On macOS, [`bin/ade-agent-sweep`](../bin/ade-agent-sweep) runs `ade-subagent-stalls --notify`
@@ -135,22 +174,25 @@ as its third step through [`com.djbclark.ade-agent-sweep.plist`](../launchd/com.
 See the [macOS cutover](scheduling.md#macos-cutover) for installation. If the deployed
 `fleet-watch` still calls `ade-subagent-stalls --notify`, remove that call through the
 separate ops rollout before enabling the sweep. Both entry points use the same notification
-ledger. To record already-known stalls without sending notices at cutover, optionally run:
+ledger. To record already-known stalls and active waits without sending notices at cutover, optionally run:
 
 ```sh
 ~/src/djbclark-ade/bin/ade-subagent-stalls --notify --baseline
 ```
 
-A normal notification scan can exit 1 when stalls exist. The sweep records that status and the
-scanner's output in its launchd logs. The scan reads the 48-hour window of stubs and the matching
+A normal notification scan can exit 1 when stalls or `wait-delayed` stubs exist. The sweep records that status and the
+scanner's output in its launchd logs, and (2026-12-18) counts a non-zero exit as a failed step: a healthy late `operator` wait
+makes `ade-agent-sweep` report a failed step on every 5-minute run until the wait ends, as a stalled sub-agent already did (the
+notice itself goes out once). The scan reads the 48-hour window of stubs and the matching
 transcripts. A run took 5 to 8 seconds on 2026-11-22 with 30 working stubs in the window.
 
 ## Limits
 
 - Detection is by silence: a sub-agent that is alive but blocked for more than the threshold in a non-tool wait (a very long single model
   response) reads as stalled. The ping says "idle <n> min"; the resume `SendMessage` to a live agent is harmless but unneeded.
-- Only Agent-tool sub-agents are linked. A `paseo run` worker's stub is "unlinked"; those have their own tooling (`ade-tidy`,
-  `bin/deadline`).
+- Without a live `WAITING:` line, only Agent-tool sub-agents are linked and a `paseo run` worker's stub is "unlinked" (those have their
+  own tooling: `ade-tidy`, `bin/deadline`). With a live `WAITING:` line, a `paseo run` worker joins its launch receipt (`link: "receipt"`,
+  2026-12-18).
 - A parent that is a Claude session outside Paseo has no `parent_paseo_agent_id`: only the hermes-ping goes out.
 - It does not say who or what killed the sub-agent. The evidence file's fix 2 (a durable log of agent process exits, interrupts and cancels)
   is separate and not built here.

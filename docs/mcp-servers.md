@@ -9,7 +9,7 @@ repo's `.mcp.json`.
 
 **Every client, measured cost and usage (2026-11-21):** [mcp-on-demand.md](mcp-on-demand.md) section 2 inventories all MCP servers
 in Claude Code, Codex, Cursor, OpenCode, Hermes and Pi. It found this table stale: `graft` is back in Claude and Codex user
-config, `hermes` is HTTP `127.0.0.1:18790/mcp` in Codex only, and Hindsight is retired.
+config, `hermes` is HTTP `127.0.0.1:18790/mcp` in Codex on the Hermes host (`bigmac`) only (non-Hermes hosts omit it or connect via the site's Tailscale Funnel HTTPS route with `HERMES_MCP_TOKEN` from `sudo-secretspec`), and Hindsight is retired.
 
 Since 2026-10-10, 12 servers (ghost-os, cua-driver, paper-search and 9
 claude.ai connectors) are blocked in Claude Code through `deniedMcpServers` in
@@ -18,7 +18,7 @@ why, and how to re-enable. This table is otherwise the 2026-08-23 snapshot.
 
 | Server | Transport / command | Scope | What it is |
 |---|---|---|---|
-| `hermes` | stdio: `hermes mcp serve` | user | The **Hermes Agent** as an MCP server — see below |
+| `hermes` | stdio: `hermes mcp serve` (historical 2026-08-23 snapshot; now HTTP bridge on the Hermes host only — see below) | user (Hermes host) | The **Hermes Agent** as an MCP server — runs on the Hermes host (`bigmac`) only; remote hosts omit it or use Funnel HTTPS + `HERMES_MCP_TOKEN` |
 | `beeper` | HTTP: `http://127.0.0.1:23373/v0/mcp` | user | Beeper Desktop's local API — cross-network chat search/read/send. OAuth-gated: only the operator approves it (`/mcp` → beeper → Authenticate in an interactive tab, or `claude mcp login beeper` from a shell); may need re-registering; see below. Re-enabled in Claude Code 2026-10-16 (was blocked 2026-10-10) |
 | `graft` | stdio: `graft mcp` | **removed 2026-10-18** from every TUI (this repo's `.mcp.json` still lists it, neutralised by `disabledMcpjsonServers`) | Repo context graph. Deregistered from every agent TUI on 2026-10-18 (95 MCP calls vs ~24,000 CLI uses in 14 days; a stdio process per session); use the `graft` CLI. Claude Code also lists `graft` and `token-savior` under `disabledMcpjsonServers` in `~/.claude/settings.local.json`, so a stray project `.mcp.json` cannot bring it back. graft 0.23.0's SessionStart reconcile re-added the user-scope entry after the 2026-10-16 upgrade; removed again 2026-10-20 (`claude mcp remove graft -s user`), and the Hermes watchdog `check-graft-wiring-invariants.sh` now fails when any TUI registers it (94e8d95) |
 | `ghost-os` | stdio: `/opt/homebrew/bin/ghost mcp` | user | macOS UI automation via accessibility tree + vision. **Blocked in Claude Code since 2026-10-10** (`deniedMcpServers`) |
@@ -280,16 +280,32 @@ item 7a and [docs/orchestration-practices.md](orchestration-practices.md) sectio
    - `FIRECRAWL_ROUTER_MIT_ALLOWLIST` (optional comma-separated exact lowercase FQDNs) intersects `enrolled-snapshot.json` in `bin/firecrawl_mit_bridge.py` so automated scraping stays decoupled from interactive Chrome or Tailscale enrollment. An empty or malformed value defaults to an enrollment-aware deny-all set (`not-allowlisted`) that bridges zero hosts while still suppressing commercial Firecrawl fallback for snapshot-enrolled publishers.
    - `FIRECRAWL_ROUTER_NO_CLOUD_LLM_HOSTS` (default: `academic.oup.com`, `ieeexplore.ieee.org`, `iopscience.iop.org`, `journals.sagepub.com`, `onlinelibrary.wiley.com`, `pubs.acs.org`, `www.sciencedirect.com`; set to `none` to disable) blocks external `Extractor` LLM forwarding (`X-Firecrawl-LLM: blocked-policy`) on non-OA scrapes matching `doc.url` or landed `metadata.{url,sourceURL,ogUrl}` (including DOI redirects, scheme-less, protocol-relative, and backslash authority differentials), while keeping legal `oa-fallback` extractions enabled and preserving `wiley-tdm`'s explicit `FIRECRAWL_ROUTER_WILEY_ALLOW_CLOUD_LLM` switch.
 
-## Hermes (added 2026-08-23)
+## Hermes (added 2026-08-23; single-host posture updated 2026-12-04)
 
-`hermes` (`~/.local/bin/hermes`) is the **Hermes Agent** — Nous Research's
+**Host scope (since 2026-12-04):** Hermes and its loopback MCP bridge (`http://127.0.0.1:18790/mcp`,
+`launchd:com.djbclark.hermes-mcp-bridge`) run **on the Hermes host only** (`bigmac`, named by
+`site_hermes_host` in the site repo inventory and `[lead_launch].hosts` in `config/ade.toml`).
+Local `~/.hermes/...` paths and loopback `127.0.0.1:18790/mcp` in the notes below apply **on the
+Hermes host**. On any other Mac or Linux host, Codex either omits `[mcp_servers.hermes]` or points
+at the site's Tailscale Funnel HTTPS route with a bearer token resolved at runtime from
+`sudo-secretspec` (`HERMES_MCP_TOKEN`, never a literal token in config; see
+`agents/codex/modify_merge.py` and `config/mcp-registry.toml`). Host-scoped wiring checks
+(`bin/ade_client_wiring.py`) resolve the current host from `ADE_LOCAL_HOST` first, then the short
+`socket.gethostname()`, and warn (`ambiguous-host`) rather than passing silently on Bonjour
+conflict suffixes (e.g. `bigmac-2`) or a host carrying `~/.hermes/config.yaml` under another
+hostname. For routing-chain audits from non-Hermes hosts, `skills/model-routing/scripts/chains-check.py`
+supports `--hermes-host` / `HERMES_HOST` (SSH, including remote `launchctl list`) and local path
+overrides (`--hermes-home` / `HERMES_HOME`, `--litellm-config` / `LITELLM_CONFIG`; local overrides
+skip host-local `launchctl` and report launchd status as `unknown`).
+
+`hermes` (`~/.local/bin/hermes`, on the Hermes host) is the **Hermes Agent** — Nous Research's
 agent CLI, git-installed at `~/.hermes/hermes-agent` (v0.20.5 at snapshot
 time; `hermes --version`). It is also a Paseo provider
 ([model-routing.md](model-routing.md)), and clinepass is its inference
 lifeline — the MCP surface below is separate from routing *to* hermes as a
 worker.
 
-Registered so every Claude Code session on the machine gets it:
+Registered so every Claude Code session on the Hermes host gets it (historical 2026-08-23 stdio setup; later replaced by the loopback bridge on `127.0.0.1:18790/mcp` on the Hermes host):
 
 ```bash
 claude mcp add --scope user hermes -- hermes mcp serve

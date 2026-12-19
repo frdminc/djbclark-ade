@@ -1,0 +1,5 @@
+---
+id: 171
+status: open
+---
+**PR 315 review follow-ups** (2026-12-09; re-verified 2026-12-18 on master, #1551): (1) assess replacing the per-request `bin/pi-default --check-service` subprocess in `pi-extensions/dynamic-defaults/index.mjs` (`createDynamicDefaults` / `route()`, backed by `bin/pi_defaults.py` and `route_agent.pi_blocked_services()`); (2) update the stale `TestQualityBand.CASE` fixture in `tests/test_route_agent.py` (add fresh `age_s` so `measured_only` `Service.eligible()` reaches `pool_fits(..., min_headroom=15.0)` for `cursor` on `code`, plus a `zai`-eligible kind such as `bulk`, `mechanical`, or `research` since `zai` no longer carries a `code` rank in `config/ade.toml`); and (3) align the `/ade-task` `judgment` and `frontier` options in `pi-extensions/dynamic-defaults/index.mjs` (`KINDS`) and `docs/pi-defaults.md` with the routes `ade/auto` supports (globally accepted Pi pools `cursor` and `zai` carry neither kind, no `agent = "pi"` service carries `frontier`, and role-scoped `judgment` on `go`/`clinepass` in `config/pi-pool-acceptance.toml` requires `--role`).

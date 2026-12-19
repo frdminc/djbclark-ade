@@ -73,11 +73,14 @@ the secret boundary, measures the real outcome, and notifies the owning agent di
      `tempfile.mkstemp` -> `fchmod(0o600)` -> `fsync` -> `os.replace`.
    - Service/cutover scripts: run an independent live readback probe after the action.
 6. **Direct, boring agent notification.** When finished (or on a terminal failure worth
-   reporting), notify the owning agent directly with `paseo send --json --no-wait`
-   carrying **state, lengths, and `sha8` fingerprints only** — never raw secrets or
-   untrusted response bodies. Validate the target agent ID as a canonical UUID (never
-   starting with `-`); resolve the repo lead via `bin/ade-lead-of <repo>` when not
-   pinned by `--notify-agent`.
+   reporting), notify the owning agent directly with
+   `paseo send --json --no-wait --behavior queue` carrying **state, lengths, and `sha8`
+   fingerprints only** — never raw secrets or untrusted response bodies — and verify the
+   structured JSON receipt (`.status`) alongside the exit code (`rc == 0` with
+   `sent`/`completed`/`queued`, or `rc == 5` with `queued`). Validate the target agent ID
+   as a canonical UUID (never starting with `-`); resolve the repo lead via
+   `bin/ade-lead-of get <repo> --json` (requiring `verified: true`) when not pinned by
+   `--notify-agent`.
 
 ## Conventions
 
@@ -105,30 +108,68 @@ ade-operator-run [--dry-run] [--notify-agent UUID] [--report-json PATH] <manifes
 ```
 
 Write a temporary, **strictly non-secret** JSON manifest (`version: 1`, owner-only mode
-`0600`, no symlinks) describing:
+`0600`, no symlinks, capped at 256 KiB, nesting depth 32, and 10,000 nodes with clean
+exit `2` errors) describing:
 
 - `preflight`: read-only checks (`binary`, `path_exists`, `secret_declared`,
   `secret_present` with optional `expected_len`/`expected_sha8`, and argv-only `command`).
-  Every write target in `secrets` is also checked for exact declaration membership
-  (`sudo-secretspec export-declarations` or `secretspec.toml`) before any human prompt.
+  In live runs, every write target in `secrets` is also checked for exact declaration
+  membership (`sudo-secretspec export-declarations` or `secretspec.toml`) before any
+  human prompt.
 - `secrets`: secret targets with `source` (`getpass`, `file_base64`, or `file`) and
   `backend` (`sudo-secretspec` or `secretspec`), written strictly via **stdin** (never
   argv, logs, or temp files) with `len` + `sha8` reporting only and automatic post-flight
   readback digest verification.
+  - Every prompt displays the destination vault target (`backend`, `profile`, `provider`,
+    and `cwd`) before accepting input; when `provider` is omitted on `secretspec`, the
+    prompt notes that SecretSpec resolves the provider from `<cwd>/secretspec.toml` (or
+    user config).
+  - Manifest-supplied `file_path` entries require explicit `[y/N]` operator confirmation
+    with quoted path display before the file is opened or stored (declining or EOF exits
+    `4`); manifest paths (`file_path`, `cwd`, `path`, `declarations_file`) containing
+    control characters (`\x00-\x1f`, `\x7f`, C1) or Unicode format/bidi characters (e.g.,
+    U+202E) are rejected with exit `2`.
+  - `secretspec` `provider` values are restricted to verified bare vault provider names
+    from SecretSpec's provider catalog (`keyring`, `onepassword`, `lastpass`, `pass`,
+    `gopass`, `protonpass`, `passbolt`, `keeper`, `doppler`, `vault`, `openbao`, `bw`,
+    `bws`, `awssm`, `awsps`, `gcsm`, `akv`, `scaleway`, `setec`, `infisical`). Bare
+    names only are accepted — URI spellings (`onepassword://vault`, `dotenv://...`) and
+    plaintext/file/env providers (`dotenv`, `file`, `env`, `null`) are refused with exit
+    `2` (configure URI-scoped aliases in `secretspec.toml` or omit `provider`).
+  - `sudo-secretspec` read/write operations (`secrets`, `secret_present`, and
+    `secretspec` defaults) support `profile: "default"` only and do not accept `provider`
+    overrides (rejected with exit `2`; use `backend: "secretspec"` for multi-profile
+    writes or explicit vault providers). Read-only `preflight` `secret_declared` checks
+    on `sudo-secretspec` may specify any profile because `export-declarations` returns
+    all profiles.
 - `steps`: optional non-secret local steps executed with argv lists only (never
   `shell=True`).
 - `postflight`: independent post-flight measurements (`secret_present`, `file_mode`,
   `path_exists`, `command`) mapped to exit `7` on failure.
-- `notify`: optional `agent_id` (canonical UUID) or `repo` (resolved via
-  `bin/ade-lead-of`) for `paseo send --json --no-wait` carrying non-secret measurements
-  only.
+- `notify`: optional `agent_id` (canonical UUID) or `repo` (resolved strictly via
+  `bin/ade-lead-of get <repo> --json` requiring `verified: true`, matching `repo`,
+  `state: "live"`, and canonical UUID `lead`) for
+  `paseo send --json --no-wait --behavior queue` carrying non-secret measurements only
+  and verifying the top-level JSON receipt `.status`.
 
-`bin/ade-operator-run` rejects manifests that are group/world-writable, symlinked, contain
-forbidden secret-bearing keys (`value`, `secret`, `token`, `password`, `pem`, etc.), or
-embed secret-like literals (PEM keys, PATs, API key prefixes, NATS seeds, Bearer tokens).
-Fake CLIs for offline tests can be injected explicitly via `--sudo-secretspec-bin`,
-`--secretspec-bin`, `--paseo-bin`, `--lead-of-bin` (or the corresponding
-`ADE_OPERATOR_*_BIN` environment variables) without mutating `PATH`.
+Key runtime guarantees:
+
+- `--dry-run` validates the manifest and previews actions **without** performing live
+  vault reads (skips `sudo-secretspec export-declarations`, `secret_present`, and
+  `skip_if_present`), reading manifest `file_path` contents, running command checks or
+  steps, sending notifications, or writing reports — so `--dry-run` never triggers
+  Touch ID / `sudo-ask`.
+- `--report-json PATH` atomically writes a private (`0600`) non-secret JSON summary on
+  success and on post-validation runtime failures in live mode (recording `exit_code`,
+  `phase`, and `notified`; skipped in `--dry-run` and on CLI/manifest validation errors).
+- `bin/ade-operator-run` rejects manifests that are group/world-writable, symlinked,
+  exceed size/depth/node limits, contain control/bidi characters in paths, contain
+  forbidden secret-bearing keys (`value`, `secret`, `token`, `password`, `pem`, etc.),
+  or embed secret-like literals (PEM keys, PATs, API key prefixes, NATS seeds, Bearer
+  tokens).
+- Fake CLIs for offline tests can be injected explicitly via `--sudo-secretspec-bin`,
+  `--secretspec-bin`, `--paseo-bin`, `--lead-of-bin` (or the corresponding
+  `ADE_OPERATOR_*_BIN` environment variables) without mutating `PATH`.
 
 ## Starting from the template (custom flows)
 

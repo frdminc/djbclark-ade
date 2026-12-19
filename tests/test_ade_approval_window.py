@@ -2344,3 +2344,56 @@ def test_normal_dev_work_in_tendcf_and_fiefd_checkouts_stays_allowed():
         req_ok_tool = W.Request(agent_id=AGENT, request_id="r-p6-ok-tool", provider="claude", name=ok_tool, kind="tool",
                                 title="Read", description="", input={"path": "/tmp/x"}, detail=None, metadata=None)
         assert W.decide(req_ok_tool, HOME).allow, (ok_tool, W.decide(req_ok_tool, HOME))
+    # Claude Code Bash calls carry a free-text `description` in `input`; normal dev runs must not be falsely held.
+    req_claude_dev = W.Request(
+        agent_id=AGENT, request_id="r-p6-claude-dev", provider="claude", name="Bash", kind="tool",
+        title="", description="",
+        input={"command": "pytest tests/test_tendcf.py", "description": "Run tendcf baseline tests"},
+        detail=None, metadata=None,
+    )
+    assert W.decide(req_claude_dev, HOME).allow, W.decide(req_claude_dev, HOME)
+    assert allowed_in("rg governance ~/src/tendcf", HOME)
+    assert allowed_in("brief-tool status", HOME)
+    assert allowed_in("fiefs-tool status", HOME)
+
+
+@pytest.mark.parametrize("command", [
+    "tendcf-apply goal.json",
+    "tendcf-consent approve",
+    "TENDCF-APPLY goal.json",
+    "/Users/tester/.local/bin/tendcf-consent approve",
+    "fiefd-consent approve",
+    "fiefd-ctl apply",
+    "fief-consent approve",
+    "sh -c 'tendcf-apply goal.json'",
+    "python3 -m tendcf_validate goal.json",
+    "python3 -m fiefd_cli up",
+    "python3 -c 'import tendcf_validate'",
+    "python3 -c 'import fiefd_cli'",
+    "uv run tendcf-apply goal.json",
+    "pipx run fiefd-consent approve",
+    "parallel tendcf-apply ::: goal.json",
+    "parallel fiefd-consent ::: approve",
+])
+def test_fiefd_tendcf_prefixed_binaries_and_underscore_modules_are_held(command, tmp_path):
+    dec = held(command)
+    assert not dec.allow and dec.rule.startswith(("denylist:", "gate:fiefd-tendcf", "unreadable:")), (command, dec)
+    assert not allowed_in(command, HOME), (command, dec)
+    assert not allowed_in(command, SRC_X), (command, dec)
+
+
+@pytest.mark.parametrize("title,description,inp,metadata", [
+    ("fiefd governance approval prompt", "", {"command": "echo ok"}, None),
+    ("tendcf covered-signer authorization required", "", {"command": "echo ok"}, None),
+    ("Grant tendcf-apply privileged capability", "", {"command": "echo ok"}, None),
+    ("", "Revoke fiefd-ctl baseline privilege", {"command": "echo ok"}, None),
+    ("Permission required", "", {"command": "echo ok", "reason": "tendcf consent boundary"}, None),
+    ("Permission required", "", {"target": "fiefd", "action": "consent", "path": "/tmp/x"}, None),
+])
+def test_fiefd_tendcf_governance_and_input_reason_cards_are_held(title, description, inp, metadata):
+    tool = "Bash" if "command" in inp else "CustomTool"
+    req = W.Request(agent_id=AGENT, request_id="r-p6-gov", provider="claude", name=tool, kind="tool",
+                    title=title, description=description, input=inp, detail=None, metadata=metadata)
+    dec = W.decide(req, HOME)
+    assert not dec.allow and dec.rule == "gate:fiefd-tendcf", dec
+

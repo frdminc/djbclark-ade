@@ -12,6 +12,9 @@ ever edited, no fix command is ever run; the fix is printed):
   ``mcpServers``; ``~/.hermes/config.yaml`` ``mcp_servers``). Never prints
   ``env``, ``headers``, ``http_headers`` or raw secret values. A TUI with no
   file-readable MCP config is ``unknown`` with the reason, never a failure.
+  Host-scoped ``local-http`` servers (``hosts = [...]``) resolve the current
+  host from an explicit ``host`` argument, then ``ADE_LOCAL_HOST`` (same
+  override as ``bin/ade_lead_of.py``), then the short ``socket.gethostname()``.
 * Skills: ``bin/skill-everywhere --check --all`` is run (it is read-only) and
   its per-TUI states are mapped to ok / missing / dangling / elsewhere.
 
@@ -25,11 +28,13 @@ client config, or exactly one of the registry / ``bin/skill-everywhere`` present
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import math
 import os
 import re
 import shlex
+import socket
 import subprocess
 import tomllib
 from collections.abc import Callable
@@ -56,14 +61,17 @@ DEFAULT_LAZY_WRAPPER = "~/.local/libexec/ade/mcp-lazy"
 DEFAULT_LAZY_IDLE_SECONDS = 600
 
 SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z")
+SAFE_HOST = re.compile(r"[a-z0-9][a-z0-9-]{0,62}\Z")
 SAFE_URL = re.compile(r"https?://[A-Za-z0-9.:/_-]+\Z")
 SAFE_CMD = re.compile(r"[A-Za-z0-9/_~.-][A-Za-z0-9/_~.-]*\Z")
 SAFE_ARG = re.compile(r"[-A-Za-z0-9@~/_][A-Za-z0-9@._=:/~-]*\Z")  # one stdio argv word; no shell metacharacters
 SAFE_AUTH_KEY = re.compile(r"[A-Za-z0-9_.:-]{1,64}\Z")
+UNRESOLVED_HOSTS = frozenset({"local", "localhost"})
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 FORBIDDEN_SERVER_KEYS = frozenset({"env", "headers", "http_headers", "env_http_headers", "token", "api_key"})
 ALLOWED_SERVER_KEYS = frozenset({
     "id", "transport", "url", "command", "args", "lazy_wrapper", "lazy_idle_seconds",
-    "owner", "state", "auth", "capabilities", "expected",
+    "hosts", "owner", "state", "auth", "remote_auth", "capabilities", "expected",
     "doc", "risk", "notes", "on_demand", "instead", "footprint_label", "measured",
 })
 ALLOWED_AUTH_KEYS = frozenset({"kind", "keys", "store"})
@@ -211,7 +219,22 @@ def validate_registry(data: Any, tuis: list[str] | None = None) -> list[dict[str
         state = row.get("state")
         if state not in VALID_STATES:
             raise ValueError(f"server {sid}: state {state!r} must be in {sorted(VALID_STATES)}")
+        if "hosts" in row:
+            hosts = row["hosts"]
+            if (
+                not isinstance(hosts, list)
+                or not hosts
+                or any(
+                    not isinstance(h, str) or not SAFE_HOST.match(h) or h in UNRESOLVED_HOSTS
+                    for h in hosts
+                )
+            ):
+                raise ValueError(
+                    f"server {sid}: hosts must be a non-empty list of short lowercase hostnames"
+                )
         _validate_auth(sid, row.get("auth"))
+        if "remote_auth" in row:
+            _validate_auth(sid, row["remote_auth"])
         caps = row.get("capabilities")
         if not isinstance(caps, list) or not caps or any(
                 not isinstance(c, str) or not c.strip() or any(ord(ch) < 32 for ch in c) for c in caps):
@@ -625,9 +648,108 @@ def _judge_denied(
     return "drift", f"expected denied, but active in user scope; run: {fix_remove(tui, sid)}"
 
 
-def observe_mcp(roster: list[dict[str, Any]], tuis: list[str], *, home: Path) -> dict[str, list[Row]]:
+def normalize_host(name: Any) -> str | None:
+    """Return short lowercase hostname (domain dropped), or None if unresolved/invalid."""
+    if not isinstance(name, str):
+        return None
+    short = name.strip().split(".", 1)[0].lower()
+    if not short or short in UNRESOLVED_HOSTS or not SAFE_HOST.match(short):
+        return None
+    return short
+
+
+def _resolve_host(host: str | None) -> str | None:
+    """Resolve current short lowercase hostname: explicit arg -> ADE_LOCAL_HOST -> socket.gethostname()."""
+    if host is not None:
+        return normalize_host(host)
+    env_host = (os.environ.get("ADE_LOCAL_HOST") or "").strip()
+    if env_host:
+        return normalize_host(env_host)
+    try:
+        return normalize_host(socket.gethostname())
+    except OSError:
+        return None
+
+
+def _is_loopback_url(url: str) -> bool:
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return False
+    h = (parsed.hostname or "").lower()
+    if not h:
+        return False
+    if h in LOOPBACK_HOSTS:
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
+def _is_bonjour_near_miss(cur_host: str, hosts: list[str]) -> str | None:
+    """Return the matched owner host if cur_host looks like a macOS Bonjour suffix (e.g. bigmac-2)."""
+    for h in hosts:
+        if re.fullmatch(rf"{re.escape(h)}-\d+", cur_host):
+            return h
+    return None
+
+
+def _judge_host_scoped_remote(
+    tui: str,
+    sid: str,
+    entry: Any,
+    *,
+    hosts: list[str],
+    remote_auth: dict[str, Any] | None,
+) -> tuple[str, str]:
+    """Judge a host-scoped `local-http` server on a host outside `hosts`.
+
+    Absent or disabled is `ok`; an `https://` non-loopback route (Tailscale Funnel)
+    is `ok`; a loopback URL or plain `http://` remote URL warns so dead loopback
+    configs on non-owner hosts are caught.
+    """
+    host_list = ", ".join(hosts)
+    keys = [k for k in (remote_auth or {}).get("keys", []) if k.lower() != "authorization"]
+    key_hint = f" with {', '.join(keys)}" if keys else ""
+    if entry is None:
+        return "ok", f"host-scoped to {host_list} (absent on this host; optional remote https:// route{key_hint})"
+    if not isinstance(entry, dict):
+        return "wrong-type", f"entry is not a table/object; run: {fix_remove(tui, sid)}"
+    if entry.get("enabled") is False:
+        return "ok", f"host-scoped to {host_list} (disabled on this host)"
+    if tui == "claude" and entry.get("type") not in CLAUDE_HTTP_TYPES:
+        t = entry.get("type")
+        shown = repr(t) if isinstance(t, str) and len(t) <= 32 else "<missing or odd>"
+        return "wrong-type", f"entry type is {shown}, want 'http' (or remove on non-{host_list} host)"
+    got = entry.get("url")
+    if not isinstance(got, str) or not re.match(r"https?://", got):
+        return "wrong-url", f"url is {safe_url(got, '')}, expected absent or remote https:// route to {host_list}"
+    if _is_loopback_url(got):
+        return (
+            "wrong-host-loopback",
+            f"local bridge runs only on {host_list}; remove loopback entry ({fix_remove(tui, sid)}) "
+            f"or point at the site Funnel https:// route{key_hint} "
+            f"(if this is actually {host_list}, set ADE_LOCAL_HOST={hosts[0]})",
+        )
+    if got.startswith("https://"):
+        return "ok", f"registered via remote HTTPS route (local bridge runs on {host_list})"
+    return (
+        "insecure-remote-url",
+        f"remote route to {host_list} must use https:// (Tailscale Funnel){key_hint}; run: {fix_remove(tui, sid)}",
+    )
+
+
+def observe_mcp(
+    roster: list[dict[str, Any]],
+    tuis: list[str],
+    *,
+    home: Path,
+    host: str | None = None,
+) -> dict[str, list[Row]]:
     """Per TUI, one row per expected server (``mcp`` kind; status ok|warn|unknown|error).
     Reads at most five config files; writes nothing."""
+    cur_host = _resolve_host(host)
     out: dict[str, list[Row]] = {t: [] for t in tuis}
     for tui in tuis:
         wanted = [r for r in roster if tui in r.get("expected", {})]
@@ -723,6 +845,57 @@ def observe_mcp(roster: list[dict[str, Any]], tuis: list[str], *, home: Path) ->
                 continue
 
             # exp == "user"
+            hosts = r.get("hosts")
+            if hosts and r["transport"] == "local-http":
+                host_list = ", ".join(hosts)
+                if cur_host is None:
+                    out[tui].append((
+                        "mcp",
+                        f"{tui}/{sid}",
+                        "unknown",
+                        f"host-scoped to {host_list} (current host unknown; set ADE_LOCAL_HOST)",
+                    ))
+                    continue
+                if cur_host not in hosts:
+                    near = _is_bonjour_near_miss(cur_host, hosts)
+                    if near is not None:
+                        out[tui].append((
+                            "mcp",
+                            f"{tui}/{sid}",
+                            "warn",
+                            f"ambiguous-host: hostname {cur_host!r} looks like a Bonjour-suffixed {near!r} "
+                            f"(owner hosts: {host_list}); set ADE_LOCAL_HOST={near} if this is the {sid} host, "
+                            f"or fix the hostname",
+                        ))
+                        continue
+                    if sid == "hermes" and (home / ".hermes" / "config.yaml").is_file():
+                        out[tui].append((
+                            "mcp",
+                            f"{tui}/{sid}",
+                            "warn",
+                            f"ambiguous-host: local ~/.hermes/config.yaml exists on host {cur_host!r} "
+                            f"(owner hosts: {host_list}); set ADE_LOCAL_HOST={hosts[0]} if this is the Hermes host",
+                        ))
+                        continue
+                    if servers is None:
+                        out[tui].append((
+                            "mcp",
+                            f"{tui}/{sid}",
+                            "ok",
+                            f"host-scoped to {host_list} (absent on this host)",
+                        ))
+                        continue
+                    state, detail = _judge_host_scoped_remote(
+                        tui, sid, entry, hosts=hosts, remote_auth=r.get("remote_auth"),
+                    )
+                    out[tui].append((
+                        "mcp",
+                        f"{tui}/{sid}",
+                        "ok" if state == "ok" else "warn",
+                        detail if state == "ok" else f"{state}: {detail}",
+                    ))
+                    continue
+
             if r["transport"] == "stdio":
                 state, detail = _judge_stdio(tui, sid, r["command"], r.get("args", []), entry, home=home)
                 if servers is None:
@@ -894,6 +1067,7 @@ def observe(
     home: Path | None = None,
     roster_path: Path | None = None,
     runner: Runner | None = None,
+    host: str | None = None,
 ) -> list[Row]:
     """All rows: per TUI one ``tui`` summary then its ``mcp``/``skill`` detail rows
     (non-ok only, plus ok MCP rows), then global rows. ``[]`` when both the registry and
@@ -912,7 +1086,7 @@ def observe(
         roster = load_registry(path, tuis)
     except (OSError, ValueError, UnicodeDecodeError) as e:
         return [("tui", "roster", "error", f"TUI/MCP roster unreadable ({path}): {e}")]
-    mcp = observe_mcp(roster, tuis, home=home_dir)
+    mcp = observe_mcp(roster, tuis, home=home_dir, host=host)
     skills, glob = observe_skills(root, tuis, home=home, runner=runner)
     rows: list[Row] = []
     for tui in tuis:

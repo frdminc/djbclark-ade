@@ -786,28 +786,19 @@ def make_node_clone(base: Path, *, lock: str | None = LOCK_OK, files: dict | Non
     return make_clone(base, bare)
 
 
-def real_git() -> str:
-    for d in os.environ["PATH"].split(os.pathsep):
-        if d and "agent-bin" not in d and os.access(os.path.join(d, "git"), os.X_OK):  # not the ade-git-guard shim
-            return os.path.join(d, "git")
-    raise RuntimeError("no real git on PATH")
+def npm_env() -> dict[str, str]:
+    """Caller env preserving PATH (never reordering or stripping PATH shims), with secret/npm vars to check scrubbing."""
+    return {**caller_env(), "SECRET_TOKEN": "s3cret", "npm_config_registry": "https://evil.invalid/"}
 
 
-def npm_env(tmp_path, *, with_npm=True, fail=False):
-    """Caller env whose PATH is a private bin dir holding the real `git` and (optionally) a fake npm that records its
-    argv, cwd and environment names; no other PATH entry, so a distro `npm` next to `git` cannot leak in."""
-    bindir = tmp_path / "fakebin"
-    bindir.mkdir()
-    (bindir / "git").symlink_to(real_git())
-    if with_npm:
-        npm = bindir / "npm"
-        npm.write_text(FAKE_NPM.replace("PYTHON", sys.executable, 1).replace("OUTFILE", str(tmp_path / "npm.json")))
-        npm.chmod(0o755)
-    e = {**caller_env(), "PATH": str(bindir), "SECRET_TOKEN": "s3cret",
-         "npm_config_registry": "https://evil.invalid/"}
+def make_fake_npm(tmp_path: Path, *, fail: bool = False) -> Path:
+    """Write an executable fake npm at an explicit path (docs/code-review.md rule 2: never reorder PATH)."""
+    npm = tmp_path / "fake-npm"
+    npm.write_text(FAKE_NPM.replace("PYTHON", sys.executable, 1).replace("OUTFILE", str(tmp_path / "npm.json")))
+    npm.chmod(0o755)
     if fail:
         (tmp_path / "npm.json.fail").write_text("")
-    return e
+    return npm
 
 
 def npm_calls(tmp_path):
@@ -817,7 +808,7 @@ def npm_calls(tmp_path):
 
 def test_node_deps_default_installs_nothing_and_advertises_no_raw_npm_command(tmp_path, env):
     co = make_node_clone(tmp_path)
-    r = run_tool(env, co, ident=npm_env(tmp_path))
+    r = run_tool(env, co, "--npm-bin", str(make_fake_npm(tmp_path)), ident=npm_env())
     assert r.returncode == 0, r.stderr
     j = json.loads(r.stdout)
     nd, wt = j["node_deps"], j["path"]
@@ -830,18 +821,18 @@ def test_node_deps_default_installs_nothing_and_advertises_no_raw_npm_command(tm
 @pytest.mark.parametrize("flag", [[], ["--node-deps"]])
 def test_node_deps_skipped_without_lockfile(tmp_path, env, flag):
     co = make_node_clone(tmp_path, lock=None)
-    r = run_tool(env, co, *flag, ident=npm_env(tmp_path))
+    r = run_tool(env, co, *flag, "--npm-bin", str(make_fake_npm(tmp_path)), ident=npm_env())
     assert r.returncode == 0, r.stderr
     j = json.loads(r.stdout)
     assert j["node_deps"] == {"action": "skipped", "detail": "no package-lock.json"}
     assert npm_calls(tmp_path) is None
 
 
-def test_node_deps_opt_in_runs_npm_ci_in_the_new_worktree_only(tmp_path, env, monkeypatch):
+def test_node_deps_opt_in_runs_npm_ci_in_the_new_worktree_only(tmp_path, env):
     co = make_node_clone(tmp_path)
     (co / "node_modules").mkdir()
     (co / "node_modules" / "marker").write_text("src")
-    r = run_tool(env, co, "--node-deps", ident=npm_env(tmp_path))
+    r = run_tool(env, co, "--node-deps", "--npm-bin", str(make_fake_npm(tmp_path)), ident=npm_env())
     assert r.returncode == 0, r.stderr
     j = json.loads(r.stdout)
     wt = j["path"]
@@ -856,7 +847,7 @@ def test_node_deps_opt_in_runs_npm_ci_in_the_new_worktree_only(tmp_path, env, mo
 
 def test_node_deps_opt_in_refuses_a_repo_npmrc(tmp_path, env):
     co = make_node_clone(tmp_path, files={".npmrc": "git=./evil.sh\n"})
-    r = run_tool(env, co, "--node-deps", ident=npm_env(tmp_path))
+    r = run_tool(env, co, "--node-deps", "--npm-bin", str(make_fake_npm(tmp_path)), ident=npm_env())
     assert r.returncode == 6, r.stderr
     j = json.loads(r.stdout)  # JSON, not a traceback, and the worktree and claim stay
     assert j["node_deps"]["action"] == "refused" and j["node_deps"]["reason"] == "repo-npmrc", j
@@ -873,7 +864,7 @@ def test_node_deps_opt_in_refuses_a_repo_npmrc(tmp_path, env):
 ], ids=["git", "file", "link", "http", "tarball-url"])
 def test_node_deps_opt_in_refuses_non_registry_dependencies(tmp_path, env, entry):
     co = make_node_clone(tmp_path, lock=lock_with(entry))
-    r = run_tool(env, co, "--node-deps", ident=npm_env(tmp_path))
+    r = run_tool(env, co, "--node-deps", "--npm-bin", str(make_fake_npm(tmp_path)), ident=npm_env())
     assert r.returncode == 6, r.stderr
     j = json.loads(r.stdout)
     assert j["node_deps"]["action"] == "refused" and j["node_deps"]["reason"] == "non-registry-dependency", j
@@ -883,7 +874,7 @@ def test_node_deps_opt_in_refuses_non_registry_dependencies(tmp_path, env, entry
 def test_node_deps_opt_in_refuses_a_legacy_lockfile_git_spec_and_garbage(tmp_path, env):
     v1 = json.dumps({"lockfileVersion": 1, "dependencies": {"a": {"version": "github:x/y#abc"}}})
     co = make_node_clone(tmp_path, lock=v1)
-    r = run_tool(env, co, "--node-deps", ident=npm_env(tmp_path))
+    r = run_tool(env, co, "--node-deps", "--npm-bin", str(make_fake_npm(tmp_path)), ident=npm_env())
     assert r.returncode == 6 and json.loads(r.stdout)["node_deps"]["reason"] == "non-registry-dependency"
     assert npm_calls(tmp_path) is None
 
@@ -895,16 +886,54 @@ def test_node_deps_opt_in_refuses_an_unreadable_lockfile(tmp_path):
     assert nd["action"] == "refused" and nd["reason"] == "lockfile-unreadable" and "unreadable" in nd["detail"]
 
 
-def test_node_deps_opt_in_npm_missing_is_refused(tmp_path, env):
+def test_node_deps_opt_in_npm_missing_is_refused(tmp_path, env, monkeypatch):
     co = make_node_clone(tmp_path)
-    r = run_tool(env, co, "--node-deps", ident=npm_env(tmp_path, with_npm=False))
+    r = run_tool(env, co, "--node-deps", "--npm-bin", str(tmp_path / "missing-npm"), ident=npm_env())
     assert r.returncode == 6, r.stderr
     assert json.loads(r.stdout)["node_deps"]["reason"] == "npm-not-found"
+    mod = _load_tool()
+    wt = tmp_path / "wt-missing"
+    wt.mkdir()
+    (wt / "package-lock.json").write_text(LOCK_OK)
+    (wt / "package.json").write_text(PKG_OK)
+    noexec = tmp_path / "noexec-npm"
+    noexec.write_text("#!/bin/sh\n")
+    noexec.chmod(0o644)
+    assert mod.node_deps(wt, install=True, npm_bin=str(noexec))["reason"] == "npm-not-found"
+    assert mod.node_deps(wt, install=True, npm_bin="")["reason"] == "npm-not-found"
+    monkeypatch.setattr(mod.shutil, "which", lambda _cmd: None)
+    nd = mod.node_deps(wt, install=True)
+    assert nd["action"] == "refused" and nd["reason"] == "npm-not-found" and "on PATH" in nd["detail"]
+
+
+def test_node_deps_explicit_npm_bin_module_override_and_relative_path(tmp_path, monkeypatch):
+    mod = _load_tool()
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    (wt / "package-lock.json").write_text(LOCK_OK)
+    (wt / "package.json").write_text(PKG_OK)
+    fake_npm = make_fake_npm(tmp_path)
+    monkeypatch.setattr(mod, "NPM_BIN", str(fake_npm))
+    nd = mod.node_deps(wt, install=True)
+    assert nd["action"] == "npm-ci", nd
+    assert npm_calls(tmp_path)["argv"][0] == "ci"
+
+    # Relative npm_bin resolves against caller's cwd, never against the untrusted worktree cwd.
+    wt2 = tmp_path / "wt2"
+    wt2.mkdir()
+    (wt2 / "package-lock.json").write_text(LOCK_OK)
+    (wt2 / "package.json").write_text(PKG_OK)
+    decoy = wt2 / "fake-npm"
+    decoy.write_text(f"#!{sys.executable}\nimport sys; sys.exit(99)\n")
+    decoy.chmod(0o755)
+    monkeypatch.chdir(tmp_path)
+    nd2 = mod.node_deps(wt2, install=True, npm_bin="./fake-npm")
+    assert nd2["action"] == "npm-ci", nd2
 
 
 def test_node_deps_opt_in_npm_failure_is_json_and_exit_6(tmp_path, env):
     co = make_node_clone(tmp_path)
-    r = run_tool(env, co, "--node-deps", ident=npm_env(tmp_path, fail=True))
+    r = run_tool(env, co, "--node-deps", "--npm-bin", str(make_fake_npm(tmp_path, fail=True)), ident=npm_env())
     assert r.returncode == 6, r.stderr
     j = json.loads(r.stdout)
     assert j["node_deps"]["action"] == "failed" and "npm ci failed (rc=1)" in j["node_deps"]["detail"], j
@@ -914,10 +943,8 @@ def test_node_deps_opt_in_npm_failure_is_json_and_exit_6(tmp_path, env):
 
 def test_node_deps_timeout_kills_the_whole_process_group(tmp_path, monkeypatch):
     mod = _load_tool()
-    bindir = tmp_path / "bin"
-    bindir.mkdir()
     pidfile = tmp_path / "child.pid"
-    npm = bindir / "npm"
+    npm = tmp_path / "slow-npm"
     npm.write_text(f"#!{sys.executable}\nimport os, subprocess, sys, time\n"
                    f"c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(300)'])\n"
                    f"open({str(pidfile)!r}, 'w').write(str(c.pid))\ntime.sleep(300)\n")
@@ -926,9 +953,8 @@ def test_node_deps_timeout_kills_the_whole_process_group(tmp_path, monkeypatch):
     wt.mkdir()
     (wt / "package-lock.json").write_text(LOCK_OK)
     (wt / "package.json").write_text(PKG_OK)
-    monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setattr(mod, "NPM_TIMEOUT", 2)
-    nd = mod.node_deps(wt, install=True)
+    nd = mod.node_deps(wt, install=True, npm_bin=str(npm))
     assert nd["action"] == "failed" and nd["reason"] == "timeout", nd
     pid = int(pidfile.read_text())
     import time
@@ -953,7 +979,7 @@ def test_node_deps_timeout_kills_the_whole_process_group(tmp_path, monkeypatch):
 ], ids=["no-resolved", "file-version", "file-version-with-resolved", "alias", "no-integrity", "bundled"])
 def test_node_deps_opt_in_allowlist_names_the_offending_key(tmp_path, env, entry, key):
     co = make_node_clone(tmp_path, lock=lock_with(entry))
-    r = run_tool(env, co, "--node-deps", ident=npm_env(tmp_path))
+    r = run_tool(env, co, "--node-deps", "--npm-bin", str(make_fake_npm(tmp_path)), ident=npm_env())
     assert r.returncode == 6, r.stderr
     nd = json.loads(r.stdout)["node_deps"]
     assert nd["action"] == "refused" and nd["reason"] == "non-registry-dependency" and nd["key"] == key, nd
@@ -963,7 +989,7 @@ def test_node_deps_opt_in_allowlist_names_the_offending_key(tmp_path, env, entry
 def test_node_deps_opt_in_refuses_a_workspace_local_entry(tmp_path, env):
     lock = json.dumps({"lockfileVersion": 3, "packages": {"": {}, "packages/app": {"version": "1.0.0"}}})
     co = make_node_clone(tmp_path, lock=lock)
-    r = run_tool(env, co, "--node-deps", ident=npm_env(tmp_path))
+    r = run_tool(env, co, "--node-deps", "--npm-bin", str(make_fake_npm(tmp_path)), ident=npm_env())
     nd = json.loads(r.stdout)["node_deps"]
     assert r.returncode == 6 and nd["reason"] == "non-registry-dependency" and nd["key"] == "packages/app", nd
 
@@ -982,7 +1008,7 @@ def test_node_deps_legacy_lockfile_allowlist(tmp_path):
 def test_node_deps_opt_in_refuses_a_shrinkwrap(tmp_path, env):
     """npm ci installs from npm-shrinkwrap.json in preference to package-lock.json, and it is not checked."""
     co = make_node_clone(tmp_path, files={"npm-shrinkwrap.json": "{}\n"})
-    r = run_tool(env, co, "--node-deps", ident=npm_env(tmp_path))
+    r = run_tool(env, co, "--node-deps", "--npm-bin", str(make_fake_npm(tmp_path)), ident=npm_env())
     assert r.returncode == 6, r.stderr
     nd = json.loads(r.stdout)["node_deps"]
     assert nd["action"] == "refused" and nd["reason"] == "shrinkwrap-present", nd
@@ -995,11 +1021,12 @@ def run_only(env_, *args):
 
 def test_node_deps_only_installs_in_an_existing_linked_worktree(tmp_path, env):
     co = make_node_clone(tmp_path)
-    ident = npm_env(tmp_path)
+    fake_npm = make_fake_npm(tmp_path)
+    ident = npm_env()
     created = json.loads(run_tool(env, co, ident=ident).stdout)
     wt = created["path"]
     assert created["node_deps"]["action"] == "missing" and npm_calls(tmp_path) is None
-    r = run_only(ident, "--path", wt)
+    r = run_only(ident, "--path", wt, "--npm-bin", str(fake_npm))
     assert r.returncode == 0, r.stderr
     j = json.loads(r.stdout)
     assert j["path"] == str(Path(wt).resolve()) and j["node_deps"]["action"] == "npm-ci", j
@@ -1011,29 +1038,31 @@ def test_node_deps_only_installs_in_an_existing_linked_worktree(tmp_path, env):
 
 def test_node_deps_only_runs_the_same_refusals(tmp_path, env):
     co = make_node_clone(tmp_path, files={".npmrc": "git=./evil.sh\n"})
-    ident = npm_env(tmp_path)
+    fake_npm = make_fake_npm(tmp_path)
+    ident = npm_env()
     wt = json.loads(run_tool(env, co, ident=ident).stdout)["path"]
-    r = run_only(ident, "--path", wt)
+    r = run_only(ident, "--path", wt, "--npm-bin", str(fake_npm))
     assert r.returncode == 6, r.stderr
     assert json.loads(r.stdout)["node_deps"]["reason"] == "repo-npmrc" and npm_calls(tmp_path) is None
 
 
 def test_node_deps_only_refuses_the_primary_checkout_and_subdirectories(tmp_path, env):
     co = make_node_clone(tmp_path)
-    ident = npm_env(tmp_path)
-    r = run_only(ident, "--path", str(co))
+    fake_npm = make_fake_npm(tmp_path)
+    ident = npm_env()
+    r = run_only(ident, "--path", str(co), "--npm-bin", str(fake_npm))
     assert r.returncode == 2 and "primary checkout" in r.stderr and r.stdout == ""
     wt = json.loads(run_tool(env, co, ident=ident).stdout)["path"]
     sub = Path(wt) / "sub"
     sub.mkdir()
-    r = run_only(ident, "--path", str(sub))
+    r = run_only(ident, "--path", str(sub), "--npm-bin", str(fake_npm))
     assert r.returncode == 2 and "top level" in r.stderr
-    assert run_only(ident, "--path", str(tmp_path / "nope")).returncode == 2
+    assert run_only(ident, "--path", str(tmp_path / "nope"), "--npm-bin", str(fake_npm)).returncode == 2
     assert npm_calls(tmp_path) is None and not (co / "node_modules").exists() and not (Path(wt) / "node_modules").exists()
 
 
 def test_node_deps_only_takes_nothing_that_creates_a_worktree(tmp_path):
-    ident = npm_env(tmp_path)
+    ident = npm_env()
     assert run_only(ident).returncode == 2
     r = run_only(ident, "--path", str(tmp_path), "--repo", "x")
     assert r.returncode == 2 and "nothing that creates a worktree" in r.stderr
@@ -1047,7 +1076,7 @@ def pkg(**fields):
 
 def refused_by(tmp_path, env, **files):
     co = make_node_clone(tmp_path, files=files)
-    r = run_tool(env, co, "--node-deps", ident=npm_env(tmp_path))
+    r = run_tool(env, co, "--node-deps", "--npm-bin", str(make_fake_npm(tmp_path)), ident=npm_env())
     assert r.returncode == 6, r.stderr
     nd = json.loads(r.stdout)["node_deps"]
     assert nd["action"] == "refused", nd
@@ -1089,7 +1118,7 @@ def test_node_deps_refuses_workspaces_and_bundled_dependencies(tmp_path, env, fi
 def test_node_deps_refuses_a_git_spec_in_the_lock_root_entry(tmp_path, env):
     lock = json.dumps({"lockfileVersion": 3, "packages": {"": {"name": "x", "dependencies": {"a": "github:x/y#abc"}}}})
     co = make_node_clone(tmp_path, lock=lock)
-    r = run_tool(env, co, "--node-deps", ident=npm_env(tmp_path))
+    r = run_tool(env, co, "--node-deps", "--npm-bin", str(make_fake_npm(tmp_path)), ident=npm_env())
     nd = json.loads(r.stdout)["node_deps"]
     assert r.returncode == 6 and nd["reason"] == "non-registry-dependency", nd
     assert nd["key"] == 'package-lock.json#packages[""].dependencies.a', nd
@@ -1099,7 +1128,7 @@ def test_node_deps_refuses_a_package_json_git_spec_with_a_legacy_v1_lock(tmp_pat
     ok = {"version": "1.0.0", "resolved": REG + "a/-/a-1.0.0.tgz", "integrity": "sha512-AAAA"}
     v1 = json.dumps({"lockfileVersion": 1, "dependencies": {"a": ok}})
     co = make_node_clone(tmp_path, lock=v1, files={"package.json": pkg(dependencies={"a": "github:x/y#abc"})})
-    r = run_tool(env, co, "--node-deps", ident=npm_env(tmp_path))
+    r = run_tool(env, co, "--node-deps", "--npm-bin", str(make_fake_npm(tmp_path)), ident=npm_env())
     nd = json.loads(r.stdout)["node_deps"]
     assert r.returncode == 6 and nd["key"] == "package.json#dependencies.a", nd
     assert npm_calls(tmp_path) is None
@@ -1109,7 +1138,7 @@ def test_node_deps_refuses_a_package_json_git_spec_with_a_legacy_v1_lock(tmp_pat
 def test_node_deps_refuses_an_unsupported_lockfile_version(tmp_path, env, version):
     lock = json.dumps({"lockfileVersion": version, "packages": {"": {}}})
     co = make_node_clone(tmp_path, lock=lock)
-    r = run_tool(env, co, "--node-deps", ident=npm_env(tmp_path))
+    r = run_tool(env, co, "--node-deps", "--npm-bin", str(make_fake_npm(tmp_path)), ident=npm_env())
     nd = json.loads(r.stdout)["node_deps"]
     assert r.returncode == 6 and nd["action"] == "refused" and nd["reason"] == "lockfile-unsupported", nd
     assert npm_calls(tmp_path) is None
@@ -1146,7 +1175,7 @@ def test_node_deps_accepts_plain_registry_ranges_in_every_field(tmp_path, env):
     plain = {"a": "^1.0.0", "b": "~2.1", "c": ">=1.0.0 <2", "d": "1.x || 2.x", "e": "latest", "f": "*", "g": "1.0.0-beta.2"}
     fields = {f: plain for f in ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies")}
     co = make_node_clone(tmp_path, files={"package.json": pkg(**fields, overrides={"a": {"b": "1.0.0"}})})
-    r = run_tool(env, co, "--node-deps", ident=npm_env(tmp_path))
+    r = run_tool(env, co, "--node-deps", "--npm-bin", str(make_fake_npm(tmp_path)), ident=npm_env())
     assert r.returncode == 0, r.stderr
     assert json.loads(r.stdout)["node_deps"]["action"] == "npm-ci"
 
@@ -1209,7 +1238,7 @@ def test_node_deps_checks_the_legacy_tree_of_a_v3_lock_too(tmp_path):
 def test_node_deps_git_spec_in_a_non_root_entry_stops_before_npm_runs(tmp_path, env):
     lock = lock3(**{"node_modules/y": {**OK_ENTRY, "dependencies": {"x": "git+file:///tmp/e#abc"}}, "node_modules/x": OK_ENTRY})
     co = make_node_clone(tmp_path, lock=json.dumps(lock))
-    r = run_tool(env, co, "--node-deps", ident=npm_env(tmp_path))
+    r = run_tool(env, co, "--node-deps", "--npm-bin", str(make_fake_npm(tmp_path)), ident=npm_env())
     nd = json.loads(r.stdout)["node_deps"]
     assert r.returncode == 6 and nd["action"] == "refused" and nd["reason"] == "non-registry-dependency", nd
     assert npm_calls(tmp_path) is None
@@ -1229,7 +1258,7 @@ def test_node_deps_refuses_bare_tarball_and_other_non_registry_specs(tmp_path, s
 
 def test_node_deps_bare_tarball_in_the_worktree_is_refused_end_to_end(tmp_path, env):
     co = make_node_clone(tmp_path, files={"package.json": pkg(dependencies={"a": "x.tgz"}), "x.tgz": "not really"})
-    r = run_tool(env, co, "--node-deps", ident=npm_env(tmp_path))
+    r = run_tool(env, co, "--node-deps", "--npm-bin", str(make_fake_npm(tmp_path)), ident=npm_env())
     nd = json.loads(r.stdout)["node_deps"]
     assert r.returncode == 6 and nd["key"] == "package.json#dependencies.a", nd
     assert npm_calls(tmp_path) is None
@@ -1272,7 +1301,7 @@ def test_node_deps_refuses_tarball_like_specs_in_the_lock_root_and_in_non_root_e
 @pytest.mark.parametrize("spec", ["x.tar-gz", "1.0.0-a.tarXgz", "X.TGZ", "foo.tar"])
 def test_node_deps_loose_tarball_name_in_the_worktree_is_refused_end_to_end(tmp_path, env, spec):
     co = make_node_clone(tmp_path, files={"package.json": pkg(dependencies={"a": spec}), spec: "not really"})
-    r = run_tool(env, co, "--node-deps", ident=npm_env(tmp_path))
+    r = run_tool(env, co, "--node-deps", "--npm-bin", str(make_fake_npm(tmp_path)), ident=npm_env())
     nd = json.loads(r.stdout)["node_deps"]
     assert r.returncode == 6 and nd["key"] == "package.json#dependencies.a", nd
     assert npm_calls(tmp_path) is None

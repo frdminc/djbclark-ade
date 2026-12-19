@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Launch a lead's worker into its WORKER box (or LEAD or OTHER box), and archive a box safely.
 
-  ade-worker-run --lead ID --slice NAME [--window-middle WORK] [--repo NAME] [--cwd DIR] [--worktree DIR] [--rebind-claim] [--no-footer]
+  ade-worker-run --lead ID --slice NAME [--window-middle WORK] [--repo NAME] [--cwd DIR] [--worktree DIR] [--rebind-claim] [--progress-ticket ID] [--no-footer]
                  [--brief-file PATH|-] [--placement worker|lead|other | --interactive | --other] -- <paseo run args...>
   ade-worker-run archive-window --lead ID [--window-middle WORK] [--repo NAME] [--placement worker|other] [--idle-handled] [--dry-run]
   ade-worker-run rename-main --lead ID [--window-middle WORK] [--repo NAME]      (alias: rename-lead)
@@ -135,7 +135,7 @@ MAX_FINAL_ARG_BYTES = 100 * 1024  # encoded single-arg ceiling checked before re
 # Flags the helper owns; a caller passing one would break the placement or the labels.
 OWNED_FLAGS = ("--workspace", "--new-workspace", "--worktree", "--cwd", "--dir", "-C", "--host", "--home", "-o", "--format", "-q", "--quiet")
 DETACH_FLAGS = ("--no-wait", "-d", "--background", "--detach")
-OWNED_LABEL_KEYS = ("ade.lead", "slice", "ade.placement", "ade.box", "ade.repo")
+OWNED_LABEL_KEYS = ("ade.lead", "slice", "ade.placement", "ade.box", "ade.repo", "ade.frontier_override")
 DEFAULT_WORK = {"WORKER": "workers", "OTHER": "other"}  # the work metadata of a box opened without --window-middle
 PLACEMENT_TO_BOX = {"lead": "LEAD", "main": "LEAD", "worker": "WORKER", "workers": "WORKER", "other": "OTHER", "user": "OTHER"}
 
@@ -1145,6 +1145,27 @@ def add_footer_values(rest: list[str], values: dict[str, str], created: bool = F
     return [*rest[:-1], f"{rest[-1]}\n\n{line}"]
 
 
+def add_progress_footer(rest: list[str], lead: str, ticket: str) -> list[str]:
+    """Use the lead's Paseo record, never the launching shell or the worker's cwd."""
+    state = state_file(lead) or {}
+    workspace = state.get("workspaceId")
+    worktree = state.get("cwd")
+    if not (
+        isinstance(workspace, str) and WKS_RE.fullmatch(workspace)
+        and isinstance(worktree, str) and os.path.isabs(worktree)
+        and not has_control_char(worktree)
+    ):
+        sys.stderr.write("ade-worker-run: Progress ticket updates unavailable: lead workspace or worktree unknown\n")
+        return rest
+
+    destination = (
+        f"Lead Progress destination: PASEO_WORKSPACE_ID={workspace}, worktree {shlex.quote(worktree)}."
+        f" Assigned Progress ticket: {ticket}. Run the footer's updates with this command prefix:\n"
+        f"(cd {shlex.quote(worktree)} && PASEO_WORKSPACE_ID={workspace} paseo-progress ticket update {ticket} <flags>)"
+    )
+    return [*rest[:-1], f"{rest[-1]}\n\n{destination}"]
+
+
 def has_control_char(p: str) -> bool:
     """True when the path holds a control, format or line/paragraph-separator character (a newline, U+2028 or U+2029 would split the
     brief line that names it; U+202E reverses how the rest of the path reads)."""
@@ -1594,6 +1615,9 @@ class FrontierPlan(NamedTuple):
     hint: str
     preclaimed_token: str | None = None
     target_server_id: str | None = None
+    override_gates: list[str] | None = None
+    pool: str = ""
+    holder: str = ""
 
 
 DEFAULT_PASEO_HOME = Path.home() / ".paseo"
@@ -1889,6 +1913,8 @@ def plan_frontier_reservation(
     row = next((r for r in rows if r["id"] == rid), None)
     if row is None:
         raise Refused(f"frontier reservation {rid!r} was not found in the ledger; {hint}")
+    if row.get("override_pending"):
+        raise Refused(f"frontier reservation {rid!r} is awaiting override audit")
     if row["state"] != "held":
         raise Refused(f"frontier reservation {rid!r} is in state {row['state']!r}, not 'held'; {hint}")
     now = time.time()
@@ -1929,13 +1955,15 @@ def plan_frontier_reservation(
             raise Refused(
                 f"remote frontier reservation {rid!r} is for pool {verified['pool']!r}, not {check_pool!r}"
             )
-        return FrontierPlan(rid, allowed_holders, peers, hint, preclaimed_token=remote_claim_token, target_server_id=local_server_id)
+        return FrontierPlan(rid, allowed_holders, peers, hint, preclaimed_token=remote_claim_token, target_server_id=local_server_id,
+                            override_gates=verified.get("operator_override"), pool=verified["pool"], holder=verified["holder"])
     if row.get("launch_claim") or row["consumers"]:
         raise Refused(
             f"frontier reservation {rid!r} is already claimed/assigned "
             f"(consumers={row['consumers']}); {hint}"
         )
-    return FrontierPlan(rid, allowed_holders, peers, hint, target_server_id=pinned_server_id)
+    return FrontierPlan(rid, allowed_holders, peers, hint, target_server_id=pinned_server_id,
+                        override_gates=row.get("operator_override"), pool=row["pool"], holder=row["holder"])
 
 
 def _verified_local_paseo_server_id() -> str:
@@ -2040,6 +2068,12 @@ def _launch(opts, rest: list[str], paseo_env_stack: contextlib.ExitStack) -> int
     lead, name = opts.lead, opts.slice
     check_names(lead, name)
     check_caller(lead, opts.on_behalf_of_lead)
+    progress_ticket = getattr(opts, "progress_ticket", None)
+    if progress_ticket is not None and not re.fullmatch(r"T[0-9]+", progress_ticket):
+        raise Refused("--progress-ticket must be a Progress ticket ID such as T01")
+    if progress_ticket and opts.no_footer:
+        sys.stderr.write("ade-worker-run: ignoring --progress-ticket because --no-footer was passed\n")
+        progress_ticket = None
     coord_mod = None
     lead_role = None
     coord_msg_id = None
@@ -2132,6 +2166,13 @@ def _launch(opts, rest: list[str], paseo_env_stack: contextlib.ExitStack) -> int
         else:
             report_info, report_generated = footer_report_paths(lead, name), True
 
+    override_reason = getattr(opts, "operator_override", None)
+    if override_reason is not None:
+        if not override_reason.strip():
+            raise Refused("--operator-override requires a non-empty reason")
+        if frontier_plan is None or frontier_plan.override_gates is None:
+            raise Refused("--operator-override requires a reservation created with route_agent.py reserve --operator-override")
+
     # Phase 1B-3b lead-side remote launch: runs BEFORE add_footer/add_footer_values so target owns footer/stub/receipt.
     if target_host:
         if bi is None:
@@ -2152,6 +2193,7 @@ def _launch(opts, rest: list[str], paseo_env_stack: contextlib.ExitStack) -> int
                 mcp_list=list(opts.mcp or []),
                 reservation_id=(getattr(opts, "reservation", None) or "").strip() or None,
                 frontier_plan=frontier_plan,
+                operator_override=override_reason,
                 paseo_flags=rest[:bi],
                 brief=brief,
                 labelled_paths=labelled_paths,
@@ -2170,6 +2212,8 @@ def _launch(opts, rest: list[str], paseo_env_stack: contextlib.ExitStack) -> int
         if rem_rc == 75:
             return 75
         if rem_rc == 0 and rem_out is not None:
+            if progress_ticket:
+                sys.stderr.write("ade-worker-run: lead Progress ticket updates require a local worker; update this ticket from the lead\n")
             print(json.dumps(rem_out))
             return 0
         # rem_rc == -1: auto-pinned to local; apply deferred --mcp resolution locally before falling through.
@@ -2220,6 +2264,11 @@ def _launch(opts, rest: list[str], paseo_env_stack: contextlib.ExitStack) -> int
             msg_id=coord_msg_id,
             defer_wake_to_sync=bool(getattr(opts, "defer_wake_to_sync", False)),
         )
+        if progress_ticket:
+            if lead_server_id:
+                sys.stderr.write("ade-worker-run: ignoring --progress-ticket for a remote lead; update it from the lead\n")
+            else:
+                rest = add_progress_footer(rest, lead, progress_ticket)
     worktree = opts.worktree or (cwd if opts.cwd and wsn.linked_worktree(cwd) else None)  # named in the tab, never used as a path
     raw_claim_path = (os.path.realpath(check_path_text("--worktree", os.path.expanduser(opts.worktree)))
                       if opts.worktree else (cwd if opts.cwd and wsn.linked_worktree(cwd) else None))
@@ -2361,6 +2410,24 @@ def _launch(opts, rest: list[str], paseo_env_stack: contextlib.ExitStack) -> int
             else:
                 frontier_claim_token, frontier_holder = claim_frontier_slot(frontier_plan)
             args += ["--label", f"ade.launch_claim={frontier_claim_token}"]
+            if frontier_plan.override_gates is not None:
+                args += ["--label", "ade.frontier_override=1"]
+            if override_reason is not None:
+                led, ra = _frontier_modules()
+                _, provider, model = _frontier_info_from_options(canonical_options)
+                provider_name, _, inline_model = provider.partition("/")
+                try:
+                    effective_model = model or inline_model or ra._resolve_provider_ancestry(provider_name)[3]
+                    if not effective_model:
+                        raise led.Refused("--operator-override requires a model that can be recorded in the launch audit")
+                    led.audit_operator_override(
+                        holder=frontier_plan.holder, pool=frontier_plan.pool,
+                        model=effective_model, gates=frontier_plan.override_gates, reason=override_reason,
+                        reservation=frontier_plan.reservation_id, operation="launch",
+                    )
+                except led.Refused as exc:
+                    release_frontier_claim(frontier_plan, frontier_claim_token)
+                    raise Refused(str(exc)) from exc
             final_argv = [*args, *rest]
         if report_info:  # as late as possible: a launch refused above leaves nothing behind
             try:
@@ -2746,6 +2813,7 @@ def main(argv: list[str]) -> int:
         p.add_argument("--repo")
         p.add_argument("--cwd", type=os.path.expanduser)  # a leading `~` is the caller's home even when no shell expanded it (--cwd=~/x, a quoted ~)
         p.add_argument("--no-footer", action="store_true")
+        p.add_argument("--progress-ticket", metavar="ID", help="lead Progress ticket for a local worker's footer (for example T01)")
         p.add_argument("--worktree", help="the worktree the worker writes in, named in its tab (`[wt: <dir>]`); a --cwd that is a "
                        "linked worktree is named without this")
         p.add_argument("--rebind-claim", action="store_true",
@@ -2764,6 +2832,7 @@ def main(argv: list[str]) -> int:
         p.add_argument("--brief-file", action="append", default=[], metavar="PATH",
                        help="read the worker brief verbatim from PATH (or '-' for stdin) and append it as the positional "
                        "prompt after `--`, avoiding shell double-quote/backtick expansion (at most once)")
+        p.add_argument("--operator-override", metavar="REASON", help="audit the launch of an override reservation")
         p.add_argument("--reservation", metavar="ID",
                        help="active frontier reservation id from `route_agent.py reserve` (required when launching "
                        "`--label ade.kind=frontier` or a frontier model; the spawned agent id is attached automatically)")

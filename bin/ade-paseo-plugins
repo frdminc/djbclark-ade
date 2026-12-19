@@ -1,0 +1,10 @@
+#!/usr/bin/env -S python3 -I
+"""Verify or reconcile the Paseo fleet plugin manifest."""
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # `python -I` does not put the script's folder on the path
+from ade_paseo_plugins import main  # noqa: E402
+
+if __name__ == "__main__":
+    sys.exit(main())

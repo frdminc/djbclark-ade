@@ -59,7 +59,6 @@ def test_shared_nats_cas_ledger_retries_conflict_and_enforces_remote_claim_hands
         pool="claude",
         holder="11111111-1111-4111-8111-111111111111",
         peers=set(),
-        cap=1,
         estimate_pct=20.0,
         origin_server_id="srv_bigmac",
         target_server_id="srv_vps",
@@ -133,7 +132,7 @@ def test_shared_nats_cas_ledger_retries_conflict_and_enforces_remote_claim_hands
 def test_pinned_claim_refuses_wrong_stored_or_requested_server(tmp_path, origin, target, requested):
     path = tmp_path / "frontier.json"
     backend = _MockNatsBackend()
-    row = afr.reserve(pool="claude-mit", holder="lead", peers=set(), cap=1, estimate_pct=10,
+    row = afr.reserve(pool="claude-mit", holder="lead", peers=set(), estimate_pct=10,
                       origin_server_id=origin, target_server_id=target,
                       now=1000, path=path, nats_backend=backend)
     with pytest.raises(afr.Refused, match="not pinned to local server"):
@@ -146,7 +145,7 @@ def test_pinned_claim_refuses_wrong_stored_or_requested_server(tmp_path, origin,
 def test_pinned_claim_rechecks_after_nats_cas_conflict(tmp_path, monkeypatch):
     path = tmp_path / "frontier.json"
     backend = _MockNatsBackend()
-    row = afr.reserve(pool="claude-mit", holder="lead", peers=set(), cap=1, estimate_pct=10,
+    row = afr.reserve(pool="claude-mit", holder="lead", peers=set(), estimate_pct=10,
                       origin_server_id="srv_local", target_server_id="srv_local",
                       now=1000, path=path, nats_backend=backend)
     real_cas = backend.cas
@@ -173,7 +172,7 @@ def test_pinned_claim_rechecks_after_nats_cas_conflict(tmp_path, monkeypatch):
 def test_pinned_claim_preserves_both_server_ids(tmp_path):
     path = tmp_path / "frontier.json"
     backend = _MockNatsBackend()
-    row = afr.reserve(pool="claude-mit", holder="lead", peers=set(), cap=1, estimate_pct=10,
+    row = afr.reserve(pool="claude-mit", holder="lead", peers=set(), estimate_pct=10,
                       origin_server_id="srv_local", target_server_id="srv_local",
                       now=1000, path=path, nats_backend=backend)
     claimed = afr.claim_launch(row["id"], claim_token="token", pinned_server_id="srv_local",
@@ -255,7 +254,6 @@ def test_attach_cas_retry_does_not_return_stale_success(tmp_path: Path) -> None:
         pool="claude",
         holder="11111111-1111-4111-8111-111111111111",
         peers=set(),
-        cap=1,
         estimate_pct=10.0,
         ttl=600.0,
         origin_server_id="srv_bigmac",
@@ -327,7 +325,6 @@ def test_coord_nats_ledger_backend_uses_ade_coord_fleet_state_and_handles_confli
         pool="claude",
         holder="11111111-1111-4111-8111-111111111111",
         peers=set(),
-        cap=1,
         estimate_pct=15.0,
         origin_server_id="srv_bigmac",
         target_server_id="srv_vps",
@@ -349,7 +346,6 @@ def test_nats_mode_refuses_unmigrated_local_rows_and_uses_separate_mirror(tmp_pa
         pool="claude",
         holder="11111111-1111-4111-8111-111111111111",
         peers=set(),
-        cap=1,
         estimate_pct=10.0,
         now=1_700_000_000.0,
         path=local_ledger,
@@ -362,7 +358,6 @@ def test_nats_mode_refuses_unmigrated_local_rows_and_uses_separate_mirror(tmp_pa
             pool="claude",
             holder="11111111-1111-4111-8111-111111111111",
             peers=set(),
-            cap=1,
             estimate_pct=10.0,
             origin_server_id="srv_bigmac",
             now=1_700_000_005.0,
@@ -379,7 +374,6 @@ def test_nats_mode_refuses_unmigrated_local_rows_and_uses_separate_mirror(tmp_pa
         pool="claude",
         holder="11111111-1111-4111-8111-111111111111",
         peers=set(),
-        cap=1,
         estimate_pct=10.0,
         origin_server_id="srv_bigmac",
         now=1_700_000_010.0,
@@ -408,7 +402,6 @@ def test_nats_reserve_requires_origin_server_id_and_defaults_target_server_id(tm
             pool="claude",
             holder="11111111-1111-4111-8111-111111111111",
             peers=set(),
-            cap=1,
             estimate_pct=10.0,
             now=1_700_000_000.0,
             path=mirror,
@@ -418,7 +411,6 @@ def test_nats_reserve_requires_origin_server_id_and_defaults_target_server_id(tm
         pool="claude",
         holder="11111111-1111-4111-8111-111111111111",
         peers=set(),
-        cap=1,
         estimate_pct=10.0,
         origin_server_id="srv_bigmac",
         now=1_700_000_000.0,
@@ -524,7 +516,6 @@ def test_migrate_local_to_nats_refuses_held_carries_settling_and_merges_watermar
         pool="claude",
         holder="11111111-1111-4111-8111-111111111111",
         peers=set(),
-        cap=1,
         estimate_pct=8.0,
         now=1_700_000_200.0,
         path=canon,

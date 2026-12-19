@@ -69,7 +69,7 @@ Steps, in order:
    `macos/gui-hog` (`--check` only says it would). Fails open: no swiftc, a failed or slow build is a note, never a problem or an exit code (the sampler shows no dialog without
    a fresh bundle). `ADE_GUI_BUILD=0` skips it.
 3d. (canonical checkout) PATH links for repo tools: every name in `BIN_LINKS` (below the imports; git-commit-own, load-watch,
-   agent-id, lsp-root-guard, gh-pr-wait, ade-herdr-handoff, ade-handoff-verify, ade-mcp-rfab, mcp-find, mcp-registry, tool-index, tool-find, ade-lead-of, ade-tool-updates, xmsg, ade-lint, ade-send) is linked as `~/.local/bin/<name> -> <canonical checkout>/bin/<name>` (absolute, never a worktree: the
+   agent-id, lsp-root-guard, gh-pr-wait, ade-herdr-handoff, ade-handoff-verify, ade-mcp-rfab, mcp-find, mcp-registry, tool-index, tool-find, ade-lead-of, ade-tool-updates, xmsg, ade-lint, ade-send, ade-new-worktree) is linked as `~/.local/bin/<name> -> <canonical checkout>/bin/<name>` (absolute, never a worktree: the
    canonical checkout is the one ade-update treats as canonical, `canonical_repo()`). A missing link is created. A link
    that points elsewhere is repaired (temp symlink beside, `os.replace`) ONLY when it is a symlink to `<root>/bin/<name>`
    with a djbclark-ade checkout or worktree as `<root>` (a directory holding `bin/ade-update` and `skills/`, or, when it
@@ -167,7 +167,7 @@ OK_LINK_STATES = ("linked", "not installed")
 # Repo tools that must be on PATH as ~/.local/bin/<name> -> <canonical checkout>/bin/<name> (step 3d). Extend this tuple:
 # nothing else needs to change. It lives here, not in config/ade.toml, because ade-update is stdlib-only and must run
 # before (and without) any config parse, and a name here is a promise that bin/<name> exists (or is skipped with a note).
-BIN_LINKS = ("git-commit-own", "load-watch", "agent-id", "lsp-root-guard", "gh-pr-wait", "ade-herdr-handoff", "ade-handoff-verify", "ade-mcp-rfab", "mcp-find", "mcp-registry", "tool-index", "tool-find", "ade-lead-of", "ade-tool-updates", "xmsg", "ade-lint", "ade-tell-all-local", "ade-send")
+BIN_LINKS = ("git-commit-own", "load-watch", "agent-id", "lsp-root-guard", "gh-pr-wait", "ade-herdr-handoff", "ade-handoff-verify", "ade-mcp-rfab", "mcp-find", "mcp-registry", "tool-index", "tool-find", "ade-lead-of", "ade-tool-updates", "xmsg", "ade-lint", "ade-tell-all-local", "ade-send", "ade-new-worktree")
 BIN_LINK_DIR = "~/.local/bin"
 # Standalone executable copies installed into ~/.local/libexec/ade/<name> (step 3e), never symlinked into the
 # checkout so another branch or dirty tree never breaks live sessions (docs/mcp-on-demand.md §11.3).

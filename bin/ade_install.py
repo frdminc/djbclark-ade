@@ -581,6 +581,65 @@ def _paseo_plugin_enabled(row: dict[str, Any]) -> bool | None:
     return None
 
 
+def observe_progress_integration(
+    root: Path, *, runner: Runner | None, probe_timeout_s: float,
+) -> list[Observation]:
+    """Compare with the plugin Paseo lists and check for the launcher on PATH."""
+    name = "ade-paseo-progress"
+    command = "paseo-progress"
+    canonical = root / "skills" / name / "SKILL.md"
+    if not canonical.is_file() or _probe_executable_missing("paseo"):
+        return []
+    argv = ["paseo", "plugin", "ls", "progress", "--json"]
+    run = runner or (
+        lambda args, cwd: _default_runner(args, cwd, timeout_s=probe_timeout_s)
+    )
+    try:
+        proc = run(argv, root)
+        if proc.returncode:
+            raise ValueError(f"Paseo plugin listing exited {proc.returncode}")
+        plugins = _paseo_plugin_rows(json.loads(proc.stdout))
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        return [Observation("skill", name, "warn", f"could not check bundled skill: {exc}")]
+
+    plugin = next((row for row in plugins if _paseo_plugin_id(row) == "progress"), None)
+    if plugin is None:
+        return []
+    try:
+        directory = plugin.get("path")
+        if not isinstance(directory, str) or not Path(directory).is_absolute():
+            raise ValueError("Paseo did not report an absolute plugin path")
+        bundled = Path(directory) / "skills" / command / "SKILL.md"
+        if not bundled.is_file():
+            raise ValueError(f"bundled skill missing at {bundled}")
+        # Normalize the ADE name and the local policy block before comparing.
+        upstream = bundled.read_bytes().replace(
+            b"---\nname: paseo-progress\n", b"---\nname: ade-paseo-progress\n", 1,
+        )
+        local = re.sub(
+            rb"(?ms)^<!-- ade-progress-policy:start -->\n.*?^<!-- ade-progress-policy:end -->\n\n",
+            b"", canonical.read_bytes(), count=1,
+        )
+        same = local == upstream
+        skill = Observation(
+            "skill", name, "ok" if same else "warn",
+            "matches the installed plugin's bundled skill" if same else
+            f"drift from {bundled}; review upstream before refreshing the ADE copy",
+        )
+    except (OSError, ValueError) as exc:
+        skill = Observation("skill", name, "warn", f"could not check bundled skill: {exc}")
+
+    launcher = shutil.which(command)
+    return [
+        skill,
+        Observation(
+            "command", command, "ok" if launcher else "warn",
+            f"found on PATH at {launcher}" if launcher else
+            "missing from PATH; use Install command in the Progress panel",
+        ),
+    ]
+
+
 def observe_paseo_plugin(
     component_id: str,
     plugin_id: str,
@@ -2059,6 +2118,36 @@ def observe_pi_pools(
     )
 
 
+def observe_codex_doc_budget(*, home: Path | None = None) -> Observation | None:
+    """Codex instruction-budget drift (docs/codex-doc-budget.md); read-only.
+
+    ``missing`` when ``project_doc_max_bytes`` is absent or below the target (the daily
+    updater unit ``55-codex-doc-budget`` or ``ade-codex-doc-budget fix`` repairs it),
+    ``error`` for an unreadable/malformed ``config.toml``, ``ok`` otherwise. ``None``
+    when the host has no Codex home. ``home`` is the user's home (tests pass a temp one);
+    ``None`` reads ``$CODEX_HOME`` or ``~/.codex``.
+    """
+    import ade_codex_doc_budget as budget  # noqa: PLC0415
+
+    codex_dir = (home / ".codex") if home is not None else budget.codex_home()
+    try:
+        report = budget.check(codex_dir, scan=False)
+    except budget.BudgetError as e:
+        return Observation("settings", "codex-doc-budget", "error", str(e))
+    if report["status"] == "not-installed":
+        return None
+    detail = (
+        f"{budget.KEY}={report['limit']} ({'set' if report['key_present'] else 'key absent, Codex default'}), "
+        f"target {report['target']}, largest combined {report.get('largest_combined', 0)} bytes"
+    )
+    if report["status"] == "below":
+        return Observation(
+            "settings", "codex-doc-budget", "missing",
+            detail + "; fix: bin/ade-codex-doc-budget fix (the daily updater does this)",
+        )
+    return Observation("settings", "codex-doc-budget", "ok", detail)
+
+
 def observe_client_wiring(
     *,
     root: Path,
@@ -2271,6 +2360,14 @@ def doctor(
         # Advisory warn stays exit 0; only a broken acceptance file fails doctor.
         if pools_obs.status == "error":
             hard_missing += 1
+    codex_budget = observe_codex_doc_budget(home=wiring_home)
+    if codex_budget is not None:
+        obs.append(codex_budget)
+        if codex_budget.status in ("missing", "error"):
+            hard_missing += 1
+    obs.extend(observe_progress_integration(
+        catalog.root, runner=runner, probe_timeout_s=probe_timeout_s,
+    ))
     pi_paths = observe_pi_extension_paths(home=wiring_home)
     if pi_paths is not None:
         obs.append(pi_paths)

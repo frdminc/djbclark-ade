@@ -101,7 +101,8 @@ transfer.
    destination isolation from shared resources, schedules, dispatch and
    inbound work. If neither inert registration nor isolation is available,
    defer import until the source runtime is verified closed. Keep the
-   destination fenced through role transfer and mode verification. If an
+   destination fenced through role transfer, mode verification, and explicit
+   model verification. If an
    enrolled role needs a successor before the source can close, stop that
    role's migration until the controller can provide the required fence
    or follow the documented closed-owner recovery contract.
@@ -117,7 +118,17 @@ transfer.
    to the initial imports, restore modes, re-enable the plugin, and verify
    its status is `running` before proceeding. Check the same status on
    patched hosts.
-5. Keep finished closed workers closed. Archive any imported copies of those
+5. After `paseo agent import` (or `importAgent`), verify each imported agent's
+   explicit `model` against the Phase 2 source inventory while the destination
+   remains fenced (`bin/paseo-set-model get <new_id> [--host <dest_host>]` or
+   `bin/paseo-set-model list --json [--host <dest_host>]`). Because
+   `paseo agent import` can leave an agent on the provider default instead of
+   its prior explicit model, restore every mismatch with
+   `bin/paseo-set-model set <new_id> <model> [--host <dest_host>]` (passing
+   `--host <dest_host>` when running from a remote controller) and require
+   exit 0 so post-set readback confirms the restored model before releasing
+   the destination fence.
+6. Keep finished closed workers closed. Archive any imported copies of those
    workers and include their source originals in the retirement ledger.
 
 ## Phase 5 — Transfer ownership, retire source, and activate destination

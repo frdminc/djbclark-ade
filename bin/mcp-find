@@ -156,6 +156,10 @@ def find_matches(rows: list[dict[str, Any]], query: str, client: str | None = No
         }
         if client is not None:
             item["verdict"] = reachability_verdict(row, client)
+        if row.get("hosts"):
+            item["hosts"] = list(row["hosts"])
+        if row.get("remote_auth"):
+            item["remote_auth"] = dict(row["remote_auth"])
         for opt in ("on_demand", "instead", "notes", "doc", "risk"):
             if row.get(opt):
                 item[opt] = row[opt]
@@ -177,6 +181,16 @@ def format_text(matches: list[dict[str, Any]], client: str | None) -> str:
             cli_summary = "(managed outside local client configs)"
         lines.append(f"{m['id']:<18} {m['transport']:<12} caps: {caps}")
         lines.append(f"{'':18} clients: {cli_summary}")
+        if m.get("hosts"):
+            lines.append(f"{'':18} hosts: {', '.join(m['hosts'])}")
+        if m.get("remote_auth"):
+            ra = m["remote_auth"]
+            ra_keys = ", ".join(ra.get("keys") or [])
+            ra_store = ra.get("store") or "none"
+            ra_desc = f"{ra.get('kind', '')} {ra_keys}".strip()
+            if ra_store != "none":
+                ra_desc += f" ({ra_store})"
+            lines.append(f"{'':18} remote-auth: {ra_desc}")
         if client is not None and "verdict" in m:
             lines.append(f"{'':18} verdict ({client}): {m['verdict']}")
         if m.get("on_demand"):

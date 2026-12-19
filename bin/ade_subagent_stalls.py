@@ -34,16 +34,20 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import hashlib
 import json
+import math
 import os
 import re
+import shlex
+import stat
 import subprocess
 import sys
-import shlex
 import tempfile
-from collections import deque
 import time
+from collections import deque
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -70,6 +74,56 @@ AGENT_ID_RE = re.compile(r"[0-9A-Za-z][0-9A-Za-z_-]*")         # a Paseo agent i
 SHIM_PATH = "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin"     # the send guard shim needs python3; the caller's PATH may be a launchd one
 MAX_LISTED = 10
 GUARD_SHIM = Path(__file__).resolve().parent.parent / "libexec/agent-bin/paseo"   # the checkout's `paseo` send guard (docs/archived-send-guard.md)
+
+# Wait kinds (docs/wait-kinds.md, ruled 2026-12-05; step 2: issue #1554).
+WAIT_KINDS = frozenset({
+    "ci", "review-bot", "lead", "operator", "peer-ack",
+    "quota", "load-admit", "tool", "backoff", "infra",
+})
+WAIT_UNTIL_REQUIRED = frozenset({"quota", "tool", "backoff"})
+WAIT_CAP_KINDS = frozenset({"tool", "backoff"})
+WAIT_DEADLINE_KINDS = frozenset({"quota", "tool", "backoff"})
+# docs/wait-kinds.md V.1.a (2026-12-18): for an Agent-tool sub-agent only these kinds are read; any other kind on its stub is
+# ignored (today's rule), so an `operator`/`lead`/... line can never mask a sub-agent that died mid tool call.
+SUBAGENT_WAIT_KINDS = frozenset({"tool", "backoff"})
+WAIT_WHAT_MAX = 80
+WAIT_CI_FLOOR_MIN = 20.0
+WAIT_CI_DEFAULT_MIN = 45.0
+WAIT_UNTIL_CAP_LIMITS = (60.0, 240.0)
+WAIT_HOLD_MAX_S = 3600.0
+WAIT_MAX_BOUNDS_BYTES = 64 * 1024
+WAIT_STATE_DELAYED = "wait-delayed"
+WAIT_SEED_BOUNDS: dict[str, float] = {
+    "ci": 2.0,              # multiplier on per-repo median (min 20 min, default 45 min without history)
+    "review-bot": 30.0,
+    "lead": 60.0,
+    "operator": 720.0,      # 12 hours
+    "peer-ack": 30.0,       # second-stage bound
+    "quota": 15.0,          # slack after `until`
+    "load-admit": 30.0,
+    "tool": 5.0,            # slack after `until` (or `until_cap`)
+    "backoff": 5.0,         # slack after `until` (or `until_cap`)
+    "infra": 30.0,
+    "until_cap": 120.0,     # cap for `tool` and `backoff` (limits 60..240 min)
+}
+# Token-shape scrub (same patterns as bin/ade_selfeval.py, docs/wait-kinds.md IV.5).
+WAIT_SCRUBBERS = (
+    re.compile(r"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{8,}"),
+    re.compile(r"github_pat_[A-Za-z0-9_]{8,}"),
+    re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{8,}"),
+    re.compile(r"(?<![A-Za-z0-9])(?:AKIA|ASIA)[A-Z0-9]{8,}"),
+    re.compile(r"(?<![A-Za-z0-9])S[AOUCNX][A-Z2-7]{56}(?![A-Za-z0-9])"),
+    re.compile(r"(?<![A-Za-z0-9])eyJ[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]+){0,2}"),
+    re.compile(r"-----BEGIN [A-Z ]*(?:PRIVATE KEY|CERTIFICATE|PUBLIC KEY|SIGNATURE)[A-Z ]*-----"),
+)
+WAIT_REDACTED = "[redacted]"
+WAIT_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+WAIT_LINE_RE = re.compile(r"^WAITING:\s+(\S+)\s+(.+?)\s*$")
+WAIT_UNTIL_SUFFIX_RE = re.compile(r"^(?P<what>.+?)\s+until\s+(?P<until>\S+)\s*$")
+WAIT_UTC_ISO_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?Z$")
+WAIT_PR_RE = re.compile(r"(?:(?P<repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?#(?P<num>\d+)\b")
+WAIT_HEAD_RE = re.compile(r"\b(?:head|sha)\s*[:=]?\s*(?P<sha>[0-9a-fA-F]{7,40})\b", re.IGNORECASE)
+TOOL_INTERRUPTED_RE = re.compile(r"(?i)\b(?:interrupted|cancelled|canceled|timed out)\b")
 
 # The own-report patterns of claude/hooks/agent_footer_gate.py, simplified (that file runs at import and cannot be imported).
 _LEFT = r"(?<![\w.~$@+/-])"
@@ -134,6 +188,8 @@ class Config:
     projects_dir: Path
     paseo_agents_dir: Path
     state_dir: Path
+    no_report_dir: Path | None = None        # ~/.local/state/djbclark-ade/no-report (launch receipts for paseo run workers)
+    waits_dir: Path | None = None            # ~/.local/state/djbclark-ade/waits (bounds.json + waits.jsonl)
     stale_min: float = 10.0
     max_age_h: float = 48.0
     tool_grace_min: float = TOOL_CALL_DEFAULT_GRACE_MIN
@@ -153,18 +209,262 @@ class Config:
     paseo_client: Any = None               # optional injected PaseoClient (for offline tests)
     use_daemon: bool = False               # True: use loopback daemon API (zero subprocesses) for inspect & send-guard probes
     resume_send: bool = True               # False (--no-resume-send): never send a parent a resume notice; pings only
+    wait_sender: Any = None                # optional injected (lead, text) -> "sent"|"later"|"unknown"|"refused" (defaults to ade_no_report.make_sender)
+    worker_probe: Any = None               # optional injected (cfg, worker_id, warnings, run_state) -> status str | None
 
 
 def make_config(home: Path, **over: Any) -> Config:
     """A Config under `home` (never the real home implicitly): the stock locations, any of them overridden by keyword."""
     home = Path(home)
     cfg = Config(home=home, reports_dir=home / ".local/state/agent-reports", projects_dir=home / ".claude/projects",
-                 paseo_agents_dir=home / ".paseo/agents", state_dir=home / ".local/state/djbclark-ade/subagent-stalls")
+                 paseo_agents_dir=home / ".paseo/agents", state_dir=home / ".local/state/djbclark-ade/subagent-stalls",
+                 no_report_dir=home / ".local/state/djbclark-ade/no-report",
+                 waits_dir=home / ".local/state/djbclark-ade/waits")
     for key, value in over.items():
         if not hasattr(cfg, key):
             raise TypeError(f"unknown Config field {key}")
         setattr(cfg, key, value)
     return cfg
+
+
+# ---------------------------------------------------------------- wait kinds (docs/wait-kinds.md)
+
+@dataclass
+class WaitInfo:
+    kind: str
+    what: str               # scrubbed + truncated to WAIT_WHAT_MAX chars
+    until_ts: float | None
+    until_iso: str | None
+    key: str                # stable wait identity key (PR@head for ci/review-bot when parseable, else sha256[:16] of raw <what>)
+
+
+def _parse_utc_iso(text: str) -> float | None:
+    if not isinstance(text, str) or not WAIT_UTC_ISO_RE.fullmatch(text):
+        return None
+    try:
+        return datetime.fromisoformat(text[:-1] + "+00:00").timestamp()
+    except ValueError:
+        return None
+
+
+def _iso_utc(ts: float) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
+
+
+def scrub_wait_what(text: str, limit: int = WAIT_WHAT_MAX) -> str:
+    """Scrub token shapes and control characters from `<what>` and bound it to `limit` chars (docs/wait-kinds.md IV.5)."""
+    cleaned = " ".join(WAIT_CONTROL_RE.sub(" ", str(text)).split())
+    for rx in WAIT_SCRUBBERS:
+        cleaned = rx.sub(WAIT_REDACTED, cleaned)
+    cleaned = cleaned[:limit].rstrip()
+    for rx in WAIT_SCRUBBERS:
+        cleaned = rx.sub(WAIT_REDACTED, cleaned)
+    return cleaned
+
+
+def _wait_identity_key(kind: str, raw_what: str) -> str:
+    raw_hash = hashlib.sha256(raw_what.encode("utf-8", "replace")).hexdigest()[:16]
+    if kind in ("ci", "review-bot"):
+        m_pr = WAIT_PR_RE.search(raw_what)
+        m_head = WAIT_HEAD_RE.search(raw_what)
+        if m_pr and m_head:
+            repo = m_pr.group("repo")
+            pr_part = f"{repo}#{m_pr.group('num')}" if repo else f"#{m_pr.group('num')}"
+            return f"{pr_part}@{m_head.group('sha').lower()}"
+    return raw_hash
+
+
+def parse_waiting_line(line: str) -> WaitInfo | None:
+    """Parse `WAITING: <kind> <what> [until <UTC ISO-8601, Z>]`. Returns None when absent or invalid (docs/wait-kinds.md III-IV)."""
+    if not isinstance(line, str):
+        return None
+    m = WAIT_LINE_RE.match(line.strip())
+    if not m:
+        return None
+    kind, rest = m.group(1), m.group(2).strip()
+    if kind not in WAIT_KINDS or not rest:
+        return None
+    until_ts: float | None = None
+    until_iso: str | None = None
+    raw_what = rest
+    um = WAIT_UNTIL_SUFFIX_RE.match(rest)
+    if um:
+        cand_what, cand_until = um.group("what").strip(), um.group("until")
+        ts = _parse_utc_iso(cand_until)
+        if ts is not None:
+            raw_what = cand_what
+            until_ts = ts
+            until_iso = cand_until
+        elif kind in WAIT_UNTIL_REQUIRED:
+            return None
+        elif any(ch.isdigit() for ch in cand_until) and any(sep in cand_until for sep in ("-", ":", "T", "+")):
+            return None
+    elif kind in WAIT_UNTIL_REQUIRED:
+        return None
+    if not raw_what:
+        return None
+    return WaitInfo(
+        kind=kind,
+        what=scrub_wait_what(raw_what, WAIT_WHAT_MAX),
+        until_ts=until_ts,
+        until_iso=until_iso,
+        key=_wait_identity_key(kind, raw_what),
+    )
+
+
+def read_waiting_from_report(path: Path) -> WaitInfo | None:
+    """Read a live `WAITING:` line from lines 1-5 of `path` (docs/wait-kinds.md IV.2-IV.3).
+
+    Valid only while line 1 is `STATUS: working`, the report does not end with `DONE`, and `<path>.done` does not exist.
+    Bounded head/tail reads; never reads a huge report whole.
+    """
+    try:
+        if Path(str(path) + ".done").exists():
+            return None
+        with open(path, "rb") as f:
+            head = f.read(4096).decode("utf-8", "replace")
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - 4096))
+            tail = f.read(4096).decode("utf-8", "replace")
+    except OSError:
+        return None
+    head_lines = head.splitlines()
+    if not head_lines or head_lines[0].strip() != STUB_FIRST_LINE:
+        return None
+    tail_nonempty = [ln.strip() for ln in tail.splitlines() if ln.strip()]
+    if tail_nonempty and tail_nonempty[-1] == "DONE":
+        return None
+    for ln in head_lines[:5]:
+        if ln.strip().startswith("WAITING:"):
+            return parse_waiting_line(ln)
+    return None
+
+
+def load_wait_bounds(waits_dir: Path | None) -> dict[str, float]:
+    """Read tuned bounds from `<waits_dir>/bounds.json`, falling back to seeds when missing, corrupt, or re-seeded (VI-A.3)."""
+    bounds = dict(WAIT_SEED_BOUNDS)
+    if waits_dir is None:
+        return bounds
+    path = Path(waits_dir) / "bounds.json"
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(fd, "rb") as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                return bounds
+            raw = f.read(WAIT_MAX_BOUNDS_BYTES + 1)
+        if len(raw) > WAIT_MAX_BOUNDS_BYTES:
+            return bounds
+        data = json.loads(raw)
+    except (OSError, ValueError):
+        return bounds
+    if not isinstance(data, dict):
+        return bounds
+    kinds_map = data.get("kinds") if isinstance(data.get("kinds"), dict) else data
+
+    def _apply_entry(name: str, entry: Any) -> None:
+        if not isinstance(entry, dict) or name not in WAIT_SEED_BOUNDS:
+            return
+        seed = WAIT_SEED_BOUNDS[name]
+        stored_seed = entry.get("seed")
+        val = entry.get("value")
+        if (not isinstance(stored_seed, (int, float)) or isinstance(stored_seed, bool)
+                or not isinstance(val, (int, float)) or isinstance(val, bool)
+                or not math.isfinite(stored_seed) or not math.isfinite(val)):
+            return
+        if abs(float(stored_seed) - seed) > 1e-6:
+            return                                    # operator re-seeded this kind: drop entry, start from new seed
+        if name == "until_cap":
+            lo, hi = WAIT_UNTIL_CAP_LIMITS
+        elif name in WAIT_DEADLINE_KINDS:
+            lo, hi = seed, 3.0 * seed
+        else:
+            lo, hi = 0.5 * seed, 3.0 * seed
+        bounds[name] = max(lo, min(hi, float(val)))
+
+    for kind in WAIT_KINDS:
+        _apply_entry(kind, kinds_map.get(kind))
+    if "until_cap" in data:
+        _apply_entry("until_cap", data.get("until_cap"))
+    elif "until_cap" in kinds_map:
+        _apply_entry("until_cap", kinds_map.get("until_cap"))
+    return bounds
+
+
+def wait_bound_for(wait: WaitInfo, first_seen: float, bounds: dict[str, float], *, max_age_h: float = 48.0,
+                   ci_median_min: float | None = None) -> tuple[float, str, float, float] | None:
+    """Return `(bound_s, bound_source, deadline_ts, slack_s)` for `wait`, or None if invalid (e.g. quota beyond horizon)."""
+    kind = wait.kind
+    if kind == "ci":
+        if ci_median_min is not None and ci_median_min > 0:
+            mult = float(bounds.get("ci", WAIT_SEED_BOUNDS["ci"]))
+            raw_min = mult * ci_median_min
+            if raw_min < WAIT_CI_FLOOR_MIN:
+                bound_s, source = WAIT_CI_FLOOR_MIN * 60.0, "floor"
+            else:
+                bound_s, source = raw_min * 60.0, "tuned"
+        else:
+            bound_s, source = WAIT_CI_DEFAULT_MIN * 60.0, "default"
+        return bound_s, source, first_seen + bound_s, 0.0
+    if kind == "quota":
+        if wait.until_ts is None:
+            return None
+        max_horizon_s = max(0.0, max_age_h * 3600.0 - 3.0 * WAIT_SEED_BOUNDS["quota"] * 60.0)
+        if wait.until_ts - first_seen > max_horizon_s:
+            return None
+        slack_s = float(bounds.get("quota", WAIT_SEED_BOUNDS["quota"])) * 60.0
+        deadline_ts = wait.until_ts + slack_s
+        return max(0.0, deadline_ts - first_seen), "until", deadline_ts, slack_s
+    if kind in WAIT_CAP_KINDS:
+        if wait.until_ts is None:
+            return None
+        slack_s = float(bounds.get(kind, WAIT_SEED_BOUNDS[kind])) * 60.0
+        cap_s = float(bounds.get("until_cap", WAIT_SEED_BOUNDS["until_cap"])) * 60.0
+        cap_deadline = first_seen + cap_s
+        if wait.until_ts > cap_deadline:
+            deadline_ts = cap_deadline + slack_s
+            return cap_s + slack_s, "cap", deadline_ts, slack_s
+        deadline_ts = wait.until_ts + slack_s
+        return max(0.0, deadline_ts - first_seen), "until", deadline_ts, slack_s
+    bound_s = float(bounds.get(kind, WAIT_SEED_BOUNDS[kind])) * 60.0
+    return bound_s, "tuned", first_seen + bound_s, 0.0
+
+
+def wait_id(report: str, kind: str, key: str) -> str:
+    return f"{report}|{kind}|{key}"
+
+
+def load_launch_receipts(no_report_dir: Path | None) -> dict[str, dict]:
+    """Index valid launch receipts under `<no_report_dir>/receipts/*.json` by report path (newest `created_at` wins)."""
+    out: dict[str, dict] = {}
+    if no_report_dir is None:
+        return out
+    rd = Path(no_report_dir) / "receipts"
+    if not rd.is_dir():
+        return out
+    import ade_no_report as nr
+    for p in sorted(rd.glob("*.json")):
+        rec = nr.load_receipt(p)
+        if rec is None:
+            continue
+        rep = rec["report"]
+        prev = out.get(rep)
+        if prev is None or float(rec.get("created_at", 0.0)) >= float(prev.get("created_at", 0.0)):
+            out[rep] = rec
+    return out
+
+
+def paseo_agent_record(cfg: Config, agent_id: str) -> dict | None:
+    """Read a Paseo agent's local state record under `cfg.paseo_agents_dir`, or None."""
+    if not cfg.paseo_agents_dir.is_dir() or not AGENT_ID_RE.fullmatch(agent_id):
+        return None
+    for p in cfg.paseo_agents_dir.glob(f"*/{agent_id}.json"):
+        try:
+            rec = json.loads(p.read_text())
+        except (OSError, ValueError):
+            continue
+        if isinstance(rec, dict) and rec.get("id") == agent_id:
+            return rec
+    return None
 
 
 def slug(text: str) -> str:
@@ -375,11 +675,28 @@ class LastMessage:
     exit_code: int | None = None        # a `user` tool result that starts "Exit code N"
     command: str | None = None          # the Bash command of the last tool call (pending, or the one whose result is last)
     side_label: str | None = None       # the fixed side-effect label of that command, judged on its whole text
+    tool_result_error: bool = False     # True if a trailing tool_result was is_error, non-zero exit code, or interrupted
+    timestamp: float | None = None      # UTC epoch from the trailing record's `timestamp`, when present
 
 
-def _tool_results(content: Any) -> list[tuple[str | None, int | None]]:
-    """(tool_use_id, exit code) of each tool_result block; the code is read from the first text of the block ("Exit code 137 ...")."""
-    out: list[tuple[str | None, int | None]] = []
+def _record_timestamp(rec: dict) -> float | None:
+    ts = rec.get("timestamp")
+    if isinstance(ts, (int, float)) and not isinstance(ts, bool) and math.isfinite(ts):
+        return float(ts)
+    if isinstance(ts, str):
+        parsed = _parse_utc_iso(ts)
+        if parsed is not None:
+            return parsed
+        try:
+            return datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            return None
+    return None
+
+
+def _tool_results(content: Any) -> list[tuple[str | None, int | None, bool]]:
+    """(tool_use_id, exit code, is_errored_or_interrupted) of each tool_result block."""
+    out: list[tuple[str | None, int | None, bool]] = []
     if not isinstance(content, list):
         return out
     for block in content:
@@ -389,11 +706,13 @@ def _tool_results(content: Any) -> list[tuple[str | None, int | None]]:
         text = inner if isinstance(inner, str) else next(
             (b.get("text") for b in inner if isinstance(b, dict) and isinstance(b.get("text"), str)), None) if isinstance(inner, list) else None
         m = EXIT_CODE_RE.match(text[:200]) if isinstance(text, str) else None
+        code = int(m.group(1)) if m else None
+        errored = bool(block.get("is_error")) or (code is not None and code != 0) or (
+            isinstance(text, str) and bool(TOOL_INTERRUPTED_RE.search(text[:200]))
+        )
         tid = block.get("tool_use_id")
-        out.append((tid if isinstance(tid, str) else None, int(m.group(1)) if m else None))
+        out.append((tid if isinstance(tid, str) else None, code, errored))
     return out
-
-
 
 
 def _bash_command(calls: list[dict]) -> tuple[str | None, str | None]:
@@ -443,6 +762,7 @@ def last_message(path: Path) -> LastMessage | None:
     user: LastMessage | None = None
     ids: set[str] = set()                   # tool_use ids of the trailing tool results
     codes: list[int] = []
+    errored = False
     calls_found: list[dict] = []
     looked_back = 0
     try:
@@ -460,8 +780,9 @@ def last_message(path: Path) -> LastMessage | None:
                 # Before the final tool results: more results of the same batch (parallel calls are one record each), then the
                 # assistant records holding the calls that produced them, for their commands (read only by the classifier).
                 if results and not calls_found:
-                    ids.update(t for t, _ in results if t)
-                    codes.extend(c for _, c in results if c is not None)
+                    ids.update(t for t, _, _ in results if t)
+                    codes.extend(c for _, c, _ in results if c is not None)
+                    errored = errored or any(err for _, _, err in results)
                     continue
                 looked_back += 1
                 calls = [b for b in blocks if isinstance(b, dict) and b.get("type") == "tool_use"] if rec["type"] == "assistant" else []
@@ -470,12 +791,14 @@ def last_message(path: Path) -> LastMessage | None:
                         not ids or ids <= {c.get("id") for c in calls_found}):
                     break
                 continue
+            ts = _record_timestamp(rec)
             if rec["type"] == "user":
-                user = LastMessage("user")
+                user = LastMessage("user", timestamp=ts)
                 if not results:
                     return user                 # a plain prompt (a resume message, a hook text): no tool call to look back for
-                ids.update(t for t, _ in results if t)
-                codes.extend(c for _, c in results if c is not None)
+                ids.update(t for t, _, _ in results if t)
+                codes.extend(c for _, c, _ in results if c is not None)
+                errored = any(err for _, _, err in results)
                 continue
             stop = msg.get("stop_reason")
             calls = [b for b in blocks if isinstance(b, dict) and b.get("type") == "tool_use"]
@@ -488,17 +811,19 @@ def last_message(path: Path) -> LastMessage | None:
                             if isinstance(b.get("input"), dict) and isinstance(b["input"].get("timeout"), (int, float))
                             and not isinstance(b["input"].get("timeout"), bool) and not b["input"].get("run_in_background")]
                 shown, label = _bash_command(calls)
-                return LastMessage("tool_pending", max(timeouts) / 60000.0 if timeouts else None, command=shown, side_label=label)
+                return LastMessage("tool_pending", max(timeouts) / 60000.0 if timeouts else None,
+                                   command=shown, side_label=label, timestamp=ts)
             if rec.get("isApiErrorMessage") or msg.get("model") == "<synthetic>":
-                return LastMessage("api_error")
+                return LastMessage("api_error", timestamp=ts)
             if stop in FINAL_STOP_REASONS:
-                return LastMessage("final")
-            return LastMessage("assistant")
+                return LastMessage("final", timestamp=ts)
+            return LastMessage("assistant", timestamp=ts)
     except OSError:
         pass
     if user is not None:
         user.exit_code = next((c for c in codes if c in INFRA_EXIT_CODES), codes[0] if codes else None)
         user.command, user.side_label = _bash_command(calls_found)
+        user.tool_result_error = errored
     return user
 
 
@@ -584,9 +909,73 @@ class Stall:
 
 
 @dataclass
+class TrackedWait:
+    """An active valid `WAITING:` line observed during a scan (may or may not yet be past its Delayed bound)."""
+    report: str
+    wait: WaitInfo
+    first_seen: float
+    bound_s: float
+    bound_source: str
+    deadline_ts: float
+    slack_s: float
+    age_min: float
+    link: str                               # "path" | "session+description" | "receipt" | "none"
+    agent_id: str | None = None
+    transcript: str | None = None
+    session_id: str | None = None
+    receiver_paseo_id: str | None = None    # lead / parent Paseo agent id for make_sender (None -> hermes-ping)
+    receiver_live: bool = False
+
+    @property
+    def wid(self) -> str:
+        return wait_id(self.report, self.wait.kind, self.wait.key)
+
+
+@dataclass
+class WaitDelayed:
+    """A wait past its Delayed bound (docs/wait-kinds.md V.1.b): reported as `wait-delayed`, never as a stall."""
+    report: str
+    wait: WaitInfo
+    first_seen: float
+    bound_s: float
+    bound_source: str
+    deadline_ts: float
+    age_min: float
+    link: str
+    agent_id: str | None = None
+    transcript: str | None = None
+    session_id: str | None = None
+    receiver_paseo_id: str | None = None
+    receiver_live: bool = False
+    state: str = WAIT_STATE_DELAYED
+
+    def as_dict(self) -> dict:
+        return {
+            "state": self.state,
+            "report": self.report,
+            "wait_kind": self.wait.kind,
+            "wait_what": self.wait.what,
+            "wait_until": self.wait.until_iso,
+            "wait_key": self.wait.key,
+            "first_seen": self.first_seen,
+            "age_min": round(self.age_min, 1),
+            "bound_min": round(self.bound_s / 60.0, 1),
+            "bound_source": self.bound_source,
+            "agent_id": self.agent_id,
+            "transcript": self.transcript,
+            "session_id": self.session_id,
+            "parent_paseo_agent_id": self.receiver_paseo_id,
+            "parent_live": self.receiver_live,
+            "link": self.link,
+        }
+
+
+@dataclass
 class ScanResult:
     stalled: list[Stall] = field(default_factory=list)
     unlinked: list[str] = field(default_factory=list)
+    wait_delayed: list[WaitDelayed] = field(default_factory=list)
+    active_waits: list[TrackedWait] = field(default_factory=list)
     checked: int = 0
     too_old: int = 0
     warnings: list[str] = field(default_factory=list)
@@ -673,6 +1062,113 @@ def read_resumed(cfg: Config) -> dict:
     return valid_resumed(_load_state(cfg.state_dir / "seen.json", []).get("resumed"), cfg.now)
 
 
+def _is_num(v: Any) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v >= 0.0
+
+
+def valid_wait_entry(entry: Any) -> bool:
+    """True when a saved wait record has every field the notify pass indexes (a hand-edited or older entry is dropped, never a
+    crash after sends: adversary review of PR 1572, finding 8, 2026-12-18)."""
+    if not isinstance(entry, dict):
+        return False
+    if not all(isinstance(entry.get(k), str) for k in ("report", "kind", "key", "bound_source")):
+        return False
+    if not all(_is_num(entry.get(k)) for k in ("first_seen", "bound_s", "deadline_ts")):
+        return False
+    if "slack_s" in entry and not _is_num(entry["slack_s"]):
+        return False
+    if "last_seen" in entry and not _is_num(entry["last_seen"]):
+        return False
+    return all(entry.get(k) is None or _is_num(entry.get(k)) for k in ("until_ts", "crossed_at", "hold_started_at"))
+
+
+def valid_waits(raw: Any) -> dict:
+    """The well-formed entries of a saved `waits` record."""
+    if not isinstance(raw, dict):
+        return {}
+    return {k: v for k, v in raw.items() if isinstance(k, str) and valid_wait_entry(v)}
+
+
+def read_waits_state(cfg: Config) -> dict:
+    """Active wait records from `seen.json`, read without the lock (notify re-reads under the lock)."""
+    return valid_waits(_load_state(cfg.state_dir / "seen.json", []).get("waits"))
+
+
+def _same_wait_line(entry: dict, wait: WaitInfo | None) -> bool:
+    """True when `wait` carries the same wait identity (kind, key, and `until` timestamp) as `entry`."""
+    if wait is None or wait.kind != entry.get("kind") or wait.key != entry.get("key"):
+        return False
+    saved_until = entry.get("until_ts")
+    if saved_until is None and wait.until_ts is None:
+        return True
+    if _is_num(saved_until) and wait.until_ts is not None:
+        return abs(float(saved_until) - wait.until_ts) < 1.0
+    return False
+
+
+def _wait_line_still_standing(cfg: Config, entry: dict) -> bool:
+    """True when `entry`'s report is still a live stub carrying the exact same `WAITING:` line."""
+    report = str(entry.get("report", ""))
+    if not report or Path(report + ".done").exists() or Path(report + ".stall-ack").exists():
+        return False
+    rep_path = Path(report)
+    try:
+        st = rep_path.stat()
+    except OSError:
+        return False
+    if (cfg.now - st.st_mtime) / 3600.0 > cfg.max_age_h:
+        return False
+    return _same_wait_line(entry, read_waiting_from_report(rep_path))
+
+
+def _resolve_wait_params(wait: WaitInfo, report: str, saved_waits: dict, wait_bounds: dict[str, float],
+                         now: float, max_age_h: float) -> tuple[float, float, str, float, float] | None:
+    """Return `(first_seen, bound_s, bound_source, deadline_ts, slack_s)`, reusing frozen start-time values when saved."""
+    wid = wait_id(report, wait.kind, wait.key)
+    saved = saved_waits.get(wid) if isinstance(saved_waits, dict) else None
+    if (isinstance(saved, dict)
+            and not saved.get("ended")
+            and _is_num(saved.get("first_seen"))
+            and _is_num(saved.get("bound_s"))
+            and _is_num(saved.get("deadline_ts"))
+            and isinstance(saved.get("bound_source"), str)
+            and ("slack_s" not in saved or _is_num(saved["slack_s"]))):
+        first_seen = float(saved["first_seen"])
+        bound_s = float(saved["bound_s"])
+        bound_source = saved["bound_source"]
+        deadline_ts = float(saved["deadline_ts"])
+        slack_s = float(saved.get("slack_s", 0.0))
+        return first_seen, bound_s, bound_source, deadline_ts, slack_s
+    first_seen = now
+    calc = wait_bound_for(wait, first_seen, wait_bounds, max_age_h=max_age_h)
+    if calc is None:
+        return None
+    bound_s, bound_source, deadline_ts, slack_s = calc
+    return first_seen, bound_s, bound_source, deadline_ts, slack_s
+
+
+def _append_stall(res: ScanResult, cfg: Config, stub: Stub, a: Assessment, resumed_box: list[dict | None]) -> None:
+    t = a.transcript
+    paseo_id, live = paseo_parent(cfg, t.session)
+    if resumed_box[0] is None:
+        resumed_box[0] = read_resumed(cfg)
+    resumed = resumed_box[0]
+    cls = classify(a.last, resumed.get(t.agent_id), t.mtime)
+    command = a.last.command if a.last else None
+    label = a.last.side_label if a.last else None
+    side_effect = label is not None
+    exit_code = a.last.exit_code if a.last else None
+    note = _death_note(cls, exit_code, label)
+    res.stalled.append(Stall(
+        report=stub.path, session_id=t.session, agent_id=t.agent_id, transcript=str(t.path), idle_min=a.idle_min,
+        parent_session=t.session, parent_paseo_agent_id=paseo_id, parent_live=live,
+        last_record=a.last.kind if a.last else "unknown", link=a.how,
+        suggested_action=suggested_action(t.agent_id, stub.path, t.session, paseo_id, live, cls, note,
+                                          stall_hold(cls, a.how, t.agent_id, resumed)),
+        cls=cls, exit_code=exit_code, last_command=command, side_effect=side_effect, transcript_mtime=t.mtime,
+        side_label=label))
+
+
 def scan(cfg: Config) -> ScanResult:
     res = ScanResult()
     stubs, res.too_old = find_stubs(cfg)
@@ -681,34 +1177,116 @@ def scan(cfg: Config) -> ScanResult:
         return res
     transcripts = index_transcripts(cfg, min(s.mtime for s in stubs) - LINK_MTIME_SLACK_S)
     prompts: dict[Path, str | None] = {}
-    resumed: dict | None = None
+    resumed_box: list[dict | None] = [None]
+    wait_bounds: dict[str, float] | None = None
+    saved_waits: dict | None = None
+    receipts: dict[str, dict] | None = None
     for stub in stubs:
+        wait = read_waiting_from_report(Path(stub.path))
         links = link_stub(stub, transcripts, prompts, cfg.reports_dir)
-        if not links:
+        if links and wait is not None and wait.kind not in SUBAGENT_WAIT_KINDS:
+            wait = None                                     # V.1.a: not a sub-agent kind -> no line, today's rule
+        if wait is None:
+            if not links:
+                res.unlinked.append(stub.path)
+                continue
+            assessed = [assess(cfg, t, how) for t, how in links]
+            if not all(a.stalled for a in assessed):
+                continue
+            _append_stall(res, cfg, stub, max(assessed, key=lambda x: x.transcript.mtime), resumed_box)
+            continue
+        if wait_bounds is None:
+            wait_bounds = load_wait_bounds(cfg.waits_dir)
+            saved_waits = read_waits_state(cfg)
+        wid = wait_id(stub.path, wait.kind, wait.key)
+        saved_entry = (saved_waits or {}).get(wid)
+        terminal_same_wait = (
+            isinstance(saved_entry, dict) and bool(saved_entry.get("ended")) and _same_wait_line(saved_entry, wait)
+        )
+        if links:
+            assessed = [assess(cfg, t, how) for t, how in links]
+            pending = [a for a in assessed if a.last is not None and a.last.kind == "tool_pending"]
+            if not pending:
+                # V.1.a: for an Agent-tool sub-agent, the line matters only while a tool call is pending.
+                if all(a.stalled for a in assessed):
+                    _append_stall(res, cfg, stub, max(assessed, key=lambda x: x.transcript.mtime), resumed_box)
+                continue
+            pa = max(pending, key=lambda x: x.transcript.mtime)
+            if terminal_same_wait:
+                if saved_entry.get("ended") == "death" and pa.stalled:
+                    _append_stall(res, cfg, stub, pa, resumed_box)
+                elif all(a.stalled for a in assessed):
+                    _append_stall(res, cfg, stub, max(assessed, key=lambda x: x.transcript.mtime), resumed_box)
+                continue
+            params = _resolve_wait_params(wait, stub.path, saved_waits or {}, wait_bounds, cfg.now, cfg.max_age_h)
+            if params is None:
+                if all(a.stalled for a in assessed):
+                    _append_stall(res, cfg, stub, max(assessed, key=lambda x: x.transcript.mtime), resumed_box)
+                continue
+            first_seen, bound_s, bound_source, deadline_ts, slack_s = params
+            if wait.kind in WAIT_CAP_KINDS and wait.until_ts is not None:
+                cap_s = float(wait_bounds.get("until_cap", WAIT_SEED_BOUNDS["until_cap"])) * 60.0
+                death_ts = max(wait.until_ts, first_seen + cap_s) + 2.0 * slack_s
+                if cfg.now > death_ts and pa.stalled:
+                    _append_stall(res, cfg, stub, pa, resumed_box)
+                    continue
+            paseo_id, live = paseo_parent(cfg, pa.transcript.session)
+            age_min = max(0.0, (cfg.now - first_seen) / 60.0)
+            tw = TrackedWait(
+                report=stub.path, wait=wait, first_seen=first_seen, bound_s=bound_s, bound_source=bound_source,
+                deadline_ts=deadline_ts, slack_s=slack_s, age_min=age_min, link=pa.how,
+                agent_id=pa.transcript.agent_id, transcript=str(pa.transcript.path), session_id=pa.transcript.session,
+                receiver_paseo_id=paseo_id, receiver_live=live,
+            )
+            res.active_waits.append(tw)
+            if cfg.now >= deadline_ts:
+                res.wait_delayed.append(WaitDelayed(
+                    report=tw.report, wait=tw.wait, first_seen=tw.first_seen, bound_s=tw.bound_s,
+                    bound_source=tw.bound_source, deadline_ts=tw.deadline_ts, age_min=tw.age_min,
+                    link=tw.link, agent_id=tw.agent_id, transcript=tw.transcript, session_id=tw.session_id,
+                    receiver_paseo_id=tw.receiver_paseo_id, receiver_live=tw.receiver_live,
+                ))
+            continue
+        # No Agent-tool transcript links: paseo run worker (or unlinked stub) with a valid WAITING: line.
+        if wait.kind == "tool":
+            # V.1.a: a `tool` wait whose transcript shows no pending call is a mismatch -> today's rule.
             res.unlinked.append(stub.path)
             continue
-        assessed = [assess(cfg, t, how) for t, how in links]
-        if not all(a.stalled for a in assessed):
+        if terminal_same_wait:
             continue
-        a = max(assessed, key=lambda x: x.transcript.mtime)
-        t = a.transcript
-        paseo_id, live = paseo_parent(cfg, t.session)
-        if resumed is None:
-            resumed = read_resumed(cfg)
-        cls = classify(a.last, resumed.get(t.agent_id), t.mtime)
-        command = a.last.command if a.last else None
-        label = a.last.side_label if a.last else None
-        side_effect = label is not None
-        exit_code = a.last.exit_code if a.last else None
-        note = _death_note(cls, exit_code, label)
-        res.stalled.append(Stall(
-            report=stub.path, session_id=t.session, agent_id=t.agent_id, transcript=str(t.path), idle_min=a.idle_min,
-            parent_session=t.session, parent_paseo_agent_id=paseo_id, parent_live=live,
-            last_record=a.last.kind if a.last else "unknown", link=a.how,
-            suggested_action=suggested_action(t.agent_id, stub.path, t.session, paseo_id, live, cls, note,
-                                              stall_hold(cls, a.how, t.agent_id, resumed)),
-            cls=cls, exit_code=exit_code, last_command=command, side_effect=side_effect, transcript_mtime=t.mtime,
-            side_label=label))
+        params = _resolve_wait_params(wait, stub.path, saved_waits or {}, wait_bounds, cfg.now, cfg.max_age_h)
+        if params is None:
+            res.unlinked.append(stub.path)
+            continue
+        first_seen, bound_s, bound_source, deadline_ts, slack_s = params
+        if receipts is None:
+            receipts = load_launch_receipts(cfg.no_report_dir)
+        rec = receipts.get(stub.path)
+        worker_id: str | None = None
+        lead_id: str | None = None
+        link_kind = "none"
+        if rec is not None:
+            worker_id = rec["agent_id"]
+            lead_id = rec["lead"]
+            link_kind = "receipt"
+            local_rec = paseo_agent_record(cfg, worker_id)
+            if local_rec is not None and local_rec.get("archivedAt"):
+                continue                                    # VI-A.1.b.iii: archived with line standing -> cancelled
+        age_min = max(0.0, (cfg.now - first_seen) / 60.0)
+        tw = TrackedWait(
+            report=stub.path, wait=wait, first_seen=first_seen, bound_s=bound_s, bound_source=bound_source,
+            deadline_ts=deadline_ts, slack_s=slack_s, age_min=age_min, link=link_kind,
+            agent_id=worker_id, transcript=None, session_id=None,
+            receiver_paseo_id=lead_id, receiver_live=bool(lead_id),
+        )
+        res.active_waits.append(tw)
+        if cfg.now >= deadline_ts:
+            res.wait_delayed.append(WaitDelayed(
+                report=tw.report, wait=tw.wait, first_seen=tw.first_seen, bound_s=tw.bound_s,
+                bound_source=tw.bound_source, deadline_ts=tw.deadline_ts, age_min=tw.age_min,
+                link=tw.link, agent_id=tw.agent_id, transcript=tw.transcript, session_id=tw.session_id,
+                receiver_paseo_id=tw.receiver_paseo_id, receiver_live=tw.receiver_live,
+            ))
     return res
 
 
@@ -939,11 +1517,185 @@ def _send_argv_env(cfg: Config, parent: str, text: str) -> tuple[list[str], dict
     return argv, origin_env_for_argv("ade:subagent-stalls", argv, None, paseo=str(cfg.paseo))
 
 
-def notify(cfg: Config, stalls: list[Stall]) -> list[str]:
+def _append_waits_jsonl(cfg: Config, rec: dict) -> None:
+    """Append one JSONL record to `<waits_dir>/waits.jsonl` (mode 0600, never containing `<what>` text; docs/wait-kinds.md VI-A.1)."""
+    if cfg.dry_run or cfg.waits_dir is None:
+        return
+    try:
+        wd = Path(cfg.waits_dir)
+        created = not wd.exists()
+        wd.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if created and wd.stat().st_mode & 0o077:
+            wd.chmod(0o700)
+        line = json.dumps(rec, sort_keys=True) + "\n"
+        fd = os.open(wd / "waits.jsonl", os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            os.write(fd, line.encode("utf-8"))
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        print(f"ade-subagent-stalls: waits.jsonl line not written ({exc})", file=sys.stderr)
+
+
+def _wait_log_base(event: str, now: float, entry: dict) -> dict:
+    rec: dict[str, Any] = {
+        "event": event,
+        "time": _iso_utc(now),
+        "report": entry["report"],
+        "kind": entry["kind"],
+        "key": entry["key"],
+        "first_seen": _iso_utc(float(entry["first_seen"])),
+        "bound_s": round(float(entry["bound_s"]), 3),
+        "bound_source": entry["bound_source"],
+    }
+    if entry.get("until_ts") is not None:
+        rec["until"] = _iso_utc(float(entry["until_ts"]))
+    return rec
+
+
+def wait_notice_text(cfg: Config, tw: TrackedWait) -> str:
+    """Informational Delayed notice for a lead or hermes-ping (docs/wait-kinds.md IV.5 & V.1.b; never a resume notice)."""
+    who = f"worker {tw.agent_id}" if tw.agent_id else "worker"
+    # The report path and `<what>` are data from a stub, not instructions: scrub both and quote them (finding 6, 2026-12-18).
+    report = scrub_wait_what(tw.report, 300)
+    what = json.dumps(scrub_wait_what(tw.wait.what), ensure_ascii=True)
+    until_part = f" (until {tw.wait.until_iso})" if tw.wait.until_iso else ""
+    bound_min = tw.bound_s / 60.0
+    return (
+        f"{cfg.repo}: wait-delayed ({tw.wait.kind}) for {who} (report {report}): "
+        f"waiting {tw.age_min:.0f} min (bound {bound_min:.0f} min, {tw.bound_source}) on {what}{until_part}. "
+        "Wait is delayed (not resumed automatically)."
+    )
+
+
+def _make_wait_sender(cfg: Config, events: list[str]):
+    if cfg.wait_sender is not None:
+        return cfg.wait_sender
+    import ade_no_report as nr
+    return nr.make_sender(
+        cfg.home,
+        paseo=cfg.paseo,
+        paseo_guard=cfg.paseo_guard,
+        daemon_url=cfg.paseo_url,
+        warnings=events,
+    )
+
+
+def _classify_ended_wait(cfg: Config, entry: dict, stalled_by_report: dict[str, Stall],
+                         worker_ended: dict[str, str]) -> tuple[str, float]:
+    """Determine `(end_reason, end_time)` for a wait that disappeared from `active_waits` (docs/wait-kinds.md VI-A.1.b & VI-A.2.a)."""
+    report = str(entry.get("report", ""))
+    kind = str(entry.get("kind", ""))
+    key = str(entry.get("key", ""))
+    first_seen = float(entry.get("first_seen", cfg.now))
+    last_seen = float(entry.get("last_seen", first_seen))
+    wid = wait_id(report, kind, key)
+    if wid in worker_ended:
+        return worker_ended[wid], cfg.now
+    if Path(report + ".stall-ack").exists():
+        return "lost", last_seen
+    rep_path = Path(report)
+    try:
+        rep_mtime = rep_path.stat().st_mtime
+    except OSError:
+        return "lost", last_seen
+    stall = stalled_by_report.get(report)
+    if kind == "tool":
+        t_str = entry.get("transcript")
+        if not t_str or not Path(t_str).is_file():
+            return "lost", last_seen
+        t_path = Path(t_str)
+        try:
+            t_mtime = t_path.stat().st_mtime
+        except OSError:
+            return "lost", last_seen
+        lm = last_message(t_path)
+        if stall is not None and (lm is None or lm.kind in ("tool_pending", "api_error")):
+            death_t = lm.timestamp if (lm is not None and lm.timestamp is not None) else (
+                cfg.now if (lm is not None and lm.kind == "tool_pending") else t_mtime
+            )
+            return "death", max(first_seen, min(cfg.now, death_t))
+        if lm is not None and lm.kind != "tool_pending":
+            res_t = lm.timestamp if lm.timestamp is not None else t_mtime
+            res_t = max(first_seen, min(cfg.now, res_t))
+            if lm.kind == "user" and lm.tool_result_error:
+                return "cancelled", res_t
+            return "self", res_t
+        if stall is not None:
+            return "death", cfg.now
+        return "lost", last_seen
+    cur_wait = read_waiting_from_report(rep_path)
+    same_wait = cur_wait is not None and cur_wait.kind == kind and cur_wait.key == key
+    if stall is not None and same_wait:
+        return "death", max(first_seen, min(cfg.now, stall.transcript_mtime or cfg.now))
+    if not same_wait:
+        end_t = rep_mtime if first_seen <= rep_mtime <= cfg.now else last_seen
+        return "self", end_t
+    agent_id = entry.get("agent_id")
+    if isinstance(agent_id, str):
+        local_rec = paseo_agent_record(cfg, agent_id)
+        if local_rec is not None and local_rec.get("archivedAt"):
+            return "cancelled", cfg.now
+    if (cfg.now - rep_mtime) / 3600.0 > cfg.max_age_h:
+        return "lost", last_seen
+    return "lost", last_seen
+
+
+def _probe_worker_status(cfg: Config, worker_id: str, events: list[str], run_state: dict) -> str | None:
+    if cfg.worker_probe is not None:
+        return cfg.worker_probe(cfg, worker_id, events, run_state)
+    local_rec = paseo_agent_record(cfg, worker_id)
+    if local_rec is not None and local_rec.get("archivedAt"):
+        return "archived"
+    if cfg.dry_run or run_state["down"] or run_state["inspects"] >= cfg.max_inspects:
+        return None
+    try:
+        daemon = _daemon_client(cfg)
+    except paseo_client.DaemonError as exc:
+        events.append(f"paseo daemon client error inspecting worker {worker_id}: {exc}")
+        run_state["down"] = True
+        return None
+    if daemon is not None:
+        run_state["inspects"] += 1
+        try:
+            info = daemon.inspect_agent(worker_id, cli_shape=True)
+        except paseo_client.AgentNotFoundError:
+            return None
+        except paseo_client.DaemonError as exc:
+            events.append(f"paseo daemon inspect failed for worker {worker_id}: {exc}")
+            run_state["down"] = True
+            return None
+        if isinstance(info, dict):
+            if info.get("Archived"):
+                return "archived"
+            return str(info.get("Status") or "").lower() or None
+        return None
+    if cfg.paseo is None or not os.access(cfg.paseo, os.X_OK):
+        return None
+    run_state["inspects"] += 1
+    proc = _run([str(cfg.paseo), "agent", "inspect", "--json", "--", worker_id], events)
+    if proc is None:
+        run_state["down"] = True
+        return None
+    if proc.returncode != 0:
+        return None
+    try:
+        info = json.loads(proc.stdout)
+    except ValueError:
+        return None
+    if isinstance(info, dict):
+        if info.get("Archived"):
+            return "archived"
+        return str(info.get("Status") or "").lower() or None
+    return None
+
+
+def notify(cfg: Config, stalls: list[Stall], *, scan_result: ScanResult | None = None) -> list[str]:
     """Announce each stall: a hermes-ping, and one `paseo send` per live idle Paseo parent listing its stalled sub-agents. Each action
     repeats for a stall at most once per repeat_h and at most max_notices times; every ping counts against max_pings per run (a repeat
     too, so an event that orphaned many sub-agents drains over several runs instead of all at once), and so does every send. A stall
-    not announced for lack of a slot keeps waiting. Returns warnings and event lines (printed to stderr)."""
+    not announced for lack of a slot keeps waiting. When `scan_result` is provided, also tracks `WAITING:` lifecycles in `waits.jsonl`
+    and delivers Delayed notices (docs/wait-kinds.md V.1.b, VI-A.1). Returns warnings and event lines (printed to stderr)."""
     events: list[str] = []
     if not cfg.dry_run:
         cfg.state_dir.mkdir(parents=True, exist_ok=True)
@@ -1100,6 +1852,183 @@ def notify(cfg: Config, stalls: list[Stall]) -> list[str]:
                     del seen[stall_key(s)]          # nothing delivered: not "seen", so the next run tries again
         for key in [k for k in seen if k not in live_keys]:
             del seen[key]                            # no longer stalled: a later stall of it is new
+
+        # Wait-kinds tracking & Delayed notices (docs/wait-kinds.md V.1.b, VI-A.1).
+        if scan_result is not None:
+            waits: dict[str, dict] = valid_waits(data.get("waits"))
+            worker_ended: dict[str, str] = {}
+            live_waits: list[TrackedWait] = []
+            for tw in scan_result.active_waits:
+                if tw.link == "receipt" and tw.agent_id:
+                    status = _probe_worker_status(cfg, tw.agent_id, events, run_state)
+                    if status == "archived":
+                        worker_ended[tw.wid] = "cancelled"
+                        continue
+                    if status in ("closed", "errored"):
+                        worker_ended[tw.wid] = "death"
+                        continue
+                live_waits.append(tw)
+            live_wids = {tw.wid for tw in live_waits}
+            stalled_by_report = {s.report: s for s in stalls}
+            for wid in list(waits):
+                if wid in live_wids:
+                    continue
+                entry = waits.get(wid)
+                if not isinstance(entry, dict):
+                    waits.pop(wid, None)
+                    continue
+                if entry.get("ended"):
+                    if not _wait_line_still_standing(cfg, entry):
+                        waits.pop(wid, None)
+                    continue
+                end_reason, end_time = _classify_ended_wait(cfg, entry, stalled_by_report, worker_ended)
+                if not entry.get("baseline"):
+                    duration_s = max(0.0, round(end_time - float(entry.get("first_seen", cfg.now)), 3))
+                    rec = _wait_log_base("ended", cfg.now, entry)
+                    rec["duration_s"] = duration_s
+                    rec["end"] = end_reason
+                    _append_waits_jsonl(cfg, rec)
+                # A tombstone keeps a wait that ended for good from re-arming on the same unchanged line (PR 1572 M3): the
+                # wait finished by itself, or an Agent-tool sub-agent's `tool`/`backoff` wait died or was interrupted. A
+                # transient end of a `paseo run` worker (`closed` across a daemon restart, archive then unarchive, `lost`)
+                # leaves no tombstone: the same standing line re-arms (adversary r2 R1, 2026-12-18).
+                permanent = end_reason == "self" or (
+                    entry.get("link") != "receipt"
+                    and str(entry.get("kind")) in SUBAGENT_WAIT_KINDS
+                    and end_reason in ("death", "cancelled")
+                )
+                if permanent and _wait_line_still_standing(cfg, entry):
+                    entry["ended"] = end_reason
+                    entry["ended_at"] = cfg.now
+                else:
+                    waits.pop(wid, None)
+
+            wait_sender_fn = None
+            for tw in live_waits:
+                wid = tw.wid
+                entry = waits.get(wid)
+                if not isinstance(entry, dict) or entry.get("ended"):
+                    entry = {
+                        "report": tw.report,
+                        "kind": tw.wait.kind,
+                        "key": tw.wait.key,
+                        "first_seen": tw.first_seen,
+                        "last_seen": cfg.now,
+                        "bound_s": tw.bound_s,
+                        "bound_source": tw.bound_source,
+                        "deadline_ts": tw.deadline_ts,
+                        "until_ts": tw.wait.until_ts,
+                        "slack_s": tw.slack_s,
+                        "agent_id": tw.agent_id,
+                        "transcript": tw.transcript,
+                        "link": tw.link,
+                        "receiver": tw.receiver_paseo_id,
+                    }
+                    waits[wid] = entry
+                else:
+                    entry["last_seen"] = cfg.now
+                    entry["receiver"] = tw.receiver_paseo_id
+                    if tw.agent_id:
+                        entry["agent_id"] = tw.agent_id
+                    if tw.transcript:
+                        entry["transcript"] = tw.transcript
+                if cfg.baseline:
+                    entry["baseline"] = True
+                    continue
+                if entry.get("baseline"):
+                    continue
+                if cfg.now < float(entry["deadline_ts"]):
+                    continue
+                if entry.get("crossed_at") is None:
+                    entry["crossed_at"] = cfg.now
+                    _append_waits_jsonl(cfg, _wait_log_base("crossed", cfg.now, entry))
+
+                notice_msg = wait_notice_text(cfg, tw)
+                hermes_tried = False
+
+                def _try_hermes(reason: str, _entry: dict = entry, _msg: str = notice_msg, _tw: TrackedWait = tw) -> bool:
+                    nonlocal pings, hermes_tried
+                    if _entry.get("hermes_pinged_at") is not None:
+                        return True
+                    hermes_tried = True
+                    if cfg.dry_run:
+                        events.append(f"dry-run: would hermes-ping wait-delayed ({_tw.wait.kind}, {reason}): {_msg}")
+                        return False
+                    if pings >= cfg.max_pings:
+                        events.append(f"ping cap ({cfg.max_pings} per run): wait-delayed {_tw.report} waits for the next run")
+                        return False
+                    if cfg.hermes_ping is None:
+                        events.append("no hermes-ping path configured: wait-delayed not pinged")
+                        return False
+                    proc = _run([str(cfg.hermes_ping), _msg], events)
+                    pings += 1
+                    if proc is not None and proc.returncode == 0:
+                        _entry["hermes_pinged_at"] = cfg.now
+                        rec_sent = _wait_log_base("sent", cfg.now, _entry)
+                        rec_sent["route"] = "hermes-ping"
+                        _append_waits_jsonl(cfg, rec_sent)
+                        events.append(f"pinged wait-delayed ({_tw.wait.kind}, {reason}): {_tw.report}")
+                        return True
+                    if proc is not None:
+                        events.append(f"hermes-ping rc={proc.returncode} for wait-delayed {_tw.report}: {(proc.stderr or '').strip()[:200]}")
+                    return False
+
+                if entry.get("lead_sent_at") is None:
+                    prior_outcome = entry.get("lead_outcome")
+                    if prior_outcome in ("refused", "unknown"):
+                        # V.1.b.i: `unknown` (and guard `refused`) is never retried through Paseo; retry only fallback hermes-ping.
+                        if _try_hermes(prior_outcome):
+                            entry["lead_sent_at"] = cfg.now
+                            entry["lead_route"] = "hermes-ping"
+                    elif tw.receiver_paseo_id is None:
+                        if _try_hermes("no-receiver"):
+                            entry["lead_sent_at"] = cfg.now
+                            entry["lead_route"] = "hermes-ping"
+                            entry["lead_outcome"] = "no-receiver"
+                    elif cfg.dry_run:
+                        events.append(f"dry-run: would send wait-delayed ({tw.wait.kind}) to {tw.receiver_paseo_id}")
+                    elif sends >= cfg.max_pings:
+                        events.append(f"send cap ({cfg.max_pings} per run): wait-delayed {tw.report} waits for the next run")
+                    else:
+                        if wait_sender_fn is None:
+                            wait_sender_fn = _make_wait_sender(cfg, events)
+                        try:
+                            outcome = wait_sender_fn(tw.receiver_paseo_id, notice_msg)
+                        except Exception as exc:  # noqa: BLE001 - a failed send retries on the next run
+                            events.append(f"wait-delayed send error for {tw.report}: {type(exc).__name__}: {exc}")
+                            outcome = "later"
+                        if outcome == "sent":
+                            sends += 1
+                            entry["lead_sent_at"] = cfg.now
+                            entry["lead_route"] = "paseo"
+                            entry["lead_outcome"] = "sent"
+                            rec_sent = _wait_log_base("sent", cfg.now, entry)
+                            rec_sent["route"] = "paseo"
+                            _append_waits_jsonl(cfg, rec_sent)
+                            events.append(f"sent wait-delayed ({tw.wait.kind}) notice to {tw.receiver_paseo_id}")
+                        elif outcome in ("refused", "unknown"):
+                            if outcome == "unknown":
+                                sends += 1
+                            entry["lead_outcome"] = outcome
+                            if _try_hermes(outcome):
+                                entry["lead_sent_at"] = cfg.now
+                                entry["lead_route"] = "hermes-ping"
+                        else:
+                            if entry.get("hold_started_at") is None:
+                                entry["hold_started_at"] = cfg.now
+                            hold_limit_s = min(float(entry["bound_s"]), WAIT_HOLD_MAX_S)
+                            if cfg.now - float(entry["crossed_at"]) >= hold_limit_s:
+                                _try_hermes("hold-limit")
+
+                # V.1.b.iii: for an `operator` wait, send exactly one hermes-ping in the `crossed` sweep.
+                if tw.wait.kind == "operator" and entry.get("hermes_pinged_at") is None and not hermes_tried:
+                    _try_hermes("operator")
+
+            if waits:
+                data["waits"] = waits
+            else:
+                data.pop("waits", None)
+
         if not cfg.dry_run and json.dumps(data, sort_keys=True) != before:
             _write_atomic(state_file, data)
     finally:
@@ -1118,17 +2047,30 @@ def render_text(res: ScanResult) -> str:
         lines.append(f"  transcript: {s.transcript}")
         lines.append(f"  parent: session {s.parent_session}, paseo {s.parent_paseo_agent_id or '-'}{'' if s.parent_live or not s.parent_paseo_agent_id else ' (archived)'}")
         lines.append(f"  action: {s.suggested_action}")
+    for d in res.wait_delayed:
+        until_part = f" until {d.wait.until_iso}" if d.wait.until_iso else ""
+        lines.append(f"WAIT-DELAYED ({d.wait.kind}) age {d.age_min:.0f} min "
+                     f"(bound {d.bound_s / 60.0:.0f} min, source: {d.bound_source}, link: {d.link})")
+        lines.append(f"  report: {d.report}")
+        lines.append(f"  waiting: {d.wait.what}{until_part}")
+        lines.append(f"  receiver: paseo {d.receiver_paseo_id or '-'}")
     for path in res.unlinked:
         lines.append(f"unlinked stub (no sub-agent transcript links to it): {path}")
-    lines.append(f"{len(res.stalled)} stalled, {len(res.unlinked)} unlinked, {res.checked} working stubs checked, "
+    delayed_part = f", {len(res.wait_delayed)} wait-delayed" if res.wait_delayed else ""
+    lines.append(f"{len(res.stalled)} stalled{delayed_part}, {len(res.unlinked)} unlinked, {res.checked} working stubs checked, "
                  f"{res.too_old} skipped as too old")
     return "\n".join(lines)
 
 
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(prog="ade-subagent-stalls", description=__doc__.split("\n\n")[0])
-    ap.add_argument("--json", action="store_true", help="print the stalled sub-agents as a JSON list")
-    ap.add_argument("--notify", action="store_true", help="hermes-ping each new stall; paseo send an idle live Paseo parent (notify only)")
+    ap = argparse.ArgumentParser(
+        prog="ade-subagent-stalls",
+        description=__doc__.split("\n\n")[0],
+        epilog="Exit 0 nothing stalled or wait-delayed, 1 stalled sub-agents or wait-delayed stubs found, 2 error.",
+    )
+    ap.add_argument("--json", action="store_true", help="print stalled sub-agents and wait-delayed stubs as a JSON list")
+    ap.add_argument("--notify", action="store_true",
+                    help="hermes-ping each new stall, paseo send idle live Paseo parents, log waits.jsonl, and send wait-delayed notices (notify only)")
     ap.add_argument("--dry-run", action="store_true", help="with --notify: print what would be sent; send nothing, write no state")
     ap.add_argument("--stale-min", type=float, default=10.0, help="minutes without transcript growth (default 10)")
     ap.add_argument("--max-age-h", type=float, default=48.0, help="skip stubs older than this many hours (default 48)")
@@ -1140,6 +2082,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--projects-dir", type=Path)
     ap.add_argument("--paseo-agents-dir", type=Path)
     ap.add_argument("--state-dir", type=Path)
+    ap.add_argument("--no-report-dir", type=Path, help="directory holding no-report launch receipts (default: <home>/.local/state/djbclark-ade/no-report)")
+    ap.add_argument("--waits-dir", type=Path, help="directory holding waits.jsonl and bounds.json (default: <home>/.local/state/djbclark-ade/waits)")
     ap.add_argument("--hermes-ping", type=Path, help="absolute path of hermes-ping (default: <home>/.local/bin/hermes-ping)")
     ap.add_argument("--paseo", type=Path, help="absolute path of paseo (default: <home>/.local/bin/paseo)")
     ap.add_argument("--daemon-url", default=None, help="Paseo loopback daemon URL for zero-subprocess inspect/guard probes")
@@ -1148,7 +2092,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--max-notices", type=int, default=2,
                     help="announce a stall at most this many times per action (default 2: the first and one repeat); then it is quiet")
     ap.add_argument("--baseline", action="store_true",
-                    help="with --notify: record every stall found now as known, announce nothing (switching the watcher on; they are never pinged)")
+                    help="with --notify: record every stall and active wait found now as known, announce nothing (switching the watcher on)")
     ap.add_argument("--max-pings", type=int, default=5, help="at most this many hermes pings, and this many parent sends, per run (default 5), repeats included; the rest wait for the next run")
     ap.add_argument("--max-inspects", type=int, default=40,
                     help="at most this many `paseo agent inspect` and send-guard probes per run (default 40); none after the first timeout")
@@ -1165,7 +2109,7 @@ def config_from_args(args: argparse.Namespace) -> Config:
                             "max_pings": args.max_pings, "max_notices": args.max_notices,
                             "max_inspects": args.max_inspects, "resume_send": not args.no_resume_send}
     for opt, key in (("reports_dir", "reports_dir"), ("projects_dir", "projects_dir"), ("paseo_agents_dir", "paseo_agents_dir"),
-                     ("state_dir", "state_dir")):
+                     ("state_dir", "state_dir"), ("no_report_dir", "no_report_dir"), ("waits_dir", "waits_dir")):
         if getattr(args, opt) is not None:
             over[key] = getattr(args, opt)
     if args.now is not None:
@@ -1199,17 +2143,17 @@ def main(argv: list[str] | None = None) -> int:
         if args.notify and not cfg.dry_run and not (cfg.hermes_ping and os.access(cfg.hermes_ping, os.X_OK)):
             raise StallError(f"hermes-ping not executable at {cfg.hermes_ping}; pass --hermes-ping /absolute/path")
         res = scan(cfg)
-        events = notify(cfg, res.stalled) if args.notify else []      # with none stalled it still prunes the stalls that ended
+        events = notify(cfg, res.stalled, scan_result=res) if args.notify else []
     except (StallError, OSError) as exc:
         print(f"ade-subagent-stalls: {exc}", file=sys.stderr)
         return 2
     for line in res.warnings + events:
         print(f"ade-subagent-stalls: {line}", file=sys.stderr)
     if args.json:
-        print(json.dumps([s.as_dict() for s in res.stalled], indent=1))
+        print(json.dumps([s.as_dict() for s in res.stalled] + [d.as_dict() for d in res.wait_delayed], indent=1))
     else:
         print(render_text(res))
-    return 1 if res.stalled else 0
+    return 1 if (res.stalled or res.wait_delayed) else 0
 
 
 if __name__ == "__main__":

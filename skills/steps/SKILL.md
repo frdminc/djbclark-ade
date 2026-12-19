@@ -78,24 +78,34 @@ Use the native chooser your runtime actually has. Do not invent a second UX.
    chooser, use rule 4 for the same pending item with the same option numbers.
    Keep unanswered decisions pending. A preselected option or elapsed time is
    not an answer. Honor the native tool's question schema and limits.
-3a. **Antigravity under Paseo (updated 2026-11-24):**
-   - **Default on `bigmac` (Paseo fork build 2+, `v0.17.3` with ACP `elicitationForms`):**
-     native `ask_question` is live and verified (both single-select and multi-select,
-     verified 2026-11-23/24). **Call `ask_question` directly whenever it is in your
-     tool list on `bigmac` (or any fork build 2+ host)** — do **not** conservatively
-     fall back to rule 4's text walk just because `paseo --version` prints `0.17.3`
-     without a fork-build suffix. On an unfamiliar/remote host where build 2+ is
-     uncertain, check for `elicitationForms` in the daemon/antigravity plugin or
-     confirm it runs `djbclark fork 2+` before falling back.
-   - Only fall back to rule 4's numbered text walk on a build or host **known to
-     lack ACP elicitation** (such as an unpatched stock or Paseo build 1 daemon
-     without `elicitationForms`; upstream tracker getpaseo/paseo#7470 /
-     getpaseo/paseo#8236), where calling `ask_question` under Antigravity can **hang
-     indefinitely in `Status=running` with `PendingPermissions=[]`** (observed
-     on `cf860294-66f9-4421-a013-a29eea3800f1` at `2026-11-23T15:41:58Z`),
-     blocking queued `paseo send` delivery and keeping quiet gates stuck —
-     contradicting the earlier assumption that it returns an empty `A1:` in
-     ~1 s.
+3a. **Antigravity under Paseo (updated 2026-12-18, corrected the same day):**
+   - **Native `ask_question` works on `agy 1.6.0`.** Call it directly when it is
+     in your tool list. Every current Paseo build on our hosts advertises ACP form elicitation
+     (`clientCapabilities.elicitation.form`). The old option name `elicitationForms`
+     was retired in fork 8, so a search for it finds nothing and proves nothing.
+     Verified 2026-12-18: `agy 1.6.0` sends `elicitation/create` on mac (auto and
+     default modes), on bigmac (auto mode) and on vps-hub.
+   - **The one known trigger for a hang is a PreToolUse hook that answers
+     `{"decision":"ask"}`, on `agy` 1.5.27 or later**
+     ([google-antigravity/antigravity-cli#2395](https://github.com/google-antigravity/antigravity-cli/issues/2395)).
+     Such a hook sends `ask_question` to the tool-confirmation path, which never
+     sends `elicitation/create`. The tool call stays `pending` and the turn hangs
+     silently in `Status=running` with `PendingPermissions=[]`. `agy` 1.5.26 and
+     earlier ignore that answer.
+     On mac and bigmac the cause was leftover Orca hook files from before Orca
+     1.4.266: `~/.orca/agent-hooks/antigravity-hook.sh` and
+     `~/.gemini/config/hooks.json`, a wildcard (`"*"`) PreToolUse matcher. Orca.app
+     had been uninstalled, but these files stayed. They were patched to print empty
+     stdout on PreToolUse, matching upstream stablyai/orca#44660.
+     **Pre-flight, before the first `ask_question` on a host** (a hung agent cannot
+     run it; its lead or the watcher checks instead): look in
+     `~/.gemini/config/hooks.json` (and any hook it runs) for a PreToolUse hook that
+     prints `{"decision":"ask"}`. If one exists and is not fixed, use rule 4's
+     numbered text walk on that host.
+   - A hung `ask_question` blocks queued `paseo send` delivery and keeps quiet
+     gates stuck (first seen 2026-11-23 on `cf860294-66f9-4421-a013-a29eea3800f1`;
+     three times on mac 2026-12-18, one lasting 22 min). It never returns an empty
+     `A1:` by itself.
    - **Keep Plan Mode active and emit zero pre-card prose in the same turn as `ask_question` (`~/CLAUDE.md` item 11, updated 2026-12-10):**
      1. Under `gemini-pro-orchestrator*` (`cortex/core/planexecute`), calling `exit_plan_mode`
         switches the turn to `gemini-flash-worker-agy`, whose execution prompt forbids asking

@@ -37,9 +37,11 @@ Solves: Drain local work and preserve reporting relationships during cross-host 
    registration before reading inventory and again before sending.
 2. Internal, plugin and retired helpers are always excluded by structured
    metadata (`internal=true`, `ade.internal`, `baton-writer`, `herald.role`,
-   `ade.retired`). Worker metadata affects only `--non-worker`. Each send
-   rechecks idle status, permissions, helper and worker metadata, and a strict
-   send-guard pass. Closed or archived sessions are outside the idle sweep.
+   `ade.retired`, plus pre-label exact title `"Herald summary"` with
+   `paseo.parent-agent-id` / `parentAgentId`). Worker metadata affects only
+   `--non-worker`. Each send rechecks idle status, permissions, helper and
+   worker metadata, and a strict send-guard pass. Closed or archived sessions
+   are outside the idle sweep.
 
 3. **Wrap slash commands explicitly.** Peer `<agent-message>` envelopes do not
    auto-expand TUI slash commands on every provider. Name the skill path in
@@ -58,15 +60,24 @@ Solves: Drain local work and preserve reporting relationships during cross-host 
 
 Lead-routed `quiet` and `run` retain their ownership routing. The report
 lists agents you own under `caller_owned` without sending to your own agent.
+Only ephemeral Herald summarizer helpers (`herald.role=summarizer`, or exact title
+`"Herald summary"` with `paseo.parent-agent-id` / `parentAgentId`) are excluded
+from snapshots and the quiet gate (other running helpers such as Handoff-writer,
+internal, retired, and non-summarizer Herald agents still block quiet completion
+until idle), and vanished ephemeral non-assigned helpers are cleared from
+`pending` instead of stranding completion.
 
 Launch the CLI once in the background with `run_in_background: true` and
 `NotificationTimeoutSeconds: 660` where supported. On clients with a different
 background mechanism, use the equivalent process and completion notification.
 The CLI polls Paseo, writes each three-minute report, and exits early on
 completion. The three scheduled reports at +3m, +6m, and +9m use zero LLM tokens
-for monitoring. Leave the polling to the process and act on its exit. It checks
-for idle and clear permissions before a send. An accepted queue receipt stays
-pending until the peer acknowledges it in its own timeline. Local TUI
+for monitoring. Leave the polling to the process and act on its exit. In
+lead-routed `quiet` and `run` modes, it enqueues with `--behavior queue` as soon
+as the target is `idle` or `running` with no pending permissions (waiting while
+`starting`, `initializing`, or holding pending cards); `idle` mode still
+requires an `idle` target. An accepted queue receipt stays pending until the
+peer acknowledges it in its own timeline. Local TUI
 processes outside the Paseo identity mapping appear by process ID; on macOS,
 environment lookup falls back to `KERN_PROCARGS2` when `ps eww` omits
 `PASEO_AGENT_ID`, and the PID-1 `hermes gateway` background service daemon is
@@ -86,15 +97,23 @@ On exit `2`, use [`/steps`](../steps/SKILL.md) with the client's
 `ask_question`, `AskUserQuestion`, or `clarify`. Name the specific agent and
 its current state, offer applicable choices, and put the recommendation first.
 
-1. Wait another three-minute cycle and recheck delivery and activity.
+1. Wait another three-minute cycle with `--max-reports 1 --resume` (for example,
+   `ade-tell-all-local quiet --max-reports 1 --resume`) to recheck delivery and
+   activity without re-messaging already-notified leads.
 2. Steer the identified turn after confirming that the current provider can
    steer it safely.
 3. Review and answer the specific pending card, or run `bin/ade-unstick-ask`
    to diagnose an Antigravity question hang before explicitly approving recovery.
 4. Explicitly stop the specified stuck turn after the operator approves it.
 
-A follow-up wait should check existing sends before attempting another
-broadcast. Read-only previews and status checks are safe during that wait.
+A follow-up wait should pass `--max-reports 1 --resume` so `ade-tell-all-local`
+seeds acknowledged and in-flight deliveries from `latest.json` before attempting
+another broadcast. `--resume` rejects `latest.json` older than `--resume-max-age`
+(default `max(3 * --interval, 1800)` seconds, i.e., 30 minutes at the default
+180-second interval, using `written_at` or file mtime when absent) or skewed
+more than 60 seconds into the future; rerun without `--resume` to start a fresh
+run or pass `--resume-max-age` when intentionally resuming an older wait.
+Read-only previews and status checks are safe during that wait.
 
 ## Five-phase orderly set transfer
 

@@ -682,3 +682,188 @@ def test_frontier_migrate_cli_refuses_held_and_migrates_via_coord_sock(tmp_path:
         finally:
             stop.set()
             t.join(timeout=2)
+
+
+def test_status_versions_view_json_and_table_with_legacy_beacons(tmp_path: Path):
+    lw_dir = tmp_path / "lw-state"
+    lw_dir.mkdir(parents=True, mode=0o700)
+    (lw_dir / "beacon.json").write_text(
+        json.dumps({
+            "host": "bigmac",
+            "ts": _now_iso(),
+            "admit_workers_ok": True,
+            "admit_builds_ok": True,
+            "ade_update": {
+                "ade_head": "97835eda1234567890abcdef1234567890abcdef",
+                "ops_heads": {
+                    "site-public-djbclark": "6b0c8801234567890abcdef1234567890abcdef0",
+                    "stayturgid": "1111222233334444555566667777888899990000",
+                },
+                "paseo": {
+                    "version": "0.21.1",
+                    "fork_build": "djbclark fork 13",
+                    "running_store_path_matches": None,
+                },
+                "tools": {"claude": "2.1.345", "codex": "0.176.0", "aiuse": "5.11.0"},
+                "privileged": {
+                    "sudo-secretspec": {"version": "0.21.1-sudo.15", "pin_ok": True},
+                    "sudo-ask": {"version": "1.2.0", "pin_ok": None},
+                },
+                "last_run": {
+                    "ts": "2026-12-18T05:15:00Z",
+                    "outcome": "applied",
+                    "target_commit": "97835eda1234567890abcdef1234567890abcdef",
+                },
+                "hold": None,
+            },
+        }),
+        encoding="utf-8",
+    )
+
+    beacons_dir = tmp_path / "fleet-state" / "beacons"
+    beacons_dir.mkdir(parents=True, mode=0o700)
+    vps_beacon = beacons_dir / "vps-hub.json"
+    vps_beacon.write_text(
+        json.dumps({
+            "host": "vps-hub",
+            "ts": _now_iso(),
+            "admit_workers_ok": True,
+            "admit_builds_ok": True,
+            "ade_update": {
+                "ade_head": "deadbeef1234567890abcdef1234567890abcdef",
+                "ops_heads": {"site-public-djbclark": "6b0c8801234567890abcdef1234567890abcdef0"},
+                "paseo": {
+                    "version": "0.21.1",
+                    "fork_build": "djbclark fork 13",
+                    "running_store_path_matches": False,
+                },
+                "tools": {"claude": "2.1.345", "aiuse": "5.10.0"},
+                "privileged": {
+                    "sudo-secretspec": {"version": "0.21.1-sudo.14", "pin_ok": False},
+                },
+                "last_run": {
+                    "ts": "2026-12-18T04:30:00Z",
+                    "outcome": "deferred",
+                    "target_commit": None,
+                },
+                "hold": "rollback: broken hook",
+            },
+        }),
+        encoding="utf-8",
+    )
+    os.chmod(vps_beacon, 0o600)
+
+    # Legacy beacon for mac: has no ade_update key at all
+    mac_beacon = beacons_dir / "mac.json"
+    mac_beacon.write_text(
+        json.dumps({
+            "host": "mac",
+            "ts": _now_iso(),
+            "admit_workers_ok": True,
+            "admit_builds_ok": True,
+        }),
+        encoding="utf-8",
+    )
+    os.chmod(mac_beacon, 0o600)
+
+    env = _make_env(tmp_path)
+
+    # Both `status versions --json` and `status --versions --json` work identically
+    for argv in (["status", "versions", "--json"], ["status", "--versions", "--json"]):
+        res = _run_cli(argv, env=env)
+        assert res.returncode == 0, res.stderr
+        data = json.loads(res.stdout)
+        assert data["view"] == "versions"
+        by_host = {h["host"]: h for h in data["hosts"]}
+        assert by_host["bigmac"]["ade_head"] == "97835eda1234567890abcdef1234567890abcdef"
+        assert by_host["bigmac"]["tools"]["claude"] == "2.1.345"
+        assert by_host["bigmac"]["privileged"]["sudo-secretspec"] == {"version": "0.21.1-sudo.15", "pin_ok": True}
+        assert by_host["vps-hub"]["paseo"]["running_store_path_matches"] is False
+        assert by_host["vps-hub"]["hold"] == "rollback: broken hook"
+        assert by_host["vps-hub"]["privileged"]["sudo-secretspec"]["pin_ok"] is False
+        assert by_host["mac"]["ade_update"] is None
+        assert by_host["mac"]["ade_head"] is None
+        assert by_host["mac"]["tools"] == {}
+        assert by_host["dann"]["role"] == "EXCLUDED"
+        assert by_host["dann"]["ade_update"] is None
+
+    # Human-readable table for both invocations
+    for argv in (["status", "versions"], ["status", "--versions"]):
+        tbl = _run_cli(argv, env=env)
+        assert tbl.returncode == 0, tbl.stderr
+        out = tbl.stdout
+        assert "HOST" in out and "ADE_HEAD" in out and "PASEO" in out and "PRIVILEGED" in out and "HOLD" in out
+        assert "97835eda" in out
+        assert "site-public:6b0c880" in out
+        assert "!store" in out
+        assert "sudo-secretspec=0.21.1-sudo.14(drift)" in out
+        assert "rollback: broken hook" in out
+
+    # Regular status --json stays backward-compatible and includes ade_update
+    reg = _run_cli(["status", "--json"], env=env)
+    assert reg.returncode == 0, reg.stderr
+    reg_by = {h["host"]: h for h in json.loads(reg.stdout)["hosts"]}
+    assert reg_by["bigmac"]["admit"] == "ok"
+    assert reg_by["bigmac"]["ade_update"]["ade_head"] == "97835eda1234567890abcdef1234567890abcdef"
+    assert reg_by["mac"]["ade_update"] is None
+
+
+
+def test_status_versions_sanitizes_hostile_remote_ade_update(tmp_path: Path):
+    """A remote `ade_update` block is untrusted display data (review of #1566, 2026-12-18)."""
+    beacons_dir = tmp_path / "fleet-state" / "beacons"
+    beacons_dir.mkdir(parents=True, mode=0o700)
+    evil = "\x1b[2J\x1b]0;pwned\x07\x9b31m\u202e\u200b\u2028"
+    hostile = beacons_dir / "vps-hub.json"
+    hostile.write_text(
+        json.dumps({
+            "host": "vps-hub",
+            "ts": _now_iso(),
+            "admit_workers_ok": True,
+            "admit_builds_ok": True,
+            "ade_update": {
+                "ade_head": "a" * 3_000,
+                "ops_heads": {"site-public-djbclark": "b" * 40, "bad\x1b[2Jkey": "c" * 40},
+                "paseo": {"version": "0.21.1" + evil, "fork_build": "fork" + evil * 20, "running_store_path_matches": True},
+                "tools": {"claude": "2.1.345" + evil, "x" * 500: "1", "evil\x1b": "1"},
+                "privileged": {"sudo-ask": {"version": "unknown" + evil, "pin_ok": None}},
+                "last_run": {"ts": "2026-12-18T04:30:00Z" + evil, "outcome": "ok" + evil, "target_commit": "d" * 40},
+                "hold": "hold" + evil + "z" * 5000,
+                "unexpected": "x" * 3_000,
+            },
+        }),
+        encoding="utf-8",
+    )
+    os.chmod(hostile, 0o600)
+    # A second hostile host whose block is only oversize: refused, shown as `-`
+    big = beacons_dir / "mac.json"
+    big.write_text(
+        json.dumps({
+            "host": "mac", "ts": _now_iso(), "admit_workers_ok": True, "admit_builds_ok": True,
+            "ade_update": {"hold": "y" * 200_000, "ade_head": "e" * 40},
+        }),
+        encoding="utf-8",
+    )
+    os.chmod(big, 0o600)
+
+    env = _make_env(tmp_path)
+    tbl = _run_cli(["status", "versions"], env=env)
+    assert tbl.returncode == 0, tbl.stderr
+    out = tbl.stdout
+    for bad in ("\x1b", "\x07", "\x9b", "\u202e", "\u200b", "\u2028"):
+        assert bad not in out
+    assert max(len(line) for line in out.splitlines()) < 400
+    assert "unexpected" not in out
+
+    res = _run_cli(["status", "versions", "--json"], env=env)
+    assert res.returncode == 0, res.stderr
+    data = {h["host"]: h for h in json.loads(res.stdout)["hosts"]}
+    upd = data["vps-hub"]["ade_update"]
+    assert set(upd) == {"ade_head", "ops_heads", "paseo", "tools", "privileged", "last_run", "hold"}
+    assert upd["ade_head"] is None  # not a 7-40 hex sha
+    assert upd["ops_heads"] == {"site-public-djbclark": "b" * 40}
+    assert len(upd["hold"]) <= 120
+    assert len(json.dumps(upd).encode("utf-8")) < 2048
+    assert all(len(k) <= 32 for k in upd["tools"])
+    assert not any(c in json.dumps(upd, ensure_ascii=False) for c in ("\x1b", "\u202e", "\u200b"))
+    assert data["mac"]["ade_update"] is None

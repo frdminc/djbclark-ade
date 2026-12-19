@@ -37,8 +37,6 @@ schema_version = 1
 # stays separate and unrouted; the Pi community OAuth integration is off (`accepted = false`).
 
 [routing]
-# Before-refusal blind spots: one canary per pool; lead verifies a successful turn before scaling.
-canary_pools = ["antigravity", "openai_api", "zai"]
 # Kinds of work. Deliberately few — a taxonomy nobody can apply is worse than
 # a coarse one that gets used.
 # `api-only` (operator 2026-10-19): work that needs the Claude API and cannot run through a
@@ -91,14 +89,11 @@ quality_max_rank_gap = { code = 8, judgment = 10, ui-automation = 6 }
 # model = "gpt-6.1-sol"
 # until = "2026-12-01"
 # reason = "why the newest id is not wanted yet"
-# Most `frontier` slices one wave puts on a single pool, and the Fable sublimit below which claude is not offered for
-# frontier (the slice waits for the Fable window, never Opus: operator 2026-11-13), are `frontier1_per_wave`/
-# `frontier2_per_wave` and `frontier1_min_left` in config/gates.toml [frontier] (docs/gates.md).
 # Pools with `plenty_kinds` (codex's everyday kinds, operator 2026-10-25: "if we have lots of codex
 # quota and it is the best of available options we can use it for non-frontier") are eligible for
 # those kinds only while the binding headroom (the tightest window of the pool, 5-hour and weekly
 # alike) is at least this many percent; below it, or with no fresh reading, codex is frontier-only
-# again, so a wave cannot empty the 5-hour window the way four astra slices did on 2026-10-18.
+# again, so everyday routing preserves room for frontier work.
 # Lowered from 50 to 20 (operator 2026-11-13: "change the codex gate quota from 50% to 20%"); the
 # [frontier] floors in config/gates.toml are unchanged.
 plenty_min = 20.0
@@ -212,7 +207,6 @@ frontier_slice_models = ["gemini-*-neon", "gemini-*-neon-high", "gemini-*-carbon
 # Optional hard cap per service. Empty on purpose (operator 2026-10-18: the in-flight quota reservation replaced
 # `codex = 1`). Since 2026-11-14 nothing enforces this table (`route_agent.py policy` only prints it) and nothing
 # reads `ACP_DISPATCH_INFLIGHT`: the reservation and the cap went with bin/acp-dispatch (docs/slim/log.md, Lost on purpose).
-inflight_cap = {}
 # Flags a dispatch line needs for the agent to accept the model at all (none since crush retired, 2026-11-06).
 extra = {}
 # Provider-native unattended IDs (2026-11-12); Pi reports no selectable modes, so omit it.
@@ -381,7 +375,6 @@ grant_days = 30
 # ready_probe kept for the historical omp Anthropic login check (route_agent.py
 # omp_anthropic_ready); the executable is retired, so the probe cannot clear automatic routing.
 ready_probe = "omp-anthropic"
-max_parallel = 2
 access = "cli-only"
 models = { api-only = "anthropic/claude-sonnet-5-5 --effort high", judgment = "anthropic/claude-opus-5-5 --effort high", code = "anthropic/claude-sonnet-5-5 --effort high", bulk = "anthropic/claude-haiku-5-5 --effort low" }
 
@@ -405,7 +398,6 @@ pool = ["codex", "default"]
 agent = "codex"
 note = "Codex/ChatGPT monthly subscription windows (pool family default), isolated from OpenAI API prepaid credits; frontier astra one per wave, everyday kinds (sol/luna) only while the subscription window is fresh and >= plenty_min"
 judgment_tier = true
-max_parallel = 1
 # Tolerated rather than committed: OpenAI neither permits nor
 # prohibits subscription use inside a non-OpenAI tool, and
 # tolerated is fine. The real reason to keep it out of Hermes's
@@ -468,7 +460,6 @@ billing = "subscription"
 note = "Cursor Auto/Composer pool; monthly, use-it-or-lose-it"
 burn_first = true
 pool = ["cursor", "auto"]
-max_parallel = 2
 agent = "cursor"
 models = { code = "default", mechanical = "default", bulk = "default", research = "default" }
 
@@ -493,7 +484,6 @@ billing = "subscription"
 judgment_tier = true
 note = "The newest xAI Grok model on Cursor's third-party model pool (operator 2026-11-21: research lead and reviewer, skills/research 1b). Not the never-routed standalone grok CLI, and never the GrokBot Chief-of-Staff pool (grok-bot stays in never_route)."
 shares_pool = "cursor"        # the Cursor third-party pool reading (the `cursor` row), as cursor-cloud does
-max_parallel = 1
 agent = "cursor"
 models = { frontier = "grok-*", research = "grok-*" }
 
@@ -510,7 +500,6 @@ good_at = { mechanical = 9, bulk = 8, research = 18 }
 billing = "subscription"
 access = "cli-only"
 measured_only = true
-max_parallel = 2
 note = "Direct Pi tool loop; fresh named Z.ai quota required; no API/subscription or other-account inference"
 models = { mechanical = "zai/glm-5.3-flash --effort low", bulk = "zai/glm-5.3-flash --effort high", research = "zai/glm-5.3-flash --effort high" }
 
@@ -528,7 +517,6 @@ good_at = { code = 24, bulk = 26, mechanical = 18, research = 22 }
 billing = "subscription"
 note = "Cursor Cloud Agent: leaves the Mac, pushes a branch, lead opens the PR; API price on the Cursor pool"
 shares_pool = "cursor"
-max_parallel = 2
 models = { code = "claude-sonnet-5-5", bulk = "claude-haiku-5-5", mechanical = "claude-haiku-5-5", research = "claude-sonnet-5-5" }
 
 [[service]]
@@ -539,11 +527,10 @@ cli = "antigravity (Gemini 4 Neon at high: frontier r3, judgment r2, ui-automati
 # research r11 competes on rank). Added 2026-11-19 at argon's ranks.
 good_at = { frontier = 3, judgment = 2, code = 13, research = 11, ui-automation = 2 }
 billing = "subscription"
-note = "Gemini 4 Neon at high effort, up to 512K context in Antigravity (1M is the Gemini API figure); Google AI Ultra 20x since 2026-11-21: one shared google:gemini 5-hour + weekly window for every Gemini model (2026-11-30: only Neon and Carbon remain in Antigravity Gemini pool routing; non-Gemini claude_gpt pool unaffected). A normal frontier, judgment, code, research and ui-automation pool (operator 2026-11-21), canary max=1 until a turn succeeds."
+note = "Gemini 4 Neon at high effort, up to 512K context in Antigravity (1M is the Gemini API figure); Google AI Ultra 20x since 2026-11-21: one shared google:gemini 5-hour + weekly window for every Gemini model (2026-11-30: only Neon and Carbon remain in Antigravity Gemini pool routing; non-Gemini claude_gpt pool unaffected). A normal frontier, judgment, code, research and ui-automation pool (operator 2026-11-21)."
 judgment_tier = true
 pool = ["antigravity", "gemini"]
 window = "Gemini 5-hour"
-max_parallel = 1
 access = "cli-only"
 agent = "antigravity"
 models = { frontier = "gemini-*-neon --effort high", judgment = "gemini-*-neon --effort high", code = "gemini-*-neon --effort high", research = "gemini-*-neon --effort high", ui-automation = "gemini-*-neon --effort high" }
@@ -557,7 +544,6 @@ note = "Gemini 4 Carbon at high effort, up to 512K context in Antigravity (1M is
 judgment_tier = true
 shares_pool = "antigravity-neon"
 window = "Gemini 5-hour"
-max_parallel = 1
 access = "cli-only"
 agent = "antigravity"
 models = { frontier = "gemini-*-carbon --effort high", judgment = "gemini-*-carbon --effort high", research = "gemini-*-carbon --effort high" }
@@ -636,7 +622,7 @@ agent = "opencode"
 
 # --- from config/gates.toml ---
 # The frontier-model allowance, versioned in git (2026-10-27; docs/gates.md). Read by bin/ade_gates.py `load_frontier`
-# for bin/route_agent.py (the planner's per-wave cap; Choice.dispatch → paseo run)
+# for bin/route_agent.py (frontier quota floors; Choice.dispatch → paseo run)
 # and claude/hooks/frontier_agent_gate.py (Agent-tool frontier calls). The acp-dispatch grant path was deleted 2026-11-14.
 #
 # Since 2026-11-07 (slim-down E7) the gates domain holds the frontier half only: the Claude quota gates ([governor],
@@ -652,8 +638,6 @@ agent = "opencode"
 # The standing allowance (2026-10-27, operator: "Frontier model use should still be open when required").
 frontier1_judged = 1               # 1 = an agent may pick the claude frontier model (Fable) on its own judgment, with a reason; 0 = closed
 frontier2_judged = 1               # same for the codex frontier model (gpt-6-astra)
-frontier1_per_wave = 2             # frontier slices per wave on the claude pool
-frontier2_per_wave = 1             # same on the codex pool (astra's 5-hour window holds about one hard slice, 2026-10-18)
 frontier1_agent_calls_per_day = 4  # Agent-tool frontier-1 calls allowed without asking, per America/New_York day (0: always ask)
 frontier1_min_left = 15.0          # percent of the frontier-1 (Fable) cap that must be left (15 since 2026-11-07: the old guard stopped judged Fable below it)
 frontier1_window_min_left = 30.0   # percent left on the tightest Claude window (the old quota guard's tight level: the stop signal)
@@ -668,8 +652,6 @@ frontier2_min_left = 60.0          # percent left on the codex binding window be
 [gates.floors.frontier]
 frontier1_judged = { loosen = "higher", bound = 1 }
 frontier2_judged = { loosen = "higher", bound = 1 }
-frontier1_per_wave = { loosen = "higher", bound = 2 }
-frontier2_per_wave = { loosen = "higher", bound = 1 }     # astra's 5-hour window holds about one hard slice (2026-10-18)
 frontier1_agent_calls_per_day = { loosen = "higher", bound = 4 }
 
 # --- from config/model-tiers.toml ---

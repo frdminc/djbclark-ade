@@ -1,14 +1,18 @@
 #!/usr/bin/env -S python3 -I
-"""paseo-set-model: switch a live Paseo agent's model in place, or list the daemon's agents.
+"""paseo-set-model: inspect or switch a live Paseo agent's model in place, or list agents.
 
-  paseo-set-model set <agent> <model> [--dry-run]
-  paseo-set-model list --json
+  paseo-set-model [--host HOST] [--cli-dist DIR] set <agent> <model> [--dry-run] [--host HOST]
+  paseo-set-model [--host HOST] [--cli-dist DIR] get <agent> [--json] [--host HOST]
+  paseo-set-model [--host HOST] [--cli-dist DIR] list --json [--host HOST]
+  paseo-set-model [--cli-dist DIR] autoaccept <agent> [--dry-run]
 
 `set` sends the daemon's own set_agent_model_request (the RPC the Paseo UI's model picker uses;
 the `paseo` CLI has no command for it, docs/upstream-issues.md section 17): same agent id, same
 session, also mid-turn. <agent> is a full id or a unique prefix. <model> is `model-id` or
 `provider/model-id`; a provider other than the agent's is refused (the daemon sets models per
 provider). After the call the agent is fetched again and its model compared.
+
+`get` fetches one agent and prints its current provider, status, and model (or JSON with `--json`).
 
 `list --json` prints a JSON array, one object per agent the daemon knows, archived included:
 id, name, provider, model, status, archived, and parentAgentId when present.
@@ -17,34 +21,61 @@ id, name, provider, model, status, archived, and parentAgentId when present.
 `set_agent_feature_request` — the same call the UI's "Auto accept permission prompts" toggle makes.
 djbclark (2026-10-24): "you should always open other agents that are part of you with the paseo 'Auto
 accept permission prompts' enabled", and an agent cannot rely on the operator clicking a toggle, so
-this is the mechanism. Verified by re-fetching the agent afterwards; exit 4 means the daemon accepted
-the request but the feature still reads off. Idempotent (exit 0 "already on").
+this is the mechanism. Verified by re-fetching the local state file afterwards; exit 4 means the
+daemon accepted the request but the feature still reads off. Idempotent (exit 0 "already on").
+Because verification reads local `~/.paseo` state files, `autoaccept` does not accept `--host` or
+`PASEO_HOST`.
 
-Exit codes: 0 set and verified (or listed), 1 other error, 2 usage, 3 no such agent,
-4 the re-fetch shows another model (or the feature did not take), 69 macOS only: the Paseo Helper binary
-(the app bundle, or PASEO_SET_MODEL_HELPER) does not exist (EX_UNAVAILABLE).
+Options:
+  --host HOST        Target a specific Paseo daemon endpoint (same syntax as `paseo --host`,
+                     e.g. `wss://host:7263`, `host:port`, `ssh://...`, or socket path).
+  --cli-dist DIR     Override the resolved `@getpaseo/cli/dist` directory.
+  --paseo-bin PATH   Resolve `@getpaseo/cli/dist` relative to this `paseo` executable.
 
-The work runs in Paseo's bundled Electron node through bin/paseo-set-model.mjs (argv list, no
-shell). Venice.ai targets (`venice*`, `pi/venice*/*`) are refused by `bin/ade_venice_guard.py`
-unless the caller/target is an exempt Dann agent or `ADE_ALLOW_VENICE=1` is set for that single
-switch (stripped before invoking the helper). Env: PASEO_SET_MODEL_HELPER (default: the Paseo
-Helper binary in /Applications/Paseo.app), PASEO_SET_MODEL_CLI_DIST (default: the bundled
-@getpaseo/cli dist directory inside its app.asar), ADE_ALLOW_VENICE=1 (operator-only single switch).
+Exit codes: 0 ok, 1 other error, 2 usage, 3 no such agent, 4 the re-fetch shows another model
+(or the feature did not take), 69 Paseo runtime helper or `@getpaseo/cli` dist unavailable (EX_UNAVAILABLE).
+
+The work runs in Paseo's Electron node (for `.asar` bundles) or `node` (for unpacked installs)
+through bin/paseo-set-model.mjs (argv list, no shell). Venice.ai targets (`venice*`, `pi/venice*/*`)
+are refused by `bin/ade_venice_guard.py` unless the caller/target is an exempt Dann agent or
+`ADE_ALLOW_VENICE=1` is set for that single switch (stripped before invoking the helper; remote
+`--host` / `PASEO_HOST` targets never inherit local Dann target state). When `PASEO_PASSWORD` is
+set in the environment, it is forwarded to authenticate against `--host` or `PASEO_HOST` endpoints
+(matching upstream `paseo` CLI behavior). Env: PASEO_SET_MODEL_HELPER (override node or Paseo
+Helper binary), PASEO_SET_MODEL_CLI_DIST (override `@getpaseo/cli/dist`), PASEO_SET_MODEL_PASEO_BIN
+(override `paseo` binary for discovery), PASEO_HOST (default daemon endpoint; refused by
+`autoaccept`), PASEO_PASSWORD (daemon password forwarded to `--host`/`PASEO_HOST`),
+ADE_ALLOW_VENICE=1 (operator-only single switch).
 """
 from __future__ import annotations
 
 import os
+import re
 import shutil
+import stat
 import subprocess
 import sys
 from pathlib import Path
+from typing import Callable, Mapping
 
 APP = "/Applications/Paseo.app/Contents"
+DEFAULT_PLUGIN_HELPER = f"{APP}/Frameworks/Paseo Helper (Plugin).app/Contents/MacOS/Paseo Helper (Plugin)"
 DEFAULT_HELPER = f"{APP}/Frameworks/Paseo Helper.app/Contents/MacOS/Paseo Helper"
-DEFAULT_CLI_DIST = f"{APP}/Resources/app.asar/node_modules/@getpaseo/cli/dist"
 MJS = Path(os.path.realpath(__file__)).with_name("paseo-set-model.mjs")
 
-USAGE = (__doc__ or "").split("\n\n")[1].strip("\n") + "\n\nexit codes: 0 ok, 1 error, 2 usage, 3 no such agent, 4 model not applied, 69 helper missing (macOS only)\n"
+USAGE = (
+    (__doc__ or "").split("\n\n")[1].strip("\n")
+    + "\n\nexit codes: 0 ok, 1 error, 2 usage, 3 no such agent, 4 model not applied, "
+    "69 helper or CLI dist unavailable\n"
+)
+
+_WRAPPER_ASAR_RE = re.compile(r"""(/[^\s"'`]+?\.asar)(?:/|\b)""")
+_WRAPPER_DIST_RE = re.compile(r"""(/[^\s"'`]+?/(?:@getpaseo/cli|packages/cli)/dist)(?:/|\b)""")
+_WRAPPER_BIN_RE = re.compile(r"""(/[^\s"'`]+?/(?:@getpaseo/cli|packages/cli))/bin/paseo\b""")
+_MAX_WRAPPER_BYTES = 8192
+_SHIM_MARKER_PREFIX = "# ade-paseo-shim:"
+_SHIM_SCAN_LINES = 6
+_SHIM_SCAN_BYTES = 4096
 
 
 def usage() -> int:
@@ -52,17 +83,369 @@ def usage() -> int:
     return 2
 
 
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
+
+def _absolute_path_entries(search_path: str | None) -> list[str]:
+    if not search_path:
+        return []
+    return [entry for entry in search_path.split(os.pathsep) if entry and os.path.isabs(entry)]
+
+
+def _iter_path_executables(name: str, search_path: str | None) -> list[str]:
+    found: list[str] = []
+    seen: set[str] = set()
+    for entry in _absolute_path_entries(search_path):
+        cand = os.path.join(entry, name)
+        if not (os.path.isfile(cand) and os.access(cand, os.X_OK)):
+            continue
+        real = os.path.realpath(cand)
+        if real in seen:
+            continue
+        seen.add(real)
+        found.append(cand)
+    return found
+
+
+def _is_agent_bin_path(path_obj: Path) -> bool:
+    parts = path_obj.parts
+    return len(parts) >= 3 and parts[-3] == "libexec" and parts[-2] == "agent-bin"
+
+
+def _is_paseo_shim(path_str: str) -> bool:
+    if _is_agent_bin_path(Path(path_str)) or _is_agent_bin_path(Path(os.path.realpath(path_str))):
+        return True
+    try:
+        with open(path_str, "rb") as fh:
+            raw = fh.read(_SHIM_SCAN_BYTES)
+    except OSError:
+        return False
+    if b"\x00" in raw:
+        return False
+    text = raw.decode("utf-8", errors="ignore")
+    return any(line.strip().startswith(_SHIM_MARKER_PREFIX) for line in text.splitlines()[:_SHIM_SCAN_LINES])
+
+
+def _is_trusted_auto_helper(path_str: str) -> bool:
+    if not path_str or not os.path.isabs(path_str):
+        return False
+    if not (os.path.isfile(path_str) and os.access(path_str, os.X_OK)):
+        return False
+    try:
+        st = os.stat(path_str)
+    except OSError:
+        return False
+    if st.st_mode & stat.S_IWOTH:
+        return False
+    if hasattr(os, "geteuid") and st.st_uid not in (0, os.geteuid()):
+        return False
+    return True
+
+
+def _asar_archive_path(path_str: str) -> str | None:
+    marker = ".asar/"
+    idx = path_str.find(marker)
+    if idx != -1:
+        return path_str[: idx + len(".asar")]
+    if path_str.endswith(".asar"):
+        return path_str
+    return None
+
+
+def is_valid_cli_dist(dist_str: str) -> bool:
+    """Return True if dist_str points to an existing classic or bundled @getpaseo/cli/dist."""
+    if not dist_str or _has_control_chars(dist_str):
+        return False
+    asar = _asar_archive_path(dist_str)
+    if asar is not None:
+        return os.path.isfile(asar)
+    dist = Path(dist_str)
+    if not dist.is_dir():
+        return False
+    if (dist / "utils" / "client.js").is_file():
+        return True
+    if (dist / "index.js").is_file():
+        scope = dist.parent.parent
+        if (scope / "client" / "dist" / "node" / "index.js").is_file():
+            return True
+        if (scope / "client" / "dist" / "node" / "lean.js").is_file():
+            return True
+    return False
+
+
+def discover_cli_dist_from_paseo_bin(paseo_bin: str) -> str | None:
+    """Resolve @getpaseo/cli/dist relative to a `paseo` executable or wrapper script."""
+    real = Path(os.path.realpath(paseo_bin))
+    if not real.exists():
+        return None
+    bin_dir = real.parent
+    prefix = bin_dir.parent
+    candidates = [
+        str(prefix / "dist"),
+        str(prefix / "lib" / "node_modules" / "@getpaseo" / "cli" / "dist"),
+        str(prefix / "libexec" / "lib" / "node_modules" / "@getpaseo" / "cli" / "dist"),
+        str(prefix / "share" / "paseo" / "packages" / "cli" / "dist"),
+        str(prefix / "app.asar" / "node_modules" / "@getpaseo" / "cli" / "dist"),
+    ]
+    for cand in candidates:
+        if os.path.isabs(cand) and is_valid_cli_dist(cand):
+            return cand
+    if real.is_file():
+        try:
+            with open(real, "rb") as fh:
+                raw = fh.read(_MAX_WRAPPER_BYTES)
+        except OSError:
+            return None
+        if b"\x00" not in raw:
+            text = raw.decode("utf-8", errors="ignore")
+            for match in _WRAPPER_DIST_RE.finditer(text):
+                cand = match.group(1)
+                if os.path.isabs(cand) and is_valid_cli_dist(cand):
+                    return cand
+            for match in _WRAPPER_BIN_RE.finditer(text):
+                cand = str(Path(match.group(1)) / "dist")
+                if os.path.isabs(cand) and is_valid_cli_dist(cand):
+                    return cand
+            for match in _WRAPPER_ASAR_RE.finditer(text):
+                cand = f"{match.group(1)}/node_modules/@getpaseo/cli/dist"
+                if os.path.isabs(cand) and is_valid_cli_dist(cand):
+                    return cand
+    return None
+
+
+def _default_cli_dist_candidates(env: Mapping[str, str]) -> list[str]:
+    home = (env.get("HOME") or "").strip()
+    candidates: list[str] = []
+    if home:
+        candidates.append(f"{home}/Applications/Paseo.app/Contents/Resources/app.asar/node_modules/@getpaseo/cli/dist")
+    candidates.append(f"{APP}/Resources/app.asar/node_modules/@getpaseo/cli/dist")
+    if home:
+        candidates.append(f"{home}/.local/lib/node_modules/@getpaseo/cli/dist")
+    candidates.extend([
+        "/opt/homebrew/lib/node_modules/@getpaseo/cli/dist",
+        "/usr/local/lib/node_modules/@getpaseo/cli/dist",
+        "/run/current-system/sw/lib/node_modules/@getpaseo/cli/dist",
+    ])
+    return candidates
+
+
+def resolve_cli_dist(
+    *,
+    flag_dist: str | None,
+    flag_paseo_bin: str | None,
+    env: Mapping[str, str],
+    which: Callable[..., str | None] = shutil.which,
+) -> tuple[str | None, str | None]:
+    """Resolve the active @getpaseo/cli/dist directory or fail closed with an actionable error."""
+    if flag_dist is not None:
+        if is_valid_cli_dist(flag_dist):
+            return flag_dist, None
+        return (
+            None,
+            f"Paseo CLI dist not found or invalid at {flag_dist} (--cli-dist); "
+            "pass a valid @getpaseo/cli/dist directory via --cli-dist or PASEO_SET_MODEL_CLI_DIST",
+        )
+
+    env_dist = (env.get("PASEO_SET_MODEL_CLI_DIST") or "").strip()
+    if env_dist:
+        if is_valid_cli_dist(env_dist):
+            return env_dist, None
+        return (
+            None,
+            f"Paseo CLI dist not found or invalid at {env_dist} (PASEO_SET_MODEL_CLI_DIST); "
+            "update PASEO_SET_MODEL_CLI_DIST or pass --cli-dist",
+        )
+
+    search_path = env.get("PATH")
+    abs_search_path = os.pathsep.join(_absolute_path_entries(search_path))
+    explicit_paseo = flag_paseo_bin or (env.get("PASEO_SET_MODEL_PASEO_BIN") or "").strip() or None
+    if explicit_paseo is not None:
+        resolved_paseo = explicit_paseo if os.sep in explicit_paseo else which(explicit_paseo, path=abs_search_path)
+        if not resolved_paseo or not os.path.exists(resolved_paseo):
+            return (
+                None,
+                f"paseo binary not found at {explicit_paseo}; "
+                "set --paseo-bin, --cli-dist, or PASEO_SET_MODEL_CLI_DIST",
+            )
+        found = discover_cli_dist_from_paseo_bin(resolved_paseo)
+        if found is not None:
+            return found, None
+        return (
+            None,
+            f"could not locate @getpaseo/cli/dist from paseo binary {resolved_paseo}; "
+            "pass --cli-dist or set PASEO_SET_MODEL_CLI_DIST",
+        )
+
+    for found_paseo in _iter_path_executables("paseo", search_path):
+        if _is_paseo_shim(found_paseo):
+            continue
+        found = discover_cli_dist_from_paseo_bin(found_paseo)
+        if found is not None and os.path.isabs(found):
+            return found, None
+
+    if env.get("PASEO_SET_MODEL_SEARCH_DEFAULTS") != "0":
+        for cand in _default_cli_dist_candidates(env):
+            if is_valid_cli_dist(cand):
+                return cand, None
+
+    return (
+        None,
+        "Paseo CLI dist not found (no active `paseo` CLI or Paseo.app installation detected); "
+        "install @getpaseo/cli or Paseo.app, pass --cli-dist, or set PASEO_SET_MODEL_CLI_DIST",
+    )
+
+
+def _resolve_explicit_helper(
+    env: Mapping[str, str],
+    which: Callable[..., str | None] = shutil.which,
+) -> tuple[str | None, str | None]:
+    raw = env.get("PASEO_SET_MODEL_HELPER")
+    if not raw:
+        return None, None
+    if os.sep in raw:
+        helper: str | None = raw
+    else:
+        abs_search_path = os.pathsep.join(_absolute_path_entries(env.get("PATH")))
+        helper = which(raw, path=abs_search_path)
+    if not helper or not (os.path.isfile(helper) and os.access(helper, os.X_OK)):
+        return (
+            None,
+            f"Paseo Helper not found at {helper or raw}; install Paseo.app or set "
+            "PASEO_SET_MODEL_HELPER to a Paseo Helper (Electron node) or node binary",
+        )
+    return helper, None
+
+
+def _resolve_auto_helper(
+    cli_dist: str,
+    env: Mapping[str, str],
+    which: Callable[..., str | None] = shutil.which,
+) -> tuple[str | None, str | None]:
+    asar = _asar_archive_path(cli_dist)
+    if asar is not None:
+        resources = Path(asar).parent
+        contents = resources.parent
+        candidates = [
+            str(contents / "Frameworks" / "Paseo Helper (Plugin).app" / "Contents" / "MacOS" / "Paseo Helper (Plugin)"),
+            str(contents / "Frameworks" / "Paseo Helper.app" / "Contents" / "MacOS" / "Paseo Helper"),
+            str(contents / "Paseo.bin"),
+            str(contents / "Paseo"),
+        ]
+        for cand in candidates:
+            if _is_trusted_auto_helper(cand):
+                return cand, None
+        return (
+            None,
+            f"Paseo Helper (Electron node) not found for {asar}; install Paseo.app or set "
+            "PASEO_SET_MODEL_HELPER to a Paseo Helper binary",
+        )
+
+    abs_search_path = os.pathsep.join(_absolute_path_entries(env.get("PATH")))
+    node_override = (env.get("PASEO_SET_MODEL_NODE") or "").strip()
+    if node_override:
+        resolved = node_override if os.sep in node_override else which(node_override, path=abs_search_path)
+        if resolved and os.path.isfile(resolved) and os.access(resolved, os.X_OK):
+            return resolved, None
+        return (
+            None,
+            f"node runtime not found at {resolved or node_override} (PASEO_SET_MODEL_NODE); "
+            "install node or set PASEO_SET_MODEL_HELPER",
+        )
+
+    for node in _iter_path_executables("node", env.get("PATH")):
+        if _is_trusted_auto_helper(node):
+            return node, None
+    for cand in (DEFAULT_PLUGIN_HELPER, DEFAULT_HELPER):
+        if _is_trusted_auto_helper(cand):
+            return cand, None
+    return (
+        None,
+        "no executable node or Paseo Helper runtime found; install node or Paseo.app, or set "
+        "PASEO_SET_MODEL_HELPER",
+    )
+
+
+def _parse_value_option(
+    argv: list[str],
+    index: int,
+    name: str,
+    *,
+    reject_leading_dash: bool = False,
+) -> tuple[str | None, int]:
+    tok = argv[index]
+    if tok == name:
+        if index + 1 >= len(argv):
+            return None, index
+        val = argv[index + 1]
+        step = 2
+    elif tok.startswith(name + "="):
+        val = tok[len(name) + 1 :]
+        step = 1
+    else:
+        return None, index
+    if not val or not val.strip() or _has_control_chars(val):
+        return None, index
+    if reject_leading_dash and val.startswith("-"):
+        return None, index
+    return val, index + step
+
+
+def _extract_global_options(argv: list[str]) -> tuple[list[str], str | None, str | None, str | None] | None:
+    rest: list[str] = []
+    host: str | None = None
+    cli_dist: str | None = None
+    paseo_bin: str | None = None
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--host" or tok.startswith("--host="):
+            if host is not None:
+                return None
+            val, next_i = _parse_value_option(argv, i, "--host", reject_leading_dash=True)
+            if val is None:
+                return None
+            host = val
+            i = next_i
+        elif tok == "--cli-dist" or tok.startswith("--cli-dist="):
+            if cli_dist is not None:
+                return None
+            val, next_i = _parse_value_option(argv, i, "--cli-dist", reject_leading_dash=True)
+            if val is None:
+                return None
+            cli_dist = val
+            i = next_i
+        elif tok == "--paseo-bin" or tok.startswith("--paseo-bin="):
+            if paseo_bin is not None:
+                return None
+            val, next_i = _parse_value_option(argv, i, "--paseo-bin", reject_leading_dash=True)
+            if val is None:
+                return None
+            paseo_bin = val
+            i = next_i
+        else:
+            rest.append(tok)
+            i += 1
+    return rest, host, cli_dist, paseo_bin
+
+
 def main(argv: list[str]) -> int:
-    if not argv or argv[0] in ("-h", "--help"):
-        if argv:
-            print(__doc__)
-            return 0
+    if not argv:
         return usage()
-    cmd, rest = argv[0], argv[1:]
+    if argv[0] in ("-h", "--help"):
+        print(__doc__)
+        return 0
+    parsed = _extract_global_options(argv)
+    if parsed is None:
+        return usage()
+    rem, host, flag_dist, flag_paseo_bin = parsed
+    if not rem:
+        return usage()
+    cmd, rest = rem[0], rem[1:]
     if cmd == "set":
-        flags = [a for a in rest if a.startswith("--")]
-        pos = [a for a in rest if not a.startswith("--")]
-        if len(pos) != 2 or any(f != "--dry-run" for f in flags):
+        flags = [a for a in rest if a.startswith("-")]
+        pos = [a for a in rest if not a.startswith("-")]
+        if len(pos) != 2 or any(not p for p in pos) or any(f != "--dry-run" for f in flags):
             return usage()
         bin_dir = str(Path(os.path.realpath(__file__)).parent)
         if bin_dir not in sys.path:
@@ -71,11 +454,18 @@ def main(argv: list[str]) -> int:
         target_agent, requested_model = pos
         if vguard.is_venice_target(requested_model) or vguard.is_venice_target("pi", requested_model):
             cwd_now = vguard.safe_getcwd()
+            # Never trust local ~/.paseo Dann state as exemption proof when targeting a remote --host or PASEO_HOST.
+            is_remote = host is not None or bool((os.environ.get("PASEO_HOST") or "").strip())
+            agent_ids = (
+                (os.environ.get("PASEO_AGENT_ID"),)
+                if is_remote
+                else (os.environ.get("PASEO_AGENT_ID"), target_agent)
+            )
             allowed, detail = vguard.check_venice_launch(
                 requested_model,
                 env=os.environ,
                 cwds=(cwd_now,) if cwd_now else (),
-                agent_ids=(os.environ.get("PASEO_AGENT_ID"), target_agent),
+                agent_ids=agent_ids,
                 allow_agent_prefix=True,
             )
             if not allowed:
@@ -84,35 +474,68 @@ def main(argv: list[str]) -> int:
             if detail.startswith("operator-approved:"):
                 print(f"paseo-set-model: Venice model switch allowed ({detail})", file=sys.stderr)
         args = ["set", *pos, *flags]
+        if host is not None:
+            args.extend(["--host", host])
+    elif cmd == "get":
+        flags = [a for a in rest if a.startswith("-")]
+        pos = [a for a in rest if not a.startswith("-")]
+        if len(pos) != 1 or not pos[0] or any(f != "--json" for f in flags):
+            return usage()
+        args = ["get", *pos, *flags]
+        if host is not None:
+            args.extend(["--host", host])
     elif cmd == "autoaccept":
-        flags = [a for a in rest if a.startswith("--")]
-        pos = [a for a in rest if not a.startswith("--")]
-        if len(pos) != 1 or any(f != "--dry-run" for f in flags):
+        if host is not None or (os.environ.get("PASEO_HOST") or "").strip():
+            print(
+                "paseo-set-model: autoaccept reads local ~/.paseo state files and does not support --host or PASEO_HOST",
+                file=sys.stderr,
+            )
+            return 2
+        flags = [a for a in rest if a.startswith("-")]
+        pos = [a for a in rest if not a.startswith("-")]
+        if len(pos) != 1 or not pos[0] or any(f != "--dry-run" for f in flags):
             return usage()
         args = ["autoaccept", *pos, *flags]
     elif cmd == "list":
         if rest != ["--json"]:
             return usage()
         args = ["list"]
+        if host is not None:
+            args.extend(["--host", host])
     else:
         return usage()
-    helper = os.environ.get("PASEO_SET_MODEL_HELPER") or DEFAULT_HELPER
-    # Bare names (e.g. `node`) resolve via PATH, matching subprocess.run's lookup;
-    # absolute/relative paths keep their given form when which finds them.
-    resolved = shutil.which(helper)
-    if resolved is not None:
-        helper = resolved
-    if not os.access(helper, os.X_OK):
-        print(f"paseo-set-model: macOS only: Paseo Helper not found at {helper}; install Paseo.app or set "
-              "PASEO_SET_MODEL_HELPER to a Paseo Helper (Electron node) binary", file=sys.stderr)
+
+    helper, helper_err = _resolve_explicit_helper(os.environ)
+    if helper_err is not None:
+        print(f"paseo-set-model: {helper_err}", file=sys.stderr)
         return 69
+
+    cli_dist, dist_err = resolve_cli_dist(
+        flag_dist=flag_dist,
+        flag_paseo_bin=flag_paseo_bin,
+        env=os.environ,
+    )
+    if dist_err is not None or cli_dist is None:
+        print(f"paseo-set-model: {dist_err}", file=sys.stderr)
+        return 69
+
+    if helper is None:
+        helper, helper_err = _resolve_auto_helper(cli_dist, os.environ)
+        if helper_err is not None or helper is None:
+            print(f"paseo-set-model: {helper_err}", file=sys.stderr)
+            return 69
+
     env = {k: v for k, v in os.environ.items() if k != "ADE_ALLOW_VENICE"}
     env["ELECTRON_RUN_AS_NODE"] = "1"
     env["PASEO_NODE_ENV"] = "production"
-    env["PASEO_SET_MODEL_CLI_DIST"] = os.environ.get("PASEO_SET_MODEL_CLI_DIST") or DEFAULT_CLI_DIST
+    env["PASEO_SET_MODEL_CLI_DIST"] = cli_dist
     try:
         # Argv list, inherited stdio: the helper's own lines and exit status are the answer.
-        return subprocess.run([helper, "--disable-warning=DEP0040", str(MJS), *args], env=env, check=False).returncode
+        return subprocess.run(
+            [helper, "--disable-warning=DEP0040", str(MJS), *args],
+            env=env,
+            check=False,
+        ).returncode
     except OSError as e:
         print(f"paseo-set-model: cannot run {helper}: {e}", file=sys.stderr)
         return 1

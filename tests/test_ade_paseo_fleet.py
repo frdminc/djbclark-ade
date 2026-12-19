@@ -313,3 +313,25 @@ def test_completion_notice_registered_paths_run_the_fleet_fence(fleet, monkeypat
     assert main(ack) != 0
     peer.send_agent_message.assert_not_called()
     capsys.readouterr()
+
+
+def test_fleet_host_name_reads_directory_metadata_for_self_and_peers():
+    root = host(LOCAL, {SENDER: agent(SENDER)})
+    root.host_directory.return_value = {
+        "self": {"serverId": LOCAL, "name": "bigmac"},
+        "hosts": [
+            {"serverId": REMOTE, "name": "vps-hub", "enabled": True, "status": "online"},
+            {"serverId": "srv_unnamed", "enabled": True, "status": "online"},
+            {"serverId": "srv_dirty", "name": "bad\x1b[31mhost", "hostname": "mac.local", "enabled": True, "status": "online"},
+            {"serverId": "srv_only_bad", "name": "evil host\n", "label": "localhost", "enabled": True, "status": "online"},
+        ],
+    }
+    with Fleet(Mock(websocket=Mock(return_value=root))) as view:
+        assert view.host_name(LOCAL) == "bigmac"
+        assert view.host_name(REMOTE) == "vps-hub"
+        assert view.host_name("srv_unnamed") is None
+        assert view.host_name("srv_dirty") == "mac"
+        assert view.host_name("srv_only_bad") is None
+        assert view.host_name("srv_unknown") is None
+
+

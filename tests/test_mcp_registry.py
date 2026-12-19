@@ -40,6 +40,25 @@ def test_canonical_registry_is_valid_against_tui_roster():
     assert by_id["bezalel"]["expected"]["claude"] == "denied"
     assert "photos:app-created-only" in by_id["bezalel"]["capabilities"]
     assert "adb" in by_id["bezalel"].get("instead", "").lower()
+    assert by_id["hermes"]["hosts"] == ["bigmac"]
+    assert by_id["hermes"]["remote_auth"] == {
+        "kind": "bearer",
+        "keys": ["Authorization", "HERMES_MCP_TOKEN"],
+        "store": "sudo-secretspec",
+    }
+
+
+def test_hermes_registry_hosts_match_ade_toml_lead_launch_hosts(tmp_path):
+    import tomllib
+    import ade_lead_of as lead_of
+
+    tuis = cw.tui_roster(REPO)
+    by_id = {r["id"]: r for r in cw.load_registry(REGISTRY, tuis=tuis)}
+    ade_doc = tomllib.loads((REPO / "config" / "ade.toml").read_text(encoding="utf-8"))
+    raw_lead_hosts = ade_doc["lead_launch"]["hosts"]
+    loaded_lead_hosts = list(lead_of.load_lead_hosts({"HOME": str(tmp_path)}, root=REPO, home=tmp_path))
+    assert by_id["hermes"]["hosts"] == raw_lead_hosts
+    assert by_id["hermes"]["hosts"] == loaded_lead_hosts
 
 
 def test_legacy_mcp_clients_toml_is_removed():
@@ -55,6 +74,9 @@ def test_registry_contains_no_secret_fields_or_literal_tokens():
         assert not cw.FORBIDDEN_SERVER_KEYS.intersection(row.keys())
         for key in row["auth"]["keys"]:
             assert cw.SAFE_AUTH_KEY.match(key)
+        if "remote_auth" in row:
+            for key in row["remote_auth"]["keys"]:
+                assert cw.SAFE_AUTH_KEY.match(key)
 
 
 def test_mcp_registry_md_renders_table_with_markers():
@@ -69,6 +91,8 @@ def test_mcp_registry_md_renders_table_with_markers():
     assert "| `bezalel` |" in cp.stdout
     assert "| lazy | lazy |" in cp.stdout
     assert "| absent | absent |" in cp.stdout
+    assert "on bigmac" in cp.stdout
+    assert "HERMES_MCP_TOKEN" in cp.stdout
 
 
 def test_mcp_registry_check_passes_against_repo_doc():

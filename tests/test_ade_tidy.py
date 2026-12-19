@@ -14,6 +14,7 @@ def isolate_coordination(tmp_path, monkeypatch):
     monkeypatch.setenv("LW_STATE_DIR", str(tmp_path / "no-watcher"))
     monkeypatch.delenv("ADE_COORD_CONFIG", raising=False)
     monkeypatch.setenv("ADE_COORD_ENROLLMENT_MARKER", str(tmp_path / "enrollment.json"))
+    monkeypatch.setenv("ADE_WAITS_DIR", str(tmp_path / "waits"))
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1826,3 +1827,131 @@ def test_pin_sweep_archives_only_clean_registered_local_non_lead_boxes(env):
     run = subprocess.run([str(SCRIPT), "sweep-empty", "--apply"], capture_output=True, text=True)
     assert run.returncode == 0, run.stderr
     assert archived_windows(env) == {clean}
+
+
+# ------------------------------------------------------------------ wait-kinds step 2 (issue #1554, docs/wait-kinds.md V.2)
+
+def test_waiting_lead_and_operator_lines_populate_waiting_lists_with_age_and_delayed(env, monkeypatch):
+    monkeypatch.setenv("ADE_WAITS_DIR", str(env.tmp / "waits"))
+    now = time.time()
+
+    # Worker 1: WAITING: lead, 15 min old -> on-time (seed 60m)
+    r1 = env.reports / "unit-s1.md"
+    r1.write_text("STATUS: working\nWAITING: lead need branch ruling\n")
+    os.utime(r1, (now - 15 * 60, now - 15 * 60))
+    env.worker(1, text="still working")
+
+    # Worker 2: WAITING: lead, 75 min old -> Delayed (seed 60m)
+    r2 = env.reports / "s2-report.md"
+    r2.write_text("STATUS: working\nWAITING: lead waiting for review answer\n")
+    os.utime(r2, (now - 75 * 60, now - 75 * 60))
+    env.worker(2, text="still working")
+
+    # Worker 3: WAITING: operator, 13h old -> Delayed (seed 12h)
+    r3 = env.reports / "unit-s3.md"
+    r3.write_text("STATUS: working\nWAITING: operator need /steps ruling\n")
+    os.utime(r3, (now - 13 * 3600, now - 13 * 3600))
+    env.worker(3, text="still working")
+
+    p = env.plan()
+    lead_by_id = {w["id"][:8]: w for w in p["waiting_on_lead"]}
+    op_by_id = {w["id"][:8]: w for w in p["waiting_on_operator"]}
+
+    assert "00000001" in lead_by_id
+    assert lead_by_id["00000001"]["wait_kind"] == "lead"
+    assert lead_by_id["00000001"]["wait_delayed"] is False
+    assert 14.0 <= lead_by_id["00000001"]["wait_age_min"] <= 16.5
+
+    assert "00000002" in lead_by_id
+    assert lead_by_id["00000002"]["wait_kind"] == "lead"
+    assert lead_by_id["00000002"]["wait_delayed"] is True
+    assert 74.0 <= lead_by_id["00000002"]["wait_age_min"] <= 76.5
+
+    assert "00000003" in op_by_id
+    assert op_by_id["00000003"]["wait_kind"] == "operator"
+    assert op_by_id["00000003"]["wait_delayed"] is True
+    assert p["archive_agents"] == []                          # observe-only; never archived
+
+    text_out = env.run(as_json=False).stdout
+    assert "WAITING:lead" in text_out and "Delayed" in text_out
+    assert "WAITING:operator" in text_out
+
+
+def test_waiting_line_respects_bounds_json_and_scrubs_what_to_80_chars(env, monkeypatch):
+    waits_dir = env.tmp / "waits"
+    waits_dir.mkdir()
+    monkeypatch.setenv("ADE_WAITS_DIR", str(waits_dir))
+    (waits_dir / "bounds.json").write_text(json.dumps({
+        "kinds": {"lead": {"value": 30.0, "seed": 60.0}},
+    }))
+    now = time.time()
+    tok = "gh" + "p_" + "Z" * 20
+    r1 = env.reports / "unit-s1.md"
+    r1.write_text(f"STATUS: working\nWAITING: lead check {tok} " + "a" * 120 + "\n")
+    os.utime(r1, (now - 40 * 60, now - 40 * 60))
+    env.worker(1, text="still working")
+
+    p = env.plan()
+    w = p["waiting_on_lead"][0]
+    assert w["wait_delayed"] is True                          # 40m >= 30m tuned bound
+    assert len(w["wait_what"]) <= 80
+    assert tok not in w["wait_what"] and tok not in w["reason"]
+    assert "[redacted]" in w["wait_what"]
+
+
+def test_waiting_line_ignored_when_absent_invalid_deep_done_or_other_kind(env, monkeypatch):
+    monkeypatch.setenv("ADE_WAITS_DIR", str(env.tmp / "waits"))
+    now = time.time()
+
+    # Worker 1: no WAITING: line -> identical to today (verdict unknown, no wait_kind)
+    (env.reports / "unit-s1.md").write_text("STATUS: working\njust working\n")
+    env.worker(1, text="quiet")
+
+    # Worker 2: invalid kind -> ignored
+    (env.reports / "unit-s2.md").write_text("STATUS: working\nWAITING: bogus something\n")
+    env.worker(2, text="quiet")
+
+    # Worker 3: WAITING: lead on line 6 -> ignored
+    (env.reports / "unit-s3.md").write_text("STATUS: working\n2\n3\n4\n5\nWAITING: lead too deep\n")
+    env.worker(3, text="quiet")
+
+    # Worker 4: report ends DONE -> ignored
+    (env.reports / "unit-s4.md").write_text("STATUS: working\nWAITING: lead stale\nDONE\n")
+    env.worker(4, text="quiet")
+
+    # Worker 5: WAITING: ci (not lead or operator) -> not in waiting_on_lead or waiting_on_operator
+    (env.reports / "unit-s5.md").write_text("STATUS: working\nWAITING: ci org/repo#1 head 1234567\n")
+    os.utime(env.reports / "unit-s5.md", (now - 90 * 60, now - 90 * 60))
+    env.worker(5, text="quiet")
+
+    p = env.plan()
+    assert p["waiting_on_lead"] == []
+    assert p["waiting_on_operator"] == []
+    for row in p["agents"]:
+        assert "wait_kind" not in row
+
+
+
+def test_waiting_line_loses_to_blocked_question_and_older_rounds(env, monkeypatch):
+    """fix-1572 (adversary r2 finding 5, 2026-12-18): a card/BLOCKED/question wins; only the newest round's report counts."""
+    monkeypatch.setenv("ADE_WAITS_DIR", str(env.tmp / "waits"))
+    now = time.time()
+
+    (env.reports / "unit-s1.md").write_text("STATUS: working\nWAITING: lead need branch ruling\n")
+    env.worker(1, text="BLOCKED: which branch?")                  # BLOCKED line wins over the stub line
+
+    (env.reports / "unit-s2.md").write_text("STATUS: working\nWAITING: operator need a ruling\n")
+    env.worker(2, text="should I merge it?")                      # a trailing question wins
+
+    older = env.reports / "s3-report.md"
+    older.write_text("STATUS: working\nWAITING: lead stale round one\n")
+    os.utime(older, (now - 120 * 60, now - 120 * 60))
+    newer = env.reports / "s3-2-report.md"
+    newer.write_text("STATUS: working\nsecond round, no wait line\n")
+    os.utime(newer, (now - 5 * 60, now - 5 * 60))
+    env.worker(3, text="quiet")                                   # the newest round has no line: the old one must not pin it
+
+    rows = by_id(env.plan())
+    assert "wait_kind" not in rows["00000001"]
+    assert "wait_kind" not in rows["00000002"]
+    assert "wait_kind" not in rows["00000003"]

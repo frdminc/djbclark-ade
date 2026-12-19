@@ -139,7 +139,7 @@ E2. **Kind / quality gate.** Code and judgment stay inside
 `quality_max_rank_gap` (`docs/model-routing.md`). Efficiency never pulls a
 pool outside the band. Frontier stays on `--kind frontier` and the
 `[frontier]` allowance (`docs/gates.md`); efficiency never widens
-`frontier*_judged`, `*_per_wave`, or `*_min_left`.
+`frontier*_judged` or `*_min_left`.
 
 E3. **Quota gate.** Efficiency suggestions do not bypass `plenty_min`,
 `measured_only` freshness, estimate floors, or Pi failure latches

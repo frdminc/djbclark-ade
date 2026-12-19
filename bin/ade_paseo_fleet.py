@@ -6,6 +6,8 @@ import re
 from ade_paseo_client import AgentNotFoundError, DaemonError, PaseoClient, snapshot_to_inspect_dict
 
 AGENT_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\Z")
+HOST_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,62}\Z")
+_UNRESOLVED_HOSTS = frozenset({"local", "localhost"})
 
 
 class AmbiguousAgentError(DaemonError):
@@ -17,6 +19,7 @@ class Fleet:
         self.client = client if client is not None else PaseoClient(timeout=5)
         self.root = self.client.websocket()
         self.local_server = None
+        self.self_host = {}
         self.hosts = {}
         self.unavailable = set()
 
@@ -27,6 +30,7 @@ class Fleet:
             directory = self.root.host_directory()
             if not self.local_server or directory.get("self", {}).get("serverId") != self.local_server:
                 raise DaemonError("Paseo host-directory identity mismatch")
+            self.self_host = dict(directory["self"]) if isinstance(directory.get("self"), dict) else {}
             self.hosts = {
                 row["serverId"]: row for row in directory["hosts"]
                 if isinstance(row, dict) and row.get("enabled") is True
@@ -39,6 +43,25 @@ class Fleet:
 
     def __exit__(self, *_):
         self.root.close()
+
+    def host_name(self, server_id):
+        if not isinstance(server_id, str) or not server_id:
+            return None
+        row = self.self_host if server_id == self.local_server else self.hosts.get(server_id)
+        candidates = []
+        if isinstance(row, dict):
+            candidates.extend(row.get(key) for key in ("name", "label", "hostname", "displayName"))
+        if server_id == self.local_server and isinstance(self.root.server_info, dict):
+            candidates.extend(self.root.server_info.get(key) for key in ("name", "hostname"))
+        for value in candidates:
+            if isinstance(value, str):
+                cleaned = value.strip()
+                if not cleaned or cleaned == server_id or any(ord(ch) <= 32 or ord(ch) >= 127 for ch in cleaned):
+                    continue
+                short = cleaned.split(".", 1)[0].lower()
+                if short not in _UNRESOLVED_HOSTS and HOST_NAME.fullmatch(short):
+                    return short
+        return None
 
     @contextmanager
     def connect(self, server):

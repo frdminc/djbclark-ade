@@ -122,12 +122,13 @@ Declared in [`secrets/secretspec.toml`](../secrets/secretspec.toml) (Phase 1, 20
 | `MCP_BEZALEL_API_KEY` | codex `mcp_servers.bezalel.http_headers.Authorization` | plaintext Bearer token in the live file; Hermes `.env` uses the same name |
 | `LITELLM_HERMES_KEY` | hermes `providers.litellm-local.api_key` | a `sk-` style key for the local LiteLLM proxy |
 | `HERMES_DASHBOARD_PASSWORD_HASH` | hermes `dashboard.basic_auth.password_hash` | a scrypt hash; offline-guessable, so treated as a secret |
+| `HERMES_MCP_TOKEN` | codex `mcp_servers.hermes.http_headers_helper` (remote hosts only) | bearer token for the site's Hermes MCP Tailscale Funnel route; resolved at runtime via `sudo-secretspec`, never written as a literal |
 
 ## Kept as-is (machine-specific, not secret)
 
 1. Model lists and provider catalogs (SIPB, Cline, LiteLLM; retired OpenCode `provider.sipb.models` stays in the archive template).
 2. Loopback ports of the shared MCP servers and proxies: 8890 (sipb-llms-proxy), 4000 (LiteLLM), 18765 (Signal
-   bridge), 18790, 18796, 18798, 18800, 18802, 18804, 23373, 6806.
+   bridge), 18790 (Hermes MCP bridge — on the Hermes host only, injected host-conditionally by `agents/codex/modify_merge.py`), 18796, 18798, 18800, 18802, 18804, 23373, 6806.
 3. Homebrew-prefixed tool paths (`/opt/homebrew/...`, Apple silicon); a Linux apply substitutes `brew_prefix` from
    `machines/<host>.toml` (field home declared above; templates still hard-code the Mac prefix until that apply).
 4. `timezone: America/New_York` in the Hermes template.
@@ -150,8 +151,9 @@ operator (order 11); after apply, trust the new handlers in `/hooks`. Docs: `doc
 ## Left out of the Codex template
 
 `[hooks.state.*]` (Codex-written trust hashes of the hook files; Codex recomputes them), the two `[projects.*]`
-entries under `/private/tmp` (session scratch with a session id in the path), and `last_revision` lines in
-`[marketplaces.*]` (Codex-written git SHAs).
+entries under `/private/tmp` (session scratch with a session id in the path), `last_revision` lines in
+`[marketplaces.*]` (Codex-written git SHAs), and `[mcp_servers.hermes]` (host-conditional: loopback on the Hermes host,
+Tailscale Funnel HTTPS + `sudo-secretspec` `HERMES_MCP_TOKEN` helper when configured on other hosts, or omitted).
 
 ## Checking
 
@@ -173,7 +175,7 @@ secret reads here) and a live document:
 
 ```
 agents/claude/modify_merge.py --desired RENDERED.json --live LIVE.json [--write OUT.json]
-agents/codex/modify_merge.py  --desired RENDERED.toml --live LIVE.toml [--write OUT.toml]
+agents/codex/modify_merge.py  --desired RENDERED.toml --live LIVE.toml [--write OUT.toml] [--host HOST --hermes-host HOST [--hermes-mcp-url HTTPS_URL]]
 ```
 
 `--live` defaults to stdin and omit `--write` to print the merge (chezmoi `modify_` shape). Dicts merge
@@ -187,6 +189,11 @@ and any dictionary `args` list (such as `mcp_servers.<name>.args`). When owned, 
 vector, preserving repeated flags and allowing an empty desired `args = []` to clear live arguments; when
 unowned, each keeps the exact live vector. Scalars and differing types use the template value.
 Live-only keys stay (Claude plugins/tui extras; Codex
-`[hooks.trust.*]`, `/private/tmp` `[projects.*]`, marketplace `last_revision`). `--write` refuses the real
-`~/.claude/settings.json` and `~/.codex/config.toml`. Shared algorithm: [`modify_merge_lib.py`](modify_merge_lib.py);
-tests in `tests/test_agents_modify_merge.py`.
+`[hooks.trust.*]`, `/private/tmp` `[projects.*]`, marketplace `last_revision`). When `--host` is passed to
+`agents/codex/modify_merge.py`, `--hermes-host` is required (no hidden default; pass the host from
+`config/ade.toml [lead_launch].hosts`) and `[mcp_servers.hermes]` is wired host-conditionally: loopback
+`http://127.0.0.1:18790/mcp` on `--hermes-host` (clearing any stale remote `http_headers_helper`), remote
+Funnel HTTPS + `sudo-secretspec` `HERMES_MCP_TOKEN` `http_headers_helper` when `--hermes-mcp-url` is given on
+non-Hermes hosts, or omitted (removing any stale loopback entry with a loud stderr notice naming `--host` and
+`--hermes-host`) otherwise. `--write` refuses the real `~/.claude/settings.json` and `~/.codex/config.toml`.
+Shared algorithm: [`modify_merge_lib.py`](modify_merge_lib.py); tests in `tests/test_agents_modify_merge.py`.

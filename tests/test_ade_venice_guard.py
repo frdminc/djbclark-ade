@@ -649,9 +649,14 @@ def test_paseo_set_model_blocks_non_dann_venice_and_strips_env(tmp_path):
     )
     fake_helper.chmod(fake_helper.stat().st_mode | stat.S_IXUSR)
 
+    fake_dist = tmp_path / "fake-cli-dist"
+    (fake_dist / "utils").mkdir(parents=True)
+    (fake_dist / "utils" / "client.js").write_text("", encoding="utf-8")
+
     base_env = {
         **{k: v for k, v in os.environ.items() if k not in ("PASEO_AGENT_ID", "ADE_ALLOW_VENICE")},
         "PASEO_SET_MODEL_HELPER": str(fake_helper),
+        "PASEO_SET_MODEL_CLI_DIST": str(fake_dist),
     }
 
     r_refuse = subprocess.run(
@@ -676,6 +681,23 @@ def test_paseo_set_model_blocks_non_dann_venice_and_strips_env(tmp_path):
         capture_output=True, text=True, env={**base_env, "PASEO_HOME": str(paseo_home)}, cwd=str(non_dann_repo), check=False,
     )
     assert r_prefix.returncode == 0, r_prefix.stderr
+
+    # Remote --host and PASEO_HOST must never trust local ~/.paseo Dann target state as an exemption.
+    r_remote = subprocess.run(
+        [sys.executable, str(SET_MODEL), "--host", "wss://remote.example:7263", "set", DANN_UUID[:7], "venice/grok-4-7"],
+        capture_output=True, text=True, env={**base_env, "PASEO_HOME": str(paseo_home)}, cwd=str(non_dann_repo), check=False,
+    )
+    assert r_remote.returncode == 1
+    assert "specific operator approval for Venice" in r_remote.stderr
+
+    r_remote_env = subprocess.run(
+        [sys.executable, str(SET_MODEL), "set", DANN_UUID[:7], "venice/grok-4-7"],
+        capture_output=True, text=True,
+        env={**base_env, "PASEO_HOME": str(paseo_home), "PASEO_HOST": "wss://remote.example:7263"},
+        cwd=str(non_dann_repo), check=False,
+    )
+    assert r_remote_env.returncode == 1
+    assert "specific operator approval for Venice" in r_remote_env.stderr
 
     logged = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
     assert len(logged) == 2 and all(entry["allow_venice"] is None for entry in logged)

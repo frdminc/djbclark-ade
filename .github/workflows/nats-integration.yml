@@ -5,6 +5,9 @@ on:
   pull_request:
     paths: ['bin/ade_coord*.py', 'tests/test_ade_coord*.py', '.github/workflows/nats-integration.yml']
   workflow_dispatch:
+concurrency:
+  group: nats-integration-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || (github.event_name == 'push' && github.ref || format('dispatch-{0}', github.run_id)) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref != format('refs/heads/{0}', github.event.repository.default_branch)) }}
 jobs:
   resources:
     runs-on: ubuntu-latest

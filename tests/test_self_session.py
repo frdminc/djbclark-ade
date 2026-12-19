@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import fcntl
 import json
 import os
 import re
@@ -229,6 +230,12 @@ def isolated_claims(tmp_path, monkeypatch):
 def isolated_supervisor(tmp_path, monkeypatch):
     """finish repoints the supervisor's lead file: never the live one."""
     monkeypatch.setenv('ADE_SUPERVISOR_STATE_DIR', str(tmp_path / 'supervisor'))
+
+
+@pytest.fixture(autouse=True)
+def isolated_worker_run_state(tmp_path, monkeypatch):
+    """finish serializes subtitle renames on worker-run locks: never touch the live lock dir."""
+    monkeypatch.setenv('ADE_WORKER_RUN_STATE', str(tmp_path / 'worker-run'))
 
 
 @pytest.fixture(autouse=True)
@@ -1418,6 +1425,7 @@ def test_finish_waits_for_a_stable_idle_window_then_archives(setup):
 
 
 def test_finish_reports_live_successor_location_and_refreshes_it(setup, monkeypatch):
+    setup[2].write_text('---\nrepo: p\n---\n' + setup[2].read_text())
     service, native, path = finished_up_to_archive(setup)
     monkeypatch.setattr(ss.socket, 'gethostname', lambda: 'bigmac.example')
     original_native = service.native
@@ -1436,7 +1444,7 @@ def test_finish_reports_live_successor_location_and_refreshes_it(setup, monkeypa
     pinned = []
     client = SimpleNamespace(
         list_workspaces=lambda **_: [{'id': live_workspace, 'name': 'LEAD p (routing)',
-                                      'background': False, 'pinnedAt': None}],
+                                      'title': 'LEAD p (routing)', 'background': False, 'pinnedAt': None}],
         set_workspace_pinned=lambda workspace: pinned.append(workspace) or '2026-12-10T00:00:00Z',
     )
     load_workspace_client(monkeypatch, service, client)
@@ -1496,7 +1504,7 @@ def test_successor_discovery_retries_an_unverified_pin_on_the_original_workspace
     service, _, _ = setup
     pinned = []
     stamp = '2026-12-10T00:00:00Z'
-    descriptor = {'id': WS, 'name': 'LEAD p', 'background': False, 'pinnedAt': None}
+    descriptor = {'id': WS, 'name': 'LEAD p', 'title': 'LEAD p', 'background': False, 'pinnedAt': None}
 
     def pin(workspace):
         assert workspace == WS
@@ -1510,7 +1518,13 @@ def test_successor_discovery_retries_an_unverified_pin_on_the_original_workspace
     location = {'status': 'verified', 'computer': 'bigmac', 'workspace_id': WS,
                 'workspace_name': 'LEAD p', 'window_name': 'LEAD p', 'tab_name': 'Routing lead'}
     monkeypatch.setattr(service, 'live_successor_location', lambda _agent: location)
-    record = {'status': 'archived', 'successor': SUCC}
+    monkeypatch.setattr(
+        service,
+        'native',
+        lambda *args: [{'id': SUCC, 'workspaceId': WS}] if args == ('agent', 'ls', '-g') else [],
+    )
+    record = {'status': 'archived', 'predecessor': PRED, 'successor': SUCC,
+              'repo_lead': {'status': 'recorded', 'repo': 'p', 'lead': SUCC}}
     target = tmp_path / 'handoff.json'
     service.record_successor_location(record, target)
     assert record['successor_workspace_discovery']['pin'] == {
@@ -1610,7 +1624,14 @@ def test_successor_discovery_pins_exact_workspace_and_preserves_other_windows(
     result = saved['successor_workspace_discovery']
     assert saved['status'] == 'archived'
     assert result['workspace_id'] == WS
-    assert result['pin']['status'] == ('unverified' if case in ('archiving', 'wrong-workspace') else 'verified')
+    expected_pin = (
+        'skipped' if case == 'shared'
+        else 'unverified' if case in ('archiving', 'wrong-workspace')
+        else 'verified'
+    )
+    assert result['pin']['status'] == expected_pin
+    if case == 'shared':
+        assert result['pin']['reason'] == 'shared-window'
     assert result['title']['status'] == title_status
     if reason is not None:
         assert reason in result['title']['reason']
@@ -1620,9 +1641,410 @@ def test_successor_discovery_pins_exact_workspace_and_preserves_other_windows(
         assert saved['lead_window'] == {'state': 'ok', 'name': new_title}
         assert messages[-1].startswith(f'Successor on bigmac → workspace {new_title}')
         service.record_successor_location(record, target, advise_window=True)
+        assert record['successor_workspace_discovery']['title'] == {'status': 'verified', 'name': new_title}
         assert record['lead_window'] == {'state': 'ok', 'name': new_title}
         assert all('rename-lead' not in message for message in messages)
         assert len(renames) == 1
+
+
+@pytest.mark.parametrize('repo_lead', [
+    None,
+    {'status': 'skipped-no-repo'},
+    {'status': 'skipped-not-repo-lead', 'repo': 'p', 'lead': OTHER},
+    {'status': 'recorded', 'repo': 'p', 'lead': OTHER},
+])
+def test_successor_discovery_pin_skips_non_repo_lead_without_touching_daemon(
+    setup, monkeypatch, tmp_path, repo_lead,
+):
+    """Finding 2: non-repo-lead successors never pin or subtitle the window and skip WS discovery."""
+    service, _, _ = setup
+    client_calls = []
+
+    def fail_build_client(**_kwargs):
+        client_calls.append('client')
+        raise AssertionError('PaseoClient must not be constructed for non-repo-lead successors')
+
+    original_load = ss._load_sibling
+    monkeypatch.setattr(
+        ss,
+        '_load_sibling',
+        lambda name: SimpleNamespace(PaseoClient=fail_build_client, ENV_DAEMON_URL='ADE_PASEO_URL')
+        if name == 'ade_paseo_client' else original_load(name),
+    )
+    location = {'status': 'verified', 'computer': 'bigmac', 'workspace_id': WS,
+                'workspace_name': 'LEAD p', 'window_name': 'LEAD p', 'tab_name': 'Host keeper'}
+    monkeypatch.setattr(service, 'live_successor_location', lambda _agent: location)
+    record = {'status': 'archived', 'predecessor': PRED, 'successor': SUCC}
+    if repo_lead is not None:
+        record['repo_lead'] = repo_lead
+    target = tmp_path / 'handoff.json'
+    service.record_successor_location(record, target)
+    disc = record['successor_workspace_discovery']
+    assert disc['pin'] == {'status': 'skipped', 'reason': 'not-repo-lead'}
+    assert disc['title'] == {'status': 'skipped', 'reason': 'not-repo-lead'}
+    assert client_calls == []
+
+
+def test_successor_discovery_pin_skips_unpinned_shared_window(setup, monkeypatch, tmp_path):
+    """Finding 2: an unpinned shared window with an independent live peer is never pinned."""
+    service, _, _ = setup
+    pinned = []
+    client = SimpleNamespace(
+        list_workspaces=lambda **_: [{'id': WS, 'name': 'LEAD p', 'title': 'LEAD p',
+                                      'titleSource': 'automation', 'background': False, 'pinnedAt': None}],
+        set_workspace_pinned=lambda workspace: pinned.append(workspace) or '2026-12-18T00:00:00Z',
+    )
+    load_workspace_client(monkeypatch, service, client)
+    location = {'status': 'verified', 'computer': 'bigmac', 'workspace_id': WS,
+                'workspace_name': 'LEAD p', 'window_name': 'LEAD p', 'tab_name': 'Routing lead'}
+    monkeypatch.setattr(service, 'live_successor_location', lambda _agent: location)
+    monkeypatch.setattr(
+        service,
+        'native',
+        lambda *args: [
+            {'id': SUCC, 'workspaceId': WS},
+            {'id': OTHER, 'workspaceId': WS, 'archivedAt': None},
+        ] if args == ('agent', 'ls', '-g') else [],
+    )
+    record = {'status': 'archived', 'predecessor': PRED, 'successor': SUCC,
+              'repo_lead': {'status': 'recorded', 'repo': 'p', 'lead': SUCC},
+              'identity': {'title': 'Routing lead', 'title_source': 'inherited'}}
+    target = tmp_path / 'handoff.json'
+    service.record_successor_location(record, target)
+    disc = record['successor_workspace_discovery']
+    assert disc['pin'] == {'status': 'skipped', 'reason': 'shared-window'}
+    assert disc['title'] == {'status': 'skipped', 'reason': 'shared-window'}
+    assert pinned == []
+
+
+def _flock_held(path: Path) -> bool:
+    """Return True if another open file description currently holds an exclusive flock on `path`."""
+    if not path.exists():
+        return False
+    with path.open('a') as probe:
+        try:
+            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(probe, fcntl.LOCK_UN)
+        return False
+
+
+def test_successor_subtitle_holds_worker_run_locks_and_defers_when_lock_busy(setup, monkeypatch, tmp_path):
+    """Findings 1 & 3: subtitle rename acquires `<successor>.lock` then `_global.lock` and skips if busy."""
+    service, _, _ = setup
+    lock_dir = tmp_path / 'worker-run-locks'
+    service.env['ADE_WORKER_RUN_STATE'] = str(lock_dir)
+    lead_lock = lock_dir / f'{SUCC}.lock'
+    global_lock = lock_dir / '_global.lock'
+
+    generic = 'LEAD p'
+    real_title = 'Routing lead'
+    new_title = f'{generic} ({real_title})'
+    name = generic
+    stamp = '2026-12-18T00:00:00Z'
+    descriptor = {'id': WS, 'name': name, 'title': name, 'titleSource': 'automation',
+                  'background': False, 'pinnedAt': stamp}
+    client = SimpleNamespace(list_workspaces=lambda **_: [descriptor])
+    load_workspace_client(monkeypatch, service, client)
+    monkeypatch.setattr(
+        service,
+        'live_successor_location',
+        lambda _agent: {'status': 'verified', 'computer': 'bigmac', 'workspace_id': WS,
+                        'workspace_name': name, 'window_name': name, 'tab_name': real_title},
+    )
+
+    observed_locks = []
+    renames = []
+
+    def native(*args):
+        nonlocal name
+        if args == ('agent', 'ls', '-g'):
+            return [{'id': SUCC, 'workspaceId': WS}]
+        if args == ('workspace', 'ls'):
+            observed_locks.append(('workspace ls', _flock_held(lead_lock), _flock_held(global_lock)))
+            return [{'workspaceId': WS, 'name': name, 'titleSource': 'automation', 'background': False}]
+        assert args == ('workspace', 'rename', WS, new_title)
+        observed_locks.append(('workspace rename', _flock_held(lead_lock), _flock_held(global_lock)))
+        renames.append(args)
+        name = new_title
+        descriptor.update(name=name, title=name)
+
+    monkeypatch.setattr(service, 'native', native)
+    record = {'status': 'archived', 'predecessor': PRED, 'successor': SUCC,
+              'repo_lead': {'status': 'recorded', 'repo': 'p', 'lead': SUCC},
+              'identity': {'title': real_title, 'title_source': 'inherited'}}
+    target = tmp_path / 'handoff.json'
+
+    # Case 1: `_global.lock` held externally (e.g. by `ade-worker-run rename-lead` or `ade-tidy`) -> advisory skip.
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    with global_lock.open('a') as held:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            service.record_successor_location(record, target)
+        finally:
+            fcntl.flock(held, fcntl.LOCK_UN)
+    assert record['status'] == 'archived'
+    assert record['successor_workspace_discovery']['title'] == {
+        'status': 'unverified', 'reason': 'worker-run lock busy',
+    }
+    assert renames == []
+    assert not _flock_held(lead_lock) and not _flock_held(global_lock)
+
+    # Case 2: `<successor>.lock` held externally -> also defers without calling `workspace rename`.
+    with lead_lock.open('a') as held:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            service.record_successor_location(record, target)
+        finally:
+            fcntl.flock(held, fcntl.LOCK_UN)
+    assert record['successor_workspace_discovery']['title'] == {
+        'status': 'unverified', 'reason': 'worker-run lock busy',
+    }
+    assert renames == []
+    assert not _flock_held(lead_lock) and not _flock_held(global_lock)
+
+    # Case 3: locks free -> both `<successor>.lock` and `_global.lock` are held across check + rename, then released.
+    service.record_successor_location(record, target)
+    assert record['successor_workspace_discovery']['title'] == {'status': 'verified', 'name': new_title}
+    assert observed_locks == [
+        ('workspace ls', True, True),
+        ('workspace rename', True, True),
+    ]
+    assert len(renames) == 1
+    assert not _flock_held(lead_lock) and not _flock_held(global_lock)
+
+
+def test_successor_discovery_preserves_verified_subtitle_on_repeat_finish(setup, monkeypatch, tmp_path):
+    """Finding 4: repeat finish keeps verified subtitle even if titleSource becomes user, and tracks history."""
+    service, _, _ = setup
+    generic = 'LEAD p'
+    real_title = 'Routing lead'
+    new_title = f'{generic} ({real_title})'
+    name = generic
+    title_source = 'automation'
+    location_ok = True
+    stamp = '2026-12-18T00:00:00Z'
+    descriptor = {'id': WS, 'name': name, 'title': name, 'titleSource': title_source,
+                  'background': False, 'pinnedAt': stamp}
+    client = SimpleNamespace(list_workspaces=lambda **_: [descriptor])
+    load_workspace_client(monkeypatch, service, client)
+
+    def location(_agent):
+        if not location_ok:
+            return {'status': 'unverified', 'computer': 'bigmac', 'workspace_id': None,
+                    'workspace_name': None, 'window_name': None, 'tab_name': None}
+        return {'status': 'verified', 'computer': 'bigmac', 'workspace_id': WS,
+                'workspace_name': name, 'window_name': name, 'tab_name': real_title}
+
+    renames = []
+
+    def native(*args):
+        nonlocal name, title_source
+        if args == ('agent', 'ls', '-g'):
+            return [{'id': SUCC, 'workspaceId': WS}]
+        if args == ('workspace', 'ls'):
+            return [{'workspaceId': WS, 'name': name, 'titleSource': title_source, 'background': False}]
+        assert args == ('workspace', 'rename', WS, new_title)
+        renames.append(args)
+        name = new_title
+        # Simulate a live daemon flipping titleSource to 'user' after CLI rename.
+        title_source = 'user'
+        descriptor.update(name=name, title=name, titleSource=title_source)
+
+    monkeypatch.setattr(service, 'live_successor_location', location)
+    monkeypatch.setattr(service, 'native', native)
+    record = {'status': 'archived', 'predecessor': PRED, 'successor': SUCC,
+              'repo_lead': {'status': 'recorded', 'repo': 'p', 'lead': SUCC},
+              'identity': {'title': real_title, 'title_source': 'inherited'}}
+    target = tmp_path / 'handoff.json'
+
+    service.record_successor_location(record, target)
+    assert record['successor_workspace_discovery']['title'] == {'status': 'verified', 'name': new_title}
+    assert len(renames) == 1
+
+    # Repeat finish preserves verified subtitle outcome instead of overwriting with `not-generic-title`.
+    service.record_successor_location(record, target)
+    assert record['successor_workspace_discovery']['title'] == {'status': 'verified', 'name': new_title}
+    assert len(renames) == 1
+
+    # Transient location-unverified preserves `last_verified_name` history and recovers when readable again.
+    location_ok = False
+    service.record_successor_location(record, target)
+    assert record['successor_workspace_discovery']['title'] == {
+        'status': 'skipped', 'reason': 'location-unverified', 'last_verified_name': new_title,
+    }
+    location_ok = True
+    service.record_successor_location(record, target)
+    assert record['successor_workspace_discovery']['title'] == {'status': 'verified', 'name': new_title}
+
+    # Operator custom rename is respected and keeps `last_verified_name` as history.
+    name = 'Operator custom window'
+    descriptor.update(name=name, title=name, titleSource='user')
+    service.record_successor_location(record, target)
+    assert record['successor_workspace_discovery']['title'] == {
+        'status': 'skipped', 'reason': 'not-generic-title', 'last_verified_name': new_title,
+    }
+    assert len(renames) == 1
+
+
+def test_shared_window_peers_and_discovery_ignore_archived_at_peers(setup, monkeypatch, tmp_path):
+    """Finding 6: dedicated test for `archivedAt` filtering on non-predecessor peers."""
+    stamp = '2026-12-18T00:00:00Z'
+    archived_peer = {'id': OTHER, 'workspaceId': WS, 'archivedAt': stamp}
+    live_peer = {'id': OTHER, 'workspaceId': WS, 'archivedAt': None}
+
+    assert ss.shared_window_peers([{'id': SUCC, 'workspaceId': WS}, archived_peer], WS, SUCC, PRED) == []
+    assert ss.shared_window_peers([{'id': SUCC, 'workspaceId': WS}, live_peer], WS, SUCC, PRED) == [OTHER]
+
+    service, _, _ = setup
+    generic = 'LEAD p'
+    real_title = 'Routing lead'
+    new_title = f'{generic} ({real_title})'
+    name = generic
+    pinned = []
+    descriptor = {'id': WS, 'name': name, 'title': name, 'titleSource': 'automation',
+                  'background': False, 'pinnedAt': None}
+    client = SimpleNamespace(
+        list_workspaces=lambda **_: [descriptor],
+        set_workspace_pinned=lambda workspace: pinned.append(workspace) or stamp,
+    )
+    load_workspace_client(monkeypatch, service, client)
+    monkeypatch.setattr(
+        service,
+        'live_successor_location',
+        lambda _agent: {'status': 'verified', 'computer': 'bigmac', 'workspace_id': WS,
+                        'workspace_name': name, 'window_name': name, 'tab_name': real_title},
+    )
+
+    def native(*args):
+        nonlocal name
+        if args == ('agent', 'ls', '-g'):
+            return [{'id': SUCC, 'workspaceId': WS}, archived_peer]
+        if args == ('workspace', 'ls'):
+            return [{'workspaceId': WS, 'name': name, 'titleSource': 'automation', 'background': False}]
+        assert args == ('workspace', 'rename', WS, new_title)
+        name = new_title
+        descriptor.update(name=name, title=name)
+
+    monkeypatch.setattr(service, 'native', native)
+    record = {'status': 'archived', 'predecessor': PRED, 'successor': SUCC,
+              'repo_lead': {'status': 'recorded', 'repo': 'p', 'lead': SUCC},
+              'identity': {'title': real_title, 'title_source': 'inherited'}}
+    target = tmp_path / 'handoff.json'
+    service.record_successor_location(record, target)
+    disc = record['successor_workspace_discovery']
+    assert disc['pin'] == {'status': 'verified', 'pinned_at': stamp}
+    assert disc['title'] == {'status': 'verified', 'name': new_title}
+    assert pinned == [WS]
+
+
+@pytest.mark.parametrize('raw_title, expected_title_status, expected_reason', [
+    ('LEAD p', 'verified', None),
+    (None, 'skipped', 'not-generic-title'),
+    ('LEAD p (Custom)', 'skipped', 'not-generic-title'),
+])
+def test_successor_discovery_real_full_descriptor_shape_name_and_title(
+    setup, monkeypatch, tmp_path, raw_title, expected_title_status, expected_reason,
+):
+    """Finding 6: test realistic Paseo 0.21.1 full WS descriptor shape with both `name` and `title` present."""
+    service, _, _ = setup
+    generic = 'LEAD p'
+    real_title = 'Routing lead'
+    new_title = f'{generic} ({real_title})'
+    name = generic
+    stamp = '2026-12-18T12:00:00Z'
+    full_descriptor = {
+        'id': WS,
+        'projectId': 'prj_0123456789abcdef',
+        'cwd': str(tmp_path / 'repo-p'),
+        'name': name,
+        'title': raw_title,
+        'titleSource': 'automation',
+        'background': False,
+        'pinnedAt': None,
+        'archivingAt': None,
+        'archivedAt': None,
+    }
+    pinned = []
+    client = SimpleNamespace(
+        list_workspaces=lambda **kw: [full_descriptor] if kw == {'include_pin_state': True} else None,
+        set_workspace_pinned=lambda workspace: pinned.append(workspace) or stamp,
+    )
+    load_workspace_client(monkeypatch, service, client)
+    monkeypatch.setattr(
+        service,
+        'live_successor_location',
+        lambda _agent: {'status': 'verified', 'computer': 'bigmac', 'workspace_id': WS,
+                        'workspace_name': name, 'window_name': name, 'tab_name': real_title},
+    )
+    renames = []
+
+    def native(*args):
+        nonlocal name
+        if args == ('agent', 'ls', '-g'):
+            return [{'id': SUCC, 'workspaceId': WS}]
+        if args == ('workspace', 'ls'):
+            return [{'workspaceId': WS, 'name': name, 'titleSource': 'automation', 'background': False}]
+        assert args == ('workspace', 'rename', WS, new_title)
+        renames.append(args)
+        name = new_title
+        full_descriptor.update(name=name, title=name)
+
+    monkeypatch.setattr(service, 'native', native)
+    record = {'status': 'archived', 'predecessor': PRED, 'successor': SUCC,
+              'repo_lead': {'status': 'recorded', 'repo': 'p', 'lead': SUCC},
+              'identity': {'title': real_title, 'title_source': 'inherited'}}
+    target = tmp_path / 'handoff.json'
+    service.record_successor_location(record, target)
+    disc = record['successor_workspace_discovery']
+    assert disc['pin'] == {'status': 'verified', 'pinned_at': stamp}
+    assert pinned == [WS]
+    assert disc['title']['status'] == expected_title_status
+    if expected_reason is not None:
+        assert disc['title']['reason'] == expected_reason
+        assert renames == []
+    else:
+        assert disc['title']['name'] == new_title
+        assert len(renames) == 1
+
+
+def test_record_successor_location_reuses_snapshot_without_duplicate_cli_calls(setup, monkeypatch, tmp_path):
+    """Finding 6: location readback shares live agent/workspace snapshots with discovery and advise_lead_window."""
+    service, _, _ = setup
+    monkeypatch.setattr(ss.socket, 'gethostname', lambda: 'bigmac.example')
+    stamp = '2026-12-18T12:00:00Z'
+    descriptor = {
+        'id': WS, 'name': 'LEAD p (Routing lead)', 'title': 'LEAD p (Routing lead)',
+        'titleSource': 'automation', 'background': False, 'pinnedAt': stamp,
+        'archivingAt': None, 'archivedAt': None,
+    }
+    client = SimpleNamespace(list_workspaces=lambda **_: [descriptor])
+    load_workspace_client(monkeypatch, service, client)
+
+    native_calls = []
+
+    def native(*args, **_kwargs):
+        native_calls.append(args)
+        if args == ('agent', 'inspect', SUCC):
+            return {'Id': SUCC, 'Archived': False, 'Status': 'idle', 'Name': 'Routing lead'}
+        if args == ('agent', 'ls', '-g'):
+            return [{'id': SUCC, 'workspaceId': WS}]
+        if args == ('workspace', 'ls'):
+            return [{'workspaceId': WS, 'name': 'LEAD p (Routing lead)', 'titleSource': 'automation', 'background': False}]
+        raise AssertionError(f'unexpected native call: {args}')
+
+    monkeypatch.setattr(service, 'native', native)
+    record = {'status': 'archived', 'predecessor': PRED, 'successor': SUCC,
+              'repo_lead': {'status': 'recorded', 'repo': 'p', 'lead': SUCC},
+              'identity': {'title': 'Routing lead', 'title_source': 'inherited'}}
+    target = tmp_path / 'handoff.json'
+    service.record_successor_location(record, target, advise_window=True)
+    assert record['successor_location']['status'] == 'verified'
+    assert record['successor_workspace_discovery']['pin'] == {'status': 'verified', 'pinned_at': stamp}
+    assert record['lead_window'] == {'state': 'ok', 'name': 'LEAD p (Routing lead)'}
+    assert native_calls.count(('agent', 'ls', '-g')) == 1
+    assert native_calls.count(('workspace', 'ls')) == 1
 
 
 def test_a_busy_sample_restarts_the_window(setup):
