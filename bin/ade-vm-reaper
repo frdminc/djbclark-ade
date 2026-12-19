@@ -1,0 +1,12 @@
+#!/usr/bin/env -S python3 -I
+"""Inspect and gracefully stop idle local VM runtimes."""
+import os
+import sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+
+from ade_vm_reaper import main  # noqa: E402
+
+if __name__ == "__main__":
+    sys.exit(main())

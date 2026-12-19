@@ -1,0 +1,445 @@
+"""Host-local inventory and leases. See docs/vm-reaper.md."""
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass
+from datetime import datetime
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+
+CONFIG = Path(__file__).resolve().parents[1] / "config" / "ade.toml"
+OVERDUE = {"idle-overdue", "unleased-overdue"}
+
+
+class ProbeError(Exception):
+    pass
+
+
+def command(*argv, accepted=(0,), timeout=3):
+    try:
+        result = subprocess.run(
+            argv, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            errors="replace", timeout=timeout, env={**os.environ, "LC_ALL": "C"},
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ProbeError(f"{argv[0]} {argv[1]}: {type(exc).__name__}") from exc
+    if result.returncode not in accepted:
+        raise ProbeError(f"{argv[0]} {argv[1]}: exit {result.returncode}")
+    return result
+
+
+def decode(raw):
+    try:
+        return json.loads(raw)
+    except ValueError as exc:
+        raise ProbeError("invalid JSON") from exc
+
+
+def rows(raw, *, lines=False):
+    if lines and not raw.lstrip().startswith("["):
+        records = [decode(line) for line in raw.splitlines() if line.strip()]
+    else:
+        records = decode(raw)
+    if not isinstance(records, list) or not all(isinstance(row, dict) for row in records):
+        raise ProbeError("expected an array of objects")
+    return records
+
+
+def identifier(value):
+    if not isinstance(value, str) or not value.isprintable() or value.startswith("-"):
+        raise ValueError("invalid name or owner")
+    return value
+
+
+def field(record, key, kind):
+    value = record.get(key) if isinstance(record, dict) else None
+    if not isinstance(value, kind):
+        raise ProbeError(f"missing or invalid {key}")
+    return value
+
+
+@dataclass
+class VM:
+    backend: str
+    name: str
+    stop: tuple = ()
+    # None means workload is opaque. Explicit release is required in that case.
+    busy: bool | None = None
+    started: str | None = None
+    uptime: str | None = None
+    hold: str | None = None
+
+    @property
+    def key(self):
+        return f"{self.backend}/{self.name}"
+
+
+def tart():
+    return [
+        VM("tart", identifier(row["Name"]), ("tart", "stop", row["Name"]))
+        for row in rows(command("tart", "list", "--format", "json").stdout)
+        if field(row, "Running", bool)
+    ]
+
+
+def apple():
+    status = command("container", "system", "status", accepted=(0, 1))
+    output = status.stdout + "\n" + status.stderr
+    if status.returncode == 1 and re.search(r"apiserver.*(?:not running|unregistered)", output, re.I):
+        return []
+    if status.returncode:
+        raise ProbeError("container system status failed")
+    containers = rows(command("container", "list", "--all", "--format", "json").stdout)
+    active = []
+    for row in containers:
+        state = field(field(row, "status", dict), "state", str).lower()
+        if state in {"stopped", "exited", "created"}:
+            continue
+        name = identifier(field(field(row, "configuration", dict), "id", str))
+        active.append(VM("container", name, ("container", "stop", name),
+                         busy=None if state == "running" else True))
+    return active + [VM("container-system", "apiserver", ("container", "system", "stop"),
+                        busy=bool(containers))]
+
+
+def kiri():
+    result = command("kiri", "engine", "status", "--json", accepted=(0, 1))
+    engine = decode(result.stdout)
+    state = field(engine, "state", str)
+    if state in {"asleep", "stopped", "not_running"}:
+        return []
+    if state != "running" or result.returncode:
+        raise ProbeError("unrecognized Kiri engine state")
+    count = engine.get("containers_running")
+    result = [VM("kiri-engine", "engine", busy=type(count) is not int or count != 0,
+                 hold="Kiri manages engine sleep")]
+    # The machine and cluster queries can wake the engine. Avoid them when
+    # status (which never wakes it) already shows that no containers are running.
+    if count == 0:
+        return result
+    for row in rows(command("kiri", "machine", "list", "--json").stdout):
+        if field(row, "state", str) == "running":
+            name = identifier(field(row, "name", str))
+            result.append(VM("kiri-machine", name, ("kiri", "machine", "stop", name),
+                             uptime=field(row, "status", str)))
+    cluster = decode(command("kiri", "k8s", "status", "--json").stdout)
+    if not isinstance(cluster, dict) or "state" not in cluster:
+        raise ProbeError("unrecognized Kiri cluster status")
+    if cluster["state"] == "running":
+        result.append(VM("kiri-k8s", "kiri", ("kiri", "k8s", "stop")))
+    return result
+
+
+def podman():
+    result = []
+    for row in rows(command("podman", "machine", "list", "--format", "json").stdout):
+        if not field(row, "Running", bool):
+            continue
+        name = identifier(field(row, "Name", str))
+        # Inspect both stores on this specific local VM, independent of the
+        # active Podman connection and its rootful setting.
+        guest = ("podman", "machine", "ssh", name)
+        user = command(*guest, "podman", "ps", "-aq", "--filter",
+                       "status=running", "--filter", "status=paused")
+        root = command(*guest, "sudo", "-n", "podman", "ps", "-aq", "--filter",
+                       "status=running", "--filter", "status=paused")
+        started = field(row, "LastUp", str)
+        result.append(VM("podman", name, ("podman", "machine", "stop", name),
+                         busy=bool(user.stdout.strip() or root.stdout.strip()),
+                         started=started))
+    return result
+
+
+def lima():
+    return [
+        VM("lima", identifier(row["name"]), ("limactl", "stop", row["name"]))
+        for row in rows(command("limactl", "list", "--json").stdout, lines=True)
+        if field(row, "status", str).lower() == "running"
+    ]
+
+
+PROBES = {"tart": tart, "container": apple, "kiri": kiri, "podman": podman, "limactl": lima}
+BACKENDS = ("tart", "container", "container-system", "kiri-machine", "kiri-k8s",
+            "kiri-engine", "podman", "lima", "try-omarchy")
+
+
+def probe(tool):
+    try:
+        return PROBES[tool](), None
+    except (ProbeError, ValueError, KeyError) as exc:
+        return [], f"{tool}: {exc}"
+
+
+def omarchy():
+    from ade_try_omarchy import detect_vm_processes
+
+    info = detect_vm_processes()
+    if not info["vm_running"]:
+        return []
+    return [VM("try-omarchy", "Try Omarchy", hold="GUI VM requires operator shutdown")]
+
+
+def inventory():
+    installed = [tool for tool in PROBES if shutil.which(tool)]
+    results = {}
+    if installed:
+        with ThreadPoolExecutor(max_workers=len(installed)) as pool:
+            results = dict(zip(installed, pool.map(probe, installed)))
+    # Try Omarchy ships as a macOS app and has no backend executable on PATH.
+    if sys.platform == "darwin":
+        results["try-omarchy"] = (omarchy(), None)
+    return results
+
+
+def state_root():
+    return Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "djbclark-ade"
+
+
+@contextmanager
+def lock(directory):
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with os.fdopen(os.open(directory / ".lock", os.O_CREAT | os.O_RDWR, 0o600), "a") as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        yield
+
+
+def read_state(path):
+    try:
+        data = json.loads(path.read_text())
+    except FileNotFoundError:
+        return {}
+    if not isinstance(data, dict):
+        raise ValueError("invalid VM state file")
+    return data
+
+
+def write_state(path, data):
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as stream:
+        tmp = Path(stream.name)
+        try:
+            json.dump(data, stream, allow_nan=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+            tmp.replace(path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+def change_lease(leases, args, now):
+    key = f"{args.backend}/{identifier(args.name)}"
+    owner = identifier(args.owner)
+    holders = leases.setdefault(key, {})
+    old = holders.get(owner)
+    if args.action == "acquire":
+        if old and "released_at" not in old:
+            raise ValueError("lease already acquired by this owner; use touch or a distinct owner")
+        holders[owner] = {"touched_at": now, "reason": args.reason}
+    elif not old or "released_at" in old:
+        raise ValueError("no open lease for this owner")
+    elif args.action == "touch":
+        old["touched_at"] = now
+    else:
+        old["released_at"] = now
+
+
+def classify(vm, holders, observation, now, grace):
+    latest = max((h.get("released_at", h["touched_at"]) for h in holders.values()), default=0)
+    open_leases = [h for h in holders.values() if "released_at" not in h]
+    live = any(now - h["touched_at"] < grace for h in open_leases)
+    released = bool(holders) and not open_leases
+    if live or vm.busy is True or (vm.busy is None and not released):
+        return "in-use", None, None
+    started = 0
+    if vm.started:
+        try:
+            started = datetime.fromisoformat(vm.started.replace("Z", "+00:00")).timestamp()
+        except (ValueError, OverflowError):
+            pass
+    if vm.busy is None and started > latest:
+        return "in-use", None, None
+    if vm.busy is False:
+        # Trust a continuous sequence of apply observations. A failed/missed
+        # sample, lifecycle change or intervening lease activity restarts it.
+        since = now
+        if (observation and observation["started"] == vm.started
+                and observation["activity"] == latest
+                and 0 <= now - observation["seen"] <= 360):
+            since = observation["since"]
+    else:
+        since = latest
+    since = min(now, max(since, latest, started))
+    idle = now - since
+    verdict = "idle-grace"
+    if idle >= grace:
+        verdict = "idle-overdue" if holders else "unleased-overdue"
+    return verdict, int(idle), {"since": since, "seen": now, "started": vm.started, "activity": latest}
+
+
+def kiri_peers_clear():
+    # The skill requires asking any peer who might be using the shared
+    # cluster. The unattended job can proceed only when there are no peers
+    # to ask. An unavailable or malformed fleet listing is a hold.
+    try:
+        agents = rows(command("paseo", "ls", "-g", "--json").stdout)
+    except ProbeError:
+        return False
+    return not agents
+
+
+def audit(root, vm, result):
+    path = root / "vm-reaper"
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with os.fdopen(os.open(path / "actions.jsonl", os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "a") as stream:
+        print(json.dumps({"at": time.time(), "backend": vm.backend, "name": vm.name,
+                          "action": "stop", "result": result}), file=stream)
+
+
+def inspect(root, grace, *, apply=False):
+    probes = inventory() if not apply else None
+    if probes == {} or (apply and sys.platform != "darwin"
+                        and not any(shutil.which(tool) for tool in PROBES)):
+        return [], [], 0
+    directory = root / "vm-leases"
+    with lock(directory) if apply else nullcontext():
+        leases_path = directory / "leases.json"
+        observations_path = directory / "idle.json"
+        leases = read_state(leases_path)
+        previous = read_state(observations_path)
+        if apply:
+            probes = inventory()
+        now = time.time()
+        errors = [error for _, error in probes.values() if error]
+        output, observations = [], {}
+        stopped = False
+        leases_changed = False
+        for tool, (vms, _) in probes.items():
+            for vm in vms:
+                holders = leases.get(vm.key, {})
+                verdict, idle, observation = classify(vm, holders, previous.get(vm.key), now, grace)
+                if observation:
+                    observations[vm.key] = observation
+                row = {"backend": vm.backend, "name": vm.name, "state": "running",
+                       "started": vm.started, "uptime": vm.uptime, "lease": holders,
+                       "idle_seconds": idle, "verdict": verdict, "hold": vm.hold}
+                if verdict == "in-use" and vm.busy is None and not vm.hold:
+                    row["hold"] = "workload status unavailable without a completed lease"
+                if vm.backend == "kiri-k8s" and verdict in OVERDUE and not kiri_peers_clear():
+                    row["hold"] = "Kiri peer check required"
+                output.append(row)
+                if not apply or not vm.stop or row["hold"] or verdict not in OVERDUE:
+                    continue
+                try:
+                    # Recheck dependencies and workload immediately before stopping.
+                    fresh = next((candidate for candidate in PROBES[tool]()
+                                  if candidate.key == vm.key), None)
+                    if fresh is None or fresh.started != vm.started:
+                        observations.pop(vm.key, None)
+                        continue
+                    check, _, _ = classify(fresh, holders, observation, time.time(), grace)
+                    if check not in OVERDUE:
+                        observations.pop(vm.key, None)
+                        continue
+                    if vm.backend == "kiri-k8s" and not kiri_peers_clear():
+                        row["hold"] = "Kiri peer check required"
+                        continue
+                    command(*vm.stop, timeout=60)
+                except (ProbeError, ValueError, KeyError) as exc:
+                    errors.append(f"{vm.key}: {exc}")
+                    audit(root, vm, "failed")
+                else:
+                    audit(root, vm, "stopped")
+                    row["stopped"] = True
+                    observations.pop(vm.key, None)
+                    leases.pop(vm.key, None)
+                    write_state(leases_path, leases)
+                    stopped = True
+        if apply:
+            # Drop completed leases only when their backend successfully
+            # confirms absence. Retain open leases for a start still pending.
+            backend_tool = {"container-system": "container", "lima": "limactl",
+                            "kiri-machine": "kiri", "kiri-engine": "kiri",
+                            "kiri-k8s": "kiri"}
+            seen = {vm.key for vms, _ in probes.values() for vm in vms}
+            for key, holders in list(leases.items()):
+                backend = key.split("/", 1)[0]
+                tool = backend_tool.get(backend, backend)
+                if tool in probes and probes[tool][1] is None and key not in seen:
+                    if holders and all("released_at" in holder for holder in holders.values()):
+                        del leases[key]
+                        leases_changed = True
+        if leases_changed:
+            write_state(leases_path, leases)
+        if apply and observations != previous:
+            write_state(observations_path, observations)
+    overdue = any(row["verdict"] in OVERDUE for row in output)
+    return output, errors, 3 if errors else int(stopped if apply else overdue)
+
+
+def grace_seconds(override=None):
+    if override is not None:
+        value = override
+    else:
+        with CONFIG.open("rb") as stream:
+            value = tomllib.load(stream).get("vm_reaper", {}).get("grace_seconds", 900)
+    if type(value) is not int or not 600 <= value <= 900:
+        raise ValueError("grace must be an integer from 600 to 900 seconds")
+    return value
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="mode", required=True)
+    scan = sub.add_parser("scan")
+    scan.add_argument("--json", action="store_true")
+    reap = sub.add_parser("reap")
+    reap.add_argument("--grace", type=int)
+    reap.add_argument("--apply", action="store_true")
+    lease = sub.add_parser("lease")
+    lease.add_argument("action", choices=("acquire", "touch", "release"))
+    lease.add_argument("--backend", choices=BACKENDS, required=True)
+    lease.add_argument("--name", required=True)
+    lease.add_argument("--owner", default=os.environ.get("PASEO_AGENT_ID") or "local")
+    lease.add_argument("--reason")
+    args = parser.parse_args()
+    root = state_root()
+    try:
+        if args.mode == "lease":
+            directory = root / "vm-leases"
+            path = directory / "leases.json"
+            with lock(directory):
+                leases = read_state(path)
+                change_lease(leases, args, time.time())
+                write_state(path, leases)
+            return 0
+        apply = getattr(args, "apply", False)
+        output, errors, code = inspect(root, grace_seconds(getattr(args, "grace", None)), apply=apply)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        print(f"ade-vm-reaper: {exc}", file=sys.stderr)
+        return 2
+    if getattr(args, "json", False):
+        print(json.dumps({"vms": output, "errors": errors}))
+    else:
+        for row in output:
+            if args.mode == "reap" and row["verdict"] not in OVERDUE:
+                continue
+            action = row["verdict"]
+            if row.get("stopped"):
+                action = "stopped"
+            elif row["hold"]:
+                action = f"{action} ({row['hold']})"
+            elif args.mode == "reap" and not apply:
+                action = "would stop"
+            print(f"{row['backend']} {row['name']} {action}")
+        for error in errors:
+            print(f"ade-vm-reaper: {error}", file=sys.stderr)
+    return code

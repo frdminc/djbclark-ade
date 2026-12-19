@@ -1,0 +1,234 @@
+"""Exercise the CLI against documented backend shapes without starting a VM."""
+
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import time
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+CLI = ROOT / "bin" / "ade-vm-reaper"
+sys.path.insert(0, str(ROOT / "bin"))
+import ade_vm_reaper as reaper  # noqa: E402
+
+
+@pytest.fixture
+def host(tmp_path):
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    log = tmp_path / "calls"
+    state = tmp_path / "state"
+    env = {**os.environ, "PATH": str(tools), "XDG_STATE_HOME": str(state),
+           "VM_FIXTURE_LOG": str(log)}
+    root = state / "djbclark-ade"
+
+    def fake(tool, replies):
+        path = tools / tool
+        path.write_text(f"""#!{sys.executable}
+import json, os, sys
+argv = sys.argv[1:]
+with open(os.environ["VM_FIXTURE_LOG"], "a") as log:
+    print(json.dumps([{tool!r}, *argv]), file=log)
+replies = {replies!r}
+rc, out = replies.get(tuple(argv), (99, "unexpected call"))
+print(out)
+sys.exit(rc)
+""")
+        path.chmod(0o700)
+
+    def cli(*args):
+        return subprocess.run([sys.executable, "-I", CLI, *args], env=env,
+                              capture_output=True, text=True, check=False)
+
+    def calls():
+        return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+    def age(backend, name, field="released_at"):
+        path = root / "vm-leases" / "leases.json"
+        records = json.loads(path.read_text())
+        records[f"{backend}/{name}"]["job"][field] = time.time() - 901
+        path.write_text(json.dumps(records))
+
+    return fake, cli, calls, state, root, age
+
+
+def lease(cli, action, backend, name, owner="job"):
+    return cli("lease", action, "--backend", backend, "--name", name, "--owner", owner)
+
+
+def test_absent_backends_do_not_create_state(host):
+    _, cli, calls, state, _, _ = host
+    result = cli("scan", "--json")
+    assert result.returncode == 0
+    assert json.loads(result.stdout) == {"vms": [], "errors": []}
+    assert cli("reap", "--apply").returncode == 0
+    assert not calls()
+    assert not state.exists()
+
+
+def test_lease_lifecycle_and_dry_run(host):
+    fake, cli, calls, _, root, age = host
+    fake("tart", {("list", "--format", "json"): (0, json.dumps([
+        {"Source": "local", "Name": "dev", "Disk": 50, "Size": 10,
+         "Accessed": "2026-12-19T13:00:00Z", "Running": True, "State": "running"},
+    ])), ("stop", "dev"): (0, "")})
+    assert lease(cli, "acquire", "tart", "dev").returncode == 0
+    assert lease(cli, "acquire", "tart", "dev").returncode == 2
+    assert lease(cli, "touch", "tart", "dev").returncode == 0
+    assert lease(cli, "acquire", "tart", "dev", "peer").returncode == 0
+    assert lease(cli, "release", "tart", "dev").returncode == 0
+    path = root / "vm-leases" / "leases.json"
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    age("tart", "dev")
+    assert cli("reap", "--apply").returncode == 0
+    assert lease(cli, "release", "tart", "dev", "peer").returncode == 0
+    assert cli("reap").returncode == 0
+    records = json.loads(path.read_text())
+    records["tart/dev"]["peer"]["released_at"] = time.time() - 901
+    path.write_text(json.dumps(records))
+    snapshot = {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    assert cli("reap").returncode == 1
+    assert cli("scan", "--json").returncode == 1
+    assert snapshot == {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    assert all(call[1] == "list" for call in calls())
+    assert cli("reap", "--apply").returncode == 1
+    assert calls()[-1] == ["tart", "stop", "dev"]
+    audit = json.loads((root / "vm-reaper" / "actions.jsonl").read_text())
+    assert (audit["backend"], audit["name"], audit["result"]) == ("tart", "dev", "stopped")
+
+
+@pytest.mark.parametrize("now,expected", [(1599, "in-use"), (1600, "in-use"),
+                                           (2199, "idle-grace"), (2200, "idle-overdue")])
+def test_exact_grace_boundary(now, expected):
+    vm = reaper.VM("lima", "box", ("limactl", "stop", "box"))
+    lease_data = {"job": {"touched_at": 1000}}
+    if now >= 2199:
+        lease_data["job"]["released_at"] = 1600
+    assert reaper.classify(vm, lease_data, None, now, 600)[0] == expected
+
+
+def test_one_failed_backend_does_not_prevent_lima_stop(host):
+    fake, cli, calls, _, _, age = host
+    fake("tart", {("list", "--format", "json"): (1, "")})
+    fake("limactl", {("list", "--json"): (0, '{"name":"box","status":"Running","sshLocalPort":50022}\n'
+                       '{"name":"stopped","status":"Stopped","sshLocalPort":0}'),
+                    ("stop", "box"): (0, "")})
+    lease(cli, "acquire", "lima", "box")
+    lease(cli, "release", "lima", "box")
+    age("lima", "box")
+    result = cli("reap", "--apply")
+    assert result.returncode == 3
+    assert "tart" in result.stderr
+    assert ["limactl", "stop", "box"] in calls()
+    assert all("delete" not in call and "rm" not in call for call in calls())
+
+
+def test_apple_system_waits_for_no_active_container(host):
+    fake, cli, calls, _, _, age = host
+    fake("container", {
+        ("system", "status"): (0, "apiserver is running"),
+        ("list", "--all", "--format", "json"): (
+            0, '[{"configuration":{"id":"build"},"status":{"state":"running"}}]'
+        ),
+        ("stop", "build"): (0, ""),
+    })
+    lease(cli, "acquire", "container", "build")
+    lease(cli, "release", "container", "build")
+    age("container", "build")
+    assert cli("reap", "--apply").returncode == 1
+    assert ["container", "stop", "build"] in calls()
+    assert ["container", "system", "stop"] not in calls()
+
+
+def test_podman_unleased_needs_continuous_idle_and_checks_both_stores(host):
+    fake, cli, calls, _, root, _ = host
+    machine = ("machine", "ssh", "default")
+    ps = ("podman", "ps", "-aq", "--filter", "status=running", "--filter", "status=paused")
+    replies = {
+        ("machine", "list", "--format", "json"): (0,
+            '[{"Name":"default","Running":true,"LastUp":"2026-01-03T08:30:00Z","VMType":"applehv"}]'),
+        machine + ps: (0, ""),
+        machine + ("sudo", "-n") + ps: (0, ""),
+        ("machine", "stop", "default"): (0, ""),
+    }
+    fake("podman", replies)
+    assert cli("reap", "--apply").returncode == 0
+    idle = root / "vm-leases" / "idle.json"
+
+    def mark_old():
+        observations = json.loads(idle.read_text())
+        observations["podman/default"]["since"] = time.time() - 901
+        idle.write_text(json.dumps(observations))
+
+    mark_old()
+    result = cli("scan", "--json")
+    assert json.loads(result.stdout)["vms"][0]["verdict"] == "unleased-overdue"
+    fake("podman", {**replies, machine + ("sudo", "-n") + ps: (0, "container-id")})
+    assert cli("reap", "--apply").returncode == 0
+    assert ["podman", "machine", "stop", "default"] not in calls()
+    fake("podman", replies)
+    assert cli("reap", "--apply").returncode == 0
+    mark_old()
+    assert cli("reap", "--apply").returncode == 1
+    assert calls()[-1] == ["podman", "machine", "stop", "default"]
+
+
+def test_kiri_asleep_does_not_wake_and_active_cluster_obeys_peer_check(host):
+    fake, cli, calls, _, _, age = host
+    fake("kiri", {("engine", "status", "--json"): (0, '{"state":"asleep","containers_running":0}')})
+    assert cli("reap", "--apply").returncode == 0
+    assert calls() == [["kiri", "engine", "status", "--json"]]
+    fake("kiri", {
+        ("engine", "status", "--json"): (0, '{"state":"running","containers_running":2}'),
+        ("machine", "list", "--json"): (0, '[{"name":"dev","image":"ubuntu","state":"running","status":"Up 2 hours"}]'),
+        ("k8s", "status", "--json"): (0, '{"state":"running","context":"kiri","port":6443}'),
+        ("machine", "stop", "dev"): (0, ""),
+        ("k8s", "stop"): (0, ""),
+    })
+    for backend, name in [("kiri-machine", "dev"), ("kiri-k8s", "kiri")]:
+        lease(cli, "acquire", backend, name)
+        lease(cli, "release", backend, name)
+        age(backend, name)
+    fake("paseo", {("ls", "-g", "--json"): (0, '[{"id":"peer","status":"idle"}]')})
+    result = cli("reap", "--apply")
+    assert result.returncode == 1
+    assert "peer check required" in result.stdout
+    assert ["kiri", "machine", "stop", "dev"] in calls()
+    assert ["kiri", "k8s", "stop"] not in calls()
+    # The fake machine continues to appear running; its lease was consumed.
+    fake("paseo", {("ls", "-g", "--json"): (0, "[]")})
+    assert cli("reap", "--apply").returncode == 1
+    assert calls()[-1] == ["kiri", "k8s", "stop"]
+
+
+def test_unknown_opaque_workload_never_stops(host):
+    fake, cli, calls, _, _, age = host
+    fake("limactl", {("list", "--json"): (0, '{"name":"interactive","status":"Running"}')})
+    lease(cli, "acquire", "lima", "interactive")
+    age("lima", "interactive", "touched_at")
+    assert cli("reap", "--apply").returncode == 0
+    assert all(call[1] == "list" for call in calls())
+    assert cli("reap", "--grace", "599").returncode == 2
+
+
+@pytest.mark.parametrize("containers", ["[]", '[{"configuration":{"id":"held"},"status":{"state":"stopped"}}]'])
+def test_apple_system_requires_empty_all_containers_list(host, containers):
+    fake, cli, calls, _, root, _ = host
+    status = ("system", "status")
+    listing = ("list", "--all", "--format", "json")
+    stop = ("system", "stop")
+    replies = {status: (0, "apiserver is running"), listing: (0, "[]"), stop: (0, "")}
+    fake("container", replies)
+    assert cli("reap", "--apply").returncode == 0
+    idle = root / "vm-leases" / "idle.json"
+    records = json.loads(idle.read_text())
+    records["container-system/apiserver"]["since"] = time.time() - 901
+    idle.write_text(json.dumps(records))
+    fake("container", {**replies, listing: (0, containers)})
+    empty = containers == "[]"
+    assert cli("reap", "--apply").returncode == int(empty)
+    assert (["container", *stop] in calls()) == empty

@@ -1715,6 +1715,20 @@ platforms = ["mac", "linux"]
 notes = "Opt in on each fleet host after operator approval. On Linux use the systemd user backend."
 
 [[install.jobs]]
+name = "ade-vm-reaper"
+kind = "ade-sched"
+owner = "djbclark-ade"
+class = "hard"
+chosen = false
+label = "com.djbclark.ade-vm-reaper"
+plist = "config/launchd/com.djbclark.ade-vm-reaper.plist"
+schedule = "StartInterval 300"
+command = "bin/ade-vm-reaper reap --apply"
+set = ["__STATE__={home}/.local/state/djbclark-ade/vm-reaper-job"]
+platforms = ["mac", "linux"]
+notes = "Opt in per host after verifying backend inventory and lease coverage."
+
+[[install.jobs]]
 name = "ade-queue-age"
 kind = "ade-sched"
 owner = "djbclark-ade"
@@ -2082,3 +2096,6 @@ grow_alert = 2000       # a rise of this many tokens in any row (or the total) s
 # loading the global instructions a second time. A little headroom over the 10k default.
 [context_budget.budget."~"]
 memory = 12000
+
+[vm_reaper]
+grace_seconds = 900

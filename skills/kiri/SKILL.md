@@ -60,19 +60,24 @@ If `kiri doctor --json` shows the engine stopped, wake it cleanly with `kiri sta
    - Append `:4432` for HTTPS (or `:8180` for HTTP), e.g. `https://app.kiri.local:4432`, because `80`/`443` belong to Caddy.
 4. **Persistent Ubuntu/systemd Linux machines (`kiri machine`):**
    - Need an interactive Linux box with systemd or apt packages across sessions?
-   - `kiri machine create <name> --distro ubuntu`, `kiri machine shell <name>`, `kiri machine stop`, `kiri machine delete <name>`, `kiri machine list`. Stop idle machines when done!
+   - `kiri machine create <name> --distro ubuntu`, `kiri machine shell <name>`, `kiri machine stop`, `kiri machine delete <name>`, `kiri machine list`. Release the VM lease when done.
    - Wait: use [`../apple-container/SKILL.md`](../apple-container/SKILL.md) instead when you need strict per-container VM isolation or `--network none` gates, or [`../tart/SKILL.md`](../tart/SKILL.md) for macOS guests / Orchard.
 5. **Single-node k3s cluster (`kiri k8s`):** this is the machine's Kubernetes; see section E.
 6. **CVE scanning & USB passthrough:**
    - `kiri scan --json <image>` runs Grype vulnerability checks; `kiri usb list` / `attach` / `detach` passes USB devices into the Linux VM (beta).
 7. **Reclaim disk when bloated:** `kiri storage status` then `kiri storage reclaim` (only prune images/volumes owned by finished ephemeral tests; never nuke shared caches blindly).
 
+Lease before starting a Kiri machine or Kubernetes, touch during work, and release when done. The reaper stops it after
+15 min idle, subject to the cluster peer check. Use `ade-vm-reaper lease acquire --backend kiri-machine --name NAME`
+or `ade-vm-reaper lease acquire --backend kiri-k8s --name kiri`. Repeat with `touch` and `release`.
+The shared engine manages its own sleep. See the [lease examples](../../docs/vm-reaper.md).
+
 ## E. Kubernetes via `kiri k8s` (k3s)
 
 Kiri's built-in single-node k3s is the only Kubernetes on `bigmac` (operator, 2026-12-04: no separate k3s, kind, minikube or k3d install). Which tasks belong here and which go to CI or Tart: [`../vm-and-containers/SKILL.md`](../vm-and-containers/SKILL.md) section D.
 
 1. **One shared cluster, peer check first:** `bigmac` has one Kiri cluster and `kiri k8s status --json` names no owner. Before `kiri k8s stop`, `delete` or any `kiri k8s set …`, read `kiri k8s status --json`, list live agents (`paseo ls -g --json`) and ask any agent that may be using it (`paseo send`, standing order 10). `delete` destroys every peer's workloads and volumes: run it only on the operator's or the using peers' explicit yes.
-2. **Lifecycle:** `kiri k8s status [--json]` (2026-12-04: `not created`, k3s `v1.37.1-k3s1`); `kiri k8s start --use` creates or starts the cluster (about 20 s per the upstream README) and makes `kiri` the current kubectl context; after the item-1 check, `kiri k8s stop` when the work ends, so the control plane does not keep the shared Kiri VM awake.
+2. **Lifecycle:** `kiri k8s status [--json]` (2026-12-04: `not created`, k3s `v1.37.1-k3s1`); `kiri k8s start --use` creates or starts the cluster (about 20 s per the upstream README) and makes `kiri` the current kubectl context; release the cluster lease when the work ends. If the reaper is held by the peer check, follow item 1 before a manual `kiri k8s stop`.
 3. **Client:** `kubectl` and `helm` are not installed (only `docker` and `kiri` are in `~/.kiri/bin`); install the Homebrew formulae `kubernetes-cli` / `helm` when needed. Always name the context in scripts and briefs (`kubectl --context kiri`, `helm --kube-context kiri`; Helm has no `--context` flag), because `start --use` rewrites the current context and a peer may have switched it.
 4. **Ports (Caddy owns `80`/`443`):** the API server listens on `localhost:6443` by default (moved by `kiri k8s set --port N`). `6443` is claimed in `~/ops/site-public-djbclark/registry/ports.yml` as `kiri-k3s-api` (site-public-djbclark 3eb771e, 2026-12-05; `~/CLAUDE.md` item 34). Moving it with `--port N` needs a new claim there first; that file is outside this repo, so an agent here asks its lead or the operator to make the claim (standing order 11). Kiri's default k3s arguments include `--disable traefik` (Kiri 0.3.0 binary), so no ingress takes `80`/`443` by default. The risk is your own workloads: k3s ServiceLB publishes every LoadBalancer service, and any `hostPort`, on the Mac's `localhost`. Never give one port `80` or `443`. Use ports registered in `ports.yml`.
 5. **Needs operator approval (outward exposure, standing order 1(c)):** `kiri k8s set --lan on` (publishes the cluster to the LAN), any `--tls-san` naming a non-loopback host, and any `--k3s-arg` that widens binding or advertising (`--bind-address`, `--advertise-address`, `--node-external-ip`, `--node-ip`). Treat them like `kiri share`.

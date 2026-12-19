@@ -22,10 +22,14 @@ Canonical source: `skills/tart/SKILL.md` (linked globally by `bin/skill-everywhe
 
 1. **Pristine macOS OCI base (`macos-golden-gate-base`):**
    - Check `tart list` before any pull. `bigmac` keeps **one** pristine 38 GB macOS base cached: `ghcr.io/cirruslabs/macos-golden-gate-base:latest` (plus project goldens such as `state1-golden`).
-   - **Never boot or mutate a base/golden VM directly!** Always clone into an ephemeral name with `TART_NO_AUTO_PRUNE=1` so Tart's auto-prune does not evict the 38 GB cached base on disk pressure, and clean up ephemeral clones via a `trap`:
+   - **Never boot or mutate a base/golden VM directly!** Clone into an ephemeral name with `TART_NO_AUTO_PRUNE=1` so Tart's auto-prune does not evict the 38 GB cached base. Lease before start, touch during work, and release on exit. The reaper stops the guest after 15 min idle:
      ```sh
      TART_NO_AUTO_PRUNE=1 tart clone ghcr.io/cirruslabs/macos-golden-gate-base:latest my-work-vm
-     trap 'tart stop my-work-vm 2>/dev/null || true; tart delete my-work-vm 2>/dev/null || true' EXIT
+     VM_LEASE_OWNER="${PASEO_AGENT_ID:-local}-$$"
+     ade-vm-reaper lease acquire --backend tart --name my-work-vm --owner "$VM_LEASE_OWNER" || exit
+     trap 'ade-vm-reaper lease release --backend tart --name my-work-vm --owner "$VM_LEASE_OWNER"' EXIT
+     # During long work, refresh before the grace elapses:
+     # ade-vm-reaper lease touch --backend tart --name my-work-vm --owner "$VM_LEASE_OWNER"
      ```
    - Do not reuse another project's derived golden (for example `state1-golden`) as a generic scratch base — build derived goldens in `<name>.building` and promote atomically (see `~/src/tendcf/deploy/darwin/state1-vm/README.md`).
 2. **Apple's 2-macOS-VM limit:**
@@ -54,7 +58,7 @@ IP="$(tart ip --wait 60 my-work-vm)"
    - Guest `/private/tmp` is cleared at boot. Keep state that must survive a reboot or a cold clone in `/Users/Shared`.
    - `--dir=name:path` appears in a macOS guest at `/Volumes/My Shared Files/<name>`; quote the space. Homebrew 7 reads a local bottle path as a tap name unless `HOMEBREW_DEVELOPER=1`, and `tart exec -t` gives it a TTY, so set `HOMEBREW_NO_ASK=1` (an upgrade that adds a dependency otherwise waits at `[y/n]` until your timeout).
    - `tart exec` can hang while the guest agent starts; give each readiness probe a timeout and treat a timeout as not ready.
-   - Launch the driver detached on the host (`nohup … > log 2>&1 </dev/null &`) and wait on the log. A driver killed with its launching session runs its cleanup `trap`, deletes the VM and leaves no evidence.
+   - Launch the driver detached on the host (`nohup … > log 2>&1 </dev/null &`) and wait on the log. A driver killed with its launching session runs its lease-release `trap`.
 
 ## D. Orchard & `vmnet` / Tailscale coexistence on `bigmac`
 

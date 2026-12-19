@@ -19,6 +19,11 @@ description: >-
 
 Canonical source: `skills/vm-and-containers/SKILL.md` (linked globally by `bin/skill-everywhere`).
 
+Lease local guests before starting them and release when done. The reaper stops them after 15 min idle.
+Use `ade-vm-reaper lease acquire --backend podman --name NAME` before `podman machine start` or
+`ade-vm-reaper lease acquire --backend lima --name NAME` before `limactl start`. Repeat with `touch` and `release`.
+See [VM leases](../../docs/vm-reaper.md) for all backend names.
+
 ## A. Decision order (pick the lightest isolation that solves the task)
 
 1. **CI first for heavy builds and full test matrices:** see [`../ci-resources/SKILL.md`](../ci-resources/SKILL.md) and [`../../docs/ci-runners.md`](../../docs/ci-runners.md). Local focused test runs and local container/VM builds must still be gated through `load-watch ci decide <dir> local "<why>"` and `~/.local/bin/bgrun`.
@@ -74,7 +79,7 @@ Canonical source: `skills/vm-and-containers/SKILL.md` (linked globally by `bin/s
 Kiri already ships k3s (`kiri k8s`, k3s `v1.37.1-k3s1` per `kiri k8s status` on 2026-12-04). **Never install a second Kubernetes on `bigmac`**: no standalone k3s, kind, minikube, k3d, Colima, OrbStack or Docker Desktop. Every Kubernetes-shaped task picks a row below.
 
 1. **No Kubernetes API needed -> plain `docker` / `docker compose` on Kiri.** A Compose stack, a one-off container or an image build does not need a cluster; a k3s control plane only adds load to the shared VM (the [k3s requirements](https://docs.k3s.io/installation/requirements) size a server at 2 cores / 2 GB minimum, a sizing floor rather than measured use).
-2. **Needs the Kubernetes API locally, trusted code -> `kiri k8s` (default).** Use it for `kubectl apply` of manifests, Helm charts, kustomize overlays, operators/CRDs and controller development, and for testing a project's own deploy path. Procedure and traps: [`../kiri/SKILL.md`](../kiri/SKILL.md) section E. It is single node only and shares the Kiri VM (2 vCPU / 8 GiB, `kiri engine status --json` on 2026-12-04) with every `docker` workload, so stop it when done.
+2. **Needs the Kubernetes API locally, trusted code -> `kiri k8s` (default).** Use it for `kubectl apply` of manifests, Helm charts, kustomize overlays, operators/CRDs and controller development, and for testing a project's own deploy path. Procedure and traps: [`../kiri/SKILL.md`](../kiri/SKILL.md) section E. It is single node only and shares the Kiri VM (2 vCPU / 8 GiB, `kiri engine status --json` on 2026-12-04) with every `docker` workload, so release its lease when done.
 3. **Version matrices, multi-node, conformance, CNI/NetworkPolicy behaviour beyond k3s defaults, or anything CI must gate -> CI with kind.** kind is the standard CI cluster (`helm/kind-action` on GitHub Actions); it is CI-only here, never installed on the Mac. Heavy cluster tests follow item A.1 (CI first).
 4. **Multi-node or HA k3s experiments, or a cluster that must survive a Kiri restart -> a disposable Tart Linux VM ([`../tart/SKILL.md`](../tart/SKILL.md)) running upstream k3s inside the guest.** That is a guest install, not a `bigmac` install, and it follows Tart's bridge-ordering rules (section C.2).
 5. **Untrusted manifests, Helm charts or operators (outside PRs, third-party charts with hooks or privileged pods) -> CI or a disposable Tart VM, never `kiri k8s`.** The cluster lives in Kiri's shared VM, which relays host loopback (see the `kiri` skill, rule B.3), so the same rule as for untrusted Compose applies.

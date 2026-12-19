@@ -29,6 +29,10 @@ Canonical source: `skills/try-omarchy/SKILL.md` (linked globally by `bin/skill-e
    - If the probe exits `1` (stopped, not installed, or SSH port forward not enabled), **fall back cleanly** to GitHub CI (`ubuntu-24.04-arm` / `ubuntu-latest`), [`../kiri/SKILL.md`](../kiri/SKILL.md), [`../apple-container/SKILL.md`](../apple-container/SKILL.md), or [`../tart/SKILL.md`](../tart/SKILL.md). A stopped Try Omarchy VM is never a test failure.
 3. **Never use Try Omarchy for untrusted code:** Because it bridges host clipboard, optional shared folders, Touch ID, and `10.0.2.2` host access, route untrusted PRs, third-party Dockerfiles/Compose stacks, and external builds to **CI**, **`apple-container --network none`**, or a disposable **`tart`** VM.
 
+For a dedicated session, use `ade-vm-reaper lease acquire --backend try-omarchy --name "Try Omarchy"` before opening
+the app, touch during use, and repeat with `release` when done. Load-watch reports it after 15 min idle. Use the GUI
+shutdown control after the grace if the VM is still running. See [VM leases](../../docs/vm-reaper.md).
+
 ## C. One-time setup for opportunistic SSH testing
 
 1. Open `/Applications/Try Omarchy.app`, finish Omarchy's first-boot setup (downloads the ~3 GB `aarch64` edge image on first launch).

@@ -3090,7 +3090,20 @@ def not_cpu(use, span, ncpu):
             (": " + ", ".join(f"{n}x {c}" for c, n in top) if top else ""))
 
 
+def vm_idle_offenders():
+    """Probe only on explicit status, outside the sampling/admission loop."""
+    try:
+        from ade_vm_reaper import OVERDUE, grace_seconds, inspect, state_root
+
+        rows, _, _ = inspect(state_root(), grace_seconds())
+    except (ImportError, OSError, ValueError, KeyError, TypeError):
+        return []
+    return [{key: row[key] for key in ("backend", "name", "verdict", "idle_seconds", "hold")}
+            for row in rows if row["verdict"] in OVERDUE]
+
+
 def cmd_status(a):
+    offenders = vm_idle_offenders()
     st = load_state()
     ncpu = os.cpu_count() or 1
     power = power_probe(ncpu, persist=False)
@@ -3126,6 +3139,8 @@ def cmd_status(a):
             k: stamp(v + {'mds': MDS_COOLDOWN_S}.get(k, WATCHER_NOCPU_S if k.endswith('-watcher') else COOLDOWN_S))
             for k, v in st.get("cooldown", {}).items()
         }
+        if offenders:
+            rec["vm_idle_offenders"] = offenders
         print(json.dumps(rec))
         return 0
     rec_note = (f" ({power['recommended_cores']} recommended, mask {power['recommended_mask']}/{power['full_mask']})"
@@ -3139,6 +3154,9 @@ def cmd_status(a):
         print(f"  {secs / span if span else 0:5.2f} cores  pid {pid}  {cmd[:110]}")
     if vm:
         print(f"  {vm_description(vm)} (last sample)")
+    for row in offenders:
+        hold = f" ({row['hold']})" if row["hold"] else ""
+        print(f"  VM {row['backend']} {row['name']}: {row['verdict']} {row['idle_seconds']}s{hold}")
     if st.get("churn_pages_s") is not None:
         print(f"  compressor churn {st['churn_pages_s'] / 1000:.0f}k pages/s (alert line {CHURN_ALERT_PAGES_S / 1000:g}k, "
               f"admit limit {ADMIT_CHURN_PAGES_S / 1000:g}k)"
