@@ -8,6 +8,7 @@ import json
 import os
 import posixpath
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -26,6 +27,8 @@ REGISTRY_ID = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*/[a-z0-9]+(?:-[a-z0-9]+)*")
 NPM_PACKAGE = re.compile(r"(?:@[a-z0-9._-]+/)?[a-z0-9][a-z0-9._-]*", re.I)
 EXPECTED = ("source", "url", "ref", "path", "enabled")
 COORD_PATH = "~/.local/share/djbclark-ade/coord/current/plugins/ade-coord"
+SETTINGS_VERSION = 1
+SCALAR = (bool, int, float, str)
 
 
 def load_manifest(raw: bytes) -> list[dict]:
@@ -63,7 +66,30 @@ def load_manifest(raw: bytes) -> list[dict]:
         ):
             raise ValueError(f"{pid}: invalid verify or state marker")
         validate_source(row)
+        validate_settings(row)
     return rows
+
+
+def validate_settings(row: dict) -> None:
+    """Check the optional ``[plugin.settings.<id>]`` tables (declared plugin settings)."""
+    pid = row["id"]
+    settings = row.get("settings")
+    if settings is None:
+        return
+    if not isinstance(settings, dict) or not settings:
+        raise ValueError(f"{pid}: settings must be a non-empty table of tables")
+    if not row["enabled"]:
+        raise ValueError(f"{pid}: settings require an enabled plugin")
+    for sid, values in settings.items():
+        if not NAME.fullmatch(sid):
+            raise ValueError(f"{pid}: invalid settings id {sid!r}")
+        if not isinstance(values, dict) or not values:
+            raise ValueError(f"{pid}: settings {sid} must be a non-empty table")
+        for key, value in values.items():
+            if not key or not isinstance(value, SCALAR):
+                raise ValueError(f"{pid}: settings {sid}.{key}: expected a boolean, number or string")
+            if isinstance(value, str) and value.startswith("~") and value != "~" and not value.startswith("~/"):
+                raise ValueError(f"{pid}: settings {sid}.{key}: only ~ and ~/ expand")
 
 
 def protected_plugin(row: dict) -> bool:
@@ -425,7 +451,9 @@ def assess(plugin: dict, expected: dict, actual: dict, pin_capable: bool) -> tup
     return "ok", ""
 
 
-def inventory(manifest: list[dict], current: dict, host: str, pin_capable: bool) -> list[dict]:
+def inventory(
+    manifest: list[dict], current: dict, host: str, pin_capable: bool, home: Path | None = None,
+) -> list[dict]:
     outcomes = []
     for plugin in manifest:
         pid = plugin["id"]
@@ -438,11 +466,24 @@ def inventory(manifest: list[dict], current: dict, host: str, pin_capable: bool)
         state, detail = assess(plugin, expected, actual, pin_capable) if in_scope else ("ok", "outside host scope")
         if in_scope and expected["enabled"] and expected["pin"] and not pin_capable:
             detail = f"{detail}; pin_unsupported" if detail else "pin_unsupported"
-        outcomes.append({
+        outcome = {
             "id": pid, "kind": plugin["kind"], "in_scope": in_scope,
             "expected": expected, "actual": public_actual(actual),
             "state": state, "action": "none", "detail": detail,
-        })
+        }
+        if in_scope and plugin.get("settings"):
+            declared = expand_settings(plugin["settings"])
+            outcome["settings"] = declared
+            if state == "ok" and home is not None:
+                try:
+                    drift = settings_drift(home, plugin)
+                except ValueError as exc:
+                    drift = [str(exc)]
+                    outcome["settings_error"] = str(exc)
+                if drift:
+                    outcome["state"] = "settings_drift"
+                    outcome["detail"] = "settings differ: " + ", ".join(drift)
+        outcomes.append(outcome)
     declared = {p["id"] for p in manifest}
     for pid in sorted(current.keys() - declared):
         actual = current[pid]
@@ -457,9 +498,135 @@ def inventory(manifest: list[dict], current: dict, host: str, pin_capable: bool)
     return outcomes
 
 
+def settings_path(home: Path, pid: str, sid: str) -> Path:
+    return home / "plugin-settings" / pid / f"{sid}.json"
+
+
+def expand_settings(settings: dict) -> dict:
+    """Return the declared settings with ``~`` expanded to the absolute home."""
+    expanded = {}
+    for sid, values in settings.items():
+        expanded[sid] = {}
+        for key, value in values.items():
+            if isinstance(value, str) and (value == "~" or value.startswith("~/")):
+                value = str(Path(value).expanduser())
+                if not os.path.isabs(value):
+                    raise ValueError(f"settings {sid}.{key}: home directory is not absolute")
+            expanded[sid][key] = value
+    return expanded
+
+
+def same_value(left: object, right: object) -> bool:
+    return type(left) is type(right) and left == right
+
+
+def read_envelope(path: Path) -> dict:
+    """Read a plugin settings envelope; a missing file is an empty one."""
+    if path.is_symlink():
+        raise ValueError(f"{path.name}: refusing a symlinked settings file")
+    try:
+        envelope = json.loads(path.read_text())
+    except FileNotFoundError:
+        return {"version": SETTINGS_VERSION, "values": {}}
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"{path.name}: unreadable settings ({type(exc).__name__})") from exc
+    if not isinstance(envelope, dict) or type(envelope.get("version")) is not int:
+        raise ValueError(f"{path.name}: unrecognized settings envelope")
+    if envelope["version"] != SETTINGS_VERSION:
+        raise ValueError(f"{path.name}: unsupported settings version {envelope['version']}")
+    if not isinstance(envelope.get("values"), dict):
+        raise ValueError(f"{path.name}: unrecognized settings envelope")
+    return envelope
+
+
+def settings_drift(home: Path, plugin: dict) -> list[str]:
+    """Names of declared keys whose saved value differs; raises ValueError if unreadable."""
+    drift = []
+    for sid, values in expand_settings(plugin["settings"]).items():
+        current = read_envelope(settings_path(home, plugin["id"], sid))["values"]
+        drift.extend(
+            f"{sid}.{key}" for key, value in values.items()
+            if key not in current or not same_value(current[key], value)
+        )
+    return drift
+
+
+def write_json_private(path: Path, data: dict) -> None:
+    ensure_private_parent(path)
+    descriptor, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    temp = Path(name)
+    try:
+        with os.fdopen(descriptor, "w") as handle:
+            os.fchmod(handle.fileno(), 0o600)
+            json.dump(data, handle)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def apply_settings(home: Path, plugin: dict) -> list[str]:
+    """Merge only the declared keys into each settings envelope (atomic, 0600)."""
+    pending = []
+    for sid, values in expand_settings(plugin["settings"]).items():
+        path = settings_path(home, plugin["id"], sid)
+        envelope = read_envelope(path)  # validates every file before any write
+        if all(k in envelope["values"] and same_value(envelope["values"][k], v) for k, v in values.items()):
+            continue
+        pending.append((path, {**envelope, "values": {**envelope["values"], **values}}))
+    for path, envelope in pending:
+        write_json_private(path, envelope)
+    return [path.name for path, _ in pending]
+
+
+def backup_settings(home: Path, pid: str) -> Path | None:
+    """Copy plugin-settings/<pid> to a private temp dir before `plugin remove` deletes it."""
+    source = home / "plugin-settings" / pid
+    if not (source.exists() or source.is_symlink()):
+        return None
+    if source.is_symlink() or not source.is_dir():
+        raise ValueError(f"{pid}: plugin settings are not a directory")
+    backup = Path(tempfile.mkdtemp(prefix=f"ade-plugin-settings-{pid}-"))
+    try:
+        backup.chmod(0o700)
+        shutil.copytree(source, backup / pid, symlinks=True)
+    except BaseException:
+        shutil.rmtree(backup, ignore_errors=True)
+        raise
+    return backup
+
+
+def restore_settings(home: Path, pid: str, backup: Path) -> None:
+    """Put a backup back atomically (staged beside the target, files renamed into place)."""
+    source = backup / pid
+    target = home / "plugin-settings" / pid
+    ensure_private_parent(target)
+    stage = Path(tempfile.mkdtemp(dir=target.parent, prefix=f".{pid}.restore-"))
+    try:
+        shutil.copytree(source, stage, symlinks=True, dirs_exist_ok=True)
+        if not (target.exists() or target.is_symlink()):
+            os.replace(stage, target)
+        else:
+            for item in sorted(stage.rglob("*")):
+                destination = target / item.relative_to(stage)
+                if item.is_dir() and not item.is_symlink():
+                    destination.mkdir(mode=0o700, exist_ok=True)
+                else:
+                    os.replace(item, destination)
+        for item in source.rglob("*"):
+            if item.is_file() and not item.is_symlink():
+                restored = target / item.relative_to(source)
+                if restored.read_bytes() != item.read_bytes():
+                    raise OSError(f"restored file differs: {item.relative_to(source)}")
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+
+
 def plan(plugin: dict, row: dict, pin_capable: bool) -> tuple[str, list[list[str]]]:
     pid, state, expected = row["id"], row["state"], row["expected"]
-    if state == "ok" or not plugin:
+    if state in ("ok", "settings_drift") or not plugin:
         return "none", []
     if not expected["enabled"]:
         if state == "upstream_binding" and row["actual"]["installed"]:
@@ -513,12 +680,103 @@ def apply_pin_guards(receipt: dict, guards: dict) -> None:
             )
 
 
+def run_commands(
+    home: Path, row: dict, action: str, commands: list[list[str]], receipt: dict,
+) -> str:
+    """Run one plan; a migration backs up plugin settings before `remove` and restores after `install`.
+
+    Returns a detail note. On failure it restores the settings too (the plugin is gone either
+    way, so a retry's plain install finds them), and raises RuntimeError naming the failed step.
+    A restore that fails keeps the backup and names its path.
+    """
+    pid = row["id"]
+    backup = None
+    restored = False
+    step = "plan"
+    try:
+        for command in commands:
+            step = command[0]
+            if action == "migrated" and step == "remove":
+                step = "settings backup"
+                # Paseo's remove deletes plugin-settings/<id>; fail closed before it runs.
+                backup = backup_settings(home, pid)
+                step = "remove"
+            cli(home, *command)
+            if step == "install" and "--pin" in command[:-2]:
+                receipt["pin_migrations_unconfirmed"][pid] = row["expected"]
+            if step == "install" and backup is not None:
+                step = "settings restore"
+                restore_settings(home, pid, backup)
+                restored = True
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        message = f"{step} failed: {exc}"
+        if backup is not None and not restored and step == "settings restore":
+            message += f"; backup kept at {backup}"
+        elif backup is not None and not restored:
+            try:
+                restore_settings(home, pid, backup)
+                restored = True
+                message += "; plugin settings restored"
+            except (OSError, ValueError, shutil.Error) as restore_exc:
+                message += f"; settings restore failed: {restore_exc}; backup kept at {backup}"
+        raise RuntimeError(message) from exc
+    finally:
+        if backup is not None and restored:
+            shutil.rmtree(backup, ignore_errors=True)
+    return "plugin settings preserved" if backup is not None else ""
+
+
+def reconcile_settings(
+    manifest: list[dict], receipt: dict, home: Path, dry_run: bool,
+    attempted: list[dict], actions: dict,
+) -> None:
+    """Merge declared plugin settings into installed plugins (no restart needed)."""
+    declared = {p["id"]: p for p in manifest if p.get("settings")}
+    for row in receipt["plugins"]:
+        plugin = declared.get(row["id"])
+        if not plugin or not row["in_scope"] or not row["expected"]["enabled"]:
+            continue
+        if row["action"] in ("failed", "skipped_dry_run") or plugin.get("verify"):
+            continue
+        if not (row["actual"]["installed"] or row["action"] in ("installed", "migrated")):
+            continue
+        try:
+            drift = settings_drift(home, plugin)
+        except ValueError as exc:
+            drift = [str(exc)]
+        if not drift:
+            continue
+        if dry_run:
+            row["action"] = "skipped_dry_run"
+            row["detail"] = "; ".join(filter(None, (row["detail"], "would apply settings: " + ", ".join(drift))))
+            continue
+        attempt = {"id": row["id"], "action": "settings_applied", "detail": ""}
+        try:
+            written = apply_settings(home, plugin)
+        except (OSError, ValueError) as exc:
+            detail = f"settings failed: {exc}"
+            actions[row["id"]] = ("failed", detail)
+            row.update(action="failed", detail=detail)
+            attempt.update(action="failed", detail=detail)
+            attempted.append(attempt)
+            continue
+        note = "settings applied: " + ", ".join(written)
+        done, earlier = actions.get(row["id"], ("settings_applied", ""))
+        if done == "none":
+            done = "settings_applied"
+        actions[row["id"]] = (done, "; ".join(filter(None, (earlier, note))))
+        row["action"] = done
+        attempt["detail"] = note
+        attempted.append(attempt)
+
+
 def reconcile(
     manifest: list[dict], receipt: dict, home: Path, dry_run: bool, attempted: list[dict],
 ) -> None:
     declared = {p["id"]: p for p in manifest}
     actions = {}
     pin_capable = receipt["pin_capable"]
+    failed = False
     for row in receipt["plugins"]:
         action, commands = plan(declared.get(row["id"], {}), row, pin_capable)
         if not commands:
@@ -534,6 +792,8 @@ def reconcile(
         if dry_run:
             row["action"] = "skipped_dry_run"
             row["detail"] += f"; would be {action}"
+            if action == "migrated" and (home / "plugin-settings" / row["id"]).is_dir():
+                row["detail"] += " (plugin settings would be preserved)"
             continue
         if not receipt["restart_required"]:
             receipt["restart_required"] = True
@@ -541,21 +801,22 @@ def reconcile(
         attempt = {"id": row["id"], "action": action, "detail": ""}
         attempted.append(attempt)
         try:
-            for command in commands:
-                cli(home, *command)
-                if command[0] == "install" and "--pin" in command[:-2]:
-                    receipt["pin_migrations_unconfirmed"][row["id"]] = row["expected"]
-            actions[row["id"]] = (action, "")
+            detail = run_commands(home, row, action, commands, receipt)
+            actions[row["id"]] = (action, detail)
             row["action"] = action
+            attempt["detail"] = detail
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
-            detail = f"{command[0]} failed: {exc}"
+            detail = str(exc)
             actions[row["id"]] = ("failed", detail)
             row.update(action="failed", detail=detail)
             attempt.update(action="failed", detail=detail)
             # Do not let a partial migration trigger more removals.
+            failed = True
             break
+    if not failed:
+        reconcile_settings(manifest, receipt, home, dry_run, attempted, actions)
     if attempted:
-        fresh = inventory(manifest, snapshot(home), receipt["host"], pin_capable)
+        fresh = inventory(manifest, snapshot(home), receipt["host"], pin_capable, home)
         for row in fresh:
             if row["id"] in actions:
                 action, detail = actions[row["id"]]
@@ -686,7 +947,7 @@ def run_host(
             since = parse_timestamp(receipt["restart_required_since"])
             if started_at and since and started_at > since:
                 clear_restart(receipt)
-            receipt["plugins"] = inventory(manifest, snapshot(home), receipt["host"], receipt["pin_capable"])
+            receipt["plugins"] = inventory(manifest, snapshot(home), receipt["host"], receipt["pin_capable"], home)
             for row in receipt["plugins"]:
                 if guards.get(row["id"]) != row["expected"]:
                     guards.pop(row["id"], None)

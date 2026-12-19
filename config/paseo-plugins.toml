@@ -92,6 +92,12 @@ path = "."
 fork = true
 enabled = true
 
+# Turn reference IDs (frdminc/better-paseo) are owned by Paseo only when this is saved on every host
+# (claude/hooks/ref_integrity_gate.py paseo_owns_turn_ref). `~` expands to the host's absolute home.
+[plugin.settings.presentation]
+turnReferences = true
+turnReferencesDir = "~/.local/state/djbclark-ade/refs"
+
 [[plugin]]
 id = "dann-workspace-accent"
 kind = "owned"

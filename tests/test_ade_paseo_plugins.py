@@ -14,6 +14,7 @@ REF = "1" * 40
 FAKE_PASEO = r'''
 import json
 import os
+import shutil
 import sys
 from pathlib import Path
 
@@ -73,6 +74,8 @@ if action == "install":
 elif action == "remove":
     del plugins[args[0]]
     sources.pop(args[0], None)
+    # Paseo's `plugin remove` deletes the plugin's saved settings too.
+    shutil.rmtree(home / "plugin-settings" / args[0], ignore_errors=True)
 elif action in ("enable", "disable"):
     plugins[args[0]]["enabled"] = action == "enable"
 else:
@@ -80,6 +83,12 @@ else:
 
 config_path.write_text(json.dumps(config))
 sources_path.write_text(json.dumps(sources))
+if action == "install" and (home / "install-creates-settings").exists():
+    (home / "plugin-settings" / args[1]).mkdir(parents=True)
+    (home / "plugin-settings" / args[1] / "default.json").write_text("{}")
+if action == "install" and (home / "block-settings-restore").exists():
+    (home / "plugin-settings").mkdir(exist_ok=True)
+    (home / "plugin-settings" / args[1]).write_text("not a directory")
 if action == "install" and (home / "fail-receipt-after-install").exists():
     target = Path.home() / ".local/state/djbclark-ade/paseo-plugins/receipt-vps-hub.reconcile.json"
     target.mkdir()
@@ -544,3 +553,329 @@ def test_off_protected_plugin_with_forbidden_binding_is_removed(fleet, enabled):
     ]
     assert run(fleet, "verify")[0] == 0
     assert run(fleet, "check")[0] == 0
+
+
+# --- plugin settings: preservation across migration and declared settings ---------------------
+
+sys.path.insert(0, str(ROOT / "bin"))
+import ade_paseo_plugins  # noqa: E402
+
+DECLARED = '''[plugin.settings.presentation]
+turnReferences = true
+turnReferencesDir = "~/.local/state/djbclark-ade/refs"
+'''
+
+
+def declare(fleet, extra=DECLARED):
+    """Add the declared settings table to the `example` plugin of the fleet manifest."""
+    _, _, manifest, _ = fleet
+    text = manifest.read_text()
+    assert text.count("enabled = true\n") >= 1
+    manifest.write_text(text.replace("enabled = true\n", "enabled = true\n" + extra, 1))
+
+
+def converge(fleet):
+    """Make `example` match the manifest and `off` stay off, with no Paseo call needed."""
+    _, paseo_home, _, _ = fleet
+    config = json.loads((paseo_home / "config.json").read_text())
+    config["plugins"]["example"] = {"enabled": True, "path": "/managed/example", "commit": REF}
+    config["plugins"]["off"]["enabled"] = False
+    (paseo_home / "config.json").write_text(json.dumps(config))
+    (paseo_home / "plugins/sources.json").write_text(json.dumps({
+        "example": {"kind": "git", "remote": REMOTE},
+    }))
+
+
+def example_row(receipt):
+    return next(row for row in receipt["plugins"] if row["id"] == "example")
+
+
+def saved_settings(fleet, name="presentation"):
+    _, paseo_home, _, _ = fleet
+    return json.loads((paseo_home / "plugin-settings/example" / f"{name}.json").read_text())
+
+
+def seed_settings(fleet, values, name="presentation", mode=0o600, **envelope):
+    _, paseo_home, _, _ = fleet
+    directory = paseo_home / "plugin-settings/example"
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"{name}.json"
+    path.write_text(json.dumps({"version": 1, "values": values, **envelope}))
+    path.chmod(mode)
+    return path
+
+
+def mode_of(path):
+    return path.stat().st_mode & 0o777
+
+
+def calls_of(paseo_home):
+    path = paseo_home / "calls"
+    return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+@pytest.fixture
+def private_tmp(fleet, tmp_path):
+    scratch = tmp_path / "scratch-tmp"
+    scratch.mkdir()
+    fleet[3]["TMPDIR"] = str(scratch)
+    return scratch
+
+
+def test_migration_preserves_plugin_settings(fleet, private_tmp):
+    _, paseo_home, _, _ = fleet
+    path = seed_settings(fleet, {"accent": "host", "codeFontSize": None})
+    (paseo_home / "plugin-settings/example/notes.txt").write_text("keep me")
+    code, receipt = run(fleet, "reconcile")
+    assert code == 0
+    row = example_row(receipt)
+    assert row["action"] == "migrated" and "plugin settings preserved" in row["detail"]
+    assert ["remove", "example"] in calls_of(paseo_home)
+    assert json.loads(path.read_text()) == {"version": 1, "values": {"accent": "host", "codeFontSize": None}}
+    assert mode_of(path) == 0o600
+    assert (paseo_home / "plugin-settings/example/notes.txt").read_text() == "keep me"
+    assert list(private_tmp.iterdir()) == []  # the backup is deleted once restored
+    assert not any(p.name.startswith(".example") for p in (paseo_home / "plugin-settings").iterdir())
+
+
+def test_migration_restore_merges_into_a_dir_the_install_created(fleet, private_tmp):
+    _, paseo_home, _, _ = fleet
+    (paseo_home / "install-creates-settings").touch()
+    path = seed_settings(fleet, {"accent": "host"})
+    code, receipt = run(fleet, "reconcile")
+    assert code == 0 and example_row(receipt)["action"] == "migrated"
+    assert json.loads(path.read_text())["values"] == {"accent": "host"}
+    assert (path.parent / "default.json").read_text() == "{}"
+    assert mode_of(path) == 0o600
+
+
+def test_migration_without_saved_settings_makes_no_backup(fleet, private_tmp):
+    _, paseo_home, _, _ = fleet
+    code, receipt = run(fleet, "reconcile")
+    assert code == 0 and example_row(receipt)["detail"] == "pin_unsupported"
+    assert not (paseo_home / "plugin-settings").exists() and list(private_tmp.iterdir()) == []
+
+
+def test_failed_install_restores_settings_and_a_retry_keeps_them(fleet, private_tmp):
+    _, paseo_home, _, _ = fleet
+    path = seed_settings(fleet, {"accent": "host"})
+    (paseo_home / "fail-install").touch()
+    code, receipt = run(fleet, "reconcile")
+    assert code == 4
+    row = example_row(receipt)
+    assert row["action"] == "failed" and "install failed" in row["detail"]
+    assert "plugin settings restored" in row["detail"]
+    assert json.loads(path.read_text())["values"] == {"accent": "host"}
+    assert list(private_tmp.iterdir()) == []
+    (paseo_home / "fail-install").unlink()
+    code, receipt = run(fleet, "reconcile")
+    assert code == 0 and example_row(receipt)["action"] == "installed"
+    assert json.loads(path.read_text())["values"] == {"accent": "host"}
+
+
+def test_failed_restore_fails_closed_and_keeps_the_backup(fleet, private_tmp):
+    _, paseo_home, _, _ = fleet
+    seed_settings(fleet, {"accent": "host"})
+    (paseo_home / "block-settings-restore").touch()
+    code, receipt = run(fleet, "reconcile")
+    assert code == 4
+    row = example_row(receipt)
+    assert row["action"] == "failed" and "settings restore failed" in row["detail"]
+    kept = [p for p in private_tmp.iterdir()]
+    assert len(kept) == 1 and f"backup kept at {kept[0]}" in row["detail"]
+    assert mode_of(kept[0]) == 0o700
+    saved = json.loads((kept[0] / "example/presentation.json").read_text())
+    assert saved["values"] == {"accent": "host"}
+
+
+def test_failed_backup_never_removes_the_plugin(fleet, private_tmp):
+    _, paseo_home, _, _ = fleet
+    real = paseo_home / "elsewhere"
+    real.mkdir()
+    (paseo_home / "plugin-settings").mkdir()
+    (paseo_home / "plugin-settings/example").symlink_to(real)
+    code, receipt = run(fleet, "reconcile")
+    assert code == 4
+    row = example_row(receipt)
+    assert row["action"] == "failed" and "settings backup failed" in row["detail"]
+    assert calls_of(paseo_home) == []
+    assert list(private_tmp.iterdir()) == []
+
+
+def test_dry_run_migration_touches_no_settings(fleet, private_tmp):
+    _, paseo_home, _, _ = fleet
+    path = seed_settings(fleet, {"accent": "host"})
+    before = path.read_bytes()
+    code, receipt = run(fleet, "reconcile", "--dry-run")
+    assert code == 1 and not receipt["restart_required"]
+    row = example_row(receipt)
+    assert row["action"] == "skipped_dry_run" and "plugin settings would be preserved" in row["detail"]
+    assert path.read_bytes() == before and calls_of(paseo_home) == []
+    assert list(private_tmp.iterdir()) == []
+
+
+def test_declared_settings_drift_and_dry_run_write_nothing(fleet):
+    _, paseo_home, _, _ = fleet
+    converge(fleet)
+    assert run(fleet, "verify")[0] == 0
+    declare(fleet)
+    code, receipt = run(fleet, "verify")
+    row = example_row(receipt)
+    assert code == 1 and row["state"] == "settings_drift"
+    assert "presentation.turnReferences" in row["detail"] and "presentation.turnReferencesDir" in row["detail"]
+    code, receipt = run(fleet, "reconcile", "--dry-run")
+    row = example_row(receipt)
+    assert code == 1 and row["action"] == "skipped_dry_run" and "would apply settings" in row["detail"]
+    assert not receipt["restart_required"]
+    assert not (paseo_home / "plugin-settings").exists() and calls_of(paseo_home) == []
+
+
+def test_reconcile_creates_settings_expanded_private_and_needs_no_restart(fleet):
+    home, paseo_home, _, _ = fleet
+    converge(fleet)
+    declare(fleet)
+    code, receipt = run(fleet, "reconcile")
+    row = example_row(receipt)
+    assert code == 0 and row["state"] == "ok" and row["action"] == "settings_applied"
+    assert not receipt["restart_required"] and receipt["mutation_summary"][0]["action"] == "settings_applied"
+    assert calls_of(paseo_home) == []
+    refs = str(home / ".local/state/djbclark-ade/refs")
+    assert os.path.isabs(refs)
+    assert row["settings"] == {"presentation": {"turnReferences": True, "turnReferencesDir": refs}}
+    path = paseo_home / "plugin-settings/example/presentation.json"
+    assert json.loads(path.read_text()) == {
+        "version": 1, "values": {"turnReferences": True, "turnReferencesDir": refs},
+    }
+    assert mode_of(path) == 0o600 and mode_of(path.parent) == 0o700
+    assert run(fleet, "verify")[0] == 0
+    before = path.read_bytes()
+    code, receipt = run(fleet, "reconcile")
+    assert code == 0 and example_row(receipt)["action"] == "none" and path.read_bytes() == before
+
+
+def test_reconcile_settings_merge_keeps_other_values_and_tightens_mode(fleet):
+    home, _, _, _ = fleet
+    converge(fleet)
+    declare(fleet)
+    path = seed_settings(
+        fleet, {"turnReferences": False, "turnReferencesDir": "/elsewhere", "accent": "host", "size": None},
+        mode=0o644, note="kept",
+    )
+    code, receipt = run(fleet, "reconcile")
+    assert code == 0 and example_row(receipt)["action"] == "settings_applied"
+    saved = json.loads(path.read_text())
+    assert saved["note"] == "kept" and saved["version"] == 1
+    assert saved["values"] == {
+        "turnReferences": True, "accent": "host", "size": None,
+        "turnReferencesDir": str(home / ".local/state/djbclark-ade/refs"),
+    }
+    assert mode_of(path) == 0o600
+    assert [p.name for p in path.parent.iterdir()] == ["presentation.json"]
+
+
+def test_settings_comparison_is_type_strict(fleet):
+    converge(fleet)
+    declare(fleet, "[plugin.settings.presentation]\nturnReferences = true\n")
+    seed_settings(fleet, {"turnReferences": 1})
+    code, receipt = run(fleet, "verify")
+    assert code == 1 and example_row(receipt)["state"] == "settings_drift"
+    assert run(fleet, "reconcile")[0] == 0
+    assert saved_settings(fleet)["values"]["turnReferences"] is True
+
+
+@pytest.mark.parametrize("content", [
+    json.dumps({"version": 2, "values": {}}), json.dumps({"values": {}}), json.dumps([]),
+    json.dumps({"version": 1, "values": []}), "{",
+])
+def test_unknown_or_unreadable_settings_are_refused(fleet, content):
+    _, paseo_home, _, _ = fleet
+    converge(fleet)
+    declare(fleet)
+    path = paseo_home / "plugin-settings/example/presentation.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(content)
+    code, receipt = run(fleet, "verify")
+    assert code == 1 and example_row(receipt)["state"] == "settings_drift"
+    code, receipt = run(fleet, "reconcile")
+    row = example_row(receipt)
+    assert code == 4 and row["action"] == "failed" and "settings failed" in row["detail"]
+    assert path.read_text() == content
+    assert [p.name for p in path.parent.iterdir()] == ["presentation.json"]
+
+
+def test_refused_envelope_writes_none_of_the_declared_files(fleet):
+    _, paseo_home, _, _ = fleet
+    converge(fleet)
+    declare(fleet, DECLARED + "[plugin.settings.other]\nflag = true\n")
+    seed_settings(fleet, {}, name="other", version=2)
+    assert run(fleet, "reconcile")[0] == 4
+    assert not (paseo_home / "plugin-settings/example/presentation.json").exists()
+
+
+def test_migration_restores_then_applies_declared_settings(fleet, private_tmp):
+    _, paseo_home, _, _ = fleet
+    declare(fleet)
+    seed_settings(fleet, {"accent": "host", "turnReferences": False})
+    code, receipt = run(fleet, "reconcile")
+    row = example_row(receipt)
+    assert code == 0 and row["action"] == "migrated" and row["state"] == "ok"
+    assert "plugin settings preserved" in row["detail"] and "settings applied" in row["detail"]
+    values = saved_settings(fleet)["values"]
+    assert values["accent"] == "host" and values["turnReferences"] is True
+    assert os.path.isabs(values["turnReferencesDir"])
+    assert list(private_tmp.iterdir()) == []
+
+
+def test_settings_are_not_applied_to_a_plugin_that_failed_to_install(fleet):
+    _, paseo_home, _, _ = fleet
+    declare(fleet)
+    (paseo_home / "fail-install").touch()
+    code, receipt = run(fleet, "reconcile")
+    assert code == 4 and example_row(receipt)["action"] == "failed"
+    assert not (paseo_home / "plugin-settings").exists()
+
+
+def test_settings_apply_only_in_host_scope(fleet):
+    _, paseo_home, _, _ = fleet
+    converge(fleet)
+    declare(fleet, 'host_scope = ["mac"]\n' + DECLARED)
+    code, receipt = run(fleet, "reconcile")
+    row = example_row(receipt)
+    assert code == 0 and not row["in_scope"] and "settings" not in row
+    assert not (paseo_home / "plugin-settings").exists()
+
+
+@pytest.mark.parametrize("extra, message", [
+    ("[plugin.settings.presentation]\nlist = [1]\n", "expected a boolean"),
+    ("[plugin.settings.presentation]\nnested = { a = 1 }\n", "expected a boolean"),
+    ("[plugin.settings.presentation]\ndir = \"~root/x\"\n", "only ~ and ~/ expand"),
+    ("[plugin.settings.Bad_Id]\nkey = 1\n", "invalid settings id"),
+    ("[plugin.settings.presentation]\n", "non-empty table"),
+])
+def test_manifest_rejects_malformed_settings(fleet, extra, message):
+    declare(fleet, extra)
+    code, _ = run(fleet, "check", receipt_expected=False)
+    assert code == 2
+    _, _, manifest, _ = fleet
+    with pytest.raises(ValueError, match=message):
+        ade_paseo_plugins.load_manifest(manifest.read_bytes())
+
+
+def test_manifest_rejects_settings_on_a_disabled_plugin(fleet):
+    _, _, manifest, _ = fleet
+    manifest.write_text(manifest.read_text().replace(
+        'state = "off"\n', 'state = "off"\n[plugin.settings.presentation]\nkey = 1\n', 1))
+    with pytest.raises(ValueError, match="require an enabled plugin"):
+        ade_paseo_plugins.load_manifest(manifest.read_bytes())
+
+
+def test_repo_manifest_declares_better_paseo_turn_references():
+    rows = ade_paseo_plugins.load_manifest((ROOT / "config/paseo-plugins.toml").read_bytes())
+    row = next(r for r in rows if r["id"] == "better-paseo")
+    assert row["url"] == "https://github.com/frdminc/better-paseo.git" and row["ref"] == ""
+    assert row["settings"] == {"presentation": {
+        "turnReferences": True, "turnReferencesDir": "~/.local/state/djbclark-ade/refs",
+    }}
+    expanded = ade_paseo_plugins.expand_settings(row["settings"])
+    refs = expanded["presentation"]["turnReferencesDir"]
+    assert os.path.isabs(refs) and refs.endswith("/.local/state/djbclark-ade/refs") and "~" not in refs
