@@ -315,10 +315,15 @@ The gate calls **`paseo daemon status --json`** and checks top-level
 A readback without both fields (a busy daemon answers `DAEMON_REQUEST_TIMEOUT`
 or a connection timeout with local fields only) is unknown, not a different
 version: the gate re-reads it up to 3 times (1 s, then 2 s apart, each read
-bounded by a 30 s timeout, so about 93 s at most while the handoff locks are
-held) and then fails `DAEMON_STATUS_UNAVAILABLE`, which is safe to retry on the
-same attempt before draining starts. Only a complete readback naming another
-version is `RUNNING_DAEMON_CONTRACT_MISMATCH`.
+bounded by a 30 s timeout, so one status check takes about 93 s at most) and
+then fails `DAEMON_STATUS_UNAVAILABLE`. The handoff and admission locks are
+held meanwhile. Recovery makes one status check. A handoff makes one, plus
+a second only when a complete readback names another version and a stale
+contract is refreshed, so about 186 s at most. In a handoff the check runs
+before draining starts, so a re-run of the same attempt is safe. In recovery it
+runs after the role is draining and the predecessor archived; a re-run of the
+same attempt resumes there. Only a complete readback naming another version is
+`RUNNING_DAEMON_CONTRACT_MISMATCH`.
 
 An acknowledged self-handoff can refresh a stale daemon-version contract on
 the same pending attempt before draining starts. The original active broker

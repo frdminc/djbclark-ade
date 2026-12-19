@@ -69,7 +69,7 @@ def _native_daemon_status_once(*, run=subprocess.run):
     return status
 
 
-def _live_daemon_status(native_call, *, attempts=DAEMON_STATUS_ATTEMPTS, backoff=DAEMON_STATUS_BACKOFF_S, sleep=time.sleep):
+def _live_daemon_status(native_call, *, attempts=DAEMON_STATUS_ATTEMPTS, backoff=DAEMON_STATUS_BACKOFF_S, sleep=None):
     """Live status from an injected or real native_call, re-read while the daemon is too busy to answer.
 
     A loaded daemon answers with local fields only plus a `note` (DAEMON_REQUEST_TIMEOUT,
@@ -77,7 +77,10 @@ def _live_daemon_status(native_call, *, attempts=DAEMON_STATUS_ATTEMPTS, backoff
     readback, not a different version: it is re-read (sleeping backoff, then 2*backoff)
     and then reported as DAEMON_STATUS_UNAVAILABLE, never compared against a contract.
     A native_call that raises CoordinationError counts as one incomplete read.
+    `sleep` defaults to time.sleep looked up at call time, so a patched time.sleep applies.
     """
+    if sleep is None:
+        sleep = time.sleep
     for attempt in range(attempts):
         try:
             live = native_call("daemon-status")
@@ -151,9 +154,12 @@ def _manifest_contracts(manifest):
     return contracts
 
 
-def _verify_close_contract(contract, *, cfg, prior, native_call, source=None, legacy_codex=False):
+def _verify_close_contract(contract, *, cfg, prior, native_call, source=None, legacy_codex=False, live=None):
+    # `live` is a complete status the caller already read; passing it keeps one
+    # bounded status check per decision (no second read, no read-A/verify-B gap).
     manifest = json.loads(Path(cfg["generation_manifest"]).read_text())
-    live = _live_daemon_status(native_call)
+    if live is None:
+        live = _live_daemon_status(native_call)
     if live.get("daemonVersion") != contract.get("daemon_version") or live.get("serverId") != contract.get("server"):
         raise CoordinationError("RUNNING_DAEMON_CONTRACT_MISMATCH")
     if contract.get("server") != prior["owner"]["server"] or contract.get("verified") is not True:
@@ -191,7 +197,7 @@ def _replacement_close_contract(saved, *, cfg, prior, native_call):
         source = native_call("inspect", prior["owner"]["agent"])
         if source.get("Archived") is not False:
             return None
-        _verify_close_contract(replacement, cfg=cfg, prior=prior, native_call=native_call, source=source)
+        _verify_close_contract(replacement, cfg=cfg, prior=prior, native_call=native_call, source=source, live=live)
     return replacement
 
 
@@ -730,7 +736,7 @@ def recover(request, *, cfg=None, native_call=native, inspect=process_identity, 
                 (c for c in matching_contracts if c.get("daemon_version") == live_status.get("daemonVersion")),
                 matching_contracts[0],
             )
-            _verify_close_contract(selected, cfg=cfg, prior=prior, native_call=native_call, source=post_inspect)
+            _verify_close_contract(selected, cfg=cfg, prior=prior, native_call=native_call, source=post_inspect, live=live_status)
             if post_inspect.get("Status") != "closed":
                 raise CoordinationError("PROVIDER_RUNTIME_NOT_CLOSED")
             has_verified_close_contract = True
