@@ -607,9 +607,17 @@ def cmd_scan(a) -> int:
                 rec["ui"] = "unverified"
         if use_daemon:
             try:
-                listed = paseo_client.PaseoClient(timeout=30).list_agents(
-                    include_background=True, include_archived=False, cli_rows=True,
-                )
+                snapshots = paseo_client.PaseoClient(timeout=30).list_agents()
+                if a.yes and not rep["suppressed"]:
+                    import ade_no_report
+
+                    cfg = ade_no_report.Config(state_dir=ade_no_report.default_state_dir())
+                    try:
+                        ade_no_report.scan(cfg, list_agents=lambda: snapshots, latch_only=True)
+                    except OSError:
+                        cfg.warnings.append("could not scan launch receipts for Pi caps")
+                    rep["health"].extend(cfg.warnings + cfg.events)
+                listed = [paseo_client.snapshot_to_ls_row(snapshot) for snapshot in snapshots]
                 rows = {r["id"]: r for r in listed if isinstance(r, dict) and r.get("id")}
                 ls_err = ""
             except paseo_client.DaemonError as exc:

@@ -559,7 +559,25 @@ def _prune(cfg: Config, rd: Path) -> None:
             pass
 
 
-def scan(cfg: Config) -> dict[str, str]:
+def _latch_worker_cap(cfg: Config, path: Path, rec: dict, snapshot: dict) -> None:
+    if (rec.get("pi_cap_handled") or snapshot.get("provider") != "pi"
+            or snapshot.get("status") != "error"
+            or cfg.now() - float(rec["created_at"]) > cfg.max_age_h * 3600):
+        return
+    from pi_defaults import latch_from_snapshot
+
+    try:
+        result = latch_from_snapshot(snapshot, rec["agent_id"], dry_run=cfg.dry_run)
+        if result["outcome"] in ("latched", "would_latch"):
+            rec["pi_cap_handled"] = True
+            _save(cfg, path, rec)
+            cfg.events.append(f"{result['outcome']} {result['service']} ({result['reason']})")
+    except (OSError, ValueError):
+        cfg.warnings.append("could not record confirmed Pi cap")
+
+
+def scan(cfg: Config, *, list_agents: Callable[[], list[dict]] | None = None,
+         latch_only: bool = False) -> dict[str, str]:
     """One pass over every receipt under cfg.state_dir; returns {agent_id: event word}. One run at a time (an advisory lock)."""
     rd = receipts_dir(cfg.state_dir)
     if not rd.is_dir():
@@ -574,14 +592,29 @@ def scan(cfg: Config) -> dict[str, str]:
             cfg.events.append("another scan holds the lock; skipped")
             return {}
         out: dict[str, str] = {}
-        if not cfg.dry_run:
+        if not cfg.dry_run and not latch_only:
             _prune(cfg, rd)
-        for p in sorted(rd.glob("*.json")):
+        paths = sorted(rd.glob("*.json"))
+        agents = {}
+        if paths and list_agents is not None:
+            from ade_paseo_client import DaemonError
+
+            try:
+                agents = {a["id"]: a for a in list_agents()
+                          if isinstance(a, dict) and isinstance(a.get("id"), str)}
+            except (DaemonError, OSError, ValueError):
+                cfg.warnings.append("could not read agent snapshots for Pi cap detection")
+        for p in paths:
             rec = load_receipt(p)
             if rec is None:
                 cfg.warnings.append(f"{p.name}: unreadable or malformed receipt; ignored")
                 continue
             try:
+                snapshot = agents.get(rec["agent_id"])
+                if snapshot is not None:
+                    _latch_worker_cap(cfg, p, rec, snapshot)
+                if latch_only:
+                    continue
                 res = judge(cfg, p, rec)
             except Exception as exc:  # noqa: BLE001 - one bad receipt must never stop the pass over the others
                 cfg.warnings.append(f"{p.name}: judging failed: {type(exc).__name__}: {exc}")
@@ -650,7 +683,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         cfg.probe = DaemonProbe(url=args.daemon_url)
         cfg.sender = make_sender(home, paseo=args.paseo, paseo_guard=args.paseo_guard, daemon_url=args.daemon_url, warnings=cfg.warnings)
-        results = scan(cfg)
+        results = scan(cfg, list_agents=cfg.probe.client.list_agents)
     except (NoReportError, OSError) as exc:
         print(f"ade-no-report-watch: {exc}", file=sys.stderr)
         return 2

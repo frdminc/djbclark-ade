@@ -243,3 +243,72 @@ def test_virtual_model_extension():
     script = Path(__file__).with_name("pi_dynamic_extension.mjs")
     result = subprocess.run([node, "--test", str(script)], capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+ANTHROPIC_MODEL = "anthropic/claude-opus-5-5"
+SPEND_CAP = (
+    '400 {"type":"error","error":{"type":"invalid_request_error","message":'
+    '"You have reached your specified API usage limits. You will regain access on 2027-01-01 at 00:00 UTC."},'
+    '"request_id":"redacted"} (stopReason=error, model=anthropic/claude-opus-5-5)'
+)
+
+
+@pytest.mark.parametrize(("raw", "reason"), [
+    (SPEND_CAP, "billing"),
+    ('402 {"error":{"type":"billing_error","message":"Out of credits"}}', "billing"),
+    ({"status": 429, "error": {"type": "rate_limit_error", "message": "Your weekly limit has been reached"}}, "quota"),
+    ('429 {"error":{"type":"insufficient_quota","message":"You exceeded your current quota"}}', "quota"),
+    ("429", None),
+    ("quota exhausted", None),
+    ('429 {"error":{"type":"rate_limit_error","message":"Too many requests, try again"}}', None),
+    ('401 {"error":{"type":"authentication_error","message":"quota exhausted"}}', None),
+    ('400 {"error":{"type":"authentication_error","message":"quota exhausted"}}', None),
+    ('504 {"error":{"type":"billing_error","message":"out of credits"}}', None),
+    ("transport timed out", None),
+    ("Tool result: " + SPEND_CAP, None),
+    (SPEND_CAP.replace("model=anthropic/", "model=other/"), None),
+])
+def test_classify_worker_cap(raw, reason):
+    assert defaults.classify_cap(raw, ANTHROPIC_MODEL) == reason
+
+
+@pytest.mark.parametrize(("overrides", "rc", "outcome"), [
+    ({}, 0, "would_latch"),
+    ({"provider": "claude"}, 0, "not_pi"),
+    ({"model": "unmapped/example"}, 3, "unknown"),
+    ({"model": "ade/auto"}, 3, "unknown"),
+    ({"lastError": None, "tool_output": SPEND_CAP}, 3, "unknown"),
+    ({"lastError": "429", "prompt": SPEND_CAP}, 0, "no_cap"),
+    ({"id": "different"}, 3, "unknown"),
+    ({"status": "idle"}, 0, "no_cap"),
+])
+def test_latch_cli(monkeypatch, capsys, tmp_path, overrides, rc, outcome):
+    snapshot = {"id": "worker", "provider": "pi", "status": "error",
+                "model": ANTHROPIC_MODEL, "lastError": SPEND_CAP, **overrides}
+
+    class Client:
+        def __init__(self, *, timeout):
+            assert timeout > 0
+
+        def inspect_agent(self, agent_id, *, cli_shape):
+            assert agent_id == "worker"
+            assert cli_shape is False
+            return snapshot
+
+    monkeypatch.setattr(defaults, "PaseoClient", Client)
+    flags = ["--dry-run"] if not overrides else []
+    assert defaults.main(["--latch-from-agent", "worker", *flags]) == rc
+    result = json.loads(capsys.readouterr().out)
+    assert result["outcome"] == outcome
+    if outcome == "would_latch":
+        assert (result["service"], result["reason"]) == ("anthropic", "billing")
+    assert not list(tmp_path.iterdir())
+
+
+def test_latch_preserves_first_record_and_timestamp():
+    defaults.update_block("anthropic", "billing")
+    path = router.pi_block_state_path()
+    before = path.read_bytes()
+    defaults.update_block("anthropic", "quota")
+    assert path.read_bytes() == before
+    assert router.pi_blocked_services() == {"anthropic"}

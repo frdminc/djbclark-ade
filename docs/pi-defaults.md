@@ -110,8 +110,19 @@ off, then may select another qualified pool. A branch receipt prevents an old
 error from re-latching a pool after explicit operator recovery. Generic transport failures, a bare 429, or quota
 words in prompts/tool output do not justify spending a different pool.
 
+For dispatched workers pinned to a physical Pi model, ADE joins launch receipts
+to terminal `error` snapshots and checks the daemon's `lastError` field for a
+provider HTTP status, error type, and explicit cap wording. The model maps to
+the existing routing service. The no-report watcher and the scheduled Progress
+scan share this check. A receipt records successful handling once per launch
+so a processed failure stays consumed after an operator clears its latch.
+
 C3. `bin/pi-default --block-service zai --reason quota` records the same latch
-without inference. The state is locked and replaced atomically with mode 0600
+without inference. `bin/pi-default --latch-from-agent <agent-id> [--dry-run]`
+uses the daemon's raw inspect snapshot and prints one JSON result. It exits 0
+for a classified result or no cap, 2 for invalid usage, and 3 when the agent,
+its error, or its routing service cannot be read or identified. Dry runs report
+a confirmed cap without touching the latch. The state is locked and replaced atomically with mode 0600
 at `~/.local/state/ade/pi-defaults/blocks.json`. It contains only pool, failure
 class and timestamp. Both ordinary routing and ADE Auto honor it. Malformed
 state holds Pi routes and is preserved for inspection.

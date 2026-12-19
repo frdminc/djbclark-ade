@@ -67,6 +67,20 @@ survives; a turn that ended an hour ago is judged on the next pass).
   `--prune-days` (14); the log shows warnings and events only (`--verbose` adds one line per open receipt).
 - A receipt is only accepted when the done marker sits beside the report and the slice name is a plain slice name.
 
+## Confirmed Pi caps
+
+For recent launch receipts, the watcher also checks live terminal Pi errors,
+including workers that already wrote their reports. It joins receipts with a
+batch of raw daemon snapshots and uses only the structured provider error in
+`lastError`. A confirmed cap invokes the shared Pi block writer. The receipt
+records that the launch's cap was handled without storing the provider error.
+See [Pi defaults](pi-defaults.md#c-failure-and-recovery).
+
+The regular `ade-progress scan --yes` reuses its daemon snapshot batch for the
+same receipt check. This runs every five minutes via the Linux Progress timer
+and the macOS agent sweep. That pass only checks the latch and leaves the
+report and notice workflow to the optional no-report watcher.
+
 ## Install (operator; merging changes nothing live)
 
 The job is inventoried with `chosen = false` in `config/ade.toml`. To run it:
@@ -78,8 +92,7 @@ bin/ade-sched --backend launchd reconcile --yes --name ade-no-report-watch
 ```
 
 Check with `launchctl print "gui/$(id -u)/com.djbclark.ade-no-report-watch"` and `bin/ade-no-report-watch list`. Roll back with
-`bin/ade-sched --backend launchd uninstall com.djbclark.ade-no-report-watch`. Receipts accumulate harmlessly while it is off and are
-judged when it starts (anything older than 48 h expires).
+`bin/ade-sched --backend launchd uninstall com.djbclark.ade-no-report-watch`. The report workflow judges pending receipts when it starts (anything older than 48 h expires).
 
 ## Limits
 

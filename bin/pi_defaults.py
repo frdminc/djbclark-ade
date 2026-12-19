@@ -7,12 +7,14 @@ from datetime import datetime, timezone
 import fcntl
 import json
 import os
+import re
 from pathlib import Path
 import shlex
 import sys
 import tempfile
 
 import ade_pi_pools
+from ade_paseo_client import DaemonError, PaseoClient
 import route_agent as router
 
 
@@ -90,6 +92,10 @@ def update_block(service: str, reason: str | None) -> dict:
         else:
             if reason not in ("quota", "billing"):
                 raise ValueError("unknown failure class")
+            if service in data["blocked"]:
+                if not isinstance(data["blocked"][service], dict) or data["blocked"][service].get("reason") not in ("quota", "billing"):
+                    raise ValueError("invalid block state; preserve it for inspection")
+                return {"schema_version": 1, "service": service, "blocked": True}
             data["blocked"][service] = {
                 "reason": reason, "at": datetime.now(timezone.utc).isoformat()}
         fd, temporary = tempfile.mkstemp(prefix=path.name + ".", dir=path.parent)
@@ -105,6 +111,90 @@ def update_block(service: str, reason: str | None) -> dict:
                 os.unlink(temporary)
     return {"schema_version": 1, "service": service, "blocked": reason is not None}
 
+
+# Paseo's Pi adapter frames the SDK error as HTTP status + JSON, optionally
+# followed by its stop reason and the physical model that made the request.
+_HTTP_ERROR = re.compile(r"(?:HTTP )?(\d{3})\s+")
+_PI_ERROR_SUFFIX = re.compile(r"\s*\(stopReason=error, model=([^\s)]+)\)")
+_BILLING = re.compile(
+    r"\b(?:(?:reached|exceeded|hit) (?:your |the )?(?:monthly )?spend(?:ing)? (?:limit|cap)|"
+    r"spend(?:ing)? (?:limit|cap) (?:has been )?(?:reached|exceeded)|credit balance (?:is )?too low|"
+    r"out of credits|insufficient[_ ](?:credits|funds|balance)|billing[_ ](?:hard[_ ]limit|quota|limit))\b",
+    re.IGNORECASE,
+)
+_QUOTA = re.compile(
+    r"\b(?:insufficient_quota|quota (?:has been )?(?:exceeded|exhausted)|"
+    r"(?:exceeded|exhausted) (?:your |the )?(?:(?:usage|current) )?quota|"
+    r"(?:usage|weekly|monthly|daily) limit (?:has been )?(?:exceeded|reached|exhausted))\b",
+    re.IGNORECASE,
+)
+
+
+def classify_cap(raw: object, model: str) -> str | None:
+    """Classify a provider envelope from the daemon's own lastError field."""
+    if isinstance(raw, str):
+        match = _HTTP_ERROR.match(raw)
+        if not match:
+            return None
+        status = int(match[1])
+        try:
+            body, end = json.JSONDecoder().raw_decode(raw, match.end())
+        except (ValueError, RecursionError):
+            return None
+        suffix = raw[end:].strip()
+        if suffix:
+            metadata = _PI_ERROR_SUFFIX.fullmatch(suffix)
+            if not metadata or metadata[1] != model:
+                return None
+    elif isinstance(raw, dict):
+        status, body = raw.get("status"), raw
+    else:
+        return None
+    error = body.get("error") if isinstance(body, dict) else None
+    if not isinstance(error, dict) or not isinstance(error.get("message"), str):
+        return None
+    kind, message = error.get("type"), error["message"]
+    if (model.startswith("anthropic/") and status == 400 and kind == "invalid_request_error"
+            and message.startswith("You have reached your specified API usage limits.")):
+        return "billing"
+    if status in (400, 402, 429) and kind in (
+        "invalid_request_error", "billing_error", "insufficient_quota", "rate_limit_error",
+    ):
+        if _BILLING.search(message):
+            return "billing"
+    if status in (400, 429) and kind in ("invalid_request_error", "insufficient_quota", "rate_limit_error"):
+        if _QUOTA.search(message):
+            return "quota"
+    return None
+
+
+def latch_from_snapshot(snapshot: dict, agent_id: str, *, dry_run: bool) -> dict:
+    """Evaluate an authoritative agent snapshot without examining its conversation."""
+    result = {"schema_version": 1, "outcome": "unknown"}
+    if not isinstance(snapshot, dict) or snapshot.get("id") != agent_id:
+        return result
+    provider, status = snapshot.get("provider"), snapshot.get("status")
+    if not isinstance(provider, str) or not provider or status not in ("initializing", "idle", "running", "error", "closed"):
+        return result
+    if provider != "pi":
+        return dict(result, outcome="not_pi")
+    if status != "error":
+        return dict(result, outcome="no_cap")
+    model = snapshot.get("model")
+    if not isinstance(model, str) or not re.fullmatch(r"[^/\s]+/\S+", model):
+        return result
+    service = router.dispatch_service_name(provider, model)
+    if service not in {s.name for s in router.SERVICES if s.acp_agent == "pi"}:
+        return result
+    raw = snapshot.get("lastError")
+    if not isinstance(raw, (str, dict)) or not raw:
+        return result
+    reason = classify_cap(raw, model)
+    if reason is None:
+        return dict(result, outcome="no_cap")
+    if not dry_run:
+        update_block(service, reason)
+    return dict(result, outcome="would_latch" if dry_run else "latched", service=service, reason=reason)
 
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__)
@@ -124,8 +214,22 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--clear-block", metavar="SERVICE")
     mode.add_argument("--check-service", metavar="SERVICE",
                       help="read the confirmed-failure latch without refreshing quota")
+    mode.add_argument("--latch-from-agent", metavar="AGENT_ID")
+    p.add_argument("--dry-run", action="store_true")
     p.add_argument("--reason", choices=("quota", "billing"))
     a = p.parse_args(argv)
+    if a.dry_run and a.latch_from_agent is None:
+        p.error("--dry-run requires --latch-from-agent")
+    if a.latch_from_agent is not None:
+        if a.reason or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9-]*", a.latch_from_agent):
+            p.error("--latch-from-agent requires an agent ID and takes no --reason")
+        try:
+            snapshot = PaseoClient(timeout=10).inspect_agent(a.latch_from_agent, cli_shape=False)
+            result = latch_from_snapshot(snapshot, a.latch_from_agent, dry_run=a.dry_run)
+        except (DaemonError, OSError, ValueError):
+            result = {"schema_version": 1, "outcome": "unknown"}
+        print(json.dumps(result))
+        return 3 if result["outcome"] == "unknown" else 0
     try:
         if a.check_service:
             if a.reason or a.check_service not in {s.name for s in router.SERVICES if s.acp_agent == "pi"}:
