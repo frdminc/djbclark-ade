@@ -41,7 +41,7 @@ auth = { kind = "none", keys = [], store = "sudo-secretspec" }
 capabilities = ["web-search", "scrape", "crawl", "map", "developer-search"]
 expected = { claude = "user", codex = "user", cursor-agent = "user" }
 doc = "docs/mcp-servers.md#firecrawl-developer-search-2026-10-24"
-notes = "Shared loopback router to self-hosted Hyades Firecrawl; no local auth (Hyades-side secrets live in sudo-secretspec)."
+notes = "Shared loopback router to self-hosted Hyades Firecrawl; no local auth (Hyades-side secrets live in sudo-secretspec). Host availability (2026-12-19): the listener comes from the site shared_mcp role (inventory group site_shared_mcp); vps-hub has no listener and no remote MCP route while the Hermes migration is held (expected, confirmed by the site lead), so a missing firecrawl there is not a fault. Verify the vps-hub endpoint during the authorized staging of site PR 386."
 
 [server.measured]
 footprint_mb = 85
