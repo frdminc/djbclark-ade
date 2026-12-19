@@ -27,15 +27,62 @@ SUPPORTED_RETIREMENT_PROVIDERS = ("antigravity", "claude", "codex", "pi")
 MAX_CHECKPOINT_BYTES = 8 * 1024 * 1024
 
 
+DAEMON_STATUS_ATTEMPTS = 4
+DAEMON_STATUS_BACKOFF_S = 2.0
+
+
+def _status_complete(status):
+    """A daemon-status readback names both the running version and the server."""
+    return (
+        isinstance(status, dict)
+        and isinstance(status.get("daemonVersion"), str) and bool(status["daemonVersion"])
+        and isinstance(status.get("serverId"), str) and bool(status["serverId"])
+    )
+
+
 def native(*args):
+    if args == ("daemon-status",):
+        return _native_daemon_status()
     started = time.monotonic()
     try:
-        argv = ["paseo", "daemon", "status", "--json"] if args == ("daemon-status",) else ["paseo", "agent", *args, "--json"]
+        argv = ["paseo", "agent", *args, "--json"]
         result = subprocess.run(argv, capture_output=True, text=True, timeout=30, check=True)
         metric("native " + args[0], time.monotonic() - started, len(json.dumps(args)), len(result.stdout))
         return json.loads(result.stdout)
     except Exception:  # noqa: BLE001 - fails closed: any native failure is the opaque NATIVE_RETIREMENT_UNKNOWN
         raise CoordinationError("NATIVE_RETIREMENT_UNKNOWN") from None
+
+
+def _native_daemon_status(*, attempts=DAEMON_STATUS_ATTEMPTS, backoff=DAEMON_STATUS_BACKOFF_S, run=subprocess.run, sleep=time.sleep):
+    """`paseo daemon status --json`, re-read while the daemon is too busy to answer.
+
+    A loaded daemon answers with local fields only plus a `note` (DAEMON_REQUEST_TIMEOUT,
+    "Cannot connect ... Connection timed out") and no `daemonVersion`. That is an unknown
+    readback, not a different version, so it is retried and then reported as
+    DAEMON_STATUS_UNAVAILABLE, never compared against a contract.
+    """
+    for attempt in range(attempts):
+        started = time.monotonic()
+        try:
+            result = run(["paseo", "daemon", "status", "--json"], capture_output=True, text=True, timeout=30, check=True)
+            status = json.loads(result.stdout)
+        except Exception:  # noqa: BLE001 - fails closed: a failed or unparsable readback is retried, then unknown
+            status = None
+        else:
+            metric("native daemon-status", time.monotonic() - started, 0, len(result.stdout))
+        if _status_complete(status):
+            return status
+        if attempt + 1 < attempts:
+            sleep(backoff * (2 ** attempt))
+    raise CoordinationError("DAEMON_STATUS_UNAVAILABLE")
+
+
+def _live_daemon_status(native_call):
+    """Live status from an injected or real native_call; an incomplete readback is unknown, not a mismatch."""
+    live = native_call("daemon-status")
+    if not _status_complete(live):
+        raise CoordinationError("DAEMON_STATUS_UNAVAILABLE")
+    return live
 
 
 def census(path, *, timeout=30):
@@ -101,7 +148,7 @@ def _manifest_contracts(manifest):
 
 def _verify_close_contract(contract, *, cfg, prior, native_call, source=None, legacy_codex=False):
     manifest = json.loads(Path(cfg["generation_manifest"]).read_text())
-    live = native_call("daemon-status")
+    live = _live_daemon_status(native_call)
     if live.get("daemonVersion") != contract.get("daemon_version") or live.get("serverId") != contract.get("server"):
         raise CoordinationError("RUNNING_DAEMON_CONTRACT_MISMATCH")
     if contract.get("server") != prior["owner"]["server"] or contract.get("verified") is not True:
@@ -120,7 +167,7 @@ def _verify_close_contract(contract, *, cfg, prior, native_call, source=None, le
 
 
 def _replacement_close_contract(saved, *, cfg, prior, native_call):
-    live = native_call("daemon-status")
+    live = _live_daemon_status(native_call)
     server, version = live.get("serverId"), live.get("daemonVersion")
     provider = saved.get("provider")
     if (
@@ -673,7 +720,7 @@ def recover(request, *, cfg=None, native_call=native, inspect=process_identity, 
         matching_contracts = [c for c in _manifest_contracts(manifest) if c.get("provider") == prov and c.get("server") == prior["owner"]["server"] and c.get("verified") is True]
         has_verified_close_contract = False
         if matching_contracts:
-            live_status = native_call("daemon-status")
+            live_status = _live_daemon_status(native_call)
             selected = next(
                 (c for c in matching_contracts if c.get("daemon_version") == live_status.get("daemonVersion")),
                 matching_contracts[0],
