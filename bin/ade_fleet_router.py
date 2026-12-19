@@ -324,6 +324,32 @@ def _has_warm_repo(beacon: dict[str, Any], repo_name: str | None) -> bool:
     return False
 
 
+def _effective_memory_mb(beacon: dict[str, Any], cap_gb: float) -> tuple[float, float]:
+    raw_mem_avail = _safe_float(beacon.get("mem_avail_mb"))
+    mem_avail = raw_mem_avail if raw_mem_avail is not None else 0.0
+    mem_total = max(1024.0, _safe_float(beacon.get("mem_total_mb"), cap_gb * 1024.0) or (cap_gb * 1024.0))
+
+    slice_max = _safe_float(beacon.get("slice_mem_max_mb"))
+    slice_used = _safe_float(beacon.get("slice_non_reclaimable_mb"))
+    eff_avail = mem_avail
+    eff_total = mem_total
+    if slice_max is not None and slice_max > 0:
+        eff_total = max(1024.0, min(mem_total, slice_max))
+        if slice_used is not None and slice_used >= 0:
+            slice_avail = max(0.0, slice_max - slice_used)
+            eff_avail = min(eff_avail, slice_avail) if raw_mem_avail is not None else slice_avail
+    return eff_avail, eff_total
+
+
+def heavy_host_sort_key(
+    host: dict[str, Any], beacon: dict[str, Any]
+) -> tuple[bool, float]:
+    """Ascending key for eligible worker or build hosts."""
+    cap_gb = _safe_float(host.get("memory_cap_gb"), 16.0) or 16.0
+    available, _ = _effective_memory_mb(beacon, cap_gb)
+    return host.get("memory_preferred") is not True, -available
+
+
 def _capacity_score(
     beacon: dict[str, Any],
     host_cfg: dict[str, Any],
@@ -358,19 +384,7 @@ def _capacity_score(
             load_limit = DEFAULT_HEADLESS_ADMIT_PER_CORE
     load_headroom = max(0.0, min(1.0, (load_limit - lpc) / load_limit))
 
-    raw_mem_avail = _safe_float(beacon.get("mem_avail_mb"))
-    mem_avail = raw_mem_avail if raw_mem_avail is not None else 0.0
-    mem_total = max(1024.0, _safe_float(beacon.get("mem_total_mb"), cap_gb * 1024.0) or (cap_gb * 1024.0))
-
-    slice_max = _safe_float(beacon.get("slice_mem_max_mb"))
-    slice_used = _safe_float(beacon.get("slice_non_reclaimable_mb"))
-    eff_avail = mem_avail
-    eff_total = mem_total
-    if slice_max is not None and slice_max > 0:
-        eff_total = max(1024.0, min(mem_total, slice_max))
-        if slice_used is not None and slice_used >= 0:
-            slice_avail = max(0.0, slice_max - slice_used)
-            eff_avail = min(eff_avail, slice_avail) if raw_mem_avail is not None else slice_avail
+    eff_avail, eff_total = _effective_memory_mb(beacon, cap_gb)
 
     mem_ratio = max(0.0, min(1.0, eff_avail / eff_total))
     mem_abs = max(0.0, min(1.0, eff_avail / ABS_MEM_SATURATION_MB))
@@ -706,9 +720,51 @@ def _local_fallback_placement(
     )
 
 
+def _select_heavy_host(
+    eligible: list[tuple[dict[str, Any], dict[str, Any], str]],
+    candidates: list[dict[str, Any]],
+    *,
+    caller_host: str,
+    mcp_profile: str | None,
+    rejected: dict[str, list[str]],
+) -> HostPlacement | None:
+    # Preserve the planner's candidate order for a given host.
+    for host, beacon, tier in sorted(
+        eligible, key=lambda row: (*heavy_host_sort_key(row[0], row[1]), row[0]["name"])
+    ):
+        provider_reasons = []
+        for candidate in candidates:
+            ok, reason = host_supports_provider(
+                beacon,
+                str(candidate.get("provider") or ""),
+                mcp_profile=mcp_profile,
+                model_family=str(candidate.get("model") or "") or None,
+                is_remote=host["name"] != caller_host,
+            )
+            if ok:
+                return HostPlacement(
+                    target_host=host["name"],
+                    target_server_id=host.get("server_id"),
+                    is_remote=host["name"] != caller_host,
+                    host_tier=tier,
+                    host_reason=(
+                        f"memory_heavy_preferred({host['name']})"
+                        if host.get("memory_preferred") is True
+                        else "memory_heavy_fallback:no_eligible_memory_preferred_host"
+                    ),
+                    host_candidates_rejected=rejected,
+                    selected_service=candidate.get("service"),
+                    selected_model=candidate.get("model"),
+                )
+            provider_reasons.append(reason)
+        rejected[host["name"]] = list(dict.fromkeys(provider_reasons))
+    return None
+
+
 def select_host_for_slice(
     *,
     kind: str,
+    mem: str = "normal",
     ranked_candidates: list[dict[str, Any]],
     snapshot: dict[str, Any],
     caller_host: str | None = None,
@@ -733,6 +789,9 @@ def select_host_for_slice(
     local_srv = (local_hcfg or {}).get("server_id")
     eff_os = requested_os or ("macos" if kind == "ui-automation" else "any")
 
+    def fallback_reason(reason: str) -> str:
+        return f"memory_heavy_fallback:{reason}" if mem == "heavy" else reason
+
     if requested_host == "local":
         return _local_fallback_placement(
             chost=chost,
@@ -741,7 +800,7 @@ def select_host_for_slice(
             caller_os=c_os,
             eff_os=eff_os,
             required_caps=required_caps,
-            reason="pinned_local",
+            reason=fallback_reason("pinned_local"),
         )
 
     if settings.get("enabled") is not True and requested_host == "auto":
@@ -752,7 +811,7 @@ def select_host_for_slice(
             caller_os=c_os,
             eff_os=requested_os or "any",
             required_caps=required_caps,
-            reason="fleet_disabled",
+            reason=fallback_reason("fleet_disabled"),
         )
 
     eligible, rejected = filter_candidate_hosts(
@@ -777,8 +836,44 @@ def select_host_for_slice(
             caller_os=c_os,
             eff_os=eff_os,
             required_caps=required_caps,
-            reason="no_eligible_fleet_host_fallback_local" if requested_host == "auto" else f"requested_host_ineligible:{requested_host}",
+            reason=fallback_reason(
+                "no_eligible_fleet_host_fallback_local" if requested_host == "auto"
+                else f"requested_host_ineligible:{requested_host}"
+            ),
             rejected=rejected,
+        )
+
+    if mem == "heavy":
+        primary = ranked_candidates[0]
+        if kind == "frontier":
+            candidates = [primary]
+        elif kind in RANK_BOUNDED_KINDS:
+            primary_rank = _safe_int(primary.get("rank"), 999)
+            max_tradeoff = _safe_int(settings.get("max_host_rank_tradeoff"), DEFAULT_MAX_RANK_TRADEOFF)
+            if max_tradeoff < 0:
+                max_tradeoff = DEFAULT_MAX_RANK_TRADEOFF
+            candidates = [primary] + [
+                candidate for candidate in ranked_candidates[1:]
+                if _safe_int(candidate.get("rank"), 999) - primary_rank <= max_tradeoff
+            ]
+        else:
+            candidates = ranked_candidates
+        placement = _select_heavy_host(
+            eligible, candidates, caller_host=chost, mcp_profile=mcp_profile, rejected=rejected
+        )
+        if placement is not None:
+            return placement
+        return _local_fallback_placement(
+            chost=chost,
+            local_srv=local_srv,
+            local_hcfg=local_hcfg,
+            caller_os=c_os,
+            eff_os=eff_os,
+            required_caps=required_caps,
+            reason=fallback_reason("no_matching_provider_on_eligible_hosts_fallback_local"),
+            rejected=rejected,
+            selected_service=primary.get("service"),
+            selected_model=primary.get("model"),
         )
 
     extra_map = extra_reserved_by_host or {}

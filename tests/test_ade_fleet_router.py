@@ -839,3 +839,66 @@ def test_resolve_caller_rpc_ready_checks_live_listening_socket(tmp_path: Path, m
 
 
 
+
+
+@pytest.mark.parametrize(
+    ("case", "target", "reason"),
+    [
+        ("heavy", "bigmac", "memory_heavy_preferred("),
+        ("normal", "vps-hub", "tier1_non_interactive("),
+        ("stale", "vps-hub", "memory_heavy_fallback:"),
+        ("refused", "vps-hub", "memory_heavy_fallback:"),
+        ("full", "vps-hub", "memory_heavy_fallback:"),
+        ("provider", "vps-hub", "memory_heavy_fallback:"),
+        ("offline", "vps-hub", "memory_heavy_fallback:"),
+        ("frontier", "vps-hub", "memory_heavy_fallback:"),
+        ("slice", "mac", "memory_heavy_fallback:"),
+        ("local", "origin", "memory_heavy_fallback:"),
+    ],
+)
+def test_memory_placement(case: str, target: str, reason: str) -> None:
+    now = 1_700_000_000.0
+    snap = _make_snapshot(now_ts=now)
+    snap["hosts"]["bigmac"]["memory_preferred"] = True
+    beacons = snap["beacons"]
+    bigmac = beacons["bigmac"]
+    online = {"srv_mac", "srv_bigmac", "srv_vps"}
+    if case == "heavy":
+        # Preference wins even when other hosts have more free memory.
+        bigmac["mem_avail_mb"] = 4000
+    elif case == "stale":
+        bigmac["ts_epoch"] = now - 100
+    elif case == "refused":
+        bigmac.update(admit_workers_ok=False, refused_reasons=["mem_free_mb"])
+    elif case == "full":
+        bigmac["reserved_agents"] = bigmac["max_agents"] - bigmac["running_agents"]
+    elif case in ("provider", "frontier"):
+        bigmac["providers_available"] = ["claude"]
+    elif case in ("offline", "slice"):
+        online.remove("srv_bigmac")
+        if case == "slice":
+            beacons["vps-hub"].update(slice_mem_max_mb=10000, slice_non_reclaimable_mb=7000)
+    elif case == "local":
+        online.clear()
+
+    candidates = [{"service": "codex", "provider": "codex", "model": "winner", "rank": 1}]
+    if case == "frontier":
+        candidates.append({"service": "claude", "provider": "claude", "model": "alternative", "rank": 2})
+    placement = afr.select_host_for_slice(
+        kind="frontier" if case == "frontier" else "code",
+        mem="normal" if case == "normal" else "heavy",
+        ranked_candidates=candidates,
+        snapshot=snap,
+        caller_host="origin",
+        caller_os="macos",
+        online_server_ids=online,
+        now_ts=now,
+    )
+    assert placement.target_host == target
+    assert placement.host_reason.startswith(reason)
+    if case in ("stale", "refused", "full", "provider", "offline", "frontier"):
+        assert placement.host_candidates_rejected["bigmac"]
+    if case == "heavy":
+        assert placement.host_tier == "interactive"
+    if case == "frontier":
+        assert placement.selected_model == "winner"

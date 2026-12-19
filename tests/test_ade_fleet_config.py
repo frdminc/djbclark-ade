@@ -38,6 +38,7 @@ allow_private_repos = true
 max_agents_interactive = 6
 max_agents_headless = 20
 memory_cap_gb = 64
+memory_preferred = true
 exec_path = "/opt/homebrew/bin:/usr/bin:/bin"
 capabilities = ["macos", "swift", "xcode", "browser"]
 repo_roots = ["~/src", "~/ops"]
@@ -113,6 +114,7 @@ def test_tracked_fleet_toml_defaults_and_no_hosts():
     assert cfg.headless_mac_min_battery_pct == 40.0
     assert cfg.headless_mac_require_ac_for_builds is True
     assert cfg.hosts == ()
+    assert "cargo build *" in cfg.heavy_commands
     assert cfg.profiles["interactive"]["admit_per_core"] == 2.5
     assert cfg.profiles["interactive"]["boost_per_core"] == 2.5
     assert cfg.profiles["interactive"]["gui_hog"] is True
@@ -132,6 +134,8 @@ def test_overlay_merges_hosts_profiles_and_sync_deny(tmp_path: Path):
     assert len(cfg.hosts) == 4
     assert cfg.interactive_candidates() == ("bigmac", "mac")
     assert cfg.host_by_name("dann").excluded is True
+    assert cfg.host_by_name("bigmac").to_dict()["memory_preferred"] is True
+    assert cfg.host_by_name("mac").memory_preferred is False
     assert cfg.host_by_server_id("srv_VPS_TEST").cgroup_slice == "agents.slice"
     assert cfg.profiles["headless"]["bg_cpus"] == 6
     assert cfg.profiles["headless"]["admit_per_core"] == 2.0
@@ -250,6 +254,8 @@ def test_repo_fleet_config_absent_valid_and_invalid(tmp_path: Path):
     assert absent["present"] is False
     assert absent["worker_os"] == "any"
     assert absent["build_os"] == "same"
+    assert absent["memory_class"] == "normal"
+    assert absent["heavy_commands"] == []
     assert absent["max_untracked_file_mib"] == 10
 
     ade = repo / ".ade"
@@ -259,6 +265,8 @@ def test_repo_fleet_config_absent_valid_and_invalid(tmp_path: Path):
 schema = 1
 worker_os = "linux"
 build_os = "any"
+memory_class = "heavy"
+heavy_commands = ["just package *"]
 required_capabilities = ["linux", "nixos"]
 local_only_paths = ["qa/**"]
 macos_only_paths = ["tests/test_gui_hog*.py", "macos/**"]
@@ -271,6 +279,8 @@ max_untracked_file_mib = 25
     assert loaded["present"] is True
     assert loaded["worker_os"] == "linux"
     assert loaded["build_os"] == "any"
+    assert loaded["memory_class"] == "heavy"
+    assert loaded["heavy_commands"] == ["just package *"]
     assert loaded["max_untracked_file_mib"] == 25
 
     with pytest.raises(fc.FleetConfigError, match="unknown `required_capabilities`"):
@@ -282,6 +292,8 @@ max_untracked_file_mib = 25
     [
         ("schema = 2\n", "unsupported `schema`"),
         ("worker_os = 'any'\n", "missing required `schema`"),
+        ("schema = 1\nmemory_class = 'large'\n", "memory_class must be one of"),
+        ("schema = 1\nheavy_commands = [true]\n", "heavy_commands must be a list"),
         ("schema = 1\nunknown_field = 1\n", "unknown key"),
         ("schema = 1\nmax_untracked_file_mib = 0\n", "between 1 and 25"),
         ("schema = 1\nmax_untracked_file_mib = 26\n", "between 1 and 25"),
@@ -321,3 +333,19 @@ def test_repo_fleet_config_rejects_symlinks(tmp_path: Path):
     (repo / ".ade" / "fleet.toml").symlink_to(ext)
     with pytest.raises(fc.FleetConfigError, match="symlink"):
         fc.load_repo_fleet_config(repo)
+
+
+@pytest.mark.parametrize(
+    ("body", "match"),
+    [
+        (VALID_OVERLAY.replace("memory_preferred = true", 'memory_preferred = "true"'),
+         "memory_preferred.*boolean"),
+        (VALID_OVERLAY.replace("memory_preferred", "memory_prefered"), "unknown key"),
+        ("[fleet.memory]\nheavy_command = []\n", "unknown key"),
+        ('[fleet.memory]\nheavy_commands = "gradle *"\n', "heavy_commands.*list"),
+    ],
+)
+def test_memory_settings_are_strict(tmp_path: Path, body: str, match: str):
+    overlay = _write_overlay(tmp_path / "fleet.toml", body)
+    with pytest.raises(fc.FleetConfigError, match=match):
+        fc.load_fleet_config(root=REPO, overlay_path=overlay)

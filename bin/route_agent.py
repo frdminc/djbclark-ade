@@ -6556,6 +6556,8 @@ def main(argv: list[str] | None = None) -> int:
     pl.add_argument("--json", action="store_true")
     pl.add_argument("--brief", action="append", default=[],
                     help="brief file per kind, in --kinds order (repeat; accepted and ignored since 2026-11-06)")
+    pl.add_argument("--mem", choices=("normal", "heavy"),
+                    help="memory placement class (defaults to the repository's memory_class or normal)")
     pl.add_argument("--host", default="auto",
                     help="target fleet host selector: auto (default), local, or an explicit host name")
     pl.add_argument("--os", dest="target_os", choices=("any", "macos", "linux"), default=None,
@@ -6688,6 +6690,13 @@ def main(argv: list[str] | None = None) -> int:
             req_caps = list(getattr(args, "require_cap", None) or [])
             cwd_repo = Path(args.cwd).expanduser() if getattr(args, "cwd", None) else Path.cwd()
             repo_cfg = _fr.load_repo_constraints(cwd_repo)
+            from ade_fleet_config import FleetConfigError, validate_repo_memory
+
+            try:
+                repo_memory = validate_repo_memory(repo_cfg, str(cwd_repo / ".ade" / "fleet.toml"))
+            except FleetConfigError as exc:
+                parser.error(str(exc))
+            mem = args.mem or repo_memory["memory_class"]
             if not req_os and isinstance(repo_cfg.get("worker_os"), str):
                 req_os = repo_cfg["worker_os"]
             if isinstance(repo_cfg.get("required_capabilities"), list):
@@ -6746,6 +6755,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 hp = _fr.select_host_for_slice(
                     kind=k,
+                    mem=mem,
                     ranked_candidates=cands,
                     snapshot=snap,
                     requested_host=effective_req_host,

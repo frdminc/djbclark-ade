@@ -116,6 +116,8 @@ retired: `plan` leaves them queued.
 
 D1. Pass all `plan --kinds` values as one comma-separated argument, for example `--kinds code,judgment`. `route` takes one `--kind`; neither command takes `--task`.
 
+Use `route_agent.py plan --mem heavy` for memory-intensive slices, or declare `memory_class = "heavy"` in the repo fleet config.
+
 **Plan a wave with the router, re-plan at every slice boundary:** `bin/route_agent.py plan --kinds code,code,bulk
 [--repo NAME] [--lead ID --slice A --slice B … --cwd DIR [--window-middle WORK] [--reservation ID]]` (`--window-middle` is optional since 2026-11-14: only the `(<work>)` text of the lead's WORKER box when the launch opens it) prints, for every pool, an `ade-worker-run --lead … --slice … --cwd … [--reservation …] -- --provider …`
 line (rd-01, 2026-11-14: a bare `paseo run` has no workspace and Paseo ignores `--cwd`, getpaseo/paseo#9699), or `cursor-cloud launch …` for

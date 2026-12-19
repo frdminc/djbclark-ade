@@ -96,6 +96,17 @@ SAFE_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 
 
+def classify_command_memory(
+    argv: list[str], repo_cfg: dict[str, Any], shared_patterns: tuple[str, ...]
+) -> str:
+    """Classify a build on the caller before selecting an offload host."""
+    if repo_cfg.get("memory_class") == "heavy":
+        return "heavy"
+    command = " ".join(argv)
+    patterns = (*shared_patterns, *repo_cfg.get("heavy_commands", ()))
+    return "heavy" if any(fnmatch.fnmatchcase(command, pattern) for pattern in patterns) else "normal"
+
+
 class FleetExecError(Exception):
     def __init__(self, code: str, message: str, exit_code: int = 1) -> None:
         super().__init__(message)

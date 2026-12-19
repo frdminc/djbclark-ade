@@ -23,6 +23,15 @@ headless_mac_min_battery_pct = 40
 headless_mac_require_ac_for_builds = true
 frontier_nats_ledger = false
 
+[fleet.memory]
+# Case-sensitive globs for the flattened command argv.
+heavy_commands = [
+  "gradle", "gradle *", "./gradlew", "./gradlew *",
+  "cargo build", "cargo build *", "cargo test", "cargo test *",
+  "nix build", "nix build *", "xcodebuild", "xcodebuild *",
+  "npx playwright", "npx playwright *",
+]
+
 [fleet.profiles.interactive]
 admit_per_core = 2.5
 boost_per_core = 2.5

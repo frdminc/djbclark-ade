@@ -392,6 +392,8 @@ For explicitly enrolled NATS roles, completion-notice persists stable-ID reports
 
 Fleet distribution is default-on (`config/fleet.toml` + per-host `~/.config/djbclark-ade/fleet.toml` overlay; design in [docs/fleet-load-distribution.md](../../docs/fleet-load-distribution.md)). `route_agent.py plan` automatically prefers healthy non-interactive hosts (`vps-hub`, headless Mac) over whichever Mac is currently marked interactive (`ade-fleet interactive show`), spilling onto the interactive Mac only when non-interactive hosts are full, offline, or lack a required OS, capability, or quality tier (`max_host_rank_tradeoff = 2`; `frontier` pools stay lexicographically primary and use the shared NATS CAS frontier ledger).
 
+Use `route_agent.py plan --mem heavy` for memory-intensive slices, or declare `memory_class = "heavy"` in the repo fleet config.
+
 - **Plan flags:** `--host auto|local|<host>` (default `auto`), `--os any|macos|linux`, `--require-cap CAP`, and `--local-only` (pin to caller host). Use `Choice.dispatch` verbatim — when remote, it already carries `--target-host <host>`.
 - **Remote reports & completion:** `ade-worker-run --target-host <host>` creates a `.remote.json` sidecar beside `{done}` and starts `bin/ade-remote-sync` to materialize `{report}` and `{done}` locally before waking the lead. Run `bin/completion-notice --lead-ack --worker <id> --msg-id <msg-id> --done <local-done>` as usual: it mirrors `{done}.ack` to the remote host and verifies remote `Archived` state via `ade-paseo-guard` before sending.
 - **Remote archiving:** Pass `--target-host <host>` to `ade-worker-run archive-window`.

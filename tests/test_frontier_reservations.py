@@ -288,7 +288,13 @@ def test_frontier_window_history_debits_wave_and_reservation(cli, monkeypatch):
     assert cli("reserve", "--kinds", "frontier", "--pool", neon)[0] == 75
 
 
-def test_fleet_plan_moves_debit_when_placement_changes_pool(cli, monkeypatch):
+@pytest.mark.parametrize(
+    ("repo_cfg", "flags", "expected_mem"),
+    [({}, [], "normal"), ({"memory_class": "heavy"}, [], "heavy"),
+     ({"memory_class": "heavy"}, ["--mem", "normal"], "normal"),
+     ({}, ["--mem", "heavy"], "heavy")],
+)
+def test_fleet_plan_moves_debit_when_placement_changes_pool(cli, monkeypatch, repo_cfg, flags, expected_mem):
     import ade_fleet_router as fleet
 
     neon = "antigravity-neon"
@@ -299,16 +305,18 @@ def test_fleet_plan_moves_debit_when_placement_changes_pool(cli, monkeypatch):
     }
     monkeypatch.setattr(r, "kind_rows", lambda svc, *_: [{"measured_usage_pct": 20.0}] * 3 if svc.name == neon else [])
     monkeypatch.setattr(fleet, "load_fleet_snapshot", lambda: {"settings": {"enabled": False}, "beacons": {}})
+    monkeypatch.setattr(fleet, "load_repo_constraints", lambda _: repo_cfg)
     seen = []
 
     def select(**kwargs):
+        assert kwargs["mem"] == expected_mem
         candidates = [candidate["service"] for candidate in kwargs["ranked_candidates"]]
         seen.append(candidates)
         selected = neon if neon in candidates else candidates[0]
         return fleet.HostPlacement("local", None, False, "local", "fixture", selected_service=selected)
 
     monkeypatch.setattr(fleet, "select_host_for_slice", select)
-    rc, out, err = cli("plan", "--kinds", "frontier,frontier", "--local-only", "--json")
+    rc, out, err = cli("plan", "--kinds", "frontier,frontier", "--local-only", "--json", *flags)
     assert rc == 0, err
     assert [row["service"] for row in json.loads(out)["slices"]] == [neon, "claude"]
     assert seen[0][0] == "codex" and neon in seen[0]

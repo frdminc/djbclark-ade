@@ -50,6 +50,7 @@ FLEET_KEYS: frozenset[str] = frozenset({
     "frontier_nats_ledger",
     "profiles",
     "sync_deny",
+    "memory",
     "host",
 })
 
@@ -84,6 +85,7 @@ HOST_KEYS: frozenset[str] = frozenset({
     "max_agents_interactive",
     "max_agents_headless",
     "memory_cap_gb",
+    "memory_preferred",
     "cgroup_slice",
     "exec_path",
     "capabilities",
@@ -103,6 +105,8 @@ HOST_ARCH_CHOICES: tuple[str, ...] = ("arm64", "x86_64")
 REPO_FLEET_KEYS: frozenset[str] = frozenset({
     "schema",
     "worker_os",
+    "memory_class",
+    "heavy_commands",
     "build_os",
     "lead_host",
     "required_capabilities",
@@ -111,6 +115,8 @@ REPO_FLEET_KEYS: frozenset[str] = frozenset({
     "extra_sync_excludes",
     "max_untracked_file_mib",
 })
+
+MEMORY_CLASSES = ("normal", "heavy")
 
 WORKER_OS_CHOICES: tuple[str, ...] = ("any", "macos", "linux")
 BUILD_OS_CHOICES: tuple[str, ...] = ("same", "any", "macos", "linux")
@@ -153,6 +159,7 @@ class HostConfig:
     bg_cpus_headless: int | None = None
     bg_test_slots_headless: int | None = None
     enrolled_expected: bool = True
+    memory_preferred: bool = False
 
     @property
     def excluded(self) -> bool:
@@ -166,6 +173,7 @@ class HostConfig:
             "arch": self.arch,
             "enrolled_expected": self.enrolled_expected,
             "eligible_workers": self.eligible_workers,
+            "memory_preferred": self.memory_preferred,
             "eligible_builds": self.eligible_builds,
             "interactive_candidate": self.interactive_candidate,
             "allow_private_repos": self.allow_private_repos,
@@ -213,6 +221,7 @@ class FleetConfig:
     hosts: tuple[HostConfig, ...] = ()
     base_path: str = ""
     overlay_path: str | None = None
+    heavy_commands: tuple[str, ...] = ()
     _by_name: dict[str, HostConfig] = field(init=False, repr=False, compare=False)
     _by_server_id: dict[str, HostConfig] = field(init=False, repr=False, compare=False)
 
@@ -266,6 +275,7 @@ class FleetConfig:
                 "frontier_nats_ledger": self.frontier_nats_ledger,
                 "profiles": copy.deepcopy(self.profiles),
                 "sync_deny": {"patterns": list(self.sync_deny_patterns)},
+                "memory": {"heavy_commands": list(self.heavy_commands)},
                 "host": [h.to_dict() for h in self.hosts],
             },
             "provenance": {
@@ -417,6 +427,23 @@ def _validate_str_list(val: Any, where: str) -> list[str]:
     return list(val)
 
 
+def _validate_heavy_commands(value: Any, where: str) -> list[str]:
+    patterns = _validate_str_list(value, f"{where}: heavy_commands")
+    if any("\x00" in pattern for pattern in patterns):
+        raise FleetConfigError(f"{where}: heavy_commands contains NUL byte")
+    return patterns
+
+
+def validate_repo_memory(raw: dict[str, Any], where: str) -> dict[str, Any]:
+    memory_class = raw.get("memory_class", "normal")
+    if memory_class not in MEMORY_CLASSES:
+        raise FleetConfigError(f"{where}: memory_class must be one of {MEMORY_CLASSES}")
+    return {
+        "memory_class": memory_class,
+        "heavy_commands": _validate_heavy_commands(raw.get("heavy_commands", []), where),
+    }
+
+
 def _validate_profile(table: Any, where: str, *, require_all: bool) -> dict[str, Any]:
     if not isinstance(table, dict):
         raise FleetConfigError(f"{where}: must be a table")
@@ -489,7 +516,7 @@ def _validate_host(entry: Any, index: int, source: str) -> HostConfig:
             raise FleetConfigError(f"{where}: invalid ssh_alias {ssh_alias!r}")
 
     bools: dict[str, bool] = {}
-    for bkey in ("eligible_workers", "eligible_builds", "interactive_candidate", "allow_private_repos"):
+    for bkey in ("eligible_workers", "eligible_builds", "interactive_candidate", "allow_private_repos", "memory_preferred"):
         if bkey in entry:
             if not isinstance(entry[bkey], bool):
                 raise FleetConfigError(f"{where}: `{bkey}` must be a boolean")
@@ -568,6 +595,7 @@ def _validate_host(entry: Any, index: int, source: str) -> HostConfig:
         ssh_alias=ssh_alias,
         enrolled_expected=enrolled,
         eligible_workers=bools["eligible_workers"],
+        memory_preferred=bools["memory_preferred"],
         eligible_builds=bools["eligible_builds"],
         interactive_candidate=bools["interactive_candidate"],
         allow_private_repos=bools["allow_private_repos"],
@@ -727,6 +755,15 @@ def _validate_fleet_document(
     elif require_base_defaults:
         raise FleetConfigError(f"{source}: [fleet.profiles] is required")
 
+    if "memory" in fleet:
+        memory = fleet["memory"]
+        where = f"{source}: [fleet.memory]"
+        if not isinstance(memory, dict):
+            raise FleetConfigError(f"{where} must be a table")
+        _check_unknown_keys(memory, {"heavy_commands"}, where)
+        if "heavy_commands" in memory:
+            out["heavy_commands"] = _validate_heavy_commands(memory["heavy_commands"], where)
+
     if "sync_deny" in fleet:
         sd = fleet["sync_deny"]
         if not isinstance(sd, dict):
@@ -849,6 +886,7 @@ def load_fleet_config(
         frontier_nats_ledger=bool(pick("frontier_nats_ledger") or False),
         profiles=merged_profiles,
         sync_deny_patterns=tuple(merged_patterns),
+        heavy_commands=tuple(pick("heavy_commands") or ()),
         hosts=tuple(hosts),
         base_path=str(bpath),
         overlay_path=str(ov_path) if ov_path is not None else None,
@@ -898,6 +936,8 @@ def load_repo_fleet_config(
         "path": str(cfg_path),
         "schema": REPO_SCHEMA_VERSION,
         "worker_os": "any",
+        "memory_class": "normal",
+        "heavy_commands": [],
         "build_os": "same",
         "lead_host": "auto",
         "required_capabilities": [],
@@ -921,6 +961,8 @@ def load_repo_fleet_config(
         raise FleetConfigError(
             f"{where}: unsupported `schema` {schema!r} (expected {REPO_SCHEMA_VERSION})"
         )
+
+    memory = validate_repo_memory(raw, where)
 
     worker_os = raw.get("worker_os", "any")
     if worker_os not in WORKER_OS_CHOICES:
@@ -984,6 +1026,7 @@ def load_repo_fleet_config(
         "path": str(cfg_path),
         "schema": schema,
         "worker_os": worker_os,
+        **memory,
         "build_os": build_os,
         "lead_host": lead_host,
         "required_capabilities": required_caps,

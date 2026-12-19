@@ -2421,6 +2421,7 @@ def _select_fleet_lead_host(
     explicit_host = (env.get("ADE_LOCAL_HOST") or "").strip()
     local_host = (resolved_local_host if allowed_hosts is not None else explicit_host) or "local"
     repo_lead_host = "auto"
+    repo_memory_class = "normal"
     try:
         fcfg = _load_sibling("ade_fleet_config")
     except Exception:  # noqa: BLE001
@@ -2429,6 +2430,7 @@ def _select_fleet_lead_host(
         try:
             rcfg = fcfg.load_repo_fleet_config(cwd)
             repo_lead_host = str(rcfg.get("lead_host") or "auto")
+            repo_memory_class = rcfg.get("memory_class", "normal")
         except fcfg.FleetConfigError as exc:
             raise EnsureError(f"invalid .ade/fleet.toml in {cwd}: {exc}") from None
         except Exception:  # noqa: BLE001
@@ -2483,6 +2485,7 @@ def _select_fleet_lead_host(
             )
             hp = frouter.select_host_for_slice(
                 kind="lead",
+                mem=repo_memory_class,
                 ranked_candidates=cands,
                 snapshot=snap,
                 caller_host=caller,
