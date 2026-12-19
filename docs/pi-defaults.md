@@ -125,7 +125,9 @@ its error, or its routing service cannot be read or identified. Dry runs report
 a confirmed cap without touching the latch. The state is locked and replaced atomically with mode 0600
 at `~/.local/state/ade/pi-defaults/blocks.json`. It contains only pool, failure
 class and timestamp. Both ordinary routing and ADE Auto honor it. Malformed
-state holds Pi routes and is preserved for inspection.
+state holds Pi routes and is preserved for inspection. Blocking a service
+again keeps its original reason and timestamp. Account-qualified Pi providers
+cannot latch their whole service.
 
 C4. `bin/pi-default --clear-block zai` removes only that latch after the operator
 has established recovery. A fresh positive balance does not by itself clear a

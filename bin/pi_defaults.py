@@ -132,24 +132,21 @@ _QUOTA = re.compile(
 
 def classify_cap(raw: object, model: str) -> str | None:
     """Classify a provider envelope from the daemon's own lastError field."""
-    if isinstance(raw, str):
-        match = _HTTP_ERROR.match(raw)
-        if not match:
-            return None
-        status = int(match[1])
-        try:
-            body, end = json.JSONDecoder().raw_decode(raw, match.end())
-        except (ValueError, RecursionError):
-            return None
-        suffix = raw[end:].strip()
-        if suffix:
-            metadata = _PI_ERROR_SUFFIX.fullmatch(suffix)
-            if not metadata or metadata[1] != model:
-                return None
-    elif isinstance(raw, dict):
-        status, body = raw.get("status"), raw
-    else:
+    if not isinstance(raw, str):
         return None
+    match = _HTTP_ERROR.match(raw)
+    if not match:
+        return None
+    status = int(match[1])
+    try:
+        body, end = json.JSONDecoder().raw_decode(raw, match.end())
+    except (ValueError, RecursionError):
+        return None
+    suffix = raw[end:].strip()
+    if suffix:
+        metadata = _PI_ERROR_SUFFIX.fullmatch(suffix)
+        if not metadata or metadata[1] != model:
+            return None
     error = body.get("error") if isinstance(body, dict) else None
     if not isinstance(error, dict) or not isinstance(error.get("message"), str):
         return None
@@ -157,14 +154,10 @@ def classify_cap(raw: object, model: str) -> str | None:
     if (model.startswith("anthropic/") and status == 400 and kind == "invalid_request_error"
             and message.startswith("You have reached your specified API usage limits.")):
         return "billing"
-    if status in (400, 402, 429) and kind in (
-        "invalid_request_error", "billing_error", "insufficient_quota", "rate_limit_error",
-    ):
-        if _BILLING.search(message):
-            return "billing"
-    if status in (400, 429) and kind in ("invalid_request_error", "insufficient_quota", "rate_limit_error"):
-        if _QUOTA.search(message):
-            return "quota"
+    if status in (402, 429) and kind == "billing_error" and _BILLING.search(message):
+        return "billing"
+    if status in (402, 429) and kind == "insufficient_quota" and _QUOTA.search(message):
+        return "quota"
     return None
 
 
@@ -183,11 +176,19 @@ def latch_from_snapshot(snapshot: dict, agent_id: str, *, dry_run: bool) -> dict
     model = snapshot.get("model")
     if not isinstance(model, str) or not re.fullmatch(r"[^/\s]+/\S+", model):
         return result
-    service = router.dispatch_service_name(provider, model)
+    namespace = model.partition("/")[0].lower()
+    for account_service, primary in router.PI_ACCOUNT_POOLS.items():
+        if namespace.startswith(primary + "-"):
+            return result
+        if namespace == primary:
+            service = account_service
+            break
+    else:
+        service = router.dispatch_service_name(provider, model)
     if service not in {s.name for s in router.SERVICES if s.acp_agent == "pi"}:
         return result
     raw = snapshot.get("lastError")
-    if not isinstance(raw, (str, dict)) or not raw:
+    if not isinstance(raw, str) or not raw:
         return result
     reason = classify_cap(raw, model)
     if reason is None:

@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import fcntl
 import json
+import math
 import os
 import re
 import stat
@@ -560,20 +561,19 @@ def _prune(cfg: Config, rd: Path) -> None:
 
 
 def _latch_worker_cap(cfg: Config, path: Path, rec: dict, snapshot: dict) -> None:
+    created = rec.get("created_at")
     if (rec.get("pi_cap_handled") or snapshot.get("provider") != "pi"
             or snapshot.get("status") != "error"
-            or cfg.now() - float(rec["created_at"]) > cfg.max_age_h * 3600):
+            or type(created) not in (int, float) or not math.isfinite(created)
+            or cfg.now() - created > cfg.max_age_h * 3600):
         return
     from pi_defaults import latch_from_snapshot
 
-    try:
-        result = latch_from_snapshot(snapshot, rec["agent_id"], dry_run=cfg.dry_run)
-        if result["outcome"] in ("latched", "would_latch"):
-            rec["pi_cap_handled"] = True
-            _save(cfg, path, rec)
-            cfg.events.append(f"{result['outcome']} {result['service']} ({result['reason']})")
-    except (OSError, ValueError):
-        cfg.warnings.append("could not record confirmed Pi cap")
+    result = latch_from_snapshot(snapshot, rec["agent_id"], dry_run=cfg.dry_run)
+    if result["outcome"] in ("latched", "would_latch"):
+        rec["pi_cap_handled"] = True
+        _save(cfg, path, rec)
+        cfg.events.append(f"{result['outcome']} {result['service']} ({result['reason']})")
 
 
 def scan(cfg: Config, *, list_agents: Callable[[], list[dict]] | None = None,
@@ -604,17 +604,30 @@ def scan(cfg: Config, *, list_agents: Callable[[], list[dict]] | None = None,
                           if isinstance(a, dict) and isinstance(a.get("id"), str)}
             except (DaemonError, OSError, ValueError):
                 cfg.warnings.append("could not read agent snapshots for Pi cap detection")
+        cutoff = cfg.now() - cfg.max_age_h * 3600
         for p in paths:
+            if latch_only:
+                snapshot = agents.get(p.stem)
+                if snapshot is None or snapshot.get("provider") != "pi" or snapshot.get("status") != "error":
+                    continue
+                try:
+                    if p.lstat().st_mtime < cutoff:
+                        continue
+                except OSError:
+                    continue
             rec = load_receipt(p)
             if rec is None:
                 cfg.warnings.append(f"{p.name}: unreadable or malformed receipt; ignored")
                 continue
-            try:
-                snapshot = agents.get(rec["agent_id"])
-                if snapshot is not None:
+            snapshot = agents.get(rec["agent_id"])
+            if snapshot is not None:
+                try:
                     _latch_worker_cap(cfg, p, rec, snapshot)
-                if latch_only:
-                    continue
+                except Exception:  # noqa: BLE001 - latch failures cannot prevent report judgment
+                    cfg.warnings.append("could not record confirmed Pi cap")
+            if latch_only:
+                continue
+            try:
                 res = judge(cfg, p, rec)
             except Exception as exc:  # noqa: BLE001 - one bad receipt must never stop the pass over the others
                 cfg.warnings.append(f"{p.name}: judging failed: {type(exc).__name__}: {exc}")

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import plistlib
+import runpy
 import subprocess
 import sys
 import textwrap
@@ -12,6 +13,7 @@ import time
 import tomllib
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -769,3 +771,39 @@ def test_marker_is_the_exact_text_we_set(e):
     (e.fake / "pp.state.json").write_text(json.dumps({"n": 1, "items": {"S1": "t1: waiting on X"}}))
     r = e.run("ack", "--task", "t1", "--yes")
     assert "not cleared (absent)" in r.stdout and pp_state(e)["items"] == {"S1": "t1: waiting on X"}
+
+
+
+def test_daemon_scan_keeps_rows_when_cap_pass_fails(e, monkeypatch, capsys):
+    for name, value in e.env().items():
+        if name.startswith(("ADE_PROGRESS_", "FAKE_", "PASEO_")):
+            monkeypatch.setenv(name, value)
+    progress = runpy.run_path(str(SCRIPT))
+    run_scan = progress["cmd_scan"]
+    monkeypatch.setitem(run_scan.__globals__, "_use_daemon", lambda: True)
+
+    import ade_no_report
+
+    class Daemon:
+        def __init__(self, *, timeout):
+            assert timeout > 0
+
+        def list_agents(self):
+            return [{"id": "worker", "provider": "pi", "status": "idle"}]
+
+    def fail_scan(*args, **kwargs):
+        raise ade_no_report.NoReportError("unusable receipt directory")
+
+    def candidates(st, decls, paseo, rows, deadline, rep):
+        assert rows["worker"]["status"] == "idle"
+        rep["health"].append("rows reached reminder selection")
+        return []
+
+    monkeypatch.setattr(ade_no_report, "scan", fail_scan)
+    monkeypatch.setattr(progress["paseo_client"], "PaseoClient", Daemon)
+    monkeypatch.setitem(run_scan.__globals__, "candidates", candidates)
+    assert run_scan(SimpleNamespace(yes=True, json=True)) == 0
+    assert json.loads(capsys.readouterr().out)["health"] == [
+        "could not scan launch receipts for Pi caps",
+        "rows reached reminder selection",
+    ]

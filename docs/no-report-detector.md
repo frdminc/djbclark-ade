@@ -79,7 +79,9 @@ See [Pi defaults](pi-defaults.md#c-failure-and-recovery).
 The regular `ade-progress scan --yes` reuses its daemon snapshot batch for the
 same receipt check. This runs every five minutes via the Linux Progress timer
 and the macOS agent sweep. That pass only checks the latch and leaves the
-report and notice workflow to the optional no-report watcher.
+report and notice workflow to the optional no-report watcher. It opens only
+receipts for errored Pi workers whose receipt files were modified within the
+48-hour window. The optional watcher handles receipt expiration and pruning.
 
 ## Install (operator; merging changes nothing live)
 

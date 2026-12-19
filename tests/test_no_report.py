@@ -676,9 +676,10 @@ def test_worker_cap_is_independent_of_report_and_consumed_once(w, monkeypatch, t
     blocks = tmp_path / "blocks.json"
     monkeypatch.setenv("ADE_PI_DEFAULTS_BLOCKS", str(blocks))
     w.report.write_text("DONE\n")
+    os.utime(w.receipt, (w.clock, w.clock))
     snapshot = {"id": WORKER, "status": "error", "provider": "pi",
                 "model": "anthropic/claude-sonnet-5-5",
-                "lastError": '400 {"error":{"type":"invalid_request_error","message":"Out of credits"}}'}
+                "lastError": '402 {"error":{"type":"billing_error","message":"Out of credits"}}'}
     assert nr.scan(w.cfg(dry_run=True), list_agents=lambda: [snapshot]) == {WORKER: nr.REPORTED}
     assert not blocks.exists()
     assert "pi_cap_handled" not in w.rec()
@@ -691,3 +692,26 @@ def test_worker_cap_is_independent_of_report_and_consumed_once(w, monkeypatch, t
     pi_defaults.update_block("anthropic", None)
     assert nr.scan(w.cfg(), list_agents=lambda: [snapshot]) == {WORKER: nr.REPORTED}
     assert json.loads(blocks.read_text())["blocked"] == {}
+
+
+
+def test_latch_failure_still_judges_receipt(w, monkeypatch):
+    def fail(*args):
+        raise ImportError("unavailable latch")
+
+    monkeypatch.setattr(nr, "_latch_worker_cap", fail)
+    cfg = w.cfg()
+    assert nr.scan(cfg, list_agents=lambda: [{"id": WORKER}]) == {WORKER: "grace-started"}
+    assert cfg.warnings == ["could not record confirmed Pi cap"]
+
+
+def test_latch_only_does_not_open_old_receipt(w, monkeypatch):
+    old = w.clock - (nr.DEFAULT_MAX_AGE_H + 1) * 3600
+    os.utime(w.receipt, (old, old))
+
+    def fail_if_loaded(path):
+        pytest.fail(f"old receipt loaded: {path}")
+
+    monkeypatch.setattr(nr, "load_receipt", fail_if_loaded)
+    snapshots = [{"id": WORKER, "provider": "pi", "status": "error"}]
+    assert nr.scan(w.cfg(), list_agents=lambda: snapshots, latch_only=True) == {}

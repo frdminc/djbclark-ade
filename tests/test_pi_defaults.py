@@ -256,7 +256,10 @@ SPEND_CAP = (
 @pytest.mark.parametrize(("raw", "reason"), [
     (SPEND_CAP, "billing"),
     ('402 {"error":{"type":"billing_error","message":"Out of credits"}}', "billing"),
-    ({"status": 429, "error": {"type": "rate_limit_error", "message": "Your weekly limit has been reached"}}, "quota"),
+    ('429 {"error":{"type":"insufficient_quota","message":"Your weekly limit has been reached"}}', "quota"),
+    ({"status": 402, "error": {"type": "billing_error", "message": "Out of credits"}}, None),
+    ('400 {"error":{"type":"invalid_request_error","message":"Invalid tool name: out of credits"}}', None),
+    ('400 {"error":{"type":"invalid_request_error","message":"Invalid schema key: daily limit exceeded"}}', None),
     ('429 {"error":{"type":"insufficient_quota","message":"You exceeded your current quota"}}', "quota"),
     ("429", None),
     ("quota exhausted", None),
@@ -277,6 +280,10 @@ def test_classify_worker_cap(raw, reason):
     ({"provider": "claude"}, 0, "not_pi"),
     ({"model": "unmapped/example"}, 3, "unknown"),
     ({"model": "ade/auto"}, 3, "unknown"),
+    ({"model": "clinepass-t-e/example",
+      "lastError": '402 {"error":{"type":"billing_error","message":"Out of credits"}}'}, 3, "unknown"),
+    ({"model": "opencode-go-dclark/example",
+      "lastError": '402 {"error":{"type":"billing_error","message":"Out of credits"}}'}, 3, "unknown"),
     ({"lastError": None, "tool_output": SPEND_CAP}, 3, "unknown"),
     ({"lastError": "429", "prompt": SPEND_CAP}, 0, "no_cap"),
     ({"id": "different"}, 3, "unknown"),
@@ -312,3 +319,13 @@ def test_latch_preserves_first_record_and_timestamp():
     defaults.update_block("anthropic", "quota")
     assert path.read_bytes() == before
     assert router.pi_blocked_services() == {"anthropic"}
+
+
+@pytest.mark.parametrize(("namespace", "service"), [("clinepass", "clinepass"), ("opencode-go", "go")])
+def test_primary_pi_account_maps_to_its_service(namespace, service):
+    model = f"{namespace}/example"
+    snapshot = {"id": "worker", "provider": "pi", "status": "error", "model": model,
+                "lastError": '402 {"error":{"type":"billing_error","message":"Out of credits"}}'
+                             f' (stopReason=error, model={model})'}
+    result = defaults.latch_from_snapshot(snapshot, "worker", dry_run=True)
+    assert (result["outcome"], result["service"]) == ("would_latch", service)
