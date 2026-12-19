@@ -18,6 +18,8 @@ description: >-
 
 Canonical source: `skills/kiri/SKILL.md` (linked globally by `bin/skill-everywhere`). Hub router: [`../vm-and-containers/SKILL.md`](../vm-and-containers/SKILL.md).
 
+**Placement.** Running a VM or container is memory-heavy. Use `route_agent.py plan --mem heavy` to prefer bigmac when available. Pass `--os macos` when the runtime requires macOS and follow the runtime's launch rules.
+
 ## A. How Kiri is wired on `bigmac`
 
 - **Active default `docker` engine:** `docker` (`~/.kiri/bin/docker`, `context: kiri`, socket `~/.kiri/run/docker.sock`) connects directly to Kiri (`0.3.0+`, `/Applications/Kiri.app`).

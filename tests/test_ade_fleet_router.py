@@ -853,6 +853,7 @@ def test_resolve_caller_rpc_ready_checks_live_listening_socket(tmp_path: Path, m
         ("offline", "vps-hub", "memory_heavy_fallback:"),
         ("frontier", "vps-hub", "memory_heavy_fallback:"),
         ("slice", "mac", "memory_heavy_fallback:"),
+        ("macos_required", "mac", "memory_heavy_fallback:"),
         ("local", "origin", "memory_heavy_fallback:"),
     ],
 )
@@ -878,6 +879,8 @@ def test_memory_placement(case: str, target: str, reason: str) -> None:
         online.remove("srv_bigmac")
         if case == "slice":
             beacons["vps-hub"].update(slice_mem_max_mb=10000, slice_non_reclaimable_mb=7000)
+    elif case == "macos_required":
+        online.remove("srv_bigmac")
     elif case == "local":
         online.clear()
 
@@ -891,6 +894,7 @@ def test_memory_placement(case: str, target: str, reason: str) -> None:
         snapshot=snap,
         caller_host="origin",
         caller_os="macos",
+        requested_os="macos" if case == "macos_required" else None,
         online_server_ids=online,
         now_ts=now,
     )
@@ -900,5 +904,7 @@ def test_memory_placement(case: str, target: str, reason: str) -> None:
         assert placement.host_candidates_rejected["bigmac"]
     if case == "heavy":
         assert placement.host_tier == "interactive"
+    if case == "macos_required":
+        assert "os_mismatch:linux!=macos" in placement.host_candidates_rejected["vps-hub"]
     if case == "frontier":
         assert placement.selected_model == "winner"

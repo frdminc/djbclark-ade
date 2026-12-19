@@ -13,6 +13,8 @@ description: >-
 
 Canonical source: `skills/apple-container/SKILL.md` (linked globally by `bin/skill-everywhere`). Hub router: [`../vm-and-containers/SKILL.md`](../vm-and-containers/SKILL.md).
 
+**Placement.** Running a VM or container is memory-heavy. Use `route_agent.py plan --mem heavy` to prefer bigmac when available. Pass `--os macos` when the runtime requires macOS and follow the runtime's launch rules.
+
 ## A. When to pick Apple `container` (vs `kiri` or `tart`)
 
 - You need **hardware VM isolation per container** (`Virtualization.framework` microVM with real root inside PID 1, clean teardown on exit, zero shared kernel state).

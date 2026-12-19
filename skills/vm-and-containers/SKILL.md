@@ -19,6 +19,8 @@ description: >-
 
 Canonical source: `skills/vm-and-containers/SKILL.md` (linked globally by `bin/skill-everywhere`).
 
+**Placement.** Running a VM or container is memory-heavy. Use `route_agent.py plan --mem heavy` to prefer bigmac when available. Pass `--os macos` when the runtime requires macOS and follow the lease and launch rules on the selected host.
+
 Lease local guests before starting them and refresh during work. Stop them and release the lease when done.
 The reaper is a backstop for forgotten VMs.
 Use `ade-vm-reaper lease acquire --backend podman --name NAME` before `podman machine start` or

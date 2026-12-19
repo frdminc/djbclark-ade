@@ -13,6 +13,8 @@ description: >-
 
 Canonical source: `skills/tart/SKILL.md` (linked globally by `bin/skill-everywhere`). Hub router: [`../vm-and-containers/SKILL.md`](../vm-and-containers/SKILL.md).
 
+**Placement.** Running a VM or container is memory-heavy. Use `route_agent.py plan --mem heavy` to prefer bigmac when available. Pass `--os macos` when the runtime requires macOS and follow the runtime's launch rules.
+
 ## A. When to use Tart (vs `kiri` or `apple-container`)
 
 - **macOS guests** (app/daemon/installer testing, `tendcf` `state1-vm` checks): macOS CI runners have no Apple-Silicon nested virt, so CI-first cannot replace a local macOS Tart VM.

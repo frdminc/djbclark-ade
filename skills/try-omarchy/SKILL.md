@@ -13,6 +13,8 @@ description: >-
 
 Canonical source: `skills/try-omarchy/SKILL.md` (linked globally by `bin/skill-everywhere`). Hub router: [`../vm-and-containers/SKILL.md`](../vm-and-containers/SKILL.md).
 
+**Placement.** Running a VM or container is memory-heavy. Use `route_agent.py plan --mem heavy` to prefer bigmac when available. Pass `--os macos` when the runtime requires macOS and follow the runtime's launch rules.
+
 ## A. What Try Omarchy is (verified 2026-12-06)
 
 - **App:** `/Applications/Try Omarchy.app` (`omacom/try-omarchy`, `dev.tryomarchy.native`, Apple Silicon macOS 15+).
