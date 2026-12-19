@@ -165,7 +165,13 @@ async function connectClient(hostArg) {
       if (!endpoint) throw new Error(`Paseo daemon at ${home} reported no listen or owner endpoint`);
       if (!instance?.ownerEndpoint) {
         if (typeof serverMod.readLocalCredentialForTarget === "function") {
-          localCredential = await serverMod.readLocalCredentialForTarget(home, endpoint).catch(() => undefined);
+          // Paseo 0.21+ returns the credential synchronously; older builds return a promise.
+          // `await` accepts both, and a throw or rejection means no credential.
+          try {
+            localCredential = await serverMod.readLocalCredentialForTarget(home, endpoint);
+          } catch {
+            localCredential = undefined;
+          }
         } else {
           localCredential = readLegacyLocalCredential(home);
         }

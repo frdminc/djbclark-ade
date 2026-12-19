@@ -1,0 +1,1 @@
+- `paseo-set-model`: accept the synchronous `readLocalCredentialForTarget` of Paseo 0.21.1 (the helper failed with `.catch is not a function` when the daemon reported no owner endpoint).
