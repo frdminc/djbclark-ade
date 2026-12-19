@@ -446,8 +446,10 @@ class Smoke:
             self.cases.append(c)
             return
         c["sent_at"] = utc_iso()
-        r = self.send(aid, self.ack_prompt(nonce), env=self.env(agent_id=pid), hargs=["--host", self.self_url])
-        c["receipt"] = {"status": r["status"], "peer_agent": pid}
+        # Explicit Class 1 (120 s promotion budget): the default is Class 3 (600 s), which the observation window below cannot cover.
+        extra = ["--delivery-class", "1"]
+        r = self.send(aid, self.ack_prompt(nonce), env=self.env(agent_id=pid), extra=extra, hargs=["--host", self.self_url])
+        c["receipt"] = {"status": r["status"], "peer_agent": pid, "extra": extra}
         if self.rejected(c, r):
             return
         self.observe(c, aid, nonce, self.class1_wait + 90, trigger=trig)

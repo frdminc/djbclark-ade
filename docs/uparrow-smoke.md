@@ -44,7 +44,7 @@ another agent also fails the gate (that is the point: nobody should need to clic
 | `c` | `sourceless_after_stop` | a send with no `PASEO_AGENT_ID` (a script or launchd job), marked through `ade_send_origin`, queued during a long turn that is then Stopped, drains once the agent is idle | **fail** (held as a human prompt) |
 | `d` | `human_after_stop` | a human-source prompt (no origin at all) queued during a long turn that is then Stopped drains once idle: the operator's "everything auto-drains" | **fail** (held until the GUI click) |
 | `e` | `peer_long_class3` | a Class 3 peer item during a long turn soft-steers at about 600 s (skipped by `--quick`) | fail (queue-only) |
-| `f` | `cross_host` | a cross-host peer item is promoted (needs `--peer-host` and `--self-url`; skipped otherwise; not verifiable until a Fork 15 pair exists) | fail (queue-only) |
+| `f` | `cross_host` | a cross-host peer item, sent with an explicit `--delivery-class 1`, is promoted (needs `--peer-host` and `--self-url`; skipped otherwise; not verifiable until a Fork 15 pair exists) | fail (queue-only) |
 
 Cases `c` and `d` queue the item **while a long turn runs and then Stop it** (`paseo agent stop`): that is the moment a fork 13 daemon holds
 a human-source item for the GUI up-arrow (an item sent to an agent that is already idle just starts a turn and would prove nothing; the first

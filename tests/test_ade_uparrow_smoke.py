@@ -351,6 +351,19 @@ def test_cross_host_case_is_skipped_without_a_peer_host(tmp_path, monkeypatch):
     assert f["skipped"] and "no --peer-host" in f["detail"]
 
 
+def test_cross_host_case_sends_an_explicit_class_1_item_to_the_peer_host(tmp_path, monkeypatch):
+    d, _, path = patched_run(tmp_path, monkeypatch, False, "--quick", "--peer-host", "10.0.0.9:7263", "--self-url", "10.0.0.5:7263")
+    f = by_id(json.loads(path.read_text()))["f"]
+    assert not f.get("skipped")
+    sends = [c for c in d.calls if "send" in c and "-f" in c[-1] and "--" in c]
+    assert len(sends) == 1
+    argv = sends[0]
+    assert argv[argv.index("--host") + 1] == "10.0.0.5:7263"
+    assert argv[argv.index("--delivery-class") + 1] == "1"  # the default (Class 3, 600 s) outlasts the case's observation window
+    assert f["receipt"]["extra"] == ["--delivery-class", "1"]
+    assert [s["class"] for s in d.sends if s["target"] == TARGET and s["agent"] == f["receipt"]["peer_agent"]] == ["1"]
+
+
 def test_host_args_for_local_names_and_remote():
     assert smoke.host_args_for("local") == [] and smoke.host_args_for("") == []
     assert smoke.host_args_for("10.0.0.5:7263") == ["--host", "10.0.0.5:7263"]
