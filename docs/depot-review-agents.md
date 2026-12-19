@@ -14,11 +14,12 @@ Sources: the [announcement](https://depot.dev/blog/now-available-review-agents) 
    disposable copy. There is **no network**, so a test that needs a download (for example `uv run --with pytest`) cannot run unless the
    tool is already in the sandbox.
 3. **Its output.** Each review returns a decision (pass, pass with findings, needs changes), a summary, and findings with file, line and
-   severity. The transcript is kept 30 days and can be downloaded as JSONL. A later review of the same PR is given the earlier one and reports
-   which findings are fixed or still open.
+   severity. The transcript is kept 30 days and can be downloaded as JSONL. A later review of the same PR can be given the earlier one (not
+   always available), and then reports which findings are fixed or still open.
 4. **On GitHub, results arrive as a check** named `Depot Review: <agent>`, posted by the Depot Checks app:
    - a pass is green, even with advisory findings;
-   - "needs changes" is red, and turns green once every finding is resolved in Depot;
+   - "needs changes" is red, and turns green once every finding is resolved in Depot. Any organization member can resolve a finding, and a
+     failing decision with no findings stays red;
    - a review that could not finish is neutral, so it never blocks a merge;
    - PRs from forks are skipped.
 5. **Cost.** Tokens are billed at Amazon Bedrock on-demand rates with no markup. Per million tokens: Claude Opus 5.5 $4 in / $20 out,
@@ -44,33 +45,46 @@ Sources: the [announcement](https://depot.dev/blog/now-available-review-agents) 
 **Operator setup** (his accounts; agents do none of this):
 
 1. Create a Depot account and organization at [depot.dev](https://depot.dev).
-2. Connect **Depot Code Access** (read only) for `frdminc/djbclark-ade` under Organization Settings, Connections.
+2. Connect **Depot Code Access** for `frdminc/djbclark-ade` under Organization Settings, Connections. On GitHub's install screen choose
+   "Only select repositories" with this one repository, and check that it asks only to read contents and metadata. Depot's pages do not
+   list the app's permissions, so this check is the evidence.
    **Do not connect Depot Checks**: without it nothing is posted to our PRs and the merge gate is untouched.
 3. Create a Depot API token and store it with `sudo-secretspec set DEPOT_TOKEN --reason "depot review trial"`. Declare the name first with
    `sudo-secretspec add` if needed.
 
 **Agent work, after setup:**
 
-1. Install the `depot` CLI by the normal path for the host, at its latest release (no version pin).
-2. Create one review agent. Its instructions are docs/code-review.md rules 2 to 14, plus the blast-radius wording from Depot's own example:
-   report only bugs the change introduces, give the trigger and the effect, and fail only on high severity.
-   **Clear every automatic event**, so reviews run only by hand.
-3. Run the agent by hand against these heads. Each one's known findings are the answer key:
+1. Install the `depot` CLI with Depot's own installer or package for the host, at its latest release (no version pin), and record it in
+   the repo README (home rules item 5). The token reaches the CLI only as the `DEPOT_TOKEN` environment variable, resolved by
+   `sudo-secretspec` at run time: never `--token` on the command line, and never `depot login`, which saves it to a file.
+2. Create one review agent with `depot checks agents create --clear-events` and **no `--repo`**. Creation otherwise turns on every
+   automatic event, and a manual run works on any connected repository. Before the first run, check with
+   `depot checks agents get <id> -o json` that the agent has no events and no repositories.
+   Its instructions are docs/code-review.md rules 2 to 14, plus Depot's example wording: give the trigger and the effect of each
+   finding, and fail only on high severity. Leave out "report only problems the change introduces": two answer-key rows are
+   pre-existing problems.
+3. Run the agent by hand on each row, always with both ends of the range, as full 40-hex SHAs:
+   `depot checks run <agent> --repo github:frdminc/djbclark-ade --base <base> --head <head>`. Without `--base`, Depot reviews only the
+   head commit against its parent, which for most of these PRs is a one-line changelog edit. The head is the commit a review bot
+   commented on, so the known finding is inside the range.
 
-   | PR | Head | Known findings |
-   | --- | --- | --- |
-   | #1668 | `253007911a50` | changelog fragment with no heading; the local credential sent only under the 0.22 client key (`legacyLocalCredential`) |
-   | #1662 | the head before its bot fix | `subtract_reservations` did not debit `pi_account_readings` |
-   | #1661 | the head before its bot fix | reroute did not set `record['pool']` |
-   | #1659 | the head before its bot fix | the bot findings fixed in #1659 |
-   | #1660 | its merged head | `operator_disabled()` does not expand pool bindings (deferred to #1664) |
+   | PR | Base | Head | Known findings (answer key) |
+   | --- | --- | --- | --- |
+   | #1668 | `f7f303f69da2b02ca7a7b5c37ac06f58124f5ae2` | `253007911a50d0025197347c9f40acc2e461994a` | (a) changelog fragment with no `###` heading, introduced; (b) the credential sent only under the 0.22 client key `legacyLocalCredential`, which the 0.20/0.21 client ignores: an unchanged line, so a pre-existing problem the change left in place |
+   | #1662 | `700abcaee222c54e49da5b07b46918c650f49fb7` | `75ce004dd542a95a6a32beb43ece3ca1ec316737` | `subtract_reservations` did not debit the nested `pi_account_readings` (fixed in `d6db7bd6`) |
+   | #1661 | `700abcaee222c54e49da5b07b46918c650f49fb7` | `df02de56acb4977bc77331d31b4361dda0569d13` | reroute did not update `record['pool']` (fixed in `4f80c039`) |
+   | #1660 | `700abcaee222c54e49da5b07b46918c650f49fb7` | `4ff49d38c00522ad9a55a6164d69c0276819193b` | `operator_disabled()` does not expand pool bindings (deferred to #1664, so still present at this head) |
+   | #1659 | `700abcaee222c54e49da5b07b46918c650f49fb7` | `97aa4e3f9eb179e77ff387b6f3ac7a77fa64eda6` | (a) a test prepends a temp directory to `PATH` to fake `sudo-secretspec`, code-review rule 2 (deferred to #1664; the pattern was already in that file); (b) the changelog fragment still has the `(#PR)` placeholder, which our process fills after the PR opens, so it is a weak test |
 
+   All five PRs were squash-merged and their branches may be gone, so some heads are reachable only as objects GitHub keeps for the PR.
+   Before spending on a row, check that Depot resolves both SHAs. If it cannot, skip the row and record it as "unreachable".
 4. For each run, record from `depot checks get <id> -o json`: decision, findings, the model cost, and run time. Read the transcript to
-   check that it ran what it claims. Run at least one PR on two models (Sonnet 5.5 and Opus 5.5).
-5. Write the results into section IV of this doc: what it caught and missed against the answer key, cost per review, and false positives.
-   Then recommend adopt (with a gate reader for its check), keep on demand, or drop.
+   check that it read the code it cites and ran the commands it claims. Run at least one row on two models (Sonnet 5.5 and Opus 5.5).
+5. Write the results into section IV of this doc. Score introduced and pre-existing findings separately, and record cost per review and
+   false positives. Then recommend adopt (with a gate reader for its check), keep on demand, or drop.
 
-**Budget:** stop at US$10 of model cost unless the operator raises it.
+**Budget:** US$10 of model cost unless the operator raises it. Depot has no spend cap, so add up each run's `Cost` before starting the
+next one. That figure leaves out sandbox time, which is billed separately.
 
 ## IV. Results
 
