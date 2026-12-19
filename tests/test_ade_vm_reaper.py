@@ -23,7 +23,7 @@ def host(tmp_path):
     tools.mkdir()
     log = tmp_path / "calls"
     state = tmp_path / "state"
-    env = {**os.environ, "PATH": str(tools), "XDG_STATE_HOME": str(state),
+    env = {**os.environ, "ADE_VM_REAPER_TOOL_DIR": str(tools), "XDG_STATE_HOME": str(state),
            "VM_FIXTURE_LOG": str(log)}
     root = state / "djbclark-ade"
 
@@ -69,6 +69,26 @@ def test_absent_backends_do_not_create_state(host):
     assert cli("reap", "--apply").returncode == 0
     assert not calls()
     assert not state.exists()
+
+
+def test_tool_dir_missing_backend_does_not_consult_path(monkeypatch, tmp_path):
+    looked_up = []
+
+    def path_lookup(tool):
+        looked_up.append(tool)
+        return "/system/bin/limactl" if tool == "limactl" else None
+
+    monkeypatch.delenv("ADE_VM_REAPER_TOOL_DIR", raising=False)
+    monkeypatch.setattr(reaper.shutil, "which", path_lookup)
+    assert reaper.tool_path("limactl") == "/system/bin/limactl"
+    looked_up.clear()
+
+    monkeypatch.setenv("ADE_VM_REAPER_TOOL_DIR", str(tmp_path))
+    assert reaper.inventory() == {}
+    assert reaper.inspect(tmp_path, 900, apply=True) == ([], [], 0)
+    with pytest.raises(reaper.ProbeError, match="executable unavailable"):
+        reaper.command("limactl", "stop", "box")
+    assert looked_up == []
 
 
 def test_lease_lifecycle_and_dry_run(host):

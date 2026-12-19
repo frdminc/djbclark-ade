@@ -7,6 +7,11 @@ under `vm_idle_offenders` in `load-watch status --json`.
 Absent tools are skipped. The reaper issues graceful stop commands and preserves
 VM disks, images and state. Route VM work to bigmac.
 
+For fake backend tests, set `ADE_VM_REAPER_TOOL_DIR` to the directory containing
+the fake executables. Inventory and reaper commands use absolute paths from that
+directory. Tools missing from it are unavailable, including the Paseo peer check
+and the optional macOS process probe. When unset, the reaper uses the host tools.
+
 ## Lease a job
 
 ADE has no executable VM launch path. Its skills instruct callers to acquire a

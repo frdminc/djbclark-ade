@@ -29,10 +29,23 @@ class ProbeError(Exception):
     pass
 
 
+def tool_path(name):
+    directory = os.environ.get("ADE_VM_REAPER_TOOL_DIR")
+    if directory is None:
+        return shutil.which(name)
+    if not directory or Path(name).name != name:
+        return None
+    candidate = Path(directory).absolute() / name
+    return str(candidate) if candidate.is_file() and os.access(candidate, os.X_OK) else None
+
+
 def command(*argv, accepted=(0,), timeout=3):
+    executable = tool_path(argv[0])
+    if not executable:
+        raise ProbeError(f"{argv[0]} {argv[1]}: executable unavailable")
     try:
         result = subprocess.run(
-            argv, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            [executable, *argv[1:]], stdin=subprocess.DEVNULL, capture_output=True, text=True,
             errors="replace", timeout=timeout, env={**os.environ, "LC_ALL": "C"},
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
@@ -190,10 +203,10 @@ def probe(tool):
         return [], f"{tool}: {exc}"
 
 
-def omarchy():
+def omarchy(ps_bin=None):
     from ade_try_omarchy import detect_vm_processes
 
-    info = detect_vm_processes()
+    info = detect_vm_processes(ps_bin=ps_bin)
     if info["note"]:
         return [], "try-omarchy: process inventory unavailable"
     if not info["vm_running"]:
@@ -202,14 +215,17 @@ def omarchy():
 
 
 def inventory():
-    installed = [tool for tool in PROBES if shutil.which(tool)]
+    installed = [tool for tool in PROBES if tool_path(tool)]
     results = {}
     if installed:
         with ThreadPoolExecutor(max_workers=len(installed)) as pool:
             results = dict(zip(installed, pool.map(probe, installed)))
     # Try Omarchy ships as a macOS app and has no backend executable on PATH.
     if sys.platform == "darwin":
-        results["try-omarchy"] = omarchy()
+        if "ADE_VM_REAPER_TOOL_DIR" not in os.environ:
+            results["try-omarchy"] = omarchy()
+        elif ps_bin := tool_path("ps"):
+            results["try-omarchy"] = omarchy(ps_bin)
     return results
 
 
@@ -348,7 +364,7 @@ def audit(root, backend, name, action, result):
 def inspect(root, grace, *, apply=False):
     probes = inventory() if not apply else None
     if probes == {} or (apply and sys.platform != "darwin"
-                        and not any(shutil.which(tool) for tool in PROBES)):
+                        and not any(tool_path(tool) for tool in PROBES)):
         return [], [], 0
     directory = root / "vm-leases"
     with lock(directory) if apply else nullcontext():
