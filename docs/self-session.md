@@ -315,15 +315,22 @@ Use the Paseo provider ID followed by the exact model ID shown by inspect.
 For Pi, the model ID can itself contain slashes. The Paseo provider must match
 the original record. If the operator also changed the thinking level, include
 `--thinking LEVEL` with the exact live value. The attestation must contain
-nonblank text and is limited to 1024 characters. When the record requires judgment
+nonblank printable text and is limited to 1024 characters. When the record requires judgment
 effort, set the successor to an eligible thinking level such as `high` in Paseo
 first, and pass that level with `--thinking` if it changed. The verified modeless
 Pi exemption also applies here.
 
-The command reads the existing successor and updates the locked record only
-while it is awaiting its initial acknowledgement. It appends the previous
-and current routes and thinking levels, attestation, UTC time, and invoking
-agent ID to `route_changes`. The successor then runs the regular `accept`.
+The successor, predecessor, or recorded cross-agent requester can update the
+locked record while the successor awaits its initial acknowledgement. Each change
+appends the previous and current routes and thinking levels, attestation, UTC time,
+and invoking agent ID to `route_changes`. The command requires a model or thinking
+change and accepts at most eight entries within the record's 256 KiB read limit.
+
+The successor then runs the regular `accept`. Route approval supersedes the
+automatic route evidence. `check-scope` reports `scope-unverified` for further work
+until a new handoff verifies its scope. For routed retries, the previous pool is
+excluded and the replacement pool comes from the router's model-to-pool mapping.
+If that mapping is unavailable, automatic retry stops until a route can be verified.
 
 #### Finish the handoff
 

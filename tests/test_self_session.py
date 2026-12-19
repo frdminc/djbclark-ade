@@ -7159,6 +7159,105 @@ def test_effort_capable_judgment_requires_actual_readback(scope_handoff):
     assert ss.verified_modeless_pi({'thinking': None}, {'Provider': 'pi', 'AvailableModes': []}) is False
 
 
+def test_probe_check_scope_laundering_via_reroute(scope_handoff):
+    from ade_lifecycle import VALID_WORK_PROFILES
+
+    service, native, checkpoint, kinds = scope_handoff
+    record = service.handoff(checkpoint, quiesced=True, work_profile='complex_code')
+    path = Path(record['record'])
+    assert kinds == ['judgment']
+    assert record['lifecycle_routing']['selected']['model'] == 'gpt-6-sol'
+    native.rows[SUCC].update(Model='gpt-6-luna', Thinking='high')
+    service.reroute(path, model='codex/gpt-6-luna', operator_attested='Approved')
+    assert accept(service, record, path)['status'] == 'acknowledged'
+    for profile in VALID_WORK_PROFILES:
+        result = service.check_scope(path, profile)
+        if profile == 'done':
+            assert result['status'] == 'scope-ok'
+        else:
+            assert result['status'] == 'scope-unverified'
+            assert result['reason'] == 'automatic-route-evidence-superseded-by-reroute'
+
+
+def test_reroute_history_appends_and_stops_at_limit(setup):
+    service, native, record, path = _codex_handoff_setup(setup)
+    for index in range(ss.MAX_ROUTE_CHANGES):
+        model = 'gpt-6-sol' if index % 2 == 0 else 'gpt-6-luna'
+        native.rows[SUCC]['Model'] = model
+        updated = service.reroute(path, model=f'codex/{model}', operator_attested=f'Approval {index}')
+        if index == 1:
+            assert [change['from'] for change in updated['route_changes']] == ['codex/gpt-6-luna', 'codex/gpt-6-sol']
+            assert [change['to'] for change in updated['route_changes']] == ['codex/gpt-6-sol', 'codex/gpt-6-luna']
+    before = path.read_bytes()
+    native.rows[SUCC]['Model'] = 'gpt-6-sol'
+    with pytest.raises(ss.SessionError, match='history is full'):
+        service.reroute(path, model='codex/gpt-6-sol', operator_attested='Approved again')
+    assert path.read_bytes() == before
+    assert len(service.status(path)['route_changes']) == ss.MAX_ROUTE_CHANGES
+
+
+def test_reroute_preserves_readable_record_at_size_limit(setup):
+    service, native, record, path = _codex_handoff_setup(setup)
+    record['padding'] = 'x' * (ss.SESSION_RECORD_MAX_BYTES - path.stat().st_size - 60)
+    service.save(path, record)
+    before = path.read_bytes()
+    native.rows[SUCC]['Model'] = 'gpt-6-sol'
+    with pytest.raises(ss.SessionError, match='updated session record exceeds byte limit'):
+        service.reroute(path, model='codex/gpt-6-sol', operator_attested='é' * 1024)
+    assert path.read_bytes() == before
+    assert service.status(path) == record
+
+
+@pytest.mark.parametrize('judgment_floor', [False, True])
+def test_rerouted_pi_successor_accepts_and_retry_excludes_both_pools(setup, judgment_floor):
+    service, native, checkpoint = setup
+    native.route_choice = {'service': 'clinepass', 'agent': 'pi',
+                           'model': 'clinepass/cline-pass/deepseek-v4.1-flash --effort high'}
+    record = service.handoff(checkpoint, quiesced=True, route_kind='judgment')
+    path = Path(record['record'])
+    if judgment_floor:
+        record['lifecycle_routing'] = {'judgment_floor': True}
+    record['thinking'] = 'low'
+    service.save(path, record)
+
+    service.env['PASEO_AGENT_ID'] = SUCC
+    new_model = 'opencode-go-t-e/deepseek-v4.1-flash'
+    native.rows[SUCC].update(Model=new_model, Thinking='high')
+    updated = service.reroute(path, model=f'pi/{new_model}', thinking='high', operator_attested='Approved')
+    assert updated['pool'] == 'opencode-go'
+    assert updated['excluded_pools'] == ['clinepass']
+    assert updated['route_changes'][0]['agent_id'] == SUCC
+    assert accept(service, record, path)['status'] == 'ack-pending-turn'
+    if judgment_floor:
+        return
+
+    service.env['PASEO_AGENT_ID'] = PRED
+    native.rows[SUCC]['Status'] = 'error'
+    assert service.verify_turn(path)['status'] == 'first-turn-failed'
+    native.route_choice = {'service': 'opencode-go', 'agent': 'pi', 'model': new_model}
+    with pytest.raises(ss.SessionError, match='excluded pool'):
+        service.retry(path)
+    saved = service.status(path)
+    assert saved['status'] == 'retry-ready'
+    assert saved['excluded_pools'] == ['clinepass', 'opencode-go']
+    assert saved['attempts'][-1]['pool'] == 'opencode-go'
+    assert saved['attempts'][-1]['model'] == new_model
+
+
+@pytest.mark.parametrize(('actor', 'archived', 'message'), [
+    (OTHER, False, 'only the successor, predecessor or cross-agent requester'),
+    (PRED, True, 'live successor provider or model readback mismatch'),
+])
+def test_reroute_refuses_unrelated_actor_or_archived_successor(setup, actor, archived, message):
+    service, native, _, path = _codex_handoff_setup(setup)
+    service.env['PASEO_AGENT_ID'] = actor
+    native.rows[SUCC].update(Model='gpt-6-sol', Archived=archived)
+    before = path.read_bytes()
+    with pytest.raises(ss.SessionError, match=message):
+        service.reroute(path, model='codex/gpt-6-sol', operator_attested='Approved')
+    assert path.read_bytes() == before
+
+
 @pytest.mark.parametrize('thinking', [None, 'medium'])
 def test_operator_attested_reroute_then_accept(setup, thinking):
     service, native, record, path = _codex_handoff_setup(setup)
@@ -7283,6 +7382,8 @@ def test_reroute_refuses_records_outside_initial_acceptance(setup, status):
     ('codex/gpt-6-luna', None, '', 'operator attestation'),
     ('codex/gpt-6-luna', None, '   ', 'operator attestation'),
     ('codex/gpt-6-luna', None, 'a' * 1025, 'operator attestation'),
+    ('codex/gpt-6-luna', None, 'Approved', 'must change the recorded model or thinking level'),
+    ('codex/gpt-6-sol', None, 'ok\n\x1b[31mfake\x07\u202e', 'only printable characters'),
 ])
 def test_reroute_refusals_leave_record_unchanged(setup, route, thinking, attestation, message):
     service, _, _, path = _codex_handoff_setup(setup)

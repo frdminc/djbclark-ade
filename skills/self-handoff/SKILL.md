@@ -356,7 +356,9 @@ If the operator deliberately changes the live successor's model before its initi
 acknowledgement, use [the operator-attested reroute command](../../docs/self-session.md#record-an-operator-approved-route-change-before-acceptance)
 with the exact observed route on the same Paseo provider. For a judgment handoff
 that exposes thinking, set an eligible level in Paseo first and pass the new level
-with `--thinking`. Then have the successor retry `accept`.
+with `--thinking`. Then have the successor retry `accept`. A reroute supersedes
+automatic scope evidence, so run a fresh scope-verified handoff before taking on
+further work that requires `check-scope` approval.
 
 Creation is pending, not completion: the exact successor reads and acknowledges the preserved
 checkpoint and next action with `accept` (fast-forward commits on the repo branch between `handoff`

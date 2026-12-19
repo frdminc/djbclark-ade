@@ -90,6 +90,8 @@ NET_RESUME_PLIST_ENV = 'ADE_NET_RESUME_PLIST'  # optional override for ~/Library
 DEFAULT_NET_RESUME_PLIST = Path('Library/LaunchAgents/com.djbclark.ade-net-resume.plist')
 DEFAULT_QUOTA_FLOOR = 15.0  # matches route_agent.py default min_headroom
 MAX_AUTO_ROUTE_ATTEMPTS = 6
+SESSION_RECORD_MAX_BYTES = 256 * 1024
+MAX_ROUTE_CHANGES = 8
 _QUOTA_ENV_KEYS = (
     'ROUTE_AGENT_AIUSE', 'ROUTE_AGENT_AIUSE_JSON', 'ROUTE_AGENT_AIUSE_BIN', 'ROUTE_AGENT_AIUSE_TIMEOUT',
     'AIUSE_SNAPSHOT', 'ROUTE_AGENT_PASEO', 'ROUTE_AGENT_PASEO_BIN', 'ROUTE_AGENT_PASEO_TIMEOUT',
@@ -1339,13 +1341,16 @@ class Service:
             except BlockingIOError:
                 raise SessionError('session transaction busy; no request sent') from None
             try:
-                record = json.loads(read_regular(path, 262144)) if path.exists() else None
+                record = json.loads(read_regular(path, SESSION_RECORD_MAX_BYTES)) if path.exists() else None
                 yield path, record
             finally:
                 fcntl.flock(lock, fcntl.LOCK_UN)
 
-    def save(self, path, record):
-        write_atomic(path, (json.dumps(record, sort_keys=True, indent=2) + '\n').encode())
+    def save(self, path, record, *, max_bytes=None):
+        data = (json.dumps(record, sort_keys=True, indent=2) + '\n').encode()
+        if max_bytes is not None and len(data) > max_bytes:
+            raise SessionError('updated session record exceeds byte limit')
+        write_atomic(path, data)
 
     def _instruction_digest(self, cwd):
         """Best-effort deterministic SHA-256 digest of active instruction files for `cwd` (issue #1106)."""
@@ -2496,6 +2501,7 @@ class Service:
                     current_model=source.get('Model'),
                     current_thinking=source.get('Thinking'),
                     role=effective_role,
+                    excluded_pools=excluded,
                     require_judgment=require_judgment,
                     runner=self.runner,
                     env=self.env,
@@ -2888,6 +2894,8 @@ class Service:
                 record['quota_reroute'] = quota_reroute
             if lifecycle_routing is not None:
                 record['lifecycle_routing'] = lifecycle_routing
+                if excluded:
+                    record['excluded_pools'] = excluded
             if allow_scarce_pool:
                 record['allow_scarce_pool'] = True
             if route:
@@ -3556,6 +3564,9 @@ class Service:
     def reroute(self, path, *, model, operator_attested, thinking=None):
         if not operator_attested.strip() or len(operator_attested) > 1024:
             raise SessionError('operator attestation must contain 1–1024 characters of text')
+        if not operator_attested.isprintable():
+            raise SessionError('operator attestation must contain only printable characters')
+        attestation = bounded(operator_attested, 1024)
         provider, new_model = provider_model_ident(model)
         if thinking is not None:
             thinking = thinking_ident(thinking)
@@ -3570,6 +3581,8 @@ class Service:
                 raise SessionError('reroute cannot change the recorded Paseo provider')
 
             actor = self.actor()
+            if actor != record['successor'] and not self._can_act_for_predecessor(record):
+                raise SessionError('only the successor, predecessor or cross-agent requester may reroute')
             row = self.inspect(record['successor'])
             if (row.get('Archived') is not False or row.get('Provider') != provider
                     or row.get('Model') != new_model):
@@ -3588,12 +3601,29 @@ class Service:
                 raise SessionError('live successor thinking level readback mismatch')
 
             new_thinking = record.get('thinking') if thinking is None else thinking
-            record.setdefault('route_changes', []).append({
+            if new_model == record['model'] and new_thinking == record.get('thinking'):
+                raise SessionError('reroute must change the recorded model or thinking level')
+            changes = record.setdefault('route_changes', [])
+            if len(changes) >= MAX_ROUTE_CHANGES:
+                raise SessionError('handoff route-change history is full')
+
+            selected = routing.get('selected') if isinstance(routing, dict) else None
+            previous_pool = record.get('pool')
+            if not changes and previous_pool is None and isinstance(selected, dict):
+                previous_pool = selected.get('service')
+            if previous_pool or record.get('route_kind') or 'pool' in record:
+                from route_agent import dispatch_service_name
+
+                if previous_pool:
+                    record['excluded_pools'] = sorted(set(record.get('excluded_pools', []) + [previous_pool]))
+                record['pool'] = dispatch_service_name(provider, new_model) or None
+
+            changes.append({
                 'from': f"{provider}/{record['model']}",
                 'to': f'{provider}/{new_model}',
                 'thinking_from': record.get('thinking'),
                 'thinking_to': new_thinking,
-                'operator_attested': operator_attested.strip(),
+                'operator_attested': attestation,
                 'at': datetime.datetime.now(datetime.timezone.utc).isoformat(),
                 'agent_id': actor,
             })
@@ -3601,7 +3631,7 @@ class Service:
             record.pop('resolved_model', None)
             if thinking is not None:
                 record['thinking'] = new_thinking
-            self.save(target, record)
+            self.save(target, record, max_bytes=SESSION_RECORD_MAX_BYTES)
             return record
 
     def accept(self, path, ack_file):
@@ -6161,6 +6191,8 @@ class Service:
             raise SessionError('only the recorded successor may check this handoff scope')
         routing = record.get('lifecycle_routing')
         result = {'status': 'scope-unverified', 'work_profile': work_profile}
+        if record.get('route_changes') and work_profile != 'done':
+            return {**result, 'reason': 'automatic-route-evidence-superseded-by-reroute'}
         if not isinstance(routing, dict):
             return {**result, 'reason': 'automatic-route-evidence-unavailable'}
         admitted = routing.get('scope_profile', routing.get('work_profile'))
@@ -6202,7 +6234,7 @@ class Service:
         if path.parent.resolve() != self.state or not re.fullmatch(
                 r'(?:handoff-[0-9a-f-]{36}|compact-[0-9a-f-]{36}-[a-zA-Z0-9_-]{1,64})\.json', path.name):
             raise SessionError('record must be a session transaction in this state directory')
-        record = json.loads(read_regular(path, 262144))
+        record = json.loads(read_regular(path, SESSION_RECORD_MAX_BYTES))
         if not isinstance(record, dict) or record.get('home') != str(self.home):
             raise SessionError('transaction unavailable on this daemon home')
         return record  # persisted observation only, no native probes/retries
