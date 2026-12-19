@@ -39,7 +39,9 @@ jobs:
     # 30m0s" while pytest-linux passed in 17m0s and context-policy in 14 s. The cap has to sit
     # above the suite's real cost plus drift, or a slow runner reports a wall-clock timeout as a
     # code failure. pytest-linux was 30 (1130-1150 s measured) until 2026-11-02: its suite then measured 1775 s and
-    # run 41519917412 (PR 257) was cancelled at 98% with zero failures, so it has 45 as well.
+    # run 41519917412 (PR 257) was cancelled at 98% with zero failures, so it got 45 as well
+    # (since raised: 60 in PR 1401, 75 in PR 1672; see the pytest-linux job below). This
+    # on-request macOS job stays at 45 and will likely time out on today's ~50-60 min suite.
     timeout-minutes: 45
 
     steps:
@@ -72,8 +74,9 @@ jobs:
     runs-on: ubuntu-latest
     # 2026-12-07: the 21k-test suite passed in 44m41s on one runner. Other
     # runners reached 99–100% before the 45-minute job cap canceled them.
-    # 2026-12-19: the 24k-test suite took 59m55s (run 50490481722, PR 1668; pytest
-    # alone 3570 s), and run 50498399941 (PR 1670) was canceled at 60m18s. 75 is a
+    # 2026-12-19: the 24k-test suite ran 59m55s (run 50490481722 attempt 1, PR 1668;
+    # pytest alone 3570 s, one flaky failure) and 49m34s on its re-run of the same
+    # head; run 50498399941 (PR 1670) was canceled at 60m18s. 75 is a
     # stopgap until duration-balanced shards (issue 1269) cut the wall clock.
     timeout-minutes: 75
 
