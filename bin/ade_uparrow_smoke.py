@@ -115,14 +115,16 @@ class SmokeError(Exception):
 class Smoke:
     def __init__(self, *, paseo: str, host: str, peer_host: str | None, quick: bool, provider: str, mode: str | None,
                  class1_wait: float, class3_wait: float | None, idle_wait: float, poll: float, sender_id: str | None,
-                 self_url: str | None, runner: Runner = default_runner, sleep: Callable[[float], None] = time.sleep,
-                 clock: Callable[[], float] = time.monotonic, env: dict | None = None, out_dir: Path | None = None,
+                 self_url: str | None, runner: Runner = default_runner, sleep: Callable[[float], None] | None = None,
+                 clock: Callable[[], float] | None = None, env: dict | None = None, out_dir: Path | None = None,
                  queue_age_cmd: Sequence[str] | None = None, scratch_root: Path | None = None) -> None:
         self.paseo, self.host, self.peer_host, self.quick = paseo, host, peer_host, quick
         self.provider, self.mode = provider, mode
         self.class1_wait, self.class3_wait, self.idle_wait, self.poll = class1_wait, class3_wait, idle_wait, poll
         self.sender_id, self.self_url = sender_id, self_url
-        self.runner, self.sleep, self.clock = runner, sleep, clock
+        self.runner = runner
+        self.sleep = time.sleep if sleep is None else sleep
+        self.clock = time.monotonic if clock is None else clock
         self.base_env = dict(os.environ if env is None else env)
         self.hargs = host_args_for(host)
         self.run_id = secrets.token_hex(4)
@@ -598,8 +600,9 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-def main(argv: Sequence[str] | None = None, *, runner: Runner = default_runner, sleep: Callable[[float], None] = time.sleep,
-         queue_age_cmd: Sequence[str] | None = None, scratch_root: Path | None = None, out_dir: Path | None = None) -> int:
+def main(argv: Sequence[str] | None = None, *, runner: Runner = default_runner, sleep: Callable[[float], None] | None = None,
+         clock: Callable[[], float] | None = None, queue_age_cmd: Sequence[str] | None = None,
+         scratch_root: Path | None = None, out_dir: Path | None = None) -> int:
     try:
         args = build_parser().parse_args(list(sys.argv[1:] if argv is None else argv))
     except SystemExit as exc:
@@ -626,8 +629,8 @@ def main(argv: Sequence[str] | None = None, *, runner: Runner = default_runner, 
     mode = args.mode if args.mode is not None else ("bypassPermissions" if args.provider.startswith("claude") else None)
     smoke = Smoke(paseo=args.paseo, host=args.host, peer_host=args.peer_host, quick=args.quick, provider=args.provider, mode=mode,
                   class1_wait=args.class1_wait, class3_wait=args.class3_wait, idle_wait=args.idle_wait, poll=args.poll,
-                  sender_id=args.sender, self_url=args.self_url, runner=runner, sleep=sleep, queue_age_cmd=queue_age_cmd,
-                  scratch_root=scratch_root, out_dir=out_dir)
+                  sender_id=args.sender, self_url=args.self_url, runner=runner, sleep=sleep, clock=clock,
+                  queue_age_cmd=queue_age_cmd, scratch_root=scratch_root, out_dir=out_dir)
     # a `timeout`, a tool kill or a launchd stop must still archive the scratch agents: turn the signals into KeyboardInterrupt
     def _interrupt(signum, _frame):  # noqa: ANN001
         if smoke.cleaning:

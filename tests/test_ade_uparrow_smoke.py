@@ -478,3 +478,32 @@ def test_a_scratch_workspace_that_cannot_be_found_counts_as_a_leak(tmp_path, mon
                       sleep=d.sleep, queue_age_cmd=["ade-queue-age"], scratch_root=tmp_path / "scratch", out_dir=out)
     rec = json.loads((out / "r.json").read_text())
     assert code == 1 and "cleanup failed" in rec["error"]
+
+
+def test_clock_default_resolves_at_call_time_and_main_forwards_clock(tmp_path, monkeypatch):
+    def monkey_clock():
+        return 1234.5
+
+    monkeypatch.setattr(smoke.time, "monotonic", monkey_clock)
+    s = smoke.Smoke(
+        paseo="paseo", host="local", peer_host=None, quick=True, provider="claude", mode=None,
+        class1_wait=1.0, class3_wait=None, idle_wait=1.0, poll=1.0, sender_id=None, self_url=None,
+        out_dir=tmp_path / "out", scratch_root=tmp_path / "scratch",
+    )
+    assert s.clock is monkey_clock
+    assert s.clock() == 1234.5
+
+    d = FakeDaemon(True)
+    calls = []
+
+    def explicit_clock():
+        calls.append(1)
+        return d.clock()
+
+    out = tmp_path / "out-explicit"
+    code = smoke.main(
+        ["run", "--host", "local", "--quick", "--poll", "5", "--out", str(out / "r.json")],
+        runner=d.run, sleep=d.sleep, clock=explicit_clock,
+        queue_age_cmd=["ade-queue-age"], scratch_root=tmp_path / "scratch", out_dir=out,
+    )
+    assert code == 0 and calls
