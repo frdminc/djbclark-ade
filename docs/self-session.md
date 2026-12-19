@@ -301,6 +301,29 @@ same-provider switch to another valid concrete model or thinking level and recor
 claim to prove semantic comprehension: the trusted successor explicitly attests
 that it read and accepts the briefing and scope.
 
+#### Record an operator-approved route change before acceptance
+
+If the operator changes the successor's model in Paseo before its initial
+acknowledgement, run this from a Paseo session on the successor's daemon home:
+
+```sh
+bin/ade-self-session reroute --record /absolute/state/handoff-PREDECESSOR_UUID.json \
+  --model PROVIDER/MODEL --operator-attested "Operator approved the observed route"
+```
+
+Use the Paseo provider ID followed by the exact model ID shown by inspect.
+For Pi, the model ID can itself contain slashes. The Paseo provider must match
+the original record. If the operator also changed the thinking level, include
+`--thinking LEVEL` with the exact live value. The attestation must contain
+nonblank text and is limited to 1024 characters.
+
+The command reads the existing successor and updates the locked record only
+while it is awaiting its initial acknowledgement. It appends the previous
+and current routes and thinking levels, attestation, UTC time, and invoking
+agent ID to `route_changes`. The successor then runs the regular `accept`.
+
+#### Finish the handoff
+
 The successor runs this once after `accept`; it does the waiting itself (2026-11-14, fw-01):
 
 ```

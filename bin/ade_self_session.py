@@ -3553,6 +3553,47 @@ class Service:
             self.save(target, record)
             return record
 
+    def reroute(self, path, *, model, operator_attested, thinking=None):
+        if not operator_attested.strip() or len(operator_attested) > 1024:
+            raise SessionError('operator attestation must contain 1–1024 characters of text')
+        provider, new_model = provider_model_ident(model)
+        if thinking is not None:
+            thinking = thinking_ident(thinking)
+
+        with self.transaction(self.load_record(path)) as (target, record):
+            if not record or record.get('home') != str(self.home):
+                raise SessionError('transaction unavailable on this daemon home')
+            if (_is_post_accept_record(record) or record.get('status') != 'awaiting-ack'
+                    or record.get('ack') is not None or not record.get('successor')):
+                raise SessionError('reroute requires an unacknowledged successor awaiting accept')
+            if provider != record['provider']:
+                raise SessionError('reroute cannot change the recorded Paseo provider')
+
+            actor = self.actor()
+            row = self.inspect(record['successor'])
+            if (row.get('Archived') is not False or row.get('Provider') != provider
+                    or row.get('Model') != new_model):
+                raise SessionError('live successor provider or model readback mismatch')
+            if thinking is not None and row.get('Thinking') != thinking:
+                raise SessionError('live successor thinking level readback mismatch')
+
+            new_thinking = record.get('thinking') if thinking is None else thinking
+            record.setdefault('route_changes', []).append({
+                'from': f"{provider}/{record['model']}",
+                'to': f'{provider}/{new_model}',
+                'thinking_from': record.get('thinking'),
+                'thinking_to': new_thinking,
+                'operator_attested': operator_attested.strip(),
+                'at': datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                'agent_id': actor,
+            })
+            record['model'] = new_model
+            record.pop('resolved_model', None)
+            if thinking is not None:
+                record['thinking'] = new_thinking
+            self.save(target, record)
+            return record
+
     def accept(self, path, ack_file):
         with self.transaction(self.load_record(path)) as (target, record):
             is_cross_host_ft = isinstance(record, dict) and isinstance(record.get('fleet_transfer'), dict)

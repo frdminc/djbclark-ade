@@ -8,6 +8,7 @@ ade-self-session compact --checkpoint FILE --request-id TOKEN
 ade-self-session status|reconcile --record FILE
 ade-self-session finish --record FILE [--stable S] [--wait-timeout S] [--poll S] [--archive-reconciliation JSON]
 ade-self-session accept --record FILE --ack-file FILE
+ade-self-session reroute --record FILE --model PROVIDER/MODEL [--thinking LEVEL] --operator-attested TEXT
 ade-self-session link --predecessor AGENT_ID --successor AGENT_ID --operator-attested [--repo REPO] [--reason TEXT]
 
 Checkpoint files are nonsecret agent-authored briefings. Creation/send receipts
@@ -76,7 +77,7 @@ def main():
             q.add_argument('--quiesced', action='store_true', help='attest other jobs/writes finished; successor waits for retirement')
         else:
             q.add_argument('--request-id', required=True, help='reuse on retry; new ID only for a deliberately new request')
-    for command in ('status', 'reconcile', 'accept', 'finish', 'verify-turn', 'retry', 'appoint', 'rollback-fleet', 'check-scope'):
+    for command in ('status', 'reconcile', 'accept', 'reroute', 'finish', 'verify-turn', 'retry', 'appoint', 'rollback-fleet', 'check-scope'):
         q = sub.add_parser(command)
         q.add_argument('--record', required=True, type=Path)
         if command == 'appoint':
@@ -86,6 +87,11 @@ def main():
             q.add_argument('--quiesced', action='store_true')
         if command == 'accept':
             q.add_argument('--ack-file', required=True, type=Path)
+        if command == 'reroute':
+            q.add_argument('--model', required=True, metavar='PROVIDER/MODEL')
+            q.add_argument('--thinking', metavar='LEVEL')
+            q.add_argument('--operator-attested', required=True, metavar='TEXT',
+                           help='operator approval for the observed route change (up to 1024 characters)')
         if command == 'check-scope':
             q.add_argument('--work-profile', choices=('done', *HANDOFF_PROFILES), required=True)
         if command == 'finish':
@@ -177,6 +183,9 @@ def main():
             result = service.verify_turn(a.record)
         elif a.command == 'compact':
             result = service.compact(a.checkpoint, request_id=a.request_id)
+        elif a.command == 'reroute':
+            result = service.reroute(a.record, model=a.model, thinking=a.thinking,
+                                     operator_attested=a.operator_attested)
         elif a.command == 'accept':
             result = service.accept(a.record, a.ack_file)
         elif a.command == 'finish':
