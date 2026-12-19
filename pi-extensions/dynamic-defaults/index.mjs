@@ -7,6 +7,7 @@ const MODEL = "auto";
 const TASK_ENTRY = "ade.task";
 const ROUTE_ENTRY = "ade.route";
 const FAILURE_ENTRY = "ade.failure";
+const ACCOUNT_BOUND_SERVICES = new Set(["clinepass", "go"]);
 const KINDS = new Set(["code", "mechanical", "bulk", "research", "judgment", "frontier"]);
 const INITIAL = Object.freeze({ epoch: "initial", kind: "code", nativeTools: false });
 const FIXED_ERROR = "ADE Auto could not select an available model.";
@@ -120,6 +121,10 @@ export function createDynamicDefaults({
       if (!result || typeof result !== "object" || Array.isArray(result)) throw new Error(FIXED_ERROR);
       const choice = { schema_version: result.schema_version, epoch: task.epoch, kind: result.kind,
         service: result.service, provider: result.provider, id: result.model, thinking: result.thinking };
+      if (ACCOUNT_BOUND_SERVICES.has(choice.service)) {
+        if (result.account_bound !== true) throw new Error(FIXED_ERROR);
+        choice.accountBound = true;
+      }
       if (!choiceValid(choice) || result.kind !== task.kind || result.model_id !== `${choice.provider}/${choice.id}`
         || excluded.has(choice.service) || !lookup(ctx, choice)) throw new Error(FIXED_ERROR);
       return choice;
@@ -131,6 +136,8 @@ export function createDynamicDefaults({
         let choice = direct ? storedChoice(ctx) : request.state;
         if (choice !== undefined && !choiceValid(choice)) throw new Error(FIXED_ERROR);
         const task = direct ? (choice ? { epoch: choice.epoch, kind: choice.kind, nativeTools: false } : INITIAL) : latestTask(ctx);
+        // Old automatic choices did not bind the measured account to the credential.
+        if (choice && ACCOUNT_BOUND_SERVICES.has(choice.service) && choice.accountBound !== true) choice = undefined;
         const excluded = new Set();
         // Terminal quota/billing errors are NOT retried by Pi. Inspect the persisted physical
         // assistant response before an epoch change can discard its route. Never scan user/tool text.

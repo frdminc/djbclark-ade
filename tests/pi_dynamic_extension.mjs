@@ -90,6 +90,20 @@ test("registers the native descriptor with zero startup helper calls", () => {
   assert.equal(h.calls.length, 0);
 });
 
+test("resumed automatic choices from before account binding are reselected", async () => {
+  const generic = { provider: "clinepass", id: "cline-pass/glm-5.3-flash", api: "test" };
+  const named = { ...generic, provider: "clinepass-dclark-us" };
+  const h = harness([{ json: { ...answer(named, "clinepass"), account_bound: true } }]);
+  h.ctx.modelRegistry.models.push(generic, named);
+  const old = { schema_version: 1, epoch: "initial", kind: "code", service: "clinepass",
+    provider: generic.provider, id: generic.id, thinking: "high" };
+  const route = await h.route({ state: old });
+  assert.equal(route.model, named);
+  assert.equal(route.state.accountBound, true);
+  assert.equal((await h.route()).model, named);
+  assert.equal(h.calls.length, 1);
+});
+
 test("a confirmed failure is latched even when a new task epoch is pending", async () => {
   const h = harness([{ json: answer() }, { json: { blocked: true } }, { json: answer(second) }]);
   await h.route();

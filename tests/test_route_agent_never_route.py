@@ -39,11 +39,15 @@ ACCEPT_NO_CLINEPASS = ACCEPT_ALL.replace("[pools.clinepass]\naccepted = true", "
 ACCEPT_NO_CURSOR = ACCEPT_ALL.replace("[pools.cursor]\naccepted = true", "[pools.cursor]\naccepted = false")
 
 
-def drained(**open_pools: float) -> dict[str, dict[str, float]]:
+def clinepass_reading(left):
+    return {"remaining": left, "pi_account_readings": {"t-e": {"remaining": left}}}
+
+
+def drained(**open_pools: float) -> dict:
     """Every pool of the idle fixture at 0% except the named ones (`open_pools`: remaining percent)."""
     quota = {name: {"remaining": 0.0} for name in IDLE}
     for name, left in open_pools.items():
-        quota[name] = {"remaining": left}
+        quota[name] = clinepass_reading(left) if name == "clinepass" else {"remaining": left}
     return quota
 
 
@@ -93,7 +97,7 @@ def test_route_itself_refuses_a_never_route_row_whatever_discover_returns(accept
     with mock.patch.object(r, "REPO_SCOPED", {}), mock.patch.object(r, "discover", return_value=list(r.SERVICES)):
         assert chosen("bulk", drained(clinepass=100.0), "techno-euphora") is None
         assert chosen("bulk", drained(clinepass=100.0), "tendcf") is None
-        c = r.route("bulk", quota=dict(IDLE, clinepass={"remaining": 100.0}), scope_repo="tendcf")
+        c = r.route("bulk", quota=dict(IDLE, clinepass=clinepass_reading(100.0)), scope_repo="tendcf")
         assert "clinepass: never_route" in c.barred
 
 
@@ -103,7 +107,7 @@ def test_the_repro_plan_cwd_tendcf_never_names_clinepass(accept):
 
 
 def test_a_refused_pool_is_named_in_barred_not_silently_dropped(accept):
-    quota = dict(IDLE, clinepass={"remaining": 100.0})
+    quota = dict(IDLE, clinepass=clinepass_reading(100.0))
     c = r.route("bulk", quota=quota, scope_repo="tendcf")
     assert c is not None and c.service.name != "clinepass"
     assert any(n.startswith("clinepass: only for techno-euphora") and "tendcf" in n for n in c.barred)
@@ -154,8 +158,8 @@ def test_an_unknown_repository_is_refused(accept):
 
 
 def test_the_floor_refusal_says_why(accept):
-    c = r.route("bulk", quota=dict(IDLE, clinepass={"remaining": 30.0}), scope_repo="techno-euphora")
-    assert any("30% left, under its 40% repo-scope floor" in n for n in c.barred)
+    c = r.route("bulk", quota=dict(IDLE, clinepass=clinepass_reading(30.0)), scope_repo="techno-euphora")
+    assert any("clinepass: no bindable Pi account with measured headroom above its floor" in n for n in c.barred)
 
 
 # -- the cwd is what scopes: git repo of --cwd, never a directory name or a slice name -------------------------------------
@@ -205,7 +209,7 @@ def test_cli_route_and_adjust_apply_the_same_scope(accept, tmp_path):
 
 def test_scope_refusal_is_in_plan_json_barred(accept, tmp_path):
     other = make_repo(tmp_path, "tc", "https://example.test/djbclark/tendcf.git")
-    row = plan_cli("plan", "--kinds", "bulk", "--json", "--cwd", str(other), quota=dict(IDLE, clinepass={"remaining": 100.0}))[0]
+    row = plan_cli("plan", "--kinds", "bulk", "--json", "--cwd", str(other), quota=dict(IDLE, clinepass=clinepass_reading(100.0)))[0]
     assert any(n.startswith("clinepass: only for techno-euphora") for n in row["barred"])
 
 
@@ -246,7 +250,7 @@ def test_clinepass_in_scope_still_needs_the_pi_acceptance(accept):
     assert chosen("bulk", quota, "techno-euphora") == "clinepass"
     accept(ACCEPT_NO_CLINEPASS)
     assert chosen("bulk", quota, "techno-euphora") is None
-    c = r.route("bulk", quota=dict(IDLE, clinepass={"remaining": 100.0}), scope_repo="techno-euphora")
+    c = r.route("bulk", quota=dict(IDLE, clinepass=clinepass_reading(100.0)), scope_repo="techno-euphora")
     assert any("clinepass: Pi pool not accepted" in n for n in c.barred)
 
 

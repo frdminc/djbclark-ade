@@ -30,11 +30,14 @@ def choose(kind: str, models: list[str], *, native_tools: bool = False,
     skip = set(excluded or ()) | router.operator_disabled() | unaccepted
     for svc in router.discover(quota):
         spec = shlex.split(svc.models.get(kind, ""))
+        if svc.acp_agent == "pi" and svc.name in router.PI_ACCOUNT_POOLS and spec:
+            continue  # the router checks each account-qualified model against the catalog
         if (svc.acp_agent != "pi" or not spec or spec[0] not in available
                 or router.pi_excluded(spec[0])
                 or (native_tools and spec[0].startswith("cursor/"))):
             skip.add(svc.name)
-    picked = router.route(kind, quota=quota, exclude=skip, repo=repo, scope_repo=scope_repo, role=role)
+    picked = router.route(kind, quota=quota, exclude=skip, repo=repo, scope_repo=scope_repo, role=role,
+                          pi_models=available)
     if picked is None:
         reason = "No qualified Pi route with fresh quota and the required tools/model"
         if unaccepted:
@@ -50,6 +53,7 @@ def choose(kind: str, models: list[str], *, native_tools: bool = False,
     if not separator or not provider or not model or provider == "ade":
         raise ValueError("a physical namespaced model is required")
     return {"schema_version": 1, "kind": kind, "service": picked.service.name,
+            "account_bound": picked.service.name in router.PI_ACCOUNT_POOLS,
             "provider": provider, "model": model, "model_id": full,
             "thinking": parts[2] if len(parts) == 3 else "off",
             "reason": picked.why, "quota_age_seconds": age,

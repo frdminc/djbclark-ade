@@ -131,6 +131,18 @@ min_headroom = 60.0
 model_families = ["sonnet", "haiku"]
 separate_roles = ["techno-euphora-lead"]
 
+# Bind aiuse account labels to Pi provider IDs. A generic provider requires a
+# measured primary row. Model profiles below supply the model ID and effort.
+[routing.account_providers.clinepass]
+primary = "clinepass"
+t-e = "clinepass-t-e"
+dclark-us = "clinepass-dclark-us"
+
+[routing.account_providers.go]
+djbclark = "opencode-go-djbclark"
+dclark = "opencode-go-dclark"
+t-e = "opencode-go-t-e"
+
 # Repo scope: a pool named here is a candidate ONLY for a slice whose --cwd resolves (git origin remote name, else the
 # git common dir's parent; `repo_of`) to one of its `repos`, lower case. It overrides `never_route` for that pool and nothing
 # else: the Pi pool acceptance (config/pi-pool-acceptance.toml) and the quota gates still apply. Fail closed: a cwd whose

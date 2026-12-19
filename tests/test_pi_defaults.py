@@ -2,7 +2,9 @@
 import io
 import json
 from pathlib import Path
+import shutil
 import stat
+import subprocess
 import sys
 
 import pytest
@@ -207,3 +209,12 @@ def test_excluded_namespaces_match_case_insensitively():
     assert router.pi_excluded("Antigravity/x") and router.pi_excluded("ANTIGRAVITY/x --effort high")
     assert not router.pi_excluded("cursor/composer-2.5") and not router.pi_excluded("antigravity-like/x")
     assert router._routable_pi_models(["Antigravity/x", "zai/glm-5.3-flash"]) == ["zai/glm-5.3-flash"]
+
+
+def test_virtual_model_extension():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node is required for the Pi extension tests")
+    script = Path(__file__).with_name("pi_dynamic_extension.mjs")
+    result = subprocess.run([node, "--test", str(script)], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr

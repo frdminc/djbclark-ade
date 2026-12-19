@@ -201,7 +201,12 @@ resolving only `CLINE_API_KEY_DCLARKUS` (all mapped to the `clinepass` pool by
 `route_agent.py`'s `clinepass-*` prefix check). Select
 `clinepass-t-e/cline-pass/deepseek-v4.1-flash` or
 `clinepass-dclark-us/cline-pass/deepseek-v4.1-flash` for those accounts. All three provider
-identities persist in session history; none switches accounts automatically.
+identities persist in session history. For automatic ADE routing, the router
+chooses the measured account with the most headroom that clears the applicable
+floors. It uses the explicit provider mapping in
+`[routing.account_providers.clinepass]` and bars the pool when it cannot bind
+an account. The generic `clinepass` provider requires a measured `primary`
+row. Pi Auto also requires the bound model in its available catalog.
 The t-e account also passed native read/write tools and a saved-session
 continuation using DeepSeek V4.1 Flash.
 Missing credentials, authentication failures and exhausted balance are visible
@@ -257,7 +262,7 @@ completed work and review found stale-request behavior; it is not shipped.
 
 ## Three named OpenCode Go accounts (2026-11-15)
 
-`pi-extensions/go-accounts/index.mjs` exposes three manual provider identities:
+`pi-extensions/go-accounts/index.mjs` exposes three account-specific provider identities:
 
 | Pi provider | Managed credential name |
 | --- | --- |
@@ -270,7 +275,9 @@ Select an account with Pi's model selector, for example
 Paseo uses `pi/opencode-go-djbclark/deepseek-v4.1-flash` (substitute the
 other named account). Account identity is part of the saved model selection;
 concurrent sessions can use different accounts without changing global auth.
-No account is an automatic fallback and none is added to ADE Auto. Existing
+For automatic ADE routing, `[routing.account_providers.go]` binds the
+`opencode-go` aiuse account rows to these providers using the same headroom
+and catalog rules as ClinePass. Existing
 unqualified `opencode-go` credentials/defaults and the retired OpenCode service
 remain unchanged.
 
