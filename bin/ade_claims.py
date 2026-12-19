@@ -34,7 +34,9 @@ written atomically (temp file beside, then os.replace), every field read with .g
      "lead": str|None, "allow": [ids], "role": "lead"|"worker"|"builder", "purpose": str,
      "created_at": ISO-8601 UTC, "created_by": str, "state": "active"|"released"|"merged",
      "released_at": ISO-8601 UTC|None, "inherited_dirt_patch": str|None,
-     "expires_at": ISO-8601 UTC|None (2026-11-06)}
+     "expires_at": ISO-8601 UTC|None (2026-11-06),
+     "files": [glob...] (optional, 2026-12-18), "shared": [glob...] (optional),
+     "manifest": str (optional), "slice": str (optional)}
 
 EXPIRY (slim-down E8, D9, 2026-11-06). `new` stamps `expires_at` = now + --ttl (default 72 h; --ttl 0 = never). An ACTIVE
 claim past its `expires_at` is EXPIRED: it guards nothing (`claim_state_active` is false, `list_claims("active")` leaves it
@@ -43,12 +45,13 @@ stored, so an orphaned claim (an agent that died, a worktree nobody released) st
 `expires_at` (every record written before 2026-11-06) never expires; an `expires_at` that does not parse keeps the claim
 active (an unreadable field keeps the protection on).
 
-`create_claim` (CLI `new`) is exclusive: it refuses an existing id (ClaimExists, exit 3) and a path that
-already has another owner's active claim (PathClaimed, exit 4). A re-claim of the path by the SAME owner
+`create_claim` (CLI `new`) is exclusive: it refuses an existing id (ClaimExists, exit 3), a path that
+already has another owner's active claim (PathClaimed, exit 4), and declared `files`/`shared` patterns that
+overlap another active claim of the same repository (FilesClaimed, exit 5). A re-claim of the path by the SAME owner
 (shared owner.record/session) releases that owner's older active record inside the same registry lock, so a path
 never carries two active records, and publishes the pointer under that lock. `set_state(id, "active")` applies
-the same path rule (PathClaimed when another owner holds the path). `write_claim` overwrites (update paths only).
-Every record is forced to its schema types on read (`id` = the file name; `owner.agent=7`, `allow=3` and the like
+the same path and files rules (PathClaimed / FilesClaimed). `write_claim` overwrites (update paths only).
+Every record is forced to its schema types on read (`id` = the file name; `owner.agent=7`, `allow=3`, `files=3` and the like
 are repaired, never raised), so a hostile record can neither crash nor blind the guard.
 
 Pointer: `<git-dir>/ade-claim` holds the claim id (git-dir is per-worktree, so a linked worktree has
@@ -149,14 +152,18 @@ Operator override: ACP_OPERATOR_APPROVED containing `git-guard` allows the call 
 ADE_GIT_GUARD_BYPASS was not built; this is the convention the deleted Wave 6 dispatch shim used), in the shim and in the hooks.
 A shim crash fails OPEN (design 5.7, bin/ade-git-guard).
 
-CLI (also the bash-facing API; every subcommand exits 0 ok, 2 usage, 3 id exists, 4 path owned by another owner's
-active claim, 77 refused; `install` also 73 and 78, above). Trimmed 2026-11-06 (slim-down E8, D9): `show`, `find` and
+CLI (also the bash-facing API; every subcommand exits 0 ok, 2 usage/unreadable registry, 3 id exists, 4 path owned by another owner's
+active claim, 5 files overlap another active claim, 77 refused; `install` also 73 and 78, above). Trimmed 2026-11-06 (slim-down E8, D9): `show`, `find` and
 generic `set-state` had no caller and are gone (the library functions `read_claim`, `find_claim` and `set_state` stay);
 `release` returned 2026-11-09 for the ade-claim archive hook (E8 F4):
     ade_claims.py new --path DIR [--id ID] [--branch B] [--base-sha S] [--repo-origin U] [--ttl HOURS]
         [--owner-record R] [--owner-session S] [--owner-agent A | --ownerless] [--owner-model M] [--lead L]
         [--allow ID]... [--role lead|worker|builder] [--purpose T] [--created-by X]
-        [--inherited-dirt-patch P] [--no-pointer]     writes the claim and the pointer; prints the claim file
+        [--inherited-dirt-patch P] [--files GLOB ...] [--shared GLOB ...] [--manifest ID] [--slice NAME]
+        [--no-pointer]     writes the claim and the pointer; prints the claim file
+    ade_claims.py check [--files GLOB ...] [--shared GLOB ...] [--path DIR] [--repo-origin U]
+        [--slice NAME] [--ignore-id ID]... [--json]
+                                            read-only overlap check against active claims (exit 0 ok, 5 overlap, 2 error)
     ade_claims.py list [--state S] [--json] one line per claim (id, state, branch, owner, path, expires_at), or a
                                             JSON array; what `ade-git-guard claim ls` runs
     ade_claims.py bind-owner --id ID --owner-agent A [--owner-record R] [--owner-session S]
@@ -205,6 +212,7 @@ SCHEMA_VERSION = 1
 EXIT_REFUSED = 77
 EXIT_EXISTS = 3
 EXIT_PATH_OWNED = 4
+EXIT_FILES_CLAIMED = 5
 STATES = ("active", "released", "merged")
 LIST_STATES = STATES + ("expired",)   # `expired` is read from expires_at, never stored
 DEFAULT_TTL_H = 72.0
@@ -322,11 +330,17 @@ class PathClaimed(Exception):
     """create_claim: the path already has another owner's active claim (CLI exit 4)."""
 
 
+class FilesClaimed(Exception):
+    """create_claim / set_state / check: declared files/shared overlap another active claim (CLI exit 5)."""
+
+
 def make_claim(*, id: str, path: str | os.PathLike[str], branch: str, base_sha: str, repo_origin: str = "",
                owner_record: Optional[str] = None, owner_session: Optional[str] = None,
                owner_agent: str = "", owner_model: str = "", lead: Optional[str] = None,
                allow: Iterable[str] = (), role: str = "worker", purpose: str = "", created_by: str = "",
-               inherited_dirt_patch: Optional[str] = None, ttl_hours: Optional[float] = DEFAULT_TTL_H) -> dict[str, Any]:
+               inherited_dirt_patch: Optional[str] = None, ttl_hours: Optional[float] = DEFAULT_TTL_H,
+               files: Iterable[str] = (), shared: Iterable[str] = (),
+               manifest: str = "", slice: str = "") -> dict[str, Any]:
     """A complete, schema-v1 claim dict (state active). Does not write it. `ttl_hours` (None or 0: never) sets expires_at."""
     if not valid_id(id):
         raise ValueError(f"invalid claim id {id!r}")
@@ -338,7 +352,13 @@ def make_claim(*, id: str, path: str | os.PathLike[str], branch: str, base_sha: 
     for a in allow_ids:
         if not valid_id(a):
             raise ValueError(f"invalid id {a!r} in allow")
-    return {
+    if manifest and not valid_id(manifest):
+        raise ValueError(f"invalid manifest id {manifest!r}: use letters, digits, . _ - (max 128)")
+    if slice and not valid_id(slice):
+        raise ValueError(f"invalid slice name {slice!r}: use letters, digits, . _ - (max 128)")
+    norm_files = [normalize_file_pattern(p) for p in files]
+    norm_shared = [normalize_file_pattern(p) for p in shared]
+    rec: dict[str, Any] = {
         "v": SCHEMA_VERSION, "id": id, "path": str(Path(path).resolve()), "repo_origin": repo_origin,
         "branch": branch, "base_sha": base_sha,
         "owner": {"record": owner_record, "session": owner_session, "agent": owner_agent, "model": owner_model},
@@ -347,6 +367,15 @@ def make_claim(*, id: str, path: str | os.PathLike[str], branch: str, base_sha: 
         "inherited_dirt_patch": inherited_dirt_patch,
         "expires_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + ttl_hours * 3600)) if ttl_hours else None,
     }
+    if norm_files:
+        rec["files"] = norm_files
+    if norm_shared:
+        rec["shared"] = norm_shared
+    if manifest:
+        rec["manifest"] = manifest
+    if slice:
+        rec["slice"] = slice
+    return rec
 
 
 def write_claim(claim: dict[str, Any]) -> Path:
@@ -367,23 +396,28 @@ def _owner_keys(claim: dict[str, Any]) -> set[str]:
 
 
 def create_claim(claim: dict[str, Any], pointer_for: Optional[str | os.PathLike[str]] = None) -> Path:
-    """Create a NEW claim exclusively, under the registry lock. Raises ClaimExists when the id is taken and
-    PathClaimed when `claim["path"]` already has another owner's active claim (two active claims on one path
-    would let the newer one take the workspace over). The file appears atomically and never replaces another.
-    A re-claim by the SAME owner (shared owner.record/session) releases the owner's older active record(s) of that
-    path inside the same lock, so one path never carries two active records. `pointer_for` (a directory of the
+    """Create a NEW claim exclusively, under the registry lock. Raises ClaimExists when the id is taken,
+    PathClaimed when `claim["path"]` already has another owner's active claim, and FilesClaimed when
+    declared `files`/`shared` overlap another active claim of the same repository. The file appears atomically
+    and never replaces another. A re-claim by the SAME owner (shared owner.record/session) releases the owner's
+    older active record(s) of that path inside the same lock, so one path never carries two active records (and
+    those to-be-released records do not block the re-claim's own `files`). `pointer_for` (a directory of the
     workspace) also publishes `<git-dir>/ade-claim` under the lock, so the pointer and the registry change together."""
     authorize_claim = _coord().authorize_claim
     marker = authorize_claim(claim)
     if marker is not None:
         claim = {**claim, "coordination": marker, "expires_at": None}
     target = claim_file(str(claim.get("id") or ""))
+    raw_files = claim.get("files") if isinstance(claim.get("files"), list) else []
+    raw_shared = claim.get("shared") if isinstance(claim.get("shared"), list) else []
+    has_files = bool(raw_files or raw_shared)
     with _claims_lock():
         if target.exists():
             raise ClaimExists(f"claim {claim.get('id')!r} already exists ({target})")
+        active = list_claims("active", strict=True)
         mine = _owner_keys(claim)
         older: list[str] = []
-        for c in list_claims("active"):
+        for c in active:
             if _same_path(c.get("path"), Path(str(claim.get("path") or ""))):
                 if "coordination" in c:
                     raise _coord().CoordinationError("ENROLLED_PROJECTION_CANNOT_BE_RECLAIMED")
@@ -391,6 +425,18 @@ def create_claim(claim: dict[str, Any], pointer_for: Optional[str | os.PathLike[
                     older.append(str(c.get("id")))
                 else:
                     raise PathClaimed(f"{claim.get('path')} is already claimed by {c.get('id')!r} ({owner_label(c)})")
+        if has_files and claim.get("state", "active") == "active":
+            conflicts = check_file_overlaps(
+                raw_files,
+                raw_shared,
+                path=claim.get("path"),
+                repo_origin=str(claim.get("repo_origin") or ""),
+                slice_name=str(claim.get("slice") or ""),
+                ignore_ids=older,
+                active_claims=active,
+            )
+            if conflicts:
+                raise FilesClaimed(_format_files_claimed_error(conflicts, slice_name=str(claim.get("slice") or "")))
         tmp = _write_temp(target, json.dumps(claim, indent=2, sort_keys=True) + "\n")
         try:
             os.link(tmp, target)  # fails with EEXIST rather than replacing
@@ -409,7 +455,7 @@ def create_claim(claim: dict[str, Any], pointer_for: Optional[str | os.PathLike[
 
 def _sanitize(data: dict[str, Any], claim_id: str) -> dict[str, Any]:
     """Force every field the guard reads to its schema type: a hostile or corrupt record (`id=[]`,
-    `owner.agent=7`, `allow=3`) must neither crash the guard nor blind it. The file name IS the id."""
+    `owner.agent=7`, `allow=3`, `files=3`) must neither crash the guard nor blind it. The file name IS the id."""
     def text(v: Any, default: str = "") -> str:
         return v if isinstance(v, str) else default
 
@@ -422,12 +468,14 @@ def _sanitize(data: dict[str, Any], claim_id: str) -> dict[str, Any]:
                   "session": owner.get("session") if isinstance(owner.get("session"), str) else None,
                   "agent": text(owner.get("agent")), "model": text(owner.get("model"))}
     c["allow"] = [a for a in data.get("allow", []) if isinstance(a, str)] if isinstance(data.get("allow"), list) else []
-    for k in ("path", "branch", "repo_origin", "created_at"):
+    for k in ("path", "branch", "repo_origin", "created_at", "manifest", "slice"):
         c[k] = text(data.get(k))
     if not c["path"]:
         c["path"] = text(data.get("worktree"))   # legacy records keep the workspace path under `worktree` (#1641)
     c["state"] = text(data.get("state"), "active")   # an unreadable state keeps the protection on
     c["expires_at"] = data.get("expires_at") if isinstance(data.get("expires_at"), str) else None
+    c["files"] = [x for x in data.get("files", []) if isinstance(x, str)] if isinstance(data.get("files"), list) else []
+    c["shared"] = [x for x in data.get("shared", []) if isinstance(x, str)] if isinstance(data.get("shared"), list) else []
     return c
 
 
@@ -733,8 +781,9 @@ def rebind_successor(predecessor: str, *, caller: str, record_path: str | os.Pat
 
 def set_state(claim_id: str, state: str) -> Optional[dict[str, Any]]:
     """active|released|merged; released and merged stamp released_at, active clears it. Re-activating a claim
-    applies the create_claim path rule under the lock: another owner's active claim on the path raises
-    PathClaimed; the same owner's older active record of that path is released."""
+    applies the create_claim path and files rules under the lock: another owner's active claim on the path raises
+    PathClaimed; overlapping files/shared with another active claim raises FilesClaimed; the same owner's older
+    active record of that path is released."""
     if state not in STATES:
         raise ValueError(f"invalid state {state!r}; one of {', '.join(STATES)}")
     with _claims_lock():
@@ -742,14 +791,29 @@ def set_state(claim_id: str, state: str) -> Optional[dict[str, Any]]:
         if c is None:
             return None
         if state == "active":
+            active = list_claims("active", strict=True)
             mine = _owner_keys(c)
             older: list[str] = []
-            for o in list_claims("active"):
+            for o in active:
                 if o.get("id") != c.get("id") and _same_path(o.get("path"), c.get("path")):
                     if mine and mine & _owner_keys(o):
                         older.append(str(o.get("id")))
                     else:
                         raise PathClaimed(f"{c.get('path')} is already claimed by {o.get('id')!r} ({owner_label(o)})")
+            c_files = c.get("files") if isinstance(c.get("files"), list) else []
+            c_shared = c.get("shared") if isinstance(c.get("shared"), list) else []
+            if c_files or c_shared:
+                conflicts = check_file_overlaps(
+                    c_files,
+                    c_shared,
+                    path=c.get("path"),
+                    repo_origin=str(c.get("repo_origin") or ""),
+                    slice_name=str(c.get("slice") or ""),
+                    ignore_ids=[str(c.get("id")), *older],
+                    active_claims=active,
+                )
+                if conflicts:
+                    raise FilesClaimed(_format_files_claimed_error(conflicts, slice_name=str(c.get("slice") or "")))
             for oid in older:
                 _update_unlocked(oid, state="released", released_at=utc_now())
         return _update_unlocked(claim_id, state=state, released_at=None if state == "active" else utc_now())
@@ -1262,6 +1326,525 @@ def _head_branch(gitdir: Path) -> str:
     except OSError:
         return ""
     return head[len("ref: refs/heads/"):] if head.startswith("ref: refs/heads/") else ""
+
+
+# --------------------------------------------------------------------------------------------
+# files / shared glob normalization, tracked symlinks and overlap check (docs/parallel-dev.md IV)
+# --------------------------------------------------------------------------------------------
+
+_GIT_READ_SAFE = ("-c", "core.fsmonitor=", "-c", "core.fsmonitorHook=")
+_MAX_SYMLINK_HOPS = 16
+
+
+def normalize_file_pattern(raw: Any) -> str:
+    """Normalize a repo-relative POSIX path or glob (docs/parallel-dev.md IV.2.b):
+    drop leading `./` and repeated `/`, preserve a trailing `/` (subtree), refuse empty strings,
+    control characters, absolute paths, and `..` segments."""
+    if not isinstance(raw, str):
+        raise ValueError(f"invalid file pattern {raw!r}: expected string")
+    if not raw or "\0" in raw or "\n" in raw or "\r" in raw:
+        raise ValueError(f"invalid file pattern {raw!r}: empty or contains control characters")
+    if raw.startswith("/"):
+        raise ValueError(f"invalid file pattern {raw!r}: absolute paths are not allowed")
+    trailing_slash = raw.endswith("/")
+    raw_parts = raw.split("/")
+    for seg in raw_parts:
+        if seg == "..":
+            raise ValueError(f"invalid file pattern {raw!r}: '..' segments are not allowed")
+    cleaned = [seg for seg in raw_parts if seg and seg != "."]
+    if not cleaned:
+        raise ValueError(f"invalid file pattern {raw!r}: pattern resolves to empty path")
+    joined = "/".join(cleaned)
+    if trailing_slash and cleaned[-1] != "**":
+        return joined + "/"
+    return joined
+
+
+def _pattern_segments(norm_pat: str) -> list[str]:
+    if norm_pat.endswith("/"):
+        return norm_pat[:-1].split("/") + ["**"]
+    return norm_pat.split("/")
+
+
+def _is_wildcard_segment(seg: str) -> bool:
+    return "*" in seg or "?" in seg or "[" in seg
+
+
+def _pattern_matches_path(pat_segs: Sequence[str], path_segs: Sequence[str]) -> bool:
+    """Exact glob match of `pat_segs` against a concrete path `path_segs` (case-folded, `**` = 0+ segments)."""
+    import fnmatch
+
+    p_fold = [s.casefold() for s in pat_segs]
+    s_fold = [s.casefold() for s in path_segs]
+    lp, ls = len(p_fold), len(s_fold)
+    memo: dict[tuple[int, int], bool] = {}
+
+    def match(pi: int, si: int) -> bool:
+        key = (pi, si)
+        if key in memo:
+            return memo[key]
+        if pi == lp and si == ls:
+            res = True
+        elif pi == lp:
+            res = False
+        elif p_fold[pi] == "**":
+            res = match(pi + 1, si) or (si < ls and match(pi, si + 1))
+        elif si == ls:
+            res = False
+        else:
+            res = fnmatch.fnmatchcase(s_fold[si], p_fold[pi]) and match(pi + 1, si + 1)
+        memo[key] = res
+        return res
+
+    return match(0, 0)
+
+
+def _segments_overlap(segs_a: Sequence[str], segs_b: Sequence[str]) -> bool:
+    """Conservative segment-by-segment overlap predicate (docs/parallel-dev.md IV.4.a)."""
+    import fnmatch
+
+    la, lb = len(segs_a), len(segs_b)
+    i = 0
+    while True:
+        if i < la and segs_a[i] == "**":
+            return True
+        if i < lb and segs_b[i] == "**":
+            return True
+        if i >= la or i >= lb:
+            return la == lb
+        sa = segs_a[i].casefold()
+        sb = segs_b[i].casefold()
+        wa = _is_wildcard_segment(sa)
+        wb = _is_wildcard_segment(sb)
+        if not wa and not wb:
+            if sa != sb:
+                return False
+        elif wa and not wb:
+            if not fnmatch.fnmatchcase(sb, sa):
+                return False
+        elif wb and not wa:
+            if not fnmatch.fnmatchcase(sa, sb):
+                return False
+        # Two wildcard segments are assumed to overlap (conservative); continue.
+        i += 1
+
+
+def _resolve_repo_symlink_target(link_path: str, raw_target: str) -> Optional[str]:
+    """Resolve a symlink target relative to `link_path`'s parent inside the repo; None if it escapes the repo."""
+    import posixpath
+
+    t = raw_target.strip("\n\r")
+    if not t or t.startswith("/"):
+        return None
+    parent = posixpath.dirname(link_path)
+    joined = posixpath.join(parent, t) if parent else t
+    norm = posixpath.normpath(joined)
+    if norm in ("", ".") or norm == ".." or norm.startswith("../") or norm.startswith("/"):
+        return None
+    return norm
+
+
+def _git_tracked_symlinks(repo_root: Optional[Path]) -> tuple[dict[str, tuple[str, bool]], set[str]]:
+    """Read tracked mode-120000 symlinks and tracked regular file paths from `git ls-files -s -z`.
+    Returns `(symlinks_map, regular_folded)` where `symlinks_map[link] = (resolved_target, is_dir)`."""
+    if repo_root is None or not repo_root.is_dir():
+        return {}, set()
+    env_drop = {k: None for k in _GIT_LOCATION_ENV}
+    rc, out = _run_git([*_GIT_READ_SAFE, "-C", str(repo_root), "ls-files", "-s", "-z"], env_extra=env_drop)
+    if rc != 0:
+        return {}, set()
+
+    raw_links: dict[str, tuple[str, str]] = {}  # link -> (oid, raw_target)
+    all_folded: set[str] = set()
+    regular_folded: set[str] = set()
+    for rec in out.split("\0"):
+        if not rec or "\t" not in rec:
+            continue
+        meta, path = rec.split("\t", 1)
+        fields = meta.split()
+        if len(fields) < 2:
+            continue
+        mode, oid = fields[0], fields[1]
+        norm_p = path.strip("/")
+        if not norm_p:
+            continue
+        pf = norm_p.casefold()
+        all_folded.add(pf)
+        if mode == "120000":
+            raw_links[norm_p] = (oid, "")
+        else:
+            regular_folded.add(pf)
+
+    # Read blob contents for tracked symlinks (works even without working-tree checkout).
+    direct_targets: dict[str, tuple[Optional[str], bool]] = {}
+    folded_to_link = {k.casefold(): k for k in raw_links}
+    for link, (oid, _) in raw_links.items():
+        brc, target = _run_git([*_GIT_READ_SAFE, "-C", str(repo_root), "cat-file", "blob", oid], env_extra=env_drop)
+        if brc != 0:
+            try:
+                target = os.readlink(repo_root / link)
+            except OSError:
+                target = ""
+        resolved = _resolve_repo_symlink_target(link, target)
+        dir_hint = target.rstrip("\n\r").endswith("/")
+        if not dir_hint:
+            with contextlib.suppress(OSError):
+                if (repo_root / link).is_dir():
+                    dir_hint = True
+        if not dir_hint and resolved:
+            prefix = resolved.casefold() + "/"
+            if any(p.startswith(prefix) for p in all_folded):
+                dir_hint = True
+            else:
+                with contextlib.suppress(OSError):
+                    if (repo_root / resolved).is_dir():
+                        dir_hint = True
+        direct_targets[link] = (resolved, dir_hint)
+
+    # Follow chains of tracked symlinks (bounded with cycle guard).
+    symlinks_map: dict[str, tuple[str, bool]] = {}
+    for link in raw_links:
+        cur = link
+        visited = {cur.casefold()}
+        is_dir = False
+        final_target = ""
+        for _ in range(_MAX_SYMLINK_HOPS):
+            resolved, dir_hint = direct_targets[cur]
+            if dir_hint:
+                is_dir = True
+            if not resolved:
+                final_target = ""
+                break
+            final_target = resolved
+            nxt = folded_to_link.get(resolved.casefold())
+            if nxt is None:
+                break
+            if nxt.casefold() in visited:
+                # Cycle: treat as unresolvable symlinked dir so crossing it is refused.
+                is_dir = True
+                break
+            visited.add(nxt.casefold())
+            cur = nxt
+        symlinks_map[link] = (final_target, is_dir)
+
+    return symlinks_map, regular_folded
+
+
+def expand_file_pattern(
+    raw: str,
+    *,
+    repo_root: Optional[Path] = None,
+    symlinks: Optional[dict[str, str]] = None,
+    strict_fs: bool = True,
+    _tracked_cache: Optional[tuple[dict[str, tuple[str, bool]], set[str]]] = None,
+) -> tuple[str, list[str]]:
+    """Normalize `raw` and expand tracked symlinks (docs/parallel-dev.md IV.2.b).
+    Returns `(normalized_display_pattern, expanded_comparison_patterns)`.
+    When `strict_fs=True` and `repo_root` is available, refuses patterns that name an existing
+    directory without a trailing `/` or cross a symlinked directory."""
+    norm = normalize_file_pattern(raw)
+    pat_segs = _pattern_segments(norm)
+    is_literal = not norm.endswith("/") and not any(_is_wildcard_segment(s) for s in pat_segs)
+
+    if symlinks is not None:
+        sym_map: dict[str, tuple[str, bool]] = {}
+        for k, v in symlinks.items():
+            nk = normalize_file_pattern(k).rstrip("/")
+            is_d = isinstance(v, str) and v.endswith("/")
+            nv = normalize_file_pattern(v).rstrip("/")
+            sym_map[nk] = (nv, is_d)
+        reg_folded: set[str] = set()
+    elif _tracked_cache is not None:
+        sym_map, reg_folded = _tracked_cache
+    elif repo_root is not None:
+        sym_map, reg_folded = _git_tracked_symlinks(repo_root)
+    else:
+        sym_map, reg_folded = {}, set()
+
+    if strict_fs and repo_root is not None and repo_root.is_dir() and is_literal:
+        cand = repo_root / norm
+        with contextlib.suppress(OSError):
+            if cand.is_dir() and not cand.is_symlink():
+                raise ValueError(f"file pattern {raw!r} names an existing directory; add a trailing '/' or '/**'")
+
+    # Check symlinked directory crossings (and descending through file symlinks).
+    for link, (_target, is_dir) in sym_map.items():
+        link_segs = link.split("/")
+        if is_dir:
+            if strict_fs and _segments_overlap(pat_segs, [*link_segs, "**"]):
+                raise ValueError(f"file pattern {raw!r} crosses symlinked directory {link!r}")
+        else:
+            if (
+                strict_fs
+                and len(pat_segs) > len(link_segs)
+                and not any(s == "**" for s in pat_segs[: len(link_segs)])
+                and _pattern_matches_path(pat_segs[: len(link_segs)], link_segs)
+            ):
+                raise ValueError(f"file pattern {raw!r} crosses symlink {link!r}")
+
+    if is_literal:
+        nf = norm.casefold()
+        for link, (target, is_dir) in sym_map.items():
+            if link.casefold() == nf and not is_dir and target:
+                return norm, [target]
+        # Treat CLAUDE.md as AGENTS.md unless the repo explicitly tracks CLAUDE.md as a regular file.
+        if nf == "claude.md" and "claude.md" not in reg_folded and symlinks is None:
+            return norm, ["AGENTS.md"]
+        return norm, [norm]
+
+    expanded = [norm]
+    for link, (target, is_dir) in sym_map.items():
+        if not is_dir and target and _pattern_matches_path(pat_segs, link.split("/")):
+            if target not in expanded:
+                expanded.append(target)
+    return norm, expanded
+
+
+def patterns_overlap(
+    pat_a: str,
+    pat_b: str,
+    *,
+    repo_root: Optional[Path] = None,
+    symlinks: Optional[dict[str, str]] = None,
+) -> bool:
+    """True when two file/glob patterns could match a common path (docs/parallel-dev.md IV.4.a)."""
+    tracked_cache = _git_tracked_symlinks(repo_root) if (symlinks is None and repo_root is not None) else None
+    _, exp_a = expand_file_pattern(pat_a, repo_root=repo_root, symlinks=symlinks, _tracked_cache=tracked_cache)
+    _, exp_b = expand_file_pattern(pat_b, repo_root=repo_root, symlinks=symlinks, _tracked_cache=tracked_cache)
+    for ea in exp_a:
+        sa = _pattern_segments(ea)
+        for eb in exp_b:
+            if _segments_overlap(sa, _pattern_segments(eb)):
+                return True
+    return False
+
+
+def _safe_expand_existing(
+    patterns: Sequence[str],
+    *,
+    repo_root: Optional[Path],
+    symlinks: Optional[dict[str, str]],
+    tracked_cache: Optional[tuple[dict[str, tuple[str, bool]], set[str]]],
+) -> list[tuple[str, list[list[str]]]]:
+    out: list[tuple[str, list[list[str]]]] = []
+    for raw in patterns:
+        if not isinstance(raw, str):
+            continue
+        try:
+            disp, exp = expand_file_pattern(
+                raw, repo_root=repo_root, symlinks=symlinks, strict_fs=False, _tracked_cache=tracked_cache
+            )
+        except ValueError:
+            continue
+        out.append((disp, [_pattern_segments(e) for e in exp]))
+    return out
+
+
+def find_file_overlap(
+    files_a: Sequence[str],
+    shared_a: Sequence[str],
+    files_b: Sequence[str],
+    shared_b: Sequence[str],
+    *,
+    repo_root: Optional[Path] = None,
+    symlinks: Optional[dict[str, str]] = None,
+    _tracked_cache: Optional[tuple[dict[str, tuple[str, bool]], set[str]]] = None,
+) -> Optional[tuple[str, str, str, str]]:
+    """Return `(pat_a, pat_b, kind_a, kind_b)` for the first overlapping pair, else None.
+    `files` vs `files`, `files` vs `shared`, and `shared` vs `files` overlap; `shared` vs `shared` never does."""
+    cache = _tracked_cache
+    if cache is None and symlinks is None and repo_root is not None:
+        cache = _git_tracked_symlinks(repo_root)
+
+    exp_fa = [
+        (disp, [_pattern_segments(e) for e in exp])
+        for disp, exp in (
+            expand_file_pattern(p, repo_root=repo_root, symlinks=symlinks, strict_fs=True, _tracked_cache=cache)
+            for p in files_a
+        )
+    ]
+    exp_sa = [
+        (disp, [_pattern_segments(e) for e in exp])
+        for disp, exp in (
+            expand_file_pattern(p, repo_root=repo_root, symlinks=symlinks, strict_fs=True, _tracked_cache=cache)
+            for p in shared_a
+        )
+    ]
+    exp_fb = _safe_expand_existing(files_b, repo_root=repo_root, symlinks=symlinks, tracked_cache=cache)
+    exp_sb = _safe_expand_existing(shared_b, repo_root=repo_root, symlinks=symlinks, tracked_cache=cache)
+
+    def _pair_hit(
+        left: Sequence[tuple[str, list[list[str]]]],
+        right: Sequence[tuple[str, list[list[str]]]],
+        kind_l: str,
+        kind_r: str,
+    ) -> Optional[tuple[str, str, str, str]]:
+        for disp_l, segs_list_l in left:
+            for disp_r, segs_list_r in right:
+                for sl in segs_list_l:
+                    for sr in segs_list_r:
+                        if _segments_overlap(sl, sr):
+                            return (disp_l, disp_r, kind_l, kind_r)
+        return None
+
+    return (
+        _pair_hit(exp_fa, exp_fb, "files", "files")
+        or _pair_hit(exp_fa, exp_sb, "files", "shared")
+        or _pair_hit(exp_sa, exp_fb, "shared", "files")
+    )
+
+
+def _origin_proven_different(stored_norm: str, ws_urls: set[str]) -> bool:
+    """True when `stored_norm` is proven to name a different repository than every URL in `ws_urls`.
+    For host-based origins (`host/owner/repo`), an owner change alone (`djbclark` -> `frdminc`) is NOT proof;
+    a different repository name is (docs/parallel-dev.md IV.5.b)."""
+    if not stored_norm or not ws_urls:
+        return False
+    stored_local = stored_norm.startswith("/")
+    s_parts = [p for p in stored_norm.split("/") if p]
+    s_repo = s_parts[-1] if s_parts else ""
+    for w in ws_urls:
+        w_local = w.startswith("/")
+        if stored_local or w_local:
+            if stored_norm == w:
+                return False
+            continue
+        w_parts = [p for p in w.split("/") if p]
+        w_repo = w_parts[-1] if w_parts else ""
+        if not s_repo or not w_repo or s_repo == w_repo:
+            return False
+    return True
+
+
+def _claim_same_repo_for_files(
+    claim: dict[str, Any],
+    ws_urls: set[str],
+    ws_common: Optional[Path],
+    *,
+    ws_remoteless: bool = False,
+) -> bool:
+    """Same-repository predicate for the files overlap check (docs/parallel-dev.md IV.5.b, IX #4).
+    Order: (1) a common-dir, stored-origin, or on-disk-origin match means same repo;
+    (2) only when neither matches, proof of difference (readable differing on-disk origin,
+    or stored origin with a different repository name, or differing verified common dir for
+    remoteless repos) excludes the claim; (3) unreadable/unproven fails toward refusal."""
+    c_common = _claim_common_dir(claim)
+    if ws_common is not None and c_common is not None and c_common == ws_common:
+        return True
+    stored = normalize_origin(str(claim.get("repo_origin") or ""))
+    disk = normalize_origin(_claim_disk_origin(claim))
+    if ws_urls:
+        if (stored and stored in ws_urls) or (disk and disk in ws_urls):
+            return True
+        if disk:
+            return False
+        if stored and _origin_proven_different(stored, ws_urls):
+            return False
+        return True
+    if ws_remoteless and ws_common is not None:
+        if c_common is not None and c_common != ws_common:
+            return False
+        if disk or stored:
+            return False
+    return True
+
+
+def _format_files_claimed_error(conflicts: Sequence[dict[str, Any]], *, slice_name: str = "") -> str:
+    first = conflicts[0]
+    cid = first["claim_id"]
+    owner = first["owner"]
+    other_slice = first.get("slice") or cid
+    my_label = slice_name or "new claim"
+    pat_new, pat_other = first["pair"]
+    extra = f" (+{len(conflicts) - 1} more)" if len(conflicts) > 1 else ""
+    return (
+        f"files overlap active claim {cid!r} ({owner}): "
+        f"{my_label}: {pat_new} against {other_slice}: {pat_other}{extra} "
+        f"(if stale, release with: ade_claims.py release --id {cid})"
+    )
+
+
+def check_file_overlaps(
+    files: Sequence[str],
+    shared: Sequence[str],
+    *,
+    path: Optional[str | os.PathLike[str]] = None,
+    repo_origin: str = "",
+    slice_name: str = "",
+    ignore_ids: Iterable[str] = (),
+    active_claims: Optional[Sequence[dict[str, Any]]] = None,
+) -> list[dict[str, Any]]:
+    """Read-only check whether `files`/`shared` overlap any active claim of the same repository.
+    Reads the registry with `list_claims('active', strict=True)` unless `active_claims` is passed.
+    Validates `files`/`shared` patterns (including existing directories without `/` and symlinked
+    directories when `path` resolves to a directory/repo)."""
+    ws_root: Optional[Path] = None
+    ws_common: Optional[Path] = None
+    ws_urls: set[str] = set()
+    ws_remoteless = False
+
+    if repo_origin:
+        norm_o = normalize_origin(repo_origin)
+        if norm_o:
+            ws_urls.add(norm_o)
+
+    if path is not None and str(path):
+        p = Path(path)
+        if p.exists():
+            ws = find_workspace(p)
+            if ws is not None:
+                ws_root = ws.root
+                ws_common = _verified_common_dir(ws)
+                rstate, rurls = _workspace_remote_urls(ws)
+                if rstate == "set":
+                    for u in rurls:
+                        nu = normalize_origin(u)
+                        if nu:
+                            ws_urls.add(nu)
+                elif rstate == "remoteless" and not ws_urls:
+                    ws_remoteless = True
+            elif p.is_dir():
+                ws_root = p.resolve()
+
+    tracked_cache = _git_tracked_symlinks(ws_root) if ws_root is not None else None
+
+    # Validate caller's patterns upfront even if there are no active claims yet.
+    for pat in files:
+        expand_file_pattern(pat, repo_root=ws_root, strict_fs=True, _tracked_cache=tracked_cache)
+    for pat in shared:
+        expand_file_pattern(pat, repo_root=ws_root, strict_fs=True, _tracked_cache=tracked_cache)
+
+    claims = list(active_claims) if active_claims is not None else list_claims("active", strict=True)
+    if not files and not shared:
+        return []
+
+    ignore_set = {str(i) for i in ignore_ids if i}
+    conflicts: list[dict[str, Any]] = []
+    for c in claims:
+        cid = str(c.get("id") or "")
+        if cid in ignore_set:
+            continue
+        c_files = c.get("files") if isinstance(c.get("files"), list) else []
+        c_shared = c.get("shared") if isinstance(c.get("shared"), list) else []
+        if not c_files and not c_shared:
+            continue
+        if not _claim_same_repo_for_files(c, ws_urls, ws_common, ws_remoteless=ws_remoteless):
+            continue
+        hit = find_file_overlap(
+            files, shared, c_files, c_shared, repo_root=ws_root, _tracked_cache=tracked_cache
+        )
+        if hit is not None:
+            conflicts.append(
+                {
+                    "claim_id": cid,
+                    "owner": owner_label(c),
+                    "slice": str(c.get("slice") or ""),
+                    "manifest": str(c.get("manifest") or ""),
+                    "pair": [hit[0], hit[1]],
+                    "kinds": [hit[2], hit[3]],
+                }
+            )
+    return conflicts
 
 
 # --------------------------------------------------------------------------------------------
@@ -3731,7 +4314,7 @@ def _cli(argv: Sequence[str]) -> int:
     import argparse
     p = argparse.ArgumentParser(prog="ade_claims.py", description=__doc__.split("\n\n")[0])
     sp = p.add_subparsers(dest="cmd", required=True)
-    n = sp.add_parser("new", help="create a claim and its pointer; exit 3 id exists, 4 path owned by another owner")
+    n = sp.add_parser("new", help="create a claim and its pointer; exit 3 id exists, 4 path owned, 5 files overlap")
     n.add_argument("--id", help="claim id (default: generated from the workspace name and time, so a re-claim after `release` "
                    "needs no new id from you; an id stays taken after release)")
     n.add_argument("--path", required=True)
@@ -3752,10 +4335,26 @@ def _cli(argv: Sequence[str]) -> int:
     n.add_argument("--purpose", default="")
     n.add_argument("--created-by", default="")
     n.add_argument("--inherited-dirt-patch")
+    n.add_argument("--files", action="extend", nargs="+", default=[], metavar="GLOB",
+                   help="exclusive write paths/globs claimed by this workspace (repeatable or space-separated)")
+    n.add_argument("--shared", action="extend", nargs="+", default=[], metavar="GLOB",
+                   help="additive/shared paths/globs appended to without exclusive ownership")
+    n.add_argument("--manifest", default="", help="optional slice manifest id")
+    n.add_argument("--slice", default="", help="optional slice name within --manifest")
     n.add_argument("--no-pointer", action="store_true", help="write the registry file only")
     n.add_argument("--bind-role", help="bind the claim resource onto an enrolled NATS role before writing coordination metadata")
     n.add_argument("--ttl", type=float, default=DEFAULT_TTL_H, metavar="HOURS",
                    help=f"hours until the claim expires and stops guarding (default {DEFAULT_TTL_H:g}; 0 = never)")
+    ck = sp.add_parser("check", help="read-only check whether --files/--shared overlap any active claim (exit 0 ok, 5 overlap, 2 error)")
+    ck.add_argument("--files", action="extend", nargs="+", default=[], metavar="GLOB",
+                    help="exclusive write paths/globs to check")
+    ck.add_argument("--shared", action="extend", nargs="+", default=[], metavar="GLOB",
+                    help="shared/additive paths/globs to check against active exclusive files")
+    ck.add_argument("--path", help="repository or workspace directory (resolves origin, tracked symlinks and directory checks)")
+    ck.add_argument("--repo-origin", default="", help="explicit repository origin URL")
+    ck.add_argument("--slice", default="", help="optional slice label to name in overlap messages")
+    ck.add_argument("--ignore-id", action="append", default=[], help="claim id to exclude from overlap check (repeatable)")
+    ck.add_argument("--json", action="store_true", help="print JSON overlap report")
     rb = sp.add_parser("reconcile-binding", help="bind an existing active claim on an enrolled NATS role and persist coordination metadata")
     rb.add_argument("--id", required=True)
     rb.add_argument("--role", required=True)
@@ -3826,7 +4425,8 @@ def _cli(argv: Sequence[str]) -> int:
                 c = make_claim(id=claim_id, path=a.path, branch=branch, base_sha=base_sha, repo_origin=repo_origin,
                                owner_record=owner_record, owner_session=owner_session, owner_agent=owner_agent,
                                owner_model=a.owner_model, lead=a.lead, allow=a.allow, role=a.role, purpose=a.purpose,
-                               created_by=a.created_by, inherited_dirt_patch=a.inherited_dirt_patch, ttl_hours=a.ttl)
+                               created_by=a.created_by, inherited_dirt_patch=a.inherited_dirt_patch, ttl_hours=a.ttl,
+                               files=a.files, shared=a.shared, manifest=a.manifest, slice=a.slice)
                 try:
                     target = create_claim(c, pointer_for=None if a.no_pointer else a.path)
                 except ClaimExists as e:
@@ -3900,6 +4500,20 @@ def _cli(argv: Sequence[str]) -> int:
                     print(f"ade_claims: your ADE_CLAIM_ID {held} names a claim that is no longer active; export ADE_CLAIM_ID={c['id']} "
                           "(or unset it)", file=sys.stderr)
             print(target)
+        elif a.cmd == "check":
+            conflicts = check_file_overlaps(
+                a.files,
+                a.shared,
+                path=a.path,
+                repo_origin=a.repo_origin.strip(),
+                slice_name=a.slice,
+                ignore_ids=a.ignore_id,
+            )
+            if a.json:
+                print(json.dumps({"ok": not conflicts, "conflicts": conflicts}, indent=2, sort_keys=True))
+                return EXIT_FILES_CLAIMED if conflicts else 0
+            if conflicts:
+                raise FilesClaimed(_format_files_claimed_error(conflicts, slice_name=a.slice))
         elif a.cmd == "list":
             cs = list_claims(a.state)
             if a.json:
@@ -3959,7 +4573,10 @@ def _cli(argv: Sequence[str]) -> int:
     except PathClaimed as e:
         print(f"ade_claims: {e}", file=sys.stderr)
         return EXIT_PATH_OWNED
-    except ValueError as e:
+    except FilesClaimed as e:
+        print(f"ade_claims: {e}", file=sys.stderr)
+        return EXIT_FILES_CLAIMED
+    except (ValueError, ClaimsUnreadableError) as e:
         print(f"ade_claims: {e}", file=sys.stderr)
         return 2
     return 0

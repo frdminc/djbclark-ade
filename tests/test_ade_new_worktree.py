@@ -1322,3 +1322,179 @@ def test_node_deps_refuses_a_lock_whose_packages_is_not_an_object(tmp_path, pk_v
 def test_node_deps_refuses_a_lock_whose_root_entry_is_not_an_object(tmp_path):
     prob = check_lock(tmp_path, {"lockfileVersion": 3, "packages": {"": []}})
     assert prob and prob[2] == 'packages[""]', prob
+
+
+# --- parallel-dev item 2a: --files / --shared / --manifest / --slice preflight & race cleanup ---
+
+
+def test_files_claim_end_to_end_and_preflight_refusal_creates_nothing(tmp_path, env):
+    co = make_clone(tmp_path, make_remote(tmp_path, ["master"], "master"))
+    state_dir = tmp_path / "ade-state"
+    real_claims = ROOT / "bin" / "ade_claims.py"
+    run_env = {**caller_env(), "ADE_STATE_DIR": str(state_dir)}
+    env["root"].mkdir(exist_ok=True)
+
+    r1 = subprocess.run(
+        [
+            sys.executable,
+            str(TOOL),
+            "--repo",
+            str(co),
+            "--name",
+            "slice-a",
+            "--root",
+            str(env["root"]),
+            "--claims-bin",
+            str(real_claims),
+            "--files",
+            "bin/ade_self_session.py",
+            "--shared",
+            "changelog.d/*",
+            "--manifest",
+            "parallel-dev-2026-12",
+            "--slice",
+            "slice-a",
+        ],
+        capture_output=True,
+        text=True,
+        env=run_env,
+    )
+    assert r1.returncode == 0, r1.stderr
+    j1 = json.loads(r1.stdout)
+    claim_json = json.loads((state_dir / "claims" / f"{j1['claim_id']}.json").read_text(encoding="utf-8"))
+    assert claim_json["files"] == ["bin/ade_self_session.py"]
+    assert claim_json["shared"] == ["changelog.d/*"]
+    assert claim_json["manifest"] == "parallel-dev-2026-12"
+    assert claim_json["slice"] == "slice-a"
+
+    # Overlapping second worktree: pre-check refuses BEFORE git worktree add (exit 2, nothing created)
+    r2 = subprocess.run(
+        [
+            sys.executable,
+            str(TOOL),
+            "--repo",
+            str(co),
+            "--name",
+            "slice-b",
+            "--root",
+            str(env["root"]),
+            "--claims-bin",
+            str(real_claims),
+            "--files",
+            "bin/ade_*.py",
+            "--shared",
+            "changelog.d/*",
+            "--slice",
+            "slice-b",
+        ],
+        capture_output=True,
+        text=True,
+        env=run_env,
+    )
+    assert r2.returncode == 2
+    assert "files overlap" in r2.stderr
+    assert "slice-b: bin/ade_*.py" in r2.stderr
+    assert not (env["root"] / "proj-slice-b-wt").exists()
+    assert git("branch", "--list", "slice-b", cwd=co) == ""
+
+    # Disjoint files + same shared: succeeds!
+    r3 = subprocess.run(
+        [
+            sys.executable,
+            str(TOOL),
+            "--repo",
+            str(co),
+            "--name",
+            "slice-c",
+            "--root",
+            str(env["root"]),
+            "--claims-bin",
+            str(real_claims),
+            "--files",
+            "bin/other.py",
+            "--shared",
+            "changelog.d/*",
+            "--slice",
+            "slice-c",
+        ],
+        capture_output=True,
+        text=True,
+        env=run_env,
+    )
+    assert r3.returncode == 0, r3.stderr
+
+
+def test_files_claimed_race_after_precheck_cleans_up_worktree_and_branch_exit_2(tmp_path, env):
+    co = make_clone(tmp_path, make_remote(tmp_path, ["master"], "master"))
+    race_stub = tmp_path / "race_claims.py"
+    race_stub.write_text(
+        "#!/usr/bin/env python3\n"
+        "import sys\n"
+        "if sys.argv[1] == 'check':\n"
+        "    sys.exit(0)\n"
+        "print('ade_claims: files overlap active claim c1', file=sys.stderr)\n"
+        "sys.exit(5)\n",
+        encoding="utf-8",
+    )
+    env["root"].mkdir(exist_ok=True)
+    r = subprocess.run(
+        [
+            sys.executable,
+            str(TOOL),
+            "--repo",
+            str(co),
+            "--name",
+            "race-slice",
+            "--root",
+            str(env["root"]),
+            "--claims-bin",
+            str(race_stub),
+            "--files",
+            "bin/a.py",
+        ],
+        capture_output=True,
+        text=True,
+        env=caller_env(),
+    )
+    assert r.returncode == 2
+    assert "removed newly created worktree" in r.stderr
+    assert not (env["root"] / "proj-race-slice-wt").exists()
+    assert git("branch", "--list", "race-slice", cwd=co) == ""
+
+
+def test_files_claim_non_overlap_failure_still_keeps_worktree_and_exits_5(tmp_path, env):
+    co = make_clone(tmp_path, make_remote(tmp_path, ["master"], "master"))
+    fail_stub = tmp_path / "fail_claims.py"
+    fail_stub.write_text(
+        "#!/usr/bin/env python3\n"
+        "import sys\n"
+        "if sys.argv[1] == 'check':\n"
+        "    sys.exit(0)\n"
+        "print('path owned', file=sys.stderr)\n"
+        "sys.exit(4)\n",
+        encoding="utf-8",
+    )
+    env["root"].mkdir(exist_ok=True)
+    r = subprocess.run(
+        [
+            sys.executable,
+            str(TOOL),
+            "--repo",
+            str(co),
+            "--name",
+            "keep-slice",
+            "--root",
+            str(env["root"]),
+            "--claims-bin",
+            str(fail_stub),
+            "--files",
+            "bin/a.py",
+        ],
+        capture_output=True,
+        text=True,
+        env=caller_env(),
+    )
+    assert r.returncode == 5
+    assert (env["root"] / "proj-keep-slice-wt").exists()
+    assert git("branch", "--list", "keep-slice", cwd=co) != ""
+

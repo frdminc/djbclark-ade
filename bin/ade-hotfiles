@@ -1,0 +1,514 @@
+#!/usr/bin/env python3
+"""ade-hotfiles — rank files (or sections of one file) by commit frequency in git history (2026-12-18; docs/parallel-dev.md section IV.8).
+
+Read-only measurement script for parallel-dev coordination:
+
+    ade-hotfiles [--repo DIR] [--ref REF] [--since WINDOW] [--commits N] [--top N]
+                 [--exclude PAT ...] [--no-default-excludes]
+                 [--section-file PATH] [--json]
+
+By default inspects up to the last 200 commits reachable from HEAD, excluding `changelog.d/`
+(per-PR fragments already removed that hot spot), and prints a Markdown table of commits
+touching each file. `--section-file PATH` breaks down commits touching one Markdown file
+(for example `AGENTS.md`) by heading section (docs/parallel-dev.md IX #16).
+
+Stdlib only; Python 3.9 compatible.
+Exit codes: 0 ok, 2 usage error or unreadable repository/revision.
+"""
+from __future__ import annotations
+
+import argparse
+import fnmatch
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, Optional, Sequence
+
+DEFAULT_COMMITS = 200
+DEFAULT_TOP = 20
+DEFAULT_EXCLUDES = ("changelog.d/",)
+GIT_TIMEOUT = 120
+
+# Clear repository-location variables so parent hooks or linked worktrees never redirect `-C DIR`.
+_GIT_LOCATION_VARS = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_PREFIX",
+    "GIT_NAMESPACE",
+    "GIT_GRAFT_FILE",
+    "GIT_SHALLOW_FILE",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_CEILING_DIRECTORIES",
+)
+
+# Empty overrides neutralize attacker-controlled fsmonitor hooks when inspecting untrusted repos.
+_GIT_SAFE = ("-c", "core.fsmonitor=", "-c", "core.fsmonitorHook=")
+
+_SINCE_SHORT_RE = re.compile(r"^([1-9][0-9]*)([mhdw])$")
+_SINCE_UNITS = {"m": "minutes", "h": "hours", "d": "days", "w": "weeks"}
+_HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
+_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+
+
+class HotfilesError(Exception):
+    """Usage or repository error (CLI exit 2)."""
+
+
+def _clean_env() -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if k not in _GIT_LOCATION_VARS}
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
+
+
+def _git(repo: Path, *args: str, timeout: int = GIT_TIMEOUT) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(
+            ["git", *_GIT_SAFE, "-C", str(repo), *args],
+            check=False,
+            capture_output=True,
+            timeout=timeout,
+            env=_clean_env(),
+        )
+    except OSError as exc:
+        raise HotfilesError(f"could not execute git: {exc}") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise HotfilesError(f"git command timed out after {timeout}s") from exc
+
+
+def normalize_since(raw: Optional[str]) -> Optional[str]:
+    """Expand short windows (`7d`, `24h`, `2w`, `30m`) into git --since expressions; reject option-like values."""
+    if raw is None:
+        return None
+    s = raw.strip()
+    if not s:
+        raise HotfilesError("--since must not be empty")
+    if s.startswith("-") or "\0" in s or "\n" in s or "\r" in s:
+        raise HotfilesError(f"invalid --since value: {raw!r}")
+    m = _SINCE_SHORT_RE.match(s)
+    if m:
+        count, unit = m.group(1), m.group(2)
+        return f"{count} {_SINCE_UNITS[unit]} ago"
+    return s
+
+
+def normalize_repo_path(raw: str) -> str:
+    """Normalize a repo-relative POSIX path for `--section-file`; refuse absolute paths, `..`, or option-like strings."""
+    if not raw or "\0" in raw or "\n" in raw or "\r" in raw:
+        raise HotfilesError(f"invalid path: {raw!r}")
+    if raw.startswith("/") or raw.startswith("-"):
+        raise HotfilesError(f"path must be a repo-relative POSIX path: {raw!r}")
+    parts = raw.split("/")
+    if any(seg == ".." for seg in parts):
+        raise HotfilesError(f"path must not contain '..': {raw!r}")
+    cleaned = [seg for seg in parts if seg and seg != "."]
+    if not cleaned:
+        raise HotfilesError(f"invalid path: {raw!r}")
+    return "/".join(cleaned)
+
+
+def _is_excluded(path: str, excludes: Sequence[str]) -> bool:
+    folded = path.casefold()
+    for raw in excludes:
+        pat = raw.strip()
+        if not pat:
+            continue
+        while pat.startswith("./"):
+            pat = pat[2:]
+        pat = re.sub(r"/+", "/", pat)
+        pf = pat.casefold()
+        if pf.endswith("/"):
+            if folded.startswith(pf):
+                return True
+        elif any(ch in pf for ch in ("*", "?", "[")):
+            if fnmatch.fnmatchcase(folded, pf):
+                return True
+        else:
+            if folded == pf or folded.startswith(pf + "/"):
+                return True
+    return False
+
+
+def _verify_repo_and_ref(repo: Path, ref: str) -> None:
+    if not repo.is_dir():
+        raise HotfilesError(f"not a directory: {repo}")
+    if not ref or ref.startswith("-") or "\0" in ref or "\n" in ref or "\r" in ref:
+        raise HotfilesError(f"invalid --ref value: {ref!r}")
+    probe = _git(repo, "rev-parse", "--git-dir")
+    if probe.returncode != 0:
+        err = probe.stderr.decode("utf-8", "replace").strip()
+        raise HotfilesError(f"not a git repository: {repo} ({err[:200]})")
+    # Support both a single revision (HEAD, origin/master) and a revision range (a..b).
+    if ".." in ref:
+        chk = _git(repo, "rev-list", "--count", "-n", "1", ref)
+    else:
+        chk = _git(repo, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
+    if chk.returncode != 0:
+        err = chk.stderr.decode("utf-8", "replace").strip()
+        raise HotfilesError(f"cannot resolve ref {ref!r} in {repo}" + (f": {err[:200]}" if err else ""))
+
+
+def _parse_name_only_z(raw: bytes) -> list[tuple[str, list[str]]]:
+    """Parse `git log -z --format=%x1e%H%x00 --name-only` into [(sha, [unique_paths...]), ...]."""
+    commits: list[tuple[str, list[str]]] = []
+    for chunk in raw.split(b"\x1e"):
+        if not chunk:
+            continue
+        tokens = chunk.split(b"\x00")
+        sha = tokens[0].decode("utf-8", "replace").strip()
+        if not sha:
+            continue
+        seen: set[str] = set()
+        files: list[str] = []
+        for tok in tokens[1:]:
+            if not tok:
+                continue
+            # git inserts a leading newline between the format string and the first --name-only path.
+            if tok.startswith(b"\n"):
+                tok = tok[1:]
+            if not tok:
+                continue
+            p = tok.decode("utf-8", "surrogateescape")
+            if p not in seen:
+                seen.add(p)
+                files.append(p)
+        commits.append((sha, files))
+    return commits
+
+
+def rank_hotfiles(
+    repo: Path,
+    *,
+    ref: str = "HEAD",
+    since: Optional[str] = None,
+    commits: int = DEFAULT_COMMITS,
+    top: int = DEFAULT_TOP,
+    excludes: Sequence[str] = DEFAULT_EXCLUDES,
+) -> dict[str, Any]:
+    """Count commits touching each file over the selected git history window."""
+    if commits < 0:
+        raise HotfilesError("--commits must be >= 0")
+    if top < 0:
+        raise HotfilesError("--top must be >= 0")
+    since_expr = normalize_since(since)
+    _verify_repo_and_ref(repo, ref)
+
+    args = ["log", "-z", "--format=%x1e%H%x00", "--name-only"]
+    if commits > 0:
+        args.extend(["-n", str(commits)])
+    if since_expr is not None:
+        args.append(f"--since={since_expr}")
+    args.append(ref)
+
+    res = _git(repo, *args)
+    if res.returncode != 0:
+        err = res.stderr.decode("utf-8", "replace").strip()
+        raise HotfilesError(f"git log failed: {err[:300]}")
+
+    parsed = _parse_name_only_z(res.stdout)
+    counts: dict[str, int] = {}
+    for _sha, paths in parsed:
+        for p in paths:
+            if _is_excluded(p, excludes):
+                continue
+            counts[p] = counts.get(p, 0) + 1
+
+    ranked = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    if top > 0:
+        ranked = ranked[:top]
+
+    return {
+        "repo": str(repo.resolve()),
+        "ref": ref,
+        "since": since,
+        "max_commits": commits,
+        "commits_scanned": len(parsed),
+        "excludes": list(excludes),
+        "total_files": len(counts),
+        "files": [{"path": p, "commits": n} for p, n in ranked],
+    }
+
+
+def _line_headings(text: str) -> list[str]:
+    """Return 1-indexed heading map (index 0 unused) giving the active Markdown heading for each line."""
+    lines = text.splitlines()
+    out = [""] * (len(lines) + 1)
+    current = "(preamble)"
+    fence_char: Optional[str] = None
+    fence_len = 0
+    for lineno, line in enumerate(lines, start=1):
+        fm = _FENCE_RE.match(line)
+        if fm:
+            marker = fm.group(1)
+            if fence_char is None:
+                fence_char, fence_len = marker[0], len(marker)
+            elif marker[0] == fence_char and len(marker) >= fence_len:
+                fence_char, fence_len = None, 0
+            out[lineno] = current
+            continue
+        if fence_char is None:
+            hm = _HEADING_RE.match(line)
+            if hm:
+                current = f"{hm.group(1)} {hm.group(2)}"
+        out[lineno] = current
+    return out
+
+
+def _blob_text(repo: Path, spec: str) -> Optional[str]:
+    res = _git(repo, "show", spec)
+    if res.returncode != 0:
+        return None
+    return res.stdout.decode("utf-8", "replace")
+
+
+def rank_file_sections(
+    repo: Path,
+    section_file: str,
+    *,
+    ref: str = "HEAD",
+    since: Optional[str] = None,
+    commits: int = DEFAULT_COMMITS,
+    top: int = DEFAULT_TOP,
+) -> dict[str, Any]:
+    """Break down commits touching `section_file` by the Markdown headings whose lines changed."""
+    if commits < 0:
+        raise HotfilesError("--commits must be >= 0")
+    if top < 0:
+        raise HotfilesError("--top must be >= 0")
+    norm_path = normalize_repo_path(section_file)
+    since_expr = normalize_since(since)
+    _verify_repo_and_ref(repo, ref)
+
+    # First count total commits scanned in the same window so callers see the denominator.
+    win_args = ["log", "--format=%H"]
+    if commits > 0:
+        win_args.extend(["-n", str(commits)])
+    if since_expr is not None:
+        win_args.append(f"--since={since_expr}")
+    win_args.append(ref)
+    win_res = _git(repo, *win_args)
+    if win_res.returncode != 0:
+        err = win_res.stderr.decode("utf-8", "replace").strip()
+        raise HotfilesError(f"git log failed: {err[:300]}")
+    window_shas = [ln.strip() for ln in win_res.stdout.decode("utf-8", "replace").splitlines() if ln.strip()]
+
+    # Filter to commits in that exact window that touched `norm_path`.
+    file_args = ["log", "--format=%H"]
+    if commits > 0:
+        file_args.extend(["-n", str(commits)])
+    if since_expr is not None:
+        file_args.append(f"--since={since_expr}")
+    file_args.extend([ref, "--", norm_path])
+    file_res = _git(repo, *file_args)
+    if file_res.returncode != 0:
+        err = file_res.stderr.decode("utf-8", "replace").strip()
+        raise HotfilesError(f"git log failed for {norm_path!r}: {err[:300]}")
+    window_set = set(window_shas)
+    shas = [
+        ln.strip()
+        for ln in file_res.stdout.decode("utf-8", "replace").splitlines()
+        if ln.strip() and ln.strip() in window_set
+    ]
+
+    sec_counts: dict[str, int] = {}
+    for sha in shas:
+        diff_res = _git(repo, "diff-tree", "--no-commit-id", "--root", "-p", "-U0", sha, "--", norm_path)
+        if diff_res.returncode != 0:
+            continue
+        diff_text = diff_res.stdout.decode("utf-8", "replace")
+        hunks: list[tuple[int, int, int, int]] = []
+        for line in diff_text.splitlines():
+            hm = _HUNK_RE.match(line)
+            if hm:
+                o_start = int(hm.group(1))
+                o_count = 1 if hm.group(2) is None else int(hm.group(2))
+                n_start = int(hm.group(3))
+                n_count = 1 if hm.group(4) is None else int(hm.group(4))
+                hunks.append((o_start, o_count, n_start, n_count))
+        if not hunks:
+            continue
+
+        new_text = _blob_text(repo, f"{sha}:{norm_path}")
+        new_map = _line_headings(new_text) if new_text is not None else None
+        old_map: Optional[list[str]] = None
+
+        touched: set[str] = set()
+        for o_start, o_count, n_start, n_count in hunks:
+            if n_count > 0 and new_map is not None:
+                lo = max(1, n_start)
+                hi = min(len(new_map) - 1, n_start + n_count - 1)
+                if hi >= lo:
+                    for ln in range(lo, hi + 1):
+                        touched.add(new_map[ln])
+                else:
+                    touched.add("(preamble)")
+            if o_count > 0:
+                if old_map is None:
+                    old_text = _blob_text(repo, f"{sha}^:{norm_path}")
+                    old_map = _line_headings(old_text) if old_text is not None else []
+                if len(old_map) > 1:
+                    lo = max(1, o_start)
+                    hi = min(len(old_map) - 1, o_start + o_count - 1)
+                    if hi >= lo:
+                        for ln in range(lo, hi + 1):
+                            touched.add(old_map[ln])
+                    else:
+                        touched.add("(preamble)")
+                else:
+                    touched.add("(preamble)")
+
+        for sec in touched:
+            sec_counts[sec] = sec_counts.get(sec, 0) + 1
+
+    file_commits = len(shas)
+    ranked = sorted(sec_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    if top > 0:
+        ranked = ranked[:top]
+
+    return {
+        "repo": str(repo.resolve()),
+        "ref": ref,
+        "since": since,
+        "max_commits": commits,
+        "commits_scanned": len(window_shas),
+        "section_file": norm_path,
+        "file_commits": file_commits,
+        "sections": [
+            {
+                "section": sec,
+                "commits": n,
+                "share": round(n / file_commits, 4) if file_commits else 0.0,
+            }
+            for sec, n in ranked
+        ],
+    }
+
+
+def _md_cell(text: str) -> str:
+    return text.replace("|", "\\|").replace("\n", " ")
+
+
+def format_files_table(report: dict[str, Any]) -> str:
+    lines = [
+        "| File | Commits touching it |",
+        "|---|---|",
+    ]
+    for row in report["files"]:
+        lines.append(f"| `{_md_cell(row['path'])}` | {row['commits']} |")
+    details = [f"commits_scanned={report['commits_scanned']}", f"ref={report['ref']}"]
+    if report.get("since"):
+        details.append(f"since={report['since']}")
+    if report.get("excludes"):
+        details.append(f"excluded={','.join(report['excludes'])}")
+    lines.append("")
+    lines.append(f"({'; '.join(details)})")
+    return "\n".join(lines) + "\n"
+
+
+def format_sections_table(report: dict[str, Any]) -> str:
+    sf = _md_cell(report["section_file"])
+    lines = [
+        f"| Section (`{sf}`) | Commits touching it | Share |",
+        "|---|---|---|",
+    ]
+    for row in report["sections"]:
+        pct = f"{row['share'] * 100:.1f}%"
+        lines.append(f"| `{_md_cell(row['section'])}` | {row['commits']} | {pct} |")
+    details = [
+        f"file_commits={report['file_commits']}",
+        f"commits_scanned={report['commits_scanned']}",
+        f"ref={report['ref']}",
+    ]
+    if report.get("since"):
+        details.append(f"since={report['since']}")
+    lines.append("")
+    lines.append(f"({'; '.join(details)})")
+    return "\n".join(lines) + "\n"
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    ap = argparse.ArgumentParser(
+        prog="ade-hotfiles",
+        description="Rank files (or Markdown sections of one file) by commit frequency in git history.",
+    )
+    ap.add_argument("--repo", default=".", help="path to git repository (default: .)")
+    ap.add_argument("--ref", default="HEAD", help="git revision or range to scan (default: HEAD)")
+    ap.add_argument("--since", help="time window (e.g. 7d, 24h, 2w, or any git --since expression)")
+    ap.add_argument(
+        "--commits",
+        type=int,
+        default=DEFAULT_COMMITS,
+        help=f"maximum commits to inspect (default: {DEFAULT_COMMITS}; 0 = unlimited)",
+    )
+    ap.add_argument(
+        "--top",
+        type=int,
+        default=DEFAULT_TOP,
+        help=f"maximum rows to output (default: {DEFAULT_TOP}; 0 = all)",
+    )
+    ap.add_argument(
+        "--exclude",
+        action="append",
+        default=[],
+        metavar="PAT",
+        help="repo-relative path prefix (trailing '/') or glob to exclude (repeatable)",
+    )
+    ap.add_argument(
+        "--no-default-excludes",
+        action="store_true",
+        help="do not exclude default paths (changelog.d/)",
+    )
+    ap.add_argument(
+        "--section-file",
+        metavar="PATH",
+        help="break down commits touching one Markdown file by heading section (e.g. AGENTS.md)",
+    )
+    ap.add_argument("--json", action="store_true", help="emit JSON output")
+    a = ap.parse_args(list(argv) if argv is not None else None)
+
+    repo = Path(a.repo)
+    excludes = ([] if a.no_default_excludes else list(DEFAULT_EXCLUDES)) + list(a.exclude)
+    try:
+        if a.section_file is not None:
+            report = rank_file_sections(
+                repo,
+                a.section_file,
+                ref=a.ref,
+                since=a.since,
+                commits=a.commits,
+                top=a.top,
+            )
+            if a.json:
+                print(json.dumps(report, indent=2, sort_keys=True))
+            else:
+                sys.stdout.write(format_sections_table(report))
+        else:
+            report = rank_hotfiles(
+                repo,
+                ref=a.ref,
+                since=a.since,
+                commits=a.commits,
+                top=a.top,
+                excludes=excludes,
+            )
+            if a.json:
+                print(json.dumps(report, indent=2, sort_keys=True))
+            else:
+                sys.stdout.write(format_files_table(report))
+    except HotfilesError as exc:
+        print(f"ade-hotfiles: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

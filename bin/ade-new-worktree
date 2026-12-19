@@ -3,6 +3,7 @@
 
     ade-new-worktree --repo NAME_OR_PATH --name SLUG [--branch BRANCH]
                      [--issue N [--allow-duplicate]]
+                     [--files GLOB ...] [--shared GLOB ...] [--manifest ID] [--slice NAME]
                      [--owner-agent ID | --ownerless] [--root DIR]
                      [--node-deps] [--claims-bin PATH] [--gh-bin PATH] [--npm-bin PATH]
     ade-new-worktree --node-deps-only --path EXISTING_LINKED_WORKTREE [--npm-bin PATH]
@@ -66,15 +67,21 @@ tool resolves the base instead of guessing it:
 
 --issue N checks local/remote branches (after fetch) and open GitHub PRs (when origin is on github.com) for
 existing work mentioning issue N, refusing with exit 2 before creating anything unless --allow-duplicate is passed.
+--files GLOB ... / --shared GLOB ... / --manifest ID / --slice NAME declare slice file ownership on the claim
+(docs/parallel-dev.md section IV). When --files or --shared is given, a read-only `ade_claims.py check` runs
+before `git worktree add`, refusing with exit 2 without creating anything on overlap or unreadable registry.
 --branch defaults to SLUG. --root is made absolute and may not lie inside the checkout or any linked worktree of the repo. GIT_DIR,
 GIT_WORK_TREE, GIT_COMMON_DIR and the other repository-location variables are dropped from the
 environment of every child git and of the claim call.
 --claims-bin replaces bin/ade_claims.py, --gh-bin replaces gh, and --npm-bin replaces npm (tests). Network git runs with GIT_TERMINAL_PROMPT=0.
-A worktree whose claim (or add) then fails or times out is kept and named in the error, never deleted.
+A worktree whose claim (or add) fails or times out is kept and named in the error, with one explicit exception
+(docs/parallel-dev.md IV.5.b & IX #5): when `ade_claims.py new` exits 5 (`FilesClaimed`, a race after the pre-check),
+this tool removes ONLY the empty worktree and branch it just created and exits 2 ("refused, nothing left");
+a claim timeout or any other claim error still keeps the worktree and exits 5.
 
-exit codes 0 done; 2 usage/preflight refusal or no resolvable base (nothing created); 3 fetch or
+exit codes 0 done; 2 usage/preflight refusal, no resolvable base, or cleaned-up `FilesClaimed` race refusal (nothing left); 3 fetch or
 ls-remote failed or timed out (a failed lookup never falls back to a possibly stale local origin/HEAD); 4 `git worktree add` failed or timed out (a partial worktree may
-remain); 5 worktree created but the claim failed or timed out; 6 `--node-deps`/`--node-deps-only` was refused or failed (the worktree, claim and full JSON, with the reason, are still printed).
+remain); 5 worktree created but the claim failed or timed out (or `FilesClaimed` cleanup was incomplete); 6 `--node-deps`/`--node-deps-only` was refused or failed (the worktree, claim and full JSON, with the reason, are still printed).
 """
 from __future__ import annotations
 
@@ -515,18 +522,92 @@ def check_issue_duplicates(repo: Path, issue: int, base: str, *, allow_duplicate
     )
 
 
-def claim(path: Path, claims_bin: str, owner_flags: list[str], branch: str, issue: int | None = None) -> str:
+EXIT_CLAIMS_FILES = 5
+
+
+def check_files_preflight(
+    main: Path,
+    claims_bin: str,
+    *,
+    files: list[str],
+    shared: list[str],
+    slice_name: str = "",
+) -> None:
+    """Read-only `ade_claims.py check` before `git worktree add` (docs/parallel-dev.md IV.5.b)."""
+    cmd = [sys.executable, claims_bin, "check", "--path", str(main)]
+    if files:
+        cmd.extend(["--files", *files])
+    if shared:
+        cmd.extend(["--shared", *shared])
+    if slice_name:
+        cmd.extend(["--slice", slice_name])
+    try:
+        r = subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=60, env=clean_env())
+    except subprocess.TimeoutExpired as e:
+        raise Refusal("file claim pre-check timed out after 60s (nothing created)", 2) from e
+    if r.returncode == EXIT_CLAIMS_FILES:
+        detail = (r.stderr or r.stdout).strip()[:500]
+        raise Refusal(f"files overlap an existing active claim (nothing created): {detail}", 2)
+    if r.returncode != 0:
+        detail = (r.stderr or r.stdout).strip()[:500]
+        raise Refusal(f"file claim pre-check failed (rc={r.returncode}; nothing created): {detail}", 2)
+
+
+def _cleanup_refused_worktree(main: Path, wt: Path, branch: str) -> bool:
+    """Remove ONLY the empty worktree and newly created branch after a FilesClaimed race."""
+    try:
+        rm_wt = git(main, "worktree", "remove", "--force", str(wt), timeout=60)
+        rm_br = git(main, "branch", "-D", branch, timeout=30)
+    except subprocess.TimeoutExpired:
+        return False
+    return rm_wt.returncode == 0 and rm_br.returncode == 0 and not wt.exists()
+
+
+def claim(
+    path: Path,
+    claims_bin: str,
+    owner_flags: list[str],
+    branch: str,
+    issue: int | None = None,
+    *,
+    files: list[str] | None = None,
+    shared: list[str] | None = None,
+    manifest: str = "",
+    slice_name: str = "",
+    main: Path | None = None,
+) -> str:
     purpose = f"ade-new-worktree {branch}" + (f" (issue #{issue})" if issue is not None else "")
     cmd = [sys.executable, claims_bin, "new", "--path", str(path), "--purpose", purpose, *owner_flags]
+    if files:
+        cmd.extend(["--files", *files])
+    if shared:
+        cmd.extend(["--shared", *shared])
+    if manifest:
+        cmd.extend(["--manifest", manifest])
+    if slice_name:
+        cmd.extend(["--slice", slice_name])
     try:
         r = subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=60, env=clean_env())
     except subprocess.TimeoutExpired as e:
         raise Refusal(f"worktree {path} was created but the claim timed out after 60s; check "
                       f"`ade_claims.py list` before claiming it by hand: ade_claims.py new --path {path} ...", 5) from e
     if r.returncode != 0:
+        detail = (r.stderr or r.stdout).strip()[:500]
+        if r.returncode == EXIT_CLAIMS_FILES and (files or shared) and main is not None:
+            if _cleanup_refused_worktree(main, path, branch):
+                raise Refusal(
+                    f"files overlap an existing active claim; removed newly created worktree {path} and "
+                    f"branch {branch!r}: {detail}",
+                    2,
+                )
+            raise Refusal(
+                f"worktree {path} was created, claim was refused due to file overlap (rc=5), and cleanup was "
+                f"incomplete: {detail}",
+                5,
+            )
         raise Refusal(
             f"worktree {path} was created but the claim failed (rc={r.returncode}): "
-            f"{(r.stderr or r.stdout).strip()[:500]}. Claim it by hand: ade_claims.py new --path {path} ...", 5)
+            f"{detail}. Claim it by hand: ade_claims.py new --path {path} ...", 5)
     out = [ln for ln in r.stdout.splitlines() if ln.strip()]
     return Path(out[-1].strip()).stem if out else ""
 
@@ -742,6 +823,14 @@ def linked_worktree(spec: str) -> Path:
 def run(a: argparse.Namespace) -> dict:
     if not SLUG_RE.match(a.name):
         raise Refusal(f"--name must match {SLUG_RE.pattern}: {a.name!r}")
+    manifest = getattr(a, "manifest", "") or ""
+    slice_name = getattr(a, "slice", "") or ""
+    files = list(getattr(a, "files", None) or [])
+    shared = list(getattr(a, "shared", None) or [])
+    if manifest and (len(manifest) > 128 or not SLUG_RE.match(manifest)):
+        raise Refusal(f"--manifest must match {SLUG_RE.pattern} (max 128 chars): {manifest!r}")
+    if slice_name and (len(slice_name) > 128 or not SLUG_RE.match(slice_name)):
+        raise Refusal(f"--slice must match {SLUG_RE.pattern} (max 128 chars): {slice_name!r}")
     issue = parse_issue(a.issue) if a.issue is not None else None
     if a.owner_agent is not None and not a.owner_agent.strip():
         raise Refusal("--owner-agent is empty")
@@ -769,6 +858,9 @@ def run(a: argparse.Namespace) -> dict:
         raise Refusal(f"git remote get-url origin timed out in {main}", 2) from e
     if origin_url.returncode != 0:
         raise Refusal(f"{main} has no remote named origin")
+    claims_bin = a.claims_bin or str(HERE / "ade_claims.py")
+    if files or shared:
+        check_files_preflight(main, claims_bin, files=files, shared=shared, slice_name=slice_name)
     try:
         f = git(main, "fetch", "--quiet", "origin", timeout=NET_TIMEOUT)
     except subprocess.TimeoutExpired as e:
@@ -808,8 +900,18 @@ def run(a: argparse.Namespace) -> dict:
                     f"worktree {wt} and branch {branch!r} were created, but recording branch.{branch}.ade-issue={issue} "
                     f"failed: {cfg.stderr.strip()[:200]}; record it or remove the worktree before retrying", 4
                 )
-    claims_bin = a.claims_bin or str(HERE / "ade_claims.py")
-    cid = claim(wt, claims_bin, owner_flags, branch, issue=issue)
+    cid = claim(
+        wt,
+        claims_bin,
+        owner_flags,
+        branch,
+        issue=issue,
+        files=files,
+        shared=shared,
+        manifest=manifest,
+        slice_name=slice_name,
+        main=main,
+    )
     if owner_flags == ["--ownerless"]:
         print(f"ade-new-worktree: claim {cid} has no owner; bind it before the first commit: python3 -I "
               f"{HERE / 'ade_claims.py'} bind-owner --id {cid} --owner-agent <agent id>", file=sys.stderr)
@@ -828,6 +930,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--issue", help="GitHub issue number (N or #N): refuse if an open PR or branch already mentions it")
     ap.add_argument("--allow-duplicate", action="store_true",
                     help="warn instead of refusing when --issue matches an existing open PR or branch")
+    ap.add_argument("--files", action="extend", nargs="+", default=[], metavar="GLOB",
+                    help="exclusive write paths/globs claimed by this worktree (pre-checked before git worktree add)")
+    ap.add_argument("--shared", action="extend", nargs="+", default=[], metavar="GLOB",
+                    help="shared/additive paths/globs (pre-checked against active exclusive files)")
+    ap.add_argument("--manifest", default="", help="optional slice manifest id recorded on the claim")
+    ap.add_argument("--slice", default="", help="optional slice name recorded on the claim")
     g = ap.add_mutually_exclusive_group()
     g.add_argument("--ownerless", action="store_true", help="claim with no owner; bind it later (default: the caller's guard identity)")
     g.add_argument("--owner-agent", help="agent id that owns the claim (default: the caller's guard identity)")
@@ -843,8 +951,8 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(argv)
     try:
         if a.node_deps_only:
-            if not a.path or a.repo or a.name:
-                raise Refusal("--node-deps-only takes --path WORKTREE and nothing that creates a worktree (--repo, --name)")
+            if not a.path or a.repo or a.name or a.files or a.shared or a.manifest or a.slice:
+                raise Refusal("--node-deps-only takes --path WORKTREE and nothing that creates a worktree (--repo, --name, --files, --shared, --manifest, --slice)")
             wt = linked_worktree(a.path)
             out = {"path": str(wt), "node_deps": node_deps(wt, install=True, npm_bin=a.npm_bin)}
         elif a.path:
