@@ -22,14 +22,24 @@ Canonical source: `skills/tart/SKILL.md` (linked globally by `bin/skill-everywhe
 
 1. **Pristine macOS OCI base (`macos-golden-gate-base`):**
    - Check `tart list` before any pull. `bigmac` keeps **one** pristine 38 GB macOS base cached: `ghcr.io/cirruslabs/macos-golden-gate-base:latest` (plus project goldens such as `state1-golden`).
-   - **Never boot or mutate a base/golden VM directly!** Clone into an ephemeral name with `TART_NO_AUTO_PRUNE=1` so Tart's auto-prune does not evict the 38 GB cached base. Lease before start, touch during work, and release on exit. The reaper stops the guest after 15 min idle:
+   - **Never boot or mutate a base/golden VM directly!** Clone with `TART_NO_AUTO_PRUNE=1` to protect the cached base. Lease the guest while working, then stop and delete the job's ephemeral clone and release its lease. The reaper is a backstop for forgotten VMs.
      ```sh
-     TART_NO_AUTO_PRUNE=1 tart clone ghcr.io/cirruslabs/macos-golden-gate-base:latest my-work-vm
+     VM_NAME="my-work-vm-$(date +%s)-$$"
      VM_LEASE_OWNER="${PASEO_AGENT_ID:-local}-$$"
-     ade-vm-reaper lease acquire --backend tart --name my-work-vm --owner "$VM_LEASE_OWNER" || exit
-     trap 'ade-vm-reaper lease release --backend tart --name my-work-vm --owner "$VM_LEASE_OWNER"' EXIT
+     VM_CLONED=no
+     ade-vm-reaper lease acquire --backend tart --name "$VM_NAME" --owner "$VM_LEASE_OWNER" || exit
+     cleanup_vm() {
+       if [ "$VM_CLONED" = yes ]; then
+         tart stop "$VM_NAME" || true
+         tart delete "$VM_NAME" || true
+       fi
+       ade-vm-reaper lease release --backend tart --name "$VM_NAME" --owner "$VM_LEASE_OWNER"
+     }
+     trap cleanup_vm EXIT
+     TART_NO_AUTO_PRUNE=1 tart clone ghcr.io/cirruslabs/macos-golden-gate-base:latest "$VM_NAME" || exit
+     VM_CLONED=yes
      # During long work, refresh before the grace elapses:
-     # ade-vm-reaper lease touch --backend tart --name my-work-vm --owner "$VM_LEASE_OWNER"
+     # ade-vm-reaper lease touch --backend tart --name "$VM_NAME" --owner "$VM_LEASE_OWNER"
      ```
    - Do not reuse another project's derived golden (for example `state1-golden`) as a generic scratch base — build derived goldens in `<name>.building` and promote atomically (see `~/src/tendcf/deploy/darwin/state1-vm/README.md`).
 2. **Apple's 2-macOS-VM limit:**
@@ -40,10 +50,10 @@ Canonical source: `skills/tart/SKILL.md` (linked globally by `bin/skill-everywhe
 ## C. Headless boot, SSH, `virtiofs` mounts, and `bgrun`
 
 ```sh
-tart set my-work-vm --cpu 4 --memory 8192
-tart run --no-graphics --dir=src:/abs/host/path:ro my-work-vm &
+tart set "$VM_NAME" --cpu 4 --memory 8192
+tart run --no-graphics --dir=src:/abs/host/path:ro "$VM_NAME" &
 VM_PID=$!
-IP="$(tart ip --wait 60 my-work-vm)"
+IP="$(tart ip --wait 60 "$VM_NAME")"
 ```
 
 1. **Pin per-VM SSH host/client keys for automation** (pattern from `~/src/tendcf/deploy/darwin/state1-vm/`): use `-o StrictHostKeyChecking=yes -o UserKnownHostsFile=<state_dir>/known_hosts -o IdentitiesOnly=yes` rather than disabling host verification or echoing passwords.
@@ -58,7 +68,7 @@ IP="$(tart ip --wait 60 my-work-vm)"
    - Guest `/private/tmp` is cleared at boot. Keep state that must survive a reboot or a cold clone in `/Users/Shared`.
    - `--dir=name:path` appears in a macOS guest at `/Volumes/My Shared Files/<name>`; quote the space. Homebrew 7 reads a local bottle path as a tap name unless `HOMEBREW_DEVELOPER=1`, and `tart exec -t` gives it a TTY, so set `HOMEBREW_NO_ASK=1` (an upgrade that adds a dependency otherwise waits at `[y/n]` until your timeout).
    - `tart exec` can hang while the guest agent starts; give each readiness probe a timeout and treat a timeout as not ready.
-   - Launch the driver detached on the host (`nohup … > log 2>&1 </dev/null &`) and wait on the log. A driver killed with its launching session runs its lease-release `trap`.
+   - Launch the driver detached on the host (`nohup … > log 2>&1 </dev/null &`) and wait on the log. A driver killed with its launching session runs its cleanup `trap`.
 
 ## D. Orchard & `vmnet` / Tailscale coexistence on `bigmac`
 

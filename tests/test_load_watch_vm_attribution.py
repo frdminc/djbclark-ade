@@ -297,3 +297,49 @@ def test_churn_to_hot_transition_preserves_churn_vm_window(monkeypatch, tmp_path
     assert "2 sampled helper PIDs" in alerts[0]
     assert "transition-vm" in alerts[0]
     assert f"Paseo {AGENT}" in alerts[0]
+
+
+@pytest.mark.parametrize("malformed", [False, True])
+def test_status_reports_vm_leases_and_survives_malformed_state(monkeypatch, tmp_path, capsys, malformed):
+    import ade_vm_reaper as reaper
+
+    lw = load_module()
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    monkeypatch.setattr(lw, "load_state", lambda: {"samples": []})
+    monkeypatch.setattr(lw, "power_probe", lambda *_args, **_kwargs: {})
+    monkeypatch.setattr(lw, "calm_load", lambda: {})
+    monkeypatch.setattr(reaper.time, "time", lambda: 2000)
+    monkeypatch.setattr(reaper, "inventory", lambda: {"limactl": ([
+        reaper.VM("lima", "overdue"),
+        reaper.VM("lima", "unknown"),
+        reaper.VM("lima", "stale"),
+        reaper.VM("lima", "active"),
+    ], None)})
+    path = reaper.state_root() / "vm-leases" / "leases.json"
+    path.parent.mkdir(parents=True)
+    state = {
+        "lima/overdue": {"job": {"touched_at": 990, "released_at": 1000}},
+        "lima/stale": {"job": {"touched_at": 1000}},
+        "lima/active": {"job": {"touched_at": 1900}},
+    }
+    path.write_text(json.dumps({"lima/overdue": []} if malformed else state))
+
+    assert lw.cmd_status(SimpleNamespace(json=False)) == 0
+    out = capsys.readouterr().out
+    assert "load1" in out
+    if malformed:
+        assert "VM lima" not in out
+    else:
+        assert "VM lima overdue: idle-overdue 1000s" in out
+        assert "VM lima unknown: unleased (workload unknown)" in out
+        assert "VM lima stale: stale open lease" in out
+        assert "VM lima active" not in out
+
+    assert lw.cmd_status(SimpleNamespace(json=True)) == 0
+    data = json.loads(capsys.readouterr().out)
+    if malformed:
+        assert "vm_idle_offenders" not in data
+    else:
+        assert {row["name"]: row["status"] for row in data["vm_idle_offenders"]} == {
+            "overdue": "idle-overdue", "unknown": "unleased (workload unknown)", "stale": "stale open lease",
+        }

@@ -2,28 +2,34 @@
 
 Use `bin/ade-vm-reaper scan --json` to see the running local VMs, their leases,
 idle time, and any reason a stop is held. `load-watch status` lists overdue rows
-and `load-watch status --json` includes them under `vm_idle_offenders` when present.
+and running VMs with missing or stale leases. When present, these rows appear
+under `vm_idle_offenders` in `load-watch status --json`.
 Absent tools are skipped. The reaper issues graceful stop commands and preserves
 VM disks, images and state. Route VM work to bigmac.
 
 ## Lease a job
 
-Acquire before starting or using a VM. Use a distinct owner for each concurrent
+ADE has no executable VM launch path. Its skills instruct callers to acquire a
+lease before starting or using a VM. Use a distinct owner for each concurrent
 job. Touch the lease during work, for example once a minute for a long job.
-Release only once the workload is done, including any detached tasks. A script
-should release on normal exit and error via its cleanup trap.
+When work ends, finish detached tasks and explicitly stop the VM before releasing
+the lease. Use a cleanup trap in scripts and delete only your ephemeral clones.
+The reaper is a backstop for forgotten VMs.
 
 ```sh
 owner="${PASEO_AGENT_ID:-local}-$$"
 ade-vm-reaper lease acquire --backend tart --name my-work-vm --owner "$owner"
 ade-vm-reaper lease touch --backend tart --name my-work-vm --owner "$owner"
+# When the workload finishes:
+tart stop my-work-vm
 ade-vm-reaper lease release --backend tart --name my-work-vm --owner "$owner"
 ```
 
 The CLI defaults the owner to the current Paseo agent ID or `local`. An active
 lease is fresh for the configured grace period. A release starts a new grace
 period. Jobs that arrive during grace acquire their own lease before using the
-VM. Lease changes and applied stops share a host-local lock. Lease and observation
+VM. Lease changes and applied stops share a host-local lock. Lock contention
+returns an error after five seconds so the caller can retry. Lease and observation
 files are written atomically with mode 0600 under
 `${XDG_STATE_HOME:-$HOME/.local/state}/djbclark-ade/vm-leases/`.
 
@@ -33,7 +39,7 @@ Set `[vm_reaper].grace_seconds` in `config/ade.toml`, from 600 to 900 seconds
 (default 900). `reap --grace` overrides this for one run. A backend that can
 prove there is no running workload starts counting from its first successful
 apply observation. The next scheduled sample continues the count if the VM
-remains idle. A failed or missed sample, changed start time or new lease activity
+remains idle. A failed or missed sample, changed lifecycle marker or new lease activity
 restarts it. Reap checks the workload again under the lease lock before stopping.
 The five-minute cadence can extend the time before shutdown.
 
@@ -41,17 +47,20 @@ The five-minute cadence can extend the time before shutdown.
 |---|---|
 | `tart`, VM name | Complete lease release. `tart stop NAME`. |
 | `container`, container ID | Complete lease release for a running container, which is itself a VM workload. `container stop NAME`. |
-| `container-system`, `apiserver` | The all-containers list is empty. `container system stop`. |
+| `container-system`, `apiserver` | The all-containers list contains no active VM. `container system stop`. |
 | `kiri-machine`, machine name | Complete lease release. `kiri machine stop NAME`. |
 | `kiri-k8s`, `kiri` | Complete lease release and an empty live Paseo fleet listing. If peers are present, follow the Kiri skill's peer check before a manual stop. `kiri k8s stop`. |
 | `kiri-engine`, `engine` | Running-container count. Inventory only. Kiri handles its own idle sleep. |
-| `podman`, machine name | Neither the machine's rootless nor rootful Podman store has running or paused containers. Checks query the named local guest independent of the default Podman connection. `podman machine stop NAME`. |
+| `podman`, machine name | Neither the machine's rootless nor rootful Podman store has running, paused, or external containers, including Buildah storage containers. Checks query the named local guest independent of the default Podman connection. `podman machine stop NAME`. |
 | `lima`, instance name | Complete lease release. `limactl stop NAME`. |
 | `try-omarchy`, `Try Omarchy` | Complete lease release enables overdue reporting. The operator shuts down the guest through the app after use. |
 
 A lease or workload in use yields `in-use`. For opaque guests this verdict
 also covers unknown workload state, including stale, unreleased leases. A release
-certifies that the guest has finished its work. With idle evidence, the verdict
+certifies that the guest has finished its work. For a guest without a verified boot identity, a
+release older than the grace plus two five-minute sweeps is stale and the scan
+reports a hold for manual verification. Podman's `last_up` reflects its last
+shutdown and serves as a lifecycle marker. With idle evidence, the verdict
 changes from `idle-grace` to `idle-overdue` at the grace boundary, or to
 `unleased-overdue` when no lease exists. An awake shared Kiri engine can appear
 overdue while its own sleep is pending. Scans and dry-runs read existing
@@ -81,4 +90,5 @@ Output shapes are documented by [Tart's list command](https://github.com/cirrusl
 [Apple's container inspection guide](https://github.com/apple/container/blob/main/docs/container-inspection.md),
 [Kiri's CLI source](https://github.com/libracoder/kiri/tree/main/crates/kiri/src),
 [Podman's machine list command](https://github.com/containers/podman/blob/main/cmd/podman/machine/list.go),
+[Podman's external container listing](https://docs.podman.io/en/latest/markdown/podman-ps.1.html),
 and [Lima's list command](https://lima-vm.io/docs/reference/limactl_list/).

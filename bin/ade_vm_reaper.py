@@ -4,9 +4,9 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
-from datetime import datetime
 import fcntl
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -19,6 +19,8 @@ import tomllib
 
 CONFIG = Path(__file__).resolve().parents[1] / "config" / "ade.toml"
 OVERDUE = {"idle-overdue", "unleased-overdue"}
+REAP_CADENCE = 300
+LOCK_TIMEOUT = 5
 
 
 class ProbeError(Exception):
@@ -78,6 +80,11 @@ class VM:
     started: str | None = None
     uptime: str | None = None
     hold: str | None = None
+    last_up: str | None = None
+
+    @property
+    def lifecycle(self):
+        return self.started or self.last_up
 
     @property
     def key(self):
@@ -109,7 +116,7 @@ def apple():
         active.append(VM("container", name, ("container", "stop", name),
                          busy=None if state == "running" else True))
     return active + [VM("container-system", "apiserver", ("container", "system", "stop"),
-                        busy=bool(containers))]
+                        busy=bool(active))]
 
 
 def kiri():
@@ -149,14 +156,15 @@ def podman():
         # Inspect both stores on this specific local VM, independent of the
         # active Podman connection and its rootful setting.
         guest = ("podman", "machine", "ssh", name)
-        user = command(*guest, "podman", "ps", "-aq", "--filter",
-                       "status=running", "--filter", "status=paused")
-        root = command(*guest, "sudo", "-n", "podman", "ps", "-aq", "--filter",
-                       "status=running", "--filter", "status=paused")
-        started = field(row, "LastUp", str)
+        ps = ("podman", "ps", "-a", "--external", "--format", "json")
+        user = rows(command(*guest, *ps).stdout)
+        root = rows(command(*guest, "sudo", "-n", *ps).stdout)
+        # External/Buildah containers have State "storage", regardless of
+        # their process state. Treat their presence as a workload.
+        states = {field(container, "State", str).lower() for container in user + root}
+        busy = bool(states - {"configured", "created", "exited", "stopped"})
         result.append(VM("podman", name, ("podman", "machine", "stop", name),
-                         busy=bool(user.stdout.strip() or root.stdout.strip()),
-                         started=started))
+                         busy=busy, last_up=field(row, "LastUp", str)))
     return result
 
 
@@ -209,17 +217,42 @@ def state_root():
 def lock(directory):
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     with os.fdopen(os.open(directory / ".lock", os.O_CREAT | os.O_RDWR, 0o600), "a") as stream:
-        fcntl.flock(stream, fcntl.LOCK_EX)
+        until = time.monotonic() + LOCK_TIMEOUT
+        while True:
+            try:
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                left = until - time.monotonic()
+                if left <= 0:
+                    raise ValueError(f"VM lease lock busy after {LOCK_TIMEOUT:g}s; retry shortly") from None
+                time.sleep(min(0.1, left))
         yield
 
 
-def read_state(path):
+def numeric_timestamp(value):
+    try:
+        return type(value) in (int, float) and math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def read_state(path, *, observations=False):
     try:
         data = json.loads(path.read_text())
     except FileNotFoundError:
         return {}
-    if not isinstance(data, dict):
-        raise ValueError("invalid VM state file")
+    if not isinstance(data, dict) or not all(isinstance(row, dict) for row in data.values()):
+        raise ValueError(f"invalid VM state in {path.name}")
+    for row in data.values():
+        if observations:
+            valid = all(numeric_timestamp(row.get(field)) for field in ("since", "seen", "activity"))
+        else:
+            valid = all(isinstance(holder, dict) and numeric_timestamp(holder.get("touched_at"))
+                        and ("released_at" not in holder or numeric_timestamp(holder["released_at"]))
+                        for holder in row.values())
+        if not valid:
+            raise ValueError(f"invalid VM state in {path.name}")
     return data
 
 
@@ -252,37 +285,41 @@ def change_lease(leases, args, now):
         old["released_at"] = now
 
 
+def live_lease(holder, now, grace):
+    return "released_at" not in holder and now - holder["touched_at"] < grace
+
+
+def stale_release(holders, now, grace):
+    # A release for an opaque guest has no verified boot token. Bound how
+    # long it can authorize stopping another VM under the same name.
+    return (bool(holders) and all("released_at" in h for h in holders.values())
+            and now - max(h["released_at"] for h in holders.values()) > grace + 2 * REAP_CADENCE)
+
+
 def classify(vm, holders, observation, now, grace):
     latest = max((h.get("released_at", h["touched_at"]) for h in holders.values()), default=0)
-    open_leases = [h for h in holders.values() if "released_at" not in h]
-    live = any(now - h["touched_at"] < grace for h in open_leases)
-    released = bool(holders) and not open_leases
-    if live or vm.busy is True or (vm.busy is None and not released):
+    live = any(live_lease(holder, now, grace) for holder in holders.values())
+    released = bool(holders) and all("released_at" in h for h in holders.values())
+    if live or vm.busy is True:
         return "in-use", None, None
-    started = 0
-    if vm.started:
-        try:
-            started = datetime.fromisoformat(vm.started.replace("Z", "+00:00")).timestamp()
-        except (ValueError, OverflowError):
-            pass
-    if vm.busy is None and started > latest:
+    if vm.busy is None and (not released or stale_release(holders, now, grace)):
         return "in-use", None, None
     if vm.busy is False:
         # Trust a continuous sequence of apply observations. A failed/missed
         # sample, lifecycle change or intervening lease activity restarts it.
         since = now
-        if (observation and observation["started"] == vm.started
+        if (observation and observation.get("lifecycle") == vm.lifecycle
                 and observation["activity"] == latest
-                and 0 <= now - observation["seen"] <= 360):
+                and 0 <= now - observation["seen"] <= REAP_CADENCE + 60):
             since = observation["since"]
     else:
         since = latest
-    since = min(now, max(since, latest, started))
+    since = min(now, max(since, latest))
     idle = now - since
     verdict = "idle-grace"
     if idle >= grace:
         verdict = "idle-overdue" if holders else "unleased-overdue"
-    return verdict, int(idle), {"since": since, "seen": now, "started": vm.started, "activity": latest}
+    return verdict, int(idle), {"since": since, "seen": now, "lifecycle": vm.lifecycle, "activity": latest}
 
 
 def kiri_peers_clear():
@@ -314,7 +351,7 @@ def inspect(root, grace, *, apply=False):
         leases_path = directory / "leases.json"
         observations_path = directory / "idle.json"
         leases = read_state(leases_path)
-        previous = read_state(observations_path)
+        previous = read_state(observations_path, observations=True)
         if apply:
             probes = inventory()
         now = time.time()
@@ -329,9 +366,14 @@ def inspect(root, grace, *, apply=False):
                 if observation:
                     observations[vm.key] = observation
                 row = {"backend": vm.backend, "name": vm.name, "state": "running",
-                       "started": vm.started, "uptime": vm.uptime, "lease": holders,
+                       "started": vm.started, "uptime": vm.uptime, "last_up": vm.last_up, "lease": holders,
+                       "live_lease": any(live_lease(h, now, grace) for h in holders.values()),
+                       "stale_open_lease": any("released_at" not in h and not live_lease(h, now, grace)
+                                               for h in holders.values()),
                        "idle_seconds": idle, "verdict": verdict, "hold": vm.hold}
-                if verdict == "in-use" and vm.busy is None and not vm.hold:
+                if vm.busy is None and stale_release(holders, now, grace):
+                    row["hold"] = "stale release; verify"
+                elif verdict == "in-use" and vm.busy is None and not vm.hold:
                     row["hold"] = "workload status unavailable without a completed lease"
                 if vm.backend == "kiri-k8s" and verdict in OVERDUE and not kiri_peers_clear():
                     row["hold"] = "Kiri peer check required"
@@ -342,7 +384,7 @@ def inspect(root, grace, *, apply=False):
                     # Recheck dependencies and workload immediately before stopping.
                     fresh = next((candidate for candidate in PROBES[tool]()
                                   if candidate.key == vm.key), None)
-                    if fresh is None or fresh.started != vm.started:
+                    if fresh is None or fresh.lifecycle != vm.lifecycle:
                         observations.pop(vm.key, None)
                         continue
                     check, _, _ = classify(fresh, holders, observation, time.time(), grace)
@@ -352,6 +394,12 @@ def inspect(root, grace, *, apply=False):
                     if vm.backend == "kiri-k8s" and not kiri_peers_clear():
                         row["hold"] = "Kiri peer check required"
                         continue
+                except (ProbeError, ValueError, KeyError) as exc:
+                    errors.append(f"{vm.key}: {exc}")
+                    audit(root, vm, "probe-failed")
+                    observations.pop(vm.key, None)
+                    continue
+                try:
                     command(*vm.stop, timeout=60)
                 except (ProbeError, ValueError, KeyError) as exc:
                     errors.append(f"{vm.key}: {exc}")

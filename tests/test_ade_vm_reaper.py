@@ -1,5 +1,6 @@
 """Exercise the CLI against documented backend shapes without starting a VM."""
 
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -144,15 +145,16 @@ def test_apple_system_waits_for_no_active_container(host):
     assert ["container", "system", "stop"] not in calls()
 
 
-def test_podman_unleased_needs_continuous_idle_and_checks_both_stores(host):
+@pytest.mark.parametrize("sudo", [(), ("sudo", "-n")])
+def test_podman_unleased_needs_continuous_idle_and_checks_both_stores(host, sudo):
     fake, cli, calls, _, root, _ = host
     machine = ("machine", "ssh", "default")
-    ps = ("podman", "ps", "-aq", "--filter", "status=running", "--filter", "status=paused")
+    ps = ("podman", "ps", "-a", "--external", "--format", "json")
     replies = {
         ("machine", "list", "--format", "json"): (0,
             '[{"Name":"default","Running":true,"LastUp":"2026-01-03T08:30:00Z","VMType":"applehv"}]'),
-        machine + ps: (0, ""),
-        machine + ("sudo", "-n") + ps: (0, ""),
+        machine + ps: (0, '[{"Id":"past","State":"exited"}]'),
+        machine + ("sudo", "-n") + ps: (0, "[]"),
         ("machine", "stop", "default"): (0, ""),
     }
     fake("podman", replies)
@@ -166,8 +168,12 @@ def test_podman_unleased_needs_continuous_idle_and_checks_both_stores(host):
 
     mark_old()
     result = cli("scan", "--json")
-    assert json.loads(result.stdout)["vms"][0]["verdict"] == "unleased-overdue"
-    fake("podman", {**replies, machine + ("sudo", "-n") + ps: (0, "container-id")})
+    row = json.loads(result.stdout)["vms"][0]
+    assert row["verdict"] == "unleased-overdue"
+    assert row["started"] is None
+    assert row["last_up"] == "2026-01-03T08:30:00Z"
+    build = '[{"Id":"build","Command":["buildah"],"State":"storage"}]'
+    fake("podman", {**replies, machine + sudo + ps: (0, build)})
     assert cli("reap", "--apply").returncode == 0
     assert ["podman", "machine", "stop", "default"] not in calls()
     fake("podman", replies)
@@ -215,8 +221,8 @@ def test_unknown_opaque_workload_never_stops(host):
     assert cli("reap", "--grace", "599").returncode == 2
 
 
-@pytest.mark.parametrize("containers", ["[]", '[{"configuration":{"id":"held"},"status":{"state":"stopped"}}]'])
-def test_apple_system_requires_empty_all_containers_list(host, containers):
+@pytest.mark.parametrize("state,stops", [("stopped", True), ("running", False)])
+def test_apple_system_waits_for_active_vms(host, state, stops):
     fake, cli, calls, _, root, _ = host
     status = ("system", "status")
     listing = ("list", "--all", "--format", "json")
@@ -228,7 +234,72 @@ def test_apple_system_requires_empty_all_containers_list(host, containers):
     records = json.loads(idle.read_text())
     records["container-system/apiserver"]["since"] = time.time() - 901
     idle.write_text(json.dumps(records))
+    containers = json.dumps([{"configuration": {"id": "held"}, "status": {"state": state}}])
     fake("container", {**replies, listing: (0, containers)})
-    empty = containers == "[]"
-    assert cli("reap", "--apply").returncode == int(empty)
-    assert (["container", *stop] in calls()) == empty
+    assert cli("reap", "--apply").returncode == int(stops)
+    assert (["container", *stop] in calls()) == stops
+
+
+def test_later_lima_boot_is_held_with_stale_release(host):
+    fake, cli, calls, _, root, _ = host
+    listing = ("list", "--json")
+    fake("limactl", {listing: (0, "")})
+    lease(cli, "acquire", "lima", "box")
+    lease(cli, "release", "lima", "box")
+    path = root / "vm-leases" / "leases.json"
+    data = json.loads(path.read_text())
+    data["lima/box"]["job"].update(touched_at=time.time() - 200000, released_at=time.time() - 172800)
+    path.write_text(json.dumps(data))
+    fake("limactl", {listing: (0, '{"name":"box","status":"Running","sshLocalPort":50022}')})
+    result = cli("scan", "--json")
+    assert result.returncode == 0
+    row = json.loads(result.stdout)["vms"][0]
+    assert (row["verdict"], row["hold"]) == ("in-use", "stale release; verify")
+    assert cli("reap", "--apply").returncode == 0
+    assert all(call[1] == "list" for call in calls())
+
+
+@pytest.mark.parametrize("invalid", ["str", {"job": []}, {"job": {"touched_at": True}},
+                                   {"job": {"touched_at": 1, "released_at": "yesterday"}}])
+def test_malformed_leases_fail_as_config_error(host, invalid):
+    fake, cli, calls, _, root, _ = host
+    fake("limactl", {("list", "--json"): (0, '{"name":"box","status":"Running"}')})
+    path = root / "vm-leases" / "leases.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"lima/box": invalid}))
+    for args in [("scan", "--json"), ("reap", "--apply")]:
+        result = cli(*args)
+        assert result.returncode == 2
+        assert "invalid VM state in leases.json" in result.stderr
+        assert "Traceback" not in result.stderr
+    assert all(call[1] == "list" for call in calls())
+
+
+def test_lock_contention_has_clear_bounded_error(tmp_path, monkeypatch):
+    monkeypatch.setattr(reaper, "LOCK_TIMEOUT", 0)
+    with (tmp_path / ".lock").open("w") as other:
+        fcntl.flock(other, fcntl.LOCK_EX)
+        with pytest.raises(ValueError, match="VM lease lock busy"):
+            with reaper.lock(tmp_path):
+                pytest.fail("contended lock was acquired")
+
+
+def test_failed_reprobe_audits_without_stop_attempt(tmp_path, monkeypatch):
+    vm = reaper.VM("lima", "box", ("limactl", "stop", "box"))
+    releases = tmp_path / "vm-leases"
+    releases.mkdir()
+    (releases / "leases.json").write_text(json.dumps({
+        vm.key: {"job": {"touched_at": time.time() - 1000, "released_at": time.time() - 950}},
+    }))
+
+    def fail_probe():
+        raise reaper.ProbeError("backend unavailable")
+
+    monkeypatch.setattr(reaper.shutil, "which", lambda tool: tool)
+    monkeypatch.setattr(reaper, "inventory", lambda: {"limactl": ([vm], None)})
+    monkeypatch.setitem(reaper.PROBES, "limactl", fail_probe)
+    monkeypatch.setattr(reaper, "command", lambda *args, **kwargs: pytest.fail("attempted stop"))
+    _, errors, rc = reaper.inspect(tmp_path, 900, apply=True)
+    assert rc == 3 and errors
+    audit = json.loads((tmp_path / "vm-reaper" / "actions.jsonl").read_text())
+    assert audit["result"] == "probe-failed"

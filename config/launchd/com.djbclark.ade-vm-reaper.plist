@@ -1,5 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- ade-sched fills __ADE__ (checkout), __HOME__, __ADMISSION__ (job lock), and __STATE__ (job log directory).
+     Runs every 300 seconds as a backstop for forgotten VMs. Exit 1 means a successful stop. -->
 <plist version="1.0">
 <dict>
   <key>Label</key><string>com.djbclark.ade-vm-reaper</string>
