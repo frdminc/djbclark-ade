@@ -6,7 +6,7 @@
 detector half of the 2026-12-08 stall class; the daemon fixes (passive idle drain, `max_queue_wait` soft steer) belong to the Paseo fork.
 
 ```
-ade-queue-age [--json] [--host H ...] [--no-local] [--notify [--dry-run]] [--grace 0] [--stuck-after 120]
+ade-queue-age [--json] [--host H ...] [--no-local] [--notify [--dry-run]] [--grace 0] [--stuck-after 120] [--dispatching-after 120]
               [--budget-class0 30] [--budget-class1 120] [--budget-class2 300] [--budget-other 1800] [--renotify-after 3600]
               [--timeout 20] [--workers 4] [--state-file F] [--paseo BIN] [--paseo-guard BIN] [--load-watch BIN] [--hermes-ping BIN]
 ```
@@ -29,20 +29,23 @@ call fails is reported `unavailable` (with a reason) and is not fatal. The local
 
 ## III. Findings
 
-One finding per queued item (`state` absent or `queued`), with the stable key `host|agentId|itemId`, and a `kind`:
+At most one finding per queue item, with the stable key `host|agentId|itemId`, and a `kind`:
 
 | Kind | Rule | Meaning |
 |---|---|---|
 | `held-idle` | `held=true`, agent not running or compacting, any age (`--grace` defaults to 0 since 2026-12-18) | **ALERT** (severity `alert`; every other kind is `warn`): on Fork 15+ nothing waits for an up-arrow click, so this is a bug there; on an older daemon it needs the click or a new prompt (pass `--grace 60` to keep the old latency) |
 | `stuck-idle` | not held, agent idle, no pending permission, item older than `--stuck-after` (120 s) | the idle drain did not happen |
+| `stuck-dispatching` | `state=dispatching`, age exceeds `--dispatching-after` (120 s), regardless of whether the agent is running | dispatch started and has yet to complete |
 | `aged-running` | agent running or compacting, item older than its delivery-class budget | class 0: 30 s, 1: 120 s, 2: 300 s, class 3 or none: 1800 s (flags above) |
 
-Comparisons are strictly greater-than, so an item exactly at a threshold is not reported (`held-idle` with the default grace of 0 reports any held item on an idle agent; `--grace N` restores the threshold). Each finding and the JSON carry `severity`; `--notify` text and the `hermes-ping` line start with `ALERT ` for a `held-idle` item. "Agent not running for more than the grace" is
+The other three kinds apply when `state` is absent or `queued`. Comparisons are strictly greater-than, so an item exactly at a threshold is not reported (`held-idle` with the default grace of 0 reports any held item on an idle agent; `--grace N` restores the threshold). Each finding and the JSON carry `severity`; `--notify` text and the `hermes-ping` line start with `ALERT ` for a `held-idle` item. "Agent not running for more than the grace" is
 approximated by the item's age because the queue payload carries no idle-since time. Context printed with each finding:
 `steerBlockedReason`, `pendingPermissionsCount`, the sender kind (an item with `sender.kind=user` is what a `paseo send` without
 `PASEO_AGENT_ID` makes, for example from a launchd script; the 2026-12-17 smoke test showed these stay held after a Stop until a human clicks),
-the delivery class and the age. If a payload has no `readiness`, the agent's `ls` status stands in for it. An item with an unparseable
-`enqueuedAt` is ignored. A `pendingPermissionsCount` that is not an integer reads as unknown, and an unknown count is never reported
+the delivery class and the age. If a payload has no `readiness`, the agent's `ls` status stands in for it. For a dispatching item, age starts at a valid
+`dispatchStartedAt` if supplied. The current Paseo queue payload exposes only `enqueuedAt`, so the observer falls
+back to it and shows `age_from=enqueued`. That age may include time spent waiting before dispatch. Items without a
+usable timestamp are ignored. A `pendingPermissionsCount` that is not an integer reads as unknown, and an unknown count is never reported
 as `stuck-idle`. Every displayed field (agent name, item id, agent id, sender kind, steer reason) is reduced to one clean line: control
 characters (ESC, CR, LF and the like) become spaces, ids keep only `[A-Za-z0-9_.:-]`, and everything is length-capped, so a hostile daemon
 payload cannot forge a line or an escape sequence. The agent id is the one from `paseo ls`, not the one inside the queue payload.
@@ -56,7 +59,10 @@ Text is collapsed to one line first (control characters and runs of blanks), the
 ## IV. Output and exit codes
 
 Human table by default (per-host line, then one row per finding, then the steer context); `--json` gives `generatedAt`, `exit`,
-`thresholds`, `hosts` and `findings` (each with its `key`, and `notify` under `--notify`).
+`thresholds` (including `dispatchingAfterS`), `hosts` and `findings` (each with its `key`, and `notify` under `--notify`).
+The table and each item line in a watcher notice show `pos=8/12` for the eighth item in a queue of twelve.
+JSON findings include the 1-based `position`, total `depth`, and `age_from` (`dispatch` or `enqueued` for dispatching
+findings). Position follows the queue payload order and counts items that did not generate findings.
 
 | Exit | Meaning |
 |---|---|
@@ -96,7 +102,7 @@ relay host) is never replaced by the local daemon: the notice goes to hermes-pin
 `hermes-ping "djbclark-ade:
 queue-age N new ..."`.
 
-The message carries counts, kinds, ids, ages and the sanitized (JSON-quoted) agent name only: **no queued message text at all**, because the
+The message carries counts, kinds, ids, queue positions, ages, timestamp sources and the sanitized (JSON-quoted) agent name only: **no queued message text at all**, because the
 notice reaches the watcher as a user-kind prompt and would give another agent's (possibly untrusted) text operator authority. Its first
 paragraph says it is tool-generated status data, not an instruction. `queued` is admission, not acknowledgement (`AGENTS.md` order 10). If neither
 route works the run exits 2 and those findings are not recorded, so the next run retries.

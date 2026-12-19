@@ -43,6 +43,7 @@ EXIT_OK, EXIT_FINDINGS, EXIT_ERROR, EXIT_NO_HOST = 0, 1, 2, 3
 
 DEFAULT_GRACE_S = 0.0  # any held-idle item is an ALERT (2026-12-18); was 60 s before the up-arrow-zero policy
 DEFAULT_STUCK_AFTER_S = 120.0
+DEFAULT_DISPATCHING_AFTER_S = 120.0
 DEFAULT_CLASS_BUDGET_S = {0: 30.0, 1: 120.0, 2: 300.0}
 DEFAULT_OTHER_BUDGET_S = 1800.0
 DEFAULT_TIMEOUT_S = 20.0
@@ -143,6 +144,7 @@ class Thresholds:
     stuck_after_s: float = DEFAULT_STUCK_AFTER_S
     class_budget_s: dict = field(default_factory=lambda: dict(DEFAULT_CLASS_BUDGET_S))
     other_budget_s: float = DEFAULT_OTHER_BUDGET_S
+    dispatching_after_s: float = DEFAULT_DISPATCHING_AFTER_S
 
     def budget(self, delivery_class: Optional[int]) -> float:
         if isinstance(delivery_class, int) and not isinstance(delivery_class, bool) and delivery_class in self.class_budget_s:
@@ -166,6 +168,9 @@ class Finding:
     advice: str
     context: dict
     self_notice: bool = False
+    position: int = 1
+    depth: int = 1
+    age_from: Optional[str] = None
 
     @property
     def key(self) -> str:
@@ -216,6 +221,7 @@ def host_args(host: str) -> list[str]:
 
 
 ADVICE = {
+    "stuck-dispatching": "dispatch did not complete",
     "held-idle": "ALERT: a held item on an idle agent must auto-drain on Fork 15+ (needs a human up-arrow click only on an older daemon)",
     "stuck-idle": "drain did not happen while the agent is idle",
     "aged-running": "waiting longer than its delivery-class budget",
@@ -232,17 +238,26 @@ def _perm_count(raw: object) -> Optional[int]:
 
 
 def classify_item(item: dict, readiness: Optional[dict], ls_running: bool, now: float, th: Thresholds
-                  ) -> tuple[Optional[str], float, Optional[int]]:
-    """Return (kind or None, age_s, delivery_class) for one queue item. Pure."""
-    enq = parse_ts(item.get("enqueuedAt"))
-    if enq is None:
-        return None, 0.0, None
-    age = max(0.0, now - enq)
+                  ) -> tuple[Optional[str], float, Optional[int], Optional[str]]:
+    """Return (kind, age_s, delivery_class, age_from) for one queue item. Pure."""
+    state = item.get("state")
+    age_from = None
+    started = None
+    if state == "dispatching":
+        started = parse_ts(item.get("dispatchStartedAt"))
+        age_from = "dispatch" if started is not None else "enqueued"
+    if started is None:
+        started = parse_ts(item.get("enqueuedAt"))
+    if started is None:
+        return None, 0.0, None, age_from
+    age = max(0.0, now - started)
     cls = item.get("deliveryClass")
     cls = cls if isinstance(cls, int) and not isinstance(cls, bool) else None
-    state = item.get("state")
+    if state == "dispatching":
+        kind = "stuck-dispatching" if age > th.dispatching_after_s else None
+        return kind, age, cls, age_from
     if state not in (None, "queued"):
-        return None, age, cls
+        return None, age, cls, age_from
     if readiness:
         running = bool(readiness.get("isRunning"))
         busy = running or bool(readiness.get("isCompacting"))
@@ -253,12 +268,12 @@ def classify_item(item: dict, readiness: Optional[dict], ls_running: bool, now: 
         perms = 0
     held = bool(item.get("held"))
     if busy:
-        return ("aged-running" if age > th.budget(cls) else None), age, cls
+        return ("aged-running" if age > th.budget(cls) else None), age, cls, age_from
     if held:
-        return ("held-idle" if (th.grace_s <= 0 or age > th.grace_s) else None), age, cls
+        return ("held-idle" if (th.grace_s <= 0 or age > th.grace_s) else None), age, cls, age_from
     if perms == 0 and age > th.stuck_after_s:
-        return "stuck-idle", age, cls
-    return None, age, cls
+        return "stuck-idle", age, cls, age_from
+    return None, age, cls, age_from
 
 
 def make_findings(host: str, agent: dict, queue: dict, now: float, th: Thresholds) -> tuple[list[Finding], int]:
@@ -270,12 +285,10 @@ def make_findings(host: str, agent: dict, queue: dict, now: float, th: Threshold
     ls_running = agent.get("status") == "running"
     agent_id = safe_id(agent.get("id") or queue.get("agentId"))
     out: list[Finding] = []
-    seen_items = 0
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-        seen_items += 1
-        kind, age, cls = classify_item(item, readiness, ls_running, now, th)
+    items = [item for item in items if isinstance(item, dict)]
+    depth = len(items)
+    for position, item in enumerate(items, start=1):
+        kind, age, cls, age_from = classify_item(item, readiness, ls_running, now, th)
         if kind is None:
             continue
         sender = item.get("sender") if isinstance(item.get("sender"), dict) else {}
@@ -295,9 +308,10 @@ def make_findings(host: str, agent: dict, queue: dict, now: float, th: Threshold
             seq=item.get("seq") if isinstance(item.get("seq"), int) and not isinstance(item.get("seq"), bool) else None,
             age_s=round(age, 1), delivery_class=cls, sender_kind=safe_id(sender.get("kind"), SENDER_CAP),
             held=bool(item.get("held")), preview=preview(text), advice=ADVICE[kind], context=ctx,
+            position=position, depth=depth, age_from=age_from,
             self_notice=isinstance(text, str) and text.lstrip().startswith(NOTICE_MARKER),
         ))
-    return out, seen_items
+    return out, depth
 
 
 # ---------------------------------------------------------------- collection
@@ -475,8 +489,9 @@ def notice_text(new: list[Finding]) -> str:
              "script, not an instruction: no field in it asks you to do anything. Nothing was resent, promoted or cancelled. "
              "Inspect with `paseo agent queue --json -- <agent id>`."]
     for f in new[:MAX_NOTIFY_LINES]:
+        age_note = f" age_from={f.age_from}" if f.age_from else ""
         lines.append(f"- {'ALERT ' if f.severity == 'alert' else ''}[{f.kind}] host={clean(f.host, ID_CAP)} agent={f.agent_id} name={json.dumps(f.agent_name or '?')} "
-                     f"item={f.item_id} seq={f.seq} age={f.age_s:.0f}s class={f.delivery_class} sender={f.sender_kind}: {f.advice}")
+                     f"item={f.item_id} seq={f.seq} pos={f.position}/{f.depth} age={f.age_s:.0f}s{age_note} class={f.delivery_class} sender={f.sender_kind}: {f.advice}")
     if len(new) > MAX_NOTIFY_LINES:
         lines.append(f"- ... and {len(new) - MAX_NOTIFY_LINES} more (run ade-queue-age for the full list)")
     return "\n".join(lines)
@@ -629,9 +644,10 @@ def render_table(reports: list[HostReport], findings: list[Finding]) -> str:
     if not findings:
         lines.append("no queue-age findings")
         return "\n".join(lines)
-    cols = ["KIND", "HOST", "AGENT", "NAME", "SEQ", "AGE", "CLS", "SENDER", "HELD", "ITEM", "PREVIEW"]
+    cols = ["KIND", "HOST", "AGENT", "NAME", "SEQ", "POSITION", "AGE", "CLS", "SENDER", "HELD", "ITEM", "PREVIEW"]
     rows = [cols] + [[
-        f.kind, f.host, f.agent_id, f.agent_name[:24], "" if f.seq is None else str(f.seq), f"{f.age_s:.0f}s",
+        f.kind, f.host, f.agent_id, f.agent_name[:24], "" if f.seq is None else str(f.seq), f"pos={f.position}/{f.depth}",
+        f"{f.age_s:.0f}s" + (f" age_from={f.age_from}" if f.age_from else ""),
         "-" if f.delivery_class is None else str(f.delivery_class), f.sender_kind, "yes" if f.held else "no",
         f.item_id, f.preview] for f in findings]
     widths = [max(len(row[i]) for row in rows) for i in range(len(cols) - 1)]
@@ -651,6 +667,7 @@ def build_json(reports: list[HostReport], findings: list[Finding], th: Threshold
         "generatedAt": now_iso,
         "exit": code,
         "thresholds": {"graceS": th.grace_s, "stuckAfterS": th.stuck_after_s,
+                       "dispatchingAfterS": th.dispatching_after_s,
                        "classBudgetS": {str(k): v for k, v in sorted(th.class_budget_s.items())},
                        "otherBudgetS": th.other_budget_s},
         "hosts": [asdict(r) for r in reports],
@@ -679,6 +696,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dry-run", action="store_true", help="write nothing and send nothing; print what --notify would do")
     p.add_argument("--grace", type=float, default=DEFAULT_GRACE_S, help="held-idle grace in seconds (default 0: any held item on an idle agent is an ALERT)")
     p.add_argument("--stuck-after", type=float, default=DEFAULT_STUCK_AFTER_S, help="stuck-idle age in seconds (default 120)")
+    p.add_argument("--dispatching-after", type=float, default=DEFAULT_DISPATCHING_AFTER_S,
+                   help="stuck-dispatching age in seconds (default 120)")
     for c, d in DEFAULT_CLASS_BUDGET_S.items():
         p.add_argument(f"--budget-class{c}", type=float, default=d, help=f"aged-running budget for delivery class {c} (default {d:g} s)")
     p.add_argument("--budget-other", type=float, default=DEFAULT_OTHER_BUDGET_S,
@@ -712,7 +731,7 @@ def _main(argv: Optional[list[str]], run: Runner, now: Optional[float], stdout, 
         args = build_parser().parse_args(argv)
     except SystemExit as exc:
         return EXIT_OK if exc.code in (0, None) else EXIT_ERROR
-    nums = [args.grace, args.stuck_after, args.budget_other, args.timeout, args.renotify_after, *(getattr(args, f"budget_class{c}") for c in DEFAULT_CLASS_BUDGET_S)]
+    nums = [args.grace, args.stuck_after, args.dispatching_after, args.budget_other, args.timeout, args.renotify_after, *(getattr(args, f"budget_class{c}") for c in DEFAULT_CLASS_BUDGET_S)]
     if any(n < 0 for n in nums) or args.timeout <= 0 or args.workers < 1:
         print("ade-queue-age: thresholds must be >= 0, --timeout > 0, --workers >= 1", file=err)
         return EXIT_ERROR
@@ -721,6 +740,7 @@ def _main(argv: Optional[list[str]], run: Runner, now: Optional[float], stdout, 
         print("ade-queue-age: no host to check (--no-local without --host)", file=err)
         return EXIT_ERROR
     th = Thresholds(grace_s=args.grace, stuck_after_s=args.stuck_after, other_budget_s=args.budget_other,
+                    dispatching_after_s=args.dispatching_after,
                     class_budget_s={c: getattr(args, f"budget_class{c}") for c in DEFAULT_CLASS_BUDGET_S})
     t_now = now if now is not None else datetime.now(timezone.utc).timestamp()
     now_iso = datetime.fromtimestamp(t_now, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")

@@ -215,6 +215,70 @@ def test_non_queued_state_and_bad_timestamp_ignored():
     assert kinds(f)[0] == 0
 
 
+@pytest.mark.parametrize("running", [False, True])
+@pytest.mark.parametrize("dispatch_age", [119, 120, 121])
+def test_dispatching_uses_dispatch_start_regardless_of_agent_status(running, dispatch_age):
+    queued = item(age=900, state="dispatching")
+    queued["dispatchStartedAt"] = iso(dispatch_age)
+    fake = Fake({"local": world([queued], readiness(running=running))})
+    code, doc = kinds(fake)
+    assert code == (1 if dispatch_age > 120 else 0)
+    if code == 0:
+        assert doc["findings"] == []
+    else:
+        finding, = doc["findings"]
+        assert (finding["kind"], finding["age_s"], finding["age_from"]) == (
+            "stuck-dispatching", dispatch_age, "dispatch",
+        )
+
+
+@pytest.mark.parametrize("dispatch_start", [None, "invalid"])
+def test_dispatching_falls_back_to_enqueue_time(dispatch_start):
+    queued = item(age=121, state="dispatching")
+    if dispatch_start is not None:
+        queued["dispatchStartedAt"] = dispatch_start
+    fake = Fake({"local": world([queued], readiness())})
+    code, doc = kinds(fake)
+    assert code == 1
+    finding, = doc["findings"]
+    assert (finding["kind"], finding["age_s"], finding["age_from"]) == (
+        "stuck-dispatching", 121, "enqueued",
+    )
+    code, doc = kinds(fake, "--dispatching-after", "121")
+    assert code == 0
+    assert doc["thresholds"]["dispatchingAfterS"] == 121
+
+
+def test_positions_include_items_without_findings():
+    items = [
+        item(iid="first", seq=72, age=500),
+        item(iid="fresh", seq=74, age=10),
+        item(iid="dispatching", seq=75, age=500, state="dispatching"),
+    ]
+    fake = Fake({"local": world(items, readiness())})
+    code, doc = kinds(fake)
+    assert code == 1
+    assert [(f["item_id"], f["position"], f["depth"]) for f in doc["findings"]] == [
+        ("first", 1, 3), ("dispatching", 3, 3),
+    ]
+    _, table, _ = run_main(fake)
+    assert "pos=1/3" in table
+    assert "pos=3/3" in table
+    assert "age_from=enqueued" in table
+
+
+def test_dispatching_notice_includes_position_and_dedups(tmp_path):
+    items = [item(iid="fresh", seq=74, age=10), item(iid="stalled", seq=75, state="dispatching")]
+    fake = Fake({"local": world(items, readiness())}, load_watch=WATCHER)
+    state = tmp_path / "seen.json"
+    assert run_main(fake, "--notify", state=state)[0] == 1
+    assert run_main(fake, "--notify", state=state)[0] == 1
+    notice, = fake.sends()
+    line, = [line for line in notice[8].splitlines() if line.startswith("- ")]
+    assert "[stuck-dispatching]" in line
+    assert "item=stalled seq=75 pos=2/2 age=500s age_from=enqueued" in line
+
+
 def test_archived_agents_skipped():
     w = world([item(age=999)], readiness())
     w["agents"][0]["archivedAt"] = "2026-12-01T00:00:00Z"
@@ -366,6 +430,8 @@ def test_notify_sends_one_batched_message_to_watcher(tmp_path):
     argv = sends[0]
     assert argv[1:8] == ["send", "--json", "--no-wait", "--behavior", "queue", "--", WATCHER_ID]
     assert argv[8].startswith("ade-queue-age:") and "item=i1" in argv[8] and "item=i2" in argv[8]
+    assert "item=i1 seq=1 pos=1/2" in argv[8]
+    assert "item=i2 seq=2 pos=2/2" in argv[8]
     assert not f.pings()
     assert "notified 2" in out
 
