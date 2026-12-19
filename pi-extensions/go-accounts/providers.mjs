@@ -14,8 +14,13 @@ export const ACCOUNTS = Object.freeze([
 export function accountProviders(native, run = exec, catalog = () => undefined) {
   const accountModels = (id, all) => {
     const staticModels = all ? native.getAllModels?.() ?? native.getModels() : native.getModels();
-    const source = catalog();
-    const refreshed = all ? source?.getAllModels?.() ?? source?.getModels() : source?.getModels();
+    let refreshed;
+    try {
+      const source = catalog();
+      refreshed = all ? source?.getAllModels?.() ?? source?.getModels() : source?.getModels();
+    } catch {
+      // Model enumeration still works when Pi's refreshed catalog is unavailable.
+    }
     return (refreshed?.length ? refreshed : staticModels).flatMap(model => {
       // Retain the native transport even if models.json customized the source.
       const transport = staticModels.find(entry => entry.id === model.id && entry.api === model.api)

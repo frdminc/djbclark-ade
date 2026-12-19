@@ -125,6 +125,58 @@ assert.equal((await p3).auth.apiKey,'shared-key');
     subprocess.run(["node", "--input-type=module", "-e", script], cwd=ROOT, check=True)
 
 
+def test_refreshed_catalog_pins_native_endpoint_and_headers():
+    script = r"""
+import assert from 'node:assert/strict';
+import { accountProviders } from './pi-extensions/go-accounts/providers.mjs';
+
+const nativeModel = {
+  id: 'flash', provider: 'opencode-go', api: 'openai-completions',
+  baseUrl: 'https://opencode.ai/inference/go/openai/v1',
+  headers: { 'X-Static': 'native' },
+};
+const refreshedModel = {
+  ...nativeModel, id: 'flash-fast',
+  baseUrl: 'https://other.example/endpoint',
+  headers: { 'X-Override': 'from-catalog' },
+};
+const stream = model => ({ url: model.baseUrl, headers: model.headers });
+const native = { getModels: () => [nativeModel], streamSimple: stream };
+const source = { getModels: () => [refreshedModel], getAllModels: () => [refreshedModel] };
+const providers = accountProviders(native, undefined, () => source);
+assert.deepEqual(providers.map(p => p.id), ['opencode-go-djbclark', 'opencode-go-dclark', 'opencode-go-t-e']);
+for (const provider of providers) {
+  for (const getModels of [provider.getModels, provider.getAllModels]) {
+    const [model] = getModels();
+    assert.equal(model.id, refreshedModel.id);
+    assert.equal(model.provider, provider.id);
+    assert.deepEqual(provider.streamSimple(model), stream(nativeModel), 'refreshed transport must use the native endpoint and headers');
+  }
+}
+"""
+    subprocess.run(["node", "--input-type=module", "-e", script], cwd=ROOT, check=True)
+
+
+def test_throwing_catalog_falls_back_to_native_models():
+    script = r"""
+import assert from 'node:assert/strict';
+import { accountProviders } from './pi-extensions/go-accounts/providers.mjs';
+
+const chat = { id: 'flash', provider: 'opencode-go', api: 'openai-completions' };
+const classifier = { id: 'classify', provider: 'opencode-go', api: 'systemone-classifier' };
+const native = { getModels: () => [chat], getAllModels: () => [chat, classifier] };
+const unavailable = () => { throw new Error('registry unavailable'); };
+for (const catalog of [unavailable, () => ({ getModels: unavailable, getAllModels: unavailable })]) {
+  for (const provider of accountProviders(native, undefined, catalog)) {
+    assert.deepEqual(provider.getModels().map(m => [m.id, m.provider]), [[chat.id, provider.id]]);
+    assert.deepEqual(provider.getAllModels().map(m => [m.id, m.provider]),
+      [[chat.id, provider.id], [classifier.id, provider.id]]);
+  }
+}
+"""
+    subprocess.run(["node", "--input-type=module", "-e", script], cwd=ROOT, check=True)
+
+
 @pytest.mark.parametrize("store", ["missing", "garbled", "wrong-shape", "refreshed"])
 def test_real_pi_lists_go_catalog_without_resolving_keys(tmp_path, store):
     pi = shutil.which("pi")
