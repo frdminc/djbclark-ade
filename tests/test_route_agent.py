@@ -2362,7 +2362,7 @@ class TestQuotaFromAiuseAvailable(unittest.TestCase):
         paseo_rows = [
             {
                 "sourceId": "omp",
-                "id": "omp:opencode-go.8c8bdcc86c7d960097aff2257f7bd509",
+                "id": "omp:opencode-go.00000000000000000000000000000000",
                 "fetchedAt": datetime.now(UTC).isoformat(),
                 "report": {
                     "status": "available",
