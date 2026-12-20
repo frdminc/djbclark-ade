@@ -359,3 +359,37 @@ def test_status_reports_vm_leases_and_survives_malformed_state(monkeypatch, tmp_
             "overdue": "idle-overdue", "unknown": "unleased (workload unknown)", "stale": "stale open lease",
             "released": "stale release; verify", "opaque": "unleased (workload unknown)",
         }
+
+
+@pytest.mark.parametrize("show_vm_sample", [False, True])
+def test_probe_exception_marks_status_without_disclosing_message(monkeypatch, capsys, show_vm_sample):
+    import ade_vm_reaper as reaper
+
+    lw = load_module()
+    samples = [{"d": {}}] if show_vm_sample else []
+    monkeypatch.setattr(lw, "load_state", lambda: {"samples": samples})
+    monkeypatch.setattr(lw, "power_probe", lambda *_args, **_kwargs: {})
+    monkeypatch.setattr(lw, "calm_load", lambda: {})
+    monkeypatch.setattr(lw, "vm_window", lambda *_args: {"sample": True})
+    monkeypatch.setattr(lw, "vm_description", lambda _vm: "VM sample")
+
+    def broken_probe(*_args):
+        raise RuntimeError("sensitive /private/path")
+
+    monkeypatch.setattr(reaper, "inspect", broken_probe)
+
+    assert lw.cmd_status(SimpleNamespace(json=True)) == 0
+    captured = capsys.readouterr()
+    data = json.loads(captured.out)
+    assert data["vm_probe_error"] is True
+    assert data["vm_probe_error_class"] == "RuntimeError"
+    assert "vm_idle_offenders" not in data
+    assert "/private/path" not in captured.out
+    assert captured.err == ""
+
+    assert lw.cmd_status(SimpleNamespace(json=False)) == 0
+    captured = capsys.readouterr()
+    notes = [line for line in captured.out.splitlines() if "VM probe unavailable" in line]
+    assert notes == (["  VM probe unavailable (RuntimeError)"] if show_vm_sample else [])
+    assert "/private/path" not in captured.out
+    assert captured.err == ""

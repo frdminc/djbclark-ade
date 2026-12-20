@@ -3091,7 +3091,7 @@ def not_cpu(use, span, ncpu):
 
 
 def vm_idle_offenders():
-    """Probe only on explicit status, outside the sampling/admission loop."""
+    """Return offenders and the exception class, if the optional status probe raises."""
     try:
         from ade_vm_reaper import OVERDUE, STALE_RELEASE_HOLD, grace_seconds, inspect, state_root
 
@@ -3111,14 +3111,14 @@ def vm_idle_offenders():
                 continue
             fields = ("backend", "name", "verdict", "idle_seconds", "hold")
             offenders.append({**{key: row[key] for key in fields}, "status": status})
-        return offenders
+        return offenders, None
     # Optional VM probes must never prevent load-watch status from reporting.
-    except Exception:  # noqa: BLE001
-        return []
+    except Exception as exc:  # noqa: BLE001
+        return [], type(exc).__name__
 
 
 def cmd_status(a):
-    offenders = vm_idle_offenders()
+    offenders, vm_probe_error = vm_idle_offenders()
     st = load_state()
     ncpu = os.cpu_count() or 1
     power = power_probe(ncpu, persist=False)
@@ -3156,6 +3156,9 @@ def cmd_status(a):
         }
         if offenders:
             rec["vm_idle_offenders"] = offenders
+        if vm_probe_error is not None:
+            rec["vm_probe_error"] = True
+            rec["vm_probe_error_class"] = vm_probe_error
         print(json.dumps(rec))
         return 0
     rec_note = (f" ({power['recommended_cores']} recommended, mask {power['recommended_mask']}/{power['full_mask']})"
@@ -3169,6 +3172,8 @@ def cmd_status(a):
         print(f"  {secs / span if span else 0:5.2f} cores  pid {pid}  {cmd[:110]}")
     if vm:
         print(f"  {vm_description(vm)} (last sample)")
+        if vm_probe_error is not None:
+            print(f"  VM probe unavailable ({vm_probe_error})")
     for row in offenders:
         hold = f" ({row['hold']})" if row["hold"] and row["hold"] != row["status"] else ""
         idle = f" {row['idle_seconds']}s" if row["idle_seconds"] is not None else ""

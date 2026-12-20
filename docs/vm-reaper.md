@@ -4,6 +4,9 @@ Use `bin/ade-vm-reaper scan --json` to see the running local VMs, their leases,
 idle time, and any reason a stop is held. `load-watch status` lists overdue rows
 and running VMs with opaque workloads and missing leases, or with stale leases. When present, these rows appear
 under `vm_idle_offenders` in `load-watch status --json`.
+If the optional probe raises, JSON adds `vm_probe_error: true` and
+`vm_probe_error_class`. Text status adds a note when it shows a VM sample.
+Status still succeeds and reports only the exception class.
 Absent tools are skipped. The reaper issues graceful stop commands and preserves
 VM disks, images and state. Route VM work to bigmac.
 
