@@ -1376,16 +1376,21 @@ def reload_changed_plugins(rep, repo, old_rev, new_rev, *, check, can_link):
 
     effective_old = old_rev
     effective_new = new_rev
+    extra_from = None
     if can_link:
         if check:
             if effective_old and effective_new and effective_old != effective_new:
                 if pending_from and pending_from != effective_new:
+                    if _valid_commit(repo, effective_old) and effective_old != pending_from:
+                        extra_from = effective_old
                     effective_old = pending_from
             elif pending_from and new_rev and pending_from != new_rev:
                 effective_old = pending_from
                 effective_new = new_rev
         else:
             if pending_from and new_rev and pending_from != new_rev:
+                if _valid_commit(repo, old_rev) and old_rev != pending_from and old_rev != new_rev:
+                    extra_from = old_rev
                 effective_old = pending_from
                 effective_new = new_rev
             elif not effective_old and last_reloaded and new_rev and last_reloaded != new_rev:
@@ -1537,30 +1542,52 @@ def reload_changed_plugins(rep, repo, old_rev, new_rev, *, check, can_link):
         for pid in sorted(enabled_candidates):
             rel_dir, p_resolved = enabled_candidates[pid]
             plugin_from = effective_old
+            skip_primary = False
+            rec_rev_for_skip = None
+            extra_starts = []
+            if extra_from:
+                extra_starts.append(extra_from)
             rec = prior_reloaded_at.get(pid)
             if isinstance(rec, dict) and pending_from and effective_old == pending_from:
                 rec_rev = rec.get("rev")
                 if _valid_commit(repo, rec_rev):
                     if rec_rev == effective_new:
-                        result["unchanged"].append({
-                            "id": pid,
-                            "dir": rel_dir,
-                            "path": str(p_resolved),
-                            "already_reloaded_at": rec_rev,
-                        })
-                        continue
-                    if (
+                        skip_primary = True
+                        rec_rev_for_skip = rec_rev
+                    elif (
                         _is_ancestor(repo, effective_old, rec_rev)
                         and _is_ancestor(repo, rec_rev, effective_new)
                     ):
                         plugin_from = rec_rev
-            rc_diff, out_diff, err_diff = git(
-                repo, "diff", "--name-only", "-z", "--no-renames",
-                plugin_from, effective_new, "--", f":(literal){rel_dir}",
-            )
-            if rc_diff != 0:
-                raise Stop(EXIT_ERROR, f"git diff for plugin {pid} ({rel_dir}) failed: {(err_diff or out_diff).strip()}")
-            changed = [p for p in out_diff.split("\0") if p]
+                    else:
+                        extra_starts.append(rec_rev)
+            diff_starts = []
+            if not skip_primary:
+                diff_starts.append(plugin_from)
+            for rev in extra_starts:
+                if rev not in diff_starts:
+                    diff_starts.append(rev)
+            if not diff_starts:
+                result["unchanged"].append({
+                    "id": pid,
+                    "dir": rel_dir,
+                    "path": str(p_resolved),
+                    "already_reloaded_at": rec_rev_for_skip,
+                })
+                continue
+            changed = []
+            seen_paths = set()
+            for start_rev in diff_starts:
+                rc_diff, out_diff, err_diff = git(
+                    repo, "diff", "--name-only", "-z", "--no-renames",
+                    start_rev, effective_new, "--", f":(literal){rel_dir}",
+                )
+                if rc_diff != 0:
+                    raise Stop(EXIT_ERROR, f"git diff for plugin {pid} ({rel_dir}) failed: {(err_diff or out_diff).strip()}")
+                for p in out_diff.split("\0"):
+                    if p and p not in seen_paths:
+                        seen_paths.add(p)
+                        changed.append(p)
             if not changed:
                 result["unchanged"].append({"id": pid, "dir": rel_dir, "path": str(p_resolved)})
                 continue

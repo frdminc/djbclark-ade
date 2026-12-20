@@ -1350,3 +1350,92 @@ def test_rollback_reloads_plugin_even_when_prior_reloaded_at_matches_rollback_ta
     ]
     st3 = json.loads(fx.reload_state.read_text(encoding="utf-8"))["repos"][str(fx.machine.resolve())]
     assert st3["pending_from_rev"] is None
+
+
+def test_rollback_with_carried_pending_rev_unions_plugin_reload_from_diff(tmp_path: Path):
+    """Adversary r4 probe: during a carried pending episode (A -> B while daemon was down,
+    setting pending_from_rev = A), a subsequent move B -> C changes ade-claim (reloaded at C)
+    and ade-yolo (enable fails, rc 4, keeping pending_from_rev = A). Rolling back to B with
+    `--to B --allow-detached --plugin-reload-from C` MUST reload ade-claim (changed only in
+    B..C) in addition to recovering ade-yolo, and `--check` must report it too."""
+    fx = UpdateFixture(tmp_path)
+    rev_a = _sh("git", "rev-parse", "HEAD", cwd=fx.machine)
+
+    # 1. Promote A -> B touching only ade-yolo while daemon is unreachable -> sets pending_from_rev = A.
+    fx.set_paseo({"stateful": True, "plugins": _sample_plugins(fx.machine, fx.outside), "ls_rc": 1})
+    rev_b = fx.publish({"plugins/ade-yolo/server/index.mjs": "export const v = 'B';\n"})
+    r1 = fx.run_update("--json")
+    assert r1.returncode == 0, r1.stdout + r1.stderr
+    st1 = json.loads(fx.reload_state.read_text(encoding="utf-8"))["repos"][str(fx.machine.resolve())]
+    assert st1["pending_from_rev"] == rev_a
+
+    # 2. Daemon comes back; promote B -> C touching both ade-claim (changed ONLY in B..C) and ade-yolo.
+    #    ade-claim reloads at C; ade-yolo enable fails (rc 4) so pending_from_rev stays A.
+    fx.set_paseo({
+        "stateful": True,
+        "plugins": _sample_plugins(fx.machine, fx.outside),
+        "enable_fail": {"ade-yolo": "broken in C"},
+    })
+    rev_c = fx.publish({
+        "plugins/ade-claim/server/index.mjs": "export const v = 'C';\n",
+        "plugins/ade-yolo/server/index.mjs": "export const v = 'C';\n",
+    })
+    r2 = fx.run_update("--json")
+    assert r2.returncode == 4, r2.stdout + r2.stderr
+    d2 = json.loads(r2.stdout)
+    assert [row["id"] for row in d2["plugin_reloads"]["reloaded"]] == ["ade-claim"]
+    assert [row["id"] for row in d2["plugin_reloads"]["failed"]] == ["ade-yolo"]
+    st2 = json.loads(fx.reload_state.read_text(encoding="utf-8"))["repos"][str(fx.machine.resolve())]
+    assert st2["pending_from_rev"] == rev_a
+    assert st2["reloaded_at"]["ade-claim"]["rev"] == rev_c
+
+    # 3. Roll back checkout to B (ade-yolo fixed in B) and run --to B --allow-detached --plugin-reload-from C.
+    cfg = json.loads(fx.paseo_cfg.read_text(encoding="utf-8"))
+    cfg["enable_fail"] = {}
+    fx.set_paseo(cfg)
+    _sh("git", "checkout", "-q", "--detach", rev_b, cwd=fx.machine)
+
+    # First verify --check consistency on the detached rollback target (rec_rev=C is off A..B).
+    fx.clear_paseo_log()
+    r_chk = fx.run_update("--check", "--to", rev_b, "--allow-detached", "--json")
+    assert r_chk.returncode == 0, r_chk.stdout + r_chk.stderr
+    d_chk = json.loads(r_chk.stdout)
+    would_ids = {row["id"] for row in d_chk["plugin_reloads"]["would_reload"]}
+    assert {"ade-claim", "ade-yolo"}.issubset(would_ids), d_chk["plugin_reloads"]
+
+    # Now apply rollback: must recover ade-yolo AND reload ade-claim back to B.
+    fx.clear_paseo_log()
+    r3 = fx.run_update("--to", rev_b, "--allow-detached", "--plugin-reload-from", rev_c, "--json")
+    assert r3.returncode == 0, r3.stdout + r3.stderr
+    d3 = json.loads(r3.stdout)
+    reloaded_ids = [row["id"] for row in d3["plugin_reloads"]["reloaded"]]
+    assert "ade-claim" in reloaded_ids, d3["plugin_reloads"]
+    assert "ade-yolo" in reloaded_ids, d3["plugin_reloads"]
+    assert ["plugin", "disable", "ade-claim"] in fx.paseo_calls()
+    assert ["plugin", "enable", "ade-claim"] in fx.paseo_calls()
+    st3 = json.loads(fx.reload_state.read_text(encoding="utf-8"))["repos"][str(fx.machine.resolve())]
+    assert st3["pending_from_rev"] is None
+
+
+def test_rollback_with_carried_pending_rev_unions_old_rev_even_without_reloaded_at_marker(tmp_path: Path):
+    """Even when a plugin has no `reloaded_at` record (e.g. daemon restarted at C),
+    rolling back C -> B while pending_from_rev = A still diffs C..B via `--plugin-reload-from C`."""
+    fx = UpdateFixture(tmp_path)
+    rev_a = _sh("git", "rev-parse", "HEAD", cwd=fx.machine)
+    fx.set_paseo({"plugins": _sample_plugins(fx.machine, fx.outside), "ls_rc": 1})
+    rev_b = fx.publish({"plugins/ade-yolo/server/index.mjs": "export const v = 'B';\n"})
+    assert fx.run_update("--json").returncode == 0
+    rev_c = fx.publish({"plugins/ade-claim/server/index.mjs": "export const v = 'C';\n"})
+    assert fx.run_update("--json").returncode == 0
+    st = json.loads(fx.reload_state.read_text(encoding="utf-8"))["repos"][str(fx.machine.resolve())]
+    assert st["pending_from_rev"] == rev_a
+    assert "ade-claim" not in st.get("reloaded_at", {})
+
+    fx.set_paseo({"plugins": _sample_plugins(fx.machine, fx.outside)})
+    fx.clear_paseo_log()
+    _sh("git", "checkout", "-q", "--detach", rev_b, cwd=fx.machine)
+    r3 = fx.run_update("--to", rev_b, "--allow-detached", "--plugin-reload-from", rev_c, "--json")
+    assert r3.returncode == 0, r3.stdout + r3.stderr
+    reloaded_ids = [row["id"] for row in json.loads(r3.stdout)["plugin_reloads"]["reloaded"]]
+    assert "ade-claim" in reloaded_ids
+    assert "ade-yolo" in reloaded_ids
