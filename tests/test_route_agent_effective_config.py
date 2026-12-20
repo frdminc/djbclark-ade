@@ -82,6 +82,9 @@ def cli(tree, *args, env=None):
 def test_legacy_runtime_policy_matches_pure_reader_and_keeps_limits(tree):
     root, home = tree
     expected = router.load_policy(root / "config/routing.toml")
+    # The frozen export fixture includes messaging. The explicit-path reader
+    # returns the whole file, while the runtime reader projects routing only.
+    expected.pop("messaging", None)
     actual, provenance = router.load_effective_policy(root=root, home=home, environ={})
     assert actual == expected
     assert actual["dispatch"]["estimate_floor"]["codex:frontier"] == 60
