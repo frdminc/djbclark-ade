@@ -1458,7 +1458,7 @@ EXPECTED_RESOLVE_IF = (
 EXPECTED_TESTS_CONCURRENCY = {
     "group": (
         "tests-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) "
-        "|| (github.event_name == 'push' && format('push-{0}', github.sha) "
+        "|| (github.event_name == 'push' && format('push-{0}-{1}', github.ref, github.sha) "
         "|| format('{0}-{1}', github.event_name, github.run_id)) }}"
     ),
     "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
@@ -1666,8 +1666,8 @@ def _assert_tests_concurrency(doc: dict) -> None:
             True,
         ),
         (
-            {"event_name": "push", "event": {}, "sha": sha, "run_id": "99"},
-            f"tests-push-{sha}",
+            {"event_name": "push", "event": {}, "ref": "refs/heads/master", "sha": sha, "run_id": "99"},
+            f"tests-push-refs/heads/master-{sha}",
             False,
         ),
         (
@@ -1753,7 +1753,7 @@ def test_resolve_if_structural_check_catches_mutations(mutator):
     lambda doc: doc["concurrency"].pop("cancel-in-progress"),
     lambda doc: doc["concurrency"].__setitem__("cancel-in-progress", True),
     lambda doc: doc["concurrency"].__setitem__(
-        "group", doc["concurrency"]["group"].replace("format('push-{0}', github.sha)", "github.ref")
+        "group", doc["concurrency"]["group"].replace("format('push-{0}-{1}', github.ref, github.sha)", "github.ref")
     ),
     lambda doc: doc["concurrency"].__setitem__("extra", "unexpected"),
 ], ids=["missing-concurrency", "scalar-concurrency", "missing-cancel", "always-cancel", "wrong-push-group", "extra-key"])

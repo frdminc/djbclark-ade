@@ -3362,6 +3362,10 @@ def main(argv: list[str] | None = None) -> int:
     raw = list(argv if argv is not None else sys.argv[1:])
     if raw and raw[0] == "cleanup":
         return cmd_cleanup(raw[1:])
+    if raw and raw[0] == "fork-ci":
+        import gh_pr_fork_ci
+
+        return gh_pr_fork_ci.main(raw[1:])
 
     parser = _build_wait_parser()
     args = parser.parse_args(raw)

@@ -1,0 +1,51 @@
+name: Mirror branch to CI fork
+
+on:
+  push:
+    branches: ['**']
+
+permissions: {}
+
+jobs:
+  mirror:
+    if: github.repository == 'frdminc/djbclark-ade' && vars.ADE_FORK_CI == 'on' && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Push the event commit to the matching fork branch
+        env:
+          MIRROR_TOKEN: ${{ secrets.ADE_CI_MIRROR_TOKEN }}
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          set -euo pipefail
+          : "${MIRROR_TOKEN:?set the ADE_CI_MIRROR_TOKEN repository secret}"
+          upstream=https://github.com/frdminc/djbclark-ade.git
+          fork=https://github.com/danjcla/djbclark-ade.git
+          git init --bare "$RUNNER_TEMP/mirror.git"
+          cd "$RUNNER_TEMP/mirror.git"
+          git check-ref-format "$GITHUB_REF"
+          git fetch --no-tags "$upstream" "$GITHUB_SHA"
+          umask 077
+          askpass="$RUNNER_TEMP/fork-ci-askpass"
+          cat > "$askpass" <<'ASKPASS'
+          #!/bin/sh
+          printf '%s\n' "$MIRROR_TOKEN"
+          ASKPASS
+          chmod 700 "$askpass"
+          trap 'rm -f -- "$askpass"' EXIT
+          # Read the lease first. If a newer mirror wins before our push,
+          # reread both refs and abandon this event if it is now obsolete.
+          for attempt in 1 2 3; do
+            current=$(git ls-remote --refs "$fork" "$GITHUB_REF")
+            upstream_tip=$(git ls-remote --refs "$upstream" "$GITHUB_REF")
+            if [[ "${upstream_tip%%$'\t'*}" != "$GITHUB_SHA" ]]; then
+              echo 'Branch moved or was removed before mirroring'
+              exit 0
+            fi
+            if GIT_ASKPASS="$askpass" git push --force-with-lease="$GITHUB_REF:${current%%$'\t'*}" \
+                https://x-access-token@github.com/danjcla/djbclark-ade.git "$GITHUB_SHA:$GITHUB_REF"; then
+              exit 0
+            fi
+            echo "Mirror push attempt $attempt failed." >&2
+          done
+          exit 1
