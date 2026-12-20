@@ -1084,6 +1084,11 @@ def test_doctor_integration_fails_on_ade_update_disabled_plugin_and_stays_zero_o
     fake_home.mkdir()
     state_file = tmp_path / "plugin-reloads.json"
     monkeypatch.setenv("ADE_PLUGIN_RELOAD_STATE", str(state_file))
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setattr(
+        ai.shutil, "which",
+        lambda name: "/usr/bin/paseo" if name == "paseo" else None,
+    )
 
     def runner(argv: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
         if argv == ["paseo", "plugin", "ls", "--json"]:
@@ -1105,8 +1110,9 @@ def test_doctor_integration_fails_on_ade_update_disabled_plugin_and_stays_zero_o
         skip_jobs=True,
         skip_credential_bak=True,
         wiring_home=fake_home,
+        settings_path=fake_home / ".claude" / "settings.json",
     )
-    assert rc == 0
+    assert rc == 0, [(o.kind, o.id, o.status, o.detail) for o in obs if o.status not in ("ok", "warn")]
     plugin_rows = [o for o in obs if o.kind == "paseo-plugin"]
     by_id = {o.id: o for o in plugin_rows}
     assert by_id["ade-yolo"].status == "warn"
@@ -1137,6 +1143,7 @@ def test_doctor_integration_fails_on_ade_update_disabled_plugin_and_stays_zero_o
         skip_jobs=True,
         skip_credential_bak=True,
         wiring_home=fake_home,
+        settings_path=fake_home / ".claude" / "settings.json",
     )
     assert rc2 == 1
     by_id2 = {o.id: o for o in obs2 if o.kind == "paseo-plugin"}
