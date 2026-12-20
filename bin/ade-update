@@ -1289,8 +1289,14 @@ def _update_repo_plugin_state(repo, mutate):
     data = _read_plugin_reload_state()
     repos = dict(data.get("repos") or {})
     entry = dict(repos.get(key) or {}) if isinstance(repos.get(key), dict) else {}
-    entry.setdefault("disabled_plugins", {})
-    entry.setdefault("reloaded_at", {})
+    if not isinstance(entry.get("disabled_plugins"), dict):
+        entry["disabled_plugins"] = {}
+    if not isinstance(entry.get("reloaded_at"), dict):
+        entry["reloaded_at"] = {}
+    if entry.get("pending_from_rev") is not None and not isinstance(entry.get("pending_from_rev"), str):
+        entry["pending_from_rev"] = None
+    if entry.get("last_reloaded_rev") is not None and not isinstance(entry.get("last_reloaded_rev"), str):
+        entry["last_reloaded_rev"] = None
     mutate(entry)
     repos[key] = entry
     data["version"] = 1
@@ -1302,18 +1308,31 @@ def _update_repo_plugin_state(repo, mutate):
 def _record_pending_plugin_reload(repo, from_rev):
     """Persist `pending_from_rev` immediately after HEAD moves so a crash, unreachable daemon,
     or failed reload is automatically retried on the next ade-update run."""
-    if not from_rev or not SHA_RE.fullmatch(from_rev):
+    if not isinstance(from_rev, str) or not SHA_RE.fullmatch(from_rev):
         return
 
     def _mut(entry):
-        if not entry.get("pending_from_rev"):
+        cur = entry.get("pending_from_rev")
+        if not isinstance(cur, str) or not SHA_RE.fullmatch(cur):
             entry["pending_from_rev"] = from_rev
 
     _update_repo_plugin_state(repo, _mut)
 
 
 def _valid_commit(repo, sha):
-    return bool(sha and SHA_RE.fullmatch(sha) and git(repo, "cat-file", "-e", f"{sha}^{{commit}}")[0] == 0)
+    return bool(
+        isinstance(sha, str)
+        and SHA_RE.fullmatch(sha)
+        and git(repo, "cat-file", "-e", f"{sha}^{{commit}}")[0] == 0
+    )
+
+
+def _is_ancestor(repo, ancestor, descendant):
+    return bool(
+        isinstance(ancestor, str)
+        and isinstance(descendant, str)
+        and git(repo, "merge-base", "--is-ancestor", ancestor, descendant)[0] == 0
+    )
 
 
 def _probe_plugin_enabled_state(paseo_bin, penv, pid):
@@ -1344,8 +1363,10 @@ def reload_changed_plugins(rep, repo, old_rev, new_rev, *, check, can_link):
     repo_resolved = Path(repo).resolve()
     repo_key = str(repo_resolved)
     state_data = _read_plugin_reload_state() if can_link else {"repos": {}}
-    repo_state = dict((state_data.get("repos") or {}).get(repo_key) or {})
+    raw_repo_state = (state_data.get("repos") or {}).get(repo_key)
+    repo_state = dict(raw_repo_state) if isinstance(raw_repo_state, dict) else {}
     prior_disabled = dict(repo_state.get("disabled_plugins") or {}) if isinstance(repo_state.get("disabled_plugins"), dict) else {}
+    prior_reloaded_at = dict(repo_state.get("reloaded_at") or {}) if isinstance(repo_state.get("reloaded_at"), dict) else {}
     pending_from = repo_state.get("pending_from_rev")
     if not _valid_commit(repo, pending_from):
         pending_from = None
@@ -1515,9 +1536,29 @@ def reload_changed_plugins(rep, repo, old_rev, new_rev, *, check, can_link):
     if has_diff_range:
         for pid in sorted(enabled_candidates):
             rel_dir, p_resolved = enabled_candidates[pid]
+            plugin_from = effective_old
+            rec = prior_reloaded_at.get(pid)
+            if isinstance(rec, dict):
+                rec_rev = rec.get("rev")
+                if _valid_commit(repo, rec_rev):
+                    if rec_rev == effective_new:
+                        result["unchanged"].append({
+                            "id": pid,
+                            "dir": rel_dir,
+                            "path": str(p_resolved),
+                            "already_reloaded_at": rec_rev,
+                        })
+                        continue
+                    if (
+                        pending_from
+                        and effective_old == pending_from
+                        and _is_ancestor(repo, effective_old, rec_rev)
+                        and _is_ancestor(repo, rec_rev, effective_new)
+                    ):
+                        plugin_from = rec_rev
             rc_diff, out_diff, err_diff = git(
                 repo, "diff", "--name-only", "-z", "--no-renames",
-                effective_old, effective_new, "--", f":(literal){rel_dir}",
+                plugin_from, effective_new, "--", f":(literal){rel_dir}",
             )
             if rc_diff != 0:
                 raise Stop(EXIT_ERROR, f"git diff for plugin {pid} ({rel_dir}) failed: {(err_diff or out_diff).strip()}")
@@ -1562,7 +1603,7 @@ def reload_changed_plugins(rep, repo, old_rev, new_rev, *, check, can_link):
                 if actual_state != "enabled":
                     new_disabled_records[pid] = {
                         "dir": rel_dir,
-                        "from_rev": effective_old,
+                        "from_rev": plugin_from,
                         "to_rev": effective_new,
                         "stage": "disable",
                         "plugin_state": actual_state,
@@ -1588,7 +1629,7 @@ def reload_changed_plugins(rep, repo, old_rev, new_rev, *, check, can_link):
                 })
                 new_disabled_records[pid] = {
                     "dir": rel_dir,
-                    "from_rev": effective_old,
+                    "from_rev": plugin_from,
                     "to_rev": effective_new,
                     "stage": "enable",
                     "plugin_state": "disabled",
@@ -1627,7 +1668,8 @@ def reload_changed_plugins(rep, repo, old_rev, new_rev, *, check, can_link):
         entry["disabled_plugins"].update(new_disabled_records)
         entry["reloaded_at"].update(new_reloaded_records)
         if result["failed"]:
-            if has_diff_range and not entry.get("pending_from_rev"):
+            cur_pending = entry.get("pending_from_rev")
+            if has_diff_range and (not isinstance(cur_pending, str) or not SHA_RE.fullmatch(cur_pending)):
                 entry["pending_from_rev"] = effective_old
         else:
             entry["pending_from_rev"] = None

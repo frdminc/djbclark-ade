@@ -16,8 +16,6 @@ import subprocess
 import sys
 from pathlib import Path
 
-import pytest
-
 REPO = Path(__file__).resolve().parent.parent
 ADE_UPDATE = REPO / "bin" / "ade-update"
 ADE_UPDATE_AUTO = REPO / "bin" / "ade-update-auto"
@@ -838,7 +836,7 @@ sys.exit(0)
     assert "--plugin-reload-from" in rb_calls[0]
     assert rb_calls[0][rb_calls[0].index("--plugin-reload-from") + 1] == c1
 
-    c2 = _commit(seed, "c2", {"plugins/ade-yolo/index.mjs": "v2\n"})
+    _commit(seed, "c2", {"plugins/ade-yolo/index.mjs": "v2\n"})
     _sh("git", "push", "-q", "origin", "master", cwd=seed)
     rc_s = mod.run_unhold(
         repo=work, as_json=True, state_path=state, hold_file=hold_file, ring=0, soak_hours=12.0,
@@ -1144,3 +1142,170 @@ def test_doctor_integration_fails_on_ade_update_disabled_plugin_and_stays_zero_o
     by_id2 = {o.id: o for o in obs2 if o.kind == "paseo-plugin"}
     assert by_id2["ade-disabled"].status == "error"
     assert "paseo plugin enable ade-disabled" in by_id2["ade-disabled"].detail
+
+
+def test_persistent_failure_on_one_plugin_does_not_recycle_healthy_plugin(tmp_path: Path):
+    """Probe P1: while one plugin's enable keeps failing, subsequent runs do not re-cycle
+    healthy plugins already reloaded at the target rev, and diff from each plugin's own
+    reloaded_at rev when HEAD advances further."""
+    fx = UpdateFixture(tmp_path)
+    c0 = _sh("git", "rev-parse", "HEAD", cwd=fx.machine)
+    fx.set_paseo({
+        "stateful": True,
+        "plugins": _sample_plugins(fx.machine, fx.outside),
+        "enable_fail": {"ade-yolo": "broken plugin code"},
+    })
+    c1 = fx.publish({
+        "plugins/ade-yolo/server/index.mjs": "export const v = 2;\n",
+        "plugins/ade-claim/server/index.mjs": "export const v = 2;\n",
+    })
+
+    # Run 1: ade-claim reloads cleanly, ade-yolo fails enable (exit 4).
+    r1 = fx.run_update("--json")
+    assert r1.returncode == 4, r1.stdout + r1.stderr
+    d1 = json.loads(r1.stdout)
+    assert [row["id"] for row in d1["plugin_reloads"]["reloaded"]] == ["ade-claim"]
+    assert [row["id"] for row in d1["plugin_reloads"]["failed"]] == ["ade-yolo"]
+    assert fx.paseo_calls() == [
+        ["plugin", "ls", "--json"],
+        ["plugin", "disable", "ade-claim"],
+        ["plugin", "enable", "ade-claim"],
+        ["plugin", "disable", "ade-yolo"],
+        ["plugin", "enable", "ade-yolo"],
+    ]
+    st1 = json.loads(fx.reload_state.read_text(encoding="utf-8"))["repos"][str(fx.machine.resolve())]
+    assert st1["pending_from_rev"] == c0
+    assert st1["reloaded_at"]["ade-claim"]["rev"] == c1
+
+    # Check mode on retry: only ade-yolo should appear in would_reload, not ade-claim.
+    fx.clear_paseo_log()
+    rc_chk = fx.run_update("--check", "--json")
+    assert rc_chk.returncode == 0, rc_chk.stdout + rc_chk.stderr
+    d_chk = json.loads(rc_chk.stdout)
+    assert [row["id"] for row in d_chk["plugin_reloads"]["would_reload"]] == ["ade-yolo"]
+    assert fx.paseo_calls() == [["plugin", "ls", "--json"]]
+
+    # Run 2 (no HEAD movement): retries enable ade-yolo only; ade-claim is NOT cycled again.
+    fx.clear_paseo_log()
+    r2 = fx.run_update("--json")
+    assert r2.returncode == 4, r2.stdout + r2.stderr
+    d2 = json.loads(r2.stdout)
+    assert d2["plugin_reloads"]["reloaded"] == []
+    assert [row["id"] for row in d2["plugin_reloads"]["failed"]] == ["ade-yolo"]
+    assert fx.paseo_calls() == [
+        ["plugin", "ls", "--json"],
+        ["plugin", "enable", "ade-yolo"],
+    ]
+
+    # Run 3: HEAD advances c1 -> c2 touching only ade-yolo; ade-claim diffs c1..c2 and is NOT cycled.
+    fx.clear_paseo_log()
+    fx.publish({"plugins/ade-yolo/server/index.mjs": "export const v = 3;\n"})
+    r3 = fx.run_update("--json")
+    assert r3.returncode == 4, r3.stdout + r3.stderr
+    assert fx.paseo_calls() == [
+        ["plugin", "ls", "--json"],
+        ["plugin", "enable", "ade-yolo"],
+    ]
+
+    # Run 4: HEAD advances c2 -> c3 touching ade-claim; ade-claim diffs c1..c3 and DOES reload.
+    fx.clear_paseo_log()
+    c3 = fx.publish({"plugins/ade-claim/server/index.mjs": "export const v = 3;\n"})
+    r4 = fx.run_update("--json")
+    assert r4.returncode == 4, r4.stdout + r4.stderr
+    d4 = json.loads(r4.stdout)
+    assert [row["id"] for row in d4["plugin_reloads"]["reloaded"]] == ["ade-claim"]
+    assert fx.paseo_calls() == [
+        ["plugin", "ls", "--json"],
+        ["plugin", "enable", "ade-yolo"],
+        ["plugin", "disable", "ade-claim"],
+        ["plugin", "enable", "ade-claim"],
+    ]
+
+    # Run 5: ade-yolo is fixed; enable succeeds, ade-claim is already at c3, pending_from_rev clears.
+    cfg = json.loads(fx.paseo_cfg.read_text(encoding="utf-8"))
+    cfg["enable_fail"] = {}
+    fx.set_paseo(cfg)
+    fx.clear_paseo_log()
+    r5 = fx.run_update("--json")
+    assert r5.returncode == 0, r5.stdout + r5.stderr
+    d5 = json.loads(r5.stdout)
+    assert [row["id"] for row in d5["plugin_reloads"]["reloaded"]] == ["ade-yolo"]
+    assert fx.paseo_calls() == [
+        ["plugin", "ls", "--json"],
+        ["plugin", "enable", "ade-yolo"],
+    ]
+    st5 = json.loads(fx.reload_state.read_text(encoding="utf-8"))["repos"][str(fx.machine.resolve())]
+    assert st5["pending_from_rev"] is None
+    assert st5["last_reloaded_rev"] == c3
+    assert st5["disabled_plugins"] == {}
+
+
+def test_wrong_typed_plugin_reload_state_does_not_crash_ade_update(tmp_path: Path):
+    """Probe P2: malformed field types in plugin-reloads.json must not crash ade-update
+    with TypeError/AttributeError or break JSON output and disabled-marker persistence."""
+    # Case A: non-string pending_from_rev / last_reloaded_rev.
+    fx_a = UpdateFixture(tmp_path / "a")
+    fx_a.set_paseo({"plugins": _sample_plugins(fx_a.machine, fx_a.outside)})
+    fx_a.reload_state.parent.mkdir(parents=True, exist_ok=True)
+    fx_a.reload_state.write_text(
+        json.dumps({
+            "version": 1,
+            "repos": {
+                str(fx_a.machine.resolve()): {
+                    "pending_from_rev": 123,
+                    "last_reloaded_rev": ["bad"],
+                    "disabled_plugins": {},
+                    "reloaded_at": {},
+                }
+            },
+        }),
+        encoding="utf-8",
+    )
+    ra = fx_a.run_update("--json")
+    assert ra.returncode == 0, ra.stdout + ra.stderr
+    da = json.loads(ra.stdout)
+    assert da["exit"] == 0
+
+    # Case B: non-dict disabled_plugins / reloaded_at with an enable failure still emits JSON
+    # and persists the disabled_plugins marker cleanly.
+    fx_b = UpdateFixture(tmp_path / "b")
+    fx_b.set_paseo({
+        "plugins": _sample_plugins(fx_b.machine, fx_b.outside),
+        "enable_fail": {"ade-yolo": "boom"},
+    })
+    fx_b.reload_state.parent.mkdir(parents=True, exist_ok=True)
+    fx_b.reload_state.write_text(
+        json.dumps({
+            "version": 1,
+            "repos": {
+                str(fx_b.machine.resolve()): {
+                    "pending_from_rev": 999,
+                    "disabled_plugins": [],
+                    "reloaded_at": "not-a-dict",
+                }
+            },
+        }),
+        encoding="utf-8",
+    )
+    fx_b.publish({"plugins/ade-yolo/server/index.mjs": "export const v = 2;\n"})
+    rb = fx_b.run_update("--json")
+    assert rb.returncode == 4, rb.stdout + rb.stderr
+    db = json.loads(rb.stdout)
+    assert db["exit"] == 4
+    assert db["plugin_reloads"]["failed"][0]["id"] == "ade-yolo"
+    st_b = json.loads(fx_b.reload_state.read_text(encoding="utf-8"))["repos"][str(fx_b.machine.resolve())]
+    assert isinstance(st_b["disabled_plugins"], dict)
+    assert "ade-yolo" in st_b["disabled_plugins"]
+    assert isinstance(st_b["reloaded_at"], dict)
+
+    # Case C: non-dict repo entry under repos[key].
+    fx_c = UpdateFixture(tmp_path / "c")
+    fx_c.set_paseo({"plugins": _sample_plugins(fx_c.machine, fx_c.outside)})
+    fx_c.reload_state.parent.mkdir(parents=True, exist_ok=True)
+    fx_c.reload_state.write_text(
+        json.dumps({"version": 1, "repos": {str(fx_c.machine.resolve()): ["corrupt"]}}),
+        encoding="utf-8",
+    )
+    rc = fx_c.run_update("--json")
+    assert rc.returncode == 0, rc.stdout + rc.stderr
+    assert json.loads(rc.stdout)["exit"] == 0

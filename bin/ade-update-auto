@@ -2803,7 +2803,7 @@ def _extract_ade_update_plugin_failures(
                 for item in raw_reloaded:
                     if isinstance(item, dict) and item.get("recovered_from_disabled") and isinstance(item.get("id"), str):
                         recovered.append(item["id"])
-    if not failures:
+    if not isinstance(data, dict):
         combined = f"{stderr}\n{stdout}"
         seen_ids: set[str] = set()
         for match in re.finditer(r"paseo plugin enable ([A-Za-z0-9][A-Za-z0-9._-]*)", combined):
@@ -3413,8 +3413,13 @@ def _run_promote_locked(  # noqa: PLR0912, PLR0915 — linear F4 stage pipeline
                     "held_at": now_iso,
                     "reason": verify_detail,
                 }
-                remaining_disabled = rb_plugin_failures or [
-                    item for item in plugin_failures if item.get("id") not in set(rb_recovered)
+                remaining_disabled = [
+                    item
+                    for item in (
+                        rb_plugin_failures
+                        or [item for item in plugin_failures if item.get("id") not in set(rb_recovered)]
+                    )
+                    if item.get("disabled_left_off") is not False
                 ]
                 if plugin_failures:
                     hold_record["plugin_reload_failures"] = plugin_failures

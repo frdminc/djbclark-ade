@@ -145,10 +145,15 @@ it runs `paseo plugin disable <id>` then `paseo plugin enable <id>` via argv
 lists (never a shell) and reports results in human output and JSON
 `plugin_reloads`. `--check` reports `would_reload` without mutating Paseo.
 Git-installed plugins, operator-disabled plugins, and directory plugins outside
-the checkout are untouched. If `paseo` is missing or the daemon is unreachable,
+the checkout are untouched (note: a plugin carrying an `ade-update`
+`disabled_plugins` marker is re-enabled automatically on the next run until
+uninstalled or removed from `plugin-reloads.json`). If `paseo` is missing or the daemon is unreachable,
 the step skips with a note and records `pending_from_rev` in
 `~/.local/state/djbclark-ade/plugin-reloads.json` (mode `0600`) so the next
-`ade-update` run retries the reload. If `disable` fails or times out,
+`ade-update` run retries the reload. Per-plugin `reloaded_at` revisions prevent
+healthy plugins from being re-cycled on retries; while a broken plugin keeps
+failing `enable`, subsequent `ade-update` runs continue to exit 4 (and daily
+`ade-update-auto --promote` rolls back and holds until it is fixed). If `disable` fails or times out,
 `ade-update` re-reads `paseo plugin ls --json` rather than guessing whether the
 plugin stayed enabled, and includes `paseo plugin enable <id>` whenever the
 state is disabled or unknown. If `enable` fails after `disable` succeeded,
