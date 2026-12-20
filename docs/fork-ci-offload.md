@@ -42,8 +42,13 @@ Set upstream repository variable `ADE_FORK_CI=on` to opt in. Unset or
    `.github/workflows/fork-ci.yml`, and a `push` event. The run must be completed
    successfully with exactly the two expected jobs. Both must have succeeded
    in runner group `GitHub Actions` (ID 0). Each verifier
-   makes at most two bounded API requests and exits with a fork run URL or
-   the workflow URL when evidence is unavailable.
+   makes two API lookups at most. Each uses the job's read-only GitHub token
+   in an Authorization header and allows up to three attempts within 45
+   seconds for transient transport errors, HTTP 5xx, or 403/429 with a
+   usable rate-limit header. The verifier honors GitHub's retry delay
+   or fails if the delay exceeds the remaining budget. Missing, mismatched
+   or unsuccessful evidence fails immediately with a run or workflow URL.
+   [GitHub REST rate limits](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api#exceeding-the-rate-limit).
 4. The lead runs `bin/gh-pr-wait fork-ci PR_NUMBER --wait 120` in the
    background for an offloaded PR, followed by the normal checks wait.
    This opt-in command checks once a minute off-runner. After the fork
@@ -65,7 +70,8 @@ evidence for the reviewed head. A commit that changes its own workflow
 still has the same ability to change its tests as in upstream PR CI.
 Review workflow changes as part of the PR. The merge-tree comparison
 preserves the original integration check when the base adds different files.
-The verifier trusts GitHub's public Actions API and accepts successful job
+The verifier sends its read-only token only to GitHub's public Actions API
+and accepts successful job
 conclusions only inside the selected successful run. API errors, unavailable
 evidence, wrong origins, skipped jobs and missing runner metadata fail the
 verifier. Protect the `danjcla` account with 2FA, keep sole operator

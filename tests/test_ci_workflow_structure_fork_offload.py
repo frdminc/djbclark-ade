@@ -109,6 +109,10 @@ def test_tests_jobs_share_the_opt_in_verifier():
     ):
         assert compare["if"] == "env.FORK_CI_VERIFY == 'true'"
         assert verifier["if"] == "steps.ci_trees.outputs.match == 'true'"
+        assert verifier["timeout-minutes"] == 2
+        assert verifier["env"]["FORK_CI_API_TOKEN"] == "${{ github.token }}"
+        assert workflow["permissions"] == {"contents": "read"}
+        assert "permissions" not in jobs[name]
         assert verifier["env"]["HEAD_SHA"] == "${{ github.event.pull_request.head.sha }}"
         assert all(
             "steps.ci_trees.outputs.match != 'true'" in step["if"]
@@ -141,7 +145,9 @@ def test_fork_runs_the_same_native_commands():
 @pytest.mark.skipif(not shutil.which("jq"), reason="verifier runs with runner jq")
 @pytest.mark.parametrize("scenario", ["success", "wrong-sha", "wrong-path", "wrong-repo",
                                      "wrong-event", "pending", "skipped-job", "api-error",
-                                     "self-hosted", "missing-group", "partial-jobs"])
+                                     "self-hosted", "missing-group", "partial-jobs",
+                                     "failed-run", "missing-run", "rate-limit-then-success",
+                                     "jobs-network-then-success", "persistent-429", "distant-reset"])
 def test_verify_step_requires_exact_successful_fork_run(scenario, tmp_path):
     workflow = load("test.yml")
     step = next(step for step in workflow["jobs"]["pytest-linux"]["steps"]
@@ -160,17 +166,47 @@ def test_verify_step_requires_exact_successful_fork_run(scenario, tmp_path):
         "wrong-repo": {"head_repository": {"full_name": "other/repo"}},
         "wrong-event": {"event": "workflow_dispatch"},
         "pending": {"status": "in_progress", "conclusion": None},
+        "failed-run": {"conclusion": "failure"},
     }
     fake_curl = tmp_path / "curl"
-    fake_curl.write_text("""#!/bin/sh
-if [ "$SCENARIO" = api-error ]; then
-    exit 22
-fi
-case "$*" in
-    *'/workflows/fork-ci.yml/runs'*) printf '%s\n' "$RUNS" ;;
-    *'/runs/123/jobs'*) printf '%s\n' "$JOBS" ;;
-    *) exit 1 ;;
-esac
+    fake_curl.write_text(r"""#!/usr/bin/env python3
+import os
+from pathlib import Path
+import sys
+import time
+
+args = sys.argv[1:]
+def option(name):
+    return args[args.index(name) + 1]
+
+token = os.environ["FORK_CI_API_TOKEN"]
+assert "-H" in args and "@-" in args
+assert sys.stdin.read().strip() == f"Authorization: Bearer {token}"
+assert not any(token in arg for arg in args)
+assert 0 < int(option("--max-time")) <= 10
+endpoint = "runs" if any("/workflows/fork-ci.yml/runs" in arg for arg in args) else "jobs"
+assert endpoint == "runs" or any("/runs/123/jobs" in arg for arg in args)
+calls = Path(os.environ["CALLS"])
+with calls.open("a") as log:
+    log.write(endpoint + "\n")
+attempt = calls.read_text().splitlines().count(endpoint)
+scenario = os.environ["SCENARIO"]
+status, headers, body = 200, "", os.environ[endpoint.upper()]
+if scenario == "api-error":
+    status = 403
+elif scenario == "rate-limit-then-success" and endpoint == "runs" and attempt == 1:
+    status, headers = 403, "Retry-After: 0\r\n"
+elif scenario == "jobs-network-then-success" and endpoint == "jobs" and attempt == 1:
+    sys.exit(28)
+elif scenario == "persistent-429":
+    status, headers = 429, "retry-after: 0\r\n"
+elif scenario == "distant-reset":
+    status = 403
+    headers = f"X-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: {int(time.time()) + 600}\r\n"
+
+Path(option("--dump-header")).write_text(headers)
+Path(option("--output")).write_text(body)
+print(status, end="")
 """)
     fake_curl.chmod(0o700)
     jobs = [
@@ -183,16 +219,33 @@ esac
         jobs[0]["runner_group_id"] = 1
     elif scenario == "missing-group":
         jobs[0].pop("runner_group_name")
+    calls = tmp_path / "calls"
+    token = "local-test-token"
     env = os.environ | {
         "ADE_FORK_CI_CURL": str(fake_curl), "SCENARIO": scenario,
+        "CALLS": str(calls), "FORK_CI_API_TOKEN": token,
         "FORK_CI_REPO": repo, "FORK_CI_WORKFLOW": "fork-ci.yml",
         "HEAD_SHA": sha, "HEAD_BRANCH": "cloud/topic",
-        "RUNS": json.dumps({"workflow_runs": [run | mismatches.get(scenario, {})]}),
+        "RUNS": json.dumps({"workflow_runs": [] if scenario == "missing-run" else [
+            run | mismatches.get(scenario, {})
+        ]}),
         "JOBS": json.dumps({"total_count": 101 if scenario == "partial-jobs" else 2, "jobs": jobs}),
     }
     result = subprocess.run(["bash", "-c", step["run"]], env=env, capture_output=True,
                             text=True, timeout=10)
-    if scenario == "success":
+    expected_calls = {
+        "success": ["runs", "jobs"],
+        "rate-limit-then-success": ["runs", "runs", "jobs"],
+        "jobs-network-then-success": ["runs", "jobs", "jobs"],
+        "persistent-429": ["runs", "runs", "runs"],
+        "skipped-job": ["runs", "jobs"],
+        "self-hosted": ["runs", "jobs"],
+        "missing-group": ["runs", "jobs"],
+        "partial-jobs": ["runs", "jobs"],
+    }
+    assert calls.read_text().splitlines() == expected_calls.get(scenario, ["runs"])
+    assert token not in result.stdout + result.stderr
+    if scenario in {"success", "rate-limit-then-success", "jobs-network-then-success"}:
         assert result.returncode == 0, result.stderr
         assert f"https://github.com/{repo}/actions/runs/123" in result.stdout
     else:

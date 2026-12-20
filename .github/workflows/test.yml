@@ -118,14 +118,67 @@ jobs:
         env:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           HEAD_BRANCH: ${{ github.event.pull_request.head.ref }}
+          FORK_CI_API_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           api="https://api.github.com/repos/$FORK_CI_REPO/actions"
           page="https://github.com/$FORK_CI_REPO/actions/workflows/$FORK_CI_WORKFLOW"
-          lookup() {
-            "${ADE_FORK_CI_CURL:-curl}" --fail --silent --show-error --max-time 15 \
-              -H 'Accept: application/vnd.github+json' "$@"
-          }
+          lookup() (
+            : "${FORK_CI_API_TOKEN:?missing fork CI API token}"
+            response=$(mktemp -d) || exit 1
+            trap 'rm -f -- "$response/body" "$response/headers"; rmdir -- "$response"' EXIT
+            header() {
+              awk -v name="$1" 'tolower($1) == name ":" {sub(/\r$/, "", $2); value=$2}
+                END { print value }' "$response/headers"
+            }
+
+            # Two lookups at most, each capped at 45 seconds including backoff.
+            deadline=$((SECONDS + 45))
+            for attempt in 1 2 3; do
+              remaining=$((deadline - SECONDS))
+              (( remaining > 0 )) || exit 1
+              request_timeout=$((remaining < 10 ? remaining : 10))
+              : > "$response/body"
+              : > "$response/headers"
+              rc=0
+              status=$("${ADE_FORK_CI_CURL:-curl}" --disable --silent --show-error \
+                --max-time "$request_timeout" --dump-header "$response/headers" \
+                --output "$response/body" --write-out '%{http_code}' \
+                -H 'Accept: application/vnd.github+json' -H @- "$@" \
+                <<< "Authorization: Bearer $FORK_CI_API_TOKEN") || rc=$?
+              if [[ "$rc" == 0 && "$status" == 200 ]]; then
+                cat "$response/body"
+                exit 0
+              fi
+
+              printf 'fork CI API HTTP %s, curl exit %s (attempt %s/3)\n' "${status:-000}" "$rc" "$attempt" >&2
+              (( attempt < 3 )) || exit 1
+              delay=$attempt
+              case "$rc:$status" in
+                0:403|0:429)
+                  retry_after=$(header retry-after)
+                  if [[ "$retry_after" =~ ^[0-9]{1,10}$ ]]; then
+                    delay=$((10#$retry_after > delay ? 10#$retry_after : delay))
+                  elif [[ -n "$retry_after" ]]; then
+                    exit 1
+                  elif [[ $(header x-ratelimit-remaining) != 0 ]]; then
+                    # A forbidden request without rate-limit evidence is permanent.
+                    exit 1
+                  fi
+                  if [[ $(header x-ratelimit-remaining) == 0 ]]; then
+                    reset=$(header x-ratelimit-reset)
+                    [[ "$reset" =~ ^[0-9]{1,10}$ ]] || exit 1
+                    until_reset=$((10#$reset - $(date +%s) + 1))
+                    delay=$((until_reset > delay ? until_reset : delay))
+                  fi
+                  ;;
+                0:5[0-9][0-9]|5:*|6:*|7:*|16:*|18:*|28:*|35:*|52:*|55:*|56:*|92:*) ;;
+                *) exit 1 ;;
+              esac
+              (( delay < deadline - SECONDS )) || exit 1
+              sleep "$delay"
+            done
+          )
           if ! run=$(lookup --get "$api/workflows/$FORK_CI_WORKFLOW/runs" \
               --data-urlencode "head_sha=$HEAD_SHA" --data-urlencode "branch=$HEAD_BRANCH" \
               --data-urlencode event=push --data-urlencode per_page=20 |
