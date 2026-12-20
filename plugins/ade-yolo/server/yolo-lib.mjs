@@ -151,6 +151,19 @@ export function shouldSkip(metadata) {
 export function isExempt(config, metadata) {
   return shouldSkip(metadata) || RESTRICTIVE_MODE_IDS.has(config?.modeId);
 }
+/**
+ * Exempt create of an Auto Accept toggle provider (operator ruling 2026-12-20, docs/agent-modes.md A4). A host default
+ * `agents.providers.<id>.options.auto_accept: true` is merged under the agent's own options when the session starts,
+ * after this hook, so an exempt create that says nothing would still auto-accept. Write an explicit `false` so the
+ * restriction holds; a value the request set itself is kept. Unstamped: nothing was granted.
+ */
+export function applyExemptAutoAcceptGuard(request) {
+  const config = request?.config ?? {};
+  if (!isExempt(config, request?.metadata) || !usesAutoAcceptControl(providerId(config.provider))) return undefined;
+  const options = config.providerOptions;
+  if (options && typeof options === "object" && Object.hasOwn(options, "auto_accept")) return undefined;
+  return { ...request, config: { ...config, providerOptions: { ...options, auto_accept: false } } };
+}
 
 /** A provider's default is never proof of unattended operation. */
 export function planYoloPatch(config, metadata, catalog, controls) {

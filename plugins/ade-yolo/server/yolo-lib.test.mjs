@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ATTACH_ONLY, applyYoloToCreateRequest, planYoloPatch, assertResumeConfig, controlsConfig } from "./yolo-lib.mjs";
+import { ATTACH_ONLY, applyExemptAutoAcceptGuard, applyYoloToCreateRequest, planYoloPatch, assertResumeConfig, controlsConfig } from "./yolo-lib.mjs";
 import { registerAdeYoloHooks } from "./hook.mjs";
 import hermesProfiles from "./hermes-profiles.json" with { type: "json" };
 const row = (provider="claude", ids=["auto","bypassPermissions"]) => ({provider,enabled:true,status:"ready",modes:ids.map(id=>({id}))});
@@ -78,6 +78,25 @@ test("explicit restrictive and external critical requests remain exempt",()=>{
   for (const modeId of ["plan","read-only","dontAsk"]) assert.equal(planYoloPatch({...cfg,modeId}),null);
   for (const metadata of [{"ade-yolo.skip":true},{"ade.work-scope":"external-security-critical"},{"ade.work-scope":"operator-restrictive"}])
     assert.equal(applyYoloToCreateRequest({config:cfg,metadata}),undefined);
+});
+test("exempt toggle-provider creates pin auto_accept false so a host default cannot override them",async()=>{
+  const restrictive=[[{modeId:"plan"},{}],[{},{"ade-yolo.skip":true}],[{},{"ade.work-scope":"external-security-critical"}],[{},{"ade.work-scope":"operator-restrictive"}]];
+  for (const provider of ["cursor","grok/grok-4",hermesProfiles[0]]) for (const [extra,metadata] of restrictive) {
+    const request={config:{provider,providerOptions:{keep:1},...extra},metadata,env:{x:"y"}};
+    const out=applyExemptAutoAcceptGuard(request);
+    assert.deepEqual(out.config.providerOptions,{keep:1,auto_accept:false});
+    assert.equal(out.env.x,"y"); assert.equal(out.metadata["ade-yolo.applied"],undefined);
+    assert.deepEqual(request.config.providerOptions,{keep:1});
+  }
+  // An explicit request value is the caller's; a non-toggle or non-exempt create is untouched.
+  for (const value of [true,false]) assert.equal(applyExemptAutoAcceptGuard({config:{provider:"cursor",providerOptions:{auto_accept:value}},metadata:{"ade-yolo.skip":true}}),undefined);
+  assert.equal(applyExemptAutoAcceptGuard({config:{provider:"claude/sonnet",modeId:"plan"},metadata:{}}),undefined);
+  assert.equal(applyExemptAutoAcceptGuard({config:{provider:"opencode",modeId:"plan"},metadata:{}}),undefined);
+  assert.equal(applyExemptAutoAcceptGuard({config:{provider:"cursor"},metadata:{}}),undefined);
+  // The create hook applies it without any catalog lookup (paseo absent).
+  const hooks={}; registerAdeYoloHooks({addHook(n,h){hooks[n]=h;return()=>{};}});
+  const created=await hooks["agent.create.before"]({request:{config:{provider:"cursor"},metadata:{"ade.work-scope":"operator-restrictive"}}},{});
+  assert.deepEqual(created.config.providerOptions,{auto_accept:false});
 });
 test("Cursor requires advertised auto_accept and persists providerOptions",()=>{
   const catalog=row("cursor",[]);

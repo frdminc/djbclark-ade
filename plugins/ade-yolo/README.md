@@ -56,6 +56,10 @@ Explicit `plan`, `read-only`, `dontAsk`, metadata `ade-yolo.skip: true`, or meta
 operator's restrictive request. These metadata are declarations by our caller,
 not conclusions inferred from external text. Trusted internal review does not
 implicitly set them.
+For a provider with an Auto Accept toggle (Cursor, grok, enrolled Hermes
+profiles), such a create also gets an explicit `providerOptions.auto_accept:
+false` unless the request set the key, so a host default `auto_accept: true`
+(docs/agent-modes.md A4) cannot override the restriction (2026-12-20).
 
 Installation is a separate live operation; this change does not install/enable:
 

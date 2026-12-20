@@ -30,24 +30,41 @@ unverified through that interface, even when its create hook requested auto_acce
 A4. **Auto Accept provider defaults (operator, 2026-12-20).** The `ade-yolo` create hook writes
 `providerOptions.auto_accept: true`, so the agent runs unattended. The new-agent form in the Paseo
 GUI shows a draft built before the hook runs, though. That draft reads the provider's `listControls`,
-and those include only the provider defaults from the host's `~/.paseo/config.json`. So a Cursor +
-Auto draft showed Auto Accept off, or hid it, while the agent it created auto-accepted.
+which carry only the provider defaults from the host's `~/.paseo/config.json`, plus the user's
+remembered toggles and a cached control list (about 5 minutes). So a Cursor + Auto draft showed Auto
+Accept off, or hid it, while the agent it created auto-accepted.
 - Verified on mac, 2026-12-20, Paseo 0.21.1 fork 13: the CLI and GUI creates had no permission
   card and saved `auto_accept: true`.
 - The fix is a provider default on every host except dann. Set `auto_accept: true` in
-  `agents.providers.<id>.options` for `cursor`, `grok`, `hermes` and `opencode`, merged into any
-  existing options record:
+  `agents.providers.<id>.options` for the providers with an Auto Accept toggle, `cursor` and
+  `grok`, merged into any existing options record:
 
   ```json
   { "agents": { "providers": { "cursor": { "options": { "auto_accept": true } } } } }
   ```
 
 - Apply it with an atomic edit that keeps a backup, then run `paseo daemon reload --json`.
-  `agents.providers` is a reloadable path, so no restart is needed.
+  `agents.providers` is a reloadable path, so no restart is needed. A draft opened before the
+  reload, or a remembered toggle, can still show the old value until the cache refreshes.
 - With the default in place, the draft shows Auto Accept on, and the launch is unattended even
   without the hook. The hook stays as the per-agent record and the readback stamp.
-- Applied 2026-12-20 on vps-hub (operator `/steps` pick "Cursor+Hermes+OpenCode"); mac and bigmac
-  were relayed to the mac lead.
+- **Restricted creates.** Paseo merges the default under the agent's own options when the session
+  starts, after the hook, so on its own it would also auto-accept the creates `ade-yolo` leaves
+  restricted (`ade-yolo.skip`, `ade.work-scope: external-security-critical|operator-restrictive`,
+  modes `plan`, `read-only`, `dontAsk`). The create hook therefore writes an explicit
+  `providerOptions.auto_accept: false` on such a create for a toggle provider (Cursor, grok,
+  enrolled Hermes profiles) unless the request set the key itself; the agent's own value wins over
+  the default. A caller can also pass `auto_accept: false` explicitly. An exempt agent created before
+  this guard and saved without the key takes the default when it is resumed.
+- **Not set for Hermes or OpenCode.** Plain `hermes` has no Auto Accept toggle: its unattended
+  route is the `full-access` mode, and it reads `auto_accept` only as an expiring legacy fallback,
+  so a default there would just bypass restrictions. OpenCode is retired. The operator's `/steps`
+  pick ("Cursor+Hermes+OpenCode") named both; they were dropped on 2026-12-20 after the adversary
+  review of PR 1789, which leaves every live toggle provider covered. grok already had the default
+  on every host, so the pick did not need to name it.
+- Applied 2026-12-20 on vps-hub, mac and bigmac (the mac lead did the two Macs); each host now
+  sets the default for `cursor` and `grok` only. On mac, the draft for Cursor + Auto showed Auto
+  Accept on after the reload.
 
 # B. Commands and effects
 
