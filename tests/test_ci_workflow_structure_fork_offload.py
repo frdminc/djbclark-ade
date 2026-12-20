@@ -96,10 +96,11 @@ def test_tests_jobs_share_the_opt_in_verifier():
     assert "github.event.pull_request.head.repo.full_name == github.repository" in workflow["env"]["FORK_CI_VERIFY"]
     assert "secrets." not in (WORKFLOWS / "test.yml").read_text()
     jobs = workflow["jobs"]
-    linux_compare, checkout, fragments, linux_verifier, *linux_native = jobs["pytest-linux"]["steps"]
+    linux_compare, linux_verifier, checkout, fragments, *linux_native = jobs["pytest-linux"]["steps"]
     context_compare, context_verifier, *context_native = jobs["context-policy"]["steps"]
     assert (linux_compare, linux_verifier) == (context_compare, context_verifier)
     assert checkout["uses"].startswith("actions/checkout@")
+    assert checkout["with"]["fetch-depth"] == "${{ steps.ci_trees.outputs.match == 'true' && 1 || 0 }}"
     assert fragments["name"] == "Validate changelog fragments"
     assert "if" not in checkout and "if" not in fragments
     for name, compare, verifier, native in (

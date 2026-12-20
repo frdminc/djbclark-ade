@@ -111,16 +111,6 @@ jobs:
           if [[ -n "$merge_tree" && "$merge_tree" == "$head_tree" ]]; then
             echo "match=true" >> "$GITHUB_OUTPUT"
           fi
-      # Local suite selection needs full history. Fork-backed checks need
-      # only the current tree to validate changelog fragments.
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          fetch-depth: ${{ steps.ci_trees.outputs.match == 'true' && 1 || 0 }}
-          persist-credentials: false
-
-      - name: Validate changelog fragments
-        run: python3 bin/changelog-fold --check
       - &verify-fork-ci
         name: Verify fork CI
         if: steps.ci_trees.outputs.match == 'true'
@@ -160,6 +150,16 @@ jobs:
             exit 1
           fi
           echo "fork CI passed: https://github.com/$FORK_CI_REPO/actions/runs/$id"
+      # Local suite selection needs full history. Fork-backed checks need
+      # only the current tree to validate changelog fragments.
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: ${{ steps.ci_trees.outputs.match == 'true' && 1 || 0 }}
+          persist-credentials: false
+
+      - name: Validate changelog fragments
+        run: python3 bin/changelog-fold --check
       - name: Check Paseo plugin manifest
         if: steps.ci_trees.outputs.match != 'true'
         run: bin/ade-paseo-plugins check --manifest config/paseo-plugins.toml
