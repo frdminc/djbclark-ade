@@ -33,16 +33,20 @@ jobs:
           ASKPASS
           chmod 700 "$askpass"
           trap 'rm -f -- "$askpass"' EXIT
+          exact_tip() {
+            git ls-remote --refs "$1" "$GITHUB_REF" |
+              awk -v ref="$GITHUB_REF" '$2 == ref {print $1}'
+          }
           # Read the lease first. If a newer mirror wins before our push,
           # reread both refs and abandon this event if it is now obsolete.
           for attempt in 1 2 3; do
-            current=$(git ls-remote --refs "$fork" "$GITHUB_REF")
-            upstream_tip=$(git ls-remote --refs "$upstream" "$GITHUB_REF")
-            if [[ "${upstream_tip%%$'\t'*}" != "$GITHUB_SHA" ]]; then
+            current=$(exact_tip "$fork")
+            upstream_tip=$(exact_tip "$upstream")
+            if [[ "$upstream_tip" != "$GITHUB_SHA" ]]; then
               echo 'Branch moved or was removed before mirroring'
               exit 0
             fi
-            if GIT_ASKPASS="$askpass" git push --force-with-lease="$GITHUB_REF:${current%%$'\t'*}" \
+            if GIT_ASKPASS="$askpass" git push --force-with-lease="$GITHUB_REF:$current" \
                 https://x-access-token@github.com/danjcla/djbclark-ade.git "$GITHUB_SHA:$GITHUB_REF"; then
               exit 0
             fi

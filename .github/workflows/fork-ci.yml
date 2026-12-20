@@ -1,0 +1,149 @@
+name: Fork CI
+
+on:
+  push:
+    branches: ['**']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-tests-${{ github.ref }}-${{ github.sha }}
+
+# Keep the suite commands and setup aligned with test.yml. The fork always
+# runs the full suite and uses distinct names from upstream required checks.
+jobs:
+  fork-pytest-linux:
+    if: github.repository_owner == 'danjcla' && github.repository == 'danjcla/djbclark-ade' && !github.event.deleted
+    runs-on: ubuntu-latest
+    # Match the Linux suite timeout in test.yml.
+    timeout-minutes: 75
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate changelog fragments
+        run: python3 bin/changelog-fold --check
+      - name: Check Paseo plugin manifest
+        run: bin/ade-paseo-plugins check --manifest config/paseo-plugins.toml
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+
+      # On Linux the tools exist under their plain names (GNU sed, grep, find and gawk; on
+      # ubuntu-26.04 the coreutils are Rust uutils, not GNU), but the repo's scripts
+      # and the tests' fake agents call the g-prefixed names the Mac needs. Make one
+      # g-prefixed wrapper script per tool that exists, in a directory put on PATH. A wrapper,
+      # not a symlink: ubuntu-26.04's coreutils are Rust uutils multicall binaries that refuse
+      # to run under another name ("Requested utility `gtr` does not match executable name").
+      - name: Create the g-prefixed GNU tool wrappers
+        run: |
+          set -eu
+          # Ubuntu's default awk is mawk; the scripts want real GNU awk.
+          if ! command -v gawk >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq gawk
+          fi
+          bindir="$HOME/.local/bin"
+          mkdir -p "$bindir"
+          for tool in sed grep head wc date awk find xargs mktemp stat realpath timeout tail cut sort tr; do
+            target="$(command -v "$tool" 2>/dev/null || true)"
+            if [ -z "$target" ]; then
+              echo "skip g$tool: no $tool on PATH"
+              continue
+            fi
+            if [ "$tool" = awk ] && command -v gawk >/dev/null 2>&1; then
+              continue  # gawk is already a real GNU awk under its own name
+            fi
+            # The path is written unquoted into the wrapper: refuse anything a shell would split or expand,
+            # including a non-absolute result (a relative PATH entry, a function or a builtin).
+            case "$target" in
+              [!/]*|*[!A-Za-z0-9/._+-]*) echo "refusing $tool target that is not a plain absolute path: $target" >&2; exit 1 ;;
+            esac
+            printf '#!/bin/sh\nexec %s "$@"\n' "$target" > "$bindir/g$tool"
+            chmod +x "$bindir/g$tool"
+            echo "g$tool -> $target"
+          done
+          echo "$bindir" >> "$GITHUB_PATH"
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+
+      # actions/setup-node installs under /opt/hostedtoolcache (0777 on GitHub-hosted
+      # ubuntu-latest runners) and Debian/Ubuntu /usr/local/bin is 2775 root:staff,
+      # both of which bin/ade_sign.py's fail-closed ancestor check intentionally rejects.
+      # Install the verified Node 24 binary into root-owned /usr/bin/node (0755 under
+      # 0755 /usr/bin) so resolve_trusted_node() succeeds without relaxing directory checks.
+      - name: Expose trusted Node 24 binary for signing tests
+        run: |
+          set -eu
+          node_src="$(command -v node)"
+          sudo install -m 0755 -o root -g root "$node_src" /usr/bin/node
+          /usr/bin/node -p "process.versions.node"
+          /usr/bin/node --test lib/ade-sign/test/ade_sign.test.js
+          python3 -c 'import sys; sys.path.insert(0, "bin"); import ade_sign; print("trusted node:", ade_sign.resolve_trusted_node())'
+
+      - name: Prepare CI-only CJS fixture compiler
+        timeout-minutes: 10
+        # Preserve the existing ephemeral compiler fixture on both runners.
+        run: npm install --prefix "$RUNNER_TEMP/ade-cjs-fixture" --no-audit --no-fund esbuild # zizmor: ignore[adhoc-packages]
+
+      - name: Run the test suite
+        env:
+          ADE_CI_ESBUILD: ${{ runner.temp }}/ade-cjs-fixture/node_modules/.bin/esbuild
+        run: uv run --with pytest --with pyyaml python -m pytest tests/ -q
+
+  fork-context-policy:
+    if: github.repository_owner == 'danjcla' && github.repository == 'danjcla/djbclark-ade' && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+      - name: Go policy, native compaction and Claude nudges
+        run: >-
+          uv run --with pytest --with pyyaml
+          python -m pytest tests/test_go_model_policy.py tests/test_go_context_plugin.py
+          claude/hooks/handoff-tools/tests/test_context_size_nudge.py
+          tests/test_instruction_lint.py -q
+      - name: Instruction-file lint (errors block, warnings report)
+        run: uv run python bin/instruction-lint --root .
+      - name: Correctness lint (bin/ade-lint, docs/lint-gate.md; zero-findings baseline)
+        # Keep the local-action syntax supported by actionlint (docs/lint-gate.md).
+        uses: ./.github/actions/ade-lint # zizmor: ignore[self-repository]
+        with:
+          repo: ${{ github.workspace }}
+      - name: Roster generation succeeds (stored rows are published separately)
+        run: python3 bin/ade-roster > /dev/null
+
+      # docs/queue.md is generated from docs/queue.d/ (docs/parallel-dev.md section III). This runs here, not only in
+      # pytest-linux, because a docs-only diff short-circuits that job.
+      - name: Queue fragments are valid and docs/queue.md is what they render
+        run: python3 bin/ade-queue build --check
+
+      # S6 (2026-11-12): the hardening policy is valid on every change, and the
+      # observe-only drift report is printed for the operator. Read-only: no
+      # gh calls, no renewal, no canary (the corpus is never committed).
+      - name: Hardening policy check (observe-only, local)
+        run: |
+          set -eu
+          bin/ade-harden check --root .
+          bin/ade-harden observe --local --json --root . > harden-observe.json
+          python3 - <<'PY'
+          import json, sys
+          report = json.load(open("harden-observe.json"))
+          assert report["writes"] is False and report["auto_reapply"] is False, report
+          bad = [f for f in report["findings"] if f["status"] in {"drift", "missing", "uncovered", "error"}]
+          print(f"harden-check local: {len(report['findings'])} findings, {len(bad)} actionable")
+          if bad:
+              for f in bad:
+                  print(f"  {f['status']}: {f['target']} {f['setting']}", file=sys.stderr)
+              sys.exit(1)
+          PY

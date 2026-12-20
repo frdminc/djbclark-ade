@@ -1,10 +1,12 @@
 # Fork CI offload
 
+Snapshot 2026-12-20.
+
 ## Design
 
 GitHub Free allows 20 concurrent standard hosted jobs. The upstream
 `frdminc` repositories share the organization's pool. Push workflows
-in a public fork owned by `danjcla` use that account's pool. A pull request
+of a public upstream in a public fork owned by `danjcla` use that account's pool. A pull request
 against `frdminc` still uses the upstream pool. [GitHub Actions limits](https://docs.github.com/en/actions/reference/limits),
 [CI usage baseline](ci-usage.md).
 
@@ -20,12 +22,13 @@ Set upstream repository variable `ADE_FORK_CI=on` to opt in. Unset or
    checked-out code and ignores tags and deletions. A stale event exits
    once the upstream branch tip has moved. The explicit Git lease prevents
    overwriting a concurrent fork update based on stale observations.
-2. On fork pushes, `test.yml` runs the full Linux suite and context-policy
-   at that SHA. Fork pushes bypass the event-specific suite selector and
-   the optional shadow mode. Applying the upstream low-risk push selector
-   here could incorrectly give credit for tests that never ran. With offload
-   enabled, the master push tests run in the fork. Upstream scheduled and
-   manual dispatches and outside-fork PRs keep using upstream runners.
+2. On fork pushes, `fork-ci.yml` runs `fork-pytest-linux` and
+   `fork-context-policy` at that SHA. The fork always runs the full suite.
+   The upstream Tests workflow keeps its original triggers, including
+   master-only pushes. Outside-fork PRs and upstream pushes, schedules
+   and manual dispatches keep their existing upstream test paths. The
+   push-triggered fork workflow uses distinct job names so its checks
+   cannot satisfy the upstream ruleset.
 3. For an eligible same-repository PR, the upstream jobs compare the
    synthetic merge commit's tree with the PR head's tree, fetching only
    commit metadata. A difference or an unavailable comparison selects the
@@ -33,8 +36,9 @@ Set upstream repository variable `ADE_FORK_CI=on` to opt in. Unset or
    testing. On a match, both jobs use the same fail-closed verifier.
    It checks the newest matching GitHub Actions run in the public fork,
    requiring the exact head SHA and branch, repository and head repository,
-   `.github/workflows/test.yml`, and a `push` event. The run must be completed
-   successfully and both required jobs must have succeeded. Each verifier
+   `.github/workflows/fork-ci.yml`, and a `push` event. The run must be completed
+   successfully with exactly the two expected jobs. Both must have succeeded
+   in runner group `GitHub Actions` (ID 0). Each verifier
    makes at most two bounded API requests and exits with a fork run URL or
    the workflow URL when evidence is unavailable.
 4. The lead runs `bin/gh-pr-wait fork-ci PR_NUMBER --wait 120` in the
@@ -43,8 +47,8 @@ Set upstream repository variable `ADE_FORK_CI=on` to opt in. Unset or
    passes, it requests `gh run rerun --failed` only if all upstream failures
    came from the verifier step on that PR's current head. Exit 0 means the
    retry was requested or Tests already passed, exit 1 means evidence or
-   the upstream run is still pending, and exit 2 means investigation is
-   needed. A failed fork run needs diagnosis and a new push or a successful
+   the upstream run is still pending or REST quota is low, and exit 2 means
+   investigation is needed. A failed fork run needs diagnosis and a new push or a successful
    fork retry before re-invoking the helper. The host uses its existing
    authenticated `gh` identity with upstream write access. There is no
    callback credential in the fork. [GitHub workflow reruns](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs),
@@ -60,7 +64,14 @@ Review workflow changes as part of the PR. The merge-tree comparison
 preserves the original integration check when the base adds different files.
 The verifier trusts GitHub's public Actions API and accepts successful job
 conclusions only inside the selected successful run. API errors, unavailable
-evidence, wrong origins and skipped jobs fail the verifier.
+evidence, wrong origins, skipped jobs and missing runner metadata fail the
+verifier. Protect the `danjcla` account with 2FA, keep sole operator
+control of the fork and configure no self-hosted runners. Keep the fork
+public under the pinned full name and retain the account login. Disable
+offload before renaming, transferring or deleting either identity. Confirm
+ownership and hosted runner metadata in the canary before relying on its
+results.
+[GitHub workflow jobs API](https://docs.github.com/en/rest/actions/workflow-jobs).
 
 The mirror workflow executes the pushed workflow definition with access to
 an upstream repository secret. Anyone who can push workflow changes to an
@@ -76,12 +87,15 @@ credentials. The mirror has an empty default-token permission set.
 ## Operator setup
 
 1. Create the public `danjcla/djbclark-ade` fork and enable GitHub Actions.
-   Use it exclusively for CI mirror branches. Check that fork branch
+   Use it exclusively for CI mirror branches. Disable inherited workflows
+   in the fork except Fork CI to avoid duplicate work from other push
+   triggers. Confirm that both Fork CI jobs use standard GitHub-hosted
+   runners. Check that fork branch
    protection permits the mirror to update rewritten branches with a lease.
 2. Store the fork-scoped credential as `ADE_CI_MIRROR_TOKEN` in the upstream
    repository. Confirm a token-authenticated push triggers Actions.
    [GitHub token trigger behavior](https://docs.github.com/en/actions/concepts/security/github_token).
-3. Confirm the mirror and Tests workflows are on the branches being pushed.
+3. Confirm the mirror, Tests and Fork CI workflows are on the branches being pushed.
    Set `ADE_FORK_CI=on` for the upstream repository when ready for a pilot.
    Open an upstream-owned canary branch from the current base and push a
    fresh commit. Confirm the same branch and SHA appear in the fork, the

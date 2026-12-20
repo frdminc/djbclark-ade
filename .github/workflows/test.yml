@@ -2,7 +2,7 @@ name: Tests
 
 on:
   push:
-    branches: ['**']
+    branches: [master]
   pull_request:
   schedule:
     - cron: "17 */6 * * *"
@@ -20,17 +20,17 @@ on:
 permissions:
   contents: read
 
-# A pull request keeps its newest Tests run. Pushes group by ref and commit
-# so branches sharing a commit each keep their own evidence. Scheduled runs
+# A pull request keeps its newest Tests run. Master pushes group by commit so
+# a later low-risk push cannot replace a pending high-risk run. Scheduled runs
 # and manual dispatches each have their own group.
 concurrency:
-  group: tests-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || (github.event_name == 'push' && format('push-{0}-{1}', github.ref, github.sha) || format('{0}-{1}', github.event_name, github.run_id)) }}
+  group: tests-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || (github.event_name == 'push' && format('push-{0}', github.sha) || format('{0}-{1}', github.event_name, github.run_id)) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   FORK_CI_VERIFY: ${{ github.repository == 'frdminc/djbclark-ade' && vars.ADE_FORK_CI == 'on' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
   FORK_CI_REPO: danjcla/djbclark-ade
-  FORK_CI_WORKFLOW: test.yml
+  FORK_CI_WORKFLOW: fork-ci.yml
 
 jobs:
   pytest:
@@ -78,11 +78,7 @@ jobs:
         run: uv run --with pytest --with pyyaml python -m pytest tests/ -q
 
   pytest-linux:
-    if: >-
-      ${{ github.event.inputs.context_only != 'true' && (github.event_name != 'push'
-      || github.repository == 'danjcla/djbclark-ade'
-      || (github.ref == 'refs/heads/master'
-        && (github.repository != 'frdminc/djbclark-ade' || vars.ADE_FORK_CI != 'on'))) }}
+    if: ${{ github.event.inputs.context_only != 'true' }}
     runs-on: ubuntu-latest
     # 2026-12-07: the 21k-test suite passed in 44m41s on one runner. Other
     # runners reached 99–100% before the 45-minute job cap canceled them.
@@ -145,8 +141,11 @@ jobs:
           id=$(jq -r '.id' <<< "$run")
           if ! jq -e '.status == "completed" and .conclusion == "success"' <<< "$run" >/dev/null ||
             ! lookup "$api/runs/$id/jobs?per_page=100" |
-              jq -e '[.jobs[] | select(.conclusion == "success") | .name]
-                | index("pytest-linux") != null and index("context-policy") != null' >/dev/null; then
+              jq -e '
+                .total_count == 2 and
+                ([.jobs[] | .name] | sort) == ["fork-context-policy", "fork-pytest-linux"] and
+                all(.jobs[]; .conclusion == "success" and
+                  .runner_group_name == "GitHub Actions" and .runner_group_id == 0)' >/dev/null; then
             echo "fork CI pending/failed: https://github.com/$FORK_CI_REPO/actions/runs/$id" >&2
             exit 1
           fi
@@ -176,7 +175,6 @@ jobs:
         if: steps.ci_trees.outputs.match != 'true'
         id: suite
         env:
-          FORK_PUSH: ${{ github.repository == env.FORK_CI_REPO && github.event_name == 'push' }}
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           BEFORE_SHA: ${{ github.event.before }}
@@ -185,11 +183,7 @@ jobs:
           set -eu
           chmod +x .github/scripts/pytest-suite-needed.sh
           base=""
-          if [ "$FORK_PUSH" = "true" ]; then
-            echo "suite=needed reason=fork-push" | tee -a "$GITHUB_STEP_SUMMARY"
-            echo "needed=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          elif [ "$EVENT_NAME" = "pull_request" ]; then
+          if [ "$EVENT_NAME" = "pull_request" ]; then
             base="$PR_BASE_SHA"
           elif [ "$EVENT_NAME" = "push" ] && [ -n "${BEFORE_SHA:-}" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
             # Only a successful diff with no high-risk changes can skip the suite.
@@ -224,7 +218,7 @@ jobs:
           fi
 
       - name: Set up uv
-        if: ${{ steps.ci_trees.outputs.match != 'true' && (steps.suite.outputs.needed == 'true') }}
+        if: steps.suite.outputs.needed == 'true'
         uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
 
       # On Linux the tools exist under their plain names (GNU sed, grep, find and gawk; on
@@ -234,7 +228,7 @@ jobs:
       # not a symlink: ubuntu-26.04's coreutils are Rust uutils multicall binaries that refuse
       # to run under another name ("Requested utility `gtr` does not match executable name").
       - name: Create the g-prefixed GNU tool wrappers
-        if: ${{ steps.ci_trees.outputs.match != 'true' && (steps.suite.outputs.needed == 'true') }}
+        if: steps.suite.outputs.needed == 'true'
         run: |
           set -eu
           # Ubuntu's default awk is mawk; the scripts want real GNU awk.
@@ -265,7 +259,7 @@ jobs:
           echo "$bindir" >> "$GITHUB_PATH"
 
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
-        if: ${{ steps.ci_trees.outputs.match != 'true' && (steps.suite.outputs.needed == 'true') }}
+        if: steps.suite.outputs.needed == 'true'
         with:
           node-version: 24
 
@@ -275,7 +269,7 @@ jobs:
       # Install the verified Node 24 binary into root-owned /usr/bin/node (0755 under
       # 0755 /usr/bin) so resolve_trusted_node() succeeds without relaxing directory checks.
       - name: Expose trusted Node 24 binary for signing tests
-        if: ${{ steps.ci_trees.outputs.match != 'true' && (steps.suite.outputs.needed == 'true') }}
+        if: steps.suite.outputs.needed == 'true'
         run: |
           set -eu
           node_src="$(command -v node)"
@@ -285,17 +279,17 @@ jobs:
           python3 -c 'import sys; sys.path.insert(0, "bin"); import ade_sign; print("trusted node:", ade_sign.resolve_trusted_node())'
 
       - name: Prepare CI-only CJS fixture compiler
-        if: ${{ steps.ci_trees.outputs.match != 'true' && (steps.suite.outputs.needed == 'true') }}
+        if: steps.suite.outputs.needed == 'true'
         timeout-minutes: 10
         # Preserve the existing ephemeral compiler fixture on both runners.
         run: npm install --prefix "$RUNNER_TEMP/ade-cjs-fixture" --no-audit --no-fund esbuild # zizmor: ignore[adhoc-packages]
 
       - name: Run the test suite
         id: full_suite
-        if: ${{ steps.ci_trees.outputs.match != 'true' && (steps.suite.outputs.needed == 'true') }}
+        if: steps.suite.outputs.needed == 'true'
         env:
           ADE_CI_ESBUILD: ${{ runner.temp }}/ade-cjs-fixture/node_modules/.bin/esbuild
-          ADE_SHADOW_ENABLED: ${{ (github.repository != env.FORK_CI_REPO && vars.ADE_CI_SHADOW_ENABLED) || '' }}
+          ADE_SHADOW_ENABLED: ${{ vars.ADE_CI_SHADOW_ENABLED }}
           ADE_SHADOW_SELECTOR_VERSION: ${{ vars.ADE_CI_SHADOW_SELECTOR_VERSION }}
           ADE_SHADOW_PR_HEAD: ${{ github.event.pull_request.head.sha }}
           ADE_SHADOW_PR_BASE: ${{ github.event.pull_request.base.sha }}
@@ -308,10 +302,10 @@ jobs:
           exec uv run --with pytest --with pyyaml python -m pytest tests/ -q
 
       - name: Record optional shadow comparison (never selects tests)
-        if: ${{ steps.ci_trees.outputs.match != 'true' && (!cancelled() && github.repository != env.FORK_CI_REPO && vars.ADE_CI_SHADOW_ENABLED == 'true' && steps.suite.outputs.needed == 'true' && (steps.full_suite.outcome == 'success' || steps.full_suite.outcome == 'failure')) }}
+        if: ${{ !cancelled() && vars.ADE_CI_SHADOW_ENABLED == 'true' && steps.suite.outputs.needed == 'true' && (steps.full_suite.outcome == 'success' || steps.full_suite.outcome == 'failure') }}
         continue-on-error: true
         env:
-          ADE_SHADOW_ENABLED: ${{ (github.repository != env.FORK_CI_REPO && vars.ADE_CI_SHADOW_ENABLED) || '' }}
+          ADE_SHADOW_ENABLED: ${{ vars.ADE_CI_SHADOW_ENABLED }}
           ADE_SHADOW_SELECTOR_VERSION: ${{ vars.ADE_CI_SHADOW_SELECTOR_VERSION }}
           ADE_SHADOW_PR_HEAD: ${{ github.event.pull_request.head.sha }}
           ADE_SHADOW_PR_BASE: ${{ github.event.pull_request.base.sha }}
@@ -327,11 +321,6 @@ jobs:
           echo "pytest-linux short-circuit: see the suite decision above. context-policy runs independently."
 
   context-policy:
-    if: >-
-      ${{ (github.event_name != 'push'
-      || github.repository == 'danjcla/djbclark-ade'
-      || (github.ref == 'refs/heads/master'
-        && (github.repository != 'frdminc/djbclark-ade' || vars.ADE_FORK_CI != 'on'))) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

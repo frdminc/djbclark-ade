@@ -10,7 +10,9 @@ import time
 
 UPSTREAM = "frdminc/djbclark-ade"
 FORK = "danjcla/djbclark-ade"
-WORKFLOW = "test.yml"
+UPSTREAM_WORKFLOW = "test.yml"
+FORK_WORKFLOW = "fork-ci.yml"
+FORK_JOBS = {"fork-pytest-linux", "fork-context-policy"}
 REQUIRED = {"pytest-linux", "context-policy"}
 PENDING, FAILED, DONE = 1, 2, 0
 
@@ -27,15 +29,16 @@ def api(endpoint: str, **query):
 
 
 def latest_run(repo, sha, branch, event, pr=None):
+    workflow = FORK_WORKFLOW if repo == FORK else UPSTREAM_WORKFLOW
     rows = api(
-        f"repos/{repo}/actions/workflows/{WORKFLOW}/runs",
+        f"repos/{repo}/actions/workflows/{workflow}/runs",
         head_sha=sha, branch=branch, event=event, per_page=20,
     )["workflow_runs"]
     return max((
         row for row in rows
         if row["head_sha"] == sha
         and row["head_branch"] == branch
-        and row["path"] == f".github/workflows/{WORKFLOW}"
+        and row["path"] == f".github/workflows/{workflow}"
         and row["event"] == event
         and row["repository"]["full_name"] == repo
         and (row["head_repository"] or {}).get("full_name") == repo
@@ -44,7 +47,23 @@ def latest_run(repo, sha, branch, event, pr=None):
 
 
 def jobs(repo, run):
-    return api(f"repos/{repo}/actions/runs/{run['id']}/jobs", per_page=100)["jobs"]
+    result = api(f"repos/{repo}/actions/runs/{run['id']}/jobs", per_page=100)
+    if result["total_count"] != len(result["jobs"]):
+        raise ValueError("incomplete workflow jobs page")
+    return result["jobs"]
+
+
+def successful_fork_jobs(rows):
+    return (
+        len(rows) == len(FORK_JOBS)
+        and {row["name"] for row in rows} == FORK_JOBS
+        and all(
+            row["conclusion"] == "success"
+            and row.get("runner_group_name") == "GitHub Actions"
+            and row.get("runner_group_id") == 0
+            for row in rows
+        )
+    )
 
 
 def failed_verifiers(rows):
@@ -86,9 +105,7 @@ def reconcile(pr, head):
     if not fork or fork["status"] != "completed":
         return PENDING
     fork_url = f"https://github.com/{FORK}/actions/runs/{fork['id']}"
-    if fork["conclusion"] != "success" or not REQUIRED <= {
-        row["name"] for row in jobs(FORK, fork) if row["conclusion"] == "success"
-    }:
+    if fork["conclusion"] != "success" or not successful_fork_jobs(jobs(FORK, fork)):
         print(f"Fork CI failed: {fork_url}", file=sys.stderr)
         return FAILED
 
@@ -112,6 +129,9 @@ def main(argv):
     deadline = time.monotonic() + 60 * args.wait
     try:
         while True:
+            if api("rate_limit")["resources"]["core"]["remaining"] < 500:
+                print("GitHub REST quota below 500; retry after reset", file=sys.stderr)
+                return PENDING
             head = current_head(args.pr)
             if head is None:
                 print("PR closed or outside the upstream repository", file=sys.stderr)

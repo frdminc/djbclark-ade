@@ -35,24 +35,56 @@ def test_mirror_is_default_off_and_passes_only_the_event_sha_and_ref():
     assert "--force-with-lease=" in step["run"]
 
 
-def test_tests_jobs_keep_the_required_names_and_share_the_verifier():
+def test_upstream_tests_triggers_match_master():
+    # Keep this baseline in sync with intentional changes to master's Tests
+    # workflow. A branch push must never add required checks to a PR head.
+    assert load("test.yml")["on"] == {
+        "push": {"branches": ["master"]},
+        "pull_request": None,
+        "schedule": [{"cron": "17 */6 * * *"}],
+        "workflow_dispatch": {"inputs": {
+            "context_only": {
+                "description": "Run only the focused context and Go cost checks",
+                "type": "boolean", "default": False,
+            },
+            "macos": {
+                "description": "Also run the suite on the macOS runner (off by default; on request only; ignored when context_only is set)",
+                "type": "boolean", "default": False,
+            },
+        }},
+    }
+
+
+def test_fork_job_names_cannot_satisfy_upstream_gate():
+    workflow = load("fork-ci.yml")
+    assert workflow["on"] == {"push": {"branches": ["**"]}}
+    assert set(workflow["jobs"]) == {"fork-pytest-linux", "fork-context-policy"}
+    for key, job in workflow["jobs"].items():
+        assert job.get("name", key) not in {"pytest-linux", "context-policy", "adversary-marker"}
+        assert "github.repository_owner == 'danjcla'" in job["if"]
+        assert job["runs-on"] == "ubuntu-latest"
+
+
+def test_tests_jobs_share_the_opt_in_verifier():
     workflow = load("test.yml")
-    assert workflow["on"]["push"] == {"branches": ["**"]}
+    assert workflow["env"]["FORK_CI_WORKFLOW"] == "fork-ci.yml"
     assert "vars.ADE_FORK_CI == 'on'" in workflow["env"]["FORK_CI_VERIFY"]
+    assert "github.event_name == 'pull_request'" in workflow["env"]["FORK_CI_VERIFY"]
     assert "github.event.pull_request.head.repo.full_name == github.repository" in workflow["env"]["FORK_CI_VERIFY"]
     assert "secrets." not in (WORKFLOWS / "test.yml").read_text()
     jobs = workflow["jobs"]
     assert jobs["pytest-linux"]["steps"][:2] == jobs["context-policy"]["steps"][:2]
     for name in ("pytest-linux", "context-policy"):
-        job = jobs[name]
-        assert "github.repository == 'danjcla/djbclark-ade'" in job["if"]
-        assert "vars.ADE_FORK_CI != 'on'" in job["if"]
-        compare, verifier, *native = job["steps"]
+        compare, verifier, *native = jobs[name]["steps"]
         assert compare["if"] == "env.FORK_CI_VERIFY == 'true'"
         assert verifier["if"] == "steps.ci_trees.outputs.match == 'true'"
         assert verifier["env"]["HEAD_SHA"] == "${{ github.event.pull_request.head.sha }}"
-        assert all("steps.ci_trees.outputs.match != 'true'" in step["if"] for step in native)
-    for job in jobs.values():
+        assert all(
+            "steps.ci_trees.outputs.match != 'true'" in step["if"]
+            or (name == "pytest-linux" and "steps.suite.outputs.needed == 'true'" in step["if"])
+            for step in native
+        )
+    for job in [*jobs.values(), *load("fork-ci.yml")["jobs"].values()]:
         for step in job["steps"]:
             uses = step.get("uses", "")
             if uses.startswith("actions/checkout@"):
@@ -61,16 +93,31 @@ def test_tests_jobs_keep_the_required_names_and_share_the_verifier():
                 assert re.fullmatch(r".+@[0-9a-f]{40}", uses)
 
 
+def test_fork_runs_the_same_native_commands():
+    fork = load("fork-ci.yml")["jobs"]
+    upstream = load("test.yml")["jobs"]
+    assert [step.get("run") for step in fork["fork-context-policy"]["steps"]] == [
+        step.get("run") for step in upstream["context-policy"]["steps"][2:]
+    ]
+    native = {step.get("name", step.get("uses")): step.get("run") for step in upstream["pytest-linux"]["steps"]}
+    for step in fork["fork-pytest-linux"]["steps"]:
+        if step.get("name") == "Run the test suite":
+            assert step["run"] in native["Run the test suite"]
+        else:
+            assert step.get("run") == native[step.get("name", step.get("uses"))]
+
+
 @pytest.mark.skipif(not shutil.which("jq"), reason="verifier runs with runner jq")
 @pytest.mark.parametrize("scenario", ["success", "wrong-sha", "wrong-path", "wrong-repo",
-                                     "wrong-event", "pending", "skipped-job", "api-error"])
+                                     "wrong-event", "pending", "skipped-job", "api-error",
+                                     "self-hosted", "missing-group", "partial-jobs"])
 def test_verify_step_requires_exact_successful_fork_run(scenario, tmp_path):
     workflow = load("test.yml")
     step = workflow["jobs"]["pytest-linux"]["steps"][1]
     repo = workflow["env"]["FORK_CI_REPO"]
     sha = "a" * 40
     run = {
-        "id": 123, "head_sha": sha, "path": ".github/workflows/test.yml",
+        "id": 123, "head_sha": sha, "path": ".github/workflows/fork-ci.yml",
         "head_branch": "cloud/topic", "event": "push", "status": "completed",
         "conclusion": "success", "head_repository": {"full_name": repo},
         "repository": {"full_name": repo},
@@ -88,22 +135,28 @@ if [ "$SCENARIO" = api-error ]; then
     exit 22
 fi
 case "$*" in
-    *'/workflows/test.yml/runs'*) printf '%s\n' "$RUNS" ;;
+    *'/workflows/fork-ci.yml/runs'*) printf '%s\n' "$RUNS" ;;
     *'/runs/123/jobs'*) printf '%s\n' "$JOBS" ;;
     *) exit 1 ;;
 esac
 """)
     fake_curl.chmod(0o700)
+    jobs = [
+        {"name": name, "conclusion": "success", "runner_group_name": "GitHub Actions", "runner_group_id": 0}
+        for name in ("fork-pytest-linux", "fork-context-policy")
+    ]
+    if scenario == "skipped-job":
+        jobs[0]["conclusion"] = "skipped"
+    elif scenario == "self-hosted":
+        jobs[0]["runner_group_id"] = 1
+    elif scenario == "missing-group":
+        jobs[0].pop("runner_group_name")
     env = os.environ | {
         "PATH": f"{tmp_path}:{os.environ['PATH']}", "SCENARIO": scenario,
-        "FORK_CI_REPO": repo, "FORK_CI_WORKFLOW": "test.yml",
+        "FORK_CI_REPO": repo, "FORK_CI_WORKFLOW": "fork-ci.yml",
         "HEAD_SHA": sha, "HEAD_BRANCH": "cloud/topic",
         "RUNS": json.dumps({"workflow_runs": [run | mismatches.get(scenario, {})]}),
-        "JOBS": json.dumps({"jobs": [
-            {"name": "pytest-linux", "conclusion": "success"},
-            {"name": "context-policy",
-             "conclusion": "skipped" if scenario == "skipped-job" else "success"},
-        ]}),
+        "JOBS": json.dumps({"total_count": 101 if scenario == "partial-jobs" else 2, "jobs": jobs}),
     }
     result = subprocess.run(["bash", "-c", step["run"]], env=env, capture_output=True,
                             text=True, timeout=10)
