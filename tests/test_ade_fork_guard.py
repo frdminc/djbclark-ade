@@ -236,7 +236,9 @@ def test_is_fork_pi_extension_blocks_paseo_npm_cli() -> None:
     cat = ade_fork_guard.load_fork_catalog(FORKS_TOML)
     assert ade_fork_guard.is_fork_pi_extension("npm:@getpaseo/cli", cat)[0] is True
     assert ade_fork_guard.is_fork_pi_extension("npm:@getpaseo/cli@0.21.1", cat)[0] is True
-    assert ade_fork_guard.is_fork_pi_extension("npm:@netandreus/pi-cursor-provider@1.0.0", cat) == (False, "")
+    assert ade_fork_guard.is_fork_pi_extension("npm:@netandreus/pi-cursor-provider@1.0.0", cat)[0] is True
+    assert ade_fork_guard.is_fork_pi_extension("git:github.com/frdminc/pi-cursor-provider", cat)[0] is True
+    assert ade_fork_guard.is_fork_pi_extension("npm:pi-antigravity@1.0.0", cat) == (False, "")
 
 
 @pytest.mark.parametrize(

@@ -106,3 +106,15 @@ strategy = "merge"
 compatibility_group = "paseo-runtime"
 catalog_ids = ["paseo-plugin-better-paseo"]
 required_features = ["turn-reference-ids"]
+
+[[component]]
+id = "pi-cursor-provider"
+owner = "djbclark-ade"
+upstream = "https://github.com/netandreus/pi-cursor-provider"
+fork = "https://github.com/frdminc/pi-cursor-provider"
+channel = "branch:master"
+strategy = "merge"
+compatibility_group = "pi-runtime"
+catalog_ids = ["pi-cursor-provider"]
+npm_packages = ["@netandreus/pi-cursor-provider"]
+required_features = ["native-tool-cards", "pi-1x-system-prompt", "stdin-prompt-e2big"]
