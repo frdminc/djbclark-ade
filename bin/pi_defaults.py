@@ -177,10 +177,14 @@ def latch_from_snapshot(snapshot: dict, agent_id: str, *, dry_run: bool) -> dict
     if not isinstance(model, str) or not re.fullmatch(r"[^/\s]+/\S+", model):
         return result
     namespace = model.partition("/")[0].lower()
+    account_providers = (router.POLICY.get("routing") or {}).get("account_providers") or {}
     for account_service, primary in router.PI_ACCOUNT_POOLS.items():
         if namespace.startswith(primary + "-"):
             return result
         if namespace == primary:
+            providers = account_providers.get(account_service)
+            if not isinstance(providers, dict) or providers.get("primary") != primary:
+                return result
             service = account_service
             break
     else:

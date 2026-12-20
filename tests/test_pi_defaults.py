@@ -321,11 +321,46 @@ def test_latch_preserves_first_record_and_timestamp():
     assert router.pi_blocked_services() == {"anthropic"}
 
 
-@pytest.mark.parametrize(("namespace", "service"), [("clinepass", "clinepass"), ("opencode-go", "go")])
-def test_primary_pi_account_maps_to_its_service(namespace, service):
-    model = f"{namespace}/example"
-    snapshot = {"id": "worker", "provider": "pi", "status": "error", "model": model,
-                "lastError": '402 {"error":{"type":"billing_error","message":"Out of credits"}}'
-                             f' (stopReason=error, model={model})'}
-    result = defaults.latch_from_snapshot(snapshot, "worker", dry_run=True)
-    assert (result["outcome"], result["service"]) == ("would_latch", service)
+def _cap_snapshot(model):
+    return {"id": "worker", "provider": "pi", "status": "error", "model": model,
+            "lastError": '402 {"error":{"type":"billing_error","message":"Out of credits"}}'
+                         f' (stopReason=error, model={model})'}
+
+
+def test_bare_pi_account_maps_only_when_configured_as_primary():
+    # config/ade.toml binds clinepass's primary to "clinepass" and gives go no primary.
+    cline = defaults.latch_from_snapshot(_cap_snapshot("clinepass/example"), "worker", dry_run=True)
+    assert (cline["outcome"], cline["service"]) == ("would_latch", "clinepass")
+
+    bare_go = defaults.latch_from_snapshot(_cap_snapshot("opencode-go/example"), "worker", dry_run=True)
+    assert bare_go == {"schema_version": 1, "outcome": "unknown"}
+    assert not router.pi_block_state_path().exists()
+
+    # Non-dry-run must also leave the block state untouched when no primary is configured.
+    assert defaults.latch_from_snapshot(_cap_snapshot("opencode-go/example"), "worker", dry_run=False) == {
+        "schema_version": 1, "outcome": "unknown",
+    }
+    assert not router.pi_block_state_path().exists()
+
+
+@pytest.mark.parametrize(("service", "namespace", "providers", "expected"), [
+    ("go", "opencode-go", {"primary": "opencode-go"}, ("would_latch", "go")),
+    ("go", "OpenCode-Go", {"primary": "opencode-go"}, ("would_latch", "go")),
+    ("go", "opencode-go", {"primary": "opencode-go-djbclark"}, ("unknown", None)),
+    ("go", "opencode-go", {"djbclark": "opencode-go-djbclark"}, ("unknown", None)),
+    ("clinepass", "clinepass", {"t-e": "clinepass-t-e"}, ("unknown", None)),
+    ("clinepass", "clinepass", {"primary": "clinepass-alt"}, ("unknown", None)),
+    ("clinepass", "clinepass", None, ("unknown", None)),
+])
+def test_bare_pi_account_primary_config_matrix(monkeypatch, service, namespace, providers, expected):
+    routing = dict(router.POLICY.get("routing") or {})
+    account_providers = dict(routing.get("account_providers") or {})
+    if providers is None:
+        account_providers.pop(service, None)
+    else:
+        account_providers[service] = providers
+    routing["account_providers"] = account_providers
+    monkeypatch.setitem(router.POLICY, "routing", routing)
+
+    result = defaults.latch_from_snapshot(_cap_snapshot(f"{namespace}/example"), "worker", dry_run=True)
+    assert (result["outcome"], result.get("service")) == expected
