@@ -199,6 +199,58 @@ Rules, the same for every checkout (move `ade-update`'s `collides()` and status 
 5. `~/ops` rule: agents still commit there in place (`~/CLAUDE.md` item 21, pre-ops-promotion). The job takes the
    same `ops_release_lock` flock that `just ops-release-deploy` uses, so it never fast-forwards under a release cut.
 
+### C.4a Collision recovery: owner and loop (operator, 2026-12-20)
+
+**Owner: the djbclark-ade LEAD** (operator via the mac relay agent, 2026-12-20: "ADE lead owns resolving the current
+checkout collisions now and recurring collisions in future"). This covers every refusal the updater (C.4 rule 2) or a
+manual `ade-update` reports on mac, bigmac or vps-hub, and the ADE-managed parts it keeps current there: the checkout,
+skill links, `BIN_LINKS` (`ade-send-registered` and the rest), `~/.claude` hook links, the graft helper copy and the
+`libexec` copies. dann is excluded (it runs its own). The LEAD may delegate a host step to an agent on that host, but
+stays the owner until the host verifies.
+
+The loop, per host, until all three verify:
+
+1. **Detect.** A `refused` stage event (C.6), `ade-update --check` exit 10, or a peer's report names the host and the
+   checkout.
+2. **Surface.** Record the exact paths (`git status --porcelain=v1`), the HEAD, and the owner of each path: a live
+   agent's claim (`ade_claims`), a session that edited it, or a tool that rewrote it (for example graft or Trail
+   session-start rewiring). Never guess an owner from the file name.
+3. **Preserve.** Before any restore, write a backup under
+   `~/.local/state/djbclark-ade/collision-backups/<UTC ts>-<host>/`: `tracked.diff` (`git diff --binary HEAD` of the
+   listed paths), a copy of every untracked file, and a `MANIFEST.txt` (host, HEAD, paths). Untracked files stay in
+   place unless one blocks the fast-forward. Never `stash`, `reset`, `clean` or `checkout -f`.
+4. **Decide.** An agent's intended change goes through a claimed worktree and a PR (order 9); its owner migrates it.
+   A deliberate local override (for example `.claude/settings.local.json`) is documented as one and left alone. A
+   tool-generated rewrite of committed files with no owner work behind it is restored to the committed blob. On the
+   primary checkout the restore runs under a short `ade_claims` claim (`--ttl 1`, `--inherited-dirt-patch` = the
+   backup diff), as `git checkout --pathspec-from-file=<listed paths> HEAD --`; then the claim is released.
+   `ade-git-guard` refuses a path checkout in an unclaimed shared checkout, and that refusal is correct.
+5. **Update.** Run the supported `ade-update` (ff-only, C.4) and, when links need it, `ade-update --fix-links`.
+6. **Verify, on each of mac, bigmac, vps-hub:** HEAD equals the target commit; no tracked drift; `ade-update --check`
+   exits 0; the graft helper's git blob in the checkout and in `~/.claude/helpers/` equals the committed blob;
+   `command -v ade-send-registered` resolves to `~/.local/bin`. Record the results in the table below and send them to
+   whoever reported the refusal.
+
+Plugin manifest drift, deliberate source or disabled overrides, and changes that need a restart keep their own
+rollout gates (C.5, `skills/rollout`); this loop does not restart anything.
+
+**Recurrence: graft/Trail upgrade rewire.** A graft or Trail version bump (from `ade-tool-updates`) rewires the repo
+at the next session start. It overwrites the committed graft helper with the stock shim, rewrites `.claude/settings.json`
+and `.cursor/hooks.json`, and on mac at 0.31.0 migrated graft to Trail. It also replaces the live
+`~/.claude/helpers/` copy with the stock shim, which drops the PR #827 hardening. This is Carried 47(b)/55 and
+upstream trailhq/Trail-Code#830. The long-term fix is F13.
+
+Run of 2026-12-20 (first pass; target `bdb350fb`):
+
+| Host | Before | Paths restored | Backup dir | After | `--check` | helper blob (checkout = live = committed) | `ade-send-registered` |
+|---|---|---|---|---|---|---|---|
+| mac | `6805220a` (121 behind), Trail migration in the tree | 12 tracked, including `AGENTS.md`, `GEMINI.md` and 6 deleted graft files; Trail files left untracked | `…/20261220T025321Z-mac/` | `bdb350fb` | 0 (after the `ade-new-worktree` bin link was created) | `2d061c17` | `~/.local/bin` |
+| bigmac | `bdb350fb`, refused on the graft helper | 4 tracked | `…/20261220T024935Z-bigmac/` | `bdb350fb` | 0 | `2d061c17` | `~/.local/bin` |
+| vps-hub | `bdb350fb`, refused on the graft helper | 5 tracked (adds `skills/graft/SKILL.md`); `settings.local.json`, `uv.lock` and `error.log` kept untracked | `…/20261220T024418Z-vps-hub/` | `bdb350fb` | 0 | `2d061c17` | `~/.local/bin` |
+
+Before this run, all three hosts' live `~/.claude/helpers/` graft hook was graft's stock shim, not the hardened
+committed copy.
+
 ### C.5 Paseo upgrades and the quiet gate
 
 Never mid-turn, never during the operator's work, never by interrupting anyone. The unattended path uses a
@@ -534,6 +586,7 @@ deliberate ("zero broad SSH keys on vps-hub", fleet-load-distribution IX.12) and
 | F10 | per host, no PR | bootstrap: `ade-sched reconcile --yes` on mac and bigmac (installs `context-budget` and, once chosen, `update-auto`) | G.9 |
 | F11 | `frdminc/djbclark-ade` | NATS `update.status` / `update.run-now` verbs with the Phase 2 RPC | fleet Phase 2 |
 | F12 | `frdminc/djbclark-ade` | AGENTS.md order 12 amendment text for the privileged lane as ruled (G.6, G.7, rulings block), a separate PR after this design merges; this PR does not edit AGENTS.md | this PR merged |
+| F13 | `frdminc/djbclark-ade` + upstream | graft/Trail upgrade-rewire guard (C.4a): after `ade-tool-updates` bumps graft or Trail, a stage-4 step detects a stock shim or rewired committed files, backs them up and restores them by the C.4a loop. `ade-update --check` already reports a differing helper (exit 10). Comment on trailhq/Trail-Code#830 (order 8) | merge |
 
 ## G. Operator decisions needed (recommendation first)
 

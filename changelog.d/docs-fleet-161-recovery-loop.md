@@ -1,0 +1,1 @@
+- docs(fleet): name the djbclark-ade LEAD as owner of checkout-collision recovery on mac, bigmac and vps-hub. Add the C.4a recovery loop (detect, surface, preserve, decide, update, verify), the per-host receipts of the 2026-12-20 run and an F13 graft/Trail rewire guard (Carried 161).
