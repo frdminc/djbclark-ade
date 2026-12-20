@@ -96,9 +96,16 @@ def test_tests_jobs_share_the_opt_in_verifier():
     assert "github.event.pull_request.head.repo.full_name == github.repository" in workflow["env"]["FORK_CI_VERIFY"]
     assert "secrets." not in (WORKFLOWS / "test.yml").read_text()
     jobs = workflow["jobs"]
-    assert jobs["pytest-linux"]["steps"][:2] == jobs["context-policy"]["steps"][:2]
-    for name in ("pytest-linux", "context-policy"):
-        compare, verifier, *native = jobs[name]["steps"]
+    linux_compare, checkout, fragments, linux_verifier, *linux_native = jobs["pytest-linux"]["steps"]
+    context_compare, context_verifier, *context_native = jobs["context-policy"]["steps"]
+    assert (linux_compare, linux_verifier) == (context_compare, context_verifier)
+    assert checkout["uses"].startswith("actions/checkout@")
+    assert fragments["name"] == "Validate changelog fragments"
+    assert "if" not in checkout and "if" not in fragments
+    for name, compare, verifier, native in (
+        ("pytest-linux", linux_compare, linux_verifier, linux_native),
+        ("context-policy", context_compare, context_verifier, context_native),
+    ):
         assert compare["if"] == "env.FORK_CI_VERIFY == 'true'"
         assert verifier["if"] == "steps.ci_trees.outputs.match == 'true'"
         assert verifier["env"]["HEAD_SHA"] == "${{ github.event.pull_request.head.sha }}"
@@ -136,7 +143,8 @@ def test_fork_runs_the_same_native_commands():
                                      "self-hosted", "missing-group", "partial-jobs"])
 def test_verify_step_requires_exact_successful_fork_run(scenario, tmp_path):
     workflow = load("test.yml")
-    step = workflow["jobs"]["pytest-linux"]["steps"][1]
+    step = next(step for step in workflow["jobs"]["pytest-linux"]["steps"]
+                if step.get("name") == "Verify fork CI")
     repo = workflow["env"]["FORK_CI_REPO"]
     sha = "a" * 40
     run = {
