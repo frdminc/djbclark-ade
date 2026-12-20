@@ -365,3 +365,327 @@ def test_reap_audits_abandoned_leases_only_after_confirmed_absence(host):
         ("lima", "abandoned", "lease-drop", "abandoned"),
         ("lima", "released", "lease-drop", "released"),
     }
+
+
+@pytest.mark.parametrize("bad_home", [
+    None, "", "   ", " /opt/h", "/opt/h ", "relative/home",
+    "/opt/h\x00x", "/opt/h\nx", "/opt/h\u202ex", "/opt/h\ud800x",
+    "/opt/h\u2028x", "/opt/h\u2029x",
+])
+def test_safe_home_rejects_unsafe_values_without_pwd_fallback(monkeypatch, bad_home):
+    env = {} if bad_home is None else {"HOME": bad_home}
+    monkeypatch.setattr(reaper.os, "environ", env)
+    with pytest.raises(ValueError):
+        reaper._safe_home()
+    with pytest.raises(ValueError):
+        reaper.state_root()
+
+
+@pytest.mark.parametrize("bad_path", [
+    "", "   ", " /opt/s", "/opt/s ", "rel/state",
+    "~other", "~other/state", "~//state", "~/\\state",
+    "/opt/s\x00x", "/opt/s\tx", "/opt/s\u202ex", "/opt/s\udc00x",
+    "/opt/s\u2028x", "/opt/s\u2029x",
+])
+def test_expand_user_path_and_state_root_reject_unsafe_xdg(monkeypatch, bad_path):
+    monkeypatch.setattr(reaper.os, "environ", {"HOME": "/opt/valid-home"})
+    with pytest.raises(ValueError):
+        reaper._expand_user_path(bad_path)
+    if bad_path != "":
+        monkeypatch.setattr(reaper.os, "environ", {"HOME": "/opt/valid-home", "XDG_STATE_HOME": bad_path})
+        with pytest.raises(ValueError):
+            reaper.state_root()
+
+
+def test_expand_user_path_accepts_home_tilde_and_absolute(monkeypatch):
+    monkeypatch.setenv("HOME", "/opt/valid-home")
+    monkeypatch.setenv("XDG_STATE_HOME", "~/custom-state")
+    assert reaper._expand_user_path("~") == Path("/opt/valid-home")
+    assert reaper._expand_user_path("~/custom-state") == Path("/opt/valid-home/custom-state")
+    assert reaper.state_root() == Path("/opt/valid-home/custom-state/djbclark-ade")
+    monkeypatch.setenv("XDG_STATE_HOME", "")
+    assert reaper.state_root() == Path("/opt/valid-home/.local/state/djbclark-ade")
+
+
+def test_lock_hardening_symlinks_fifo_mode_and_unlock(tmp_path, monkeypatch):
+    real = tmp_path / "real"
+    real.mkdir()
+    link_dir = tmp_path / "link-dir"
+    link_dir.symlink_to(real)
+    with pytest.raises(ValueError, match="symlink"):
+        with reaper.lock(link_dir / "nested"):
+            pytest.fail("lock followed symlink ancestor")
+    assert not (real / "nested").exists()
+
+    lock_dir = tmp_path / "locks"
+    lock_dir.mkdir()
+    lock_file = lock_dir / ".lock"
+    lock_file.symlink_to(real / "target")
+    with pytest.raises(ValueError, match="symlink"):
+        with reaper.lock(lock_dir):
+            pytest.fail("lock followed symlink lock file")
+    lock_file.unlink()
+
+    os.mkfifo(lock_file)
+    with pytest.raises(ValueError, match="regular file"):
+        with reaper.lock(lock_dir):
+            pytest.fail("lock accepted FIFO")
+    lock_file.unlink()
+
+    lock_file.write_text("")
+    lock_file.chmod(0o644)
+    closed_fds = []
+    flocks = []
+    orig_close = reaper.os.close
+    orig_flock = reaper.fcntl.flock
+
+    def track_close(fd):
+        closed_fds.append(fd)
+        return orig_close(fd)
+
+    def track_flock(fd, op):
+        flocks.append(op)
+        return orig_flock(fd, op)
+
+    monkeypatch.setattr(reaper.os, "close", track_close)
+    monkeypatch.setattr(reaper.fcntl, "flock", track_flock)
+    with pytest.raises(RuntimeError, match="boom"):
+        with reaper.lock(lock_dir):
+            assert stat.S_IMODE(lock_file.stat().st_mode) == 0o600
+            raise RuntimeError("boom")
+    assert reaper.fcntl.LOCK_UN in flocks
+    assert len(closed_fds) == 2
+
+
+@pytest.mark.parametrize("payload", [
+    "NaN",
+    "Infinity",
+    "-Infinity",
+    "1e999",
+    '{"a": 1, "a": 2}',
+    "[" * 65 + "0" + "]" * 65,
+    '"\\ud800"',
+    '{"\\udc00": 1}',
+    '{"k": "\\ud800"}',
+])
+def test_loads_strict_json_rejects_hostile_payloads(payload):
+    with pytest.raises(ValueError):
+        reaper._loads_strict_json(payload)
+
+
+def test_loads_strict_json_rejects_bool_max_bytes_and_recursion_error(monkeypatch):
+    with pytest.raises(ValueError, match="max_bytes"):
+        reaper._loads_strict_json("{}", max_bytes=True)
+    assert reaper._loads_strict_json('{"emoji": "\\ud83d\\ude00"}') == {"emoji": "\U0001f600"}
+
+    def raise_recursion(*_args, **_kwargs):
+        raise RecursionError("too deep")
+
+    monkeypatch.setattr(reaper.json, "loads", raise_recursion)
+    with pytest.raises(ValueError, match="too deep"):
+        reaper._loads_strict_json("{}")
+
+
+def test_read_state_hardening_symlinks_fifo_oversize_and_huge_int(tmp_path):
+    real = tmp_path / "real"
+    real.mkdir()
+    link_dir = tmp_path / "link-dir"
+    link_dir.symlink_to(real)
+    with pytest.raises(ValueError, match="symlink"):
+        reaper.read_state(link_dir / "leases.json")
+
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    dangling = state_dir / "leases.json"
+    dangling.symlink_to(real / "missing.json")
+    with pytest.raises(ValueError, match="symlink"):
+        reaper.read_state(dangling)
+    dangling.unlink()
+
+    fifo = state_dir / "leases.json"
+    os.mkfifo(fifo)
+    with pytest.raises(ValueError, match="invalid VM state"):
+        reaper.read_state(fifo)
+    fifo.unlink()
+
+    big = state_dir / "leases.json"
+    big.write_bytes(b" " * (reaper._STATE_MAX_BYTES + 1))
+    with pytest.raises(ValueError, match="too large"):
+        reaper.read_state(big)
+
+    huge = state_dir / "leases.json"
+    huge.write_text('{"lima/box": {"job": {"touched_at": ' + str(10 ** 400) + "}}}")
+    with pytest.raises(ValueError, match="invalid VM state"):
+        reaper.read_state(huge)
+
+
+def test_write_state_atomic_refuses_symlink_and_cleans_up_on_base_exception(tmp_path, monkeypatch):
+    real = tmp_path / "real"
+    real.mkdir()
+    link_dir = tmp_path / "link-dir"
+    link_dir.symlink_to(real)
+    with pytest.raises(ValueError, match="symlink"):
+        reaper.write_state(link_dir / "sub" / "leases.json", {})
+    assert not (real / "sub").exists()
+
+    target = tmp_path / "nan" / "leases.json"
+    with pytest.raises(ValueError):
+        reaper.write_state(target, {"x": float("nan")})
+    assert not target.parent.exists()
+
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    leases = state_dir / "leases.json"
+
+    def interrupt_replace(*_args, **_kwargs):
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(reaper.os, "replace", interrupt_replace)
+    with pytest.raises(KeyboardInterrupt):
+        reaper.write_state(leases, {"lima/box": {"job": {"touched_at": 1000}}})
+    assert list(state_dir.iterdir()) == []
+
+
+def test_audit_hardening_sanitizes_and_refuses_symlink_or_fifo(tmp_path):
+    reaper_dir = tmp_path / "vm-reaper"
+    reaper_dir.mkdir()
+    log = reaper_dir / "actions.jsonl"
+    log.write_text("")
+    log.chmod(0o644)
+    reaper.audit(
+        tmp_path,
+        "lima\x1b[31m\x1b]8;;https://evil.example/?x=1\x07",
+        "box\u202e\ud800\u2028\u2029",
+        "stop\nnow",
+        "err https://user:pass@host.example/path?token=secret#frag",
+    )
+    assert stat.S_IMODE(log.stat().st_mode) == 0o600
+    entry = json.loads(log.read_text().strip())
+    assert entry["backend"] == "lima"
+    assert entry["name"] == "box"
+    assert entry["action"] == "stopnow"
+    assert entry["result"] == "err https://host.example/path"
+
+    log.unlink()
+    log.symlink_to(tmp_path / "elsewhere")
+    with pytest.raises(ValueError, match="symlink"):
+        reaper.audit(tmp_path, "lima", "box", "stop", "failed")
+    log.unlink()
+
+    os.mkfifo(log)
+    with pytest.raises(ValueError, match="regular file"):
+        reaper.audit(tmp_path, "lima", "box", "stop", "failed")
+
+
+def test_command_and_probe_hardening(tmp_path, monkeypatch):
+    with pytest.raises(reaper.ProbeError, match="arguments"):
+        reaper.command("limactl", "bad\x00arg")
+    with pytest.raises(reaper.ProbeError, match="arguments"):
+        reaper.command()
+    for bad_timeout in (True, False, 0, -1, float("nan"), float("inf"), 86401.0, 10 ** 400):
+        with pytest.raises(reaper.ProbeError, match="timeout"):
+            reaper.command("limactl", "list", timeout=bad_timeout)
+
+    tool = tmp_path / "limactl"
+    tool.write_text(f"#!{sys.executable}\nprint('[]')\n")
+    tool.chmod(0o700)
+    monkeypatch.setenv("ADE_VM_REAPER_TOOL_DIR", str(tmp_path))
+
+    seen = {}
+
+    def fake_run(argv, **kwargs):
+        seen.update(kwargs)
+        return type("Proc", (), {"returncode": True, "stdout": "", "stderr": ""})()
+
+    monkeypatch.setattr(reaper.subprocess, "run", fake_run)
+    with pytest.raises(reaper.ProbeError, match="invalid exit status"):
+        reaper.command("limactl", "list")
+    assert seen["stdin"] is reaper.subprocess.DEVNULL
+    assert seen["encoding"] == "utf-8"
+    assert seen["errors"] == "replace"
+
+    def raise_subproc(*_args, **_kwargs):
+        raise reaper.subprocess.SubprocessError("secret https://u:p@h/x?t=1#f")
+
+    monkeypatch.setattr(reaper.subprocess, "run", raise_subproc)
+    with pytest.raises(reaper.ProbeError, match=r"^limactl list: SubprocessError$"):
+        reaper.command("limactl", "list\x1b[31m")
+    assert reaper.kiri_peers_clear() is False
+
+    monkeypatch.setattr(reaper, "command", lambda *args, **kwargs: (_ for _ in ()).throw(RecursionError("boom")))
+    assert reaper.kiri_peers_clear() is False
+
+    # kiri must not treat containers_running=False as integer 0.
+    calls = []
+
+    def fake_kiri_cmd(*argv, **_kwargs):
+        calls.append(argv)
+        replies = {
+            ("kiri", "engine", "status", "--json"): '{"state":"running","containers_running":false}',
+            ("kiri", "machine", "list", "--json"): "[]",
+            ("kiri", "k8s", "status", "--json"): '{"state":"stopped"}',
+        }
+        return type("Proc", (), {"returncode": 0, "stdout": replies[argv], "stderr": ""})()
+
+    monkeypatch.setattr(reaper, "command", fake_kiri_cmd)
+    vms = reaper.kiri()
+    assert vms[0].busy is True
+    assert ("kiri", "machine", "list", "--json") in calls
+    assert ("kiri", "k8s", "status", "--json") in calls
+
+    def fail_probe():
+        raise reaper.ProbeError("bad \x1b[31mhttps://u:p@h/x?t=1#f")
+
+    monkeypatch.setitem(reaper.PROBES, "limactl", fail_probe)
+    _, err = reaper.probe("limactl")
+    assert err == "limactl: bad https://h/x"
+
+    import types
+    monkeypatch.setitem(sys.modules, "ade_try_omarchy", types.SimpleNamespace(
+        detect_vm_processes=lambda **_kwargs: (_ for _ in ()).throw(OSError("secret"))
+    ))
+    assert reaper.omarchy() == ([], "try-omarchy: OSError")
+
+
+def test_numeric_identifier_change_lease_and_main_guards(monkeypatch):
+    for bad in (True, False, float("nan"), float("inf"), float("-inf"), 10 ** 400, "1"):
+        assert reaper.numeric_timestamp(bad) is False
+        with pytest.raises(ValueError):
+            reaper.grace_seconds(bad)
+        with pytest.raises(ValueError):
+            reaper.classify(reaper.VM("lima", "box"), {}, None, 1000, bad)
+    with pytest.raises(ValueError):
+        reaper.classify(reaper.VM("lima", "box"), {}, None, 10 ** 400, 900)
+    with pytest.raises(ValueError):
+        reaper.classify(reaper.VM("lima", "box"), {}, None, 1000, 86400 * 365 + 1)
+
+    for bad_id in ("", "   ", " a", "a ", "-flag", "a/b", "a\\b", ".", "..", "a\x1b[31m", "a\u202e", "a\ud800", "a\u2028"):
+        with pytest.raises(ValueError):
+            reaper.identifier(bad_id)
+
+    args = type("Args", (), {"backend": "lima", "action": "acquire", "name": "box", "owner": "job", "reason": "ok"})()
+    with pytest.raises(ValueError, match="timestamp"):
+        reaper.change_lease({}, args, 10 ** 400)
+    args.action = "bogus"
+    with pytest.raises(ValueError, match="action"):
+        reaper.change_lease({}, args, 1000)
+    args.action = "acquire"
+    args.reason = "bad\x1b[31m"
+    with pytest.raises(ValueError, match="reason"):
+        reaper.change_lease({}, args, 1000)
+
+    monkeypatch.setattr(reaper.sys, "argv", ["ade-vm-reaper", "scan", "--json"])
+    monkeypatch.delenv("HOME", raising=False)
+    monkeypatch.delenv("XDG_STATE_HOME", raising=False)
+    assert reaper.main() == 2
+
+    monkeypatch.setenv("HOME", "/opt/valid-home")
+    monkeypatch.setattr(reaper, "inspect", lambda *_args, **_kwargs: ([{"x": float("nan")}], [], 0))
+    assert reaper.main() == 2
+
+    for exc in (OverflowError("ovf"), RecursionError("rec")):
+        monkeypatch.setattr(reaper, "inspect", lambda *_args, _e=exc, **_kwargs: (_ for _ in ()).throw(_e))
+        assert reaper.main() == 2
+
+    monkeypatch.setattr(reaper, "inspect", lambda *_args, **_kwargs: (_ for _ in ()).throw(KeyboardInterrupt()))
+    assert reaper.main() == 130
