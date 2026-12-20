@@ -1313,7 +1313,7 @@ def _record_pending_plugin_reload(repo, from_rev):
 
     def _mut(entry):
         cur = entry.get("pending_from_rev")
-        if not isinstance(cur, str) or not SHA_RE.fullmatch(cur):
+        if not _valid_commit(repo, cur):
             entry["pending_from_rev"] = from_rev
 
     _update_repo_plugin_state(repo, _mut)
@@ -1538,7 +1538,7 @@ def reload_changed_plugins(rep, repo, old_rev, new_rev, *, check, can_link):
             rel_dir, p_resolved = enabled_candidates[pid]
             plugin_from = effective_old
             rec = prior_reloaded_at.get(pid)
-            if isinstance(rec, dict):
+            if isinstance(rec, dict) and pending_from and effective_old == pending_from:
                 rec_rev = rec.get("rev")
                 if _valid_commit(repo, rec_rev):
                     if rec_rev == effective_new:
@@ -1550,9 +1550,7 @@ def reload_changed_plugins(rep, repo, old_rev, new_rev, *, check, can_link):
                         })
                         continue
                     if (
-                        pending_from
-                        and effective_old == pending_from
-                        and _is_ancestor(repo, effective_old, rec_rev)
+                        _is_ancestor(repo, effective_old, rec_rev)
                         and _is_ancestor(repo, rec_rev, effective_new)
                     ):
                         plugin_from = rec_rev
@@ -1669,7 +1667,7 @@ def reload_changed_plugins(rep, repo, old_rev, new_rev, *, check, can_link):
         entry["reloaded_at"].update(new_reloaded_records)
         if result["failed"]:
             cur_pending = entry.get("pending_from_rev")
-            if has_diff_range and (not isinstance(cur_pending, str) or not SHA_RE.fullmatch(cur_pending)):
+            if has_diff_range and not _valid_commit(repo, cur_pending):
                 entry["pending_from_rev"] = effective_old
         else:
             entry["pending_from_rev"] = None

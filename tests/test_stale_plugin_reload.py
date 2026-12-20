@@ -1309,3 +1309,44 @@ def test_wrong_typed_plugin_reload_state_does_not_crash_ade_update(tmp_path: Pat
     rc = fx_c.run_update("--json")
     assert rc.returncode == 0, rc.stdout + rc.stderr
     assert json.loads(rc.stdout)["exit"] == 0
+
+
+def test_rollback_reloads_plugin_even_when_prior_reloaded_at_matches_rollback_target(tmp_path: Path):
+    """Adversary r3 A/B probe: if ade-yolo was reloaded at N, then moved N -> S while the
+    daemon was down (daemon later restarts and loads S), rolling back to N via
+    `--to N --allow-detached --plugin-reload-from S` MUST reload ade-yolo (the per-plugin
+    `reloaded_at` skip applies only during an active pending-retry episode)."""
+    fx = UpdateFixture(tmp_path)
+    fx.set_paseo({"plugins": _sample_plugins(fx.machine, fx.outside)})
+
+    # 1. Move c0 -> N touching ade-yolo; ade-yolo reloads and records reloaded_at[ade-yolo].rev = N.
+    n_rev = fx.publish({"plugins/ade-yolo/server/index.mjs": "export const v = 'N';\n"})
+    r1 = fx.run_update("--json")
+    assert r1.returncode == 0, r1.stdout + r1.stderr
+    assert [row["id"] for row in json.loads(r1.stdout)["plugin_reloads"]["reloaded"]] == ["ade-yolo"]
+    st1 = json.loads(fx.reload_state.read_text(encoding="utf-8"))["repos"][str(fx.machine.resolve())]
+    assert st1["reloaded_at"]["ade-yolo"]["rev"] == n_rev
+
+    # 2. Move N -> S touching ade-yolo while daemon is unreachable -> sets pending_from_rev = N.
+    fx.set_paseo({"plugins": _sample_plugins(fx.machine, fx.outside), "ls_rc": 1})
+    s_rev = fx.publish({"plugins/ade-yolo/server/index.mjs": "export const v = 'S';\n"})
+    r2 = fx.run_update("--json")
+    assert r2.returncode == 0, r2.stdout + r2.stderr
+    st2 = json.loads(fx.reload_state.read_text(encoding="utf-8"))["repos"][str(fx.machine.resolve())]
+    assert st2["pending_from_rev"] == n_rev
+
+    # 3. Daemon comes back (now running S), and rollback runs back to N with --plugin-reload-from S.
+    fx.set_paseo({"plugins": _sample_plugins(fx.machine, fx.outside)})
+    fx.clear_paseo_log()
+    _sh("git", "checkout", "-q", "--detach", n_rev, cwd=fx.machine)
+    r3 = fx.run_update("--to", n_rev, "--allow-detached", "--plugin-reload-from", s_rev, "--json")
+    assert r3.returncode == 0, r3.stdout + r3.stderr
+    d3 = json.loads(r3.stdout)
+    assert [row["id"] for row in d3["plugin_reloads"]["reloaded"]] == ["ade-yolo"]
+    assert fx.paseo_calls() == [
+        ["plugin", "ls", "--json"],
+        ["plugin", "disable", "ade-yolo"],
+        ["plugin", "enable", "ade-yolo"],
+    ]
+    st3 = json.loads(fx.reload_state.read_text(encoding="utf-8"))["repos"][str(fx.machine.resolve())]
+    assert st3["pending_from_rev"] is None
