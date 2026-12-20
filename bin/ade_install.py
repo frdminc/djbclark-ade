@@ -640,6 +640,284 @@ def observe_progress_integration(
     ]
 
 
+_PLUGIN_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+_GIT_LOCATION_VARS = (
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR", "GIT_NAMESPACE",
+)
+
+
+def _parse_paseo_json(text: str) -> Any:
+    stripped = (text or "").strip()
+    if not stripped:
+        raise ValueError("empty JSON output")
+    starts = [idx for idx in (stripped.find("{"), stripped.find("[")) if idx >= 0]
+    if not starts:
+        raise ValueError("no JSON object or array")
+    return json.loads(stripped[min(starts):])
+
+
+def _parse_daemon_started_at(value: Any) -> datetime.datetime | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        if value <= 0:
+            return None
+        ts = value / 1000.0 if value > 1e12 else float(value)
+        try:
+            return datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc)
+        except (OSError, OverflowError, ValueError):
+            return None
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return None
+        if raw.endswith(("Z", "z")):
+            raw = raw[:-1] + "+00:00"
+        try:
+            dt = datetime.datetime.fromisoformat(raw)
+        except ValueError:
+            return None
+        if dt.tzinfo is None:
+            return None
+        return dt.astimezone(datetime.timezone.utc)
+    return None
+
+
+def _parse_ps_lstart_utc(text: str) -> datetime.datetime | None:
+    cleaned = " ".join((text or "").strip().split())
+    if not cleaned:
+        return None
+    try:
+        return datetime.datetime.strptime(cleaned, "%a %b %d %H:%M:%S %Y").replace(
+            tzinfo=datetime.timezone.utc,
+        )
+    except ValueError:
+        return None
+
+
+def _checkout_directory_plugin_rel(row: dict[str, Any], repo_resolved: Path) -> tuple[str, str] | None:
+    pid = _paseo_plugin_id(row)
+    if not pid or not _PLUGIN_ID_RE.fullmatch(pid):
+        return None
+    if _paseo_plugin_enabled(row) is not True:
+        return None
+    if row.get("source") == "git" or row.get("remote") or row.get("npm") is not None:
+        return None
+    installation = row.get("installation")
+    identity = installation.get("identity") if isinstance(installation, dict) else None
+    raw_path: str | None = None
+    if isinstance(identity, dict):
+        if identity.get("kind") != "directory":
+            return None
+        id_path = identity.get("path")
+        if not isinstance(id_path, str) or not Path(id_path).is_absolute():
+            return None
+        row_path = row.get("path")
+        if isinstance(row_path, str) and Path(row_path).is_absolute():
+            try:
+                if Path(id_path).resolve() != Path(row_path).resolve():
+                    return None
+            except OSError:
+                return None
+        raw_path = id_path
+    elif row.get("source") == "directory":
+        row_path = row.get("path")
+        if isinstance(row_path, str) and Path(row_path).is_absolute():
+            raw_path = row_path
+    if not raw_path:
+        return None
+    try:
+        resolved = Path(raw_path).resolve()
+    except OSError:
+        return None
+    if resolved == repo_resolved or not resolved.is_relative_to(repo_resolved):
+        return None
+    return pid, resolved.relative_to(repo_resolved).as_posix()
+
+
+def observe_stale_checkout_plugins(
+    root: Path,
+    *,
+    runner: Runner | None = None,
+    probe_timeout_s: float = 15.0,
+) -> list[Observation]:
+    """Read-only check for enabled directory-installed Paseo plugins under ``root``
+    whose newest commit touching their directory is newer than the Paseo daemon start.
+
+    Uses ``paseo daemon status --json`` ``startedAt`` when present, falling back to
+    ``ps -o lstart= -p <workerPid|pid>`` (UTC). Never mutates or reloads plugins.
+    """
+    try:
+        repo_root = root.resolve()
+    except OSError:
+        return []
+    if not (repo_root / ".git").exists():
+        return []
+    if runner is None and _probe_executable_missing("paseo"):
+        return []
+
+    def _run_with_env(argv: list[str], env: dict[str, str] | None) -> subprocess.CompletedProcess[str]:
+        if runner is not None:
+            return runner(argv, repo_root)
+        return subprocess.run(  # noqa: S603 — argv list only, never shell
+            argv,
+            cwd=str(repo_root),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+            shell=False,
+            timeout=probe_timeout_s,
+        )
+
+    paseo_env = {
+        k: v for k, v in os.environ.items()
+        if k not in ("PASEO_AGENT_ID", "PASEO_AGENT_CWD", "PASEO_HOST")
+    }
+    git_env = {
+        k: v for k, v in os.environ.items()
+        if k not in _GIT_LOCATION_VARS
+    }
+    git_env["GIT_TERMINAL_PROMPT"] = "0"
+    git_env["LC_ALL"] = "C"
+    ps_env = dict(os.environ, LC_ALL="C", TZ="UTC")
+
+    try:
+        ls_proc = _run_with_env(["paseo", "plugin", "ls", "--json"], paseo_env)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    if ls_proc.returncode != 0:
+        return []
+    try:
+        rows = _paseo_plugin_rows(_parse_paseo_json(ls_proc.stdout))
+    except ValueError:
+        return []
+
+    candidates: dict[str, str] = {}
+    for row in rows:
+        parsed = _checkout_directory_plugin_rel(row, repo_root)
+        if parsed is not None:
+            pid, rel_dir = parsed
+            candidates[pid] = rel_dir
+    if not candidates:
+        return []
+
+    daemon_dt: datetime.datetime | None = None
+    start_source = ""
+    start_err: str | None = None
+    try:
+        st_proc = _run_with_env(["paseo", "daemon", "status", "--json"], paseo_env)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        start_err = f"paseo daemon status failed ({exc.__class__.__name__})"
+        st_proc = None
+    if st_proc is not None:
+        if st_proc.returncode != 0:
+            err_line = ((st_proc.stderr or st_proc.stdout or "").strip().splitlines() or [f"exit {st_proc.returncode}"])[0][:160]
+            start_err = f"paseo daemon status exited {st_proc.returncode}: {err_line}"
+        else:
+            try:
+                status = _parse_paseo_json(st_proc.stdout)
+            except ValueError as exc:
+                start_err = f"paseo daemon status returned invalid JSON ({exc})"
+                status = None
+            if isinstance(status, dict):
+                daemon_dt = _parse_daemon_started_at(status.get("startedAt"))
+                if daemon_dt is not None:
+                    start_source = "paseo daemon status (startedAt)"
+                else:
+                    daemon_pid: int | None = None
+                    for key in ("workerPid", "pid"):
+                        val = status.get(key)
+                        if type(val) is int and val > 1:
+                            daemon_pid = val
+                            break
+                    if daemon_pid is None:
+                        start_err = "paseo daemon status lacked startedAt and a valid workerPid/pid"
+                    else:
+                        try:
+                            ps_proc = _run_with_env(["ps", "-o", "lstart=", "-p", str(daemon_pid)], ps_env)
+                        except (OSError, subprocess.TimeoutExpired) as exc:
+                            start_err = f"ps start-time fallback failed ({exc.__class__.__name__})"
+                        else:
+                            if ps_proc.returncode != 0:
+                                start_err = f"ps -o lstart= -p {daemon_pid} exited {ps_proc.returncode}"
+                            else:
+                                daemon_dt = _parse_ps_lstart_utc(ps_proc.stdout)
+                                if daemon_dt is not None:
+                                    start_source = f"process start time (ps pid {daemon_pid})"
+                                else:
+                                    start_err = f"ps -o lstart= -p {daemon_pid} returned unparseable start time"
+            elif status is not None:
+                start_err = "paseo daemon status JSON was not an object"
+
+    if daemon_dt is None:
+        return [Observation(
+            "paseo-plugin",
+            "checkout-plugins",
+            "warn",
+            f"cannot determine Paseo daemon start time ({start_err or 'unknown error'}); "
+            f"unable to check checkout directory plugins ({', '.join(sorted(candidates))})",
+        )]
+
+    daemon_iso = daemon_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    out: list[Observation] = []
+    for pid in sorted(candidates):
+        rel_dir = candidates[pid]
+        try:
+            git_proc = _run_with_env(
+                ["git", "--no-optional-locks", "-C", str(repo_root), "log", "-1", "--format=%ct %H", "--", rel_dir],
+                git_env,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            out.append(Observation(
+                "paseo-plugin",
+                pid,
+                "warn",
+                f"could not read git history for {rel_dir} ({exc.__class__.__name__}); "
+                f"daemon start {daemon_iso} (via {start_source})",
+            ))
+            continue
+        parts = (git_proc.stdout or "").strip().split()
+        if git_proc.returncode != 0 or len(parts) < 2 or not parts[0].isdigit():
+            out.append(Observation(
+                "paseo-plugin",
+                pid,
+                "warn",
+                f"could not determine newest commit for {rel_dir}; "
+                f"daemon start {daemon_iso} (via {start_source})",
+            ))
+            continue
+        commit_ts = int(parts[0])
+        short_sha = parts[1][:9]
+        commit_dt = datetime.datetime.fromtimestamp(commit_ts, tz=datetime.timezone.utc)
+        commit_iso = commit_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        if commit_dt > daemon_dt:
+            fix = (
+                shlex.join(["paseo", "plugin", "disable", pid])
+                + " && "
+                + shlex.join(["paseo", "plugin", "enable", pid])
+            )
+            out.append(Observation(
+                "paseo-plugin",
+                pid,
+                "warn",
+                f"stale checkout plugin ({rel_dir}): newest commit {short_sha} ({commit_iso}) "
+                f"is newer than Paseo daemon start ({daemon_iso}, via {start_source}); "
+                f"fix: {fix}",
+            ))
+        else:
+            out.append(Observation(
+                "paseo-plugin",
+                pid,
+                "ok",
+                f"checkout plugin ({rel_dir}) newest commit {short_sha} ({commit_iso}) "
+                f"is not newer than Paseo daemon start ({daemon_iso}, via {start_source})",
+            ))
+    return out
+
+
 def observe_paseo_plugin(
     component_id: str,
     plugin_id: str,
@@ -2366,6 +2644,9 @@ def doctor(
         if codex_budget.status in ("missing", "error"):
             hard_missing += 1
     obs.extend(observe_progress_integration(
+        catalog.root, runner=runner, probe_timeout_s=probe_timeout_s,
+    ))
+    obs.extend(observe_stale_checkout_plugins(
         catalog.root, runner=runner, probe_timeout_s=probe_timeout_s,
     ))
     pi_paths = observe_pi_extension_paths(home=wiring_home)

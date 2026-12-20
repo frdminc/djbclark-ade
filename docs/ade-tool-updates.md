@@ -132,3 +132,27 @@ configured managed release’s installer receipt, is exposed separately as
 `dependency_artifact`. This includes the installer's `current` pointer when
 it consistently names a managed release. The field describes the configured
 archive on disk.
+
+### Automatic reload and doctor staleness check
+
+When `bin/ade-update` (apply mode, canonical checkout) moves `HEAD` from `OLD`
+to `NEW` — or when `bin/ade-update-auto` rollback/unhold passes
+`--plugin-reload-from OLD` after moving `HEAD` — step 3f inspects
+`paseo plugin ls --json` for enabled directory-installed plugins whose resolved
+path lives inside that checkout. For each plugin with changed files under its
+directory (`git diff --name-only -z OLD NEW -- <dir>`), it runs
+`paseo plugin disable <id>` then `paseo plugin enable <id>` via argv lists
+(never a shell) and reports results in human output and JSON `plugin_reloads`.
+`--check` reports `would_reload` without mutating Paseo. Git-installed plugins,
+disabled plugins, and directory plugins outside the checkout are untouched. If
+`paseo` is missing or the daemon is unreachable, the step skips with a note. If
+`enable` fails after `disable` succeeds, `ade-update` exits 4 with an explicit
+error naming the plugin and the exact `paseo plugin enable <id>` command.
+
+`bin/ade-install doctor` includes a read-only `paseo-plugin` staleness check
+for enabled directory-installed plugins under the checkout: it compares each
+plugin directory's newest commit (`git log -1 --format=%ct %H -- <dir>`) against
+the Paseo daemon start time from `paseo daemon status --json` (`startedAt`, or
+`ps -o lstart= -p <workerPid|pid>` in UTC when `startedAt` is absent), flagging
+newer commits with a `warn` row and the `paseo plugin disable <id> && paseo
+plugin enable <id>` fix hint.

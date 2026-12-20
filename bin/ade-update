@@ -86,6 +86,14 @@ Steps, in order:
    committed-revision, working-tree-match, syntax-validation, backup-and-atomic-replace rules as step 3a (`graft_helper`),
    with in-process Python syntax validation (`compile`, never executed). Report-only outside the canonical checkout;
    skipped when the source path is absent from both the revision and the working tree.
+3f. (canonical checkout) Reload changed directory-installed Paseo plugins: when the canonical checkout moves from OLD
+   to NEW (or `--plugin-reload-from OLD` is supplied by `ade-update-auto` after rollback/unhold), inspect
+   `paseo plugin ls --json` for enabled directory-installed plugins whose path is inside this checkout, check
+   `git diff --name-only -z OLD NEW -- <plugin-dir>`, and reload each changed plugin with `paseo plugin disable <id>`
+   then `paseo plugin enable <id>` (argv lists, never a shell). Never touches git-installed plugins, disabled plugins,
+   or plugins outside the checkout. `--check` reports "would reload" without mutating Paseo. Missing `paseo` or an
+   unreachable daemon skips quietly with a note. If `enable` fails after `disable` succeeded, exits 4 naming the plugin
+   and the exact `paseo plugin enable <id>` command.
 4. The CHANGELOG.md entries new since the revision recorded in the state file (parsed from
    `git show <rev>:CHANGELOG.md` at both revisions; an entry moved under a release heading is not
    new), or every Unreleased entry when nothing is recorded; plus the entries of `changelog.d/` fragments
@@ -124,6 +132,7 @@ import os
 import re
 import runpy
 import shlex
+import shutil
 import stat
 import subprocess
 import sys
@@ -197,6 +206,8 @@ LIBEXEC_COPIES = (("mcp-lazy", "bin/mcp-lazy"),)
 LIBEXEC_DIR = "~/.local/libexec/ade"
 CHECK_SENTINEL = "== end"  # last line of `skill-everywhere --check`
 SKILL_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")  # fullmatch: `$` would admit a trailing newline
+PLUGIN_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+PASEO_TIMEOUT = 30
 # Repository-location variables that would make git act on another repo than --repo.
 GIT_LOCATION_VARS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR",
                      "GIT_NAMESPACE")
@@ -1111,6 +1122,262 @@ def bin_link_warnings(bin_dir, names):
     return warnings
 
 
+# --- Paseo directory plugin reload (step 3f) ----------------------------------------------
+
+def _paseo_cli_env():
+    """Environment for local Paseo CLI calls: strip agent identity and remote host overrides."""
+    return {k: v for k, v in os.environ.items() if k not in ("PASEO_AGENT_ID", "PASEO_AGENT_CWD", "PASEO_HOST")}
+
+
+def _resolve_paseo_bin():
+    """Return executable path for Paseo CLI (`PASEO_CLI` or `paseo` on PATH), or None if missing."""
+    raw = (os.environ.get("PASEO_CLI") or "paseo").strip() or "paseo"
+    if os.sep in raw or (os.altsep and os.altsep in raw) or raw.startswith("."):
+        cand = Path(raw)
+        return str(cand) if cand.is_file() and os.access(cand, os.X_OK) else None
+    return shutil.which(raw)
+
+
+def _parse_json_stdout(text):
+    """Parse JSON from CLI stdout, tolerating leading preamble lines."""
+    stripped = (text or "").strip()
+    if not stripped:
+        raise ValueError("empty output")
+    start_obj = stripped.find("{")
+    start_arr = stripped.find("[")
+    starts = [i for i in (start_obj, start_arr) if i >= 0]
+    if not starts:
+        raise ValueError("no JSON object or array")
+    return json.loads(stripped[min(starts):])
+
+
+def _paseo_plugin_rows(payload):
+    if isinstance(payload, list):
+        return [r for r in payload if isinstance(r, dict)]
+    if isinstance(payload, dict):
+        for key in ("plugins", "items", "data"):
+            inner = payload.get(key)
+            if isinstance(inner, list):
+                return [r for r in inner if isinstance(r, dict)]
+    return []
+
+
+def _paseo_plugin_enabled(row):
+    """True only when the plugin row clearly indicates enabled/running; fail closed otherwise."""
+    if "enabled" in row:
+        en = row.get("enabled")
+        if isinstance(en, bool):
+            return en
+        if isinstance(en, str):
+            low = en.strip().lower()
+            if low in ("enabled", "true", "yes", "on", "1"):
+                return True
+            if low in ("disabled", "false", "no", "off", "0"):
+                return False
+    status = row.get("status")
+    if isinstance(status, str) and status.strip().lower() in ("running", "enabled", "active", "ok"):
+        return True
+    return False
+
+
+def _checkout_directory_plugin_rel(row, repo_resolved):
+    """Return (plugin_id, rel_dir, resolved_path) if `row` is an enabled directory-installed
+    plugin strictly inside `repo_resolved`, else None."""
+    pid = row.get("id")
+    if not isinstance(pid, str) or not PLUGIN_ID_RE.fullmatch(pid):
+        return None
+    if not _paseo_plugin_enabled(row):
+        return None
+    if row.get("source") == "git" or row.get("remote") or row.get("npm") is not None:
+        return None
+    installation = row.get("installation")
+    identity = installation.get("identity") if isinstance(installation, dict) else None
+    raw_path = None
+    if isinstance(identity, dict):
+        if identity.get("kind") != "directory":
+            return None
+        id_path = identity.get("path")
+        if not isinstance(id_path, str) or not Path(id_path).is_absolute():
+            return None
+        row_path = row.get("path")
+        if isinstance(row_path, str) and Path(row_path).is_absolute():
+            try:
+                if Path(id_path).resolve() != Path(row_path).resolve():
+                    return None
+            except OSError:
+                return None
+        raw_path = id_path
+    elif row.get("source") == "directory":
+        row_path = row.get("path")
+        if isinstance(row_path, str) and Path(row_path).is_absolute():
+            raw_path = row_path
+    if not raw_path:
+        return None
+    try:
+        p_resolved = Path(raw_path).resolve()
+    except OSError:
+        return None
+    if p_resolved == repo_resolved or not p_resolved.is_relative_to(repo_resolved):
+        return None
+    rel_dir = p_resolved.relative_to(repo_resolved).as_posix()
+    return pid, rel_dir, p_resolved
+
+
+def reload_changed_plugins(rep, repo, old_rev, new_rev, *, check, can_link):
+    """Step 3f: reload enabled directory-installed Paseo plugins inside `repo` whose files changed
+    between `old_rev` and `new_rev`. Returns (result_dict, error_message_or_None)."""
+    result = {
+        "mode": "check" if check else ("apply" if can_link else "report-only"),
+        "state": "noop",
+        "reason": None,
+        "from_rev": old_rev,
+        "to_rev": new_rev,
+        "reloaded": [],
+        "would_reload": [],
+        "unchanged": [],
+        "failed": [],
+    }
+    if not can_link:
+        result["state"] = "skipped"
+        result["reason"] = "not the canonical checkout"
+        return result, None
+    if not old_rev or not new_rev or old_rev == new_rev:
+        result["state"] = "noop"
+        result["reason"] = "checkout did not move"
+        return result, None
+
+    paseo_bin = _resolve_paseo_bin()
+    if paseo_bin is None:
+        result["state"] = "skipped"
+        result["reason"] = "paseo not found on PATH"
+        rep.say("paseo plugins: skipped (paseo not found on PATH)")
+        return result, None
+
+    penv = _paseo_cli_env()
+    rc, out, err = run([paseo_bin, "plugin", "ls", "--json"], env=penv, timeout=PASEO_TIMEOUT)
+    if rc != 0:
+        detail = ((err or out).strip().splitlines() or [f"exit {rc}"])[0][:200]
+        result["state"] = "skipped"
+        result["reason"] = f"paseo daemon unreachable ({detail})"
+        rep.say(f"paseo plugins: skipped (paseo daemon unreachable: {detail})")
+        return result, None
+    try:
+        rows = _paseo_plugin_rows(_parse_json_stdout(out))
+    except ValueError as exc:
+        result["state"] = "skipped"
+        result["reason"] = f"paseo plugin ls --json unreadable ({exc})"
+        rep.say(f"paseo plugins: skipped (paseo plugin ls --json unreadable: {exc})")
+        return result, None
+
+    repo_resolved = Path(repo).resolve()
+    candidates = {}
+    for row in rows:
+        parsed = _checkout_directory_plugin_rel(row, repo_resolved)
+        if parsed is not None:
+            pid, rel_dir, p_resolved = parsed
+            candidates[pid] = (rel_dir, p_resolved)
+
+    if not candidates:
+        result["state"] = "ok"
+        result["reason"] = "no enabled directory plugins installed from this checkout"
+        return result, None
+
+    for pid in sorted(candidates):
+        rel_dir, p_resolved = candidates[pid]
+        rc_diff, out_diff, err_diff = git(repo, "diff", "--name-only", "-z", "--no-renames", old_rev, new_rev, "--", rel_dir)
+        if rc_diff != 0:
+            raise Stop(EXIT_ERROR, f"git diff for plugin {pid} ({rel_dir}) failed: {(err_diff or out_diff).strip()}")
+        changed = [p for p in out_diff.split("\0") if p]
+        if not changed:
+            result["unchanged"].append({"id": pid, "dir": rel_dir, "path": str(p_resolved)})
+            continue
+        if check:
+            result["would_reload"].append({
+                "id": pid,
+                "dir": rel_dir,
+                "path": str(p_resolved),
+                "changed_files": changed,
+                "commands": [["paseo", "plugin", "disable", pid], ["paseo", "plugin", "enable", pid]],
+            })
+            continue
+        rc_dis, out_dis, err_dis = run([paseo_bin, "plugin", "disable", pid], env=penv, timeout=PASEO_TIMEOUT)
+        if rc_dis != 0:
+            detail = ((err_dis or out_dis).strip().splitlines() or [f"exit {rc_dis}"])[0][:200]
+            result["failed"].append({
+                "id": pid,
+                "dir": rel_dir,
+                "path": str(p_resolved),
+                "changed_files": changed,
+                "stage": "disable",
+                "disabled_left_off": False,
+                "error": detail,
+                "re_enable_cmd": None,
+            })
+            continue
+        rc_en, out_en, err_en = run([paseo_bin, "plugin", "enable", pid], env=penv, timeout=PASEO_TIMEOUT)
+        if rc_en != 0:
+            detail = ((err_en or out_en).strip().splitlines() or [f"exit {rc_en}"])[0][:200]
+            re_enable = shlex.join(["paseo", "plugin", "enable", pid])
+            result["failed"].append({
+                "id": pid,
+                "dir": rel_dir,
+                "path": str(p_resolved),
+                "changed_files": changed,
+                "stage": "enable",
+                "disabled_left_off": True,
+                "error": detail,
+                "re_enable_cmd": re_enable,
+            })
+            continue
+        result["reloaded"].append({
+            "id": pid,
+            "dir": rel_dir,
+            "path": str(p_resolved),
+            "changed_files": changed,
+        })
+
+    if check:
+        if result["would_reload"]:
+            result["state"] = "would_reload"
+            names_s = ", ".join(f"{r['id']} ({r['dir']})" for r in result["would_reload"])
+            rep.say(f"paseo plugins: would reload {len(result['would_reload'])} changed directory plugin(s): {names_s}")
+            for r in result["would_reload"]:
+                rep.say("  would run: " + shlex.join(["paseo", "plugin", "disable", r["id"]])
+                        + " && " + shlex.join(["paseo", "plugin", "enable", r["id"]]))
+        else:
+            result["state"] = "ok"
+            rep.say(f"paseo plugins: {len(result['unchanged'])} checkout directory plugin(s), none changed "
+                    f"({short(old_rev)}..{short(new_rev)})")
+        return result, None
+
+    if result["reloaded"]:
+        names_s = ", ".join(f"{r['id']} ({r['dir']})" for r in result["reloaded"])
+        rep.say(f"paseo plugins: reloaded {len(result['reloaded'])} changed directory plugin(s): {names_s}")
+        for r in result["reloaded"]:
+            rep.say(f"  reloaded: {r['id']} ({r['dir']}, {len(r['changed_files'])} file(s) changed)")
+
+    if result["failed"]:
+        result["state"] = "error"
+        err_msgs = []
+        for f in result["failed"]:
+            if f["disabled_left_off"]:
+                msg = (f"plugin {f['id']} was disabled during reload, then enable failed ({f['error']}); "
+                       f"plugin is currently DISABLED — re-enable it manually: {f['re_enable_cmd']}")
+            else:
+                manual = (shlex.join(["paseo", "plugin", "disable", f["id"]])
+                          + " && " + shlex.join(["paseo", "plugin", "enable", f["id"]]))
+                msg = f"plugin {f['id']} reload failed at disable ({f['error']}); reload manually: {manual}"
+            rep.say(f"  ERROR: {msg}")
+            err_msgs.append(msg)
+        return result, "; ".join(err_msgs)
+
+    result["state"] = "ok"
+    if not result["reloaded"]:
+        rep.say(f"paseo plugins: {len(result['unchanged'])} checkout directory plugin(s), none changed "
+                f"({short(old_rev)}..{short(new_rev)})")
+    return result, None
+
+
 # --- report -------------------------------------------------------------------------------
 
 class Report:
@@ -1263,6 +1530,9 @@ def update(rep, args, repo):
     state_path = os.path.expanduser(args.state)
     to_sha = args.to_sha.lower() if getattr(args, "to_sha", None) else None
     allow_detached = bool(getattr(args, "allow_detached", False))
+    plugin_reload_from = (
+        args.plugin_reload_from.lower() if getattr(args, "plugin_reload_from", None) else None
+    )
 
     # 1. the repo
     if git(repo, "rev-parse", "--git-dir")[0] != 0:
@@ -1633,6 +1903,25 @@ def update(rep, args, repo):
             rep.say(f"Claude settings: skipped ({e.__class__.__name__}); rerun bin/ade-settings-apply")
             d["claude_settings"] = {"rc": None}
 
+    # 3f. reload enabled directory-installed Paseo plugins inside the canonical checkout when OLD -> NEW touched them.
+    if plugin_reload_from is not None:
+        if git(repo, "cat-file", "-e", f"{plugin_reload_from}^{{commit}}")[0] != 0:
+            raise Stop(EXIT_ERROR, f"--plugin-reload-from commit {short(plugin_reload_from)} not found in repository")
+    if check:
+        reload_old, reload_new = (head, target) if behind else (None, None)
+    elif head != new_head:
+        reload_old, reload_new = head, new_head
+    elif plugin_reload_from and plugin_reload_from != new_head:
+        reload_old, reload_new = plugin_reload_from, new_head
+    else:
+        reload_old, reload_new = None, None
+    plugin_reloads, reload_err = reload_changed_plugins(
+        rep, repo, reload_old, reload_new, check=check, can_link=can_link,
+    )
+    d["plugin_reloads"] = plugin_reloads
+    if reload_err is not None:
+        raise Stop(EXIT_ERROR, reload_err)
+
     # 4. changelog and state
     base, marked = read_state_record(state_path, repo)
     new_text = changelog_at(repo, target)
@@ -1730,6 +2019,9 @@ def main(argv=None):
     ap.add_argument("--allow-detached", action="store_true",
                     help="with --to SHA (non-check): allow stage 4 relink on a detached HEAD already equal to SHA "
                          "without fetching or modifying git refs (used by rollback relink)")
+    ap.add_argument("--plugin-reload-from", dest="plugin_reload_from", default=None,
+                    help="40-hex commit SHA representing the previous checkout HEAD when an outer runner "
+                         "(such as ade-update-auto rollback/unhold) already moved HEAD before invoking ade-update")
     ap.add_argument("--fix-links", action="store_true",
                     help="repair only canonical ~/.claude commands, agents and hooks; back up displaced entries")
     ap.add_argument("--auto", action="store_true",
@@ -1749,13 +2041,16 @@ def main(argv=None):
     ap.add_argument("--state", default=None, help=f"applied-revision record (default {DEFAULT_STATE}; a non-canonical "
                     "--repo defaults to its own record beside it)")
     args = ap.parse_args(argv)
-    if args.fix_links and (args.check or args.auto or args.apply or args.apply_checkout or args.to_sha or args.allow_detached):
-        ap.error("--fix-links cannot be combined with --check, --auto, --apply, --apply-checkout, --to or --allow-detached")
+    if args.fix_links and (args.check or args.auto or args.apply or args.apply_checkout or args.to_sha or args.allow_detached or args.plugin_reload_from):
+        ap.error("--fix-links cannot be combined with --check, --auto, --apply, --apply-checkout, --to, --allow-detached or --plugin-reload-from")
     if args.auto and args.check:
         print("ade-update: --auto and --check are mutually exclusive", file=sys.stderr)
         return 2
-    if args.auto and (args.to_sha or args.allow_detached):
-        print("ade-update: --to / --allow-detached cannot be combined with --auto", file=sys.stderr)
+    if args.auto and (args.to_sha or args.allow_detached or args.plugin_reload_from):
+        print("ade-update: --to / --allow-detached / --plugin-reload-from cannot be combined with --auto", file=sys.stderr)
+        return 2
+    if args.check and args.plugin_reload_from:
+        print("ade-update: --plugin-reload-from cannot be combined with --check", file=sys.stderr)
         return 2
     if args.allow_detached and not args.to_sha:
         print("ade-update: --allow-detached requires --to SHA", file=sys.stderr)
@@ -1766,6 +2061,12 @@ def main(argv=None):
             print(f"ade-update: --to requires a 40-character hex commit SHA, got {args.to_sha!r}", file=sys.stderr)
             return 2
         args.to_sha = raw_to
+    if args.plugin_reload_from is not None:
+        raw_from = args.plugin_reload_from.strip().lower()
+        if not SHA_RE.fullmatch(raw_from):
+            print(f"ade-update: --plugin-reload-from requires a 40-character hex commit SHA, got {args.plugin_reload_from!r}", file=sys.stderr)
+            return 2
+        args.plugin_reload_from = raw_from
     if args.apply_checkout and not args.auto:
         print("ade-update: --apply-checkout requires --auto", file=sys.stderr)
         return 2

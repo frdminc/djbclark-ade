@@ -40,8 +40,8 @@ read [AGENTS.md](AGENTS.md) (`CLAUDE.md` links to it) first; this page is the ma
 ```sh
 ~/src/djbclark-ade/bin/skill-everywhere <name>          # link one skill into every TUI's skills dir
 ~/src/djbclark-ade/bin/skill-everywhere --all           # every public, private and site skill
-~/src/djbclark-ade/bin/ade-update --check               # report only; exit 10 when behind
-~/src/djbclark-ade/bin/ade-update                       # fast-forward, relink skills, link repo tools onto PATH, check links, print the changelog delta
+~/src/djbclark-ade/bin/ade-update --check               # report only; exit 10 when behind (also lists changed Paseo directory plugins it would reload)
+~/src/djbclark-ade/bin/ade-update                       # fast-forward, relink skills, link repo tools onto PATH, reload changed Paseo directory plugins, check links, print the changelog delta
 ~/src/djbclark-ade/bin/ade-update --fix-links           # repair Claude commands, agents and hooks from this checkout
 ```
 

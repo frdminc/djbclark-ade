@@ -3297,11 +3297,11 @@ def _run_promote_locked(  # noqa: PLR0912, PLR0915 — linear F4 stage pipeline
                     rolled_back_any = True
                     row["head_after"] = pre_sha
                     # Re-run stage 4 from restored detached tree and verify links with `--check --to <pre>` (C.6).
-                    _run_safe(
-                        run,
-                        [str(upd), "--repo", str(cpath), "--to", pre_sha, "--allow-detached"],
-                        timeout=300,
-                    )
+                    # Pass --plugin-reload-from so directory plugins changed between actual_head and pre_sha reload.
+                    rollback_argv = [str(upd), "--repo", str(cpath), "--to", pre_sha, "--allow-detached"]
+                    if actual_head and _FULL_SHA_RE.fullmatch(actual_head) and actual_head.lower() != pre_sha.lower():
+                        rollback_argv += ["--plugin-reload-from", actual_head.lower()]
+                    _run_safe(run, rollback_argv, timeout=300)
                     r_vpre, err_vpre = _run_safe(
                         run,
                         [str(upd), "--check", "--to", pre_sha, "--json", "--repo", str(cpath)],
@@ -3873,7 +3873,11 @@ def _run_unhold_locked(  # noqa: PLR0912, PLR0915
         return _emit(report, as_json, EXIT_ERROR)
 
     # Re-run stage 4 relink & verify on the unheld target; retain hold on any failure/timeout.
-    r_rel, err_rel = _run_safe(run, [str(upd), "--repo", str(repo), "--to", chosen_target], timeout=300)
+    # Pass --plugin-reload-from so directory plugins changed between rollback_sha and chosen_target reload.
+    unhold_argv = [str(upd), "--repo", str(repo), "--to", chosen_target]
+    if rollback_sha and _FULL_SHA_RE.fullmatch(rollback_sha) and rollback_sha.lower() != chosen_target.lower():
+        unhold_argv += ["--plugin-reload-from", rollback_sha.lower()]
+    r_rel, err_rel = _run_safe(run, unhold_argv, timeout=300)
     relink_failed = bool(err_rel or r_rel is None or r_rel.returncode not in (0, 10))
     relink_detail = ""
     if relink_failed:
