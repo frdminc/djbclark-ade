@@ -15,9 +15,7 @@ import subprocess
 import sys
 import tempfile
 import time
-import tomllib
 
-CONFIG = Path(__file__).resolve().parents[1] / "config" / "ade.toml"
 OVERDUE = {"idle-overdue", "unleased-overdue"}
 REAP_CADENCE = 300
 STALE_RELEASE_HOLD = "stale release; verify"
@@ -46,7 +44,7 @@ def command(*argv, accepted=(0,), timeout=3):
     try:
         result = subprocess.run(
             [executable, *argv[1:]], stdin=subprocess.DEVNULL, capture_output=True, text=True,
-            errors="replace", timeout=timeout, env={**os.environ, "LC_ALL": "C"},
+            errors="replace", check=False, timeout=timeout, env={**os.environ, "LC_ALL": "C"},
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise ProbeError(f"{argv[0]} {argv[1]}: {type(exc).__name__}") from exc
@@ -219,7 +217,7 @@ def inventory():
     results = {}
     if installed:
         with ThreadPoolExecutor(max_workers=len(installed)) as pool:
-            results = dict(zip(installed, pool.map(probe, installed)))
+            results = dict(zip(installed, pool.map(probe, installed), strict=True))
     # Try Omarchy ships as a macOS app and has no backend executable on PATH.
     if sys.platform == "darwin":
         if "ADE_VM_REAPER_TOOL_DIR" not in os.environ:
@@ -459,11 +457,7 @@ def inspect(root, grace, *, apply=False):
 
 
 def grace_seconds(override=None):
-    if override is not None:
-        value = override
-    else:
-        with CONFIG.open("rb") as stream:
-            value = tomllib.load(stream).get("vm_reaper", {}).get("grace_seconds", 900)
+    value = 900 if override is None else override
     if type(value) is not int or not 600 <= value <= 900:
         raise ValueError("grace must be an integer from 600 to 900 seconds")
     return value

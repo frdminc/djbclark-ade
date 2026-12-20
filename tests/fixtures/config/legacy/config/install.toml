@@ -970,6 +970,20 @@ platforms = ["mac", "linux"]
 notes = "Opt in on each fleet host after operator approval. On Linux use the systemd user backend."
 
 [[install.jobs]]
+name = "ade-vm-reaper"
+kind = "ade-sched"
+owner = "djbclark-ade"
+class = "optional"
+chosen = false
+label = "com.djbclark.ade-vm-reaper"
+plist = "config/launchd/com.djbclark.ade-vm-reaper.plist"
+schedule = "StartInterval 300"
+command = "bin/ade-vm-reaper reap --apply"
+set = ["__STATE__={home}/.local/state/djbclark-ade/vm-reaper-job"]
+platforms = ["mac", "linux"]
+notes = "Opt in per host after verifying backend inventory and lease coverage."
+
+[[install.jobs]]
 name = "ade-queue-age"
 kind = "ade-sched"
 owner = "djbclark-ade"

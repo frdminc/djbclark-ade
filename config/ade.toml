@@ -1718,7 +1718,7 @@ notes = "Opt in on each fleet host after operator approval. On Linux use the sys
 name = "ade-vm-reaper"
 kind = "ade-sched"
 owner = "djbclark-ade"
-class = "hard"
+class = "optional"
 chosen = false
 label = "com.djbclark.ade-vm-reaper"
 plist = "config/launchd/com.djbclark.ade-vm-reaper.plist"
@@ -2072,9 +2072,6 @@ label = "acpdispatch.n2maskform.reset"
 notes = "C19 one-shot"
 
 # --- from config/context-budget.toml ---
-[vm_reaper]
-grace_seconds = 900
-
 [context_budget]
 # Budgets for bin/context-budget-check: what a fresh Claude Code session may cost before the first
 # prompt, in tokens, as `claude -p "/context"` reports it (2026-10-18; Fable review of the

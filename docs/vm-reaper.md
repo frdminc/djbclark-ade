@@ -41,9 +41,9 @@ files are written atomically with mode 0600 under
 
 ## Idle decisions
 
-Set `[vm_reaper].grace_seconds` in `config/ade.toml`, from 600 to 900 seconds
-(default 900). `reap --grace` overrides this for one run. A backend that can
-prove there is no running workload starts counting from its first successful
+The default grace period is 900 seconds. Use `reap --grace` to set it
+from 600 to 900 seconds for an invocation or in the scheduled command. A backend
+that can prove there is no running workload starts counting from its first successful
 apply observation. The next scheduled sample continues the count if the VM
 remains idle. A failed or missed sample, changed lifecycle marker or new lease activity
 restarts it. Reap checks the workload again under the lease lock before stopping.

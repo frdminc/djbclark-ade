@@ -3112,7 +3112,8 @@ def vm_idle_offenders():
             fields = ("backend", "name", "verdict", "idle_seconds", "hold")
             offenders.append({**{key: row[key] for key in fields}, "status": status})
         return offenders
-    except Exception:
+    # Optional VM probes must never prevent load-watch status from reporting.
+    except Exception:  # noqa: BLE001
         return []
 
 
