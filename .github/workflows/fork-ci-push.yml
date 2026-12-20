@@ -1,0 +1,17 @@
+name: Fork CI push signal
+
+on:
+  push:
+    branches:
+      - '**'
+      - '!ci/run/**'
+
+permissions: {}
+
+jobs:
+  signal:
+    if: github.repository == 'frdminc/djbclark-ade' && vars.ADE_FORK_CI == 'on' && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: echo 'Branch push eligible for CI mirroring.'

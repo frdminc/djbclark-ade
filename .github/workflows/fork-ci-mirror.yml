@@ -1,30 +1,49 @@
 name: Mirror branch to CI fork
 
-on:
-  push:
-    branches: ['**']
+# The default-branch workflow consumes GitHub event metadata only. It never
+# checks out the triggering revision or consumes its artifacts.
+on: # zizmor: ignore[dangerous-triggers]
+  workflow_run:
+    workflows: [Fork CI push signal]
+    types: [completed]
+    branches:
+      - '**'
+      - '!ci/run/**'
 
 permissions: {}
 
 jobs:
   mirror:
-    if: github.repository == 'frdminc/djbclark-ade' && vars.ADE_FORK_CI == 'on' && !github.event.deleted
+    if: >-
+      github.repository == 'frdminc/djbclark-ade'
+      && vars.ADE_FORK_CI == 'on'
+      && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+      && github.event.workflow_run.event == 'push'
+      && github.event.workflow_run.conclusion == 'success'
+      && github.event.workflow_run.head_repository.full_name == github.repository
+      && !startsWith(github.event.workflow_run.head_branch, 'ci/run/')
+    environment: ci-mirror
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:
       - name: Push the event commit to the matching fork branch
         env:
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
           MIRROR_TOKEN: ${{ secrets.ADE_CI_MIRROR_TOKEN }}
           GIT_TERMINAL_PROMPT: '0'
         run: |
           set -euo pipefail
-          : "${MIRROR_TOKEN:?set the ADE_CI_MIRROR_TOKEN repository secret}"
+          : "${MIRROR_TOKEN:?set the ADE_CI_MIRROR_TOKEN secret in the ci-mirror environment}"
+          echo "::add-mask::$MIRROR_TOKEN"
+          [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ && -n "$HEAD_BRANCH" ]]
+          branch_ref="refs/heads/$HEAD_BRANCH"
+          git check-ref-format "$branch_ref"
           upstream=https://github.com/frdminc/djbclark-ade.git
           fork=https://github.com/danjcla/djbclark-ade.git
           git init --bare "$RUNNER_TEMP/mirror.git"
           cd "$RUNNER_TEMP/mirror.git"
-          git check-ref-format "$GITHUB_REF"
-          git fetch --no-tags "$upstream" "$GITHUB_SHA"
+          git fetch --no-tags "$upstream" "$HEAD_SHA"
           umask 077
           askpass="$RUNNER_TEMP/fork-ci-askpass"
           cat > "$askpass" <<'ASKPASS'
@@ -34,20 +53,20 @@ jobs:
           chmod 700 "$askpass"
           trap 'rm -f -- "$askpass"' EXIT
           exact_tip() {
-            git ls-remote --refs "$1" "$GITHUB_REF" |
-              awk -v ref="$GITHUB_REF" '$2 == ref {print $1}'
+            git ls-remote --refs "$1" "$branch_ref" |
+              awk -v ref="$branch_ref" '$2 == ref {print $1}'
           }
           # Read the lease first. If a newer mirror wins before our push,
           # reread both refs and abandon this event if it is now obsolete.
           for attempt in 1 2 3; do
             current=$(exact_tip "$fork")
             upstream_tip=$(exact_tip "$upstream")
-            if [[ "$upstream_tip" != "$GITHUB_SHA" ]]; then
+            if [[ "$upstream_tip" != "$HEAD_SHA" ]]; then
               echo 'Branch moved or was removed before mirroring'
               exit 0
             fi
-            if GIT_ASKPASS="$askpass" git push --force-with-lease="$GITHUB_REF:$current" \
-                https://x-access-token@github.com/danjcla/djbclark-ade.git "$GITHUB_SHA:$GITHUB_REF"; then
+            if GIT_ASKPASS="$askpass" git push --force-with-lease="$branch_ref:$current" \
+                https://x-access-token@github.com/danjcla/djbclark-ade.git "$HEAD_SHA:$branch_ref"; then
               exit 0
             fi
             echo "Mirror push attempt $attempt failed." >&2

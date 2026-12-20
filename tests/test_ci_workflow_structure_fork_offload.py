@@ -19,20 +19,43 @@ def load(name):
     return config
 
 
-def test_mirror_is_default_off_and_passes_only_the_event_sha_and_ref():
+def test_only_default_branch_workflow_can_use_the_mirror_environment():
+    signal = load("fork-ci-push.yml")
+    assert signal["on"] == {"push": {"branches": ["**", "!ci/run/**"]}}
+    assert signal["permissions"] == {}
+    assert "secrets." not in (WORKFLOWS / "fork-ci-push.yml").read_text()
+    assert "vars.ADE_FORK_CI == 'on'" in signal["jobs"]["signal"]["if"]
+    assert "!github.event.deleted" in signal["jobs"]["signal"]["if"]
+
     workflow = load("fork-ci-mirror.yml")
-    assert workflow["on"] == {"push": {"branches": ["**"]}}
+    assert workflow["on"] == {"workflow_run": {
+        "workflows": [signal["name"]], "types": ["completed"],
+        "branches": ["**", "!ci/run/**"],
+    }}
     assert workflow["permissions"] == {}
     job = workflow["jobs"]["mirror"]
-    assert job["if"] == (
-        "github.repository == 'frdminc/djbclark-ade' "
-        "&& vars.ADE_FORK_CI == 'on' && !github.event.deleted"
-    )
+    assert job["environment"] == "ci-mirror"
+    assert job["if"].split(" && ") == [
+        "github.repository == 'frdminc/djbclark-ade'",
+        "vars.ADE_FORK_CI == 'on'",
+        "github.ref == format('refs/heads/{0}', github.event.repository.default_branch)",
+        "github.event.workflow_run.event == 'push'",
+        "github.event.workflow_run.conclusion == 'success'",
+        "github.event.workflow_run.head_repository.full_name == github.repository",
+        "!startsWith(github.event.workflow_run.head_branch, 'ci/run/')",
+    ]
     step, = job["steps"]
     assert "uses" not in step
+    assert step["env"]["HEAD_SHA"] == "${{ github.event.workflow_run.head_sha }}"
+    assert step["env"]["HEAD_BRANCH"] == "${{ github.event.workflow_run.head_branch }}"
     assert step["env"]["MIRROR_TOKEN"] == "${{ secrets.ADE_CI_MIRROR_TOKEN }}"
-    assert '"$GITHUB_SHA:$GITHUB_REF"' in step["run"]
+    assert '"$HEAD_SHA:$branch_ref"' in step["run"]
     assert "--force-with-lease=" in step["run"]
+    all_mirror_secret_references = [
+        path.name for path in WORKFLOWS.glob("*.yml")
+        for _ in range(path.read_text().count("secrets.ADE_CI_MIRROR_TOKEN"))
+    ]
+    assert all_mirror_secret_references == ["fork-ci-mirror.yml"]
 
 
 def test_upstream_tests_triggers_match_master():
@@ -152,7 +175,7 @@ esac
     elif scenario == "missing-group":
         jobs[0].pop("runner_group_name")
     env = os.environ | {
-        "PATH": f"{tmp_path}:{os.environ['PATH']}", "SCENARIO": scenario,
+        "ADE_FORK_CI_CURL": str(fake_curl), "SCENARIO": scenario,
         "FORK_CI_REPO": repo, "FORK_CI_WORKFLOW": "fork-ci.yml",
         "HEAD_SHA": sha, "HEAD_BRANCH": "cloud/topic",
         "RUNS": json.dumps({"workflow_runs": [run | mismatches.get(scenario, {})]}),

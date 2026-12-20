@@ -16,12 +16,15 @@ Set upstream repository variable `ADE_FORK_CI=on` to opt in. Unset or
 `pytest-linux` and `context-policy` from integration 15368.
 `adversary-marker` stays with integration 5655191.
 
-1. `fork-ci-mirror.yml` takes branch pushes in `frdminc/djbclark-ade`,
-   including `cloud/*`, and pushes the exact event commit to the same
-   branch in `danjcla/djbclark-ade`. It uses a bare repository, runs no
-   checked-out code and ignores tags and deletions. A stale event exits
-   once the upstream branch tip has moved. The explicit Git lease prevents
-   overwriting a concurrent fork update based on stale observations.
+1. `fork-ci-push.yml` emits a secret-free signal for opted-in branch pushes
+   in `frdminc/djbclark-ade`, including `cloud/*` and excluding tags,
+   deletions and `ci/run/*` offload branches. On signal completion,
+   `fork-ci-mirror.yml` runs from the default branch and requires a
+   successful upstream-owned push run. It fetches the event's exact head
+   SHA into a bare repository and pushes it to the event's branch in
+   `danjcla/djbclark-ade`. A stale event exits once the upstream branch tip
+   moves. The explicit Git lease prevents overwriting a concurrent fork
+   update based on stale observations.
 2. On fork pushes, `fork-ci.yml` runs `fork-pytest-linux` and
    `fork-context-policy` at that SHA. The fork always runs the full suite.
    The upstream Tests workflow keeps its original triggers, including
@@ -73,16 +76,24 @@ ownership and hosted runner metadata in the canary before relying on its
 results.
 [GitHub workflow jobs API](https://docs.github.com/en/rest/actions/workflow-jobs).
 
-The mirror workflow executes the pushed workflow definition with access to
-an upstream repository secret. Anyone who can push workflow changes to an
-upstream branch (including agents writing `cloud/*`) is already in that
-repository's push-workflow trust boundary. Scope the mirror credential to
-this single disposable public fork with Contents and Workflows write only,
-plus mandatory Metadata read. It can update the fork and its workflows.
-Neither upstream write access nor credentials for other repositories belong
-in the fork. The token is passed to Git through a temporary askpass helper
-and stays out of URLs and logs. Checkouts in Tests disable persisted
-credentials. The mirror has an empty default-token permission set.
+The mirror token belongs only to the upstream `ci-mirror` Environment.
+Its deployment policy must allow only the default branch. The
+`workflow_run` event uses that branch's workflow and ref, while its payload
+identifies the commit to mirror. A writer who changes a workflow on a topic
+branch can neither deploy from that ref to the environment nor change the
+default-branch mirror logic. The mirror reads GitHub's event metadata,
+validates the full SHA and branch ref, and never checks out or executes the
+pushed code or downloads its artifacts. Keep the default branch protected.
+[GitHub workflow_run semantics](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#workflow_run),
+[environment deployment restrictions](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments#deployment-branches-and-tags).
+
+Scope the token to the disposable public fork with Contents and Workflows
+write only, plus mandatory Metadata read. It can update the fork and its
+workflows. Keep upstream write access and credentials for other repositories
+out of the fork. The token is masked and passed to Git through a temporary
+askpass helper for the fixed authenticated fork URL. It stays out of URLs
+and logs. Tests checkouts disable persisted credentials. Both mirror
+workflows have an empty default-token permission set.
 
 ## Operator setup
 
@@ -92,11 +103,17 @@ credentials. The mirror has an empty default-token permission set.
    triggers. Confirm that both Fork CI jobs use standard GitHub-hosted
    runners. Check that fork branch
    protection permits the mirror to update rewritten branches with a lease.
-2. Store the fork-scoped credential as `ADE_CI_MIRROR_TOKEN` in the upstream
-   repository. Confirm a token-authenticated push triggers Actions.
+2. In upstream Settings → Environments, create `ci-mirror`. Choose
+   **Selected branches and tags**, add one **Branch** rule for the default
+   branch (`master` for ADE), and allow no tags or other branches. Add the
+   fork-scoped credential as environment secret `ADE_CI_MIRROR_TOKEN`.
+   Remove any repository-level copy before activation. Confirm a
+   token-authenticated fork push triggers Actions.
    [GitHub token trigger behavior](https://docs.github.com/en/actions/concepts/security/github_token).
-3. Confirm the mirror, Tests and Fork CI workflows are on the branches being pushed.
-   Set `ADE_FORK_CI=on` for the upstream repository when ready for a pilot.
+3. Confirm the protected default branch contains `fork-ci-mirror.yml`;
+   the canary needs that workflow merged before the signal can start it.
+   Confirm the push signal, Tests and Fork CI workflows are in the canary
+   branch. Set `ADE_FORK_CI=on` when ready for a pilot.
    Open an upstream-owned canary branch from the current base and push a
    fresh commit. Confirm the same branch and SHA appear in the fork, the
    fork runs both suites, and the lead helper retries any early upstream
