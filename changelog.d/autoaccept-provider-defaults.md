@@ -1,0 +1,2 @@
+### Fixed
+- `docs/agent-modes.md` A4: the new-agent form showed Auto Accept off for Cursor + Auto even though `ade-yolo` saves `auto_accept: true` and the agent runs unattended. The draft reads only the provider defaults in `~/.paseo/config.json`. Hosts now set `agents.providers.<id>.options.auto_accept: true` for cursor, grok, hermes and opencode, applied by an atomic edit and `paseo daemon reload` with no restart, so drafts show it on and launches are unattended even without the hook (#PR).

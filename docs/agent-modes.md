@@ -27,6 +27,28 @@ unverified through that interface, even when its create hook requested auto_acce
 | Hermes / other dynamic providers | Native unique `isUnattended` marker if actually available | Otherwise explicit unavailable; no invented ID or label reconstruction |
 | omp / OpenCode / retired client IDs | Refused by ordinary planner | No route reactivation |
 
+A4. **Auto Accept provider defaults (operator, 2026-12-20).** The `ade-yolo` create hook writes
+`providerOptions.auto_accept: true`, so the agent runs unattended. The new-agent form in the Paseo
+GUI shows a draft built before the hook runs, though. That draft reads the provider's `listControls`,
+and those include only the provider defaults from the host's `~/.paseo/config.json`. So a Cursor +
+Auto draft showed Auto Accept off, or hid it, while the agent it created auto-accepted.
+- Verified on mac, 2026-12-20, Paseo 0.21.1 fork 13: the CLI and GUI creates had no permission
+  card and saved `auto_accept: true`.
+- The fix is a provider default on every host except dann. Set `auto_accept: true` in
+  `agents.providers.<id>.options` for `cursor`, `grok`, `hermes` and `opencode`, merged into any
+  existing options record:
+
+  ```json
+  { "agents": { "providers": { "cursor": { "options": { "auto_accept": true } } } } }
+  ```
+
+- Apply it with an atomic edit that keeps a backup, then run `paseo daemon reload --json`.
+  `agents.providers` is a reloadable path, so no restart is needed.
+- With the default in place, the draft shows Auto Accept on, and the launch is unattended even
+  without the hook. The hook stays as the per-agent record and the readback stamp.
+- Applied 2026-12-20 on vps-hub (operator `/steps` pick "Cursor+Hermes+OpenCode"); mac and bigmac
+  were relayed to the mac lead.
+
 # B. Commands and effects
 
 B1. `bin/ade-agent-mode check FULL_ID [--home PATH] [--json]` reads native inspect
