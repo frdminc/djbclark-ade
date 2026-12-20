@@ -80,11 +80,23 @@ sys.exit(0)
 
 FAKE_PASEO = """#!{python}
 import json, os, sys
-cfg = json.load(open(os.environ["FAKE_PASEO_CFG"]))
+cfg_path = os.environ["FAKE_PASEO_CFG"]
+cfg = json.load(open(cfg_path))
 with open(os.environ["FAKE_PASEO_LOG"], "a") as fh:
     fh.write(json.dumps(sys.argv[1:]) + "\\n")
+env_log = os.environ.get("FAKE_PASEO_ENV_LOG")
+if env_log:
+    with open(env_log, "a") as fh:
+        fh.write(json.dumps({{
+            k: os.environ.get(k) for k in ("PASEO_HOST", "PASEO_AGENT_ID", "PASEO_AGENT_CWD")
+        }}) + "\\n")
 args = sys.argv[1:]
 if args == ["plugin", "ls", "--json"]:
+    if cfg.get("ls_fail_after_first") and cfg.get("_ls_count", 0) >= 1:
+        sys.stderr.write("Error: daemon timed out\\n")
+        sys.exit(124)
+    cfg["_ls_count"] = cfg.get("_ls_count", 0) + 1
+    json.dump(cfg, open(cfg_path, "w"))
     rc = cfg.get("ls_rc", 0)
     if rc != 0:
         sys.stderr.write(cfg.get("ls_err", "Error: daemon is not running (ECONNREFUSED)\\n"))
@@ -93,10 +105,29 @@ if args == ["plugin", "ls", "--json"]:
     sys.exit(0)
 if len(args) == 3 and args[0] == "plugin" and args[1] in ("disable", "enable"):
     action, pid = args[1], args[2]
-    key = f"{{action}}_fail"
-    if pid in cfg.get(key, {{}}):
-        sys.stderr.write(cfg[key][pid] + "\\n")
-        sys.exit(1)
+    rc_map = cfg.get(f"{{action}}_rc", {{}})
+    fail_map = cfg.get(f"{{action}}_fail", {{}})
+    if action == "disable" and cfg.get("disable_actually_disables_on_fail") and pid in (fail_map or rc_map):
+        for row in cfg.get("plugins", []):
+            if row.get("id") == pid:
+                row["enabled"] = False
+                row["status"] = "disabled"
+        json.dump(cfg, open(cfg_path, "w"))
+    if pid in fail_map or pid in rc_map:
+        msg = fail_map.get(pid, "timed out")
+        code = int(rc_map.get(pid, 1))
+        if cfg.get("enable_fail_once") and action == "enable":
+            fail_map.pop(pid, None)
+            rc_map.pop(pid, None)
+            json.dump(cfg, open(cfg_path, "w"))
+        sys.stderr.write(msg + "\\n")
+        sys.exit(code)
+    if cfg.get("stateful"):
+        for row in cfg.get("plugins", []):
+            if row.get("id") == pid:
+                row["enabled"] = (action == "enable")
+                row["status"] = "running" if action == "enable" else "disabled"
+        json.dump(cfg, open(cfg_path, "w"))
     print(json.dumps({{"ok": True, "id": pid, "action": action}}))
     sys.exit(0)
 sys.stderr.write(f"unexpected fake paseo args: {{args!r}}\\n")
@@ -113,9 +144,11 @@ class UpdateFixture:
         self.outside = tmp_path / "outside"
         self.home = tmp_path / "home"
         self.state = tmp_path / "state" / "applied"
+        self.reload_state = tmp_path / "state" / "plugin-reloads.json"
         self.bin_dir = tmp_path / "trusted" / "bin"
         self.paseo_cfg = tmp_path / "paseo-cfg.json"
         self.paseo_log = tmp_path / "paseo.log"
+        self.paseo_env_log = tmp_path / "paseo-env.log"
 
         self.home.mkdir(parents=True)
         self.bin_dir.mkdir(parents=True)
@@ -131,6 +164,7 @@ class UpdateFixture:
         self.fake_paseo.write_text(FAKE_PASEO.format(python=sys.executable), encoding="utf-8")
         self.fake_paseo.chmod(self.fake_paseo.stat().st_mode | stat.S_IXUSR)
         self.paseo_log.write_text("", encoding="utf-8")
+        self.paseo_env_log.write_text("", encoding="utf-8")
         self.paseo_cfg.write_text("{}", encoding="utf-8")
 
         _sh("git", "init", "-q", "--bare", "-b", "master", str(self.origin))
@@ -160,6 +194,7 @@ class UpdateFixture:
         )
         _sh("git", "push", "-q", "origin", "master", cwd=self.seed)
         _sh("git", "clone", "-q", str(self.origin), str(self.machine))
+        _sh("git", "remote", "set-head", "origin", "master", cwd=self.machine)
         self.first = _sh("git", "rev-parse", "HEAD", cwd=self.machine)
 
     def publish(self, files: dict[str, str], message: str = "update") -> str:
@@ -182,6 +217,7 @@ class UpdateFixture:
         *extra_args: str,
         repo: Path | None = None,
         paseo_cli: str | None = None,
+        extra_env: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess[str]:
         target_repo = repo or self.machine
         env = dict(os.environ)
@@ -190,9 +226,13 @@ class UpdateFixture:
         env["ADE_DEV_CHECKOUT"] = str(self.machine.resolve())
         env.pop("ADE_ROOT", None)
         env["ADE_GUI_BUILD"] = "0"
+        env["ADE_PLUGIN_RELOAD_STATE"] = str(self.reload_state)
         env["FAKE_PASEO_CFG"] = str(self.paseo_cfg)
         env["FAKE_PASEO_LOG"] = str(self.paseo_log)
+        env["FAKE_PASEO_ENV_LOG"] = str(self.paseo_env_log)
         env["PASEO_CLI"] = str(self.fake_paseo) if paseo_cli is None else paseo_cli
+        if extra_env:
+            env.update(extra_env)
         return subprocess.run(
             [
                 sys.executable,
@@ -349,27 +389,88 @@ def test_enable_failure_after_disable_is_loud_error_naming_plugin_and_reenable_c
         ["plugin", "disable", "ade-yolo"],
         ["plugin", "enable", "ade-yolo"],
     ]
+    # Durable marker persisted for doctor and subsequent recovery.
+    persisted = json.loads(fx.reload_state.read_text(encoding="utf-8"))
+    repo_entry = persisted["repos"][str(fx.machine.resolve())]
+    assert "ade-yolo" in repo_entry["disabled_plugins"]
+    assert repo_entry["disabled_plugins"]["ade-yolo"]["re_enable_cmd"] == "paseo plugin enable ade-yolo"
 
 
-def test_disable_failure_does_not_call_enable_and_exits_error(tmp_path: Path):
+def test_enable_timeout_rc124_reports_disabled_and_reenable_cmd(tmp_path: Path):
     fx = UpdateFixture(tmp_path)
     fx.set_paseo({
         "plugins": _sample_plugins(fx.machine, fx.outside),
-        "disable_fail": {"ade-yolo": "daemon busy"},
+        "enable_rc": {"ade-yolo": 124},
+        "enable_fail": {"ade-yolo": "timed out after 30s"},
     })
     fx.publish({"plugins/ade-yolo/server/index.mjs": "export const v = 2;\n"})
 
     r = fx.run_update("--json")
     assert r.returncode == 4
     data = json.loads(r.stdout)
-    pr = data["plugin_reloads"]
-    assert pr["state"] == "error"
-    assert pr["failed"][0]["stage"] == "disable"
-    assert pr["failed"][0]["disabled_left_off"] is False
-    assert fx.paseo_calls() == [
+    fail = data["plugin_reloads"]["failed"][0]
+    assert fail["stage"] == "enable"
+    assert fail["disabled_left_off"] is True
+    assert fail["re_enable_cmd"] == "paseo plugin enable ade-yolo"
+    assert "paseo plugin enable ade-yolo" in data["error"]
+
+
+def test_disable_failure_probes_real_state_enabled_vs_disabled_vs_unknown(tmp_path: Path):
+    # Case A: disable fails and follow-up ls confirms plugin stayed enabled.
+    fx_a = UpdateFixture(tmp_path / "a")
+    fx_a.set_paseo({
+        "plugins": _sample_plugins(fx_a.machine, fx_a.outside),
+        "disable_fail": {"ade-yolo": "daemon busy"},
+    })
+    fx_a.publish({"plugins/ade-yolo/server/index.mjs": "export const v = 2;\n"})
+    ra = fx_a.run_update("--json")
+    assert ra.returncode == 4
+    fa = json.loads(ra.stdout)["plugin_reloads"]["failed"][0]
+    assert fa["stage"] == "disable"
+    assert fa["plugin_state"] == "enabled"
+    assert fa["disabled_left_off"] is False
+    assert fx_a.paseo_calls() == [
         ["plugin", "ls", "--json"],
         ["plugin", "disable", "ade-yolo"],
+        ["plugin", "ls", "--json"],
     ]
+
+    # Case B: disable times out (rc 124), daemon actually disabled it, follow-up ls catches it.
+    fx_b = UpdateFixture(tmp_path / "b")
+    fx_b.set_paseo({
+        "plugins": _sample_plugins(fx_b.machine, fx_b.outside),
+        "disable_rc": {"ade-yolo": 124},
+        "disable_fail": {"ade-yolo": "timed out after 30s"},
+        "disable_actually_disables_on_fail": True,
+    })
+    fx_b.publish({"plugins/ade-yolo/server/index.mjs": "export const v = 2;\n"})
+    rb = fx_b.run_update("--json")
+    assert rb.returncode == 4
+    db = json.loads(rb.stdout)
+    fb = db["plugin_reloads"]["failed"][0]
+    assert fb["plugin_state"] == "disabled"
+    assert fb["disabled_left_off"] is True
+    assert fb["re_enable_cmd"] == "paseo plugin enable ade-yolo"
+    assert "paseo plugin enable ade-yolo" in db["error"]
+
+    # Case C: disable times out (rc 124) and follow-up ls fails -> state is UNKNOWN, never False!
+    fx_c = UpdateFixture(tmp_path / "c")
+    fx_c.set_paseo({
+        "plugins": _sample_plugins(fx_c.machine, fx_c.outside),
+        "disable_rc": {"ade-yolo": 124},
+        "disable_fail": {"ade-yolo": "timed out after 30s"},
+        "ls_fail_after_first": True,
+    })
+    fx_c.publish({"plugins/ade-yolo/server/index.mjs": "export const v = 2;\n"})
+    rc = fx_c.run_update("--json")
+    assert rc.returncode == 4
+    dc = json.loads(rc.stdout)
+    fc = dc["plugin_reloads"]["failed"][0]
+    assert fc["plugin_state"] == "unknown"
+    assert fc["disabled_left_off"] is None
+    assert fc["re_enable_cmd"] == "paseo plugin enable ade-yolo"
+    assert "UNKNOWN" in dc["error"]
+    assert "paseo plugin enable ade-yolo" in dc["error"]
 
 
 def test_missing_paseo_skips_quietly_with_note(tmp_path: Path):
@@ -385,15 +486,49 @@ def test_missing_paseo_skips_quietly_with_note(tmp_path: Path):
     assert pr["reloaded"] == []
 
 
-def test_unreachable_daemon_skips_quietly_with_note(tmp_path: Path):
+def test_unreachable_daemon_skips_quietly_and_persists_pending_retry(tmp_path: Path):
     fx = UpdateFixture(tmp_path)
     fx.set_paseo({"ls_rc": 1, "ls_err": "Error: connect ECONNREFUSED 127.0.0.1:7263\n"})
     fx.publish({"plugins/ade-yolo/server/index.mjs": "export const v = 2;\n"})
 
-    r = fx.run_update()
-    assert r.returncode == 0, r.stdout + r.stderr
-    assert "paseo plugins: skipped (paseo daemon unreachable:" in r.stdout
+    r1 = fx.run_update()
+    assert r1.returncode == 0, r1.stdout + r1.stderr
+    assert "paseo plugins: skipped (paseo daemon unreachable:" in r1.stdout
     assert fx.paseo_calls() == [["plugin", "ls", "--json"]]
+
+    # Daemon comes back; checkout is already current, yet next apply retries the missed reload!
+    fx.clear_paseo_log()
+    fx.set_paseo({"plugins": _sample_plugins(fx.machine, fx.outside)})
+    r2 = fx.run_update("--json")
+    assert r2.returncode == 0, r2.stdout + r2.stderr
+    d2 = json.loads(r2.stdout)
+    assert [row["id"] for row in d2["plugin_reloads"]["reloaded"]] == ["ade-yolo"]
+    assert d2["plugin_reloads"]["pending_from_rev"] is None
+    assert fx.paseo_calls() == [
+        ["plugin", "ls", "--json"],
+        ["plugin", "disable", "ade-yolo"],
+        ["plugin", "enable", "ade-yolo"],
+    ]
+
+
+def test_manual_git_merge_followed_by_plain_ade_update_reloads_changed_plugin(tmp_path: Path):
+    fx = UpdateFixture(tmp_path)
+    fx.set_paseo({"plugins": _sample_plugins(fx.machine, fx.outside)})
+    fx.publish({"plugins/ade-claim/server/index.mjs": "export const v = 2;\n"}, "c1")
+    r1 = fx.run_update("--json")
+    assert r1.returncode == 0
+    fx.clear_paseo_log()
+
+    # Manual fast-forward outside ade-update touches ade-yolo.
+    c2 = fx.publish({"plugins/ade-yolo/server/index.mjs": "export const v = 2;\n"}, "c2")
+    _sh("git", "fetch", "-q", "origin", cwd=fx.machine)
+    _sh("git", "merge", "--ff-only", c2, cwd=fx.machine)
+
+    # Plain ade-update sees HEAD == new_head but diffs from last_reloaded_rev and reloads ade-yolo!
+    r2 = fx.run_update("--json")
+    assert r2.returncode == 0, r2.stdout + r2.stderr
+    d2 = json.loads(r2.stdout)
+    assert [row["id"] for row in d2["plugin_reloads"]["reloaded"]] == ["ade-yolo"]
 
 
 def test_non_canonical_repo_never_reloads_plugins(tmp_path: Path):
@@ -409,6 +544,67 @@ def test_non_canonical_repo_never_reloads_plugins(tmp_path: Path):
     assert data["plugin_reloads"]["mode"] == "report-only"
     assert data["plugin_reloads"]["state"] == "skipped"
     assert fx.paseo_calls() == []
+
+
+def test_containment_rejects_sibling_prefix_dotdot_and_escaping_symlink(tmp_path: Path):
+    fx = UpdateFixture(tmp_path)
+    sibling = tmp_path / "machine-other" / "plugins" / "ade-sibling"
+    sibling.mkdir(parents=True)
+    outside_target = tmp_path / "escaped-outside"
+    outside_target.mkdir()
+    escape_link = fx.machine / "plugins" / "ade-escape"
+    escape_link.symlink_to(outside_target, target_is_directory=True)
+    dotdot_path = str(fx.machine / "plugins" / ".." / ".." / "machine-other" / "plugins" / "ade-sibling")
+
+    plugins = [
+        {
+            "id": "ade-sibling",
+            "path": str(sibling),
+            "enabled": True,
+            "status": "running",
+            "installation": {"identity": {"kind": "directory", "path": str(sibling)}},
+        },
+        {
+            "id": "ade-dotdot",
+            "path": dotdot_path,
+            "enabled": True,
+            "status": "running",
+            "installation": {"identity": {"kind": "directory", "path": dotdot_path}},
+        },
+        {
+            "id": "ade-escape",
+            "path": str(escape_link),
+            "enabled": True,
+            "status": "running",
+            "installation": {"identity": {"kind": "directory", "path": str(escape_link)}},
+        },
+    ]
+    fx.set_paseo({"plugins": plugins})
+    fx.publish({"plugins/ade-yolo/server/index.mjs": "export const v = 2;\n"})
+
+    r = fx.run_update("--json")
+    assert r.returncode == 0, r.stdout + r.stderr
+    data = json.loads(r.stdout)
+    assert data["plugin_reloads"]["reloaded"] == []
+    assert fx.paseo_calls() == [["plugin", "ls", "--json"]]
+
+
+def test_paseo_env_scrubs_host_and_agent_id(tmp_path: Path):
+    fx = UpdateFixture(tmp_path)
+    fx.set_paseo({"plugins": _sample_plugins(fx.machine, fx.outside)})
+    fx.publish({"plugins/ade-yolo/server/index.mjs": "export const v = 2;\n"})
+
+    r = fx.run_update(
+        "--json",
+        extra_env={"PASEO_HOST": "remote.example:7263", "PASEO_AGENT_ID": "agent-123", "PASEO_AGENT_CWD": "/elsewhere"},
+    )
+    assert r.returncode == 0, r.stdout + r.stderr
+    env_rows = [json.loads(ln) for ln in fx.paseo_env_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(env_rows) == 3
+    for row in env_rows:
+        assert row["PASEO_HOST"] is None
+        assert row["PASEO_AGENT_ID"] is None
+        assert row["PASEO_AGENT_CWD"] is None
 
 
 def test_plugin_reload_from_reloads_on_detached_rollback_and_unhold(tmp_path: Path):
@@ -429,6 +625,153 @@ def test_plugin_reload_from_reloads_on_detached_rollback_and_unhold(tmp_path: Pa
         ["plugin", "disable", "ade-yolo"],
         ["plugin", "enable", "ade-yolo"],
     ]
+
+
+def test_promote_surfaces_disabled_plugin_in_row_hold_ping_and_rollback_and_doctor(
+    tmp_path: Path, monkeypatch, capsys,
+):
+    """Adversary R1 blocking finding #1: promote with enable failure must never hide a
+    disabled plugin behind a 200-char prefix, rollback must attempt re-enable, and doctor
+    must fail (error) while the plugin remains left disabled."""
+    mod = _load_script_module("ade_update_auto_blocking_test", ADE_UPDATE_AUTO)
+    claims_lib = _load_script_module("ade_claims_blocking_test", REPO / "bin" / "ade_claims.py")
+    monkeypatch.setenv("ADE_CLAIMS_DIR", str(tmp_path / "claims"))
+
+    fx = UpdateFixture(tmp_path)
+    c1 = fx.publish({"plugins/ade-yolo/server/index.mjs": "export const v = 2;\n"}, "v2")
+
+    # Configure stateful fake paseo where enable fails persistently (even on rollback).
+    fx.set_paseo({
+        "stateful": True,
+        "plugins": _sample_plugins(fx.machine, fx.outside),
+        "enable_fail": {"ade-yolo": "plugin failed to start: bad export"},
+    })
+    monkeypatch.setenv("HOME", str(fx.home))
+    monkeypatch.setenv("SKILL_EVERYWHERE_ADE", str(fx.machine / "skills"))
+    monkeypatch.setenv("ADE_DEV_CHECKOUT", str(fx.machine.resolve()))
+    monkeypatch.setenv("ADE_UPDATE_CANONICAL_REPO", str(fx.machine.resolve()))
+    monkeypatch.delenv("ADE_ROOT", raising=False)
+    monkeypatch.setenv("ADE_GUI_BUILD", "0")
+    monkeypatch.setenv("ADE_PLUGIN_RELOAD_STATE", str(fx.reload_state))
+    monkeypatch.setenv("FAKE_PASEO_CFG", str(fx.paseo_cfg))
+    monkeypatch.setenv("FAKE_PASEO_LOG", str(fx.paseo_log))
+    monkeypatch.setenv("PASEO_CLI", str(fx.fake_paseo))
+
+    state = tmp_path / "state" / "update-auto.json"
+    hold_file = tmp_path / "cfg" / "update-auto.hold"
+    pings: list[str] = []
+    t0 = 1_800_000_000.0
+    mod._write_state(state, {"schema_version": 1, "first_seen": {"djbclark-ade": {c1: mod._format_utc(t0 - 15 * 3600)}}})
+
+    rc = mod.run_promote(
+        repo=fx.machine,
+        as_json=True,
+        state_path=state,
+        hold_file=hold_file,
+        ring=0,
+        soak_hours=12.0,
+        now_epoch=t0,
+        update_bin=fx.bin_dir / "ade-update",
+        ping_fn=pings.append,
+        claims_mod=claims_lib,
+        host_name="vps-hub",
+        include_ops=False,
+        paseo_ls=lambda: ([], None),
+    )
+    assert rc == mod.EXIT_ERROR
+    out = json.loads(capsys.readouterr().out)
+    row = out["checkouts"]["djbclark-ade"]
+    assert row["outcome"] == "rolled_back"
+    assert any(f["id"] == "ade-yolo" and f["re_enable_cmd"] == "paseo plugin enable ade-yolo" for f in row["plugin_reload_failures"])
+    assert "paseo plugin enable ade-yolo" in row["detail"]
+
+    # Hold record and hermes-ping both carry the full uncut plugin id and recovery command!
+    assert hold_file.is_file()
+    hold_text = hold_file.read_text(encoding="utf-8")
+    assert "paseo plugin enable ade-yolo" in hold_text
+    assert any("paseo plugin enable ade-yolo" in p for p in pings)
+
+    # Rollback relink attempted to re-enable ade-yolo (even though it was disabled!).
+    assert fx.paseo_calls().count(["plugin", "enable", "ade-yolo"]) == 2
+
+    # Doctor sees the still-disabled plugin and fails with status="error" + re-enable command!
+    paseo_cfg_now = json.loads(fx.paseo_cfg.read_text(encoding="utf-8"))
+
+    def doc_runner(argv: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+        if argv == ["paseo", "plugin", "ls", "--json"]:
+            return subprocess.CompletedProcess(argv, 0, json.dumps(paseo_cfg_now["plugins"]), "")
+        if argv == ["paseo", "daemon", "status", "--json"]:
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"startedAt": "2026-12-16T18:40:41.402Z"}), "")
+        if argv[0] == "git":
+            return subprocess.run(argv, cwd=cwd, capture_output=True, text=True, check=False)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    doc_rows = ai.observe_stale_checkout_plugins(
+        fx.machine, runner=doc_runner, reload_state_path=fx.reload_state,
+    )
+    by_id = {o.id: o for o in doc_rows}
+    assert by_id["ade-yolo"].status == "error"
+    assert "paseo plugin enable ade-yolo" in by_id["ade-yolo"].detail
+
+
+def test_promote_rollback_recovers_disabled_plugin_when_enable_succeeds_on_rollback(
+    tmp_path: Path, monkeypatch, capsys,
+):
+    mod = _load_script_module("ade_update_auto_recover_test", ADE_UPDATE_AUTO)
+    claims_lib = _load_script_module("ade_claims_recover_test", REPO / "bin" / "ade_claims.py")
+    monkeypatch.setenv("ADE_CLAIMS_DIR", str(tmp_path / "claims"))
+
+    fx = UpdateFixture(tmp_path)
+    c1 = fx.publish({"plugins/ade-yolo/server/index.mjs": "export const v = 2;\n"}, "v2")
+
+    # Enable fails ONCE on broken c1, then succeeds after rollback restores c0.
+    fx.set_paseo({
+        "stateful": True,
+        "enable_fail_once": True,
+        "plugins": _sample_plugins(fx.machine, fx.outside),
+        "enable_fail": {"ade-yolo": "broken v2 syntax"},
+    })
+    monkeypatch.setenv("HOME", str(fx.home))
+    monkeypatch.setenv("SKILL_EVERYWHERE_ADE", str(fx.machine / "skills"))
+    monkeypatch.setenv("ADE_DEV_CHECKOUT", str(fx.machine.resolve()))
+    monkeypatch.setenv("ADE_UPDATE_CANONICAL_REPO", str(fx.machine.resolve()))
+    monkeypatch.delenv("ADE_ROOT", raising=False)
+    monkeypatch.setenv("ADE_GUI_BUILD", "0")
+    monkeypatch.setenv("ADE_PLUGIN_RELOAD_STATE", str(fx.reload_state))
+    monkeypatch.setenv("FAKE_PASEO_CFG", str(fx.paseo_cfg))
+    monkeypatch.setenv("FAKE_PASEO_LOG", str(fx.paseo_log))
+    monkeypatch.setenv("PASEO_CLI", str(fx.fake_paseo))
+
+    state = tmp_path / "state" / "update-auto.json"
+    hold_file = tmp_path / "cfg" / "update-auto.hold"
+    t0 = 1_800_000_000.0
+    mod._write_state(state, {"schema_version": 1, "first_seen": {"djbclark-ade": {c1: mod._format_utc(t0 - 15 * 3600)}}})
+
+    rc = mod.run_promote(
+        repo=fx.machine,
+        as_json=True,
+        state_path=state,
+        hold_file=hold_file,
+        ring=0,
+        soak_hours=12.0,
+        now_epoch=t0,
+        update_bin=fx.bin_dir / "ade-update",
+        ping_fn=lambda _: None,
+        claims_mod=claims_lib,
+        host_name="vps-hub",
+        include_ops=False,
+        paseo_ls=lambda: ([], None),
+    )
+    assert rc == mod.EXIT_ERROR
+    out = json.loads(capsys.readouterr().out)
+    row = out["checkouts"]["djbclark-ade"]
+    assert row["rollback_recovered_plugins"] == ["ade-yolo"]
+    # Plugin is now back to enabled=True and disabled_plugins marker cleared!
+    paseo_cfg_now = json.loads(fx.paseo_cfg.read_text(encoding="utf-8"))
+    yolo_row = next(p for p in paseo_cfg_now["plugins"] if p["id"] == "ade-yolo")
+    assert yolo_row["enabled"] is True
+    persisted = json.loads(fx.reload_state.read_text(encoding="utf-8"))
+    assert persisted["repos"][str(fx.machine.resolve())]["disabled_plugins"] == {}
 
 
 def test_ade_update_auto_passes_plugin_reload_from_on_rollback_and_unhold(
@@ -480,7 +823,6 @@ sys.exit(0)
     t0 = 1_800_000_000.0
     mod._write_state(state, {"schema_version": 1, "first_seen": {"djbclark-ade": {c1: mod._format_utc(t0 - 15 * 3600)}}})
 
-    # Promote moves c0 -> c1, fails smoke check -> rolls back to c0 and calls ade-update --allow-detached --plugin-reload-from c1.
     rc = mod.run_promote(
         repo=work, as_json=True, state_path=state, hold_file=hold_file, ring=0, soak_hours=12.0,
         now_epoch=t0, update_bin=fake_upd, ping_fn=lambda _: None, claims_mod=claims_lib,
@@ -496,7 +838,6 @@ sys.exit(0)
     assert "--plugin-reload-from" in rb_calls[0]
     assert rb_calls[0][rb_calls[0].index("--plugin-reload-from") + 1] == c1
 
-    # Publish soaked fix c2 and run_unhold -> must pass --plugin-reload-from c0.
     c2 = _commit(seed, "c2", {"plugins/ade-yolo/index.mjs": "v2\n"})
     _sh("git", "push", "-q", "origin", "master", cwd=seed)
     rc_s = mod.run_unhold(
@@ -568,9 +909,11 @@ def test_doctor_flags_stale_plugin_using_daemon_startedAt(tmp_path: Path):
             return subprocess.run(argv, cwd=cwd, capture_output=True, text=True, check=False)
         raise AssertionError(f"unexpected command: {argv}")
 
-    rows = ai.observe_stale_checkout_plugins(repo, runner=runner)
+    rows = ai.observe_stale_checkout_plugins(
+        repo, runner=runner, reload_state_path=tmp_path / "no-state.json",
+    )
     by_id = {row.id: row for row in rows}
-    assert set(by_id) == {"ade-claim", "ade-yolo"}
+    assert set(by_id) == {"ade-claim", "ade-disabled", "ade-yolo"}
 
     assert by_id["ade-yolo"].kind == "paseo-plugin"
     assert by_id["ade-yolo"].status == "warn"
@@ -579,6 +922,10 @@ def test_doctor_flags_stale_plugin_using_daemon_startedAt(tmp_path: Path):
 
     assert by_id["ade-claim"].status == "ok"
     assert "paseo daemon status (startedAt)" in by_id["ade-claim"].detail
+
+    assert by_id["ade-disabled"].status == "warn"
+    assert "paseo plugin enable ade-disabled" in by_id["ade-disabled"].detail
+
     # Never invokes ps when startedAt is present.
     assert not any(a[0] == "ps" for a in seen_argv)
 
@@ -600,9 +947,11 @@ def test_doctor_falls_back_to_ps_start_time_when_startedAt_absent(tmp_path: Path
             return subprocess.run(argv, cwd=cwd, capture_output=True, text=True, check=False)
         raise AssertionError(f"unexpected command: {argv}")
 
-    rows = ai.observe_stale_checkout_plugins(repo, runner=runner)
+    rows = ai.observe_stale_checkout_plugins(
+        repo, runner=runner, reload_state_path=tmp_path / "no-state.json",
+    )
     by_id = {row.id: row for row in rows}
-    assert set(by_id) == {"ade-claim", "ade-yolo"}
+    assert set(by_id) == {"ade-claim", "ade-disabled", "ade-yolo"}
     assert by_id["ade-yolo"].status == "warn"
     assert "process start time (ps pid 4243)" in by_id["ade-yolo"].detail
     assert "paseo plugin disable ade-yolo && paseo plugin enable ade-yolo" in by_id["ade-yolo"].detail
@@ -611,9 +960,90 @@ def test_doctor_falls_back_to_ps_start_time_when_startedAt_absent(tmp_path: Path
     assert ["ps", "-o", "lstart=", "-p", "4243"] in seen_argv
 
 
+def test_doctor_clears_warning_after_ade_update_reload_marker(tmp_path: Path):
+    repo, outside = _make_doctor_git_repo(tmp_path)
+    head_sha = _sh("git", "rev-parse", "HEAD", cwd=repo)
+    plugins = _sample_plugins(repo, outside)
+    state_file = tmp_path / "plugin-reloads.json"
+    state_file.write_text(json.dumps({
+        "version": 1,
+        "repos": {
+            str(repo.resolve()): {
+                "disabled_plugins": {},
+                "reloaded_at": {
+                    "ade-yolo": {"rev": head_sha, "at": "2026-12-16T22:15:00Z"},
+                },
+            }
+        },
+    }), encoding="utf-8")
+
+    def runner(argv: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+        if argv == ["paseo", "plugin", "ls", "--json"]:
+            return subprocess.CompletedProcess(argv, 0, json.dumps(plugins), "")
+        if argv == ["paseo", "daemon", "status", "--json"]:
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"startedAt": "2026-12-16T18:40:41.402Z"}), "")
+        if argv[0] == "git":
+            return subprocess.run(argv, cwd=cwd, capture_output=True, text=True, check=False)
+        raise AssertionError(f"unexpected command: {argv}")
+
+    rows = ai.observe_stale_checkout_plugins(repo, runner=runner, reload_state_path=state_file)
+    by_id = {row.id: row for row in rows}
+    assert by_id["ade-yolo"].status == "ok"
+    assert "reloaded by ade-update" in by_id["ade-yolo"].detail
+
+    # A subsequent commit to plugins/ade-yolo after the reload rev triggers warn again!
+    _commit(repo, "post-reload yolo edit", {"plugins/ade-yolo/server/index.mjs": "export const yolo = 3;\n"})
+    rows2 = ai.observe_stale_checkout_plugins(repo, runner=runner, reload_state_path=state_file)
+    by_id2 = {row.id: row for row in rows2}
+    assert by_id2["ade-yolo"].status == "warn"
+    assert "changed since ade-update reload" in by_id2["ade-yolo"].detail
+
+
+def test_doctor_catches_late_pull_of_older_commit_via_reflog(tmp_path: Path):
+    repo = tmp_path / "ade"
+    outside = tmp_path / "outside"
+    repo.mkdir()
+    (outside / "plugins" / "ade-coord").mkdir(parents=True)
+    _sh("git", "init", "-q", "-b", "master", str(repo))
+    c0 = _commit(
+        repo, "base",
+        {"plugins/ade-yolo/server/index.mjs": "export const v = 1;\n"},
+        commit_date="2026-12-10T00:00:00Z",
+    )
+    # Second commit has a committer date BEFORE daemon start (Dec 16 18:40Z),
+    # simulating an older PR commit fast-forwarded into the checkout AFTER daemon start.
+    _commit(
+        repo, "older-dated commit pulled late",
+        {"plugins/ade-yolo/server/index.mjs": "export const v = 2;\n"},
+        commit_date="2026-12-15T12:00:00Z",
+    )
+    plugins = [p for p in _sample_plugins(repo, outside) if p["id"] == "ade-yolo"]
+
+    def runner(argv: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+        if argv == ["paseo", "plugin", "ls", "--json"]:
+            return subprocess.CompletedProcess(argv, 0, json.dumps(plugins), "")
+        if argv == ["paseo", "daemon", "status", "--json"]:
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"startedAt": "2026-12-16T18:40:41Z"}), "")
+        if argv[:5] == ["git", "--no-optional-locks", "-C", str(repo.resolve()), "rev-parse"] and argv[-1].startswith("HEAD@{"):
+            # Simulate reflog saying checkout was at c0 when daemon started.
+            return subprocess.CompletedProcess(argv, 0, c0 + "\n", "")
+        if argv[0] == "git":
+            return subprocess.run(argv, cwd=cwd, capture_output=True, text=True, check=False)
+        raise AssertionError(f"unexpected command: {argv}")
+
+    rows = ai.observe_stale_checkout_plugins(
+        repo, runner=runner, reload_state_path=tmp_path / "no-state.json",
+    )
+    assert len(rows) == 1
+    assert rows[0].id == "ade-yolo"
+    assert rows[0].status == "warn"
+    assert "reflog" in rows[0].detail
+    assert "paseo plugin disable ade-yolo && paseo plugin enable ade-yolo" in rows[0].detail
+
+
 def test_doctor_warns_when_daemon_start_time_unavailable(tmp_path: Path):
     repo, outside = _make_doctor_git_repo(tmp_path)
-    plugins = _sample_plugins(repo, outside)
+    plugins = [p for p in _sample_plugins(repo, outside) if p["enabled"]]
 
     def runner(argv: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
         if argv == ["paseo", "plugin", "ls", "--json"]:
@@ -622,7 +1052,9 @@ def test_doctor_warns_when_daemon_start_time_unavailable(tmp_path: Path):
             return subprocess.CompletedProcess(argv, 1, "", "daemon status failed")
         raise AssertionError(f"unexpected command: {argv}")
 
-    rows = ai.observe_stale_checkout_plugins(repo, runner=runner)
+    rows = ai.observe_stale_checkout_plugins(
+        repo, runner=runner, reload_state_path=tmp_path / "no-state.json",
+    )
     assert len(rows) == 1
     assert rows[0].kind == "paseo-plugin"
     assert rows[0].id == "checkout-plugins"
@@ -630,7 +1062,9 @@ def test_doctor_warns_when_daemon_start_time_unavailable(tmp_path: Path):
     assert "ade-yolo" in rows[0].detail
 
 
-def test_doctor_integration_surfaces_stale_plugin_row_without_failing_exit(tmp_path: Path):
+def test_doctor_integration_fails_on_ade_update_disabled_plugin_and_stays_zero_on_warn(
+    tmp_path: Path, monkeypatch,
+):
     repo, outside = _make_doctor_git_repo(tmp_path)
     (repo / "config").mkdir(exist_ok=True)
     (repo / "config" / "install.schema.json").write_text(
@@ -650,6 +1084,8 @@ def test_doctor_integration_surfaces_stale_plugin_row_without_failing_exit(tmp_p
     plugins = _sample_plugins(repo, outside)
     fake_home = tmp_path / "fake-home"
     fake_home.mkdir()
+    state_file = tmp_path / "plugin-reloads.json"
+    monkeypatch.setenv("ADE_PLUGIN_RELOAD_STATE", str(state_file))
 
     def runner(argv: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
         if argv == ["paseo", "plugin", "ls", "--json"]:
@@ -678,3 +1114,33 @@ def test_doctor_integration_surfaces_stale_plugin_row_without_failing_exit(tmp_p
     assert by_id["ade-yolo"].status == "warn"
     assert "paseo plugin disable ade-yolo && paseo plugin enable ade-yolo" in by_id["ade-yolo"].detail
     assert by_id["ade-claim"].status == "ok"
+
+    # Now record ade-disabled as left disabled by ade-update -> doctor must exit 1 (error)!
+    state_file.write_text(json.dumps({
+        "version": 1,
+        "repos": {
+            str(repo.resolve()): {
+                "disabled_plugins": {
+                    "ade-disabled": {
+                        "dir": "plugins/ade-disabled",
+                        "stage": "enable",
+                        "error": "enable failed",
+                        "re_enable_cmd": "paseo plugin enable ade-disabled",
+                        "at": "2026-12-20T19:00:00Z",
+                    }
+                },
+                "reloaded_at": {},
+            }
+        },
+    }), encoding="utf-8")
+    obs2, rc2 = ai.doctor(
+        catalog,
+        runner=runner,
+        skip_jobs=True,
+        skip_credential_bak=True,
+        wiring_home=fake_home,
+    )
+    assert rc2 == 1
+    by_id2 = {o.id: o for o in obs2 if o.kind == "paseo-plugin"}
+    assert by_id2["ade-disabled"].status == "error"
+    assert "paseo plugin enable ade-disabled" in by_id2["ade-disabled"].detail

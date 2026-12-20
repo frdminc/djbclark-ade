@@ -140,19 +140,39 @@ to `NEW` — or when `bin/ade-update-auto` rollback/unhold passes
 `--plugin-reload-from OLD` after moving `HEAD` — step 3f inspects
 `paseo plugin ls --json` for enabled directory-installed plugins whose resolved
 path lives inside that checkout. For each plugin with changed files under its
-directory (`git diff --name-only -z OLD NEW -- <dir>`), it runs
-`paseo plugin disable <id>` then `paseo plugin enable <id>` via argv lists
-(never a shell) and reports results in human output and JSON `plugin_reloads`.
-`--check` reports `would_reload` without mutating Paseo. Git-installed plugins,
-disabled plugins, and directory plugins outside the checkout are untouched. If
-`paseo` is missing or the daemon is unreachable, the step skips with a note. If
-`enable` fails after `disable` succeeds, `ade-update` exits 4 with an explicit
-error naming the plugin and the exact `paseo plugin enable <id>` command.
+directory (`git diff --name-only -z --no-renames OLD NEW -- :(literal)<dir>`),
+it runs `paseo plugin disable <id>` then `paseo plugin enable <id>` via argv
+lists (never a shell) and reports results in human output and JSON
+`plugin_reloads`. `--check` reports `would_reload` without mutating Paseo.
+Git-installed plugins, operator-disabled plugins, and directory plugins outside
+the checkout are untouched. If `paseo` is missing or the daemon is unreachable,
+the step skips with a note and records `pending_from_rev` in
+`~/.local/state/djbclark-ade/plugin-reloads.json` (mode `0600`) so the next
+`ade-update` run retries the reload. If `disable` fails or times out,
+`ade-update` re-reads `paseo plugin ls --json` rather than guessing whether the
+plugin stayed enabled, and includes `paseo plugin enable <id>` whenever the
+state is disabled or unknown. If `enable` fails after `disable` succeeded,
+`ade-update` persists a `disabled_plugins` marker, exits 4 with an explicit
+error naming the plugin and `paseo plugin enable <id>`, and `ade-update-auto`
+surfaces that exact recovery command in its row, hold record, and ping (and
+rollback/unhold retries re-enabling plugins marked in `disabled_plugins`).
 
-`bin/ade-install doctor` includes a read-only `paseo-plugin` staleness check
-for enabled directory-installed plugins under the checkout: it compares each
-plugin directory's newest commit (`git log -1 --format=%ct %H -- <dir>`) against
-the Paseo daemon start time from `paseo daemon status --json` (`startedAt`, or
-`ps -o lstart= -p <workerPid|pid>` in UTC when `startedAt` is absent), flagging
-newer commits with a `warn` row and the `paseo plugin disable <id> && paseo
-plugin enable <id>` fix hint.
+`bin/ade-install doctor` includes a read-only `paseo-plugin` check for
+directory-installed plugins under the checkout:
+- Disabled in-checkout directory plugins are flagged with the `paseo plugin
+  enable <id>` command (`error`, failing doctor exit 1, when marked as left
+  disabled by `ade-update`; advisory `warn` otherwise).
+- Enabled in-checkout directory plugins honor post-daemon-start `ade-update`
+  reload records (`reloaded_at` in `plugin-reloads.json`), check git reflog
+  `HEAD@{<daemon_iso>}` to catch late pulls of older-dated commits, and fall
+  back to comparing the newest commit (`git log -1 --format=%ct %H --
+  :(literal)<dir>`) against the Paseo daemon start time from `paseo daemon
+  status --json` (`startedAt`, or `ps -o lstart= -p <workerPid|pid>` in UTC
+  when `startedAt` is absent). Note: a manual `paseo plugin disable && enable`
+  outside `ade-update` does not change daemon `startedAt` or
+  `plugin-reloads.json`, so its warning persists until the next `ade-update`
+  reload or daemon restart.
+- Manual `ade-update` and `ade-update-auto --apply-checkout` do not run the
+  mid-turn busy-fleet preflight that `--apply` and `--promote` enforce, so a
+  manual reload mid-turn can briefly drop plugin hooks during the disable/enable
+  window.
