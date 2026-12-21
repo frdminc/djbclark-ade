@@ -4979,10 +4979,10 @@ def route(kind: str, *, quota: dict[str, Any] | None = None,
             missing_profile = True
             skipped.append(f"{svc.name}: no model profile for {kind}")
             continue
-        if kind != "api-only" and not service_ready(svc):
+        ready_target = (replace(svc, ready_probe="pi")
+                        if prefer_fallback and eff_agent == "pi" and svc.ready_probe == "cursor-or-pi" else svc)
+        if kind != "api-only" and not service_ready(ready_target):
             continue                       # e.g. omp without a working Anthropic login
-        if prefer_fallback and eff_agent == "pi" and "pi" not in paseo_providers():
-            continue
         if kind == "frontier" and frontier_floor_gates(svc, quota.get(svc.name) or {}):
             continue                       # Fable short: wait for its window, never hand a frontier slice to Opus (operator 2026-11-13)
         if kind == "frontier" and _is_named_claude_profile(svc.acp_agent):
