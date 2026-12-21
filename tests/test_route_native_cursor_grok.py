@@ -193,3 +193,43 @@ def test_pi_grok_xai_oauth_is_never_picked(monkeypatch, tmp_path):
     for svc in r.SERVICES:
         for spec in (*svc.models.values(), *svc.fallback_models.values()):
             assert not spec.strip().lower().startswith("xai-oauth/"), (svc.name, spec)
+
+
+@pytest.mark.parametrize("cursor_status", ["available", "error"])
+def test_pi_defaults_never_picks_cursor_auto(monkeypatch, cursor_status):
+    """M1: Pi ade/auto keeps only Composer 2.5 (pi_auto_fallback=True) and never selects cursor-auto."""
+    assert r.BY_NAME["cursor"].pi_auto_fallback is True
+    assert r.BY_NAME["cursor-auto"].pi_auto_fallback is False
+    rows = _provider_rows(cursor_status=cursor_status, pi_status="available")
+    monkeypatch.setattr(r, "_read_provider_rows", lambda: rows)
+
+    models_with_auto = ["cursor/auto", "cursor/composer-2.5", "zai/glm-5.3-flash"]
+    # Even with cursor-auto at 95% and Composer drained, ade/auto must never select cursor-auto.
+    auto_only_quota = _drained(**{"cursor-auto": 95.0})
+    for kind in ("code", "bulk"):
+        res = defaults.choose(kind, models_with_auto, quota=auto_only_quota, age=0)
+        assert res["service"] != "cursor-auto", (cursor_status, kind, res)
+        assert res.get("model_id") != "cursor/auto", (cursor_status, kind, res)
+
+    # With both cursor-auto (rank 14) and cursor Composer (rank 20) healthy, ade/auto picks Composer, not Auto.
+    both_quota = _drained(**{"cursor-auto": 95.0, "cursor": 90.0})
+    code_res = defaults.choose("code", models_with_auto, quota=both_quota, age=0)
+    assert code_res["service"] == "cursor"
+    assert code_res["model_id"] == "cursor/composer-2.5"
+    bulk_res = defaults.choose("bulk", models_with_auto, quota=both_quota, age=0)
+    assert bulk_res["service"] == "cursor"
+    assert bulk_res["model_id"] == "cursor/composer-2.5"
+
+
+def test_pi_cursor_auto_and_default_map_to_cursor_auto_pool():
+    """M1 accounting: pi/cursor/auto and pi/cursor/default bill the Cursor Auto pool, not third_party."""
+    assert r.map_agent_to_provider("pi", "cursor/auto") == ("cursor", "auto")
+    assert r.map_agent_to_provider("pi", "cursor/default") == ("cursor", "auto")
+    assert r.map_agent_to_provider("pi", "cursor/AUTO") == ("cursor", "auto")
+    assert r.map_agent_to_provider("pi", "cursor/composer-2.5") == ("cursor", "third_party")
+    assert r.pool_service(*r.map_agent_to_provider("pi", "cursor/auto")) == "cursor-auto"
+    assert r.pool_service(*r.map_agent_to_provider("pi", "cursor/default")) == "cursor-auto"
+    assert r.dispatch_service_name("pi", "cursor/auto") == "cursor-auto"
+    assert r.dispatch_service_name("pi", "cursor/default") == "cursor-auto"
+    assert r.dispatch_service_name("pi", "cursor/composer-2.5") == "cursor"
+

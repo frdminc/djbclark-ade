@@ -512,6 +512,7 @@ billing = "subscription"
 note = "Composer 2.5 via native Paseo cursor ACP when available; falls back to pi/cursor/composer-2.5 with a dispatch warning when native cursor is unavailable"
 agent = "cursor"
 fallback_agent = "pi"
+pi_auto_fallback = true
 measured_only = true
 burn_first = true
 models = { code = "composer-2.5", mechanical = "composer-2.5", bulk = "composer-2.5", research = "composer-2.5" }

@@ -237,6 +237,9 @@ class Service:
     # Cursor prefers native `cursor/*` and falls back to `pi/cursor/*` with a dispatch warning).
     fallback_agent: str = ""
     fallback_models: dict[str, str] = field(default_factory=dict)
+    # Explicit opt-in for Pi `ade/auto` (`bin/pi_defaults.py`) to select this service via its
+    # `fallback_agent = "pi"` path (keeps `cursor-auto` out of `ade/auto` while `cursor` Composer 2.5 stays eligible).
+    pi_auto_fallback: bool = False
     # A reserve pool's hard floor: never route to it with less than this much
     # of its binding window left, whatever `min_headroom` says (none now;
     # copilot was one, grok was one until 2026-10-18).
@@ -723,6 +726,7 @@ def policy_public() -> dict[str, Any]:
             "pool": list(s.pool) if s.pool else None, "pool_family": s.pool_family,
             "agent": s.agent, "models": dict(s.models),
             "fallback_agent": s.fallback_agent, "fallback_models": dict(s.fallback_models),
+            "pi_auto_fallback": s.pi_auto_fallback,
             "reserve_floor": s.reserve_floor,
             "grant_days": s.grant_days, "ready_probe": s.ready_probe,
             "shares_pool": s.shares_pool, "plenty_kinds": list(s.plenty_kinds),
@@ -954,6 +958,8 @@ def effective_transport(
         return svc.acp_agent, svc.models, ""
     fb_models = svc.fallback_models or svc.models
     if prefer_fallback:
+        if svc.fallback_agent == "pi" and not svc.pi_auto_fallback:
+            return svc.acp_agent, svc.models, ""
         return svc.fallback_agent, fb_models, ""
     avail = paseo_providers()
     if svc.acp_agent in avail:
@@ -5609,8 +5615,12 @@ def map_agent_to_provider(agent: str, model: str | None) -> tuple[str, str | Non
     """
     if agent == "pi":
         # Pi is a transport, not a billing pool. Never map every Pi model to OpenAI credits.
-        provider = (model or "").split("/", 1)[0].strip().lower()
+        provider, _, rest = (model or "").partition("/")
+        provider = provider.strip().lower()
+        submodel = (rest.strip().split()[0].lower() if rest.strip() else "")
         if provider == "cursor":
+            if submodel in ("auto", "default"):
+                return "cursor", "auto"
             return "cursor", "third_party"
         if provider == "clinepass" or provider.startswith("clinepass-"):
             return "clinepass", None
