@@ -18,6 +18,12 @@ the fork carries:
   [PR #10](https://github.com/netandreus/pi-cursor-provider/pull/10) /
   [issue #9](https://github.com/netandreus/pi-cursor-provider/issues/9)).
 
+Fork `master` intentionally leaves upstream `package-lock.json` (pinned to Pi `0.54.0`)
+and `biome.json` (Biome `2.0.0` schema) untouched for conflict-free upstream rebases for now
+(so `npm test` passes on macOS and Linux while stock `npm run typecheck`/`lint` fail locally
+against pinned configs); updating both configs cleanly is tracked as a future fork cleanup at
+the appropriate point.
+
 The extension uses Cursor's own CLI login and executes its tool loop inside
 that child CLI. Pi tool hooks do not observe that inner tool loop. This is
 functional integration, not an additional security boundary.
