@@ -33,15 +33,16 @@ def choose(kind: str, models: list[str], *, native_tools: bool = False,
     unaccepted = ade_pi_pools.unaccepted_auto_services(role=role)
     skip = set(excluded or ()) | router.operator_disabled() | unaccepted
     for svc in router.discover(quota):
-        spec = shlex.split(svc.models.get(kind, ""))
-        if svc.acp_agent == "pi" and svc.name in router.PI_ACCOUNT_POOLS and spec:
+        eff_agent, eff_models, _ = router.effective_transport(svc, kind=kind, prefer_fallback=True)
+        spec = shlex.split(eff_models.get(kind, ""))
+        if eff_agent == "pi" and svc.name in router.PI_ACCOUNT_POOLS and spec:
             continue  # the router checks each account-qualified model against the catalog
-        if (svc.acp_agent != "pi" or not spec or spec[0] not in available
+        if (eff_agent != "pi" or not spec or spec[0] not in available
                 or router.pi_excluded(spec[0])
                 or (native_tools and spec[0].startswith("cursor/"))):
             skip.add(svc.name)
     picked = router.route(kind, quota=quota, exclude=skip, repo=repo, scope_repo=scope_repo, role=role,
-                          pi_models=available)
+                          pi_models=available, prefer_fallback=True)
     if picked is None:
         reason = "No qualified Pi route with fresh quota and the required tools/model"
         if unaccepted:

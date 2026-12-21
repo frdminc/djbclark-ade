@@ -14,8 +14,9 @@
 
 [pools.cursor]
 accepted = true
-# 2026-11-08: live Composer 2.5 path (docs/pi-defaults.md D3–D5)
-note = "retained Cursor subscription CLI bridge"
+# 2026-11-08: live Composer 2.5 path (docs/pi-defaults.md D3–D5); 2026-12-21: routing prefers native Paseo cursor ACP
+# and uses pi/cursor/* only as a fallback with a dispatch warning while the Pi bridge remains retained
+note = "Cursor subscription CLI bridge (Pi fallback when native cursor ACP is unavailable; retained until retired)"
 
 [pools.zai]
 accepted = true
@@ -33,8 +34,9 @@ note = "Claude Max monthly API credits via Pi Anthropic API (aiuse omp/claude)"
 
 [pools.grok]
 accepted = false
-# 2026-11-08: basic tool check only; continuation/quota/identity pending (docs/pi-services.md)
-note = "xAI subscription via Pi; manual only until accepted"
+# 2026-11-08: basic tool check only; 2026-12-21: pi/xai-oauth/* is excluded from routing (PI_EXCLUDED_NAMESPACES);
+# xAI subscription work uses Paseo's native grok ACP provider directly (pi-grok queued for retirement)
+note = "xAI subscription via Pi (xai-oauth); excluded from routing — use native Paseo grok provider"
 
 [pools.antigravity]
 accepted = false

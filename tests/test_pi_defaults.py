@@ -193,14 +193,16 @@ def test_invalid_model_input_has_fixed_nonsecret_diagnostic(monkeypatch, capsys)
 def test_new_profile_does_not_change_hermes_models():
     assert not any(x["provider"] == "zai" for x in router.hermes_chain({"zai": reading(95)}))
 
-@pytest.mark.parametrize("service,model,thinking", [
-    ("zai", "zai/glm-5.3-flash --effort high", "high"),
-    ("cursor", "cursor/composer-2.5", None),
+@pytest.mark.parametrize("service,model,thinking,dispatch_agent,expected_provider", [
+    ("zai", "zai/glm-5.3-flash --effort high", "high", "", "pi/zai/glm-5.3-flash"),
+    ("cursor", "cursor/composer-2.5", None, "pi", "pi/cursor/composer-2.5"),
+    ("cursor", "composer-2.5", None, "", "cursor/composer-2.5"),
 ])
-def test_pi_dispatch_is_a_native_paseo_launch(service, model, thinking):
+def test_pi_dispatch_is_a_native_paseo_launch(service, model, thinking, dispatch_agent, expected_provider):
     import shlex
-    choice = router.Choice(router.BY_NAME[service], 80, 1, model=model, kind="code")
-    expected = ["paseo", "run", "--provider", "pi/" + model.split()[0]]
+    choice = router.Choice(router.BY_NAME[service], 80, 1, model=model, kind="code",
+                           dispatch_agent=dispatch_agent)
+    expected = ["paseo", "run", "--provider", expected_provider]
     if thinking:
         expected += ["--thinking", thinking]
     expected += ["--label", "ade.kind=code", "--no-wait"]

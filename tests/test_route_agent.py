@@ -3454,8 +3454,9 @@ class TestAntigravityNeonAndCarbonFrontierSlices(unittest.TestCase):
             self.assertFalse(r.pool_fits(r.BY_NAME["antigravity-neon"], "frontier", q["antigravity-neon"]))
             self.assertFalse(r.pool_fits(r.BY_NAME["antigravity-carbon"], "frontier", q["antigravity-carbon"]))
             self.assertIsNone(r.route("frontier", quota=q))
-            # Cross-adapter shares_pool peers (cursor-grok / cursor-cloud) do not inherit cursor's Pi Composer history.
-            self.assertTrue(r.pool_fits(r.BY_NAME["cursor-grok"], "research", {"remaining": 20.0}))
+            # Same-adapter shares_pool peer (cursor-grok on native cursor) inherits cursor's measured history;
+            # cross-adapter shares_pool peer (cursor-cloud) does not.
+            self.assertFalse(r.pool_fits(r.BY_NAME["cursor-grok"], "research", {"remaining": 20.0}))
             self.assertTrue(r.pool_fits(r.BY_NAME["cursor-cloud"], "research", {"remaining": 20.0}))
             carbon_rows.extend([{"measured_usage_pct": 18.0}] * 3)
             self.assertTrue(r.pool_fits(r.BY_NAME["antigravity-carbon"], "frontier", q["antigravity-carbon"]))

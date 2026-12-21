@@ -239,7 +239,7 @@ def project_routing_domain(legacy: dict[str, Any]) -> dict[str, Any]:
 SERVICE_KEYS = frozenset({
     "name", "cli", "good_at", "billing", "note", "never_bulk", "retired",
     "judgment_tier", "access", "hermes_only", "burn_first", "pool", "pool_family", "max_parallel",  # accepted for old policy files
-    "agent", "models", "reserve_floor", "measured_only", "grant_days", "ready_probe",
+    "agent", "models", "fallback_agent", "fallback_models", "reserve_floor", "measured_only", "grant_days", "ready_probe",
     "shares_pool", "plenty_kinds", "fallback_after", "fallback_kinds", "window",
 })
 _SERVICE_REQUIRED = ("name", "cli", "good_at", "billing")
