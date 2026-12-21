@@ -133,6 +133,24 @@ def test_fresh_successor_keeps_working_without_redundant_handoff():
     assert dec["recommended_route"] is None
 
 
+def test_fresh_successor_with_unmeasured_context_is_never_reported_healthy():
+    """2026-12-20: a claude-mit successor with no readable transcript (pct None) was reported as
+    `fresh-successor-healthy-context`; unmeasured context must surface as keep_working_context_unknown."""
+    dec = alc.evaluate_lifecycle(
+        work_profile="external_waits",
+        context_pct=None,
+        fresh_successor=True,
+        open_items_count=1,
+        current_provider="claude-mit",
+        current_model="claude-opus-5-5",
+        cwd=REPO,
+    )
+    assert dec["decision"] == "keep_working_context_unknown"
+    assert dec["reason_code"] == "fresh-successor-context-unknown"
+    assert "healthy" not in dec["reason"]
+    assert dec["recommended_route"] is None
+
+
 def test_complex_inflight_work_at_81pct_keeps_working_not_blind_cutoff():
     """Representative case 3: ~81% is NOT an unconditional trigger; complex in-flight work
     preserves working knowledge below the compaction wall, and active transactions never transfer mid-flight."""

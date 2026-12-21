@@ -699,3 +699,28 @@ def test_ceiling_and_bands_are_the_hooks_own_functions_one_copy(box, monkeypatch
                 if total < tiers.boundary_total and growth < hook.EARLY_GROWTH:
                     assert band == "ok"
     assert not hasattr(cw, "_window") and not hasattr(cw, "MAX_WINDOW")
+
+
+def _account_projects(home):
+    """`<config_dir>/projects` of the first named Claude account in config/claude-accounts.toml, under `home`."""
+    import tomllib
+    cfg = tomllib.loads((TOOL.parent.parent / "config" / "claude-accounts.toml").read_text())
+    acct = cfg["account"][0]
+    raw = acct["config_dir"]
+    assert raw.startswith("~/"), raw
+    return acct["paseo_provider"], home / raw[2:] / "projects"
+
+
+def test_profile_provider_transcript_is_read_from_its_own_config_dir(box):
+    """A profile provider (claude-mit) writes under its CLAUDE_CONFIG_DIR, never ~/.claude (2026-12-20: every such agent
+    read no-transcript and the lifecycle evaluator saw unmeasured context)."""
+    box.settings(autoCompactWindow=300000)
+    provider, projects = _account_projects(box.home)
+    box.agent(ID_A, "profile lead", SESS_A, provider=f"{provider}/claude-opus-5-5")
+    d = projects / "-Users-x-src-proj"
+    d.mkdir(parents=True)
+    (d / f"{SESS_A}.jsonl").write_text(assistant(1000, 50000, 9000) + "\n")
+    rows = json.loads(box.run("--json").stdout)
+    assert (rows[0]["status"], rows[0]["tokens"], rows[0]["pct"]) == ("ok", 60000, 22.5)
+    recent = json.loads(box.run("--json", "--source", "recent").stdout)
+    assert [r["session"] for r in recent] == [SESS_A]

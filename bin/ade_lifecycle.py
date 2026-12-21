@@ -1580,6 +1580,17 @@ def evaluate_lifecycle(
 
     # 3. Fresh successor guard: never immediately bounce a newly-accepted successor with low context.
     if fresh_successor and (pct is None or pct < DEFAULT_FRESH_SUCCESSOR_MAX_PCT):
+        if pct is None:
+            # Unmeasured is not healthy: report it as such, never as verified-healthy context.
+            return {
+                **base,
+                "decision": "keep_working_context_unknown",
+                "reason_code": "fresh-successor-context-unknown",
+                "reason": (
+                    f"fresh successor; context unmeasured (risk={compaction_risk}); keep working, "
+                    "hand off manually via /self-handoff if the session runs long"
+                ),
+            }
         return {
             **base,
             "decision": "keep_working",
