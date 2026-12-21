@@ -1186,6 +1186,225 @@ def test_transfer_rebind_remaps_parent_label_and_reconciles_pending_orientation(
     assert len(sent) == 2
 
 
+def test_transfer_plan_pi_only_subset_uses_pi_only_parity(monkeypatch, tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.setattr(tell.ws_names, "all_registered_windows", lambda: {})
+    monkeypatch.setattr(tell.Transcripts, "size", lambda *args: 0)
+    mixed_dir = tmp_path / "mixed"
+    other_dir = tmp_path / "other"
+    mixed_dir.mkdir()
+    other_dir.mkdir()
+    w_mixed = window(1, mixed_dir, "LEAD repo")
+    w_other = window(2, other_dir, "LEAD elsewhere")
+
+    pi_id = "dc54e4b0-1111-4111-8111-000000000001"
+    retired_claude_id = "cc111111-1111-4111-8111-000000000002"
+    closed_codex_id = "cd222222-1111-4111-8111-000000000003"
+    live_claude_id = "cf333333-1111-4111-8111-000000000004"
+    other_claude_id = "ee444444-1111-4111-8111-000000000005"
+
+    pi_seat = transfer_agent(2, w_mixed, provider="pi", status="idle",
+                             labels={"ade.box": "LEAD", "ade.repo": "repo"}) | {"id": pi_id}
+    retired_claude = transfer_agent(3, w_mixed, provider="claude", status="idle",
+                                    labels={"ade.retired": "1"}) | {"id": retired_claude_id}
+    closed_codex = transfer_agent(4, w_mixed, provider="codex", status="closed") | {"id": closed_codex_id}
+    live_claude = transfer_agent(5, w_mixed, provider="claude", status="idle") | {"id": live_claude_id}
+    other_claude = transfer_agent(6, w_other, provider="claude", status="idle",
+                                  labels={"ade.box": "LEAD", "ade.repo": "elsewhere"}) | {"id": other_claude_id}
+
+    all_agents = [pi_seat, retired_claude, closed_codex, live_claude, other_claude]
+    records(tmp_path, "source", *all_agents)
+    client = TransferDaemon("source", [w_mixed, w_other], all_agents)
+
+    pi_parity = tmp_path / "pi-parity.json"
+    pi_parity.write_text(json.dumps({
+        "schema": 1, "server_id": "destination",
+        "observed_at": int(tell.time.time()),
+        "providers": ["pi"], "ok": True, "missing": [],
+    }))
+
+    def make_args(*selection):
+        return tell.parse_args([
+            "transfer-plan", *selection,
+            "--dest-server", "destination",
+            "--dest-root", str(tmp_path / "destination"),
+            "--output", str(tmp_path / "plan.json"),
+            "--dest-parity-report", str(pi_parity),
+        ])
+
+    # Baseline without subsetting demands claude + codex + pi and fails parity.
+    broad = tell.transfer_plan(make_args("--lead", pi_id), client)
+    assert broad["destination_parity"]["providers"] == ["claude", "codex", "pi"]
+    assert not broad["destination_parity"]["ok"]
+    assert broad["destination_parity"]["blocker"] == "destination_parity_report_missing_providers"
+    assert broad["excluded"] == []
+
+    # Unique prefix combined with --lead plans with pi-only parity and lists excluded rows.
+    subset = tell.transfer_plan(make_args("--lead", pi_id, "--agents", "dc54e4b0"), client)
+    assert subset["destination_parity"] == {"providers": ["pi"], "ok": True, "blocker": None}
+    assert [w["source_workspace_id"] for w in subset["workspaces"]] == [w_mixed["workspaceId"]]
+    assert [a["old_agent_id"] for a in subset["workspaces"][0]["agents"]] == [pi_id]
+    assert subset["excluded"] == [
+        {"agent_id": retired_claude_id, "reason": "not_in_agents"},
+        {"agent_id": closed_codex_id, "reason": "not_in_agents"},
+        {"agent_id": live_claude_id, "reason": "not_in_agents"},
+    ]
+
+    # Standalone --agents selects only the matching workspace and omits unrelated workspaces.
+    standalone = tell.transfer_plan(make_args("--agents", pi_id), client)
+    assert standalone["destination_parity"] == {"providers": ["pi"], "ok": True, "blocker": None}
+    assert [w["source_workspace_id"] for w in standalone["workspaces"]] == [w_mixed["workspaceId"]]
+    assert [a["old_agent_id"] for a in standalone["workspaces"][0]["agents"]] == [pi_id]
+    assert {e["agent_id"] for e in standalone["excluded"]} == {
+        retired_claude_id, closed_codex_id, live_claude_id,
+    }
+
+
+def test_transfer_plan_live_only_excludes_retired_archived_and_closed(monkeypatch, tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.setattr(tell.ws_names, "all_registered_windows", lambda: {})
+    monkeypatch.setattr(tell.Transcripts, "size", lambda *args: 0)
+    lead_dir = tmp_path / "lead"
+    worker_dir = tmp_path / "worker"
+    lead_dir.mkdir()
+    worker_dir.mkdir()
+    w_lead = window(1, lead_dir, "LEAD repo")
+    w_worker = window(2, worker_dir, "WORKERS repo")
+
+    live_codex = transfer_agent(2, w_lead, provider="codex", status="idle",
+                                labels={"ade.box": "LEAD", "ade.repo": "repo"})
+    retired_claude = transfer_agent(3, w_lead, provider="claude", status="idle",
+                                    labels={"ade.retired": "1"})
+    archived_pi = transfer_agent(4, w_lead, provider="pi", status="idle",
+                                 archivedAt="2026-12-01T00:00:00Z")
+    closed_claude = transfer_agent(5, w_lead, provider="claude", status="closed")
+    retired_worker = transfer_agent(6, w_worker, provider="claude", status="closed",
+                                    archivedAt="2026-12-01T00:00:00Z",
+                                    labels={"ade.lead": LEAD, "ade.retired": "1"})
+
+    all_agents = [live_codex, retired_claude, archived_pi, closed_claude, retired_worker]
+    records(tmp_path, "source", *all_agents)
+    client = TransferDaemon("source", [w_lead, w_worker], all_agents)
+
+    codex_parity = tmp_path / "codex-parity.json"
+    codex_parity.write_text(json.dumps({
+        "schema": 1, "server_id": "destination",
+        "observed_at": int(tell.time.time()),
+        "providers": ["codex"], "ok": True, "missing": [],
+    }))
+    args = tell.parse_args([
+        "transfer-plan", "--lead", LEAD, "--live-only",
+        "--dest-server", "destination",
+        "--dest-root", str(tmp_path / "destination"),
+        "--output", str(tmp_path / "plan.json"),
+        "--dest-parity-report", str(codex_parity),
+    ])
+    manifest = tell.transfer_plan(args, client)
+    assert manifest["destination_parity"] == {"providers": ["codex"], "ok": True, "blocker": None}
+    assert manifest["eligible_for_native_set"] is True
+    assert [w["source_workspace_id"] for w in manifest["workspaces"]] == [w_lead["workspaceId"]]
+    assert [a["old_agent_id"] for a in manifest["workspaces"][0]["agents"]] == [LEAD]
+    assert manifest["excluded"] == [
+        {"agent_id": retired_claude["id"], "reason": "retired"},
+        {"agent_id": archived_pi["id"], "reason": "archived"},
+        {"agent_id": closed_claude["id"], "reason": "closed"},
+        {"agent_id": retired_worker["id"], "reason": "archived, closed, retired"},
+    ]
+
+    # Combining comma-separated --agents with --live-only keeps only live selected rows.
+    combo_args = tell.parse_args([
+        "transfer-plan", "--lead", LEAD,
+        "--agents", f"{LEAD},{retired_claude['id']}", "--live-only",
+        "--dest-server", "destination",
+        "--dest-root", str(tmp_path / "destination"),
+        "--dest-parity-report", str(codex_parity),
+    ])
+    combo = tell.transfer_plan(combo_args, client)
+    assert combo["destination_parity"] == {"providers": ["codex"], "ok": True, "blocker": None}
+    assert [a["old_agent_id"] for a in combo["workspaces"][0]["agents"]] == [LEAD]
+    excluded_by_id = {row["agent_id"]: row["reason"] for row in combo["excluded"]}
+    assert excluded_by_id[retired_claude["id"]] == "retired"
+    assert excluded_by_id[closed_claude["id"]] == "closed, not_in_agents"
+
+
+def test_transfer_plan_agents_unknown_and_ambiguous_fail_closed(monkeypatch, tmp_path, capsys):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.setattr(tell.ws_names, "all_registered_windows", lambda: {})
+    monkeypatch.setattr(tell.Transcripts, "size", lambda *args: 0)
+    work_a = tmp_path / "work-a"
+    work_b = tmp_path / "work-b"
+    work_a.mkdir()
+    work_b.mkdir()
+    wa = window(1, work_a, "LEAD repo-a")
+    wb = window(2, work_b, "LEAD repo-b")
+
+    id_a1 = "aa111111-0000-4000-8000-000000000001"
+    id_a2 = "aa111111-0000-4000-8000-000000000002"
+    id_b1 = "bb222222-0000-4000-8000-000000000003"
+    a1 = transfer_agent(2, wa, provider="pi", labels={"ade.box": "LEAD", "ade.repo": "repo-a"}) | {"id": id_a1}
+    a2 = transfer_agent(3, wa, provider="claude", labels={"ade.retired": "1"}) | {"id": id_a2}
+    b1 = transfer_agent(4, wb, provider="codex", labels={"ade.box": "LEAD", "ade.repo": "repo-b"}) | {"id": id_b1}
+
+    records(tmp_path, "source", a1, a2, b1)
+    client = TransferDaemon("source", [wa, wb], [a1, a2, b1])
+    out_path = tmp_path / "must-not-exist.json"
+
+    def make_args(*selection):
+        return tell.parse_args([
+            "transfer-plan", *selection,
+            "--dest-server", "destination",
+            "--dest-root", str(tmp_path / "destination"),
+            "--output", str(out_path),
+        ])
+
+    # Unknown ID fails closed with zero mutations.
+    with pytest.raises(ValueError, match="unknown agent selector"):
+        tell.transfer_plan(make_args("--lead", id_a1, "--agents", "deadbeef"), client)
+    assert not out_path.exists()
+
+    # Existing agent outside the --lead roster also fails closed.
+    with pytest.raises(ValueError, match="unknown agent selector"):
+        tell.transfer_plan(make_args("--lead", id_a1, "--agents", id_b1), client)
+    assert not out_path.exists()
+
+    # Ambiguous prefix matching more than one agent fails closed.
+    with pytest.raises(ValueError, match="ambiguous agent selector"):
+        tell.transfer_plan(make_args("--lead", id_a1, "--agents", "aa111111"), client)
+    assert not out_path.exists()
+
+    # Empty token in --agents fails closed.
+    with pytest.raises(ValueError, match="empty agent ID"):
+        tell.transfer_plan(make_args("--lead", id_a1, "--agents", f"{id_a1},"), client)
+    assert not out_path.exists()
+
+    # --live-only excluding every requested agent fails closed.
+    with pytest.raises(ValueError, match="no eligible agents matched"):
+        tell.transfer_plan(make_args("--lead", id_a1, "--agents", id_a2, "--live-only"), client)
+    assert not out_path.exists()
+
+    # --live-only alone without a selector is rejected by argparse.
+    with pytest.raises(SystemExit) as exc_info:
+        tell.parse_args(["transfer-plan", "--live-only", "--dest-server", "destination", "--dest-root", str(tmp_path)])
+    assert exc_info.value.code == 2
+
+    # End-to-end CLI returns non-zero exit with clear stderr and zero mutations.
+    monkeypatch.setattr(tell, "PaseoClient", lambda **_kw: client)
+    rc = tell.main([
+        "transfer-plan", "--lead", id_a1, "--agents", "deadbeef",
+        "--dest-server", "destination", "--dest-root", str(tmp_path / "destination"),
+        "--output", str(out_path), "--json",
+    ])
+    assert rc == 1
+    assert not out_path.exists()
+    assert "unknown agent selector" in capsys.readouterr().err
+
+
 def test_idle_mode_filters_helpers_and_includes_real_workers_by_default(monkeypatch, tmp_path):
     # Even when a verified repo lead exists, idle mode targets each idle non-worker directly.
     monkeypatch.setattr(tell.ade_lead_of, "infer_repo_from_agent", lambda _row: "repo")

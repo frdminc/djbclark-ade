@@ -1534,6 +1534,59 @@ def preflight_workspace(window, records, live, transcripts):
             "classification": HANDOFF if issues else READY}
 
 
+def parse_agent_selectors(values):
+    """Flatten repeatable --agents ID[,ID...] options into normalized non-empty tokens."""
+    tokens = []
+    for raw in values or ():
+        if not isinstance(raw, str):
+            raise ValueError("invalid --agents value")
+        for part in raw.split(","):
+            token = part.strip().lower()
+            if not token:
+                raise ValueError("empty agent ID in --agents")
+            tokens.append(token)
+    return tokens
+
+
+def resolve_agent_selectors(tokens, roster_ids):
+    """Resolve full UUIDs or unique prefixes against roster_ids; fail closed on unknown or ambiguous."""
+    ordered = sorted(roster_ids)
+    resolved = set()
+    for token in tokens:
+        if token in roster_ids:
+            resolved.add(token)
+            continue
+        matches = [ident for ident in ordered if ident.startswith(token)]
+        if not matches:
+            raise ValueError(f"unknown agent selector {clean(token, 64)!r}: not found in transfer roster")
+        if len(matches) > 1:
+            preview = ", ".join(matches[:5])
+            suffix = ", ..." if len(matches) > 5 else ""
+            raise ValueError(
+                f"ambiguous agent selector {clean(token, 64)!r}: matches {len(matches)} agents ({preview}{suffix})"
+            )
+        resolved.add(matches[0])
+    return resolved
+
+
+def live_only_reasons(disk_row, live_row):
+    """Return exclusion reasons for --live-only (archived, closed, ade.retired=1)."""
+    reasons = []
+    if bool((disk_row or {}).get("archivedAt")) or bool((live_row or {}).get("archivedAt")):
+        reasons.append("archived")
+    status = clean((live_row or {}).get("status") or (disk_row or {}).get("status"), 64).lower()
+    if status == "closed":
+        reasons.append("closed")
+    live_labels = mapping((live_row or {}).get("labels"))
+    disk_labels = mapping((disk_row or {}).get("labels"))
+    retired_val = live_labels.get("ade.retired")
+    if retired_val is None:
+        retired_val = disk_labels.get("ade.retired")
+    if truthy_label(retired_val):
+        reasons.append("retired")
+    return reasons
+
+
 def transfer_plan(args, client):
     source = server_id(client.status().get("serverId"))
     if source == args.dest_server:
@@ -1542,12 +1595,60 @@ def transfer_plan(args, client):
     live, windows = read_transfer_inventory(client, source)
     disk = agent_records(verified_paseo_home(source))
     agents = {agent_id(row.get("id")): row for rows in disk.values() for row in rows if agent_id(row.get("id"))}
-    agents.update({ident: agents.get(ident, {}) | row for ident, row in live.items()})
+    for ident, row in live.items():
+        merged = dict(agents.get(ident, {}))
+        merged.update(row)
+        if ident in agents and row.get("labels") is None and agents[ident].get("labels") is not None:
+            merged["labels"] = agents[ident]["labels"]
+        agents[ident] = merged
+    agent_tokens = parse_agent_selectors(getattr(args, "agents", ()))
+    live_only = bool(getattr(args, "live_only", False))
+    has_workspace_selector = bool(args.lead or args.repo or args.all_workspaces)
+    if not (has_workspace_selector or agent_tokens):
+        raise ValueError("transfer-plan requires one of --lead, --repo, --all, or --agents")
     config = ade_coord.config() or {}
     members, roots, aliases, edges, selected, meta = select_transfer(
-        windows, agents, config, leads=args.lead, repos=args.repo, all_workspaces=args.all_workspaces)
+        windows, agents, config,
+        leads=args.lead, repos=args.repo,
+        all_workspaces=args.all_workspaces or not has_workspace_selector,
+    )
     if not selected:
         raise ValueError("no eligible workspace matched the transfer selection")
+    wid_disk_by_id = {}
+    wid_live_by_id = {}
+    wid_roster = {}
+    for wid in selected:
+        wid_disk_by_id[wid] = {agent_id(row.get("id")): row for row in disk[wid] if agent_id(row.get("id"))}
+        wid_live_by_id[wid] = {ident: row for ident, row in live.items() if row.get("workspaceId") == wid}
+        wid_roster[wid] = set(wid_disk_by_id[wid]) | set(wid_live_by_id[wid])
+    roster_ids = set().union(*wid_roster.values()) if wid_roster else set()
+    wanted_agents = resolve_agent_selectors(agent_tokens, roster_ids) if agent_tokens else None
+    if not has_workspace_selector and wanted_agents is not None:
+        selected = {wid for wid in selected if wid_roster[wid] & wanted_agents}
+    filtering = bool(live_only or wanted_agents is not None)
+    excluded_agents = []
+    selected_agent_ids = set()
+    kept_by_wid = {}
+    if filtering:
+        for wid in sorted(selected):
+            kept = set()
+            for ident in sorted(wid_roster[wid]):
+                reasons = []
+                if live_only:
+                    reasons.extend(live_only_reasons(wid_disk_by_id[wid].get(ident), wid_live_by_id[wid].get(ident)))
+                if wanted_agents is not None and ident not in wanted_agents:
+                    reasons.append("not_in_agents")
+                if reasons:
+                    excluded_agents.append({"agent_id": ident, "reason": ", ".join(reasons)})
+                else:
+                    kept.add(ident)
+            if kept:
+                kept_by_wid[wid] = kept
+                selected_agent_ids.update(kept)
+        selected = set(kept_by_wid)
+        if not selected:
+            raise ValueError("no eligible agents matched the transfer selection")
+        excluded_agents.sort(key=lambda item: item["agent_id"])
     transcripts = Transcripts()
     order = {"LEAD": 0, "WORKER": 1, "WORKTREE": 2, "OTHER": 4}
     imported_ids = set()
@@ -1556,7 +1657,15 @@ def transfer_plan(args, client):
                                                  meta[wid]["box"], wid)):
         if not ws_names.WKS_RE.fullmatch(wid):
             raise ValueError("invalid source workspace ID")
-        window = preflight_workspace(windows[wid], disk[wid], live, transcripts)
+        if filtering:
+            kept = kept_by_wid[wid]
+            ws_records = [row for row in disk[wid]
+                          if agent_id(row.get("id")) in kept or (not agent_id(row.get("id")) and wanted_agents is None)]
+            ws_live = {ident: row for ident, row in wid_live_by_id[wid].items() if ident in kept}
+        else:
+            ws_records = disk[wid]
+            ws_live = live
+        window = preflight_workspace(windows[wid], ws_records, ws_live, transcripts)
         slug = re.sub(r"[^a-z0-9]+", "-", clean(windows[wid].get("name") or windows[wid].get("title"), 80).lower()).strip("-")
         window.update(box=meta[wid]["box"], repo=clean(meta[wid]["repo"]),
                       destination_cwd=str(root / f"{slug or 'workspace'}-{wid}"),
@@ -1579,8 +1688,15 @@ def transfer_plan(args, client):
                     owner = candidates.pop()
             row["old_lead_id"] = owner
         output.append(window)
-    excluded_roles = role_actions(config, set(members) - imported_ids)
-    parity_providers = {row["provider"] for w in output for row in w["agents"]} & set(ade_host_parity.PROVIDERS)
+    excluded_role_scope = (selected_agent_ids - imported_ids) if filtering else (set(members) - imported_ids)
+    excluded_roles = role_actions(config, excluded_role_scope)
+    selected_live_ids = selected_agent_ids if filtering else {
+        ident for wid in selected for ident in wid_live_by_id[wid]
+    }
+    parity_providers = (
+        {row["provider"] for w in output for row in w["agents"]}
+        | {row.get("provider") for ident, row in live.items() if ident in selected_live_ids}
+    ) & set(ade_host_parity.PROVIDERS)
     parity_report = None
     if args.dest_parity_report:
         try:
@@ -1592,7 +1708,9 @@ def transfer_plan(args, client):
         "version": 1, "source_server_id": source, "dest_server_id": args.dest_server,
         "destination_parity": {"providers": sorted(parity_providers), "ok": parity_blocker is None,
                                "blocker": parity_blocker},
-        "dest_root": str(root), "leads": sorted(roots), "workspaces": output,
+        "dest_root": str(root), "leads": sorted(roots & imported_ids) if filtering else sorted(roots),
+        "workspaces": output,
+        "excluded": excluded_agents,
         "coordination_roles": role_actions(config, imported_ids),
         "excluded_coordination_roles": excluded_roles,
         "eligible_for_native_set": all(w["classification"] == READY for w in output) and not excluded_roles and parity_blocker is None,
@@ -3096,10 +3214,14 @@ def parse_args(argv):
     reset.add_argument("agent", type=lead_argument)
     reset.add_argument("--json", action="store_true")
     transfer = subcommands.add_parser("transfer-plan")
-    selection = transfer.add_mutually_exclusive_group(required=True)
+    selection = transfer.add_mutually_exclusive_group(required=False)
     selection.add_argument("--lead", type=lead_argument, action="append", default=[])
     selection.add_argument("--repo", type=ws_names.check_repo, action="append", default=[])
     selection.add_argument("--all", dest="all_workspaces", action="store_true")
+    transfer.add_argument("--agents", action="append", default=[], metavar="ID[,ID...]",
+                          help="restrict plan to specific agent UUIDs or unique prefixes (comma-separated or repeatable)")
+    transfer.add_argument("--live-only", action="store_true",
+                          help="exclude archived, closed, and ade.retired=1 agents from the plan")
     transfer.add_argument("--dest-server", type=server_id, required=True)
     transfer.add_argument("--dest-root", required=True)
     transfer.add_argument("--dest-parity-report", type=Path,
@@ -3115,7 +3237,11 @@ def parse_args(argv):
     rebind.add_argument("--reconcile-unsent-orientation", type=lead_argument, action="append", default=[])
     rebind.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
-    if args.command in {"status", "reset-plan-mode", "transfer-plan", "transfer-rebind"}:
+    if args.command == "transfer-plan":
+        if not (args.lead or args.repo or args.all_workspaces or args.agents):
+            parser.error("transfer-plan requires one of --lead, --repo, --all, or --agents")
+        return args
+    if args.command in {"status", "reset-plan-mode", "transfer-rebind"}:
         return args
     if args.command == "idle":
         positional_msg = getattr(args, "positional_message", None)
