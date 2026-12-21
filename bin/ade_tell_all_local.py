@@ -1477,7 +1477,7 @@ def topology_labels(row):
             if key in {"ade.lead", "ade.repo", "ade.box", "ade.placement", "ade.role", "paseo.parent-agent-id"} and safe_text(value, 240)}
 
 
-def preflight_workspace(window, records, live, transcripts):
+def preflight_workspace(window, records, live, transcripts, *, persisted_records=None):
     issues, agents = [], []
     wid = window["workspaceId"]
     try:
@@ -1485,7 +1485,7 @@ def preflight_workspace(window, records, live, transcripts):
     except ValueError:
         cwd = None
         issues.append("missing_or_invalid_workspace_cwd")
-    persisted_ids = {agent_id(row.get("id")) for row in records}
+    persisted_ids = {agent_id(row.get("id")) for row in (records if persisted_records is None else persisted_records)}
     if any(ident not in persisted_ids and row.get("workspaceId") == wid for ident, row in live.items()):
         issues.append("daemon_agent_missing_disk_record")
     if any(row.get("workspaceId") == wid and row.get("status") in ACTIVE for row in live.values()):
@@ -1534,6 +1534,12 @@ def preflight_workspace(window, records, live, transcripts):
             "classification": HANDOFF if issues else READY}
 
 
+MIN_AGENT_PREFIX_HEX = 8
+UUID_PREFIX_RE = re.compile(
+    r"^[0-9a-f]{8}(?:-[0-9a-f]{0,4}(?:-[0-9a-f]{0,4}(?:-[0-9a-f]{0,4}(?:-[0-9a-f]{0,12})?)?)?)?$"
+)
+
+
 def parse_agent_selectors(values):
     """Flatten repeatable --agents ID[,ID...] options into normalized non-empty tokens."""
     tokens = []
@@ -1548,15 +1554,23 @@ def parse_agent_selectors(values):
     return tokens
 
 
-def resolve_agent_selectors(tokens, roster_ids):
-    """Resolve full UUIDs or unique prefixes against roster_ids; fail closed on unknown or ambiguous."""
-    ordered = sorted(roster_ids)
+def resolve_agent_selectors(tokens, roster_ids, host_ids=None):
+    """Resolve full UUIDs or unique >=8-hex prefixes; fail closed on short, unknown, or host-ambiguous IDs."""
+    all_ids = set(roster_ids) if host_ids is None else (set(host_ids) | set(roster_ids))
+    ordered_all = sorted(all_ids)
     resolved = set()
     for token in tokens:
-        if token in roster_ids:
+        if not UUID_PREFIX_RE.fullmatch(token):
+            raise ValueError(
+                f"invalid agent selector {clean(token, 64)!r}: "
+                f"expected a full UUID or a UUID prefix of at least {MIN_AGENT_PREFIX_HEX} hex characters"
+            )
+        if token in all_ids:
+            if token not in roster_ids:
+                raise ValueError(f"unknown agent selector {clean(token, 64)!r}: not found in transfer roster")
             resolved.add(token)
             continue
-        matches = [ident for ident in ordered if ident.startswith(token)]
+        matches = [ident for ident in ordered_all if ident.startswith(token)]
         if not matches:
             raise ValueError(f"unknown agent selector {clean(token, 64)!r}: not found in transfer roster")
         if len(matches) > 1:
@@ -1565,7 +1579,10 @@ def resolve_agent_selectors(tokens, roster_ids):
             raise ValueError(
                 f"ambiguous agent selector {clean(token, 64)!r}: matches {len(matches)} agents ({preview}{suffix})"
             )
-        resolved.add(matches[0])
+        match = matches[0]
+        if match not in roster_ids:
+            raise ValueError(f"unknown agent selector {clean(token, 64)!r}: not found in transfer roster")
+        resolved.add(match)
     return resolved
 
 
@@ -1595,12 +1612,8 @@ def transfer_plan(args, client):
     live, windows = read_transfer_inventory(client, source)
     disk = agent_records(verified_paseo_home(source))
     agents = {agent_id(row.get("id")): row for rows in disk.values() for row in rows if agent_id(row.get("id"))}
-    for ident, row in live.items():
-        merged = dict(agents.get(ident, {}))
-        merged.update(row)
-        if ident in agents and row.get("labels") is None and agents[ident].get("labels") is not None:
-            merged["labels"] = agents[ident]["labels"]
-        agents[ident] = merged
+    agents.update({ident: agents.get(ident, {}) | row for ident, row in live.items()})
+    all_host_ids = set(agents)
     agent_tokens = parse_agent_selectors(getattr(args, "agents", ()))
     live_only = bool(getattr(args, "live_only", False))
     has_workspace_selector = bool(args.lead or args.repo or args.all_workspaces)
@@ -1622,7 +1635,7 @@ def transfer_plan(args, client):
         wid_live_by_id[wid] = {ident: row for ident, row in live.items() if row.get("workspaceId") == wid}
         wid_roster[wid] = set(wid_disk_by_id[wid]) | set(wid_live_by_id[wid])
     roster_ids = set().union(*wid_roster.values()) if wid_roster else set()
-    wanted_agents = resolve_agent_selectors(agent_tokens, roster_ids) if agent_tokens else None
+    wanted_agents = resolve_agent_selectors(agent_tokens, roster_ids, host_ids=all_host_ids) if agent_tokens else None
     if not has_workspace_selector and wanted_agents is not None:
         selected = {wid for wid in selected if wid_roster[wid] & wanted_agents}
     filtering = bool(live_only or wanted_agents is not None)
@@ -1642,13 +1655,20 @@ def transfer_plan(args, client):
                     excluded_agents.append({"agent_id": ident, "reason": ", ".join(reasons)})
                 else:
                     kept.add(ident)
+            if wanted_agents is not None:
+                for row in disk[wid]:
+                    if not agent_id(row.get("id")):
+                        excluded_agents.append({
+                            "agent_id": clean(row.get("id"), 64) or None,
+                            "reason": "invalid_agent_id",
+                        })
             if kept:
                 kept_by_wid[wid] = kept
                 selected_agent_ids.update(kept)
         selected = set(kept_by_wid)
         if not selected:
             raise ValueError("no eligible agents matched the transfer selection")
-        excluded_agents.sort(key=lambda item: item["agent_id"])
+        excluded_agents.sort(key=lambda item: (item["agent_id"] is None, item["agent_id"] or ""))
     transcripts = Transcripts()
     order = {"LEAD": 0, "WORKER": 1, "WORKTREE": 2, "OTHER": 4}
     imported_ids = set()
@@ -1661,11 +1681,9 @@ def transfer_plan(args, client):
             kept = kept_by_wid[wid]
             ws_records = [row for row in disk[wid]
                           if agent_id(row.get("id")) in kept or (not agent_id(row.get("id")) and wanted_agents is None)]
-            ws_live = {ident: row for ident, row in wid_live_by_id[wid].items() if ident in kept}
         else:
             ws_records = disk[wid]
-            ws_live = live
-        window = preflight_workspace(windows[wid], ws_records, ws_live, transcripts)
+        window = preflight_workspace(windows[wid], ws_records, live, transcripts, persisted_records=disk[wid])
         slug = re.sub(r"[^a-z0-9]+", "-", clean(windows[wid].get("name") or windows[wid].get("title"), 80).lower()).strip("-")
         window.update(box=meta[wid]["box"], repo=clean(meta[wid]["repo"]),
                       destination_cwd=str(root / f"{slug or 'workspace'}-{wid}"),
@@ -1688,8 +1706,12 @@ def transfer_plan(args, client):
                     owner = candidates.pop()
             row["old_lead_id"] = owner
         output.append(window)
-    excluded_role_scope = (selected_agent_ids - imported_ids) if filtering else (set(members) - imported_ids)
-    excluded_roles = role_actions(config, excluded_role_scope)
+    excluded_ids = {e["agent_id"] for e in excluded_agents if e.get("agent_id")}
+    if has_workspace_selector:
+        role_scope_members = set(members)
+    else:
+        role_scope_members, _, _ = reporting_closure(agents, wanted_agents, assignment_owners(config))
+    excluded_roles = role_actions(config, (role_scope_members | excluded_ids) - imported_ids)
     selected_live_ids = selected_agent_ids if filtering else {
         ident for wid in selected for ident in wid_live_by_id[wid]
     }

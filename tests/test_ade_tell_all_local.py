@@ -1405,6 +1405,183 @@ def test_transfer_plan_agents_unknown_and_ambiguous_fail_closed(monkeypatch, tmp
     assert "unknown agent selector" in capsys.readouterr().err
 
 
+def test_transfer_plan_subset_preserves_workspace_quiesce_blocker(monkeypatch, tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.setattr(tell.ws_names, "all_registered_windows", lambda: {})
+    monkeypatch.setattr(tell.Transcripts, "size", lambda *args: 0)
+    work = tmp_path / "mixed"
+    work.mkdir()
+    ws = window(1, work, "LEAD repo")
+
+    lead_seat = transfer_agent(2, ws, provider="codex", status="idle",
+                               labels={"ade.box": "LEAD", "ade.repo": "repo"})
+    running_sibling = transfer_agent(3, ws, provider="claude", status="running",
+                                     labels={"ade.lead": LEAD, "ade.retired": "1"})
+    records(tmp_path, "source", lead_seat, running_sibling)
+    client = TransferDaemon("source", [ws], [lead_seat, running_sibling])
+
+    codex_parity = tmp_path / "codex-parity.json"
+    codex_parity.write_text(json.dumps({
+        "schema": 1, "server_id": "destination",
+        "observed_at": int(tell.time.time()),
+        "providers": ["codex"], "ok": True, "missing": [],
+    }))
+
+    def make_args(*selection):
+        return tell.parse_args([
+            "transfer-plan", *selection,
+            "--dest-server", "destination",
+            "--dest-root", str(tmp_path / "destination"),
+            "--dest-parity-report", str(codex_parity),
+        ])
+
+    # --agents narrows parity and agents list, but an excluded running sibling still blocks workspace copy.
+    by_agents = tell.transfer_plan(make_args("--lead", LEAD, "--agents", LEAD), client)
+    assert by_agents["destination_parity"] == {"providers": ["codex"], "ok": True, "blocker": None}
+    assert by_agents["excluded"] == [{"agent_id": SECOND, "reason": "not_in_agents"}]
+    assert "active_agents_require_quiesce" in by_agents["workspaces"][0]["blockers"]
+    assert by_agents["workspaces"][0]["classification"] == tell.HANDOFF
+    assert by_agents["eligible_for_native_set"] is False
+
+    # --live-only excluding a still-running ade.retired=1 sibling also preserves the quiesce blocker.
+    by_live = tell.transfer_plan(make_args("--lead", LEAD, "--live-only"), client)
+    assert by_live["destination_parity"] == {"providers": ["codex"], "ok": True, "blocker": None}
+    assert by_live["excluded"] == [{"agent_id": SECOND, "reason": "retired"}]
+    assert "active_agents_require_quiesce" in by_live["workspaces"][0]["blockers"]
+    assert by_live["workspaces"][0]["classification"] == tell.HANDOFF
+    assert by_live["eligible_for_native_set"] is False
+
+
+def test_transfer_plan_subset_keeps_excluded_coordination_roles_blocking(monkeypatch, tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.setattr(tell.ws_names, "all_registered_windows", lambda: {})
+    monkeypatch.setattr(tell.Transcripts, "size", lambda *args: 0)
+    lead_dir = tmp_path / "lead"
+    other_dir = tmp_path / "other"
+    lead_dir.mkdir()
+    other_dir.mkdir()
+    w_lead = window(1, lead_dir, "LEAD repo")
+    w_other = window(2, other_dir, "LEAD other")
+
+    lead_seat = transfer_agent(2, w_lead, provider="codex", status="idle",
+                               labels={"ade.box": "LEAD", "ade.repo": "repo"})
+    archived_role_owner = transfer_agent(3, w_lead, provider="claude", status="closed",
+                                         archivedAt="2026-12-01T00:00:00Z",
+                                         labels={"ade.lead": LEAD})
+    unrelated_owner = transfer_agent(6, w_other, provider="codex", status="idle",
+                                     labels={"ade.box": "LEAD", "ade.repo": "other"})
+
+    reg_path = nats_config(tmp_path, monkeypatch, [WORKER])
+    cfg_path = tmp_path / "coord.json"
+    cfg_data = json.loads(cfg_path.read_text())
+    cfg_data["identity"]["server"] = "source"
+    cfg_path.write_text(json.dumps(cfg_data))
+    reg_data = json.loads(reg_path.read_text())
+    reg_data["identity"]["server"] = "source"
+    reg_data["roles"]["role"]["owner"]["server"] = "source"
+    reg_data["roles"]["role"]["owner"]["agent"] = SECOND
+    reg_data["roles"]["unrelated-role"] = {
+        "state": "active",
+        "owner": {"host": "host", "server": "source", "agent": OTHER},
+    }
+    reg_path.write_text(json.dumps(reg_data))
+
+    all_agents = [lead_seat, archived_role_owner, unrelated_owner]
+    records(tmp_path, "source", *all_agents)
+    client = TransferDaemon("source", [w_lead, w_other], all_agents)
+
+    codex_parity = tmp_path / "codex-parity.json"
+    codex_parity.write_text(json.dumps({
+        "schema": 1, "server_id": "destination",
+        "observed_at": int(tell.time.time()),
+        "providers": ["codex"], "ok": True, "missing": [],
+    }))
+
+    def make_args(*selection):
+        return tell.parse_args([
+            "transfer-plan", *selection,
+            "--dest-server", "destination",
+            "--dest-root", str(tmp_path / "destination"),
+            "--dest-parity-report", str(codex_parity),
+        ])
+
+    for selection in (("--lead", LEAD, "--agents", LEAD), ("--lead", LEAD, "--live-only"), ("--agents", LEAD)):
+        manifest = tell.transfer_plan(make_args(*selection), client)
+        assert manifest["coordination_roles"] == []
+        assert [r["role_id"] for r in manifest["excluded_coordination_roles"]] == ["role"]
+        assert manifest["eligible_for_native_set"] is False
+
+
+def test_transfer_plan_agents_short_prefix_and_host_wide_ambiguity_fail_closed(monkeypatch, tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.setattr(tell.ws_names, "all_registered_windows", lambda: {})
+    monkeypatch.setattr(tell.Transcripts, "size", lambda *args: 0)
+    work_a = tmp_path / "work-a"
+    work_b = tmp_path / "work-b"
+    watch_dir = tmp_path / "watch"
+    for directory in (work_a, work_b, watch_dir):
+        directory.mkdir()
+    wa = window(1, work_a, "LEAD repo-a")
+    wb = window(2, work_b, "LEAD repo-b")
+    w_watch = window(3, watch_dir, "WATCH all")
+
+    id_lead = "aa111111-0000-4000-8000-000000000001"
+    id_in_roster = "ab000000-0000-4000-8000-000000000002"
+    id_outside = "ab000000-0000-4000-8000-000000000003"
+    id_watch = "ac000000-0000-4000-8000-000000000004"
+    id_in_roster_watch_clash = "ac000000-0000-4000-8000-000000000005"
+
+    lead_a = transfer_agent(2, wa, provider="codex", labels={"ade.box": "LEAD", "ade.repo": "repo-a"}) | {"id": id_lead}
+    in_roster = transfer_agent(3, wa, provider="codex", labels={"ade.lead": id_lead}) | {"id": id_in_roster}
+    in_roster_2 = transfer_agent(4, wa, provider="codex", labels={"ade.lead": id_lead}) | {"id": id_in_roster_watch_clash}
+    outside = transfer_agent(5, wb, provider="codex", labels={"ade.box": "LEAD", "ade.repo": "repo-b"}) | {"id": id_outside}
+    watch_agent = transfer_agent(6, w_watch, provider="codex", labels={"ade.box": "WATCH"}) | {"id": id_watch}
+
+    all_agents = [lead_a, in_roster, in_roster_2, outside, watch_agent]
+    records(tmp_path, "source", *all_agents)
+    # Also plant an id-less disk record in wa to confirm it is reported in excluded rather than dropped silently.
+    (tmp_path / "agents" / wa["workspaceId"] / "corrupt.json").write_text(json.dumps({
+        "id": "", "workspaceId": wa["workspaceId"], "provider": "claude",
+    }))
+    client = TransferDaemon("source", [wa, wb, w_watch], all_agents)
+    out_path = tmp_path / "must-not-exist.json"
+
+    def make_args(*selection):
+        return tell.parse_args([
+            "transfer-plan", *selection,
+            "--dest-server", "destination",
+            "--dest-root", str(tmp_path / "destination"),
+            "--output", str(out_path),
+        ])
+
+    # Short prefixes (< 8 hex chars) fail closed.
+    for short in ("ab", "ab00000", "not-a-hex"):
+        with pytest.raises(ValueError, match="at least 8 hex characters"):
+            tell.transfer_plan(make_args("--lead", id_lead, "--agents", short), client)
+        assert not out_path.exists()
+
+    # 8-hex prefix unique inside --lead roster but ambiguous against an outside workspace fails closed.
+    with pytest.raises(ValueError, match="ambiguous agent selector"):
+        tell.transfer_plan(make_args("--lead", id_lead, "--agents", "ab000000"), client)
+    assert not out_path.exists()
+
+    # 8-hex prefix unique inside --lead roster but ambiguous against a WATCH workspace also fails closed.
+    with pytest.raises(ValueError, match="ambiguous agent selector"):
+        tell.transfer_plan(make_args("--lead", id_lead, "--agents", "ac000000"), client)
+    assert not out_path.exists()
+
+    # Full UUID disambiguates cleanly and lists the corrupt id-less record in excluded.
+    plan = tell.transfer_plan(make_args("--lead", id_lead, "--agents", id_in_roster), client)
+    assert [a["old_agent_id"] for a in plan["workspaces"][0]["agents"]] == [id_in_roster]
+    assert {"agent_id": None, "reason": "invalid_agent_id"} in plan["excluded"]
+
+
 def test_idle_mode_filters_helpers_and_includes_real_workers_by_default(monkeypatch, tmp_path):
     # Even when a verified repo lead exists, idle mode targets each idle non-worker directly.
     monkeypatch.setattr(tell.ade_lead_of, "infer_repo_from_agent", lambda _row: "repo")

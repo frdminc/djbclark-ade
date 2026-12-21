@@ -26,10 +26,14 @@ transfer.
   Save its JSON privately, require exit 0, and pass the report to
   `ade-tell-all-local transfer-plan --dest-parity-report PATH`. When moving a
   subset of seats from a mixed workspace, combine with `--agents ID[,ID...]`
-  (full UUIDs or unique prefixes; fails closed on unknown or ambiguous IDs)
-  and/or `--live-only` (skips archived, closed, and `ade.retired=1` rows) so
-  destination parity requirements are derived from the selected set only and
-  dropped rows are recorded in `excluded` as `{agent_id, reason}`. A report is
+  (full UUIDs or unique >=8-hex prefixes checked across the full source host;
+  fails closed on short, unknown, or ambiguous IDs) and/or `--live-only` (skips
+  archived, closed, and `ade.retired=1` rows) so destination parity
+  requirements are derived from the selected set only and dropped rows are
+  recorded in `excluded` as `{agent_id, reason}`. Excluded live siblings in a
+  copied workspace still trigger `active_agents_require_quiesce`, and active
+  coordination roles owned by excluded members remain in
+  `excluded_coordination_roles` and block `eligible_for_native_set`. A report is
   valid for 15 minutes and binds to one destination server ID. Repair any
   finding and rerun before import.
 - Deploy the matching Paseo fork and plugins. On NixOS, check the
