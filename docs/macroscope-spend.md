@@ -38,3 +38,8 @@ detection mode Budget. No repository is connected yet, so per-repo settings (`/r
 The `frdminc` org workspace (`GITHUB_ORGANIZATION/317366463`) has its own key, `MACROSCOPE_API_KEY_FRDMINC` (secretspec on vps-hub, bigmac, mac;
 added 2026-12-21). Read 2026-12-21: balance US$0.00, US$110.28 used, auto-refill off; its repo defaults were locked to the same manual-only
 values as the djbclark workspace. The MCP wiring uses only the djbclark key; the frdminc key is for the REST API.
+
+2026-12-21: operator added US$20 to the `frdminc` workspace (available US$19.72 after, API-read). Policy (operator): very sparing use for `frdminc`.
+The workspace period spend limit is US$10 (the API minimum), auto-refill is off, repo defaults are manual-only; request a review there only for one small,
+high-risk diff, in Budget mode, and append the cost to this ledger.
+
