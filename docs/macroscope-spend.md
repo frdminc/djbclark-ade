@@ -34,3 +34,7 @@ API key `MACROSCOPE_API_KEY` (secretspec, workspace `GITHUB_USER/131936`, 90-day
 Use `sudo-secretspec run --reason ... -- python3 SCRIPT` and never print the key. Workspace repo defaults set through the API:
 Correctness manual, Check Run Agents manual, Approvability never, draft-PR review off, fix-PR auto-merge off, cross-repo review off,
 detection mode Budget. No repository is connected yet, so per-repo settings (`/repositories/<github id>/settings`) return 404 until the app is installed.
+
+The `frdminc` org workspace (`GITHUB_ORGANIZATION/317366463`) has its own key, `MACROSCOPE_API_KEY_FRDMINC` (secretspec on vps-hub, bigmac, mac;
+added 2026-12-21). Read 2026-12-21: balance US$0.00, US$110.28 used, auto-refill off; its repo defaults were locked to the same manual-only
+values as the djbclark workspace. The MCP wiring uses only the djbclark key; the frdminc key is for the REST API.
