@@ -52,7 +52,7 @@ Transport: **stdio** = a child process per client session (`lazy` = wrapped in `
 | `basic-memory` | local `127.0.0.1:18796/mcp` (launchd:com.djbclark.basic-memory-mcp) | 619 MB, shared | none | notes, memory, knowledge-base | user | user | user | user |
 | `firecrawl` | local `127.0.0.1:18804/mcp` (launchd:com.djbclark.firecrawl-mcp) | 85 MB, shared | none locally (remote in sudo-secretspec) | web-search, scrape, crawl, map, developer-search | user | user | user |  |
 | `greptile` | local `127.0.0.1:18808/mcp` (launchd:com.djbclark.greptile-mcp) | — | none locally (remote in sudo-secretspec) | code-review, pr-reviews, greptile, knowledge-base, custom-rules, analytics | user | user | user |  |
-| `macroscope` | remote `api.macroscope.com/mcp` (remote:macroscope) | 0 | bearer `Authorization`, `MACROSCOPE_API_KEY` (sudo-secretspec) | code-review, review-stats, billing, repo-settings, macroscope | absent | absent |  | absent |
+| `macroscope` | remote `api.macroscope.com/mcp` (remote:macroscope) | 0 | bearer `Authorization`, `MACROSCOPE_API_KEY` (sudo-secretspec) | code-review, review-stats, billing, repo-settings, macroscope | on-demand | on-demand |  | on-demand |
 | `graft` | stdio `graft mcp` (per-session) | 46 MB per session | none | code-graph, code-search | absent | absent |  |  |
 | `chrome-devtools` | stdio `npx -y chrome-devtools-mcp@latest …` (per-session) | 119 MB on call (lazy) | dialog | browser, chrome, devtools, screenshot | lazy | lazy |  |  |
 | `rfab` | stdio `ade-mcp-rfab` (per-session) | — | env `RFAB_API_KEY` (sudo-secretspec) | image-generation, video-generation, game-art, media, sprites | on-demand | on-demand |  |  |

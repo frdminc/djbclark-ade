@@ -68,11 +68,11 @@ owner = "remote:macroscope"
 state = "external-app"
 auth = { kind = "bearer", keys = ["Authorization", "MACROSCOPE_API_KEY"], store = "sudo-secretspec" }
 capabilities = ["code-review", "review-stats", "billing", "repo-settings", "macroscope"]
-expected = { claude = "absent", codex = "absent", hermes = "absent" }
+expected = { claude = "on-demand", codex = "on-demand", hermes = "on-demand" }
 instead = "REST API with `sudo-secretspec run -- python3` (docs/macroscope-spend.md section Setup); MCP is on demand only"
 footprint_label = "0"
 doc = "skills/macroscope-review/SKILL.md"
-notes = "Remote Macroscope MCP (workspace GITHUB_USER/131936); tools do not run agents or incur usage charges (billing-change tools can charge). Registered nowhere live (zero footprint if added, but no live client config change without operator yes, AGENTS.md order 11); add with an Authorization header resolved through sudo-secretspec, never a literal key."
+notes = "Remote Macroscope MCP (workspace GITHUB_USER/131936). The server has 60 tools (~95k tokens of definitions, including purchase_billing_credits and admin writes), so it is wired on demand only (2026-12-21, operator: wire everywhere, not resource-hungry): Codex (bigmac, mac, vps-hub) `[mcp_servers.macroscope]` enabled=false with a 14-tool read-only enabled_tools allowlist; Pi and Hermes (`enabled: false`; Hermes also tools.include) on bigmac/vps-hub; Claude Code via `claude --mcp-config ~/.config/macroscope/claude-mcp.json` (not in user scope; no per-tool filter, so deny the purchase and admin tools). Auth: header helper through sudo-secretspec (Codex/Claude/Pi), `${MACROSCOPE_API_KEY}` in Hermes .env (bezalel precedent). Cursor skipped: mcp.json has no disabled flag. Backups: *.bak-macroscope-<ts>."
 
 [server.measured]
 footprint_mb = 0

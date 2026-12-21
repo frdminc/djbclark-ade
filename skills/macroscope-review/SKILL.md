@@ -46,7 +46,7 @@ non-renewable, billed per KB of reviewed diff.**
 The key `MACROSCOPE_API_KEY` is in secretspec for the `djbclark` workspace (`GITHUB_USER/131936`). Read the true balance with
 `GET .../billing/balance` (`availableBalance`) via `sudo-secretspec run`, so the operator need not open Billing; details and the
 workspace defaults already set are in [docs/macroscope-spend.md](../../docs/macroscope-spend.md). The MCP server
-(`https://api.macroscope.com/mcp`) is registered in `config/mcp-registry.toml` but wired into no client; the API gives the same data with no resident process.
+(`https://api.macroscope.com/mcp`) has 60 tools (~95k tokens), so it is wired **on demand only** (2026-12-21): Codex `[mcp_servers.macroscope]` (set `enabled = true`; a 14-tool read-only allowlist is preset), Pi and Hermes (`enabled`), Claude Code `claude --mcp-config ~/.config/macroscope/claude-mcp.json`. Never allow `purchase_billing_credits`, `update_billing_controls` or the admin tools without the operator. The API is the cheaper route.
 
 ## What a review costs (docs.macroscope.com/pricing, read 2026-11-22; re-read before relying on it)
 
