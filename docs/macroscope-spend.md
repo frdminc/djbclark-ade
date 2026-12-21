@@ -40,13 +40,13 @@ added 2026-12-21). Read 2026-12-21: balance US$0.00, US$110.28 used, auto-refill
 values as the djbclark workspace. The MCP wiring uses only the djbclark key; the frdminc key is for the REST API.
 
 2026-12-21: operator added US$20 to the `frdminc` workspace (available US$19.72 after, API-read). Policy (operator): very sparing use for `frdminc`.
-The workspace period spend limit is US$10 (the API minimum), auto-refill is off, repo defaults are manual-only; request a review there only for one small,
-high-risk diff, in Budget mode, and append the cost to this ledger.
+The workspace period spend limit is US$10 (the API minimum), auto-refill is off, repo defaults are manual-only. Review requests there follow `skills/macroscope-review` rules 2 and 3 with the frdminc cap halved
+(`bin/macroscope-gate`), which on a US$20 balance admits only small Budget-mode reviews.
 
 **Deliberate-only configuration (2026-12-21, operator: use Macroscope only when it would be of great benefit, not on every PR).** All 144 connected
 `frdminc` repositories were audited and set through the API (a second pass found 0 differences): Correctness manual, Check Run Agents manual
 (40 repos had it automatic, with draft-PR review on), Approvability never, PR summaries off (23 repos had them on), commit summaries off, draft-PR review off,
 fix-PR auto-merge off, request-review off, cross-repo review off. The `djbclark` workspace has no connected repository (the repos moved to `frdminc`), only the
 same defaults. The API rate-limits bulk calls (HTTP 429): throttle about 0.6 s per call and retry with backoff, and never read a 429 as "not connected".
-Nothing reviews a PR unless a lead or the operator mentions the app on it (`skills/macroscope-review`); the PR-comment request is the only trigger left.
+Nothing reviews a PR unless an agent or the operator mentions the app on it under `skills/macroscope-review` rules 2 and 3 (any agent, at its option, gated by `bin/macroscope-gate`); the PR-comment request is the only trigger left.
 

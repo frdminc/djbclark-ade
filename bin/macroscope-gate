@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import urllib.error
@@ -53,10 +54,14 @@ def plan(balance: float, kb: float, scale: float) -> list[dict]:
     return rows
 
 
-def fetch_balance(ws: str, keyname: str) -> float:
+def fetch_balance(ws: str, keyname: str, argv: list[str]) -> float:
     key = os.environ.get(keyname)
     if not key:
-        os.execvp("sudo-secretspec", ["sudo-secretspec", "run", "--reason", "macroscope-gate: read balance", "--", sys.executable, *sys.argv])
+        if os.environ.get("MACROSCOPE_GATE_REEXEC"):  # we already re-ran under sudo-secretspec: never loop
+            raise KeyError(f"{keyname} was not injected by sudo-secretspec run (declared on this host?)")
+        os.environ["MACROSCOPE_GATE_REEXEC"] = "1"
+        os.execvp("sudo-secretspec", ["sudo-secretspec", "run", "--reason", "macroscope-gate: read balance", "--",
+                                      sys.executable, os.path.abspath(__file__), *argv])
     req = urllib.request.Request(API + ws + "/billing/balance", headers={"Authorization": "Bearer " + key})
     with urllib.request.urlopen(req, timeout=30) as r:
         return float(json.load(r)["balance"]["availableBalance"]["amount"])
@@ -64,8 +69,10 @@ def fetch_balance(ws: str, keyname: str) -> float:
 
 def pr_kb(url: str) -> float:
     # `gh pr diff` raw unified diff bytes, the quantity Macroscope bills.
-    parts = url.rstrip("/").split("/")
-    repo, num = "/".join(parts[-4:-2]), parts[-1]
+    m = re.fullmatch(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)/?", url)
+    if not m:
+        raise ValueError(f"not a github.com pull request URL: {url!r}")
+    repo, num = m.group(1), m.group(2)
     out = subprocess.run(["gh", "pr", "diff", num, "--repo", repo], capture_output=True, check=True, timeout=120).stdout
     return len(out) / 1024
 
@@ -82,8 +89,8 @@ def main(argv: list[str] | None = None) -> int:
     ws, keyname, scale = WORKSPACES[a.workspace]
     try:
         kb = a.kb if a.kb is not None else pr_kb(a.pr)
-        bal = a.balance if a.balance is not None else fetch_balance(ws, keyname)
-    except (urllib.error.URLError, subprocess.SubprocessError, KeyError, ValueError) as e:
+        bal = a.balance if a.balance is not None else fetch_balance(ws, keyname, argv if argv is not None else sys.argv[1:])
+    except (urllib.error.URLError, subprocess.SubprocessError, KeyError, ValueError, TypeError, OSError) as e:
         print(f"macroscope-gate: {type(e).__name__}: {e}", file=sys.stderr)
         return 2
     rows = plan(bal, kb, scale)

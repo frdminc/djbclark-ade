@@ -626,7 +626,7 @@ $0.05/KB with a 10 KB, $0.50 minimum per review: about 2,000 KB, or 200 minimum-
 this repo (pr-wait, review-launch, ade-merge-ready, a hook or a script) requests a review (a test scans every tracked file
 outside a small allowlist for the mention handle with its leading at-sign and for the mode labels; it cannot see a string
 built at runtime); **no agent writes the handle with a leading at-sign anywhere on GitHub** (PR body, comment, review,
-commit message), with or without the word review, except the one deliberate, operator-approved request of
+commit message), with or without the word review, except a deliberate request made under rules 2 and 3 of
 [skills/macroscope-review](../skills/macroscope-review/SKILL.md): any mention of the handle can start a paid review,
 and the quoted operator sentence, a changelog bullet or a pasted doc line is enough. Prose writes `macroscope-app`
 without the at-sign. **Never add a `macroscope-budget`, `macroscope-balanced`, `macroscope-precise` or

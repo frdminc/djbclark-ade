@@ -35,3 +35,16 @@ def test_cli_exit_codes_offline(capsys) -> None:
     assert mb.main(["--workspace", "djbclark", "--kb", "30", "--balance", "99.5"]) == 0
     assert mb.main(["--workspace", "frdminc", "--kb", "30", "--balance", "3"]) == 1
     assert "none" in capsys.readouterr().out
+
+
+def test_pr_url_is_validated_before_it_reaches_gh() -> None:
+    for bad in ("https://x/y/pull/--web", "https://github.com/o/r/issues/3", "--web", "https://github.com/o/r/pull/3/files"):
+        with pytest.raises(ValueError):
+            mb.pr_kb(bad)
+
+
+def test_missing_key_after_reexec_fails_instead_of_looping(monkeypatch, capsys) -> None:
+    monkeypatch.delenv("MACROSCOPE_API_KEY", raising=False)
+    monkeypatch.setenv("MACROSCOPE_GATE_REEXEC", "1")
+    assert mb.main(["--workspace", "djbclark", "--kb", "10"]) == 2
+    assert "not injected" in capsys.readouterr().err

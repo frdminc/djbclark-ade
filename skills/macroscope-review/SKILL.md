@@ -60,7 +60,7 @@ and pick the review level (Budget, Balanced, Precise, Ultra). Billed per KB of r
 The key `MACROSCOPE_API_KEY` is in secretspec for the `djbclark` workspace (`GITHUB_USER/131936`). Read the true balance with
 `GET .../billing/balance` (`availableBalance`) via `sudo-secretspec run`, so the operator need not open Billing; details and the
 workspace defaults already set are in [docs/macroscope-spend.md](../../docs/macroscope-spend.md). The MCP server
-(`https://api.macroscope.com/mcp`) has 60 tools (~95k tokens), so it is wired **on demand only** (2026-12-21): Codex `[mcp_servers.macroscope]` (set `enabled = true`; a 14-tool read-only allowlist is preset), Pi and Hermes (`enabled`), Claude Code `claude --mcp-config ~/.config/macroscope/claude-mcp.json`. Never allow `purchase_billing_credits`, `update_billing_controls` or the admin tools without the operator. The API is the cheaper route.
+(`https://api.macroscope.com/mcp`) has 60 tools (~95k tokens), so it is wired **on demand only** (2026-12-21): Codex `[mcp_servers.macroscope]` (set `enabled = true`; a 14-tool read-only allowlist is preset), Pi and Hermes (`enabled`), Claude Code `claude --mcp-config ~/.config/macroscope/claude-mcp.json`. Never allow `purchase_billing_credits`, `update_billing_controls` or the admin tools without the operator; start Claude Code with `--disallowedTools mcp__macroscope__purchase_billing_credits mcp__macroscope__update_billing_controls mcp__macroscope__update_workspace_settings mcp__macroscope__update_repo_settings mcp__macroscope__add_delegated_admin mcp__macroscope__remove_delegated_admin mcp__macroscope__set_cli_review_user_spend_limit` next to `--mcp-config`. The API is the cheaper route.
 
 ## What a review costs (docs.macroscope.com/pricing, read 2026-11-22; re-read before relying on it)
 
@@ -76,7 +76,7 @@ Per KB of diff, with a **10 KB minimum per review** (every push that is reviewed
 So a 30 KB diff costs about $1.50 in Balanced, about 1.5 percent of the whole budget. Other meters draw from the same
 balance: Approvability costs $0.30 each time its eligibility agent runs, Status costs $0.05 per summarized commit
 (across every branch), Check Run Agents and CLI reviews are model usage plus 5 percent. Prefer Budget mode for a
-first look; name the mode in the comment only if the operator asks for one.
+first look; name the mode in the comment (rule 3 item 2 and "How to request one").
 
 ## How to request one
 
