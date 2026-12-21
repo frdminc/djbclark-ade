@@ -114,7 +114,12 @@ class TestAdeCoordChainRebind(unittest.TestCase):
         loader = importlib.machinery.SourceFileLoader("chain_completion_notice", str(ROOT / "bin" / "completion-notice"))
         mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
         loader.exec_module(mod)
-        with mock.patch.object(mod, "_coord", return_value=coord):
+        fallback_sends = []
+        with (
+            mock.patch.object(mod, "_coord", return_value=coord),
+            mock.patch.object(mod, "guard_target", side_effect=lambda req, paseo: (LEAD if req == PRED else req, None)),
+            mock.patch.object(mod, "run_send", side_effect=lambda argv: (fallback_sends.append(list(argv)), (5, json.dumps({"status": "queued"}), ""))[1]),
+        ):
             def send(worker, *extra):
                 buf = io.StringIO()
                 with contextlib.redirect_stdout(buf):
@@ -127,12 +132,22 @@ class TestAdeCoordChainRebind(unittest.TestCase):
                 rc, obj = send(w, *extra)
                 self.assertEqual(rc, 0)
                 self.assertEqual(obj["status"], "broker-accepted")
+                self.assertEqual(obj["route"], "broker")
                 self.assertEqual(obj["msg_id"], self.assignments[w]["record"]["message_id"])
-            self.assertEqual(send(OTHER), (4, {"status": "failed", "error": "PRODUCER_ASSIGNMENT_REQUIRED"}))
-            self.assertEqual(
-                send(WORKER, "--msg-id", "unassigned-round"),
-                (4, {"status": "failed", "error": "PRODUCER_ASSIGNMENT_REQUIRED"}),
-            )
+            self.assertEqual(fallback_sends, [])
+            with self.assertRaisesRegex(coord.CoordinationError, "PRODUCER_ASSIGNMENT_REQUIRED"):
+                coord.notice(PRED, OTHER, title="work", detail="done", report=None, msg_id=None)
+            with self.assertRaisesRegex(coord.CoordinationError, "PRODUCER_ASSIGNMENT_REQUIRED"):
+                coord.notice(PRED, WORKER, title="work", detail="done", report=None, msg_id="unassigned-round")
+            rc_other, obj_other = send(OTHER)
+            self.assertEqual(rc_other, 5)
+            self.assertEqual(obj_other["route"], "paseo-fallback")
+            self.assertEqual(obj_other["broker_error"], "PRODUCER_ASSIGNMENT_REQUIRED")
+            rc_round, obj_round = send(WORKER, "--msg-id", "unassigned-round")
+            self.assertEqual(rc_round, 5)
+            self.assertEqual(obj_round["route"], "paseo-fallback")
+            self.assertEqual(obj_round["msg_id"], "unassigned-round")
+            self.assertEqual(len(fallback_sends), 2)
 
         retried = coord.enroll_role({"owner": LEAD, "role_id": ROLE})["worker_rebind"]
         self.assertEqual(retried["bound"], [])

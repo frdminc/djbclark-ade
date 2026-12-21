@@ -215,6 +215,22 @@ New `bin/ade-coord` commands for dynamic enrollment and lead inbox handling:
   `message_id` for exact lookup. Omitting it preserves the original assignment
   lookup, so later rounds always pass their explicit ID.
 
+  **One-step round-N re-task helper (`2026-12-21`, issue #1836):** prefer
+  `bin/ade-revive retask <worker-uuid> --report <report-path> --prompt-file <prompt-file> [--round N] [--role <lead-role>] [--dry-run] [--json]`
+  instead of running those steps by hand. It validates ownership/succession
+  (reviving the worker first if archived), pre-checks no-clobber destinations,
+  runs `bin/ade-coord role assign-worker` with `"new_round": true` and reads
+  `record.message_id`, rotates existing `<report>`, `<report>.done` and
+  `<report>.done.ack` to `.round<N-1>` with atomic no-clobber moves, writes a
+  fresh `STATUS: working` stub at `<report>`, and sends the prompt file via
+  queued `paseo send --json --no-wait --behavior queue` with `--msg-id <new-id>`
+  appended. If a worker's `bin/completion-notice --send` still hits
+  `PRODUCER_ASSIGNMENT_REQUIRED` (for example, after a manual re-task that
+  skipped `new_round`), it logs the fallback to stderr and falls back to a
+  queued `paseo send` carrying the same two-line `done:` message and message ID
+  (reporting `"route": "paseo-fallback"` in JSON; never for `main` or
+  `team-lead`; every other broker error keeps exit 4).
+
 - `role bind-resources` / `claim bind` and `claim get`: atomically binds/revokes claim resources on active roles (`ade_claims new --bind-role` creates the claim before binding and rolls back on failure; `ade_claims reconcile-binding` performs the network bind outside `_claims_lock()`).
 - `alias get` / `alias bind`: queries or binds an agent-to-role alias on an active role.
 - `inbox pull` and `inbox ack`: validates per-message worker assignment before issuing `ADE-inbox-recorded`, skips/quarantines unassigned messages and poison reports with unsafe or non-string `payload.sender` values (redacting unsafe senders to `null` in `quarantined[].sender`; quarantined reports remain disposable with `inbox ack` `disposition: "rejected"`), and records `processed` receipts on ack.

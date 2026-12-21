@@ -358,7 +358,14 @@ is that route:
 
 ```
 bin/ade-revive ID [--reason TEXT] [--message TEXT] [--allow-any] [--dry-run] [--json] [--timeout S] [--paseo PATH]
+bin/ade-revive retask ID --report PATH --prompt-file PATH [--round N] [--role ROLE] [--msg-id ID] [--reason TEXT] [--allow-any] [--dry-run] [--json] [--timeout S] [--paseo PATH] [--coord PATH]
 ```
+
+**Round-N re-task subcommand (`2026-12-21`, issue #1836):** `bin/ade-revive retask` applies the same succession and
+ownership checks (reviving an archived worker first when authorized) and then executes `bind` (`role assign-worker`
+with `new_round: true`), `rotate` (no-clobber moves of `<report>`, `<report>.done`, `<report>.done.ack` to
+`.round<N-1>`), `stub` (exclusive `STATUS: working`), and `send` (queued `paseo send` of `--prompt-file` with the
+bound message ID appended) in that order; `--dry-run` validates and prints the plan without mutating anything.
 
 **Verified Paseo un-archive mechanism (2026-11-24):** Paseo exposes no standalone `paseo agent unarchive` CLI command or
 HTTP endpoint, but `paseo agent reload --json -- ID` (`packages/cli/src/commands/agent/reload.ts`, confirmed present in

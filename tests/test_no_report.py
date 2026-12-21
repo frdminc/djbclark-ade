@@ -739,3 +739,71 @@ def test_latch_only_does_not_open_old_receipt(w, monkeypatch):
     monkeypatch.setattr(nr, "load_receipt", fail_if_loaded)
     snapshots = [{"id": WORKER, "provider": "pi", "status": "error"}]
     assert nr.scan(w.cfg(), list_agents=lambda: snapshots, latch_only=True) == {}
+
+
+# --- #1836: .done without .done.ack for > 30 minutes notifies lead once --------------------------------------------
+
+
+def test_unacked_done_notifies_lead_once_after_30_minutes(w):
+    w.report.write_text("STATUS: done\nfinished\nDONE\n")
+    w.done.write_text("")
+    # First scan observes .done -> REPORTED, zero probes, zero notices.
+    assert w.scan() == {WORKER: nr.REPORTED}
+    assert w.probe.calls == 0 and not w.sender.sent
+    # Still under 30 minutes -> no probe, no notice.
+    assert w.scan(1700) == {WORKER: nr.REPORTED}
+    assert w.probe.calls == 0 and not w.sender.sent
+    # Past 30 minutes (1801s) with no .done.ack -> notifies lead once.
+    assert w.scan(101) == {WORKER: "unacked-done-notified"}
+    assert len(w.sender.sent) == 1
+    target, text = w.sender.sent[0]
+    assert target == LEAD
+    assert "UNACKED-DONE" in text and WORKER in text and str(w.done) in text and str(w.report) in text
+    # Subsequent scans never repeat for the same .done file.
+    for _ in range(3):
+        assert w.scan(600) == {WORKER: nr.REPORTED}
+    assert len(w.sender.sent) == 1
+
+
+def test_unacked_done_skips_when_acked_archived_or_dry_run(tmp_path):
+    # Acked before 30 minutes -> never notifies.
+    w1 = World(tmp_path / "acked")
+    w1.report.write_text("DONE\n")
+    w1.done.write_text("")
+    assert w1.scan() == {WORKER: nr.REPORTED}
+    Path(str(w1.done) + ".ack").write_text("{}\n")
+    assert w1.scan(2000) == {WORKER: nr.REPORTED}
+    assert not w1.sender.sent
+
+    # Worker archived before 30 minutes -> never notifies.
+    w2 = World(tmp_path / "archived")
+    w2.report.write_text("DONE\n")
+    w2.done.write_text("")
+    assert w2.scan() == {WORKER: nr.REPORTED}
+    w2.probe.current = snap("closed", archived=True)
+    assert w2.scan(2000) == {WORKER: nr.REPORTED}
+    assert not w2.sender.sent
+
+    # Dry run reports would-notify without sending.
+    w3 = World(tmp_path / "dry")
+    w3.report.write_text("DONE\n")
+    w3.done.write_text("")
+    assert w3.scan() == {WORKER: nr.REPORTED}
+    assert w3.scan(2000, dry_run=True) == {WORKER: "would-notify-unacked-done"}
+    assert not w3.sender.sent
+
+
+def test_unacked_done_rearms_for_new_round_done_file(w):
+    w.report.write_text("Round 1\nDONE\n")
+    w.done.write_text("")
+    assert w.scan() == {WORKER: nr.REPORTED}
+    assert w.scan(1805) == {WORKER: "unacked-done-notified"}
+    assert len(w.sender.sent) == 1
+
+    # Simulate round 2 rotation + new .done with a fresh inode/mtime.
+    w.done.rename(Path(str(w.done) + ".round1"))
+    w.done.write_text("round 2\n")
+    os.utime(w.done, ns=(2_000_000_000, 2_000_000_000))
+    assert w.scan(10) == {WORKER: nr.REPORTED}
+    assert w.scan(1805) == {WORKER: "unacked-done-notified"}
+    assert len(w.sender.sent) == 2

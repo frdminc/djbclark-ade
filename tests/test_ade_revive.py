@@ -807,3 +807,256 @@ def test_unknown_agent_and_reload_or_send_failure_exit_1(env_world):
     assert data["revived"] is True
     assert data["live"] is True
     assert data["message_sent"] is False
+
+
+# --- #1836: `ade-revive retask` round-N re-task helper ---------------------------------------------------------------
+
+FAKE_COORD = """#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+req = json.loads(sys.stdin.read() or "{}")
+log_path = os.environ["FAKE_COORD_LOG"]
+with open(log_path, "a", encoding="utf-8") as f:
+    f.write(json.dumps({"argv": args, "req": req}) + "\\n")
+
+if os.environ.get("FAKE_COORD_FAIL"):
+    print(json.dumps({"ok": False, "error": {"code": os.environ["FAKE_COORD_FAIL"]}}))
+    sys.exit(1)
+
+bound_id = req.get("message_id") or os.environ.get("FAKE_COORD_MSG_ID", "round2-bound-msgid")
+print(json.dumps({
+    "ok": True,
+    "result": {
+        "record": {
+            "recipient_role": req.get("role_id"),
+            "worker_id": req.get("worker_id"),
+            "message_id": bound_id,
+            "ownership_epoch": 1,
+        },
+        "revision": 7,
+    },
+}))
+"""
+
+
+@pytest.fixture
+def retask_world(env_world, tmp_path):
+    fake_coord = tmp_path / "fake-coord"
+    fake_coord.write_text(FAKE_COORD, encoding="utf-8")
+    fake_coord.chmod(0o755)
+    coord_log = tmp_path / "coord-calls.jsonl"
+    report = tmp_path / "reports" / "slice-report.md"
+    report.parent.mkdir(parents=True)
+    report.write_text("Round 1 deliverable\nDONE\n", encoding="utf-8")
+    done = Path(str(report) + ".done")
+    done.write_text("", encoding="utf-8")
+    ack = Path(str(report) + ".done.ack")
+    ack.write_text(json.dumps({"ack": A, "msg_id": "r1-id"}) + "\n", encoding="utf-8")
+    prompt_file = tmp_path / "round2-prompt.md"
+    prompt_file.write_text("Please address review feedback for round 2.\n", encoding="utf-8")
+
+    env_world.fake_coord = fake_coord
+    env_world.coord_log = coord_log
+    env_world.report = report
+    env_world.done = done
+    env_world.ack = ack
+    env_world.prompt_file = prompt_file
+    env_world.env["FAKE_COORD_LOG"] = str(coord_log)
+
+    def coord_calls() -> list[dict]:
+        if not coord_log.exists():
+            return []
+        return [json.loads(line) for line in coord_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    def run_retask(*args, extra_env: dict | None = None):
+        return env_world.run("retask", *args, "--coord", str(fake_coord), extra_env=extra_env)
+
+    env_world.coord_calls = coord_calls
+    env_world.run_retask = run_retask
+    return env_world
+
+
+def test_retask_dry_run_shows_bind_rotate_stub_send_in_order(retask_world):
+    retask_world.set_agents({A: False})
+    common = [
+        A,
+        "--role", "lead_example",
+        "--round", "2",
+        "--report", str(retask_world.report),
+        "--prompt-file", str(retask_world.prompt_file),
+        "--dry-run",
+    ]
+    # JSON dry-run: exact step order and zero side effects.
+    proc_json = retask_world.run_retask(*common, "--json")
+    assert proc_json.returncode == 0, proc_json.stdout + proc_json.stderr
+    data = json.loads(proc_json.stdout)
+    assert data["status"] == "dry_run"
+    assert data["dry_run"] is True
+    assert data["round"] == 2 and data["archive_round"] == 1
+    assert [s["step"] for s in data["steps"]] == ["bind", "rotate", "stub", "send"]
+    assert data["steps"][0]["request"] == {"role_id": "lead_example", "worker_id": A, "new_round": True}
+    assert len(data["steps"][1]["moves"]) == 3
+    assert data["steps"][2]["path"] == str(retask_world.report)
+    assert data["steps"][3]["prompt_file"] == str(retask_world.prompt_file)
+
+    # Plain-text dry-run: bind, rotate, stub, send appear in order.
+    proc_txt = retask_world.run_retask(*common)
+    assert proc_txt.returncode == 0, proc_txt.stderr
+    out = proc_txt.stdout
+    idx_bind = out.index("bind:")
+    idx_rotate = out.index("rotate:")
+    idx_stub = out.index("stub:")
+    idx_send = out.index("send:")
+    assert idx_bind < idx_rotate < idx_stub < idx_send
+
+    # Nothing mutated on disk, in coord, or in Paseo send.
+    assert retask_world.coord_calls() == []
+    assert all(c["argv"][:1] != ["send"] for c in retask_world.calls())
+    assert retask_world.report.read_text(encoding="utf-8") == "Round 1 deliverable\nDONE\n"
+    assert retask_world.done.exists() and retask_world.ack.exists()
+    assert not Path(str(retask_world.report) + ".round1").exists()
+
+
+def test_retask_executes_bind_rotate_stub_send_end_to_end(retask_world):
+    retask_world.set_agents({A: False})
+    proc = retask_world.run_retask(
+        A,
+        "--role", "lead_example",
+        "--round", "2",
+        "--report", str(retask_world.report),
+        "--prompt-file", str(retask_world.prompt_file),
+        "--json",
+        extra_env={"FAKE_COORD_MSG_ID": "r2-fresh-uuid", "FAKE_SEND_RC": "5",
+                   "FAKE_SEND_STDOUT": json.dumps({"agentId": A, "status": "queued"})},
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    data = json.loads(proc.stdout)
+    assert data["status"] == "retasked"
+    assert data["msg_id"] == "r2-fresh-uuid"
+    assert data["message_sent"] is True
+    assert data["message_status"] == "queued"
+    assert [s["step"] for s in data["steps"]] == ["bind", "rotate", "stub", "send"]
+
+    # 1. Bound with new_round: true.
+    ccalls = retask_world.coord_calls()
+    assert len(ccalls) == 1
+    assert ccalls[0]["argv"] == ["role", "assign-worker"]
+    assert ccalls[0]["req"] == {"role_id": "lead_example", "worker_id": A, "new_round": True}
+
+    # 2. Rotated <report>, <report>.done, <report>.done.ack to .round1.
+    assert Path(str(retask_world.report) + ".round1").read_text(encoding="utf-8") == "Round 1 deliverable\nDONE\n"
+    assert Path(str(retask_world.done) + ".round1").exists()
+    assert Path(str(retask_world.ack) + ".round1").exists()
+    assert not retask_world.done.exists()
+    assert not retask_world.ack.exists()
+
+    # 3. Fresh STATUS: working stub created.
+    assert retask_world.report.read_text(encoding="utf-8") == "STATUS: working\n"
+
+    # 4. Prompt file sent via queued paseo send with the bound message_id appended.
+    send_calls = [c["argv"] for c in retask_world.calls() if c["argv"][:1] == ["send"]]
+    assert len(send_calls) == 1
+    assert send_calls[0][:7] == ["send", "--json", "--no-wait", "--behavior", "queue", "--", A]
+    sent_text = send_calls[0][7]
+    assert "Please address review feedback for round 2." in sent_text
+    assert "--msg-id r2-fresh-uuid" in sent_text
+    assert "bin/completion-notice --send" in sent_text
+
+
+def test_retask_no_clobber_refuses_before_binding_or_sending(retask_world):
+    retask_world.set_agents({A: False})
+    existing = Path(str(retask_world.report) + ".round1")
+    existing.write_text("precious round 1 archive\n", encoding="utf-8")
+
+    proc = retask_world.run_retask(
+        A,
+        "--role", "lead_example",
+        "--round", "2",
+        "--report", str(retask_world.report),
+        "--prompt-file", str(retask_world.prompt_file),
+        "--json",
+    )
+    assert proc.returncode == 1
+    data = json.loads(proc.stdout)
+    assert data["status"] == "error"
+    assert "no-clobber" in data["reason"]
+    assert existing.read_text(encoding="utf-8") == "precious round 1 archive\n"
+    assert retask_world.report.read_text(encoding="utf-8") == "Round 1 deliverable\nDONE\n"
+    assert retask_world.coord_calls() == []
+    assert all(c["argv"][:1] != ["send"] for c in retask_world.calls())
+
+
+def test_retask_auto_detects_next_round_and_handles_missing_ack(retask_world):
+    retask_world.set_agents({A: False})
+    Path(str(retask_world.report) + ".round1").write_text("old round 1\n", encoding="utf-8")
+    retask_world.ack.unlink()
+
+    proc = retask_world.run_retask(
+        A,
+        "--role", "lead_example",
+        "--report", str(retask_world.report),
+        "--prompt-file", str(retask_world.prompt_file),
+        "--json",
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    data = json.loads(proc.stdout)
+    assert data["round"] == 3 and data["archive_round"] == 2
+    assert Path(str(retask_world.report) + ".round2").read_text(encoding="utf-8") == "Round 1 deliverable\nDONE\n"
+    assert Path(str(retask_world.done) + ".round2").exists()
+    assert not Path(str(retask_world.ack) + ".round2").exists()
+    assert retask_world.report.read_text(encoding="utf-8") == "STATUS: working\n"
+
+
+def test_retask_revives_archived_worker_before_bind_and_refuses_replaced(retask_world):
+    # Owned archived worker -> revive -> bind -> rotate -> stub -> send.
+    retask_world.set_agents({A: True, B: False})
+    retask_world.set_labels({f"ade.lead={B}": [A]})
+    proc = retask_world.run_retask(
+        A,
+        "--role", "lead_example",
+        "--round", "2",
+        "--report", str(retask_world.report),
+        "--prompt-file", str(retask_world.prompt_file),
+        "--json",
+        extra_env={guard.SENDER_ENV: B},
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    data = json.loads(proc.stdout)
+    assert data["revived"] is True
+    assert [s["step"] for s in data["steps"]] == ["revive", "bind", "rotate", "stub", "send"]
+
+    # Replaced live agent is refused (exit 4) with no coord/file/send mutations.
+    write_link(retask_world.state, retask_world.home, A, B)
+    retask_world.set_agents({A: False, B: False})
+    refused = retask_world.run_retask(
+        A,
+        "--role", "lead_example",
+        "--round", "3",
+        "--report", str(retask_world.report),
+        "--prompt-file", str(retask_world.prompt_file),
+        "--json",
+    )
+    assert refused.returncode == 4
+    assert json.loads(refused.stdout)["status"] == "refused"
+
+
+def test_retask_bind_failure_aborts_before_rotating_or_sending(retask_world):
+    retask_world.set_agents({A: False})
+    proc = retask_world.run_retask(
+        A,
+        "--role", "lead_example",
+        "--round", "2",
+        "--report", str(retask_world.report),
+        "--prompt-file", str(retask_world.prompt_file),
+        "--json",
+        extra_env={"FAKE_COORD_FAIL": "CURRENT_OWNER_REQUIRED"},
+    )
+    assert proc.returncode == 1
+    data = json.loads(proc.stdout)
+    assert data["status"] == "bind_failed"
+    assert retask_world.report.read_text(encoding="utf-8") == "Round 1 deliverable\nDONE\n"
+    assert retask_world.done.exists() and retask_world.ack.exists()
+    assert not Path(str(retask_world.report) + ".round1").exists()
+    assert all(c["argv"][:1] != ["send"] for c in retask_world.calls())

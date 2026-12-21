@@ -67,6 +67,15 @@ survives; a turn that ended an hour ago is judged on the next pass).
   `--prune-days` (14); the log shows warnings and events only (`--verbose` adds one line per open receipt).
 - A receipt is only accepted when the done marker sits beside the report and the slice name is a plain slice name.
 
+## Unacked `.done` check (`2026-12-21`, issue #1836)
+
+When a receipt has transitioned to `reported` (the worker wrote its report and `.done`), subsequent `scan` passes also
+track regular worker `.done` markers that have no sibling `<done>.ack` (ignoring `NO-REPORT:` markers and symlinks).
+If the same `.done` file `(dev, ino, mtime_ns)` stays unacked for at least `--unacked-done-s` seconds (default `1800`,
+30 minutes) within `--max-age-h` and the worker is not archived, the watcher sends the lead at most one `UNACKED-DONE`
+notice through the same guarded sender (skipped by `--dry-run`). Keying by `(dev, ino, mtime_ns)` lets a later round's
+fresh `.done` file re-arm automatically.
+
 ## Confirmed Pi caps
 
 For recent launch receipts, the watcher also checks live terminal Pi errors,

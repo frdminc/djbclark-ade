@@ -1,7 +1,8 @@
 #!/usr/bin/env -S python3 -I
-"""ade-no-report-watch: tell the lead when a worker's first turn ends with its report stub untouched (issue #1287).
+"""ade-no-report-watch: tell the lead when a worker's first turn ends with its report stub untouched (issue #1287)
+or when a finished `.done` sits without `.done.ack` for more than 30 minutes (issue #1836).
 
-  ade-no-report-watch [scan] [--grace-s 90] [--max-age-h 48] [--dry-run] [--json]
+  ade-no-report-watch [scan] [--grace-s 90] [--max-age-h 48] [--unacked-done-s 1800] [--dry-run] [--json]
   ade-no-report-watch list [--json]
 
 One pass over the launch receipts `ade-worker-run` writes. It never retries, archives or edits a worker or its stub. See

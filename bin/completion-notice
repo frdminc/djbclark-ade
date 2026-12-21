@@ -25,6 +25,13 @@ Every notice and ack carries a unique message ID (UUID) for deduplication.
 A requester of `main` or `team-lead` is the parent of a Claude Code Agent-tool sub-agent, not a Paseo agent:
 --send then sends nothing, says so, and exits 0 (the Agent tool already returns the final message).
 
+For an enrolled NATS requester, --send tries the broker route first (`route: "broker"`). If the broker refuses
+with `PRODUCER_ASSIGNMENT_REQUIRED` (for example, a round-2+ re-task where the lead skipped `new_round: true`
+binding; issue #1836) and the requester is not `main` or `team-lead`, --send logs the fallback to stderr and
+falls back to a queued `paseo send --json --no-wait --behavior queue` carrying the same two-line `done:`
+message and the same msg-id (`route: "paseo-fallback"`, or `"registered-hosts-fallback"` with
+`--registered-hosts`). Every other broker error keeps exit 4 without falling back.
+
 A `gh run list --commit <sha>` hint in the title or detail (the "CI running" line of docs/dispatch-footer.md rule 20)
 must carry the FULL commit SHA: gh matches only the full 40-character SHA, a short one prints [] with exit 0 and the
 requester's poll never finds the run (2026-11-14, tendcf). A short SHA of 7 or more digits there is expanded with
@@ -935,18 +942,27 @@ def main(argv: Sequence[str] | None = None) -> int:
     msg_id = parsed.get("msg_id")
 
     requester = args.requester.strip()
+    broker_fallback: str | None = None
     if args.do_send:
         notice = _coord().notice
         CoordinationError = _coord().CoordinationError
         try:
             enrolled = notice(requester, args.sender, title=args.title, detail=detail_s, report=args.report, msg_id=args.msg_id)
         except CoordinationError as error:
-            print(json.dumps({"status": "failed", "error": str(error)}))
-            return 4
+            if str(error) == "PRODUCER_ASSIGNMENT_REQUIRED" and requester not in AGENT_TOOL_PARENTS:
+                broker_fallback = str(error)
+                sys.stderr.write(
+                    f"completion-notice: broker refused with {broker_fallback}; "
+                    f"falling back to queued paseo send to {requester} (msg_id={msg_id})\n"
+                )
+                enrolled = None
+            else:
+                print(json.dumps({"status": "failed", "error": str(error)}))
+                return 4
         if enrolled is not None:
             if enrolled["status"] == "broker-accepted":
                 record_sent_notice(parsed.get("report"), enrolled.get("msg_id"), parsed["sender"] or "", args.done)
-            print(json.dumps(enrolled))
+            print(json.dumps({**enrolled, "route": "broker"}))
             return 0 if enrolled["status"] == "broker-accepted" else 5
     if args.do_send and args.registered_hosts:
         from ade_paseo_client import DaemonError
@@ -963,7 +979,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                     return 4
                 receipt = send_registered(fleet, route, message, sender=args.sender, message_id=msg_id)
                 record_sent_notice(parsed.get("report"), msg_id, parsed["sender"] or "", args.done)
-                print(json.dumps({**receipt, "result": "accepted", "msg_id": msg_id, "exit_code": 5}))
+                route_info = (
+                    {"route": "registered-hosts-fallback", "fallback_from": "broker", "broker_error": broker_fallback}
+                    if broker_fallback
+                    else {"route": "registered-hosts"}
+                )
+                print(json.dumps({**receipt, "result": "accepted", "msg_id": msg_id, **route_info, "exit_code": 5}))
                 return 5
         except (DaemonError, LookupError, OSError, ValueError) as exc:
             print(json.dumps({"status": "failed", "error": str(exc)}))
@@ -991,16 +1012,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         sys.stderr.write(err or out or f"paseo send exited {rc}\n")
         return 1
     status = send_status(out)
+    route_info = (
+        {"route": "paseo-fallback", "fallback_from": "broker", "broker_error": broker_fallback}
+        if broker_fallback
+        else {"route": "paseo"}
+    )
     # Sourceless send: sent/completed = delivered (exit 0). Agent send: usually queued = accepted (exit 5).
     if status in ("sent", "completed", "queued"):
         record_sent_notice(parsed.get("report"), msg_id, parsed["sender"] or "", args.done)
     if status in ("sent", "completed"):
-        print(json.dumps({"status": status, "result": "delivered", "msg_id": msg_id, "exit_code": 0}))
+        print(json.dumps({"status": status, "result": "delivered", "msg_id": msg_id, **route_info, "exit_code": 0}))
         return 0
     if status == "queued":
-        print(json.dumps({"status": status, "result": "accepted", "msg_id": msg_id, "exit_code": 5}))
+        print(json.dumps({"status": status, "result": "accepted", "msg_id": msg_id, **route_info, "exit_code": 5}))
         return 5
-    print(json.dumps({"status": status, "result": "unknown", "exit_code": 1}), file=sys.stderr)
+    print(json.dumps({"status": status, "result": "unknown", **route_info, "exit_code": 1}), file=sys.stderr)
     return 1
 
 
