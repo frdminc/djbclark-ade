@@ -40,6 +40,17 @@ Local contrast: `tests/test_ade_install.py` alone is ~1 s. The full tree is ~87 
 
 Draft the next path-disjoint unit while `pytest-linux` runs (CI-overlap). Do not dual-write shared `config/ade.toml` / `bin/ade_install.py` across parallel PRs. Prefer focused local pytest for the touched module; full CI remains the merge gate.
 
+## E. Fork CI verifier race on fresh pushes (2026-12-20)
+
+The `Verify fork CI` step runs at `pull_request` time, but the fork run it verifies is created by the
+mirror's push on `danjcla`, which can start seconds *later* (observed 17 s on PR 1759: upstream poll at
+14:07:04, fork run created 14:07:21). Before the wait loop, the step failed instantly with
+"fork CI pending/failed" on every fresh push, red-flagging `pytest-linux` and `context-policy` until a
+manual re-run. The step now polls for the run's creation (`FORK_CI_RUN_WAIT_SECONDS`, default 480 s,
+`FORK_CI_POLL_SECONDS`, default 15 s) and only then requires it completed and green; a run that exists
+but has not finished still fails fast (waiting out a ~1 h fork suite would idle a hosted runner), so the
+remedy for a still-pending fork run stays `gh run rerun --failed` on the upstream job.
+
 ## Published roster (2026-11-12)
 
 README links to `ROSTER.md` on the dedicated `generated-roster` branch. `roster.yml` runs on every
