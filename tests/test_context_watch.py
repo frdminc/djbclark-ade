@@ -724,3 +724,14 @@ def test_profile_provider_transcript_is_read_from_its_own_config_dir(box):
     assert (rows[0]["status"], rows[0]["tokens"], rows[0]["pct"]) == ("ok", 60000, 22.5)
     recent = json.loads(box.run("--json", "--source", "recent").stdout)
     assert [r["session"] for r in recent] == [SESS_A]
+
+
+def test_failed_sibling_import_is_not_left_in_sys_modules(tmp_path):
+    """_import registers before exec (for @dataclass); a module whose exec raises must not stay registered."""
+    cw = _module()
+    broken = tmp_path / "cw_broken_sibling.py"
+    broken.write_text("raise RuntimeError('boom')\n")
+    with pytest.raises(RuntimeError):
+        cw._import("cw_broken_sibling", broken)
+    assert "cw_broken_sibling" not in sys.modules
+    assert "cw_broken_sibling" not in cw._loaded

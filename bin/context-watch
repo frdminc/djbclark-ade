@@ -120,7 +120,12 @@ def _import(name, path):
         # Registered before exec (the importlib recipe): @dataclass with postponed annotations looks its own module up
         # in sys.modules, so ade_claude_account's Account fails to build otherwise.
         sys.modules.setdefault(name, mod)
-        spec.loader.exec_module(mod)
+        try:
+            spec.loader.exec_module(mod)
+        except BaseException:
+            if sys.modules.get(name) is mod:  # never leave a half-run module registered (importlib's own cleanup)
+                del sys.modules[name]
+            raise
         _loaded[name] = mod
     return _loaded[name]
 
@@ -209,17 +214,21 @@ def projects_dirs():
 
     A profile provider such as `claude-mit` runs with its own CLAUDE_CONFIG_DIR, so its transcripts are written there,
     never under ~/.claude (2026-12-20: every claude-mit agent read `no-transcript:claude-mit`). An unreadable accounts
-    file leaves only the default directory."""
-    dirs = [Path.home() / ".claude" / "projects"]
-    try:
-        accounts = _import("ade_claude_account", ACCOUNTS).load_accounts(home=Path.home())
-    except Exception:  # noqa: BLE001 - the accounts file is optional here; never hide the default login's agents
-        accounts = []
-    for account in accounts:
-        path = Path(account.config_dir) / "projects"
-        if path not in dirs:
-            dirs.append(path)
-    return dirs
+    file leaves only the default directory and says so once on stderr. Computed once per process."""
+    if "projects_dirs" not in _loaded:
+        dirs = [Path.home() / ".claude" / "projects"]
+        try:
+            accounts = _import("ade_claude_account", ACCOUNTS).load_accounts(home=Path.home())
+        except Exception as exc:  # noqa: BLE001 - the accounts file is optional here; never hide the default login's agents
+            print(f"context-watch: accounts file ignored, profile transcripts not searched: {clean_text(str(exc))}",
+                  file=sys.stderr)
+            accounts = []
+        for account in accounts:
+            path = Path(account.config_dir) / "projects"
+            if path not in dirs:
+                dirs.append(path)
+        _loaded["projects_dirs"] = dirs
+    return _loaded["projects_dirs"]
 
 
 def transcript_paths(name):
