@@ -19,6 +19,17 @@ import ade_config as ac
 import route_agent as router
 
 
+@pytest.fixture(autouse=True)
+def restore_runtime():
+    policy, path, provenance = router.POLICY, router.POLICY_PATH, router.POLICY_PROVENANCE
+    tiers, families = router.MODEL_TIERS, router.SUBLIMIT_FAMILIES
+    yield
+    router.POLICY_PATH = path
+    router.apply_policy(policy)
+    router.POLICY_PROVENANCE = provenance
+    router.MODEL_TIERS, router.SUBLIMIT_FAMILIES = tiers, families
+
+
 @pytest.fixture
 def tree(tmp_path, monkeypatch):
     root = tmp_path / "repo"
@@ -217,12 +228,9 @@ def test_explicit_pure_reader_and_reload_ignore_unified_and_local(tree, monkeypa
     local_file(home, "invalid [ local")
     monkeypatch.setenv("ROUTING_POLICY", str(root / "missing.toml"))
     assert router.load_policy(selected) == expected
-    try:
-        assert router.reload_policy(selected) == expected
-        assert router.POLICY_PATH == selected
-        assert router.POLICY_PROVENANCE["local_config"] is None
-    finally:
-        router.reload_policy(LEGACY_CONFIG / "routing.toml")
+    assert router.reload_policy(selected) == expected
+    assert router.POLICY_PATH == selected
+    assert router.POLICY_PROVENANCE["local_config"] is None
 
 
 def test_missing_selected_routing_path_refuses_runtime(tree):
@@ -238,13 +246,10 @@ def test_default_reload_adopts_local_config(tree, monkeypatch):
     root, home = tree
     local_file(home, '[routing]\nplenty_min = 83.0\n[lead]\nfable_lead = false\n')
     monkeypatch.setattr(ac, "repo_root_from_here", lambda: root)
-    try:
-        loaded = router.reload_policy()
-        assert router.PLENTY_MIN == loaded["routing"]["plenty_min"] == 83
-        assert router.LEAD_FABLE_ALLOWED is False
-        assert router.POLICY_PATH == root / "config/routing.toml"
-    finally:
-        router.reload_policy(LEGACY_CONFIG / "routing.toml")
+    loaded = router.reload_policy()
+    assert router.PLENTY_MIN == loaded["routing"]["plenty_min"] == 83
+    assert router.LEAD_FABLE_ALLOWED is False
+    assert router.POLICY_PATH == root / "config/routing.toml"
 
 
 def test_local_service_array_replaces_whole_and_default_effort_is_retained(tree):

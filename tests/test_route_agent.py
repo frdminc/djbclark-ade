@@ -1095,11 +1095,16 @@ class TestRoutingPolicyToml(unittest.TestCase):
 
     def setUp(self):
         # The EXPECTED rows are the frozen fixture's; do not depend on the active policy or test order.
+        self._saved_runtime = (r.POLICY, r.POLICY_PATH, r.POLICY_PROVENANCE, r.MODEL_TIERS, r.SUBLIMIT_FAMILIES)
         r.reload_policy(LEGACY_ROUTING)
 
     def tearDown(self):
-        # Restore the repo policy after any test that reloads a temp file.
-        r.reload_policy(LEGACY_ROUTING)
+        # Restore the prior runtime policy (not the legacy fixture) so later tests see config/ade.toml.
+        policy, path, provenance, tiers, families = self._saved_runtime
+        r.POLICY_PATH = path
+        r.apply_policy(policy)
+        r.POLICY_PROVENANCE = provenance
+        r.MODEL_TIERS, r.SUBLIMIT_FAMILIES = tiers, families
 
     def test_clinepass_dispatches_through_configured_pi_provider(self):
         # Native clinepass is not a Paseo provider; Pi registers provider
