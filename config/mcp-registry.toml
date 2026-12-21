@@ -61,6 +61,25 @@ doc = "https://greptile.com/docs/mcp"
 notes = "Shared loopback proxy (site-public-djbclark/bin/greptile-mcp-proxy) exposing 18 Greptile MCP tools (8 PR/review + 10 zero-credit Pro read tools for repos, custom rules, KB, and analytics); GREPTILE_API_KEY stays in sudo-secretspec. Registered in claude, codex, agy (gemini), and cursor."
 
 [[server]]
+id = "macroscope"
+transport = "remote-http"
+url = "https://api.macroscope.com/mcp"
+owner = "remote:macroscope"
+state = "external-app"
+auth = { kind = "bearer", keys = ["Authorization", "MACROSCOPE_API_KEY"], store = "sudo-secretspec" }
+capabilities = ["code-review", "review-stats", "billing", "repo-settings", "macroscope"]
+expected = { claude = "absent", codex = "absent", hermes = "absent" }
+instead = "REST API with `sudo-secretspec run -- python3` (docs/macroscope-spend.md section Setup); MCP is on demand only"
+footprint_label = "0"
+doc = "skills/macroscope-review/SKILL.md"
+notes = "Remote Macroscope MCP (workspace GITHUB_USER/131936); tools do not run agents or incur usage charges (billing-change tools can charge). Registered nowhere live (zero footprint if added, but no live client config change without operator yes, AGENTS.md order 11); add with an Authorization header resolved through sudo-secretspec, never a literal key."
+
+[server.measured]
+footprint_mb = 0
+measured_at = "2026-12-21"
+usage_30d = { claude_calls = 0, claude_sessions = 0, codex_calls = 0, codex_sessions = 0 }
+
+[[server]]
 id = "graft"
 transport = "stdio"
 command = "graft"
