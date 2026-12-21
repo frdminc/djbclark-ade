@@ -81,6 +81,9 @@ ref = ""
 path = "."
 fork = true
 enabled = true
+# Operator 2026-12-21: Macs only. Baton runs a paid writer sub-agent per idle
+# agent and writes untracked .paseo/handoffs files into workspaces.
+host_scope = ["mac", "bigmac"]
 
 [[plugin]]
 id = "better-paseo"
