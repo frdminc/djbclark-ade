@@ -277,10 +277,14 @@ def session_of(state):
     return None
 
 
+def _paseo_cli():
+    return os.environ.get("CONTEXT_WATCH_PASEO") or shutil.which(
+        "paseo", path="/opt/homebrew/bin:" + os.environ.get("PATH", os.defpath))
+
+
 def paseo_agents():
     """(rows, None) from `paseo ls -g --background --json`, or (None, why) when it cannot be used."""
-    cli = os.environ.get("CONTEXT_WATCH_PASEO") or shutil.which(
-        "paseo", path="/opt/homebrew/bin:" + os.environ.get("PATH", os.defpath))
+    cli = _paseo_cli()
     if not cli:
         return None, "paseo not found"
     try:
@@ -297,6 +301,27 @@ def paseo_agents():
     if not isinstance(data, list):
         return None, "paseo ls JSON is not a list"
     return [a for a in data if isinstance(a, dict)], None
+
+
+def paseo_provider_models(provider):
+    """Model metadata list from `paseo provider models <provider> --json`, or None when unavailable."""
+    cli = _paseo_cli()
+    if not cli:
+        return None
+    try:
+        r = subprocess.run([cli, "provider", "models", provider, "--json"], capture_output=True, text=True,
+                           timeout=10, check=False, stdin=subprocess.DEVNULL)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    if r.returncode != 0:
+        return None
+    try:
+        data = json.loads(r.stdout)
+    except ValueError:
+        return None
+    if not isinstance(data, list):
+        return None
+    return [m for m in data if isinstance(m, dict)]
 
 
 def read_cwd(path):
@@ -338,12 +363,15 @@ def measure(row, transcript, settings, model=None, nudge_state=None):
     if tokens == hook.COMPACTED:
         row["status"] = "compacted"
     elif isinstance(tokens, int):
+        paseo_win = paseo_meter_window(model)
+        if tokens > paseo_win:
+            row.update(status="over-ceiling", tokens=None, reason="over-ceiling:claude")
+            return row
         note = session_nudge(nudge_state or {}, row.get("session"))
         baseline = note.get("baseline")
         growth = max(0, tokens - baseline) if isinstance(baseline, int) else None
         fired = note.get("level")
         fired = fired if isinstance(fired, int) else None
-        paseo_win = paseo_meter_window(model)
         row.update(
             status="ok", tokens=tokens, pct=round(100 * tokens / limit, 1), headroom=limit - tokens,
             nudge_band=nudge_band(tokens, limit, growth), nudge_level=fired, nudge_growth=growth,
@@ -363,7 +391,8 @@ def describe_size(row):
     provider = row["provider"].partition("/")[0]
     row["size"] = "known" if row["tokens"] is not None else "unknown"
     if row["status"] != "ok":
-        row["reason"] = f"{row['status']}:{provider}"
+        if not row.get("reason"):
+            row["reason"] = f"{row['status']}:{provider}"
     elif row["ceiling"] is None:
         row["reason"] = f"unknown-ceiling:{provider}"
     else:
@@ -371,8 +400,19 @@ def describe_size(row):
     return row
 
 
+def _apply_model_window_pct(row, provider_kind):
+    tokens, limit = row["tokens"], row["ceiling"]
+    if row["status"] == "ok" and tokens is not None and limit is not None:
+        if tokens > limit:
+            row.update(status="over-ceiling", tokens=None, pct=None, headroom=None,
+                       reason=f"over-ceiling:{provider_kind}")
+        else:
+            row.update(pct=round(100 * tokens / limit, 1), headroom=limit - tokens)
+
+
 def paseo_rows(settings, agents, nudge_state=None, pi_only=False):
     rows = []
+    provider_models_cache = {}
     for a in agents:
         provider = a.get("provider")
         provider = provider if isinstance(provider, str) and provider else "unknown"
@@ -394,9 +434,14 @@ def paseo_rows(settings, agents, nudge_state=None, pi_only=False):
             row.update(empty_measurement(), status="unsupported-provider")
             if provider_kind == "pi":
                 row.update(_import("ade_lifecycle", LIFECYCLE).pi_context_sample(a, paseo_home()))
-                tokens, limit = row["tokens"], row["ceiling"]
-                if tokens is not None and limit is not None:
-                    row.update(pct=round(100 * tokens / limit, 1), headroom=limit - tokens)
+                _apply_model_window_pct(row, "pi")
+            elif provider_kind == "antigravity":
+                if "antigravity" not in provider_models_cache:
+                    provider_models_cache["antigravity"] = paseo_provider_models("antigravity")
+                row.update(_import("ade_lifecycle", LIFECYCLE).antigravity_context_sample(
+                    a, paseo_home(), provider_models=provider_models_cache["antigravity"],
+                ))
+                _apply_model_window_pct(row, "antigravity")
         rows.append(row)
     return rows
 
@@ -439,12 +484,14 @@ def _distance(n):
 
 def format_row(row):
     head = f"{_plain(row['short_id'])} {_plain(row['title'])}".rstrip()
+    provider_kind = row["provider"].partition("/")[0]
     if row["status"] == "ok":
         tokens, limit, left = row["tokens"], row["ceiling"], row["headroom"]
-        if row["provider"].partition("/")[0] == "pi":
+        if provider_kind in ("pi", "antigravity"):
+            label = "Pi" if provider_kind == "pi" else "Antigravity"
             if limit is None:
                 return f"{head} {_k(tokens)} tokens · ceiling unknown"
-            return f"{head} {_k(tokens)}/{_k(limit)} ({round(100 * tokens / limit)}%) · Pi model window"
+            return f"{head} {_k(tokens)}/{_k(limit)} ({round(100 * tokens / limit)}%) · {label} model window"
         wall = f"wall in {_distance(left)}" if left >= 0 else f"wall passed by {_distance(-left)}"
         band = row.get("nudge_band") or "ok"
         paseo = row.get("paseo_pct")
@@ -454,7 +501,7 @@ def format_row(row):
                 f"{band} · {wall}{paseo_bit}{exc_bit}")
     if row["status"] == "compacted":
         return f"{head} compacted"
-    if not row["provider"].startswith("claude"):
+    if not row["provider"].startswith("claude") or row["status"] == "over-ceiling":
         return f"{head} ? ({_plain(row['reason'])})"
     return f"{head} ?"
 

@@ -34,6 +34,7 @@ class Box:
         self.paseo_home = self.home / ".paseo"
         self.ls = []  # what the fake `paseo ls --json` prints
         self.ls_fails = False
+        self.provider_models = {}  # provider -> list[dict] for `paseo provider models <provider> --json`
         self.fake = tmp_path / "paseo"
 
     def settings(self, **kw):
@@ -61,6 +62,15 @@ class Box:
 
     def run(self, *args, env=None, input=""):
         body = f"#!/bin/sh\necho \"$@\" > '{self.fake.parent / 'argv.txt'}'\ncat > '{self.fake.parent / 'stdin.txt'}'\n"
+        cases = "\n".join(
+            f"  '{prov}') cat <<'EOF'\n{json.dumps(models)}\nEOF\n    exit 0 ;;"
+            for prov, models in self.provider_models.items()
+        )
+        body += (
+            "if [ \"$1\" = 'provider' ] && [ \"$2\" = 'models' ]; then\n"
+            + (f"  case \"$3\" in\n{cases}\n  esac\n" if cases else "")
+            + "  exit 1\nfi\n"
+        )
         if self.ls_fails:
             body += "echo 'daemon down' >&2\nexit 1\n"
         else:
@@ -735,3 +745,116 @@ def test_failed_sibling_import_is_not_left_in_sys_modules(tmp_path):
         cw._import("cw_broken_sibling", broken)
     assert "cw_broken_sibling" not in sys.modules
     assert "cw_broken_sibling" not in cw._loaded
+
+
+def _agy_transcript(box, session, lines):
+    path = box.home / ".gemini/antigravity-cli/brain" / session / ".system_generated/logs/transcript.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(row) + "\n" for row in lines))
+    return path
+
+
+def test_1842_pi_cursor_cache_ceiling_and_cumulative_usage(box):
+    """#1842: pi/cursor reads ~/.pi/agent/cursor-models-cache.json, falls back to unknown, and flags cursor-cli."""
+    box.agent(ID_A, "Cursor seat", SESS_A, provider="pi/cursor/grok-4.7-high")
+    box.ls[-1].update(createdAt="2026-12-21T00:00:00Z")
+    # 1. Non-cumulative usage without cache -> ceiling unknown (no prefix guess).
+    path = pi_transcript(box, SESS_A, "2026-12-21T00:00:00Z", [pi_usage("u1", None, 80_000)])
+    state_file = next((box.paseo_home / "agents").glob(f"*/{ID_A}.json"))
+    state = json.loads(state_file.read_text())
+    state["persistence"]["nativeHandle"] = str(path)
+    state_file.write_text(json.dumps(state))
+
+    (row,) = json.loads(box.run("--json").stdout)
+    assert row["ceiling"] is None and row["pct"] is None and row["reason"] == "unknown-ceiling:pi"
+
+    # 2. With fixture cursor-models-cache.json -> ceiling populated from cache.
+    cache = box.home / ".pi/agent/cursor-models-cache.json"
+    cache.write_text(json.dumps({"models": [{"id": "grok-4.7-high", "contextWindow": 200_000}]}))
+    (row,) = json.loads(box.run("--json").stdout)
+    assert row["status"] == "ok" and row["ceiling"] == 200_000 and row["pct"] == 40.0 and row["reason"] is None
+
+    # 3. cursor-cli API usage (even 1518% cumulative or <100%) -> unknown with cumulative-usage:cursor-cli.
+    for total in (3_036_000, 50_000):
+        pi_transcript(box, SESS_A, "2026-12-21T00:00:00Z", [{
+            "type": "message", "id": "u1", "parentId": None,
+            "message": {
+                "role": "assistant", "api": "cursor-cli", "provider": "cursor", "model": "grok-4.7-high",
+                "stopReason": "toolUse",
+                "usage": {"input": 1000, "cacheRead": total - 1000, "totalTokens": total},
+            },
+        }])
+        (row,) = json.loads(box.run("--json").stdout)
+        assert row["size"] == "unknown"
+        assert row["status"] == "cumulative-usage"
+        assert row["reason"] == "cumulative-usage:cursor-cli"
+        assert row["tokens"] is None and row["pct"] is None and row["headroom"] is None
+        assert row["ceiling"] == 200_000
+        assert "cumulative-usage:cursor-cli" in box.run().stdout
+        assert "%" not in box.run().stdout
+        assert box.run("--min-pct", "0").stdout == ""
+
+
+def test_1842_over_100_pct_readings_are_unknown_across_providers(box):
+    """#1842: any model-window reading above 100% reports unknown with a reason code, never >100%."""
+    # Pi over-ceiling
+    box.agent(ID_A, "Pi big", SESS_A, provider="pi/opencode-go/minimax-m2.7")  # 204_800
+    path = pi_transcript(box, SESS_A, "2026-12-21T00:00:00Z", [pi_usage("u1", None, 250_000)])
+    state_file = next((box.paseo_home / "agents").glob(f"*/{ID_A}.json"))
+    state = json.loads(state_file.read_text())
+    state["persistence"]["nativeHandle"] = str(path)
+    state_file.write_text(json.dumps(state))
+
+    # Antigravity over-ceiling
+    box.agent(ID_B, "Agy big", SESS_B, provider="antigravity/gemini-4-neon")
+    _agy_transcript(box, SESS_B, [
+        {"source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+         "input_tokens": 20_000, "cache_read_tokens": 500_000},
+    ])
+
+    # Claude over its 200k Haiku model window (distinct from autoCompact wall)
+    box.settings(autoCompactWindow=300000)
+    box.agent(ID_C, "Haiku huge", "5e5c0000-0000-4000-8000-00000000000c", provider="claude/claude-haiku-5-5")
+    box.transcript("5e5c0000-0000-4000-8000-00000000000c", [assistant(1, 250_000, 0)])
+
+    rows = {r["id"]: r for r in json.loads(box.run("--json").stdout)}
+    assert rows[ID_A]["size"] == "unknown" and rows[ID_A]["reason"] == "over-ceiling:pi" and rows[ID_A]["pct"] is None
+    assert rows[ID_B]["size"] == "unknown" and rows[ID_B]["reason"] == "over-ceiling:antigravity" and rows[ID_B]["pct"] is None
+    assert rows[ID_C]["size"] == "unknown" and rows[ID_C]["reason"] == "over-ceiling:claude" and rows[ID_C]["pct"] is None
+    out = box.run().stdout
+    assert "over-ceiling:pi" in out and "over-ceiling:antigravity" in out and "over-ceiling:claude" in out
+    assert "%" not in out
+
+
+def test_1842_antigravity_context_watch_reads_transcript_and_provider_models(box):
+    """#1842: context-watch measures Antigravity agents using Paseo provider models or the dated table."""
+    box.agent(ID_A, "Agy seat", SESS_A, provider="antigravity/gemini-4-neon")
+    # Wrap sessionId in the live Paseo plugin persistence envelope.
+    state_file = next((box.paseo_home / "agents").glob(f"*/{ID_A}.json"))
+    state = json.loads(state_file.read_text())
+    state["persistence"]["sessionId"] = "plugin:" + json.dumps({"version": 1, "data": {"sessionId": SESS_A}})
+    state_file.write_text(json.dumps(state))
+    _agy_transcript(box, SESS_A, [
+        {"source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+         "input_tokens": 4_638, "cache_read_tokens": 193_503},
+    ])
+
+    # Default dated table: 512k ceiling -> 38.7%.
+    (row,) = json.loads(box.run("--json").stdout)
+    assert row["status"] == "ok" and row["size"] == "known" and row["reason"] is None
+    assert row["tokens"] == 198_141 and row["ceiling"] == 512_000 and row["pct"] == 38.7
+    assert "Antigravity model window" in box.run().stdout
+
+    # Paseo provider models with explicit contextWindow overrides the dated table.
+    box.provider_models["antigravity"] = [{"id": "gemini-4-neon", "contextWindow": 1_000_000}]
+    (row,) = json.loads(box.run("--json").stdout)
+    assert row["ceiling"] == 1_000_000 and row["pct"] == 19.8
+
+    # Unknown explicit Antigravity model ID -> ceiling unknown, tokens still shown.
+    box.provider_models["antigravity"] = []
+    box.ls[0]["provider"] = "antigravity/future-unlisted-model"
+    (row,) = json.loads(box.run("--json").stdout)
+    assert row["status"] == "ok" and row["size"] == "known"
+    assert row["tokens"] == 198_141 and row["ceiling"] is None and row["pct"] is None
+    assert row["reason"] == "unknown-ceiling:antigravity"
+    assert "198k tokens · ceiling unknown" in box.run().stdout

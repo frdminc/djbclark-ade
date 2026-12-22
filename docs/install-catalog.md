@@ -428,7 +428,10 @@ Pass `--ade` only with a durable checkout (`~/src/djbclark-ade`); never with a l
   is present under `--root`, doctor also runs an **advisory** `ade-pi-pools`
   check: `warn` names every still-UNACCEPTED pool and keeps exit 0; accepted
   pools (Cursor / Z.ai on the shipped file) stay quiet; doctor never writes
-  `accepted=true` (operator flips the file; docs/pi-defaults.md B4). Doctor does
+  `accepted=true` (operator flips the file; docs/pi-defaults.md B4). When
+  `config/paseo-plugins.toml` is present under `--root`, full `doctor` also
+  exits 1 when an in-scope enabled inventory plugin is missing or disabled on
+  the host, including when `paseo` is absent or its daemon is down. Doctor does
   not repair, install, or enable.
 - `doctor --id ID` (repeatable) validates every selected component id before
   probing, then checks only those components. Unknown ids fail. Unchosen

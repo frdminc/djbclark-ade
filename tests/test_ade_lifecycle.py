@@ -2006,3 +2006,208 @@ def test_mythos_is_a_frontier_marker():
     import ade_lifecycle as lc
     assert lc.is_frontier_model("claude-mythos-5-2")
     assert lc.is_frontier_model("claude-fable-5-2")
+
+
+def test_1842_pi_cursor_ceiling_reads_cache_and_never_guesses(pi_context, tmp_path):
+    """#1842: pi/cursor/* reads ~/.pi/agent/cursor-models-cache.json and falls back to unknown, never a guess."""
+    actor, paseo, agent_file, transcript, source, _ = pi_context
+    snapshot = json.loads(agent_file.read_text())
+    snapshot["config"]["model"] = "cursor/grok-4.7-high"
+    agent_file.write_text(json.dumps(snapshot))
+
+    # Missing cache: must NOT fall through to the generic `grok-` 256k prefix guess.
+    assert alc.probe_non_claude_context(source, agent_id=actor, paseo_home=paseo) == (None, None)
+
+    cache = transcript.parents[2] / "cursor-models-cache.json"
+    cache.write_text(json.dumps({
+        "at": 1797787959683,
+        "models": [
+            {"id": "grok-4.7-high", "name": "Grok 4.7 High", "contextWindow": 200_000},
+            {"id": "broken-bool", "contextWindow": True},
+            {"id": "broken-neg", "contextWindow": -1},
+        ],
+    }))
+    assert alc.probe_non_claude_context(source, agent_id=actor, paseo_home=paseo) == (None, 200_000)
+
+    # Absent model ID in cache -> unknown (None), never a guess.
+    snapshot["config"]["model"] = "cursor/grok-9.9-unknown"
+    agent_file.write_text(json.dumps(snapshot))
+    assert alc.probe_non_claude_context(source, agent_id=actor, paseo_home=paseo) == (None, None)
+
+    # Invalid values in cache -> unknown (None).
+    for bad_id in ("cursor/broken-bool", "cursor/broken-neg"):
+        snapshot["config"]["model"] = bad_id
+        agent_file.write_text(json.dumps(snapshot))
+        assert alc.probe_non_claude_context(source, agent_id=actor, paseo_home=paseo) == (None, None)
+
+    # Symlinked cache file is rejected fail-closed.
+    snapshot["config"]["model"] = "cursor/grok-4.7-high"
+    agent_file.write_text(json.dumps(snapshot))
+    outside = tmp_path / "external-cursor-cache.json"
+    outside.write_text(cache.read_text())
+    cache.unlink()
+    cache.symlink_to(outside)
+    assert alc.probe_non_claude_context(source, agent_id=actor, paseo_home=paseo) == (None, None)
+
+
+def test_1842_pi_cursor_cli_cumulative_usage_reports_unknown(pi_context):
+    """#1842: cursor-cli assistant usage is cumulative multi-step billing, never single-turn context."""
+    actor, paseo, agent_file, transcript, source, header = pi_context
+    snapshot = json.loads(agent_file.read_text())
+    snapshot["config"]["model"] = "cursor/grok-4.7-high"
+    agent_file.write_text(json.dumps(snapshot))
+    (transcript.parents[2] / "cursor-models-cache.json").write_text(json.dumps({
+        "at": 1797787959683,
+        "models": [{"id": "grok-4.7-high", "contextWindow": 200_000}],
+    }))
+
+    def cursor_msg(entry, parent, total, *, stop="toolUse", api="cursor-cli"):
+        return {"type": "message", "id": entry, "parentId": parent, "message": {
+            "role": "assistant", "api": api, "provider": "cursor", "model": "grok-4.7-high",
+            "stopReason": stop, "usage": {"input": 10_000, "cacheRead": total - 10_000, "totalTokens": total},
+        }}
+
+    # Cumulative reading far over 100% (1518%) followed by an errored retry turn.
+    transcript.write_bytes(_pi_rows(
+        header,
+        cursor_msg("turn1", None, 3_036_000, stop="toolUse"),
+        cursor_msg("turn2", "turn1", 0, stop="error"),
+    ))
+    assert alc.probe_non_claude_context(source, agent_id=actor, paseo_home=paseo) == (None, 200_000)
+    sample = alc.pi_context_sample({"id": actor, "provider": "pi/cursor/grok-4.7-high"}, paseo)
+    assert sample["tokens"] is None
+    assert sample["ceiling"] == 200_000
+    assert sample["status"] == "cumulative-usage"
+    assert sample["reason"] == "cumulative-usage:cursor-cli"
+
+    # Even below 100%, cursor-cli usage is still cumulative -> unknown, never a percentage.
+    transcript.write_bytes(_pi_rows(header, cursor_msg("turn1", None, 80_000, stop="stop")))
+    assert alc.probe_non_claude_context(source, agent_id=actor, paseo_home=paseo) == (None, 200_000)
+    sample = alc.pi_context_sample({"id": actor, "provider": "pi/cursor/grok-4.7-high"}, paseo)
+    assert sample["tokens"] is None
+    assert sample["status"] == "cumulative-usage"
+    assert sample["reason"] == "cumulative-usage:cursor-cli"
+
+    # After switching to a non-cumulative API on a later turn, real usage resumes.
+    transcript.write_bytes(_pi_rows(
+        header,
+        cursor_msg("turn1", None, 3_036_000, stop="toolUse"),
+        cursor_msg("turn2", "turn1", 60_000, stop="stop", api="anthropic-messages"),
+    ))
+    assert alc.probe_non_claude_context(source, agent_id=actor, paseo_home=paseo) == (60_000, 200_000)
+    sample = alc.pi_context_sample({"id": actor, "provider": "pi/cursor/grok-4.7-high"}, paseo)
+    assert sample["tokens"] == 60_000 and sample["status"] == "ok" and sample["reason"] is None
+
+
+def test_1842_over_ceiling_readings_report_unknown_for_pi(pi_context):
+    """#1842: Pi reported usage above 100% (or total above 1.5x ceiling) is unknown; tail estimate over 100% stays high risk."""
+    actor, paseo, agent_file, transcript, source, header = pi_context
+    snapshot = json.loads(agent_file.read_text())
+    snapshot["config"]["model"] = "opencode-go/minimax-m2.7"  # 204_800 window
+    agent_file.write_text(json.dumps(snapshot))
+
+    # (a) Reported 190k + ~20k byte tail -> ~210k on a 204.8k window keeps the reading with high compaction risk.
+    tool_result = {"type": "message", "id": "t1", "parentId": "m1", "message": {
+        "role": "toolResult", "content": "x" * 79_900,
+    }}
+    transcript.write_bytes(_pi_rows(header, _pi_assistant("m1", None, {"totalTokens": 190_000}), tool_result))
+    expected_tail = (len(_pi_rows(tool_result)) + 3) // 4
+    expected_total = 190_000 + expected_tail
+    assert 209_000 <= expected_total <= 211_000
+    toks, ceil = alc.probe_non_claude_context(source, agent_id=actor, paseo_home=paseo)
+    assert (toks, ceil) == (expected_total, 204_800)
+    decision = alc.evaluate_lifecycle(context_tokens=toks, context_ceiling=ceil)
+    assert decision["context"]["pct"] > 100.0
+    assert decision["context"]["compaction_risk"] == "high"
+
+    # A tail estimate pushing total past the 1.5x sanity factor (> 307,200) is still rejected as unknown.
+    huge_tail = {"type": "message", "id": "t2", "parentId": "m1", "message": {
+        "role": "toolResult", "content": "x" * 500_000,
+    }}
+    transcript.write_bytes(_pi_rows(header, _pi_assistant("m1", None, {"totalTokens": 190_000}), huge_tail))
+    assert alc.probe_non_claude_context(source, agent_id=actor, paseo_home=paseo) == (None, 204_800)
+
+    # Exactly 100% reported is still ok; 1 token over 100% reported becomes unknown.
+    transcript.write_bytes(_pi_rows(header, _pi_assistant("m1", None, {"totalTokens": 204_800})))
+    assert alc.probe_non_claude_context(source, agent_id=actor, paseo_home=paseo) == (204_800, 204_800)
+    ok_sample = alc.pi_context_sample({"id": actor, "provider": "pi/opencode-go/minimax-m2.7"}, paseo)
+    assert ok_sample["status"] == "ok" and ok_sample["tokens"] == 204_800
+
+    transcript.write_bytes(_pi_rows(header, _pi_assistant("m1", None, {"totalTokens": 204_801})))
+    assert alc.probe_non_claude_context(source, agent_id=actor, paseo_home=paseo) == (None, 204_800)
+    over_sample = alc.pi_context_sample({"id": actor, "provider": "pi/opencode-go/minimax-m2.7"}, paseo)
+    assert over_sample["tokens"] is None
+    assert over_sample["ceiling"] == 204_800
+    assert over_sample["status"] == "over-ceiling"
+    assert over_sample["reason"] == "over-ceiling:pi"
+
+    # (b) Reported 3,000,000 on a 200k window gives unknown (even for non-cursor-cli API).
+    snapshot["config"]["model"] = "cursor/grok-4.7-high"
+    agent_file.write_text(json.dumps(snapshot))
+    (transcript.parents[2] / "cursor-models-cache.json").write_text(json.dumps({
+        "models": [{"id": "grok-4.7-high", "contextWindow": 200_000}],
+    }))
+    transcript.write_bytes(_pi_rows(header, _pi_assistant("m1", None, {"totalTokens": 3_000_000})))
+    assert alc.probe_non_claude_context(source, agent_id=actor, paseo_home=paseo) == (None, 200_000)
+    huge_sample = alc.pi_context_sample({"id": actor, "provider": "pi/cursor/grok-4.7-high"}, paseo)
+    assert huge_sample["tokens"] is None and huge_sample["ceiling"] == 200_000 and huge_sample["reason"] == "over-ceiling:pi"
+
+
+def test_1842_over_ceiling_readings_report_unknown_for_antigravity(agy_context):
+    """#1842: any Antigravity model-window reading above 100% is treated as unknown with a reason code."""
+    agy_actor, agy_paseo, _, agy_transcript = agy_context
+    agy_transcript.write_bytes(_agy_line(
+        "MODEL", "PLANNER_RESPONSE", input_tokens=12_000, cache_read_tokens=500_000,
+    ))
+    assert alc.probe_non_claude_context(
+        {"Provider": "antigravity", "Model": "gemini-4-neon"},
+        agent_id=agy_actor, paseo_home=agy_paseo,
+    ) == (512_000, 512_000)
+
+    agy_transcript.write_bytes(_agy_line(
+        "MODEL", "PLANNER_RESPONSE", input_tokens=12_001, cache_read_tokens=500_000,
+    ))
+    assert alc.probe_non_claude_context(
+        {"Provider": "antigravity", "Model": "gemini-4-neon"},
+        agent_id=agy_actor, paseo_home=agy_paseo,
+    ) == (None, 512_000)
+    agy_sample = alc.antigravity_context_sample(
+        {"id": agy_actor, "provider": "antigravity/gemini-4-neon"}, agy_paseo,
+    )
+    assert agy_sample["tokens"] is None
+    assert agy_sample["ceiling"] == 512_000
+    assert agy_sample["status"] == "over-ceiling"
+    assert agy_sample["reason"] == "over-ceiling:antigravity"
+
+
+def test_1842_antigravity_ceiling_prefers_provider_models_and_falls_back_to_dated_table(agy_context):
+    """#1842: Antigravity ceiling uses Paseo provider model metadata when present, else dated table, else unknown."""
+    actor, paseo, _, transcript = agy_context
+    transcript.write_bytes(_agy_line(
+        "MODEL", "PLANNER_RESPONSE", input_tokens=4_000, cache_read_tokens=96_000,
+    ))
+    # Dated table covers catalog models and effort-suffixed ids.
+    sample = alc.antigravity_context_sample({"id": actor, "provider": "antigravity/gemini-4-neon-high"}, paseo)
+    assert sample["status"] == "ok" and sample["tokens"] == 100_000 and sample["ceiling"] == 512_000
+
+    # Provider model list with explicit contextWindow overrides the dated table.
+    custom = alc.antigravity_context_sample(
+        {"id": actor, "provider": "antigravity/gemini-4-neon"},
+        paseo,
+        provider_models=[{"id": "gemini-4-neon", "contextWindow": 1_048_576}],
+    )
+    assert custom["ceiling"] == 1_048_576 and custom["tokens"] == 100_000
+
+    # Provider model entry without contextWindow falls back to the dated table.
+    no_win = alc.antigravity_context_sample(
+        {"id": actor, "provider": "antigravity/gemini-4-carbon"},
+        paseo,
+        provider_models=[{"id": "gemini-4-carbon", "thinkingOptionIds": ["low", "medium", "high"]}],
+    )
+    assert no_win["ceiling"] == 512_000
+
+    # Unknown explicit Antigravity model ID is unknown (None), never guessed.
+    unknown = alc.antigravity_context_sample(
+        {"id": actor, "provider": "antigravity/future-unlisted-model"}, paseo,
+    )
+    assert unknown["status"] == "ok" and unknown["tokens"] == 100_000 and unknown["ceiling"] is None

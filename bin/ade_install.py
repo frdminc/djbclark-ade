@@ -32,6 +32,7 @@ import platform
 import re
 import shlex
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -1196,6 +1197,150 @@ def observe_paseo_plugin(
         f"paseo plugin {plugin_id!r}: installed but enablement unknown "
         "(observe-only; never enable via ade-install)",
     )
+
+
+def observe_paseo_plugin_inventory(
+    root: Path,
+    *,
+    manifest_path: Path | None = None,
+    host: str | None = None,
+    runner: Runner | None = None,
+    probe_timeout_s: float = 15.0,
+) -> list[Observation]:
+    """Check enabled plugins in ``config/paseo-plugins.toml`` against ``paseo plugin ls --json``.
+
+    Observe-only: reports each in-scope enabled plugin that is missing or disabled on
+    this host; never installs or enables plugins. Skips cleanly when no default
+    ``config/paseo-plugins.toml`` exists under ``root``.
+    """
+    resolved_root = root.resolve()
+    path = manifest_path if manifest_path is not None else (resolved_root / "config" / "paseo-plugins.toml")
+    if manifest_path is None and not path.is_file():
+        return []
+    import ade_paseo_plugins  # noqa: WPS433
+
+    try:
+        rows = ade_paseo_plugins.load_manifest(path.read_bytes())
+    except (OSError, ValueError) as exc:
+        return [Observation(
+            "paseo-plugin-inventory", str(path), "error",
+            f"unreadable or invalid paseo-plugins manifest: {exc}",
+        )]
+
+    resolved_host = (host or socket.gethostname().split(".", 1)[0]).strip().lower()
+    expected = [
+        row for row in rows
+        if row.get("enabled") is True
+        and ("host_scope" not in row or resolved_host in row["host_scope"])
+    ]
+    if not expected:
+        return [Observation(
+            "paseo-plugin-inventory", resolved_host, "ok",
+            f"no enabled Paseo plugins in inventory for host {resolved_host!r}",
+        )]
+
+    argv = ["paseo", "plugin", "ls", "--json"]
+    if runner is None and _probe_executable_missing(argv[0]):
+        return [Observation(
+            "paseo-plugin-inventory", resolved_host, "missing",
+            f"paseo not on PATH; cannot verify {len(expected)} enabled inventory plugin(s) "
+            f"on {resolved_host!r} (observe-only; never install/enable)",
+        )]
+    run = runner or (
+        lambda a, cwd: _default_runner(a, cwd, timeout_s=probe_timeout_s)
+    )
+    try:
+        proc = run(argv, resolved_root)
+    except subprocess.TimeoutExpired:
+        return [Observation(
+            "paseo-plugin-inventory", resolved_host, "error",
+            f"paseo plugin ls timed out after {probe_timeout_s}s",
+        )]
+    except OSError as exc:
+        return [Observation(
+            "paseo-plugin-inventory", resolved_host, "error",
+            f"paseo plugin ls exec error: {exc}",
+        )]
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "").strip().splitlines()
+        detail = err[0][:200] if err else f"exit {proc.returncode}"
+        low = detail.lower()
+        if "not found" in low or "no such" in low or "daemon" in low:
+            return [Observation(
+                "paseo-plugin-inventory", resolved_host, "missing",
+                f"paseo plugin inventory not listable ({detail}); "
+                "observe-only; never install/enable",
+            )]
+        return [Observation(
+            "paseo-plugin-inventory", resolved_host, "error",
+            f"paseo plugin ls failed: {detail}",
+        )]
+
+    text = (proc.stdout or "").strip()
+    if not text:
+        return [Observation(
+            "paseo-plugin-inventory", resolved_host, "missing",
+            "paseo plugin ls --json returned empty output; observe-only; never install/enable",
+        )]
+    start = text.find("{")
+    start_arr = text.find("[")
+    if start_arr >= 0 and (start < 0 or start_arr < start):
+        start = start_arr
+    if start < 0:
+        return [Observation(
+            "paseo-plugin-inventory", resolved_host, "error",
+            "paseo plugin ls --json had no JSON object/array",
+        )]
+    try:
+        payload = json.loads(text[start:])
+    except ValueError as exc:
+        return [Observation(
+            "paseo-plugin-inventory", resolved_host, "error",
+            f"paseo plugin ls --json unreadable ({exc})",
+        )]
+
+    live_by_id: dict[str, dict[str, Any]] = {}
+    for prow in _paseo_plugin_rows(payload):
+        pid = _paseo_plugin_id(prow)
+        if pid and pid not in live_by_id:
+            live_by_id[pid] = prow
+
+    drifted: list[Observation] = []
+    for entry in expected:
+        pid = str(entry["id"])
+        match = live_by_id.get(pid)
+        if match is None:
+            drifted.append(Observation(
+                "paseo-plugin", pid, "missing",
+                f"paseo plugin {pid!r}: enabled in inventory (config/paseo-plugins.toml) "
+                f"but not installed on this host ({resolved_host}); observe-only, run "
+                "`bin/ade-paseo-plugins reconcile --manifest config/paseo-plugins.toml --json`",
+            ))
+            continue
+        enabled = _paseo_plugin_enabled(match)
+        status_raw = match.get("status")
+        if enabled is False or (
+            enabled is None
+            and isinstance(status_raw, str)
+            and status_raw.strip().lower() in ("disabled", "stopped", "inactive", "off")
+        ):
+            drifted.append(Observation(
+                "paseo-plugin", pid, "disabled",
+                f"paseo plugin {pid!r}: enabled in inventory (config/paseo-plugins.toml) "
+                f"but disabled on this host ({resolved_host}); observe-only, never enable via ade-install",
+            ))
+        elif enabled is not True:
+            drifted.append(Observation(
+                "paseo-plugin", pid, "disabled",
+                f"paseo plugin {pid!r}: enabled in inventory (config/paseo-plugins.toml) "
+                f"but enablement unknown on this host ({resolved_host}); observe-only, never enable via ade-install",
+            ))
+    if drifted:
+        return drifted
+    return [Observation(
+        "paseo-plugin-inventory", resolved_host, "ok",
+        f"all {len(expected)} enabled Paseo plugin(s) in inventory installed and enabled on {resolved_host}",
+    )]
 
 
 _BOX_CHARS = "".join(chr(c) for c in range(0x2500, 0x2580))
@@ -2668,6 +2813,8 @@ def doctor(
     install_state_dir: Path | None = None,
     wiring_home: Path | None = None,
     skill_check_runner: Callable[..., Any] | None = None,
+    paseo_plugins_manifest_path: Path | None = None,
+    host_name: str | None = None,
 ) -> tuple[list[Observation], int]:
     """Observe-only doctor. Exit 1 if any expected component/settings/job drifts
     (including ``paseo_plugin`` missing/disabled when expected), or credential-bak
@@ -2817,6 +2964,16 @@ def doctor(
         obs.append(plugin_obs)
         # Advisory warn stays exit 0; a plugin left disabled by ade-update (error) fails doctor.
         if plugin_obs.status == "error":
+            hard_missing += 1
+    for plugin_obs in observe_paseo_plugin_inventory(
+        catalog.root,
+        manifest_path=paseo_plugins_manifest_path,
+        host=host_name,
+        runner=runner,
+        probe_timeout_s=probe_timeout_s,
+    ):
+        obs.append(plugin_obs)
+        if plugin_obs.status in ("missing", "disabled", "error"):
             hard_missing += 1
     pi_paths = observe_pi_extension_paths(home=wiring_home)
     if pi_paths is not None:

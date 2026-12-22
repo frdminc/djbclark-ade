@@ -707,6 +707,23 @@ NON_CLAUDE_CONTEXT_WINDOWS: dict[str, int] = {
     "antigravity": 512_000,
 }
 
+# Model context windows for Paseo's native `antigravity` provider when Paseo's
+# `paseo provider models antigravity --json` list omits explicit contextWindow values.
+# Source: https://antigravity.google/docs/models (read 2026-11-21, re-checked 2026-12-21;
+# docs/model-routing.md B7/B9a) and `paseo provider models antigravity --json` (2026-12-21).
+_ANTIGRAVITY_CONTEXT_WINDOWS: dict[str, int] = {
+    "gemini-4-neon": 512_000,
+    "gemini-4-carbon": 512_000,
+    "gemini-helium": 512_000,
+    "gemini-4-hydrogen": 512_000,
+    "gemini-pro-orchestrator-neon": 512_000,
+    "gemini-pro-orchestrator": 512_000,
+    "gemini-pro-orchestrator-argon": 512_000,
+    "claude-opus-5-5": 512_000,
+    "claude-sonnet-5-5": 512_000,
+}
+_ANTIGRAVITY_EFFORT_SUFFIXES = ("-xhigh", "-high", "-medium", "-low")
+
 
 # Exact model IDs from Pi's OpenCode Go catalog (https://pi.dev/models/opencode-go).
 # Context windows can differ across providers and versions of the same family.
@@ -733,6 +750,10 @@ _PI_GO_CONTEXT_WINDOWS = {
     "qwen4-max": 1_000_000,
 }
 _PI_GO_PROVIDERS = {"opencode-go", "opencode-go-dclark", "opencode-go-djbclark", "opencode-go-t-e"}
+_PI_CURSOR_PROVIDERS = frozenset({"cursor"})
+# Pi provider APIs whose assistant `usage` sums tokens across an internal multi-step tool loop
+# rather than reporting a single prompt's context occupancy (issue #1842).
+_PI_CUMULATIVE_USAGE_APIS = frozenset({"cursor-cli"})
 _PI_AGENT_DIR = Path(".pi/agent")
 
 
@@ -742,6 +763,49 @@ def _context_window(source: Any) -> int | None:
             raw = source.get(key)
             if type(raw) is int and raw > 0:
                 return raw
+    return None
+
+
+def _strip_antigravity_effort(model_id: str) -> str:
+    for suffix in _ANTIGRAVITY_EFFORT_SUFFIXES:
+        if model_id.endswith(suffix):
+            return model_id.removesuffix(suffix)
+    return model_id
+
+
+def _antigravity_model_ceiling(
+    model: str | None,
+    snapshot: Mapping[str, Any] | None,
+    *,
+    provider_models: Sequence[Mapping[str, Any]] | None = None,
+) -> int | None:
+    mod = (model or "").strip()
+    if snapshot:
+        for key in ("runtimeInfo", "config"):
+            block = snapshot.get(key)
+            if isinstance(block, dict):
+                block_model = block.get("model")
+                if not mod and isinstance(block_model, str) and block_model.strip():
+                    mod = block_model.strip()
+                if not mod or block_model == mod:
+                    if (ceiling := _context_window(block)) is not None:
+                        return ceiling
+    if not mod:
+        return NON_CLAUDE_CONTEXT_WINDOWS["antigravity"]
+    low = mod.lower()
+    base = _strip_antigravity_effort(low)
+    if provider_models:
+        for entry in provider_models:
+            if not isinstance(entry, Mapping):
+                continue
+            eid = entry.get("id")
+            if isinstance(eid, str) and eid.strip().lower() in (low, base):
+                if (ceiling := _context_window(entry)) is not None:
+                    return ceiling
+    if low in _ANTIGRAVITY_CONTEXT_WINDOWS:
+        return _ANTIGRAVITY_CONTEXT_WINDOWS[low]
+    if base in _ANTIGRAVITY_CONTEXT_WINDOWS:
+        return _ANTIGRAVITY_CONTEXT_WINDOWS[base]
     return None
 
 
@@ -767,6 +831,19 @@ def _pi_configured_ceiling(provider: str, model: str) -> int | None:
     return None
 
 
+def _pi_cursor_cached_ceiling(model_id: str) -> int | None:
+    try:
+        cache = _read_context_json(Path.home(), _PI_AGENT_DIR / "cursor-models-cache.json")
+    except (OSError, ValueError, RecursionError):
+        return None
+    models = cache.get("models")
+    if isinstance(models, list):
+        for item in models:
+            if isinstance(item, dict) and item.get("id") == model_id:
+                return _context_window(item)
+    return None
+
+
 def _pi_model_ceiling(model: str, snapshot: Mapping[str, Any] | None) -> int | None:
     provider, _, model_id = model.partition("/")
     if not model_id:
@@ -778,6 +855,8 @@ def _pi_model_ceiling(model: str, snapshot: Mapping[str, Any] | None) -> int | N
                 return ceiling
     if (ceiling := _pi_configured_ceiling(provider, model_id)) is not None:
         return ceiling
+    if provider in _PI_CURSOR_PROVIDERS:
+        return _pi_cursor_cached_ceiling(model_id)
     if provider in _PI_GO_PROVIDERS:
         return _PI_GO_CONTEXT_WINDOWS.get(model_id)
     if provider in {"clinepass", "clinepass-t-e", "clinepass-dclark-us"}:
@@ -795,18 +874,21 @@ def _non_claude_ceiling(
     source: Mapping[str, Any] | None,
     *,
     snapshot: Mapping[str, Any] | None = None,
+    provider_models: Sequence[Mapping[str, Any]] | None = None,
 ) -> int | None:
     explicit = _context_window(source) or _context_window(snapshot)
     if explicit is not None:
         return explicit
     prov = (provider or "").strip().lower().split("/", 1)[0]
+    mod = (model or "").strip()
+    if prov == "antigravity":
+        return _antigravity_model_ceiling(mod, snapshot, provider_models=provider_models)
     if prov in NON_CLAUDE_CONTEXT_WINDOWS:
         return NON_CLAUDE_CONTEXT_WINDOWS[prov]
-    mod = (model or "").strip()
     if prov == "pi" and mod:
         if (ceiling := _pi_model_ceiling(mod, snapshot)) is not None:
             return ceiling
-        if mod.partition("/")[0] in _PI_GO_PROVIDERS:
+        if mod.partition("/")[0] in (_PI_GO_PROVIDERS | _PI_CURSOR_PROVIDERS):
             return None
         mod = mod.rsplit("/", 1)[-1].lower()
         if mod.startswith("gemini-"):
@@ -826,6 +908,10 @@ _AGY_LINE_LIMIT = 2 * 1024 * 1024
 _BYTES_PER_TOKEN = 4
 _PI_TRANSCRIPT_LIMIT = 32 * 1024 * 1024
 _PI_LINE_LIMIT = 2 * 1024 * 1024
+# A Pi byte-tail estimate appended after a valid reported usage may legitimately push the total
+# slightly past 100% of the window right before compaction; reject totals only when the reported
+# usage itself exceeds the ceiling or the combined estimate exceeds this sanity factor.
+_PI_ESTIMATE_SANITY_FACTOR = 1.5
 
 
 @contextlib.contextmanager
@@ -892,9 +978,8 @@ def _context_agent_snapshot(
     return None
 
 
-def _agy_session_id(paseo_home: Path, agent_id: str | None) -> str | None:
-    state = _context_agent_snapshot(paseo_home, agent_id, "antigravity")
-    if state is None:
+def _agy_session_id_from_snapshot(state: Mapping[str, Any] | None) -> str | None:
+    if not isinstance(state, Mapping):
         return None
     for key in ("persistence", "runtimeInfo"):
         block = state.get(key)
@@ -906,6 +991,10 @@ def _agy_session_id(paseo_home: Path, agent_id: str | None) -> str | None:
         if isinstance(session, str) and _UUID.fullmatch(session):
             return session
     return None
+
+
+def _agy_session_id(paseo_home: Path, agent_id: str | None) -> str | None:
+    return _agy_session_id_from_snapshot(_context_agent_snapshot(paseo_home, agent_id, "antigravity"))
 
 
 def _pi_prompt_tokens(usage: Any) -> int | None:
@@ -923,7 +1012,12 @@ def _pi_prompt_tokens(usage: Any) -> int | None:
     return None
 
 
-def _read_pi_context(stream, session_id: str) -> int | None:
+def _read_pi_context_parts(stream, session_id: str) -> tuple[int | None, int | None]:
+    """Return `(estimated_total, reported_usage)` from a Pi transcript.
+
+    `reported_usage` is the latest active assistant turn's reported token count when present
+    (and `None` when falling back to a pure byte estimate after compaction).
+    """
     if os.fstat(stream.fileno()).st_size > _PI_TRANSCRIPT_LIMIT:
         raise ValueError("Pi transcript exceeds the scan limit")
     total_bytes = 0
@@ -954,9 +1048,15 @@ def _read_pi_context(stream, session_id: str) -> int | None:
                 # Aborted/errored assistant turns are not replayed into subsequent prompts.
                 kind = "assistant_failed"
             else:
-                kind = "assistant"
-                prompt = _pi_prompt_tokens(message.get("usage"))
-        size = len(line) if kind in ("message", "assistant", "compaction", "branch_summary", "custom_message") else 0
+                api = message.get("api")
+                if isinstance(api, str) and api in _PI_CUMULATIVE_USAGE_APIS:
+                    kind = "assistant_cumulative"
+                else:
+                    kind = "assistant"
+                    prompt = _pi_prompt_tokens(message.get("usage"))
+        size = len(line) if kind in (
+            "message", "assistant", "assistant_cumulative", "compaction", "branch_summary", "custom_message",
+        ) else 0
         kept = row.get("firstKeptEntryId") if kind == "compaction" else None
         entries[entry] = (parent, kind, size, prompt, kept if isinstance(kept, str) else None)
         leaf = entry
@@ -970,11 +1070,14 @@ def _read_pi_context(stream, session_id: str) -> int | None:
         if kind == "context_edit":
             # Active context_edit rows replace or omit target entries; byte fallback cannot
             # accurately project them without replaying edits, so fail closed to unknown.
-            return None
+            return None, None
+        if kind == "assistant_cumulative" and use_usage:
+            # Cumulative multi-step usage (e.g. cursor-cli) is not single-turn context.
+            return None, None
         if kind == "assistant" and use_usage:
             if prompt is not None:
                 added = math.ceil(subsequent_bytes / _BYTES_PER_TOKEN) if subsequent_bytes else 0
-                return prompt + added
+                return prompt + added, prompt
             use_usage = False
         if kind == "compaction":
             # Compaction usage measures summarization. Pi replays the summary and retained suffix.
@@ -982,7 +1085,7 @@ def _read_pi_context(stream, session_id: str) -> int | None:
             while kept is not None and parent is not None:
                 previous, previous_kind, previous_size, _, _ = entries[parent]
                 if previous_kind == "context_edit":
-                    return None
+                    return None, None
                 if previous_kind != "compaction":
                     retained_bytes += previous_size
                 if parent == kept:
@@ -991,7 +1094,12 @@ def _read_pi_context(stream, session_id: str) -> int | None:
                 parent = previous
             break
         leaf = parent
-    return math.ceil(active_bytes / _BYTES_PER_TOKEN) if active_bytes else None
+    return (math.ceil(active_bytes / _BYTES_PER_TOKEN), None) if active_bytes else (None, None)
+
+
+def _read_pi_context(stream, session_id: str) -> int | None:
+    measured, _ = _read_pi_context_parts(stream, session_id)
+    return measured
 
 
 def _pi_native_transcript(snapshot: Mapping[str, Any]) -> tuple[Path, str] | None:
@@ -1008,13 +1116,18 @@ def _pi_native_transcript(snapshot: Mapping[str, Any]) -> tuple[Path, str] | Non
     return relative, session
 
 
-def _pi_transcript_tokens(snapshot: Mapping[str, Any]) -> int | None:
+def _pi_transcript_tokens_with_reported(snapshot: Mapping[str, Any]) -> tuple[int | None, int | None]:
     native = _pi_native_transcript(snapshot)
     if native is None:
-        return None
+        return None, None
     relative, session = native
     with _open_regular_beneath(Path.home(), relative) as stream:
-        return _read_pi_context(stream, session)
+        return _read_pi_context_parts(stream, session)
+
+
+def _pi_transcript_tokens(snapshot: Mapping[str, Any]) -> int | None:
+    measured, _ = _pi_transcript_tokens_with_reported(snapshot)
+    return measured
 
 
 _PI_START_TOLERANCE_SECONDS = 120
@@ -1115,7 +1228,7 @@ def _pi_route(provider: Any, model: Any) -> str:
     return ""
 
 
-def _pi_latest_usage(stream) -> tuple[int | None, str, str]:
+def _pi_latest_usage(stream) -> tuple[int | None, str, str, str | None]:
     parent = None
     first = True
     model = ""
@@ -1128,7 +1241,7 @@ def _pi_latest_usage(stream) -> tuple[int | None, str, str]:
         parent = row.get("parentId")
         kind = row.get("type")
         if kind == "compaction":
-            return None, model, "compacted"
+            return None, model, "compacted", None
         if kind in ("context_edit", "branch_summary"):
             break  # Older usage does not measure the edited or summarized prompt.
         if kind == "model_change" and not model:
@@ -1138,11 +1251,15 @@ def _pi_latest_usage(stream) -> tuple[int | None, str, str]:
             continue
         if message.get("stopReason") in ("aborted", "error"):
             continue
+        route = model or _pi_route(message.get("provider"), message.get("model"))
+        api = message.get("api")
+        if isinstance(api, str) and api in _PI_CUMULATIVE_USAGE_APIS:
+            return None, route, "cumulative-usage", f"cumulative-usage:{api}"
         total = _pi_prompt_tokens(message.get("usage"))
         if total is not None:
-            return total, model or _pi_route(message.get("provider"), message.get("model")), "ok"
+            return total, route, "ok", None
         break
-    return None, model, "no-usage"
+    return None, model, "no-usage", None
 
 
 def _pi_sample_from_transcript(location: tuple[Path, str]) -> dict[str, Any]:
@@ -1151,15 +1268,19 @@ def _pi_sample_from_transcript(location: tuple[Path, str]) -> dict[str, Any]:
     with _open_regular_beneath(home, relative) as stream:
         if _pi_header(stream).get("id") != session:
             raise ValueError("Pi session header does not match the session ID")
-        tokens, model, status = _pi_latest_usage(stream)
-    return dict(session=session, transcript=str(home / relative), status=status, tokens=tokens, model=model)
+        tokens, model, status, reason = _pi_latest_usage(stream)
+    return dict(
+        session=session, transcript=str(home / relative), status=status, tokens=tokens, model=model, reason=reason,
+    )
 
 
 def pi_context_sample(agent: Mapping[str, Any], paseo_home: Path) -> dict[str, Any]:
     """Read Pi's last persisted usage and exact model window for the fleet readout."""
     model = agent["provider"].partition("/")[2]
     snapshot: Mapping[str, Any] = {}
-    sample = dict(session=None, transcript=None, status="no-transcript", tokens=None, transcript_match=None)
+    sample: dict[str, Any] = dict(
+        session=None, transcript=None, status="no-transcript", tokens=None, transcript_match=None, reason=None,
+    )
     try:
         try:
             snapshot = _context_agent_snapshot(paseo_home, agent["id"], "pi") or {}
@@ -1192,7 +1313,83 @@ def pi_context_sample(agent: Mapping[str, Any], paseo_home: Path) -> dict[str, A
             if isinstance(block, dict) and isinstance(block.get("model"), str) and block["model"]:
                 model = block["model"]
                 break
-    sample["ceiling"] = _context_window(agent) or _pi_model_ceiling(model, snapshot)
+    ceiling = _context_window(agent) or _pi_model_ceiling(model, snapshot)
+    sample["ceiling"] = ceiling
+    if (
+        sample["status"] == "ok"
+        and isinstance(sample["tokens"], int)
+        and ceiling is not None
+        and sample["tokens"] > ceiling
+    ):
+        sample.update(tokens=None, status="over-ceiling", reason="over-ceiling:pi")
+    return sample
+
+
+def _agy_transcript_read(session: str) -> tuple[str | None, int | None]:
+    home = Path.home()
+    gemini = Path(".gemini")
+    measured = None
+    transcript_path = None
+    found = False
+    for variant in _subdirectories(home, gemini, prefix="antigravity"):
+        relative = gemini / variant / "brain" / session / ".system_generated/logs/transcript.jsonl"
+        try:
+            with _open_regular_beneath(home, relative) as stream:
+                if found:
+                    raise ValueError("multiple Antigravity transcripts for one session")
+                found = True
+                transcript_path = str(home / relative)
+                measured = _read_agy_context(stream)
+        except FileNotFoundError:
+            continue
+    return transcript_path, measured
+
+
+def antigravity_context_sample(
+    agent: Mapping[str, Any],
+    paseo_home: Path,
+    *,
+    provider_models: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Read Antigravity's latest active transcript usage and model context window."""
+    model = agent["provider"].partition("/")[2]
+    snapshot: Mapping[str, Any] = {}
+    sample: dict[str, Any] = dict(
+        session=None, transcript=None, status="no-session", tokens=None, ceiling=None, reason=None,
+    )
+    try:
+        try:
+            snapshot = _context_agent_snapshot(paseo_home, agent["id"], "antigravity") or {}
+        except FileNotFoundError:
+            pass
+        session = _agy_session_id_from_snapshot(snapshot)
+        sample["session"] = session
+        if session is not None:
+            transcript_path, measured = _agy_transcript_read(session)
+            sample["transcript"] = transcript_path
+            if transcript_path is None:
+                sample["status"] = "no-transcript"
+            elif measured is None:
+                sample["status"] = "no-usage"
+            else:
+                sample["status"] = "ok"
+                sample["tokens"] = measured
+    except FileNotFoundError:
+        if sample["session"] is not None:
+            sample["status"] = "no-transcript"
+    except (OSError, ValueError, RecursionError):
+        sample["status"] = "unreadable"
+    ceiling = _context_window(agent) or _antigravity_model_ceiling(
+        model, snapshot, provider_models=provider_models,
+    )
+    sample["ceiling"] = ceiling
+    if (
+        sample["status"] == "ok"
+        and isinstance(sample["tokens"], int)
+        and ceiling is not None
+        and sample["tokens"] > ceiling
+    ):
+        sample.update(tokens=None, status="over-ceiling", reason="over-ceiling:antigravity")
     return sample
 
 
@@ -1231,21 +1428,7 @@ def _agy_transcript_tokens(paseo_home: Path, agent_id: str | None) -> int | None
     session = _agy_session_id(paseo_home, agent_id)
     if session is None:
         return None
-
-    home = Path.home()
-    gemini = Path(".gemini")
-    measured = None
-    found = False
-    for variant in _subdirectories(home, gemini, prefix="antigravity"):
-        relative = gemini / variant / "brain" / session / ".system_generated/logs/transcript.jsonl"
-        try:
-            with _open_regular_beneath(home, relative) as stream:
-                if found:
-                    raise ValueError("multiple Antigravity transcripts for one session")
-                found = True
-                measured = _read_agy_context(stream)
-        except FileNotFoundError:
-            continue
+    _, measured = _agy_transcript_read(session)
     return measured
 
 
@@ -1355,6 +1538,7 @@ def probe_non_claude_context(
     agent_id: str | None = None,
     paseo_home: Path | None = None,
     codex_home: Path | None = None,
+    provider_models: Sequence[Mapping[str, Any]] | None = None,
 ) -> tuple[int | None, int | None]:
     """Return context tokens and ceiling, preferring provider-native measurements."""
     if not isinstance(source, Mapping):
@@ -1379,14 +1563,26 @@ def probe_non_claude_context(
                     mod_raw = block["model"]
                     break
         ceiling = _non_claude_ceiling(prov, mod_raw, source, snapshot=snapshot)
-        measured = None
+        measured, reported = None, None
         if snapshot is not None:
             with contextlib.suppress(OSError, ValueError, RecursionError):
-                measured = _pi_transcript_tokens(snapshot)
+                measured, reported = _pi_transcript_tokens_with_reported(snapshot)
+        if measured is not None and ceiling is not None:
+            if (
+                (reported is not None and reported > ceiling)
+                or measured > ceiling * _PI_ESTIMATE_SANITY_FACTOR
+            ):
+                measured = None
         # Paseo aggregates Pi usage across calls. The native transcript supplies the measurement.
         return measured, ceiling
 
-    ceiling = _non_claude_ceiling(prov, mod_raw, source)
+    snapshot = None
+    if prov == "antigravity":
+        with contextlib.suppress(OSError, ValueError, RecursionError):
+            snapshot = _context_agent_snapshot(state_home, agent_id, "antigravity")
+    ceiling = _non_claude_ceiling(
+        prov, mod_raw, source, snapshot=snapshot, provider_models=provider_models,
+    )
     if prov == "antigravity":
         try:
             measured = _agy_transcript_tokens(state_home, agent_id)
@@ -1395,6 +1591,8 @@ def probe_non_claude_context(
         except (OSError, ValueError, RecursionError):
             return None, ceiling
         if measured is not None:
+            if ceiling is not None and measured > ceiling:
+                return None, ceiling
             return measured, ceiling
     usage = source.get("LastUsage") if isinstance(source.get("LastUsage"), Mapping) else source.get("lastUsage")
     if not isinstance(usage, Mapping):
@@ -1406,6 +1604,8 @@ def probe_non_claude_context(
             return None, ceiling
     raw_in = usage.get("InputTokens") if "InputTokens" in usage else usage.get("inputTokens")
     if not isinstance(raw_in, int) or isinstance(raw_in, bool) or raw_in <= 0:
+        return None, ceiling if prov == "antigravity" else None
+    if ceiling is not None and raw_in > ceiling:
         return None, ceiling if prov == "antigravity" else None
     return raw_in, ceiling
 

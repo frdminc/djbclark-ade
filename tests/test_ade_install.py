@@ -2406,3 +2406,128 @@ def test_progress_integration_observes_daemon_selected_skill(tmp_path, monkeypat
     assert skill.id == "ade-paseo-progress"
     assert command.id == "paseo-progress"
     assert canonical.read_text() == canonical_text
+
+
+def _paseo_inventory_fixture(root: Path, text: str) -> Path:
+    path = root / "config" / "paseo-plugins.toml"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+_INVENTORY_TOML = """
+schema_version = 1
+
+[[plugin]]
+id = "baton"
+kind = "owned"
+source = "git"
+url = "https://github.com/frdminc/paseo-baton.git"
+ref = ""
+path = "."
+fork = true
+enabled = true
+
+[[plugin]]
+id = "mac-only"
+kind = "upstream"
+source = "registry"
+url = "https://plugins.paseo.sh/example/mac-only"
+ref = ""
+path = "."
+fork = false
+enabled = true
+host_scope = ["mac"]
+
+[[plugin]]
+id = "off-plugin"
+kind = "upstream"
+source = "registry"
+url = "https://plugins.paseo.sh/example/off-plugin"
+ref = ""
+path = "."
+fork = false
+enabled = false
+state = "off"
+""".strip() + "\n"
+
+
+def test_1842_doctor_reports_enabled_inventory_plugin_missing_on_host(tmp_path):
+    """#1842: ade-install doctor checks config/paseo-plugins.toml and flags enabled plugins missing on this host."""
+    root = _paseo_plugin_catalog(tmp_path, chosen=False)
+    _paseo_inventory_fixture(root, _INVENTORY_TOML)
+    catalog = ai.load_catalog(root=root)
+
+    def runner_missing_baton(argv, cwd):
+        assert argv == ["paseo", "plugin", "ls", "--json"]
+        body = json.dumps([
+            {"id": "ade-claim", "enabled": True, "status": "running"},
+        ])
+        return subprocess.CompletedProcess(argv, 0, stdout=body, stderr="")
+
+    obs, rc = ai.doctor(
+        catalog, runner=runner_missing_baton, skip_credential_bak=True, host_name="vps-hub",
+    )
+    assert rc == 1
+    by_id = {o.id: o for o in obs if o.kind == "paseo-plugin"}
+    assert "baton" in by_id
+    assert by_id["baton"].status == "missing"
+    assert "enabled in inventory" in by_id["baton"].detail
+    assert "not installed on this host (vps-hub)" in by_id["baton"].detail
+    # Out-of-scope (mac-only) and disabled-in-inventory (off-plugin) must NOT be flagged on vps-hub.
+    assert "mac-only" not in by_id
+    assert "off-plugin" not in by_id
+
+    # On mac, mac-only IS in scope and reported missing alongside baton.
+    obs_mac, rc_mac = ai.doctor(
+        catalog, runner=runner_missing_baton, skip_credential_bak=True, host_name="mac",
+    )
+    assert rc_mac == 1
+    assert {o.id for o in obs_mac if o.kind == "paseo-plugin"} == {"baton", "mac-only"}
+
+
+def test_1842_doctor_paseo_inventory_disabled_and_converged_states(tmp_path):
+    """#1842: doctor flags disabled-on-host inventory plugins and passes when all in-scope enabled plugins run."""
+    root = _paseo_plugin_catalog(tmp_path, chosen=False)
+    _paseo_inventory_fixture(root, _INVENTORY_TOML)
+    catalog = ai.load_catalog(root=root)
+
+    def runner_disabled(argv, cwd):
+        body = json.dumps([
+            {"id": "ade-claim", "enabled": True, "status": "running"},
+            {"id": "baton", "enabled": False, "status": "disabled"},
+        ])
+        return subprocess.CompletedProcess(argv, 0, stdout=body, stderr="")
+
+    obs, rc = ai.doctor(
+        catalog, runner=runner_disabled, skip_credential_bak=True, host_name="vps-hub",
+    )
+    assert rc == 1
+    baton = next(o for o in obs if o.kind == "paseo-plugin" and o.id == "baton")
+    assert baton.status == "disabled"
+    assert "enabled in inventory" in baton.detail
+
+    def runner_ok(argv, cwd):
+        body = json.dumps({
+            "plugins": [
+                {"id": "ade-claim", "enabled": True, "status": "running"},
+                {"id": "baton", "enabled": True, "status": "running"},
+            ],
+        })
+        return subprocess.CompletedProcess(argv, 0, stdout=body, stderr="")
+
+    obs_ok, rc_ok = ai.doctor(
+        catalog, runner=runner_ok, skip_credential_bak=True, host_name="vps-hub",
+    )
+    assert rc_ok == 0
+    inv = next(o for o in obs_ok if o.kind == "paseo-plugin-inventory")
+    assert inv.status == "ok" and inv.id == "vps-hub"
+    assert not [o for o in obs_ok if o.kind == "paseo-plugin"]
+
+
+def test_1842_observe_paseo_plugin_inventory_handles_missing_and_invalid_manifest(tmp_path):
+    """#1842: absent default manifest skips cleanly; invalid manifest fails closed with error."""
+    assert ai.observe_paseo_plugin_inventory(tmp_path) == []
+    bad = _paseo_inventory_fixture(tmp_path, "schema_version = 999\n")
+    obs = ai.observe_paseo_plugin_inventory(tmp_path, manifest_path=bad, host="vps-hub")
+    assert len(obs) == 1 and obs[0].kind == "paseo-plugin-inventory" and obs[0].status == "error"
