@@ -2518,3 +2518,30 @@ def test_stack_rebase_temp_claim_lifetime(tmp_path, monkeypatch, failure):
         assert [a[0] for a in events] == ["fetch"]
     else:
         assert len(claims.list_claims("released")) == 1
+
+
+def test_collect_only_checks_the_bot_gate_of_the_named_prs() -> None:
+    """`--prs N` must not pay the ~6-call review-bot gate for every other merge_now tip (2026-12-24: it ran for minutes)."""
+    import subprocess as sp
+
+    mod = _load_module()
+    rollup = [{"name": "pytest-linux", "status": "COMPLETED", "conclusion": "SUCCESS"},
+              {"name": "adversary-marker", "status": "COMPLETED", "conclusion": "SUCCESS"}]
+    listing = json.dumps([
+        {"number": n, "title": "t", "headRefOid": "a" * 40, "baseRefName": "master", "mergeable": "MERGEABLE",
+         "headRefName": f"b{n}", "author": {"login": "djbclark"}, "statusCheckRollup": rollup}
+        for n in (1000, 1001, 1002)
+    ])
+    mod.run_gh = lambda gh, args, **k: sp.CompletedProcess(args, 0, listing, "")
+    seen: list[int] = []
+
+    def gate(gh, repo, n, **k):
+        seen.append(n)
+        return {"state": "clear"}
+
+    mod.review_bot_gate = gate
+    mod.collect("gh", "o/r", 0, only={1001})
+    assert seen == [1001]
+    seen.clear()
+    mod.collect("gh", "o/r", 0)
+    assert seen == [1000, 1001, 1002]
