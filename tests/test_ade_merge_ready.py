@@ -2545,3 +2545,19 @@ def test_collect_only_checks_the_bot_gate_of_the_named_prs() -> None:
     seen.clear()
     mod.collect("gh", "o/r", 0)
     assert seen == [1000, 1001, 1002]
+
+
+def test_classify_prs_prints_only_the_named_rows(tmp_path: Path) -> None:
+    """Rows outside --prs skip the bot gate, so `classify --prs N` must not print them (they would read merge_now ungated)."""
+    n_a, n_b = 701, 702
+    listing = json.dumps([
+        {"number": n, "title": "t", "headRefOid": "b" * 40, "baseRefName": "master", "mergeable": "CONFLICTING",
+         "headRefName": f"x{n}", "author": {"login": "stranger"}} for n in (n_a, n_b)
+    ])
+    gh = tmp_path / "gh"
+    gh.write_text("#!/bin/sh\nif [ \"$1 $2\" = 'pr list' ]; then cat <<'EOF2'\n" + listing + "\nEOF2\nfi\nexit 0\n")
+    gh.chmod(0o755)
+    r = subprocess.run([sys.executable, str(SCRIPT), "classify", "--repo", "o/r", "--gh", str(gh), "--json", "--prs", str(n_a),
+                        "--no-marker-dispatch", "--min", "0"], capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr
+    assert [x["number"] for x in json.loads(r.stdout)] == [n_a]

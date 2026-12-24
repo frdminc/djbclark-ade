@@ -2335,6 +2335,9 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.write("\n")
         return 0
 
+    if a.cmd == "classify" and pr_numbers is not None:
+        # rows outside --prs were not bot-gated (collect `only`), so never print them as if they were classified
+        rows = [r for r in rows if int(r["number"]) in pr_numbers]
     if a.json:
         json.dump(rows, sys.stdout, indent=2, sort_keys=True)
         sys.stdout.write("\n")
