@@ -224,3 +224,51 @@ The zero-model watcher opens an alert for each new upstream tag, including betas
 Grok Bot Radar reads open alerts. Closing an alert issue is djbclark's act,
 never the watcher's or Radar's. In an agent session, run the status command,
 report the result briefly and stop.
+
+## 7. Over-context detector (`bin/ade-watch-over-context`, issue #1842 item 3)
+
+Runs on the standing watcher's existing periodic cycle (`bin/ade-agent-sweep`, step 5 — no new daemon) or on demand:
+
+```sh
+~/src/djbclark-ade/bin/ade-watch-over-context --dry-run --json
+~/src/djbclark-ade/bin/ade-watch-over-context --json
+```
+
+Reads every live Paseo agent's real context occupancy across all reachable hosts using `bin/context-watch` and
+`bin/ade_lifecycle.py` (building on PR #1848's real ceilings, cumulative `cursor-cli` rejection, and over-100% guard):
+- **Thresholds** live in `config/ade.toml [watch.over_context]` (`wall_pct = 88.0`, `max_valid_pct = 100.0`,
+  `reset_pct = 80.0`, `delivery_class = 2`, `max_queue_wait_s = 240`).
+- **Measurement-problem guard (fail closed):** never acts on `unknown`, `cumulative-usage`, or readings strictly
+  over `max_valid_pct` (100%). Reports those as measurement problems once per agent (deduped in
+  `~/.local/state/djbclark-ade/watch-over-context/state.json`) and logs one line per action to `audit.jsonl`.
+- **Role-based action** at or above `wall_pct` (88%) or on a measured overflow:
+  - **Top-level lead or standing watcher:** queues one message asking it to run `/self-handoff` (or compact if
+    mid-transaction), following the aged-message soft-steer rules in [docs/messaging-architecture.md](../../docs/messaging-architecture.md)
+    (never Class 0 interrupt; downgrades to strictly queue-only on pending cards, `ade.nosteer_until`, or `external-review`).
+  - **Dispatched worker (`ade.lead` label):** notifies its live lead (following `ade_lead_succession`) with the worker ID,
+    context reading, and suggested action (split work or re-task a fresh worker with a handoff note); workers never
+    hand themselves off (dispatch footer rule 15).
+- **Hard boundaries:** never kills, interrupts, cancels, archives, or answers permission/question cards. See
+  [docs/context-hygiene.md](../../docs/context-hygiene.md#6a-standing-watcher-over-context-detector-binade-watch-over-context-2026-12-21-issue-1842-item-3).
+
+## 8. Always have a lead (`bin/ade-watch-ensure-leads`)
+
+Runs on the standing watcher's existing periodic cycle (`bin/ade-agent-sweep`, step 6 — no new daemon) or on demand:
+
+```sh
+~/src/djbclark-ade/bin/ade-watch-ensure-leads --dry-run --json
+~/src/djbclark-ade/bin/ade-watch-ensure-leads --json
+```
+
+For every repo that has live work (live non-archived agents such as workers whose `ade.lead` points at an archived,
+closed, or errored agent, or live `WORKER`/`OTHER` boxes) and no live healthy LEAD across reachable hosts:
+- Checks `ade_lead_of` records, `ade_lead_succession`, and `handoff-*.json` first: **a lead mid-handoff counts as live**.
+- Reuses `bin/ade-lead-of ensure` (`ade_lead_of.ensure_repo_lead`) directly for locking, live rival/enrolled checks, stale remote `ade-coord` enrollment takeover (when an enrolled owner is confirmed `archived` or `gone` on its own host; fails closed if the owner's host cannot be read), launching, and atomic repo-lead recording — so a second lead is never opened and every host (`bigmac` via `[lead_launch]` Hermes, `vps-hub`/`mac` via `[lead_launch.fallback]` Pi with no `--mode`) works identically.
+- Respects the Dann self-sufficiency boundary (`config/ade.toml [watch.ensure_leads]` `dann_hosts`, `dann_repos`):
+  never takes over another host's Dann agents.
+- When judgment routing (`bin/route_agent.py`) has no eligible pool or no checkout exists, opens nothing and notifies once
+  via `hermes-ping` (cooldown `notify_cooldown_s = 3600`), naming the exact `ade-lead-of ensure REPO --cwd DIR` command.
+- Opens the new lead top-level (stripped agent/workspace env) in the repo's `LEAD <repo>` window with tab name
+  `LEAD <repo>`, briefing it to adopt the orphaned workers, read their reports, and tell every orphaned worker its
+  new lead agent ID. Writes dedupe state (`state.json`) and one audit line per action (`audit.jsonl`, including `launch_choice`) under
+  `~/.local/state/djbclark-ade/watch-ensure-leads/`. See [docs/scheduling.md](../../docs/scheduling.md#five-minute-agent-sweep-on-macos).

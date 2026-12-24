@@ -1,0 +1,11 @@
+#!/usr/bin/env -S python3 -I
+"""Detect live Paseo agents significantly over context across reachable hosts (`bin/ade_watch_over_context.py`)."""
+from pathlib import Path
+import sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from ade_watch_over_context import main  # noqa: E402
+
+if __name__ == "__main__":
+    raise SystemExit(main())

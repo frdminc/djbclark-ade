@@ -47,14 +47,47 @@
       },
       "additionalProperties": false
     },
+    "watch": {
+      "type": "object",
+      "description": "Standing watcher policy: over-context detector thresholds and always-have-a-lead guardrails.",
+      "properties": {
+        "over_context": {
+          "type": "object",
+          "properties": {
+            "wall_pct": {"type": "number"},
+            "max_valid_pct": {"type": "number"},
+            "reset_pct": {"type": "number"},
+            "delivery_class": {"type": "integer"},
+            "max_queue_wait_s": {"type": "integer"}
+          },
+          "additionalProperties": false
+        },
+        "ensure_leads": {
+          "type": "object",
+          "properties": {
+            "notify_cooldown_s": {"type": "integer"},
+            "open_grace_s": {"type": "integer"},
+            "dann_hosts": {
+              "type": "array",
+              "items": {"type": "string", "minLength": 1}
+            },
+            "dann_repos": {
+              "type": "array",
+              "items": {"type": "string", "minLength": 1}
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
     "lead_launch": {
       "type": "object",
-      "description": "How `ade-lead-of ensure` launches a repo lead as a top-level Paseo agent (operator 2026-12-13): provider, model, thinking, mode. Not a slice route: [routing].never_route keeps hermes out of workers.",
+      "description": "How `ade-lead-of ensure` launches a repo lead as a top-level Paseo agent (operator 2026-12-13, fallback 2026-12-21): provider, model, thinking, optional mode, hosts, and optional non-Hermes fallback. Not a slice route: [routing].never_route keeps hermes out of workers.",
       "required": [
         "provider",
         "model",
         "thinking",
-        "mode",
         "hosts"
       ],
       "properties": {
@@ -67,6 +100,22 @@
           "minItems": 1,
           "description": "Short host names (lowercase) where a Hermes lead may run (operator 2026-12-13: bigmac only); non-empty, enforced by ade_lead_of.load_lead_launch.",
           "items": {"type": "string", "minLength": 1}
+        },
+        "fallback": {
+          "type": "object",
+          "description": "Sanctioned non-Hermes fallback launch used by `ade-lead-of ensure` on hosts outside `[lead_launch].hosts`. `mode` is optional (omitted for modeless providers such as Pi).",
+          "required": [
+            "provider",
+            "model",
+            "thinking"
+          ],
+          "properties": {
+            "provider": {"type": "string", "minLength": 1},
+            "model": {"type": "string", "minLength": 1},
+            "thinking": {"type": "string", "minLength": 1},
+            "mode": {"type": "string", "minLength": 1}
+          },
+          "additionalProperties": false
         }
       },
       "additionalProperties": false

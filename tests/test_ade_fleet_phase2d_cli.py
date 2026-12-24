@@ -990,11 +990,15 @@ def test_fleet_existing_lead_or_fence_takes_precedence_over_host_guard(tmp_path:
 
 
 def test_fleet_hermes_dry_run_on_mac_is_refused_and_on_bigmac_reports_the_lead(tmp_path: Path):
+    # With [lead_launch.fallback] shipped (2026-12-21), default ensure on mac uses the non-Hermes fallback (Pi, no --mode).
     res, store, launches = _fleet_hermes_ensure(tmp_path, local=("mac", "srv_MAC"), target=("mac", "srv_MAC"), dry_run=True)
-    assert "target host 'mac' refused" in res.get("error", ""), res
+    assert res.get("status") == "dry-run" and res["flags"][1].startswith("pi/"), res
+    assert "--mode" not in res["flags"] and res["launch_choice"]["policy"] == "fallback", res
     ok, _store, _l = _fleet_hermes_ensure(tmp_path / "b", local=("bigmac", "srv_BIGMAC"), target=("bigmac", "srv_BIGMAC"),
                                           dry_run=True)
     assert ok.get("status") == "dry-run" and ok["flags"][1].startswith("hermes/"), ok
+    assert ok["launch_choice"]["policy"] == "primary", ok
+    # An explicit Hermes plan on mac is still strictly refused before any CAS write.
     hermes_plan = lambda repo, *, cwd, lead_hint, env=None: ["--provider", "hermes/x", "--no-wait"]  # noqa: E731
     res2, store2, _l2 = _fleet_hermes_ensure(tmp_path / "c", local=("mac", "srv_MAC"), target=("mac", "srv_MAC"),
                                             dry_run=True, plan=hermes_plan)

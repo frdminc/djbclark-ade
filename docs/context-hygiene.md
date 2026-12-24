@@ -501,6 +501,30 @@ Titles and cwd go through `context-watch`'s `clean_text` (copied from the remove
 5. **Tests.** `tests/test_context_watch.py` runs the script against a scratch HOME, `PASEO_HOME`
    and a fake `paseo` (`CONTEXT_WATCH_PASEO`).
 
+### 6a. Standing-watcher over-context detector: `bin/ade-watch-over-context` (2026-12-21, issue #1842 item 3)
+
+`bin/ade-watch-over-context` (`bin/ade_watch_over_context.py`) runs as step 5 of the standing watcher's existing
+`bin/ade-agent-sweep` cycle (no new daemon) or on demand (`--dry-run`, `--json`). It builds on section 6's
+`context-watch` and `bin/ade_lifecycle.py` readers (compatible with PR #1848's real ceilings, `cursor-cli`
+cumulative-usage rejection, and `over-ceiling:<provider>` detection) to measure every live Paseo agent across
+all reachable hosts.
+
+- **Config keys** (`config/ade.toml [watch.over_context]`): `wall_pct` (default `88.0`), `max_valid_pct`
+  (default `100.0`), `reset_pct` (default `80.0`), `delivery_class` (default `2`), `max_queue_wait_s`
+  (default `240`).
+- **Fail-closed measurement guard:** any `unknown`, `cumulative-usage`, or `> max_valid_pct` (`> 100%`) reading
+  never triggers a handoff or worker notice; it is reported once per agent as a measurement problem.
+- **Role-based action** when a valid reading reaches `>= wall_pct` or a measured overflow:
+  - Top-level lead or standing watcher: queues one aged soft-steer message (`docs/messaging-architecture.md`,
+    never Class 0 interrupt; downgraded to queue-only on pending cards, `ade.nosteer_until`, or `external-review`)
+    asking it to run `/self-handoff` (or compact if mid-transaction).
+  - Dispatched worker (`ade.lead` label): notifies its live owning lead (following `ade_lead_succession`) with
+    worker ID, context occupancy, and suggested action (split work or re-task a fresh worker with a handoff note;
+    workers never hand themselves off per dispatch footer rule 15).
+- **Hard boundaries, dedupe, and audit:** never kills, interrupts, cancels, archives, or answers cards. State
+  lives in `~/.local/state/djbclark-ade/watch-over-context/state.json` (hysteresis reset below `reset_pct` or
+  `compacted`) and one JSONL line per action goes to `audit.jsonl`. Tests: `tests/test_ade_watch_over_context.py`.
+
 ## 7. Fresh-session cost: `bin/context-budget-check` (2026-10-18; a Paseo schedule since 2026-11-06)
 
 Runs `claude -p "/context"` (no model request) in each directory of `config/ade.toml [context_budget]` (default this repo

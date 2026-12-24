@@ -509,11 +509,15 @@ def _on(world, host):
     return {**world, "env": {**world["env"], "ADE_LOCAL_HOST": host}}
 
 
-def test_ensure_refuses_a_hermes_lead_on_mac_and_dry_run_says_the_same(world, monkeypatch):
+def test_ensure_refuses_a_hermes_lead_on_mac_and_dry_run_says_the_same(world, tmp_path, monkeypatch):
     monkeypatch.setattr(lead_of.socket, "gethostname", lambda: "mac.local")
     px = Paseo({A: {"Archived": True}})
     record(world)
     mac = _on(world, "bigmac")  # disagreeing fleet metadata cannot bypass the guard
+    # When [lead_launch.fallback] is absent, Hermes on mac is refused in both dry-run and real mode.
+    root_no_fb, home_no_fb = _config_root(tmp_path, LAUNCH_BODY + 'hosts = ["bigmac"]\n')
+    real_table = lead_of._lead_launch_table
+    monkeypatch.setattr(lead_of, "_lead_launch_table", lambda env, root, home: real_table(env, root_no_fb, home_no_fb))
     for dry in (True, False):
         with pytest.raises(lead_of.EnsureError, match="target host 'mac' refused; no lead opened"):
             lead_of.ensure_repo_lead(
@@ -1191,3 +1195,325 @@ def test_shipped_pilot_inherits_lead_model(tmp_path):
     flags = lead_of.plan_lead_launch("djbclark-ade", cwd="/c", lead_hint=A, env={"HOME": str(tmp_path)})
     assert flags[:2] == ["--provider", "hermes-djbclark-ade/anthropic:claude-opus-5-5"]
     assert "--mode" not in flags
+
+
+# --- universal `ade-lead-of ensure` (lead addendum 2026-12-21): fallback off bigmac, never-had-lead, stale coord takeover ---
+
+PI_FALLBACK_FLAGS = [
+    "--provider", "pi/anthropic/claude-opus-5-5",
+    "--thinking", "high",
+    "--label", "ade.kind=judgment",
+    "--no-wait",
+]
+
+
+@pytest.mark.parametrize("host", ["vps-hub", "mac"])
+def test_shipped_fallback_opens_pi_lead_without_mode_on_non_bigmac_hosts(world, tmp_path, monkeypatch, host):
+    """On vps-hub or mac, `ensure plektra-djbclark --cwd ...` uses [lead_launch.fallback] (Pi, no --mode) and logs choice."""
+    monkeypatch.setattr(lead_of.socket, "gethostname", lambda: f"{host}.local")
+    repo_dir = tmp_path / "plektra-djbclark"
+    repo_dir.mkdir()
+    px = Paseo({})  # no lead ever, no record, no live agents
+    env = {**world["env"], "ADE_LOCAL_HOST": host}
+
+    dry = lead_of.ensure_repo_lead(
+        "plektra-djbclark",
+        inspect=px.inspect,
+        list_agents=px.list_agents,
+        launch=px.launch,
+        cwd=str(repo_dir),
+        dry_run=True,
+        state_dir=world["state"],
+        repo_leads_dir=world["rdir"],
+        home=world["home"],
+        ws_state_dir=world["ws"],
+        env=env,
+    )
+    assert dry["status"] == "dry-run"
+    assert dry["flags"] == PI_FALLBACK_FLAGS
+    assert "--mode" not in dry["flags"]
+    assert dry["launch_choice"]["policy"] == "fallback"
+    assert dry["launch_choice"]["provider"] == "pi"
+    assert dry["launch_choice"]["model"] == "anthropic/claude-opus-5-5"
+    assert dry["launch_choice"]["thinking"] == "high"
+    assert dry["launch_choice"]["mode"] is None
+    assert dry["launch_choice"]["target_host"] == host
+    assert px.launches == []
+
+    opened = lead_of.ensure_repo_lead(
+        "plektra-djbclark",
+        inspect=px.inspect,
+        list_agents=px.list_agents,
+        launch=px.launch,
+        cwd=str(repo_dir),
+        dry_run=False,
+        state_dir=world["state"],
+        repo_leads_dir=world["rdir"],
+        home=world["home"],
+        ws_state_dir=world["ws"],
+        env=env,
+    )
+    assert opened["status"] == "opened"
+    assert opened["predecessor"] is None
+    assert opened["flags"] == PI_FALLBACK_FLAGS
+    assert "--mode" not in opened["flags"]
+    assert opened["launch_choice"]["policy"] == "fallback"
+    assert opened["identity_message"] is None
+    assert recorded(world, repo="plektra-djbclark") == opened["lead"]
+
+
+def test_lead_launch_fallback_validation(tmp_path):
+    # Optional `mode` on both [lead_launch] and [lead_launch.fallback] is valid.
+    root, home = _config_root(
+        tmp_path,
+        '[lead_launch]\nprovider = "hermes"\nmodel = "m"\nthinking = "high"\nhosts = ["bigmac"]\n'
+        '[lead_launch.fallback]\nprovider = "pi"\nmodel = "anthropic/claude-opus-5-5"\nthinking = "high"\n',
+    )
+    flags, choice = lead_of.plan_lead_launch_with_choice(
+        "r", cwd="/c", lead_hint=A, target_host="vps-hub", env={"HOME": str(home)}, root=root, home=home,
+    )
+    assert flags == PI_FALLBACK_FLAGS and choice["policy"] == "fallback" and choice["mode"] is None
+    flags_bm, choice_bm = lead_of.plan_lead_launch_with_choice(
+        "r", cwd="/c", lead_hint=A, target_host="bigmac", env={"HOME": str(home)}, root=root, home=home,
+    )
+    assert "--mode" not in flags_bm and choice_bm["policy"] == "primary"
+
+    # Hermes as fallback provider is refused.
+    root_bad, home_bad = _config_root(
+        tmp_path / "bad",
+        LAUNCH_BODY + 'hosts = ["bigmac"]\n[lead_launch.fallback]\nprovider = "hermes"\nmodel = "m"\nthinking = "high"\n',
+    )
+    with pytest.raises(lead_of.EnsureError, match="fallback must be non-Hermes"):
+        lead_of.load_lead_fallback({"HOME": str(home_bad)}, root=root_bad, home=home_bad)
+
+
+def _coord_with_address(monkeypatch, addr_of=None, role_of=None, call_handler=None, roles_cfg=None):
+    class Coord:
+        class CoordinationError(ValueError):
+            pass
+
+        @staticmethod
+        def message_owner_address(key):
+            return (addr_of or {}).get(key)
+
+        @staticmethod
+        def message_owner(key):
+            addr = (addr_of or {}).get(key)
+            return addr.get("agent") if isinstance(addr, dict) else None
+
+        @staticmethod
+        def role_for(key):
+            return (role_of or {}).get(key)
+
+        @staticmethod
+        def config():
+            return {"roles": dict(roles_cfg or {})}
+
+        @staticmethod
+        def call(cmd, payload, *, cfg=None, _retirement_proof=False):
+            assert call_handler is not None
+            return call_handler(cmd, payload, cfg=cfg, _retirement_proof=_retirement_proof)
+
+    monkeypatch.setattr(lead_of, "_coord", lambda: Coord)
+
+
+@pytest.mark.parametrize("remote_owner_behavior", ["archived", "gone"])
+def test_stale_remote_coordination_enrollment_does_not_block_and_takes_over(world, tmp_path, monkeypatch, remote_owner_behavior):
+    """Exact addendum scenario: enrolled owner 99628d30 on vps-hub is archived/gone -> bigmac ensure opens & takes over."""
+    stale_owner = "99628d30-dae8-4056-a147-d7051556528a"
+    repo_dir = tmp_path / "plektra-djbclark"
+    repo_dir.mkdir()
+    px = Paseo({})
+
+    broker_calls: list[tuple[str, dict, bool]] = []
+
+    def fake_broker_call(cmd, payload, *, cfg=None, _retirement_proof=False):
+        broker_calls.append((cmd, payload, _retirement_proof))
+        if cmd == "role get":
+            return {
+                "revision": 7,
+                "record": {
+                    "role_id": "lead_plektra-djbclark",
+                    "state": "active",
+                    "ownership_epoch": 3,
+                    "owner": {"host": "vps-hub", "server": "srv_vpshub", "agent": stale_owner},
+                },
+            }
+        if cmd == "role transition":
+            assert payload["state"] == "draining"
+            return {
+                "revision": 8,
+                "record": {
+                    "role_id": "lead_plektra-djbclark",
+                    "state": "draining",
+                    "ownership_epoch": 3,
+                    "owner": {"host": "vps-hub", "server": "srv_vpshub", "agent": stale_owner},
+                },
+            }
+        if cmd == "role recover-transfer":
+            assert _retirement_proof is True
+            assert payload["bind_alias"] is True
+            assert payload["priorEpoch"] == 3
+            assert payload["recovery_evidence"]["prior_revision"] == 8
+            return {
+                "revision": 9,
+                "record": {
+                    "role_id": "lead_plektra-djbclark",
+                    "state": "active",
+                    "ownership_epoch": 4,
+                    "owner": payload["nextOwner"],
+                },
+            }
+        raise AssertionError(f"unexpected broker cmd {cmd}")
+
+    _coord_with_address(
+        monkeypatch,
+        addr_of={"lead_plektra-djbclark": {"host": "vps-hub", "server": "srv_vpshub", "agent": stale_owner}},
+        role_of={"lead_plektra-djbclark": "lead_plektra-djbclark"},
+        call_handler=fake_broker_call,
+        roles_cfg={"lead_plektra-djbclark": {"kind": "lead"}},
+    )
+
+    def remote_owner_inspect(agent_id, server_id):
+        assert agent_id == stale_owner and server_id == "srv_vpshub"
+        if remote_owner_behavior == "gone":
+            raise LookupError(agent_id)
+        return {"Id": stale_owner, "Archived": True, "Status": "closed"}
+
+    # Dry run sees no enrolled hold and reports stale_enrollments cleanly without calling broker writes.
+    dry = lead_of.ensure_repo_lead(
+        "plektra-djbclark",
+        inspect=px.inspect,
+        list_agents=px.list_agents,
+        plan=px.plan,
+        launch=px.launch,
+        cwd=str(repo_dir),
+        dry_run=True,
+        state_dir=world["state"],
+        repo_leads_dir=world["rdir"],
+        home=world["home"],
+        ws_state_dir=world["ws"],
+        env=world["env"],
+        owner_inspect=remote_owner_inspect,
+    )
+    assert dry["status"] == "dry-run"
+    assert dry["stale_enrollments"][0]["role_id"] == "lead_plektra-djbclark"
+    assert dry["stale_enrollments"][0]["owner_state"] == remote_owner_behavior
+    assert broker_calls == []
+
+    # Real run opens the new lead and takes over the stale role via ade-coord!
+    opened = lead_of.ensure_repo_lead(
+        "plektra-djbclark",
+        inspect=px.inspect,
+        list_agents=px.list_agents,
+        plan=px.plan,
+        launch=px.launch,
+        cwd=str(repo_dir),
+        dry_run=False,
+        state_dir=world["state"],
+        repo_leads_dir=world["rdir"],
+        home=world["home"],
+        ws_state_dir=world["ws"],
+        env=world["env"],
+        owner_inspect=remote_owner_inspect,
+    )
+    assert opened["status"] == "opened"
+    assert [c[0] for c in broker_calls] == ["role get", "role transition", "role recover-transfer"]
+    assert opened["coord_takeover"][0]["status"] == "transferred"
+    assert opened["coord_takeover"][0]["next_owner"]["agent"] == opened["lead"]
+    assert opened["coord_takeover"][0]["ownership_epoch"] == 4
+
+
+def test_remote_coordination_enrollment_live_holds_and_unreachable_fails_closed(world, tmp_path, monkeypatch):
+    remote_owner = "99628d30-dae8-4056-a147-d7051556528a"
+    repo_dir = tmp_path / "plektra-djbclark"
+    repo_dir.mkdir()
+    px = Paseo({})
+    _coord_with_address(
+        monkeypatch,
+        addr_of={"lead_plektra-djbclark": {"host": "vps-hub", "server": "srv_vpshub", "agent": remote_owner}},
+        role_of={"lead_plektra-djbclark": "lead_plektra-djbclark"},
+    )
+
+    # 1. Live remote owner -> STILL returns status: enrolled.
+    res_live = lead_of.ensure_repo_lead(
+        "plektra-djbclark",
+        inspect=px.inspect,
+        list_agents=px.list_agents,
+        plan=px.plan,
+        launch=px.launch,
+        cwd=str(repo_dir),
+        state_dir=world["state"],
+        repo_leads_dir=world["rdir"],
+        home=world["home"],
+        ws_state_dir=world["ws"],
+        env=world["env"],
+        owner_inspect=lambda aid, srv: {"Id": aid, "Archived": False, "Status": "idle"},
+    )
+    assert res_live["status"] == "enrolled" and "vps-hub" in res_live["message"] and px.launches == []
+
+    # 2. Unarchived closed remote owner -> STILL returns status: enrolled.
+    res_closed = lead_of.ensure_repo_lead(
+        "plektra-djbclark",
+        inspect=px.inspect,
+        list_agents=px.list_agents,
+        plan=px.plan,
+        launch=px.launch,
+        cwd=str(repo_dir),
+        state_dir=world["state"],
+        repo_leads_dir=world["rdir"],
+        home=world["home"],
+        ws_state_dir=world["ws"],
+        env=world["env"],
+        owner_inspect=lambda aid, srv: {"Id": aid, "Archived": False, "Status": "closed"},
+    )
+    assert res_closed["status"] == "enrolled" and px.launches == []
+
+    # 3. Unreachable owner host -> FAILS CLOSED with EnsureError.
+    with pytest.raises(lead_of.EnsureError, match="coordination authority"):
+        lead_of.ensure_repo_lead(
+            "plektra-djbclark",
+            inspect=px.inspect,
+            list_agents=px.list_agents,
+            plan=px.plan,
+            launch=px.launch,
+            cwd=str(repo_dir),
+            state_dir=world["state"],
+            repo_leads_dir=world["rdir"],
+            home=world["home"],
+            ws_state_dir=world["ws"],
+            env=world["env"],
+            owner_inspect=lambda aid, srv: (_ for _ in ()).throw(OSError("vps-hub unreachable")),
+        )
+    assert px.launches == []
+
+
+def test_refusals_point_to_ensure_command_with_cwd_and_clear_stale_remote_enrollment(world, monkeypatch, capsys):
+    stale_owner = "99628d30-dae8-4056-a147-d7051556528a"
+    checkout_str = str(world["checkout"])
+    _coord_with_address(
+        monkeypatch,
+        addr_of={"lead_secretspec-all": {"host": "vps-hub", "server": "srv_vpshub", "agent": stale_owner}},
+        role_of={"lead_secretspec-all": "lead_secretspec-all"},
+    )
+    # dead_lead_text with a stale remote owner advertises the exact ensure command including --cwd!
+    txt = lead_of.dead_lead_text(
+        "secretspec-all", A, "archived",
+        cwd=checkout_str,
+        owner_inspect=lambda aid, srv: {"Id": aid, "Archived": True, "Status": "closed"},
+    )
+    assert f"ade-lead-of ensure secretspec-all --cwd {checkout_str}" in txt
+
+    # check_repo_leads includes ensure_command when no live candidate exists.
+    lead_of.write_repo_lead(
+        "secretspec-all", A, source="manual", cwd=checkout_str,
+        state_dir=world["state"], repo_leads_dir=world["rdir"], home=world["home"],
+    )
+    px = Paseo({A: {"Archived": True}})
+    rows = lead_of.check_repo_leads(
+        inspect=px.inspect, list_agents=lambda: [],
+        state_dir=world["state"], repo_leads_dir=world["rdir"], home=world["home"],
+    )
+    assert rows[0]["ensure_command"].endswith(f"ensure secretspec-all --cwd {checkout_str}")
+    formatted = lead_of._format_check_row(rows[0])
+    assert f"ade-lead-of ensure secretspec-all --cwd {checkout_str}" in formatted

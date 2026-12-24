@@ -17,6 +17,8 @@ STEPS = {
     "ade-progress": ("scan", "--yes"),
     "ade-subagent-stalls": ("--notify",),
     "ade-lead-of": ("check", "--notify"),
+    "ade-watch-over-context": (),
+    "ade-watch-ensure-leads": (),
 }
 CACHE_TTL = "ADE_PASEO_CACHE_TTL"
 STEP_TIMEOUT = 180

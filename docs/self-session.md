@@ -699,20 +699,29 @@ Two steps of `finish` run after the archive is confirmed (and again on a re-run 
    ~/src/djbclark-ade/bin/ade-lead-of list [--json] [--check]
    ~/src/djbclark-ade/bin/ade-lead-of ensure REPO [--cwd DIR] [--dry-run] [--json]
    ```
-   `ensure` (operator ruling 2026-12-05, docs/archived-send-guard.md) is the default when the repo has no live lead: it
-   re-checks the recorded lead live under this same lock and, only when it is closed, archived or gone (and no live candidate
-   exists), opens and records a fresh top-level Hermes lead (`source: auto-open`). The launch settings and host allowlist
-   come from the repository's `[lead_launch]` in `config/ade.toml`. Both `ROUTING_POLICY` and the user overlay
-   (`~/.config/djbclark-ade/local.toml`) are ignored for this table so the bigmac-only policy has one authority. The local
-   guard uses the normalized OS hostname (`socket.gethostname()`) and ignores `ADE_LOCAL_HOST`. An unknown hostname
-   or a target outside `[lead_launch].hosts` fails closed, including in dry runs. Fleet ensure reports an existing live
-   owner or unexpired create/transfer fence before planning. For a new Hermes lead it asks the router for Hermes on the
-   allowed hosts and falls back to the local daemon when the local hostname is allowed. A Hermes self-handoff from a
-   disallowed host is refused, and a proposed fleet move to a disallowed host falls back to a local handoff. Once opened,
-   the lead is told its agent ID by a queued message, since Hermes sets no `PASEO_AGENT_ID`. Exit `0` means `opened` or a
-   successful `--dry-run`, `4` means the repo is already covered (`live`, `candidate`, or `enrolled`), and `1` means
-   `ensure` could not safely decide or open. Automation should read the `--json` `status` field. `list --check` adds
-   each lead's live state.
+   `ensure` (operator ruling 2026-12-05; universal across all hosts, lead ruling 2026-12-21, docs/archived-send-guard.md)
+   is the default whenever a repo has no live lead (dead, closed, archived, gone, or never had a lead): it re-checks live
+   under this same lock and, only when no live lead or candidate exists, opens and records a fresh top-level lead
+   (`source: auto-open`). The launch settings and host allowlist come from the repository's `[lead_launch]` and
+   `[lead_launch.fallback]` tables in `config/ade.toml` (`mode` is optional per table so modeless providers such as Pi omit
+   `--mode`). Both `ROUTING_POLICY` and the user overlay (`~/.config/djbclark-ade/local.toml`) are ignored for this table
+   so the bigmac-only Hermes policy has one authority. The local guard uses the normalized OS hostname (`socket.gethostname()`)
+   and ignores `ADE_LOCAL_HOST`. On a host in `[lead_launch].hosts` (`bigmac`), `ensure` launches Hermes (`launch_choice.policy = "primary"`).
+   On any other host (`vps-hub`, `mac`) when opening locally for this host's checkout, `ensure` launches the sanctioned
+   non-Hermes `[lead_launch.fallback]` (default: Pi `anthropic/claude-opus-5-5`, thinking `high`, no `--mode`;
+   `launch_choice.policy = "fallback"`) and logs `launch_choice` in the result JSON. An unknown hostname or an explicit Hermes
+   plan targeting a host outside `[lead_launch].hosts` still fails closed, including in dry runs. When `ade-coord` names an
+   enrolled role owner on a known host/server, `ensure` inspects that owner live on its own host: if the owner is `archived`
+   or `gone`, the enrollment is treated as stale (instead of returning `status: enrolled`), and after opening the new lead
+   `ensure` transfers the role via `ade-coord` (`role transition` to `draining` + `role recover-transfer` with `bind_alias`),
+   logging `stale_enrollments` and `coord_takeover`; if the owner's host cannot be read, `ensure` fails closed (exit `1`).
+   Fleet ensure reports an existing live owner or unexpired create/transfer fence before planning. For a new Hermes lead it
+   asks the router for Hermes on the allowed hosts and falls back to the local daemon when the local hostname is allowed. A
+   Hermes self-handoff from a disallowed host is refused, and a proposed fleet move to a disallowed host falls back to a local
+   handoff. Once opened, a Hermes lead is told its agent ID by a queued message, since Hermes sets no `PASEO_AGENT_ID`. Exit
+   `0` means `opened` or a successful `--dry-run`, `4` means the repo is already covered (`live`, `candidate`, or `enrolled`),
+   and `1` means `ensure` could not safely decide or open. Automation should read the `--json` `status` field. `list --check`
+   adds each lead's live state and exact `ensure` command.
    Resolution checks the repo-keyed record first (following `ade_lead_succession`, or `registered_lead` across paired hosts, and
    confirming `Archived: false` via Paseo -> `verified: true`, exit `0`). If Paseo or a registered remote host is unreachable
    (or returns `AmbiguousAgentError`) while confirming that recorded lead, `ade-lead-of` does **not** fall through to a rival

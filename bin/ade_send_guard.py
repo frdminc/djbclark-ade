@@ -533,8 +533,8 @@ def log_revive(
 
 def _dead_lead_note(target: str, paseo: str, env, kw: dict) -> str:
     """When a refusal leaves the sender at a dead end, name why and what to run: the target's state (archived, closed, gone) and,
-    when it is a repo's lead, the exact `ade-lead-of ensure REPO` command that opens a fresh lead (operator ruling 2026-12-05).
-    Read-only (one inspect, a record read), best-effort: never raises and returns "" when nothing dead is proven."""
+    when it is a repo's lead, the exact `ade-lead-of ensure REPO [--cwd ...]` command that opens a fresh lead (operator ruling 2026-12-05
+    + universal lead ruling 2026-12-21). Read-only (one inspect, a record read), best-effort: never raises and returns "" when nothing dead is proven."""
     if target.startswith("-"):  # an option, never an agent: nothing to inspect (decide() skips it too)
         return ""
     try:
@@ -547,17 +547,30 @@ def _dead_lead_note(target: str, paseo: str, env, kw: dict) -> str:
         if state not in lead_of.DEAD_STATES:
             return ""
         ident = record.get("Id") if isinstance(record, dict) and isinstance(record.get("Id"), str) else target
+        eff_home = kw.get("home") or succ.default_home(env)
+        local_sid = lead_of._resolve_local_server_id(env, eff_home)
+        owner_insp = lead_of._make_owner_inspect(inspect_fn, local_sid, paseo=paseo, env=env)
         records = dict(state_dir=kw.get("state_dir"), home=kw.get("home"), env=env)
         repo = lead_of.repo_for_lead_id(ident, **records)  # the repo this agent is the recorded lead of
         if repo is None and record and not lead_of._is_worker_row(record):  # a lead-shaped agent the record does not name
             repo = lead_of.infer_repo_from_agent(record)
         if repo is None:
-            hold = lead_of._hold_for_hint(ident, state, None, inspect_fn)
+            hold = lead_of._hold_for_hint(
+                ident, state, None, inspect_fn, owner_inspect=owner_insp, local_server_id=local_sid,
+            )
             if hold:
                 return f" The target {ident} is {state} on this Paseo, but {hold}: `ensure` does not apply; message the owner on its host."
             return (f" The target {ident} is {state}; its repo is not recorded here: `{lead_of.ENSURE_BIN} list --check` names the "
-                    f"repo leads that are dead, and `{lead_of.ENSURE_BIN} ensure REPO` opens a fresh one.")
-        return " " + lead_of.dead_lead_text(repo, ident, state, inspect_fn)
+                    f"repo leads that are dead, and `{lead_of.ENSURE_BIN} ensure REPO --cwd DIR` opens a fresh one.")
+        rec_obj = lead_of.read_repo_lead(repo, **records)
+        ref_cwd = (
+            record.get("Cwd")
+            if isinstance(record, dict) and isinstance(record.get("Cwd"), str) and record.get("Cwd").strip()
+            else (rec_obj.get("cwd") if isinstance(rec_obj, dict) and isinstance(rec_obj.get("cwd"), str) and rec_obj.get("cwd").strip() else None)
+        )
+        return " " + lead_of.dead_lead_text(
+            repo, ident, state, inspect_fn, cwd=ref_cwd, owner_inspect=owner_insp, local_server_id=local_sid,
+        )
     except Exception:  # noqa: BLE001 - a hint must never change the refusal
         return ""
 

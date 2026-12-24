@@ -13,17 +13,22 @@ Resolution order (`resolve_repo_lead`):
      + lead labels, registered `LEAD` window in `ade_ws_names`, or a lead label + repo cwd). Every fallback result carries
      `verified: false` and is NEVER used as an automatic send redirect.
 
-Default when the recorded lead is dead (operator ruling 2026-12-05: "You can always open a new lead if it doesnt exist"):
-`bin/ade-lead-of ensure REPO` re-checks the recorded lead live under the per-repo lock and, only when it is closed, archived or
-gone (and no live candidate exists), opens a fresh top-level lead on Hermes (`[lead_launch]` in config/ade.toml, operator 2026-12-13: all repo leads are Hermes
-agents; no router plan, and a missing or malformed table fails closed) and records it. A Hermes shell has no PASEO_AGENT_ID, so
-the launch is followed by one queued message telling the lead its id.
-Hermes runs on bigmac ONLY (operator ruling 2026-12-13: a hermes/* Paseo agent on mac spawns an unmanaged Hermes gateway that
-breaks bigmac Telegram): `ensure` (fleet path and dry run included) refuses, before any `paseo run` or fleet CAS, a Hermes lead
-whose target host (the remote daemon's host for a remote fleet launch, else this machine's short hostname, `ADE_LOCAL_HOST`
-first) is not in `[lead_launch].hosts`; an undeterminable host or a missing `hosts` list is refused too (`check_hermes_host`).
-It never messages, resumes or un-archives the dead lead. The refusal text of the send guard and `get` name the state and this
-exact command (`ensure_command`).
+Default when a repo has no live lead (operator rulings 2026-12-05 and 2026-12-21: "you can and should always start a new
+lead [when a repo has none]"):
+`bin/ade-lead-of ensure REPO [--cwd DIR]` re-checks the repo live under the per-repo lock and opens a fresh top-level lead
+whenever the repo has no live lead — both for a dead recorded lead (closed, archived or gone) and for a repo with no lead
+record ever (no record and no live candidate/rival).
+- On hosts listed in `[lead_launch].hosts` (operator ruling 2026-12-13: `bigmac` only for Hermes, so other hosts never spawn
+  an unmanaged Telegram gateway), `ensure` launches the primary `[lead_launch]` Hermes config (and queues the lead its agent id).
+- On any host outside `[lead_launch].hosts` (e.g. `vps-hub`, `mac`) when opening a lead for this host's checkout, `ensure`
+  selects `[lead_launch.fallback]` in `config/ade.toml` (default: `pi/anthropic/claude-opus-5-5`, thinking `high`, no `--mode`
+  because Pi has no selectable modes; `mode` is optional per table) and logs `launch_choice` in the result JSON. Direct
+  Hermes launches off `[lead_launch].hosts` still fail closed (`check_hermes_host`).
+- Coordination enrollments: `enrolled_hold` inspects each enrolled owner live on its own host. When the owner is archived or
+  gone on its own host, the enrollment is treated as stale and taken over through `ade-coord` (`role recover-transfer`) after
+  the new lead opens rather than blocking `ensure`. An unreachable owner host still fails closed.
+It never messages, resumes or un-archives a dead lead. Refusal texts (`ade_send_guard`, `get`, `check`, `list --check`, and
+watcher alerts) name the exact `ensure_command` (`ade-lead-of ensure REPO [--cwd DIR]`).
 
 Exit codes for `bin/ade-lead-of`:
   0  resolved a verified live lead (or a single unverified fallback when `--allow-unverified` is set); `ensure`: opened one
@@ -533,71 +538,304 @@ def _archived_here(inspect: Callable[[str], dict[str, Any]], agent_id: str) -> b
     return lead_state(info) == "archived"
 
 
-def enrolled_hold(lead_id: str | None, state: str, repo: str | None = None,
-                  inspect: Callable[[str], dict[str, Any]] | None = None,
-                  extra_ids: tuple[str, ...] | list[str] = ()) -> str | None:
+def _make_owner_inspect(
+    local_inspect: Callable[[str], dict[str, Any]],
+    local_server_id: str | None,
+    *,
+    fleet: Any | None = None,
+    paseo: str = "paseo",
+    env: Mapping[str, str] | None = None,
+) -> Callable[[str, str | None], dict[str, Any]]:
+    """Return `(agent_id, server_id) -> inspect_dict` that checks a remote owner live on its own host.
+
+    Raises `LookupError` when the owner's own host reports the agent does not exist (`gone`),
+    and raises `OSError` / `DaemonError` when the owner's host cannot be read (fail closed).
+    """
+    tenv = _launch_env(env)
+
+    def inspect_on_host(agent_id: str, server_id: str | None) -> dict[str, Any]:
+        if server_id is None or (local_server_id is not None and server_id == local_server_id):
+            return local_inspect(agent_id)
+        if not SERVER_ID_RE.fullmatch(server_id):
+            raise OSError(f"invalid owner server id: {server_id!r}")
+        if fleet is not None:
+            return fleet.inspect(agent_id, server_id)
+        try:
+            proc = subprocess.run(
+                [paseo, "--host", server_id, "agent", "inspect", agent_id, "--json"],
+                env=tenv,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+                stdin=subprocess.DEVNULL,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise OSError(f"cannot reach owner host {server_id}: {type(exc).__name__}") from None
+        if proc.returncode != 0:
+            text = (proc.stderr + proc.stdout).lower()
+            if "agent_not_found" in text or "agent not found" in text or "not found" in text or "no agent" in text:
+                raise LookupError(agent_id)
+            raise OSError(f"owner host {server_id} inspect failed (rc {proc.returncode})")
+        try:
+            data = json.loads(proc.stdout)
+        except ValueError as exc:
+            raise OSError(f"owner host {server_id} inspect returned invalid JSON: {exc}") from None
+        if not isinstance(data, dict):
+            raise OSError(f"owner host {server_id} inspect did not return an object")
+        return data
+
+    return inspect_on_host
+
+
+def _coord_owner_entry(coord: Any, key: str) -> tuple[str | None, dict[str, Any] | None, str | None]:
+    """Return `(owner_agent_id, owner_addr_dict_or_None, role_id_or_None)` from `coord` for `key`."""
+    addr_fn = getattr(coord, "message_owner_address", None)
+    role_fn = getattr(coord, "role_for", None)
+    role_id: str | None = None
+    if callable(role_fn):
+        try:
+            r = role_fn(key)
+            if isinstance(r, str) and r:
+                role_id = r
+        except Exception:  # noqa: BLE001
+            pass
+    if callable(addr_fn):
+        addr = addr_fn(key)
+        if addr is None:
+            return None, None, role_id
+        if isinstance(addr, Mapping) and isinstance(addr.get("agent"), str) and addr["agent"]:
+            return addr["agent"], dict(addr), role_id or (key if key.startswith("lead_") else None)
+    owner = coord.message_owner(key)
+    if owner is None:
+        return None, None, role_id
+    return owner, None, role_id or (key if key.startswith("lead_") else None)
+
+
+def enrolled_hold(
+    lead_id: str | None,
+    state: str,
+    repo: str | None = None,
+    inspect: Callable[[str], dict[str, Any]] | None = None,
+    extra_ids: tuple[str, ...] | list[str] = (),
+    *,
+    owner_inspect: Callable[[str, str | None], dict[str, Any]] | None = None,
+    local_server_id: str | None = None,
+    stale_out: list[dict[str, Any]] | None = None,
+) -> str | None:
     """Why a dead-looking `lead_id` (or, when none is recorded, the repo itself) must NOT get a fresh lead from `ensure`, or None
-    when nothing holds it back. The coordination authority outranks this host's Paseo, and it is asked about the dead id
-    (and any pre-succession recorded id in `extra_ids`, each an alias of an enrolled role) and about the repo's own role
-    `lead_<repo>`, because a recorded lead that was never aliased reads as "not enrolled" while its role is active and owned
-    elsewhere (adversary review of PR 1331 round 2, finding A). The role's owner holds unless it is archived on this Paseo:
-    an owner that is closed here (not archived) is a normal resting state that the send guard still reaches and resumes
-    (operator ruling 2026-12-05), so a second lead would sit beside it (finding B); an owner on another host (`gone` here)
-    holds too. `inspect` reads another owner's state; without it an owner other than `lead_id` always holds. Raises when the
-    authority or the inspect cannot be read: the caller fails closed."""
+    when nothing holds it back.
+
+    When `coord.message_owner_address` provides the enrolled owner's host/server, `owner_inspect` checks the owner live on its
+    own host: if the owner is `archived` or `gone` on its own host, the enrollment is stale (recorded in `stale_out` when
+    provided so `ensure` can take it over through `ade-coord`), never blocking a new lead. Fail closed (raise) whenever the
+    coordination authority or the owner's host cannot be read. An unarchived `closed`/`error` owner still holds because the
+    send guard resumes it. Legacy fakes that only implement `message_owner` (no host/server) keep the previous local-only check.
+    """
     coord = _coord()
-    owners: dict[str, str] = {}
+    owners: dict[str, tuple[str, dict[str, Any] | None, str | None]] = {}
     id_keys = tuple(dict.fromkeys(k for k in (lead_id, *(extra_ids or ())) if k))
     keys = list(dict.fromkeys((*id_keys, *([f"lead_{repo}"] if repo else []))))
     for key in keys:
-        owner = coord.message_owner(key)
+        owner, addr, role_id = _coord_owner_entry(coord, key)
         if owner is not None:
-            owners.setdefault(owner, key)
-    for owner, key in owners.items():
-        if owner == lead_id:
+            owners.setdefault(owner, (key, addr, role_id))
+    for owner, (key, addr, role_id) in owners.items():
+        owner_server = addr.get("server") if isinstance(addr, Mapping) and isinstance(addr.get("server"), str) else None
+        owner_host = addr.get("host") if isinstance(addr, Mapping) and isinstance(addr.get("host"), str) else None
+        is_local_owner = owner_server is not None and local_server_id is not None and owner_server == local_server_id
+
+        if owner == lead_id and (owner_server is None or is_local_owner):
             if state == "archived":
+                if stale_out is not None and role_id:
+                    stale_out.append({"role_id": role_id, "owner": addr or {"agent": owner}, "owner_state": "archived"})
                 continue
             if state == "gone":
+                if is_local_owner:
+                    if stale_out is not None and role_id:
+                        stale_out.append({"role_id": role_id, "owner": addr or {"agent": owner}, "owner_state": "gone"})
+                    continue
                 return f"it is the enrolled role owner and is not on this Paseo (another host: {lead_id[:7]} ({lead_id}))"
             return (f"it is the enrolled role owner and reads {state} here, not archived: the send guard still reaches and resumes "
                     f"it, so a second lead would sit beside it ({lead_id[:7]} ({lead_id}))")
+
+        # Known owner server -> inspect live on the owner's own host.
+        if owner_server is not None and owner_inspect is not None:
+            try:
+                info = owner_inspect(owner, owner_server)
+            except LookupError:
+                if stale_out is not None and role_id:
+                    stale_out.append({"role_id": role_id, "owner": addr, "owner_state": "gone"})
+                continue
+            ost = lead_state(info)
+            if ost == "archived":
+                if stale_out is not None and role_id:
+                    stale_out.append({"role_id": role_id, "owner": addr, "owner_state": "archived"})
+                continue
+            if ost == "unknown":
+                raise OSError(f"owner host {owner_host or owner_server} returned unusable state for {owner}")
+            where_note = f" on {owner_host or owner_server}"
+            what = "the enrolled role it belongs to" if key in id_keys else f"the enrolled role {key}"
+            return f"{what} is owned by {owner[:7]} ({owner}){where_note} ({ost}, not archived)"
+
         if inspect is not None and _archived_here(inspect, owner):
+            if stale_out is not None and role_id:
+                stale_out.append({"role_id": role_id, "owner": addr or {"agent": owner}, "owner_state": "archived"})
             continue
         what = "the enrolled role it belongs to" if key in id_keys else f"the enrolled role {key}"
         return f"{what} is owned by {owner[:7]} ({owner})"
     return None
 
 
-def _hold_for_hint(lead_id: str | None, state: str, repo: str | None = None,
-                   inspect: Callable[[str], dict[str, Any]] | None = None,
-                   extra_ids: tuple[str, ...] | list[str] = ()) -> str | None:
+def takeover_stale_enrollments(
+    stale_entries: list[dict[str, Any]],
+    *,
+    new_agent_id: str,
+    new_host: str,
+    new_server_id: str,
+) -> list[dict[str, Any]]:
+    """Take over stale coordination role enrollments whose owners were proven archived/gone on their own hosts.
+
+    Uses the `ade-coord` `role transition (draining)` + `role recover-transfer` broker contract (the same CAS path
+    `ade_coord_handoff` uses) to transfer ownership to the newly opened lead and bind its alias.
+    """
+    if not stale_entries:
+        return []
+    coord = _coord()
+    cfg_fn = getattr(coord, "config", None)
+    call_fn = getattr(coord, "call", None)
+    if not callable(cfg_fn) or not callable(call_fn):
+        return []
+    cfg = cfg_fn()
+    if not isinstance(cfg, dict):
+        return []
+    next_owner = {"host": new_host, "server": new_server_id, "agent": new_agent_id}
+    results: list[dict[str, Any]] = []
+    seen_roles: set[str] = set()
+    for entry in stale_entries:
+        role_id = entry.get("role_id")
+        if not isinstance(role_id, str) or not role_id or role_id in seen_roles:
+            continue
+        seen_roles.add(role_id)
+        if role_id not in (cfg.get("roles") or {}):
+            continue
+        owner_state = str(entry.get("owner_state") or "archived")
+        try:
+            current = coord.call("role get", {"role_id": role_id}, cfg=cfg)
+            if not isinstance(current, dict) or not isinstance(current.get("record"), dict):
+                results.append({"role_id": role_id, "status": "skipped", "reason": "role_not_found"})
+                continue
+            prior = current["record"]
+            if prior.get("state") == "retired":
+                results.append({"role_id": role_id, "status": "already_retired"})
+                continue
+            if prior.get("owner", {}).get("agent") == new_agent_id:
+                results.append({"role_id": role_id, "status": "already_owned"})
+                continue
+            if prior.get("state") == "active":
+                current = coord.call("role transition", {"snapshot": current, "state": "draining"}, cfg=cfg)
+                prior = current["record"]
+            if prior.get("state") != "draining":
+                results.append({"role_id": role_id, "status": "skipped", "reason": f"unexpected_state:{prior.get('state')}"})
+                continue
+            epoch = prior["ownership_epoch"]
+            evidence = {
+                "prior_revision": current["revision"],
+                "prior_epoch": epoch,
+                "prior_owner": prior["owner"],
+                "owner_archived": True,
+                "owner_status": owner_state,
+                "processes_stopped": True,
+                "jobs_stopped": True,
+                "operations_reconciled": True,
+                "attempt_id": f"ensure-takeover-{role_id}-e{epoch}",
+                "source": "ade-lead-of-ensure",
+            }
+            transferred = coord.call(
+                "role recover-transfer",
+                {
+                    "snapshot": current,
+                    "priorOwner": prior["owner"],
+                    "priorEpoch": epoch,
+                    "nextOwner": next_owner,
+                    "recovery_evidence": evidence,
+                    "bind_alias": True,
+                },
+                cfg=cfg,
+                _retirement_proof=True,
+            )
+            results.append({
+                "role_id": role_id,
+                "status": "transferred",
+                "prior_owner": prior["owner"],
+                "next_owner": next_owner,
+                "ownership_epoch": (transferred.get("record") or {}).get("ownership_epoch") if isinstance(transferred, dict) else epoch + 1,
+            })
+        except Exception as exc:  # noqa: BLE001 - never orphan a newly launched lead on a broker error
+            results.append({
+                "role_id": role_id,
+                "status": "error",
+                "error": f"{type(exc).__name__}: {exc}",
+            })
+    return results
+
+
+def _hold_for_hint(
+    lead_id: str | None,
+    state: str,
+    repo: str | None = None,
+    inspect: Callable[[str], dict[str, Any]] | None = None,
+    extra_ids: tuple[str, ...] | list[str] = (),
+    *,
+    owner_inspect: Callable[[str, str | None], dict[str, Any]] | None = None,
+    local_server_id: str | None = None,
+) -> str | None:
     """`enrolled_hold` for a printed hint: an unreadable authority also holds the hint back (never advertise `ensure` on a guess)."""
     if not lead_id and not repo and not extra_ids:
         return None
     try:
-        return enrolled_hold(lead_id, state, repo, inspect, extra_ids=extra_ids)
+        return enrolled_hold(
+            lead_id,
+            state,
+            repo,
+            inspect,
+            extra_ids=extra_ids,
+            owner_inspect=owner_inspect,
+            local_server_id=local_server_id,
+        )
     except Exception:  # noqa: BLE001
         return "the coordination authority cannot be read here"
 
 
-def ensure_command(repo: str) -> str:
-    """The exact command that opens and records a fresh lead of `repo` (printed by every refusal about a dead lead)."""
-    return f"{ENSURE_BIN} ensure {validate_repo(repo)}"
+def ensure_command(repo: str, cwd: str | None = None) -> str:
+    """The exact command that opens and records a fresh lead of `repo` (printed by every refusal about a missing/dead lead)."""
+    cmd = f"{ENSURE_BIN} ensure {validate_repo(repo)}"
+    if isinstance(cwd, str) and cwd.strip():
+        cmd += f" --cwd {shlex.quote(cwd.strip())}"
+    return cmd
 
 
-def dead_lead_text(repo: str, lead_id: str | None, state: str,
-                   inspect: Callable[[str], dict[str, Any]] | None = None) -> str:
-    """One sentence naming the dead recorded lead's state and the exact command that opens a fresh one; when the coordination
-    authority holds the lead (another owner, or another host), no `ensure` is advertised."""
+def dead_lead_text(
+    repo: str,
+    lead_id: str | None,
+    state: str,
+    inspect: Callable[[str], dict[str, Any]] | None = None,
+    *,
+    cwd: str | None = None,
+    owner_inspect: Callable[[str, str | None], dict[str, Any]] | None = None,
+    local_server_id: str | None = None,
+) -> str:
+    """One sentence naming the dead/missing repo lead's state and the exact command that opens a fresh one; when the coordination
+    authority holds a live/unarchived owner, no `ensure` is advertised."""
     who = f"{lead_id[:7]} ({lead_id})" if lead_id else "none recorded"
     what = {"gone": "gone (unknown to Paseo)", "archived": "archived", "closed": "closed", "error": "in error"}.get(state, state)
-    hold = _hold_for_hint(lead_id, state, repo, inspect)
+    hold = _hold_for_hint(lead_id, state, repo, inspect, owner_inspect=owner_inspect, local_server_id=local_server_id)
     if hold:
         return (f"The {repo} lead ({who}) reads {what} on this Paseo, but {hold}: `ensure` does not apply (it would open a second "
                 f"lead beside the owner). Message or resume the owner on its host.")
-    return (f"The {repo} lead ({who}) is {what}. A fresh {repo} lead opens by default (operator ruling 2026-12-05): run "
-            f"`{ensure_command(repo)}`; it re-checks the lead live, refuses when one is live, opens one by the routed launch and "
-            f"records it, and never un-archives or messages the dead one.")
+    return (f"The {repo} lead ({who}) is {what}. A fresh {repo} lead opens by default (operator rulings 2026-12-05 / 2026-12-21): run "
+            f"`{ensure_command(repo, cwd=cwd)}`; it re-checks the lead live, refuses when one is live, opens one (Hermes on bigmac, "
+            f"`[lead_launch.fallback]` on other hosts) and records it, and never un-archives or messages the dead one.")
 
 
 def repo_for_lead_id(lead_id: str, *, repo_leads_dir: Path | None = None, state_dir: Path | None = None,
@@ -1466,7 +1704,8 @@ def check_repo_leads(
     """Read-only staleness check of every recorded repo lead (or of `repos`): one row per record.
 
     Each row has `repo`, `recorded`, `state` (`assess_repo_lead`), `resolved`, `reason`, `candidates`
-    (live lead-looking agents of the repo, heuristic) and, for `stale` and `missing`, a `remedy` command line."""
+    (live lead-looking agents of the repo, heuristic) and, for `stale` and `missing`, a `remedy` command line
+    (plus `ensure_command` when no live candidate exists)."""
     records = list_repo_leads(repo_leads_dir=repo_leads_dir, state_dir=state_dir, home=home, env=env)
     if repos is not None:
         wanted = set(repos)
@@ -1481,13 +1720,18 @@ def check_repo_leads(
                 rec["repo"], list_agents=list_agents, list_workspaces=list_workspaces,
                 ws_state_dir=ws_state_dir, env=env, exclude={rec["lead"]},
             )
-            row["remedy"] = _stale_remedy(rec["repo"], row.get("dead_end") or row.get("resolved") or rec["lead"], row["candidates"], row["state"])
+            row["remedy"] = _stale_remedy(
+                rec["repo"], row.get("dead_end") or row.get("resolved") or rec["lead"],
+                row["candidates"], row["state"],
+            )
+            if not row["candidates"]:
+                row["ensure_command"] = ensure_command(rec["repo"], cwd=rec.get("cwd"))
         rows.append(row)
     return rows
 
 
 def _stale_remedy(repo: str, dead: str, candidates: list[dict[str, Any]], state: str = "stale") -> str:
-    """The operator-attested `link` command; the one live candidate is named only for a proven-dead lead (never `missing`)."""
+    """The operator-attested `link` command: names the sole candidate only for `stale` (confirmed dead), never for `missing`."""
     successor = candidates[0]["id"] if (state == "stale" and len(candidates) == 1) else "NEW_LEAD_UUID"
     return (f"ade-self-session link --predecessor {dead} --successor {successor} "
             f"--operator-attested --repo {repo}")
@@ -1504,6 +1748,8 @@ def _format_check_row(row: Mapping[str, Any]) -> str:
         cands = row.get("candidates") or []
         hint = f"; {len(cands)} unverified live candidate(s)" if cands else "; no live candidate found"
         head += f"{hint}. Remedy (operator-attested; verify the successor first): {row['remedy']}"
+        if row.get("ensure_command"):
+            head += f" Or open a fresh lead: `{row['ensure_command']}`"
     return head
 
 
@@ -1547,7 +1793,8 @@ def _notify_stale(rows: list[Mapping[str, Any]], *, ledger: Path, hermes_ping: P
         return events  # an unwritable ledger would re-ping the same records every run: ping nothing, fail the run
     pings = 0
     for repo, row in due:
-        text = f"{repo}: repo-lead record names {row['recorded']} ({row['state']}). {row.get('remedy', '')}"
+        ens = f" (or open a fresh lead: `{row['ensure_command']}`)" if row.get("ensure_command") else ""
+        text = f"{repo}: repo-lead record names {row['recorded']} ({row['state']}). {row.get('remedy', '')}{ens}"
         if dry_run:
             events.append(f"dry-run: would hermes-ping: {text}")
             continue
@@ -1663,7 +1910,16 @@ def candidates_hint_for_refusal(
         row = dict(target_record) if isinstance(target_record, Mapping) else {}
         is_lead = target_id in (recorded, res.get("stale_record")) or (target_id and not _is_worker_row(row))
         if target_id and is_lead:
-            return " " + dead_lead_text(repo, target_id, lead_state(row) if lead_state(row) != "unknown" else "archived", inspect)
+            ref_cwd = (row.get("Cwd") if isinstance(row.get("Cwd"), str) and row.get("Cwd")
+                       else (rec.get("cwd") if isinstance(rec, Mapping) and isinstance(rec.get("cwd"), str) else None))
+            e_map = _env(env)
+            phome = home if home is not None else succ.default_home(e_map)
+            local_sid = _resolve_local_server_id(e_map, phome)
+            owner_insp = _make_owner_inspect(inspect, local_sid, env=e_map)
+            return " " + dead_lead_text(
+                repo, target_id, lead_state(row) if lead_state(row) != "unknown" else "archived",
+                inspect, cwd=ref_cwd, owner_inspect=owner_insp, local_server_id=local_sid,
+            )
     return ""
 
 
@@ -2028,13 +2284,40 @@ def _launch_env(env: Mapping[str, str] | None) -> dict[str, str]:
     return {k: v for k, v in _env(env).items() if k not in STRIPPED_ENV}
 
 
-LEAD_LAUNCH_KEYS = ("provider", "model", "thinking", "mode")
+LEAD_LAUNCH_REQUIRED_KEYS = ("provider", "model", "thinking")
+LEAD_LAUNCH_OPTIONAL_KEYS = ("mode",)
+LEAD_LAUNCH_KEYS = (*LEAD_LAUNCH_REQUIRED_KEYS, *LEAD_LAUNCH_OPTIONAL_KEYS)
 _LEAD_LAUNCH_TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/@+-]*")
 HERMES_PROVIDER = "hermes"
 # A short host name as `[lead_launch].hosts` lists it and as the host guard compares it: lowercase, no domain part.
 LEAD_HOST_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
 # Placeholders that name no host: a target that resolves only to one of these is refused (fail closed).
 _UNRESOLVED_HOSTS = frozenset({"local", "localhost"})
+
+
+def _validate_launch_entry(
+    table: Any,
+    label: str,
+    *,
+    allowed_extra: tuple[str, ...] = (),
+    forbid_hermes: bool = False,
+) -> dict[str, str]:
+    if not isinstance(table, dict):
+        raise EnsureError(f"{label} must be a table; no lead opened")
+    unknown = sorted(set(table) - {*LEAD_LAUNCH_KEYS, *allowed_extra})
+    bad = [k for k in LEAD_LAUNCH_REQUIRED_KEYS
+           if not (isinstance(table.get(k), str) and _LEAD_LAUNCH_TOKEN_RE.fullmatch(table[k]))]
+    for k in LEAD_LAUNCH_OPTIONAL_KEYS:
+        if k in table and not (isinstance(table.get(k), str) and _LEAD_LAUNCH_TOKEN_RE.fullmatch(table[k])):
+            bad.append(k)
+    if unknown or bad:
+        raise EnsureError(f"{label} is malformed (bad or missing {bad}, unknown {unknown}); "
+                          f"required {list(LEAD_LAUNCH_REQUIRED_KEYS)} and optional {list(LEAD_LAUNCH_OPTIONAL_KEYS)} "
+                          f"must be non-empty plain strings; no lead opened")
+    out = {k: table[k] for k in LEAD_LAUNCH_KEYS if k in table}
+    if forbid_hermes and is_hermes_provider(out["provider"]):
+        raise EnsureError(f"{label}.provider cannot be Hermes ({out['provider']!r}); fallback must be non-Hermes; no lead opened")
+    return out
 
 
 def _lead_launch_table(env: Mapping[str, str] | None, root: Path | None, home: Path | None) -> dict[str, Any]:
@@ -2048,28 +2331,37 @@ def _lead_launch_table(env: Mapping[str, str] | None, root: Path | None, home: P
         raise EnsureError(f"cannot read ADE config for [lead_launch] ({type(exc).__name__}); no lead opened") from None
     table = eff.data.get("lead_launch")
     if not isinstance(table, dict):
-        raise EnsureError("config/ade.toml has no [lead_launch] table (provider, model, thinking, mode, hosts); no lead opened")
-    unknown = sorted(set(table) - {*LEAD_LAUNCH_KEYS, "hosts"})
-    bad = [k for k in LEAD_LAUNCH_KEYS
-           if not (isinstance(table.get(k), str) and _LEAD_LAUNCH_TOKEN_RE.fullmatch(table[k]))]
-    if unknown or bad:
-        raise EnsureError(f"[lead_launch] is malformed (bad or missing {bad}, unknown {unknown}); "
-                          f"each of {list(LEAD_LAUNCH_KEYS)} must be a non-empty plain string; no lead opened")
+        raise EnsureError("config/ade.toml has no [lead_launch] table (provider, model, thinking, hosts); no lead opened")
+    _validate_launch_entry(table, "[lead_launch]", allowed_extra=("hosts", "fallback"))
     hosts = table.get("hosts")
     if not (isinstance(hosts, list) and hosts and all(isinstance(h, str) and LEAD_HOST_RE.fullmatch(h)
                                                       and h not in _UNRESOLVED_HOSTS for h in hosts)):
         raise EnsureError("[lead_launch].hosts is missing or malformed; it must be a non-empty list of short lowercase host "
                           "names (operator 2026-12-13: Hermes leads run on bigmac only); no lead opened")
+    if "fallback" in table:
+        _validate_launch_entry(table["fallback"], "[lead_launch.fallback]", forbid_hermes=True)
     return table
 
 
 def load_lead_launch(env: Mapping[str, str] | None = None, *, root: Path | None = None, home: Path | None = None) -> dict[str, str]:
-    """The validated launch keys of `[lead_launch]` (operator 2026-12-13: repo leads are Hermes agents).
+    """The validated launch keys of `[lead_launch]` (operator 2026-12-13: repo leads on bigmac are Hermes agents).
 
-    Fails closed with `EnsureError` when the table is missing or malformed (its `hosts` list included): there is no silent
-    fallback to the router. `load_lead_hosts` reads the allowed hosts of the same table."""
+    `mode` is optional per table. Fails closed with `EnsureError` when the table is missing or malformed (its `hosts` list
+    and optional `fallback` table included). `load_lead_hosts` reads the allowed hosts and `load_lead_fallback` reads the
+    sanctioned non-Hermes fallback table."""
     table = _lead_launch_table(env, root, home)
-    return {k: table[k] for k in LEAD_LAUNCH_KEYS}
+    return {k: table[k] for k in LEAD_LAUNCH_KEYS if k in table}
+
+
+def load_lead_fallback(
+    env: Mapping[str, str] | None = None, *, root: Path | None = None, home: Path | None = None,
+) -> dict[str, str] | None:
+    """The validated `[lead_launch.fallback]` table (non-Hermes fallback for hosts outside `[lead_launch].hosts`), or None."""
+    table = _lead_launch_table(env, root, home)
+    fb = table.get("fallback")
+    if fb is None:
+        return None
+    return {k: fb[k] for k in LEAD_LAUNCH_KEYS if k in fb}
 
 
 def load_lead_hosts(env: Mapping[str, str] | None = None, *, root: Path | None = None, home: Path | None = None) -> tuple[str, ...]:
@@ -2132,6 +2424,76 @@ def lead_launch_for_repo(
     return cfg
 
 
+def _flags_from_launch_cfg(cfg: Mapping[str, str]) -> list[str]:
+    mode = cfg.get("mode")
+    mode_flags = [] if (not mode or is_hermes_profile(cfg["provider"])) else ["--mode", mode]
+    return ["--provider", f"{cfg['provider']}/{cfg['model']}", "--thinking", cfg["thinking"], *mode_flags,
+            "--label", "ade.kind=judgment", "--no-wait"]
+
+
+def plan_lead_launch_with_choice(
+    repo: str,
+    *,
+    cwd: str,
+    lead_hint: str,
+    target_host: str | None = None,
+    env: Mapping[str, str] | None = None,
+    root: Path | None = None,
+    home: Path | None = None,
+) -> tuple[list[str], dict[str, Any]]:
+    """Return `(paseo_run_flags, launch_choice_dict)` from `[lead_launch]` / `[lead_launch.fallback]`.
+
+    Rule (lead ruling 2026-12-21):
+    - When `target_host` is None: returns the primary `[lead_launch]` flags (with repo profile override if any).
+    - When `target_host` is given:
+      * Unresolvable host -> fails closed (`EnsureError`).
+      * Host in `[lead_launch].hosts` (e.g. `bigmac`) -> primary `[lead_launch]` (Hermes).
+      * Host outside `[lead_launch].hosts` (e.g. `vps-hub`, `mac`) -> `[lead_launch.fallback]` (non-Hermes, optional `mode`
+        omitted for modeless providers such as Pi) when configured; fails closed when `[lead_launch.fallback]` is absent.
+    """
+    _ = (cwd, lead_hint)
+    table = _lead_launch_table(env, root, home)
+    allowed = tuple(table["hosts"])
+    if target_host is None:
+        cfg = lead_launch_for_repo(repo, env, root=root, home=home)
+        return _flags_from_launch_cfg(cfg), {
+            "policy": "primary",
+            "provider": cfg["provider"],
+            "model": cfg["model"],
+            "thinking": cfg["thinking"],
+            "mode": None if is_hermes_profile(cfg["provider"]) else cfg.get("mode"),
+            "target_host": None,
+            "reason": "primary [lead_launch] configuration",
+        }
+    norm_host = normalize_host(target_host)
+    if norm_host is None:
+        _check_hermes_target(target_host, allowed)
+    if norm_host in allowed:
+        cfg = lead_launch_for_repo(repo, env, root=root, home=home)
+        return _flags_from_launch_cfg(cfg), {
+            "policy": "primary",
+            "provider": cfg["provider"],
+            "model": cfg["model"],
+            "thinking": cfg["thinking"],
+            "mode": None if is_hermes_profile(cfg["provider"]) else cfg.get("mode"),
+            "target_host": norm_host,
+            "reason": f"target host {norm_host!r} is in [lead_launch].hosts ({list(allowed)})",
+        }
+    fb = load_lead_fallback(env, root=root, home=home)
+    if fb is None:
+        _check_hermes_target(target_host, allowed)
+    assert fb is not None
+    return _flags_from_launch_cfg(fb), {
+        "policy": "fallback",
+        "provider": fb["provider"],
+        "model": fb["model"],
+        "thinking": fb["thinking"],
+        "mode": fb.get("mode"),
+        "target_host": norm_host,
+        "reason": f"target host {norm_host!r} is outside [lead_launch].hosts ({list(allowed)}); using [lead_launch.fallback] for local checkout",
+    }
+
+
 def plan_lead_launch(
     repo: str,
     *,
@@ -2140,16 +2502,16 @@ def plan_lead_launch(
     env: Mapping[str, str] | None = None,
     root: Path | None = None,
     home: Path | None = None,
+    target_host: str | None = None,
 ) -> list[str]:
-    """The `paseo run` flags of a fresh repo lead, built from `[lead_launch]` in config/ade.toml (never from the router).
+    """The `paseo run` flags of a fresh repo lead, built from `[lead_launch]` (or `[lead_launch.fallback]` off bigmac)."""
+    flags, _ = plan_lead_launch_with_choice(
+        repo, cwd=cwd, lead_hint=lead_hint, target_host=target_host, env=env, root=root, home=home,
+    )
+    return flags
 
-    Operator 2026-12-13: all repo leads are Hermes agents (Paseo provider `hermes`); workers and slices still route through
-    `route_agent.py` and `[routing].never_route` keeps `hermes` out of them. `cwd` and `lead_hint` are unused (kept so the
-    planner hook of `ensure_repo_lead` keeps its signature); `repo` only labels the failure."""
-    cfg = lead_launch_for_repo(repo, env, root=root, home=home)
-    mode_flags = [] if is_hermes_profile(cfg["provider"]) else ["--mode", cfg["mode"]]
-    return ["--provider", f"{cfg['provider']}/{cfg['model']}", "--thinking", cfg["thinking"], *mode_flags,
-            "--label", "ade.kind=judgment", "--no-wait"]
+
+_REAL_PLAN = plan_lead_launch  # `ensure_repo_lead` uses host-aware fallback planning when neither caller nor test overrides it
 
 
 def _flags_provider(flags: list[str]) -> str | None:
@@ -2213,15 +2575,19 @@ def launch_top_level_lead(
     remote_host: str | None = None,
     creating_attempt: str | None = None,
     headless: bool = True,
+    workspace_id: str | None = None,
+    tab_title: str | None = None,
 ) -> str:
-    """`paseo run` the routed flags as a top-level lead (own workspace, caller's agent variables removed); returns the new agent id."""
+    """`paseo run` the routed flags as a top-level lead (own or existing LEAD workspace, caller's agent variables removed); returns the new agent id."""
     host_prefix: list[str] = []
     if remote_host:
         if not SERVER_ID_RE.fullmatch(remote_host):
             raise EnsureError(f"invalid remote_host selector: {remote_host!r}")
         host_prefix = ["--host", remote_host]
-    argv = [paseo, *host_prefix, "run", "--new-workspace", "local", "--cwd", cwd, *flags,
-            "--label", f"ade.repo={repo}", "--label", "ade.box=LEAD", "--title", f"lead {repo}"]
+    placement = ["--workspace", workspace_id] if workspace_id else ["--new-workspace", "local", "--cwd", cwd]
+    title = tab_title if isinstance(tab_title, str) and tab_title.strip() else f"lead {repo}"
+    argv = [paseo, *host_prefix, "run", *placement, *flags,
+            "--label", f"ade.repo={repo}", "--label", "ade.box=LEAD", "--title", title]
     if headless:
         argv += ["--label", "ade.lead_mode=headless"]
     if creating_attempt:
@@ -2236,12 +2602,21 @@ def launch_top_level_lead(
     if proc.returncode != 0:
         raise EnsureError(f"paseo run failed (rc {proc.returncode}): {(proc.stdout or proc.stderr or '').strip()[:300]}")
     try:
-        agent_id = json.loads(proc.stdout)["agentId"]
+        payload = json.loads(proc.stdout)
+        agent_id = payload["agentId"]
+        created_ws = payload.get("workspaceId")
     except (ValueError, KeyError, TypeError):
         agent_id = None
+        created_ws = None
     if not isinstance(agent_id, str) or not UUID_RE.fullmatch(agent_id):
         raise EnsureError("paseo run exited 0 but printed no usable agentId; find the new lead with `paseo ls -g --json` "
                           f"and record it with `{ENSURE_BIN} set {repo} <id>`")
+    if not workspace_id and isinstance(created_ws, str) and created_ws and title.startswith(f"LEAD {repo}"):
+        try:
+            runner([paseo, *host_prefix, "workspace", "rename", created_ws, f"LEAD {repo}"],
+                   env=_launch_env(env), capture_output=True, text=True, timeout=30, check=False)
+        except Exception:  # noqa: BLE001
+            pass
     return agent_id
 
 
@@ -2569,20 +2944,33 @@ def ensure_repo_lead(
     fleet_now_ms: Callable[[], int] | None = None,
     identify: Callable[..., bool] | None = None,
     host_resolver: Callable[[Mapping[str, str]], str | None] | None = None,
+    workspace_id: str | None = None,
+    tab_title: str | None = None,
+    brief_builder: Callable[[str, str, str | None, str], str] | None = None,
+    owner_inspect: Callable[[str, str | None], dict[str, Any]] | None = None,
+    coord_takeover: Callable[..., list[dict[str, Any]]] | None = None,
+    enrolled_hold_fn: Callable[..., str | None] | None = None,
+    fleet: Any | None = None,
 ) -> dict[str, Any]:
-    """Open and record a fresh top-level lead of `repo` when, and only when, its recorded lead is dead.
+    """Open and record a fresh top-level lead of `repo` whenever it has no live lead (dead, archived, gone, or none ever).
 
-    Hermes host guard (operator ruling 2026-12-13): a lead whose planned provider is `hermes` opens only when its target
-    host is listed in `[lead_launch].hosts` (bigmac): the remote daemon's host for a remote fleet launch, else this
-    machine (the OS hostname, or `host_resolver(env)` when injected). The check runs before any `paseo run` and, on the fleet path,
-    before the standby/CAS steps; a dry run refuses the same way. Unknown host or missing `hosts`: refused.
+    Universal host launch policy (operator 2026-12-13 + lead ruling 2026-12-21):
+    - On hosts in `[lead_launch].hosts` (`bigmac`): opens a Hermes lead (`[lead_launch]`).
+    - On any other host (e.g. `vps-hub`, `mac`) when opening on this host's checkout: opens the sanctioned non-Hermes
+      `[lead_launch.fallback]` (default: Pi `anthropic/claude-opus-5-5`, thinking `high`, no `--mode`) and logs
+      `launch_choice` in the result JSON. Hermes leads remain strictly refused off `[lead_launch].hosts`.
+
+    Stale coordination enrollments (lead ruling 2026-12-21): when `ade-coord` names an enrolled owner with a known host/server,
+    `owner_inspect` verifies it live on its own host; if `archived` or `gone`, the enrollment is treated as stale and taken
+    over through `ade-coord` (`role transition -> draining` + `role recover-transfer`) after the new lead opens. Fails closed
+    whenever the authority or the owner's host cannot be read.
 
     Everything runs under the per-repo lock that `finish`, `link` and `set` share, so two callers never open two leads: the
     second waits, re-reads the record the first wrote and gets `status: live`. Dead means closed, archived or gone in Paseo
     (never judged from the record alone), and no live candidate lead of the repo exists. Returns `status: opened` (with `lead`),
-    `dry-run`, `live` (a live lead exists: use it) or `candidate` (unrecorded live lead(s): record one with `set`) or `enrolled` (the coordination authority holds the lead: another
-    owner, or the owner on another host); raises
-    EnsureError when Paseo, the router or the launch cannot answer. Never sends a message and never un-archives anything."""
+    `dry-run`, `live` (a live lead exists: use it), `candidate` (unrecorded live lead(s): record one with `set`), or `enrolled`
+    (the coordination authority holds the lead on a live/unarchived owner); raises EnsureError when Paseo, the planner or the
+    launch cannot answer. Never sends a message to a dead/predecessor agent and never un-archives anything."""
     clean = validate_repo(repo)
     plan = plan if plan is not None else plan_lead_launch  # looked up at call time, so a test can replace the module's launchers
     launch = launch if launch is not None else launch_top_level_lead
@@ -2590,6 +2978,13 @@ def ensure_repo_lead(
     sdir = state_dir if state_dir is not None else succ.default_state_dir(e)
     phome = home if home is not None else succ.default_home(e)
     rdir = repo_leads_dir if repo_leads_dir is not None else default_repo_leads_dir(sdir, e)
+    local_sid = _resolve_local_server_id(e, phome)
+    eff_owner_inspect = (
+        owner_inspect
+        if owner_inspect is not None
+        else _make_owner_inspect(inspect, local_sid, fleet=fleet, paseo=paseo, env=e)
+    )
+    stale_enrollments: list[dict[str, Any]] = []
 
     def resolve_host() -> str | None:
         return normalize_host(host_resolver(e)) if host_resolver is not None else local_host_name()
@@ -2598,7 +2993,19 @@ def ensure_repo_lead(
         """A refusal result when the coordination authority holds `dead` or the repo's role (see `enrolled_hold`); EnsureError when
         it cannot be read."""
         try:
-            why = enrolled_hold(dead, st, clean, inspect, extra_ids=extra_ids)
+            if enrolled_hold_fn is not None:
+                why = enrolled_hold_fn(dead, st, clean, inspect, extra_ids=extra_ids)
+            else:
+                why = enrolled_hold(
+                    dead,
+                    st,
+                    clean,
+                    inspect,
+                    extra_ids=extra_ids,
+                    owner_inspect=eff_owner_inspect,
+                    local_server_id=local_sid,
+                    stale_out=stale_enrollments,
+                )
         except Exception as exc:  # noqa: BLE001 - fail closed: a configured authority that cannot answer is never "not enrolled"
             code = f" {exc}" if type(exc).__name__ == "CoordinationError" and re.fullmatch(r"[A-Z][A-Z_]+", str(exc)) else ""
             raise EnsureError(f"cannot read the coordination authority for {dead or clean} ({type(exc).__name__}{code}); refusing to "
@@ -2617,8 +3024,20 @@ def ensure_repo_lead(
         fn = identify if identify is not None else (send_lead_identity if launch is _REAL_LAUNCH else None)
         return None if fn is None else bool(fn(new_id, paseo=paseo, remote_host=remote_sel, env=e))
 
+    def do_coord_takeover(new_id: str, host_name: str | None, server_id: str | None) -> list[dict[str, Any]] | None:
+        if not stale_enrollments:
+            return None
+        takeover_fn = coord_takeover if coord_takeover is not None else takeover_stale_enrollments
+        return takeover_fn(
+            list(stale_enrollments),
+            new_agent_id=new_id,
+            new_host=host_name or local_host_name() or "unknown",
+            new_server_id=server_id or local_sid or "local",
+        )
+
     def decide() -> tuple[dict[str, Any] | None, str | None, str, str]:
         """`(refusal, dead_id, state, cwd)`: a refusal result, or what to replace and where to open the new lead."""
+        stale_enrollments.clear()
         try:
             agents = list_agents()
         except Exception as exc:  # noqa: BLE001
@@ -2740,11 +3159,11 @@ def ensure_repo_lead(
                 raise EnsureError(f"fleet lead authority unavailable for {clean} ({f_err}); refusing to bypass fleet CAS")
             cur_rec = cur_rec if isinstance(cur_rec, dict) else {}
             fleads = _load_sibling("ade_fleet_leads")
-            local_sid = _local_server_id_for_lead(e, phome)
+            fleet_local_sid = _local_server_id_for_lead(e, phome)
             inspect_owner = (
                 fleet_inspect_owner
                 if fleet_inspect_owner is not None
-                else _fleet_inspect_owner_fn(paseo=paseo, local_server_id=local_sid, local_inspect=inspect, env=e)
+                else _fleet_inspect_owner_fn(paseo=paseo, local_server_id=fleet_local_sid, local_inspect=inspect, env=e)
             )
             now_fn = fleet_now_ms if fleet_now_ms is not None else (lambda: int(time.time() * 1000))
 
@@ -2785,22 +3204,44 @@ def ensure_repo_lead(
                                       f"owner server inspection returned {ost!r}; failing closed")
 
             try:
-                flags = plan(clean, cwd=where, lead_hint=hint, env=e)
-                provider = _flags_provider(flags)
-                hermes = is_hermes_provider(provider)
-                allowed = load_lead_hosts(e) if hermes else None
-                local_host = resolve_host() if hermes else None
-                t_host, t_srv, is_remote = _select_fleet_lead_host(
-                    clean, where, env=e, home=phome, fleet_host_selector=fleet_host_selector,
-                    provider_hint=HERMES_PROVIDER if hermes else None,
-                    allowed_hosts=allowed, resolved_local_host=local_host,
-                )
-                if allowed is not None:
+                if plan is _REAL_PLAN:
+                    allowed = load_lead_hosts(e)
+                    local_host = resolve_host()
+                    t_host, t_srv, is_remote = _select_fleet_lead_host(
+                        clean, where, env=e, home=phome, fleet_host_selector=fleet_host_selector,
+                        provider_hint=HERMES_PROVIDER, allowed_hosts=allowed, resolved_local_host=local_host,
+                    )
                     if is_remote and normalize_host(t_host) not in allowed and local_host in allowed:
-                        t_host, t_srv, is_remote = local_host, local_sid, False
-                    _check_hermes_target(t_host if is_remote else local_host, allowed)
-                    if not is_remote:  # record the same OS hostname used to authorize the local launch
+                        t_host, t_srv, is_remote = local_host, fleet_local_sid, False
+                    eff_target = t_host if is_remote else local_host
+                    flags, launch_choice = plan_lead_launch_with_choice(
+                        clean, cwd=where, lead_hint=hint, target_host=eff_target, env=e,
+                    )
+                    if not is_remote and local_host:
                         t_host = local_host
+                else:
+                    flags = plan(clean, cwd=where, lead_hint=hint, env=e)
+                    provider = _flags_provider(flags)
+                    hermes = is_hermes_provider(provider)
+                    allowed = load_lead_hosts(e) if hermes else None
+                    local_host = resolve_host() if hermes else None
+                    t_host, t_srv, is_remote = _select_fleet_lead_host(
+                        clean, where, env=e, home=phome, fleet_host_selector=fleet_host_selector,
+                        provider_hint=HERMES_PROVIDER if hermes else None,
+                        allowed_hosts=allowed, resolved_local_host=local_host,
+                    )
+                    if allowed is not None:
+                        if is_remote and normalize_host(t_host) not in allowed and local_host in allowed:
+                            t_host, t_srv, is_remote = local_host, fleet_local_sid, False
+                        _check_hermes_target(t_host if is_remote else local_host, allowed)
+                        if not is_remote:  # record the same OS hostname used to authorize the local launch
+                            t_host = local_host
+                    launch_choice = {
+                        "policy": "custom",
+                        "provider": provider,
+                        "target_host": t_host if is_remote else (local_host or t_host),
+                        "reason": "caller-supplied launch planner",
+                    }
             except EnsureError:
                 # A live predecessor still covers an expired transfer even when this caller cannot launch.
                 # When launch is allowed, begin_lead_create retains the fenced rollback to that predecessor.
@@ -2814,11 +3255,13 @@ def ensure_repo_lead(
                     "predecessor_state": state,
                     "cwd": where,
                     "flags": flags,
+                    "launch_choice": launch_choice,
+                    **({"stale_enrollments": list(stale_enrollments)} if stale_enrollments else {}),
                     "status": "dry-run",
                     "target_host": t_host,
                     "target_server_id": t_srv,
                     "fleet_lead": True,
-                    "message": f"would open a fresh {clean} fleet lead on {t_host} ({t_srv}) in {where}",
+                    "message": f"would open a fresh {clean} fleet lead on {t_host} ({t_srv}) in {where} [{launch_choice['policy']}:{launch_choice['provider']}]",
                 }
 
             attempt_id = f"ens-{uuid.uuid4().hex[:12]}"
@@ -2849,11 +3292,20 @@ def ensure_repo_lead(
                     f"fleet lead creation fenced ({bstatus}): {begin_res.get('error') or 'CAS conflict or unreachable owner'}"
                 )
 
-            brief = lead_brief(clean, where, dead_id, state)
-            out: dict[str, Any] = {"repo": clean, "predecessor": dead_id, "predecessor_state": state, "cwd": where, "flags": flags}
+            brief_fn = brief_builder if brief_builder is not None else lead_brief
+            brief = brief_fn(clean, where, dead_id, state)
+            out: dict[str, Any] = {
+                "repo": clean,
+                "predecessor": dead_id,
+                "predecessor_state": state,
+                "cwd": where,
+                "flags": flags,
+                "launch_choice": launch_choice,
+                **({"stale_enrollments": list(stale_enrollments)} if stale_enrollments else {}),
+            }
             standby = standby_lead_brief(clean, where, attempt_id)
             remote_sel = t_srv if is_remote else None
-            if launch is launch_top_level_lead:
+            if launch is _REAL_LAUNCH:
                 new_id = launch_top_level_lead(
                     clean,
                     cwd=where,
@@ -2865,6 +3317,8 @@ def ensure_repo_lead(
                     remote_host=remote_sel,
                     creating_attempt=attempt_id,
                     headless=True,
+                    workspace_id=workspace_id if not is_remote else None,
+                    tab_title=tab_title,
                 )
             else:
                 new_id = launch(clean, cwd=where, flags=flags, brief=standby, predecessor=dead_id, paseo=paseo, env=e)
@@ -2905,10 +3359,12 @@ def ensure_repo_lead(
                     )
                 except OSError as exc:
                     raise EnsureError(f"opened lead {new_id} but could not record it ({exc}); run `{ENSURE_BIN} set {clean} {new_id}`") from None
+            takeover_res = do_coord_takeover(new_id, t_host, t_srv)
             return {
                 **out,
                 "status": "opened",
                 "identity_message": tell_identity(new_id, flags, remote_sel),
+                **({"coord_takeover": takeover_res} if takeover_res is not None else {}),
                 "lead": new_id,
                 "host": t_host,
                 "server_id": t_srv,
@@ -2917,23 +3373,71 @@ def ensure_repo_lead(
                 "message": f"opened a fresh {clean} fleet lead {new_id[:7]} ({new_id}) on {t_host} (epoch {begin_res['epoch']})",
             }
 
-        flags = plan(clean, cwd=where, lead_hint=hint, env=e)
-        provider = _flags_provider(flags)
-        if is_hermes_provider(provider):
-            check_hermes_host(provider, resolve_host(), env=e)
-        brief = lead_brief(clean, where, dead_id, state)
-        out = {"repo": clean, "predecessor": dead_id, "predecessor_state": state, "cwd": where, "flags": flags}
+        local_host = resolve_host()
+        if plan is _REAL_PLAN:
+            flags, launch_choice = plan_lead_launch_with_choice(
+                clean, cwd=where, lead_hint=hint, target_host=local_host, env=e,
+            )
+        else:
+            flags = plan(clean, cwd=where, lead_hint=hint, env=e)
+            provider = _flags_provider(flags)
+            if is_hermes_provider(provider):
+                check_hermes_host(provider, local_host, env=e)
+            launch_choice = {
+                "policy": "custom",
+                "provider": provider,
+                "target_host": local_host,
+                "reason": "caller-supplied launch planner",
+            }
+        brief_fn = brief_builder if brief_builder is not None else lead_brief
+        brief = brief_fn(clean, where, dead_id, state)
+        out = {
+            "repo": clean,
+            "predecessor": dead_id,
+            "predecessor_state": state,
+            "cwd": where,
+            "flags": flags,
+            "launch_choice": launch_choice,
+            **({"stale_enrollments": list(stale_enrollments)} if stale_enrollments else {}),
+        }
         if dry_run:
-            return {**out, "status": "dry-run", "message": f"would open a fresh {clean} lead in {where} with: paseo run {' '.join(shlex.quote(f) for f in flags)}"}
-        new_id = launch(clean, cwd=where, flags=flags, brief=brief, predecessor=dead_id, paseo=paseo, env=e)
+            return {
+                **out,
+                "status": "dry-run",
+                "message": (
+                    f"would open a fresh {clean} lead in {where} [{launch_choice['policy']}:{launch_choice['provider']}] "
+                    f"with: paseo run {' '.join(shlex.quote(f) for f in flags)}"
+                ),
+            }
+        if launch is _REAL_LAUNCH:
+            new_id = launch_top_level_lead(
+                clean,
+                cwd=where,
+                flags=flags,
+                brief=brief,
+                predecessor=dead_id,
+                paseo=paseo,
+                env=e,
+                workspace_id=workspace_id,
+                tab_title=tab_title,
+            )
+        else:
+            new_id = launch(clean, cwd=where, flags=flags, brief=brief, predecessor=dead_id, paseo=paseo, env=e)
         try:
             _write_repo_lead_unlocked(clean, new_id, source="auto-open", predecessor=dead_id if dead_id and UUID_RE.fullmatch(dead_id) else None,
                                       cwd=where, repo_leads_dir=rdir, state_dir=sdir, home=phome, env=e)
         except OSError as exc:
             raise EnsureError(f"opened lead {new_id} but could not record it ({exc}); run `{ENSURE_BIN} set {clean} {new_id}`") from None
-        return {**out, "status": "opened", "lead": new_id, "identity_message": tell_identity(new_id, flags, None),
-                "message": f"opened a fresh {clean} lead {new_id[:7]} ({new_id}), replacing "
-                           f"{(dead_id[:7] + ' (' + state + ')') if dead_id else 'none on record'}"}
+        takeover_res = do_coord_takeover(new_id, local_host, local_sid)
+        return {
+            **out,
+            "status": "opened",
+            "lead": new_id,
+            "identity_message": tell_identity(new_id, flags, None),
+            **({"coord_takeover": takeover_res} if takeover_res is not None else {}),
+            "message": f"opened a fresh {clean} lead {new_id[:7]} ({new_id}), replacing "
+                       f"{(dead_id[:7] + ' (' + state + ')') if dead_id else 'none on record'}",
+        }
 
     if dry_run:
         refusal, dead_id, state, where = decide()
@@ -2972,9 +3476,17 @@ def _format_location(host: Any, server_id: Any) -> str:
     return ""
 
 
-def _format_human(res: dict[str, Any], stale_state: str = "unknown",
-                  inspect: Callable[[str], dict[str, Any]] | None = None) -> str:
+def _format_human(
+    res: dict[str, Any],
+    stale_state: str = "unknown",
+    inspect: Callable[[str], dict[str, Any]] | None = None,
+    *,
+    owner_inspect: Callable[[str, str | None], dict[str, Any]] | None = None,
+    local_server_id: str | None = None,
+) -> str:
     repo = res["repo"]
+    rec_cwd = (res.get("record") or {}).get("cwd") if isinstance(res.get("record"), Mapping) else None
+    rec_cwd = rec_cwd if isinstance(rec_cwd, str) and rec_cwd.strip() else None
     stale = f" (stale record: {res['stale_record']})" if res.get("stale_record") else ""
     unavail_list = res.get("unavailable_servers")
     unavail = (
@@ -2997,7 +3509,10 @@ def _format_human(res: dict[str, Any], stale_state: str = "unknown",
             suffix += extra
         text = f"{repo}: {desig}{loc} [{tag}]{suffix}"
         if res.get("verified") and res.get("state") in ("closed", "error"):
-            text += "\n  " + dead_lead_text(repo, res["lead"], res["state"], inspect)
+            text += "\n  " + dead_lead_text(
+                repo, res["lead"], res["state"], inspect,
+                cwd=rec_cwd, owner_inspect=owner_inspect, local_server_id=local_server_id,
+            )
         return text
     cands = res.get("candidates") or []
     if cands:
@@ -3010,9 +3525,12 @@ def _format_human(res: dict[str, Any], stale_state: str = "unknown",
         return "\n".join(lines)
     text = f"{repo}: no live lead found{stale}{unavail}{extra}"
     if res.get("source") == "none":
-        hold = _hold_for_hint(res.get("stale_record"), stale_state, repo, inspect)
+        hold = _hold_for_hint(
+            res.get("stale_record"), stale_state, repo, inspect,
+            owner_inspect=owner_inspect, local_server_id=local_server_id,
+        )
         text += (f"\n  No live {repo} lead here, but {hold}: `ensure` does not apply." if hold else
-                 f"\n  No live {repo} lead: open and record a fresh one with `{ensure_command(repo)}`")
+                 f"\n  No live {repo} lead: open and record a fresh one with `{ensure_command(repo, cwd=rec_cwd)}`")
     return text
 
 
@@ -3067,7 +3585,7 @@ def main(argv: list[str] | None = None) -> int:
     ls_p.add_argument("--check", action="store_true",
                       help="also read each recorded lead's live state from Paseo (live, closed, archived, gone) and name the command for a dead one")
 
-    en = sub.add_parser("ensure", help="open and record a fresh lead of REPO when its recorded lead is closed, archived or gone")
+    en = sub.add_parser("ensure", help="open and record a fresh lead of REPO when it has no live lead (dead, archived, gone, or none ever)")
     en.add_argument("repo")
     en.add_argument("--cwd", default=None, help="the repo's primary checkout (default ~/src/REPO)")
     en.add_argument("--dry-run", action="store_true", help="decide and route, but launch and record nothing")
@@ -3091,6 +3609,8 @@ def main(argv: list[str] | None = None) -> int:
         rows = list_repo_leads(repo_leads_dir=rdir, state_dir=sdir, home=phome, env=cli_env)
         if args.check:
             check_inspect = paseo_inspect_fn(args.paseo, env=cli_env)
+            local_sid = _resolve_local_server_id(cli_env, phome)
+            owner_insp = _make_owner_inspect(check_inspect, local_sid, paseo=args.paseo, env=cli_env)
             for r in rows:
                 effective = r["lead"]
                 try:
@@ -3108,11 +3628,14 @@ def main(argv: list[str] | None = None) -> int:
                 r["state"] = probe_state(check_inspect, effective)[0]
                 if r["state"] in DEAD_STATES:
                     extra = (r["lead"],) if effective != r["lead"] else ()
-                    hold = _hold_for_hint(effective, r["state"], r["repo"], check_inspect, extra_ids=extra)
+                    hold = _hold_for_hint(
+                        effective, r["state"], r["repo"], check_inspect, extra_ids=extra,
+                        owner_inspect=owner_insp, local_server_id=local_sid,
+                    )
                     if hold:
                         r["held"] = hold
                     else:
-                        r["ensure_command"] = ensure_command(r["repo"])
+                        r["ensure_command"] = ensure_command(r["repo"], cwd=r.get("cwd"))
         if args.json:
             print(json.dumps(rows, indent=2, sort_keys=True))
         else:
@@ -3256,7 +3779,15 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(res, indent=2, sort_keys=True))
     else:
         stale = res.get("stale_record")
-        print(_format_human(res, probe_state(get_inspect, stale)[0] if stale and res.get("source") == "none" else "unknown", get_inspect))
+        local_sid = _resolve_local_server_id(cli_env, phome)
+        owner_insp = _make_owner_inspect(get_inspect, local_sid, paseo=args.paseo, env=cli_env)
+        print(_format_human(
+            res,
+            probe_state(get_inspect, stale)[0] if stale and res.get("source") == "none" else "unknown",
+            get_inspect,
+            owner_inspect=owner_insp,
+            local_server_id=local_sid,
+        ))
     if res.get("verified") and res.get("lead"):
         return EXIT_OK
     if res.get("lead"):

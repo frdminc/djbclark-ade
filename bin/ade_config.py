@@ -75,7 +75,7 @@ KNOWN_TOP_LEVEL: frozenset[str] = frozenset({
     *ROUTING_DOMAIN_KEYS,
     "gates",
     "model_tiers",
-    "install", "keys", "context_budget", "messaging",
+    "install", "keys", "context_budget", "messaging", "watch",
 })
 
 

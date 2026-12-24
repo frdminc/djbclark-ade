@@ -79,8 +79,10 @@ provisioned, `ADE_CLIP_V1` is provisioned (`broker provision-clip`), and `mac_cl
 [`launchd/com.djbclark.ade-agent-sweep.plist`](../launchd/com.djbclark.ade-agent-sweep.plist)
 uses `ade-job-run` and `StartInterval=300` to run [`bin/ade-agent-sweep`](../bin/ade-agent-sweep).
 Each tick runs `ade-supervisor-scan`, `ade-progress scan --yes`,
-`ade-subagent-stalls --notify`, and `ade-lead-of check --notify` (a stale repo-lead record with a live lead the
-record does not name, one `hermes-ping` per record, never an idle repo or an unresolvable lead; [self-session C0c](self-session.md)) in that order. Each step gets up to 180 seconds.
+`ade-subagent-stalls --notify`, `ade-lead-of check --notify` (a stale repo-lead record with a live lead the
+record does not name, one `hermes-ping` per record, never an idle repo or an unresolvable lead; [self-session C0c](self-session.md)),
+`ade-watch-over-context` (detect live Paseo agents over context across reachable hosts and act by role under `[watch.over_context]`; [context-hygiene §6a](context-hygiene.md#6a-standing-watcher-over-context-detector-binade-watch-over-context-2026-12-21-issue-1842-item-3)), and
+`ade-watch-ensure-leads` (open a judgment-routed top-level `LEAD <repo>` for any repo with live work and no live LEAD, respecting mid-handoff records, per-repo locks, and the Dann boundary under `[watch.ensure_leads]`; [skills/watch/SKILL.md](../skills/watch/SKILL.md)) in that order. Each step gets up to 180 seconds.
 A failed, unstartable, or timed-out step is logged, and the sweep continues. A nonzero
 child exit makes the sweep exit 1, including the stalls scanner's exit 1 when stalls exist.
 Each monitor keeps its existing state. The sweep defaults `ADE_PASEO_CACHE_TTL` to `10` for

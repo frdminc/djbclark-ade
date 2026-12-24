@@ -388,9 +388,9 @@ any other provider id (ACP-backed such as copilot, cursor, hermes, cline, grok; 
    log are ex-leads, unaccepted successors and workers). Before sending, `paseo agent inspect <id> --json` must read
    `Archived: false`; `Archived: true` means stop and look up the successor. If no record links further, `bin/ade_send_guard.py`
    refuses and appends any recorded live lead or unverified live candidate leads for the repo to its refusal message (never
-   auto-redirecting); when the repo's lead is closed, archived or gone and no live candidate exists, the refusal prints the
-   state and `~/src/djbclark-ade/bin/ade-lead-of ensure REPO`, which opens and records a fresh top-level lead by default
-   (operator, 2026-12-05; refuses while a lead is live; docs/archived-send-guard.md); verify the candidate or ask the operator, and after a hand-replaced lead run
+   auto-redirecting); when the repo has no live lead (dead, closed, archived, gone, or none ever) and no live candidate exists, the refusal prints the
+   state and `~/src/djbclark-ade/bin/ade-lead-of ensure REPO [--cwd DIR]`, which opens and records a fresh top-level lead by default
+   (operator, 2026-12-05; universal across all hosts via `[lead_launch.fallback]` off `bigmac` and stale remote enrollment takeover via `ade-coord`, lead ruling 2026-12-21; refuses while a lead is live; docs/archived-send-guard.md); verify the candidate or ask the operator, and after a hand-replaced lead run
    `bin/ade-self-session link --predecessor OLD_UUID --successor NEW_UUID --operator-attested` so future sends redirect
    automatically. Plain `paseo send` does not refuse an
    archived agent (the PATH shim and the hook do, docs/archived-send-guard.md; a lead's own archived worker is the one case they let through, ruling 2026-11-21): a message un-archives it, and the resurrected ex-lead then competes with its successor (2026-11-14:
