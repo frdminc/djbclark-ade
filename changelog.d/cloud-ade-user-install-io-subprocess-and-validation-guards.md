@@ -1,0 +1,5 @@
+### Security
+
+- `bin/ade_user_install.py` hardened file I/O with bounded `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` regular-file reads and `dir_fd` `O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC` atomic writes with `fchmod`, file and directory `fsync`, `os.replace`, and temp cleanup on error (#1928)
+- `bin/ade_user_install.py` hardened atomic symlink replacement, archive extraction (eliminating `extractall` and rejecting traversal, symlinks/hardlinks/devices/FIFOs, backslashes, unsafe characters, negative sizes, and member/byte limits), HTTPS-only redirects with bounded downloads, strict JSON parsing (rejecting `NaN`/`Infinity`, huge ints, duplicate keys, unsafe keys, and excessive nesting depth), `HOME`/path/tilde/version/slug validation, and `KeyboardInterrupt` exit 130 (#1928)
+- `bin/ade_user_install.py` hardened subprocess execution with `stdin=DEVNULL`, finite timeouts, bounded non-blocking pipe capture, process-group reaping, and sanitized diagnostics via a linear O(N) idempotent `sanitize_diagnostic()` helper (#1928)

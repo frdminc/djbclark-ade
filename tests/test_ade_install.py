@@ -2406,3 +2406,660 @@ def test_progress_integration_observes_daemon_selected_skill(tmp_path, monkeypat
     assert skill.id == "ade-paseo-progress"
     assert command.id == "paseo-progress"
     assert canonical.read_text() == canonical_text
+
+
+def _aui_join(*parts: str) -> str:
+    return "".join(parts)
+
+
+def test_aui_read_regular_bytes_guards(tmp_path):
+    import os
+
+    reg = tmp_path / "ok.txt"
+    reg.write_bytes(b"hello")
+    assert aui._read_regular_bytes(reg, max_bytes=16, label="test file") == b"hello"
+
+    with pytest.raises(aui.UserInstallError, match="exceeds"):
+        aui._read_regular_bytes(reg, max_bytes=4, label="test file")
+
+    link = tmp_path / "link.txt"
+    link.symlink_to(reg)
+    with pytest.raises(aui.UserInstallError, match="symlink"):
+        aui._read_regular_bytes(link, max_bytes=16, label="test file")
+
+    with pytest.raises(aui.UserInstallError, match="regular file"):
+        aui._read_regular_bytes(tmp_path, max_bytes=16, label="test dir")
+
+    fifo = tmp_path / "pipe"
+    if hasattr(os, "mkfifo"):
+        os.mkfifo(fifo)
+        with pytest.raises(aui.UserInstallError, match="regular file"):
+            aui._read_regular_bytes(fifo, max_bytes=16, label="test fifo")
+
+    for bad in ("a\x00b", "a\x1fb", "a\u202eb", "../escape", "-flag", ""):
+        with pytest.raises(aui.UserInstallError):
+            aui._read_regular_bytes(bad, max_bytes=16, label="bad path")
+
+
+def test_aui_atomic_write_and_symlink_guards(tmp_path, monkeypatch):
+    import os
+    import stat
+
+    dest = tmp_path / "sub" / "bin-tool"
+    aui._atomic_write_bytes(dest, b"#!/bin/sh\n", mode=0o4755)
+    assert dest.read_bytes() == b"#!/bin/sh\n"
+    assert stat.S_IMODE(dest.lstat().st_mode) == 0o755
+    assert [p.name for p in dest.parent.iterdir()] == ["bin-tool"]
+
+    real_replace = os.replace
+
+    def fail_replace(*_a, **_k):
+        raise OSError("boom")
+
+    monkeypatch.setattr(os, "replace", fail_replace)
+    with pytest.raises(OSError, match="boom"):
+        aui._atomic_write_bytes(dest, b"new", mode=0o600)
+    monkeypatch.setattr(os, "replace", real_replace)
+    assert dest.read_bytes() == b"#!/bin/sh\n"
+    assert [p.name for p in dest.parent.iterdir()] == ["bin-tool"]
+
+    target_a = tmp_path / "a"
+    target_b = tmp_path / "b"
+    target_a.write_bytes(b"a")
+    target_b.write_bytes(b"b")
+    prefix = tmp_path / "prefix"
+    assert aui._atomic_symlink("tool", target_a, prefix) == "linked"
+    assert aui._atomic_symlink("tool", target_a, prefix) == "unchanged"
+    assert aui._atomic_symlink("tool", target_b, prefix) == "linked"
+    assert (prefix / "tool").resolve() == target_b.resolve()
+    assert sorted(p.name for p in prefix.iterdir()) == ["tool"]
+
+    existing_dir = prefix / "dir-entry"
+    existing_dir.mkdir()
+    with pytest.raises(aui.UserInstallError, match="directory"):
+        aui._atomic_symlink("dir-entry", target_a, prefix)
+
+
+def test_aui_home_tilde_and_path_validation():
+    import os
+    from unittest import mock
+
+    with mock.patch.dict(os.environ, {"HOME": ""}):
+        with pytest.raises(aui.UserInstallError, match="HOME"):
+            aui._safe_home()
+        with pytest.raises(aui.UserInstallError, match="HOME"):
+            aui._expand_and_validate_path("~/bin", label="prefix")
+        with pytest.raises(aui.UserInstallError, match="HOME"):
+            aui._expand_and_validate_path("~", label="home")
+
+    with mock.patch.dict(os.environ, {}, clear=False):
+        os.environ.pop("HOME", None)
+        with pytest.raises(aui.UserInstallError, match="HOME"):
+            aui._safe_home()
+
+    for bad_home in ("relative/dir", "/bad\x1bdir", "/bad/../dir", "/bad\u202edir"):
+        with mock.patch.dict(os.environ, {"HOME": bad_home}):
+            with pytest.raises(aui.UserInstallError):
+                aui._safe_home()
+    with pytest.raises(aui.UserInstallError):
+        aui._validate_path_str("/bad\x00dir", label="HOME", max_len=aui.MAX_HOME_LEN, require_abs=True)
+
+    with pytest.raises(aui.UserInstallError, match="unexpanded"):
+        aui._expand_and_validate_path("~nonexistent_user_ade_test_999/bin", label="prefix")
+
+    for bad_ver in ("", "../1.0", "1.0/2", "1.0\\2", ".hidden", "1.0\x00", "-1.0"):
+        with pytest.raises(aui.UserInstallError):
+            aui._validate_version(bad_ver, label="version")
+
+    for bad_slug in ("", ".", "..", "a/b", "a..b", "-bad", "bad\x00"):
+        with pytest.raises(aui.UserInstallError):
+            aui._validate_slug(bad_slug, label="slug")
+
+
+def test_aui_strict_json_and_url_guards(monkeypatch):
+    for bad_json in (
+        '{"v": NaN}',
+        '{"v": Infinity}',
+        '{"v": -Infinity}',
+        '{"a": 1, "a": 2}',
+        '{"bad\\u0000": 1}',
+        '{"n": ' + "9" * (aui.MAX_JSON_INT_DIGITS + 1) + "}",
+        "[" * (aui.MAX_JSON_DEPTH + 1) + "]" * (aui.MAX_JSON_DEPTH + 1),
+    ):
+        with pytest.raises(ValueError):
+            aui._load_json_strict(bad_json)
+
+    def boom(*_a, **_k):
+        raise RecursionError("too deep")
+
+    monkeypatch.setattr(json, "loads", boom)
+    with pytest.raises(ValueError, match="nesting depth"):
+        aui._load_json_strict("{}")
+    monkeypatch.undo()
+
+    monkeypatch.setattr(aui, "_urlopen", lambda *_a, **_k: b'["not-a-dict"]')
+    with pytest.raises(aui.UserInstallError, match="object"):
+        aui._github_latest_tag("owner", "repo")
+
+    monkeypatch.setattr(aui, "_urlopen", lambda *_a, **_k: b'{"tag_name": "../evil"}')
+    with pytest.raises(aui.UserInstallError, match="refusing"):
+        aui._github_latest_tag("owner", "repo")
+
+    with pytest.raises(aui.UserInstallError, match="non-https"):
+        aui._validate_https_url("http://example.com/file")
+
+    handler = aui._HttpsOnlyRedirectHandler()
+    import urllib.request
+
+    req = urllib.request.Request("https://example.com/a")
+    with pytest.raises(aui.UserInstallError, match="non-https"):
+        handler.redirect_request(req, None, 302, "Found", {}, "http://example.com/b")
+    with pytest.raises(aui.UserInstallError, match="non-https"):
+        handler.redirect_request(req, None, 302, "Found", {}, "file:///etc/passwd")
+
+    import io
+
+    with pytest.raises(aui.UserInstallError, match="exceeds"):
+        aui._read_stream_bounded(io.BytesIO(b"abcdef"), max_bytes=4, label="stream")
+
+
+def test_aui_archive_and_installer_guards(monkeypatch, tmp_path):
+    import hashlib
+    import io
+    import stat
+    import tarfile
+
+    def make_tar(entries):
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+            for info, data in entries:
+                tar.addfile(info, io.BytesIO(data) if data is not None else None)
+        return buf.getvalue()
+
+    sym = tarfile.TarInfo(name="pkg/evil")
+    sym.type = tarfile.SYMTYPE
+    sym.linkname = "/etc/passwd"
+    with pytest.raises(aui.UserInstallError, match="unsafe"):
+        aui._extract_tar_gz_root(make_tar([(sym, None)]), tmp_path / "root-sym")
+
+    bad_bs = tarfile.TarInfo(name="pkg\\evil")
+    bad_bs.size = 1
+    with pytest.raises(aui.UserInstallError, match="unsafe"):
+        aui._safe_extract_tar_gz(make_tar([(bad_bs, b"x")]), tmp_path / "bad-bs")
+
+    good_mode = tarfile.TarInfo(name="dist-package/tool")
+    good_mode.size = 3
+    good_mode.mode = 0o4777
+    extract_dir = tmp_path / "extract-mode"
+    aui._safe_extract_tar_gz(make_tar([(good_mode, b"abc")]), extract_dir)
+    assert (extract_dir / "tool").read_bytes() == b"abc"
+    assert stat.S_IMODE((extract_dir / "tool").lstat().st_mode) == 0o755
+
+    sym_skip = tarfile.TarInfo(name="dist-package/skipme")
+    sym_skip.type = tarfile.SYMTYPE
+    sym_skip.linkname = "/etc/passwd"
+    aui._safe_extract_tar_gz(make_tar([(sym_skip, None)]), extract_dir)
+    assert not (extract_dir / "skipme").exists()
+
+    dest_sym = tmp_path / "dest-sym"
+    dest_sym.symlink_to(tmp_path)
+    with pytest.raises(aui.UserInstallError, match="symlink"):
+        aui._safe_extract_tar_gz(make_tar([(good_mode, b"abc")]), dest_sym)
+
+    named = tarfile.TarInfo(name="pkg/mybin")
+    named.size = 2
+    named.mode = 0o644
+    bin_dest = tmp_path / "out" / "mybin"
+    aui._extract_named_binary(make_tar([(named, b"ok")]), name="mybin", dest=bin_dest)
+    assert stat.S_IMODE(bin_dest.lstat().st_mode) == 0o755
+
+    # Cursor version validation guards against traversal from monkeypatched resolver.
+    monkeypatch.setattr(aui, "_resolve_cursor_version", lambda: "../evil")
+    with pytest.raises(aui.UserInstallError, match="refusing"):
+        aui.install_cursor_cli(prefix=tmp_path / "bin", share=tmp_path / "share", dry_run=True)
+
+    # sudo-secretspec rejects symlinked stage_root and sanitizes runner output.
+    monkeypatch.setattr(aui, "host_triplet", lambda: ("linux", "x86_64"))
+    blob, sha_text, _ = _fake_secretspec_media_blobs("0.21.1-sudo.5")
+    prefix = tmp_path / "prefix" / "bin"
+    prefix.mkdir(parents=True)
+    stage_link = prefix.parent / "lib" / "sudo-secretspec" / "0.21.1-sudo.5"
+    stage_link.parent.mkdir(parents=True)
+    stage_link.symlink_to(tmp_path)
+    with pytest.raises(aui.UserInstallError, match="symlink|escapes"):
+        aui.install_sudo_secretspec(
+            prefix=prefix,
+            resolve_tag=lambda _o, _r: "0.21.1-sudo.5",
+            urlopen=lambda u: sha_text if u.endswith(".sha256") else blob,
+        )
+    stage_link.unlink()
+
+    bad_sidecar = (hashlib.sha256(blob).hexdigest() + "  other.tar.gz\n").encode()
+    with pytest.raises(aui.UserInstallError, match="missing entry"):
+        aui.install_sudo_secretspec(
+            prefix=prefix,
+            resolve_tag=lambda _o, _r: "0.21.1-sudo.5",
+            urlopen=lambda u: bad_sidecar if u.endswith(".sha256") else blob,
+        )
+
+    fake_sec = _aui_join("s", "k-", "proj-", "AbCdEfGhIjKlMnOpQrStUv1234")
+    decl = tmp_path / "decl.toml"
+    decl.write_text("[protocols]\n")
+    with pytest.raises(aui.UserInstallError) as exc_info:
+        aui.install_sudo_secretspec(
+            prefix=prefix,
+            declarations=decl,
+            run_install=True,
+            resolve_tag=lambda _o, _r: "0.21.1-sudo.5",
+            urlopen=lambda u: sha_text if u.endswith(".sha256") else blob,
+            runner=lambda a, _c: subprocess.CompletedProcess(a, 1, stdout="", stderr=f"bad {fake_sec}"),
+        )
+    assert fake_sec not in str(exc_info.value)
+    assert "[REDACTED]" in str(exc_info.value)
+
+
+def test_aui_subprocess_bounded_timeout_and_hermes_sanitized(monkeypatch, capsys):
+    import os
+    from unittest import mock
+
+    proc, truncated = aui._run_subprocess_bounded(
+        [sys.executable, "-c", "import sys; print('x'*200); assert sys.stdin.read()==''"],
+        timeout=5.0,
+        max_output_bytes=50,
+    )
+    assert proc.returncode == 0
+    assert truncated is True
+    assert len(proc.stdout) <= 51
+
+    with pytest.raises(subprocess.TimeoutExpired):
+        aui._run_subprocess_bounded(
+            [sys.executable, "-c", "import time; time.sleep(5)"],
+            timeout=0.2,
+            max_output_bytes=1024,
+        )
+
+    fake_sec = _aui_join("gl", "pat-", "AbCdEfGhIjKlMnOpQrSt12")
+    with mock.patch.dict(os.environ, {aui.VENDOR_TRUST_ENV: "1"}):
+        monkeypatch.setattr(aui, "_urlopen", lambda *_a, **_k: b"")
+        with pytest.raises(aui.UserInstallError, match="empty"):
+            aui.install_hermes(dry_run=False)
+
+        monkeypatch.setattr(
+            aui,
+            "_urlopen",
+            lambda *_a, **_k: f"echo {fake_sec}\nexit 3\n".encode(),
+        )
+        with pytest.raises(aui.UserInstallError, match="exited 3"):
+            aui.install_hermes(dry_run=False)
+        captured = capsys.readouterr()
+        assert fake_sec not in captured.err
+        assert "[REDACTED]" in captured.err
+
+
+def test_aui_main_keyboard_interrupt_and_empty_flags(monkeypatch, capsys):
+    def raise_interrupt(*_a, **_k):
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(aui, "run_tool", raise_interrupt)
+    assert aui.main(["uv", "--dry-run"]) == 130
+
+    monkeypatch.undo()
+    assert aui.main(["uv", "--dry-run", "--prefix", ""]) == 2
+    assert "invalid prefix" in capsys.readouterr().err
+
+
+def test_aui_sanitize_diagnostic_all_secret_classes_and_idempotency():
+    red = "[REDACTED]"
+    sec = _aui_join("S3c", "Ret", "Val", "9876543210")
+
+    cases = [
+        ("openai_sk", _aui_join("s", "k-", "proj-", "AbCdEfGhIjKlMnOpQrStUv1234"), ["AbCdEfGhIjKlMnOpQrStUv1234"]),
+        ("google_aiza", _aui_join("AI", "za", "SyAbCdEfGhIjKlMnOpQrStUvWxYz1234567"), ["SyAbCdEfGhIjKlMnOpQrStUvWxYz1234567"]),
+        ("gitlab_pat", _aui_join("gl", "pat-", "AbCdEfGhIjKlMnOpQrSt12"), ["AbCdEfGhIjKlMnOpQrSt12"]),
+        ("hf_tok", _aui_join("h", "f_", "AbCdEfGhIjKlMnOpQrStUvWx"), ["AbCdEfGhIjKlMnOpQrStUvWx"]),
+        ("jwt", _aui_join("ey", "JhbGciOiJIUzI1NiJ9.", "eyJzdWIiOiIxMjM0NTY3ODkwIn0.", "AbCdEfGhIjKlMnOpQrStUvWxYz"), ["eyJzdWIiOiIxMjM0NTY3ODkwIn0"]),
+        ("cookie_hdr", _aui_join("Coo", "kie: sid=", sec, "; theme=dark"), [sec]),
+        ("set_cookie_hdr", _aui_join("Set-Coo", "kie: sid=", sec, "; HttpOnly"), [sec]),
+        ("pem_pgp", _aui_join("-----BE", "GIN PGP PRIVATE ", "KEY BLOCK-----\n", sec, "\n-----E", "ND PGP PRIVATE ", "KEY BLOCK-----"), [sec]),
+        ("ppk_hash_only", _aui_join("Private-", "Hash: ", "0123456789abcdef0123456789abcdef"), ["0123456789abcdef0123456789abcdef"]),
+        ("ppk_headerless_esc", _aui_join('{"k":"Private-', 'Lines: 1\\n', 'QUJDREVGR0hJSktMTU5PUFFSU1RVVldY\\n', 'Private-', 'MAC: deadbeef01234567"}'), ["Private-Lines", "QUJDREVGR0hJSktMTU5PUFFSU1RVVldY", "deadbeef01234567"]),
+        ("ppk_mac_only_esc", _aui_join('{"k":"AAAA', 'BBBBCCCCDDDDEEEE\\n', 'Private-', 'MAC: deadbeef01234567"}'), ["deadbeef01234567", "AAAABBBBCCCCDDDDEEEE"]),
+        ("age_secret_upper", _aui_join("AGE-", "SECRET-", "KEY-1", "QPZRY9X8", "GF2TVDW0", "S3JN54KHCE6M"), [_aui_join("QPZRY9X8", "GF2TVDW0", "S3JN54KHCE6M")]),
+        ("age_secret_lower", _aui_join("age-", "secret-", "key-1", "qpzry9x8", "gf2tvdw0", "s3jn54khce6m"), [_aui_join("qpzry9x8", "gf2tvdw0", "s3jn54khce6m")]),
+        ("age_secret_20", _aui_join("age-", "secret-", "key-1", "a" * 20), ["a" * 20]),
+        ("der_pkcs8_80", _aui_join("key=", "MIIE", "AAAA", "A" * 72), ["MIIE"]),
+        ("http_userinfo_pct", _aui_join("https://alice:", sec, "%40example.com/path"), [sec]),
+        ("at_slash_bare_pct_uri", _aui_join("https://%40%2f", sec, "%2frest"), [sec]),
+        ("enc1_mixed_colon_at", _aui_join("https%3A%2F%2Falice%3A", sec, "@example.com/p"), [sec]),
+        ("enc2_mixed_raw_colon", _aui_join("https%253A%252F%252Falice:", sec, "%2540example.com/p"), [sec]),
+        ("enc2_mixed_raw_at", _aui_join("https%253A%252F%252Falice%253A", sec, "@example.com/p"), [sec]),
+        ("enc2_bare_mixed", _aui_join("alice:", sec, "%2540example.com/p"), [sec]),
+        ("digest_hdr", _aui_join("Authori", "zation: Di", "gest user", 'name="alice", response="', sec, '"'), [sec]),
+        ("discord_1", _aui_join("https://dis", "cord.com/api/web", "hooks/1/tok_", sec), [sec]),
+        ("discord_22", _aui_join("https://ptb.dis", "cord.com/api/v10/web", "hooks/", "1" * 22, "/tok_", sec), [sec]),
+        ("slack_short", _aui_join("https://hoo", "ks.sla", "ck.com/ser", "vices/T1/B2/", sec), [sec]),
+        ("slack_gov", _aui_join("https://hoo", "ks.sla", "ck-gov.com/ser", "vices/T1/B2/", sec), [sec]),
+        ("ovh_consumer_key", _aui_join("OVH_CONSU", "MER_KEY=", sec), [sec]),
+        ("ovh_cons_key_q", _aui_join('{"consu', 'merKey":"', sec, '"}'), [sec]),
+        ("ovh_app_key", _aui_join("OVH_APPLI", "CATION_KEY=", sec), [sec]),
+        ("ovh_app_key_q", _aui_join('{"appli', 'cationKey":"', sec, '"}'), [sec]),
+        ("ovh_app_key_esc", _aui_join('{\\"appli', 'cationKey\\":\\"', sec, '\\"}'), [sec]),
+        ("ovh_app_key_yaml", _aui_join("ovh_appli", "cation_key: ", sec), [sec]),
+        ("ovh_app_key_query", _aui_join("https://example.com?ovh_appli", "cation_key=", sec), [sec]),
+        ("red_smug_pct_slash", _aui_join("https://", red, "%2f", sec, "@example.com/p"), [sec]),
+        ("red_smug_at_slash_sp", _aui_join("https://", red, "@ /", sec, "@example.com/p"), [sec]),
+        ("red_smug_at_slash_rev", _aui_join(sec, " @/ ", red), [sec]),
+        ("eq_dbl_slash_red_red_sp", _aui_join("url=//", red, " ", red, " ", sec, "@example.com/p"), [sec]),
+        ("dbl_slash_eq_red_sp", _aui_join("//=", red, " ", sec, "@example.com"), [sec]),
+        ("dbl_slash_eq_sp_red_red_sp", _aui_join("url=//= ", red, " ", red, " ", sec, "@example.com/p"), [sec]),
+        ("slash_only_pw_bare", _aui_join("alice :/@db"), ["alice"]),
+        ("slash_only_pw_bare2", _aui_join("alice:://@host"), ["alice"]),
+        ("slash_only_pw_bare3", _aui_join("alice: / @db"), ["alice"]),
+        ("slash_only_pw_bare4", _aui_join("alice:/@", sec), ["alice", sec]),
+        ("slash_only_pw_bare5", _aui_join("alice://@db"), ["alice"]),
+        ("red_at_bare_tok", _aui_join(red, " ", sec, " @example.com"), [sec]),
+        ("red_at_bare_tok_chain", _aui_join(red, " @ ", sec, " @example.com"), [sec]),
+        ("json_esc_1", _aui_join('{\\"to', 'ken\\":\\"', sec, '\\"}'), [sec]),
+        ("query_sig", _aui_join("https://example.com?sig=", sec), [sec]),
+        ("prose_auth_pw", _aui_join("auth pass", "word is ", sec), [sec]),
+        ("prose_auth_passwd", _aui_join("auth pass", "wd is ", sec), [sec]),
+    ]
+    for name, inp, forbidden in cases:
+        once = aui.sanitize_diagnostic(inp, max_len=None)
+        twice = aui.sanitize_diagnostic(once, max_len=None)
+        for bad in forbidden:
+            assert bad not in once, f"{name} leaked {bad!r}: {once!r}"
+        assert twice == once, f"{name} not idempotent: {once!r} != {twice!r}"
+
+    for name, raw, expected in (
+        ("tc_brack", _aui_join("[cu", "rl -u alice:", sec, "]"), f"[curl -u {red}]"),
+        ("tc_bare_comma", _aui_join("cu", "rl -u ", sec, ", ok"), f"curl -u {red}, ok"),
+        ("tc_bare_semi", _aui_join("cu", "rl -u ", sec, "; ok"), f"curl -u {red}; ok"),
+        ("tc_bare_dot", _aui_join("cu", "rl -u ", sec, ". ok"), f"curl -u {red}. ok"),
+        ("tc_bare_paren", _aui_join("(cu", "rl -u ", sec, ")"), f"(curl -u {red})"),
+        ("tc_eq_brack", _aui_join("[cu", "rl --user=alice:", sec, "]"), f"[curl --user={red}]"),
+        ("tc_bearer_brack", _aui_join("[Bea", "rer ", red, "]"), f"[Bearer {red}]"),
+    ):
+        once = aui.sanitize_diagnostic(raw, max_len=None)
+        assert once == expected, f"{name}: {once!r} != {expected!r}"
+        assert aui.sanitize_diagnostic(once, max_len=None) == expected
+
+    dirty = (
+        "\x1b]0;evil\x07\x1bP1;dcs\x1b\\\x1b[31m\x1b(B\x1b$(C\x9b32m\x9dosc\x9c"
+        "\u061c\u200b\u200c\u200d\u200e\u200f\u202e\u2060\u2066\u2069\ufeff"
+        "\ud800\udfff\x00\x07\x7f"
+        "clean"
+    )
+    assert aui.sanitize_diagnostic(dirty, max_len=None) == "clean"
+
+    for safe in (
+        "from huggingface_hub import hf_hub_download; hf_api()",
+        _aui_join("Bea", "rer ", red, " good news arrived"),
+        _aui_join("the to", "ken ", red, " is 42 items"),
+        _aui_join("the to", "ken count is 42 items"),
+        _aui_join("to", "ken_ttl=3600"),
+        "git push -u origin main",
+        "X-Ovh-Timestamp: 1700000000",
+        _aui_join("OVH_APPLI", "CATION_KEY_NAME=keep"),
+        "https://example.com/docs/@alice/guide?page=2",
+        "contact alice@example.com for details",
+        _aui_join("key=", "MIIE", "AAAA", "A" * 71),
+        _aui_join("//= ", red, " ok"),
+    ):
+        assert aui.sanitize_diagnostic(safe, max_len=None) == safe
+
+    anchored = aui.sanitize_diagnostic(_aui_join(red, " harmless https://", red, "%2f", sec, "@example.com/p"), max_len=None)
+    assert "harmless" in anchored and sec not in anchored
+    assert aui.sanitize_diagnostic(anchored, max_len=None) == anchored
+
+    cut_red = aui._truncate_safe("ab " + red + " cd", 8)
+    assert "[R" not in cut_red and cut_red.endswith("...")
+    assert aui._truncate_safe("ae\u0301e\u0301x", 5) == "a..."
+
+
+def test_aui_sanitize_diagnostic_50k_timings_and_linear_scaling():
+    import statistics
+    import time
+
+    def med_time(payload: str) -> float:
+        samples = []
+        for _ in range(3):
+            t0 = time.perf_counter()
+            aui.sanitize_diagnostic(payload, max_len=None)
+            samples.append(time.perf_counter() - t0)
+        return statistics.median(samples)
+
+    probes = {
+        "https_slashes": "https://" + "/" * 50000,
+        "slashes_at": "/" * 50000 + "@example.com",
+        "https_slashes_at": "https://" + "/" * 50000 + "@example.com",
+        "plain": "a" * 50000,
+        "lbrackets": "[" * 50000,
+        "ats": "@" * 50000,
+        "dbl_slash": "//" * 25000,
+        "https_ats_sp": "https://@ " * 5000,
+        "https_bare_at": "https://a" * 5555 + "@",
+        "enc2_https": "https%253A%252F%252F" * 2630,
+        "cli_u_100k": _aui_join("cu", "rl -u ") * 12500,
+        "cookie_rep": _aui_join("Coo", "kie: a=1; b=2\r\n") * 2777,
+        "eq_dbl_red": "=//[REDACTED] [REDACTED] " * 2000,
+        "red_smug_sp": _aui_join("to", "ken=[REDACTED] ") + "[REDACTED] " * 4500,
+        "red_slash_at": "[REDACTED]/a/" * 3800 + "@",
+        "iso2022_sp": "\x1b$(" + " " * 50000 + "C",
+        "pub_lines": _aui_join("Public-", "Lines: 1\n") * 3300,
+        "priv_mac": _aui_join("Private-", "MAC: ") * 3800,
+        "surrogate": "\ud800" * 50000,
+        "tok_lbrack": _aui_join("to", "ken=[") * 7142,
+        "qs_rep": "a=1&" * 12500,
+    }
+    slow: list[str] = []
+    for name, payload in probes.items():
+        med = med_time(payload)
+        if med >= 0.30:
+            med = med_time(payload)
+        if med >= 0.30:
+            slow.append(f"{name}={med:.4f}s")
+    assert not slow, f"50k probes exceeded 0.30s: {', '.join(slow)}"
+
+    scaling_probes = [
+        ("https_slashes", "https://", "/", 12500, 50000),
+        ("slashes_at", "", "/", 12500, 50000),
+        ("https_ats_sp", "", "https://@ ", 1250, 5000),
+        ("cookie_rep", "", _aui_join("Coo", "kie: a=1; b=2\r\n"), 694, 2777),
+        ("eq_dbl_red", "", "=//[REDACTED] [REDACTED] ", 500, 2000),
+        ("cli_u", "", _aui_join("cu", "rl -u "), 3125, 12500),
+    ]
+    nonlinear: list[str] = []
+    for name, prefix, unit, n_lo, n_hi in scaling_probes:
+        suffix = "@example.com" if name == "slashes_at" else ""
+        t_lo = med_time(prefix + unit * n_lo + suffix)
+        t_hi = med_time(prefix + unit * n_hi + suffix)
+        ratio = t_hi / max(t_lo, 0.005)
+        if ratio >= 7.5:
+            t_lo = med_time(prefix + unit * n_lo + suffix)
+            t_hi = med_time(prefix + unit * n_hi + suffix)
+            ratio = t_hi / max(t_lo, 0.005)
+        if ratio >= 7.5:
+            nonlinear.append(f"{name}={t_lo:.4f}s->{t_hi:.4f}s({ratio:.2f}x)")
+    assert not nonlinear, f"probes scaled nonlinearly for 4x input: {', '.join(nonlinear)}"
+
+
+def test_aui_sanitize_diagnostic_wave2_leaks_and_preservations():
+    red = "[REDACTED]"
+    sec = _aui_join("S3c", "Ret", "Val", "9876543210")
+
+    cases = [
+        ("sc_ovh_app_key_eq", _aui_join("OVH_APP_", "KEY=", sec), [sec]),
+        ("ovh_cons_key_q", _aui_join("ovh_cons_", "key='", sec, "'"), [sec]),
+        ("ovh_cons_key_dq", _aui_join("ovh_cons_", 'key="', sec, '"'), [sec]),
+        ("ovh_cons_key_eq", _aui_join("OVH_CONS_", "KEY=", sec), [sec]),
+        ("ovh_app_key_q", _aui_join("ovh_app_", "key='", sec, "'"), [sec]),
+        ("ovh_app_key_json", _aui_join('{"ovh_app_', 'key":"', sec, '"}'), [sec]),
+        ("ovh_cons_key_json", _aui_join('{"ovh_cons_', 'key":"', sec, '"}'), [sec]),
+        ("ovh_x_app", _aui_join("X-Ovh-App: ", sec), [sec]),
+        ("ovh_x_cons", _aui_join("X-Ovh-Cons: ", sec), [sec]),
+        ("enc1_tok_q", _aui_join("https://example.com/?to", "ken%3D", sec), [sec]),
+        ("enc1_tok_bare", _aui_join("to", "ken%3D", sec), [sec]),
+        ("enc1_tok_lower", _aui_join("to", "ken%3d", sec, "%26a=1"), [sec]),
+        ("enc2_tok_q", _aui_join("https://example.com/?to", "ken%253D", sec), [sec]),
+        ("enc2_tok_amp", _aui_join("a=1%2526to", "ken%253D", sec), [sec]),
+        ("enc2_tok_bare", _aui_join("to", "ken%253D", sec), [sec]),
+        ("enc1_bearer", _aui_join("Authori", "zation%3A%20Bea", "rer%20", sec), [sec]),
+        ("enc2_bearer", _aui_join("Authori", "zation%253A%2520Bea", "rer%2520", sec), [sec]),
+        ("enc1_cookie", _aui_join("Coo", "kie%3A%20sid%3D", sec), [sec]),
+        ("enc1_cookie_eq", _aui_join("Coo", "kie%3A%20sid=", sec), [sec]),
+        ("enc2_cookie", _aui_join("Coo", "kie%253A%2520sid%253D", sec), [sec]),
+        ("sc_auth_enc1_bearer_red_sp", _aui_join("Authori", "zation%3A%20Bea", "rer%20", red, " ", sec), [sec]),
+        ("sc_auth_enc1_bearer_red_pct20", _aui_join("Authori", "zation%3A%20Bea", "rer%20", red, "%20", sec), [sec]),
+        ("sc_auth_enc2_bearer_red_sp", _aui_join("Authori", "zation%253A%2520Bea", "rer%2520", red, " ", sec), [sec]),
+        ("slash_only_pw_bare_u_sl", _aui_join("u/", sec, "@example.com/p"), [sec]),
+        ("slash_only_pw_bare_sl_at", _aui_join(sec, "/@example.com/p"), [sec]),
+        ("slash_only_pw_bare_sp_sl", _aui_join(sec, " /@example.com/p"), [sec]),
+        ("slash_only_pw_bare_sl_sp", _aui_join(sec, "/ @example.com/p"), [sec]),
+        ("slash_only_pw_bare_alice_sl", "alice/@db", ["alice"]),
+        ("slash_only_pw_bare_alice_dblsl", _aui_join("alice://", sec, "@db"), ["alice", sec]),
+        ("slash_only_pw_bare_colon1_red", _aui_join("u/", sec, ":", red, "@example.com/p"), [sec]),
+        ("slash_only_pw_bare_colon1_pw", _aui_join("u/", sec, ":pw@example.com/p"), [sec]),
+        ("slash_only_pw_bare_colon1_enc1", _aui_join("alice%2F", sec, "%3A", red, "%40db"), [sec]),
+        ("slash_only_pw_bare_colon2_x", _aui_join("u:", sec, "/x@example.com/p"), [sec]),
+        ("slash_only_pw_bare_colon2_red", _aui_join("u:", sec, "/", red, "@example.com/p"), [sec]),
+        ("slash_only_pw_bare_colon2_bare", _aui_join("u:", sec, "/@example.com/p"), [sec]),
+        ("https_colon1_red", _aui_join("https://alice/", sec, ":", red, "@example.com/p"), [sec]),
+        ("https_colon2_x", _aui_join("https://alice:", sec, "/x@example.com/p"), [sec]),
+        ("bare_u_col_sp_at", "u: @example.com/p", ["u:"]),
+        ("der_b64_sec1", _aui_join("MHc", "CAQEE", "I", "A" * 60), [_aui_join("MHc", "CAQEE")]),
+        ("der_b64_ed25519", _aui_join("MC4", "CAQAw", "B" * 55), [_aui_join("MC4", "CAQAw")]),
+        ("at_slash_bare_uri", _aui_join("@", sec, "/example.com/p"), [sec]),
+        ("at_slash_bare_pct_uri", _aui_join("%40", sec, "%2Fexample.com/p"), [sec]),
+        ("at_slash_bare_u", _aui_join("u@", sec, "/example.com/p"), [sec]),
+        ("at_slash_bare_u_pct", _aui_join("u%40", sec, "%2Fexample.com/p"), [sec]),
+        ("at_slash_bare_xy", _aui_join("x@", sec, "/y"), [sec]),
+        ("teams_webhook", _aui_join("https://org.webhook.off", "ice.com/webhookb2/aaa@bbb/IncomingWebhook/ccc/", sec), [sec]),
+        ("teams_webhook_outlook", _aui_join("https://outlook.off", "ice.com/webhook/aaa@bbb/IncomingWebhook/ccc/", sec), [sec]),
+        ("telegram_bot", _aui_join("https://api.tele", "gram.org/bot123456789:", "AA", "B" * 33, "/sendMessage"), ["123456789", "B" * 33]),
+        ("telegram_bot_bare", _aui_join("bot123456789:", "AA", "B" * 33), ["123456789", "B" * 33]),
+        ("aws4_sig", _aui_join("Authori", "zation: AWS4-HMAC-SHA256 Credential=AKIA1234/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=", sec), [sec, "AKIA1234"]),
+        ("cli_bearer_dbl_slash_red_red", _aui_join("cu", "rl -H 'Authori", "zation: Bea", "rer //", red, " ", red, " ", sec, "'"), [sec]),
+        ("digest_hdr", _aui_join("Authori", "zation: Di", "gest user", 'name="alice", response="', sec, '"'), [sec]),
+        ("digest_standalone", _aui_join("Di", "gest user", 'name="alice", nonce="n1", response="', sec, '"'), [sec, "n1"]),
+        ("crlf_hdr", _aui_join("Authori", "zation: Bea", "rer ", sec, "\r\nX-Ok: 1"), [sec]),
+        ("crlf_hdr_enc1", _aui_join("Authori", "zation%3A%20Bea", "rer%20", sec, "%0d%0aX-Ok%3A%201"), [sec]),
+    ]
+    for name, inp, forbidden in cases:
+        once = aui.sanitize_diagnostic(inp, max_len=None)
+        twice = aui.sanitize_diagnostic(once, max_len=None)
+        for bad in forbidden:
+            assert bad not in once, f"{name} leaked {bad!r}: {once!r}"
+        assert twice == once, f"{name} not idempotent: {once!r} != {twice!r}"
+
+    for safe in (
+        "https://example.com/@alice/guide?page=2",
+        "https://example.com/docs/alice@example.com",
+        "contact: alice@example.com",
+        "alice@example.com/guide",
+        "packages/@scope/pkg",
+        "git@github.com:org/repo.git",
+        _aui_join("Di", "gest ", red, " X-Ok: 1"),
+        _aui_join("Authori", "zation: Bea", "rer ", red, " X-Ok: 1"),
+        _aui_join("Authori", "zation%3A%20Bea", "rer%20", red, "%20X-Ok%3A%201"),
+        _aui_join("cli --to", "ken=", red, " ok"),
+    ):
+        assert aui.sanitize_diagnostic(safe, max_len=None) == safe
+
+    for name, raw, expected in (
+        ("tc_dq", _aui_join("cu", 'rl -u "alice:', sec, '"'), f'curl -u "{red}"'),
+        ("tc_sq", _aui_join("cu", "rl -u 'alice:", sec, "'"), f"curl -u '{red}'"),
+    ):
+        once = aui.sanitize_diagnostic(raw, max_len=None)
+        assert once == expected, f"{name}: {once!r} != {expected!r}"
+        assert aui.sanitize_diagnostic(once, max_len=None) == expected
+
+
+def test_aui_sanitize_diagnostic_wave2_redos_fork_guarded():
+    import os
+    import re
+    import select
+    import signal
+    import time
+
+    try:
+        import re._parser as re_parser
+    except ImportError:
+        import sre_parse as re_parser
+
+    def has_nested_q(nodes, under_q=False):
+        hits = []
+        for op, av in nodes:
+            op_name = str(op)
+            if op_name in ("MAX_REPEAT", "MIN_REPEAT", "POSSESSIVE_REPEAT"):
+                lo, hi, sub = av
+                is_unbounded = hi == re_parser.MAXREPEAT or hi > 1
+                if under_q and is_unbounded and (hi == re_parser.MAXREPEAT or hi > 2):
+                    hits.append((op_name, lo, hi))
+                hits.extend(has_nested_q(sub, under_q=under_q or is_unbounded))
+            elif op_name == "SUBPATTERN":
+                hits.extend(has_nested_q(av[3], under_q=under_q))
+            elif op_name == "BRANCH":
+                for branch in av[1]:
+                    hits.extend(has_nested_q(branch, under_q=under_q))
+        return hits
+
+    nested = []
+    for attr in sorted(dir(aui)):
+        obj = getattr(aui, attr)
+        if isinstance(obj, re.Pattern) and has_nested_q(re_parser.parse(obj.pattern)):
+            nested.append(attr)
+    assert not nested, f"nested quantifiers remain in: {nested}"
+
+    def run_fork_timed(payload: str, timeout: float = 1.0) -> tuple[float, str]:
+        r_fd, w_fd = os.pipe()
+        pid = os.fork()
+        if pid == 0:
+            os.close(r_fd)
+            t0 = time.perf_counter()
+            out = aui.sanitize_diagnostic(payload, max_len=None)
+            dt = time.perf_counter() - t0
+            os.write(w_fd, f"{dt:.6f}|{out[:120]}".encode("utf-8", "replace"))
+            os.close(w_fd)
+            os._exit(0)
+        os.close(w_fd)
+        deadline = time.monotonic() + timeout
+        chunks = []
+        try:
+            while True:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    os.kill(pid, signal.SIGKILL)
+                    os.waitpid(pid, 0)
+                    raise AssertionError(f"ReDoS timeout ({timeout}s) for payload len={len(payload)}")
+                rd, _, _ = select.select([r_fd], [], [], rem)
+                if rd:
+                    chunk = os.read(r_fd, 4096)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+        finally:
+            os.close(r_fd)
+        os.waitpid(pid, 0)
+        dt_s, out = b"".join(chunks).decode("utf-8", "replace").split("|", 1)
+        return float(dt_s), out
+
+    red = "[REDACTED]"
+    sec = _aui_join("S3c", "Ret", "Val", "9876543210")
+    redos_cases = [
+        ("aws4_auth_1000", _aui_join("Authori", "zation: AWS4-HMAC-SHA256 ") + "a" * 1000 + "'"),
+        ("aws4_auth_50k", _aui_join("Authori", "zation: AWS4-HMAC-SHA256 ") + "a" * 50000 + "'"),
+        ("auth_bearer_red_50", _aui_join("Authori", "zation: Bea", "rer ") + ("//" + red + " ") * 50 + "'"),
+        ("cli_bearer_dbl_slash_red_red_50", _aui_join("cu", "rl -H 'Authori", "zation: Bea", "rer ") + ("//" + red + " ") * 50 + sec + "'"),
+        ("digest_hdr_50k", _aui_join("Authori", "zation: Di", "gest ") + 'username="alice", ' * 2700 + _aui_join('response="', sec, '"')),
+        ("digest_standalone_50k", _aui_join("Di", "gest ") + 'username="alice", ' * 2700 + _aui_join('response="', sec, '"')),
+    ]
+    if hasattr(os, "fork"):
+        for label, payload in redos_cases:
+            dt, out = run_fork_timed(payload)
+            assert dt < 0.05, f"{label} took {dt:.4f}s (expected <0.05s)"
+            assert sec not in out, f"{label} leaked secret"
+    else:
+        for label, payload in redos_cases:
+            out = aui.sanitize_diagnostic(payload, max_len=None)
+            assert sec not in out, f"{label} leaked secret"
