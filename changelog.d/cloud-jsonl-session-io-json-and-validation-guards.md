@@ -1,0 +1,3 @@
+### Security
+
+- Hardened `skills/session-finder/jsonl_session.py` with `O_CLOEXEC` regular-file opening, bounded JSONL streaming (line, file, record, nesting-depth, and Python 3.10+ integer-digit caps plus duplicate-key and non-standard constant rejection), strict `bool`-for-`int` and control/bidi/surrogate path/env validation, non-splitting UTF-8 truncation, `KeyboardInterrupt` exit code 130 in `main()`, and an O(N) idempotent diagnostic sanitizer covering terminal escapes, controls, surrogates, private key blocks, credentials, headers, CLI flags, env/YAML/JSON values, and malformed or encoded URL userinfo (#1901)
