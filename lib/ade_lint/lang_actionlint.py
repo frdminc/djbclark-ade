@@ -27,6 +27,7 @@ import sys
 import tempfile
 from collections.abc import Sequence
 from pathlib import Path
+from typing import TextIO
 
 from ade_lint import core
 
@@ -35,6 +36,23 @@ WORKFLOW = re.compile(r"^\.github/workflows/[^/]+\.ya?ml$")
 CONFIG_NAMES = (".github/actionlint.yaml", ".github/actionlint.yml")  # actionlint prefers the first
 PROJECT = "root"  # the copy of the repo, in a temporary directory
 OPEN_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+WORKFLOW_CMD_PREFIX = re.compile(r"^(\s*)::")
+
+
+def _clean_line(text: str) -> str:
+    """Neutralize control characters, legacy `##[`, and leading `::` GitHub workflow commands on one line."""
+    return WORKFLOW_CMD_PREFIX.sub(r"\1:?:", core.diagnostic_line(text).replace("##[", "#?["))
+
+
+def _clean_multiline(text: str) -> str:
+    """Clean multi-line tool output line by line, keeping only `\\n` breaks."""
+    return "\n".join(_clean_line(line) for line in text.splitlines())
+
+
+def _emit_cleaned(data: bytes, stream: TextIO) -> None:
+    """Print tool output cleaned line by line without adding a prefix."""
+    for line in data.decode("utf-8", "replace").splitlines():
+        print(_clean_line(line), file=stream, flush=True)
 
 
 def select(root: Path, tracked: Sequence[str]) -> list[str]:
@@ -113,7 +131,7 @@ def _audit_batch(tool: str, root: Path, work: Path, batch: Sequence[str]) -> lis
                           omit_env=("GH_TOKEN", "GITHUB_TOKEN", "ZIZMOR_GITHUB_TOKEN", "ZIZMOR_CONFIG",
                                      "ZIZMOR_OFFLINE", "ZIZMOR_NO_ONLINE_AUDITS"))
     if proc.returncode:
-        detail = core.diagnostic_line(proc.stderr.decode("utf-8", "replace").strip()[-1000:])
+        detail = _clean_line(proc.stderr.decode("utf-8", "replace").strip()[-1000:])
         raise core.LintError(f"zizmor could not audit (exit {proc.returncode}): {detail}")
     diagnostics = []
     try:
@@ -132,9 +150,10 @@ def _audit_batch(tool: str, root: Path, work: Path, batch: Sequence[str]) -> lis
             if file not in batch:
                 raise ValueError
             row = location["concrete"]["location"]["start_point"]["row"] + 1
-            line = core.diagnostic_line(f"{file}:{row}: {ident} "
-                                        f"({severity.lower()} severity, {confidence.lower()} confidence): "
-                                        f"{finding['desc']}")
+            desc = _clean_line(str(finding["desc"]))
+            line = _clean_line(f"{file}:{row}: {ident} "
+                               f"({severity.lower()} severity, {confidence.lower()} confidence): "
+                               f"{desc}")
             diagnostics.append((line, ident != "unpinned-uses"))
     except (KeyError, StopIteration, TypeError, ValueError):
         raise core.LintError("zizmor returned an invalid JSON v1 report") from None
@@ -181,7 +200,7 @@ def check(root: Path, files: Sequence[str], *, strict_workflows: bool = False) -
         _no_repo_above(base)
         probe = core.read_tool([*runner, "-version"], root, cwd=work)
         if probe.returncode != 0:  # `uvx` exits 1 when it cannot fetch the package, which a run would read as findings
-            detail = probe.stderr.decode("utf-8", "replace").strip()[-2000:]
+            detail = _clean_multiline(probe.stderr.decode("utf-8", "replace").strip()[-2000:])
             print(f"ade-lint: actionlint: `{' '.join(runner)} -version` failed (exit {probe.returncode}), so "
                   f"actionlint is not available\n{detail}", file=sys.stderr, flush=True)
             return core.NO_TOOL
@@ -196,7 +215,10 @@ def check(root: Path, files: Sequence[str], *, strict_workflows: bool = False) -
               f"pyflakes: {pyflakes or 'not on PATH'}", file=sys.stderr, flush=True)
         result = core.CLEAN
         for batch in core.batches(files):
-            rc = core.run_tool([*runner, *flags, "--", *batch], root, cwd=work)
+            proc = core.read_tool([*runner, *flags, "--", *batch], root, cwd=work)
+            _emit_cleaned(proc.stdout, sys.stdout)
+            _emit_cleaned(proc.stderr, sys.stderr)
+            rc = proc.returncode
             if rc == 1:
                 result = max(result, core.FINDINGS)
             elif rc != 0:  # 2: bad command line; 3: a fatal error, such as a config actionlint cannot read
