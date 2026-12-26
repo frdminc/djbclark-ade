@@ -1,0 +1,2 @@
+### Security
+- Hardened `skills/ingest-web-ai/scripts/normalize_export.py` with `dir_fd` `O_NOFOLLOW` bounded regular-file reads (`S_ISREG`, `st_nlink == 1`, strict UTF-8), atomic `0o600` temp-file writes (`mkstemp` + `fchmod` + `fsync` + `dir_fd` `os.replace` + parent-dir `fsync`), iterative O(N) strict RFC 8259 JSON pre-parsing (depth/node/digit/surrogate/duplicate-key/finite-float bounds), exact-type and control-character validation, and an O(N) idempotent diagnostic sanitizer for CLI and error stderr output (#1885)
