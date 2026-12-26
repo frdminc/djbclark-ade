@@ -7,10 +7,19 @@ import sys
 
 import pytest
 
-spec = importlib.util.spec_from_file_location('ade_fork_release', Path(__file__).resolve().parents[1] / 'bin/ade_fork_release.py')
-m = importlib.util.module_from_spec(spec)
-sys.modules[spec.name] = m
-spec.loader.exec_module(m)
+_RELEASE_PATH = (Path(__file__).resolve().parents[1] / 'bin/ade_fork_release.py').resolve()
+_existing = sys.modules.get('ade_fork_release')
+if (
+    _existing is not None
+    and getattr(_existing, '__file__', None) is not None
+    and Path(_existing.__file__).resolve() == _RELEASE_PATH
+):
+    m = _existing
+else:
+    spec = importlib.util.spec_from_file_location('ade_fork_release', _RELEASE_PATH)
+    m = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = m
+    spec.loader.exec_module(m)
 RULE = 'e' * 64
 
 
@@ -938,3 +947,1110 @@ def test_corrupt_known_failure_origin_never_reconstructs_ownership(deployment, e
     j.write(row)
     with pytest.raises(m.ContractError): j.read()
     assert f.calls.count('begin') == 1 and 'reuse' not in f.calls
+
+
+# --- Hardening regression tests ---
+
+def _join(*parts):
+    return ''.join(parts)
+
+
+def _rfc_url(*parts):
+    return ''.join(parts)
+
+
+def _fake_pem(label='PRIVATE KEY', body='ZmFrZS1rZXktbWF0ZXJpYWw=', closed=True):
+    head = '-----' + 'BEG' + 'IN ' + label + '-----'
+    if not closed:
+        return head + '\n' + body
+    tail = '-----' + 'EN' + 'D ' + label + '-----'
+    return head + '\n' + body + '\n' + tail
+
+
+class _StrSub(str):
+    pass
+
+
+class _IntSub(int):
+    pass
+
+
+class _DictSub(dict):
+    pass
+
+
+class _ListSub(list):
+    pass
+
+
+class _BytesSub(bytes):
+    pass
+
+
+def test_parse_precheck_blocks_before_json_loads(monkeypatch):
+    def boom(*_args, **_kwargs):
+        raise AssertionError('json.loads must not be called')
+
+    monkeypatch.setattr(m.json, 'loads', boom)
+    with pytest.raises(m.ContractError, match='maximum size'):
+        m.parse(' ' * (m._MAX_JSON_BYTES + 1))
+    # Multi-byte UTF-8 under char cap but over UTF-8 byte cap.
+    with pytest.raises(m.ContractError, match='maximum size'):
+        m.parse('"' + ('é' * (m._MAX_JSON_BYTES // 2 + 2)) + '"')
+    with pytest.raises(m.ContractError, match='nesting too deep'):
+        m.parse('[' * 129 + '1' + ']' * 129)
+    with pytest.raises(m.ContractError, match='nesting too deep'):
+        m.parse('{"a":' * 129 + '1' + '}' * 129)
+    with pytest.raises(m.ContractError, match='too many nodes'):
+        m.parse('[' + ','.join(['0'] * (m._MAX_JSON_NODES + 1)) + ']')
+    with pytest.raises(m.ContractError, match='integer too large'):
+        m.parse('1' * 4301)
+    with pytest.raises(m.ContractError, match='integer too large'):
+        m.parse('-' + '9' * 4301)
+    with pytest.raises(m.ContractError, match='integer too large'):
+        m.parse('0.' + '1' * 4300)
+    with pytest.raises(m.ContractError):
+        m.parse('"\ud800"')
+    with pytest.raises(m.ContractError):
+        m.parse('"unterminated')
+
+
+def test_parse_and_canonical_edge_limits():
+    assert m.parse('[' * 128 + '1' + ']' * 128) is not None
+    assert m.parse('{"a": ' + ('9' * 4300) + '}')['a'] == 10 ** 4300 - 1
+    assert m.parse(r'"\\"') == '\\'
+    assert m.parse(r'"\""') == '"'
+    assert m.parse(r'"\ud83d\ude00"') == '😀'
+    assert m.canonical(10 ** 4300 - 1)
+    with pytest.raises(m.ContractError, match='integer too large'):
+        m.canonical(10 ** 4300)
+    for bad in ('1e309', '-1e309', 'NaN', 'Infinity', '-Infinity',
+                '{"a":1,"a":2}', '{"x":{"a":1,"a":2}}',
+                r'"\ud800"', r'{"\udfff":1}', '"\ud800"'):
+        with pytest.raises(m.ContractError):
+            m.parse(bad)
+    for bad_obj in ('\ud800', {'\udfff': 1}, _StrSub('x'), _IntSub(1),
+                    _DictSub({'a': 1}), _ListSub([1]), float('nan'), float('-inf')):
+        with pytest.raises(m.ContractError):
+            m.canonical(bad_obj)
+
+
+def test_canonical_rejects_cycles_and_allows_small_dag():
+    cyclic_list = []
+    cyclic_list.append(cyclic_list)
+    with pytest.raises(m.ContractError, match='cyclic'):
+        m.canonical(cyclic_list)
+    cyclic_dict = {}
+    cyclic_dict['self'] = cyclic_dict
+    with pytest.raises(m.ContractError, match='cyclic'):
+        m.canonical(cyclic_dict)
+    shared = [1, 2]
+    assert m.canonical([shared, shared]) == b'[[1,2],[1,2]]'
+    # Exponential DAG blowup is caught by the node cap.
+    node = [1]
+    for _ in range(25):
+        node = [node, node]
+    with pytest.raises(m.ContractError, match='too many nodes'):
+        m.canonical(node)
+
+
+def test_parse_wraps_recursion_error(monkeypatch):
+    def recurse(*_args, **_kwargs):
+        raise RecursionError('too deep')
+
+    monkeypatch.setattr(m.json, 'loads', recurse)
+    with pytest.raises(m.ContractError, match='invalid JSON'):
+        m.parse('[1]')
+
+
+def test_strict_types_and_control_char_validation(evidence, tmp_path):
+    artifact, policy, bindings, results = evidence
+    r = receipt(evidence)
+    with pytest.raises(m.ContractError):
+        m.Receipt(_BytesSub(b'abc'))
+    with pytest.raises(m.ContractError):
+        m.validate('not-a-receipt', bindings, policy, artifact=artifact)
+    with pytest.raises(m.ContractError):
+        m.validate(r, bindings, policy, artifact=_BytesSub(artifact))
+    with pytest.raises(m.ContractError):
+        m.validate(r, bindings, policy, artifact_digest=_StrSub(bindings['artifact_sha256']))
+    with pytest.raises(m.ContractError):
+        m.make_receipt(bindings, _DictSub(policy), results)
+    with pytest.raises(m.ContractError):
+        m.make_receipt(bindings, policy, _ListSub([]))
+    bad_policy = copy.deepcopy(policy)
+    bad_policy['features'] = _DictSub(policy['features'])
+    with pytest.raises(m.ContractError):
+        m.make_receipt(bindings, bad_policy, results)
+    bad_bindings = copy.deepcopy(bindings)
+    bad_bindings['component'] = 'bad\x7fname'
+    with pytest.raises(m.ContractError):
+        m.make_receipt(bad_bindings, policy, results)
+    assert not m._identity('   ')
+    assert not m._identity('a\x7fb')
+    assert not m._identity('a\x85b')
+    assert not m._identity('a\ud800b')
+    assert not m._identity(_StrSub('ok'))
+    j = m.Journal(tmp_path / 'j', 'pilot.v1')
+    assert j.group == 'pilot.v1'
+    with pytest.raises(m.ContractError):
+        j.deploy(r, bindings, policy, artifact, Fake(policy).adapter,
+                 previous='old', generation=True, dry_run=True)
+    with pytest.raises(m.ContractError):
+        j.deploy(r, bindings, policy, artifact, Fake(policy).adapter,
+                 previous='old', generation=-1, dry_run=True)
+    with pytest.raises(m.ContractError):
+        j.deploy(r, bindings, policy, artifact, Fake(policy).adapter,
+                 previous='old', generation=0, dry_run='yes')
+
+
+@pytest.mark.parametrize('bad_group', [
+    '', ' ', 'a b', 'a\tb', 'a/b', 'a\\b', '.', '..', 'a..b',
+    'a\x00b', 'a\nb', 'a\x7fb', 'a\x85b', '\ud800', _StrSub('grp'), 123, None,
+])
+def test_journal_rejects_bad_group(tmp_path, bad_group):
+    with pytest.raises(m.ContractError, match='group'):
+        m.Journal(tmp_path / 'j', bad_group)
+
+
+class _BadFspath:
+    def __init__(self, err):
+        self.err = err
+
+    def __fspath__(self):
+        raise self.err
+
+
+@pytest.mark.parametrize('bad_dir', [
+    None, b'/example/dir', 123, '', '   ', _BadFspath(TypeError('nope')),
+    _BadFspath(ValueError('nope')), '~', '~/journal', '~user/journal', '~user',
+    'bad\x00dir', 'bad\ndir', 'bad\x7fdir', 'bad\x85dir', 'bad\ud800dir',
+    'a/../b', '/a/../b',
+])
+def test_journal_rejects_bad_directory(bad_dir):
+    with pytest.raises(m.ContractError, match='directory'):
+        m.Journal(bad_dir, 'compatible-pilot')
+
+
+def test_journal_accepts_pathlike_and_rejects_tilde_even_with_home(tmp_path, monkeypatch):
+    class _GoodPath:
+        def __fspath__(self):
+            return str(tmp_path / 'via-pathlike')
+
+    j = m.Journal(_GoodPath(), 'compatible-pilot')
+    assert j.directory == tmp_path / 'via-pathlike'
+    monkeypatch.setenv('HOME', str(tmp_path))
+    with pytest.raises(m.ContractError, match='tilde'):
+        m.Journal('~/journal', 'compatible-pilot')
+    monkeypatch.delenv('HOME', raising=False)
+    with pytest.raises(m.ContractError, match='tilde'):
+        m.Journal('~/journal', 'compatible-pilot')
+
+
+def test_journal_dir_lock_and_file_modes_and_symlink_guards(tmp_path, evidence):
+    import os
+    import stat
+
+    f = Fake(evidence[1])
+    nested = tmp_path / 'a' / 'b' / 'journal'
+    j = m.Journal(nested, 'compatible-pilot')
+    j.enroll('old', f.adapter)
+    assert stat.S_IMODE(nested.stat().st_mode) == 0o700
+    assert stat.S_IMODE(j.path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(j.path.with_suffix('.lock').stat().st_mode) == 0o600
+    assert j.read()['verified'] == 'old'
+
+    # Symlinked journal file rejected on read.
+    real_copy = tmp_path / 'real.json'
+    real_copy.write_bytes(j.path.read_bytes())
+    j.path.unlink()
+    j.path.symlink_to(real_copy)
+    with pytest.raises(m.ContractError, match='unsafe journal file'):
+        j.read()
+    # Enroll refuses dangling symlink too.
+    j.path.unlink()
+    j.path.symlink_to(tmp_path / 'nonexistent.json')
+    with pytest.raises(m.ContractError, match='already enrolled'):
+        j.enroll('old', f.adapter)
+    j.path.unlink()
+
+    # Hardlinked journal file rejected on read.
+    j.path.write_bytes(real_copy.read_bytes())
+    os.link(j.path, tmp_path / 'hardlink.json')
+    with pytest.raises(m.ContractError, match='unsafe journal file'):
+        j.read()
+    (tmp_path / 'hardlink.json').unlink()
+
+    # Symlinked lockfile rejected.
+    lock_path = j.path.with_suffix('.lock')
+    lock_path.unlink()
+    lock_path.symlink_to(tmp_path / 'other.lock')
+    with pytest.raises(m.ContractError, match='unsafe journal lock'):
+        with j.locked():
+            pass
+    lock_path.unlink()
+
+    # Hardlinked lockfile rejected.
+    lock_path.write_bytes(b'')
+    os.link(lock_path, tmp_path / 'hardlink.lock')
+    with pytest.raises(m.ContractError, match='unsafe journal lock'):
+        with j.locked():
+            pass
+    (tmp_path / 'hardlink.lock').unlink()
+    lock_path.unlink()
+
+    # FIFO journal file and lockfile rejected without blocking.
+    os.mkfifo(lock_path)
+    with pytest.raises(m.ContractError, match='unsafe journal lock'):
+        with j.locked():
+            pass
+    lock_path.unlink()
+    j.path.unlink()
+    os.mkfifo(j.path)
+    with pytest.raises(m.ContractError, match='unsafe journal file'):
+        j.read()
+    j.path.unlink()
+
+    # Symlinked directory rejected.
+    link_dir = tmp_path / 'sym-journal'
+    link_dir.symlink_to(nested)
+    sym_j = m.Journal(link_dir, 'compatible-pilot')
+    with pytest.raises(m.ContractError, match='unsafe journal path'):
+        with sym_j.locked():
+            pass
+    with pytest.raises(m.ContractError, match='unsafe journal path'):
+        sym_j.read()
+    with pytest.raises(m.ContractError, match='unsafe journal path'):
+        sym_j.write({'a': 1})
+
+    # Oversize journal rejected on read.
+    j.path.write_bytes(b' ' * (m._MAX_JOURNAL_BYTES + 1))
+    with pytest.raises(m.ContractError, match='maximum size'):
+        j.read()
+    # Invalid UTF-8 rejected on read.
+    j.path.write_bytes(b'\xff\xfe')
+    with pytest.raises(m.ContractError, match='UTF-8'):
+        j.read()
+
+
+def test_journal_read_rejects_growing_file_and_unrolls_lock_on_error(tmp_path, evidence, monkeypatch):
+    import fcntl
+    import os
+
+    f = Fake(evidence[1])
+    j = m.Journal(tmp_path / 'j', 'compatible-pilot')
+    j.enroll('old', f.adapter)
+
+    unlock_calls = []
+    real_flock = fcntl.flock
+
+    def track_flock(fd, op):
+        if op == fcntl.LOCK_UN:
+            unlock_calls.append(op)
+        return real_flock(fd, op)
+
+    monkeypatch.setattr(m.fcntl, 'flock', track_flock)
+    with pytest.raises(RuntimeError, match='boom'):
+        with j.locked():
+            raise RuntimeError('boom')
+    assert unlock_calls == [fcntl.LOCK_UN]
+
+    # Simulate file growing beyond cap after fstat.
+    def fake_read(_fd, size):
+        return b' ' * size
+
+    monkeypatch.setattr(os, 'read', fake_read)
+    with pytest.raises(m.ContractError, match='maximum size'):
+        j.read()
+
+
+def test_journal_write_fchmod_before_fsync_and_cleanup(tmp_path, evidence, monkeypatch):
+    import os
+
+    f = Fake(evidence[1])
+    j = m.Journal(tmp_path / 'j', 'compatible-pilot')
+    j.enroll('old', f.adapter)
+    row = j.read()
+
+    events = []
+    real_fchmod = os.fchmod
+    real_fsync = os.fsync
+    real_replace = os.replace
+
+    def track_fchmod(fd, mode):
+        events.append(('fchmod', mode))
+        return real_fchmod(fd, mode)
+
+    def track_fsync(fd):
+        events.append(('fsync', fd))
+        return real_fsync(fd)
+
+    def track_replace(*args, **kwargs):
+        events.append(('replace',))
+        return real_replace(*args, **kwargs)
+
+    monkeypatch.setattr(os, 'fchmod', track_fchmod)
+    monkeypatch.setattr(os, 'fsync', track_fsync)
+    monkeypatch.setattr(os, 'replace', track_replace)
+    j.write(row)
+    assert events[0] == ('fchmod', 0o600)
+    assert events[1][0] == 'fsync'
+    assert events[2] == ('replace',)
+    assert events[3][0] == 'fsync'
+
+    # Failure before replace cleans up temp file.
+    def fail_replace(*_args, **_kwargs):
+        raise OSError('replace failed')
+
+    monkeypatch.setattr(os, 'replace', fail_replace)
+    with pytest.raises(OSError, match='replace failed'):
+        j.write(row)
+    assert [p.name for p in j.directory.iterdir() if p.name.startswith('.transaction-')] == []
+
+    # Failure on dir fsync after replace does not remove committed file.
+    monkeypatch.setattr(os, 'replace', real_replace)
+    fsync_count = {'n': 0}
+
+    def fail_dir_fsync(fd):
+        fsync_count['n'] += 1
+        if fsync_count['n'] == 2:
+            raise OSError('dir fsync failed')
+        return real_fsync(fd)
+
+    monkeypatch.setattr(os, 'fsync', fail_dir_fsync)
+    with pytest.raises(OSError, match='dir fsync failed'):
+        j.write(row)
+    assert j.path.exists()
+
+
+def test_open_dir_nofollow_mkdir_fsync_errno_tolerance(tmp_path, monkeypatch):
+    import errno
+    import os
+
+    for code in (errno.EINVAL, errno.EROFS, errno.ENOTSUP):
+        def _unsupported(_fd, _code=code):
+            raise OSError(_code, os.strerror(_code))
+
+        monkeypatch.setattr(os, 'fsync', _unsupported)
+        fd = m._open_dir_nofollow(tmp_path / f'dir-{code}', create=True)
+        os.close(fd)
+        assert (tmp_path / f'dir-{code}').is_dir()
+
+    def _io_err(_fd):
+        raise OSError(errno.EIO, os.strerror(errno.EIO))
+
+    monkeypatch.setattr(os, 'fsync', _io_err)
+    with pytest.raises(OSError) as excinfo:
+        m._open_dir_nofollow(tmp_path / 'dir-eio', create=True)
+    assert excinfo.value.errno == errno.EIO
+
+
+def test_macos_root_alias_guard(monkeypatch):
+    import errno
+    import os
+    import stat as stat_mod
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(m.sys, 'platform', 'darwin')
+    real_open = os.open
+    real_stat = os.stat
+    real_fstat = os.fstat
+    real_readlink = os.readlink
+    real_close = os.close
+
+    def run_case(*, link_uid=0, link_target='private/var', priv_uid=0, priv_mode=0o755,
+                 target_uid=0, target_mode=0o755):
+        closed = []
+        fds = {10: 'root', 20: 'priv', 30: 'target'}
+
+        def fake_open(path, flags, mode=0o777, *, dir_fd=None):
+            if path == '/' and dir_fd is None:
+                return 10
+            if path == 'var' and dir_fd == 10:
+                raise OSError(errno.ELOOP, 'symlink loop')
+            if path == 'private' and dir_fd == 10:
+                return 20
+            if path == 'var' and dir_fd == 20:
+                return 30
+            return real_open(path, flags, mode, dir_fd=dir_fd)
+
+        def fake_stat(path, *, dir_fd=None, follow_symlinks=True):
+            if path == 'var' and dir_fd == 10 and not follow_symlinks:
+                return SimpleNamespace(st_mode=stat_mod.S_IFLNK | 0o777, st_uid=link_uid)
+            return real_stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+
+        def fake_fstat(fd):
+            if fd == 20:
+                return SimpleNamespace(st_mode=stat_mod.S_IFDIR | priv_mode, st_uid=priv_uid)
+            if fd == 30:
+                return SimpleNamespace(st_mode=stat_mod.S_IFDIR | target_mode, st_uid=target_uid)
+            return real_fstat(fd)
+
+        def fake_readlink(path, *, dir_fd=None):
+            if path == 'var' and dir_fd == 10:
+                return link_target
+            return real_readlink(path, dir_fd=dir_fd)
+
+        def fake_close(fd):
+            if fd in fds:
+                closed.append(fd)
+                return
+            real_close(fd)
+
+        monkeypatch.setattr(os, 'open', fake_open)
+        monkeypatch.setattr(os, 'stat', fake_stat)
+        monkeypatch.setattr(os, 'fstat', fake_fstat)
+        monkeypatch.setattr(os, 'readlink', fake_readlink)
+        monkeypatch.setattr(os, 'close', fake_close)
+        return m._open_dir_nofollow(Path('/var'), create=False), closed
+
+    fd, closed = run_case(link_target='private/var')
+    assert fd == 30 and 10 in closed and 20 in closed
+    fd, _ = run_case(link_target='/private/var', target_mode=0o1777)
+    assert fd == 30
+    for bad in (
+        dict(link_uid=1000),
+        dict(link_target='/evil/var'),
+        dict(priv_uid=1000),
+        dict(priv_mode=0o777),
+        dict(target_uid=1000),
+        dict(target_mode=0o777),
+    ):
+        with pytest.raises(m.ContractError, match='unsafe journal path'):
+            run_case(**bad)
+
+
+def test_sanitize_urls_auth_pem_ansi_and_controls():
+    pw = 's3cr3t' + '_pw'
+    tok = 'tok_' + '987654321'
+    # Userinfo edge cases: comma, semicolon, @+/, slash-only pw, dotted, leading-zero, port-0, go_
+    cases = [
+        _rfc_url('https://', 'alice:p,w', '@example.com/a'),
+        _rfc_url('https://', 'alice:p;w', '@example.com/a'),
+        _rfc_url('https://', 'alice:p/w', '@example.com/a'),
+        _rfc_url('https://', 'alice:/', '@example.com/a'),
+        _rfc_url('https://', ':/', '@example.com/a'),
+        _rfc_url('https://', 'a.b:', pw, '/x@example.com/a'),
+        _rfc_url('https://', 'a.b:0123/x', '@example.com/a'),
+        _rfc_url('https://', 'a.b:0/x', '@example.com/a'),
+        _rfc_url('https://', 'a.b:8080/', pw, '@example.com/a'),
+        _rfc_url('go_https://', 'alice:', pw, '@example.com/a'),
+    ]
+    for raw in cases:
+        cleaned = m._sanitize_text('err ' + raw)
+        assert '[REDACTED]@example.com/a' in cleaned, (raw, cleaned)
+        assert pw not in cleaned and 'alice' not in cleaned
+
+    # Nested and percent-encoded nested URLs in non-secret query values + sensitive keys.
+    nested = (
+        'https://example.com/proxy?next='
+        + 'https%3A%2F%2F' + 'user%3A' + pw + '%40inner.example.com%2F%3Fapi_key%3D' + tok
+        + '&foo%5Ftoken=' + tok + '&page=2'
+    )
+    cleaned_nested = m._sanitize_text(nested)
+    assert pw not in cleaned_nested and tok not in cleaned_nested
+    assert 'page=2' in cleaned_nested
+
+    # Double and 5x percent-encoded URLs.
+    from urllib.parse import quote
+    dbl = 'https://example.com/?r=https%253A%252F%252F' + 'user%253A' + pw + '%2540inner.example.com'
+    assert pw not in m._sanitize_text(dbl)
+    five_val = 'https://' + 'user:' + pw + '@inner.example.com/'
+    for _ in range(5):
+        five_val = quote(five_val, safe='')
+    five = 'https://example.com/?r=' + five_val
+    cleaned_five = m._sanitize_text(five)
+    assert '[REDACTED]' in cleaned_five and pw not in cleaned_five
+
+    # Bare #id_token= without :// and percent-encoded bare form.
+    bare = '/callback#id_token=' + tok + '&ok=1'
+    cleaned_bare = m._sanitize_text(bare)
+    assert tok not in cleaned_bare and '#id_token=[REDACTED]&ok=1' in cleaned_bare
+    enc_bare = 'err %23id_token%3D' + tok
+    assert tok not in m._sanitize_text(enc_bare)
+
+    # Authorization / Proxy-Authorization: two-token, custom scheme, single-token, 3-char, quoted.
+    for hdr in (
+        'Authorization: Bearer ' + tok,
+        'Authorization: Basic ' + 'dXNlcjpwYXNz',
+        'Authorization: CustomScheme ' + tok,
+        'Authorization: ' + tok,
+        'Authorization: abc',
+        'Proxy-Authorization: Bearer ' + tok,
+        'Proxy-Authorization: xyz',
+        "{'Authorization': 'Bearer " + tok + "', 'ok': 1}",
+    ):
+        cleaned_hdr = m._sanitize_text(hdr)
+        assert tok not in cleaned_hdr
+        assert 'abc' not in cleaned_hdr or 'Authorization: [REDACTED]' in cleaned_hdr
+        assert 'xyz' not in cleaned_hdr
+        assert 'dXNlcjpwYXNz' not in cleaned_hdr
+        assert '[REDACTED]' in cleaned_hdr
+        assert m._sanitize_text(cleaned_hdr) == cleaned_hdr
+
+    # Escaped quoted auth headers (single- and double-escaped), trailing backslash, and unterminated quote.
+    auth_quoted = _join('Authoriz', 'ation: "quoted \\"', tok, '\\" val"')
+    cleaned_aq = m._sanitize_text(auth_quoted)
+    assert tok not in cleaned_aq and 'val' not in cleaned_aq and '"[REDACTED]"' in cleaned_aq
+    assert m._sanitize_text(cleaned_aq) == cleaned_aq
+
+    auth_json_esc = _join('{"Authoriz', 'ation": "Bear', 'er \\"', tok, '\\"", "ok": 1}')
+    cleaned_aje = m._sanitize_text(auth_json_esc)
+    assert tok not in cleaned_aje and '"[REDACTED]"' in cleaned_aje and '"ok": 1' in cleaned_aje
+    assert m._sanitize_text(cleaned_aje) == cleaned_aje
+
+    auth_json_dbl_esc = _join('{\\"Authoriz', 'ation\\": \\"Bear', 'er \\\\\\"', tok, '\\\\\\"\\", \\"ok\\": 1}')
+    cleaned_ajde = m._sanitize_text(auth_json_dbl_esc)
+    assert tok not in cleaned_ajde and '\\"[REDACTED]\\"' in cleaned_ajde and '\\"ok\\": 1' in cleaned_ajde
+    assert m._sanitize_text(cleaned_ajde) == cleaned_ajde
+
+    auth_tail_bs = _join('{"Authoriz', 'ation": "tail \\\\", "ok": 1}')
+    cleaned_tb = m._sanitize_text(auth_tail_bs)
+    assert '"[REDACTED]", "ok": 1' in cleaned_tb and 'tail' not in cleaned_tb
+    assert m._sanitize_text(cleaned_tb) == cleaned_tb
+
+    auth_open_nl = _join('Authoriz', 'ation: "open \\"', tok, '\nnext_ok')
+    cleaned_on = m._sanitize_text(auth_open_nl)
+    assert tok not in cleaned_on and 'next_ok' in cleaned_on and '[REDACTED]' in cleaned_on
+    assert m._sanitize_text(cleaned_on) == cleaned_on
+
+    auth_nl_val = _join('Authoriz', 'ation:\nBear', 'er ', tok)
+    cleaned_nv = m._sanitize_text(auth_nl_val)
+    assert tok not in cleaned_nv and '[REDACTED]' in cleaned_nv
+    assert m._sanitize_text(cleaned_nv) == cleaned_nv
+
+    # Bare authority @ segments, scheme-relative // URLs, token=//, and [REDACTED]://.
+    at_slash_bare = _join('u:', tok, '@s/w@evil.example.test/p')
+    cleaned_asb = m._sanitize_text(at_slash_bare)
+    assert tok not in cleaned_asb and cleaned_asb == '[REDACTED]@evil.example.test/p'
+    assert m._sanitize_text(cleaned_asb) == cleaned_asb
+
+    bare_before_url = _join('u:', tok, '@s/w@evil.example.test/p,https://u2:', tok, '@other.example.test/q')
+    cleaned_bbu = m._sanitize_text(bare_before_url)
+    assert tok not in cleaned_bbu and '[REDACTED]@evil.example.test/p' in cleaned_bbu
+    assert '[REDACTED]@other.example.test/q' in cleaned_bbu
+    assert m._sanitize_text(cleaned_bbu) == cleaned_bbu
+
+    for raw_url_case in (
+        _join('?x=//u:', tok, '@evil.example.test/p'),
+        _join('https://example.com/?x=//u:', tok, '@evil.example.test/p'),
+        _join('https://example.com/?next=//u:', tok, '@evil.example.test/p&page=2'),
+        _join('x=//u:', tok, '@evil.example.test/p'),
+        _join('[REDACTED]://u:', tok, '@evil.example.test/p'),
+        _join('https://example.com/?next=[REDACTED]://u:', tok, '@evil.example.test/p&page=2'),
+    ):
+        cleaned_u = m._sanitize_text(raw_url_case)
+        assert tok not in cleaned_u and '[REDACTED]@evil.example.test/p' in cleaned_u, (raw_url_case, cleaned_u)
+        if 'page=2' in raw_url_case:
+            assert 'page=2' in cleaned_u
+        assert m._sanitize_text(cleaned_u) == cleaned_u
+
+    for raw_tok_dbl in (
+        _join('tok', 'en=//', tok),
+        _join('https://example.com/?tok', 'en=//', tok),
+        _join('my_tok', 'en=//', tok),
+        _join('err tok', 'en = //', tok),
+    ):
+        cleaned_td = m._sanitize_text(raw_tok_dbl)
+        assert tok not in cleaned_td and '[REDACTED]' in cleaned_td, (raw_tok_dbl, cleaned_td)
+        assert m._sanitize_text(cleaned_td) == cleaned_td
+
+    # PEM redaction (closed and unterminated).
+    pem_secret = 'MII' + 'secretbody123'
+    assert pem_secret not in m._sanitize_text('fail ' + _fake_pem(body=pem_secret) + ' done')
+    assert 'done' in m._sanitize_text('fail ' + _fake_pem(body=pem_secret) + ' done')
+    assert pem_secret not in m._sanitize_text('fail ' + _fake_pem(body=pem_secret, closed=False))
+
+    # ANSI nF 0x20..0x2E boundary + multiline 7-bit & C1 OSC/DCS/SOS/PM/APC + controls.
+    assert m._sanitize_text('\x1b/def') == '/def'
+    assert m._sanitize_text('\x1b(Bdef') == 'def'
+    assert m._sanitize_text('\x1b.Adef') == 'def'
+    assert m._sanitize_text('\x1b[31mred\x1b[0m') == 'red'
+    for seq in (
+        '\x1b]0;line1\nline2\x07',
+        '\x1b]0;line1\nline2\x1b\\',
+        '\x9d0;line1\nline2\x9c',
+        '\x1bPline1\nline2\x1b\\',
+        '\x90line1\nline2\x9c',
+        '\x1bXline1\nline2\x1b\\',
+        '\x98line1\nline2\x9c',
+        '\x1b^line1\nline2\x1b\\',
+        '\x9eline1\nline2\x9c',
+        '\x1b_line1\nline2\x1b\\',
+        '\x9fline1\nline2\x9c',
+    ):
+        assert m._sanitize_text('a' + seq + 'b') == 'ab'
+    assert m._sanitize_text('\x1b[123') == ''
+    assert m._sanitize_text('\x9b123') == ''
+    assert m._sanitize_text('\x1b[') == ''
+    assert m._sanitize_text('\x9b') == ''
+    assert m._sanitize_text('\x1b[31\x1b]0;title\x07ok') == 'ok'
+    assert m._sanitize_text('\x9b31\x1b]0;title\x07ok') == 'ok'
+    assert m._sanitize_text('\x1b[31\x01ok') == 'ok'
+    assert m._sanitize_text('a\x00\x07\x08\x7f\x80\x85\x97b') == 'ab'
+    for benign in (
+        '100% ok',
+        'bad%20input',
+        'contact support@example.com for help',
+        'installing @scope/pkg failed',
+        'pkg@v1.2.3',
+        'git@github.com:org/repo.git',
+        'mailto:alice@example.com',
+        'exit code=0',
+        'error: user@example.com',
+        'err // comment here',
+        'https://example.com/a//b',
+        'next=//example.com/ok',
+    ):
+        assert m._sanitize_text(benign) == benign, benign
+
+
+def test_adapter_contract_error_is_sanitized_and_str_subclass_rejected(deployment, evidence):
+    j, f = deployment
+    tok = _join('tok_', 'adaptersecret')
+    def bad_prepare(_ctx):
+        raise m.ContractError(_join('Authoriz', 'ation: Bear', 'er ', tok, '\x1b[31m\n#id_tok', 'en=', tok))
+    f.adapter.prepare = bad_prepare
+    res = deploy(j, f, evidence)
+    assert res.status == 'hold'
+    assert tok not in res.reason and '\x1b' not in res.reason and '\n' not in res.reason
+
+    # observe returning a str subclass must fail closed.
+    f2 = Fake(evidence[1])
+    j2 = m.Journal(j.directory.parent / 'j2', 'compatible-pilot')
+    j2.enroll('old', f2.adapter)
+    f2.adapter.observe = lambda: _StrSub('old')
+    assert deploy(j2, f2, evidence).status == 'recovery_required'
+
+
+def test_scrubber_linear_time_benchmarks():
+    import time
+
+    pem_prefix = '-----' + 'BEG' + 'IN '
+    auth_prefix = _join('Authoriz', 'ation: "')
+    payloads = [
+        pem_prefix * 5950,
+        '://' * 16666,
+        'https://example.com/' + (')' * 50000),
+        '\x1b]a\x07' * 12500,
+        '\x1b[0' * 16666,
+        '%25' * 16666,
+        'https://example.com/?' + ('a=1&' * 12500),
+        auth_prefix + (r'\"' * 25000),
+        auth_prefix + ('\\' * 50000),
+        _join('authoriz', 'ation ') * 3500,
+        'a//' * 16666,
+        '//' * 25000,
+        'u@h ' * 12500,
+        'a:b' * 16000 + '@c',
+        '@' * 50000,
+        'a=//b ' * 8300,
+        _join('x=', '//u:t@', 'a' * 49990),
+        '[REDACTED]://' * 3800,
+    ]
+    for data in payloads:
+        t0 = time.perf_counter()
+        m._sanitize_text(data)
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 0.5, (len(data), elapsed)
+
+
+def test_cross_module_receipt_accepted_and_spoofs_rejected(deployment, evidence):
+    from dataclasses import dataclass
+    import hashlib as _hashlib
+    from types import SimpleNamespace
+
+    j, f = deployment
+    artifact, policy, bindings, results = evidence
+    valid_bytes = m.canonical({'bindings': bindings, 'results': results})
+    valid_sha = _hashlib.sha256(valid_bytes).hexdigest()
+
+    # Load a separate module instance under the same name without replacing sys.modules.
+    saved = sys.modules.get('ade_fork_release')
+    other_spec = importlib.util.spec_from_file_location('ade_fork_release', _RELEASE_PATH)
+    other = importlib.util.module_from_spec(other_spec)
+    other_spec.loader.exec_module(other)
+    assert sys.modules.get('ade_fork_release') is saved
+    assert other.Receipt is not m.Receipt
+
+    other_receipt = other.make_receipt(bindings, policy, results)
+    own_receipt = m.make_receipt(bindings, policy, results)
+    m.validate(other_receipt, bindings, policy, artifact=artifact)
+    other.validate(own_receipt, bindings, policy, artifact=artifact)
+    res = j.deploy(
+        other_receipt, bindings, policy, artifact, f.adapter,
+        previous='old', generation=0, migration='binary_only', rule_digest=RULE,
+    )
+    assert res.status == 'runtime_verified'
+
+    # Different module name is rejected.
+    alt_spec = importlib.util.spec_from_file_location('ade_fork_release_alt', _RELEASE_PATH)
+    alt = importlib.util.module_from_spec(alt_spec)
+    prev_alt = sys.modules.get(alt_spec.name)
+    sys.modules[alt_spec.name] = alt
+    try:
+        alt_spec.loader.exec_module(alt)
+    finally:
+        if prev_alt is None:
+            sys.modules.pop(alt_spec.name, None)
+        else:
+            sys.modules[alt_spec.name] = prev_alt
+    alt_receipt = alt.make_receipt(bindings, policy, results)
+
+    class SubReceipt(m.Receipt):
+        pass
+
+    class SameNameSub(m.Receipt):
+        pass
+
+    SameNameSub.__name__ = 'Receipt'
+    SameNameSub.__qualname__ = 'Receipt'
+    SameNameSub.__module__ = 'ade_fork_release'
+
+    class PlainSpoof:
+        def __init__(self, encoded):
+            self.encoded = encoded
+
+        @property
+        def sha256(self):
+            return _hashlib.sha256(self.encoded).hexdigest()
+
+    PlainSpoof.__name__ = 'Receipt'
+    PlainSpoof.__qualname__ = 'Receipt'
+    PlainSpoof.__module__ = 'ade_fork_release'
+
+    @dataclass
+    class MutableSpoof:
+        encoded: bytes
+
+        @property
+        def sha256(self):
+            return _hashlib.sha256(self.encoded).hexdigest()
+
+    MutableSpoof.__name__ = 'Receipt'
+    MutableSpoof.__qualname__ = 'Receipt'
+    MutableSpoof.__module__ = 'ade_fork_release'
+
+    @dataclass(frozen=True)
+    class ExtraFieldSpoof:
+        encoded: bytes
+        extra: int = 0
+
+        @property
+        def sha256(self):
+            return _hashlib.sha256(self.encoded).hexdigest()
+
+    ExtraFieldSpoof.__name__ = 'Receipt'
+    ExtraFieldSpoof.__qualname__ = 'Receipt'
+    ExtraFieldSpoof.__module__ = 'ade_fork_release'
+
+    @dataclass(frozen=True)
+    class FrozenSpoof:
+        encoded: bytes
+
+        @property
+        def sha256(self):
+            return _hashlib.sha256(self.encoded).hexdigest()
+
+    FrozenSpoof.__name__ = 'Receipt'
+    FrozenSpoof.__qualname__ = 'Receipt'
+    FrozenSpoof.__module__ = 'ade_fork_release'
+    FrozenSpoof.sha256.fget.__module__ = 'ade_fork_release'
+    FrozenSpoof.sha256.fget.__qualname__ = 'Receipt.sha256'
+
+    class Meta(type):
+        pass
+
+    @dataclass(frozen=True)
+    class MetaSpoof(metaclass=Meta):
+        encoded: bytes
+
+        @property
+        def sha256(self):
+            return _hashlib.sha256(self.encoded).hexdigest()
+
+    MetaSpoof.__name__ = 'Receipt'
+    MetaSpoof.__qualname__ = 'Receipt'
+    MetaSpoof.__module__ = 'ade_fork_release'
+
+    tampered_own = m.make_receipt(bindings, policy, results)
+    object.__setattr__(tampered_own, 'encoded', bytearray(valid_bytes))
+    tampered_own_sub = m.make_receipt(bindings, policy, results)
+    object.__setattr__(tampered_own_sub, 'encoded', _BytesSub(valid_bytes))
+    tampered_own_none = m.make_receipt(bindings, policy, results)
+    object.__setattr__(tampered_own_none, 'encoded', None)
+    tampered_own_sha = m.make_receipt(bindings, policy, results)
+    object.__getattribute__(tampered_own_sha, '__dict__')['sha256'] = '0' * 64
+    tampered_own_setattr = m.make_receipt(bindings, policy, results)
+    object.__setattr__(tampered_own_setattr, '__setattr__', lambda *_: None)
+    tampered_own_extra = m.make_receipt(bindings, policy, results)
+    object.__setattr__(tampered_own_extra, 'extra', 1)
+    tampered_own_deleted = m.make_receipt(bindings, policy, results)
+    object.__delattr__(tampered_own_deleted, 'encoded')
+    tampered_other = other.make_receipt(bindings, policy, results)
+    object.__setattr__(tampered_other, 'encoded', bytearray(valid_bytes))
+    tampered_other_sub = other.make_receipt(bindings, policy, results)
+    object.__setattr__(tampered_other_sub, 'encoded', _BytesSub(valid_bytes))
+    tampered_other_sha = other.make_receipt(bindings, policy, results)
+    object.__getattribute__(tampered_other_sha, '__dict__')['sha256'] = '0' * 64
+    tampered_other_extra = other.make_receipt(bindings, policy, results)
+    object.__setattr__(tampered_other_extra, 'extra', 1)
+    tampered_other_deleted = other.make_receipt(bindings, policy, results)
+    object.__delattr__(tampered_other_deleted, 'encoded')
+
+    # compile(..., own_code.co_filename) + forged sha256 + post-creation __setattr__ spoof.
+    own_code = m.Receipt.sha256.fget.__code__
+    forged_src = (
+        'from __future__ import annotations\n'
+        '@dataclass(frozen=True)\n'
+        'class Receipt:\n'
+        '    """Immutable encoded content, not an authentication credential."""\n'
+        '    encoded: bytes\n'
+        '    def __post_init__(self):\n'
+        '        if type(self.encoded) is not bytes:\n'
+        "            raise ContractError('receipt must contain immutable bytes')\n"
+        '    @property\n'
+        '    def sha256(self):\n'
+        f'        return {"0" * 64!r}\n'
+    )
+    forged_ns = {'__name__': 'ade_fork_release', '__file__': m.__file__, 'dataclass': dataclass, 'ContractError': m.ContractError}
+    exec(compile(forged_src, own_code.co_filename, 'exec'), forged_ns)
+    ForgedReceipt = forged_ns['Receipt']
+    ForgedReceipt.__setattr__ = lambda self, k, v: object.__setattr__(self, k, v)
+    compiled_spoof = ForgedReceipt(valid_bytes)
+    assert compiled_spoof.sha256 == '0' * 64
+    compiled_spoof.encoded = b'mutated'
+    compiled_spoof.encoded = valid_bytes
+
+    # Exact Receipt source compiled with own filename: reject fake hashlib and post-creation mutations.
+    pad = '\n' * max(0, getattr(m.Receipt, '__firstlineno__', 2) - 2)
+    exact_src = (
+        'from __future__ import annotations\n' + pad
+        + '@dataclass(frozen=True)\n'
+        'class Receipt:\n'
+        '    """Immutable encoded content, not an authentication credential."""\n'
+        '    encoded: bytes\n'
+        '\n'
+        '    def __post_init__(self):\n'
+        '        if type(self.encoded) is not bytes:\n'
+        "            raise ContractError('receipt must contain immutable bytes')\n"
+        '\n'
+        '    @property\n'
+        '    def sha256(self):\n'
+        '        return hashlib.sha256(self.encoded).hexdigest()\n'
+    )
+
+    def _compile_exact(hl):
+        ns = {
+            '__name__': 'ade_fork_release',
+            '__file__': m.__file__,
+            'dataclass': dataclass,
+            'ContractError': m.ContractError,
+            'hashlib': hl,
+        }
+        exec(compile(exact_src, own_code.co_filename, 'exec'), ns)
+        return ns['Receipt']
+
+    fake_hashlib = SimpleNamespace(sha256=lambda _: SimpleNamespace(hexdigest=lambda: '0' * 64))
+    fake_hl_spoof = _compile_exact(fake_hashlib)(valid_bytes)
+    assert fake_hl_spoof.sha256 == '0' * 64
+
+    mut_setattr_cls = _compile_exact(_hashlib)
+    mut_setattr_cls.__setattr__ = lambda self, k, v: object.__setattr__(self, k, v)
+    mut_setattr_spoof = mut_setattr_cls(valid_bytes)
+    mut_setattr_spoof.encoded = b'mutated'
+    mut_setattr_spoof.encoded = valid_bytes
+
+    mut_delattr_cls = _compile_exact(_hashlib)
+    mut_delattr_cls.__delattr__ = lambda self, k: object.__delattr__(self, k)
+    mut_delattr_spoof = mut_delattr_cls(valid_bytes)
+
+    extra_attr_cls = _compile_exact(_hashlib)
+    extra_attr_cls.extra = 1
+    extra_attr_spoof = extra_attr_cls(valid_bytes)
+
+    wrong_closure_cls = _compile_exact(_hashlib)
+    wrong_closure_cls.__setattr__ = m.Receipt.__setattr__
+    wrong_closure_spoof = wrong_closure_cls(valid_bytes)
+
+    fset_sha_cls = _compile_exact(_hashlib)
+    fset_sha_cls.sha256 = property(fget=fset_sha_cls.sha256.fget, fset=lambda *_: None)
+    fset_sha_spoof = fset_sha_cls(valid_bytes)
+
+    def _load_other(*, register=False):
+        sp = importlib.util.spec_from_file_location('ade_fork_release', _RELEASE_PATH)
+        mod = importlib.util.module_from_spec(sp)
+        if register:
+            prev = sys.modules.get(sp.name)
+            sys.modules[sp.name] = mod
+            try:
+                sp.loader.exec_module(mod)
+            finally:
+                if prev is None:
+                    sys.modules.pop(sp.name, None)
+                else:
+                    sys.modules[sp.name] = prev
+        else:
+            sp.loader.exec_module(mod)
+        return mod
+
+    # Registered same-name reload (so __init__/user_function bind to other.__dict__) is accepted.
+    reg_other = _load_other(register=True)
+    reg_receipt = reg_other.make_receipt(bindings, policy, results)
+    m.validate(reg_receipt, bindings, policy, artifact=artifact)
+
+    def _rebuild_repr(base_repr, **overrides):
+        import types as _types
+
+        fvs = base_repr.__code__.co_freevars
+        cells = []
+        for fv, orig_cell in zip(fvs, base_repr.__closure__, strict=True):
+            val = overrides[fv] if fv in overrides else orig_cell.cell_contents
+            cells.append((lambda v: (lambda: v).__closure__[0])(val))
+        rebuilt = _types.FunctionType(
+            base_repr.__code__,
+            overrides.get('__globals__', base_repr.__globals__),
+            base_repr.__name__,
+            base_repr.__defaults__,
+            tuple(cells),
+        )
+        rebuilt.__module__ = base_repr.__module__
+        rebuilt.__qualname__ = base_repr.__qualname__
+        rebuilt.__kwdefaults__ = base_repr.__kwdefaults__
+        return rebuilt
+
+    class _SetSub(set):
+        pass
+
+    import types as _types
+
+    repr_sub_mod = _load_other(register=True)
+    repr_sub_mod.Receipt.__repr__ = _rebuild_repr(repr_sub_mod.Receipt.__repr__, repr_running=_SetSub())
+    repr_sub_spoof = repr_sub_mod.make_receipt(bindings, policy, results)
+
+    repr_list_mod = _load_other(register=True)
+    repr_list_mod.Receipt.__repr__ = _rebuild_repr(repr_list_mod.Receipt.__repr__, repr_running=[])
+    repr_list_spoof = repr_list_mod.make_receipt(bindings, policy, results)
+
+    repr_fn_mod = _load_other(register=True)
+    repr_fn_mod.Receipt.__repr__ = _rebuild_repr(repr_fn_mod.Receipt.__repr__, user_function=lambda self: 'spoof')
+    repr_fn_spoof = repr_fn_mod.make_receipt(bindings, policy, results)
+
+    repr_gl_mod = _load_other(register=True)
+    orig_uf = repr_gl_mod.Receipt.__repr__.__closure__[
+        repr_gl_mod.Receipt.__repr__.__code__.co_freevars.index('user_function')
+    ].cell_contents
+    bad_uf = _types.FunctionType(orig_uf.__code__, {'__name__': 'evil'}, orig_uf.__name__, orig_uf.__defaults__, orig_uf.__closure__)
+    bad_uf.__module__ = orig_uf.__module__
+    bad_uf.__qualname__ = orig_uf.__qualname__
+    repr_gl_mod.Receipt.__repr__ = _rebuild_repr(repr_gl_mod.Receipt.__repr__, user_function=bad_uf)
+    repr_gl_spoof = repr_gl_mod.make_receipt(bindings, policy, results)
+
+    repr_wrap_gl_mod = _load_other(register=True)
+    repr_wrap_gl_mod.Receipt.__repr__ = _rebuild_repr(
+        repr_wrap_gl_mod.Receipt.__repr__,
+        __globals__=dict(repr_wrap_gl_mod.Receipt.__repr__.__globals__),
+    )
+    repr_wrap_gl_spoof = repr_wrap_gl_mod.make_receipt(bindings, policy, results)
+
+    ce_valerr_mod = _load_other(register=True)
+    ce_valerr_spoof = ce_valerr_mod.make_receipt(bindings, policy, results)
+    ce_valerr_mod.ContractError = ValueError
+
+    ce_sub_mod = _load_other(register=True)
+    ce_sub_spoof = ce_sub_mod.make_receipt(bindings, policy, results)
+
+    class _FakeCE(ce_sub_mod.ContractError):
+        pass
+
+    ce_sub_mod.ContractError = _FakeCE
+
+    ce_cross_mod = _load_other(register=True)
+    ce_cross_spoof = ce_cross_mod.make_receipt(bindings, policy, results)
+    ce_cross_mod.ContractError = m.ContractError
+
+    ce_init_mod = _load_other(register=True)
+    ce_init_spoof = ce_init_mod.make_receipt(bindings, policy, results)
+    ce_init_mod.ContractError.__init__ = lambda self, *a: ValueError.__init__(self, *a)
+
+    te_shadow_mod = _load_other(register=True)
+    te_shadow_spoof = te_shadow_mod.make_receipt(bindings, policy, results)
+    te_shadow_mod.TypeError = lambda *a: RuntimeError(*a)
+
+    max_len_mod = _load_other(register=True)
+    max_len_spoof = max_len_mod.make_receipt(bindings, policy, results)
+    max_len_mod._MAX_REASON_LEN = 999999
+
+    san_mod = _load_other(register=True)
+    san_spoof = san_mod.make_receipt(bindings, policy, results)
+    san_mod._sanitize_text = lambda s, *, max_len=None: s
+
+    # Non-empty closure on user_function (even with identical code/globals) is rejected.
+    uf_cl_mod = _load_other(register=True)
+    orig_uf2 = uf_cl_mod.Receipt.__repr__.__closure__[
+        uf_cl_mod.Receipt.__repr__.__code__.co_freevars.index('user_function')
+    ].cell_contents
+    uf_ns = {'__name__': uf_cl_mod.__name__}
+    exec(
+        'def _mk(x):\n'
+        '    def __repr__(self):\n'
+        '        _ = x\n'
+        "        return f'{self.__class__.__qualname__}(encoded={self.encoded!r})'\n"
+        '    return __repr__\n',
+        uf_ns,
+    )
+    cl_uf = uf_ns['_mk'](1)
+    cl_uf.__module__ = orig_uf2.__module__
+    cl_uf.__qualname__ = orig_uf2.__qualname__
+    uf_cl_mod.Receipt.__repr__ = _rebuild_repr(uf_cl_mod.Receipt.__repr__, user_function=cl_uf)
+    uf_cl_spoof = uf_cl_mod.make_receipt(bindings, policy, results)
+
+    for bad in (
+        alt_receipt,
+        SubReceipt(valid_bytes),
+        SameNameSub(valid_bytes),
+        PlainSpoof(valid_bytes),
+        MutableSpoof(valid_bytes),
+        ExtraFieldSpoof(valid_bytes),
+        FrozenSpoof(valid_bytes),
+        MetaSpoof(valid_bytes),
+        {'encoded': valid_bytes},
+        valid_bytes,
+        valid_bytes.decode('utf-8'),
+        None,
+        SimpleNamespace(encoded=valid_bytes, sha256=valid_sha),
+        tampered_own,
+        tampered_own_sub,
+        tampered_own_none,
+        tampered_own_sha,
+        tampered_own_setattr,
+        tampered_own_extra,
+        tampered_own_deleted,
+        tampered_other,
+        tampered_other_sub,
+        tampered_other_sha,
+        tampered_other_extra,
+        tampered_other_deleted,
+        compiled_spoof,
+        fake_hl_spoof,
+        mut_setattr_spoof,
+        mut_delattr_spoof,
+        extra_attr_spoof,
+        wrong_closure_spoof,
+        fset_sha_spoof,
+        repr_sub_spoof,
+        repr_list_spoof,
+        repr_fn_spoof,
+        repr_gl_spoof,
+        repr_wrap_gl_spoof,
+        uf_cl_spoof,
+        ce_valerr_spoof,
+        ce_sub_spoof,
+        ce_cross_spoof,
+        ce_init_spoof,
+        te_shadow_spoof,
+        max_len_spoof,
+        san_spoof,
+    ):
+        with pytest.raises(m.ContractError, match='receipt required'):
+            m.validate(bad, bindings, policy, artifact=artifact)
