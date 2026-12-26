@@ -1,0 +1,3 @@
+### Security
+
+- Hardened the `omp` session-finder adapter with `O_NOFOLLOW`/`O_DIRECTORY`/`O_CLOEXEC` directory scanning, regular-file checks, traversal caps, bounded transcript reading, strict JSON parsing, input validation for `RESUME` and `live_among` (isolating invalid IDs as unknown instead of failing the batch), `Path.home()` fallback, and a linear-time `sanitize_diagnostic` helper (#1905)
