@@ -1410,12 +1410,12 @@ def test_idle_hours_observe_reports_safe_own_workers_with_rss_and_revive_note(tm
     assert r_json.returncode == 0, r_json.stderr
     p = json.loads(r_json.stdout)
     by_id = {x["agent"]: x for x in p["idle_hibernate"]}
-    assert set(by_id) == {adhoc, sliced}
+    archived_ids = {x["agent"] for x in p["archive_agents"]}
+    assert set(by_id) == {adhoc}
+    assert archived_ids == {sliced}
     assert recent not in by_id
     assert by_id[adhoc]["rss_mb"] == 250.0
     assert by_id[adhoc]["revive_cmd"] == f"bin/ade-revive {adhoc}"
-    assert by_id[sliced]["rss_mb"] is None
-    assert by_id[sliced]["revive_cmd"] == f"bin/ade-revive {sliced}"
     assert e.archived_agents() == set()  # observe-only: zero mutations
 
     r_txt = e.run("--idle-hours", "4", as_json=False)
@@ -1474,7 +1474,8 @@ def test_idle_hours_excludes_all_unsafe_and_non_own_agents_and_apply_archives_on
         os.utime(q, (old_t, old_t))
 
     p = json.loads(e.run("--idle-hours", "4", as_json=True).stdout)
-    assert {x["agent"] for x in p["idle_hibernate"]} == {safe_adhoc, safe_slice, title_watcher}
+    assert {x["agent"] for x in p["idle_hibernate"]} == {safe_adhoc, title_watcher}
+    assert {x["agent"] for x in p["archive_agents"]} == {safe_slice}
     assert {x["agent"] for x in p["idle_operator_candidates"]} == {op_id, other_id}
     skipped = {x["agent"]: x["reason"] for x in p["idle_skipped"]}
     assert skipped[running_id] == "running"
@@ -1484,7 +1485,8 @@ def test_idle_hours_excludes_all_unsafe_and_non_own_agents_and_apply_archives_on
     assert title_watcher not in skipped
     assert skipped[working_stub] == "unreported-work"
     assert skipped[missing_rep] == "missing-report"
-    assert skipped[unacked_rep] == "unacked-work"
+    # With report_for() matching <slice>-report.md, verdict() now surfaces unacked completions as waiting-on-lead.
+    assert skipped[unacked_rep] == "waiting-on-lead"
 
     r_apply = e.run("--idle-hours", "4", apply=True, as_json=False)
     assert r_apply.returncode == 0, r_apply.stderr
@@ -1589,7 +1591,8 @@ def test_idle_hours_activity_long_after_ack_blocks_archive(tmp_path: Path, monke
     skipped = {x["agent"]: x["reason"] for x in p["idle_skipped"]}
     assert skipped[retasked] == "retasked-unreported"
     assert skipped[no_receipt] == "retasked-unreported"
-    assert {x["agent"] for x in p["idle_hibernate"]} == {with_receipt}
+    assert p["idle_hibernate"] == []
+    assert {x["agent"] for x in p["archive_agents"]} == {with_receipt}
 
     r_apply = e.run("--idle-hours", "4", apply=True, as_json=False)
     assert r_apply.returncode == 0, r_apply.stderr
@@ -1955,3 +1958,82 @@ def test_waiting_line_loses_to_blocked_question_and_older_rounds(env, monkeypatc
     assert "wait_kind" not in rows["00000001"]
     assert "wait_kind" not in rows["00000002"]
     assert "wait_kind" not in rows["00000003"]
+
+
+def test_verdict_accepts_slice_report_names_and_picks_newest_round(env):
+    """report_for() must accept <slice>-report.md and <slice>-N-report.md like reports_for_slice()."""
+    now = time.time()
+
+    # Single <slice>-report.md DONE + .done + .done.ack -> verified_done and queued in archive_agents
+    r1 = env.reports / "s1-report.md"
+    r1.write_text("review done\nDONE\n")
+    Path(f"{r1}.done").write_text("")
+    Path(f"{r1}.done.ack").write_text("")
+    for q in (r1, Path(f"{r1}.done"), Path(f"{r1}.done.ack")):
+        os.utime(q, (now - 10, now - 10))
+    env.worker(1, text="finished s1")
+
+    # Multi-round: stale round 1 DONE + newer round 2 DONE + .done + .done.ack -> newest wins
+    old_r2 = env.reports / "s2-report.md"
+    old_r2.write_text("round 1\nDONE\n")
+    new_r2 = env.reports / "s2-2-report.md"
+    new_r2.write_text("round 2\nDONE\n")
+    Path(f"{new_r2}.done").write_text("")
+    Path(f"{new_r2}.done.ack").write_text("")
+    os.utime(old_r2, (now - 3600, now - 3600))
+    for q in (new_r2, Path(f"{new_r2}.done"), Path(f"{new_r2}.done.ack")):
+        os.utime(q, (now - 10, now - 10))
+    env.worker(2, text="finished s2 round 2")
+
+    p = env.plan()
+    rows = by_id(p)
+    assert rows["00000001"]["verified_done"] is True
+    assert rows["00000001"]["report"] == str(r1)
+    assert rows["00000002"]["verified_done"] is True
+    assert rows["00000002"]["report"] == str(new_r2)
+    assert {a["agent"] for a in p["archive_agents"]} == {
+        "00000001-0000-0000-0000-000000000000",
+        "00000002-0000-0000-0000-000000000000",
+    }
+
+
+def test_verdict_rejects_symlinked_slice_report(env):
+    outside = env.tmp / "outside-report.md"
+    outside.write_text("spoof\nDONE\n")
+    link = env.reports / "s1-report.md"
+    link.symlink_to(outside)
+    Path(f"{link}.done").write_text("")
+    Path(f"{link}.done.ack").write_text("")
+    env.worker(1, text="quiet")
+
+    p = env.plan()
+    row = by_id(p)["00000001"]
+    assert row["verified_done"] is False
+    assert row["report"] is None
+    assert p["archive_agents"] == []
+
+
+def test_verdict_blocks_no_report_and_status_working_with_done_slice_report(env):
+    now = time.time()
+    for n, sname, log_text, rep_text, extra_rep in [
+        (1, "s1", "NO-REPORT: missing creds", "prior\nDONE\n", None),
+        (2, "s2", "STATUS: working on follow-up", "prior\nDONE\n", None),
+        (3, "s3", "quiet", "prior\nDONE\n", ("s3-2-report.md", "STATUS: working\n")),
+    ]:
+        rp = env.reports / f"{sname}-report.md"
+        rp.write_text(rep_text)
+        Path(f"{rp}.done").write_text("")
+        Path(f"{rp}.done.ack").write_text("")
+        for q in (rp, Path(f"{rp}.done"), Path(f"{rp}.done.ack")):
+            os.utime(q, (now - 100, now - 100))
+        if extra_rep:
+            ep = env.reports / extra_rep[0]
+            ep.write_text(extra_rep[1])
+            os.utime(ep, (now - 200, now - 200))
+        env.worker(n, text=log_text)
+
+    p = env.plan()
+    rows = by_id(p)
+    for aid in ("00000001", "00000002", "00000003"):
+        assert rows[aid]["verified_done"] is False
+    assert p["archive_agents"] == []
