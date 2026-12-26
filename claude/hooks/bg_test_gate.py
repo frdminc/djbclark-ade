@@ -24,7 +24,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import shlex
 import sys
 from pathlib import Path
 
@@ -32,21 +31,37 @@ sys.dont_write_bytecode = True
 
 BG = "~/.local/bin/bgrun"
 
-TEST_WORD = (
-    r"(?:pytest|py\.test|tox|nox|run_tests\w*\.py|xcodebuild|swift-(?:test|build)"
-    r"|swift\s+(?:-\S+\s+)*(?:test|build|run))"
+SAFE_FLAGS = frozenset({"--version", "-V", "--help", "-h", "--collect-only", "--co"})
+FILTER_VALUE_FLAGS = frozenset({"-k", "-m"})
+PYTHON_RE = re.compile(r"^python[\d.]*\Z")
+PYTHON_VALUE_FLAGS = frozenset({"-W", "-X"})
+SINGLE_TEST_WORD_RE = re.compile(
+    r"^(?:pytest|py\.test|tox|nox|run_tests\w*\.py|xcodebuild|swift-(?:test|build))\Z"
 )
-# A test command: the word is the command itself, or follows python -m / uv run / env VAR=x /
-# a path, at the start of a pipeline segment.
-SEGMENT = re.compile(
-    r"^\s*"
-    r"(?:(?:\w+=\S*\s+)*)"  # VAR=value prefixes
-    r"(?:(?:env|time|nice|command|exec)\s+(?:\w+=\S*\s+)*)?"
-    r"(?:(?:uv|uvx)\s+(?:run\s+)?(?:--?\S+\s+)*)?"
-    r"(?:\S*python[\d.]*\s+(?:-\S+\s+)*(?:-m\s+)?)?"
-    r"(?:\S*/)?" + TEST_WORD + r"(?=\s|$)"
-)
-SAFE = re.compile(r"(?:^|\s)(?:--version|-V|--help|-h|--collect-only|--co)(?:\s|$)")
+UV_VALUE_FLAGS = frozenset({
+    "-p", "--python", "--with", "--with-editable", "--with-requirements",
+    "--group", "--extra", "--package", "--project", "--directory",
+    "--env-file", "--index", "--default-index", "--index-url",
+    "--extra-index-url", "--find-links", "--no-binary", "--only-binary",
+    "--refresh-package", "--reinstall-package", "--upgrade-package",
+    "--resolution", "--prerelease", "--fork-strategy", "--exclude-newer",
+    "--cache-dir", "--config-file", "--color", "--link-mode",
+    "--python-platform", "--script",
+})
+MAX_ENV_S_EXPANSIONS = 8
+_ENV_S_WHITESPACE = frozenset(" \t\n\r\f\v")
+_ENV_S_ESCAPES = {
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    "v": "\v",
+    '"': '"',
+    "#": "#",
+    "$": "$",
+    "'": "'",
+    "\\": "\\",
+}
 ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 SHELL_KW = frozenset({"if", "elif", "while", "until", "then", "do", "else", "!", "{"})
 PRE_WRAPPERS = frozenset({"env", "time", "nice", "nohup", "command", "exec", "timeout", "gtimeout", "caffeinate", "rtk"})
@@ -134,7 +149,11 @@ def _split_segments(text: str) -> list[list[str]]:
                 continue
             started = True
             if i + 1 < n:
-                word.append(text[i + 1])
+                nxt = text[i + 1]
+                # POSIX double quotes only escape $, `, ", \, and newline.
+                if quote == '"' and nxt not in ("$", "`", '"', "\\"):
+                    word.append("\\")
+                word.append(nxt)
                 i += 2
             else:
                 i += 1
@@ -173,36 +192,175 @@ def _split_segments(text: str) -> list[list[str]]:
     return segments
 
 
-def _strip_wrappers(tokens: list[str]) -> tuple[bool, list[str]]:
+def _split_env_s(payload: str) -> list[str]:
+    """Split an `env -S` payload using GNU coreutils `parse_split_string` rules.
+
+    Key differences from POSIX sh / `shlex.split`:
+    - Unquoted `#` at the start of a token comments out the rest of the string.
+    - Unquoted `\\c` stops parsing immediately (emitting any active token).
+    - Unquoted `\\_` separates words; double-quoted `\\_` emits a literal space.
+    - Single quotes honor `\\'` and `\\\\` only (all other `\\x` stay literal).
+    - Raises `ValueError` on unclosed quotes, trailing `\\`, invalid escapes, or
+      double-quoted `\\c`.
+    """
+    tokens: list[str] = []
+    word: list[str] = []
+    quote = ""
+    started = False
+    i = 0
+    n = len(payload)
+
+    def finish_word() -> None:
+        nonlocal started
+        if started:
+            tokens.append("".join(word))
+            word.clear()
+            started = False
+
+    while i < n:
+        c = payload[i]
+        if quote == "'":
+            if c == "'":
+                quote = ""
+                i += 1
+                continue
+            if c == "\\" and i + 1 < n and payload[i + 1] in ("'", "\\"):
+                word.append(payload[i + 1])
+                i += 2
+                continue
+            word.append(c)
+            i += 1
+            continue
+        if c == "\\":
+            if i + 1 >= n:
+                raise ValueError("invalid backslash at end of string in -S")
+            nxt = payload[i + 1]
+            if nxt == "c":
+                if quote == '"':
+                    raise ValueError("'\\c' must not appear in double-quoted -S string")
+                finish_word()
+                return tokens
+            if nxt == "_":
+                if quote == '"':
+                    word.append(" ")
+                else:
+                    finish_word()
+                i += 2
+                continue
+            if nxt in _ENV_S_ESCAPES:
+                started = True
+                word.append(_ENV_S_ESCAPES[nxt])
+                i += 2
+                continue
+            raise ValueError(f"invalid sequence '\\{nxt}' in -S")
+        if quote == '"':
+            if c == '"':
+                quote = ""
+            else:
+                word.append(c)
+            i += 1
+            continue
+        if c in ("'", '"'):
+            quote = c
+            started = True
+            i += 1
+            continue
+        if c == "#" and not started:
+            return tokens
+        if c in _ENV_S_WHITESPACE:
+            finish_word()
+            i += 1
+            continue
+        word.append(c)
+        started = True
+        i += 1
+
+    if quote:
+        raise ValueError("no terminating quote in -S string")
+    finish_word()
+    return tokens
+
+
+def _strip_wrappers(tokens: list[str]) -> tuple[bool, list[str], bool]:
     """Strip shell keywords, assignments, and transparent wrappers.
 
-    Returns `(wrapped_by_valid_bgrun, remaining_tokens)`.
+    Returns `(wrapped_by_valid_bgrun, remaining_tokens, fail_closed)`.
     """
     args = list(tokens)
+    env_s_expansions = 0
     while args:
         head = args[0]
         if head in SHELL_KW or ASSIGN_RE.match(head):
             args.pop(0)
             continue
         if _is_valid_bgrun(head):
-            return True, []
+            return True, [], False
         base = os.path.basename(head)
         if base in PRE_WRAPPERS:
             args.pop(0)
             if base == "command" and args and args[0] in ("-v", "-V"):
-                return True, []
+                return True, [], False
             if base == "rtk":
+                saw_end = False
                 while args and args[0].startswith("-"):
-                    args.pop(0)
-                if args and args[0] in RTK_RUNNERS:
+                    opt = args.pop(0)
+                    if opt == "--":
+                        saw_end = True
+                        break
+                if not saw_end and args and args[0] in RTK_RUNNERS:
                     args.pop(0)
                     while args and args[0].startswith("-"):
                         opt = args.pop(0)
+                        if opt == "--":
+                            break
                         if opt in ("-c", "--command", "--shell") and args:
                             args.pop(0)
+                continue
             val_flags = WRAPPER_VALUE_FLAGS.get(base, frozenset())
             while args and args[0].startswith("-"):
                 opt = args.pop(0)
+                if opt == "--":
+                    break
+                if base == "env":
+                    attached: str | None = None
+                    saw_split = False
+                    if opt == "--split-string":
+                        saw_split = True
+                    elif opt.startswith("--split-string="):
+                        saw_split = True
+                        attached = opt.split("=", 1)[1]
+                    elif not opt.startswith("--"):
+                        for idx, ch in enumerate(opt[1:], start=1):
+                            if ch in ("i", "0", "v"):
+                                continue
+                            if ch in ("u", "C", "P"):
+                                if idx + 1 == len(opt) and args:
+                                    args.pop(0)
+                                break
+                            if ch == "S":
+                                saw_split = True
+                                if idx + 1 < len(opt):
+                                    attached = opt[idx + 1 :]
+                                break
+                            break
+                        if not saw_split:
+                            continue
+                    if saw_split:
+                        if env_s_expansions >= MAX_ENV_S_EXPANSIONS:
+                            # Fail closed if an unexpanded payload or trailing non-`-S` token
+                            # remains; degenerate `-S`-only chains have no command to run.
+                            if attached or any(t != "-S" for t in args):
+                                return False, [], True
+                            args.clear()
+                            break
+                        payload = attached if attached is not None else (args.pop(0) if args else "")
+                        env_s_expansions += 1
+                        try:
+                            expanded = _split_env_s(payload)
+                        except ValueError:
+                            expanded = payload.split()
+                        args[:0] = expanded
+                        continue
                 if opt in val_flags and args:
                     args.pop(0)
             if base in ("timeout", "gtimeout") and args:
@@ -214,20 +372,106 @@ def _strip_wrappers(tokens: list[str]) -> tuple[bool, list[str]]:
             args.pop(0)
             continue
         break
-    return False, args
+    return False, args, False
+
+
+def _inspect_command(rest: list[str]) -> tuple[bool, bool]:
+    """Return `(is_test_cmd, has_safe_flag)` using one shared token walk."""
+    i = 0
+    n = len(rest)
+    in_cmd = False
+    while i < n:
+        tok = rest[i]
+        if tok == "--":
+            return in_cmd, False
+        if not in_cmd:
+            if ASSIGN_RE.match(tok):
+                i += 1
+                continue
+            base = os.path.basename(tok)
+            if base in ("uv", "uvx"):
+                i += 1
+                if i < n and rest[i] == "run":
+                    i += 1
+                while i < n and rest[i].startswith("-"):
+                    opt = rest[i]
+                    if opt == "--":
+                        # Ends uv's own options; the command and its flags follow.
+                        i += 1
+                        break
+                    if opt in UV_VALUE_FLAGS:
+                        i += 2
+                        continue
+                    if opt in SAFE_FLAGS:
+                        return False, True
+                    i += 1
+                continue
+            if PYTHON_RE.match(base):
+                i += 1
+                while i < n and rest[i].startswith("-"):
+                    opt = rest[i]
+                    if opt == "--":
+                        return False, False
+                    if opt in ("--version", "-V", "--help", "-h"):
+                        return False, True
+                    if opt == "-c":
+                        return False, False
+                    if opt in PYTHON_VALUE_FLAGS:
+                        i += 2
+                        continue
+                    if opt == "-m":
+                        i += 1
+                        if i < n and SINGLE_TEST_WORD_RE.match(os.path.basename(rest[i])):
+                            in_cmd = True
+                            i += 1
+                            break
+                        return False, False
+                    i += 1
+                continue
+            if base == "swift":
+                i += 1
+                while i < n and rest[i].startswith("-"):
+                    opt = rest[i]
+                    if opt == "--":
+                        return False, False
+                    if opt in ("--version", "-V", "--help", "-h"):
+                        return False, True
+                    i += 1
+                if i < n and rest[i] in ("test", "build", "run"):
+                    in_cmd = True
+                    i += 1
+                    continue
+                return False, False
+            if SINGLE_TEST_WORD_RE.match(base):
+                in_cmd = True
+                i += 1
+                continue
+            return False, False
+        if tok in FILTER_VALUE_FLAGS:
+            i += 2
+            continue
+        if tok in SAFE_FLAGS:
+            return True, True
+        i += 1
+    return in_cmd, False
+
+
+def _has_safe_flag(rest: list[str]) -> bool:
+    """Return True iff `rest` has a safe standalone flag outside filter values and before `--`."""
+    return _inspect_command(rest)[1]
 
 
 def should_deny(cmd: str) -> bool:
     """Return True iff `cmd` runs a test/swift/xcodebuild command outside an accepted bgrun path."""
     plain = _strip_heredocs(cmd)
     for tokens in _split_segments(plain):
-        wrapped, rest = _strip_wrappers(tokens)
+        wrapped, rest, fail_closed = _strip_wrappers(tokens)
+        if fail_closed:
+            return True
         if wrapped or not rest:
             continue
-        joined = " ".join(shlex.quote(t) if any(ch.isspace() for ch in t) else t for t in rest)
-        if SAFE.search(joined):
-            continue
-        if SEGMENT.match(joined):
+        is_test_cmd, has_safe_flag = _inspect_command(rest)
+        if is_test_cmd and not has_safe_flag:
             return True
     return False
 
