@@ -1,0 +1,3 @@
+### Security
+
+- Hardened `skills/session-finder/adapters/claude.py` with `from __future__ import annotations`, safe `Path.home()` fallbacks for `ROOT`/`PASEO_ROOT`, `os.O_CLOEXEC` and NUL-byte checks in `_directory()`, `OSError`/`ValueError` handling plus `MAX_BUCKETS`/`MAX_SCAN_FILES` scan budgets and early-close FD cleanup in `_source_files()`, strict JSON constant rejection and `RecursionError` handling in `_agents()` and `_read()`, guarded `path.stat(follow_symlinks=False)`, `CLAUDE_PROJECTS_DIR`/`PASEO_AGENTS_DIR` validation (including empty fallback, control-char rejection, and blank-`HOME` tilde rejection), `allow_nan=False` fingerprinting, and a linear-time `sanitize_diagnostic()` helper (#1906)
