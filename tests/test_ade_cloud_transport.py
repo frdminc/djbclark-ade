@@ -1088,3 +1088,393 @@ def test_inbox_storage_quotas_post_ack_scrubbing_and_retention(tmp_path: Path, m
     assert (time.monotonic() - t0) < 1.0
     assert "fence-escape" in evil_flags
     assert "<untrusted-cloud-message" not in san_evil["text"]
+
+
+def test_intake_default_sessions_file_and_safe_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import pwd
+
+    def forbid_pwd(_uid: int):
+        raise AssertionError("pwd.getpwuid fallback must not be called")
+
+    monkeypatch.setattr(pwd, "getpwuid", forbid_pwd)
+    monkeypatch.delenv("ADE_CLOUD_INTAKE_SESSIONS", raising=False)
+
+    # Unset HOME fails closed without pwd fallback.
+    monkeypatch.delenv("HOME", raising=False)
+    with pytest.raises(intake.CloudIntakeError, match="HOME"):
+        intake.default_sessions_file()
+
+    for bad_home in (
+        "",
+        "   ",
+        " /virtual/home",
+        "/virtual/home ",
+        "relative/home",
+        "/virtual/home\nx",
+        "/virtual/home\u202ex",
+        "/virtual/home\u2066x",
+        "/virtual/home\u2028x",
+    ):
+        monkeypatch.setenv("HOME", bad_home)
+        with pytest.raises(intake.CloudIntakeError, match="HOME"):
+            intake.default_sessions_file()
+
+    # POSIX os.environ rejects NUL on assignment; verify _safe_home rejects NUL from environ mapping too.
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "environ", {"HOME": "/virtual/home\x00x"})
+        with pytest.raises(intake.CloudIntakeError, match="HOME"):
+            intake.default_sessions_file()
+
+    good_home = tmp_path / "safe-home"
+    monkeypatch.setenv("HOME", str(good_home))
+    assert intake.default_sessions_file() == (
+        good_home / ".local" / "state" / "djbclark-ade" / "cloud-intake" / "sessions.json"
+    )
+
+    for bad_override in (
+        "   ",
+        f" {tmp_path}/s.json",
+        f"{tmp_path}/s.json ",
+        f"{tmp_path}/s\n.json",
+        f"{tmp_path}/s\u202e.json",
+        f"{tmp_path}/s\u2029.json",
+    ):
+        monkeypatch.setenv("ADE_CLOUD_INTAKE_SESSIONS", bad_override)
+        with pytest.raises(intake.CloudIntakeError, match="ADE_CLOUD_INTAKE_SESSIONS"):
+            intake.default_sessions_file()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "environ", {"HOME": str(good_home), "ADE_CLOUD_INTAKE_SESSIONS": f"{tmp_path}/s\x00.json"})
+        with pytest.raises(intake.CloudIntakeError, match="ADE_CLOUD_INTAKE_SESSIONS"):
+            intake.default_sessions_file()
+
+    custom = tmp_path / "custom-sessions.json"
+    monkeypatch.setenv("ADE_CLOUD_INTAKE_SESSIONS", str(custom))
+    assert intake.default_sessions_file() == custom
+
+
+def test_intake_sessions_store_and_lock_hardening(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    state_dir = tmp_path / "state"
+    state_dir.mkdir(mode=0o700)
+    os.chmod(state_dir, 0o700)
+    sfile = state_dir / "sessions.json"
+    target = state_dir / "target.json"
+    target.write_text('{"v": 1, "sessions": {}}\n', encoding="utf-8")
+    os.chmod(target, 0o600)
+
+    # 1. Symlinked sessions file (valid and broken) refused on load, save, and inbound lookup.
+    sfile.symlink_to(target)
+    with pytest.raises(intake.CloudIntakeError, match="symlink"):
+        intake._load_sessions_locked(sfile)
+    with pytest.raises(intake.CloudIntakeError, match="symlink"):
+        intake._save_sessions_locked(sfile, {"v": 1, "sessions": {}})
+    sfile.unlink()
+    sfile.symlink_to(state_dir / "missing.json")
+    with pytest.raises(intake.CloudIntakeError, match="symlink"):
+        intake._load_sessions_locked(sfile)
+    with pytest.raises(intake.CloudIntakeError, match="symlink"):
+        intake.handle_inbound_message(
+            "{}",
+            expected_to=LEAD_UUID,
+            session_id="sess_cloud_0001",
+            sessions_file=sfile,
+        )
+    sfile.unlink()
+
+    # 2. FIFO sessions file refused without blocking on load and save.
+    os.mkfifo(sfile, 0o600)
+    with pytest.raises(intake.CloudIntakeError, match="non-regular"):
+        intake._load_sessions_locked(sfile)
+    with pytest.raises(intake.CloudIntakeError, match="non-regular"):
+        intake._save_sessions_locked(sfile, {"v": 1, "sessions": {}})
+    sfile.unlink()
+
+    # 3. Oversized, invalid UTF-8, and strict-JSON failures on _load_sessions_locked.
+    sfile.write_bytes(b" " * (intake.MAX_SESSIONS_BYTES + 1))
+    os.chmod(sfile, 0o600)
+    with pytest.raises(intake.CloudIntakeError, match="512 KiB"):
+        intake._load_sessions_locked(sfile)
+
+    sfile.write_bytes(b"\xff\xfe")
+    os.chmod(sfile, 0o600)
+    with pytest.raises(intake.CloudIntakeError, match="UTF-8"):
+        intake._load_sessions_locked(sfile)
+
+    for bad_json in (
+        '{"v": 1, "sessions": {"x": NaN}}',
+        '{"v": 1, "sessions": {"x": Infinity}}',
+        '{"v": 1, "sessions": {"x": 1e999}}',
+        '{"v": 1, "sessions": {}, "sessions": {}}',
+        '[1, 2, 3]',
+        '{"v": true, "sessions": {}}',
+    ):
+        sfile.write_text(bad_json, encoding="utf-8")
+        os.chmod(sfile, 0o600)
+        with pytest.raises(intake.CloudIntakeError):
+            intake._load_sessions_locked(sfile)
+
+    # Mocked RecursionError in json.loads is converted to CloudIntakeError.
+    sfile.write_text('{"v": 1, "sessions": {}}', encoding="utf-8")
+    os.chmod(sfile, 0o600)
+    real_loads = json.loads
+
+    def boom_recursion(*_a, **_kw):
+        raise RecursionError("max depth")
+
+    monkeypatch.setattr(json, "loads", boom_recursion)
+    with pytest.raises(intake.CloudIntakeError, match="sessions file"):
+        intake._load_sessions_locked(sfile)
+    monkeypatch.setattr(json, "loads", real_loads)
+
+    # 4. Symlinked and FIFO lockfiles refused, regular loose lockfile tightened to 0o600.
+    lock_path = state_dir / f".{sfile.name}.lock"
+    lock_path.symlink_to(target)
+    with pytest.raises(intake.CloudIntakeError, match="symlink"):
+        intake._with_sessions_lock(sfile, lambda d: (d, False))
+    lock_path.unlink()
+
+    os.mkfifo(lock_path, 0o600)
+    with pytest.raises(intake.CloudIntakeError, match="non-regular"):
+        intake._with_sessions_lock(sfile, lambda d: (d, False))
+    lock_path.unlink()
+
+    lock_path.write_text("", encoding="utf-8")
+    os.chmod(lock_path, 0o644)
+    res = intake._with_sessions_lock(sfile, lambda d: (d["v"], False))
+    assert res == 1
+    assert stat.S_IMODE(lock_path.stat().st_mode) == 0o600
+
+    # 5. Symlink parent dir refused in _save_sessions_locked and _load_sessions_locked; non-finite rejected on save.
+    sym_dir = tmp_path / "sym-state"
+    sym_dir.symlink_to(state_dir)
+    with pytest.raises(intake.CloudIntakeError, match="symlink"):
+        intake._save_sessions_locked(sym_dir / "sessions.json", {"v": 1, "sessions": {}})
+    with pytest.raises(intake.CloudIntakeError, match="symlink"):
+        intake._load_sessions_locked(sym_dir / "sessions.json")
+    with pytest.raises(intake.CloudIntakeError, match="serialize"):
+        intake._save_sessions_locked(sfile, {"v": 1, "sessions": {"x": float("nan")}})
+    with pytest.raises(intake.CloudIntakeError, match="JSON object"):
+        intake._save_sessions_locked(sfile, ["not", "a", "dict"])  # type: ignore[arg-type]
+
+    # Temp file is unlinked on BaseException during replace.
+    def boom_replace(*_a, **_kw):
+        raise KeyboardInterrupt("simulated interrupt")
+
+    monkeypatch.setattr(os, "replace", boom_replace)
+    with pytest.raises(KeyboardInterrupt):
+        intake._save_sessions_locked(sfile, {"v": 1, "sessions": {}})
+    assert list(state_dir.glob(f".{sfile.name}.*.tmp")) == []
+
+
+def test_intake_subprocess_strict_json_and_error_sanitization(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[list[str], dict[str, object]]] = []
+    valid_sig = "A" * 86
+    fake_pub = "-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----\n"
+
+    # Input validation rejects NUL/bad lead_id/NUL message BEFORE invoking subprocess.run.
+    def forbid_run(*args, **kwargs):
+        raise AssertionError(f"subprocess.run must not be called: {args} {kwargs}")
+
+    monkeypatch.setattr(subprocess, "run", forbid_run)
+    with pytest.raises(intake.CloudIntakeError, match="NUL"):
+        intake._verify_ed25519_pop(fake_pub + "\x00", b"msg", valid_sig)
+    with pytest.raises(intake.CloudIntakeError, match="bytes"):
+        intake._verify_ed25519_pop(fake_pub, "not-bytes", valid_sig)  # type: ignore[arg-type]
+
+    for bad_lead in ("--help", f"-{LEAD_UUID}", f"{LEAD_UUID}\x00", f"{LEAD_UUID};id", "", None):
+        with pytest.raises(intake.CloudIntakeError, match="lead_id"):
+            intake._default_paseo_status(bad_lead)  # type: ignore[arg-type]
+        ok_bad, msg_bad = intake._default_paseo_send(bad_lead, "hi")  # type: ignore[arg-type]
+        assert ok_bad is False and "lead_id" in msg_bad
+
+    ok_nul, msg_nul = intake._default_paseo_send(LEAD_UUID, "bad\x00msg")
+    assert ok_nul is False and "NUL" in msg_nul
+    ok_nonstr, msg_nonstr = intake._default_paseo_send(LEAD_UUID, 123)  # type: ignore[arg-type]
+    assert ok_nonstr is False and "string" in msg_nonstr
+
+    # Mock trusted node lookup so _verify_ed25519_pop runs purely in-process against fake subprocess.run.
+    monkeypatch.setattr(ade_sign, "resolve_trusted_node", lambda: "/usr/bin/node")
+
+    def make_fake_run(rc: object, stdout: str = "", stderr: str = ""):
+        def fake_run(argv, **kwargs):
+            calls.append((list(argv), dict(kwargs)))
+            return subprocess.CompletedProcess(argv, rc, stdout=stdout, stderr=stderr)  # type: ignore[arg-type]
+        return fake_run
+
+    # Verify stdin=DEVNULL, encoding="utf-8", errors="replace", and strict returncode + sanitized errors.
+    dirty_err = "fail https://alice:s3cr3t@relay.example:8443/ws?token=tok1#frag\x1b[31m\u202e\u2028boom\u2029"
+    monkeypatch.setattr(subprocess, "run", make_fake_run(1, stderr=dirty_err))
+    with pytest.raises(intake.CloudIntakeError) as status_exc:
+        intake._default_paseo_status(LEAD_UUID)
+    assert calls[-1][1]["stdin"] is subprocess.DEVNULL
+    assert calls[-1][1]["encoding"] == "utf-8"
+    assert calls[-1][1]["errors"] == "replace"
+    s_msg = str(status_exc.value)
+    assert "alice" not in s_msg and "s3cr3t" not in s_msg and "tok1" not in s_msg and "#frag" not in s_msg
+    assert "https://relay.example:8443/ws" in s_msg
+    assert "\x1b" not in s_msg and "\u202e" not in s_msg and "\u2028" not in s_msg and "\u2029" not in s_msg
+
+    ok_s, send_msg = intake._default_paseo_send(LEAD_UUID, "wake")
+    assert ok_s is False
+    assert calls[-1][1]["stdin"] is subprocess.DEVNULL
+    assert calls[-1][1]["encoding"] == "utf-8"
+    assert calls[-1][1]["errors"] == "replace"
+    assert "alice" not in send_msg and "s3cr3t" not in send_msg and "tok1" not in send_msg and "#frag" not in send_msg
+    assert "https://relay.example:8443/ws" in send_msg
+    assert "\x1b" not in send_msg and "\u202e" not in send_msg
+
+    # Non-int returncode (bool False == 0 in Python, string "0") MUST fail closed!
+    for bad_rc in (False, "0", 0.0, None):
+        monkeypatch.setattr(subprocess, "run", make_fake_run(bad_rc, stdout='{"ok": true, "canonical_pub_pem": "x"}'))
+        assert intake._verify_ed25519_pop(fake_pub, b"msg", valid_sig) is None
+        with pytest.raises(intake.CloudIntakeError):
+            intake._default_paseo_status(LEAD_UUID)
+        ok_rc, _ = intake._default_paseo_send(LEAD_UUID, "wake")
+        assert ok_rc is False
+
+    # TimeoutExpired / OSError -> CloudIntakeError or (False, sanitized)
+    def timeout_run(argv, **_kw):
+        raise subprocess.TimeoutExpired(argv, 15, stderr=dirty_err)
+
+    monkeypatch.setattr(subprocess, "run", timeout_run)
+    with pytest.raises(intake.CloudIntakeError, match="ed25519 PoP"):
+        intake._verify_ed25519_pop(fake_pub, b"msg", valid_sig)
+    with pytest.raises(intake.CloudIntakeError, match="paseo agent inspect"):
+        intake._default_paseo_status(LEAD_UUID)
+    ok_to, msg_to = intake._default_paseo_send(LEAD_UUID, "wake")
+    assert ok_to is False and "timed out" in msg_to
+
+    # Strict JSON enforcement across _verify_ed25519_pop and _default_paseo_status.
+    for bad_out in (
+        '{"ok": NaN}',
+        '{"ok": 1e999}',
+        '{"ok": false, "ok": true}',
+        '["not", "dict"]',
+        '{"pad": "' + ("x" * (intake.MAX_SUBPROCESS_STDOUT_BYTES + 1)) + '"}',
+    ):
+        monkeypatch.setattr(subprocess, "run", make_fake_run(0, stdout=bad_out))
+        with pytest.raises(intake.CloudIntakeError):
+            intake._verify_ed25519_pop(fake_pub, b"msg", valid_sig)
+        with pytest.raises(intake.CloudIntakeError):
+            intake._default_paseo_status(LEAD_UUID)
+
+    real_loads = json.loads
+    monkeypatch.setattr(subprocess, "run", make_fake_run(0, stdout='{"ok": true}'))
+    monkeypatch.setattr(json, "loads", lambda *_a, **_kw: (_ for _ in ()).throw(RecursionError("deep")))
+    with pytest.raises(intake.CloudIntakeError):
+        intake._verify_ed25519_pop(fake_pub, b"msg", valid_sig)
+    with pytest.raises(intake.CloudIntakeError):
+        intake._default_paseo_status(LEAD_UUID)
+    monkeypatch.setattr(json, "loads", real_loads)
+
+    # Valid dict succeeds and preserves input=req_json on _verify_ed25519_pop.
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        make_fake_run(0, stdout=json.dumps({"ok": True, "canonical_pub_pem": fake_pub})),
+    )
+    assert intake._verify_ed25519_pop(fake_pub, b"msg", valid_sig) == fake_pub
+    assert "input" in calls[-1][1] and calls[-1][1]["encoding"] == "utf-8" and calls[-1][1]["errors"] == "replace"
+    monkeypatch.setattr(subprocess, "run", make_fake_run(0, stdout='{"status": "idle"}'))
+    assert intake._default_paseo_status(LEAD_UUID) == {"status": "idle"}
+
+
+def test_intake_numeric_and_input_guards(tmp_path: Path) -> None:
+    sfile = tmp_path / "state" / "sessions.json"
+    sdb = tmp_path / "keys" / "session-keys.db"
+
+    for bad_ttl in (True, False, 60.5, "60", 59, 43201):
+        with pytest.raises(intake.CloudIntakeError, match="ttl_sec"):
+            intake.register_session(
+                session_id="sess_num_0001",
+                lead_id=LEAD_UUID,
+                ttl_sec=bad_ttl,  # type: ignore[arg-type]
+                sessions_file=sfile,
+                session_db=sdb,
+            )
+
+    for bad_epoch in (True, False, 1.5, "100", -1, intake._MAX_SAFE_EPOCH, 10**20):
+        with pytest.raises(intake.CloudIntakeError):
+            intake.register_session(
+                session_id="sess_num_0001",
+                lead_id=LEAD_UUID,
+                now_epoch=bad_epoch,  # type: ignore[arg-type]
+                sessions_file=sfile,
+                session_db=sdb,
+            )
+
+    with pytest.raises(intake.CloudIntakeError, match="challenge"):
+        intake.register_session(
+            session_id="sess_num_0001",
+            lead_id=LEAD_UUID,
+            challenge="",
+            sessions_file=sfile,
+            session_db=sdb,
+        )
+
+    # bool version in hello JSON rejected.
+    with pytest.raises(intake.CloudIntakeError, match="version"):
+        intake.handle_hello(
+            json.dumps({
+                "v": True,
+                "type": "ade.cloud.hello",
+                "session_id": "sess_num_0001",
+                "challenge": "A" * 40,
+                "public_key_pem": "-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----\n",
+                "pop_sig_b64u": "A" * 86,
+            }),
+            sessions_file=sfile,
+            session_db=sdb,
+        )
+
+    # Bool/non-bool allow_best_effort rejected and error text sanitized in maybe_wake_lead.
+    with pytest.raises(intake.CloudIntakeError, match="bool"):
+        intake.maybe_wake_lead(LEAD_UUID, "a" * 24, allow_best_effort="true")  # type: ignore[arg-type]
+    r_unavail = intake.maybe_wake_lead(
+        LEAD_UUID,
+        "a" * 24,
+        allow_best_effort=True,
+        status_fn=lambda _lid: (_ for _ in ()).throw(RuntimeError("https://u:p@h/x?t=1#f\u202e")),
+    )
+    assert r_unavail["woke"] is False
+    assert "u:p@" not in r_unavail["reason"] and "t=1" not in r_unavail["reason"] and "\u202e" not in r_unavail["reason"]
+
+    # handle_inbound_message rejects bool/overflowing now_epoch, non-str envelope, and corrupt expires_at.
+    with pytest.raises(intake.CloudIntakeError, match="now_epoch"):
+        intake.handle_inbound_message(
+            "{}",
+            expected_to=LEAD_UUID,
+            session_id="sess_num_0001",
+            now_epoch=True,  # type: ignore[arg-type]
+            sessions_file=sfile,
+        )
+    ok_env, res_env = intake.handle_inbound_message(
+        123,  # type: ignore[arg-type]
+        expected_to=LEAD_UUID,
+        session_id="sess_num_0001",
+        sessions_file=sfile,
+    )
+    assert ok_env is False and res_env["consumed"] is False
+    ok_to, res_to = intake.handle_inbound_message(
+        "{}",
+        expected_to=f"{LEAD_UUID}\x00",
+        session_id="sess_num_0001",
+        sessions_file=sfile,
+    )
+    assert ok_to is False and res_to["consumed"] is False
+
+    sfile.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    sfile.write_text(
+        json.dumps({"v": 1, "sessions": {"sess_num_0001": {"expires_at": True}}}),
+        encoding="utf-8",
+    )
+    os.chmod(sfile, 0o600)
+    with pytest.raises(intake.CloudIntakeError, match="expires_at"):
+        intake.handle_inbound_message(
+            "{}",
+            expected_to=LEAD_UUID,
+            session_id="sess_num_0001",
+            sessions_file=sfile,
+            now_epoch=100,
+        )
+
