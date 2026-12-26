@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -257,3 +258,155 @@ def test_real_forks_policy_paseo_has_npm_packages_and_rejects_bad_npm_packages(t
     )
     with pytest.raises(forks.PolicyError, match="enrolled twice"):
         forks.load_policy(dup)
+
+
+def test_symlink_policy_file_rejected(policy, tmp_path):
+    link = tmp_path / "link.toml"
+    link.symlink_to(policy)
+    with pytest.raises(forks.PolicyError, match="cannot read fork policy"):
+        forks.load_policy(link)
+
+
+def test_fifo_policy_file_rejected_without_blocking(tmp_path):
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("mkfifo unavailable")
+    fifo = tmp_path / "policy.fifo"
+    os.mkfifo(fifo)
+    with pytest.raises(forks.PolicyError, match="not a regular file"):
+        forks.load_policy(fifo)
+
+
+def test_directory_oversized_and_invalid_utf8_policy_files_rejected(tmp_path):
+    policy_dir = tmp_path / "dir.toml"
+    policy_dir.mkdir()
+    with pytest.raises(forks.PolicyError, match="not a regular file"):
+        forks.load_policy(policy_dir)
+
+    oversized = tmp_path / "big.toml"
+    oversized.write_bytes(b"a" * (forks._MAX_POLICY_BYTES + 1))
+    with pytest.raises(forks.PolicyError, match="exceeds"):
+        forks.load_policy(oversized)
+
+    bad_utf8 = tmp_path / "bad_utf8.toml"
+    bad_utf8.write_bytes(b"\xff\xfe\xfd")
+    with pytest.raises(forks.PolicyError, match="UnicodeDecodeError"):
+        forks.load_policy(bad_utf8)
+
+
+@pytest.mark.parametrize("bad_path", ["", "   ", "foo/", ".", "..", "dir/.", " foo.toml", "foo.toml ", "foo\x00.toml", b"foo.toml", True])
+def test_load_policy_rejects_invalid_paths(bad_path):
+    with pytest.raises(forks.PolicyError, match="invalid fork policy path"):
+        forks.load_policy(bad_path)
+
+
+def test_load_policy_accepts_relative_path_object(policy, tmp_path, monkeypatch):
+    target = tmp_path / "foo.toml"
+    target.write_text(policy.read_text(encoding="utf-8"), encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    assert forks.load_policy(Path("foo.toml"))[0]["id"] == "pilot"
+
+
+@pytest.mark.parametrize("home_value", [None, "", "   "])
+def test_load_policy_rejects_tilde_without_home(monkeypatch, home_value):
+    if home_value is None:
+        monkeypatch.delenv("HOME", raising=False)
+    else:
+        monkeypatch.setenv("HOME", home_value)
+    with pytest.raises(forks.PolicyError, match="HOME"):
+        forks.load_policy("~/policy.toml")
+
+
+@pytest.mark.parametrize("raw_policy", ["", "   ", "foo/"])
+def test_cli_explicit_invalid_policy_exits_two(raw_policy, capsys):
+    assert forks.main(["status", "--policy", raw_policy]) == 2
+    assert "invalid fork policy path" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("field", ["upstream", "fork"])
+@pytest.mark.parametrize("escape", ["\\u0000", "\\u001b", "\\u007f", "\\u0085"])
+def test_url_control_chars_rejected(policy, field, escape):
+    owner = "upstream" if field == "upstream" else "djbclark"
+    bad_url = f"https://github.com/{owner}/pilot{escape}"
+    text = policy.read_text(encoding="utf-8").replace(
+        f'{field} = "https://github.com/{owner}/pilot"',
+        f'{field} = "{bad_url}"',
+    )
+    policy.write_text(text, encoding="utf-8")
+    with pytest.raises(forks.PolicyError, match=f"invalid {field} URL"):
+        forks.load_policy(policy)
+
+
+@pytest.mark.parametrize(
+    "bad_manifest",
+    [
+        "overlay/\\u0000.json",
+        "overlay/\\u001b.json",
+        "overlay/\\u007f.json",
+        "overlay/\\u0085.json",
+        "",
+        ".",
+        "..",
+        "./overlay.json",
+        "a/./b.json",
+        "overlay/",
+        "overlay//overlay.json",
+        "overlay\\\\overlay.json",
+        "/overlay/overlay.json",
+        " overlay/overlay.json",
+        "overlay/overlay.json ",
+    ],
+)
+def test_patch_manifest_rejects_control_chars_traversal_and_whitespace(policy, bad_manifest):
+    policy.write_text(policy.read_text(encoding="utf-8") + f'\npatch_manifest = "{bad_manifest}"\n', encoding="utf-8")
+    with pytest.raises(forks.PolicyError, match="patch_manifest"):
+        forks.load_policy(policy)
+
+
+@pytest.mark.parametrize("bad_id", [None, 123, "", "pilot\x00", "pilot\x1b", "pilot\x7f", "pilot\x85"])
+def test_installer_hold_fails_closed_for_invalid_component_id(policy, bad_id):
+    reason = forks.installer_hold(bad_id)
+    assert reason == "fork_policy_unavailable: invalid component id; installer execution held"
+
+
+@pytest.mark.parametrize(
+    "bad_rows,bad_ids",
+    [
+        ("not-a-list", []),
+        (["not-a-dict"], []),
+        ([{"catalog_ids": ["pilot"]}], []),
+        ([{"id": 123, "catalog_ids": ["pilot"]}], []),
+        ([{"id": "pilot", "catalog_ids": "pilot"}], []),
+        ([{"id": "pilot", "catalog_ids": [123]}], []),
+        ([{"id": "pilot\x1b", "catalog_ids": []}], []),
+        ([{"id": "pilot", "catalog_ids": ["bad\x00"]}], []),
+        ([{"id": "pilot", "catalog_ids": ["pilot"]}], "pilot"),
+        ([{"id": "pilot", "catalog_ids": ["pilot"]}], [123]),
+    ],
+)
+def test_inspect_policy_rejects_malformed_inputs(bad_rows, bad_ids):
+    with pytest.raises(forks.PolicyError):
+        forks.inspect_policy(bad_rows, bad_ids)
+
+
+def test_main_sanitizes_control_chars_on_stderr(policy, capsys):
+    assert forks.main(["status", "--id", "bad\x1b[31m\x00\x7f\x85id"]) == 2
+    stderr = capsys.readouterr().err
+    assert "\x1b" not in stderr
+    assert "\x00" not in stderr
+    assert "\x7f" not in stderr
+    assert "\x85" not in stderr
+    assert "\\x1b" in stderr
+
+
+def test_main_returns_130_on_keyboard_interrupt(monkeypatch):
+    def raise_interrupt(_path=None):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(forks, "load_policy", raise_interrupt)
+    assert forks.main(["status"]) == 130
+
+
+def test_real_config_loads_and_status_exits_zero():
+    rows = forks.load_policy()
+    assert rows
+    assert forks.main(["status"]) == 0
