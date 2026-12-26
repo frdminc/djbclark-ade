@@ -1,0 +1,10 @@
+### Fixed
+
+- Hardened `bin/ade_venice_guard.py` state reading with strict `agent_id` traversal/control validation, strict `PASEO_HOME`/`HOME` validation (falling back only when keys are absent), component-wise `dir_fd`/`O_NOFOLLOW`/`O_NONBLOCK`/`O_CLOEXEC` traversal with guarded macOS root-owned `/var`, `/tmp`, and `/etc` symlink checks, `fstat` regular-file and `read(cap + 1)` bounds, and pre-parse JSON byte/depth/node/digit, duplicate-key, non-finite float, and lone-surrogate rejection (#1824)
+- Hardened `git_repo_of()` and `_repo_name_from_remote()` with `os.fspath`/control/symlink-loop validation, bounded `O_NOFOLLOW` `.git` file checks, bounded `Popen` + `selectors` subprocess capture (`stdin=DEVNULL`, finite positive timeout, output cap, `errors="replace"`, process-group kill/wait reaping), and O(N) remote URL parsing that strips queries/fragments and credentials (#1824)
+- Replaced primitive `isinstance` checks with exact `type(...) is` checks across `bin/ade_venice_guard.py`, rejected `str`/`bytes`/`bytearray`/`memoryview`/`Mapping` where sequences are expected, guarded role/label/hostname/username/env/shim/argv helpers against control characters and option spoofing, and kept `is_venice_target()` fail-closed on ANSI/control-obfuscated Venice targets (#1824)
+- Added a converged O(N) `_sanitize_text()` pipeline across formatted targets, exemption reasons, refusal messages, and argv parse errors covering ECMA-48 ANSI/control stripping (`0x20..0x2E` nF range, 2-char escapes, 7-bit/C1 CSI, multiline OSC/DCS/SOS/PM/APC), bounded PEM header scanning, two-token and single-token `Authorization`/`Proxy-Authorization` redaction, URL credential/query/fragment scrubbing, multi-pass `unquote()`, and standalone bare `#id_token=`/`#access_token=`/`?access_token=` redaction (#1824)
+
+### Added
+
+- Added regression tests and 50k adversarial sanitizer/JSON benchmarks in `tests/test_ade_venice_guard.py` covering strict `agent_id`/`HOME`/`PASEO_HOME` validation, macOS root symlink checks, JSON limits, bounded subprocess/git guards, primitive type guards, idempotent redaction vectors, and dynamic synthetic secret vectors (#1824)
