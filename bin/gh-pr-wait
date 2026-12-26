@@ -4,6 +4,7 @@
   gh-pr-wait <PR_REF> [-R OWNER/REPO] [--for checks|review|merge|any] [--timeout DUR]
              [--safety-interval SECS] [--fallback-interval SECS] [--attach-timeout SECS]
              [--delete-on-exit | --keep-subscription] [--allow-empty-checks]
+             [--base-drift] [--persist-baseline]
              [--no-deadline] [--json] [--quiet]
   gh-pr-wait cleanup [--dry-run] [--all] [--json]
 
@@ -11,6 +12,17 @@ Uses GitHub Event Streams (`POST /event-subscriptions` + `gh event listen`, gh >
 github.com PRs only) for event-driven wakeup with slow safety-net re-checks (clamped
 >= 30 s, default 300 s) and automatic quota-safe polling fallback (>= 60 s interval) when
 Event Streams is unavailable (non-github.com host, 403/422, older gh, attach timeout).
+
+Optional opt-in flags (default behavior is unchanged with zero extra API calls):
+  --base-drift        On re-check ticks or base-movement hints (cadence >= 60 s), compare
+                      recorded vs current `baseRefOid` via `repos/O/R/compare/BASE...NEW`
+                      against `gh pr view --json=url,baseRefName,baseRefOid,files` and emit
+                      one `base-drift` event per new base SHA when files overlap or when the
+                      compare API hits its 300-file cap (`truncated: true`).
+  --persist-baseline  Hold a per-PR lockfile (PID + start-time stale-lock detection, never
+                      `pkill -f`) and persist an atomic `0600` baseline file (refusing
+                      symlinks) in `GH_PR_WAIT_STATE_DIR` so restarted waiters replay events
+                      missed while offline.
 
 Operational invariants:
   - Attach-then-read: waits strictly for exact `Listening for events.` on stderr before
@@ -73,7 +85,7 @@ Exit codes:
   0    condition met (checks passed, new submitted review, PR merged, or valid event;
        or cleanup succeeded)
   1    condition failed (check failed, PR closed/merged before checks or review finished,
-       PR closed without merge, or cleanup error)
+       PR closed without merge, per-PR lock contention / unsafe state file, or cleanup error)
   2    usage error or invalid PR reference / duration / flag value
   8    timeout reached before condition was met (matches `gh event listen`)
   124  stopped by external deadline enforcer (`deadline run`)
@@ -89,6 +101,7 @@ Environment overrides:
 from __future__ import annotations
 
 import argparse
+import errno
 import fcntl
 import hashlib
 import json
@@ -97,6 +110,7 @@ import os
 import re
 import select
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -220,6 +234,14 @@ MAX_DRAIN_LINES = 256
 MAX_DRAIN_READS = 64
 MAX_DRAIN_BYTES = 1024 * 1024
 MAX_SEEN_EVENT_IDS = 2000
+COMPARE_API_FILES_CAP = 300
+GH_PR_VIEW_FILES_CAP = 100
+MAX_DRIFT_EVENTS = 50
+MAX_REPORTED_DRIFT_SHAS = 64
+MAX_BASELINE_BYTES = 1024 * 1024
+MAX_LOCK_BYTES = 16 * 1024
+MAX_DRIFT_LOG_FILES = 20
+BASELINE_VERSION = 1
 BLOCKED_SIGNALS = frozenset({signal.SIGTERM, signal.SIGINT, signal.SIGHUP})
 
 
@@ -445,12 +467,12 @@ def _boot_id() -> str:
 
 def proc_start_token(pid: int) -> str | None:
     """Portable live process identity (start time token), or None if absent/zombie."""
-    if pid <= 0:
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         return None
     stat_path = Path(f"/proc/{pid}/stat")
     if stat_path.exists():
         try:
-            rest = stat_path.read_text(encoding="utf-8").rsplit(")", 1)[1].split()
+            rest = stat_path.read_text(encoding="utf-8", errors="replace").rsplit(")", 1)[1].split()
             if rest[0] == "Z":
                 return None
             return f"{_boot_id()}:{rest[19]}"
@@ -462,6 +484,9 @@ def proc_start_token(pid: int) -> str | None:
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
+            env={**os.environ, "LC_ALL": "C", "TZ": "UTC"},
             timeout=5.0,
             check=False,
         )
@@ -479,7 +504,7 @@ def proc_start_token(pid: int) -> str | None:
 
 
 def pid_matches(pid: Any, token: Any) -> bool:
-    if not isinstance(pid, int) or pid <= 0 or not isinstance(token, str) or not token:
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0 or not isinstance(token, str) or not token:
         return False
     cur = proc_start_token(pid)
     return cur is not None and cur == token
@@ -650,6 +675,10 @@ def _build_supervised_argv(
         out.append("--no-cancel-superseded")
     if args.allow_empty_checks:
         out.append("--allow-empty-checks")
+    if args.base_drift:
+        out.append("--base-drift")
+    if args.persist_baseline:
+        out.append("--persist-baseline")
     if args.json:
         out.append("--json")
     if args.quiet:
@@ -1131,6 +1160,22 @@ class EvalState:
     cancel_superseded: bool = False
     infra_rerun_at: dict[int, float] = field(default_factory=dict)
     superseded_sweeps: dict[str, int] = field(default_factory=dict)
+    # Opt-in --base-drift state
+    base_drift_enabled: bool = False
+    baseline_base_sha: str | None = None
+    reported_drift_base_shas: set[str] = field(default_factory=set)
+    reported_drift_order: list[str] = field(default_factory=list)
+    drift_events: list[dict[str, Any]] = field(default_factory=list)
+    last_drift_check_mono: float = 0.0
+    drift_due: bool = False
+    noted_pr_files_cap: bool = False
+    # Opt-in --persist-baseline state
+    persist_baseline: bool = False
+    loaded_mode_snapshot: dict[str, Any] | None = None
+    persisted_baseline_data: dict[str, Any] = field(default_factory=dict)
+    baseline_replay_checked: bool = False
+    replayed_from_baseline: bool = False
+    replayed_events: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -1146,6 +1191,764 @@ class EvalDecision:
     active_workflow_runs_detail: tuple[tuple[int, str], ...] = ()
     unresolved_fail_runs: tuple[tuple[int, str], ...] = ()
     infra_run_ids: tuple[int, ...] = ()
+
+
+def extract_changed_paths(entries: list[Any]) -> set[str]:
+    """Extract rename-aware file paths from PR-files or compare API entries.
+
+    Accepts dicts from REST compare / pulls-files (`filename`, `previous_filename`),
+    `gh pr view --json files` / GraphQL (`path`, optional `previous_filename` or
+    `previousPath`), or bare path strings. Includes both old and new paths for renames.
+    """
+    paths: set[str] = set()
+    for entry in entries:
+        if isinstance(entry, str):
+            val = entry.strip()
+            if val:
+                paths.add(val)
+            continue
+        if not isinstance(entry, dict):
+            continue
+        for key in ("filename", "path", "previous_filename", "previousPath"):
+            raw = entry.get(key)
+            if isinstance(raw, str):
+                val = raw.strip()
+                if val:
+                    paths.add(val)
+    return paths
+
+
+def find_overlapping_paths(pr_files: list[Any], base_files: list[Any]) -> list[str]:
+    """Return sorted overlapping file paths between a PR and base-branch changes (rename-aware)."""
+    return sorted(extract_changed_paths(pr_files) & extract_changed_paths(base_files))
+
+
+def _extract_event_base_sha(ev: dict[str, Any]) -> str | None:
+    """Return validated lowercased base SHA from a CloudEvent payload if present."""
+    data = ev.get("data")
+    if not isinstance(data, dict):
+        return None
+    for key in ("base_sha", "baseRefOid"):
+        raw = data.get(key)
+        if isinstance(raw, str):
+            s = raw.strip()
+            if HEAD_SHA_RE.fullmatch(s):
+                return s.lower()
+    return None
+
+
+def _make_event_emitter(*, as_json: bool, quiet: bool):
+    """Build single-line stderr emitter for opt-in `base-drift` and `baseline-replay` events."""
+    def _emit(event: dict[str, Any]) -> None:
+        if quiet:
+            return
+        if as_json:
+            print(json.dumps(event, sort_keys=True), file=sys.stderr, flush=True)
+            return
+        kind = str(event.get("kind") or "event")
+        if kind == "base-drift":
+            base_short = str(event.get("base_sha") or "")[:12] or "-"
+            count = int(event.get("count") or 0)
+            trunc = "true" if event.get("truncated") else "false"
+            raw_files = event.get("overlap") or []
+            shown = [_sanitize_diag(str(p), 200) for p in raw_files[:MAX_DRIFT_LOG_FILES]]
+            if len(raw_files) > MAX_DRIFT_LOG_FILES:
+                shown.append(f"+{len(raw_files) - MAX_DRIFT_LOG_FILES} more")
+            files_s = ",".join(shown) if shown else "-"
+            print(
+                f"gh-pr-wait: base-drift base={base_short} count={count} truncated={trunc} files={files_s}",
+                file=sys.stderr,
+                flush=True,
+            )
+            return
+        if kind == "baseline-replay":
+            changes = ",".join(_sanitize_diag(str(c), 40) for c in (event.get("changes") or []))
+            print(
+                f"gh-pr-wait: baseline-replay changes={changes or '-'}",
+                file=sys.stderr,
+                flush=True,
+            )
+            return
+        print(f"gh-pr-wait: {_sanitize_diag(kind, 40)}", file=sys.stderr, flush=True)
+
+    return _emit
+
+
+def fetch_pr_base_and_files(
+    pr_ref: PRRef,
+    *,
+    timeout: float = GH_CMD_CAP,
+    noted_cap: bool = False,
+    log_fn=None,
+) -> tuple[str | None, str | None, list[Any] | None, bool, str | None, bool]:
+    """Fetch PR baseRefName, baseRefOid, and changed files via `gh pr view --json`.
+
+    If any file entry reports `changeType == 'RENAMED'` without `previous_filename` or
+    `previousPath`, attempts one best-effort REST call to `pulls/<N>/files?per_page=100`
+    so renames include the old filename when available.
+    Returns (base_ref_name, base_sha_lower, files, hit_100_cap, error_msg, is_rate_limited).
+    """
+    start_mono = time.monotonic()
+    rc, out, err = run_gh(
+        [
+            "pr",
+            "view",
+            f"--repo={pr_ref.gh_repo_arg}",
+            "--json=url,baseRefName,baseRefOid,files",
+            "--",
+            str(pr_ref.number),
+        ],
+        timeout=timeout,
+    )
+    if rc != 0:
+        detail_lines = (err or out).strip().splitlines()[:1]
+        detail = _sanitize_diag(detail_lines[0], MAX_DIAG_LINE_CHARS) if detail_lines else "unknown error"
+        return None, None, None, False, f"gh pr view files failed (exit {rc}): {detail}", is_rate_limit_error(err or out)
+    try:
+        data = json.loads(out)
+    except (ValueError, RecursionError) as exc:
+        return None, None, None, False, f"gh pr view files returned invalid JSON: {_sanitize_diag(str(exc), 120)}", False
+    if not isinstance(data, dict):
+        return None, None, None, False, "gh pr view files returned non-object JSON", False
+    if canonical_pr_tuple(data.get("url")) != pr_ref.canonical_tuple:
+        return None, None, None, False, "gh pr view files response url mismatch", False
+    base_sha_raw = data.get("baseRefOid")
+    if not isinstance(base_sha_raw, str) or not HEAD_SHA_RE.fullmatch(base_sha_raw.strip()):
+        return None, None, None, False, "gh pr view files returned invalid baseRefOid", False
+    base_sha = base_sha_raw.strip().lower()
+    base_ref_raw = data.get("baseRefName")
+    base_ref_name = base_ref_raw.strip() if isinstance(base_ref_raw, str) else ""
+    files = data.get("files")
+    if not isinstance(files, list):
+        return None, None, None, False, "gh pr view files returned non-list files", False
+    hit_cap = len(files) >= GH_PR_VIEW_FILES_CAP
+    if hit_cap and not noted_cap and log_fn:
+        log_fn(
+            f"warning: gh pr view --json files returned {len(files)} entries "
+            "(gh silently caps --json files at 100; base-drift overlap may miss later PR files)"
+        )
+
+    needs_rename_lookup = any(
+        isinstance(f, dict)
+        and str(f.get("changeType") or "").strip().upper() == "RENAMED"
+        and not (
+            (isinstance(f.get("previous_filename"), str) and f["previous_filename"].strip())
+            or (isinstance(f.get("previousPath"), str) and f["previousPath"].strip())
+        )
+        for f in files
+    )
+    if needs_rename_lookup:
+        rem = timeout - (time.monotonic() - start_mono)
+        if rem > 0.05:
+            endpoint = f"repos/{pr_ref.owner}/{pr_ref.repo}/pulls/{pr_ref.number}/files?per_page=100"
+            r_rc, r_out, r_err = run_gh(
+                [
+                    "api",
+                    f"--hostname={pr_ref.host}",
+                    "-H",
+                    "Accept: application/vnd.github+json",
+                    "--",
+                    endpoint,
+                ],
+                timeout=rem,
+            )
+            if r_rc == 0:
+                try:
+                    rest_files = json.loads(r_out)
+                except (ValueError, RecursionError):
+                    rest_files = None
+                if isinstance(rest_files, list) and all(isinstance(x, dict) for x in rest_files):
+                    # Combine so any path present in either source is preserved.
+                    files = [*files, *rest_files]
+            elif log_fn:
+                detail_lines = (r_err or r_out).strip().splitlines()[:1]
+                detail = _sanitize_diag(detail_lines[0], MAX_DIAG_LINE_CHARS) if detail_lines else f"exit {r_rc}"
+                log_fn(f"warning: PR rename lookup via pulls/files failed ({detail}); using gh pr view paths only")
+                if is_rate_limit_error(r_err or r_out):
+                    return base_ref_name, base_sha, files, hit_cap, None, True
+
+    return base_ref_name, base_sha, files, hit_cap, None, False
+
+
+def fetch_base_compare(
+    pr_ref: PRRef,
+    old_base_sha: str,
+    new_base_sha: str,
+    *,
+    timeout: float = GH_CMD_CAP,
+) -> tuple[list[Any] | None, bool, str | None, bool]:
+    """Compare two base-branch SHAs via REST `compare/OLD...NEW` (300-file API cap).
+
+    Returns (files_list, truncated, error_msg, is_rate_limited).
+    """
+    if not HEAD_SHA_RE.fullmatch(old_base_sha.strip()) or not HEAD_SHA_RE.fullmatch(new_base_sha.strip()):
+        return None, False, "invalid SHA for compare API", False
+    old_s = old_base_sha.strip().lower()
+    new_s = new_base_sha.strip().lower()
+    endpoint = f"repos/{pr_ref.owner}/{pr_ref.repo}/compare/{old_s}...{new_s}"
+    rc, out, err = run_gh(
+        [
+            "api",
+            f"--hostname={pr_ref.host}",
+            "-H",
+            "Accept: application/vnd.github+json",
+            "--",
+            endpoint,
+        ],
+        timeout=timeout,
+    )
+    if rc != 0:
+        detail_lines = (err or out).strip().splitlines()[:1]
+        detail = _sanitize_diag(detail_lines[0], MAX_DIAG_LINE_CHARS) if detail_lines else "unknown error"
+        return None, False, f"gh api compare failed (exit {rc}): {detail}", is_rate_limit_error(err or out)
+    try:
+        data = json.loads(out)
+    except (ValueError, RecursionError) as exc:
+        return None, False, f"gh api compare returned invalid JSON: {_sanitize_diag(str(exc), 120)}", False
+    if not isinstance(data, dict):
+        return None, False, "gh api compare returned non-object JSON", False
+    files = data.get("files")
+    if files is None and str(data.get("status") or "").strip().lower() == "identical":
+        return [], False, None, False
+    if not isinstance(files, list):
+        return None, False, "gh api compare missing files list", False
+    if any(not isinstance(item, dict) for item in files):
+        return None, False, "gh api compare returned malformed files entry", False
+    truncated = len(files) >= COMPARE_API_FILES_CAP
+    return files, truncated, None, False
+
+
+def _ensure_safe_state_dir(base_dir: Path) -> tuple[bool, str | None]:
+    """Create state dir with mode 0700 while refusing symlinks or non-directory targets."""
+    try:
+        try:
+            st = os.lstat(base_dir)
+        except FileNotFoundError:
+            base_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            st = os.lstat(base_dir)
+        if stat.S_ISLNK(st.st_mode):
+            return False, f"refusing symlink state dir: {base_dir}"
+        if not stat.S_ISDIR(st.st_mode):
+            return False, f"state path is not a directory: {base_dir}"
+        os.chmod(base_dir, 0o700)
+        return True, None
+    except OSError as exc:
+        return False, f"cannot prepare state dir {base_dir}: {exc}"
+
+
+def _read_regular_file_nofollow(path: Path, *, max_bytes: int) -> tuple[bytes | None, str | None, bool]:
+    """Read a regular file without following symlinks. Returns (data, error, existed)."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except FileNotFoundError:
+        return None, None, False
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return None, f"refusing symlink: {path}", True
+        return None, f"cannot open {path}: {exc}", True
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None, f"refusing non-regular file: {path}", True
+        if st.st_size > max_bytes:
+            return None, f"refusing oversized file ({st.st_size} > {max_bytes} bytes): {path}", True
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                return None, f"refusing oversized file (> {max_bytes} bytes): {path}", True
+            chunks.append(chunk)
+        return b"".join(chunks), None, True
+    except OSError as exc:
+        return None, f"cannot read {path}: {exc}", True
+    finally:
+        os.close(fd)
+
+
+def _atomic_write_0600_nofollow(path: Path, payload: bytes, base_dir: Path) -> tuple[bool, str | None]:
+    """Atomically write `payload` via temp file + fsync + os.replace with mode 0600, refusing symlinks."""
+    ok_dir, dir_err = _ensure_safe_state_dir(base_dir)
+    if not ok_dir:
+        return False, dir_err
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        st = None
+    except OSError as exc:
+        return False, f"cannot inspect {path}: {exc}"
+    if st is not None:
+        if stat.S_ISLNK(st.st_mode):
+            return False, f"refusing symlink: {path}"
+        if not stat.S_ISREG(st.st_mode):
+            return False, f"refusing non-regular file: {path}"
+
+    tmp_path = ""
+    try:
+        fd, tmp_path = tempfile.mkstemp(prefix=path.name + ".", dir=str(base_dir))
+        try:
+            os.fchmod(fd, 0o600)
+            view = memoryview(payload)
+            written = 0
+            while written < len(view):
+                n = os.write(fd, view[written:])
+                if n <= 0:
+                    raise OSError("short write")
+                written += n
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        try:
+            st_after = os.lstat(path)
+        except FileNotFoundError:
+            st_after = None
+        if st_after is not None:
+            if stat.S_ISLNK(st_after.st_mode):
+                raise OSError(errno.ELOOP, f"refusing symlink: {path}")
+            if not stat.S_ISREG(st_after.st_mode):
+                raise OSError(f"refusing non-regular file: {path}")
+        os.replace(tmp_path, path)
+        tmp_path = ""
+        return True, None
+    except OSError as exc:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        if exc.errno == errno.ELOOP:
+            return False, f"refusing symlink: {path}"
+        return False, f"cannot write {path}: {exc}"
+
+
+class PRLock:
+    """Opt-in per-PR exclusive lockfile with PID + start-time stale-lock detection."""
+
+    def __init__(self, pr_ref: PRRef, for_mode: str) -> None:
+        key_obj = [pr_ref.host.lower(), pr_ref.owner.lower(), pr_ref.repo.lower(), pr_ref.number]
+        digest = hashlib.sha256(json.dumps(key_obj).encode("utf-8")).hexdigest()[:32]
+        self.pr_ref = pr_ref
+        self.for_mode = for_mode
+        self.base_dir = state_dir()
+        self.lock_path = self.base_dir / f"pr-{digest}.lock"
+        self.guard_path = self.base_dir / f"pr-{digest}.lock.guard"
+        self.baseline_path = self.base_dir / f"pr-{digest}.baseline.json"
+        self.pid = os.getpid()
+        self.start_token = proc_start_token(self.pid)
+        self.held = False
+
+    def _acquire_guard(self, deadline_mono: float) -> tuple[int | None, str | None]:
+        ok_dir, dir_err = _ensure_safe_state_dir(self.base_dir)
+        if not ok_dir:
+            return None, dir_err
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        try:
+            fd = os.open(str(self.guard_path), flags, 0o600)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                return None, f"refusing symlink: {self.guard_path}"
+            return None, f"cannot open lock guard {self.guard_path}: {exc}"
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                os.close(fd)
+                return None, f"refusing non-regular lock guard: {self.guard_path}"
+            os.fchmod(fd, 0o600)
+        except OSError as exc:
+            os.close(fd)
+            return None, f"cannot inspect lock guard {self.guard_path}: {exc}"
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return fd, None
+            except BlockingIOError:
+                if time.monotonic() >= deadline_mono:
+                    os.close(fd)
+                    return None, f"timed out waiting for lock guard {self.guard_path}"
+                time.sleep(min(0.05, max(0.005, deadline_mono - time.monotonic())))
+            except OSError as exc:
+                os.close(fd)
+                return None, f"cannot flock guard {self.guard_path}: {exc}"
+
+    def acquire(self, deadline_mono: float, *, log_fn=None) -> tuple[bool, str | None, int | None, bool]:
+        """Acquire per-PR lockfile.
+
+        Returns (ok, error_message, owner_pid, is_contention).
+        Refuses symlinks and non-regular files fail-closed.
+        """
+        if not self.start_token:
+            return False, "cannot determine local process start time for per-PR lock", None, False
+        guard_dl = min(deadline_mono, time.monotonic() + TEARDOWN_FLOCK_TIMEOUT)
+        guard_fd, guard_err = self._acquire_guard(guard_dl)
+        if guard_fd is None:
+            return False, guard_err, None, False
+        try:
+            raw, read_err, existed = _read_regular_file_nofollow(self.lock_path, max_bytes=MAX_LOCK_BYTES)
+            if existed and read_err is not None:
+                return False, read_err, None, False
+            if existed and raw is not None:
+                owner_pid: int | None = None
+                owner_start: str | None = None
+                try:
+                    meta = json.loads(raw.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError):
+                    meta = None
+                if isinstance(meta, dict):
+                    raw_pid = meta.get("pid")
+                    raw_start = meta.get("start_time")
+                    if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid > 0:
+                        owner_pid = raw_pid
+                    if isinstance(raw_start, str) and raw_start:
+                        owner_start = raw_start
+                if owner_pid is not None and owner_start is not None and pid_matches(owner_pid, owner_start):
+                    return (
+                        False,
+                        f"another waiter holds the lock for {self.pr_ref.url} (pid={owner_pid})",
+                        owner_pid,
+                        True,
+                    )
+                if log_fn:
+                    log_fn(f"replacing stale lock for {self.pr_ref.url} (pid={owner_pid!r})")
+
+            rec = {
+                "pid": self.pid,
+                "start_time": self.start_token,
+                "pr_url": self.pr_ref.url,
+                "for_mode": self.for_mode,
+                "acquired_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            }
+            payload = (json.dumps(rec, sort_keys=True) + "\n").encode("utf-8")
+            ok_w, w_err = _atomic_write_0600_nofollow(self.lock_path, payload, self.base_dir)
+            if not ok_w:
+                return False, w_err, None, False
+            self.held = True
+            return True, None, self.pid, False
+        finally:
+            try:
+                fcntl.flock(guard_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(guard_fd)
+
+    def release(self) -> None:
+        if not self.held:
+            return
+        old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, BLOCKED_SIGNALS)
+        try:
+            guard_fd, _ = self._acquire_guard(time.monotonic() + TEARDOWN_FLOCK_TIMEOUT)
+            if guard_fd is None:
+                self.held = False
+                return
+            try:
+                raw, read_err, existed = _read_regular_file_nofollow(self.lock_path, max_bytes=MAX_LOCK_BYTES)
+                if existed and read_err is None and raw is not None:
+                    try:
+                        meta = json.loads(raw.decode("utf-8"))
+                    except (UnicodeDecodeError, ValueError):
+                        meta = None
+                    if (
+                        isinstance(meta, dict)
+                        and meta.get("pid") == self.pid
+                        and meta.get("start_time") == self.start_token
+                    ):
+                        try:
+                            self.lock_path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                self.held = False
+            finally:
+                try:
+                    fcntl.flock(guard_fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(guard_fd)
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+
+
+def load_baseline(pr_lock: PRLock) -> tuple[dict[str, Any] | None, str | None, bool]:
+    """Load persisted baseline JSON without following symlinks.
+
+    Returns (baseline_dict, message, is_unsafe_error). Symlinks, non-regular files, and
+    oversized files return is_unsafe_error=True so callers fail closed.
+    """
+    raw, read_err, existed = _read_regular_file_nofollow(pr_lock.baseline_path, max_bytes=MAX_BASELINE_BYTES)
+    if not existed:
+        return None, None, False
+    if read_err is not None:
+        return None, read_err, True
+    if raw is None:
+        return None, None, False
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return None, "warning: ignoring corrupt persisted baseline file", False
+    if not isinstance(data, dict) or data.get("version") != BASELINE_VERSION:
+        return None, "warning: ignoring incompatible persisted baseline file", False
+    if canonical_pr_tuple(data.get("pr_url")) != pr_lock.pr_ref.canonical_tuple:
+        return None, "warning: ignoring persisted baseline for mismatched PR URL", False
+    return data, None, False
+
+
+def apply_loaded_baseline(ev_state: EvalState, baseline: dict[str, Any]) -> None:
+    """Restore persisted base-drift and per-mode baseline fields into `ev_state`."""
+    ev_state.persisted_baseline_data = dict(baseline)
+    base_sha_raw = baseline.get("base_sha")
+    if isinstance(base_sha_raw, str) and HEAD_SHA_RE.fullmatch(base_sha_raw.strip()):
+        ev_state.baseline_base_sha = base_sha_raw.strip().lower()
+    reported_raw = baseline.get("reported_drift_base_shas")
+    if isinstance(reported_raw, list):
+        for item in reported_raw[-MAX_REPORTED_DRIFT_SHAS:]:
+            if isinstance(item, str) and HEAD_SHA_RE.fullmatch(item.strip()):
+                sha = item.strip().lower()
+                if sha not in ev_state.reported_drift_base_shas:
+                    ev_state.reported_drift_base_shas.add(sha)
+                    ev_state.reported_drift_order.append(sha)
+
+    modes = baseline.get("modes")
+    mode_snap = modes.get(ev_state.for_mode) if isinstance(modes, dict) else None
+    if not isinstance(mode_snap, dict):
+        return
+    ev_state.loaded_mode_snapshot = mode_snap
+
+    if ev_state.for_mode == "review":
+        raw_revs = mode_snap.get("submitted_reviews")
+        if isinstance(raw_revs, list):
+            parsed_revs: set[tuple[str, str]] = set()
+            for pair in raw_revs:
+                if (
+                    isinstance(pair, list)
+                    and len(pair) == 2
+                    and isinstance(pair[0], str)
+                    and pair[0].strip()
+                    and isinstance(pair[1], str)
+                    and parse_iso8601(pair[1]) is not None
+                ):
+                    parsed_revs.add((pair[0].strip(), pair[1].strip()))
+            ev_state.baseline_submitted_reviews = parsed_revs
+        raw_db_ids = mode_snap.get("initial_review_db_ids")
+        if isinstance(raw_db_ids, list):
+            ev_state.initial_review_db_ids = {
+                s.strip() for s in raw_db_ids if isinstance(s, str) and s.strip().isdigit()
+            }
+    elif ev_state.for_mode == "any":
+        sig = mode_snap.get("baseline_sig")
+        if isinstance(sig, str) and sig:
+            ev_state.baseline_sig = sig
+
+
+def _snapshot_for_mode(pr_data: dict[str, Any], for_mode: str) -> dict[str, Any] | None:
+    """Build a bounded, body-free baseline snapshot dict for `for_mode`, or None if invalid."""
+    state = pr_state_name(pr_data)
+    if state not in VALID_PR_STATES:
+        return None
+    snap: dict[str, Any] = {
+        "state": state,
+        "merged": pr_is_merged(pr_data),
+        "head": str(pr_data.get("headRefOid") or ""),
+    }
+    if for_mode in ("checks", "any"):
+        _, rollup_valid, check_tuples = summarize_checks(pr_data)
+        if not rollup_valid:
+            return None
+        snap["mergeable"] = str(pr_data.get("mergeable") or "")
+        snap["checks"] = [list(t) for t in check_tuples]
+    if for_mode in ("review", "any"):
+        recs = submitted_review_records(pr_data)
+        snap["submitted_reviews"] = sorted({(rid, sub_iso) for rid, _, sub_iso in recs})
+        snap["initial_review_db_ids"] = sorted({db_id for _, db_id, _ in recs if db_id})
+    if for_mode == "any":
+        snap["baseline_sig"] = snapshot_signature(pr_data)
+    return snap
+
+
+def _diff_mode_snapshots(for_mode: str, prev: dict[str, Any], cur: dict[str, Any]) -> list[str]:
+    """Return ordered allowlisted transition tags between a persisted snapshot and a fresh one."""
+    changes: list[str] = []
+    if prev.get("state") != cur.get("state") or bool(prev.get("merged")) != bool(cur.get("merged")):
+        changes.append("state_changed")
+    if prev.get("head") != cur.get("head"):
+        changes.append("head_changed")
+    if for_mode in ("checks", "any"):
+        if prev.get("mergeable") != cur.get("mergeable"):
+            changes.append("mergeable_changed")
+        if prev.get("checks") != cur.get("checks"):
+            changes.append("checks_changed")
+    if for_mode in ("review", "any"):
+        prev_revs = {
+            (str(r[0]), str(r[1]))
+            for r in (prev.get("submitted_reviews") or [])
+            if isinstance(r, list) and len(r) == 2
+        }
+        cur_revs = {
+            (str(r[0]), str(r[1]))
+            for r in (cur.get("submitted_reviews") or [])
+            if isinstance(r, (list, tuple)) and len(r) == 2
+        }
+        if cur_revs - prev_revs:
+            changes.append("review_submitted")
+    return changes
+
+
+def _persist_baseline_data(ev_state: EvalState, pr_lock: PRLock | None, *, log_fn=None) -> None:
+    """Persist `ev_state.persisted_baseline_data` atomically with mode 0600, refusing symlinks."""
+    if not ev_state.persist_baseline or pr_lock is None:
+        return
+    data = dict(ev_state.persisted_baseline_data)
+    data["version"] = BASELINE_VERSION
+    data["pr_url"] = pr_lock.pr_ref.url
+    data["base_sha"] = ev_state.baseline_base_sha
+    data["reported_drift_base_shas"] = ev_state.reported_drift_order[-MAX_REPORTED_DRIFT_SHAS:]
+    data["updated_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    ev_state.persisted_baseline_data = data
+    payload = (json.dumps(data, sort_keys=True) + "\n").encode("utf-8")
+    if len(payload) > MAX_BASELINE_BYTES:
+        if log_fn:
+            log_fn(f"warning: refusing to write oversized baseline ({len(payload)} bytes)")
+        return
+    ok_w, w_err = _atomic_write_0600_nofollow(pr_lock.baseline_path, payload, pr_lock.base_dir)
+    if not ok_w and log_fn:
+        log_fn(f"warning: {w_err}")
+
+
+def _record_baseline_snapshot(
+    ev_state: EvalState,
+    pr_data: dict[str, Any],
+    *,
+    pr_lock: PRLock | None,
+    emit_event_fn=None,
+    log_fn=None,
+) -> None:
+    """Detect offline missed changes against persisted baseline on first valid read, then save snapshot."""
+    if not ev_state.persist_baseline or pr_lock is None:
+        return
+    cur_snap = _snapshot_for_mode(pr_data, ev_state.for_mode)
+    if cur_snap is None:
+        return
+    if not ev_state.baseline_replay_checked:
+        ev_state.baseline_replay_checked = True
+        if ev_state.loaded_mode_snapshot is not None:
+            changes = _diff_mode_snapshots(ev_state.for_mode, ev_state.loaded_mode_snapshot, cur_snap)
+            if changes:
+                ev_state.replayed_from_baseline = True
+                ev_state.replayed_events = list(changes)
+                if emit_event_fn is not None:
+                    emit_event_fn({
+                        "kind": "baseline-replay",
+                        "pr_url": pr_lock.pr_ref.url,
+                        "for": ev_state.for_mode,
+                        "changes": changes,
+                    })
+    modes = ev_state.persisted_baseline_data.get("modes")
+    modes_dict = dict(modes) if isinstance(modes, dict) else {}
+    modes_dict[ev_state.for_mode] = cur_snap
+    ev_state.persisted_baseline_data["modes"] = modes_dict
+    _persist_baseline_data(ev_state, pr_lock, log_fn=log_fn)
+
+
+def _check_base_drift(
+    pr_ref: PRRef,
+    pr_data: dict[str, Any],
+    ev_state: EvalState,
+    *,
+    deadline_mono: float,
+    dec_done: bool,
+    pr_lock: PRLock | None = None,
+    emit_event_fn=None,
+    log_fn=None,
+) -> bool:
+    """Run an opt-in base-branch file-overlap drift check respecting >= 60 s cadence.
+
+    Returns True if a GitHub rate limit was encountered.
+    """
+    if not ev_state.base_drift_enabled:
+        return False
+    if pr_state_name(pr_data) != "OPEN":
+        ev_state.drift_due = False
+        return False
+    if (
+        ev_state.last_drift_check_mono == 0.0
+        and dec_done
+        and ev_state.baseline_base_sha is None
+        and not ev_state.persist_baseline
+    ):
+        ev_state.drift_due = False
+        return False
+    now = time.monotonic()
+    min_gap = min_poll_interval()
+    if ev_state.last_drift_check_mono > 0.0 and (now - ev_state.last_drift_check_mono) < min_gap:
+        return False
+
+    t_files = call_timeout(deadline_mono)
+    if t_files is None:
+        return False
+    ev_state.drift_due = False
+    _, new_base_sha, pr_files, hit_cap, files_err, files_rl = fetch_pr_base_and_files(
+        pr_ref,
+        timeout=t_files,
+        noted_cap=ev_state.noted_pr_files_cap,
+        log_fn=log_fn,
+    )
+    if hit_cap:
+        ev_state.noted_pr_files_cap = True
+    ev_state.last_drift_check_mono = time.monotonic()
+    if files_err is not None or new_base_sha is None or pr_files is None:
+        if log_fn and files_err:
+            log_fn(f"warning: base-drift {files_err}")
+        return files_rl
+    if files_rl:
+        return True
+
+    old_base_sha = ev_state.baseline_base_sha
+    if old_base_sha is None:
+        ev_state.baseline_base_sha = new_base_sha
+        _persist_baseline_data(ev_state, pr_lock, log_fn=log_fn)
+        return False
+    if new_base_sha == old_base_sha:
+        return False
+    if new_base_sha in ev_state.reported_drift_base_shas:
+        ev_state.baseline_base_sha = new_base_sha
+        _persist_baseline_data(ev_state, pr_lock, log_fn=log_fn)
+        return False
+
+    t_cmp = call_timeout(deadline_mono)
+    if t_cmp is None:
+        return False
+    compare_files, truncated, cmp_err, cmp_rl = fetch_base_compare(
+        pr_ref, old_base_sha, new_base_sha, timeout=t_cmp
+    )
+    ev_state.last_drift_check_mono = time.monotonic()
+    if cmp_err is not None or compare_files is None:
+        if log_fn and cmp_err:
+            log_fn(f"warning: base-drift {cmp_err}")
+        return cmp_rl
+
+    overlap = find_overlapping_paths(pr_files, compare_files)
+    ev_state.baseline_base_sha = new_base_sha
+    if overlap or truncated:
+        ev_state.reported_drift_base_shas.add(new_base_sha)
+        ev_state.reported_drift_order.append(new_base_sha)
+        if len(ev_state.reported_drift_order) > MAX_REPORTED_DRIFT_SHAS:
+            dropped = ev_state.reported_drift_order.pop(0)
+            ev_state.reported_drift_base_shas.discard(dropped)
+        event: dict[str, Any] = {
+            "kind": "base-drift",
+            "pr_url": pr_ref.url,
+            "previous_base_sha": old_base_sha,
+            "base_sha": new_base_sha,
+            "overlap": overlap,
+            "count": len(overlap),
+            "truncated": truncated,
+        }
+        ev_state.drift_events.append(event)
+        if len(ev_state.drift_events) > MAX_DRIFT_EVENTS:
+            ev_state.drift_events.pop(0)
+        if emit_event_fn is not None:
+            emit_event_fn(event)
+    _persist_baseline_data(ev_state, pr_lock, log_fn=log_fn)
+    return False
 
 
 def evaluate_pr(
@@ -2027,7 +2830,7 @@ class SubscriptionCoord:
             lstart = w.get("listener_start")
             if phase != "running":
                 uncertain = True
-            elif not isinstance(lpid, int) or lpid <= 0 or not isinstance(lstart, str) or not lstart:
+            elif isinstance(lpid, bool) or not isinstance(lpid, int) or lpid <= 0 or not isinstance(lstart, str) or not lstart:
                 uncertain = True
             elif pid_matches(lpid, lstart):
                 uncertain = True
@@ -2557,6 +3360,14 @@ def _parse_event_line(line: str, *, allowed_types: frozenset[str]) -> dict[str, 
     return obj
 
 
+def _apply_opt_in_result_fields(res: dict[str, Any], ev_state: EvalState) -> None:
+    if ev_state.base_drift_enabled:
+        res["base_drift_events"] = list(ev_state.drift_events)
+    if ev_state.persist_baseline:
+        res["replayed_from_baseline"] = ev_state.replayed_from_baseline
+        res["replayed_events"] = list(ev_state.replayed_events)
+
+
 def _run_event_stream(
     pr_ref: PRRef,
     *,
@@ -2568,6 +3379,8 @@ def _run_event_stream(
     delete_on_exit: bool,
     cancel: CancelState,
     log_fn,
+    pr_lock: PRLock | None = None,
+    emit_event_fn=None,
 ) -> tuple[dict[str, Any] | None, int | None, str | None]:
     """Attempt Event Streams wait, preserving `ev_state` if falling back to polling."""
     want_events = EVENTS_FOR[for_mode]
@@ -2607,6 +3420,7 @@ def _run_event_stream(
             "subscription_deleted": deleted,
         }
         _apply_checks_status(res, pr_ref, for_mode, last_pr, last_dec, reason, log_fn)
+        _apply_opt_in_result_fields(res, ev_state)
         if for_mode == "any":
             res["event"] = last_event
         return res, exit_code, None
@@ -2761,9 +3575,24 @@ def _run_event_stream(
             last_pr = eff_pr
             last_dec = dec
             last_checks = dec.checks_summary
+            _record_baseline_snapshot(
+                ev_state, eff_pr, pr_lock=pr_lock, emit_event_fn=emit_event_fn, log_fn=log_fn
+            )
+            drift_rl = False
+            if ev_state.base_drift_enabled and not runs_rl:
+                drift_rl = _check_base_drift(
+                    pr_ref,
+                    eff_pr,
+                    ev_state,
+                    deadline_mono=deadline_mono,
+                    dec_done=dec.done,
+                    pr_lock=pr_lock,
+                    emit_event_fn=emit_event_fn,
+                    log_fn=log_fn,
+                )
             if dec.done:
                 return _finish(dec.ok, dec.exit_code, dec.reason)
-            if runs_rl:
+            if runs_rl or drift_rl:
                 base_b = min_poll_interval()
                 ev_state.rate_backoff_s = min(
                     300.0, max(base_b, ev_state.rate_backoff_s * 2 if ev_state.rate_backoff_s else base_b)
@@ -2805,6 +3634,12 @@ def _run_event_stream(
                         seen_event_id_set.discard(old_id)
                     events_received += 1
                     last_event = ev
+                    if ev_state.base_drift_enabled:
+                        ev_base = _extract_event_base_sha(ev)
+                        if ev.get("type") in (EV_MERGE_CONFLICT, EV_HEAD) or (
+                            ev_base is not None and ev_base != ev_state.baseline_base_sha
+                        ):
+                            ev_state.drift_due = True
                     if for_mode == "any":
                         t_snap = call_timeout(deadline_mono)
                         if t_snap is None:
@@ -2813,6 +3648,23 @@ def _run_event_stream(
                         if snap is not None:
                             last_pr = snap
                             last_checks, _, _ = summarize_checks(snap)
+                            _record_baseline_snapshot(
+                                ev_state, snap, pr_lock=pr_lock, emit_event_fn=emit_event_fn, log_fn=log_fn
+                            )
+                            if ev_state.base_drift_enabled and (
+                                ev_state.drift_due
+                                or (ev_state.persist_baseline and ev_state.baseline_base_sha is None)
+                            ):
+                                _check_base_drift(
+                                    pr_ref,
+                                    snap,
+                                    ev_state,
+                                    deadline_mono=deadline_mono,
+                                    dec_done=True,
+                                    pr_lock=pr_lock,
+                                    emit_event_fn=emit_event_fn,
+                                    log_fn=log_fn,
+                                )
                         elif snap_err:
                             log_fn(f"warning: post-event snapshot {snap_err}")
                         return _finish(True, EXIT_OK, "event_received")
@@ -2842,15 +3694,20 @@ def _run_event_stream(
                 pr_data, fetch_err, rl = fetch_pr_state(pr_ref, for_mode, timeout=t_read)
                 ev_state.last_read_mono = time.monotonic()
                 next_safety = ev_state.last_read_mono + safety_interval
-                if fetch_err is not None:
-                    log_fn(f"warning: {fetch_err}")
-                    if rl:
-                        base_b = min_poll_interval()
-                        ev_state.rate_backoff_s = min(
-                            300.0, max(base_b, ev_state.rate_backoff_s * 2 if ev_state.rate_backoff_s else base_b)
+                if fetch_err is not None or pr_data is None:
+                    if ev_state.base_drift_enabled and ev_state.drift_due:
+                        ev_state.last_drift_check_mono = max(
+                            ev_state.last_drift_check_mono, ev_state.last_read_mono
                         )
-                        log_fn(f"rate limit hit; backing off {ev_state.rate_backoff_s:g}s")
-                elif pr_data is not None:
+                    if fetch_err is not None:
+                        log_fn(f"warning: {fetch_err}")
+                        if rl:
+                            base_b = min_poll_interval()
+                            ev_state.rate_backoff_s = min(
+                                300.0, max(base_b, ev_state.rate_backoff_s * 2 if ev_state.rate_backoff_s else base_b)
+                            )
+                            log_fn(f"rate limit hit; backing off {ev_state.rate_backoff_s:g}s")
+                else:
                     prev_pr = last_pr
                     last_pr = pr_data
                     dec, eff_pr, runs_rl = _evaluate_with_workflow_runs(
@@ -2865,9 +3722,29 @@ def _run_event_stream(
                     last_dec = _merge_last_dec(prev_pr, last_dec, eff_pr, dec, deadline_mono)
                     last_pr = eff_pr
                     last_checks = dec.checks_summary
+                    _record_baseline_snapshot(
+                        ev_state, eff_pr, pr_lock=pr_lock, emit_event_fn=emit_event_fn, log_fn=log_fn
+                    )
+                    drift_rl = False
+                    if ev_state.base_drift_enabled and ev_state.drift_due:
+                        if not runs_rl:
+                            drift_rl = _check_base_drift(
+                                pr_ref,
+                                eff_pr,
+                                ev_state,
+                                deadline_mono=deadline_mono,
+                                dec_done=dec.done,
+                                pr_lock=pr_lock,
+                                emit_event_fn=emit_event_fn,
+                                log_fn=log_fn,
+                            )
+                        else:
+                            ev_state.last_drift_check_mono = max(
+                                ev_state.last_drift_check_mono, ev_state.last_read_mono
+                            )
                     if dec.done:
                         return _finish(dec.ok, dec.exit_code, dec.reason)
-                    if runs_rl:
+                    if runs_rl or drift_rl:
                         base_b = min_poll_interval()
                         ev_state.rate_backoff_s = min(
                             300.0, max(base_b, ev_state.rate_backoff_s * 2 if ev_state.rate_backoff_s else base_b)
@@ -2929,9 +3806,24 @@ def _run_event_stream(
                         last_dec = _merge_last_dec(prev_pr, last_dec, eff_pr, dec, deadline_mono)
                         last_pr = eff_pr
                         last_checks = dec.checks_summary
+                        _record_baseline_snapshot(
+                            ev_state, eff_pr, pr_lock=pr_lock, emit_event_fn=emit_event_fn, log_fn=log_fn
+                        )
+                        drift_rl = False
+                        if ev_state.base_drift_enabled and ev_state.drift_due and not runs_rl:
+                            drift_rl = _check_base_drift(
+                                pr_ref,
+                                eff_pr,
+                                ev_state,
+                                deadline_mono=deadline_mono,
+                                dec_done=dec.done,
+                                pr_lock=pr_lock,
+                                emit_event_fn=emit_event_fn,
+                                log_fn=log_fn,
+                            )
                         if dec.done:
                             return _finish(dec.ok, dec.exit_code, dec.reason)
-                        if runs_rl:
+                        if runs_rl or drift_rl:
                             base_b = min_poll_interval()
                             ev_state.rate_backoff_s = min(
                                 300.0, max(base_b, ev_state.rate_backoff_s * 2 if ev_state.rate_backoff_s else base_b)
@@ -2952,6 +3844,14 @@ def _run_event_stream(
                     next_wake = max(earliest_read, now)
                 else:
                     next_wake = max(next_safety, earliest_read)
+                    if (
+                        ev_state.base_drift_enabled
+                        and ev_state.drift_due
+                        and ev_state.last_drift_check_mono > 0.0
+                        and ev_state.rate_backoff_s <= 0.0
+                    ):
+                        drift_ready_at = ev_state.last_drift_check_mono + min_poll_interval()
+                        next_wake = min(next_wake, max(drift_ready_at, earliest_read))
                 wait_s = min(rem, max(0.0, next_wake - now), 10.0)
 
             ready: list[int] = []
@@ -2971,8 +3871,21 @@ def _run_event_stream(
                     if line.strip() == LISTEN_READY_MARKER:
                         log_fn("reconnected to event stream; re-reading PR state")
                         need_reread = True
+                        if ev_state.base_drift_enabled:
+                            ev_state.drift_due = True
 
-            if time.monotonic() >= next_safety:
+            after_now = time.monotonic()
+            if after_now >= next_safety:
+                need_reread = True
+                if ev_state.base_drift_enabled:
+                    ev_state.drift_due = True
+            elif (
+                ev_state.base_drift_enabled
+                and ev_state.drift_due
+                and ev_state.last_drift_check_mono > 0.0
+                and ev_state.rate_backoff_s <= 0.0
+                and after_now >= ev_state.last_drift_check_mono + min_poll_interval()
+            ):
                 need_reread = True
     finally:
         session.close()
@@ -2987,6 +3900,8 @@ def _run_poll_fallback(
     fallback_interval: float,
     cancel: CancelState,
     log_fn,
+    pr_lock: PRLock | None = None,
+    emit_event_fn=None,
 ) -> tuple[dict[str, Any], int]:
     floor = min_poll_interval()
     interval = max(fallback_interval, floor)
@@ -3028,6 +3943,7 @@ def _run_poll_fallback(
             "subscription_deleted": False,
         }
         _apply_checks_status(res, pr_ref, for_mode, last_pr, last_dec, reason, log_fn)
+        _apply_opt_in_result_fields(res, ev_state)
         if for_mode == "any":
             res["event"] = None
         return res, exit_code
@@ -3068,9 +3984,24 @@ def _run_poll_fallback(
             last_dec = _merge_last_dec(prev_pr, last_dec, eff_pr, dec, deadline_mono)
             last_pr = eff_pr
             last_checks = dec.checks_summary
+            _record_baseline_snapshot(
+                ev_state, eff_pr, pr_lock=pr_lock, emit_event_fn=emit_event_fn, log_fn=log_fn
+            )
+            drift_rl = False
+            if ev_state.base_drift_enabled and not runs_rl:
+                drift_rl = _check_base_drift(
+                    pr_ref,
+                    eff_pr,
+                    ev_state,
+                    deadline_mono=deadline_mono,
+                    dec_done=dec.done,
+                    pr_lock=pr_lock,
+                    emit_event_fn=emit_event_fn,
+                    log_fn=log_fn,
+                )
             if dec.done:
                 return _poll_result(dec.ok, dec.exit_code, dec.reason)
-            if runs_rl:
+            if runs_rl or drift_rl:
                 ev_state.rate_backoff_s = min(
                     300.0, max(interval, ev_state.rate_backoff_s * 2 if ev_state.rate_backoff_s else interval * 2)
                 )
@@ -3095,12 +4026,20 @@ def _format_human(res: dict[str, Any]) -> str:
     observation = f" last_observed_check_state={check_state}" if check_state is not None else ""
     run_url = res.get("run_url")
     url_part = f" run_url={run_url}" if run_url else ""
+    drift_events = res.get("base_drift_events")
+    drift_part = f" drift={len(drift_events)}" if drift_events else ""
+    replayed_part = (
+        f" replayed={','.join(str(c) for c in (res.get('replayed_events') or [])) or 'true'}"
+        if res.get("replayed_from_baseline")
+        else ""
+    )
     head = (res.get("head") or "")[:12] or "-"
     cs = res.get("checks_summary") or {}
     checks_s = f"{cs.get('passed', 0)}/{cs.get('total', 0)}(fail={cs.get('failed', 0)},pend={cs.get('pending', 0)})"
     return (
         f"gh-pr-wait: {status} mode={res['mode']} for={res['for']} reason={res['reason']} "
-        f"state={res.get('state') or '-'} head={head} checks={checks_s}{cls_part}{observation}{url_part} "
+        f"state={res.get('state') or '-'} head={head} checks={checks_s}{cls_part}{observation}{url_part}"
+        f"{drift_part}{replayed_part} "
         f"events={res.get('events_received', 0)} elapsed={res.get('elapsed_s', 0.0):.1f}s "
         f"{res['pr_url']}"
     )
@@ -3342,6 +4281,23 @@ def _build_wait_parser() -> argparse.ArgumentParser:
         help="In `--for checks`, treat a genuine empty statusCheckRollup ([]) as passing instead of waiting",
     )
     parser.add_argument(
+        "--base-drift",
+        action="store_true",
+        help=(
+            "Opt-in: on re-check ticks or base-movement hints (>= 60 s cadence), compare baseRefOid "
+            "changes against PR files and emit one `base-drift` event per new base SHA on overlap "
+            "or when the compare API hits its 300-file cap"
+        ),
+    )
+    parser.add_argument(
+        "--persist-baseline",
+        action="store_true",
+        help=(
+            "Opt-in: hold a per-PR lockfile (PID + start-time stale-lock detection) and persist an "
+            "atomic 0600 baseline file (refusing symlinks) so restarted waiters replay missed events"
+        ),
+    )
+    parser.add_argument(
         "--no-deadline",
         action="store_true",
         help="Do not self-supervise via `bin/deadline`",
@@ -3421,12 +4377,60 @@ def main(argv: list[str] | None = None) -> int:
     old_handlers = {
         s: signal.signal(s, cancel.handle_signal) for s in BLOCKED_SIGNALS
     }
+    pr_lock: PRLock | None = None
+    emit_event_fn = _make_event_emitter(as_json=args.json, quiet=args.quiet)
 
     try:
         ev_state = EvalState(
-            for_mode=args.for_mode, allow_empty_checks=args.allow_empty_checks,
-            auto_rerun=not args.no_auto_rerun, cancel_superseded=not args.no_cancel_superseded,
+            for_mode=args.for_mode,
+            allow_empty_checks=args.allow_empty_checks,
+            auto_rerun=not args.no_auto_rerun,
+            cancel_superseded=not args.no_cancel_superseded,
+            base_drift_enabled=args.base_drift,
+            persist_baseline=args.persist_baseline,
         )
+        if args.persist_baseline:
+            pr_lock = PRLock(pr_ref, args.for_mode)
+            ok_lock, lock_err, owner_pid, is_contention = pr_lock.acquire(deadline_mono, log_fn=log)
+            if not ok_lock:
+                print(f"gh-pr-wait: {lock_err}", file=sys.stderr, flush=True)
+                if args.json:
+                    err_payload: dict[str, Any] = {
+                        "ok": False,
+                        "mode": "lock",
+                        "pr_url": pr_ref.url,
+                        "for": args.for_mode,
+                        "reason": "lock_held" if is_contention else "unsafe_state_file",
+                        "error": lock_err or "",
+                    }
+                    if is_contention and owner_pid is not None:
+                        err_payload["lock_owner_pid"] = owner_pid
+                    print(json.dumps(err_payload, sort_keys=True), flush=True)
+                return EXIT_FAIL
+            loaded, load_msg, is_unsafe = load_baseline(pr_lock)
+            if is_unsafe:
+                print(f"gh-pr-wait: {load_msg}", file=sys.stderr, flush=True)
+                if args.json:
+                    print(
+                        json.dumps(
+                            {
+                                "ok": False,
+                                "mode": "lock",
+                                "pr_url": pr_ref.url,
+                                "for": args.for_mode,
+                                "reason": "unsafe_state_file",
+                                "error": load_msg or "",
+                            },
+                            sort_keys=True,
+                        ),
+                        flush=True,
+                    )
+                return EXIT_FAIL
+            if load_msg:
+                log(load_msg)
+            if loaded is not None:
+                apply_loaded_baseline(ev_state, loaded)
+
         result: dict[str, Any] | None = None
         exit_code: int | None = None
         fallback_reason: str | None = None
@@ -3442,6 +4446,8 @@ def main(argv: list[str] | None = None) -> int:
                 delete_on_exit=args.delete_on_exit,
                 cancel=cancel,
                 log_fn=log,
+                pr_lock=pr_lock,
+                emit_event_fn=emit_event_fn,
             )
         else:
             fallback_reason = f"non-github.com host ({pr_ref.host})"
@@ -3456,6 +4462,8 @@ def main(argv: list[str] | None = None) -> int:
                 fallback_interval=fallback_interval,
                 cancel=cancel,
                 log_fn=log,
+                pr_lock=pr_lock,
+                emit_event_fn=emit_event_fn,
             )
 
         result["elapsed_s"] = round(max(0.0, time.monotonic() - start_mono), 3)
@@ -3468,6 +4476,8 @@ def main(argv: list[str] | None = None) -> int:
         log(f"interrupted by signal {exc.signum}; cleaned up")
         return 128 + exc.signum
     finally:
+        if pr_lock is not None:
+            pr_lock.release()
         for s, h in old_handlers.items():
             signal.signal(s, h)
 

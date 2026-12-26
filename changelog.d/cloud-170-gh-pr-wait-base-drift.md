@@ -1,0 +1,3 @@
+### Added
+- Added opt-in `--base-drift` to `bin/gh-pr-wait` to detect when new base-branch commits touch files modified by the watched PR (rename-aware helper, `>= 60 s` cadence, compare API 300-file `truncated` flag, at most one `base-drift` event per new base SHA, zero extra API calls by default) and documented it in `skills/gh-event-streams/SKILL.md` (#1695).
+- Added opt-in `--persist-baseline` to `bin/gh-pr-wait` for a per-PR lockfile (PID + start-time stale-lock detection, never `pkill -f`) and an atomic `0600` persisted baseline file (temp + `fsync` + `os.replace`, refusing symlinks) so restarted waiters replay events missed while offline (#1695).
