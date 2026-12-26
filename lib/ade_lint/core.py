@@ -254,11 +254,13 @@ class Terminated(BaseException):
 
 def terminate_on_signals() -> None:
     """Turn SIGTERM and SIGHUP (GNU `timeout`, `bin/deadline`, a closing terminal) into `Terminated`, so a tool running in
-    its own session is killed with its helpers. Without it Python dies at once and the tool is left running. SIGINT
-    already raises KeyboardInterrupt."""
+    its own session is killed with its helpers. Without it Python dies at once and the tool is left running. Leave
+    SIGHUP alone when it is already ignored (`signal.SIG_IGN`), so `nohup bin/ade-lint` and callers that intentionally
+    ignore SIGHUP keep ignoring it. SIGINT already raises KeyboardInterrupt."""
     def raise_terminated(signum: int, _frame: object) -> None:
         raise Terminated(signum)
 
-    for name in ("SIGTERM", "SIGHUP"):
-        if hasattr(signal, name):
-            signal.signal(getattr(signal, name), raise_terminated)
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, raise_terminated)
+    if hasattr(signal, "SIGHUP") and signal.getsignal(signal.SIGHUP) != signal.SIG_IGN:
+        signal.signal(signal.SIGHUP, raise_terminated)
