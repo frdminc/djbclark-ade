@@ -25,12 +25,15 @@ import contextlib
 import errno
 import fcntl
 import hashlib
+import math
 import os
 import re
 import shlex
+import stat
 import subprocess
 import sys
 import time
+import unicodedata
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Optional
 
@@ -44,8 +47,20 @@ EXIT_ERROR = 4
 LOCAL_TIMEOUT = 60
 NET_TIMEOUT = 300
 MERGE_TIMEOUT = 300
+MAX_TIMEOUT = 86400.0
+
+_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 
 SHA_RE = re.compile(r"^[0-9a-f]{40}\Z")
+ANSI_CSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+URL_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s'\"`<>()\[\]]+)")
+_FORBIDDEN_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
+_SPACE_REPLACE_CHARS = frozenset({"\r", "\n", "\t", "\v", "\f", "\u2028", "\u2029"})
+
 GIT_LOCATION_VARS = (
     "GIT_DIR",
     "GIT_WORK_TREE",
@@ -71,6 +86,195 @@ IN_PROGRESS_MARKERS: tuple[tuple[str, str], ...] = (
 )
 
 
+def _has_forbidden_chars(text: str) -> bool:
+    """True when ``text`` contains NUL, Cc, Cf, Cs, Zl, or Zp characters."""
+    for ch in text:
+        if ch == "\x00" or unicodedata.category(ch) in _FORBIDDEN_CATEGORIES:
+            return True
+    return False
+
+
+def _strip_url_secrets(match: re.Match[str]) -> str:
+    scheme = match.group(1)
+    rest = re.split(r"[?#]", match.group(2), maxsplit=1)[0]
+    sep = re.search(r"[/\\]", rest)
+    if sep is None:
+        authority, path = rest, ""
+    else:
+        authority, path = rest[:sep.start()], rest[sep.start():]
+    if "@" in authority:
+        authority = authority.rsplit("@", 1)[1]
+    return f"{scheme}{authority}{path}"
+
+
+def _sanitize_error(value: Any) -> str:
+    """Strip ANSI escape sequences, Cc/Cf/Cs/Zl/Zp chars, and URL userinfo/query/fragment."""
+    try:
+        text = value if isinstance(value, str) else str(value)
+    except (OSError, ValueError, TypeError, UnicodeError, AttributeError, OverflowError, RuntimeError):
+        return "<unprintable error>"
+    text = ANSI_OSC_RE.sub("", text)
+    text = ANSI_CSI_RE.sub("", text)
+    cleaned: list[str] = []
+    for ch in text:
+        if ch in _SPACE_REPLACE_CHARS:
+            cleaned.append(" ")
+        elif ch == "\x00" or unicodedata.category(ch) in _FORBIDDEN_CATEGORIES:
+            continue
+        else:
+            cleaned.append(ch)
+    out = URL_RE.sub(_strip_url_secrets, "".join(cleaned))
+    return " ".join(out.split())
+
+
+def _validate_timeout(timeout: Any, *, allow_zero: bool = False) -> Optional[float]:
+    """Return validated finite float timeout in [0|eps, MAX_TIMEOUT], rejecting bool and overflow."""
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        return None
+    try:
+        val = float(timeout)
+    except (OverflowError, ValueError, TypeError):
+        return None
+    if not math.isfinite(val):
+        return None
+    if allow_zero:
+        if val < 0.0:
+            return None
+        if val == 0.0:
+            return 0.0
+    elif val <= 0.0:
+        return None
+    if val > MAX_TIMEOUT:
+        return None
+    return val
+
+
+def _validate_path_arg(value: Any, label: str) -> tuple[bool, str, str]:
+    """Validate a path-like string (repo, git_bin, lock_path) against empty/whitespace/forbidden chars."""
+    if isinstance(value, (bytes, bytearray)):
+        return False, "", f"invalid {label}: must be str or PathLike[str]"
+    try:
+        raw = os.fspath(value)
+    except (TypeError, ValueError, AttributeError):
+        return False, "", f"invalid {label}: must be str or PathLike[str]"
+    if not isinstance(raw, str):
+        return False, "", f"invalid {label}: path must decode to str"
+    if not raw:
+        return False, "", f"invalid {label}: must not be empty"
+    if raw != raw.strip():
+        return False, "", f"invalid {label}: must not have leading or trailing whitespace"
+    if _has_forbidden_chars(raw):
+        return False, "", f"invalid {label}: contains forbidden control, bidi, NUL, or surrogate character"
+    return True, raw, ""
+
+
+def _validate_raw_arg(value: Any, label: str) -> tuple[bool, str, str]:
+    """Validate a subprocess argument is str/PathLike[str] with no embedded NUL."""
+    if isinstance(value, (bytes, bytearray)):
+        return False, "", f"invalid {label}: must be str or PathLike[str]"
+    try:
+        raw = os.fspath(value)
+    except (TypeError, ValueError, AttributeError):
+        return False, "", f"invalid {label}: must be str or PathLike[str]"
+    if not isinstance(raw, str):
+        return False, "", f"invalid {label}: argument must decode to str"
+    if "\x00" in raw:
+        return False, "", f"invalid {label}: contains embedded NUL byte"
+    return True, raw, ""
+
+
+def _validate_remote(value: Any, label: str = "remote") -> tuple[bool, str, str]:
+    if not isinstance(value, str):
+        return False, "", f"invalid {label}: must be str"
+    if not value or value != value.strip() or any(ch.isspace() for ch in value):
+        return False, "", f"invalid {label}: must be non-empty without whitespace"
+    if value.startswith("-"):
+        return False, "", f"invalid {label}: must not start with '-'"
+    if _has_forbidden_chars(value):
+        return False, "", f"invalid {label}: contains forbidden control, bidi, NUL, or surrogate character"
+    if "/" in value or "\\" in value or ".." in value:
+        return False, "", f"invalid {label}: contains forbidden path character"
+    return True, value, ""
+
+
+def _validate_branch(value: Any, label: str = "branch", *, allow_head: bool = False) -> tuple[bool, str, str]:
+    if not isinstance(value, str):
+        return False, "", f"invalid {label}: must be str"
+    if not value or value != value.strip() or any(ch.isspace() for ch in value):
+        return False, "", f"invalid {label}: must be non-empty without whitespace"
+    if value.startswith("-"):
+        return False, "", f"invalid {label}: must not start with '-'"
+    if _has_forbidden_chars(value):
+        return False, "", f"invalid {label}: contains forbidden control, bidi, NUL, or surrogate character"
+    if ".." in value or "\\" in value or value.startswith("/") or value.endswith("/") or "//" in value:
+        return False, "", f"invalid {label}: invalid branch syntax"
+    if not allow_head and value == "HEAD":
+        return False, "", f"invalid {label}: must not be HEAD"
+    return True, value, ""
+
+
+def _validate_rev(value: Any, label: str = "revision") -> tuple[bool, str, str]:
+    if not isinstance(value, str):
+        return False, "", f"invalid {label}: must be str"
+    if not value or value != value.strip() or any(ch.isspace() for ch in value):
+        return False, "", f"invalid {label}: must be non-empty without whitespace"
+    if value.startswith("-"):
+        return False, "", f"invalid {label}: must not start with '-'"
+    if _has_forbidden_chars(value):
+        return False, "", f"invalid {label}: contains forbidden control, bidi, NUL, or surrogate character"
+    return True, value, ""
+
+
+def _validate_owner(value: Any, label: str = "expected_owner", *, is_claim_id: bool = False) -> tuple[bool, str, str]:
+    if not isinstance(value, str):
+        return False, "", f"invalid {label}: must be str"
+    if not value or value != value.strip() or any(ch.isspace() for ch in value):
+        return False, "", f"invalid {label}: must be non-empty without whitespace"
+    if value.startswith("-"):
+        return False, "", f"invalid {label}: must not start with '-'"
+    if _has_forbidden_chars(value):
+        return False, "", f"invalid {label}: contains forbidden control, bidi, NUL, or surrogate character"
+    if is_claim_id and ("/" in value or "\\" in value or ".." in value):
+        return False, "", f"invalid {label}: contains forbidden path character"
+    return True, value, ""
+
+
+def _validate_reason(value: Any, label: str = "purpose") -> tuple[bool, str, str]:
+    if not isinstance(value, str):
+        return False, "", f"invalid {label}: must be str"
+    if not value or value != value.strip():
+        return False, "", f"invalid {label}: must be non-empty without outer whitespace"
+    if value.startswith("-"):
+        return False, "", f"invalid {label}: must not start with '-'"
+    if _has_forbidden_chars(value):
+        return False, "", f"invalid {label}: contains forbidden control, bidi, NUL, or surrogate character"
+    return True, value, ""
+
+
+def _validate_git_invocation(
+    repo: Any,
+    args: tuple[Any, ...],
+    git_bin: Any,
+    timeout: Any,
+) -> tuple[bool, str, str, list[str], float, str]:
+    ok_g, git_bin_s, err_g = _validate_path_arg(git_bin, "git_bin")
+    if not ok_g:
+        return False, "", "", [], 0.0, err_g
+    ok_r, repo_s, err_r = _validate_path_arg(repo, "repo")
+    if not ok_r:
+        return False, "", "", [], 0.0, err_r
+    args_s: list[str] = []
+    for idx, arg in enumerate(args):
+        ok_a, arg_s, err_a = _validate_raw_arg(arg, f"arg[{idx}]")
+        if not ok_a:
+            return False, "", "", [], 0.0, err_a
+        args_s.append(arg_s)
+    timeout_f = _validate_timeout(timeout, allow_zero=False)
+    if timeout_f is None:
+        return False, "", "", [], 0.0, f"invalid timeout: {timeout!r}"
+    return True, repo_s, git_bin_s, args_s, timeout_f, ""
+
+
 def is_full_sha(value: Any) -> bool:
     """True iff ``value`` is a strict 40-character hexadecimal SHA."""
     return isinstance(value, str) and bool(SHA_RE.fullmatch(value.strip().lower()))
@@ -86,7 +290,15 @@ def normalize_sha(value: Any) -> Optional[str]:
 
 def git_env() -> dict[str, str]:
     """Sanitized environment for every git call: local replacement refs never authorize bytes."""
-    env = {k: v for k, v in os.environ.items() if k not in GIT_LOCATION_VARS}
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if isinstance(k, str)
+        and isinstance(v, str)
+        and "\x00" not in k
+        and "\x00" not in v
+        and k not in GIT_LOCATION_VARS
+    }
     env["GIT_TERMINAL_PROMPT"] = "0"
     env["LC_ALL"] = "C"
     env["GIT_NO_REPLACE_OBJECTS"] = "1"
@@ -97,38 +309,57 @@ def git_run(
     repo: str | os.PathLike[str],
     *args: str,
     git_bin: str = "git",
-    timeout: int = LOCAL_TIMEOUT,
+    timeout: int | float = LOCAL_TIMEOUT,
 ) -> tuple[int, str, str]:
     """Execute git with an argv list (never a shell). Returns (rc, stdout, stderr)."""
-    argv = [git_bin, "-C", str(repo), *args]
+    ok_inv, repo_s, git_bin_s, args_s, timeout_f, inv_err = _validate_git_invocation(
+        repo, args, git_bin, timeout,
+    )
+    if not ok_inv:
+        return 127, "", _sanitize_error(inv_err)
+    argv = [git_bin_s, "-C", repo_s, *args_s]
     try:
         proc = subprocess.run(  # noqa: S603 — argv list only
             argv,
             env=git_env(),
             capture_output=True,
-            timeout=timeout,
+            timeout=timeout_f,
             stdin=subprocess.DEVNULL,
             encoding="utf-8",
             errors="replace",
             check=False,
         )
-        return proc.returncode, proc.stdout, proc.stderr
     except subprocess.TimeoutExpired:
-        return 124, "", f"timed out after {timeout}s: {shlex.join(argv)}"
-    except OSError as exc:
-        return 127, "", f"{argv[0]}: {exc}"
+        return 124, "", _sanitize_error(f"timed out after {timeout_f:g}s: {shlex.join(argv)}")
+    except (OSError, ValueError, OverflowError, subprocess.SubprocessError) as exc:
+        return 127, "", _sanitize_error(f"{argv[0]}: {exc}")
+    rc = proc.returncode
+    if type(rc) is not int:
+        return 127, "", _sanitize_error(f"{argv[0]}: invalid returncode type {type(rc).__name__}")
+    out = proc.stdout if isinstance(proc.stdout, str) else ""
+    err = proc.stderr if isinstance(proc.stderr, str) else ""
+    return rc, out, err
 
 
 def git_out(
     repo: str | os.PathLike[str],
     *args: str,
     git_bin: str = "git",
-    timeout: int = LOCAL_TIMEOUT,
+    timeout: int | float = LOCAL_TIMEOUT,
 ) -> tuple[bool, str, str]:
     """Run git and return (ok, stripped_stdout, error_text)."""
-    rc, out, err = git_run(repo, *args, git_bin=git_bin, timeout=timeout)
-    if rc != 0:
-        return False, "", (err or out).strip()
+    ok_inv, repo_s, git_bin_s, args_s, timeout_f, inv_err = _validate_git_invocation(
+        repo, args, git_bin, timeout,
+    )
+    if not ok_inv:
+        return False, "", _sanitize_error(inv_err)
+    rc, out, err = git_run(repo_s, *args_s, git_bin=git_bin_s, timeout=timeout_f)
+    if type(rc) is not int or rc != 0:
+        err_s = err if isinstance(err, str) else ""
+        out_s = out if isinstance(out, str) else ""
+        return False, "", _sanitize_error(err_s or out_s or f"git exited with status {rc}")
+    if not isinstance(out, str):
+        return False, "", "git returned non-text stdout"
     return True, out.strip(), ""
 
 
@@ -136,12 +367,21 @@ def git_z(
     repo: str | os.PathLike[str],
     *args: str,
     git_bin: str = "git",
-    timeout: int = LOCAL_TIMEOUT,
+    timeout: int | float = LOCAL_TIMEOUT,
 ) -> tuple[bool, list[str], str]:
     """Return NUL-separated fields of a ``-z`` git command without stripping path whitespace."""
-    rc, out, err = git_run(repo, *args, git_bin=git_bin, timeout=timeout)
-    if rc != 0:
-        return False, [], (err or out).strip()
+    ok_inv, repo_s, git_bin_s, args_s, timeout_f, inv_err = _validate_git_invocation(
+        repo, args, git_bin, timeout,
+    )
+    if not ok_inv:
+        return False, [], _sanitize_error(inv_err)
+    rc, out, err = git_run(repo_s, *args_s, git_bin=git_bin_s, timeout=timeout_f)
+    if type(rc) is not int or rc != 0:
+        err_s = err if isinstance(err, str) else ""
+        out_s = out if isinstance(out, str) else ""
+        return False, [], _sanitize_error(err_s or out_s or f"git exited with status {rc}")
+    if not isinstance(out, str):
+        return False, [], "git returned non-text stdout"
     fields = out.split("\0")
     if fields and fields[-1] == "":
         fields = fields[:-1]
@@ -225,18 +465,37 @@ def git_ignorecase(repo: str | os.PathLike[str], *, git_bin: str = "git") -> boo
 
 def resolve_git_dir(repo: str | os.PathLike[str], *, git_bin: str = "git") -> Optional[Path]:
     """Return resolved absolute git-dir for ``repo`` if it is the top of a work tree, else None."""
-    ok_top, top, _ = git_out(repo, "rev-parse", "--show-toplevel", git_bin=git_bin)
-    if not ok_top or not top:
+    ok_r, repo_s, _ = _validate_path_arg(repo, "repo")
+    ok_g, git_bin_s, _ = _validate_path_arg(git_bin, "git_bin")
+    if not ok_r or not ok_g:
+        return None
+    repo_path = Path(repo_s)
+    dot_git = repo_path / ".git"
+    try:
+        st_dot = os.lstat(dot_git)
+    except OSError:
+        return None
+    if stat.S_ISLNK(st_dot.st_mode) or not (stat.S_ISDIR(st_dot.st_mode) or stat.S_ISREG(st_dot.st_mode)):
+        return None
+    ok_top, top, _ = git_out(repo_s, "rev-parse", "--show-toplevel", git_bin=git_bin_s)
+    if not ok_top or not top or top != top.strip() or _has_forbidden_chars(top):
         return None
     try:
-        if Path(top).resolve() != Path(repo).resolve():
+        if Path(top).resolve() != repo_path.resolve():
             return None
     except OSError:
         return None
-    ok_gd, gd, _ = git_out(repo, "rev-parse", "--absolute-git-dir", git_bin=git_bin)
-    if not ok_gd or not gd:
+    ok_gd, gd, _ = git_out(repo_s, "rev-parse", "--absolute-git-dir", git_bin=git_bin_s)
+    if not ok_gd or not gd or gd != gd.strip() or _has_forbidden_chars(gd):
         return None
-    return Path(gd)
+    gd_path = Path(gd)
+    try:
+        st_gd = os.lstat(gd_path)
+    except OSError:
+        return None
+    if stat.S_ISLNK(st_gd.st_mode) or not stat.S_ISDIR(st_gd.st_mode):
+        return None
+    return gd_path
 
 
 def check_in_progress(repo: str | os.PathLike[str], *, git_bin: str = "git") -> Optional[str]:
@@ -244,9 +503,22 @@ def check_in_progress(repo: str | os.PathLike[str], *, git_bin: str = "git") -> 
     gdir = resolve_git_dir(repo, git_bin=git_bin)
     if gdir is None:
         return None
-    for marker, kind in IN_PROGRESS_MARKERS:
-        if (gdir / marker).exists():
+    try:
+        gdir_fd = os.open(str(gdir), os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC)
+    except OSError:
+        return "git-dir"
+    try:
+        for marker, kind in IN_PROGRESS_MARKERS:
+            try:
+                os.stat(marker, dir_fd=gdir_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return kind
             return kind
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(gdir_fd)
     return None
 
 
@@ -260,17 +532,21 @@ def remote_default_branch(
 
     Returns ``(None, None)`` if the remote HEAD symbolic ref is absent or invalid.
     """
-    if not remote or remote.startswith("-") or any(ch.isspace() for ch in remote):
+    ok_r, repo_s, _ = _validate_path_arg(repo, "repo")
+    ok_g, git_bin_s, _ = _validate_path_arg(git_bin, "git_bin")
+    ok_rem, remote_s, _ = _validate_remote(remote)
+    if not ok_r or not ok_g or not ok_rem:
         return None, None
-    ref = f"refs/remotes/{remote}/HEAD"
-    ok, target, _ = git_out(repo, "symbolic-ref", "--quiet", ref, git_bin=git_bin)
-    prefix = f"refs/remotes/{remote}/"
+    ref = f"refs/remotes/{remote_s}/HEAD"
+    ok, target, _ = git_out(repo_s, "symbolic-ref", "--quiet", ref, git_bin=git_bin_s)
+    prefix = f"refs/remotes/{remote_s}/"
     if not ok or not target.startswith(prefix):
         return None, None
-    branch = target[len(prefix):].strip()
-    if not branch or branch == "HEAD":
+    raw_branch = target[len(prefix):]
+    ok_br, branch, _ = _validate_branch(raw_branch)
+    if not ok_br:
         return None, None
-    return branch, f"{remote}/{branch}"
+    return branch, f"{remote_s}/{branch}"
 
 
 def _load_claims_module() -> Any:
@@ -291,7 +567,7 @@ def _load_claims_module() -> Any:
 
 
 def _claim_matches_owner(claim: dict[str, Any], expected_owner: str) -> bool:
-    if not expected_owner:
+    if not isinstance(expected_owner, str) or not expected_owner:
         return False
     if str(claim.get("id") or "") == expected_owner:
         return True
@@ -313,6 +589,14 @@ def check_active_claim(
 
     Returns ``{"blocked": bool, "claim": dict|None, "owner": str|None, "error": str|None}``.
     """
+    ok_r, repo_s, err_r = _validate_path_arg(repo, "repo")
+    if not ok_r:
+        return {"blocked": True, "claim": None, "owner": None, "error": _sanitize_error(err_r)}
+    owner_s: Optional[str] = None
+    if expected_owner is not None:
+        ok_o, owner_s, err_o = _validate_owner(expected_owner, "expected_owner")
+        if not ok_o:
+            return {"blocked": True, "claim": None, "owner": None, "error": _sanitize_error(err_o)}
     mod = claims_mod if claims_mod is not None else _load_claims_module()
     if mod is None:
         cand = Path(__file__).resolve().parent / "ade_claims.py"
@@ -321,33 +605,33 @@ def check_active_claim(
             if cand.is_file()
             else f"ade_claims module unavailable ({cand})"
         )
-        return {"blocked": True, "claim": None, "owner": None, "error": why}
+        return {"blocked": True, "claim": None, "owner": None, "error": _sanitize_error(why)}
     try:
         # Strict scan catches unreadable/corrupt claim files (fail closed).
         if hasattr(mod, "list_claims"):
             mod.list_claims("active", strict=True)
-        claim = mod.claim_at(str(Path(repo).resolve()))
+        claim = mod.claim_at(str(Path(repo_s).resolve()))
     except Exception as exc:  # noqa: BLE001 — fail closed when claim registry cannot be read
         return {
             "blocked": True,
             "claim": None,
             "owner": None,
-            "error": f"claims unreadable: {exc}",
+            "error": f"claims unreadable: {_sanitize_error(exc)}",
         }
     if claim is None:
         return {"blocked": False, "claim": None, "owner": None, "error": None}
-    if expected_owner and _claim_matches_owner(claim, expected_owner):
+    if owner_s and _claim_matches_owner(claim, owner_s):
         return {
             "blocked": False,
             "claim": claim,
-            "owner": expected_owner,
+            "owner": owner_s,
             "error": None,
         }
     label = mod.owner_label(claim) if hasattr(mod, "owner_label") else str(claim.get("id") or "unknown")
     return {
         "blocked": True,
         "claim": claim,
-        "owner": label,
+        "owner": _sanitize_error(label),
         "error": None,
     }
 
@@ -372,18 +656,45 @@ def acquire_hold_claim(
 
     Returns ``(ok, claim_id, error)``.
     """
+    ok_r, repo_s, err_r = _validate_path_arg(repo, "repo")
+    if not ok_r:
+        return False, None, _sanitize_error(err_r)
+    ok_g, git_bin_s, err_g = _validate_path_arg(git_bin, "git_bin")
+    if not ok_g:
+        return False, None, _sanitize_error(err_g)
+    ok_o, owner_s, err_o = _validate_owner(claim_owner, "claim_owner")
+    if not ok_o:
+        return False, None, _sanitize_error(err_o)
+    cid_s: Optional[str] = None
+    if claim_id is not None:
+        ok_cid, cid_s, err_cid = _validate_owner(claim_id, "claim_id", is_claim_id=True)
+        if not ok_cid:
+            return False, None, _sanitize_error(err_cid)
+    ok_p, purpose_s, err_p = _validate_reason(purpose, "purpose")
+    if not ok_p:
+        return False, None, _sanitize_error(err_p)
+    if branch == "":
+        branch_s = "HEAD"
+    else:
+        ok_br, branch_s, err_br = _validate_branch(branch, "branch", allow_head=True)
+        if not ok_br:
+            return False, None, _sanitize_error(err_br)
+    norm_base = normalize_sha(base_sha)
+    if norm_base is None:
+        return False, None, _sanitize_error(f"invalid base_sha: {base_sha!r}")
+
     mod = claims_mod if claims_mod is not None else _load_claims_module()
     if mod is None:
         return False, None, "ade_claims module unavailable"
-    resolved = str(Path(repo).resolve())
-    check = check_active_claim(resolved, expected_owner=claim_owner, claims_mod=mod)
+    resolved = str(Path(repo_s).resolve())
+    check = check_active_claim(resolved, expected_owner=owner_s, claims_mod=mod)
     if check["blocked"]:
-        return False, None, check["error"] or f"claimed by {check['owner']}"
+        return False, None, _sanitize_error(check["error"] or f"claimed by {check['owner']}")
     if check["claim"] is not None:
         return True, str(check["claim"].get("id")), None
 
-    cid = claim_id or _hold_claim_id(resolved)
-    ok_orig, origin_url, _ = git_out(resolved, "config", "--get", "remote.origin.url", git_bin=git_bin)
+    cid = cid_s or _hold_claim_id(resolved)
+    ok_orig, origin_url, _ = git_out(resolved, "config", "--get", "remote.origin.url", git_bin=git_bin_s)
     repo_origin = origin_url if ok_orig else ""
     try:
         # If an older released/expired claim with the same deterministic id exists, create a fresh suffixed id.
@@ -392,20 +703,20 @@ def acquire_hold_claim(
         rec = mod.make_claim(
             id=cid,
             path=resolved,
-            branch=branch or "HEAD",
-            base_sha=base_sha,
+            branch=branch_s,
+            base_sha=norm_base,
             repo_origin=repo_origin,
-            owner_record=claim_owner,
-            owner_agent=claim_owner,
+            owner_record=owner_s,
+            owner_agent=owner_s,
             role="builder",
-            purpose=purpose,
-            created_by=claim_owner,
+            purpose=purpose_s,
+            created_by=owner_s,
             ttl_hours=0,  # held until explicit unhold (C.4 rule 3)
         )
         mod.create_claim(rec, pointer_for=resolved)
         return True, cid, None
     except Exception as exc:  # noqa: BLE001
-        return False, None, f"cannot acquire hold claim: {exc}"
+        return False, None, f"cannot acquire hold claim: {_sanitize_error(exc)}"
 
 
 def release_hold_claim(
@@ -416,13 +727,27 @@ def release_hold_claim(
     claims_mod: Any = None,
 ) -> tuple[bool, Optional[str]]:
     """Release an active hold claim owned by ``claim_owner``."""
+    ok_o, owner_s, err_o = _validate_owner(claim_owner, "claim_owner")
+    if not ok_o:
+        return False, _sanitize_error(err_o)
+    cid: Optional[str] = None
+    if claim_id is not None and claim_id != "":
+        ok_cid, cid, err_cid = _validate_owner(claim_id, "claim_id", is_claim_id=True)
+        if not ok_cid:
+            return False, _sanitize_error(err_cid)
+    repo_s: Optional[str] = None
+    if repo is not None:
+        ok_r, repo_s, err_r = _validate_path_arg(repo, "repo")
+        if not ok_r:
+            return False, _sanitize_error(err_r)
     mod = claims_mod if claims_mod is not None else _load_claims_module()
     if mod is None:
         return False, "ade_claims module unavailable"
-    cid = claim_id
-    if not cid and repo is not None:
-        existing = check_active_claim(repo, expected_owner=claim_owner, claims_mod=mod)
-        if existing["claim"] is not None and not existing["blocked"]:
+    if not cid and repo_s is not None:
+        existing = check_active_claim(repo_s, expected_owner=owner_s, claims_mod=mod)
+        if existing["blocked"]:
+            return False, _sanitize_error(existing["error"] or f"claimed by {existing['owner']}")
+        if existing["claim"] is not None:
             cid = str(existing["claim"].get("id") or "")
     if not cid:
         return True, None
@@ -430,45 +755,120 @@ def release_hold_claim(
         rec = mod.read_claim(cid)
         if rec is None:
             return True, None
-        if not _claim_matches_owner(rec, claim_owner):
-            return False, f"claim {cid!r} is not owned by {claim_owner!r}"
+        if not _claim_matches_owner(rec, owner_s):
+            return False, _sanitize_error(f"claim {cid!r} is not owned by {owner_s!r}")
         mod.set_state(cid, "released")
         return True, None
     except Exception as exc:  # noqa: BLE001
-        return False, f"cannot release hold claim {cid!r}: {exc}"
+        return False, _sanitize_error(f"cannot release hold claim {cid!r}: {exc}")
+
+
+def _open_parent_dir_no_symlink(lp: Path, raw_label: str) -> int:
+    """Walk and create missing parent directories of ``lp`` without following symlinks."""
+    if ".." in lp.parts:
+        raise ValueError(f"lock path must not contain '..' segments: {_sanitize_error(raw_label)}")
+    if lp.is_absolute():
+        start = lp.anchor or os.sep
+        segments = lp.parent.parts[1:]
+    else:
+        start = "."
+        segments = lp.parent.parts
+    cur_fd = os.open(start, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC)
+    try:
+        for seg in segments:
+            if not seg or seg == ".":
+                continue
+            if seg == "..":
+                raise ValueError(f"lock path must not contain '..' segments: {_sanitize_error(raw_label)}")
+            try:
+                st = os.stat(seg, dir_fd=cur_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                try:
+                    os.mkdir(seg, 0o700, dir_fd=cur_fd)
+                except FileExistsError:
+                    pass
+            else:
+                if stat.S_ISLNK(st.st_mode):
+                    raise OSError(errno.ELOOP, f"refusing symlinked ancestor in lock path: {_sanitize_error(raw_label)}")
+                if not stat.S_ISDIR(st.st_mode):
+                    raise OSError(errno.ENOTDIR, f"lock path ancestor is not a directory: {_sanitize_error(raw_label)}")
+            try:
+                next_fd = os.open(seg, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC, dir_fd=cur_fd)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise OSError(
+                        errno.ELOOP,
+                        f"refusing symlinked ancestor in lock path: {_sanitize_error(raw_label)}",
+                    ) from exc
+                raise
+            old_fd = cur_fd
+            cur_fd = next_fd
+            with contextlib.suppress(OSError):
+                os.close(old_fd)
+        return cur_fd
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.close(cur_fd)
+        raise
 
 
 @contextlib.contextmanager
-def _ops_flock(lock_path: Optional[Path], *, timeout: float = 15.0) -> Iterator[None]:
+def _ops_flock(lock_path: Optional[Path | str], *, timeout: float = 15.0) -> Iterator[None]:
     """Acquire exclusive flock on ``ops_release_lock`` when configured (C.4 rule 5)."""
     if lock_path is None:
         yield
         return
-    lp = Path(lock_path)
-    lp.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(
-        str(lp),
-        os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
-        0o600,
-    )
+    timeout_f = _validate_timeout(timeout, allow_zero=True)
+    if timeout_f is None:
+        raise ValueError(f"invalid ops lock timeout: {_sanitize_error(repr(timeout))}")
+    ok_lp, raw_lp, err_lp = _validate_path_arg(lock_path, "lock_path")
+    if not ok_lp:
+        raise ValueError(_sanitize_error(err_lp))
+    trailing_seps = ("/", os.sep) + ((os.altsep,) if os.altsep else ())
+    if raw_lp.endswith(trailing_seps):
+        raise ValueError(f"invalid lock_path: must name a file: {_sanitize_error(raw_lp)}")
+    lp = Path(raw_lp)
+    if lp.name in ("", ".", "..") or ".." in lp.parts:
+        raise ValueError(f"invalid lock_path: {_sanitize_error(raw_lp)}")
+
+    dir_fd = -1
+    fd = -1
+    locked = False
     try:
-        deadline = time.monotonic() + max(0.0, timeout)
+        dir_fd = _open_parent_dir_no_symlink(lp, raw_lp)
+        fd = os.open(
+            lp.name,
+            os.O_RDWR | os.O_CREAT | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC,
+            0o600,
+            dir_fd=dir_fd,
+        )
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, f"lock path is not a regular file: {_sanitize_error(raw_lp)}")
+        os.fchmod(fd, 0o600)
+        deadline = time.monotonic() + timeout_f
         while True:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
                 break
             except OSError as exc:
                 if exc.errno not in (errno.EAGAIN, errno.EACCES):
                     raise
                 if time.monotonic() >= deadline:
-                    raise TimeoutError(f"ops release lock held: {lp}") from exc
-                time.sleep(0.05)
-        try:
-            yield
-        finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+                    raise TimeoutError(f"ops release lock held: {_sanitize_error(raw_lp)}") from exc
+                time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+        yield
     finally:
-        os.close(fd)
+        if locked:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        if dir_fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(dir_fd)
 
 
 def check_ff_collisions(
@@ -482,25 +882,37 @@ def check_ff_collisions(
 
     Returns ``(ok, hits_dict, ignorecase, error_text)``.
     """
+    ok_r, repo_s, err_r = _validate_path_arg(repo, "repo")
+    if not ok_r:
+        return False, {}, False, _sanitize_error(err_r)
+    ok_g, git_bin_s, err_g = _validate_path_arg(git_bin, "git_bin")
+    if not ok_g:
+        return False, {}, False, _sanitize_error(err_g)
+    ok_f, from_s, err_f = _validate_rev(from_rev, "from_rev")
+    if not ok_f:
+        return False, {}, False, _sanitize_error(err_f)
+    ok_t, to_s, err_t = _validate_rev(to_rev, "to_rev")
+    if not ok_t:
+        return False, {}, False, _sanitize_error(err_t)
     ok_d, diff_fields, err_d = git_z(
-        repo, "diff", "--name-only", "-z", "--no-renames", from_rev, to_rev, git_bin=git_bin,
+        repo_s, "diff", "--name-only", "-z", "--no-renames", from_s, to_s, "--", git_bin=git_bin_s,
     )
     if not ok_d:
-        return False, {}, False, f"git diff failed: {err_d}"
+        return False, {}, False, f"git diff failed: {_sanitize_error(err_d)}"
     ok_s, status_fields, err_s = git_z(
-        repo,
+        repo_s,
         "--no-optional-locks",
         "status",
         "--porcelain",
         "-z",
         "--untracked-files=all",
         "--ignored=matching",
-        git_bin=git_bin,
+        git_bin=git_bin_s,
     )
     if not ok_s:
-        return False, {}, False, f"git status failed: {err_s}"
+        return False, {}, False, f"git status failed: {_sanitize_error(err_s)}"
     dirty = parse_porcelain_z(status_fields)
-    ignorecase = git_ignorecase(repo, git_bin=git_bin)
+    ignorecase = git_ignorecase(repo_s, git_bin=git_bin_s)
     hits = collides(set(diff_fields), dirty, ignorecase=ignorecase)
     return True, hits, ignorecase, ""
 
@@ -522,30 +934,60 @@ def validate_ff_target(
     3. ``head`` is an ancestor of ``target_sha`` (fast-forward only; never diverges or rewinds).
     4. ``target_sha`` is an ancestor of ``upstream_tip`` (and ``remote_head_ref`` if provided).
     """
+    ok_r, repo_s, err_r = _validate_path_arg(repo, "repo")
+    if not ok_r:
+        return {"ok": False, "code": EXIT_ERROR, "reason": "invalid_input", "detail": _sanitize_error(err_r)}
+    ok_g, git_bin_s, err_g = _validate_path_arg(git_bin, "git_bin")
+    if not ok_g:
+        return {"ok": False, "code": EXIT_ERROR, "reason": "invalid_input", "detail": _sanitize_error(err_g)}
+
     norm = normalize_sha(target_sha)
     if norm is None:
-        return {"ok": False, "code": EXIT_DIRTY, "reason": "invalid_sha", "detail": f"invalid 40-hex commit SHA: {target_sha!r}"}
+        return {
+            "ok": False,
+            "code": EXIT_DIRTY,
+            "reason": "invalid_sha",
+            "detail": _sanitize_error(f"invalid 40-hex commit SHA: {target_sha!r}"),
+        }
 
-    rc_obj, _, err_obj = git_run(repo, "cat-file", "-e", f"{norm}^{{commit}}", git_bin=git_bin)
+    rc_obj, _, err_obj = git_run(repo_s, "cat-file", "-e", f"{norm}^{{commit}}", git_bin=git_bin_s)
     if rc_obj != 0:
+        clean_err = _sanitize_error(err_obj)
         return {
             "ok": False,
             "code": EXIT_NON_FF,
             "reason": "unknown_commit",
-            "detail": f"commit {norm} not found in repository" + (f": {err_obj.strip()}" if err_obj.strip() else ""),
+            "detail": f"commit {norm} not found in repository" + (f": {clean_err}" if clean_err else ""),
         }
 
-    cur_head = normalize_sha(head) if head else None
+    cur_head: Optional[str] = None
+    if head is not None and head != "":
+        cur_head = normalize_sha(head)
+        if cur_head is None:
+            ok_hd, _, hd_err = _validate_rev(head, "head")
+            if not ok_hd:
+                return {"ok": False, "code": EXIT_ERROR, "reason": "invalid_input", "detail": _sanitize_error(hd_err)}
+            return {
+                "ok": False,
+                "code": EXIT_ERROR,
+                "reason": "head_error",
+                "detail": _sanitize_error(f"invalid head SHA: {head!r}"),
+            }
     if cur_head is None:
-        ok_h, h_out, h_err = git_out(repo, "rev-parse", "HEAD", git_bin=git_bin)
+        ok_h, h_out, h_err = git_out(repo_s, "rev-parse", "HEAD", git_bin=git_bin_s)
         if not ok_h:
-            return {"ok": False, "code": EXIT_ERROR, "reason": "head_error", "detail": h_err}
+            return {"ok": False, "code": EXIT_ERROR, "reason": "head_error", "detail": _sanitize_error(h_err)}
         cur_head = normalize_sha(h_out)
         if cur_head is None:
-            return {"ok": False, "code": EXIT_ERROR, "reason": "head_error", "detail": f"unexpected HEAD: {h_out!r}"}
+            return {
+                "ok": False,
+                "code": EXIT_ERROR,
+                "reason": "head_error",
+                "detail": _sanitize_error(f"unexpected HEAD: {h_out!r}"),
+            }
 
     if cur_head != norm:
-        rc_anc, _, err_anc = git_run(repo, "merge-base", "--is-ancestor", cur_head, norm, git_bin=git_bin)
+        rc_anc, _, err_anc = git_run(repo_s, "merge-base", "--is-ancestor", cur_head, norm, git_bin=git_bin_s)
         if rc_anc == 1:
             return {
                 "ok": False,
@@ -558,19 +1000,27 @@ def validate_ff_target(
                 "ok": False,
                 "code": EXIT_ERROR,
                 "reason": "merge_base_error",
-                "detail": f"git merge-base failed: {err_anc.strip()}",
+                "detail": f"git merge-base failed: {_sanitize_error(err_anc)}",
             }
 
     if upstream_tip is not None:
         up_sha = normalize_sha(upstream_tip)
         if up_sha is None:
-            ok_u, u_out, u_err = git_out(repo, "rev-parse", upstream_tip, git_bin=git_bin)
+            ok_ut, up_rev, ut_err = _validate_rev(upstream_tip, "upstream_tip")
+            if not ok_ut:
+                return {"ok": False, "code": EXIT_ERROR, "reason": "upstream_error", "detail": _sanitize_error(ut_err)}
+            ok_u, u_out, u_err = git_out(repo_s, "rev-parse", up_rev, git_bin=git_bin_s)
             if not ok_u:
-                return {"ok": False, "code": EXIT_ERROR, "reason": "upstream_error", "detail": u_err}
+                return {"ok": False, "code": EXIT_ERROR, "reason": "upstream_error", "detail": _sanitize_error(u_err)}
             up_sha = normalize_sha(u_out)
         if up_sha is None:
-            return {"ok": False, "code": EXIT_ERROR, "reason": "upstream_error", "detail": f"invalid upstream tip: {upstream_tip!r}"}
-        rc_up, _, err_up = git_run(repo, "merge-base", "--is-ancestor", norm, up_sha, git_bin=git_bin)
+            return {
+                "ok": False,
+                "code": EXIT_ERROR,
+                "reason": "upstream_error",
+                "detail": _sanitize_error(f"invalid upstream tip: {upstream_tip!r}"),
+            }
+        rc_up, _, err_up = git_run(repo_s, "merge-base", "--is-ancestor", norm, up_sha, git_bin=git_bin_s)
         if rc_up == 1:
             return {
                 "ok": False,
@@ -579,19 +1029,22 @@ def validate_ff_target(
                 "detail": f"target {norm[:12]} is not an ancestor of fetched upstream {up_sha[:12]}",
             }
         if rc_up != 0:
-            return {"ok": False, "code": EXIT_ERROR, "reason": "merge_base_error", "detail": err_up.strip()}
+            return {"ok": False, "code": EXIT_ERROR, "reason": "merge_base_error", "detail": _sanitize_error(err_up)}
 
-    if remote_head_ref:
-        rc_rh, _, err_rh = git_run(repo, "merge-base", "--is-ancestor", norm, remote_head_ref, git_bin=git_bin)
+    if remote_head_ref is not None:
+        ok_rh_v, rh_ref, rh_v_err = _validate_rev(remote_head_ref, "remote_head_ref")
+        if not ok_rh_v:
+            return {"ok": False, "code": EXIT_ERROR, "reason": "invalid_input", "detail": _sanitize_error(rh_v_err)}
+        rc_rh, _, err_rh = git_run(repo_s, "merge-base", "--is-ancestor", norm, rh_ref, git_bin=git_bin_s)
         if rc_rh == 1:
             return {
                 "ok": False,
                 "code": EXIT_NON_FF,
                 "reason": "not_on_remote_default_branch",
-                "detail": f"target {norm[:12]} is not an ancestor of remote default branch {remote_head_ref}",
+                "detail": _sanitize_error(f"target {norm[:12]} is not an ancestor of remote default branch {rh_ref}"),
             }
         if rc_rh != 0:
-            return {"ok": False, "code": EXIT_ERROR, "reason": "merge_base_error", "detail": err_rh.strip()}
+            return {"ok": False, "code": EXIT_ERROR, "reason": "merge_base_error", "detail": _sanitize_error(err_rh)}
 
     return {
         "ok": True,
@@ -626,14 +1079,14 @@ def inspect_checkout(
     - invalid/non-ff ``target_sha``,
     - working-tree / untracked / ignored collisions on paths changed by the fast-forward.
     """
-    repo_path = Path(repo)
+    ok_r, repo_s, err_r = _validate_path_arg(repo, "repo")
     res: dict[str, Any] = {
         "ok": False,
         "outcome": "refused",
         "code": EXIT_ERROR,
         "reason": None,
         "detail": "",
-        "repo": str(repo_path),
+        "repo": repo_s if ok_r else _sanitize_error(repr(repo)),
         "head": None,
         "branch": None,
         "upstream": None,
@@ -649,29 +1102,48 @@ def inspect_checkout(
         "detached": False,
         "claim": None,
     }
+    if not ok_r:
+        res.update(outcome="failed", code=EXIT_ERROR, reason="invalid_input", detail=_sanitize_error(err_r))
+        return res
+    ok_g, git_bin_s, err_g = _validate_path_arg(git_bin, "git_bin")
+    if not ok_g:
+        res.update(outcome="failed", code=EXIT_ERROR, reason="invalid_input", detail=_sanitize_error(err_g))
+        return res
+    owner_s: Optional[str] = None
+    if expected_owner is not None:
+        ok_o, owner_s, err_o = _validate_owner(expected_owner, "expected_owner")
+        if not ok_o:
+            res.update(outcome="refused", code=EXIT_ERROR, reason="invalid_owner", detail=_sanitize_error(err_o))
+            return res
 
+    repo_path = Path(repo_s)
     if not repo_path.is_dir():
-        res.update(outcome="failed", code=EXIT_ERROR, reason="missing", detail=f"not a directory: {repo_path}")
+        res.update(outcome="failed", code=EXIT_ERROR, reason="missing", detail=_sanitize_error(f"not a directory: {repo_path}"))
         return res
 
-    gdir = resolve_git_dir(repo_path, git_bin=git_bin)
+    gdir = resolve_git_dir(repo_path, git_bin=git_bin_s)
     if gdir is None:
-        res.update(outcome="failed", code=EXIT_ERROR, reason="not_worktree_root", detail=f"{repo_path} is not the top of a git work tree")
+        res.update(
+            outcome="failed",
+            code=EXIT_ERROR,
+            reason="not_worktree_root",
+            detail=_sanitize_error(f"{repo_path} is not the top of a git work tree"),
+        )
         return res
 
-    in_prog = check_in_progress(repo_path, git_bin=git_bin)
+    in_prog = check_in_progress(repo_path, git_bin=git_bin_s)
     if in_prog is not None:
         res.update(
             outcome="refused",
             code=EXIT_DIRTY,
             reason=f"in_progress:{in_prog}",
-            detail=f"{in_prog} in progress in {repo_path}",
+            detail=_sanitize_error(f"{in_prog} in progress in {repo_path}"),
         )
         return res
 
-    claim_state = check_active_claim(repo_path, expected_owner=expected_owner, claims_mod=claims_mod)
+    claim_state = check_active_claim(repo_path, expected_owner=owner_s, claims_mod=claims_mod)
     if claim_state["blocked"]:
-        detail = claim_state["error"] or f"checkout claimed by {claim_state['owner']}"
+        detail = _sanitize_error(claim_state["error"] or f"checkout claimed by {claim_state['owner']}")
         res.update(
             outcome="refused",
             code=EXIT_DIRTY,
@@ -682,16 +1154,21 @@ def inspect_checkout(
         return res
     res["claim"] = claim_state["claim"]
 
-    ok_h, head_out, head_err = git_out(repo_path, "rev-parse", "HEAD", git_bin=git_bin)
+    ok_h, head_out, head_err = git_out(repo_path, "rev-parse", "HEAD", git_bin=git_bin_s)
     if not ok_h or not is_full_sha(head_out):
-        res.update(outcome="failed", code=EXIT_ERROR, reason="head_error", detail=head_err or "cannot resolve HEAD")
+        res.update(
+            outcome="failed",
+            code=EXIT_ERROR,
+            reason="head_error",
+            detail=_sanitize_error(head_err or "cannot resolve HEAD"),
+        )
         return res
     head = head_out.lower()
     res["head"] = head
 
-    ok_b, branch, br_err = git_out(repo_path, "rev-parse", "--abbrev-ref", "HEAD", git_bin=git_bin)
+    ok_b, branch, br_err = git_out(repo_path, "rev-parse", "--abbrev-ref", "HEAD", git_bin=git_bin_s)
     if not ok_b:
-        res.update(outcome="failed", code=EXIT_ERROR, reason="branch_error", detail=br_err)
+        res.update(outcome="failed", code=EXIT_ERROR, reason="branch_error", detail=_sanitize_error(br_err))
         return res
     res["branch"] = branch
     res["detached"] = branch == "HEAD"
@@ -705,24 +1182,34 @@ def inspect_checkout(
             outcome="refused",
             code=EXIT_NON_FF,
             reason="detached_head",
-            detail=f"{repo_path} has a detached HEAD ({head[:12]})",
+            detail=_sanitize_error(f"{repo_path} has a detached HEAD ({head[:12]})"),
         )
         return res
 
-    ok_u, upstream, _ = git_out(repo_path, "rev-parse", "--abbrev-ref", "@{u}", git_bin=git_bin)
+    ok_br_v, branch_s, br_v_err = _validate_branch(branch, "branch")
+    if not ok_br_v:
+        res.update(outcome="failed", code=EXIT_ERROR, reason="branch_error", detail=_sanitize_error(br_v_err))
+        return res
+
+    ok_u, upstream, _ = git_out(repo_path, "rev-parse", "--abbrev-ref", "@{u}", git_bin=git_bin_s)
     if not ok_u or not upstream:
         res.update(
             outcome="refused",
             code=EXIT_ERROR,
             reason="no_upstream",
-            detail=f"branch {branch} in {repo_path} has no upstream",
+            detail=_sanitize_error(f"branch {branch_s} in {repo_path} has no upstream"),
         )
         return res
     res["upstream"] = upstream
 
-    ok_rem, remote_name, _ = git_out(repo_path, "config", "--get", f"branch.{branch}.remote", git_bin=git_bin)
+    ok_rem, remote_name, _ = git_out(repo_path, "config", "--get", f"branch.{branch_s}.remote", git_bin=git_bin_s)
     remote = remote_name if ok_rem and remote_name else (upstream.split("/", 1)[0] if "/" in upstream else "")
-    def_branch, rem_head_ref = remote_default_branch(repo_path, remote=remote or "origin", git_bin=git_bin)
+    remote_cand = remote or "origin"
+    ok_rem_v, _, rem_v_err = _validate_remote(remote_cand)
+    if not ok_rem_v:
+        res.update(outcome="failed", code=EXIT_ERROR, reason="invalid_remote", detail=_sanitize_error(rem_v_err))
+        return res
+    def_branch, rem_head_ref = remote_default_branch(repo_path, remote=remote_cand, git_bin=git_bin_s)
     res["default_branch"] = def_branch
     res["remote_head_ref"] = rem_head_ref
 
@@ -732,46 +1219,57 @@ def inspect_checkout(
                 outcome="refused",
                 code=EXIT_NON_FF,
                 reason="no_remote_head",
-                detail=f"refs/remotes/{remote or 'origin'}/HEAD is not set; refusing without remote default branch",
+                detail=_sanitize_error(f"refs/remotes/{remote_cand}/HEAD is not set; refusing without remote default branch"),
             )
             return res
-        if branch != def_branch or upstream != rem_head_ref:
+        if branch_s != def_branch or upstream != rem_head_ref:
             res.update(
                 outcome="refused",
                 code=EXIT_NON_FF,
                 reason="not_default_branch",
-                detail=f"branch {branch} (upstream {upstream}) is not remote default branch {def_branch} ({rem_head_ref})",
+                detail=_sanitize_error(f"branch {branch_s} (upstream {upstream}) is not remote default branch {def_branch} ({rem_head_ref})"),
             )
             return res
 
     if fetch:
-        if not remote or remote.startswith("-") or any(ch.isspace() for ch in remote):
-            res.update(outcome="failed", code=EXIT_ERROR, reason="invalid_remote", detail=f"invalid remote {remote!r}")
+        ok_f_rem, fetch_remote, f_rem_err = _validate_remote(remote)
+        if not ok_f_rem:
+            res.update(outcome="failed", code=EXIT_ERROR, reason="invalid_remote", detail=_sanitize_error(f_rem_err))
             return res
-        rc_f, f_out, f_err = git_run(repo_path, "fetch", "--quiet", "--", remote, git_bin=git_bin, timeout=NET_TIMEOUT)
+        rc_f, f_out, f_err = git_run(repo_path, "fetch", "--quiet", "--", fetch_remote, git_bin=git_bin_s, timeout=NET_TIMEOUT)
         if rc_f != 0:
             res.update(
                 outcome="failed",
                 code=EXIT_ERROR,
                 reason="fetch_failed",
-                detail=f"git fetch {remote} failed: {(f_err or f_out).strip()[:200]}",
+                detail=_sanitize_error(f"git fetch {fetch_remote} failed: {_sanitize_error(f_err or f_out)[:200]}"),
             )
             return res
 
-    ok_up, up_sha, up_err = git_out(repo_path, "rev-parse", "@{u}", git_bin=git_bin)
+    ok_up, up_sha, up_err = git_out(repo_path, "rev-parse", "@{u}", git_bin=git_bin_s)
     if not ok_up or not is_full_sha(up_sha):
-        res.update(outcome="failed", code=EXIT_ERROR, reason="upstream_error", detail=up_err or "cannot resolve @{u}")
+        res.update(
+            outcome="failed",
+            code=EXIT_ERROR,
+            reason="upstream_error",
+            detail=_sanitize_error(up_err or "cannot resolve @{u}"),
+        )
         return res
     up_sha = up_sha.lower()
     res["upstream_head"] = up_sha
 
-    ok_cnt, cnt_out, cnt_err = git_out(repo_path, "rev-list", "--left-right", "--count", f"HEAD...{up_sha}", git_bin=git_bin)
+    ok_cnt, cnt_out, cnt_err = git_out(repo_path, "rev-list", "--left-right", "--count", f"HEAD...{up_sha}", git_bin=git_bin_s)
     if not ok_cnt:
-        res.update(outcome="failed", code=EXIT_ERROR, reason="rev_list_error", detail=cnt_err)
+        res.update(outcome="failed", code=EXIT_ERROR, reason="rev_list_error", detail=_sanitize_error(cnt_err))
         return res
     parts = cnt_out.split()
     if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
-        res.update(outcome="failed", code=EXIT_ERROR, reason="rev_list_error", detail=f"unexpected rev-list output: {cnt_out!r}")
+        res.update(
+            outcome="failed",
+            code=EXIT_ERROR,
+            reason="rev_list_error",
+            detail=_sanitize_error(f"unexpected rev-list output: {cnt_out!r}"),
+        )
         return res
     ahead, behind = int(parts[0]), int(parts[1])
     res["ahead"] = ahead
@@ -782,7 +1280,7 @@ def inspect_checkout(
             outcome="refused",
             code=EXIT_NON_FF,
             reason="diverged" if behind > 0 else "local_commits",
-            detail=f"{branch} has {ahead} local commit(s) not on {upstream} (behind {behind})",
+            detail=_sanitize_error(f"{branch_s} has {ahead} local commit(s) not on {upstream} (behind {behind})"),
         )
         return res
 
@@ -793,10 +1291,10 @@ def inspect_checkout(
         head=head,
         upstream_tip=up_sha,
         remote_head_ref=rem_head_ref if require_default_branch else None,
-        git_bin=git_bin,
+        git_bin=git_bin_s,
     )
     if not val["ok"]:
-        res.update(outcome="refused", code=val["code"], reason=val["reason"], detail=val["detail"])
+        res.update(outcome="refused", code=val["code"], reason=val["reason"], detail=_sanitize_error(val["detail"]))
         return res
     norm_target = val["target"]
     res["target"] = norm_target
@@ -805,9 +1303,9 @@ def inspect_checkout(
         res.update(ok=True, outcome="current", code=EXIT_OK, reason="current")
         return res
 
-    ok_col, hits, ignorecase, col_err = check_ff_collisions(repo_path, head, norm_target, git_bin=git_bin)
+    ok_col, hits, ignorecase, col_err = check_ff_collisions(repo_path, head, norm_target, git_bin=git_bin_s)
     if not ok_col:
-        res.update(outcome="failed", code=EXIT_ERROR, reason="collision_check_failed", detail=col_err)
+        res.update(outcome="failed", code=EXIT_ERROR, reason="collision_check_failed", detail=_sanitize_error(col_err))
         return res
     res["ignorecase"] = ignorecase
     res["collisions"] = hits
@@ -817,7 +1315,7 @@ def inspect_checkout(
             outcome="refused",
             code=EXIT_DIRTY,
             reason="collision",
-            detail="working-tree collision on: " + ", ".join(sorted(hits)[:10]),
+            detail=_sanitize_error("working-tree collision on: " + ", ".join(sorted(hits)[:10])),
         )
         return res
 
@@ -832,7 +1330,7 @@ def ff_checkout(
     fetch: bool = False,
     expected_owner: Optional[str] = None,
     require_default_branch: bool = True,
-    ops_lock_path: Optional[Path] = None,
+    ops_lock_path: Optional[Path | str] = None,
     ops_lock_timeout: float = 15.0,
     git_bin: str = "git",
     claims_mod: Any = None,
@@ -841,76 +1339,120 @@ def ff_checkout(
 
     Never runs stash, reset, rebase, merge-commit, or commit.
     """
-    try:
-        lock_ctx = _ops_flock(ops_lock_path, timeout=ops_lock_timeout)
-    except Exception as exc:  # noqa: BLE001
+    ok_r, repo_s, err_r = _validate_path_arg(repo, "repo")
+    if not ok_r:
         return {
             "ok": False,
             "outcome": "failed",
             "code": EXIT_ERROR,
-            "reason": "ops_lock_error",
-            "detail": str(exc),
-            "repo": str(repo),
+            "reason": "invalid_input",
+            "detail": _sanitize_error(err_r),
+            "repo": _sanitize_error(repr(repo)),
+            "pulled": False,
         }
+    ok_g, git_bin_s, err_g = _validate_path_arg(git_bin, "git_bin")
+    if not ok_g:
+        return {
+            "ok": False,
+            "outcome": "failed",
+            "code": EXIT_ERROR,
+            "reason": "invalid_input",
+            "detail": _sanitize_error(err_g),
+            "repo": repo_s,
+            "pulled": False,
+        }
+    owner_s: Optional[str] = None
+    if expected_owner is not None:
+        ok_o, owner_s, err_o = _validate_owner(expected_owner, "expected_owner")
+        if not ok_o:
+            return {
+                "ok": False,
+                "outcome": "refused",
+                "code": EXIT_ERROR,
+                "reason": "invalid_owner",
+                "detail": _sanitize_error(err_o),
+                "repo": repo_s,
+                "pulled": False,
+            }
 
+    lock_ctx = _ops_flock(ops_lock_path, timeout=ops_lock_timeout)
     try:
-        with lock_ctx:
-            insp = inspect_checkout(
-                repo,
-                target_sha=target_sha,
-                fetch=fetch,
-                expected_owner=expected_owner,
-                allow_detached_target=False,
-                require_default_branch=require_default_branch,
-                git_bin=git_bin,
-                claims_mod=claims_mod,
-            )
-            insp["head_before"] = insp.get("head")
-            insp["head_after"] = insp.get("head")
-            insp["pulled"] = False
-            if not insp["ok"]:
-                return insp
-            if insp["outcome"] == "current":
-                insp["outcome"] = "current"
-                return insp
-
-            target = str(insp["target"])
-            rc, out, err = git_run(
-                repo, "merge", "--ff-only", "--no-autostash", target, git_bin=git_bin, timeout=MERGE_TIMEOUT,
-            )
-            ok_after, after_sha, _ = git_out(repo, "rev-parse", "HEAD", git_bin=git_bin)
-            head_after = after_sha.lower() if ok_after and is_full_sha(after_sha) else insp["head_before"]
-            insp["head_after"] = head_after
-            if rc != 0 and head_after == target:
-                insp.update(
-                    ok=True,
-                    outcome="ok",
-                    pulled=True,
-                    merge_warning=(err or out).strip()[:300],
-                )
-                return insp
-            if rc != 0:
-                code = pull_failure_code(err or out)
-                insp.update(
-                    ok=False,
-                    outcome="refused" if code in (EXIT_DIRTY, EXIT_NON_FF) else "failed",
-                    code=code,
-                    reason="merge_refused" if code in (EXIT_DIRTY, EXIT_NON_FF) else "merge_failed",
-                    detail=(err or out).strip()[:300],
-                )
-                return insp
-            insp.update(ok=True, outcome="ok", pulled=True, reason="fast_forwarded")
-            return insp
+        lock_ctx.__enter__()
     except TimeoutError as exc:
         return {
             "ok": False,
             "outcome": "deferred",
             "code": EXIT_ERROR,
             "reason": "ops_lock_held",
-            "detail": str(exc),
-            "repo": str(repo),
+            "detail": _sanitize_error(exc),
+            "repo": repo_s,
             "pulled": False,
         }
+    except (OSError, ValueError, OverflowError) as exc:
+        return {
+            "ok": False,
+            "outcome": "failed",
+            "code": EXIT_ERROR,
+            "reason": "ops_lock_error",
+            "detail": _sanitize_error(exc),
+            "repo": repo_s,
+            "pulled": False,
+        }
+
+    exc_info: tuple[Any, Any, Any] = (None, None, None)
+    try:
+        insp = inspect_checkout(
+            repo_s,
+            target_sha=target_sha,
+            fetch=fetch,
+            expected_owner=owner_s,
+            allow_detached_target=False,
+            require_default_branch=require_default_branch,
+            git_bin=git_bin_s,
+            claims_mod=claims_mod,
+        )
+        insp["head_before"] = insp.get("head")
+        insp["head_after"] = insp.get("head")
+        insp["pulled"] = False
+        if not insp["ok"]:
+            return insp
+        if insp["outcome"] == "current":
+            insp["outcome"] = "current"
+            return insp
+
+        target = str(insp["target"])
+        rc, out, err = git_run(
+            repo_s, "merge", "--ff-only", "--no-autostash", target, git_bin=git_bin_s, timeout=MERGE_TIMEOUT,
+        )
+        ok_after, after_sha, _ = git_out(repo_s, "rev-parse", "HEAD", git_bin=git_bin_s)
+        head_after = after_sha.lower() if ok_after and is_full_sha(after_sha) else insp["head_before"]
+        insp["head_after"] = head_after
+        if rc != 0 and head_after == target:
+            insp.update(
+                ok=True,
+                outcome="ok",
+                pulled=True,
+                merge_warning=_sanitize_error(err or out)[:300],
+            )
+            return insp
+        if rc != 0:
+            code = pull_failure_code(err or out)
+            insp.update(
+                ok=False,
+                outcome="refused" if code in (EXIT_DIRTY, EXIT_NON_FF) else "failed",
+                code=code,
+                reason="merge_refused" if code in (EXIT_DIRTY, EXIT_NON_FF) else "merge_failed",
+                detail=_sanitize_error(err or out)[:300],
+            )
+            return insp
+        insp.update(ok=True, outcome="ok", pulled=True, reason="fast_forwarded")
+        return insp
+    except BaseException:
+        exc_info = sys.exc_info()
+        raise
+    finally:
+        with contextlib.suppress(OSError, ValueError):
+            lock_ctx.__exit__(*exc_info)
 
 
 def capture_porcelain(repo: str | os.PathLike[str], *, git_bin: str = "git") -> Optional[str]:
@@ -943,11 +1485,11 @@ def rollback_detach(
     - working-tree paths collide with ``HEAD -> prev_sha``,
     - ``git switch --detach`` refuses (e.g., local edit would be overwritten).
     """
-    repo_path = Path(repo)
+    ok_r, repo_s, err_r = _validate_path_arg(repo, "repo")
     res: dict[str, Any] = {
         "ok": False,
         "rolled_back": False,
-        "repo": str(repo_path),
+        "repo": repo_s if ok_r else _sanitize_error(repr(repo)),
         "prev_sha": normalize_sha(prev_sha),
         "expected_head": normalize_sha(expected_head),
         "head_before": None,
@@ -956,24 +1498,43 @@ def rollback_detach(
         "reason": None,
         "detail": "",
     }
+    if not ok_r:
+        res.update(reason="invalid_input", detail=_sanitize_error(err_r))
+        return res
+    ok_g, git_bin_s, err_g = _validate_path_arg(git_bin, "git_bin")
+    if not ok_g:
+        res.update(reason="invalid_input", detail=_sanitize_error(err_g))
+        return res
+    ok_o, owner_s, err_o = _validate_owner(claim_owner, "claim_owner")
+    if not ok_o:
+        res.update(reason="invalid_owner", detail=_sanitize_error(err_o))
+        return res
+    cid_s: Optional[str] = None
+    if claim_id is not None and claim_id != "":
+        ok_cid, cid_s, err_cid = _validate_owner(claim_id, "claim_id", is_claim_id=True)
+        if not ok_cid:
+            res.update(reason="invalid_input", detail=_sanitize_error(err_cid))
+            return res
+
     norm_prev = res["prev_sha"]
     norm_exp = res["expected_head"]
     if norm_prev is None or norm_exp is None:
         res.update(reason="invalid_sha", detail="prev_sha and expected_head must be 40-hex commit SHAs")
         return res
 
-    if resolve_git_dir(repo_path, git_bin=git_bin) is None:
-        res.update(reason="not_worktree_root", detail=f"{repo_path} is not the top of a git work tree")
+    repo_path = Path(repo_s)
+    if resolve_git_dir(repo_path, git_bin=git_bin_s) is None:
+        res.update(reason="not_worktree_root", detail=_sanitize_error(f"{repo_path} is not the top of a git work tree"))
         return res
 
-    in_prog = check_in_progress(repo_path, git_bin=git_bin)
+    in_prog = check_in_progress(repo_path, git_bin=git_bin_s)
     if in_prog is not None:
-        res.update(reason=f"in_progress:{in_prog}", detail=f"{in_prog} in progress; refusing rollback")
+        res.update(reason=f"in_progress:{in_prog}", detail=_sanitize_error(f"{in_prog} in progress; refusing rollback"))
         return res
 
-    ok_h, cur_head_raw, h_err = git_out(repo_path, "rev-parse", "HEAD", git_bin=git_bin)
+    ok_h, cur_head_raw, h_err = git_out(repo_path, "rev-parse", "HEAD", git_bin=git_bin_s)
     if not ok_h or not is_full_sha(cur_head_raw):
-        res.update(reason="head_error", detail=h_err or "cannot resolve HEAD")
+        res.update(reason="head_error", detail=_sanitize_error(h_err or "cannot resolve HEAD"))
         return res
     cur_head = cur_head_raw.lower()
     res["head_before"] = cur_head
@@ -986,16 +1547,16 @@ def rollback_detach(
         )
         return res
 
-    rc_obj, _, _ = git_run(repo_path, "cat-file", "-e", f"{norm_prev}^{{commit}}", git_bin=git_bin)
+    rc_obj, _, _ = git_run(repo_path, "cat-file", "-e", f"{norm_prev}^{{commit}}", git_bin=git_bin_s)
     if rc_obj != 0:
         res.update(reason="unknown_prev_commit", detail=f"rollback commit {norm_prev} not found")
         return res
 
-    claim_state = check_active_claim(repo_path, expected_owner=claim_owner, claims_mod=claims_mod)
+    claim_state = check_active_claim(repo_path, expected_owner=owner_s, claims_mod=claims_mod)
     if claim_state["blocked"]:
         res.update(
             reason="claimed_by_other",
-            detail=claim_state["error"] or f"checkout claimed by {claim_state['owner']}",
+            detail=_sanitize_error(claim_state["error"] or f"checkout claimed by {claim_state['owner']}"),
         )
         return res
 
@@ -1007,7 +1568,7 @@ def rollback_detach(
             )
             return res
     else:
-        cur_porcelain = capture_porcelain(repo_path, git_bin=git_bin)
+        cur_porcelain = capture_porcelain(repo_path, git_bin=git_bin_s)
         if cur_porcelain is None or cur_porcelain != expected_porcelain:
             res.update(
                 reason="working_tree_changed",
@@ -1015,51 +1576,53 @@ def rollback_detach(
             )
             return res
 
-    ok_col, hits, _, col_err = check_ff_collisions(repo_path, cur_head, norm_prev, git_bin=git_bin)
+    ok_col, hits, _, col_err = check_ff_collisions(repo_path, cur_head, norm_prev, git_bin=git_bin_s)
     if not ok_col:
-        res.update(reason="collision_check_failed", detail=col_err)
+        res.update(reason="collision_check_failed", detail=_sanitize_error(col_err))
         return res
     if hits:
         res.update(
             reason="collision",
-            detail="working-tree collision blocks rollback: " + ", ".join(sorted(hits)[:10]),
+            detail=_sanitize_error("working-tree collision blocks rollback: " + ", ".join(sorted(hits)[:10])),
             blocked_by=sorted(hits),
         )
         return res
 
-    ok_br, branch, _ = git_out(repo_path, "rev-parse", "--abbrev-ref", "HEAD", git_bin=git_bin)
+    ok_br, branch, _ = git_out(repo_path, "rev-parse", "--abbrev-ref", "HEAD", git_bin=git_bin_s)
+    ok_br_v, br_s, _ = _validate_branch(branch, "branch", allow_head=True) if ok_br else (False, "HEAD", "")
+    branch_for_claim = br_s if ok_br_v else "HEAD"
     created_new_claim = False
     acquired_id: Optional[str] = None
     if take_claim:
         had_own = claim_state["claim"] is not None
         ok_c, cid, c_err = acquire_hold_claim(
             repo_path,
-            branch=branch if ok_br else "HEAD",
+            branch=branch_for_claim,
             base_sha=norm_prev,
-            claim_owner=claim_owner,
-            claim_id=claim_id,
+            claim_owner=owner_s,
+            claim_id=cid_s,
             claims_mod=claims_mod,
-            git_bin=git_bin,
+            git_bin=git_bin_s,
         )
         if not ok_c:
-            res.update(reason="claim_failed", detail=c_err or "cannot acquire hold claim")
+            res.update(reason="claim_failed", detail=_sanitize_error(c_err or "cannot acquire hold claim"))
             return res
         acquired_id = cid
         created_new_claim = not had_own
         res["claim_id"] = acquired_id
 
-    rc_sw, sw_out, sw_err = git_run(repo_path, "switch", "--detach", norm_prev, git_bin=git_bin)
-    ok_after, after_raw, _ = git_out(repo_path, "rev-parse", "HEAD", git_bin=git_bin)
+    rc_sw, sw_out, sw_err = git_run(repo_path, "switch", "--detach", norm_prev, git_bin=git_bin_s)
+    ok_after, after_raw, _ = git_out(repo_path, "rev-parse", "HEAD", git_bin=git_bin_s)
     head_after = after_raw.lower() if ok_after and is_full_sha(after_raw) else cur_head
     res["head_after"] = head_after
 
     if rc_sw != 0 or head_after != norm_prev:
         if created_new_claim and acquired_id:
-            release_hold_claim(acquired_id, repo=repo_path, claim_owner=claim_owner, claims_mod=claims_mod)
+            release_hold_claim(acquired_id, repo=repo_path, claim_owner=owner_s, claims_mod=claims_mod)
             res["claim_id"] = None
         res.update(
             reason="switch_refused",
-            detail=f"git switch --detach {norm_prev[:12]} failed: {(sw_err or sw_out).strip()[:240]}",
+            detail=_sanitize_error(f"git switch --detach {norm_prev[:12]} failed: {_sanitize_error(sw_err or sw_out)[:240]}"),
         )
         return res
 
@@ -1093,11 +1656,11 @@ def unhold_checkout(
     Then executes ``git switch <default_branch>`` and ``git merge --ff-only <target_sha>``
     and releases the hold claim.
     """
-    repo_path = Path(repo)
+    ok_r, repo_s, err_r = _validate_path_arg(repo, "repo")
     res: dict[str, Any] = {
         "ok": False,
         "unheld": False,
-        "repo": str(repo_path),
+        "repo": repo_s if ok_r else _sanitize_error(repr(repo)),
         "head_before": None,
         "head_after": None,
         "branch": None,
@@ -1109,6 +1672,34 @@ def unhold_checkout(
         "reason": None,
         "detail": "",
     }
+    if not ok_r:
+        res.update(reason="invalid_input", detail=_sanitize_error(err_r))
+        return res
+    ok_g, git_bin_s, err_g = _validate_path_arg(git_bin, "git_bin")
+    if not ok_g:
+        res.update(reason="invalid_input", detail=_sanitize_error(err_g))
+        return res
+    ok_rem, remote_s, err_rem = _validate_remote(remote)
+    if not ok_rem:
+        res.update(reason="invalid_remote", detail=_sanitize_error(err_rem))
+        return res
+    default_branch_s: Optional[str] = None
+    if default_branch is not None:
+        ok_db, default_branch_s, err_db = _validate_branch(default_branch, "default_branch")
+        if not ok_db:
+            res.update(reason="invalid_branch", detail=_sanitize_error(err_db))
+            return res
+    ok_o, owner_s, err_o = _validate_owner(claim_owner, "claim_owner")
+    if not ok_o:
+        res.update(reason="invalid_owner", detail=_sanitize_error(err_o))
+        return res
+    cid_s: Optional[str] = None
+    if claim_id is not None and claim_id != "":
+        ok_cid, cid_s, err_cid = _validate_owner(claim_id, "claim_id", is_claim_id=True)
+        if not ok_cid:
+            res.update(reason="invalid_input", detail=_sanitize_error(err_cid))
+            return res
+
     norm_target = res["target"]
     norm_rollback = res["rollback_sha"]
     norm_bad = res["bad_sha"]
@@ -1116,36 +1707,37 @@ def unhold_checkout(
         res.update(reason="invalid_sha", detail="target_sha, rollback_sha, and bad_sha must be 40-hex SHAs")
         return res
 
-    if resolve_git_dir(repo_path, git_bin=git_bin) is None:
-        res.update(reason="not_worktree_root", detail=f"{repo_path} is not the top of a git work tree")
+    repo_path = Path(repo_s)
+    if resolve_git_dir(repo_path, git_bin=git_bin_s) is None:
+        res.update(reason="not_worktree_root", detail=_sanitize_error(f"{repo_path} is not the top of a git work tree"))
         return res
 
-    in_prog = check_in_progress(repo_path, git_bin=git_bin)
+    in_prog = check_in_progress(repo_path, git_bin=git_bin_s)
     if in_prog is not None:
-        res.update(reason=f"in_progress:{in_prog}", detail=f"{in_prog} in progress; refusing unhold")
+        res.update(reason=f"in_progress:{in_prog}", detail=_sanitize_error(f"{in_prog} in progress; refusing unhold"))
         return res
 
-    claim_state = check_active_claim(repo_path, expected_owner=claim_owner, claims_mod=claims_mod)
+    claim_state = check_active_claim(repo_path, expected_owner=owner_s, claims_mod=claims_mod)
     if claim_state["blocked"]:
         res.update(
             reason="claimed_by_other",
-            detail=claim_state["error"] or f"checkout claimed by {claim_state['owner']}",
+            detail=_sanitize_error(claim_state["error"] or f"checkout claimed by {claim_state['owner']}"),
         )
         return res
 
-    ok_h, head_raw, h_err = git_out(repo_path, "rev-parse", "HEAD", git_bin=git_bin)
+    ok_h, head_raw, h_err = git_out(repo_path, "rev-parse", "HEAD", git_bin=git_bin_s)
     if not ok_h or not is_full_sha(head_raw):
-        res.update(reason="head_error", detail=h_err or "cannot resolve HEAD")
+        res.update(reason="head_error", detail=_sanitize_error(h_err or "cannot resolve HEAD"))
         return res
     head = head_raw.lower()
     res["head_before"] = head
     res["head_after"] = head
 
-    ok_br, cur_br, _ = git_out(repo_path, "rev-parse", "--abbrev-ref", "HEAD", git_bin=git_bin)
+    ok_br, cur_br, _ = git_out(repo_path, "rev-parse", "--abbrev-ref", "HEAD", git_bin=git_bin_s)
     if not ok_br or cur_br != "HEAD":
         res.update(
             reason="not_detached",
-            detail=f"HEAD is on branch {cur_br!r}, not detached at rollback commit {norm_rollback[:12]}",
+            detail=_sanitize_error(f"HEAD is on branch {cur_br!r}, not detached at rollback commit {norm_rollback[:12]}"),
         )
         return res
     if head != norm_rollback:
@@ -1155,19 +1747,26 @@ def unhold_checkout(
         )
         return res
 
-    def_br, rem_head_ref = remote_default_branch(repo_path, remote=remote, git_bin=git_bin)
-    branch = def_br or default_branch
+    def_br, rem_head_ref = remote_default_branch(repo_path, remote=remote_s, git_bin=git_bin_s)
+    branch = def_br or default_branch_s
     if not branch or not rem_head_ref:
         res.update(
             reason="no_remote_head",
-            detail=f"cannot resolve refs/remotes/{remote}/HEAD for default branch",
+            detail=_sanitize_error(f"cannot resolve refs/remotes/{remote_s}/HEAD for default branch"),
         )
         return res
-    res["branch"] = branch
+    ok_br_v, branch_s, br_v_err = _validate_branch(branch, "branch")
+    if not ok_br_v:
+        res.update(reason="invalid_branch", detail=_sanitize_error(br_v_err))
+        return res
+    res["branch"] = branch_s
 
-    ok_br_sha, branch_sha_raw, br_sha_err = git_out(repo_path, "rev-parse", f"refs/heads/{branch}", git_bin=git_bin)
+    ok_br_sha, branch_sha_raw, br_sha_err = git_out(repo_path, "rev-parse", f"refs/heads/{branch_s}", git_bin=git_bin_s)
     if not ok_br_sha or not is_full_sha(branch_sha_raw):
-        res.update(reason="missing_default_branch", detail=br_sha_err or f"local branch {branch} missing")
+        res.update(
+            reason="missing_default_branch",
+            detail=_sanitize_error(br_sha_err or f"local branch {branch_s} missing"),
+        )
         return res
     branch_sha = branch_sha_raw.lower()
 
@@ -1178,7 +1777,7 @@ def unhold_checkout(
             detail=f"target {norm_target[:12]} equals rolled-back commit {norm_bad[:12]}",
         )
         return res
-    rc_bad_anc, _, _ = git_run(repo_path, "merge-base", "--is-ancestor", norm_bad, norm_target, git_bin=git_bin)
+    rc_bad_anc, _, _ = git_run(repo_path, "merge-base", "--is-ancestor", norm_bad, norm_target, git_bin=git_bin_s)
     if rc_bad_anc != 0:
         res.update(
             reason="target_not_newer_than_bad",
@@ -1192,20 +1791,24 @@ def unhold_checkout(
         head=branch_sha,
         upstream_tip=rem_head_ref,
         remote_head_ref=rem_head_ref,
-        git_bin=git_bin,
+        git_bin=git_bin_s,
     )
     if not val["ok"]:
-        res.update(reason=val["reason"], detail=val["detail"])
+        res.update(reason=val["reason"], detail=_sanitize_error(val["detail"]))
         return res
 
     # Scoped collision check: paths changed by return switch (HEAD -> branch) UNION ff (branch -> target).
-    ok_d1, diff1, err_d1 = git_z(repo_path, "diff", "--name-only", "-z", "--no-renames", head, branch_sha, git_bin=git_bin)
+    ok_d1, diff1, err_d1 = git_z(
+        repo_path, "diff", "--name-only", "-z", "--no-renames", head, branch_sha, "--", git_bin=git_bin_s,
+    )
     if not ok_d1:
-        res.update(reason="collision_check_failed", detail=f"git diff (switch) failed: {err_d1}")
+        res.update(reason="collision_check_failed", detail=_sanitize_error(f"git diff (switch) failed: {err_d1}"))
         return res
-    ok_d2, diff2, err_d2 = git_z(repo_path, "diff", "--name-only", "-z", "--no-renames", branch_sha, norm_target, git_bin=git_bin)
+    ok_d2, diff2, err_d2 = git_z(
+        repo_path, "diff", "--name-only", "-z", "--no-renames", branch_sha, norm_target, "--", git_bin=git_bin_s,
+    )
     if not ok_d2:
-        res.update(reason="collision_check_failed", detail=f"git diff (ff) failed: {err_d2}")
+        res.update(reason="collision_check_failed", detail=_sanitize_error(f"git diff (ff) failed: {err_d2}"))
         return res
     ok_st, st_fields, err_st = git_z(
         repo_path,
@@ -1215,54 +1818,56 @@ def unhold_checkout(
         "-z",
         "--untracked-files=all",
         "--ignored=matching",
-        git_bin=git_bin,
+        git_bin=git_bin_s,
     )
     if not ok_st:
-        res.update(reason="collision_check_failed", detail=f"git status failed: {err_st}")
+        res.update(reason="collision_check_failed", detail=_sanitize_error(f"git status failed: {err_st}"))
         return res
     dirty = parse_porcelain_z(st_fields)
-    ignorecase = git_ignorecase(repo_path, git_bin=git_bin)
+    ignorecase = git_ignorecase(repo_path, git_bin=git_bin_s)
     hits = collides(set(diff1) | set(diff2), dirty, ignorecase=ignorecase)
     if hits:
         res.update(
             reason="collision",
             blocked_by=sorted(hits),
-            detail="working-tree collision blocks unhold: " + ", ".join(sorted(hits)[:10]),
+            detail=_sanitize_error("working-tree collision blocks unhold: " + ", ".join(sorted(hits)[:10])),
         )
         return res
 
-    rc_sw, sw_out, sw_err = git_run(repo_path, "switch", branch, git_bin=git_bin)
+    rc_sw, sw_out, sw_err = git_run(repo_path, "switch", branch_s, git_bin=git_bin_s)
     if rc_sw != 0:
         res.update(
             reason="switch_failed",
-            detail=f"git switch {branch} failed: {(sw_err or sw_out).strip()[:240]}",
+            detail=_sanitize_error(f"git switch {branch_s} failed: {_sanitize_error(sw_err or sw_out)[:240]}"),
         )
         return res
 
     if branch_sha != norm_target:
         rc_ff, ff_out, ff_err = git_run(
-            repo_path, "merge", "--ff-only", "--no-autostash", norm_target, git_bin=git_bin, timeout=MERGE_TIMEOUT,
+            repo_path, "merge", "--ff-only", "--no-autostash", norm_target, git_bin=git_bin_s, timeout=MERGE_TIMEOUT,
         )
         if rc_ff != 0:
             # Return to rollback detached commit if fast-forward failed unexpectedly.
-            git_run(repo_path, "switch", "--detach", norm_rollback, git_bin=git_bin)
+            git_run(repo_path, "switch", "--detach", norm_rollback, git_bin=git_bin_s)
             res.update(
                 reason="merge_failed",
-                detail=f"git merge --ff-only --no-autostash {norm_target[:12]} failed: {(ff_err or ff_out).strip()[:240]}",
+                detail=_sanitize_error(
+                    f"git merge --ff-only --no-autostash {norm_target[:12]} failed: {_sanitize_error(ff_err or ff_out)[:240]}"
+                ),
             )
             return res
 
-    ok_final, final_raw, _ = git_out(repo_path, "rev-parse", "HEAD", git_bin=git_bin)
+    ok_final, final_raw, _ = git_out(repo_path, "rev-parse", "HEAD", git_bin=git_bin_s)
     final_sha = final_raw.lower() if ok_final and is_full_sha(final_raw) else head
     res["head_after"] = final_sha
     if final_sha != norm_target:
         res.update(reason="head_mismatch_after_unhold", detail=f"HEAD {final_sha[:12]} != target {norm_target[:12]}")
         return res
 
-    ok_rel, rel_err = release_hold_claim(claim_id, repo=repo_path, claim_owner=claim_owner, claims_mod=claims_mod)
+    ok_rel, rel_err = release_hold_claim(cid_s, repo=repo_path, claim_owner=owner_s, claims_mod=claims_mod)
     res["claim_released"] = ok_rel
     if not ok_rel and rel_err:
-        res["claim_release_warning"] = rel_err
+        res["claim_release_warning"] = _sanitize_error(rel_err)
 
     res.update(ok=True, unheld=True, reason="unheld")
     return res
