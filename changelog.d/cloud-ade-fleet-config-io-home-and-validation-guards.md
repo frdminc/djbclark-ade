@@ -1,0 +1,3 @@
+### Fixed
+
+- Hardened `bin/ade_fleet_config.py` path expansion, TOML file reads, numeric parsing, and string validation: added strict `_safe_home` and `_expand_user_path` without `pwd` fallback, validated `ADE_FLEET_OVERLAY` against outer whitespace, forbidden Unicode categories, `~user`, `~//...`, and `~/\...`, enforced `_O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC`, `S_ISREG`, a 1 MiB `MAX_CONFIG_BYTES` bounded read before UTF-8 decode, guarded `os.close` on `fdopen`/stat failures, and `O_DIRECTORY | O_NOFOLLOW` traversal for `.ade/` in `load_repo_fleet_config`, caught `OverflowError` in `_is_num` and `load_fleet_config` coercions, bounded `ssh_connect_timeout_s` to `<= 86400`, and rejected control, bidi, and surrogate characters in fleet and host string fields (#1790)
