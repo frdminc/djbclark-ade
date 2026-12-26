@@ -11,10 +11,12 @@ import contextlib
 import io
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -1502,8 +1504,11 @@ class TestQualityBand(unittest.TestCase):
     # The live readings when `plan --kinds code` picked Gemini Flash (r40): every r11-r20 code
     # pool was under the 15% headroom floor, and Flash had 98% left.
     CASE: ClassVar[dict[str, Any]] = {"antigravity": {"remaining": 97.8},
-            "opencode-go": {"remaining": 2.5}, "zai": {"remaining": 12.2},
-            "cursor-auto": {"remaining": 0.0}, "cursor": {"remaining": 11.2},
+            "opencode-go": {"remaining": 2.5},
+            # Fresh age_s so measured_only Service.eligible() reaches pool_fits(..., min_headroom=15.0).
+            "zai": {"remaining": 12.2, "age_s": 0},
+            "cursor-auto": {"remaining": 0.0},
+            "cursor": {"remaining": 11.2, "age_s": 0},
             # claude was not a code pool then (code added 2026-10-18 by the operator); drained
             # here so the case still isolates the band
             "codex": {"remaining": 0.0}, "claude": {"remaining": 0.0},
@@ -1556,6 +1561,48 @@ class TestQualityBand(unittest.TestCase):
         nxt = r.quality_best("code", services, {best.name}, quota=self.CASE)
         self.assertIsNotNone(nxt)
         self.assertNotEqual(nxt.name, best.name)
+
+    @mock.patch.object(r, "paseo_providers", return_value={"pi"})
+    def test_measured_only_cursor_and_zai_reach_pool_fits_headroom_floor(self, _providers):
+        """Fresh age_s on CASE lets measured_only pools pass eligible() and hit pool_fits()."""
+        cursor = r.BY_NAME["cursor"]
+        zai = r.BY_NAME["zai"]
+        self.assertTrue(cursor.eligible("code", self.CASE))
+        self.assertFalse(r.pool_fits(cursor, "code", self.CASE["cursor"], min_headroom=15.0))
+        self.assertIsNone(r.route("code", quota=self.CASE))
+        # zai no longer carries a code rank; exercise its eligible kinds (bulk/mechanical/research).
+        self.assertFalse(zai.eligible("code", self.CASE))
+        for kind in ("bulk", "mechanical", "research"):
+            self.assertTrue(zai.eligible(kind, self.CASE), kind)
+            self.assertFalse(r.pool_fits(zai, kind, self.CASE["zai"], min_headroom=15.0), kind)
+            self.assertIsNone(r.route(kind, quota=self.CASE), kind)
+            c = r.route(kind, quota=dict(self.CASE, zai={"remaining": 50.0, "age_s": 0}))
+            self.assertIsNotNone(c, kind)
+            self.assertEqual(c.service.name, "zai", kind)
+
+    def test_pi_dynamic_defaults_kinds_match_ade_toml_excluding_api_only_and_frontier(self):
+        """/ade-task KINDS tracks agent="pi" kinds in config/ade.toml (excluding SDK-only api-only; never frontier)."""
+        repo_root = Path(__file__).resolve().parent.parent
+        ade_toml = tomllib.loads((repo_root / "config" / "ade.toml").read_text())
+        pi_kinds = {
+            kind
+            for svc in ade_toml["service"]
+            if svc.get("agent") == "pi" and not svc.get("retired", False)
+            for kind in svc.get("good_at", {})
+        }
+        expected = {"code", "mechanical", "bulk", "research", "judgment"}
+        self.assertNotIn("frontier", pi_kinds)
+        self.assertIn("api-only", pi_kinds)
+        self.assertEqual(pi_kinds - {"api-only"}, expected)
+
+        ext_src = (repo_root / "pi-extensions" / "dynamic-defaults" / "index.mjs").read_text()
+        match = re.search(r"const KINDS = new Set\(\[([^\]]+)\]\);", ext_src)
+        self.assertIsNotNone(match, "KINDS set literal not found in pi-extensions/dynamic-defaults/index.mjs")
+        assert match is not None
+        parsed_kinds = set(json.loads(f"[{match.group(1)}]"))
+        self.assertNotIn("frontier", parsed_kinds)
+        self.assertNotIn("api-only", parsed_kinds)
+        self.assertEqual(parsed_kinds, expected)
 
 
 class TestAntigravityGeminiNeonAndCarbonOnly(unittest.TestCase):
