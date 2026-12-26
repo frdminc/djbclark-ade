@@ -255,3 +255,269 @@ def test_self_session_handoff_survives_instruction_digest_exception(self_session
     rec = service.handoff(checkpoint, quiesced=True)
     assert rec["status"] == "awaiting-ack"
     assert "instruction_digest" not in rec
+
+
+def test_digest_rejects_invalid_root_and_home_inputs(tmp_path):
+    import pytest
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    bad_bytes_path = os.fsencode(repo)
+
+    class _BytesPath:
+        def __fspath__(self):
+            return b"relative"
+
+    class _BadFspath:
+        def __fspath__(self):
+            raise TypeError("bad fspath")
+
+    for bad in (None, 123, bad_bytes_path, _BytesPath(), _BadFspath(), "", "   ", f"{repo}\x00x"):
+        with pytest.raises(ValueError, match="invalid root"):
+            compute_instruction_digest(bad, include_home=False)
+
+    for bad_home in (123, bad_bytes_path, "", "   ", f"{tmp_path}\x00h"):
+        with pytest.raises(ValueError, match="invalid home"):
+            compute_instruction_digest(repo, home=bad_home)
+
+
+def test_digest_extra_files_validation_and_pathlike_support(tmp_path, monkeypatch):
+    import instruction_digest as mod
+    import pytest
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    doc = repo / "AGENTS.md"
+    doc.write_text("# Extra rules\n", encoding="utf-8")
+
+    # Bare strings, bytes-like objects, and non-iterables must not be iterated char-by-char.
+    for bad_collection in (str(doc), os.fsencode(doc), bytearray(b"abc"), memoryview(b"abc"), 42):
+        with pytest.raises(ValueError, match="invalid extra_files"):
+            compute_instruction_digest(repo, include_home=False, extra_files=bad_collection)
+
+    # Invalid entries inside extra_files fail closed with ValueError.
+    for bad_entry in (None, 123, os.fsencode(doc), "", "   ", f"{doc}\x00x"):
+        with pytest.raises(ValueError, match="invalid extra_files entry"):
+            compute_instruction_digest(repo, include_home=False, extra_files=[bad_entry])
+
+    # Unexpanded leading tilde in extra_files is rejected cleanly.
+    real_expanduser = os.path.expanduser
+    monkeypatch.setattr(mod.os.path, "expanduser", lambda p: p if str(p).startswith("~") else real_expanduser(p))
+    for tilde_path in ("~", "~/AGENTS.md", "~" + os.sep + "AGENTS.md"):
+        with pytest.raises(ValueError, match="cannot expand home directory"):
+            compute_instruction_digest(repo, include_home=False, extra_files=[tilde_path])
+
+    # PathLike entries work and empty extra_files keeps default-scan behavior.
+    res = compute_instruction_digest(repo, include_home=False, extra_files=(doc,))
+    assert res["file_count"] == 1
+    assert res["files"][0]["scope"] == "explicit"
+    assert res["files"][0]["label"] == "AGENTS.md"
+
+    default_res = compute_instruction_digest(repo, include_home=False, extra_files=[])
+    assert default_res["file_count"] == 1
+    assert default_res["files"][0]["scope"] == "repo"
+
+
+def test_digest_skips_unresolvable_home_without_scanning_literal_tilde(tmp_path, monkeypatch):
+    import instruction_digest as mod
+    import pytest
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "AGENTS.md").write_text("repo\n", encoding="utf-8")
+
+    # Place a decoy ~/AGENTS.md under cwd; unresolvable HOME must never read it.
+    cwd = tmp_path / "cwd"
+    tilde_dir = cwd / "~"
+    tilde_dir.mkdir(parents=True)
+    (tilde_dir / "AGENTS.md").write_text("decoy\n", encoding="utf-8")
+    tilde_sub = tilde_dir / "sub"
+    tilde_sub.mkdir()
+    (tilde_sub / "AGENTS.md").write_text("decoy-sub\n", encoding="utf-8")
+    monkeypatch.chdir(cwd)
+
+    real_expanduser = os.path.expanduser
+    monkeypatch.setattr(mod.os.path, "expanduser", lambda p: p if str(p).startswith("~") else real_expanduser(p))
+    d = compute_instruction_digest(repo, home=None, include_home=True)
+    assert d["file_count"] == 1
+    assert [(e["scope"], e["label"]) for e in d["files"]] == [("repo", "AGENTS.md")]
+
+    for tilde_home in ("~", "~/sub", "~" + os.sep + "sub"):
+        with pytest.raises(ValueError, match="cannot expand home directory"):
+            compute_instruction_digest(repo, home=tilde_home, include_home=True)
+
+    # Unexpanded ~/sub returned for home=None also skips home cleanly.
+    monkeypatch.setattr(mod.os.path, "expanduser", lambda p: "~/sub" if p == "~" else real_expanduser(p))
+    d_sub = compute_instruction_digest(repo, home=None, include_home=True)
+    assert d_sub["file_count"] == 1
+    assert [(e["scope"], e["label"]) for e in d_sub["files"]] == [("repo", "AGENTS.md")]
+
+    # Raising during expanduser("~") also skips home cleanly.
+    def _boom_expand(p):
+        if p == "~":
+            raise RuntimeError("no passwd entry")
+        return real_expanduser(p)
+
+    monkeypatch.setattr(mod.os.path, "expanduser", _boom_expand)
+    d2 = compute_instruction_digest(repo, home=None, include_home=True)
+    assert d2["file_count"] == 1
+    assert [(e["scope"], e["label"]) for e in d2["files"]] == [("repo", "AGENTS.md")]
+
+
+def test_read_regular_bytes_invalid_path_fstat_size_race_and_close_error(tmp_path, monkeypatch):
+    import instruction_digest as mod
+
+    assert mod._read_regular_bytes(123) == (None, "invalid path")  # type: ignore[arg-type]
+    assert mod._read_regular_bytes("a\x00b") == (None, "invalid path")
+
+    target = tmp_path / "AGENTS.md"
+    target.write_text("small\n", encoding="utf-8")
+
+    real_fstat = os.fstat
+    real_close = os.close
+    closed_called = False
+
+    def _oversize_fstat(fd):
+        st = real_fstat(fd)
+        return os.stat_result((
+            st.st_mode,
+            st.st_ino,
+            st.st_dev,
+            st.st_nlink,
+            st.st_uid,
+            st.st_gid,
+            READ_CAP + 1,
+            st.st_atime,
+            st.st_mtime,
+            st.st_ctime,
+        ))
+
+    def _failing_close(fd):
+        nonlocal closed_called
+        closed_called = True
+        real_close(fd)
+        raise OSError("close failed")
+
+    monkeypatch.setattr(mod.os, "fstat", _oversize_fstat)
+    monkeypatch.setattr(mod.os, "close", _failing_close)
+    data, err = mod._read_regular_bytes(str(target))
+    assert data is None
+    assert err == f"exceeds {READ_CAP} byte cap"
+    assert closed_called is True
+
+
+def test_digest_survives_symlink_loops_and_realpath_errors(tmp_path, monkeypatch):
+    import errno
+    import instruction_digest as mod
+
+    home = tmp_path / "home"
+    repo = tmp_path / "repo"
+    home.mkdir()
+    repo.mkdir()
+    (repo / "AGENTS.md").write_text("good\n", encoding="utf-8")
+
+    # Real symlink loops in home and repo must be skipped without crashing.
+    (repo / "CLAUDE.md").symlink_to(repo / "GEMINI.md")
+    (repo / "GEMINI.md").symlink_to(repo / "CLAUDE.md")
+    (home / "AGENTS.md").symlink_to(home / "AGENTS.md")
+
+    d = compute_instruction_digest(repo, home=home)
+    assert [(e["scope"], e["label"]) for e in d["files"]] == [("repo", "AGENTS.md")]
+    assert any("CLAUDE.md: OSError" in s for s in d["skipped"])
+    assert any("GEMINI.md: OSError" in s for s in d["skipped"])
+    assert any("~/AGENTS.md: OSError" in s for s in d["skipped"])
+    assert not any("broken link" in s for s in d["skipped"])
+
+    # Also verify candidate-loop realpath OSError(ELOOP) handling directly.
+    real_realpath = os.path.realpath
+
+    def _loop_realpath(path):
+        if os.path.basename(str(path)) == "GEMINI.md":
+            raise OSError(errno.ELOOP, "too many levels of symbolic links")
+        return real_realpath(path)
+
+    (repo / "CLAUDE.md").unlink()
+    (repo / "GEMINI.md").unlink()
+    (repo / "GEMINI.md").write_text("trigger\n", encoding="utf-8")
+    monkeypatch.setattr(mod.os.path, "realpath", _loop_realpath)
+    d2 = compute_instruction_digest(repo, include_home=False)
+    assert [(e["scope"], e["label"]) for e in d2["files"]] == [("repo", "AGENTS.md")]
+    assert any("GEMINI.md: OSError" in s for s in d2["skipped"])
+
+
+def test_digest_stat_errors_preserve_error_type_for_candidates_and_extra_files(tmp_path, monkeypatch):
+    import errno
+    import instruction_digest as mod
+    import pytest
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "AGENTS.md").write_text("ok\n", encoding="utf-8")
+    target = repo / "GEMINI.md"
+    target.write_text("target\n", encoding="utf-8")
+    subdir = repo / "subdir"
+    subdir.mkdir()
+
+    # Directory passed in extra_files is rejected via stat.S_ISDIR.
+    with pytest.raises(ValueError, match="is a directory"):
+        compute_instruction_digest(repo, include_home=False, extra_files=[subdir])
+
+    real_stat = os.stat
+    cases = [
+        (OSError(errno.ELOOP, "too many levels of symbolic links"), "OSError"),
+        (PermissionError(errno.EACCES, "permission denied"), "PermissionError"),
+    ]
+    for exc, expected_name in cases:
+        def _fail_stat(path, *args, _exc=exc, **kwargs):
+            if os.path.basename(str(path)) == "GEMINI.md":
+                raise _exc
+            return real_stat(path, *args, **kwargs)
+
+        monkeypatch.setattr(mod.os, "stat", _fail_stat)
+        d = compute_instruction_digest(repo, include_home=False)
+        assert [(e["scope"], e["label"]) for e in d["files"]] == [("repo", "AGENTS.md")]
+        assert any(f"GEMINI.md: {expected_name}" in s for s in d["skipped"])
+        assert not any("broken link" in s for s in d["skipped"])
+
+        with pytest.raises(ValueError, match=f"cannot access .*: {expected_name}"):
+            compute_instruction_digest(repo, include_home=False, extra_files=[target])
+
+    for exc in (FileNotFoundError(errno.ENOENT, "missing"), NotADirectoryError(errno.ENOTDIR, "not a dir")):
+        def _missing_stat(path, *args, _exc=exc, **kwargs):
+            if os.path.basename(str(path)) == "GEMINI.md":
+                raise _exc
+            return real_stat(path, *args, **kwargs)
+
+        monkeypatch.setattr(mod.os, "stat", _missing_stat)
+        d = compute_instruction_digest(repo, include_home=False)
+        assert any("GEMINI.md: broken link" in s for s in d["skipped"])
+
+        with pytest.raises(ValueError, match="file does not exist"):
+            compute_instruction_digest(repo, include_home=False, extra_files=[target])
+
+
+def test_digest_survives_unreadable_cursor_rules_and_glob_oserror(tmp_path, monkeypatch):
+    import instruction_digest as mod
+
+    repo = tmp_path / "repo"
+    rules = repo / ".cursor" / "rules"
+    rules.mkdir(parents=True)
+    (repo / "AGENTS.md").write_text("ok\n", encoding="utf-8")
+    (rules / "rule.mdc").write_text("rule\n", encoding="utf-8")
+
+    # Best-effort chmod 000 check (skipped as effective if running as root).
+    rules.chmod(0o000)
+    try:
+        d = compute_instruction_digest(repo, include_home=False)
+        assert any(e["label"] == "AGENTS.md" for e in d["files"])
+    finally:
+        rules.chmod(0o755)
+
+    # Explicitly exercise glob.glob raising OSError so test holds even under root.
+    def _boom_glob(_pattern):
+        raise OSError("permission denied")
+
+    monkeypatch.setattr(mod.glob, "glob", _boom_glob)
+    d2 = compute_instruction_digest(repo, include_home=False)
+    assert [(e["scope"], e["label"]) for e in d2["files"]] == [("repo", "AGENTS.md")]
+    assert mod._collect_dir_candidates("bad\x00dir", "repo", "") == []
