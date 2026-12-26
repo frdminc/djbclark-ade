@@ -39,19 +39,29 @@ class McpError(Exception):
 
 def load_registry(path: Path | None = None) -> dict[str, dict[str, Any]]:
     """name -> {"command": str, "args": [str]}; `env` is rejected so no value can reach a generated file."""
+    reg_path = path or REGISTRY
     try:
-        data = tomllib.loads((path or REGISTRY).read_text(encoding="utf-8"))
-    except (OSError, ValueError) as e:
-        raise McpError(f"cannot read the on-demand MCP registry {path or REGISTRY}: {e}") from e
+        data = tomllib.loads(reg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError) as e:
+        raise McpError(f"cannot read the on-demand MCP registry {reg_path}: {e}") from e
+    if not isinstance(data, dict):
+        raise McpError(f"on-demand MCP registry {reg_path} must be a TOML table")
+    servers = data.get("servers")
+    if servers is not None and not isinstance(servers, dict):
+        raise McpError(f"on-demand MCP registry {reg_path}: `servers` must be a table")
     out: dict[str, dict[str, Any]] = {}
-    for name, ent in (data.get("servers") or {}).items():
+    for name, ent in (servers or {}).items():
         if not NAME_RE.fullmatch(str(name)):
             raise McpError(f"registry name {str(name)!r} must be kebab case ([a-z0-9] groups joined by '-'): it names a file, a profile and a -c key")
         if not isinstance(ent, dict) or not isinstance(ent.get("command"), str) or not ent["command"]:
             raise McpError(f"registry entry {name!r} needs a string `command`")
+        if "\x00" in ent["command"]:
+            raise McpError(f"registry entry {name!r}: `command` must not contain a NUL byte")
         args = ent.get("args", [])
         if not isinstance(args, list) or any(not isinstance(a, str) for a in args) or "env" in ent:
             raise McpError(f"registry entry {name!r}: `args` must be a list of strings and `env` is not allowed")
+        if any("\x00" in a for a in args):
+            raise McpError(f"registry entry {name!r}: `args` must not contain a NUL byte")
         out[str(name)] = {"command": ent["command"], "args": list(args)}
     return out
 
@@ -86,13 +96,23 @@ def write_claude_config(reg: dict[str, dict[str, Any]], names: list[str], direct
     if path.exists() and not overwrite:
         return path
     fd, tmp = tempfile.mkstemp(dir=d, prefix=".mcp-", suffix=".tmp")
+    fd_owned = True
     try:
-        with os.fdopen(fd, "w") as f:
+        os.fchmod(fd, 0o600)
+        f = os.fdopen(fd, "w", encoding="utf-8")
+        fd_owned = False
+        with f:
             json.dump(claude_config(reg, names), f, indent=1, sort_keys=True)
             f.write("\n")
-        os.chmod(tmp, 0o600)
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(tmp, path)
     except BaseException:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         Path(tmp).unlink(missing_ok=True)
         raise
     return path
@@ -114,12 +134,18 @@ def user_scope_has(provider: str, name: str, claude_json: Path | None = None, co
     """Is `name` registered in the provider's user scope? Reads key names only; an unreadable file counts as absent."""
     try:
         if provider == "claude":
-            data = json.loads((claude_json or Path.home() / ".claude.json").read_text())
-            return name in (data.get("mcpServers") or {})
-        data = tomllib.loads((codex_toml or Path.home() / ".codex" / "config.toml").read_text())
-        ent = (data.get("mcp_servers") or {}).get(name)
+            data = json.loads((claude_json or Path.home() / ".claude.json").read_text(encoding="utf-8", errors="replace"))
+            if not isinstance(data, dict):
+                return False
+            servers = data.get("mcpServers")
+            return isinstance(servers, dict) and name in servers
+        data = tomllib.loads((codex_toml or Path.home() / ".codex" / "config.toml").read_text(encoding="utf-8", errors="replace"))
+        if not isinstance(data, dict):
+            return False
+        servers = data.get("mcp_servers")
+        ent = servers.get(name) if isinstance(servers, dict) else None
         return isinstance(ent, dict) and ent.get("enabled", True) is not False
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return False
 
 
@@ -139,6 +165,8 @@ def apply(rest: list[str], names: list[str], catalog: Callable[[], Any], reg: di
           user_has: Callable[[str, str], bool] = user_scope_has, directory: Path | None = None,
           note: Callable[[str], None] | None = None) -> list[str]:
     """The `paseo run` arguments with --provider swapped for the MCP profile; unchanged when nothing needs adding."""
+    if isinstance(names, str) or any(not isinstance(n, str) for n in names):
+        raise McpError("MCP names must be a sequence of strings")
     if not names:
         return rest
     if note is None:
@@ -168,8 +196,13 @@ def apply(rest: list[str], names: list[str], catalog: Callable[[], Any], reg: di
         stale = ""
         if base == "claude":
             if path.exists():  # live workers read this file: a launch never rewrites it
-                if path.read_text() != json.dumps(claude_config(reg, need), indent=1, sort_keys=True) + "\n":
-                    stale = f" NOTE: {path} exists and differs from this registry; `snippet NAME claude --write` replaces it."
+                try:
+                    existing = path.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    stale = f" NOTE: {path} exists and could not be read; `snippet NAME claude --write` replaces it."
+                else:
+                    if existing != json.dumps(claude_config(reg, need), indent=1, sort_keys=True) + "\n":
+                        stale = f" NOTE: {path} exists and differs from this registry; `snippet NAME claude --write` replaces it."
             else:
                 _ = write_claude_config(reg, need, directory, overwrite=False)
         snippet = json.dumps({pid: profile_entry(base, need, path, reg)}, indent=2)
@@ -196,9 +229,11 @@ def main(argv: list[str]) -> int:
                 _ = write_claude_config(reg, [name])
             print(json.dumps({profile_id(provider, [name]): profile_entry(provider, [name], config_path([name]), reg)}, indent=2))
             return 0
-        except McpError as e:
+        except (McpError, OSError) as e:
             sys.stderr.write(f"ade_mcp_on_demand: {e}\n")
             return 2
+        except KeyboardInterrupt:
+            return 130
     sys.stderr.write(__doc__ or "")
     return 2
 
