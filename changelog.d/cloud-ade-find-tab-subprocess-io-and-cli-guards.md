@@ -1,0 +1,7 @@
+### Fixed
+
+- Hardened `bin/ade_find_tab.py` file reads, JSON decoding, path resolution, `coordination_identity`, `cli_json`, and `main()` CLI/output handling: opened bounded regular files directly with `O_NOFOLLOW`, `O_NONBLOCK`, `O_CLOEXEC`, `fstat` `S_ISREG`, and guarded `os.close`; rejected duplicate JSON keys, non-finite constants/overflows (`NaN`, `Infinity`, `1e999`), and `RecursionError` via `_loads_strict`; guarded default `HOME` and environment path lookups against unset, blank, relative, or control-character values; guarded `agent_id` and `aliases` types in `coordination_identity`; validated `cli_json` host values and enforced `stdin=subprocess.DEVNULL`, `encoding="utf-8"`, `errors="replace"`, `(TimeoutExpired, OSError, OverflowError)` wrapping, exact `int` exit code checks, and a 16 MiB UTF-8 stdout cap; rejected blank, whitespace, or control-character explicit `--host`/`--server` flags; emitted JSON with `allow_nan=False`; sanitized TSV output with `clean()`; and returned `130` on `KeyboardInterrupt` (#1780).
+
+### Added
+
+- Added regression tests in `tests/test_ade_find_tab.py` covering `read_bounded` symlink/FIFO/oversized/negative-limit and guarded `os.close` behavior, strict JSON parsing and mocked `RecursionError`, `HOME` and environment path guards, `coordination_identity` type checks, `cli_json` host/subprocess/returncode/error/UTF-8 size/strict JSON guards, and `main()` explicit `--host`/`--server` rejection, `allow_nan=False`, TSV control-character sanitization, and `KeyboardInterrupt` handling (#1780).

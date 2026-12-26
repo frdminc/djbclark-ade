@@ -213,3 +213,303 @@ def test_fetch_workspaces_follows_next_cursor_and_rejects_loops():
     ])
     with pytest.raises(finder.paseo.DaemonError, match="cursor loop"):
         looping.fetch_workspaces()
+
+
+def test_read_bounded_rejects_symlink_fifo_oversized_and_negative_limit(tmp_path, monkeypatch):
+    regular = tmp_path / "data.json"
+    regular.write_bytes(b"hello")
+    assert finder.read_bounded(regular, 5) == b"hello"
+    assert finder.read_bounded(regular, 4) == b""
+    assert finder.read_bounded(regular, -1) == b""
+
+    link = tmp_path / "link.json"
+    link.symlink_to(regular)
+    assert finder.read_bounded(link, 100) == b""
+
+    fifo = tmp_path / "pipe.json"
+    os.mkfifo(fifo)
+    assert finder.read_bounded(fifo, 100) == b""
+
+    real_close = finder.os.close
+
+    def flaky_close(fd):
+        real_close(fd)
+        raise OSError("close failed")
+
+    monkeypatch.setattr(finder.os, "close", flaky_close)
+    assert finder.read_bounded(regular, 10) == b"hello"
+
+
+@pytest.mark.parametrize("payload", [
+    b'{"a": 1, "a": 2}',
+    b'{"a": NaN}',
+    b'{"a": Infinity}',
+    b'{"a": -Infinity}',
+    b'{"a": 1e999}',
+    b'{"a": -1e999}',
+    b'{"a": {"b": 1, "b": 2}}',
+    b"\xff\xfe",
+    b"[1, 2]",
+])
+def test_parse_rejects_duplicate_nonfinite_and_invalid_json(payload):
+    assert finder.parse(payload) == {}
+
+
+def test_parse_handles_recursion_error_and_non_bytes(monkeypatch):
+    assert finder.parse(None) == {}  # type: ignore[arg-type]
+
+    def boom(*args, **kwargs):
+        raise RecursionError("too deep")
+
+    monkeypatch.setattr(finder.json, "loads", boom)
+    assert finder.parse(b"{}") == {}
+
+
+@pytest.mark.parametrize("home_value", [None, "", "   ", "/bad\nhome", "/bad\x1bhome", "relative/home"])
+def test_default_state_helpers_guard_home_env(monkeypatch, home_value):
+    monkeypatch.delenv("ADE_NAME_HISTORY_FILE", raising=False)
+    monkeypatch.delenv("ADE_COORD_ENROLLMENT_MARKER", raising=False)
+    monkeypatch.delenv("ADE_COORD_CONFIG", raising=False)
+    if home_value is None:
+        monkeypatch.delenv("HOME", raising=False)
+    else:
+        monkeypatch.setenv("HOME", home_value)
+    assert finder.read_mirror() == {}
+    assert finder.read_aliases() == {}
+
+
+def test_env_path_helpers_reject_blank_and_ctrl(monkeypatch):
+    monkeypatch.setenv("ADE_NAME_HISTORY_FILE", "   ")
+    assert finder.read_mirror() == {}
+    monkeypatch.setenv("ADE_NAME_HISTORY_FILE", "mirror\x1b.jsonl")
+    assert finder.read_mirror() == {}
+    monkeypatch.setenv("ADE_COORD_CONFIG", "   ")
+    assert finder.read_aliases() == {}
+    monkeypatch.setenv("ADE_COORD_CONFIG", "cfg\n.json")
+    assert finder.read_aliases() == {}
+    assert finder._safe_path("mirror\x00.jsonl") is None
+
+
+def test_coordination_identity_guards_types():
+    assert finder.coordination_identity(None, {AGENT: "lead"}) == (None, None)  # type: ignore[arg-type]
+    assert finder.coordination_identity(123, {AGENT: "lead"}) == (None, None)  # type: ignore[arg-type]
+    assert finder.coordination_identity("not-a-uuid", {AGENT: "lead"}) == (None, None)
+    assert finder.coordination_identity(AGENT, ["not-a-dict"]) == (None, None)  # type: ignore[arg-type]
+    assert finder.coordination_identity(AGENT, {AGENT: "lead"}) == ("lead", f"ade.v1.alias.{AGENT}")
+
+
+@pytest.mark.parametrize("bad_host", ["", "-flag", "--exec=x", "bad host", "bad\thost", "bad\nhost", "h\x1b", "h\x85", 42])
+def test_cli_json_rejects_invalid_host(monkeypatch, bad_host):
+    called = False
+
+    def fail_run(*args, **kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError("subprocess.run must not be called")
+
+    monkeypatch.setattr(finder.subprocess, "run", fail_run)
+    with pytest.raises(finder.paseo.DaemonError, match="invalid Paseo host"):
+        finder.cli_json(bad_host, "status")  # type: ignore[arg-type]
+    assert not called
+
+
+def test_cli_json_subprocess_options_and_error_guards(monkeypatch):
+    seen_kwargs = {}
+
+    def ok_run(argv, **kwargs):
+        seen_kwargs.update(kwargs)
+        return subprocess.CompletedProcess(argv, 0, '{"serverId": "srv_ok"}', "")
+
+    monkeypatch.setattr(finder.subprocess, "run", ok_run)
+    assert finder.cli_json("remote.example:7263", "status") == {"serverId": "srv_ok"}
+    assert seen_kwargs["stdin"] is subprocess.DEVNULL
+    assert seen_kwargs["encoding"] == "utf-8"
+    assert seen_kwargs["errors"] == "replace"
+    assert seen_kwargs["check"] is False
+
+    for bad_rc in (False, True, 1, None):
+        monkeypatch.setattr(
+            finder.subprocess,
+            "run",
+            lambda argv, rc=bad_rc, **kwargs: subprocess.CompletedProcess(argv, rc, "{}", ""),
+        )
+        with pytest.raises(finder.paseo.DaemonError, match="exited"):
+            finder.cli_json("remote.example:7263", "status")
+
+    for exc in (OSError("missing binary"), OverflowError("bad timeout"), subprocess.TimeoutExpired("paseo", 15)):
+        def raise_exc(*args, error=exc, **kwargs):
+            raise error
+
+        monkeypatch.setattr(finder.subprocess, "run", raise_exc)
+        with pytest.raises(finder.paseo.DaemonError):
+            finder.cli_json("remote.example:7263", "status")
+
+    monkeypatch.setattr(finder, "_MAX_CLI_JSON_BYTES", 10)
+    for oversized in ('{"a":"éé"}', "x" * 11):
+        monkeypatch.setattr(
+            finder.subprocess,
+            "run",
+            lambda argv, out=oversized, **kwargs: subprocess.CompletedProcess(argv, 0, out, ""),
+        )
+        with pytest.raises(finder.paseo.DaemonError, match="size limit"):
+            finder.cli_json("remote.example:7263", "status")
+
+
+@pytest.mark.parametrize("bad_stdout", [
+    "not json",
+    '{"a": 1, "a": 2}',
+    '{"a": NaN}',
+    '{"a": Infinity}',
+    '{"a": 1e999}',
+])
+def test_cli_json_rejects_bad_nonfinite_and_duplicate_json(monkeypatch, bad_stdout):
+    monkeypatch.setattr(
+        finder.subprocess,
+        "run",
+        lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0, bad_stdout, ""),
+    )
+    with pytest.raises(finder.paseo.DaemonError, match="invalid JSON"):
+        finder.cli_json("remote.example:7263", "status")
+
+
+@pytest.mark.parametrize("flag_args", [
+    ["--host", ""],
+    ["--host", "   "],
+    ["--host", "bad host"],
+    ["--host", "bad\x1bhost"],
+    ["--server", ""],
+    ["--server", "   "],
+    ["--server", "bad server"],
+    ["--server", "bad\nserver"],
+])
+def test_main_rejects_invalid_explicit_host_and_server(inventory, flag_args):
+    with pytest.raises(SystemExit) as error:
+        finder.main(["lead", *flag_args])
+    assert error.value.code == 2
+
+
+def test_main_json_allow_nan_false_and_tsv_sanitization_and_sigint(inventory, monkeypatch, capsys):
+    captured = {}
+    real_dumps = finder.json.dumps
+
+    def spy_dumps(obj, **kwargs):
+        captured.update(kwargs)
+        return real_dumps(obj, **kwargs)
+
+    monkeypatch.setattr(finder.json, "dumps", spy_dumps)
+    assert finder.main(["lead", "--json"]) == 0
+    assert captured["allow_nan"] is False
+    capsys.readouterr()
+
+    monkeypatch.setattr(
+        finder,
+        "matches",
+        lambda *args, **kwargs: [{"agentId": "bad\tid\n\x1b\u202e", "roleId": None, "archived": False}],
+    )
+    assert finder.main(["lead"]) == 0
+    assert capsys.readouterr().out == "badid\t-\tFalse\n"
+
+    monkeypatch.setattr(
+        finder,
+        "matches",
+        lambda *args, **kwargs: [{"score": float("nan")}],
+    )
+    assert finder.main(["lead", "--json"]) == 1
+    assert "ade-find-tab:" in capsys.readouterr().err
+
+    def interrupt(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(finder, "snapshots", interrupt)
+    assert finder.main(["lead"]) == 130
+
+
+@pytest.mark.parametrize("bad_args", [
+    ("agent", "inspect", "--", "bad\x00id"),
+    ("status", 123),
+    (None,),
+    (b"status",),
+])
+def test_cli_json_rejects_nul_and_non_str_args(monkeypatch, bad_args):
+    called = False
+
+    def fail_run(*args, **kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError("subprocess.run must not be called")
+
+    monkeypatch.setattr(finder.subprocess, "run", fail_run)
+    with pytest.raises(finder.paseo.DaemonError, match="invalid Paseo argument"):
+        finder.cli_json("remote.example:7263", *bad_args)
+    assert not called
+
+
+def test_cli_json_wraps_subprocess_value_error(monkeypatch):
+    def raise_value_error(*args, **kwargs):
+        raise ValueError("embedded\x1b null byte")
+
+    monkeypatch.setattr(finder.subprocess, "run", raise_value_error)
+    with pytest.raises(finder.paseo.DaemonError, match="failed:") as exc_info:
+        finder.cli_json("remote.example:7263", "status")
+    assert "\x1b" not in str(exc_info.value)
+
+
+def test_remote_snapshots_rejects_nul_agent_id(monkeypatch):
+    def fake_run(argv, **kwargs):
+        sub = tuple(argv[3:])
+        if sub == ("status",):
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"serverId": "srv_remote"}), "")
+        if sub == ("ls", "-g", "--background"):
+            return subprocess.CompletedProcess(argv, 0, json.dumps([{"id": "bad\x00id"}]), "")
+        if sub == ("workspace", "ls", "--background"):
+            return subprocess.CompletedProcess(argv, 0, "[]", "")
+        raise AssertionError(f"unexpected subprocess call: {argv}")
+
+    monkeypatch.setattr(finder.subprocess, "run", fake_run)
+    with pytest.raises(finder.paseo.DaemonError, match="invalid Paseo argument"):
+        finder.remote_snapshots("remote.example:7263", include_archived=False)
+
+
+def test_cli_json_sanitizes_non_int_returncode(monkeypatch):
+    monkeypatch.setattr(
+        finder.subprocess,
+        "run",
+        lambda argv, **kwargs: subprocess.CompletedProcess(argv, "\x1b[31m1\u202e", "{}", ""),
+    )
+    with pytest.raises(finder.paseo.DaemonError, match="exited") as exc_info:
+        finder.cli_json("remote.example:7263", "status")
+    message = str(exc_info.value)
+    assert "\x1b" not in message
+    assert "\u202e" not in message
+    assert "[31m1" in message
+
+
+@pytest.mark.parametrize("ch", ["\u202e", "\u2028", "\u2029"])
+def test_has_ctrl_and_cli_json_reject_unicode_bidi_and_separators(monkeypatch, ch):
+    assert finder._has_ctrl(f"a{ch}b") is True
+    called = False
+
+    def fail_run(*args, **kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError("subprocess.run must not be called")
+
+    monkeypatch.setattr(finder.subprocess, "run", fail_run)
+    with pytest.raises(finder.paseo.DaemonError, match="invalid Paseo host"):
+        finder.cli_json(f"foo{ch}bar", "status")
+    assert not called
+
+
+@pytest.mark.parametrize("home_value", [" /virtual/home", "/virtual/home ", " /virtual/home "])
+def test_safe_home_rejects_outer_whitespace(monkeypatch, home_value):
+    monkeypatch.setenv("HOME", home_value)
+    assert finder._safe_home() is None
+
+
+def test_read_bounded_rejects_bool_limit_and_invalid_path_type(tmp_path):
+    one_byte = tmp_path / "one.bin"
+    one_byte.write_bytes(b"x")
+    assert finder.read_bounded(one_byte, 1) == b"x"
+    assert finder.read_bounded(one_byte, True) == b""
+    assert finder.read_bounded(one_byte, False) == b""
+    assert finder.read_bounded(None, 10) == b""  # type: ignore[arg-type]
