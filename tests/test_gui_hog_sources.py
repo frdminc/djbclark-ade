@@ -386,3 +386,465 @@ def test_a_name_that_cleans_to_nothing_is_a_question_mark_never_an_empty_label()
     rows = {"10": (1, ME, 2.0, "x")}
     out = gs.group_sources(rows, {"10": 1024}, [], exe_of=lambda pid: None, name_of=lambda pid: junk)
     assert [s["key"] for s in out] == ["system:?"] and out[0]["name"] == "?" and out[0]["heaviest"] == "?"
+
+
+# ---- hardening & diagnostic sanitizer tests ----------------------------------------------------------------------------------------------------
+def _join(*parts):
+    return "".join(parts)
+
+
+class _StrSub(str):
+    pass
+
+
+class _IntSub(int):
+    pass
+
+
+class _FloatSub(float):
+    pass
+
+
+class _DictSub(dict):
+    pass
+
+
+class _ListSub(list):
+    pass
+
+
+def _assert_sanitized(raw, forbidden, *, must_keep=()):
+    out1 = gs._sanitize_diag(raw)
+    out2 = gs._sanitize_diag(out1)
+    assert out1 == out2, (raw, out1, out2)
+    assert "]]" not in out1 or "]]" in raw, (raw, out1)
+    for secret in forbidden:
+        assert secret not in out1, (secret, raw, out1)
+    for keep in must_keep:
+        assert keep in out1, (keep, raw, out1)
+    return out1
+
+
+def test_sanitizer_core_secrets_and_idempotence():
+    sec = "Z9xQ7mK4vP2nL8r"
+    cases = [
+        ("at_slash_bare_proto", _join("//", sec, "@/p"), (sec,), ("@/",)),
+        ("at_slash_bare_tok", _join(sec, "@/p"), (sec,), ("@/",)),
+        ("at_slash_bare_scheme", _join("ht", "tps://", sec, "@/p"), (sec,), ("@/",)),
+        ("at_slash_bare_pair", _join("u_a:", sec, "@/p"), (sec,), ("@/",)),
+        ("at_slash_bare_path", _join("dir/", sec, "@/p"), (sec,), ("dir/", "@/")),
+        ("q_pct5f_acc", _join("?access%5ftoken=", sec, "&ok=1"), (sec,), ("ok=1",)),
+        ("q_pct5f_key", _join("&api%5Fkey=", sec), (sec,), ()),
+        ("q_pct5f_client", _join("?client%5fsecret=", sec), (sec,), ()),
+        ("q_pct5f_id", _join("?id%5ftoken=", sec), (sec,), ()),
+        ("q_pct255f_acc", _join("?access%255ftoken=", sec, "&ok=1"), (sec,), ("ok=1",)),
+        ("q_pct255f_key", _join("&api%255Fkey=", sec), (sec,), ()),
+        ("matrix_jsess", _join("/app/login;jsessionid=", sec, "?ok=1"), (sec,), ("/app/login", "ok=1")),
+        ("matrix_jsess_upper", _join("/app;JSESSIONID=", sec, ";v=2"), (sec,), ("v=2",)),
+        ("matrix_jsess_pct1", _join("/app%3Bjsessionid%3D", sec, "%26ok=1"), (sec,), ("ok=1",)),
+        ("matrix_jsess_pct2", _join("/app%253Bjsessionid%253D", sec), (sec,), ()),
+        ("bare_pct23_id", _join("cb%23id_token=", sec), (sec,), ()),
+        ("bare_pct23_id_eq", _join("cb%23id_token%3D", sec), (sec,), ()),
+        ("bare_pct23_acc_pct", _join("cb%23access%5ftoken%3D", sec), (sec,), ()),
+        ("bare_pct2523_id", _join("cb%2523id_token=", sec), (sec,), ()),
+        ("bare_pct2523_id_eq", _join("cb%2523id_token%253D", sec), (sec,), ()),
+        ("bare_pct2523_acc_pct", _join("cb%2523id%255ftoken%253D", sec), (sec,), ()),
+        ("bare_q_acc_pct_eq", _join("access_token%3D", sec), (sec,), ()),
+        ("bare_q_acc_pct_5f_eq", _join("access%5ftoken%3D", sec), (sec,), ()),
+        ("bare_q_acc_pct_255f", _join("access%255ftoken%253D", sec), (sec,), ()),
+        ("bare_q_acc_pct_5f", _join("access%5ftoken=", sec), (sec,), ()),
+        ("semi_clean_cred", _join("ok=1;pass", "word=", sec, ";v=2"), (sec,), ("ok=1", "v=2")),
+        ("semi_clean_secret", _join("a=b;client_secret=", sec, ";c=d"), (sec,), ("a=b", "c=d")),
+        ("nested_path_url", _join("https://outer.test/r/ht", "tps://usr:", sec, "@inner.test/x"), (sec,), ("outer.test/r/", "@inner.test/x")),
+        ("nested_query_url", _join("https://outer.test/p?url=ht", "tp://usr:", sec, "@inner.test"), (sec,), ("outer.test/p", "@inner.test")),
+        ("auth_quoted_dbl", _join("Authori", 'zation: "Bearer ', sec, '"'), (sec,), ()),
+        ("auth_quoted_sgl", _join("Authori", "zation: 'Basic ", sec, "'"), (sec,), ()),
+        ("auth_quoted_json", _join('{"Authori', 'zation": "Bearer ', sec, '", "ok": 1}'), (sec,), ('"ok": 1',)),
+        ("auth_json_esc", _join('{\\"Authori', 'zation\\":\\"Bearer ', sec, '\\",\\"ok\\":1}'), (sec,), ('\\"ok\\":1',)),
+        ("auth_json_esc_hawk", _join('{\\"Authori', 'zation\\":\\"Hawk id=\\\\\\"a\\\\\\", mac=\\\\\\"', sec, '\\\\\\"\\"}'), (sec,), ()),
+        ("auth_hawk", _join("Authori", 'zation: Hawk id="a", ts="1", nonce="n", mac="', sec, '"'), (sec,), ()),
+        ("auth_custom", _join("Authori", "zation: CustomScheme ", sec), (sec,), ()),
+        ("pauth_hawk", _join("Proxy-Authori", 'zation: Hawk id="a", ts="1", nonce="n", mac="', sec, '"'), (sec,), ()),
+        ("pauth_custom", _join("Proxy-Authori", "zation: CustomScheme ", sec), (sec,), ()),
+        ("slash_only_pw_1", _join("ht", "tps://myuser:/@host.test"), ("myuser",), ("@host.test",)),
+        ("slash_only_pw_3", _join("ht", "tps://myuser:///@host.test"), ("myuser",), ("@host.test",)),
+        ("slash_only_pw_empty", _join("ht", "tps://:/@host.test"), (":/@",), ("@host.test",)),
+        ("slash_only_pw_rel", _join("//myuser:///@host.test"), ("myuser",), ("@host.test",)),
+        ("q_next_pct1", _join("?next=ht", "tps%3A%2F%2Fcb.test%2Fdone%3Ftoken%3D", sec, "&ok=1"), (sec,), ("ok=1",)),
+        ("q_next_pct2", _join("?next=ht", "tps%253A%252F%252Fcb.test%252Fdone%253Faccess%255ftoken%253D", sec, "&ok=1"), (sec,), ("ok=1",)),
+        ("q_next_pct1_at", _join("?redirect_uri=ht", "tps%3A%2F%2Fusr%3A", sec, "%40evil.test"), (sec,), ()),
+        ("q_next_pct2_at", _join("?return_to=%252F%252Fusr%253A", sec, "%2540evil.test"), (sec,), ()),
+        ("tok_aws_ak", _join("AK", "IA", "IOSFODNN7EXAMPLE"), (_join("AK", "IA", "IOSFODNN7EXAMPLE"),), ()),
+        ("tok_aws_as", _join("AS", "IA", "IOSFODNN7EXAMPLE"), (_join("AS", "IA", "IOSFODNN7EXAMPLE"),), ()),
+        ("tok_gh_classic", _join("gh", "p_", "1234567890abcdef1234567890abcdef1234"), ("1234567890abcdef",), ()),
+        ("tok_gh_pat", _join("github_", "pat_", "11ABCDEFG0123456789_abcdefghijklmnop"), ("11ABCDEFG0123456789",), ()),
+        ("tok_openai", _join("sk-", "proj-", "abcdefghijklmnopqrstuvwx"), ("abcdefghijklmnopqrstuvwx",), ()),
+        ("tok_stripe", _join("sk_", "live_", "1234567890abcdefghijklmn"), ("1234567890abcdefghijklmn",), ()),
+        ("tok_slack", _join("xo", "xb-", "1234567890-abcdef1234"), ("1234567890-abcdef1234",), ()),
+        ("tok_slack_hook", _join("ht", "tps://hooks.slack", ".com/ser", "vices/T00/B00/", sec), (sec,), ()),
+        ("tok_discord_hook", _join("ht", "tps://discord.com/api/webhooks/123456789/", sec), (sec,), ()),
+        ("tok_google_api", _join("AI", "zaSyAbCdEfGhIjKlMnOpQrStUvWxYz1234"), ("SyAbCdEfGhIjKlMnOpQrStUvWxYz1234",), ()),
+        ("tok_gitlab", _join("gl", "pat-", "abcdefghijklmnopqrst"), ("abcdefghijklmnopqrst",), ()),
+        ("tok_jwt", _join("ey", "JhbGciOiJIUzI1NiJ9.", "ey", "JzdWIiOiIxMjM0NTYifQ.", sec), (sec,), ()),
+        ("tok_pem", _join("-----BEGIN RSA PRI", "VATE KEY-----\n", sec, "\n-----END RSA PRI", "VATE KEY-----"), (sec,), ()),
+        ("tok_pem_trunc", _join("-----BEGIN EC PRI", "VATE KEY-----\n", sec), (sec,), ()),
+        ("tok_der", _join("MI", "IE", "owIBAAKCAQEA0123456789abcdef0123456789abcdef"), ("0123456789abcdef",), ()),
+        ("sigv4_hdr", _join("AWS4-HMAC-SHA256 ", "Cred", "ential=", "TESTKEY/20261221/us-east-1/s3/", "aws4_", "request, ", "Sign", "ature=", sec), (sec, "TESTKEY"), ()),
+        ("sigv4_standalone", _join("Cred", "ential=", "TESTKEY/20261221/us-east-1/s3/", "aws4_", "request"), ("TESTKEY",), ()),
+        ("cookie_hdr", _join("Cookie: sid=", sec, "; theme=dark"), (sec, "theme=dark"), ()),
+        ("set_cookie_hdr", _join("Set-Cookie: sid=", sec, "; HttpOnly"), (sec, "HttpOnly"), ()),
+        ("dsn_postgres", _join("post", "gres://admin:", sec, "@db.internal:5432/app"), (sec,), ("@db.internal:5432/app",)),
+        ("cli_flag", _join("tool --pass", "word ", sec, " --ok"), (sec,), ("--ok",)),
+        ("standalone_bearer", _join("Bearer ", sec), (sec,), ()),
+        ("query_key", _join("https://api.test/v1?key=", sec, "&page=2"), (sec,), ("page=2",)),
+        ("kv_passwd", _join("pass", "wd: ", sec), (sec,), ()),
+        ("kv_refresh", _join("refresh_token=", sec), (sec,), ()),
+        ("kv_csrf", _join("csrf_token=", sec), (sec,), ()),
+    ]
+    assert len(cases) >= 46
+    for name, raw, forbidden, keep in cases:
+        _assert_sanitized(raw, forbidden, must_keep=keep)
+        assert name  # keep label in traceback if modified
+
+
+def test_sanitizer_extra_url_smuggling_and_no_bracket_doubling():
+    sec = "SmugSecret42"
+    cases = [
+        ("eq_dbl_slash_bare", "token=//", ("//",), ("token=[REDACTED]",)),
+        ("eq_dbl_slash_tok", _join("token=//", sec, "&ok=1"), (sec, "//"), ("ok=1",)),
+        ("eq_dbl_slash_api_key", _join("api_key=//", sec), (sec, "//"), ()),
+        ("eq_dbl_slash_password", _join("pass", "word=//", sec), (sec, "//"), ()),
+        ("eq_dbl_slash_url_creds", _join("token=//usr:", sec, "@host.test"), (sec, "//"), ()),
+        ("eq_dbl_slash_prefixed", _join("token=//[REDACTED]", sec), (sec, "//"), ()),
+        ("red_smug_auth", _join("Authori", "zation: [REDACTED] Bearer ", sec), (sec,), ()),
+        ("red_smug_bare", _join("token=[REDACTED]", sec), (sec,), ()),
+        ("red_smug_scheme", _join("ht", "tps://[REDACTED]:", sec, "@host.test/p"), (sec,), ("@host.test/p",)),
+        ("red_smug_pauth", _join("Proxy-Authori", "zation: [REDACTED] ", sec), (sec,), ()),
+        ("red_smug_json_auth", _join('{\\"Authori', 'zation\\":\\"[REDACTED] ', sec, '\\"}'), (sec,), ()),
+        ("red_smug_dbl_slash", _join("//[REDACTED]:", sec, "@host.test/p"), (sec,), ("@host.test/p",)),
+        ("red_smug_next_at", _join("next=[REDACTED]:", sec, "@host.test"), (sec,), ()),
+        ("red_smug_auth_quote", _join("Authori", 'zation: "[REDACTED] ', sec, '"'), (sec,), ()),
+        ("red_smug_auth_post_quote", _join("Authori", 'zation: "[REDACTED]" ', sec), (sec,), ()),
+    ]
+    assert len(cases) >= 15
+    for _name, raw, forbidden, keep in cases:
+        out = _assert_sanitized(raw, forbidden, must_keep=keep)
+        assert "]]" not in out, (raw, out)
+    # Explicit bracketed idempotence: outer bracket preserved, zero extra `]` doubling.
+    for bracketed, expected in (
+        (_join("[token=", sec, "]"), "[token=[REDACTED]]"),
+        (_join("[Authori", "zation: Bearer ", sec, "]"), "Authorization: [REDACTED]]"),
+        ("token=[REDACTED]", "token=[REDACTED]"),
+        ("token=[REDACTED]]", "token=[REDACTED]]"),
+        (_join("Authori", "zation: [REDACTED]]"), "Authorization: [REDACTED]]"),
+        (_join("ht", "tps://[REDACTED]@host.test"), "https://[REDACTED]@host.test"),
+    ):
+        once = gs._sanitize_diag(bracketed)
+        twice = gs._sanitize_diag(once)
+        assert once == twice, (bracketed, once, twice)
+        if expected.startswith("Authorization:"):
+            assert once.endswith(expected), (bracketed, once, expected)
+        else:
+            assert once == expected, (bracketed, once, expected)
+
+
+def test_sanitizer_wave2_smuggling_and_hawk():
+    sec = "SmugSecret42"
+    b64 = _join("YWJj", "ZGVm==")
+    cases = [
+        ("red_smug_bare_bearer", _join("Bea", "rer [REDACTED] ", sec), (sec,), ("Bea" + "rer [REDACTED]",)),
+        ("red_smug_bare_basic", _join("Bas", "ic [REDACTED] ", sec), (sec,), ("Bas" + "ic [REDACTED]",)),
+        ("red_smug_bare_bearer_short", _join("Bea", "rer [REDACTED] ab1"), ("ab1",), ()),
+        ("red_smug_bare_bearer_dbl_scheme", _join("Bea", "rer [REDACTED] Bea", "rer ", sec), (sec,), ()),
+        ("red_smug_bare_basic_b64", _join("Bas", "ic [REDACTED] ", b64), (b64,), ()),
+        ("red_smug_bare_bearer_dbl_red", _join("Bea", "rer [REDACTED] [REDACTED] ", sec), (sec,), ()),
+        ("red_smug_bare_bearer_brack", _join("Bea", "rer [REDACTED]] ", sec), (sec,), ()),
+        ("red_smug_bare_bearer_dbl_brack", _join("Bea", "rer [[REDACTED]] ", sec), (sec,), ()),
+        ("red_smug_bare_bearer_dbl_brack_nosp", _join("Bea", "rer [[REDACTED]]", sec), (sec,), ()),
+        ("red_smug_bare_bearer_two_brack_sp", _join("Bea", "rer [REDACTED]] ] ", sec), (sec,), ()),
+        ("red_smug_bare_bearer_raw_word", _join("Bea", "rer ", sec, " rejected"), (sec, "rejected"), ()),
+        ("red_smug_dbl_brack_auth1", _join("Authori", "zation: [REDACTED]] ", sec), (sec,), ()),
+        ("red_smug_dbl_brack_auth2", _join("Authori", "zation: [[REDACTED]] ", sec), (sec,), ()),
+        ("red_smug_dbl_brack_auth3", _join("Authori", "zation: [REDACTED]]] ", sec), (sec,), ()),
+        ("red_smug_dbl_brack_auth4", _join("Authori", "zation: [REDACTED]]", sec), (sec,), ()),
+        ("red_smug_dbl_brack_auth_plain", _join("Authori", "zation: [[REDACTED]]"), (), ("Authori" + "zation: [REDACTED]",)),
+        ("red_smug_dbl_brack_cookie", _join("Coo", "kie: sid=[REDACTED]] ", sec), (sec,), ()),
+        ("red_smug_dbl_brack_setcookie", _join("Set-Coo", "kie: sid=[REDACTED]] ", sec, "; HttpOnly"), (sec, "HttpOnly"), ()),
+        ("red_smug_auth_after_unclosed_kv", _join("to", "ken=[a;Authori", "zation: [REDACTED]] ", sec), (sec,), ()),
+        ("dbl_brack_tok", _join("to", "ken=[[REDACTED]]", sec), (sec,), ("to" + "ken=[REDACTED]",)),
+        ("dbl_brack_tok_amp", _join("to", "ken=[[REDACTED]]", sec, "&ok=1"), (sec,), ("ok=1",)),
+        ("dbl_brack_tok3", _join("to", "ken=[[REDACTED]]]", sec, "&ok=1"), (sec,), ("ok=1",)),
+        ("single_brack_tok", _join("to", "ken=[REDACTED]]", sec, "&ok=1"), (sec,), ("ok=1",)),
+        ("dbl_brack_tok_plain", _join("to", "ken=[[REDACTED]]"), (), ("to" + "ken=[REDACTED]",)),
+        ("dbl_brack_tok_pct_delim", _join("to", "ken=[[REDACTED]]", sec, "%26ok=1"), (sec,), ("ok=1",)),
+        ("dbl_brack_tok_backslash", _join("to", "ken=[[REDACTED]]\\abc"), ("abc",), ()),
+        ("st_hawk", _join("Ha", 'wk id="a", ts="1", nonce="n", ma', 'c="', sec, '"'), (sec,), ("Ha" + "wk [REDACTED]",)),
+        ("st_hawk_esc", _join("Ha", 'wk id=\\"a\\", ts=\\"1\\", nonce=\\"n\\", ma', 'c=\\"', sec, '\\"'), (sec,), ()),
+        ("st_hawk_unq", _join("Ha", "wk ma", "c=", sec), (sec,), ()),
+        ("st_hawk_red", _join("Ha", 'wk [REDACTED] ma', 'c="', sec, '"'), (sec,), ()),
+        ("st_hawk_tail", _join("Ha", 'wk id="a", ma', 'c="', sec, '", ok=1'), (sec,), ("ok=1",)),
+    ]
+    for name, raw, forbidden, keep in cases:
+        out = _assert_sanitized(raw, forbidden, must_keep=keep)
+        assert "]]" not in out, (name, raw, out)
+    # Preservation and boundary checks (idempotent, balanced brackets, headers, kv pairs, flags, benign words).
+    for sample, expected in (
+        (_join("Bea", "rer [REDACTED]"), _join("Bea", "rer [REDACTED]")),
+        (_join("Bea", "rer [REDACTED]]"), _join("Bea", "rer [REDACTED]]")),
+        (_join("[Bea", "rer [REDACTED]] ok"), _join("[Bea", "rer [REDACTED]] ok")),
+        (_join("Bea", "rer [REDACTED] Host: example.com"), _join("Bea", "rer [REDACTED] Host: example.com")),
+        (_join("Bea", "rer [REDACTED] ok=1"), _join("Bea", "rer [REDACTED] ok=1")),
+        (_join("Bea", "rer [REDACTED] --ok"), _join("Bea", "rer [REDACTED] --ok")),
+        (_join("[Authori", "zation: Bea", "rer ", sec, "] ok"), _join("[Authori", "zation: [REDACTED]] ok")),
+        (_join("[Authori", "zation: [[REDACTED]] ", sec, "]"), _join("[Authori", "zation: [REDACTED]]")),
+        (_join("Authori", "zation: [REDACTED]] Host: a.test"), _join("Authori", "zation: [REDACTED]] Host: a.test")),
+        (_join("Authori", "zation: [REDACTED]], ok=1"), _join("Authori", "zation: [REDACTED]], ok=1")),
+        (_join("[to", "ken=[[REDACTED]]", sec, "]"), _join("[to", "ken=[REDACTED]]")),
+        (_join("[to", "ken=", sec, "]foo"), _join("[to", "ken=[REDACTED]]foo")),
+        (_join("to", "ken=[REDACTED]]Host: a"), _join("to", "ken=[REDACTED]]Host: a")),
+        ("Hawk id=42", "Hawk id=42"),
+        (_join("toma", "hawk id=\"a\", ma", "c=\"123456\""), _join("toma", "hawk id=\"a\", ma", "c=\"123456\"")),
+    ):
+        once = gs._sanitize_diag(sample)
+        assert once == expected, (sample, once, expected)
+        assert gs._sanitize_diag(once) == once, (sample, once)
+
+
+def test_sanitizer_ansi_control_bidi_and_line_separators():
+    seqs = [
+        ("csi_sgr", "a\x1b[31mb", "ab"),
+        ("csi_256", "a\x1b[38;5;196mb", "ab"),
+        ("csi_cursor", "a\x1b[2J\x1b[Hb", "ab"),
+        ("csi_private", "a\x1b[?2004hb", "ab"),
+        ("csi_8bit", "a\x9b31mb", "ab"),
+        ("osc_bel", "a\x1b]0;title\x07b", "ab"),
+        ("osc_st", "a\x1b]52;c;secret\x1b\\b", "ab"),
+        ("osc_8bit", "a\x9d0;title\x9cb", "ab"),
+        ("osc_link", "a\x1b]8;;https://evil.test\x07click\x1b]8;;\x07b", "aclickb"),
+        ("osc_unclosed", "a\x1b]52;c;secret", "a"),
+        ("dcs", "a\x1bP1$r\x1b\\b", "ab"),
+        ("sos", "a\x1bXhidden\x1b\\b", "ab"),
+        ("pm", "a\x1b^hidden\x1b\\b", "ab"),
+        ("apc", "a\x1b_hidden\x1b\\b", "ab"),
+        ("esc_charset", "a\x1b(Bb", "ab"),
+        ("esc_ris", "a\x1bcb", "ab"),
+        ("c0_nul_bel_bs", "a\x00\x07\x08b", "ab"),
+        ("c0_cr", "a\rb", "ab"),
+        ("c0_vt_ff", "a\x0b\x0cb", "ab"),
+        ("c1_nel", "a\x85b", "ab"),
+        ("zl_zp", "a\u2028\u2029b", "ab"),
+        ("bidi_zwsp_bom_tag_surr", "a\u202e\u2066\u200b\ufeff\U000e0041\ud800b", "ab"),
+    ]
+    assert len(seqs) == 22
+    for name, raw, want in seqs:
+        got = gs._sanitize_diag(raw)
+        assert got == want, (name, raw, got)
+        assert gs._sanitize_diag(got) == got
+    # Invisible smuggling inside a secret key name must still redact.
+    assert "MySec" not in gs._sanitize_diag(_join("pass\u200b", "wo\x1b[0mr\x85d=MySec"))
+
+
+def test_sanitizer_benign_preservation_probes():
+    benign = [
+        ("pres_ipv6_at", "ops@[::1]"),
+        ("pres_ipv6_full", "ops@[2001:db8::1]:8080"),
+        ("pres_intranet_at", "deploy@intranet"),
+        ("pres_intranet_port", "deploy@internal-node.local:8080"),
+        ("pres_email", "alice.smith+tag@example.org"),
+        ("pres_scoped_pkg", "org/pkg@1.2.3"),
+        ("pres_npm_scope", "@scope/pkg@2.0.0"),
+        ("pres_medium_url", "https://example.com:8443/@alice/post"),
+        ("pres_git_ssh", "git@github.com:org/repo.git"),
+        ("pres_mailto", "mailto:alice@example.com"),
+        ("pres_benign_next", "https://example.com/login?next=https%3A%2F%2Fexample.com%2Fdocs%3Fpage%3D2"),
+        ("pres_cwd", "src/djbclark-ade-wt"),
+        ("pres_tmp", "/tmp"),
+    ]
+    assert len(benign) >= 9
+    for name, sample in benign:
+        assert gs._sanitize_diag(sample) == sample, (name, sample)
+
+
+def test_sanitizer_adversarial_linear_time():
+    import time
+    payloads = [
+        "a" * 66_000,
+        "a%5f" * 16_000,
+        "%5f" * 20_000,
+        "%25" * 20_000,
+        "token=" * 10_000,
+        "token=" + "a" * 60_000,
+        "a=1&" * 15_000,
+        ";jsessionid=" * 5_000,
+        "https://a:" * 5_500,
+        "https://a/" * 5_500,
+        "https://" + "a" * 60_000 + "@h",
+        "//" * 30_000,
+        "a@/" * 20_000,
+        "@/" * 30_000,
+        _join("Authori", "zation: ") + "tok " * 14_000,
+        _join("Authori", "zation: Bea", "rer ") * 3_000,
+        _join("Authori", "zation: a\n") * 3_000,
+        _join("Authori", "zation: [REDACTED]] ") * 3_000,
+        _join("Authori", "zation: [[REDACTED]] ") * 3_000,
+        _join("Coo", "kie: a=1; ") * 4_000,
+        _join("Bea", "rer [REDACTED] ") * 3_500,
+        _join("to", "ken=[[REDACTED]]") * 4_000,
+        _join("to", "ken=") + "[" * 25_000 + "]" * 25_000,
+        _join("Ha", "wk id=a,") * 6_000,
+        "next=a=" * 8_000,
+        "\x1b[" * 30_000,
+        "x" * 60_000 + "aws4",
+    ]
+    assert len(payloads) == 27
+    for idx, p in enumerate(payloads):
+        t0 = time.monotonic()
+        out = gs._sanitize_diag(p)
+        dt = time.monotonic() - t0
+        assert dt < 0.1, (idx, len(p), dt)
+        assert gs._sanitize_diag(out) == out, idx
+
+
+def test_env_path_validation_and_subprocess_env():
+    bad_vals = [
+        "",
+        "relative/path",
+        _StrSub("/tmp/ok"),
+        "/tmp/a\x85b",
+        "/tmp/a\ud800b",
+        "/tmp/a\u202eb",
+        "/tmp/a\ufeffb",
+        "/tmp/a\u2028b",
+        "/tmp/a\u2029b",
+        "/tmp/a\u200bb",
+        "/tmp/a\x00b",
+        123,
+    ]
+    for bad in bad_vals:
+        assert gs._validate_env_path(bad) is None, repr(bad)
+    assert gs._validate_env_path("/tmp/clean") == "/tmp/clean"
+    env = gs._sanitized_subprocess_env({"HOME": "/tmp/\u202ebad", "PATH": "/usr/bin:rel:/tmp/\x85bad:/bin", "SECRET_VAR": "x"})
+    assert env == {"LC_ALL": "C", "LANG": "C", "PATH": gs._SAFE_DEFAULT_PATH}
+    env_rel = gs._sanitized_subprocess_env({"HOME": "/tmp/ok", "PATH": "/usr/bin:rel:/bin"})
+    assert env_rel == {"LC_ALL": "C", "LANG": "C", "HOME": "/tmp/ok", "PATH": "/usr/bin:/bin"}
+    env2 = gs._sanitized_subprocess_env({"HOME": "/tmp/ok", "PATH": ""})
+    assert env2 == {"LC_ALL": "C", "LANG": "C", "HOME": "/tmp/ok", "PATH": gs._SAFE_DEFAULT_PATH}
+
+
+def test_strict_type_validation_and_proc_cwds_hardening(monkeypatch):
+    assert gs._parse_pid(True) is None
+    assert gs._parse_pid(_IntSub(7)) is None
+    assert gs._parse_pid(_StrSub("7")) is None
+    assert gs._parse_pid("٢١") is None
+    assert gs._parse_pid(0) is None
+    assert gs._parse_pid(-5) is None
+    assert gs._parse_pid(7) == 7
+    assert gs._is_exact_fin(True) is False
+    assert gs._is_exact_fin(_FloatSub(1.0)) is False
+    assert gs._is_exact_fin(float("1e309")) is False
+    assert gs._is_exact_fin(10**5000) is False
+    assert gs._is_exact_fin(_IntSub(1)) is False
+    assert gs._is_exact_fin(1.5) is True
+
+    # group_sources rejects non-dict table, bool/subclass fields, cycles.
+    assert gs.group_sources(_DictSub(), {}, []) == []
+    cyc = {"10": ("20", ME, 1.0, "tool-a"), "20": ("10", ME, 1.0, "tool-b")}
+    res = gs.group_sources(cyc, {"10": 1024, "20": True}, [])
+    assert res and sum(r["cores"] for r in res) == 2.0 and sum(r["procs"] for r in res) == 2
+
+    # can_freeze fails closed on malformed cfg/freeze/enabled.
+    rec = {"kind": "app", "protected": None, "excluded": None, "hosts_build": False}
+    assert not gs.can_freeze(rec, _DictSub())[0]
+    assert not gs.can_freeze(rec, {"freeze": "bad"})[0]
+    assert not gs.can_freeze(rec, {"freeze": {"enabled": 1}})[0]
+    assert gs.can_freeze(rec, {"freeze": {"enabled": True}}) == (True, "")
+
+    # window_means rejects bool procs/owner_pid and non-finite timestamps.
+    c = cfg()
+    st = {
+        "srcwin": [{"t": T0, "cpu": 2.0, "s": {"build:1": [1.0, 100]}}, {"t": float("1e309"), "cpu": 1.0, "s": {}}],
+        "srcmeta": {"build:1": {"k": "build", "id": "1", "n": "b", "op": True, "np": True, "hc": 10**5000}},
+    }
+    [m] = gs.window_means(st, T0, c)
+    assert m["owner_pid"] is None and m["procs"] == 0 and m["heaviest_cores"] == 0.0
+
+    # proc_cwds rejects spoofed pids, embedded CR/NEL/ZL line splits, invalid timeouts, and sanitizes cwd tails.
+    seen_env = {}
+
+    class R:
+        def __init__(self, stdout):
+            self.stdout = stdout
+
+    def fake_run(argv, **kw):
+        seen_env.update(kw.get("env") or {})
+        assert argv == ["lsof", "-a", "-d", "cwd", "-Fpn", "-p", "21,22"]
+        assert kw.get("errors") == "replace" and kw.get("shell") is False and kw.get("check") is False
+        return R(_join(
+            "p21\nn/tmp/a\x1b[31m\rp99\nn/evil\n",
+            "p999\nn/unrequested\n",
+            "p22\nn/tmp/token=TopSecret99\n",
+            "p٢١\nn/arabic\n",
+        ))
+
+    monkeypatch.setattr(gs.subprocess, "run", fake_run)
+    monkeypatch.setenv("HOME", "/tmp/\u202ebad")
+    out = gs.proc_cwds([True, 0, -1, _StrSub("21"), "٢١", "21", 21, "22"], timeout=3)
+    assert "HOME" not in seen_env and seen_env["LC_ALL"] == "C"
+    assert set(out) == {"21", "22"}
+    assert "evil" not in out["21"] and "\x1b" not in out["21"] and "\r" not in out["21"]
+    assert "TopSecret99" not in out["22"] and "[REDACTED]" in out["22"]
+    assert gs.proc_cwds(["21"], timeout=True) == {}
+    assert gs.proc_cwds(["21"], timeout=-1) == {}
+
+    # snapshot_rows sanitizes where field.
+    srows, _ = gs.snapshot_rows(
+        [{"key": "build:21", "kind": "build", "id": "21", "name": "cargo", "owner": None, "cores_5m": 1.0,
+          "cpu_now": 1.0, "rss_mb": 100, "share": 0.5, "procs": 1, "heaviest": "rustc", "waiting": False, "present": True}],
+        c,
+        where={"21": _join("src/token=TopSec99\x1b[31m")},
+    )
+    assert "TopSec99" not in srows[0]["where"] and "\x1b" not in srows[0]["where"] and "[REDACTED]" in srows[0]["where"]
+
+
+def test_run_lsof_bounded_behavior():
+    env = gs._sanitized_subprocess_env()
+    out = gs._run_lsof_bounded([sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'p1\\nn/tmp/\\xff\\n')"], env, 2.0)
+    assert out is not None and "p1\nn/tmp/\ufffd\n" == out
+    timed_out = gs._run_lsof_bounded([sys.executable, "-c", "import time; time.sleep(5)"], env, 0.15)
+    assert timed_out is None
+    overflow = gs._run_lsof_bounded([sys.executable, "-c", f"print('x' * {gs._MAX_LSOF_OUTPUT_BYTES + 1024})"], env, 2.0)
+    assert overflow is None
+
+
+def test_kill_proc_group_guards_non_positive_and_init_pids(monkeypatch):
+    calls = []
+    kills = []
+
+    class FakeProc:
+        def __init__(self, pid):
+            self.pid = pid
+
+        def kill(self):
+            kills.append(self.pid)
+
+    monkeypatch.setattr(gs.os, "killpg", lambda pid, sig: calls.append((pid, sig)))
+    for bad_pid in (-10, -1, 0, 1, True, False, None, "123", _IntSub(123)):
+        gs._kill_proc_group(FakeProc(bad_pid))
+    assert calls == [] and kills == []
+
+    gs._kill_proc_group(FakeProc(4321))
+    assert calls == [(4321, 9)] and kills == []
+
+    def fail_killpg(_pid, _sig):
+        raise OSError("gone")
+
+    monkeypatch.setattr(gs.os, "killpg", fail_killpg)
+    gs._kill_proc_group(FakeProc(4322))
+    assert kills == [4322]
+
+
+def test_gui_hog_sources_has_no_prod_assert():
+    import ast
+    src = Path(gs.__file__).read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    assert not any(isinstance(node, ast.Assert) for node in ast.walk(tree))
