@@ -1619,3 +1619,731 @@ def test_edit_landed_in_keeps_crlf_line_endings():
     appended, built = fp.edit_landed_in(text, "b", "main")
     assert built == [3, "main"] and 'landed_in = [3, "main"]  # keep\r\n' in appended
     assert "\n" not in appended.replace("\r\n", "")
+
+
+# ------------------------------------------------------------------ hardening guards
+
+def _join(*parts: str) -> str:
+    return "".join(parts)
+
+
+class _IntSub(int):
+    pass
+
+
+class _FloatSub(float):
+    pass
+
+
+class _StrSub(str):
+    pass
+
+
+def test_json_pre_parse_gate_blocks_bombs_with_zero_loads(monkeypatch):
+    calls = 0
+    real_loads = fp.json.loads
+
+    def counting_loads(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return real_loads(*args, **kwargs)
+
+    monkeypatch.setattr(fp.json, "loads", counting_loads)
+    blocked_payloads = {
+        "bomb_50k_nested": "[" * 25000 + "]" * 25000,
+        "bomb_50k_nodes": "[" + "0," * 20000 + "0]",
+        "bomb_50k_escapes": '"' + "\\u0041" * 8500 + '"',
+        "depth_200_arr": "[" * 200 + "0" + "]" * 200,
+        "depth_200_obj": '{"a":' * 200 + "1" + "}" * 200,
+        "d4301_int": "1" * 4301,
+        "d4301_float": "1." + "0" * 4300,
+        "surrogate_raw": '"a\ud800b"',
+        "surrogate_high_esc": '"\\ud800"',
+        "surrogate_low_esc": '"\\udc00"',
+        "surrogate_half_pair": '"\\ud800\\u0041"',
+        "oversized": '"' + "a" * (fp._JSON_MAX_BYTES + 1) + '"',
+        "bad_escape": '"\\x41"',
+        "ctrl_in_str": '"a\x07b"',
+        "leading_zero": "01",
+        "nan_const": "NaN",
+        "inf_const": "Infinity",
+        "neg_inf_const": "-Infinity",
+        "trailing": "{} {}",
+        "truncated": '{"a": 1',
+    }
+    for name, payload in blocked_payloads.items():
+        with pytest.raises(ValueError, match="."):
+            fp._safe_json_loads(payload)
+        assert calls == 0, f"json.loads should not run on {name}"
+
+    # Valid surrogate pair and nested JSON within bounds pass strict hooks.
+    parsed = fp._safe_json_loads('{"emoji": "\\ud83d\\ude00", "ok": true}')
+    assert parsed == {"emoji": "\U0001f600", "ok": True}
+    assert calls == 1
+
+    # Duplicate keys (plain and \uXXXX escaped) and non-finite float overflow are rejected.
+    for bad in ('{"a": 1, "a": 2}', '{"\\u0061": 1, "a": 2}', "1e309"):
+        with pytest.raises(ValueError):
+            fp._safe_json_loads(bad)
+
+
+def test_json_hooks_in_check_pr_and_cow_state(world, tmp_path, monkeypatch):
+    def fake_run_factory(stdout_text: str):
+        def _fake(argv, **kwargs):
+            return subprocess.CompletedProcess(argv, 0, stdout_text, "")
+        return _fake
+
+    entry = {"upstream": "https://github.com/getpaseo/paseo/pull/9"}
+    for bad_out in (
+        "[" * 200 + "]" * 200,
+        "1" * 4301,
+        '{"state": "OPEN", "state": "MERGED"}',
+        '["not-an-object"]',
+        '{"state": 123, "mergedAt": null}',
+        '{"state": "OPEN", "mergedAt": true}',
+    ):
+        monkeypatch.setattr(fp, "run", fake_run_factory(bad_out))
+        with pytest.raises(fp.ToolError):
+            fp.check_pr(entry)
+
+    # _workspace_write_allowed fails closed on poisoned claim or .cow/state.json.
+    import ade_claims
+
+    state_dir = tmp_path / "ade-state-json"
+    state_dir.mkdir()
+    home = tmp_path / "home-json"
+    cow_dir = home / ".cow"
+    cow_dir.mkdir(parents=True)
+    monkeypatch.setenv("ADE_STATE_DIR", str(state_dir))
+    monkeypatch.setenv("HOME", str(home))
+    owner = "87175f59-705d-42d9-ac34-d2dfc11e845e"
+    monkeypatch.setenv("PASEO_AGENT_ID", owner)
+    ade_claims.write_claim({
+        "schema_version": 1,
+        "id": "jclaim",
+        "path": str(world["primary"]),
+        "branch": "main",
+        "base_sha": GOOD_SHA,
+        "state": "active",
+        "created_at": "2026-12-10T22:00:00Z",
+        "expires_at": None,
+        "owner": {"agent": owner, "record": owner},
+    })
+    (world["primary"] / ".git" / "ade-claim").write_text("jclaim\n", encoding="utf-8")
+    (cow_dir / "state.json").write_text('{"pastures": [], "pastures": []}', encoding="utf-8")
+    assert fp._workspace_write_allowed(world["primary"], primary=True) is False
+    (cow_dir / "state.json").write_text("[" * 100 + "]" * 100, encoding="utf-8")
+    assert fp._workspace_write_allowed(world["primary"], primary=True) is False
+
+
+def test_subprocess_timeout_validation_byte_cap_deadline_and_pipe_guard(monkeypatch):
+    bad_timeouts = [
+        True,
+        False,
+        _IntSub(5),
+        _FloatSub(1.5),
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        0,
+        -1,
+        -0.5,
+        10 ** 400,
+        1e9,
+        "10",
+        None,
+    ]
+    for bad in bad_timeouts:
+        with pytest.raises(fp.ToolError, match="timeout"):
+            fp.run([sys.executable, "-c", "pass"], timeout=bad)
+
+    for bad_argv in ([], (), "echo hi", [123], ["echo", "a\x00b"], ["\x07bad"]):
+        with pytest.raises(fp.ToolError, match="arguments"):
+            fp.run(bad_argv)
+
+    for bad_limit in (True, 0, -5, _IntSub(10), fp._MAX_SUBPROCESS_OUTPUT_BYTES + 1):
+        with pytest.raises(fp.ToolError, match="limit"):
+            fp.run([sys.executable, "-c", "pass"], max_output_bytes=bad_limit)
+
+    # Combined byte cap kills process group and raises ToolError.
+    with pytest.raises(fp.ToolError, match="output exceeded"):
+        fp.run(
+            [sys.executable, "-c", "import sys; sys.stdout.write('a'*200); sys.stderr.write('b'*200)"],
+            timeout=5,
+            max_output_bytes=100,
+        )
+
+    # Deadline kills sleeping child + grandchild process group cleanly.
+    with pytest.raises(fp.ToolError, match="timed out"):
+        fp.run(
+            ["sh", "-c", "(sleep 30 &) ; sleep 30"],
+            timeout=0.2,
+        )
+
+    # Explicit stdout/stderr None guard raises ToolError without assert.
+    class _FakeProc:
+        pid = 999999
+        stdin = None
+        stdout = None
+        stderr = None
+
+        def kill(self):
+            pass
+
+        def wait(self, timeout=None):
+            return 0
+
+        def poll(self):
+            return 0
+
+    monkeypatch.setattr(fp.subprocess, "Popen", lambda *a, **kw: _FakeProc())
+    monkeypatch.setattr(fp.os, "killpg", lambda pid, sig: None)
+    with pytest.raises(fp.ToolError, match="pipes"):
+        fp.run([sys.executable, "-c", "pass"], timeout=5)
+
+
+def test_url_and_redirect_hardening(monkeypatch):
+    bad_urls = [
+        _StrSub("https://github.com/org/repo"),
+        "",
+        "http://github.com/org/repo",
+        "file:///tmp/repo",
+        "ssh://git@github.com/org/repo",
+        "ftp://github.com/org/repo",
+        "https:///org/repo",
+        _join("https://", "u:p", "@github.com/org/repo"),
+        "https://github.com%40evil.test/org/repo",
+        "https://github.com:/org/repo",
+        "https://github.com:0/org/repo",
+        "https://github.com:65536/org/repo",
+        "https://github.com:8443/org/repo",
+        "https://github.com/org/repo?x=1",
+        "https://github.com/org/repo?",
+        "https://github.com/org/repo#frag",
+        "https://github.com/org/repo#",
+        "https://github.com/org/repo\\bad",
+        "https://github.com/org/repo\n",
+        "https://github.com/org/repo\x07",
+        "https://github.com/org/" + "a" * 2050,
+    ]
+    for bad in bad_urls:
+        with pytest.raises(fp.RegistryError):
+            fp.normalize_repo(bad)
+    assert fp.normalize_repo("https://github.com:443/frdminc/paseo") == FORK_URL
+    assert fp._credential_free_https("https://example.test:8443/repo", "upstream").port == 8443
+
+    recorded: list[tuple[str, ...]] = []
+
+    def fake_git_ok(wt, *args, **kwargs):
+        recorded.append(tuple(args))
+        if "rev-parse" in args:
+            return GOOD_SHA + "\n"
+        return ""
+
+    monkeypatch.setattr(fp, "git_ok", fake_git_ok)
+    fp.fetch_entry(Path("/tmp"), {"id": "a", "commit": GOOD_SHA, "repo": "frdminc/paseo"})
+    fp.fetch_upstream_tip(Path("/tmp"), "https://example.test/repo")
+    assert all(cmd[:2] == ("-c", "http.followRedirects=false") and "--" in cmd for cmd in recorded if "fetch" in cmd)
+
+    # cache_clone rejects invalid component names and passes followRedirects=false.
+    with pytest.raises(fp.RegistryError, match="component"):
+        fp.cache_clone("../evil", "https://example.test/repo")
+    with pytest.raises(fp.RegistryError, match="component"):
+        fp.cache_clone("-bad", "https://example.test/repo")
+
+
+def test_file_io_dir_fd_fsync_atomic_write_and_unlink(tmp_path, monkeypatch):
+    # _fsync_dir tolerates platform errnos and re-raises EIO.
+    for code_name in ("EINVAL", "EROFS", "ENOTSUP", "EOPNOTSUPP"):
+        if hasattr(fp.errno, code_name):
+            err_no = getattr(fp.errno, code_name)
+            with monkeypatch.context() as mp:
+                mp.setattr(fp.os, "fsync", lambda fd, eno=err_no: (_ for _ in ()).throw(OSError(eno, "ignored")))
+                fp._fsync_dir(3)
+    with monkeypatch.context() as mp:
+        mp.setattr(fp.os, "fsync", lambda fd: (_ for _ in ()).throw(OSError(fp.errno.EIO, "boom")))
+        with pytest.raises(OSError) as exc:
+            fp._fsync_dir(3)
+    assert exc.value.errno == fp.errno.EIO
+
+    # atomic_write writes 0o600, calls fchmod before fsync(fd), replaces via dir_fd, fsyncs dir_fd.
+    events: list[str] = []
+    real_fchmod = os.fchmod
+    real_fsync = os.fsync
+    real_replace = os.replace
+    real_open = os.open
+
+    def spy_open(path, flags, *args, **kwargs):
+        if isinstance(path, str) and path.startswith(".reg.toml."):
+            assert flags & os.O_CREAT
+            assert flags & os.O_EXCL
+            if hasattr(os, "O_NOFOLLOW"):
+                assert flags & os.O_NOFOLLOW
+            events.append("open_tmp")
+        return real_open(path, flags, *args, **kwargs)
+
+    def spy_fchmod(fd, mode):
+        events.append(f"fchmod:{oct(mode)}")
+        return real_fchmod(fd, mode)
+
+    def spy_fsync(fd):
+        events.append("fsync")
+        return real_fsync(fd)
+
+    def spy_replace(src, dst, **kwargs):
+        assert "src_dir_fd" in kwargs and "dst_dir_fd" in kwargs
+        events.append("replace")
+        return real_replace(src, dst, **kwargs)
+
+    target = tmp_path / "reg.toml"
+    target.write_text("old\n", encoding="utf-8")
+    os.chmod(target, 0o644)
+    with monkeypatch.context() as mp:
+        mp.setattr(fp.os, "open", spy_open)
+        mp.setattr(fp.os, "fchmod", spy_fchmod)
+        mp.setattr(fp.os, "fsync", spy_fsync)
+        mp.setattr(fp.os, "replace", spy_replace)
+        fp.atomic_write(target, "new\n")
+    assert target.read_text(encoding="utf-8") == "new\n"
+    assert (target.stat().st_mode & 0o777) == 0o600
+    assert events == ["open_tmp", "fchmod:0o600", "fsync", "replace", "fsync"]
+    assert not list(tmp_path.glob(".reg.toml.*"))
+
+    # Symlink read/write/dir refusal on non-darwin.
+    sym = tmp_path / "link.toml"
+    sym.symlink_to(target)
+    with pytest.raises(OSError):
+        fp._read_text_nofollow(sym)
+    with pytest.raises(OSError):
+        fp.atomic_write(sym, "evil\n")
+    with pytest.raises(OSError):
+        fp._read_text_nofollow(target, max_bytes=2)
+
+    # _unlink_nofollow refuses symlink and mismatched inode.
+    dir_fd = fp._open_dir_fd(tmp_path)
+    try:
+        with pytest.raises(OSError):
+            fp._unlink_nofollow(dir_fd, "link.toml")
+        with pytest.raises(OSError):
+            fp._unlink_nofollow(dir_fd, "reg.toml", expected_ino=target.stat().st_ino + 1)
+    finally:
+        os.close(dir_fd)
+
+    # FIFO read refused cleanly.
+    if hasattr(os, "mkfifo"):
+        fifo = tmp_path / "pipe"
+        os.mkfifo(fifo)
+        with pytest.raises(OSError):
+            fp._read_text_nofollow(fifo)
+
+
+def test_macos_root_alias_helper_mocks(monkeypatch):
+    class _FakeStat:
+        def __init__(self, mode, uid):
+            self.st_mode = mode
+            self.st_uid = uid
+
+    import stat as stat_mod
+
+    monkeypatch.setattr(fp.sys, "platform", "darwin")
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+
+    def run_alias(part, *, alias_mode, alias_uid, target, priv_mode, priv_uid, part_mode, part_uid):
+        seen_flags: list[tuple[str, int]] = []
+        fds = {10: "root", 20: "private", 30: part}
+
+        def fake_lstat(name, dir_fd=None):
+            return _FakeStat(alias_mode, alias_uid)
+
+        def fake_readlink(name, dir_fd=None):
+            return target
+
+        def fake_open(name, flags, dir_fd=None):
+            seen_flags.append((name, flags))
+            if o_nofollow:
+                assert flags & o_nofollow
+            if name == "private":
+                return 20
+            if name == part and dir_fd == 20:
+                return 30
+            raise AssertionError(f"unexpected open {name} dir_fd={dir_fd}")
+
+        def fake_fstat(fd):
+            if fd == 20:
+                return _FakeStat(priv_mode, priv_uid)
+            if fd == 30:
+                return _FakeStat(part_mode, part_uid)
+            raise AssertionError(f"unexpected fstat {fd}")
+
+        closed: list[int] = []
+        with monkeypatch.context() as mp:
+            mp.setattr(fp.os, "lstat", fake_lstat)
+            mp.setattr(fp.os, "readlink", fake_readlink)
+            mp.setattr(fp.os, "open", fake_open)
+            mp.setattr(fp.os, "fstat", fake_fstat)
+            mp.setattr(fp.os, "close", lambda fd: closed.append(fd))
+            fd = fp._open_macos_root_alias(10, part)
+        assert fd == 30 and 20 in closed
+        assert fds[fd] == part
+        assert [n for n, _ in seen_flags] == ["private", part]
+
+    # Valid /var, /etc, and /tmp (including 0o1777 ONLY on private/tmp).
+    for part, pmode in (("var", 0o755), ("etc", 0o755), ("tmp", 0o1777)):
+        for tgt in (f"private/{part}", f"/private/{part}"):
+            run_alias(
+                part,
+                alias_mode=stat_mod.S_IFLNK | 0o777,
+                alias_uid=0,
+                target=tgt,
+                priv_mode=stat_mod.S_IFDIR | 0o755,
+                priv_uid=0,
+                part_mode=stat_mod.S_IFDIR | pmode,
+                part_uid=0,
+            )
+
+    # Disallowed cases fail closed.
+    bad_cases = [
+        ("usr", stat_mod.S_IFLNK | 0o777, 0, "private/usr", stat_mod.S_IFDIR | 0o755, 0, stat_mod.S_IFDIR | 0o755, 0),
+        ("var", stat_mod.S_IFDIR | 0o755, 0, "private/var", stat_mod.S_IFDIR | 0o755, 0, stat_mod.S_IFDIR | 0o755, 0),
+        ("var", stat_mod.S_IFLNK | 0o777, 501, "private/var", stat_mod.S_IFDIR | 0o755, 0, stat_mod.S_IFDIR | 0o755, 0),
+        ("var", stat_mod.S_IFLNK | 0o777, 0, "/evil/var", stat_mod.S_IFDIR | 0o755, 0, stat_mod.S_IFDIR | 0o755, 0),
+        ("var", stat_mod.S_IFLNK | 0o777, 0, "private/var", stat_mod.S_IFDIR | 0o775, 0, stat_mod.S_IFDIR | 0o755, 0),
+        ("var", stat_mod.S_IFLNK | 0o777, 0, "private/var", stat_mod.S_IFDIR | 0o755, 501, stat_mod.S_IFDIR | 0o755, 0),
+        ("var", stat_mod.S_IFLNK | 0o777, 0, "private/var", stat_mod.S_IFDIR | 0o755, 0, stat_mod.S_IFDIR | 0o1777, 0),
+        ("etc", stat_mod.S_IFLNK | 0o777, 0, "private/etc", stat_mod.S_IFDIR | 0o755, 0, stat_mod.S_IFDIR | 0o1777, 0),
+        ("tmp", stat_mod.S_IFLNK | 0o777, 0, "private/tmp", stat_mod.S_IFDIR | 0o755, 0, stat_mod.S_IFDIR | 0o0777, 0),
+        ("tmp", stat_mod.S_IFLNK | 0o777, 0, "private/tmp", stat_mod.S_IFDIR | 0o755, 0, stat_mod.S_IFDIR | 0o1775, 0),
+        ("tmp", stat_mod.S_IFLNK | 0o777, 0, "private/tmp", stat_mod.S_IFDIR | 0o755, 0, stat_mod.S_IFDIR | 0o1777, 501),
+    ]
+    for part, am, au, tgt, pm, pu, cm, cu in bad_cases:
+        with pytest.raises(OSError):
+            run_alias(part, alias_mode=am, alias_uid=au, target=tgt, priv_mode=pm, priv_uid=pu, part_mode=cm, part_uid=cu)
+
+
+def test_env_home_and_cache_validation(monkeypatch):
+    # Absent HOME falls back to pwd.getpwuid.
+    monkeypatch.delenv("HOME", raising=False)
+    monkeypatch.delenv("ADE_FORK_PICKS_CACHE", raising=False)
+
+    class _FakePw:
+        pw_dir = "/tmp/fallback-home"
+
+    monkeypatch.setattr(fp.pwd, "getpwuid", lambda uid: _FakePw())
+    assert fp._validated_home() == Path("/tmp/fallback-home")
+    assert fp.cache_root() == Path("/tmp/fallback-home/.cache/ade-fork-picks")
+
+    # Present-invalid values fail closed (including StrSub, "", relative, .., Cc/Cf/Cs/Zl/Zp).
+    invalid_values = [
+        _StrSub("/tmp/sub"),
+        "",
+        "relative/path",
+        "/tmp/../escape",
+        "/tmp/a\x07b",
+        "/tmp/a\x1bb",
+        "/tmp/a\x7fb",
+        "/tmp/a\x85b",
+        "/tmp/a\u2028b",
+        "/tmp/a\u2029b",
+        "/tmp/a\u200bb",
+        "/tmp/a\ud800b",
+    ]
+    for var in ("HOME", "ADE_FORK_PICKS_CACHE"):
+        for bad in invalid_values:
+            with monkeypatch.context() as mp:
+                mp.setattr(fp.os, "environ", {var: bad})
+                with pytest.raises((fp.RegistryError, fp.ToolError)):
+                    fp._validated_home() if var == "HOME" else fp.cache_root()
+                with pytest.raises(fp.ToolError):
+                    fp._env()
+
+
+def test_regexes_50k_line_splitting_exact_types_and_ast():
+    import ast
+    import re
+    import time
+
+    src = (REPO / "bin" / "ade_fork_picks.py").read_text(encoding="utf-8")
+    tree = ast.parse(src, feature_version=(3, 10))
+    assert [n.lineno for n in ast.walk(tree) if isinstance(n, ast.Assert)] == []
+    assert [
+        n.lineno
+        for n in ast.walk(tree)
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "isinstance"
+    ] == []
+
+    # All 18 compiled regexes stay linear (< 0.1s on 50k inputs).
+    regex_probes = [
+        (fp.ID_RE, "a" * 50000 + "!"),
+        (fp.COMMIT_RE, "a" * 50000),
+        (fp.OWNER_NAME_RE, "a" * 25000 + "/" + "b" * 25000 + "!"),
+        (fp.BRANCH_RE, "a" * 50000 + "!"),
+        (fp.TARGET_RE, "a" * 25000 + "-build-" + "1" * 25000 + "!"),
+        (fp.STATUS_RE, "landed:" + "1" * 50000 + "!"),
+        (fp.MARK_RE, "carried" + "a" * 50000),
+        (fp.LANDED_RE, "landed:" + "9" * 50000 + "!"),
+        (fp.LANDED_IN_ARG_RE, "9" * 50000 + "!"),
+        (fp.AUDITED_BASE_RE, "a" * 50000),
+        (fp.PR_RE, "https://github.com/" + "a" * 25000 + "/" + "b" * 25000 + "/pull/1!"),
+        (fp.TRAILER_RE, "(cherry picked from commit " + "a" * 40 + ")" + " " * 50000 + "x"),
+        (fp.PICK_HEADER, " " * 50000 + "[[pick]]" + " " * 50000 + "x"),
+        (fp.ANY_HEADER, " " * 50000 + "x"),
+        (re.compile(r'^[ \t]*id[ \t]*=[ \t]*"' + re.escape("pick-one") + r'"[ \t]*(?:#[^\r\n]*)?\Z'),
+         ' ' * 25000 + 'id = "pick-one"' + ' ' * 25000 + 'x'),
+        (re.compile(r'^([ \t]*status[ \t]*=[ \t]*)"[^"\\\n]*"(.*)\Z', re.S),
+         'status = "' + "a" * 50000),
+        (re.compile(r'^([ \t]*notes[ \t]*=[ \t]*)"(?:[^"\\\n]|\\[^\n])*"(.*)\Z', re.S),
+         'notes = "' + "\\a" * 25000),
+        (fp.LANDED_IN_LINE, "landed_in = [" + "1," * 25000),
+    ]
+    assert len(regex_probes) == 18
+    for pat, sample in regex_probes:
+        t0 = time.perf_counter()
+        pat.search(sample)
+        assert time.perf_counter() - t0 < 0.1
+
+    # Strict LF-only line splitting ignores U+2028, U+2029, \x0b, \x0c, and bare \r.
+    mixed = "a\u2028b\u2029c\x0bd\x0ce\rf\ng\n"
+    assert fp._split_lines_keepends_lf(mixed) == ["a\u2028b\u2029c\x0bd\x0ce\rf\n", "g\n"]
+    assert fp._split_paragraphs("p1\u2028still\n \t\np2") == ["p1\u2028still", "p2"]
+
+    # Exact primitive checks reject subclasses and bools.
+    with pytest.raises(fp.RegistryError):
+        fp.validate_entries({"schema_version": True, "pick": []}, {"paseo"})
+    with pytest.raises(fp.RegistryError):
+        fp.validate_entries({"schema_version": _IntSub(1), "pick": []}, {"paseo"})
+    with pytest.raises(fp.RegistryError):
+        fp.validate_entries({"schema_version": 1, "pick": [{
+            "id": _StrSub("a"), "component": "paseo", "commit": GOOD_SHA,
+            "intent": "x", "status": "queued", "target": "desktop-build-2",
+        }]}, {"paseo"})
+    assert fp.status_matches(_StrSub("queued"), None) is False
+    assert fp.target_matches({"status": "carried", "targets": ["desktop-build-2"]}, _StrSub("desktop-build-2")) is False
+    with pytest.raises(fp.RegistryError):
+        fp.do_mark(Path("/tmp/x.toml"), FORKS, _StrSub("a"), "carried", None)
+    with pytest.raises(fp.RegistryError):
+        fp.do_apply(Path("/tmp/x.toml"), FORKS, _StrSub("desktop-build-2"), Path("/tmp"), True)
+    with pytest.raises(fp.RegistryError):
+        fp.atomic_write(Path("/tmp/x.toml"), _StrSub("x"))
+    assert fp.has_bad_chars(_StrSub("ok")) is True
+    assert fp.scrub(_StrSub("ok")) == ""
+
+
+def test_sanitizer_46_secret_22_ansi_7_preservation_and_50k_timings(capsys):
+    import time
+
+    ex1 = _join("EX", "ID1")
+    pw1 = _join("pw", "99", "x")
+    pw_comma = _join("pa", ",", "ss", "1")
+    pw_semi = _join("se", ";", "cr", "2")
+    pem_hdr = _join("-----", "BE", "GIN ", "PRIV", "ATE KEY", "-----")
+    pem_ftr = _join("-----", "EN", "D ", "PRIV", "ATE KEY", "-----")
+    pem_body = _join("KEY", "BODY", "01", "SAMPLE")
+    hdr_auth = _join("Author", "ization: ")
+    hdr_proxy = _join("Proxy-Author", "ization: ")
+
+    # 46 secret probes (split literals, RFC 2606 domains, idempotent, zero "]]" doubling).
+    secret_probes = [
+        (_join("https://", "u:", pw1, "@example.test/p"), pw1),
+        (_join("http://", "u:", pw1, "@example.test/p"), pw1),
+        (_join("ssh://", "git:", pw1, "@example.test/repo"), pw1),
+        (_join("git://", "tok", "@example.test/repo"), "tok"),
+        (_join("go_https://", "u:", pw1, "@evil.test/p"), pw1),
+        (_join("https://", "u:", pw1, "@a.test/go_https://", "u2:", ex1, "@evil.test/p"), ex1),
+        (_join("https://", "u:", pw_comma, "@a.test/p,https://", "u2:", ex1, "@b.test/q"), pw_comma),
+        (_join("https://", "u:", pw_semi, "@a.test/p;https://", "u2:", ex1, "@b.test/q"), pw_semi),
+        (_join("https://", "u:", pw1, "@a.test/p,https://b.test/q"), pw1),
+        (_join("https://", "u:", pw1, "@a.test/p;https://b.test/q"), pw1),
+        (_join("https://", "u:", pw1, "@s/w", "@evil.test/p"), pw1),
+        (_join("https://", "u:", pw1, "@s.test/w", "@evil.test/p"), "s.test/w"),
+        (_join("https://", "alice/", ex1, "@evil.test/p"), ex1),
+        (_join("alice/", ex1, "@evil.test"), ex1),
+        (_join("https://", "u:", pw1, "/@example.test"), pw1),
+        (_join("https://", ":", pw1, "/@example.test"), pw1),
+        (_join("u:", pw1, "/@"), pw1),
+        (_join(":", pw1, "/@"), pw1),
+        (_join("usr", ":/@example.test"), "usr"),
+        (_join("usr", "://@example.test"), "usr"),
+        (_join("https://example.test/app;jsessionid=", ex1, "/home"), ex1),
+        (_join("https://example.test/app;phpsessid=", ex1, ";ok=1"), ex1),
+        (_join("/app;aspsessionid1=", ex1, "/p"), ex1),
+        (_join("https://example.test/?access_token=", ex1), ex1),
+        (_join("https://example.test/?access%255Ftoken=", ex1), ex1),
+        (_join("https://example.test/?refresh%5Ftoken=", ex1), ex1),
+        (_join("https://example.test/?api_key=", ex1, "&page=2"), ex1),
+        (_join("https://example.test/cb#id_token=", ex1, "&ok=1"), ex1),
+        (_join("https://example.test/?next=https%3A%2F%2Fevil.test%3Ftoken%3D", ex1), ex1),
+        (_join("https://example.test/?next=https%253A%252F%252Fevil.test%253Faccess_token%253D", ex1), ex1),
+        (_join("next=https%3A%2F%2Fevil.test%2F%3Ftoken%3D", ex1), ex1),
+        (_join("next=https%253A%252F%252Fu%253A", ex1, "%2540evil.test"), ex1),
+        (_join("https://example.test/p%2523token%253D", ex1), ex1),
+        (_join("p%2523access_token%253D", ex1), ex1),
+        (_join(hdr_auth, "X"), ": X"),
+        (_join(hdr_auth, "AbC"), "AbC"),
+        (_join(hdr_auth, "Bea", "rer ", ex1), ex1),
+        (_join(hdr_auth, "Bas", "ic ", ex1), ex1),
+        (_join(hdr_auth, "CustomScheme ", ex1), ex1),
+        (_join(hdr_auth, '"quoted \\"esc\\" ', ex1, '"'), ex1),
+        (_join(hdr_auth, "Dig", "est ", 'user="a", ', 'realm="r", ', "resp", 'onse="', ex1, '"'), ex1),
+        (_join(hdr_auth, "Ha", "wk ", 'id="a", ', 'mac="', ex1, '"'), ex1),
+        (_join(hdr_auth, "AW", "S4-", "HMAC-", "SHA256 ", "Cr", "ed=", ex1, "/d/r/s/", "aw", "s4_req", "uest, Sig", "nature=", pw1), ex1),
+        (_join(hdr_proxy, "Bea", "rer ", ex1), ex1),
+        (_join("err:\n", pem_hdr, "\n", pem_body, "\n", pem_ftr, "\ndone"), pem_body),
+        (_join("err: -----", "BE", "GIN ", "PRIV", "ATE KEY ", pem_body), pem_body),
+    ]
+    assert len(secret_probes) == 46
+    for raw, needle in secret_probes:
+        once = fp._sanitize_diagnostic(raw)
+        twice = fp._sanitize_diagnostic(once)
+        assert needle not in once, f"leaked {needle!r} in {once!r} (from {raw!r})"
+        assert once == twice, f"not idempotent: {once!r} vs {twice!r}"
+        assert "]]" not in once or "]]" in raw, f"bracket doubling in {once!r}"
+
+    # 22 ECMA-48 ANSI & control probes.
+    ansi_probes = [
+        ("\x1b[31mred\x1b[0m", "red"),
+        ("\x1b[?25hhi", "hi"),
+        ("\x1b[38;5;196mx\x1b[m", "x"),
+        ("\x1b[31", ""),
+        ("\x1b[31\x1b[0mok", "ok"),
+        ("\x1b[31\nline2", "\nline2"),
+        ("\x1b[31\x9b0mok", "ok"),
+        ("\x9b31mred\x9b0m", "red"),
+        ("\x9b123", ""),
+        ("\x1b]0;title\x07ok", "ok"),
+        ("\x1b]0;line1\nline2\x07ok", "ok"),
+        ("\x1b]0;line1\nline2\x1b\\ok", "ok"),
+        ("\x1b]0;title\x9cok", "ok"),
+        ("\x9d0;title\x07ok", "ok"),
+        ("\x1bP1$r\nbody\x1b\\ok", "ok"),
+        ("\x1bXsecret\nsos\x1b\\ok", "ok"),
+        ("\x1b^priv\nmsg\x1b\\ok", "ok"),
+        ("\x1b_app\ncmd\x1b\\ok", "ok"),
+        ("\x90dcs\x9cok", "ok"),
+        ("\x1b/def", "/def"),
+        ("\x1b(Bhi", "hi"),
+        ("a\x00b\x07c\x08d\x7fe\x85f\u2028g\u2029h\u200bi\x1b", "abcdefghi"),
+    ]
+    assert len(ansi_probes) == 22
+    for raw, expected in ansi_probes:
+        once = fp._sanitize_diagnostic(raw)
+        assert once == expected, f"ansi {raw!r}: got {once!r}, want {expected!r}"
+        assert fp._sanitize_diagnostic(once) == once
+
+    # 7 preservation probes.
+    pres_probes = [
+        "[::1]:8080/@alice/repo",
+        "intranet:8080/@alice/repo",
+        "@alice/repo",
+        "Unauthorized: bad",
+        "#section-2",
+        "?page=2&sort=asc",
+        "https://github.com/org/repo",
+    ]
+    assert len(pres_probes) == 7
+    for safe in pres_probes:
+        assert fp._sanitize_diagnostic(safe) == safe
+
+    # 50k worst-case timing benchmarks (< 0.05s each).
+    perf_probes = [
+        ("comma_urls_50k", ("https://a.test/p," * 3000)[:50000]),
+        ("semi_urls_50k", ("https://a.test/p;" * 3000)[:50000]),
+        ("at_slash_50k", ("a@b.test/" * 5600)[:50000]),
+        ("pct25_50k", ("%25" * 17000)[:50000]),
+        ("qf_50k", ("?a=1&" * 10000)[:50000]),
+        ("pem_5950", "-----BEGIN " * 5950),
+    ]
+    for label, payload in perf_probes:
+        t0 = time.perf_counter()
+        fp._sanitize_diagnostic(payload)
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 0.05, f"{label} took {elapsed:.4f}s"
+
+    # End-to-end bracketed idempotency and main() stderr sanitization.
+    bracketed = _join("[", hdr_auth, ex1, "]")
+    b1 = fp._sanitize_diagnostic(bracketed)
+    assert ex1 not in b1 and fp._sanitize_diagnostic(b1) == b1
+    bracketed_url = _join("[https://example.test/?token=", ex1, "]")
+    bu1 = fp._sanitize_diagnostic(bracketed_url)
+    assert ex1 not in bu1 and fp._sanitize_diagnostic(bu1) == bu1
+
+    missing_reg = Path(_join("/nonexistent/", "u:", pw1, "@evil.test/reg.toml"))
+    assert run_main(missing_reg, "list") == 2
+    err = capsys.readouterr().err
+    assert pw1 not in err and "[REDACTED]" in err
+
+
+def test_sanitizer_quoted_auth_json_and_protocol_relative_urls():
+    import time
+
+    tok = _join("EX", "ID2")
+    hdr_name = _join("Author", "ization")
+    proxy_hdr = _join("Proxy-", "Author", "ization")
+    scheme_b = _join("Bea", "rer")
+    tok_key = _join("tok", "en")
+    host_a = "https://a.example.test/r"
+    evil_host = "evil.example.test"
+
+    secret_cases = [
+        (_join('{"', hdr_name, '": "', scheme_b, ' \\"', tok, '\\"", "ok": 1}'), tok),
+        (_join("{'", hdr_name, "': '", scheme_b, " \\'", tok, "\\'', 'ok': 1}"), tok),
+        (_join('{"', hdr_name, '" : "', scheme_b, " ", tok, '", "ok": 1}'), tok),
+        (_join('{\\"', hdr_name, '\\": \\"', scheme_b, " ", tok, '\\", \\"ok\\": 1}'), tok),
+        (_join('{"', proxy_hdr, '": "', scheme_b, ' \\"', tok, '\\"", "ok": 1}'), tok),
+        (_join(host_a, "?x=//u:", tok, "@", evil_host, "/p"), tok),
+        (_join(host_a, "?x=//u:", tok, "@", evil_host, "/p&ok=1"), tok),
+        (_join(host_a, "?next=//u:", tok, "@", evil_host, "/p"), tok),
+        (_join(host_a, "?x=//u:", tok, "/@", evil_host, "/p"), tok),
+        (_join(host_a, "?next=//u:", tok, "/@", evil_host, "/p"), tok),
+        (_join(host_a, "#x=//u:", tok, "@", evil_host, "/p"), tok),
+        (_join(host_a, "?x=%2F%2Fu%3A", tok, "%40", evil_host, "%2Fp"), tok),
+        (_join(host_a, "?x=%2F%2Fu%3A", tok, "%2F%40", evil_host, "%2Fp"), tok),
+        (
+            _join(
+                host_a,
+                "?outer=https%3A%2F%2Fa.example.test%2Fr%3Fx%3D%2F%2Fu%3A",
+                tok,
+                "%40",
+                evil_host,
+                "%2Fp",
+            ),
+            tok,
+        ),
+        (_join(host_a, "?x=//", evil_host, "/@alice%2F%3F", tok_key, "%3D", tok), tok),
+        (_join(host_a, "?x=//u:", tok, "@", evil_host, "/p%zz"), tok),
+        (_join("x=//u:", tok, "/@", evil_host, "/p"), tok),
+    ]
+    for raw, needle in secret_cases:
+        once = fp._sanitize_diagnostic(raw)
+        twice = fp._sanitize_diagnostic(once)
+        assert needle not in once, f"leaked {needle!r} in {once!r} (from {raw!r})"
+        assert "[REDACTED]" in once, f"missing redaction marker in {once!r}"
+        assert once == twice, f"not idempotent: {once!r} vs {twice!r}"
+        assert "]]" not in once or "]]" in raw, f"bracket doubling in {once!r}"
+
+    amp_out = fp._sanitize_diagnostic(_join(host_a, "?x=//u:", tok, "@", evil_host, "/p&ok=1"))
+    assert amp_out == _join(host_a, "?x=[REDACTED]&ok=1")
+
+    safe_cases = [
+        _join('"', hdr_name, '" is missing'),
+        _join(hdr_name.lower(), "s: 5"),
+        "Unauthorized: bad",
+        _join("foo_", hdr_name.lower(), '": ok'),
+        _join(host_a, "?x=//", evil_host, "/p"),
+        _join(host_a, "?next=//", evil_host, "/p"),
+        _join(host_a, "?x=//example.test:8080/@alice/repo"),
+        _join(host_a, "?email=alice@example.test"),
+    ]
+    for safe in safe_cases:
+        assert fp._sanitize_diagnostic(safe) == safe
+
+    perf_cases = [
+        ("auth_json_esc_50k", _join('{"', hdr_name, '": "', scheme_b, ' ', '\\"a' * 16000, '", "ok": 1}')),
+        ("eq_dbl_slash_50k", _join(host_a, "?x=//u:", "a" * 50000, "@", evil_host, "/p")),
+        ("eq_dbl_slash_rep_50k", _join(host_a, ("?x=//u:a@" + evil_host + "/p&") * 1500)),
+    ]
+    for label, payload in perf_cases:
+        t0 = time.perf_counter()
+        out = fp._sanitize_diagnostic(payload)
+        elapsed = time.perf_counter() - t0
+        assert "[REDACTED]" in out
+        assert elapsed < 0.05, f"{label} took {elapsed:.4f}s"
