@@ -26,6 +26,7 @@ from __future__ import annotations
 import errno
 import fcntl
 import json
+import math
 import os
 import re
 import stat
@@ -33,6 +34,8 @@ import subprocess
 import tempfile
 import time
 import tomllib
+import unicodedata
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -60,6 +63,9 @@ BACKUP_RE = re.compile(r"^config\.toml\.docbudget-bak-\d{8}T\d{6}Z$")
 LOCK_WAIT_S = 30.0
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+_UNSAFE_CATEGORIES = ("Cc", "Cf", "Zl", "Zp")
 
 SESSION_FILES = 40             # newest session files examined
 SESSION_HEAD_BYTES = 1 << 20   # per file
@@ -82,12 +88,87 @@ class BudgetError(Exception):
     """A usage, parse or I/O problem (CLI exit 2)."""
 
 
+# --------------------------------------------------------------------------- safety helpers
+
+def _has_unsafe_path_chars(raw: str) -> bool:
+    return "\0" in raw or any(unicodedata.category(ch) in _UNSAFE_CATEGORIES for ch in raw)
+
+
+def _sanitize_text(text: str) -> str:
+    """Strip control, bidi/format, and Unicode line/paragraph separator characters."""
+    return "".join(ch for ch in text if unicodedata.category(ch) not in _UNSAFE_CATEGORIES)
+
+
+def _close_fd_quiet(fd: int) -> None:
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
+def _validate_path(path: Any, label: str = "path") -> str:
+    if isinstance(path, (Path, str)):
+        raw = str(path)
+    else:
+        try:
+            raw = os.fspath(path)
+        except TypeError as exc:
+            raise BudgetError(f"invalid {label}: expected a filesystem path") from exc
+        if not isinstance(raw, str):
+            raise BudgetError(f"invalid {label}: expected a text path")
+    if not raw or _has_unsafe_path_chars(raw):
+        raise BudgetError(f"invalid {label}: empty or contains control/bidi characters")
+    return raw
+
+
+def _safe_home(env: Mapping[str, str] | None = None) -> Path:
+    """Return validated absolute HOME from env without any pwd fallback."""
+    e = os.environ if env is None else env
+    raw = e.get("HOME", "")
+    if not isinstance(raw, str) or not raw:
+        raise BudgetError("HOME is unset or empty")
+    if raw != raw.strip():
+        raise BudgetError("invalid HOME: leading or trailing whitespace")
+    if _has_unsafe_path_chars(raw):
+        raise BudgetError("invalid HOME: contains control or bidi characters")
+    p = Path(raw)
+    if not p.is_absolute():
+        raise BudgetError("invalid HOME: must be an absolute path")
+    return p
+
+
+def _expand_user_path(raw: str, env: Mapping[str, str], label: str) -> Path:
+    if not isinstance(raw, str):
+        raise BudgetError(f"invalid {label}: expected a string path")
+    if not raw or raw != raw.strip() or _has_unsafe_path_chars(raw):
+        raise BudgetError(f"invalid {label}: empty, outer whitespace, or control/bidi characters")
+    if raw == "~":
+        return _safe_home(env)
+    if raw.startswith("~/"):
+        rest = raw[2:].lstrip("/")
+        return _safe_home(env) / rest if rest else _safe_home(env)
+    if raw.startswith("~"):
+        raise BudgetError(f"invalid {label}: unsupported user expansion")
+    return Path(raw)
+
+
+def _resolve_home(home: Path | None) -> Path:
+    if home is None:
+        return codex_home()
+    raw = _validate_path(home, "home")
+    if raw.startswith("~"):
+        return _expand_user_path(raw, os.environ, "home")
+    return Path(raw)
+
+
 # --------------------------------------------------------------------------- paths / config
 
-def codex_home(env: dict[str, str] | None = None) -> Path:
+def codex_home(env: Mapping[str, str] | None = None) -> Path:
     e = os.environ if env is None else env
-    raw = (e.get("CODEX_HOME") or "").strip()
-    return Path(raw).expanduser() if raw else Path.home() / ".codex"
+    raw = e.get("CODEX_HOME")
+    if raw is None or raw == "":
+        return _safe_home(e) / ".codex"
+    return _expand_user_path(raw, e, "CODEX_HOME")
 
 
 def config_path(home: Path) -> Path:
@@ -95,17 +176,9 @@ def config_path(home: Path) -> Path:
 
 
 def read_config(path: Path) -> tuple[str, dict[str, Any]]:
-    """(raw text, parsed table). A missing file is ('', {}); malformed TOML raises BudgetError."""
-    try:
-        raw = path.read_bytes().decode("utf-8")
-    except FileNotFoundError:
-        return "", {}
-    except (OSError, UnicodeDecodeError) as exc:
-        raise BudgetError(f"cannot read {path}: {exc.__class__.__name__}") from exc
-    try:
-        return raw, tomllib.loads(raw)
-    except tomllib.TOMLDecodeError as exc:
-        raise BudgetError(f"{path} is not valid TOML: {exc}") from exc
+    """(raw text, parsed table). A missing file is ('', {}); malformed/symlink TOML raises BudgetError."""
+    raw, cfg, _ = _read_config_nofollow(path, verb="read")
+    return raw, cfg
 
 
 def effective_limit(cfg: dict[str, Any]) -> tuple[int, bool]:
@@ -155,17 +228,28 @@ def _is_dir(p: Path) -> bool:
 def _doc_bytes(path: Path) -> int | None:
     """Bytes Codex would load from `path` (None: not a regular file, or blank)."""
     try:
-        st = path.stat()  # follows symlinks, like Codex
-    except OSError:
+        raw_path = _validate_path(path, "doc")
+        # Follows symlinks, like Codex, while avoiding FIFO blocking via O_NONBLOCK.
+        fd = os.open(raw_path, os.O_RDONLY | _O_NONBLOCK | _O_CLOEXEC)
+    except (BudgetError, OSError):
         return None
-    if not stat.S_ISREG(st.st_mode):
-        return None
-    if st.st_size > MAX_DOC_READ:
-        return st.st_size
+    fh = None
     try:
-        data = path.read_bytes()
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        if st.st_size > MAX_DOC_READ:
+            return st.st_size
+        fh = os.fdopen(fd, "rb")
+        with fh:
+            data = fh.read(MAX_DOC_READ + 1)
     except OSError:
         return None
+    finally:
+        if fh is None:
+            _close_fd_quiet(fd)
+    if len(data) > MAX_DOC_READ:
+        return len(data)
     return len(data) if data.decode("utf-8", "replace").strip() else None
 
 
@@ -174,11 +258,29 @@ def global_doc(home: Path) -> tuple[Path, int] | None:
     for name in (LOCAL_NAME, DEFAULT_NAME):
         p = home / name
         try:
-            if not p.is_file():
+            raw_path = _validate_path(p, "global doc")
+            # Follows symlinks, like Codex, while avoiding FIFO blocking via O_NONBLOCK.
+            fd = os.open(raw_path, os.O_RDONLY | _O_NONBLOCK | _O_CLOEXEC)
+        except (BudgetError, OSError):
+            continue
+        fh = None
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
                 continue
-            text = p.read_bytes().decode("utf-8", "replace").strip()
+            if st.st_size > MAX_DOC_READ:
+                return p, st.st_size
+            fh = os.fdopen(fd, "rb")
+            with fh:
+                data = fh.read(MAX_DOC_READ + 1)
         except OSError:
             continue
+        finally:
+            if fh is None:
+                _close_fd_quiet(fd)
+        if len(data) > MAX_DOC_READ:
+            return p, len(data)
+        text = data.decode("utf-8", "replace").strip()
         if text:
             return p, len(text.encode("utf-8"))
     return None
@@ -458,6 +560,37 @@ def _parse_session_hit(b: bytes, rel: str, mtime: str) -> dict[str, Any] | None:
     return None
 
 
+def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate JSON key: {k!r}")
+        out[k] = v
+    return out
+
+
+def _reject_non_finite_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant: {token!r}")
+
+
+def _parse_finite_float(token: str) -> float:
+    val = float(token)
+    if not math.isfinite(val):
+        raise ValueError(f"non-finite JSON float: {token!r}")
+    return val
+
+
+def _strict_json_loads(raw: bytes) -> Any:
+    """Parse JSON rejecting duplicate keys, NaN/Infinity, and overflowing floats while keeping parse_int=str."""
+    return json.loads(
+        raw,
+        parse_int=str,
+        parse_float=_parse_finite_float,
+        parse_constant=_reject_non_finite_constant,
+        object_pairs_hook=_no_duplicate_keys,
+    )
+
+
 def scan_sessions(
     home: Path,
     *,
@@ -473,6 +606,7 @@ def scan_sessions(
     does not count). Reads at most `head_bytes` per file, `total_bytes` overall, `max_files` files,
     and stops once `max_seconds` of wall time has elapsed; reports truncation metadata in the result.
     """
+    home = Path(_validate_path(home, "home"))
     root = home / "sessions"
     budget = {
         "max_files": max_files,
@@ -514,19 +648,25 @@ def scan_sessions(
                 stop_reason = "byte_budget"
                 break
             try:
-                fd = os.open(str(path), os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK)
-            except OSError:
+                raw_path = _validate_path(path, "session file")
+                fd = os.open(raw_path, os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC)
+            except (BudgetError, OSError):
                 continue
+            fh = None
             try:
-                with os.fdopen(fd, "rb") as fh:
-                    st = os.fstat(fh.fileno())
-                    if not stat.S_ISREG(st.st_mode):
-                        continue
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                fh = os.fdopen(fd, "rb")
+                with fh:
                     remaining_total = max(0, total_bytes - spent)
                     to_read = min(max(0, head_bytes), remaining_total)
                     blob = fh.read(to_read)
             except OSError:
                 continue
+            finally:
+                if fh is None:
+                    _close_fd_quiet(fd)
             spent += len(blob)
             scanned += 1
             if st.st_size > to_read:
@@ -548,8 +688,8 @@ def scan_sessions(
                 if not (COMBINED_RE.search(line) or TRUNC_RE.search(line) or EXHAUSTED_RE.search(line)):
                     continue
                 try:
-                    rec = json.loads(line, parse_int=str)
-                except ValueError:
+                    rec = _strict_json_loads(line)
+                except (ValueError, OverflowError, RecursionError):
                     continue
                 for s in _string_values(rec):
                     hit = _parse_session_hit(s.encode("utf-8", "replace"), rel, mtime)
@@ -591,7 +731,7 @@ def check(
     clock: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
     """Read-only report. Raises BudgetError on unreadable/malformed config."""
-    home = home or codex_home()
+    home = _resolve_home(home)
     report: dict[str, Any] = {
         "codex_home": str(home), "installed": _is_dir(home), "config": str(config_path(home)),
         "limit": DEFAULT_LIMIT, "key_present": False, "target": FLOOR_TARGET,
@@ -712,75 +852,128 @@ def edit_text(raw: str, new_value: int) -> str:
     return "".join(lines)
 
 
-def _prune_backups(directory: Path) -> None:
+def _prune_backups(directory: Path, *, dir_fd: int | None = None) -> None:
     mine = sorted(p for p in directory.iterdir() if BACKUP_RE.match(p.name))
     for old in mine[:-BACKUP_KEEP]:
         try:
-            old.unlink()
+            if dir_fd is None:
+                old.unlink()
+            else:
+                os.unlink(old.name, dir_fd=dir_fd)
         except OSError:
             pass
 
 
-def _lstat_regular_or_missing(path: Path, label: str = "config") -> os.stat_result | None:
-    """Return lstat for a regular file, None if absent, or raise BudgetError on symlink/non-regular."""
+def _lstat_real_dir(path: Path, label: str = "directory") -> os.stat_result:
+    """Verify `path` is a real (non-symlink) directory via lstat."""
+    raw = _validate_path(path, label)
     try:
-        lst = os.lstat(path)
-    except FileNotFoundError:
-        return None
+        lst = os.lstat(raw)
     except OSError as exc:
-        raise BudgetError(f"cannot stat {label} {path}: {exc.__class__.__name__}") from exc
+        raise BudgetError(f"cannot stat {label} {raw}: {exc.__class__.__name__}") from exc
     if stat.S_ISLNK(lst.st_mode):
-        raise BudgetError(f"refusing to edit symlinked {label}: {path}")
-    if not stat.S_ISREG(lst.st_mode):
-        raise BudgetError(f"refusing to edit non-regular {label}: {path}")
+        raise BudgetError(f"refusing to use symlinked {label}: {raw}")
+    if not stat.S_ISDIR(lst.st_mode):
+        raise BudgetError(f"refusing to use non-directory {label}: {raw}")
     return lst
 
 
-def _read_config_nofollow(path: Path) -> tuple[str, dict[str, Any], int | None]:
-    """Read and parse TOML without following symlinks (F4). Returns (raw, table, file_mode | None)."""
-    if _lstat_regular_or_missing(path, "config") is None:
-        return "", {}, None
+def _lstat_regular_or_missing(
+    path: Path,
+    label: str = "config",
+    *,
+    verb: str = "edit",
+    dir_fd: int | None = None,
+) -> os.stat_result | None:
+    """Return lstat for a regular file, None if absent, or raise BudgetError on symlink/non-regular."""
+    raw = _validate_path(path, label)
+    target = Path(raw).name if dir_fd is not None else raw
+    if dir_fd is not None and (not target or target in (".", "..")):
+        raise BudgetError(f"invalid {label}: bad basename")
     try:
-        fd = os.open(str(path), os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK)
+        lst = os.lstat(target) if dir_fd is None else os.lstat(target, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise BudgetError(f"cannot stat {label} {raw}: {exc.__class__.__name__}") from exc
+    if stat.S_ISLNK(lst.st_mode):
+        raise BudgetError(f"refusing to {verb} symlinked {label}: {raw}")
+    if not stat.S_ISREG(lst.st_mode):
+        raise BudgetError(f"refusing to {verb} non-regular {label}: {raw}")
+    return lst
+
+
+def _read_config_nofollow(
+    path: Path,
+    *,
+    verb: str = "read",
+    dir_fd: int | None = None,
+) -> tuple[str, dict[str, Any], int | None]:
+    """Read and parse TOML without following symlinks (F4). Returns (raw, table, file_mode | None)."""
+    raw_path = _validate_path(path, "config")
+    p = Path(raw_path)
+    if dir_fd is not None and (not p.name or p.name in (".", "..")):
+        raise BudgetError(f"invalid config: bad basename: {raw_path}")
+    if _lstat_regular_or_missing(p, "config", verb=verb, dir_fd=dir_fd) is None:
+        return "", {}, None
+    flags = os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC
+    try:
+        fd = os.open(raw_path, flags) if dir_fd is None else os.open(p.name, flags, dir_fd=dir_fd)
     except FileNotFoundError:
         return "", {}, None
     except OSError as exc:
         if exc.errno == errno.ELOOP:
-            raise BudgetError(f"refusing to edit symlinked config: {path}") from exc
-        raise BudgetError(f"cannot read {path}: {exc.__class__.__name__}") from exc
+            raise BudgetError(f"refusing to {verb} symlinked config: {raw_path}") from exc
+        raise BudgetError(f"cannot read {raw_path}: {exc.__class__.__name__}") from exc
+    fh = None
     try:
-        with os.fdopen(fd, "rb") as fh:
-            fst = os.fstat(fh.fileno())
-            if not stat.S_ISREG(fst.st_mode):
-                raise BudgetError(f"refusing to edit non-regular config: {path}")
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise BudgetError(f"refusing to {verb} non-regular config: {raw_path}")
+        mode = fst.st_mode & 0o777
+        fh = os.fdopen(fd, "rb")
+        with fh:
             raw_bytes = fh.read()
-            mode = fst.st_mode & 0o777
     except BudgetError:
         raise
     except OSError as exc:
-        raise BudgetError(f"cannot read {path}: {exc.__class__.__name__}") from exc
+        raise BudgetError(f"cannot read {raw_path}: {exc.__class__.__name__}") from exc
+    finally:
+        if fh is None:
+            _close_fd_quiet(fd)
     try:
         raw = raw_bytes.decode("utf-8")
     except UnicodeDecodeError as exc:
-        raise BudgetError(f"cannot read {path}: {exc.__class__.__name__}") from exc
+        raise BudgetError(f"cannot read {raw_path}: {exc.__class__.__name__}") from exc
     try:
         return raw, tomllib.loads(raw), mode
-    except tomllib.TOMLDecodeError as exc:
-        raise BudgetError(f"{path} is not valid TOML: {exc}") from exc
+    except (tomllib.TOMLDecodeError, ValueError, RecursionError) as exc:
+        raise BudgetError(f"{raw_path} is not valid TOML: {exc}") from exc
 
 
 def _acquire_lock(path: Path) -> int:
+    raw_path = _validate_path(path, "lock")
+    p = Path(raw_path)
+    _lstat_real_dir(p.parent, "lock directory")
+    flags = os.O_RDWR | os.O_CREAT | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC
     try:
-        fd = os.open(str(path), os.O_RDWR | os.O_CREAT | _O_NOFOLLOW, 0o600)
+        fd = os.open(raw_path, flags, 0o600)
     except OSError as exc:
         if exc.errno == errno.ELOOP:
-            raise BudgetError(f"refusing to lock symlink: {path}") from exc
-        raise BudgetError(f"cannot lock {path}: {exc.strerror}") from exc
+            raise BudgetError(f"refusing to lock symlink: {raw_path}") from exc
+        raise BudgetError(f"cannot lock {raw_path}: {exc.strerror or exc.__class__.__name__}") from exc
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise BudgetError(f"refusing to lock non-regular file: {path}")
+            raise BudgetError(f"refusing to lock non-regular file: {raw_path}")
+        os.fchmod(fd, 0o600)
+    except BudgetError:
+        _close_fd_quiet(fd)
+        raise
+    except OSError as exc:
+        _close_fd_quiet(fd)
+        raise BudgetError(f"cannot lock {raw_path}: {exc.strerror or exc.__class__.__name__}") from exc
     except BaseException:
-        os.close(fd)
+        _close_fd_quiet(fd)
         raise
     deadline = time.monotonic() + LOCK_WAIT_S
     while True:
@@ -789,34 +982,64 @@ def _acquire_lock(path: Path) -> int:
             return fd
         except OSError as exc:
             if exc.errno not in (errno.EAGAIN, errno.EACCES):
-                os.close(fd)
-                raise BudgetError(f"cannot lock {path}: {exc.strerror}") from exc
+                _close_fd_quiet(fd)
+                raise BudgetError(f"cannot lock {raw_path}: {exc.strerror or exc.__class__.__name__}") from exc
             if time.monotonic() >= deadline:
-                os.close(fd)
-                raise BudgetError(f"timed out waiting for the lock {path}") from exc
+                _close_fd_quiet(fd)
+                raise BudgetError(f"timed out waiting for the lock {raw_path}") from exc
             time.sleep(0.1)
+
+
+def _release_lock(fd: int) -> None:
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+    _close_fd_quiet(fd)
 
 
 def fix(home: Path | None = None, *, dry_run: bool = False, target: int | None = None) -> dict[str, Any]:
     """Raise `project_doc_max_bytes` to the target; never lower, never touch another key.
 
-    Refuses a symlinked `config.toml` (fail closed, F4) instead of replacing a symlink with a
-    regular file or writing outside `$CODEX_HOME`. Uses `flock` on `config.toml.ade-lock` to
-    serialize concurrent `fix` runs and commits via atomic `os.replace`. Against a concurrent
-    external editor that does not hold `config.toml.ade-lock`, there is an accepted narrow
-    lost-update window between reading `config.toml` and `os.replace` (F5); the pre-edit backup
-    preserves prior contents and the atomic rename ensures `config.toml` is never half-written.
+    Refuses a symlinked `config.toml` or parent directory (fail closed, F4) instead of replacing
+    a symlink with a regular file or writing outside `$CODEX_HOME`. Uses `flock` on
+    `config.toml.ade-lock` to serialize concurrent `fix` runs and commits via atomic `os.replace`.
+    Against a concurrent external editor that does not hold `config.toml.ade-lock`, there is an
+    accepted narrow lost-update window between reading `config.toml` and `os.replace` (F5); the
+    pre-edit backup preserves prior contents and the atomic rename ensures `config.toml` is never
+    half-written.
     """
-    home = home or codex_home()
-    if not _is_dir(home):
+    if target is not None and (type(target) is not int or target <= 0 or target > MAX_TARGET):
+        raise BudgetError(f"target must be an integer between 1 and {MAX_TARGET}")
+    home = _resolve_home(home)
+    try:
+        hst = os.lstat(home)
+    except FileNotFoundError:
+        return {"action": "skipped", "reason": "no Codex home", "codex_home": str(home)}
+    except OSError as exc:
+        raise BudgetError(f"cannot stat Codex home {home}: {exc.__class__.__name__}") from exc
+    if stat.S_ISLNK(hst.st_mode):
+        raise BudgetError(f"refusing to edit config in symlinked directory: {home}")
+    if not stat.S_ISDIR(hst.st_mode):
         return {"action": "skipped", "reason": "no Codex home", "codex_home": str(home)}
     cfg_path = config_path(home)
-    # Fail closed before taking a lock or touching the directory if config.toml is a symlink (F4).
-    _lstat_regular_or_missing(cfg_path, "config")
-    # A dry run changes nothing, so it takes no lock and leaves no lock file behind.
-    lock_fd = None if dry_run else _acquire_lock(cfg_path.parent / (cfg_path.name + ".ade-lock"))
     try:
-        raw, cfg, orig_mode = _read_config_nofollow(cfg_path)  # malformed/symlink -> BudgetError
+        dir_fd = os.open(str(cfg_path.parent), os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise BudgetError(f"refusing to edit config in symlinked directory: {cfg_path.parent}") from exc
+        raise BudgetError(
+            f"cannot open config directory {cfg_path.parent}: {exc.strerror or exc.__class__.__name__}"
+        ) from exc
+    lock_fd: int | None = None
+    try:
+        if not stat.S_ISDIR(os.fstat(dir_fd).st_mode):
+            raise BudgetError(f"refusing to edit config in non-directory: {cfg_path.parent}")
+        # Fail closed before taking a lock or touching the directory if config.toml is a symlink (F4).
+        _lstat_regular_or_missing(cfg_path, "config", verb="edit", dir_fd=dir_fd)
+        # A dry run changes nothing, so it takes no lock and leaves no lock file behind.
+        lock_fd = None if dry_run else _acquire_lock(cfg_path.parent / (cfg_path.name + ".ade-lock"))
+        raw, cfg, orig_mode = _read_config_nofollow(cfg_path, verb="edit", dir_fd=dir_fd)
         limit, present = effective_limit(cfg)
         if limit == 0:
             return {"action": "noop", "limit": 0, "key_present": present, "reason": "0 disables project docs; left alone"}
@@ -826,7 +1049,7 @@ def fix(home: Path | None = None, *, dry_run: bool = False, target: int | None =
         new_raw = edit_text(raw, wanted)
         try:
             new_cfg = tomllib.loads(new_raw)
-        except tomllib.TOMLDecodeError as exc:
+        except (tomllib.TOMLDecodeError, ValueError, RecursionError) as exc:
             raise BudgetError(f"refusing to write: edited TOML does not parse: {exc}") from exc
         expect = dict(cfg)
         expect[KEY] = wanted
@@ -841,45 +1064,86 @@ def fix(home: Path | None = None, *, dry_run: bool = False, target: int | None =
         if orig_mode is not None:
             stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
             backup = cfg_path.parent / f"config.toml.docbudget-bak-{stamp}"
+            _lstat_regular_or_missing(backup, "backup", verb="write", dir_fd=dir_fd)
             try:
-                bfd = os.open(str(backup), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _O_NOFOLLOW, 0o600)
+                bfd = os.open(
+                    backup.name,
+                    os.O_WRONLY | os.O_CREAT | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC,
+                    0o600,
+                    dir_fd=dir_fd,
+                )
             except OSError as exc:
                 if exc.errno == errno.ELOOP:
                     raise BudgetError(f"refusing to write symlinked backup: {backup}") from exc
-                raise BudgetError(f"cannot write backup {backup}: {exc.strerror}") from exc
-            with os.fdopen(bfd, "wb") as fh:
-                if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                if exc.errno == errno.ENXIO:
+                    raise BudgetError(f"refusing to write non-regular backup: {backup}") from exc
+                raise BudgetError(
+                    f"cannot write backup {backup}: {exc.strerror or exc.__class__.__name__}"
+                ) from exc
+            fh_b = None
+            try:
+                if not stat.S_ISREG(os.fstat(bfd).st_mode):
                     raise BudgetError(f"refusing to write non-regular backup: {backup}")
-                fh.write(raw.encode("utf-8"))
-                fh.flush()
-                os.fsync(fh.fileno())
+                os.fchmod(bfd, 0o600)
+                os.ftruncate(bfd, 0)
+                fh_b = os.fdopen(bfd, "wb")
+                with fh_b:
+                    fh_b.write(raw.encode("utf-8"))
+                    fh_b.flush()
+                    os.fsync(fh_b.fileno())
+            except BudgetError:
+                raise
+            except OSError as exc:
+                raise BudgetError(
+                    f"cannot write backup {backup}: {exc.strerror or exc.__class__.__name__}"
+                ) from exc
+            finally:
+                if fh_b is None:
+                    _close_fd_quiet(bfd)
         fd, tmp = tempfile.mkstemp(prefix=".config.toml.", dir=str(cfg_path.parent))
+        tmp_name = os.path.basename(tmp)
+        fh_t = None
         try:
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(new_raw.encode("utf-8"))
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.chmod(tmp, mode)
-            _, back, _ = _read_config_nofollow(Path(tmp))  # verify the bytes on disk, not in memory
+            try:
+                os.fchmod(fd, mode)
+                fh_t = os.fdopen(fd, "wb")
+                with fh_t:
+                    fh_t.write(new_raw.encode("utf-8"))
+                    fh_t.flush()
+                    os.fsync(fh_t.fileno())
+            finally:
+                if fh_t is None:
+                    _close_fd_quiet(fd)
+            _, back, _ = _read_config_nofollow(Path(tmp), verb="verify", dir_fd=dir_fd)
             if back != expect:
                 raise BudgetError("verification failed on the temp file; nothing replaced")
             # Re-verify target is not a symlink immediately before atomic rename (F4).
             # Accepted narrow lost-update window vs uncoordinated concurrent editors (F5).
-            _lstat_regular_or_missing(cfg_path, "config")
-            os.replace(tmp, cfg_path)
+            _lstat_regular_or_missing(cfg_path, "config", verb="edit", dir_fd=dir_fd)
+            os.replace(tmp_name, cfg_path.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         except BaseException:
             try:
-                os.unlink(tmp)
+                os.unlink(tmp_name, dir_fd=dir_fd)
             except OSError:
-                pass
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
             raise
+        try:
+            os.fsync(dir_fd)
+        except OSError as exc:
+            raise BudgetError(
+                f"cannot sync config directory {cfg_path.parent}: {exc.strerror or exc.__class__.__name__}"
+            ) from exc
         if backup is not None:
             result["backup"] = str(backup)
-            _prune_backups(cfg_path.parent)
+            _prune_backups(cfg_path.parent, dir_fd=dir_fd)
         return result
     finally:
         if lock_fd is not None:
-            os.close(lock_fd)
+            _release_lock(lock_fd)
+        _close_fd_quiet(dir_fd)
 
 
 # --------------------------------------------------------------------------- CLI
@@ -900,16 +1164,29 @@ def main(argv: list[str] | None = None) -> int:
     pf = sub.add_parser("fix", help="raise-only atomic edit of the one key")
     pf.add_argument("--dry-run", action="store_true")
     pf.add_argument("--json", action="store_true")
-    args = ap.parse_args(argv)
     try:
+        raw_args = sys.argv[1:] if argv is None else argv
+        if any(_has_unsafe_path_chars(a) for a in raw_args):
+            raise BudgetError("invalid argument: contains control or bidi characters")
+        args = ap.parse_args(argv)
         if args.cmd == "check":
             report = check(scan=not args.no_sessions)
-            print(json.dumps(report, indent=2, sort_keys=True) if args.json else format_text(report))
+            print(
+                json.dumps(report, indent=2, sort_keys=True, allow_nan=False)
+                if args.json
+                else format_text(report)
+            )
             return exit_code(report)
         result = fix(dry_run=args.dry_run)
-        print(json.dumps(result, sort_keys=True) if args.json else
-              " ".join(f"{k}={v}" for k, v in result.items()))
+        print(
+            json.dumps(result, sort_keys=True, allow_nan=False)
+            if args.json
+            else " ".join(f"{k}={v}" for k, v in result.items())
+        )
         return 0
-    except BudgetError as exc:
-        print(f"ade-codex-doc-budget: {exc}", file=sys.stderr)
+    except KeyboardInterrupt:
+        return 130
+    except (BudgetError, OSError, ValueError, OverflowError, RecursionError) as exc:
+        msg = _sanitize_text(str(exc)) or exc.__class__.__name__
+        print(f"ade-codex-doc-budget: {msg}", file=sys.stderr)
         return 2

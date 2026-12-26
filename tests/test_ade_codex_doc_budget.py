@@ -700,3 +700,282 @@ def test_instruction_lint_size_warning(tmp_path: Path) -> None:
     out = run()
     sizes = [f for f in out["findings"] if f["check"] == "size"]
     assert len(sizes) == 1 and sizes[0]["severity"] == "warn" and out["summary"]["error"] == 0
+
+
+# --- hardening guards -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "bad_home",
+    [
+        None,
+        "",
+        "   ",
+        " /example/h",
+        "/example/h ",
+        "relative/home",
+        "/example/h\x00x",
+        "/example/h\x1bx",
+        "/example/h\nx",
+        "/example/h\u202ex",
+        "/example/h\u200bx",
+        "/example/h\u2028x",
+        "/example/h\u2029x",
+    ],
+)
+def test_safe_home_and_codex_home_reject_bad_home_without_pwd_fallback(
+    monkeypatch: pytest.MonkeyPatch, bad_home: str | None,
+) -> None:
+    import pwd
+
+    def _forbid_pwd(*args: object, **kwargs: object) -> object:
+        raise AssertionError("pwd fallback must not be called")
+
+    monkeypatch.setattr(pwd, "getpwuid", _forbid_pwd)
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    if bad_home is not None and "\x00" in bad_home:
+        with pytest.raises(b.BudgetError):
+            b._safe_home({"HOME": bad_home})
+        with pytest.raises(b.BudgetError):
+            b.codex_home({"HOME": bad_home})
+        return
+    if bad_home is None:
+        monkeypatch.delenv("HOME", raising=False)
+    else:
+        monkeypatch.setenv("HOME", bad_home)
+
+    with pytest.raises(b.BudgetError):
+        b._safe_home()
+    with pytest.raises(b.BudgetError):
+        b.codex_home()
+
+
+@pytest.mark.parametrize(
+    "bad_codex_home",
+    [
+        "   ",
+        " /example/c",
+        "/example/c ",
+        "/example/c\x00x",
+        "/example/c\x1bx",
+        "/example/c\u202ex",
+        "/example/c\u2028x",
+        "~nonexistentuser/.codex",
+    ],
+)
+def test_codex_home_rejects_bad_paths_and_invalid_tilde(
+    tmp_path: Path, bad_codex_home: str,
+) -> None:
+    with pytest.raises(b.BudgetError):
+        b.codex_home({"HOME": str(tmp_path), "CODEX_HOME": bad_codex_home})
+
+
+def test_codex_home_tilde_expansion_uses_safe_home_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import pwd
+
+    monkeypatch.setattr(pwd, "getpwuid", lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("pwd called")))
+    assert b.codex_home({"HOME": str(tmp_path), "CODEX_HOME": "~/.codex"}) == tmp_path / ".codex"
+    assert b.codex_home({"HOME": str(tmp_path), "CODEX_HOME": "~//etc"}) == tmp_path / "etc"
+    with pytest.raises(b.BudgetError):
+        b.codex_home({"CODEX_HOME": "~/.codex"})
+
+
+def test_fix_and_acquire_lock_refuse_symlinked_and_nondir_parent(tmp_path: Path) -> None:
+    real = tmp_path / "real"
+    real.mkdir()
+    (real / "config.toml").write_text('model = "x"\n')
+    sym = tmp_path / "sym"
+    sym.symlink_to(real)
+
+    with pytest.raises(b.BudgetError, match="symlink"):
+        b.fix(sym)
+    with pytest.raises(b.BudgetError, match="symlink"):
+        b.fix(sym, dry_run=True)
+    assert (real / "config.toml").read_text() == 'model = "x"\n'
+    assert not list(real.glob("config.toml.*"))
+
+    with pytest.raises(b.BudgetError, match="symlink"):
+        b._acquire_lock(sym / "config.toml.ade-lock")
+
+    not_dir = tmp_path / "file"
+    not_dir.write_text("x")
+    with pytest.raises(b.BudgetError, match="non-directory"):
+        b._acquire_lock(not_dir / "config.toml.ade-lock")
+
+
+def test_lockfile_fifo_refusal_and_0600_mode(tmp_path: Path) -> None:
+    home = _fix_home(tmp_path, 'model = "x"\n')
+    lock = home / "config.toml.ade-lock"
+    os.mkfifo(lock)
+    with pytest.raises(b.BudgetError, match="non-regular"):
+        b._acquire_lock(lock)
+    lock.unlink()
+
+    lock.write_text("")
+    os.chmod(lock, 0o644)
+    fd = b._acquire_lock(lock)
+    try:
+        assert oct(os.fstat(fd).st_mode & 0o777) == "0o600"
+    finally:
+        b._release_lock(fd)
+
+
+def test_backup_refuses_symlink_and_fifo_and_enforces_0600(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import datetime, timezone
+
+    class _FixedClock:
+        @staticmethod
+        def now(tz):  # noqa: ANN001
+            return datetime(2026, 12, 20, 12, 0, 0, tzinfo=timezone.utc)
+
+    monkeypatch.setattr(b, "datetime", _FixedClock)
+    stamp = "20261220T120000Z"
+
+    # Symlink backup refused without touching target or config.toml
+    home1 = _fix_home(tmp_path, 'model = "x"\n')
+    decoy = tmp_path / "decoy.bak"
+    decoy.write_text("keep")
+    (home1 / f"config.toml.docbudget-bak-{stamp}").symlink_to(decoy)
+    with pytest.raises(b.BudgetError, match="symlink"):
+        b.fix(home1)
+    assert decoy.read_text() == "keep"
+    assert (home1 / "config.toml").read_text() == 'model = "x"\n'
+
+    # FIFO backup refused without blocking or mutating config.toml
+    home2 = tmp_path / "codex2"
+    home2.mkdir()
+    (home2 / "config.toml").write_text('model = "x"\n')
+    os.mkfifo(home2 / f"config.toml.docbudget-bak-{stamp}")
+    with pytest.raises(b.BudgetError, match="non-regular"):
+        b.fix(home2)
+    assert (home2 / "config.toml").read_text() == 'model = "x"\n'
+
+    # Pre-existing permissive regular backup tightened to 0o600
+    home3 = tmp_path / "codex3"
+    home3.mkdir()
+    (home3 / "config.toml").write_text('model = "x"\n')
+    bak3 = home3 / f"config.toml.docbudget-bak-{stamp}"
+    bak3.write_text("old")
+    os.chmod(bak3, 0o644)
+    res = b.fix(home3)
+    assert res["action"] == "raised"
+    assert oct(bak3.stat().st_mode & 0o777) == "0o600"
+    assert bak3.read_text() == 'model = "x"\n'
+
+
+def test_fdopen_failure_closes_fd_without_leak(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home = _fix_home(tmp_path, 'model = "x"\n')
+    closed: list[int] = []
+    real_close = os.close
+
+    def _track_close(fd: int) -> None:
+        closed.append(fd)
+        real_close(fd)
+
+    def _boom_fdopen(_fd: int, _mode: str) -> object:
+        raise OSError("fdopen failed")
+
+    monkeypatch.setattr(os, "close", _track_close)
+    monkeypatch.setattr(os, "fdopen", _boom_fdopen)
+    with pytest.raises(b.BudgetError):
+        b._read_config_nofollow(home / "config.toml")
+    assert len(closed) == 1
+
+
+def test_read_config_and_fix_handle_tomllib_recursion_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_loads = b.tomllib.loads
+    home = _fix_home(tmp_path, 'model = "x"\n')
+    monkeypatch.setattr(
+        b.tomllib,
+        "loads",
+        lambda _s: (_ for _ in ()).throw(RecursionError("deep")),
+    )
+    with pytest.raises(b.BudgetError, match="not valid TOML"):
+        b.read_config(home / "config.toml")
+    with pytest.raises(b.BudgetError, match="not valid TOML"):
+        b._read_config_nofollow(home / "config.toml")
+
+    # RecursionError during fix()'s post-edit tomllib.loads check
+    calls = {"n": 0}
+
+    def _second_recurses(raw: str) -> dict:
+        calls["n"] += 1
+        if calls["n"] >= 2:
+            raise RecursionError("edit deep")
+        return real_loads(raw)
+
+    monkeypatch.setattr(b.tomllib, "loads", _second_recurses)
+    with pytest.raises(b.BudgetError, match="edited TOML does not parse"):
+        b.fix(home, target=262144)
+
+
+def test_scan_sessions_rejects_non_finite_duplicate_and_recursive_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home = _fix_home(tmp_path, "")
+    warn = (
+        "Combined user instructions use 40000 bytes, above the 32768-byte "
+        "`project_doc_max_bytes` setting."
+    )
+    d = home / "sessions" / "2026" / "12" / "20"
+    d.mkdir(parents=True)
+    lines = [
+        f'{{"x": NaN, "message": {json.dumps(warn)}}}',
+        f'{{"x": Infinity, "message": {json.dumps(warn)}}}',
+        f'{{"x": 1e999, "message": {json.dumps(warn)}}}',
+        f'{{"a": 1, "a": 2, "message": {json.dumps(warn)}}}',
+        f'{{"ok": true, "message": {json.dumps(warn)}}}',
+    ]
+    (d / "rollout-strict.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    out = b.scan_sessions(home)
+    assert len(out["hits"]) == 1
+    assert out["hits"][0]["bytes"] == 40000
+
+    # RecursionError in json.loads is skipped cleanly rather than crashing scan_sessions
+    monkeypatch.setattr(
+        b.json,
+        "loads",
+        lambda *_a, **_k: (_ for _ in ()).throw(RecursionError("nested")),
+    )
+    out2 = b.scan_sessions(home)
+    assert out2["hits"] == []
+
+
+@pytest.mark.parametrize("bad_target", [True, False, 0, -1, b.MAX_TARGET + 1, 10**50, 1.5, "1000"])
+def test_fix_rejects_invalid_target(tmp_path: Path, bad_target: object) -> None:
+    home = _fix_home(tmp_path, 'model = "x"\n')
+    with pytest.raises(b.BudgetError, match="target"):
+        b.fix(home, target=bad_target)  # type: ignore[arg-type]
+    assert (home / "config.toml").read_text() == 'model = "x"\n'
+
+
+def test_cli_main_keyboard_interrupt_allow_nan_and_sanitized_stderr(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(b, "check", lambda **_k: (_ for _ in ()).throw(KeyboardInterrupt()))
+    assert b.main(["check"]) == 130
+
+    monkeypatch.setattr(b, "check", lambda **_k: {"status": "ok", "bad": float("nan")})
+    assert b.main(["check", "--json"]) == 2
+    assert capsys.readouterr().err.startswith("ade-codex-doc-budget:")
+
+    monkeypatch.setattr(
+        b,
+        "check",
+        lambda **_k: (_ for _ in ()).throw(b.BudgetError("boom\x1b[31m\u202e\nend")),
+    )
+    assert b.main(["check"]) == 2
+    err = capsys.readouterr().err
+    assert "\x1b" not in err and "\u202e" not in err and "boom[31mend" in err
+
+    assert b.main(["check\u202e"]) == 2
+    assert "\u202e" not in capsys.readouterr().err
+
