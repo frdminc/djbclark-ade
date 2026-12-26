@@ -1,0 +1,3 @@
+### Security
+
+- `agents/claude/modify_merge.py`: harden file and stdin I/O (`O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` parent traversal, `O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` bounded regular-file reads requiring `S_ISREG` and `st_nlink == 1`, bounded UTF-8 stdin reads, atomic `mkstemp` + `fchmod(0o600)` + `fsync` + anchored `os.replace` + dir `fsync` ignoring only `EINVAL`/`EROFS`/`EBADF`/`ENOTSUP`/`EOPNOTSUPP`), strict iterative O(N) JSON pre-parse and tree validation, exact-type/control-character/`HOME` validation with live-home refusal, and a linear-time idempotent diagnostic sanitizer wired into CLI and argparse stderr output (#1886)
