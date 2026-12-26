@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import runpy
 import sys
+from types import MappingProxyType
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
@@ -14,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bin"))
 import ade_lead_of as lead_of
 import ade_lead_succession as succession
 import ade_send_guard as send_guard
-from ade_paseo_client import AgentNotFoundError, WsClient
+from ade_paseo_client import AgentNotFoundError, DaemonError, WsClient
 from ade_paseo_fleet import AmbiguousAgentError, Fleet
 from ade_send_guard import guard_registered, send_registered
 
@@ -335,3 +336,350 @@ def test_fleet_host_name_reads_directory_metadata_for_self_and_peers():
         assert view.host_name("srv_unknown") is None
 
 
+@pytest.mark.parametrize(
+    "server_info",
+    [
+        None,
+        "bad",
+        [],
+        {},
+        {"serverId": ""},
+        {"serverId": "   "},
+        {"serverId": " srv_local"},
+        {"serverId": "srv_local "},
+        {"serverId": "srv\nlocal"},
+        {"serverId": "srv\x1blocal"},
+        {"serverId": "srv\x7flocal"},
+        {"serverId": "srv\x85local"},
+        {"serverId": "srv\x9flocal"},
+        {"serverId": ["srv_local"]},
+        {"serverId": 123},
+    ],
+)
+def test_enter_rejects_malformed_server_info(server_info):
+    root = host(LOCAL, {SENDER: agent(SENDER)})
+    root.server_info = server_info
+    root.host_directory.return_value = {"self": {"serverId": LOCAL}, "hosts": []}
+    with pytest.raises(DaemonError, match="identity mismatch"):
+        Fleet(Mock(websocket=Mock(return_value=root))).__enter__()
+    root.close.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "directory",
+    [
+        None,
+        "bad",
+        [],
+        {"hosts": []},
+        {"self": None, "hosts": []},
+        {"self": "bad", "hosts": []},
+        {"self": [], "hosts": []},
+        {"self": {}, "hosts": []},
+        {"self": {"serverId": REMOTE}, "hosts": []},
+    ],
+)
+def test_enter_rejects_malformed_host_directory_identity(directory):
+    root = host(LOCAL, {SENDER: agent(SENDER)})
+    root.host_directory.return_value = directory
+    with pytest.raises(DaemonError, match="identity mismatch"):
+        Fleet(Mock(websocket=Mock(return_value=root))).__enter__()
+    root.close.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "directory",
+    [
+        {"self": {"serverId": LOCAL}},
+        {"self": {"serverId": LOCAL}, "hosts": None},
+        {"self": {"serverId": LOCAL}, "hosts": "hosts"},
+        {"self": {"serverId": LOCAL}, "hosts": b"hosts"},
+        {"self": {"serverId": LOCAL}, "hosts": bytearray(b"hosts")},
+        {"self": {"serverId": LOCAL}, "hosts": memoryview(b"hosts")},
+        {"self": {"serverId": LOCAL}, "hosts": {}},
+    ],
+)
+def test_enter_rejects_invalid_hosts_payload(directory):
+    root = host(LOCAL, {SENDER: agent(SENDER)})
+    root.host_directory.return_value = directory
+    with pytest.raises(DaemonError, match="hosts payload is invalid"):
+        Fleet(Mock(websocket=Mock(return_value=root))).__enter__()
+    root.close.assert_called_once()
+
+
+def test_enter_filters_invalid_host_rows_and_copies_mappings():
+    root = host(LOCAL, {SENDER: agent(SENDER)})
+    mutable_remote = {"serverId": REMOTE, "enabled": True, "status": "online", "name": "peer"}
+    root.host_directory.return_value = {
+        "self": MappingProxyType({"serverId": LOCAL, "name": "local-box"}),
+        "hosts": [
+            None,
+            "bad",
+            123,
+            {"serverId": "srv_disabled", "enabled": False},
+            {"serverId": "srv_truthy", "enabled": 1},
+            {"serverId": "srv\nctrl", "enabled": True},
+            {"serverId": " srv_pad ", "enabled": True},
+            {"serverId": "srv\x7fdel", "enabled": True},
+            {"serverId": "srv\x80c1", "enabled": True},
+            {"serverId": ["unhashable"], "enabled": True},
+            {"serverId": LOCAL, "enabled": True},
+            mutable_remote,
+        ],
+    }
+    with Fleet(Mock(websocket=Mock(return_value=root))) as view:
+        mutable_remote["status"] = "offline"
+        assert list(view.hosts) == [REMOTE]
+        assert type(view.hosts[REMOTE]) is dict
+        assert view.hosts[REMOTE]["status"] == "online"
+        assert type(view.self_host) is dict
+
+
+def test_enter_preserves_original_error_when_close_raises_oserror():
+    root = host(LOCAL, {SENDER: agent(SENDER)})
+    root.host_directory.side_effect = RuntimeError("directory boom")
+    root.close.side_effect = OSError("close failed")
+    with pytest.raises(RuntimeError, match="directory boom"):
+        Fleet(Mock(websocket=Mock(return_value=root))).__enter__()
+    root.close.assert_called_once()
+
+    root2 = host(LOCAL, {SENDER: agent(SENDER)})
+    root2.server_info = None
+    root2.close.side_effect = OSError("close failed")
+    with pytest.raises(DaemonError, match="identity mismatch"):
+        Fleet(Mock(websocket=Mock(return_value=root2))).__enter__()
+    root2.close.assert_called_once()
+
+
+def test_enter_leaves_fleet_uninitialized_when_raw_hosts_iteration_fails():
+    def failing_hosts():
+        yield {"serverId": REMOTE, "enabled": True, "status": "online"}
+        raise RuntimeError("mid-iter boom")
+
+    root = host(LOCAL, {SENDER: agent(SENDER)})
+    root.host_directory.return_value = {
+        "self": {"serverId": LOCAL, "name": "local"},
+        "hosts": failing_hosts(),
+    }
+    view = Fleet(Mock(websocket=Mock(return_value=root)))
+    with pytest.raises(RuntimeError, match="mid-iter boom"):
+        view.__enter__()
+    root.close.assert_called_once()
+    assert view.local_server is None
+    assert view.self_host == {}
+    assert view.hosts == {}
+    assert view.unavailable == set()
+    with pytest.raises(DaemonError, match="not an enabled registered host"):
+        with view.connect(LOCAL):
+            pass
+    with pytest.raises(DaemonError, match="not initialized"):
+        view.get(SENDER)
+
+
+@pytest.mark.parametrize("bad_server", [None, 123, "", "srv\nlocal", "srv\x7f", "srv\x85", ["srv"]])
+def test_host_name_rejects_invalid_server_id(fleet, bad_server):
+    view, _, _, _ = fleet
+    assert view.host_name(bad_server) is None
+
+
+def test_host_name_handles_non_mapping_and_mapping_proxy_metadata(fleet):
+    view, _, _, _ = fleet
+    view.self_host = "bad"
+    view.root.server_info = ["bad"]
+    assert view.host_name(LOCAL) is None
+    view.hosts[REMOTE] = "bad"
+    assert view.host_name(REMOTE) is None
+    view.self_host = MappingProxyType({"name": "alpha"})
+    assert view.host_name(LOCAL) == "alpha"
+
+
+@pytest.mark.parametrize(
+    "bad_server",
+    [None, 123, "", "   ", " srv_remote", "srv\nremote", "srv\x7f", "srv\x9f", ["unhashable"], {}],
+)
+def test_connect_rejects_invalid_or_unhashable_server(fleet, bad_server):
+    view, _, _, _ = fleet
+    with pytest.raises(DaemonError, match="not an enabled registered host"):
+        with view.connect(bad_server):
+            pass
+
+
+@pytest.mark.parametrize("bad_info", [None, [], "bad", {}, {"serverId": LOCAL}])
+def test_connect_rejects_malformed_or_mismatched_routed_server_info(fleet, bad_info):
+    view, _, _, peer = fleet
+    peer.server_info = bad_info
+    with pytest.raises(DaemonError, match="different server identity"):
+        with view.connect(REMOTE):
+            pass
+
+
+def test_uninitialized_fleet_rejects_connect_get_and_collect():
+    root = host(LOCAL, {SENDER: agent(SENDER)})
+    view = Fleet(Mock(websocket=Mock(return_value=root)))
+    with pytest.raises(DaemonError, match="not an enabled registered host"):
+        with view.connect(LOCAL):
+            pass
+    with pytest.raises(DaemonError, match="not initialized"):
+        view.get(SENDER)
+    with pytest.raises(DaemonError, match="not initialized"):
+        view._collect(lambda ws: [])
+
+
+@pytest.mark.parametrize("bad_id", [None, 123, [SENDER], {}, SENDER.upper(), "not-a-uuid"])
+def test_get_rejects_non_str_or_invalid_agent_id(fleet, bad_id):
+    view, _, _, _ = fleet
+    with pytest.raises(LookupError, match="full lowercase agent UUID"):
+        view.get(bad_id)
+
+
+@pytest.mark.parametrize("bad_server", [[], {}, 123, " srv_remote", "srv\nremote", "srv\x80", False])
+def test_get_rejects_invalid_or_unhashable_server(fleet, bad_server):
+    view, _, _, _ = fleet
+    with pytest.raises(DaemonError, match="not an enabled registered host"):
+        view.get(SENDER, server=bad_server)
+
+
+def test_get_empty_string_server_scans_all_hosts(fleet):
+    view, _, remote, _ = fleet
+    remote[NEW] = agent(NEW)
+    assert view.get(NEW, server="")["serverId"] == REMOTE
+
+
+@pytest.mark.parametrize("payload", [None, [], "bad", 123])
+def test_get_treats_non_mapping_fetch_agent_payload_as_unavailable(fleet, payload):
+    view, _, _, peer = fleet
+    peer.fetch_agent.side_effect = None
+    peer.fetch_agent.return_value = payload
+    with pytest.raises(DaemonError, match="unreachable"):
+        view.get(NEW, server=REMOTE)
+    assert REMOTE in view.unavailable
+
+
+@pytest.mark.parametrize("bad_labels", [None, "bad", ["a"], 123])
+def test_inspect_normalizes_non_mapping_labels(fleet, bad_labels):
+    view, local, _, _ = fleet
+    row = agent(NEW)
+    row["labels"] = bad_labels
+    local[NEW] = row
+    assert view.inspect(NEW)["Labels"] == {}
+
+
+def test_inspect_copies_mapping_labels(fleet):
+    view, local, _, _ = fleet
+    local[NEW] = MappingProxyType({**agent(NEW), "labels": MappingProxyType({"ade.repo": "demo"})})
+    info = view.inspect(NEW)
+    assert info["Labels"] == {"ade.repo": "demo"}
+    assert type(info["Labels"]) is dict
+
+
+@pytest.mark.parametrize("bad_batch", [None, "abc", b"abc", bytearray(b"abc"), memoryview(b"abc"), {}])
+def test_collect_marks_invalid_batch_unavailable(fleet, bad_batch):
+    view, _, _, peer = fleet
+    peer.fetch_agents.side_effect = None
+    peer.fetch_agents.return_value = bad_batch
+    rows = view.agents()
+    assert REMOTE in view.unavailable
+    assert [row["id"] for row in rows] == [SENDER]
+
+
+def test_collect_skips_non_mapping_rows_for_agents_and_workspaces(fleet):
+    view, _, _, peer = fleet
+    peer.fetch_agents.side_effect = None
+    peer.fetch_agents.return_value = [None, "bad", 42, agent(NEW)]
+    peer.fetch_workspaces.return_value = [None, "bad", {"id": "wks_ok"}]
+    agents = view.agents()
+    workspaces = view.workspaces()
+    assert REMOTE not in view.unavailable
+    assert [(row["id"], row["serverId"]) for row in agents] == [(SENDER, LOCAL), (NEW, REMOTE)]
+    assert [row["workspaceId"] for row in workspaces] == ["wks_project", "wks_ok"]
+
+
+@pytest.mark.parametrize(
+    ("peer_arg", "peer_server_arg", "msg_arg"),
+    [
+        (None, REMOTE, "msg"),
+        (123, REMOTE, "msg"),
+        ("", REMOTE, "msg"),
+        ("peer\nline", REMOTE, "msg"),
+        (OLD, None, "msg"),
+        (OLD, "", "msg"),
+        (OLD, "srv\x7f", "msg"),
+        (OLD, REMOTE, None),
+        (OLD, REMOTE, 123),
+        (OLD, REMOTE, ""),
+        (OLD, REMOTE, "msg\nforged"),
+        (OLD, REMOTE, "msg\r\nack"),
+        (OLD, REMOTE, "msg\x85"),
+    ],
+)
+def test_received_ack_rejects_invalid_or_control_char_arguments(fleet, peer_arg, peer_server_arg, msg_arg):
+    view, _, _, _ = fleet
+    assert view.received_ack(sender=SENDER, peer=peer_arg, peer_server=peer_server_arg, message_id=msg_arg) is False
+    view.root.fetch_agent_timeline.assert_not_called()
+
+
+def test_received_ack_still_validates_sender(fleet):
+    view, _, _, _ = fleet
+    with pytest.raises(LookupError, match="full lowercase agent UUID"):
+        view.received_ack(sender=None, peer=OLD, peer_server=REMOTE, message_id="msg")
+
+
+@pytest.mark.parametrize(
+    "page",
+    [
+        None,
+        [],
+        "bad",
+        {},
+        {"entries": None},
+        {"entries": "str"},
+        {"entries": b"bytes"},
+        {"entries": bytearray(b"bytes")},
+        {"entries": memoryview(b"bytes")},
+        {"entries": {}},
+        {
+            "entries": [
+                None,
+                "bad",
+                {"item": None},
+                {"item": "bad"},
+                {"item": {"agentMessage": None}},
+                {"item": {"agentMessage": []}},
+                {"item": {"agentMessage": {"event": "message", "sender": None, "text": f"ack {SENDER} msg"}}},
+                {
+                    "item": {
+                        "agentMessage": {
+                            "event": "message",
+                            "sender": {"id": OLD, "serverId": REMOTE},
+                            "text": [f"ack {SENDER} msg"],
+                        }
+                    }
+                },
+            ]
+        },
+    ],
+)
+def test_received_ack_handles_malformed_timeline_payloads(fleet, page):
+    view, _, _, _ = fleet
+    view.root.fetch_agent_timeline.return_value = page
+    assert view.received_ack(sender=SENDER, peer=OLD, peer_server=REMOTE, message_id="msg") is False
+
+
+def test_received_ack_matches_valid_entry_after_malformed_entries(fleet):
+    view, _, _, _ = fleet
+    view.root.fetch_agent_timeline.return_value = {
+        "entries": [
+            None,
+            {"item": {"agentMessage": {"event": "message", "sender": {"id": OLD, "serverId": REMOTE}, "text": 123}}},
+            {
+                "item": {
+                    "agentMessage": {
+                        "event": "message",
+                        "sender": {"id": OLD, "serverId": REMOTE},
+                        "text": f"ack {SENDER} msg",
+                    }
+                }
+            },
+        ]
+    }
+    assert view.received_ack(sender=SENDER, peer=OLD, peer_server=REMOTE, message_id="msg") is True
