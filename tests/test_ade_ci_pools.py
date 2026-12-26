@@ -603,3 +603,700 @@ def test_opt_in_schedule_matches_config():
         plist = plistlib.loads((ROOT / job_spec["plist"]).read_bytes())
         assert plist["StartInterval"] == cadence
         assert plist["ProgramArguments"][-len(args):] == args
+
+
+# ---------------------------------------------------------------------------
+# Hardening tests (JSON, I/O & locks, macOS aliases, env, subprocess, HTTP,
+# regexes, strict types, sanitizer probes & 50k timings)
+# ---------------------------------------------------------------------------
+
+
+def _join(*parts: str) -> str:
+    return "".join(parts)
+
+
+class _StrSub(str):
+    pass
+
+
+class _IntSub(int):
+    pass
+
+
+class _FloatSub(float):
+    pass
+
+
+def _make_50k(unit: str) -> str:
+    return (unit * ((50_000 // len(unit)) + 1))[:50_000]
+
+
+def test_json_preparse_gate_blocks_bombs_with_zero_loads(monkeypatch):
+    calls = 0
+    real_loads = pools.json.loads
+
+    def spy(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return real_loads(*args, **kwargs)
+
+    monkeypatch.setattr(pools.json, "loads", spy)
+
+    bad_payloads = [
+        "[" * 50_000 + "]" * 50_000,
+        "{" * 50_000,
+        '{"a":' * 50_000,
+        "[" * 200 + "]" * 200,
+        "1" * 4301,
+        "0." + "1" * 4300,
+        '"\\ud800"',
+        '"\\udc00"',
+        '"\\ud800\\u0041"',
+        '"\ud800"',
+        '"\\x41"',
+        '"' + "\\n" * 100_001 + '"',
+        "NaN",
+        "Infinity",
+        "-Infinity",
+        "[1,]",
+        '{"a": 1,}',
+        _StrSub('{"a": 1}'),
+    ]
+    for payload in bad_payloads:
+        with pytest.raises(ValueError):
+            pools._parse_json(payload)
+    with pytest.raises(ValueError):
+        pools._parse_json("[" + "1," * 10 + "1]", max_nodes=5)
+    with pytest.raises(ValueError):
+        pools._parse_json('{"k": "' + "a" * 64 + '"}', max_chars=32)
+    assert calls == 0
+
+
+def test_json_strict_hooks_and_valid_cases():
+    assert pools._parse_json('"\\ud83d\\ude00"') == "😀"
+    assert isinstance(pools._parse_json("[" * 64 + "]" * 64), list)
+    assert pools._parse_json("1" * 4300) == int("1" * 4300)
+    with pytest.raises(ValueError, match="duplicate"):
+        pools._parse_json('{"a": 1, "a": 2}')
+    with pytest.raises(ValueError, match="duplicate"):
+        pools._parse_json('{"\\u0061": 1, "a": 2}')
+    with pytest.raises(ValueError, match="non-finite"):
+        pools._parse_json("1e400")
+    with pytest.raises(ValueError, match="constant"):
+        pools._reject_json_constant("NaN")
+    with pytest.raises(ValueError, match="digit limit"):
+        pools._parse_json_int("9" * 4301)
+
+
+def test_json_sites_use_preparse_and_strict_newline_splitting(tmp_path, monkeypatch):
+    calls = 0
+    real_loads = pools.json.loads
+
+    def spy(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return real_loads(*args, **kwargs)
+
+    monkeypatch.setattr(pools.json, "loads", spy)
+
+    bomb = "[" * 200 + "]" * 200
+    bomb_json = tmp_path / "bomb.json"
+    bomb_json.write_text(bomb, encoding="utf-8")
+    with pytest.raises(ValueError):
+        pools.load_json(bomb_json, {})
+
+    bomb_jsonl = tmp_path / "bomb.jsonl"
+    bomb_jsonl.write_text(bomb + "\n", encoding="utf-8")
+    with pytest.raises(ValueError):
+        pools.read_rows(bomb_jsonl)
+
+    gh = pools.GitHub(5, 0)
+    monkeypatch.setattr(
+        pools, "run", lambda argv, **kw: subprocess.CompletedProcess(argv, 0, bomb, "")
+    )
+    with pytest.raises(ValueError):
+        gh.request("rate_limit")
+    assert calls == 0
+
+    rows_path = tmp_path / "rows.jsonl"
+    rows_path.write_text('{"k":"a\u2028b"}\n{"k":"c\x85d"}\n{"partial":', encoding="utf-8")
+    assert pools.read_rows(rows_path) == [{"k": "a\u2028b"}, {"k": "c\x85d"}]
+
+
+def test_io_locking_atomic_writes_and_symlink_guards(tmp_path, monkeypatch):
+    state = tmp_path / "state"
+    state.mkdir()
+
+    # Symlink file rejected by load_json, read_rows, atomic_lines, append_rows, lock.
+    target = tmp_path / "real.json"
+    target.write_text("{}", encoding="utf-8")
+    link = state / "link.json"
+    link.symlink_to(target)
+    with pytest.raises(OSError):
+        pools.load_json(link, {})
+    with pytest.raises(OSError):
+        pools.read_rows(link)
+    with pytest.raises(OSError):
+        pools.atomic_lines(link, [{"a": 1}])
+    with pytest.raises(OSError):
+        pools.append_rows(link, [{"a": 1}])
+    with pytest.raises(OSError):
+        with pools.lock(state, "link.json"):
+            pass
+
+    # Symlink directory rejected.
+    sym_dir = tmp_path / "symdir"
+    sym_dir.symlink_to(state)
+    with pytest.raises(OSError):
+        pools._open_dir_walk(sym_dir)
+    with pytest.raises(OSError):
+        pools._open_dir_walk(state / ".." / "state")
+
+    # FIFO rejected on read, append, and lock.
+    fifo = state / "pipe"
+    os.mkfifo(fifo)
+    with pytest.raises(OSError):
+        pools._read_file_text_nofollow(fifo)
+    with pytest.raises(OSError):
+        pools.append_rows(fifo, [{"a": 1}])
+    with pytest.raises(OSError):
+        with pools.lock(state, "pipe"):
+            pass
+
+    # Atomic write orders fchmod(0o600) before fsync(fd) and tolerates specific dir fsync errnos.
+    events = []
+    real_fchmod = pools.os.fchmod
+    real_fsync = pools.os.fsync
+
+    def track_fchmod(fd, mode):
+        events.append(("fchmod", mode))
+        return real_fchmod(fd, mode)
+
+    def track_fsync(fd):
+        events.append(("fsync", fd))
+        return real_fsync(fd)
+
+    monkeypatch.setattr(pools.os, "fchmod", track_fchmod)
+    monkeypatch.setattr(pools.os, "fsync", track_fsync)
+    out_file = state / "cursor.json"
+    pools.atomic_lines(out_file, [{"ok": True}])
+    assert out_file.stat().st_mode & 0o777 == 0o600
+    fchmod_idx = next(i for i, e in enumerate(events) if e[0] == "fchmod")
+    first_fsync_idx = next(i for i, e in enumerate(events) if e[0] == "fsync")
+    assert events[fchmod_idx][1] == 0o600
+    assert fchmod_idx < first_fsync_idx
+
+    import errno as _errno
+
+    for code in (_errno.EINVAL, _errno.EROFS, _errno.ENOTSUP, getattr(_errno, "EOPNOTSUPP", _errno.ENOTSUP)):
+        monkeypatch.setattr(pools.os, "fsync", lambda _fd, c=code: (_ for _ in ()).throw(OSError(c, "fs")))
+        pools._fsync_dir_fd(0)
+    monkeypatch.setattr(pools.os, "fsync", lambda _fd: (_ for _ in ()).throw(OSError(_errno.EIO, "io")))
+    with pytest.raises(OSError):
+        pools._fsync_dir_fd(0)
+    monkeypatch.setattr(pools.os, "fsync", real_fsync)
+
+    # Temp cleanup on os.replace failure leaves no temp files.
+    def fail_replace(*_a, **_kw):
+        raise OSError(_errno.EIO, "boom")
+
+    monkeypatch.setattr(pools.os, "replace", fail_replace)
+    with pytest.raises(OSError):
+        pools.atomic_lines(out_file, [{"ok": False}])
+    assert [p.name for p in state.iterdir() if p.name.endswith(".tmp")] == []
+
+    # Safe unlink refuses symlink and mismatched identity.
+    dir_fd = pools._open_dir_walk(state)
+    try:
+        with pytest.raises(OSError):
+            pools._safe_unlink_in_dir(dir_fd, "link.json")
+        pools._safe_unlink_in_dir(dir_fd, "cursor.json", expected_dev_ino=(0, 0))
+        assert out_file.exists()
+    finally:
+        os.close(dir_fd)
+
+    # Lock creates 0o600 file and holds it cleanly.
+    with pools.lock(state, "telemetry.lock"):
+        assert (state / "telemetry.lock").stat().st_mode & 0o777 == 0o600
+
+
+def test_macos_root_alias_helper_and_guards(monkeypatch):
+    import errno as _errno
+    import stat as _stat
+    from types import SimpleNamespace
+
+    def make_st(mode, uid=0):
+        return SimpleNamespace(st_mode=mode, st_uid=uid)
+
+    def run_alias(
+        *,
+        part="var",
+        target=None,
+        link_mode=_stat.S_IFLNK | 0o755,
+        link_uid=0,
+        priv_mode=_stat.S_IFDIR | 0o755,
+        priv_uid=0,
+        part_mode=_stat.S_IFDIR | 0o755,
+        part_uid=0,
+        platform="darwin",
+    ):
+        opened_flags = []
+        closed = []
+        fd_stats = {10: make_st(_stat.S_IFDIR | 0o755), 20: make_st(priv_mode, priv_uid), 30: make_st(part_mode, part_uid)}
+
+        def fake_open(name, flags, dir_fd=None):
+            opened_flags.append((name, flags, dir_fd))
+            assert flags & os.O_NOFOLLOW
+            if name == "/":
+                return 10
+            if dir_fd == 10 and name in ("var", "tmp", "etc", "opt"):
+                raise OSError(_errno.ELOOP, "symlink")
+            if dir_fd == 10 and name == "private":
+                return 20
+            if dir_fd == 20 and name == part:
+                return 30
+            raise OSError(_errno.ENOENT, name)
+
+        def fake_lstat(name, dir_fd=None):
+            assert dir_fd == 10 and name == part
+            return make_st(link_mode, link_uid)
+
+        def fake_readlink(name, dir_fd=None):
+            assert dir_fd == 10 and name == part
+            return target if target is not None else f"private/{part}"
+
+        real_platform = pools.sys.platform
+        real_open = pools.os.open
+        real_lstat = pools.os.lstat
+        real_readlink = pools.os.readlink
+        real_fstat = pools.os.fstat
+        real_close = pools.os.close
+        pools.sys.platform = platform
+        pools.os.open = fake_open
+        pools.os.lstat = fake_lstat
+        pools.os.readlink = fake_readlink
+        pools.os.fstat = lambda fd: fd_stats[fd]
+        pools.os.close = lambda fd: closed.append(fd)
+        try:
+            fd = pools._open_dir_walk(Path(f"/{part}"))
+            closed.append(fd)
+        finally:
+            pools.sys.platform = real_platform
+            pools.os.open = real_open
+            pools.os.lstat = real_lstat
+            pools.os.readlink = real_readlink
+            pools.os.fstat = real_fstat
+            pools.os.close = real_close
+        return opened_flags, closed
+
+    for part, pmode in (("var", _stat.S_IFDIR | 0o755), ("etc", _stat.S_IFDIR | 0o755), ("tmp", _stat.S_IFDIR | 0o1777)):
+        for tgt in (f"private/{part}", f"/private/{part}"):
+            flags, _ = run_alias(part=part, target=tgt, part_mode=pmode)
+            assert all(f & os.O_NOFOLLOW for _, f, _ in flags)
+            assert [n for n, _, _ in flags] == ["/", part, "private", part]
+
+    # Reject non-allowlisted name, Linux platform, bad owner/mode/target/sticky.
+    with pytest.raises(OSError):
+        run_alias(part="opt", target="private/opt")
+    with pytest.raises(OSError):
+        run_alias(part="var", platform="linux")
+    with pytest.raises(OSError):
+        run_alias(part="var", link_mode=_stat.S_IFDIR | 0o755)
+    with pytest.raises(OSError):
+        run_alias(part="var", link_uid=501)
+    with pytest.raises(OSError):
+        run_alias(part="var", target="/evil/var")
+    with pytest.raises(OSError):
+        run_alias(part="var", priv_mode=_stat.S_IFDIR | 0o777)
+    with pytest.raises(OSError):
+        run_alias(part="var", priv_uid=501)
+    with pytest.raises(OSError):
+        run_alias(part="tmp", part_mode=_stat.S_IFDIR | 0o755)
+    with pytest.raises(OSError):
+        run_alias(part="tmp", part_mode=_stat.S_IFDIR | 0o777)
+    with pytest.raises(OSError):
+        run_alias(part="var", part_mode=_stat.S_IFDIR | 0o1777)
+    with pytest.raises(OSError):
+        run_alias(part="etc", part_mode=_stat.S_IFDIR | 0o775)
+
+
+def test_env_validation_and_home_fallback(monkeypatch):
+    # Absent HOME falls back to pwd entry.
+    monkeypatch.setattr(pools.os, "environ", {})
+    assert pools._validated_home().is_absolute()
+
+    # Present-invalid HOME fails closed (dict replacement preserves StrSub and NUL).
+    for bad in (
+        "",
+        _StrSub("/tmp/home"),
+        "relative/home",
+        "/tmp/../home",
+        "/tmp/a\nb",
+        "/tmp/a\x00b",
+        "/tmp/a\x85b",
+        "/tmp/a\ud800b",
+        "/tmp/a\u202eb",
+        "/tmp/a\ufeffb",
+        "/tmp/a\u2028b",
+        "/tmp/a\u2029b",
+        "/tmp/a\u200bb",
+    ):
+        monkeypatch.setattr(pools.os, "environ", {"HOME": bad})
+        with pytest.raises(pools.CommandError):
+            pools._validated_home()
+
+    # CLI exits 3 when default state-dir uses invalid HOME.
+    monkeypatch.setattr(pools.os, "environ", {"HOME": "relative/home"})
+    assert pools.main(["report"]) == 3
+
+    # Binary overrides.
+    monkeypatch.setattr(pools.os, "environ", {})
+    assert pools._validated_env_binary("ADE_CI_POOLS_GH", "gh") == "gh"
+    monkeypatch.setattr(pools.os, "environ", {"ADE_CI_POOLS_GH": "/usr/bin/gh"})
+    assert pools._validated_env_binary("ADE_CI_POOLS_GH", "gh") == "/usr/bin/gh"
+    for bad in ("", _StrSub("gh"), "rel/gh", "/tmp/../gh", "-x", "gh\n", "gh\u202e", "gh\u200b", ".", ".."):
+        monkeypatch.setattr(pools.os, "environ", {"ADE_CI_POOLS_GH": bad})
+        with pytest.raises(pools.CommandError):
+            pools._validated_env_binary("ADE_CI_POOLS_GH", "gh")
+
+    # Env map rejects non-dict, StrSub keys/values, invalid key chars.
+    with pytest.raises(ValueError):
+        pools._validated_env_map([("A", "1")])
+    for bad_env in ({_StrSub("A"): "1"}, {"A": _StrSub("1")}, {"": "1"}, {"A=B": "1"}, {"A": "x\x00y"}):
+        with pytest.raises(ValueError):
+            pools._validated_env_map(bad_env)
+
+
+def test_timeout_http_url_and_bounded_subprocess(tmp_path, monkeypatch):
+    for bad in (True, False, _IntSub(5), _FloatSub(5.0), float("nan"), float("inf"), float("-inf"),
+                0, 0.0, -1, 10**400, "5", None, 4000.0):
+        with pytest.raises(ValueError):
+            pools._validate_timeout(bad)
+    assert pools._validate_timeout(1) == 1.0
+    assert pools._validate_timeout(0.25) == 0.25
+
+    good_url = "https://github.com/frdminc/demo.git"
+    assert pools._validate_https_url(good_url) == good_url
+    for bad_url in (
+        "http://github.com/frdminc/demo.git",
+        "file:///tmp/repo.git",
+        _join("https", "://", "u:p", "@", "github.com/frdminc/demo.git"),
+        "https://evil.test/frdminc/demo.git",
+        "https://github.com:8443/frdminc/demo.git",
+        "https://github.com/frdminc/demo.git#frag",
+        "https://github.com/frdminc/demo.git?q=1",
+        "https://github.com/frdminc\\demo.git",
+        "https://github.com/frdminc/demo.git\n",
+    ):
+        with pytest.raises(pools.CommandError):
+            pools._validate_https_url(bad_url)
+
+    assert pools._validate_api_endpoint(
+        "repos/frdminc/demo/actions/runs?created=2026-12-20T00%3A00%3A00Z..2026-12-20T00%3A20%3A00Z&per_page=100&page=1"
+    )
+    for bad_ep in ("/repos/a/b", "https://api.github.com/x", "a/b#c", "a/../b", "a@b/c", "a\nb"):
+        with pytest.raises(pools.CommandError):
+            pools._validate_api_endpoint(bad_ep)
+
+    # Bounded Popen byte cap kills and reaps.
+    spam = [sys.executable, "-c", "import sys; sys.stdout.write('a'*200); sys.stderr.write('b'*200)"]
+    with pytest.raises(pools.CommandError, match="output exceeded limit"):
+        pools.run(spam, max_bytes=128, timeout=5)
+
+    # Bounded Popen kills process group on timeout even with grandchild.
+    pid_file = tmp_path / "grandchild.pid"
+    spawn = [
+        sys.executable,
+        "-c",
+        (
+            "import subprocess, sys, time; "
+            f"p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+            f"open({str(pid_file)!r}, 'w').write(str(p.pid)); time.sleep(30)"
+        ),
+    ]
+    with pytest.raises(pools.CommandError, match="timed out"):
+        pools.run(spawn, timeout=0.4)
+    if pid_file.exists():
+        gpid = int(pid_file.read_text().strip())
+        # Give OS a brief moment to reap SIGKILLed grandchild.
+        import time as _time
+
+        for _ in range(20):
+            try:
+                os.kill(gpid, 0)
+            except ProcessLookupError:
+                break
+            _time.sleep(0.05)
+
+    # Explicit stdout/stderr None check without assert.
+    class _NullPipeProc:
+        pid = 999999
+        stdout = None
+        stderr = None
+
+        def wait(self, timeout=None):
+            return 0
+
+        def kill(self):
+            pass
+
+    monkeypatch.setattr(pools.subprocess, "Popen", lambda *a, **kw: _NullPipeProc())
+    with pytest.raises(pools.CommandError, match="pipes unavailable"):
+        pools.run(["echo", "hi"])
+
+
+def test_mirror_redirects_disabled_and_symlink_rejected(tmp_path, monkeypatch):
+    seen = []
+
+    def fake_run(argv, **kwargs):
+        seen.append(argv)
+        if "ls-remote" in argv:
+            return subprocess.CompletedProcess(argv, 0, "ref: refs/heads/master\tHEAD\n", "")
+        if "for-each-ref" in argv:
+            return subprocess.CompletedProcess(argv, 0, f"{CHA} refs/upstream/master\n", "")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    mirror_dir = tmp_path / "mirror.git"
+    mirror_dir.mkdir()
+    monkeypatch.setattr(pools, "run", fake_run)
+    mirror = pools.GitMirror(mirror_dir, filtered=False)
+    mirror.fetch("https://github.com/frdminc/demo.git", "upstream")
+    mirror.absent("https://github.com/frdminc/demo.git", "refs/heads/x")
+    ls_calls = [c for c in seen if "ls-remote" in c]
+    fetch_calls = [c for c in seen if "fetch" in c]
+    assert all("http.followRedirects=false" in c for c in ls_calls + fetch_calls)
+
+    sym_mirror = tmp_path / "sym.git"
+    sym_mirror.symlink_to(mirror_dir)
+    with pytest.raises(pools.CommandError, match="non-symlink"):
+        pools.GitMirror(sym_mirror, filtered=False)
+
+
+def test_regex_50k_strict_lines_and_exact_types(tmp_path, monkeypatch):
+    import time as _time
+
+    inputs = [
+        (pools.SHA, "a" * 50_000),
+        (pools.SECRET_NAME, "GITHUB_TOKEN_" + "A" * 50_000 + "!"),
+        (pools.NAME, "a" * 50_000 + "!"),
+        (pools.HOSTED_LABEL, "ubuntu-" + "1" * 50_000 + "!"),
+    ]
+    for pat, txt in inputs:
+        t0 = _time.perf_counter()
+        assert pat.fullmatch(txt) is None
+        assert _time.perf_counter() - t0 < 0.1
+
+    t0 = _time.perf_counter()
+    assert not pools._is_http_404_stderr("gh: " + "a" * 50_000)
+    assert _time.perf_counter() - t0 < 0.1
+    assert pools._is_http_404_stderr("gh: Not Found (HTTP 404)\n")
+    assert not pools._is_http_404_stderr("gh: a\nb (HTTP 404)\n")
+
+    assert pools._split_lines_strict("a\u2028b\nc\x85d\re\n") == ["a\u2028b", "c\x85d\re"]
+
+    gh = pools.GitHub(5, 0)
+    for bad_rem in (True, _IntSub(100), 100.0):
+        monkeypatch.setattr(
+            gh,
+            "request",
+            lambda _ep, r=bad_rem: {"resources": {"core": {"remaining": r}}},
+        )
+        with pytest.raises(pools.CommandError):
+            gh.check_quota()
+
+    with pytest.raises(ValueError):
+        pools.stamp(_StrSub(NOW))
+
+    assert pools.runner_type({"runner_group_name": _StrSub("GitHub Actions"), "labels": [_StrSub("ubuntu-latest")]}) == "unknown"
+
+    cfg = {
+        **CONFIG,
+        "sample": {**CONFIG["sample"], "repos_per_sample": True},
+    }
+    with pytest.raises(ValueError):
+        pools.sample(cfg, tmp_path / "invalid-cfg")
+
+
+def test_sanitizer_46_secret_22_ansi_7_preservation_and_idempotency():
+    s = pools._sanitize_text
+    ex = _join("EX", "ID1")
+    ak_tok = _join("AK", "IA") + "ABCDEFGHIJKLMNOP"
+    as_tok = _join("AS", "IA") + "0123456789ABCDEF"
+    gh_tok = _join("gh", "p_") + "1234567890abcdef"
+    pat_tok = _join("github", "_pat_") + "1234567890abcdef"
+    pem_hdr = _join("-----", "BE", "GIN ", "PRIV", "ATE KEY", "-----")
+    pem_ftr = _join("-----", "EN", "D ", "PRIV", "ATE KEY", "-----")
+    pem_46 = _join("KEY", "BODY", "46", "SAMPLE", "S1")
+    pem_47 = _join("KEY", "BODY", "47", "SAMPLE", "S1")
+    basic_32 = _join("dXNl", "cjpz", "ZWMz", "Mg==")
+    basic_42 = _join("dXNl", "cjpz", "ZWM0", "Mg==")
+
+    secret_probes = [
+        (_join("https", "://", "u1:SEC01", "@", "example.test/p"), "SEC01"),
+        (_join("https", "://", "u1:SEC02,a;b", "@", "example.test/p"), "SEC02"),
+        (_join("https", "://", "u1:SEC03", "@", "example.test/,", "https", "://", "u2:SEC04", "@", "evil.test/"), "SEC03"),
+        (_join("https", "://", "u1:SEC03", "@", "example.test/,", "https", "://", "u2:SEC04", "@", "evil.test/"), "SEC04"),
+        (_join("https", "://", "u1:SEC05", "@", "example.test/;", "https", "://", "u2:SEC06", "@", "evil.test/"), "SEC06"),
+        (_join("https", "://", "u1:SEC07", "@", "example.test/,", "go_http", "://", "u2:SEC08", "@", "evil.test/"), "SEC08"),
+        (_join("go_custom", "://", "u:SEC09", "@", "evil.test/p"), "SEC09"),
+        (_join("https", "://", "example.test/r?x=", "https", "://", "u:SEC10", "@", "evil.test/"), "SEC10"),
+        (_join("https", "://", "u:", "http", "://", "SEC11", "@", "evil.test/"), "SEC11"),
+        (_join("u:SEC12", "@", "s/w", "@", "evil.test/p"), "SEC12"),
+        (_join("u:SEC13", "@", "s.test/w", "@", "evil.test/p"), "SEC13"),
+        (_join("https", "://", "u:SEC14", "@", "s/w", "@", "evil.test/p"), "SEC14"),
+        (_join("https", "://", "u:SEC15", "@", "s.test/w", "@", "evil.test/p"), "SEC15"),
+        (_join("alice/", ex, "@", "evil.test"), ex),
+        (_join("usr16:/", "@", "example.test"), "usr16"),
+        (_join("usr17://", "@", "example.test"), "usr17"),
+        (_join("https", "://", "usr18://", "@", "example.test"), "usr18"),
+        (_join("https", "://", "example.test/app;", "jsess", "ionid=", "SEC19", "/home"), "SEC19"),
+        (_join("https", "://", "example.test/app;", "php", "sessid=", "SEC20"), "SEC20"),
+        (_join("https", "://", "example.test/app;", "JSESS", "IONID=", "SEC21", ";sort=asc"), "SEC21"),
+        (_join("?acc", "ess%255F", "tok", "en=", "SEC22", "&page=2"), "SEC22"),
+        (_join("?next=", "https", "%3A%2F%2F", "u%3A", "SEC23", "%40evil.test%2Fp"), "SEC23"),
+        (_join("?next=", "https", "%253A%252F%252F", "evil.test%252F%253F", "tok", "en%253D", "SEC24"), "SEC24"),
+        (_join("https", "://", "example.test/p%2523", "tok", "en%253D", "SEC25"), "SEC25"),
+        (_join("https", "://", "example.test/p%2523a%253D1%2526", "tok", "en%253D", "SEC26"), "SEC26"),
+        (_join("?tok", "en=", "SEC27", "&page=2"), "SEC27"),
+        (_join("#acc", "ess_", "tok", "en=", "SEC28"), "SEC28"),
+        (_join("pass", "word", "=", "SEC29"), "SEC29"),
+        (_join("Author", "ization: q"), ": q"),
+        (_join("Author", "ization: z9x"), "z9x"),
+        (_join("Author", "ization: ", "Bear", "er SEC31"), "SEC31"),
+        (_join("Author", "ization: ", "Bas", "ic ", basic_32), basic_32),
+        (_join("Author", "ization: CustomScheme SEC33"), "SEC33"),
+        (_join("Author", "ization: \"quoted \\\"SEC34\\\" val\""), "SEC34"),
+        (_join("{\"", "Author", "ization\": \"", "Bear", "er \\\"SEC35\\\"\", \"ok\": 1}"), "SEC35"),
+        (_join("Author", "ization: ", "Dig", "est username=\"u\", ", "resp", "onse=\"SEC36\""), "SEC36"),
+        (_join("Author", "ization: ", "Ha", "wk id=\"1\", ts=\"2\", mac=\"SEC37\""), "SEC37"),
+        (_join("Author", "ization: ", "AWS4", "-HMAC-SHA256 ", "Cred", "ential=", ex, "/d/", "aws4", "_request, ", "Sign", "ature=SEC38"), "SEC38"),
+        (_join("Proxy-Author", "ization: ", "Bear", "er SEC39"), "SEC39"),
+        (_join("Proxy-Author", "ization: ", "Dig", "est username=\"u\", ", "resp", "onse=\"SEC40\""), "SEC40"),
+        (_join("Bear", "er SEC41"), "SEC41"),
+        (_join("Bas", "ic ", basic_42), basic_42),
+        (_join("Dig", "est username=\"u\", ", "resp", "onse=\"SEC43\""), "SEC43"),
+        (_join("Ha", "wk id=\"1\", mac=\"SEC44\""), "SEC44"),
+        (_join("AWS4", "-HMAC-SHA256 ", "Cred", "ential=", ex, "/d/", "aws4", "_request, ", "Sign", "ature=SEC45"), "SEC45"),
+        (_join(pem_hdr, "\n", pem_46, "\n", pem_ftr), "KEYBODY46"),
+    ]
+    assert len(secret_probes) == 46
+    for raw, banned in secret_probes:
+        out = s(raw)
+        idem = s(out)
+        assert banned not in out, f"leak in {raw!r} -> {out!r}"
+        assert idem == out, f"not idempotent: {out!r} vs {idem!r}"
+        assert "]]" not in idem or "]]" in raw
+
+    # Extra bare PEM & key prefix checks.
+    assert "KEYBODY47" not in s(_join(pem_hdr, "\n", pem_47, "\nnext"))
+    assert ak_tok not in s(f"key {ak_tok}")
+    assert as_tok not in s(f"key {as_tok}")
+    assert gh_tok not in s(f"tok {gh_tok}")
+    assert pat_tok not in s(f"tok {pat_tok}")
+
+    scheme_rel_probes = [
+        (_join("https", "://", "a.example.test/r?x=", "//", "u:", "TOK48", "@", "evil.example.test/p"), "TOK48"),
+        (_join("?next=", "//", "u:", "TOK49", "@", "evil.example.test/p"), "TOK49"),
+        (_join("?x=", "//", "u:", "TOK50", "@", "evil.example.test/p"), "TOK50"),
+        (_join("https", "://", "a.example.test/r?x=", "//", "u:", "TOK51", "@", "evil/p"), "TOK51"),
+        (_join("https", "://", "a.example.test/r?x=", "%2F%2F", "u%3A", "TOK52", "%40", "evil.example.test%2Fp"), "TOK52"),
+        (_join("https", "://", "a.example.test/r?x=", "//", "u:", "TOK53", "%40", "evil.example.test/p"), "TOK53"),
+        (_join("https", "://", "a.example.test/r?x=", "%252F%252F", "u%253A", "TOK54", "%2540", "evil.example.test%252Fp"), "TOK54"),
+        (_join("https", "://", "a.example.test/r?x=", "//", "u:", "TOK55", "@", "evil.example.test/p&page=2"), "TOK55"),
+        (_join("https", "://", "a.example.test/r#x=", "//", "u:", "TOK56", "@", "evil.example.test/p"), "TOK56"),
+        (_join("https", "://", "a.example.test/r%3Fx%3D", "//", "u:", "TOK57", "@", "evil.example.test/p"), "TOK57"),
+        (_join("https", "://", "a.example.test/r?x=", "//", "example.test/p?redirect=", "//", "u:", "TOK58", "@", "evil.example.test/q"), "TOK58"),
+        (_join("https", "://", "a.example.test/r?x=", "//", "TOK59", "@", "evil.example.test/p"), "TOK59"),
+    ]
+    for raw, banned in scheme_rel_probes:
+        out = s(raw)
+        idem = s(out)
+        assert banned not in out, f"leak in {raw!r} -> {out!r}"
+        assert idem == out, f"not idempotent: {out!r} vs {idem!r}"
+        assert "]]" not in idem or "]]" in raw
+    assert s(_join("https", "://", "a.example.test/r?x=", "//", "u:", "TOK55", "@", "evil.example.test/p&page=2")).endswith("&page=2")
+    nested_sec = _join("?x=", "//", "a?x=//" * 1500, "u:", "TOK60", "@", "evil.example.test/")
+    nested_out = s(nested_sec)
+    assert "TOK60" not in nested_out and s(nested_out) == nested_out
+    for raw_keep in (
+        _join("https", "://", "a.example.test/r?x=", "//", "example.test/@alice/repo"),
+        _join("https", "://", "a.example.test/r?x=", "//", "[::1]:8080/@alice/repo"),
+        _join("https", "://", "a.example.test/r?email=alice", "@", "example.test"),
+    ):
+        assert s(raw_keep) == raw_keep
+
+    ansi_probes = [
+        ("\x1b[31mhi\x1b[0m", "hi"),
+        ("\x1b[10;20Hhi", "hi"),
+        ("\x1b[?25lhi", "hi"),
+        ("\x9b31mhi\x9b0m", "hi"),
+        ("\x1b[31;1", ""),
+        ("\x9b31;1", ""),
+        ("\x1b[31\x1b[0mhi", "hi"),
+        ("\x1b[31\x18hi", "hi"),
+        ("\x1b[31\x1ahi", "hi"),
+        ("\x1b[31\nhi", "\nhi"),
+        ("\x1b]0;title\x07hi", "hi"),
+        ("\x1b]0;title\x1b\\hi", "hi"),
+        ("\x9d0;title\x9chi", "hi"),
+        ("\x1b]0;line1\nline2\x07hi", "hi"),
+        ("\x1b]0;unterminated", ""),
+        ("\x1bPline1\nline2\x1b\\hi", "hi"),
+        ("\x1bPunterminated", ""),
+        ("\x1bXsecret\x9chi", "hi"),
+        ("\x1b^secret\x1b\\hi", "hi"),
+        ("\x1b_secret\x1b\\hi", "hi"),
+        ("\x1b/def", "/def"),
+        ("a\x00\x07\x08\x0b\x0c\r\x7f\x80\x85\x99b", "ab"),
+    ]
+    assert len(ansi_probes) == 22
+    assert s("\x9fsecret\x9chi") == "hi"
+    for raw, expected in ansi_probes:
+        out = s(raw)
+        assert out == expected, f"ANSI {raw!r}: {out!r} != {expected!r}"
+        assert s(out) == out
+
+    pres_probes = [
+        "[::1]:8080/@alice/repo",
+        "intranet:8080/@alice/repo",
+        "@alice/repo",
+        "Unauthorized: bad",
+        "#section-2",
+        "?page=2&sort=asc",
+        _join("https", "://", "[::1]:8080/@alice/repo?page=2&sort=asc#section-2"),
+    ]
+    assert len(pres_probes) == 7
+    for raw in pres_probes:
+        assert s(raw) == raw
+
+
+def test_sanitizer_18_50k_timings():
+    import time as _time
+
+    s = pools._sanitize_text
+    benchmarks = [
+        ("comma_urls", _make_50k(_join("https", "://", "u:p", "@", "example.test/,")), 0.05),
+        ("semi_urls", _make_50k(_join("https", "://", "u:p", "@", "example.test/;")), 0.05),
+        ("at_slash", _make_50k(_join("a", "@", "b.test/")), 0.05),
+        ("pct25", _make_50k("%25"), 0.05),
+        ("q_a1", _make_50k("?a=1&"), 0.05),
+        ("pem_bare_5950", _join("-----BE", "GIN ") * 5950, 0.05),
+        ("pem_lines_5950", _join("-----BE", "GIN \n") * 5950, 0.05),
+        ("nested_go", _make_50k(_join("go_http", "://", "u:p", "@", "evil.test/,")), 0.1),
+        ("matrix_50k", _make_50k(_join(";", "jsess", "ionid=", "abc/")), 0.1),
+        ("ansi_csi_50k", _make_50k("\x1b[31m"), 0.1),
+        ("ansi_c1_50k", _make_50k("\x9b31m"), 0.1),
+        ("ansi_osc_50k", _make_50k("\x1b]0;x\x07"), 0.1),
+        ("ansi_abort_50k", _make_50k("\x1b[31"), 0.1),
+        ("auth_hdr_50k", _make_50k(_join("Author", "ization: x\n")), 0.1),
+        ("digest_kw_50k", _make_50k(_join("Dig", "est ")), 0.1),
+        ("hawk_kw_50k", _make_50k(_join("Ha", "wk ")), 0.1),
+        ("aws4_kw_50k", _make_50k(_join("AWS4", "-HMAC-SHA256 ")), 0.1),
+        ("plain_50k", "a" * 50_000, 0.1),
+    ]
+    assert len(benchmarks) == 18
+    for name, payload, budget in benchmarks:
+        t0 = _time.perf_counter()
+        _ = s(payload)
+        elapsed = _time.perf_counter() - t0
+        assert elapsed < budget, f"{name} took {elapsed:.4f}s >= {budget}s"
