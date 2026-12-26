@@ -1,0 +1,16 @@
+#!/usr/bin/env python3
+"""ade-test-shards: thin CLI wrapper around bin/ade_test_shards.py."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+_BIN = str(Path(__file__).resolve().parent)
+if _BIN not in sys.path:
+    sys.path.insert(0, _BIN)
+
+import ade_test_shards  # noqa: E402
+
+if __name__ == "__main__":
+    raise SystemExit(ade_test_shards.main())
