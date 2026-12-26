@@ -6,7 +6,24 @@ Codex subscription access and OpenAI API credits are separate pools.
 
 ## Cursor through its vendor CLI
 
-Install the latest `npm:@netandreus/pi-cursor-provider` using `pi install`.
+Install our tracked fork `git:github.com/frdminc/pi-cursor-provider` using `pi install`
+(enrolled in `config/forks.toml` and `config/fork-picks.toml`, deployed on `mac`, `bigmac`,
+and `vps-hub` at `ec0888c`). Compared to upstream `npm:@netandreus/pi-cursor-provider@0.1.4`,
+the fork carries:
+
+- Pi 1.x transcript system prompt replay ([PR #11](https://github.com/netandreus/pi-cursor-provider/pull/11)),
+- stdin prompt transport to avoid Linux `spawn E2BIG` ([issue #8](https://github.com/netandreus/pi-cursor-provider/issues/8)), and
+- hardened native thinking/tool cards with a hidden `cursor_tool` passthrough so Cursor tool
+  calls do not leak inline `⏳ [Shell]` markers into assistant text (based on
+  [PR #10](https://github.com/netandreus/pi-cursor-provider/pull/10) /
+  [issue #9](https://github.com/netandreus/pi-cursor-provider/issues/9)).
+
+Fork `master` intentionally leaves upstream `package-lock.json` (pinned to Pi `0.54.0`)
+and `biome.json` (Biome `2.0.0` schema) untouched for conflict-free upstream rebases for now
+(so `npm test` passes on macOS and Linux while stock `npm run typecheck`/`lint` fail locally
+against pinned configs); updating both configs cleanly is tracked as a future fork cleanup at
+the appropriate point.
+
 The extension uses Cursor's own CLI login and executes its tool loop inside
 that child CLI. Pi tool hooks do not observe that inner tool loop. This is
 functional integration, not an additional security boundary.

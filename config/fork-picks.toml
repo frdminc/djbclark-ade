@@ -1172,3 +1172,45 @@ upstream = "https://github.com/getpaseo/paseo/pull/14538"
 trial_required = false
 order = 155
 notes = "2026-12-22, observed on Fork 13 after a router/WAN restart: 21 queued messages stranded for hours. Regression test fails unpatched with zero terminal events and passes with one turn_failed; full acp-agent.test.ts 178/178, server typecheck, and lint pass. Related issue https://github.com/getpaseo/paseo/issues/14533. Head 0a58a61a0 was BLOCKed by adversary review (a subscriber could start a turn during close); f7e33ef86 marks the session closed first and tests that case."
+
+[[pick]]
+id = "pi-cursor-provider-pi1x-system-prompt"
+component = "pi-cursor-provider"
+repo = "frdminc/pi-cursor-provider"
+branch = "fix/pi-1x-system-prompt"
+expected_head = "00656c37891ba0b3555ae63649b3886086fd20d4"
+intent = "read system prompt from Pi 1.x TranscriptContext system messages (content + named sections)"
+target = "picursor-build-1"
+status = "carried"
+upstream = "https://github.com/netandreus/pi-cursor-provider/pull/11"
+trial_required = false
+order = 156
+notes = "2026-12-20: cherry-picked from netandreus/pi-cursor-provider PR #11 (author Jon Roosevelt) onto frdminc/pi-cursor-provider:master (merge ec0888c51cd7e599afc1428020d47133181e4d48); verified against Pi 1.10.0 getCurrentSystemMessage and live Pi E2E on mac, deployed to mac/bigmac/vps-hub."
+
+[[pick]]
+id = "pi-cursor-provider-stdin-e2big"
+component = "pi-cursor-provider"
+repo = "frdminc/pi-cursor-provider"
+branch = "fix/stdin-prompt-e2big"
+expected_head = "01f09fcec5f9f23bbdf170c867ca5b3461202b25"
+intent = "deliver Cursor CLI --print prompt on stdin to avoid Linux MAX_ARG_STRLEN spawn E2BIG"
+target = "picursor-build-1"
+status = "carried"
+upstream = "https://github.com/netandreus/pi-cursor-provider/issues/8"
+trial_required = false
+order = 157
+notes = "2026-12-20: adapted from RooseveltAdvisors/pi-cursor-provider@74327f4048f2b0fa8bc784d6cc9edb185d6977d0 (issue #8) with Darwin graceful skip in tests/stdin-prompt-e2big.mjs; upstream PR https://github.com/netandreus/pi-cursor-provider/pull/13; merged to frdminc/pi-cursor-provider:master (ec0888c51cd7e599afc1428020d47133181e4d48); live Cursor CLI stdin check and mac/bigmac/vps-hub rollout verified."
+
+[[pick]]
+id = "pi-cursor-provider-native-tool-ui"
+component = "pi-cursor-provider"
+repo = "frdminc/pi-cursor-provider"
+branch = "fix/native-thinking-and-tool-ui"
+expected_head = "433cf8217d930746f3386faf12fe6fd148060286"
+intent = "emit native Pi thinking and tool cards (plus hidden cursor_tool fallback) instead of assistant text markers so Paseo collapses tool calls cleanly"
+target = "picursor-build-1"
+status = "carried"
+upstream = "https://github.com/netandreus/pi-cursor-provider/pull/10"
+trial_required = false
+order = 158
+notes = "2026-12-20: root-cause fix for agent 6f5325c3 (pi/cursor/auto showing inline '⏳ [Shell]' lines in every stock Paseo display mode). Builds on PR #10 (#9, Utpal Singh) and hardens: non-throwing isError+terminate, spread built-in metadata & settings forwarding, defaultActive:false on grep/find/ls, hidden cursor_tool passthrough for unmapped/inactive/non-*ToolCall keys, Pi 1.x tool-delta resolution, collision-free SHA-256 80-char ID truncation, stopReason:toolUse, multi-block text joining, abort cleanup, result.usage, and zero-width char stripping. Merged to frdminc/pi-cursor-provider:master (ec0888c51cd7e599afc1428020d47133181e4d48); live Pi 1.10.0 E2E verified for both bash and cursor_tool; deployed to mac/bigmac/vps-hub."

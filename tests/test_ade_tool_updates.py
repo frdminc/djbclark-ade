@@ -80,7 +80,8 @@ def test_fork_guards_for_pi_paseo_claude_and_apps() -> None:
     assert ade_fork_guard.is_fork_pi_extension("git:github.com/djbclark/pi-custom", cat)[0] is True
     assert ade_fork_guard.is_fork_pi_extension("git:github.com/frdminc/pi-custom", cat)[0] is True
     assert ade_fork_guard.is_fork_pi_extension("npm:@djbclark/foo", cat)[0] is True
-    assert ade_fork_guard.is_fork_pi_extension("npm:@netandreus/pi-cursor-provider", cat)[0] is False
+    assert ade_fork_guard.is_fork_pi_extension("npm:@netandreus/pi-cursor-provider", cat)[0] is True
+    assert ade_fork_guard.is_fork_pi_extension("git:github.com/frdminc/pi-cursor-provider", cat)[0] is True
     assert ade_fork_guard.is_fork_pi_extension("npm:pi-antigravity", cat)[0] is False
     assert ade_fork_guard.is_fork_pi_extension("git:github.com/stnly/pi-grok", cat)[0] is False
 
@@ -268,6 +269,7 @@ def test_dropin_20_pi_extensions_handles_strings_dicts_and_skips_forks(tmp_path:
     settings.write_text(json.dumps({
         "packages": [
             "npm:@netandreus/pi-cursor-provider",
+            "git:github.com/frdminc/pi-cursor-provider",
             {"source": "npm:pi-antigravity", "extensions": ["src/index.ts"]},
             "git:github.com/stnly/pi-grok",
             "git:github.com/djbclark/my-fork",
@@ -293,7 +295,10 @@ def test_dropin_20_pi_extensions_handles_strings_dicts_and_skips_forks(tmp_path:
     out = capsys.readouterr().out
     assert "SKIPPED pi-extension git:github.com/djbclark/my-fork" in out
     assert "SKIPPED pi-extension /Users/djbclark/local/pkg" in out
-    assert ["/usr/bin/pi", "update", "--no-approve", "--extension", "npm:@netandreus/pi-cursor-provider"] in calls
+    assert "SKIPPED pi-extension npm:@netandreus/pi-cursor-provider" in out
+    assert "SKIPPED pi-extension git:github.com/frdminc/pi-cursor-provider" in out
+    assert ["/usr/bin/pi", "update", "--no-approve", "--extension", "npm:@netandreus/pi-cursor-provider"] not in calls
+    assert ["/usr/bin/pi", "update", "--no-approve", "--extension", "git:github.com/frdminc/pi-cursor-provider"] not in calls
     assert ["/usr/bin/pi", "update", "--no-approve", "--extension", "npm:pi-antigravity"] in calls
     assert ["/usr/bin/pi", "update", "--no-approve", "--extension", "git:github.com/stnly/pi-grok"] in calls
     assert ["/usr/bin/pi", "update", "--no-approve", "--models"] in calls
