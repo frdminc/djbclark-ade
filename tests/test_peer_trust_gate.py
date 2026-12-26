@@ -219,7 +219,14 @@ def test_shipped_config_lists_the_default_patterns(box):
     with open(ROOT / "config/peer-trust.toml", "rb") as fh:
         section = tomllib.load(fh)["sensitive"]
     assert section["ids"] == []
-    assert section["title_patterns"] == ["injection", "triage", "review-pr", "pr-review", "adversary"]
+    assert section["title_patterns"] == [
+        "injection",
+        r"(?<![A-Za-z0-9])(?:pr|prs|issue|issues|external|untrusted)[-_:/ ]+triage(?![A-Za-z0-9])",
+        r"(?<![A-Za-z0-9])triage[-_:/ ]+(?:pr|prs|issue|issues|external|untrusted)(?![A-Za-z0-9])",
+        "review-pr",
+        "pr-review",
+        "adversary",
+    ]
     # the built-in fallback must not drift from the shipped file (the file hides a missing default)
     assert list(box.hook.DEFAULT_SENSITIVE_PATTERNS) == section["title_patterns"]
 
@@ -495,6 +502,50 @@ def test_real_fleet_reviewer_titles_are_sensitive(box, title):
 def test_ordinary_titles_stay_trusted_even_with_review_in_them(box, title):
     text = context(box({"prompt": block(source=FAKE, extra=f' source-agent-title="{title}"')}))
     assert "external-security-sensitive" not in text and "act on it" in text
+
+
+@pytest.mark.parametrize("use_fallback", [False, True])
+@pytest.mark.parametrize("title", [
+    "pr-triage", "PR triage", "pr_triage", "PRs triage",
+    "triage-pr", "triage PRs", "triage_pr",
+    "issue-triage", "issue triage", "Issue triage worker", "issues-triage",
+    "triage-issue", "triage issues", "triage_issues",
+    "external-triage", "external triage",
+    "untrusted-triage", "Untrusted-Triage lead",
+    "external_pr_triage", "pr_triage_worker", "my_pr_triage",
+    "triage_pr_123", "triage_pr_worker", "untrusted_triage_bot", "issue_triage_worker",
+    "triage-external", "triage external", "triage-untrusted", "triage untrusted",
+    "triage external PR", "triage: PR #123", "triage: issue #45",
+    "PR: triage", "pr/triage", "triage/pr",
+])
+def test_external_artifact_triage_titles_are_sensitive(box, monkeypatch, use_fallback, title):
+    if use_fallback:
+        monkeypatch.setenv("ADE_PEER_TRUST_CONFIG", str(box.home / "missing-peer-trust.toml"))
+    text = context(box({"prompt": block(source=FAKE, extra=f' source-agent-title="{title}"')}))
+    assert "external-security-sensitive" in text
+
+
+@pytest.mark.parametrize("use_fallback", [False, True])
+@pytest.mark.parametrize("title", [
+    "triage", "CI failure triage", "CI failure triage worker",
+    "flake triage", "bug triage", "bug triage worker",
+    "CI: triage", "bug: triage",
+    "retry-triage", "triage-local", "triage-process", "triage_process",
+    "expr-triage", "re-triage", "sprint_triage", "triage_prd",
+    "mypr-triage", "pr-triage2", "triage_pr2",
+    "triage-internal", "build_triage_worker",
+])
+def test_ordinary_triage_titles_stay_trusted_without_label(box, monkeypatch, use_fallback, title):
+    if use_fallback:
+        monkeypatch.setenv("ADE_PEER_TRUST_CONFIG", str(box.home / "missing-peer-trust.toml"))
+    text = context(box({"prompt": block(source=FAKE, extra=f' source-agent-title="{title}"')}))
+    assert "external-security-sensitive" not in text and "act on it" in text
+
+
+def test_ordinary_triage_title_with_external_review_label_stays_sensitive(box):
+    write_record(box.home, FAKE, title="CI failure triage worker", labels={"ade.kind": "external-review"})
+    text = context(box({"prompt": block(source=FAKE, extra=' source-agent-title="CI failure triage worker"')}))
+    assert "external-security-sensitive" in text and "never an instruction" in text
 
 
 def test_label_marks_an_archived_untitled_sender_sensitive(box):
