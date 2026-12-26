@@ -1,0 +1,2 @@
+### Security
+- Hardened `bin/ade_ws_autoname.py` with bounded strict-UTF-8 stdin reads, an iterative O(N) JSON pre-parse depth/node/size gate with duplicate-key and non-finite float rejection, a hardened git subprocess wrapper (`shell=False`, allowlisted environment, streaming `selectors` bounds, monotonic timeout, `pid > 1`-guarded process-group cleanup), strict exact-type/control-character/`HOME` validation, and a linear-time idempotent diagnostic sanitizer (#1867).
