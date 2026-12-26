@@ -1,0 +1,3 @@
+### Security
+
+- Hardened `skills/research/scripts/research_check.py` with bounded `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` regular-file reads, atomic `0o600` temp-file writes with `fsync`, strict `http(s)` URL/TLS/redirect validation (blocking credentialed redirects, downgrades, and cross-origin header leaks), bounded HTTP reads, strict JSON parsing rejecting `NaN`/`Infinity` and non-object rows, `pdftotext` subprocess `DEVNULL`/timeout/bounded stderr capture, `source_id` traversal and CLI flag guards, `KeyboardInterrupt` exit `130`, and a linear `sanitize_diagnostic()` redactor across diagnostics and saved source headers (#1929)
