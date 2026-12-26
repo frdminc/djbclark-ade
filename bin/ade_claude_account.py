@@ -14,9 +14,11 @@ subcommand only PRINT the JSON the operator adds (AGENTS.md order 11: live provi
 """
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
+import re
 import shlex
 import stat
 import subprocess
@@ -299,10 +301,356 @@ def paseo_provider_env_dir(provider: str, config_path: Path | None = None) -> tu
     return True, value if isinstance(value, str) else None
 
 
+_JS_IDENT_START = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_$")
+_JS_IDENT_PART = _JS_IDENT_START | frozenset("0123456789")
+_JS_ESCAPES = {"n": "\n", "r": "\r", "t": "\t", "\\": "\\", "'": "'", '"': '"'}
+_JS_REGEX_PREFIX_CHARS = frozenset("({[,;:=!&|?+-*%^~<>")
+_JS_REGEX_PREFIX_KEYWORDS = frozenset({
+    "await", "case", "delete", "do", "else", "in", "instanceof", "new", "of",
+    "return", "throw", "typeof", "void", "yield",
+})
+
+
+def _python_dict_keys(path: Path, name: str) -> set[str] | None:
+    """Return string keys of a top-level dict literal binding in a Python file, without executing it."""
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, SyntaxError, ValueError, RecursionError):
+        return None
+    matches: list[ast.expr | None] = []
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in node.targets):
+            matches.append(node.value)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == name:
+            matches.append(node.value)
+    if len(matches) != 1 or not isinstance(matches[0], ast.Dict):
+        return None
+    keys: set[str] = set()
+    for key in matches[0].keys:
+        if not isinstance(key, ast.Constant) or not isinstance(key.value, str):
+            return None
+        keys.add(key.value)
+    return keys
+
+
+def _skip_js_trivia(src: str, i: int) -> int | None:
+    """Advance past JS whitespace and // or /* */ comments; None on an unterminated block comment."""
+    n = len(src)
+    while i < n:
+        ch = src[i]
+        if ch.isspace():
+            i += 1
+        elif src.startswith("//", i):
+            nl = src.find("\n", i + 2)
+            i = n if nl == -1 else nl + 1
+        elif src.startswith("/*", i):
+            end = src.find("*/", i + 2)
+            if end == -1:
+                return None
+            i = end + 2
+        else:
+            break
+    return i
+
+
+def _skip_js_string(src: str, i: int) -> int | None:
+    """Advance past a JS string literal (single, double, or plain backtick template); None if malformed."""
+    quote = src[i]
+    n = len(src)
+    i += 1
+    while i < n:
+        ch = src[i]
+        if ch == "\\":
+            i += 2
+            if i > n:
+                return None
+        elif quote == "`" and ch == "$" and i + 1 < n and src[i + 1] == "{":
+            return None
+        elif ch == quote:
+            return i + 1
+        elif quote != "`" and ch in ("\n", "\r"):
+            return None
+        else:
+            i += 1
+    return None
+
+
+def _parse_js_quoted_key(src: str, i: int) -> tuple[str, int] | None:
+    quote = src[i]
+    n = len(src)
+    i += 1
+    chars: list[str] = []
+    while i < n:
+        ch = src[i]
+        if ch == "\\":
+            i += 1
+            if i >= n or src[i] not in _JS_ESCAPES:
+                return None
+            chars.append(_JS_ESCAPES[src[i]])
+            i += 1
+        elif ch == quote:
+            return "".join(chars), i + 1
+        elif ch in ("\n", "\r"):
+            return None
+        else:
+            chars.append(ch)
+            i += 1
+    return None
+
+
+def _skip_js_regex(src: str, i: int) -> int | None:
+    """Advance past a JS regex literal starting at `/`; None if unterminated or newline-containing."""
+    n = len(src)
+    i += 1
+    in_class = False
+    while i < n:
+        ch = src[i]
+        if ch in ("\n", "\r"):
+            return None
+        if ch == "\\":
+            if i + 1 >= n or src[i + 1] in ("\n", "\r"):
+                return None
+            i += 2
+            continue
+        if ch == "[":
+            in_class = True
+        elif ch == "]":
+            in_class = False
+        elif ch == "/" and not in_class:
+            i += 1
+            while i < n and src[i].isalpha():
+                i += 1
+            return i
+        i += 1
+    return None
+
+
+def _skip_js_template_part(src: str, i: int) -> tuple[str, int] | None:
+    """Advance inside a JS template literal until closing backtick ('end') or `${` ('expr')."""
+    n = len(src)
+    while i < n:
+        ch = src[i]
+        if ch == "\\":
+            i += 2
+            if i > n:
+                return None
+        elif ch == "`":
+            return "end", i + 1
+        elif ch == "$" and i + 1 < n and src[i + 1] == "{":
+            return "expr", i + 2
+        else:
+            i += 1
+    return None
+
+
+def _skip_js_property_value(src: str, i: int) -> tuple[str, int] | None:
+    """Advance across one object property's value until its terminating `,` or `}` at depth 0."""
+    n = len(src)
+    stack: list[str] = []
+    pairs = {"{": "}", "(": ")", "[": "]"}
+    closers = {"}": "{", ")": "(", "]": "["}
+    has_token = False
+    while i < n:
+        nxt = _skip_js_trivia(src, i)
+        if nxt is None or nxt >= n:
+            return None
+        i = nxt
+        ch = src[i]
+        if not stack and ch in (",", "}"):
+            if not has_token:
+                return None
+            return ch, i + 1
+        has_token = True
+        if ch in ("'", '"', "`"):
+            nxt = _skip_js_string(src, i)
+            if nxt is None:
+                return None
+            i = nxt
+        elif ch == "/":
+            # Reject unquoted `/` (regex literal or division); `//` and `/*` were already skipped as trivia.
+            return None
+        elif ch in pairs:
+            stack.append(ch)
+            i += 1
+        elif ch in closers:
+            if not stack or stack[-1] != closers[ch]:
+                return None
+            stack.pop()
+            i += 1
+        else:
+            i += 1
+    return None
+
+
+def _parse_js_object_keys(src: str, start: int) -> tuple[set[str], int] | None:
+    """Parse top-level bare-identifier or quoted keys of a JS object literal starting right after `{`."""
+    n = len(src)
+    i = start
+    keys: set[str] = set()
+    while i < n:
+        nxt = _skip_js_trivia(src, i)
+        if nxt is None or nxt >= n:
+            return None
+        i = nxt
+        ch = src[i]
+        if ch == "}":
+            return keys, i + 1
+        if ch in ("'", '"'):
+            parsed = _parse_js_quoted_key(src, i)
+            if parsed is None:
+                return None
+            key, i = parsed
+        elif ch in _JS_IDENT_START:
+            j = i + 1
+            while j < n and src[j] in _JS_IDENT_PART:
+                j += 1
+            key, i = src[i:j], j
+        else:
+            return None
+        nxt = _skip_js_trivia(src, i)
+        if nxt is None or nxt >= n or src[nxt] != ":":
+            return None
+        val_end = _skip_js_property_value(src, nxt + 1)
+        if val_end is None:
+            return None
+        delim, i = val_end
+        keys.add(key)
+        if delim == "}":
+            return keys, i
+    return None
+
+
+def _js_object_keys(path: Path, name: str) -> set[str] | None:
+    """Return top-level keys of `export const <name> = { ... }` (or `const <name> = { ... }`) in a JS module."""
+    try:
+        src = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    decl_re = re.compile(rf"(?:export\s+)?const\s+{re.escape(name)}(?![A-Za-z0-9_$])")
+    n = len(src)
+    i = 0
+    depth = 0
+    template_depths: list[int] = []
+    matches: list[set[str]] = []
+    can_start_regex = True
+    after_dot = False
+    while i < n:
+        nxt = _skip_js_trivia(src, i)
+        if nxt is None:
+            return None
+        i = nxt
+        if i >= n:
+            break
+        ch = src[i]
+        if ch in ("'", '"'):
+            nxt = _skip_js_string(src, i)
+            if nxt is None:
+                return None
+            i = nxt
+            can_start_regex = False
+            after_dot = False
+            continue
+        if ch == "`":
+            part = _skip_js_template_part(src, i + 1)
+            if part is None:
+                return None
+            kind, i = part
+            if kind == "expr":
+                template_depths.append(depth)
+                depth += 1
+                can_start_regex = True
+            else:
+                can_start_regex = False
+            after_dot = False
+            continue
+        if ch == "/":
+            if can_start_regex:
+                nxt = _skip_js_regex(src, i)
+                if nxt is None:
+                    return None
+                i = nxt
+                can_start_regex = False
+            else:
+                i += 1
+                can_start_regex = True
+            after_dot = False
+            continue
+        if ch == "{":
+            depth += 1
+            can_start_regex = True
+            after_dot = False
+            i += 1
+            continue
+        if ch == "}":
+            depth -= 1
+            if depth < 0:
+                return None
+            if template_depths and depth == template_depths[-1]:
+                template_depths.pop()
+                part = _skip_js_template_part(src, i + 1)
+                if part is None:
+                    return None
+                kind, i = part
+                if kind == "expr":
+                    template_depths.append(depth)
+                    depth += 1
+                    can_start_regex = True
+                else:
+                    can_start_regex = False
+                after_dot = False
+                continue
+            can_start_regex = False
+            after_dot = False
+            i += 1
+            continue
+        if ch in _JS_IDENT_START:
+            if depth == 0 and not after_dot and (i == 0 or src[i - 1] not in _JS_IDENT_PART):
+                m = decl_re.match(src, i)
+                if m is not None:
+                    j = _skip_js_trivia(src, m.end())
+                    if j is None or j >= n or src[j] != "=":
+                        return None
+                    j = _skip_js_trivia(src, j + 1)
+                    if j is None or j >= n or src[j] != "{":
+                        return None
+                    parsed = _parse_js_object_keys(src, j + 1)
+                    if parsed is None:
+                        return None
+                    keys, i = parsed
+                    matches.append(keys)
+                    can_start_regex = False
+                    after_dot = False
+                    continue
+            j = i + 1
+            while j < n and src[j] in _JS_IDENT_PART:
+                j += 1
+            word = src[i:j]
+            can_start_regex = (not after_dot) and word in _JS_REGEX_PREFIX_KEYWORDS
+            after_dot = False
+            i = j
+            continue
+        can_start_regex = ch in _JS_REGEX_PREFIX_CHARS
+        after_dot = ch == "."
+        i += 1
+    if depth != 0 or template_depths or len(matches) != 1:
+        return None
+    return matches[0]
+
+
+def ade_yolo_provider_registered(provider: str, *, repo_root: Path | None = None) -> bool:
+    """True only when `provider` is registered in both bin/paseo_yolo.py and plugins/ade-yolo/server/yolo-lib.mjs."""
+    if not isinstance(provider, str) or not provider:
+        return False
+    root = repo_root or REPO
+    py_keys = _python_dict_keys(root / "bin" / "paseo_yolo.py", "YOLO_MODE_BY_PROVIDER")
+    js_keys = _js_object_keys(root / "plugins" / "ade-yolo" / "server" / "yolo-lib.mjs", "YOLO_BY_PROVIDER")
+    return py_keys is not None and js_keys is not None and provider in py_keys and provider in js_keys
+
+
 def status_row(acct: Account, *, paseo_config: Path | None = None, run: Callable[..., Any] = subprocess.run,
-               home: Path | None = None) -> dict[str, Any]:
-    """One account's readiness. `ready` needs: the dir, a sign-in as the RIGHT email, a stored credential, and the Paseo
-    provider pointing at exactly this dir."""
+               home: Path | None = None, repo_root: Path | None = None) -> dict[str, Any]:
+    """One account's readiness. `ready` needs: the dir, a sign-in as the RIGHT email, a stored credential, the Paseo
+    provider pointing at exactly this dir, and ade-yolo table registration."""
     d = Path(acct.config_dir)
     identity = profile_identity(acct.config_dir)
     plain = credentials_file_valid(acct.config_dir)
@@ -317,6 +665,7 @@ def status_row(acct: Account, *, paseo_config: Path | None = None, run: Callable
         "credential_stored": plain or keychain,
         "paseo_provider_defined": defined,
         "paseo_provider_points_here": provider_dir == acct.config_dir,
+        "ade_yolo_registered": ade_yolo_provider_registered(acct.paseo_provider, repo_root=repo_root),
     }
     return {
         "id": acct.id, "email": acct.email, "config_dir": acct.config_dir, "paseo_provider": acct.paseo_provider,
@@ -334,4 +683,10 @@ def next_step(acct: Account, checks: dict[str, bool]) -> str | None:
         return "operator: sign in once: " + shlex.join(login_command(acct))
     if not checks["paseo_provider_defined"] or not checks["paseo_provider_points_here"]:
         return f"operator: add provider {acct.paseo_provider!r} to ~/.paseo/config.json (print it: ade-claude-account provider {acct.id}) and `paseo reload`"
+    if not checks.get("ade_yolo_registered", True):
+        return (
+            f"operator: add provider {acct.paseo_provider!r} to YOLO_BY_PROVIDER in "
+            "plugins/ade-yolo/server/yolo-lib.mjs and YOLO_MODE_BY_PROVIDER in "
+            "bin/paseo_yolo.py (mode bypassPermissions; see docs/claude-account-profiles.md section E step 3)"
+        )
     return None
