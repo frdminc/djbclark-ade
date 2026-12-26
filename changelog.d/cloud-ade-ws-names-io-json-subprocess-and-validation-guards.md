@@ -1,0 +1,3 @@
+### Security
+
+- Hardened `bin/ade_ws_names.py` naming, registry, and git helpers with exact primitive/type and Unicode control-character checks, `\A`/`\Z` linear regexes, cursor-based filler trimming, `dir_fd` + `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` path walks (including root-owned macOS `/var`, `/tmp`, and `/etc` alias validation), atomic `O_CREAT | O_EXCL | O_NOFOLLOW` registry writes with `fchmod(0o600)` before `fsync(fd)` and `fsync(dir_fd)`, an O(N) non-recursive JSON pre-parse gate with strict `json.loads` hooks, fail-closed `HOME` / `ADE_WORKER_RUN_STATE` validation, bounded `Popen` git subprocess capture with process-group termination and strict `\n` splitting, and an O(N) ECMA-48 ANSI/control and secret sanitizer (#1828).
