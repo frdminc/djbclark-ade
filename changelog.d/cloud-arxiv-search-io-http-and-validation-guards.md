@@ -1,0 +1,3 @@
+### Security
+
+- Hardened `skills/arxiv-search/scripts/arxiv_search.py` with stdlib-only HTTPS/host/redirect pinning and TLS 1.2+ verification, finite timeout and bounded response reads (`max_bytes + 1`), streaming `expat` XML parsing that rejects DTD/`ENTITY`/`NOTATION`/external entities and enforces size/depth/element/attribute limits, safe regular-file bounded read and atomic `fsync` write helpers (`O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, `S_ISREG`, single-link checks), strict CLI/input validation with `KeyboardInterrupt` exit code `130`, an O(N) idempotent diagnostic sanitizer across stderr and API errors, and expanded offline tests in `tests/test_arxiv_search.py` (#1898)
