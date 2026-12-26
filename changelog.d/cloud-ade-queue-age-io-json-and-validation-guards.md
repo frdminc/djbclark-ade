@@ -1,0 +1,3 @@
+### Security
+
+- Hardened `bin/ade_queue_age.py` with safe descriptor-based state and lock I/O (`O_NOFOLLOW`, `O_NONBLOCK`, `O_CLOEXEC`, regular-file, ownership, strict UTF-8, NUL, surrogate, and size checks plus atomic `dir_fd` + `O_EXCL` + `fchmod`-before-`fsync` writes), iterative JSON depth and finite-value/integer validation, strict timestamp and CLI threshold/host/path validation, bounded subprocess output with `stdin=DEVNULL` and process-group termination, `KeyboardInterrupt` exit 130, and linear-time idempotent `sanitize_diagnostic()` redaction across ANSI, Unicode controls, URL userinfo, headers, cookies, webhooks, OVH credentials, CLI flags, PEM/PPK, DER keys, and percent-encoded variants (#1932)

@@ -1103,3 +1103,329 @@ def test_missing_shim_file_falls_back_to_hermes_not_a_plain_send(tmp_path, monke
     g = Fake({"local": stuck_world("i1")}, load_watch=WATCHER)  # an explicit empty guard is still the documented opt-out
     run_main(g, "--notify", "--paseo-guard", "", state=tmp_path / "t.json")
     assert len(g.sends()) == 1 and not g.pings()
+
+
+# ---------------------------------------------------------------- security hardening
+
+def _join(*parts: str) -> str:
+    return "".join(parts)
+
+
+_HARDENING_SECRET_PROBES = [
+    ("core_sk", _join("sk", "-", "abc", "def123", "456789"), _join("abc", "def123")),
+    ("core_sk_ant", _join("sk", "-ant-", "api", "03-", "XYZ123", "abcDEF456"), _join("XYZ123", "abcDEF456")),
+    ("core_ghp", _join("ghp", "_", "A1b2C3d4", "E5f6G7h8"), "A1b2C3d4"),
+    ("core_gh_pat", _join("github", "_pat_", "11AA", "BB22_cc33"), "BB22_cc33"),
+    ("core_xoxb", _join("xoxb", "-", "123456", "-", "abcdef12"), "abcdef12"),
+    ("core_xapp", _join("xapp", "-", "1-A0123-", "987654321-abcdef"), "987654321"),
+    ("core_akia", _join("AKIA", "1234", "ABCD5678", "EFGH"), "ABCD5678"),
+    ("core_aiza", _join("AIza", "SyA1b2", "C3d4E5f6G7", "h8I9j0K1"), "C3d4E5f6G7"),
+    ("core_ya29", _join("ya29", ".", "a0AfH6SM", "B1c2D3e4F5g6"), "a0AfH6SM"),
+    ("core_hf", _join("hf", "_", "AbCdEfGh", "IjKlMnOpQrSt"), "IjKlMnOpQrSt"),
+    ("core_glpat", _join("glpat", "-", "AbCdEfGh", "1234567890"), "1234567890"),
+    ("core_npm", _join("npm", "_", "12345678", "90abcdef", "12345678"), "90abcdef"),
+    ("core_pypi", _join("pypi", "-", "AgEIcHlwaS", "5vcmcC", "1234567890ab"), "AgEIcHlwaS"),
+    ("core_tskey", _join("tskey", "-", "auth-", "k12345", "CNTRL-abcDEF12"), "CNTRL-abcDEF12"),
+    ("core_sg", _join("SG", ".", "abcdefghijklmnop", ".", "1234567890abcdef"), "abcdefghijklmnop"),
+    ("core_stripe", _join("sk", "_live_", "51AbCdEf", "12345678"), "51AbCdEf"),
+    ("core_whsec", _join("whsec", "_", "AbCdEfGh", "1234567890"), "AbCdEfGh"),
+    ("core_age", _join("AGE-SECRET-KEY-", "1", "QPZRY9X8GF", "2TVDW0S3JN", "54KHCE6MUA"), "QPZRY9X8GF"),
+    ("core_jwt", _join("ey", "JhbGciOiJIUzI1NiJ9", ".", "ey", "JzdWIiOiIxMjM0NTY3ODkw", ".", "s1gN4tUr3"), "JzdWIiOiIxMjM0NTY3ODkw"),
+    ("core_pem_full", _join("-----BEGIN ", "OPENSSH PRIVATE KEY-----\n", "b3BlbnNzaC1rZXktdjEAAAA", "\n-----END ", "OPENSSH PRIVATE KEY-----"), "b3BlbnNzaC"),
+    ("core_pem_trunc", _join("-----BEGIN ", "RSA PRIVATE KEY-----\n", "MIIEpAIBAAKCAQEAxyz123\n", "next=ok"), "MIIEpAIBAAKCAQEAxyz123"),
+    ("core_hex32", _join("deadbeef", "01234567", "89abcdef", "cafebabe"), "cafebabe"),
+    ("webhook_slack", _join("https://hooks.slack.com/", "services/", "T00/B00/XX11YY22ZZ"), "XX11YY22ZZ"),
+    ("webhook_discord", _join("https://discord.com/api/webhooks/", "1234567890/", "abcDEF_123456"), "abcDEF_123456"),
+    ("webhook_office", _join("https://contoso.webhook.office.com/", "webhookb2/secret-path-123"), "secret-path-123"),
+    ("webhook_azure", _join("https://prod-01.westus.logic.azure.com/", "workflows/abc/sig=xyz123"), "xyz123"),
+    ("webhook_zapier", _join("https://hooks.zapier.com/hooks/catch/", "123/abcxyz/"), "abcxyz"),
+    ("webhook_ifttt", _join("https://maker.ifttt.com/trigger/ev/with/key/", "mySecretIftttKey12"), "mySecretIftttKey12"),
+    ("webhook_tg", _join("https://api.telegram.org/bot", "123456789:", "AAHdqTcvCH1vGWJxfSeofSAs"), "AAHdqTcvCH1vGWJxfSeofSAs"),
+    ("ovh_ak", _join("OVH_APPLICATION_KEY", "=", "Ab12Cd34Ef56Gh78"), "Ab12Cd34Ef56Gh78"),
+    ("ovh_as", _join("OVH_APPLICATION_SECRET", "=", "Zy98Xw76Vu54Ts32"), "Zy98Xw76Vu54Ts32"),
+    ("ovh_ck", _join("OVH_CONSUMER_KEY", "=", "Qm12Wn34Ep56Ro78"), "Qm12Wn34Ep56Ro78"),
+    ("ovh_hdr_sig", _join("X-Ovh-Signature: ", "$1$", "0123456789abcdef", "0123456789abcdef01234567"), "0123456789abcdef"),
+    ("ovh_bare_sig", _join("$1$", "0123456789abcdef", "0123456789abcdef01234567"), "0123456789abcdef"),
+    ("ovh_camel", _join("consumerKey", ": ", "Qm12Wn34Ep56Ro78"), "Qm12Wn34Ep56Ro78"),
+    ("https_slashes_3", _join("https:///", "alice:", "MyP4ssw0rd", "@example.com/a"), "MyP4ssw0rd"),
+    ("https_slashes_4", _join("https:////", "alice:", "MyP4ssw0rd", "@example.com/a"), "MyP4ssw0rd"),
+    ("https_slashes_bs", _join("https:\\\\", "alice:", "MyP4ssw0rd", "@example.com/a"), "MyP4ssw0rd"),
+    ("https_slashes_mix", _join("https:/\\", "alice:", "MyP4ssw0rd", "@example.com/a"), "MyP4ssw0rd"),
+    ("slash_at_1", _join("/", "alice:", "MyP4ssw0rd", "@example.com/a"), "MyP4ssw0rd"),
+    ("slash_at_2", _join("//", "alice:", "MyP4ssw0rd", "@example.com/a"), "MyP4ssw0rd"),
+    ("eq_dbl_open_paren", _join("url=((", "alice:", "MyP4ssw0rd", "@example.com))"), "MyP4ssw0rd"),
+    ("eq_dbl_open_brack", _join("url=[[", "https://alice:", "MyP4ssw0rd", "@example.com]]"), "MyP4ssw0rd"),
+    ("eq_dbl_open_kv", _join("token=((", "s3cr3tVal99", "))"), "s3cr3tVal99"),
+    ("eq_dbl_open_quote", _join("token=\"\"", "s3cr3tVal99", "\"\""), "s3cr3tVal99"),
+    ("brack_dbl_slash_up", _join("[[//", "alice:", "MyP4ssw0rd", "@example.com]]"), "MyP4ssw0rd"),
+    ("brack_dbl_slash_bare", _join("[//", "s3cr3tTok", "@example.com]"), "s3cr3tTok"),
+    ("brack_dbl_slash_paren", _join("(//", "alice:", "MyP4ssw0rd", "@example.com)"), "MyP4ssw0rd"),
+    ("https_bare_at", _join("https://", "bareSecretTok", "@example.com/path"), "bareSecretTok"),
+    ("https_bare_at_wss", _join("wss://", "bareSecretTok", "@example.com:7263"), "bareSecretTok"),
+    ("pct_mixed_url", _join("https%3a%2F%2f", "alice%3A", "MyP4ssw0rd", "%40example.com"), "MyP4ssw0rd"),
+    ("pct_mixed_url2", _join("https%253a%2F%2f", "alice%253A", "MyP4ssw0rd", "%40example.com"), "MyP4ssw0rd"),
+    ("basic_underscore_pad", _join("Basic", "_", "dXNlcjpw", "YXNzd29yZA=="), "dXNlcjpw"),
+    ("basic_underscore_nopad", _join("Basic", "_", "dXNlcjpw", "YXNz"), "dXNlcjpw"),
+    ("bearer_underscore", _join("Bearer", "_", "abc123def", "456ghi"), "abc123def"),
+    ("enc1_kv", _join("token", "%3D", "myEnc1Secret"), "myEnc1Secret"),
+    ("enc2_kv", _join("token", "%253D", "myEnc2Secret"), "myEnc2Secret"),
+    ("enc1_kv_colon", _join("api_key", "%3a%20", "myEnc1Key"), "myEnc1Key"),
+    ("enc2_kv_colon", _join("api_key", "%253A%2520", "myEnc2Key"), "myEnc2Key"),
+    ("enc1_bearer", _join("Bearer", "%20", "myEnc1BearerTok"), "myEnc1BearerTok"),
+    ("enc2_bearer", _join("Bearer", "%2520", "myEnc2BearerTok"), "myEnc2BearerTok"),
+    ("enc1_cookie", _join("Cookie", "%3A%20", "session%3D", "enc1CookieVal", "%3B%20a%3D1"), "enc1CookieVal"),
+    ("enc2_cookie", _join("Cookie", "%253A%2520", "session%253D", "enc2CookieVal"), "enc2CookieVal"),
+    ("enc1_cookie_kv", _join("cookie", "%3D", "enc1CookieKvVal"), "enc1CookieKvVal"),
+    ("enc2_cookie_kv", _join("cookie", "%253D", "enc2CookieKvVal"), "enc2CookieKvVal"),
+    ("ppk_hash_only", _join("Private-Hash: ", "dead1234", "beef5678"), "dead1234"),
+    ("ppk_mac_only", _join("Private-MAC: ", "cafe9876", "babe4321"), "cafe9876"),
+    ("ppk_lines", _join("Private-Lines: 2\n", "AAAAB3NzaC1yc2EAAA\n", "BBBBCCCCDDDDEEEE\n", "Private-MAC: ", "1122334455"), "AAAAB3Nza"),
+    ("der_b64_ed25519", _join("MC4CAQAw", "BQYDK2Vw", "BCIE", "ILx1234567890", "abcdefABCDEF12345"), "ILx1234567890"),
+    ("der_b64_ec", _join("MHcCAQEE", "I1234567890", "abcdefABCDEF12345678"), "I1234567890"),
+    ("extra_digest_hdr", _join("Authorization: Digest ", "username=\"u\", response=\"abc123\""), "abc123"),
+    ("extra_json_kv", _join('{"api_key": "', "jsonSecretVal9", '", "ok": true}'), "jsonSecretVal9"),
+    ("cf_split_sk", _join("sk-\u200b", "abc\u200cdef", "12345678"), "12345678"),
+    ("ansi_split_sk", _join("s\x1b[31mk-\x1b[0m", "abc123def", "456789"), "abc123def"),
+    ("cli_token", _join("cmd --token ", "trailTok123"), "trailTok123"),
+    ("cli_token_eq", _join("cmd --access-token=", "trailTokEq456"), "trailTokEq456"),
+    ("cli_password", _join("cmd --password '", "my pass 789", "'"), "my pass 789"),
+    ("cli_secret", _join("cmd --client-secret ", "trailSec321"), "trailSec321"),
+    ("cli_apikey", _join("cmd --api-key=", "trailKey654"), "trailKey654"),
+    ("cli_cookie", _join("curl --cookie \"", "sid=trailCk987", "\""), "trailCk987"),
+    ("cli_user", _join("curl -u ", "alice:trailPw111"), "trailPw111"),
+    ("nested_kv", _join("foo=token=", "nestedSecret99"), "nestedSecret99"),
+]
+
+
+@pytest.mark.parametrize("name,inp,leaked", _HARDENING_SECRET_PROBES, ids=[p[0] for p in _HARDENING_SECRET_PROBES])
+def test_sanitize_diagnostic_redacts_and_is_idempotent(name, inp, leaked):
+    out1 = qa.sanitize_diagnostic(inp)
+    assert leaked not in out1, f"{name} leaked secret in {out1!r}"
+    assert "[REDACTED]" in out1
+    assert qa.sanitize_diagnostic(out1) == out1
+    for ctrl in ("\r", "\n", "\x1b", "\u200b", "\u2028", "\u2029", "\ud800"):
+        assert ctrl not in out1
+
+
+@pytest.mark.parametrize("hdr", [
+    _join("Authorization: Bearer ", "crlfSecretTok", "\r\nX-Safe: ok"),
+    _join("Cookie: ", "sid=crlfCookieVal; theme=dark", "\r\nX-Safe: ok"),
+    _join("Set-Cookie: ", "sid=crlfSetVal; HttpOnly", "\r\nX-Safe: ok"),
+    _join("Authorization:\r\nBearer ", "foldSecretTok", "\r\nX-Safe: ok"),
+])
+def test_sanitize_diagnostic_crlf_headers_idempotent_and_preserve_following_header(hdr):
+    out1 = qa.sanitize_diagnostic(hdr)
+    assert "\r" not in out1 and "\n" not in out1
+    assert "X-Safe: ok" in out1
+    assert "[REDACTED]" in out1
+    assert qa.sanitize_diagnostic(out1) == out1
+
+
+def test_sanitize_diagnostic_strips_ansi_and_preserves_benign_text():
+    ansi_cases = [
+        "\x1b[0m", "\x1b[31m", "\x1b[1;31;40m", "\x1b[38;5;196m", "\x1b[38;2;255;0;128m",
+        "\x1b[38:2::255:0:128m", "\x1b[4:3m", "\x1b[2A", "\x1b[10;20H", "\x1b[2J",
+        "\x1b[?25l", "\x1b[?1049h", "\x1b[>4;2m", "\x1b[<u", "\x1b[=1;1u",
+        "\x1b[0 q", "\x9b31m", "\x1b]0;title\x07", "\x1b]2;title\x1b\\", "\x1b]8;;https://ex\x07link\x1b]8;;\x07",
+        "\x1b]52;c;c2Vj\x07", "\x9d0;title\x9c", "\x1bP1$r0m\x1b\\", "\x1b_Ga=T;AAA\x1b\\",
+        "\x1b(B", "\x1bM",
+    ]
+    for seq in ansi_cases:
+        out = qa.sanitize_diagnostic(f"a{seq}b")
+        assert "\x1b" not in out and "\x9b" not in out and "\x9d" not in out
+        assert "title" not in out and "c2Vj" not in out and "1$r0m" not in out and "Ga=T" not in out
+
+    pres = [
+        "connection refused on port 7263",
+        "https://example.com/api/v1/status?page=2",
+        "11111111-2222-4333-8444-555555555555",
+        "invalid token format",
+        "Basic authentication required",
+        "basic_config_2026",
+        "https://example.com:8443/@alice",
+        "commit a03e60ee45a7",
+        "alice@example.com",
+        "cloud-ade-queue-age-io-json-and-validation-guards",
+        "https://example.com/hello%20world",
+        "progress 50% complete",
+        "mailto:alice@example.com",
+    ]
+    for text in pres:
+        assert qa.sanitize_diagnostic(text) == text
+
+
+def test_real_run_bounds_output_closes_stdin_and_validates_inputs(monkeypatch):
+    rc, out, _ = qa.real_run([sys.executable, "-c", "import sys; print(len(sys.stdin.read()))"], 5)
+    assert rc == 0 and out.strip() == "0"
+
+    assert qa.real_run([], 5)[0] == 127
+    assert qa.real_run([sys.executable, "-c", "pass"], float("nan"))[0] == 127
+    assert qa.real_run([sys.executable, "-c", "pass"], 0)[0] == 127
+    assert qa.real_run([sys.executable, "-c", "pass"], 5, env={"BAD": "a\x00b"})[0] == 127
+
+    monkeypatch.setattr(qa, "_MAX_STDOUT_BYTES", 1024)
+    rc, _, err = qa.real_run([sys.executable, "-c", "import sys; sys.stdout.write('x' * 10000)"], 5)
+    assert rc == 125 and "stdout exceeded" in err
+
+    monkeypatch.setattr(qa, "_MAX_STDERR_BYTES", 1024)
+    rc, _, err = qa.real_run([sys.executable, "-c", "import sys; sys.stderr.write('e' * 10000)"], 5)
+    assert rc == 125 and "stderr exceeded" in err
+
+
+def test_state_io_rejects_symlinks_fifo_oversize_and_invalid_encoding(tmp_path, monkeypatch):
+    real = tmp_path / "real.json"
+    real.write_text(json.dumps({"version": 1, "seen": {"local|a|i|stuck-idle": "2026-12-17T16:00:00Z"}}))
+
+    # Symlink file (live and dangling)
+    link = tmp_path / "link.json"
+    link.symlink_to(real)
+    assert qa.load_state(link) == ({}, {}, False)
+    with pytest.raises(OSError):
+        qa.save_seen(link, {})
+
+    dangling = tmp_path / "dangling.json"
+    dangling.symlink_to(tmp_path / "missing.json")
+    assert qa.load_state(dangling) == ({}, {}, False)
+    with pytest.raises(OSError):
+        qa.save_seen(dangling, {})
+
+    # Symlink parent directory
+    real_dir = tmp_path / "realdir"
+    real_dir.mkdir()
+    sym_dir = tmp_path / "symdir"
+    sym_dir.symlink_to(real_dir)
+    assert qa.load_state(sym_dir / "seen.json") == ({}, {}, False)
+    with pytest.raises(OSError):
+        qa.save_seen(sym_dir / "seen.json", {})
+
+    # Symlink lock file
+    lock_dir = tmp_path / "lockdir"
+    lock_dir.mkdir()
+    (lock_dir / "seen.json.lock").symlink_to(real)
+    code, _, err = run_main(Fake({"local": stuck_world("i1")}, load_watch=WATCHER), "--notify", state=lock_dir / "seen.json")
+    assert code == 2 and "state error" in err
+
+    # FIFO file must fail immediately without blocking
+    if hasattr(os, "mkfifo"):
+        fifo = tmp_path / "fifo.json"
+        os.mkfifo(fifo)
+        assert qa.load_state(fifo) == ({}, {}, False)
+        with pytest.raises(OSError):
+            qa.save_seen(fifo, {})
+
+    # Oversize, invalid UTF-8, NUL byte, bad key
+    monkeypatch.setattr(qa, "MAX_STATE_BYTES", 64)
+    big = tmp_path / "big.json"
+    big.write_text("{" + " " * 100 + "}")
+    assert qa.load_state(big) == ({}, {}, False)
+    with pytest.raises(OSError):
+        qa.save_seen(tmp_path / "bigout.json", {"k": "v" * 100})
+    monkeypatch.setattr(qa, "MAX_STATE_BYTES", 1024 * 1024)
+
+    bad_utf8 = tmp_path / "bad_utf8.json"
+    bad_utf8.write_bytes(b'{"seen": {"\xff": "x"}}')
+    assert qa.load_state(bad_utf8) == ({}, {}, False)
+
+    nul_file = tmp_path / "nul.json"
+    nul_file.write_bytes(b'{"seen": {}}\x00')
+    assert qa.load_state(nul_file) == ({}, {}, False)
+
+    ctrl_key = tmp_path / "ctrl.json"
+    ctrl_key.write_text(json.dumps({"seen": {"a\u200bb": "2026-12-17T16:00:00Z"}}))
+    assert qa.load_state(ctrl_key) == ({}, {}, False)
+
+    # Atomic save refuses NaN and creates 0600 lock + state files
+    with pytest.raises(ValueError):
+        qa.save_seen(tmp_path / "nan.json", {"a": float("nan")})
+    st_ok = tmp_path / "okdir" / "seen.json"
+    run_main(Fake({"local": stuck_world("i1")}, load_watch=WATCHER), "--notify", state=st_ok)
+    assert stat.S_IMODE(os.stat(st_ok).st_mode) == 0o600
+    assert stat.S_IMODE(os.stat(tmp_path / "okdir" / "seen.json.lock").st_mode) == 0o600
+
+
+def test_json_depth_constants_and_timestamp_validation():
+    deep = "[" * (qa.MAX_JSON_DEPTH + 1) + "]" * (qa.MAX_JSON_DEPTH + 1)
+    assert qa._load_json(deep) is None
+    ok_depth = "[" * qa.MAX_JSON_DEPTH + "]" * qa.MAX_JSON_DEPTH
+    assert qa._load_json(ok_depth) is not None
+    for bad in ("NaN", "Infinity", "-Infinity", "1e9999", "1" * 1001, '{"a": "\x00"}', '{"a": "\ud800"}'):
+        assert qa._load_json(bad) is None
+    assert qa._load_json('{"s": "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[["}') is not None
+
+    for bad_ts in (
+        "2026-12-17T16:00:00ZZ",
+        "2026-12-17T16:00:00+25:00",
+        " 2026-12-17T16:00:00Z",
+        "2026-12-17T16:00:00Z\u200b",
+        "9" * 65,
+        True,
+        123,
+    ):
+        assert qa.parse_ts(bad_ts) is None
+    assert qa.parse_ts("2026-12-17T16:00:00z") == NOW
+    assert qa.classify_item(item(age=500), readiness(), "idle", float("nan"), qa.Thresholds())[0] is None
+
+
+def test_cli_validation_keyboard_interrupt_and_guard_cycle(tmp_path, monkeypatch):
+    for bad_args in (
+        ("--grace", "nan"),
+        ("--timeout", "inf"),
+        ("--renotify-after", "nan"),
+        ("--workers", "0"),
+        ("--workers", str(qa.MAX_WORKERS + 1)),
+        ("--host", "-evil"),
+        ("--host", "a\u200bb"),
+        ("--state-file", "a\x00b"),
+    ):
+        code, _, _ = run_main(Fake(), *bad_args)
+        assert code == 2, f"expected exit 2 for {bad_args}"
+
+    code, _, _ = run_main(Fake(), now=float("nan"))
+    assert code == 2
+    code, _, _ = run_main(Fake(), now=1e20)
+    assert code == 2
+
+    def raise_interrupt(*a, **k):
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as mp:
+        mp.setattr(qa, "collect_host", raise_interrupt)
+        assert qa.main([], run=Fake(), now=NOW, stdout=io.StringIO(), stderr=io.StringIO()) == 130
+
+    # Symlink cycle in guard shim fails closed
+    a = tmp_path / "a"
+    b = tmp_path / "b"
+    a.symlink_to(b)
+    b.symlink_to(a)
+    assert qa.guard_usable(str(a)) is False
+    assert qa.guard_usable("bad\x00path") is False
+    assert qa.resolve_server_host(Fake(), "paseo", "srv\u200b1", 5) is None
+    assert qa.watcher_target(
+        Fake(load_watch={"channel": "paseo", "target": WATCHER_ID, "server_id": "srv\u200b1"}),
+        "load-watch", 5,
+    ) is None
+
+    # Non-string agent id skipped
+    w = world([], readiness())
+    w["agents"].append({"id": True, "name": "bool-id", "status": "idle"})
+    rep, _ = qa.collect_host("local", Fake({"local": w}), "paseo", qa.Thresholds(), NOW, 5, 1)
+    assert rep.agents_checked == 1
+
+    # render_table cleans host and reason
+    fnd = qa.Finding(
+        kind="stuck-idle", host="h\x1b[31m\nX", agent_id="a1", agent_name="n", item_id="i1",
+        seq=1, age_s=10.0, delivery_class=1, sender_kind="user", held=False, preview="p",
+        advice="a", context={},
+    )
+    tbl = qa.render_table([qa.HostReport(host="h\x1b[31m", status="unavailable", reason="r\x1b[2J\nbad")], [fnd])
+    assert "\x1b" not in tbl and "\nX" not in tbl and "\nbad" not in tbl
+
+
+def test_sanitize_diagnostic_linear_timing():
+    import time
+
+    for text in ("a" * 50_000, "0123456789abcdef" * 3_125, "https://" * 6_250, "x" * 50_000 + "://u:p@h"):
+        t0 = time.perf_counter()
+        qa.sanitize_diagnostic(text)
+        assert time.perf_counter() - t0 < 0.5
+
