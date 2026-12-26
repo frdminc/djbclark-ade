@@ -33,15 +33,33 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 MARGIN_S = 60.0
+_DEFAULT_BEAT_EVERY_S = 10.0
+_MAX_BUDGET_S = 86400 * 30
+_MAX_PID_DIGITS = 10
 ENV_NAME = "DEADLINE_WAIT_NAME"     # the name this waiter chose for its own registration
 ENV_MARK = "DEADLINE_WAIT_MARK"     # file (inside a private directory) the supervised copy creates once it is running
 ENV_SUP = "DEADLINE_WAIT_SUPERVISOR"  # pid of the supervisor: the supervised copy ends when it is gone (a SIGKILLed supervisor leaves no orphan)
-BEAT_EVERY_S = float(os.environ.get("DEADLINE_WAIT_BEAT_EVERY") or 10.0)   # a Python start per beat: at most one per 10 s (the env is a test seam)
+
+
+def _parse_beat_every(raw: str | None) -> float:
+    if not raw:
+        return _DEFAULT_BEAT_EVERY_S
+    try:
+        value = float(raw)
+    except (ValueError, OverflowError):
+        return _DEFAULT_BEAT_EVERY_S
+    if not math.isfinite(value) or value <= 0:
+        return _DEFAULT_BEAT_EVERY_S
+    return value
+
+
+BEAT_EVERY_S = _parse_beat_every(os.environ.get("DEADLINE_WAIT_BEAT_EVERY"))   # a Python start per beat: at most one per 10 s (the env is a test seam)
 BEAT_GIVE_UP = 3                    # consecutive failed beats before one warning and no more tries
 
 _warned: set[str] = set()
@@ -63,11 +81,40 @@ def deadline_bin() -> str | None:
 
 def safe_name(prefix: str, ident: object) -> str:
     """`prefix-ident` as a deadline name ([A-Za-z0-9_][A-Za-z0-9._-]{0,99})."""
-    return re.sub(r"[^A-Za-z0-9._-]", "-", f"{prefix}-{ident}")[:100]
+    cleaned = re.sub(r"[^A-Za-z0-9._-]", "-", f"{prefix}-{ident}")
+    if not cleaned or cleaned[0] in ".-":
+        cleaned = f"w{cleaned}"
+    return cleaned[:100]
+
+
+def _safe_pos_int_ceil(seconds: object, default: int) -> int:
+    if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
+        return default
+    if isinstance(seconds, float) and not math.isfinite(seconds):
+        return default
+    if seconds <= 0:
+        return default
+    clamped = min(max(seconds, 1), _MAX_BUDGET_S)
+    return math.ceil(clamped)
+
+
+def _valid_budget(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        fval = float(value)
+    except OverflowError:
+        return None
+    if not math.isfinite(fval) or fval < 0:
+        return None
+    return fval
 
 
 def budget_for(own_timeout_s: float, class_budget_s: float) -> float:
-    return min(own_timeout_s, class_budget_s) + MARGIN_S
+    valid = [v for v in (_valid_budget(own_timeout_s), _valid_budget(class_budget_s)) if v is not None]
+    if not valid:
+        return MARGIN_S
+    return min(valid) + MARGIN_S
 
 
 def supervised(tool: str, name: str, budget_s: float, heartbeat_s: float, script: str, argv: list[str],
@@ -83,7 +130,8 @@ def supervised(tool: str, name: str, budget_s: float, heartbeat_s: float, script
         if mark and mine and os.environ["DEADLINE_NAME"] == mine:
             # this is the supervised copy. The three variables were just removed from the environment: a descendant started by this waiter
             # inherits only DEADLINE_NAME (which makes ITS waiters skip registration) and can never beat this record or touch this mark
-            _inner.update(name=mine, sup=int(sup) if sup and sup.isdigit() else 0)
+            sup_pid = int(sup) if sup is not None and sup.isascii() and sup.isdigit() and len(sup) <= _MAX_PID_DIGITS else 0
+            _inner.update(name=mine, sup=sup_pid if sup_pid > 0 else 0)
             try:
                 Path(mark).touch()
             except OSError:
@@ -100,7 +148,8 @@ def supervised(tool: str, name: str, budget_s: float, heartbeat_s: float, script
         return None
     mark = os.path.join(mark_dir, "started")   # absent until the supervised copy creates it
     exe = [script] if os.access(script, os.X_OK) else [sys.executable, script]
-    cmd = [path, "run", "--name", name, "--budget", str(max(1, math.ceil(budget_s))), "--heartbeat", str(max(1, math.ceil(heartbeat_s))),
+    cmd = [path, "run", "--name", name, "--budget", str(_safe_pos_int_ceil(budget_s, 60)),
+           "--heartbeat", str(_safe_pos_int_ceil(heartbeat_s, 30)),
            "--on-expire", "kill", "--stateless", "--", *exe, *argv]
     sys.stdout.flush()
     sys.stderr.flush()
@@ -122,14 +171,23 @@ def supervised(tool: str, name: str, budget_s: float, heartbeat_s: float, script
         except OSError:
             pass
 
-    old = {s: signal.signal(s, forward) for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
+    old: dict[signal.Signals, object] = {}
     try:
+        if threading.current_thread() is threading.main_thread():
+            for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+                try:
+                    old[s] = signal.signal(s, forward)
+                except ValueError:
+                    break
         rc = child.wait()
+        started = os.path.exists(mark)
     finally:
         for s, h in old.items():
-            signal.signal(s, h)
-    started = os.path.exists(mark)
-    shutil.rmtree(mark_dir, ignore_errors=True)
+            try:
+                signal.signal(s, h)
+            except ValueError:
+                pass
+        shutil.rmtree(mark_dir, ignore_errors=True)
     if got and not started:   # cancelled before the wait began: the caller asked it to stop, so it must not wait in this process
         return 128 + got[0]
     if rc == 124:   # stopped by the enforcer, even if expiry landed before the inner copy touched `mark`: never fall back unregistered
@@ -141,6 +199,8 @@ def supervised(tool: str, name: str, budget_s: float, heartbeat_s: float, script
 
 
 def pid_alive(pid: int) -> bool:
+    if type(pid) is not int or pid <= 0:
+        return False
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
