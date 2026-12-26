@@ -1314,12 +1314,40 @@ def operator_disabled(path: Path | None = None) -> set[str]:
 
     try:
         with (path or AIUSE_CONFIG).open("rb") as fh:
-            off = set((tomllib.load(fh).get("disabled_services") or {}).keys())
+            config_off = set((tomllib.load(fh).get("disabled_services") or {}).keys())
     except (OSError, tomllib.TOMLDecodeError):
-        off = set()
-    off |= pi_blocked_services()
-    # a service that draws on a disabled provider's pool is off with it (cursor-cloud on cursor)
-    return off | {s.name for s in SERVICES if s.shares_pool and s.shares_pool in off}
+        config_off = set()
+    # a service that draws on a disabled provider's pool is off with it (shares_pool:
+    # cursor-cloud on cursor; pool[0]: anthropic on omp, cursor-auto on cursor).
+    # Iterate to a fixed point so pool -> shares_pool chains (antigravity ->
+    # antigravity-neon -> antigravity-carbon) are disabled together.
+    changed = True
+    while changed:
+        extra = {
+            s.name
+            for s in SERVICES
+            if s.name not in config_off
+            and (
+                (s.shares_pool and s.shares_pool in config_off)
+                or (s.pool and s.pool[0] in config_off)
+            )
+        }
+        config_off |= extra
+        changed = bool(extra)
+    # `pi_blocked_services()` entries are Pi `Service.name`s (e.g. `"cursor"` is the
+    # `third_party` Pi sublimit only), so expand them through `shares_pool` only without
+    # disabling independent native pools like `cursor-auto` (`pool = ("cursor", "auto")`).
+    off = config_off | pi_blocked_services()
+    changed = True
+    while changed:
+        extra = {
+            s.name
+            for s in SERVICES
+            if s.name not in off and s.shares_pool and s.shares_pool in off
+        }
+        off |= extra
+        changed = bool(extra)
+    return off
 
 
 def _read_snapshot_file() -> tuple[list[Any], float | None]:
