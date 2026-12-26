@@ -1,0 +1,3 @@
+### Fixed
+
+- Hardened `bin/ade_fleet_leads.py` with fail-closed `_git_out` subprocess validation and error handling, strict integer/string validation across lead create/transfer/CAS helpers (including rejecting `bool` `seq` and non-dict `record` responses and malformed `epoch`/`fence_deadline_ms` values), `lead_id` and submodule path-traversal guards, bounded non-blocking regular-file reads (`O_NOFOLLOW`, `O_NONBLOCK`, `O_CLOEXEC`, `S_ISREG`) with strict JSON parsing for claims, strict `_safe_home()` without `pwd` fallback, and `os.lstat` regular-file verification for worker `.ack` markers (#1786).

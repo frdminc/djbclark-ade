@@ -11,9 +11,13 @@ Provides:
 from __future__ import annotations
 
 import json
+import math
+import os
 import re
+import stat
 import subprocess
 import time
+import unicodedata
 from pathlib import Path
 from typing import Any, Callable
 
@@ -23,6 +27,12 @@ import ade_fleet_state as fleet_state
 LEAD_STATES = frozenset({"active", "creating", "transferring"})
 CREATE_FENCE_MS = 90_000
 TRANSFER_FENCE_MS = 120_000
+MAX_CLAIM_BYTES = 1 * 1024 * 1024
+MAX_REPORT_HEAD_BYTES = 4096
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+_FORBIDDEN_CHAR_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}\Z")
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z", re.IGNORECASE)
 
@@ -33,6 +43,126 @@ class FleetLeadError(ValueError):
 
 class FleetLeadConflictError(FleetLeadError):
     """Raised on NATS CAS sequence conflict for `ade.fleet.v1.lead.<repo>`."""
+
+
+def _has_ctrl_or_bidi(text: str) -> bool:
+    return any(ch == "\x00" or unicodedata.category(ch) in _FORBIDDEN_CHAR_CATEGORIES for ch in text)
+
+
+def _strip_ctrl_or_bidi(text: str) -> str:
+    return "".join(ch for ch in text if ch != "\x00" and unicodedata.category(ch) not in _FORBIDDEN_CHAR_CATEGORIES)
+
+
+def _strict_nonempty_str(val: Any, label: str) -> str:
+    if not isinstance(val, str) or not val or val != val.strip() or _has_ctrl_or_bidi(val):
+        raise FleetLeadError(f"invalid {label}: {val!r}")
+    return val
+
+
+def _is_safe_lead_id(lead_id: Any) -> bool:
+    return (
+        isinstance(lead_id, str)
+        and bool(lead_id)
+        and lead_id == lead_id.strip()
+        and "/" not in lead_id
+        and "\\" not in lead_id
+        and "." not in lead_id
+        and not _has_ctrl_or_bidi(lead_id)
+    )
+
+
+def _strict_nonneg_int(val: Any, label: str) -> int:
+    if type(val) is not int or val < 0:
+        raise FleetLeadError(f"invalid {label}: {val!r}")
+    return val
+
+
+def _strict_pos_int(val: Any, label: str) -> int:
+    if type(val) is not int or val <= 0:
+        raise FleetLeadError(f"invalid {label}: {val!r}")
+    return val
+
+
+def _record_nonneg_int(val: Any, default: int | None = 0) -> int | None:
+    if val is None:
+        return default
+    if type(val) is not int or val < 0:
+        return None
+    return val
+
+
+def _safe_home() -> Path | None:
+    raw = os.environ.get("HOME", "")
+    if not isinstance(raw, str) or not raw or raw != raw.strip() or _has_ctrl_or_bidi(raw):
+        return None
+    p = Path(raw)
+    if not p.is_absolute():
+        return None
+    return p
+
+
+def _read_bounded_regular_file(path: Path, max_bytes: int, *, truncate: bool = False) -> bytes:
+    if type(max_bytes) is not int or max_bytes < 0:
+        raise ValueError("max_bytes must be a non-negative int")
+    try:
+        path_s = os.fspath(path)
+    except TypeError as exc:
+        raise ValueError("invalid path") from exc
+    if not isinstance(path_s, str) or not path_s or "\x00" in path_s:
+        raise ValueError("invalid path")
+    fd = os.open(path_s, os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("not a regular file")
+        if not truncate and st.st_size > max_bytes:
+            raise ValueError("file exceeds maximum allowed size")
+        limit = max_bytes if truncate else max_bytes + 1
+        chunks: list[bytes] = []
+        total = 0
+        while total < limit:
+            chunk = os.read(fd, min(65536, limit - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if not truncate and total > max_bytes:
+            raise ValueError("file exceeds maximum allowed size")
+        return b"".join(chunks)
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _loads_strict_json(text: str) -> Any:
+    def _no_dup_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        obj: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in obj:
+                raise ValueError(f"duplicate JSON key: {k!r}")
+            obj[k] = v
+        return obj
+
+    def _reject_constant(token: str) -> Any:
+        raise ValueError(f"non-finite JSON constant: {token!r}")
+
+    def _strict_float(token: str) -> float:
+        val = float(token)
+        if not math.isfinite(val):
+            raise ValueError(f"non-finite JSON float: {token!r}")
+        return val
+
+    try:
+        return json.loads(
+            text,
+            object_pairs_hook=_no_dup_pairs,
+            parse_constant=_reject_constant,
+            parse_float=_strict_float,
+        )
+    except RecursionError as exc:
+        raise ValueError("invalid JSON: recursion depth exceeded") from exc
 
 
 def validate_repo_slug(repo: str) -> str:
@@ -60,7 +190,7 @@ def is_headless_lead_eligible(
             if str(rcfg.get("lead_host") or "auto") == "local":
                 return False, "repo_pinned_local"
         except fleet_cfg.FleetConfigError as exc:
-            return False, f"invalid_repo_fleet_config:{exc}"
+            return False, f"invalid_repo_fleet_config:{_strip_ctrl_or_bidi(str(exc))}"
     return True, "eligible"
 
 
@@ -111,18 +241,24 @@ class CoordFleetLeadClient:
 
     def cas_lead(self, repo: str, expected_seq: int, record: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         validate_repo_slug(repo)
+        expected_seq = _strict_nonneg_int(expected_seq, "expected_seq")
+        if not isinstance(record, dict):
+            raise FleetLeadError("fleet lead cas record must be a dict")
         try:
             res, err = self._client._call(
                 "fleet lead cas",
-                {"repo": repo, "expected_seq": int(expected_seq), "record": record},
+                {"repo": repo, "expected_seq": expected_seq, "record": record},
             )
         except fleet_state.FleetStateConflictError as exc:
             raise FleetLeadConflictError(str(exc)) from exc
         if err is not None:
             raise FleetLeadError(f"fleet lead cas failed: {err}")
-        if not isinstance(res, dict) or not isinstance(res.get("seq"), int):
+        if not isinstance(res, dict) or type(res.get("seq")) is not int or res["seq"] < 0:
             raise FleetLeadError("fleet lead cas returned invalid response")
-        return int(res["seq"]), dict(res.get("record") or record)
+        resp_rec = res.get("record")
+        if resp_rec is not None and not isinstance(resp_rec, dict):
+            raise FleetLeadError("fleet lead cas returned invalid record")
+        return res["seq"], dict(resp_rec if resp_rec is not None else record)
 
     def list_leads(self) -> tuple[list[dict[str, Any]] | None, str | None]:
         res, err = self._client._call("fleet lead list", {})
@@ -167,26 +303,38 @@ def begin_lead_create(
     - `"unreachable"`: owner's server could not be reached (FAIL CLOSED — never spawn duplicate lead!)
     """
     validate_repo_slug(repo)
-    t_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    attempt_id = _strict_nonempty_str(attempt_id, "attempt_id")
+    target_host = _strict_nonempty_str(target_host, "target_host")
+    target_server_id = _strict_nonempty_str(target_server_id, "target_server_id")
+    fence_ms = _strict_pos_int(fence_ms, "fence_ms")
+    t_ms = int(time.time() * 1000) if now_ms is None else _strict_nonneg_int(now_ms, "now_ms")
     seq, rec, err = client.get_lead(repo)
     if err is not None:
         return {"status": "error", "error": err}
+    if rec is not None and not isinstance(rec, dict):
+        return {"status": "error", "error": "coord_bad_record"}
 
     cur_epoch = 0
     prev_owner: dict[str, Any] | None = None
     if rec is not None:
-        cur_epoch = int(rec.get("epoch") or 0)
+        parsed_epoch = _record_nonneg_int(rec.get("epoch"), default=None)
+        if parsed_epoch is None:
+            return {"status": "error", "error": "coord_bad_epoch"}
+        cur_epoch = parsed_epoch
         state = rec.get("state")
         cand = rec.get("candidate") if isinstance(rec.get("candidate"), dict) else None
-        fence_dl = int(cand.get("fence_deadline_ms") or 0) if cand else 0
-        if state in ("creating", "transferring") and t_ms < fence_dl:
-            return {
-                "status": "in_progress",
-                "state": state,
-                "epoch": cur_epoch,
-                "candidate": cand,
-                "fence_deadline_ms": fence_dl,
-            }
+        if state in ("creating", "transferring"):
+            fence_dl = _record_nonneg_int(cand.get("fence_deadline_ms"), default=None) if cand is not None else None
+            if fence_dl is None:
+                return {"status": "error", "error": "coord_bad_fence_deadline"}
+            if t_ms < fence_dl:
+                return {
+                    "status": "in_progress",
+                    "state": state,
+                    "epoch": cur_epoch,
+                    "candidate": cand,
+                    "fence_deadline_ms": fence_dl,
+                }
         if state == "active" and isinstance(rec.get("owner"), dict):
             owner_state = inspect_owner_fn(rec["owner"])
             if owner_state == "live":
@@ -253,7 +401,7 @@ def begin_lead_create(
             "server_id": target_server_id,
             "agent_id": None,
             "attempt_id": attempt_id,
-            "fence_deadline_ms": t_ms + int(fence_ms),
+            "fence_deadline_ms": t_ms + fence_ms,
         },
         "predecessor": prev_owner,
     }
@@ -291,16 +439,22 @@ def commit_lead_create(
     On `aborted_orphan`, caller MUST immediately archive the standby candidate.
     """
     validate_repo_slug(repo)
-    if not UUID_RE.fullmatch(agent_id):
+    expected_seq = _strict_nonneg_int(expected_seq, "expected_seq")
+    epoch = _strict_nonneg_int(epoch, "epoch")
+    attempt_id = _strict_nonempty_str(attempt_id, "attempt_id")
+    host = _strict_nonempty_str(host, "host")
+    server_id = _strict_nonempty_str(server_id, "server_id")
+    if not isinstance(agent_id, str) or not UUID_RE.fullmatch(agent_id):
         raise FleetLeadError(f"invalid agent_id: {agent_id!r}")
+    t_ms = int(time.time() * 1000) if now_ms is None else _strict_nonneg_int(now_ms, "now_ms")
     cur_seq, cur_rec, err = client.get_lead(repo)
     if err is not None:
         return {"status": "error", "error": err}
-    t_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
     if cur_seq != expected_seq or not isinstance(cur_rec, dict) or cur_rec.get("state") != "creating":
-        return {"status": "aborted_orphan", "epoch": int(epoch), "attempt_id": attempt_id, "agent_id": agent_id}
-    if int(cur_rec.get("epoch") or 0) != int(epoch):
-        return {"status": "aborted_orphan", "epoch": int(epoch), "attempt_id": attempt_id, "agent_id": agent_id}
+        return {"status": "aborted_orphan", "epoch": epoch, "attempt_id": attempt_id, "agent_id": agent_id}
+    cur_epoch = _record_nonneg_int(cur_rec.get("epoch"), default=None)
+    if cur_epoch is None or cur_epoch != epoch:
+        return {"status": "aborted_orphan", "epoch": epoch, "attempt_id": attempt_id, "agent_id": agent_id}
     cand = cur_rec.get("candidate") if isinstance(cur_rec.get("candidate"), dict) else None
     if (
         cand is None
@@ -308,20 +462,20 @@ def commit_lead_create(
         or cand.get("host") != host
         or cand.get("server_id") != server_id
     ):
-        return {"status": "aborted_orphan", "epoch": int(epoch), "attempt_id": attempt_id, "agent_id": agent_id}
-    fence_dl = int(cand.get("fence_deadline_ms") or 0)
-    if t_ms >= fence_dl:
+        return {"status": "aborted_orphan", "epoch": epoch, "attempt_id": attempt_id, "agent_id": agent_id}
+    fence_dl = _record_nonneg_int(cand.get("fence_deadline_ms"), default=None)
+    if fence_dl is None or t_ms >= fence_dl:
         return {
             "status": "aborted_orphan",
             "reason": "fence_expired",
-            "epoch": int(epoch),
+            "epoch": epoch,
             "attempt_id": attempt_id,
             "agent_id": agent_id,
         }
     eff_pred = predecessor if predecessor is not None else cur_rec.get("predecessor")
     active_rec: dict[str, Any] = {
         "repo": repo,
-        "epoch": int(epoch),
+        "epoch": epoch,
         "state": "active",
         "owner": {"host": host, "server_id": server_id, "agent_id": agent_id},
         "candidate": None,
@@ -330,8 +484,8 @@ def commit_lead_create(
     try:
         new_seq, committed = client.cas_lead(repo, expected_seq, active_rec)
     except FleetLeadConflictError:
-        return {"status": "aborted_orphan", "epoch": int(epoch), "attempt_id": attempt_id, "agent_id": agent_id}
-    return {"status": "active", "seq": new_seq, "epoch": int(epoch), "record": committed}
+        return {"status": "aborted_orphan", "epoch": epoch, "attempt_id": attempt_id, "agent_id": agent_id}
+    return {"status": "active", "seq": new_seq, "epoch": epoch, "record": committed}
 
 
 def is_orphaned_standby_candidate(
@@ -346,12 +500,20 @@ def is_orphaned_standby_candidate(
     attempt = lbl.get("ade.creating_attempt")
     if not isinstance(attempt, str) or not attempt.strip():
         return False
-    t_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    t_ms = int(time.time() * 1000) if now_ms is None else _strict_nonneg_int(now_ms, "now_ms")
     if lead_record is None:
+        return True
+    if not isinstance(lead_record, dict):
         return True
     state = lead_record.get("state")
     owner = lead_record.get("owner") if isinstance(lead_record.get("owner"), dict) else None
-    if state in ("active", "transferring") and owner is not None and owner.get("agent_id") == agent_id:
+    if (
+        state in ("active", "transferring")
+        and owner is not None
+        and isinstance(agent_id, str)
+        and bool(agent_id)
+        and owner.get("agent_id") == agent_id
+    ):
         # Active or transferring owner is never an orphan standby candidate.
         return False
     if state == "active":
@@ -360,7 +522,9 @@ def is_orphaned_standby_candidate(
     if state == "creating" and cand is not None:
         if cand.get("attempt_id") != attempt:
             return True
-        fence_dl = int(cand.get("fence_deadline_ms") or 0)
+        fence_dl = _record_nonneg_int(cand.get("fence_deadline_ms"), default=None)
+        if fence_dl is None:
+            return True
         return t_ms >= fence_dl
     return True
 
@@ -369,15 +533,31 @@ def is_orphaned_standby_candidate(
 # 4-phase fenced cross-host handoff (`ade-self-session handoff`)
 # ---------------------------------------------------------------------------
 
-def _git_out(repo_dir: Path, args: list[str]) -> tuple[int, str]:
-    r = subprocess.run(
-        ["git", "-C", str(repo_dir), *args],
-        capture_output=True,
-        text=True,
-        timeout=15,
-        check=False,
-    )
-    return r.returncode, r.stdout
+def _git_out(repo_dir: Path | str, args: list[str]) -> tuple[int, str]:
+    if not isinstance(repo_dir, (str, Path)):
+        return 1, ""
+    repo_s = str(repo_dir)
+    if not repo_s or "\x00" in repo_s:
+        return 1, ""
+    if not isinstance(args, (list, tuple)) or any(not isinstance(a, str) or "\x00" in a for a in args):
+        return 1, ""
+    try:
+        r = subprocess.run(
+            ["git", "-C", repo_s, *args],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            check=False,
+        )
+    except (OSError, ValueError, OverflowError, subprocess.SubprocessError):
+        return 1, ""
+    if type(r.returncode) is not int:
+        return 1, ""
+    out = r.stdout if isinstance(r.stdout, str) else ""
+    return r.returncode, out
 
 
 def check_cross_host_handoff_preflight(
@@ -391,13 +571,28 @@ def check_cross_host_handoff_preflight(
     """Step 0 strict preflight (`docs/fleet-load-distribution.md` §XII.E.3):
     returns `{"ok": bool, "blockers": list[str]}` — any blocker forces a normal local handoff."""
     blockers: list[str] = []
-    repo = Path(repo_dir)
+    if not _is_safe_lead_id(lead_id):
+        blockers.append("invalid_lead_id")
+        return {"ok": False, "blockers": blockers}
+
+    if not isinstance(repo_dir, (str, Path)):
+        blockers.append("repo_missing")
+        return {"ok": False, "blockers": blockers}
+    repo_s = str(repo_dir)
+    if not repo_s or "\x00" in repo_s or _has_ctrl_or_bidi(repo_s):
+        blockers.append("repo_missing")
+        return {"ok": False, "blockers": blockers}
+    repo = Path(repo_s)
 
     ok_opt, why_opt = is_headless_lead_eligible(labels, repo_dir=repo)
     if not ok_opt:
         blockers.append(why_opt)
 
-    if not repo.is_dir():
+    try:
+        repo_is_dir = repo.is_dir()
+    except OSError:
+        repo_is_dir = False
+    if not repo_is_dir:
         blockers.append("repo_missing")
         return {"ok": False, "blockers": blockers}
 
@@ -420,6 +615,10 @@ def check_cross_host_handoff_preflight(
     if rc_sub != 0:
         blockers.append("git_submodule_check_failed")
     elif out_sub.strip():
+        try:
+            repo_resolved = repo.resolve(strict=True)
+        except (OSError, ValueError, RuntimeError):
+            repo_resolved = None
         for ln in out_sub.splitlines():
             if not ln:
                 continue
@@ -429,7 +628,21 @@ def check_cross_host_handoff_preflight(
             # Format: " <sha> <path> (<describe>)" or " <sha> <path>"
             parts = ln[1:].split(None, 2)
             if len(parts) >= 2:
-                sub_path = repo / parts[1]
+                sub_rel = parts[1]
+                if repo_resolved is None or "\x00" in sub_rel or _has_ctrl_or_bidi(sub_rel):
+                    blockers.append("dirty_or_unpushed_submodule")
+                    break
+                try:
+                    sub_raw = Path(sub_rel)
+                    if sub_raw.is_absolute():
+                        raise ValueError("absolute submodule path")
+                    sub_path = (repo_resolved / sub_raw).resolve(strict=True)
+                    sub_path.relative_to(repo_resolved)
+                    if sub_path == repo_resolved:
+                        raise ValueError("submodule resolves to repo root")
+                except (OSError, ValueError, RuntimeError):
+                    blockers.append("dirty_or_unpushed_submodule")
+                    break
                 rc_sst, out_sst = _git_out(sub_path, ["status", "--porcelain"])
                 rc_sun, out_sun = _git_out(sub_path, ["log", "HEAD", "--branches", "--not", "--remotes", "--oneline", "-n", "1"])
                 if rc_sst != 0 or rc_sun != 0 or out_sst.strip() or out_sun.strip():
@@ -452,49 +665,107 @@ def check_cross_host_handoff_preflight(
             active_claims = [c for c in _claims.list_claims(strict=True) if _claims.claim_state_active(c)]
         except _claims.ClaimsUnreadableError:
             blockers.append("claims_unreadable")
-    elif claims_dir.is_dir():
-        try:
-            entries = sorted(p for p in claims_dir.iterdir() if p.suffix == ".json" and not p.name.startswith("."))
-        except OSError:
+    else:
+        claims_dir_path: Path | None = None
+        if isinstance(claims_dir, (str, Path)):
+            claims_dir_s = str(claims_dir)
+            if claims_dir_s and "\x00" not in claims_dir_s and not _has_ctrl_or_bidi(claims_dir_s):
+                claims_dir_path = Path(claims_dir_s)
+        if claims_dir_path is None:
             blockers.append("claims_unreadable")
-            entries = []
-        for entry in entries:
+        else:
             try:
-                raw = json.loads(entry.read_text(encoding="utf-8"))
-            except (OSError, ValueError, RecursionError):
-                blockers.append(f"claims_unreadable:{entry.name}")
-                break
-            if not isinstance(raw, dict):
-                blockers.append(f"claims_unreadable:{entry.name}")
-                break
-            doc = _claims._sanitize(raw, entry.stem)
-            if _claims.claim_state_active(doc):
-                active_claims.append(doc)
+                has_claims_dir = claims_dir_path.is_dir()
+            except OSError:
+                blockers.append("claims_unreadable")
+                has_claims_dir = False
+            if has_claims_dir:
+                try:
+                    entries = sorted(p for p in claims_dir_path.iterdir() if p.suffix == ".json" and not p.name.startswith("."))
+                except OSError:
+                    blockers.append("claims_unreadable")
+                    entries = []
+                for entry in entries:
+                    try:
+                        raw_bytes = _read_bounded_regular_file(entry, MAX_CLAIM_BYTES, truncate=False)
+                        raw = _loads_strict_json(raw_bytes.decode("utf-8"))
+                    except (OSError, ValueError, RecursionError):
+                        blockers.append(f"claims_unreadable:{_strip_ctrl_or_bidi(entry.name)}")
+                        break
+                    if not isinstance(raw, dict):
+                        blockers.append(f"claims_unreadable:{_strip_ctrl_or_bidi(entry.name)}")
+                        break
+                    doc = _claims._sanitize(raw, entry.stem)
+                    if _claims.claim_state_active(doc):
+                        active_claims.append(doc)
     for doc in active_claims:
         owner = doc.get("owner") if isinstance(doc.get("owner"), dict) else {}
-        owners = {owner.get("agent"), owner.get("record"), owner.get("session"), doc.get("lead")}
-        if lead_id in owners:
-            blockers.append(f"active_local_claim:{doc.get('id') or 'unknown'}")
+        if any(
+            isinstance(val, str) and val == lead_id
+            for val in (owner.get("agent"), owner.get("record"), owner.get("session"), doc.get("lead"))
+        ):
+            blockers.append(f"active_local_claim:{_strip_ctrl_or_bidi(str(doc.get('id') or 'unknown'))}")
             break
 
     # 6. In-flight workers (`STATUS: working` or `.done` missing `.done.ack`) under reports_dir/<lead_id>/
-    rbase = reports_dir if reports_dir is not None else (Path.home() / ".local" / "state" / "agent-reports")
-    lead_rdir = rbase / lead_id
-    if lead_rdir.is_dir():
-        for done_file in sorted(lead_rdir.glob("*.done")):
-            ack_file = done_file.with_name(done_file.name + ".ack")
-            if not ack_file.exists():
-                blockers.append(f"unacked_worker_done:{done_file.name}")
-                break
-        for rep_file in sorted(lead_rdir.glob("*.md")):
+    rbase: Path | None = None
+    if reports_dir is not None:
+        if isinstance(reports_dir, (str, Path)):
+            rbase_s = str(reports_dir)
+            if rbase_s and "\x00" not in rbase_s and not _has_ctrl_or_bidi(rbase_s):
+                rbase = Path(rbase_s)
+        if rbase is None:
+            blockers.append("reports_unreadable")
+    else:
+        safe_h = _safe_home()
+        if safe_h is None:
+            blockers.append("reports_unreadable")
+        else:
+            rbase = safe_h / ".local" / "state" / "agent-reports"
+
+    if rbase is not None:
+        lead_rdir = rbase / lead_id
+        lead_rdir_ok = False
+        try:
+            rst = os.lstat(lead_rdir)
+            if stat.S_ISDIR(rst.st_mode):
+                lead_rdir_ok = True
+            else:
+                blockers.append("reports_unreadable")
+        except FileNotFoundError:
+            lead_rdir_ok = False
+        except OSError:
+            blockers.append("reports_unreadable")
+        if lead_rdir_ok:
             try:
-                head = rep_file.read_text(encoding="utf-8", errors="replace")[:512]
+                done_files = sorted(lead_rdir.glob("*.done"))
+                rep_files = sorted(lead_rdir.glob("*.md"))
             except OSError:
-                continue
-            first_line = head.splitlines()[0].strip() if head.splitlines() else ""
-            if first_line == "STATUS: working":
-                blockers.append(f"in_flight_worker:{rep_file.name}")
-                break
+                blockers.append("reports_unreadable")
+                done_files = []
+                rep_files = []
+            for done_file in done_files:
+                ack_file = done_file.with_name(done_file.name + ".ack")
+                try:
+                    ast = os.lstat(ack_file)
+                    ack_ok = stat.S_ISREG(ast.st_mode)
+                except OSError:
+                    ack_ok = False
+                if not ack_ok:
+                    blockers.append(f"unacked_worker_done:{_strip_ctrl_or_bidi(done_file.name)}")
+                    break
+            for rep_file in rep_files:
+                try:
+                    raw_head = _read_bounded_regular_file(rep_file, MAX_REPORT_HEAD_BYTES, truncate=True)
+                    head = raw_head.decode("utf-8", errors="replace")
+                except (OSError, ValueError):
+                    blockers.append(f"reports_unreadable:{_strip_ctrl_or_bidi(rep_file.name)}")
+                    break
+                lines = head.splitlines()
+                first_line = lines[0].strip() if lines else ""
+                if first_line == "STATUS: working":
+                    blockers.append(f"in_flight_worker:{_strip_ctrl_or_bidi(rep_file.name)}")
+                    break
 
     return {"ok": len(blockers) == 0, "blockers": blockers}
 
@@ -512,17 +783,25 @@ def begin_lead_transfer(
 ) -> dict[str, Any]:
     """Step 1: fence predecessor `P` by CAS `active(E, owner=P) -> transferring(E, candidate={target, deadline})`."""
     validate_repo_slug(repo)
-    t_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    predecessor_agent_id = _strict_nonempty_str(predecessor_agent_id, "predecessor_agent_id")
+    target_host = _strict_nonempty_str(target_host, "target_host")
+    target_server_id = _strict_nonempty_str(target_server_id, "target_server_id")
+    attempt_id = _strict_nonempty_str(attempt_id, "attempt_id")
+    fence_ms = _strict_pos_int(fence_ms, "fence_ms")
+    t_ms = int(time.time() * 1000) if now_ms is None else _strict_nonneg_int(now_ms, "now_ms")
     seq, rec, err = client.get_lead(repo)
     if err is not None:
         return {"status": "error", "error": err}
     if not isinstance(rec, dict) or rec.get("state") != "active":
         return {"status": "refused", "error": "lead is not in active state"}
     owner = rec.get("owner")
-    if not isinstance(owner, dict) or owner.get("agent_id") != predecessor_agent_id:
+    owner_agent_id = owner.get("agent_id") if isinstance(owner, dict) else None
+    if not isinstance(owner_agent_id, str) or not owner_agent_id or owner_agent_id != predecessor_agent_id:
         return {"status": "refused", "error": "caller is not the active lead owner"}
 
-    epoch = int(rec["epoch"])
+    epoch = _record_nonneg_int(rec.get("epoch"), default=None)
+    if epoch is None:
+        return {"status": "error", "error": "coord_bad_epoch"}
     xfer_rec: dict[str, Any] = {
         "repo": repo,
         "epoch": epoch,
@@ -533,7 +812,7 @@ def begin_lead_transfer(
             "server_id": target_server_id,
             "agent_id": None,
             "attempt_id": attempt_id,
-            "fence_deadline_ms": t_ms + int(fence_ms),
+            "fence_deadline_ms": t_ms + fence_ms,
         },
         "predecessor": rec.get("predecessor"),
     }
@@ -558,26 +837,35 @@ def accept_lead_transfer(
 ) -> dict[str, Any]:
     """Step 2: sole atomic CAS commit by standby successor `S`: `transferring(E, attempt_id) -> active(E+1, owner=S)`."""
     validate_repo_slug(repo)
-    if not UUID_RE.fullmatch(successor_agent_id):
+    expected_seq = _strict_nonneg_int(expected_seq, "expected_seq")
+    expected_epoch = _strict_nonneg_int(expected_epoch, "expected_epoch")
+    attempt_id = _strict_nonempty_str(attempt_id, "attempt_id")
+    successor_host = _strict_nonempty_str(successor_host, "successor_host")
+    successor_server_id = _strict_nonempty_str(successor_server_id, "successor_server_id")
+    if not isinstance(successor_agent_id, str) or not UUID_RE.fullmatch(successor_agent_id):
         raise FleetLeadError(f"invalid successor_agent_id: {successor_agent_id!r}")
+    t_ms = int(time.time() * 1000) if now_ms is None else _strict_nonneg_int(now_ms, "now_ms")
     seq, rec, err = client.get_lead(repo)
     if err is not None:
         return {"status": "error", "error": err}
-    t_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
     if not isinstance(rec, dict) or seq != expected_seq or rec.get("state") != "transferring":
         return {"status": "aborted_fenced", "reason": "transfer_no_longer_pending"}
     cand = rec.get("candidate") if isinstance(rec.get("candidate"), dict) else None
+    cur_epoch = _record_nonneg_int(rec.get("epoch"), default=None)
+    fence_dl = _record_nonneg_int(cand.get("fence_deadline_ms"), default=None) if cand is not None else None
     if (
-        int(rec.get("epoch") or 0) != int(expected_epoch)
+        cur_epoch is None
+        or cur_epoch != expected_epoch
         or cand is None
         or cand.get("attempt_id") != attempt_id
         or cand.get("host") != successor_host
         or cand.get("server_id") != successor_server_id
-        or t_ms >= int(cand.get("fence_deadline_ms") or 0)
+        or fence_dl is None
+        or t_ms >= fence_dl
     ):
         return {"status": "aborted_fenced", "reason": "fence_expired_or_candidate_mismatch"}
 
-    next_epoch = int(expected_epoch) + 1
+    next_epoch = expected_epoch + 1
     active_rec: dict[str, Any] = {
         "repo": repo,
         "epoch": next_epoch,
@@ -608,7 +896,8 @@ def rollback_lead_transfer(
     """Step 3 rollback: after `fence_deadline_ms` elapses, `P` recovers ONLY by CAS-bumping `epoch` to `E+1`,
     permanently fencing any late successor `S`."""
     validate_repo_slug(repo)
-    t_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    predecessor_agent_id = _strict_nonempty_str(predecessor_agent_id, "predecessor_agent_id")
+    t_ms = int(time.time() * 1000) if now_ms is None else _strict_nonneg_int(now_ms, "now_ms")
     seq, rec, err = client.get_lead(repo)
     if err is not None:
         return {"status": "error", "error": err}
@@ -616,13 +905,19 @@ def rollback_lead_transfer(
         return {"status": "not_transferring", "state": rec.get("state") if isinstance(rec, dict) else None}
     owner = rec.get("owner")
     cand = rec.get("candidate") if isinstance(rec.get("candidate"), dict) else None
-    if not isinstance(owner, dict) or owner.get("agent_id") != predecessor_agent_id:
+    owner_agent_id = owner.get("agent_id") if isinstance(owner, dict) else None
+    if not isinstance(owner_agent_id, str) or not owner_agent_id or owner_agent_id != predecessor_agent_id:
         return {"status": "refused", "error": "caller is not transferring owner"}
-    fence_dl = int(cand.get("fence_deadline_ms") or 0) if cand else 0
+    fence_dl = _record_nonneg_int(cand.get("fence_deadline_ms"), default=None) if cand is not None else None
+    if fence_dl is None:
+        return {"status": "error", "error": "coord_bad_fence_deadline"}
     if t_ms < fence_dl:
         return {"status": "fence_not_expired", "fence_deadline_ms": fence_dl}
 
-    next_epoch = int(rec["epoch"]) + 1
+    cur_epoch = _record_nonneg_int(rec.get("epoch"), default=None)
+    if cur_epoch is None:
+        return {"status": "error", "error": "coord_bad_epoch"}
+    next_epoch = cur_epoch + 1
     rolled_rec: dict[str, Any] = {
         "repo": repo,
         "epoch": next_epoch,
@@ -661,7 +956,7 @@ def lookup_lead_send_fence(
     """
     if not leads or not isinstance(agent_id, str) or not agent_id:
         return None
-    t_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    t_ms = int(time.time() * 1000) if now_ms is None else _strict_nonneg_int(now_ms, "now_ms")
     for rec in leads:
         if not isinstance(rec, dict):
             continue
@@ -670,19 +965,19 @@ def lookup_lead_send_fence(
         pred = rec.get("predecessor") if isinstance(rec.get("predecessor"), dict) else None
         cand = rec.get("candidate") if isinstance(rec.get("candidate"), dict) else None
         if state == "transferring" and owner and owner.get("agent_id") == agent_id:
-            fence_dl = int(cand.get("fence_deadline_ms") or 0) if cand else 0
+            fence_dl = _record_nonneg_int(cand.get("fence_deadline_ms"), default=0) if cand is not None else 0
             return {
                 "action": "defer_transferring",
                 "repo": rec.get("repo"),
-                "epoch": rec.get("epoch"),
-                "fence_expired": bool(fence_dl and t_ms >= fence_dl),
+                "epoch": _record_nonneg_int(rec.get("epoch"), default=None),
+                "fence_expired": bool(fence_dl is not None and fence_dl > 0 and t_ms >= fence_dl),
                 "target_host": cand.get("host") if cand else None,
             }
         if state == "active" and pred and pred.get("agent_id") == agent_id and owner and owner.get("agent_id") != agent_id:
             return {
                 "action": "redirect",
                 "repo": rec.get("repo"),
-                "epoch": rec.get("epoch"),
+                "epoch": _record_nonneg_int(rec.get("epoch"), default=None),
                 "target_agent_id": owner.get("agent_id"),
                 "target_server_id": owner.get("server_id"),
                 "target_host": owner.get("host"),
