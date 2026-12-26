@@ -109,7 +109,7 @@ AUDITED = 'audited_base = "v0.21.1"'
 def test_shipped_registry_is_valid():
     entries = fp.load_registry()
     by_id = {e["id"]: e for e in entries}
-    assert len(by_id) == len(entries) == 87
+    assert len(by_id) == len(entries) == 90
     host_channel_sub_recover = by_id["paseo-host-channel-sub-recover"]
     assert host_channel_sub_recover["component"] == "paseo"
     assert host_channel_sub_recover["repo"] == "frdminc/paseo"
@@ -120,6 +120,19 @@ def test_shipped_registry_is_valid():
     assert host_channel_sub_recover["upstream"] == "https://github.com/getpaseo/paseo/issues/14689"
     assert host_channel_sub_recover["trial_required"] is False
     assert host_channel_sub_recover["order"] == 156
+    queue_picks = {
+        "paseo-queue-codex-turn-identification": (45, "upstreamed", ["desktop-build-16"], 157),
+        "paseo-queue-promote-admission": (46, "carried", ["desktop-build-16"], 158),
+        "paseo-queue-visible-depth": (48, "carried", ["desktop-build-16", "android-build-16"], 159),
+    }
+    for pick_id, (pr, status, targets, order) in queue_picks.items():
+        pick = by_id[pick_id]
+        assert pick["repo"] == "frdminc/paseo"
+        assert pick["pr"] == pr
+        assert pick["status"] == status
+        assert pick["targets"] == targets
+        assert pick["order"] == order
+        assert pick["trial_required"] is False
     upstream_backports = {
         "paseo-upstream-invalid-session-mode-drop": ("657e94e8ebcb6fe50040cacfe29050bfad94b9bd", 144, False),
         "paseo-upstream-durable-agent-subscriptions": ("b97d21a7dfac3c1035f13ea607c42ca8d6def5b4", 145, True),
