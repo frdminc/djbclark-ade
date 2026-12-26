@@ -135,6 +135,39 @@ min_headroom = 60.0
 model_families = ["sonnet", "haiku"]
 separate_roles = ["techno-euphora-lead"]
 
+# Value-based plan-to-API failover (operator ruling 2026-12-21, #1865).
+# For each requested kind/model, the router compares every eligible route serving the same
+# canonical model: a monthly plan route costs ~$0/MTok at the margin while above its effective
+# floor (including keeper_low_bid), whereas a metered API/credits route costs per-token API
+# list price (`prices_usd_per_mtok`). When the plan route is ineligible (below reserve,
+# keeper-blocked, or short) and an accepted API route is fresh, unlatched, and within the
+# spend ceiling below, the router fails over to the API route with a dispatch_warnings entry
+# and log line instead of returning (none).
+#
+# Conservative defaults protect the $200/month Claude Max API credit grant from quiet plan
+# exhaustion. Override any key in `~/.config/djbclark-ade/local.toml` under `[routing.api_failover]`:
+# - `enabled`: set false to disable API failover globally.
+# - `max_window_spend_usd`: max USD spent in the current grant/billing window (from aiuse
+#   `spent_usd` or `refill_capacity - balance_usd`, or Paseo `balances` `limit - remaining`);
+#   default 50.0 (25% of a $200 monthly grant). Set 0.0 to disallow failover.
+# - `max_window_spend_pct`: fallback window-spend percentage ceiling (`100 - remaining`, default
+#   25.0%) used when dollar fields are absent from the quota reading.
+# - `min_balance_usd`: minimum remaining USD balance required for failover when `balance_usd`
+#   is reported (default 20.0).
+# - `prices_usd_per_mtok`: base input API list prices ($/MTok, matching bin/claude-cost-mix)
+#   used to rank routes by marginal cost and format failover warnings (`~$X/MTok`).
+[routing.api_failover]
+enabled = true
+max_window_spend_usd = 50.0
+max_window_spend_pct = 25.0
+min_balance_usd = 20.0
+
+[routing.api_failover.prices_usd_per_mtok]
+claude-opus-5-5 = 4.0
+claude-sonnet-5-5 = 2.0
+claude-haiku-5-5 = 0.1
+claude-fable-5-2 = 8.0
+
 # Bind aiuse account labels to Pi provider IDs. A generic provider requires a
 # measured primary row. Model profiles below supply the model ID and effort.
 [routing.account_providers.clinepass]
@@ -403,19 +436,20 @@ cli = "pi (Claude Max monthly API credits via Anthropic API)"
 ready_probe = "pi"
 agent = "pi"
 pool = ["omp", "claude"]
-good_at = { api-only = 1, judgment = 2, code = 13, bulk = 35 }
+good_at = { api-only = 1, judgment = 2, code = 13, bulk = 35, ui-automation = 2 }
 billing = "credits"
 # Adversary rounds and other judgment slices (operator 2026-10-23): Opus 5.5 at high on the API credits
 # rather than on the shared Claude weekly window that ran out 2.6 days early on 2026-10-20. Rank 2 puts
 # it behind claude (1) in a plain `route`, ahead once claude is drained or an under-spent grant earns
-# the burn-first bonus. judgment_tier makes it eligible for judgment (frontier stays on claude/codex/
-# antigravity: anthropic has no frontier row).
+# the burn-first bonus. ui-automation (rank 2, Sonnet 5.5 high) gives plan-to-API failover when claude
+# is below its keeper floor (operator ruling 2026-12-21, #1865). judgment_tier makes it eligible for
+# judgment (frontier stays on claude/codex/antigravity: anthropic has no frontier row).
 judgment_tier = true
 measured_only = true
-note = "Claude Max monthly API credits (expiring grant, aiuse omp/claude) via Pi Anthropic API; API-only work first, then judgment (adversary rounds), else code/bulk so the credits are spent before the reset."
+note = "Claude Max monthly API credits (expiring grant, aiuse omp/claude) via Pi Anthropic API; API-only work first, then judgment (adversary rounds) / ui-automation / code / bulk with plan-to-API value failover."
 grant_days = 30
 access = "cli-only"
-models = { api-only = "anthropic/claude-sonnet-5-5 --effort high", judgment = "anthropic/claude-opus-5-5 --effort high", code = "anthropic/claude-sonnet-5-5 --effort high", bulk = "anthropic/claude-haiku-5-5 --effort low" }
+models = { api-only = "anthropic/claude-sonnet-5-5 --effort high", judgment = "anthropic/claude-opus-5-5 --effort high", code = "anthropic/claude-sonnet-5-5 --effort high", bulk = "anthropic/claude-haiku-5-5 --effort low", ui-automation = "anthropic/claude-sonnet-5-5 --effort high" }
 
 [[service]]
 name = "codex"

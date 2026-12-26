@@ -69,6 +69,26 @@ a quota snapshot, so running workers can still spend quota after a plan is print
 The router uses the static reservation today. Automatic derivation from live seat placement is follow-up work
 using the seat-to-pool lookup tracked in [aiuse #69](https://github.com/djbclark/aiuse/issues/69).
 
+A2.2. **Value-based route choice per model and plan-to-API failover (operator 2026-12-21, #1865).** For each kind,
+the router groups candidate routes by canonical model (`claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5`)
+and prices each route from the readers it already has (`aiuse`, `paseo usage`, and `[routing.api_failover].prices_usd_per_mtok`,
+matching `bin/claude-cost-mix`; no paid API call is ever made to price):
+- A healthy local subscription plan route (`claude`, `claude-mit`) costs `$0/MTok` at the margin while above its
+  effective floor (including `[routing.keeper_low_bid]` for transient workers) and ALWAYS beats a more expensive API
+  route for the same canonical model (even when the API grant carries a `burn_first` bonus).
+- When the plan route is ineligible (below reserve, keeper-blocked, or stale/unknown), an accepted, fresh, unlatched
+  metered API route for the same model (`anthropic`, `pi/anthropic/claude-*`) takes the slice instead of returning
+  `(none)` — carrying the right `paseo run --provider pi/anthropic/... --thinking ...` dispatch line, a
+  `dispatch_warnings` entry (`plan pool below reserve; using pi/anthropic API at ~$X/MTok (...)`), and a stderr
+  `route_agent: failover <kind>: ...` log line. A stale or unknown reading fails closed for that route only, not for
+  the model. When every route is ineligible, `(none)` names each candidate route's reason (`routes ineligible: ...`).
+- **Guards:** `[routing.api_failover]` in `config/ade.toml` bounds failover spend on the monthly credit grant (defaults:
+  `enabled = true`, `max_window_spend_usd = 50.0`, `max_window_spend_pct = 25.0` fallback when dollar fields are absent,
+  `min_balance_usd = 20.0`). Override any key in `~/.config/djbclark-ade/local.toml` under `[routing.api_failover]`.
+  The Pi spend-cap latch (`pi_blocked_services()`), Pi pool acceptance (`config/pi-pool-acceptance.toml`),
+  `never_route`, keeper reserve, and frontier/Mythos rules (no `frontier` row on `anthropic`) all still apply.
+  `route_agent.py policy --md` prints the active failover table and spend ceiling.
+
 A2a. **Unattended dispatch (2026-11-12):** `Choice.dispatch` adds the provider-native mode from `[dispatch].unattended_modes`: Claude `bypassPermissions`, Codex and Antigravity `full-access`. Pi reports no selectable modes in `paseo provider ls --json`, so no mode is passed. This prevents workers from inheriting Default permissions.
 A2b. **PR Radar adapter (2026-11-14):** `bin/pr-radar-route` is the routing script of the pr-radar Paseo plugin (a third-party
 plugin; it runs the script with its context JSON on stdin and reads launch overrides from stdout). It is the **single
@@ -105,7 +125,7 @@ A5. **Model families: the newest version, automatically (operator 2026-11-21).**
 | Pool (router service) | Paseo provider | Billing | Notes |
 |---|---|---|---|
 | B1. `claude` | claude | subscription (5-hour and weekly windows; Fable a <=50% sublimit of the weekly) | the lead's own pool; Opus judgment, Sonnet code, Fable frontier (Fable short: wait for the window, never Opus; 2026-11-13, `bin/fable-wait`) |
-| B2. `anthropic` (replaces retired `omp`, 2026-12-19) | `pi` (`pi/anthropic/claude-*`) | the Claude Max plan's monthly API credits (`aiuse` `omp`/`claude`, `anthropic:claude_api`, expiring grant) | `api-only` first (r1, Sonnet 5.5 high), then judgment (r2, Opus 5.5 high), code (r13, Sonnet 5.5 high), bulk (r35, Haiku 5.5 low); no frontier row; `pool = ["omp", "claude"]` isolates it from familyless `paseo usage` `omp:opencode-go.*` reports; `measured_only = true`, `ready_probe = "pi"`, globally accepted in `config/pi-pool-acceptance.toml` |
+| B2. `anthropic` (replaces retired `omp`, 2026-12-19) | `pi` (`pi/anthropic/claude-*`) | the Claude Max plan's monthly API credits (`aiuse` `omp`/`claude`, `anthropic:claude_api`, expiring grant) | `api-only` first (r1, Sonnet 5.5 high), then judgment (r2, Opus 5.5 high), `ui-automation` (r2, Sonnet 5.5 high, added 2026-12-21 #1865), code (r13, Sonnet 5.5 high), bulk (r35, Haiku 5.5 low); no frontier row; `pool = ["omp", "claude"]` isolates it from familyless `paseo usage` `omp:opencode-go.*` reports; `measured_only = true`, `ready_probe = "pi"`, globally accepted in `config/pi-pool-acceptance.toml`; takes value-based plan-to-API failover (A2.2) within `[routing.api_failover]` spend limits |
 | B3. `codex` | codex | subscription: ChatGPT/Codex monthly plan windows (aiuse `openai:codex`, pool family `default`), isolated from the separate `openai_api` prepaid credits (operator ruling + live proof 2026-11-28: `gpt-6.2-astra` runs on the monthly plan while API credits are $0; supersedes the 2026-11-17 split) | the newest `gpt-*-astra` for frontier only; the newest `gpt-*-sol` (family, A5; gpt-6.2-sol today) for judgment, code (rank 13, ahead of `cursor-auto`'s 14), research and `ui-automation` (rank 4), and `gpt-*-luna` for bulk/mechanical, only while the subscription window is fresh and at least `plenty_min` |
 | B3a. `codex-subscription` (merged into B3, 2026-11-28) | codex | retired split row | merged back into B3 (`codex`, `pool = ["codex", "default"]`) once live verification confirmed `gpt-*-astra` and `gpt-*-sol` bill the monthly Codex subscription rather than OpenAI API prepaid credits |
 | B4. `cursor-auto`, `cursor` | `cursor` (fallback: `pi`) | subscription (Auto and third-party sublimits) | Auto (`cursor/default`) and Composer 2.5 (`cursor/composer-2.5`) prefer Paseo's native `cursor` ACP provider when `paseo provider ls` shows `cursor` available (2026-12-21); when native `cursor` is unavailable and `pi` is available, both fall back to `pi/cursor/*` (`pi/cursor/auto`, `pi/cursor/composer-2.5`) with a `dispatch_warnings` entry naming the native status. Native-vs-Pi fallback is decided from the local host's `paseo provider ls` only (remote fleet hosts without the selected effective provider reject the candidate rather than falling back remotely, failing safe like `service_ready`). GrokBot's separate Cursor pool (`grok-bot`) is never a target. See B4b for headless Linux `--trust` trade-offs |

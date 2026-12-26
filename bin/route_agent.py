@@ -461,6 +461,70 @@ def _parse_keeper_reserve(routing: dict[str, Any]) -> KeeperReserve | None:
                          frozenset(roles) | {"thought-thread"})
 
 
+DEFAULT_API_PRICES_USD_PER_MTOK: dict[str, float] = {
+    "claude-opus-5-5": 4.0,
+    "claude-sonnet-5-5": 2.0,
+    "claude-haiku-5-5": 0.1,
+    "claude-fable-5-2": 8.0,
+}
+
+
+@dataclass(frozen=True)
+class ApiFailoverConfig:
+    enabled: bool = True
+    max_window_spend_usd: float = 50.0
+    max_window_spend_pct: float = 25.0
+    min_balance_usd: float = 20.0
+    prices_usd_per_mtok: dict[str, float] = field(
+        default_factory=lambda: dict(DEFAULT_API_PRICES_USD_PER_MTOK)
+    )
+
+
+def _parse_api_failover(routing: dict[str, Any]) -> ApiFailoverConfig:
+    raw = routing.get("api_failover")
+    if raw is None:
+        return ApiFailoverConfig()
+    if not isinstance(raw, dict):
+        raise ValueError("routing.api_failover must be a table")
+    allowed = {"enabled", "max_window_spend_usd", "max_window_spend_pct",
+               "min_balance_usd", "prices_usd_per_mtok"}
+    unknown = set(raw) - allowed
+    if unknown:
+        raise ValueError(f"invalid routing.api_failover keys: {sorted(unknown)}")
+    enabled = raw.get("enabled", True)
+    if not isinstance(enabled, bool):
+        raise ValueError("routing.api_failover.enabled must be a bool")
+    max_usd = raw.get("max_window_spend_usd", 50.0)
+    if isinstance(max_usd, bool) or not isinstance(max_usd, (int, float)) or not math.isfinite(max_usd) or max_usd < 0:
+        raise ValueError("routing.api_failover.max_window_spend_usd must be a finite number >= 0")
+    max_pct = raw.get("max_window_spend_pct", 25.0)
+    if isinstance(max_pct, bool) or not isinstance(max_pct, (int, float)) or not math.isfinite(max_pct) or not 0 <= max_pct <= 100:
+        raise ValueError("routing.api_failover.max_window_spend_pct must be between 0 and 100")
+    min_bal = raw.get("min_balance_usd", 20.0)
+    if isinstance(min_bal, bool) or not isinstance(min_bal, (int, float)) or not math.isfinite(min_bal) or min_bal < 0:
+        raise ValueError("routing.api_failover.min_balance_usd must be a finite number >= 0")
+    raw_prices = raw.get("prices_usd_per_mtok")
+    prices = dict(DEFAULT_API_PRICES_USD_PER_MTOK)
+    if raw_prices is not None:
+        if not isinstance(raw_prices, dict):
+            raise ValueError("routing.api_failover.prices_usd_per_mtok must be a table")
+        for model_key, price in raw_prices.items():
+            if not isinstance(model_key, str) or not model_key.strip():
+                raise ValueError("routing.api_failover.prices_usd_per_mtok keys must be non-empty strings")
+            if isinstance(price, bool) or not isinstance(price, (int, float)) or not math.isfinite(price) or price < 0:
+                raise ValueError(
+                    f"routing.api_failover.prices_usd_per_mtok.{model_key} must be a finite number >= 0"
+                )
+            prices[model_key.strip().lower()] = float(price)
+    return ApiFailoverConfig(
+        enabled=enabled,
+        max_window_spend_usd=float(max_usd),
+        max_window_spend_pct=float(max_pct),
+        min_balance_usd=float(min_bal),
+        prices_usd_per_mtok=prices,
+    )
+
+
 def load_policy(path: Path | str) -> dict[str, Any]:
     """Parse and validate config/routing.toml (or ROUTING_POLICY).
 
@@ -593,7 +657,7 @@ def apply_policy(data: dict[str, Any]) -> None:
     global CALIBRATE_SUGGEST_WORSE_BELOW
     global CALIBRATE_SUGGEST_WORSE_DELTA, CALIBRATE_SUGGEST_BETTER_ABOVE
     global CALIBRATE_SUGGEST_BETTER_DELTA
-    global LEAD_FABLE_ALLOWED, KEEPER_RESERVE
+    global LEAD_FABLE_ALLOWED, KEEPER_RESERVE, API_FAILOVER
 
     POLICY = data
     try:
@@ -604,6 +668,7 @@ def apply_policy(data: dict[str, Any]) -> None:
 
         KINDS = tuple(routing["kinds"])
         KEEPER_RESERVE = _parse_keeper_reserve(routing)
+        API_FAILOVER = _parse_api_failover(routing)
         BURN_FIRST_MIN = float(routing["burn_first_min"])
         BURN_FIRST_BONUS = float(routing["burn_first_bonus"])
         BURN_FIRST_WASTE_MIN = float(routing["burn_first_waste_min"])
@@ -756,6 +821,13 @@ def policy_public() -> dict[str, Any]:
                                    "model_families": list(KEEPER_RESERVE.model_families),
                                    "separate_roles": sorted(KEEPER_RESERVE.separate_roles)}}
                if KEEPER_RESERVE else {}),
+            "api_failover": {
+                "enabled": API_FAILOVER.enabled,
+                "max_window_spend_usd": API_FAILOVER.max_window_spend_usd,
+                "max_window_spend_pct": API_FAILOVER.max_window_spend_pct,
+                "min_balance_usd": API_FAILOVER.min_balance_usd,
+                "prices_usd_per_mtok": dict(sorted(API_FAILOVER.prices_usd_per_mtok.items())),
+            },
         },
         "calibrate": {
             "min_outcomes": CALIBRATE_MIN_OUTCOMES,
@@ -821,6 +893,15 @@ def policy_markdown() -> str:
         lines.append(f"| keeper reserved pools | {', '.join(sorted(KEEPER_RESERVE.pools))} |")
         lines.append(f"| keeper low-bid floor | {KEEPER_RESERVE.min_headroom:g}% |")
         lines.append(f"| keeper low-bid families | {', '.join(KEEPER_RESERVE.model_families)} |")
+    lines.append(f"| routing.api_failover.enabled | {'true' if API_FAILOVER.enabled else 'false'} |")
+    lines.append(
+        f"| routing.api_failover spend ceiling | ${API_FAILOVER.max_window_spend_usd:g}/window "
+        f"(fallback {API_FAILOVER.max_window_spend_pct:g}%), min balance ${API_FAILOVER.min_balance_usd:g} |"
+    )
+    prices_str = ", ".join(
+        f"{m}={format_mtok_price(p)}" for m, p in sorted(API_FAILOVER.prices_usd_per_mtok.items())
+    )
+    lines.append(f"| routing.api_failover.prices_usd_per_mtok | {prices_str} |")
     d = POLICY["dispatch"]
     lines.append(f"| routing.never_route | {', '.join(sorted(NEVER_ROUTE))} |")
     scoped = "; ".join(f"{n}: {', '.join(sorted(v.repos))} only" + (f", >= {v.min_headroom:g}% left" if v.min_headroom else "")
@@ -844,6 +925,38 @@ def policy_markdown() -> str:
     lines.append(f"| routing.pace_penalty_above | {PACE_PENALTY_ABOVE} |")
     lines.append(f"| routing.pace_penalty | {PACE_PENALTY} |")
     lines.append(f"| routing.pace_penalty_judgment_factor | {PACE_PENALTY_JUDGMENT_FACTOR} |")
+    failover_rows: list[str] = []
+    live_svcs = [s for s in SERVICES if not s.retired and not is_never_routed(s.name)]
+    for kind in KINDS:
+        for svc in live_svcs:
+            if kind not in svc.good_at or not is_api_route(svc):
+                continue
+            peers = api_failover_plan_peers(svc, kind, live_svcs)
+            if not peers:
+                continue
+            model = canonical_model_id(svc.models.get(kind))
+            cost = route_marginal_cost_usd_per_mtok(svc, kind)
+            price_label = format_mtok_price(cost) if cost is not None else "unknown"
+            route_label = f"{svc.acp_agent}/{svc.name}" if svc.acp_agent == "pi" else svc.name
+            plan_names = ", ".join(p.name for p in peers)
+            failover_rows.append(
+                f"| {kind} | `{model}` | {plan_names} ($0/MTok) | {route_label} ({price_label}) |"
+            )
+    if failover_rows:
+        lines += [
+            "",
+            "## Value failover (plan -> API)",
+            "",
+            ("Routes sharing one canonical model rank by marginal cost: a healthy plan route ($0/MTok) wins; "
+             "when below reserve or keeper-blocked, an accepted, fresh, unlatched API route within "
+             f"`[routing.api_failover]` (${API_FAILOVER.max_window_spend_usd:g} / "
+             f"{API_FAILOVER.max_window_spend_pct:g}% window cap, ${API_FAILOVER.min_balance_usd:g} min balance) "
+             "takes the slice with a `dispatch_warnings` entry."),
+            "",
+            "| kind | model | plan route(s) | API failover route |",
+            "|---|---|---|---|",
+            *failover_rows,
+        ]
     lead = POLICY.get("lead")
     if lead:
         lines += ["", "## Lead / orchestrator session", "",
@@ -1013,6 +1126,32 @@ def pi_blocked_services() -> set[str]:
             if key in pi_services and (not isinstance(record, dict)
                                        or record.get("reason") not in ("quota", "billing")
                                        or pi_latch_active(record))}
+
+
+def pi_latch_reason(name: str) -> str | None:
+    """Return a non-secret latch reason when `name` is currently latched in `pi_block_state_path()`."""
+    if name not in pi_latch_keys():
+        return None
+    try:
+        data = json.loads(pi_block_state_path().read_text())
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        return "Pi spend-cap latch state unreadable (failing closed)"
+    if (not isinstance(data, dict) or data.get("schema_version") != 1
+            or not isinstance(data.get("blocked"), dict)):
+        return "Pi spend-cap latch state malformed (failing closed)"
+    record = data["blocked"].get(name)
+    if record is None:
+        return None
+    if not isinstance(record, dict):
+        return "Pi spend-cap latch active"
+    reason = record.get("reason")
+    if reason in ("quota", "billing") and not pi_latch_active(record):
+        return None
+    until = record.get("until")
+    detail = f" ({reason}" + (f" until {until}" if isinstance(until, str) and until else "") + ")" if isinstance(reason, str) and reason else ""
+    return f"Pi spend-cap latch active{detail}"
 
 
 def pi_acceptance_path() -> Path:
@@ -1530,7 +1669,11 @@ def _folds_as_accounts(seen: list[tuple[str | None, Any]], who: tuple[str | None
 # per-account metadata an aiuse row attaches to its pool entry (`_providers_from_available`); `_merge_pool` keeps it across a fold
 PI_ACCOUNT_POOLS = {"clinepass": "clinepass", "go": "opencode-go"}
 
-ACCOUNT_FIELDS = ("pi_account_readings", "account", "floor_percent", "headroom_above_floor_percent", "monthly_price", "other_accounts")
+ACCOUNT_FIELDS = (
+    "pi_account_readings", "account", "floor_percent", "headroom_above_floor_percent",
+    "monthly_price", "other_accounts", "balance_usd", "spent_usd", "refill_capacity_usd",
+    "exhausted_reason",
+)
 
 
 def _entry_own_age(entry: dict[str, Any]) -> float | None:
@@ -1613,6 +1756,24 @@ def _merge_pool(into: dict[str, Any], key: str, entry: dict[str, Any], *, accoun
     if resets:
         merged["sublimit_resets"] = resets      # when each model sublimit (`fable`) next resets, for the wait message
     merged["remaining"] = e_rem if take_new else p_rem
+    # Merge USD balance/spend fields conservatively across sources/accounts: highest spend and lowest balance win.
+    p_spent, e_spent = _price(prior.get("spent_usd")), _price(entry.get("spent_usd"))
+    if p_spent is not None and e_spent is not None:
+        merged["spent_usd"] = max(p_spent, e_spent)
+    elif p_spent is not None or e_spent is not None:
+        merged["spent_usd"] = p_spent if p_spent is not None else e_spent
+    p_bal, e_bal = _price(prior.get("balance_usd")), _price(entry.get("balance_usd"))
+    if p_bal is not None and e_bal is not None:
+        merged["balance_usd"] = min(p_bal, e_bal)
+    elif p_bal is not None or e_bal is not None:
+        merged["balance_usd"] = p_bal if p_bal is not None else e_bal
+    p_cap, e_cap = _price(prior.get("refill_capacity_usd")), _price(entry.get("refill_capacity_usd"))
+    if p_cap is not None and e_cap is not None:
+        merged["refill_capacity_usd"] = min(p_cap, e_cap)
+    elif p_cap is not None or e_cap is not None:
+        merged["refill_capacity_usd"] = p_cap if p_cap is not None else e_cap
+    if not merged.get("exhausted_reason"):
+        merged["exhausted_reason"] = prior.get("exhausted_reason") or entry.get("exhausted_reason")
     if not accounts:
         # the account metadata (`ACCOUNT_FIELDS`) belongs to the quota, not to whichever reading is tighter: a Paseo reading
         # carries none, so a tighter one must not strip the aiuse row's floor, identity and other accounts (PR 1313 review)
@@ -1713,6 +1874,13 @@ def _providers_from_available(rows: list[Any], age: float | None, *, claude_acco
             "floor_percent": _pct(row.get("floor_percent")),
             "headroom_above_floor_percent": _pct(row.get("headroom_above_floor_percent")),
             "monthly_price": _price(row.get("monthly_price")),
+            "balance_usd": _price(row.get("balance_usd")),
+            "spent_usd": _price(row.get("spent_usd")),
+            "refill_capacity_usd": (
+                _price(row.get("refill_capacity"))
+                if str(row.get("refill_capacity_unit") or "").lower() == "usd"
+                else None
+            ),
         }
         if row.get("binding_window"):
             entry["windows"][row["binding_window"]] = None if top is None else round(top, 1)
@@ -1733,8 +1901,9 @@ def _providers_from_available(rows: list[Any], age: float | None, *, claude_acco
                     )
                 if finfo.get("sublimit_resets"):
                     entry["sublimit_resets"] = {**(entry.get("sublimit_resets") or {}), **finfo["sublimit_resets"]}
-                for k in ("pace_ratio", "resets_at", "window_minutes"):
-                    if finfo.get(k) is not None:
+                for k in ("pace_ratio", "resets_at", "window_minutes", "balance_usd",
+                          "spent_usd", "refill_capacity_usd", "exhausted_reason"):
+                    if finfo.get(k) is not None and entry.get(k) is None:
                         entry[k] = finfo[k]
                 if top is None and not stale:
                     entry["remaining"] = finfo.get("remaining")   # row gave no headroom
@@ -1843,6 +2012,10 @@ def _providers_from_accounts(accounts: list[Any], age: float | None) -> dict[str
         per_key: dict[str, tuple[Any, dict[str, float | None],
                                  dict[str, float | None], dict[str, Any]]] = {}
         sub_resets: dict[str, dict[str, Any]] = {}      # pool key -> {model sublimit family: its resets_at}
+        acct_balance_usd = _price(acct.get("balance_usd"))
+        acct_spent_usd = _price(acct.get("spent_usd"))
+        key_refill_usd: dict[str, float] = {}
+        key_exhausted_reason: dict[str, str] = {}
         for w in acct.get("windows") or []:
             family = reported_pool_family(name, w, acct)
             key = pool_service(name, family)
@@ -1850,6 +2023,11 @@ def _providers_from_accounts(accounts: list[Any], age: float | None) -> dict[str
                 continue
             worst, detail, sublimits, bind = per_key.get(key, (None, {}, {}, {}))
             label = w.get("label") or "?"
+            if str(w.get("refill_capacity_unit") or "").lower() == "usd":
+                cap_usd = _price(w.get("refill_capacity"))
+                if cap_usd is not None:
+                    prev_cap = key_refill_usd.get(key)
+                    key_refill_usd[key] = cap_usd if prev_cap is None else min(prev_cap, cap_usd)
 
             state = w.get("state")
             headroom = _pct(w.get("headroom_percent"))
@@ -1859,7 +2037,14 @@ def _providers_from_accounts(accounts: list[Any], age: float | None) -> dict[str
                 remaining = 0.0
             elif state == "exhausted" or (headroom is not None and headroom == 0):
                 # a 0% window whose reset already passed refilled: read unknown, re-probe (2026-11-20).
-                remaining = None if _reset_passed(w.get("resets_at")) else 0.0
+                if _reset_passed(w.get("resets_at")):
+                    remaining = None
+                else:
+                    remaining = 0.0
+                    agent_rep = w.get("agent_reported") if isinstance(w.get("agent_reported"), dict) else {}
+                    rep_reason = agent_rep.get("reason")
+                    if isinstance(rep_reason, str) and rep_reason.strip() and key not in key_exhausted_reason:
+                        key_exhausted_reason[key] = rep_reason.strip()
             elif is_old:
                 remaining = None
             else:
@@ -1982,6 +2167,18 @@ def _providers_from_accounts(accounts: list[Any], age: float | None) -> dict[str
                 )
                 if merged_sublimits else None
             )
+            prior_bal, prior_spent, prior_cap = (
+                _price(prior.get("balance_usd")),
+                _price(prior.get("spent_usd")),
+                _price(prior.get("refill_capacity_usd")),
+            )
+            cur_bal = None if is_old else acct_balance_usd
+            cur_spent = None if is_old else acct_spent_usd
+            cur_cap = None if is_old else key_refill_usd.get(key)
+            merged_bal = min(v for v in (prior_bal, cur_bal) if v is not None) if (prior_bal is not None or cur_bal is not None) else None
+            merged_spent = max(v for v in (prior_spent, cur_spent) if v is not None) if (prior_spent is not None or cur_spent is not None) else None
+            merged_cap = min(v for v in (prior_cap, cur_cap) if v is not None) if (prior_cap is not None or cur_cap is not None) else None
+            merged_ex_reason = prior.get("exhausted_reason") or key_exhausted_reason.get(key)
             providers[key] = {
                 "remaining": None if worst is None else round(float(worst), 1),
                 # several accounts: every account's windows and model sublimits survive; per window the tighter known
@@ -1997,6 +2194,10 @@ def _providers_from_accounts(accounts: list[Any], age: float | None) -> dict[str
                 "pace_ratio": bind.get("pace_ratio"),
                 "resets_at": bind.get("resets_at"),
                 "window_minutes": bind.get("window_minutes"),
+                **({"balance_usd": merged_bal} if merged_bal is not None else {}),
+                **({"spent_usd": merged_spent} if merged_spent is not None else {}),
+                **({"refill_capacity_usd": merged_cap} if merged_cap is not None else {}),
+                **({"exhausted_reason": merged_ex_reason} if merged_ex_reason else {}),
             }
             resets = _later_resets(prior.get("sublimit_resets"), sub_resets.get(key))
             if resets:
@@ -2546,6 +2747,16 @@ def usage_from_paseo(rows: list[Any], now: datetime | None = None) -> dict[str, 
                 rem = None
             label = f"{b.get('unit') or 'balance'} balance"
             entry["windows"][label] = None if rem is None else round(rem, 1)
+            if not stale and str(b.get("unit") or "").strip().lower() in ("usd", "dollars", "$"):
+                bal_val = round(max(0.0, left), 2)
+                cap_val = round(limit, 2)
+                spent_val = round(max(0.0, limit - left), 2)
+                prev_bal = _price(entry.get("balance_usd"))
+                prev_cap = _price(entry.get("refill_capacity_usd"))
+                prev_spent = _price(entry.get("spent_usd"))
+                entry["balance_usd"] = bal_val if prev_bal is None else min(prev_bal, bal_val)
+                entry["refill_capacity_usd"] = cap_val if prev_cap is None else min(prev_cap, cap_val)
+                entry["spent_usd"] = spent_val if prev_spent is None else max(prev_spent, spent_val)
             if rem is not None and (worst is None or rem < worst):
                 worst, entry["resets_at"] = rem, b.get("resetsAt")
         entry["remaining"] = None if worst is None else round(worst, 1)
@@ -4032,6 +4243,8 @@ class Choice:
     fleet_defer: str = ""           # set by fleet placement when every host is over its load ceiling: why the launch must wait
 
     fleet_host_warning: str = ""
+    failover_warning: str = ""
+    marginal_cost_usd_per_mtok: float | None = None
     dispatch_agent: str = ""        # effective Paseo provider when falling back from service.acp_agent (e.g. cursor -> pi)
     fallback_warning: str = ""      # warning emitted when native provider is unavailable and fallback_agent is used
 
@@ -4043,9 +4256,9 @@ class Choice:
     def dispatch_warnings(self) -> list[str]:
         """What the `dispatch` line still lacks before it places the worker correctly (stderr and `dispatch_warnings` in --json)."""
         if self.effective_agent == "cursor-cloud":
-            return [self.fleet_host_warning] if self.fleet_host_warning else []  # a cloud agent: no Paseo workspace to place it in
+            return [w for w in (self.fleet_host_warning, self.failover_warning) if w]  # a cloud agent: no Paseo workspace to place it in
         pl = self.placement
-        out = [w for w in (self.fleet_host_warning, self.fallback_warning) if w]
+        out = [w for w in (self.fleet_host_warning, self.fallback_warning, self.failover_warning) if w]
         if self.fleet_defer:
             out.append(f"DEFER, do not launch yet: {self.fleet_defer}; queue the slice and re-run plan when "
                        "`ade-fleet status` shows a host under its load ceiling")
@@ -4286,13 +4499,262 @@ def profile_skips(kind: str, quota: dict[str, Any] | None = None,
             if s.eligible(kind, quota) and s.name not in excluded and not s.models.get(kind)]
 
 
+_CLAUDE_FALLBACK_ALIASES: dict[str, str] = {
+    "opus": "claude-opus-5-5",
+    "sonnet": "claude-sonnet-5-5",
+    "haiku": "claude-haiku-5-5",
+    "fable": "claude-fable-5-2",
+}
+
+
+def canonical_model_id(spec: str | None) -> str:
+    """Normalize a service model spec (`opus --effort high`, `anthropic/claude-opus-5-5 --effort high`)
+    to a canonical model id so routes serving the same model can be priced and compared."""
+    if not spec or not isinstance(spec, str):
+        return ""
+    parts = spec.split()
+    if not parts:
+        return ""
+    token = parts[0].strip().lower()
+    if "/" in token:
+        _, _, tail = token.rpartition("/")
+        if tail.startswith("claude-") or tail in _CLAUDE_FALLBACK_ALIASES:
+            token = tail
+    tiers = globals().get("MODEL_TIERS")
+    if tiers is not None:
+        for mid, info in getattr(tiers, "models", {}).items():
+            if info.alias and info.alias.lower() == token:
+                return mid.lower()
+    return _CLAUDE_FALLBACK_ALIASES.get(token, token)
+
+
+def is_api_route(svc: Service) -> bool:
+    """True when `svc` bills per token (API credits or prepaid) rather than a flat monthly plan or free tier."""
+    return svc.billing in ("credits", "prepaid", "api")
+
+
+def route_marginal_cost_usd_per_mtok(svc: Service, kind: str) -> float | None:
+    """Estimated marginal cost ($/MTok base input) for `svc` serving `kind`.
+
+    A local subscription or free route costs $0/MTok at the margin while above its floor.
+    A metered API/credits route (or `cursor-cloud`, which bills API price on the Cursor pool)
+    uses `[routing.api_failover].prices_usd_per_mtok` (matching `bin/claude-cost-mix`); returns
+    None when the model has no known price."""
+    if not is_api_route(svc) and svc.acp_agent != "cursor-cloud":
+        return 0.0
+    model = canonical_model_id(svc.models.get(kind))
+    if not model:
+        return None
+    prices = API_FAILOVER.prices_usd_per_mtok
+    if model in prices:
+        return prices[model]
+    for prefix, price in prices.items():
+        if model.startswith(prefix):
+            return price
+    return None
+
+
+def format_mtok_price(cost: float) -> str:
+    """Format a $/MTok marginal cost cleanly (`~$4/MTok`, `~$0.10/MTok`)."""
+    if cost == int(cost):
+        return f"~${int(cost)}/MTok"
+    return f"~${cost:.2f}/MTok"
+
+
+def api_failover_plan_peers(svc: Service, kind: str, services: list[Service]) -> list[Service]:
+    """Subscription/free services in `services` that serve the same canonical model as `svc` for `kind`."""
+    if not is_api_route(svc):
+        return []
+    model = canonical_model_id(svc.models.get(kind))
+    if not model:
+        return []
+    return [
+        other for other in services
+        if other.name != svc.name
+        and not other.retired
+        and not other.hermes_only
+        and not is_api_route(other)
+        and other.acp_agent != "cursor-cloud"
+        and kind in other.good_at
+        and canonical_model_id(other.models.get(kind)) == model
+    ]
+
+
+def _quota_spend_usd(info: dict[str, Any]) -> tuple[float | None, float | None]:
+    """Return `(spent_usd, balance_usd)` from aiuse/Paseo quota readings without any network call."""
+    balance = _price(info.get("balance_usd"))
+    spent = _price(info.get("spent_usd"))
+    if spent is None:
+        cap = _price(info.get("refill_capacity_usd"))
+        if cap is not None and balance is not None:
+            spent = round(max(0.0, cap - balance), 2)
+    return spent, balance
+
+
+def api_failover_block(svc: Service, kind: str, info: dict[str, Any], *, has_plan_peer: bool) -> str | None:
+    """Return a refusal reason if `svc` cannot take API failover for `kind`, else None.
+
+    Only governs metered API routes acting as failover for a model that also has a plan route
+    (native `api-only` work has no plan peer and is unaffected)."""
+    if not is_api_route(svc) or not has_plan_peer:
+        return None
+    cfg = API_FAILOVER
+    if not cfg.enabled:
+        return f"{svc.name}: API failover disabled ([routing.api_failover].enabled = false)"
+    if cfg.max_window_spend_usd <= 0:
+        return f"{svc.name}: API failover spend ceiling is $0 ([routing.api_failover].max_window_spend_usd)"
+    spent_usd, balance_usd = _quota_spend_usd(info)
+    if spent_usd is not None:
+        if spent_usd >= cfg.max_window_spend_usd:
+            return (f"{svc.name}: API failover spend ceiling reached "
+                    f"(${spent_usd:.2f} >= ${cfg.max_window_spend_usd:g} window cap)")
+    else:
+        rem = _pct(info.get("remaining"))
+        if rem is not None:
+            spent_pct = round(max(0.0, 100.0 - rem), 1)
+            if spent_pct >= cfg.max_window_spend_pct:
+                return (f"{svc.name}: API failover spend ceiling reached "
+                        f"({spent_pct:g}% >= {cfg.max_window_spend_pct:g}% window cap)")
+    if balance_usd is not None and balance_usd < cfg.min_balance_usd:
+        return (f"{svc.name}: API failover balance below floor "
+                f"(${balance_usd:.2f} < ${cfg.min_balance_usd:g} min balance)")
+    return None
+
+
+def _route_stale_block(svc: Service, info: dict[str, Any]) -> str | None:
+    """Return a reason when `info` carries an explicitly stale reading for `svc`."""
+    age = _clean_age(info.get("age_s"))
+    if age is not None and age > STALE_SOFT:
+        return f"{svc.name}: stale quota reading ({age / 60:.0f} min old > {STALE_SOFT / 60:.0f} min limit)"
+    return None
+
+
+def route_ineligible_reasons(
+    kind: str, quota: dict[str, Any] | None = None, *,
+    min_headroom: float = 15.0,
+    exclude: frozenset[str] | set[str] = frozenset(),
+    exclude_pools: frozenset[str] | set[str] = frozenset(),
+    repo: str | None = None,
+    scope_repo: str | None = None,
+    role: str | None = None,
+    account_pool: str | None = None,
+    pi_models: set[str] | None = None,
+) -> list[str]:
+    """Explain why each profiled in-band candidate route for `kind` was ineligible."""
+    raw_quota = {} if quota is None else quota
+    services = [s for s in discover(raw_quota) if account_pool is None or s.name == account_pool]
+    routing_quota = _pi_routing_quota(services, kind, raw_quota, min_headroom=min_headroom, repo=repo,
+                                      available_models=pi_models)
+    role_allowed = role_allowed_pools(role)
+    barred = _barred(services, routing_quota, scope_repo, role=role)
+    excluded = set(exclude) | shared_pool_peers(exclude_pools, _known_services(routing_quota))
+    keeper_blocked, _ = keeper_low_bid(kind, routing_quota, services, role, account_pool)
+    profiled_all = [
+        s for s in services
+        if not s.retired and not s.hermes_only and kind in s.good_at and s.models.get(kind)
+        and not (kind in ("judgment", "frontier") and not s.judgment_tier
+                 and not (kind == "judgment" and role_allowed is not None and s.name in role_allowed))
+    ]
+    if not profiled_all:
+        return []
+    gap = QUALITY_MAX_RANK_GAP.get(kind)
+    anchor = min(
+        (s for s in profiled_all if not s.reserve_floor and s.name not in barred),
+        key=lambda s: (s.rank_for(kind), s.name),
+        default=min(profiled_all, key=lambda s: (s.rank_for(kind), s.name)),
+    )
+    in_band = [
+        s for s in sorted(profiled_all, key=lambda s: (s.rank_for(kind), s.name))
+        if gap is None or s.rank_for(kind) - anchor.rank_for(kind) <= gap
+    ]
+    reasons: list[str] = []
+    by_name = {s.name: s for s in services if s.name not in keeper_blocked}
+    for svc in in_band:
+        info = routing_quota.get(svc.name) or {}
+        if svc.name in barred:
+            # Skip unconfigured named Claude profiles unless explicitly present in quota or requested.
+            if _is_named_claude_profile(svc.acp_agent) and svc.name not in raw_quota and account_pool != svc.name:
+                continue
+            reasons.append(barred[svc.name])
+            continue
+        if svc.name in keeper_blocked:
+            reasons.append(keeper_blocked[svc.name])
+            continue
+        if svc.name in excluded:
+            latch = pi_latch_reason(svc.name) if svc.acp_agent == "pi" else None
+            reasons.append(f"{svc.name}: {latch}" if latch else f"{svc.name}: excluded/disabled")
+            continue
+        if kind != "api-only" and not service_ready(svc):
+            reasons.append(f"{svc.name}: provider {svc.acp_agent} not ready")
+            continue
+        if stale_why := _route_stale_block(svc, info):
+            reasons.append(stale_why)
+            continue
+        if info.get("requires_operator_approval") is True:
+            reasons.append(f"{svc.name}: requires operator approval")
+            continue
+        rem = plenty_remaining(info)
+        if svc.measured_only:
+            age = _clean_age(info.get("age_s"))
+            if isinstance(rem, bool) or _pct(rem) is None or age is None or age > STALE_SOFT:
+                reasons.append(f"{svc.name}: stale or unknown quota reading")
+                continue
+        elif (svc.pool or svc.pool_family or svc.shares_pool) and rem is None:
+            reasons.append(f"{svc.name}: stale or unknown quota reading")
+            continue
+        if kind in svc.plenty_kinds:
+            if rem is None:
+                reasons.append(f"{svc.name}: stale or unknown quota reading (plenty_min {PLENTY_MIN:g}%)")
+                continue
+            if rem < PLENTY_MIN:
+                reasons.append(f"{svc.name}: {rem:g}% headroom below plenty_min ({PLENTY_MIN:g}%)")
+                continue
+        if kind == "frontier" and (gates := frontier_floor_gates(svc, info)):
+            reasons.append(f"{svc.name}: frontier gate ({', '.join(gates)})")
+            continue
+        if kind == "frontier" and _is_named_claude_profile(svc.acp_agent):
+            if named := _named_claude_frontier_block(svc, info):
+                reasons.append(named)
+                continue
+        if fb := fallback_block(svc, kind, routing_quota, services=by_name, min_headroom=min_headroom, repo=repo):
+            reasons.append(fb)
+            continue
+        has_plan_peer = bool(api_failover_plan_peers(svc, kind, services))
+        if failover_blk := api_failover_block(svc, kind, info, has_plan_peer=has_plan_peer):
+            reasons.append(failover_blk)
+            continue
+        remaining = info.get("remaining")
+        if remaining is not None and not pool_fits(svc, kind, info, min_headroom=min_headroom, repo=repo):
+            ex = info.get("exhausted_reason")
+            extra = f" ({ex})" if isinstance(ex, str) and ex else ""
+            reasons.append(f"{svc.name}: {remaining:g}% headroom below floor ({min_headroom:g}%){extra}")
+            continue
+        if remaining is None and (svc.reserve_floor or svc.fallback_after):
+            reasons.append(f"{svc.name}: no fresh quota reading")
+            continue
+    return reasons
+
+
 def unrouted_why(kind: str, quota: dict[str, Any] | None = None,
                  exclude: frozenset[str] | set[str] = frozenset(),
-                 exclude_pools: frozenset[str] | set[str] = frozenset()) -> str:
-    """Why route() found nothing for `kind`, for plan's queued line (naming the pools passed over for lacking a profile)."""
+                 exclude_pools: frozenset[str] | set[str] = frozenset(), *,
+                 min_headroom: float = 15.0, repo: str | None = None,
+                 scope_repo: str | None = None, role: str | None = None,
+                 account_pool: str | None = None) -> str:
+    """Why route() found nothing for `kind`, naming both profile skips and each ineligible candidate route."""
     text = _unrouted_why(kind, quota, exclude, exclude_pools=exclude_pools)
     skips = profile_skips(kind, quota, exclude, exclude_pools=exclude_pools)
-    return f"{text} ({'; '.join(skips)})" if skips else text
+    if skips:
+        text = f"{text} ({'; '.join(skips)})"
+    if not (kind == "frontier" and fable_wait_why((quota or {}).get("claude"))):
+        route_reasons = route_ineligible_reasons(
+            kind, quota, min_headroom=min_headroom, exclude=exclude,
+            exclude_pools=exclude_pools, repo=repo, scope_repo=scope_repo,
+            role=role, account_pool=account_pool,
+        )
+        if route_reasons:
+            text = f"{text}; routes ineligible: {'; '.join(route_reasons)}"
+    return text
 
 
 def _unrouted_why(kind: str, quota: dict[str, Any] | None = None,
@@ -5000,6 +5462,13 @@ def route(kind: str, *, quota: dict[str, Any] | None = None,
         if gap is not None and best is not None and svc.rank_for(kind) - best.rank_for(kind) > gap:
             continue                       # outside the quality band: quota never buys this pool in
         info = quota.get(svc.name) or {}
+        if stale_why := _route_stale_block(svc, info):
+            skipped.append(stale_why)
+            continue
+        has_plan_peer = bool(api_failover_plan_peers(svc, kind, services))
+        if failover_blk := api_failover_block(svc, kind, info, has_plan_peer=has_plan_peer):
+            skipped.append(failover_blk)
+            continue
         remaining = info.get("remaining")
         if remaining is not None and not pool_fits(svc, kind, info, min_headroom=min_headroom, repo=repo):
             continue                       # too tight to hand work to, a reserve at its floor, or (frontier) under the slice estimate acp-dispatch demands
@@ -5079,13 +5548,62 @@ def route(kind: str, *, quota: dict[str, Any] | None = None,
     # gate closed, and a fallback still sorts behind the pools it sits behind.
     order = repo_frontier_order(repo) if kind == "frontier" else ()
     position = {n: i for i, n in enumerate(order)}
+    # Value-based route choice per model (#1865): when multiple eligible routes serve the SAME
+    # canonical model (e.g. `claude` subscription plan at $0/MTok vs `anthropic` API at ~$4/MTok),
+    # the cheaper route wins regardless of headroom/burn-first adjustments.
+    cheapest_by_model: dict[str, float] = {}
+    for _, s, _, _ in scored:
+        cm = canonical_model_id(s.models.get(kind))
+        mc = route_marginal_cost_usd_per_mtok(s, kind)
+        if cm and mc is not None:
+            prev = cheapest_by_model.get(cm)
+            if prev is None or mc < prev:
+                cheapest_by_model[cm] = mc
+
+    def _same_model_more_expensive(s: Service) -> bool:
+        cm = canonical_model_id(s.models.get(kind))
+        mc = route_marginal_cost_usd_per_mtok(s, kind)
+        if not cm or mc is None or cm not in cheapest_by_model:
+            return False
+        return mc > cheapest_by_model[cm]
+
     scored.sort(key=lambda t: (any(n in candidates for n in t[1].fallback_after),
                                kind in t[1].fallback_kinds,   # last-resort kinds sort last, whatever the score
                                position.get(t[1].name, len(position)),
                                _frontier_tail(t[1], kind),   # frontier: Neon, Carbon and cursor-grok sort behind every other frontier_models pool that has room
+                               _same_model_more_expensive(t[1]),   # cheaper route for the same canonical model wins (plan $0/MTok over API ~$X/MTok)
                                t[1].rank_for(kind) if _frontier_tail(t[1], kind) else 0.0,   # the tail is ordered by static rank, not by pressure
                                t[0], t[1].name))
     best_score, best, remaining, tags = scored[0]
+    best_cost = route_marginal_cost_usd_per_mtok(best, kind)
+    failover_warning = ""
+    if is_api_route(best):
+        plan_peers = api_failover_plan_peers(best, kind, services)
+        if plan_peers and not any(p.name in candidates for p in plan_peers):
+            route_label = f"{best.acp_agent}/{best.name}" if best.acp_agent == "pi" else best.name
+            price_text = format_mtok_price(best_cost) if best_cost is not None else "metered API"
+            peer_notes: list[str] = []
+            for p in plan_peers:
+                if p.name in keeper_blocked:
+                    peer_notes.append(keeper_blocked[p.name])
+                elif p.name in barred:
+                    if not (_is_named_claude_profile(p.acp_agent) and p.name not in original_quota):
+                        peer_notes.append(barred[p.name])
+                elif p.name in excluded:
+                    peer_notes.append(f"{p.name}: excluded/disabled")
+                else:
+                    pinfo = quota.get(p.name) or {}
+                    prem = pinfo.get("remaining")
+                    if stale_p := _route_stale_block(p, pinfo):
+                        peer_notes.append(stale_p)
+                    elif prem is None:
+                        peer_notes.append(f"{p.name}: no fresh reading")
+                    else:
+                        peer_notes.append(f"{p.name}: {prem:g}% headroom")
+            detail = f" ({'; '.join(peer_notes)})" if peer_notes else ""
+            failover_warning = f"plan pool below reserve; using {route_label} API at {price_text}{detail}"
+            _log(f"failover {kind}: {failover_warning}")
+            tags.append(f"API failover ({price_text})")
     why = [f"{kind}: {best.cli}"]
     if remaining is not None:
         why.append(f"{remaining:.0f}% headroom")
@@ -5105,6 +5623,7 @@ def route(kind: str, *, quota: dict[str, Any] | None = None,
                   model=suggest_model(best, kind, quota.get(best.name) or {}, agent=eff_agent, models=eff_models),
                   kind=kind, skipped=skipped, barred=barred_list,
                   model_note=model_note(best, kind, agent=eff_agent, models=eff_models),
+                  failover_warning=failover_warning, marginal_cost_usd_per_mtok=best_cost,
                   dispatch_agent="" if eff_agent == best.acp_agent else eff_agent,
                   fallback_warning=fb_warn)
 
@@ -6113,7 +6632,10 @@ def _adjust_command(args: argparse.Namespace, parser: argparse.ArgumentParser,
                         "remaining": c.remaining if c else None,
                         "refused": refusal,
                         "barred": c.barred if c else barred_notes(k, quota, scope_repo, min_headroom=args.min_headroom, repo=repo),
-                        "why": refusal or (c.why if c else unrouted_why(k, quota, skip))}
+                        "why": refusal or (c.why if c else unrouted_why(
+                            k, quota, skip, min_headroom=args.min_headroom, repo=repo,
+                            scope_repo=scope_repo, role=getattr(args, "role", None),
+                            account_pool=getattr(args, "account_pool", None)))}
                        for k, c, refusal in result["rows"]]}, indent=1))
     else:
         if not result["fresh"] and cfg["enabled"]:
@@ -6124,7 +6646,7 @@ def _adjust_command(args: argparse.Namespace, parser: argparse.ArgumentParser,
             if refusal:
                 print(f"{i}. {k:10} -> REFUSED: {refusal}")
             elif c is None:
-                print(f"{i}. {k:10} -> (none: {unrouted_why(k, quota, skip)}; re-plan at the next boundary)")
+                print(f"{i}. {k:10} -> (none: {unrouted_why(k, quota, skip, min_headroom=args.min_headroom, repo=repo, scope_repo=scope_repo, role=getattr(args, 'role', None), account_pool=getattr(args, 'account_pool', None))}; re-plan at the next boundary)")
             else:
                 rem = "" if c.remaining is None else f" {c.remaining:.0f}% left"
                 print(f"{i}. {k:10} -> {c.service.name}{rem}  [{c.service.cli}]  {c.dispatch}")
@@ -6978,7 +7500,10 @@ def main(argv: list[str] | None = None) -> int:
                                                  min_headroom=args.min_headroom, repo=override_repo_of(args)),
                             "model_note": c.model_note if c else "",
                             "remaining": c.remaining if c else None,
-                            "why": c.why if c else (refusals[i] if i < len(refusals) and refusals[i] else unrouted_why(k, quota, skip))}
+                            "why": c.why if c else (
+                                refusals[i] if i < len(refusals) and refusals[i] else unrouted_why(
+                                    k, quota, skip, min_headroom=args.min_headroom, repo=override_repo_of(args),
+                                    scope_repo=scope_repo_of(args), role=args.role, account_pool=args.account_pool))}
                            for i, (k, c) in enumerate(rows)]}, indent=1))
         else:
             if QuotaSource.fallback_reason:
@@ -6992,7 +7517,11 @@ def main(argv: list[str] | None = None) -> int:
                       "is capability-only for unmeasured pools", file=sys.stderr)
             for i, (k, c) in enumerate(rows, 1):
                 if c is None:
-                    print(f"{i}. {k:10} -> (none: {refusals[i - 1] if i - 1 < len(refusals) and refusals[i - 1] else unrouted_why(k, quota, skip)}; "
+                    why_none = (refusals[i - 1] if i - 1 < len(refusals) and refusals[i - 1]
+                                else unrouted_why(
+                                    k, quota, skip, min_headroom=args.min_headroom, repo=override_repo_of(args),
+                                    scope_repo=scope_repo_of(args), role=args.role, account_pool=args.account_pool))
+                    print(f"{i}. {k:10} -> (none: {why_none}; "
                           "re-plan at the next boundary)")
                     for note in keeper_skip_notes(k, quota, args.role):
                         print(f"   skipped {note}")
@@ -7183,7 +7712,10 @@ def main(argv: list[str] | None = None) -> int:
         named_reason = (_named_claude_frontier_block(svc, quota.get(svc.name) or {})
                         if svc is not None and args.kind == "frontier" and _is_named_claude_profile(svc.acp_agent) else None)
         print(json.dumps({"kind": args.kind, "service": None,
-                          "reason": named_reason or unrouted_why(args.kind, quota, operator_disabled()),
+                          "reason": named_reason or unrouted_why(
+                              args.kind, quota, operator_disabled(), min_headroom=args.min_headroom,
+                              repo=override_repo_of(args), scope_repo=scope_repo_of(args),
+                              role=args.role, account_pool=args.account_pool),
                           "skipped": (profile_skips(args.kind, quota, operator_disabled())
                                       + keeper_skip_notes(args.kind, quota, args.role, args.account_pool)),
                           "barred": barred_notes(args.kind, quota, scope_repo_of(args), role=args.role,
