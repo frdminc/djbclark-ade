@@ -213,6 +213,21 @@ class TestAwayAllowance(unittest.TestCase):
             self.counter.write_text(json.dumps({"day": today, "n": bad}))
             self.assertAsks(self.call(), "usable count")
 
+    def test_nonfinite_extreme_or_non_object_state_asks(self):
+        self.log.parent.mkdir(parents=True)
+        for text, why in (('{"at": NaN, "decision": "asked"}\n', "past time"),
+                          ('{"at": -Infinity, "decision": "asked"}\n', "past time"),
+                          (f'{{"at": -{10**400}, "decision": "asked"}}\n', "past time"),
+                          (json.dumps({"at": -1e20, "decision": "asked"}) + "\n", "past time"),
+                          (json.dumps({"at": True, "decision": "asked"}) + "\n", "past time"),
+                          ("[1]\n", "non-object row")):
+            with self.subTest(log=text.strip()[:40]):
+                self.log.write_text(text)
+                self.assertAsks(self.call(), why)
+        self.log.write_text("")
+        self.counter.write_text(json.dumps([1]))
+        self.assertAsks(self.call(), "not an object")
+
     def test_a_symlinked_log_asks(self):
         self.log.parent.mkdir(parents=True)
         target = self.home / "elsewhere.jsonl"
@@ -330,9 +345,12 @@ class TestAwayAllowance(unittest.TestCase):
         self.asks_both_ways("OSError")
 
     def test_a_counter_temp_path_that_is_a_fifo_asks_and_logs_no_grant(self):
-        self.fifo(".agent-calls-day.json.4242")                  # the hook below is run with its pid pinned to 4242
+        self.fifo(".agent-calls-day.json.4242.deadbeef")         # the hook below pins pid 4242 and token_hex 'deadbeef'
         base = {k: v for k, v in os.environ.items() if k not in ("ACP_OPERATOR_APPROVED", "FRONTIER_GATE_OFF")}
-        runner = f"import os, runpy; os.getpid = lambda: 4242; runpy.run_path({str(HOOK)!r}, run_name='__main__')"
+        runner = (
+            "import os, runpy, secrets; os.getpid = lambda: 4242; "
+            f"secrets.token_hex = lambda _: 'deadbeef'; runpy.run_path({str(HOOK)!r}, run_name='__main__')"
+        )
         proc = subprocess.run(["python3", "-c", runner], input=json.dumps({"tool_name": "Agent", "tool_input": {
             "model": "fable", "prompt": REASON}}), capture_output=True, text=True, timeout=10, check=True,
             env={**base, "HOME": str(self.home), **self.guard_env()})
@@ -427,6 +445,70 @@ class TestStateReads(unittest.TestCase):
         self.hook.LOG.symlink_to(target)
         with self.assertRaises(OSError):
             self.count()
+
+    def test_count_today_rejects_nonfinite_extreme_bool_and_non_object_state(self):
+        bad_rows = [
+            '{"at": NaN, "decision": "allowed-judged"}\n',
+            '{"at": -Infinity, "decision": "allowed-judged"}\n',
+            '{"at": Infinity, "decision": "allowed-judged"}\n',
+            f'{{"at": -{10**400}, "decision": "allowed-judged"}}\n',
+            json.dumps({"at": -1e20, "decision": "allowed-judged"}) + "\n",
+            json.dumps({"at": -1e20, "decision": "asked"}) + "\n",
+            json.dumps({"at": True, "decision": "allowed-judged"}) + "\n",
+            "[1]\n",
+            '"not-an-object"\n',
+        ]
+        for text in bad_rows:
+            with self.subTest(log=text.strip()[:40]):
+                self.hook.LOG.write_text(text)
+                with self.assertRaises(ValueError):
+                    self.count()
+        self.hook.LOG.write_text("")
+        for text in ("[1]\n", "null\n", '"not-an-object"\n'):
+            with self.subTest(counter=text.strip()):
+                self.hook.DAY_COUNTER.write_text(text)
+                with self.assertRaises(ValueError):
+                    self.count()
+
+    def test_take_lock_closes_fd_on_timeout(self):
+        import fcntl
+        from unittest import mock
+
+        lock = self.dir / "agent-calls.lock"
+        self.hook.LOCK = lock
+        self.hook.LOCK_WAIT = 0.05
+        opened: list[int] = []
+        closed: list[int] = []
+        real_open = os.open
+        real_close = os.close
+
+        def spy_open(path, flags, mode=0o777, *args, **kwargs):
+            fd = real_open(path, flags, mode, *args, **kwargs)
+            if Path(path) == lock:
+                opened.append(fd)
+            return fd
+
+        def spy_close(fd):
+            closed.append(fd)
+            return real_close(fd)
+
+        with open(lock, "w") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            with mock.patch.object(self.hook.os, "open", side_effect=spy_open), \
+                    mock.patch.object(self.hook.os, "close", side_effect=spy_close):
+                with self.assertRaises(TimeoutError):
+                    self.hook._take_lock()
+        self.assertEqual(len(opened), 1)
+        self.assertIn(opened[0], closed)
+
+    def test_write_counter_succeeds_with_stale_pid_temp_file(self):
+        stale = self.dir / f".{self.hook.DAY_COUNTER.name}.{os.getpid()}"
+        stale.write_text("stale")
+        self.hook._write_counter("2026-12-20", 2)
+        self.assertEqual(json.loads(self.hook.DAY_COUNTER.read_text()), {"day": "2026-12-20", "n": 2})
+        self.assertEqual(stale.read_text(), "stale")
+        leftovers = [p.name for p in self.dir.iterdir() if p.name.startswith(f".{self.hook.DAY_COUNTER.name}.{os.getpid()}.")]
+        self.assertEqual(leftovers, [])
 
 
 class TestSettingsTemplate(unittest.TestCase):
