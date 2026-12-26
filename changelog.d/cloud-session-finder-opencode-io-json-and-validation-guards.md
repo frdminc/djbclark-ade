@@ -1,0 +1,3 @@
+### Security
+
+- Hardened `skills/session-finder/adapters/opencode.py` with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` regular-file and SQLite sidecar validation, escaped read-only SQLite URIs with `PRAGMA query_only`, `PRAGMA trusted_schema = OFF`, and `finally` connection cleanup, strict JSON/DB bounds (size, Python 3.10+ integer-digit, nesting-depth, non-finite float, constant, duplicate-key, and row/character caps), `MAX_HOME_LEN` and control/bidi/surrogate path/env validation, non-splitting UTF-8 truncation, `KeyboardInterrupt` exit code 130 in `main()`, and an O(N) idempotent diagnostic sanitizer (#1904)
