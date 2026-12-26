@@ -22,6 +22,7 @@ import calendar
 import json
 import os
 import re
+import stat
 import subprocess
 import time
 from collections.abc import Callable, Iterable
@@ -29,10 +30,50 @@ from pathlib import Path
 from typing import Any
 
 SID_RE = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+_MAX_SESSION_BYTES = 1024 * 1024
+_MAX_PID = 0x7FFFFFFF
+
+
+def _parse_pid(raw: Any) -> int | None:
+    if not (isinstance(raw, str) and raw.isascii() and raw.isdigit() and len(raw) <= 10):
+        return None
+    pid = int(raw)
+    return pid if 1 < pid <= _MAX_PID else None
+
+
+def _read_session_json(path: Path) -> Any:
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_SESSION_BYTES:
+            return None
+        chunks: list[bytes] = []
+        total = 0
+        limit = _MAX_SESSION_BYTES + 1
+        while total < limit:
+            chunk = os.read(fd, min(65536, limit - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > _MAX_SESSION_BYTES:
+            return None
+        return json.loads(b"".join(chunks).decode("utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return None
+    finally:
+        os.close(fd)
 
 
 def config_dir() -> Path:
-    return Path(os.environ.get("CLAUDE_CONFIG_DIR", Path.home() / ".claude"))
+    raw = (os.environ.get("CLAUDE_CONFIG_DIR") or "").strip()
+    if raw and "\x00" not in raw:
+        return Path(raw)
+    return Path.home() / ".claude"
 
 
 def proc_start_matches(pid: int, recorded: Any) -> bool:
@@ -40,12 +81,25 @@ def proc_start_matches(pid: int, recorded: Any) -> bool:
     the pid can be reused. Claude Code writes `procStart` as `ps -o lstart= -p PID` under `LC_ALL=C TZ=UTC`; this runs the same command, so both
     stamps are UTC and no local-time conversion (DST's repeated hour) is involved. A missing or unparsable stamp, or a failing `ps`, proves nothing,
     so the pid alone stands."""
-    if not isinstance(recorded, str) or not recorded.strip():
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0 or pid > _MAX_PID:
+        return True
+    if not isinstance(recorded, str) or len(recorded) > 128 or not recorded.strip():
         return True
     fmt = "%a %b %d %H:%M:%S %Y"
     try:
-        out = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True,
-                             timeout=10, env={**os.environ, "LC_ALL": "C", "TZ": "UTC"}, check=False).stdout.strip()
+        res = subprocess.run(
+            ["ps", "-o", "lstart=", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            env={**os.environ, "LC_ALL": "C", "TZ": "UTC"},
+            check=False,
+        )
+        if res.returncode != 0:
+            return True
+        out = res.stdout.strip()
         if not out:
             return True
         live = calendar.timegm(time.strptime(" ".join(out.split()), fmt))
@@ -58,28 +112,50 @@ def proc_start_matches(pid: int, recorded: Any) -> bool:
 def ancestor_pids() -> list[int]:
     """Pids above this process, nearest first (one `ps` call). Empty when the process table cannot be read."""
     try:
-        text = subprocess.run(["ps", "-axo", "pid=,ppid="], capture_output=True, text=True, timeout=10, check=False).stdout
+        res = subprocess.run(
+            ["ps", "-axo", "pid=,ppid="],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            check=False,
+        )
     except (OSError, subprocess.TimeoutExpired):
         return []
+    if res.returncode != 0:
+        return []
     parent: dict[int, int] = {}
-    for line in text.splitlines():
+    for line in res.stdout.splitlines():
         parts = line.split()
-        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
-            parent[int(parts[0])] = int(parts[1])
+        if len(parts) != 2:
+            continue
+        p0, p1 = parts
+        if not (len(p0) <= 10 and p0.isascii() and p0.isdigit() and len(p1) <= 10 and p1.isascii() and p1.isdigit()):
+            continue
+        pid_val, ppid_val = int(p0), int(p1)
+        if 1 <= pid_val <= _MAX_PID and 0 <= ppid_val <= _MAX_PID:
+            parent[pid_val] = ppid_val
     chain: list[int] = []
+    seen: set[int] = set()
     pid = os.getppid()
     for _ in range(64):
-        if pid <= 1 or pid not in parent:
+        if pid <= 1 or pid in seen or pid not in parent:
             break
+        seen.add(pid)
         chain.append(pid)
         pid = parent[pid]
     return chain
 
 
 def pid_alive(pid: int) -> bool:
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0 or pid > _MAX_PID:
+        return False
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
+        return False
+    except OverflowError:
         return False
     except OSError:
         return True    # EPERM: it exists
@@ -89,20 +165,16 @@ def pid_alive(pid: int) -> bool:
 def registered_session_id(ancestors: Callable[[], Iterable[int]] | None = None, require_ancestor: bool = True) -> str | None:
     """The registry's session id for the Claude Code that owns this process, or None (then the env var is the fallback). ANCESTORS returns the pids
     above this process (default: a `ps` walk); a caller that hides its ancestry (a notice sender) passes one that returns nothing."""
-    raw = os.environ.get("CLAUDE_PID", "")
-    if not raw.isdigit() or int(raw) <= 1:
+    pid = _parse_pid(os.environ.get("CLAUDE_PID", ""))
+    if pid is None:
         return None
-    pid = int(raw)
     if require_ancestor:
         if pid not in set((ancestors or ancestor_pids)()):
             return None
     elif not pid_alive(pid):    # no ancestry to prove it, so the Claude process itself must still be alive (and, below, the same one)
         return None
-    try:
-        data = json.loads((config_dir() / "sessions" / f"{pid}.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    if not isinstance(data, dict) or data.get("pid") != pid:
+    data = _read_session_json(config_dir() / "sessions" / f"{pid}.json")
+    if not isinstance(data, dict) or type(data.get("pid")) is not int or data.get("pid") != pid:
         return None
     sid = data.get("sessionId")
     if not (isinstance(sid, str) and SID_RE.fullmatch(sid)):
@@ -116,8 +188,8 @@ def own_session_id(ancestors: Callable[[], Iterable[int]] | None = None) -> str 
     /baton successor, carries a pair that names another session. With CLAUDE_PID unset, or an ancestor table that cannot be read, the env var stands
     alone (an older Claude, a failing `ps`)."""
     anc = set((ancestors or ancestor_pids)())
-    raw = os.environ.get("CLAUDE_PID", "")
-    if raw.isdigit() and int(raw) > 1 and anc and int(raw) not in anc:
+    pid = _parse_pid(os.environ.get("CLAUDE_PID", ""))
+    if pid is not None and anc and pid not in anc:
         return None
     return registered_session_id(lambda: anc) or (os.environ.get("CLAUDE_CODE_SESSION_ID") or "").strip() or None
 

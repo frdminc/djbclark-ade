@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -186,6 +187,171 @@ class TestAutorenameAndAdeClaimsShareIt(Base):
         out, _ = proc.communicate()
         self.assertEqual(proc.returncode, 0)
         self.assertEqual(out.split(), [str((ROOT / "bin" / "claude_identity.py").resolve()), "True"])
+
+
+class TestSessionHardening(Base):
+    def test_unicode_and_oversized_claude_pid_do_not_crash(self) -> None:
+        self.register()
+        for bad in ("²²²", "9" * 5000, "2147483648", "0", "1", ""):
+            with self.subTest(bad=bad[:20]):
+                os.environ["CLAUDE_PID"] = bad
+                self.assertIsNone(cid.registered_session_id())
+                self.assertEqual(cid.own_session_id(), STALE)
+
+    def test_parse_pid_bounds(self) -> None:
+        self.assertEqual(cid._parse_pid("2"), 2)
+        self.assertEqual(cid._parse_pid(str(cid._MAX_PID)), cid._MAX_PID)
+        for bad in ("0", "1", str(cid._MAX_PID + 1), "²²²", "9" * 5000, " 222", "", 222, None):
+            with self.subTest(bad=repr(bad)[:30]):
+                self.assertIsNone(cid._parse_pid(bad))
+
+    def test_float_and_bool_pid_in_session_json_are_rejected(self) -> None:
+        self.register()
+        path = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "sessions" / f"{CLAUDE_PID}.json"
+        for bad_pid in (float(CLAUDE_PID), True, False, str(CLAUDE_PID), None):
+            with self.subTest(bad_pid=bad_pid):
+                path.write_text(json.dumps({"pid": bad_pid, "sessionId": LIVE, "procStart": STAMP}))
+                self.assertIsNone(cid.registered_session_id())
+
+    def test_read_session_json_rejects_oversized_file(self) -> None:
+        path = self.tmp / "big.json"
+        payload = json.dumps({"pid": CLAUDE_PID, "sessionId": LIVE, "pad": "x" * (cid._MAX_SESSION_BYTES + 64)})
+        path.write_text(payload, encoding="utf-8")
+        self.assertIsNone(cid._read_session_json(path))
+
+    def test_read_session_json_rejects_file_growing_beyond_limit_during_read(self) -> None:
+        path = self.tmp / "growing.json"
+        payload = json.dumps({"pid": CLAUDE_PID, "sessionId": LIVE, "pad": "x" * (cid._MAX_SESSION_BYTES + 64)})
+        path.write_text(payload, encoding="utf-8")
+        real_fstat = os.fstat
+
+        def lied_fstat(fd: int) -> os.stat_result:
+            st = real_fstat(fd)
+            return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, st.st_uid, st.st_gid, 10, st.st_atime, st.st_mtime, st.st_ctime))
+
+        with mock.patch.object(cid.os, "fstat", lied_fstat):
+            self.assertIsNone(cid._read_session_json(path))
+
+    def test_read_session_json_rejects_non_regular_fifo(self) -> None:
+        self.register()
+        path = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "sessions" / f"{CLAUDE_PID}.json"
+        real_fstat = os.fstat
+
+        def fifo_fstat(fd: int) -> os.stat_result:
+            st = real_fstat(fd)
+            mode = stat.S_IFIFO | 0o600
+            return os.stat_result((mode, st.st_ino, st.st_dev, st.st_nlink, st.st_uid, st.st_gid, st.st_size, st.st_atime, st.st_mtime, st.st_ctime))
+
+        with mock.patch.object(cid.os, "fstat", fifo_fstat):
+            self.assertIsNone(cid._read_session_json(path))
+            self.assertIsNone(cid.registered_session_id())
+
+    def test_read_session_json_handles_recursion_error(self) -> None:
+        self.register()
+        path = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "sessions" / f"{CLAUDE_PID}.json"
+        with mock.patch.object(cid.json, "loads", side_effect=RecursionError("too deep")):
+            self.assertIsNone(cid._read_session_json(path))
+            self.assertIsNone(cid.registered_session_id())
+
+    def test_read_session_json_rejects_invalid_utf8(self) -> None:
+        self.register()
+        path = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "sessions" / f"{CLAUDE_PID}.json"
+        path.write_bytes(b'{"pid": 222, "bad": "\xff\xfe"}')
+        self.assertIsNone(cid._read_session_json(path))
+        self.assertIsNone(cid.registered_session_id())
+
+    @unittest.skipUnless(hasattr(os, "O_NOFOLLOW"), "O_NOFOLLOW unavailable")
+    def test_read_session_json_rejects_symlink(self) -> None:
+        target = self.tmp / "target.json"
+        target.write_text(json.dumps({"pid": CLAUDE_PID, "sessionId": LIVE, "procStart": STAMP}), encoding="utf-8")
+        link = self.tmp / "link.json"
+        link.symlink_to(target)
+        self.assertIsNone(cid._read_session_json(link))
+
+
+class TestProcessAndConfigHardening(unittest.TestCase):
+    def setUp(self) -> None:
+        patcher = mock.patch.dict(os.environ)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.tmp = Path(tempfile.mkdtemp(prefix="claude-identity-hardening-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def _install_fake_ps(self, script_body: str) -> str:
+        bin_dir = self.tmp / "bin"
+        bin_dir.mkdir(exist_ok=True)
+        ps = bin_dir / "ps"
+        ps.write_text("#!/bin/sh\n" + script_body, encoding="utf-8")
+        ps.chmod(0o755)
+        return str(bin_dir) + os.pathsep + os.environ.get("PATH", "")
+
+    def test_config_dir_empty_whitespace_and_nul_fall_back_to_home(self) -> None:
+        expected = Path.home() / ".claude"
+        for bad in ("", "   \t\n  ", "bad\x00path"):
+            with self.subTest(bad=bad), mock.patch.object(cid.os, "environ", {**os.environ, "CLAUDE_CONFIG_DIR": bad}):
+                self.assertEqual(cid.config_dir(), expected)
+        os.environ.pop("CLAUDE_CONFIG_DIR", None)
+        self.assertEqual(cid.config_dir(), expected)
+        good = self.tmp / "custom"
+        os.environ["CLAUDE_CONFIG_DIR"] = f"  {good}  "
+        self.assertEqual(cid.config_dir(), good)
+
+    def test_pid_alive_rejects_invalid_pids_without_calling_kill(self) -> None:
+        with mock.patch.object(cid.os, "kill") as kill_mock:
+            for bad in (0, -1, True, False, 0x80000000, "222"):
+                with self.subTest(bad=bad):
+                    self.assertFalse(cid.pid_alive(bad))    # type: ignore[arg-type]
+            kill_mock.assert_not_called()
+
+    def test_pid_alive_catches_overflow_error(self) -> None:
+        with mock.patch.object(cid.os, "kill", side_effect=OverflowError("too large")):
+            self.assertFalse(cid.pid_alive(CLAUDE_PID))
+
+    def test_proc_start_matches_guards_pid_and_recorded_length(self) -> None:
+        with mock.patch.object(cid.subprocess, "run") as run_mock:
+            for bad_pid in (0, -1, True, False, 0x80000000):
+                with self.subTest(bad_pid=bad_pid):
+                    self.assertTrue(cid.proc_start_matches(bad_pid, STAMP))
+            self.assertTrue(cid.proc_start_matches(CLAUDE_PID, "x" * 129))
+            run_mock.assert_not_called()
+
+    def test_proc_start_matches_nonzero_exit_returns_true(self) -> None:
+        fake = subprocess.CompletedProcess(["ps"], 1, stdout=OTHER_STAMP + "\n", stderr="err")
+        with mock.patch.object(cid.subprocess, "run", return_value=fake) as run_mock:
+            self.assertTrue(cid.proc_start_matches(CLAUDE_PID, STAMP))
+            kw = run_mock.call_args.kwargs
+            self.assertEqual(kw.get("encoding"), "utf-8")
+            self.assertEqual(kw.get("errors"), "replace")
+
+    def test_proc_start_matches_handles_non_utf8_ps_output(self) -> None:
+        os.environ["PATH"] = self._install_fake_ps("printf '\\377\\376 bad\\n'\n")
+        self.assertTrue(cid.proc_start_matches(CLAUDE_PID, STAMP))
+
+    def test_ancestor_pids_nonzero_exit_returns_empty(self) -> None:
+        fake = subprocess.CompletedProcess(["ps"], 1, stdout="10 1\n", stderr="err")
+        with mock.patch.object(cid.subprocess, "run", return_value=fake) as run_mock:
+            self.assertEqual(cid.ancestor_pids(), [])
+            kw = run_mock.call_args.kwargs
+            self.assertEqual(kw.get("encoding"), "utf-8")
+            self.assertEqual(kw.get("errors"), "replace")
+
+    def test_ancestor_pids_handles_non_utf8_and_ignores_unicode_and_huge_tokens(self) -> None:
+        os.environ["PATH"] = self._install_fake_ps(
+            "printf '\\377\\376 1\\n'\n"
+            "printf '²²² 1\\n'\n"
+            "printf '999999999999 1\\n'\n"
+            "printf '2147483648 1\\n'\n"
+            "printf '20 1\\n'\n"
+            "printf '10 20\\n'\n"
+        )
+        with mock.patch.object(cid.os, "getppid", return_value=10):
+            self.assertEqual(cid.ancestor_pids(), [10, 20])
+
+    def test_ancestor_pids_cycle_guard_terminates(self) -> None:
+        fake = subprocess.CompletedProcess(["ps"], 0, stdout="10 20\n20 10\n", stderr="")
+        with mock.patch.object(cid.subprocess, "run", return_value=fake), \
+                mock.patch.object(cid.os, "getppid", return_value=10):
+            self.assertEqual(cid.ancestor_pids(), [10, 20])
 
 
 if __name__ == "__main__":
