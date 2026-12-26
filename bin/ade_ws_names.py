@@ -27,6 +27,9 @@ REPO_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 UUID_RE = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 UUID_PAT = re.compile(UUID_RE)
 WKS_RE = re.compile(r"wks_[A-Za-z0-9]+")
+LEAD_WORD_RE = re.compile(r"\bLEAD\b")
+LEAD_TAB_RE = re.compile(r"^LEAD(?:\s|$)")
+_LEAD_CASE_PREFIX_RE = re.compile(r"^lead(?:\s+(.*))?$", re.IGNORECASE)
 _CURRENT_RE = re.compile(rf"(LEAD|WORKERS|OTHER) ({REPO_RE.pattern})")
 _OLD_RE = re.compile(rf"^({'|'.join(KINDS + LEGACY_KINDS)}) ({REPO_RE.pattern}) \((.+)\)$")
 _LEGACY_WORKERS_RE = re.compile(rf"^(workers|WORKERS) (.+) ({UUID_RE})$")
@@ -63,6 +66,115 @@ def is_watcher_role(role: object) -> bool:
     return isinstance(role, str) and role.strip().lower() in {
         "watch-all", "watcher", "load-watch", "load_watch", "load-watcher", "controller", "operator",
     }
+
+
+def has_lead_word(name: object) -> bool:
+    """True when a display title contains the standalone uppercase word `LEAD`."""
+    return isinstance(name, str) and bool(LEAD_WORD_RE.search(name))
+
+
+def has_lead_prefix(name: object) -> bool:
+    """True when a tab title starts with the standalone uppercase word `LEAD`."""
+    return isinstance(name, str) and bool(LEAD_TAB_RE.match(name))
+
+
+def _fit_limit(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    if text.endswith(")") and " (" in text:
+        head, _, _ = text.rpartition(" (")
+        room = limit - len(head) - len(" ()")
+        if room >= 1:
+            inner = text[len(head) + 2:-1][:room].rstrip()
+            if inner:
+                return f"{head} ({inner})"
+        return head[:limit].rstrip()
+    return text[:limit].rstrip()
+
+
+def lead_tab_name(current_or_topic: str | None = None, *, repo: str | None = None, limit: int = NAME_LIMIT) -> str:
+    """Format a lead's Paseo tab title so it always starts with `LEAD`.
+
+    Workers must never call this helper (use `tab_name` for worker/other tabs).
+    Names are UI labels only; structured `ade.*` labels remain authoritative.
+    """
+    clean_repo = repo.strip() if isinstance(repo, str) and REPO_RE.fullmatch(repo.strip()) else None
+    raw = current_or_topic if isinstance(current_or_topic, str) else ""
+    text = " ".join("".join(c if c.isprintable() else " " for c in raw).split())
+    if not text or text == "-":
+        candidate = f"LEAD {clean_repo}" if clean_repo else "LEAD"
+        return _fit_limit(candidate, limit)
+    if has_lead_prefix(text):
+        return _fit_limit(text, limit)
+    m = _LEAD_CASE_PREFIX_RE.fullmatch(text)
+    if m:
+        rest = (m.group(1) or "").strip()
+        if rest:
+            candidate = f"LEAD {rest}"
+        else:
+            candidate = f"LEAD {clean_repo}" if clean_repo else "LEAD"
+        return _fit_limit(candidate, limit)
+    if clean_repo:
+        if text == clean_repo or text.startswith(f"{clean_repo} ") or text.startswith(f"{clean_repo}("):
+            candidate = f"LEAD {text}"
+        elif text.startswith("(") and text.endswith(")") and len(text) > 2:
+            candidate = f"LEAD {clean_repo} {text}"
+        else:
+            candidate = f"LEAD {clean_repo} ({text})"
+    else:
+        candidate = f"LEAD {text}"
+    return _fit_limit(candidate, limit)
+
+
+def lead_pins_state_path() -> Path:
+    env_path = (os.environ.get("ADE_LEAD_PINS_STATE") or "").strip()
+    if env_path:
+        return Path(env_path)
+    return Path.home() / ".local/state/djbclark-ade/lead-pins.json"
+
+
+def read_lead_pins(path: Path | None = None) -> dict[str, dict[str, dict]]:
+    """Read LEAD-window auto-pin tracking state (`{"pinned": {...}, "unpinned": {...}}`)."""
+    target = path or lead_pins_state_path()
+    try:
+        text = _read_regular_file(target)
+    except FileNotFoundError:
+        return {"pinned": {}, "unpinned": {}}
+    data = json.loads(text)
+    if not isinstance(data, dict):
+        raise ValueError("lead-pins state must be a JSON object")
+    out: dict[str, dict[str, dict]] = {"pinned": {}, "unpinned": {}}
+    for section in ("pinned", "unpinned"):
+        raw = data.get(section)
+        if raw is None:
+            continue
+        if not isinstance(raw, dict):
+            raise ValueError(f"lead-pins {section!r} must be an object")
+        for key, meta in raw.items():
+            if isinstance(key, str) and key and isinstance(meta, dict):
+                out[section][key] = dict(meta)
+    return out
+
+
+def write_lead_pins(state: dict[str, dict[str, dict]], path: Path | None = None) -> None:
+    """Atomically write LEAD-window auto-pin tracking state with 0600 permissions."""
+    target = path or lead_pins_state_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "schema_version": 1,
+        "pinned": dict(sorted((state.get("pinned") or {}).items())),
+        "unpinned": dict(sorted((state.get("unpinned") or {}).items())),
+    }
+    fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=target.name + ".")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2, sort_keys=True)
+            fh.write("\n")
+        os.replace(tmp, target)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
 
 
 def check_repo(repo: str) -> str:

@@ -65,8 +65,8 @@ compatibility flag (validated and ignored now that generated window titles are `
    Ask for a one-line status and `ack <lead id>`. A send is not delivery
    (AGENTS.md order 10): when the agent's `ack <lead id>` reaches you, run `bin/ade-tidy ack <agent id>`; an agent
    with a send older than 6 hours and no recorded ack shows as unreached (`D#u`): tell the operator, re-route.
-5. **E. Window names** — `paseo workspace rename` to `LEAD <repo>`, `WORKERS <repo>`, or `OTHER <repo>`; historical ADE templates (`MAIN|WORKERS|USER|LEAD|WORKER|OTHER <repo> (<work>)` and legacy `workers <middle> <lead id>`,
-   `MAIN <middle>`) are migrated while preserving structured box ownership and skipping human-renamed titles. A window holding agents from another repo is not renamed.
+5. **E. Window & lead tab names / LEAD pins** — `paseo workspace rename` to `LEAD <repo>`, `WORKERS <repo>`, or `OTHER <repo>`; historical ADE templates (`MAIN|WORKERS|USER|LEAD|WORKER|OTHER <repo> (<work>)` and legacy `workers <middle> <lead id>`,
+   `MAIN <middle>`) are migrated while preserving structured box ownership and skipping human-renamed titles. A window holding agents from another repo is not renamed. Any live lead tab whose name does not start with `LEAD ` (excluding workers, standing watchers, and retired/handing-off banners) is reported, and `--apply` renames this lead's own tab to start with `LEAD ` (`paseo agent update`). Any active window whose name contains `LEAD` is pinned (`paseo workspace pin`), and any tracked LEAD-pinned window whose name no longer contains `LEAD` is unpinned (`--unpin`) with `--apply`.
 6. **F. Misplaced tabs** — see below.
 7. **G. Finished** — archive this lead's workers when `unit-<slice>.md` (in a `--reports-dir`) ends `DONE`, `.done` exists
    (touched after the report), the completion is handled (`.done.ack` touched after `.done`, or `--handled ID`), the
@@ -119,6 +119,26 @@ import` has no `--workspace` flag), verified by its author only through Paseo 0.
 operator's yes. `ade-tidy` therefore reports a misplaced tab (section F) and names the window by its majority class; place
 new agents correctly at launch (`bin/ade-worker-run`, operator-requested workers into LEAD) instead. The upstream
 feature request is drafted in [docs/upstream-issues.md](../../docs/upstream-issues.md).
+
+## Opportunistic empty-workspace sweep (`ade-tidy sweep-empty`, 2026-12-21)
+
+`bin/ade-tidy sweep-empty [--dry-run | --apply] [--json] [--local-only] [--workspace WKS]` opportunistically archives any active
+non-background Paseo workspace with no open tabs (0 unarchived agents, 0 terminals, 0 pending permission or question
+cards) across every reachable registered Paseo host (unreachable hosts are reported, never fatal). Every precondition is
+re-checked live immediately before archiving, and one JSON audit line is written per archive attempt to
+`~/.local/state/djbclark-ade/empty-workspace-archives.jsonl` (`ADE_EMPTY_ARCHIVE_LOG`).
+
+- `local_checkout` / `directory` workspaces keep their files on disk and can be archived on local or remote hosts.
+- Managed `worktree` workspaces remove their directory when archived: only local worktrees whose branch/HEAD is merged
+  or pushed, with no staged/unstaged/untracked changes, no non-regenerable ignored files, and no active claim are
+  archived (remote managed worktrees are reported and left alone fail-closed).
+- LEAD workspaces, pinned workspaces, standing watcher workspaces, home workspaces, and workspaces in the middle of a
+  self-handoff are never archived.
+- `bin/ade-pin-sweep` runs `bin/ade-tidy sweep-empty --apply` automatically on its existing 15-minute schedule (no new daemon).
+- **Immediate post-archive trigger:** whenever `bin/ade-request-archive sweep --apply` or `bin/ade-tidy --apply`
+  (`archive-agent` / `idle-hibernate`) archives an agent, it immediately runs the shared guard helper
+  (`bin/ade_empty_workspace.py`) on that agent's workspace and archives it right away if it is now empty and safe,
+  writing one audit line to the same log.
 
 ## Helper prune (2026-11-14)
 

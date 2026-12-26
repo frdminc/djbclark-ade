@@ -1,13 +1,23 @@
 #!/usr/bin/env -S python3 -I
-"""Pin active non-worker Paseo windows in the sidebar.
+"""Pin active non-worker Paseo windows in the sidebar and sync LEAD window pins.
 
   ade-pin-workspaces pin [--check]
+  ade-pin-workspaces sync-lead [--check | --dry-run] [--all-hosts]
 
-Skips background, archiving, archived, and WORKER windows (identified from
+`pin` skips background, archiving, archived, and WORKER windows (identified from
 structured registry boxes including legacy ID-only entries and persisted
-worker/child agent records; display titles are never used as metadata).
-Already pinned windows are left alone. --check (or --dry-run) reports targets
-without writing. --unpin selects eligible windows that are already pinned.
+worker/child agent records; display titles are never used as metadata, except
+that any active window whose name contains the standalone word `LEAD` is always
+eligible to pin, and windows unpinned by `sync-lead` after `LEAD` left their name
+stay unpinned until `LEAD` returns). Already pinned windows are left alone.
+`--check` (or `--dry-run`) reports targets without writing. `--unpin` selects
+eligible windows that are already pinned.
+
+`sync-lead` pins every active window whose name contains the standalone word `LEAD`,
+records those LEAD-pinned windows in `lead-pins.json`, and unpins any previously
+LEAD-pinned window once `LEAD` leaves its name (never unpinning `WATCH all` or
+manually pinned non-LEAD windows). `--all-hosts` covers every reachable registered
+Paseo host and reports unreachable hosts without treating them as an error.
 
 ADE_PASEO_PIN_BACKEND=auto (default) prefers the native Paseo pin command
 and falls back to the bundled Electron client on known compatibility errors.
@@ -17,6 +27,7 @@ Exit 0 on success, 1 on error, 2 on usage error, 69 if the legacy helper is miss
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
 import os
 import re
@@ -30,6 +41,7 @@ from pathlib import Path
 # the real directory so the installed symlink uses the same trusted client.
 sys.path.append(str(Path(__file__).resolve().parent))
 import ade_paseo_client as pc
+import ade_paseo_fleet as fleet
 import ade_ws_names as wsn
 
 APP = "/Applications/Paseo.app/Contents"
@@ -39,7 +51,11 @@ MJS = Path(os.path.realpath(__file__)).with_name("ade-pin-workspaces.mjs")
 
 
 def usage() -> int:
-    print("usage: ade-pin-workspaces pin [--check | --dry-run] [--unpin]", file=sys.stderr)
+    print(
+        "usage: ade-pin-workspaces pin [--check | --dry-run] [--unpin]\n"
+        "       ade-pin-workspaces sync-lead [--check | --dry-run] [--all-hosts]",
+        file=sys.stderr,
+    )
     return 2
 
 
@@ -157,10 +173,19 @@ def is_excluded_workspace(
     workspace: dict,
     registered: dict[str, dict],
     agent_classes: dict[str, str] | None = None,
+    unpinned_from_lead: set[str] | None = None,
 ) -> bool:
     """Never pin worker or retired workspaces: check structured registry boxes
-    (including legacy ID-only entries) and persisted worker/child agent records."""
+    (including legacy ID-only entries) and persisted worker/child agent records.
+    Any active workspace whose name contains the standalone word `LEAD` is always
+    eligible to pin. A workspace unpinned by `sync-lead` after `LEAD` left its name
+    stays unpinned until `LEAD` returns."""
+    name = effective_name(workspace)
+    if wsn.has_lead_word(name):
+        return False
     wid = workspace.get("id") or workspace.get("workspaceId")
+    if isinstance(wid, str) and unpinned_from_lead and wid in unpinned_from_lead:
+        return True
     if isinstance(wid, str) and wid in registered:
         meta = registered.get(wid)
         box = meta.get("box") if isinstance(meta, dict) else None
@@ -216,14 +241,209 @@ def pin_cli(workspace_id: str, pinned: bool) -> None:
     raise pc.DaemonError((result.stderr or result.stdout).strip() or f"exit {result.returncode}")
 
 
+def _is_watcher_workspace(workspace: dict) -> bool:
+    name = effective_name(workspace).strip()
+    if name == wsn.WATCH_NAME or name.startswith(wsn.WATCH_NAME + " "):
+        return True
+    cwd = workspace.get("workspaceDirectory") or workspace.get("cwd")
+    return isinstance(cwd, str) and bool(cwd.strip()) and wsn.is_home(cwd)
+
+
+def _lead_pin_key(workspace_id: str, server_id: str | None = None) -> str:
+    return f"{server_id}:{workspace_id}" if server_id else workspace_id
+
+
+def _load_unpinned_from_lead() -> set[str]:
+    try:
+        state = wsn.read_lead_pins()
+    except (OSError, ValueError):
+        return set()
+    out: set[str] = set()
+    for key in (state.get("unpinned") or {}):
+        out.add(key)
+        if ":" in key:
+            out.add(key.split(":", 1)[1])
+    return out
+
+
+def _sync_lead_host(
+    workspaces: list[dict],
+    *,
+    server_id: str | None,
+    host_label: str,
+    check: bool,
+    set_pin,
+    state: dict[str, dict[str, dict]],
+) -> tuple[int, int, int]:
+    """Sync LEAD-named workspaces on one host. Returns `(pinned_changes, unpinned_changes, errors)`."""
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    active = [
+        ws for ws in workspaces
+        if isinstance(ws, dict)
+        and isinstance(ws.get("id") or ws.get("workspaceId"), str)
+        and not (ws.get("background") or ws.get("archivingAt") or ws.get("archivedAt"))
+    ]
+    active_keys: set[str] = set()
+    pinned_changes = 0
+    unpinned_changes = 0
+    errors = 0
+    prefix = f"[{host_label}] " if server_id else ""
+
+    for ws in active:
+        wid = str(ws.get("id") or ws.get("workspaceId"))
+        key = _lead_pin_key(wid, server_id)
+        legacy_key = wid
+        active_keys.add(key)
+        active_keys.add(legacy_key)
+        name = effective_name(ws)
+        is_pinned = bool(ws.get("pinnedAt"))
+        tracked_pinned = key in state["pinned"] or (server_id is None and legacy_key in state["pinned"])
+
+        if wsn.has_lead_word(name):
+            state["unpinned"].pop(key, None)
+            if server_id is None:
+                state["unpinned"].pop(legacy_key, None)
+            if is_pinned:
+                state["pinned"][key] = {"name": name, "pinnedAt": ws.get("pinnedAt") or now}
+                if check:
+                    print(f"{prefix}already-pinned {wid}  {name[:50]}")
+            elif check:
+                print(f"{prefix}would-pin {wid}  {name[:50]}")
+            else:
+                try:
+                    pinned_at = set_pin(wid, True)
+                except pc.DaemonError as exc:
+                    print(f"{prefix}pin failed {wid}: {exc}", file=sys.stderr)
+                    errors += 1
+                    continue
+                state["pinned"][key] = {"name": name, "pinnedAt": pinned_at or now}
+                print(f"{prefix}pinned {wid}  {name[:50]}")
+                pinned_changes += 1
+        elif tracked_pinned:
+            if _is_watcher_workspace(ws):
+                # Never unpin a standing watcher workspace even if it once carried LEAD.
+                if not check:
+                    state["pinned"].pop(key, None)
+                    if server_id is None:
+                        state["pinned"].pop(legacy_key, None)
+                continue
+            prev_meta = state["pinned"].get(key) or state["pinned"].get(legacy_key) or {}
+            if not is_pinned:
+                if not check:
+                    state["pinned"].pop(key, None)
+                    if server_id is None:
+                        state["pinned"].pop(legacy_key, None)
+                continue
+            if check:
+                print(f"{prefix}would-unpin {wid}  {name[:50]}")
+            else:
+                try:
+                    set_pin(wid, False)
+                except pc.DaemonError as exc:
+                    print(f"{prefix}unpin failed {wid}: {exc}", file=sys.stderr)
+                    errors += 1
+                    continue
+                state["pinned"].pop(key, None)
+                if server_id is None:
+                    state["pinned"].pop(legacy_key, None)
+                state["unpinned"][key] = {
+                    "fromName": prev_meta.get("name", ""),
+                    "name": name,
+                    "unpinnedAt": now,
+                }
+                print(f"{prefix}unpinned {wid}  {name[:50]}")
+                unpinned_changes += 1
+
+    if not check:
+        scope_prefix = f"{server_id}:" if server_id else None
+        for section in ("pinned", "unpinned"):
+            for key in list(state[section]):
+                belongs = (key.startswith(scope_prefix) if scope_prefix else (":" not in key))
+                if belongs and key not in active_keys:
+                    state[section].pop(key, None)
+    return pinned_changes, unpinned_changes, errors
+
+
+def sync_lead_workspaces(
+    client: pc.PaseoClient, *, check: bool, all_hosts: bool, backend: str
+) -> int:
+    try:
+        state = wsn.read_lead_pins()
+    except (OSError, ValueError) as exc:
+        print(f"ade-pin-workspaces: unreadable lead-pins state: {exc}", file=sys.stderr)
+        return 1
+
+    total_pinned = 0
+    total_unpinned = 0
+    total_errors = 0
+
+    if all_hosts:
+        with fleet.Fleet(client) as fl:
+            servers = [fl.local_server, *fl.hosts]
+            for sid in servers:
+                label = fl.host_name(sid) or sid
+                if sid != fl.local_server and fl.hosts.get(sid, {}).get("status") in {"offline", "error", "connecting"}:
+                    print(f"unreachable host {label} ({sid}): status {fl.hosts[sid].get('status')}", file=sys.stderr)
+                    continue
+                try:
+                    with fl.connect(sid) as ws_conn:
+                        rows = ws_conn.fetch_workspaces(include_background=True)
+                        p_cnt, u_cnt, err_cnt = _sync_lead_host(
+                            rows,
+                            server_id=None if sid == fl.local_server else sid,
+                            host_label=label,
+                            check=check,
+                            set_pin=lambda wid, pin, conn=ws_conn: conn.set_workspace_pinned(wid, pin),
+                            state=state,
+                        )
+                        total_pinned += p_cnt
+                        total_unpinned += u_cnt
+                        total_errors += err_cnt
+                except (pc.DaemonError, OSError) as exc:
+                    if sid == fl.local_server:
+                        raise
+                    print(f"unreachable host {label} ({sid}): {exc}", file=sys.stderr)
+    else:
+        rows = client.list_workspaces(include_pin_state=True)
+
+        def _set_local(wid: str, pin: bool) -> str | None:
+            nonlocal backend
+            if backend == "ws":
+                return client.set_workspace_pinned(wid, pin)
+            try:
+                pin_cli(wid, pin)
+                return None
+            except PinUnavailable:
+                if backend == "auto":
+                    backend = "ws"
+                    return client.set_workspace_pinned(wid, pin)
+                raise
+
+        total_pinned, total_unpinned, total_errors = _sync_lead_host(
+            rows,
+            server_id=None,
+            host_label="local",
+            check=check,
+            set_pin=_set_local,
+            state=state,
+        )
+
+    if not check:
+        wsn.write_lead_pins(state)
+    action = "checked" if check else f"pinned {total_pinned}, unpinned {total_unpinned}"
+    print(f"sync-lead: {action} window(s)")
+    return 1 if total_errors else 0
+
+
 def pin_workspaces(client: pc.PaseoClient, *, check: bool, pinned: bool, backend: str, args: list[str]) -> int:
     registered = wsn.all_registered_windows()
     agent_classes = load_workspace_agent_classes()
+    unpinned_from_lead = _load_unpinned_from_lead() if pinned else set()
     targets = [
         workspace
         for workspace in client.list_workspaces(include_pin_state=True)
         if not (workspace.get("background") or workspace.get("archivingAt") or workspace.get("archivedAt"))
-        and not is_excluded_workspace(workspace, registered, agent_classes)
+        and not is_excluded_workspace(workspace, registered, agent_classes, unpinned_from_lead)
     ]
     todo = [workspace for workspace in targets if bool(workspace.get("pinnedAt")) != pinned]
     action = "pin" if pinned else "unpin"
@@ -284,7 +504,30 @@ def main(argv: list[str]) -> int:
     if not argv or argv[0] in ("-h", "--help"):
         print(__doc__)
         return 0
-    if argv[0] != "pin" or any(arg not in ("--check", "--dry-run", "--unpin") for arg in argv[1:]):
+    cmd = argv[0]
+    if cmd == "sync-lead":
+        if any(arg not in ("--check", "--dry-run", "--all-hosts") for arg in argv[1:]):
+            return usage()
+        backend = os.environ.get("ADE_PASEO_PIN_BACKEND") or ("shim" if pc.transport_mode() == "cli" else "auto")
+        if backend not in ("auto", "cli", "shim"):
+            print("ade-pin-workspaces: ADE_PASEO_PIN_BACKEND must be auto, cli or shim", file=sys.stderr)
+            return 2
+        if (os.environ.get("ADE_PASEO_URL") or "").strip():
+            if backend != "auto":
+                print("ade-pin-workspaces: ADE_PASEO_URL requires the auto backend", file=sys.stderr)
+                return 2
+            backend = "ws"
+        try:
+            return sync_lead_workspaces(
+                daemon_client(),
+                check=bool({"--check", "--dry-run"}.intersection(argv[1:])),
+                all_hosts="--all-hosts" in argv[1:],
+                backend="ws" if backend == "shim" else backend,
+            )
+        except (pc.DaemonError, KeyError, OSError) as exc:
+            print(f"ade-pin-workspaces: {exc}", file=sys.stderr)
+            return 1
+    if cmd != "pin" or any(arg not in ("--check", "--dry-run", "--unpin") for arg in argv[1:]):
         return usage()
     backend = os.environ.get("ADE_PASEO_PIN_BACKEND") or ("shim" if pc.transport_mode() == "cli" else "auto")
     if backend not in ("auto", "cli", "shim"):

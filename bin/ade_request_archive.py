@@ -32,6 +32,7 @@ import uuid
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ade_claims  # noqa: E402
 import ade_coord  # noqa: E402
+import ade_empty_workspace as empty_ws  # noqa: E402
 import ade_lead_succession as succ  # noqa: E402
 
 SCHEMA_VERSION = 1
@@ -43,12 +44,14 @@ TAIL_LIMIT = 512
 ARCHIVE_REQUEST_DIR_ENV = "ADE_ARCHIVE_REQUEST_DIR"
 LW_STATE_DIR_ENV = "LW_STATE_DIR"
 SUPERVISOR_STATE_ENV = "ADE_SUPERVISOR_STATE_DIR"
+WORKER_RUN_STATE_ENV = "ADE_WORKER_RUN_STATE"
 HERDR_PANE_ENV = "HERDR_PANE_ID"
 HERDR_BIN_ENV = "ADE_HERDR_BIN"
 HERDR_TERMINAL_LABEL = "ade.herdr-terminal"
 DEFAULT_ARCHIVE_REQUEST_REL = Path(".local/state/djbclark-ade/archive-requests")
 DEFAULT_LW_STATE_REL = Path(".local/state/load-watch")
 DEFAULT_SUPERVISOR_STATE_REL = Path(".local/state/djbclark-ade/supervisor")
+DEFAULT_WORKER_RUN_STATE_REL = Path(".local/state/djbclark-ade/worker-run")
 
 EXIT_OK = 0
 EXIT_ERROR = 1
@@ -95,6 +98,12 @@ def default_supervisor_state_dir(env: dict[str, str] | None = None) -> Path:
     e = os.environ if env is None else env
     raw = e.get(SUPERVISOR_STATE_ENV)
     return Path(raw) if raw else Path.home() / DEFAULT_SUPERVISOR_STATE_REL
+
+
+def default_worker_run_state_dir(env: dict[str, str] | None = None) -> Path:
+    from_env = (env.get(WORKER_RUN_STATE_ENV) or "") if env is not None else ""
+    raw = (from_env or os.environ.get(WORKER_RUN_STATE_ENV) or "").strip()
+    return Path(raw) if raw else Path.home() / DEFAULT_WORKER_RUN_STATE_REL
 
 
 def default_load_watch_bin() -> Path:
@@ -585,6 +594,64 @@ class ArchiveRequestService:
         yield from live_rows
         for path in (self.home / "agents").glob("*/*.json"):
             yield read_regular_json(path)
+
+    def _agent_workspace_id(
+        self,
+        agent_id: str,
+        *,
+        info: dict[str, Any] | None = None,
+        live_row: dict[str, Any] | None = None,
+    ) -> str | None:
+        for source in (live_row, info):
+            if not isinstance(source, dict):
+                continue
+            for key in ("workspaceId", "WorkspaceId"):
+                val = source.get(key)
+                if isinstance(val, str) and empty_ws.WKS_RE.fullmatch(val):
+                    return val
+        for path in sorted((self.home / "agents").glob(f"*/{agent_id}.json")):
+            rec = read_regular_json(path)
+            if isinstance(rec, dict):
+                val = rec.get("workspaceId")
+                if isinstance(val, str) and empty_ws.WKS_RE.fullmatch(val):
+                    return val
+            if empty_ws.WKS_RE.fullmatch(path.parent.name):
+                return path.parent.name
+        return None
+
+    def _maybe_archive_emptied_workspace(
+        self,
+        wks: str,
+        *,
+        watcher_ids: set[str],
+    ) -> dict[str, Any]:
+        """Event trigger (Part C addendum): check a workspace emptied by an agent archive and archive it if safe."""
+        def _run_paseo(argv: list[str]) -> tuple[int, str, str]:
+            try:
+                proc = self._run_cmd(
+                    [self.paseo_bin, *argv],
+                    env=self._paseo_env(),
+                    timeout=30,
+                )
+                return proc.returncode, proc.stdout or "", proc.stderr or ""
+            except PaseoUnavailableError as exc:
+                return -1, "", str(exc)
+
+        return empty_ws.try_archive_empty_workspace(
+            wks,
+            trigger="ade-request-archive:sweep",
+            paseo_home=self.home,
+            self_session_state=self.self_session_state,
+            worker_run_state=default_worker_run_state_dir(self.env),
+            run_paseo=_run_paseo,
+            watcher_ids=watcher_ids,
+            watcher_error=None,
+            claim_lock=archive_claim_lock,
+            claim_reason=workspace_claim_reason,
+            audit_path=empty_ws.empty_archive_log_path(env=self.env),
+            env=self.env,
+            clock=self.clock,
+        )
 
 
     def _effective_lead(self, lead_id: str) -> str:
@@ -1255,7 +1322,8 @@ class ArchiveRequestService:
                     {"file": path.name, "agent_id": agent_id, "action": "error", "reason": bounded_text(exc)}
                 )
                 continue
-            if agent_id not in {row["id"] for row in live_rows}:
+            live_row = next((row for row in live_rows if row.get("id") == agent_id), None)
+            if live_row is None:
                 results.append(
                     {
                         "file": path.name,
@@ -1265,6 +1333,7 @@ class ArchiveRequestService:
                     }
                 )
                 continue
+            agent_wks = self._agent_workspace_id(agent_id, info=info, live_row=live_row)
 
             reason = coordination_archive_reason(agent_id, self._coordination_records(live_rows))
             if reason:
@@ -1363,15 +1432,19 @@ class ArchiveRequestService:
                     }
                 )
                 continue
-            results.append(
-                {
-                    "file": path.name,
-                    "agent_id": agent_id,
-                    "target_id": target_id,
-                    "action": "archived",
-                    "archived_at": record["archived_at"],
-                }
-            )
+            entry: dict[str, Any] = {
+                "file": path.name,
+                "agent_id": agent_id,
+                "target_id": target_id,
+                "action": "archived",
+                "archived_at": record["archived_at"],
+            }
+            if agent_wks is not None:
+                entry["workspace_archive"] = self._maybe_archive_emptied_workspace(
+                    agent_wks,
+                    watcher_ids=watcher_ids,
+                )
+            results.append(entry)
 
         return {
             "apply": apply,

@@ -14,12 +14,13 @@ SCRIPT = BIN / "ade-pin-workspaces"
 
 
 @pytest.fixture
-def pin(monkeypatch):
+def pin(monkeypatch, tmp_path):
     monkeypatch.delenv("ADE_PASEO_PIN_BACKEND", raising=False)
     monkeypatch.delenv("ADE_PASEO_TRANSPORT", raising=False)
     monkeypatch.delenv("ADE_PASEO_URL", raising=False)
     monkeypatch.delenv("PASEO_HOST", raising=False)
     monkeypatch.delenv("PASEO_HOME", raising=False)
+    monkeypatch.setenv("ADE_LEAD_PINS_STATE", str(tmp_path / "lead-pins.json"))
     monkeypatch.syspath_prepend(str(BIN))
     loader = SourceFileLoader("_ade_pin_workspaces_test", str(SCRIPT))
     module = module_from_spec(spec_from_loader(loader.name, loader))
@@ -509,3 +510,111 @@ def test_native_write_failure_does_not_invoke_shim(pin, monkeypatch, capsys):
     monkeypatch.setattr(pin.subprocess, "run", lambda a, **kw: subprocess.CompletedProcess(a, 1, "", "connection lost"))
     assert pin.main(["pin"]) == 1
     assert "connection lost" in capsys.readouterr().err
+
+
+def test_sync_lead_pins_lead_windows_and_unpins_when_lead_leaves_name(pin, monkeypatch, tmp_path, capsys):
+    state_file = tmp_path / "lead-pins.json"
+    monkeypatch.setenv("ADE_LEAD_PINS_STATE", str(state_file))
+    workspaces = [
+        {"id": "wks_lead1", "title": "LEAD ade", "pinnedAt": None},
+        {"id": "wks_custom_lead", "title": "My LEAD desk", "pinnedAt": None},
+        {"id": "wks_worker", "title": "WORKERS ade", "pinnedAt": None},
+        {"id": "wks_manual", "title": "Operator notes", "pinnedAt": "2026-12-20T00:00:00Z"},
+        {"id": "wks_watch", "title": "WATCH all", "pinnedAt": "2026-12-20T00:00:00Z"},
+    ]
+    calls = []
+
+    class Client:
+        def list_workspaces(self, *, include_pin_state):
+            assert include_pin_state is True
+            return [dict(w) for w in workspaces]
+
+        def set_workspace_pinned(self, wid, pinned=True):
+            calls.append((wid, pinned))
+            for w in workspaces:
+                if w["id"] == wid:
+                    w["pinnedAt"] = "2026-12-21T00:00:00Z" if pinned else None
+            return "2026-12-21T00:00:00Z" if pinned else None
+
+    inst = Client()
+    monkeypatch.setattr(pin.pc, "PaseoClient", lambda: inst)
+    monkeypatch.setattr(pin, "pin_cli", inst.set_workspace_pinned)
+
+    # Dry-run checks what would be pinned without mutating.
+    assert pin.main(["sync-lead", "--dry-run"]) == 0
+    out = capsys.readouterr().out
+    assert "would-pin wks_lead1" in out and "would-pin wks_custom_lead" in out
+    assert calls == []
+
+    # Apply pins both LEAD windows and leaves manual pin / WATCH all alone.
+    assert pin.main(["sync-lead"]) == 0
+    assert calls == [("wks_lead1", True), ("wks_custom_lead", True)]
+    calls.clear()
+
+    # Now LEAD leaves wks_custom_lead's name -> sync-lead unpins it, and `pin` does NOT re-pin it.
+    workspaces[1]["title"] = "Old desk notes"
+    assert pin.main(["sync-lead"]) == 0
+    assert calls == [("wks_custom_lead", False)]
+    calls.clear()
+
+    # Running `pin` afterwards respects the unpinned-from-lead tombstone.
+    assert pin.main(["pin"]) == 0
+    assert ("wks_custom_lead", True) not in calls
+    calls.clear()
+
+    # If LEAD returns to the name, sync-lead pins it again.
+    workspaces[1]["title"] = "Back to LEAD desk"
+    assert pin.main(["sync-lead"]) == 0
+    assert calls == [("wks_custom_lead", True)]
+
+
+def test_sync_lead_all_hosts_reports_unreachable_without_failing(pin, monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("ADE_LEAD_PINS_STATE", str(tmp_path / "lead-pins.json"))
+    calls = []
+
+    class FakeConn:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def fetch_workspaces(self, *, include_background=False):
+            return [dict(r) for r in self._rows]
+
+        def set_workspace_pinned(self, wid, pinned=True):
+            calls.append((wid, pinned))
+            return "2026-12-21T00:00:00Z" if pinned else None
+
+    class FakeFleet:
+        def __init__(self, _client):
+            self.local_server = "srv_local"
+            self.hosts = {
+                "srv_ok": {"label": "bigmac", "status": "online"},
+                "srv_down": {"label": "mac", "status": "offline"},
+            }
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def host_name(self, sid):
+            return {"srv_local": "vps-hub", "srv_ok": "bigmac", "srv_down": "mac"}.get(sid, sid)
+
+        def connect(self, sid):
+            if sid == "srv_local":
+                return FakeConn([{"id": "wks_l1", "title": "LEAD local", "pinnedAt": None}])
+            if sid == "srv_ok":
+                return FakeConn([{"id": "wks_r1", "title": "LEAD remote", "pinnedAt": None}])
+            raise pin.pc.DaemonError("unreachable")
+
+    monkeypatch.setattr(pin.pc, "PaseoClient", lambda: object())
+    monkeypatch.setattr(pin.fleet, "Fleet", FakeFleet)
+    assert pin.main(["sync-lead", "--all-hosts"]) == 0
+    assert calls == [("wks_l1", True), ("wks_r1", True)]
+    assert "unreachable host mac (srv_down)" in capsys.readouterr().err

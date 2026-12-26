@@ -68,6 +68,7 @@ import unicodedata
 from datetime import datetime, timezone
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ade_empty_workspace as empty_ws  # noqa: E402
 from ade_request_archive import (  # noqa: E402
     active_archive_claims,
     archive_claim_lock,
@@ -1138,11 +1139,69 @@ def workspace_record(window: dict) -> dict:
     return combined
 
 
-def workspace_archive_reason(window: dict, watcher_file: Path | None = None) -> str | None:
+def _is_worker_agent(row: dict, st: dict | None) -> bool:
+    """True when structured metadata marks an agent as a worker or internal helper (never given a LEAD tab prefix)."""
+    if row.get("class") in ("own-worker", "other-worker", "helper"):
+        return True
+    if (st or {}).get("internal") is True or row.get("background") is True or (st or {}).get("background") is True:
+        return True
+    labels = (st or {}).get("labels") if isinstance((st or {}).get("labels"), dict) else (row.get("labels") or {})
+    if not isinstance(labels, dict):
+        labels = {}
+    if (_is_truthy_label(labels.get("ade.internal"))
+            or str(labels.get("baton-writer") or "") == "1"
+            or str(labels.get("ade.lead") or "").strip()
+            or str(labels.get("slice") or "").strip()
+            or str(labels.get("paseo.parent-agent-id") or "").strip()
+            or row.get("parentAgentId")
+            or (st or {}).get("parentAgentId")):
+        return True
+    box = _box_from_labels(labels)
+    return box == "WORKER"
+
+
+def _is_lifecycle_banner_tab(name: str, labels: dict | None) -> bool:
+    if isinstance(labels, dict) and _is_truthy_label(labels.get("ade.retired")):
+        return True
+    return isinstance(name, str) and name.startswith(("RETIRED ", "HANDING OFF ", "ABANDONED "))
+
+
+_workspace_kind = empty_ws.workspace_kind
+_workspace_cwd = empty_ws.workspace_cwd
+_workspace_name = empty_ws.workspace_name
+EMPTY_ARCHIVE_LOG_DEFAULT = empty_ws.EMPTY_ARCHIVE_LOG_DEFAULT
+SELF_HANDOFF_TERMINAL = empty_ws.SELF_HANDOFF_TERMINAL
+empty_archive_log_path = empty_ws.empty_archive_log_path
+log_empty_workspace_archive = empty_ws.log_empty_workspace_archive
+worktree_archive_reason = empty_ws.worktree_archive_reason
+_is_any_lead_workspace = empty_ws.is_any_lead_workspace
+_pending_permission_reason = empty_ws.pending_permission_reason
+
+
+def _self_session_state_dir() -> Path:
+    raw = (os.environ.get("ADE_SELF_SESSION_STATE") or "").strip()
+    return Path(raw) if raw else Path.home() / ".local/state/djbclark-ade/self-session"
+
+
+def self_handoff_active_workspaces(records: list[dict] | None = None) -> tuple[set[str], str | None]:
+    recs = records if records is not None else agent_state_files()
+    return empty_ws.self_handoff_active_workspaces(recs, _self_session_state_dir())
+
+
+def workspace_archive_reason(
+    window: dict,
+    watcher_file: Path | None = None,
+    *,
+    allow_worktree: bool = False,
+    records: list[dict] | None = None,
+) -> str | None:
     wks = window["workspaceId"]
-    if window.get("isolation") != "local" or window.get("background"):
+    kind = _workspace_kind(window)
+    if window.get("background") or window.get("archivingAt") or window.get("archivedAt"):
+        return "not an active foreground workspace"
+    if kind == "unknown" or (kind == "worktree" and not allow_worktree):
         return "not a local foreground workspace"
-    cwd = window.get("cwd")
+    cwd = _workspace_cwd(window)
     if isinstance(cwd, str) and real(cwd) == str(Path.home().resolve()):
         return "home workspace reserved for standing roles"
     saved = workspace_record(window)
@@ -1150,17 +1209,31 @@ def workspace_archive_reason(window: dict, watcher_file: Path | None = None) -> 
         return "pin state unknown"
     if saved.get("pinnedAt") or saved.get("pinned") or saved.get("isPinned"):
         return "pinned workspace"
+    ws_name = _workspace_name(saved)
+    names = names_mod()
+    if names is not None and (ws_name == names.WATCH_NAME or ws_name.startswith(names.WATCH_NAME + " ")):
+        return "standing watcher workspace"
     watch, error = load_load_watch_watcher(watcher_file)
     if error:
         return f"standing watcher registry unreadable: {error}"
-    records = agent_state_files(refresh=True)
-    if any(record.get("_bad") for record in records):
+    recs = records if records is not None else agent_state_files(refresh=True)
+    if any(record.get("_bad") for record in recs):
         return "agent records unreadable"
-    for record in records:
+    for record in recs:
         if (record.get("workspaceId") == wks and record.get("id")
                 and standing_watcher_reason(record, record, watch)):
             return "standing watcher workspace"
-    return workspace_claim_reason(cwd)
+    handoff_wks, handoff_err = self_handoff_active_workspaces(recs)
+    if handoff_err:
+        return handoff_err
+    if wks in handoff_wks:
+        return "workspace in middle of self-handoff"
+    claim_err = workspace_claim_reason(cwd)
+    if claim_err:
+        return claim_err
+    if kind == "worktree":
+        return worktree_archive_reason(cwd)
+    return None
 
 
 def tidy_agent_archive_reason(aid, watcher_file=None):
@@ -1373,6 +1446,69 @@ def plan(opts, lead: str, repo: str, roots: list[str]) -> dict:
     notes = p["notes"]
     p.update({k: v for k, v in win.items() if k != "notes"})
     p["notes"] = notes + win["notes"]
+    # Lead tab names (always start with `LEAD `; workers never get the LEAD prefix).
+    watcher_path = Path(opts.watcher_file) if getattr(opts, "watcher_file", None) else None
+    watch_for_tabs, watch_err_tabs = load_load_watch_watcher(watcher_path)
+    p["tab_renames"] = []
+    if names is not None and watch_err_tabs is None:
+        for r in mine:
+            if r["class"] not in ("self", "lead"):
+                continue
+            st_r = state_file(r["id"])
+            if _is_worker_agent(r, st_r):
+                continue
+            if standing_watcher_reason(r, st_r, watch_for_tabs):
+                continue
+            cur_tab = r.get("name") or ""
+            if cur_tab == names.WATCH_NAME or cur_tab.startswith(names.WATCH_NAME + " "):
+                continue
+            if _is_lifecycle_banner_tab(cur_tab, r.get("labels")):
+                continue
+            if not names.has_lead_prefix(cur_tab):
+                want_tab = names.lead_tab_name(cur_tab, repo=repo)
+                if want_tab != cur_tab:
+                    p["tab_renames"].append({
+                        "agent": r["id"], "from": cur_tab, "to": want_tab,
+                        "class": r["class"], "apply": r["class"] == "self",
+                    })
+    # LEAD window pin/unpin planning (pin when LEAD is in window name; unpin tracked window when LEAD leaves).
+    p["pin_windows"] = []
+    if names is not None:
+        try:
+            lead_pins_state = names.read_lead_pins()
+            lead_pins_ok = True
+        except (OSError, ValueError) as exc:
+            lead_pins_state = {"pinned": {}, "unpinned": {}}
+            lead_pins_ok = False
+            p["notes"].append(f"lead-pins state unreadable (unpin checks skipped): {clean(str(exc), 120)}")
+        rename_map = {r["windowId"]: r["to"] for r in p["renames"]}
+        ws_map = {w["workspaceId"]: w for w in wins}
+        for w in win["windows"]:
+            wks = w["windowId"]
+            raw_w = ws_map.get(wks)
+            if not raw_w or raw_w.get("background") or raw_w.get("archivingAt") or raw_w.get("archivedAt"):
+                continue
+            eff_name = rename_map.get(wks, w.get("name") or "")
+            try:
+                saved = workspace_record(raw_w)
+            except Refused:
+                continue
+            if not ({"pinnedAt", "pinned", "isPinned"} & saved.keys()):
+                continue
+            is_pinned = bool(saved.get("pinnedAt") or saved.get("pinned") or saved.get("isPinned"))
+            if names.has_lead_word(eff_name):
+                if not is_pinned:
+                    p["pin_windows"].append({
+                        "windowId": wks, "name": eff_name, "action": "pin", "reason": "LEAD in window name",
+                    })
+            elif lead_pins_ok and wks in lead_pins_state.get("pinned", {}) and is_pinned:
+                cwd_w = _workspace_cwd(saved)
+                is_watch_ws = (eff_name == names.WATCH_NAME or eff_name.startswith(names.WATCH_NAME + " ")
+                               or (isinstance(cwd_w, str) and names.is_home(cwd_w)))
+                if not is_watch_ws:
+                    p["pin_windows"].append({
+                        "windowId": wks, "name": eff_name, "action": "unpin", "reason": "LEAD removed from window name",
+                    })
     if not permits_ok:
         p["notes"].append("`paseo permit ls` failed: apply will send and archive nothing")
     # archive only a worker of this lead that is not running and whose DONE report is verified and handled (a `closed`
@@ -1558,9 +1694,14 @@ def render(p: dict) -> str:
     add("E. Window names")
     for i, r in enumerate(p["renames"], 1):
         add(f" E{i}. {r['windowId']}: {clean(r['from'], 120)!r} -> {r['to']!r}")
+    for i, t in enumerate(p.get("tab_renames", []), 1):
+        suffix = "" if t.get("apply") else " (another lead: reported only)"
+        add(f" E{i}t. lead tab {t['agent']}: {clean(t['from'], 120)!r} -> {t['to']!r}{suffix}")
+    for i, pw in enumerate(p.get("pin_windows", []), 1):
+        add(f" E{i}p. {pw['action']} {pw['windowId']} {clean(pw['name'], 80)!r} ({pw['reason']})")
     for n in p["notes"]:
         add(f" E-. {n}")
-    if not p["renames"] and not p["notes"]:
+    if not p["renames"] and not p.get("tab_renames") and not p.get("pin_windows") and not p["notes"]:
         add(" E-. names already match")
     add("")
     add("F. Misplaced tabs (Paseo cannot move an agent between windows; none is relaunched)")
@@ -1700,7 +1841,120 @@ def apply(p: dict, lead: str, repo: str, opts=None) -> list[dict]:
     for r in p["renames"]:
         attempt("rename", r["windowId"], lambda r=r: do_rename(r))
 
+    def do_tab_rename(t):
+        aid = t["agent"]
+        if not t.get("apply") or aid != lead:
+            return
+        if not valid_id(aid):
+            return rec("rename-tab", clean(aid, 60), False, "malformed id: skipped")
+        names = names_mod()
+        if names is None:
+            return rec("rename-tab", aid, False, "ade_ws_names missing: skipped")
+        latest = next((x for x in live_agents() if x["id"] == aid), None)
+        if not latest:
+            return rec("rename-tab", aid, False, "agent gone: skipped")
+        st_a = state_file(aid)
+        if _is_worker_agent({"id": aid, "class": "self", **latest}, st_a):
+            return rec("rename-tab", aid, False, "worker agent never gets LEAD prefix: skipped")
+        cur_name = clean(latest.get("name") or "", 120)
+        if cur_name != t["from"] or names.has_lead_prefix(cur_name):
+            return rec("rename-tab", aid, False, "tab name changed since plan: skipped")
+        if _is_lifecycle_banner_tab(cur_name, (st_a or {}).get("labels")):
+            return rec("rename-tab", aid, False, "lifecycle banner tab: skipped")
+        rc, out, err = paseo(["agent", "update", aid, "--name", t["to"]])
+        rec("rename-tab", aid, rc == 0, t["to"] if rc == 0 else clean(err or out, 120))
+
+    for t in p.get("tab_renames", []):
+        if t.get("apply"):
+            attempt("rename-tab", t["agent"], lambda t=t: do_tab_rename(t))
+
+    def do_pin_window(pw):
+        wks = pw["windowId"]
+        action = pw["action"]
+        op = "pin-window" if action == "pin" else "unpin-window"
+        if not valid_id(wks):
+            return rec(op, clean(wks, 60), False, "malformed id: skipped")
+        names = names_mod()
+        if names is None:
+            return rec(op, wks, False, "ade_ws_names missing: skipped")
+        cur = next((w for w in workspaces() if w["workspaceId"] == wks), None)
+        if not cur or cur.get("background") or cur.get("archivingAt") or cur.get("archivedAt"):
+            return rec(op, wks, False, "window gone or inactive: skipped")
+        saved = workspace_record(cur)
+        live_name = _workspace_name(saved)
+        has_lead = names.has_lead_word(live_name)
+        if action == "pin" and not has_lead:
+            return rec(op, wks, False, "LEAD no longer in window name: skipped")
+        if action == "unpin" and has_lead:
+            return rec(op, wks, False, "LEAD returned to window name: skipped")
+        argv = ["workspace", "pin", wks, "--json"]
+        if action == "unpin":
+            argv.append("--unpin")
+        rc, out, err = paseo(argv)
+        if rc == 0:
+            try:
+                lp = names.read_lead_pins()
+                now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                if action == "pin":
+                    lp["unpinned"].pop(wks, None)
+                    lp["pinned"][wks] = {"name": live_name, "pinnedAt": now_iso}
+                else:
+                    prev = lp["pinned"].pop(wks, {})
+                    lp["unpinned"][wks] = {"fromName": prev.get("name", ""), "name": live_name, "unpinnedAt": now_iso}
+                names.write_lead_pins(lp)
+            except (OSError, ValueError):
+                pass
+        rec(op, wks, rc == 0, live_name if rc == 0 else clean(err or out, 120))
+
+    for pw in p.get("pin_windows", []):
+        attempt("pin-window" if pw["action"] == "pin" else "unpin-window", pw["windowId"], lambda pw=pw: do_pin_window(pw))
+
     watcher_path = Path(opts.watcher_file) if opts and getattr(opts, "watcher_file", None) else None
+    archived_empty_wks: set[str] = set()
+
+    def maybe_archive_emptied_workspace(wks: str | None, trigger: str) -> None:
+        """Event trigger (Part C addendum): check a workspace emptied by an agent archive and archive if safe."""
+        if not isinstance(wks, str) or not WKS_RE.fullmatch(wks) or wks in archived_empty_wks:
+            return
+        watch_id, watch_err = load_load_watch_watcher(watcher_path)
+        watcher_ids = chain_of(watch_id) if watch_id else set()
+        own_entries = chain_registry_entries(lead)
+        lead_wks: set[str] = {
+            w["windowId"] for w in p.get("windows", [])
+            if is_lead_window(w["windowId"], lead, own_entries, w.get("kind"))
+        }
+        lead_st = state_file(lead) or {}
+        if isinstance(lead_st.get("workspaceId"), str) and WKS_RE.fullmatch(lead_st["workspaceId"]):
+            lead_wks.add(lead_st["workspaceId"])
+
+        def _run_paseo(argv: list[str]) -> tuple[int, str, str]:
+            try:
+                return paseo(argv)
+            except Refused as exc:
+                return -1, "", str(exc)
+
+        ws_res = empty_ws.try_archive_empty_workspace(
+            wks,
+            trigger=trigger,
+            paseo_home=paseo_home(),
+            self_session_state=_self_session_state_dir(),
+            worker_run_state=worker_run_dir(),
+            run_paseo=_run_paseo,
+            watcher_ids=watcher_ids,
+            watcher_error=watch_err,
+            claim_lock=archive_claim_lock,
+            claim_reason=workspace_claim_reason,
+            unregister_fn=unregister_window,
+            audit_path=empty_archive_log_path(),
+            known_lead_workspaces=lead_wks,
+        )
+        if ws_res.get("status") == "archived":
+            archived_empty_wks.add(wks)
+            for x in chain_of(lead):
+                unregister_window(x, wks)
+            rec("archive-empty-workspace", wks, True, f"{trigger} ({ws_res.get('workspaceKind') or 'local'})")
+        elif ws_res.get("status") == "error":
+            rec("archive-empty-workspace", wks, False, ws_res.get("error") or "workspace archive failed")
 
     def do_archive_agent(a):
         aid = a["agent"]
@@ -1708,6 +1962,7 @@ def apply(p: dict, lead: str, repo: str, opts=None) -> list[dict]:
             return rec("archive-agent", clean(aid, 60), False, "malformed id: skipped")
         cur = nowrows.get(aid)
         stt = state_file(aid) or {}
+        agent_wks = stt.get("workspaceId") or (cur or {}).get("workspaceId")
         if not cur or cur.get("status") not in ("idle", "closed") or aid in fresh_permits \
                 or (stt.get("labels") or {}).get("ade.lead") not in chain_of(lead):
             return rec("archive-agent", aid, False, "not idle/closed now, card pending, gone, or not this lead's: skipped")
@@ -1730,6 +1985,8 @@ def apply(p: dict, lead: str, repo: str, opts=None) -> list[dict]:
             return rec("archive-agent", aid, False, reason)
         rc, out, err = paseo(["agent", "archive", aid])  # no --force: a running agent is never interrupted
         rec("archive-agent", aid, rc == 0, a["why"] if rc == 0 else clean(err or out, 120))
+        if rc == 0:
+            maybe_archive_emptied_workspace(agent_wks, "ade-tidy:archive-agent")
 
     for a in archive_agents:
         attempt("archive-agent", a["agent"], lambda a=a: do_archive_agent(a))
@@ -1750,6 +2007,7 @@ def apply(p: dict, lead: str, repo: str, opts=None) -> list[dict]:
         if aid in claim_holders():
             return rec("idle-hibernate", aid, False, "holds an active claim: skipped")
         freshrow = next((x for x in live_agents() if x["id"] == aid), None)
+        agent_wks = stt.get("workspaceId") or (freshrow or {}).get("workspaceId")
         permits_now = pending_permissions()
         if not freshrow or freshrow.get("status") not in ("idle", "closed") or permits_now is None or aid in permits_now:
             return rec("idle-hibernate", aid, False, "not idle/closed now, card pending, gone, or permissions unreadable: skipped")
@@ -1783,12 +2041,16 @@ def apply(p: dict, lead: str, repo: str, opts=None) -> list[dict]:
         rc, out, err = paseo(["agent", "archive", aid])  # no --force: a running agent is never interrupted
         rec("idle-hibernate", aid, rc == 0,
             f"archived (idle {a['idle_hours']}h; revive: bin/ade-revive {aid})" if rc == 0 else clean(err or out, 120))
+        if rc == 0:
+            maybe_archive_emptied_workspace(agent_wks, "ade-tidy:idle-hibernate")
 
     for a in idle_hibernate:
         attempt("idle-hibernate", a["agent"], lambda a=a: do_idle_hibernate(a))
 
     def do_archive_window(w):
         wks = w["windowId"]
+        if wks in archived_empty_wks:
+            return
         if not valid_id(wks):
             return rec("archive-window", clean(wks, 60), False, "malformed id: skipped")
         cur = next((x for x in workspaces() if x["workspaceId"] == wks), None)
@@ -1810,8 +2072,24 @@ def apply(p: dict, lead: str, repo: str, opts=None) -> list[dict]:
             if (reason := workspace_archive_reason(cur, watcher_path)):
                 return rec("archive-window", wks, False, reason)
             rc, out, err = paseo(["workspace", "archive", wks])
+        audit_entry = {
+            "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "host": "local",
+            "serverId": None,
+            "workspaceId": wks,
+            "name": clean(_workspace_name(cur), 120),
+            "workspaceKind": _workspace_kind(cur),
+            "cwd": _workspace_cwd(cur),
+            "trigger": "ade-tidy:archive-window",
+            "ok": rc == 0,
+            "rc": rc,
+        }
+        if rc != 0:
+            audit_entry["error"] = clean(err or out, 160)
+        log_empty_workspace_archive(audit_entry)
         rec("archive-window", wks, rc == 0, "" if rc == 0 else clean(err or out, 120))
         if rc == 0:
+            archived_empty_wks.add(wks)
             for x in chain_of(lead):  # the window may be recorded under a replaced lead, as ade-worker-run archive-window handles
                 unregister_window(x, wks)
 
@@ -2576,57 +2854,404 @@ def main_prune(argv: list[str]) -> int:
 
 # ----------------------------------------------------------------------------------------------- main
 
-def main_sweep_empty(argv: list[str]) -> int:
-    """Sweep only locally registered, empty non-lead boxes with positive workspace evidence."""
-    parser = argparse.ArgumentParser(prog="ade-tidy sweep-empty", description=main_sweep_empty.__doc__)
-    parser.add_argument("--apply", action="store_true")
-    opts = parser.parse_args(argv)
-    try:
-        with flock_timeout(worker_run_dir() / "_global.lock"):
-            registered: dict[str, list[dict]] = {}
-            for path in worker_run_dir().glob("*.windows.json"):
-                owner = path.name.removesuffix(".windows.json")
-                if not UUID_RE.fullmatch(owner):
+def _all_registered_windows_by_id() -> dict[str, list[dict]]:
+    registered: dict[str, list[dict]] = {}
+    for path in sorted(worker_run_dir().glob("*.windows.json")):
+        owner = path.name.removesuffix(".windows.json")
+        if not UUID_RE.fullmatch(owner):
+            continue
+        ids, entries = read_registry_entries(owner)
+        for wks in ids:
+            registered.setdefault(wks, []).append({**entries.get(wks, {}), "owner": owner})
+    return registered
+
+
+def _sweep_empty_local(
+    *,
+    apply_changes: bool,
+    watcher_file: Path | None,
+    audit_path: Path,
+    host_label: str = "local",
+    server_id: str | None = None,
+    workspace_ids: set[str] | None = None,
+) -> dict:
+    """Sweep all empty non-protected workspaces on the local Paseo host."""
+    names = names_mod()
+    summary = {"host": host_label, "serverId": server_id, "archived": [], "would_archive": [], "skipped": [], "errors": []}
+    with flock_timeout(worker_run_dir() / "_global.lock"):
+        registered = _all_registered_windows_by_id()
+        initial_ws = workspaces()
+        live_rows = live_agents()
+        live = {a["id"] for a in live_rows}
+        records = agent_state_files(refresh=True)
+        if any(rec.get("_bad") for rec in records):
+            raise Refused("agent state records unreadable")
+        if any(not WKS_RE.fullmatch(str((state_file(aid) or {}).get("workspaceId", ""))) for aid in live):
+            raise Refused("a live agent has no known workspace")
+        permits_cached = None
+        permits_loaded = False
+        for cur in sorted(initial_ws, key=lambda w: w["workspaceId"]):
+            wks = cur["workspaceId"]
+            if workspace_ids is not None and wks not in workspace_ids:
+                continue
+            ws_name = _workspace_name(cur)
+            kind = _workspace_kind(cur)
+            cwd = _workspace_cwd(cur)
+            if cur.get("background") or cur.get("archivingAt") or cur.get("archivedAt"):
+                continue
+            if occupants_of(wks, live, refresh=False):
+                continue  # not empty (has open agent tab)
+            if terminals_in_safe(wks):
+                summary["skipped"].append({"host": host_label, "workspaceId": wks, "name": ws_name, "reason": "has open terminal (or terminal list unreadable)"})
+                continue
+            if _is_any_lead_workspace(cur, records, registered, names):
+                summary["skipped"].append({"host": host_label, "workspaceId": wks, "name": ws_name, "reason": "LEAD workspace"})
+                continue
+            if not permits_loaded:
+                permits_cached = pending_permissions()
+                permits_loaded = True
+            perm_reason = _pending_permission_reason(wks, permits_cached, records)
+            if perm_reason:
+                summary["skipped"].append({"host": host_label, "workspaceId": wks, "name": ws_name, "reason": perm_reason})
+                continue
+            reason = workspace_archive_reason(cur, watcher_file, allow_worktree=True, records=records)
+            if reason:
+                summary["skipped"].append({"host": host_label, "workspaceId": wks, "name": ws_name, "reason": reason})
+                continue
+            if not apply_changes:
+                summary["would_archive"].append({
+                    "host": host_label, "serverId": server_id, "workspaceId": wks,
+                    "name": ws_name, "workspaceKind": kind, "cwd": cwd,
+                })
+                continue
+            with archive_claim_lock():
+                # Live re-check immediately before archiving (AGENTS.md order 15, skills/tidy §G).
+                fresh_cur = next((w for w in workspaces() if w["workspaceId"] == wks), None)
+                if not fresh_cur or fresh_cur.get("background") or fresh_cur.get("archivingAt") or fresh_cur.get("archivedAt"):
+                    summary["skipped"].append({"host": host_label, "workspaceId": wks, "name": ws_name, "reason": "workspace gone or inactive on re-check"})
                     continue
-                ids, entries = read_registry_entries(owner)
-                for wks in ids:
-                    registered.setdefault(wks, []).append({**entries.get(wks, {}), "owner": owner})
-            workspaces_by_id = {row["workspaceId"]: row for row in workspaces()}
-            for wks, owners in sorted(registered.items()):
-                if wks not in workspaces_by_id:
-                    continue
-                if len(owners) != 1 or owners[0].get("box") not in ("WORKER", "OTHER"):
-                    continue
-                owner = owners[0]["owner"]
-                cur = next((row for row in workspaces() if row["workspaceId"] == wks), None)
-                if not cur or is_lead_window(wks, owner, chain_registry_entries(owner)):
+                fresh_live_rows = live_agents()
+                fresh_live = {a["id"] for a in fresh_live_rows}
+                fresh_records = agent_state_files(refresh=True)
+                if any(rec.get("_bad") for rec in fresh_records):
+                    raise Refused("agent state records unreadable on re-check")
+                if any(not WKS_RE.fullmatch(str((state_file(aid) or {}).get("workspaceId", ""))) for aid in fresh_live):
+                    raise Refused("a live agent has no known workspace on re-check")
+                if occupants_of(wks, fresh_live, refresh=False):
+                    summary["skipped"].append({"host": host_label, "workspaceId": wks, "name": ws_name, "reason": "agent opened before archive"})
                     continue
                 if terminals_in_safe(wks):
+                    summary["skipped"].append({"host": host_label, "workspaceId": wks, "name": ws_name, "reason": "terminal opened before archive"})
                     continue
-                live = {row["id"] for row in live_agents()}
-                if any(not WKS_RE.fullmatch(str((state_file(aid) or {}).get("workspaceId", ""))) for aid in live):
-                    raise Refused("a live agent has no known workspace")
-                if occupants_of(wks, live, refresh=True):
+                if _is_any_lead_workspace(fresh_cur, fresh_records, registered, names):
+                    summary["skipped"].append({"host": host_label, "workspaceId": wks, "name": ws_name, "reason": "LEAD workspace on re-check"})
                     continue
-                if not opts.apply:
-                    if (reason := workspace_archive_reason(cur)):
-                        print(f"ade-tidy sweep-empty: {wks}: {reason}")
-                    else:
-                        print(f"would archive empty workspace {wks}")
+                perm_reason = _pending_permission_reason(wks, pending_permissions(), fresh_records)
+                if perm_reason:
+                    summary["skipped"].append({"host": host_label, "workspaceId": wks, "name": ws_name, "reason": perm_reason})
                     continue
-                with archive_claim_lock():
-                    if (reason := workspace_archive_reason(cur)):
-                        print(f"ade-tidy sweep-empty: {wks}: {reason}")
-                        continue
-                    rc, out, err = paseo(["workspace", "archive", wks])
-                if rc:
-                    raise Refused(f"{wks} archive failed: {clean(err or out, 120)}")
-                unregister_window(owner, wks)
-                print(f"archived empty workspace {wks}")
+                reason = workspace_archive_reason(fresh_cur, watcher_file, allow_worktree=True)
+                if reason:
+                    summary["skipped"].append({"host": host_label, "workspaceId": wks, "name": ws_name, "reason": reason})
+                    continue
+                rc, out, err = paseo(["workspace", "archive", wks])
+            audit_entry = {
+                "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "host": host_label,
+                "serverId": server_id,
+                "workspaceId": wks,
+                "name": clean(ws_name, 120),
+                "workspaceKind": kind,
+                "cwd": cwd,
+                "trigger": "sweep-empty",
+                "ok": rc == 0,
+                "rc": rc,
+            }
+            if rc != 0:
+                audit_entry["error"] = clean(err or out, 160)
+                log_empty_workspace_archive(audit_entry, audit_path)
+                summary["errors"].append({"host": host_label, "workspaceId": wks, "error": audit_entry["error"]})
+                continue
+            log_empty_workspace_archive(audit_entry, audit_path)
+            for entry in registered.get(wks, []):
+                unregister_window(entry["owner"], wks)
+            summary["archived"].append({
+                "host": host_label, "serverId": server_id, "workspaceId": wks,
+                "name": ws_name, "workspaceKind": kind, "cwd": cwd,
+            })
+    return summary
+
+
+def _sweep_empty_remote_ws(
+    ws_conn,
+    *,
+    host_label: str,
+    server_id: str,
+    apply_changes: bool,
+    audit_path: Path,
+) -> dict:
+    """Sweep empty non-protected local_checkout/directory workspaces on a remote Paseo host via WS."""
+    names = names_mod()
+    summary = {"host": host_label, "serverId": server_id, "archived": [], "would_archive": [], "skipped": [], "errors": []}
+
+    def inspect_remote_host():
+        ws_list = ws_conn.fetch_workspaces(include_background=True)
+        # Fetch active (unarchived) agents only: avoids pulling thousands of archived snapshots over Tailscale.
+        ag_list = ws_conn.fetch_agents(include_background=True, include_archived=False)
+        return ws_list, ag_list
+
+    def check_remote(wks: str, cur_row: dict, cur_agents: list[dict]) -> str | None:
+        cur_name = _workspace_name(cur_row)
+        cur_cwd = _workspace_cwd(cur_row)
+        # 1. Check unarchived agents in this workspace (fail closed if any live agent lacks workspaceId).
+        for a in cur_agents:
+            if not isinstance(a, dict):
+                return "malformed agent snapshot"
+            is_arch = bool(a.get("archivedAt")) or a.get("archived") is True
+            aw = a.get("workspaceId")
+            if not is_arch:
+                if not isinstance(aw, str) or not WKS_RE.fullmatch(aw):
+                    return "live agent with unknown workspace"
+                if aw == wks:
+                    return "has-agent"
+            # Pending permissions / question cards (even on archived/closed snapshots).
+            if a.get("pendingPermissions"):
+                if aw == wks or not isinstance(aw, str) or not WKS_RE.fullmatch(aw):
+                    return "pending permission/question card"
+            # In-flight self-handoff label on an unretired agent in this workspace.
+            labels = a.get("labels") if isinstance(a.get("labels"), dict) else {}
+            if (aw == wks and not is_arch
+                    and str(labels.get("ade.handed_off_to") or "").strip()
+                    and not _is_truthy_label(labels.get("ade.retired"))):
+                return "workspace in middle of self-handoff"
+        # 2. Check terminals live.
+        try:
+            terms = ws_conn.list_terminals(workspace_id=wks)
+        except Exception:  # noqa: BLE001 - fail closed on terminal query error
+            return "terminal list unreadable"
+        if terms:
+            return "has open terminal"
+        # 3. Protected workspaces: pinned, LEAD, watcher, home directory.
+        if "pinnedAt" not in cur_row:
+            return "pin state unknown"
+        if cur_row.get("pinnedAt"):
+            return "pinned workspace"
+        if _is_any_lead_workspace(cur_row, cur_agents, {}, names):
+            return "LEAD workspace"
+        if names is not None and (cur_name == names.WATCH_NAME or cur_name.startswith(names.WATCH_NAME + " ")):
+            return "standing watcher workspace"
+        for a in cur_agents:
+            if a.get("workspaceId") == wks and isinstance(a.get("id"), str) and standing_watcher_reason(a, a, None):
+                return "standing watcher workspace"
+        if isinstance(cur_cwd, str):
+            norm_cwd = cur_cwd.rstrip("/")
+            if re.fullmatch(r"/(?:home|Users)/[^/]+", norm_cwd) or real(cur_cwd) == str(Path.home().resolve()):
+                return "home workspace reserved for standing roles"
+        # 4. Workspace kind: remote managed worktrees cannot be inspected locally -> fail closed.
+        cur_kind = _workspace_kind(cur_row)
+        if cur_kind == "worktree":
+            return "remote managed worktree: cannot inspect local git/files"
+        if cur_kind != "local":
+            return "unknown workspace kind"
+        return None
+
+    ws_list, ag_list = inspect_remote_host()
+    for row in sorted(ws_list, key=lambda w: str(w.get("id") or w.get("workspaceId") or "")):
+        wks = str(row.get("id") or row.get("workspaceId") or "")
+        if not WKS_RE.fullmatch(wks):
+            continue
+        if row.get("background") or row.get("archivingAt") or row.get("archivedAt"):
+            continue
+        ws_name = _workspace_name(row)
+        kind = _workspace_kind(row)
+        cwd = _workspace_cwd(row)
+
+        reason = check_remote(wks, row, ag_list)
+        if reason == "has-agent":
+            continue
+        if reason is not None:
+            summary["skipped"].append({"host": host_label, "serverId": server_id, "workspaceId": wks, "name": ws_name, "reason": reason})
+            continue
+        if not apply_changes:
+            summary["would_archive"].append({
+                "host": host_label, "serverId": server_id, "workspaceId": wks,
+                "name": ws_name, "workspaceKind": kind, "cwd": cwd,
+            })
+            continue
+        # Live re-check immediately before remote archive.
+        fresh_ws_list, fresh_ag_list = inspect_remote_host()
+        fresh_row = next((w for w in fresh_ws_list if (w.get("id") or w.get("workspaceId")) == wks), None)
+        if not fresh_row or fresh_row.get("background") or fresh_row.get("archivingAt") or fresh_row.get("archivedAt"):
+            summary["skipped"].append({"host": host_label, "serverId": server_id, "workspaceId": wks, "name": ws_name, "reason": "workspace gone or inactive on re-check"})
+            continue
+        re_reason = check_remote(wks, fresh_row, fresh_ag_list)
+        if re_reason is not None:
+            summary["skipped"].append({
+                "host": host_label, "serverId": server_id, "workspaceId": wks, "name": ws_name,
+                "reason": "agent opened before archive" if re_reason == "has-agent" else re_reason,
+            })
+            continue
+        audit_entry = {
+            "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "host": host_label,
+            "serverId": server_id,
+            "workspaceId": wks,
+            "name": clean(ws_name, 120),
+            "workspaceKind": kind,
+            "cwd": cwd,
+            "trigger": "sweep-empty",
+        }
+        try:
+            res = ws_conn.archive_workspace(wks)
+            audit_entry.update({"ok": True, "rc": 0, "archivedAt": res.get("archivedAt")})
+            log_empty_workspace_archive(audit_entry, audit_path)
+            summary["archived"].append({
+                "host": host_label, "serverId": server_id, "workspaceId": wks,
+                "name": ws_name, "workspaceKind": kind, "cwd": cwd,
+            })
+        except Exception as exc:  # noqa: BLE001 - record per-workspace archive error and continue
+            audit_entry.update({"ok": False, "rc": 1, "error": clean(str(exc), 160)})
+            log_empty_workspace_archive(audit_entry, audit_path)
+            summary["errors"].append({"host": host_label, "serverId": server_id, "workspaceId": wks, "error": audit_entry["error"]})
+    return summary
+
+
+def sweep_empty_fleet(
+    *,
+    apply_changes: bool,
+    local_only: bool,
+    watcher_file: Path | None,
+    audit_path: Path,
+    fleet_factory=None,
+    workspace_ids: set[str] | None = None,
+) -> dict:
+    """Opportunistically sweep empty workspaces across the local host and all reachable registered hosts."""
+    result = {
+        "dry_run": not apply_changes,
+        "audit_log": str(audit_path),
+        "hosts": [],
+        "unreachable_hosts": [],
+        "archived": [],
+        "would_archive": [],
+        "skipped": [],
+        "errors": [],
+    }
+    local_server_id = None
+    local_label = "local"
+    remote_targets: list[tuple[str, str]] = []
+    fleet_ctx = None
+
+    use_fleet = not local_only and not os.environ.get("ADE_TIDY_PASEO")
+    if use_fleet:
+        try:
+            if fleet_factory is None:
+                import ade_paseo_fleet as _fleet
+                fleet_factory = _fleet.Fleet
+            fleet_ctx = fleet_factory()
+            fleet_ctx.__enter__()
+            local_server_id = fleet_ctx.local_server
+            local_label = fleet_ctx.host_name(local_server_id) or "local"
+            for sid, info in fleet_ctx.hosts.items():
+                label = fleet_ctx.host_name(sid) or info.get("label") or sid
+                if info.get("status") in {"offline", "error", "connecting"}:
+                    result["unreachable_hosts"].append({
+                        "host": label, "serverId": sid, "reason": f"status {info.get('status')}",
+                    })
+                else:
+                    remote_targets.append((sid, label))
+        except Exception:  # noqa: BLE001 - fallback to local CLI sweep when local daemon WS is unavailable (e.g. test stub)
+            if fleet_ctx is not None:
+                try:
+                    fleet_ctx.__exit__(None, None, None)
+                except Exception:  # noqa: BLE001
+                    pass
+                fleet_ctx = None
+
+    try:
+        local_sum = _sweep_empty_local(
+            apply_changes=apply_changes,
+            watcher_file=watcher_file,
+            audit_path=audit_path,
+            host_label=local_label,
+            server_id=local_server_id,
+            workspace_ids=workspace_ids,
+        )
+        result["hosts"].append({"host": local_label, "serverId": local_server_id, "reachable": True})
+        for key in ("archived", "would_archive", "skipped", "errors"):
+            result[key].extend(local_sum[key])
+
+        if fleet_ctx is not None:
+            for sid, label in remote_targets:
+                try:
+                    with fleet_ctx.connect(sid) as rws:
+                        rem_sum = _sweep_empty_remote_ws(
+                            rws,
+                            host_label=label,
+                            server_id=sid,
+                            apply_changes=apply_changes,
+                            audit_path=audit_path,
+                        )
+                    result["hosts"].append({"host": label, "serverId": sid, "reachable": True})
+                    for key in ("archived", "would_archive", "skipped", "errors"):
+                        result[key].extend(rem_sum[key])
+                except Exception as exc:  # noqa: BLE001 - unreachable remote host is reported, never fatal
+                    result["unreachable_hosts"].append({
+                        "host": label, "serverId": sid, "reason": clean(str(exc), 160),
+                    })
+    finally:
+        if fleet_ctx is not None:
+            try:
+                fleet_ctx.__exit__(None, None, None)
+            except Exception:  # noqa: BLE001
+                pass
+    return result
+
+
+def main_sweep_empty(argv: list[str]) -> int:
+    """Opportunistically archive empty Paseo workspaces across reachable hosts with strict safety guards."""
+    parser = argparse.ArgumentParser(prog="ade-tidy sweep-empty", description=main_sweep_empty.__doc__)
+    parser.add_argument("--apply", action="store_true", help="archive eligible empty workspaces (default: dry-run)")
+    parser.add_argument("--dry-run", action="store_true", help="show what would be archived without archiving anything")
+    parser.add_argument("--json", action="store_true", help="emit machine-readable JSON summary")
+    parser.add_argument("--local-only", action="store_true", help="check only the local Paseo host")
+    parser.add_argument("--watcher-file", default=None, metavar="PATH", help="load-watch watcher.json override")
+    parser.add_argument("--audit-log", default=None, metavar="PATH", help="JSONL audit log path")
+    parser.add_argument("--workspace", action="append", default=[], metavar="WKS", help="limit local sweep to specific workspace ID(s) (repeatable)")
+    opts = parser.parse_args(argv)
+    apply_changes = bool(opts.apply) and not bool(opts.dry_run)
+    watcher_path = Path(opts.watcher_file) if opts.watcher_file else None
+    audit_path = empty_archive_log_path(opts.audit_log)
+    workspace_ids = set(opts.workspace) if opts.workspace else None
+    if workspace_ids:
+        for wid in workspace_ids:
+            if not WKS_RE.fullmatch(wid):
+                print(f"ade-tidy sweep-empty: malformed workspace id {wid!r}", file=sys.stderr)
+                return 2
+    try:
+        res = sweep_empty_fleet(
+            apply_changes=apply_changes,
+            local_only=opts.local_only or bool(workspace_ids),
+            watcher_file=watcher_path,
+            audit_path=audit_path,
+            workspace_ids=workspace_ids,
+        )
     except (Refused, OSError) as exc:
         print(f"ade-tidy sweep-empty: {exc}", file=sys.stderr)
         return 1
-    return 0
+    if opts.json:
+        print(json.dumps(res, indent=1, sort_keys=True))
+    else:
+        for u in res["unreachable_hosts"]:
+            print(f"ade-tidy sweep-empty: unreachable host {u['host']} ({u['serverId']}): {u['reason']}", file=sys.stderr)
+        for item in res["would_archive"]:
+            print(f"would archive empty workspace {item['workspaceId']} ({item['host']}: {clean(item['name'], 60)})")
+        for item in res["archived"]:
+            print(f"archived empty workspace {item['workspaceId']} ({item['host']}: {clean(item['name'], 60)})")
+        for item in res["skipped"]:
+            print(f"ade-tidy sweep-empty: {item['workspaceId']} ({item['host']}): {item['reason']}")
+        for err in res["errors"]:
+            print(f"ade-tidy sweep-empty: ERROR {err['workspaceId']} ({err['host']}): {err['error']}", file=sys.stderr)
+    return 1 if res["errors"] else 0
 
 
 def resolve_lead(arg: str | None) -> str:

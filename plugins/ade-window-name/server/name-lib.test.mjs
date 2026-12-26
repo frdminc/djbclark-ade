@@ -89,6 +89,16 @@ test("operator-started first agent in a default-named window: LEAD <repo>, real 
   const rec = await handleAgentEvent(hookAgent(a), { paseo }, baseDeps());
   assert.equal(rec.outcome, "renamed");
   assert.deepEqual(state.titles, ["LEAD my-repo"]);
+  assert.deepEqual(state.pins, [[WID, true]]);
+});
+
+test("custom window title containing LEAD is pinned without overwriting the title", async () => {
+  const a = agentRec({ cwd: gitDir.repo, title: "Work" });
+  const { state, paseo } = fakeDaemon({ windowTitle: "My LEAD desk", titleSource: "user", agents: [a] });
+  const rec = await handleAgentEvent(hookAgent(a), { paseo }, baseDeps());
+  assert.equal(rec.outcome, "skip");
+  assert.deepEqual(state.titles, []);
+  assert.deepEqual(state.pins, [[WID, true]]);
 });
 
 test("parent and ade.lead metadata name the window WORKERS", async () => {

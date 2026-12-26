@@ -2223,7 +2223,7 @@ def launch_top_level_lead(
             raise EnsureError(f"invalid remote_host selector: {remote_host!r}")
         host_prefix = ["--host", remote_host]
     argv = [paseo, *host_prefix, "run", "--new-workspace", "local", "--cwd", cwd, *flags,
-            "--label", f"ade.repo={repo}", "--label", "ade.box=LEAD", "--title", f"lead {repo}"]
+            "--label", f"ade.repo={repo}", "--label", "ade.box=LEAD", "--title", f"LEAD {repo}"]
     if headless:
         argv += ["--label", "ade.lead_mode=headless"]
     if creating_attempt:

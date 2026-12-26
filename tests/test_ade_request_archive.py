@@ -16,6 +16,10 @@ import pytest
 def isolate_coordination(tmp_path, monkeypatch):
     monkeypatch.delenv("ADE_COORD_CONFIG", raising=False)
     monkeypatch.setenv("ADE_COORD_ENROLLMENT_MARKER", str(tmp_path / "enrollment.json"))
+    monkeypatch.setenv("ADE_EMPTY_ARCHIVE_LOG", str(tmp_path / "empty-archives.jsonl"))
+    monkeypatch.setenv("ADE_WORKER_RUN_STATE", str(tmp_path / "worker-run"))
+    monkeypatch.setenv("ADE_STATE_DIR", str(tmp_path / "ade-state"))
+    monkeypatch.setenv("ADE_PASEO_URL", f"unix://{tmp_path / 'no-paseo.sock'}")
 
 
 REPO = Path(__file__).resolve().parent.parent
@@ -52,6 +56,13 @@ class FakePaseo:
         archive_updates_state: bool = True,
         watcher_rc: int | None = None,
         watcher_payload: dict[str, Any] | None = None,
+        workspaces: list[dict[str, Any]] | None = None,
+        terminals: dict[str, list[dict[str, Any]]] | None = None,
+        permits: list[dict[str, Any]] | None = None,
+        workspace_archive_rc: int = 0,
+        remove_listed_on_archive: bool = False,
+        paseo_home: Path | None = None,
+        on_workspace_ls: Any | None = None,
     ) -> None:
         self.agents: dict[str, dict[str, Any]] = {
             k: dict(v) for k, v in (agents or {}).items()
@@ -70,6 +81,15 @@ class FakePaseo:
         self.archive_updates_state = archive_updates_state
         self.watcher_rc = watcher_rc
         self.watcher_payload = watcher_payload
+        self.workspaces: list[dict[str, Any]] = [dict(w) for w in (workspaces or [])]
+        self.terminals: dict[str, list[dict[str, Any]]] = {
+            k: list(v) for k, v in (terminals or {}).items()
+        }
+        self.permits: list[dict[str, Any]] = list(permits or [])
+        self.workspace_archive_rc = workspace_archive_rc
+        self.remove_listed_on_archive = remove_listed_on_archive
+        self.paseo_home = paseo_home
+        self.on_workspace_ls = on_workspace_ls
         self.calls: list[list[str]] = []
         self.call_envs: list[dict[str, str] | None] = []
 
@@ -111,8 +131,35 @@ class FakePaseo:
 
             if argv[1:3] == ["ls", "-g"]:
                 assert "-a" not in argv, "paseo ls must not pass -a (paseo#9668 guard)"
-                rows = [{"id": aid} for aid in self.listed]
+                rows = []
+                for aid in self.listed:
+                    row: dict[str, Any] = {"id": aid}
+                    wks = (self.agents.get(aid) or {}).get("WorkspaceId")
+                    if wks:
+                        row["workspaceId"] = wks
+                    rows.append(row)
                 return subprocess.CompletedProcess(argv, 0, json.dumps(rows), "")
+
+            if argv[1:3] == ["workspace", "ls"]:
+                if self.on_workspace_ls is not None:
+                    self.on_workspace_ls(self)
+                return subprocess.CompletedProcess(argv, 0, json.dumps(self.workspaces), "")
+
+            if argv[1:3] == ["terminal", "ls"]:
+                wks = argv[argv.index("--workspace") + 1]
+                return subprocess.CompletedProcess(argv, 0, json.dumps(self.terminals.get(wks, [])), "")
+
+            if argv[1:3] == ["permit", "ls"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps(self.permits), "")
+
+            if argv[1:3] == ["workspace", "archive"]:
+                wks = argv[3]
+                if self.workspace_archive_rc != 0:
+                    return subprocess.CompletedProcess(argv, self.workspace_archive_rc, "", "archive failed\n")
+                for w in self.workspaces:
+                    if w.get("workspaceId") == wks:
+                        w["archivedAt"] = "2026-11-23T15:00:00Z"
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"workspaceId": wks}), "")
 
             if argv[1] == "send":
                 assert argv[argv.index("--behavior") + 1] == "queue"
@@ -130,6 +177,13 @@ class FakePaseo:
                     )
                 if self.archive_updates_state and aid in self.agents:
                     self.agents[aid]["Archived"] = True
+                    if self.remove_listed_on_archive:
+                        self.listed = [x for x in self.listed if x != aid]
+                        if self.paseo_home is not None:
+                            for p in (self.paseo_home / "agents").glob(f"*/{aid}.json"):
+                                rec = json.loads(p.read_text(encoding="utf-8"))
+                                rec["archivedAt"] = "2026-11-23T15:00:00Z"
+                                p.write_text(json.dumps(rec), encoding="utf-8")
                 if self.archive_raw_stdout is not None:
                     return subprocess.CompletedProcess(argv, 0, self.archive_raw_stdout, "")
                 receipt_id = self.archive_receipt_id if self.archive_receipt_id is not None else aid
@@ -145,6 +199,7 @@ def _agent(
     archived: bool = False,
     parent: str | None = None,
     perms: list[Any] | None = None,
+    workspace_id: str | None = None,
 ) -> dict[str, Any]:
     row: dict[str, Any] = {
         "Id": aid,
@@ -154,6 +209,8 @@ def _agent(
     }
     if parent is not None:
         row["ParentAgentId"] = parent
+    if workspace_id is not None:
+        row["WorkspaceId"] = workspace_id
     return row
 
 
@@ -1333,3 +1390,221 @@ def test_corrupt_enrollment_keeps_archive_request_pending(tmp_path):
     assert out["results"][0]["reason"] == "NATS archive state unavailable or corrupt"
     assert json.loads(path.read_text())["status"] == "pending"
     assert not any(call[1:3] == ["agent", "archive"] for call in fake.calls)
+
+
+# ---- Part C Addendum: immediate empty-workspace archive trigger on last-agent archive ------------
+
+
+def _init_worktree_repo(tmp_path: Path) -> tuple[Path, Path]:
+    bare = tmp_path / "remote.git"
+    repo = tmp_path / "repo"
+    subprocess.run(["git", "init", "--bare", "-q", str(bare)], check=True, capture_output=True)
+    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", str(bare)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "-c", "user.email=a@b", "-c", "user.name=a", "commit", "-q", "--allow-empty", "-m", "init"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "push", "-q", "-u", "origin", "main"], check=True, capture_output=True)
+    return repo, bare
+
+
+def test_sweep_immediately_archives_emptied_local_workspace_and_audits(tmp_path: Path) -> None:
+    repo = tmp_path / "localdir"
+    repo.mkdir()
+    wks = "wks_emptylocal1"
+    wks_watch = "wks_watch1"
+    _seed_request(tmp_path, SELF_ID, WATCHER_ID)
+    wr_dir = Path(os.environ["ADE_WORKER_RUN_STATE"])
+    wr_dir.mkdir(parents=True, exist_ok=True)
+    (wr_dir / f"{LEAD_NEW}.windows.json").write_text(
+        json.dumps({"windows": [wks], "entries": {wks: {"box": "WORKER", "repo": "localdir"}}}),
+        encoding="utf-8",
+    )
+    fake = FakePaseo(
+        agents={
+            SELF_ID: _agent(SELF_ID, status="idle", workspace_id=wks),
+            WATCHER_ID: _agent(WATCHER_ID, status="running", workspace_id=wks_watch),
+        },
+        listed=[SELF_ID, WATCHER_ID],
+        workspaces=[
+            {"workspaceId": wks, "name": "WORKERS localdir", "cwd": str(repo), "isolation": "local", "pinnedAt": None},
+            {"workspaceId": wks_watch, "name": "WATCH all", "cwd": str(tmp_path / "watch"), "isolation": "local", "pinnedAt": "2026-11-23T00:00:00Z"},
+        ],
+        remove_listed_on_archive=True,
+        paseo_home=tmp_path / "paseo-home",
+    )
+    svc = _make_service(tmp_path, fake, env={"PASEO_AGENT_ID": WATCHER_ID})
+    out = svc.sweep(apply=True)
+    assert out["errors"] == 0
+    row = out["results"][0]
+    assert row["action"] == "archived"
+    assert row["workspace_archive"]["status"] == "archived"
+    assert row["workspace_archive"]["workspaceId"] == wks
+    assert row["workspace_archive"]["trigger"] == "ade-request-archive:sweep"
+    assert ["paseo", "workspace", "archive", wks] in fake.calls
+    # Audit log has 1 line and window was unregistered
+    audit_path = Path(os.environ["ADE_EMPTY_ARCHIVE_LOG"])
+    lines = [json.loads(ln) for ln in audit_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(lines) == 1
+    assert lines[0]["workspaceId"] == wks and lines[0]["ok"] is True and lines[0]["trigger"] == "ade-request-archive:sweep"
+    reg = json.loads((wr_dir / f"{LEAD_NEW}.windows.json").read_text(encoding="utf-8"))
+    assert wks not in reg["windows"]
+
+
+def test_sweep_immediately_archives_clean_pushed_worktree_and_guards_unsafe_worktrees(tmp_path: Path) -> None:
+    repo, _ = _init_worktree_repo(tmp_path)
+    wt_pushed = tmp_path / "wt-pushed"
+    wt_unpushed = tmp_path / "wt-unpushed"
+    wt_dirty = tmp_path / "wt-dirty"
+    wt_ignored = tmp_path / "wt-ignored"
+    wt_claimed = tmp_path / "wt-claimed"
+    for wt, br in (
+        (wt_pushed, "br-pushed"),
+        (wt_unpushed, "br-unpushed"),
+        (wt_dirty, "br-dirty"),
+        (wt_ignored, "br-ignored"),
+        (wt_claimed, "br-claimed"),
+    ):
+        subprocess.run(["git", "-C", str(repo), "worktree", "add", "-q", "-b", br, str(wt)], check=True, capture_output=True)
+
+    # Pushed branch
+    (wt_pushed / "ok.txt").write_text("ok\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(wt_pushed), "add", "ok.txt"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(wt_pushed), "-c", "user.email=a@b", "-c", "user.name=a", "commit", "-q", "-m", "pushed"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(wt_pushed), "push", "-q", "-u", "origin", "br-pushed"], check=True, capture_output=True)
+
+    # Unpushed commit
+    (wt_unpushed / "local.txt").write_text("local\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(wt_unpushed), "add", "local.txt"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(wt_unpushed), "-c", "user.email=a@b", "-c", "user.name=a", "commit", "-q", "-m", "local"], check=True, capture_output=True)
+
+    # Dirty untracked file
+    (wt_dirty / "scratch.txt").write_text("wip\n", encoding="utf-8")
+
+    # Important ignored file (.env.local)
+    (wt_ignored / ".gitignore").write_text(".env.local\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(wt_ignored), "add", ".gitignore"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(wt_ignored), "-c", "user.email=a@b", "-c", "user.name=a", "commit", "-q", "-m", "ign"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(wt_ignored), "push", "-q", "-u", "origin", "br-ignored"], check=True, capture_output=True)
+    (wt_ignored / ".env.local").write_text("SECRET=1\n", encoding="utf-8")
+
+    # Active claim on wt_claimed
+    claims_dir = Path(os.environ["ADE_STATE_DIR"]) / "claims"
+    claims_dir.mkdir(parents=True, exist_ok=True)
+    (claims_dir / "c1.json").write_text(
+        json.dumps({"id": "c1", "path": str(wt_claimed), "owner": LEAD_NEW, "state": "active", "expires": "2099-01-01T00:00:00Z"}),
+        encoding="utf-8",
+    )
+
+    ids = [f"11111111-1111-1111-1111-1111111111a{i}" for i in range(5)]
+    specs = [
+        (ids[0], "wks_wtpushed", wt_pushed),
+        (ids[1], "wks_wtunpushed", wt_unpushed),
+        (ids[2], "wks_wtdirty", wt_dirty),
+        (ids[3], "wks_wtignored", wt_ignored),
+        (ids[4], "wks_wtclaimed", wt_claimed),
+    ]
+    agents = {WATCHER_ID: _agent(WATCHER_ID, status="running", workspace_id="wks_watch1")}
+    workspaces = [
+        {"workspaceId": "wks_watch1", "name": "WATCH all", "cwd": str(tmp_path / "watch"), "isolation": "local", "pinnedAt": "2026-11-23T00:00:00Z"}
+    ]
+    for aid, wks, wt in specs:
+        _seed_request(tmp_path, aid, WATCHER_ID)
+        agents[aid] = _agent(aid, status="idle", workspace_id=wks)
+        workspaces.append(
+            {"workspaceId": wks, "name": f"WORKERS {wt.name}", "cwd": str(wt), "isolation": "worktree", "pinnedAt": None}
+        )
+
+    fake = FakePaseo(
+        agents=agents,
+        listed=[WATCHER_ID, *ids],
+        workspaces=workspaces,
+        remove_listed_on_archive=True,
+        paseo_home=tmp_path / "paseo-home",
+    )
+    svc = _make_service(tmp_path, fake, env={"PASEO_AGENT_ID": WATCHER_ID})
+    out = svc.sweep(apply=True)
+    assert out["errors"] == 0
+    by_id = {r["agent_id"]: r for r in out["results"]}
+    assert by_id[ids[0]]["workspace_archive"]["status"] == "archived"
+    assert by_id[ids[1]]["workspace_archive"]["status"] == "skipped"
+    assert "neither merged nor pushed" in by_id[ids[1]]["workspace_archive"]["reason"]
+    assert by_id[ids[2]]["workspace_archive"]["status"] == "skipped"
+    assert "untracked" in by_id[ids[2]]["workspace_archive"]["reason"]
+    assert by_id[ids[3]]["workspace_archive"]["status"] == "skipped"
+    assert ".env.local" in by_id[ids[3]]["workspace_archive"]["reason"]
+    assert by_id[ids[4]]["workspace_archive"]["status"] == "skipped"
+    assert "claim" in by_id[ids[4]]["workspace_archive"]["reason"]
+    archived_ws_calls = [c[3] for c in fake.calls if c[1:3] == ["workspace", "archive"]]
+    assert archived_ws_calls == ["wks_wtpushed"]
+
+
+def test_sweep_event_trigger_guards_occupants_terminals_permits_lead_pinned_handoff_and_live_race(tmp_path: Path) -> None:
+    d = tmp_path / "work"
+    d.mkdir()
+    ids = [f"11111111-1111-1111-1111-1111111111b{i}" for i in range(7)]
+    agents = {
+        WATCHER_ID: _agent(WATCHER_ID, status="running", workspace_id="wks_watch1"),
+        OTHER_ID: _agent(OTHER_ID, status="running", workspace_id="wks_occupied"),
+        ids[0]: _agent(ids[0], status="idle", workspace_id="wks_occupied"),
+        ids[1]: _agent(ids[1], status="idle", workspace_id="wks_term"),
+        ids[2]: _agent(ids[2], status="idle", workspace_id="wks_perm"),
+        ids[3]: _agent(ids[3], status="idle", workspace_id="wks_lead1"),
+        ids[4]: _agent(ids[4], status="idle", workspace_id="wks_pinned1"),
+        ids[5]: _agent(ids[5], status="idle", workspace_id="wks_handoff1"),
+        ids[6]: _agent(ids[6], status="idle", workspace_id="wks_race1"),
+    }
+    for aid in ids:
+        _seed_request(tmp_path, aid, WATCHER_ID)
+
+    # In-flight self-handoff protecting wks_handoff1
+    hs_dir = tmp_path / "self-session"
+    hs_dir.mkdir(parents=True, exist_ok=True)
+    (hs_dir / f"handoff-{LEAD_OLD}.json").write_text(
+        json.dumps({"status": "launched", "predecessor": LEAD_OLD, "workspace": "wks_handoff1"}),
+        encoding="utf-8",
+    )
+
+    # Record for permit agent in wks_perm
+    perm_agent = "99999999-9999-9999-9999-999999999999"
+    p_dir = tmp_path / "paseo-home" / "agents" / "wks_perm"
+    p_dir.mkdir(parents=True, exist_ok=True)
+    (p_dir / f"{perm_agent}.json").write_text(
+        json.dumps({"id": perm_agent, "workspaceId": "wks_perm", "archivedAt": "2026-11-23T14:00:00Z"}),
+        encoding="utf-8",
+    )
+
+    # Simulate a new terminal appearing during live re-check for wks_race1
+    def inject_race_terminal(fp: FakePaseo) -> None:
+        if ids[6] not in fp.listed:
+            fp.terminals["wks_race1"] = [{"id": "term_late"}]
+
+    fake = FakePaseo(
+        agents=agents,
+        listed=[WATCHER_ID, OTHER_ID, *ids],
+        workspaces=[
+            {"workspaceId": "wks_watch1", "name": "WATCH all", "cwd": str(tmp_path / "watch"), "isolation": "local", "pinnedAt": "2026-11-23T00:00:00Z"},
+            {"workspaceId": "wks_occupied", "name": "WORKERS r", "cwd": str(d), "isolation": "local", "pinnedAt": None},
+            {"workspaceId": "wks_term", "name": "WORKERS r", "cwd": str(d), "isolation": "local", "pinnedAt": None},
+            {"workspaceId": "wks_perm", "name": "WORKERS r", "cwd": str(d), "isolation": "local", "pinnedAt": None},
+            {"workspaceId": "wks_lead1", "name": "LEAD r", "cwd": str(d), "isolation": "local", "pinnedAt": None},
+            {"workspaceId": "wks_pinned1", "name": "WORKERS r", "cwd": str(d), "isolation": "local", "pinnedAt": "2026-11-23T00:00:00Z"},
+            {"workspaceId": "wks_handoff1", "name": "WORKERS r", "cwd": str(d), "isolation": "local", "pinnedAt": None},
+            {"workspaceId": "wks_race1", "name": "WORKERS r", "cwd": str(d), "isolation": "local", "pinnedAt": None},
+        ],
+        terminals={"wks_term": [{"id": "t1"}]},
+        permits=[{"agentId": perm_agent, "name": "Bash"}],
+        remove_listed_on_archive=True,
+        paseo_home=tmp_path / "paseo-home",
+        on_workspace_ls=inject_race_terminal,
+    )
+    svc = _make_service(tmp_path, fake, env={"PASEO_AGENT_ID": WATCHER_ID})
+    out = svc.sweep(apply=True)
+    assert out["errors"] == 0
+    by_id = {r["agent_id"]: r for r in out["results"]}
+    assert by_id[ids[0]]["workspace_archive"]["reason"] == "workspace still has open agent"
+    assert by_id[ids[1]]["workspace_archive"]["reason"] == "has open terminal"
+    assert "pending permission" in by_id[ids[2]]["workspace_archive"]["reason"]
+    assert by_id[ids[3]]["workspace_archive"]["reason"] == "LEAD workspace"
+    assert by_id[ids[4]]["workspace_archive"]["reason"] == "pinned workspace"
+    assert by_id[ids[5]]["workspace_archive"]["reason"] == "workspace in middle of self-handoff"
+    assert by_id[ids[6]]["workspace_archive"]["reason"] == "has open terminal"
+    assert not any(c[1:3] == ["workspace", "archive"] for c in fake.calls)

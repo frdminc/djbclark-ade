@@ -136,7 +136,13 @@ def main(argv: list[str] | None = None) -> int:
                     print("ade-request-archive sweep: no archive requests found")
                 for row in out["results"]:
                     reason = f" ({row['reason']})" if row.get("reason") else ""
-                    print(f"{row['action']:16s} {row['agent_id']}{reason}")
+                    ws = row.get("workspace_archive")
+                    ws_note = ""
+                    if isinstance(ws, dict) and ws.get("status") == "archived":
+                        ws_note = f" [workspace archived: {ws['workspaceId']}]"
+                    elif isinstance(ws, dict) and ws.get("status") == "error":
+                        ws_note = f" [workspace archive error: {ws['workspaceId']}: {ws.get('error', '')}]"
+                    print(f"{row['action']:16s} {row['agent_id']}{reason}{ws_note}")
             return EXIT_ERROR if out["errors"] else EXIT_OK
 
         out = service.request_archive(

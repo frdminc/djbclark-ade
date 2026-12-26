@@ -228,3 +228,45 @@ def test_window_registry_rejects_malformed_authority_symlinks_and_fifos(tmp_path
     outside.write_text('{"windows": ["wks_w1"]}', encoding="utf-8")
     with pytest.raises(ValueError):
         wsn.read_window_registry(outside, anchor_dir=tmp_path)
+
+
+def test_has_lead_word_and_has_lead_prefix():
+    for yes in ("LEAD", "LEAD djbclark-ade", "LEAD djbclark-ade (Wave 7)", "My LEAD window", "djbclark-ade LEAD", "LEAD-1"):
+        assert wsn.has_lead_word(yes) is True, yes
+    for no in ("", None, 42, "LEADER", "MISLEAD", "lead djbclark-ade", "Lead djbclark-ade", "WORKERS djbclark-ade"):
+        assert wsn.has_lead_word(no) is False, no
+
+    for yes in ("LEAD", "LEAD djbclark-ade", "LEAD djbclark-ade (Wave 7)"):
+        assert wsn.has_lead_prefix(yes) is True, yes
+    for no in ("", None, "My LEAD window", "LEADER djbclark-ade", "LEAD-1", "lead djbclark-ade", "Lead djbclark-ade", "worker s"):
+        assert wsn.has_lead_prefix(no) is False, no
+
+
+def test_lead_tab_name_always_starts_with_lead_and_fits_limit():
+    assert wsn.lead_tab_name(None, repo="djbclark-ade") == "LEAD djbclark-ade"
+    assert wsn.lead_tab_name("", repo="djbclark-ade") == "LEAD djbclark-ade"
+    assert wsn.lead_tab_name(None) == "LEAD"
+    assert wsn.lead_tab_name("LEAD djbclark-ade (Wave 7)", repo="djbclark-ade") == "LEAD djbclark-ade (Wave 7)"
+    assert wsn.lead_tab_name("lead djbclark-ade", repo="djbclark-ade") == "LEAD djbclark-ade"
+    assert wsn.lead_tab_name("Lead tendcf (cfengine)", repo="tendcf") == "LEAD tendcf (cfengine)"
+    assert wsn.lead_tab_name("Wave 7", repo="djbclark-ade") == "LEAD djbclark-ade (Wave 7)"
+    assert wsn.lead_tab_name("djbclark-ade", repo="djbclark-ade") == "LEAD djbclark-ade"
+    assert wsn.lead_tab_name("djbclark-ade (Wave 7)", repo="djbclark-ade") == "LEAD djbclark-ade (Wave 7)"
+    assert wsn.lead_tab_name("(Wave 7)", repo="djbclark-ade") == "LEAD djbclark-ade (Wave 7)"
+    assert wsn.lead_tab_name("Fix login") == "LEAD Fix login"
+    long_title = wsn.lead_tab_name("x" * 150, repo="djbclark-ade")
+    assert long_title.startswith("LEAD djbclark-ade (") and long_title.endswith(")") and len(long_title) <= wsn.NAME_LIMIT
+    # Workers still never receive the LEAD prefix
+    assert wsn.tab_name("LEAD", "lead-pin-and-tab-names", LEAD).startswith("worker ")
+
+
+def test_lead_pins_state_roundtrip_and_missing(tmp_path):
+    p = tmp_path / "lead-pins.json"
+    assert wsn.read_lead_pins(p) == {"pinned": {}, "unpinned": {}}
+    state = {
+        "pinned": {"wks_1": {"name": "LEAD repo", "pinnedAt": "2026-12-21T00:00:00Z"}},
+        "unpinned": {"wks_2": {"fromName": "LEAD old", "name": "notes", "unpinnedAt": "2026-12-21T00:01:00Z"}},
+    }
+    wsn.write_lead_pins(state, p)
+    assert (p.stat().st_mode & 0o777) == 0o600
+    assert wsn.read_lead_pins(p) == state

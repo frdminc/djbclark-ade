@@ -1454,11 +1454,11 @@ def test_finish_reports_live_successor_location_and_refreshes_it(setup, monkeypa
     assert result['successor_location'] == {
         'status': 'verified', 'computer': 'bigmac', 'workspace_name': 'LEAD p (routing)',
         'workspace_id': successor_workspace, 'window_name': 'LEAD p (routing)',
-        'tab_name': 'Lead (self-handoff successor)',
+        'tab_name': 'LEAD (self-handoff successor)',
     }
     assert messages[-1] == (
         'Successor on bigmac → workspace LEAD p (routing) (wks_0123456789abcdef) '
-        '→ window LEAD p (routing) → tab Lead (self-handoff successor)'
+        '→ window LEAD p (routing) → tab LEAD (self-handoff successor)'
     )
     assert result['successor_workspace_discovery']['pin'] == {
         'status': 'verified', 'pinned_at': '2026-12-10T00:00:00Z',
@@ -2486,12 +2486,12 @@ def test_successor_keeps_predecessor_title_and_chain_labels_through_accept_and_f
     record = service.handoff(checkpoint, quiesced=True, requested_role='tendcf-lead')
     path = Path(record['record'])
     call = run_call(native)
-    assert '--title=Lead tendcf (cfengine)' in call and call.index('--title=Lead tendcf (cfengine)') < call.index('--')
+    assert '--title=LEAD tendcf (cfengine)' in call and call.index('--title=LEAD tendcf (cfengine)') < call.index('--')
     assert run_labels(call) == ['ade.handoff=' + record['token'], 'ade.chain=' + PRED,
                                 'ade.predecessor=' + PRED, 'ade.role=tendcf-lead']
-    assert native.rows[SUCC]['Name'] == 'Lead tendcf (cfengine)'
+    assert native.rows[SUCC]['Name'] == 'LEAD tendcf (cfengine)'
     assert record['identity'] == {
-        'title': 'Lead tendcf (cfengine)', 'title_source': 'predecessor-name', 'role_source': 'requested',
+        'title': 'LEAD tendcf (cfengine)', 'title_source': 'predecessor-name', 'role_source': 'requested',
         'labels': {'ade.chain': PRED, 'ade.predecessor': PRED, 'ade.role': 'tendcf-lead'},
         'checks': {'create': 'requested'}}
     accepted = accept(service, record, path)
@@ -2501,12 +2501,12 @@ def test_successor_keeps_predecessor_title_and_chain_labels_through_accept_and_f
     native.rows[PRED]['Status'] = 'idle'
     finished = service.finish(path)
     assert finished['status'] == 'archived' and finished['identity']['checks']['finish'] == 'ok'
-    retired = f'RETIRED Lead tendcf (cfengine) (-> {SUCC})'
+    retired = f'RETIRED LEAD tendcf (cfengine) (-> {SUCC})'
     assert native.updates == [
         [PRED, '--name=' + handing, '--label', f'ade.handed_off_to={SUCC}'],
         [PRED, '--name=' + retired, '--label', 'ade.retired=1', '--label', f'ade.retired_to={SUCC}', '--force-user-title'],
     ]
-    assert native.rows[SUCC]['Name'] == 'Lead tendcf (cfengine)'
+    assert native.rows[SUCC]['Name'] == 'LEAD tendcf (cfengine)'
     assert native.rows[PRED]['Name'] == retired and native.rows[PRED]['Archived'] is True
     assert finished['identity']['checks']['retire_rename'] == 'ok'
     assert finished['identity']['retire_rename'] == {'reason': 'renamed', 'name': retired}
@@ -2533,7 +2533,7 @@ def test_chain_record_supplies_title_chain_and_role_when_the_name_is_a_bootstrap
                                                                'ade.role': 'tendcf-lead'}}}
     (service.state / ('handoff-' + OTHER + '.json')).write_text(json.dumps(earlier))
     record = service.handoff(checkpoint, quiesced=True)
-    assert record['identity']['title'] == 'Lead tendcf' and record['identity']['title_source'] == 'chain-record'
+    assert record['identity']['title'] == 'LEAD tendcf' and record['identity']['title_source'] == 'chain-record'
     assert record['identity']['labels'] == {'ade.chain': OTHER, 'ade.predecessor': PRED,
                                             'ade.role': 'tendcf-lead'}
     assert record['identity']['role_source'] == 'chain-record'
@@ -2546,9 +2546,9 @@ def test_no_usable_name_and_no_chain_record_gets_a_derived_title(setup, name):
     if name is not None:
         native.rows[PRED]['Name'] = name
     record = service.handoff(checkpoint, quiesced=True)
-    assert record['identity']['title'] == 'Lead (self-handoff successor)'
+    assert record['identity']['title'] == 'LEAD (self-handoff successor)'
     assert record['identity']['title_source'] == 'derived'
-    assert '--title=Lead (self-handoff successor)' in run_call(native)
+    assert '--title=LEAD (self-handoff successor)' in run_call(native)
     # paseo#9668: a partial-title archive fallback must never match on an id prefix in a lead's title
     assert PRED[:7] not in record['identity']['title'] and PRED[:8] not in record['identity']['title']
 
@@ -2556,7 +2556,7 @@ def test_no_usable_name_and_no_chain_record_gets_a_derived_title(setup, name):
 def test_derived_title_names_the_role_when_there_is_one(setup):
     service, native, checkpoint = setup
     record = service.handoff(checkpoint, quiesced=True, requested_role='tendcf-lead')
-    assert record['identity']['title'] == 'Lead tendcf-lead' and record['identity']['title_source'] == 'derived'
+    assert record['identity']['title'] == 'LEAD tendcf-lead' and record['identity']['title_source'] == 'derived'
 
 
 def test_an_unprintable_name_falls_through_to_the_next_title_source(setup):
@@ -2570,8 +2570,24 @@ def test_requested_title_wins_and_is_normalised(setup):
     native.rows[PRED]['Name'] = 'Lead other'
     record = service.handoff(checkpoint, quiesced=True, requested_title='  -Lead\ttendcf\n' + 'x' * 300)
     title = record['identity']['title']
-    assert title.startswith('-Lead tendcf x') and len(title) == 200 and record['identity']['title_source'] == 'requested'
-    assert '--title=' + title in run_call(native)  # `--title=` keeps a leading dash from reading as a flag
+    assert title.startswith('LEAD -Lead tendcf x') and len(title) == 200 and record['identity']['title_source'] == 'requested'
+    assert '--title=' + title in run_call(native)
+
+
+def test_lead_tab_prefix_enforced_for_leads_and_skipped_for_workers_and_watchers(setup):
+    service, native, checkpoint = setup
+    # Watcher keeps WATCH all title without LEAD prefix.
+    watcher_plan = service.plan_identity({'Name': 'WATCH all (load)'}, PRED, requested_role='watch-all')
+    assert watcher_plan['title'] == 'WATCH all (load)'
+    # Worker (structured ade.lead label) never gets a LEAD prefix.
+    native.rows[PRED]['Labels'] = {'ade.lead': OTHER, 'slice': 'my-slice'}
+    worker_plan = service.plan_identity({'Name': 'worker my-slice', 'Labels': {'ade.lead': OTHER, 'slice': 'my-slice'}}, PRED)
+    assert worker_plan['title'] == 'worker my-slice'
+    assert not worker_plan['title'].startswith('LEAD ')
+    # Ordinary lead title without LEAD prefix gets normalized with LEAD prefix.
+    native.rows[PRED].pop('Labels', None)
+    lead_plan = service.plan_identity({'Name': 'djbclark-ade (Wave 9)'}, PRED)
+    assert lead_plan['title'] == 'LEAD djbclark-ade (Wave 9)'
 
 
 @pytest.mark.parametrize('kwargs', [{'requested_role': 'bad role'}, {'requested_role': 'a,b=c'},
@@ -2699,7 +2715,7 @@ def test_a_chain_record_from_another_daemon_home_is_ignored(setup):
     earlier = {'kind': 'handoff', 'home': '/elsewhere', 'predecessor': OTHER, 'successor': PRED,
                'identity': {'title': 'Foreign', 'labels': {'ade.chain': OTHER, 'ade.role': 'x'}}}
     (service.state / ('handoff-' + OTHER + '.json')).write_text(json.dumps(earlier))
-    assert service.handoff(checkpoint, quiesced=True)['identity']['title'] == 'Lead (self-handoff successor)'
+    assert service.handoff(checkpoint, quiesced=True)['identity']['title'] == 'LEAD (self-handoff successor)'
 
 
 def test_a_duplicate_handoff_with_a_different_title_or_role_is_refused_not_replayed(setup):
@@ -3671,23 +3687,24 @@ def test_a_write_failure_is_recorded_and_a_rerun_retries_it(setup, tmp_path, mon
 
 # --- 2026-11-22: the retired predecessor is told apart from the live lead --------------------------------------------
 
-def named_chain(setup, name='fork-release-alerts'):
+def named_chain(setup, name='LEAD fork-release-alerts'):
     """handoff from a predecessor called `name`: the successor inherits it (title_source predecessor-name)."""
     service, native, checkpoint = setup
     native.rows[PRED]['Name'] = name
     record = service.handoff(checkpoint, quiesced=True)
-    assert record['identity']['title'] == name and record['identity']['title_source'] == 'predecessor-name'
+    expected = ss.title_ident(ss._load_sibling('ade_ws_names').lead_tab_name(name, limit=ss.TITLE_LIMIT))
+    assert record['identity']['title'] == expected and record['identity']['title_source'] == 'predecessor-name'
     return service, native, record, Path(record['record'])
 
 
 def test_finish_renames_the_archived_predecessor_so_the_live_lead_is_the_only_one_with_the_name(setup):
     service, native, record, path = named_chain(setup)
-    assert native.rows[PRED]['Name'] == 'HANDING OFF fork-release-alerts'
+    assert native.rows[PRED]['Name'] == 'HANDING OFF LEAD fork-release-alerts'
     assert PRED in native.labels.get(f'ade.handed_off_to={SUCC}', set())
     assert PRED not in native.labels.get('ade.retired=1', set())
     finished = settle(service, native, record, path)
-    retired = f'RETIRED fork-release-alerts (-> {SUCC})'
-    assert native.rows[PRED]['Name'] == retired and native.rows[SUCC]['Name'] == 'fork-release-alerts'
+    retired = f'RETIRED LEAD fork-release-alerts (-> {SUCC})'
+    assert native.rows[PRED]['Name'] == retired and native.rows[SUCC]['Name'] == 'LEAD fork-release-alerts'
     assert native.rows[PRED]['Archived'] is True  # the rename must never revive it
     paseo_calls = [a for a, _ in native.calls if a[:1] == ['paseo']]
     archive_idx = next(i for i, a in enumerate(paseo_calls) if a[4:7] == ['agent', 'archive', PRED])
@@ -3749,12 +3766,12 @@ def test_a_refused_rename_is_recorded_not_fatal_and_a_rerun_retries_it(setup):
     detail = finished['identity']['retire_rename']
     assert detail['reason'] == 'native-error' and detail['native_error']['code'] == 'AGENT_NOT_FOUND'
     assert detail['native_error']['op'] == 'agent update'
-    assert native.rows[PRED]['Name'] == 'HANDING OFF fork-release-alerts'
+    assert native.rows[PRED]['Name'] == 'HANDING OFF LEAD fork-release-alerts'
     native.update_result = None
     again = service.finish(path)  # the archived record: only the retryable steps run
     assert native.archived == 1
     assert again['identity']['checks']['retire_rename'] == 'ok'
-    assert native.rows[PRED]['Name'] == f'RETIRED fork-release-alerts (-> {SUCC})'
+    assert native.rows[PRED]['Name'] == f'RETIRED LEAD fork-release-alerts (-> {SUCC})'
 
 
 def test_a_rename_that_would_unarchive_the_predecessor_is_reported_as_failed(setup):
@@ -3793,14 +3810,14 @@ def test_a_revived_retired_name_is_never_inherited_as_the_next_title(setup):
     service, native, checkpoint = setup
     native.rows[PRED]['Name'] = f'RETIRED fork-release-alerts (-> {SUCC})'
     record = service.handoff(checkpoint, quiesced=True)
-    assert record['identity']['title'] == 'Lead (self-handoff successor)' and record['identity']['title_source'] == 'derived'
+    assert record['identity']['title'] == 'LEAD (self-handoff successor)' and record['identity']['title_source'] == 'derived'
 
 
 def test_a_handing_off_name_is_never_inherited_as_the_next_title(setup):
     service, native, checkpoint = setup
     native.rows[PRED]['Name'] = 'HANDING OFF fork-release-alerts'
     record = service.handoff(checkpoint, quiesced=True)
-    assert record['identity']['title'] == 'Lead (self-handoff successor)' and record['identity']['title_source'] == 'derived'
+    assert record['identity']['title'] == 'LEAD (self-handoff successor)' and record['identity']['title_source'] == 'derived'
     assert native.updates == []  # titles differ, so no pre-archive rename fires
 
 
@@ -3847,7 +3864,7 @@ def test_failed_first_turn_restores_predecessor_title_and_retry_preserves_human_
     }
     native.route_choice = {'service': 'go-account-b', 'agent': 'pi', 'model': 'opencode-go-account-b/test-model'}
     retried = service.retry(path)
-    assert retried['identity']['title'] == 'NATS soak readiness on vps-hub'
+    assert retried['identity']['title'] == 'LEAD NATS soak readiness on vps-hub'
     assert retried['identity']['title_source'] == 'predecessor-name'
     assert native.rows[PRED]['Name'] == 'HANDING OFF NATS soak readiness on vps-hub'
     assert retried['pre_archive_rename']['successor'] == retried['successor']
@@ -3868,7 +3885,7 @@ def test_retry_preserves_human_title_even_if_predecessor_restore_failed(setup):
     native.update_result = None
     native.route_choice = {'service': 'go-account-b', 'agent': 'pi', 'model': 'opencode-go-account-b/test-model'}
     retried = service.retry(path)
-    assert retried['identity']['title'] == 'NATS soak readiness on vps-hub'
+    assert retried['identity']['title'] == 'LEAD NATS soak readiness on vps-hub'
     assert retried['identity']['title_source'] == 'retry-record'
     assert native.rows[PRED]['Name'] == 'HANDING OFF NATS soak readiness on vps-hub'
     assert retried['pre_archive_rename']['state'] == 'ok'
@@ -3897,7 +3914,7 @@ def test_labeled_handing_off_name_recovers_base_title_on_direct_handoff(setup):
     native.rows[PRED]['Name'] = 'HANDING OFF NATS soak readiness on vps-hub'
     native.rows[PRED]['labels'] = {'ade.handed_off_to': OTHER}
     record = service.handoff(checkpoint, quiesced=True)
-    assert record['identity']['title'] == 'NATS soak readiness on vps-hub'
+    assert record['identity']['title'] == 'LEAD NATS soak readiness on vps-hub'
     assert record['identity']['title_source'] == 'predecessor-name'
     assert native.rows[PRED]['Name'] == 'HANDING OFF NATS soak readiness on vps-hub'
     assert record['pre_archive_rename']['successor'] == SUCC
@@ -3911,7 +3928,7 @@ WORKER_RUN = str(Path(ss.__file__).with_name('ade-worker-run').resolve())
                                            ('LEAD p (w)', 'ok'),
                                            ('LEAD p stray', 'rename-advised'), ('xLEAD p', 'rename-advised')])
 def test_finish_advises_the_exact_rename_lead_command_when_the_window_is_not_a_lead_window(setup, window, state):
-    service, native, record, path = named_chain(setup)
+    service, native, record, path = named_chain(setup, name='LEAD fork release alerts')
     native.workspaces[0]['name'] = window
     finished = settle(service, native, record, path)
     info = finished['lead_window']
@@ -3919,7 +3936,7 @@ def test_finish_advises_the_exact_rename_lead_command_when_the_window_is_not_a_l
     if state == 'ok':
         assert 'command' not in info
     else:
-        assert info['command'] == f'{WORKER_RUN} rename-lead --lead {SUCC} --window-middle fork-release-alerts'
+        assert info['command'] == f"{WORKER_RUN} rename-lead --lead {SUCC} --window-middle 'fork release alerts'"
     assert json.loads(path.read_text())['lead_window'] == info
     assert not [a for a, _ in native.calls if a[4:6] == ['workspace', 'rename']]  # observe and advise only
 
@@ -3969,7 +3986,7 @@ def test_the_window_advice_follows_a_new_local_successor_to_its_own_workspace(se
     info = settle(service, native, record, path)['lead_window']
     assert info['state'] == state and info['name'] == window  # WS2 (the successor's), not WS (the predecessor's, gone)
     if state == 'rename-advised':
-        assert info['command'] == f'{WORKER_RUN} rename-lead --lead {SUCC} --window-middle fork-release-alerts'
+        assert info['command'] == f'{WORKER_RUN} rename-lead --lead {SUCC}'
         assert 'reason' not in info
 
 
@@ -3982,7 +3999,7 @@ def test_an_unreadable_new_local_window_still_gets_the_rename_advice(setup, cont
         (agents / (SUCC + '.json')).write_text(content)
     info = settle(service, native, record, path)['lead_window']
     assert info == {'state': 'rename-advised', 'reason': 'successor-window-unresolved',
-                    'command': f'{WORKER_RUN} rename-lead --lead {SUCC} --window-middle fork-release-alerts'}
+                    'command': f'{WORKER_RUN} rename-lead --lead {SUCC}'}
 
 
 DECOY = 'ffffffff-ffff-4fff-8fff-ffffffffffff'
@@ -4303,7 +4320,7 @@ def test_cross_provider_claude_to_antigravity_full_lifecycle(setup, tmp_path, ca
     assert finished['supervisor_lead'] == 'repointed'
     assert lead_file.read_text() == SUCC + '\n'
     assert finished['identity']['checks']['retire_rename'] == 'ok'
-    assert native.rows[PRED]['Name'] == f'RETIRED Lead djbclark-ade (-> {SUCC})'
+    assert native.rows[PRED]['Name'] == f'RETIRED LEAD djbclark-ade (-> {SUCC})'
     after = send_guard.decide(PRED, inspect_fn, state_dir=service.state, home=service.home)
     assert (after.action, after.target) == (send_guard.REDIRECT, SUCC)
 
@@ -6377,7 +6394,7 @@ def test_reconcile_successor_archived_renames_tab_and_preserves_archived_true(se
     native.rows[PRED]['Name'] = 'Dann VPS 9 (keeper)'
     record = service.handoff(checkpoint, quiesced=True)
     path = Path(record['record'])
-    assert native.rows[SUCC]['Name'] == 'Dann VPS 9 (keeper)'
+    assert native.rows[SUCC]['Name'] == 'LEAD Dann VPS 9 (keeper)'
 
     # Simulate the unacknowledged successor being archived externally before accept.
     native.rows[SUCC]['Archived'] = True
@@ -6388,7 +6405,7 @@ def test_reconcile_successor_archived_renames_tab_and_preserves_archived_true(se
     assert reconciled['abandoned_successor_rename']['state'] == 'ok'
     assert reconciled['abandoned_successor_rename']['reason'] == 'renamed'
     assert reconciled['abandoned_successor_rename']['archived'] is True
-    expected = 'ABANDONED Dann VPS 9 (keeper) (never accepted)'
+    expected = 'ABANDONED LEAD Dann VPS 9 (keeper) (never accepted)'
     assert native.rows[SUCC]['Name'] == expected
     assert native.rows[SUCC]['Archived'] is True
 
@@ -6471,12 +6488,12 @@ def test_handoff_superseding_legacy_successor_archived_renames_dead_successor(se
     service.runner = _with_replacement_succ(native, succ2)
     new_rec = service.handoff(checkpoint, quiesced=True)
     assert new_rec['successor'] == succ2
-    assert native.rows[SUCC]['Name'] == 'ABANDONED Dann VPS 9 (keeper) (never accepted)'
+    assert native.rows[SUCC]['Name'] == 'ABANDONED LEAD Dann VPS 9 (keeper) (never accepted)'
     assert native.rows[SUCC]['Archived'] is True
     assert new_rec['abandoned_attempts'][-1]['rename']['state'] == 'ok'
     assert new_rec['abandoned_attempts'][-1]['rename']['reason'] == 'renamed'
-    # New successor inherits clean original title, never an ABANDONED prefix.
-    assert native.rows[succ2]['Name'] == 'Dann VPS 9 (keeper)'
+    # New successor inherits clean original title with LEAD prefix, never an ABANDONED prefix.
+    assert native.rows[succ2]['Name'] == 'LEAD Dann VPS 9 (keeper)'
 
 
 def test_handoff_superseding_retry_ready_renames_live_unaccepted_successor(setup):
@@ -6490,7 +6507,7 @@ def test_handoff_superseding_retry_ready_renames_live_unaccepted_successor(setup
     path = Path(record['record'])
     first_succ = record['successor']
     assert native.rows[first_succ]['Archived'] is False
-    assert native.rows[first_succ]['Name'] == 'Dann VPS 9 (keeper)'
+    assert native.rows[first_succ]['Name'] == 'LEAD Dann VPS 9 (keeper)'
 
     # Mark first turn failed and retry onto a second successor.
     record['status'] = 'first-turn-failed'
@@ -6503,7 +6520,7 @@ def test_handoff_superseding_retry_ready_renames_live_unaccepted_successor(setup
 
     retried = service.retry(path)
     assert retried['successor'] == succ2
-    assert native.rows[first_succ]['Name'] == 'ABANDONED Dann VPS 9 (keeper) (never accepted)'
+    assert native.rows[first_succ]['Name'] == 'ABANDONED LEAD Dann VPS 9 (keeper) (never accepted)'
     assert native.rows[first_succ]['Archived'] is False
     assert retried['attempts'][-1]['rename']['state'] == 'ok'
 

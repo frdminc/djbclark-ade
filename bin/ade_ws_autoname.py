@@ -74,7 +74,7 @@ def decide(info: dict) -> dict:
         return skip("windowTitle is neither null nor a string")
     if info.get("titleSource") == "user" or (window_title and window_title.strip()):
         decision = skip("window already has a title (named on purpose)")
-        if watch:
+        if watch or names.has_lead_word(window_title):
             decision["pin"] = True
         return decision
     if watch:
@@ -87,7 +87,10 @@ def decide(info: dict) -> dict:
         name = names.build(kind, repo)
     except ValueError as e:
         return skip(str(e))
-    return {"action": "rename", "name": name, "kind": kind, "repo": repo}
+    decision = {"action": "rename", "name": name, "kind": kind, "repo": repo}
+    if kind == "LEAD" or names.has_lead_word(name):
+        decision["pin"] = True
+    return decision
 
 
 def main() -> int:

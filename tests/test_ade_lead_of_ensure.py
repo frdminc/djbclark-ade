@@ -336,6 +336,7 @@ def test_launch_is_a_top_level_paseo_run_without_the_callers_agent_variables():
     argv = run.seen["argv"]
     assert argv[:2] == ["paseo", "run"] and "send" not in argv
     assert argv[argv.index("--new-workspace") + 1] == "local" and argv[argv.index("--cwd") + 1] == "/c"
+    assert argv[argv.index("--title") + 1] == "LEAD r"
     assert "ade.repo=r" in argv and "ade.box=LEAD" in argv and f"ade.predecessor={A}" in argv and "--json" in argv
     assert argv[-2:] == ["--", "BRIEF"]
     assert not {"PASEO_AGENT_ID", "PASEO_AGENT_CWD", "PASEO_WORKSPACE_ID"} & set(run.seen["kw"]["env"])

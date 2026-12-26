@@ -33,8 +33,18 @@ def info(repo, **over):
 
 def test_operator_started_first_agent_is_lead(tmp_path):
     d = an.decide(info(git_repo(tmp_path)))
-    assert d == {"action": "rename", "name": "LEAD my-repo", "kind": "LEAD", "repo": "my-repo"}
+    assert d == {"action": "rename", "name": "LEAD my-repo", "kind": "LEAD", "repo": "my-repo", "pin": True}
     assert wsn.parse(d["name"]) == ("LEAD", "my-repo", "")  # the builder/parser round trip: no second format
+
+
+def test_existing_title_with_lead_word_requests_pin_without_renaming(tmp_path):
+    repo = git_repo(tmp_path)
+    d_lead = an.decide(info(repo, windowTitle="Custom LEAD desk", titleSource="user"))
+    assert d_lead["action"] == "skip" and d_lead["pin"] is True
+    d_plain = an.decide(info(repo, windowTitle="Daniel notes", titleSource="user"))
+    assert d_plain["action"] == "skip" and "pin" not in d_plain
+    d_worker = an.decide(info(repo, agent={"title": "Review", "labels": {"ade.lead": LEAD}}))
+    assert d_worker["kind"] == "WORKER" and "pin" not in d_worker
 
 
 def test_linked_worktree_reads_as_its_main_repo(tmp_path):

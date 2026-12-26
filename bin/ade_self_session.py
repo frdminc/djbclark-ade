@@ -657,6 +657,12 @@ def advise_window_middle(record, repo=None, row=None):
     role = labels.get('ade.role') if isinstance(labels, dict) else None
     if isinstance(role, str) and role and text.casefold() == f'lead {role}'.casefold():
         return None
+    if text.startswith('LEAD '):
+        stripped = text[5:].strip()
+        if stripped:
+            text = stripped
+        else:
+            return None
     if repo is not None:
         repo_budget = len(repo)
     else:
@@ -802,6 +808,19 @@ def structured_project_lead(source, labels, chain_identity):
 
 def utf16_len(text):
     return len(text.encode('utf-16-le')) // 2
+
+
+def _lead_title_matches(name, title):
+    """True when predecessor `name` matches successor `title` directly or after LEAD tab-prefix normalization."""
+    if name == title:
+        return True
+    if not isinstance(name, str) or not isinstance(title, str):
+        return False
+    wsn = _load_sibling('ade_ws_names')
+    try:
+        return title_ident(wsn.lead_tab_name(name, limit=TITLE_LIMIT)) == title
+    except SessionError:
+        return False
 
 
 def retired_title(old, successor):
@@ -2297,7 +2316,7 @@ class Service:
                         raise SessionError('existing transaction has a different scope attestation; no create replayed')
                 prior = existing.get('identity') if isinstance(existing.get('identity'), dict) else None
                 if prior is not None and (
-                        (explicit_title is not None and prior.get('title') != explicit_title)
+                        (explicit_title is not None and not _lead_title_matches(explicit_title, prior.get('title')))
                         or (explicit_role is not None and (prior['labels'] if isinstance(prior.get('labels'), dict) else {}).get('ade.role') != explicit_role)):
                     raise SessionError('existing transaction has a different requested title or role; no create replayed')
                 if explicit_worktrees is not None:
@@ -3378,7 +3397,7 @@ class Service:
                     and not cand.startswith(RETIRED_PREFIX)
                     and not cand.startswith(HANDING_OFF_PREFIX)):
                 stripped_handing_off = cand
-        derived = f'Lead {labels["ade.role"]}' if 'ade.role' in labels else 'Lead (self-handoff successor)'
+        derived = f'LEAD {labels["ade.role"]}' if 'ade.role' in labels else 'LEAD (self-handoff successor)'
         title, title_source = next((t, s) for t, s in (
             (requested_title, 'requested'),
             (live, 'predecessor-name'),
@@ -3387,7 +3406,29 @@ class Service:
             (usable_title(prior.get('title')), 'chain-record'),
             (derived, 'derived'),
         ) if t)
-        return {'title': title_ident(title), 'title_source': title_source, 'role_source': role_source,
+        title = title_ident(title)
+        merged_labels = self._merged_labels(predecessor, source)
+        raw_box = str(merged_labels.get('ade.box') or '').strip().upper()
+        raw_place = str(merged_labels.get('ade.placement') or '').strip().lower()
+        is_worker_session = bool(
+            str(merged_labels.get('ade.lead') or '').strip()
+            or str(merged_labels.get('slice') or '').strip()
+            or str(merged_labels.get('paseo.parent-agent-id') or '').strip()
+            or source.get('ParentAgentId')
+            or source.get('parentAgentId')
+            or str(merged_labels.get('baton-writer') or '') == '1'
+            or raw_box in ('WORKER', 'WORKERS')
+            or raw_place in ('worker', 'workers')
+        )
+        wsn = _load_sibling('ade_ws_names')
+        is_watcher_session = bool(
+            wsn.is_watcher_role(labels.get('ade.role') or merged_labels.get('ade.role'))
+            or title == wsn.WATCH_NAME
+            or title.startswith(wsn.WATCH_NAME + ' ')
+        )
+        if not is_worker_session and not is_watcher_session:
+            title = title_ident(wsn.lead_tab_name(title, limit=TITLE_LIMIT))
+        return {'title': title, 'title_source': title_source, 'role_source': role_source,
                 'labels': labels, 'checks': {'create': 'requested'}}
 
     def reassert_identity(self, record, stage):
@@ -4848,8 +4889,13 @@ class Service:
             if row.get('Archived') is True:
                 return
             name = usable_title(row.get('Name'))
-            if name is None or (name != title and name != new):
+            if name is None:
                 return
+            name_base = name[len(HANDING_OFF_PREFIX):] if name.startswith(HANDING_OFF_PREFIX) else name
+            if not _lead_title_matches(name_base, title):
+                return
+            orig_name = name_base if name.startswith(HANDING_OFF_PREFIX) else name
+            new = name if name.startswith(HANDING_OFF_PREFIX) else handing_off_title(name)
             op = 'agent update'
             self.native('agent', 'update', predecessor, '--name=' + new,
                         '--label', f'{HANDED_OFF_TO_LABEL}={successor}')
@@ -4860,7 +4906,7 @@ class Service:
                     'state': 'failed',
                     'reason': 'predecessor-archived',
                     'name': new,
-                    'original_name': title,
+                    'original_name': orig_name,
                     'successor': successor,
                 }
             elif after.get('Name') != new:
@@ -4868,14 +4914,14 @@ class Service:
                     'state': 'failed',
                     'reason': 'name-readback-mismatch',
                     'name': new,
-                    'original_name': title,
+                    'original_name': orig_name,
                     'successor': successor,
                 }
             else:
                 record['pre_archive_rename'] = {
                     'state': 'ok',
                     'name': new,
-                    'original_name': title,
+                    'original_name': orig_name,
                     'successor': successor,
                 }
                 self.progress(f'predecessor {predecessor} marked {new!r} while handing off to {successor}')
@@ -5089,7 +5135,7 @@ class Service:
                             state, detail = 'ok', {'reason': 'already-retired', 'name': name}
                     else:
                         state, detail = 'ok', {'reason': 'already-retired', 'name': name}
-                elif name != title and not is_handing_off_banner:
+                elif not _lead_title_matches(name, title) and not is_handing_off_banner:
                     if not self.has_complete_retired_labels(predecessor, successor, row):
                         op = 'agent update'
                         self.native('agent', 'update', predecessor, *label_args)

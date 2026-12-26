@@ -15,6 +15,9 @@ def isolate_coordination(tmp_path, monkeypatch):
     monkeypatch.delenv("ADE_COORD_CONFIG", raising=False)
     monkeypatch.setenv("ADE_COORD_ENROLLMENT_MARKER", str(tmp_path / "enrollment.json"))
     monkeypatch.setenv("ADE_WAITS_DIR", str(tmp_path / "waits"))
+    monkeypatch.setenv("ADE_LEAD_PINS_STATE", str(tmp_path / "lead-pins.json"))
+    monkeypatch.setenv("ADE_EMPTY_ARCHIVE_LOG", str(tmp_path / "empty-archives.jsonl"))
+    monkeypatch.setenv("ADE_PASEO_URL", f"unix://{tmp_path / 'no-paseo.sock'}")
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -62,8 +65,41 @@ elif a[:2] == ["workspace", "rename"]:
         if w["workspaceId"] == a[2]:
             w["name"] = a[3]
     save()
-elif a[:2] in (["workspace", "archive"], ["agent", "archive"]):
-    sys.exit(d.get("archive_rc", 0))
+elif a[:2] == ["workspace", "pin"]:
+    unpin = "--unpin" in a
+    for w in d["workspaces"]:
+        if w["workspaceId"] == a[2]:
+            w["pinnedAt"] = None if unpin else "2026-12-21T00:00:00Z"
+    save()
+    print(json.dumps({"workspaceId": a[2], "pinned": not unpin}))
+elif a[:2] == ["agent", "update"]:
+    if "--name" in a:
+        new_name = a[a.index("--name") + 1]
+        for ag in d["agents"]:
+            if ag["id"] == a[2]:
+                ag["name"] = new_name
+        save()
+    print(json.dumps({"id": a[2]}))
+elif a[:2] == ["workspace", "archive"]:
+    rc = d.get("archive_rc", 0)
+    if rc == 0 and d.get("archive_mutates"):
+        for w in d["workspaces"]:
+            if w["workspaceId"] == a[2]:
+                w["archivedAt"] = "2026-12-21T00:00:00Z"
+        save()
+    sys.exit(rc)
+elif a[:2] == ["agent", "archive"]:
+    rc = d.get("archive_rc", 0)
+    if rc == 0 and d.get("archive_mutates"):
+        aid = a[2]
+        d["agents"] = [ag for ag in d["agents"] if ag["id"] != aid]
+        save()
+        home = Path(os.environ["PASEO_HOME"])
+        for rec_p in (home / "agents").glob(f"*/{aid}.json"):
+            rec = json.loads(rec_p.read_text())
+            rec["archivedAt"] = "2026-12-21T00:00:00Z"
+            rec_p.write_text(json.dumps(rec))
+    sys.exit(rc)
 else:
     sys.exit(9)
 '''
@@ -1824,9 +1860,13 @@ def test_pin_sweep_archives_only_clean_registered_local_non_lead_boxes(env):
     for w in env.data["workspaces"]:
         w.pop("pinnedAt")
     env.data_path.write_text(json.dumps(env.data))
-    run = subprocess.run([str(SCRIPT), "sweep-empty", "--apply"], capture_output=True, text=True)
+    run = subprocess.run([str(SCRIPT), "sweep-empty", "--apply", "--local-only"], capture_output=True, text=True)
     assert run.returncode == 0, run.stderr
-    assert archived_windows(env) == {clean}
+    # Opportunistic empty-workspace sweep archives clean empty non-protected workspaces (registered or not)
+    # while leaving pinned, claimed, watcher, and LEAD workspaces untouched.
+    archived = archived_windows(env)
+    assert clean in archived
+    assert not (archived & {pinned, claimed, watcher, W_MAIN})
 
 
 # ------------------------------------------------------------------ wait-kinds step 2 (issue #1554, docs/wait-kinds.md V.2)
@@ -1899,6 +1939,246 @@ def test_waiting_line_respects_bounds_json_and_scrubs_what_to_80_chars(env, monk
     assert "[redacted]" in w["wait_what"]
 
 
+# ------------------------------------------------------------------ lead-pin-and-tab-names (2026-12-21)
+
+def test_lead_tab_rename_and_lead_window_pin_unpin_in_tidy(env, tmp_path):
+    # Lead tab missing LEAD prefix; worker in LEAD window must NEVER get LEAD prefix.
+    env.agent(LEAD, W_MAIN, "Wave 7 work", "running")
+    interactive_worker = "00000099-0000-0000-0000-000000000000"
+    env.agent(
+        interactive_worker, W_MAIN, "worker interactive", "idle",
+        labels={"ade.lead": LEAD, "slice": "interactive", "ade.box": "LEAD", "ade.placement": "main"},
+        text="still running",
+    )
+    other_lead = OTHER_LEAD
+    env.window("wks_olead", "LEAD myrepo", str(env.repo))
+    env.agent(other_lead, "wks_olead", "other lead work", "running", labels={"ade.box": "LEAD"})
+
+    p = env.plan()
+    tab_renames = {t["agent"]: t for t in p["tab_renames"]}
+    assert LEAD in tab_renames
+    assert tab_renames[LEAD]["to"] == "LEAD myrepo (Wave 7 work)"
+    assert tab_renames[LEAD]["apply"] is True
+    assert other_lead in tab_renames and tab_renames[other_lead]["apply"] is False
+    assert interactive_worker not in tab_renames
+
+    pin_ops = {pw["windowId"]: pw["action"] for pw in p["pin_windows"]}
+    assert pin_ops[W_MAIN] == "pin"
+
+    r = env.run(apply=True)
+    assert r.returncode == 0, r.stderr
+    assert ["agent", "update", LEAD, "--name", "LEAD myrepo (Wave 7 work)"] in env.calls()
+    assert not any(c[:3] == ["agent", "update", interactive_worker] for c in env.calls())
+    assert not any(c[:3] == ["agent", "update", other_lead] for c in env.calls())
+    assert ["workspace", "pin", W_MAIN, "--json"] in env.calls()
+
+    # Now LEAD leaves W_MAIN's name (still pinned) -> tidy plans & applies unpin.
+    for w in env.data["workspaces"]:
+        if w["workspaceId"] == W_MAIN:
+            w["name"] = "old notes"
+            w["pinnedAt"] = "2026-12-21T00:00:00Z"
+    p2 = env.plan()
+    assert any(pw["windowId"] == W_MAIN and pw["action"] == "unpin" for pw in p2["pin_windows"])
+    r2 = env.run(apply=True)
+    assert r2.returncode == 0, r2.stderr
+    assert ["workspace", "pin", W_MAIN, "--json", "--unpin"] in env.calls()
+
+
+def test_sweep_empty_dry_run_audit_log_self_handoff_and_permits(env, tmp_path):
+    audit_log = tmp_path / "sweep-audit.jsonl"
+    handoff_dir = Path(os.environ["ADE_SELF_SESSION_STATE"])
+    handoff_dir.mkdir(parents=True, exist_ok=True)
+    w_handoff = "wks_handoff"
+    w_permit = "wks_permit"
+    w_term = "wks_term"
+    w_free = "wks_free"
+    for wid, name in ((w_handoff, "scratch h"), (w_permit, "scratch p"), (w_term, "scratch t"), (w_free, "scratch free")):
+        env.window(wid, name, str(tmp_path / wid))
+    # In-flight self-handoff protects w_handoff.
+    (handoff_dir / f"handoff-{LEAD}.json").write_text(json.dumps({
+        "status": "acknowledged", "workspace": w_handoff, "predecessor": LEAD,
+    }))
+    # Pending permission on an archived/known agent in w_permit protects w_permit.
+    perm_agent = "000000aa-0000-0000-0000-000000000001"
+    env.record(perm_agent, w_permit, archived=True)
+    env.data["permits"] = [{"agentId": perm_agent, "name": "AskUserQuestion"}]
+    # Open terminal protects w_term.
+    env.data["terminals"][w_term] = [{"id": "term_1", "workspaceId": w_term}]
+    # Put a live agent in W_WORK and W_USER so only w_free is empty & eligible.
+    env.agent("000000aa-0000-0000-0000-000000000002", W_WORK, "worker s1", "idle")
+    env.agent("000000aa-0000-0000-0000-000000000003", W_USER, "other s2", "idle")
+    env.data_path.write_text(json.dumps(env.data))
+
+    # --dry-run (even paired with --apply) must not archive or write audit log.
+    dry = subprocess.run(
+        [sys.executable, str(SCRIPT), "sweep-empty", "--apply", "--dry-run", "--local-only", "--json", "--audit-log", str(audit_log)],
+        capture_output=True, text=True,
+    )
+    assert dry.returncode == 0, dry.stderr
+    dry_data = json.loads(dry.stdout)
+    assert [w["workspaceId"] for w in dry_data["would_archive"]] == [w_free]
+    assert dry_data["archived"] == []
+    assert not audit_log.exists()
+    assert archived_windows(env) == set()
+
+    # --apply archives only w_free and writes one audit JSON line.
+    res = subprocess.run(
+        [sys.executable, str(SCRIPT), "sweep-empty", "--apply", "--local-only", "--json", "--audit-log", str(audit_log)],
+        capture_output=True, text=True,
+    )
+    assert res.returncode == 0, res.stderr
+    data = json.loads(res.stdout)
+    assert [w["workspaceId"] for w in data["archived"]] == [w_free]
+    assert archived_windows(env) == {w_free}
+    lines = [json.loads(ln) for ln in audit_log.read_text().splitlines() if ln.strip()]
+    assert len(lines) == 1 and lines[0]["workspaceId"] == w_free and lines[0]["ok"] is True
+
+
+def test_sweep_empty_managed_worktree_safety_rules(env, tmp_path):
+    audit_log = tmp_path / "wt-audit.jsonl"
+    # Create a bare remote so we can test pushed vs unpushed/merged branches cleanly.
+    remote = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "--bare", "-q", str(remote)], check=True, capture_output=True)
+    git = lambda cwd, *a: subprocess.run(  # noqa: E731
+        ["git", "-C", str(cwd), *a], check=True, capture_output=True, text=True,
+    )
+    git(env.repo, "remote", "add", "origin", str(remote))
+    (env.repo / ".gitignore").write_text(".env.local\n__pycache__/\n")
+    git(env.repo, "add", ".gitignore")
+    git(env.repo, "-c", "user.email=a@b", "-c", "user.name=a", "commit", "-q", "-m", "add gitignore")
+    git(env.repo, "push", "-q", "-u", "origin", "HEAD")
+
+    def make_wt(name: str, *, commit_extra: bool = False, push_branch: bool = False, merge_branch: bool = False):
+        wt_path = tmp_path / f"wt-{name}"
+        git(env.repo, "worktree", "add", "-q", "-b", f"br-{name}", str(wt_path))
+        if commit_extra:
+            (wt_path / f"{name}.txt").write_text("hello\n")
+            git(wt_path, "add", f"{name}.txt")
+            git(wt_path, "-c", "user.email=a@b", "-c", "user.name=a", "commit", "-q", "-m", f"commit {name}")
+        if push_branch:
+            git(wt_path, "push", "-q", "-u", "origin", f"br-{name}")
+        if merge_branch:
+            git(env.repo, "merge", "-q", "--ff-only", f"br-{name}")
+        return wt_path
+
+    wt_merged = make_wt("merged", commit_extra=True, merge_branch=True)
+    wt_pushed = make_wt("pushed", commit_extra=True, push_branch=True)
+    (wt_pushed / "__pycache__").mkdir()
+    (wt_pushed / "__pycache__" / "mod.pyc").write_bytes(b"pyc")  # regenerable ignored file: allowed
+    wt_unpushed = make_wt("unpushed", commit_extra=True)
+    wt_dirty = make_wt("dirty", commit_extra=True, push_branch=True)
+    (wt_dirty / "untracked.txt").write_text("wip\n")
+    wt_ignored = make_wt("ignored", commit_extra=True, push_branch=True)
+    (wt_ignored / ".env.local").write_text("SECRET=1\n")  # ignored file that matters: must block!
+    wt_claimed = make_wt("claimed", commit_extra=True, push_branch=True)
+    claim_dir = Path(os.environ["ADE_STATE_DIR"]) / "claims"
+    claim_dir.mkdir(parents=True, exist_ok=True)
+    (claim_dir / "claim-wt-1.json").write_text(json.dumps({
+        "id": "claim-wt-1", "path": str(wt_claimed), "state": "active",
+        "expires_at": "2099-01-01T00:00:00Z", "owner": {"agent": LEAD, "record": LEAD},
+    }))
+
+    env.data["workspaces"] = [
+        {"workspaceId": "wks_wtmerged", "name": "wt merged", "isolation": "worktree", "pinnedAt": None, "cwd": str(wt_merged)},
+        {"workspaceId": "wks_wtpushed", "name": "wt pushed", "isolation": "worktree", "pinnedAt": None, "cwd": str(wt_pushed)},
+        {"workspaceId": "wks_wtunpushed", "name": "wt unpushed", "isolation": "worktree", "pinnedAt": None, "cwd": str(wt_unpushed)},
+        {"workspaceId": "wks_wtdirty", "name": "wt dirty", "isolation": "worktree", "pinnedAt": None, "cwd": str(wt_dirty)},
+        {"workspaceId": "wks_wtignored", "name": "wt ignored", "isolation": "worktree", "pinnedAt": None, "cwd": str(wt_ignored)},
+        {"workspaceId": "wks_wtclaimed", "name": "wt claimed", "isolation": "worktree", "pinnedAt": None, "cwd": str(wt_claimed)},
+    ]
+    env.data_path.write_text(json.dumps(env.data))
+
+    res = subprocess.run(
+        [sys.executable, str(SCRIPT), "sweep-empty", "--apply", "--local-only", "--json", "--audit-log", str(audit_log)],
+        capture_output=True, text=True,
+    )
+    assert res.returncode == 0, res.stderr
+    data = json.loads(res.stdout)
+    assert {w["workspaceId"] for w in data["archived"]} == {"wks_wtmerged", "wks_wtpushed"}
+    skipped = {s["workspaceId"]: s["reason"] for s in data["skipped"]}
+    assert "neither merged nor pushed" in skipped["wks_wtunpushed"]
+    assert "staged, unstaged, or untracked" in skipped["wks_wtdirty"]
+    assert "ignored files that may matter" in skipped["wks_wtignored"]
+    assert "wks_wtclaimed" in skipped
+    audit_lines = [json.loads(ln) for ln in audit_log.read_text().splitlines() if ln.strip()]
+    assert {ln["workspaceId"] for ln in audit_lines} == {"wks_wtmerged", "wks_wtpushed"}
+
+
+def test_sweep_empty_multi_host_archives_remote_local_and_reports_unreachable(env, tmp_path):
+    from importlib.machinery import SourceFileLoader
+    from importlib.util import module_from_spec, spec_from_loader
+
+    loader = SourceFileLoader("_ade_tidy_multihost_test", str(SCRIPT))
+    tidy_mod = module_from_spec(spec_from_loader(loader.name, loader))
+    loader.exec_module(tidy_mod)
+
+    env.data["workspaces"] = []
+    env.data_path.write_text(json.dumps(env.data))
+    remote_archived = []
+
+    class FakeRemoteConn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def fetch_workspaces(self, *, include_background=False):
+            return [
+                {"id": "wks_remok", "title": "scratch", "workspaceKind": "directory", "pinnedAt": None, "background": False, "workspaceDirectory": "/tmp/scratch"},
+                {"id": "wks_remwt", "title": "wt", "workspaceKind": "worktree", "pinnedAt": None, "background": False, "workspaceDirectory": "/tmp/wt"},
+                {"id": "wks_remlead", "title": "LEAD repo", "workspaceKind": "directory", "pinnedAt": None, "background": False, "workspaceDirectory": "/tmp/repo"},
+                {"id": "wks_remhome", "title": "dann", "workspaceKind": "directory", "pinnedAt": None, "background": False, "workspaceDirectory": "/home/dann"},
+            ]
+
+        def fetch_agents(self, *, include_background=False, include_archived=False):
+            return []
+
+        def list_terminals(self, *, workspace_id=None):
+            return []
+
+        def archive_workspace(self, wks):
+            remote_archived.append(wks)
+            return {"workspaceId": wks, "archivedAt": "2026-12-21T00:00:00Z", "error": None}
+
+    class FakeFleet:
+        def __init__(self):
+            self.local_server = "srv_local"
+            self.hosts = {
+                "srv_ok": {"label": "bigmac", "status": "online"},
+                "srv_off": {"label": "mac", "status": "offline"},
+            }
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def host_name(self, sid):
+            return {"srv_local": "vps-hub", "srv_ok": "bigmac", "srv_off": "mac"}.get(sid, sid)
+
+        def connect(self, sid):
+            assert sid == "srv_ok"
+            return FakeRemoteConn()
+
+    audit_log = tmp_path / "fleet-audit.jsonl"
+    out = tidy_mod.sweep_empty_fleet(
+        apply_changes=True, local_only=False, watcher_file=None,
+        audit_path=audit_log, fleet_factory=FakeFleet,
+    )
+    assert out["errors"] == []
+    assert [w["workspaceId"] for w in out["archived"]] == ["wks_remok"]
+    assert remote_archived == ["wks_remok"]
+    assert len(out["unreachable_hosts"]) == 1 and out["unreachable_hosts"][0]["host"] == "mac"
+    skipped = {s["workspaceId"]: s["reason"] for s in out["skipped"]}
+    assert "remote managed worktree" in skipped["wks_remwt"]
+    assert skipped["wks_remlead"] == "LEAD workspace"
+    assert "home workspace" in skipped["wks_remhome"]
+    lines = [json.loads(ln) for ln in audit_log.read_text().splitlines() if ln.strip()]
+    assert len(lines) == 1 and lines[0]["host"] == "bigmac" and lines[0]["workspaceId"] == "wks_remok"
+
+
 def test_waiting_line_ignored_when_absent_invalid_deep_done_or_other_kind(env, monkeypatch):
     monkeypatch.setenv("ADE_WAITS_DIR", str(env.tmp / "waits"))
     now = time.time()
@@ -1955,3 +2235,91 @@ def test_waiting_line_loses_to_blocked_question_and_older_rounds(env, monkeypatc
     assert "wait_kind" not in rows["00000001"]
     assert "wait_kind" not in rows["00000002"]
     assert "wait_kind" not in rows["00000003"]
+
+
+def test_tidy_apply_event_trigger_archives_emptied_local_and_merged_worktree_once(env, tmp_path):
+    """Part C addendum: archiving the last agent via ade-tidy --apply immediately checks & archives its workspace."""
+    env.data["archive_mutates"] = True
+    env.agent(LEAD, W_MAIN, "LEAD myrepo", "running")
+
+    # 1. Local workspace emptied when worker 1 is archived (also in archive_windows -> must NOT double-archive)
+    registry(env, LEAD, [W_WORK])
+    env.worker(1, status="idle", wks=W_WORK, text="done")
+    env.report("s1", ack=True)
+
+    # 2. Clean merged managed worktree emptied when worker 2 is archived
+    wt_clean = tmp_path / "myrepo-merged-wt"
+    subprocess.run(["git", "-C", str(env.repo), "worktree", "add", "-q", "-b", "br-merged", str(wt_clean)], check=True, capture_output=True)
+    env.window("wks_wtclean", "WORKERS myrepo", cwd=str(wt_clean), isolation="worktree")
+    env.worker(2, status="idle", wks="wks_wtclean", cwd=wt_clean, text="done")
+    env.report("s2", ack=True)
+
+    # 3. Dirty managed worktree emptied when worker 3 is archived -> must NOT be archived
+    wt_dirty = tmp_path / "myrepo-dirty-wt"
+    subprocess.run(["git", "-C", str(env.repo), "worktree", "add", "-q", "-b", "br-dirty", str(wt_dirty)], check=True, capture_output=True)
+    (wt_dirty / "wip.txt").write_text("uncommitted\n")
+    env.window("wks_wtdirty", "WORKERS myrepo", cwd=str(wt_dirty), isolation="worktree")
+    env.worker(3, status="idle", wks="wks_wtdirty", cwd=wt_dirty, text="done")
+    env.report("s3", ack=True)
+
+    # 4. Occupied workspace: worker 4 archived while worker 5 stays running -> must NOT be archived
+    env.window("wks_shared", "WORKERS myrepo")
+    env.worker(4, status="idle", wks="wks_shared", text="done")
+    env.report("s4", ack=True)
+    env.worker(5, status="running", wks="wks_shared", text="still working")
+
+    r = env.run(apply=True)
+    assert r.returncode == 0, r.stderr
+
+    ws_archives = [c[2] for c in env.calls() if c[:2] == ["workspace", "archive"]]
+    assert ws_archives.count(W_WORK) == 1
+    assert ws_archives.count("wks_wtclean") == 1
+    assert "wks_wtdirty" not in ws_archives
+    assert "wks_shared" not in ws_archives
+    assert W_MAIN not in ws_archives
+
+    audit_path = Path(os.environ["ADE_EMPTY_ARCHIVE_LOG"])
+    lines = [json.loads(ln) for ln in audit_path.read_text().splitlines() if ln.strip()]
+    by_wks = {ln["workspaceId"]: ln for ln in lines}
+    assert by_wks[W_WORK]["trigger"] == "ade-tidy:archive-agent" and by_wks[W_WORK]["ok"] is True
+    assert by_wks["wks_wtclean"]["trigger"] == "ade-tidy:archive-agent" and by_wks["wks_wtclean"]["workspaceKind"] == "worktree"
+
+
+def test_tidy_idle_hibernate_event_trigger_archives_emptied_workspace(env):
+    """Part C addendum: idle-hibernate archiving the last worker immediately archives its empty workspace."""
+    env.data["archive_mutates"] = True
+    env.agent(LEAD, W_MAIN, "LEAD myrepo", "running")
+    env.window("wks_idlews", "WORKERS myrepo")
+    old_ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 5 * 3600))
+    aid = "00000007-0000-0000-0000-000000000000"
+    env.agent(aid, "wks_idlews", "worker idle", status="idle", labels={"ade.lead": LEAD})
+    rec_p = env.home / "agents/proj" / f"{aid}.json"
+    rec = json.loads(rec_p.read_text())
+    rec["lastActivityAt"] = old_ts
+    rec["lastUserMessageAt"] = old_ts
+    rec_p.write_text(json.dumps(rec))
+    env.data["logs"][aid] = "[Assistant]\nall done\n"
+
+    r = env.run("--idle-hours", "1", apply=True)
+    assert r.returncode == 0, r.stderr
+    ws_archives = [c[2] for c in env.calls() if c[:2] == ["workspace", "archive"]]
+    assert ws_archives == ["wks_idlews"]
+    audit_path = Path(os.environ["ADE_EMPTY_ARCHIVE_LOG"])
+    lines = [json.loads(ln) for ln in audit_path.read_text().splitlines() if ln.strip()]
+    assert len(lines) == 1
+    assert lines[0]["workspaceId"] == "wks_idlews"
+    assert lines[0]["trigger"] == "ade-tidy:idle-hibernate"
+
+
+def test_sweep_empty_workspace_filter_scopes_to_requested_id(env):
+    env.agent(LEAD, W_MAIN, "LEAD myrepo", "running")
+    env.window("wks_only1", "WORKERS myrepo")
+    env.window("wks_only2", "WORKERS myrepo")
+    env.data_path.write_text(json.dumps(env.data))
+    r = subprocess.run(
+        [sys.executable, str(SCRIPT), "sweep-empty", "--workspace", "wks_only1", "--dry-run", "--json"],
+        capture_output=True, text=True,
+    )
+    assert r.returncode == 0, r.stderr
+    out = json.loads(r.stdout)
+    assert [w["workspaceId"] for w in out["would_archive"]] == ["wks_only1"]

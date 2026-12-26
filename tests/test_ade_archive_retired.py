@@ -551,6 +551,7 @@ def test_ade_pin_sweep_runs_archive_retired_before_pin_interactive(tmp_path: Pat
     assert calls == [
         ["ade-archive-retired", "--apply"],
         ["ade-pin-interactive"],
+        ["ade-pin-workspaces", "sync-lead"],
         ["ade-pin-workspaces", "pin"],
         ["ade-tidy", "sweep-empty", "--apply"],
     ]

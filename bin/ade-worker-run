@@ -942,8 +942,17 @@ def main_target(row: dict, repo: str | None, explicit: bool, work: str | None) -
     return target if target != name else None
 
 
+def _best_effort_pin_workspace(wks: str) -> bool:
+    """Best-effort pin of a LEAD workspace; returns True when pin succeeded."""
+    try:
+        rc, _, _ = paseo(["workspace", "pin", wks, "--json"], timeout=30)
+        return rc == 0
+    except (Refused, PreExecRefused, OSError):
+        return False
+
+
 def rename_main(opts) -> int:
-    """Apply the standard LEAD display name to the lead's own window."""
+    """Apply the standard LEAD display name to the lead's own window and pin it."""
     check_names(opts.lead, None)
     lock = lock_for(opts.lead)
     try:
@@ -951,10 +960,12 @@ def rename_main(opts) -> int:
         check_lead_window(opts.lead, row, "rename-lead")
         new = main_target(row, opts.repo, bool(opts.repo), opts.window_middle)
         if new is None:
-            print(json.dumps({"renamed": False, "workspaceId": row["workspaceId"], "windowName": row["name"]}))
+            pinned = _best_effort_pin_workspace(row["workspaceId"]) if wsn.has_lead_word(row["name"]) else False
+            print(json.dumps({"renamed": False, "workspaceId": row["workspaceId"], "windowName": row["name"], "pinned": pinned}))
             return 0
         run_ok(["workspace", "rename", row["workspaceId"], new])
-        print(json.dumps({"renamed": True, "workspaceId": row["workspaceId"], "windowName": new, "previousName": row["name"]}))
+        pinned = _best_effort_pin_workspace(row["workspaceId"]) if wsn.has_lead_word(new) else False
+        print(json.dumps({"renamed": True, "workspaceId": row["workspaceId"], "windowName": new, "previousName": row["name"], "pinned": pinned}))
         return 0
     finally:
         lock.close()

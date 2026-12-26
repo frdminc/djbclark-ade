@@ -1365,6 +1365,34 @@ class WsClient:
             raise DaemonError("invalid workspace pin response")
         return pinned_at
 
+    def list_terminals(
+        self, workspace_id: Optional[str] = None, *, timeout: Optional[float] = None
+    ) -> List[Dict[str, Any]]:
+        req: Dict[str, Any] = {"type": "list_terminals_request"}
+        if workspace_id:
+            req["workspaceId"] = workspace_id
+        payload, _ = self.rpc(req, expected_type="list_terminals_response", timeout=timeout)
+        terminals = payload.get("terminals")
+        if not isinstance(terminals, list):
+            raise DaemonError("list_terminals_response missing terminals list")
+        return [t for t in terminals if isinstance(t, dict)]
+
+    def archive_workspace(
+        self, workspace_id: str, *, timeout: Optional[float] = None
+    ) -> Dict[str, Any]:
+        payload, _ = self.rpc(
+            {"type": "archive_workspace_request", "workspaceId": workspace_id},
+            expected_type="archive_workspace_response",
+            timeout=timeout,
+        )
+        if payload.get("workspaceId") not in (None, workspace_id):
+            raise DaemonError("archive_workspace_response workspaceId mismatch")
+        if payload.get("error"):
+            raise DaemonError(str(payload["error"]))
+        if not payload.get("archivedAt"):
+            raise DaemonError("workspace archive did not return an archive timestamp")
+        return payload
+
     def list_pending_permissions(self, *, timeout: Optional[float] = None) -> List[Dict[str, Any]]:
         """Derive pending permission items from `fetch_agents` snapshots (works with localCredential auth)."""
         agents = self.fetch_agents(include_background=True, include_archived=True, timeout=timeout)
@@ -2153,6 +2181,14 @@ class PaseoClient:
     def set_workspace_pinned(self, workspace_id: str, pinned: bool = True) -> Optional[str]:
         with self._ws() as ws:
             return ws.set_workspace_pinned(workspace_id, pinned, timeout=self.timeout)
+
+    def list_terminals(self, workspace_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        with self._ws() as ws:
+            return ws.list_terminals(workspace_id=workspace_id, timeout=self.timeout)
+
+    def archive_workspace(self, workspace_id: str) -> Dict[str, Any]:
+        with self._ws() as ws:
+            return ws.archive_workspace(workspace_id, timeout=self.timeout)
 
     def list_providers(self) -> List[Dict[str, Any]]:
         return self.mcp.list_providers()

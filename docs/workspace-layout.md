@@ -24,16 +24,31 @@ carry it as a hint (`[wt: …]`, below), not by its window.
 
 The worker launcher applies the tab topic limit below when it generates a title.
 
-## Shared title policy (operator ruling, 2026-12-08)
+## Shared title policy (operator ruling, 2026-12-08; lead tab & pin ruling, 2026-12-21)
 
-This same policy governs automatic renamers (`ade-window-name`, `ade_ws_autoname.py`, and the planned tab renamer),
-worker-launch titles, and an agent choosing its own tab or window title. Keep the required LEAD/WORKER/OTHER structure;
-put the task's most distinctive subject or entity first in the available task-title text (for example, `Hermes move`,
-not `Move to Hermes`). Aim for the first ~18 tab characters and ~21 window characters to identify the work. Rank common
-dictionary words below specific names and nouns. Omit articles and fillers (`the`, `a`, `an`, `to`, `for`, `of`) unless
-the whole title already fits within the visible prefix budget. Use familiar abbreviations, clear symbols, and immediately
-unambiguous emoji (`PR`, `CI`, `Auth`, `WS`, `→`, `&`, `🔒`, `🐛`, `📦`, `🚀`) when they add more useful signal. These are
-human UI labels only; structured ADE labels and records remain authoritative.
+This same policy governs automatic renamers (`ade-window-name`, `ade_ws_autoname.py`, `ade-tidy`, `ade-self-session`,
+and `ade-lead-of`), worker-launch titles, and an agent choosing its own tab or window title. Keep the required
+LEAD/WORKER/OTHER structure; put the task's most distinctive subject or entity first in the available task-title text
+(for example, `Hermes move`, not `Move to Hermes`). Aim for the first ~18 tab characters and ~21 window characters to
+identify the work. Rank common dictionary words below specific names and nouns. Omit articles and fillers (`the`, `a`,
+`an`, `to`, `for`, `of`) unless the whole title already fits within the visible prefix budget. Use familiar
+abbreviations, clear symbols, and immediately unambiguous emoji (`PR`, `CI`, `Auth`, `WS`, `→`, `&`, `🔒`, `🐛`, `📦`,
+`🚀`) when they add more useful signal. These are human UI labels only; structured ADE labels and records remain
+authoritative.
+
+- **Lead tabs always start with `LEAD`:** A lead's Paseo agent name (its tab title) MUST always start with the
+  standalone uppercase word `LEAD`, for example `LEAD djbclark-ade (<short current work>)` or `LEAD djbclark-ade`
+  (`bin/ade_ws_names.py` `lead_tab_name` / `has_lead_prefix`, enforced by `bin/ade-self-session`, `bin/ade-lead-of`,
+  and reported/fixed with `--apply` by `bin/ade-tidy`). **Workers must never get the `LEAD` prefix** — worker tabs stay
+  `worker <topic> [wt: <worktree>]` (and `other <topic>` in OTHER boxes), even for interactive workers placed in a
+  `LEAD` window. Standing watchers keep `WATCH all (<function>)`.
+- **Pin `LEAD` windows to the top:** Every active Paseo window whose display name contains the standalone word `LEAD`
+  (`has_lead_word`) is pinned to the top of the Paseo sidebar (`paseo workspace pin`, `pinnedAt` set) via
+  `plugins/ade-window-name` (`bin/ade_ws_autoname.py`), `bin/ade-worker-run rename-lead`, `bin/ade-tidy`, and
+  `bin/ade-pin-workspaces sync-lead` (run on the 15-minute `bin/ade-pin-sweep` schedule). When `LEAD` leaves a
+  tracked window's name, `sync-lead` / `ade-tidy --apply` unpins it (recorded in
+  `~/.local/state/djbclark-ade/lead-pins.json` so `WATCH all` and manually pinned non-LEAD windows are never unpinned,
+  and `ade-pin-workspaces pin` does not re-pin a window after `LEAD` leaves its name).
 
 ## Display names are UI labels only, never metadata (operator ruling, 2026-11-25)
 
@@ -250,6 +265,32 @@ Lookup works without a mirror or NATS configuration and writes no history.
 on Fork Build 9. An unknown subcommand or daemon capability refusal selects
 the existing Electron fallback. `ADE_PASEO_PIN_BACKEND=cli|shim` selects a
 backend explicitly. `--check` also previews eligible changes.
+
+`bin/ade-pin-workspaces sync-lead [--check | --dry-run] [--all-hosts]` pins
+every active window whose name contains the word `LEAD`, tracks those pins in
+`~/.local/state/djbclark-ade/lead-pins.json` (`ADE_LEAD_PINS_STATE`), and
+unpins any tracked window once `LEAD` leaves its name (skipping `WATCH all`
+and home watcher workspaces). `--all-hosts` covers every reachable registered
+Paseo host and reports unreachable hosts without failing.
+
+`bin/ade-tidy sweep-empty [--dry-run | --apply] [--json] [--local-only] [--workspace WKS]`
+opportunistically archives empty workspaces (no unarchived agents, no open
+terminals, no pending permission or question cards) across every reachable
+Paseo host (reporting unreachable hosts without failing) and writes one JSON
+audit line per archive attempt to
+`~/.local/state/djbclark-ade/empty-workspace-archives.jsonl`
+(`ADE_EMPTY_ARCHIVE_LOG`). `local_checkout`/`directory` workspaces preserve
+their files on disk; local managed `worktree` workspaces are archived only when
+the branch/HEAD is merged or pushed, the tree has no staged/unstaged/untracked
+changes and no non-regenerable ignored files, and no active claim holds the
+path (remote managed worktrees are left alone fail-closed). LEAD workspaces,
+pinned workspaces, standing watchers, and workspaces in the middle of a
+self-handoff are never archived. `bin/ade-pin-sweep` runs both `sync-lead` and
+`ade-tidy sweep-empty --apply` on its existing 15-minute schedule. In addition,
+when the last agent in a workspace is archived via `bin/ade-request-archive sweep --apply`
+or `bin/ade-tidy --apply` (`archive-agent` / `idle-hibernate`), the archive path
+immediately runs the same live-rechecked guard helper (`bin/ade_empty_workspace.py`)
+and archives the now-empty workspace on the spot with the same audit log.
 
 Fork Build 9 protects user titles. ADE's window naming hook also treats a
 `title_locked` reply as settled. Self-handoff uses `--force-user-title` for the final `RETIRED `

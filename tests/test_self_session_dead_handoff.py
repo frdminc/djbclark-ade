@@ -171,7 +171,7 @@ def test_reconcile_marks_archived_unacknowledged_successor_and_restores_title(se
     assert new_rec["token"] != record["token"]
     assert new_rec["head"] == NEW_HEAD
     assert new_rec["identity"]["labels"]["ade.role"] == "keeper"
-    assert new_rec["identity"]["title"] == "Dann VPS 9 (keeper)"
+    assert new_rec["identity"]["title"] == "LEAD Dann VPS 9 (keeper)"
     assert new_rec["reason"] == "context pressure"
     assert len(new_rec["abandoned_attempts"]) == 1
     assert new_rec["abandoned_attempts"][0]["successor"] == SUCC

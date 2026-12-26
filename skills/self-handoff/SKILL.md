@@ -297,14 +297,17 @@ already pushed. Name an upstream remote you left unpushed.
 ## Step 8 — Name the session
 
 Last step, after the report, on Paseo only: give this agent a title derived from this session's work
-(not "handoff"), unless the operator named it by hand:
+(not "handoff"), unless the operator named it by hand. For a lead session, the tab title MUST start
+with the word `LEAD` (for example `LEAD <repo> (<short current work>)`; workers never get the `LEAD`
+prefix, and standing watchers keep `WATCH all (<function>)`):
 
 ```bash
-paseo agent update "$PASEO_AGENT_ID" --name "<short title>"
+paseo agent update "$PASEO_AGENT_ID" --name "LEAD <repo> (<short current work>)"
 ```
 
-Keep the title short and identifiable (`docs/workspace-layout.md`, Naming item 3); the successor keeps
-this title by default (`docs/self-session.md` C-id). Outside Paseo, or with no `$PASEO_AGENT_ID`,
+Keep the title short and identifiable (`docs/workspace-layout.md`, Naming item 3 and Shared title
+policy); the successor keeps this title by default and `bin/ade-self-session` ensures lead successor
+tabs start with `LEAD ` (`docs/self-session.md` C-id). Outside Paseo, or with no `$PASEO_AGENT_ID`,
 skip it silently. Add its one-line result to the report.
 
 ## Step 9 — Start and verify your successor
