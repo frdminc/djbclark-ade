@@ -1,0 +1,3 @@
+### Fixed
+- Hardened `bin/ade_nightly_learning.py` path coercion, lockfile opening, atomic writes, and JSON reads to reject symlinks, non-regular files, oversized payloads (> 1 MiB), invalid UTF-8, duplicate JSON keys, non-finite numbers, invalid/empty/control-char/bytes/tilde paths (including `HOME=""` and unexpanded `~user`), and to enforce `0o600` modes with guarded descriptor cleanup (#1768).
+- Updated `bin/ade_nightly_learning.py` `classify()` to reject DEL (`0x7F`) and C1 (`0x80`–`0x9F`) control characters, switched CLI path arguments from `Path` to `str` so empty strings cannot resolve to `.`, disabled `allow_nan` on CLI JSON output, and mapped `KeyboardInterrupt` to exit code `130` (#1768).
