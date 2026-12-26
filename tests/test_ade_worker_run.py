@@ -5106,3 +5106,77 @@ def test_remediation_reserve_command_uses_shlex_quoting(tmp_path, monkeypatch):
     argv = _sh.split(cmd_str)
     assert argv[1:7] == ["reserve", "--kinds", "frontier", "--pool", "codex", "--holder"]
     assert argv[7] == LEAD and "--repo" in argv and "my-repo" in argv
+
+
+# --- Carried 56: blocked acknowledged predecessor refusal reason for completed predecessors ---
+
+GRANDPRED = "00000000-aaaa-4aaa-8aaa-aaaaaaaaaaa0"
+
+
+def test_direct_blocked_acknowledged_predecessor_keeps_exact_refusal_wording(env):
+    acked_window(env, {"Archived": False, "Status": "running"})
+    ack_handoff(PRED1, LEAD)
+    r = archive(env)
+    assert r.returncode == 1
+    assert (f"; its acknowledged handoff to {LEAD} is not followed because "
+            "it is not archived and its status is 'running'") in r.stderr
+
+
+def test_completed_predecessor_of_blocked_acknowledged_predecessor_explains_reason(env):
+    env.data["workspaces"] = [{"workspaceId": "wks_win1", "name": WIN, "cwd": "/repo"}]
+    env.data["inspect_agents"] = {PRED1: {"Archived": False, "Status": "running"}}
+    own(GRANDPRED, "wks_win1")
+    handoff(GRANDPRED, PRED1)  # completed handoff into PRED1
+    ack_handoff(PRED1, LEAD)   # fresh acknowledged handoff from PRED1 to LEAD, blocked because running
+    r = archive(env)
+    assert r.returncode == 1
+    assert f"registered to lead {GRANDPRED}, not {LEAD}" in r.stderr
+    assert (f"; it belongs to predecessor {PRED1}'s completed chain, "
+            f"whose acknowledged handoff to {LEAD} is not followed because "
+            "it is not archived and its status is 'running'") in r.stderr
+
+
+def test_cyclic_lineage_on_blocked_predecessor_fails_closed_without_traceback(env, monkeypatch):
+    """A corrupt/cyclic lineage on a blocked predecessor is skipped in _blocked_adoption_reason so the refusal still fires cleanly."""
+    env.data["workspaces"] = [{"workspaceId": "wks_win1", "name": WIN, "cwd": "/repo"}]
+    env.data["inspect_agents"] = {PRED1: {"Archived": False, "Status": "running"}}
+    env.flush()
+    own(GRANDPRED, "wks_win1")
+    ack_handoff(PRED1, LEAD)
+
+    mod = load_script(monkeypatch)
+    orig_lineage = mod.succ.lineage
+    raised_for = []
+
+    def fake_lineage(agent_id, *args, **kwargs):
+        if agent_id == PRED1:
+            raised_for.append(agent_id)
+            raise mod.succ.SuccessionError("lead succession reaches predicate again: the ledger is cyclic")
+        return orig_lineage(agent_id, *args, **kwargs)
+
+    monkeypatch.setattr(mod.succ, "lineage", fake_lineage)
+    assert mod._blocked_adoption_reason(LEAD, GRANDPRED) is None
+    assert raised_for == [PRED1]
+    with pytest.raises(mod.Refused) as exc:
+        mod.find_window(LEAD, "repo", "Wave 7", cwd="/repo")
+    msg = str(exc.value)
+    assert f"registered to lead {GRANDPRED}, not {LEAD}" in msg
+    assert "SuccessionError" not in msg and "completed chain" not in msg and "acknowledged handoff" not in msg
+    with pytest.raises(mod.Refused) as exc_clw:
+        mod.check_lead_window(LEAD, {"workspaceId": "wks_win1", "name": WIN}, "rename-lead")
+    assert f"registered to another lead {GRANDPRED}" in str(exc_clw.value)
+    assert "completed chain" not in str(exc_clw.value) and "acknowledged handoff" not in str(exc_clw.value)
+
+
+def test_unrelated_other_lead_produces_no_adoption_note(env):
+    env.data["workspaces"] = [{"workspaceId": "wks_win1", "name": WIN, "cwd": "/repo"}]
+    env.data["inspect_agents"] = {PRED1: {"Archived": False, "Status": "running"}}
+    own(OTHER_LEAD, "wks_win1")
+    handoff(GRANDPRED, PRED1)
+    ack_handoff(PRED1, LEAD)
+    r = archive(env)
+    assert r.returncode == 1
+    assert f"registered to lead {OTHER_LEAD}, not {LEAD}" in r.stderr
+    assert "acknowledged handoff" not in r.stderr and "completed chain" not in r.stderr
+
+
