@@ -1,0 +1,2 @@
+### Added
+- `docs/research-high-volume-agentic-engineering.md`: researched Lauren Tan's AI Engineer Code Summit 2026 talk (*All Code Is Slop (Except Mine)*, SpaceXSI) and eight comparable 2026 high-volume agentic engineering write-ups, labeled each talk claim by evidence type, mapped 14 ranked practices (`adopt`/`pilot`/`skip`) onto `djbclark-ade`'s one-operator, many-agent workflow, listed open operator questions, and recorded opened vs. failed URLs (Carried #121) (#1699).
