@@ -1186,3 +1186,17 @@ upstream = "https://github.com/getpaseo/paseo/pull/14538"
 trial_required = false
 order = 155
 notes = "2026-12-22, observed on Fork 13 after a router/WAN restart: 21 queued messages stranded for hours. Regression test fails unpatched with zero terminal events and passes with one turn_failed; full acp-agent.test.ts 178/178, server typecheck, and lint pass. Related issue https://github.com/getpaseo/paseo/issues/14533. Head 0a58a61a0 was BLOCKed by adversary review (a subscriber could start a turn during close); f7e33ef86 marks the session closed first and tests that case."
+
+[[pick]]
+id = "paseo-host-channel-sub-recover"
+component = "paseo"
+repo = "frdminc/paseo"
+pr = 52
+expected_head = "a2183b8b40d769dc94e1564a67f8ec8b53d2d3b8"
+intent = "restore tab subscriptions on a dropped connected-host channel instead of showing Subscription request/release failed, while excluding DAEMON_REQUEST_TIMEOUT and bounding unprogressed replay recovery"
+targets = ["desktop-build-16", "android-build-16"]
+status = "carried"
+upstream = "https://github.com/getpaseo/paseo/issues/14689"
+trial_required = false
+order = 156
+notes = "2026-12-24/26 Fork 16. Fork PR https://github.com/frdminc/paseo/pull/52 @ a2183b8b40d769dc94e1564a67f8ec8b53d2d3b8 (head 073fa0f64 had CodeRabbit Major + Cursor Bugbot Medium findings on DAEMON_REQUEST_TIMEOUT replay loops; a2183b8b4 excludes DAEMON_REQUEST_TIMEOUT, preserves reconnect backoff across unprogressed recovery, and caps unprogressed replay recovery with 4 passing tests, lint, and client typecheck). Upstream issue https://github.com/getpaseo/paseo/issues/14689 remains open; upstream PR deferred until PR #52 lands and is dogfooded."
