@@ -38,7 +38,8 @@ TOP_KEYS = frozenset({"$schema", "categories", "env", "extends", "globals", "ign
 OVERRIDE_KEYS = frozenset({"env", "excludeFiles", "files", "globals", "plugins", "rules"})
 OPTION_KEYS = frozenset({"denyWarnings", "maxWarnings", "reportUnusedDisableDirectives",
                          "respectEslintDisableDirectives", "typeAware", "typeCheck"})
-CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+CONTROL_LINE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+WORKFLOW_CMD_PREFIX = re.compile(r"^(\s*)::")
 OUTPUT_TAIL = 2000
 
 
@@ -47,9 +48,22 @@ def select(root: Path, tracked: Sequence[str]) -> list[str]:
     return [rel for rel in tracked if rel.endswith(SUFFIXES)]
 
 
-def _clean(text: str) -> str:
-    """Text from the repo or a tool for a terminal: control characters (an escape sequence) become `?`."""
-    return CONTROL.sub("?", text)
+def _clean_inline(text: str) -> str:
+    """Replace control characters (including CR, LF, and tab) and neutralize legacy `##[` workflow commands."""
+    return CONTROL_LINE.sub("?", text).replace("##[", "#?[")
+
+
+def _clean_line(text: str) -> str:
+    """Text from the repo or a tool for one output line: control chars, `##[`, and leading `::` commands."""
+    return WORKFLOW_CMD_PREFIX.sub(r"\1:?:", _clean_inline(text))
+
+
+def _clean_multiline(text: str) -> str:
+    """Multi-line tool output cleaned line by line (`_clean_line`), preserving only `\\n` line breaks."""
+    return "\n".join(_clean_line(line) for line in text.split("\n"))
+
+
+_clean = _clean_line
 
 
 def _strip_jsonc(text: str) -> str:
@@ -280,7 +294,7 @@ def _tool_version(program: str, name: str, root: Path) -> str | None:
     """`program --version`, or None (after saying so) when it does not answer."""
     probe = core.read_tool([program, "--version"], root)
     if probe.returncode != 0:
-        detail = _clean(probe.stderr.decode("utf-8", "replace").strip()[-OUTPUT_TAIL:])
+        detail = _clean_multiline(probe.stderr.decode("utf-8", "replace").strip()[-OUTPUT_TAIL:])
         print(f"ade-lint: js: `{name} --version` failed (exit {probe.returncode}), so {name} is not available\n"
               f"{detail}", file=sys.stderr, flush=True)
         return None
@@ -302,13 +316,18 @@ def _show(diagnostic: object) -> tuple[str, bool]:
     d = diagnostic if isinstance(diagnostic, dict) else {}
     labels = d.get("labels") if isinstance(d.get("labels"), list) else []
     span = labels[0].get("span", {}) if labels and isinstance(labels[0], dict) else {}
-    where = f"{d.get('filename', '?')}:{span.get('line', 0)}:{span.get('column', 0)}"
-    severity = str(d.get("severity", "error"))
-    code = f" {d['code']}" if d.get("code") else ""
-    line = f"{where}: {severity}{code}: {d.get('message', '')}"
+    filename = _clean_inline(str(d.get("filename", "?")))
+    if filename.lstrip().startswith("::"):
+        filename = f"./{filename}"
+    where = f"{filename}:{_clean_line(str(span.get('line', 0)))}:{_clean_line(str(span.get('column', 0)))}"
+    raw_severity = str(d.get("severity", "error"))
+    severity = _clean_line(raw_severity)
+    code = f" {_clean_line(str(d['code']))}" if d.get("code") else ""
+    message = _clean_line(str(d.get("message", "")))
+    line = f"{where}: {severity}{code}: {message}"
     if d.get("help"):
-        line += f" (help: {d['help']})"
-    return _clean(line), severity != "warning"
+        line += f" (help: {_clean_line(str(d['help']))})"
+    return _clean_line(line), raw_severity != "warning"
 
 
 def _oxlint(root: Path, oxlint: str, groups: dict[str | None, list[str]]) -> core.Checked:
@@ -324,7 +343,7 @@ def _oxlint(root: Path, oxlint: str, groups: dict[str | None, list[str]]) -> cor
             out = p.stdout.decode("utf-8", "replace")
             report = _report(out)
             if p.returncode not in (0, 1) or report is None:
-                detail = _clean((p.stderr.decode("utf-8", "replace") + out).strip()[-OUTPUT_TAIL:])
+                detail = _clean_multiline((p.stderr.decode("utf-8", "replace") + out).strip()[-OUTPUT_TAIL:])
                 print(f"ade-lint: js: oxlint could not check (exit {p.returncode})\n{detail}", file=sys.stderr,
                       flush=True)
                 return core.Checked(core.FAILED, None)
@@ -349,16 +368,16 @@ def _oxlint(root: Path, oxlint: str, groups: dict[str | None, list[str]]) -> cor
 def _node_check(root: Path, node: str, files: Sequence[str]) -> int:
     result = core.CLEAN
     for rel in files:
-        # Kept and shown through `_clean`: node quotes the offending source line, which may hold an escape sequence.
+        # Shown through `_clean_multiline`: node quotes the offending source line (escapes, workflow commands).
         p = core.read_tool([node, "--check", "--", core.file_argument(rel)], root)
         rc = p.returncode
         text = (p.stdout + p.stderr).decode("utf-8", "replace").strip()
         if text and rc != 0:
-            print(_clean(text[:OUTPUT_TAIL]), file=sys.stderr, flush=True)
+            print(_clean_multiline(text[:OUTPUT_TAIL]), file=sys.stderr, flush=True)
         if rc == 1:
             result = max(result, core.FINDINGS)
         elif rc != 0:
-            print(f"ade-lint: js: node could not check {_clean(rel)} (exit {rc})", file=sys.stderr, flush=True)
+            print(f"ade-lint: js: node could not check {_clean_line(rel)} (exit {rc})", file=sys.stderr, flush=True)
             result = max(result, core.FAILED)
     return result
 
