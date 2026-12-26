@@ -241,3 +241,489 @@ def test_model_pool_retains_shared_parent_window(inputs, unknown_parent, parent_
         assert not fable['routable']
     else:
         assert fable['conserve'] and len(fable['windows']) == 2
+
+
+_VALID_CONFIG_HEAD = """\
+max_age_seconds = 1500
+command_timeout_seconds = 60
+conserve_deficit_percent = 5
+surplus_min_percent = 20
+surplus_horizon_hours = 24
+"""
+
+
+def _write_config(path, extra='', timeout='60', horizon='24'):
+    text = (
+        f'max_age_seconds = 1500\n'
+        f'command_timeout_seconds = {timeout}\n'
+        f'conserve_deficit_percent = 5\n'
+        f'surplus_min_percent = 20\n'
+        f'surplus_horizon_hours = {horizon}\n'
+        f'{extra}\n'
+    )
+    path.write_text(text, encoding='utf-8')
+    return path
+
+
+def test_config_rejects_symlink_fifo_oversized_and_invalid_utf8(tmp_path, monkeypatch):
+    real = _write_config(tmp_path / 'real.toml', '[[pools]]\nprovider = "codex"\n')
+    link = tmp_path / 'link.toml'
+    link.symlink_to(real)
+    with pytest.raises(OSError):
+        qs.load_config(link)
+
+    fifo = tmp_path / 'cfg.fifo'
+    import os
+    os.mkfifo(fifo)
+    with pytest.raises(ValueError):
+        qs.load_config(fifo)
+
+    monkeypatch.setattr(qs, 'MAX_CONFIG_BYTES', 32)
+    with pytest.raises(ValueError):
+        qs.load_config(real)
+    monkeypatch.undo()
+
+    bad_utf8 = tmp_path / 'bad.toml'
+    bad_utf8.write_bytes(b'\xff\xfe')
+    with pytest.raises(ValueError):
+        qs.load_config(bad_utf8)
+
+    bad_toml = tmp_path / 'broken.toml'
+    bad_toml.write_text('max_age_seconds = [unclosed', encoding='utf-8')
+    with pytest.raises(ValueError):
+        qs.load_config(bad_toml)
+
+    def boom(_text):
+        raise RecursionError('deep')
+
+    monkeypatch.setattr(qs.tomllib, 'loads', boom)
+    with pytest.raises(ValueError):
+        qs.load_config(real)
+
+
+def test_json_file_rejects_symlink_fifo_oversized_and_invalid_utf8(tmp_path, inputs, monkeypatch):
+    real = tmp_path / 'real.json'
+    real.write_text('{"available": []}', encoding='utf-8')
+    link = tmp_path / 'link.json'
+    link.symlink_to(real)
+    assert qs.collect(link, ['aiuse', '--available', '--json'], inputs[2]) is None
+
+    fifo = tmp_path / 'data.fifo'
+    import os
+    os.mkfifo(fifo)
+    assert qs.collect(fifo, ['aiuse', '--available', '--json'], inputs[2]) is None
+
+    monkeypatch.setattr(qs, 'MAX_JSON_BYTES', 8)
+    assert qs.collect(real, ['aiuse', '--available', '--json'], inputs[2]) is None
+    monkeypatch.undo()
+
+    bad_utf8 = tmp_path / 'bad.json'
+    bad_utf8.write_bytes(b'\xff\xfe')
+    assert qs.collect(bad_utf8, ['aiuse', '--available', '--json'], inputs[2]) is None
+
+
+@pytest.mark.parametrize('payload', [
+    '{"a": NaN}',
+    '{"a": Infinity}',
+    '{"a": -Infinity}',
+    '{"a": 1e999}',
+    '{"a": -1e999}',
+    '{"a": 1, "a": 2}',
+])
+def test_strict_json_rejects_nonfinite_and_duplicate_keys(tmp_path, inputs, monkeypatch, payload):
+    data_path = tmp_path / 'bad.json'
+    data_path.write_text(payload, encoding='utf-8')
+    assert qs.collect(data_path, ['aiuse', '--available', '--json'], inputs[2]) is None
+
+    class FakeProc:
+        returncode = 0
+        stdout = payload
+        stderr = 'secret-stderr'
+
+    monkeypatch.setattr(qs.subprocess, 'run', lambda *args, **kwargs: FakeProc())
+    assert qs.collect(None, ['aiuse', '--available', '--json'], inputs[2]) is None
+
+
+def test_strict_json_catches_recursion_error(tmp_path, inputs, monkeypatch):
+    data_path = tmp_path / 'ok.json'
+    data_path.write_text('{}', encoding='utf-8')
+
+    def boom(*args, **kwargs):
+        raise RecursionError('too deep')
+
+    monkeypatch.setattr(qs.json, 'loads', boom)
+    assert qs.collect(data_path, ['aiuse', '--available', '--json'], inputs[2]) is None
+    with pytest.raises(ValueError):
+        qs._loads_strict_json('{}')
+
+
+def test_command_timeout_seconds_cap(tmp_path, inputs, monkeypatch):
+    cfg_path = _write_config(tmp_path / 'huge-timeout.toml', '[[pools]]\nprovider = "codex"\n', timeout='1e20')
+    with pytest.raises(ValueError):
+        qs.load_config(cfg_path)
+
+    horizon_path = _write_config(tmp_path / 'huge-horizon.toml', '[[pools]]\nprovider = "codex"\n', horizon='1e308')
+    with pytest.raises(ValueError):
+        qs.load_config(horizon_path)
+
+    bool_path = _write_config(tmp_path / 'bool-timeout.toml', '[[pools]]\nprovider = "codex"\n', timeout='true')
+    with pytest.raises(ValueError):
+        qs.load_config(bool_path)
+
+    called = False
+
+    def fail_if_called(*args, **kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError('subprocess.run should not be called')
+
+    inputs[2]['command_timeout_seconds'] = 1e20
+    monkeypatch.setattr(qs.subprocess, 'run', fail_if_called)
+    assert qs.collect(None, ['aiuse', '--available', '--json'], inputs[2]) is None
+    assert not called
+
+
+@pytest.mark.parametrize('returncode', [True, False, 0.0, '0', None])
+def test_subprocess_rejects_non_int_and_bool_returncode(inputs, monkeypatch, returncode):
+    captured = {}
+
+    class FakeProc:
+        stdout = '{"available": []}'
+        stderr = 'do-not-leak'
+
+    proc = FakeProc()
+    proc.returncode = returncode
+
+    def fake_run(argv, **kwargs):
+        captured.update(kwargs)
+        return proc
+
+    monkeypatch.setattr(qs.subprocess, 'run', fake_run)
+    assert qs.collect(None, ['aiuse', '--available', '--json'], inputs[2]) is None
+    assert captured['stdin'] is subprocess.DEVNULL
+    assert captured['encoding'] == 'utf-8'
+    assert captured['errors'] == 'replace'
+    assert captured['check'] is False
+
+
+@pytest.mark.parametrize('exc_cls', [OSError, ValueError, OverflowError, subprocess.SubprocessError, RecursionError])
+def test_subprocess_exceptions_fail_closed(inputs, monkeypatch, exc_cls):
+    def boom(*args, **kwargs):
+        if exc_cls is subprocess.SubprocessError:
+            raise subprocess.SubprocessError('boom')
+        raise exc_cls('boom')
+
+    monkeypatch.setattr(qs.subprocess, 'run', boom)
+    assert qs.collect(None, ['aiuse', '--available', '--json'], inputs[2]) is None
+
+
+def test_embedded_nul_and_control_chars_in_argv_and_cli_paths(inputs, monkeypatch, capsys):
+    called = False
+
+    def fake_run(*args, **kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError('should not execute')
+
+    monkeypatch.setattr(qs.subprocess, 'run', fake_run)
+    assert qs.collect(None, ['aiuse', 'bad\x00arg'], inputs[2]) is None
+    assert qs.collect(None, [], inputs[2]) is None
+    assert qs.collect(None, ['aiuse', 123], inputs[2]) is None
+    assert not called
+
+    for flag in ('--config', '--aiuse-json', '--paseo-json'):
+        rc = qs.main([flag, 'bad\x00path', '--wave-start', START.isoformat(), '--now', NOW.isoformat()])
+        assert rc == 2
+        err = capsys.readouterr().err
+        assert 'bad\x00path' not in err
+        rc_ctrl = qs.main([flag, 'bad\npath', '--wave-start', START.isoformat(), '--now', NOW.isoformat()])
+        assert rc_ctrl == 2
+
+
+def test_stamp_validation_and_overflow_safety(monkeypatch):
+    assert qs.stamp(None) is None
+    assert qs.stamp(123) is None
+    assert qs.stamp('') is None
+    assert qs.stamp('2026-11-12T12:00:00Z\n') is None
+    assert qs.stamp('2026-11-12T12:00:00\x00Z') is None
+    assert qs.stamp('2026-11-12T12:00:00+' + '0' * 130) is None
+    assert qs.stamp('0001-01-01T00:00:00+14:00') is None
+
+    plus_two = qs.stamp('2026-11-12T12:05:00+02:00')
+    assert plus_two is not None and plus_two.isoformat() == '2026-11-12T12:05:00+02:00'
+
+    class BadTz:
+        def utcoffset(self, dt):
+            return None
+
+    class OverflowTz:
+        def utcoffset(self, dt):
+            raise OverflowError('boom')
+
+    class BadAstimezone:
+        tzinfo = type('FakeTz', (), {'utcoffset': lambda self, dt: 0})()
+
+        def astimezone(self, tz):
+            raise OverflowError('boom')
+
+    for fake_dt in (
+        type('DtNoneOffset', (), {'tzinfo': BadTz()})(),
+        type('DtOverflowOffset', (), {'tzinfo': OverflowTz()})(),
+        BadAstimezone(),
+    ):
+        monkeypatch.setattr(qs, 'datetime', type('FakeClock', (), {'fromisoformat': staticmethod(lambda _s, d=fake_dt: d)}))
+        assert qs.stamp('2026-11-12T12:05:00Z') is None
+
+
+def test_fresh_and_paseo_caps_handle_overflow_and_bad_source_id(inputs):
+    class OverflowNow:
+        def __sub__(self, other):
+            raise OverflowError('boom')
+
+        def __ge__(self, other):
+            raise OverflowError('boom')
+
+        def __le__(self, other):
+            raise OverflowError('boom')
+
+    assert not qs.fresh('2026-11-12T12:00:00Z', OverflowNow(), inputs[2])
+    inputs[1][0]['sourceId'] = ['codex']
+    assert qs.paseo_caps(inputs[1], 'codex', NOW, inputs[2]) == []
+    inputs[1][0]['sourceId'] = 'codex'
+    assert qs.paseo_caps(inputs[1], 'codex', OverflowNow(), inputs[2]) == []
+    assert qs.paseo_caps(inputs[1], '', NOW, inputs[2]) == []
+
+
+@pytest.mark.parametrize('bad_family', [['bad'], {'k': 'v'}, 123])
+def test_unhashable_pool_family_handled_safely(inputs, bad_family):
+    row = inputs[0]['available'][0]
+    row['pool_family'] = bad_family
+    result = qs.evaluate(inputs[0], inputs[1], NOW, START, inputs[2])
+    codex = next(p for p in result['pools'] if p['pool'] == 'codex/default')
+    assert codex['routable']
+
+    row['pool_family'] = 'default'
+    row['windows'][0]['pool_family'] = bad_family
+    res_win = qs.evaluate(inputs[0], inputs[1], NOW, START, inputs[2])
+    codex_win = next(p for p in res_win['pools'] if p['pool'] == 'codex/default')
+    assert not codex_win['routable'] and codex_win['reason'] == 'unknown_window'
+
+
+def test_projected_overflow_stays_finite_for_strict_json(inputs):
+    row = inputs[0]['available'][0]
+    row['windows'][0]['pace_ratio'] = 1e307
+    output = qs.evaluate(inputs[0], inputs[1], NOW, START, inputs[2])
+    encoded = json.dumps(output, allow_nan=False)
+    decoded = json.loads(encoded)
+    codex = next(p for p in decoded['pools'] if p['pool'] == 'codex/default')
+    assert codex['routable']
+    assert not codex['surplus']
+    assert codex['reason'] == 'pace_unavailable_or_early'
+    assert codex['windows'][0]['projected_remaining_percent'] is None
+
+
+@pytest.mark.parametrize('pools_toml', [
+    'pools = ["codex"]',
+    '[[pools]]\nfamily = "gemini"',
+    '[[pools]]\nprovider = ""',
+    '[[pools]]\nprovider = "   "',
+    '[[pools]]\nprovider = "codex\\n"',
+    '[[pools]]\nprovider = "codex\\u0000"',
+    '[[pools]]\nprovider = "codex"\nfamily = 123',
+    '[[pools]]\nprovider = "codex"\nfamily = "bad\\t"',
+    '[[pools]]\nprovider = "codex"\npaseo_source = 123',
+    '[[pools]]\nprovider = "codex"\npaseo_source = "bad\\u007f"',
+])
+def test_load_config_rejects_invalid_pools_entries(tmp_path, pools_toml):
+    cfg_path = tmp_path / 'invalid-pools.toml'
+    cfg_path.write_text(f'{_VALID_CONFIG_HEAD}{pools_toml}\n', encoding='utf-8')
+    with pytest.raises(ValueError):
+        qs.load_config(cfg_path)
+
+
+def test_cli_keyboard_interrupt_returns_130(monkeypatch):
+    def interrupt(_path):
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(qs, 'load_config', interrupt)
+    assert qs.main(['--wave-start', START.isoformat(), '--now', NOW.isoformat()]) == 130
+
+
+def test_huge_ints_fail_closed_without_overflow_error(tmp_path, inputs, monkeypatch, capsys):
+    assert qs.number(10**400) is None
+    assert qs.number(-10**400) is None
+    assert qs.number(10**400, 100) is None
+
+    huge_toml = '1' + '0' * 349
+    for field in ('max_age_seconds', 'command_timeout_seconds'):
+        cfg_text = (
+            f'max_age_seconds = {huge_toml if field == "max_age_seconds" else 1500}\n'
+            f'command_timeout_seconds = {huge_toml if field == "command_timeout_seconds" else 60}\n'
+            'conserve_deficit_percent = 5\n'
+            'surplus_min_percent = 20\n'
+            'surplus_horizon_hours = 24\n'
+            '[[pools]]\nprovider = "codex"\n'
+        )
+        cfg_path = tmp_path / f'huge-{field}.toml'
+        cfg_path.write_text(cfg_text, encoding='utf-8')
+        with pytest.raises(ValueError):
+            qs.load_config(cfg_path)
+        rc = qs.main([
+            '--config', str(cfg_path),
+            '--wave-start', START.isoformat(),
+            '--now', NOW.isoformat(),
+        ])
+        assert rc == 2
+        capsys.readouterr()
+
+    huge_int = int(huge_toml)
+    for field in ('headroom_percent', 'remaining_percent', 'window_minutes', 'pace_ratio'):
+        aiuse = copy.deepcopy(inputs[0])
+        if field == 'headroom_percent':
+            aiuse['available'][0][field] = huge_int
+        else:
+            aiuse['available'][0]['windows'][0][field] = huge_int
+        aiuse_path = tmp_path / f'huge-aiuse-{field}.json'
+        aiuse_path.write_text(json.dumps(aiuse), encoding='utf-8')
+        paseo_path = tmp_path / 'paseo-ok.json'
+        paseo_path.write_text(json.dumps(inputs[1]), encoding='utf-8')
+        rc = qs.main([
+            '--aiuse-json', str(aiuse_path),
+            '--paseo-json', str(paseo_path),
+            '--wave-start', START.isoformat(),
+            '--now', NOW.isoformat(),
+        ])
+        assert rc == 0
+        payload = json.loads(capsys.readouterr().out)
+        codex = next(p for p in payload['pools'] if p['pool'] == 'codex/default')
+        if field in ('headroom_percent', 'remaining_percent'):
+            assert not codex['routable']
+        else:
+            assert codex['routable'] and not codex['surplus'] and not codex['conserve']
+            assert codex['reason'] == 'pace_unavailable_or_early'
+
+    for field in ('remainingPct', 'usedPct'):
+        paseo = copy.deepcopy(inputs[1])
+        win = paseo[0]['report']['windows'][0]
+        win.pop('remainingPct', None)
+        win.pop('usedPct', None)
+        win[field] = huge_int
+        aiuse_path = tmp_path / 'aiuse-ok.json'
+        aiuse_path.write_text(json.dumps(inputs[0]), encoding='utf-8')
+        paseo_path = tmp_path / f'huge-paseo-{field}.json'
+        paseo_path.write_text(json.dumps(paseo), encoding='utf-8')
+        rc = qs.main([
+            '--aiuse-json', str(aiuse_path),
+            '--paseo-json', str(paseo_path),
+            '--wave-start', START.isoformat(),
+            '--now', NOW.isoformat(),
+        ])
+        assert rc == 0
+        payload = json.loads(capsys.readouterr().out)
+        codex = next(p for p in payload['pools'] if p['pool'] == 'codex/default')
+        assert codex['remaining_percent'] == 40
+
+    def overflow(_path):
+        raise OverflowError('boom')
+
+    monkeypatch.setattr(qs, 'load_config', overflow)
+    assert qs.main(['--wave-start', START.isoformat(), '--now', NOW.isoformat()]) == 2
+    assert 'OverflowError' in capsys.readouterr().err
+
+
+@pytest.mark.parametrize('bad_char', ['\x85', '\u202e', '\u2028', '\u2029'])
+def test_has_control_chars_rejects_unicode_controls_and_separators(tmp_path, bad_char):
+    assert qs._has_control_chars(bad_char)
+    with pytest.raises(ValueError):
+        qs._validate_cli_path(f'a{bad_char}b')
+    assert qs.stamp(f'2026-11-12T12:00:00Z{bad_char}') is None
+    cfg_path = tmp_path / 'ctrl.toml'
+    cfg_path.write_text(
+        f'{_VALID_CONFIG_HEAD}[[pools]]\nprovider = "codex{bad_char}"\n',
+        encoding='utf-8',
+    )
+    with pytest.raises(ValueError):
+        qs.load_config(cfg_path)
+
+
+def test_collect_checks_utf8_byte_length_and_rejects_leading_hyphen_argv0(inputs, monkeypatch):
+    class FakeProc:
+        returncode = 0
+        stdout = '{"a":"éé"}'  # 10 chars, 12 UTF-8 bytes
+        stderr = ''
+
+    monkeypatch.setattr(qs, 'MAX_JSON_BYTES', 10)
+    monkeypatch.setattr(qs.subprocess, 'run', lambda *args, **kwargs: FakeProc())
+    assert qs.collect(None, ['aiuse', '--available', '--json'], inputs[2]) is None
+
+    FakeProc.stdout = '{"a":"xy"}'  # 10 chars, 10 UTF-8 bytes
+    assert qs.collect(None, ['aiuse', '--available', '--json'], inputs[2]) == {'a': 'xy'}
+
+    called = False
+
+    def fail_if_called(*args, **kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError('subprocess.run should not be called')
+
+    monkeypatch.setattr(qs.subprocess, 'run', fail_if_called)
+    assert qs.collect(None, ['-aiuse', '--available'], inputs[2]) is None
+    assert not called
+
+
+def test_read_regular_bytes_validates_inputs_and_guards_close(tmp_path, monkeypatch):
+    with pytest.raises(ValueError):
+        qs._read_regular_bytes(None, 10)
+
+    sample = tmp_path / 'sample.txt'
+    sample.write_bytes(b'hello')
+
+    real_os = qs.os
+    opened = False
+
+    class OpenTrackingOs:
+        def __getattr__(self, name):
+            return getattr(real_os, name)
+
+        def open(self, *args, **kwargs):
+            nonlocal opened
+            opened = True
+            return real_os.open(*args, **kwargs)
+
+    monkeypatch.setattr(qs, 'os', OpenTrackingOs())
+    with pytest.raises(ValueError):
+        qs._read_regular_bytes(sample, -1)
+    assert not opened
+    with pytest.raises(ValueError):
+        qs._read_regular_bytes(sample, True)
+    assert not opened
+
+    class CloseBoomOs:
+        def __getattr__(self, name):
+            return getattr(real_os, name)
+
+        def close(self, fd):
+            real_os.close(fd)
+            raise OSError('close boom')
+
+    monkeypatch.setattr(qs, 'os', CloseBoomOs())
+    assert qs._read_regular_bytes(sample, 10) == b'hello'
+
+    class FstatAndCloseBoomOs(CloseBoomOs):
+        def fstat(self, _fd):
+            raise RuntimeError('primary error')
+
+    monkeypatch.setattr(qs, 'os', FstatAndCloseBoomOs())
+    with pytest.raises(RuntimeError, match='primary error'):
+        qs._read_regular_bytes(sample, 10)
+
+
+def test_signal_nan_collected_at_is_strict_json_safe(inputs):
+    inputs[0]['available'][0]['collected_at'] = float('nan')
+    output = qs.evaluate(inputs[0], inputs[1], NOW, START, inputs[2])
+    encoded = json.dumps(output, allow_nan=False)
+    decoded = json.loads(encoded)
+    codex = next(p for p in decoded['pools'] if p['pool'] == 'codex/default')
+    assert codex['collected_at'] is None
+    assert not codex['routable']
+    assert codex['reason'] == 'stale_or_pre_wave_reading'
