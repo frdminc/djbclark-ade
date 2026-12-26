@@ -64,12 +64,11 @@ _WHITE_SPACE = frozenset("\t\n\v\f\r \x85\xa0\u1680\u2028\u2029\u202f\u205f\u300
 WRITE_TOOLS = {"Write", "Edit", "Bash"}             # each can create the report file (Edit with an empty old_string makes a missing file, adversary r2 LOW-2); NotebookEdit cannot
 MAX_DEF_BYTES = 65536                               # a definition is read up to this many bytes: its frontmatter is at the top
 MAX_DEF_FILES = 256                                 # and at most this many `*.md` files per agents dir
+MAX_FOOTER_BYTES = 256 * 1024                       # footer templates are read up to this many bytes (oversize fails closed)
 DEFAULT_LEAD = "main"
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _DEFAULT_FOOTER = _REPO_ROOT / "docs" / "dispatch-footer.md"
-_HOME_FOOTER = Path.home() / "src/djbclark-ade/docs/dispatch-footer.md"
 _DEFAULT_RO_FOOTER = _REPO_ROOT / "docs" / "dispatch-footer-readonly.md"
-_HOME_RO_FOOTER = Path.home() / "src/djbclark-ade/docs/dispatch-footer-readonly.md"
 RO_MARK = "Delivery contract (read-only"
 RO_FOOTER_HEADING = re.compile(r"(?m)^ {0,3}#{1,6}[ \t]+" + re.escape(RO_MARK))
 _END = r"(?!\w|\.(?:done|inbox|replies)\b)"      # not the middle of `X-report.md.done`
@@ -218,7 +217,13 @@ def named_report(prompt):
                      or _uniq([x for x in REPORT_IN_PROMPT.findall(prompt) if x not in theirs]))
     if len(paths) != 1:
         return None
-    return None if Path(paths[0] + ".done").exists() else paths[0]
+    try:
+        os.stat(paths[0] + ".done")
+        return None
+    except (FileNotFoundError, NotADirectoryError):
+        return paths[0]
+    except (OSError, ValueError):
+        return None
 
 
 def report_path(data, tool_input):
@@ -268,8 +273,14 @@ def log_relaunch(data, tool_input, path, why):
         d = Path(os.environ.get("AGENT_FOOTER_REPORT_DIR") or Path.home() / ".local/state/agent-reports") / session
         d.mkdir(parents=True, exist_ok=True)
         entry = {"report": path, "why": why, "description": str(tool_input.get("description") or "")}
-        with open(d / "relaunch.log", "a") as f:
-            f.write(json.dumps(entry) + "\n")
+        fd = os.open(d / "relaunch.log", os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+        try:
+            f = os.fdopen(fd, "a", encoding="utf-8")
+        except BaseException:
+            os.close(fd)
+            raise
+        with f:
+            f.write(json.dumps(entry, ensure_ascii=True) + "\n")
     except Exception:  # noqa: BLE001
         pass
 
@@ -282,10 +293,20 @@ def agent_dirs(cwd):
     wins (project before user, as Claude Code resolves them)."""
     override = os.environ.get("AGENT_FOOTER_AGENT_DIRS")
     if override is not None:
-        return [Path(d) for d in override.split(os.pathsep) if d]
-    root = os.environ.get("CLAUDE_PROJECT_DIR") or cwd
+        return [Path(d) for d in override.split(os.pathsep) if d and "\x00" not in d]
+    proj = os.environ.get("CLAUDE_PROJECT_DIR")
+    if proj:
+        root = proj if "\x00" not in proj else None
+    elif isinstance(cwd, str) and cwd and "\x00" not in cwd:
+        root = cwd
+    else:
+        root = None
     dirs = [Path(root) / ".claude" / "agents"] if root else []
-    return dirs + [Path.home() / ".claude" / "agents"]
+    try:
+        dirs.append(Path.home() / ".claude" / "agents")
+    except (OSError, ValueError, RuntimeError):
+        pass
+    return dirs
 
 
 def _frontmatter(text):
@@ -416,22 +437,75 @@ def classify_type(subagent_type, cwd):
         return None, False
 
 
+def _read_regular_utf8(path, max_bytes=MAX_FOOTER_BYTES):
+    """Read a regular UTF-8 file up to max_bytes without blocking on FIFOs/devices; return None on error or oversize."""
+    if path is None:
+        return None
+    fd = None
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        chunks = []
+        total = 0
+        limit = max_bytes + 1
+        while total < limit:
+            chunk = os.read(fd, min(65536, limit - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > max_bytes:
+            return None
+        return b"".join(chunks).decode("utf-8")
+    except (OSError, UnicodeError, ValueError, RuntimeError):
+        return None
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _emit(payload):
+    """Write hook JSON output with ensure_ascii=True, ignoring broken pipe or stdout OSError."""
+    try:
+        sys.stdout.write(json.dumps(payload, ensure_ascii=True) + "\n")
+        sys.stdout.flush()
+    except OSError:  # includes BrokenPipeError
+        pass
+
+
 def footer_file():
-    override = os.environ.get("AGENT_FOOTER_FILE")
-    if override:
-        return Path(override)
-    if _DEFAULT_FOOTER.is_file():
-        return _DEFAULT_FOOTER
-    return _HOME_FOOTER
+    try:
+        override = os.environ.get("AGENT_FOOTER_FILE")
+        if override:
+            return Path(override)
+        if _DEFAULT_FOOTER.is_file():
+            return _DEFAULT_FOOTER
+        return Path.home() / "src/djbclark-ade/docs/dispatch-footer.md"
+    except (OSError, ValueError, RuntimeError):
+        return None
 
 
 def read_only_footer():
     """The filled docs/dispatch-footer-readonly.md (only `{lead}` is a placeholder), or None when it cannot be read."""
-    override = os.environ.get("AGENT_FOOTER_READONLY_FILE")
-    path = Path(override) if override else (_DEFAULT_RO_FOOTER if _DEFAULT_RO_FOOTER.is_file() else _HOME_RO_FOOTER)
     try:
-        text = path.read_text()
-    except OSError:
+        override = os.environ.get("AGENT_FOOTER_READONLY_FILE")
+        path = (
+            Path(override)
+            if override
+            else (
+                _DEFAULT_RO_FOOTER
+                if _DEFAULT_RO_FOOTER.is_file()
+                else Path.home() / "src/djbclark-ade/docs/dispatch-footer-readonly.md"
+            )
+        )
+    except (OSError, ValueError, RuntimeError):
+        return None
+    text = _read_regular_utf8(path)
+    if text is None:
         return None
     out = text.replace("{lead}", os.environ.get("AGENT_FOOTER_LEAD") or DEFAULT_LEAD).strip()
     return out if RO_MARK in out else None
@@ -455,9 +529,10 @@ def footer(report):
     if not check_report_name(report):
         return None
     path = footer_file()
-    try:
-        text = path.read_text()
-    except OSError:
+    if path is None:
+        return None
+    text = _read_regular_utf8(path)
+    if text is None:
         return None
     lead = os.environ.get("AGENT_FOOTER_LEAD") or DEFAULT_LEAD
     report_p = Path(report)
@@ -472,9 +547,13 @@ def footer(report):
 
 try:
     data = json.load(sys.stdin)
+    if not isinstance(data, dict):
+        sys.exit(0)
     if data.get("tool_name") not in ("Agent", "Task") or os.environ.get("AGENT_FOOTER_GATE_OFF"):
         sys.exit(0)
-    tool_input = data.get("tool_input") or {}
+    tool_input = data.get("tool_input")
+    if not isinstance(tool_input, dict):
+        sys.exit(0)
     subagent = str(tool_input.get("subagent_type") or "")
     if subagent in EXEMPT:
         sys.exit(0)
@@ -485,7 +564,7 @@ try:
     if read_only:          # no report file, no .done, no resume guard: the final message is the report
         result = read_only_result(resolved, prompt_text, tool_input)
         if result is not None:
-            print(json.dumps(result))
+            _emit(result)
         sys.exit(0)
     has_footer = bool(FOOTER_HEADING.search(_outside_pasted(prompt_text)))
     stale = unfinished_report(data, tool_input, has_footer)
@@ -493,34 +572,34 @@ try:
     if stale:
         why = relaunch_reason(prompt_text)
         if not why:
-            print(json.dumps({"hookSpecificOutput": {
+            _emit({"hookSpecificOutput": {
                 "hookEventName": "PreToolUse", "permissionDecision": "deny",
-                "permissionDecisionReason": RESUME_REASON.format(report=stale)}}))
+                "permissionDecisionReason": RESUME_REASON.format(report=stale)}})
             sys.exit(0)
         log_relaunch(data, tool_input, stale, why)
         note = f" Relaunch honoured and logged (Relaunch-reason: {why}); the earlier report {stale} will be overwritten."
     if has_footer:
         if note:
-            print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": note.strip()}}))
+            _emit({"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": note.strip()}})
         sys.exit(0)
     report = ""
     try:
         report = report_path(data, tool_input)
         text = footer(report)
-    except OSError:
+    except (OSError, ValueError, RuntimeError):
         text = None
     if text is None:
         word = refused_report_word(report) if report else None
         reason = (REFUSED_NAME_REASON.format(report=report, word=word, sibling=safe_report_sibling(report))
                   if word else DENY_REASON)
-        print(json.dumps({"hookSpecificOutput": {
-            "hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": reason}}))
+        _emit({"hookSpecificOutput": {
+            "hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": reason}})
         sys.exit(0)
     updated = dict(tool_input, prompt=str(tool_input.get("prompt") or "").rstrip() + "\n\n" + text + "\n")
-    print(json.dumps({"hookSpecificOutput": {
+    _emit({"hookSpecificOutput": {
         "hookEventName": "PreToolUse", "updatedInput": updated,
         "additionalContext": (
             f"agent_footer_gate appended the delivery footer to this sub-agent's prompt. Its report is {report} "
-            f"(done marker {report}.done): read that file, not the final message.{note}")}}))
+            f"(done marker {report}.done): read that file, not the final message.{note}")}})
 except Exception:  # noqa: BLE001 - a gate must never break the tool
     sys.exit(0)
