@@ -45,7 +45,7 @@ if action == "ls":
         if (home / "hide-daemon-pin").exists():
             identity.pop("pinned", None)
         rows.append(dict(id=pid, enabled=row["enabled"], path=row["path"],
-                         status="running" if row["enabled"] else "disabled",
+                         status=row.get("status", "running" if row["enabled"] else "disabled"),
                          installation={"identity": identity, "currentRevision": row.get("commit")}))
     print(json.dumps(rows))
     sys.exit()
@@ -71,7 +71,19 @@ if action == "install":
         sources["example"] = dict(kind="git", remote=args[-1].removeprefix("git:"))
         if "--pin" in args:
             sources["example"]["pinned"] = True
+    if (home / "install-leaves-failed").exists():
+        plugins["example"]["status"] = "failed"
 elif action == "remove":
+    if (home / "record-receipt-on-remove").exists():
+        base = os.environ.get("XDG_STATE_HOME", "").strip()
+        state_base = Path(base) if base and os.path.isabs(base) else Path.home() / ".local/state"
+        receipt_file = state_base / "djbclark-ade/paseo-plugins/receipt-vps-hub.reconcile.json"
+        captured = json.loads(receipt_file.read_text()) if receipt_file.exists() else {}
+        backup_dir = captured.get("settings_backups", {}).get(args[0])
+        (home / "receipt-during-remove.json").write_text(json.dumps({
+            "receipt": captured,
+            "backup_exists": bool(backup_dir and Path(backup_dir).is_dir()),
+        }))
     del plugins[args[0]]
     sources.pop(args[0], None)
     # Paseo's `plugin remove` deletes the plugin's saved settings too.
@@ -676,15 +688,19 @@ def test_failed_install_restores_settings_and_a_retry_keeps_them(fleet, private_
 
 
 def test_failed_restore_fails_closed_and_keeps_the_backup(fleet, private_tmp):
-    _, paseo_home, _, _ = fleet
+    home, paseo_home, _, _ = fleet
     seed_settings(fleet, {"accent": "host"})
     (paseo_home / "block-settings-restore").touch()
     code, receipt = run(fleet, "reconcile")
     assert code == 4
     row = example_row(receipt)
     assert row["action"] == "failed" and "settings restore failed" in row["detail"]
-    kept = [p for p in private_tmp.iterdir()]
+    assert list(private_tmp.iterdir()) == []
+    backup_root = home / ".local/state/djbclark-ade/paseo-plugins/settings-backup"
+    assert mode_of(backup_root) == 0o700
+    kept = list(backup_root.iterdir())
     assert len(kept) == 1 and f"backup kept at {kept[0]}" in row["detail"]
+    assert receipt["settings_backups"] == {"example": str(kept[0])}
     assert mode_of(kept[0]) == 0o700
     saved = json.loads((kept[0] / "example/presentation.json").read_text())
     assert saved["values"] == {"accent": "host"}
@@ -981,3 +997,299 @@ def test_disabled_plugin_gets_settings_only_after_it_is_enabled(fleet):
     assert ["enable", "example"] in calls_of(paseo_home)
     assert json.loads(path.read_text())["values"]["turnReferences"] is True
     assert receipt["restart_required"]
+
+
+# --- #1676 follow-ups -------------------------------------------------------------------------
+
+def test_install_exit_zero_leaving_plugin_failed_emits_loud_detail(fleet, private_tmp):
+    _, paseo_home, _, _ = fleet
+    declare(fleet)
+    path = seed_off(fleet)
+    (paseo_home / "install-leaves-failed").touch()
+    code, receipt = run(fleet, "reconcile")
+    row = example_row(receipt)
+    assert code == 1 and row["action"] == "migrated" and row["state"] == "errored"
+    assert row["actual"]["status"] == "error" and row["settings_state"] == "blocked_errored"
+    assert "plugin settings preserved" in row["detail"]
+    assert "WARNING:" in row["detail"] and "errored" in row["detail"]
+    assert "restored settings remain on disk" in row["detail"]
+    assert json.loads(path.read_text())["values"]["turnReferences"] is False
+    assert receipt["settings_backups"] == {}
+    assert list(private_tmp.iterdir()) == []
+
+
+def test_migration_records_durable_backup_before_remove_and_respects_xdg_state_home(
+    fleet, private_tmp, tmp_path,
+):
+    home, paseo_home, manifest, env = fleet
+    xdg = tmp_path / "xdg-state"
+    env["XDG_STATE_HOME"] = str(xdg)
+    seed_settings(fleet, {"accent": "host"})
+    (paseo_home / "record-receipt-on-remove").touch()
+    args = [
+        str(ROOT / "bin/ade-paseo-plugins"), "reconcile", "--manifest", str(manifest),
+        "--paseo-home", str(paseo_home), "--host", "vps-hub", "--json",
+    ]
+    result = subprocess.run(args, env=env, capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0
+    receipt = json.loads(result.stdout)
+    saved_receipt = xdg / "djbclark-ade/paseo-plugins/receipt-vps-hub.reconcile.json"
+    assert saved_receipt.read_text() == result.stdout
+    assert not (home / ".local/state").exists()
+    captured = json.loads((paseo_home / "receipt-during-remove.json").read_text())
+    assert captured["backup_exists"] is True
+    recorded = Path(captured["receipt"]["settings_backups"]["example"])
+    backup_root = xdg / "djbclark-ade/paseo-plugins/settings-backup"
+    assert recorded.parent == backup_root and mode_of(backup_root) == 0o700
+    assert list(backup_root.iterdir()) == []
+    assert list(private_tmp.iterdir()) == []
+    assert receipt["settings_backups"] == {}
+
+
+def test_symlinked_backup_dir_refused_before_remove(fleet, tmp_path, monkeypatch):
+    _, paseo_home, _, _ = fleet
+    xdg = tmp_path / "xdg-state"
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    paseo_state = xdg / "djbclark-ade/paseo-plugins"
+    paseo_state.mkdir(parents=True)
+    (paseo_state / "settings-backup").symlink_to(elsewhere)
+    monkeypatch.setenv("XDG_STATE_HOME", str(xdg))
+    seed_settings(fleet, {"accent": "host"})
+    with pytest.raises(ValueError, match="symlinked backup directory"):
+        ade_paseo_plugins.backup_settings(paseo_home, "example")
+    assert list(elsewhere.iterdir()) == []
+
+    # Broken symlink is also refused before remove runs.
+    (paseo_state / "settings-backup").unlink()
+    (paseo_state / "settings-backup").symlink_to(tmp_path / "missing-target")
+    with pytest.raises(ValueError, match="symlinked backup directory"):
+        ade_paseo_plugins.settings_backup_root()
+
+    # Symlinked parent directory is also refused.
+    (paseo_state / "settings-backup").unlink()
+    other_xdg = tmp_path / "xdg-sym"
+    (other_xdg / "djbclark-ade").mkdir(parents=True)
+    (other_xdg / "djbclark-ade/paseo-plugins").symlink_to(elsewhere)
+    monkeypatch.setenv("XDG_STATE_HOME", str(other_xdg))
+    with pytest.raises(ValueError, match="symlinked backup directory"):
+        ade_paseo_plugins.settings_backup_root()
+
+
+def test_failed_backup_receipt_write_prevents_remove(fleet, tmp_path, monkeypatch):
+    _, paseo_home, _, _ = fleet
+    xdg = tmp_path / "xdg-state"
+    monkeypatch.setenv("XDG_STATE_HOME", str(xdg))
+    seed_settings(fleet, {"accent": "host"})
+    calls = []
+    monkeypatch.setattr(ade_paseo_plugins, "cli", lambda *a, **kw: calls.append(a))
+
+    def boom(_receipt):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(ade_paseo_plugins, "record_backup_receipt", boom)
+    receipt = {"host": "vps-hub", "pin_migrations_unconfirmed": {}, "settings_backups": {}}
+    row = {"id": "example", "expected": {}}
+    with pytest.raises(RuntimeError, match="settings backup failed"):
+        ade_paseo_plugins.run_commands(
+            paseo_home, row, "migrated", [["remove", "example"], ["install", "--id", "example", "--", "x"]], receipt,
+        )
+    assert calls == []
+    assert receipt["settings_backups"] == {}
+    assert list((xdg / "djbclark-ade/paseo-plugins/settings-backup").iterdir()) == []
+
+
+def test_apply_restore_and_backup_refuse_symlinked_settings_dirs(fleet, tmp_path):
+    _, paseo_home, _, _ = fleet
+    plugin = {"id": "example", "settings": {"presentation": {"turnReferences": True}}}
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside_file = outside / "presentation.json"
+    outside_file.write_text(json.dumps({"version": 1, "values": {"turnReferences": False}}))
+
+    # Symlinked plugin-settings root.
+    root = paseo_home / "plugin-settings"
+    root.symlink_to(outside)
+    with pytest.raises(ValueError, match="plugin-settings is not a directory"):
+        ade_paseo_plugins.apply_settings(paseo_home, plugin)
+    with pytest.raises(ValueError, match="plugin-settings is not a directory"):
+        ade_paseo_plugins.backup_settings(paseo_home, "example")
+    backup = tmp_path / "backup"
+    (backup / "example").mkdir(parents=True)
+    (backup / "example/presentation.json").write_text(json.dumps({"version": 1, "values": {"turnReferences": True}}))
+    with pytest.raises(ValueError, match="plugin-settings is not a directory"):
+        ade_paseo_plugins.restore_settings(paseo_home, "example", backup)
+
+    # Symlinked plugin-settings/<id> directory.
+    root.unlink()
+    root.mkdir()
+    target = root / "example"
+    target.symlink_to(outside)
+    with pytest.raises(ValueError, match="plugin settings are not a directory"):
+        ade_paseo_plugins.apply_settings(paseo_home, plugin)
+    with pytest.raises(ValueError, match="plugin settings are not a directory"):
+        ade_paseo_plugins.restore_settings(paseo_home, "example", backup)
+    assert json.loads(outside_file.read_text())["values"]["turnReferences"] is False
+
+    # Symlinked subdirectory inside plugin-settings/<id> during merge restore.
+    target.unlink()
+    target.mkdir()
+    (target / "sub").symlink_to(outside)
+    (backup / "example/sub").mkdir()
+    (backup / "example/sub/item.json").write_text("{}")
+    with pytest.raises(ValueError, match="symlinked settings subdirectory"):
+        ade_paseo_plugins.restore_settings(paseo_home, "example", backup)
+
+
+def test_symlinked_settings_dir_blocks_reconcile_apply(fleet, tmp_path):
+    _, paseo_home, _, _ = fleet
+    converge(fleet)
+    declare(fleet)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (paseo_home / "plugin-settings").mkdir()
+    (paseo_home / "plugin-settings/example").symlink_to(outside)
+    code, receipt = run(fleet, "reconcile")
+    row = example_row(receipt)
+    assert code == 4 and row["action"] == "failed" and "settings failed" in row["detail"]
+    assert list(outside.iterdir()) == []
+
+
+@pytest.mark.parametrize("literal", ["nan", "inf", "-inf"])
+def test_manifest_rejects_non_finite_setting_floats(fleet, literal):
+    declare(fleet, f"[plugin.settings.presentation]\nthreshold = {literal}\n")
+    code, _ = run(fleet, "check", receipt_expected=False)
+    assert code == 2
+    _, _, manifest, _ = fleet
+    with pytest.raises(ValueError, match="expected a finite number"):
+        ade_paseo_plugins.load_manifest(manifest.read_bytes())
+
+
+@pytest.mark.parametrize(("raw", "bad_float"), [
+    ('{"version": 1, "values": {"x": NaN}}', float("nan")),
+    ('{"version": 1, "values": {"x": Infinity}}', float("inf")),
+    ('{"version": 1, "values": {"x": -Infinity}}', float("-inf")),
+    ('{"version": 1, "values": {"x": 1e309}}', float("inf")),
+    ('{"version": 1, "values": {"x": -1e309}}', float("-inf")),
+    ('{"version": 1, "values": {"nested": [1e309]}}', float("inf")),
+])
+def test_settings_json_io_rejects_non_finite_floats(fleet, tmp_path, raw, bad_float):
+    _, paseo_home, _, _ = fleet
+    dest = tmp_path / "out.json"
+    with pytest.raises(ValueError):
+        ade_paseo_plugins.write_json_private(dest, {"version": 1, "values": {"x": bad_float}})
+    assert not dest.exists()
+
+    converge(fleet)
+    declare(fleet, DECLARED + "[plugin.settings.other]\nflag = true\n")
+    bad_path = paseo_home / "plugin-settings/example/other.json"
+    bad_path.parent.mkdir(parents=True, exist_ok=True)
+    bad_path.write_text(raw)
+    code, receipt = run(fleet, "reconcile")
+    assert code == 4 and example_row(receipt)["action"] == "failed"
+    assert bad_path.read_text() == raw
+    assert not (paseo_home / "plugin-settings/example/presentation.json").exists()
+
+
+@pytest.mark.parametrize("bad_token", ["NaN", "Infinity", "-Infinity", "1e309", "-1e309"])
+def test_read_map_and_prior_mutation_summary_reject_non_finite_json(fleet, tmp_path, bad_token):
+    home, paseo_home, manifest, env = fleet
+    bad_map = tmp_path / "bad.json"
+    bad_map.write_text(f'{{"nested": [{{"x": {bad_token}}}]}}')
+    with pytest.raises(ValueError, match="non-finite JSON"):
+        ade_paseo_plugins.read_map(bad_map)
+
+    state_dir = home / ".local/state/djbclark-ade/paseo-plugins"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    prior_file = state_dir / "receipt-vps-hub.reconcile.json"
+    raw_prior = json.dumps({
+        "schema": "ade.paseo-plugins.receipt/v1",
+        "mode": "reconcile",
+        "host": "vps-hub",
+        "paseo_home": str(paseo_home),
+        "generated_at": "2026-12-19T12:00:00+00:00",
+        "restart_required": True,
+        "restart_required_since": "2026-12-19T12:00:00+00:00",
+        "mutation_summary": [{"id": "example", "action": "migrated", "detail": 0}],
+        "plugins": [],
+    }).replace('"detail": 0', f'"detail": {bad_token}')
+    prior_file.write_text(raw_prior)
+    args = [
+        str(ROOT / "bin/ade-paseo-plugins"), "reconcile", "--manifest", str(manifest),
+        "--paseo-home", str(paseo_home), "--host", "vps-hub", "--json",
+    ]
+    result = subprocess.run(args, env=env, capture_output=True, text=True, timeout=15)
+    assert result.returncode == 3
+    receipt = json.loads(result.stdout)
+    assert receipt["ok"] is False and "non-finite JSON" in receipt["error"]
+    assert prior_file.read_text() == raw_prior
+
+
+def test_run_host_rejects_non_finite_prior_mutation_summary_in_memory(fleet, monkeypatch):
+    import argparse
+
+    _, paseo_home, manifest, _ = fleet
+    prior = {
+        "schema": "ade.paseo-plugins.receipt/v1",
+        "mode": "reconcile",
+        "host": "vps-hub",
+        "paseo_home": str(paseo_home),
+        "generated_at": "2026-12-19T12:00:00+00:00",
+        "restart_required": True,
+        "restart_required_since": "2026-12-19T12:00:00+00:00",
+        "mutation_summary": [{"id": "example", "action": "migrated", "detail": float("inf")}],
+        "plugins": [],
+    }
+    monkeypatch.setattr(ade_paseo_plugins, "prior_reconcile", lambda _p, _h: prior)
+    receipt = {
+        "schema": "ade.paseo-plugins.receipt/v1", "mode": "reconcile", "host": "vps-hub",
+        "paseo_home": str(paseo_home), "manifest_path": str(manifest), "manifest_sha256": "0" * 64,
+        "generated_at": "2026-12-19T13:00:00+00:00", "ok": False, "pin_capable": False,
+        "plugins": [], "pin_migrations_unconfirmed": {}, "settings_backups": {},
+        "restart_required": False, "restart_required_since": None, "mutation_summary": [],
+    }
+    args = argparse.Namespace(mode="reconcile")
+    code = ade_paseo_plugins.run_host(args, [], receipt, paseo_home, None, True, False)
+    assert code == 3 and "non-finite JSON" in receipt["error"]
+
+
+def test_settings_backup_root_tightens_existing_dirs_and_refuses_symlinked_top(tmp_path, monkeypatch):
+    xdg = tmp_path / "xdg-state"
+    d1 = xdg / "djbclark-ade"
+    d2 = d1 / "paseo-plugins"
+    d3 = d2 / "settings-backup"
+    d3.mkdir(parents=True)
+    for d in (d1, d2, d3):
+        d.chmod(0o755)
+    monkeypatch.setenv("XDG_STATE_HOME", str(xdg))
+    assert ade_paseo_plugins.settings_backup_root() == d3
+    for d in (d1, d2, d3):
+        assert mode_of(d) == 0o700
+
+    # Symlinked djbclark-ade must be refused without touching target permissions.
+    other_xdg = tmp_path / "xdg-sym-top"
+    other_xdg.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside.chmod(0o755)
+    (other_xdg / "djbclark-ade").symlink_to(outside)
+    monkeypatch.setenv("XDG_STATE_HOME", str(other_xdg))
+    with pytest.raises(ValueError, match="symlinked backup directory"):
+        ade_paseo_plugins.settings_backup_root()
+    assert mode_of(outside) == 0o755
+    assert list(outside.iterdir()) == []
+
+
+def test_read_envelope_refuses_symlink_and_fifo(tmp_path):
+    outside = tmp_path / "outside.json"
+    outside.write_text('{"version": 1, "values": {}}')
+    link = tmp_path / "presentation.json"
+    link.symlink_to(outside)
+    with pytest.raises(ValueError, match="symlinked settings file"):
+        ade_paseo_plugins.read_envelope(link)
+
+    fifo = tmp_path / "fifo.json"
+    os.mkfifo(fifo)
+    with pytest.raises(ValueError, match="non-regular settings file"):
+        ade_paseo_plugins.read_envelope(fifo)
+
