@@ -1,0 +1,2 @@
+### Added
+- `tests/test_route_agent_no_choice.py`: added hermetic CLI-level tests covering `route_agent.py route` no-choice JSON output (exit code `1` and exact keys with and without `--json`, subprocess wiring, exhausted/below-headroom `unrouted_why`, `profile_skips`, `keeper_skip_notes`, repo-scoped and `never_route` `barred_notes`, named Claude frontier blocks, and isolated `[disabled_services]` filtering) (#1731).
