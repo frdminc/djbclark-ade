@@ -275,6 +275,29 @@ def test_pi_compaction_invalidates_earlier_usage(box):
     assert row["status"] == "compacted"
 
 
+def test_pi_compaction_reports_tokens_before_and_model_window(box):
+    box.agent(ID_A, "Pi seat", None, provider="pi/cursor/auto", state=False)
+    box.ls[-1].update(cwd="/Users/x/src/proj", createdAt="2026-12-13T14:00:00Z")
+    cache = box.home / ".pi/agent/cursor-models-cache.json"
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    cache.write_text(json.dumps({"models": [{"id": "auto", "contextWindow": 200_000}]}))
+    pi_transcript(box, SESS_A, "2026-12-13T14:00:00Z", [
+        pi_usage("old", None, 500_000),
+        {"type": "compaction", "id": "first", "parentId": "old", "tokensBefore": 463_138},
+        {"type": "compaction", "id": "second", "parentId": "first", "tokensBefore": 912_097},
+    ])
+    (row,) = json.loads(box.run("--json").stdout)
+    assert row["status"] == "compacted"
+    assert row["pre_compaction"] is True
+    assert row["tokens"] == 912_097
+    assert row["tokens_before"] == 912_097
+    assert row["ceiling"] == 200_000
+    assert row["compaction_count"] == 2
+    assert row["reason"] == "pre-compaction:pi"
+    assert "pre-compaction 912k/200k (456%)" in box.run().stdout
+    assert "2 compactions" in box.run().stdout
+
+
 def test_compact_boundary_after_the_last_usage_is_reported_as_compacted(box):
     box.settings(autoCompactWindow=300000)
     box.agent(ID_A, "x", SESS_A)
@@ -699,3 +722,39 @@ def test_ceiling_and_bands_are_the_hooks_own_functions_one_copy(box, monkeypatch
                 if total < tiers.boundary_total and growth < hook.EARLY_GROWTH:
                     assert band == "ok"
     assert not hasattr(cw, "_window") and not hasattr(cw, "MAX_WINDOW")
+
+
+def _account_projects(home):
+    """`<config_dir>/projects` of the first named Claude account in config/claude-accounts.toml, under `home`."""
+    import tomllib
+    cfg = tomllib.loads((TOOL.parent.parent / "config" / "claude-accounts.toml").read_text())
+    acct = cfg["account"][0]
+    raw = acct["config_dir"]
+    assert raw.startswith("~/"), raw
+    return acct["paseo_provider"], home / raw[2:] / "projects"
+
+
+def test_profile_provider_transcript_is_read_from_its_own_config_dir(box):
+    """A profile provider (claude-mit) writes under its CLAUDE_CONFIG_DIR, never ~/.claude (2026-12-20: every such agent
+    read no-transcript and the lifecycle evaluator saw unmeasured context)."""
+    box.settings(autoCompactWindow=300000)
+    provider, projects = _account_projects(box.home)
+    box.agent(ID_A, "profile lead", SESS_A, provider=f"{provider}/claude-opus-5-5")
+    d = projects / "-Users-x-src-proj"
+    d.mkdir(parents=True)
+    (d / f"{SESS_A}.jsonl").write_text(assistant(1000, 50000, 9000) + "\n")
+    rows = json.loads(box.run("--json").stdout)
+    assert (rows[0]["status"], rows[0]["tokens"], rows[0]["pct"]) == ("ok", 60000, 22.5)
+    recent = json.loads(box.run("--json", "--source", "recent").stdout)
+    assert [r["session"] for r in recent] == [SESS_A]
+
+
+def test_failed_sibling_import_is_not_left_in_sys_modules(tmp_path):
+    """_import registers before exec (for @dataclass); a module whose exec raises must not stay registered."""
+    cw = _module()
+    broken = tmp_path / "cw_broken_sibling.py"
+    broken.write_text("raise RuntimeError('boom')\n")
+    with pytest.raises(RuntimeError):
+        cw._import("cw_broken_sibling", broken)
+    assert "cw_broken_sibling" not in sys.modules
+    assert "cw_broken_sibling" not in cw._loaded

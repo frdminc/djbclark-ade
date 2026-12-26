@@ -175,6 +175,58 @@ def _write_fleet_overlay(path: Path, text: str) -> Path:
     return path
 
 
+_GNU_SED = "#!/bin/sh\nprintf '%s\\n' 'sed (GNU sed) 4.9'\n"
+_BSD_SED = "#!/bin/sh\nprintf '%s\\n' 'sed: illegal option -- -' >&2\nexit 1\n"
+_OTHER_SED = "#!/bin/sh\nprintf '%s\\n' 'gsed (BSD sed) 1.0'\n"
+
+
+def _path_bin(tmp_path, scripts):
+    bindir = tmp_path / "pathbin"
+    bindir.mkdir()
+    for name in parity.TOOLS:
+        script = bindir / name
+        script.write_text("#!/bin/sh\nexit 0\n")
+        script.chmod(0o755)
+    for name, body in scripts.items():
+        script = bindir / name
+        script.write_text(body)
+        script.chmod(0o755)
+    return str(bindir)
+
+
+def _sed_home(tmp_path):
+    home = tmp_path / "home"
+    source = write(parity.instructions_path(home), "# Home rules\n")
+    for rel in ("AGENTS.md", "CLAUDE.md"):
+        link(home / rel, source)
+    return home
+
+
+def _sed_report(tmp_path, scripts):
+    return parity.check(
+        "srv_target", [], home=_sed_home(tmp_path), repo=tmp_path / "repo",
+        path=_path_bin(tmp_path, scripts), clock=lambda: 1000,
+    )
+
+
+def test_gnu_sed_without_gsed_passes(tmp_path):
+    report = _sed_report(tmp_path, {"sed": _GNU_SED})
+    assert report["ok"] is True
+    assert report["missing"] == []
+
+
+def test_bsd_sed_without_gsed_is_missing(tmp_path):
+    report = _sed_report(tmp_path, {"sed": _BSD_SED})
+    assert report["ok"] is False
+    assert report["missing"] == ["path:gsed"]
+
+
+def test_non_gnu_gsed_is_reported(tmp_path):
+    report = _sed_report(tmp_path, {"gsed": _OTHER_SED, "sed": _BSD_SED})
+    assert report["ok"] is False
+    assert report["missing"] == ["path:gsed-not-gnu"]
+
+
 def test_paseo_config_missing_is_backward_compatible(tmp_path, monkeypatch):
     home, repo = _setup_healthy_host(tmp_path, monkeypatch)
     report = parity.check("srv_target", parity.PROVIDERS, home=home, repo=repo, clock=lambda: 1000)

@@ -1,7 +1,9 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!-- ade-sched fills __ADE__ (checkout), __HOME__, __ADMISSION__ (job lock), and __STATE__ (job log directory).
-     Runs every 300 seconds as a backstop for forgotten VMs. Exit 1 means a successful stop. -->
+     Runs every 300 seconds as a backstop for forgotten VMs. Exit 1 means a successful stop (docs/vm-reaper.md):
+     SuccessExitStatus tells ade-sched to treat 1 as success on systemd and cron. Launchd keeps the real exit code.
+     Exit 2 and 3 stay failures. -->
 <plist version="1.0">
 <dict>
   <key>Label</key><string>com.djbclark.ade-vm-reaper</string>
@@ -13,6 +15,10 @@
   </array>
   <key>StartInterval</key><integer>300</integer>
   <key>RunAtLoad</key><true/>
+  <key>SuccessExitStatus</key>
+  <array>
+    <integer>1</integer>
+  </array>
   <key>EnvironmentVariables</key>
   <dict>
     <key>PATH</key><string>__HOME__/.kiri/bin:__HOME__/.local/bin:/run/current-system/sw/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>

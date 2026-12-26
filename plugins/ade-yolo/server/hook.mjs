@@ -1,4 +1,4 @@
-import { applyRefBotEnv, applyYoloToCreateRequest, controlsConfig,assertAttachOnlyOpen, assertNotRetired, assertResumeConfig, assertResumeIdentity, isAttachOnly, isAttachOnlyCreate,
+import { applyExemptAutoAcceptGuard, applyRefBotEnv, applyYoloToCreateRequest, controlsConfig,assertAttachOnlyOpen, assertNotRetired, assertResumeConfig, assertResumeIdentity, isAttachOnly, isAttachOnlyCreate,
   isExempt, isLegacyAgent, isTransientCatalogHydrating, providerId, usesAutoAcceptControl } from "./yolo-lib.mjs";
 
 const DEFAULT_HYDRATION_ATTEMPTS = 10;
@@ -41,7 +41,7 @@ const logWith = logger => msg => (logger?.warn ?? logger?.info ?? console.warn).
 /** create.before is awaited by native Paseo; exceptions refuse the create. */
 export function registerAdeYoloHooks(server, options = {}) {
   const offCreate = server.addHook("agent.create.before", async ({ request }, { paseo, logger }) => {
-    if (isExempt(request.config, request.metadata)) return;
+    if (isExempt(request.config, request.metadata)) return applyExemptAutoAcceptGuard(request);
     if (isAttachOnlyCreate(request.config)) // no catalog lookup: Paseo launches nothing
       return applyYoloToCreateRequest(request, undefined, undefined, logWith(logger));
     const { catalog, controls } = await nativeEvidence(paseo, request.config, options);

@@ -1,24 +1,333 @@
 #!/usr/bin/env python3
 """Cursor provider child launcher: preserve CLI auth; run print mode unattended."""
+import json
 import os
+import re
 import shutil
 import sys
 
+# Root/agent credential inputs that can authenticate `cursor-agent` or persist an
+# `apiKey` record into `auth.json`, scanned read-only from installed bundle
+# `2026.12.15-99da7c2` (`~/.local/share/cursor-agent/versions/2026.12.15-99da7c2/`):
+#   - ../constants/dist/credential-env.js & ../constants/dist/product-env.js
+#   - ./src/authority-token-command.ts (CURSOR_TOKEN_COMMAND, --token-command)
+#   - ./src/authority-refresh-token.ts (CURSOR_REFRESH_TOKEN)
+#   - root & worker CLI option definitions in index.js
+# Out of scope (do not write `auth.json` or belong to unrelated flows Pi does not
+# invoke): Bedrock AWS keys, `automations --key`, `ANTHROPIC_AUTH_TOKEN`,
+# `GROK_BOT_*`, `-H`/`--header`, and `--endpoint`/`CURSOR_API_ENDPOINT`.
+SCANNED_CURSOR_AGENT_VERSION = "2026.12.15-99da7c2"
+
+# Class-based env matcher (upper-cased): strips both the pinned bundle inventory
+# below and any future CURSOR_* / GROK_BUILD_* credential env vars by class, while
+# preserving non-credential config/feature vars (e.g. CURSOR_AGENT_PATH,
+# CURSOR_CONFIG_DIR, CURSOR_API_ENDPOINT, CURSOR_CLI_DPOP_KEY).
+CREDENTIAL_ENV_PREFIXES = ("CURSOR_", "GROK_BUILD_")
+CREDENTIAL_ENV_SUFFIXES = (
+    "_API_KEY",
+    "_API_KEY_FILE",
+    "_API_KEY_HELPER",
+    "_SERVICE_ACCOUNT_KEY",
+    "_SERVICE_ACCOUNT_KEY_FILE",
+    "_TOKEN",
+    "_TOKEN_FILE",
+    "_TOKEN_COMMAND",
+    "_TOKEN_HELPER",
+    "_SECRET",
+    "_SECRET_FILE",
+    "_PASSWORD",
+    "_PASSWORD_FILE",
+    "_CREDENTIAL",
+    "_CREDENTIALS",
+    "_CREDENTIAL_FILE",
+    "_CREDENTIALS_FILE",
+)
+
+STRIPPED_ENV_VARS_UPPER = frozenset({
+    "CURSOR_API_KEY",
+    "CURSOR_API_KEY_FILE",
+    "CURSOR_AUTH_TOKEN",
+    "CURSOR_AUTH_TOKEN_FILE",
+    "CURSOR_SERVICE_ACCOUNT_KEY",
+    "CURSOR_TOKEN_COMMAND",
+    "CURSOR_REFRESH_TOKEN",
+    "CURSOR_IDENTITY_TOKEN",
+    "CURSOR_LOCAL_AGENT_API_KEY",
+    "CURSOR_LOCAL_AGENT_API_KEY_HELPER",
+    "CURSOR_LLM_GATEWAY_API_KEY_HELPER",
+    "CURSOR_ASKPASS_SECRET",
+    "GROK_BUILD_API_KEY",
+    "GROK_BUILD_API_KEY_FILE",
+    "GROK_BUILD_AUTH_TOKEN",
+    "GROK_BUILD_AUTH_TOKEN_FILE",
+    "GROK_BUILD_SERVICE_ACCOUNT_KEY",
+})
+
+# Credential CLI flags taking a value (before `--`, in `--flag <val>` and `--flag=<val>` forms).
+STRIPPED_VALUE_FLAGS = (
+    "--api-key",
+    "--api-key-file",
+    "--auth-token",
+    "--auth-token-file",
+    "--token-command",
+    "--local-agent-api-key",
+    "--identity-token-file",
+    "--session-token-file",
+)
+
+# Read-only bundle drift scanner patterns & reviewed non-credential allowlists
+# (used by tests/test_pi_cursor_agent.py against any locally installed bundle).
+_BUNDLE_ENV_RE = re.compile(r"\b((?:CURSOR|GROK_BUILD)_[A-Z0-9_]+)\b")
+_BUNDLE_CRED_ENV_HINT_RE = re.compile(
+    r"(?:^|_)(?:KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|CREDENTIALS)(?:_|$)"
+)
+_BUNDLE_FLAG_VALUE_RE = re.compile(r"(--[a-z][a-z0-9-]+)\s+(?:<[^>]+>|\[[^\]]+\])")
+_BUNDLE_CRED_FLAG_HINT_RE = re.compile(
+    r"(?:^|-)(?:api-key|token|secret|password|credential|account-key)(?:-|$)"
+)
+
+REVIEWED_NON_CREDENTIAL_ENV_VARS = frozenset({
+    "CURSOR_AGENT_CREDENTIALS_URL",
+    "CURSOR_AUTH_TOKEN_EXPIRES_AT",
+    "CURSOR_CLI_API_KEY_EXCHANGE_LIMIT",
+    "CURSOR_CLI_DPOP_KEY",
+    "CURSOR_CLI_TOKEN_LIFETIME",
+    "CURSOR_CLI_WINDOWS_CREDENTIAL_MANAGER",
+    "CURSOR_IDENTITY_TOKEN_EXPIRES_AT",
+    "CURSOR_LLM_GATEWAY_API_KEY_HELPER_TTL_MS",
+    "CURSOR_LOCAL_AGENT_API_KEY_HELPER_TTL_MS",
+    "CURSOR_WORKER_DISABLE_OUTBOUND_STREAM_TOKEN_REFRESH",
+})
+
+REVIEWED_NON_AGENT_CRED_FLAGS = frozenset({
+    "--secret-key",  # `bedrock configure --secret-key <key>` (AWS Bedrock, not Cursor auth.json)
+})
+
+
+def is_stripped_env_var(name):
+    """Return True if `name` matches a known or class-based Cursor/Grok-Build credential env var."""
+    upper = name.upper()
+    if upper in STRIPPED_ENV_VARS_UPPER:
+        return True
+    return upper.startswith(CREDENTIAL_ENV_PREFIXES) and upper.endswith(CREDENTIAL_ENV_SUFFIXES)
+
+
+def find_uncovered_credentials(env_names, value_flags):
+    """Return (uncovered_envs, uncovered_flags) for drift checks against a bundle inventory."""
+    uncovered_envs = sorted(name for name in env_names if not is_stripped_env_var(name))
+    uncovered_flags = sorted(flag for flag in value_flags if flag not in STRIPPED_VALUE_FLAGS)
+    return uncovered_envs, uncovered_flags
+
+
+def extract_bundle_version(executable):
+    """Return the version directory name if `executable` resolves under `.../versions/<ver>/...`."""
+    if not executable:
+        return None
+    real = os.path.realpath(executable)
+    parts = os.path.normpath(real).split(os.sep)
+    if len(parts) >= 3 and parts[-3] == "versions" and parts[-2]:
+        return parts[-2]
+    return None
+
+
+def resolve_bundle_dir(executable):
+    """Return the resolved versioned bundle directory containing `index.js`, or None."""
+    if not executable or extract_bundle_version(executable) is None:
+        return None
+    bdir = os.path.dirname(os.path.realpath(executable))
+    if os.path.isfile(os.path.join(bdir, "index.js")):
+        return bdir
+    return None
+
+
+def check_bundle_version(executable):
+    """Return a value-free notice if a resolved versioned bundle differs from the scanned version."""
+    ver = extract_bundle_version(executable)
+    if ver and ver != SCANNED_CURSOR_AGENT_VERSION:
+        return (
+            f"pi-cursor-agent: notice: cursor-agent bundle {ver} differs from "
+            f"scanned version {SCANNED_CURSOR_AGENT_VERSION}; re-run bundle "
+            "credential scan (docs/pi-services.md)"
+        )
+    return None
+
+
+def scan_bundle_credentials(bundle_dir):
+    """Read-only scan of JS files under a cursor-agent bundle directory.
+
+    Returns (discovered_envs, discovered_flags) after excluding explicitly reviewed
+    non-credential / non-agent-auth entries.
+    """
+    envs = set()
+    flags = set()
+    for root, _, files in os.walk(bundle_dir):
+        for fn in files:
+            if not fn.endswith((".js", ".mjs", ".cjs")):
+                continue
+            path = os.path.join(root, fn)
+            try:
+                with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+                    txt = fh.read()
+            except OSError:
+                continue
+            for match in _BUNDLE_ENV_RE.finditer(txt):
+                name = match.group(1)
+                if (
+                    _BUNDLE_CRED_ENV_HINT_RE.search(name)
+                    and name not in REVIEWED_NON_CREDENTIAL_ENV_VARS
+                ):
+                    envs.add(name)
+            for match in _BUNDLE_FLAG_VALUE_RE.finditer(txt):
+                flag = match.group(1)
+                if (
+                    _BUNDLE_CRED_FLAG_HINT_RE.search(flag)
+                    and flag not in REVIEWED_NON_AGENT_CRED_FLAGS
+                ):
+                    flags.add(flag)
+    return sorted(envs), sorted(flags)
+
+
+def strip_api_key_args(args):
+    """Strip credential value flags (`STRIPPED_VALUE_FLAGS`, in both `--flag <val>`
+    and `--flag=<val>` forms, plus dangling flags) before `--`; never retain values.
+
+    Returns (cleaned_args, stripped_flag_names).
+    """
+    cleaned = []
+    stripped = []
+    it = iter(args)
+    for arg in it:
+        if arg == "--":
+            cleaned.append(arg)
+            cleaned.extend(it)
+            break
+        if arg in STRIPPED_VALUE_FLAGS:
+            stripped.append(arg)
+            next(it, None)
+            continue
+        matched_eq = next((flag for flag in STRIPPED_VALUE_FLAGS if arg.startswith(flag + "=")), None)
+        if matched_eq is not None:
+            stripped.append(matched_eq)
+            continue
+        cleaned.append(arg)
+    return cleaned, stripped
+
+
+def scrub_env(env):
+    """Return a copy of `env` with Cursor/Grok-Build credential variables removed
+    case-insensitively by explicit list and class rule, plus removed names (sorted)."""
+    child_env = {}
+    popped = []
+    for key, value in env.items():
+        if is_stripped_env_var(key):
+            popped.append(key)
+        else:
+            child_env[key] = value
+    popped.sort()
+    return child_env, popped
+
+
+def format_strip_warning(stripped_flags, stripped_env):
+    """Format one stderr warning naming only stripped flag/env names, never values."""
+    items = []
+    for label in (*stripped_flags, *stripped_env):
+        if label not in items:
+            items.append(label)
+    if not items:
+        return None
+    return (
+        "pi-cursor-agent: stripped "
+        + ", ".join(items)
+        + " so credentials do not reach cursor-agent or overwrite auth.json; "
+        "remove them from Pi env and upstream pi-cursor-provider (docs/pi-services.md)"
+    )
+
+
+def resolve_cli_config_path(env):
+    """Resolve `cli-config.json` in cursor-agent's exact lookup order:
+    $CURSOR_CONFIG_DIR, else $XDG_CONFIG_HOME/cursor, else $HOME/.cursor."""
+    cfg_dir = (env.get("CURSOR_CONFIG_DIR") or "").strip()
+    if cfg_dir:
+        base = os.path.expanduser(cfg_dir)
+    else:
+        xdg = (env.get("XDG_CONFIG_HOME") or "").strip()
+        if xdg:
+            base = os.path.join(os.path.expanduser(xdg), "cursor")
+        else:
+            home = (env.get("HOME") or "").strip() or os.path.expanduser("~")
+            base = os.path.join(home, ".cursor")
+    return os.path.join(base, "cli-config.json")
+
+
+def check_cli_config_token_command(env):
+    """Warn (value-free) if Cursor's `cli-config.json` sets `tokenCommand` outside wrapper control."""
+    cfg_path = resolve_cli_config_path(env)
+    try:
+        with open(cfg_path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    if isinstance(data, dict) and data.get("tokenCommand"):
+        return (
+            f"pi-cursor-agent: warning: tokenCommand is set in {cfg_path} "
+            "(outside wrapper control; can overwrite auth.json; docs/pi-services.md)"
+        )
+    return None
+
+
+def _with_print_force(cleaned, executable):
+    opt_end = cleaned.index("--") if "--" in cleaned else len(cleaned)
+    opts = cleaned[:opt_end]
+    if any(flag in opts for flag in ("--print", "-p")) and not any(
+        flag in opts for flag in ("--force", "--yolo")
+    ):
+        cleaned = ["--force", *cleaned]
+    return [executable, *cleaned]
+
 
 def launch_argv(args, executable):
-    if any(flag in args for flag in ("--print", "-p")) and not any(
-        flag in args for flag in ("--force", "--yolo")
-    ):
-        args = ["--force", *args]
-    return [executable, *args]
+    cleaned, _ = strip_api_key_args(args)
+    return _with_print_force(cleaned, executable)
 
 
-def main():
-    executable = shutil.which("cursor-agent")
+def resolve_executable(env=None):
+    """Resolve the real cursor-agent binary (test-only `PI_CURSOR_AGENT_BIN`, else PATH)."""
+    env = os.environ if env is None else env
+    override = (env.get("PI_CURSOR_AGENT_BIN") or "").strip()
+    if override:
+        cand = os.path.abspath(os.path.expanduser(override))
+        if (
+            os.path.isfile(cand)
+            and os.access(cand, os.X_OK)
+            and os.path.realpath(cand) != os.path.realpath(__file__)
+        ):
+            return cand
+        return None
+    executable = shutil.which("cursor-agent", path=env.get("PATH"))
     if executable is None or os.path.realpath(executable) == os.path.realpath(__file__):
+        return None
+    return executable
+
+
+def main(argv=None, env=None):
+    args = sys.argv[1:] if argv is None else list(argv)
+    source_env = os.environ if env is None else env
+    executable = resolve_executable(source_env)
+    if executable is None:
         print("pi-cursor-agent: Cursor CLI is unavailable", file=sys.stderr)
         return 127
-    os.execv(executable, launch_argv(sys.argv[1:], executable))
+    cleaned, stripped_flags = strip_api_key_args(args)
+    child_env, stripped_env = scrub_env(source_env)
+    warning = format_strip_warning(stripped_flags, stripped_env)
+    if warning:
+        print(warning, file=sys.stderr)
+    cfg_warning = check_cli_config_token_command(child_env)
+    if cfg_warning:
+        print(cfg_warning, file=sys.stderr)
+    ver_notice = check_bundle_version(executable)
+    if ver_notice:
+        print(ver_notice, file=sys.stderr)
+    os.execve(executable, _with_print_force(cleaned, executable), child_env)
 
 
 if __name__ == "__main__":

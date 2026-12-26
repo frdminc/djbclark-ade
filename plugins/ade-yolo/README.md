@@ -56,6 +56,10 @@ Explicit `plan`, `read-only`, `dontAsk`, metadata `ade-yolo.skip: true`, or meta
 operator's restrictive request. These metadata are declarations by our caller,
 not conclusions inferred from external text. Trusted internal review does not
 implicitly set them.
+For a provider with an Auto Accept toggle (Cursor, grok, enrolled Hermes
+profiles), such a create also gets an explicit `providerOptions.auto_accept:
+false` unless the request set the key, so a host default `auto_accept: true`
+(docs/agent-modes.md A4) cannot override the restriction (2026-12-20).
 
 Installation is a separate live operation; this change does not install/enable:
 
@@ -63,6 +67,8 @@ Installation is a separate live operation; this change does not install/enable:
 paseo plugin install /absolute/path/to/djbclark-ade/plugins/ade-yolo
 paseo plugin ls --json  # verify enabled/running on the intended daemon
 ```
+
+When installed from the canonical `djbclark-ade` checkout, `bin/ade-update` automatically reloads `ade-yolo` (`disable` then `enable`) whenever an update touches `plugins/ade-yolo/`, and `bin/ade-install doctor` flags stale or left-disabled checkout installs (a manual `disable && enable` outside `ade-update` does not update daemon `startedAt`, so its staleness warning clears on the next `ade-update` reload or daemon restart).
 
 ## Install impact (read before installing; snapshot 2026-11-12)
 

@@ -549,6 +549,9 @@ user-level baseline. The macOS and NixOS provisioning adapters use the same
 command with `--apply`, the local canonical ADE checkout, and a PATH that
 includes `~/.local/bin`. GNU sed and coreutils must already be present. The
 installer checks the binary family before making a `gsed` or `gdate` alias.
+`ade-host-parity` passes when `gsed` is GNU sed, and otherwise when
+`sed --version` reports GNU sed. No GNU sed on PATH is `path:gsed`. A `gsed`
+that exists but is not GNU sed is `path:gsed-not-gnu`.
 `--instructions` overrides the default
 `~/ops/site-public-djbclark/home-agents.md` source.
 

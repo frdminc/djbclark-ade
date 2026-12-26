@@ -334,6 +334,19 @@ def test_opaque_release_allows_three_more_sweeps(age, verdict):
     assert reaper.classify(vm, holders, None, 1000 + age, 900)[0] == verdict
 
 
+def test_unexpected_exception_is_exit_2(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["ade-vm-reaper", "scan"])
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("reaper boom\nsecond line")
+
+    monkeypatch.setattr(reaper, "inspect", boom)
+    assert reaper.main() == 2
+    err = capsys.readouterr().err
+    assert err == "ade-vm-reaper: runtime error: RuntimeError: reaper boom second line\n"
+    assert "Traceback" not in err
+
+
 def test_reap_audits_abandoned_leases_only_after_confirmed_absence(host):
     fake, cli, _, _, root, _ = host
     fake("limactl", {("list", "--json"): (0, '{"name":"live","status":"Running"}')})

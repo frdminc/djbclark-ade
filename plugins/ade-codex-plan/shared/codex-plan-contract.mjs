@@ -44,18 +44,66 @@ export function extractPromptText(prompt) {
   return parts.join("\n");
 }
 
-/**
- * Match a leading `/loose` or `/steps` (or Codex `$loose` / `$steps`) invocation.
- * Also matches a single-line peer/ADE instruction starting with `/loose` or `/steps`.
- */
-export function parsePlanSlashCommand(prompt) {
-  const text = extractPromptText(prompt).trim();
-  if (!text) return null;
-  const match = /^[/$]([A-Za-z0-9_-]+)(?:\s+([\s\S]*))?$/.exec(text);
+function parseLeadingCommand(text) {
+  const match = /^[/$]([A-Za-z0-9_-]+)(?:\s+([\s\S]*))?$/.exec(text.trim());
   if (!match) return null;
   const name = match[1].toLowerCase();
   if (!PLAN_COMMAND_NAMES.has(name)) return null;
   return { name, args: (match[2] ?? "").trim() };
+}
+
+const MESSAGE_MARKER = "\n\n<paseo-message";
+const MARKER_FORMAT = /^<paseo-message((?:\s+[a-z-]+="[^"<>]*")+)\/>$/;
+
+// Paseo coalesces queued messages into a prompt with a trailing marker per
+// message. Read each body using its UTF-16 length so marker-shaped text inside
+// a message cannot become a separate command.
+function readMarkedMessages(text) {
+  const messages = [];
+  let rest = text.replace(/\n+$/, "");
+  while (rest) {
+    const markerStart = rest.lastIndexOf(MESSAGE_MARKER);
+    if (markerStart < 0) return null;
+    const marker = MARKER_FORMAT.exec(rest.slice(markerStart + 2));
+    if (!marker) return null;
+    const attributes = new Map();
+    for (const [, name, value] of marker[1].matchAll(/\s+([a-z-]+)="([^"<>]*)"/g)) {
+      if (attributes.has(name)) return null;
+      attributes.set(name, value);
+    }
+    const rawLength = attributes.get("length");
+    const length = Number(rawLength);
+    const kind = attributes.get("kind");
+    if (
+      !attributes.get("message-id") || !kind || !/^\d+$/.test(rawLength ?? "")
+      || !Number.isSafeInteger(length) || length > markerStart
+    ) {
+      return null;
+    }
+
+    const bodyStart = markerStart - length;
+    messages.push({ kind, body: rest.slice(bodyStart, markerStart) });
+    const prefix = rest.slice(0, bodyStart);
+    rest = prefix.replace(/\n+$/, "");
+    if (rest && rest === prefix) return null;
+  }
+  return messages.length ? messages.reverse() : null;
+}
+
+/**
+ * Match a leading `/loose` or `/steps` (or Codex `$loose` / `$steps`) in a
+ * plain prompt or at the start of an individual user or peer message.
+ */
+export function parsePlanSlashCommand(prompt) {
+  const text = extractPromptText(prompt);
+  const messages = readMarkedMessages(text);
+  if (!messages) return parseLeadingCommand(text);
+  for (const { kind, body } of messages) {
+    if (kind !== "user-message" && kind !== "agent-message") continue;
+    const command = parseLeadingCommand(body);
+    if (command) return command;
+  }
+  return null;
 }
 
 /**

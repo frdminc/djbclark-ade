@@ -16,6 +16,13 @@ __pycache__/
 .ruff_cache/
 .zcode/
 
+# Node dependency trees created by npm install / npm ci anywhere under the repo
+# (runtime deployments use the CI-built ade-coord-runtime artifact via bin/ade-coord-install, never a shared checkout).
+node_modules/
+# lib/ade-coord/package.json tracks "latest"; CI resolves it during release/conformance builds and hashes the
+# generated lockfile into ade-runtime-build.json rather than committing one to git.
+lib/ade-coord/package-lock.json
+
 # SkillOpt-Sleep dirs: kept until the operator removes the harvested dirs (E10 report G).
 /.skillopt-sleep/
 /.skillopt-sleep-handoff/
@@ -35,3 +42,12 @@ skills/*/.paseo-managed-files.json
 
 # SwiftPM build caches stray tools can drop in a worktree.
 /.build/
+
+# Per-machine leftovers that made `ade-fleet doctor` report fleet.checkout_dirty on shared checkouts (2026-12-20).
+# Not `.trail/`: Trail's repo-root folder holds learnings meant to be committed (its per-machine store is ~/.trail).
+# Claude Code's personal settings file (its docs say to keep it out of git).
+.claude/settings.local.json
+# uv writes a lockfile beside a pyproject when someone runs `uv run`/`uv sync` there; this repo tracks no lockfiles.
+uv.lock
+# Stray log a CLI writes into whatever directory it starts in.
+/error.log

@@ -463,7 +463,24 @@ def grace_seconds(override=None):
     return value
 
 
+def _runtime_error(exc):
+    """One line on stderr and exit 2. Python's own exit 1 would look like a successful stop."""
+    text = " ".join(str(exc).split())
+    if len(text) > 200:
+        text = text[:197] + "..."
+    print(f"ade-vm-reaper: runtime error: {type(exc).__name__}: {text}", file=sys.stderr)
+    return 2
+
+
 def main():
+    """Exit 2 for an unexpected exception, never Python's exit 1 (a scheduled success code)."""
+    try:
+        return _main()
+    except Exception as exc:  # noqa: BLE001 - exit 1 would look like a successful stop under SuccessExitStatus
+        return _runtime_error(exc)
+
+
+def _main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="mode", required=True)
     scan = sub.add_parser("scan")

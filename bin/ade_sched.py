@@ -83,10 +83,12 @@ PLACEHOLDER_RE = re.compile(r"__[A-Z][A-Z0-9_]*__|@[A-Z][A-Z0-9_]*@")
 LABEL_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,200}")
 SECRET_RE = re.compile(r"(?i)(KEY|TOKEN|SECRET|PASSWORD)")
 KILL_MODES = ("control-group", "mixed", "process", "none")
-# `KillMode` is ade-sched's own key (launchd has none): it is read, rendered on systemd and dropped from the launchd plist.
+# `KillMode` and `SuccessExitStatus` are ade-sched's own keys (launchd has neither): they are read, rendered on
+# systemd, and dropped from the launchd plist. `SuccessExitStatus` is also a cron shell wrapper (those codes exit 0).
 KNOWN_KEYS = {"Label", "Program", "ProgramArguments", "EnvironmentVariables", "WorkingDirectory", "StartInterval",
               "StartCalendarInterval", "RunAtLoad", "KeepAlive", "StandardOutPath", "StandardErrorPath", "Nice",
-              "LowPriorityIO", "ProcessType", "KillMode"}
+              "LowPriorityIO", "ProcessType", "KillMode", "SuccessExitStatus"}
+LAUNCHD_DROPPED_KEYS = frozenset({"KillMode", "SuccessExitStatus"})
 CAL_RANGES = {"Minute": (0, 59), "Hour": (0, 23), "Day": (1, 31), "Month": (1, 12), "Weekday": (0, 7)}
 ENV_BIN = {"launchctl": "ADE_SCHED_LAUNCHCTL", "systemctl": "ADE_SCHED_SYSTEMCTL", "loginctl": "ADE_SCHED_LOGINCTL",
            "crontab": "ADE_SCHED_CRONTAB"}
@@ -198,6 +200,26 @@ def _bool(d: Mapping[str, Any], key: str) -> bool:
     return v
 
 
+def _success_exit_status(value: Any, source: str) -> tuple[int, ...]:
+    """`SuccessExitStatus`: one integer, or a non-empty list of them, each 1..125, no repeats.
+
+    0 is already success and is not listed. 126 and 127 are the shell's "cannot run" codes, and
+    128+N is death by signal N. Cron's wrapper would treat a declared 128+N as success.
+    """
+    if isinstance(value, bool) or (isinstance(value, list) and not value) or not isinstance(value, (int, list)):
+        raise SchedError(EX_USAGE, f"{source}: SuccessExitStatus must be an integer 1..125 or a non-empty list of them, "
+                                   f"not {value!r}")
+    items = value if isinstance(value, list) else (value,)
+    out: list[int] = []
+    for item in items:
+        if isinstance(item, bool) or not isinstance(item, int) or not 1 <= item <= 125:
+            raise SchedError(EX_USAGE, f"{source}: SuccessExitStatus entries must be integers in 1..125, not {item!r}")
+        if item in out:
+            raise SchedError(EX_USAGE, f"{source}: SuccessExitStatus repeats {item}")
+        out.append(item)
+    return tuple(out)
+
+
 def _abs(d: Mapping[str, Any], key: str) -> str | None:
     v = d.get(key)
     if v is None:
@@ -223,6 +245,7 @@ class Job:
     low_io: bool = False
     process_type: str | None = None
     kill_mode: str | None = None          # systemd KillMode; None: `process` for a oneshot, systemd's default when supervised
+    success_exit_status: tuple[int, ...] = ()  # extra codes 1..125 that systemd and cron treat as success (0 is always success)
     raw: dict[str, Any] = field(default_factory=dict, compare=False)
     source: str = "<dict>"
     worktree: str | None = None           # set when __ADE__ defaulted into a linked worktree: install refuses (exit 2)
@@ -319,10 +342,12 @@ class Job:
         km = kill_mode if kill_mode is not None else raw.get("KillMode")
         if km is not None and km not in KILL_MODES:
             raise SchedError(EX_USAGE, f"{source}: KillMode must be one of {', '.join(KILL_MODES)}, not {km!r}")
+        success = _success_exit_status(raw["SuccessExitStatus"], source) if "SuccessExitStatus" in raw else ()
         return cls(label=label, argv=tuple(argv), env=dict(env), cwd=_abs(raw, "WorkingDirectory"), interval=interval,
                    calendar=tuple(dict(c) for c in cals), run_at_load=_bool(raw, "RunAtLoad"), keep_alive=ka,
                    stdout=_abs(raw, "StandardOutPath"), stderr=_abs(raw, "StandardErrorPath"), nice=nice,
-                   low_io=_bool(raw, "LowPriorityIO"), process_type=pt, kill_mode=km, raw=raw,
+                   low_io=_bool(raw, "LowPriorityIO"), process_type=pt, kill_mode=km,
+                   success_exit_status=success, raw=raw,
                    source=canonical_source(source, default_subst(ade)["__ADE__"]),
                    worktree=worktree, ade_root=os.path.realpath(ade) if ade else None)   # truthiness, like default_subst: an empty --ade is no selection (realpath('') is the cwd)
 
@@ -452,6 +477,9 @@ def render_systemd(job: Job, version: int | None = None) -> tuple[dict[str, str]
             svc.append(f"TimeoutStartSec={to}s")
     if job.effective_kill_mode:
         svc.append(f"KillMode={job.effective_kill_mode}")
+    extra = _extra_success_codes(job)
+    if extra:
+        svc.append("SuccessExitStatus=" + " ".join(str(c) for c in extra))
     svc.append("ExecStart=" + " ".join(_sd_quote(a) for a in job.argv))
     if job.cwd:
         svc.append(f"WorkingDirectory={_sd_pct(job.cwd)}")
@@ -547,6 +575,10 @@ def render_cron(job: Job, home: str | None = None, flock: str | None = "auto") -
         notes.append(f"{job.label}: Nice/LowPriorityIO/ProcessType are ignored on cron")
     if job.kill_mode:
         notes.append(f"{job.label}: KillMode is ignored on cron (cron never kills a job's children)")
+    extra = _extra_success_codes(job)
+    if extra:
+        notes.append(f"{job.label}: SuccessExitStatus {' '.join(str(c) for c in extra)} "
+                     f"is success on cron (the shell wrapper exits 0; a busy flock -n still exits 1)")
     scheds: list[str] = []
     if job.interval is not None:
         s, note = _cron_interval(job.interval)
@@ -576,7 +608,7 @@ def render_cron(job: Job, home: str | None = None, flock: str | None = "auto") -
     else:
         notes.append(f"{job.label}: no flock on PATH: a run that outlasts its interval can overlap the next one")
     cmd += "/usr/bin/env " + " ".join(shlex.quote(f"{k}={v}") for k, v in env.items()) + " "
-    cmd += shlex.join(job.argv)
+    cmd += _cron_command(job)
     if job.stdout and job.stdout == job.stderr:
         cmd += f" >>{shlex.quote(job.stdout)} 2>&1"
     else:
@@ -587,8 +619,24 @@ def render_cron(job: Job, home: str | None = None, flock: str | None = "auto") -
     return "\n".join(lines) + "\n", notes
 
 
+def _extra_success_codes(job: Job) -> tuple[int, ...]:
+    """Codes other than 0. systemd already treats 0 as success, and cron needs no wrapper for it."""
+    return tuple(c for c in job.success_exit_status if c != 0)
+
+
+def _cron_command(job: Job) -> str:
+    """The program, or a `/bin/sh -c` wrapper that exits 0 for `SuccessExitStatus`. The wrapper is the command flock
+    runs, so flock -n's own exit 1 (lock busy) is not remapped."""
+    extra = _extra_success_codes(job)
+    if not extra:
+        return shlex.join(job.argv)
+    cond = " || ".join(f'[ "$rc" -eq {c} ]' for c in extra)
+    script = f'"$@"; rc=$?; if [ "$rc" -eq 0 ] || {cond}; then exit 0; fi; exit "$rc"'
+    return shlex.join(["/bin/sh", "-c", script, "ade-sched", *job.argv])
+
+
 def render_launchd(job: Job) -> str:
-    raw = {k: v for k, v in job.raw.items() if k != "KillMode"}
+    raw = {k: v for k, v in job.raw.items() if k not in LAUNCHD_DROPPED_KEYS}
     text = plistlib.dumps(raw, fmt=plistlib.FMT_XML, sort_keys=False).decode()
     shown = re.sub(r"-{2,}", "-", job.source)   # `--` is illegal in an XML comment (a run of three used to leave two)
     comment = f"<!-- {GENERATED} from {shown}; edit the plist -->"
@@ -808,7 +856,13 @@ def _render(job: Job, c: _Ctx) -> Rendered:
     name = c.backend.name
     if name == "launchd":
         path = c.agents_dir / f"{job.label}.plist"
-        return Rendered(name, {path: render_launchd(job)}, [],
+        extra = _extra_success_codes(job)
+        notes = []
+        if extra:
+            notes.append(f"{job.label}: SuccessExitStatus {' '.join(str(c) for c in extra)} is not applied on launchd "
+                         f"(launchd.plist has no success-exit key; a StartInterval job is not marked failed, "
+                         f"and last exit code stays the program's)")
+        return Rendered(name, {path: render_launchd(job)}, notes,
                         [[c.launchctl, "bootout", f"gui/{c.uid}/{job.label}"],
                          [c.launchctl, "bootstrap", f"gui/{c.uid}", str(path)]])
     if name == "systemd":

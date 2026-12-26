@@ -20,14 +20,16 @@ different items), so the directory is part of the identity and numbers stay as t
     status: open
     order: 0         # optional integer, default 0: see "Render order"
     files: []        # optional, reserved for slice ownership (docs/parallel-dev.md section IV)
+    shared: []       # optional, additive shared paths (docs/parallel-dev.md section IV.2.c)
     deps: []         # optional, reserved: ["carried:121", "slice:MANIFEST/NAME"]
+    kind: docs       # optional lowercase token (e.g. docs, code; docs/parallel-dev.md section VI.3)
     ---
     **Title** (date; context): the item's text, one paragraph; continuation lines indented.
 
 `id` is digits with an optional lowercase letter (`147`, `0a`) and must equal the file name's prefix. `status` must agree
 with the directory: carried=open, stale=stale, closed=closed, done=done. `order` is an integer, default 0 (omit it).
 Lists are written in flow style (`[]`,
-`["a", "b"]`); a key outside id/status/order/files/deps is an error, so a typo is caught. The body starts after the closing
+`["a", "b"]`); a key outside id/status/order/files/deps/shared/kind is an error, so a typo is caught. The body starts after the closing
 `---`; rendered, the item is `<id>. <body>`. A body has no blank lines, no `---` lines, no unindented continuation lines,
 and no line at column 0 that looks like an item number or a heading.
 
@@ -71,9 +73,10 @@ EXIT_OK, EXIT_BAD, EXIT_USAGE = 0, 1, 2
 SECTIONS = ("stale", "carried", "closed", "done")
 STATUS_OF = {"stale": "stale", "carried": "open", "closed": "closed", "done": "done"}
 HEADING_PREFIX = {"stale": "stale", "carried": "carried", "closed": "closed", "done": "done"}
-KEYS = ("id", "status", "order", "files", "deps")
+KEYS = ("id", "status", "order", "files", "deps", "shared", "kind")
 ID_RE = re.compile(r"^[0-9]+[a-z]?$")
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+KIND_RE = re.compile(r"^[a-z][a-z0-9_-]*$")
 ITEM_LINE_RE = re.compile(r"^([0-9]+[a-z]?)\. (\S.*)$")
 DEP_ITEM_RE = re.compile(r"^(stale|carried|closed|done):([0-9]+[a-z]?)$")
 DEP_SLICE_RE = re.compile(r"^slice:[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
@@ -95,9 +98,10 @@ class QueueError(Exception):
 
 class Item:
     def __init__(self, section: str, id_: str, status: str, files: list[str], deps: list[str], body: str, path: str,
-                 order: int = 0):
+                 order: int = 0, shared: list[str] | None = None, kind: str = ""):
         self.section, self.id, self.status, self.order = section, id_, status, order
-        self.files, self.deps, self.body, self.path = files, deps, body, path
+        self.files, self.shared, self.deps, self.kind = files, list(shared) if shared else [], deps, kind
+        self.body, self.path = body, path
 
     def key(self) -> tuple[int, str]:
         m = re.match(r"^([0-9]+)([a-z]?)$", self.id)
@@ -182,8 +186,11 @@ def parse_fragment(text: str, where: str) -> tuple[dict[str, str], str]:
             problems.append("%s:%d: duplicate key %r" % (where, n, k))
         else:
             # a trailing ` # comment` on a list line is allowed
-            if k in ("files", "deps") and "]" in v:
-                v = v[:v.rindex("]") + 1]
+            if k in ("files", "deps", "shared") and "]" in v:
+                idx = v.rindex("]")
+                tail = v[idx + 1:].strip()
+                if not tail or tail.startswith("#"):
+                    v = v[:idx + 1]
             meta[k] = v
     if problems:
         raise QueueError(problems)
@@ -326,16 +333,23 @@ def load(repo: Path) -> tuple[str, dict[str, str], dict[str, list[Item]]]:
                     order = int(meta["order"])
                 else:
                     problems.append("%s: order %r must be an integer" % (rel, meta["order"]))
-            lists: dict[str, list[str]] = {"files": [], "deps": []}
-            for k in ("files", "deps"):
+            kind = ""
+            if "kind" in meta:
+                if KIND_RE.match(meta["kind"]):
+                    kind = meta["kind"]
+                else:
+                    problems.append("%s: kind %r must match %s" % (rel, meta["kind"], KIND_RE.pattern))
+            lists: dict[str, list[str]] = {"files": [], "shared": [], "deps": []}
+            for k in ("files", "shared", "deps"):
                 if k in meta:
                     try:
                         lists[k] = parse_list(meta[k])
                     except ValueError as e:
                         problems.append("%s: %s: %s" % (rel, k, e))
-            for f in lists["files"]:
-                if f.startswith("/") or ".." in f.split("/"):
-                    problems.append("%s: files entry %r must be repo-relative, with no `..`" % (rel, f))
+            for k in ("files", "shared"):
+                for f in lists[k]:
+                    if not f or f != f.strip() or f.startswith("/") or ".." in f.split("/"):
+                        problems.append("%s: %s entry %r must be repo-relative, with no `..`" % (rel, k, f))
             for d in lists["deps"]:
                 if not d or d != d.strip():
                     problems.append("%s: deps entry %r is empty or padded" % (rel, d))
@@ -344,7 +358,9 @@ def load(repo: Path) -> tuple[str, dict[str, str], dict[str, list[Item]]]:
                 problems.append("%s: duplicate id %s in section %s (also %s)" % (rel, id_, sec, seen[id_]))
             seen[id_] = fp.name
             if len(problems) == before:
-                items[sec].append(Item(sec, id_, status, lists["files"], lists["deps"], body, rel, order))
+                items[sec].append(
+                    Item(sec, id_, status, lists["files"], lists["deps"], body, rel, order, lists["shared"], kind)
+                )
     # Only the form of a ref is checked. An item leaves the queue by deleting its fragment (or by a new Done line with a
     # new number), so `carried:121` must stay valid after carried/121-* is gone: the reader treats a ref as blocking
     # while that fragment exists and as satisfied when it does not (docs/parallel-dev.md section VI).

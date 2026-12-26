@@ -11,7 +11,9 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import ctypes
+from functools import cached_property
 from dataclasses import dataclass, field as dataclass_field
+from datetime import datetime
 import hashlib
 import json
 import math
@@ -23,11 +25,14 @@ import struct
 import subprocess
 import sys
 import tempfile
+from threading import Lock
 import time
 import uuid
 from urllib.parse import urlsplit
 
 import ade_coord
+import ade_fleet_config
+from ade_gh_app_token import GhAppTokenError, ss_get_secret_bytes
 from ade_fleet_router import local_host_name
 import ade_lead_of
 import ade_host_parity
@@ -35,12 +40,16 @@ from ade_send_origin import origin_env_for_argv
 import ade_lead_succession as succession
 import ade_send_guard
 import ade_ws_names as ws_names
+from ade_venice_guard import check_venice_launch, labels_dann_role
+import pi_defaults
+import route_agent as router
 from ade_paseo_client import DaemonError, PaseoClient, resolve_paseo_home, snapshot_to_inspect_dict
 from paseo_identity import PaseoIdentityAmbiguousError, resolve_paseo_agent_id
 
 LATEST = "latest.json"
 STATE_ENV = "ADE_TELL_ALL_LOCAL_STATE"
 IDLE_DELAY_SECONDS = 10.0
+QUOTA_READ_LOCK = Lock()
 DANN_HOSTS = {"dann", "techno-euphora"}
 PLAN_COMMAND = re.compile(r"^[/\$](loose|steps)(?=\s|$)", re.IGNORECASE)
 ACTIVE = {"running", "starting", "initializing"}
@@ -763,12 +772,14 @@ def send_environment(caller):
 
 
 def queue_message(client, target, prompt, env):
-    host = getattr(client, "endpoint", None)
-    if host is None:
+    if isinstance(client, RemoteIdleClient):
+        route = ["send", "--server", client.server]
+    else:
         daemon_target = client.target
         host = daemon_target.socket_path if daemon_target.kind == "unix" else daemon_target.host_header
+        route = ["--host", host, "send"]
     try:
-        argv = ["paseo", "--host", host, "send", "--no-wait", "--json", "--behavior", "queue", target, "--prompt", prompt]
+        argv = ["paseo", *route, "--no-wait", "--json", "--behavior", "queue", target, "--prompt", prompt]
         result = subprocess.run(
             argv,
             capture_output=True, text=True, encoding="utf-8", errors="replace",
@@ -813,61 +824,108 @@ def paseo_json(*args, env, allow_status_handshake=False):
 
 
 class RemoteIdleClient:
-    """Read through Paseo's registered endpoint using the normal CLI auth."""
+    """Use the local daemon's authenticated registered-host link for remote reads."""
 
-    def __init__(self, server, endpoint, env):
+    def __init__(self, server, endpoint, env, fleet_host=None):
         self.server = server
         self.endpoint = endpoint
         self.env = env
+        self.fleet_host = fleet_host
 
-    def _read(self, *args):
-        return paseo_json("--host", self.endpoint, *args, env=self.env)
+    @contextmanager
+    def connect(self):
+        with PaseoClient(env=self.env, timeout=10).websocket() as root:
+            with root.routed(self.server) as remote:
+                if remote.server_info.get("serverId") != self.server:
+                    raise DaemonError("live endpoint does not match its registered server ID")
+                yield remote
 
     def verify_server(self):
-        observed = paseo_json("--host", self.endpoint, "daemon", "status",
-                              env=self.env, allow_status_handshake=True)
-        if (not isinstance(observed, dict) or observed.get("connectedDaemon") != "reachable"
-                or observed.get("serverId") != self.server):
-            raise DaemonError("live endpoint does not match its registered server ID")
-
-    def _rows(self, *args):
-        rows = self._read(*args)
-        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
-            raise DaemonError("Paseo remote inventory is not a row list")
-        return rows
+        for attempt in range(2):
+            try:
+                with self.connect():
+                    return
+            except (TimeoutError, DaemonError) as exc:
+                if not isinstance(exc, TimeoutError) and not str(exc).endswith("timed out"):
+                    raise
+                if attempt:
+                    raise DaemonError("registered host verification timed out after two attempts") from None
+                time.sleep(0.25)
 
     def list_agents(self, **_kwargs):
-        return self._rows("ls", "-g", "--background")
+        with self.connect() as remote:
+            return remote.fetch_agents(include_background=True, include_archived=False)
 
     def list_workspaces(self, **_kwargs):
-        return self._rows("workspace", "ls")
+        with self.connect() as remote:
+            return remote.fetch_workspaces(include_background=True)
 
     def list_pending_permissions(self):
-        return self._rows("permit", "ls")
+        with self.connect() as remote:
+            return remote.list_pending_permissions()
 
     def inspect_agent(self, ident, *, cli_shape=True):
-        info = self._read("agent", "inspect", ident)
-        if not isinstance(info, dict) or agent_id(info.get("Id")) != ident or info.get("Archived") is not False:
+        with self.connect() as remote:
+            info = remote.fetch_agent(ident)
+        if agent_id(info.get("id")) != ident or info.get("archivedAt") is not None:
             raise DaemonError("Remote agent could not be verified unarchived")
-        if cli_shape:
-            return info
-        # CLI inspect on older boxes omits labels. Refresh the summary instead of
-        # trusting the sweep's initial inventory for ownership or helper checks.
-        row = next((r for r in self.list_agents() if agent_id(r.get("id")) == ident), None)
-        if row is None or row.get("status") != "idle":
-            raise DaemonError("Remote agent is no longer listed idle")
-        return row | {"status": info.get("Status"), "archivedAt": info.get("ArchivedAt"),
-                      "pendingPermissions": info.get("PendingPermissions"),
-                      "parentAgentId": info.get("ParentAgentId")}
+        return snapshot_to_inspect_dict(info) if cli_shape else info
 
     def iter_agent_timeline_pages(self, ident, *, limit):
-        result = self._read("agent", "logs", ident, "--tail", str(max(limit, 100)))
-        if not isinstance(result, dict) or result.get("agentId") != ident or not isinstance(result.get("items"), list):
-            raise DaemonError("Remote timeline is unavailable")
-        yield result["items"], None, None
+        with self.connect() as remote:
+            yield from remote.iter_agent_timeline_pages(ident, limit=limit)
 
     def get_agent_activity(self, ident, *, limit):
         return {}
+
+    def list_models(self, provider):
+        with self.connect() as remote:
+            reply, _ = remote.rpc({"type": "list_provider_models_request", "provider": provider},
+                                  expected_type="list_provider_models_response")
+        models = reply.get("models")
+        if reply.get("provider") != provider or reply.get("error") or not isinstance(models, list):
+            raise DaemonError("Remote provider catalog unavailable")
+        return models
+
+    def local_latch_records(self):
+        host = self.fleet_host
+        if host is None or not host.ssh_alias:
+            return None
+        # The SSH alias comes from the operator's fleet inventory, keyed by server ID.
+        # The fixed command verifies the default Paseo profile before reading latch state.
+        command = 'cat "$HOME/.paseo/server-id" && "$HOME/src/djbclark-ade/bin/pi-default" --list-local-blocks'
+        try:
+            result = subprocess.run(
+                ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+                 "-o", "ConnectTimeout=3", "--", host.ssh_alias, command],
+                capture_output=True, text=True, timeout=6, check=False,
+            )
+            observed, _, payload = result.stdout.partition("\n")
+            if result.returncode or observed != self.server:
+                return None
+            view = json.loads(payload)
+            if (isinstance(view, dict) and view.get("schema_version") == 1
+                    and isinstance(view.get("blocked"), dict)):
+                return view["blocked"]
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+        return None
+
+    def model_environment(self):
+        # The model helper takes a direct endpoint. Never send the coordinator's
+        # ambient daemon password to it. Scope the managed secret to its known WSS URL.
+        env = self.env.copy()
+        env.pop("PASEO_PASSWORD", None)
+        endpoint = urlsplit(self.endpoint)
+        if (endpoint.scheme == "wss" and endpoint.hostname == "bigmac.greyhound-sidemirror.ts.net"
+                and endpoint.port in {None, 443, 7263}):
+            try:
+                env["PASEO_PASSWORD"] = ss_get_secret_bytes(
+                    "PASEO_BIGMAC_DAEMON_PASSWORD", reason="Authenticate remote Paseo model switch",
+                ).decode("utf-8")
+            except (GhAppTokenError, UnicodeError):
+                return None
+        return env
 
 
 def connected_idle_hosts(env):
@@ -885,7 +943,7 @@ def connected_endpoint(value):
         url = urlsplit(value)
         if url.scheme not in {"ws", "wss", "tcp", "ssh"} or not url.hostname:
             return None
-        if url.password or url.query or url.fragment:
+        if url.password or (url.username and url.scheme != "ssh") or url.query or url.fragment:
             return None
         return value
     except ValueError:
@@ -1096,6 +1154,45 @@ def workspace_meta(row, registered, related=()):
         )
     )
     return {"repo": repo, "box": box, "lead": agent_id(meta.get("lead")), "watch": watch}
+
+
+def registered_standing_watcher_id(env=None):
+    """Return the load-watch registered watcher UUID, or None when proof is absent or unreadable."""
+    source = env if isinstance(env, dict) else os.environ
+    state_dir = Path(source.get("LW_STATE_DIR") or (Path.home() / ".local/state/load-watch"))
+    path = state_dir / "watcher.json"
+    try:
+        raw = path.read_text(encoding="utf-8")
+        data = json.loads(raw)
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("channel") != "paseo":
+        return None
+    target = data.get("target")
+    if not isinstance(target, str) or not target.strip():
+        return None
+    try:
+        return str(uuid.UUID(target.strip()))
+    except ValueError:
+        return None
+
+
+def standing_watcher_row(row, watcher_id=None):
+    """True when structured proof identifies the session as a standing watcher.
+
+    Window display names are human UI labels and are never used (workspace-layout
+    ruling 2026-11-25). Proof is the registered watcher id, `ade.box=WATCH`, or a
+    watcher `ade.role`. Missing proof fails closed.
+    """
+    if not isinstance(row, dict):
+        return False
+    ident = agent_id(row.get("id"))
+    if watcher_id and ident and ident == watcher_id:
+        return True
+    labels = _row_labels(row)
+    if str(labels.get("ade.box") or "").strip().upper() == "WATCH":
+        return True
+    return ws_names.is_watcher_role(labels.get("ade.role"))
 
 
 def reporting_closure(agents, roots, assignments):
@@ -1419,7 +1516,7 @@ def topology_labels(row):
             if key in {"ade.lead", "ade.repo", "ade.box", "ade.placement", "ade.role", "paseo.parent-agent-id"} and safe_text(value, 240)}
 
 
-def preflight_workspace(window, records, live, transcripts):
+def preflight_workspace(window, records, live, transcripts, *, persisted_records=None):
     issues, agents = [], []
     wid = window["workspaceId"]
     try:
@@ -1427,7 +1524,7 @@ def preflight_workspace(window, records, live, transcripts):
     except ValueError:
         cwd = None
         issues.append("missing_or_invalid_workspace_cwd")
-    persisted_ids = {agent_id(row.get("id")) for row in records}
+    persisted_ids = {agent_id(row.get("id")) for row in (records if persisted_records is None else persisted_records)}
     if any(ident not in persisted_ids and row.get("workspaceId") == wid for ident, row in live.items()):
         issues.append("daemon_agent_missing_disk_record")
     if any(row.get("workspaceId") == wid and row.get("status") in ACTIVE for row in live.values()):
@@ -1476,6 +1573,76 @@ def preflight_workspace(window, records, live, transcripts):
             "classification": HANDOFF if issues else READY}
 
 
+MIN_AGENT_PREFIX_HEX = 8
+UUID_PREFIX_RE = re.compile(
+    r"^[0-9a-f]{8}(?:-[0-9a-f]{0,4}(?:-[0-9a-f]{0,4}(?:-[0-9a-f]{0,4}(?:-[0-9a-f]{0,12})?)?)?)?$"
+)
+
+
+def parse_agent_selectors(values):
+    """Flatten repeatable --agents ID[,ID...] options into normalized non-empty tokens."""
+    tokens = []
+    for raw in values or ():
+        if not isinstance(raw, str):
+            raise ValueError("invalid --agents value")
+        for part in raw.split(","):
+            token = part.strip().lower()
+            if not token:
+                raise ValueError("empty agent ID in --agents")
+            tokens.append(token)
+    return tokens
+
+
+def resolve_agent_selectors(tokens, roster_ids, host_ids=None):
+    """Resolve full UUIDs or unique >=8-hex prefixes; fail closed on short, unknown, or host-ambiguous IDs."""
+    all_ids = set(roster_ids) if host_ids is None else (set(host_ids) | set(roster_ids))
+    ordered_all = sorted(all_ids)
+    resolved = set()
+    for token in tokens:
+        if not UUID_PREFIX_RE.fullmatch(token):
+            raise ValueError(
+                f"invalid agent selector {clean(token, 64)!r}: "
+                f"expected a full UUID or a UUID prefix of at least {MIN_AGENT_PREFIX_HEX} hex characters"
+            )
+        if token in all_ids:
+            if token not in roster_ids:
+                raise ValueError(f"unknown agent selector {clean(token, 64)!r}: not found in transfer roster")
+            resolved.add(token)
+            continue
+        matches = [ident for ident in ordered_all if ident.startswith(token)]
+        if not matches:
+            raise ValueError(f"unknown agent selector {clean(token, 64)!r}: not found in transfer roster")
+        if len(matches) > 1:
+            preview = ", ".join(matches[:5])
+            suffix = ", ..." if len(matches) > 5 else ""
+            raise ValueError(
+                f"ambiguous agent selector {clean(token, 64)!r}: matches {len(matches)} agents ({preview}{suffix})"
+            )
+        match = matches[0]
+        if match not in roster_ids:
+            raise ValueError(f"unknown agent selector {clean(token, 64)!r}: not found in transfer roster")
+        resolved.add(match)
+    return resolved
+
+
+def live_only_reasons(disk_row, live_row):
+    """Return exclusion reasons for --live-only (archived, closed, ade.retired=1)."""
+    reasons = []
+    if bool((disk_row or {}).get("archivedAt")) or bool((live_row or {}).get("archivedAt")):
+        reasons.append("archived")
+    status = clean((live_row or {}).get("status") or (disk_row or {}).get("status"), 64).lower()
+    if status == "closed":
+        reasons.append("closed")
+    live_labels = mapping((live_row or {}).get("labels"))
+    disk_labels = mapping((disk_row or {}).get("labels"))
+    retired_val = live_labels.get("ade.retired")
+    if retired_val is None:
+        retired_val = disk_labels.get("ade.retired")
+    if truthy_label(retired_val):
+        reasons.append("retired")
+    return reasons
+
+
 def transfer_plan(args, client):
     source = server_id(client.status().get("serverId"))
     if source == args.dest_server:
@@ -1485,11 +1652,62 @@ def transfer_plan(args, client):
     disk = agent_records(verified_paseo_home(source))
     agents = {agent_id(row.get("id")): row for rows in disk.values() for row in rows if agent_id(row.get("id"))}
     agents.update({ident: agents.get(ident, {}) | row for ident, row in live.items()})
+    all_host_ids = set(agents)
+    agent_tokens = parse_agent_selectors(getattr(args, "agents", ()))
+    live_only = bool(getattr(args, "live_only", False))
+    has_workspace_selector = bool(args.lead or args.repo or args.all_workspaces)
+    if not (has_workspace_selector or agent_tokens):
+        raise ValueError("transfer-plan requires one of --lead, --repo, --all, or --agents")
     config = ade_coord.config() or {}
     members, roots, aliases, edges, selected, meta = select_transfer(
-        windows, agents, config, leads=args.lead, repos=args.repo, all_workspaces=args.all_workspaces)
+        windows, agents, config,
+        leads=args.lead, repos=args.repo,
+        all_workspaces=args.all_workspaces or not has_workspace_selector,
+    )
     if not selected:
         raise ValueError("no eligible workspace matched the transfer selection")
+    wid_disk_by_id = {}
+    wid_live_by_id = {}
+    wid_roster = {}
+    for wid in selected:
+        wid_disk_by_id[wid] = {agent_id(row.get("id")): row for row in disk[wid] if agent_id(row.get("id"))}
+        wid_live_by_id[wid] = {ident: row for ident, row in live.items() if row.get("workspaceId") == wid}
+        wid_roster[wid] = set(wid_disk_by_id[wid]) | set(wid_live_by_id[wid])
+    roster_ids = set().union(*wid_roster.values()) if wid_roster else set()
+    wanted_agents = resolve_agent_selectors(agent_tokens, roster_ids, host_ids=all_host_ids) if agent_tokens else None
+    if not has_workspace_selector and wanted_agents is not None:
+        selected = {wid for wid in selected if wid_roster[wid] & wanted_agents}
+    filtering = bool(live_only or wanted_agents is not None)
+    excluded_agents = []
+    selected_agent_ids = set()
+    kept_by_wid = {}
+    if filtering:
+        for wid in sorted(selected):
+            kept = set()
+            for ident in sorted(wid_roster[wid]):
+                reasons = []
+                if live_only:
+                    reasons.extend(live_only_reasons(wid_disk_by_id[wid].get(ident), wid_live_by_id[wid].get(ident)))
+                if wanted_agents is not None and ident not in wanted_agents:
+                    reasons.append("not_in_agents")
+                if reasons:
+                    excluded_agents.append({"agent_id": ident, "reason": ", ".join(reasons)})
+                else:
+                    kept.add(ident)
+            if wanted_agents is not None:
+                for row in disk[wid]:
+                    if not agent_id(row.get("id")):
+                        excluded_agents.append({
+                            "agent_id": clean(row.get("id"), 64) or None,
+                            "reason": "invalid_agent_id",
+                        })
+            if kept:
+                kept_by_wid[wid] = kept
+                selected_agent_ids.update(kept)
+        selected = set(kept_by_wid)
+        if not selected:
+            raise ValueError("no eligible agents matched the transfer selection")
+        excluded_agents.sort(key=lambda item: (item["agent_id"] is None, item["agent_id"] or ""))
     transcripts = Transcripts()
     order = {"LEAD": 0, "WORKER": 1, "WORKTREE": 2, "OTHER": 4}
     imported_ids = set()
@@ -1498,7 +1716,13 @@ def transfer_plan(args, client):
                                                  meta[wid]["box"], wid)):
         if not ws_names.WKS_RE.fullmatch(wid):
             raise ValueError("invalid source workspace ID")
-        window = preflight_workspace(windows[wid], disk[wid], live, transcripts)
+        if filtering:
+            kept = kept_by_wid[wid]
+            ws_records = [row for row in disk[wid]
+                          if agent_id(row.get("id")) in kept or (not agent_id(row.get("id")) and wanted_agents is None)]
+        else:
+            ws_records = disk[wid]
+        window = preflight_workspace(windows[wid], ws_records, live, transcripts, persisted_records=disk[wid])
         slug = re.sub(r"[^a-z0-9]+", "-", clean(windows[wid].get("name") or windows[wid].get("title"), 80).lower()).strip("-")
         window.update(box=meta[wid]["box"], repo=clean(meta[wid]["repo"]),
                       destination_cwd=str(root / f"{slug or 'workspace'}-{wid}"),
@@ -1521,8 +1745,19 @@ def transfer_plan(args, client):
                     owner = candidates.pop()
             row["old_lead_id"] = owner
         output.append(window)
-    excluded_roles = role_actions(config, set(members) - imported_ids)
-    parity_providers = {row["provider"] for w in output for row in w["agents"]} & set(ade_host_parity.PROVIDERS)
+    excluded_ids = {e["agent_id"] for e in excluded_agents if e.get("agent_id")}
+    if has_workspace_selector:
+        role_scope_members = set(members)
+    else:
+        role_scope_members, _, _ = reporting_closure(agents, wanted_agents, assignment_owners(config))
+    excluded_roles = role_actions(config, (role_scope_members | excluded_ids) - imported_ids)
+    selected_live_ids = selected_agent_ids if filtering else {
+        ident for wid in selected for ident in wid_live_by_id[wid]
+    }
+    parity_providers = (
+        {row["provider"] for w in output for row in w["agents"]}
+        | {row.get("provider") for ident, row in live.items() if ident in selected_live_ids}
+    ) & set(ade_host_parity.PROVIDERS)
     parity_report = None
     if args.dest_parity_report:
         try:
@@ -1534,10 +1769,21 @@ def transfer_plan(args, client):
         "version": 1, "source_server_id": source, "dest_server_id": args.dest_server,
         "destination_parity": {"providers": sorted(parity_providers), "ok": parity_blocker is None,
                                "blocker": parity_blocker},
-        "dest_root": str(root), "leads": sorted(roots), "workspaces": output,
+        "dest_root": str(root), "leads": sorted(roots & imported_ids) if filtering else sorted(roots),
+        "workspaces": output,
+        "excluded": excluded_agents,
         "coordination_roles": role_actions(config, imported_ids),
         "excluded_coordination_roles": excluded_roles,
         "eligible_for_native_set": all(w["classification"] == READY for w in output) and not excluded_roles and parity_blocker is None,
+        "native_transfer_limits": {
+            "native_providers": sorted(NATIVE),
+            # Measured 2026-12-24 (runner parity #1839 follow-up): grok and cursor seats
+            # classify cross_host_handoff_required by design until their session snapshot
+            # coverage lands; route them through the manual JSONL path deliberately.
+            "note": "providers outside native_providers have no native session-snapshot "
+                    "coverage and are classified cross_host_handoff_required; transfer them "
+                    "via the acknowledged cross-host handoff path, not by editing NATIVE",
+        },
         "recommended_mode": "Copy",
         "handoff_guidance": FALLBACK,
         "watch_guidance": WATCH_SEPARATE,
@@ -1818,6 +2064,128 @@ def transfer_rebind(args, client, caller):
     return result
 
 
+LOOSE_COMMAND = re.compile(r"^[/\$]loose(?=\s|$)", re.IGNORECASE)
+QUOTA_KIND = "bulk"
+
+
+def quota_pool(provider, model):
+    provider_part, _, summary_model = (provider or "").partition("/")
+    provider, model = provider_part, model or summary_model
+    namespace = model.partition("/")[0].lower()
+    if provider in {"pi", "opencode"} and namespace in router.pi_account_providers():
+        service, account = router.pi_account_providers()[namespace]
+        return service, account, namespace
+    service = router.dispatch_service_name(provider, model)
+    if service in router.PI_ACCOUNT_POOLS or (provider in {"pi", "opencode"} and service == "opencode-go"):
+        return "", None, ""
+    return service, None, service
+
+
+def sweep_model(info):
+    model = snapshot_to_inspect_dict(info)["Model"] or ""
+    if model == "-":
+        model = (info.get("provider") or "").partition("/")[2]
+    return model if isinstance(model, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._:/+@-]*", model) else ""
+
+
+def sweep_account_reading(info, service, account):
+    aliases = (router.POLICY.get("routing") or {}).get("sweep_account_labels") or {}
+    label = aliases.get(service, {}).get(account, account)
+    readings = info.get("pi_account_readings") or {}
+    return readings.get(account) or readings.get(label) or {}
+
+
+def quota_reason(provider, model, quota, latches, *, repo=None, cap=None, require_reading=False, elapsed=0.0):
+    service, account, key = quota_pool(provider, model)
+    if not key:
+        return "quota-unknown"
+    blocked = "latched" if service in latches or key in latches else cap
+    if blocked and not require_reading:
+        return blocked
+    info = quota.get(service) or quota.get(router.PI_ACCOUNT_POOLS.get(service)) or {}
+    if account is not None:
+        if info.get("excluded"):
+            return "exhausted"
+        info = sweep_account_reading(info, service, account)
+    age = router._clean_age(info.get("age_s"))
+    left = router._pct(info.get("remaining"))
+    if age is None or age + elapsed > router.STALE_SOFT or left is None:
+        return "quota-unknown"
+    if left == 0:
+        return blocked or "exhausted"
+    if service.startswith("claude") and "fable" in model.lower():
+        cap = router._pct((info.get("sublimits") or {}).get("fable"))
+        cap_age = router._clean_age((info.get("sublimit_ages") or {}).get("fable"))
+        if cap is None or cap_age is None or cap_age + elapsed > router.STALE_SOFT:
+            return "quota-unknown"
+        left = min(left, cap)
+        if left == 0:
+            return "exhausted"
+    if blocked:
+        return blocked
+    if router.plenty_remaining(info) is None:
+        return "quota-unknown"
+    scope = router.REPO_SCOPED.get(service)
+    floor = max(15.0, info.get("floor_percent") or 0, scope.min_headroom if scope else 0)
+    svc = router.BY_NAME.get(service)
+    if left < floor or (svc and not router.pool_fits(
+            svc, QUOTA_KIND, dict(info, remaining=left), min_headroom=floor, repo=repo)):
+        return "below-floor"
+    return "healthy"
+
+
+def choose_sweep_model(model, catalog, quota, latches, repo, role, *, elapsed=0.0):
+    _, _, current = quota_pool("pi", model)
+    blocked = latches | {current}
+    available = {candidate for candidate in catalog
+                 if isinstance(candidate, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._:/+@-]*", candidate)
+                 and "/" in candidate
+                 and not candidate.lower().startswith(("openai/", "antigravity/"))
+                 and check_venice_launch("pi", candidate)[0]
+                 and quota_reason("pi", candidate, quota, blocked, repo=repo, elapsed=elapsed) == "healthy"}
+    unaccepted = router.pi_unaccepted_services(role=role)
+    disabled = router.operator_disabled()
+    service, account, _ = quota_pool("pi", model)
+    if account is not None and service not in unaccepted | disabled:
+        same = []
+        for candidate in sorted(available):
+            other, other_account, _ = quota_pool("pi", candidate)
+            if (other != service or other_account == account
+                    or candidate.partition("/")[2] != model.partition("/")[2]):
+                continue
+            info = quota.get(service) or quota.get(router.PI_ACCOUNT_POOLS[service]) or {}
+            reading = sweep_account_reading(info, service, other_account)
+            if (not reading.get("requires_operator_approval")
+                    and not router.candidate_block(router.BY_NAME[service], {service: reading}, repo,
+                                                 pi_unaccepted=unaccepted, role=role)):
+                same.append((reading["remaining"], candidate))
+        if same:
+            return max(same)[1]
+    result = pi_defaults.choose(QUOTA_KIND, sorted(available), quota=quota, excluded=latches,
+                                repo=repo, scope_repo=repo, role=role)
+    return result.get("model_id")
+
+
+def agent_updated_epoch(info):
+    value = info.get("updatedAt")
+    if isinstance(value, str):
+        try:
+            stamp = datetime.fromisoformat(value)
+            if stamp.tzinfo is not None:
+                return stamp.timestamp()
+        except (ValueError, OverflowError):
+            pass
+    return 0.0
+
+
+@dataclass
+class QuotaDelivery:
+    model: str
+    sent_after: float
+    excluded: frozenset[str]
+    retried: bool = False
+
+
 class Monitor:
     def __init__(self, args, client, caller, *, clock=time.monotonic, sleep=time.sleep, server=None):
         self.args = args
@@ -1838,6 +2206,294 @@ class Monitor:
         self.assignments = {}
         self.skipped = {}
         self._seeded = False
+
+        self.quota_checks = {}
+        self.quota_switches = []
+        self.closed_depleted = {}
+        self.skipped_latch_rows = 0
+        self.unknown_latch_rows = 0
+        self.switched_deliveries = {}
+        self._host_quota = None
+        self._quota_read_at = None
+
+    def quota_enabled(self):
+        return (getattr(self.args, "idle_only", False)
+                and not getattr(self.args, "no_quota_switch", False)
+                and LOOSE_COMMAND.match(self.args.message or ""))
+
+    def host_quota(self):
+        if self.remote:
+            with QUOTA_READ_LOCK:
+                self._quota_read_at = self.clock()
+                return router.load_snapshot(bypass_memo=True)[0]
+        if self._host_quota is None:
+            with QUOTA_READ_LOCK:
+                self._quota_read_at = self.clock()
+                self._host_quota = router.load_snapshot(bypass_memo=True)[0]
+        return self._host_quota
+
+    def quota_elapsed(self):
+        return max(0.0, self.clock() - self._quota_read_at) if self._quota_read_at is not None else 0.0
+
+    @cached_property
+    def target_latch_records(self):
+        return self.client.local_latch_records() if self.remote else {}
+
+    @cached_property
+    def external_latch_view(self):
+        try:
+            _, fleet = pi_defaults.fleet_latch_records()
+        except (ade_coord.CoordinationError, OSError, ValueError):
+            fleet = None
+        target = self.target_latch_records
+        if self.remote and fleet is None and target is None:
+            return None
+        active, skipped, unknown = set(), 0, 0
+        for source in (fleet, target):
+            records, uncertain, unknown_keys = pi_defaults.parse_latches(source or {})
+            active.update(uncertain)
+            active.update(key for key, record in records.items() if router.pi_latch_active(record))
+            skipped += len(uncertain)
+            unknown += unknown_keys
+        return active, skipped, unknown
+
+    def host_latches(self):
+        view = self.external_latch_view
+        if view is None:
+            return None
+        # A concurrent monitor can discover a cap during this pass. Its local
+        # latch must apply to the next send without repeating the remote reads.
+        active, skipped, unknown = view
+        local = router.pi_blocked_services()
+        try:
+            records, uncertain, unknown_keys = pi_defaults.parse_latches(pi_defaults.local_latch_records())
+        except (OSError, ValueError):
+            records, uncertain, unknown_keys = {}, set(), 0
+        self.skipped_latch_rows = skipped + len(uncertain)
+        self.unknown_latch_rows = unknown + unknown_keys
+        return active | local | uncertain | {key for key, record in records.items() if router.pi_latch_active(record)}
+
+    def model_command(self, *args):
+        argv = [str(Path(__file__).with_name("paseo-set-model")), *args]
+        env = self.env
+        if self.remote:
+            endpoint = ade_send_guard.cli_endpoint(self.client.endpoint)
+            env = self.client.model_environment() if endpoint else None
+            if env is None:
+                raise OSError("remote model endpoint authentication unavailable")
+            status = paseo_json("--host", endpoint, "daemon", "status", env=env, allow_status_handshake=True)
+            if (not isinstance(status, dict) or status.get("connectedDaemon") != "reachable"
+                    or status.get("serverId") != self.server):
+                raise OSError("remote model endpoint identity could not be verified")
+            argv.extend(("--host", endpoint))
+        return subprocess.run(argv, env=env, capture_output=True, text=True, timeout=20, check=False)
+
+    def sweep_repo(self, cwd, labels):
+        if not self.remote:
+            return router.repo_of(cwd) if cwd else None
+        if isinstance(cwd, str) and any(
+                part == "techno-euphora" or part.startswith("techno-euphora-") for part in Path(cwd).parts):
+            return "techno-euphora"
+        repo = labels.get("ade.repo")
+        return repo.casefold() if isinstance(repo, str) else None
+
+    def skip_dann(self, labels, repo):
+        own_sweep = not self.remote and local_host_name().casefold() in DANN_HOSTS
+        return not own_sweep and (bool(labels_dann_role(labels)) or repo == "techno-euphora")
+
+    def quota_prepare(self, target, info, *, dry_run=False, failed=None, excluded=frozenset(),
+                      require_quiescent=None, allow_error_state=False, allow_closed_state=False):
+        labels = _row_labels(info)
+        cwd = info.get("cwd")
+        repo = self.sweep_repo(cwd, labels)
+        if self.skip_dann(labels, repo):
+            self.quota_checks[target] = {"id": target, "reason": "Dann runs its own sweeps"}
+            return False, None
+        model, provider = sweep_model(info), info.get("provider", "")
+        role = "techno-euphora-lead" if repo == "techno-euphora" else labels.get("ade.role")
+        quota = self.host_quota()
+        pi = provider == "pi"
+        latches = self.host_latches() if pi else set()
+        cap = None
+        check = {"id": target, "pool": quota_pool(provider, model)[2]}
+        self.quota_checks[target] = check
+        if pi and failed is None and info.get("lastError"):
+            try:
+                outcome = pi_defaults.latch_from_snapshot(
+                    dict(info, model=model), target, dry_run=dry_run, allow_idle=True)
+            except (OSError, ValueError):
+                check.update(reason="latch-state-unavailable", outcome="could not evaluate observed cap")
+                return False, None
+            if outcome["outcome"] in {"would_latch", "latched"}:
+                cap = outcome["reason"]
+                excluded = excluded | {outcome["service"]}
+                if outcome["outcome"] == "latched":
+                    check["fleet_latch_published"] = outcome["fleet_published"]
+        reason = ("host-quota-latch-unverified" if latches is None else
+                  quota_reason(provider, model, quota, latches, repo=repo, cap=cap,
+                               require_reading=self.remote and pi, elapsed=self.quota_elapsed()))
+        check["reason"] = reason
+        if reason == "healthy" and failed is None:
+            return True, None
+        if reason in {"quota-unknown", "host-quota-latch-unverified"}:
+            check["outcome"] = "quota not checked"
+            return (not self.remote or not pi) and failed is None, None
+        if provider != "pi":
+            if reason == "below-floor":
+                check["outcome"] = "native-provider: below dispatch floor with quota remaining"
+                return True, None
+            check["outcome"] = "native-provider: see docs/quota-recovery.md rung 1 or self-handoff"
+            return False, None
+        blocked = latches | excluded
+        if failed:
+            blocked.add(failed)
+        try:
+            catalog = [row.get("id") for row in self.client.list_models("pi") if isinstance(row, dict)]
+            replacement = choose_sweep_model(model, catalog, quota, blocked, repo, role,
+                                             elapsed=self.quota_elapsed())
+        except (DaemonError, OSError, ValueError):
+            replacement = None
+        if not replacement:
+            check["outcome"] = "no eligible replacement"
+            return reason == "below-floor" and failed is None, None
+        if dry_run:
+            check["planned_model"] = replacement
+            return False, None
+        fresh, _, _ = self._final_eligibility_check(
+            target, self.args.non_worker,
+            allow_error=failed is not None or allow_error_state,
+            allow_closed=allow_closed_state)
+        current_latches = self.host_latches()
+        if (fresh is None or fresh.get("provider") != provider or sweep_model(fresh) != model
+                or fresh.get("cwd") != cwd or _row_labels(fresh) != labels or current_latches is None):
+            check["outcome"] = "eligibility changed before switch"
+            return False, None
+        elapsed = self.quota_elapsed()
+        current_reason = quota_reason(provider, model, quota, current_latches, repo=repo,
+                                      require_reading=self.remote, elapsed=elapsed)
+        if failed is None and current_reason in {"healthy", "quota-unknown"}:
+            check["reason"] = current_reason
+            check["outcome"] = "quota not checked" if current_reason == "quota-unknown" else "pool recovered"
+            return current_reason == "healthy" or not self.remote, None
+        if quota_reason("pi", replacement, quota, current_latches, repo=repo, elapsed=elapsed) != "healthy":
+            check["outcome"] = "eligibility changed before switch"
+            return failed is None and current_reason == "below-floor", None
+        event = {"id": target, "host": getattr(self, "host", local_host_name()), "from": model,
+                 "to": replacement, "reason": reason, "readback_ok": False}
+        self.quota_switches.append(event)
+        quiescent = require_quiescent if require_quiescent is not None else bool(failed)
+        set_flags = ("--require-quiescent",) if quiescent else ("--require-idle",)
+        try:
+            result = self.model_command("set", target, replacement, *set_flags)
+            readback = self.model_command("get", target, "--json")
+            view = json.loads(readback.stdout) if readback.returncode == 0 else {}
+            event["readback_ok"] = (isinstance(view, dict) and view.get("id") == target
+                                    and view.get("provider") == "pi" and view.get("model") == replacement
+                                    and view.get("archived") is False)
+            if result.returncode == 0 and event["readback_ok"]:
+                return True, replacement
+        except (DaemonError, OSError, ValueError, subprocess.SubprocessError):
+            pass
+        check["outcome"] = "switch failed or readback did not match"
+        return False, None
+
+    def replacement_unlatched(self, model):
+        latches = self.host_latches()
+        service, _, key = quota_pool("pi", model)
+        return latches is not None and service not in latches and key not in latches
+
+    def retry_quota_cap(self, delivery):
+        record = self.switched_deliveries.get(delivery.message_id)
+        if record is None:
+            return
+        target = delivery.target
+        if self.snapshot.status(target) != "error":
+            return
+        info, _, _ = self._final_eligibility_check(target, self.args.non_worker, allow_error=True)
+        if (info is None or sweep_model(info) != record.model
+                or agent_updated_epoch(info) <= record.sent_after):
+            return
+        try:
+            outcome = pi_defaults.latch_from_snapshot(dict(info, model=record.model), target, dry_run=False)
+        except (OSError, ValueError):
+            self.quota_checks[target]["outcome"] = "confirmed cap but latch write failed"
+            del self.switched_deliveries[delivery.message_id]
+            return
+        if outcome["outcome"] != "latched":
+            if outcome["outcome"] == "expired_cap":
+                del self.switched_deliveries[delivery.message_id]
+            return
+        del self.switched_deliveries[delivery.message_id]
+        delivery.status = "quota-cap"
+        if record.retried:
+            self.quota_checks[target]["fleet_latch_published"] = outcome["fleet_published"]
+            self.quota_checks[target]["outcome"] = "fallback also capped and latched"
+            return
+        ready, replacement = self.quota_prepare(target, info, failed=outcome["service"], excluded=record.excluded)
+        self.quota_checks[target]["fleet_latch_published"] = outcome["fleet_published"]
+        if not ready:
+            return
+        fresh, _, _ = self._final_eligibility_check(target, self.args.non_worker, allow_error=True)
+        if fresh is None or sweep_model(fresh) != replacement or not self.replacement_unlatched(replacement):
+            return
+        message_id = str(uuid.uuid4())
+        prompt = self.prompt(delivery.covered, message_id)
+        sent_after = max(time.time(), agent_updated_epoch(fresh))
+        status = queue_message(self.client, target, prompt, self.env)
+        self.deliveries.append(Delivery(target, delivery.covered, message_id, status))
+        if status in {"queued", "sent", "completed"}:
+            self.switched_deliveries[message_id] = QuotaDelivery(replacement, sent_after, record.excluded, retried=True)
+
+    def inspect_closed_quota(self, target, row, quota, latches):
+        if broadcast_exclusion_reason(target, row, self.assignments, self.args.non_worker):
+            return
+        model = sweep_model(row)
+        provider = row.get("provider", "")
+        reason = quota_reason(provider, model, quota, latches if provider == "pi" else set(),
+                              elapsed=self.quota_elapsed())
+        if reason not in {"healthy", "quota-unknown", "below-floor"}:
+            self.closed_depleted[target] = {
+                "agent": self.snapshot.describe(target),
+                "pool": quota_pool(row.get("provider", ""), model)[2], "reason": reason,
+            }
+
+    def reconcile_standing_watcher_quota(self):
+        """Switch depleted standing watchers before loose delivery, without waiting for a /loose send."""
+        if not self.quota_enabled():
+            return
+        watcher_id = registered_standing_watcher_id()
+        for ident in sorted(self.snapshot.agents):
+            if ident == self.caller or not standing_watcher_row(self.snapshot.agents[ident], watcher_id):
+                continue
+            status = self.snapshot.status(ident)
+            if status not in {"idle", "closed", "error"}:
+                continue
+            allow_error = status == "error"
+            allow_closed = status == "closed"
+            info, _, _ = self._final_eligibility_check(
+                ident, self.args.non_worker, allow_error=allow_error, allow_closed=allow_closed)
+            if info is None:
+                continue
+            provider = info.get("provider", "")
+            model = sweep_model(info)
+            quota = self.host_quota()
+            latches = self.host_latches() if provider == "pi" else set()
+            if latches is None:
+                continue
+            repo = self.sweep_repo(info.get("cwd"), _row_labels(info))
+            reason = quota_reason(
+                provider, model, quota, latches, repo=repo, cap=None,
+                require_reading=self.remote and provider == "pi", elapsed=self.quota_elapsed(),
+            )
+            if reason in {"healthy", "quota-unknown"}:
+                continue
+            ready, replacement = self.quota_prepare(
+                ident, info, require_quiescent=allow_error or allow_closed,
+                allow_error_state=allow_error, allow_closed_state=allow_closed,
+            )
+            if ready and replacement:
+                outcome = self.quota_checks.get(ident, {}).get("outcome")
+                self.quota_checks[ident]["outcome"] = outcome or "standing-watcher reconciled"
 
     def _mode_name(self):
         return "quiet" if self.args.quiet else ("idle" if getattr(self.args, "idle_only", False) else "broadcast")
@@ -1899,6 +2555,9 @@ class Monitor:
                 self.record_skip(ident, f"vanished ({status})", status_override=status)
 
     def refresh(self):
+        self.__dict__.pop("target_latch_records", None)
+        self.__dict__.pop("external_latch_view", None)
+        self.skipped_latch_rows = self.unknown_latch_rows = 0
         if self.remote:
             self.client.verify_server()
         self.snapshot = Snapshot.read(self.client, self.server, self.caller)
@@ -1951,6 +2610,14 @@ class Monitor:
                         for ident in delivery.covered:
                             if ident != caller and (not scoped or ident in scope):
                                 self.required.add(ident)
+                closed = {ident for ident in scope if ident != caller and self.snapshot.status(ident) == "closed"}
+                if closed and self.quota_enabled():
+                    quota = self.host_quota()
+                    latches = (self.host_latches() if any(
+                        self.snapshot.agents[ident].get("provider") == "pi" for ident in closed) else set())
+                    for ident in sorted(closed):
+                        self.inspect_closed_quota(ident, self.snapshot.agents[ident], quota, latches or set())
+                self.reconcile_standing_watcher_quota()
                 for ident in sorted(scope):
                     if ident == caller or ident not in self.snapshot.agents:
                         continue
@@ -2070,10 +2737,11 @@ class Monitor:
         else:
             self.groups.pop(target, None)
 
-    def _final_eligibility_check(self, target, non_worker, *, allow_running=False):
+    def _final_eligibility_check(self, target, non_worker, *, allow_running=False, allow_error=False,
+                                 allow_closed=False):
         """Run fresh send-guard, inspect, worker, and permission checks before mutating/sending."""
         try:
-            location = {"remote_host": self.client.endpoint} if self.remote else {}
+            location = {"remote_server": self.server} if self.remote else {}
             decision = ade_send_guard.guard(target, env=self.env, source="tell-all-local", **location)
             guard_reason = clean(decision.reason)
             guard_unverified = (
@@ -2090,6 +2758,10 @@ class Monitor:
             if reason:
                 return None, reason, fresh_status
             allowed_statuses = {"idle", "running"} if allow_running else {"idle"}
+            if allow_error:
+                allowed_statuses.add("error")
+            if allow_closed:
+                allowed_statuses.add("closed")
             if (agent_id(info.get("id")) != target or not local_row(info, self.server)
                     or info.get("archivedAt") is not None or fresh_status not in allowed_statuses
                     or info.get("pendingPermissions") != []
@@ -2101,10 +2773,54 @@ class Monitor:
         except (DaemonError, ade_coord.CoordinationError, succession.SuccessionError, OSError):
             return None, "Paseo or ownership data unavailable during final send check", None
 
+    def has_pi_latch_targets(self):
+        return self.quota_enabled() and hasattr(self, "groups") and any(
+            row.get("provider") == "pi" and ident != self.caller
+            and (ident in self.groups or row.get("status") in {"error", "closed"})
+            and (not self.args.lead or ident in (self.initial_scope or ()))
+            and not broadcast_exclusion_reason(ident, row, self.assignments, self.args.non_worker)
+            for ident, row in self.snapshot.agents.items()
+        )
+
+    def publish_visible_caps(self):
+        if not self.has_pi_latch_targets():
+            return
+        if self.remote:
+            records = self.target_latch_records
+            if records:
+                valid, _, _ = pi_defaults.parse_latches(records)
+                pi_defaults.publish_latch_records(valid)
+        delivered = {delivery.target for delivery in self.deliveries}
+        for ident, row in self.snapshot.agents.items():
+            if (ident == self.caller or ident in delivered or row.get("status") != "error"
+                    or (self.args.lead and ident not in (self.initial_scope or ()))
+                    or row.get("provider") != "pi"
+                    or broadcast_exclusion_reason(ident, row, self.assignments, self.args.non_worker)):
+                continue
+            labels = _row_labels(row)
+            if self.skip_dann(labels, self.sweep_repo(row.get("cwd"), labels)):
+                continue
+            try:
+                fresh = self.client.inspect_agent(ident, cli_shape=False)
+                outcome = pi_defaults.latch_from_snapshot(
+                    dict(fresh, model=sweep_model(fresh)), ident, dry_run=False, allow_observation_time=False)
+            except (DaemonError, OSError, ValueError):
+                continue
+            if outcome["outcome"] == "latched":
+                self.quota_checks[ident] = {
+                    "id": ident, "pool": outcome["service"], "reason": "confirmed-cap",
+                    "outcome": ("fleet latch recorded" if outcome.get("fleet_published")
+                                else "local latch recorded; fleet publication unavailable"),
+                }
+
     def deliver(self):
-        for delivery in self.deliveries:
-            if delivery.status != "acknowledged" and self.check_ack(delivery):
+        for delivery in list(self.deliveries):
+            if delivery.status in {"acknowledged", "quota-cap"}:
+                continue
+            if self.check_ack(delivery):
                 delivery.status = "acknowledged"
+            elif self.quota_enabled():
+                self.retry_quota_cap(delivery)
 
         acknowledged = self.acknowledged()
         attempted = defaultdict(set)
@@ -2142,6 +2858,23 @@ class Monitor:
                 else:
                     self.blocked[target] = fail_reason
                 continue
+            replacement = None
+            if self.quota_enabled():
+                before = sweep_model(info)
+                original_pool = quota_pool(info.get("provider", ""), before)[2]
+                ready, replacement = self.quota_prepare(target, info)
+                if not ready:
+                    self._skip_waiting(target, waiting, self.quota_checks[target]["reason"])
+                    continue
+                info, fail_reason, fresh_status = self._final_eligibility_check(target, non_worker)
+                sent_model = replacement or before
+                # Re-read after the inspect RPC. A parallel monitor can latch this pool while it is in flight.
+                if (info is None or sweep_model(info) != sent_model
+                        or ((replacement or info.get("provider") == "pi")
+                            and not self.replacement_unlatched(sent_model))):
+                    self._skip_waiting(target, waiting, fail_reason or "model or latch eligibility changed before send",
+                                       status_override=fresh_status)
+                    continue
             plan_mode_status = ""
             provider_value = info.get("provider") or self.snapshot.agents.get(target, {}).get("provider")
             plan_codex = getattr(self.args, "codex_plan_mode", False) and is_codex_provider(provider_value)
@@ -2151,8 +2884,12 @@ class Monitor:
                 plan_mode_status = "plugin-requested"
             message_id = str(uuid.uuid4())
             prompt = self.prompt(waiting, message_id, plan_mode=plan_mode_status == "plugin-requested")
+            sent_after = max(time.time(), agent_updated_epoch(info))
             status = queue_message(self.client, target, prompt, self.env)
             self.deliveries.append(Delivery(target, waiting | {target}, message_id, status, plan_mode_status))
+            if self.quota_enabled() and provider_value == "pi" and status in {"queued", "sent", "completed"}:
+                excluded = frozenset({original_pool}) if replacement else frozenset()
+                self.switched_deliveries[message_id] = QuotaDelivery(sweep_model(info), sent_after, excluded)
             sent_in_pass += 1
 
     def prompt(self, workers, message_id, *, plan_mode=False):
@@ -2225,6 +2962,17 @@ class Monitor:
         }
         if self.args.message is not None:
             payload["message_sha256"] = message_digest(self.args.message)
+        if self.quota_enabled():
+            if kind == "plan":
+                for target in sorted(self.groups):
+                    info, _, _ = self._final_eligibility_check(target, self.args.non_worker)
+                    if info is not None:
+                        self.quota_prepare(target, info, dry_run=True)
+            payload["quota_checks"] = list(self.quota_checks.values())
+            payload["quota_switches"] = self.quota_switches
+            payload["skipped_latch_rows"] = self.skipped_latch_rows
+            payload["unknown_latch_rows"] = self.unknown_latch_rows
+            payload["closed_depleted"] = list(self.closed_depleted.values())
         if self.skipped or getattr(self.args, "idle_only", False) or getattr(self.args, "non_worker", False):
             payload["skipped"] = [self.skipped[ident] for ident in sorted(self.skipped)]
         if self.args.lead:
@@ -2248,6 +2996,9 @@ class Monitor:
                 info = self.client.inspect_agent(ident)
             except DaemonError:
                 info = {"error": "Paseo inspect unavailable"}
+            if self.quota_enabled() and ident in self.quota_checks:
+                return {"agent": self.snapshot.describe(ident),
+                        "quota_check": self.quota_checks[ident]}
             try:
                 activity = self.client.get_agent_activity(ident, limit=5)
             except DaemonError:
@@ -2312,6 +3063,10 @@ class FleetIdleSweep:
             self.unavailable["?"] = {"host": "?", "reason": "connected-host discovery failed"}
             return
 
+        try:
+            fleet_config = ade_fleet_config.load_fleet_config()
+        except (OSError, ValueError):
+            fleet_config = None
         endpoints = {}
         endpoint_owners = {}
         for row in rows:
@@ -2347,8 +3102,13 @@ class FleetIdleSweep:
                     self.unavailable.setdefault(ambiguous, {"server_id": ambiguous, "host": label,
                                                             "reason": "endpoint shared by multiple server IDs"})
                 continue
-            client = RemoteIdleClient(ident, raw_endpoint, local.env)
+            fleet_host = fleet_config.host_by_server_id(ident) if fleet_config else None
+            if fleet_host and fleet_host.name in DANN_HOSTS:
+                self.excluded.append({"server_id": ident, "host": host, "reason": "Dann runs its own sweeps"})
+                continue
+            client = RemoteIdleClient(ident, raw_endpoint, local.env, fleet_host)
             monitor = Monitor(self.args, client, local.caller, clock=self.clock, sleep=self.sleep, server=ident)
+            monitor.host = host
             self.monitors[ident] = (host, monitor)
 
     def seed_from_latest(self, directory_fd):
@@ -2371,23 +3131,32 @@ class FleetIdleSweep:
             server, (_, monitor) = item
             try:
                 getattr(monitor, method)()
-            except (DaemonError, OSError, ade_coord.CoordinationError, succession.SuccessionError):
-                return server
+            except (DaemonError, OSError, ade_coord.CoordinationError, succession.SuccessionError) as exc:
+                reason = "verification timed out after two attempts" if str(exc).endswith("after two attempts") else None
+                return server, f"{method} failed" + (f": {reason}" if reason else "")
             return None
 
         work = [(server, box) for server, box in self.monitors.items()
-                if method != "deliver" or server not in self.failures]
+                if method == "refresh" or server not in self.failures]
         if work:
             with ThreadPoolExecutor(max_workers=min(8, len(work))) as pool:
-                for server in pool.map(invoke, work):
-                    if server is not None:
-                        self.failures[server] = f"{method} failed"
+                for failure in pool.map(invoke, work):
+                    if failure is not None:
+                        server, reason = failure
+                        self.failures[server] = reason
 
     def refresh(self):
         self.failures.clear()
         self._each("refresh")
 
     def deliver(self):
+        if any(m.has_pi_latch_targets() for _, m in self.monitors.values()):
+            try:
+                valid, _, _ = pi_defaults.parse_latches(pi_defaults.local_latch_records())
+                pi_defaults.publish_latch_records(valid)
+            except (OSError, ValueError):
+                pass
+            self._each("publish_visible_caps")
         self._each("deliver")
 
     def pending(self):
@@ -2405,6 +3174,8 @@ class FleetIdleSweep:
             combined["message_sha256"] = message_digest(self.args.message)
         keys = ("running", "local_tui_processes_without_paseo_id", "caller_owned",
                 "plan", "acknowledged", "pending", "deliveries", "skipped")
+        if any(m.quota_enabled() for _, m in self.monitors.values()):
+            keys += ("quota_checks", "quota_switches", "closed_depleted")
         if diagnose:
             keys += ("diagnostics",)
         for key in keys:
@@ -2417,7 +3188,11 @@ class FleetIdleSweep:
             if not hasattr(monitor, "groups"):
                 continue
             box = monitor.report(kind, number, start, diagnose=diagnose and not failure)
-            combined["hosts"].append(scope | {"pending": box["pending"], "acknowledged": box["acknowledged"]})
+            host_report = scope | {"pending": box["pending"], "acknowledged": box["acknowledged"]}
+            if "skipped_latch_rows" in box:
+                host_report["skipped_latch_rows"] = box["skipped_latch_rows"]
+                host_report["unknown_latch_rows"] = box["unknown_latch_rows"]
+            combined["hosts"].append(host_report)
             for key in keys:
                 for row in box.get(key, ()):
                     combined[key].append(row | scope if isinstance(row, dict) else row)
@@ -2516,6 +3291,8 @@ def parse_args(argv):
             command.set_defaults(quiet=True, message=None, direct=False, idle_only=False, non_worker=False, delay=0.0, codex_plan_mode=False)
             command.add_argument("positional_reason", nargs="?")
         elif name == "idle":
+            command.add_argument("--no-quota-switch", action="store_true",
+                                 help="bypass the /loose quota check and model switching")
             command.set_defaults(quiet=False, reason=None, direct=True, idle_only=True, non_worker=False)
             command.add_argument("positional_message", nargs="?")
             command.add_argument("--message")
@@ -2553,10 +3330,14 @@ def parse_args(argv):
     reset.add_argument("agent", type=lead_argument)
     reset.add_argument("--json", action="store_true")
     transfer = subcommands.add_parser("transfer-plan")
-    selection = transfer.add_mutually_exclusive_group(required=True)
+    selection = transfer.add_mutually_exclusive_group(required=False)
     selection.add_argument("--lead", type=lead_argument, action="append", default=[])
     selection.add_argument("--repo", type=ws_names.check_repo, action="append", default=[])
     selection.add_argument("--all", dest="all_workspaces", action="store_true")
+    transfer.add_argument("--agents", action="append", default=[], metavar="ID[,ID...]",
+                          help="restrict plan to specific agent UUIDs or unique prefixes (comma-separated or repeatable)")
+    transfer.add_argument("--live-only", action="store_true",
+                          help="exclude archived, closed, and ade.retired=1 agents from the plan")
     transfer.add_argument("--dest-server", type=server_id, required=True)
     transfer.add_argument("--dest-root", required=True)
     transfer.add_argument("--dest-parity-report", type=Path,
@@ -2572,7 +3353,11 @@ def parse_args(argv):
     rebind.add_argument("--reconcile-unsent-orientation", type=lead_argument, action="append", default=[])
     rebind.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
-    if args.command in {"status", "reset-plan-mode", "transfer-plan", "transfer-rebind"}:
+    if args.command == "transfer-plan":
+        if not (args.lead or args.repo or args.all_workspaces or args.agents):
+            parser.error("transfer-plan requires one of --lead, --repo, --all, or --agents")
+        return args
+    if args.command in {"status", "reset-plan-mode", "transfer-rebind"}:
         return args
     if args.command == "idle":
         positional_msg = getattr(args, "positional_message", None)

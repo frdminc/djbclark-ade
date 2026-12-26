@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""macroscope-gate: read-only. Which Macroscope review modes may an agent afford right now?
+
+Reads the live prepaid balance of one workspace over the Macroscope REST API (key via sudo-secretspec; the
+script re-runs itself under `sudo-secretspec run` when the key is not in the environment), prices the diff
+in each detection mode and says which modes fit the spend policy of skills/macroscope-review. It never
+requests a review, never changes a setting and never prints the key.
+
+  macroscope-gate --workspace frdminc --pr https://github.com/frdminc/REPO/pull/N
+  macroscope-gate --workspace djbclark --kb 30
+  macroscope-gate --workspace frdminc --kb 30 --balance 19.72      # offline, no API call
+  add --json for machine output; exit 0 = at least one mode fits, 1 = none fits, 2 = usage or API error
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+
+# docs.macroscope.com/pricing, read 2026-12-21: US$ per KB of raw diff, 10 KB minimum, US$10 maximum per review.
+RATES = {"budget": 0.025, "balanced": 0.05, "precise": 0.06, "ultra": 0.20}
+MIN_KB = 10.0
+MAX_REVIEW = 10.0
+# Largest share of the available balance one review may cost, per mode (djbclark workspace); the frdminc
+# workspace uses half of each (operator, 2026-12-21: "very sparing" there).
+SHARE = {"budget": 0.10, "balanced": 0.06, "precise": 0.04, "ultra": 0.02}
+FLOOR = 2.0  # never spend the balance below this many dollars
+WORKSPACES = {
+    "djbclark": ("GITHUB_USER/131936", "MACROSCOPE_API_KEY", 1.0),
+    "frdminc": ("GITHUB_ORGANIZATION/317366463", "MACROSCOPE_API_KEY_FRDMINC", 0.5),
+}
+API = "https://api.macroscope.com/api/v1/workspaces/"
+
+
+def price(kb: float, mode: str) -> float:
+    """Dollars for one review of `kb` KB of diff in `mode` (10 KB minimum, US$10 cap)."""
+    return round(min(MAX_REVIEW, max(kb, MIN_KB) * RATES[mode]), 4)
+
+
+def plan(balance: float, kb: float, scale: float) -> list[dict]:
+    rows = []
+    for mode in RATES:
+        cost = price(kb, mode)
+        cap = round(balance * SHARE[mode] * scale, 4)
+        left = round(balance - cost, 4)
+        ok = cost <= cap and left >= FLOOR
+        why = "fits" if ok else (f"cost {cost:.2f} > per-review cap {cap:.2f}" if cost > cap else f"leaves {left:.2f} < floor {FLOOR:.2f}")
+        rows.append({"mode": mode, "est_cost": cost, "cap": cap, "balance_after": left, "allowed": ok, "why": why})
+    return rows
+
+
+def fetch_balance(ws: str, keyname: str, argv: list[str]) -> float:
+    key = os.environ.get(keyname)
+    if not key:
+        if os.environ.get("MACROSCOPE_GATE_REEXEC"):  # we already re-ran under sudo-secretspec: never loop
+            raise KeyError(f"{keyname} was not injected by sudo-secretspec run (declared on this host?)")
+        os.environ["MACROSCOPE_GATE_REEXEC"] = "1"
+        os.execvp("sudo-secretspec", ["sudo-secretspec", "run", "--reason", "macroscope-gate: read balance", "--",
+                                      sys.executable, os.path.abspath(__file__), *argv])
+    req = urllib.request.Request(API + ws + "/billing/balance", headers={"Authorization": "Bearer " + key})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return float(json.load(r)["balance"]["availableBalance"]["amount"])
+
+
+def pr_kb(url: str) -> float:
+    # `gh pr diff` raw unified diff bytes, the quantity Macroscope bills.
+    m = re.fullmatch(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)/?", url)
+    if not m:
+        raise ValueError(f"not a github.com pull request URL: {url!r}")
+    repo, num = m.group(1), m.group(2)
+    out = subprocess.run(["gh", "pr", "diff", num, "--repo", repo], capture_output=True, check=True, timeout=120).stdout
+    return len(out) / 1024
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    p.add_argument("--workspace", choices=sorted(WORKSPACES), default="frdminc")
+    g = p.add_mutually_exclusive_group(required=True)
+    g.add_argument("--kb", type=float)
+    g.add_argument("--pr", help="PR URL; the diff size is measured with gh")
+    p.add_argument("--balance", type=float, help="skip the API call and use this available balance")
+    p.add_argument("--json", action="store_true")
+    a = p.parse_args(argv)
+    ws, keyname, scale = WORKSPACES[a.workspace]
+    try:
+        kb = a.kb if a.kb is not None else pr_kb(a.pr)
+        bal = a.balance if a.balance is not None else fetch_balance(ws, keyname, argv if argv is not None else sys.argv[1:])
+    except (urllib.error.URLError, subprocess.SubprocessError, KeyError, ValueError, TypeError, OSError) as e:
+        print(f"macroscope-gate: {type(e).__name__}: {e}", file=sys.stderr)
+        return 2
+    rows = plan(bal, kb, scale)
+    best = [r["mode"] for r in rows if r["allowed"]]
+    if a.json:
+        print(json.dumps({"workspace": a.workspace, "available": bal, "diff_kb": round(kb, 1), "modes": rows, "allowed": best}))
+    else:
+        print(f"workspace {a.workspace}: available US${bal:.2f}, diff {kb:.1f} KB (billed as at least {MIN_KB:.0f} KB)")
+        for r in rows:
+            print(f"  {r['mode']:<9} est US${r['est_cost']:.2f}  cap US${r['cap']:.2f}  {'OK  ' if r['allowed'] else 'NO  '} {r['why']}")
+        print("allowed modes: " + (", ".join(best) if best else "none (do not request; tell the lead if the diff is high-risk)"))
+    return 0 if best else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

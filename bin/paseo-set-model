@@ -1,7 +1,7 @@
 #!/usr/bin/env -S python3 -I
 """paseo-set-model: inspect or switch a live Paseo agent's model in place, or list agents.
 
-  paseo-set-model [--host HOST] [--cli-dist DIR] set <agent> <model> [--dry-run] [--host HOST]
+  paseo-set-model [--host HOST] [--cli-dist DIR] set <agent> <model> [--dry-run] [--require-idle | --require-quiescent] [--host HOST]
   paseo-set-model [--host HOST] [--cli-dist DIR] get <agent> [--json] [--host HOST]
   paseo-set-model [--host HOST] [--cli-dist DIR] list --json [--host HOST]
   paseo-set-model [--cli-dist DIR] autoaccept <agent> [--dry-run]
@@ -445,7 +445,7 @@ def main(argv: list[str]) -> int:
     if cmd == "set":
         flags = [a for a in rest if a.startswith("-")]
         pos = [a for a in rest if not a.startswith("-")]
-        if len(pos) != 2 or any(not p for p in pos) or any(f != "--dry-run" for f in flags):
+        if len(pos) != 2 or any(not p for p in pos) or any(f not in {"--dry-run", "--require-idle", "--require-quiescent"} for f in flags):
             return usage()
         bin_dir = str(Path(os.path.realpath(__file__)).parent)
         if bin_dir not in sys.path:

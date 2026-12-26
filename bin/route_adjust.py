@@ -353,12 +353,13 @@ def _event(name: str, kind: str, now: datetime, **fields: Any) -> dict[str, Any]
     return {"event": name, "kind": kind, "at": _iso(now), **fields}
 
 
-def _names_never(never: set[str], svc: Any, model: str) -> bool:
+def _names_never(never: set[str], svc: Any, model: str, *, agent: str = "") -> bool:
     """Exact matches only: the pool name, its agent, a model's provider prefix, or an `omp-` family name.
     Never a substring of the model id ("composer" contains "omp")."""
     provider = model.split("/", 1)[0] if "/" in model else ""
-    names = {svc.name, svc.acp_agent, getattr(svc, "agent", ""), provider}
-    return bool(names & never) or any(n.startswith(f"{x}-") for n in (svc.name, svc.acp_agent) for x in never)
+    eff_agent = agent or svc.acp_agent
+    names = {svc.name, svc.acp_agent, eff_agent, getattr(svc, "agent", ""), provider}
+    return bool(names & never) or any(n.startswith(f"{x}-") for n in (svc.name, svc.acp_agent, eff_agent) for x in never)
 
 
 def _refusal(router: Any, kind: str, choice: Any, cfg: dict[str, Any]) -> str | None:
@@ -366,7 +367,8 @@ def _refusal(router: Any, kind: str, choice: Any, cfg: dict[str, Any]) -> str | 
     svc = choice.service
     parts = (choice.model or "").split()
     model = parts[0] if parts else ""
-    if _names_never(set(cfg["never_target"]), svc, model):
+    eff_agent = getattr(choice, "effective_agent", svc.acp_agent)
+    if _names_never(set(cfg["never_target"]), svc, model, agent=eff_agent):
         return f"{svc.name} is in [routing.adjust].never_target"
     if kind == "frontier" and not (router.is_frontier_slice_model(model)):
         return (f"frontier slice would run on {svc.name} {model or '(no model)'}, "

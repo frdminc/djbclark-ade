@@ -52,8 +52,11 @@ churn can no longer break skill loading):
   `sudo-secretspec/SKILL.md`. This works for versioned package paths such as the Nix store
   and Homebrew's Cellar. Discovery trusts the first `sudo-secretspec` on `PATH` as it trusts
   the user-writable source checkout. The daily ADE tool updater repairs package links on hosts
-  where it runs. Run `skill-everywhere secretspec sudo-secretspec` for immediate repair after an
-  upgrade. `--check --all` names the fallback when used and exits 1 if the executable is
+  where it runs. Its scoped refresh visits only these two skills and reports missing package
+  skills as warnings. Run `skill-everywhere secretspec sudo-secretspec` for immediate repair after
+  an upgrade. To keep the skills removed, [mask the daily refresh](ade-tool-updates.md#disable-the-secretspec-skill-refresh)
+  before running `skill-everywhere --remove secretspec sudo-secretspec`.
+  `--check --all` names the fallback when used and exits 1 if the executable is
   installed but the selected root lacks `sudo-secretspec/SKILL.md`. An explicit
   `SKILL_EVERYWHERE_SECRETSPEC` disables the fallback. This root resolves after public,
   private, site and handqa, and before `chrome-use`. Both complete skill directories are symlinked

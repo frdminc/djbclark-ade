@@ -5,5 +5,5 @@
     "eslint/no-self-compare": "error",
     "eslint/no-unreachable-loop": "error"
   },
-  "ignorePatterns": [".claude/helpers/graft-hooks.cjs", ".cursor/hooks/graft-hooks.cjs"]
+  "ignorePatterns": [".claude/helpers/graft-hooks.cjs", ".cursor/hooks/graft-hooks.cjs", ".trail/hook.cjs"]
 }

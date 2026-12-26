@@ -33,12 +33,20 @@ At most one finding per queue item, with the stable key `host|agentId|itemId`, a
 
 | Kind | Rule | Meaning |
 |---|---|---|
-| `held-idle` | `held=true`, agent not running or compacting, any age (`--grace` defaults to 0 since 2026-12-18) | **ALERT** (severity `alert`; every other kind is `warn`): on Fork 15+ nothing waits for an up-arrow click, so this is a bug there; on an older daemon it needs the click or a new prompt (pass `--grace 60` to keep the old latency) |
+| `held-idle` | `held=true`, agent not running or compacting, and the `paseo ls` status is `idle`, or readiness is present and not busy while `ls` still says `running` or `initializing` (that word can be older than the queue read). Age above `--grace` (default 0 since 2026-12-18) | **ALERT** (severity `alert`): on Fork 15+ an idle agent auto-drains, so this is a bug there; on an older daemon it needs the click or a new prompt (pass `--grace 60` to keep the old latency). This is the only alert kind |
+| `held-closed` | same, status `closed` | **warn**: a closed agent does not drain until it is reopened. The notice says the target is closed and needs reopening, and that this is not an up-arrow. Notified once per item under the same dedup and `--renotify-after` rules |
+| `held-error` | same, status `error` | **warn**: the agent is in error and will not drain until that is cleared. Not an up-arrow. Warn, so a quota or crash error is not mistaken for the up-arrow alert |
+| `held-initializing` | same, status `initializing`, and the queue has no readiness object | **warn**: the agent has not reached idle yet, so a held item is expected. Not an up-arrow. When readiness is present and says not busy, a stale `initializing` word is `held-idle` instead |
+| `held-other` | same, a status that is missing or unknown | **warn**: never labeled idle. The notice names the cleaned status. Never used for `running` or `initializing` when readiness says the agent is not busy |
 | `stuck-idle` | not held, agent idle, no pending permission, item older than `--stuck-after` (120 s) | the idle drain did not happen |
 | `stuck-dispatching` | `state=dispatching`, age exceeds `--dispatching-after` (120 s), regardless of whether the agent is running | dispatch started and has yet to complete |
 | `aged-running` | agent running or compacting, item older than its delivery-class budget | class 0: 30 s, 1: 120 s, 2: 300 s, class 3 or none: 1800 s (flags above) |
 
-The other three kinds apply when `state` is absent or `queued`. Comparisons are strictly greater-than, so an item exactly at a threshold is not reported (`held-idle` with the default grace of 0 reports any held item on an idle agent; `--grace N` restores the threshold). Each finding and the JSON carry `severity`; `--notify` text and the `hermes-ping` line start with `ALERT ` for a `held-idle` item. "Agent not running for more than the grace" is
+The status word is the agent's `paseo ls` status, stripped and lowercased. The known words are `initializing`, `idle`, `running`, `error` and `closed` (the same set `bin/pi_defaults.py` accepts). Queue readiness still decides busy versus not: a running or compacting agent stays on the `aged-running` budget even when `ls` says `closed`. When readiness is present and says the agent is not busy, a stale `running` or `initializing` word is `held-idle`: readiness wins, because the list snapshot is older than the queue read. With no readiness object, `ls` status `running` is busy and `initializing` is `held-initializing`. `closed` and `error` keep their warn kinds whether or not readiness is present. A missing or unknown word is `held-other`. `--grace` applies to every held non-busy kind, not only `held-idle`.
+
+`ade-uparrow-smoke` counts only `held-idle` and `stuck-idle`. The warn kinds above do not fail that gate. `ade-selfeval` does not read these kinds.
+
+The kinds other than `stuck-dispatching` apply when `state` is absent or `queued`. Comparisons are strictly greater-than, so an item exactly at a threshold is not reported (`held-idle` with the default grace of 0 reports any held item on an idle agent; `--grace N` restores the threshold for every held non-busy kind). Each finding and the JSON carry `severity`; `--notify` text and the `hermes-ping` line start with `ALERT ` only for a `held-idle` item. "Agent not running for more than the grace" is
 approximated by the item's age because the queue payload carries no idle-since time. Context printed with each finding:
 `steerBlockedReason`, `pendingPermissionsCount`, the sender kind (an item with `sender.kind=user` is what a `paseo send` without
 `PASEO_AGENT_ID` makes, for example from a launchd script; the 2026-12-17 smoke test showed these stay held after a Stop until a human clicks),
@@ -83,8 +91,7 @@ warns and reads as empty.
 
 **Per-item cooldown (`--renotify-after S`, default 3600, 0 = off).** An item that keeps changing kind (its agent keeps starting and stopping
 while the message stays queued) would be a new finding at every flip, up to one notice per run. So the same item, `host|agentId|itemId`
-whatever its kind, is notified at most once per cooldown. The time of each notice is kept in a `notified` map in the same `seen.json`
-(a file written before the cooldown existed has none and reads as empty). A flip inside the cooldown is **deferred, not dropped**: it is not
+whatever its kind, is notified at most once per cooldown, except that a finding whose severity is higher than the severity last sent for that item is not held back: a warn that becomes an alert goes out at once. Each `notified` value is `{"at": iso, "severity": "warn"|"alert"}`. A file that still stores a bare ISO timestamp keeps that cooldown and has no severity to compare, so it does not escalate; the next successful send rewrites the entry. A file written before the cooldown existed has no `notified` map and reads as empty. A flip inside the cooldown is **deferred, not dropped**: it is not
 marked seen, so when the cooldown ends it is a new finding again and is notified if it still exists; a flip that persists is reported late
 (at most one cooldown late), never lost. A failed send does not start the cooldown. Entries of `notified` expire after the same 30 days as
 stale keys. `--json` shows `notify.heldBack` (findings held by the cooldown this run) and `notify.new` counts only the findings not held back.
@@ -119,7 +126,7 @@ Scheduled (2026-12-17, operator `/steps`) by the job `com.djbclark.ade-queue-age
 `ade-job-run`. The job has no host filter: `ade-sched reconcile --yes` installs it on **every Mac and Linux host that runs reconcile from this
 repo** (a launchd agent on a Mac, a systemd user timer on Linux, NixOS included), and each host watches only its own local daemon. A host with
 no registered watcher falls back to `hermes-ping` for every new batch. The job log (`run.log`) is in `~/.local/state/djbclark-ade/queue-age-job/`,
-apart from the tool's own 0700 state directory `queue-age/`. Exit 1 (findings) is normal: a systemd unit reads `failed` after such a run (see
+apart from the tool's own 0700 state directory `queue-age/`. Exit 1 (findings) is normal. The job's `SuccessExitStatus` of 1 makes the systemd unit successful and the cron wrapper exit 0; exit 2 and 3 still fail. Launchd records the real exit code and does not mark the job failed (see
 scheduling.md). The send guard shim needs python3: the job hands it this interpreter's directory, `/run/current-system/sw/bin` and an absolute
 `ADE_PYTHON`, and if the guard cannot run (the shim file is missing from the checkout or from `--paseo-guard BIN`, no python3, or no `bin/ade-paseo-guard`) the notice goes to `hermes-ping`, never through an
 unguarded `paseo send` (unless `--paseo-guard ''` was given).

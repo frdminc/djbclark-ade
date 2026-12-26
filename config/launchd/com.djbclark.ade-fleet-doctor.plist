@@ -1,5 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Exit 1 is actionable drift (docs/fleet-load-distribution.md). SuccessExitStatus is ade-sched's key:
+     systemd and cron treat 1 as success; launchd keeps the real exit code. Exit 2 stays a failure. -->
 <plist version="1.0">
 <dict>
   <key>Label</key><string>com.djbclark.ade-fleet-doctor</string>
@@ -14,6 +16,10 @@
   </array>
   <key>StartInterval</key><integer>900</integer>
   <key>RunAtLoad</key><true/>
+  <key>SuccessExitStatus</key>
+  <array>
+    <integer>1</integer>
+  </array>
   <key>EnvironmentVariables</key>
   <dict>
     <key>PATH</key><string>__HOME__/.local/bin:/run/current-system/sw/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>

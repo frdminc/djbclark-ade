@@ -15,15 +15,15 @@ or `--non-worker` when the operator asks for that narrower sweep.
 ## Procedure
 
 1. **Check quota and preview targets.**
-   Run `aiuse --available --json` so you do not fire into exhausted pools, then
-   preview the direct idle target list:
+   Preview eligibility and exact-pool quota with the same merged readings as the router:
    ```bash
    ~/src/djbclark-ade/bin/ade-tell-all-local idle --codex-plan-mode --dry-run --json \
      --message '/loose
    Follow ~/src/djbclark-ade/skills/loose/SKILL.md for this session.'
    ```
-   Review `plan`, `skipped`, and `unavailable_hosts`. Skip internal, Herald, baton-writer, retired,
-   archived, closed, busy, and permission-blocked sessions.
+   Review `plan`, `quota_checks`, `closed_depleted`, `skipped`, and `unavailable_hosts`.
+   A planned model is a preview. The live sweep checks quota and confirmed-failure
+   latches again. Closed sessions with confirmed depletion are listed separately.
 
 2. **Direct idle sweep.**
    Launch once in the background (`run_in_background: true`,
@@ -36,6 +36,24 @@ or `--non-worker` when the operator asks for that narrower sweep.
    - Each box has its own stagger (`--delay 10` seconds by default). The sweep
      rechecks eligibility before each send. Reports identify each box by its
      registered server ID and show unavailable boxes.
+   - The sweep checks the model's exact account or quota family before each
+     `/loose`. A depleted Pi session can switch in place to an accepted,
+     in-scope model with fresh headroom. It verifies the new model before
+     sending. If the switched turn reports a confirmed cap, the sweep latches
+     the pool and tries at most one fallback.
+   - The coordinator's merged quota applies to the same account on every box.
+     Missing or stale readings hold remote Pi sends. Confirmed failure latches
+     from the coordinator, the target, and fleet coordination exclude a Pi pool.
+     Without fleet coordination, the sweep needs an authenticated read of the
+     target's local latches before it can send to a remote Pi session.
+   - Remote inventory, checks, and queued delivery use the registered Paseo
+     connection. A remote Pi switch verifies the direct endpoint and reads
+     the model back on that host before queuing the audit. Unavailable
+     authentication or readback holds the send.
+   - Native sessions with unverified readings or positive quota below their
+     dispatch floor receive the audit unchanged. Depleted native sessions
+     are listed with the [rung 1 or self-handoff path](../../docs/quota-recovery.md).
+     Use `--no-quota-switch` to explicitly bypass quota checks and switching.
    - `--codex-plan-mode` leaves the leading slash invocation for eligible
      non-worker Codex tabs so a daemon-side Plan Mode plugin can own the turn.
      Hosts without the prompt hook receive the sweep in their current mode.
@@ -59,7 +77,7 @@ or `--non-worker` when the operator asks for that narrower sweep.
 
    For any eligible `idle` Paseo agent still missed (e.g.,
    became idle during the sweep), use the same mode and eligibility checks,
-   then send `/loose` with a timeline-only ACK. For a `herdr` terminal agent without a Paseo bridge, use
+   then rerun the quota-aware sweep with coverage from the previous report. For a `herdr` terminal agent without a Paseo bridge, use
    the documented `skills/agent-surfaces/SKILL.md` fallback routes
    (`SendMessage` or a receiver-named reply file — do not require a Paseo
    timeline ACK), and explicitly report any unreachable agent.

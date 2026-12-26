@@ -34,8 +34,10 @@ attempt and page after the call budget runs out. The repository and job ID
 key deduplicates results across overlapping windows.
 
 A pending detail request that returns HTTP 404 is dropped and counted in
-`deleted_runs`. Stale listings of that run are ignored within the lookback.
-Other API failures stay retryable and are reported. Repository discovery problems,
+`deleted_runs` only if the repository's run listing or metadata lookup succeeds
+in the same sample. When repository access cannot be confirmed, the run stays
+pending and the API error is reported. Stale listings of a confirmed deletion
+are ignored within the lookback. Other API failures stay retryable. Repository discovery problems,
 API errors, and low quota can delay coverage. In-flight data is a series of
 observations made throughout a batch.
 
@@ -84,7 +86,8 @@ deleting the unseen tip. Branches already absent upstream when the job first
 runs lack deletion evidence and are retained.
 
 Apply prefers the fine-grained mirror credential named by
-`sync.mirror_secret_name` (default `GITHUB_TOKEN_DANJCLA_CI_MIRROR`).
+`sync.mirror_secret_name` (default `GITHUB_TOKEN_DANJCLA_CI_MIRROR`). Custom
+names must start with `GITHUB_TOKEN_`.
 `sudo-secretspec run --reason ... --` injects the value into the push helper.
 The helper passes the selected credential as `ADE_CI_PUSH_TOKEN` to Git and
 its password helper using the child environment. The configured token covers
@@ -116,7 +119,17 @@ push and repository failures, 2 for usage, and 3 for environment or credentials.
 
 The inventory offers two unchosen, five-minute jobs for vps-hub.
 The lead installs them there after reviewing the dry-run, danjcla permissions,
-and the projected first-sync cost. Keep the two inventory intervals and
+and the projected first-sync cost. To install the sync job from the canonical
+checkout on vps-hub:
+
+```sh
+bin/ade-sched --backend systemd install config/launchd/com.djbclark.ade-ci-pools-sync.plist \
+  --set "__STATE__=$HOME/.local/state/djbclark-ade/ade-ci-pools-sync-job" \
+  --ade "$HOME/src/djbclark-ade"
+```
+
+This activates the timer. The catalog entry remains `chosen = false` until
+explicitly opted in there. Keep the two inventory intervals and
 `config/ci-pools.toml` in sync. Start collection on December 20, 2026 and review
 daily with `bin/ade-ci-pools report --days 1`. Record the first-sync run count
 once the apply job has run. Leave per-run routing with its

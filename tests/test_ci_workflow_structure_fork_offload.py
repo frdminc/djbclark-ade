@@ -109,7 +109,11 @@ def test_tests_jobs_share_the_opt_in_verifier():
     ):
         assert compare["if"] == "env.FORK_CI_VERIFY == 'true'"
         assert verifier["if"] == "steps.ci_trees.outputs.match == 'true'"
-        assert verifier["timeout-minutes"] == 2
+        assert verifier["timeout-minutes"] == 12
+        assert verifier["env"]["FORK_CI_RUN_WAIT_SECONDS"] == 480
+        assert verifier["env"]["FORK_CI_POLL_SECONDS"] == 15
+        assert "fork CI run not found after" in verifier["run"]
+        assert "fork CI pending/failed" in verifier["run"]
         assert verifier["env"]["FORK_CI_API_TOKEN"] == "${{ github.token }}"
         assert workflow["permissions"] == {"contents": "read"}
         assert "permissions" not in jobs[name]
@@ -225,6 +229,7 @@ print(status, end="")
         "ADE_FORK_CI_CURL": str(fake_curl), "SCENARIO": scenario,
         "CALLS": str(calls), "FORK_CI_API_TOKEN": token,
         "FORK_CI_REPO": repo, "FORK_CI_WORKFLOW": "fork-ci.yml",
+        "FORK_CI_RUN_WAIT_SECONDS": "0", "FORK_CI_POLL_SECONDS": "1",
         "HEAD_SHA": sha, "HEAD_BRANCH": "cloud/topic",
         "RUNS": json.dumps({"workflow_runs": [] if scenario == "missing-run" else [
             run | mismatches.get(scenario, {})
@@ -250,4 +255,7 @@ print(status, end="")
         assert f"https://github.com/{repo}/actions/runs/123" in result.stdout
     else:
         assert result.returncode == 1
-        assert "fork CI pending/failed:" in result.stderr
+        if scenario == "missing-run":
+            assert "fork CI run not found after" in result.stderr
+        else:
+            assert "fork CI pending/failed:" in result.stderr

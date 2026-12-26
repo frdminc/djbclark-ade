@@ -38,8 +38,9 @@ def load_acceptance(path: Path | None = None) -> dict[str, dict[str, Any]]:
 
 
 def routing_pi_services() -> list[str]:
-    return sorted(s.name for s in router.SERVICES
-                  if s.acp_agent == "pi" and not s.retired and not router.is_never_routed(s.name))
+    return sorted({router.pi_acceptance_pool(s) for s in router.SERVICES
+                   if (s.acp_agent == "pi" or s.fallback_agent == "pi")
+                   and not s.retired and not router.is_never_routed(s.name)})
 
 
 def unaccepted_auto_services(path: Path | None = None, *, role: str | None = None) -> set[str]:

@@ -667,6 +667,33 @@ class TestNodeHalf(unittest.TestCase):
         self.assertIn("set: claude-opus-5-5 -> claude-sonnet-5-5", r.stdout)
         self.assertEqual(self.model_of("aaaaaaa"), "claude-sonnet-5-5")
 
+    def test_quota_switch_flags_refuse_a_running_agent(self):
+        for flag in ("--require-idle", "--require-quiescent"):
+            r = self.run_cli("set", "aaaaaaa", "claude-sonnet-5-5", flag)
+            self.assertEqual(r.returncode, 1, r.stderr)
+            self.assertEqual(self.model_of("aaaaaaa"), "claude-opus-5-5")
+
+    def test_require_quiescent_switches_closed_and_error_agents(self):
+        for status in ("closed", "error"):
+            target = dict(AGENTS[0], status=status, pendingPermissions=[])
+            (self.daemon / "agents.json").write_text(json.dumps([target]))
+            refused = self.run_cli("set", "aaaaaaa", "claude-sonnet-5-5", "--require-idle")
+            self.assertEqual(refused.returncode, 1, refused.stderr)
+            switched = self.run_cli("set", "aaaaaaa", "claude-sonnet-5-5", "--require-quiescent")
+            self.assertEqual(switched.returncode, 0, switched.stderr)
+            self.assertEqual(self.model_of("aaaaaaa"), "claude-sonnet-5-5")
+
+    def test_model_switch_requires_an_explicit_empty_pending_card_list(self):
+        target = dict(AGENTS[0], status="idle")
+        for value in (None, [{"id": "elicitation:test"}], []):
+            if value is None:
+                target.pop("pendingPermissions", None)
+            else:
+                target["pendingPermissions"] = value
+            (self.daemon / "agents.json").write_text(json.dumps([target]))
+            result = self.run_cli("set", "aaaaaaa", "claude-sonnet-5-5", "--require-idle")
+            self.assertEqual(result.returncode, 0 if value == [] else 1, result.stderr)
+
     def test_get_reports_agent_model_and_json(self):
         r = self.run_cli("get", "aaaaaaa")
         self.assertEqual(r.returncode, 0, r.stderr)

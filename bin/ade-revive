@@ -1,11 +1,25 @@
 #!/usr/bin/env -S python3 -I
-"""ade-revive: safely un-archive a non-replaced Paseo agent and prove it live (queue #97, 2026-11-24).
+"""ade-revive: safely un-archive a non-replaced Paseo agent and prove it live, or re-task a worker for round N (queue #97, 2026-11-24; #1836, 2026-12-21).
 
 Usage:
   ade-revive ID [--reason TEXT] [--message TEXT] [--allow-any] [--dry-run] [--json] [--timeout S] [--paseo PATH]
+  ade-revive retask ID --report PATH --prompt-file PATH [--round N] [--role ROLE] [--msg-id ID]
+                    [--reason TEXT] [--allow-any] [--dry-run] [--json] [--timeout S]
+                    [--paseo PATH] [--coord PATH]
 
 Supported revive path so idle-archiving sweeps can archive agents freely while `bin/ade_send_guard.py` keeps
 refusing careless `paseo send` calls to archived agents (docs/archived-send-guard.md).
+
+The `retask` subcommand (issue #1836) re-tasks a live or archived worker for round N in one step:
+  0. Validates ID, checks succession/ownership (and revives the worker first if it is archived), and pre-checks
+     all rotation targets for no-clobber safety before any mutation.
+  1. bind: runs `bin/ade-coord role assign-worker` with `{"role_id": ..., "worker_id": ..., "new_round": true}`
+     and reads `record.message_id`.
+  2. rotate: moves existing `<report>`, `<report>.done`, and `<report>.done.ack` to `.round<N-1>` using atomic
+     no-clobber moves (`os.link` + `os.unlink`).
+  3. stub: creates `<report>` exclusively with `STATUS: working\\n`.
+  4. send: sends the `--prompt-file` text with the new message ID appended via queued `paseo send --json --no-wait --behavior queue`.
+  Pass `--dry-run` to validate and preview the ordered steps without mutating broker, files, or Paseo.
 
 Mechanism (verified against Paseo CLI & daemon on 2026-11-24):
   1. Validates `ID` as a strict lowercase UUID (no prefixes, names, or `--host`/`--home` flag injection).
@@ -39,10 +53,13 @@ import json
 import math
 import os
 from pathlib import Path
+import re
+import stat
 import subprocess
 import sys
 import time
 from typing import Any, Callable, Mapping
+import unicodedata
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ade_lead_succession as succ  # noqa: E402
@@ -57,7 +74,12 @@ EXIT_REFUSED = sg.EXIT_REFUSED  # 4
 DEFAULT_TIMEOUT = 15.0
 DEFAULT_POLL_INTERVAL = 0.25
 PASEO_ENV = "ADE_REVIVE_PASEO"
+COORD_ENV = "ADE_REVIVE_COORD"
 POLL_ENV = "ADE_REVIVE_POLL_INTERVAL"
+STUB_TEXT = "STATUS: working\n"
+MAX_PROMPT_BYTES = 64 * 1024
+MAX_FINAL_PROMPT_BYTES = 100 * 1024
+TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}\Z")
 
 
 @dataclass(frozen=True)
@@ -93,6 +115,53 @@ class ReviveResult:
         return out
 
 
+@dataclass(frozen=True)
+class RetaskResult:
+    exit_code: int
+    id: str
+    status: str
+    reason: str
+    round_num: int = 0
+    archive_round: int = 0
+    role_id: str = ""
+    msg_id: str = ""
+    report: str = ""
+    prompt_file: str = ""
+    revived: bool = False
+    live: bool = False
+    authorization: str = ""
+    proof: str = ""
+    successor: str = ""
+    message_sent: bool = False
+    message_status: str = ""
+    dry_run: bool = False
+    steps: tuple[dict[str, Any], ...] = ()
+
+    def as_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "id": self.id,
+            "status": self.status,
+            "round": self.round_num,
+            "archive_round": self.archive_round,
+            "role_id": self.role_id,
+            "msg_id": self.msg_id,
+            "report": self.report,
+            "prompt_file": self.prompt_file,
+            "revived": self.revived,
+            "live": self.live,
+            "authorization": self.authorization,
+            "proof": self.proof,
+            "successor": self.successor,
+            "message_sent": self.message_sent,
+            "message_status": self.message_status,
+            "steps": list(self.steps),
+            "reason": self.reason,
+        }
+        if self.dry_run:
+            out["dry_run"] = True
+        return out
+
+
 class _UsageError(ValueError):
     """CLI / argument validation failure (maps to EXIT_USAGE in main)."""
 
@@ -102,6 +171,186 @@ def validate_agent_id(raw: str) -> str:
     if not isinstance(raw, str) or not raw or raw.startswith("-") or not succ.UUID_RE.fullmatch(raw):
         raise _UsageError(f"invalid agent ID {raw!r}: must be a full lowercase UUID (not a flag, prefix, or name)")
     return raw
+
+
+def _validate_token(raw: str, label: str) -> str:
+    if not isinstance(raw, str) or not TOKEN_RE.fullmatch(raw):
+        raise _UsageError(f"invalid {label} {raw!r}: must match [A-Za-z0-9_-]{{1,128}}")
+    return raw
+
+
+def _validate_report_path(raw: str) -> Path:
+    if (
+        not isinstance(raw, str)
+        or not raw
+        or not raw.startswith("/")
+        or any(unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp") for c in raw)
+    ):
+        raise _UsageError(f"invalid --report {raw!r}: must be an absolute path without control characters")
+    p = Path(raw)
+    if not p.name or p.name in (".", ".."):
+        raise _UsageError(f"invalid --report {raw!r}: must name a file")
+    return p
+
+
+def _read_prompt_file(raw: str) -> tuple[Path, str]:
+    if (
+        not isinstance(raw, str)
+        or not raw
+        or any(unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp") for c in raw)
+    ):
+        raise _UsageError(f"invalid --prompt-file {raw!r}")
+    p = Path(raw)
+    try:
+        st = os.stat(p)
+    except OSError as exc:
+        raise _UsageError(f"cannot read --prompt-file {raw!r}: {exc}") from exc
+    if not stat.S_ISREG(st.st_mode):
+        raise _UsageError(f"--prompt-file {raw!r} must be a regular file")
+    if st.st_size > MAX_PROMPT_BYTES:
+        raise _UsageError(f"--prompt-file {raw!r} exceeds {MAX_PROMPT_BYTES} bytes")
+    try:
+        text = p.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise _UsageError(f"cannot read --prompt-file {raw!r}: {exc}") from exc
+    if not text.strip():
+        raise _UsageError(f"--prompt-file {raw!r} must not be empty")
+    return p, text
+
+
+def coord_assign_worker(
+    coord: str,
+    *,
+    timeout: float = 30.0,
+    env: Mapping[str, str] | None = None,
+) -> Callable[[str, str, str | None], str]:
+    """Run `ade-coord role assign-worker` with `new_round: true` and return `record.message_id`."""
+    cmd_timeout = max(float(timeout), 30.0)
+
+    def _assign(role_id: str, worker_id: str, message_id: str | None = None) -> str:
+        req: dict[str, Any] = {"role_id": role_id, "worker_id": worker_id, "new_round": True}
+        if message_id is not None:
+            req["message_id"] = message_id
+        try:
+            proc = subprocess.run(
+                [coord, "role", "assign-worker"],
+                input=json.dumps(req),
+                capture_output=True,
+                text=True,
+                timeout=cmd_timeout,
+                check=False,
+                env=dict(env) if env is not None else None,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise OSError(f"ade-coord role assign-worker timed out after {cmd_timeout:g}s") from exc
+        raw_out = (proc.stdout or "").strip()
+        try:
+            data = json.loads(raw_out)
+        except ValueError as exc:
+            detail = (proc.stderr or raw_out or "").strip()[:300]
+            detail = f": {detail}" if detail else ""
+            raise OSError(f"ade-coord role assign-worker exited {proc.returncode} with non-JSON output{detail}") from exc
+        if not isinstance(data, dict):
+            raise OSError(f"ade-coord role assign-worker exited {proc.returncode} with non-object JSON payload")
+        if proc.returncode != 0 or data.get("ok") is not True:
+            err_obj = data.get("error")
+            code = err_obj.get("code") if isinstance(err_obj, dict) else err_obj
+            raise OSError(f"ade-coord role assign-worker failed (rc={proc.returncode}, error={code!r})")
+        result = data.get("result")
+        record = result.get("record") if isinstance(result, dict) else None
+        bound_id = record.get("message_id") if isinstance(record, dict) else None
+        if not isinstance(bound_id, str) or not TOKEN_RE.fullmatch(bound_id):
+            raise OSError(f"ade-coord role assign-worker returned unusable record.message_id={bound_id!r}")
+        return bound_id
+
+    return _assign
+
+
+def _detect_round_numbers(report_path: Path, explicit_round: int | None) -> tuple[int, int]:
+    """Return `(round_num, archive_round)` where prior round files rotate to `.round<archive_round>`."""
+    if explicit_round is not None:
+        if type(explicit_round) is not int or explicit_round < 2:
+            raise _UsageError(f"invalid --round {explicit_round!r}: must be an integer >= 2")
+        return explicit_round, explicit_round - 1
+    max_prev = 0
+    parent = report_path.parent
+    if parent.is_dir():
+        prefixes = (
+            report_path.name,
+            report_path.name + ".done",
+            report_path.name + ".done.ack",
+        )
+        pat = re.compile(
+            r"^(?:" + "|".join(re.escape(p) for p in prefixes) + r")\.round([1-9][0-9]*)\Z"
+        )
+        try:
+            for entry in os.listdir(parent):
+                m = pat.fullmatch(entry)
+                if m:
+                    max_prev = max(max_prev, int(m.group(1)))
+        except OSError:
+            pass
+    archive_round = max_prev + 1
+    return archive_round + 1, archive_round
+
+
+def _rotation_pairs(report_path: Path, archive_round: int) -> list[tuple[Path, Path]]:
+    suffix = f".round{archive_round}"
+    done_path = report_path.with_name(report_path.name + ".done")
+    ack_path = report_path.with_name(report_path.name + ".done.ack")
+    return [
+        (report_path, report_path.with_name(report_path.name + suffix)),
+        (done_path, done_path.with_name(done_path.name + suffix)),
+        (ack_path, ack_path.with_name(ack_path.name + suffix)),
+    ]
+
+
+def _preflight_rotate(pairs: list[tuple[Path, Path]]) -> tuple[list[tuple[Path, Path]], list[Path]]:
+    to_move: list[tuple[Path, Path]] = []
+    absent: list[Path] = []
+    for src, dst in pairs:
+        if os.path.lexists(src):
+            st = os.lstat(src)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                raise OSError(f"refusing to rotate non-regular file or symlink: {src}")
+            if os.path.lexists(dst):
+                raise FileExistsError(f"no-clobber refusal: destination already exists: {dst}")
+            to_move.append((src, dst))
+        else:
+            absent.append(src)
+    return to_move, absent
+
+
+def _no_clobber_move(src: Path, dst: Path) -> None:
+    """Atomic same-directory POSIX no-clobber move."""
+    os.link(src, dst)
+    os.unlink(src)
+
+
+def _write_stub_exclusive(report_path: Path) -> None:
+    parent = report_path.parent
+    parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    pst = os.lstat(parent)
+    if stat.S_ISLNK(pst.st_mode) or not stat.S_ISDIR(pst.st_mode) or pst.st_uid != os.getuid():
+        raise OSError(f"report directory {parent} is not a real directory owned by the current user")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(report_path, flags, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(STUB_TEXT)
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
+def _format_retask_prompt(prompt_text: str, *, round_num: int, report_path: Path, msg_id: str) -> str:
+    done_path = report_path.with_name(report_path.name + ".done")
+    appended = (
+        f"Round {round_num} NATS completion assignment: after writing {report_path} and touching {done_path}, "
+        f"pass --msg-id {msg_id} to bin/completion-notice --send."
+    )
+    full = f"{prompt_text.rstrip()}\n\n{appended}\n"
+    if len(full.encode("utf-8")) > MAX_FINAL_PROMPT_BYTES:
+        raise _UsageError(f"re-task prompt exceeds {MAX_FINAL_PROMPT_BYTES} bytes after appending completion assignment")
+    return full
 
 
 def paseo_reload(paseo: str = "paseo", timeout: float = 30.0) -> Callable[[str], None]:
@@ -141,7 +390,12 @@ def paseo_reload(paseo: str = "paseo", timeout: float = 30.0) -> Callable[[str],
     return _reload
 
 
-def paseo_send_message(paseo: str = "paseo", timeout: float = 30.0) -> Callable[[str, str], str]:
+def paseo_send_message(
+    paseo: str = "paseo",
+    timeout: float = 30.0,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> Callable[[str, str], str]:
     """Deliver a post-revive message via `paseo send --json --no-wait --behavior queue -- ID TEXT` (argv list, never shell=True).
 
     Accepts only `(rc == 0 and status in ("sent", "completed", "queued"))` or `(rc == 5 and status == "queued")`,
@@ -158,7 +412,7 @@ def paseo_send_message(paseo: str = "paseo", timeout: float = 30.0) -> Callable[
                 text=True,
                 timeout=cmd_timeout,
                 check=False,
-                env=origin_env_for_argv("ade:revive", send_argv),
+                env=origin_env_for_argv("ade:revive", send_argv, env=env),
             )
         except subprocess.TimeoutExpired as exc:
             raise OSError(f"paseo send timed out after {cmd_timeout:g}s") from exc
@@ -509,10 +763,577 @@ def revive(
     )
 
 
+def retask(
+    agent_id: str,
+    *,
+    report: str,
+    prompt_file: str,
+    round_num: int | None = None,
+    role_id: str | None = None,
+    msg_id: str | None = None,
+    reason: str = "",
+    allow_any: bool = False,
+    dry_run: bool = False,
+    timeout: float = DEFAULT_TIMEOUT,
+    poll_interval: float = DEFAULT_POLL_INTERVAL,
+    paseo: str = "paseo",
+    coord: str | None = None,
+    env: Mapping[str, str] | None = None,
+    state_dir: Path | None = None,
+    home: Path | None = None,
+    log_path: Path | None = None,
+    inspect_fn: Callable[[str], dict] | None = None,
+    ls_label_fn: Callable[[str], list] | None = None,
+    reload_fn: Callable[[str], None] | None = None,
+    send_fn: Callable[[str, str], str] | None = None,
+    assign_fn: Callable[[str, str, str | None], str] | None = None,
+    current_role_fn: Callable[[str], str | None] | None = None,
+    role_for_fn: Callable[[str], str | None] | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    monotonic_fn: Callable[[], float] = time.monotonic,
+) -> RetaskResult:
+    """Re-task a worker for round N in one step: bind new_round, rotate artifacts, write stub, send prompt."""
+    ident = validate_agent_id(agent_id)
+    if not math.isfinite(timeout) or timeout < 0:
+        raise _UsageError(f"invalid --timeout {timeout!r}: must be a finite non-negative number")
+    if not math.isfinite(poll_interval) or poll_interval <= 0:
+        raise _UsageError(f"invalid poll_interval {poll_interval!r}: must be a finite positive number")
+    report_path = _validate_report_path(report)
+    prompt_path, prompt_text = _read_prompt_file(prompt_file)
+    eff_round, archive_round = _detect_round_numbers(report_path, round_num)
+    explicit_msg_id = _validate_token(msg_id, "--msg-id") if msg_id is not None else None
+
+    env_map = os.environ if env is None else env
+    eff_state = state_dir if state_dir is not None else succ.default_state_dir(env_map)
+    eff_home = home if home is not None else succ.default_home(env_map)
+    if log_path is not None:
+        eff_log: Path | None = log_path
+    elif env_map.get(sg.LOG_ENV):
+        eff_log = Path(env_map[sg.LOG_ENV])
+    elif env is not None:
+        base_home = Path(env_map["HOME"]) if env_map.get("HOME") else Path.home()
+        eff_log = base_home / sg.DEFAULT_LOG
+    else:
+        eff_log = None
+    sender = (env_map.get(sg.SENDER_ENV) or "").strip()
+
+    coord_bin = coord if coord is not None else (env_map.get(COORD_ENV) or str(Path(__file__).resolve().with_name("ade-coord")))
+    if not coord_bin.strip():
+        raise _UsageError(f"--coord / {COORD_ENV} must not be empty")
+
+    coord_mod = sg._coord()
+    coord_err = coord_mod.CoordinationError
+
+    # Resolve NATS role_id: explicit --role > ADE_COORD_ROLE > ade_coord.role_for(PASEO_AGENT_ID).
+    eff_role = role_id.strip() if isinstance(role_id, str) and role_id.strip() else (env_map.get("ADE_COORD_ROLE") or "").strip()
+    if not eff_role and sender:
+        try:
+            rf = role_for_fn if role_for_fn is not None else coord_mod.role_for
+            resolved = rf(sender)
+            if isinstance(resolved, str) and resolved.strip():
+                eff_role = resolved.strip()
+        except coord_err as exc:
+            return RetaskResult(
+                EXIT_REFUSED,
+                ident,
+                "refused",
+                f"enrolled authority unavailable while resolving role ({exc})",
+                round_num=eff_round,
+                archive_round=archive_round,
+                report=str(report_path),
+                prompt_file=str(prompt_path),
+                dry_run=dry_run,
+            )
+    if not eff_role:
+        raise _UsageError("--role is required when ADE_COORD_ROLE is unset and current session has no enrolled role")
+    eff_role = _validate_token(eff_role, "--role")
+
+    raw_inspect = inspect_fn if inspect_fn is not None else sg.paseo_inspect(paseo, env=env_map)
+    ls_label = ls_label_fn if ls_label_fn is not None else sg.paseo_ls_label(paseo, env=env_map)
+    do_reload = reload_fn if reload_fn is not None else paseo_reload(paseo, timeout=timeout)
+    do_send = send_fn if send_fn is not None else paseo_send_message(paseo, timeout=timeout, env=env_map)
+    do_assign = assign_fn if assign_fn is not None else coord_assign_worker(coord_bin, timeout=timeout, env=env_map)
+
+    # 1. Enrolled-role authority check + worker inspect + succession/revive authorization.
+    def _res(exit_code: int, status: str, msg: str, **extra: Any) -> RetaskResult:
+        base: dict[str, Any] = {
+            "round_num": eff_round,
+            "archive_round": archive_round,
+            "role_id": eff_role,
+            "report": str(report_path),
+            "prompt_file": str(prompt_path),
+            "dry_run": dry_run,
+        }
+        base.update(extra)
+        return RetaskResult(exit_code, ident, status, msg, **base)
+
+    try:
+        role_fn = current_role_fn if current_role_fn is not None else coord_mod.current_role
+        enrolled = role_fn(ident)
+    except Exception as exc:  # noqa: BLE001
+        return _res(EXIT_REFUSED, "refused", f"enrolled authority unavailable; refusing retask ({exc})")
+    if enrolled is not None and enrolled != ident:
+        return _res(
+            EXIT_REFUSED,
+            "refused",
+            f"{ident} was replaced by authoritative enrolled role owner {enrolled}; refusing retask",
+            successor=enrolled,
+        )
+
+    cached_inspect = sg._cached(raw_inspect)
+    try:
+        record = cached_inspect(ident)
+    except LookupError:
+        return _res(EXIT_ERROR, "not_found", f"agent {ident} was not found in Paseo")
+    except Exception as exc:  # noqa: BLE001
+        return _res(EXIT_ERROR, "error", f"could not inspect {ident} via Paseo: {exc}")
+    if not isinstance(record, dict) or record.get("Id") != ident or not isinstance(record.get("Archived"), bool):
+        return _res(
+            EXIT_ERROR,
+            "error",
+            f"paseo agent inspect returned an unusable record for {ident} (expected matching Id and boolean Archived)",
+        )
+
+    try:
+        d = sg.decide(
+            ident,
+            cached_inspect,
+            allow_archived=False,
+            allow_replaced=None,
+            sender=sender or None,
+            ls_label=ls_label,
+            state_dir=eff_state,
+            home=eff_home,
+        )
+    except (succ.SuccessionError, coord_err) as exc:
+        return _res(
+            EXIT_REFUSED,
+            "refused",
+            f"enrolled authority or succession ledger unavailable; refusing retask ({exc})",
+        )
+
+    if d.action == sg.REDIRECT:
+        return _res(
+            EXIT_REFUSED,
+            "refused",
+            f"refused: {ident} was replaced by {d.target} ({d.reason}); never re-tasking a handed-off agent",
+            successor=d.target,
+        )
+
+    needs_revive = record["Archived"] is True
+    if not needs_revive and d.action != sg.PASS:
+        return _res(
+            EXIT_REFUSED,
+            "refused",
+            f"refused: {d.reason}",
+            successor=_successor_hint(ident, eff_state, eff_home),
+        )
+
+    auth = ""
+    proof = ""
+    if needs_revive:
+        if d.action == sg.PASS and d.resumed == "owner":
+            auth = "owner"
+            proof = d.proof
+        else:
+            try:
+                d2 = sg.decide(
+                    ident,
+                    cached_inspect,
+                    allow_archived=ident,
+                    allow_replaced=None,
+                    sender=None,
+                    ls_label=None,
+                    state_dir=eff_state,
+                    home=eff_home,
+                )
+            except (succ.SuccessionError, coord_err) as exc:
+                return _res(
+                    EXIT_REFUSED,
+                    "refused",
+                    f"enrolled authority or succession ledger unavailable; refusing retask ({exc})",
+                )
+            if d2.action != sg.PASS:
+                succ_id = d2.target if d2.action == sg.REDIRECT else _successor_hint(ident, eff_state, eff_home)
+                return _res(
+                    EXIT_REFUSED,
+                    "refused",
+                    f"refused: {d2.reason} (overrides never revive a replaced agent, archived successor, or cyclic ledger)",
+                    successor=succ_id,
+                )
+            env_override = (env_map.get(sg.ALLOW_ENV) or "").strip() == ident
+            if not (env_override or allow_any):
+                return _res(
+                    EXIT_REFUSED,
+                    "refused",
+                    f"refused: {d.reason}. Use --allow-any or {sg.ALLOW_ENV}={ident} only when authorized by the operator",
+                )
+            auth = "env" if env_override else "flag"
+            proof = f"env:{sg.ALLOW_ENV}={ident}" if env_override else "flag:--allow-any"
+
+    # 2. Pre-flight rotation check (fail before binding if any destination would clobber or source is unsafe).
+    pairs = _rotation_pairs(report_path, archive_round)
+    try:
+        to_move, absent = _preflight_rotate(pairs)
+    except OSError as exc:
+        return _res(EXIT_ERROR, "error", str(exc), live=not needs_revive, authorization=auth, proof=proof)
+
+    # Validate final prompt length up front (using placeholder id length on dry-run).
+    preview_id = explicit_msg_id or "00000000-0000-0000-0000-000000000000"
+    _format_retask_prompt(prompt_text, round_num=eff_round, report_path=report_path, msg_id=preview_id)
+
+    bind_req: dict[str, Any] = {"role_id": eff_role, "worker_id": ident, "new_round": True}
+    if explicit_msg_id is not None:
+        bind_req["message_id"] = explicit_msg_id
+
+    if dry_run:
+        planned_steps: list[dict[str, Any]] = []
+        if needs_revive:
+            planned_steps.append({
+                "step": "revive",
+                "status": "planned",
+                "worker_id": ident,
+                "authorization": auth,
+                "proof": proof,
+            })
+        planned_steps.extend([
+            {
+                "step": "bind",
+                "status": "planned",
+                "command": [coord_bin, "role", "assign-worker"],
+                "request": bind_req,
+                "message_id": explicit_msg_id or "<record.message_id>",
+            },
+            {
+                "step": "rotate",
+                "status": "planned",
+                "archive_round": archive_round,
+                "moves": [{"src": str(s), "dst": str(d_p)} for s, d_p in to_move],
+                "absent": [str(p) for p in absent],
+            },
+            {
+                "step": "stub",
+                "status": "planned",
+                "path": str(report_path),
+                "content": STUB_TEXT,
+            },
+            {
+                "step": "send",
+                "status": "planned",
+                "worker_id": ident,
+                "prompt_file": str(prompt_path),
+                "message_id": explicit_msg_id or "<record.message_id>",
+            },
+        ])
+        return _res(
+            EXIT_OK,
+            "dry_run",
+            f"dry-run: would re-task {ident} for round {eff_round} (role={eff_role}, archive=.round{archive_round})",
+            msg_id=explicit_msg_id or "",
+            live=not needs_revive,
+            authorization=auth,
+            proof=proof,
+            steps=tuple(planned_steps),
+        )
+
+    steps_done: list[dict[str, Any]] = []
+    revived_now = False
+    if needs_revive:
+        sg.log_revive(
+            ident,
+            sender=sender,
+            proof=proof,
+            reason=(reason.strip() or f"retask round {eff_round}"),
+            log_path=eff_log,
+            source="ade-revive",
+        )
+        try:
+            do_reload(ident)
+        except Exception as exc:  # noqa: BLE001
+            return _res(EXIT_ERROR, "error", f"failed to un-archive {ident} before retask: {exc}", authorization=auth, proof=proof)
+        deadline = monotonic_fn() + timeout
+        live_proven = False
+        last_state = "no inspect result"
+        while True:
+            try:
+                fresh = raw_inspect(ident)
+                if isinstance(fresh, dict) and fresh.get("Id") == ident and fresh.get("Archived") is False:
+                    live_proven = True
+                    break
+                last_state = f"Archived={fresh.get('Archived')!r}" if isinstance(fresh, dict) else "invalid inspect response"
+            except Exception as exc:  # noqa: BLE001
+                last_state = str(exc)
+            now = monotonic_fn()
+            if now >= deadline:
+                break
+            sleep_fn(min(poll_interval, max(0.0, deadline - now)))
+        if not live_proven:
+            return _res(
+                EXIT_ERROR,
+                "timeout",
+                f"agent {ident} did not become live within {timeout:g}s ({last_state})",
+                authorization=auth,
+                proof=proof,
+            )
+        revived_now = True
+        steps_done.append({"step": "revive", "status": "done", "worker_id": ident, "authorization": auth, "proof": proof})
+
+    # Step 1: bind new round via role assign-worker (new_round: true).
+    try:
+        bound_msg_id = do_assign(eff_role, ident, explicit_msg_id)
+    except Exception as exc:  # noqa: BLE001
+        return _res(
+            EXIT_ERROR,
+            "bind_failed",
+            f"failed to bind round {eff_round} for {ident}: {exc}",
+            revived=revived_now,
+            live=True,
+            authorization=auth,
+            proof=proof,
+            steps=tuple(steps_done),
+        )
+    steps_done.append({
+        "step": "bind",
+        "status": "done",
+        "role_id": eff_role,
+        "worker_id": ident,
+        "new_round": True,
+        "message_id": bound_msg_id,
+    })
+
+    # Step 2: rotate <report>, <report>.done, <report>.done.ack to .round<archive_round> with no-clobber moves.
+    moved: list[dict[str, str]] = []
+    try:
+        for src, dst in to_move:
+            _no_clobber_move(src, dst)
+            moved.append({"src": str(src), "dst": str(dst)})
+    except OSError as exc:
+        return _res(
+            EXIT_ERROR,
+            "rotate_failed",
+            f"failed to rotate prior round artifacts for {ident}: {exc}",
+            msg_id=bound_msg_id,
+            revived=revived_now,
+            live=True,
+            authorization=auth,
+            proof=proof,
+            steps=tuple(steps_done),
+        )
+    steps_done.append({
+        "step": "rotate",
+        "status": "done",
+        "archive_round": archive_round,
+        "moves": moved,
+        "absent": [str(p) for p in absent],
+    })
+
+    # Step 3: write exclusive STATUS: working stub.
+    try:
+        _write_stub_exclusive(report_path)
+    except OSError as exc:
+        return _res(
+            EXIT_ERROR,
+            "stub_failed",
+            f"failed to write STATUS: working stub at {report_path}: {exc}",
+            msg_id=bound_msg_id,
+            revived=revived_now,
+            live=True,
+            authorization=auth,
+            proof=proof,
+            steps=tuple(steps_done),
+        )
+    steps_done.append({"step": "stub", "status": "done", "path": str(report_path)})
+
+    # Step 4: send prompt file with bound message_id appended.
+    full_prompt = _format_retask_prompt(
+        prompt_text, round_num=eff_round, report_path=report_path, msg_id=bound_msg_id
+    )
+    try:
+        raw_status = do_send(ident, full_prompt)
+    except Exception as exc:  # noqa: BLE001
+        return _res(
+            EXIT_ERROR,
+            "send_failed",
+            f"bound round {eff_round} (msg_id={bound_msg_id}), rotated files, and wrote stub, but sending re-task failed: {exc}",
+            msg_id=bound_msg_id,
+            revived=revived_now,
+            live=True,
+            authorization=auth,
+            proof=proof,
+            message_sent=False,
+            steps=tuple(steps_done),
+        )
+    msg_status = raw_status if isinstance(raw_status, str) and raw_status else "sent"
+    steps_done.append({
+        "step": "send",
+        "status": "done",
+        "worker_id": ident,
+        "prompt_file": str(prompt_path),
+        "message_id": bound_msg_id,
+        "delivery_status": msg_status,
+    })
+    return _res(
+        EXIT_OK,
+        "retasked",
+        f"re-tasked {ident} for round {eff_round} (role={eff_role}, msg_id={bound_msg_id}, delivery={msg_status})",
+        msg_id=bound_msg_id,
+        revived=revived_now,
+        live=True,
+        authorization=auth,
+        proof=proof,
+        message_sent=True,
+        message_status=msg_status,
+        steps=tuple(steps_done),
+    )
+
+
+def _format_retask_text(res: RetaskResult) -> str:
+    lines = [f"ade-revive retask: {res.reason}"]
+    for idx, step in enumerate(res.steps, start=1):
+        name = step.get("step", "?")
+        if name == "revive":
+            lines.append(f"  {idx}. revive: un-archive {res.id} (auth={step.get('authorization')}, proof={step.get('proof')})")
+        elif name == "bind":
+            lines.append(
+                f"  {idx}. bind: role assign-worker (role={res.role_id}, worker={res.id}, new_round=true) "
+                f"-> message_id={step.get('message_id')}"
+            )
+        elif name == "rotate":
+            moves = step.get("moves") or []
+            if moves:
+                summary = ", ".join(f"{m['src']} -> {m['dst']}" for m in moves)
+            else:
+                summary = f"no existing artifacts to rotate (.round{step.get('archive_round')})"
+            lines.append(f"  {idx}. rotate: {summary} (no-clobber)")
+        elif name == "stub":
+            lines.append(f"  {idx}. stub: write STATUS: working to {step.get('path')}")
+        elif name == "send":
+            lines.append(
+                f"  {idx}. send: queued paseo send to {res.id} from {step.get('prompt_file')} "
+                f"with --msg-id {step.get('message_id')} appended"
+            )
+    return "\n".join(lines)
+
+
+def _build_retask_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="ade-revive retask",
+        description=(
+            "Re-task a live or archived worker for round N in one step: bind new_round, "
+            "rotate prior report/.done/.done.ack to .round<N-1> (no-clobber), write a "
+            "STATUS: working stub, and send the prompt file with the new message ID appended."
+        ),
+    )
+    p.add_argument("id", metavar="ID", help="Full lowercase UUID of the Paseo worker to re-task")
+    p.add_argument("--report", required=True, metavar="PATH", help="Absolute path to the worker's <report> file")
+    p.add_argument("--prompt-file", required=True, metavar="PATH", help="Path to the re-task prompt file")
+    p.add_argument(
+        "--round",
+        type=int,
+        default=None,
+        dest="round_num",
+        metavar="N",
+        help="Target round number (>= 2; default: auto-detected from existing .round<K> files). Prior round rotates to .round<N-1>.",
+    )
+    p.add_argument(
+        "--role",
+        default=None,
+        metavar="ROLE",
+        help="NATS role ID for role assign-worker (default: $ADE_COORD_ROLE or role_for($PASEO_AGENT_ID))",
+    )
+    p.add_argument("--msg-id", default=None, metavar="ID", help="Optional explicit message_id for idempotent assign-worker retries")
+    p.add_argument("--reason", default="", help="Optional audit reason if reviving an archived worker")
+    p.add_argument(
+        "--allow-any",
+        action="store_true",
+        help="Explicit operator authorization if reviving an archived worker you do not own (never overrides replaced agents)",
+    )
+    p.add_argument("--dry-run", action="store_true", help="Validate and print ordered bind/rotate/stub/send plan without mutating anything")
+    p.add_argument("--json", action="store_true", dest="as_json", help="Emit structured JSON on stdout")
+    p.add_argument(
+        "--timeout",
+        type=float,
+        default=DEFAULT_TIMEOUT,
+        metavar="S",
+        help=f"Seconds for Paseo/coord operations and revive live-proof polling (default: {DEFAULT_TIMEOUT:g})",
+    )
+    p.add_argument(
+        "--paseo",
+        default=None,
+        metavar="PATH",
+        help=f"Explicit path to the paseo CLI binary (overrides ${PASEO_ENV}; default: paseo)",
+    )
+    p.add_argument(
+        "--coord",
+        default=None,
+        metavar="PATH",
+        help=f"Explicit path to the ade-coord binary (overrides ${COORD_ENV}; default: sibling bin/ade-coord)",
+    )
+    return p
+
+
+def _main_retask(argv: list[str], env_map: Mapping[str, str]) -> int:
+    parser = _build_retask_parser()
+    try:
+        ns = parser.parse_args(argv)
+    except SystemExit as exc:
+        return exc.code if isinstance(exc.code, int) else EXIT_USAGE
+
+    paseo_bin = ns.paseo if ns.paseo is not None else (env_map.get(PASEO_ENV) or "paseo")
+    if not paseo_bin.strip():
+        print(f"ade-revive retask: --paseo / {PASEO_ENV} must not be empty", file=sys.stderr)
+        return EXIT_USAGE
+
+    coord_bin = ns.coord if ns.coord is not None else (env_map.get(COORD_ENV) or str(Path(__file__).resolve().with_name("ade-coord")))
+    if not coord_bin.strip():
+        print(f"ade-revive retask: --coord / {COORD_ENV} must not be empty", file=sys.stderr)
+        return EXIT_USAGE
+
+    poll_raw = env_map.get(POLL_ENV)
+    poll_interval = DEFAULT_POLL_INTERVAL
+    if poll_raw is not None and poll_raw.strip():
+        try:
+            poll_interval = float(poll_raw)
+        except ValueError:
+            print(f"ade-revive retask: invalid {POLL_ENV}={poll_raw!r}", file=sys.stderr)
+            return EXIT_USAGE
+
+    try:
+        res = retask(
+            ns.id,
+            report=ns.report,
+            prompt_file=ns.prompt_file,
+            round_num=ns.round_num,
+            role_id=ns.role,
+            msg_id=ns.msg_id,
+            reason=ns.reason,
+            allow_any=ns.allow_any,
+            dry_run=ns.dry_run,
+            timeout=ns.timeout,
+            poll_interval=poll_interval,
+            paseo=paseo_bin,
+            coord=coord_bin,
+            env=env_map,
+        )
+    except _UsageError as exc:
+        print(f"ade-revive retask: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+
+    if ns.as_json:
+        print(json.dumps(res.as_dict()))
+    else:
+        stream = sys.stdout if res.exit_code == EXIT_OK else sys.stderr
+        print(_format_retask_text(res), file=stream)
+    return res.exit_code
+
+
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="ade-revive",
-        description="Safely un-archive a non-replaced Paseo agent and prove it live before use.",
+        description=(
+            "Safely un-archive a non-replaced Paseo agent and prove it live before use. "
+            "Use `ade-revive retask --help` to re-task a worker for round N in one step."
+        ),
     )
     p.add_argument("id", metavar="ID", help="Full lowercase UUID of the Paseo agent to revive")
     p.add_argument("--reason", default="", help="Optional audit reason written to send-guard-overrides.jsonl")
@@ -542,9 +1363,12 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) -> int:
     env_map = os.environ if env is None else env
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "retask":
+        return _main_retask(raw_argv[1:], env_map)
     parser = _build_parser()
     try:
-        ns = parser.parse_args(argv)
+        ns = parser.parse_args(raw_argv)
     except SystemExit as exc:
         code = exc.code if isinstance(exc.code, int) else EXIT_USAGE
         return code

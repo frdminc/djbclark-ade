@@ -31,8 +31,8 @@ The body is what followed `148. ` in the old file; the generator writes the numb
 2. `status` agrees with the directory: `carried` is `open`, `stale` is `stale`, `closed` is `closed`, `done` is `done`.
 3. The body is not empty, does not start with its own number, has no blank lines or `---` lines, indents every continuation
    line, and has no line at column 0 that looks like another item number or a heading.
-4. Optional keys: `order` (an integer, default 0; only the migrated legacy order uses it), `files` and `deps` (lists, for
-   [slice manifests](../parallel-dev.md) section IV; a `deps` ref is `<section>:<id>` (`carried:121`) or `slice:<manifest>/<name>`; only its form is checked. An item leaves by deleting its fragment, so `carried:121` blocks while `carried/121-*` exists and is satisfied once it is gone).
+4. Optional keys: `order` (an integer, default 0; only the migrated legacy order uses it), `files`, `shared`, and `deps` (lists, for
+   [slice manifests](../parallel-dev.md) section IV and `bin/ade-ready` section VI; `files` and `shared` hold repo-relative paths or globs with no `..`; a `deps` ref is `<section>:<id>` (`carried:121`) or `slice:<manifest>/<name>`; only its form is checked. An item leaves by deleting its fragment, so `carried:121` blocks while `carried/121-*` exists and is satisfied once it is gone), and `kind` (a lowercase token matching `^[a-z][a-z0-9_-]*$`, such as `docs` or `code`; `bin/ade-ready` treats a dep-free `kind: docs` item without `files` as ready rather than unscoped).
 5. An id is unique within its section (the same number may appear in two sections: item 1 exists in Carried-legacy,
    Closed and Done).
 

@@ -36,6 +36,18 @@ do what he picked before asking the next one. Same motive as
 pacing: that note allows four questions per call, but `/steps` asks **one per
 call**, so each answer can change the next question.
 
+**Always a picklist (operator, 2026-12-20).** Every `/steps` item, every
+automatic `/steps` question, and every operator request for a `/steps` picklist
+is a multiple-choice picklist: 2–4 distinct options, recommended option first
+and marked `(Recommended)` (Hermes `clarify` marks the first choice itself).
+Use the runtime's native chooser. Prose may give the queue titles, links, the
+text he must read, and why that option is recommended. Prose never replaces the
+picklist. Do not end a `/steps` turn with a status recap and "re-run `/steps`"
+and no chooser. A skipped, dismissed, or unanswered card is not a decision: the
+item stays pending, and the next `/steps` or picklist request presents the
+chooser for that pending item again. Rule 4's numbered text is the picklist
+only when no native chooser works.
+
 Never dump the whole queue as numbered prose options for him to type back — the
 prompt tool is the walk. (A runtime without a native chooser uses the numbered
 one-at-a-time fallback in rule 4 of "Prompt tool" below, not a full-queue dump.
@@ -46,8 +58,9 @@ Grok Bot is not such a runtime: it has a question widget, rule 5.)
 Use the native chooser your runtime actually has. Do not invent a second UX.
 
 1. **Claude Code, Cursor, Pi, and any agent with
-   `AskUserQuestion`:** the native arrow-key chooser (`AskUserQuestion` on
-   Claude-class agents). Keep using it even if you also have something else.
+   `AskUserQuestion` or Cursor `AskQuestion`:** the native arrow-key chooser
+   (`AskUserQuestion` on Claude-class agents; `AskQuestion` on Cursor). Keep
+   using it even if you also have something else.
    Pi is the sole third-party TUI (2026-11-08, queue item 36). Its chooser is
    `ask_user_question` (the rpiv package, docs/pi-services.md), not
    `AskUserQuestion`: follow section 2a, with `header` at most 16 characters,
@@ -176,7 +189,9 @@ Shared rules for every prompt, whichever tool:
 
 1. **One question per call.** Never batch.
 2. **Recommended option first.** Distinct outcomes. Include "Leave it as is"
-   or "Skip for now" where that is a real choice. 2–4 options.
+   or "Skip for now" where that is a real choice. 2–4 options. Mark the first
+   option `(Recommended)` on every chooser except Hermes `clarify`, which marks
+   the first choice itself (section 2b).
 2a. **Every option label starts with its number** — `1. Client swap only`,
    `2. Full upgrade`, … — so he can answer "do the 3rd option, then the 2nd"
    and be understood (djbclark, 2026-10-20: "from now on, number options so it
@@ -275,8 +290,9 @@ The card has no header chip, no per-option description, no `helpText` and no
       types `stop`. `multiSelect: false`. One question per widget, never two.
 3. **The widget ends the turn.** His pick (or typed text) arrives as his next
    message. Act on it (section 3), then send the next item's text and widget.
-4. **A dismissed widget is a decline.** Record the item as skipped (or left
-   open) and move on; do not re-ask it in this walk.
+4. **A dismissed widget is not a decision.** Leave the item pending. Do not
+   immediately re-ask it in the same turn. When the operator asks for `/steps`
+   or a picklist again, present the chooser for that pending item.
 5. **Grok Bot's own rules still bind.** Small picked items are done before the
    next question (section 3.1), but pushing, sending, posting and merging still
    need his explicit OK: an option he picks counts only if its label names that

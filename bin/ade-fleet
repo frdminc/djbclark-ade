@@ -43,9 +43,16 @@ _BIN_DIR = Path(__file__).resolve().parent
 if str(_BIN_DIR) not in sys.path:
     sys.path.insert(0, str(_BIN_DIR))
 
-import ade_claims  # noqa: E402
-import ade_fleet_config as fleet_cfg  # noqa: E402
-import ade_fleet_state as fleet_state  # noqa: E402
+try:
+    import ade_claims  # noqa: E402
+    import ade_fleet_config as fleet_cfg  # noqa: E402
+    import ade_fleet_state as fleet_state  # noqa: E402
+except Exception as exc:  # noqa: BLE001 - a failed import must not exit 1 (doctor findings)
+    _text = " ".join(str(exc).split())
+    if len(_text) > 200:
+        _text = _text[:197] + "..."
+    print(f"ade-fleet: runtime error: {type(exc).__name__}: {_text}", file=sys.stderr)
+    raise SystemExit(2) from None
 
 
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}\Z")
@@ -1650,8 +1657,14 @@ def cmd_frontier_migrate(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 
 def cmd_doctor(args: argparse.Namespace) -> int:
-    from ade_fleet_doctor import command
-
+    try:
+        from ade_fleet_doctor import command
+    except Exception as exc:  # noqa: BLE001 - a failed import must not exit 1 (findings)
+        text = " ".join(str(exc).split())
+        if len(text) > 200:
+            text = text[:197] + "..."
+        print(f"ade-fleet doctor: runtime error: {type(exc).__name__}: {text}", file=sys.stderr)
+        return 2
     return command(args)
 
 

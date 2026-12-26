@@ -24,7 +24,16 @@ transfer.
   environment on macOS and pass `--claude-config-dir` for every named Claude
   profile being moved. The check confirms the Linux daemon process's PATH.
   Save its JSON privately, require exit 0, and pass the report to
-  `ade-tell-all-local transfer-plan --dest-parity-report PATH`. A report is
+  `ade-tell-all-local transfer-plan --dest-parity-report PATH`. When moving a
+  subset of seats from a mixed workspace, combine with `--agents ID[,ID...]`
+  (full UUIDs or unique >=8-hex prefixes checked across the full source host;
+  fails closed on short, unknown, or ambiguous IDs) and/or `--live-only` (skips
+  archived, closed, and `ade.retired=1` rows) so destination parity
+  requirements are derived from the selected set only and dropped rows are
+  recorded in `excluded` as `{agent_id, reason}`. Excluded live siblings in a
+  copied workspace still trigger `active_agents_require_quiesce`, and active
+  coordination roles owned by excluded members remain in
+  `excluded_coordination_roles` and block `eligible_for_native_set`. A report is
   valid for 15 minutes and binds to one destination server ID. Repair any
   finding and rerun before import.
 - Deploy the matching Paseo fork and plugins. On NixOS, check the
@@ -62,7 +71,10 @@ transfer.
    and unconsumed work visible to the controller.
 3. Before copying, verify agents are idle or closed, active file writers
    are zero, and Git state is pushed. Regenerate the inventory after the
-   drain and record each selected worktree and its HEAD.
+   drain and record each selected worktree and its HEAD. Use `--agents` and/or
+   `--live-only` on `transfer-plan` when excluding historical archived, closed,
+   or `ade.retired=1` rows from a mixed workspace; inspect `excluded` in the
+   manifest to confirm every omitted row.
 
 ## Phase 3 — Sync workspaces and rewrite paths
 

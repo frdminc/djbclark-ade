@@ -14,7 +14,14 @@ import sys
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 
-from ade_queue_age import main  # noqa: E402
+try:
+    from ade_queue_age import main  # noqa: E402
+except Exception as exc:  # noqa: BLE001 - a failed import must not exit 1 (findings)
+    _text = " ".join(str(exc).split())
+    if len(_text) > 200:
+        _text = _text[:197] + "..."
+    print(f"ade-queue-age: runtime error: {type(exc).__name__}: {_text}", file=sys.stderr)
+    raise SystemExit(2) from None
 
 if __name__ == "__main__":
     sys.exit(main())

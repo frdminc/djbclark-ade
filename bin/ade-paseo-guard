@@ -36,6 +36,19 @@ ORIGIN_UNSUPPORTED_MSG = "Update the Paseo host to send messages with a system o
 EXIT_REFUSED = 4  # same as bin/ade_send_guard.py: the ADE report class for "blocked"
 SHIM_MARKER = b"# ade-paseo-shim:"  # in the first lines of every copy of libexec/agent-bin/paseo
 
+
+def _stderr(msg: str) -> None:
+    """Write a diagnostic line to stderr, tolerating a closed or broken fd 2."""
+    stream = sys.stderr
+    if stream is None:
+        return
+    try:
+        print(msg, file=stream, flush=True)
+    except OSError:
+        if sys.stderr is stream:
+            sys.stderr = None
+
+
 def rewrite_host_flag(args: list[str], endpoint: str | None) -> list[str]:
     """Route to a verified native endpoint, or strip the selector when returning to the local daemon."""
     from ade_send_guard import cli_endpoint
@@ -183,11 +196,14 @@ def run_marked(real: str, args: list[str], env: dict) -> tuple[int, str]:
         for line in proc.stderr:  # type: ignore[union-attr]
             kept.append(line)
             if ORIGIN_UNSUPPORTED_MSG not in line:  # that one error is answered by the retry, not shown
-                try:
-                    sys.stderr.write(line)
-                    sys.stderr.flush()
-                except OSError:  # the caller closed its stderr: keep draining, or a chatty child would block on a full pipe
-                    pass
+                stream = sys.stderr
+                if stream is not None:
+                    try:
+                        stream.write(line)
+                        stream.flush()
+                    except OSError:  # the caller closed its stderr: keep draining, or a chatty child would block on a full pipe
+                        if sys.stderr is stream:
+                            sys.stderr = None
 
     reader = threading.Thread(target=pump, daemon=True)
     reader.start()
@@ -218,7 +234,7 @@ def run(argv: list[str], env=None) -> int:
     env = os.environ if env is None else env
     real = real_paseo(env)
     if real is None:
-        print("ade-paseo-guard: no real paseo found on PATH", file=sys.stderr)
+        _stderr("ade-paseo-guard: no real paseo found on PATH")
         return 127
     if env is os.environ:  # the shim names the real paseo to this helper alone: not on to the probe or the send (a paseo may start a daemon)
         os.environ.pop("ADE_REAL_PASEO", None)
@@ -239,30 +255,31 @@ def run(argv: list[str], env=None) -> int:
                          env=env, remote_host=effective_host, remote_server=registered, cli_paseo=real)
             skip_origin = bool(d.resumed) or bool((env.get(sg.ALLOW_ENV) or "").strip())
             if d.action == sg.REFUSE:
-                print(f"ade-paseo-guard: refused, nothing was sent: {d.reason}.", file=sys.stderr)
-                print(f"ade-paseo-guard: your own archived worker (launched by you or a lead you replaced) is resumed by a send without "
-                      f"asking anyone (ruling 2026-11-21); any other needs the operator, naming the agent: {sg.ALLOW_ENV}=<its full id> "
-                      f"resumes an archived one, {sg.ALLOW_REPLACED_ENV}=<its full id> sends to a replaced one that is still live; "
-                      f"neither covers a cyclic ledger or a transferred agent.", file=sys.stderr)
+                _stderr(f"ade-paseo-guard: refused, nothing was sent: {d.reason}.")
+                _stderr(f"ade-paseo-guard: your own archived worker (launched by you or a lead you replaced) is resumed by a send without "
+                        f"asking anyone (ruling 2026-11-21); any other needs the operator, naming the agent: {sg.ALLOW_ENV}=<its full id> "
+                        f"resumes an archived one, {sg.ALLOW_REPLACED_ENV}=<its full id> sends to a replaced one that is still live; "
+                        f"neither covers a cyclic ledger or a transferred agent.")
                 return EXIT_REFUSED
             if d.action == sg.REDIRECT and d.target == (env.get("PASEO_AGENT_ID") or "").strip():
-                print(f"ade-paseo-guard: refused, nothing was sent: {target} was replaced by {d.target}, which is the caller itself; "
-                      f"a message to oneself would queue a spurious turn. Message the replaced agent only if you are the operator "
-                      f"({sg.ALLOW_REPLACED_ENV}=<its full id> sends to it while it is live).", file=sys.stderr)
+                _stderr(f"ade-paseo-guard: refused, nothing was sent: {target} was replaced by {d.target}, which is the caller itself; "
+                        f"a message to oneself would queue a spurious turn. Message the replaced agent only if you are the operator "
+                        f"({sg.ALLOW_REPLACED_ENV}=<its full id> sends to it while it is live).")
                 return EXIT_REFUSED
             if d.action == sg.REDIRECT and not sg.succ.UUID_RE.fullmatch(d.target):  # never put a non-id into paseo's argv
-                print("ade-paseo-guard: refused, nothing was sent: the redirect target is not a full agent id.", file=sys.stderr)
+                _stderr("ade-paseo-guard: refused, nothing was sent: the redirect target is not a full agent id.")
                 return EXIT_REFUSED
             if d.action == sg.REDIRECT:
                 behavior = explicit_send_behavior(args)
                 if behavior in ("steer", "interrupt"):
-                    print(f"ade-paseo-guard: {target} was replaced by {d.target}. Control request refused. "
-                          f"Recheck eligibility for the successor and use bin/ade-revive if it needs revival.",
-                          file=sys.stderr)
+                    _stderr(f"ade-paseo-guard: {target} was replaced by {d.target}. Control request refused. "
+                            f"Recheck eligibility for the successor and use bin/ade-revive if it needs revival.")
                     return EXIT_REFUSED
                 target_srv = d.target_server_id
                 where = f" on {target_srv}" if target_srv else ""
-                print(f"ade-paseo-guard: {target} was replaced by {d.target}{where}; sending to {d.target}", file=sys.stderr)
+                dest_loc = sg.format_target_location(getattr(d, "host", None), getattr(d, "server_id", None) or target_srv)
+                dest_suffix = f" on {dest_loc}" if dest_loc else ""
+                _stderr(f"ade-paseo-guard: {target} was replaced by {d.target}{where}; sending to {d.target}{dest_suffix}")
                 args[idx] = d.target
                 if target_srv or getattr(d, "target_route_resolved", False):
                     args = rewrite_host_flag(args, d.target_endpoint)
@@ -276,43 +293,45 @@ def run(argv: list[str], env=None) -> int:
                         send += 2
                     if behavior is None:
                         args[send:send] = ["--behavior", "queue"]
-            elif (
-                d.action == sg.PASS
-                and not d.replaced_by
-                and not d.resumed
-                and remote_host is None
-                and registered is None
-                and not (env.get("PASEO_HOST") or "").strip()
-            ):
-                # Reversible provider-gated temporary steer workaround (operator ruling 2026-12-10):
-                # fail closed to original `queue` args on any error or ineligibility.
-                try:
-                    behavior = explicit_send_behavior(args)
-                    if behavior in (None, "queue"):
-                        import ade_temp_steer as tsteer  # noqa: PLC0415
-                        enabled, _, _ = tsteer.is_enabled(env=env)
-                        if enabled:
-                            inspect_fn, labels_fn = tsteer.default_inspect_and_labels(paseo_bin=real, env=env)
-                            promote, reason = tsteer.should_promote_to_steer(
-                                target,
-                                inspect_fn=inspect_fn,
-                                labels_fn=labels_fn,
-                                sender_id=env.get("PASEO_AGENT_ID"),
-                                env=env,
-                            )
-                            if promote:
-                                new_args, changed = tsteer.rewrite_send_behavior_to_steer(args)
-                                if changed:
-                                    args = new_args
-                                    print(
-                                        f"ade-paseo-guard: temporary workaround promoted queue->steer "
-                                        f"({reason}) for {target} (disable: bin/ade-temp-steer off)",
-                                        file=sys.stderr,
-                                    )
-                except Exception:  # noqa: BLE001 - fail closed to original queue args
-                    pass
+            elif d.action == sg.PASS:
+                loc = sg.format_target_location(getattr(d, "host", None), getattr(d, "server_id", None))
+                if loc:
+                    _stderr(f"ade-paseo-guard: target {d.target} found on {loc}")
+                if (
+                    not d.replaced_by
+                    and not d.resumed
+                    and remote_host is None
+                    and registered is None
+                    and not (env.get("PASEO_HOST") or "").strip()
+                ):
+                    # Reversible provider-gated temporary steer workaround (operator ruling 2026-12-10):
+                    # fail closed to original `queue` args on any error or ineligibility.
+                    try:
+                        behavior = explicit_send_behavior(args)
+                        if behavior in (None, "queue"):
+                            import ade_temp_steer as tsteer  # noqa: PLC0415
+                            enabled, _, _ = tsteer.is_enabled(env=env)
+                            if enabled:
+                                inspect_fn, labels_fn = tsteer.default_inspect_and_labels(paseo_bin=real, env=env)
+                                promote, reason = tsteer.should_promote_to_steer(
+                                    target,
+                                    inspect_fn=inspect_fn,
+                                    labels_fn=labels_fn,
+                                    sender_id=env.get("PASEO_AGENT_ID"),
+                                    env=env,
+                                )
+                                if promote:
+                                    new_args, changed = tsteer.rewrite_send_behavior_to_steer(args)
+                                    if changed:
+                                        args = new_args
+                                        _stderr(
+                                            f"ade-paseo-guard: temporary workaround promoted queue->steer "
+                                            f"({reason}) for {target} (disable: bin/ade-temp-steer off)"
+                                        )
+                    except Exception:  # noqa: BLE001 - fail closed to original queue args
+                        pass
     except Exception as exc:  # noqa: BLE001 - fail closed (exit 4) on send-guard errors (docs/fleet-load-distribution.md §XII.E.3)
-        print(f"ade-paseo-guard: {type(exc).__name__}: {exc}; failing closed (nothing was sent)", file=sys.stderr)
+        _stderr(f"ade-paseo-guard: {type(exc).__name__}: {exc}; failing closed (nothing was sent)")
         return EXIT_REFUSED
 
     # Venice launch/update guard runs in its own isolated, fail-closed block so it never undoes a send redirect
@@ -324,16 +343,14 @@ def run(argv: list[str], env=None) -> int:
             if req.verb is not None:
                 if req.forbidden_env_keys:
                     keys = ", ".join(req.forbidden_env_keys)
-                    print(
+                    _stderr(
                         f"ade-paseo-guard: refusing {req.verb} with --env/-e override for {keys}: "
-                        f"Venice credentials/approvals must never be injected into child agents.",
-                        file=sys.stderr,
+                        f"Venice credentials/approvals must never be injected into child agents."
                     )
                     return EXIT_REFUSED
                 if req.parse_error:
-                    print(
-                        f"ade-paseo-guard: refusing {req.verb} ({req.parse_error}) while Venice appears in arguments.",
-                        file=sys.stderr,
+                    _stderr(
+                        f"ade-paseo-guard: refusing {req.verb} ({req.parse_error}) while Venice appears in arguments."
                     )
                     return EXIT_REFUSED
                 if vguard.is_venice_target(req.provider_spec, req.model_spec):
@@ -353,12 +370,12 @@ def run(argv: list[str], env=None) -> int:
                         allow_agent_prefix=(req.verb == "agent update"),
                     )
                     if not allowed:
-                        print(f"ade-paseo-guard: {detail}.", file=sys.stderr)
+                        _stderr(f"ade-paseo-guard: {detail}.")
                         return EXIT_REFUSED
                     if detail.startswith("operator-approved:"):
-                        print(f"ade-paseo-guard: Venice {req.verb} allowed ({detail})", file=sys.stderr)
+                        _stderr(f"ade-paseo-guard: Venice {req.verb} allowed ({detail})")
         except Exception as exc:  # noqa: BLE001 - fail closed when Venice appears in argv
-            print(f"ade-paseo-guard: Venice guard error ({type(exc).__name__}: {exc}); failing closed.", file=sys.stderr)
+            _stderr(f"ade-paseo-guard: Venice guard error ({type(exc).__name__}: {exc}); failing closed.")
             return EXIT_REFUSED
 
     # Peer-elicitation / permission-response guard (Rule 11, 2026-12-09; getpaseo/paseo#12787):
@@ -386,10 +403,10 @@ def run(argv: list[str], env=None) -> int:
                     allow_peer_override=env.get(pguard.ALLOW_PEER_PERMIT_ENV),
                 )
                 if not pdec.allowed:
-                    print(f"ade-paseo-guard: {pdec.reason}.", file=sys.stderr)
+                    _stderr(f"ade-paseo-guard: {pdec.reason}.")
                     return EXIT_REFUSED
         except Exception as exc:  # noqa: BLE001 - fail closed when `permit` appears in argv
-            print(f"ade-paseo-guard: permit guard error ({type(exc).__name__}: {exc}); failing closed.", file=sys.stderr)
+            _stderr(f"ade-paseo-guard: permit guard error ({type(exc).__name__}: {exc}); failing closed.")
             return EXIT_REFUSED
 
     if env is os.environ:
@@ -418,7 +435,7 @@ def run(argv: list[str], env=None) -> int:
                 args = unmarked_args
                 drop_origin = preset
                 why = "resuming an archived agent" if skip_origin else "target host is not approved for system origins"
-                print(f"ade-paseo-guard: {why}; dropping PASEO_SEND_ORIGIN/--origin.", file=sys.stderr)
+                _stderr(f"ade-paseo-guard: {why}; dropping PASEO_SEND_ORIGIN/--origin.")
             elif (known_route and not skip_origin and not explicit and (preset or route.target_index is not None)
                   and not o_env.get("PASEO_AGENT_ID") and not prompt_from_stream(args)):
                 origin_env = o_env if preset else sorigin.origin_env("ade:cli", o_env, paseo=real, host_args=hargs)
@@ -429,9 +446,14 @@ def run(argv: list[str], env=None) -> int:
         if explicit or preset:
             args = unmarked_args
             drop_origin = preset
-            print("ade-paseo-guard: system origin check failed; dropping PASEO_SEND_ORIGIN/--origin.", file=sys.stderr)
-    sys.stdout.flush()
-    sys.stderr.flush()
+            _stderr("ade-paseo-guard: system origin check failed; dropping PASEO_SEND_ORIGIN/--origin.")
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None:
+            try:
+                stream.flush()
+            except OSError:
+                if stream is sys.stderr:
+                    sys.stderr = None
     try:
         if origin_env is not None:
             run_env = {k: v for k, v in origin_env.items() if not (clear_host and k == "PASEO_HOST")}
@@ -442,7 +464,7 @@ def run(argv: list[str], env=None) -> int:
                 import ade_send_origin as sorigin  # noqa: PLC0415
 
                 sorigin.clear_cache()
-                print("ade-paseo-guard: the daemon takes no system origin (rolled back?): sending again without one.", file=sys.stderr)
+                _stderr("ade-paseo-guard: the daemon takes no system origin (rolled back?): sending again without one.")
                 retry_env = {k: v for k, v in run_env.items() if k != sorigin.ENV_VAR}
                 os.execve(real, [real, *args], retry_env)
             return rc
@@ -454,7 +476,7 @@ def run(argv: list[str], env=None) -> int:
         else:
             os.execv(real, [real, *args])
     except OSError as exc:
-        print(f"ade-paseo-guard: cannot run {real}: {exc}", file=sys.stderr)
+        _stderr(f"ade-paseo-guard: cannot run {real}: {exc}")
         return 126
     return 127  # not reached
 

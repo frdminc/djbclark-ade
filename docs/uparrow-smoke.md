@@ -24,6 +24,8 @@ ade-uparrow-smoke run --host NAME [--peer-host URL --self-url URL] [--quick] [--
 | 2 | usage error (nothing started) |
 | 3 | fail closed: the daemon is unreadable (`paseo daemon status --json`) or the scratch agent could not start |
 
+`held-closed`, `held-error`, `held-initializing` and `held-other` are not counted. A closed or errored agent is not an up-arrow failure ([queue-age.md](queue-age.md)).
+
 `--host local` (or this machine's name) uses the local daemon; any other value is a daemon URL passed as `paseo --host`. `--quick` skips case `e`
 (600 s). `--class3-wait S` shortens case `e` through the fork's `--max-queue-wait`. Run it in the background with a long timeout: a full run is
 about 15 minutes, `--quick` about 6.

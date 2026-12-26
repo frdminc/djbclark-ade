@@ -77,10 +77,15 @@ latches and notifies (VI).
    the failed pool and its shared-quota siblings. `adjust` moves kinds off a pool under its floor with hysteresis
    (`:6568`, `config/ade.toml:179-187`: `restore_margin = 10`, `min_dwell_seconds = 900`). `[routing].never_route`
    (`config/ade.toml:120`) holds `hermes`, so `plan` and `--auto-route` never pick a Hermes successor.
-2. **Pi latch.** `pi_blocked_services()` (`bin/route_agent.py:914-929`) reads
-   `~/.local/state/ade/pi-defaults/blocks.json`. A malformed file blocks every Pi service (fail closed). The latch joins
-   the disabled set at `:1227`. It covers **Pi services only**, has **no expiry**, and records only reason and time
-   (`bin/pi_defaults.py:75`, fields written at `:93-94`). Clearing is an operator act (docs/pi-defaults.md C4).
+2. **Pi latch.** `pi_blocked_services()` reads the host-local
+   `~/.local/state/ade/pi-defaults/blocks.json`. A malformed file blocks Pi routes.
+   Latches key on the Pi service or its exact configured account namespace.
+   A daemon-error latch expires at the stated UTC reset or, when no reset
+   is stated, one configured TTL after the snapshot's `updatedAt`. A current
+   error inspected by the dispatch detector or CLI may use inspection time
+   when the daemon omitted the timestamp. A repeated idle observation still
+   needs its original timestamp when the provider supplies no reset. Manual
+   and legacy latches without an expiry remain until cleared. See [Pi defaults](pi-defaults.md#c-failure-and-recovery).
 3. **PR #1678** (merged 2026-12-19 as `90777d82`) adds `classify_cap()` (`bin/pi_defaults.py:133`): an HTTP status plus JSON envelope from
    the daemon's `lastError`, matched to three rules: a 400 `invalid_request_error` whose message starts with "You have
    reached your specified API usage limits.", a 402/429 `billing_error` with cap wording, and a 402/429
@@ -223,6 +228,12 @@ or corroborated quota classes may latch or re-route. Suspected ones notify.
    that the Claude Code workspace may return 429 for the same limit. Source: `lastError` on the Paseo snapshot.
    Confirmed. #1678 matches the first wording only (its `startswith` misses the workspace variant); slice 1 matches
    both on the fixed phrase "API usage limits" inside a 400 `invalid_request_error` or 429 envelope.
+   On 2026-12-20 at 14:15:26 UTC, aiuse showed 74.73% remaining for
+   `anthropic:claude_api` while Anthropic returned HTTP 400 with this
+   signature and a reset of 2027-01-01 at 00:00 UTC. The existing vps-hub
+   latch took precedence over displayed headroom. The Pi latch stores the
+   parsed UTC expiry when the response states one.
+
 2. **Anthropic tier cap.** HTTP 429 `rate_limit_error` naming `enforced_spend_limit_reached`. Class `spend-cap`,
    `until` 00:00 UTC on the first of next month. Without that name a 429 `rate_limit_error` is `rate-limit`.
 3. **Anthropic credits.** HTTP **400 `invalid_request_error`**, "Your credit balance is too low to access the
@@ -351,6 +362,29 @@ fence plus launches can overrun; L4).
    `set` works on an agent in `error` **and** that the queued message starts a turn there. If `set` refuses, exits 4,
    the message does not start a turn, or no same-provider pool passes, the pass goes to rung 1. Rung 0 honours
    `~/CLAUDE.md` item 9 (resume before relaunch).
+   An explicit `/loose-all` applies the in-place switch and readback to eligible
+   idle Pi sessions on the coordinator and registered boxes. It checks each
+   exact account against the coordinator's fresh merged router quota. It checks
+   local, target-host, and fleet confirmed-failure latches. If fleet state is
+   unavailable, the remote action needs a target-local latch read over the
+   configured fleet SSH alias. Missing or stale quota, an unverified latch
+   check, or an unverified model switch holds the send.
+
+   Confirmed Pi caps write host-local state and merge into
+   `ade.fleet.v1.quota.latches`. The fleet merge preserves the longer active
+   latch. A daemon error expires at its stated reset or one configured TTL
+   after the observed error time. A stated reset more than 31 days after the
+   observation is clamped to that horizon. A local clear records a cutoff so a
+   sweep cannot replay an older timestamped error on that coordinator, at any
+   age of the cutoff. The cutoff record is kept until it is older than the
+   longer of the latch TTL and that 31-day horizon. A timestamp-less inspection
+   may proceed once the cutoff is older than the TTL. Clear the host-local
+   copies before removing that fleet entry with the coordination state CAS.
+   An enrolled host can publish pre-existing latches by running its own sweep.
+   The sweep lists closed depleted sessions and leaves them closed. It permits
+   one recovery attempt if a delivered audit turn hits a newly confirmed cap.
+   The scheduled recovery pass and rung 1 remain separate.
+
 9. **Rung 1: fence, then relaunch.** Only when rung 0 does not apply, and only after slices T and 4b (VI).
    1. Re-read the snapshot: still `error` or `closed`, no pending card, archived false. Re-run the arbitration. No
       agent carries `ade.recovery_episode=<episode>` (the successor label, step 9.9).

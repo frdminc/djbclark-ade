@@ -653,7 +653,12 @@ Run `bin/ade-fleet doctor` for the current host, `--all` for the entire configur
 fleet, or `--host HOST` for one configured host. Add `--json` for coverage, findings,
 repair outcomes, and notification failures. Exit 0 means no actionable findings
 remain, exit 1 means actionable drift remains, and exit 2 means the doctor, a
-repair, or notification delivery failed.
+repair, or notification delivery failed. An unexpected exception is also exit 2
+(one line on stderr), never Python's own exit 1. The scheduled job lists 1 in ade-sched
+`SuccessExitStatus`, so a systemd run with drift stays successful (`ExecMainStatus`
+stays 1) and a cron run exits 0, while exit 2 still fails. Launchd is unchanged:
+`launchd.plist(5)` has no success-exit key, an interval job is not marked failed,
+and `last exit code` stays the program's.
 
 - For each enrolled-expected host in scope, the observer checks live NATS beacon
   freshness with the configured age and clock-skew bounds. A broker read failure

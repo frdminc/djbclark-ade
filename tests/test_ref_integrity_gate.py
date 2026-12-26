@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 HOOK = ROOT / "claude" / "hooks" / "ref_integrity_gate.py"
 REF = ROOT / "bin" / "ref"
 LONG = "A finished operator-facing post with enough words that it is not a short progress note. " * 3
-MINTED_RE = re.compile(r"(?:append this exact last line to your reply|fresh Ref line): (Ref: [A-Z0-9_]+-[0-9a-z]+)")
+MINTED_RE = re.compile(r"(?:append this exact last line to your reply|fresh Ref line): (Ref: [A-Z0-9_]+-[0-9a-z]+(?: \d{4}-\d{2}-\d{2}_\d{2}:\d{2}:\d{2})?)")
 
 
 class Env:
@@ -50,7 +50,7 @@ class Env:
     def issue(self, bot="CLAUDE"):
         r = subprocess.run([sys.executable, str(REF), bot], env=self.env, capture_output=True,
                            text=True, check=True)
-        return r.stdout.strip()  # "Ref: BOT-id"
+        return r.stdout.strip()  # "Ref: BOT-id YYYY-MM-DD_HH:MM:SS"
 
     def lookup(self, ref_text):
         return subprocess.run([sys.executable, str(REF), "lookup", ref_text], env=self.env,
@@ -199,9 +199,11 @@ def test_reason_never_echoes_text_from_the_ref_line(tmp_path):
 
 def test_form_failures_each_block(tmp_path):
     e = Env(tmp_path)
-    for i, bad in enumerate(("Ref: 82118f5", "Ref: CLAUDE-", "Ref: CLAUDE-74 extra", "Ref: CLAUDE-ABC",
+    for i, bad in enumerate(("Ref: 82118f5", "Ref: CLAUDE-", "Ref: CLAUDE-ABC",
                              "Ref:CLAUDE-1", "Ref: my-bot-1x")):
         assert blocked(e.run(f"{LONG}\n{bad}", session=f"form{i}")), bad
+    stamped = e.issue()
+    assert e.run(f"{LONG}\n{stamped}") is None
 
 
 def test_never_issued_id_blocks_and_mints_fresh_ref(tmp_path):
@@ -221,7 +223,7 @@ def test_no_log_at_all_blocks_and_mints_distinct_ref_without_issuing_rejected_id
     out = e.run(f"{LONG}\nRef: CLAUDE-1")
     assert blocked(out) and "never issued" in out["reason"]
     minted = extract_minted(out["reason"])
-    assert minted == "Ref: CLAUDE-2"
+    assert minted.startswith("Ref: CLAUDE-2 ")
     assert e.lookup("Ref: CLAUDE-1").returncode == 1
     assert e.lookup(minted).returncode == 0
 
@@ -236,7 +238,7 @@ def test_no_log_at_all_with_fallback_creates_nothing(tmp_path):
 def test_wrong_bot_prefix_blocks(tmp_path):
     e = Env(tmp_path)
     ref = e.issue("ADE")  # id 1 belongs to ADE
-    out = e.run(f"{LONG}\nRef: CLAUDE-{ref.rsplit('-', 1)[1]}")
+    out = e.run(f"{LONG}\nRef: CLAUDE-{ref.split()[1].rsplit('-', 1)[1]}")
     assert blocked(out) and "issued to bot `ADE`, not `CLAUDE`" in out["reason"]
     assert e.run(f"{LONG}\n{ref}", session="other") is None
 
@@ -900,7 +902,7 @@ def test_paseo_rejects_ref_bound_to_previous_turn_even_when_absent_from_transcri
     e = Env(tmp_path)
     e.enable_paseo_footer()
     ref = e.issue()
-    ident = ref.split("-")[1]
+    ident = ref.split()[1].rsplit("-", 1)[1]
     # Better Paseo binds an adopted Ref in a second row.
     with (e.refs / "issued.log").open("a") as fh:
         fh.write(f"{ident}\tCLAUDE\t\tgate-test\told-turn\n")
@@ -918,7 +920,7 @@ def test_standalone_reserves_one_ref_until_a_stop_consumes_it(tmp_path):
     e = Env(tmp_path)
     e.env.pop("PASEO_AGENT_ID")
     first = preminted_ref(e.run(hook_event_name="UserPromptSubmit"))
-    assert first == "Ref: CLAUDE-1"
+    assert first.startswith("Ref: CLAUDE-1 ")
     assert e.lookup(first).returncode == 0
     assert stat.S_IMODE((e.state / "s1.reserved-ref").stat().st_mode) == 0o600
 
@@ -932,9 +934,42 @@ def test_standalone_reserves_one_ref_until_a_stop_consumes_it(tmp_path):
     reply = f"{LONG}\n{first}"
     assert e.run(reply, e.transcript(reply)) is None
     assert e.decisions()[-1]["outcome"] == "allowed-valid"
-    assert preminted_ref(e.run(hook_event_name="UserPromptSubmit")) == "Ref: CLAUDE-2"
-    assert preminted_ref(e.run(hook_event_name="UserPromptSubmit", session="s2")) == "Ref: CLAUDE-3"
-    assert preminted_ref(e.run(hook_event_name="UserPromptSubmit")) == "Ref: CLAUDE-2"
+    assert preminted_ref(e.run(hook_event_name="UserPromptSubmit")).startswith("Ref: CLAUDE-2 ")
+    assert preminted_ref(e.run(hook_event_name="UserPromptSubmit", session="s2")).startswith("Ref: CLAUDE-3 ")
+    assert preminted_ref(e.run(hook_event_name="UserPromptSubmit")).startswith("Ref: CLAUDE-2 ")
+
+
+def test_reuse_across_stamp_spellings_blocks(tmp_path):
+    """BLOCK fix: one issued id is one Ref whether the post spells it stamped or bare."""
+    e = Env(tmp_path)
+    stamped = e.issue()  # Ref: CLAUDE-1 <stamp>
+    ident = stamped.split()[1].rsplit("-", 1)[1]
+    bare = f"Ref: CLAUDE-{ident}"
+    first = e.transcript(f"Earlier post\n{stamped}")
+    out = e.run(f"{LONG}\n{bare}", first, session="s-bare-after-stamped")
+    assert blocked(out) and e.decisions()[-1]["ref_kind"] == "reused"
+
+    second = e.transcript(f"Earlier post\n{bare}", name="t2.jsonl")
+    out2 = e.run(f"{LONG}\n{stamped}", second, session="s-stamped-after-bare")
+    assert blocked(out2) and e.decisions()[-1]["ref_kind"] == "reused"
+
+    forged = f"Ref: CLAUDE-{ident} 2020-01-01_00:00:00"
+    third = e.transcript(f"Earlier post\n{stamped}", name="t3.jsonl")
+    out3 = e.run(f"{LONG}\n{forged}", third, session="s-forged-stamp")
+    assert blocked(out3) and e.decisions()[-1]["ref_kind"] == "reused"
+
+
+def test_reserved_ref_consumed_by_bare_form(tmp_path):
+    e = Env(tmp_path)
+    e.env.pop("PASEO_AGENT_ID")
+    reserved = preminted_ref(e.run(hook_event_name="UserPromptSubmit"))
+    ident = reserved.split()[1].rsplit("-", 1)[1]
+    bare = f"Ref: CLAUDE-{ident}"
+    reply = f"{LONG}\n{bare}"
+    assert e.run(reply, e.transcript(reply)) is None
+    assert e.decisions()[-1]["outcome"] == "allowed-valid"
+    assert not (e.state / "s1.reserved-ref").exists()  # bare spelling consumed the stamped slot
+    assert preminted_ref(e.run(hook_event_name="UserPromptSubmit")).startswith("Ref: CLAUDE-2 ")
 
 
 def test_reuse_found_in_transcript_retires_an_already_used_reservation(tmp_path):
@@ -945,7 +980,7 @@ def test_reuse_found_in_transcript_retires_an_already_used_reservation(tmp_path)
     out = e.run(f"{LONG}\n{first}", prior_reply)
     assert blocked(out)
     replacement = extract_minted(out["reason"])
-    assert replacement == "Ref: CLAUDE-2"
+    assert replacement.startswith("Ref: CLAUDE-2 ")
     assert preminted_ref(e.run(hook_event_name="UserPromptSubmit")) == replacement
 
 
@@ -955,8 +990,9 @@ def test_overlapping_prompts_reserve_one_ref(tmp_path):
     e = Env(tmp_path)
     with ThreadPoolExecutor(max_workers=4) as executor:
         futures = [executor.submit(e.run, hook_event_name="UserPromptSubmit") for _ in range(4)]
-        assert {preminted_ref(future.result()) for future in futures} == {"Ref: CLAUDE-1"}
-    assert e.issue() == "Ref: CLAUDE-2"
+        reserved = {preminted_ref(future.result()) for future in futures}
+        assert len(reserved) == 1 and next(iter(reserved)).startswith("Ref: CLAUDE-1 ")
+    assert e.issue().startswith("Ref: CLAUDE-2 ")
 
 
 def test_user_prompt_submit_reminds_once_per_compaction_epoch_and_writes_0600(tmp_path):

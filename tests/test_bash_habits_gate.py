@@ -26,6 +26,12 @@ def _pretend_macos(monkeypatch):
     monkeypatch.setenv(PLATFORM_ENV, "darwin")
 
 
+@pytest.fixture(autouse=True)
+def _wait_rule_off(monkeypatch):
+    """These cases pin the other rules; the foreground-wait rule has tests/test_foreground_wait_gate.py."""
+    monkeypatch.setenv("BASH_HABITS_WAIT_OFF", "1")
+
+
 def run(command, tool="Bash", env=None):
     r = subprocess.run([sys.executable, str(HOOK)],
                        input=json.dumps({"tool_name": tool, "tool_input": {"command": command}}),
@@ -2702,7 +2708,7 @@ def test_the_hook_main_passes_one_deadline_through(monkeypatch, gtools_path, cap
         monkeypatch.setenv(key, gtools_path["with"][key])
     seen, plans = [], []
     real_check, real_plan = gate.check_within_budget, gate.plan_fixes
-    monkeypatch.setattr(gate, "check_within_budget", lambda cmd, deadline=None: (seen.append(deadline), real_check(cmd, deadline))[1])
+    monkeypatch.setattr(gate, "check_within_budget", lambda cmd, deadline=None, **kw: (seen.append(deadline), real_check(cmd, deadline, **kw))[1])
     monkeypatch.setattr(gate, "plan_fixes", lambda cmd: (plans.append(cmd), real_plan(cmd))[1])
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"tool_name": "Bash", "tool_input": {"command": "chmod --reference=a b"}})))
     monkeypatch.setattr(sys, "argv", ["bash_habits_gate.py", "--claude"])

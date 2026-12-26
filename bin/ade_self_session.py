@@ -1563,7 +1563,7 @@ class Service:
 
     def hermes_host_check(self, target_host=None):
         """Refuse (SessionError) a Hermes successor unless its host is in `[lead_launch].hosts` (operator ruling 2026-12-13:
-        bigmac only). `target_host` is a remote daemon's host; None uses this machine's OS hostname.
+        one host only, vps-hub since 2026-12-19). `target_host` is a remote daemon's host; None uses this machine's OS hostname.
         An undeterminable host or a missing `hosts` list is refused (fail closed)."""
         lead_of = _load_sibling('ade_lead_of')
         host = target_host
@@ -1581,7 +1581,7 @@ class Service:
         plan = self._mode_plan(source, requested, target_provider=target_provider, target_model=target_model,
                                explicit_pi_model=explicit_pi_model, hermes_rollback=hermes_rollback)
         if is_hermes_provider(source['Provider'] if target_provider is None else target_provider):
-            # Operator ruling 2026-12-13: Hermes runs on bigmac ONLY (a hermes/* agent on mac breaks bigmac Telegram), so a
+            # Operator ruling 2026-12-13: Hermes runs on ONE host only (a hermes/* agent elsewhere breaks Telegram), so a
             # Hermes successor plan is refused before any creation unless this machine is a `[lead_launch].hosts` host.
             self.hermes_host_check()
         return plan
@@ -2748,7 +2748,7 @@ class Service:
                     )
                     hermes_refusal = None
                     if is_remote and lead_of_mod.is_hermes_provider(launch_source['Provider']):
-                        try:  # a Hermes successor moves only to a Hermes host (operator ruling 2026-12-13: bigmac only)
+                        try:  # a Hermes successor moves only to a Hermes host (operator ruling 2026-12-13: one host only)
                             self.hermes_host_check(t_host or '')
                         except SessionError as exc:
                             hermes_refusal = str(exc)
@@ -6088,8 +6088,11 @@ class Service:
 
         # Pi's native probe verifies identity and counts messages after the last usage record.
         # The fleet readout can include an estimated cwd/time match or only the last recorded usage.
-        is_pi = str(current_provider or '').partition('/')[0].lower() == 'pi'
-        if context_pct is None and context_tokens is None and actor_id and not is_pi:
+        pi_provider = str(current_provider or '').partition('/')[0].lower() == 'pi'
+        pi_route = str(current_model or '').strip()
+        # Pi-hosted Cursor/Grok routes still need context-watch when native tree measurement is wrong.
+        skip_context_watch = pi_provider and not pi_route.startswith('cursor/')
+        if context_pct is None and context_tokens is None and actor_id and not skip_context_watch:
             cw_script = _resolve_sibling('context-watch')
             if Path(cw_script).exists():
                 with contextlib.suppress(OSError, subprocess.TimeoutExpired, ValueError, TypeError):
@@ -6117,6 +6120,20 @@ class Service:
             context_tokens = probed_tokens
             if context_ceiling is None:
                 context_ceiling = probed_ceiling
+
+        pi_compaction_count = 0
+        pi_tokens_before = None
+        if pi_provider and actor_id:
+            with contextlib.suppress(Exception):
+                pi_sample = ade_lifecycle.pi_context_sample(
+                    {'id': actor_id, 'provider': f"pi/{current_model or ''}", 'cwd': cwd_eff},
+                    self.home,
+                )
+                pi_compaction_count = int(pi_sample.get('compaction_count') or 0)
+                before = pi_sample.get('tokens_before')
+                pi_tokens_before = before if isinstance(before, int) else None
+                if context_ceiling is None and isinstance(pi_sample.get('ceiling'), int):
+                    context_ceiling = pi_sample['ceiling']
 
         # Active claims count (fail-closed toward blocking `finish_archive` if claims state is unreadable).
         claims_unreadable = False
@@ -6147,6 +6164,8 @@ class Service:
                 context_pct=context_pct,
                 context_tokens=context_tokens,
                 context_ceiling=context_ceiling,
+                pi_compaction_count=pi_compaction_count,
+                pi_tokens_before=pi_tokens_before,
                 headroom_tokens=headroom_tokens,
                 growth_tokens=growth_tokens,
                 fresh_successor=fresh_successor,

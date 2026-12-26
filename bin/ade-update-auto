@@ -2762,6 +2762,77 @@ def run_promote(  # noqa: PLR0912, PLR0915 — linear F4 stage pipeline
         return _emit(busy_report, as_json, EXIT_OK)
 
 
+def _extract_ade_update_plugin_failures(
+    proc: subprocess.CompletedProcess[str] | None,
+) -> tuple[list[dict[str, Any]], list[str], str]:
+    """Parse plugin reload failures and recovered-from-disabled ids from `ade-update --json`
+    output (with plain-text fallback for `paseo plugin enable <id>` lines). Never raises."""
+    if proc is None:
+        return [], [], ""
+    stdout = proc.stdout or ""
+    stderr = proc.stderr or ""
+    failures: list[dict[str, Any]] = []
+    recovered: list[str] = []
+    data: Any = None
+    stripped = stdout.strip()
+    if stripped:
+        start = stripped.find("{")
+        if start >= 0:
+            try:
+                data = json.loads(stripped[start:])
+            except ValueError:
+                data = None
+    if isinstance(data, dict):
+        pr = data.get("plugin_reloads")
+        if isinstance(pr, dict):
+            raw_failed = pr.get("failed")
+            if isinstance(raw_failed, list):
+                for item in raw_failed:
+                    if not isinstance(item, dict) or not isinstance(item.get("id"), str):
+                        continue
+                    failures.append({
+                        "id": item["id"],
+                        "stage": item.get("stage"),
+                        "plugin_state": item.get("plugin_state"),
+                        "disabled_left_off": item.get("disabled_left_off"),
+                        "re_enable_cmd": item.get("re_enable_cmd"),
+                        "error": item.get("error"),
+                    })
+            raw_reloaded = pr.get("reloaded")
+            if isinstance(raw_reloaded, list):
+                for item in raw_reloaded:
+                    if isinstance(item, dict) and item.get("recovered_from_disabled") and isinstance(item.get("id"), str):
+                        recovered.append(item["id"])
+    if not isinstance(data, dict):
+        combined = f"{stderr}\n{stdout}"
+        seen_ids: set[str] = set()
+        for match in re.finditer(r"paseo plugin enable ([A-Za-z0-9][A-Za-z0-9._-]*)", combined):
+            pid = match.group(1)
+            if pid in seen_ids:
+                continue
+            seen_ids.add(pid)
+            failures.append({
+                "id": pid,
+                "stage": "enable",
+                "plugin_state": "disabled",
+                "disabled_left_off": True,
+                "re_enable_cmd": f"paseo plugin enable {pid}",
+                "error": "plugin reload failed",
+            })
+    parts: list[str] = []
+    for item in failures:
+        pid = item["id"]
+        cmd = item.get("re_enable_cmd")
+        state = item.get("plugin_state")
+        if item.get("disabled_left_off") is True or state == "disabled":
+            parts.append(f"plugin {pid} DISABLED — run: {cmd or f'paseo plugin enable {pid}'}")
+        elif item.get("disabled_left_off") is None or state == "unknown":
+            parts.append(f"plugin {pid} state UNKNOWN — run if disabled: {cmd or f'paseo plugin enable {pid}'}")
+        else:
+            parts.append(f"plugin {pid} reload failed ({item.get('error') or 'disable failed'})")
+    return failures, recovered, "; ".join(parts)
+
+
 def _run_promote_locked(  # noqa: PLR0912, PLR0915 — linear F4 stage pipeline
     *,
     repo: Path,
@@ -3194,16 +3265,20 @@ def _run_promote_locked(  # noqa: PLR0912, PLR0915 — linear F4 stage pipeline
                 _emit_ping("checkouts", "failed", f"{cname}:{target_sha}", f"{hname}: {cname} failed (missing ade-update)")
                 continue
 
-            r_upd, err_upd = _run_safe(run, [str(upd), "--repo", str(cpath), "--to", target_sha], timeout=900)
+            r_upd, err_upd = _run_safe(run, [str(upd), "--repo", str(cpath), "--to", target_sha, "--json"], timeout=900)
             upd_failed = bool(err_upd or r_upd is None or r_upd.returncode not in (0, 10))
             rc_val = r_upd.returncode if r_upd is not None else None
+            plugin_failures, _, plugin_summary = _extract_ade_update_plugin_failures(r_upd)
+            if plugin_failures:
+                row["plugin_reload_failures"] = plugin_failures
             upd_detail = ""
             if upd_failed:
-                upd_detail = (
+                generic_detail = (
                     err_upd
                     or " ".join(((r_upd.stderr or r_upd.stdout) if r_upd else "").split())[:200]
                     or f"exit {rc_val}"
                 )
+                upd_detail = plugin_summary if plugin_summary else generic_detail
 
             ok_post, post_raw, _ = ffc.git_out(cpath, "rev-parse", "HEAD", git_bin=gbin)
             post_head = post_raw.lower() if ok_post and ffc.is_full_sha(post_raw) else None
@@ -3297,11 +3372,18 @@ def _run_promote_locked(  # noqa: PLR0912, PLR0915 — linear F4 stage pipeline
                     rolled_back_any = True
                     row["head_after"] = pre_sha
                     # Re-run stage 4 from restored detached tree and verify links with `--check --to <pre>` (C.6).
-                    _run_safe(
-                        run,
-                        [str(upd), "--repo", str(cpath), "--to", pre_sha, "--allow-detached"],
-                        timeout=300,
-                    )
+                    # Pass --plugin-reload-from so directory plugins changed between actual_head and pre_sha reload.
+                    rollback_argv = [str(upd), "--repo", str(cpath), "--to", pre_sha, "--allow-detached", "--json"]
+                    if actual_head and _FULL_SHA_RE.fullmatch(actual_head) and actual_head.lower() != pre_sha.lower():
+                        rollback_argv += ["--plugin-reload-from", actual_head.lower()]
+                    r_rb_upd, _ = _run_safe(run, rollback_argv, timeout=300)
+                    rb_plugin_failures, rb_recovered, rb_plugin_summary = _extract_ade_update_plugin_failures(r_rb_upd)
+                    if rb_recovered:
+                        row["rollback_recovered_plugins"] = rb_recovered
+                    if rb_plugin_failures:
+                        row["rollback_plugin_reload_failures"] = rb_plugin_failures
+                        if rb_plugin_summary and rb_plugin_summary not in verify_detail:
+                            verify_detail = f"{verify_detail}; rollback: {rb_plugin_summary}"
                     r_vpre, err_vpre = _run_safe(
                         run,
                         [str(upd), "--check", "--to", pre_sha, "--json", "--repo", str(cpath)],
@@ -3315,6 +3397,8 @@ def _run_promote_locked(  # noqa: PLR0912, PLR0915 — linear F4 stage pipeline
                             f"{cname}:{pre_sha}",
                             f"{hname}: links broken after rollback of {cname} to {pre_sha[:12]}",
                         )
+                else:
+                    rb_plugin_failures, rb_recovered = [], []
                 if rb["rolled_back"]:
                     reason_line = f"djbclark-ade rolled back {target_sha[:12]} -> {pre_sha[:12]}: {verify_detail}"
                 else:
@@ -3329,6 +3413,20 @@ def _run_promote_locked(  # noqa: PLR0912, PLR0915 — linear F4 stage pipeline
                     "held_at": now_iso,
                     "reason": verify_detail,
                 }
+                remaining_disabled = [
+                    item
+                    for item in (
+                        rb_plugin_failures
+                        or [item for item in plugin_failures if item.get("id") not in set(rb_recovered)]
+                    )
+                    if item.get("disabled_left_off") is not False
+                ]
+                if plugin_failures:
+                    hold_record["plugin_reload_failures"] = plugin_failures
+                if remaining_disabled:
+                    hold_record["disabled_plugins"] = remaining_disabled
+                if rb_recovered:
+                    hold_record["rollback_recovered_plugins"] = rb_recovered
                 _write_hold_file(hold_path, reason_line, hold_record)
                 row["outcome"] = "rolled_back" if rb["rolled_back"] else "failed_hold"
                 row["detail"] = verify_detail
@@ -3873,12 +3971,19 @@ def _run_unhold_locked(  # noqa: PLR0912, PLR0915
         return _emit(report, as_json, EXIT_ERROR)
 
     # Re-run stage 4 relink & verify on the unheld target; retain hold on any failure/timeout.
-    r_rel, err_rel = _run_safe(run, [str(upd), "--repo", str(repo), "--to", chosen_target], timeout=300)
+    # Pass --plugin-reload-from so directory plugins changed between rollback_sha and chosen_target reload.
+    unhold_argv = [str(upd), "--repo", str(repo), "--to", chosen_target, "--json"]
+    if rollback_sha and _FULL_SHA_RE.fullmatch(rollback_sha) and rollback_sha.lower() != chosen_target.lower():
+        unhold_argv += ["--plugin-reload-from", rollback_sha.lower()]
+    r_rel, err_rel = _run_safe(run, unhold_argv, timeout=300)
     relink_failed = bool(err_rel or r_rel is None or r_rel.returncode not in (0, 10))
+    uh_plugin_failures, _, uh_plugin_summary = _extract_ade_update_plugin_failures(r_rel)
+    if uh_plugin_failures:
+        report["plugin_reload_failures"] = uh_plugin_failures
     relink_detail = ""
     if relink_failed:
         rc_rel = r_rel.returncode if r_rel is not None else None
-        relink_detail = err_rel or f"ade-update --to {chosen_target[:12]} exited {rc_rel}"
+        relink_detail = uh_plugin_summary or err_rel or f"ade-update --to {chosen_target[:12]} exited {rc_rel}"
         report["relink_error"] = relink_detail
 
     r_chk, err_chk = _run_safe(

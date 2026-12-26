@@ -1,0 +1,5 @@
+---
+id: 181
+status: open
+---
+**Remote permission/queue MCP inspection needs a serverId argument** (2026-12-24; operator via WATCH all 7afb9c8b during the mac↔vps-hub host-channel outage). ADE-owned gap found while the operator saw a pending Pi question on TendCF from vps-hub while the mac MCP pendingPermissions list was empty: Paseo MCP `get_agent_status` accepts `serverId` and reaches remote agents, but `list_pending_permissions` and `get_agent_queue` have no `serverId` and only see the calling daemon, so a lead on one host cannot see another host's permission cards or queued messages through MCP. Ask: add the destination `serverId` to both tools (or a documented cross-host alternative) in Paseo; ADE readers (`bin/ade-permit-guard.py`, queue-age) then gain a per-host view. Constraints from the operator during the incident: do not restart any daemon, do not move agents; the Paseo client/daemon subscription recovery itself is owned by the paseo workspace agent (getpaseo/paseo#14689, worktree paseo-host-sub-recover-wt).

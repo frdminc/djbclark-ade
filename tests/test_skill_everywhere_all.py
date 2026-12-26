@@ -1,5 +1,7 @@
 """Bulk skill discovery and reconciliation, with isolated HOME and no live clients."""
+import json
 import os
+import shlex
 import shutil
 import subprocess
 from pathlib import Path
@@ -263,6 +265,37 @@ def packaged_secretspec(catalog, tmp_path):
     return Path(env["SKILL_EVERYWHERE_BIN_DIR"]) / "sudo-secretspec"
 
 
+@pytest.fixture
+def secretspec_updater(catalog, tmp_path):
+    env = catalog[3].copy()
+    fixture_ade = tmp_path / "fixture-ade"
+    (fixture_ade / "bin").mkdir(parents=True)
+    (fixture_ade / "bin/skill-everywhere").symlink_to(SCRIPT)
+    (fixture_ade / "skills").symlink_to(catalog[1], target_is_directory=True)
+    env.update(ADE_ROOT=str(fixture_ade), ADE_DRY_RUN="0", XDG_CONFIG_HOME=str(tmp_path / "config"),
+               ADE_TOOL_UPDATES_PING=str(tmp_path / "disabled-ping"))
+    env.pop("ADE_DEV_CHECKOUT", None)
+    env.pop("ADE_UPDATES_OVERRIDE_DIR", None)
+    return env
+
+
+def run_secretspec_updater(env, tmp_path, *args, full=False):
+    """full=True: a run with no --only/--skip over a dir holding just the secretspec unit."""
+    unit_dir, only = UPDATE_UNIT.parent, ["--only", UPDATE_UNIT.name]
+    if full:
+        unit_dir, only = tmp_path / "only-unit.d", []
+        unit_dir.mkdir(exist_ok=True)
+        if not (unit_dir / UPDATE_UNIT.name).exists():
+            (unit_dir / UPDATE_UNIT.name).symlink_to(UPDATE_UNIT)
+    return subprocess.run(
+        [str(REPO / "bin/ade-tool-updates"), "--dir", str(unit_dir),
+         *only, "--forks-toml", str(REPO / "config/forks.toml"),
+         "--state-dir", str(tmp_path / "updater-state"), "--host-lock", str(tmp_path / "host.lock"),
+         "--json", *args],
+        env=env, capture_output=True, text=True, timeout=30,
+    )
+
+
 def make_secretspec_package(prefix, *, include_compat=True):
     binary = prefix / "bin" / "sudo-secretspec"
     binary.parent.mkdir(parents=True)
@@ -313,7 +346,9 @@ def test_secretspec_configured_root_beats_package(catalog, tmp_path, packaged_se
 
 
 @pytest.mark.parametrize("remove_old", [False, True])
-def test_secretspec_package_upgrade_repoints_links(catalog, tmp_path, packaged_secretspec, remove_old):
+def test_secretspec_package_upgrade_repoints_links(
+    catalog, tmp_path, packaged_secretspec, secretspec_updater, remove_old,
+):
     home = catalog[0]
     old = tmp_path / "store" / "one-sudo-secretspec"
     binary, root = make_secretspec_package(old)
@@ -327,16 +362,213 @@ def test_secretspec_package_upgrade_repoints_links(catalog, tmp_path, packaged_s
     if remove_old:
         shutil.rmtree(old)
     assert run(catalog, "--check", "--all").returncode == 1
-    update_env = dict(catalog[3], ADE_ROOT=str(REPO), ADE_DRY_RUN="1")
-    preview = subprocess.run([str(UPDATE_UNIT)], env=update_env, capture_output=True, text=True, timeout=30)
-    assert preview.returncode == 0 and "would relink" in preview.stdout, preview.stderr + preview.stdout
+    preview = run_secretspec_updater(secretspec_updater, tmp_path, "--dry-run")
+    assert preview.returncode == 0, preview.stderr + preview.stdout
+    assert json.loads(preview.stdout)["would_update_count"] == 2
     assert (links / "sudo-secretspec").readlink() == root / "sudo-secretspec"
-    update_env["ADE_DRY_RUN"] = "0"
-    applied = subprocess.run([str(UPDATE_UNIT)], env=update_env, capture_output=True, text=True, timeout=30)
+    applied = run_secretspec_updater(secretspec_updater, tmp_path)
     assert applied.returncode == 0, applied.stderr + applied.stdout
+    updated = json.loads(applied.stdout)["units"][0]["updated"]
+    assert sorted(updated) == sorted(
+        f"relink {links / name}" for name in ("secretspec", "sudo-secretspec")
+    )
     for name in ("secretspec", "sudo-secretspec"):
         assert (links / name).readlink() == new_root / name
     assert run(catalog, "--check", "--all").returncode == 0
+
+
+@pytest.mark.parametrize("empty_override", [False, True])
+def test_secretspec_updater_skips_without_broker(
+    tmp_path, packaged_secretspec, secretspec_updater, empty_override,
+):
+    if empty_override:
+        binary, _ = make_secretspec_package(tmp_path / "package")
+        packaged_secretspec.symlink_to(binary)
+        secretspec_updater["SKILL_EVERYWHERE_BIN_DIR"] = ""
+    result = run_secretspec_updater(secretspec_updater, tmp_path)
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert json.loads(result.stdout)["units"][0]["skipped"] == [
+        "secretspec-skills (sudo-secretspec is unavailable)"
+    ]
+
+
+@pytest.mark.parametrize("problem", ["resolve", "layout", "unpackaged"])
+def test_secretspec_updater_warns_about_missing_package(
+    tmp_path, packaged_secretspec, secretspec_updater, problem,
+):
+    binary, _ = make_secretspec_package(tmp_path / "package", include_compat=False)
+    if problem == "resolve":
+        env_file = tmp_path / "bash-env"
+        resolver = shutil.which("grealpath") or shutil.which("realpath")
+        assert resolver
+        env_file.write_text(
+            'grealpath() {\n'
+            f'  if [[ "$#" == 1 && "$1" == {shlex.quote(str(packaged_secretspec))} ]]; then return 1; fi\n'
+            f'  {shlex.quote(resolver)} "$@"\n'
+            '}\n'
+        )
+        secretspec_updater["BASH_ENV"] = str(env_file)
+        expected = "could not resolve executable"
+    elif problem == "layout":
+        binary = binary.rename(binary.with_name("broker"))
+        expected = "outside the expected bin/sudo-secretspec layout"
+    else:
+        expected = "packaged skill is missing at"
+    packaged_secretspec.symlink_to(binary)
+    result = run_secretspec_updater(secretspec_updater, tmp_path, "--notify")
+    assert result.returncode == 0, result.stderr + result.stdout
+    unit = json.loads(result.stdout)["units"][0]
+    assert len(unit["warnings"]) == 1 and expected in unit["warnings"][0]
+    assert unit["updated"] == []
+
+
+def test_secretspec_updater_scopes_links_and_notifies_once_per_conflict(
+    catalog, tmp_path, packaged_secretspec, secretspec_updater,
+):
+    home = catalog[0]
+    binary, _ = make_secretspec_package(tmp_path / "package")
+    packaged_secretspec.symlink_to(binary)
+    hermes = packaged_secretspec.with_name("hermes")
+    hermes.write_text("#!/bin/sh\nexit 0\n")
+    hermes.chmod(0o755)
+    secretspec_updater.update(SKILL_EVERYWHERE_ONLY="codex,hermes", HERMES_HOME=str(tmp_path / "hermes"))
+
+    links = home / ".agents/skills"
+    retired = links / "paseo-screen"
+    retired.symlink_to(catalog[1] / retired.name)
+    collision = links / "secretspec"
+    collision.symlink_to(tmp_path / "missing-user-skill")
+    ping = tmp_path / "hermes-ping"
+    ping_log = tmp_path / "notices"
+    ping.write_text('#!/bin/sh\nprintf "%s\n" "$1" >> "$PING_LOG"\n')
+    ping.chmod(0o755)
+    secretspec_updater.update(ADE_TOOL_UPDATES_PING=str(ping), PING_LOG=str(ping_log))
+
+    preview = run_secretspec_updater(secretspec_updater, tmp_path, "--dry-run", "--notify")
+    assert preview.returncode == 1
+    assert not ping_log.exists()
+    assert not (links / "sudo-secretspec").exists()
+    for args, count in [((), 0), (("--notify",), 1), (("--notify",), 1)]:
+        result = run_secretspec_updater(secretspec_updater, tmp_path, *args)
+        assert result.returncode == 1, result.stderr + result.stdout
+        unit = json.loads(result.stdout)["units"][0]
+        assert unit["status"] == "failed"
+        assert "missing-user-skill" in unit["failed_once"][0]
+        assert len(ping_log.read_text().splitlines() if ping_log.exists() else []) == count
+    assert collision.readlink() == tmp_path / "missing-user-skill"
+    assert retired.is_symlink()
+    assert not (home / ".local/share/skill-everywhere/skills/paseo").is_symlink()
+    assert (links / "sudo-secretspec").is_symlink()
+
+    collision.unlink()
+    collision.mkdir()
+    for count in (2, 2):
+        result = run_secretspec_updater(secretspec_updater, tmp_path, "--notify")
+        assert result.returncode == 1
+        assert "real" in json.loads(result.stdout)["units"][0]["failed_once"][0]
+        assert len(ping_log.read_text().splitlines()) == count
+    assert collision.is_dir() and not collision.is_symlink()
+
+
+def test_secretspec_refresh_relinks_dangling_default_checkout_link(
+    catalog, tmp_path, packaged_secretspec, secretspec_updater,
+):
+    home = catalog[0]
+    binary, root = make_secretspec_package(tmp_path / "package")
+    packaged_secretspec.symlink_to(binary)
+    links = home / ".agents/skills"
+    old_checkout = home / "src/sudo-secretspec/skills"
+    assert not old_checkout.exists()
+    (links / "secretspec").symlink_to(old_checkout / "secretspec")
+    result = run_secretspec_updater(secretspec_updater, tmp_path)
+    assert result.returncode == 0, result.stderr + result.stdout
+    unit = json.loads(result.stdout)["units"][0]
+    assert unit["status"] == "ok" and not unit["failed_once"]
+    for name in ("secretspec", "sudo-secretspec"):
+        assert (links / name).readlink() == root / name
+
+
+def test_secretspec_notice_receipts_pruned_when_cause_clears(
+    catalog, tmp_path, packaged_secretspec, secretspec_updater,
+):
+    home = catalog[0]
+    binary, _ = make_secretspec_package(tmp_path / "package")
+    packaged_secretspec.symlink_to(binary)
+    ping = tmp_path / "hermes-ping"
+    ping_log = tmp_path / "notices"
+    ping.write_text('#!/bin/sh\nprintf "%s\\n" "$1" >> "$PING_LOG"\n')
+    ping.chmod(0o755)
+    secretspec_updater.update(ADE_TOOL_UPDATES_PING=str(ping), PING_LOG=str(ping_log))
+    collision = home / ".agents/skills/secretspec"
+    for _ in range(2):  # first run notifies; fix; recurrence must notify again
+        collision.unlink(missing_ok=True)
+        collision.symlink_to(tmp_path / "missing-user-skill")
+        for _ in range(2):
+            assert run_secretspec_updater(secretspec_updater, tmp_path, "--notify", full=True).returncode == 1
+        collision.unlink()
+        ok = run_secretspec_updater(secretspec_updater, tmp_path, "--notify", full=True)
+        assert ok.returncode == 0, ok.stderr + ok.stdout
+    assert len(ping_log.read_text().splitlines()) == 2
+
+
+def test_secretspec_prune_never_follows_symlinked_receipt_dir(
+    catalog, tmp_path, packaged_secretspec, secretspec_updater,
+):
+    binary, _ = make_secretspec_package(tmp_path / "package")
+    packaged_secretspec.symlink_to(binary)
+    state = tmp_path / "updater-state"
+    state.mkdir()
+    target = tmp_path / "elsewhere"
+    target.mkdir()
+    (target / "precious.txt").write_text("keep")
+    (target / ("a" * 64)).write_text("keep")
+    (state / "notified-failures").symlink_to(target, target_is_directory=True)
+    result = run_secretspec_updater(secretspec_updater, tmp_path, "--notify", full=True)
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert (target / "precious.txt").read_text() == "keep"
+    assert (target / ("a" * 64)).exists()
+
+
+def test_secretspec_prune_only_removes_receipt_files_on_full_runs(
+    catalog, tmp_path, packaged_secretspec, secretspec_updater,
+):
+    binary, _ = make_secretspec_package(tmp_path / "package")
+    packaged_secretspec.symlink_to(binary)
+    rdir = tmp_path / "updater-state" / "notified-failures"
+    rdir.mkdir(parents=True)
+    stale, other = rdir / ("b" * 64), rdir / "notes.txt"
+    stale.write_text("")
+    other.write_text("keep")
+    link = rdir / ("c" * 64)
+    link.symlink_to(other)
+    filtered = run_secretspec_updater(secretspec_updater, tmp_path, "--notify")
+    assert filtered.returncode == 0, filtered.stderr + filtered.stdout
+    assert stale.exists()  # a filtered run keeps every receipt
+    full = run_secretspec_updater(secretspec_updater, tmp_path, "--notify", full=True)
+    assert full.returncode == 0, full.stderr + full.stdout
+    assert other.read_text() == "keep" and link.is_symlink()
+    assert not stale.exists()
+
+
+def test_mask_preserves_intentional_secretspec_removal(
+    catalog, tmp_path, packaged_secretspec, secretspec_updater,
+):
+    home = catalog[0]
+    binary, _ = make_secretspec_package(tmp_path / "package")
+    packaged_secretspec.symlink_to(binary)
+    first = run_secretspec_updater(secretspec_updater, tmp_path)
+    assert first.returncode == 0 and json.loads(first.stdout)["updated_count"] == 2
+    mask = Path(secretspec_updater["XDG_CONFIG_HOME"]) / "ade/updates.d" / UPDATE_UNIT.name
+    mask.parent.mkdir(parents=True)
+    mask.symlink_to("/dev/null")
+    assert run(catalog, "--remove", "secretspec", "sudo-secretspec").returncode == 0
+    masked = run_secretspec_updater(secretspec_updater, tmp_path)
+    assert masked.returncode == 0 and json.loads(masked.stdout)["units"][0]["status"] == "masked"
+    links = home / ".agents/skills"
+    assert all(not (links / name).is_symlink() for name in ("secretspec", "sudo-secretspec"))
+    mask.unlink()
+    restored = run_secretspec_updater(secretspec_updater, tmp_path)
+    assert restored.returncode == 0 and json.loads(restored.stdout)["updated_count"] == 2
 
 
 def test_broad_secretspec_override_does_not_record_an_ade_link(catalog, tmp_path):

@@ -52,7 +52,7 @@ not a fixed preference for Z.ai or whichever provider has the largest percentage
 
 | Qualified Pi path | Uses | Effort |
 | --- | --- | --- |
-| Retained Cursor CLI, Composer 2.5 | Code, research, bulk, mechanical when its inner tools are suitable | Provider-managed |
+| Retained Cursor CLI, Composer 2.5 (Pi fallback; top-level routing prefers native `cursor` ACP) | Code, research, bulk, mechanical when its inner tools are suitable (and fallback when native `cursor` is unavailable) | Provider-managed |
 | Z.ai Coding Plan, GLM 5.3 Flash | Direct Pi research, bulk, mechanical | High for substantive work; low for mechanical |
 | Anthropic API (Claude Max monthly credits, `anthropic`) | Direct Pi `api-only` (first), judgment (Opus 5.5), code (Sonnet 5.5), bulk (Haiku 5.5); no frontier | High for api-only/judgment/code; low for bulk |
 
@@ -71,10 +71,7 @@ B3. Frontier keeps the stronger, separately metered vendor routes
 and existing gates (no `frontier` row on Pi pools). No judgment qualification is inferred for Cursor or Z.ai;
 `anthropic` (`agent = "pi"`, accepted 2026-12-19) carries `judgment_tier = true` (Opus 5.5 at high, rank 2,
 drawing the Claude Max monthly API credit grant reported by `aiuse` as `omp`/`claude`).
-Go awaits account scoping. Antigravity is off Pi (operator 2026-11-21): it routes only through Paseo's native `antigravity` provider, `accepted = false`, no `antigravity/*` model in any Pi pool ([pi-services.md](pi-services.md)). Grok subscription and Antigravity OAuth paths passed
-basic native tool checks on 2026-11-08; their continuation, quota and routing
-acceptance remain separate work ([service status](pi-services.md)). Neither is
-added to this automatic shortlist by those checks. OpenAI API (`openai/*`, pay-as-you-go with exhausted monthly credits as of 2026-12-19, unaccepted) and Anthropic API
+Go awaits account scoping. Antigravity is off Pi (operator 2026-11-21): it routes only through Paseo's native `antigravity` provider, `accepted = false`, no `antigravity/*` model in any Pi pool ([pi-services.md](pi-services.md)). Pi Grok (`xai-oauth/*`) is likewise excluded from routing (`PI_EXCLUDED_NAMESPACES`, 2026-12-21): xAI subscription work goes to Paseo's native `grok` ACP provider, and `pi-grok` is queued for retirement. Cursor (`cursor`, `cursor-auto`) prefers Paseo's native `cursor` ACP provider in `route_agent.py` and falls back to `pi/cursor/*` with a dispatch warning only when native `cursor` is unavailable (the retained Pi bridge stays accepted for fallback and existing `ade/auto` sessions until retired). OpenAI API (`openai/*`, pay-as-you-go with exhausted monthly credits as of 2026-12-19, unaccepted) and Anthropic API
 billing blocks remain separate from
 Codex and Claude subscriptions. SIPB is parked. Disabled/reserved pools and
 archived TUIs are never automatic fallbacks. Hermes's chain is unchanged.
@@ -117,22 +114,50 @@ the existing routing service. The no-report watcher and the scheduled Progress
 scan share this check. A receipt records successful handling once per launch
 so a processed failure stays consumed after an operator clears its latch.
 
-C3. `bin/pi-default --block-service zai --reason quota` records the same latch
-without inference. `bin/pi-default --latch-from-agent <agent-id> [--dry-run]`
+C3. `bin/pi-default --block-service zai --reason quota` records a manual latch
+without inference and attempts to publish it to the fleet. Its JSON
+`fleet_published` field reports the outcome. `--list-local-blocks` returns the
+host's latch map as JSON without probing quota or contacting the fleet. `bin/pi-default --latch-from-agent <agent-id> [--dry-run]`
 uses the daemon's raw inspect snapshot and prints one JSON result. It exits 0
 for a classified result or no cap, 2 for invalid usage, and 3 when the agent,
 its error, or its routing service cannot be read or identified. Dry runs report
 a confirmed cap without touching the latch. The state is locked and replaced atomically with mode 0600
-at `~/.local/state/ade/pi-defaults/blocks.json`. It contains only pool, failure
-class and timestamp. Both ordinary routing and ADE Auto honor it. Malformed
-state holds Pi routes and is preserved for inspection. Blocking a service
-again keeps its original reason and timestamp. Account-qualified Pi providers
-cannot latch their whole service.
+at `~/.local/state/ade/pi-defaults/blocks.json`. Records contain the pool key,
+failure class, timestamp and an expiry for daemon-error evidence. The reset
+time stated by the provider wins, clamped to 31 days after the observation.
+Without a stated reset, the expiry is the
+snapshot's `updatedAt` plus `[routing.pi_last_error].latch_ttl_seconds`
+(default one hour). A current error inspected by the dispatch detector or
+`--latch-from-agent` uses inspection time if the daemon omitted `updatedAt`.
+Idle snapshots and sweep replays need a timestamp. An expired observation
+returns `expired_cap` without renewing the latch. Manual
+blocks and legacy records without an expiry remain active until cleared.
+Both ordinary routing and ADE Auto honor active latches.
+An unreadable state file holds Pi routes. Within a readable map, a malformed
+row for a recognized key holds only that key. Unknown keys are counted
+separately. Reblocking an active latch keeps its original record. A new cap replaces an expired record.
+
+An account-bound session latches its exact namespace, such as
+`opencode-go-t-e` or `clinepass-dclark-us`. The unqualified
+`opencode-go/*` namespace lacks an account binding and produces an unknown
+result. `clinepass/*` is the configured primary namespace.
 
 C4. `bin/pi-default --clear-block zai` removes only that latch after the operator
-has established recovery. A fresh positive balance does not by itself clear a
-known enforced-spend block. No reset is invented from a retry backoff. Other
-pools and unrelated state are retained.
+has established recovery. It writes that pool's `cleared` cutoff as a
+timezone-aware timestamp. A snapshot with `updatedAt` can relatch the pool
+only when that timestamp is later than the cutoff, however old the cutoff is.
+A timestamp-less inspection cannot relatch the pool while the cutoff is not
+older than `[routing.pi_last_error].latch_ttl_seconds` (default one hour).
+Once the cutoff is older than that TTL, a timestamp-less inspection may
+relatch. The cutoff record stays until a latch write finds it older than the
+longer of that TTL and 31 days, the maximum horizon of a stated reset. When
+`latch_ttl_seconds` is not an integer from 1 to 86400, age does not remove
+cutoffs and does not release a timestamp-less inspection. A missing cutoff
+does not block. A non-string, unparseable, or timezone-naive cutoff makes
+latch state invalid: `read_block_state` raises, the file is not rewritten,
+and the observation is not latched. A fleet clear also needs the
+[coordination state CAS](quota-recovery.md). Other pools and unrelated state
+are retained.
 
 ## D. Rollout and rollback
 
@@ -181,9 +206,9 @@ Under the 2026-11-08 Pi-only third-party TUI ruling, everything except `claude`,
 
 | Former TUI / vendor | Under Pi as (`provider/model`) | Extensions required? | Billing | Notes |
 | --- | --- | --- | --- | --- |
-| `grok` (xAI) | `xai-oauth/grok-4.7` (also `grok-4.5`, `grok-4.6`) | Yes (`xai-oauth` extension) | Subscription (`xai-oauth` OAuth bridge) | Replaces broken standalone `~/.local/bin/grok`; `pi-pool-acceptance.toml` `accepted = false` (manual only). |
+| `grok` (xAI) | Native Paseo `grok` ACP provider (NOT Pi `xai-oauth/*`, e.g. legacy `xai-oauth/grok-4.7`) | N/A (native ACP; `xai-oauth` excluded) | Subscription (SuperGrok / X Premium+) | `pi/xai-oauth/*` (`pi-grok`) is excluded from routing (`PI_EXCLUDED_NAMESPACES`, 2026-12-21) and queued for retirement; xAI subscription work uses Paseo's native `grok` ACP provider (`grok agent stdio`). |
 | OpenCode Go | `opencode-go/deepseek-v4.1-flash`, `opencode-go-djbclark/...`, `opencode-go-dclark/...`, `opencode-go-t-e/...` | Yes (account-scoped extensions) | Subscription (Go Plus monthly pool per account) | `-djbclark` / `-dclark` / `-t-e` target the respective OpenCode Go accounts; auto-routable only for `ade.role=techno-euphora-lead` (`[pools.go] accepted_for_roles`), off for all other roles unless explicitly requested. |
-| Cursor | `cursor/composer-2.5` (and `cursor/auto`, etc.) | Yes (`cursor` CLI bridge extension) | Subscription (Cursor `third_party` / `auto` pools) | Globally accepted for `ade/auto`; Cursor owns its inner tool loop (`--native-tools` excludes it). |
+| Cursor | Native Paseo `cursor` ACP (`cursor/composer-2.5`, `cursor/default`); Pi fallback `cursor/composer-2.5` / `cursor/auto` | Fallback only (`cursor` CLI bridge extension) | Subscription (Cursor `third_party` / `auto` pools) | Top-level routing prefers native `cursor` ACP when available (2026-12-21) and falls back to `pi/cursor/*` with a dispatch warning when unavailable; retained in Pi (`accepted = true`) for fallback and `ade/auto` until retired (`--native-tools` excludes it). |
 | Cline / ClinePass | `clinepass/cline-pass/deepseek-v4.1-flash`, `clinepass-t-e/cline-pass/deepseek-v4.1-flash-1017`, `.../glm-5.3` | **Yes** (`--no-extensions` removes `clinepass`!) | Subscription (ClinePass bundle) | `clinepass` vs `clinepass-t-e` target the primary vs `techno-euphora` accounts; auto-routable only for `ade.role=techno-euphora-lead` (`[pools.clinepass] accepted_for_roles`), off for all other roles unless explicitly requested. |
 | Z.ai | `zai/glm-5.3-flash` (also `glm-5.2`, `glm-5-turbo`) | Built-in / standard Pi | Subscription (Z.ai Coding Plan) | Globally accepted for `ade/auto` (`mechanical`, `bulk`, `research`; no `code` since 2026-11-21). |
 | Anthropic API | `anthropic/claude-opus-5-5`, `anthropic/claude-sonnet-5-5`, `anthropic/claude-haiku-5-5` | Built-in / standard Pi | Expiring grant (Claude Max monthly API credits, `aiuse` `omp`/`claude`) | Globally accepted 2026-12-19 (`api-only`, `judgment`, `code`, `bulk`; no `frontier`); replaces retired `omp` row. |

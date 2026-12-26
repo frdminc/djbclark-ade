@@ -9,10 +9,12 @@ import stat
 import subprocess
 import sys
 import time
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
+from urllib.parse import unquote
 from urllib.request import urlopen
 
 import ade_claims
@@ -27,6 +29,12 @@ LABEL = "com.djbclark.load-watch"
 ISSUE = "https://github.com/frdminc/djbclark-ade/issues/1412"
 RELEASE = "https://api.github.com/repos/frdminc/sudo-secretspec/releases/latest"
 CORE_PROVIDERS = {"antigravity", "claude", "claude-mit", "codex", "pi"}
+COORD_REQUIRED_PACKAGES = (
+    "@nats-io/jetstream",
+    "@nats-io/nats-core",
+    "@nats-io/obj",
+    "@nats-io/transport-node",
+)
 REQUIRED_COMMITS = {
     1410: "5642f233b22542fd5e1afd4fa85fb19d1a23b7c1",
     1420: "d80d8db66cab1e22a327ff50e2b158a1bab3d50a",
@@ -90,6 +98,102 @@ def coord_config(home):
     enrolled = isinstance(enrolled_config, str) and Path(enrolled_config).is_absolute()
     config = os.environ.get("ADE_COORD_CONFIG") or enrolled_config
     return enrolled, read_json(Path(config)) if isinstance(config, str) and Path(config).is_absolute() else {}
+
+
+def paseo_home_dir(home):
+    raw = os.environ.get("PASEO_HOME")
+    if not raw:
+        return home / ".paseo"
+    if raw == "~":
+        return home
+    if raw.startswith("~/"):
+        return home / raw[2:]
+    path = Path(raw)
+    return path if path.is_absolute() else None
+
+
+def configured_coord_runtime_root(home):
+    """Resolve the runtime root for the configured ade-coord Paseo plugin without reading secrets."""
+    paseo_home = paseo_home_dir(home)
+    if paseo_home is None:
+        return None
+    config_file = paseo_home / "config.json"
+    try:
+        meta = config_file.lstat()
+        if (stat.S_ISLNK(meta.st_mode) or not stat.S_ISREG(meta.st_mode)
+                or meta.st_size > 1024 * 1024 or meta.st_mode & 0o022
+                or meta.st_uid not in (0, os.geteuid())):
+            return None
+    except OSError:
+        return None
+    data = read_json(config_file)
+    if data.get("pluginsEnabled") is False:
+        return None
+    plugins = data.get("plugins")
+    if not isinstance(plugins, dict):
+        return None
+    entry = plugins.get("ade-coord")
+    if not isinstance(entry, dict) or entry.get("enabled", True) is False:
+        return None
+    raw_path = entry.get("path")
+    if not isinstance(raw_path, str) or not Path(raw_path).is_absolute():
+        return None
+    try:
+        plugin = Path(raw_path).resolve(strict=True)
+        root = plugin.parent.parent.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+    if plugin != root / "plugins" / "ade-coord":
+        return None
+    return root
+
+
+def missing_coord_packages(root):
+    node_modules = root / "lib" / "ade-coord" / "node_modules"
+    return [
+        pkg for pkg in COORD_REQUIRED_PACKAGES
+        if not (node_modules / pkg / "package.json").is_file()
+    ]
+
+
+def check_coord_deps(add, home, repo=None):
+    root = configured_coord_runtime_root(home)
+    if root is None:
+        return False
+    missing = missing_coord_packages(root)
+    if missing:
+        node_modules = root / "lib" / "ade-coord" / "node_modules"
+        if not node_modules.is_dir():
+            detail = f"Configured ade-coord runtime ({root}) lacks lib/ade-coord/node_modules"
+        else:
+            detail = f"Configured ade-coord runtime ({root}) is missing runtime packages: {', '.join(missing)}"
+        add(
+            "coord_deps_missing",
+            "operator",
+            detail,
+            "Install the ade-coord-runtime CI artifact with bin/ade-coord-install, reconcile the ade-coord "
+            "plugin to ~/.local/share/djbclark-ade/coord/current/plugins/ade-coord with "
+            "bin/ade-paseo-plugins reconcile, and reload ade-coord; do not run npm install in a shared checkout",
+            len(missing),
+        )
+        return True
+    canonical = home / "src/djbclark-ade" if repo is None else repo
+    try:
+        from_checkout = root == canonical.resolve(strict=True)
+    except (OSError, RuntimeError):
+        from_checkout = False
+    if from_checkout:
+        add(
+            "coord_runtime_from_checkout",
+            "operator",
+            f"Configured ade-coord runtime ({root}) points at the canonical checkout instead of "
+            "~/.local/share/djbclark-ade/coord/current",
+            "Install the ade-coord-runtime CI artifact with bin/ade-coord-install, reconcile the ade-coord "
+            "plugin to ~/.local/share/djbclark-ade/coord/current/plugins/ade-coord with "
+            "bin/ade-paseo-plugins reconcile, reload ade-coord, and remove lib/ade-coord/node_modules and "
+            "lib/ade-coord/package-lock.json from the shared checkout",
+        )
+    return False
 
 
 def credential_boundary(config):
@@ -272,8 +376,59 @@ def fresh(beacon, host, config, now):
     return valid and beacon.get("host") == host
 
 
+def _dbus_address_socket_exists(address: str) -> bool:
+    for entry in address.split(";"):
+        entry = entry.strip()
+        if not entry.startswith("unix:"):
+            continue
+        for param in entry[len("unix:"):].split(","):
+            key, sep, value = param.partition("=")
+            if sep and key == "path" and value:
+                try:
+                    sock = Path(unquote(value))
+                    if sock.is_absolute() and sock.is_socket():
+                        return True
+                except (OSError, ValueError):
+                    continue
+    return False
+
+
+def systemd_user_env(
+    env: Mapping[str, str] | None = None,
+    *,
+    uid: int | None = None,
+    run_user_dir: str | Path = "/run/user",
+) -> dict[str, str]:
+    """Build an env dict for `systemctl --user`, repairing only missing or broken values."""
+    out = dict(os.environ if env is None else env)
+    uid = os.getuid() if uid is None else uid
+    rt = Path(run_user_dir) / str(uid)
+    xdg = out.get("XDG_RUNTIME_DIR", "")
+    xdg_repaired = False
+    try:
+        xdg_path = Path(xdg)
+        xdg_ok = bool(xdg) and xdg_path.is_absolute() and xdg_path.is_dir()
+    except (OSError, ValueError):
+        xdg_ok = False
+    if not xdg_ok:
+        out["XDG_RUNTIME_DIR"] = str(rt)
+        xdg_repaired = True
+    bus = rt / "bus"
+    try:
+        bus_ok = bus.is_socket()
+    except (OSError, ValueError):
+        bus_ok = False
+    dbus = out.get("DBUS_SESSION_BUS_ADDRESS", "")
+    if bus_ok and (xdg_repaired or not _dbus_address_socket_exists(dbus)):
+        out["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus}"
+    return out
+
+
 def systemd_properties(unit, *keys):
-    proc = run(["systemctl", "--user", "show", "--all", unit, *[f"--property={key}" for key in keys]])
+    proc = run(
+        ["systemctl", "--user", "show", "--all", unit, *[f"--property={key}" for key in keys]],
+        env=systemd_user_env(),
+    )
     return ade_sched.parse_systemd_show(proc.stdout) if proc.returncode == 0 else {}
 
 
@@ -287,12 +442,20 @@ def sampler_state(is_mac, local_fresh):
             return ("inactive" if domain_ok else "unknown"), False
         return "active", local_fresh and bool(re.search(r"(?m)^\s*last exit code = 0\s*$", result.stdout))
     timer = systemd_properties(f"{LABEL}.timer", "LoadState", "ActiveState")
-    service = systemd_properties(f"{LABEL}.service", "Result", "ExecMainCode", "ExecMainStatus",
-                                 "ExecMainExitTimestampMonotonic")
+    service = systemd_properties(
+        f"{LABEL}.service", "ActiveState", "SubState", "Result",
+        "ExecMainCode", "ExecMainStatus", "ExecMainExitTimestampMonotonic",
+    )
+    active = service.get("ActiveState", "")
+    sub = service.get("SubState", "")
+    result = service.get("Result", "")
+    status = service.get("ExecMainStatus", "")
+    failed = active == "failed" or result not in ("", "success") or status not in ("", "0")
+    in_progress = active == "activating" or sub == "start"
     last_exit = service.get("ExecMainExitTimestampMonotonic", "")
     recent = last_exit.isdecimal() and int(last_exit) > 0 and 0 <= time.monotonic() - int(last_exit) / 1e6 <= 90
-    success = recent and all(service.get(k) == v for k, v in
-                             (("Result", "success"), ("ExecMainCode", "1"), ("ExecMainStatus", "0")))
+    finished_ok = recent and result == "success" and service.get("ExecMainCode") == "1" and status == "0"
+    success = not failed and (in_progress or finished_ok)
     return timer.get("ActiveState", "unknown"), local_fresh and success
 
 
@@ -334,7 +497,7 @@ def start_sampler(repo, is_mac):
     try:
         with ade_sched.writer_lock(LABEL, None, None):
             argv = sampler_start_argv(repo, is_mac)
-            return bool(argv and run(argv).returncode == 0)
+            return bool(argv and run(argv, env=systemd_user_env()).returncode == 0)
     except ade_sched.SchedError:
         return False
 
@@ -397,10 +560,12 @@ def scan(config, hosts, local, home, now):
                 if not enrolled:
                     add("coord_unenrolled", "operator", "CoordDaemon enrollment marker is missing or invalid",
                         "Enroll this host using the approved ade-coord provisioning workflow")
+                deps_missing = check_coord_deps(add, home, repo)
                 sock = state.resolve_coord_sock(home=home)
                 if sock is None or not sock.is_socket():
-                    add("coord_sock_absent", "operator", "CoordDaemon Unix socket is missing",
-                        "Verify ade-coord enrollment and enable its Paseo plugin with operator approval")
+                    if not deps_missing:
+                        add("coord_sock_absent", "operator", "CoordDaemon Unix socket is missing",
+                            "Verify ade-coord enrollment and enable its Paseo plugin with operator approval")
                 elif not client.daemon_available():
                     add("coord_daemon_unresponsive", "operator", "CoordDaemon failed its local socket probe",
                         "Inspect CoordDaemon logs and restart the daemon with operator approval")
@@ -483,7 +648,24 @@ def process(args, config, hosts, local, home):
     return findings, outcomes, failed
 
 
+def _runtime_error(prefix: str, exc: BaseException) -> int:
+    """One line on stderr and exit 2. Python's own exit 1 would look like findings."""
+    text = " ".join(str(exc).split())
+    if len(text) > 200:
+        text = text[:197] + "..."
+    print(f"{prefix}: runtime error: {type(exc).__name__}: {text}", file=sys.stderr)
+    return 2
+
+
 def command(args):
+    """Exit 2 for an unexpected exception, never Python's exit 1 (a scheduled findings code)."""
+    try:
+        return _command(args)
+    except Exception as exc:  # noqa: BLE001 - exit 1 would look like findings under SuccessExitStatus
+        return _runtime_error("ade-fleet doctor", exc)
+
+
+def _command(args):
     try:
         config = fleet.load_fleet_config(overlay_path=args.overlay)
         home = Path.home()

@@ -114,11 +114,17 @@ jobs:
       - &verify-fork-ci
         name: Verify fork CI
         if: steps.ci_trees.outputs.match == 'true'
-        timeout-minutes: 2
+        timeout-minutes: 12
         env:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           HEAD_BRANCH: ${{ github.event.pull_request.head.ref }}
           FORK_CI_API_TOKEN: ${{ github.token }}
+          # The fork run is created by the mirror's push, which can start after this
+          # pull_request event (observed 17 s behind on PR 1759, 2026-12-20): wait for
+          # the run to appear before concluding it is missing. A run that exists but
+          # has not finished stays fail-fast; rerun the failed steps once it completes.
+          FORK_CI_RUN_WAIT_SECONDS: 480
+          FORK_CI_POLL_SECONDS: 15
         run: |
           set -euo pipefail
           api="https://api.github.com/repos/$FORK_CI_REPO/actions"
@@ -179,16 +185,36 @@ jobs:
               sleep "$delay"
             done
           )
-          if ! run=$(lookup --get "$api/workflows/$FORK_CI_WORKFLOW/runs" \
-              --data-urlencode "head_sha=$HEAD_SHA" --data-urlencode "branch=$HEAD_BRANCH" \
-              --data-urlencode event=push --data-urlencode per_page=20 |
-            jq -ce --arg repo "$FORK_CI_REPO" --arg sha "$HEAD_SHA" \
-              --arg path ".github/workflows/$FORK_CI_WORKFLOW" --arg branch "$HEAD_BRANCH" '
-              [.workflow_runs[] | select(.head_sha == $sha and .path == $path
-                and .head_branch == $branch and .event == "push"
-                and .repository.full_name == $repo and .head_repository.full_name == $repo)]
-              | max_by(.id) | select(.id | type == "number")'); then
-            echo "fork CI pending/failed: $page" >&2
+          run=""
+          poll=${FORK_CI_POLL_SECONDS:-15}
+          wait_limit=${FORK_CI_RUN_WAIT_SECONDS:-480}
+          waited=0
+          while :; do
+            if ! runs=$(lookup --get "$api/workflows/$FORK_CI_WORKFLOW/runs" \
+                --data-urlencode "head_sha=$HEAD_SHA" --data-urlencode "branch=$HEAD_BRANCH" \
+                --data-urlencode event=push --data-urlencode per_page=20); then
+              echo "fork CI pending/failed: $page" >&2
+              exit 1
+            fi
+            if run=$(jq -ce --arg repo "$FORK_CI_REPO" --arg sha "$HEAD_SHA" \
+                --arg path ".github/workflows/$FORK_CI_WORKFLOW" --arg branch "$HEAD_BRANCH" <<< "$runs" '
+                [.workflow_runs[] | select(.head_sha == $sha and .path == $path
+                  and .head_branch == $branch and .event == "push"
+                  and .repository.full_name == $repo and .head_repository.full_name == $repo)]
+                | max_by(.id) | select(.id | type == "number")'); then
+              break
+            fi
+            if jq -e '.workflow_runs | length > 0' <<< "$runs" >/dev/null; then
+              echo "fork CI pending/failed: $page" >&2
+              exit 1
+            fi
+            (( waited < wait_limit )) || break
+            sleep "$poll"
+            waited=$((waited + poll))
+          done
+          if [[ -z "$run" ]]; then
+            echo "fork CI run not found after ${waited}s of polling: $page" >&2
+            echo "hint: once the fork CI run for this head exists and passes, rerun this job's failed steps (gh run rerun --failed)." >&2
             exit 1
           fi
           id=$(jq -r '.id' <<< "$run")
@@ -199,7 +225,7 @@ jobs:
                 ([.jobs[] | .name] | sort) == ["fork-context-policy", "fork-pytest-linux"] and
                 all(.jobs[]; .conclusion == "success" and
                   .runner_group_name == "GitHub Actions" and .runner_group_id == 0)' >/dev/null; then
-            echo "fork CI pending/failed: https://github.com/$FORK_CI_REPO/actions/runs/$id" >&2
+            echo "fork CI pending/failed: https://github.com/$FORK_CI_REPO/actions/runs/$id (rerun this job's failed steps once the fork run completes)" >&2
             exit 1
           fi
           echo "fork CI passed: https://github.com/$FORK_CI_REPO/actions/runs/$id"

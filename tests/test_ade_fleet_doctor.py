@@ -44,7 +44,7 @@ def config():
 
 
 def test_beacons_local_and_remote_catalog(monkeypatch, tmp_path, config):
-    for key in ("ADE_COORD_CONFIG", "ADE_COORD_ENROLLMENT_MARKER", "ADE_FLEET_COORD_SOCK"):
+    for key in ("ADE_COORD_CONFIG", "ADE_COORD_ENROLLMENT_MARKER", "ADE_FLEET_COORD_SOCK", "PASEO_HOME"):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setattr(doctor, "check_secrets", lambda *_: None)
     monkeypatch.setattr(doctor, "check_checkout", lambda *_: None)
@@ -73,7 +73,7 @@ def test_local_socket_checks_daemon_and_enrollment(monkeypatch, tmp_path, config
     monkeypatch.setattr(doctor, "check_sampler", lambda *_: None)
     monkeypatch.setattr(state, "read_local_beacon", lambda **_: beacon("local", 100))
     monkeypatch.setattr(state.CoordFleetClient, "list_beacons", lambda *_, **__: ({}, None))
-    for key in ("ADE_COORD_CONFIG", "ADE_COORD_ENROLLMENT_MARKER", "ADE_FLEET_COORD_SOCK"):
+    for key in ("ADE_COORD_CONFIG", "ADE_COORD_ENROLLMENT_MARKER", "ADE_FLEET_COORD_SOCK", "PASEO_HOME"):
         monkeypatch.delenv(key, raising=False)
     directory = tmp_path / ".local/state/ade-coord"
     directory.mkdir(parents=True)
@@ -171,6 +171,172 @@ def test_systemd_recent_success(monkeypatch):
     assert doctor.sampler_state(False, True) == ("active", True)
     service["ExecMainExitTimestampMonotonic"] = "1000000"
     assert doctor.sampler_state(False, True) == ("active", False)
+
+
+@pytest.mark.parametrize("service_stdout", [
+    "ActiveState=activating\nSubState=start\nResult=success\nExecMainCode=0\nExecMainStatus=0\n"
+    "ExecMainExitTimestampMonotonic=0\n",
+    "ActiveState=activating\nSubState=start-pre\nResult=success\nExecMainCode=0\nExecMainStatus=0\n"
+    "ExecMainExitTimestampMonotonic=0\n",
+    "ActiveState=inactive\nSubState=start\nResult=success\nExecMainCode=0\nExecMainStatus=0\n"
+    "ExecMainExitTimestampMonotonic=0\n",
+])
+def test_systemd_activating_mid_run_healthy_with_fresh_beacon(monkeypatch, service_stdout):
+    monkeypatch.setattr(doctor.time, "monotonic", lambda: 100.0)
+
+    def fake_run(argv, **kwargs):
+        assert argv[:4] == ["systemctl", "--user", "show", "--all"]
+        assert isinstance(kwargs.get("env"), dict)
+        assert not kwargs.get("shell")
+        unit = argv[4]
+        if unit.endswith(".timer"):
+            return subprocess.CompletedProcess(argv, 0, "LoadState=loaded\nActiveState=active\n")
+        return subprocess.CompletedProcess(argv, 0, service_stdout)
+
+    monkeypatch.setattr(doctor.subprocess, "run", fake_run)
+    assert doctor.sampler_state(False, True) == ("active", True)
+    assert doctor.sampler_state(False, False) == ("active", False)
+
+
+@pytest.mark.parametrize("service_stdout", [
+    "ActiveState=failed\nSubState=failed\nResult=exit-code\nExecMainCode=1\nExecMainStatus=1\n"
+    "ExecMainExitTimestampMonotonic=95000000\n",
+    "ActiveState=inactive\nSubState=dead\nResult=timeout\nExecMainCode=1\nExecMainStatus=0\n"
+    "ExecMainExitTimestampMonotonic=95000000\n",
+    "ActiveState=inactive\nSubState=dead\nResult=success\nExecMainCode=1\nExecMainStatus=2\n"
+    "ExecMainExitTimestampMonotonic=95000000\n",
+    "ActiveState=failed\nSubState=failed\nResult=success\nExecMainCode=1\nExecMainStatus=0\n"
+    "ExecMainExitTimestampMonotonic=95000000\n",
+    "ActiveState=activating\nSubState=start\nResult=exit-code\nExecMainCode=1\nExecMainStatus=1\n"
+    "ExecMainExitTimestampMonotonic=0\n",
+])
+def test_systemd_real_failure_still_alerts(monkeypatch, tmp_path, service_stdout):
+    monkeypatch.setattr(doctor.time, "monotonic", lambda: 100.0)
+
+    def fake_run(argv, **kwargs):
+        unit = argv[4]
+        if unit.endswith(".timer"):
+            return subprocess.CompletedProcess(argv, 0, "LoadState=loaded\nActiveState=active\n")
+        return subprocess.CompletedProcess(argv, 0, service_stdout)
+
+    monkeypatch.setattr(doctor.subprocess, "run", fake_run)
+    assert doctor.sampler_state(False, True) == ("active", False)
+    findings, repairs = [], []
+    doctor.check_sampler(lambda *row: findings.append(row), repairs, tmp_path, False, True)
+    assert [row[0] for row in findings] == ["load_watch_unsuccessful"]
+    assert not repairs
+
+
+def test_systemd_stale_beacon_still_alerts_even_when_service_healthy(monkeypatch, tmp_path):
+    monkeypatch.setattr(doctor.time, "monotonic", lambda: 100.0)
+
+    def fake_run(argv, **kwargs):
+        unit = argv[4]
+        if unit.endswith(".timer"):
+            return subprocess.CompletedProcess(argv, 0, "LoadState=loaded\nActiveState=active\n")
+        return subprocess.CompletedProcess(
+            argv, 0,
+            "ActiveState=inactive\nSubState=dead\nResult=success\nExecMainCode=1\nExecMainStatus=0\n"
+            "ExecMainExitTimestampMonotonic=95000000\n",
+        )
+
+    monkeypatch.setattr(doctor.subprocess, "run", fake_run)
+    assert doctor.sampler_state(False, False) == ("active", False)
+    findings, repairs = [], []
+    doctor.check_sampler(lambda *row: findings.append(row), repairs, tmp_path, False, False)
+    assert [row[0] for row in findings] == ["load_watch_unsuccessful"]
+
+
+def test_systemd_user_env_repairs_only_missing_or_broken_values(monkeypatch, tmp_path):
+    run_user = tmp_path / "run_user"
+    uid = 4242
+    user_rt = run_user / str(uid)
+    user_rt.mkdir(parents=True)
+    custom_rt = tmp_path / "custom_rt"
+    custom_rt.mkdir()
+    not_a_dir = tmp_path / "regular_file"
+    not_a_dir.write_text("x")
+
+    with (
+        socket.socket(socket.AF_UNIX) as user_bus_sock,
+        socket.socket(socket.AF_UNIX) as custom_bus_sock,
+        socket.socket(socket.AF_UNIX) as agent_bus_sock,
+    ):
+        user_bus = user_rt / "bus"
+        custom_bus = custom_rt / "bus"
+        agent_bus = tmp_path / "agent-bus"
+        user_bus_sock.bind(str(user_bus))
+        custom_bus_sock.bind(str(custom_bus))
+        agent_bus_sock.bind(str(agent_bus))
+
+        # 1. Unset XDG_RUNTIME_DIR + foreign agent session bus -> repairs both to user runtime dir / bus.
+        repaired = doctor.systemd_user_env(
+            {"PATH": "/usr/bin", "DBUS_SESSION_BUS_ADDRESS": f"unix:path={agent_bus}"},
+            uid=uid, run_user_dir=run_user,
+        )
+        assert repaired["XDG_RUNTIME_DIR"] == str(user_rt)
+        assert repaired["DBUS_SESSION_BUS_ADDRESS"] == f"unix:path={user_bus}"
+
+        # 2. Non-directory XDG_RUNTIME_DIR (missing path or regular file) -> repaired.
+        for bad_xdg in (str(tmp_path / "missing"), str(not_a_dir), "relative/path"):
+            fixed = doctor.systemd_user_env({"XDG_RUNTIME_DIR": bad_xdg}, uid=uid, run_user_dir=run_user)
+            assert fixed["XDG_RUNTIME_DIR"] == str(user_rt)
+            assert fixed["DBUS_SESSION_BUS_ADDRESS"] == f"unix:path={user_bus}"
+
+        # 3. Working environment (valid dir + existing socket, with optional D-Bus params) -> never overridden.
+        working = {
+            "XDG_RUNTIME_DIR": str(custom_rt),
+            "DBUS_SESSION_BUS_ADDRESS": f"unix:path={custom_bus},guid=abc123",
+        }
+        assert doctor.systemd_user_env(working, uid=uid, run_user_dir=run_user) == working
+
+        # 4. Valid XDG_RUNTIME_DIR + missing/broken DBUS socket -> keeps XDG_RUNTIME_DIR, repairs DBUS.
+        for bad_dbus in ("", f"unix:path={tmp_path / 'gone'}", f"unix:path={not_a_dir}"):
+            partial = {"XDG_RUNTIME_DIR": str(custom_rt)}
+            if bad_dbus:
+                partial["DBUS_SESSION_BUS_ADDRESS"] = bad_dbus
+            fixed = doctor.systemd_user_env(partial, uid=uid, run_user_dir=run_user)
+            assert fixed["XDG_RUNTIME_DIR"] == str(custom_rt)
+            assert fixed["DBUS_SESSION_BUS_ADDRESS"] == f"unix:path={user_bus}"
+
+    # 5. When /run/user/<uid>/bus does not exist, XDG_RUNTIME_DIR still defaults but DBUS is not fabricated.
+    no_bus = doctor.systemd_user_env({}, uid=9999, run_user_dir=run_user)
+    assert no_bus["XDG_RUNTIME_DIR"] == str(run_user / "9999")
+    assert "DBUS_SESSION_BUS_ADDRESS" not in no_bus
+
+
+def test_systemd_properties_passes_repaired_env_dict_without_shell(monkeypatch, tmp_path):
+    seen = []
+
+    def fake_run(argv, **kwargs):
+        seen.append((argv, kwargs))
+        return subprocess.CompletedProcess(argv, 0, "LoadState=loaded\nActiveState=active\n")
+
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    monkeypatch.setattr(doctor.os, "getuid", lambda: 12345)
+    monkeypatch.setattr(doctor.subprocess, "run", fake_run)
+    props = doctor.systemd_properties(f"{doctor.LABEL}.timer", "LoadState", "ActiveState")
+    assert props == {"LoadState": "loaded", "ActiveState": "active"}
+    assert len(seen) == 1
+    argv, kwargs = seen[0]
+    assert argv[:4] == ["systemctl", "--user", "show", "--all"]
+    assert isinstance(kwargs["env"], dict)
+    assert kwargs["env"]["XDG_RUNTIME_DIR"] == "/run/user/12345"
+    assert not kwargs.get("shell")
+
+    # start_sampler also passes the repaired env dict to systemctl --user start.
+    from contextlib import nullcontext
+
+    monkeypatch.setattr(doctor.ade_sched, "writer_lock", lambda *_: nullcontext())
+    monkeypatch.setattr(doctor, "sampler_start_argv",
+                        lambda *_: ["systemctl", "--user", "--job-mode=fail", "start", f"{doctor.LABEL}.timer"])
+    assert doctor.start_sampler(tmp_path, False) is True
+    assert len(seen) == 2
+    start_argv, start_kwargs = seen[1]
+    assert start_argv[:3] == ["systemctl", "--user", "--job-mode=fail"]
+    assert isinstance(start_kwargs["env"], dict)
+    assert start_kwargs["env"]["XDG_RUNTIME_DIR"] == "/run/user/12345"
+    assert not start_kwargs.get("shell")
 
 
 def test_only_auto_repairs_run_and_notices_dedupe(monkeypatch, tmp_path, config):
@@ -338,6 +504,50 @@ def test_fast_forward_refuses_claim_under_another_spelling(monkeypatch, tmp_path
     assert not doctor.fast_forward(repo, "a" * 40)
 
 
+def test_unexpected_exception_is_exit_2(monkeypatch, capsys):
+    def boom(**_kwargs):
+        raise RuntimeError("doctor boom\nsecond line")
+
+    monkeypatch.setattr(doctor.fleet, "load_fleet_config", boom)
+    args = argparse.Namespace(overlay=None, json=False, fix=False, notify=False, all=False, host=None)
+    assert doctor.command(args) == 2
+    err = capsys.readouterr().err
+    assert err == "ade-fleet doctor: runtime error: RuntimeError: doctor boom second line\n"
+    assert "Traceback" not in err
+
+
+def test_value_error_stays_the_handled_doctor_error(monkeypatch, capsys):
+    def boom(**_kwargs):
+        raise ValueError("bad host")
+
+    monkeypatch.setattr(doctor.fleet, "load_fleet_config", boom)
+    assert doctor.command(argparse.Namespace(overlay=None)) == 2
+    assert capsys.readouterr().err == "ade-fleet doctor: bad host\n"
+
+
+def test_doctor_lazy_import_failure_is_exit_2(monkeypatch, capsys):
+    import builtins
+    import importlib.util
+    from importlib.machinery import SourceFileLoader
+
+    loader = SourceFileLoader("ade_fleet_cli_r2", str(ROOT / "bin" / "ade-fleet"))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    real = builtins.__import__
+
+    def guarded(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "ade_fleet_doctor":
+            raise ImportError("broken checkout")
+        return real(name, globals, locals, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", guarded)
+    assert mod.cmd_doctor(argparse.Namespace()) == 2
+    err = capsys.readouterr().err
+    assert "runtime error" in err and "ImportError" in err and "Traceback" not in err
+
+
 def test_git_probe_ignores_repo_overrides(monkeypatch, tmp_path):
     monkeypatch.setenv("GIT_DIR", "/foreign")
     monkeypatch.setenv("GIT_WORK_TREE", "/foreign-tree")
@@ -348,3 +558,141 @@ def test_git_probe_ignores_repo_overrides(monkeypatch, tmp_path):
 
     monkeypatch.setattr(doctor, "run", run)
     doctor.git(tmp_path, "status")
+
+
+def _write_paseo_coord_config(paseo_home: Path, plugin_path: Path, **extra):
+    paseo_home.mkdir(parents=True, exist_ok=True)
+    plugin_entry = {"path": str(plugin_path), **extra.pop("plugin_entry", {})}
+    payload = {"plugins": {"ade-coord": plugin_entry}, **extra}
+    cfg_path = paseo_home / "config.json"
+    cfg_path.write_text(json.dumps(payload))
+    cfg_path.chmod(0o600)
+    return cfg_path
+
+
+def _populate_coord_packages(root: Path, packages=doctor.COORD_REQUIRED_PACKAGES):
+    for pkg in packages:
+        pkg_dir = root / "lib" / "ade-coord" / "node_modules" / pkg
+        pkg_dir.mkdir(parents=True, exist_ok=True)
+        (pkg_dir / "package.json").write_text(json.dumps({"name": pkg}))
+
+
+def test_coord_required_packages_match_package_json():
+    pkg = json.loads((ROOT / "lib/ade-coord/package.json").read_text())
+    assert sorted(doctor.COORD_REQUIRED_PACKAGES) == sorted(pkg["dependencies"].keys())
+
+
+def test_coord_deps_missing_reported_with_runtime_install_remediation(monkeypatch, tmp_path, config):
+    for key in ("ADE_COORD_CONFIG", "ADE_COORD_ENROLLMENT_MARKER", "ADE_FLEET_COORD_SOCK", "PASEO_HOME"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(doctor, "check_secrets", lambda *_: None)
+    monkeypatch.setattr(doctor, "check_checkout", lambda *_: None)
+    monkeypatch.setattr(doctor, "check_sampler", lambda *_: None)
+    monkeypatch.setattr(state, "read_local_beacon", lambda **_: beacon("local"))
+    monkeypatch.setattr(state.CoordFleetClient, "list_beacons", lambda *_, **__: (None, "offline"))
+
+    checkout = tmp_path / "src/djbclark-ade"
+    plugin = checkout / "plugins/ade-coord"
+    plugin.mkdir(parents=True)
+    _write_paseo_coord_config(tmp_path / ".paseo", plugin)
+    enroll_dir = tmp_path / ".local/state/ade-coord"
+    enroll_dir.mkdir(parents=True)
+    (enroll_dir / "enrollment.json").write_text(json.dumps({"config": str(tmp_path / "cfg.json")}))
+
+    found, _, _ = doctor.scan(config, ["local"], "local", tmp_path, NOW)
+    by_cause = {item.cause: item for item in found}
+    assert "fleet.coord_deps_missing.local" in by_cause
+    assert "fleet.coord_sock_absent.local" not in by_cause
+    finding = by_cause["fleet.coord_deps_missing.local"]
+    assert finding.fix_class == "operator"
+    assert finding.magnitude == len(doctor.COORD_REQUIRED_PACKAGES)
+    assert "lib/ade-coord/node_modules" in finding.detail
+    assert "bin/ade-coord-install" in finding.step
+    assert "~/.local/share/djbclark-ade/coord/current/plugins/ade-coord" in finding.step
+    assert "bin/ade-paseo-plugins reconcile" in finding.step
+    assert "do not run npm install in a shared checkout" in finding.step
+
+
+def test_coord_deps_partial_and_installed_release_symlink(monkeypatch, tmp_path, config):
+    for key in ("ADE_COORD_CONFIG", "ADE_COORD_ENROLLMENT_MARKER", "ADE_FLEET_COORD_SOCK", "PASEO_HOME"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(doctor, "check_secrets", lambda *_: None)
+    monkeypatch.setattr(doctor, "check_checkout", lambda *_: None)
+    monkeypatch.setattr(doctor, "check_sampler", lambda *_: None)
+    monkeypatch.setattr(state, "read_local_beacon", lambda **_: beacon("local"))
+    monkeypatch.setattr(state.CoordFleetClient, "list_beacons", lambda *_, **__: ({}, None))
+
+    release = tmp_path / ".local/share/djbclark-ade/coord/releases/aaaaaaaaaaaa-bbbbbbbbbbbb"
+    (release / "plugins/ade-coord").mkdir(parents=True)
+    current = tmp_path / ".local/share/djbclark-ade/coord/current"
+    current.symlink_to(Path("releases") / release.name, target_is_directory=True)
+    _write_paseo_coord_config(tmp_path / ".paseo", current / "plugins/ade-coord")
+
+    # Partial install: 3 of 4 required packages present -> reports the missing one.
+    _populate_coord_packages(release, doctor.COORD_REQUIRED_PACKAGES[:-1])
+    found, _, _ = doctor.scan(config, ["local"], "local", tmp_path, NOW)
+    by_cause = {item.cause: item for item in found}
+    assert "fleet.coord_deps_missing.local" in by_cause
+    assert by_cause["fleet.coord_deps_missing.local"].magnitude == 1
+    assert doctor.COORD_REQUIRED_PACKAGES[-1] in by_cause["fleet.coord_deps_missing.local"].detail
+
+    # Complete install: coord_deps_missing clears and coord_sock_absent reports missing socket.
+    _populate_coord_packages(release, doctor.COORD_REQUIRED_PACKAGES)
+    found, _, _ = doctor.scan(config, ["local"], "local", tmp_path, NOW)
+    keys = {item.cause for item in found}
+    assert "fleet.coord_deps_missing.local" not in keys
+    assert "fleet.coord_runtime_from_checkout.local" not in keys
+    assert "fleet.coord_sock_absent.local" in keys
+
+
+def test_coord_runtime_from_checkout_reported_when_deps_present(monkeypatch, tmp_path, config):
+    for key in ("ADE_COORD_CONFIG", "ADE_COORD_ENROLLMENT_MARKER", "ADE_FLEET_COORD_SOCK", "PASEO_HOME"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(doctor, "check_secrets", lambda *_: None)
+    monkeypatch.setattr(doctor, "check_checkout", lambda *_: None)
+    monkeypatch.setattr(doctor, "check_sampler", lambda *_: None)
+    monkeypatch.setattr(state, "read_local_beacon", lambda **_: beacon("local"))
+    monkeypatch.setattr(state.CoordFleetClient, "list_beacons", lambda *_, **__: ({}, None))
+
+    checkout = tmp_path / "src/djbclark-ade"
+    plugin = checkout / "plugins/ade-coord"
+    plugin.mkdir(parents=True)
+    _populate_coord_packages(checkout)
+    _write_paseo_coord_config(tmp_path / ".paseo", plugin)
+
+    found, _, _ = doctor.scan(config, ["local"], "local", tmp_path, NOW)
+    by_cause = {item.cause: item for item in found}
+    assert "fleet.coord_deps_missing.local" not in by_cause
+    assert "fleet.coord_runtime_from_checkout.local" in by_cause
+    finding = by_cause["fleet.coord_runtime_from_checkout.local"]
+    assert finding.fix_class == "operator"
+    assert "canonical checkout" in finding.detail
+    assert "bin/ade-coord-install" in finding.step
+    assert "~/.local/share/djbclark-ade/coord/current/plugins/ade-coord" in finding.step
+    assert "bin/ade-paseo-plugins reconcile" in finding.step
+    assert "lib/ade-coord/node_modules" in finding.step
+
+
+def test_coord_deps_respects_paseo_home_disabled_and_untrusted_config(monkeypatch, tmp_path):
+    checkout = tmp_path / "src/djbclark-ade"
+    plugin = checkout / "plugins/ade-coord"
+    plugin.mkdir(parents=True)
+
+    # Explicit PASEO_HOME with ~/ expansion.
+    custom = tmp_path / "alt-paseo"
+    _write_paseo_coord_config(custom, plugin)
+    monkeypatch.setenv("PASEO_HOME", "~/alt-paseo")
+    assert doctor.configured_coord_runtime_root(tmp_path) == checkout.resolve()
+
+    # Disabled plugin or globally disabled plugins -> ignored.
+    _write_paseo_coord_config(custom, plugin, plugin_entry={"enabled": False})
+    assert doctor.configured_coord_runtime_root(tmp_path) is None
+    _write_paseo_coord_config(custom, plugin, pluginsEnabled=False)
+    assert doctor.configured_coord_runtime_root(tmp_path) is None
+
+    # Symlinked config.json -> ignored (fail closed).
+    real_cfg = tmp_path / "real.json"
+    real_cfg.write_text(json.dumps({"plugins": {"ade-coord": {"path": str(plugin)}}}))
+    (custom / "config.json").unlink()
+    (custom / "config.json").symlink_to(real_cfg)
+    assert doctor.configured_coord_runtime_root(tmp_path) is None

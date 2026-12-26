@@ -39,7 +39,12 @@ running/degraded/starting/initializing -> systemd; booted systemd with no reacha
 silent cron); otherwise crontab on PATH -> cron. Placeholders __ADE__ and __HOME__ are always filled; any other
 __NAME__ or @NAME@ left unfilled is exit 2, and so is an EnvironmentVariables name that looks like a secret
 (KEY/TOKEN/SECRET/PASSWORD). A oneshot systemd job gets KillMode=process (setsid-detached children survive, as on
-launchd; plist key KillMode overrides), TimeoutStartSec=max(3 x StartInterval, 300s) and AccuracySec=1s. On systemd and
+launchd; plist key KillMode overrides), TimeoutStartSec=max(3 x StartInterval, 300s) and AccuracySec=1s.
+Plist key SuccessExitStatus (one integer, or a non-empty list, each 1..125, no repeats) names extra
+success codes besides 0. systemd writes SuccessExitStatus= and cron's wrapper exits 0 for them. 0 is
+always success and is not listed. launchd drops the key: an interval job is not marked failed, and
+last exit code stays the program's. On a KeepAlive job, systemd counts those codes as a clean exit
+for Restart=on-success and on-failure; launchd's SuccessfulExit counts only 0. On systemd and
 cron, ~/.local/bin:/usr/local/bin:/usr/bin:/bin go first in PATH (plist PATHs are Mac paths).
 
 list/diff/reconcile read config/ade.toml [install.jobs] / [install.retired_jobs] (S4b) and load the install catalog

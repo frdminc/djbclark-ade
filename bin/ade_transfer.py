@@ -3317,6 +3317,10 @@ def build_transfer_plan(cfg: TransferConfig) -> Dict[str, Any]:
             tplan_cmd.extend(["--lead", lead])
     else:
         tplan_cmd.extend(["--repo", cfg.repo])
+    if cfg.dest_parity_report is not None:
+        # Same threading the stage-2 planner call does: a pre-supplied destination
+        # parity report binds the plan to the checked destination, in both stages.
+        tplan_cmd.extend(["--dest-parity-report", str(cfg.dest_parity_report)])
     tplan_cmd.extend([
         "--dest-server", cfg.dest_server_id,
         "--dest-root", cfg.dest_root,

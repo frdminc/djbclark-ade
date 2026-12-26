@@ -1,0 +1,5 @@
+# Trail (graft's new name, @trailhq/trail-code) writes these two files on `trail init`. They duplicate the
+# committed graft rule and hook in this folder, and committing both would give Cursor two context-graph
+# rules. They stay ignored until the graft-to-Trail migration is decided (docs/queue.md).
+rules/trail.mdc
+hooks/trail-hooks.cjs

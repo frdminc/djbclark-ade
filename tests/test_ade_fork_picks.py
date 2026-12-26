@@ -109,7 +109,7 @@ AUDITED = 'audited_base = "v0.21.1"'
 def test_shipped_registry_is_valid():
     entries = fp.load_registry()
     by_id = {e["id"]: e for e in entries}
-    assert len(by_id) == 84
+    assert len(by_id) == 88
     upstream_backports = {
         "paseo-upstream-invalid-session-mode-drop": ("657e94e8ebcb6fe50040cacfe29050bfad94b9bd", 144, False),
         "paseo-upstream-durable-agent-subscriptions": ("b97d21a7dfac3c1035f13ea607c42ca8d6def5b4", 145, True),
@@ -189,6 +189,21 @@ def test_shipped_registry_is_valid():
     assert pi_goal_pace["status"] == "carried"
     assert pi_goal_pace["upstream"] == "https://github.com/Michaelliv/pi-goal/pull/19"
     assert pi_goal_pace["trial_required"] is False
+    pi_cursor_picks = {
+        "pi-cursor-provider-pi1x-system-prompt": ("fix/pi-1x-system-prompt", "00656c37891ba0b3555ae63649b3886086fd20d4", 156),
+        "pi-cursor-provider-stdin-e2big": ("fix/stdin-prompt-e2big", "01f09fcec5f9f23bbdf170c867ca5b3461202b25", 157),
+        "pi-cursor-provider-native-tool-ui": ("fix/native-thinking-and-tool-ui", "433cf8217d930746f3386faf12fe6fd148060286", 158),
+    }
+    for pick_id, (branch, head, order) in pi_cursor_picks.items():
+        pick = by_id[pick_id]
+        assert pick["component"] == "pi-cursor-provider"
+        assert pick["repo"] == "frdminc/pi-cursor-provider"
+        assert pick["branch"] == branch
+        assert pick["expected_head"] == head
+        assert pick["targets"] == ["picursor-build-1"]
+        assert pick["status"] == "carried"
+        assert pick["order"] == order
+        assert pick["trial_required"] is False
     pr_radar_gitlink = by_id["pr-radar-gitlink-casefold"]
     assert pr_radar_gitlink["component"] == "pr-radar"
     assert pr_radar_gitlink["repo"] == "frdminc/paseo-plugins-omercnet"
@@ -336,7 +351,7 @@ def test_shipped_registry_is_valid():
     assert by_id["paseo-sync-sidebar-order"]["pr"] == 9830 and by_id["paseo-sync-sidebar-order"]["trial_required"] is False
     assert by_id["paseo-sync-sidebar-order"]["targets"] == ["desktop-build-2", "android-build-2"]
     assert by_id["paseo-sync-sidebar-order"]["status"] == "carried"
-    assert by_id["paseo-sync-sidebar-order"]["expected_head"] == "69ec526b8063f476421f458878577a5bbb10901b"
+    assert by_id["paseo-sync-sidebar-order"]["expected_head"] == "07b1ddb39ea085434a70848fb609104aae12dd70"
     assert "android-build-2" in by_id["paseo-sync-sidebar-order"]["notes"]
     assert "local_path" not in by_id["paseo-about-fork-marker"]
     assert by_id["paseo-about-fork-marker"]["repo"] == "frdminc/paseo"
@@ -383,11 +398,12 @@ def test_shipped_registry_is_valid():
     for pid in ("desktop-app-dist-precompress", "plugin-acp-elicitation-forms"):
         assert by_id[pid]["status"] == "upstreamed"
     assert by_id["paseo-bump-wrangler-sharp-0-35"]["status"] == "dropped"
-    assert by_id["paseo-android-fork-release"]["status"] == "landed:2"
+    assert by_id["paseo-android-fork-release"]["status"] == "carried"
+    assert by_id["paseo-android-fork-release"]["landed_in"] == [2]
     assert "fork-android-v0.17.3-r2" in by_id["paseo-android-fork-release"]["notes"]
-    assert by_id["paseo-about-fork-marker"]["status"] == "landed:2"
-    # 2026-12-18: these two are the only unaudited landed entries left; the lead asks fae60843 which are still wanted
-    assert {p["id"] for p in fp.landed_problems(entries)} == {"paseo-about-fork-marker", "paseo-android-fork-release"}
+    # 2026-12-22: the About marker is superseded by paseo-fork-version-branding; no unaudited landed entry is left
+    assert by_id["paseo-about-fork-marker"]["status"] == "dropped"
+    assert not fp.landed_problems(entries)
     for pid in ("paseo-agent-id-search-p2-fixes", "paseo-tab-deep-links", "paseo-reveal-pin-active-workspace"):
         assert "regressed at Fork 10" in by_id[pid]["notes"]
     for pid, pr_num, sha, targets in (

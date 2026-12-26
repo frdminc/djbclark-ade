@@ -4016,3 +4016,49 @@ def test_r2_l8_trusted_system_root_symlink_alias_allowed_while_user_symlink_reje
 
 
 
+
+
+def test_plan_threads_dest_parity_report_into_the_planner(tmp_path: Path) -> None:
+    """Runner parity #1839 follow-up: the stage-2 planner call threads a pre-supplied
+    --dest-parity-report; the plan-stage call must thread the same report."""
+    src_root = tmp_path / "src-root"
+    dst_root = tmp_path / "dst-root"
+    state_dir = tmp_path / "state"
+    src_claude = tmp_path / "src-claude"
+    dst_claude = tmp_path / "dst-claude"
+    call_log = tmp_path / "calls.jsonl"
+    cfg_file = tmp_path / "fake-cfg.json"
+
+    repos = _make_git_repo_with_worktree(src_root)
+    _seed_claude_transcript(src_claude, repos["main"])
+    tools = _make_fake_tools(tmp_path, src_root=src_root, dst_root=dst_root, call_log=call_log, state_cfg_path=cfg_file)
+    parity_file = tmp_path / "pre-parity.json"
+    parity_file.write_text(json.dumps({"schema": 1, "server_id": "srv-dst", "ok": True, "missing": []}))
+    parity_file.chmod(0o600)
+    plan_proc = subprocess.run(
+        [
+            str(BIN_DIR / "ade-transfer"),
+            "plan",
+            "--dest-parity-report", str(parity_file),
+            *_base_cli_args(
+                state_dir=state_dir,
+                src_root=src_root,
+                dst_root=dst_root,
+                src_claude=src_claude,
+                dst_claude=dst_claude,
+                tools=tools,
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert plan_proc.returncode == 0, plan_proc.stderr
+    plan_json = json.loads(plan_proc.stdout)
+    recorded = [cmd for stage in plan_json.get("stages", [])
+                for cmd in (stage.get("commands") or []) if isinstance(cmd, list)]
+    planner_cmds = [cmd for cmd in recorded if "transfer-plan" in cmd]
+    assert planner_cmds, "the plan records no transfer-plan command"
+    for cmd in planner_cmds:
+        assert "--dest-parity-report" in cmd
+        assert str(parity_file) in cmd

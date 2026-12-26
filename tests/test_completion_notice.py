@@ -165,10 +165,16 @@ def test_enrolled_worker_completion_across_rounds(monkeypatch, tmp_path, capsys)
         reports[message_id] = request
         return {"revision": 10 + len(reports)}
 
+    fallback_sends = []
+
+    def fake_fallback_send(argv):
+        fallback_sends.append(list(argv))
+        return 5, json.dumps({"status": "queued"}), ""
+
     monkeypatch.setattr(coord, "config", lambda *, include_registry=True: cfg if include_registry else {"assignments": {}})
     monkeypatch.setattr(coord, "snapshot", lambda *args, **kwargs: lead)
     monkeypatch.setattr(coord, "call", call)
-    monkeypatch.setattr(mod, "run_send", lambda argv: pytest.fail("enrolled completion fell back to Paseo"))
+    monkeypatch.setattr(mod, "run_send", fake_fallback_send)
     report_path = tmp_path / "worker.md"
 
     def send(markdown, message_id=None, *, sender=SENDER):
@@ -183,13 +189,22 @@ def test_enrolled_worker_completion_across_rounds(monkeypatch, tmp_path, capsys)
         return rc, json.loads(capsys.readouterr().out)
 
     # Omitting the ID still works against a legacy single-record assignment.
-    assert send("first round")[0] == 0
+    rc1, out1 = send("first round")
+    assert rc1 == 0 and out1["route"] == "broker"
     initial = reports[r1]
     assert send("first round", r1)[0] == 0
+    assert fallback_sends == []
+    # IMMUTABLE keeps exit 4 and never falls back to Paseo.
     assert send("second round", r1) == (4, {"status": "failed", "error": "IMMUTABLE"})
-    denied = (4, {"status": "failed", "error": "PRODUCER_ASSIGNMENT_REQUIRED"})
-    assert send("second round", r2) == denied
-    assert send("unassigned worker", r1, sender="unknown") == denied
+    assert fallback_sends == []
+    # PRODUCER_ASSIGNMENT_REQUIRED (e.g. unbound round 2) falls back to queued paseo send (#1836),
+    # while leaving broker reports untouched.
+    rc_fb1, out_fb1 = send("second round", r2)
+    assert rc_fb1 == 5 and out_fb1["route"] == "paseo-fallback" and out_fb1["msg_id"] == r2
+    assert out_fb1["broker_error"] == "PRODUCER_ASSIGNMENT_REQUIRED"
+    rc_fb2, out_fb2 = send("unassigned worker", r1, sender="unknown")
+    assert rc_fb2 == 5 and out_fb2["route"] == "paseo-fallback" and out_fb2["msg_id"] == r1
+    assert len(fallback_sends) == 2
     assert list(reports) == [r1]
 
     monkeypatch.setenv("PASEO_AGENT_ID", "old-lead")
@@ -201,10 +216,13 @@ def test_enrolled_worker_completion_across_rounds(monkeypatch, tmp_path, capsys)
     monkeypatch.setenv("PASEO_AGENT_ID", REQUESTER)
     assert coord.assign_worker(role, SENDER, r2, new_round=True) == assignments[r2]
 
+    fallback_sends.clear()
     assert send("second round", r2)[0] == 0
     assert send("second round", r2)[0] == 0
+    assert fallback_sends == []
     assert send("changed second round", r2) == (4, {"status": "failed", "error": "IMMUTABLE"})
     assert send("second round", r1) == (4, {"status": "failed", "error": "IMMUTABLE"})
+    assert fallback_sends == []
     assert send("first round", r1)[0] == 0
     assert reports[r1] == initial
     assert set(reports) == {r1, r2}
@@ -217,7 +235,10 @@ def test_enrolled_worker_completion_across_rounds(monkeypatch, tmp_path, capsys)
     # A static assignment for another role still takes precedence and is never overridden by broker lookup.
     static_other = {**cfg, "assignments": {SENDER: {"id": "static-other", "recipient_role": "lead_other", "message_id": r1}}}
     monkeypatch.setattr(coord, "config", lambda **kwargs: static_other)
-    assert send("second round", r2) == denied
+    with pytest.raises(coord.CoordinationError, match="PRODUCER_ASSIGNMENT_REQUIRED"):
+        coord.notice(REQUESTER, SENDER, title="Worker task", detail="DONE", report=str(report_path), msg_id=r2)
+    rc_static_fb, out_static_fb = send("second round", r2)
+    assert rc_static_fb == 5 and out_static_fb["route"] == "paseo-fallback" and out_static_fb["msg_id"] == r2
     # A static pilot assignment for the same role preserves backwards-compatible explicit --msg-id overrides.
     static_same = {**cfg, "assignments": {SENDER: {"id": "static-pilot", "recipient_role": role, "message_id": r1}}}
     monkeypatch.setattr(coord, "config", lambda **kwargs: static_same)
@@ -1321,3 +1342,103 @@ def test_receipt_writer_sets_private_mode_only_on_new_directories(tmp_path, monk
     assert state.stat().st_mode & 0o777 == (0o755 if preexisting else 0o700)
     assert journal.parent.stat().st_mode & 0o777 == 0o700
     assert journal.stat().st_mode & 0o777 == 0o600
+
+
+# --- #1836: broker PRODUCER_ASSIGNMENT_REQUIRED fallback to queued paseo send -----------------------------------
+
+
+def test_broker_producer_assignment_required_falls_back_to_queued_paseo_send(monkeypatch, capsys):
+    coord = mod._coord()
+
+    def refuse_assignment(*args, **kwargs):
+        raise coord.CoordinationError("PRODUCER_ASSIGNMENT_REQUIRED")
+
+    sent_argvs = []
+
+    def fake_run_send(argv):
+        sent_argvs.append(list(argv))
+        return 5, json.dumps({"status": "queued"}), ""
+
+    monkeypatch.setattr(coord, "notice", refuse_assignment)
+    monkeypatch.setattr(mod, "run_send", fake_run_send)
+
+    rc = mod.main([
+        "--send",
+        "--requester", REQUESTER,
+        "--sender", SENDER,
+        "--title", "round 2 slice",
+        "--status", "DONE",
+        "--report", "/abs/slice-report.md",
+        "--msg-id", TEST_MSG_ID,
+        "--paseo", "/fake/paseo",
+    ])
+    captured = capsys.readouterr()
+    assert rc == 5
+    assert "PRODUCER_ASSIGNMENT_REQUIRED" in captured.err
+    assert "falling back" in captured.err
+
+    assert len(sent_argvs) == 1
+    expected_msg = f"done: round 2 slice, DONE, /abs/slice-report.md\nPlease reply: ack {SENDER} {TEST_MSG_ID}"
+    assert sent_argvs[0] == [
+        "/fake/paseo", "send", "--json", "--no-wait", "--behavior", "queue", "--", REQUESTER, expected_msg
+    ]
+
+    out = json.loads(captured.out)
+    assert out == {
+        "status": "queued",
+        "result": "accepted",
+        "msg_id": TEST_MSG_ID,
+        "route": "paseo-fallback",
+        "fallback_from": "broker",
+        "broker_error": "PRODUCER_ASSIGNMENT_REQUIRED",
+        "exit_code": 5,
+    }
+
+
+@pytest.mark.parametrize("broker_err", [
+    "IMMUTABLE",
+    "UNKNOWN",
+    "PERSISTED_MESSAGE_ID_REQUIRED",
+    "INVALID_LEAD_SUCCESSION",
+    "ENROLLMENT_REQUIRED",
+])
+def test_other_broker_errors_do_not_fall_back(monkeypatch, capsys, broker_err):
+    coord = mod._coord()
+
+    def fail_broker(*args, **kwargs):
+        raise coord.CoordinationError(broker_err)
+
+    monkeypatch.setattr(coord, "notice", fail_broker)
+    monkeypatch.setattr(mod, "run_send", lambda argv: pytest.fail(f"unexpected fallback on {broker_err}: {argv}"))
+
+    rc = mod.main([
+        "--send",
+        "--requester", REQUESTER,
+        "--sender", SENDER,
+        "--title", "round 2 slice",
+        "--status", "DONE",
+        "--msg-id", TEST_MSG_ID,
+        "--paseo", "/fake/paseo",
+    ])
+    captured = capsys.readouterr()
+    assert rc == 4
+    assert json.loads(captured.out) == {"status": "failed", "error": broker_err}
+
+
+@pytest.mark.parametrize("parent", ["main", "team-lead"])
+def test_agent_tool_parents_never_fall_back_even_on_broker_refusal(monkeypatch, capsys, parent):
+    coord = mod._coord()
+    monkeypatch.setattr(coord, "notice", lambda *a, **kw: (_ for _ in ()).throw(coord.CoordinationError("PRODUCER_ASSIGNMENT_REQUIRED")))
+    monkeypatch.setattr(mod, "run_send", lambda argv: pytest.fail("must never fall back for Agent-tool parent"))
+
+    rc = mod.main([
+        "--send",
+        "--requester", parent,
+        "--sender", SENDER,
+        "--title", "subagent slice",
+        "--status", "DONE",
+        "--msg-id", TEST_MSG_ID,
+    ])
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert json.loads(captured.out)["result"] == "agent-tool-parent"

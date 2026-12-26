@@ -104,25 +104,46 @@ const SCHEME_NAME = /^(?:(?:LEAD|WORKERS|OTHER) [A-Za-z0-9][A-Za-z0-9._-]*|WATCH
 const WATCH_TAB = /^WATCH all(?: \([^()]+\))?$/;
 const WATCH_LAUNCH = 'paseo run --new-workspace local --cwd "$HOME" --label ade.role=watch-all --title "WATCH all (topic)"';
 
+const sameRealpath = (a, b) => {
+  if (a == null || b == null || a === "" || b === "") return false;
+  try {
+    return realpathSync(a) === realpathSync(b);
+  } catch {
+    return false;
+  }
+};
+
+/** True when another agent already holds this window (not the one being opened). */
+function workspaceHeldByOther(entries, wid, openingId) {
+  return entries.some((entry) => {
+    const agent = entryAgent(entry);
+    if (!agent || agent.workspaceId !== wid) return false;
+    if (openingId && agent.id === openingId) return false;
+    return true;
+  });
+}
+
 async function guardWatchLaunch({ request }, { paseo }, home = userInfo().homedir) {
   if (request.reason !== "create") return;
   const titled = WATCH_TAB.test(request.title ?? "");
   if (!titled && request.labels?.["ade.role"] !== "watch-all") return;
   const wid = request.workspaceId;
+  const openingId = request.agentId ?? null;
   const launchError = () => new Error(`Launch WATCH all in a fresh home workspace with ${WATCH_LAUNCH}`);
-  if (!wid || request.background || realpathSync(request.cwd) !== realpathSync(home)) throw launchError();
+  const homePath = realpathSync(home);
+  if (!wid || request.background || !sameRealpath(request.cwd, homePath)) throw launchError();
   const workspace = await paseo.workspaces.ref(wid).refresh();
-  if (!workspace || workspace.background || workspace.archivingAt || workspace.archivedAt ||
-      (workspace.workspaceDirectory && realpathSync(workspace.workspaceDirectory) !== realpathSync(home))) {
-    throw launchError();
-  }
+  if (!workspace || workspace.background || workspace.archivingAt || workspace.archivedAt) throw launchError();
+  // Paseo may set workspaceDirectory under ~/.paseo while cwd stays $HOME; cwd is authoritative.
+  const wsHome = workspace.cwd ?? workspace.workspaceDirectory;
+  if (wsHome != null && wsHome !== "" && !sameRealpath(wsHome, homePath)) throw launchError();
   let cursor;
   do {
     const listed = await paseo.agents.list({
       filter: { includeArchived: true, includeBackground: true },
       page: { limit: 200, ...(cursor ? { cursor } : {}) },
     });
-    if (!Array.isArray(listed?.entries) || listed.entries.some((entry) => entryAgent(entry)?.workspaceId === wid)) {
+    if (!Array.isArray(listed?.entries) || workspaceHeldByOther(listed.entries, wid, openingId)) {
       throw launchError();
     }
     cursor = listed.pageInfo?.nextCursor;

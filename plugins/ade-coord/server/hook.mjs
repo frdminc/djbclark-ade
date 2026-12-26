@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { homedir } from "node:os";
 import { dirname, join, delimiter, isAbsolute } from "node:path";
-import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readFileSync, realpathSync, statSync } from "node:fs";
 import net from "node:net";
 import { execFileSync, spawn } from "node:child_process";
 import { resolveRuntimePaths } from "./runtime-paths.mjs";
@@ -15,6 +15,36 @@ const ALLOWED_ENV = new Set([
   "ADE_COORD_METRICS", "PASEO_HOME", "PASEO_DAEMON_HOME",
 ]);
 const HOOK_SAFE_TOKEN_RE = /^[A-Za-z0-9_-]{1,128}$/;
+export const COORD_REQUIRED_PACKAGES = Object.freeze([
+  "@nats-io/jetstream",
+  "@nats-io/nats-core",
+  "@nats-io/obj",
+  "@nats-io/transport-node",
+]);
+const STDERR_SNIPPET_BYTES = 4096;
+const SAFE_PACKAGE_RE = /^@?[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)?$/;
+
+export function missingCoordDeps(stderrText, runtimeRoot, { checkFilesystem = true, hasFile = existsSync } = {}) {
+  if (typeof stderrText === "string" && stderrText) {
+    const match = stderrText.match(/Cannot find package ['"]([^'"]+)['"]/);
+    if (match && stderrText.includes("ERR_MODULE_NOT_FOUND") && SAFE_PACKAGE_RE.test(match[1])) {
+      return [match[1]];
+    }
+  }
+  if (checkFilesystem && typeof runtimeRoot === "string" && runtimeRoot) {
+    return COORD_REQUIRED_PACKAGES.filter(
+      pkg => !hasFile(join(runtimeRoot, "lib/ade-coord/node_modules", pkg, "package.json")),
+    );
+  }
+  return [];
+}
+
+export function formatMissingDepsLog(missingPackages, runtimeRoot) {
+  const pkgs = missingPackages.join(", ");
+  const safeRoot = String(runtimeRoot ?? "").replace(/[\r\n]+/g, " ");
+  const nmPath = join(safeRoot, "lib/ade-coord/node_modules");
+  return `ade-coord: CoordDaemon cannot start because runtime dependencies are missing (${pkgs} absent under ${nmPath}); install the ade-coord-runtime artifact with bin/ade-coord-install, point Paseo at ~/.local/share/djbclark-ade/coord/current/plugins/ade-coord (bin/ade-paseo-plugins reconcile), and reload ade-coord — do not run npm install in a shared checkout`;
+}
 
 function configuration() {
   let file = process.env.ADE_COORD_CONFIG;
@@ -377,10 +407,11 @@ function contributeHooks(server, paths, deps) {
     (Boolean(process.env.ADE_COORD_PYTHON) && process.env.ADE_COORD_FORCE_DAEMON !== "1");
   if (useLegacy) return contributeLegacy(server, paths, deps);
 
-  let stopped = false, child = null, childExitPromise = null, respawnTimer = null, crashCount = 0;
+  let stopped = false, child = null, childExitPromise = null, respawnTimer = null, crashCount = 0, loggedMissingDepsKey = null;
   const abort = new AbortController();
   const spawner = deps.spawn ?? spawn;
   const sockCall = deps.socketCall ?? socketRequest;
+  const log = deps.log ?? (line => console.error(line));
 
   const ensureDaemon = () => {
     if (stopped || child || respawnTimer) return;
@@ -413,6 +444,14 @@ function contributeHooks(server, paths, deps) {
       { env, stdio: ["pipe", "pipe", "pipe"] },
     );
     child = launched;
+    let stderrText = "";
+    if (typeof launched.stderr?.on === "function") {
+      launched.stderr.on("data", chunk => {
+        if (stderrText.length < STDERR_SNIPPET_BYTES) {
+          stderrText += String(chunk).slice(0, STDERR_SNIPPET_BYTES - stderrText.length);
+        }
+      });
+    }
     launched.stdout?.resume?.();
     launched.stderr?.resume?.();
     childExitPromise = new Promise(resolveExit => {
@@ -425,6 +464,17 @@ function contributeHooks(server, paths, deps) {
         resolveExit();
         if (stopped || code === 75) return;
         const upgradeExit = code === 76;
+        if (!upgradeExit && code !== 0) {
+          const missing = missingCoordDeps(stderrText, currentPaths.root, { checkFilesystem: !deps.daemonPath });
+          if (missing.length > 0) {
+            const key = `${currentPaths.root}\0${missing.join(",")}`;
+            if (loggedMissingDepsKey !== key) {
+              loggedMissingDepsKey = key;
+              log(formatMissingDepsLog(missing, currentPaths.root));
+            }
+            deps.onSupervisorError?.("deps");
+          }
+        }
         const delay = upgradeExit ? 100 : BACKOFF_MS[Math.min(crashCount, BACKOFF_MS.length - 1)];
         crashCount = upgradeExit ? 0 : Math.min(crashCount + 1, BACKOFF_MS.length - 1);
         respawnTimer = setTimeout(() => { respawnTimer = null; ensureDaemon(); }, delay);
@@ -432,7 +482,12 @@ function contributeHooks(server, paths, deps) {
       });
     });
     // Reset crash backoff if daemon stays healthy past 15s.
-    setTimeout(() => { if (child === launched) crashCount = 0; }, 15_000).unref?.();
+    setTimeout(() => {
+      if (child === launched) {
+        crashCount = 0;
+        loggedMissingDepsKey = null;
+      }
+    }, 15_000).unref?.();
   };
 
   ensureDaemon();

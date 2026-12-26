@@ -1,10 +1,11 @@
 """Offline coverage of the tell-all-local CLI and its Paseo boundaries."""
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
 import stat
 import sys
+import tomllib
 from types import SimpleNamespace
 import uuid
 
@@ -81,6 +82,10 @@ def isolate(monkeypatch, tmp_path):
     monkeypatch.setenv("ADE_COORD_ENROLLMENT_MARKER", str(tmp_path / "no-enrollment"))
     monkeypatch.setenv("ADE_SELF_SESSION_STATE", str(tmp_path))
     monkeypatch.setenv("PASEO_HOME", str(tmp_path))
+    def no_live_client(**_kwargs):
+        pytest.fail("unexpected Paseo connection in fake test")
+
+    monkeypatch.setattr(tell, "PaseoClient", no_live_client)
     monkeypatch.setattr(tell, "process_table", lambda: {})
     monkeypatch.setattr(tell, "process_agent", lambda pid: "")
     monkeypatch.setattr(tell, "process_cwds", lambda pids: {})
@@ -869,6 +874,23 @@ def test_writer_cwd_detection_partial_and_outside(monkeypatch, tmp_path):
     assert "lsof" in result["error"]
 
 
+def test_transfer_plan_manifest_documents_native_provider_limits(monkeypatch, tmp_path):
+    """Runner parity #1839 follow-up: the manifest names which providers have native
+    snapshot coverage, so controllers route grok/cursor seats around it knowingly."""
+    source_paths = [tmp_path / "source-lead"]
+    source_paths[0].mkdir()
+    src = [window(1, source_paths[0], "LEAD repo")]
+    lead = transfer_agent(2, src[0], labels={"ade.box": "LEAD", "ade.repo": "repo"})
+    monkeypatch.setattr(tell.Transcripts, "size", lambda *args: 0)
+    nats_config(tmp_path, monkeypatch, [LEAD])
+    records(tmp_path, "source", lead)
+    manifest = tell.transfer_plan(plan_args(tmp_path, "--lead", LEAD),
+                                  TransferDaemon("source", src, [lead]))
+    limits = manifest["native_transfer_limits"]
+    assert limits["native_providers"] == ["claude", "codex"]
+    assert "cross_host_handoff_required" in limits["note"]
+
+
 def test_transfer_rebind_dry_run_and_apply(monkeypatch, tmp_path):
     source_paths = [tmp_path / name for name in ("source-lead", "source-worker", "source-other")]
     for path in source_paths:
@@ -1179,6 +1201,402 @@ def test_transfer_rebind_remaps_parent_label_and_reconciles_pending_orientation(
     assert len(sent) == 2
     assert not tell.transfer_rebind(reconcile_args, client, "")["blockers"]
     assert len(sent) == 2
+
+
+def test_transfer_plan_pi_only_subset_uses_pi_only_parity(monkeypatch, tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.setattr(tell.ws_names, "all_registered_windows", lambda: {})
+    monkeypatch.setattr(tell.Transcripts, "size", lambda *args: 0)
+    mixed_dir = tmp_path / "mixed"
+    other_dir = tmp_path / "other"
+    mixed_dir.mkdir()
+    other_dir.mkdir()
+    w_mixed = window(1, mixed_dir, "LEAD repo")
+    w_other = window(2, other_dir, "LEAD elsewhere")
+
+    pi_id = "dc54e4b0-1111-4111-8111-000000000001"
+    retired_claude_id = "cc111111-1111-4111-8111-000000000002"
+    closed_codex_id = "cd222222-1111-4111-8111-000000000003"
+    live_claude_id = "cf333333-1111-4111-8111-000000000004"
+    other_claude_id = "ee444444-1111-4111-8111-000000000005"
+
+    pi_seat = transfer_agent(2, w_mixed, provider="pi", status="idle",
+                             labels={"ade.box": "LEAD", "ade.repo": "repo"}) | {"id": pi_id}
+    retired_claude = transfer_agent(3, w_mixed, provider="claude", status="idle",
+                                    labels={"ade.retired": "1"}) | {"id": retired_claude_id}
+    closed_codex = transfer_agent(4, w_mixed, provider="codex", status="closed") | {"id": closed_codex_id}
+    live_claude = transfer_agent(5, w_mixed, provider="claude", status="idle") | {"id": live_claude_id}
+    other_claude = transfer_agent(6, w_other, provider="claude", status="idle",
+                                  labels={"ade.box": "LEAD", "ade.repo": "elsewhere"}) | {"id": other_claude_id}
+
+    all_agents = [pi_seat, retired_claude, closed_codex, live_claude, other_claude]
+    records(tmp_path, "source", *all_agents)
+    client = TransferDaemon("source", [w_mixed, w_other], all_agents)
+
+    pi_parity = tmp_path / "pi-parity.json"
+    pi_parity.write_text(json.dumps({
+        "schema": 1, "server_id": "destination",
+        "observed_at": int(tell.time.time()),
+        "providers": ["pi"], "ok": True, "missing": [],
+    }))
+
+    def make_args(*selection):
+        return tell.parse_args([
+            "transfer-plan", *selection,
+            "--dest-server", "destination",
+            "--dest-root", str(tmp_path / "destination"),
+            "--output", str(tmp_path / "plan.json"),
+            "--dest-parity-report", str(pi_parity),
+        ])
+
+    # Baseline without subsetting demands claude + codex + pi and fails parity.
+    broad = tell.transfer_plan(make_args("--lead", pi_id), client)
+    assert broad["destination_parity"]["providers"] == ["claude", "codex", "pi"]
+    assert not broad["destination_parity"]["ok"]
+    assert broad["destination_parity"]["blocker"] == "destination_parity_report_missing_providers"
+    assert broad["excluded"] == []
+
+    # Unique prefix combined with --lead plans with pi-only parity and lists excluded rows.
+    subset = tell.transfer_plan(make_args("--lead", pi_id, "--agents", "dc54e4b0"), client)
+    assert subset["destination_parity"] == {"providers": ["pi"], "ok": True, "blocker": None}
+    assert [w["source_workspace_id"] for w in subset["workspaces"]] == [w_mixed["workspaceId"]]
+    assert [a["old_agent_id"] for a in subset["workspaces"][0]["agents"]] == [pi_id]
+    assert subset["excluded"] == [
+        {"agent_id": retired_claude_id, "reason": "not_in_agents"},
+        {"agent_id": closed_codex_id, "reason": "not_in_agents"},
+        {"agent_id": live_claude_id, "reason": "not_in_agents"},
+    ]
+
+    # Standalone --agents selects only the matching workspace and omits unrelated workspaces.
+    standalone = tell.transfer_plan(make_args("--agents", pi_id), client)
+    assert standalone["destination_parity"] == {"providers": ["pi"], "ok": True, "blocker": None}
+    assert [w["source_workspace_id"] for w in standalone["workspaces"]] == [w_mixed["workspaceId"]]
+    assert [a["old_agent_id"] for a in standalone["workspaces"][0]["agents"]] == [pi_id]
+    assert {e["agent_id"] for e in standalone["excluded"]} == {
+        retired_claude_id, closed_codex_id, live_claude_id,
+    }
+
+
+def test_transfer_plan_live_only_excludes_retired_archived_and_closed(monkeypatch, tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.setattr(tell.ws_names, "all_registered_windows", lambda: {})
+    monkeypatch.setattr(tell.Transcripts, "size", lambda *args: 0)
+    lead_dir = tmp_path / "lead"
+    worker_dir = tmp_path / "worker"
+    lead_dir.mkdir()
+    worker_dir.mkdir()
+    w_lead = window(1, lead_dir, "LEAD repo")
+    w_worker = window(2, worker_dir, "WORKERS repo")
+
+    live_codex = transfer_agent(2, w_lead, provider="codex", status="idle",
+                                labels={"ade.box": "LEAD", "ade.repo": "repo"})
+    retired_claude = transfer_agent(3, w_lead, provider="claude", status="idle",
+                                    labels={"ade.retired": "1"})
+    archived_pi = transfer_agent(4, w_lead, provider="pi", status="idle",
+                                 archivedAt="2026-12-01T00:00:00Z")
+    closed_claude = transfer_agent(5, w_lead, provider="claude", status="closed")
+    retired_worker = transfer_agent(6, w_worker, provider="claude", status="closed",
+                                    archivedAt="2026-12-01T00:00:00Z",
+                                    labels={"ade.lead": LEAD, "ade.retired": "1"})
+
+    all_agents = [live_codex, retired_claude, archived_pi, closed_claude, retired_worker]
+    records(tmp_path, "source", *all_agents)
+    client = TransferDaemon("source", [w_lead, w_worker], all_agents)
+
+    codex_parity = tmp_path / "codex-parity.json"
+    codex_parity.write_text(json.dumps({
+        "schema": 1, "server_id": "destination",
+        "observed_at": int(tell.time.time()),
+        "providers": ["codex"], "ok": True, "missing": [],
+    }))
+    args = tell.parse_args([
+        "transfer-plan", "--lead", LEAD, "--live-only",
+        "--dest-server", "destination",
+        "--dest-root", str(tmp_path / "destination"),
+        "--output", str(tmp_path / "plan.json"),
+        "--dest-parity-report", str(codex_parity),
+    ])
+    manifest = tell.transfer_plan(args, client)
+    assert manifest["destination_parity"] == {"providers": ["codex"], "ok": True, "blocker": None}
+    assert manifest["eligible_for_native_set"] is True
+    assert [w["source_workspace_id"] for w in manifest["workspaces"]] == [w_lead["workspaceId"]]
+    assert [a["old_agent_id"] for a in manifest["workspaces"][0]["agents"]] == [LEAD]
+    assert manifest["excluded"] == [
+        {"agent_id": retired_claude["id"], "reason": "retired"},
+        {"agent_id": archived_pi["id"], "reason": "archived"},
+        {"agent_id": closed_claude["id"], "reason": "closed"},
+        {"agent_id": retired_worker["id"], "reason": "archived, closed, retired"},
+    ]
+
+    # Combining comma-separated --agents with --live-only keeps only live selected rows.
+    combo_args = tell.parse_args([
+        "transfer-plan", "--lead", LEAD,
+        "--agents", f"{LEAD},{retired_claude['id']}", "--live-only",
+        "--dest-server", "destination",
+        "--dest-root", str(tmp_path / "destination"),
+        "--dest-parity-report", str(codex_parity),
+    ])
+    combo = tell.transfer_plan(combo_args, client)
+    assert combo["destination_parity"] == {"providers": ["codex"], "ok": True, "blocker": None}
+    assert [a["old_agent_id"] for a in combo["workspaces"][0]["agents"]] == [LEAD]
+    excluded_by_id = {row["agent_id"]: row["reason"] for row in combo["excluded"]}
+    assert excluded_by_id[retired_claude["id"]] == "retired"
+    assert excluded_by_id[closed_claude["id"]] == "closed, not_in_agents"
+
+
+def test_transfer_plan_agents_unknown_and_ambiguous_fail_closed(monkeypatch, tmp_path, capsys):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.setattr(tell.ws_names, "all_registered_windows", lambda: {})
+    monkeypatch.setattr(tell.Transcripts, "size", lambda *args: 0)
+    work_a = tmp_path / "work-a"
+    work_b = tmp_path / "work-b"
+    work_a.mkdir()
+    work_b.mkdir()
+    wa = window(1, work_a, "LEAD repo-a")
+    wb = window(2, work_b, "LEAD repo-b")
+
+    id_a1 = "aa111111-0000-4000-8000-000000000001"
+    id_a2 = "aa111111-0000-4000-8000-000000000002"
+    id_b1 = "bb222222-0000-4000-8000-000000000003"
+    a1 = transfer_agent(2, wa, provider="pi", labels={"ade.box": "LEAD", "ade.repo": "repo-a"}) | {"id": id_a1}
+    a2 = transfer_agent(3, wa, provider="claude", labels={"ade.retired": "1"}) | {"id": id_a2}
+    b1 = transfer_agent(4, wb, provider="codex", labels={"ade.box": "LEAD", "ade.repo": "repo-b"}) | {"id": id_b1}
+
+    records(tmp_path, "source", a1, a2, b1)
+    client = TransferDaemon("source", [wa, wb], [a1, a2, b1])
+    out_path = tmp_path / "must-not-exist.json"
+
+    def make_args(*selection):
+        return tell.parse_args([
+            "transfer-plan", *selection,
+            "--dest-server", "destination",
+            "--dest-root", str(tmp_path / "destination"),
+            "--output", str(out_path),
+        ])
+
+    # Unknown ID fails closed with zero mutations.
+    with pytest.raises(ValueError, match="unknown agent selector"):
+        tell.transfer_plan(make_args("--lead", id_a1, "--agents", "deadbeef"), client)
+    assert not out_path.exists()
+
+    # Existing agent outside the --lead roster also fails closed.
+    with pytest.raises(ValueError, match="unknown agent selector"):
+        tell.transfer_plan(make_args("--lead", id_a1, "--agents", id_b1), client)
+    assert not out_path.exists()
+
+    # Ambiguous prefix matching more than one agent fails closed.
+    with pytest.raises(ValueError, match="ambiguous agent selector"):
+        tell.transfer_plan(make_args("--lead", id_a1, "--agents", "aa111111"), client)
+    assert not out_path.exists()
+
+    # Empty token in --agents fails closed.
+    with pytest.raises(ValueError, match="empty agent ID"):
+        tell.transfer_plan(make_args("--lead", id_a1, "--agents", f"{id_a1},"), client)
+    assert not out_path.exists()
+
+    # --live-only excluding every requested agent fails closed.
+    with pytest.raises(ValueError, match="no eligible agents matched"):
+        tell.transfer_plan(make_args("--lead", id_a1, "--agents", id_a2, "--live-only"), client)
+    assert not out_path.exists()
+
+    # --live-only alone without a selector is rejected by argparse.
+    with pytest.raises(SystemExit) as exc_info:
+        tell.parse_args(["transfer-plan", "--live-only", "--dest-server", "destination", "--dest-root", str(tmp_path)])
+    assert exc_info.value.code == 2
+
+    # End-to-end CLI returns non-zero exit with clear stderr and zero mutations.
+    monkeypatch.setattr(tell, "PaseoClient", lambda **_kw: client)
+    rc = tell.main([
+        "transfer-plan", "--lead", id_a1, "--agents", "deadbeef",
+        "--dest-server", "destination", "--dest-root", str(tmp_path / "destination"),
+        "--output", str(out_path), "--json",
+    ])
+    assert rc == 1
+    assert not out_path.exists()
+    assert "unknown agent selector" in capsys.readouterr().err
+
+
+def test_transfer_plan_subset_preserves_workspace_quiesce_blocker(monkeypatch, tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.setattr(tell.ws_names, "all_registered_windows", lambda: {})
+    monkeypatch.setattr(tell.Transcripts, "size", lambda *args: 0)
+    work = tmp_path / "mixed"
+    work.mkdir()
+    ws = window(1, work, "LEAD repo")
+
+    lead_seat = transfer_agent(2, ws, provider="codex", status="idle",
+                               labels={"ade.box": "LEAD", "ade.repo": "repo"})
+    running_sibling = transfer_agent(3, ws, provider="claude", status="running",
+                                     labels={"ade.lead": LEAD, "ade.retired": "1"})
+    records(tmp_path, "source", lead_seat, running_sibling)
+    client = TransferDaemon("source", [ws], [lead_seat, running_sibling])
+
+    codex_parity = tmp_path / "codex-parity.json"
+    codex_parity.write_text(json.dumps({
+        "schema": 1, "server_id": "destination",
+        "observed_at": int(tell.time.time()),
+        "providers": ["codex"], "ok": True, "missing": [],
+    }))
+
+    def make_args(*selection):
+        return tell.parse_args([
+            "transfer-plan", *selection,
+            "--dest-server", "destination",
+            "--dest-root", str(tmp_path / "destination"),
+            "--dest-parity-report", str(codex_parity),
+        ])
+
+    # --agents narrows parity and agents list, but an excluded running sibling still blocks workspace copy.
+    by_agents = tell.transfer_plan(make_args("--lead", LEAD, "--agents", LEAD), client)
+    assert by_agents["destination_parity"] == {"providers": ["codex"], "ok": True, "blocker": None}
+    assert by_agents["excluded"] == [{"agent_id": SECOND, "reason": "not_in_agents"}]
+    assert "active_agents_require_quiesce" in by_agents["workspaces"][0]["blockers"]
+    assert by_agents["workspaces"][0]["classification"] == tell.HANDOFF
+    assert by_agents["eligible_for_native_set"] is False
+
+    # --live-only excluding a still-running ade.retired=1 sibling also preserves the quiesce blocker.
+    by_live = tell.transfer_plan(make_args("--lead", LEAD, "--live-only"), client)
+    assert by_live["destination_parity"] == {"providers": ["codex"], "ok": True, "blocker": None}
+    assert by_live["excluded"] == [{"agent_id": SECOND, "reason": "retired"}]
+    assert "active_agents_require_quiesce" in by_live["workspaces"][0]["blockers"]
+    assert by_live["workspaces"][0]["classification"] == tell.HANDOFF
+    assert by_live["eligible_for_native_set"] is False
+
+
+def test_transfer_plan_subset_keeps_excluded_coordination_roles_blocking(monkeypatch, tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.setattr(tell.ws_names, "all_registered_windows", lambda: {})
+    monkeypatch.setattr(tell.Transcripts, "size", lambda *args: 0)
+    lead_dir = tmp_path / "lead"
+    other_dir = tmp_path / "other"
+    lead_dir.mkdir()
+    other_dir.mkdir()
+    w_lead = window(1, lead_dir, "LEAD repo")
+    w_other = window(2, other_dir, "LEAD other")
+
+    lead_seat = transfer_agent(2, w_lead, provider="codex", status="idle",
+                               labels={"ade.box": "LEAD", "ade.repo": "repo"})
+    archived_role_owner = transfer_agent(3, w_lead, provider="claude", status="closed",
+                                         archivedAt="2026-12-01T00:00:00Z",
+                                         labels={"ade.lead": LEAD})
+    unrelated_owner = transfer_agent(6, w_other, provider="codex", status="idle",
+                                     labels={"ade.box": "LEAD", "ade.repo": "other"})
+
+    reg_path = nats_config(tmp_path, monkeypatch, [WORKER])
+    cfg_path = tmp_path / "coord.json"
+    cfg_data = json.loads(cfg_path.read_text())
+    cfg_data["identity"]["server"] = "source"
+    cfg_path.write_text(json.dumps(cfg_data))
+    reg_data = json.loads(reg_path.read_text())
+    reg_data["identity"]["server"] = "source"
+    reg_data["roles"]["role"]["owner"]["server"] = "source"
+    reg_data["roles"]["role"]["owner"]["agent"] = SECOND
+    reg_data["roles"]["unrelated-role"] = {
+        "state": "active",
+        "owner": {"host": "host", "server": "source", "agent": OTHER},
+    }
+    reg_path.write_text(json.dumps(reg_data))
+
+    all_agents = [lead_seat, archived_role_owner, unrelated_owner]
+    records(tmp_path, "source", *all_agents)
+    client = TransferDaemon("source", [w_lead, w_other], all_agents)
+
+    codex_parity = tmp_path / "codex-parity.json"
+    codex_parity.write_text(json.dumps({
+        "schema": 1, "server_id": "destination",
+        "observed_at": int(tell.time.time()),
+        "providers": ["codex"], "ok": True, "missing": [],
+    }))
+
+    def make_args(*selection):
+        return tell.parse_args([
+            "transfer-plan", *selection,
+            "--dest-server", "destination",
+            "--dest-root", str(tmp_path / "destination"),
+            "--dest-parity-report", str(codex_parity),
+        ])
+
+    for selection in (("--lead", LEAD, "--agents", LEAD), ("--lead", LEAD, "--live-only"), ("--agents", LEAD)):
+        manifest = tell.transfer_plan(make_args(*selection), client)
+        assert manifest["coordination_roles"] == []
+        assert [r["role_id"] for r in manifest["excluded_coordination_roles"]] == ["role"]
+        assert manifest["eligible_for_native_set"] is False
+
+
+def test_transfer_plan_agents_short_prefix_and_host_wide_ambiguity_fail_closed(monkeypatch, tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.setattr(tell.ws_names, "all_registered_windows", lambda: {})
+    monkeypatch.setattr(tell.Transcripts, "size", lambda *args: 0)
+    work_a = tmp_path / "work-a"
+    work_b = tmp_path / "work-b"
+    watch_dir = tmp_path / "watch"
+    for directory in (work_a, work_b, watch_dir):
+        directory.mkdir()
+    wa = window(1, work_a, "LEAD repo-a")
+    wb = window(2, work_b, "LEAD repo-b")
+    w_watch = window(3, watch_dir, "WATCH all")
+
+    id_lead = "aa111111-0000-4000-8000-000000000001"
+    id_in_roster = "ab000000-0000-4000-8000-000000000002"
+    id_outside = "ab000000-0000-4000-8000-000000000003"
+    id_watch = "ac000000-0000-4000-8000-000000000004"
+    id_in_roster_watch_clash = "ac000000-0000-4000-8000-000000000005"
+
+    lead_a = transfer_agent(2, wa, provider="codex", labels={"ade.box": "LEAD", "ade.repo": "repo-a"}) | {"id": id_lead}
+    in_roster = transfer_agent(3, wa, provider="codex", labels={"ade.lead": id_lead}) | {"id": id_in_roster}
+    in_roster_2 = transfer_agent(4, wa, provider="codex", labels={"ade.lead": id_lead}) | {"id": id_in_roster_watch_clash}
+    outside = transfer_agent(5, wb, provider="codex", labels={"ade.box": "LEAD", "ade.repo": "repo-b"}) | {"id": id_outside}
+    watch_agent = transfer_agent(6, w_watch, provider="codex", labels={"ade.box": "WATCH"}) | {"id": id_watch}
+
+    all_agents = [lead_a, in_roster, in_roster_2, outside, watch_agent]
+    records(tmp_path, "source", *all_agents)
+    # Also plant an id-less disk record in wa to confirm it is reported in excluded rather than dropped silently.
+    (tmp_path / "agents" / wa["workspaceId"] / "corrupt.json").write_text(json.dumps({
+        "id": "", "workspaceId": wa["workspaceId"], "provider": "claude",
+    }))
+    client = TransferDaemon("source", [wa, wb, w_watch], all_agents)
+    out_path = tmp_path / "must-not-exist.json"
+
+    def make_args(*selection):
+        return tell.parse_args([
+            "transfer-plan", *selection,
+            "--dest-server", "destination",
+            "--dest-root", str(tmp_path / "destination"),
+            "--output", str(out_path),
+        ])
+
+    # Short prefixes (< 8 hex chars) fail closed.
+    for short in ("ab", "ab00000", "not-a-hex"):
+        with pytest.raises(ValueError, match="at least 8 hex characters"):
+            tell.transfer_plan(make_args("--lead", id_lead, "--agents", short), client)
+        assert not out_path.exists()
+
+    # 8-hex prefix unique inside --lead roster but ambiguous against an outside workspace fails closed.
+    with pytest.raises(ValueError, match="ambiguous agent selector"):
+        tell.transfer_plan(make_args("--lead", id_lead, "--agents", "ab000000"), client)
+    assert not out_path.exists()
+
+    # 8-hex prefix unique inside --lead roster but ambiguous against a WATCH workspace also fails closed.
+    with pytest.raises(ValueError, match="ambiguous agent selector"):
+        tell.transfer_plan(make_args("--lead", id_lead, "--agents", "ac000000"), client)
+    assert not out_path.exists()
+
+    # Full UUID disambiguates cleanly and lists the corrupt id-less record in excluded.
+    plan = tell.transfer_plan(make_args("--lead", id_lead, "--agents", id_in_roster), client)
+    assert [a["old_agent_id"] for a in plan["workspaces"][0]["agents"]] == [id_in_roster]
+    assert {"agent_id": None, "reason": "invalid_agent_id"} in plan["excluded"]
 
 
 def test_idle_mode_filters_helpers_and_includes_real_workers_by_default(monkeypatch, tmp_path):
@@ -1524,7 +1942,7 @@ def test_codex_plan_flag_only_routes_an_owned_slash_invocation(monkeypatch, tmp_
         return "queued"
 
     monkeypatch.setattr(tell, "queue_message", fake_send)
-    session = monitor(client, command=("idle", "--codex-plan-mode", "/loose\nFollow the skill.", "--delay", "0"))
+    session = monitor(client, command=("idle", "--no-quota-switch", "--codex-plan-mode", "/loose\nFollow the skill.", "--delay", "0"))
     assert perform(session, tmp_path) == 0
     assert prompts[LEAD].startswith("/loose\n")
     assert prompts[codex_profile].startswith("/loose\n")
@@ -1574,31 +1992,35 @@ def test_fleet_idle_sweep_keeps_host_boundaries_and_staggers_each_box(monkeypatc
         return {"label": label, "serverId": server_id, "targetDescription": endpoint,
                 "enabled": True, "status": status}
 
-    def fake_cli(*argv, env, allow_status_handshake=False):
-        if argv == ("host", "ls"):
-            return [host("remote", "remote-daemon", remote_endpoint),
-                    host("remote-alias", "remote-daemon", remote_endpoint),
-                    host("renamed", "dann-daemon", "wss://dann.example.test:7263"),
-                    host("offline", "offline-daemon", "wss://offline.example.test:7263", "offline")]
-        assert argv[:2] == ("--host", remote_endpoint)
-        command = argv[2:]
-        if command == ("daemon", "status"):
-            assert allow_status_handshake
-            return {"serverId": "remote-daemon", "connectedDaemon": "reachable"}
-        if command == ("ls", "-g", "--background"):
-            return remote
-        if command == ("workspace", "ls"):
-            return [{"workspaceId": WORKSPACE, "name": "Remote Window"}]
-        if command == ("permit", "ls"):
-            return []
-        if command[:2] == ("agent", "inspect"):
-            return {"Id": command[2], "Archived": False, "ArchivedAt": None, "PendingPermissions": [],
-                    "Status": "closed" if command[2] == became_closed else "idle"}
-        if command[:2] == ("agent", "logs"):
-            return {"agentId": command[2], "items": remote_ack[command[2]]}
-        raise AssertionError(command)
+    def hosts(_env):
+        return [host("remote", "remote-daemon", remote_endpoint),
+                host("remote-alias", "remote-daemon", remote_endpoint),
+                host("renamed", "dann-daemon", "wss://dann.example.test:7263"),
+                host("offline", "offline-daemon", "wss://offline.example.test:7263", "offline")]
 
-    monkeypatch.setattr(tell, "paseo_json", fake_cli)
+    class Routed:
+        def fetch_agents(self, **_kwargs):
+            return remote
+
+        def fetch_workspaces(self, **_kwargs):
+            return [{"workspaceId": WORKSPACE, "name": "Remote Window"}]
+
+        def list_pending_permissions(self):
+            return []
+
+        def fetch_agent(self, ident):
+            match = next(agent for agent in remote if agent["id"] == ident)
+            return match | ({"status": "closed"} if ident == became_closed else {})
+
+        def iter_agent_timeline_pages(self, ident, **_kwargs):
+            yield remote_ack.get(ident, []), None, None
+
+    monkeypatch.setattr(tell, "connected_idle_hosts", hosts)
+    @tell.contextmanager
+    def connect(_client):
+        yield Routed()
+
+    monkeypatch.setattr(tell.RemoteIdleClient, "connect", connect)
     monkeypatch.setattr(tell, "local_host_name", lambda: "bigmac")
     sent = []
     def fake_send(client, target, prompt, _env):
@@ -1609,7 +2031,7 @@ def test_fleet_idle_sweep_keeps_host_boundaries_and_staggers_each_box(monkeypatc
         return "queued"
 
     monkeypatch.setattr(tell, "queue_message", fake_send)
-    sweep = tell.FleetIdleSweep(monitor(local, command=("idle", "/loose")))
+    sweep = tell.FleetIdleSweep(monitor(local, command=("idle", "--no-quota-switch", "/loose")))
     sleeps = {server: [] for server in sweep.monitors}
     for server, (_, m) in sweep.monitors.items():
         m.sleep = sleeps[server].append
@@ -1642,8 +2064,12 @@ def test_fleet_unavailable_box_is_visible_without_preventing_local_preview(monke
                      "status": "online", "targetDescription": "wss://remote.example.test:7263"}]
         raise tell.DaemonError("unreachable")
     monkeypatch.setattr(tell, "paseo_json", cli)
+    def unavailable(_client):
+        raise tell.DaemonError("unreachable")
+
+    monkeypatch.setattr(tell.RemoteIdleClient, "verify_server", unavailable)
     monkeypatch.setattr(tell, "local_host_name", lambda: "bigmac")
-    sweep = tell.FleetIdleSweep(monitor(local, command=("idle", "/loose")))
+    sweep = tell.FleetIdleSweep(monitor(local, command=("idle", "--no-quota-switch", "/loose")))
     sweep.refresh()
     d = sweep.report("plan", 0, 0)
     assert d["plan"][0]["target"]["id"] == LEAD
@@ -1662,7 +2088,7 @@ def test_remote_queue_uses_registered_endpoint_and_never_falls_back(monkeypatch)
         raise tell.subprocess.TimeoutExpired(argv, kwargs["timeout"])
     monkeypatch.setattr(tell.subprocess, "run", fail_ambiguous)
     assert tell.queue_message(client, REMOTE, "sweep prompt", env) == "send outcome unknown (timeout)"
-    assert calls == [(["paseo", "--host", endpoint, "send", "--no-wait", "--json", "--behavior", "queue",
+    assert calls == [(["paseo", "send", "--server", "remote-daemon", "--no-wait", "--json", "--behavior", "queue",
                        REMOTE, "--prompt", "sweep prompt"], env)]
 
 
@@ -1671,24 +2097,40 @@ def test_remote_endpoint_reassignment_fails_closed_before_inventory_and_before_s
     endpoint = "wss://remote.example.test:7263"
     observed = "wrong-daemon"
     reads = []
-    def cli(*argv, env, allow_status_handshake=False):
-        reads.append(argv)
-        assert argv[:2] == ("--host", endpoint)
-        if argv[2:] == ("daemon", "status"):
-            assert allow_status_handshake
-            return {"connectedDaemon": "reachable", "serverId": observed}
-        if argv[2:] == ("ls", "-g", "--background"):
-            return [row(REMOTE, "idle")]
-        return []
+    class Routed:
+        @property
+        def server_info(self):
+            return {"serverId": observed}
 
-    monkeypatch.setattr(tell, "paseo_json", cli)
+        def fetch_agents(self, **_kwargs):
+            reads.append("inventory")
+            return [row(REMOTE, "idle")]
+
+        def fetch_workspaces(self, **_kwargs):
+            return []
+
+        def list_pending_permissions(self):
+            return []
+
+    class Local:
+        @tell.contextmanager
+        def routed(self, server):
+            assert server == "remote-daemon"
+            reads.append("verify")
+            yield Routed()
+
+    @tell.contextmanager
+    def websocket():
+        yield Local()
+
+    monkeypatch.setattr(tell, "PaseoClient", lambda **kw: SimpleNamespace(websocket=websocket))
     monkeypatch.setattr(tell, "queue_message", lambda *_args: pytest.fail("sent to mismatched box"))
     args = tell.parse_args(["idle", "/loose"])
     remote = tell.RemoteIdleClient("remote-daemon", endpoint, {})
     m = tell.Monitor(args, remote, CALLER, server="remote-daemon")
     with pytest.raises(tell.DaemonError, match="registered server ID"):
         m.refresh()
-    assert [argv[2:] for argv in reads] == [("daemon", "status")]
+    assert reads == ["verify"]
 
     observed = "remote-daemon"
     m.refresh()
@@ -2227,3 +2669,673 @@ def test_resume_enforces_freshness_bound_and_max_age(monkeypatch, tmp_path, caps
 
 
 
+
+
+ANTHROPIC = "anthropic/claude-haiku-5-5"
+CURSOR = "cursor/composer-2.5"
+OPENAI = "openai/gpt-6-luna"
+SPEND_RESET = (datetime.now(timezone.utc) + timedelta(days=1)).replace(second=0, microsecond=0)
+SPEND_CAP = ('HTTP 400 {"error":{"type":"invalid_request_error","message":'
+             '"You have reached your specified API usage limits. '
+             f'You will regain access on {SPEND_RESET:%Y-%m-%d at %H:%M} UTC."}}}}')
+
+
+@pytest.fixture
+def quota_sweep(monkeypatch, tmp_path):
+    r = tell.router
+    monkeypatch.setenv("ADE_PI_DEFAULTS_BLOCKS", str(tmp_path / "blocks.json"))
+    monkeypatch.setenv("LW_STATE_DIR", str(tmp_path / "load-watch"))
+    monkeypatch.setattr(tell, "local_host_name", lambda: "test-host")
+    monkeypatch.setattr(r, "operator_disabled", r.pi_blocked_services)
+    monkeypatch.setattr(r, "discover", lambda quota: [r.BY_NAME[name] for name in
+                                                    ("anthropic", "cursor", "go", "clinepass")])
+    monkeypatch.setattr(r, "provider_models", lambda provider: None)
+    monkeypatch.setattr(r, "service_ready", lambda svc: True)
+    monkeypatch.setattr(r, "kind_rows", lambda *_: [])
+    monkeypatch.setattr(r, "repo_of", lambda cwd: None)
+    quota = {"pi": {"remaining": 0, "age_s": 1},
+             "anthropic": {"remaining": 74.73, "age_s": 1},
+             "cursor": {"remaining": 80, "age_s": 1},
+             "codex": {"remaining": 0, "age_s": 1}}
+    monkeypatch.setattr(r, "load_snapshot", lambda *, bypass_memo: (quota, 1))
+    client = Daemon(row(LEAD, "idle", provider="pi", model=OPENAI))
+    client.list_models = lambda provider: [{"id": name} for name in (ANTHROPIC, CURSOR, OPENAI)]
+    session = monitor(client, command=("idle", "--delay", "0", "$loose"))
+    events = []
+
+    def model_command(action, target, *args):
+        agent = client.agents[target]
+        events.append((action, target, *args))
+        if action == "set":
+            agent["model"] = args[0]
+            return SimpleNamespace(returncode=0)
+        return SimpleNamespace(returncode=0, stdout=json.dumps({
+            "id": target, "provider": agent["provider"], "model": agent["model"], "archived": False,
+        }))
+
+    def send(_client, target, prompt, _env):
+        assert "/loose" in prompt.lower() or "$loose" in prompt.lower()
+        events.append(("send", target))
+        return "queued"
+
+    monkeypatch.setattr(session, "model_command", model_command)
+    monkeypatch.setattr(tell, "queue_message", send)
+    return session, client, quota, events
+
+
+def test_quota_switch_plan_and_verified_send(quota_sweep):
+    session, client, _, events = quota_sweep
+    session.refresh()
+    check = session.report("plan", 0, 0)["quota_checks"][0]
+    assert check["planned_model"] in {ANTHROPIC, CURSOR}
+    assert not events
+    session.deliver()
+    assert [event[0] for event in events] == ["set", "get", "send"]
+    assert session.quota_switches[0]["readback_ok"]
+    assert client.agents[LEAD]["model"] == check["planned_model"]
+
+
+def test_healthy_reading_cannot_override_anthropic_latch(quota_sweep):
+    session, client, _, events = quota_sweep
+    tell.pi_defaults.update_block("anthropic", "billing")
+    session.refresh()
+    session.deliver()
+    assert client.agents[LEAD]["model"] == CURSOR
+    assert [event[0] for event in events] == ["set", "get", "send"]
+
+
+def test_standing_watcher_reconciles_before_loose_send(quota_sweep):
+    session, client, _, events = quota_sweep
+    watcher_id = ident(42)
+    watch_ws = "wks_watch_all"
+    client.agents[watcher_id] = row(
+        watcher_id, "idle", provider="pi", model=OPENAI,
+        labels={"ade.role": "load-watcher"}, workspaceId=watch_ws,
+    )
+
+    def list_workspaces(*, include_background):
+        assert include_background
+        return [
+            {"workspaceId": WORKSPACE, "serverId": "local-daemon", "name": "LEAD repo"},
+            {"workspaceId": watch_ws, "serverId": "local-daemon", "name": tell.ws_names.WATCH_NAME},
+        ]
+
+    client.list_workspaces = list_workspaces
+    session.refresh()
+    assert client.agents[watcher_id]["model"] in {ANTHROPIC, CURSOR}
+    assert any(event[0] == "set" and event[1] == watcher_id for event in events)
+    assert not any(event[0] == "send" for event in events)
+    assert session.quota_checks[watcher_id]["outcome"] == "standing-watcher reconciled"
+
+
+def test_standing_watcher_error_state_reconciles_with_quiescent_switch(quota_sweep):
+    session, client, _, events = quota_sweep
+    watcher_id = ident(43)
+    watch_ws = "wks_watch_error"
+    client.agents[watcher_id] = row(
+        watcher_id, "error", provider="pi", model=OPENAI,
+        labels={"ade.box": "WATCH"}, workspaceId=watch_ws,
+    )
+    client.list_workspaces = lambda *, include_background: (
+        [{"workspaceId": watch_ws, "serverId": "local-daemon", "name": tell.ws_names.WATCH_NAME}]
+        if include_background else []
+    )
+    session.refresh()
+    assert client.agents[watcher_id]["model"] in {ANTHROPIC, CURSOR}
+    set_events = [event for event in events if event[0] == "set" and event[1] == watcher_id]
+    assert set_events and "--require-quiescent" in set_events[0]
+
+
+def test_standing_watcher_closed_tab_reconciles_without_loose_send(quota_sweep):
+    session, client, _, events = quota_sweep
+    watcher_id = ident(44)
+    watch_ws = "wks_watch_closed"
+    client.agents[watcher_id] = row(
+        watcher_id, "closed", provider="pi", model=OPENAI,
+        labels={"ade.role": "load-watcher"}, workspaceId=watch_ws,
+    )
+    client.list_workspaces = lambda *, include_background: (
+        [{"workspaceId": watch_ws, "serverId": "local-daemon", "name": tell.ws_names.WATCH_NAME}]
+        if include_background else []
+    )
+    session.refresh()
+    assert client.agents[watcher_id]["model"] in {ANTHROPIC, CURSOR}
+    assert any(event[0] == "set" and event[1] == watcher_id for event in events)
+    assert not any(event[0] == "send" for event in events)
+
+
+def test_standing_watcher_registered_id_reconciles_without_labels(quota_sweep, tmp_path):
+    session, client, _, events = quota_sweep
+    watcher_id = ident(45)
+    watch_ws = "wks_watch_registered"
+    client.agents[watcher_id] = row(
+        watcher_id, "idle", provider="pi", model=OPENAI,
+        labels={"ade.interactive": "1"}, workspaceId=watch_ws,
+    )
+    state = tmp_path / "load-watch"
+    state.mkdir()
+    (state / "watcher.json").write_text(json.dumps({
+        "channel": "paseo", "target": watcher_id,
+    }), encoding="utf-8")
+    client.list_workspaces = lambda *, include_background: (
+        [{"workspaceId": watch_ws, "serverId": "local-daemon", "name": "Renamed watch window"}]
+        if include_background else []
+    )
+    session.refresh()
+    assert client.agents[watcher_id]["model"] in {ANTHROPIC, CURSOR}
+    assert any(event[0] == "set" and event[1] == watcher_id for event in events)
+    assert not any(event[0] == "send" for event in events)
+
+
+def test_window_named_watch_all_is_not_standing_watcher_proof(quota_sweep):
+    session, client, _, events = quota_sweep
+    other_id = ident(46)
+    watch_ws = "wks_named_watch"
+    client.agents[other_id] = row(
+        other_id, "idle", provider="pi", model=OPENAI,
+        labels={"ade.interactive": "1"}, workspaceId=watch_ws,
+    )
+    client.list_workspaces = lambda *, include_background: (
+        [{"workspaceId": watch_ws, "serverId": "local-daemon", "name": tell.ws_names.WATCH_NAME}]
+        if include_background else []
+    )
+    session.refresh()
+    assert client.agents[other_id]["model"] == OPENAI
+    assert not any(event[0] == "set" and event[1] == other_id for event in events)
+
+
+def test_native_and_closed_depleted_and_stale_fail_closed(quota_sweep):
+    session, client, quota, events = quota_sweep
+    client.agents[LEAD].update(provider="codex", model="gpt-6-luna")
+    client.agents[SECOND] = row(SECOND, "closed", provider="pi", model=OPENAI)
+    client.agents[OLD] = row(OLD, "idle", provider="pi", model=CURSOR)
+    quota["cursor"]["age_s"] = tell.router.STALE_SOFT + 1
+    session.refresh()
+    session.deliver()
+    assert events == [("send", OLD)]
+    assert session.quota_checks[LEAD]["outcome"].startswith("native-provider")
+    assert session.closed_depleted[SECOND]["reason"] == "exhausted"
+    assert session.quota_checks[OLD]["reason"] == "quota-unknown"
+    assert session.quota_checks[OLD]["outcome"] == "quota not checked"
+
+
+def test_techno_euphora_stays_open_weights(quota_sweep):
+    _, _, quota, _ = quota_sweep
+    quota["go"] = {"pi_account_readings": {"t-e": {"remaining": 0, "age_s": 1},
+                                           "dclark": {"remaining": 85, "age_s": 1}}}
+    model = "opencode-go-t-e/hy4-flash"
+    catalog = [ANTHROPIC, CURSOR, "opencode-go-dclark/hy4-flash"]
+    assert tell.choose_sweep_model(model, catalog, quota, set(), "techno-euphora",
+                                   "techno-euphora-lead") == catalog[-1]
+    assert tell.choose_sweep_model(model, catalog[:2], quota, set(), "techno-euphora",
+                                   "techno-euphora-lead") is None
+
+
+def test_cap_after_switch_latches_and_tries_one_fallback(quota_sweep):
+    session, client, _, events = quota_sweep
+    catalog = [ANTHROPIC]
+    client.list_models = lambda provider: [{"id": name} for name in catalog]
+    session.refresh()
+    session.deliver()
+    assert client.agents[LEAD]["model"] == ANTHROPIC
+    catalog.append(CURSOR)
+    fail_quota_turn(session, client, SPEND_CAP)
+    session.refresh()
+    session.deliver()
+    assert client.agents[LEAD]["model"] == CURSOR
+    blocks = json.loads(tell.router.pi_block_state_path().read_text())["blocked"]
+    assert blocks["anthropic"]["until"] == SPEND_RESET.isoformat()
+    fail_quota_turn(session, client, ACCOUNT_CAP)
+    session.refresh()
+    session.deliver()
+    session.deliver()
+    assert [event[0] for event in events] == ["set", "get", "send", "set", "get", "send"]
+    assert session.quota_checks[LEAD]["outcome"] == "fallback also capped and latched"
+
+
+def test_remote_latch_unverified_and_readback_mismatch_hold_send(quota_sweep, monkeypatch):
+    session, client, _, events = quota_sweep
+    session.remote = True
+    client.local_latch_records = lambda: None
+    assert session.quota_prepare(LEAD, client.agents[LEAD]) == (False, None)
+    assert session.quota_checks[LEAD]["reason"] == "host-quota-latch-unverified"
+    session.remote = False
+
+    original = session.model_command
+
+    def stale_readback(action, target, *args):
+        if action == "get":
+            return SimpleNamespace(returncode=0, stdout=json.dumps({
+                "id": target, "provider": "pi", "model": OPENAI, "archived": False,
+            }))
+        return original(action, target, *args)
+
+    monkeypatch.setattr(session, "model_command", stale_readback)
+    session.refresh()
+    session.deliver()
+    assert [event[0] for event in events] == ["set"]
+    assert session.quota_switches[0]["readback_ok"] is False
+
+
+def test_exhausted_account_does_not_poison_neighbor():
+    pools = {"opencode-go": {"remaining": 85, "pi_account_readings": {
+        "dclark": {"remaining": 85, "age_s": 1},
+    }}}
+    tell.router._apply_unavailable_quota(
+        pools, [{"provider": "opencode-go", "account": "t-e", "headroom_percent": 0}], age=1)
+    assert tell.quota_reason("pi", "opencode-go-t-e/hy4-flash", pools, set()) == "exhausted"
+    assert tell.quota_reason("pi", "opencode-go-dclark/hy4-flash", pools, set()) == "healthy"
+
+
+ACCOUNT_CAP = '402 {"error":{"type":"billing_error","message":"Out of credits"}}'
+
+
+def fail_quota_turn(session, client, error):
+    delivery = session.deliveries[-1]
+    after = session.switched_deliveries[delivery.message_id].sent_after
+    updated = datetime.fromtimestamp(after, timezone.utc) + timedelta(seconds=1)
+    client.agents[delivery.target].update(status="error", lastError=error, updatedAt=updated.isoformat())
+
+
+def test_idle_spend_cap_is_latched_and_original_pool_is_excluded(quota_sweep):
+    session, client, _, events = quota_sweep
+    client.agents[LEAD].update(model=ANTHROPIC, lastError=SPEND_CAP,
+                               updatedAt=datetime.now(timezone.utc).isoformat())
+    session.refresh()
+    assert session.report("plan", 0, 0)["quota_checks"][0]["planned_model"] == CURSOR
+    assert not tell.router.pi_blocked_services()
+    session.deliver()
+    assert client.agents[LEAD]["model"] == CURSOR
+    assert "anthropic" in json.loads(tell.router.pi_block_state_path().read_text())["blocked"]
+    fail_quota_turn(session, client, ACCOUNT_CAP)
+    session.refresh()
+    session.deliver()
+    assert client.agents[LEAD]["model"] == CURSOR
+    assert [event[0] for event in events] == ["set", "get", "send"]
+
+
+def test_identical_errors_on_sibling_accounts_latch_new_turns(quota_sweep, monkeypatch):
+    session, client, quota, events = quota_sweep
+    monkeypatch.setattr(tell, "local_host_name", lambda: "dann")
+    monkeypatch.setattr(tell.router, "repo_of", lambda cwd: "techno-euphora")
+    models = [f"opencode-go-{account}/hy4-flash" for account in ("t-e", "dclark", "djbclark")]
+    quota["go"] = {"pi_account_readings": {account: {"remaining": left, "age_s": 1}
+                                           for account, left in (("t-e", 80), ("dclark", 85), ("djbclark", 75))}}
+    client.agents[LEAD].update(model=models[0], cwd="/repo", lastError=ACCOUNT_CAP,
+                               updatedAt=datetime.now(timezone.utc).isoformat())
+    client.list_models = lambda provider: [{"id": name} for name in models]
+    session.refresh()
+    session.deliver()
+    assert client.agents[LEAD]["model"] == models[1]
+    fail_quota_turn(session, client, ACCOUNT_CAP)
+    session.refresh()
+    session.deliver()
+    assert client.agents[LEAD]["model"] == models[2]
+    # The old error survives the switch. Until the timestamp advances there is no new cap.
+    session.refresh()
+    session.deliver()
+    assert "opencode-go-djbclark" not in tell.router.pi_blocked_services()
+    fail_quota_turn(session, client, ACCOUNT_CAP)
+    session.refresh()
+    session.deliver()
+    assert "opencode-go-djbclark" in tell.router.pi_blocked_services()
+    assert [event[0] for event in events] == ["set", "get", "send", "set", "get", "send"]
+
+
+def test_below_floor_native_and_unknown_get_loose_with_one_quota_read(quota_sweep, monkeypatch):
+    session, client, quota, events = quota_sweep
+    client.agents[LEAD].update(provider="codex", model="gpt-6-luna")
+    quota["codex"]["remaining"] = 11
+    client.agents[SECOND] = row(SECOND, "idle", provider="pi", model="clinepass/unknown")
+    reads = []
+
+    def load(*, bypass_memo):
+        reads.append(bypass_memo)
+        return quota, 1
+
+    monkeypatch.setattr(tell.router, "load_snapshot", load)
+    session.refresh()
+    session.report("plan", 0, 0)
+    session.deliver()
+    assert reads == [True]
+    assert events == [("send", LEAD), ("send", SECOND)]
+    assert session.quota_checks[LEAD]["reason"] == "below-floor"
+    assert session.quota_checks[SECOND]["outcome"] == "quota not checked"
+
+
+@pytest.fixture
+def shipped_sweep_account_labels(monkeypatch):
+    config = Path(__file__).resolve().parents[1] / "config" / "ade.toml"
+    shipped = tomllib.loads(config.read_text())["routing"]["sweep_account_labels"]
+    monkeypatch.setitem(tell.router.POLICY["routing"], "sweep_account_labels", shipped)
+
+
+def test_aiuse_capture_checks_exact_pools(monkeypatch, tmp_path, shipped_sweep_account_labels):
+    fixtures = Path(__file__).with_name("fixtures")
+    r = tell.router
+    captured = fixtures / "loose-all-aiuse-available.json"
+    monkeypatch.setenv("ROUTE_AGENT_AIUSE_JSON", str(captured))
+    monkeypatch.setenv("AIUSE_SNAPSHOT", str(fixtures / "loose-all-aiuse-snapshot.json"))
+    monkeypatch.setattr(r, "_configured_claude_accounts", lambda: {})
+    monkeypatch.setattr(r, "active_claude_account", lambda: None)
+    monkeypatch.setattr(r, "paseo_usage", lambda *_: ([], "fixture"))
+    reset_passed = r._reset_passed
+    capture_time = datetime.fromisoformat(json.loads(captured.read_text())["generated_at"])
+    monkeypatch.setattr(r, "_reset_passed", lambda value, **kw: reset_passed(value, now=capture_time))
+    quota, _ = r.load_snapshot(bypass_memo=True)
+    assert tell.quota_reason("pi", OPENAI, quota, set()) == "exhausted"
+    assert tell.quota_reason("pi", "opencode-go-t-e/hy4-flash", quota, set()) == "exhausted"
+    assert tell.quota_reason("pi", "opencode-go-dclark/hy4-flash", quota, set()) == "healthy"
+    assert tell.quota_reason("pi", "clinepass/cline-pass/mimo-v2.6-flash", quota, set()) == "quota-unknown"
+
+    payload = json.loads(captured.read_text())
+    primary = next(row for row in payload["unavailable"] if row["provider"] == "clinepass")
+    primary.update(reason="exhausted", headroom_percent=0.0)
+    fixture = tmp_path / "depleted-primary.json"
+    fixture.write_text(json.dumps(payload))
+    monkeypatch.setenv("ROUTE_AGENT_AIUSE_JSON", str(fixture))
+    quota, _ = r.load_snapshot(bypass_memo=True)
+    assert tell.quota_reason("pi", "clinepass/cline-pass/mimo-v2.6-flash", quota, set()) == "exhausted"
+
+
+def test_switch_rechecks_elapsed_age_after_selecting_model(quota_sweep, monkeypatch):
+    session, client, quota, events = quota_sweep
+    for pool in ("anthropic", "cursor"):
+        quota[pool]["age_s"] = tell.router.STALE_SOFT - 1
+    original = session._final_eligibility_check
+
+    def late_check(*args, **kwargs):
+        session.clock.now += 2
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(session, "_final_eligibility_check", late_check)
+    assert session.quota_prepare(LEAD, client.agents[LEAD]) == (False, None)
+    assert session.quota_checks[LEAD]["outcome"] == "eligibility changed before switch"
+    assert not events
+
+
+def test_switch_rechecks_elapsed_age_of_original_pool(quota_sweep, monkeypatch):
+    session, client, quota, events = quota_sweep
+    quota["pi"]["age_s"] = tell.router.STALE_SOFT - 1
+    original = session._final_eligibility_check
+
+    def late_check(*args, **kwargs):
+        session.clock.now += 2
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(session, "_final_eligibility_check", late_check)
+    assert session.quota_prepare(LEAD, client.agents[LEAD]) == (True, None)
+    assert session.quota_checks[LEAD]["outcome"] == "quota not checked"
+    assert not events
+
+
+def test_unqualified_go_keeps_plain_loose_despite_positive_native_reading(quota_sweep):
+    session, client, quota, events = quota_sweep
+    quota["opencode-go"] = {"remaining": 95, "age_s": 1}
+    client.agents[LEAD].update(model="opencode-go/hy4-flash")
+    session.refresh()
+    session.deliver()
+    assert events == [("send", LEAD)]
+    assert session.quota_checks[LEAD]["outcome"] == "quota not checked"
+
+
+def test_clinepass_primary_label_applies_to_sweep_only(shipped_sweep_account_labels):
+    r = tell.router
+    pools = r._providers_from_available([{
+        "provider": "clinepass", "account": "djbclark", "headroom_percent": 80,
+        "age_seconds": 1, "usable_now": True,
+    }], 1)
+    assert tell.quota_reason("pi", "clinepass/cline-pass/mimo-v2.6-flash", pools, set()) == "healthy"
+    info = r._bound_pi_account(r.BY_NAME["clinepass"], "bulk", pools["clinepass"],
+                               min_headroom=15, repo="techno-euphora")
+    assert "pi_account_block" in info
+
+@pytest.mark.parametrize("second_timeout", [False, True])
+def test_registered_verify_retries_only_one_timeout(monkeypatch, second_timeout):
+    calls, delays = [], []
+    client = tell.RemoteIdleClient("remote-daemon", "wss://remote.example.test", {})
+
+    @tell.contextmanager
+    def connect():
+        calls.append("verify")
+        if len(calls) == 1 or second_timeout:
+            raise tell.DaemonError("daemon WebSocket timed out")
+        yield
+
+    monkeypatch.setattr(client, "connect", connect)
+    monkeypatch.setattr(tell.time, "sleep", delays.append)
+    if second_timeout:
+        with pytest.raises(tell.DaemonError, match="timed out after two attempts"):
+            client.verify_server()
+    else:
+        client.verify_server()
+    assert calls == ["verify", "verify"]
+    assert delays == [0.25]
+
+
+def test_password_managed_model_helper_uses_child_environment(monkeypatch):
+    client = tell.RemoteIdleClient("remote-daemon", "wss://bigmac.greyhound-sidemirror.ts.net:7263",
+                                   {"PASEO_PASSWORD": "fake-local-only"})
+    mode = tell.Monitor(tell.parse_args(["idle", "$loose"]), client, CALLER, server=client.server)
+    fake_password = "fake-bigmac-daemon-credential"
+    calls = []
+
+    def secret(name, *, reason):
+        assert name == "PASEO_BIGMAC_DAEMON_PASSWORD"
+        assert reason
+        return fake_password.encode()
+
+    def verify(*argv, env, allow_status_handshake):
+        assert argv == ("--host", client.endpoint, "daemon", "status")
+        assert allow_status_handshake
+        assert env["PASEO_PASSWORD"] == fake_password
+        return {"serverId": client.server, "connectedDaemon": "reachable"}
+
+    def run(argv, *, env, **_kwargs):
+        assert fake_password not in " ".join(argv)
+        assert env["PASEO_PASSWORD"] == fake_password
+        calls.append(argv[1:])
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(tell, "ss_get_secret_bytes", secret)
+    monkeypatch.setattr(tell, "paseo_json", verify)
+    monkeypatch.setattr(tell.subprocess, "run", run)
+    mode.model_command("set", LEAD, CURSOR, "--require-idle")
+    mode.model_command("get", LEAD, "--json")
+    assert calls == [["set", LEAD, CURSOR, "--require-idle", "--host", client.endpoint],
+                     ["get", LEAD, "--json", "--host", client.endpoint]]
+    assert client.env["PASEO_PASSWORD"] == "fake-local-only"
+
+
+@pytest.mark.parametrize("fleet_up,target_up,stale,expected", [
+    (True, False, False, "exhausted"),
+    (False, True, False, "exhausted"),
+    (False, False, False, "host-quota-latch-unverified"),
+    (True, False, True, "quota-unknown"),
+])
+def test_remote_quota_switch_uses_fleet_latch_or_authenticated_fallback(
+        quota_sweep, monkeypatch, fleet_up, target_up, stale, expected):
+    session, client, quota, events = quota_sweep
+    session.remote = True
+    client.verify_server = lambda: None
+    client.agents[LEAD]["model"] = "opencode-go-dclark/hy4-flash"
+    quota["go"] = {"pi_account_readings": {
+        "dclark": {"remaining": 0, "age_s": 1},
+        "t-e": {"remaining": 90, "age_s": 1},
+    }}
+    blocked = {"anthropic": {"reason": "billing", "at": "2026-12-20T00:00:00+00:00"}}
+
+    def fleet():
+        if not fleet_up:
+            raise tell.ade_coord.CoordinationError("BROKER_UNAVAILABLE")
+        return 1, blocked
+
+    monkeypatch.setattr(tell.pi_defaults, "fleet_latch_records", fleet)
+    client.local_latch_records = lambda: blocked if target_up else None
+    if stale:
+        quota["go"]["pi_account_readings"]["dclark"]["age_s"] = tell.router.STALE_SOFT + 1
+    session.refresh()
+    session.deliver()
+    assert session.quota_checks[LEAD]["reason"] == expected
+    if expected == "exhausted":
+        assert events == [("set", LEAD, CURSOR, "--require-idle"), ("get", LEAD, "--json"), ("send", LEAD)]
+        assert session.quota_switches[0]["readback_ok"]
+    else:
+        assert events == []
+
+
+def test_remote_local_latch_fallback_is_bound_to_server_identity(monkeypatch):
+    client = tell.RemoteIdleClient("remote-daemon", "wss://remote.example.test", {},
+                                   fleet_host=SimpleNamespace(ssh_alias="remote-alias"))
+    observed = "remote-daemon"
+    blocked = {"anthropic": {"reason": "billing", "at": "2026-12-20T00:00:00+00:00"}}
+
+    def run(argv, **kwargs):
+        assert argv[:2] == ["ssh", "-o"]
+        assert ["--", "remote-alias"] == argv[-3:-1]
+        assert "--list-local-blocks" in argv[-1]
+        assert kwargs["timeout"] == 6
+        return SimpleNamespace(returncode=0, stdout=observed + "\n" + json.dumps(
+            {"schema_version": 1, "blocked": blocked}))
+
+    monkeypatch.setattr(tell.subprocess, "run", run)
+    assert client.local_latch_records() == blocked
+    observed = "other-daemon"
+    assert client.local_latch_records() is None
+
+
+def test_remote_native_agents_receive_loose_when_both_latch_sources_are_down(quota_sweep, monkeypatch):
+    session, client, quota, events = quota_sweep
+    session.remote = True
+    client.verify_server = lambda: None
+    client.local_latch_records = lambda: None
+    client.agents[SECOND] = row(SECOND, "idle", provider="codex", model="gpt-6-luna")
+    client.agents[WORKER] = row(WORKER, "idle", provider="claude", model="claude-haiku-5-5")
+    quota["codex"]["remaining"] = 80
+    quota["claude"] = {"remaining": 80, "age_s": tell.router.STALE_SOFT + 1}
+
+    def unavailable():
+        raise tell.ade_coord.CoordinationError("BROKER_UNAVAILABLE")
+
+    monkeypatch.setattr(tell.pi_defaults, "fleet_latch_records", unavailable)
+    session.refresh()
+    session.deliver()
+    assert {event for event in events} == {("send", SECOND), ("send", WORKER)}
+    assert session.quota_checks[LEAD]["reason"] == "host-quota-latch-unverified"
+    assert session.quota_checks[SECOND]["reason"] == "healthy"
+    assert session.quota_checks[WORKER]["outcome"] == "quota not checked"
+    assert not session.quota_switches
+
+
+def test_empty_fable_account_is_exhausted_without_a_sublimit():
+    assert tell.quota_reason("claude", "claude-fable-5", {"claude": {"remaining": 0, "age_s": 1}},
+                             set()) == "exhausted"
+
+
+def test_idle_and_error_sweep_cannot_replay_a_cleared_cap(quota_sweep):
+    session, client, _, events = quota_sweep
+    past = (datetime.now(timezone.utc) - timedelta(seconds=2)).isoformat()
+    client.agents[LEAD].update(model=ANTHROPIC, lastError=SPEND_CAP, updatedAt=past)
+    client.agents[SECOND] = row(SECOND, "error", provider="pi", model=ANTHROPIC,
+                                lastError=SPEND_CAP, updatedAt=past)
+    tell.pi_defaults.update_block("anthropic", "billing")
+    tell.pi_defaults.update_block("anthropic", None)
+
+    session.refresh()
+    session.publish_visible_caps()
+    session.deliver()
+    assert events == [("send", LEAD)]
+    assert "anthropic" not in tell.router.pi_blocked_services()
+
+def test_remote_latch_sources_are_read_once_per_pass(quota_sweep, monkeypatch):
+    session, client, _, events = quota_sweep
+    session.remote = True
+    client.verify_server = lambda: None
+    reads = []
+
+    def fleet():
+        reads.append("fleet")
+        return 2, {"anthropic": {"reason": "invalid"}, "another-host-pool": {}}
+
+    def target():
+        reads.append("target")
+        return {}
+
+    monkeypatch.setattr(tell.pi_defaults, "fleet_latch_records", fleet)
+    client.local_latch_records = target
+    session.refresh()
+    session.publish_visible_caps()
+    session.deliver()
+    assert reads == ["target", "fleet"]
+    assert events == [("set", LEAD, CURSOR, "--require-idle"), ("get", LEAD, "--json"), ("send", LEAD)]
+    report = session.report("progress", 0, 0)
+    assert report["skipped_latch_rows"] == 1
+    assert report["unknown_latch_rows"] == 1
+    session.refresh()
+    assert session.host_latches() == {"anthropic"}
+    assert reads == ["target", "fleet", "fleet", "target"]
+
+
+def test_native_only_pass_skips_latch_io_even_with_a_closed_session(quota_sweep, monkeypatch):
+    session, client, quota, events = quota_sweep
+    session.remote = True
+    client.verify_server = lambda: None
+    client.agents[LEAD] = row(LEAD, "idle", provider="codex", model="gpt-6-luna")
+    client.agents[SECOND] = row(SECOND, "closed", provider="claude", model="claude-haiku-5-5")
+    quota["codex"]["remaining"] = 80
+
+    def unexpected():
+        pytest.fail("native-only pass read Pi latches")
+
+    monkeypatch.setattr(tell.pi_defaults, "fleet_latch_records", unexpected)
+    client.local_latch_records = unexpected
+    session.refresh()
+    session.publish_visible_caps()
+    session.deliver()
+    assert events == [("send", LEAD)]
+
+
+def test_parallel_local_latch_blocks_an_unswitched_pi_send(quota_sweep, monkeypatch):
+    session, client, _, events = quota_sweep
+    client.agents[LEAD]["model"] = CURSOR
+    session.refresh()
+    original_prepare = session.quota_prepare
+    original_check = session._final_eligibility_check
+    after_prepare = False
+
+    def prepare(*args, **kwargs):
+        nonlocal after_prepare
+        result = original_prepare(*args, **kwargs)
+        after_prepare = True
+        return result
+
+    def latch_during_final_check(*args, **kwargs):
+        nonlocal after_prepare
+        if after_prepare:
+            tell.pi_defaults.update_block("cursor", "billing")
+            after_prepare = False
+        return original_check(*args, **kwargs)
+
+    monkeypatch.setattr(session, "quota_prepare", prepare)
+    monkeypatch.setattr(session, "_final_eligibility_check", latch_during_final_check)
+    session.deliver()
+    assert session.quota_checks[LEAD]["reason"] == "healthy"
+    assert events == []
+    assert session.skipped[LEAD]["reason"] == "model or latch eligibility changed before send"
+
+
+def test_transfer_plan_manifest_documents_native_provider_limits(monkeypatch, tmp_path):
+    """Runner parity #1839 follow-up: the manifest names which providers have native
+    snapshot coverage, so controllers route grok/cursor seats around it knowingly."""
+    source_paths = [tmp_path / "source-lead"]
+    source_paths[0].mkdir()
+    src = [window(1, source_paths[0], "LEAD repo")]
+    lead = transfer_agent(2, src[0], labels={"ade.box": "LEAD", "ade.repo": "repo"})
+    monkeypatch.setattr(tell.Transcripts, "size", lambda *args: 0)
+    nats_config(tmp_path, monkeypatch, [LEAD])
+    records(tmp_path, "source", lead)
+    manifest = tell.transfer_plan(plan_args(tmp_path, "--lead", LEAD),
+                                  TransferDaemon("source", src, [lead]))
+    limits = manifest["native_transfer_limits"]
+    assert limits["native_providers"] == ["claude", "codex"]
+    assert "cross_host_handoff_required" in limits["note"]

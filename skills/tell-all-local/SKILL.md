@@ -128,13 +128,28 @@ the successful JSON through an authenticated channel. Within 15 minutes, run
 0 before opening a destination import. `transfer-rebind --apply` independently
 rechecks parity before updating labels, pins or orientation messages.
 Repeat `--lead` for multiple chains. Use repeatable `--repo` or `--all` to plan
-a wider set. Use the server ID from `paseo host ls --json`. The manifest
-contains workspace paths, titles and session IDs. Carry this private file to
-the destination over an authenticated channel.
+a wider set. To narrow a mixed workspace roster, pass `--agents ID[,ID...]`
+(repeatable; accepts full UUIDs or unique prefixes of at least 8 hex characters
+resolved across the full source host roster, either standalone or combined with
+`--lead`, `--repo`, or `--all`) and/or `--live-only` (skips archived, closed,
+and `ade.retired=1` rows). Destination parity requirements
+(`destination_parity.providers`) are derived from the selected set only, and
+the manifest records every dropped row in `excluded` as `{agent_id, reason}` so
+nothing is omitted silently. Because the copy unit is still the workspace,
+workspace-level safety blockers (`active_agents_require_quiesce`,
+`daemon_agent_missing_disk_record`) still inspect the full workspace roster
+(including excluded running siblings), and active NATS coordination roles held
+by excluded members stay in `excluded_coordination_roles` and block
+`eligible_for_native_set`. An `--agents` ID that is too short, absent from the
+roster, or ambiguous across the source host fails closed (non-zero exit, clear
+error, zero mutations). Use the server ID from `paseo host ls --json`. The
+manifest contains workspace paths, titles and session IDs. Carry this private
+file to the destination over an authenticated channel.
 
 The plan follows reporting labels and parent IDs, completed lead successions,
-NATS assignments and role claims, and the registered workspace boxes. The
-transfer unit is the entire workspace, including archived agents. Review each
+NATS assignments and role claims, and the registered workspace boxes. By
+default the transfer unit is the entire workspace, including archived agents;
+use `--agents` and/or `--live-only` when planning a subset of seats. Review each
 row's `blockers`. Exit `2` means at least one workspace needs remediation or
 handoff. After draining active agents, regenerate the manifest. Unsupported
 providers, absent or invalid native session IDs and missing transcripts require

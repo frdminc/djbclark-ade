@@ -36,8 +36,12 @@ commit hash, not a PR number and never text an agent types by hand. Format:
 character up to 35, two up to 1295, three characters from 1296 (`100`) on.
 
 1. **Every** post to the operator ends with its own last line
-   `Ref: <BOT>-<id>`, including one-line answers, questions, decisions and
-   acknowledgements that end a turn. Exceptions: a tapback/emoji-only post; a
+   `Ref: <BOT>-<id> YYYY-MM-DD_HH:MM:SS`, including one-line answers, questions, decisions and
+   acknowledgements that end a turn. The timestamp is US/New York, 24-hour, with an underscore
+   between the date and the time (`2026-12-22_08:33:07`). A line without the timestamp still validates.
+   The stamp is presentation only: reuse detection, the reservation slot and `ref lookup` compare the
+   issued identity `<BOT>-<id>`, so the stamped and bare spellings are the same Ref.
+   Exceptions: a tapback/emoji-only post; a
    short progress note under 200 chars with no question/decision when a later
    post in the same turn carries a Ref; and **Herald plugin summarizer helpers**
    (operator directive 2026-11-28: Paseo agents whose verified local record

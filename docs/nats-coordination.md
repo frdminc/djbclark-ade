@@ -215,6 +215,22 @@ New `bin/ade-coord` commands for dynamic enrollment and lead inbox handling:
   `message_id` for exact lookup. Omitting it preserves the original assignment
   lookup, so later rounds always pass their explicit ID.
 
+  **One-step round-N re-task helper (`2026-12-21`, issue #1836):** prefer
+  `bin/ade-revive retask <worker-uuid> --report <report-path> --prompt-file <prompt-file> [--round N] [--role <lead-role>] [--dry-run] [--json]`
+  instead of running those steps by hand. It validates ownership/succession
+  (reviving the worker first if archived), pre-checks no-clobber destinations,
+  runs `bin/ade-coord role assign-worker` with `"new_round": true` and reads
+  `record.message_id`, rotates existing `<report>`, `<report>.done` and
+  `<report>.done.ack` to `.round<N-1>` with atomic no-clobber moves, writes a
+  fresh `STATUS: working` stub at `<report>`, and sends the prompt file via
+  queued `paseo send --json --no-wait --behavior queue` with `--msg-id <new-id>`
+  appended. If a worker's `bin/completion-notice --send` still hits
+  `PRODUCER_ASSIGNMENT_REQUIRED` (for example, after a manual re-task that
+  skipped `new_round`), it logs the fallback to stderr and falls back to a
+  queued `paseo send` carrying the same two-line `done:` message and message ID
+  (reporting `"route": "paseo-fallback"` in JSON; never for `main` or
+  `team-lead`; every other broker error keeps exit 4).
+
 - `role bind-resources` / `claim bind` and `claim get`: atomically binds/revokes claim resources on active roles (`ade_claims new --bind-role` creates the claim before binding and rolls back on failure; `ade_claims reconcile-binding` performs the network bind outside `_claims_lock()`).
 - `alias get` / `alias bind`: queries or binds an agent-to-role alias on an active role.
 - `inbox pull` and `inbox ack`: validates per-message worker assignment before issuing `ADE-inbox-recorded`, skips/quarantines unassigned messages and poison reports with unsafe or non-string `payload.sender` values (redacting unsafe senders to `null` in `quarantined[].sender`; quarantined reports remain disposable with `inbox ack` `disposition: "rejected"`), and records `processed` receipts on ack.
@@ -461,6 +477,50 @@ fails closed with `UNKNOWN_COORDINATION_OUTCOME`). This keeps `archived_send_gat
 lookups working from a checkout with no `node_modules`; any lookup failure still refuses ("enrolled authority
 unavailable; no local fallback").
 
+### Installing the runtime bundle and recovering missing daemon dependencies (2026-12-20)
+
+Unlike the Python CLI helper (`ade_coord.runtime_root()`), the Paseo plugin (`plugins/ade-coord/server/runtime-paths.mjs`)
+derives its runtime root solely from `~/.paseo/config.json` -> `plugins["ade-coord"].path` (resolving two levels up
+from `plugins/ade-coord`) and spawns `<root>/lib/ade-coord/daemon.js` directly with no fallback to another tree.
+Node resolves `@nats-io/*` from `<root>/lib/ade-coord/node_modules`.
+
+On an enrolled host, the intended plugin path is `~/.local/share/djbclark-ade/coord/current/plugins/ade-coord`,
+populated by `bin/ade-coord-install` from the CI-built `ade-coord-runtime` artifact (`.github/workflows/nats-runtime.yml`).
+`bin/ade-paseo-plugins` switches `ade-coord` from `config/paseo-plugins.toml`'s fallback
+`~/src/djbclark-ade/plugins/ade-coord` to `~/.local/share/djbclark-ade/coord/current/plugins/ade-coord` only when
+that installed directory already exists on disk. If `ade-coord` points at a source checkout without
+`lib/ade-coord/node_modules` (or an incomplete runtime directory), `CoordDaemon` exits immediately with
+`ERR_MODULE_NOT_FOUND`, `plugins/ade-coord` logs one remediation line (`paseo plugin logs ade-coord`),
+`coord.sock` is never created, and `ade-fleet doctor` reports `fleet.coord_deps_missing.<host>`. If `ade-coord`
+points at the canonical checkout with `lib/ade-coord/node_modules` installed there (which `.gitignore` hides
+from `fleet.checkout_dirty.<host>`), `ade-fleet doctor` reports `fleet.coord_runtime_from_checkout.<host>`.
+
+To recover a host whose coord daemon lacks dependencies (**do not** run `npm install` in `~/src/djbclark-ade`):
+
+1. Download `ade-coord-runtime.tar.gz` and `ade-coord-runtime.sha256` from the latest green
+   `NATS runtime distribution` (`nats-runtime.yml`) run on `master`:
+   ```sh
+   gh run download <run-id> --name ade-coord-runtime --dir /tmp/ade-coord-runtime
+   ```
+2. Install the verified archive atomically into `~/.local/share/djbclark-ade/coord`:
+   ```sh
+   sha="$(awk '{print $1}' /tmp/ade-coord-runtime/ade-coord-runtime.sha256)"
+   ~/src/djbclark-ade/bin/ade-coord-install /tmp/ade-coord-runtime/ade-coord-runtime.tar.gz --sha256 "$sha"
+   ```
+   Confirm the JSON output reports `"ok": true` and `~/.local/share/djbclark-ade/coord/current/lib/ade-coord/node_modules` exists.
+3. Point Paseo at `~/.local/share/djbclark-ade/coord/current/plugins/ade-coord` (dry-run first, then reconcile with operator approval):
+   ```sh
+   ~/src/djbclark-ade/bin/ade-paseo-plugins reconcile --manifest ~/src/djbclark-ade/config/paseo-plugins.toml --dry-run --json
+   ~/src/djbclark-ade/bin/ade-paseo-plugins reconcile --manifest ~/src/djbclark-ade/config/paseo-plugins.toml --json
+   ```
+   Reload `ade-coord` (`paseo plugin reload ade-coord`, or restart the Paseo daemon if reconcile reports `restart_required`).
+4. If an earlier workaround ran `npm install` inside `~/src/djbclark-ade/lib/ade-coord`, remove
+   `~/src/djbclark-ade/lib/ade-coord/node_modules` and `~/src/djbclark-ade/lib/ade-coord/package-lock.json`
+   after Paseo is running from `coord/current`, so `~/src/djbclark-ade` and deploy-scope fingerprinting
+   (`bin/ade_local_plugins.py`) stay clean.
+5. Verify with `ade-fleet doctor` that `fleet.coord_deps_missing.<host>`, `fleet.coord_sock_absent.<host>`,
+   and `fleet.nats_unreachable.<host>` are clear.
+
 Managed launch recovery is explicit: `job inspect` takes `{job_id}`; `job reconcile`
 adds independent `evidence` proving no launch/child; `job bind` adds observed `pid`
 and endpoint `evidence`; `job complete` adds `result` and verifies the recorded
@@ -632,9 +692,9 @@ compatibility bound, not a software version pin or permission to upgrade/restart
 
 ## Disjoint fleet streams and daemon-only runtime IPC (`ade.fleet.v1.*`)
 
-Fleet health beacons, manual interactive-host state, and the shared frontier reservation
-ledger live on two dedicated streams under the disjoint `ade.fleet.v1.*` namespace so they
-never enter `ADE_COORD_V1` (`ade.v1.>`):
+Fleet health beacons, interactive-host state, frontier reservations, and confirmed
+quota latches use dedicated streams in the `ade.fleet.v1.*` namespace. The core
+coordination stream `ADE_COORD_V1` covers `ade.v1.>`.
 
 - `ADE_FLEET_HEALTH_V1`: subjects `ade.fleet.v1.health.>`, `retention: "limits"`, `discard: "old"`,
   `max_msgs_per_subject: 1`, `max_age: 5m`, `max_bytes: 4 MiB` (beacons capped at `32 KiB`).
@@ -643,16 +703,26 @@ never enter `ADE_COORD_V1` (`ade.v1.>`):
   `max_bytes: 4 MiB` (each state payload capped at `24 KiB`, so `2 * 64 * 24 KiB = 3 MiB < 4 MiB`
   and one key's history can never evict another key's latest record).
 
+- `ADE_FLEET_QUOTA_V1` stores `ade.fleet.v1.quota.latches` with limits
+  retention, eight revisions, a 4 MiB limit, and no stream TTL. Each revision
+  holds schema version 1 and a `blocked` map keyed by Pi pool or account
+  namespace. The map contains the failure class, observation time, and
+  optional UTC expiry. It carries no transcripts or error text. The existing
+  `fleet state get` and `fleet state cas` commands read and merge the map using
+  the key `quota.latches`. Provision the new stream with the existing explicit
+  `broker provision-fleet` command during rollout. It leaves the subjects of
+  existing streams as configured.
+
 Commands (`bin/ade-coord` accepts two-word admin commands and three-word fleet runtime commands):
 
 | Command | Transport | Request JSON | Result / Failure Contract |
 | --- | --- | --- | --- |
 | `broker provision-fleet` | Direct audited CLI only (refused on `coord.sock`) | `{"confirm": "ADE_FLEET_V1"}` | Creates missing fleet streams or validates existing specs (`{"streams": [...], "implicit": false}`). Rejects any other `confirm` with `INVALID`. |
-| `fleet doctor` | `coord.sock` or audited CLI (read-only) | `{}` | Validates both streams and rejects unsafe routing/mirrors (`{"streams": [...]}` or `FLEET_NOT_PROVISIONED` / `UNSUPPORTED`). |
+| `fleet doctor` | `coord.sock` or audited CLI (read-only) | `{}` | Validates the fleet streams and rejects unsafe routing/mirrors (`{"streams": [...]}` or `FLEET_NOT_PROVISIONED` / `UNSUPPORTED`). |
 | `fleet health publish` | Persistent `coord.sock` only (never spawns `sudo-secretspec`) | `{"host": "<host>", "beacon": {...}, "generation": N}` | Publishes to `ade.fleet.v1.health.<host>` and updates `fleet_beacons.json` (`0600`); returns `{"ok": true, "host", "seq"}`. |
 | `fleet health list` | Persistent `coord.sock` only | `{"generation": N}` | Reads latest per-host beacons, updates `fleet_beacons.json` (`0600`), and returns `{"beacons": {...}, "updated_at"}`. |
-| `fleet state get` | Persistent `coord.sock` only | `{"key": "interactive"\|"frontier.ledger", "generation": N}` | Reads authoritative latest record via `last_by_subj`, updates `fleet_interactive_cache.json` (`0600`) for `interactive`, and returns `{"key", "seq", "record"}` (`seq: 0, record: null` if absent). |
-| `fleet state cas` | Persistent `coord.sock` only | `{"key": "interactive"\|"frontier.ledger", "expected_seq": N, "record": {...}, "generation": N}` | Publishes with JetStream `expect.lastSubjectSequence`; returns `{"key", "seq", "record"}` on success or rejects with `CAS_CONFLICT` carrying `current: {"seq", "record"}`. |
+| `fleet state get` | Persistent `coord.sock` only | `{"key": "interactive"\|"frontier.ledger"\|"quota.latches", "generation": N}` | Reads authoritative latest record via `last_by_subj`, updates `fleet_interactive_cache.json` (`0600`) for `interactive`, and returns `{"key", "seq", "record"}` (`seq: 0, record: null` if absent). |
+| `fleet state cas` | Persistent `coord.sock` only | `{"key": "interactive"\|"frontier.ledger"\|"quota.latches", "expected_seq": N, "record": {...}, "generation": N}` | Publishes with JetStream `expect.lastSubjectSequence`; returns `{"key", "seq", "record"}` on success or rejects with `CAS_CONFLICT` carrying `current: {"seq", "record"}`. |
 
 All fleet runtime commands validate `generation` without loading the role registry, reject
 credential-shaped keys/values, and fail closed with `DAEMON_UNAVAILABLE` / `BROKER_UNAVAILABLE`

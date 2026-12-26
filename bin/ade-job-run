@@ -16,17 +16,25 @@ reconcile proves the lock identity from the LOADED job's `launchctl print` argum
 prints the protocol version (`v1`): reconcile asks the loaded wrapper for it before it trusts the lock.
 
 If the lock cannot be taken for any other reason (no state directory, a replaced lock file) the command is NOT run and
-the exit status is 75: running unlocked would let reconcile unload it mid-run. The command is exec'd, so signals,
-exit status and launchd's process accounting are the command's own.
+the exit status is 75: running unlocked would let reconcile unload it mid-run. Importing ade_sched is the same
+class of failure: exit 75, never Python's exit 1, because a findings job treats exit 1 as success. The command is
+exec'd, so signals, exit status and launchd's process accounting are the command's own.
 """
 import os
 import sys
 from pathlib import Path
 
-sys.path[:0] = [d for d in (os.path.dirname(os.path.realpath(__file__)),) if d not in sys.path]   # python3 -I has no script dir
-import ade_sched  # noqa: E402
-
 EX_TEMPFAIL = 75
+
+sys.path[:0] = [d for d in (os.path.dirname(os.path.realpath(__file__)),) if d not in sys.path]   # python3 -I has no script dir
+try:
+    import ade_sched  # noqa: E402
+except Exception as exc:  # noqa: BLE001 - exit 1 would look like findings under SuccessExitStatus
+    _text = " ".join(str(exc).split())
+    if len(_text) > 200:
+        _text = _text[:197] + "..."
+    print(f"ade-job-run: runtime error: {type(exc).__name__}: {_text}", file=sys.stderr)
+    raise SystemExit(EX_TEMPFAIL) from None
 
 
 def main(argv: list[str]) -> int:

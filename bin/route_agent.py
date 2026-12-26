@@ -232,6 +232,14 @@ class Service:
     # kind -> "<model> [--effort LEVEL]" to pass to the launcher (`paseo run`; acp-dispatch, which took it, was deleted 2026-11-14).
     # Ids as `paseo provider models <agent> --json` lists them (`route_agent.py services --check-models`).
     models: dict[str, str] = field(default_factory=dict)
+    # Optional fallback Paseo provider + per-kind models used only when the primary native provider
+    # (`agent`) is not available in `paseo provider ls` and `fallback_agent` is available (2026-12-21:
+    # Cursor prefers native `cursor/*` and falls back to `pi/cursor/*` with a dispatch warning).
+    fallback_agent: str = ""
+    fallback_models: dict[str, str] = field(default_factory=dict)
+    # Explicit opt-in for Pi `ade/auto` (`bin/pi_defaults.py`) to select this service via its
+    # `fallback_agent = "pi"` path (keeps `cursor-auto` out of `ade/auto` while `cursor` Composer 2.5 stays eligible).
+    pi_auto_fallback: bool = False
     # A reserve pool's hard floor: never route to it with less than this much
     # of its binding window left, whatever `min_headroom` says (none now;
     # copilot was one, grok was one until 2026-10-18).
@@ -567,6 +575,8 @@ def _service_from_entry(entry: dict[str, Any]) -> Service:
     kwargs["fallback_kinds"] = tuple(str(k) for k in kwargs.get("fallback_kinds") or ())
     if "models" in kwargs and kwargs["models"] is not None:
         kwargs["models"] = {str(k): str(v) for k, v in kwargs["models"].items()}
+    if "fallback_models" in kwargs and kwargs["fallback_models"] is not None:
+        kwargs["fallback_models"] = {str(k): str(v) for k, v in kwargs["fallback_models"].items()}
     return Service(**kwargs)
 
 
@@ -714,7 +724,10 @@ def policy_public() -> dict[str, Any]:
             "access": s.access, "hermes_only": s.hermes_only,
             "burn_first": s.burn_first,
             "pool": list(s.pool) if s.pool else None, "pool_family": s.pool_family,
-            "agent": s.agent, "models": dict(s.models), "reserve_floor": s.reserve_floor,
+            "agent": s.agent, "models": dict(s.models),
+            "fallback_agent": s.fallback_agent, "fallback_models": dict(s.fallback_models),
+            "pi_auto_fallback": s.pi_auto_fallback,
+            "reserve_floor": s.reserve_floor,
             "grant_days": s.grant_days, "ready_probe": s.ready_probe,
             "shares_pool": s.shares_pool, "plenty_kinds": list(s.plenty_kinds),
             "fallback_after": list(s.fallback_after), "window": s.window,
@@ -797,7 +810,8 @@ def policy_markdown() -> str:
     lines += ["", "## Pools", "", "| service | Paseo provider (agent) | billing | note |", "|---|---|---|---|"]
     for s in SERVICES:
         agent = "`cursor-cloud launch` (not a Paseo provider)" if s.acp_agent == "cursor-cloud" else (
-            "none (API pool)" if s.access == "api" else s.acp_agent)
+            "none (API pool)" if s.access == "api" else (
+                f"{s.acp_agent} (fallback: {s.fallback_agent})" if s.fallback_agent else s.acp_agent))
         state = " (retired)" if s.retired else ""
         lines.append(f"| {s.name}{state} | {agent} | {s.billing} | {s.note.replace('|', '/')} |")
     lines += ["", "## Gates and caps", ""]
@@ -854,6 +868,8 @@ reload_policy()
 
 def pool_service(provider: str, family: str | None) -> str | None:
     """Match an explicit quota family; never credit an unrelated provider window."""
+    if (provider, family) in {("pi", "codex_api"), ("openai", "openai_api"), ("codex", "codex_api")}:
+        return "pi"  # measured OpenAI API credits, never a dispatch service
     for svc in SERVICES:
         if svc.pool == (provider, family):
             return svc.name
@@ -898,6 +914,8 @@ def reported_pool_family(provider: str, row: dict[str, Any], parent: dict[str, A
             return None
         source = parent
     pool_id, vendor = source.get("pool_id"), source.get("vendor")
+    if pool_id == "openai:openai_api" and vendor == "openai" and family in (None, "openai_api"):
+        return "codex_api"
     if pool_id == "openai:codex":
         return "default" if vendor == "openai" and family in (None, "default") else None
     if family == "default" and pool_id is not None:
@@ -911,8 +929,77 @@ def pi_block_state_path() -> Path:
                 "~/.local/state/ade/pi-defaults/blocks.json").expanduser()
 
 
+def pi_account_providers() -> dict[str, tuple[str, str]]:
+    """Physical Pi namespace to (router service, measured account)."""
+    return {namespace: (service, account)
+            for service, accounts in ((POLICY.get("routing") or {}).get("account_providers") or {}).items()
+            if service in PI_ACCOUNT_POOLS
+            for account, namespace in accounts.items()}
+
+
+def pi_acceptance_pool(svc: Service) -> str:
+    """Acceptance-file pool key (`config/pi-pool-acceptance.toml`) governing `svc` when it routes via Pi."""
+    if svc.acp_agent == "pi":
+        return svc.name
+    return svc.pool[0] if svc.pool else svc.name
+
+
+def effective_transport(
+    svc: Service, *, kind: str | None = None, prefer_fallback: bool = False,
+) -> tuple[str, dict[str, str], str]:
+    """Resolve `(agent, models, fallback_warning)` for `svc` from live `paseo provider ls` availability.
+
+    Prefers the primary native provider (`svc.acp_agent`, `svc.models`). Falls back to
+    `svc.fallback_agent` / `svc.fallback_models` only when `prefer_fallback` is True (e.g.
+    `pi_defaults.choose` inside an existing Pi session) or when `svc.acp_agent` is unavailable in
+    `paseo_providers()` and `svc.fallback_agent` is available (returning a dispatch warning).
+    """
+    if not svc.fallback_agent:
+        return svc.acp_agent, svc.models, ""
+    fb_models = svc.fallback_models or svc.models
+    if prefer_fallback:
+        if svc.fallback_agent == "pi" and not svc.pi_auto_fallback:
+            return svc.acp_agent, svc.models, ""
+        return svc.fallback_agent, fb_models, ""
+    avail = paseo_providers()
+    if svc.acp_agent in avail:
+        return svc.acp_agent, svc.models, ""
+    if svc.fallback_agent in avail:
+        status_detail = ""
+        for row in paseo_provider_rows():
+            if row.get("provider") == svc.acp_agent:
+                st = row.get("status")
+                en = row.get("enabled")
+                if en and en != "Enabled":
+                    status_detail = f" ({st}, {en.lower()})" if st else f" ({en.lower()})"
+                elif st:
+                    status_detail = f" (status: {st})"
+                break
+        spec = fb_models.get(kind, "").split()[0] if kind else ""
+        target = f"{svc.fallback_agent}/{spec}" if spec else svc.fallback_agent
+        warning = (
+            f"native {svc.acp_agent} provider is unavailable{status_detail}; "
+            f"falling back to {target}"
+        )
+        return svc.fallback_agent, fb_models, warning
+    return svc.acp_agent, svc.models, ""
+
+
+def pi_latch_keys() -> set[str]:
+    return ({pi_acceptance_pool(s) for s in SERVICES if s.acp_agent == "pi" or s.fallback_agent == "pi"}
+            | set(pi_account_providers()) | {"pi"})
+
+
+def pi_latch_active(record: dict[str, Any]) -> bool:
+    try:
+        until = datetime.fromisoformat(record["until"])
+        return until > datetime.now(UTC)
+    except (KeyError, TypeError, ValueError):
+        return True  # indefinite legacy latch or unusable expiry
+
+
 def pi_blocked_services() -> set[str]:
-    pi_services = {s.name for s in SERVICES if s.acp_agent == "pi"}
+    pi_services = pi_latch_keys()
     try:
         data = json.loads(pi_block_state_path().read_text())
     except FileNotFoundError:
@@ -920,12 +1007,12 @@ def pi_blocked_services() -> set[str]:
     except (OSError, ValueError):
         return pi_services
     if (not isinstance(data, dict) or data.get("schema_version") != 1
-            or not isinstance(data.get("blocked"), dict)
-            or any(not isinstance(k, str) or not isinstance(v, dict)
-                   or v.get("reason") not in ("quota", "billing")
-                   for k, v in data["blocked"].items())):
+            or not isinstance(data.get("blocked"), dict)):
         return pi_services
-    return set(data["blocked"])
+    return {key for key, record in data["blocked"].items()
+            if key in pi_services and (not isinstance(record, dict)
+                                       or record.get("reason") not in ("quota", "billing")
+                                       or pi_latch_active(record))}
 
 
 def pi_acceptance_path() -> Path:
@@ -1035,12 +1122,13 @@ def role_allowed_pools(role: str | None, path: Path | None = None) -> set[str] |
 
 
 def pi_unaccepted_services(path: Path | None = None, *, role: str | None = None) -> set[str]:
-    """Routing Pi services (`agent = "pi"`) not accepted for automatic routing (globally, or for `role` via `accepted_for_roles`).
+    """Routing Pi services (`agent = "pi"` or `fallback_agent = "pi"`) not accepted for automatic routing
+    (globally, or for `role` via `accepted_for_roles`).
 
     Fail closed: an unreadable or malformed acceptance file leaves every Pi service unaccepted.
     """
-    pi = {s.name for s in SERVICES
-          if s.acp_agent == "pi" and not s.retired and not is_never_routed(s.name)}
+    pi = {pi_acceptance_pool(s) for s in SERVICES
+          if (s.acp_agent == "pi" or s.fallback_agent == "pi") and not s.retired and not is_never_routed(s.name)}
     try:
         rows = load_pi_acceptance(path)
     except (OSError, ValueError, UnicodeDecodeError, tomllib.TOMLDecodeError):
@@ -1071,7 +1159,8 @@ def is_never_routed(name: str) -> bool:
 def candidate_block(svc: Service, quota: dict[str, Any] | None, scope_repo: str | None, *,
                     pi_unaccepted: set[str] | frozenset[str] | None = None,
                     role: str | None = None,
-                    role_allowed: set[str] | frozenset[str] | None = None) -> str | None:
+                    role_allowed: set[str] | frozenset[str] | None = None,
+                    prefer_fallback: bool = False) -> str | None:
     """Why `svc` may not be handed a slice working in repo `scope_repo` whatever its quota (None when it may), the one predicate
     `route` applies to every candidate, curated or discovered:
 
@@ -1112,16 +1201,20 @@ def candidate_block(svc: Service, quota: dict[str, Any] | None, scope_repo: str 
     if _is_named_claude_profile(svc.acp_agent):
         if reason := _named_claude_block(svc, (quota or {}).get(svc.name) or {}):
             return reason
-    if svc.acp_agent == "pi":
+    eff_agent, eff_models, _ = effective_transport(svc, prefer_fallback=prefer_fallback)
+    if eff_agent == "pi":
         try:
             namespaces = {token.partition("/")[0].lower()
-                          for spec in svc.models.values() for token in shlex.split(spec)[:1]}
+                          for spec in eff_models.values() for token in shlex.split(spec)[:1]}
         except ValueError:
             return f"{svc.name}: malformed Pi model profile"
         if namespaces & OPERATOR_GATED:
             return f"{svc.name}: operator-gated Pi model profile (manual only)"
+        excluded_ns = namespaces & set(PI_EXCLUDED_NAMESPACES)
+        if excluded_ns:
+            return f"{svc.name}: excluded Pi namespace ({', '.join(sorted(excluded_ns))}); use native Paseo provider"
         off = pi_unaccepted_services(role=role) if pi_unaccepted is None else pi_unaccepted
-        if svc.name in off:
+        if pi_acceptance_pool(svc) in off:
             return f"{svc.name}: Pi pool not accepted for automatic routing (config/pi-pool-acceptance.toml)"
         if reason := (quota or {}).get(svc.name, {}).get("pi_account_block"):
             return f"{svc.name}: {reason}"
@@ -2204,7 +2297,8 @@ def _pi_models(paseo_ids: list[str] | None) -> list[str] | None:
             + [m for m in pi_ids if m.partition("/")[0] in refreshed])
 
 
-PI_EXCLUDED_NAMESPACES = ("antigravity",)   # operator 2026-11-21: no antigravity/* model through Pi; Paseo's native provider only
+# operator 2026-11-21: no antigravity/* model through Pi; operator 2026-12-21: no xai-oauth/* (pi Grok) through Pi; use native Paseo providers
+PI_EXCLUDED_NAMESPACES = ("antigravity", "xai-oauth")
 
 
 def pi_excluded(model: str) -> bool:
@@ -2504,6 +2598,27 @@ def _fold_paseo(providers: dict[str, Any], paseo: dict[str, Any]) -> None:
         _merge_pool(providers, key, entry)
         _tighten_pi_accounts(providers[key], entry)
         QuotaSource.pools[key] = f"{QuotaSource.pools.get(key) or QuotaSource.kind}+paseo"
+
+
+def _apply_unavailable_quota(providers: dict[str, Any], unavailable: Any, age: float) -> None:
+    """Retain explicitly exhausted readings omitted from aiuse's available list."""
+    if not isinstance(unavailable, list):
+        return
+    for row in unavailable:
+        if not isinstance(row, dict) or _pct(row.get("headroom_percent")) != 0:
+            continue
+        row_age = _clean_age(row.get("age_seconds")) if "age_seconds" in row else age
+        if (row_age is None or row_age > STALE_SOFT or row.get("reading_expired") is True
+                or _reset_passed(row.get("available_at"))):
+            continue
+        provider, account = row.get("provider"), row.get("account")
+        if (row.get("pool_id") == "openai:openai_api" and row.get("pool_family") == "openai_api"
+                and provider in ("codex", "pi", "openai") and row.get("vendor") in (None, "openai")):
+            providers["pi"] = dict(providers.get("pi") or {}, remaining=0.0, age_s=row_age)
+        elif provider in PI_ACCOUNT_POOLS.values() and isinstance(account, str) and account:
+            pool = providers.setdefault(provider, {})
+            readings = pool.setdefault("pi_account_readings", {})
+            readings[account] = dict(readings.get(account) or {}, remaining=0.0, age_s=row_age)
 
 
 def _apply_excluded(providers: dict[str, Any], excluded: Any) -> None:
@@ -3063,6 +3178,7 @@ def load_snapshot(bypass_memo: bool = False) -> tuple[dict[str, Any], float | No
                                               absent_from_available=True)
             providers.update(fresh)
             if p_age is not None and p_age <= STALE_SOFT:
+                _apply_unavailable_quota(providers, payload.get("unavailable"), p_age)
                 excluded = payload.get("excluded")
                 if isinstance(excluded, list):
                     ordinary, named = _partition_claude_accounts(excluded, active, profiles)
@@ -3232,7 +3348,8 @@ def omp_anthropic_ready() -> bool:
 
 
 READY_PROBES = {"omp-anthropic": omp_anthropic_ready,
-                "pi": lambda: "pi" in paseo_providers()}
+                "pi": lambda: "pi" in paseo_providers(),
+                "cursor-or-pi": lambda: bool({"cursor", "pi"} & paseo_providers())}
 
 
 def service_ready(svc: Service) -> bool:
@@ -3255,7 +3372,7 @@ def discover(quota: dict[str, Any] | None = None) -> list[Service]:
         canonical = ALIASES.get(name, name)
         if canonical in services or canonical in known_clis:
             continue                                # same account, already profiled
-        if (name == "codexbar-query-errors" or name in NEVER_ROUTE
+        if (name in {"codexbar-query-errors", "openai:openai_api"} or name in NEVER_ROUTE
                 or is_never_routed(name) or is_never_routed(canonical) or _is_named_claude_profile(name)):
             continue
         services[name] = Service(
@@ -3915,14 +4032,20 @@ class Choice:
     fleet_defer: str = ""           # set by fleet placement when every host is over its load ceiling: why the launch must wait
 
     fleet_host_warning: str = ""
+    dispatch_agent: str = ""        # effective Paseo provider when falling back from service.acp_agent (e.g. cursor -> pi)
+    fallback_warning: str = ""      # warning emitted when native provider is unavailable and fallback_agent is used
+
+    @property
+    def effective_agent(self) -> str:
+        return self.dispatch_agent or self.service.acp_agent
 
     @property
     def dispatch_warnings(self) -> list[str]:
         """What the `dispatch` line still lacks before it places the worker correctly (stderr and `dispatch_warnings` in --json)."""
-        if self.service.acp_agent == "cursor-cloud":
+        if self.effective_agent == "cursor-cloud":
             return [self.fleet_host_warning] if self.fleet_host_warning else []  # a cloud agent: no Paseo workspace to place it in
         pl = self.placement
-        out = [self.fleet_host_warning] if self.fleet_host_warning else []
+        out = [w for w in (self.fleet_host_warning, self.fallback_warning) if w]
         if self.fleet_defer:
             out.append(f"DEFER, do not launch yet: {self.fleet_defer}; queue the slice and re-run plan when "
                        "`ade-fleet status` shows a host under its load ceiling")
@@ -3930,21 +4053,21 @@ class Choice:
         mid = words[0] if words else ""
         if _family.is_family(mid):
             out.append(f"model family {mid} did not resolve (catalog unreadable and no id in state): "
-                       f"replace it with an id from `paseo provider models {self.service.acp_agent}`")
+                       f"replace it with an id from `paseo provider models {self.effective_agent}`")
         elif mid:
             effort = _spec_effort(self.model)
             if effort:
-                _, thinking = family_catalog_info(self.service.acp_agent)
+                _, thinking = family_catalog_info(self.effective_agent)
                 warn = _family.check_effort(mid, effort, thinking)
                 if warn:
-                    out.append(f"{self.service.acp_agent}/{mid}: {warn}")
+                    out.append(f"{self.effective_agent}/{mid}: {warn}")
         if pl is None:
             return [*out, "bare `paseo run` template with no placement: launch through "
                     f"{WORKER_RUN} --lead <lead id> --slice <name> --cwd <window directory> -- <these arguments>, "
                     "or the worker lands in the caller's own workspace (`paseo run --cwd` is ignored, getpaseo/paseo#9699)"]
         if not self.model.split():
-            out.append(f"no model profile for {self.kind or 'this kind'} on {self.service.acp_agent}: replace the quoted "
-                       f"--provider placeholder with an id from `paseo provider models {self.service.acp_agent}`")
+            out.append(f"no model profile for {self.kind or 'this kind'} on {self.effective_agent}: replace the quoted "
+                       f"--provider placeholder with an id from `paseo provider models {self.effective_agent}`")
         if pl.lead and herdr_lead_spelling(pl.lead):
             own_pane = (os.environ.get("HERDR_PANE_ID") or "").strip()
             if HERDR_PANE_SHAPE.fullmatch(pl.lead) and pl.lead != own_pane:
@@ -4007,7 +4130,7 @@ class Choice:
 
     def _run_args(self, quote_template: bool = False) -> str | None:
         """The `paseo run` arguments (no leading `paseo run`, no brief); None for Cursor Cloud, which has no `paseo run`."""
-        agent = self.service.acp_agent
+        agent = self.effective_agent
         mode = DISPATCH_MODES.get(agent)
         mode_args = ["--mode", mode] if mode else []
         # DISPATCH_EXTRA retained for config compatibility; unused on the native path
@@ -4065,9 +4188,10 @@ def _bound_pi_account(svc: Service, kind: str, info: dict[str, Any], *,
     floor = max(min_headroom, scope.min_headroom if scope else 0)
     candidates = []
     shortfalls = []
+    blocked = pi_blocked_services()
     for account, reading in (info.get("pi_account_readings") or {}).items():
         provider = providers.get(account)
-        if not isinstance(provider, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", provider):
+        if not isinstance(provider, str) or provider in blocked or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", provider):
             continue
         if provider == PI_ACCOUNT_POOLS[svc.name] and account != "primary":
             continue
@@ -4106,30 +4230,36 @@ def _pi_routing_quota(services: list[Service], kind: str, quota: dict[str, Any],
     return out
 
 
-def suggest_model(svc: Service, kind: str, info: dict[str, Any]) -> str:
+def suggest_model(svc: Service, kind: str, info: dict[str, Any], *,
+                  agent: str | None = None, models: dict[str, str] | None = None) -> str:
     """The model/effort to pass for `kind` on `svc`, from its profile.
 
     A frontier slice is never handed a cheaper model (operator 2026-11-13: "If we are out of Fable use for a time period we
     should wait, not automatically degrade"): while claude's Fable sublimit is short `route` does not offer claude for
     `frontier` at all (`fable_short`), so this never substitutes Opus for Fable."""
-    model = svc.models.get(kind, "")
-    if svc.acp_agent == "pi" and svc.name in PI_ACCOUNT_POOLS:
+    eff_agent = svc.acp_agent if agent is None else agent
+    eff_models = svc.models if models is None else models
+    model = eff_models.get(kind, "")
+    if eff_agent == "pi" and svc.name in PI_ACCOUNT_POOLS:
         provider = info.get("pi_account_provider")
         model = provider + "/" + model.partition("/")[2] if provider and model else ""
     if svc.name == "opencode-go" and model:
         from go_model_policy import classification
         if classification(model.split()[0]) != "routine":
             raise ValueError("routine Go routing requires a classified routine model")
-    return resolve_spec(svc.acp_agent, model)[0]
+    return resolve_spec(eff_agent, model)[0]
 
 
-def model_note(svc: Service, kind: str) -> str:
+def model_note(svc: Service, kind: str, *,
+               agent: str | None = None, models: dict[str, str] | None = None) -> str:
     """One line when `kind`'s model on `svc` is a family: what it resolved to and from where (empty for a literal id)."""
-    res = resolve_spec(svc.acp_agent, svc.models.get(kind, ""))[1]
+    eff_agent = svc.acp_agent if agent is None else agent
+    eff_models = svc.models if models is None else models
+    res = resolve_spec(eff_agent, eff_models.get(kind, ""))[1]
     if res is None:
         return ""
     target = f"{res.model} --effort {res.thinking}" if res.thinking else res.model
-    return res.note or f"{res.family} -> {target} (newest in `paseo provider models {svc.acp_agent}`)"
+    return res.note or f"{res.family} -> {target} (newest in `paseo provider models {eff_agent}`)"
 
 
 def quality_best(kind: str, services: list[Service],
@@ -4792,7 +4922,8 @@ def route(kind: str, *, quota: dict[str, Any] | None = None,
           repo: str | None = None,
           avoid: frozenset[str] | set[str] = frozenset(), need_profile: bool = True,
           scope_repo: str | None = None, role: str | None = None,
-          account_pool: str | None = None, pi_models: set[str] | None = None) -> Choice | None:
+          account_pool: str | None = None, pi_models: set[str] | None = None,
+          prefer_fallback: bool = False) -> Choice | None:
     """Choose a service for `kind`, preferring idle paid capacity for bulk.
 
     A pool with no model profile for `kind` (`models[kind]`) is passed over (rt-bulk: its dispatch line would carry a
@@ -4822,7 +4953,7 @@ def route(kind: str, *, quota: dict[str, Any] | None = None,
     quota = _pi_routing_quota(services, kind, quota, min_headroom=min_headroom, repo=repo,
                               available_models=pi_models)
     role_allowed = role_allowed_pools(role)
-    barred = _barred(services, quota, scope_repo, role=role)
+    barred = _barred(services, quota, scope_repo, role=role, prefer_fallback=prefer_fallback)
     excluded = set(exclude) | shared_pool_peers(exclude_pools, _known_services(quota))
     keeper_blocked, capped = keeper_low_bid(kind, quota, services, role, account_pool)
     best = quality_best(kind, services, excluded | barred.keys() | keeper_blocked.keys(), quota,
@@ -4845,7 +4976,8 @@ def route(kind: str, *, quota: dict[str, Any] | None = None,
             continue
         if svc.name in keeper_blocked:
             continue
-        has_profile = bool(svc.models.get(kind))
+        eff_agent, eff_models, _ = effective_transport(svc, kind=kind, prefer_fallback=prefer_fallback)
+        has_profile = bool(eff_models.get(kind))
         profiled = profiled or has_profile     # counted before exclude/avoid: a full, held or disabled profiled pool still queues
         if svc.name in excluded or svc.name in avoid:
             continue
@@ -4853,7 +4985,9 @@ def route(kind: str, *, quota: dict[str, Any] | None = None,
             missing_profile = True
             skipped.append(f"{svc.name}: no model profile for {kind}")
             continue
-        if kind != "api-only" and not service_ready(svc):
+        ready_target = (replace(svc, ready_probe="pi")
+                        if prefer_fallback and eff_agent == "pi" and svc.ready_probe == "cursor-or-pi" else svc)
+        if kind != "api-only" and not service_ready(ready_target):
             continue                       # e.g. omp without a working Anthropic login
         if kind == "frontier" and frontier_floor_gates(svc, quota.get(svc.name) or {}):
             continue                       # Fable short: wait for its window, never hand a frontier slice to Opus (operator 2026-11-13)
@@ -4932,7 +5066,7 @@ def route(kind: str, *, quota: dict[str, Any] | None = None,
             return route(kind, quota=original_quota, min_headroom=min_headroom, exclude=exclude,
                          exclude_pools=exclude_pools, repo=repo, avoid=avoid,
                          need_profile=False, scope_repo=scope_repo, role=role, account_pool=account_pool,
-                         pi_models=pi_models)
+                         pi_models=pi_models, prefer_fallback=prefer_fallback)
         return None
     # A `fallback_after` pool sorts behind every candidate it sits behind, whatever the scores say: ordering is structural, not
     # a tie of rank + pressure + penalties (Codex review of PR 224, round 6). The pool must be in `scored`, i.e. take the kind now.
@@ -4965,18 +5099,25 @@ def route(kind: str, *, quota: dict[str, Any] | None = None,
                    "check the window first")
     if best.note:
         why.append(best.note)
+    eff_agent, eff_models, fb_warn = effective_transport(best, kind=kind, prefer_fallback=prefer_fallback)
     return Choice(best, remaining, best_score, "; ".join(why),
                   [s.name for _, s, _, _ in scored[1:4]],
-                  model=suggest_model(best, kind, quota.get(best.name) or {}),
-                  kind=kind, skipped=skipped, barred=barred_list, model_note=model_note(best, kind))
+                  model=suggest_model(best, kind, quota.get(best.name) or {}, agent=eff_agent, models=eff_models),
+                  kind=kind, skipped=skipped, barred=barred_list,
+                  model_note=model_note(best, kind, agent=eff_agent, models=eff_models),
+                  dispatch_agent="" if eff_agent == best.acp_agent else eff_agent,
+                  fallback_warning=fb_warn)
 
 
-def _barred(services: list[Service], quota: dict[str, Any], scope_repo: str | None, *, role: str | None = None) -> dict[str, str]:
+def _barred(services: list[Service], quota: dict[str, Any], scope_repo: str | None, *,
+            role: str | None = None, prefer_fallback: bool = False) -> dict[str, str]:
     """`{service name: why}` for every service `candidate_block` refuses a slice working in `scope_repo`."""
-    pi_off = pi_unaccepted_services(role=role) if any(s.acp_agent == "pi" for s in services) else set()
+    pi_off = (pi_unaccepted_services(role=role)
+              if any(s.acp_agent == "pi" or s.fallback_agent == "pi" for s in services) else set())
     r_allowed = role_allowed_pools(role) if role else None
     return {s.name: why for s in services
-            if (why := candidate_block(s, quota, scope_repo, pi_unaccepted=pi_off, role=role, role_allowed=r_allowed)) is not None}
+            if (why := candidate_block(s, quota, scope_repo, pi_unaccepted=pi_off, role=role,
+                                       role_allowed=r_allowed, prefer_fallback=prefer_fallback)) is not None}
 
 
 def barred_notes(kind: str, quota: dict[str, Any] | None, scope_repo: str | None, *,
@@ -5474,8 +5615,12 @@ def map_agent_to_provider(agent: str, model: str | None) -> tuple[str, str | Non
     """
     if agent == "pi":
         # Pi is a transport, not a billing pool. Never map every Pi model to OpenAI credits.
-        provider = (model or "").split("/", 1)[0].strip().lower()
+        provider, _, rest = (model or "").partition("/")
+        provider = provider.strip().lower()
+        submodel = (rest.strip().split()[0].lower() if rest.strip() else "")
         if provider == "cursor":
+            if submodel in ("auto", "default"):
+                return "cursor", "auto"
             return "cursor", "third_party"
         if provider == "clinepass" or provider.startswith("clinepass-"):
             return "clinepass", None
@@ -5961,7 +6106,7 @@ def _adjust_command(args: argparse.Namespace, parser: argparse.ArgumentParser,
             "enabled": cfg["enabled"], "snapshot_age_s": age, "fresh": result["fresh"],
             "held": result["held"], "events": result["events"], "dry_run": args.dry_run,
             "slices": [{"kind": k, "service": c.service.name if c else None,
-                        "agent": c.service.acp_agent if c else None,
+                        "agent": c.effective_agent if c else None,
                         "model": c.model if c else None,
                         "dispatch": c.dispatch if c else None,
                         "dispatch_warnings": c.dispatch_warnings if c else [],
@@ -6727,7 +6872,7 @@ def main(argv: list[str] | None = None) -> int:
                     effective_req_host = "local"
                 cands = [{
                     "service": c.service.name,
-                    "provider": c.service.acp_agent,
+                    "provider": c.effective_agent,
                     "model": c.model,
                     "rank": c.service.rank_for(k),
                 }]
@@ -6743,10 +6888,11 @@ def main(argv: list[str] | None = None) -> int:
                     if debit is None:
                         continue
                     alternative_debits[alt_svc.name] = debit
+                    alt_agent, alt_models, _ = effective_transport(alt_svc, kind=k)
                     cands.append({
                         "service": alt_svc.name,
-                        "provider": alt_svc.acp_agent,
-                        "model": suggest_model(alt_svc, k, debit["info"]),
+                        "provider": alt_agent,
+                        "model": suggest_model(alt_svc, k, debit["info"], agent=alt_agent, models=alt_models),
                         "rank": alt_svc.rank_for(k),
                     })
                 _cwd_raw = getattr(args, "cwd", None)
@@ -6788,9 +6934,12 @@ def main(argv: list[str] | None = None) -> int:
                     wave_quota.debits[i] = debit
                     alt_svc = debit["service"]
                     prev_svc = c.service.name
+                    alt_agent, alt_models, alt_fb_warn = effective_transport(alt_svc, kind=k)
                     c.service = alt_svc
+                    c.dispatch_agent = "" if alt_agent == alt_svc.acp_agent else alt_agent
+                    c.fallback_warning = alt_fb_warn
                     q_alt = debit["info"]
-                    c.model = suggest_model(alt_svc, k, q_alt or {})
+                    c.model = suggest_model(alt_svc, k, q_alt or {}, agent=alt_agent, models=alt_models)
                     c.model_note = ""
                     if isinstance(q_alt, dict) and isinstance(q_alt.get("remaining"), (int, float)):
                         c.remaining = float(q_alt["remaining"])
@@ -6814,7 +6963,7 @@ def main(argv: list[str] | None = None) -> int:
                 "quota_source": quota_source_info(),
                 "slices": [{"kind": k, "service": c.service.name if c else None,
                             "cli": c.service.cli if c else None,
-                            "agent": c.service.acp_agent if c else None,
+                            "agent": c.effective_agent if c else None,
                             "model": c.model if c else None,
                             "dispatch": c.dispatch if c else None,
                             "dispatch_warnings": c.dispatch_warnings if c else [],
@@ -6974,9 +7123,12 @@ def main(argv: list[str] | None = None) -> int:
         for svc in sorted(found, key=lambda s: s.name):
             kinds = ",".join(sorted(svc.good_at))
             mark = " " if svc.name in curated else "*"
-            row = rows.get(svc.acp_agent)
+            eff_agent, _, _ = effective_transport(svc)
+            row = rows.get(eff_agent)
             status = ("paseo: ?" if not rows else "paseo: not listed" if row is None
                       else f"paseo: {row.get('status')}" + ("" if row.get("enabled") == "Enabled" else ", disabled"))
+            if eff_agent != svc.acp_agent:
+                status += f" (fallback from {svc.acp_agent})"
             print(f" {mark}{svc.name:22} {kinds[:44]:44} {svc.billing:12} {status}")
         print(" * = discovered without a curated profile; paseo: the provider's `paseo provider ls` status "
               "(? = Paseo not readable)")
@@ -6986,19 +7138,20 @@ def main(argv: list[str] | None = None) -> int:
         for svc in sorted(SERVICES, key=lambda s: s.name):
             if svc.retired or svc.access == "api" or svc.name == "cursor-cloud" or not svc.models:
                 continue                    # api pools and Cursor Cloud are not Paseo providers
-            listed = provider_models(svc.acp_agent)
-            thinking = provider_thinking_options(svc.acp_agent) if listed is not None else {}
-            for kind, spec in sorted(svc.models.items()):
+            eff_agent, eff_models, _ = effective_transport(svc)
+            listed = provider_models(eff_agent)
+            thinking = provider_thinking_options(eff_agent) if listed is not None else {}
+            for kind, spec in sorted(eff_models.items()):
                 model = spec.split()[0]
                 effort = _spec_effort(spec)
                 if _family.is_family(model):
                     if listed is None:
-                        print(f"  ? {svc.name} {kind}: {model} (paseo provider models {svc.acp_agent} unreadable)")
+                        print(f"  ? {svc.name} {kind}: {model} (paseo provider models {eff_agent} unreadable)")
                         unreadable = True
                         continue
                     matched, inferred = _family.newest_with_thinking(model, listed, thinking)
                     if matched is None:
-                        print(f"  MISSING {svc.name} {kind}: no id in `paseo provider models {svc.acp_agent}` matches family {model}")
+                        print(f"  MISSING {svc.name} {kind}: no id in `paseo provider models {eff_agent}` matches family {model}")
                         missing = True
                         continue
                     warn = _family.check_effort(matched, effort or inferred, thinking)
@@ -7007,13 +7160,13 @@ def main(argv: list[str] | None = None) -> int:
                         missing = True
                     continue
                 if listed is None:
-                    print(f"  ? {svc.name} {kind}: {model} (paseo provider models {svc.acp_agent} unreadable)")
+                    print(f"  ? {svc.name} {kind}: {model} (paseo provider models {eff_agent} unreadable)")
                     unreadable = True
-                elif model not in listed and f"{svc.acp_agent}/{model}" not in listed:
-                    print(f"  MISSING {svc.name} {kind}: {model} is not in `paseo provider models {svc.acp_agent}`")
+                elif model not in listed and f"{eff_agent}/{model}" not in listed:
+                    print(f"  MISSING {svc.name} {kind}: {model} is not in `paseo provider models {eff_agent}`")
                     missing = True
                 else:
-                    matched_id = model if model in listed else f"{svc.acp_agent}/{model}"
+                    matched_id = model if model in listed else f"{eff_agent}/{model}"
                     warn = _family.check_effort(matched_id, effort, thinking)
                     if warn:
                         print(f"  MISSING {svc.name} {kind}: {warn}")
@@ -7039,7 +7192,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.json:
         print(json.dumps({
             "kind": args.kind, "service": choice.service.name, "cli": choice.service.cli,
-            "agent": choice.service.acp_agent, "model": choice.model,
+            "agent": choice.effective_agent, "model": choice.model,
             "dispatch": choice.dispatch,
             "dispatch_warnings": choice.dispatch_warnings,
             "remaining_percent": choice.remaining, "why": choice.why,
@@ -7051,6 +7204,8 @@ def main(argv: list[str] | None = None) -> int:
             "quota_source": quota_source_info(),
         }, indent=2))
     else:
+        if choice.fallback_warning:
+            print(f"WARNING: {choice.fallback_warning}", file=sys.stderr)
         print(f"{choice.service.cli}   — {choice.why}")
         print(f"  dispatch: {choice.dispatch}")
         if choice.model_note:

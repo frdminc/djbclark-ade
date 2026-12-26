@@ -118,7 +118,7 @@ default_profile = { bulk = 60, mechanical = 60 }
 # Names the dispatch gate holds for approval ([dispatch].operator_gated) are
 # never discovered either.
 never_route = ["hermes", "clinepass", "go", "antigravity", "alibaba", "devin", "copilot", "pi", "omp", "crush", "kiro",
-               "cline", "agy", "qwen", "goose", "zcode", "muse", "aider", "venicecode", "venice", "rfab", "grok", "grok-bot"]
+               "cline", "agy", "qwen", "goose", "zcode", "muse", "aider", "venicecode", "venice", "rfab", "grok", "grok-bot", "xai-oauth"]
 # Discovery names the provider or TUI; aiuse names the account behind it. An alias folds a provider or fork name onto
 # the curated service that already covers it, so it never becomes a second entry (Paseo's `opencode` provider is the
 # Go pool). The retired TUIs have no alias: they are `never_route` above.
@@ -146,6 +146,16 @@ dclark-us = "clinepass-dclark-us"
 djbclark = "opencode-go-djbclark"
 dclark = "opencode-go-dclark"
 t-e = "opencode-go-t-e"
+
+# Bound a cap inferred from a daemon error when no provider reset is stated.
+# The sweep measures this from the snapshot's updatedAt, not from latch creation.
+[routing.pi_last_error]
+latch_ttl_seconds = 3600
+
+# Match aiuse account labels for idle sweep checks only. Dispatch bindings
+# still come exclusively from [routing.account_providers].
+[routing.sweep_account_labels.clinepass]
+primary = "djbclark"
 
 # Repo scope: a pool named here is a candidate ONLY for a slice whose --cwd resolves (git origin remote name, else the
 # git common dir's parent; `repo_of`) to one of its `repos`, lower case. It overrides `never_route` for that pool and nothing
@@ -299,10 +309,12 @@ provider = "hermes"
 model = "anthropic:claude-opus-5-5"
 thinking = "high"
 mode = "full-access"
-# Operator ruling 2026-12-13: Hermes runs on bigmac ONLY, never on mac (a hermes/* Paseo agent on mac spawns an unmanaged
-# Hermes gateway that breaks bigmac Telegram). `ensure` and a Hermes self-handoff refuse (fail closed) any Hermes launch
-# whose target host (short hostname, lowercased; the remote daemon's host for a fleet launch) is not listed here.
-hosts = ["bigmac"]
+# Hermes runs on exactly one host (operator ruling 2026-12-13: two Hermes gateways on one bot token break Telegram; a
+# hermes/* Paseo agent on another host spawns an unmanaged gateway). `ensure` and a Hermes self-handoff refuse (fail
+# closed) any Hermes launch whose target host (short hostname, lowercased; the remote daemon's host for a fleet launch)
+# is not listed here. 2026-12-19: the Hermes install moved from bigmac to vps-hub (hard flip at cutover, never a
+# dual-run; migration lead 18069c53, site-djbclark .ade/rollout.toml).
+hosts = ["vps-hub"]
 
 [messaging]
 # Empty means off on every host. Add an exact --host/PASEO_HOST selector
@@ -484,24 +496,29 @@ name = "cursor-auto"
 cli = "cursor (Auto pool)"
 good_at = { code = 14, mechanical = 4, bulk = 6, research = 12 }
 billing = "subscription"
-note = "Cursor Auto/Composer pool; monthly, use-it-or-lose-it"
+note = "Cursor Auto/Composer pool; monthly, use-it-or-lose-it (native cursor ACP when available; falls back to pi/cursor/auto with a warning when native cursor is unavailable)"
 burn_first = true
 pool = ["cursor", "auto"]
 agent = "cursor"
+fallback_agent = "pi"
 models = { code = "default", mechanical = "default", bulk = "default", research = "default" }
+fallback_models = { code = "cursor/auto", mechanical = "cursor/auto", bulk = "cursor/auto", research = "cursor/auto" }
 
 [[service]]
 name = "cursor"
 pool_family = "third_party"
-cli = "pi (retained Cursor subscription CLI bridge)"
-ready_probe = "pi"
+cli = "cursor (Composer 2.5; pi fallback when native cursor is unavailable)"
+ready_probe = "cursor-or-pi"
 good_at = { code = 20, mechanical = 10, bulk = 18, research = 18 }
 billing = "subscription"
-note = "Composer 2.5 through the retained vendor CLI; Cursor owns inner tools, so direct Pi-hook tasks exclude this route"
-agent = "pi"
+note = "Composer 2.5 via native Paseo cursor ACP when available; falls back to pi/cursor/composer-2.5 with a dispatch warning when native cursor is unavailable"
+agent = "cursor"
+fallback_agent = "pi"
+pi_auto_fallback = true
 measured_only = true
 burn_first = true
-models = { code = "cursor/composer-2.5", mechanical = "cursor/composer-2.5", bulk = "cursor/composer-2.5", research = "cursor/composer-2.5" }
+models = { code = "composer-2.5", mechanical = "composer-2.5", bulk = "composer-2.5", research = "composer-2.5" }
+fallback_models = { code = "cursor/composer-2.5", mechanical = "cursor/composer-2.5", bulk = "cursor/composer-2.5", research = "cursor/composer-2.5" }
 
 [[service]]
 name = "cursor-grok"

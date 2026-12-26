@@ -122,6 +122,22 @@ def test_a_wrapped_run_in_flight_blocks_the_exclusive_lock_and_a_finished_one_do
     assert _lock_is_free(ld)
 
 
+def test_wrapper_import_failure_exits_75_not_1(tmp_path):
+    script = tmp_path / "ade-job-run"
+    script.write_bytes(WRAPPER.read_bytes())
+    script.chmod(0o755)
+    (tmp_path / "ade_sched.py").write_text("raise ImportError('broken checkout')\n")
+    got = subprocess.run([sys.executable, "-I", str(script), "--admission-protocol"],
+                         capture_output=True, text=True, timeout=30, check=False)
+    assert got.returncode == 75
+    assert got.stdout == ""
+    assert "runtime error" in got.stderr and "ImportError" in got.stderr and "broken checkout" in got.stderr
+    assert "Traceback" not in got.stderr
+    real = subprocess.run([sys.executable, "-I", str(WRAPPER), "--admission-protocol"],
+                          capture_output=True, text=True, timeout=30, check=False)
+    assert real.returncode == 0 and real.stdout.strip() == "v1" and real.stderr == ""
+
+
 def test_wrapper_refuses_to_run_unlocked_and_rejects_bad_usage(ld, tmp_path):
     blocker = tmp_path / "state-is-a-file"
     blocker.write_text("x")

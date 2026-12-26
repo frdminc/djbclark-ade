@@ -4467,7 +4467,7 @@ HERMES_ROW = {'provider': 'hermes', 'enabled': 'Enabled', 'status': 'available',
 HERMES_NATIVE_MODES = [{'id': 'ask'}, {'id': 'workspace_session'}, {'id': 'session'}, {'id': 'full-access'}]
 
 
-def _hermes_setup(setup, *, pred_modes=None, host='bigmac'):
+def _hermes_setup(setup, *, pred_modes=None, host='vps-hub'):
     service, native, checkpoint = _cross_setup(
         setup, pred_provider='hermes', pred_model='anthropic:claude-opus-5-5', pred_mode='full-access',
         pred_modes=copy.deepcopy(HERMES_NATIVE_MODES if pred_modes is None else pred_modes),
@@ -4507,11 +4507,11 @@ def test_hermes_to_hermes_self_handoff_on_mac_is_refused_before_creation(setup):
     assert native.created == 0
 
 
-def test_hermes_auto_migration_refused_on_mac_falls_back_to_bigmac(setup, monkeypatch):
+def test_hermes_auto_migration_refused_on_mac_falls_back_to_vps_hub(setup, monkeypatch):
     import ade_fleet_leads
 
     service, native, checkpoint = _hermes_setup(setup)
-    service.env.update(ADE_LOCAL_HOST='bigmac', ADE_LOCAL_SERVER_ID='srv_BIGMAC')
+    service.env.update(ADE_LOCAL_HOST='vps-hub', ADE_LOCAL_SERVER_ID='srv_VPSHUB')
     monkeypatch.setattr(ade_fleet_leads, 'check_cross_host_handoff_preflight',
                         lambda *args, **kwargs: {'ok': True, 'blockers': []})
     service.fleet_host_selector = lambda _repo, _cwd: ('mac', 'srv_MAC')
@@ -4526,10 +4526,12 @@ def test_hermes_host_check_reads_lead_launch_hosts_and_fails_closed(setup, monke
     import socket
 
     service, _native, _checkpoint = setup
-    service.env['ADE_LOCAL_HOST'] = 'bigmac'
-    monkeypatch.setattr(socket, 'gethostname', lambda: 'BigMac.local')
+    service.env['ADE_LOCAL_HOST'] = 'vps-hub'
+    monkeypatch.setattr(socket, 'gethostname', lambda: 'VPS-Hub.example.net')
     service.hermes_host_check()
-    service.hermes_host_check('bigmac')
+    service.hermes_host_check('vps-hub')
+    with pytest.raises(ss.SessionError, match="target host 'bigmac' refused"):
+        service.hermes_host_check('bigmac')  # the pre-2026-12-19 Hermes host is refused now
     with pytest.raises(ss.SessionError, match="target host 'mac' refused"):
         service.hermes_host_check('mac')  # a remote target is judged by its own host, not this one
     monkeypatch.setattr(socket, 'gethostname', lambda: 'mac.local')
@@ -7485,7 +7487,7 @@ def test_finish_post_accept_still_rejects_safety_and_invalid_model_drift(setup, 
 PILOT_PROVIDER = 'hermes-djbclark-ade'
 
 
-def _named_hermes_setup(setup, *, repo='djbclark-ade', box='LEAD', host='bigmac'):
+def _named_hermes_setup(setup, *, repo='djbclark-ade', box='LEAD', host='vps-hub'):
     service, native, checkpoint = _hermes_setup(setup, host=host)
     native.rows[PRED]['Labels'] = {'ade.repo': repo, 'ade.box': box}
     native.providers.append({**HERMES_ROW, 'provider': PILOT_PROVIDER})
@@ -7557,15 +7559,15 @@ def test_removed_hermes_profile_rolls_back_to_bare_hermes(setup, removed_hermes_
 
 @pytest.mark.parametrize('repo,box,host,expected', [
     ('djbclark-ade', 'LEAD', 'mac', "target host 'mac' refused"),
-    ('djbclark-ade', 'WORKER', 'bigmac', 'same-provider successor only'),
-    ('other-repo', 'LEAD', 'bigmac', 'same-provider successor only'),
+    ('djbclark-ade', 'WORKER', 'vps-hub', 'same-provider successor only'),
+    ('other-repo', 'LEAD', 'vps-hub', 'same-provider successor only'),
 ])
 def test_removed_hermes_profile_does_not_admit_other_rollback_targets(
     setup, removed_hermes_profile, repo, box, host, expected,
 ):
     service, native, checkpoint = _named_hermes_setup(setup, repo=repo, box=box, host=host)
     native.rows[PRED].update(Provider=PILOT_PROVIDER, Mode=None, AvailableModes=[])
-    service.env['ADE_LOCAL_HOST'] = 'bigmac'
+    service.env['ADE_LOCAL_HOST'] = 'vps-hub'
     with pytest.raises(ss.SessionError, match=expected):
         service.handoff(checkpoint, quiesced=True, requested_provider='hermes/anthropic:claude-opus-5-5')
     assert native.created == 0

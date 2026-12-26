@@ -174,6 +174,14 @@ export function registerAdeCodexPlanServer(server, deps = {}) {
         if (handle && typeof handle.refresh === "function") {
           snap = (await handle.refresh().catch(() => null))?.agent ?? null;
         }
+        // A soft steer and an idle queue dispatch can both say "steer".
+        // Paseo projects a queued follow-up as running even after the active
+        // turn has ended. Only arm Plan Mode when a new turn can negotiate it.
+        const queuedFollowUp = snap?.activeTurn === null && snap.nextTurnPending === true;
+        if (request.activeTurnBehavior === "steer" && snap?.status !== "idle" && !queuedFollowUp) {
+          return;
+        }
+
         const alreadyPlan =
           request.options?.plan_mode === true || isPlanModeEnabled(snap);
         if (alreadyPlan) return;

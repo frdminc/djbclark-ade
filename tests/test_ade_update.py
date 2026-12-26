@@ -161,7 +161,9 @@ class Env:
     def run(self, *flags, repo=None, state=None, extra_env=None, script=None):
         env = dict(os.environ, HOME=str(self.home), PATH=f"{self.bin}{os.pathsep}{os.environ['PATH']}",
                    FAKE_SE_STATE=str(self.se_state), FAKE_SE_LOG=str(self.se_log),
-                   SKILL_EVERYWHERE_ADE=str(self.machine / "skills"))
+                   SKILL_EVERYWHERE_ADE=str(self.machine / "skills"),
+                   PASEO_CLI=str(self.tmp / "no-such-paseo"),
+                   ADE_PLUGIN_RELOAD_STATE=str(self.tmp / "plugin-reloads.json"))
         env.update(extra_env or {})
         r = subprocess.run([sys.executable, str(script or self.bin / "ade-update"), "--repo", str(repo or self.machine),
                             "--state", str(state or self.state), *flags], capture_output=True, text=True, env=env)

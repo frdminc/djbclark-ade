@@ -275,7 +275,7 @@ for plugin in manifest:
     if plugin['enabled'] and plugin['kind'] in ('ade', 'owned'):
         row = dict(id=plugin['id'], source='https://github.com/upstream/example.git')
         assert is_fork_paseo_plugin(row, catalog)[0], row
-assert len([p for p in manifest if p['enabled']]) == 32
+assert len([p for p in manifest if p['enabled']]) == 33
 """
     subprocess.run(["python3", "-c", code, str(ROOT)], env=env, check=True, timeout=15)
 

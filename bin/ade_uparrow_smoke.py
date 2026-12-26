@@ -21,6 +21,7 @@ turn's own `long-done` reply after the item), else they fail.
 
 Receipt: schema `ade.uparrow-smoke.receipt/v1`, written atomically (0600) under ~/.local/state/djbclark-ade/uparrow-smoke/.
 It ends with a read-only `ade-queue-age` scan of the host that must show 0 held-idle and 0 stuck-idle.
+held-closed, held-error, held-initializing and held-other are not up-arrow failures and do not fail this scan.
 Exit 0 everything delivered (and promoted, for b/e/f) and the scan clean; 1 something was not delivered or the scan found held-idle/stuck-idle;
 2 usage error; 3 the daemon is unreadable or the scratch agent could not start (fail closed).
 The scratch agent, its sender twin and their workspaces are always archived, even on failure and on SIGTERM/SIGHUP/SIGINT
@@ -471,6 +472,8 @@ class Smoke:
                               "held_idle": None, "stuck_idle": None}
             return
         found = [f for f in doc.get("findings", []) if isinstance(f, dict)]
+        # Only these two kinds fail the gate. A held item on a closed, error or initializing
+        # agent is a different kind (docs/queue-age.md) and must not be counted as held-idle.
         held = [f for f in found if f.get("kind") == "held-idle"]
         stuck = [f for f in found if f.get("kind") == "stuck-idle"]
         mine = {a["id"] for a in self.agents if a.get("id")}

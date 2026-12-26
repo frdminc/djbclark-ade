@@ -183,6 +183,11 @@ def binaries(tmp_path, monkeypatch):
         mode = os.environ.get("TEST_CI_BROKER", "missing")
         if mode == "denied":
             raise SystemExit(2)
+        if mode == "unexpected":
+            print("unexpected fixture receipt")
+            raise SystemExit(0)
+        if mode == "empty":
+            os.environ[args[6]] = ""
         if mode == "present":
             os.environ[args[6]] = {FAKE_TOKEN!r}
             os.environ["TEST_CI_UNRELATED_SECRET"] = "unused synthetic fixture"
@@ -279,6 +284,49 @@ def test_mirror_broker_preferred_and_errors_fail_closed(binaries, sync_command, 
         assert result.returncode == 3
         assert "sudo-secretspec exited 2" in result.stderr
         assert not any("push" in args for args in calls)
+
+
+@pytest.mark.parametrize(("mode", "error"), [
+    ("empty", "sudo-secretspec exited 1"),
+    ("unexpected", "unexpected mirror credential receipt"),
+])
+def test_broker_probe_fails_closed(binaries, sync_command, monkeypatch, mode, error):
+    command, _, _ = sync_command
+    monkeypatch.setenv("TEST_CI_BROKER", mode)
+    result = subprocess.run([*command, "--apply"], capture_output=True, text=True, check=False)
+    assert result.returncode == 3
+    assert error in result.stderr
+    assert "unexpected fixture receipt" not in result.stderr
+    calls = [json.loads(line) for line in binaries.read_text().splitlines()]
+    assert len(calls) == 1
+    assert calls[0][0] == "run"
+
+
+@pytest.mark.parametrize("name", ["PATH", "HOME"])
+def test_mirror_secret_rejects_non_token_names(binaries, sync_command, name):
+    command, _, _ = sync_command
+    config_path = Path(command[2])
+    config_path.write_text(config_path.read_text().replace(pools.MIRROR_SECRET, name))
+    result = subprocess.run([*command, "--apply"], capture_output=True, text=True, check=False)
+    assert result.returncode == 3
+    assert "invalid configured mirror secret name" in result.stderr
+    assert not binaries.exists()
+
+
+def test_broker_push_with_empty_token_does_not_exec(tmp_path):
+    marker = tmp_path / "push-attempted"
+    git = fake_binary(tmp_path, "git", f"""
+        from pathlib import Path
+        Path({str(marker)!r}).touch()
+    """)
+    env = {**os.environ, pools.MIRROR_SECRET: ""}
+    result = subprocess.run([str(ROOT / "bin/ade-ci-pools"), "--broker-push", pools.MIRROR_SECRET,
+                             "danjcla", str(git), "push"],
+                            env=env, capture_output=True, text=True, check=False)
+    assert result.returncode == 1
+    assert not marker.exists()
+    assert not result.stdout
+    assert not result.stderr
 
 
 def test_password_helper():
@@ -499,6 +547,49 @@ def test_pending_run_http_errors(tmp_path, monkeypatch, status):
         now += pools.timedelta(minutes=5)
         assert pools.sample(config, tmp_path) == 0
         assert pools.read_rows(tmp_path / "samples.jsonl")[-1]["deleted_runs"] == 0
+
+
+@pytest.mark.parametrize("mode", ["listing_404", "metadata_404", "metadata_ok"])
+def test_pending_detail_404_checks_repository_access(tmp_path, monkeypatch, mode):
+    repo = "frdminc/demo"
+    repos = [repo]
+    now = pools.stamp(NOW)
+    pending = False
+    calls = []
+
+    def respond(argv, **kwargs):
+        endpoint = argv[-1].split("?")[0]
+        calls.append(endpoint)
+        if endpoint == "rate_limit":
+            data = {"resources": {"core": {"remaining": 5000}}}
+        elif endpoint == f"repos/{repo}" and mode == "metadata_ok":
+            data = {"full_name": repo}
+        elif pending and (endpoint in {f"repos/{repo}", f"repos/{repo}/actions/runs/4/attempts/1/jobs"}
+                          or (endpoint == f"repos/{repo}/actions/runs" and mode == "listing_404")):
+            return subprocess.CompletedProcess(argv, 1, "", "gh: Not Found (HTTP 404)\n")
+        elif endpoint == f"repos/{repo}/actions/runs":
+            data = {"total_count": 1, "workflow_runs": [workflow()]}
+        else:
+            assert endpoint == "repos/frdminc/other/actions/runs"
+            data = {"total_count": 0, "workflow_runs": []}
+        return subprocess.CompletedProcess(argv, 0, json.dumps(data))
+
+    monkeypatch.setattr(pools, "discover", lambda *args: {"frdminc": repos})
+    monkeypatch.setattr(pools, "utcnow", lambda: now)
+    monkeypatch.setattr(pools, "run", respond)
+    config = {**CONFIG, "sample": {**CONFIG["sample"], "max_api_calls": 2, "repos_per_sample": 1}}
+    assert pools.sample(config, tmp_path) == 0
+    now += pools.timedelta(minutes=5)
+    pending = True
+    if mode != "listing_404":
+        repos.append("frdminc/other")  # Takes the only discovery slot.
+    config["sample"]["max_api_calls"] = 5
+    assert pools.sample(config, tmp_path) == int(mode != "metadata_ok")
+    record = pools.read_rows(tmp_path / "samples.jsonl")[-1]
+    entry = pools.load_json(tmp_path / "sample-cursor.json", {})["repos"][repo]
+    assert record["deleted_runs"] == int(mode == "metadata_ok")
+    assert bool(record["errors"]) == bool(entry["pending_runs"]) == (mode != "metadata_ok")
+    assert (f"repos/{repo}" in calls) == (mode != "listing_404")
 
 
 def test_opt_in_schedule_matches_config():

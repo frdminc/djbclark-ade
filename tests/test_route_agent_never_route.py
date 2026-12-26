@@ -223,20 +223,26 @@ def pi_ready():
         yield
 
 
-def test_an_unaccepted_pi_pool_is_not_chosen(accept, pi_ready):
+def test_an_unaccepted_pi_pool_is_not_chosen(accept, monkeypatch):
     quota = drained(cursor=100.0)
     quota["cursor"].update(windows={}, age_s=10.0)         # cursor is measured_only: needs a fresh reading to be eligible
-    assert r.BY_NAME["cursor"].acp_agent == "pi"
+    assert r.BY_NAME["cursor"].acp_agent == "cursor" and r.BY_NAME["cursor"].fallback_agent == "pi"
+    # When native cursor is unavailable and pi is available, cursor falls back to pi and obeys pi-pool-acceptance.toml.
+    monkeypatch.setattr(r, "paseo_providers", lambda: {"pi"})
     with_row = chosen("mechanical", quota, "any")
     assert with_row == "cursor"
     accept(ACCEPT_NO_CURSOR)
     assert chosen("mechanical", quota, "any") is None
+    # When native cursor IS available, Pi acceptance does not block native cursor dispatch.
+    monkeypatch.setattr(r, "paseo_providers", lambda: {"cursor", "pi"})
+    assert chosen("mechanical", quota, "any") == "cursor"
 
 
-def test_a_missing_or_unreadable_acceptance_file_fails_closed(accept, pi_ready):
+def test_a_missing_or_unreadable_acceptance_file_fails_closed(accept, monkeypatch):
     quota = drained(cursor=100.0)
     quota["cursor"].update(windows={}, age_s=10.0)
-    assert chosen("mechanical", quota, "any") == "cursor"      # the control: the same quota routes with a good file
+    monkeypatch.setattr(r, "paseo_providers", lambda: {"pi"})
+    assert chosen("mechanical", quota, "any") == "cursor"      # the control: the same quota routes via pi fallback with a good file
     for text in (None, "[pools\nbroken", '[pools.cursor]\naccepted = "yes"\n', "pools = 3\n"):
         accept(text)                                      # None: no file at all
         assert chosen("mechanical", quota, "any") is None, text
@@ -493,9 +499,9 @@ def test_manual_pi_services_never_win_automatic_routes(accept, shipped_policy, n
 @pytest.mark.parametrize("name", ["venice", "rfab"])
 def test_manual_model_namespace_cannot_route_under_an_active_pool(shipped_policy, name):
     model = r.BY_NAME[name].models["code"]
-    alias = dataclasses.replace(r.BY_NAME["cursor"], models={"code": f"  '{model}' --effort high"})
+    alias = dataclasses.replace(r.BY_NAME["zai"], models={"code": f"  '{model}' --effort high"})
     assert r.candidate_block(alias, {}, None, pi_unaccepted=set()) == (
-        "cursor: operator-gated Pi model profile (manual only)"
+        "zai: operator-gated Pi model profile (manual only)"
     )
 
 def test_automatic_discovery_excludes_explicit_mcp_profiles(monkeypatch):

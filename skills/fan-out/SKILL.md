@@ -246,15 +246,20 @@ A lead that makes the claim before the worker exists runs `new --path <worktree>
   For a pushed branch with no PR yet, open a draft PR first and use `gh-pr-wait`, or poll one-shot
   `gh run list`/`gh run view` with `sleep 60` or more. Workers still report `"CI running"` with the run URL and end
   their turn (`docs/dispatch-footer.md` item 20).
-- **Re-tasking a worker whose round is finished:** rename its `<report>.done` to `<report>.done.rN` before the `paseo send`
-  (`skills/tidy` archives a worker only on a current `.done`; a re-task it cannot see could be archived mid-round).
-  For an enrolled worker, the current lead first registers a fresh completion ID with
-  `bin/ade-coord role assign-worker` using JSON input
-  `{"role_id":"<lead-role>","worker_id":"<full-worker-id>","new_round":true}`.
-  Take `record.message_id` from the successful response. For round 2, rename the existing marker to
-  `<report>.done.r1`; for round N, use `.done.r<N-1>`. Include the new ID and
-  `bin/completion-notice --send … --msg-id <new-id>` in the re-task prompt. The worker writes a fresh
-  `<report>.done` after finishing and uses that explicit ID for every retry of the round's completion.
+- **Re-tasking a worker whose round is finished:** use the one-step helper (2026-12-21, issue #1836):
+  `bin/ade-revive retask <full-worker-id> --report <report-path> --prompt-file <prompt-file> [--round N] [--role <lead-role>] [--dry-run] [--json]`.
+  It revives the worker first if archived, runs `bin/ade-coord role assign-worker` with `"new_round": true`
+  and reads `record.message_id`, rotates `<report>`, `<report>.done` and `<report>.done.ack` to `.round<N-1>`
+  with no-clobber moves (`skills/tidy` archives a worker only on a current `.done`; a re-task it cannot see
+  could be archived mid-round), writes a fresh `STATUS: working` stub, and sends the prompt file with
+  `--msg-id <new-id>` appended. If doing it by hand for an enrolled worker, first register a fresh completion
+  ID with `bin/ade-coord role assign-worker` using JSON input
+  `{"role_id":"<lead-role>","worker_id":"<full-worker-id>","new_round":true}`, read `record.message_id`,
+  rotate the previous files before `paseo send`, and include `bin/completion-notice --send … --msg-id <new-id>`
+  in the re-task prompt. The worker writes a fresh `<report>.done` after finishing and uses that explicit ID
+  for every retry of the round's completion (if a manual re-task omits `new_round` and the broker refuses with
+  `PRODUCER_ASSIGNMENT_REQUIRED`, `bin/completion-notice --send` falls back to a queued `paseo send` carrying
+  the same message ID and logs the fallback).
   See [NATS coordination](../../docs/nats-coordination.md) for retries and assignment lookup.
 - **Re-tasking an ARCHIVED worker of yours (operator ruling 2026-11-21, no operator yes needed):** when resuming it with its
   context is cheaper than routing a fresh worker, use

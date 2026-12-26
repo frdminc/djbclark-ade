@@ -24,7 +24,7 @@ PAGE_SIZE = 100
 RUN_FIELDS = ("id", "status", "path", "event", "updated_at", "run_attempt", "head_branch", "created_at")
 SHA = re.compile(r"[0-9a-f]{40}")
 MIRROR_SECRET = "GITHUB_TOKEN_DANJCLA_CI_MIRROR"
-SECRET_NAME = re.compile(r"[A-Z][A-Z0-9_]*")
+SECRET_NAME = re.compile(r"GITHUB_TOKEN_[A-Z0-9_]+")
 NAME = re.compile(r"[a-zA-Z0-9_.-]+")
 
 
@@ -354,6 +354,7 @@ def sample(config, directory):
         jobs = {(row["repo"], row["id"]): row for row in read_rows(jobs_path)}
         recorded_ids = set(jobs)
         snapshots_by_repo = {}
+        repo_access = {}
         errors = []
         deleted_runs = 0
         overlap = timedelta(minutes=settings.get("discovery_overlap_minutes", 10))
@@ -375,6 +376,10 @@ def sample(config, directory):
             gh.floor = len(batch) - index - 1
             try:
                 list_runs(gh, repo, entry, now, initial, overlap, rerun_lookback, snapshot)
+                repo_access[repo] = True
+            except NotFound as exc:
+                repo_access[repo] = False
+                errors.append({"repo": repo, "reason": f"run listing: {exc}"})
             except BudgetExhausted:
                 budget_limited = True
             except CommandError as exc:
@@ -386,12 +391,25 @@ def sample(config, directory):
                          for _, pool, repo in candidates
                          for run_id, task in entries.get(repo, {}).get("pending_runs", {}).items())
         for _, run_id, pool, repo in pending:
+            if repo_access.get(repo) is False:
+                continue
             entry = entries[repo]
             snapshot = snapshots_by_repo.setdefault(repo, new_snapshot(pool, repo))
             cutoff = stamp(entry["first_poll_at"]) - initial
             try:
                 collect_run(gh, pool, repo, str(run_id), entry, cutoff, snapshot, jobs)
             except NotFound:
+                if repo not in repo_access:
+                    try:
+                        gh.request(f"repos/{repo}")
+                    except BudgetExhausted:
+                        budget_limited = True
+                        break
+                    except CommandError as exc:
+                        repo_access[repo] = False
+                        errors.append({"repo": repo, "reason": f"repository lookup after detail HTTP 404: {exc}"})
+                        continue
+                    repo_access[repo] = True
                 entry["pending_runs"].pop(str(run_id), None)
                 entry.get("active", {}).pop(str(run_id), None)
                 entry.setdefault("deleted", {})[str(run_id)] = iso(now)
@@ -792,7 +810,7 @@ def sync_forks(config, directory, cache, apply):
         started = utcnow()
         if apply:
             configured_secret = settings.get("mirror_secret_name", MIRROR_SECRET)
-            if not SECRET_NAME.fullmatch(configured_secret) or configured_secret.startswith("ADE_CI_PUSH_"):
+            if not SECRET_NAME.fullmatch(configured_secret):
                 raise CommandError("invalid configured mirror secret name")
             receipt = broker_push(configured_secret).stdout.strip()
             env = {**os.environ, "ADE_CI_PUSH_USER": owner}

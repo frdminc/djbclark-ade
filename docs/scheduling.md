@@ -64,7 +64,7 @@ idle, so a lead host also sets `[sampling] idle_interval` and `active_interval` 
 
 `com.djbclark.ade-queue-age` (2026-12-17, Mac and Linux, operator `/steps`) runs `bin/ade-queue-age --notify` every 300 s
 through `ade-job-run`: it tells the registered watcher once about each new aged or held peer message on this host (else
-hermes-ping), never the message text ([queue-age.md](queue-age.md)). Exit 1 means findings, not a failure; the exit codes are unchanged, so a systemd user unit shows `failed` (and journals `Failed with result 'exit-code'`) after every run that has findings, which is expected: nothing pages on a failed `--user` unit and the timer keeps firing. The job log is in `~/.local/state/djbclark-ade/queue-age-job/run.log`, apart from the tool's own 0700 state directory `queue-age/`. Installed on every Mac and Linux host that runs reconcile, by
+hermes-ping), never the message text ([queue-age.md](queue-age.md)). Exit 1 means findings, not a failure. The plist sets `SuccessExitStatus` to 1, so the systemd unit stays successful and cron's wrapper exits 0; exit 2 and 3 still fail the unit. Launchd keeps the program's real exit code and does not mark an interval job failed (below). The job log is in `~/.local/state/djbclark-ade/queue-age-job/run.log`, apart from the tool's own 0700 state directory `queue-age/`. Installed on every Mac and Linux host that runs reconcile, by
 `ade-sched reconcile --yes` from `config/ade.toml [install.jobs]`; `--origin queue-age` is added once a fork build with
 `frdminc/paseo#35` runs.
 
@@ -489,8 +489,26 @@ value is never filled again. Any `__NAME__` or `@NAME@` left afterwards is **exi
 XML comments are stripped before parsing: no plist here now (acp-dispatch-reap's, rumination-watch's and zcode-key-auth's had one; all three were deleted 2026-11-06)
 would have `--` inside a comment, which XML forbids and Python's parser rejects while launchd accepts it.
 
-**ade-sched's own plist key.** `KillMode` (`control-group`, `mixed`, `process`, `none`) sets systemd's KillMode; launchd
+**ade-sched's own plist keys.** `KillMode` (`control-group`, `mixed`, `process`, `none`) sets systemd's KillMode; launchd
 has no such key, and ade-sched leaves it out of the launchd copy. The API takes `kill_mode=` too.
+
+`SuccessExitStatus` (one integer, or a non-empty array of integers, each 1..125, no repeats) lists exit codes that
+mean success in addition to 0. 0 is always success and is not listed. 126 and 127 are the shell's "cannot run" codes,
+and 128+N is death by signal N; those are rejected so cron's wrapper cannot treat a signal death as success.
+Checked-in jobs set the key where the tool's own docs define that code as findings or another
+normal non-failure: `com.djbclark.ade-fleet-doctor` and `com.djbclark.ade-queue-age` use 1 for findings;
+`com.djbclark.ade-vm-reaper` uses 1 for a successful stop. systemd renders `SuccessExitStatus=` on the service,
+so the unit result is success while `ExecMainStatus` stays the real code. cron wraps
+the program in `/bin/sh -c` so those codes exit 0. The wrapper is the command `flock -n` runs, so a busy lock still
+exits 1. launchd: Apple's `launchd.plist(5)` has no such key. `KeepAlive`'s `SuccessfulExit` only decides whether a
+kept-alive job restarts, and it counts only exit 0 as success. systemd counts every `SuccessExitStatus` code as a
+clean exit for `Restart=on-success` and `Restart=on-failure`. No checked-in job sets both `KeepAlive` and
+`SuccessExitStatus`. A `StartInterval` or calendar job stays loaded and runs again on its schedule; `launchctl`
+records `last exit code` and does not put the job in a failed state the way systemd does. ade-sched therefore drops
+the key from the launchd copy and does not rewrite the program, so that last exit code stays the program's. A code
+that is not listed (the doctor's exit 2, queue-age's 2 and 3, the reaper's 2 and 3) still fails the systemd unit and
+stays non-zero on cron. An unexpected exception in those three tools is exit 2, one line on stderr, never Python's
+own exit 1. Their entry scripts do the same when the module fails to import.
 
 ## Detection (`--backend auto`)
 
@@ -543,6 +561,7 @@ prints the state.
 | `StandardOutPath` / `StandardErrorPath` | `StandardOutput=append:P` / `StandardError=append:P` (systemd 240+; 236-239 `file:`, which truncates; older: the journal, with a note); the parent dir is created | `>>P 2>&1`, or separate redirects; a missing one goes to `/dev/null` |
 | `Nice`, `LowPriorityIO`, `ProcessType=Background` | `Nice=` (Background without Nice: 10), `IOSchedulingClass=idle` | ignored, with a note |
 | (oneshot defaults) | `KillMode=process` (launchd leaves setsid-detached workers alive: bin/deadline's sweep starts them), `TimeoutStartSec=max(3 x StartInterval, 300 s)`; a calendar job: max(its shortest gap, capped at a day, 300 s) | — |
+| `SuccessExitStatus` (ade-sched key; integers 1..125; dropped from the launchd copy) | `SuccessExitStatus=` for every listed code | `/bin/sh -c` exits 0 for those codes; a busy `flock -n` stays 1 |
 | any other key | kept in the launchd copy; a note on systemd and cron | |
 
 Refused with exit 2 on every backend: a newline, CR or NUL in any argument, environment value, working directory or log
@@ -726,6 +745,8 @@ non-blocking `flock` on `<lock dir>/LABEL.lock` and keeps it for the whole run (
 inherited by the exec'd command, so it lives as long as the command; a child started with `close_fds=True` does not inherit it). If it cannot, because
 reconcile holds the lock exclusively, it logs one line to the job's stderr and exits 0 without running the command (launchd
 tries again on its own schedule). If the lock cannot be used for any other reason the command is not run (exit 75).
+A failure to import `ade_sched` is also exit 75, one line on stderr and no traceback, never Python's exit 1: a findings
+job treats exit 1 as success, so a broken wrapper must stay an infra failure.
 
 **Exception (2026-12-17): `com.djbclark.aiuse-sample`.** The Linux-only sampler job (`config/launchd/com.djbclark.aiuse-sample.plist`, added by #1506) is not wrapper-routed: its `ProgramArguments` run `__HOME__/.local/bin/aiuse sample` directly, with no `ade-job-run`, no `--lock-dir` and so no admission lock (unlike `config/launchd/com.djbclark.pr-policy.plist`, which starts with the wrapper). `config/ade.toml [install.jobs]` states no reason for skipping it. What the files show is that the job mirrors aiuse's own Mac launchd job (`frdminc/aiuse` `packaging/launchd/com.djbclark.aiuse.plist`, the same direct `aiuse sample` every 180 s), so it is a plain third-party sampler rather than an ADE command; the admission rules below (shared run lock, loaded-job proof, `migrate-wrapper`) do not cover it.
 

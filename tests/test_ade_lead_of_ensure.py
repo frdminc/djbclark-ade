@@ -5,6 +5,7 @@ Paseo is stubbed everywhere: no real `paseo run`, no real `paseo send`, no route
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -74,14 +75,14 @@ class Paseo:
 
 @pytest.fixture
 def world(tmp_path, monkeypatch):
-    monkeypatch.setattr(lead_of.socket, "gethostname", lambda: "BigMac.local")
+    monkeypatch.setattr(lead_of.socket, "gethostname", lambda: "VPS-Hub.example.net")
     home = tmp_path / "paseo-home"
     home.mkdir()
     checkout = tmp_path / "secretspec-all"
     checkout.mkdir()
     w = {"state": tmp_path / "state", "rdir": tmp_path / "state" / "repo-leads", "home": home, "checkout": checkout,
          "ws": tmp_path / "ws", "env": {"HOME": str(tmp_path), "PASEO_HOME": str(home),
-                                         "ADE_LOCAL_HOST": "bigmac"}}  # Hermes leads open only on bigmac (2026-12-13)
+                                         "ADE_LOCAL_HOST": "vps-hub"}}  # Hermes leads open only on vps-hub (2026-12-13)
     return w
 
 
@@ -292,7 +293,7 @@ def test_plan_builds_the_hermes_flags_from_the_shipped_lead_launch_table(tmp_pat
 def test_plan_follows_the_table_and_never_runs_the_router(tmp_path, monkeypatch):
     monkeypatch.setattr(subprocess, "run", lambda *a, **k: pytest.fail("the planner must not run any subprocess"))
     root, home = _config_root(tmp_path, '[lead_launch]\nprovider = "hermes"\nmodel = "anthropic:claude-opus-6"\n'
-                                       'thinking = "medium"\nmode = "full-access"\nhosts = ["bigmac"]\n')
+                                       'thinking = "medium"\nmode = "full-access"\nhosts = ["vps-hub"]\n')
     flags = lead_of.plan_lead_launch("r", cwd="/c", lead_hint=A, env={"HOME": str(home)}, root=root, home=home)
     assert flags[:6] == ["--provider", "hermes/anthropic:claude-opus-6", "--thinking", "medium", "--mode", "full-access"]
 
@@ -416,25 +417,27 @@ def test_the_lead_brief_tells_a_hermes_lead_about_its_agent_id():
     assert "PASEO_AGENT_ID" in brief and "follow-up" in brief
 
 
-# --- Hermes runs on bigmac only (operator ruling 2026-12-13) -------------------------------------------------------------
+# --- Hermes runs on one host only (vps-hub since 2026-12-19) (operator ruling 2026-12-13) -------------------------------------------------------------
 
 LAUNCH_BODY = '[lead_launch]\nprovider = "hermes"\nmodel = "m"\nthinking = "high"\nmode = "full-access"\n'
 
 
-def test_the_shipped_lead_launch_table_allows_bigmac_only(tmp_path):
-    assert lead_of.load_lead_hosts({"HOME": str(tmp_path)}) == ("bigmac",)
+def test_the_shipped_lead_launch_table_allows_vps_hub_only(tmp_path):
+    assert lead_of.load_lead_hosts({"HOME": str(tmp_path)}) == ("vps-hub",)
     assert "hosts" not in lead_of.load_lead_launch({"HOME": str(tmp_path)})  # the planner's keys stay the four launch keys
 
 
 @pytest.mark.parametrize("hosts", [
     None,                 # missing
     "[]",                 # empty
-    '"bigmac"',           # not a list
+    '"vps-hub"',           # not a list
     '[""]',               # empty name
-    '["BigMac"]',         # not lowercase
+    '["VPS-Hub"]',         # not lowercase
     '["big mac"]',        # not a plain token
     '["local"]',          # a placeholder, no host
-    '["bigmac", 1]',      # not a string
+    '["vps-hub", 1]',      # not a string
+    '["bigmac", "vps-hub"]',  # two hosts: Hermes runs on exactly one (hard flip, never dual-run)
+    '["vps-hub", "vps-hub"]',  # a duplicate is still more than one item
 ])
 def test_missing_or_malformed_hosts_fails_closed(tmp_path, hosts):
     root, home = _config_root(tmp_path, LAUNCH_BODY + (f"hosts = {hosts}\n" if hosts is not None else ""))
@@ -442,7 +445,7 @@ def test_missing_or_malformed_hosts_fails_closed(tmp_path, hosts):
         with pytest.raises(lead_of.EnsureError, match="no lead opened"):
             fn({"HOME": str(home)}, root=root, home=home)
     with pytest.raises(lead_of.EnsureError, match="no lead opened"):
-        lead_of.check_hermes_host("hermes", "bigmac", env={"HOME": str(home)}, root=root, home=home)
+        lead_of.check_hermes_host("hermes", "vps-hub", env={"HOME": str(home)}, root=root, home=home)
 
 
 def test_schema_rejects_empty_lead_hosts_before_launch_validation(tmp_path):
@@ -453,23 +456,52 @@ def test_schema_rejects_empty_lead_hosts_before_launch_validation(tmp_path):
         ade_config.load_effective(root=root, home=home, domains={'routing'}, environ={})
 
 
+def test_schema_rejects_two_lead_hosts_before_launch_validation(tmp_path):
+    import ade_config
+
+    root, home = _config_root(tmp_path, LAUNCH_BODY + 'hosts = ["bigmac", "vps-hub"]\n')
+    with pytest.raises(ade_config.ConfigError, match=r'lead_launch.hosts: array has too many items'):
+        ade_config.load_effective(root=root, home=home, domains={'routing'}, environ={})
+
+
+def test_runtime_rejects_two_lead_hosts_even_if_schema_is_bypassed(tmp_path, monkeypatch):
+    # Defense in depth: even if a schema change dropped maxItems, the loader itself refuses a two-host list, so
+    # check_hermes_host never allows both the old and the new Hermes host.
+    import ade_config
+
+    root, home = _config_root(tmp_path, LAUNCH_BODY + 'hosts = ["vps-hub"]\n')
+    real = ade_config.load_effective
+
+    def two_hosts(*args, **kwargs):
+        eff = real(*args, **kwargs)
+        eff.data["lead_launch"]["hosts"] = ["bigmac", "vps-hub"]
+        return eff
+    monkeypatch.setattr(ade_config, "load_effective", two_hosts)
+    for fn in (lead_of.load_lead_hosts, lead_of.load_lead_launch):
+        with pytest.raises(lead_of.EnsureError, match="exactly one short lowercase host"):
+            fn({"HOME": str(home)}, root=root, home=home)
+    for target in ("bigmac", "vps-hub"):
+        with pytest.raises(lead_of.EnsureError, match="no lead opened"):
+            lead_of.check_hermes_host("hermes", target, env={"HOME": str(home)}, root=root, home=home)
+
+
 def test_lead_launch_ignores_routing_policy_and_local_config(tmp_path):
-    root, home = _config_root(tmp_path, LAUNCH_BODY + 'hosts = ["bigmac"]\n')
+    root, home = _config_root(tmp_path, LAUNCH_BODY + 'hosts = ["vps-hub"]\n')
     local_config = home / ".config" / "djbclark-ade" / "local.toml"
     local_config.parent.mkdir(parents=True)
-    override = LAUNCH_BODY.replace('"hermes"', '"codex"') + 'hosts = ["bigmac", "mac"]\n'
+    override = LAUNCH_BODY.replace('"hermes"', '"codex"') + 'hosts = ["vps-hub", "mac"]\n'
     local_config.write_text("schema_version = 1\n" + override)
     routing_policy = tmp_path / "routing.toml"
     routing_policy.write_text(override)
     env = {"HOME": str(home), "ROUTING_POLICY": str(routing_policy)}
-    assert lead_of.load_lead_hosts(env, root=root, home=home) == ("bigmac",)
+    assert lead_of.load_lead_hosts(env, root=root, home=home) == ("vps-hub",)
     assert lead_of.load_lead_launch(env, root=root, home=home)["provider"] == "hermes"
     with pytest.raises(lead_of.EnsureError, match="target host 'mac' refused"):
         lead_of.check_hermes_host("hermes", "mac", env=env, root=root, home=home)
 
 
 def test_local_host_name_uses_the_short_lowercased_os_hostname(monkeypatch):
-    monkeypatch.setenv("ADE_LOCAL_HOST", "bigmac")
+    monkeypatch.setenv("ADE_LOCAL_HOST", "vps-hub")
     monkeypatch.setattr(lead_of.socket, "gethostname", lambda: "Mac.example.org")
     assert lead_of.local_host_name() == "mac"
     monkeypatch.setattr(lead_of.socket, "gethostname", lambda: "localhost")
@@ -481,14 +513,16 @@ def test_local_host_name_uses_the_short_lowercased_os_hostname(monkeypatch):
     assert lead_of.local_host_name() is None
 
 
-def test_check_hermes_host_allows_bigmac_and_refuses_everything_else(tmp_path):
+def test_check_hermes_host_allows_vps_hub_and_refuses_everything_else(tmp_path):
     env = {"HOME": str(tmp_path)}
-    lead_of.check_hermes_host("hermes", "bigmac", env=env)
-    lead_of.check_hermes_host("hermes", "BigMac.local", env=env)
+    lead_of.check_hermes_host("hermes", "vps-hub", env=env)
+    lead_of.check_hermes_host("hermes", "VPS-Hub.example.net", env=env)
     lead_of.check_hermes_host("claude", "mac", env=env)  # only a Hermes launch is guarded
     lead_of.check_hermes_host(None, None, env=env)
-    with pytest.raises(lead_of.EnsureError, match=r"hermes leads run only on \['bigmac'\].*target host 'mac' refused"):
+    with pytest.raises(lead_of.EnsureError, match=r"hermes leads run only on \['vps-hub'\].*target host 'mac' refused"):
         lead_of.check_hermes_host("Hermes", "mac", env=env)
+    with pytest.raises(lead_of.EnsureError, match=r"hermes leads run only on \['vps-hub'\].*target host 'bigmac' refused"):
+        lead_of.check_hermes_host("hermes", "bigmac", env=env)  # the pre-2026-12-19 Hermes host is refused now
     for unknown in (None, "", "local", "localhost", "-x"):
         with pytest.raises(lead_of.EnsureError, match="cannot be determined"):
             lead_of.check_hermes_host("hermes", unknown, env=env)
@@ -513,7 +547,7 @@ def test_ensure_refuses_a_hermes_lead_on_mac_and_dry_run_says_the_same(world, mo
     monkeypatch.setattr(lead_of.socket, "gethostname", lambda: "mac.local")
     px = Paseo({A: {"Archived": True}})
     record(world)
-    mac = _on(world, "bigmac")  # disagreeing fleet metadata cannot bypass the guard
+    mac = _on(world, "vps-hub")  # disagreeing fleet metadata cannot bypass the guard
     for dry in (True, False):
         with pytest.raises(lead_of.EnsureError, match="target host 'mac' refused; no lead opened"):
             lead_of.ensure_repo_lead(
@@ -526,7 +560,7 @@ def test_ensure_refuses_a_hermes_lead_on_mac_and_dry_run_says_the_same(world, mo
     assert px.launches == [] and recorded(world) == A
 
 
-def test_ensure_opens_a_hermes_lead_on_bigmac(world):
+def test_ensure_opens_a_hermes_lead_on_vps_hub(world):
     px = Paseo({A: {"Archived": True}})
     record(world)
     px.plan = lambda repo, *, cwd, lead_hint, env=None: list(HERMES_FLAGS)
@@ -543,7 +577,7 @@ def test_ensure_host_resolver_is_injectable_and_an_unknown_host_is_refused(world
     with pytest.raises(lead_of.EnsureError, match="target host 'mac' refused"):
         px.ensure(world, host_resolver=lambda _env: "mac")
     assert px.launches == []
-    out = px.ensure(_on(world, "mac"), host_resolver=lambda _env: "bigmac", identify=lambda *a, **k: True)
+    out = px.ensure(_on(world, "mac"), host_resolver=lambda _env: "vps-hub", identify=lambda *a, **k: True)
     assert out["status"] == "opened"
 
 
@@ -1173,7 +1207,7 @@ def test_cli_list_check_follows_succession_before_advertising_ensure(world, monk
 
 
 def test_registered_repo_uses_profile_and_model_override(tmp_path):
-    root, home = _config_root(tmp_path, LAUNCH_BODY + 'hosts = ["bigmac"]\n')
+    root, home = _config_root(tmp_path, LAUNCH_BODY + 'hosts = ["vps-hub"]\n')
     (root / "config/lead-profiles.toml").write_text(
         '[lead_profiles]\npilot = {model = "anthropic:other-model"}\n',
     )
@@ -1182,7 +1216,7 @@ def test_registered_repo_uses_profile_and_model_override(tmp_path):
     assert flags[:2] == ["--provider", "hermes-pilot/anthropic:other-model"]
     flags = lead_of.plan_lead_launch("another", cwd="/c", lead_hint=A, env=env, root=root, home=home)
     assert flags[:2] == ["--provider", "hermes/m"]
-    lead_of.check_hermes_host("Hermes-Pilot", "BigMac.local", env=env, root=root, home=home)
+    lead_of.check_hermes_host("Hermes-Pilot", "VPS-Hub.example.net", env=env, root=root, home=home)
     with pytest.raises(lead_of.EnsureError, match="target host 'mac' refused"):
         lead_of.check_hermes_host("Hermes-Pilot", "mac", env=env, root=root, home=home)
 
@@ -1191,3 +1225,23 @@ def test_shipped_pilot_inherits_lead_model(tmp_path):
     flags = lead_of.plan_lead_launch("djbclark-ade", cwd="/c", lead_hint=A, env={"HOME": str(tmp_path)})
     assert flags[:2] == ["--provider", "hermes-djbclark-ade/anthropic:claude-opus-5-5"]
     assert "--mode" not in flags
+
+
+# Current-tense docs must name the Hermes host through `[lead_launch].hosts`, never hardcode the pre-migration
+# host (2026-12-19 bigmac -> vps-hub migration, #1655). Dated research snapshots and history are exempt.
+_CURRENT_HERMES_DOCS = (
+    "AGENTS.md",
+    "agents/README.md",
+    "docs/archived-send-guard.md",
+    "docs/hermes-lead-profiles.md",
+    "docs/mcp-servers.md",
+    "docs/model-routing.md",
+    "skills/self-handoff/SKILL.md",
+)
+_STALE_HERMES_HOST_CLAIM = re.compile(r"Hermes runs on `?bigmac|runs on the Hermes host \(`bigmac`\)", re.IGNORECASE)
+
+
+@pytest.mark.parametrize("rel", _CURRENT_HERMES_DOCS)
+def test_current_docs_do_not_hardcode_the_old_hermes_host(rel):
+    text = (ROOT / rel).read_text(encoding="utf-8")
+    assert not _STALE_HERMES_HOST_CLAIM.search(text), f"{rel} still says Hermes runs on bigmac"

@@ -467,8 +467,15 @@ test("the watcher launch guard rejects repo cwd and previously occupied windows"
   const ctx = { paseo: d.paseo };
   await guard({ request }, ctx);
   await assert.rejects(guard({ request: { ...request, cwd: gitDir.repo } }, ctx), /fresh home workspace/);
-  d.state.agents.push(agentRec());
+  const other = agentRec({ id: "other-agent" });
+  d.state.agents.push(other);
   await assert.rejects(guard({ request }, ctx), /fresh home workspace/);
+  d.state.agents.length = 0;
+  d.state.agents.push(agentRec({ id: "self-agent" }));
+  await guard({ request: { ...request, agentId: "self-agent" } }, ctx);
+  d.state.windows[WID].workspaceDirectory = join(tmpdir(), "paseo-ws-not-home");
+  d.state.windows[WID].cwd = userInfo().homedir;
+  await guard({ request: { ...request, agentId: "self-agent" } }, ctx);
   await guard({ request: { ...request, reason: "resume" } }, ctx);
 });
 

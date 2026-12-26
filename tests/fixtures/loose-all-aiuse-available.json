@@ -1,0 +1,280 @@
+{
+  "age_seconds": 77.6,
+  "available": [
+    {
+      "account": "account-1@example.invalid",
+      "age_seconds": 1475640.7,
+      "available_at": null,
+      "binding_window": "Cloud credits",
+      "floor_percent": 10.0,
+      "headroom_percent": 100.0,
+      "pool_family": null,
+      "pool_id": "googledeveloper:default",
+      "provider": "googledeveloper",
+      "requires_operator_approval": true,
+      "usable_now": true,
+      "vendor": "googledeveloper",
+      "windows": [
+        {
+          "headroom_percent": 100.0,
+          "label": "Cloud credits",
+          "remaining_percent": 100.0,
+          "resets_at": "2027-11-21T14:31:23+00:00",
+          "state": "ok",
+          "window_minutes": null
+        }
+      ]
+    },
+    {
+      "account": "account-2@example.invalid",
+      "age_seconds": 77.3,
+      "available_at": null,
+      "binding_window": "Welcome credit",
+      "floor_percent": 10.0,
+      "headroom_percent": 100.0,
+      "pool_family": null,
+      "pool_id": "googledeveloper:default",
+      "provider": "googledeveloper",
+      "requires_operator_approval": true,
+      "usable_now": true,
+      "vendor": "googledeveloper",
+      "windows": [
+        {
+          "headroom_percent": 100.0,
+          "label": "Welcome credit",
+          "remaining_percent": 100.0,
+          "resets_at": "2027-01-28T23:59:59+00:00",
+          "state": "ok",
+          "window_minutes": null
+        }
+      ]
+    },
+    {
+      "account": "t-e",
+      "age_seconds": 76.3,
+      "available_at": null,
+      "binding_window": "ClinePass monthly",
+      "floor_percent": 20.0,
+      "headroom_percent": 62.0,
+      "pool_family": null,
+      "pool_id": "clinepass:default",
+      "provider": "clinepass",
+      "usable_now": true,
+      "vendor": "clinepass",
+      "windows": [
+        {
+          "headroom_percent": 94.0,
+          "label": "ClinePass 5-hour",
+          "remaining_percent": 94.0,
+          "resets_at": "2026-12-20T19:14:55+00:00",
+          "state": "ok",
+          "window_minutes": 300
+        },
+        {
+          "headroom_percent": 98.0,
+          "label": "ClinePass weekly",
+          "remaining_percent": 98.0,
+          "resets_at": "2026-12-27T14:14:55+00:00",
+          "state": "ok",
+          "window_minutes": 10080
+        },
+        {
+          "headroom_percent": 62.0,
+          "label": "ClinePass monthly",
+          "remaining_percent": 62.0,
+          "resets_at": "2026-12-21T12:13:37+00:00",
+          "state": "ok",
+          "window_minutes": 43200
+        }
+      ]
+    },
+    {
+      "account": "dclark-us",
+      "age_seconds": 75.3,
+      "available_at": null,
+      "binding_window": "ClinePass weekly",
+      "floor_percent": 20.0,
+      "headroom_percent": 59.0,
+      "pool_family": null,
+      "pool_id": "clinepass:default",
+      "provider": "clinepass",
+      "usable_now": true,
+      "vendor": "clinepass",
+      "windows": [
+        {
+          "headroom_percent": 100.0,
+          "label": "ClinePass 5-hour",
+          "remaining_percent": 100.0,
+          "resets_at": null,
+          "state": "ok",
+          "window_minutes": 300
+        },
+        {
+          "headroom_percent": 59.0,
+          "label": "ClinePass weekly",
+          "remaining_percent": 59.0,
+          "resets_at": "2026-12-24T05:35:47+00:00",
+          "state": "ok",
+          "window_minutes": 10080
+        },
+        {
+          "headroom_percent": 59.0,
+          "label": "ClinePass monthly",
+          "remaining_percent": 59.0,
+          "resets_at": "2026-12-31T13:56:45+00:00",
+          "state": "ok",
+          "window_minutes": 43200
+        }
+      ]
+    },
+    {
+      "account": "dclark",
+      "age_seconds": 77.3,
+      "available_at": null,
+      "binding_window": "OpenCode Go weekly",
+      "floor_percent": 20.0,
+      "headroom_percent": 59.0,
+      "pool_family": null,
+      "pool_id": "opencode:go",
+      "provider": "opencode-go",
+      "usable_now": true,
+      "vendor": "opencode",
+      "windows": [
+        {
+          "headroom_percent": 100.0,
+          "label": "OpenCode Go 5-hour",
+          "remaining_percent": 100.0,
+          "resets_at": "2026-12-20T19:22:29+00:00",
+          "state": "ok",
+          "window_minutes": 300
+        },
+        {
+          "headroom_percent": 59.0,
+          "label": "OpenCode Go weekly",
+          "remaining_percent": 59.0,
+          "resets_at": "2026-12-21T00:00:00+00:00",
+          "state": "ok",
+          "window_minutes": 10080
+        },
+        {
+          "headroom_percent": 60.0,
+          "label": "OpenCode Go monthly",
+          "remaining_percent": 60.0,
+          "resets_at": "2027-01-01T13:48:52+00:00",
+          "state": "ok",
+          "window_minutes": 43200
+        }
+      ]
+    },
+    {
+      "account": "account-1@example.invalid",
+      "age_seconds": 63.3,
+      "available_at": null,
+      "binding_window": "Codex weekly quota (2)",
+      "floor_percent": 5.0,
+      "headroom_percent": 23.0,
+      "pool_family": "default",
+      "pool_id": "openai:codex",
+      "provider": "codex",
+      "usable_now": true,
+      "vendor": "openai",
+      "windows": [
+        {
+          "headroom_percent": 23.0,
+          "label": "Codex weekly quota (2)",
+          "pool_family": "default",
+          "remaining_percent": 23.0,
+          "resets_at": "2026-12-26T21:58:43+00:00",
+          "state": "ok",
+          "window_minutes": 10080
+        }
+      ]
+    },
+    {
+      "account": "djbclark",
+      "age_seconds": 77.3,
+      "available_at": null,
+      "binding_window": "OpenCode Go weekly",
+      "floor_percent": 20.0,
+      "headroom_percent": 17.0,
+      "pool_family": null,
+      "pool_id": "opencode:go",
+      "provider": "opencode-go",
+      "usable_now": true,
+      "vendor": "opencode",
+      "windows": [
+        {
+          "headroom_percent": 100.0,
+          "label": "OpenCode Go 5-hour",
+          "remaining_percent": 100.0,
+          "resets_at": "2026-12-20T18:39:26+00:00",
+          "state": "ok",
+          "window_minutes": 300
+        },
+        {
+          "headroom_percent": 17.0,
+          "label": "OpenCode Go weekly",
+          "remaining_percent": 17.0,
+          "resets_at": "2026-12-21T00:00:00+00:00",
+          "state": "ok",
+          "window_minutes": 10080
+        },
+        {
+          "headroom_percent": 54.0,
+          "label": "OpenCode Go monthly",
+          "remaining_percent": 54.0,
+          "resets_at": "2027-01-10T17:56:18+00:00",
+          "state": "ok",
+          "window_minutes": 43200
+        }
+      ]
+    }
+  ],
+  "excluded": [],
+  "fresh": false,
+  "generated_at": "2026-12-20T15:10:52.497014+00:00",
+  "schema_version": "1.10",
+  "stale_pools": [
+    {
+      "account": "account-1@example.invalid",
+      "age_seconds": 1475640.7,
+      "pool_family": null,
+      "provider": "googledeveloper"
+    }
+  ],
+  "unavailable": [
+    {
+      "account": "t-e",
+      "available_at": "2026-12-21T00:00:00+00:00",
+      "binding_window": "OpenCode Go weekly",
+      "floor_percent": 20.0,
+      "headroom_percent": 0.0,
+      "pool_family": null,
+      "pool_id": "opencode:go",
+      "provider": "opencode-go",
+      "reason": "exhausted"
+    },
+    {
+      "account": "account-1@example.invalid",
+      "available_at": "2027-01-16T00:00:00+00:00",
+      "binding_window": "OpenAI API credits",
+      "floor_percent": 10.0,
+      "headroom_percent": 0.0,
+      "pool_family": "openai_api",
+      "pool_id": "openai:openai_api",
+      "provider": "codex",
+      "reason": "exhausted"
+    },
+    {
+      "account": "djbclark",
+      "available_at": null,
+      "binding_window": null,
+      "floor_percent": 20.0,
+      "headroom_percent": null,
+      "pool_family": null,
+      "pool_id": "clinepass:default",
+      "provider": "clinepass",
+      "reason": "no_reading"
+    }
+  ]
+}

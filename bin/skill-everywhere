@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Make a shared skill visible to every agent TUI on this machine by
 # symlinking it into each TUI's user-level skills dir.
+#     skill-everywhere --refresh-secretspec  updater-only sync of the two broker skills
 #     skill-everywhere --all                sync every public/private/site/handqa/secretspec/chrome-use shared skill
 #     skill-everywhere --adopt-legacy-links --all  also migrate/clean pre-ledger canonical ~/ops/site-{private,public-djbclark} links/copies
 #     skill-everywhere --check --all        verify every installed target; exit 1 for gaps; one warning per absent root
@@ -228,6 +229,8 @@ _is_site_or_priv_src() {
 }
 _record_skill_link() {
   local dest=$1 src=$2
+  # Only these two broker skill dirs belong in the ledger. Add any future
+  # packaged skill here so its live links can migrate across package versions.
   if _is_site_or_priv_src "$src" ||
     [[ $src == "$secretspec_root/secretspec" || $src == "$secretspec_root/sudo-secretspec" ]]; then
     _ledger_set_entry link "$dest" "$src"
@@ -346,18 +349,34 @@ grokbot|copy ~/agent-data/workflows
 # `<target>:<skill>` pairs where the skill's own tool writes SKILL.md in place, so no link into our tracked source.
 self_managed='gemini:graft'
 
-mode=link dry=0 all=0 adopt_legacy=0
+mode=link dry=0 all=0 adopt_legacy=0 refresh_secretspec=0
 while [[ ${1:-} == -* ]]; do
   case $1 in
     --check) mode=check ;; --remove) mode=remove ;; --dry-run|-n) dry=1 ;; --all) all=1 ;;
     --adopt-legacy-links) adopt_legacy=1 ;;
+    --refresh-secretspec) refresh_secretspec=1 ;;
     *) echo "error: unknown option $1" >&2; exit 2 ;;
   esac
   shift
 done
-rc=0
+rc=0 conflicts=0
+if ((refresh_secretspec)); then
+  if [[ $# != 0 || $mode != link ]] || ((all || adopt_legacy)); then
+    echo 'error: --refresh-secretspec accepts only --dry-run' >&2
+    exit 2
+  fi
+  if [[ ! -f $secretspec_binary || ! -x $secretspec_binary ]]; then
+    echo 'SKIPPED secretspec-skills (sudo-secretspec is unavailable)'
+    exit 0
+  fi
+  set -- secretspec sudo-secretspec
+fi
 if [[ -n $secretspec_package_error ]] && { ((all)) || [[ " $* " == *" secretspec "* || " $* " == *" sudo-secretspec "* ]]; }; then
-  printf 'warning: sudo-secretspec package discovery: %s\n' "$secretspec_package_error" >&2
+  if ((refresh_secretspec)); then
+    printf 'WARNING sudo-secretspec package discovery: %s\n' "${secretspec_package_error//$'\n'/ }"
+  else
+    printf 'warning: sudo-secretspec package discovery: %s\n' "$secretspec_package_error" >&2
+  fi
 fi
 if ((all)); then
   [[ $# == 0 && $mode != remove ]] || { echo 'error: --all accepts no names and cannot be used with --remove' >&2; exit 2; }
@@ -407,7 +426,30 @@ target_installed() {
   esac
 }
 # would <msg> | <cmd...>: print in dry-run mode, else run the command.
-act() { local msg=$1; shift; if ((dry)); then printf '  %-13s would %s\n' "$bin" "$msg"; else "$@"; fi; }
+act() {
+  local msg=$1
+  shift
+  if ((dry)); then
+    if ((refresh_secretspec)); then
+      printf 'WOULD_UPDATE would %s\n' "${msg//$'\n'/ }"
+    else
+      printf '  %-13s would %s\n' "$bin" "$msg"
+    fi
+  else
+    "$@" || return $?
+    if ((refresh_secretspec)); then
+      printf 'UPDATED %s\n' "${msg//$'\n'/ }"
+    fi
+  fi
+}
+report_conflict() {
+  if ((refresh_secretspec)); then
+    printf 'FAILED_ONCE %q (%q)\n' "$1" "$2"
+    conflicts=1
+  else
+    rc=1
+  fi
+}
 
 # Grok Bot (target added 2026-10-23) reads <dir>/<slug>/SKILL.md as plain
 # files on its own Linux box, where no link into a Mac checkout can resolve.
@@ -514,7 +556,8 @@ copy_target() {  # copy_target <dir>; uses $bin $name $src $mode $dry
   local dir=${1/#\~/$HOME} dest state tmp bad
   if [[ ! -d $dir ]]; then printf '  %-13s not installed (no %s)\n' "$bin" "$dir"; return; fi
   dest="$dir/ade-$name"
-  if [[ ! -e $dest ]]; then state=missing
+  if ((refresh_secretspec)) && [[ -L $dest ]]; then state="other link -> $(greadlink "$dest")"
+  elif [[ ! -e $dest ]]; then state=missing
   elif [[ ! -f $dest/.skill-everywhere ]]; then state="real dir/file (not ours)"
   elif [[ ! -f $src/SKILL.md ]]; then state="copy of a removed skill"
   else state=render
@@ -584,7 +627,13 @@ copy_target() {  # copy_target <dir>; uses $bin $name $src $mode $dry
           printf '  %-13s copy failed; left alone\n' "$bin"
           rc=1
         fi
-      else printf '  %-13s %s; left alone\n' "$bin" "$state"; rc=1; fi ;;
+      else
+        printf '  %-13s %s; left alone\n' "$bin" "$state"
+        case $state in
+          "real dir/file (not ours)"|other\ link*) report_conflict "$dest" "$state" ;;
+          *) rc=1 ;;
+        esac
+      fi ;;
   esac
 }
 
@@ -608,6 +657,11 @@ for name in "$@"; do
   elif [[ -f $handqa_root/$name/SKILL.md ]]; then src="$handqa_root/$name"
   elif [[ -f $secretspec_root/$name/SKILL.md ]]; then src="$secretspec_root/$name"
   elif [[ -f $chrome_root/$name/SKILL.md ]]; then src="$chrome_root/$name"
+  elif ((refresh_secretspec)); then
+    if [[ -z $secretspec_package_error ]]; then
+      printf 'WARNING %s/SKILL.md is unavailable under the configured skill roots\n' "$name"
+    fi
+    continue
   elif [[ $name == paseo ]]; then
     paseo_named=1
     continue  # not a skill of ours: `skill-everywhere paseo` is only the paseo_step below (ade-update's fix command)
@@ -678,7 +732,11 @@ for name in "$@"; do
     if [[ -L $link && "$(greadlink "$link")" == "$src" ]]; then state=linked
     elif [[ -L $link && -e $src && "$(grealpath "$link" 2>/dev/null)" == "$(grealpath "$src")" ]]; then
       state="chained via $(greadlink "$link")"
-    elif [[ -L $link && ! -e $link ]]; then state="dangling -> $(greadlink "$link")"
+    elif [[ -L $link && ! -e $link && $refresh_secretspec == 0 ]]; then
+      state="dangling -> $(greadlink "$link")"
+    elif ((refresh_secretspec)) && [[ -L $link && ! -e $link && "$(greadlink "$link")" == "$secretspec_checkout/$name" ]]; then
+      # Pre-ledger default checkout link whose target is gone: ours, relink it (any other foreign target still fails closed).
+      state="dangling -> $(greadlink "$link")"
     elif [[ -L $link ]] && _ledger_has_link "$link" "$(greadlink "$link")"; then
       state="migrating from $(greadlink "$link")"
     elif [[ -L $link ]] && _is_canonical_legacy_link "$(greadlink "$link")" "$name"; then
@@ -734,12 +792,22 @@ for name in "$@"; do
             _record_skill_link "$link" "$src"
             printf '  %-13s relinked (was %s)\n' "$bin" "$state"
           fi
-        elif ((third_party)) && [[ $state == "real dir/file (not ours)" ]]; then
+        elif ((third_party && !refresh_secretspec)) && [[ $state == "real dir/file (not ours)" ]]; then
           printf '  %-13s %s; left alone (third-party skill: a note, not an error)\n' "$bin" "$state"
-        else printf '  %-13s %s; left alone\n' "$bin" "$state"; rc=1; fi ;;
+        else
+          printf '  %-13s %s; left alone\n' "$bin" "$state"
+          report_conflict "$link" "$state"
+        fi ;;
     esac
   done <<<"$targets"
 done
+
+if ((refresh_secretspec)); then
+  _save_ledger
+  # Exit 3 with FAILED_ONCE markers only when every error was a collision.
+  if ((rc == 0 && conflicts)); then exit 3; fi
+  exit "$rc"
+fi
 
 # Paseo's own skill. The Paseo daemon syncs ~/.agents/skills/paseo (and ~/.claude/skills/paseo, plus
 # ~/.gemini/config/skills/paseo for Antigravity — not ~/.gemini/skills/paseo) and marks them with

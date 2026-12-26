@@ -129,13 +129,14 @@ def test_a_word_send_that_is_not_the_verb_passes_after_judging_nothing(sw):
 def test_a_live_target_passes_unchanged(sw):
     sw.live(**{A: False})
     argv = ["send", "--json", "--no-wait", "--", A, "hello there"]
-    p = sw.run(*argv)
-    assert p.returncode == 0 and sw.sends() == [argv] and p.stderr == ""
+    p = sw.run(*argv, env={"ADE_LOCAL_HOST": "vps-hub", "ADE_LOCAL_SERVER_ID": "srv_VPS"})
+    assert p.returncode == 0 and sw.sends() == [argv]
+    assert p.stderr == f"ade-paseo-guard: target {A} found on vps-hub (srv_VPS)\n"
 
 
 def test_an_unknown_target_passes_and_the_real_paseo_reports_it(sw):
-    p = sw.run("send", STRANGER, "hi")
-    assert sw.sends() == [["send", STRANGER, "hi"]] and p.returncode == 0
+    p = sw.run("send", STRANGER, "hi", env={"ADE_LOCAL_HOST": "vps-hub", "ADE_LOCAL_SERVER_ID": "srv_VPS"})
+    assert sw.sends() == [["send", STRANGER, "hi"]] and p.returncode == 0 and p.stderr == ""
 
 
 def test_a_replaced_target_is_redirected_and_the_real_paseo_receives_the_successor(sw):

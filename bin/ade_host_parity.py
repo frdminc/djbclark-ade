@@ -31,8 +31,9 @@ except ImportError:  # pragma: no cover - optional when TOML parser unavailable 
     ade_fleet_config = None  # type: ignore[assignment]
 
 PROVIDERS = ("claude", "codex", "pi")
-TOOLS = ("git-commit-own", "bgrun", "ade-self-session", "python3", "rg", "gsed")
-PI_EXTENSIONS = ("dynamic-defaults", "service-context")
+# GNU sed is not a which-only name: gsed, or sed when it is GNU sed. See _gnu_sed_gap.
+TOOLS = ("git-commit-own", "bgrun", "ade-self-session", "python3", "rg")
+PI_EXTENSIONS = ("dynamic-defaults", "service-context", "context-handoff", "wait-guard")
 SCHEMA = 1
 MAX_REPORT_AGE = 15 * 60
 MAX_PASEO_CONFIG_BYTES = 2 * 1024 * 1024
@@ -1061,6 +1062,35 @@ def _pi_extensions(home: Path, repo: Path, pi_home: Path) -> set[str]:
     return available
 
 
+def _is_gnu_sed(program: str) -> bool:
+    """True when ``program --version`` exits 0 and its first line says GNU sed."""
+    try:
+        version = subprocess.run(
+            [program, "--version"], check=False, capture_output=True, text=True, timeout=3,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return version.returncode == 0 and "GNU sed" in version.stdout.partition("\n")[0]
+
+
+def _gnu_sed_gap(path: str | None) -> str | None:
+    """Missing key when GNU sed is not reachable on ``path``, else None.
+
+    ``gsed`` that is GNU sed passes. Otherwise ``sed`` that reports GNU sed passes.
+    A ``gsed`` that exists but is not GNU sed is ``path:gsed-not-gnu``. No GNU sed
+    at all keeps ``path:gsed``, the key transfer checks already match on.
+    """
+    gsed = shutil.which("gsed", path=path)
+    if gsed and _is_gnu_sed(gsed):
+        return None
+    sed = shutil.which("sed", path=path)
+    if sed and _is_gnu_sed(sed):
+        return None
+    if gsed:
+        return "path:gsed-not-gnu"
+    return "path:gsed"
+
+
 def check(server_id: str, providers, *, home: Path | None = None,
           repo: Path | None = None, instructions: Path | None = None,
           claude_dirs=(), pi_home: Path | None = None, path: str | None = None,
@@ -1074,14 +1104,9 @@ def check(server_id: str, providers, *, home: Path | None = None,
     missing = {f"instructions:{name}" for name in ("AGENTS.md", "CLAUDE.md")
                if not _targets(home / name, instructions)}
     missing.update(f"path:{name}" for name in TOOLS if not shutil.which(name, path=path))
-    gsed = shutil.which("gsed", path=path)
-    if gsed:
-        try:
-            version = subprocess.run([gsed, "--version"], check=False, capture_output=True, text=True, timeout=3)
-            if version.returncode or "GNU sed" not in version.stdout:
-                missing.add("path:gsed-not-gnu")
-        except (OSError, subprocess.TimeoutExpired):
-            missing.add("path:gsed-not-gnu")
+    gap = _gnu_sed_gap(path)
+    if gap:
+        missing.add(gap)
     if "claude" in providers:
         default_dir = home / ".claude"
         try:
