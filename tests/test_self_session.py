@@ -6,8 +6,10 @@ import fcntl
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -274,6 +276,38 @@ def setup(tmp_path):
     checkpoint = tmp_path / 'brief.md'
     checkpoint.write_text('Goal, existing authority, completed work, next action, dirty-state and ownership notes.\n')
     return service, native, checkpoint
+
+
+def _inside_git_repo(path: Path) -> bool:
+    if ss.Service.git_entry_above(path):
+        return True
+    env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+    env['LC_ALL'] = 'C'
+    r = subprocess.run(['git', '-C', str(path), 'rev-parse', '--git-dir'],
+                       env=env, capture_output=True, text=True, check=False)
+    return r.returncode == 0
+
+
+@pytest.fixture
+def nongit_parent(tmp_path):
+    """Directory outside any git repository, even when --basetemp sits inside a checkout."""
+    if not _inside_git_repo(tmp_path):
+        yield tmp_path
+        return
+    for root in dict.fromkeys((tempfile.gettempdir(), '/tmp', '/var/tmp')):
+        cand = Path(root)
+        if not cand.is_dir() or _inside_git_repo(cand):
+            continue
+        try:
+            d = tempfile.mkdtemp(prefix='ade-nongit-', dir=root)
+        except OSError:
+            continue
+        try:
+            yield Path(d)
+        finally:
+            shutil.rmtree(d)
+        return
+    pytest.skip('no non-git temporary directory available')
 
 
 @pytest.mark.parametrize("payload, diagnostic", [
@@ -5843,7 +5877,7 @@ def test_private_fetch_with_public_pushurl_is_refused(tmp_path, monkeypatch):
     assert 'djbclark/public-mirror' in seen
 
 
-def test_nongit_parent_with_multiple_worktrees_handoff_and_finish_claims(setup, tmp_path):
+def test_nongit_parent_with_multiple_worktrees_handoff_and_finish_claims(setup, nongit_parent):
     """Non-Git parent cwd (`head=None`) with multiple child git worktrees:
     - pre-handoff `--worktree` records owned-by-predecessor and unclaimed worktrees (with HEADs),
       and emits an unclaimed advisory;
@@ -5854,7 +5888,7 @@ def test_nongit_parent_with_multiple_worktrees_handoff_and_finish_claims(setup, 
     import ade_claims
 
     service, native, brief = setup
-    parent = tmp_path / 'shizuku-all'
+    parent = nongit_parent / 'shizuku-all'
     parent.mkdir()
     wt_owned = _init_repo_with_remote(parent / 'plus-integration', 'https://github.com/djbclark/shizuku.git')
     wt_unclaimed = _init_repo_with_remote(parent / 'tendcf-sync', 'https://github.com/djbclark/shizuku.git')
@@ -5866,7 +5900,9 @@ def test_nongit_parent_with_multiple_worktrees_handoff_and_finish_claims(setup, 
             check=True,
         )
 
-    # Use real git for non-Git parent + real child git worktrees; Fake Native for Paseo calls
+    # Use real git for non-Git parent + real child git worktrees; Fake Native for Paseo calls.
+    # Preserve PATH so git_head finds git even on hosts like NixOS where os.defpath lacks it.
+    service.env.setdefault('PATH', os.environ.get('PATH', os.defpath))
     service.runner = lambda argv, **kw: subprocess.run(argv, **kw) if argv and argv[0] == 'git' else native(argv, **kw)
     native.rows[PRED]['Cwd'] = str(parent)
     service.env['PASEO_AGENT_CWD'] = str(parent)
@@ -5968,14 +6004,14 @@ def test_nongit_parent_without_worktree_flag_emits_unclaimed_recovery_guidance(s
     assert any('non-Git parent cwd (unclaimed, not a conflict)' in m for m in msgs)
 
 
-def test_creation_refused_and_reconcile_error_isolation_for_intended_worktrees(setup, tmp_path, monkeypatch):
+def test_creation_refused_and_reconcile_error_isolation_for_intended_worktrees(setup, nongit_parent, monkeypatch):
     """F6 & F7:
     - Replacing a creation-refused record without re-passing --worktree inherits intended_worktrees and re-audits;
     - A reconcile_intended_worktrees exception records intended_worktrees_error without overwriting claims_rebind_error."""
     import ade_claims
 
     service, native, brief = setup
-    parent = tmp_path / 'parent-refused'
+    parent = nongit_parent / 'parent-refused'
     parent.mkdir()
     wt = _init_repo_with_remote(parent / 'wt-a', 'https://github.com/djbclark/shizuku.git')
     subprocess.run(
@@ -5983,6 +6019,7 @@ def test_creation_refused_and_reconcile_error_isolation_for_intended_worktrees(s
          'commit', '--allow-empty', '-q', '-m', 'init'],
         check=True,
     )
+    service.env.setdefault('PATH', os.environ.get('PATH', os.defpath))
     service.runner = lambda argv, **kw: subprocess.run(argv, **kw) if argv and argv[0] == 'git' else native(argv, **kw)
     native.rows[PRED]['Cwd'] = str(parent)
     service.env['PASEO_AGENT_CWD'] = str(parent)
@@ -6020,13 +6057,13 @@ def test_creation_refused_and_reconcile_error_isolation_for_intended_worktrees(s
     assert 'OSError: boom' in out['intended_worktrees_error']
 
 
-def test_retry_ready_recovery_inherits_intended_worktrees(setup, tmp_path):
+def test_retry_ready_recovery_inherits_intended_worktrees(setup, nongit_parent):
     """Codex P1 #4732208013: resuming a retry-ready record via handoff() without --worktree
     inherits intended_worktrees, re-audits conflicts fail-closed, and preserves them on the new record."""
     import ade_claims
 
     service, native, brief = setup
-    parent = tmp_path / 'parent-retry-ready'
+    parent = nongit_parent / 'parent-retry-ready'
     parent.mkdir()
     wt = _init_repo_with_remote(parent / 'wt-r', 'https://github.com/djbclark/shizuku.git')
     subprocess.run(
@@ -6034,6 +6071,7 @@ def test_retry_ready_recovery_inherits_intended_worktrees(setup, tmp_path):
          'commit', '--allow-empty', '-q', '-m', 'init'],
         check=True,
     )
+    service.env.setdefault('PATH', os.environ.get('PATH', os.defpath))
     service.runner = lambda argv, **kw: subprocess.run(argv, **kw) if argv and argv[0] == 'git' else native(argv, **kw)
     native.rows[PRED]['Cwd'] = str(parent)
     service.env['PASEO_AGENT_CWD'] = str(parent)

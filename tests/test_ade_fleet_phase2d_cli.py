@@ -600,7 +600,8 @@ def test_self_session_cross_host_handoff_accept_cas_tier1_and_fenced_rollback(tm
     # 1. Unlabeled human chat (no --headless, no ade.lead_mode=headless) falls back cleanly to local!
     seen_unlab: list[list[str]] = []
     env_unlab = {
-        "HOME": str(tmp_path), "PASEO_AGENT_ID": A, "PASEO_WORKSPACE_ID": "wks_0123456789abcdef",
+        "HOME": str(tmp_path), "PATH": os.environ.get("PATH", os.defpath),
+        "PASEO_AGENT_ID": A, "PASEO_WORKSPACE_ID": "wks_0123456789abcdef",
         "ADE_LOCAL_SERVER_ID": "srv_BIGMAC", "ADE_LOCAL_HOST": "bigmac", "ADE_SELF_SESSION_SKIP_QUOTA": "1",
     }
     svc_unlab = ss.Service(
@@ -694,7 +695,8 @@ def test_self_session_cross_host_handoff_accept_cas_tier1_and_fenced_rollback(tm
         "next_action": "Resume demo on vps-hub",
     }), encoding="utf-8")
     env_succ = {
-        "HOME": str(vps_home_root), "PASEO_AGENT_ID": B, "ADE_LOCAL_SERVER_ID": "srv_VPS",
+        "HOME": str(vps_home_root), "PATH": os.environ.get("PATH", os.defpath),
+        "PASEO_AGENT_ID": B, "ADE_LOCAL_SERVER_ID": "srv_VPS",
         "ADE_LOCAL_HOST": "vps-hub",
     }
     archived_ids: set[str] = set()
@@ -766,7 +768,8 @@ def test_self_session_fleet_rollback_after_deadline_fences_late_accept(tmp_path:
     })
 
     env_pred = {
-        "HOME": str(tmp_path), "PASEO_AGENT_ID": A, "PASEO_WORKSPACE_ID": "wks_0123456789abcdef",
+        "HOME": str(tmp_path), "PATH": os.environ.get("PATH", os.defpath),
+        "PASEO_AGENT_ID": A, "PASEO_WORKSPACE_ID": "wks_0123456789abcdef",
         "ADE_LOCAL_SERVER_ID": "srv_BIGMAC", "ADE_LOCAL_HOST": "bigmac",
     }
     vps_rb_home = tmp_path / "vps-rb-home"
@@ -807,7 +810,9 @@ def test_self_session_fleet_rollback_after_deadline_fences_late_accept(tmp_path:
         "next_action": "Late takeover attempt",
     }), encoding="utf-8")
     svc_succ = ss.Service(
-        vps_state, vps_paseo_home, env={"HOME": str(vps_rb_home), "PASEO_AGENT_ID": B, "ADE_LOCAL_SERVER_ID": "srv_VPS"},
+        vps_state, vps_paseo_home,
+        env={"HOME": str(vps_rb_home), "PATH": os.environ.get("PATH", os.defpath),
+             "PASEO_AGENT_ID": B, "ADE_LOCAL_SERVER_ID": "srv_VPS"},
         runner=_make_self_session_runner(A, B, str(repo), {"ade.lead_mode": "headless"}, [], succ_cwd=str(vps_rb_repo)),
         fleet_lead_client=store,
         fleet_now_ms=lambda: t0 + 126_000,
