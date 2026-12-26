@@ -25,9 +25,10 @@ precondition re-read right before its action. Steps (skills/tidy/SKILL.md):
      reported; with --apply the empty or finished ones are archived like any empty window of the chain, never another lead's.
   5. Tabs: Paseo has no command to move an agent between windows (docs/workspace-layout.md), so a misplaced tab is
      reported, never relaunched.
-  6. Finished: archive this lead's workers whose `unit-<slice>.md` ends DONE with `.done` present and the completion
-     handled (`.done.ack` or --handled); a merely `closed` worker is listed, not archived (a daemon restart closes
-     interrupted agents); operator agents are only listed; a running agent is never archived. A window is archived only
+  6. Finished: archive this lead's workers whose `unit-<slice>.md`, `<slice>-report.md`, or `<slice>-N-report.md`
+     ends DONE with `.done` present and the completion handled (`.done.ack` or --handled); a merely `closed` worker is
+     listed, not archived (a daemon restart closes interrupted agents); operator agents are only listed; a running agent
+     is never archived. A window is archived only
      when empty (every unarchived agent record, no terminal), `isolation` is local, it is not LEAD and it is provably
      this lead's (or a predecessor's in its self-handoff chain), unpinned and unclaimed. Standing watchers and enrolled
      agents with unverifiable coordination state stay live. Other empty windows are listed.
@@ -358,21 +359,13 @@ def classify(agent: dict, st: dict | None, lead: str, lead_ids: set[str], foreig
 
 
 def report_for(slice_name: str | None, reports_dirs: list[str]) -> Path | None:
-    """The worker's own report: `unit-<slice>.md` in a --reports-dir (a regular file, resolved inside that folder).
+    """The worker's own newest report in a --reports-dir (`unit-<slice>.md`, `<slice>-report.md`, or
+    `<slice>-N-report.md`, regular non-symlink files resolved inside that folder).
     A path an agent writes in its text is never used: it could name another worker's report."""
-    if not slice_name or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", slice_name):
+    reps = reports_for_slice(slice_name, reports_dirs)
+    if not reps:
         return None
-    for d in reports_dirs:
-        root = os.path.realpath(os.path.expanduser(d))
-        raw = os.path.join(root, f"unit-{slice_name}.md")
-        rp = os.path.realpath(raw)
-        try:
-            ok = rp == raw and rp.startswith(root + os.sep) and stat.S_ISREG(os.lstat(raw).st_mode)  # never through a symlink
-        except OSError:
-            continue
-        if ok:
-            return Path(rp)
-    return None
+    return max(reps, key=lambda p: mtime(p) or 0.0)
 
 
 def reports_for_slice(slice_name: str | None, reports_dirs: list[str]) -> list[Path]:
@@ -732,7 +725,9 @@ def verdict(row: dict, text: str, card: bool, permit: str | None, reports_dirs: 
     if status == "running":
         row["verdict"], row["reason"] = "working", ""
         return
-    rep = report_for(row.get("slice"), reports_dirs)
+    reps = reports_for_slice(row.get("slice"), reports_dirs)
+    rep = max(reps, key=lambda p: mtime(p) or 0.0) if reps else None
+    rep_blocked = any(report_scan(r)[0] for r in reps)
     ok, acked = report_done(rep)
     row["report"] = str(rep) if rep else None
     # evidence older than the last message sent to the agent is stale (a re-task): never "done"
@@ -746,7 +741,7 @@ def verdict(row: dict, text: str, card: bool, permit: str | None, reports_dirs: 
     retasked = bool(rep) and (retask_log or (rename_m is not None and (done_m is None or done_m <= rename_m))  # a newer `.done` is the next round's
                               or (done_evidence is not None and (last_user_message(row["id"]) > done_evidence + 2
                                                                  or last_activity(row["id"]) > act_base + ACTIVITY_MARGIN)))
-    if retasked:
+    if retasked or rep_blocked:
         ok = acked = False
     if logstate != "ok":
         ok = acked = False
@@ -761,6 +756,10 @@ def verdict(row: dict, text: str, card: bool, permit: str | None, reports_dirs: 
         row["verdict"], row["reason"] = "unknown", "log unreadable: nothing is archived on a blind view"
     elif logstate == "inbound":
         row["verdict"], row["reason"] = "unknown", "a message to the agent is the last entry: it has not answered yet"
+    elif own and re.search(r"(^|\n)\s*(?:NO-REPORT:|STATUS:\s*working\b)", text):
+        row["verdict"], row["reason"] = "unknown", "log tail shows NO-REPORT or STATUS: working"
+    elif own and rep_blocked:
+        row["verdict"], row["reason"] = "unknown", "report contains STATUS: working / BLOCKED / NO-REPORT"
     elif own and ok:
         if acked or row["id"] in handled:
             row["verified_done"] = True
