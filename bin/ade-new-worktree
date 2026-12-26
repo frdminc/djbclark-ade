@@ -822,6 +822,21 @@ def linked_worktree(spec: str) -> Path:
     return p.resolve()
 
 
+def mark_cursor_trust(wt: Path, origin_url: str) -> dict[str, str]:
+    """Mark a newly created owned worktree trusted for Cursor CLI without failing worktree creation on skips."""
+    if str(HERE) not in sys.path:
+        sys.path.insert(0, str(HERE))
+    import ade_cursor_trust  # type: ignore[import-not-found]
+    try:
+        out = ade_cursor_trust.mark(wt, origin_url=origin_url)
+        return {"action": str(out["action"]), "marker": str(out["marker"])}
+    except ade_cursor_trust.RefusalError as exc:
+        return {"action": "skipped", "reason": str(exc)}
+    except ade_cursor_trust.FormatError as exc:
+        print(f"ade-new-worktree: warning: cursor trust marker not written (failing closed): {exc}", file=sys.stderr)
+        return {"action": "error", "reason": str(exc)}
+
+
 def run(a: argparse.Namespace) -> dict:
     if not SLUG_RE.match(a.name):
         raise Refusal(f"--name must match {SLUG_RE.pattern}: {a.name!r}")
@@ -918,7 +933,8 @@ def run(a: argparse.Namespace) -> dict:
         print(f"ade-new-worktree: claim {cid} has no owner; bind it before the first commit: python3 -I "
               f"{HERE / 'ade_claims.py'} bind-owner --id {cid} --owner-agent <agent id>", file=sys.stderr)
     res = {"path": str(wt), "branch": branch, "base": base, "base_sha": sha, "claim_id": cid, "repo": str(main),
-           "node_deps": node_deps(wt, install=a.node_deps, npm_bin=a.npm_bin)}
+           "node_deps": node_deps(wt, install=a.node_deps, npm_bin=a.npm_bin),
+           "cursor_trust": mark_cursor_trust(wt, origin_url.stdout.strip())}
     if issue is not None:
         res["issue"] = issue
     return res

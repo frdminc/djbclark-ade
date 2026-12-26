@@ -1811,6 +1811,32 @@ def _check_launch_env_and_labels(options: list[tuple[str, str]], *, strict_allow
                 raise Refused("--label ade.launch_claim is reserved for ade-worker-run frontier launch tracking")
 
 
+def ensure_cursor_trust(
+    options: list[tuple[str, str]],
+    *,
+    eff_cwd: str,
+    requested_cwd: str | None = None,
+) -> None:
+    """When launching with the native Paseo `cursor` provider (or a profile extending it), mark owned cwd(s) trusted."""
+    _, provider_spec, _ = _frontier_info_from_options(options)
+    if not provider_spec:
+        return
+    import ade_cursor_trust as ctrust  # noqa: PLC0415
+
+    paseo_home_raw = (_PASEO_ENV_OVERRIDE or {}).get("PASEO_HOME") or os.environ.get("PASEO_HOME")
+    paseo_home = Path(paseo_home_raw) if paseo_home_raw else None
+    if not ctrust.is_cursor_provider(provider_spec, paseo_home=paseo_home):
+        return
+    targets = [eff_cwd]
+    if requested_cwd and not same_dir(requested_cwd, eff_cwd):
+        targets.append(requested_cwd)
+    for target in targets:
+        try:
+            ctrust.mark(target)
+        except ctrust.CursorTrustError as exc:
+            raise Refused(f"refusing cursor launch in {esc(target)}: {exc}") from exc
+
+
 def check_venice_launch_guard(
     options: list[tuple[str, str]], *, lead: str, cwd: str, target_host: str | None = None,
     lead_role: str | None = None,
@@ -2391,6 +2417,11 @@ def _launch(opts, rest: list[str], paseo_env_stack: contextlib.ExitStack) -> int
             if len(a.encode("utf-8")) > MAX_FINAL_ARG_BYTES:
                 raise Refused(f"final launch argument exceeds {MAX_FINAL_ARG_BYTES} bytes (OS argv limit); shorten the brief")
         before = {row_wks(r) for r in list_windows()} if win is None else set()
+        ensure_cursor_trust(
+            canonical_options,
+            eff_cwd=eff_cwd,
+            requested_cwd=cwd if (moved and requested) else None,
+        )
         frontier_claim_token: str | None = None
         frontier_holder: str = lead
         if frontier_plan is not None:
