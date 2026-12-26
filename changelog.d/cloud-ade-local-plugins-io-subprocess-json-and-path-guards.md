@@ -1,0 +1,3 @@
+### Fixed
+
+- Hardened `bin/ade_local_plugins.py` with validated subprocess timeouts and arguments (`--` separation, `stdin=subprocess.DEVNULL`, UTF-8 replacement, output bounds, and ANSI/control/URL-credential error sanitization preserving `@user` paths), `O_CLOEXEC` and `dir_fd` `O_DIRECTORY | O_NOFOLLOW` traversal (allowing root-owned macOS system root aliases on Darwin) with `S_ISREG` checks before `os.fdopen`, bounded file reads and directory walks, strict JSON parsing (byte/depth/node caps, rejecting non-finite constants, duplicate keys, lone surrogates, and unexpected shapes), and strict `HOME`/`PASEO_HOME` validation. (#1804)
