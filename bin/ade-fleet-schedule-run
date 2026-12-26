@@ -1,0 +1,4090 @@
+#!/usr/bin/env python3
+"""ade-fleet-schedule-run: best-effort multi-box failover & staggered-dedup runner for scheduled ADE jobs.
+
+Runs an idempotent scheduled job across eligible hosts from ~/.config/djbclark-ade/fleet.toml,
+failing over across hosts on confirmed error, anchored pre-connect SSH failure, confirmed exec
+timeout, or (for --mode paseo-agent) confirmed daemon error / quota exhaustion.
+
+Scope & coordination boundary:
+- Uses a single atomic per-(job, window_key) state file (<window-key>.state.json) governed by a
+  single monotonic publication protocol under .exec.<window-key>.lock, plus a separate initiator
+  local-dedup lock (.init.<window-key>.lock) and pre-dispatch remote journal (<window-key>.journal.json).
+- Provides best-effort staggered deduplication and failover across reachable peers (plus read-only
+  recognition of compatible prior Round 1 daily <window-key>.done.json receipts).
+- Does NOT provide strict distributed Raft/CAS mutual exclusion across simultaneous multi-initiator
+  starts targeting different hosts or across network partitions; broker-wide NATS CAS single-winner
+  authority belongs to Epic #1954.
+
+Standalone stdlib-only Python 3.11+ (runs from either bin/ or ~/.local/bin/).
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import contextlib
+import errno
+import fcntl
+import hashlib
+import json
+import math
+import os
+import re
+import secrets
+import shlex
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import threading
+import time
+import tomllib
+from datetime import datetime, timezone
+from pathlib import Path, PurePosixPath
+from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+SCHEMA_VERSION = 1
+JOB_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+WINDOW_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:+-]{0,95}\Z")
+HOST_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+SSH_ALIAS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@:-]{0,127}\Z")
+LABEL_VALUE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/@:-]{0,127}\Z")
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z")
+ISO_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\Z")
+ATTEMPT_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}\Z")
+DIGEST_HEX_RE = re.compile(r"^[0-9a-f]{64}\Z")
+
+MAX_MARKER_BYTES = 64 * 1024
+MAX_OVERLAY_BYTES = 512 * 1024
+MAX_JSON_BYTES = 512 * 1024
+MAX_CAPTURE_BYTES = 256 * 1024
+MAX_SENTINEL_BYTES = 4096
+MAX_DIAG_PREVIEW_CHARS = 256
+MAX_STORED_ATTEMPTS = 16
+MAX_CLOCK_SKEW_S = 60.0
+MAX_RUNNING_TTL_S = 86400.0
+MAX_TIMEOUT_S = 86340  # Guarantees max(timeout + 60, 120) <= MAX_RUNNING_TTL_S (86400)
+KILL_GRACE_S = 5.0
+DEFAULT_RETENTION_DAYS = 30
+DEFAULT_BEACON_STALE_S = 90.0
+DEFAULT_BEACON_FUTURE_SKEW_S = 10.0
+DEFAULT_STATE_SUBPATH = ".local/state/djbclark-ade/fleet-schedule"
+DEFAULT_EXEC_PATH = "/usr/local/bin:/usr/bin:/bin"
+WRAPPER_SENTINEL = "__ADE_FLEET_WRAPPER_RESULT__:"
+WRITER_ACK_SENTINEL = "__ADE_FLEET_WRITER_ACK__:"
+
+QUOTA_ERROR_PATTERNS = (
+    "hit your weekly limit",
+    "hit your usage limit",
+    "out of usage credits",
+    "credit balance is too low",
+    "insufficient_quota",
+    "api usage limits",
+    "enforced_spend_limit_reached",
+    "usage balance exhausted",
+    "usage limit reached",
+)
+
+# Line-anchored OpenSSH pre-auth / pre-connect diagnostics (only honored with empty stdout)
+SSH_PRECONNECT_REGEXES = (
+    re.compile(r"^ssh: Could not resolve hostname\b", re.MULTILINE | re.IGNORECASE),
+    re.compile(
+        r"^ssh: connect to host [^\n]+: (?:Connection refused|Connection timed out|Operation timed out|No route to host|Network is unreachable)\b",
+        re.MULTILINE | re.IGNORECASE,
+    ),
+    re.compile(r"^[^:\n]+@[^:\n]+: Permission denied \(publickey", re.MULTILINE),
+    re.compile(r"^Permission denied \(publickey", re.MULTILINE),
+    re.compile(r"^Host key verification failed\.?$", re.MULTILINE),
+    re.compile(r"^kex_exchange_identification:", re.MULTILINE),
+)
+
+BOOL_HOST_KEYS = (
+    "eligible_workers",
+    "eligible_builds",
+    "interactive_candidate",
+    "allow_private_repos",
+    "enrolled_expected",
+    "memory_preferred",
+)
+
+VALID_PASEO_STATUSES: frozenset[str] = frozenset({
+    "completed",
+    "error",
+    "timeout",
+    "permission",
+    "running",
+    "created",
+})
+
+WRAPPER_STATUSES: frozenset[str] = frozenset({
+    "executed",
+    "claimed_busy",
+    "already_succeeded",
+    "ambiguous_existing",
+    "config_conflict",
+    "wrapper_error",
+})
+
+WRITER_ACK_STATUSES: frozenset[str] = frozenset({
+    "ok",
+    "already_succeeded",
+    "skipped_busy",
+    "claimed_busy",
+    "config_conflict",
+})
+
+REQUIRED_EXECUTED_SENTINEL_KEYS: tuple[str, ...] = (
+    "version",
+    "status",
+    "attempt_id",
+    "child_rc",
+    "timed_out",
+    "terminated",
+    "done_written",
+    "ambiguous",
+    "reason_code",
+    "agent_id",
+    "agent_status",
+)
+
+VALID_REASON_CODES: frozenset[str] = frozenset({
+    "ok",
+    "exit_nonzero",
+    "signaled_exit",
+    "quota_error",
+    "timeout_exec",
+    "timeout_unconfirmed",
+    "timeout_paseo",
+    "oserror",
+    "ssh_preconnect_255",
+    "ssh_timeout",
+    "ssh_transport_ambiguous",
+    "malformed_wrapper_frame",
+    "target_commit_unconfirmed",
+    "remote_wrapper_error",
+    "zero_agent_hold",
+    "target_zero_agent_hold",
+    "target_host_mismatch",
+    "paseo_error",
+    "paseo_timeout",
+    "paseo_permission",
+    "paseo_running",
+    "paseo_created",
+    "paseo_missing_agent_id",
+    "paseo_unknown_status",
+    "paseo_unstructured_output",
+    "paseo_unstructured_error",
+    "already_succeeded",
+    "already_succeeded_peer",
+    "claimed_busy",
+    "ambiguous_existing",
+    "config_conflict",
+    "local_commit_failed",
+    "unresolved_dispatch_journal",
+})
+
+_NON_EXIT_PRELAUNCH_CODES: frozenset[str] = frozenset({
+    "oserror",
+    "zero_agent_hold",
+    "target_zero_agent_hold",
+    "target_host_mismatch",
+})
+
+_DARWIN_ROOT_SYMLINKS = frozenset({"tmp", "var", "etc"})
+
+
+def _utc_now_iso(now_ts: float | None = None) -> str:
+    ts = time.time() if now_ts is None else now_ts
+    return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _safe_float(val: Any) -> float | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, (int, float)):
+        f = float(val)
+        return f if math.isfinite(f) else None
+    if isinstance(val, str):
+        try:
+            f = float(val.strip())
+            return f if math.isfinite(f) else None
+        except ValueError:
+            return None
+    return None
+
+
+def _is_strict_int(val: Any) -> bool:
+    return type(val) is int
+
+
+def _is_valid_uuid(val: Any) -> bool:
+    return isinstance(val, str) and bool(UUID_RE.fullmatch(val))
+
+
+def _is_valid_iso(val: Any) -> bool:
+    return isinstance(val, str) and bool(ISO_UTC_RE.fullmatch(val))
+
+
+def _is_valid_attempt_id(val: Any) -> bool:
+    return isinstance(val, str) and bool(ATTEMPT_ID_RE.fullmatch(val))
+
+
+def _is_valid_digest(val: Any) -> bool:
+    return isinstance(val, str) and bool(DIGEST_HEX_RE.fullmatch(val))
+
+
+def _is_valid_paseo_status(val: Any) -> bool:
+    return isinstance(val, str) and val in VALID_PASEO_STATUSES
+
+
+def _validate_reason_code(val: Any, fallback: str = "remote_wrapper_error") -> str:
+    if isinstance(val, str) and val in VALID_REASON_CODES:
+        return val
+    return fallback
+
+
+def _has_control_chars(s: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in s)
+
+
+def _normalize_posix_rc(raw_rc: Any) -> tuple[int | None, bool]:
+    """Normalize POSIX Popen return codes: negative -128..-1 becomes (128 + abs(rc), True)."""
+    if raw_rc is None:
+        return None, False
+    if type(raw_rc) is not int:
+        return None, False
+    if -128 <= raw_rc < 0:
+        return 128 + abs(raw_rc), True
+    if 0 <= raw_rc <= 255:
+        return raw_rc, False
+    return None, False
+
+
+def _is_safe_abs_path_str(val: Any) -> bool:
+    if not isinstance(val, str) or not val or _has_control_chars(val):
+        return False
+    if val.startswith("//") or not val.startswith("/"):
+        return False
+    segs = val.split("/")
+    return not any(seg in (".", "..") for seg in segs)
+
+
+def _validate_exec_path(raw: Any, where: str = "exec_path") -> list[str]:
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"{where}: must be a non-empty colon-separated list of absolute paths")
+    entries = raw.split(":")
+    out: list[str] = []
+    for entry in entries:
+        if not entry:
+            raise ValueError(f"{where}: empty PATH entry is forbidden")
+        if not entry.startswith("/") or entry.startswith("//"):
+            raise ValueError(f"{where}: invalid PATH entry {entry!r}")
+        if _has_control_chars(entry):
+            raise ValueError(f"{where}: control character in PATH entry {entry!r}")
+        if any(seg in (".", "..") for seg in entry.split("/")):
+            raise ValueError(f"{where}: dot/traversal segment in PATH entry {entry!r} is forbidden")
+        out.append(entry)
+    return out
+
+
+def _merge_exec_path(existing_path: str, exec_path: str) -> str:
+    """Keep valid absolute inherited PATH entries first (preserving ADE shims) and append exec_path."""
+    validated = _validate_exec_path(exec_path)
+    seen: set[str] = set()
+    merged: list[str] = []
+    for part in existing_path.split(":"):
+        if not part or not part.startswith("/") or part.startswith("//"):
+            continue
+        if _has_control_chars(part) or any(seg in (".", "..") for seg in part.split("/")):
+            continue
+        if part not in seen:
+            seen.add(part)
+            merged.append(part)
+    for part in validated:
+        if part not in seen:
+            seen.add(part)
+            merged.append(part)
+    return ":".join(merged)
+
+
+def local_host_name(hosts: dict[str, dict[str, Any]] | None = None) -> str:
+    """Resolve the local machine's canonical fleet host name."""
+    candidates: list[str] = []
+    explicit_override = False
+    for var in ("ADE_FLEET_LOCAL_HOST", "ADE_FLEET_HOST_NAME", "LW_HOST_NAME"):
+        val = (os.environ.get(var) or "").strip()
+        if val:
+            candidates.append(val)
+            candidates.append(val.split(".", 1)[0])
+            explicit_override = True
+            break
+    if not explicit_override:
+        raw_host = socket.gethostname().strip()
+        if raw_host:
+            candidates.append(raw_host)
+            short = raw_host.split(".", 1)[0]
+            if short:
+                candidates.append(short)
+
+    if hosts:
+        by_lower = {name.lower(): name for name in hosts}
+        alias_by_lower: dict[str, str] = {}
+        for name, hcfg in hosts.items():
+            alias = hcfg.get("ssh_alias")
+            if isinstance(alias, str) and alias.strip():
+                a = alias.strip()
+                alias_by_lower.setdefault(a.lower(), name)
+                host_part = a.rsplit("@", 1)[-1]
+                alias_by_lower.setdefault(host_part.lower(), name)
+                alias_by_lower.setdefault(host_part.split(".", 1)[0].lower(), name)
+        for cand in candidates:
+            if cand in hosts:
+                return cand
+        for cand in candidates:
+            low = cand.lower()
+            if low in by_lower:
+                return by_lower[low]
+        for cand in candidates:
+            low = cand.lower()
+            if low in alias_by_lower:
+                return alias_by_lower[low]
+
+    if candidates:
+        return candidates[0].lower()
+    return "localhost"
+
+
+def _target_policy_overlay_path() -> Path:
+    """Authoritative target-local fleet policy path (distinct from caller --fleet-overlay / ADE_FLEET_OVERLAY)."""
+    test_override = (os.environ.get("ADE_FLEET_TARGET_OVERLAY") or "").strip()
+    if test_override:
+        return Path(test_override).expanduser()
+    return Path.home() / ".config/djbclark-ade/fleet.toml"
+
+
+def _normalize_darwin_root_prefix(path: Path) -> Path:
+    parts = path.parts
+    if len(parts) >= 2 and parts[0] == "/" and parts[1] in _DARWIN_ROOT_SYMLINKS:
+        top = Path("/") / parts[1]
+        try:
+            lst = os.lstat(top)
+        except OSError:
+            return path
+        if stat.S_ISLNK(lst.st_mode) and lst.st_uid == 0:
+            real_top = Path(os.path.realpath(str(top)))
+            return real_top.joinpath(*parts[2:])
+    return path
+
+
+def _verify_component_dir_fd(dirfd: int, desc: str, *, require_owner: bool) -> None:
+    st = os.fstat(dirfd)
+    if not stat.S_ISDIR(st.st_mode):
+        raise PermissionError(f"{desc}: not a directory")
+    uid = os.geteuid()
+    if require_owner:
+        if st.st_uid != uid:
+            raise PermissionError(f"{desc}: unsafe owner uid {st.st_uid} (expected {uid})")
+        if st.st_mode & 0o022:
+            raise PermissionError(
+                f"{desc}: unsafe directory permissions {stat.S_IMODE(st.st_mode):04o} "
+                "(must not be group- or world-writable)"
+            )
+    else:
+        if st.st_uid == uid:
+            if st.st_mode & 0o022:
+                raise PermissionError(
+                    f"{desc}: unsafe directory permissions {stat.S_IMODE(st.st_mode):04o}"
+                )
+        elif st.st_uid == 0:
+            if (st.st_mode & 0o022) and not (st.st_mode & stat.S_ISVTX):
+                raise PermissionError(
+                    f"{desc}: unsafe system directory permissions {stat.S_IMODE(st.st_mode):04o}"
+                )
+        else:
+            raise PermissionError(f"{desc}: untrusted ancestor owner uid {st.st_uid}")
+
+
+def _open_trusted_dir_chain(
+    target: Path,
+    *,
+    create: bool,
+    owner_from_depth: int | None = None,
+) -> int:
+    """Walk from verified root anchor to target step-by-step using O_DIRECTORY|O_NOFOLLOW dirfds."""
+    if not target.is_absolute():
+        target = Path(os.path.abspath(str(target)))
+    if ".." in target.parts:
+        raise ValueError(f"{target}: parent traversal not allowed")
+    target = _normalize_darwin_root_prefix(target)
+
+    parts = [p for p in target.parts[1:] if p and p != "."]
+    if not parts:
+        raise ValueError(f"{target}: refusing bare root '/' as state directory")
+
+    home = _normalize_darwin_root_prefix(Path.home().resolve())
+    try:
+        target.relative_to(home)
+        home_depth = len([p for p in home.parts[1:] if p and p != "."])
+        strict_start = home_depth - 1
+    except ValueError:
+        strict_start = owner_from_depth if owner_from_depth is not None else (len(parts) - 1)
+
+    dflags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    cur_fd = os.open("/", dflags)
+    cur_path = ""
+    try:
+        for idx, part in enumerate(parts):
+            cur_path = f"{cur_path}/{part}"
+            require_owner = idx >= strict_start
+            try:
+                nxt_fd = os.open(part, dflags, dir_fd=cur_fd)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                try:
+                    os.mkdir(part, 0o700, dir_fd=cur_fd)
+                except FileExistsError:
+                    pass
+                nxt_fd = os.open(part, dflags, dir_fd=cur_fd)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise PermissionError(f"{cur_path}: refusing symlink or non-directory component") from exc
+                raise
+
+            try:
+                _verify_component_dir_fd(nxt_fd, cur_path, require_owner=require_owner)
+            except BaseException:
+                os.close(nxt_fd)
+                raise
+            os.close(cur_fd)
+            cur_fd = nxt_fd
+        return cur_fd
+    except BaseException:
+        os.close(cur_fd)
+        raise
+
+
+@contextlib.contextmanager
+def _open_trusted_job_dir(state_dir: Path, job: str, *, create: bool):
+    """Anchor-to-leaf verified dirfd for state_dir / job (owner-checked on both state_dir and job)."""
+    if not state_dir.is_absolute():
+        state_dir = Path(os.path.abspath(str(state_dir)))
+    norm_state = _normalize_darwin_root_prefix(state_dir)
+    state_parts = [p for p in norm_state.parts[1:] if p and p != "."]
+    if not state_parts:
+        if create:
+            raise ValueError(f"{state_dir}: refusing bare root '/' as state directory")
+        yield None
+        return
+    owner_depth = len(state_parts) - 1
+    try:
+        dfd = _open_trusted_dir_chain(state_dir / job, create=create, owner_from_depth=owner_depth)
+    except (FileNotFoundError, PermissionError, OSError):
+        if create:
+            raise
+        yield None
+        return
+    try:
+        yield dfd
+    finally:
+        os.close(dfd)
+
+
+def _open_trusted_file_bytes(path: Path, *, max_bytes: int, raise_errors: bool = False) -> bytes | None:
+    """Anchor-to-leaf dirfd walk to parent, then O_NOFOLLOW|O_NONBLOCK regular-file read with UID/mode/size checks."""
+    try:
+        if not path.is_absolute():
+            path = Path(os.path.abspath(str(path)))
+        if ".." in path.parts:
+            raise ValueError(f"{path}: parent traversal not allowed")
+        parent_fd = _open_trusted_dir_chain(path.parent, create=False)
+    except (OSError, PermissionError, ValueError) as exc:
+        if raise_errors:
+            raise ValueError(f"{path}: {exc}") from exc
+        return None
+
+    try:
+        try:
+            lst = os.lstat(path.name, dir_fd=parent_fd)
+        except OSError as exc:
+            if raise_errors:
+                raise ValueError(f"{path}: {exc.strerror or exc}") from exc
+            return None
+        if stat.S_ISLNK(lst.st_mode):
+            if raise_errors:
+                raise ValueError(f"{path}: refusing symlink")
+            return None
+        if not stat.S_ISREG(lst.st_mode):
+            if raise_errors:
+                raise ValueError(f"{path}: not a regular file")
+            return None
+
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        try:
+            fd = os.open(path.name, flags, dir_fd=parent_fd)
+        except OSError as exc:
+            if raise_errors:
+                if exc.errno == errno.ELOOP:
+                    raise ValueError(f"{path}: refusing symlink (ELOOP)") from exc
+                raise ValueError(f"{path}: {exc.strerror or exc}") from exc
+            return None
+
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                os.close(fd)
+                if raise_errors:
+                    raise ValueError(f"{path}: not a regular file")
+                return None
+            uid = os.geteuid()
+            if st.st_uid != uid:
+                os.close(fd)
+                if raise_errors:
+                    raise ValueError(f"{path}: unsafe owner uid {st.st_uid} (expected current uid {uid})")
+                return None
+            if st.st_mode & 0o022:
+                os.close(fd)
+                if raise_errors:
+                    raise ValueError(
+                        f"{path}: unsafe permissions {stat.S_IMODE(st.st_mode):04o} "
+                        "(must not be group- or world-writable)"
+                    )
+                return None
+            with os.fdopen(fd, "rb") as fh:
+                raw = fh.read(max_bytes + 1)
+        except ValueError:
+            raise
+        except OSError as exc:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+            if raise_errors:
+                raise ValueError(f"{path}: read failed: {exc.strerror or exc}") from exc
+            return None
+    finally:
+        os.close(parent_fd)
+
+    if len(raw) > max_bytes:
+        if raise_errors:
+            raise ValueError(f"{path}: exceeds maximum size ({max_bytes} bytes)")
+        return None
+    return raw
+
+
+def _load_json_safe(path: Path, max_bytes: int = MAX_JSON_BYTES) -> dict[str, Any] | None:
+    raw = _open_trusted_file_bytes(path, max_bytes=max_bytes, raise_errors=False)
+    if raw is None:
+        return None
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _file_exists_in_dirfd(dirfd: int, filename: str) -> bool:
+    try:
+        os.lstat(filename, dir_fd=dirfd)
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+
+
+def _load_json_from_dirfd(dirfd: int, filename: str, max_bytes: int = MAX_MARKER_BYTES) -> dict[str, Any] | None:
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        fd = os.open(filename, flags, dir_fd=dirfd)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or (st.st_mode & 0o022):
+            os.close(fd)
+            return None
+        with os.fdopen(fd, "rb") as fh:
+            raw = fh.read(max_bytes + 1)
+    except OSError:
+        return None
+    if len(raw) > max_bytes:
+        return None
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _fsync_dirfd(dirfd: int) -> None:
+    try:
+        os.fsync(dirfd)
+    except OSError as exc:
+        if exc.errno not in (errno.EINVAL, errno.ENOTSUP, errno.EROFS, errno.EBADF):
+            raise
+
+
+def _encode_bounded_state_json(payload: dict[str, Any], max_bytes: int = MAX_MARKER_BYTES) -> bytes:
+    obj = dict(payload)
+    if isinstance(obj.get("attempts"), list):
+        obj["attempts"] = obj["attempts"][-MAX_STORED_ATTEMPTS:]
+    raw = (json.dumps(obj, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    while len(raw) > max_bytes and isinstance(obj.get("attempts"), list) and obj["attempts"]:
+        obj["attempts"] = obj["attempts"][1:]
+        raw = (json.dumps(obj, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    if len(raw) > max_bytes and "attempts" in obj:
+        obj.pop("attempts", None)
+        raw = (json.dumps(obj, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    if len(raw) > max_bytes:
+        raise ValueError(f"serialized state exceeds {max_bytes} bytes")
+    return raw
+
+
+def _atomic_write_json_in_dir(dirfd: int, filename: str, payload: dict[str, Any]) -> None:
+    """Atomically write bounded 0600 JSON into verified dirfd with fchmod before replace and dir fsync."""
+    raw = _encode_bounded_state_json(payload, max_bytes=MAX_MARKER_BYTES)
+    oflags = (
+        os.O_CREAT
+        | os.O_EXCL
+        | os.O_WRONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    tmp_name = ""
+    fd = -1
+    for _ in range(16):
+        cand = f".{filename}.{secrets.token_hex(8)}.tmp"
+        try:
+            fd = os.open(cand, oflags, 0o600, dir_fd=dirfd)
+            tmp_name = cand
+            break
+        except FileExistsError:
+            continue
+    if fd < 0:
+        raise OSError(errno.EEXIST, "could not allocate unique temp file", filename)
+
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fd = -1
+            fh.write(raw)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, filename, src_dir_fd=dirfd, dst_dir_fd=dirfd)
+        tmp_name = ""
+        _fsync_dirfd(dirfd)
+    except BaseException:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        if tmp_name:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name, dir_fd=dirfd)
+        raise
+
+
+def _open_and_verify_lock_fd(dirfd: int, lock_name: str) -> int:
+    """Open lock file in verified dirfd and validate inode (S_ISREG, UID, st_nlink==1) BEFORE fchmod."""
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(lock_name, flags, 0o600, dir_fd=dirfd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PermissionError(f"{lock_name}: lock is not a regular file")
+        if st.st_uid != os.geteuid():
+            raise PermissionError(f"{lock_name}: lock owned by uid {st.st_uid}")
+        if st.st_nlink != 1:
+            raise PermissionError(f"{lock_name}: lock has unexpected hardlink count {st.st_nlink}")
+        os.fchmod(fd, 0o600)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def load_fleet_overlay(path: Path) -> tuple[str, dict[str, dict[str, Any]]]:
+    """Load fleet overlay TOML safely via anchor-to-leaf dirfd -> (default_interactive, {host_name: host_dict})."""
+    raw = _open_trusted_file_bytes(path, max_bytes=MAX_OVERLAY_BYTES, raise_errors=True)
+    assert raw is not None
+
+    try:
+        data = tomllib.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError, ValueError, RecursionError) as exc:
+        raise ValueError(f"{path}: invalid TOML ({exc})") from exc
+
+    if not isinstance(data, dict):
+        raise ValueError(f"{path}: root must be a TOML table")
+    fleet = data.get("fleet")
+    if not isinstance(fleet, dict):
+        raise ValueError(f"{path}: missing [fleet] table")
+
+    raw_default = fleet.get("default_interactive")
+    if raw_default is None:
+        default_interactive = ""
+    elif isinstance(raw_default, str):
+        default_interactive = raw_default.strip()
+        if default_interactive and not HOST_NAME_RE.fullmatch(default_interactive):
+            raise ValueError(f"{path}: invalid default_interactive {default_interactive!r}")
+    else:
+        raise ValueError(f"{path}: default_interactive must be a string")
+
+    raw_hosts = fleet.get("host")
+    if not isinstance(raw_hosts, list):
+        raise ValueError(f"{path}: missing [[fleet.host]] entries")
+
+    hosts: dict[str, dict[str, Any]] = {}
+    seen_lower: set[str] = set()
+    seen_destinations: dict[str, str] = {}
+    for idx, entry in enumerate(raw_hosts):
+        where = f"{path}: [[fleet.host]][{idx}]"
+        if not isinstance(entry, dict):
+            raise ValueError(f"{where}: entry must be a table")
+        raw_name = entry.get("name")
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            raise ValueError(f"{where}: `name` must be a non-empty string")
+        name = raw_name.strip()
+        if not HOST_NAME_RE.fullmatch(name):
+            raise ValueError(f"{where}: invalid host name {name!r}")
+        if name.lower() in seen_lower:
+            raise ValueError(f"{where}: duplicate host name {name!r}")
+        seen_lower.add(name.lower())
+
+        clean = dict(entry)
+        clean["name"] = name
+
+        if "ssh_alias" in entry:
+            raw_alias = entry["ssh_alias"]
+            if not isinstance(raw_alias, str) or not raw_alias.strip():
+                raise ValueError(f"{where}: `ssh_alias` must be a non-empty string")
+            alias = raw_alias.strip()
+            if not SSH_ALIAS_RE.fullmatch(alias):
+                raise ValueError(f"{where}: invalid ssh_alias {alias!r}")
+            clean["ssh_alias"] = alias
+
+        # Enforce unique effective SSH destinations across ALL hosts (explicit alias OR implicit host name)
+        eff_dest = (clean.get("ssh_alias") or name).lower()
+        if eff_dest in seen_destinations:
+            raise ValueError(
+                f"{where}: duplicate effective SSH destination {eff_dest!r} "
+                f"(already used by {seen_destinations[eff_dest]!r})"
+            )
+        seen_destinations[eff_dest] = name
+
+        for bkey in BOOL_HOST_KEYS:
+            if bkey in entry:
+                if not isinstance(entry[bkey], bool):
+                    raise ValueError(f"{where}: `{bkey}` must be a boolean, got {type(entry[bkey]).__name__}")
+                clean[bkey] = entry[bkey]
+
+        if "exec_path" in entry:
+            _validate_exec_path(entry["exec_path"], where=f"{where}.exec_path")
+
+        if "repo_roots" in entry:
+            roots = entry["repo_roots"]
+            if not isinstance(roots, list) or not all(_is_safe_abs_path_str(r) for r in roots):
+                raise ValueError(f"{where}: `repo_roots` must be a list of absolute paths without '.'/'..'")
+
+        hosts[name] = clean
+
+    return default_interactive, hosts
+
+
+def is_excluded(hcfg: dict[str, Any]) -> bool:
+    return not (
+        bool(hcfg.get("eligible_workers", False))
+        or bool(hcfg.get("eligible_builds", False))
+        or bool(hcfg.get("interactive_candidate", False))
+    )
+
+
+def _discover_coord_beacons_file() -> Path:
+    default_path = Path.home() / ".local/state/ade-coord/fleet_beacons.json"
+    cfg_env = os.environ.get("ADE_COORD_CONFIG", "").strip()
+    cfg_path: Path | None = None
+    if cfg_env:
+        cand = Path(cfg_env).expanduser()
+        if _is_safe_abs_path_str(str(cand)):
+            cfg_path = cand
+    if cfg_path is None:
+        marker_env = os.environ.get("ADE_COORD_ENROLLMENT_MARKER", "").strip()
+        if marker_env:
+            mcand = Path(marker_env).expanduser()
+            marker = mcand if _is_safe_abs_path_str(str(mcand)) else None
+        else:
+            marker = Path.home() / ".local/state/ade-coord/enrollment.json"
+        if marker is not None:
+            mdata = _load_json_safe(marker)
+            raw_cfg = mdata.get("config") if isinstance(mdata, dict) else None
+            if _is_safe_abs_path_str(raw_cfg):
+                cfg_path = Path(raw_cfg)
+    if cfg_path is not None:
+        cdata = _load_json_safe(cfg_path)
+        raw_sdir = cdata.get("state_dir") if isinstance(cdata, dict) else None
+        if _is_safe_abs_path_str(raw_sdir):
+            sdir = Path(raw_sdir)
+            try:
+                dfd = _open_trusted_dir_chain(sdir, create=False)
+            except (OSError, PermissionError, ValueError):
+                return default_path
+            os.close(dfd)
+            return sdir / "fleet_beacons.json"
+    return default_path
+
+
+def load_beacons(
+    beacons_file: Path,
+    local_beacon: Path,
+    known_hosts: set[str] | None = None,
+) -> dict[str, dict[str, Any]]:
+    beacons: dict[str, dict[str, Any]] = {}
+    raw_b = _load_json_safe(beacons_file)
+    if isinstance(raw_b, dict):
+        bmap = raw_b.get("beacons") if isinstance(raw_b.get("beacons"), dict) else raw_b
+        if isinstance(bmap, dict):
+            for hname, entry in bmap.items():
+                if not isinstance(hname, str) or not HOST_NAME_RE.fullmatch(hname):
+                    continue
+                if known_hosts is not None and hname not in known_hosts:
+                    continue
+                if not isinstance(entry, dict):
+                    continue
+                inner = entry.get("beacon") if isinstance(entry.get("beacon"), dict) else entry
+                if not isinstance(inner, dict):
+                    continue
+                inner_host = inner.get("host")
+                if inner_host is not None and inner_host != hname:
+                    continue
+                beacons[hname] = inner
+    loc_b = _load_json_safe(local_beacon)
+    if isinstance(loc_b, dict):
+        h = loc_b.get("host")
+        if isinstance(h, str) and HOST_NAME_RE.fullmatch(h):
+            if known_hosts is None or h in known_hosts:
+                prev = beacons.get(h)
+                loc_ts = _safe_float(loc_b.get("ts_epoch"))
+                prev_ts = _safe_float(prev.get("ts_epoch")) if isinstance(prev, dict) else None
+                if loc_ts is not None and (prev is None or prev_ts is None or loc_ts >= prev_ts):
+                    beacons[h] = loc_b
+    return beacons
+
+
+def beacon_admit_ok(
+    beacon: dict[str, Any] | None,
+    now_ts: float,
+    stale_s: float = DEFAULT_BEACON_STALE_S,
+    skew_s: float = DEFAULT_BEACON_FUTURE_SKEW_S,
+) -> bool | None:
+    if not isinstance(beacon, dict):
+        return None
+    ts = _safe_float(beacon.get("ts_epoch"))
+    if ts is None:
+        return None
+    age = now_ts - ts
+    if age < -skew_s or age > stale_s:
+        return None
+    val = beacon.get("admit_workers_ok")
+    if isinstance(val, bool):
+        return val
+    return None
+
+
+def resolve_host_home(host: str, hcfg: dict[str, Any], local_host: str) -> str:
+    if host == local_host:
+        return str(Path.home())
+    roots = hcfg.get("repo_roots")
+    if isinstance(roots, list) and roots:
+        first = roots[0]
+        if isinstance(first, str) and first.startswith("/"):
+            return str(Path(first).parent)
+    os_name = str(hcfg.get("os") or "").lower()
+    user = os.environ.get("USER") or Path.home().name
+    if os_name == "macos":
+        return f"/Users/{user}"
+    return f"/home/{user}"
+
+
+def expand_tokens(text: str, home: str) -> str:
+    ade = f"{home}/src/djbclark-ade"
+    return text.replace("__ADE__", ade).replace("__HOME__", home)
+
+
+def compute_window_key(period: str, tz_name: str, now_ts: float | None = None) -> str:
+    tz = ZoneInfo(tz_name)
+    ts = time.time() if now_ts is None else now_ts
+    now = datetime.fromtimestamp(ts, tz=tz)
+    if period == "daily":
+        return now.strftime("%Y-%m-%d")
+    if period == "hourly":
+        return now.strftime("%Y-%m-%dT%H%z")
+    if period.startswith("slot:"):
+        secs_str = period.split(":", 1)[1]
+        try:
+            secs = int(secs_str)
+        except ValueError as exc:
+            raise ValueError(f"invalid slot period {period!r}: expected slot:<positive int>") from exc
+        if secs <= 0:
+            raise ValueError(f"invalid slot period {period!r}: seconds must be > 0")
+        bucket = (int(ts) // secs) * secs
+        return f"slot-{secs}-{bucket}"
+    raise ValueError(f"unsupported --period {period!r}: expected daily, hourly, or slot:<seconds>")
+
+
+def compute_command_digest(
+    *,
+    mode: str,
+    job: str,
+    raw_cmd: list[str] | None = None,
+    provider: str | None = None,
+    paseo_mode: str | None = None,
+    cwd: str | None = None,
+    repo: str | None = None,
+    prompt: str | None = None,
+    allow_exit: set[int] | None = None,
+) -> str:
+    canonical = {
+        "schema_version": SCHEMA_VERSION,
+        "mode": mode,
+        "job": job,
+        "cmd": list(raw_cmd or []),
+        "provider": provider or "",
+        "paseo_mode": paseo_mode or "",
+        "cwd": cwd or "",
+        "repo": repo or "",
+        "prompt": prompt or "",
+        "allow_exit": sorted(allow_exit) if allow_exit else [0],
+    }
+    blob = json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(blob).hexdigest()
+
+
+def parse_allow_exit(raw: str) -> set[int]:
+    out: set[int] = set()
+    for part in raw.split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        code = int(tok)
+        if code < 0 or code > 255:
+            raise ValueError(f"exit code out of range: {code}")
+        out.add(code)
+    if not out:
+        raise ValueError("--allow-exit must list at least one integer exit code")
+    return out
+
+
+def select_candidates(
+    hosts: dict[str, dict[str, Any]],
+    default_interactive: str,
+    beacons: dict[str, dict[str, Any]],
+    *,
+    mode: str = "exec",
+    requested_hosts: list[str] | None,
+    strict_order: bool,
+    ignore_eligibility: bool,
+    now_ts: float,
+) -> tuple[list[str], dict[str, str]]:
+    skipped: dict[str, str] = {}
+    if requested_hosts is not None:
+        pool = []
+        seen: set[str] = set()
+        for h in requested_hosts:
+            if h in seen:
+                continue
+            seen.add(h)
+            if h not in hosts:
+                skipped[h] = "unknown_host"
+                continue
+            pool.append(h)
+    else:
+        pool = sorted(hosts.keys())
+
+    eligible: list[str] = []
+    for h in pool:
+        hcfg = hosts[h]
+        if is_excluded(hcfg):
+            skipped[h] = "excluded"
+            continue
+        if not bool(hcfg.get("eligible_workers", False)):
+            if mode == "paseo-agent":
+                skipped[h] = "zero_agent_hold"
+                continue
+            if not ignore_eligibility:
+                skipped[h] = "not_eligible_workers"
+                continue
+        eligible.append(h)
+
+    if requested_hosts is not None and strict_order:
+        return eligible, skipped
+
+    if requested_hosts is not None:
+        pos = {h: idx for idx, h in enumerate(requested_hosts)}
+
+        def key_req(h: str) -> tuple[int, int]:
+            admit = beacon_admit_ok(beacons.get(h), now_ts)
+            admit_rank = 0 if admit is True else (1 if admit is None else 2)
+            return (admit_rank, pos[h])
+
+        return sorted(eligible, key=key_req), skipped
+
+    def key_default(h: str) -> tuple[int, int, str]:
+        hcfg = hosts[h]
+        admit = beacon_admit_ok(beacons.get(h), now_ts)
+        admit_rank = 0 if admit is True else (1 if admit is None else 2)
+        if not bool(hcfg.get("interactive_candidate", False)):
+            role_rank = 0
+        elif h != default_interactive:
+            role_rank = 1
+        else:
+            role_rank = 2
+        return (admit_rank, role_rank, h)
+
+    return sorted(eligible, key=key_default), skipped
+
+
+def _resolve_remote_state_template(state_dir: Path, remote_state_dir: str | None) -> str:
+    """Validate raw --remote-state-dir BEFORE PurePosixPath normalization; reject '/', '//', '.', '..', bare home."""
+    if remote_state_dir is not None:
+        val = remote_state_dir.strip()
+        if not val or _has_control_chars(val):
+            raise ValueError("--remote-state-dir must be a non-empty path without control characters")
+        if val.startswith("//"):
+            raise ValueError("--remote-state-dir must not start with '//'")
+        raw_segs = val.split("/")
+        if any(seg in (".", "..") for seg in raw_segs):
+            raise ValueError("--remote-state-dir must not contain '.' or '..' segments")
+
+        if val in ("__HOME__", "__ADE__", "__HOME__/", "__ADE__/"):
+            raise ValueError("--remote-state-dir must specify a subdirectory under __HOME__/__ADE__")
+        if val.startswith("__HOME__/") or val.startswith("__ADE__/"):
+            prefix, suffix = val.split("/", 1)
+            if "//" in suffix:
+                raise ValueError("--remote-state-dir must not contain empty path segments")
+            suffix_parts = [p for p in suffix.split("/") if p]
+            if not suffix_parts:
+                raise ValueError("--remote-state-dir must specify a subdirectory under __HOME__/__ADE__")
+            return f"{prefix}/{'/'.join(suffix_parts)}"
+
+        if not val.startswith("/"):
+            raise ValueError("--remote-state-dir must be an absolute path or start with __HOME__/")
+        trimmed = val.rstrip("/")
+        if not trimmed:
+            raise ValueError("--remote-state-dir must not resolve to root '/'")
+        if "//" in trimmed:
+            raise ValueError("--remote-state-dir must not contain empty path segments")
+        parts = [p for p in PurePosixPath(trimmed).parts if p not in ("", "/")]
+        if not parts:
+            raise ValueError("--remote-state-dir must not resolve to root '/'")
+        return "/" + "/".join(parts)
+
+    local_home = _normalize_darwin_root_prefix(Path.home().resolve())
+    resolved_state = _normalize_darwin_root_prefix(state_dir.resolve())
+    try:
+        rel = resolved_state.relative_to(local_home).as_posix()
+    except ValueError as exc:
+        raise ValueError(
+            f"--state-dir {state_dir} is outside $HOME ({local_home}); "
+            "pass --remote-state-dir explicitly to map peer state paths"
+        ) from exc
+    if not rel or rel == ".":
+        raise ValueError("--state-dir must be a subdirectory under $HOME, not $HOME itself")
+    return f"__HOME__/{rel}"
+
+
+def _remote_state_dir_for_host(remote_home: str, remote_state_template: str) -> str:
+    return expand_tokens(remote_state_template, remote_home)
+
+
+def _state_filename(window_key: str) -> str:
+    return f"{window_key}.state.json"
+
+
+def _journal_filename(window_key: str) -> str:
+    return f"{window_key}.journal.json"
+
+
+def _legacy_done_filename(window_key: str) -> str:
+    return f"{window_key}.done.json"
+
+
+def _init_lock_filename(window_key: str) -> str:
+    return f".init.{window_key}.lock"
+
+
+def _exec_lock_filename(window_key: str) -> str:
+    return f".exec.{window_key}.lock"
+
+
+def _validate_and_sanitize_attempt(attempt: Any) -> dict[str, Any] | None:
+    """Strictly validate every field of an attempt dict before storing (zero untyped membership tests)."""
+    if not isinstance(attempt, dict):
+        return None
+    host = attempt.get("host")
+    if not isinstance(host, str) or not HOST_NAME_RE.fullmatch(host):
+        return None
+    rc_raw = attempt.get("rc")
+    rc = rc_raw if (_is_strict_int(rc_raw) and 0 <= rc_raw <= 255) else None
+    out: dict[str, Any] = {
+        "host": host,
+        "ok": bool(attempt.get("ok")) if isinstance(attempt.get("ok"), bool) else False,
+        "rc": rc,
+        "reason_code": _validate_reason_code(attempt.get("reason_code") or attempt.get("reason")),
+        "terminated": bool(attempt.get("terminated")) if isinstance(attempt.get("terminated"), bool) else False,
+        "timed_out": bool(attempt.get("timed_out")) if isinstance(attempt.get("timed_out"), bool) else False,
+        "ambiguous": bool(attempt.get("ambiguous")) if isinstance(attempt.get("ambiguous"), bool) else False,
+    }
+    if _is_valid_iso(attempt.get("started_at")):
+        out["started_at"] = attempt["started_at"]
+    if _is_valid_iso(attempt.get("finished_at")):
+        out["finished_at"] = attempt["finished_at"]
+    if _is_valid_attempt_id(attempt.get("attempt_id")):
+        out["attempt_id"] = attempt["attempt_id"]
+    if _is_valid_uuid(attempt.get("agent_id")):
+        out["agent_id"] = attempt["agent_id"]
+    if _is_valid_paseo_status(attempt.get("agent_status")):
+        out["agent_status"] = attempt["agent_status"]
+    if attempt.get("signaled") is True:
+        out["signaled"] = True
+    return out
+
+
+def _validate_and_sanitize_state_record(record: Any) -> dict[str, Any] | None:
+    """Strict typed sanitizer for every stored or peer-supplied state record."""
+    if not isinstance(record, dict):
+        return None
+    if not _is_strict_int(record.get("schema_version")) or record.get("schema_version") != SCHEMA_VERSION:
+        return None
+    st = record.get("state")
+    if not isinstance(st, str) or st not in ("running", "succeeded", "ambiguous"):
+        return None
+    job = record.get("job")
+    wkey = record.get("window_key")
+    if not isinstance(job, str) or not JOB_NAME_RE.fullmatch(job):
+        return None
+    if not isinstance(wkey, str) or not WINDOW_KEY_RE.fullmatch(wkey):
+        return None
+    executor = record.get("executor_host") or record.get("host")
+    if not isinstance(executor, str) or not HOST_NAME_RE.fullmatch(executor):
+        return None
+
+    legacy_v1 = record.get("legacy_v1") is True
+    cd = record.get("command_digest")
+    if legacy_v1:
+        if st != "succeeded" or cd is not None:
+            return None
+    else:
+        if not _is_valid_digest(cd):
+            return None
+
+    out: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "state": st,
+        "job": job,
+        "window_key": wkey,
+        "executor_host": executor,
+        "host": executor,
+    }
+    if legacy_v1:
+        out["legacy_v1"] = True
+    else:
+        out["command_digest"] = cd
+
+    if _is_valid_iso(record.get("started_at")):
+        out["started_at"] = record["started_at"]
+    se = _safe_float(record.get("started_epoch"))
+    if se is not None:
+        out["started_epoch"] = se
+    if _is_valid_attempt_id(record.get("attempt_id")):
+        out["attempt_id"] = record["attempt_id"]
+    if isinstance(record.get("initiator_host"), str) and HOST_NAME_RE.fullmatch(record["initiator_host"]):
+        out["initiator_host"] = record["initiator_host"]
+    if isinstance(record.get("replicated_from"), str) and HOST_NAME_RE.fullmatch(record["replicated_from"]):
+        out["replicated_from"] = record["replicated_from"]
+    if _is_valid_uuid(record.get("agent_id")):
+        out["agent_id"] = record["agent_id"]
+    if _is_valid_paseo_status(record.get("agent_status")):
+        out["agent_status"] = record["agent_status"]
+
+    if st == "running":
+        ttl = _safe_float(record.get("ttl_s"))
+        exp = _safe_float(record.get("expires_epoch"))
+        if se is None or ttl is None or exp is None or ttl <= 0 or ttl > MAX_RUNNING_TTL_S:
+            return None
+        if not _is_valid_attempt_id(record.get("attempt_id")):
+            return None
+        out["ttl_s"] = ttl
+        out["expires_epoch"] = exp
+        out["expires_at"] = record["expires_at"] if _is_valid_iso(record.get("expires_at")) else _utc_now_iso(exp)
+        if _is_strict_int(record.get("pid")) and record["pid"] > 0:
+            out["pid"] = record["pid"]
+        if record.get("prior_ambiguous") is True:
+            out["prior_ambiguous"] = True
+            if isinstance(record.get("prior_ambiguous_reason"), str) and record["prior_ambiguous_reason"] in VALID_REASON_CODES:
+                out["prior_ambiguous_reason"] = record["prior_ambiguous_reason"]
+    elif st == "succeeded":
+        ec = record.get("exit_code")
+        out["exit_code"] = ec if (_is_strict_int(ec) and 0 <= ec <= 255) else 0
+        if _is_valid_iso(record.get("finished_at")):
+            out["finished_at"] = record["finished_at"]
+        if isinstance(record.get("attempts"), list):
+            clean_attempts = []
+            for a in record["attempts"][-MAX_STORED_ATTEMPTS:]:
+                ca = _validate_and_sanitize_attempt(a)
+                if ca is not None:
+                    clean_attempts.append(ca)
+            out["attempts"] = clean_attempts
+    elif st == "ambiguous":
+        if se is None:
+            return None
+        out["reason_code"] = _validate_reason_code(record.get("reason_code"), fallback="ssh_transport_ambiguous")
+        out["updated_at"] = record["updated_at"] if _is_valid_iso(record.get("updated_at")) else _utc_now_iso()
+    return out
+
+
+def _classify_state_record(
+    data: Any,
+    *,
+    job: str,
+    window_key: str,
+    command_digest: str,
+    now_ts: float,
+    valid_non_excluded_hosts: set[str],
+    queried_peer_host: str | None = None,
+    exclude_attempt_id: str | None = None,
+) -> tuple[str | None, dict[str, Any] | None]:
+    """Unified state classifier shared across local, peer, and nested-sentinel validation."""
+    if not isinstance(data, dict):
+        return None, None
+    if not _is_strict_int(data.get("schema_version")) or data.get("schema_version") != SCHEMA_VERSION:
+        return None, None
+    if data.get("job") != job or data.get("window_key") != window_key:
+        return None, None
+
+    # Check digest conflict BEFORE full sanitization so mismatched digests always surface
+    legacy_v1 = data.get("legacy_v1") is True
+    found_digest = data.get("command_digest")
+    if not legacy_v1:
+        if not _is_valid_digest(found_digest):
+            return None, None
+        if found_digest != command_digest:
+            return "config_conflict", {
+                "expected_digest": command_digest,
+                "found_digest": found_digest,
+                "source_host": queried_peer_host,
+            }
+
+    clean = _validate_and_sanitize_state_record(data)
+    if clean is None:
+        return None, None
+
+    executor = clean["executor_host"]
+    if executor not in valid_non_excluded_hosts:
+        return None, None
+
+    if exclude_attempt_id and clean.get("attempt_id") == exclude_attempt_id:
+        return None, None
+
+    st = clean["state"]
+    if st == "succeeded":
+        if queried_peer_host is not None and executor != queried_peer_host:
+            clean["replicated_from"] = queried_peer_host
+        return "succeeded", clean
+
+    if st == "ambiguous":
+        started = clean["started_epoch"]
+        if started > now_ts + MAX_CLOCK_SKEW_S:
+            return None, None
+        if queried_peer_host is not None and executor != queried_peer_host:
+            clean["replicated_from"] = queried_peer_host
+        return "ambiguous", clean
+
+    if st == "running":
+        if queried_peer_host is not None and executor != queried_peer_host:
+            return None, None
+        started = clean["started_epoch"]
+        ttl_s = clean["ttl_s"]
+        exp = clean["expires_epoch"]
+        if started > now_ts + MAX_CLOCK_SKEW_S:
+            return None, None
+        effective_exp = min(exp, started + ttl_s)
+        if effective_exp <= now_ts:
+            return None, None
+        return "running", clean
+
+    return None, None
+
+
+def _classify_legacy_done_marker(
+    data: Any,
+    *,
+    job: str,
+    window_key: str,
+    command_digest: str,
+    valid_non_excluded_hosts: set[str],
+    queried_peer_host: str | None = None,
+) -> tuple[str | None, dict[str, Any] | None]:
+    """Read-only compatibility for legacy Round 1 .done.json (only consulted when .state.json is absent)."""
+    if not isinstance(data, dict):
+        return None, None
+    if not _is_strict_int(data.get("schema_version")) or data.get("schema_version") != SCHEMA_VERSION:
+        return None, None
+    if data.get("status") != "succeeded":
+        return None, None
+    if data.get("job") != job or data.get("window_key") != window_key:
+        return None, None
+    host = data.get("host")
+    if not isinstance(host, str) or host not in valid_non_excluded_hosts:
+        return None, None
+
+    if "command_digest" in data and data.get("command_digest") is not None:
+        found = data.get("command_digest")
+        if not isinstance(found, str) or found != command_digest:
+            return "config_conflict", {
+                "expected_digest": command_digest,
+                "found_digest": str(found)[:128],
+                "source_host": queried_peer_host,
+            }
+        rec_in: dict[str, Any] = {
+            "schema_version": SCHEMA_VERSION,
+            "state": "succeeded",
+            "job": job,
+            "window_key": window_key,
+            "command_digest": command_digest,
+            "executor_host": host,
+            "exit_code": data.get("exit_code") if _is_strict_int(data.get("exit_code")) else 0,
+            "started_at": data.get("started_at"),
+            "finished_at": data.get("finished_at"),
+            "agent_id": data.get("agent_id"),
+        }
+    else:
+        # Preserve legacy_v1 provenance WITHOUT fabricating a command_digest
+        rec_in = {
+            "schema_version": SCHEMA_VERSION,
+            "state": "succeeded",
+            "job": job,
+            "window_key": window_key,
+            "legacy_v1": True,
+            "executor_host": host,
+            "exit_code": data.get("exit_code") if _is_strict_int(data.get("exit_code")) else 0,
+            "started_at": data.get("started_at"),
+            "finished_at": data.get("finished_at"),
+            "agent_id": data.get("agent_id"),
+        }
+    if queried_peer_host and queried_peer_host != host:
+        rec_in["replicated_from"] = queried_peer_host
+    clean = _validate_and_sanitize_state_record(rec_in)
+    if clean is None:
+        return None, None
+    return "succeeded", clean
+
+
+def _read_state_from_dirfd(
+    dirfd: int,
+    *,
+    job: str,
+    window_key: str,
+    command_digest: str,
+    now_ts: float,
+    valid_non_excluded_hosts: set[str],
+    exclude_attempt_id: str | None = None,
+) -> tuple[str | None, dict[str, Any] | None]:
+    state_name = _state_filename(window_key)
+    if _file_exists_in_dirfd(dirfd, state_name):
+        # Never fall back to legacy .done.json when .state.json exists (even if unreadable/corrupt)
+        raw_state = _load_json_from_dirfd(dirfd, state_name, max_bytes=MAX_MARKER_BYTES)
+        if raw_state is None:
+            return None, None
+        return _classify_state_record(
+            raw_state,
+            job=job,
+            window_key=window_key,
+            command_digest=command_digest,
+            now_ts=now_ts,
+            valid_non_excluded_hosts=valid_non_excluded_hosts,
+            exclude_attempt_id=exclude_attempt_id,
+        )
+    raw_legacy = _load_json_from_dirfd(dirfd, _legacy_done_filename(window_key), max_bytes=MAX_MARKER_BYTES)
+    if raw_legacy is not None:
+        return _classify_legacy_done_marker(
+            raw_legacy,
+            job=job,
+            window_key=window_key,
+            command_digest=command_digest,
+            valid_non_excluded_hosts=valid_non_excluded_hosts,
+        )
+    return None, None
+
+
+def _read_journal_from_dirfd(
+    dirfd: int,
+    *,
+    job: str,
+    window_key: str,
+    command_digest: str,
+    now_ts: float,
+    valid_non_excluded_hosts: set[str],
+) -> tuple[str | None, dict[str, Any] | None]:
+    raw = _load_json_from_dirfd(dirfd, _journal_filename(window_key), max_bytes=MAX_MARKER_BYTES)
+    if not isinstance(raw, dict):
+        return None, None
+    if not _is_strict_int(raw.get("schema_version")) or raw.get("schema_version") != SCHEMA_VERSION:
+        return None, None
+    if raw.get("job") != job or raw.get("window_key") != window_key:
+        return None, None
+    cd = raw.get("command_digest")
+    if not _is_valid_digest(cd):
+        return None, None
+    if cd != command_digest:
+        return "config_conflict", {"expected_digest": command_digest, "found_digest": cd, "source_host": None}
+    if raw.get("status") != "dispatched":
+        return None, None
+    target = raw.get("target_host")
+    se = _safe_float(raw.get("started_epoch"))
+    aid = raw.get("attempt_id")
+    if not isinstance(target, str) or target not in valid_non_excluded_hosts:
+        return None, None
+    if se is None or se > now_ts + MAX_CLOCK_SKEW_S or not _is_valid_attempt_id(aid):
+        return None, None
+    return "dispatched", {
+        "schema_version": SCHEMA_VERSION,
+        "status": "dispatched",
+        "attempt_id": aid,
+        "job": job,
+        "window_key": window_key,
+        "command_digest": command_digest,
+        "initiator_host": raw.get("initiator_host") if isinstance(raw.get("initiator_host"), str) else "",
+        "target_host": target,
+        "started_at": raw["started_at"] if _is_valid_iso(raw.get("started_at")) else _utc_now_iso(se),
+        "started_epoch": se,
+    }
+
+
+def _write_dispatch_journal(
+    dirfd: int,
+    *,
+    attempt_id: str,
+    job: str,
+    window_key: str,
+    command_digest: str,
+    initiator_host: str,
+    target_host: str,
+    started_ts: float,
+) -> None:
+    payload = {
+        "schema_version": SCHEMA_VERSION,
+        "status": "dispatched",
+        "attempt_id": attempt_id,
+        "job": job,
+        "window_key": window_key,
+        "command_digest": command_digest,
+        "initiator_host": initiator_host,
+        "target_host": target_host,
+        "started_at": _utc_now_iso(started_ts),
+        "started_epoch": started_ts,
+    }
+    _atomic_write_json_in_dir(dirfd, _journal_filename(window_key), payload)
+
+
+def _clear_dispatch_journal(dirfd: int, window_key: str, *, expected_attempt_id: str | None = None) -> None:
+    jname = _journal_filename(window_key)
+    if expected_attempt_id is not None:
+        raw = _load_json_from_dirfd(dirfd, jname, max_bytes=MAX_MARKER_BYTES)
+        if isinstance(raw, dict) and raw.get("attempt_id") != expected_attempt_id:
+            return
+    with contextlib.suppress(OSError):
+        os.unlink(jname, dir_fd=dirfd)
+        _fsync_dirfd(dirfd)
+
+
+def read_local_state(
+    state_dir: Path,
+    job: str,
+    window_key: str,
+    *,
+    command_digest: str,
+    now_ts: float,
+    valid_non_excluded_hosts: set[str],
+    exclude_attempt_id: str | None = None,
+) -> tuple[str | None, dict[str, Any] | None]:
+    with _open_trusted_job_dir(state_dir, job, create=False) as dirfd:
+        if dirfd is None:
+            return None, None
+        return _read_state_from_dirfd(
+            dirfd,
+            job=job,
+            window_key=window_key,
+            command_digest=command_digest,
+            now_ts=now_ts,
+            valid_non_excluded_hosts=valid_non_excluded_hosts,
+            exclude_attempt_id=exclude_attempt_id,
+        )
+
+
+@contextlib.contextmanager
+def _lock_in_dirfd(dirfd: int, lock_name: str):
+    fd = _open_and_verify_lock_fd(dirfd, lock_name)
+    locked = False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked = True
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EAGAIN):
+                yield False
+                return
+            raise
+        yield True
+    finally:
+        if locked:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def _publish_state_monotonic_locked(
+    dirfd: int,
+    *,
+    job: str,
+    window_key: str,
+    command_digest: str,
+    new_record: dict[str, Any],
+    valid_non_excluded_hosts: set[str],
+    allow_overlap_on_ambiguous: bool = False,
+) -> tuple[str, dict[str, Any] | None]:
+    """Single monotonic publication protocol for <window-key>.state.json under .exec.<window-key>.lock.
+
+    Returns (outcome, effective_record):
+      ("ok", written_record)
+      ("already_succeeded", existing_succeeded_record)
+      ("config_conflict", conflict_dict)
+      ("claimed_busy", existing_running_record_or_None)
+      ("ambiguous_existing", existing_ambiguous_record)
+    """
+    clean_new = _validate_and_sanitize_state_record(new_record)
+    if clean_new is None:
+        raise ValueError("invalid state record for publication")
+
+    with _lock_in_dirfd(dirfd, _exec_lock_filename(window_key)) as got_exec:
+        if not got_exec:
+            return "claimed_busy", None
+
+        now_ts = time.time()
+        cur_kind, cur_rec = _read_state_from_dirfd(
+            dirfd,
+            job=job,
+            window_key=window_key,
+            command_digest=command_digest,
+            now_ts=now_ts,
+            valid_non_excluded_hosts=valid_non_excluded_hosts,
+        )
+        if cur_kind == "config_conflict":
+            return "config_conflict", cur_rec
+        if cur_kind == "succeeded" and cur_rec is not None:
+            # Never overwrite an existing succeeded state
+            return "already_succeeded", cur_rec
+        if cur_kind == "running" and cur_rec is not None:
+            if cur_rec.get("attempt_id") != clean_new.get("attempt_id"):
+                return "claimed_busy", cur_rec
+        if cur_kind == "ambiguous" and cur_rec is not None:
+            if clean_new["state"] == "succeeded":
+                pass  # Monotonic promotion: ambiguous -> succeeded allowed!
+            elif clean_new["state"] == "ambiguous":
+                pass  # Update/retain ambiguity
+            elif clean_new["state"] == "running" and allow_overlap_on_ambiguous:
+                clean_new["prior_ambiguous"] = True
+                clean_new["prior_ambiguous_reason"] = cur_rec.get("reason_code", "ssh_transport_ambiguous")
+            else:
+                return "ambiguous_existing", cur_rec
+
+        _atomic_write_json_in_dir(dirfd, _state_filename(window_key), clean_new)
+        return "ok", clean_new
+
+
+def _ssh_base_argv(ssh_alias: str, connect_timeout: int) -> list[str]:
+    if not isinstance(ssh_alias, str) or not SSH_ALIAS_RE.fullmatch(ssh_alias):
+        raise ValueError(f"invalid ssh_alias {ssh_alias!r}")
+    return [
+        "ssh",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        f"ConnectTimeout={connect_timeout}",
+        "-o",
+        "ServerAliveInterval=15",
+        "-o",
+        "ServerAliveCountMax=3",
+        "--",
+        ssh_alias,
+    ]
+
+
+def _remote_python_cmd(script: str, exec_path: str | None = None) -> str:
+    if exec_path:
+        validated = ":".join(_validate_exec_path(exec_path))
+        return f'PATH="${{PATH:+${{PATH}}:}}"{shlex.quote(validated)} python3 -c {shlex.quote(script)}'
+    return f"python3 -c {shlex.quote(script)}"
+
+
+# Shared anchor-to-leaf dirfd walk + lock/write helpers embedded in remote reader, writer, and wrapper
+_REMOTE_TRUST_HELPERS = (
+    "uid = os.geteuid()\n"
+    "dflags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)\n"
+    "fflags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_CLOEXEC', 0)\n"
+    "def norm_darwin(p):\n"
+    "    parts = [x for x in p.split('/') if x and x != '.']\n"
+    "    if parts and parts[0] in ('tmp', 'var', 'etc'):\n"
+    "        top = '/' + parts[0]\n"
+    "        try:\n"
+    "            lst = os.lstat(top)\n"
+    "            if stat.S_ISLNK(lst.st_mode) and lst.st_uid == 0:\n"
+    "                rtop = os.path.realpath(top).rstrip('/')\n"
+    "                return rtop + ('/' + '/'.join(parts[1:]) if len(parts) > 1 else '')\n"
+    "        except OSError:\n"
+    "            pass\n"
+    "    return p\n"
+    "def open_dir_chain(target, create, owner_from_depth=None):\n"
+    "    if not target.startswith('/') or target.startswith('//') or '..' in target.split('/'):\n"
+    "        raise PermissionError(target)\n"
+    "    target = norm_darwin(target)\n"
+    "    parts = [x for x in target.split('/') if x and x != '.']\n"
+    "    if not parts:\n"
+    "        raise PermissionError(target)\n"
+    "    home = norm_darwin(os.path.realpath(os.path.expanduser('~')))\n"
+    "    hparts = [x for x in home.split('/') if x and x != '.']\n"
+    "    if parts[:len(hparts)] == hparts and hparts:\n"
+    "        strict_start = len(hparts) - 1\n"
+    "    else:\n"
+    "        strict_start = owner_from_depth if owner_from_depth is not None else (len(parts) - 1)\n"
+    "    cur = os.open('/', dflags)\n"
+    "    try:\n"
+    "        for idx, part in enumerate(parts):\n"
+    "            req_owner = idx >= strict_start\n"
+    "            try:\n"
+    "                nxt = os.open(part, dflags, dir_fd=cur)\n"
+    "            except FileNotFoundError:\n"
+    "                if not create:\n"
+    "                    raise\n"
+    "                try:\n"
+    "                    os.mkdir(part, 0o700, dir_fd=cur)\n"
+    "                except FileExistsError:\n"
+    "                    pass\n"
+    "                nxt = os.open(part, dflags, dir_fd=cur)\n"
+    "            st = os.fstat(nxt)\n"
+    "            if not stat.S_ISDIR(st.st_mode):\n"
+    "                os.close(nxt); raise PermissionError(part)\n"
+    "            if req_owner:\n"
+    "                if st.st_uid != uid or (st.st_mode & 0o022):\n"
+    "                    os.close(nxt); raise PermissionError(part)\n"
+    "            else:\n"
+    "                if st.st_uid == uid:\n"
+    "                    if st.st_mode & 0o022:\n"
+    "                        os.close(nxt); raise PermissionError(part)\n"
+    "                elif st.st_uid == 0:\n"
+    "                    if (st.st_mode & 0o022) and not (st.st_mode & stat.S_ISVTX):\n"
+    "                        os.close(nxt); raise PermissionError(part)\n"
+    "                else:\n"
+    "                    os.close(nxt); raise PermissionError(part)\n"
+    "            os.close(cur)\n"
+    "            cur = nxt\n"
+    "        return cur\n"
+    "    except BaseException:\n"
+    "        os.close(cur)\n"
+    "        raise\n"
+    "def open_job_dir(state_dir, job, create):\n"
+    "    sp = [x for x in norm_darwin(state_dir).split('/') if x and x != '.']\n"
+    "    if not sp:\n"
+    "        raise PermissionError(state_dir)\n"
+    "    return open_dir_chain(state_dir.rstrip('/') + '/' + job, create, owner_from_depth=len(sp) - 1)\n"
+    "def file_exists_dfd(dfd, name):\n"
+    "    try:\n"
+    "        os.lstat(name, dir_fd=dfd); return True\n"
+    "    except FileNotFoundError:\n"
+    "        return False\n"
+    "    except OSError:\n"
+    "        return True\n"
+    "def read_json(dfd, name, lim):\n"
+    "    try:\n"
+    "        fd = os.open(name, fflags, dir_fd=dfd)\n"
+    "    except OSError:\n"
+    "        return None\n"
+    "    try:\n"
+    "        st = os.fstat(fd)\n"
+    "        if not stat.S_ISREG(st.st_mode) or st.st_uid != uid or (st.st_mode & 0o022):\n"
+    "            os.close(fd); return None\n"
+    "        with os.fdopen(fd, 'rb') as fh:\n"
+    "            raw = fh.read(lim + 1)\n"
+    "    except OSError:\n"
+    "        return None\n"
+    "    if len(raw) > lim:\n"
+    "        return None\n"
+    "    try:\n"
+    "        obj = json.loads(raw.decode('utf-8'))\n"
+    "    except (UnicodeDecodeError, ValueError):\n"
+    "        return None\n"
+    "    return obj if isinstance(obj, dict) else None\n"
+    "def open_lock(dfd, lock_name):\n"
+    "    lflags = os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)\n"
+    "    lfd = os.open(lock_name, lflags, 0o600, dir_fd=dfd)\n"
+    "    try:\n"
+    "        st = os.fstat(lfd)\n"
+    "        if not stat.S_ISREG(st.st_mode) or st.st_uid != uid or st.st_nlink != 1:\n"
+    "            raise PermissionError(lock_name)\n"
+    "        os.fchmod(lfd, 0o600)\n"
+    "    except BaseException:\n"
+    "        os.close(lfd); raise\n"
+    "    return lfd\n"
+    "def write_json(dfd, name, obj, max_b):\n"
+    "    raw = (json.dumps(obj, indent=2, sort_keys=True) + '\\n').encode('utf-8')\n"
+    "    if len(raw) > max_b:\n"
+    "        raise ValueError('state_too_large')\n"
+    "    oflags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)\n"
+    "    tmp = ''\n"
+    "    fd = -1\n"
+    "    for _ in range(16):\n"
+    "        cand = f'.{name}.{secrets.token_hex(8)}.tmp'\n"
+    "        try:\n"
+    "            fd = os.open(cand, oflags, 0o600, dir_fd=dfd)\n"
+    "            tmp = cand; break\n"
+    "        except FileExistsError:\n"
+    "            continue\n"
+    "    if fd < 0:\n"
+    "        raise OSError(errno.EEXIST, 'temp collision')\n"
+    "    try:\n"
+    "        os.fchmod(fd, 0o600)\n"
+    "        with os.fdopen(fd, 'wb') as fh:\n"
+    "            fd = -1; fh.write(raw); fh.flush(); os.fsync(fh.fileno())\n"
+    "        os.replace(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)\n"
+    "        tmp = ''\n"
+    "        try:\n"
+    "            os.fsync(dfd)\n"
+    "        except OSError as exc:\n"
+    "            if exc.errno not in (errno.EINVAL, errno.ENOTSUP, errno.EROFS, errno.EBADF):\n"
+    "                raise\n"
+    "    except BaseException:\n"
+    "        if fd >= 0:\n"
+    "            try:\n"
+    "                os.close(fd)\n"
+    "            except OSError:\n"
+    "                pass\n"
+    "        if tmp:\n"
+    "            try:\n"
+    "                os.unlink(tmp, dir_fd=dfd)\n"
+    "            except OSError:\n"
+    "                pass\n"
+    "        raise\n"
+)
+
+
+def _build_remote_reader_script(remote_state_dir: str, job: str, state_name: str, legacy_done_name: str) -> str:
+    cfg = json.dumps(
+        {
+            "state_dir": remote_state_dir,
+            "job": job,
+            "state_name": state_name,
+            "legacy_done_name": legacy_done_name,
+            "max_bytes": MAX_MARKER_BYTES,
+        },
+        separators=(",", ":"),
+    )
+    cfg_b64 = base64.b64encode(cfg.encode("utf-8")).decode("ascii")
+    return (
+        "import base64, errno, json, os, secrets, stat, sys\n"
+        f"cfg = json.loads(base64.b64decode({cfg_b64!r}).decode('utf-8'))\n"
+        + _REMOTE_TRUST_HELPERS
+        + "try:\n"
+        "    dfd = open_job_dir(cfg['state_dir'], cfg['job'], create=False)\n"
+        "except (OSError, PermissionError):\n"
+        "    print(json.dumps({'state_exists': False, 'state': None, 'legacy_done': None}))\n"
+        "    sys.exit(0)\n"
+        "try:\n"
+        "    exists = file_exists_dfd(dfd, cfg['state_name'])\n"
+        "    st_obj = read_json(dfd, cfg['state_name'], cfg['max_bytes']) if exists else None\n"
+        "    leg_obj = None if exists else read_json(dfd, cfg['legacy_done_name'], cfg['max_bytes'])\n"
+        "    print(json.dumps({'state_exists': exists, 'state': st_obj, 'legacy_done': leg_obj}))\n"
+        "finally:\n"
+        "    os.close(dfd)\n"
+    )
+
+
+def check_peer_state(
+    hosts: dict[str, dict[str, Any]],
+    local_host: str,
+    remote_state_template: str,
+    job: str,
+    window_key: str,
+    *,
+    command_digest: str,
+    now_ts: float,
+    valid_non_excluded_hosts: set[str],
+    allow_overlap_on_ambiguous: bool = False,
+    ssh_timeout_s: int = 4,
+) -> tuple[str | None, dict[str, Any] | None]:
+    """Scan ALL reachable non-excluded peers; never mask a config_conflict behind an earlier succeeded peer.
+
+    Priority: config_conflict > succeeded > ambiguous (unless overridden) > running.
+    """
+    conflict_rec: dict[str, Any] | None = None
+    succeeded_rec: dict[str, Any] | None = None
+    ambiguous_rec: dict[str, Any] | None = None
+    running_rec: dict[str, Any] | None = None
+
+    for h in sorted(hosts.keys()):
+        if h == local_host:
+            continue
+        hcfg = hosts[h]
+        if is_excluded(hcfg):
+            continue
+        ssh_alias = str(hcfg.get("ssh_alias") or h)
+        rhome = resolve_host_home(h, hcfg, local_host)
+        rstate = _remote_state_dir_for_host(rhome, remote_state_template)
+        script = _build_remote_reader_script(rstate, job, _state_filename(window_key), _legacy_done_filename(window_key))
+        exec_path = str(hcfg.get("exec_path") or "") or None
+        remote_cmd = _remote_python_cmd(script, exec_path=exec_path)
+        argv = [*_ssh_base_argv(ssh_alias, min(ssh_timeout_s, 4)), remote_cmd]
+        try:
+            proc = _run_subprocess_bounded(argv, timeout_s=max(ssh_timeout_s + 4, 8))
+        except OSError:
+            continue
+        if proc["rc"] != 0 or proc["timed_out"]:
+            continue
+        raw_out = proc["stdout_bytes"]
+        if len(raw_out) > MAX_MARKER_BYTES + 4096:
+            continue
+        try:
+            payload = json.loads(raw_out.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+
+        kind: str | None = None
+        rec: dict[str, Any] | None = None
+        state_exists = payload.get("state_exists") is True or payload.get("state") is not None
+        if state_exists:
+            if payload.get("state") is not None:
+                kind, rec = _classify_state_record(
+                    payload["state"],
+                    job=job,
+                    window_key=window_key,
+                    command_digest=command_digest,
+                    now_ts=now_ts,
+                    valid_non_excluded_hosts=valid_non_excluded_hosts,
+                    queried_peer_host=h,
+                )
+        elif payload.get("legacy_done") is not None:
+            kind, rec = _classify_legacy_done_marker(
+                payload["legacy_done"],
+                job=job,
+                window_key=window_key,
+                command_digest=command_digest,
+                valid_non_excluded_hosts=valid_non_excluded_hosts,
+                queried_peer_host=h,
+            )
+
+        if kind == "config_conflict" and rec is not None and conflict_rec is None:
+            conflict_rec = rec
+        elif kind == "succeeded" and rec is not None and succeeded_rec is None:
+            succeeded_rec = rec
+        elif kind == "ambiguous" and rec is not None and not allow_overlap_on_ambiguous and ambiguous_rec is None:
+            ambiguous_rec = rec
+        elif kind == "running" and rec is not None and running_rec is None:
+            running_rec = rec
+
+    if conflict_rec is not None:
+        return "config_conflict", conflict_rec
+    if succeeded_rec is not None:
+        return "succeeded", succeeded_rec
+    if ambiguous_rec is not None:
+        return "ambiguous", ambiguous_rec
+    if running_rec is not None:
+        return "running", running_rec
+    return None, None
+
+
+def _build_remote_writer_script(
+    remote_state_dir: str,
+    job: str,
+    state_name: str,
+    lock_name: str,
+    command_digest: str,
+    payload_bytes: bytes,
+) -> str:
+    """Conditional monotonic remote replication under .exec.<window-key>.lock with typed JSON ack."""
+    cfg = json.dumps(
+        {
+            "state_dir": remote_state_dir,
+            "job": job,
+            "state_name": state_name,
+            "lock_name": lock_name,
+            "command_digest": command_digest,
+            "max_bytes": MAX_MARKER_BYTES,
+            "payload_b64": base64.b64encode(payload_bytes).decode("ascii"),
+        },
+        separators=(",", ":"),
+    )
+    cfg_b64 = base64.b64encode(cfg.encode("utf-8")).decode("ascii")
+    return (
+        "import base64, errno, fcntl, json, os, secrets, stat, sys, time\n"
+        f"cfg = json.loads(base64.b64decode({cfg_b64!r}).decode('utf-8'))\n"
+        f"ACK = {WRITER_ACK_SENTINEL!r}\n"
+        f"MAX_SKEW = {MAX_CLOCK_SKEW_S!r}\n"
+        f"MAX_TTL = {MAX_RUNNING_TTL_S!r}\n"
+        + _REMOTE_TRUST_HELPERS
+        + "def emit_ack(status):\n"
+        "    sys.stdout.write('\\n' + ACK + json.dumps({'version': 1, 'status': status}, separators=(',', ':')) + '\\n')\n"
+        "    sys.stdout.flush()\n"
+        "dfd = open_job_dir(cfg['state_dir'], cfg['job'], create=True)\n"
+        "lfd = -1\n"
+        "locked = False\n"
+        "try:\n"
+        "    lfd = open_lock(dfd, cfg['lock_name'])\n"
+        "    try:\n"
+        "        fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+        "        locked = True\n"
+        "    except OSError as exc:\n"
+        "        if exc.errno in (errno.EACCES, errno.EAGAIN):\n"
+        "            emit_ack('skipped_busy'); sys.exit(0)\n"
+        "        raise\n"
+        "    cur = read_json(dfd, cfg['state_name'], cfg['max_bytes'])\n"
+        "    now = time.time()\n"
+        "    if isinstance(cur, dict) and cur.get('job') == cfg['job']:\n"
+        "        cd = cur.get('command_digest')\n"
+        "        if isinstance(cd, str) and cd and cd != cfg['command_digest']:\n"
+        "            emit_ack('config_conflict'); sys.exit(0)\n"
+        "        if cur.get('state') == 'succeeded':\n"
+        "            emit_ack('already_succeeded'); sys.exit(0)\n"
+        "        if cur.get('state') == 'running':\n"
+        "            se = cur.get('started_epoch'); ttl = cur.get('ttl_s'); ex = cur.get('expires_epoch')\n"
+        "            if all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in (se, ttl, ex)):\n"
+        "                if float(se) <= now + MAX_SKEW and 0 < float(ttl) <= MAX_TTL and min(float(ex), float(se) + float(ttl)) > now:\n"
+        "                    emit_ack('claimed_busy'); sys.exit(0)\n"
+        "    obj = json.loads(base64.b64decode(cfg['payload_b64']).decode('utf-8'))\n"
+        "    write_json(dfd, cfg['state_name'], obj, cfg['max_bytes'])\n"
+        "    emit_ack('ok')\n"
+        "finally:\n"
+        "    if locked and lfd >= 0:\n"
+        "        try:\n"
+        "            fcntl.flock(lfd, fcntl.LOCK_UN)\n"
+        "        except OSError:\n"
+        "            pass\n"
+        "    if lfd >= 0:\n"
+        "        os.close(lfd)\n"
+        "    os.close(dfd)\n"
+    )
+
+
+def _parse_writer_ack(stdout_bytes: bytes) -> str | None:
+    text = _decode_replace(stdout_bytes)
+    for line in reversed(text.splitlines()):
+        if line.startswith(WRITER_ACK_SENTINEL):
+            raw = line[len(WRITER_ACK_SENTINEL):]
+            if len(raw) > 512:
+                return None
+            try:
+                obj = json.loads(raw)
+            except ValueError:
+                return None
+            if (
+                isinstance(obj, dict)
+                and type(obj.get("version")) is int
+                and obj["version"] == 1
+                and isinstance(obj.get("status"), str)
+                and obj["status"] in WRITER_ACK_STATUSES
+            ):
+                return obj["status"]
+            return None
+    return None
+
+
+def replicate_done_marker(
+    hosts: dict[str, dict[str, Any]],
+    local_host: str,
+    remote_state_template: str,
+    job: str,
+    window_key: str,
+    state_record: dict[str, Any],
+    *,
+    skip_hosts: set[str] | None = None,
+) -> dict[str, str]:
+    results: dict[str, str] = {}
+    replica = _validate_and_sanitize_state_record({**state_record, "replicated_from": local_host})
+    if replica is None:
+        return results
+    payload_bytes = _encode_bounded_state_json(replica, max_bytes=MAX_MARKER_BYTES)
+    digest = replica.get("command_digest") or ""
+    for h in sorted(hosts.keys()):
+        if h == local_host or (skip_hosts and h in skip_hosts):
+            continue
+        hcfg = hosts[h]
+        if is_excluded(hcfg):
+            continue
+        ssh_alias = str(hcfg.get("ssh_alias") or h)
+        rhome = resolve_host_home(h, hcfg, local_host)
+        rstate = _remote_state_dir_for_host(rhome, remote_state_template)
+        writer = _build_remote_writer_script(
+            rstate,
+            job,
+            _state_filename(window_key),
+            _exec_lock_filename(window_key),
+            digest,
+            payload_bytes,
+        )
+        exec_path = str(hcfg.get("exec_path") or "") or None
+        remote_cmd = _remote_python_cmd(writer, exec_path=exec_path)
+        argv = [*_ssh_base_argv(ssh_alias, 5), remote_cmd]
+        try:
+            proc = _run_subprocess_bounded(argv, timeout_s=12)
+            if proc["timed_out"]:
+                results[h] = "error:timeout"
+            elif proc["rc"] == 0:
+                ack = _parse_writer_ack(proc["stdout_bytes"])
+                results[h] = ack if ack is not None else "unconfirmed_ack"
+            else:
+                results[h] = f"rc={proc['rc']}"
+        except OSError:
+            results[h] = "error:oserror"
+    return results
+
+
+def prune_old_markers(state_dir: Path, job: str, retention_days: int = DEFAULT_RETENTION_DAYS) -> None:
+    """Prune ONLY old terminal succeeded state/legacy files; NEVER auto-prune ambiguous, running, or journal files."""
+    cutoff = time.time() - retention_days * 86400
+    with _open_trusted_job_dir(state_dir, job, create=False) as dirfd:
+        if dirfd is None:
+            return
+        try:
+            names = os.listdir(dirfd)
+        except OSError:
+            return
+        for name in names:
+            if not (name.endswith(".state.json") or name.endswith(".done.json")):
+                continue
+            try:
+                st = os.lstat(name, dir_fd=dirfd)
+                if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                    continue
+                if st.st_mtime >= cutoff:
+                    continue
+                obj = _load_json_from_dirfd(dirfd, name, max_bytes=MAX_MARKER_BYTES)
+                if not isinstance(obj, dict):
+                    continue
+                if name.endswith(".state.json") and obj.get("state") != "succeeded":
+                    continue
+                if name.endswith(".done.json") and obj.get("status") != "succeeded":
+                    continue
+                os.unlink(name, dir_fd=dirfd)
+            except OSError:
+                continue
+
+
+def _decode_replace(raw: bytes) -> str:
+    return raw.decode("utf-8", errors="replace")
+
+
+def _snippet(text: str, limit: int = MAX_DIAG_PREVIEW_CHARS) -> str:
+    compact = " ".join((text or "").split())
+    return compact[:limit]
+
+
+def _has_quota_error(stdout: str, stderr: str) -> bool:
+    combined = f"{stdout}\n{stderr}".lower()
+    return any(pat in combined for pat in QUOTA_ERROR_PATTERNS)
+
+
+def _is_ssh_preconnect_error(stderr_text: str, stdout_bytes: bytes) -> bool:
+    """Only line-anchored OpenSSH pre-auth/pre-connect diagnostics with empty stdout count as pre-start failure."""
+    if stdout_bytes.strip():
+        return False
+    return any(rx.search(stderr_text) for rx in SSH_PRECONNECT_REGEXES)
+
+
+def _parse_paseo_json_output(stdout_text: str) -> tuple[str | None, str | None, bool]:
+    text = stdout_text.strip()
+    if not text:
+        return None, None, False
+    obj: Any = None
+    try:
+        obj = json.loads(text)
+    except ValueError:
+        idx = text.rfind("{")
+        while idx >= 0:
+            try:
+                obj = json.loads(text[idx:])
+                break
+            except ValueError:
+                idx = text.rfind("{", 0, idx)
+    if not isinstance(obj, dict):
+        return None, None, False
+    inner = obj.get("data") if isinstance(obj.get("data"), dict) else obj
+    if not isinstance(inner, dict):
+        return None, None, False
+    raw_aid = inner.get("agentId") or inner.get("agent_id")
+    aid = raw_aid.strip() if isinstance(raw_aid, str) and UUID_RE.fullmatch(raw_aid.strip()) else None
+    raw_st = inner.get("status")
+    status = raw_st.strip() if isinstance(raw_st, str) and raw_st.strip() else None
+    return aid, status, True
+
+
+def _resolve_repo_label(args: argparse.Namespace, cwd: str) -> str:
+    if getattr(args, "repo", None):
+        cand = args.repo.strip()
+        if cand and LABEL_VALUE_RE.fullmatch(cand):
+            return cand
+    base = Path(cwd).name
+    if base and LABEL_VALUE_RE.fullmatch(base):
+        return base
+    return args.job
+
+
+def _build_host_command(
+    args: argparse.Namespace,
+    raw_cmd: list[str],
+    home: str,
+    window_key: str,
+) -> list[str]:
+    if args.mode == "exec":
+        return [expand_tokens(tok, home) for tok in raw_cmd]
+    cwd = expand_tokens(args.cwd or "__ADE__", home)
+    prompt = expand_tokens(args.prompt, home)
+    repo_label = _resolve_repo_label(args, cwd)
+    return [
+        "paseo",
+        "run",
+        "--json",
+        "--provider",
+        args.provider,
+        "--mode",
+        args.paseo_mode,
+        "--cwd",
+        cwd,
+        "--label",
+        "ade.box=OTHER",
+        "--label",
+        f"ade.repo={repo_label}",
+        "--label",
+        f"ade.fleet_schedule={args.job}",
+        "--label",
+        f"ade.window_key={window_key}",
+        "--",
+        prompt,
+    ]
+
+
+def _drain_stream_bounded(stream: Any, max_bytes: int, out_buf: bytearray) -> None:
+    try:
+        while True:
+            chunk = stream.read(8192)
+            if not chunk:
+                break
+            remaining = max_bytes - len(out_buf)
+            if remaining > 0:
+                out_buf.extend(chunk[:remaining])
+    except OSError:
+        pass
+    finally:
+        with contextlib.suppress(OSError):
+            stream.close()
+
+
+def _kill_process_group(pid: int, grace_s: float = KILL_GRACE_S) -> bool:
+    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+        os.killpg(pid, signal.SIGTERM)
+
+    deadline = time.monotonic() + grace_s
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(pid, 0)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            return False
+        time.sleep(0.05)
+
+    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+        os.killpg(pid, signal.SIGKILL)
+
+    kill_deadline = time.monotonic() + 2.0
+    while time.monotonic() < kill_deadline:
+        try:
+            os.killpg(pid, 0)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            return False
+        time.sleep(0.05)
+
+    try:
+        os.killpg(pid, 0)
+        return False
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+
+
+def _run_subprocess_bounded(
+    argv: list[str],
+    *,
+    env: dict[str, str] | None = None,
+    timeout_s: float,
+    max_capture_bytes: int = MAX_CAPTURE_BYTES,
+    grace_s: float = KILL_GRACE_S,
+) -> dict[str, Any]:
+    proc = subprocess.Popen(
+        argv,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    out_buf = bytearray()
+    err_buf = bytearray()
+    t_out = threading.Thread(target=_drain_stream_bounded, args=(proc.stdout, max_capture_bytes, out_buf), daemon=True)
+    t_err = threading.Thread(target=_drain_stream_bounded, args=(proc.stderr, max_capture_bytes, err_buf), daemon=True)
+    t_out.start()
+    t_err.start()
+
+    timed_out = False
+    terminated = True
+    raw_rc: int | None = None
+    try:
+        raw_rc = proc.wait(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        terminated = _kill_process_group(proc.pid, grace_s=grace_s)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=2.0)
+        if proc.poll() is None:
+            terminated = False
+        if not terminated and proc.poll() is not None:
+            try:
+                os.killpg(proc.pid, 0)
+                terminated = False
+            except ProcessLookupError:
+                terminated = True
+            except PermissionError:
+                terminated = False
+
+    t_out.join(timeout=2.0)
+    t_err.join(timeout=2.0)
+    norm_rc, signaled = _normalize_posix_rc(raw_rc)
+    return {
+        "rc": norm_rc,
+        "signaled": signaled,
+        "stdout_bytes": bytes(out_buf),
+        "stderr_bytes": bytes(err_buf),
+        "timed_out": timed_out,
+        "terminated": terminated,
+    }
+
+
+def _evaluate_execution_result(
+    *,
+    host: str,
+    attempt_id: str,
+    mode: str,
+    allow_exit: set[int],
+    started_at: str,
+    rc: int | None,
+    stdout_bytes: bytes,
+    stderr_bytes: bytes,
+    timed_out: bool,
+    terminated: bool,
+    signaled: bool = False,
+    error_reason_code: str | None = None,
+) -> dict[str, Any]:
+    stdout_text = _decode_replace(stdout_bytes)
+    stderr_text = _decode_replace(stderr_bytes)
+    out_snip = _snippet(stdout_text)
+    err_snip = _snippet(stderr_text)
+    finished = _utc_now_iso()
+
+    norm_rc, was_neg = _normalize_posix_rc(rc)
+    is_signaled = signaled or was_neg
+
+    base: dict[str, Any] = {
+        "host": host,
+        "attempt_id": attempt_id,
+        "rc": norm_rc,
+        "started_at": started_at,
+        "finished_at": finished,
+        "timed_out": timed_out,
+        "terminated": terminated,
+        "stdout": out_snip,
+        "stderr": err_snip,
+    }
+    if is_signaled:
+        base["signaled"] = True
+
+    if error_reason_code is not None:
+        code = _validate_reason_code(error_reason_code, fallback="oserror")
+        return {**base, "ok": False, "ambiguous": not terminated, "reason_code": code, "reason": code}
+
+    if mode == "paseo-agent":
+        agent_id, agent_status, _ = _parse_paseo_json_output(stdout_text)
+        if agent_id is not None:
+            base["agent_id"] = agent_id
+        if _is_valid_paseo_status(agent_status):
+            base["agent_status"] = agent_status
+
+        if timed_out:
+            return {**base, "ok": False, "ambiguous": True, "reason_code": "timeout_paseo", "reason": "timeout_paseo"}
+        if norm_rc in allow_exit and agent_status == "completed":
+            if agent_id is None:
+                return {
+                    **base, "ok": False, "ambiguous": True,
+                    "reason_code": "paseo_missing_agent_id", "reason": "paseo_missing_agent_id",
+                }
+            return {**base, "ok": True, "ambiguous": False, "reason_code": "ok", "reason": "ok"}
+        if agent_status in ("timeout", "permission", "running", "created"):
+            code = f"paseo_{agent_status}"
+            return {**base, "ok": False, "ambiguous": True, "reason_code": code, "reason": code}
+        if agent_status == "error":
+            code = "quota_error" if _has_quota_error(stdout_text, stderr_text) else "paseo_error"
+            return {**base, "ok": False, "ambiguous": False, "reason_code": code, "reason": code}
+        if agent_status is not None:
+            return {
+                **base, "ok": False, "ambiguous": True,
+                "reason_code": "paseo_unknown_status", "reason": "paseo_unknown_status",
+            }
+        code = "paseo_unstructured_output" if norm_rc in allow_exit else "paseo_unstructured_error"
+        return {**base, "ok": False, "ambiguous": True, "reason_code": code, "reason": code}
+
+    # --mode exec
+    if timed_out:
+        code = "timeout_exec" if terminated else "timeout_unconfirmed"
+        return {**base, "ok": False, "ambiguous": not terminated, "reason_code": code, "reason": code}
+    if norm_rc in allow_exit:
+        return {**base, "ok": True, "ambiguous": False, "reason_code": "ok", "reason": "ok"}
+    code = "signaled_exit" if is_signaled else "exit_nonzero"
+    return {**base, "ok": False, "ambiguous": False, "reason_code": code, "reason": code}
+
+
+def _make_running_state(
+    *,
+    attempt_id: str,
+    job: str,
+    window_key: str,
+    command_digest: str,
+    initiator_host: str,
+    executor_host: str,
+    pid: int,
+    now_ts: float,
+    ttl_s: float,
+    prior_ambiguous_reason: str | None = None,
+) -> dict[str, Any]:
+    exp_ts = now_ts + ttl_s
+    rec: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "state": "running",
+        "attempt_id": attempt_id,
+        "job": job,
+        "window_key": window_key,
+        "command_digest": command_digest,
+        "initiator_host": initiator_host,
+        "executor_host": executor_host,
+        "pid": pid,
+        "started_at": _utc_now_iso(now_ts),
+        "started_epoch": now_ts,
+        "ttl_s": ttl_s,
+        "expires_at": _utc_now_iso(exp_ts),
+        "expires_epoch": exp_ts,
+    }
+    if prior_ambiguous_reason is not None:
+        rec["prior_ambiguous"] = True
+        rec["prior_ambiguous_reason"] = _validate_reason_code(prior_ambiguous_reason)
+    out = _validate_and_sanitize_state_record(rec)
+    assert out is not None
+    return out
+
+
+def _make_ambiguous_state(
+    *,
+    attempt_id: str,
+    job: str,
+    window_key: str,
+    command_digest: str,
+    initiator_host: str,
+    executor_host: str,
+    started_ts: float,
+    reason_code: str,
+    agent_id: str | None = None,
+    agent_status: str | None = None,
+    replicated_from: str | None = None,
+) -> dict[str, Any]:
+    out = _validate_and_sanitize_state_record({
+        "schema_version": SCHEMA_VERSION,
+        "state": "ambiguous",
+        "attempt_id": attempt_id,
+        "job": job,
+        "window_key": window_key,
+        "command_digest": command_digest,
+        "initiator_host": initiator_host,
+        "executor_host": executor_host,
+        "replicated_from": replicated_from,
+        "started_at": _utc_now_iso(started_ts),
+        "started_epoch": started_ts,
+        "updated_at": _utc_now_iso(),
+        "reason_code": _validate_reason_code(reason_code, fallback="ssh_transport_ambiguous"),
+        "agent_id": agent_id if _is_valid_uuid(agent_id) else None,
+        "agent_status": agent_status if _is_valid_paseo_status(agent_status) else None,
+    })
+    assert out is not None
+    return out
+
+
+def _cleanup_or_restore_running_state(
+    dirfd: int,
+    state_name: str,
+    attempt_id: str,
+    *,
+    job: str,
+    window_key: str,
+    command_digest: str,
+    initiator_host: str,
+    executor_host: str,
+    started_ts: float,
+    prior_ambiguous_reason: str | None,
+) -> None:
+    """After a confirmed non-ambiguous failure, restore prior ambiguity if one existed; else unlink running."""
+    existing = _load_json_from_dirfd(dirfd, state_name, max_bytes=MAX_MARKER_BYTES)
+    if not (isinstance(existing, dict) and existing.get("state") == "running" and existing.get("attempt_id") == attempt_id):
+        return
+    if prior_ambiguous_reason is not None:
+        restored = _make_ambiguous_state(
+            attempt_id=attempt_id,
+            job=job,
+            window_key=window_key,
+            command_digest=command_digest,
+            initiator_host=initiator_host,
+            executor_host=executor_host,
+            started_ts=started_ts,
+            reason_code=prior_ambiguous_reason,
+        )
+        with contextlib.suppress(OSError, ValueError):
+            _atomic_write_json_in_dir(dirfd, state_name, restored)
+        return
+    with contextlib.suppress(OSError):
+        os.unlink(state_name, dir_fd=dirfd)
+        _fsync_dirfd(dirfd)
+
+
+def _check_local_target_zero_agent_hold(expected_target_host: str) -> str | None:
+    """Authoritative target-local admission for --mode paseo-agent.
+
+    Loads target host's OWN fixed policy overlay (never caller --fleet-overlay), resolves physical
+    target identity locally, and verifies BOTH physical_host == expected_target_host AND
+    eligible_workers is True. Returns None if admitted, or a closed reason_code if refused.
+    """
+    policy_path = _target_policy_overlay_path()
+    try:
+        _, target_hosts = load_fleet_overlay(policy_path)
+    except (OSError, ValueError, tomllib.TOMLDecodeError):
+        return "target_zero_agent_hold"
+    physical_host = local_host_name(target_hosts)
+    if physical_host not in target_hosts or physical_host != expected_target_host:
+        return "target_host_mismatch"
+    if target_hosts[physical_host].get("eligible_workers") is not True:
+        return "target_zero_agent_hold"
+    return None
+
+
+def _build_remote_exec_wrapper_script(cfg: dict[str, Any]) -> str:
+    """Remote wrapper: anchor-to-leaf dirfd, physical target-local hold check, unified classifier,
+    monotonic .exec.<w>.lock state transitions, POSIX signal normalization, compact <=4KiB typed sentinel."""
+    cfg_b64 = base64.b64encode(json.dumps(cfg, separators=(",", ":")).encode("utf-8")).decode("ascii")
+    return (
+        "import base64, errno, fcntl, json, os, re, secrets, signal, socket, stat, subprocess, sys, threading, time, tomllib\n"
+        "from datetime import datetime, timezone\n"
+        f"cfg = json.loads(base64.b64decode({cfg_b64!r}).decode('utf-8'))\n"
+        f"SENTINEL = {WRAPPER_SENTINEL!r}\n"
+        f"UUID_RE = re.compile({UUID_RE.pattern!r})\n"
+        f"HOST_RE = re.compile({HOST_NAME_RE.pattern!r})\n"
+        f"ALIAS_RE = re.compile({SSH_ALIAS_RE.pattern!r})\n"
+        f"QUOTA_PATS = {QUOTA_ERROR_PATTERNS!r}\n"
+        f"BOOL_KEYS = {BOOL_HOST_KEYS!r}\n"
+        f"MAX_SKEW = {MAX_CLOCK_SKEW_S!r}\n"
+        f"MAX_TTL = {MAX_RUNNING_TTL_S!r}\n"
+        f"MAX_OVERLAY = {MAX_OVERLAY_BYTES!r}\n"
+        f"MAX_PREVIEW = {MAX_DIAG_PREVIEW_CHARS!r}\n"
+        "VALID_HOSTS = set(cfg['valid_non_excluded_hosts'])\n"
+        + _REMOTE_TRUST_HELPERS
+        + "def emit(obj):\n"
+        "    obj['version'] = 1\n"
+        "    obj['attempt_id'] = cfg['attempt_id']\n"
+        "    sys.stdout.write('\\n' + SENTINEL + json.dumps(obj, separators=(',', ':')) + '\\n')\n"
+        "    sys.stdout.flush()\n"
+        "def utc_iso(ts):\n"
+        "    return datetime.fromtimestamp(ts, tz=timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')\n"
+        "def preview(b):\n"
+        "    s = ' '.join(b[:2048].decode('utf-8', errors='replace').split())\n"
+        "    return s[:MAX_PREVIEW]\n"
+        "def has_ctrl(s):\n"
+        "    return any(ord(c) < 32 or ord(c) == 127 for c in s)\n"
+        "def resolve_physical_host(hosts):\n"
+        "    cands = []\n"
+        "    override = False\n"
+        "    for var in ('ADE_FLEET_LOCAL_HOST', 'ADE_FLEET_HOST_NAME', 'LW_HOST_NAME'):\n"
+        "        v = (os.environ.get(var) or '').strip()\n"
+        "        if v:\n"
+        "            cands.extend([v, v.split('.', 1)[0]]); override = True; break\n"
+        "    if not override:\n"
+        "        rh = socket.gethostname().strip()\n"
+        "        if rh:\n"
+        "            cands.extend([rh, rh.split('.', 1)[0]])\n"
+        "    by_low = {k.lower(): k for k in hosts}\n"
+        "    al_low = {}\n"
+        "    for k, hc in hosts.items():\n"
+        "        a = hc.get('ssh_alias')\n"
+        "        if isinstance(a, str) and a.strip():\n"
+        "            as_ = a.strip(); hp = as_.rsplit('@', 1)[-1]\n"
+        "            al_low.setdefault(as_.lower(), k); al_low.setdefault(hp.lower(), k); al_low.setdefault(hp.split('.', 1)[0].lower(), k)\n"
+        "    for c in cands:\n"
+        "        if c in hosts: return c\n"
+        "    for c in cands:\n"
+        "        if c.lower() in by_low: return by_low[c.lower()]\n"
+        "    for c in cands:\n"
+        "        if c.lower() in al_low: return al_low[c.lower()]\n"
+        "    return cands[0].lower() if cands else 'localhost'\n"
+        "def check_target_hold(expected_target):\n"
+        "    ov = (os.environ.get('ADE_FLEET_TARGET_OVERLAY') or os.path.expanduser('~/.config/djbclark-ade/fleet.toml')).strip()\n"
+        "    if not ov or not ov.startswith('/') or ov.startswith('//') or '..' in ov.split('/'):\n"
+        "        return 'target_zero_agent_hold'\n"
+        "    par = os.path.dirname(ov); base = os.path.basename(ov)\n"
+        "    try:\n"
+        "        pfd = open_dir_chain(par, create=False)\n"
+        "    except (OSError, PermissionError):\n"
+        "        return 'target_zero_agent_hold'\n"
+        "    try:\n"
+        "        lst = os.lstat(base, dir_fd=pfd)\n"
+        "        if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):\n"
+        "            return 'target_zero_agent_hold'\n"
+        "        fd = os.open(base, fflags, dir_fd=pfd)\n"
+        "        try:\n"
+        "            st = os.fstat(fd)\n"
+        "            if not stat.S_ISREG(st.st_mode) or st.st_uid != uid or (st.st_mode & 0o022):\n"
+        "                os.close(fd); return 'target_zero_agent_hold'\n"
+        "            with os.fdopen(fd, 'rb') as fh:\n"
+        "                raw = fh.read(MAX_OVERLAY + 1)\n"
+        "        except OSError:\n"
+        "            return 'target_zero_agent_hold'\n"
+        "    except OSError:\n"
+        "        return 'target_zero_agent_hold'\n"
+        "    finally:\n"
+        "        os.close(pfd)\n"
+        "    if len(raw) > MAX_OVERLAY:\n"
+        "        return 'target_zero_agent_hold'\n"
+        "    try:\n"
+        "        doc = tomllib.loads(raw.decode('utf-8'))\n"
+        "    except Exception:\n"
+        "        return 'target_zero_agent_hold'\n"
+        "    fleet = doc.get('fleet') if isinstance(doc, dict) else None\n"
+        "    raw_hosts = fleet.get('host') if isinstance(fleet, dict) else None\n"
+        "    if not isinstance(raw_hosts, list):\n"
+        "        return 'target_zero_agent_hold'\n"
+        "    hosts = {}; seen_low = set(); seen_dest = set()\n"
+        "    for entry in raw_hosts:\n"
+        "        if not isinstance(entry, dict):\n"
+        "            return 'target_zero_agent_hold'\n"
+        "        rn = entry.get('name')\n"
+        "        if not isinstance(rn, str) or not HOST_RE.fullmatch(rn.strip()):\n"
+        "            return 'target_zero_agent_hold'\n"
+        "        nm = rn.strip()\n"
+        "        if nm.lower() in seen_low:\n"
+        "            return 'target_zero_agent_hold'\n"
+        "        seen_low.add(nm.lower())\n"
+        "        al = entry.get('ssh_alias')\n"
+        "        if 'ssh_alias' in entry:\n"
+        "            if not isinstance(al, str) or not ALIAS_RE.fullmatch(al.strip()):\n"
+        "                return 'target_zero_agent_hold'\n"
+        "            al = al.strip()\n"
+        "        dest = (al or nm).lower()\n"
+        "        if dest in seen_dest:\n"
+        "            return 'target_zero_agent_hold'\n"
+        "        seen_dest.add(dest)\n"
+        "        for bk in BOOL_KEYS:\n"
+        "            if bk in entry and not isinstance(entry[bk], bool):\n"
+        "                return 'target_zero_agent_hold'\n"
+        "        hosts[nm] = entry\n"
+        "    phys = resolve_physical_host(hosts)\n"
+        "    if phys not in hosts or phys != expected_target:\n"
+        "        return 'target_host_mismatch'\n"
+        "    if hosts[phys].get('eligible_workers') is not True:\n"
+        "        return 'target_zero_agent_hold'\n"
+        "    return None\n"
+        "def drain(stream, lim, buf):\n"
+        "    try:\n"
+        "        while True:\n"
+        "            ch = stream.read(8192)\n"
+        "            if not ch: break\n"
+        "            rem = lim - len(buf)\n"
+        "            if rem > 0: buf.extend(ch[:rem])\n"
+        "    except OSError:\n"
+        "        pass\n"
+        "    finally:\n"
+        "        try: stream.close()\n"
+        "        except OSError: pass\n"
+        "def kill_pg(pid, grace):\n"
+        "    try: os.killpg(pid, signal.SIGTERM)\n"
+        "    except OSError: pass\n"
+        "    dl = time.monotonic() + grace\n"
+        "    while time.monotonic() < dl:\n"
+        "        try: os.killpg(pid, 0)\n"
+        "        except ProcessLookupError: return True\n"
+        "        except PermissionError: return False\n"
+        "        time.sleep(0.05)\n"
+        "    try: os.killpg(pid, signal.SIGKILL)\n"
+        "    except OSError: pass\n"
+        "    dl2 = time.monotonic() + 2.0\n"
+        "    while time.monotonic() < dl2:\n"
+        "        try: os.killpg(pid, 0)\n"
+        "        except ProcessLookupError: return True\n"
+        "        except PermissionError: return False\n"
+        "        time.sleep(0.05)\n"
+        "    try: os.killpg(pid, 0); return False\n"
+        "    except ProcessLookupError: return True\n"
+        "    except PermissionError: return False\n"
+        "def parse_paseo(raw_bytes):\n"
+        "    txt = raw_bytes.decode('utf-8', errors='replace').strip()\n"
+        "    if not txt: return None, None\n"
+        "    obj = None\n"
+        "    try: obj = json.loads(txt)\n"
+        "    except ValueError:\n"
+        "        idx = txt.rfind('{')\n"
+        "        while idx >= 0:\n"
+        "            try: obj = json.loads(txt[idx:]); break\n"
+        "            except ValueError: idx = txt.rfind('{', 0, idx)\n"
+        "    if not isinstance(obj, dict): return None, None\n"
+        "    inner = obj.get('data') if isinstance(obj.get('data'), dict) else obj\n"
+        "    if not isinstance(inner, dict): return None, None\n"
+        "    raid = inner.get('agentId') or inner.get('agent_id')\n"
+        "    aid = raid.strip() if isinstance(raid, str) and UUID_RE.fullmatch(raid.strip()) else None\n"
+        "    rst = inner.get('status')\n"
+        "    st = rst.strip() if isinstance(rst, str) and rst.strip() else None\n"
+        "    return aid, st\n"
+        "def classify_existing(dfd, now):\n"
+        "    if file_exists_dfd(dfd, cfg['state_name']):\n"
+        "        st_obj = read_json(dfd, cfg['state_name'], cfg['max_marker_bytes'])\n"
+        "        if not isinstance(st_obj, dict) or type(st_obj.get('schema_version')) is not int or st_obj.get('schema_version') != 1:\n"
+        "            return None, None\n"
+        "        if st_obj.get('job') != cfg['job'] or st_obj.get('window_key') != cfg['window_key']:\n"
+        "            return None, None\n"
+        "        leg = st_obj.get('legacy_v1') is True\n"
+        "        cd = st_obj.get('command_digest')\n"
+        "        if not leg:\n"
+        "            if not isinstance(cd, str) or not cd: return None, None\n"
+        "            if cd != cfg['command_digest']:\n"
+        "                return 'config_conflict', {'expected_digest': cfg['command_digest'], 'found_digest': cd[:128]}\n"
+        "        ex_h = st_obj.get('executor_host') or st_obj.get('host')\n"
+        "        if not isinstance(ex_h, str) or ex_h not in VALID_HOSTS:\n"
+        "            return None, None\n"
+        "        s = st_obj.get('state')\n"
+        "        if s == 'succeeded': return 'already_succeeded', st_obj\n"
+        "        if s == 'ambiguous':\n"
+        "            se = st_obj.get('started_epoch')\n"
+        "            if isinstance(se, (int, float)) and not isinstance(se, bool) and float(se) <= now + MAX_SKEW:\n"
+        "                return 'ambiguous_existing', st_obj\n"
+        "        if s == 'running':\n"
+        "            se = st_obj.get('started_epoch'); ttl = st_obj.get('ttl_s'); ex = st_obj.get('expires_epoch')\n"
+        "            if all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in (se, ttl, ex)):\n"
+        "                if float(se) <= now + MAX_SKEW and 0 < float(ttl) <= MAX_TTL and min(float(ex), float(se) + float(ttl)) > now:\n"
+        "                    return 'claimed_busy', st_obj\n"
+        "        return None, None\n"
+        "    leg_obj = read_json(dfd, cfg['legacy_done_name'], cfg['max_marker_bytes'])\n"
+        "    if isinstance(leg_obj, dict) and type(leg_obj.get('schema_version')) is int and leg_obj.get('schema_version') == 1 and leg_obj.get('status') == 'succeeded' and leg_obj.get('job') == cfg['job'] and leg_obj.get('window_key') == cfg['window_key']:\n"
+        "        lh = leg_obj.get('host')\n"
+        "        if not isinstance(lh, str) or lh not in VALID_HOSTS:\n"
+        "            return None, None\n"
+        "        if 'command_digest' in leg_obj and leg_obj.get('command_digest') is not None:\n"
+        "            if leg_obj.get('command_digest') != cfg['command_digest']:\n"
+        "                return 'config_conflict', {'expected_digest': cfg['command_digest'], 'found_digest': str(leg_obj.get('command_digest'))[:128]}\n"
+        "            return 'already_succeeded', {'schema_version': 1, 'state': 'succeeded', 'job': cfg['job'], 'window_key': cfg['window_key'], 'command_digest': cfg['command_digest'], 'executor_host': lh, 'host': lh, 'exit_code': leg_obj.get('exit_code', 0)}\n"
+        "        return 'already_succeeded', {'schema_version': 1, 'state': 'succeeded', 'job': cfg['job'], 'window_key': cfg['window_key'], 'legacy_v1': True, 'executor_host': lh, 'host': lh, 'exit_code': leg_obj.get('exit_code', 0)}\n"
+        "    return None, None\n"
+        "if cfg['mode'] == 'paseo-agent':\n"
+        "    hold_reason = check_target_hold(cfg['target_host'])\n"
+        "    if hold_reason is not None:\n"
+        "        emit({'status': 'executed', 'child_rc': None, 'timed_out': False, 'terminated': True, 'done_written': False, 'ambiguous': False, 'reason_code': hold_reason, 'agent_id': None, 'agent_status': None, 'diag_preview': ''})\n"
+        "        sys.exit(0)\n"
+        "try:\n"
+        "    dfd = open_job_dir(cfg['state_dir'], cfg['job'], create=True)\n"
+        "except BaseException:\n"
+        "    emit({'status': 'wrapper_error', 'reason_code': 'remote_wrapper_error'})\n"
+        "    sys.exit(0)\n"
+        "lfd = -1; locked = False\n"
+        "try:\n"
+        "    try: lfd = open_lock(dfd, cfg['lock_name'])\n"
+        "    except BaseException:\n"
+        "        emit({'status': 'wrapper_error', 'reason_code': 'remote_wrapper_error'}); sys.exit(0)\n"
+        "    now = time.time()\n"
+        "    try:\n"
+        "        fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB); locked = True\n"
+        "    except OSError as exc:\n"
+        "        if exc.errno in (errno.EACCES, errno.EAGAIN):\n"
+        "            k, r = classify_existing(dfd, now)\n"
+        "            if k in ('already_succeeded', 'config_conflict', 'ambiguous_existing'):\n"
+        "                emit({'status': k, 'state_record': r, 'reason_code': k})\n"
+        "            else:\n"
+        "                emit({'status': 'claimed_busy', 'state_record': r, 'reason_code': 'claimed_busy'})\n"
+        "            sys.exit(0)\n"
+        "        raise\n"
+        "    k, r = classify_existing(dfd, now)\n"
+        "    prior_amb_reason = None\n"
+        "    if k == 'ambiguous_existing' and cfg['allow_overlap_on_ambiguous']:\n"
+        "        prior_amb_reason = (r.get('reason_code') if isinstance(r, dict) and isinstance(r.get('reason_code'), str) else 'ssh_transport_ambiguous')\n"
+        "    elif k is not None:\n"
+        "        emit({'status': k, 'state_record': r, 'reason_code': k}); sys.exit(0)\n"
+        "    started_iso = utc_iso(now)\n"
+        "    running_obj = {\n"
+        "        'schema_version': 1, 'state': 'running', 'attempt_id': cfg['attempt_id'],\n"
+        "        'job': cfg['job'], 'window_key': cfg['window_key'], 'command_digest': cfg['command_digest'],\n"
+        "        'initiator_host': cfg['initiator_host'], 'executor_host': cfg['target_host'], 'host': cfg['target_host'],\n"
+        "        'pid': os.getpid(), 'started_at': started_iso, 'started_epoch': now,\n"
+        "        'ttl_s': float(cfg['claim_ttl_s']), 'expires_at': utc_iso(now + float(cfg['claim_ttl_s'])),\n"
+        "        'expires_epoch': now + float(cfg['claim_ttl_s']),\n"
+        "    }\n"
+        "    if prior_amb_reason is not None:\n"
+        "        running_obj['prior_ambiguous'] = True; running_obj['prior_ambiguous_reason'] = prior_amb_reason\n"
+        "    write_json(dfd, cfg['state_name'], running_obj, cfg['max_marker_bytes'])\n"
+        "    env = dict(os.environ)\n"
+        "    seen = set(); merged = []\n"
+        "    for p in env.get('PATH', '').split(':'):\n"
+        "        if p and p.startswith('/') and not p.startswith('//') and not has_ctrl(p) and not any(s in ('.', '..') for s in p.split('/')) and p not in seen:\n"
+        "            seen.add(p); merged.append(p)\n"
+        "    for p in cfg['exec_path_list']:\n"
+        "        if p and p.startswith('/') and not p.startswith('//') and not has_ctrl(p) and not any(s in ('.', '..') for s in p.split('/')) and p not in seen:\n"
+        "            seen.add(p); merged.append(p)\n"
+        "    env['PATH'] = ':'.join(merged)\n"
+        "    def restore_or_unlink():\n"
+        "        if prior_amb_reason is not None:\n"
+        "            try:\n"
+        "                write_json(dfd, cfg['state_name'], {'schema_version': 1, 'state': 'ambiguous', 'job': cfg['job'], 'window_key': cfg['window_key'], 'command_digest': cfg['command_digest'], 'initiator_host': cfg['initiator_host'], 'executor_host': cfg['target_host'], 'host': cfg['target_host'], 'attempt_id': cfg['attempt_id'], 'started_at': started_iso, 'started_epoch': now, 'updated_at': utc_iso(time.time()), 'reason_code': prior_amb_reason}, cfg['max_marker_bytes'])\n"
+        "            except OSError:\n"
+        "                pass\n"
+        "        else:\n"
+        "            try: os.unlink(cfg['state_name'], dir_fd=dfd)\n"
+        "            except OSError: pass\n"
+        "    try:\n"
+        "        proc = subprocess.Popen(cfg['argv'], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)\n"
+        "    except OSError:\n"
+        "        restore_or_unlink()\n"
+        "        emit({'status': 'executed', 'child_rc': None, 'timed_out': False, 'terminated': True, 'done_written': False, 'ambiguous': False, 'reason_code': 'oserror', 'agent_id': None, 'agent_status': None, 'diag_preview': ''})\n"
+        "        sys.exit(0)\n"
+        "    obuf, ebuf = bytearray(), bytearray()\n"
+        "    to = threading.Thread(target=drain, args=(proc.stdout, cfg['max_capture_bytes'], obuf), daemon=True)\n"
+        "    te = threading.Thread(target=drain, args=(proc.stderr, cfg['max_capture_bytes'], ebuf), daemon=True)\n"
+        "    to.start(); te.start()\n"
+        "    timed_out = False; terminated = True; raw_rc = None\n"
+        "    try:\n"
+        "        raw_rc = proc.wait(timeout=float(cfg['timeout_s']))\n"
+        "    except subprocess.TimeoutExpired:\n"
+        "        timed_out = True\n"
+        "        terminated = kill_pg(proc.pid, float(cfg['grace_s']))\n"
+        "        try: proc.wait(timeout=2.0)\n"
+        "        except subprocess.TimeoutExpired: pass\n"
+        "        if proc.poll() is None:\n"
+        "            terminated = False\n"
+        "        elif not terminated:\n"
+        "            try: os.killpg(proc.pid, 0); terminated = False\n"
+        "            except ProcessLookupError: terminated = True\n"
+        "            except PermissionError: terminated = False\n"
+        "    to.join(timeout=2.0); te.join(timeout=2.0)\n"
+        "    ob = bytes(obuf); eb = bytes(ebuf)\n"
+        "    signaled = False; child_rc = raw_rc\n"
+        "    if type(raw_rc) is int and -128 <= raw_rc < 0:\n"
+        "        signaled = True; child_rc = 128 + abs(raw_rc)\n"
+        "    allow = set(cfg['allow_exit'])\n"
+        "    ok = False; ambiguous = False; aid = None; ast = None; rcode = 'exit_nonzero'\n"
+        "    if cfg['mode'] == 'paseo-agent':\n"
+        "        aid, ast = parse_paseo(ob)\n"
+        "        valid_ast = ast if ast in ('completed', 'error', 'timeout', 'permission', 'running', 'created') else None\n"
+        "        if timed_out:\n"
+        "            ambiguous = True; rcode = 'timeout_paseo'\n"
+        "        elif child_rc in allow and ast == 'completed':\n"
+        "            if aid is not None: ok = True; rcode = 'ok'\n"
+        "            else: ambiguous = True; rcode = 'paseo_missing_agent_id'\n"
+        "        elif ast in ('timeout', 'permission', 'running', 'created'):\n"
+        "            ambiguous = True; rcode = 'paseo_' + ast\n"
+        "        elif ast == 'error':\n"
+        "            comb = (ob.decode('utf-8', errors='replace') + '\\n' + eb.decode('utf-8', errors='replace')).lower()\n"
+        "            rcode = 'quota_error' if any(p in comb for p in QUOTA_PATS) else 'paseo_error'\n"
+        "        elif ast is not None:\n"
+        "            ambiguous = True; rcode = 'paseo_unknown_status'\n"
+        "        else:\n"
+        "            ambiguous = True; rcode = 'paseo_unstructured_output' if child_rc in allow else 'paseo_unstructured_error'\n"
+        "        ast = valid_ast\n"
+        "    else:\n"
+        "        if timed_out:\n"
+        "            ambiguous = not terminated; rcode = 'timeout_exec' if terminated else 'timeout_unconfirmed'\n"
+        "        elif child_rc in allow:\n"
+        "            ok = True; rcode = 'ok'\n"
+        "        else:\n"
+        "            rcode = 'signaled_exit' if signaled else 'exit_nonzero'\n"
+        "    done_written = False\n"
+        "    if ok:\n"
+        "        fin_iso = utc_iso(time.time())\n"
+        "        done_obj = {\n"
+        "            'schema_version': 1, 'state': 'succeeded', 'job': cfg['job'], 'window_key': cfg['window_key'],\n"
+        "            'command_digest': cfg['command_digest'], 'initiator_host': cfg['initiator_host'],\n"
+        "            'executor_host': cfg['target_host'], 'host': cfg['target_host'], 'exit_code': child_rc,\n"
+        "            'attempt_id': cfg['attempt_id'], 'started_at': started_iso, 'started_epoch': now, 'finished_at': fin_iso,\n"
+        "        }\n"
+        "        if aid: done_obj['agent_id'] = aid\n"
+        "        if ast: done_obj['agent_status'] = ast\n"
+        "        try:\n"
+        "            write_json(dfd, cfg['state_name'], done_obj, cfg['max_marker_bytes'])\n"
+        "            done_written = True\n"
+        "        except BaseException:\n"
+        "            ok = False; ambiguous = True; rcode = 'target_commit_unconfirmed'\n"
+        "            try:\n"
+        "                write_json(dfd, cfg['state_name'], {'schema_version': 1, 'state': 'ambiguous', 'job': cfg['job'], 'window_key': cfg['window_key'], 'command_digest': cfg['command_digest'], 'initiator_host': cfg['initiator_host'], 'executor_host': cfg['target_host'], 'host': cfg['target_host'], 'attempt_id': cfg['attempt_id'], 'started_at': started_iso, 'started_epoch': now, 'updated_at': utc_iso(time.time()), 'reason_code': rcode}, cfg['max_marker_bytes'])\n"
+        "            except BaseException:\n"
+        "                pass\n"
+        "    elif ambiguous:\n"
+        "        amb_obj = {\n"
+        "            'schema_version': 1, 'state': 'ambiguous', 'job': cfg['job'], 'window_key': cfg['window_key'],\n"
+        "            'command_digest': cfg['command_digest'], 'initiator_host': cfg['initiator_host'],\n"
+        "            'executor_host': cfg['target_host'], 'host': cfg['target_host'], 'attempt_id': cfg['attempt_id'],\n"
+        "            'started_at': started_iso, 'started_epoch': now, 'updated_at': utc_iso(time.time()), 'reason_code': rcode,\n"
+        "        }\n"
+        "        if aid: amb_obj['agent_id'] = aid\n"
+        "        if ast: amb_obj['agent_status'] = ast\n"
+        "        try: write_json(dfd, cfg['state_name'], amb_obj, cfg['max_marker_bytes'])\n"
+        "        except BaseException: pass\n"
+        "    else:\n"
+        "        restore_or_unlink()\n"
+        "    emit({\n"
+        "        'status': 'executed', 'child_rc': child_rc, 'signaled': signaled,\n"
+        "        'timed_out': timed_out, 'terminated': terminated, 'done_written': done_written,\n"
+        "        'ambiguous': ambiguous, 'reason_code': rcode, 'agent_id': aid, 'agent_status': ast,\n"
+        "        'diag_preview': preview(eb if eb else ob),\n"
+        "    })\n"
+        "finally:\n"
+        "    if locked and lfd >= 0:\n"
+        "        try: fcntl.flock(lfd, fcntl.LOCK_UN)\n"
+        "        except OSError: pass\n"
+        "    if lfd >= 0: os.close(lfd)\n"
+        "    os.close(dfd)\n"
+    )
+
+
+def _parse_and_validate_wrapper_sentinel(
+    stdout_bytes: bytes,
+    *,
+    expected_attempt_id: str,
+    job: str | None = None,
+    window_key: str | None = None,
+    command_digest: str | None = None,
+    valid_non_excluded_hosts: set[str] | None = None,
+    queried_peer_host: str | None = None,
+) -> dict[str, Any] | None:
+    """Strictly parse and type-validate the framed remote wrapper sentinel (including nested state records)."""
+    text = _decode_replace(stdout_bytes)
+    raw_line: str | None = None
+    for line in reversed(text.splitlines()):
+        if line.startswith(WRAPPER_SENTINEL):
+            raw_line = line[len(WRAPPER_SENTINEL):]
+            break
+    if raw_line is None:
+        return None
+    if len(raw_line.encode("utf-8")) > MAX_MARKER_BYTES + 2048:
+        return None
+    try:
+        obj = json.loads(raw_line)
+    except ValueError:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    if type(obj.get("version")) is not int or obj["version"] != 1:
+        return None
+    if obj.get("attempt_id") != expected_attempt_id:
+        return None
+    status = obj.get("status")
+    if not isinstance(status, str) or status not in WRAPPER_STATUSES:
+        return None
+
+    if status == "executed":
+        if len(raw_line.encode("utf-8")) > MAX_SENTINEL_BYTES:
+            return None
+        # Require ALL fields explicitly present before indexing (zero KeyError)
+        if not all(k in obj for k in REQUIRED_EXECUTED_SENTINEL_KEYS):
+            return None
+        raw_rc = obj["child_rc"]
+        if raw_rc is not None:
+            norm_rc, was_neg = _normalize_posix_rc(raw_rc)
+            if norm_rc is None:
+                return None
+            obj["child_rc"] = norm_rc
+            if was_neg:
+                obj["signaled"] = True
+        if "signaled" in obj and type(obj["signaled"]) is not bool:
+            return None
+        for bkey in ("timed_out", "terminated", "done_written", "ambiguous"):
+            if type(obj[bkey]) is not bool:
+                return None
+        rcode = obj["reason_code"]
+        if not isinstance(rcode, str) or rcode not in VALID_REASON_CODES:
+            return None
+        aid = obj["agent_id"]
+        if aid is not None and not _is_valid_uuid(aid):
+            return None
+        ast = obj["agent_status"]
+        if ast is not None and not _is_valid_paseo_status(ast):
+            return None
+        prev = obj.get("diag_preview")
+        if prev is not None and not isinstance(prev, str):
+            return None
+
+        # Contradictory flag & terminal-state consistency checks
+        timed_out = obj["timed_out"]
+        terminated = obj["terminated"]
+        done_written = obj["done_written"]
+        ambiguous = obj["ambiguous"]
+        child_rc = obj["child_rc"]
+
+        if timed_out and not terminated and not ambiguous:
+            return None
+        if child_rc is None and not timed_out and rcode not in _NON_EXIT_PRELAUNCH_CODES:
+            return None
+        if done_written and (ambiguous or timed_out or not terminated or rcode != "ok" or child_rc is None):
+            return None
+        if rcode == "ok" and (ambiguous or timed_out or not terminated or child_rc is None):
+            return None
+        return obj
+
+    if status == "wrapper_error":
+        if len(raw_line.encode("utf-8")) > MAX_SENTINEL_BYTES:
+            return None
+        return obj
+
+    # Non-executed statuses MUST validate nested state_record when context is supplied
+    if status == "config_conflict":
+        sr = obj.get("state_record")
+        if not isinstance(sr, dict) or not isinstance(sr.get("found_digest"), str) or not sr["found_digest"]:
+            return None
+        obj["state_record"] = {
+            "expected_digest": command_digest or sr.get("expected_digest") or "",
+            "found_digest": sr["found_digest"][:128],
+            "source_host": queried_peer_host,
+        }
+        return obj
+
+    if status in ("already_succeeded", "ambiguous_existing", "claimed_busy"):
+        sr = obj.get("state_record")
+        if status == "claimed_busy" and sr is None:
+            return obj  # Lock held before state file created/readable
+        if not isinstance(sr, dict):
+            return None
+        if job and window_key and command_digest and valid_non_excluded_hosts is not None:
+            k, clean = _classify_state_record(
+                sr,
+                job=job,
+                window_key=window_key,
+                command_digest=command_digest,
+                now_ts=time.time(),
+                valid_non_excluded_hosts=valid_non_excluded_hosts,
+                queried_peer_host=queried_peer_host,
+            )
+            expected_kind = {"already_succeeded": "succeeded", "ambiguous_existing": "ambiguous", "claimed_busy": "running"}[status]
+            if k != expected_kind or clean is None:
+                return None
+            obj["state_record"] = clean
+        else:
+            clean = _validate_and_sanitize_state_record(sr)
+            if clean is None:
+                return None
+            obj["state_record"] = clean
+        return obj
+
+    return None
+
+
+def execute_on_host(
+    host: str,
+    hcfg: dict[str, Any],
+    local_host: str,
+    argv: list[str],
+    *,
+    job: str,
+    window_key: str,
+    command_digest: str,
+    mode: str,
+    allow_exit: set[int],
+    timeout_s: int,
+    ssh_timeout_s: int,
+    state_dir: Path,
+    remote_state_template: str,
+    valid_non_excluded_hosts: set[str],
+    allow_overlap_on_ambiguous: bool = False,
+    local_dirfd: int | None = None,
+) -> dict[str, Any]:
+    started_ts = time.time()
+    started = _utc_now_iso(started_ts)
+    attempt_id = secrets.token_hex(12)
+    claim_ttl_s = min(max(float(timeout_s) + 60.0, 120.0), MAX_RUNNING_TTL_S)
+
+    if mode == "paseo-agent" and not bool(hcfg.get("eligible_workers", False)):
+        return {
+            "host": host, "attempt_id": attempt_id, "ok": False, "ambiguous": False,
+            "rc": None, "reason_code": "zero_agent_hold", "reason": "zero_agent_hold",
+            "started_at": started, "started_epoch": started_ts, "finished_at": _utc_now_iso(),
+            "timed_out": False, "terminated": True, "stdout": "", "stderr": "",
+        }
+
+    exec_path = str(hcfg.get("exec_path") or DEFAULT_EXEC_PATH)
+    validated_exec_path = _validate_exec_path(exec_path)
+
+    if host == local_host:
+        # Target-side authoritative zero-agent hold check against target's OWN policy overlay + physical identity
+        if mode == "paseo-agent":
+            hold_reason = _check_local_target_zero_agent_hold(host)
+            if hold_reason is not None:
+                return {
+                    "host": host, "attempt_id": attempt_id, "ok": False, "ambiguous": False,
+                    "rc": None, "reason_code": hold_reason, "reason": hold_reason,
+                    "started_at": started, "started_epoch": started_ts, "finished_at": _utc_now_iso(),
+                    "timed_out": False, "terminated": True, "stdout": "", "stderr": "",
+                }
+
+        env = dict(os.environ)
+        env["PATH"] = _merge_exec_path(env.get("PATH", ""), exec_path)
+        state_name = _state_filename(window_key)
+        exec_lock = _exec_lock_filename(window_key)
+
+        with contextlib.ExitStack() as stack:
+            if local_dirfd is None:
+                dfd = stack.enter_context(_open_trusted_job_dir(state_dir, job, create=True))
+                assert dfd is not None
+            else:
+                dfd = local_dirfd
+
+            got_exec_lock = stack.enter_context(_lock_in_dirfd(dfd, exec_lock))
+            if not got_exec_lock:
+                k, rec = _read_state_from_dirfd(
+                    dfd, job=job, window_key=window_key, command_digest=command_digest,
+                    now_ts=started_ts, valid_non_excluded_hosts=valid_non_excluded_hosts,
+                )
+                if k == "succeeded" and rec is not None:
+                    return {
+                        "host": host, "attempt_id": attempt_id, "ok": False,
+                        "short_circuit": "already_succeeded", "state_record": rec,
+                        "ambiguous": False, "rc": rec.get("exit_code"),
+                        "reason_code": "already_succeeded", "reason": "already_succeeded",
+                        "started_at": started, "started_epoch": started_ts, "finished_at": _utc_now_iso(),
+                        "timed_out": False, "terminated": True, "stdout": "", "stderr": "",
+                    }
+                if k == "config_conflict" and rec is not None:
+                    return {
+                        "host": host, "attempt_id": attempt_id, "ok": False,
+                        "short_circuit": "config_conflict", "state_record": rec,
+                        "ambiguous": False, "rc": None,
+                        "reason_code": "config_conflict", "reason": "config_conflict",
+                        "started_at": started, "started_epoch": started_ts, "finished_at": _utc_now_iso(),
+                        "timed_out": False, "terminated": True, "stdout": "", "stderr": "",
+                    }
+                return {
+                    "host": host, "attempt_id": attempt_id, "ok": False,
+                    "short_circuit": "claimed_busy", "state_record": rec,
+                    "ambiguous": False, "rc": None,
+                    "reason_code": "claimed_busy", "reason": "claimed_busy",
+                    "started_at": started, "started_epoch": started_ts, "finished_at": _utc_now_iso(),
+                    "timed_out": False, "terminated": True, "stdout": "", "stderr": "",
+                }
+
+            k, rec = _read_state_from_dirfd(
+                dfd, job=job, window_key=window_key, command_digest=command_digest,
+                now_ts=started_ts, valid_non_excluded_hosts=valid_non_excluded_hosts,
+            )
+            prior_amb_reason: str | None = None
+            if k == "succeeded" and rec is not None:
+                return {
+                    "host": host, "attempt_id": attempt_id, "ok": False,
+                    "short_circuit": "already_succeeded", "state_record": rec,
+                    "ambiguous": False, "rc": rec.get("exit_code"),
+                    "reason_code": "already_succeeded", "reason": "already_succeeded",
+                    "started_at": started, "started_epoch": started_ts, "finished_at": _utc_now_iso(),
+                    "timed_out": False, "terminated": True, "stdout": "", "stderr": "",
+                }
+            if k == "config_conflict" and rec is not None:
+                return {
+                    "host": host, "attempt_id": attempt_id, "ok": False,
+                    "short_circuit": "config_conflict", "state_record": rec,
+                    "ambiguous": False, "rc": None,
+                    "reason_code": "config_conflict", "reason": "config_conflict",
+                    "started_at": started, "started_epoch": started_ts, "finished_at": _utc_now_iso(),
+                    "timed_out": False, "terminated": True, "stdout": "", "stderr": "",
+                }
+            if k == "running" and rec is not None:
+                return {
+                    "host": host, "attempt_id": attempt_id, "ok": False,
+                    "short_circuit": "claimed_busy", "state_record": rec,
+                    "ambiguous": False, "rc": None,
+                    "reason_code": "claimed_busy", "reason": "claimed_busy",
+                    "started_at": started, "started_epoch": started_ts, "finished_at": _utc_now_iso(),
+                    "timed_out": False, "terminated": True, "stdout": "", "stderr": "",
+                }
+            if k == "ambiguous" and rec is not None:
+                if not allow_overlap_on_ambiguous:
+                    return {
+                        "host": host, "attempt_id": attempt_id, "ok": False,
+                        "short_circuit": "ambiguous_existing", "state_record": rec,
+                        "ambiguous": True, "rc": None,
+                        "reason_code": "ambiguous_existing", "reason": "ambiguous_existing",
+                        "started_at": started, "started_epoch": started_ts, "finished_at": _utc_now_iso(),
+                        "timed_out": False, "terminated": True, "stdout": "", "stderr": "",
+                    }
+                prior_amb_reason = _validate_reason_code(rec.get("reason_code"), fallback="ssh_transport_ambiguous")
+
+            running_rec = _make_running_state(
+                attempt_id=attempt_id, job=job, window_key=window_key, command_digest=command_digest,
+                initiator_host=local_host, executor_host=host, pid=os.getpid(),
+                now_ts=started_ts, ttl_s=claim_ttl_s, prior_ambiguous_reason=prior_amb_reason,
+            )
+            _atomic_write_json_in_dir(dfd, state_name, running_rec)
+
+            try:
+                proc = _run_subprocess_bounded(argv, env=env, timeout_s=timeout_s)
+            except OSError:
+                _cleanup_or_restore_running_state(
+                    dfd, state_name, attempt_id, job=job, window_key=window_key,
+                    command_digest=command_digest, initiator_host=local_host,
+                    executor_host=host, started_ts=started_ts, prior_ambiguous_reason=prior_amb_reason,
+                )
+                res = _evaluate_execution_result(
+                    host=host, attempt_id=attempt_id, mode=mode, allow_exit=allow_exit,
+                    started_at=started, rc=None, stdout_bytes=b"", stderr_bytes=b"",
+                    timed_out=False, terminated=True, error_reason_code="oserror",
+                )
+                res["started_epoch"] = started_ts
+                return res
+
+            result = _evaluate_execution_result(
+                host=host, attempt_id=attempt_id, mode=mode, allow_exit=allow_exit,
+                started_at=started, rc=proc["rc"], stdout_bytes=proc["stdout_bytes"],
+                stderr_bytes=proc["stderr_bytes"], timed_out=proc["timed_out"],
+                terminated=proc["terminated"], signaled=bool(proc.get("signaled", False)),
+            )
+            result["started_epoch"] = started_ts
+            if result["ok"]:
+                done_rec = _validate_and_sanitize_state_record({
+                    "schema_version": SCHEMA_VERSION,
+                    "state": "succeeded",
+                    "job": job,
+                    "window_key": window_key,
+                    "command_digest": command_digest,
+                    "initiator_host": local_host,
+                    "executor_host": host,
+                    "exit_code": result["rc"],
+                    "attempt_id": attempt_id,
+                    "started_at": started,
+                    "started_epoch": started_ts,
+                    "finished_at": result["finished_at"],
+                    "agent_id": result.get("agent_id"),
+                    "agent_status": result.get("agent_status"),
+                })
+                assert done_rec is not None
+                try:
+                    _atomic_write_json_in_dir(dfd, state_name, done_rec)
+                    result["target_done_written"] = True
+                except (OSError, ValueError):
+                    # Post-exec write error: transition to durable ambiguous, never escape leaving running
+                    result["ok"] = False
+                    result["ambiguous"] = True
+                    result["reason_code"] = "local_commit_failed"
+                    result["reason"] = "local_commit_failed"
+                    amb_rec = _make_ambiguous_state(
+                        attempt_id=attempt_id, job=job, window_key=window_key,
+                        command_digest=command_digest, initiator_host=local_host,
+                        executor_host=host, started_ts=started_ts,
+                        reason_code="local_commit_failed",
+                        agent_id=result.get("agent_id"), agent_status=result.get("agent_status"),
+                    )
+                    with contextlib.suppress(OSError, ValueError):
+                        _atomic_write_json_in_dir(dfd, state_name, amb_rec)
+            elif result.get("ambiguous"):
+                amb_rec = _make_ambiguous_state(
+                    attempt_id=attempt_id, job=job, window_key=window_key,
+                    command_digest=command_digest, initiator_host=local_host,
+                    executor_host=host, started_ts=started_ts,
+                    reason_code=result["reason_code"],
+                    agent_id=result.get("agent_id"), agent_status=result.get("agent_status"),
+                )
+                with contextlib.suppress(OSError, ValueError):
+                    _atomic_write_json_in_dir(dfd, state_name, amb_rec)
+            else:
+                _cleanup_or_restore_running_state(
+                    dfd, state_name, attempt_id, job=job, window_key=window_key,
+                    command_digest=command_digest, initiator_host=local_host,
+                    executor_host=host, started_ts=started_ts, prior_ambiguous_reason=prior_amb_reason,
+                )
+            return result
+
+    # Remote execution: write pre-dispatch journal under initiator lock BEFORE calling SSH
+    if local_dirfd is not None:
+        _write_dispatch_journal(
+            local_dirfd,
+            attempt_id=attempt_id,
+            job=job,
+            window_key=window_key,
+            command_digest=command_digest,
+            initiator_host=local_host,
+            target_host=host,
+            started_ts=started_ts,
+        )
+
+    ssh_alias = str(hcfg.get("ssh_alias") or host)
+    rhome = resolve_host_home(host, hcfg, local_host)
+    rstate = _remote_state_dir_for_host(rhome, remote_state_template)
+    wrapper_cfg = {
+        "state_dir": rstate,
+        "job": job,
+        "window_key": window_key,
+        "command_digest": command_digest,
+        "attempt_id": attempt_id,
+        "initiator_host": local_host,
+        "target_host": host,
+        "mode": mode,
+        "allow_exit": sorted(allow_exit),
+        "allow_overlap_on_ambiguous": allow_overlap_on_ambiguous,
+        "valid_non_excluded_hosts": sorted(valid_non_excluded_hosts),
+        "argv": argv,
+        "exec_path_list": validated_exec_path,
+        "timeout_s": timeout_s,
+        "grace_s": KILL_GRACE_S,
+        "claim_ttl_s": claim_ttl_s,
+        "max_capture_bytes": MAX_CAPTURE_BYTES,
+        "max_marker_bytes": MAX_MARKER_BYTES,
+        "state_name": _state_filename(window_key),
+        "legacy_done_name": _legacy_done_filename(window_key),
+        "lock_name": _exec_lock_filename(window_key),
+    }
+    wrapper_script = _build_remote_exec_wrapper_script(wrapper_cfg)
+    remote_cmd = _remote_python_cmd(wrapper_script, exec_path=exec_path)
+    run_argv = [*_ssh_base_argv(ssh_alias, ssh_timeout_s), remote_cmd]
+    outer_timeout = timeout_s + int(KILL_GRACE_S) + 15
+
+    try:
+        proc = _run_subprocess_bounded(run_argv, timeout_s=outer_timeout)
+    except OSError:
+        if local_dirfd is not None:
+            _clear_dispatch_journal(local_dirfd, window_key, expected_attempt_id=attempt_id)
+        return {
+            "host": host, "attempt_id": attempt_id, "ok": False, "ambiguous": False,
+            "rc": None, "reason_code": "oserror", "reason": "oserror",
+            "started_at": started, "started_epoch": started_ts, "finished_at": _utc_now_iso(),
+            "timed_out": False, "terminated": True, "stdout": "", "stderr": "",
+        }
+
+    ssh_rc = proc["rc"]
+    stderr_text = _decode_replace(proc["stderr_bytes"])
+
+    if proc["timed_out"]:
+        return {
+            "host": host, "attempt_id": attempt_id, "ok": False, "ambiguous": True,
+            "rc": None, "transport_rc": None,
+            "reason_code": "ssh_timeout", "reason": "ssh_timeout",
+            "started_at": started, "started_epoch": started_ts, "finished_at": _utc_now_iso(),
+            "timed_out": True, "terminated": False,
+            "stdout": _snippet(_decode_replace(proc["stdout_bytes"])),
+            "stderr": _snippet(stderr_text),
+        }
+
+    if ssh_rc != 0:
+        if ssh_rc == 255 and _is_ssh_preconnect_error(stderr_text, proc["stdout_bytes"]):
+            if local_dirfd is not None:
+                _clear_dispatch_journal(local_dirfd, window_key, expected_attempt_id=attempt_id)
+            return {
+                "host": host, "attempt_id": attempt_id, "ok": False, "ambiguous": False,
+                "rc": None, "transport_rc": 255,
+                "reason_code": "ssh_preconnect_255", "reason": "ssh_preconnect_255",
+                "started_at": started, "started_epoch": started_ts, "finished_at": _utc_now_iso(),
+                "timed_out": False, "terminated": True,
+                "stdout": "", "stderr": _snippet(stderr_text),
+            }
+        # All other nonzero SSH exits (including rc 127) fail closed as ambiguous!
+        return {
+            "host": host, "attempt_id": attempt_id, "ok": False, "ambiguous": True,
+            "rc": None, "transport_rc": ssh_rc,
+            "reason_code": "ssh_transport_ambiguous", "reason": "ssh_transport_ambiguous",
+            "started_at": started, "started_epoch": started_ts, "finished_at": _utc_now_iso(),
+            "timed_out": False, "terminated": False,
+            "stdout": _snippet(_decode_replace(proc["stdout_bytes"])),
+            "stderr": _snippet(stderr_text),
+        }
+
+    sentinel = _parse_and_validate_wrapper_sentinel(
+        proc["stdout_bytes"],
+        expected_attempt_id=attempt_id,
+        job=job,
+        window_key=window_key,
+        command_digest=command_digest,
+        valid_non_excluded_hosts=valid_non_excluded_hosts,
+        queried_peer_host=host,
+    )
+    if sentinel is None:
+        return {
+            "host": host, "attempt_id": attempt_id, "ok": False, "ambiguous": True,
+            "rc": None, "transport_rc": 0,
+            "reason_code": "malformed_wrapper_frame", "reason": "malformed_wrapper_frame",
+            "started_at": started, "started_epoch": started_ts, "finished_at": _utc_now_iso(),
+            "timed_out": False, "terminated": False,
+            "stdout": _snippet(_decode_replace(proc["stdout_bytes"])),
+            "stderr": _snippet(stderr_text),
+        }
+
+    wstatus = sentinel["status"]
+    if wstatus in ("already_succeeded", "config_conflict", "ambiguous_existing", "claimed_busy", "wrapper_error"):
+        if local_dirfd is not None and wstatus != "ambiguous_existing":
+            _clear_dispatch_journal(local_dirfd, window_key, expected_attempt_id=attempt_id)
+        if wstatus == "already_succeeded":
+            rec = sentinel["state_record"]
+            return {
+                "host": host, "attempt_id": attempt_id, "ok": False,
+                "short_circuit": "already_succeeded_peer", "state_record": rec,
+                "ambiguous": False, "rc": rec.get("exit_code"),
+                "reason_code": "already_succeeded_peer", "reason": "already_succeeded_peer",
+                "started_at": started, "started_epoch": started_ts, "finished_at": _utc_now_iso(),
+                "timed_out": False, "terminated": True, "stdout": "", "stderr": "",
+            }
+        if wstatus == "config_conflict":
+            return {
+                "host": host, "attempt_id": attempt_id, "ok": False,
+                "short_circuit": "config_conflict", "state_record": sentinel["state_record"],
+                "ambiguous": False, "rc": None,
+                "reason_code": "config_conflict", "reason": "config_conflict",
+                "started_at": started, "started_epoch": started_ts, "finished_at": _utc_now_iso(),
+                "timed_out": False, "terminated": True, "stdout": "", "stderr": "",
+            }
+        if wstatus == "ambiguous_existing":
+            return {
+                "host": host, "attempt_id": attempt_id, "ok": False,
+                "short_circuit": "ambiguous_existing", "state_record": sentinel["state_record"],
+                "ambiguous": True, "rc": None,
+                "reason_code": "ambiguous_existing", "reason": "ambiguous_existing",
+                "started_at": started, "started_epoch": started_ts, "finished_at": _utc_now_iso(),
+                "timed_out": False, "terminated": True, "stdout": "", "stderr": "",
+            }
+        if wstatus == "claimed_busy":
+            return {
+                "host": host, "attempt_id": attempt_id, "ok": False,
+                "short_circuit": "claimed_busy", "state_record": sentinel.get("state_record"),
+                "ambiguous": False, "rc": None,
+                "reason_code": "claimed_busy", "reason": "claimed_busy",
+                "started_at": started, "started_epoch": started_ts, "finished_at": _utc_now_iso(),
+                "timed_out": False, "terminated": True, "stdout": "", "stderr": "",
+            }
+        return {
+            "host": host, "attempt_id": attempt_id, "ok": False, "ambiguous": False,
+            "rc": None, "reason_code": "remote_wrapper_error", "reason": "remote_wrapper_error",
+            "started_at": started, "started_epoch": started_ts, "finished_at": _utc_now_iso(),
+            "timed_out": False, "terminated": True, "stdout": "", "stderr": _snippet(stderr_text),
+        }
+
+    # wstatus == "executed"
+    child_rc = sentinel["child_rc"]
+    timed_out = sentinel["timed_out"]
+    terminated = sentinel["terminated"]
+    done_written = sentinel["done_written"]
+    ambiguous = sentinel["ambiguous"]
+    rcode = sentinel["reason_code"]
+    aid = sentinel["agent_id"]
+    ast = sentinel["agent_status"]
+    diag = _snippet(sentinel.get("diag_preview") or "")
+    extra = {
+        **({"agent_id": aid} if aid else {}),
+        **({"agent_status": ast} if ast else {}),
+        **({"signaled": True} if sentinel.get("signaled") is True else {}),
+    }
+
+    if rcode == "ok":
+        paseo_ok = (mode != "paseo-agent") or (aid is not None and ast == "completed")
+        if not (done_written and not ambiguous and not timed_out and terminated and child_rc in allow_exit and paseo_ok):
+            return {
+                "host": host, "attempt_id": attempt_id, "ok": False, "ambiguous": True,
+                "rc": child_rc, "reason_code": "target_commit_unconfirmed", "reason": "target_commit_unconfirmed",
+                "started_at": started, "started_epoch": started_ts, "finished_at": _utc_now_iso(),
+                "timed_out": timed_out, "terminated": terminated,
+                "stdout": diag, "stderr": _snippet(stderr_text), **extra,
+            }
+        return {
+            "host": host, "attempt_id": attempt_id, "ok": True, "ambiguous": False,
+            "target_done_written": True,
+            "rc": child_rc, "reason_code": "ok", "reason": "ok",
+            "started_at": started, "started_epoch": started_ts, "finished_at": _utc_now_iso(),
+            "timed_out": False, "terminated": True,
+            "stdout": diag, "stderr": "", **extra,
+        }
+
+    if not ambiguous and local_dirfd is not None:
+        _clear_dispatch_journal(local_dirfd, window_key, expected_attempt_id=attempt_id)
+
+    return {
+        "host": host, "attempt_id": attempt_id, "ok": False, "ambiguous": ambiguous,
+        "rc": child_rc, "reason_code": rcode, "reason": rcode,
+        "started_at": started, "started_epoch": started_ts, "finished_at": _utc_now_iso(),
+        "timed_out": timed_out, "terminated": terminated,
+        "stdout": diag, "stderr": _snippet(stderr_text), **extra,
+    }
+
+
+def send_failure_ping(job: str, window_key: str, attempts: list[dict[str, Any]], summary_code: str) -> int:
+    ping = os.environ.get("ADE_FLEET_SCHEDULE_PING") or str(Path.home() / ".local/bin/hermes-ping")
+    detail = ", ".join(
+        f"{a['host']}={_validate_reason_code(a.get('reason_code') or a.get('reason'))}"
+        for a in attempts
+        if isinstance(a.get("host"), str) and HOST_NAME_RE.fullmatch(a["host"])
+    ) or summary_code
+    msg = f"djbclark-ade: fleet-schedule {job} ({window_key}) {summary_code}: {detail}"
+    try:
+        proc = _run_subprocess_bounded([ping, msg], timeout_s=60)
+        return 1 if proc["timed_out"] or proc["rc"] is None else proc["rc"]
+    except OSError as exc:
+        print(f"ade-fleet-schedule-run: ping failed: {exc}", file=sys.stderr)
+        return 1
+
+
+@contextlib.contextmanager
+def _initiator_lock(state_dir: Path, job: str, window_key: str):
+    with _open_trusted_job_dir(state_dir, job, create=True) as dirfd:
+        assert dirfd is not None
+        with _lock_in_dirfd(dirfd, _init_lock_filename(window_key)) as got_lock:
+            yield got_lock, dirfd
+
+
+def _emit(result: dict[str, Any], as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(result, indent=2, sort_keys=True))
+    else:
+        status = result.get("status")
+        job = result.get("job")
+        wkey = result.get("window_key")
+        host = result.get("host") or result.get("executor_host") or "-"
+        print(f"ade-fleet-schedule-run: job={job} window={wkey} status={status} host={host}")
+        for att in result.get("attempts") or []:
+            print(f"  attempt {att['host']}: {att.get('reason_code') or att.get('reason')} (rc={att.get('rc')})")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="ade-fleet-schedule-run",
+        description=(
+            "Best-effort multi-box failover and staggered-dedup runner for idempotent scheduled ADE jobs "
+            "(broker-wide NATS CAS single-winner coordination is tracked in Epic #1954)."
+        ),
+    )
+    p.add_argument("--job", required=True, help="Logical job name ([A-Za-z0-9][A-Za-z0-9._-]{0,63})")
+    p.add_argument("--mode", choices=("exec", "paseo-agent"), default="exec")
+    p.add_argument("--period", default="daily", help="daily | hourly | slot:<seconds>")
+    p.add_argument("--tz", default="America/New_York", help="IANA timezone for window key")
+    p.add_argument("--window-key", default=None, help="Explicit window key override")
+    p.add_argument("--hosts", default=None, help="Comma-separated preferred host names")
+    p.add_argument("--strict-order", action="store_true", help="Keep --hosts order even when beacons differ")
+    p.add_argument("--allow-exit", default="0", help="Comma-separated exit codes treated as success")
+    p.add_argument("--timeout", type=int, default=300, help=f"Per-host timeout in seconds (1..{MAX_TIMEOUT_S})")
+    p.add_argument("--ssh-timeout", type=int, default=8, help="SSH ConnectTimeout in seconds")
+    p.add_argument(
+        "--ignore-eligibility",
+        action="store_true",
+        help="Include hosts with eligible_workers=false in --mode exec (never bypasses zero-agent hold in --mode paseo-agent)",
+    )
+    p.add_argument(
+        "--allow-overlap-on-ambiguous",
+        action="store_true",
+        help="Bypass ambiguous state and continue failover (only for idempotent read-only jobs)",
+    )
+    p.add_argument(
+        "--state-dir",
+        default=str(Path.home() / DEFAULT_STATE_SUBPATH),
+        help="Directory for per-job state records and locks",
+    )
+    p.add_argument(
+        "--remote-state-dir",
+        default=None,
+        help="Remote state directory path (required when --state-dir is outside $HOME; must not be '/')",
+    )
+    p.add_argument(
+        "--fleet-overlay",
+        default=os.environ.get("ADE_FLEET_OVERLAY") or str(Path.home() / ".config/djbclark-ade/fleet.toml"),
+        help="Path to caller fleet.toml overlay for candidate selection",
+    )
+    p.add_argument(
+        "--beacons-file",
+        default=None,
+        help="Path to cached fleet_beacons.json (default: discovered via ade-coord enrollment.json)",
+    )
+    p.add_argument(
+        "--local-beacon",
+        default=str(Path.home() / ".local/state/load-watch/beacon.json"),
+        help="Path to local load-watch beacon.json",
+    )
+    p.add_argument("--no-notify", action="store_true", help="Do not send hermes-ping if all hosts fail")
+    p.add_argument("--dry-run", action="store_true", help="Plan only; run nothing, write nothing, ping nothing")
+    p.add_argument("--json", action="store_true", help="Emit JSON summary on stdout")
+    p.add_argument("--provider", default=None, help="Paseo provider/model for --mode paseo-agent")
+    p.add_argument("--paseo-mode", default=None, help="Required explicit Paseo --mode for --mode paseo-agent")
+    p.add_argument("--cwd", default="__ADE__", help="Working directory for --mode paseo-agent")
+    p.add_argument("--repo", default=None, help="Explicit ade.repo label value for --mode paseo-agent")
+    p.add_argument("--prompt", default=None, help="Prompt text for --mode paseo-agent")
+    p.add_argument("command", nargs=argparse.REMAINDER, help="-- <argv...> for --mode exec")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if not JOB_NAME_RE.fullmatch(args.job):
+        print(f"ade-fleet-schedule-run: invalid --job {args.job!r}", file=sys.stderr)
+        return 2
+    if args.timeout < 1 or args.timeout > MAX_TIMEOUT_S or args.ssh_timeout <= 0:
+        print(
+            f"ade-fleet-schedule-run: --timeout must be in 1..{MAX_TIMEOUT_S} and --ssh-timeout > 0",
+            file=sys.stderr,
+        )
+        return 2
+
+    try:
+        allow_exit = parse_allow_exit(args.allow_exit)
+    except ValueError as exc:
+        print(f"ade-fleet-schedule-run: invalid --allow-exit: {exc}", file=sys.stderr)
+        return 2
+
+    try:
+        window_key = args.window_key if args.window_key is not None else compute_window_key(args.period, args.tz)
+    except (ValueError, ZoneInfoNotFoundError) as exc:
+        print(f"ade-fleet-schedule-run: {exc}", file=sys.stderr)
+        return 2
+    if not WINDOW_KEY_RE.fullmatch(window_key):
+        print(f"ade-fleet-schedule-run: invalid --window-key {window_key!r}", file=sys.stderr)
+        return 2
+
+    raw_cmd = list(args.command)
+    if raw_cmd and raw_cmd[0] == "--":
+        raw_cmd = raw_cmd[1:]
+    if args.mode == "exec":
+        if not raw_cmd:
+            print("ade-fleet-schedule-run: --mode exec requires -- <argv...>", file=sys.stderr)
+            return 2
+    else:
+        if not args.paseo_mode or not args.paseo_mode.strip():
+            print("ade-fleet-schedule-run: --mode paseo-agent requires explicit --paseo-mode", file=sys.stderr)
+            return 2
+        if not args.provider or not args.provider.strip():
+            print("ade-fleet-schedule-run: --mode paseo-agent requires --provider", file=sys.stderr)
+            return 2
+        if not args.prompt or not args.prompt.strip():
+            print("ade-fleet-schedule-run: --mode paseo-agent requires --prompt", file=sys.stderr)
+            return 2
+        if args.repo is not None and (not args.repo.strip() or not LABEL_VALUE_RE.fullmatch(args.repo.strip())):
+            print(f"ade-fleet-schedule-run: invalid --repo {args.repo!r}", file=sys.stderr)
+            return 2
+
+    state_dir = Path(args.state_dir).expanduser()
+    try:
+        remote_state_template = _resolve_remote_state_template(state_dir, args.remote_state_dir)
+    except ValueError as exc:
+        print(f"ade-fleet-schedule-run: {exc}", file=sys.stderr)
+        return 2
+
+    overlay_path = Path(args.fleet_overlay).expanduser()
+    try:
+        default_interactive, hosts = load_fleet_overlay(overlay_path)
+    except (OSError, ValueError, tomllib.TOMLDecodeError) as exc:
+        print(f"ade-fleet-schedule-run: failed to load {overlay_path}: {exc}", file=sys.stderr)
+        return 2
+
+    local_host = local_host_name(hosts)
+    if local_host not in hosts:
+        print(
+            f"ade-fleet-schedule-run: local host {local_host!r} is not listed in {overlay_path}; "
+            "set ADE_FLEET_LOCAL_HOST or add this host to fleet.toml",
+            file=sys.stderr,
+        )
+        return 2
+
+    requested_hosts = None
+    if args.hosts is not None:
+        requested_hosts = [h.strip() for h in args.hosts.split(",") if h.strip()]
+        if not requested_hosts:
+            print("ade-fleet-schedule-run: --hosts must not be empty", file=sys.stderr)
+            return 2
+
+    beacons_path = (
+        Path(args.beacons_file).expanduser()
+        if args.beacons_file
+        else _discover_coord_beacons_file()
+    )
+    known_hosts = set(hosts.keys())
+    valid_non_excluded = {h for h, cfg in hosts.items() if not is_excluded(cfg)}
+    beacons = load_beacons(beacons_path, Path(args.local_beacon).expanduser(), known_hosts=known_hosts)
+    now_ts = time.time()
+    candidates, skipped = select_candidates(
+        hosts,
+        default_interactive,
+        beacons,
+        mode=args.mode,
+        requested_hosts=requested_hosts,
+        strict_order=args.strict_order,
+        ignore_eligibility=args.ignore_eligibility,
+        now_ts=now_ts,
+    )
+    command_digest = compute_command_digest(
+        mode=args.mode,
+        job=args.job,
+        raw_cmd=raw_cmd if args.mode == "exec" else None,
+        provider=args.provider if args.mode == "paseo-agent" else None,
+        paseo_mode=args.paseo_mode if args.mode == "paseo-agent" else None,
+        cwd=args.cwd if args.mode == "paseo-agent" else None,
+        repo=(args.repo.strip() if args.repo else None) if args.mode == "paseo-agent" else None,
+        prompt=args.prompt if args.mode == "paseo-agent" else None,
+        allow_exit=allow_exit,
+    )
+
+    if args.dry_run:
+        kind, rec = read_local_state(
+            state_dir, args.job, window_key,
+            command_digest=command_digest, now_ts=now_ts,
+            valid_non_excluded_hosts=valid_non_excluded,
+        )
+        if kind == "config_conflict":
+            _emit({
+                "schema_version": SCHEMA_VERSION, "job": args.job, "mode": args.mode,
+                "window_key": window_key, "command_digest": command_digest,
+                "status": "config_conflict", "conflict": rec, "local_host": local_host,
+                "candidates": candidates, "skipped": skipped, "attempts": [],
+            }, args.json)
+            return 2
+        if kind == "ambiguous" and not args.allow_overlap_on_ambiguous:
+            _emit({
+                "schema_version": SCHEMA_VERSION, "job": args.job, "mode": args.mode,
+                "window_key": window_key, "command_digest": command_digest,
+                "status": "ambiguous_fail_closed", "state_record": rec, "local_host": local_host,
+                "candidates": candidates, "skipped": skipped, "attempts": [],
+            }, args.json)
+            return 1
+        status = "already_succeeded" if kind == "succeeded" else ("in_progress" if kind == "running" else "dry_run")
+        result = {
+            "schema_version": SCHEMA_VERSION, "job": args.job, "mode": args.mode,
+            "window_key": window_key, "command_digest": command_digest,
+            "status": status, "host": rec.get("executor_host") if (kind == "succeeded" and rec) else None,
+            "local_host": local_host, "candidates": candidates, "skipped": skipped, "attempts": [],
+        }
+        if kind == "running" and rec is not None:
+            result["state_record"] = rec
+        _emit(result, args.json)
+        if kind == "running":
+            return 4
+        return 0 if (kind == "succeeded" or candidates) else 3
+
+    try:
+        with _open_trusted_job_dir(state_dir, args.job, create=True) as _check_fd:
+            assert _check_fd is not None
+    except (OSError, PermissionError, ValueError) as exc:
+        print(f"ade-fleet-schedule-run: unsafe state directory {state_dir}: {exc}", file=sys.stderr)
+        return 2
+
+    with _initiator_lock(state_dir, args.job, window_key) as (got_lock, job_dirfd):
+        if not got_lock:
+            k, rec = _read_state_from_dirfd(
+                job_dirfd, job=args.job, window_key=window_key,
+                command_digest=command_digest, now_ts=time.time(),
+                valid_non_excluded_hosts=valid_non_excluded,
+            )
+            if k == "succeeded" and rec is not None:
+                _emit({**rec, "status": "already_succeeded", "candidates": candidates, "skipped": skipped}, args.json)
+                return 0
+            if k == "config_conflict" and rec is not None:
+                _emit({
+                    "schema_version": SCHEMA_VERSION, "job": args.job, "window_key": window_key,
+                    "command_digest": command_digest, "status": "config_conflict", "conflict": rec,
+                    "candidates": candidates, "skipped": skipped, "attempts": [],
+                }, args.json)
+                return 2
+            if k == "ambiguous" and rec is not None and not args.allow_overlap_on_ambiguous:
+                _emit({
+                    "schema_version": SCHEMA_VERSION, "job": args.job, "window_key": window_key,
+                    "command_digest": command_digest, "status": "ambiguous_fail_closed",
+                    "state_record": rec, "candidates": candidates, "skipped": skipped, "attempts": [],
+                }, args.json)
+                return 1
+            _emit({
+                "schema_version": SCHEMA_VERSION, "job": args.job, "window_key": window_key,
+                "command_digest": command_digest, "status": "locked_busy", "host": None,
+                "candidates": candidates, "skipped": skipped, "attempts": [],
+            }, args.json)
+            return 4
+
+        def _precheck_state() -> tuple[int, dict[str, Any]] | None:
+            check_now = time.time()
+            k, rec = _read_state_from_dirfd(
+                job_dirfd, job=args.job, window_key=window_key,
+                command_digest=command_digest, now_ts=check_now,
+                valid_non_excluded_hosts=valid_non_excluded,
+            )
+            jk, jrec = _read_journal_from_dirfd(
+                job_dirfd, job=args.job, window_key=window_key,
+                command_digest=command_digest, now_ts=check_now,
+                valid_non_excluded_hosts=valid_non_excluded,
+            )
+
+            if k == "config_conflict" and rec is not None:
+                return 2, {
+                    "schema_version": SCHEMA_VERSION, "job": args.job, "window_key": window_key,
+                    "command_digest": command_digest, "status": "config_conflict", "conflict": rec,
+                    "candidates": candidates, "skipped": skipped,
+                }
+            if jk == "config_conflict" and jrec is not None:
+                return 2, {
+                    "schema_version": SCHEMA_VERSION, "job": args.job, "window_key": window_key,
+                    "command_digest": command_digest, "status": "config_conflict", "conflict": jrec,
+                    "candidates": candidates, "skipped": skipped,
+                }
+            if k == "succeeded" and rec is not None:
+                if jk == "dispatched":
+                    _clear_dispatch_journal(job_dirfd, window_key)
+                return 0, {**rec, "status": "already_succeeded", "candidates": candidates, "skipped": skipped}
+            if k == "running" and rec is not None:
+                return 4, {
+                    "schema_version": SCHEMA_VERSION, "job": args.job, "window_key": window_key,
+                    "command_digest": command_digest, "status": "in_progress",
+                    "host": rec.get("executor_host"), "state_record": rec,
+                    "candidates": candidates, "skipped": skipped,
+                }
+
+            local_unresolved = (k == "ambiguous" and rec is not None) or (jk == "dispatched" and jrec is not None)
+
+            # Query ALL reachable peers (also reconciles local ambiguous / unresolved journal against peer success!)
+            pk, prec = check_peer_state(
+                hosts,
+                local_host,
+                remote_state_template,
+                args.job,
+                window_key,
+                command_digest=command_digest,
+                now_ts=check_now,
+                valid_non_excluded_hosts=valid_non_excluded,
+                allow_overlap_on_ambiguous=args.allow_overlap_on_ambiguous,
+                ssh_timeout_s=args.ssh_timeout,
+            )
+            if pk == "config_conflict" and prec is not None:
+                return 2, {
+                    "schema_version": SCHEMA_VERSION, "job": args.job, "window_key": window_key,
+                    "command_digest": command_digest, "status": "config_conflict", "conflict": prec,
+                    "candidates": candidates, "skipped": skipped,
+                }
+            if pk == "succeeded" and prec is not None:
+                pub_out, pub_rec = _publish_state_monotonic_locked(
+                    job_dirfd, job=args.job, window_key=window_key,
+                    command_digest=command_digest, new_record=prec,
+                    valid_non_excluded_hosts=valid_non_excluded,
+                )
+                if pub_out == "config_conflict":
+                    return 2, {
+                        "schema_version": SCHEMA_VERSION, "job": args.job, "window_key": window_key,
+                        "command_digest": command_digest, "status": "config_conflict", "conflict": pub_rec,
+                        "candidates": candidates, "skipped": skipped,
+                    }
+                if pub_out in ("ok", "already_succeeded"):
+                    _clear_dispatch_journal(job_dirfd, window_key)
+                final_rec = pub_rec if isinstance(pub_rec, dict) else prec
+                st_label = "reconciled_succeeded" if local_unresolved else "already_succeeded_peer"
+                return 0, {**final_rec, "status": st_label, "candidates": candidates, "skipped": skipped}
+            if pk == "running" and prec is not None:
+                return 4, {
+                    "schema_version": SCHEMA_VERSION, "job": args.job, "window_key": window_key,
+                    "command_digest": command_digest, "status": "in_progress",
+                    "host": prec.get("executor_host"), "state_record": prec,
+                    "candidates": candidates, "skipped": skipped,
+                }
+
+            # Local or peer unresolved ambiguity (not reconciled to succeeded by any peer)
+            if local_unresolved and not args.allow_overlap_on_ambiguous:
+                if k == "ambiguous" and rec is not None:
+                    return 1, {
+                        "schema_version": SCHEMA_VERSION, "job": args.job, "window_key": window_key,
+                        "command_digest": command_digest, "status": "ambiguous_fail_closed",
+                        "host": rec.get("executor_host"), "state_record": rec,
+                        "candidates": candidates, "skipped": skipped,
+                    }
+                assert jrec is not None
+                amb = _make_ambiguous_state(
+                    attempt_id=jrec["attempt_id"], job=args.job, window_key=window_key,
+                    command_digest=command_digest, initiator_host=local_host,
+                    executor_host=jrec["target_host"], started_ts=jrec["started_epoch"],
+                    reason_code="unresolved_dispatch_journal",
+                )
+                pub_out, _ = _publish_state_monotonic_locked(
+                    job_dirfd, job=args.job, window_key=window_key,
+                    command_digest=command_digest, new_record=amb,
+                    valid_non_excluded_hosts=valid_non_excluded,
+                )
+                if pub_out == "ok":
+                    _clear_dispatch_journal(job_dirfd, window_key, expected_attempt_id=jrec["attempt_id"])
+                return 1, {
+                    "schema_version": SCHEMA_VERSION, "job": args.job, "window_key": window_key,
+                    "command_digest": command_digest, "status": "ambiguous_fail_closed",
+                    "host": jrec["target_host"], "state_record": amb,
+                    "candidates": candidates, "skipped": skipped,
+                }
+
+            if pk == "ambiguous" and prec is not None and not args.allow_overlap_on_ambiguous:
+                _publish_state_monotonic_locked(
+                    job_dirfd, job=args.job, window_key=window_key,
+                    command_digest=command_digest, new_record=prec,
+                    valid_non_excluded_hosts=valid_non_excluded,
+                )
+                return 1, {
+                    "schema_version": SCHEMA_VERSION, "job": args.job, "window_key": window_key,
+                    "command_digest": command_digest, "status": "ambiguous_fail_closed",
+                    "host": prec.get("executor_host"), "state_record": prec,
+                    "candidates": candidates, "skipped": skipped,
+                }
+            return None
+
+        initial = _precheck_state()
+        if initial is not None:
+            rc_out, res_out = initial
+            _emit(res_out, args.json)
+            return rc_out
+
+        if not candidates:
+            if not args.no_notify:
+                send_failure_ping(args.job, window_key, [], "no_eligible_hosts")
+            _emit({
+                "schema_version": SCHEMA_VERSION, "job": args.job, "window_key": window_key,
+                "command_digest": command_digest, "status": "no_eligible_hosts", "host": None,
+                "candidates": [], "skipped": skipped, "attempts": [],
+            }, args.json)
+            return 3
+
+        started_all = _utc_now_iso()
+        attempts: list[dict[str, Any]] = []
+        for idx, host in enumerate(candidates):
+            if idx > 0:
+                recheck = _precheck_state()
+                if recheck is not None:
+                    rc_out, res_out = recheck
+                    res_out["attempts"] = attempts
+                    _emit(res_out, args.json)
+                    return rc_out
+
+            hcfg = hosts[host]
+            home = resolve_host_home(host, hcfg, local_host)
+            host_argv = _build_host_command(args, raw_cmd, home, window_key)
+            attempt = execute_on_host(
+                host,
+                hcfg,
+                local_host,
+                host_argv,
+                job=args.job,
+                window_key=window_key,
+                command_digest=command_digest,
+                mode=args.mode,
+                allow_exit=allow_exit,
+                timeout_s=args.timeout,
+                ssh_timeout_s=args.ssh_timeout,
+                state_dir=state_dir,
+                remote_state_template=remote_state_template,
+                valid_non_excluded_hosts=valid_non_excluded,
+                allow_overlap_on_ambiguous=args.allow_overlap_on_ambiguous,
+                local_dirfd=job_dirfd,
+            )
+
+            sc = attempt.get("short_circuit")
+            if sc in ("already_succeeded", "already_succeeded_peer"):
+                rec = attempt["state_record"]
+                pub_out, pub_rec = _publish_state_monotonic_locked(
+                    job_dirfd, job=args.job, window_key=window_key,
+                    command_digest=command_digest, new_record=rec,
+                    valid_non_excluded_hosts=valid_non_excluded,
+                )
+                if pub_out == "config_conflict":
+                    _emit({
+                        "schema_version": SCHEMA_VERSION, "job": args.job, "window_key": window_key,
+                        "command_digest": command_digest, "status": "config_conflict",
+                        "conflict": pub_rec, "candidates": candidates, "skipped": skipped, "attempts": attempts,
+                    }, args.json)
+                    return 2
+                if pub_out in ("ok", "already_succeeded"):
+                    _clear_dispatch_journal(job_dirfd, window_key)
+                _emit({**(pub_rec or rec), "status": sc, "candidates": candidates, "skipped": skipped, "attempts": attempts}, args.json)
+                return 0
+            if sc == "config_conflict":
+                _emit({
+                    "schema_version": SCHEMA_VERSION, "job": args.job, "window_key": window_key,
+                    "command_digest": command_digest, "status": "config_conflict",
+                    "conflict": attempt.get("state_record"),
+                    "candidates": candidates, "skipped": skipped, "attempts": attempts,
+                }, args.json)
+                return 2
+            if sc == "ambiguous_existing":
+                rec = attempt.get("state_record")
+                if isinstance(rec, dict):
+                    _publish_state_monotonic_locked(
+                        job_dirfd, job=args.job, window_key=window_key,
+                        command_digest=command_digest, new_record=rec,
+                        valid_non_excluded_hosts=valid_non_excluded,
+                    )
+                _emit({
+                    "schema_version": SCHEMA_VERSION, "job": args.job, "window_key": window_key,
+                    "command_digest": command_digest, "status": "ambiguous_fail_closed",
+                    "host": host, "state_record": rec,
+                    "candidates": candidates, "skipped": skipped, "attempts": attempts,
+                }, args.json)
+                return 1
+            if sc == "claimed_busy":
+                _emit({
+                    "schema_version": SCHEMA_VERSION, "job": args.job, "window_key": window_key,
+                    "command_digest": command_digest, "status": "in_progress",
+                    "host": host, "state_record": attempt.get("state_record"),
+                    "candidates": candidates, "skipped": skipped, "attempts": attempts,
+                }, args.json)
+                return 4
+
+            attempts.append(attempt)
+
+            if attempt["ok"]:
+                state_rec = _validate_and_sanitize_state_record({
+                    "schema_version": SCHEMA_VERSION,
+                    "state": "succeeded",
+                    "job": args.job,
+                    "window_key": window_key,
+                    "command_digest": command_digest,
+                    "initiator_host": local_host,
+                    "executor_host": host,
+                    "replicated_from": host if host != local_host else None,
+                    "exit_code": attempt["rc"],
+                    "attempt_id": attempt.get("attempt_id"),
+                    "agent_id": attempt.get("agent_id"),
+                    "agent_status": attempt.get("agent_status"),
+                    "started_at": started_all,
+                    "started_epoch": attempt.get("started_epoch"),
+                    "finished_at": attempt["finished_at"],
+                    "attempts": attempts,
+                })
+                assert state_rec is not None
+                try:
+                    # Publish under .exec.<window-key>.lock with monotonic conditional check
+                    pub_out, pub_rec = _publish_state_monotonic_locked(
+                        job_dirfd, job=args.job, window_key=window_key,
+                        command_digest=command_digest, new_record=state_rec,
+                        valid_non_excluded_hosts=valid_non_excluded,
+                    )
+                    if pub_out == "config_conflict":
+                        _emit({
+                            "schema_version": SCHEMA_VERSION, "job": args.job, "window_key": window_key,
+                            "command_digest": command_digest, "status": "config_conflict",
+                            "conflict": pub_rec, "candidates": candidates, "skipped": skipped, "attempts": attempts,
+                        }, args.json)
+                        return 2
+                    if host == local_host and pub_out == "already_succeeded":
+                        # Update local succeeded record with full sanitized attempt list (same attempt_id)
+                        with _lock_in_dirfd(job_dirfd, _exec_lock_filename(window_key)) as got_ex:
+                            if got_ex:
+                                cur = _load_json_from_dirfd(job_dirfd, _state_filename(window_key), max_bytes=MAX_MARKER_BYTES)
+                                if isinstance(cur, dict) and cur.get("attempt_id") == attempt.get("attempt_id"):
+                                    _atomic_write_json_in_dir(job_dirfd, _state_filename(window_key), state_rec)
+                    if pub_out in ("ok", "already_succeeded", "claimed_busy"):
+                        _clear_dispatch_journal(job_dirfd, window_key, expected_attempt_id=attempt.get("attempt_id"))
+                except (OSError, ValueError):
+                    amb = _make_ambiguous_state(
+                        attempt_id=attempt["attempt_id"], job=args.job, window_key=window_key,
+                        command_digest=command_digest, initiator_host=local_host,
+                        executor_host=host, started_ts=attempt.get("started_epoch") or time.time(),
+                        reason_code="local_commit_failed",
+                        agent_id=attempt.get("agent_id"), agent_status=attempt.get("agent_status"),
+                    )
+                    with contextlib.suppress(OSError, ValueError):
+                        _publish_state_monotonic_locked(
+                            job_dirfd, job=args.job, window_key=window_key,
+                            command_digest=command_digest, new_record=amb,
+                            valid_non_excluded_hosts=valid_non_excluded,
+                        )
+                    if not args.no_notify:
+                        send_failure_ping(args.job, window_key, attempts, "local_commit_failed")
+                    _emit({
+                        "schema_version": SCHEMA_VERSION, "job": args.job, "window_key": window_key,
+                        "command_digest": command_digest, "status": "ambiguous_fail_closed",
+                        "host": host, "candidates": candidates, "skipped": skipped, "attempts": attempts,
+                    }, args.json)
+                    return 1
+
+                skip_rep = {host} if attempt.get("target_done_written") else set()
+                replication = replicate_done_marker(
+                    hosts, local_host, remote_state_template, args.job, window_key,
+                    state_rec, skip_hosts=skip_rep,
+                )
+                if host in skip_rep and host != local_host:
+                    replication[host] = "ok_target_committed"
+                rep_conflicts = sorted(h for h, st_val in replication.items() if st_val == "config_conflict")
+                if rep_conflicts:
+                    print(
+                        f"ade-fleet-schedule-run: warning: replication config_conflict on peer(s): {', '.join(rep_conflicts)}",
+                        file=sys.stderr,
+                    )
+                prune_old_markers(state_dir, args.job)
+                out_payload: dict[str, Any] = {
+                    **state_rec,
+                    "status": "succeeded",
+                    "attempts": attempts,
+                    "candidates": candidates,
+                    "skipped": skipped,
+                    "replication": replication,
+                }
+                if rep_conflicts:
+                    out_payload["replication_conflicts"] = rep_conflicts
+                _emit(out_payload, args.json)
+                return 0
+
+            if attempt.get("ambiguous"):
+                amb_rec = _make_ambiguous_state(
+                    attempt_id=attempt["attempt_id"], job=args.job, window_key=window_key,
+                    command_digest=command_digest, initiator_host=local_host,
+                    executor_host=host, started_ts=attempt.get("started_epoch") or time.time(),
+                    reason_code=attempt["reason_code"],
+                    agent_id=attempt.get("agent_id"), agent_status=attempt.get("agent_status"),
+                )
+                pub_out, _ = _publish_state_monotonic_locked(
+                    job_dirfd, job=args.job, window_key=window_key,
+                    command_digest=command_digest, new_record=amb_rec,
+                    valid_non_excluded_hosts=valid_non_excluded,
+                )
+                if pub_out == "ok":
+                    _clear_dispatch_journal(job_dirfd, window_key, expected_attempt_id=attempt["attempt_id"])
+                if not args.allow_overlap_on_ambiguous:
+                    if not args.no_notify:
+                        send_failure_ping(args.job, window_key, attempts, "ambiguous_fail_closed")
+                    _emit({
+                        "schema_version": SCHEMA_VERSION, "job": args.job, "window_key": window_key,
+                        "command_digest": command_digest, "status": "ambiguous_fail_closed",
+                        "host": host, "state_record": amb_rec,
+                        "candidates": candidates, "skipped": skipped, "attempts": attempts,
+                    }, args.json)
+                    return 1
+
+        if not args.no_notify:
+            send_failure_ping(args.job, window_key, attempts, "all_candidates_failed")
+        _emit({
+            "schema_version": SCHEMA_VERSION, "job": args.job, "window_key": window_key,
+            "command_digest": command_digest, "status": "all_failed", "host": None,
+            "candidates": candidates, "skipped": skipped, "attempts": attempts,
+        }, args.json)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
