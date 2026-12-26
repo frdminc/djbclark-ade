@@ -2153,7 +2153,8 @@ class Service:
                 refused_before = existing['native_error']
                 abandoned_attempts = list(existing.get('abandoned_attempts') or [])
                 retry_history = existing.get('attempts', [])
-                excluded = existing.get('excluded_pools', [])
+                raw_excl = existing.get('excluded_pools')
+                excluded = [p for p in raw_excl if isinstance(p, str) and p] if isinstance(raw_excl, list) else []
                 route_kind = existing.get('route_kind', route_kind)
                 if explicit_role is None and isinstance(existing.get('identity'), dict):
                     prior_labels = existing['identity'].get('labels')
@@ -2194,7 +2195,8 @@ class Service:
                     'observed_at': prev_abandoned.get('observed_at') or datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
                 })
                 retry_history = list(existing.get('attempts') or [])
-                excluded = list(existing.get('excluded_pools') or [])
+                raw_excl = existing.get('excluded_pools')
+                excluded = [p for p in raw_excl if isinstance(p, str) and p] if isinstance(raw_excl, list) else []
                 if route_kind is None and explicit_provider is None and existing.get('route_kind') is not None:
                     route_kind = existing.get('route_kind')
                 if explicit_role is None and isinstance(existing.get('identity'), dict):
@@ -2238,7 +2240,8 @@ class Service:
                 if explicit_provider is not None:
                     raise SessionError('--provider cannot be combined with a routed handoff retry')
                 retry_history = existing.get('attempts', [])
-                excluded = existing.get('excluded_pools', [])
+                raw_excl = existing.get('excluded_pools')
+                excluded = [p for p in raw_excl if isinstance(p, str) and p] if isinstance(raw_excl, list) else []
                 route_kind = existing['route_kind']
                 if explicit_role is None and isinstance(existing.get('identity'), dict):
                     prior_labels = existing['identity'].get('labels')
@@ -3608,15 +3611,30 @@ class Service:
                 raise SessionError('handoff route-change history is full')
 
             selected = routing.get('selected') if isinstance(routing, dict) else None
-            previous_pool = record.get('pool')
-            if not changes and previous_pool is None and isinstance(selected, dict):
-                previous_pool = selected.get('service')
-            if previous_pool or record.get('route_kind') or 'pool' in record:
+            raw_prev = record.get('pool')
+            previous_pool = raw_prev if isinstance(raw_prev, str) and raw_prev else None
+            if not changes and not previous_pool and isinstance(selected, dict):
+                cand_pool = selected.get('service')
+                if isinstance(cand_pool, str) and cand_pool:
+                    previous_pool = cand_pool
+            if previous_pool or record.get('route_kind') or 'pool' in record or isinstance(routing, dict):
                 from route_agent import dispatch_service_name
 
-                if previous_pool:
-                    record['excluded_pools'] = sorted(set(record.get('excluded_pools', []) + [previous_pool]))
-                record['pool'] = dispatch_service_name(provider, new_model) or None
+                new_pool = dispatch_service_name(provider, new_model) or None
+                raw_excl = record.get('excluded_pools')
+                prior = [p for p in raw_excl if isinstance(p, str) and p] if isinstance(raw_excl, list) else []
+                if previous_pool and previous_pool != new_pool:
+                    prior.append(previous_pool)
+                if new_pool:
+                    prior = [p for p in prior if p != new_pool]
+                cleaned = sorted(set(prior))
+                if cleaned:
+                    record['excluded_pools'] = cleaned
+                elif record.get('route_kind'):
+                    record['excluded_pools'] = []
+                else:
+                    record.pop('excluded_pools', None)
+                record['pool'] = new_pool
 
             changes.append({
                 'from': f"{provider}/{record['model']}",
