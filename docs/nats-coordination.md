@@ -338,8 +338,22 @@ a second only when a complete readback names another version and a stale
 contract is refreshed, so about 186 s at most. In a handoff the check runs
 before draining starts, so a re-run of the same attempt is safe. In recovery it
 runs after the role is draining and the predecessor archived; a re-run of the
-same attempt resumes there. Only a complete readback naming another version is
-`RUNNING_DAEMON_CONTRACT_MISMATCH`.
+same attempt resumes there. Only a complete readback naming another version or server is
+`RUNNING_DAEMON_CONTRACT_MISMATCH`, and the refusal message names the missing
+`{daemon_version, provider, server}` triple. Use
+`bin/ade-coord contract collect --provider P [--server S] [--manifest PATH] [--proof-dir DIR] [--dry-run]`
+to launch a disposable canary, archive it, verify archived/`closed` and
+`daemon-status` readback, write a `0600` proof file (`O_NOFOLLOW`, rejecting
+symlinks), and atomically back up and update `retirement_contracts` (never
+mutating the manifest on launch, archive, or readback failure).
+Manifest updates hold an exclusive sibling lockfile (`.<manifest>.lock`),
+reject stale manifests before writing proof, backup, or manifest files, write
+the updated manifest and backup with mode `0600`, and normalize dict-shaped
+`retirement_contracts` to a list.
+`bin/ade-coord contract check [--manifest PATH] [--server S]` and the
+`retirement_contracts` field of `bin/ade-coord doctor check` flag enrolled
+roles whose `(provider, daemon_version, server)` triple is absent from verified
+`retirement_contracts`.
 
 An acknowledged self-handoff can refresh a stale daemon-version contract on
 the same pending attempt before draining starts. The original active broker

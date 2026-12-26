@@ -7,14 +7,20 @@ predecessor provider itself.
 """
 from __future__ import annotations
 import base64
+import errno
 import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
+import shlex
 import sqlite3
+import stat
 import subprocess
+import tempfile
 import time
+import uuid
 from ade_coord import config, call, metric, CoordinationError, _sibling
 Resources = _sibling("ade_coord_resources").Resources
 process_identity = _sibling("ade_coord_resources").process_identity
@@ -25,6 +31,10 @@ admission_marker_path = _sibling("ade_coord_resources").admission_marker_path
 
 SUPPORTED_RETIREMENT_PROVIDERS = ("antigravity", "claude", "codex", "pi")
 MAX_CHECKPOINT_BYTES = 8 * 1024 * 1024
+MAX_MANIFEST_BYTES = 8 * 1024 * 1024
+CANARY_IDLE_ATTEMPTS = 10
+CANARY_IDLE_BACKOFF_S = 1.0
+_FILE_PART_RE = re.compile(r"^[A-Za-z0-9._+-]{1,128}\Z")
 
 
 DAEMON_STATUS_ATTEMPTS = 3
@@ -45,8 +55,13 @@ def native(*args):
         return _native_daemon_status_once()
     started = time.monotonic()
     try:
-        argv = ["paseo", "agent", *args, "--json"]
-        result = subprocess.run(argv, capture_output=True, text=True, timeout=30, check=True)
+        if args and args[0] == "run":
+            argv = ["paseo", "agent", "run", "--json", *args[1:]]
+            timeout = 60
+        else:
+            argv = ["paseo", "agent", *args, "--json"]
+            timeout = 30
+        result = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=True)
         metric("native " + args[0], time.monotonic() - started, len(json.dumps(args)), len(result.stdout))
         return json.loads(result.stdout)
     except Exception:  # noqa: BLE001 - fails closed: any native failure is the opaque NATIVE_RETIREMENT_UNKNOWN
@@ -154,6 +169,32 @@ def _manifest_contracts(manifest):
     return contracts
 
 
+class ContractMismatchError(CoordinationError):
+    """RUNNING_DAEMON_CONTRACT_MISMATCH naming the live {provider, daemon_version, server} triple."""
+
+    def __init__(self, *, provider, daemon_version, server):
+        self.code = "RUNNING_DAEMON_CONTRACT_MISMATCH"
+        self.missing = {
+            "provider": provider,
+            "daemon_version": daemon_version,
+            "server": server,
+        }
+        super().__init__(
+            "RUNNING_DAEMON_CONTRACT_MISMATCH: missing verified retirement contract for "
+            + json.dumps(self.missing, sort_keys=True)
+        )
+
+
+class DaemonServerMismatchError(CoordinationError):
+    """DAEMON_SERVER_MISMATCH keeping dynamic server IDs out of error.code."""
+
+    def __init__(self, *, expected, running):
+        self.code = "DAEMON_SERVER_MISMATCH"
+        super().__init__(
+            f"DAEMON_SERVER_MISMATCH: expected {expected!r}, running {running!r}"
+        )
+
+
 def _verify_close_contract(contract, *, cfg, prior, native_call, source=None, legacy_codex=False, live=None):
     # `live` is a complete status the caller already read; passing it keeps one
     # bounded status check per decision (no second read, no read-A/verify-B gap).
@@ -161,7 +202,12 @@ def _verify_close_contract(contract, *, cfg, prior, native_call, source=None, le
     if live is None:
         live = _live_daemon_status(native_call)
     if live.get("daemonVersion") != contract.get("daemon_version") or live.get("serverId") != contract.get("server"):
-        raise CoordinationError("RUNNING_DAEMON_CONTRACT_MISMATCH")
+        provider = source.get("Provider") if isinstance(source, dict) and source.get("Provider") else contract.get("provider")
+        raise ContractMismatchError(
+            provider=provider,
+            daemon_version=live.get("daemonVersion"),
+            server=live.get("serverId"),
+        )
     if contract.get("server") != prior["owner"]["server"] or contract.get("verified") is not True:
         raise CoordinationError("LIVE_DAEMON_CLOSE_CONTRACT_NOT_VERIFIED")
     prov = contract.get("provider")
@@ -392,7 +438,7 @@ def transfer(request, *, cfg=None, native_call=native, inspect=process_identity,
             try:
                 _verify_close_contract(active_contract, cfg=cfg, prior=prior, native_call=native_call, legacy_codex=bool(codex_contract and not close_contract))
             except CoordinationError as error:
-                if str(error) != "RUNNING_DAEMON_CONTRACT_MISMATCH" or not pre_drain_retry:
+                if getattr(error, "code", str(error)) != "RUNNING_DAEMON_CONTRACT_MISMATCH" or not pre_drain_retry:
                     raise
                 replacement = _replacement_close_contract(active_contract, cfg=cfg, prior=prior, native_call=native_call)
                 if replacement is None or protocol("role get", {"role_id": role}, cfg=cfg) != initial:
@@ -851,3 +897,620 @@ def project(current,cfg):
         owner={**claim["owner"],"agent":current["record"]["owner"]["agent"],"record":current["record"]["owner"]["agent"],"session":None}
         update_claim(claim_id,owner=owner)
     return {"status":"transferred","role":current,"scope":"controlled local pilot resources only"}
+
+
+def _safe_file_part(value):
+    if not isinstance(value, str) or not _FILE_PART_RE.fullmatch(value) or value in {".", ".."} or ".." in value:
+        raise CoordinationError("INVALID_CONTRACT_PATH")
+    return value
+
+
+def _lstat_deepest_ancestor(p, code="INVALID_CONTRACT_PATH"):
+    missing = []
+    cur = p
+    while True:
+        try:
+            st = os.lstat(cur)
+            break
+        except FileNotFoundError:
+            if cur == cur.parent:
+                raise CoordinationError(code) from None
+            missing.append(cur.name)
+            cur = cur.parent
+        except OSError:
+            raise CoordinationError(code) from None
+    if stat.S_ISLNK(st.st_mode):
+        raise CoordinationError("SYMLINK_REFUSED")
+    if not stat.S_ISDIR(st.st_mode):
+        raise CoordinationError(code)
+    return cur, st, missing
+
+
+def _open_real_dir(path, *, create=False, code="INVALID_CONTRACT_PATH"):
+    if not isinstance(path, (str, Path)) or not str(path):
+        raise CoordinationError(code)
+    p = Path(path)
+    if not p.is_absolute() or ".." in p.parts:
+        raise CoordinationError(code)
+    cur, _st, missing = _lstat_deepest_ancestor(p, code=code)
+    if missing and not create:
+        raise CoordinationError(code)
+    try:
+        cur_fd = os.open(cur, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise CoordinationError("SYMLINK_REFUSED") from None
+        raise CoordinationError(code) from None
+    try:
+        for seg in reversed(missing):
+            if not seg or seg in {".", ".."} or "/" in seg or "\\" in seg or "\0" in seg:
+                raise CoordinationError(code)
+            try:
+                os.mkdir(seg, 0o700, dir_fd=cur_fd)
+            except FileExistsError:
+                pass
+            except OSError:
+                raise CoordinationError(code) from None
+            try:
+                seg_st = os.stat(seg, dir_fd=cur_fd, follow_symlinks=False)
+            except OSError:
+                raise CoordinationError(code) from None
+            if stat.S_ISLNK(seg_st.st_mode):
+                raise CoordinationError("SYMLINK_REFUSED")
+            if not stat.S_ISDIR(seg_st.st_mode):
+                raise CoordinationError(code)
+            try:
+                next_fd = os.open(seg, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise CoordinationError("SYMLINK_REFUSED") from None
+                raise CoordinationError(code) from None
+            os.close(cur_fd)
+            cur_fd = next_fd
+        ret_fd = cur_fd
+        cur_fd = -1
+        return ret_fd
+    finally:
+        if cur_fd >= 0:
+            os.close(cur_fd)
+
+
+def _check_regular_target(dir_fd, name, *, must_exist=False, missing_code="MANIFEST_UNAVAILABLE"):
+    if not name or "/" in name or "\\" in name or "\0" in name or name in {".", ".."}:
+        raise CoordinationError("INVALID_CONTRACT_PATH")
+    try:
+        st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        if must_exist:
+            raise CoordinationError(missing_code) from None
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        raise CoordinationError("SYMLINK_REFUSED")
+    if not stat.S_ISREG(st.st_mode):
+        raise CoordinationError("NON_REGULAR_FILE_REFUSED")
+    return True
+
+
+_UNSET = object()
+
+
+def _read_regular_bytes(dir_fd, name, *, missing_code="MANIFEST_UNAVAILABLE", max_bytes=_UNSET):
+    if max_bytes is _UNSET:
+        max_bytes = MAX_MANIFEST_BYTES
+    _check_regular_target(dir_fd, name, must_exist=True, missing_code=missing_code)
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise CoordinationError("SYMLINK_REFUSED") from None
+        raise CoordinationError(missing_code) from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise CoordinationError("NON_REGULAR_FILE_REFUSED")
+        if max_bytes is not None and st.st_size > max_bytes:
+            raise CoordinationError("MANIFEST_TOO_LARGE")
+        with os.fdopen(fd, "rb") as stream:
+            fd = -1
+            if max_bytes is None:
+                return stream.read()
+            data = stream.read(max_bytes + 1)
+            if len(data) > max_bytes:
+                raise CoordinationError("MANIFEST_TOO_LARGE")
+            return data
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _manifest_lock_name(name):
+    if len(name.encode("utf-8")) > 200:
+        digest = hashlib.sha256(name.encode("utf-8")).hexdigest()[:16]
+        return f".contract-{digest}.lock"
+    return f".{name}.lock"
+
+
+def _open_lockfile_dirfd(dir_fd, lock_name):
+    _check_regular_target(dir_fd, lock_name, must_exist=False)
+    try:
+        fd = os.open(lock_name, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise CoordinationError("SYMLINK_REFUSED") from None
+        raise CoordinationError("INVALID_CONTRACT_PATH") from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise CoordinationError("NON_REGULAR_FILE_REFUSED")
+        os.fchmod(fd, 0o600)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _atomic_write_private_dirfd(dir_fd, name, data_bytes):
+    _check_regular_target(dir_fd, name, must_exist=False)
+    if len(name.encode("utf-8")) > 200:
+        tmp_name = f".contract.{uuid.uuid4().hex}.tmp"
+    else:
+        tmp_name = f".{name}.{uuid.uuid4().hex}.tmp"
+    fd = os.open(tmp_name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd)
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+            view = memoryview(data_bytes)
+            while view:
+                written = os.write(fd, view)
+                view = view[written:]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        _check_regular_target(dir_fd, name, must_exist=False)
+        os.replace(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        tmp_name = None
+        os.fsync(dir_fd)
+    finally:
+        if tmp_name is not None:
+            try:
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+
+
+def _normalized_contract_list(manifest):
+    multi = manifest.get("retirement_contracts")
+    if multi is None:
+        return []
+    if isinstance(multi, list):
+        if not all(isinstance(entry, dict) for entry in multi):
+            raise CoordinationError("INVALID_MANIFEST_CONTRACTS")
+        return [dict(entry) for entry in multi]
+    if isinstance(multi, dict):
+        items = []
+        for prov, entry in multi.items():
+            if not isinstance(entry, dict):
+                raise CoordinationError("INVALID_MANIFEST_CONTRACTS")
+            items.append({"provider": prov, **entry} if "provider" not in entry else dict(entry))
+        return items
+    raise CoordinationError("INVALID_MANIFEST_CONTRACTS")
+
+
+def _verified_contract_pairs(manifest):
+    pairs = set()
+    for entry in _manifest_contracts(manifest):
+        if entry.get("verified") is True:
+            pairs.add((entry.get("provider"), entry.get("daemon_version"), entry.get("server")))
+    return pairs
+
+
+def _check_proof_dir_for_dry_run(proof_dir):
+    p = Path(proof_dir)
+    if not p.is_absolute() or ".." in p.parts:
+        raise CoordinationError("INVALID_CONTRACT_PATH")
+    cur, _st, missing = _lstat_deepest_ancestor(p, code="INVALID_CONTRACT_PATH")
+    if missing:
+        return None
+    try:
+        return os.open(cur, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise CoordinationError("SYMLINK_REFUSED") from None
+        raise CoordinationError("INVALID_CONTRACT_PATH") from None
+
+
+def _wait_canary_idle(
+    native_call, agent_id, provider, *,
+    attempts=CANARY_IDLE_ATTEMPTS, backoff=CANARY_IDLE_BACKOFF_S, sleep=None,
+):
+    if sleep is None:
+        sleep = time.sleep
+    for attempt in range(attempts):
+        info = native_call("inspect", agent_id)
+        if not isinstance(info, dict) or info.get("Id") != agent_id:
+            raise CoordinationError("CANARY_INSPECT_INVALID")
+        if info.get("Provider") != provider:
+            raise CoordinationError("UNSUPPORTED_PROVIDER_CLOSE_CONTRACT")
+        if info.get("Archived") is not True and info.get("Status") == "idle" and info.get("PendingPermissions") == []:
+            return info
+        if info.get("Archived") is True or info.get("Status") in ("error", "closed"):
+            raise CoordinationError("CANARY_NOT_IDLE")
+        if attempt + 1 < attempts:
+            sleep(backoff)
+    raise CoordinationError("CANARY_NOT_IDLE")
+
+
+def collect_contract(
+    provider, *, server=None, manifest_path=None, proof_dir=None, dry_run=False,
+    cfg=None, native_call=native, sleep=None,
+    idle_attempts=CANARY_IDLE_ATTEMPTS, idle_backoff=CANARY_IDLE_BACKOFF_S,
+):
+    """Verify a provider retirement close contract via a disposable canary and update the manifest."""
+    if provider not in SUPPORTED_RETIREMENT_PROVIDERS:
+        raise CoordinationError("UNSUPPORTED_PROVIDER_CLOSE_CONTRACT")
+    if manifest_path is None:
+        cfg = cfg or config()
+        if not cfg:
+            raise CoordinationError("ENROLLMENT_REQUIRED")
+        manifest_path = cfg["generation_manifest"]
+        if server is None:
+            server = cfg.get("identity", {}).get("server")
+    mp = Path(manifest_path)
+    if not mp.is_absolute() or ".." in mp.parts or not mp.name or mp.name in {".", ".."}:
+        raise CoordinationError("INVALID_CONTRACT_PATH")
+    backup_name = f"{mp.name}.bak"
+    lock_name = _manifest_lock_name(mp.name)
+    backup_path = mp.parent / backup_name
+    target_proof_dir = mp.parent if proof_dir is None else Path(proof_dir)
+    if not target_proof_dir.is_absolute() or ".." in target_proof_dir.parts:
+        raise CoordinationError("INVALID_CONTRACT_PATH")
+
+    manifest_dir_fd = -1
+    proof_dir_fd = -1
+    try:
+        manifest_dir_fd = _open_real_dir(mp.parent, create=False)
+        raw_manifest = _read_regular_bytes(manifest_dir_fd, mp.name)
+        _check_regular_target(manifest_dir_fd, backup_name, must_exist=False)
+        if not dry_run:
+            _check_regular_target(manifest_dir_fd, lock_name, must_exist=False)
+        try:
+            manifest = json.loads(raw_manifest.decode("utf-8"))
+        except Exception:  # noqa: BLE001 - fail closed on malformed manifest
+            raise CoordinationError("INVALID_MANIFEST_CONTRACTS") from None
+        if not isinstance(manifest, dict):
+            raise CoordinationError("INVALID_MANIFEST_CONTRACTS")
+        # Validate existing retirement_contracts shape before touching the daemon.
+        _normalized_contract_list(manifest)
+
+        same_dir = target_proof_dir == mp.parent
+        if same_dir:
+            proof_dir_fd = manifest_dir_fd
+        elif dry_run:
+            fd = _check_proof_dir_for_dry_run(target_proof_dir)
+            proof_dir_fd = -1 if fd is None else fd
+        else:
+            proof_dir_fd = _open_real_dir(target_proof_dir, create=True)
+
+        live = _live_daemon_status(native_call, sleep=sleep)
+        daemon_version = live["daemonVersion"]
+        live_server = live["serverId"]
+        if server is not None and live_server != server:
+            raise DaemonServerMismatchError(expected=server, running=live_server)
+        proof_name = (
+            f"retirement-contract-{_safe_file_part(provider)}"
+            f"-{_safe_file_part(live_server)}-{_safe_file_part(daemon_version)}.json"
+        )
+        proof_path = target_proof_dir / proof_name
+        if proof_dir_fd >= 0:
+            _check_regular_target(proof_dir_fd, proof_name, must_exist=False)
+
+        contract = {
+            "provider": provider,
+            "daemon_version": daemon_version,
+            "server": live_server,
+            "verified": True,
+        }
+        already_present = (provider, daemon_version, live_server) in _verified_contract_pairs(manifest)
+        if dry_run:
+            return {
+                "status": "dry-run",
+                "contract": contract,
+                "manifest": str(mp),
+                "backup_path": str(backup_path),
+                "proof_path": str(proof_path),
+                "already_present": already_present,
+                "would_launch_canary": True,
+            }
+
+        with tempfile.TemporaryDirectory(prefix="ade-contract-canary-") as canary_cwd:
+            agent_id = None
+            archived = False
+            orig_exc = None
+            try:
+                launch = native_call(
+                    "run",
+                    "--new-workspace", "local",
+                    "--cwd", canary_cwd,
+                    "--provider", provider,
+                    "--no-wait",
+                    "--label", "ade.canary=retirement-contract",
+                    "--title=" + f"ade-contract-canary-{provider}",
+                    "--",
+                    "Retirement contract canary. Reply OK and stop.",
+                )
+                agent_id = launch.get("agentId") if isinstance(launch, dict) else None
+                if not isinstance(agent_id, str) or not agent_id:
+                    agent_id = None
+                    raise CoordinationError("CANARY_LAUNCH_FAILED")
+                pre_inspect = _wait_canary_idle(
+                    native_call, agent_id, provider,
+                    attempts=idle_attempts, backoff=idle_backoff, sleep=sleep,
+                )
+                archive_receipt = native_call("archive", agent_id)
+                post_inspect = native_call("inspect", agent_id)
+                if (
+                    not isinstance(post_inspect, dict)
+                    or post_inspect.get("Id") != agent_id
+                    or post_inspect.get("Provider") != provider
+                    or post_inspect.get("Archived") is not True
+                    or post_inspect.get("Status") != "closed"
+                ):
+                    raise CoordinationError("CANARY_RETIREMENT_NOT_VERIFIED")
+                archived = True
+                live_after = _live_daemon_status(native_call, sleep=sleep)
+                if live_after["daemonVersion"] != daemon_version or live_after["serverId"] != live_server:
+                    raise CoordinationError("DAEMON_CHANGED_DURING_CANARY")
+            except BaseException as exc:
+                orig_exc = exc
+                raise
+            finally:
+                if agent_id is not None and not archived:
+                    try:
+                        native_call("archive", agent_id)
+                    except Exception:  # noqa: BLE001 - preserve original failure while attempting cleanup
+                        if isinstance(orig_exc, CoordinationError) and not hasattr(orig_exc, "canary_agent"):
+                            orig_exc.canary_agent = agent_id
+
+        proof = {
+            "schema": 1,
+            "contract": contract,
+            "collected_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "manifest": str(mp),
+            "canary_agent": agent_id,
+            "daemon_status_before": live,
+            "daemon_status_after": live_after,
+            "launch_receipt": launch,
+            "pre_archive_inspect": pre_inspect,
+            "archive_receipt": archive_receipt,
+            "post_archive_inspect": post_inspect,
+        }
+        proof_bytes = (json.dumps(proof, indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+        lock_fd = _open_lockfile_dirfd(manifest_dir_fd, lock_name)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            latest_raw = _read_regular_bytes(manifest_dir_fd, mp.name)
+            if latest_raw != raw_manifest:
+                raise CoordinationError("MANIFEST_CHANGED_DURING_COLLECT")
+
+            _atomic_write_private_dirfd(proof_dir_fd, proof_name, proof_bytes)
+
+            changed = False
+            if not already_present:
+                entries = _normalized_contract_list(manifest)
+                replaced = False
+                for idx, existing in enumerate(entries):
+                    if (
+                        existing.get("provider") == provider
+                        and existing.get("daemon_version") == daemon_version
+                        and existing.get("server") == live_server
+                    ):
+                        entries[idx] = contract
+                        replaced = True
+                        break
+                if not replaced:
+                    entries.append(contract)
+                updated_manifest = {**manifest, "retirement_contracts": entries}
+                updated_bytes = (json.dumps(updated_manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
+                _atomic_write_private_dirfd(manifest_dir_fd, backup_name, raw_manifest)
+                _atomic_write_private_dirfd(manifest_dir_fd, mp.name, updated_bytes)
+                changed = True
+        finally:
+            os.close(lock_fd)
+
+        return {
+            "status": "collected" if changed else "already-present",
+            "contract": contract,
+            "manifest": str(mp),
+            "backup_path": str(backup_path) if changed else None,
+            "proof_path": str(proof_path),
+            "canary_agent": agent_id,
+            "manifest_updated": changed,
+        }
+    finally:
+        if proof_dir_fd >= 0 and proof_dir_fd != manifest_dir_fd:
+            os.close(proof_dir_fd)
+        if manifest_dir_fd >= 0:
+            os.close(manifest_dir_fd)
+
+
+def check_retirement_contracts(*, cfg=None, manifest_path=None, server=None, native_call=native, live=None, sleep=None):
+    """Report enrolled roles whose live (provider, daemon_version, server) lacks a verified contract."""
+    if cfg is None and manifest_path is None:
+        cfg = config()
+        if not cfg:
+            return {
+                "ok": False,
+                "status": "unenrolled",
+                "manifest": None,
+                "server": server,
+                "daemon_version": None,
+                "daemon_status_error": None,
+                "verified_contracts": [],
+                "rows": [],
+                "missing": [],
+                "unknown": [],
+            }
+    elif cfg is None:
+        cfg = {}
+
+    mf_value = manifest_path or cfg.get("generation_manifest")
+    if not mf_value:
+        raise CoordinationError("MANIFEST_UNAVAILABLE")
+    mp = Path(mf_value)
+    if not mp.is_absolute() or ".." in mp.parts or not mp.name or mp.name in {".", ".."}:
+        raise CoordinationError("INVALID_CONTRACT_PATH")
+    dir_fd = _open_real_dir(mp.parent, create=False)
+    try:
+        raw_manifest = _read_regular_bytes(dir_fd, mp.name)
+    finally:
+        os.close(dir_fd)
+    try:
+        manifest = json.loads(raw_manifest.decode("utf-8"))
+    except Exception:  # noqa: BLE001 - fail closed on malformed manifest
+        raise CoordinationError("INVALID_MANIFEST_CONTRACTS") from None
+    if not isinstance(manifest, dict):
+        raise CoordinationError("INVALID_MANIFEST_CONTRACTS")
+    verified_pairs = _verified_contract_pairs(manifest)
+
+    daemon_error = None
+    if live is None:
+        try:
+            live = _live_daemon_status(native_call, sleep=sleep)
+        except CoordinationError as exc:
+            live = None
+            daemon_error = getattr(exc, "code", str(exc))
+    elif not _status_complete(live):
+        live = None
+        daemon_error = "DAEMON_STATUS_UNAVAILABLE"
+
+    live_version = live["daemonVersion"] if live else None
+    live_server = live["serverId"] if live else None
+    expected_server = server or live_server or (cfg.get("identity") or {}).get("server")
+
+    rows = []
+    missing = []
+    unknown = []
+    roles = cfg.get("roles") if isinstance(cfg.get("roles"), dict) else {}
+    for role_id, settings in sorted(roles.items()):
+        if not isinstance(settings, dict):
+            continue
+        if settings.get("state") == "retired":
+            rows.append({"role_id": role_id, "status": "skipped", "reason": "role_retired"})
+            continue
+        runtime = settings.get("runtime") if isinstance(settings.get("runtime"), dict) else {}
+        owner = (
+            runtime.get("owner") if isinstance(runtime.get("owner"), dict) else None
+        ) or (
+            settings.get("owner") if isinstance(settings.get("owner"), dict) else None
+        )
+        declared = runtime.get("close_contract") or runtime.get("codex_close_contract")
+        if not isinstance(declared, dict):
+            declared = {}
+        role_server = (owner.get("server") if owner else None) or declared.get("server") or expected_server
+        if server is not None and role_server != server:
+            rows.append({"role_id": role_id, "server": role_server, "status": "skipped", "reason": "other_server"})
+            continue
+        if server is None and live_server is not None and role_server is not None and role_server != live_server:
+            rows.append({"role_id": role_id, "server": role_server, "status": "skipped", "reason": "remote_server"})
+            continue
+        provider = declared.get("provider") if isinstance(declared.get("provider"), str) and declared.get("provider") else None
+        if provider is None and isinstance(settings.get("provider"), str) and settings.get("provider"):
+            provider = settings["provider"]
+        if (
+            provider is None
+            and owner
+            and isinstance(owner.get("agent"), str)
+            and owner["agent"]
+            and live_server is not None
+            and role_server == live_server
+        ):
+            try:
+                info = native_call("inspect", owner["agent"])
+            except CoordinationError:
+                info = None
+            if isinstance(info, dict) and isinstance(info.get("Provider"), str) and info["Provider"]:
+                provider = info["Provider"]
+        if daemon_error is not None:
+            row = {
+                "role_id": role_id,
+                "provider": provider,
+                "daemon_version": None,
+                "server": role_server,
+                "status": "unknown",
+                "reason": "daemon_status_unavailable",
+            }
+            rows.append(row)
+            unknown.append(row)
+            continue
+        if not provider:
+            row = {
+                "role_id": role_id,
+                "provider": None,
+                "daemon_version": live_version,
+                "server": role_server,
+                "status": "unknown",
+                "reason": "provider_unknown",
+            }
+            rows.append(row)
+            unknown.append(row)
+            continue
+        if provider not in SUPPORTED_RETIREMENT_PROVIDERS:
+            row = {
+                "role_id": role_id,
+                "provider": provider,
+                "daemon_version": live_version,
+                "server": role_server,
+                "status": "unknown",
+                "reason": "unsupported_provider",
+            }
+            rows.append(row)
+            unknown.append(row)
+            continue
+        if (provider, live_version, role_server) in verified_pairs:
+            rows.append({
+                "role_id": role_id,
+                "provider": provider,
+                "daemon_version": live_version,
+                "server": role_server,
+                "status": "ok",
+            })
+        else:
+            remediation = f"ade-coord contract collect --provider {shlex.quote(provider)}"
+            if isinstance(role_server, str) and role_server:
+                remediation += f" --server {shlex.quote(role_server)}"
+            row = {
+                "role_id": role_id,
+                "provider": provider,
+                "daemon_version": live_version,
+                "server": role_server,
+                "status": "missing",
+                "reason": "missing_retirement_contract",
+                "remediation": remediation,
+            }
+            rows.append(row)
+            missing.append(row)
+
+    verified_contracts = sorted(
+        (
+            {"provider": p, "daemon_version": v, "server": s}
+            for (p, v, s) in verified_pairs
+            if isinstance(p, str) and isinstance(v, str) and isinstance(s, str)
+        ),
+        key=lambda c: (c["server"], c["provider"], c["daemon_version"]),
+    )
+    no_roles_checked = not rows
+    result = {
+        "ok": not missing and not unknown and daemon_error is None and not no_roles_checked,
+        "manifest": str(mp),
+        "server": expected_server,
+        "daemon_version": live_version,
+        "daemon_status_error": daemon_error,
+        "verified_contracts": verified_contracts,
+        "rows": rows,
+        "missing": missing,
+        "unknown": unknown,
+    }
+    if no_roles_checked:
+        result["status"] = "no-roles-checked"
+    return result

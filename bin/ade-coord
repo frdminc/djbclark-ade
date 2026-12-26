@@ -38,7 +38,55 @@ job_status = _coord().job_status
 materialize = _coord().materialize
 CoordinationError = _coord().CoordinationError
 FleetConflict = _coord().FleetConflict
+def _parse_contract_args(subcommand, argv):
+    import argparse
+
+    class _ArgParser(argparse.ArgumentParser):
+        def error(self, message):
+            raise CoordinationError(f"INVALID_CONTRACT_ARGS: {message}")
+
+    parser = _ArgParser(prog=f"ade-coord contract {subcommand}")
+    if subcommand == "collect":
+        parser.add_argument("--provider", required=True)
+        parser.add_argument("--server")
+        parser.add_argument("--manifest")
+        parser.add_argument("--proof-dir")
+        parser.add_argument("--dry-run", action="store_true")
+    elif subcommand == "check":
+        parser.add_argument("--server")
+        parser.add_argument("--manifest")
+    else:
+        raise CoordinationError("INVALID_COMMAND")
+    return parser.parse_args(argv)
+
+
 try:
+    if sys.argv[1:3] in (["contract", "collect"], ["contract", "check"]):
+        sub = sys.argv[2]
+        args = _parse_contract_args(sub, sys.argv[3:])
+        handoff = _coord()._sibling("ade_coord_handoff")
+        if sub == "collect":
+            result = handoff.collect_contract(
+                args.provider,
+                server=args.server,
+                manifest_path=args.manifest,
+                proof_dir=args.proof_dir,
+                dry_run=args.dry_run,
+            )
+        else:
+            cfg = None
+            try:
+                cfg = _coord().config()
+            except CoordinationError:
+                if not args.manifest:
+                    raise
+            result = handoff.check_retirement_contracts(
+                cfg=cfg,
+                manifest_path=args.manifest,
+                server=args.server,
+            )
+        print(json.dumps({"ok": True, "result": result}))
+        sys.exit(0)
     command = " ".join(sys.argv[1:])
     if len(sys.argv) != 3 and command not in _coord().FLEET_RUNTIME_COMMANDS:
         raise CoordinationError("COMMAND_PAIR_REQUIRED")
@@ -91,6 +139,18 @@ try:
     elif command == "role recover":
         recover = _coord()._sibling("ade_coord_handoff").recover
         result = recover(request)
+    elif command == "doctor check":
+        result = call(command, request)
+        if isinstance(result, dict):
+            check = _coord()._sibling("ade_coord_handoff").check_retirement_contracts
+            try:
+                result["retirement_contracts"] = check(cfg=_coord().config())
+            except CoordinationError as exc:
+                result["retirement_contracts"] = {
+                    "ok": False,
+                    "error": getattr(exc, "code", None) or str(exc),
+                    "message": str(exc),
+                }
     elif command in ("wake status", "wake reconcile"):
         module = _coord()._sibling("ade_coord_wake")
         result = module.status(_coord().config(), request["role_id"]) if command == "wake status" else module.reconcile(_coord().config(), request)
@@ -102,8 +162,18 @@ try:
         result = run_managed(request) if command == "job run" else call(command, request)
     print(json.dumps({"ok": True, "result": result}))
 except Exception as error:  # noqa: BLE001 - CLI boundary: every failure becomes an opaque JSON error code, never a traceback
-    code = str(error) if isinstance(error, CoordinationError) else "UNKNOWN"
-    details = {"code": code}
+    if isinstance(error, CoordinationError):
+        explicit_code = getattr(error, "code", None)
+        code = explicit_code or str(error)
+        details = {"code": code}
+        if explicit_code and str(error) != explicit_code:
+            details["message"] = str(error)
+        missing = getattr(error, "missing", None)
+        if missing is not None:
+            details["missing"] = missing
+    else:
+        code = "UNKNOWN"
+        details = {"code": code}
     if isinstance(error, FleetConflict):
         details["current"] = error.current
     if sys.argv[1:] == ["inbox", "pull"]:

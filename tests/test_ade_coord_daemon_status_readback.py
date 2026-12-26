@@ -138,9 +138,22 @@ class VerifyCloseContractTest(unittest.TestCase):
         self.verify(native_call)
         self.assertEqual(len(calls), 2)
 
+    def assertMismatch(self, native_call, *, provider, daemon_version, server, **kwargs):
+        with self.assertRaises(coord.CoordinationError) as ctx:
+            self.verify(native_call, **kwargs)
+        err = ctx.exception
+        self.assertEqual(getattr(err, "code", None), "RUNNING_DAEMON_CONTRACT_MISMATCH")
+        message = str(err)
+        self.assertIn("RUNNING_DAEMON_CONTRACT_MISMATCH", message)
+        for token in (provider, daemon_version, server):
+            self.assertIn(token, message)
+        self.assertEqual(err.missing, {"provider": provider, "daemon_version": daemon_version, "server": server})
+
     def test_complete_other_version_is_still_mismatch(self):
-        self.assertCode("RUNNING_DAEMON_CONTRACT_MISMATCH",
-                        lambda *a: {"daemonVersion": "0.22.0", "serverId": "srv_test"})
+        self.assertMismatch(
+            lambda *a: {"daemonVersion": "0.22.0", "serverId": "srv_test"},
+            provider="codex", daemon_version="0.22.0", server="srv_test",
+        )
 
     def test_matching_complete_readback_passes(self):
         self.verify(lambda *a: FULL)
@@ -150,8 +163,11 @@ class VerifyCloseContractTest(unittest.TestCase):
         native_call, calls = _sequence([TIMED_OUT])
         self.verify(native_call, live=FULL)
         self.assertEqual(calls, [])
-        self.assertCode("RUNNING_DAEMON_CONTRACT_MISMATCH", native_call,
-                        live={"daemonVersion": "0.22.0", "serverId": "srv_test"})
+        self.assertMismatch(
+            native_call,
+            provider="codex", daemon_version="0.22.0", server="srv_test",
+            live={"daemonVersion": "0.22.0", "serverId": "srv_test"},
+        )
         self.assertEqual(calls, [])
 
 
