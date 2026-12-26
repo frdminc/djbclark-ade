@@ -1,0 +1,4 @@
+### Fixed
+- Hardened `bin/firecrawl_sanitize.py` with exact `type(...) is` primitive checks (removing all `isinstance` calls), linear-time manual ECMA-48 escape/C1 stripping (`0x20..0x2E` nF range preserving `\x1b/def`), printable-ASCII fast-path and HTML dash-run skipping, field `limit` guards, JSON/metadata/document depth/node/cycle/`RecursionError`/non-finite-float/huge-int/key guards, O(1)-amortized/O(log N) collision disambiguation, strict `spotlight_untrusted` nonce and closing-tag rotation checks, and percent-decode/traversal/control-char guards on `is_content_route` (#1823)
+### Added
+- Added `HardeningGuardsTests` in `tests/test_firecrawl_sanitize.py` covering ECMA-48/C1/nF/surrogate stripping, exact primitive and `limit`/`depth` checks, JSON/metadata/document cycles/DAGs/node budgets/collisions, 50k adversarial timing checks, spotlight nonce and closing-tag injection guards, and route normalization edge cases (#1823)
