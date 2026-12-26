@@ -103,3 +103,176 @@ def test_rerun_only_failed_verifiers_on_current_green_head(monkeypatch, scenario
         )
     else:
         gh.assert_not_called()
+
+
+def test_gh_passes_utf8_encoding_with_replace(monkeypatch):
+    mock_run = Mock(return_value=Mock(stdout="ok"))
+    monkeypatch.setattr(ci.subprocess, "run", mock_run)
+    assert ci.gh("api", "rate_limit") == "ok"
+    assert mock_run.call_args.kwargs["encoding"] == "utf-8"
+    assert mock_run.call_args.kwargs["errors"] == "replace"
+    assert mock_run.call_args.kwargs["check"] is True
+    assert mock_run.call_args.kwargs["text"] is True
+
+
+@pytest.mark.parametrize("payload", [
+    None,
+    [],
+    "bad",
+    {},
+    {"workflow_runs": None},
+    {"workflow_runs": {}},
+    {"workflow_runs": "bad"},
+])
+def test_latest_run_rejects_malformed_payload(monkeypatch, payload):
+    monkeypatch.setattr(ci, "api", Mock(return_value=payload))
+    with pytest.raises(ValueError, match="invalid workflow runs payload"):
+        ci.latest_run(ci.UPSTREAM, SHA, BRANCH, "pull_request", PR)
+
+
+@pytest.mark.parametrize("row", [
+    None,
+    "bad",
+    {},
+    run(ci.UPSTREAM, "pull_request", id=True),
+    run(ci.UPSTREAM, "pull_request", id=0),
+    run(ci.UPSTREAM, "pull_request", id=-1),
+    run(ci.UPSTREAM, "pull_request", id="123"),
+    run(ci.UPSTREAM, "pull_request", repository=None),
+    run(ci.UPSTREAM, "pull_request", repository="bad"),
+    run(ci.UPSTREAM, "pull_request", head_repository=None),
+    run(ci.UPSTREAM, "pull_request", head_repository=[]),
+    run(ci.UPSTREAM, "pull_request", pull_requests=None),
+    run(ci.UPSTREAM, "pull_request", pull_requests="bad"),
+    run(ci.UPSTREAM, "pull_request", pull_requests=[None, "bad", {"number": True}]),
+])
+def test_latest_run_skips_malformed_rows(monkeypatch, row):
+    good = run(ci.UPSTREAM, "pull_request", id=50)
+    monkeypatch.setattr(ci, "api", Mock(return_value={"workflow_runs": [row, good]}))
+    assert ci.latest_run(ci.UPSTREAM, SHA, BRANCH, "pull_request", PR) == good
+
+
+def test_latest_run_rejects_bool_pr_number_matching_pr_one(monkeypatch):
+    spoof = run(ci.UPSTREAM, "pull_request", id=99, pull_requests=[{"number": True}])
+    monkeypatch.setattr(ci, "api", Mock(return_value={"workflow_runs": [spoof]}))
+    assert ci.latest_run(ci.UPSTREAM, SHA, BRANCH, "pull_request", 1) is None
+
+
+@pytest.mark.parametrize("result", [
+    None,
+    [],
+    {"total_count": True, "jobs": [{"name": "a"}]},
+    {"total_count": False, "jobs": []},
+    {"total_count": "1", "jobs": [{"name": "a"}]},
+    {"total_count": 1, "jobs": "not-a-list"},
+    {"total_count": 1, "jobs": ["not-a-dict"]},
+    {"total_count": 1, "jobs": [None]},
+])
+def test_jobs_rejects_malformed_payload(monkeypatch, result):
+    monkeypatch.setattr(ci, "api", Mock(return_value=result))
+    with pytest.raises(ValueError, match="invalid workflow jobs payload"):
+        ci.jobs(ci.UPSTREAM, {"id": 123})
+
+
+def test_successful_fork_jobs_rejects_bool_runner_group_id_and_bad_shapes():
+    bool_id = [
+        {"name": name, "conclusion": "success", "runner_group_name": "GitHub Actions", "runner_group_id": False}
+        for name in sorted(ci.FORK_JOBS)
+    ]
+    assert not ci.successful_fork_jobs(bool_id)
+    assert not ci.successful_fork_jobs(None)
+    assert not ci.successful_fork_jobs({})
+    assert not ci.successful_fork_jobs("bad")
+    assert not ci.successful_fork_jobs(["bad", "row"])
+    assert not ci.successful_fork_jobs([
+        {"name": ["unhashable"], "conclusion": "success", "runner_group_name": "GitHub Actions", "runner_group_id": 0},
+        {"name": "fork-context-policy", "conclusion": "success", "runner_group_name": "GitHub Actions", "runner_group_id": 0},
+    ])
+
+
+@pytest.mark.parametrize("rows", [
+    None,
+    {},
+    "bad",
+    ["not-a-dict"],
+    [{"name": 123, "conclusion": "failure", "steps": []}],
+    [{"name": "pytest-linux", "conclusion": "failure", "steps": "not-a-list"}],
+    [{"name": "pytest-linux", "conclusion": "failure", "steps": ["not-a-dict"]}],
+    [{"name": "pytest-linux", "conclusion": "success", "steps": "not-a-list"}],
+    [{"name": "pytest-linux", "conclusion": ["unhashable"], "steps": []}],
+])
+def test_failed_verifiers_fails_closed_on_malformed_rows(rows):
+    assert not ci.failed_verifiers(rows)
+
+
+@pytest.mark.parametrize("payload", [
+    None,
+    [],
+    {},
+    {"state": "open", "head": None},
+    {"state": "open", "head": "bad"},
+    {"state": "open", "head": {"repo": {"full_name": ci.UPSTREAM}, "sha": 123, "ref": BRANCH}},
+    {"state": "open", "head": {"repo": {"full_name": ci.UPSTREAM}, "sha": SHA, "ref": ""}},
+    {"state": "open", "head": {"repo": {"full_name": ci.UPSTREAM}, "sha": SHA, "ref": 123}},
+    {"state": "open", "head": {"repo": {"full_name": ci.UPSTREAM}, "sha": SHA, "ref": "bad\nref"}},
+    {"state": "open", "head": {"repo": {"full_name": ci.UPSTREAM}, "sha": SHA, "ref": "bad\x00ref"}},
+    {"state": "open", "head": {"repo": {"full_name": ci.UPSTREAM}, "sha": SHA, "ref": "bad\x7fref"}},
+])
+def test_current_head_rejects_malformed_payload(monkeypatch, payload):
+    monkeypatch.setattr(ci, "api", Mock(return_value=payload))
+    with pytest.raises(ValueError):
+        ci.current_head(PR)
+
+
+@pytest.mark.parametrize("bad_id", [True, False, 0, -1, "--flag", "123", None])
+@pytest.mark.parametrize("which", ["upstream", "fork"])
+def test_reconcile_rejects_invalid_run_ids_without_calling_gh(monkeypatch, bad_id, which):
+    upstream = run(ci.UPSTREAM, "pull_request", conclusion="failure")
+    fork = run(ci.FORK, "push")
+    verifier_job = {
+        "name": "pytest-linux", "conclusion": "failure",
+        "steps": [{"name": "Verify fork CI", "conclusion": "failure"}],
+    }
+    if which == "upstream":
+        upstream["id"] = bad_id
+        monkeypatch.setattr(ci, "latest_run", Mock(side_effect=[upstream]))
+    else:
+        fork["id"] = bad_id
+        monkeypatch.setattr(ci, "latest_run", Mock(side_effect=[upstream, fork]))
+        monkeypatch.setattr(ci, "jobs", Mock(side_effect=[[verifier_job]]))
+    gh = Mock()
+    monkeypatch.setattr(ci, "gh", gh)
+    with pytest.raises(ValueError, match="invalid workflow run id"):
+        ci.reconcile(PR, (SHA, BRANCH))
+    gh.assert_not_called()
+
+
+def test_main_rejects_wait_over_max():
+    with pytest.raises(SystemExit) as excinfo:
+        ci.main([str(PR), "--wait", str(ci.MAX_WAIT_MINUTES + 1)])
+    assert excinfo.value.code == 2
+
+
+@pytest.mark.parametrize("rl", [
+    None,
+    {},
+    {"resources": None},
+    {"resources": {}},
+    {"resources": {"core": None}},
+    {"resources": {"core": {}}},
+    {"resources": {"core": {"remaining": True}}},
+    {"resources": {"core": {"remaining": "1000"}}},
+])
+def test_main_rejects_malformed_rate_limit(monkeypatch, rl):
+    monkeypatch.setattr(ci, "api", Mock(return_value=rl))
+    assert ci.main([str(PR)]) == ci.FAILED
+
+
+@pytest.mark.parametrize("exc,expected", [
+    (RecursionError("deep"), ci.FAILED),
+    (AttributeError("missing"), ci.FAILED),
+    (KeyboardInterrupt(), 130),
+])
+def test_main_catches_errors_and_keyboard_interrupt(monkeypatch, exc, expected):
+    monkeypatch.setattr(ci, "api", Mock(side_effect=exc))
+    assert ci.main([str(PR)]) == expected
