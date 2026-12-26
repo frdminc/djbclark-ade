@@ -763,3 +763,613 @@ class TestThinkingOptionIdsCatalog:
         assert (spec_fb, res_fb.source, res_fb.model, res_fb.thinking) == (
             "gemini-4.5-neon --effort high", "state", "gemini-4.5-neon", "high"
         )
+
+
+# --- Wave 1 hardening tests: safe I/O, JSON guards, validation, sanitizer, O(N) perf -----------------------------------
+
+def _join(*parts: str) -> str:
+    return "".join(parts)
+
+
+class TestValidationGuards:
+    def test_is_family_handles_non_str_and_keeps_bad_wildcard_flagged(self):
+        assert mf.is_family(123) is False
+        assert mf.is_family("gpt-*-astra\x1b[31m") is True
+        assert mf.is_family("gpt-6.2-astra") is False
+
+    @pytest.mark.parametrize("bad", [
+        "",
+        123,
+        "a" * 257,
+        "gpt-*-astra\x00",
+        "gpt-*-astra\x1b[31m",
+        "gpt-*-astra\u200b",
+        "gpt-*-astra\ud800",
+        "gpt-*-astra\u2028",
+        "gpt-*-astra\u2029",
+        "gpt-**-astra",
+        "gpt-*?-astra",
+        "gpt-?*-astra",
+        "a*b*c*d*e*",
+        "a" + "?" * 9,
+    ])
+    def test_family_regex_rejects_invalid_globs(self, bad):
+        with pytest.raises(ValueError):
+            mf.family_regex(bad)
+
+    def test_family_regex_accepts_bounded_wildcards(self):
+        rx = mf.family_regex("gpt-?-sol-*")
+        assert rx.fullmatch("gpt-6-sol-1.2") is not None
+        assert mf.family_regex("gpt-??-sol").fullmatch("gpt-12-sol") is not None
+
+    def test_version_key_rejects_invalid_inputs_and_unicode_digits(self):
+        with pytest.raises(ValueError):
+            mf.version_key("6.2")
+        with pytest.raises(ValueError):
+            mf.version_key(("6.2\x00",))
+        with pytest.raises(ValueError):
+            mf.version_key(("9" * 19,))
+        with pytest.raises(ValueError):
+            mf.version_key(("1" * 257,))
+        # ASCII-only digits: Arabic-Indic digit two is ignored
+        assert mf.version_key(("\u0662.3",)) == (3,)
+
+    def test_matches_and_newest_validate_and_skip_bad_ids(self):
+        with pytest.raises(ValueError):
+            mf.matches("gpt-*-sol", "gpt-6-sol")
+        with pytest.raises(ValueError):
+            mf.matches("gpt-*-sol", ["gpt-6-sol"] * 10_001)
+        ids = [
+            "gpt-6-sol",
+            "gpt-9-sol\x1b[31m",
+            "gpt-9-sol\x00",
+            "gpt-9-sol\u200b",
+            "gpt-9-sol" + "0" * 260,
+            123,
+            "gpt-6.2-sol",
+        ]
+        assert mf.newest("gpt-*-sol", ids) == "gpt-6.2-sol"
+
+    def test_parse_catalog_bounds_and_bad_char_filtering(self):
+        assert mf.parse_catalog(["x"] * 10_001) is None
+        parsed = mf.parse_catalog([
+            "gpt-6-sol",
+            "gpt-7-sol\x1b[31m",
+            "gpt-8-sol\x00",
+            "gpt-9-sol\u200b",
+            "gpt-9-sol\ud800",
+            "gpt-9-sol\u2028",
+            "gpt-9-sol\u2029",
+            "x" * 257,
+            {"id": "bad\x1b", "thinkingOptionIds": ["high"]},
+            {"id": "gemini-4-neon", "thinkingOptionIds": ["low", "high\x1b[31m", "high\n", "  medium  ", "x" * 257]},
+            {"id": "many-opts", "thinkingOptionIds": [f"o{i}" for i in range(100)]},
+        ])
+        assert parsed is not None
+        ids, thinking = parsed
+        assert ids == ["gpt-6-sol", "gemini-4-neon", "many-opts"]
+        assert thinking["gemini-4-neon"] == ("low", "medium")
+        assert len(thinking["many-opts"]) == 64
+
+    def test_newest_with_thinking_rejects_string_option_values(self):
+        assert mf.newest_with_thinking("gemini-*-neon-h", ["gemini-4-neon"], {"gemini-4-neon": "high"}) == (None, None)
+        assert mf.newest_with_thinking("gemini-*-neon-h", ["gemini-4-neon"], "bad") == (None, None)
+
+    def test_check_effort_sanitizes_untrusted_values(self):
+        secret = _join("Be", "arer ", "tok_", "9876543210")
+        warn = mf.check_effort(
+            f"model-\x1b[31m{secret}",
+            f"ultra\x1b[0m {secret}",
+            {f"model-\x1b[31m{secret}": (f"low\x1b[32m {secret}", "high")},
+        )
+        assert "tok_9876543210" not in warn
+        assert "\x1b" not in warn
+        assert "[REDACTED]" in warn
+        assert mf.check_effort("m", 123, {"m": ("low",)}) == ""
+        assert mf.check_effort("m", "high", "not-a-dict") == ""
+
+    def test_parse_holds_rejects_invalid_entries_and_sanitizes_errors(self):
+        too_many = {f"f{i}-*": {"model": f"f{i}-1", "until": "2026-12-01"} for i in range(257)}
+        with pytest.raises(ValueError, match="maximum"):
+            mf.parse_holds(too_many)
+        for bad_date in ("20261201", "2026-W01-1", "2026-02-30", "2026-12-01\x1b[31m", "2026-12-01\n"):
+            with pytest.raises(ValueError, match="YYYY-MM-DD"):
+                mf.parse_holds({"gpt-*-sol": {"model": "gpt-6.1-sol", "until": bad_date}})
+        for bad_reason in (123, "bad\x00reason", "bad\x1b[31m", "bad\nline", "r" * 513):
+            with pytest.raises(ValueError, match="reason"):
+                mf.parse_holds({"gpt-*-sol": {"model": "gpt-6.1-sol", "until": "2026-12-01", "reason": bad_reason}})
+        dirty_fam = _join("fam\x1b[31m ", "Be", "arer ", "abc_", "123456")
+        with pytest.raises(ValueError) as exc:
+            mf.parse_holds({dirty_fam: {"model": "x", "until": "2026-12-01"}})
+        assert "\x1b" not in str(exc.value)
+        assert "abc_123456" not in str(exc.value)
+        assert "[REDACTED]" in str(exc.value)
+
+    def test_resolve_validates_inputs_and_sanitizes_hold_reason(self):
+        with pytest.raises(ValueError):
+            mf.resolve("gpt-*-sol\x00", [])
+        with pytest.raises(ValueError):
+            mf.resolve("gpt-*-sol", "not-a-list")
+        with pytest.raises(ValueError):
+            mf.resolve("gpt-*-sol", None, last="bad\x1b")
+        with pytest.raises(ValueError):
+            mf.resolve("gpt-*-sol", None, today="2026-12-01")
+        assert mf.resolve("", []).source == "literal"
+        secret = _join("Be", "arer ", "xyz_", "secret999")
+        hold = mf.Hold("gpt-6.1-sol", date(2999, 1, 1), f"oops\x1b[31m {secret}")
+        res = mf.resolve("gpt-*-sol", CODEX, holds={"gpt-*-sol": hold}, today=date(2026, 12, 1))
+        assert "\x1b" not in res.note
+        assert "xyz_secret999" not in res.note
+        assert "[REDACTED]" in res.note
+        # Invalid last_thinking is dropped cleanly
+        res_state = mf.resolve("gpt-*-sol", None, last="gpt-6.1-sol", last_thinking="high\x1b")
+        assert res_state.thinking is None
+
+    @pytest.mark.parametrize("bad_env", [
+        "/tmp/st\x00.json",
+        "/tmp/st\n.json",
+        "/tmp/st\x1b[31m.json",
+        "/tmp/st\u200b.json",
+        "/tmp/st\ud800.json",
+        "/tmp/st\u2028.json",
+        "/tmp/st\u2029.json",
+        "/" + "a" * 4096,
+    ])
+    def test_state_path_rejects_bad_env_and_home(self, monkeypatch, bad_env):
+        monkeypatch.setattr(mf.os, "environ", {mf.STATE_ENV: bad_env})
+        with pytest.raises(ValueError) as exc:
+            mf.state_path()
+        assert bad_env not in str(exc.value)
+        monkeypatch.setattr(mf.os, "environ", {"HOME": bad_env})
+        with pytest.raises(ValueError) as exc2:
+            mf.state_path()
+        assert bad_env not in str(exc2.value)
+
+    def test_state_key_rejects_invalid_parts(self):
+        assert mf.state_key("codex", "gpt-*-sol") == "codex:gpt-*-sol"
+        for bad in ("", 123, "a\x00b", "a\x1bb", "a" * 257):
+            with pytest.raises(ValueError):
+                mf.state_key(bad, "gpt-*-sol")
+            with pytest.raises(ValueError):
+                mf.state_key("codex", bad)
+
+
+class TestSafeIOAndJsonGuards:
+    def test_load_state_refuses_symlink_fifo_dir_and_oversized(self, tmp_path):
+        import os
+        target = tmp_path / "real.json"
+        target.write_text(json.dumps({"codex:f-*": {"id": "f-1"}}), encoding="utf-8")
+        link = tmp_path / "state.json"
+        link.symlink_to(target)
+        assert mf.load_state(link) == {}
+
+        fifo = tmp_path / "state.fifo"
+        os.mkfifo(fifo)
+        assert mf.load_state(fifo) == {}
+
+        subdir = tmp_path / "adir"
+        subdir.mkdir()
+        assert mf.load_state(subdir) == {}
+
+        big = tmp_path / "big.json"
+        big.write_bytes(b" " * (mf._MAX_STATE_BYTES + 1))
+        assert mf.load_state(big) == {}
+
+    def test_load_state_refuses_wrong_uid(self, tmp_path, monkeypatch):
+        path = tmp_path / "state.json"
+        path.write_text(json.dumps({"codex:f-*": {"id": "f-1"}}), encoding="utf-8")
+        monkeypatch.setattr(mf.os, "getuid", lambda: 999999)
+        assert mf.load_state(path) == {}
+        assert mf.record("codex", "f-*", "f-2", path=path) is False
+
+    def test_load_state_rejects_bad_utf8_nul_depth_nodes_dup_key_non_finite(self, tmp_path):
+        p = tmp_path / "s.json"
+        p.write_bytes(b"\xff\xfe")
+        assert mf.load_state(p) == {}
+
+        p.write_bytes(b'{"a:b":{"id":"f-1"}}\x00')
+        assert mf.load_state(p) == {}
+
+        p.write_text("{" * 40 + "}" * 40, encoding="utf-8")
+        assert mf.load_state(p) == {}
+
+        with pytest.raises(ValueError, match="depth"):
+            mf._check_json_limits("[" * 33 + "]" * 33)
+        with pytest.raises(ValueError, match="node"):
+            mf._check_json_limits("[1," * 100 + "1]", max_nodes=50)
+        with pytest.raises(ValueError, match="unbalanced"):
+            mf._check_json_limits("{}}")
+        with pytest.raises(ValueError, match="incomplete"):
+            mf._check_json_limits('{"a": 1')
+
+        # Duplicate keys (top-level and nested)
+        p.write_text('{"codex:f-*":{"id":"f-1"},"codex:f-*":{"id":"f-2"}}', encoding="utf-8")
+        assert mf.load_state(p) == {}
+        p.write_text('{"codex:f-*":{"id":"f-1","id":"f-2"}}', encoding="utf-8")
+        assert mf.load_state(p) == {}
+
+        # Non-finite floats
+        for tok in ("NaN", "Infinity", "-Infinity"):
+            p.write_text(f'{{"codex:f-*":{{"id":"f-1","n":{tok}}}}}', encoding="utf-8")
+            assert mf.load_state(p) == {}
+
+    def test_load_state_filters_invalid_rows_and_fields(self, tmp_path):
+        p = tmp_path / "s.json"
+        p.write_text(json.dumps({
+            "codex:ok-*": {"id": "ok-1", "thinking": "high", "bad": 42, "ctrl": "x\x1b"},
+            "codex:badid-*": {"id": "bad\x1b"},
+            "bad\x00key": {"id": "ok-2"},
+            "codex:nonobj-*": "nope",
+        }), encoding="utf-8")
+        assert mf.load_state(p) == {"codex:ok-*": {"id": "ok-1", "thinking": "high"}}
+
+    def test_record_refuses_symlinks_fifo_oversized_and_writes_0600(self, tmp_path):
+        import os
+        import stat
+        real = tmp_path / "real.json"
+        real.write_text('{"codex:a-*":{"id":"a-1"}}', encoding="utf-8")
+        link = tmp_path / "state.json"
+        link.symlink_to(real)
+        assert mf.record("codex", "b-*", "b-1", path=link) is False
+        assert json.loads(real.read_text(encoding="utf-8")) == {"codex:a-*": {"id": "a-1"}}
+
+        lock_target = tmp_path / "lock-target"
+        lock_target.write_text("keep", encoding="utf-8")
+        s2 = tmp_path / "s2.json"
+        (tmp_path / "s2.json.lock").symlink_to(lock_target)
+        assert mf.record("codex", "b-*", "b-1", path=s2) is False
+        assert lock_target.read_text(encoding="utf-8") == "keep"
+
+        fifo = tmp_path / "s.fifo"
+        os.mkfifo(fifo)
+        assert mf.record("codex", "b-*", "b-1", path=fifo) is False
+
+        big = tmp_path / "big.json"
+        big.write_bytes(b"{" + b" " * mf._MAX_STATE_BYTES + b"}")
+        assert mf.record("codex", "b-*", "b-1", path=big) is False
+
+        good = tmp_path / "good.json"
+        assert mf.record("codex", "f-*", "f-1", path=good) is False
+        assert stat.S_IMODE(good.stat().st_mode) == 0o600
+        # Corrupt small regular file is repaired atomically
+        good.write_text("not json", encoding="utf-8")
+        assert mf.record("codex", "f-*", "f-2", path=good) is False
+        assert mf.last_id("codex", "f-*", good) == "f-2"
+
+    def test_record_validates_args_and_handles_poisoned_env(self, tmp_path, monkeypatch):
+        path = tmp_path / "s.json"
+        with pytest.raises(ValueError):
+            mf.record("codex\x00", "f-*", "f-1", path=path)
+        with pytest.raises(ValueError):
+            mf.record("codex", "f-*", "f-1\x1b", path=path)
+        with pytest.raises(ValueError):
+            mf.record("codex", "f-*", "f-1", thinking="high\n", path=path)
+        with pytest.raises(ValueError):
+            mf.record("codex", "f-*", "f-1", now="2026-12-01", path=path)
+
+        monkeypatch.setenv(mf.STATE_ENV, "/tmp/bad\x1b.json")
+        assert mf.load_state() == {}
+        assert mf.record("codex", "f-*", "f-1") is False
+
+    def test_record_refuses_oversized_payload_without_temp_file(self, tmp_path, monkeypatch):
+        path = tmp_path / "s.json"
+        monkeypatch.setattr(mf, "_MAX_STATE_BYTES", 32)
+        assert mf.record("codex", "f-*", "f-1", path=path) is False
+        assert [p.name for p in tmp_path.iterdir() if p.name != "s.json.lock"] == []
+
+
+class TestDiagnosticSanitizer:
+    def test_preserves_clean_diagnostics(self):
+        msg = "gpt-*-sol held at gpt-6.1-sol until 2026-12-01: regression in 6.2; newest catalog id is gpt-6.2-sol"
+        assert mf._sanitize_diag(msg) == msg
+        assert mf._sanitize_diag("requested effort 'ultra' is not in gemini-4-neon thinkingOptionIds (low, medium)") == (
+            "requested effort 'ultra' is not in gemini-4-neon thinkingOptionIds (low, medium)"
+        )
+
+    def test_strips_ansi_and_controls_before_redacting(self):
+        raw = _join("x\x1b[31m\x1b]0;title\x07\x1bPfoo\x1b\\ ", "Bea\u200brer ", "sec_", "val123\u2028\u2029\ud800")
+        out = mf._sanitize_diag(raw)
+        assert "\x1b" not in out
+        assert "\u200b" not in out
+        assert "\u2028" not in out
+        assert "\u2029" not in out
+        assert "\ud800" not in out
+        assert "sec_val123" not in out
+        assert "[REDACTED]" in out
+
+    def test_redacts_auth_schemes_quoted_json_esc_and_smuggling(self):
+        cases = [
+            (_join("Authorization: Be", "arer ", "s3cr3t_tok_1"), "s3cr3t_tok_1"),
+            (_join("Authorization: Ba", "sic ", "dXNlcjpwYXNz"), "dXNlcjpwYXNz"),
+            (_join("Authorization: Di", "gest username=\"u\", response=\"dig_", "resp_9\""), "dig_resp_9"),
+            (_join("Authorization: Ha", "wk id=\"h\", mac=\"hawk_", "mac_9\""), "hawk_mac_9"),
+            (_join("Authorization: ", "aws", "4-hmac-sha256 ", "Cred", "ential=abc/20261201, ", "Sig", "nature=deadbeef"), "deadbeef"),
+            (_join("Authorization: CustomScheme ", "cust_", "998877"), "cust_998877"),
+            (_join("Authorization: \"Be", "arer ", "quoted_tok_1\""), "quoted_tok_1"),
+            (_join("Authorization: 'Be", "arer ", "squote_tok_1'"), "squote_tok_1"),
+            (_join("Authorization: Be", "arer \"", "auth_quote_tok 2\""), "auth_quote_tok"),
+            (_join("{\\\"Authorization\\\":\\\"Be", "arer ", "jesc_tok_1\\\",\\\"ok\\\":1}"), "jesc_tok_1"),
+            (_join("{\\\"Authorization\\\":\\\"Be", "arer a\\\\\\\"b ", "jesc_inner_2\\\",\\\"ok\\\":1}"), "jesc_inner_2"),
+            (_join("[[Authorization: Be", "arer ", "dbl_brack_1]]"), "dbl_brack_1"),
+            (_join("Authorization: [[", "dbl_brack_2]]"), "dbl_brack_2"),
+            (_join("token=[[", "dbl_brack_3]]&ok=1"), "dbl_brack_3"),
+            (_join("[[token=", "dbl_brack_4]]"), "dbl_brack_4"),
+            (_join("token=\"", "qsmug 5\"&ok=1"), "qsmug"),
+            (_join("token=a\"", "qsmug6&ok=1"), "qsmug6"),
+            (_join("Cookie: sid=", "cook_val_1; other=", "cook_val_2"), "cook_val_1"),
+            (_join("X-Custom-Token: ", "xcust_tok_7"), "xcust_tok_7"),
+            (_join("X-Amz-Sig", "nature: ", "xsig_88"), "xsig_88"),
+            (_join("{\"", "pass", "word\":\"", "pw_json_9\"}"), "pw_json_9"),
+        ]
+        for raw, secret in cases:
+            out = mf._sanitize_diag(raw)
+            assert secret not in out, f"leaked {secret!r} in {out!r} from {raw!r}"
+            assert "REDACTED" in out, f"missing REDACTED marker for {raw!r} -> {out!r}"
+
+    def test_redacts_url_userinfo_encoded_keys_matrix_pct23_and_dbl_slash(self):
+        cases = [
+            (_join("ht", "tp://", "alice", ":", "pw_123", "@example.com/a"), "pw_123"),
+            (_join("ht", "tps://", "alice", ":", "p@ss_123", "@example.com/a"), "p@ss_123"),
+            (_join("tok_", "bare_1", "@example.com/api"), "tok_bare_1"),
+            (_join("tok_", "bare_2", "@example.com%2fapi"), "tok_bare_2"),
+            (_join("alice", ":", "pw_bare_3", "@example.com"), "pw_bare_3"),
+            (_join("next=//", "alice", ":", "pw_dbl_4", "@example.com/path"), "pw_dbl_4"),
+            (_join("token=//", "dbl_tok_5", "&ok=1"), "dbl_tok_5"),
+            (_join("?api%5f", "key=", "pct5f_val_6&ok=1"), "pct5f_val_6"),
+            (_join("?access%255f", "token=", "pct255f_val_7&ok=1"), "pct255f_val_7"),
+            (_join("?api%5f", "key%3d", "pct3d_val_8&ok=1"), "pct3d_val_8"),
+            (_join("/app;jse", "ssionid=", "jsess_val_9?ok=1"), "jsess_val_9"),
+            (_join("/app;JSE", "SSIONID=", "jsess_val_10;v=1"), "jsess_val_10"),
+            (_join("ht", "tps://example.com/p%23", "token=", "pct23_val_11"), "pct23_val_11"),
+            (_join("ht", "tps://example.com/p%2523", "access_token=", "pct2523_val_12"), "pct2523_val_12"),
+            (_join("?pass", "phrase=", "pp_val_13&ok=1"), "pp_val_13"),
+        ]
+        for raw, secret in cases:
+            out = mf._sanitize_diag(raw)
+            assert secret not in out, f"leaked {secret!r} in {out!r} from {raw!r}"
+            assert "[REDACTED]" in out, f"missing [REDACTED] for {raw!r} -> {out!r}"
+        # Non-sensitive trailing parameter preserved
+        out_keep = mf._sanitize_diag(_join("/app;jse", "ssionid=", "jsess_x?ok=1"))
+        assert "?ok=1" in out_keep
+        out_keep2 = mf._sanitize_diag(_join("?api%5f", "key=", "sec_x&ok=1"))
+        assert "&ok=1" in out_keep2
+        out_keep3 = mf._sanitize_diag(_join("url=\"ht", "tps://x/?token=", "sec_y\", \"ok\": 1"))
+        assert "sec_y" not in out_keep3 and '"ok": 1' in out_keep3
+
+    def test_redacts_pem_jwt_known_tokens_and_truncates(self):
+        pem = _join("-----", "BEGIN ", "PRIVATE ", "KEY", "-----\n", "MI", "IE", "fakebody\n", "-----", "END ", "PRIVATE ", "KEY", "-----")
+        assert "fakebody" not in mf._sanitize_diag(pem)
+        assert "[REDACTED_PEM]" in mf._sanitize_diag(pem)
+
+        pem_unterm = _join("-----", "BEGIN ", "RSA ", "KEY", "-----", "body_unterm_123")
+        assert "body_unterm_123" not in mf._sanitize_diag(pem_unterm)
+
+        jwt = _join("e", "yJ", "hbGciOiJIUzI1NiJ9", ".", "c3ViIjoidGVzdCJ9", ".", "sigpart123456")
+        assert "sigpart123456" not in mf._sanitize_diag(f"hdr {jwt}")
+
+        for tok in (
+            _join("gh", "p_", "1234567890abcdef"),
+            _join("github", "_pat_", "1234567890abcdef"),
+            _join("sk", "-", "1234567890abcdef"),
+            _join("AK", "IA", "1234567890ABCDEF"),
+            _join("AS", "IA", "1234567890ABCDEF"),
+            _join("hooks.", "slack.com/", "services/", "T00/B00/XXXX"),
+        ):
+            out = mf._sanitize_diag(f"err {tok}")
+            assert tok not in out and "[REDACTED]" in out
+
+        assert mf._sanitize_diag("a" * 300, limit=32).endswith("...")
+        assert len(mf._sanitize_diag("a" * 300, limit=32)) == 32
+        assert mf._sanitize_diag("a" * (mf._MAX_SANITIZE_INPUT + 10), limit=32).endswith("...")
+        assert mf._sanitize_diag(12345) == "12345"
+
+
+class TestSanitizerAndRegexPerformance:
+    @pytest.mark.parametrize("name,factory", [
+        ("token_eq_x5000", lambda: "token=" * 5000),
+        ("token_eq_amp_x5000", lambda: "token=&" * 5000),
+        ("50k_pem_hdr", lambda: _join("-----", "BEGIN ", "RSA ", "KEY", "-----") * 2000),
+        ("50k_pem_body", lambda: _join("-----", "BEGIN ", "KEY", "-----", "A" * 50000)),
+        ("50k_query", lambda: "?" + "a=1&" * 12500),
+        ("50k_query_tok", lambda: "?token=" + "a" * 50000),
+        ("50k_param_key", lambda: "a" * 50000 + "=1"),
+        ("50k_auth_nl", lambda: "Authorization:\n" * 5000),
+        ("50k_bearer_nl", lambda: _join("Be", "arer \n") * 5000),
+        ("https_ats", lambda: "https://" + "@" * 50000),
+        ("dbl_slash_ats", lambda: "//" + "@" * 50000),
+        ("50k_ansi_osc", lambda: "\x1b]" * 25000),
+        ("50k_ansi_csi", lambda: "\x1b[31m" * 10000),
+        ("50k_quotes", lambda: _join("Be", "arer ") + 'a"' * 25000),
+        ("50k_brackets", lambda: "Authorization: [[" + "a" * 50000),
+        ("50k_json_esc", lambda: r'{\"Authorization\":\"' + "a" * 50000),
+    ])
+    def test_sanitizer_50k_inputs_under_100ms(self, name, factory):
+        import time
+        payload = factory()
+        t0 = time.perf_counter()
+        _ = mf._sanitize_diag(payload)
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 0.1, f"{name} took {elapsed:.3f}s (>= 0.1s)"
+
+    def test_family_regex_bounded_matching_is_fast(self):
+        import time
+        rx = mf.family_regex("a*b*c*d")
+        t0 = time.perf_counter()
+        assert rx.fullmatch("a" + "1." * 120 + "x") is None
+        assert time.perf_counter() - t0 < 0.1
+        assert mf.matches("*.*.*.*", ["1." * 130 + "x"]) == []
+
+
+class TestWave2Hardening:
+    def test_idempotency_and_git_ssh_and_benign_preservation(self):
+        preserved = [
+            "git@github.com:org/repo.git",
+            "[git@github.com:org/repo.git]",
+            "contact user@example.com for help",
+            "mailto:user@example.com",
+            "https://api.example.com/v1/items?page=2&limit=50",
+            "https://example.com:8080/@alice",
+            "https://example.com:8080/posts/@alice",
+            "https://example.com/@alice/bio",
+            "http status error_code=404 exit_code=1",
+            "--provider codex/gpt-6.2-astra --thinking high --effort high",
+            "--token --verbose",
+            "fooAuthorization: keep_val_1",
+        ]
+        for msg in preserved:
+            o1 = mf._sanitize_diag(msg)
+            assert o1 == msg, f"over-redacted {msg!r} -> {o1!r}"
+            assert mf._sanitize_diag(o1) == o1
+
+        already_redacted = [
+            "https://[REDACTED]@api.example.com/v1",
+            "next=//[REDACTED]@example.com/v1",
+            "token=[REDACTED]",
+            "token=[REDACTED]&ok=1",
+            "token=[[REDACTED]]",
+            "[[Authorization: [REDACTED]]]",
+            "[[token=[REDACTED]]]",
+            "[REDACTED]@example.com/api",
+            "https%3A%2F%2F[REDACTED]%40example.com%2Fapi",
+            "https%253A%252F%252F[REDACTED]%2540example.com%252Fapi",
+            'token="[REDACTED]"&ok=1',
+            'Authorization: "[REDACTED]", "ok": 1',
+            r'{\"Authorization\":\"[REDACTED]\",\"ok\":1}',
+            "--token [REDACTED]",
+            "token=[REDACTED_PEM]",
+            "token=[REDACTED], ok=1",
+            _join("Authorization: Bea", "rer [REDACTED], ok=1"),
+        ]
+        for raw in already_redacted:
+            o1 = mf._sanitize_diag(raw)
+            o2 = mf._sanitize_diag(o1)
+            assert o1 == o2, f"not idempotent: {raw!r} -> {o1!r} -> {o2!r}"
+            assert "[REDACTED][REDACTED]" not in o1
+            assert "token=[REDACTED]]" not in o1 or raw.startswith("[[")
+
+    def test_wave2_sanitizer_leaks_closed_and_idempotent(self):
+        cases = [
+            (_join("https://", "alice:", "/", "@example.com/api"), "alice:/"),
+            (_join("https://", ":", "/", "@example.com/api"), ":/@"),
+            (_join("https://", "alice:", "pa/ss", "@example.com/api"), "pa/ss"),
+            (_join("https://", "alice:", "123/456", "@example.com/api"), "123/456"),
+            (_join("https%3A%2F%2F", "alice%3A", "sec_pct1", "%40example.com%2Fapi"), "sec_pct1"),
+            (_join("https%253A%252F%252F", "alice%253A", "sec_pct2", "%2540example.com%252Fapi"), "sec_pct2"),
+            ("?code=oauth_sec_99&state=ok", "oauth_sec_99"),
+            (_join("?next=https%3A%2F%2F", "alice%3A", "sec_np1", "%40example.com%2Fcb"), "sec_np1"),
+            (_join("?next=https%253A%252F%252F", "alice%253A", "sec_np2", "%2540example.com%252Fcb"), "sec_np2"),
+            ("?next=https%3A%2F%2Fexample.com%2Fcb%3Fcode%3Dsec_np1c%26a%3D1", "sec_np1c"),
+            ("?next=https%253A%252F%252Fexample.com%252Fcb%253Fcode%253Dsec_np2c%2526a%253D1", "sec_np2c"),
+            (_join("foo%3A", "token%3D", "sec_bq1"), "sec_bq1"),
+            (_join("foo+", "token%3D", "sec_bq2"), "sec_bq2"),
+            (_join("foo%2C", "token%3D", "sec_bq3"), "sec_bq3"),
+            (_join("foo%3F", "pass%3D", "sec_bq4"), "sec_bq4"),
+            (_join("foo%3D1%26", "code%3D", "sec_bq5"), "sec_bq5"),
+            (_join("x", "ai-", "1234567890", "abcdef"), "1234567890abcdef"),
+            (_join("gl", "pat-", "1234567890", "abcdef"), "1234567890abcdef"),
+            (_join("h", "f_", "1234567890", "abcdef"), "1234567890abcdef"),
+            (_join("np", "m_", "1234567890", "abcdef"), "1234567890abcdef"),
+            (_join("MTAw", "MTIzNDU2Nzg5MDEyMzQ1Njc4", ".", "AbCdEf", ".", "1234567890abcdefghij1234567"), "1234567890abcdefghij1234567"),
+            (_join("https://discord.com/", "api/webhooks/", "123456789012345678/", "AbCdEfGhIjKlMnOpQr"), "AbCdEfGhIjKlMnOpQr"),
+            (_join("sk_", "live_", "1234567890", "abcdef"), "1234567890abcdef"),
+            ("token=[[sec_db1]]", "sec_db1"),
+            ("token=[[sec_db2]]tail_db2", "tail_db2"),
+            ("token=[[REDACTED]]tail_s1", "tail_s1"),
+            ("token=[[REDACTED]][REDACTED]tail_s2", "tail_s2"),
+            ("token=[REDACTED]tail_s3", "tail_s3"),
+            ("token=[REDACTED]]tail_s4", "tail_s4"),
+            (_join("Bea", "rer [REDACTED]tail_ba1"), "tail_ba1"),
+            (_join("Bea", "rer [REDACTED]]tail_ba2"), "tail_ba2"),
+            ('Authorization: "[REDACTED]"tail_aq1', "tail_aq1"),
+            ('Authorization: "[REDACTED]""tail_aq2"', "tail_aq2"),
+            (_join('Authorization: \\"[REDACTED]\\"', "tail_aq3"), "tail_aq3"),
+            ("token=//[REDACTED]tail_ds1", "tail_ds1"),
+            ("next=//[REDACTED]tail_ds2@example.com/p", "tail_ds2"),
+            ("//[REDACTED] tail_dsp1@example.com/p", "tail_dsp1"),
+            ("//[REDACTED] tail_dsp2@example.com", "tail_dsp2"),
+            ("https://[REDACTED] tail_dsp3@example.com", "tail_dsp3"),
+            (_join("https://[REDACTED]/", "alice:", "pw_smug@example.com/p"), "pw_smug"),
+            (_join("--tok", "en ", "cli_sec_123"), "cli_sec_123"),
+            (_join("--api-", "key ", "cli_sec_456"), "cli_sec_456"),
+            (_join("--tok", "en [REDACTED]", "cli_smug_1"), "cli_smug_1"),
+            (_join("Authorization: Bea", "rer\n  fold_sec_789"), "fold_sec_789"),
+            (_join("Authorization: Bea", "rer\r\n\tfold_sec_crlf"), "fold_sec_crlf"),
+            (_join("Bea", "rer\n  fold_sec_000"), "fold_sec_000"),
+            (_join("Authorization:\n  Bea", "rer fold_hdr_sec"), "fold_hdr_sec"),
+        ]
+        for raw, secret in cases:
+            o1 = mf._sanitize_diag(raw)
+            o2 = mf._sanitize_diag(o1)
+            assert secret not in o1, f"leaked {secret!r} in {o1!r} from {raw!r}"
+            assert "REDACTED" in o1, f"missing REDACTED marker for {raw!r} -> {o1!r}"
+            assert o1 == o2, f"not idempotent for {raw!r}: {o1!r} -> {o2!r}"
+
+    def test_parent_dir_fsync_errno_allowlist(self, tmp_path, monkeypatch):
+        import errno
+        import os
+        real_fsync = os.fsync
+        path = tmp_path / "state.json"
+        for err in (errno.EIO, errno.ENOSPC, errno.EACCES):
+            calls: list[int] = []
+
+            def fail_dir(fd, _err=err, _calls=calls):
+                _calls.append(fd)
+                if len(_calls) == 2:
+                    raise OSError(_err, os.strerror(_err))
+                return real_fsync(fd)
+
+            monkeypatch.setattr(mf.os, "fsync", fail_dir)
+            with pytest.raises(OSError) as exc:
+                mf._write_atomic_bytes(path, b"{}")
+            assert exc.value.errno == err
+
+        for err in (
+            errno.EINVAL,
+            errno.EROFS,
+            getattr(errno, "ENOTSUP", errno.EINVAL),
+            getattr(errno, "EOPNOTSUPP", errno.EINVAL),
+            errno.EBADF,
+        ):
+            calls = []
+
+            def ignore_dir(fd, _err=err, _calls=calls):
+                _calls.append(fd)
+                if len(_calls) == 2:
+                    raise OSError(_err, os.strerror(_err))
+                return real_fsync(fd)
+
+            monkeypatch.setattr(mf.os, "fsync", ignore_dir)
+            mf._write_atomic_bytes(path, b"{}")
+
+    def test_parse_state_text_rejects_lone_surrogates_and_keeps_valid_pair(self, tmp_path):
+        for bad_json in (
+            r'{"codex:f-*":{"id":"f-1","x":"\uD800"}}',
+            r'{"codex:f-*":{"id":"\uDFFF"}}',
+            r'{"\uD800":{"id":"f-1"}}',
+            '{"codex:f-*":{"id":"f-1","x":"\ud800"}}',
+            r'{"codex:f-*":{"id":"f-1","arr":["\uDC00"]}}',
+        ):
+            with pytest.raises(ValueError, match="surrogate"):
+                mf._parse_state_text(bad_json)
+        p = tmp_path / "surrogate.json"
+        p.write_text(r'{"codex:f-*":{"id":"f-1","x":"\uD800"}}', encoding="utf-8")
+        assert mf.load_state(p) == {}
+        assert mf._parse_state_text(r'{"codex:f-*":{"id":"f-1","ok":"\uD83D\uDE00"}}') == {
+            "codex:f-*": {"id": "f-1", "ok": "\U0001f600"},
+        }
+
+    @pytest.mark.parametrize("name,factory", [
+        ("50k_eq", lambda: "a=" * 25000),
+        ("https_a_at_50k", lambda: "https://a@" * 5000),
+        ("enc_https_bare_at_50k", lambda: "https%3A%2F%2F%40" * 2941),
+        ("50k_rbrackets", lambda: "token=" + "]" * 50000),
+        ("50k_red_rbrackets", lambda: "Authorization: [REDACTED]" + "]" * 50000),
+        ("50k_cli_flags", lambda: _join("--tok", "en ") * 6250),
+    ])
+    def test_wave2_sanitizer_50k_under_100ms(self, name, factory):
+        import time
+        payload = factory()
+        t0 = time.perf_counter()
+        _ = mf._sanitize_diag(payload)
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 0.1, f"{name} took {elapsed:.3f}s (>= 0.1s)"
