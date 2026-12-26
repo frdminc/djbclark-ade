@@ -307,6 +307,21 @@ any other provider id (ACP-backed such as copilot, cursor, hermes, cline, grok; 
     This standing authorization covers individual agents only and **preserves the separate rule against restarting the main
     Paseo daemon without explicit operator permission** (`AGENTS.md` Standing Order 13; `~/CLAUDE.md` item 5), because a
     daemon restart interrupts every agent on the host.
+14. **WIP-on-pushback for open PRs (2026-12-19; adapted from MIT `tstack` `full-stop`; canonical rule:
+    [code-review.md](code-review.md) rule 15).** When the operator pushes back on an open PR in any way, immediately
+    convert it to draft (`gh pr ready --undo`), add a `WIP:` title prefix, and confirm GitHub auto-merge is off and it
+    is not in a merge queue before investigating or editing (if already merged or closed, stop and report). Hold off on
+    `bin/ade-merge-ready merge-now` until the pushback is resolved, verified, pushed, un-prefixed, and marked ready
+    again. Unlike `tstack` (which forbids agents from merging), ADE leads still merge ready PRs through
+    `bin/ade-merge-ready` once CI, bot triage, and the exact-head `adversary` verdict pass (`AGENTS.md` "Master is
+    PR-only").
+15. **PR takeovers and handoffs preserve contributor credit (2026-12-19; adapted from MIT `tstack` `takeover` and
+    `file-pr`; canonical rule: [code-review.md](code-review.md) rule 17).** When taking over another contributor's or
+    agent's branch or PR, treat handoff notes as context rather than proof: inspect the live branch, head SHA, review
+    findings, and later operator corrections directly, and re-verify behavior. Preserve original Git authorship and
+    `Co-Authored-By:` trailers (using verified identities, including in squash merge commits), link the source PR and
+    credit original contributors in the PR description, and keep titles and openings problem-first rather than
+    implementation inventories.
 
 ## 5a. Messages between agents (AGENTS.md order 10, re-based 2026-11-09)
 
@@ -532,3 +547,10 @@ its body (AGENTS.md, Trust).
 6. Survey: "Dynamic Model Routing and Cascading for Efficient LLM
    Inference", <https://arxiv.org/html/2603.04445v2> (uncertainty-based
    routing and cascades, background for section 1).
+7. `t3dotgg/tstack` (MIT License, Copyright 2026 Theo Browne, read
+   2026-12-19):
+   <https://github.com/t3dotgg/tstack/blob/main/skills/full-stop/SKILL.md>,
+   <https://github.com/t3dotgg/tstack/blob/main/skills/file-pr/SKILL.md>,
+   and
+   <https://github.com/t3dotgg/tstack/blob/main/skills/takeover/SKILL.md>
+   (section 5 items 14–15; adapted in house voice, not copied verbatim).

@@ -1,0 +1,2 @@
+### Added
+- Adopted four MIT `tstack` PR and review discipline rules (Carried #168): WIP-on-pushback, disposable repro proofs vs. permanent CI tests with a review-size scope-creep stop, problem-first PR descriptions with contributor `Co-Authored-By` preservation on takeovers, and reading `.macroscope/check-run-agents/*.md` before replying to Macroscope findings (`docs/code-review.md`, `docs/orchestration-practices.md`, `skills/macroscope-review/SKILL.md`, `docs/t3code-tstack-evaluation.md`). (#1696)
