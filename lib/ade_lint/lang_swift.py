@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -26,6 +27,7 @@ STDERR_TAIL = 2000  # characters of a failed tool's error output that are shown
 UNKNOWN_RULE = "is not a valid rule identifier"
 # SwiftLint prints this and exits 0 for a file it could not read, which would make the file look clean.
 UNREADABLE = "Could not read contents of"
+WORKFLOW_CMD_PREFIX = re.compile(r"^(\s*)::")
 
 
 def select(root: Path, tracked: Sequence[str]) -> list[str]:
@@ -34,14 +36,19 @@ def select(root: Path, tracked: Sequence[str]) -> list[str]:
 
 
 def printable(text: str) -> str:
-    """`text` with every control or unprintable character replaced: file names and messages come from the repo, and
-    must not be able to drive the terminal."""
-    return "".join(c if c.isprintable() else "?" for c in text)
+    """`text` with every control or unprintable character replaced and legacy `##[` workflow commands neutralized:
+    file names and messages come from the repo, and must not be able to drive the terminal or forge CI commands."""
+    return "".join(c if c.isprintable() else "?" for c in text).replace("##[", "#?[")
+
+
+def _clean_output_line(line: str) -> str:
+    """Clean one output line with `printable` and neutralize any leading GitHub `::` workflow command."""
+    return WORKFLOW_CMD_PREFIX.sub(r"\1:?:", printable(line))
 
 
 def printable_text(text: str) -> str:
-    """Multi-line `text` with every control character except the line break replaced (`printable`, line by line)."""
-    return "\n".join(printable(line) for line in text.split("\n"))
+    """Multi-line `text` cleaned line by line (`_clean_output_line`), preserving only the line break."""
+    return "\n".join(_clean_output_line(line) for line in text.split("\n"))
 
 
 def _usable(root: Path, name: str, probe: Sequence[str]) -> str | None:
@@ -52,7 +59,7 @@ def _usable(root: Path, name: str, probe: Sequence[str]) -> str | None:
         return None
     answer = core.read_tool([found, *probe], root)
     if answer.returncode != 0:
-        detail = printable(answer.stderr.decode("utf-8", "replace").strip()[-STDERR_TAIL:])
+        detail = _clean_output_line(answer.stderr.decode("utf-8", "replace").strip()[-STDERR_TAIL:])
         print(f"ade-lint: swift: `{name} {' '.join(probe)}` failed (exit {answer.returncode}), so {name} is not "
               f"available\n{detail}", file=sys.stderr, flush=True)
         return None
@@ -106,8 +113,10 @@ def lint_check(swiftlint: str, root: Path, files: Sequence[str]) -> int:
             result = max(result, core.FAILED)
         elif found:
             for item in found:
-                where = os.path.relpath(os.path.realpath(str(item.get("file", ""))), real_root)
-                print(f"{printable(where)}:{item.get('line', 0)}:{item.get('character', 0)}: "
+                where = printable(os.path.relpath(os.path.realpath(str(item.get("file", ""))), real_root))
+                if where.lstrip().startswith("::"):
+                    where = f"./{where}"
+                print(f"{where}:{printable(str(item.get('line', 0)))}:{printable(str(item.get('character', 0)))}: "
                       f"{printable(str(item.get('severity', 'error'))).lower()}: "
                       f"{printable(str(item.get('reason', '')))} ({printable(str(item.get('rule_id', '')))})")
             result = max(result, core.FINDINGS)
@@ -124,6 +133,9 @@ def check(root: Path, files: Sequence[str]) -> int:
         return core.NO_TOOL
     if swiftc is None:
         print("ade-lint: swift: warning: `swiftc` is not available, so syntax was not checked", file=sys.stderr, flush=True)
+        if os.environ.get("GITHUB_ACTIONS") == "true":  # shows on the checks page, not only in the log
+            print("::warning title=ade-lint swift::swiftc is not available on this runner, so only SwiftLint ran "
+                  "(Swift syntax check skipped)", flush=True)
     if swiftlint is None:
         print("ade-lint: swift: warning: `swiftlint` is not available, so its rules were not run (`brew install "
               "swiftlint`)", file=sys.stderr, flush=True)

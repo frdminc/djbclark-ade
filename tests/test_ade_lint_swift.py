@@ -96,6 +96,7 @@ def tools(tmp_path, monkeypatch):
     those two names); git is looked up for real. `Tools.remove(name)` makes a tool not installed."""
     for name in core.GIT_LOCATION_VARS:
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)  # keep stdout checks hermetic in CI unless a test opts in
     d = tmp_path / "tools"
     log = tmp_path / "tools.log"
     _script(d / "swiftc", FAKE_SWIFTC)
@@ -377,6 +378,7 @@ def test_real_swiftlint_knows_every_rule_of_the_default_config():
 def real(tmp_path, monkeypatch):
     for name in core.GIT_LOCATION_VARS:
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
     tool_dir = tmp_path / "realtools"
     tool_dir.mkdir()
     for name, found in (("swiftc", REAL_SWIFTC), ("swiftlint", REAL_SWIFTLINT)):
@@ -481,3 +483,109 @@ def test_ci_shares_the_lint_step_and_only_skips_swift():
     assert "uses: ./ade/.github/actions/ade-lint" in (workflows / "ade-lint.yml").read_text()
     action = (ROOT / ".github" / "actions" / "ade-lint" / "action.yml").read_text()
     assert "--skip swift" in action and "--lang" not in action
+
+
+# --- carried 146(e): workflow-command sanitization and symmetric missing-swiftc CI warning ----------
+
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        ("::error::forged", ":?:error::forged"),
+        ("  ::add-mask::secret", "  :?:add-mask::secret"),
+        ("##[error]forged", "#?[error]forged"),
+        ("a.swift:1:1: error: use Foo::bar", "a.swift:1:1: error: use Foo::bar"),
+    ],
+)
+def test_swiftc_workflow_commands_are_neutralized(tmp_path, tools, monkeypatch, capsys, payload, expected):
+    repo = make_repo(tmp_path / "repo", {"a.swift": GOOD})
+    tools.remove("swiftlint")
+    monkeypatch.setenv("FAKE_SWIFTC_OUT", f"a.swift:1:1: error: bad\n{payload}\n")
+    monkeypatch.setenv("FAKE_SWIFTC_RC", "1")
+    assert _lint(["--repo", str(repo)]) == core.FINDINGS
+    lines = capsys.readouterr().err.splitlines()
+    assert expected in lines
+    assert all(not line.lstrip().startswith("::") and "##[" not in line for line in lines)
+
+
+@pytest.mark.parametrize(
+    ("rel", "extra", "expected_prefix"),
+    [
+        ("::error::forged.swift", {}, "./::error::forged.swift:2:18: "),
+        ("  ::error::forged.swift", {}, "./  ::error::forged.swift:2:18: "),
+        ("dir/##[error]x.swift", {}, "dir/#?[error]x.swift:2:18: "),
+        ("a\n::error::forged.swift", {}, "a?::error::forged.swift:2:18: "),
+        ("::error::\n##[warn]x.swift", {}, "./::error::?#?[warn]x.swift:2:18: "),
+        (
+            "a.swift",
+            {"severity": "##[Error]", "reason": "bad ##[warn]\n::error::x", "rule_id": "r##[1]",
+             "line": "2\n::warning::x", "character": "18\n##[z]"},
+            "a.swift:2?::warning::x:18?#?[z]: #?[error]: bad #?[warn]?::error::x (r#?[1])",
+        ),
+    ],
+)
+def test_swiftlint_finding_workflow_commands_are_neutralized(
+    tmp_path, tools, monkeypatch, capsys, rel, extra, expected_prefix,
+):
+    repo = make_repo(tmp_path / "repo", {"a.swift": GOOD})
+    tools.remove("swiftc")
+    monkeypatch.setenv("FAKE_LINT_OUT", _finding(repo, rel, **extra))
+    monkeypatch.setenv("FAKE_SWIFTLINT_RC", "2")
+    assert _lint(["--repo", str(repo)]) == core.FINDINGS
+    lines = capsys.readouterr().out.splitlines()
+    assert len(lines) == 1
+    assert lines[0].startswith(expected_prefix)
+    assert not lines[0].lstrip().startswith("::")
+    assert "##[" not in lines[0]
+
+
+@pytest.mark.parametrize(
+    ("tool", "rc", "err"),
+    [
+        ("swiftc", "2", "::warning::forged\n##[error]boom\n"),
+        ("swiftlint", "1", "::warning::forged\n##[error]boom\n"),
+        ("swiftlint", "0", "warning: 'x' is not a valid rule identifier\n  ::warning::forged\n##[error]boom\n"),
+        ("swiftlint", "0", "error: Could not read contents of 'a.swift'\n::warning::forged\n##[error]boom\n"),
+    ],
+)
+def test_tool_stderr_tails_neutralize_workflow_commands(tmp_path, tools, monkeypatch, capsys, tool, rc, err):
+    repo = make_repo(tmp_path / "repo", {"a.swift": GOOD})
+    other = "swiftlint" if tool == "swiftc" else "swiftc"
+    tools.remove(other)
+    if tool == "swiftc":
+        monkeypatch.setenv("FAKE_SWIFTC_OUT", err)
+        monkeypatch.setenv("FAKE_SWIFTC_RC", rc)
+    else:
+        monkeypatch.setenv("FAKE_LINT_OUT", "[]")
+        monkeypatch.setenv("FAKE_LINT_ERR", err)
+        monkeypatch.setenv("FAKE_SWIFTLINT_RC", rc)
+    assert _lint(["--repo", str(repo)]) == core.FAILED
+    stderr = capsys.readouterr().err
+    assert "#?[error]boom" in stderr
+    assert ":?:warning::forged" in stderr
+    assert all(not line.lstrip().startswith("::") and "##[" not in line for line in stderr.splitlines())
+
+
+@pytest.mark.parametrize("tool", ["swiftc", "swiftlint"])
+def test_tool_probe_stderr_neutralizes_workflow_commands(tmp_path, tools, capsys, tool):
+    repo = make_repo(tmp_path / "repo", {"a.swift": GOOD})
+    other = "swiftlint" if tool == "swiftc" else "swiftc"
+    tools.remove(other)
+    _script(tools.directory / tool, "printf '::warning::forged\\n##[error]probe\\n' >&2\nexit 1\n")
+    assert _lint(["--repo", str(repo)]) == core.NO_TOOL
+    stderr = capsys.readouterr().err
+    assert ":?:warning::forged" in stderr
+    assert "#?[error]probe" in stderr
+    assert all(not line.lstrip().startswith("::") and "##[" not in line for line in stderr.splitlines())
+
+
+@pytest.mark.parametrize(("env", "shown"), [("true", True), ("", False)])
+def test_a_missing_swiftc_is_a_github_warning_only_under_actions(tmp_path, tools, monkeypatch, capsys, env, shown):
+    repo = make_repo(tmp_path / "repo", {"a.swift": GOOD})
+    tools.remove("swiftc")
+    monkeypatch.setenv("GITHUB_ACTIONS", env)
+    assert _lint(["--repo", str(repo)]) == core.CLEAN
+    out = capsys.readouterr().out
+    expected = ("::warning title=ade-lint swift::swiftc is not available on this runner, so only SwiftLint ran "
+                "(Swift syntax check skipped)")
+    assert (expected in out.splitlines()) is shown
+    assert len(tools.runs("swiftlint")) == 1
