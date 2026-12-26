@@ -629,3 +629,446 @@ def test_hook_denies_bash_wrappers_subshells_env_and_allows_owned_child_with_red
         assert _run_hook(hook_env, "Bash", {"command": f"paseo permit allow {B} tool-req-55"}) is None
         assert _run_hook(hook_env, "Bash", {"command": f"paseo permit allow -o json {B} tool-req-55 2>&1"}) is None
         assert _run_hook(hook_env, "Bash", {"command": f"paseo permit allow {B} tool-req-55 > /tmp/out.json"}) is None
+
+
+# --- Hardening regression tests ---------------------------------------------------------------------------------------
+
+def test_loads_strict_json_enforces_size_depth_constants_dupes_and_surrogates(monkeypatch):
+    records = {
+        A: {"Id": A, "Archived": False, "ParentAgentId": None},
+        B: {
+            "Id": B,
+            "Archived": False,
+            "ParentAgentId": A,
+            "PendingPermissions": [{"id": "tool-req-99", "kind": "tool", "tool": "Bash"}],
+        },
+    }
+
+    # Exact UTF-8 1 MiB cap: ASCII over cap and multibyte under char cap but over UTF-8 byte cap.
+    ascii_over = '{"a":"' + ("x" * pguard.MAX_INPUT_JSON_BYTES) + '"}'
+    utf8_over = '{"a":"' + ("\u00e9" * (pguard.MAX_INPUT_JSON_BYTES // 2 + 1)) + '"}'
+    for bad_raw in (ascii_over, utf8_over):
+        with pytest.raises(ValueError):
+            pguard._loads_strict_json(bad_raw)
+        dec = pguard.check_permit_call(
+            B, "tool-req-99", input_json=bad_raw, sender=A, inspect=_make_inspector(records), ls_label=lambda _: [],
+        )
+        assert dec.allowed is False
+        assert "malformed --input" in dec.reason.lower()
+
+    # Non-standard constants, float overflow, huge integer, and duplicate keys (including escaped keys).
+    bad_inputs = [
+        '{"a": NaN}',
+        '{"a": Infinity}',
+        '{"a": -Infinity}',
+        '{"a": 1e999}',
+        '{"a": -1e999}',
+        '{"a": ' + ("9" * (pguard.MAX_JSON_INT_DIGITS + 1)) + '}',
+        '{"answers": {}, "answers": {"q1": "yes"}}',
+        '{"\\u0061nswers": {}, "answers": {"q1": "yes"}}',
+        '{"updatedInput": {}, "updatedInput": {"answers": {"q1": "yes"}}}',
+        '{"a": "\\ud800"}',
+        '{"\\ud800": 1}',
+        '{"a": ["\\udc00"]}',
+        '"\\ud800"',
+        '"\\udc00"',
+        "\ud800",
+        "[" * (pguard.MAX_JSON_DEPTH + 1) + "]" * (pguard.MAX_JSON_DEPTH + 1),
+        '{"a": [' + ",".join(["{}"] * pguard.MAX_WALK_NODES) + "]}",
+    ]
+    for bad_raw in bad_inputs:
+        with pytest.raises(ValueError):
+            pguard._loads_strict_json(bad_raw)
+        dec = pguard.check_permit_call(
+            B, "tool-req-99", input_json=bad_raw, sender=A, inspect=_make_inspector(records), ls_label=lambda _: [],
+        )
+        assert dec.allowed is False, f"expected refusal for input_json={bad_raw[:60]!r}"
+
+    # Non-string input_json fails closed in check_permit_call.
+    dec_nonstr = pguard.check_permit_call(
+        B, "tool-req-99", input_json=123, sender=A, inspect=_make_inspector(records), ls_label=lambda _: [],
+    )
+    assert dec_nonstr.allowed is False
+    assert "malformed --input" in dec_nonstr.reason.lower()
+
+    # Valid boundary depth (64), brackets/escaped quotes inside strings, and valid UTF-16 surrogate pair pass.
+    assert pguard._loads_strict_json("[" * pguard.MAX_JSON_DEPTH + "]" * pguard.MAX_JSON_DEPTH) is not None
+    assert pguard._loads_strict_json('{"a": "' + ("[\\\"" * 40) + '\\\\"}')["a"].endswith("\\")
+    assert pguard._loads_strict_json('"\\ud83d\\ude00"') == "\U0001f600"
+
+    # Decoder RecursionError fails closed cleanly in both helper and check_permit_call.
+    def _boom(*_a, **_kw):
+        raise RecursionError("simulated stack overflow")
+
+    monkeypatch.setattr(pguard.json, "loads", _boom)
+    dec_rec = pguard.check_permit_call(
+        B, "tool-req-99", input_json='{"ok": true}', sender=A, inspect=_make_inspector(records), ls_label=lambda _: [],
+    )
+    assert dec_rec.allowed is False
+    assert "malformed --input" in dec_rec.reason.lower()
+
+
+def test_input_json_cannot_shadow_response_answers_and_non_dict_response_rejected():
+    records = {
+        A: {"Id": A, "Archived": False, "ParentAgentId": None},
+        B: {
+            "Id": B,
+            "Archived": False,
+            "ParentAgentId": A,
+            "PendingPermissions": [{"id": "tool-req-99", "kind": "tool", "tool": "Bash"}],
+        },
+    }
+    dec_shadow = pguard.check_permit_call(
+        B,
+        "tool-req-99",
+        response={"updatedInput": {"answers": {"q1": "yes"}}},
+        input_json="{}",
+        sender=A,
+        inspect=_make_inspector(records),
+        ls_label=lambda _: [],
+    )
+    assert dec_shadow.allowed is False
+    assert "answers" in dec_shadow.reason.lower()
+
+    for bad_resp in ("allow", ["answers"], 42, True):
+        dec_bad = pguard.check_permit_call(
+            B,
+            "tool-req-99",
+            response=bad_resp,
+            sender=A,
+            inspect=_make_inspector(records),
+            ls_label=lambda _: [],
+        )
+        assert dec_bad.allowed is False
+
+
+def test_iterative_walkers_handle_deep_cyclic_dag_and_bad_elicitation_inputs():
+    # Deeply nested response and pending_request fail closed without RecursionError.
+    deep_resp: dict = {"command": "ls"}
+    for _ in range(pguard.MAX_JSON_DEPTH + 10):
+        deep_resp = {"updatedInput": deep_resp}
+    assert "depth" in pguard._dict_has_question_payload(deep_resp).lower()
+    assert pguard.is_elicitation_request("tool-req-1", response=deep_resp)
+
+    deep_pending: dict = {"kind": "tool", "tool": "Bash"}
+    for _ in range(pguard.MAX_JSON_DEPTH + 10):
+        deep_pending = {"request": deep_pending}
+    assert "depth" in pguard._pending_item_is_elicitation(deep_pending).lower()
+    assert pguard.is_elicitation_request("tool-req-1", pending_request=deep_pending)
+
+    # Cyclic dicts fail closed safely.
+    cyc_resp: dict = {}
+    cyc_resp["updatedInput"] = cyc_resp
+    assert "cyclic" in pguard._dict_has_question_payload(cyc_resp).lower()
+
+    cyc_pending: dict = {"kind": "tool"}
+    cyc_pending["request"] = cyc_pending
+    assert "cyclic" in pguard._pending_item_is_elicitation(cyc_pending).lower()
+
+    # Non-cyclic shared diamond is allowed (active-ancestor tracking, not global visited).
+    shared = {"command": "ls"}
+    assert pguard._dict_has_question_payload({"input": shared, "updatedInput": shared}) == ""
+
+    # Exponential DAG hits MAX_WALK_NODES and fails closed.
+    dag: dict = {}
+    for _ in range(15):
+        dag = {"input": dag, "updatedInput": dag}
+    assert "node count" in pguard._dict_has_question_payload(dag).lower()
+
+    # Bad keys, non-dict metadata, conflicting kind/Kind, and non-string metadata fail closed.
+    assert pguard._dict_has_question_payload({"\u200banswers": {"q1": "y"}})
+    assert pguard._dict_has_question_payload({123: "v"})
+    assert pguard._dict_has_question_payload("not-a-dict")
+    assert pguard._pending_item_is_elicitation("not-a-dict")
+    assert pguard._pending_item_is_elicitation({"kind": "tool", "Kind": "plan"})
+    assert pguard._pending_item_is_elicitation({"kind": 123})
+    assert pguard._pending_item_is_elicitation({"kind": "tool", "tool": ["ask_question"]})
+    assert pguard._pending_item_is_elicitation({"kind": "tool", "request": "bad"})
+    assert pguard._pending_item_is_elicitation({"kind": "tool\u200b", "tool": "Bash"})
+
+    # is_elicitation_request rejects non-str, whitespace-only, control/bidi/surrogate/Zl/Zp/homoglyph whitespace.
+    for bad_req in (
+        123,
+        "   ",
+        "req\x00id",
+        "req\x1b[31mid",
+        "req\u202eid",
+        "req\ud800id",
+        "req\u2028id",
+        "req\u2029id",
+        "req\u00a0id",
+        "\u3000",
+        "\u2800",
+        "\u200b",
+        "\ufeffreq",
+    ):
+        assert pguard.is_elicitation_request(bad_req), f"expected fail-closed for {bad_req!r}"
+
+
+def test_parse_permit_argv_and_check_permit_call_input_and_sanitization_guards(monkeypatch):
+    # Non-list, non-str, and NUL-bearing argv fail closed via parse_error.
+    for bad_argv in ("permit allow a b", ["permit", "allow", 123, "r"], ["permit", "allow", "a\x00b", "r"]):
+        cmd = pguard.parse_permit_argv(bad_argv)
+        assert cmd.verb is not None
+        assert cmd.parse_error
+        dec = pguard.check_permit_call(cmd.target, cmd.request_id, sender=A, parse_error=cmd.parse_error)
+        assert dec.allowed is False
+
+    # Unrecognized option with ANSI/bidi/URL secrets is sanitized in parse_error and reason.
+    evil_opt = "--x\x1b]0;pwn\x07\x1b[31m\u202ehttps://user:sec@host.invalid:8443/p?tok=abc#frag"
+    cmd_evil = pguard.parse_permit_argv(["permit", "allow", evil_opt, B, "req-1"])
+    assert "\x1b" not in cmd_evil.parse_error
+    assert "\u202e" not in cmd_evil.parse_error
+    assert "sec@" not in cmd_evil.parse_error
+    assert "tok=abc" not in cmd_evil.parse_error
+    assert "#frag" not in cmd_evil.parse_error
+
+    # Control/bidi/surrogates/non-str in target, request_id, sender, allow_peer_override fail closed cleanly.
+    for bad_id in (123, "a\x00b", "a\x1b[31mb", "a\u202eb", "a\ud800b", "a\u2028b", "a\u2029b", "\u200b", "\u00a0"):
+        assert pguard.check_permit_call(bad_id, "r1", sender=A).allowed is False
+        assert pguard.check_permit_call(B, bad_id, sender=A).allowed is False
+        assert pguard.check_permit_call(B, "r1", sender=bad_id, require_agent_caller=False).allowed is False
+        assert pguard.check_permit_call(B, "r1", sender=A, allow_peer_override=bad_id).allowed is False
+
+    # Sanitization of remote_host, paseo_home, parse_error, and exception messages.
+    dec_host = pguard.check_permit_call(
+        B, "r1", sender=A,
+        remote_host="\x1b]0;t\x07\x1b[31m\u202ehttps://alice:pw@vps.invalid:9000/api?k=s3cr3t#frag",
+    )
+    assert dec_host.allowed is False
+    for leak in ("\x1b", "\u202e", "alice:pw@", "k=s3cr3t", "#frag"):
+        assert leak not in dec_host.reason
+
+    dec_bare_host = pguard.check_permit_call(B, "r1", sender=A, remote_host="alice:pw@vps.invalid?tok=xyz#f")
+    assert dec_bare_host.allowed is False
+    for leak in ("alice:pw@", "tok=xyz", "#f"):
+        assert leak not in dec_bare_host.reason
+
+    dec_home = pguard.check_permit_call(
+        B, "r1", sender=A,
+        paseo_home="\x1b[31m\u202ealt-home\x07 https://u:p@h.invalid/?t=1#f",
+    )
+    assert dec_home.allowed is False
+    for leak in ("\x1b", "\u202e", "\x07", "u:p@", "t=1", "#f"):
+        assert leak not in dec_home.reason
+
+    dec_pe = pguard.check_permit_call(
+        B, "r1", sender=A,
+        parse_error="\x1b[31m\u202ebad https://u:p@h.invalid/?t=1#f",
+    )
+    assert dec_pe.allowed is False
+    for leak in ("\x1b", "\u202e", "u:p@", "t=1", "#f"):
+        assert leak not in dec_pe.reason
+
+    # Catch (OSError, ValueError, TypeError, OverflowError, RecursionError) from inspect and owner_proof.
+    records = {
+        A: {"Id": A, "Archived": False, "ParentAgentId": None},
+        B: {
+            "Id": B,
+            "Archived": False,
+            "ParentAgentId": A,
+            "PendingPermissions": [{"id": "tool-req-99", "kind": "tool", "tool": "Bash"}],
+        },
+    }
+    for exc_cls in (OSError, ValueError, TypeError, OverflowError, RecursionError):
+        def _bad_inspect(_ident, _e=exc_cls):
+            raise _e("\x1b[31mboom https://u:p@h.invalid/?tok=z#f")
+
+        dec_i = pguard.check_permit_call(B, "tool-req-99", sender=A, inspect=_bad_inspect, ls_label=lambda _: [])
+        assert dec_i.allowed is False
+        for leak in ("\x1b", "u:p@", "tok=z", "#f"):
+            assert leak not in dec_i.reason
+
+        def _bad_owner(*_a, _e=exc_cls, **_kw):
+            raise _e("\x1b[31mowner https://u:p@h.invalid/?tok=z#f")
+
+        monkeypatch.setattr(pguard.sg, "owner_proof", _bad_owner)
+        dec_o = pguard.check_permit_call(
+            B, "tool-req-99", sender=A, inspect=_make_inspector(records), ls_label=lambda _: [],
+        )
+        assert dec_o.allowed is False
+        for leak in ("\x1b", "u:p@", "tok=z", "#f"):
+            assert leak not in dec_o.reason
+
+    # Non-list / non-dict PendingPermissions fail closed even when allow_peer_override is set.
+    for bad_pp in (123, "bad", {}, False, ["not-a-dict"]):
+        bad_records = {
+            A: {"Id": A, "Archived": False, "ParentAgentId": None},
+            B: {"Id": B, "Archived": False, "ParentAgentId": A, "PendingPermissions": bad_pp},
+        }
+        dec_pp = pguard.check_permit_call(
+            B, "tool-req-99", sender=A,
+            inspect=_make_inspector(bad_records), ls_label=lambda _: [],
+            allow_peer_override=f"{B}:tool-req-99",
+        )
+        assert dec_pp.allowed is False
+
+
+def test_merge_raw_pending_permissions_and_default_inspect_validation(monkeypatch):
+    # bool / non-dict records, bad Id, and truthy/falsy non-list PendingPermissions raise ValueError.
+    for bad_rec in (True, False, None, 123, "rec", [], {"PendingPermissions": []}):
+        with pytest.raises(ValueError):
+            pguard._merge_raw_pending_permissions(bad_rec, [])
+
+    for bad_pp in (123, "bad", {}, False, 0, True):
+        with pytest.raises(ValueError):
+            pguard._merge_raw_pending_permissions({"Id": B, "PendingPermissions": bad_pp}, [])
+
+    # Control/bidi/surrogate chars in agentId / req id rejected.
+    with pytest.raises(ValueError):
+        pguard._merge_raw_pending_permissions(
+            {"Id": B, "PendingPermissions": []},
+            [{"agentId": B + "\x1b", "request": {"id": "r1", "kind": "tool"}}],
+        )
+    with pytest.raises(ValueError):
+        pguard._merge_raw_pending_permissions(
+            {"Id": B, "PendingPermissions": []},
+            [{"agentId": B, "request": {"id": "r1\u202e", "kind": "tool"}}],
+        )
+
+    # Non-tool kind on existing record is preserved if raw list reports kind="tool".
+    merged = pguard._merge_raw_pending_permissions(
+        {"Id": B, "PendingPermissions": [{"id": "r1", "kind": "plan"}]},
+        [{"agentId": B, "request": {"id": "r1", "kind": "tool"}}],
+    )
+    assert merged["PendingPermissions"][0]["kind"] == "plan"
+
+    # default_inspect_and_ls validates `paseo` binary arg in both cli and daemon modes.
+    for mode in ("cli", "daemon"):
+        monkeypatch.setattr(pguard.sg.paseo_client, "transport_mode", lambda _m=mode, **_kw: _m)
+        for bad_bin in ("", " paseo", "paseo ", "paseo\x00", "paseo\x1b[31m", "paseo\u202e", "paseo\ud800", 123):
+            with pytest.raises(ValueError):
+                pguard.default_inspect_and_ls(paseo=bad_bin, env={})
+
+    # Daemon kind_preserving_inspect rejects bool / non-dict records from base_inspect.
+    monkeypatch.setattr(pguard.sg.paseo_client, "transport_mode", lambda **_kw: "daemon")
+    monkeypatch.setattr(pguard.sg, "paseo_inspect", lambda *_a, **_kw: (lambda _ident: True))
+    monkeypatch.setattr(pguard.sg, "paseo_ls_label", lambda *_a, **_kw: (lambda _lbl: []))
+    inspect_fn, ls_fn = pguard.default_inspect_and_ls(env={"PASEO_AGENT_ID": A})
+    with pytest.raises(ValueError):
+        inspect_fn(B)
+    dec = pguard.check_permit_call(B, "tool-req-1", sender=A, inspect=inspect_fn, ls_label=ls_fn)
+    assert dec.allowed is False
+
+
+def test_duplicate_pending_permission_id_fails_closed():
+    parent = {"Id": A, "Archived": False, "ParentAgentId": None}
+    child = {"Id": B, "Archived": False, "ParentAgentId": A, "PendingPermissions": []}
+    dup_items = [
+        {"agentId": B, "request": {"id": "req-1", "kind": "question", "tool": "AskUserQuestion"}},
+        {"agentId": B, "request": {"id": "req-1", "kind": "tool", "tool": "Bash"}},
+    ]
+    with pytest.raises(ValueError, match="duplicate pending permission id in list_pending_permissions"):
+        pguard._merge_raw_pending_permissions(child, dup_items)
+
+    # Reverse order and id/requestId alias collision also fail closed.
+    with pytest.raises(ValueError, match="duplicate pending permission id in list_pending_permissions"):
+        pguard._merge_raw_pending_permissions(child, list(reversed(dup_items)))
+    with pytest.raises(ValueError, match="duplicate pending permission id in list_pending_permissions"):
+        pguard._merge_raw_pending_permissions(
+            child,
+            [
+                {"agentId": B, "request": {"id": "req-1", "kind": "question", "tool": "AskUserQuestion"}},
+                {"agentId": B, "request": {"requestId": "req-1", "kind": "tool", "tool": "Bash"}},
+            ],
+        )
+
+    # check_permit_call fails closed when inspect uses _merge_raw_pending_permissions on duplicate req_id.
+    def dup_inspect(ident: str) -> dict:
+        if ident == A:
+            return parent
+        return pguard._merge_raw_pending_permissions(child, dup_items)
+
+    dec = pguard.check_permit_call(B, "req-1", sender=A, inspect=dup_inspect, ls_label=lambda _: [])
+    assert dec.allowed is False
+    assert "duplicate pending permission id" in dec.reason.lower()
+
+    # Same request id on a different agentId is ignored and does not collide.
+    merged = pguard._merge_raw_pending_permissions(
+        child,
+        [
+            {"agentId": A, "request": {"id": "req-1", "kind": "question", "tool": "AskUserQuestion"}},
+            {"agentId": B, "request": {"id": "req-1", "kind": "tool", "tool": "Bash"}},
+        ],
+    )
+    assert merged["PendingPermissions"] == [{"id": "req-1", "kind": "tool", "tool": "Bash"}]
+
+
+def test_loads_strict_json_rejects_bool_and_invalid_limit_params():
+    for param in ("max_bytes", "max_depth", "max_nodes"):
+        for bad_val in (True, False, 0, -1, 1.5, "10", None):
+            with pytest.raises(ValueError, match=f"{param} must be a positive int"):
+                pguard._loads_strict_json("{}", **{param: bad_val})
+
+
+def test_sanitize_for_reason_strips_dcs_trailing_paren_and_non_rfc_slash_passwords():
+    assert pguard._sanitize_for_reason("a\x1bP1;2qdata\x1b\\b") == "ab"
+    assert pguard._sanitize_for_reason("a\x1b^priv\x1b\\b") == "ab"
+    assert pguard._sanitize_for_reason("a\x1b_apc\x07b") == "ab"
+    assert pguard._sanitize_for_reason("a\x1bXsos") == "a"
+    assert pguard._sanitize_for_reason("(https://u:pw@ex.com/p?t=1#f)") == "(https://ex.com/p)"
+    assert pguard._sanitize_for_reason("https://u:p/w@ex.com/p?t=1#f") == "https://ex.com/p"
+    assert pguard._sanitize_for_reason("https://u:123/a/b@ex.com/p?t=1#f") == "https://ex.com/p"
+    assert pguard._sanitize_for_reason("https://u:123/@ex.com/p?t=1#f") == "https://ex.com/p"
+    assert pguard._sanitize_for_reason("https://u:123/@localhost/p?t=1#f") == "https://localhost/p"
+    assert pguard._sanitize_for_reason("https://u:123/@127.0.0.1:8080/p?t=1#f") == "https://127.0.0.1:8080/p"
+    assert pguard._sanitize_for_reason("https://u:123/@[::1]:8080/p?t=1#f") == "https://[::1]:8080/p"
+    assert pguard._sanitize_for_reason("https://u:123/a/b@intranet/p?t=1#f") == "https://intranet/p"
+    assert pguard._sanitize_for_reason("https://u:123/w@alice:pw@bad[::1/p?t=1#f") == "https://bad[::1/p"
+    assert pguard._sanitize_for_reason("https://u:p/w@ex.com/@alice/r?t=1#f") == "https://ex.com/@alice/r"
+    assert pguard._sanitize_for_reason("https://host:8080/@alice/r") == "https://host:8080/@alice/r"
+    assert pguard._sanitize_for_reason("https://host:8080/@alice/r?t=1#f") == "https://host:8080/@alice/r"
+    assert (
+        pguard._sanitize_for_reason("https://example.com:8080/@example.org/x?t=1#f")
+        == "https://example.com:8080/@example.org/x"
+    )
+    assert (
+        pguard._sanitize_for_reason("https://api.example.com:8080/users/alice@example.org")
+        == "https://api.example.com:8080/users/alice@example.org"
+    )
+
+
+def test_dict_has_question_payload_descends_into_lists_and_tuples():
+    assert "answers" in pguard._dict_has_question_payload({"updatedInput": [{"answers": {"q": "yes"}}]}).lower()
+    assert "answers" in pguard._dict_has_question_payload({"updatedInput": ({"answers": {"q": "yes"}},)}).lower()
+    assert "selectedactionid" in pguard._dict_has_question_payload({"updatedInput": [[{"selectedActionId": "ok"}]]}).lower()
+    assert (
+        "answers"
+        in pguard._dict_has_question_payload({"updatedInput": [{"updatedInput": [{"answers": {"q": "yes"}}]}]}).lower()
+    )
+    assert pguard._dict_has_question_payload({"updatedInput": [None, "ok", {"command": "ls"}]}) == ""
+
+    shared_list = [{"command": "ls"}]
+    assert pguard._dict_has_question_payload({"input": shared_list, "updatedInput": shared_list}) == ""
+
+    cyc_list: list = []
+    cyc_list.append(cyc_list)
+    assert "cyclic" in pguard._dict_has_question_payload({"updatedInput": cyc_list}).lower()
+
+    deep_list: list = [{"command": "ls"}]
+    for _ in range(pguard.MAX_JSON_DEPTH + 5):
+        deep_list = [deep_list]
+    assert "depth" in pguard._dict_has_question_payload({"updatedInput": deep_list}).lower()
+
+    wide_list = [{}] * (pguard.MAX_WALK_NODES + 1)
+    assert "node count" in pguard._dict_has_question_payload({"updatedInput": wide_list}).lower()
+
+    records = {
+        A: {"Id": A, "Archived": False, "ParentAgentId": None},
+        B: {
+            "Id": B,
+            "Archived": False,
+            "ParentAgentId": A,
+            "PendingPermissions": [{"id": "tool-req-99", "kind": "tool", "tool": "Bash"}],
+        },
+    }
+    dec = pguard.check_permit_call(
+        B,
+        "tool-req-99",
+        response={"updatedInput": [{"answers": {"q": "yes"}}]},
+        sender=A,
+        inspect=_make_inspector(records),
+        ls_label=lambda _: [],
+    )
+    assert dec.allowed is False
+    assert "answers" in dec.reason.lower()
