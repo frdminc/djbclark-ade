@@ -117,3 +117,143 @@ accepted = false
                         capture_output=True, text=True, env=env, cwd=str(REPO))
     assert ls.returncode == 0
     assert {r["pool"] for r in json.loads(ls.stdout)["pools"]} >= {"cursor", "zai"}
+
+
+def test_acceptance_path_blank_falls_back_to_default(monkeypatch):
+    default = REPO / "config" / "pi-pool-acceptance.toml"
+    for raw in ("", "   \t\n  "):
+        monkeypatch.setenv("PI_POOL_ACCEPTANCE", raw)
+        assert pools.acceptance_path() == default
+
+
+def test_acceptance_path_rejects_embedded_nul(monkeypatch):
+    monkeypatch.setattr(pools.os, "environ", {"PI_POOL_ACCEPTANCE": "bad\x00path.toml"})
+    with pytest.raises(ValueError, match="NUL"):
+        pools.acceptance_path()
+
+
+def test_acceptance_path_wraps_expanduser_runtime_error(monkeypatch):
+    monkeypatch.setenv("PI_POOL_ACCEPTANCE", "~/pi-pool-acceptance.toml")
+
+    def boom(self):
+        raise RuntimeError("cannot determine home")
+
+    monkeypatch.setattr(Path, "expanduser", boom)
+    with pytest.raises(ValueError, match="cannot expand PI_POOL_ACCEPTANCE"):
+        pools.acceptance_path()
+
+
+def test_status_rows_coerces_roles_notes_and_non_mapping_rows(monkeypatch):
+    monkeypatch.setattr(pools, "load_acceptance", lambda path=None: {
+        "cursor": "not-a-mapping",
+        "pool-str": {"accepted": True, "accepted_for_roles": "worker", "note": 123},
+        "pool-bytes": {"accepted": True, "accepted_for_roles": b"worker", "note": ["note"]},
+        "pool-bytearray": {"accepted": True, "accepted_for_roles": bytearray(b"worker"), "note": None},
+        "pool-memview": {"accepted": True, "accepted_for_roles": memoryview(b"worker"), "note": True},
+        "pool-mapping": {"accepted": False, "accepted_for_roles": {"worker": False}, "note": "map"},
+        "pool-int": {"accepted": False, "accepted_for_roles": 42, "note": "ok"},
+        "pool-mixed": {
+            "accepted": False,
+            "accepted_for_roles": ["  research  ", "", "   ", 99, None, b"skip", "code"],
+            "note": "mixed note",
+        },
+    })
+    assert pools._coerce_roles({"worker": False}) == []
+    by_pool = {row["pool"]: row for row in pools.status_rows()}
+    assert by_pool["cursor"] == {
+        "pool": "cursor",
+        "accepted": False,
+        "accepted_for_roles": [],
+        "in_routing_pi": True,
+        "note": "",
+        "blocks_auto": True,
+    }
+    assert by_pool["pool-str"]["accepted_for_roles"] == [] and by_pool["pool-str"]["note"] == ""
+    assert by_pool["pool-bytes"]["accepted_for_roles"] == [] and by_pool["pool-bytes"]["note"] == ""
+    assert by_pool["pool-bytearray"]["accepted_for_roles"] == [] and by_pool["pool-bytearray"]["note"] == ""
+    assert by_pool["pool-memview"]["accepted_for_roles"] == [] and by_pool["pool-memview"]["note"] == ""
+    assert by_pool["pool-mapping"]["accepted_for_roles"] == [] and by_pool["pool-mapping"]["note"] == "map"
+    assert by_pool["pool-int"]["accepted_for_roles"] == [] and by_pool["pool-int"]["note"] == "ok"
+    assert by_pool["pool-mixed"]["accepted_for_roles"] == ["research", "code"]
+    assert by_pool["pool-mixed"]["note"] == "mixed note"
+
+
+def test_status_rows_rejects_non_mapping_and_non_string_keys(monkeypatch):
+    monkeypatch.setattr(pools, "load_acceptance", lambda path=None: ["not", "a", "mapping"])
+    with pytest.raises(ValueError, match="mapping"):
+        pools.status_rows()
+
+    monkeypatch.setattr(pools, "load_acceptance", lambda path=None: {123: {"accepted": True}})
+    with pytest.raises(ValueError, match="strings"):
+        pools.status_rows()
+
+
+def test_cli_sanitizes_control_chars_in_non_json_ls_and_check(monkeypatch, capsys):
+    dirty_path = Path("config/bad\x1b[31m\npath\x07.toml")
+    monkeypatch.setattr(pools, "acceptance_path", lambda: dirty_path)
+    monkeypatch.setattr(pools, "status_rows", lambda path=None: [{
+        "pool": "alpha\x1b[31m\npool",
+        "accepted": False,
+        "accepted_for_roles": ["role\x07\none", "\n\x7f"],
+        "in_routing_pi": True,
+        "note": "line1\r\nline2\x1b[0m",
+        "blocks_auto": True,
+    }])
+
+    assert pools.main(["ls"]) == 0
+    ls_out, ls_err = capsys.readouterr()
+    assert ls_err == ""
+    assert all(ch not in ls_out for ch in ("\x1b", "\x07", "\r", "\x7f"))
+    assert ls_out.splitlines() == [
+        "# config/bad [31m path .toml",
+        "alpha [31m pool: UNACCEPTED (roles: role one) [routing-pi] — line1 line2 [0m",
+    ]
+
+    monkeypatch.setattr(
+        pools,
+        "check_auto",
+        lambda path=None: (
+            2,
+            [{"pool": "alpha\x1b[31m\npool", "blocks_auto": True}],
+            ["alpha\x1b[31m\npool"],
+        ),
+    )
+    assert pools.main(["check"]) == 2
+    chk_out, chk_err = capsys.readouterr()
+    assert chk_out == ""
+    assert all(ch not in chk_err for ch in ("\x1b", "\x07", "\r", "\x7f"))
+    assert chk_err.splitlines() == [
+        "ade-pi-pools: automatic routing blocked until the operator flips "
+        "accepted=true for: alpha [31m pool "
+        "(edit config/bad [31m path .toml; docs/pi-defaults.md)",
+        "  alpha [31m pool: accepted=false or missing",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("exc", "expected_text"),
+    [
+        (TypeError("bad\x1b[31m\ntype\x07"), "bad [31m type"),
+        (RecursionError("deep\r\nstack\x7f"), "deep stack"),
+    ],
+)
+def test_cli_handles_type_and_recursion_errors(monkeypatch, capsys, exc, expected_text):
+    def boom(path=None):
+        raise exc
+
+    monkeypatch.setattr(pools, "status_rows", boom)
+    assert pools.main(["ls"]) == 1
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert all(ch not in err for ch in ("\x1b", "\x07", "\r", "\x7f"))
+    assert err.splitlines() == [f"ade-pi-pools: {expected_text}"]
+
+
+def test_cli_handles_keyboard_interrupt(monkeypatch, capsys):
+    def interrupt(path=None):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(pools, "status_rows", interrupt)
+    assert pools.main(["ls"]) == 130
+    out, err = capsys.readouterr()
+    assert out == "" and err == ""

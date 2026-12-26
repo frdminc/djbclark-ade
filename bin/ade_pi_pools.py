@@ -19,6 +19,7 @@ import json
 import os
 import sys
 import tomllib
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -28,7 +29,33 @@ REPO = Path(__file__).resolve().parent.parent
 
 
 def acceptance_path() -> Path:
-    return Path(os.environ.get("PI_POOL_ACCEPTANCE") or REPO / "config" / "pi-pool-acceptance.toml")
+    raw = os.environ.get("PI_POOL_ACCEPTANCE")
+    if raw is None or not raw.strip():
+        return REPO / "config" / "pi-pool-acceptance.toml"
+    if "\x00" in raw:
+        raise ValueError("PI_POOL_ACCEPTANCE contains a NUL byte")
+    try:
+        return Path(raw.strip()).expanduser()
+    except RuntimeError as exc:
+        raise ValueError(f"cannot expand PI_POOL_ACCEPTANCE: {exc}") from exc
+
+
+def _coerce_roles(raw: object) -> list[str]:
+    if raw is None or isinstance(raw, (str, bytes, bytearray, memoryview, Mapping)) or not isinstance(raw, Iterable):
+        return []
+    out: list[str] = []
+    for item in raw:
+        if isinstance(item, str):
+            stripped = item.strip()
+            if stripped:
+                out.append(stripped)
+    return out
+
+
+def _clean_text(value: object) -> str:
+    s = value if isinstance(value, str) else str(value)
+    cleaned = "".join(" " if ord(c) < 32 or ord(c) == 127 else c for c in s)
+    return " ".join(cleaned.split())
 
 
 def load_acceptance(path: Path | None = None) -> dict[str, dict[str, Any]]:
@@ -51,20 +78,27 @@ def unaccepted_auto_services(path: Path | None = None, *, role: str | None = Non
 def status_rows(path: Path | None = None) -> list[dict[str, Any]]:
     """One row per acceptance-file pool and every routing Pi service not listed there."""
     rows = load_acceptance(path)
+    if not isinstance(rows, Mapping):
+        raise ValueError("acceptance data must be a mapping")
+    if any(not isinstance(k, str) for k in rows):
+        raise ValueError("acceptance pool keys must be strings")
     pi = set(routing_pi_services())
     names = sorted(set(rows) | pi)
     out = []
     for name in names:
-        row = rows.get(name)
+        raw_row = rows.get(name)
+        row = raw_row if isinstance(raw_row, Mapping) else {}
         in_routing = name in pi
-        accepted = bool(row and row.get("accepted") is True)
-        roles = list((row or {}).get("accepted_for_roles") or [])
+        accepted = bool(row.get("accepted") is True)
+        roles = _coerce_roles(row.get("accepted_for_roles"))
+        raw_note = row.get("note")
+        note = raw_note if isinstance(raw_note, str) else ""
         out.append({
             "pool": name,
             "accepted": accepted,
             "accepted_for_roles": roles,
             "in_routing_pi": in_routing,
-            "note": (row or {}).get("note", ""),
+            "note": note,
             "blocks_auto": in_routing and not accepted,
         })
     return out
@@ -98,13 +132,15 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps({"schema_version": 1, "path": str(acceptance_path()),
                                   "pools": rows}, allow_nan=False))
             else:
-                print(f"# {acceptance_path()}")
+                print(f"# {_clean_text(str(acceptance_path()))}")
                 for r in rows:
                     flag = "accepted" if r["accepted"] else "UNACCEPTED"
-                    roles_txt = f" (roles: {', '.join(r['accepted_for_roles'])})" if r.get("accepted_for_roles") else ""
+                    cleaned_roles = [c for role in (r.get("accepted_for_roles") or ()) if (c := _clean_text(role))]
+                    roles_txt = f" (roles: {', '.join(cleaned_roles)})" if cleaned_roles else ""
                     route = "routing-pi" if r["in_routing_pi"] else "checklist"
-                    note = f" — {r['note']}" if r["note"] else ""
-                    print(f"{r['pool']}: {flag}{roles_txt} [{route}]{note}")
+                    cleaned_note = _clean_text(r["note"]) if r["note"] else ""
+                    note = f" — {cleaned_note}" if cleaned_note else ""
+                    print(f"{_clean_text(r['pool'])}: {flag}{roles_txt} [{route}]{note}")
             return 0
         code, rows, blocking = check_auto()
         if a.json:
@@ -116,14 +152,16 @@ def main(argv: list[str] | None = None) -> int:
                 print("ade-pi-pools: every routing Pi service is accepted for automatic routing")
             else:
                 print("ade-pi-pools: automatic routing blocked until the operator flips "
-                      f"accepted=true for: {', '.join(blocking)} "
-                      f"(edit {acceptance_path()}; docs/pi-defaults.md)", file=sys.stderr)
+                      f"accepted=true for: {', '.join(_clean_text(b) for b in blocking)} "
+                      f"(edit {_clean_text(str(acceptance_path()))}; docs/pi-defaults.md)", file=sys.stderr)
                 for r in rows:
                     if r["blocks_auto"]:
-                        print(f"  {r['pool']}: accepted=false or missing", file=sys.stderr)
+                        print(f"  {_clean_text(r['pool'])}: accepted=false or missing", file=sys.stderr)
         return code
-    except (OSError, ValueError, UnicodeDecodeError, tomllib.TOMLDecodeError) as e:
-        print(f"ade-pi-pools: {e}", file=sys.stderr)
+    except KeyboardInterrupt:
+        return 130
+    except (OSError, ValueError, TypeError, RecursionError, UnicodeDecodeError, tomllib.TOMLDecodeError) as e:
+        print(f"ade-pi-pools: {_clean_text(e)}", file=sys.stderr)
         return 1
 
 
