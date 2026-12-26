@@ -908,3 +908,722 @@ def test_memory_placement(case: str, target: str, reason: str) -> None:
         assert "os_mismatch:linux!=macos" in placement.host_candidates_rejected["vps-hub"]
     if case == "frontier":
         assert placement.selected_model == "winner"
+
+
+def test_load_json_safe_nofollow_bounds_and_strict_parser(tmp_path: Path, monkeypatch) -> None:
+    import errno
+    import os
+
+    valid = tmp_path / "ok.json"
+    valid.write_text('{"emoji": "\\ud83d\\ude00", "n": 42}', encoding="utf-8")
+    assert afr._load_json_safe(valid) == {"emoji": "\U0001f600", "n": 42}
+
+    # Symlinked leaf and symlinked parent directory are rejected.
+    sym_leaf = tmp_path / "sym.json"
+    sym_leaf.symlink_to(valid)
+    assert afr._load_json_safe(sym_leaf) is None
+
+    real_dir = tmp_path / "real_dir"
+    real_dir.mkdir()
+    inner = real_dir / "inner.json"
+    inner.write_text('{"ok": true}', encoding="utf-8")
+    link_dir = tmp_path / "link_dir"
+    link_dir.symlink_to(real_dir, target_is_directory=True)
+    assert afr._load_json_safe(link_dir / "inner.json") is None
+
+    # Non-regular files (directory and FIFO) are rejected.
+    assert afr._load_json_safe(real_dir) is None
+    if hasattr(os, "mkfifo"):
+        fifo = tmp_path / "pipe.json"
+        os.mkfifo(fifo)
+        assert afr._load_json_safe(fifo) is None
+
+    # Oversized JSON payload is rejected.
+    big = tmp_path / "big.json"
+    big.write_bytes(b'"' + b"a" * (afr._MAX_JSON_BYTES + 1) + b'"')
+    assert afr._load_json_safe(big) is None
+
+    # Strict parser rejects non-finite constants, overflow floats, dup keys, huge ints, surrogates, and depth.
+    bad_payloads = [
+        '{"a": NaN}',
+        '{"a": Infinity}',
+        '{"a": -Infinity}',
+        '{"a": 1e500}',
+        '{"a": 1, "a": 2}',
+        '{"a": ' + ("9" * 4500) + "}",
+        '{"a": "\\ud800"}',
+        '{"\\udc00": 1}',
+        ("[" * (afr._MAX_STRUCT_DEPTH + 1)) + ("]" * (afr._MAX_STRUCT_DEPTH + 1)),
+    ]
+    for idx, payload in enumerate(bad_payloads):
+        p = tmp_path / f"bad_{idx}.json"
+        p.write_text(payload, encoding="utf-8")
+        assert afr._load_json_safe(p) is None, payload
+
+    # Raw invalid UTF-8 / CESU-8 surrogate bytes are rejected.
+    cesu = tmp_path / "cesu.json"
+    cesu.write_bytes(b'{"a": "\xed\xa0\x80"}')
+    assert afr._load_json_safe(cesu) is None
+
+    # Raw lone surrogate in str input to _loads_strict_json is rejected.
+    with pytest.raises(ValueError):
+        afr._loads_strict_json('{"a": "\ud800"}')
+
+    # Path traversal, NUL, and lone surrogate paths are rejected.
+    assert afr._load_json_safe(tmp_path / "real_dir" / ".." / "ok.json") is None
+    assert afr._load_json_safe(Path(str(valid) + "\x00")) is None
+    assert afr._load_json_safe(Path(str(valid) + "\ud800")) is None
+
+    # Node limit is enforced.
+    with monkeypatch.context() as mp:
+        mp.setattr(afr, "_MAX_STRUCT_NODES", 3)
+        many = tmp_path / "many.json"
+        many.write_text('{"a": 1, "b": 2, "c": 3}', encoding="utf-8")
+        assert afr._load_json_safe(many) is None
+
+    # RecursionError from json.loads returns None cleanly.
+    def _boom(*_a, **_kw):
+        raise RecursionError("deep")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(afr.json, "loads", _boom)
+        assert afr._load_json_safe(valid) is None
+
+    # Guarded close swallows OSError without masking parsed data.
+    real_close = os.close
+
+    def _close_then_raise(fd: int) -> None:
+        real_close(fd)
+        raise OSError(errno.EBADF, "bad fd")
+
+    monkeypatch.setattr(afr.os, "close", _close_then_raise)
+    assert afr._load_json_safe(valid) == {"emoji": "\U0001f600", "n": 42}
+
+
+def test_read_regular_bytes_darwin_root_symlink_exception(monkeypatch) -> None:
+    import errno
+    import os
+    import stat
+    import types
+
+    monkeypatch.setattr(afr.sys, "platform", "darwin")
+    closed: list[int] = []
+    read_done = {"done": False}
+
+    def _run_case(
+        *,
+        link_uid: int,
+        target: str,
+        priv_uid: int = 0,
+        fstat_err_fd: int | None = None,
+        non_dir_fd: int | None = None,
+    ) -> bytes | None:
+        read_done["done"] = False
+        closed.clear()
+
+        def fake_open(name: str, _flags: int, dir_fd: int | None = None) -> int:
+            if name == "/" and dir_fd is None:
+                return 10
+            if name == "var" and dir_fd == 10:
+                raise OSError(errno.ELOOP, "symlink")
+            if name == "private" and dir_fd == 10:
+                return 11
+            if name == "var" and dir_fd == 11:
+                return 12
+            if name == "f.json" and dir_fd == 12:
+                return 13
+            raise AssertionError((name, dir_fd))
+
+        def fake_lstat(name: str, dir_fd: int | None = None):
+            assert (name, dir_fd) == ("var", 10)
+            return types.SimpleNamespace(st_mode=stat.S_IFLNK | 0o777, st_uid=link_uid)
+
+        def fake_readlink(name: str, dir_fd: int | None = None) -> str:
+            assert (name, dir_fd) == ("var", 10)
+            return target
+
+        real_fstat = os.fstat
+        real_close = os.close
+
+        def fake_fstat(fd: int):
+            if fstat_err_fd is not None and fd == fstat_err_fd:
+                raise OSError(errno.EIO, "fstat failed")
+            if fd in (11, 12):
+                mode = (stat.S_IFREG | 0o644) if fd == non_dir_fd else (stat.S_IFDIR | 0o755)
+                return types.SimpleNamespace(st_mode=mode, st_uid=priv_uid)
+            if fd == 13:
+                return types.SimpleNamespace(st_mode=stat.S_IFREG | 0o644, st_size=2)
+            return real_fstat(fd)
+
+        def fake_close(fd: int) -> None:
+            if fd in (10, 11, 12, 13):
+                closed.append(fd)
+            else:
+                real_close(fd)
+
+        def fake_read(fd: int, _n: int) -> bytes:
+            assert fd == 13
+            if read_done["done"]:
+                return b""
+            read_done["done"] = True
+            return b"{}"
+
+        with monkeypatch.context() as mp:
+            mp.setattr(os, "open", fake_open)
+            mp.setattr(os, "lstat", fake_lstat)
+            mp.setattr(os, "readlink", fake_readlink)
+            mp.setattr(os, "fstat", fake_fstat)
+            mp.setattr(os, "read", fake_read)
+            mp.setattr(os, "close", fake_close)
+            return afr._read_regular_bytes_nofollow("/var/f.json", 1024)
+
+    assert _run_case(link_uid=0, target="private/var") == b"{}"
+    assert set(closed) == {10, 11, 12, 13}
+    assert _run_case(link_uid=0, target="/private/var") == b"{}"
+    assert _run_case(link_uid=501, target="private/var") is None
+    assert _run_case(link_uid=0, target="other/var") is None
+    assert _run_case(link_uid=0, target="private/var", priv_uid=501) is None
+    assert _run_case(link_uid=0, target="private/var", fstat_err_fd=12) is None
+    assert set(closed) == {10, 11, 12}
+    assert _run_case(link_uid=0, target="private/var", non_dir_fd=11) is None
+    assert set(closed) == {10, 11}
+    assert _run_case(link_uid=0, target="private/var", non_dir_fd=12) is None
+    assert set(closed) == {10, 11, 12}
+
+
+def test_load_toml_safe_nofollow_bounds_and_strict_validation(tmp_path: Path, monkeypatch) -> None:
+    if afr.tomllib is None:
+        pytest.skip("tomllib unavailable")
+
+    valid = tmp_path / "ok.toml"
+    valid.write_text('[fleet]\nenabled = true\n', encoding="utf-8")
+    assert afr._load_toml_safe(valid) == {"fleet": {"enabled": True}}
+
+    sym_leaf = tmp_path / "sym.toml"
+    sym_leaf.symlink_to(valid)
+    assert afr._load_toml_safe(sym_leaf) is None
+
+    big = tmp_path / "big.toml"
+    big.write_bytes(b'x = "' + b"a" * (afr._MAX_TOML_BYTES + 1) + b'"\n')
+    assert afr._load_toml_safe(big) is None
+
+    bad_tomls = [
+        "x = nan\n",
+        "x = inf\n",
+        "x = -inf\n",
+        "x = 1e500\n",
+        "x = 1\nx = 2\n",
+        "x = " + ("9" * 4500) + "\n",
+        "x = " + ("[" * (afr._MAX_STRUCT_DEPTH + 1)) + ("]" * (afr._MAX_STRUCT_DEPTH + 1)) + "\n",
+        "not = [valid\n",
+    ]
+    for idx, payload in enumerate(bad_tomls):
+        p = tmp_path / f"bad_{idx}.toml"
+        p.write_text(payload, encoding="utf-8")
+        assert afr._load_toml_safe(p) is None, payload
+
+    bad_utf8 = tmp_path / "bad_utf8.toml"
+    bad_utf8.write_bytes(b"x = '\xff'\n")
+    assert afr._load_toml_safe(bad_utf8) is None
+
+    def _boom(_text: str):
+        raise RecursionError("toml deep")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(afr.tomllib, "loads", _boom)
+        assert afr._load_toml_safe(valid) is None
+
+    monkeypatch.setattr(afr, "tomllib", None)
+    assert afr._load_toml_safe(valid) is None
+
+
+def test_home_and_user_path_validation_fail_closed(tmp_path: Path, monkeypatch) -> None:
+    fake_home = tmp_path / "home"
+    coord_state = fake_home / "coord_state"
+    coord_state.mkdir(parents=True)
+    cfg = fake_home / "coord.json"
+    cfg.write_text(json.dumps({"state_dir": str(coord_state)}), encoding="utf-8")
+    marker_dir = fake_home / ".local" / "state" / "ade-coord"
+    marker_dir.mkdir(parents=True)
+    marker = marker_dir / "enrollment.json"
+    marker.write_text(json.dumps({"config": "~/coord.json"}), encoding="utf-8")
+
+    # Valid HOME and ~/ expansion succeed.
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.delenv("ADE_COORD_CONFIG", raising=False)
+    monkeypatch.delenv("ADE_COORD_ENROLLMENT_MARKER", raising=False)
+    assert afr._discover_coord_state_dir() == coord_state
+
+    # Unset HOME falls back to validated Path.home().
+    monkeypatch.delenv("HOME", raising=False)
+    monkeypatch.setattr(afr.Path, "home", classmethod(lambda cls: fake_home))
+    assert afr._discover_coord_state_dir() == coord_state
+
+    # Present-invalid HOME values fail closed without falling back to Path.home().
+    bad_homes = [
+        "",
+        "   ",
+        f" {fake_home} ",
+        "relative/dir",
+        str(fake_home / "a" / ".." / "b"),
+        "~/sub",
+        f"{fake_home}\x00",
+        f"{fake_home}\u202e",
+        f"{fake_home}\ud800",
+        f"{fake_home}\u2028",
+        f"{fake_home}\u2029",
+    ]
+    for bad_home in bad_homes:
+        with monkeypatch.context() as mp:
+            mp.setattr(afr.os, "environ", {"HOME": bad_home})
+            assert afr._validated_home_dir() is None, repr(bad_home)
+            assert afr._discover_coord_state_dir() is None, repr(bad_home)
+
+    # Restore valid HOME and verify strict user path rejection across env vars and config payloads.
+    monkeypatch.setenv("HOME", str(fake_home))
+    bad_paths = [
+        "~other/coord.json",
+        "~//coord.json",
+        "~/\\coord.json",
+        "~/",
+        "../coord.json",
+        str(fake_home / "a" / ".." / "coord.json"),
+        f" {cfg}",
+        f"{cfg} ",
+        f"{cfg}\n",
+        f"{cfg}\x00",
+        f"{cfg}\x1b",
+        f"{cfg}\u202e",
+        f"{cfg}\ud800",
+        f"{cfg}\u2028",
+        f"{cfg}\u2029",
+    ]
+    for bad_path in bad_paths:
+        assert afr._validate_user_path(bad_path) is None, repr(bad_path)
+        with monkeypatch.context() as mp:
+            mp.setattr(afr.os, "environ", {"HOME": str(fake_home), "ADE_COORD_CONFIG": bad_path})
+            assert afr._discover_coord_state_dir() is None, repr(bad_path)
+
+    # Invalid ADE_FLEET_OVERLAY does not fall back to default overlay under HOME.
+    overlay_dir = fake_home / ".config" / "djbclark-ade"
+    overlay_dir.mkdir(parents=True)
+    (overlay_dir / "fleet.toml").write_text(
+        '[fleet]\nenabled = false\n[[fleet.host]]\nname = "fallback-host"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("ADE_COORD_CONFIG", raising=False)
+    monkeypatch.setenv("ADE_FLEET_OVERLAY", " " + str(cfg))
+    monkeypatch.setenv("ADE_FLEET_STATE_DIR", "../bad")
+    snap = afr.load_fleet_snapshot(
+        coord_state_dir=coord_state,
+        local_beacon_path=tmp_path / "missing.json",
+    )
+    assert "fallback-host" not in snap["hosts"]
+
+
+def test_read_online_server_ids_hardened(monkeypatch) -> None:
+    import subprocess
+    import types
+
+    called: list[tuple[Any, dict[str, Any]]] = []
+
+    def fake_run(cmd, **kwargs):
+        called.append((cmd, kwargs))
+        return types.SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps([
+                {"status": "online", "serverId": "srv_ok"},
+                {"status": "online", "serverId": "srv\x00bad"},
+                {"status": "online", "serverId": ""},
+                {"status": "offline", "serverId": "srv_off"},
+            ]),
+        )
+
+    monkeypatch.setattr(afr.subprocess, "run", fake_run)
+    bad_clis: list[Any] = ["", "   ", "--evil", "-x", "paseo ", "paseo\x00", "paseo\u202e", "paseo\ud800", 123]
+    for bad_cli in bad_clis:
+        assert afr.read_online_server_ids(bad_cli) is None
+    assert called == []
+
+    for bad_timeout in (0, -1.0, float("nan"), float("inf"), True):
+        monkeypatch.setattr(afr, "_PASEO_TIMEOUT_S", bad_timeout)
+        assert afr.read_online_server_ids("paseo") is None
+    monkeypatch.setattr(afr, "_PASEO_TIMEOUT_S", 3.0)
+
+    res = afr.read_online_server_ids("paseo")
+    assert res == {"srv_ok"}
+    assert called[0][1]["stdin"] is subprocess.DEVNULL
+    assert called[0][1]["encoding"] == "utf-8"
+    assert called[0][1]["errors"] == "replace"
+    assert called[0][1]["check"] is False
+    assert called[0][1]["timeout"] == 3.0
+
+    # Bad returncodes, oversized/invalid JSON, and subprocess exceptions fail closed.
+    bad_results = [
+        types.SimpleNamespace(returncode=True, stdout="[]"),
+        types.SimpleNamespace(returncode=1, stdout="[]"),
+        types.SimpleNamespace(returncode=0, stdout=None),
+        types.SimpleNamespace(returncode=0, stdout=" " * (afr._MAX_SUBPROCESS_STDOUT_BYTES + 1)),
+        types.SimpleNamespace(returncode=0, stdout='{"not": "list"}'),
+        types.SimpleNamespace(returncode=0, stdout='[{"status": "online", "serverId": "a", "serverId": "b"}]'),
+        types.SimpleNamespace(returncode=0, stdout='[{"status": "online", "serverId": "\\ud800"}]'),
+        types.SimpleNamespace(returncode=0, stdout="[" + ("9" * 4500) + "]"),
+    ]
+    for fake_res in bad_results:
+        monkeypatch.setattr(afr.subprocess, "run", lambda *_a, _r=fake_res, **_kw: _r)
+        assert afr.read_online_server_ids("paseo") is None
+
+    for exc in (OSError("no binary"), subprocess.TimeoutExpired("paseo", 3.0), ValueError("bad")):
+        monkeypatch.setattr(afr.subprocess, "run", lambda *_a, _e=exc, **_kw: (_ for _ in ()).throw(_e))
+        assert afr.read_online_server_ids("paseo") is None
+
+
+def test_numeric_beacon_memory_and_score_guards() -> None:
+    import math
+
+    huge = "9" * 4500
+    for bad_val in (True, False, None, float("nan"), float("inf"), float("-inf"), "NaN", "Infinity", "1e500", huge, "1" * 101, "1\x00", 10**400):
+        assert afr._safe_float(bad_val) is None, repr(bad_val)
+        assert afr._safe_int(bad_val) is None, repr(bad_val)
+
+    # _beacon_age_ok rejects invalid bounds, non-dict beacon, and non-finite age.
+    b = {"ts_epoch": 100.0}
+    bad_beacon: Any = "bad"
+    bool_stale: Any = True
+    assert afr._beacon_age_ok(bad_beacon, 100.0, 90.0, 10.0)[0] is False
+    assert afr._beacon_age_ok(b, float("nan"), 90.0, 10.0)[0] is False
+    assert afr._beacon_age_ok(b, 100.0, 0.0, 10.0)[0] is False
+    assert afr._beacon_age_ok(b, 100.0, -5.0, 10.0)[0] is False
+    assert afr._beacon_age_ok(b, 100.0, bool_stale, 10.0)[0] is False
+    assert afr._beacon_age_ok(b, 100.0, 90.0, -1.0)[0] is False
+    assert afr._beacon_age_ok({"ts_epoch": -1e308}, 1e308, 90.0, 10.0)[0] is False
+
+    # _effective_memory_mb clamps negative values and rejects non-finite/invalid cap_gb.
+    eff_a, eff_t = afr._effective_memory_mb({"mem_avail_mb": -50, "mem_total_mb": -10}, float("nan"))
+    assert eff_a == 0.0
+    assert eff_t >= 1024.0
+
+    # _capacity_score handles bool/negative/huge-digit fields and bare string required_caps.
+    bad_extra: Any = True
+    bad_caps: Any = "xcode"
+    score = afr._capacity_score(
+        {
+            "max_agents": True,
+            "running_agents": -50,
+            "reserved_agents": huge,
+            "load1_per_core": -3.0,
+            "mem_avail_mb": 4096,
+            "compressor_churn_pages_s": -100,
+        },
+        {"memory_cap_gb": -8, "max_agents_headless": False},
+        extra_reserved=bad_extra,
+        required_caps=bad_caps,
+    )
+    assert math.isfinite(score)
+
+    # _unwrap_interactive rejects bool seq and huge-digit nats_seq.
+    assert afr._unwrap_interactive({"seq": 5, "record": {"interactive_host": "mac", "nats_seq": True}}) is None
+    assert afr._unwrap_interactive({"seq": 5, "record": {"interactive_host": "mac", "nats_seq": huge}}) is None
+
+
+def test_host_dispatch_filter_select_and_repo_constraint_guards(tmp_path: Path) -> None:
+    cmd = "ade-worker-run --lead L --slice s -- paseo run --agent codex"
+    bad_hosts: list[Any] = [
+        "--evil",
+        "-h",
+        "bad host",
+        "host;id",
+        "host$(id)",
+        "host|cat",
+        "host\x00",
+        "host\x1b",
+        "host\u202e",
+        "host\ud800",
+        "host\u2028",
+        "host\u2029",
+        123,
+    ]
+    for bad_host in bad_hosts:
+        with pytest.raises(ValueError, match="invalid target_host"):
+            afr.inject_target_host_flag(cmd, bad_host)
+    # Invalid target_host is rejected even when --target-host already appears in dispatch.
+    with pytest.raises(ValueError, match="invalid target_host"):
+        afr.inject_target_host_flag("ade-worker-run --target-host ok -- paseo", "--evil")
+    assert afr.inject_target_host_flag(None, "vps-hub") is None
+    assert afr.inject_target_host_flag("", "vps-hub") == ""
+    assert afr.inject_target_host_flag(cmd, "") == cmd
+    bad_dispatch: Any = 123
+    assert afr.inject_target_host_flag(bad_dispatch, "vps-hub") is None
+    assert afr.inject_target_host_flag(cmd + "\x00", "vps-hub") is None
+
+    now_ts = 1_700_000_000.0
+    snap = _make_snapshot(now_ts=now_ts)
+    snap["beacons"]["vps-hub"]["refused_reasons"] = "load"
+    snap["beacons"]["vps-hub"]["admit_workers_ok"] = False
+
+    elig, rej = afr.filter_candidate_hosts(snap, caller_host="--bad", now_ts=now_ts)
+    assert elig == [] and rej["<invalid>"] == ["invalid_caller_host"]
+
+    elig2, rej2 = afr.filter_candidate_hosts(snap, caller_host="bigmac", requested_host="bad;host", now_ts=now_ts)
+    assert elig2 == [] and rej2["bad;host"] == ["invalid_requested_host"]
+
+    elig3, rej3 = afr.filter_candidate_hosts(snap, caller_host="bigmac", now_ts=float("nan"))
+    assert elig3 == [] and rej3["<clock>"] == ["invalid_now_ts"]
+
+    bad_caps: Any = "xcode"
+    bad_online: Any = "srv_vps"
+    bad_extra_map: Any = {"vps-hub": "9" * 4500}
+    elig4, rej4 = afr.filter_candidate_hosts(
+        snap,
+        caller_host="bigmac",
+        required_caps=bad_caps,
+        online_server_ids=bad_online,
+        extra_reserved_by_host=bad_extra_map,
+        now_ts=now_ts,
+    )
+    assert elig4 == []
+    assert "admit_workers_refused:load" in rej4["vps-hub"]
+    assert "invalid_required_cap" in rej4["vps-hub"]
+    assert "peer_status_unknown" in rej4["vps-hub"]
+
+    # select_host_for_slice guards invalid caller_host, requested_host, ranked_candidates, and mem=heavy None bounds.
+    hp_bad_caller = afr.select_host_for_slice(
+        kind="code", ranked_candidates=[], snapshot=snap, caller_host="bad;caller", now_ts=now_ts
+    )
+    assert hp_bad_caller.deferred is True and hp_bad_caller.host_reason == "invalid_caller_host"
+
+    hp_bad_req = afr.select_host_for_slice(
+        kind="code", ranked_candidates=[], snapshot=snap, caller_host="bigmac", requested_host="--evil", now_ts=now_ts
+    )
+    assert hp_bad_req.host_reason == "invalid_requested_host"
+
+    snap_heavy = _make_snapshot(now_ts=now_ts)
+    snap_heavy["settings"]["max_host_rank_tradeoff"] = True
+    bad_cands: Any = [
+        None,
+        {"service": "codex", "provider": "codex", "model": "gpt", "rank": "bad"},
+        {"service": "claude", "provider": "claude", "model": "sonnet", "rank": True},
+    ]
+    hp_heavy = afr.select_host_for_slice(
+        kind="code",
+        mem="heavy",
+        ranked_candidates=bad_cands,
+        snapshot=snap_heavy,
+        caller_host="bigmac",
+        caller_os="macos",
+        online_server_ids={"srv_mac", "srv_vps"},
+        now_ts=now_ts,
+    )
+    assert hp_heavy.target_host in ("vps-hub", "mac", "bigmac")
+
+    # load_repo_constraints preserves raw invalid worker_os/required_capabilities so downstream gates refuse them.
+    repo = tmp_path / "repo"
+    (repo / ".ade").mkdir(parents=True)
+    (repo / ".ade" / "fleet.toml").write_text(
+        'memory_class = "heavy"\nworker_os = " linux "\nrequired_capabilities = ["xcode", 123, " bad "]\n',
+        encoding="utf-8",
+    )
+    rc = afr.load_repo_constraints(repo)
+    assert rc["memory_class"] == "heavy"
+    assert rc["worker_os"] == " linux "
+    assert rc["required_capabilities"] == ["xcode", 123, " bad "]
+    elig_rc, rej_rc = afr.filter_candidate_hosts(
+        _make_snapshot(now_ts=now_ts),
+        caller_host="bigmac",
+        required_os=rc["worker_os"],
+        required_caps=rc["required_capabilities"],
+        online_server_ids={"srv_mac", "srv_vps"},
+        now_ts=now_ts,
+    )
+    assert elig_rc == []
+    assert "invalid_required_os" in rej_rc["vps-hub"]
+    assert "invalid_required_cap" in rej_rc["vps-hub"]
+    hp_rc = afr.select_host_for_slice(
+        kind="code",
+        ranked_candidates=[{"service": "codex", "provider": "codex", "model": "gpt", "rank": 1}],
+        snapshot=_make_snapshot(now_ts=now_ts),
+        caller_host="bigmac",
+        caller_os="macos",
+        requested_os=rc["worker_os"],
+        required_caps=rc["required_capabilities"],
+        online_server_ids={"srv_mac", "srv_vps"},
+        now_ts=now_ts,
+    )
+    assert "invalid_required_os" in hp_rc.constraint_warnings
+    assert "invalid_required_cap" in hp_rc.constraint_warnings
+
+    # Non-string worker_os and non-list required_capabilities are also preserved (never silently dropped).
+    (repo / ".ade" / "fleet.toml").write_text(
+        'worker_os = 123\nrequired_capabilities = "xcode"\n',
+        encoding="utf-8",
+    )
+    rc2 = afr.load_repo_constraints(repo)
+    assert rc2["worker_os"] == 123
+    assert rc2["required_capabilities"] == "xcode"
+    elig_rc2, rej_rc2 = afr.filter_candidate_hosts(
+        _make_snapshot(now_ts=now_ts),
+        caller_host="bigmac",
+        required_os=rc2["worker_os"],
+        required_caps=rc2["required_capabilities"],
+        online_server_ids={"srv_mac", "srv_vps"},
+        now_ts=now_ts,
+    )
+    assert elig_rc2 == []
+    assert "invalid_required_os" in rej_rc2["vps-hub"]
+    assert "invalid_required_cap" in rej_rc2["vps-hub"]
+    assert afr.load_repo_constraints(Path("repo\x00bad")) == {}
+
+
+def test_prescan_json_toml_and_push_time_structured_bounds(tmp_path: Path, monkeypatch) -> None:
+    def _fail_loads(*_a, **_kw):
+        raise AssertionError("parser must not be called when prescan rejects")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(afr.json, "loads", _fail_loads)
+        for bad_json in (
+            "[]," * 100_005,
+            "[" + ("[]," * 100_005) + "[]]",
+            "[" + ("1," * 50_001) + "1]",
+            ("[" * (afr._MAX_STRUCT_DEPTH + 1)) + ("]" * (afr._MAX_STRUCT_DEPTH + 1)),
+            '{"a": ' + ("9" * 4500) + "}",
+            "[" + ("a" * 20) + "]",
+        ):
+            with pytest.raises(ValueError):
+                afr._loads_strict_json(bad_json)
+
+    # Valid escaped quotes and exact boundary count still parse.
+    parsed = afr._loads_strict_json(r'{"a": "x\\\"y", "b": [{}, {}], "c": true, "d": null, "e": false}')
+    assert parsed == {"a": 'x\\"y', "b": [{}, {}], "c": True, "d": None, "e": False}
+    with monkeypatch.context() as mp:
+        mp.setattr(afr, "_MAX_STRUCT_NODES", 3)
+        assert afr._loads_strict_json('{"a": 1, "b": 2}') == {"a": 1, "b": 2}
+        with pytest.raises(ValueError, match="node limit"):
+            afr._loads_strict_json('{"a": 1, "b": 2, "c": 3}')
+
+    # _validate_structured_data aborts at push time on flat 500k-element arrays.
+    with pytest.raises(ValueError, match="node limit"):
+        afr._validate_structured_data([0] * 500_000)
+
+    if afr.tomllib is None:
+        pytest.skip("tomllib unavailable")
+
+    # Real config/fleet.toml and multiline TOML strings parse cleanly through prescanner.
+    real_cfg = afr._load_toml_safe(ROOT / "config" / "fleet.toml")
+    assert isinstance(real_cfg, dict) and "fleet" in real_cfg
+    multi = tmp_path / "multi.toml"
+    multi.write_text(
+        'a = """hello\nworld\\"ok""""\nb = \'\'\'raw\\slash\'\'\'\nc = "x#y[z]"\n'
+        "[t.sub]\nd = [1, 2, { e = 3.5 }]\n",
+        encoding="utf-8",
+    )
+    loaded_multi = afr._load_toml_safe(multi)
+    assert loaded_multi is not None
+    assert loaded_multi["t"]["sub"]["d"] == [1, 2, {"e": 3.5}]
+
+    # Oversized/deep TOML inputs are rejected pre-parse without invoking tomllib.loads.
+    bad_tomls = [
+        "".join(f"k{i}=1\n" for i in range(50_005)),
+        "x = [" + ",".join("1" for _ in range(50_005)) + "]\n",
+        "x = " + ("[" * (afr._MAX_STRUCT_DEPTH + 1)) + ("]" * (afr._MAX_STRUCT_DEPTH + 1)) + "\n",
+        "[" + ".".join(f"s{i}" for i in range(afr._MAX_STRUCT_DEPTH + 1)) + "]\nk = 1\n",
+        ".".join(f"s{i}" for i in range(afr._MAX_STRUCT_DEPTH + 2)) + " = 1\n",
+        "x = " + ("9" * 4500) + "\n",
+    ]
+    with monkeypatch.context() as mp:
+        mp.setattr(afr.tomllib, "loads", _fail_loads)
+        for idx, payload in enumerate(bad_tomls):
+            p = tmp_path / f"prescan_bad_{idx}.toml"
+            p.write_text(payload, encoding="utf-8")
+            assert afr._load_toml_safe(p) is None, f"case {idx}"
+
+
+def test_host_name_exact_numeric_and_reason_sanitization_guards() -> None:
+    # _is_valid_host_name rejects double dots, trailing dots, and newlines while allowing valid FQDNs.
+    for bad_host in ("a..b", "host.", ".host", "host\n", "\nhost", "a.\nb", "", "-host"):
+        assert afr._is_valid_host_name(bad_host) is False, repr(bad_host)
+    for good_host in ("a", "vps-hub", "node1.example.com", "host_1"):
+        assert afr._is_valid_host_name(good_host) is True, repr(good_host)
+
+    # _safe_float and _safe_int require exact int/float/str types and reject underscores/Unicode digits in _safe_int.
+    class SubInt(int):
+        pass
+
+    class SubFloat(float):
+        pass
+
+    class SubStr(str):
+        pass
+
+    assert afr._safe_int(SubInt(7)) is None
+    assert afr._safe_float(SubInt(7)) is None
+    assert afr._safe_int(SubFloat(7.0)) is None
+    assert afr._safe_float(SubFloat(7.0)) is None
+    assert afr._safe_int(SubStr("7")) is None
+    assert afr._safe_float(SubStr("7.5")) is None
+    for bad_int_str in ("1_000", "1_2", "\u0661\u0662\u0663", "\u00b2", "1.0", "1e2", ""):
+        assert afr._safe_int(bad_int_str) is None, repr(bad_int_str)
+    assert afr._safe_int("42") == 42
+    assert afr._safe_int("-42") == -42
+    assert afr._safe_int("+42") == 42
+    assert afr._safe_int(" 42 ") == 42
+    assert afr._safe_int(42) == 42
+    assert afr._safe_int(42.5) == 42
+
+    # _strip_ansi handles edge-case sequences cleanly in linear time.
+    assert afr._strip_ansi("\x1b7") == ""
+    assert afr._strip_ansi("\x1b/def") == "ef"
+    assert afr._strip_ansi("\x1b !b") == ""
+    assert afr._strip_ansi("\x1b[123") == ""
+    assert afr._strip_ansi("\x9b123") == ""
+    assert afr._strip_ansi("\x1b[31 \x1b]0;title\x07ok") == "ok"
+    assert afr._strip_ansi("\x1bPfoo\nreal") == "real"
+    assert afr._strip_ansi("\x1b\x1b[31mhi") == "hi"
+
+    # filter_candidate_hosts scrubs ANSI/control/bidi/surrogate chars and caps refused_reasons and server_id.
+    now_ts = 1_700_000_000.0
+    snap = _make_snapshot(now_ts=now_ts)
+    snap["beacons"]["vps-hub"]["admit_workers_ok"] = False
+    snap["beacons"]["vps-hub"]["refused_reasons"] = [
+        "\x1b[31mload\x1b[0m\u202e\x00\ud800\n",
+        "x" * 300,
+        "\x1b[32m\x00\u2028",
+        *[f"r{i}" for i in range(20)],
+    ]
+    snap["hosts"]["mac"]["server_id"] = "srv_mac\x1b[31m\u202e"
+    elig, rej = afr.filter_candidate_hosts(
+        snap,
+        caller_host="bigmac",
+        online_server_ids={"srv_vps", "srv_mac\x1b[31m\u202e"},
+        now_ts=now_ts,
+    )
+    assert [h["name"] for h, _b, _t in elig] == ["bigmac"]
+    assert "invalid_server_id" in rej["mac"]
+    snap["hosts"]["mac"]["server_id"] = "s" * 129
+    _, rej_long_srv = afr.filter_candidate_hosts(
+        snap,
+        caller_host="bigmac",
+        online_server_ids={"srv_vps", "s" * 129},
+        now_ts=now_ts,
+    )
+    assert "invalid_server_id" in rej_long_srv["mac"]
+    refused_line = next(r for r in rej["vps-hub"] if r.startswith("admit_workers_refused:"))
+    assert "\x1b" not in refused_line
+    assert "\x00" not in refused_line
+    assert "\u202e" not in refused_line
+    assert "\ud800" not in refused_line
+    assert "\n" not in refused_line
+    assert "load" in refused_line
+    assert ("x" * 128) in refused_line
+    assert ("x" * 129) not in refused_line
+    assert "+7_more" in refused_line
+    assert afr._over_load_ceiling(rej["vps-hub"]) is True
+
+    # All-control refused_reasons falls back to admit_refused.
+    snap["beacons"]["vps-hub"]["refused_reasons"] = ["\x1b[31m\x00\u202e"]
+    _, rej_empty = afr.filter_candidate_hosts(
+        snap,
+        caller_host="bigmac",
+        online_server_ids={"srv_vps"},
+        now_ts=now_ts,
+    )
+    assert "admit_workers_refused:admit_refused" in rej_empty["vps-hub"]
