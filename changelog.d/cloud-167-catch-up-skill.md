@@ -1,0 +1,2 @@
+### Added
+- Added the `catch-up` skill (`skills/catch-up/SKILL.md`, `/catch-up`) adapted from MIT `t3dotgg/tstack` (`catch-up`, `modernize`, `takeover`) for triaging stale branches, PRs, and sessions via own-PR-only `DROP` (handle-only cleanup, `bin/gh-pr-wait cleanup`, `bin/ade-request-archive` last) or `CONTINUE` (`MODERNIZE` vs `REWORK` drift check, claimed-worktree rebase with `git range-diff` and `--force-with-lease`, and a four-part status brief distinct from `skills/eli5`), and indexed it in `docs/skills.md` and `docs/t3code-tstack-evaluation.md` (#1698).
