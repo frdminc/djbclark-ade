@@ -608,6 +608,16 @@ def _is_unsafe_python_tag(tag: str | None) -> bool:
     return low.startswith(("tag:yaml.org,2002:python/", "tag:yaml.org,2002:python:", "!python/", "!python:"))
 
 
+def _format_yaml_key(constructed: Any) -> str:
+    """Format a constructed YAML mapping key without hitting CPython's `int_max_str_digits` limit."""
+    try:
+        return repr(constructed)
+    except ValueError:
+        if isinstance(constructed, int) and not isinstance(constructed, bool):
+            return hex(constructed)
+        return f"<{type(constructed).__name__}>"
+
+
 def _check_yaml_duplicate_keys(loader: Any, root_node: Any, yaml_mod: Any) -> tuple[int, int, str, int] | None:
     """Check duplicate explicit mapping keys on the composed AST before `flatten_mapping` mutates nodes in place.
 
@@ -657,7 +667,7 @@ def _check_yaml_duplicate_keys(loader: Any, root_node: Any, yaml_mod: Any) -> tu
                     continue
                 if typed_key in seen:
                     line, col = _yaml_mark_loc(getattr(key_node, "start_mark", None))
-                    return line, col, f"found duplicate key {constructed!r}", core.FINDINGS
+                    return line, col, f"found duplicate key {_format_yaml_key(constructed)}", core.FINDINGS
                 seen.add(typed_key)
         elif isinstance(node, yaml_mod.SequenceNode):
             for item_node in node.value:
