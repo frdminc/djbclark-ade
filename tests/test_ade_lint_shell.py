@@ -1,15 +1,19 @@
 """Shell discovery, ShellCheck's result codes, and the config and source boundaries."""
 from __future__ import annotations
 
+import errno
+import io
 import json
 import os
 import shutil
+import stat
+import subprocess
 from pathlib import Path
 
 import pytest
 from test_ade_lint import _git, _load, _real_lookup, _script, make_repo
 
-from ade_lint import core
+from ade_lint import core, lang_shell
 
 
 def _lint(repo: Path, *args: str) -> int:
@@ -268,3 +272,176 @@ exit 1
         assert not line.lstrip().startswith("::"), f"workflow command leaked at start of line: {line!r}"
         assert not line.lstrip().startswith("##["), f"legacy workflow command leaked: {line!r}"
 
+
+def test_clean_line_and_emit_cleaned_neutralize_workflow_commands():
+    assert lang_shell._clean_line("::error title=spoof::injected") == ":?:error title=spoof::injected"
+    assert lang_shell._clean_line("  ::warning::indented") == "  :?:warning::indented"
+    assert lang_shell._clean_line("##[error]legacy") == "#?[error]legacy"
+    assert lang_shell._clean_line("\x1b[31mred\x07\u202ebidi\n") == "?[31mred??bidi?"
+
+    empty = io.StringIO()
+    lang_shell._emit_cleaned(b"", empty)
+    assert empty.getvalue() == ""
+
+    stream = io.StringIO()
+    lang_shell._emit_cleaned(
+        b"::error title=spoof::injected\n  ::warning::indented\n##[error]legacy\n\x1b[31mred\x07\xe2\x80\xaebidi\n\n",
+        stream,
+    )
+    assert stream.getvalue().splitlines() == [
+        "ade-lint: shell: :?:error title=spoof::injected",
+        "ade-lint: shell:   :?:warning::indented",
+        "ade-lint: shell: #?[error]legacy",
+        "ade-lint: shell: ?[31mred??bidi",
+        "",
+    ]
+
+
+def test_info_pass_neutralizes_leading_workflow_commands_and_legacy_markers(
+    tmp_path, fake_shellcheck, monkeypatch, capsys
+):
+    monkeypatch.setenv("FAKE_INFO_RC", "1")
+    monkeypatch.setenv("FAKE_INFO_JSON", json.dumps([
+        {"file": "::error::spoof.sh", "line": 1, "column": 2, "level": "info", "code": 2086,
+         "message": "##[warning]legacy\x1b"},
+        {"file": "  ::notice::indented.sh", "line": 3, "column": 4, "level": "info", "code": 2086,
+         "message": "ok\u202e"},
+    ]))
+    assert _lint(make_repo(tmp_path / "repo", {"a.sh": ""})) == core.CLEAN
+    shown = capsys.readouterr()
+    assert shown.out.splitlines() == [
+        "ade-lint: shell: :?:error::spoof.sh:1:2: info SC2086: #?[warning]legacy?",
+        "ade-lint: shell:   :?:notice::indented.sh:3:4: info SC2086: ok?",
+    ]
+    assert "##[" not in shown.out and "\x1b" not in shown.out and "\u202e" not in shown.out
+    assert "2 advisory finding(s)" in shown.err
+
+
+def test_info_pass_catches_recursion_error(tmp_path, fake_shellcheck, monkeypatch, capsys):
+    def explode(_data):
+        raise RecursionError("maximum recursion depth exceeded")
+
+    repo = make_repo(tmp_path / "repo", {"a.sh": ""})
+    monkeypatch.setattr(lang_shell.json, "loads", explode)
+    assert _lint(repo) == core.FAILED
+    assert "ShellCheck info pass could not check (exit 0)" in capsys.readouterr().err
+
+    monkeypatch.setattr(
+        core,
+        "read_tool",
+        lambda *_args, **_kwargs: subprocess.CompletedProcess([], 0, b"[[[]]]", b""),
+    )
+    with pytest.raises(core.LintError, match=r"ShellCheck info pass could not check \(exit 0\)"):
+        lang_shell._info_pass("shellcheck", repo, (), ("a.sh",))
+
+
+def test_config_args_refuses_fifo_directory_and_dangling_symlink(tmp_path, fake_shellcheck, capsys):
+    _, log = fake_shellcheck
+    repo = make_repo(tmp_path / "repo", {"a.sh": ""})
+    config = repo / ".shellcheckrc"
+
+    if hasattr(os, "mkfifo"):
+        os.mkfifo(config)
+        assert _lint(repo) == core.FAILED
+        assert "expected a regular file" in capsys.readouterr().err
+        assert not log.exists()
+        config.unlink()
+
+    config.mkdir()
+    with pytest.raises(core.LintError, match="expected a regular file"):
+        lang_shell._config_args(config)
+    config.rmdir()
+
+    config.symlink_to(tmp_path / "does-not-exist")
+    with pytest.raises(core.LintError, match="expected a regular file"):
+        lang_shell._config_args(config)
+
+
+def test_config_args_size_limit_and_utf8_validation(tmp_path, fake_shellcheck, monkeypatch, capsys):
+    _, log = fake_shellcheck
+    repo = make_repo(tmp_path / "repo", {"a.sh": ""})
+    config = repo / ".shellcheckrc"
+
+    config.write_bytes(b"#" * lang_shell.MAX_CONFIG_BYTES)
+    assert lang_shell._config_args(config) == ()
+
+    config.write_bytes(b"#" * (lang_shell.MAX_CONFIG_BYTES + 1))
+    assert _lint(repo) == core.FAILED
+    err = capsys.readouterr().err
+    assert "exceeds" in err and str(lang_shell.MAX_CONFIG_BYTES) in err
+    assert not log.exists()
+
+    # Simulate a growing file whose fstat st_size is 0 yet os.read yields past MAX_CONFIG_BYTES.
+    config.write_bytes(b"")
+    closed: list[int] = []
+    real_open = os.open
+    real_close = os.close
+    with monkeypatch.context() as mp:
+        mp.setattr(lang_shell.os, "open", lambda p, f: real_open(p, f))
+        mp.setattr(
+            lang_shell.os,
+            "fstat",
+            lambda _fd: os.stat_result((stat.S_IFREG | 0o600, 0, 0, 1, 0, 0, 0, 0, 0, 0)),
+        )
+        chunks = iter([b"#" * 1024, b"#" * lang_shell.MAX_CONFIG_BYTES])
+        mp.setattr(lang_shell.os, "read", lambda _fd, _n: next(chunks, b""))
+        mp.setattr(lang_shell.os, "close", lambda fd: (closed.append(fd), real_close(fd)))
+        with pytest.raises(core.LintError, match=rf"exceeds {lang_shell.MAX_CONFIG_BYTES} bytes"):
+            lang_shell._config_args(config)
+    assert len(closed) == 1
+
+    config.write_bytes(b"\xff\xfe\n")
+    assert _lint(repo) == core.FAILED
+    err = capsys.readouterr().err
+    assert "cannot read ShellCheck config" in err and "as UTF-8" in err
+    assert not log.exists()
+
+
+def test_config_args_handles_open_fstat_and_read_oserrors_and_closes_fd(tmp_path, monkeypatch):
+    config = tmp_path / ".shellcheckrc"
+    assert lang_shell._config_args(config) is None
+
+    config.write_text("shell=sh\n")
+
+    def raise_eacces(_path, _flags):
+        raise OSError(errno.EACCES, "Permission denied")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(lang_shell.os, "open", raise_eacces)
+        with pytest.raises(core.LintError, match="cannot read ShellCheck config"):
+            lang_shell._config_args(config)
+
+    closed: list[int] = []
+    real_close = os.close
+
+    def raise_fstat_eio(_fd):
+        raise OSError(errno.EIO, "I/O error")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(lang_shell.os, "close", lambda fd: (closed.append(fd), real_close(fd)))
+        mp.setattr(lang_shell.os, "fstat", raise_fstat_eio)
+        with pytest.raises(core.LintError, match="cannot stat"):
+            lang_shell._config_args(config)
+    assert len(closed) == 1
+
+    closed.clear()
+
+    def raise_read_eio(_fd, _n):
+        raise OSError(errno.EIO, "I/O error")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(lang_shell.os, "close", lambda fd: (closed.append(fd), real_close(fd)))
+        mp.setattr(lang_shell.os, "read", raise_read_eio)
+        with pytest.raises(core.LintError, match="cannot read ShellCheck config"):
+            lang_shell._config_args(config)
+    assert len(closed) == 1
+
+
+def test_shell_shebang_bounds_expansion_steps():
+    steps = lang_shell.MAX_SHEBANG_STEPS
+    assert lang_shell._shell_shebang(b"#!/usr/bin/env --split-string=-i bash")
+    assert lang_shell._shell_shebang(b"#!/usr/bin/env " + b"-i " * (steps - 1) + b"bash")
+    assert not lang_shell._shell_shebang(b"#!/usr/bin/env " + b"-i " * steps + b"bash")
+    assert not lang_shell._shell_shebang(b"#!/usr/bin/env " + b"--split-string=-i " * steps + b"bash")
+    assert not lang_shell._shell_shebang(b"#!/usr/bin/env -S " + b"-S " * steps + b"bash")
+    assert not lang_shell._shell_shebang(b"#!/usr/bin/env " + b"-S--split-string=-i " * steps + b"bash")
