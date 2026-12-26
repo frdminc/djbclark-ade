@@ -1,0 +1,3 @@
+### Fixed
+
+- Stabilized the `test_1270_e2e_*` tests in `tests/test_gh_pr_wait.py` against busy-host scheduling delays by synchronizing event-stream timeout tests on post-attach `pr_view`/`workflow_runs` counts before exiting `gh event listen` with code 8, raising tight `0.35s`-`0.45s` poll-fallback and `2s` immediate-exit timeouts to generous margins (`2.0s`-`2.5s` / `15s`) with reduced redundant polling (`--fallback-interval 2.0` where only one tick is needed), lengthening the interrupted-read sleep to `10.0s`, and asserting observed head/API-call evidence so ambiguous-metadata cases cannot pass vacuously on startup timeout (#1717)

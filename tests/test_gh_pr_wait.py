@@ -163,8 +163,13 @@ FAKE_GH_SCRIPT = textwrap.dedent(
         for action in cfg.get("listen_actions", []):
             wait_views = action.get("after_pr_views")
             if wait_views is not None:
-                deadline = time.monotonic() + 10.0
+                deadline = time.monotonic() + 25.0
                 while get_count("pr_view") < int(wait_views) and time.monotonic() < deadline:
+                    time.sleep(0.02)
+            wait_runs = action.get("after_workflow_runs")
+            if wait_runs is not None:
+                deadline = time.monotonic() + 25.0
+                while get_count("workflow_runs") < int(wait_runs) and time.monotonic() < deadline:
                     time.sleep(0.02)
             delay = float(action.get("delay_s", 0.0))
             if delay > 0:
@@ -236,13 +241,17 @@ FAKE_GH_SCRIPT = textwrap.dedent(
         if isinstance(resp, dict) and resp.get("sleep"):
             time.sleep(float(resp["sleep"]))
         if isinstance(resp, dict) and resp.get("error"):
-            print(resp["error"], file=sys.stderr)
-            raise SystemExit(int(resp.get("rc", 1)))
+            rc = int(resp.get("rc", 1))
+            print(resp["error"], file=sys.stderr, flush=True)
+            log({"op": "workflow_runs_done", "call": call_no, "rc": rc, "status": "error"})
+            raise SystemExit(rc)
         if isinstance(resp, dict) and "raw_stdout" in resp:
             sys.stdout.write(str(resp["raw_stdout"]))
             sys.stdout.flush()
+            log({"op": "workflow_runs_done", "call": call_no, "rc": 0, "status": "raw"})
             raise SystemExit(0)
-        print(json.dumps(resp))
+        print(json.dumps(resp), flush=True)
+        log({"op": "workflow_runs_done", "call": call_no, "rc": 0, "status": "ok"})
         raise SystemExit(0)
 
     if argv[:1] == ["api"] and "graphql" in argv:
@@ -1946,6 +1955,9 @@ def test_1270_e2e_older_head_canceled_while_current_pending(tmp_path):
     cfg = {
         "created_sub_id": "sub_1270_old_cancel",
         "create_http_status": 201,
+        "listen_actions": [
+            {"after_pr_views": 1, "after_workflow_runs": 1, "kind": "exit", "rc": 8},
+        ],
         "pr_views": [
             pr_state(
                 head=cur_sha,
@@ -1967,8 +1979,9 @@ def test_1270_e2e_older_head_canceled_while_current_pending(tmp_path):
     }
     env, _ = make_env(tmp_path, cfg, extra_env={"GH_PR_WAIT_TEST_MIN_INTERVAL": "0.05"})
     r = run_wait(
-        ["https://github.com/djbclark/demo/pull/42", "--for", "checks", "--timeout", "0.4s", "--no-deadline", "--no-cancel-superseded", "--no-auto-rerun", "--json"],
+        ["https://github.com/djbclark/demo/pull/42", "--for", "checks", "--timeout", "15s", "--no-deadline", "--no-cancel-superseded", "--no-auto-rerun", "--json"],
         env,
+        timeout=30.0,
     )
     assert r.returncode == 8, r.stderr
     res = json.loads(r.stdout)
@@ -2010,8 +2023,9 @@ def test_1270_e2e_latest_head_hard_failure_exit_and_timeout(tmp_path):
     }
     env_imm, _ = make_env(tmp_path / "imm", cfg_imm)
     r_imm = run_wait(
-        ["https://github.com/djbclark/demo/pull/42", "--for", "checks", "--timeout", "2s", "--no-deadline", "--no-cancel-superseded", "--no-auto-rerun", "--json"],
+        ["https://github.com/djbclark/demo/pull/42", "--for", "checks", "--timeout", "15s", "--no-deadline", "--no-cancel-superseded", "--no-auto-rerun", "--json"],
         env_imm,
+        timeout=30.0,
     )
     assert r_imm.returncode == 1, r_imm.stderr
     res_imm = json.loads(r_imm.stdout)
@@ -2049,11 +2063,13 @@ def test_1270_e2e_latest_head_hard_failure_exit_and_timeout(tmp_path):
     }
     env_mix, _ = make_env(tmp_path / "mix", cfg_mix, extra_env={"GH_PR_WAIT_TEST_MIN_INTERVAL": "0.05"})
     r_mix = run_wait(
-        ["https://github.com/djbclark/demo/pull/42", "--for", "checks", "--fallback-interval", "0.05", "--timeout", "0.35s", "--no-deadline", "--no-cancel-superseded", "--no-auto-rerun", "--json"],
+        ["https://github.com/djbclark/demo/pull/42", "--for", "checks", "--fallback-interval", "2.0", "--timeout", "2.0s", "--no-deadline", "--no-cancel-superseded", "--no-auto-rerun", "--json"],
         env_mix,
+        timeout=30.0,
     )
     assert r_mix.returncode == 8, r_mix.stderr
     res_mix = json.loads(r_mix.stdout)
+    assert res_mix["head"] == sha
     assert res_mix["reason"] == "timeout"
     assert res_mix["last_observed_check_state"] == "unknown"
     assert res_mix["classification"] == "terminal_failure"
@@ -2080,12 +2096,14 @@ def test_1270_e2e_latest_head_hard_failure_exit_and_timeout(tmp_path):
     }
     env_lag, _ = make_env(tmp_path / "lag", cfg_lag, extra_env={"GH_PR_WAIT_TEST_MIN_INTERVAL": "0.05"})
     r_lag = run_wait(
-        ["https://github.com/djbclark/demo/pull/42", "--for", "checks", "--fallback-interval", "0.05", "--timeout", "0.35s", "--no-deadline", "--no-cancel-superseded", "--no-auto-rerun", "--json"],
+        ["https://github.com/djbclark/demo/pull/42", "--for", "checks", "--fallback-interval", "2.0", "--timeout", "2.0s", "--no-deadline", "--no-cancel-superseded", "--no-auto-rerun", "--json"],
         env_lag,
+        timeout=30.0,
     )
     assert r_lag.returncode == 8, r_lag.stderr
     res_lag = json.loads(r_lag.stdout)
     assert res_lag["ok"] is False
+    assert res_lag["head"] == sha
     assert res_lag["classification"] == "terminal_failure"
     assert res_lag["resumable"] is False
     assert res_lag["run_url"] == "https://github.com/djbclark/demo/actions/runs/303"
@@ -2108,8 +2126,9 @@ def test_1270_e2e_current_workflow_exists_before_rollup_registration(tmp_path):
     }
     env, _ = make_env(tmp_path / "empty_active", cfg, extra_env={"GH_PR_WAIT_TEST_MIN_INTERVAL": "0.05"})
     r = run_wait(
-        ["https://github.com/djbclark/demo/pull/42", "--for", "checks", "--fallback-interval", "0.05", "--timeout", "0.35s", "--no-deadline", "--no-cancel-superseded", "--no-auto-rerun", "--json"],
+        ["https://github.com/djbclark/demo/pull/42", "--for", "checks", "--fallback-interval", "2.0", "--timeout", "2.0s", "--no-deadline", "--no-cancel-superseded", "--no-auto-rerun", "--json"],
         env,
+        timeout=30.0,
     )
     assert r.returncode == 8, r.stderr
     res = json.loads(r.stdout)
@@ -2132,6 +2151,9 @@ def test_1270_e2e_queue_only_timeout(tmp_path):
     cfg = {
         "created_sub_id": "sub_1270_queue_only",
         "create_http_status": 201,
+        "listen_actions": [
+            {"after_pr_views": 1, "kind": "exit", "rc": 8},
+        ],
         "pr_views": [
             pr_state(
                 head=sha,
@@ -2144,8 +2166,9 @@ def test_1270_e2e_queue_only_timeout(tmp_path):
     }
     env, _ = make_env(tmp_path, cfg, extra_env={"GH_PR_WAIT_TEST_MIN_INTERVAL": "0.05"})
     r = run_wait(
-        ["https://github.com/djbclark/demo/pull/42", "--for", "checks", "--timeout", "0.4s", "--no-deadline", "--no-cancel-superseded", "--no-auto-rerun", "--json"],
+        ["https://github.com/djbclark/demo/pull/42", "--for", "checks", "--timeout", "15s", "--no-deadline", "--no-cancel-superseded", "--no-auto-rerun", "--json"],
         env,
+        timeout=30.0,
     )
     assert r.returncode == 8, r.stderr
     res = json.loads(r.stdout)
@@ -2180,8 +2203,9 @@ def test_1270_e2e_mixed_active_and_queued_timeout(tmp_path):
     }
     env, _ = make_env(tmp_path, cfg, extra_env={"GH_PR_WAIT_TEST_MIN_INTERVAL": "0.05"})
     r = run_wait(
-        ["https://github.com/djbclark/demo/pull/42", "--for", "checks", "--fallback-interval", "0.05", "--timeout", "0.35s", "--no-deadline", "--no-cancel-superseded", "--no-auto-rerun", "--json"],
+        ["https://github.com/djbclark/demo/pull/42", "--for", "checks", "--fallback-interval", "2.0", "--timeout", "2.0s", "--no-deadline", "--no-cancel-superseded", "--no-auto-rerun", "--json"],
         env,
+        timeout=30.0,
     )
     assert r.returncode == 8, r.stderr
     res = json.loads(r.stdout)
@@ -2216,8 +2240,9 @@ def test_1270_e2e_marker_pending_timeout(tmp_path):
     }
     env, _ = make_env(tmp_path, cfg, extra_env={"GH_PR_WAIT_TEST_MIN_INTERVAL": "0.05"})
     r = run_wait(
-        ["https://github.com/djbclark/demo/pull/42", "--for", "checks", "--fallback-interval", "0.05", "--timeout", "0.35s", "--no-deadline", "--no-cancel-superseded", "--no-auto-rerun", "--json"],
+        ["https://github.com/djbclark/demo/pull/42", "--for", "checks", "--fallback-interval", "2.0", "--timeout", "2.0s", "--no-deadline", "--no-cancel-superseded", "--no-auto-rerun", "--json"],
         env,
+        timeout=30.0,
     )
     assert r.returncode == 8, r.stderr
     res = json.loads(r.stdout)
@@ -2241,18 +2266,24 @@ def test_1270_e2e_ambiguous_metadata_never_passes(tmp_path):
         "pr_views": [pr_state(head=sha, checks=[])],
         "workflow_runs_seq": [{"total_count": 0, "workflow_runs": []}],
     }
-    env_e, _ = make_env(tmp_path / "empty", cfg_empty, extra_env={"GH_PR_WAIT_TEST_MIN_INTERVAL": "0.05"})
+    env_e, log_e = make_env(tmp_path / "empty", cfg_empty, extra_env={"GH_PR_WAIT_TEST_MIN_INTERVAL": "0.05"})
     re = run_wait(
-        ["https://github.com/djbclark/demo/pull/42", "--for", "checks", "--fallback-interval", "0.05", "--timeout", "0.35s", "--no-deadline", "--no-cancel-superseded", "--no-auto-rerun", "--json"],
+        ["https://github.com/djbclark/demo/pull/42", "--for", "checks", "--fallback-interval", "2.0", "--timeout", "2.0s", "--no-deadline", "--no-cancel-superseded", "--no-auto-rerun", "--json"],
         env_e,
+        timeout=30.0,
     )
     assert re.returncode == 8, re.stderr
     res_e = json.loads(re.stdout)
     assert res_e["ok"] is False
+    assert res_e["head"] == sha
     assert res_e["classification"] == "unknown_metadata"
     assert res_e["last_observed_check_state"] == "unknown"
     assert res_e["resumable"] is False
     assert res_e["run_url"] is None
+    assert any(
+        e["op"] == "workflow_runs_done" and e["status"] == "ok" and e["rc"] == 0
+        for e in read_log(log_e)
+    )
 
     # (b) Malformed rollup -> unknown_metadata
     bad_pr = pr_state(head=sha)
@@ -2261,17 +2292,20 @@ def test_1270_e2e_ambiguous_metadata_never_passes(tmp_path):
         "create_error": {"stderr": "HTTP 403 Forbidden", "rc": 1},
         "pr_views": [bad_pr],
     }
-    env_b, _ = make_env(tmp_path / "bad", cfg_bad, extra_env={"GH_PR_WAIT_TEST_MIN_INTERVAL": "0.05"})
+    env_b, log_b = make_env(tmp_path / "bad", cfg_bad, extra_env={"GH_PR_WAIT_TEST_MIN_INTERVAL": "0.05"})
     rb = run_wait(
-        ["https://github.com/djbclark/demo/pull/42", "--for", "checks", "--fallback-interval", "0.05", "--timeout", "0.35s", "--no-deadline", "--no-cancel-superseded", "--no-auto-rerun", "--json"],
+        ["https://github.com/djbclark/demo/pull/42", "--for", "checks", "--fallback-interval", "2.0", "--timeout", "2.0s", "--no-deadline", "--no-cancel-superseded", "--no-auto-rerun", "--json"],
         env_b,
+        timeout=30.0,
     )
     assert rb.returncode == 8, rb.stderr
     res_b = json.loads(rb.stdout)
     assert res_b["ok"] is False
+    assert res_b["head"] == sha
     assert res_b["classification"] == "unknown_metadata"
     assert res_b["resumable"] is False
     assert res_b["run_url"] is None
+    assert any(e["op"] == "pr_view" for e in read_log(log_b))
 
     # (c) Green rollup + actions/runs 502 API error -> fail closed as unknown_metadata, never pass
     cfg_err = {
@@ -2284,17 +2318,23 @@ def test_1270_e2e_ambiguous_metadata_never_passes(tmp_path):
         ],
         "workflow_runs_seq": [{"error": "HTTP 502 Bad Gateway", "rc": 1}],
     }
-    env_err, _ = make_env(tmp_path / "err", cfg_err, extra_env={"GH_PR_WAIT_TEST_MIN_INTERVAL": "0.05"})
+    env_err, log_err = make_env(tmp_path / "err", cfg_err, extra_env={"GH_PR_WAIT_TEST_MIN_INTERVAL": "0.05"})
     r_err = run_wait(
-        ["https://github.com/djbclark/demo/pull/42", "--for", "checks", "--fallback-interval", "0.05", "--timeout", "0.35s", "--no-deadline", "--no-cancel-superseded", "--no-auto-rerun", "--json"],
+        ["https://github.com/djbclark/demo/pull/42", "--for", "checks", "--fallback-interval", "2.0", "--timeout", "2.0s", "--no-deadline", "--no-cancel-superseded", "--no-auto-rerun", "--json"],
         env_err,
+        timeout=30.0,
     )
     assert r_err.returncode == 8, r_err.stderr
     res_err = json.loads(r_err.stdout)
     assert res_err["ok"] is False
+    assert res_err["head"] == sha
     assert res_err["classification"] == "unknown_metadata"
     assert res_err["resumable"] is False
     assert res_err["run_url"] is None
+    assert any(
+        e["op"] == "workflow_runs_done" and e["status"] == "error" and e["rc"] == 1
+        for e in read_log(log_err)
+    )
 
 
 def test_1270_e2e_empty_rollup_preserves_workflow_on_deadline_error(tmp_path):
@@ -2305,10 +2345,10 @@ def test_1270_e2e_empty_rollup_preserves_workflow_on_deadline_error(tmp_path):
         "pr_views": [pr_state(head=sha, checks=[])],
         "workflow_runs_seq": [
             {"total_count": 1, "workflow_runs": [{"id": 7711, "head_sha": sha, "status": "in_progress", "conclusion": None}]},
-            {"sleep": 1.0, "total_count": 1, "workflow_runs": [{"id": 7711, "head_sha": sha, "status": "in_progress", "conclusion": None}]},
+            {"sleep": 10.0, "total_count": 1, "workflow_runs": [{"id": 7711, "head_sha": sha, "status": "in_progress", "conclusion": None}]},
         ],
     }
-    env, _ = make_env(tmp_path, cfg, extra_env={"GH_PR_WAIT_TEST_MIN_INTERVAL": "0.05"})
+    env, log_path = make_env(tmp_path, cfg, extra_env={"GH_PR_WAIT_TEST_MIN_INTERVAL": "0.05"})
     r = run_wait(
         [
             "https://github.com/djbclark/demo/pull/42",
@@ -2317,13 +2357,14 @@ def test_1270_e2e_empty_rollup_preserves_workflow_on_deadline_error(tmp_path):
             "--fallback-interval",
             "0.05",
             "--timeout",
-            "0.45s",
+            "2.5s",
             "--no-deadline",
             "--no-cancel-superseded",
             "--no-auto-rerun",
             "--json",
         ],
         env,
+        timeout=30.0,
     )
     assert r.returncode == 8, r.stderr
     res = json.loads(r.stdout)
@@ -2332,6 +2373,7 @@ def test_1270_e2e_empty_rollup_preserves_workflow_on_deadline_error(tmp_path):
     assert res["classification"] == "active_timeout"
     assert res["resumable"] is True
     assert res["run_url"] == "https://github.com/djbclark/demo/actions/runs/7711"
+    assert sum(1 for e in read_log(log_path) if e["op"] == "workflow_runs") >= 2
 
 
 def test_1270_empty_rollup_returns_workflow_timeout_when_deadline_exhausted():
