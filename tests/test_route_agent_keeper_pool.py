@@ -60,6 +60,18 @@ def test_transient_low_bid_at_floor(services, kind, model):
     assert "keeper-reserve low-bid cap: 60% floor" in choice.why
 
 
+def test_transient_low_bid_uses_the_resolved_family(services, monkeypatch):
+    claude, _ = services
+    claude.models["code"] = "claude-sonnet-* --effort high"
+    monkeypatch.setattr(ra, "resolve_family", lambda *args, **kwargs: ra._family.Resolution(
+        "claude-sonnet-*", "claude-sonnet-5-6", "catalog",
+    ))
+    [(_, choice)] = ra.plan(["code"], quota=reading(60))
+    assert choice.service == claude
+    assert "--provider claude/claude-sonnet-5-6" in choice.dispatch
+    assert "keeper-reserve low-bid cap: 60% floor" in choice.why
+
+
 @pytest.mark.parametrize(("quota", "reason"), [
     (reading(59), "59% headroom is below the 60% floor"),
     (reading(90, windows={"weekly": 58}), "58% headroom is below the 60% floor"),

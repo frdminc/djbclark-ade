@@ -114,15 +114,16 @@ def test_pi_anthropic_pool_routes_accepted_kinds_with_native_tools_and_never_fro
         *MODELS,
         "anthropic/claude-opus-5-5",
         "anthropic/claude-sonnet-5-5",
+        "anthropic/claude-sonnet-5-6",
         "anthropic/claude-haiku-5-5",
     ]
     quota = {"anthropic": reading(99), "cursor": reading(50), "zai": reading(50)}
     api = defaults.choose("api-only", anth_models, quota=quota, native_tools=True)
-    assert (api["service"], api["model_id"], api["thinking"]) == ("anthropic", "anthropic/claude-sonnet-5-5", "high")
+    assert (api["service"], api["model_id"], api["thinking"]) == ("anthropic", "anthropic/claude-sonnet-5-6", "high")
     judg = defaults.choose("judgment", anth_models, quota=quota, native_tools=True)
     assert (judg["service"], judg["model_id"], judg["thinking"]) == ("anthropic", "anthropic/claude-opus-5-5", "high")
     code = defaults.choose("code", anth_models, quota=quota, native_tools=True)
-    assert (code["service"], code["model_id"], code["thinking"]) == ("anthropic", "anthropic/claude-sonnet-5-5", "high")
+    assert (code["service"], code["model_id"], code["thinking"]) == ("anthropic", "anthropic/claude-sonnet-5-6", "high")
     bulk = defaults.choose("bulk", anth_models, quota={"anthropic": reading(99)}, native_tools=True)
     assert (bulk["service"], bulk["model_id"], bulk["thinking"]) == ("anthropic", "anthropic/claude-haiku-5-5", "low")
     assert defaults.choose("frontier", anth_models, quota=quota)["service"] is None

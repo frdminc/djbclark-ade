@@ -2381,14 +2381,15 @@ def model_holds() -> dict[str, _family.Hold]:
 def resolve_family(provider: str, family: str, *, effort: str | None = None) -> _family.Resolution:
     """The newest catalog id of `family` for `provider` (operator 2026-11-21: newest version always, no eval gate), once per
     process. A readable catalog's newest id is recorded in state so a change is reported (`route_agent.py models`);
-    an unreadable one falls back to the last recorded id and says so. When `effort` is given and the resolved model
-    declares non-empty `thinkingOptionIds` that omit `effort`, the returned resolution carries a warning note."""
+    an unreadable one uses the last recorded id or the configured provider fallback and says so. If the resolved model
+    declares non-empty `thinkingOptionIds` that omit the requested `effort`, the resolution carries a warning."""
     key = (provider, family)
     ids, thinking = family_catalog_info(provider)
     if key not in MODEL_RESOLUTIONS:
         last_mid, last_think = _family.last_entry(provider, family)
+        fallback = (POLICY.get("routing") or {}).get("model_fallbacks", {}).get(provider, {}).get(family)
         res = _family.resolve(family, ids, holds=model_holds(), last=last_mid,
-                              thinking_options=thinking, last_thinking=last_think)
+                              thinking_options=thinking, last_thinking=last_think, fallback=fallback)
         if res.newest:
             _family.record(provider, family, res.newest, thinking=res.newest_thinking)
         MODEL_RESOLUTIONS[key] = res
@@ -2401,15 +2402,17 @@ def resolve_family(provider: str, family: str, *, effort: str | None = None) -> 
     return base
 
 
-def resolve_spec(provider: str, spec: str) -> tuple[str, _family.Resolution | None]:
+def resolve_spec(provider: str, spec: str, *, catalog: set[str] | None = None) -> tuple[str, _family.Resolution | None]:
     """`spec` ("<model> [--effort L]") with a family in the model slot replaced by its newest id; (spec, None) for a literal id.
     When a legacy `-<effort>` family suffix is mapped onto a base id via catalog `thinkingOptionIds` and no explicit `--effort`
-    is already present, appends `--effort <thinking>` so `Choice.dispatch` emits `--thinking <thinking>`."""
+    is already present, appends `--effort <thinking>` so `Choice.dispatch` emits `--thinking <thinking>`.
+    An explicit catalog (the current Pi session's available models) is scoped to the call and does not update host state."""
     parts = spec.split(None, 1)
     if not parts or not _family.is_family(parts[0]):
         return spec, None
     effort = _spec_effort(spec)
-    res = resolve_family(provider, parts[0], effort=effort)
+    res = (resolve_family(provider, parts[0], effort=effort) if catalog is None else
+           _family.resolve(parts[0], list(catalog), holds=model_holds(), effort=effort))
     tail = parts[1:]
     if res.thinking and effort is None:
         tail = [*tail, "--effort", res.thinking]
@@ -4199,7 +4202,7 @@ def _bound_pi_account(svc: Service, kind: str, info: dict[str, Any], *,
         if left is None:
             continue
         bound = dict(reading, pi_account_provider=provider)
-        model = suggest_model(svc, kind, bound).split()[0]
+        model = suggest_model(svc, kind, bound, pi_models=available_models).split()[0]
         if pi_excluded(model) or (available_models is not None and model not in available_models):
             continue
         required = max(floor, svc.reserve_floor, reading.get("floor_percent") or 0)
@@ -4231,7 +4234,8 @@ def _pi_routing_quota(services: list[Service], kind: str, quota: dict[str, Any],
 
 
 def suggest_model(svc: Service, kind: str, info: dict[str, Any], *,
-                  agent: str | None = None, models: dict[str, str] | None = None) -> str:
+                  agent: str | None = None, models: dict[str, str] | None = None,
+                  pi_models: set[str] | None = None) -> str:
     """The model/effort to pass for `kind` on `svc`, from its profile.
 
     A frontier slice is never handed a cheaper model (operator 2026-11-13: "If we are out of Fable use for a time period we
@@ -4247,19 +4251,23 @@ def suggest_model(svc: Service, kind: str, info: dict[str, Any], *,
         from go_model_policy import classification
         if classification(model.split()[0]) != "routine":
             raise ValueError("routine Go routing requires a classified routine model")
-    return resolve_spec(eff_agent, model)[0]
+    return resolve_spec(eff_agent, model, catalog=pi_models if eff_agent == "pi" else None)[0]
 
 
 def model_note(svc: Service, kind: str, *,
-               agent: str | None = None, models: dict[str, str] | None = None) -> str:
+               agent: str | None = None, models: dict[str, str] | None = None,
+               pi_models: set[str] | None = None) -> str:
     """One line when `kind`'s model on `svc` is a family: what it resolved to and from where (empty for a literal id)."""
     eff_agent = svc.acp_agent if agent is None else agent
     eff_models = svc.models if models is None else models
-    res = resolve_spec(eff_agent, eff_models.get(kind, ""))[1]
+    res = resolve_spec(eff_agent, eff_models.get(kind, ""),
+                       catalog=pi_models if eff_agent == "pi" else None)[1]
     if res is None:
         return ""
     target = f"{res.model} --effort {res.thinking}" if res.thinking else res.model
-    return res.note or f"{res.family} -> {target} (newest in `paseo provider models {eff_agent}`)"
+    source = ("current Pi session catalog" if eff_agent == "pi" and pi_models is not None
+              else f"`paseo provider models {eff_agent}`")
+    return res.note or f"{res.family} -> {target} (newest in {source})"
 
 
 def quality_best(kind: str, services: list[Service],
@@ -4880,7 +4888,7 @@ def keeper_low_bid(
         if role == "keeper":
             continue
         label = f"{svc.name}: keeper-reserve low-bid cap"
-        model = svc.models.get(kind, "").partition(" ")[0]
+        model = resolve_spec(svc.acp_agent, svc.models.get(kind, ""))[0].partition(" ")[0]
         if role in reserve.separate_roles:
             blocked[svc.name] = f"{label} excludes the {role} seat from the keeper pool"
         elif svc.name == account_pool == "claude":
@@ -5102,9 +5110,10 @@ def route(kind: str, *, quota: dict[str, Any] | None = None,
     eff_agent, eff_models, fb_warn = effective_transport(best, kind=kind, prefer_fallback=prefer_fallback)
     return Choice(best, remaining, best_score, "; ".join(why),
                   [s.name for _, s, _, _ in scored[1:4]],
-                  model=suggest_model(best, kind, quota.get(best.name) or {}, agent=eff_agent, models=eff_models),
+                  model=suggest_model(best, kind, quota.get(best.name) or {}, agent=eff_agent, models=eff_models,
+                                      pi_models=pi_models),
                   kind=kind, skipped=skipped, barred=barred_list,
-                  model_note=model_note(best, kind, agent=eff_agent, models=eff_models),
+                  model_note=model_note(best, kind, agent=eff_agent, models=eff_models, pi_models=pi_models),
                   dispatch_agent="" if eff_agent == best.acp_agent else eff_agent,
                   fallback_warning=fb_warn)
 
@@ -6172,7 +6181,7 @@ def model_family_lines(changed_only: bool = False) -> list[str]:
     out = []
     for r in model_family_rows():
         changed = bool(r["previous"])
-        trouble = r["source"] in ("state", "unresolved", "hold") or bool(r.get("thinking_warning"))
+        trouble = r["source"] in ("state", "fallback", "unresolved", "hold") or bool(r.get("thinking_warning"))
         if changed_only and not (changed or trouble):
             continue
         target = f"{r['model']} --effort {r['thinking']}" if r.get("thinking") else r["model"]
@@ -7146,7 +7155,9 @@ def main(argv: list[str] | None = None) -> int:
                 effort = _spec_effort(spec)
                 if _family.is_family(model):
                     if listed is None:
-                        print(f"  ? {svc.name} {kind}: {model} (paseo provider models {eff_agent} unreadable)")
+                        res = resolve_family(eff_agent, model)
+                        detail = f"; {res.source} {res.model}" if res.source in ("state", "fallback", "hold") else ""
+                        print(f"  ? {svc.name} {kind}: {model} (paseo provider models {eff_agent} unreadable{detail})")
                         unreadable = True
                         continue
                     matched, inferred = _family.newest_with_thinking(model, listed, thinking)

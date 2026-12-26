@@ -28,6 +28,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import model_family
+
 try:
     import tomllib  # type: ignore[import-not-found]
 except ModuleNotFoundError:  # pragma: no cover
@@ -438,14 +440,9 @@ def _catalog_matches_model(models: list[Any], model_spec: str) -> bool:
         return True
     bare_tok = tok.split("/")[-1]
     stripped_tok = _EFFORT_SUFFIX_RE.sub("", bare_tok)
-    if "*" in tok or "?" in tok:
-        # Match version-only wildcards (* = dotted digits, ? = single digit) per bin/model_family.py.
-        pat_str = "^" + re.escape(bare_tok).replace(r"\*", r"[0-9]+(?:\.[0-9]+)*").replace(r"\?", r"[0-9]") + "$"
-        pat = re.compile(pat_str)
-        return any(
-            pat.match(str(m)) is not None or pat.match(str(m).split("/")[-1]) is not None
-            for m in models
-        )
+    if model_family.is_family(tok):
+        ids = [str(m) if "/" in tok else str(m).rsplit("/", 1)[-1] for m in models]
+        return model_family.newest(tok, ids) is not None
     for m in models:
         ms = str(m)
         ms_bare = ms.split("/")[-1]

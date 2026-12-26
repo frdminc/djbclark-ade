@@ -162,6 +162,30 @@ def svc(name):
     return r.BY_NAME[name]
 
 
+@pytest.mark.parametrize(("family", "old", "new"), [
+    ("claude-opus-*", ["claude-opus-4-8", "claude-opus-5", "claude-opus-5-5"], "claude-opus-5-6"),
+    ("claude-sonnet-*", ["claude-sonnet-5-5"], "claude-sonnet-5-6"),
+    ("claude-mythos-*", ["claude-mythos-5-2"], "claude-mythos-5-10"),
+    ("claude-fable-*", ["claude-fable-5-2"], "claude-fable-5-3"),
+    ("gpt-*-astra", ["gpt-6-astra", "gpt-6.2-astra"], "gpt-6.3-astra"),
+    ("gemini-*-neon", ["gemini-3.8-neon"], "gemini-4-neon"),
+    ("gemini-*-carbon", ["gemini-3.9-carbon"], "gemini-4-carbon"),
+    ("zai/glm-*-flash", ["zai/glm-5.3-flash"], "zai/glm-5.4-flash"),
+])
+def test_version_order_by_family(family, old, new):
+    assert [mid for _, mid in mf.matches(family, [new, *reversed(old)])] == [*old, new]
+
+
+def test_catalog_context_variants_and_prefixes_are_explicit():
+    ids = ["anthropic/claude-opus-4-8[1m]", "anthropic/claude-opus-5-7[1m]",
+           "anthropic/claude-opus-5-6", "anthropic/claude-opus-5-5", "anthropic/claude-opus-4-5-20251101",
+           "other/claude-opus-6", "claude-opus-6"]
+    assert mf.newest("anthropic/claude-opus-*", ids) == "anthropic/claude-opus-5-6"
+    assert mf.newest("anthropic/claude-opus-*[1m]", ids) == "anthropic/claude-opus-5-7[1m]"
+    assert mf.newest("claude-opus-*", ids) == "claude-opus-6"
+    assert mf.newest("anthropic/claude-opus-*", [ids[0]]) is None
+
+
 class TestRouteAgentResolution:
     def test_roster_families_resolve_to_the_newest_catalog_id(self, catalog):
         catalog({"codex": CODEX, **AGY})
@@ -180,8 +204,32 @@ class TestRouteAgentResolution:
 
     def test_literal_ids_pass_through(self, catalog):
         catalog({"codex": CODEX})
-        assert r.suggest_model(svc("zai"), "mechanical", {}) == "zai/glm-5.3-flash --effort low"
-        assert r.suggest_model(svc("claude"), "judgment", {}) == "opus --effort high"
+        assert r.resolve_spec("claude", "opus --effort high") == ("opus --effort high", None)
+
+    def test_claude_and_pi_each_use_their_own_catalog(self, catalog):
+        catalog({"claude": ["claude-sonnet-5-5"], "claude-mit": ["claude-sonnet-5"],
+                 "pi": ["anthropic/claude-sonnet-5-6", "zai/glm-5.4", "zai/glm-5.3-flash"]})
+        assert r.suggest_model(svc("claude"), "code", {}) == "claude-sonnet-5-5 --effort high"
+        assert r.suggest_model(svc("claude-mit"), "code", {}) == "claude-sonnet-5 --effort high"
+        assert r.suggest_model(svc("anthropic"), "code", {}) == "anthropic/claude-sonnet-5-6 --effort high"
+        assert r.suggest_model(svc("zai"), "bulk", {}) == "zai/glm-5.3-flash --effort high"
+
+    def test_unreadable_claude_profile_uses_its_own_state_then_configured_fallback(self, catalog):
+        catalog({"claude": ["claude-opus-5-6"], "claude-mit": ["claude-opus-5-5"]})
+        assert r.resolve_family("claude-mit", "claude-opus-*").source == "catalog"
+        catalog({"claude": ["claude-opus-5-6"]})
+        saved = r.resolve_family("claude-mit", "claude-opus-*")
+        assert (saved.source, saved.model) == ("state", "claude-opus-5-5")
+        fallback = r.resolve_family("claude-mit", "claude-sonnet-*")
+        assert (fallback.source, fallback.model) == ("fallback", "claude-sonnet-5-5")
+        assert mf.last_id("claude-mit", "claude-sonnet-*") is None
+        catalog({"claude-mit": []})
+        assert r.resolve_family("claude-mit", "claude-sonnet-*").source == "unresolved"
+
+    def test_claude_frontier_recognize_families(self, catalog):
+        assert r.is_frontier_model("claude-mythos-5-6")
+        assert r.is_frontier_model("claude-fable-5-6")
+        assert not r.is_frontier_model("claude-sonnet-5-6")
 
     def test_dispatch_line_carries_the_resolved_id(self, catalog):
         catalog({"codex": CODEX})
@@ -710,13 +758,14 @@ class TestThinkingOptionIdsCatalog:
         assert not r.is_frontier_model("gemini-4-argon --effort high")
         assert not r.is_frontier_model("gemini-4-argon-high")
 
-    def test_models_and_show_stay_quiet_against_new_antigravity_catalog(self, catalog, capsys):
+    def test_models_and_show_stay_quiet_against_new_antigravity_catalog(self, catalog, capsys, monkeypatch):
         catalog({"codex": CODEX, "cursor": ["grok-4.7"], **AGY})
         assert r.main(["models"]) == 0
         out = capsys.readouterr().out
         assert "gemini-*-neon" in out and "gemini-4-neon" in out and "[catalog, antigravity]" in out
         assert "gemini-*-carbon" in out and "gemini-4-carbon" in out
         assert "state" not in out and "unresolved" not in out
+        monkeypatch.setattr(r, "SERVICES", [s for s in r.SERVICES if s.acp_agent == "antigravity"])
         assert r.model_family_lines(changed_only=True) == []
 
     def test_active_hold_on_legacy_suffix_family_preserves_thinking_and_state(self, catalog, monkeypatch):

@@ -468,7 +468,11 @@ class TestDiscoverySources(unittest.TestCase):
     def test_services_check_models_flags_a_suggestion_paseo_does_not_list(self):
         listed: dict[str, list[Any]] = {}
         for s in r.SERVICES:                      # cursor-auto and cursor share the cursor provider
-            raw = FAMILY_CATALOG.get(s.acp_agent, [])
+            raw = {
+                "claude": ["claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5", "claude-mythos-5-2"],
+                "claude-mit": ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"],
+                "pi": ["anthropic/claude-opus-5-6", "anthropic/claude-sonnet-5-6", "anthropic/claude-haiku-5-5"],
+            }.get(s.acp_agent, FAMILY_CATALOG.get(s.acp_agent, []))
             parsed = r._family.parse_catalog(raw) or ([], {})
             cat_ids, cat_thinking = parsed
             # a model family (`gpt-*-astra`, `gemini-*-neon`) is listed as the id it resolves to (2026-11-21)
@@ -485,6 +489,18 @@ class TestDiscoverySources(unittest.TestCase):
         with fake_paseo(FAKE_PASEO_MODELS=json.dumps(listed)), contextlib.redirect_stdout(out):
             self.assertEqual(r.main(["services", "--check-models"]), 0, out.getvalue())
         self.assertIn("every suggested model is listed", out.getvalue())
+        # A missing Claude account profile remains an unreadable catalog, even with a launch fallback.
+        out = io.StringIO()
+        read_models = r.provider_models
+
+        def without_mit(provider):
+            return None if provider == "claude-mit" else read_models(provider)
+
+        with (fake_paseo(FAKE_PASEO_MODELS=json.dumps(listed)),
+              mock.patch.object(r, "provider_models", side_effect=without_mit), contextlib.redirect_stdout(out)):
+            self.assertEqual(r.main(["services", "--check-models"]), 2, out.getvalue())
+        self.assertIn("? claude-mit code: claude-sonnet-*", out.getvalue())
+        self.assertNotIn("MISSING claude", out.getvalue())
         # an unsupported thinkingOptionId is flagged by --check-models too
         bad_thinking = dict(listed)
         bad_thinking["antigravity"] = [

@@ -444,6 +444,15 @@ def test_multi_slice_wave_spreads_across_hosts_respecting_max_agents(monkeypatch
     assert targets[2] == "bigmac"
 
 
+def test_host_catalog_gate_matches_versioned_claude_families():
+    beacon = {"provider_catalogs": {"pi": {"models": [
+        "anthropic/claude-opus-5-6", "anthropic/claude-sonnet-5-6[1m]", "other/claude-haiku-5-5",
+    ]}}}
+    assert afr.host_supports_provider(beacon, "pi", model_family="anthropic/claude-opus-* --effort high")[0]
+    assert not afr.host_supports_provider(beacon, "pi", model_family="anthropic/claude-sonnet-*")[0]
+    assert not afr.host_supports_provider(beacon, "pi", model_family="anthropic/claude-haiku-*")[0]
+
+
 def test_concrete_model_catalog_gate_and_tradeoff_without_tier2() -> None:
     """Concrete model IDs are checked against provider_catalogs, and max_host_rank_tradeoff still
     protects primary quality even when no Tier-2 host is eligible."""
