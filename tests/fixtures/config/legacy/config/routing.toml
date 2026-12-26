@@ -1,11 +1,10 @@
 # Machine-readable routing policy. Consumed by bin/route_agent.py and
 # (formerly also bin/acp-dispatch). Edit here; do not restate the data in Python.
 # Profiles from docs/model-routing.md "Which AI for which work", rewritten
-# 2026-10-15 to the operator's routing policy and narrowed 2026-10-18: Claude
-# Fable 5.2 and codex's top frontier model (gpt-6-astra today) are reached
-# only through the `frontier` kind, one slice per pool per wave (two on claude under the standing
+# 2026-10-15 to the operator's routing policy. The Claude Mythos and Codex Astra families
+# are reached only through the `frontier` kind, one slice per pool per wave (two on claude under the standing
 # allowance of 2026-10-27 while the Claude reading passes, docs/gates.md); judgment is
-# Opus 5.5 at high first, and codex gpt-6.1-sol at high as a lower-ranked,
+# Opus at high first, and Codex Sol at high as a lower-ranked,
 # eligible pool while its quota is plentiful (operator 2026-10-25); everyday work goes to the
 # OTHER pools, plus codex's everyday
 # models (never astra) while its quota is plentiful (`plenty_min`, operator 2026-10-25);
@@ -204,6 +203,24 @@ suggest_worse_delta = 5
 suggest_better_above = 15.0
 suggest_better_delta = 3
 
+# Used only when the named provider catalog is unreadable and no resolution is saved.
+# Claude Code aliases remain valid launch arguments even when absent from the model picker.
+[routing.model_fallbacks.claude]
+"claude-opus-*" = "opus"
+"claude-sonnet-*" = "sonnet"
+"claude-haiku-*" = "haiku"
+"claude-mythos-*" = "claude-mythos-5-2"
+
+[routing.model_fallbacks.claude-mit]
+"claude-opus-*" = "claude-opus-5-5"
+"claude-sonnet-*" = "claude-sonnet-5-5"
+"claude-haiku-*" = "claude-haiku-5-5"
+
+[routing.model_fallbacks.pi]
+"anthropic/claude-opus-*" = "anthropic/claude-opus-5-5"
+"anthropic/claude-sonnet-*" = "anthropic/claude-sonnet-5-5"
+"anthropic/claude-haiku-*" = "anthropic/claude-haiku-5-5"
+
 [dispatch]
 # Manual access on explicit operator request only. These names cannot take an automatic
 # route even when a repository scope or Pi acceptance entry would otherwise allow them.
@@ -338,7 +355,7 @@ clinepass = ["cline-pass/mimo-v2.6-flash", "cline-pass/glm-5.3-flash", "cline-pa
 [[service]]
 name = "claude"
 pool_family = "default"
-cli = "claude (Opus 5.5 @ high for judgment; Sonnet 5.5 for code; Mythos 5.2 only for frontier)"
+cli = "claude (newest Opus @ high for judgment; Sonnet for code; Mythos only for frontier)"
 # bulk/mechanical are a structural LAST RESORT (`fallback_kinds`, 2026-11-16): they are taken
 # only when no other eligible pool can, because the weekly pool is the scarce one, kept for
 # judgment and code. The ranks are what a last-resort pool would score; Haiku is the bulk model.
@@ -350,7 +367,7 @@ good_at = { judgment = 1, frontier = 2, code = 12, research = 10, bulk = 32, mec
 fallback_kinds = ["bulk", "mechanical"]
 # research 10: Opus at high; the old "no research row" rule is gone (2026-11-16).
 billing = "subscription"
-note = "orchestration pool (the default gmail login: Mythos 5.2 plus Cyber Verification on Opus/Sonnet, same model names, so security work other agents refuse goes here: operator 2026-12-06); frontier runs Mythos 5.2, assumed to share the Fable sublimit until aiuse shows its own window; Fable is a sublimit of the SAME weekly window (at most 50% of it), not a separate allowance"
+note = "orchestration pool (the default gmail login: Mythos 5.2 plus Cyber Verification on Opus/Sonnet, same model names, so security work other agents refuse goes here: operator 2026-12-06); frontier runs the newest listed Mythos, assumed to share the Fable sublimit until aiuse shows its own window; Fable is a sublimit of the SAME weekly window (at most 50% of it), not a separate allowance"
 judgment_tier = true
 access = "cli-only"
 # Code on Sonnet 5.5 (operator 2026-10-18: "claude should be in a code pool, it's just fable
@@ -358,8 +375,8 @@ access = "cli-only"
 # This replaces the 2026-10-15 "no code row" rule; Fable stays frontier-only. Research has a row
 # since 2026-11-16 (Opus at high). Fable at xhigh is never
 # suggested: it remains an operator-approved run (2026-10-18).
-# ui-automation (2026-11-21): Sonnet 5.5 at high; a lead re-plans onto Opus when an attempt fails (an escalation, not a second rank).
-models = { judgment = "opus --effort high", frontier = "claude-mythos-5-2 --effort high", code = "sonnet --effort high", research = "opus --effort high", bulk = "haiku --effort low", mechanical = "haiku --effort low", ui-automation = "sonnet --effort high" }
+# ui-automation (2026-11-21): Sonnet at high; a lead re-plans onto Opus when an attempt fails (an escalation, not a second rank).
+models = { judgment = "claude-opus-* --effort high", frontier = "claude-mythos-* --effort high", code = "claude-sonnet-* --effort high", research = "claude-opus-* --effort high", bulk = "claude-haiku-* --effort low", mechanical = "claude-haiku-* --effort low", ui-automation = "claude-sonnet-* --effort high" }
 
 [[service]]
 name = "claude-mit"
@@ -373,9 +390,9 @@ access = "cli-only"
 measured_only = true
 reserve_floor = 20.0
 note = "MIT Pro subscription profile; exact account binding in config/claude-accounts.toml"
-# Authenticated probes on 2026-12-10 served all three models below. Mythos 5.2 was
+# Authenticated probes on 2026-12-10 served Opus, Sonnet and Haiku 5.5. Mythos 5.2 was
 # rejected; Fable 5.2 reported exhausted usage credits, so frontier stays disabled.
-models = { judgment = "claude-opus-5-5 --effort high", code = "claude-sonnet-5-5 --effort high", research = "claude-opus-5-5 --effort high", bulk = "claude-haiku-5-5 --effort low", mechanical = "claude-haiku-5-5 --effort low", ui-automation = "claude-sonnet-5-5 --effort high" }
+models = { judgment = "claude-opus-* --effort high", code = "claude-sonnet-* --effort high", research = "claude-opus-* --effort high", bulk = "claude-haiku-* --effort low", mechanical = "claude-haiku-* --effort low", ui-automation = "claude-sonnet-* --effort high" }
 
 # The Claude Max plan's monthly API credits (an expiring $200 dollar grant; aiuse reports the pool
 # as provider `omp`, pool_id `anthropic:claude_api`, pool_family `claude`, window_id `claude-cloud-credits`).
@@ -398,7 +415,7 @@ agent = "pi"
 pool = ["omp", "claude"]
 good_at = { api-only = 1, judgment = 2, code = 13, bulk = 35 }
 billing = "credits"
-# Adversary rounds and other judgment slices (operator 2026-10-23): Opus 5.5 at high on the API credits
+# Adversary rounds and other judgment slices (operator 2026-10-23): Opus at high on the API credits
 # rather than on the shared Claude weekly window that ran out 2.6 days early on 2026-10-20. Rank 2 puts
 # it behind claude (1) in a plain `route`, ahead once claude is drained or an under-spent grant earns
 # the burn-first bonus. judgment_tier makes it eligible for judgment (frontier stays on claude/codex/
@@ -408,7 +425,7 @@ measured_only = true
 note = "Claude Max monthly API credits (expiring grant, aiuse omp/claude) via Pi Anthropic API; API-only work first, then judgment (adversary rounds), else code/bulk so the credits are spent before the reset."
 grant_days = 30
 access = "cli-only"
-models = { api-only = "anthropic/claude-sonnet-5-5 --effort high", judgment = "anthropic/claude-opus-5-5 --effort high", code = "anthropic/claude-sonnet-5-5 --effort high", bulk = "anthropic/claude-haiku-5-5 --effort low" }
+models = { api-only = "anthropic/claude-sonnet-* --effort high", judgment = "anthropic/claude-opus-* --effort high", code = "anthropic/claude-sonnet-* --effort high", bulk = "anthropic/claude-haiku-* --effort low" }
 
 [[service]]
 name = "codex"
@@ -558,13 +575,13 @@ models = { code = "claude-sonnet-5-5", bulk = "claude-haiku-5-5", mechanical = "
 
 [[service]]
 name = "antigravity-neon"
-cli = "antigravity (Gemini 4 Neon at high: frontier r3, judgment r2, ui-automation r2, research r11, code r13)"
+cli = "antigravity (Gemini Neon at high: frontier r3, judgment r2, ui-automation r2, research r11, code r13)"
 # Promoted 2026-11-21 (operator, Neon A3/A4 + Q3; canary passed 2026-11-21, lead 8ec213c7): neon at high (not xhigh) is a normal pool,
 # no longer a fallback behind codex and claude (`fallback_after` dropped) nor a last-resort research pool (`fallback_kinds` dropped;
 # research r11 competes on rank). Added 2026-11-19 at argon's ranks.
 good_at = { frontier = 3, judgment = 2, code = 13, research = 11, ui-automation = 2 }
 billing = "subscription"
-note = "Gemini 4 Neon at high effort, up to 512K context in Antigravity (1M is the Gemini API figure); Google AI Ultra 20x since 2026-11-21: one shared google:gemini 5-hour + weekly window for every Gemini model (2026-11-30: only Neon and Carbon remain in Antigravity Gemini pool routing; non-Gemini claude_gpt pool unaffected). A normal frontier, judgment, code, research and ui-automation pool (operator 2026-11-21)."
+note = "Gemini Neon at high effort, up to 512K context in Antigravity (1M is the Gemini API figure); Google AI Ultra 20x since 2026-11-21: one shared google:gemini 5-hour + weekly window for every Gemini model (2026-11-30: only Neon and Carbon remain in Antigravity Gemini pool routing; non-Gemini claude_gpt pool unaffected). A normal frontier, judgment, code, research and ui-automation pool (operator 2026-11-21)."
 judgment_tier = true
 pool = ["antigravity", "gemini"]
 window = "Gemini 5-hour"
@@ -574,10 +591,10 @@ models = { frontier = "gemini-*-neon --effort high", judgment = "gemini-*-neon -
 
 [[service]]
 name = "antigravity-carbon"
-cli = "antigravity (Gemini 4 Carbon at high: frontier r4, judgment r5, research r15)"
+cli = "antigravity (Gemini Carbon at high: frontier r4, judgment r5, research r15)"
 good_at = { frontier = 4, judgment = 5, research = 15 }
 billing = "subscription"
-note = "Gemini 4 Carbon at high effort, up to 512K context in Antigravity (1M is the Gemini API figure); shares the google:gemini 5-hour + weekly window with antigravity-neon on Google AI Ultra 20x (2026-11-30: only Neon and Carbon remain in Antigravity Gemini pool routing; non-Gemini claude_gpt pool unaffected). Ranked behind Neon for everyday efficiency (~32% higher token cost per task), selectable for deep architecture, security and research slices."
+note = "Gemini Carbon at high effort, up to 512K context in Antigravity (1M is the Gemini API figure); shares the google:gemini 5-hour + weekly window with antigravity-neon on Google AI Ultra 20x (2026-11-30: only Neon and Carbon remain in Antigravity Gemini pool routing; non-Gemini claude_gpt pool unaffected). Ranked behind Neon for everyday efficiency (~32% higher token cost per task), selectable for deep architecture, security and research slices."
 judgment_tier = true
 shares_pool = "antigravity-neon"
 window = "Gemini 5-hour"
