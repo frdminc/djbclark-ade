@@ -1,0 +1,23 @@
+#!/usr/bin/env -S python3 -I
+"""ade-cursor-trust: mark, check, list, and audit narrowed Cursor workspace trust. See docs/model-routing.md (B4b).
+
+  ade-cursor-trust mark PATH [--json]
+  ade-cursor-trust check PATH [--json]
+  ade-cursor-trust list [--json]
+  ade-cursor-trust doctor [--json]
+
+Writes `<CURSOR_DATA_DIR|~/.cursor>/projects/<slug>/.workspace-trusted` atomically for owned directories
+strictly inside `~/src`, `~/ops`, or configured worktree roots; refuses `$HOME`, `/`, container roots,
+outside paths, third-party git repositories, and unknown/corrupt marker formats.
+Exit 0 ok/trusted, 1 untrusted or doctor flagged `--trust`, 2 refusal/error.
+"""
+import os
+import sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+
+from ade_cursor_trust import main  # noqa: E402
+
+if __name__ == "__main__":
+    sys.exit(main())

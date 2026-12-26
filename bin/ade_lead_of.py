@@ -2231,6 +2231,22 @@ def launch_top_level_lead(
     if predecessor:
         argv += ["--label", f"ade.predecessor={predecessor}"]
     argv += ["--json", "--", brief]
+    if not remote_host:
+        provider = _flags_provider(flags)
+        if provider:
+            ctrust = _load_sibling("ade_cursor_trust")
+            env_map = env if env is not None else os.environ
+            home_raw = (env_map.get("HOME") or "").strip()
+            paseo_home_raw = (env_map.get("PASEO_HOME") or "").strip()
+            cursor_data_raw = (env_map.get("CURSOR_DATA_DIR") or "").strip()
+            home_path = Path(home_raw) if home_raw else None
+            paseo_home = Path(paseo_home_raw) if paseo_home_raw else None
+            cursor_data_dir = Path(cursor_data_raw) if cursor_data_raw else None
+            if ctrust.is_cursor_provider(provider, home=home_path, paseo_home=paseo_home):
+                try:
+                    ctrust.mark(cwd, home=home_path, cursor_data_dir=cursor_data_dir)
+                except ctrust.CursorTrustError as exc:
+                    raise EnsureError(f"refusing cursor lead launch in {cwd}: {exc}") from None
     try:
         proc = runner(argv, env=_launch_env(env), capture_output=True, text=True, timeout=300, check=False)
     except (OSError, subprocess.TimeoutExpired) as exc:

@@ -2650,6 +2650,30 @@ def observe_pi_extension_paths(*, home: Path | None = None) -> Observation | Non
     return Observation("settings", "pi-extension-paths", "ok", "Explicit absolute Pi extension paths exist")
 
 
+def observe_cursor_trust(
+    *,
+    home: Path | None = None,
+    paseo_home: Path | None = None,
+    cursor_data_dir: Path | None = None,
+) -> Observation | None:
+    """Verify Paseo's `cursor` provider command does not carry `--trust` and check Cursor trust marker drift.
+
+    Reads Paseo config key names only; never prints config values (docs/model-routing.md section B4b, #1852).
+    """
+    import ade_cursor_trust as ctrust  # noqa: PLC0415
+
+    report = ctrust.check_paseo_cursor_config(
+        home=home,
+        paseo_home=paseo_home,
+        cursor_data_dir=cursor_data_dir,
+    )
+    if report["status"] == "not-configured":
+        return None
+    if report["status"] == "ok":
+        return Observation("settings", "cursor-trust", "ok", report["detail"])
+    return Observation("settings", "cursor-trust", "error", report["detail"])
+
+
 def doctor(
     catalog: Catalog,
     *,
@@ -2822,6 +2846,11 @@ def doctor(
     if pi_paths is not None:
         obs.append(pi_paths)
         if pi_paths.status in ("missing", "error"):
+            hard_missing += 1
+    cursor_trust = observe_cursor_trust(home=wiring_home)
+    if cursor_trust is not None:
+        obs.append(cursor_trust)
+        if cursor_trust.status in ("missing", "error"):
             hard_missing += 1
     # TUI wiring (MCP registrations + skill links): gaps are advisory warn (exit 0);
     # only a broken roster or unreadable client config fails doctor.
