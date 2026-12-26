@@ -130,3 +130,222 @@ def test_write_never_overwrites_a_symlink_or_file(root):
     (root / "config/ade.toml").symlink_to(root / "config/missing")
     with pytest.raises(acx.ExportError, match="refusing"):
         acx.write_unified(root)
+
+
+def test_read_regular_helpers_reject_nul_invalid_utf8_and_oversized(tmp_path):
+    with pytest.raises(acx.ExportError, match="NUL"):
+        acx._read_regular_bytes(Path("bad\x00path.toml"))
+    bad_utf8 = tmp_path / "bad.toml"
+    bad_utf8.write_bytes(b"\xff\xfe")
+    with pytest.raises(acx.ExportError, match="UTF-8"):
+        acx._read_regular_text(bad_utf8)
+    big = tmp_path / "big.toml"
+    big.write_bytes(b"12345")
+    with pytest.raises(acx.ExportError, match="byte limit"):
+        acx._read_regular_bytes(big, max_bytes=4)
+
+
+def test_generate_unified_refuses_symlink_fifo_and_oversized_legacy_files(root, tmp_path):
+    gates = root / "config/gates.toml"
+    real_gates = tmp_path / "real-gates.toml"
+    shutil.copy2(gates, real_gates)
+
+    gates.unlink()
+    gates.symlink_to(real_gates)
+    with pytest.raises(acx.ExportError, match="symlink"):
+        acx.generate_unified(root)
+
+    gates.unlink()
+    os.mkfifo(gates)
+    with pytest.raises(acx.ExportError, match="not a regular file"):
+        acx.generate_unified(root)
+
+    gates.unlink()
+    with gates.open("wb") as handle:
+        handle.truncate(acx.MAX_CONFIG_BYTES + 1)
+    with pytest.raises(acx.ExportError, match="byte limit"):
+        acx.generate_unified(root)
+
+
+def test_check_unified_refuses_symlink_fifo_oversized_and_bad_utf8(root, tmp_path):
+    target = root / "config/ade.toml"
+    real_target = tmp_path / "real-ade.toml"
+    real_target.write_text(acx.generate_unified(root), encoding="utf-8")
+
+    target.symlink_to(real_target)
+    with pytest.raises(acx.ExportError, match="symlink"):
+        acx.check_unified(root)
+
+    target.unlink()
+    target.symlink_to(tmp_path / "does-not-exist")
+    with pytest.raises(acx.ExportError, match="symlink"):
+        acx.check_unified(root)
+
+    target.unlink()
+    os.mkfifo(target)
+    with pytest.raises(acx.ExportError, match="not a regular file"):
+        acx.check_unified(root)
+
+    target.unlink()
+    with target.open("wb") as handle:
+        handle.truncate(acx.MAX_CONFIG_BYTES + 1)
+    with pytest.raises(acx.ExportError, match="byte limit"):
+        acx.check_unified(root)
+
+    target.unlink()
+    target.write_bytes(b"\x80\x81")
+    with pytest.raises(acx.ExportError, match="UTF-8"):
+        acx.check_unified(root)
+
+
+def test_prove_equivalence_refuses_symlink_schema_file(root, tmp_path):
+    generated = acx.generate_unified(root)
+    schema = root / "config/ade.schema.json"
+    real_schema = tmp_path / "real-ade.schema.json"
+    shutil.copy2(schema, real_schema)
+    schema.unlink()
+    schema.symlink_to(real_schema)
+    with pytest.raises(acx.ExportError, match="symlink"):
+        acx.prove_equivalence(root, generated)
+
+
+def test_write_unified_refuses_dangling_symlink_without_temp_files(root):
+    (root / "config/ade.toml").symlink_to(root / "config/missing")
+    with pytest.raises(acx.ExportError, match="refusing"):
+        acx.write_unified(root)
+    assert list((root / "config").glob("ade.toml.*")) == []
+
+
+def test_write_unified_refuses_symlink_parent_dir(tmp_path):
+    real_repo = tmp_path / "real"
+    (real_repo / "config").mkdir(parents=True)
+    for name in LEGACY:
+        shutil.copy2(REPO / "tests/fixtures/config/legacy/config" / name, real_repo / "config" / name)
+    link_repo = tmp_path / "link"
+    link_repo.mkdir()
+    (link_repo / "config").symlink_to(real_repo / "config")
+    with pytest.raises(acx.ExportError, match="symlink"):
+        acx.write_unified(link_repo)
+    assert not (real_repo / "config/ade.toml").exists()
+    assert list((real_repo / "config").glob("ade.toml.*")) == []
+
+
+def test_write_unified_sets_mode_0644_and_cleans_temp_on_failure(root, monkeypatch):
+    old_umask = os.umask(0o077)
+    try:
+        written = acx.write_unified(root)
+    finally:
+        os.umask(old_umask)
+    assert (written.stat().st_mode & 0o777) == 0o644
+    assert list((root / "config").glob("ade.toml.*")) == []
+
+    written.unlink()
+
+    def fail_link(_src, _dst):
+        raise OSError("link failed")
+
+    monkeypatch.setattr(os, "link", fail_link)
+    with pytest.raises(acx.ExportError, match="cannot publish"):
+        acx.write_unified(root)
+    assert not written.exists()
+    assert list((root / "config").glob("ade.toml.*")) == []
+
+    def interrupt_link(_src, _dst):
+        raise KeyboardInterrupt("stop")
+
+    monkeypatch.setattr(os, "link", interrupt_link)
+    with pytest.raises(KeyboardInterrupt, match="stop"):
+        acx.write_unified(root)
+    assert not written.exists()
+    assert list((root / "config").glob("ade.toml.*")) == []
+
+    created_fds = []
+    closed_fds = []
+    real_mkstemp = acx.tempfile.mkstemp
+    real_close = os.close
+
+    def tracking_mkstemp(*args, **kwargs):
+        fd, name = real_mkstemp(*args, **kwargs)
+        created_fds.append(fd)
+        return fd, name
+
+    def tracking_close(fd):
+        closed_fds.append(fd)
+        return real_close(fd)
+
+    real_fdopen = os.fdopen
+
+    def fail_fdopen(fd, *args, **kwargs):
+        if fd in created_fds:
+            raise OSError("fdopen failed")
+        return real_fdopen(fd, *args, **kwargs)
+
+    monkeypatch.setattr(acx.tempfile, "mkstemp", tracking_mkstemp)
+    monkeypatch.setattr(os, "close", tracking_close)
+    monkeypatch.setattr(os, "fdopen", fail_fdopen)
+    with pytest.raises(acx.ExportError, match="cannot write temporary file"):
+        acx.write_unified(root)
+    assert len(created_fds) == 1
+    assert created_fds[0] in closed_fds
+    assert not written.exists()
+    assert list((root / "config").glob("ade.toml.*")) == []
+
+
+def test_generate_unified_wraps_malformed_toml_and_recursion_error(root, monkeypatch):
+    gates = root / "config/gates.toml"
+    gates.write_text("[broken\n", encoding="utf-8")
+    with pytest.raises(acx.ExportError, match="invalid TOML"):
+        acx.generate_unified(root)
+
+    def raise_recursion(_body):
+        raise RecursionError("too deep")
+
+    monkeypatch.setattr(acx.tomllib, "loads", raise_recursion)
+    with pytest.raises(acx.ExportError, match="invalid TOML"):
+        acx.generate_unified(root)
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        "[]",
+        "[   ]",
+        "[[]]",
+        "[[   ]]",
+        "[unclosed",
+        "[[unclosed]",
+        "[[a] ]",
+        "[a]]",
+        "[a] trailing",
+        "[[[a]]]",
+        '["unterminated]',
+        "not_a_header",
+    ],
+)
+def test_trailer_rejects_malformed_headers(header):
+    with pytest.raises(acx.ExportError):
+        acx._trailer(header)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "[]\n",
+        "[unclosed\n",
+        "[[a]\n",
+        "[a]]\n",
+        "k = [1, 2\n",
+        'k = "unterminated\n',
+        "k = [1}\n",
+    ],
+)
+def test_sections_rejects_malformed_headers_and_brackets(body):
+    with pytest.raises(acx.ExportError):
+        acx._sections(body)
+
+
+def test_render_rejects_invalid_kind_or_empty_parts():
+    with pytest.raises(acx.ExportError):
+        acx._render([("invalid", ("a",), "", "\n")], lambda _k, p, b: (p, b))
+    with pytest.raises(acx.ExportError):
+        acx._render([("table", ("a",), "", "\n")], lambda _k, _p, b: ((), b))
