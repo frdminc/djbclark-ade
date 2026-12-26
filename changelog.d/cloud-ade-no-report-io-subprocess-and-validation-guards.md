@@ -1,0 +1,3 @@
+### Security
+
+- Hardened `bin/ade_no_report.py` with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` regular-file checks, bounded reads, `dir_fd` + `O_EXCL` + `fchmod` before `fsync` atomic writes, strict JSON depth/finite-number/shape/bool validation, Unicode control/format/surrogate rejection, bounded `DEVNULL` subprocess execution with `errors="replace"` and argv validation, `KeyboardInterrupt` exit code `130`, and a linear O(N) `sanitize_diagnostic()` redactor covering keys, tokens, encoded URLs/headers/KV, webhooks, OVH keys, CLI/smuggling forms, CRLF preservation, ANSI/ISO-2022/bidi/surrogate stripping, and idempotence (#1931)

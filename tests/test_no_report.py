@@ -807,3 +807,361 @@ def test_unacked_done_rearms_for_new_round_done_file(w):
     assert w.scan(10) == {WORKER: nr.REPORTED}
     assert w.scan(1805) == {WORKER: "unacked-done-notified"}
     assert len(w.sender.sent) == 2
+
+
+# ---------------------------------------------------------------- security hardening tests
+
+def _join(*parts: str) -> str:
+    return "".join(parts)
+
+
+def test_io_hardening_rejects_symlinks_fifos_and_sets_private_modes(w, tmp_path):
+    # Symlink receipt is ignored and never followed.
+    target = tmp_path / "outside.json"
+    target.write_text(w.receipt.read_text())
+    sym_rec = w.state / "receipts" / "22222222-2222-4222-8222-222222222222.json"
+    sym_rec.symlink_to(target)
+    assert nr.load_receipt(sym_rec) is None
+
+    # FIFO does not block stub_identity, report_state, _done_identity, or load_receipt.
+    fifo = tmp_path / "pipe.json"
+    os.mkfifo(fifo)
+    assert nr.load_receipt(fifo) is None
+    assert nr.stub_identity(str(fifo)) is None
+    assert nr._done_identity(str(fifo)) is None
+    assert nr.report_state({"report": str(fifo), "done": str(tmp_path / "x.done"), "stub": {"dev": 1, "ino": 1, "size": 1}}) == "written"
+
+    # Private 0600 file modes hold even under permissive umask.
+    old_umask = os.umask(0o000)
+    try:
+        sd = tmp_path / "umask_state"
+        rp = nr.write_receipt(
+            agent_id=WORKER, lead=LEAD, cwd=str(tmp_path),
+            report=str(w.report), done=str(w.done), stub=None, state_dir=sd, now=T0,
+        )
+        assert rp.stat().st_mode & 0o777 == 0o600
+        assert sd.stat().st_mode & 0o777 == 0o700
+        assert (sd / "receipts").stat().st_mode & 0o777 == 0o700
+        # Marker creation also enforces 0600 and refuses symlink parent.
+        mk_dir = tmp_path / "mk"
+        mk_dir.mkdir()
+        done_p = mk_dir / "r.md.done"
+        ident = nr._create_marker({"done": str(done_p)}, "NO-REPORT: test\n")
+        assert ident is not None and done_p.stat().st_mode & 0o777 == 0o600
+        sym_dir = tmp_path / "sym_mk"
+        sym_dir.symlink_to(mk_dir)
+        with pytest.raises(OSError):
+            nr._create_marker({"done": str(sym_dir / "other.done")}, "NO-REPORT: x\n")
+        # _neutralize_marker refuses symlink without touching target.
+        sym_done = mk_dir / "sym.done"
+        sym_done.symlink_to(done_p)
+        nr._neutralize_marker({"done": str(sym_done)}, "NO-REPORT: test\n", ident)
+        assert done_p.read_text() == "NO-REPORT: test\n"
+    finally:
+        os.umask(old_umask)
+
+
+def test_io_hardening_rejects_symlink_state_receipts_and_lock(w, tmp_path):
+    real_dir = tmp_path / "real_state"
+    real_dir.mkdir()
+    sym_state = tmp_path / "sym_state"
+    sym_state.symlink_to(real_dir)
+    with pytest.raises(nr.NoReportError):
+        nr.write_receipt(
+            agent_id=WORKER, lead=LEAD, cwd=str(tmp_path),
+            report=str(w.report), done=str(w.done), stub=None, state_dir=sym_state, now=T0,
+        )
+    # Symlinked receipts dir fails scan and CLI list.
+    bad_sd = tmp_path / "bad_sd"
+    bad_sd.mkdir()
+    (bad_sd / "receipts").symlink_to(w.state / "receipts")
+    with pytest.raises(nr.NoReportError):
+        nr.scan(nr.Config(state_dir=bad_sd, now=lambda: T0, probe=FakeProbe(snap()), sender=Sender()))
+    assert run_cli("list", "--state-dir", str(bad_sd)).returncode == 2
+    # Symlinked watch.lock is rejected.
+    lock_target = tmp_path / "lock_target"
+    lock_target.write_text("")
+    lock_sd = tmp_path / "lock_sd"
+    (lock_sd / "receipts").mkdir(parents=True)
+    (lock_sd / "watch.lock").symlink_to(lock_target)
+    with pytest.raises(OSError):
+        nr.scan(nr.Config(state_dir=lock_sd, now=lambda: T0, probe=FakeProbe(snap()), sender=Sender()))
+    # Atomic write rejects NaN/Infinity and leaves no temp file.
+    with pytest.raises(ValueError):
+        nr._write_atomic(tmp_path / "nan.json", {"x": float("nan")})
+    assert list(tmp_path.glob("*.tmp")) == []
+
+
+def test_json_and_input_validation_rejects_malformed_payloads(w, tmp_path):
+    def write_raw(name: str, payload: bytes) -> Path:
+        p = w.state / "receipts" / name
+        p.write_bytes(payload)
+        return p
+
+    base = json.loads(w.receipt.read_text())
+    aid = WORKER
+    # Oversized, NUL, invalid UTF-8, lone surrogate, deep nesting, NaN/Infinity.
+    assert nr.load_receipt(write_raw(f"{aid}.json", b" " * (nr.MAX_RECEIPT_BYTES + 1))) is None
+    assert nr.load_receipt(write_raw(f"{aid}.json", w.receipt.read_bytes() + b"\x00")) is None
+    assert nr.load_receipt(write_raw(f"{aid}.json", b'{"a": "\xff"}')) is None
+    assert nr.load_receipt(write_raw(f"{aid}.json", b"[" * 40 + b"]" * 40)) is None
+    for bad_const in (b"NaN", b"Infinity", b"-Infinity"):
+        raw = json.dumps({**base, "idle_since": 0}).replace('"idle_since": 0', '"idle_since": ' + bad_const.decode()).encode()
+        assert nr.load_receipt(write_raw(f"{aid}.json", raw)) is None
+    with pytest.raises(ValueError):
+        nr._loads_json_strict('{"a": "\ud800"}', max_bytes=1024)
+    with pytest.raises(ValueError):
+        nr._loads_json_strict('{"a": 1}\x00', max_bytes=1024)
+    with pytest.raises(ValueError):
+        nr._loads_json_strict("{" * 33 + "}" * 33, max_bytes=1024, max_depth=32)
+
+    # Shape, bool-as-int, state, path traversal, and Unicode control/format/surrogate checks.
+    bad_mutations = [
+        {"version": True},
+        {"stub": {"dev": True, "ino": 1, "size": 1}},
+        {"stub": {"dev": 1, "ino": -1, "size": 1}},
+        {"state": "unknown-state"},
+        {"report": "/tmp/a/../b-report.md", "done": "/tmp/a/../b-report.md.done"},
+        {"report": "/tmp/a\u200b-report.md", "done": "/tmp/a\u200b-report.md.done"},
+        {"report": "/tmp/a\u202e-report.md", "done": "/tmp/a\u202e-report.md.done"},
+        {"report": "/tmp/a\u2028-report.md", "done": "/tmp/a\u2028-report.md.done"},
+        {"report": "/tmp/a\u2029-report.md", "done": "/tmp/a\u2029-report.md.done"},
+        {"done": base["report"]},
+        {"workspace_id": "wks_\u200b1"},
+        {"launch_id": "id\x07"},
+        {"pi_cap_handled": "true"},
+        {"marker_stat": [1, True]},
+        {"unacked_done_key": [1, 2, -3]},
+        {"idle_since": True},
+    ]
+    for mut in bad_mutations:
+        rec = {**base, **mut}
+        assert nr.load_receipt(write_raw(f"{aid}.json", json.dumps(rec).encode("utf-8"))) is None, mut
+
+    for bad_kw in (
+        {"now": float("nan")},
+        {"now": float("inf")},
+        {"now": True},
+        {"stub": {"dev": 1, "ino": 1, "size": True}},
+        {"report": "/r/../x.md", "done": "/r/../x.md.done"},
+        {"report": "/r/x\u202e.md", "done": "/r/x\u202e.md.done"},
+        {"report": "/r/x\ud800.md", "done": "/r/x\ud800.md.done"},
+        {"done": "/r/a-report.md"},
+        {"workspace_id": "w\x00x"},
+    ):
+        kw = dict(agent_id=WORKER, lead=LEAD, cwd="/x", report="/r/a-report.md", done="/r/a-report.md.done", stub=None, state_dir=tmp_path / "s")
+        kw.update(bad_kw)
+        with pytest.raises(nr.NoReportError):
+            nr.write_receipt(**kw)
+
+    # Probe fails closed on malformed agent ids, non-list pages, and non-dict entries.
+    with pytest.raises(nr.ProbeError):
+        nr.DaemonProbe(client=FakeClient(info())).snapshot("not-a-uuid")
+    assert nr.DaemonProbe(client=FakeClient(info(status="idle"), entries=["bad"])).snapshot(WORKER).turn_ended is False
+    bad_info = {"Status": "idle\x07", "Archived": "false", "PendingPermissions": [], "UpdatedAt": "t\u202e1"}
+    snap_bad = nr.DaemonProbe(client=FakeClient(bad_info, entries("user_message", "assistant_message"))).snapshot(WORKER)
+    assert snap_bad.status == "" and snap_bad.archived is False and snap_bad.updated_at == ""
+
+
+def test_subprocess_guards_and_main_validation(tmp_path, monkeypatch, capsys):
+    warnings: list[str] = []
+    # Argv validation.
+    for bad_argv in ([], "ls", ["/bin/true", 1], ["relative/bin"], ["/bin/true", "a\x00b"], ["/bin/true", "a\ud800b"]):
+        assert nr._run_bounded(bad_argv, warnings) is None
+    assert warnings
+
+    # DEVNULL stdin and UTF-8 replacement decoding.
+    proc = nr._run_bounded(
+        [sys.executable, "-c", "import sys; d=sys.stdin.read(); sys.stdout.buffer.write(b'ok:'+d.encode()+b'\\xff')"],
+        warnings,
+    )
+    assert proc is not None and proc.returncode == 0 and proc.stdout == "ok:\ufffd"
+
+    # Timeout terminates child cleanly.
+    t_warnings: list[str] = []
+    assert nr._run_bounded([sys.executable, "-c", "import time; time.sleep(5)"], t_warnings, timeout=0.2) is None
+    assert any("timed out" in m for m in t_warnings)
+
+    # Output cap terminates child cleanly.
+    o_warnings: list[str] = []
+    assert nr._run_bounded([sys.executable, "-c", "import sys; sys.stdout.write('x'*5000)"], o_warnings, max_output_bytes=256) is None
+    assert any("exceeded limit" in m for m in o_warnings)
+
+    # _has_open_card fails closed on invalid JSON constants, depth, and invalid agent_id.
+    import ade_subagent_stalls as st
+    assert nr._has_open_card(st, st.make_config(tmp_path, paseo=Path("/bin/true")), "bad-id", []) is True
+
+    class Proc:
+        def __init__(self, out):
+            self.returncode, self.stdout, self.stderr = 0, out, ""
+    monkeypatch.setattr(st, "_daemon_client", lambda cfg: None)
+    for bad_out in ('{"PendingPermissions": NaN}', "[" * 40 + "]" * 40, None):
+        monkeypatch.setattr(st, "_run", lambda argv, w, bad_out=bad_out: Proc(bad_out))
+        assert nr._has_open_card(st, st.make_config(tmp_path, paseo=Path("/bin/true")), LEAD, []) is True
+
+    # CLI rejects non-finite numbers and control chars; KeyboardInterrupt returns 130.
+    empty = str(tmp_path / "empty")
+    for args in (
+        ("scan", "--grace-s", "nan", "--state-dir", empty),
+        ("scan", "--grace-s", "inf", "--state-dir", empty),
+        ("scan", "--prune-days", "-1", "--state-dir", empty),
+        ("scan", "--prune-days", "nan", "--state-dir", empty),
+        ("scan", "--daemon-url", "http://127.0.0.1:1\x07", "--state-dir", empty),
+        ("scan", "--paseo", "/bin/true\u200b", "--state-dir", empty),
+    ):
+        assert run_cli(*args).returncode == 2, args
+
+    def raise_interrupt(*a, **k):
+        raise KeyboardInterrupt()
+    monkeypatch.setattr(nr, "scan", raise_interrupt)
+    monkeypatch.setattr(nr, "DaemonProbe", lambda url=None: type("P", (), {"client": type("C", (), {"list_agents": lambda self: []})()})())
+    monkeypatch.setattr(nr, "make_sender", lambda *a, **k: (lambda lead, text: "sent"))
+    assert nr.main(["scan", "--state-dir", empty]) == 130
+    assert "interrupted" in capsys.readouterr().err
+
+
+def test_sanitize_diagnostic_core_webhooks_ovh_extra_and_idempotence():
+    s = nr.sanitize_diagnostic
+    cases = [
+        ("pem_rsa", _join("-----BEGIN RSA ", "PRIVATE KEY-----\nMIIEowIBAAKCAQEA", "0123456789ABCDEF", "\n-----END RSA ", "PRIVATE KEY-----"), ("0123456789ABCDEF", "BEGIN RSA"), ()),
+        ("pgp_priv", _join("-----BEGIN PGP ", "PRIVATE KEY BLOCK-----\nlQOYBG", "AbCdEf1234567890", "\n-----END PGP ", "PRIVATE KEY BLOCK-----"), ("AbCdEf1234567890", "BEGIN PGP"), ()),
+        ("pem_esc", _join('{"k": "-----BEGIN OPENSSH ', "PRIVATE KEY-----\\nb3BlbnNzaC1rZXktdjE=", "ABCDEFGH1234", "\\n-----END OPENSSH ", 'PRIVATE KEY-----"}'), ("ABCDEFGH1234", "BEGIN OPENSSH"), ()),
+        ("pem_trunc", _join("-----BEGIN EC ", "PRIVATE KEY-----\nMHcCAQEEI", "TruncSecret123456", "\n\nafter"), ("TruncSecret123456", "BEGIN EC"), ("after",)),
+        ("ppk_hash_only", _join("Private-Hash: ", "0123456789abcdef", "fedcba9876543210"), ("0123456789abcdef",), ("Private-Hash:",)),
+        ("ppk_mac_only", _join("Private-MAC: ", "deadbeef01234567", "89abcdef01234567"), ("deadbeef01234567",), ("Private-MAC:",)),
+        ("ppk_esc", _join("PuTTY-User-Key-File-3: ssh-ed25519\\nPrivate-Lines: 2\\n", "AAAAAAAAAAAAAAAAAAAAAA==", "\\n", "BBBBBBBBBBBBBBBBBBBBBB==", "\\nPrivate-MAC: ", "aabbccddeeff001122334455"), ("AAAAAAAAAAAAAAAAAAAAAA", "BBBBBBBBBBBBBBBBBBBBBB", "aabbccddeeff001122334455"), ("Private-Lines: 2", "Private-MAC:")),
+        ("der_b64_ed25519", _join("MC4CAQAw", "BQYDK2VwBCIEI", "AbCdEf0123456789", "GhIjKlMnOpQrStUvWxYz1234567890AB"), ("AbCdEf0123456789",), ()),
+        ("pkcs8_rsa_80", _join("MIIEvgIBADANBgkqhkiG9w0", "BAQEFAASCBKcwggSjAgEAAoIBAQC7", "Z3h5Z2hpamtsbW5vcHFyc3R1dnd4eXpBQkNERUZHSElKS0xNTk9QUVJTVFVWV1hZWjAxMjM0"), ("Z3h5Z2hp",), ()),
+        ("pkcs8_ec_80", _join("MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEH", "BG0wawIBAQQg", "Z3h5Z2hpamtsbW5vcHFyc3R1dnd4eXpBQkNERUZHSElKS0xNTk9QUVJTVFVW"), ("Z3h5Z2hp",), ()),
+        ("age_secret", _join("age-secret-key-1", "qpzry9x8", "gf2tvdw0", "s3jn54khce6m"), (_join("qpzry9x8", "gf2tvdw0"),), ()),
+        ("google_aiza", _join("AIza", "SyFakeKey01234567890", "abcdefghijklmno"), ("SyFakeKey01234567890",), ()),
+        ("gitlab_pat", _join("glpat-", "FakeGitLabTok0123456789"), ("FakeGitLabTok0123456789",), ()),
+        ("hf_tok", _join("hf_", "FakeHuggingFaceTok0123456789"), ("FakeHuggingFaceTok0123456789",), ()),
+        ("openai_sk", _join("sk-proj-", "FakeOpenAiKey0123456789", "abcdef"), ("FakeOpenAiKey0123456789",), ()),
+        ("jwt", _join("eyJhbGciOiJIUzI1NiJ9.", "eyJzdWIiOiIxMjM0NTY3ODkwIn0.", "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"), ("SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV",), ()),
+        ("digest", _join('Authorization: Digest username="u", realm="r", nonce="abc123", response="deadbeef01234567"'), ("deadbeef01234567", "abc123"), ("Authorization: Digest",)),
+        ("cookie_hdr", _join("Cookie: sid=", "supersecret123", "; csrf=xyz789"), ("supersecret123", "xyz789"), ("Cookie:",)),
+        ("auth_bearer", _join("Authorization: Bearer ", "my_fake_bearer_tok_12345"), ("my_fake_bearer_tok_12345",), ("Authorization: Bearer",)),
+        ("auth_basic", _join("Authorization: Basic ", "dXNlcjpzdXBlcnNlY3JldA=="), ("dXNlcjpzdXBlcnNlY3JldA==",), ("Authorization: Basic",)),
+        ("enc1_url", _join("https%3A%2F%2F", "bob", "%3A", "s3cr3t", "%40example.com%2Fapi"), ("s3cr3t", "bob"), ("example.com",)),
+        ("enc2_url", _join("https%253A%252F%252F", "bob", "%253A", "s3cr3t", "%2540example.com%252Fapi"), ("s3cr3t", "bob"), ("example.com",)),
+        ("enc_mixed", _join("https://", "bob", "%253A", "s3cr3t", "%40example.com/api"), ("s3cr3t", "bob"), ("example.com",)),
+        ("enc1_kv", _join("password%3D", "s3cr3tpw", "%26ok%3D1"), ("s3cr3tpw",), ("ok%3D1",)),
+        ("enc2_kv", _join("token%253D", "s3cr3ttok", "%2526ok%253D1"), ("s3cr3ttok",), ("ok%253D1",)),
+        ("enc1_bearer", _join("Authorization%3A%20Bearer%20", "tok_abc_123"), ("tok_abc_123",), ("Bearer%20",)),
+        ("enc2_cookie", _join("Cookie%253A%2520sid%253D", "cook_sec_99"), ("cook_sec_99",), ("Cookie%253A",)),
+        ("discord_1", _join("https://discord.com/api/webhooks/1/", "fake_discord_tok_0123456789"), ("fake_discord_tok_0123456789",), ("webhooks/1/",)),
+        ("discord_22", _join("https://discord.com/api/v10/webhooks/1234567890123456789012/", "fake_discord_tok_abcdef0123"), ("fake_discord_tok_abcdef0123",), ()),
+        ("slack_short", _join("https://hooks.slack.com/services/T1/B2/", "shorttok9"), ("shorttok9",), ("hooks.slack.com/services/",)),
+        ("slack_gov", _join("https://hooks.slack-gov.com/services/T111/B222/", "govtok12345"), ("govtok12345",), ("hooks.slack-gov.com/services/",)),
+        ("ovh_consumer_key", _join("ovh_consumer_key=", "ck_fake_123456789"), ("ck_fake_123456789",), ("ovh_consumer_key=",)),
+        ("ovh_cons_key_q", _join("'ovh_cons_key': '", "ck_quoted_999", "'"), ("ck_quoted_999",), ("'ovh_cons_key':",)),
+        ("ovh_app_key", _join("X-Ovh-Application: ", "ak_fake_987654"), ("ak_fake_987654",), ("X-Ovh-Application:",)),
+        ("red_smug_url", _join("https://[REDACTED]:", "real_secret", "@example.com/p"), ("real_secret",), ("example.com",)),
+        ("red_smug_at", _join("https://[REDACTED]@", "real_secret", "@example.com/p"), ("real_secret",), ("example.com",)),
+        ("red_smug_bearer", _join('curl -H "Authorization: Bearer [REDACTED] ', 'real_secret"'), ("real_secret",), ("Authorization: Bearer [REDACTED]",)),
+        ("red_smug_kv", _join("token=[REDACTED]:", "real_secret"), ("real_secret",), ("token=[REDACTED]",)),
+        ("eq_dbl_slash_red_red_sp", _join("token=//[REDACTED]:", "real_secret", " ok"), ("real_secret",), ("ok",)),
+        ("dbl_slash_eq_red_sp", _join("//token=", "real_secret", " ok"), ("real_secret",), ("ok",)),
+        ("slash_only_pw_bare", _join("https://alice:", "real_secret", "/path"), ("real_secret", "alice"), ("/path",)),
+        ("red_at_bare_tok", _join("https://[REDACTED]@", "real_secret_tok", "/path"), ("real_secret_tok",), ("/path",)),
+        ("cli_bearer_dbl_slash_red_red", _join('curl -H "Authorization: Bearer //[REDACTED]:[REDACTED] ', 'real_secret"'), ("real_secret",), ("Bearer [REDACTED]",)),
+        ("cli_u_attached", _join("curl -ualice:", "real_secret", " https://example.com"), ("real_secret", "alice"), ("https://example.com",)),
+        ("at_slash_bare", _join("https://alice@", "host:real_secret", "/path"), ("real_secret",), ("/path",)),
+        ("crlf_hdr", _join("Authorization: Bearer ", "tok123", "\r\nX-Request-Id: req-42"), ("tok123",), ("X-Request-Id: req-42",)),
+        ("crlf_hdr_esc", _join("Authorization: Bearer ", "tok123", "\\r\\nX-Request-Id: req-42"), ("tok123",), ("\\r\\nX-Request-Id: req-42",)),
+        ("json_esc_auth", _join('{\\"Authorization\\": \\"Bearer ', 'tok123', '\\r\\nX-Ok: 1\\", \\"x\\": 2}'), ("tok123",), ("X-Ok: 1", '\\"x\\": 2')),
+        ("json_esc_kv", _join('{\\"password\\": \\"my\\\\\\"pw', '123\\"}'), ("my\\", "pw123"), ('\\"password\\"',)),
+        ("query_sig", _join("https://s3.example.com/a?X-Amz-Signature=", "deadbeef012345", "&foo=bar"), ("deadbeef012345",), ("foo=bar",)),
+        ("prose_auth_pw", _join("authenticated with password ", "hunter2"), ("hunter2",), ("authenticated with password",)),
+        ("basic_b64", _join("Basic ", "dXNlcjpwYXNzMTIz"), ("dXNlcjpwYXNzMTIz",), ("Basic ",)),
+    ]
+    for name, raw, hide, keep in cases:
+        out = s(raw)
+        assert s(out) == out, f"{name} not idempotent: {out!r}"
+        for h in hide:
+            assert h not in out, f"{name} leaked {h!r}: {out!r}"
+        for k in keep:
+            assert k in out, f"{name} dropped {k!r}: {out!r}"
+
+    # trail_cli 7/7
+    for ch in (",", ";", ".", "]", ")", '"', "'"):
+        out = s(_join("curl --token ", "sec123", ch))
+        assert "sec123" not in out and out.endswith(f"[REDACTED]{ch}") and s(out) == out
+        uout = s(_join("https://u:", "sec123", "@example.com/p", ch))
+        assert "sec123" not in uout and uout.endswith(f"/p{ch}") and s(uout) == uout
+
+    # 9/9 preservation
+    for raw in (
+        "calling hf_helper() succeeded",
+        "the bearer token is missing",
+        "token expired before retry",
+        "token_ttl=3600",
+        "git push -u origin main",
+        "https://example.com:8443/api/v1",
+        "http://[::1]:8080/health",
+        "Basic authentication failed",
+        "worker 35f8c57d-8a9d-46ee-8e03-b2f1f3a21bd9 failed: PermissionError: /tmp/x",
+    ):
+        assert s(raw) == raw, raw
+
+    # Non-str / bytes / limit handling.
+    assert s(None) == ""
+    assert s(b"ok\xff") == "ok\ufffd"
+    assert len(s("a" * 50, limit=10)) == 10 and s("a" * 50, limit=10).endswith("...")
+
+
+def test_sanitize_diagnostic_ansi_and_linear_time():
+    import time
+    import unicodedata
+
+    s = nr.sanitize_diagnostic
+    ansi_cases = [
+        ("\x1b[31mred\x1b[0m", "red"),
+        ("\x1b[38;5;196mx\x1b[m", "x"),
+        ("\x1b[38;2;1;2;3mx\x1b[0m", "x"),
+        ("\x1b[?25lx\x1b[?25h", "x"),
+        ("\x9b31mx\x9b0m", "x"),
+        ("\x1b]0;title\x07ok", "ok"),
+        ("\x1b]8;;https://evil\x1b\\ok\x1b]8;;\x1b\\", "ok"),
+        ("\x9d0;t\x9cok", "ok"),
+        ("\x1b]0;title\nok", "\nok"),
+        ("\x1bPqdata\x1b\\ok", "ok"),
+        ("\x90data\x9cok", "ok"),
+        ("\x1bXdata\x1b\\ok", "ok"),
+        ("\x1b^data\x1b\\ok", "ok"),
+        ("\x1b_data\x1b\\ok", "ok"),
+        ("\x1bcok", "ok"),
+        ("\x1b#8ok", "ok"),
+        ("\x1b(Bok", "ok"),
+        ("\x1b$Bok", "ok"),
+        ("\x1b$(Dok", "ok"),
+        ("\x1b%Gok", "ok"),
+        ("\x1b%/@ok", "ok"),
+        ("\x0eok\x0f", "ok"),
+        ("a\u200bb\u200cc\u200dd\ufeffe", "abcde"),
+        ("a\u202eb\u2066c\u2069d\u200ee", "abcde"),
+        ("a\U000e0041\U000e007fb", "ab"),
+        ("a\ud800b\udfffc", "abc"),
+    ]
+    assert len(ansi_cases) == 26
+    for raw, want in ansi_cases:
+        got = s(raw)
+        assert got == want and s(got) == got
+        assert not any(unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp", "Cs") and c != "\n" for c in got)
+
+    # Linear O(N) performance (<0.05s at 50k-100k).
+    for name, payload in (
+        ("https_slashes", "https://" + "/" * 100000),
+        ("slash_at", "/@" * 50000),
+        ("eq_dbl_open", "=//" * 33333),
+        ("brack_dbl_slash", "[::1]//" * 14285),
+        ("https_bare_at", "https://" + "a" * 100000 + "@"),
+        ("pct_mixed", "a%3A%253A%40%2540" * 6000),
+        ("Basic_", "Basic_" * 16666),
+    ):
+        t0 = time.perf_counter()
+        s(payload)
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 0.05, f"{name} took {elapsed:.4f}s"
+
