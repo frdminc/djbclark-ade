@@ -714,8 +714,8 @@ def test_fallback_sanitizer_timings_linear():
         assert elapsed < 0.5, f"{name} took {elapsed:.4f}s"
 
     base = _join("Bea", "rer ") + "[" * 10_000
-    t_small = max(min(_time_call(lambda: fb(base, max_len=None)) for _ in range(3)), 1e-4)
-    t_large = min(_time_call(lambda: fb(base * 5, max_len=None)) for _ in range(3))
+    t_small = max(min(_time_cpu_call(lambda: fb(base, max_len=None)) for _ in range(3)), 1e-4)
+    t_large = min(_time_cpu_call(lambda: fb(base * 5, max_len=None)) for _ in range(3))
     assert t_large / t_small < 15.0, f"scaling {t_large:.4f}s / {t_small:.4f}s"
 
 
@@ -723,6 +723,12 @@ def _time_call(fn) -> float:
     start = time.perf_counter()
     fn()
     return time.perf_counter() - start
+
+
+def _time_cpu_call(fn) -> float:
+    start = time.process_time()
+    fn()
+    return time.process_time() - start
 
 
 def test_copied_skill_install_standalone_and_marker_resolution(tmp_path: Path):

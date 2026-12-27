@@ -103,7 +103,7 @@ _FB_CLI_STOP = frozenset(" \t\r\n\"'")
 _FB_AUTHORITY_STOP = frozenset("/?#\"'<>")
 _FB_ENV_RE = re.compile(r"^\$\{[A-Za-z_][A-Za-z0-9_]*\}$")
 _FB_URL_SCHEME_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]{0,15}://")
-_FB_TOKEN_RE = re.compile(
+_FB_MASKED_RE = re.compile(
     r"(?<![A-Za-z0-9])(?:"
     r"sk-(?:proj|svcacct|admin|ant|or-v1|live|test)-[A-Za-z0-9_-]{12,}"
     r"|sk-(?!redacted\b)[A-Za-z0-9_-]{20,}"
@@ -226,7 +226,10 @@ def _fb_scan_value(text: str, start: int, stops: frozenset[str]) -> tuple[str, i
     i, n = start, len(text)
     while i < n and text[i] not in stops:
         # Keep an existing [REDACTED] marker whole so a second pass sees the same placeholder value.
-        i += len(_REDACTED) if text.startswith(_REDACTED, i) else 1
+        if text[i] == "[" and i + 1 < n and text[i + 1] == "R" and text.startswith(_REDACTED, i):
+            i += len(_REDACTED)
+        else:
+            i += 1
     return "", start, i, i
 
 
@@ -354,7 +357,7 @@ def _fallback_sanitize_diagnostic(
     else:
         text = value if type(value) is str else str(value)
     text = _strip_controls_and_ansi(text[:_FALLBACK_MAX_RAW_CHARS])
-    text = _FB_TOKEN_RE.sub(_REDACTED, text)
+    text = _FB_MASKED_RE.sub(_REDACTED, text)
     text = _fb_url_userinfo(_FB_WEBHOOK_RE.sub(_fb_webhook, text))
     text = _fb_replace_values(text, _FB_HEADER_RE, frozenset("\n"), _fb_keep_placeholder, wrap_newline=single_line)
     text = _fb_replace_values(text, _FB_BEARER_RE, _FB_KV_STOP, _fb_bearer)
