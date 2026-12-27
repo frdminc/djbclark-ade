@@ -2205,6 +2205,10 @@ def standby_lead_brief(repo: str, cwd: str, attempt_id: str) -> str:
 class LeadAgentCreateFailed(EnsureError):
     """Paseo returned the explicit AGENT_CREATE_FAILED code."""
 
+    def __init__(self, message: str, *, agent_absent_verified: bool = False) -> None:
+        super().__init__(message)
+        self.agent_absent_verified = agent_absent_verified
+
 
 def _paseo_json_list(
     argv: list[str], env: Mapping[str, str], runner: Callable[..., Any],
@@ -2221,6 +2225,10 @@ def _paseo_json_list(
 def _check_lead_provider(
     repo: str, provider: str | None, paseo: str, env: Mapping[str, str], remote_host: str | None = None,
 ) -> None:
+    if remote_host and not SERVER_ID_RE.fullmatch(remote_host):
+        raise EnsureError(f"invalid remote_host selector: {remote_host!r}")
+    if not isinstance(provider, str) or not provider:
+        raise EnsureError(f"missing Paseo provider for {repo}; no lead opened")
     argv = [paseo, *(["--host", remote_host] if remote_host else []), "provider", "ls", "--json"]
     try:
         rows = _paseo_json_list(argv, _launch_env(env), runner=subprocess.run)
@@ -2237,21 +2245,35 @@ def _check_lead_provider(
 
 def _archive_failed_lead_workspace(
     prefix: list[str], workspace_id: str, env: Mapping[str, str], runner: Callable[..., Any],
-) -> str:
+    creating_attempt: str | None,
+) -> tuple[bool, str]:
+    """Return whether agent absence was verified, independently of workspace archive success."""
     try:
         agents = _paseo_json_list([*prefix, "ls", "-ag", "--json"], env, runner)
-        if any("workspaceId" not in row or row["workspaceId"] == workspace_id for row in agents):
-            return "workspace retained (agent membership is nonempty or unknown)"
+    except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
+        return False, f"workspace retained (agent list could not be verified: {exc})"
+    for row in agents:
+        workspace = row.get("workspaceId")
+        if not isinstance(workspace, str) or not workspace or workspace == workspace_id:
+            return False, "workspace retained (agent membership is nonempty or unknown)"
+        if creating_attempt:
+            labels = row.get("labels")
+            if not isinstance(labels, dict) or labels.get("ade.creating_attempt") == creating_attempt:
+                return False, "workspace retained (creation attempt has an agent or labels are unknown)"
+
+    try:
         terminals = _paseo_json_list([*prefix, "terminal", "ls", "--workspace", workspace_id, "--json"], env, runner)
         if terminals:
-            return "workspace retained (terminals are present)"
+            return True, "workspace retained (terminals are present)"
         proc = runner([*prefix, "workspace", "archive", workspace_id, "--json"], env=env,
                       capture_output=True, text=True, timeout=30, check=False)
         if proc.returncode == 0:
-            return "empty workspace archived"
-        return f"workspace archive failed (rc {proc.returncode})"
+            return True, "empty workspace archived"
+        detail = (proc.stderr or proc.stdout or "").strip()[:160]
+        result = f"workspace archive failed (rc {proc.returncode})"
+        return True, f"{result}: {detail}" if detail else result
     except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
-        return f"workspace cleanup could not be verified ({type(exc).__name__})"
+        return True, f"workspace cleanup could not be verified ({type(exc).__name__})"
 
 
 def launch_top_level_lead(
@@ -2295,7 +2317,7 @@ def launch_top_level_lead(
             if start is None:
                 continue
             try:
-                payload = json.loads(output[start.start():])
+                payload, _ = json.JSONDecoder().raw_decode(output, start.start())
             except ValueError:
                 continue
             error = payload.get("error") if isinstance(payload, dict) else None
@@ -2303,10 +2325,13 @@ def launch_top_level_lead(
                 continue
             message = f"paseo run failed (rc {proc.returncode}): AGENT_CREATE_FAILED: {str(error.get('message'))[:300]}"
             ids = re.findall(r"^Created workspace (wks_[0-9a-f]{16}) - ", proc.stderr or "", re.MULTILINE)
+            agent_absent_verified = False
             if len(ids) == 1:
-                result = _archive_failed_lead_workspace([paseo, *host_prefix], ids[0], _launch_env(env), runner)
+                agent_absent_verified, result = _archive_failed_lead_workspace(
+                    [paseo, *host_prefix], ids[0], _launch_env(env), runner, creating_attempt,
+                )
                 message += f"; {ids[0]}: {result}"
-            raise LeadAgentCreateFailed(message)
+            raise LeadAgentCreateFailed(message, agent_absent_verified=agent_absent_verified)
         raise EnsureError(f"paseo run failed (rc {proc.returncode}): {(proc.stdout or proc.stderr or '').strip()[:300]}")
     try:
         agent_id = json.loads(proc.stdout)["agentId"]
@@ -2935,6 +2960,8 @@ def ensure_repo_lead(
                 new_id = launch(clean, cwd=where, flags=flags, brief=standby, predecessor=dead_id, paseo=paseo, env=e,
                                 **launch_opts)
             except LeadAgentCreateFailed as exc:
+                if not exc.agent_absent_verified:
+                    raise EnsureError(f"{exc}; fleet creation reservation kept because agent absence could not be verified") from exc
                 try:
                     fleads.release_lead_create(fclient, clean, begin_res)
                 except fleads.FleetLeadError as release_error:

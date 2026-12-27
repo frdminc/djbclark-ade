@@ -4,6 +4,7 @@ Paseo is stubbed everywhere: no real `paseo run`, no real `paseo send`, no route
 """
 from __future__ import annotations
 
+from functools import partial
 import json
 import re
 from pathlib import Path
@@ -359,8 +360,10 @@ CREATE_ERROR = {"error": {"code": "AGENT_CREATE_FAILED", "message": "Provider 'h
         ([{"workspaceId": OTHER_WORKSPACE}], [], 0, "empty workspace archived", 4),
         ([{"workspaceId": FAILED_WORKSPACE}], [], 0, "membership is nonempty", 2),
         ([{"id": A}], [], 0, "membership is nonempty or unknown", 2),
+        ([{"workspaceId": None}], [], 0, "membership is nonempty or unknown", 2),
+        ([{"workspaceId": ""}], [], 0, "membership is nonempty or unknown", 2),
         ([], [{"id": "terminal-1"}], 0, "terminals are present", 3),
-        ([], [], 1, "archive failed (rc 1)", 4),
+        ([], [], 1, "archive failed (rc 1): terminal opened", 4),
     ],
 )
 def test_failed_agent_create_only_archives_its_empty_workspace(agents, terminals, archive_rc, expected, steps):
@@ -371,18 +374,24 @@ def test_failed_agent_create_only_archives_its_empty_workspace(agents, terminals
         assert "--force" not in argv and "PASEO_WORKSPACE_ID" not in kwargs["env"]
         calls.append(argv[3:])
         if argv[3] == "run":
-            stderr = f"Created workspace {FAILED_WORKSPACE} - repo\nTip: use --workspace\n{json.dumps(CREATE_ERROR, indent=2)}\n"
+            stderr = (
+                f"Created workspace {FAILED_WORKSPACE} - repo\nTip: use --workspace\n"
+                f"{json.dumps(CREATE_ERROR, indent=2)}\nTrailing diagnostic\n"
+            )
             return subprocess.CompletedProcess(argv, 1, "", stderr)
         if argv[3] == "ls":
             return subprocess.CompletedProcess(argv, 0, json.dumps(agents), "")
         if argv[3] == "terminal":
             return subprocess.CompletedProcess(argv, 0, json.dumps(terminals), "")
-        return subprocess.CompletedProcess(argv, archive_rc, "{}", "")
+        return subprocess.CompletedProcess(argv, archive_rc, "{}", "terminal opened " + "x" * 200)
 
-    with pytest.raises(lead_of.LeadAgentCreateFailed, match=re.escape(expected)):
+    with pytest.raises(lead_of.LeadAgentCreateFailed, match=re.escape(expected)) as failed:
         lead_of.launch_top_level_lead("r", cwd="/c", flags=list(FLAGS), brief="B", predecessor=None,
                                      runner=run, remote_host="srv_VPS", env={"PASEO_WORKSPACE_ID": OTHER_WORKSPACE})
     assert len(calls) == steps
+    assert failed.value.agent_absent_verified == (steps > 2)
+    if archive_rc:
+        assert str(failed.value).endswith(("terminal opened " + "x" * 200)[:160])
     expected_cleanup = [["ls", "-ag", "--json"], ["terminal", "ls", "--workspace", FAILED_WORKSPACE, "--json"],
                         ["workspace", "archive", FAILED_WORKSPACE, "--json"]]
     assert calls[1:] == expected_cleanup[:steps - 1]
@@ -400,6 +409,8 @@ def test_launch_failure_without_a_creation_receipt_does_not_use_an_existing_work
     with pytest.raises(lead_of.EnsureError) as failed:
         lead_of.launch_top_level_lead("r", cwd="/c", flags=list(FLAGS), brief="B", predecessor=None, runner=run)
     assert isinstance(failed.value, lead_of.LeadAgentCreateFailed) == (code == "AGENT_CREATE_FAILED")
+    if code == "AGENT_CREATE_FAILED":
+        assert failed.value.agent_absent_verified is False
     assert len(calls) == 1
 
 
@@ -414,21 +425,91 @@ def _ensure_with_fleet(world, store, **kwargs):
     )
 
 
-def test_disabled_builtin_hermes_blocks_fleet_ensure_before_reservation(world, monkeypatch):
+@pytest.mark.parametrize(("rc", "stdout", "message"), [
+    (0, json.dumps([{"provider": "hermes", "enabled": "Disabled", "status": "unavailable"},
+                    {"provider": "hermes-paseo", "enabled": "Enabled", "status": "available"}]),
+     "provider 'hermes' is disabled or unavailable for secretspec-all"),
+    (1, "[]", "cannot verify Paseo provider"),
+    (0, "{invalid JSON", "cannot verify Paseo provider"),
+    (0, '{"provider":"hermes"}', "cannot verify Paseo provider"),
+])
+def test_unverified_hermes_blocks_fleet_ensure_before_reservation(world, monkeypatch, rc, stdout, message):
     store = _MockLeadStore()
     calls = []
 
     def run(argv, **_):
         calls.append(argv)
-        rows = [{"provider": "hermes", "enabled": "Disabled", "status": "unavailable"},
-                {"provider": "hermes-paseo", "enabled": "Enabled", "status": "available"}]
-        return subprocess.CompletedProcess(argv, 0, json.dumps(rows), "")
+        return subprocess.CompletedProcess(argv, rc, stdout, "")
 
     monkeypatch.setattr(lead_of.subprocess, "run", run)
-    with pytest.raises(lead_of.EnsureError, match="provider 'hermes' is disabled or unavailable for secretspec-all"):
+    with pytest.raises(lead_of.EnsureError, match=message):
         _ensure_with_fleet(world, store)
     assert [argv[-3:] for argv in calls] == [["provider", "ls", "--json"]]
     assert store.seq == 0
+
+
+@pytest.mark.parametrize(("provider", "host", "message"), [
+    (None, None, "missing Paseo provider"),
+    ("", None, "missing Paseo provider"),
+    ("hermes", "--json", "invalid remote_host selector"),
+])
+def test_provider_precheck_refuses_invalid_inputs(monkeypatch, provider, host, message):
+    monkeypatch.setattr(lead_of.subprocess, "run", lambda *_, **__: pytest.fail("ran provider ls with invalid inputs"))
+    with pytest.raises(lead_of.EnsureError, match=message):
+        lead_of._check_lead_provider("repo", provider, "paseo", {}, host)
+
+
+@pytest.mark.parametrize("evidence", [
+    "absent", "workspace occupant", "attempt match", "missing labels", "invalid labels",
+    "unknown workspace", "list nonzero", "list malformed", "no receipt",
+])
+def test_fleet_create_failure_expires_fence_only_with_verified_absence(world, monkeypatch, evidence):
+    store = _MockLeadStore()
+    calls = []
+
+    def run(argv, **_):
+        args = argv[argv.index("--host") + 2:] if "--host" in argv else argv[1:]
+        calls.append(args[0])
+        if args[0] == "run":
+            receipt = "" if evidence == "no receipt" else f"Created workspace {FAILED_WORKSPACE} - repo\n"
+            return subprocess.CompletedProcess(argv, 1, "", receipt + json.dumps(CREATE_ERROR))
+        if args[0] == "ls":
+            assert args == ["ls", "-ag", "--json"]
+            _, reservation, _ = store.get_lead("secretspec-all")
+            attempt_id = reservation["candidate"]["attempt_id"]
+            row = {"workspaceId": OTHER_WORKSPACE, "labels": {}}
+            match evidence:
+                case "workspace occupant":
+                    row["workspaceId"] = FAILED_WORKSPACE
+                case "attempt match":
+                    row["labels"] = {"ade.creating_attempt": attempt_id}
+                case "missing labels":
+                    del row["labels"]
+                case "invalid labels":
+                    row["labels"] = []
+                case "unknown workspace":
+                    row["workspaceId"] = None
+                case "list nonzero":
+                    return subprocess.CompletedProcess(argv, 1, "[]", "daemon unavailable")
+                case "list malformed":
+                    return subprocess.CompletedProcess(argv, 0, "not JSON", "")
+            return subprocess.CompletedProcess(argv, 0, json.dumps([row]), "")
+        return subprocess.CompletedProcess(argv, 0, "[]", "")
+
+    launcher = partial(lead_of.launch_top_level_lead, runner=run)
+    monkeypatch.setattr(lead_of, "launch_top_level_lead", launcher)
+    match = "empty workspace archived" if evidence == "absent" else "reservation kept because agent absence could not be verified"
+    with pytest.raises(lead_of.EnsureError, match=match):
+        _ensure_with_fleet(world, store)
+    _, reservation, _ = store.get_lead("secretspec-all")
+    if evidence == "absent":
+        assert reservation["candidate"]["fence_deadline_ms"] == 1
+        assert calls == ["run", "ls", "terminal", "workspace"]
+    else:
+        assert reservation["candidate"]["fence_deadline_ms"] > 1_798_342_300_000
+        assert calls == (["run"] if evidence == "no receipt" else ["run", "ls"])
+        out = _ensure_with_fleet(world, store, launch=lambda *_, **__: pytest.fail("launched through active fence"))
+        assert out["status"] == "in_progress"
 
 
 @pytest.mark.parametrize("failure", ["create", "superseded", "uncertain"])
@@ -446,7 +527,7 @@ def test_failed_create_releases_only_its_fleet_reservation(world, failure):
             store.cas_lead(repo, seq, successor)
         if failure == "uncertain":
             raise lead_of.EnsureError("paseo run did not finish")
-        raise lead_of.LeadAgentCreateFailed("AGENT_CREATE_FAILED")
+        raise lead_of.LeadAgentCreateFailed("AGENT_CREATE_FAILED", agent_absent_verified=True)
 
     with pytest.raises(lead_of.EnsureError):
         _ensure_with_fleet(world, store, launch=launch)
