@@ -2,7 +2,7 @@
 name: ci-resources
 description: >-
   Pick and operate CI runners on this machine and remotely: GitHub Actions,
-  self-hosted and Blacksmith for private Linux CI, WarpBuild for fallback, and how to confirm that a job
+  free cloud runners and owned overflow for private Linux CI, WarpBuild for fallback, and how to confirm that a job
   executed. For local VMs and containers (Kiri,
   Apple container, Tart, Orchard, or Try Omarchy), route to
   vm-and-containers; for load/slot admission rules themselves, use watch.
@@ -18,8 +18,8 @@ Heavy builds and full test suites run on CI first (`load-watch ci decide <dir> r
 
 | Need | Pick | Why & reference |
 | --- | --- | --- |
-| macOS arm64 CI (bottle, desktop) | Private org repo: Blacksmith via Skydive, WarpBuild, or on-demand Tart. Public repo: GitHub `macos-26`, with WarpBuild fallback on outage or 3 vCPU/7 GB OOM | Use versioned labels and verify the runner started |
-| Linux x64 CI (general) | Private org repo: ephemeral self-hosted on `vps-hub` and eligible `bigmac` guests, with `blacksmith-2vcpu-ubuntu-2404` as bridge and overflow. WarpBuild is an alternative. Public repo: GitHub `ubuntu-latest`, with WarpBuild fallback on runner failure | Free public runner by default |
+| macOS arm64 CI (bottle, desktop) | Private org repo: on-demand Tart or capped WarpBuild opt-in. Public repo: GitHub `macos-26`, with WarpBuild fallback on outage or 3 vCPU/7 GB OOM | Use versioned labels and verify the runner started |
+| Linux x64 CI (general) | Private org repo: Groundbox → Ubicloud (parked) → Blacksmith → owned ephemeral overflow → block. Public repo: GitHub `ubuntu-latest`, with WarpBuild fallback on runner failure | Free public runner by default |
 | MIT / SIPB container builds | Recovered private repos follow the private Linux runner policy. Verify registry access separately. | `forgejo.mit.edu/djbclark/*` is treated as lost as of 2026-12-14. Recovery uses local history and private `frdminc` repositories. The `SIPB/*` upstreams on `forgejo.mit.edu` remain public. On 2026-12-26, Hyades `*.sipb.cloud` deployment recovery and `hyades-podman` were retired, and `frdminc/hyades-bench` was archived. |
 | Local Linux Docker, Compose, `buildx`, `Forge`, k3s, `kiri machine` | [`../kiri/SKILL.md`](../kiri/SKILL.md) (`kiri`, default `docker` context on `bigmac`) | Fast shared microVM (~2.5 ms start; keeps `8180`/`4432` off Caddy `80`/`443`) |
 | Offline root Linux gate (`~/src/cfengine-all`), per-container VM isolation | [`../apple-container/SKILL.md`](../apple-container/SKILL.md) (`container --network none`) | Hardware microVM per container; `bgrun` wraps with `bgrun-container-guard` |
@@ -34,7 +34,36 @@ capacity fallback. Public fork PRs never execute on self-hosted runners.
 Personal private repositories use repo-level registration unless transferred
 to an organization. Defer a permanent macOS runner.
 
-Use WarpBuild only for read-only jobs without secrets or protected environments. Estimate direct workflow spend against the USD 10/month organization target and set job timeouts, concurrency and runner-group access before enabling jobs. The automated fallback dispatcher applies the USD 2/job and USD 10/month caps in [`config/ci-capacity.toml`](../../config/ci-capacity.toml), along with its approval checks.
+**2026-12-27.** Prefer live, no-card Groundbox (3,000 free Linux x64
+2-vCPU minutes/month, half-rate Flex when jobs can wait). Ubicloud's $2.50
+credit covers 1,250 minutes at $0.002/min, with 30 GB cache and SSH debug.
+VMs, Managed Postgres, Kubernetes and AI inference share the credit.
+Keep Ubicloud parked until repository connection (Step 2) and payment
+setup are resolved. Blacksmith is the live fallback (3,000 free minutes).
+Use ephemeral owned slots for overflow and trusted internal jobs, then
+block when capacity runs out. Keep automatic billing disabled. WarpBuild is
+an emergency/macOS opt-in under the existing $2/job and $10/month caps in
+[`config/ci-capacity.toml`](../../config/ci-capacity.toml).
+
+Restrict `groundbox-for-organizations` and `ubicloud-managed-runners` to
+**Only select repositories** and select private repos only. Third-party
+runner jobs must be read-only and use neither `secrets.*` nor `environment:`.
+Keep release/merge gates and jobs with write permission on GitHub-hosted or
+trusted owned runners. Keep fork PRs on GitHub-hosted.
+
+```yaml
+runs-on: ${{ vars.CI_RUNNER || 'groundbox-2vcpu-ubuntu-2404' }}
+permissions:
+  contents: read
+```
+
+Use `groundbox-2vcpu-flex-ubuntu-2404` for jobs that can wait. Leave the
+account-wide **Groundbox first** interception off. Keep the app's
+least-privilege Actions/Contents/Metadata read and organization runner write
+permissions. Optional **Variables: read/write** enables auto-switching.
+Manual or ADE `CI_RUNNER` changes work with the current, secret-free app.
+Use [the private fallback runbook](../../docs/ci-runners.md#private-linux-capacity-and-fallback)
+for credit checks, exclusions and the read-only recommendation command.
 
 ## Confirm a run really executed
 

@@ -145,3 +145,53 @@ fallback_jobs = ["lifecycle"]
 runner_labels = ["warp-macos-26-arm64-6x"]
 hosted_only_branches = ["main", "sudo-main"]
 local_allowed = false   # destructive: never run on the operator's Mac
+
+[private_free_cloud]
+fallback_order = ["groundbox", "ubicloud", "blacksmith", "self-hosted", "block"]
+runner_variable = "CI_RUNNER"
+no_card_policy = true
+allowed_orgs = ["frdminc"]
+
+[[private_free_cloud.providers]]
+name = "groundbox"
+enabled = true
+free_minutes_per_month = 3000
+default_label = "groundbox-2vcpu-ubuntu-2404"
+flex_default_label = "groundbox-2vcpu-flex-ubuntu-2404"
+labels = [
+    "groundbox-2vcpu", "groundbox-2vcpu-ubuntu-2204", "groundbox-2vcpu-ubuntu-2404",
+    "groundbox-2vcpu-ubuntu-2604", "groundbox-2vcpu-flex-ubuntu-2404",
+    "groundbox-4vcpu-ubuntu-2404", "groundbox-4vcpu-flex-ubuntu-2404",
+    "groundbox-8vcpu-ubuntu-2404", "groundbox-16vcpu-ubuntu-2404",
+]
+rate_per_min_usd = 0.0035
+no_card_advertised = true
+max_concurrent = 20
+max_job_minutes = 60
+cache_gb = 5
+docs_url = "https://groundbox.dev"
+
+[[private_free_cloud.providers]]
+name = "ubicloud"
+enabled = false
+disabled_reason = "requires_payment_method_and_repo_connect"
+free_minutes_per_month = 1250
+default_label = "ubicloud-standard-2-ubuntu-2404"
+labels = [
+    "ubicloud-standard-2-ubuntu-2404", "ubicloud-standard-4-ubuntu-2404",
+    "ubicloud-standard-8-ubuntu-2404", "ubicloud-standard-16-ubuntu-2404",
+]
+rate_per_min_usd = 0.002
+no_card_advertised = false
+cache_gb = 30
+docs_url = "https://www.ubicloud.com/docs"
+
+[[private_free_cloud.providers]]
+name = "blacksmith"
+enabled = true
+free_minutes_per_month = 3000
+default_label = "blacksmith-2vcpu-ubuntu-2404"
+labels = ["blacksmith-2vcpu-ubuntu-2404", "blacksmith-2vcpu-ubuntu-2604"]
+rate_per_min_usd = 0.004
+no_card_advertised = true
+docs_url = "https://www.blacksmith.sh/pricing"

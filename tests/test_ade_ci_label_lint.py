@@ -278,3 +278,26 @@ def test_unquoted_boolean_like_job_ids(tmp_path, job_id, label, exit_code):
     report = json.loads(result.stdout)
     assert report["errors"] == []
     assert [violation["job"] for violation in report["violations"]] == ([job_id] if exit_code else [])
+
+
+@pytest.mark.parametrize(("expression", "violation"), [
+    ("${{ vars.CI_RUNNER || 'groundbox-2vcpu-ubuntu-2404' }}", None),
+    ("${{ vars.CI_RUNNER || 'groundbox-2vcpu-flex-ubuntu-2404' }}", None),
+    ('${{ VaRs.ci_runner||"ubicloud-standard-2-ubuntu-2404"}}', None),
+    ("${{ vars.CI_RUNNER || 'blacksmith-2vcpu-ubuntu-2404' }}", None),
+    ("${{ vars.CI_RUNNER || 'self-hosted' }}", None),
+    ("${{ vars.CI_RUNNER || 'ubuntu-latest' }}", "ubuntu-latest"),
+    ('${{ VARS.CI_RUNNER || "ubuntu-24.04" }}', "ubuntu-24.04"),
+    ("${{  VaRs.ci_runner||'macos-26'}}", "macos-26"),
+    ('${{ vars.CI_RUNNER || "windows-latest" }}', "windows-latest"),
+    ("${{ vars.CI_RUNNER || 'ubuntu-latest' }} # ade-ci-label-lint: allow-hosted approved runner", None),
+    ("${{ vars.CI_RUNNER || 'ubuntu-latest' }} # ade-ci-label-lint: allow-hosted", "ubuntu-latest"),
+])
+def test_variable_default(tmp_path, expression, violation):
+    path = workflow(tmp_path, f"jobs:\n  build:\n    runs-on: {expression}\n")
+    result = run("--private", "--json", path)
+    assert result.returncode == (1 if violation else 0)
+    assert json.loads(result.stdout) == {
+        "violations": [{"path": str(path), "line": 3, "job": "build", "label": violation}] if violation else [],
+        "errors": [],
+    }

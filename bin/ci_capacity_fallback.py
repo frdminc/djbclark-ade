@@ -151,6 +151,29 @@ class WarpSku:
 
 
 @dataclass(frozen=True)
+class FreeCloudProvider:
+    name: str
+    free_minutes_per_month: int
+    default_label: str
+    labels: Tuple[str, ...]
+    rate_per_min_usd: float
+    no_card_advertised: bool
+    enabled: bool
+    docs_url: str
+    flex_default_label: Optional[str] = None
+    disabled_reason: str = "disabled"
+
+
+@dataclass(frozen=True)
+class PrivateFreeCloudPolicy:
+    fallback_order: Tuple[str, ...]
+    runner_variable: str
+    no_card_policy: bool
+    allowed_orgs: Tuple[str, ...]
+    providers: Tuple[FreeCloudProvider, ...]
+
+
+@dataclass(frozen=True)
 class CapacityPolicy:
     initial_hosted_attempts: int = 2
     cooldown_seconds: int = 300
@@ -182,6 +205,7 @@ class CapacityPolicy:
     pools: Tuple[Tuple[str, str], ...] = ()
     hosted_only_branches: Tuple[str, ...] = ()
     opt_ins: Tuple["DispatchOptIn", ...] = ()
+    private_free_cloud: Optional[PrivateFreeCloudPolicy] = None
 
     def local_denied(self, repo_names: Sequence[str], job: str) -> bool:
         """True when a `local_allowed = false` row covers this job. Repositories match by name alone (any owner)."""
@@ -236,6 +260,66 @@ class DispatchOptIn:
         """Whether free job text (a matrix row, a command line) names one of these jobs or this workflow."""
         words = [*self.fallback_jobs, self.workflow.rsplit(".", 1)[0]]
         return any(re.search(rf"(?<![A-Za-z0-9]){re.escape(w)}(?![A-Za-z0-9])", job or "", re.I) for w in words)
+
+
+def _load_private_free_cloud(raw: Any) -> PrivateFreeCloudPolicy:
+    def strings(table: dict, key: str, pattern: str) -> Tuple[str, ...]:
+        values = table.get(key)
+        if (not isinstance(values, list) or not values
+                or not all(isinstance(value, str) and re.fullmatch(pattern, value) for value in values)
+                or len({value.lower() for value in values}) != len(values)):
+            raise ValueError(f"private_free_cloud.{key} must contain distinct valid names")
+        return tuple(values)
+
+    if not isinstance(raw, dict) or raw.get("no_card_policy") is not True:
+        raise ValueError("private_free_cloud must be a table with no_card_policy = true")
+    variable = raw.get("runner_variable")
+    if not isinstance(variable, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", variable) or variable.upper().startswith("GITHUB_"):
+        raise ValueError("invalid private_free_cloud.runner_variable")
+    orgs = strings(raw, "allowed_orgs", r"[A-Za-z0-9][A-Za-z0-9-]*")
+    names = r"[a-z0-9][a-z0-9-]*"
+    order = strings(raw, "fallback_order", names)
+    entries = raw.get("providers")
+    if not isinstance(entries, list) or not entries or not all(isinstance(entry, dict) for entry in entries):
+        raise ValueError("private_free_cloud.providers must be a nonempty array of tables")
+
+    providers = {}
+    reserved = {"self-hosted", "block", "warpbuild", "github-hosted"}
+    for entry in entries:
+        name = entry.get("name")
+        if not isinstance(name, str) or not re.fullmatch(names, name) or name in reserved or name in providers:
+            raise ValueError(f"invalid or duplicate private_free_cloud provider name: {name!r}")
+        minutes = entry.get("free_minutes_per_month")
+        if type(minutes) is not int or minutes < 0:
+            raise ValueError(f"invalid free_minutes_per_month for {name}")
+        labels = strings(entry, "labels", rf"{re.escape(name)}-[a-z0-9][a-z0-9.-]*")
+        default = entry.get("default_label")
+        if default not in labels:
+            raise ValueError(f"invalid default_label for {name}")
+        rate = entry.get("rate_per_min_usd")
+        if type(rate) not in (int, float) or _finite(rate) is None or rate < 0:
+            raise ValueError(f"invalid rate_per_min_usd for {name}")
+        no_card = entry.get("no_card_advertised")
+        enabled = entry.get("enabled")
+        if type(enabled) is not bool or type(no_card) is not bool:
+            raise ValueError(f"{name}: enabled and no_card_advertised must be boolean")
+        flex = entry.get("flex_default_label")
+        if "flex_default_label" in entry and flex not in labels:
+            raise ValueError(f"invalid flex_default_label for {name}")
+        reason = entry.get("disabled_reason", "disabled")
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError(f"invalid disabled_reason for {name}")
+        url = entry.get("docs_url")
+        if not isinstance(url, str) or not re.fullmatch(r"https://[^\s]+", url):
+            raise ValueError(f"invalid docs_url for {name}")
+        providers[name] = FreeCloudProvider(
+            name=name, free_minutes_per_month=minutes, default_label=default, labels=labels,
+            rate_per_min_usd=rate, no_card_advertised=no_card, enabled=enabled,
+            docs_url=url, flex_default_label=flex, disabled_reason=reason,
+        )
+    if order[-2:] != ("self-hosted", "block") or set(order[:-2]) - providers.keys():
+        raise ValueError("private_free_cloud.fallback_order must name configured providers followed by self-hosted and block")
+    return PrivateFreeCloudPolicy(order, variable, True, tuple(org.lower() for org in orgs), tuple(providers.values()))
 
 
 def load_policy(path: Optional[Path] = None) -> CapacityPolicy:
@@ -321,6 +405,7 @@ def load_policy(path: Optional[Path] = None) -> CapacityPolicy:
         raise ValueError("hosted.pools must map runner labels to pool names")
 
     return CapacityPolicy(
+        private_free_cloud=_load_private_free_cloud(data["private_free_cloud"]) if "private_free_cloud" in data else None,
         pools=tuple((str(k).strip().lower(), v.strip().lower()) for k, v in pools.items()),
         hosted_only_branches=_str_list(dispatch, "hosted_only_branches"),
         opt_ins=tuple(opt_ins),
@@ -1888,6 +1973,91 @@ def _resolve_attestation(positive: bool, negative: bool) -> Optional[bool]:
     return None
 
 
+def _repo_is_private(repo: str) -> Optional[bool]:
+    try:
+        result = subprocess.run(
+            ["gh", "repo", "view", f"https://github.com/{repo}", "--json", "nameWithOwner,isPrivate"],
+            capture_output=True, text=True, check=True, timeout=10,
+        )
+        payload = json.loads(result.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    if not isinstance(payload, dict) or str(payload.get("nameWithOwner")).lower() != repo.lower():
+        return None
+    private = payload.get("isPrivate")
+    return private if type(private) is bool else None
+
+
+def _private_fallback(policy: Optional[PrivateFreeCloudPolicy], args: argparse.Namespace) -> Dict[str, Any]:
+    repo = validate_repo(args.repo)
+    if policy is None:
+        raise ValueError("private_free_cloud policy is missing")
+    if repo.split("/", 1)[0].lower() not in policy.allowed_orgs:
+        return {"action": "refuse_third_party", "repo": repo, "safe_target": "github-hosted",
+                "reason": "organization is outside the private free-cloud allowlist"}
+
+    private = _repo_is_private(repo)
+    if private is not True:
+        reason = "repository is public" if private is False else "repository privacy could not be verified"
+        return {"action": "refuse_third_party", "repo": repo, "safe_target": "github-hosted", "reason": reason}
+
+    from_fork = _resolve_attestation(args.attested_not_fork, args.from_fork)
+    attestations = {
+        "secrets": _resolve_attestation(args.attested_no_secrets, args.uses_secrets),
+        "environment": _resolve_attestation(args.attested_no_environment, args.has_environment),
+        "write permissions": _resolve_attestation(args.attested_read_only, args.has_write_permissions),
+        "fork origin": from_fork,
+    }
+    unsafe = [f"{name} ({'present' if value else 'unattested'})"
+              for name, value in attestations.items() if value is not False]
+    if unsafe:
+        decision = {"action": "refuse_third_party", "repo": repo, "safe_target": "github-hosted",
+                    "reason": ", ".join(unsafe)}
+        if from_fork is False:
+            decision["trusted_private_same_repo_target"] = "self-hosted"
+        return decision
+
+    providers = {provider.name: provider for provider in policy.providers}
+    unknown = (set(args.exhausted) | set(args.unavailable)) - providers.keys() - {"self-hosted"}
+    if unknown:
+        raise ValueError(f"unknown private fallback capacity exclusions: {', '.join(sorted(unknown))}")
+
+    skipped = []
+    base = {"repo": repo, "skipped_providers": skipped, "no_card_policy": policy.no_card_policy}
+    for index, name in enumerate(policy.fallback_order):
+        if name == "block":
+            break
+        provider = providers.get(name)
+        if provider and not provider.enabled:
+            reason = provider.disabled_reason
+        elif name in args.exhausted or (provider and provider.free_minutes_per_month == 0):
+            reason = "exhausted"
+        elif name in args.unavailable:
+            reason = "unavailable"
+        elif name == "self-hosted":
+            return {**base, "action": "use_self_hosted_overflow", "runner_label": name,
+                    "ci_runner_var": policy.runner_variable, "ci_runner_value": name}
+        else:
+            label = provider.default_label
+            if args.preferred_label in provider.labels:
+                label = args.preferred_label
+            elif args.flex and provider.flex_default_label:
+                label = provider.flex_default_label
+            return {**base, "action": "use_runner", "provider": name, "runner_label": label,
+                    "ci_runner_var": policy.runner_variable, "ci_runner_value": label,
+                    "remaining_chain": list(policy.fallback_order[index + 1:])}
+        skipped.append({"provider": name, "reason": reason})
+
+    return {**base, "action": "block", "runner_label": None,
+            "reason": "No free cloud capacity or owned overflow remains; do not auto-bill"}
+
+
+ATTESTATION_FLAGS = (
+    "--attested-no-secrets", "--attested-no-environment", "--attested-read-only", "--attested-not-fork",
+    "--uses-secrets", "--has-environment", "--has-write-permissions", "--from-fork",
+)
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(prog="ci-capacity-fallback", description="Shared CI runner capacity fallback router")
     ap.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH)
@@ -1941,6 +2111,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_rel.add_argument("--job", required=True)
     p_rel.add_argument("--reason", default="")
 
+    p_private = sub.add_parser("private-fallback", help="Recommend the next runner for a verified private repository")
+    p_private.add_argument("--repo", required=True, help="OWNER/NAME; visibility is verified with gh")
+    p_private.add_argument("--exhausted", action="append", default=[], metavar="PROVIDER")
+    p_private.add_argument("--unavailable", action="append", default=[], metavar="PROVIDER")
+    p_private.add_argument("--preferred-label")
+    p_private.add_argument("--flex", action="store_true")
+    p_private.add_argument("--json", action="store_true")
+
     p_dec = sub.add_parser("decide", help="Compute the capacity fallback decision for an exact (repo, head_sha, job)")
     p_dec.add_argument("--repo", required=True)
     p_dec.add_argument("--head", required=True, dest="head_sha")
@@ -1951,14 +2129,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_dec.add_argument("--duration-min", type=float, default=None)
     p_dec.add_argument("--vm-kind", choices=sorted(VALID_VM_KINDS), default="tart")
     p_dec.add_argument("--vm-available", action="store_true")
-    p_dec.add_argument("--attested-no-secrets", action="store_true")
-    p_dec.add_argument("--attested-no-environment", action="store_true")
-    p_dec.add_argument("--attested-read-only", action="store_true")
-    p_dec.add_argument("--attested-not-fork", action="store_true")
-    p_dec.add_argument("--uses-secrets", action="store_true")
-    p_dec.add_argument("--has-environment", action="store_true")
-    p_dec.add_argument("--has-write-permissions", action="store_true")
-    p_dec.add_argument("--from-fork", action="store_true")
+    for parser in (p_dec, p_private):
+        for flag in ATTESTATION_FLAGS:
+            parser.add_argument(flag, action="store_true")
     p_dec.add_argument("--event", default="")
     p_dec.add_argument("--branch", default=None)
     p_dec.add_argument("--pressure-json", default=None)
@@ -1990,6 +2163,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                                          timeout_minutes=args.timeout_minutes, job=args.job,
                                          source_sha=args.source_sha, workflow_text=wf_text)
             print(json.dumps(plan, indent=2, sort_keys=True))
+            return 0
+        if args.cmd == "private-fallback":
+            decision = _private_fallback(load_policy(args.config).private_free_cloud, args)
+            if args.json:
+                print(json.dumps(decision, indent=2, sort_keys=True))
+            else:
+                print(f"{decision['action']}: {decision.get('runner_label') or decision['reason']}")
+                if decision["action"] == "refuse_third_party":
+                    print("Safe target: github-hosted. Trusted same-repo private jobs may use owned self-hosted runners."
+                          if "trusted_private_same_repo_target" in decision else "Safe target: github-hosted.")
             return 0
         store = CapacityStore(args.state_dir)
         if args.cmd == "release-dispatch":

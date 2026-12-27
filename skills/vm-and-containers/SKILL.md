@@ -8,7 +8,7 @@ description: >-
   and Orchard (macOS guests, full systemd/kernel Linux VMs, pristine CoW bases),
   Try Omarchy (GUI Arch/Omarchy Linux aarch64 desktop VM with VirGL acceleration
   and opportunistic local Arch/systemd testing when already running),
-  CI runners (ci-resources), TerminusKira, and Vercel Sandbox. Covers decision order,
+  CI runners (ci-resources), TerminusKira, Groundbox Sandboxes, and Vercel Sandbox. Covers decision order,
   Kubernetes routing (kubectl, Helm, manifests: Kiri k8s locally, kind in CI,
   never a separate k3s/kind/minikube/k3d install), vmnet bridge ordering,
   Tailscale route repair, port 80/443 Caddy ownership, and bgrun admission.
@@ -47,6 +47,7 @@ See [VM leases](../../docs/vm-reaper.md) for all backend names.
    - **Opportunistic testing rule:** probe read-only with `~/src/djbclark-ade/bin/ade-try-omarchy-status --json` first; **never auto-launch `Try Omarchy.app` unasked**. When down, fall back cleanly to CI, `kiri`, `apple-container`, or `tart`.
    - **Trusted code only:** shares clipboard, optional Mac folder, Touch ID, and `10.0.2.2` host access — never run untrusted PRs or third-party scripts here.
 6. **Specialized task sandboxes:**
+   - **[Groundbox Sandboxes](https://groundbox.dev):** Persistent cloud Linux VMs with snapshots and forks for untrusted Linux commands and builds. Use `npx groundbox`, the TypeScript or Python SDK, or MCP at `https://mcp.groundbox.dev/mcp`. Sandboxes cost $0.04/vCPU-hour. The Dec 27 Free team dashboard shows 5 running sandboxes, $5 starter credit and 5 GB of build cache. The vendor’s public Free plan lists two simultaneous sandboxes, so check the organization’s limit before allocating. Run secret-free workloads only. [Groundbox pricing](https://groundbox.dev/pricing)
    - **Harbor 0.2.0 agent evaluations in Apple `container`:** see `~/ops/site-public-djbclark/skills/terminus-kira/SKILL.md` (`terminus-kira`).
    - **Ephemeral cloud headless Chrome microVMs:** see `~/src/chrome-use/skill-data/vercel-sandbox/SKILL.md` (`vercel-sandbox`).
 
@@ -59,6 +60,7 @@ See [VM leases](../../docs/vm-reaper.md) for all backend names.
 | `tart` | Full macOS or Linux VM (`Virtualization.framework`) | ~6–9 s (`ssh`) | `tart`, `orchard` | macOS VMs (`state1-vm`), full systemd/kernel Linux VMs | **Never** boot `macos-golden-gate-base` directly; max 2 concurrent macOS VMs; start `container` before `tart` |
 | `try-omarchy` | Full `aarch64` Arch/Omarchy Linux VM (QEMU + HVF + VirGL) | User-launched GUI (probe via `ade-try-omarchy-status`) | `Try Omarchy.app`, `ssh omarchy` (`127.0.0.1:2222`) | GUI Linux desktop (Hyprland), opportunistic local Arch `aarch64`/`systemd`/`pacman` testing when already up | **Never** auto-launch unasked; trusted code only (host clipboard/folder/Touch ID/`10.0.2.2`); non-destructive tests only; default NAT avoids `bridge100` |
 | `kiri k8s` (k3s) | Single-node k3s inside Kiri's shared VM | ~20 s cluster start (upstream README) | `kubectl --context kiri`, `kiri k8s` | Manifests, Helm charts, operators/CRDs, controller dev | Shares the 2 vCPU / 8 GiB Kiri VM with `docker`; LoadBalancer services publish on `localhost` (Caddy owns `80`/`443`, section D) |
+| Groundbox Sandboxes | Persistent cloud Linux VM with snapshots and forks | On demand | `npx groundbox`, TypeScript/Python SDKs, MCP | Untrusted Linux commands and builds | Secret-free only. $0.04/vCPU-hour, $5 starter credit and 5 GB build cache. Dec 27 dashboard shows 5 running on Free. |
 
 ## C. Host coexistence and network invariants (`bigmac`)
 
