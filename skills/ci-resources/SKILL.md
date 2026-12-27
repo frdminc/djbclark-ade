@@ -45,6 +45,19 @@ disabled. Ubicloud's required card is the approved exception, limited to
 $5/year by the virtual card. The $5 console cutoff checks every five minutes.
 Keep payment methods off the other providers.
 
+Groundbox bills per second and Ubicloud has a one-minute floor. Use Groundbox
+for high-frequency short jobs like `techno-euphora` (about 613 of 3,000
+minutes/mo at 5,000 runs averaging 7.36 billed seconds, versus at least
+$6.25 on Ubicloud). Use Ubicloud for lower-frequency jobs like `peer-link`.
+Keep its private and total quotas at 4–8 vCPU and public at 0. New accounts
+default to 2 vCPU and the sliders top out at 8. Keep the $1 usage alert.
+
+Groundbox Free caps jobs at 60 minutes and shares its monthly allowance
+with public repos below 50 stars. Overrun draws down the remaining one-time
+$5 credit before stopping or falling back. Keep public CI GitHub-hosted and
+leave Groundbox interception off. Only eligible public organization repos
+with 50+ stars and the separate open-source app get a separate pool.
+
 Use ephemeral owned slots for overflow and trusted internal jobs, then block
 when capacity runs out. WarpBuild is an emergency/macOS opt-in under the
 existing $2/job and $10/month caps in
@@ -67,6 +80,18 @@ account-wide **Groundbox first** interception off. Keep the app's
 least-privilege Actions/Contents/Metadata read and organization runner write
 permissions. Optional **Variables: read/write** enables auto-switching.
 Manual or ADE `CI_RUNNER` changes work with the current, secret-free app.
+Groundbox JIT runners join the GitHub organization **Default** runner group.
+Ensure that group allows the repo. Groundbox **assigned** with GitHub
+**queued** is a reason to check group access. Keep the app itself limited to
+the selected private repositories.
+
+The 5 GB Groundbox remote cache works from GitHub-hosted runners without
+using Groundbox CI minutes. Use `cache:read` on eligible PRs and
+`cache:write` on trusted default-branch runs only. Keep credentials out
+of forks. Skip remote Docker Builds for routine CI because billing includes
+the 10-minute idle timeout. See the runbook for cache limits and the
+Dec 27 pilot results.
+
 Use [the private fallback runbook](../../docs/ci-runners.md#private-linux-capacity-and-fallback)
 for credit checks, exclusions and the read-only recommendation command.
 

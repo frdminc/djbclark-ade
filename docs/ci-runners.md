@@ -14,20 +14,29 @@
 | Order | Runner | Free 2-vCPU minutes/month | Reference rate (Dec 27 planning snapshot) |
 |---|---|---:|---:|
 | 1 | [Groundbox](https://groundbox.dev), `groundbox-2vcpu-ubuntu-2404` | 3,000, live with no card. Flex uses half the allowance per minute. | $0.0035/min, billed per second |
-| 2 | [Ubicloud](https://www.ubicloud.com/docs), `ubicloud-standard-2-ubuntu-2404` | 1,250 advertised. Live for workflow label changes, with a $2.50/month invoice credit pending verification. | $0.00125/min at standard 2 vCPU |
+| 2 | [Ubicloud](https://www.ubicloud.com/docs), `ubicloud-standard-2-ubuntu-2404` | 1,250 advertised. Live for workflow label changes, with a $2.50/month invoice credit pending verification. | $0.00125/min at standard 2 vCPU, one-minute billing floor |
 | 3 | [Blacksmith](https://www.blacksmith.sh/pricing), `blacksmith-2vcpu-ubuntu-2404` | 3,000 | $0.004/min |
 | 4 | Owned ephemeral Linux runners | Available `vps-hub` and eligible `bigmac` slots | — |
 
-The live Groundbox and Blacksmith allowances total 6,000 free 2-vCPU
-minutes/month, or up to 9,000 when Groundbox jobs can use Flex. The
-organization's Dec 27 Groundbox dashboard shows a Jan 27 reset without
-rollover, Linux x86-64 on Free,
-macOS and Windows waitlisted, 20 concurrent jobs, one hour per job and
-5 GB of build cache (automatic for Gradle, Turborepo, sccache and Bazel).
-Keep Groundbox card-free and leave account-wide
-**Groundbox first** interception of `ubuntu-latest` off. Change runner labels
-only in eligible private workflows. If Groundbox falls back to GitHub when
-its allowance runs out, use the ordered recommendation for subsequent jobs.
+Groundbox's 3,000 monthly 2-vCPU minutes reset on the account signup day
+(Jan 27 is the next reset) without rollover. The same pool covers private jobs
+and public repos below 50 stars. Public organization repos with 50+ stars
+can get a separate pool through the `groundbox-free-for-open-source` app.
+Once the team allowance runs out, CI draws from the remaining one-time $5
+credit, then stops or falls back to GitHub. Reference rates at 2/4/8/16 vCPU
+are $0.0035/$0.007/$0.013/$0.0245 per minute, billed per second. Free runners
+support Linux x86-64, 20 concurrent jobs and a hard 60-minute job cap.
+macOS and Windows are waitlisted. The Free trial permits two live sandboxes
+at up to 2 vCPU, 4 GB RAM and 60 minutes each. Keep Groundbox card-free,
+public repos on GitHub-hosted CI, and account-wide **Groundbox first**
+interception of `ubuntu-latest` off. [Groundbox open-source policy](https://groundbox.dev/open-source)
+
+Prefer per-second billing for short, frequent jobs. At about 5,000 runs per
+month, `techno-euphora` averages 7.36 billed seconds, about 613 minutes per
+month. Its estimated range is 544–683 minutes, or 18–23% of the Groundbox
+allowance. Ubicloud's one-minute floor would meter at least 5,000 minutes
+for the same jobs, $6.25 at standard 2-vCPU rates, above the $2.50 credit.
+Reserve Ubicloud for lower-frequency private workflows such as `peer-link`.
 
 Owned slots also serve trusted same-repo internal jobs that require our
 infrastructure. Skip unavailable or exhausted providers and block once the
@@ -61,6 +70,15 @@ to the app. Review every job that uses the variable before changing it. The
 private label lint checks the expression's literal default. Review the
 configured variable value and runner-group access separately.
 
+The Groundbox app has `organization_self_hosted_runners: write` and lacks
+`administration: write`. Its just-in-time runners join the organization's
+**Default** group. In GitHub **Settings → Actions → Runner groups → Default**,
+allow the intended repositories through **All repositories** or explicit
+selection. Keep the app itself limited to selected private repositories.
+If Groundbox says **assigned** while GitHub says **queued**, check the Default
+group's repository access. On Dec 27, selecting **All repositories** cleared
+that stall in `frdminc`.
+
 ```sh
 bin/ci-capacity-fallback private-fallback --repo frdminc/techno-euphora \
   --attested-no-secrets --attested-no-environment --attested-read-only \
@@ -84,14 +102,42 @@ advertised 1,250-minute allowance in the policy for conservative planning.
 VMs, Managed Postgres, Kubernetes and AI inference share the credit.
 
 The operator approved Ubicloud for Step 4 workflow labels. Its Privacy.com
-virtual card has a $5/year hard limit. The $5 console cutoff checks every
+virtual card has a $5/year hard limit. Set the $1 usage alert. The $5 console cutoff checks every
 five minutes and can lag actual spend. Keep premium runners disabled and
-keep payment methods off the other providers. Ubicloud provides 30 GB cache
+keep payment methods off the other providers. The Dec 27 new-account quota
+sliders default to 2 vCPU and top out at 8. Use 4–8 private and total vCPU
+and 0 public vCPU to prevent accidental public spend. Ubicloud provides 30 GB cache
 per repo, transparent cache is on, and SSH debugging is available for running
 jobs. Use Linux x86-64 `ubicloud-standard-{2,4,8,16,30,60}-ubuntu-{2204,2404}`
 or Linux ARM `ubicloud-standard-{2,4,8,16,30}-arm-ubuntu-{2204,2404}`.
 See the [staged setup and enforcement](ci-self-hosted.md) for private
 allowlists, rollout checks and lint.
+
+### Groundbox build cache and Docker builds
+
+The Free team remote [Build Cache](https://app.groundbox.dev/docs/build-caches)
+provides 5 GB of LRU storage, a 30-day TTL and a 32 MB external per-entry
+upload cap. Turborepo, Gradle, sccache, Bazel and Nx can reach
+`https://api.groundbox.dev/build-cache` from GitHub-hosted `ubuntu-latest`
+without consuming Groundbox CI minutes. Use `cache:read` for eligible PR
+jobs and reserve `cache:write` for trusted default-branch runs. Leave
+credentials out of fork PRs and never give those jobs write access to the
+shared cache.
+
+[Remote Docker Builds](https://app.groundbox.dev/builds) use BuildKit on
+8 vCPU and 16 GB with 50 GB of cache per project. Billing runs at $0.013/min
+from builder startup through its 10-minute idle timeout. A one-minute build
+with no follow-on activity bills about 11 minutes ($0.143). Skip this for
+routine CI. [Docker Builds documentation](https://app.groundbox.dev/docs/builds)
+
+### Dec 27 pilot and rollout
+
+| Repository | Status and result |
+|---|---|
+| [techno-euphora PR 129](https://github.com/frdminc/techno-euphora/pull/129) | Merged. Groundbox `groundbox-2vcpu` took 10–11 s wall time (2–4 s queue/boot, 6–9 s execution, 5.475–7.578 s billed per run). Four pilot runs used 0.4907 of 3,000 free minutes and cost $0. Blacksmith took 14–17 s wall time (7–8 s queue/boot, 6–10 s execution). |
+| [peer-link PR 11](https://github.com/frdminc/peer-link/pull/11) | Merged. Ubicloud `ubicloud-standard-2-ubuntu-2404` took 63 s workflow wall time (19 s queue/boot, 43 s execution), with warm gitleaks, pip and uv caches. The console showed $0.00. The invoice credit still needs verification. |
+| [site-private-dann PR 4](https://github.com/frdminc/site-private-dann/pull/4) and [ci-image-plektra-ghcr-staging PR 2](https://github.com/frdminc/ci-image-plektra-ghcr-staging/pull/2) | Migration PRs opened with `CI_RUNNER` fallbacks to `groundbox-2vcpu-ubuntu-2604` and `groundbox-2vcpu-ubuntu-2404`, respectively. |
+| stayturgid PR 515 | Closed. APK release signing requires the existing trusted boundary, the 180-minute workflow exceeded the Free 60-minute cap, and the public repo was under 50 stars. The ansible-core deduplication moved to stayturgid PR 516. |
 
 **Update 2026-12-14.** Treat the `forgejo.mit.edu/djbclark/*` namespace as lost. The `SIPB/*` upstreams on `forgejo.mit.edu` remain public. Recovery recreates those repositories from local checkout history in private `frdminc` repositories, subject to a clean history scan and name availability. Apply the current private-runner policy to recovered repositories. Review imported workflows before enabling them. The recovery plan tracked Forgejo registry recovery and Hyades deployment recovery as separate efforts.
 

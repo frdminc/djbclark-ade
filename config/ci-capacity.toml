@@ -164,11 +164,22 @@ labels = [
     "groundbox-4vcpu-ubuntu-2404", "groundbox-4vcpu-flex-ubuntu-2404",
     "groundbox-8vcpu-ubuntu-2404", "groundbox-16vcpu-ubuntu-2404",
 ]
+# Dec 27 account limits and rates. These describe capacity, not automatic spend authorization.
 rate_per_min_usd = 0.0035
+rate_per_min_usd_by_vcpu = { "2" = 0.0035, "4" = 0.007, "8" = 0.013, "16" = 0.0245 }
+min_billable_seconds = 1
+public_stars_for_separate_open_source_pool = 50
+starter_credit_usd = 5.00
+default_runner_group_required = true
 no_card_advertised = true
 max_concurrent = 20
 max_job_minutes = 60
 cache_gb = 5
+cache_ttl_days = 30
+cache_external_upload_max_mb = 32
+cache_endpoint = "https://api.groundbox.dev/build-cache"
+free_trial_sandbox = { max_concurrent = 2, max_vcpus = 2, max_ram_gb = 4, max_minutes = 60 }
+docker_build = { vcpus = 8, ram_gb = 16, cache_gb_per_project = 50, rate_per_min_usd = 0.013, idle_timeout_minutes = 10 }
 docs_url = "https://groundbox.dev"
 
 [[private_free_cloud.providers]]
@@ -191,6 +202,17 @@ labels = [
     "ubicloud-standard-30-arm-ubuntu-2204", "ubicloud-standard-30-arm-ubuntu-2404",
 ]
 rate_per_min_usd = 0.00125
+min_billable_seconds = 60
+# New-account console snapshot. Keep public quota at zero.
+new_account_vcpu_default = 2
+new_account_vcpu_slider_max = 8
+recommended_public_vcpus = 0
+recommended_private_vcpu_range = [4, 8]
+recommended_total_vcpu_range = [4, 8]
+spending_alert_usd = 1.00
+spending_cutoff_usd = 5.00
+spending_cutoff_check_minutes = 5
+card_annual_limit_usd = 5.00
 billing_credit_usd_per_month = 2.50
 invoice_credit_unverified = true
 card_required = true

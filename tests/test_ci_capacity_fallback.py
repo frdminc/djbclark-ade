@@ -6,6 +6,7 @@ import os
 import stat
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -794,6 +795,24 @@ def test_private_cloud_policy_loads():
     }
     assert blacksmith.enabled
     assert (policy.max_single_job_usd, policy.monthly_budget_usd) == (2, 10)
+
+
+def test_private_cloud_billing_and_free_limits():
+    with ccf.DEFAULT_CONFIG_PATH.open("rb") as config:
+        rows = tomllib.load(config)["private_free_cloud"]["providers"]
+    providers = {row["name"]: row for row in rows}
+    groundbox = providers["groundbox"]
+    ubicloud = providers["ubicloud"]
+    assert groundbox["min_billable_seconds"] == 1
+    assert ubicloud["min_billable_seconds"] == 60
+    assert groundbox["max_job_minutes"] == 60
+    assert groundbox["default_runner_group_required"] is True
+    assert groundbox["public_stars_for_separate_open_source_pool"] == 50
+    assert groundbox["free_trial_sandbox"] == {
+        "max_concurrent": 2, "max_vcpus": 2, "max_ram_gb": 4, "max_minutes": 60,
+    }
+    assert ubicloud["new_account_vcpu_slider_max"] == 8
+    assert ubicloud["recommended_public_vcpus"] == 0
 
 
 @pytest.mark.parametrize(("old", "new", "error"), [
