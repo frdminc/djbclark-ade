@@ -1275,3 +1275,66 @@ def test_json_exponent_overflow_and_oversized_int_remain_isolated(w):
     assert nr.scan(cfg) == {WORKER: "grace-started"}
     assert any(inf_aid in msg and "malformed" in msg for msg in cfg.warnings)
     assert any(huge_aid in msg and "malformed" in msg for msg in cfg.warnings)
+
+
+def test_standalone_fallback_sanitizer_quoted_secrets_and_linear_time(tmp_path):
+    import time
+
+    # Copied outside the repo without lib/ade_diag_redact.py, ade_no_report imports and falls back cleanly.
+    isolated_bin = tmp_path / "isolated" / "bin"
+    isolated_bin.mkdir(parents=True)
+    (isolated_bin / "ade_no_report.py").write_text((ROOT / "bin" / "ade_no_report.py").read_text())
+    probe = subprocess.run(
+        [
+            sys.executable, "-I", "-c",
+            "import sys; sys.path.insert(0, sys.argv[1]); import ade_no_report as nr; "
+            "assert nr._shared_sanitize_diagnostic is nr._fallback_sanitize_diagnostic; "
+            "print(nr.sanitize_diagnostic('Authorization: Bearer \"demo_val_01\"'))",
+            str(isolated_bin),
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert probe.returncode == 0, probe.stderr
+    assert "demo_val_01" not in probe.stdout and '"[REDACTED]"' in probe.stdout
+
+    fb = nr._fallback_sanitize_diagnostic
+    samples = [
+        ("Bearer raw_val_01", "raw_val_01", "Bearer [REDACTED]"),
+        ('Bearer "dq val 02"', "dq val 02", 'Bearer "[REDACTED]"'),
+        ("Bearer 'sq val 03'", "sq val 03", "Bearer '[REDACTED]'"),
+        (_join("Bearer ", '\\"jq val 04\\"'), "jq val 04", _join("Bearer ", '\\"[REDACTED]\\"')),
+        ('Bearer "unclosed val 05', "unclosed val 05", 'Bearer "[REDACTED]"'),
+        ("Bearer 'unclosed val 06", "unclosed val 06", "Bearer '[REDACTED]'"),
+        (_join("Bearer ", '\\"unclosed val 07'), "unclosed val 07", _join("Bearer ", '\\"[REDACTED]\\"')),
+        ("token=kv_val_08; next=ok", "kv_val_08", "token=[REDACTED]; next=ok"),
+        ("token=[REDACTED]suffix_08; next=ok", "suffix_08", "token=[REDACTED]; next=ok"),
+        ('api_key="a \\"b\\" c" ok', "b", 'api_key="[REDACTED]" ok'),
+        ("secret='x \\'y\\' z' ok", "y", "secret='[REDACTED]' ok"),
+        (_join('\\"password\\": ', '\\"pw val 09\\"'), "pw val 09", _join('\\"password\\": ', '\\"[REDACTED]\\"')),
+        ('token="unclosed val 10\nnext=ok', "unclosed val 10", 'token="[REDACTED]"\nnext=ok'),
+    ]
+    for raw, leaked, want in samples:
+        out = fb(raw, single_line="\n" not in raw)
+        assert leaked not in out, raw
+        assert out == want, (raw, out)
+        assert fb(out, single_line="\n" not in raw) == out
+
+    assert fb(None) == ""
+    assert fb(b"ok\xff") == "ok\ufffd"
+    assert fb("a" * 50, max_len=10) == "aaaaaaa..."
+    assert fb("a" * 50, max_bytes=10) == "aaaaaaa..."
+    assert fb("ignored", max_len=0) == ""
+    assert fb("ignored", max_bytes=0) == ""
+    for bad in ({"max_len": True}, {"max_bytes": False}):
+        with pytest.raises(TypeError):
+            fb("x", **bad)
+
+    # Linear-time guard against adversarial backslashes and repeated unclosed quotes.
+    adv = 'Bearer "' + ("\\a" * 20000) + " api_key=\\" + ("\\" * 20000)
+    t0 = time.monotonic()
+    res = fb(adv)
+    assert time.monotonic() - t0 < 1.0
+    assert res == 'Bearer "[REDACTED]"'
+
+    adv2 = "api_key=" + ("x" * 20000) + " ok"
+    assert fb(adv2) == "api_key=[REDACTED] ok"

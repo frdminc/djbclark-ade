@@ -41,11 +41,119 @@ from typing import Any
 _BIN_DIR = str(Path(__file__).resolve().parent)
 if _BIN_DIR not in sys.path:
     sys.path.insert(0, _BIN_DIR)
-_LIB_DIR = str(Path(__file__).resolve().parents[1] / "lib")
-if _LIB_DIR not in sys.path:
+_RESOLVED_PARENTS = Path(__file__).resolve().parents
+_LIB_DIR = str(_RESOLVED_PARENTS[1] / "lib") if len(_RESOLVED_PARENTS) > 1 else ""
+if _LIB_DIR and Path(_LIB_DIR, "ade_diag_redact.py").is_file() and _LIB_DIR not in sys.path:
     sys.path.insert(0, _LIB_DIR)
 
-from ade_diag_redact import sanitize_diagnostic as _shared_sanitize_diagnostic  # noqa: E402
+_FALLBACK_ANSI_RE = re.compile(r"\x1b\[[0-?]{0,64}[ -/]{0,16}[@-~]")
+_FALLBACK_CTRL_RE = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\ud800-\udfff]"
+)
+_FALLBACK_URL_USERINFO_RE = re.compile(r"(?i)([a-z][a-z0-9+.-]*://)[^/\s@]+@")
+_FALLBACK_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_])(?:gh[pousr]_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9_-]{16,})")
+_FALLBACK_PREFIX_RE = re.compile(
+    r"""(?i)(?:Bearer[ \t]+|(?<![A-Za-z0-9_])(?:token|secret|password|api[-_]?key)(?:\\"|["'])?[ \t]*[:=][ \t]*)"""
+)
+
+
+def _scan_fallback_secret_value(text: str, pos: int, *, stop_chars: str) -> tuple[str, int]:
+    """Scan one Bearer/KV value in O(len) time without regex backtracking."""
+    n = len(text)
+    if pos >= n or text[pos] == "\n":
+        return "", pos
+    if text.startswith('\\"', pos):
+        i = pos + 2
+        while i < n and text[i] != "\n":
+            if text.startswith("\\\\", i):
+                i += 2
+                continue
+            if text.startswith('\\"', i):
+                return '\\"[REDACTED]\\"', i + 2
+            i += 1
+        return '\\"[REDACTED]\\"', i
+    if text[pos] in ('"', "'"):
+        q = text[pos]
+        i = pos + 1
+        while i < n and text[i] != "\n":
+            if text[i] == "\\":
+                if i + 1 < n and text[i + 1] != "\n":
+                    i += 2
+                    continue
+                i += 1
+                break
+            if text[i] == q:
+                return f"{q}[REDACTED]{q}", i + 1
+            i += 1
+        return f"{q}[REDACTED]{q}", i
+    i = pos
+    if text.startswith("[REDACTED]", pos):
+        end = pos + len("[REDACTED]")
+        if end == n or text[end].isspace() or text[end] in stop_chars:
+            return "[REDACTED]", end
+        i = end
+    while i < n and not text[i].isspace() and text[i] not in stop_chars:
+        i += 1
+    if i == pos:
+        return "", pos
+    return "[REDACTED]", i
+
+
+def _fallback_sanitize_diagnostic(
+    text: object,
+    *,
+    max_len: int | None = None,
+    max_bytes: int | None = None,
+    single_line: bool = True,
+) -> str:
+    """Compact linear-time fallback sanitizer when copied without lib/ade_diag_redact.py."""
+    if isinstance(max_len, bool) or (max_len is not None and not isinstance(max_len, int)):
+        raise TypeError("max_len must be an int or None")
+    if isinstance(max_bytes, bool) or (max_bytes is not None and not isinstance(max_bytes, int)):
+        raise TypeError("max_bytes must be an int or None")
+    if (max_len is not None and max_len <= 0) or (max_bytes is not None and max_bytes <= 0):
+        return ""
+    if text is None:
+        return ""
+    s = bytes(text).decode("utf-8", errors="replace") if isinstance(text, (bytes, bytearray)) else str(text)
+    s = _FALLBACK_ANSI_RE.sub("", s)
+    s = s.replace("\r\n", "\n").replace("\r", "\n")
+    s = _FALLBACK_CTRL_RE.sub("", s)
+    s = _FALLBACK_URL_USERINFO_RE.sub(r"\1[REDACTED]@", s)
+    s = _FALLBACK_TOKEN_RE.sub("[REDACTED]", s)
+    out: list[str] = []
+    pos = 0
+    while True:
+        match = _FALLBACK_PREFIX_RE.search(s, pos)
+        if match is None:
+            out.append(s[pos:])
+            break
+        out.append(s[pos : match.end()])
+        is_bearer = match.group(0).lower().startswith("bearer")
+        repl, end = _scan_fallback_secret_value(s, match.end(), stop_chars="" if is_bearer else ",;}\"'\\]")
+        if repl:
+            out.append(repl)
+            pos = end
+        else:
+            pos = match.end()
+    s = "".join(out)
+    if single_line:
+        s = re.sub(r"\s+", " ", s).strip()
+    if max_len is not None and len(s) > max_len:
+        s = s[: max(0, max_len - 3)] + "..." if max_len >= 3 else s[:max_len]
+    if max_bytes is not None and len(s.encode("utf-8")) > max_bytes:
+        raw = s.encode("utf-8")
+        if max_bytes <= 3:
+            s = raw[:max_bytes].decode("utf-8", errors="ignore")
+        else:
+            s = raw[: max_bytes - 3].decode("utf-8", errors="ignore") + "..."
+    return s
+
+
+try:
+    from ade_diag_redact import sanitize_diagnostic as _shared_sanitize_diagnostic  # noqa: E402
+except ImportError:
+    _shared_sanitize_diagnostic = _fallback_sanitize_diagnostic
 
 SCHEMA = 1
 MAX_RECEIPT_BYTES = 64 * 1024
