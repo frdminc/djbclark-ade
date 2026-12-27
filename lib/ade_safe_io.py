@@ -160,6 +160,31 @@ def _split_parent_and_leaf(raw: str, *, label: str = "path") -> tuple[str, str]:
     return (parent_str if parent_str else "."), leaf
 
 
+def _normalize_nofollow_dir_path(raw: str, *, label: str = "directory path") -> str:
+    """Strip trailing separators and `/.` segments while rejecting trailing `..` components."""
+    seps = "/"
+    if os.sep and os.sep not in seps:
+        seps += os.sep
+    if os.altsep and os.altsep not in seps:
+        seps += os.altsep
+
+    cur = raw
+    while True:
+        stripped = cur.rstrip(seps)
+        if not stripped:
+            return "/"
+        cur = stripped
+        head, tail = os.path.split(cur)
+        if tail == ".":
+            if not head:
+                return "."
+            cur = head
+            continue
+        if tail == "..":
+            raise SafePathError(f"{label} must not end with '..': {raw}")
+        return cur
+
+
 def _validate_dir_fd(dir_fd: int | None) -> int | None:
     if dir_fd is None:
         return None
@@ -282,9 +307,10 @@ def _open_parent_dir_fd(
     nofollow_flag = _require_nofollow_flag()
 
     if not create:
+        target_parent = _normalize_nofollow_dir_path(parent, label="parent directory") if nofollow else parent
         flags = dir_flags | (nofollow_flag if nofollow else 0)
         try:
-            fd = os.open(parent, flags)
+            fd = os.open(target_parent, flags)
         except OSError as exc:
             raise _wrap_open_error(exc, parent, expecting_dir=True) from exc
         try:
@@ -297,10 +323,12 @@ def _open_parent_dir_fd(
             raise
         return fd
 
-    base_dir, missing = _find_missing_parent_components(parent)
+    target_parent = _normalize_nofollow_dir_path(parent, label="parent directory") if nofollow else parent
+    base_dir, missing = _find_missing_parent_components(target_parent)
+    open_base = _normalize_nofollow_dir_path(base_dir, label="parent directory") if nofollow else base_dir
     base_flags = dir_flags | (nofollow_flag if nofollow else 0)
     try:
-        cur_fd = os.open(base_dir, base_flags)
+        cur_fd = os.open(open_base, base_flags)
     except OSError as exc:
         raise _wrap_open_error(exc, base_dir, expecting_dir=True) from exc
 
@@ -380,7 +408,13 @@ def open_dir_nofollow(
     mode: int = DEFAULT_DIR_MODE,
     require_owner: bool = False,
 ) -> Iterator[int]:
-    """Open a directory descriptor with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` and close it on exit."""
+    """Open a directory descriptor with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` and close it on exit.
+
+    When `dir_fd` is set, `path` must be a single directory name component (no separators, `.`, or
+    `..`). When `dir_fd` is `None`, trailing separators and trailing `/.` segments are stripped so
+    `O_NOFOLLOW` applies to the directory component itself, while trailing `..` components are
+    rejected with `SafePathError` (never lexically normalized).
+    """
     checked_dir_fd = _validate_dir_fd(dir_fd)
     checked_mode = _require_strict_int(mode, "mode", minimum=0, maximum=0o777)
     raw = _validate_path_text(path, label="directory path")
@@ -389,14 +423,16 @@ def open_dir_nofollow(
             raise SafeIOOSError("dir_fd is not supported on this platform")
         if create and not _supports_dir_fd("mkdir"):
             raise SafeIOOSError("mkdir with dir_fd is not supported on this platform")
-        _validate_single_component(raw, label="directory name")
+        open_target = _validate_single_component(raw, label="directory name")
+    else:
+        open_target = _normalize_nofollow_dir_path(raw, label="directory path")
 
     if create:
         try:
             if checked_dir_fd is not None:
-                os.mkdir(raw, checked_mode, dir_fd=checked_dir_fd)
+                os.mkdir(open_target, checked_mode, dir_fd=checked_dir_fd)
             else:
-                os.mkdir(raw, checked_mode)
+                os.mkdir(open_target, checked_mode)
         except FileExistsError:
             pass
         except OSError as exc:
@@ -404,7 +440,11 @@ def open_dir_nofollow(
 
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | _require_nofollow_flag() | getattr(os, "O_CLOEXEC", 0)
     try:
-        fd = os.open(raw, flags, dir_fd=checked_dir_fd) if checked_dir_fd is not None else os.open(raw, flags)
+        fd = (
+            os.open(open_target, flags, dir_fd=checked_dir_fd)
+            if checked_dir_fd is not None
+            else os.open(open_target, flags)
+        )
     except OSError as exc:
         raise _wrap_open_error(exc, raw, expecting_dir=True) from exc
 
@@ -749,7 +789,7 @@ def atomic_write_json(
     refuse_existing_symlink: bool = True,
     fsync_dir: bool = True,
 ) -> None:
-    """Serialize `payload` as strict JSON (`allow_nan=False`) and write atomically."""
+    """Serialize `payload` as strict JSON (`allow_nan=False`, rejecting colliding keys) and write atomically."""
     limit = _require_strict_int(max_bytes, "max_bytes", minimum=0) if max_bytes is not None else None
     try:
         rendered = json.dumps(
@@ -761,7 +801,7 @@ def atomic_write_json(
         )
     except (TypeError, ValueError, OverflowError, RecursionError) as exc:
         raise StrictJSONError(f"cannot serialize strict JSON: {type(exc).__name__}") from exc
-    _reject_lone_surrogates_iterative(payload)
+    _validate_strict_json_payload(payload, check_key_collisions=True)
     if trailing_newline:
         rendered += "\n"
     try:
@@ -806,7 +846,25 @@ def _check_json_depth(text: str, max_depth: int) -> None:
             depth -= 1
 
 
-def _reject_lone_surrogates_iterative(obj: Any) -> None:
+def _serialize_json_key(key: Any) -> str:
+    if type(key) is str:
+        return key
+    if isinstance(key, str):
+        return str.__getitem__(key, slice(None))
+    if key is True:
+        return "true"
+    if key is False:
+        return "false"
+    if key is None:
+        return "null"
+    if isinstance(key, float):
+        return float.__repr__(key)
+    if isinstance(key, int):
+        return int.__repr__(key)
+    raise StrictJSONError(f"cannot serialize strict JSON key: {type(key).__name__}")
+
+
+def _validate_strict_json_payload(obj: Any, *, check_key_collisions: bool = False) -> None:
     stack: list[Any] = [obj]
     while stack:
         cur = stack.pop()
@@ -814,8 +872,17 @@ def _reject_lone_surrogates_iterative(obj: Any) -> None:
             if _LONE_SURROGATE_RE.search(cur) is not None:
                 raise StrictJSONError("lone UTF-16 surrogate rejected in JSON string")
         elif isinstance(cur, dict):
+            check_dups = check_key_collisions and any(type(key) is not str for key in cur)
+            seen_keys: set[str] | None = set() if check_dups else None
             for key, value in cur.items():
-                if isinstance(key, str) and _LONE_SURROGATE_RE.search(key) is not None:
+                if seen_keys is not None:
+                    serialized_key = _serialize_json_key(key)
+                    if serialized_key in seen_keys:
+                        raise StrictJSONError("duplicate JSON object key rejected after serialization")
+                    seen_keys.add(serialized_key)
+                    if isinstance(key, str) and _LONE_SURROGATE_RE.search(serialized_key) is not None:
+                        raise StrictJSONError("lone UTF-16 surrogate rejected in JSON key")
+                elif isinstance(key, str) and _LONE_SURROGATE_RE.search(key) is not None:
                     raise StrictJSONError("lone UTF-16 surrogate rejected in JSON key")
                 stack.append(value)
         elif isinstance(cur, (list, tuple)):
@@ -911,7 +978,7 @@ def loads_json_strict(
         raise StrictJSONError(f"invalid JSON: {type(exc).__name__}") from exc
 
     if reject_lone_surrogates:
-        _reject_lone_surrogates_iterative(parsed)
+        _validate_strict_json_payload(parsed, check_key_collisions=False)
     if expect_object and not isinstance(parsed, dict):
         raise StrictJSONError(f"expected top-level JSON object, got {type(parsed).__name__}")
     return parsed

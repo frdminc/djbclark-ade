@@ -121,7 +121,10 @@ def test_read_regular_bytes_rejects_growing_file_past_limit(tmp_path: Path, monk
         read_regular_bytes(target, max_bytes=5)
 
 
-def test_read_regular_bytes_rejects_symlinks_dirs_fifos_devices_sockets(tmp_path: Path) -> None:
+def test_read_regular_bytes_rejects_symlinks_dirs_fifos_devices_sockets(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     real_file = tmp_path / "real.txt"
     real_file.write_text("hello", encoding="utf-8")
 
@@ -151,9 +154,10 @@ def test_read_regular_bytes_rejects_symlinks_dirs_fifos_devices_sockets(tmp_path
             read_regular_bytes(dev_null, max_bytes=1024)
 
     sock_path = tmp_path / "local.sock"
+    monkeypatch.chdir(tmp_path)
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
-        sock.bind(str(sock_path))
+        sock.bind("local.sock")
         with pytest.raises(NotRegularFileError):
             read_regular_bytes(sock_path, max_bytes=1024)
     finally:
@@ -317,6 +321,81 @@ def test_open_dir_nofollow_lifecycle_and_errors(tmp_path: Path, monkeypatch: pyt
     with pytest.raises(SafeIOOSError, match="dir_fd"):
         with open_dir_nofollow("nested", dir_fd=0):
             pass
+
+
+def test_open_dir_nofollow_trailing_components_and_nofollow_parent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_parent = tmp_path / "outside"
+    real_parent.mkdir()
+    real_dir = real_parent / "real_dir"
+    real_dir.mkdir()
+    (real_dir / "note.txt").write_text("ok", encoding="utf-8")
+
+    sym_dir = tmp_path / "sym_dir"
+    sym_dir.symlink_to(real_dir)
+    sym_str = str(sym_dir)
+
+    # Every trailing slash / dot / dot-dot variant on a symlink to a directory must fail closed.
+    trailing_sym_forms = (
+        f"{sym_str}/",
+        f"{sym_str}//",
+        f"{sym_str}/.",
+        f"{sym_str}/./",
+        f"{sym_str}/./.",
+        f"{sym_str}/..",
+        f"{sym_str}/../",
+        f"{sym_str}/../.",
+    )
+    for bad_path in trailing_sym_forms:
+        with pytest.raises(SafePathError):
+            with open_dir_nofollow(bad_path):
+                pass
+        with pytest.raises(SafePathError):
+            with open_dir_nofollow(bad_path, create=True):
+                pass
+
+    # Real directory with trailing slashes or `/.` resolves to the real directory itself.
+    real_ino = os.lstat(real_dir).st_ino
+    real_str = str(real_dir)
+    for ok_path in (f"{real_str}/", f"{real_str}//", f"{real_str}/.", f"{real_str}/./"):
+        with open_dir_nofollow(ok_path) as dfd:
+            assert os.fstat(dfd).st_ino == real_ino
+
+    # Trailing `..` is rejected even on real directories (never lexically normalized).
+    for bad_dotdot in (f"{real_str}/..", f"{real_str}/../", "..", "../"):
+        with pytest.raises(SafePathError):
+            with open_dir_nofollow(bad_dotdot):
+                pass
+
+    # Bare `.`, `./`, and `/` remain valid directory descriptors.
+    monkeypatch.chdir(real_dir)
+    for cwd_form in (".", "./", "./."):
+        with open_dir_nofollow(cwd_form) as dfd:
+            assert os.fstat(dfd).st_ino == real_ino
+    with open_dir_nofollow("/") as root_fd:
+        assert stat.S_ISDIR(os.fstat(root_fd).st_mode)
+
+    # dir_fd calls preserve strict single-component semantics.
+    (real_dir / "child").mkdir()
+    with open_dir_nofollow(real_dir) as dfd:
+        for bad_child in ("child/", "child/.", "child/..", ".", ".."):
+            with pytest.raises(SafePathError):
+                with open_dir_nofollow(bad_child, dir_fd=dfd):
+                    pass
+
+    # nofollow_parent also refuses trailing `/.` and `/..` on symlinked parents.
+    with pytest.raises(SafePathError):
+        read_regular_bytes(f"{sym_str}/./note.txt", nofollow_parent=True)
+    with pytest.raises(SafePathError):
+        read_regular_bytes(f"{sym_str}/../note.txt", nofollow_parent=True)
+    with pytest.raises(SafePathError):
+        atomic_write_bytes(f"{sym_str}/./new_sub/out.txt", b"x", create_parents=True, nofollow_parent=True)
+    with pytest.raises(SafePathError):
+        atomic_write_bytes(f"{sym_str}/../new_sub/out.txt", b"x", create_parents=True, nofollow_parent=True)
+    assert not (real_dir / "new_sub").exists()
+    assert not (real_parent / "new_sub").exists()
 
 
 def test_atomic_write_bytes_modes_types_and_replacement(tmp_path: Path) -> None:
@@ -670,6 +749,61 @@ def test_atomic_write_text_and_json(tmp_path: Path) -> None:
         atomic_write_json(json_path, {"val": "bad-\ud800"})
     with pytest.raises(SizeLimitError):
         atomic_write_json(json_path, {"val": "a" * 50}, max_bytes=10)
+
+
+def test_atomic_write_json_rejects_colliding_serialized_keys_and_roundtrips(tmp_path: Path) -> None:
+    json_path = tmp_path / "strict.json"
+    atomic_write_json(json_path, {"keep": "original"})
+    original_bytes = json_path.read_bytes()
+
+    class _IdentityStr(str):
+        def __eq__(self, other: object) -> bool:
+            return self is other
+
+        def __hash__(self) -> int:
+            return id(self)
+
+    colliding_payloads: list[Any] = [
+        {1: "first", "1": "second"},
+        {True: "yes", "true": "dup"},
+        {False: "no", "false": "dup"},
+        {None: "empty", "null": "dup"},
+        {1.5: "num", "1.5": "dup"},
+        {-0.0: "neg", "-0.0": "dup"},
+        {"nested": [{1: "a", "1": "b"}]},
+        ("tuple-wrapped", {"inner": {None: 1, "null": 2}}),
+        {_IdentityStr("dup"): 1, _IdentityStr("dup"): 2},
+    ]
+    for payload in colliding_payloads:
+        with pytest.raises(StrictJSONError, match="duplicate"):
+            atomic_write_json(json_path, payload, sort_keys=False)
+
+    # Custom str subclass collision is also rejected when sort_keys=True.
+    with pytest.raises(StrictJSONError, match="duplicate"):
+        atomic_write_json(json_path, {_IdentityStr("dup"): 1, _IdentityStr("dup"): 2}, sort_keys=True)
+
+    # Error message does not echo the colliding key text.
+    with pytest.raises(StrictJSONError, match="duplicate") as exc_info:
+        atomic_write_json(json_path, {9876543: "a", "9876543": "b"}, sort_keys=False)
+    assert "9876543" not in str(exc_info.value)
+
+    # Rejected writes must leave the existing destination untouched with no temp files left behind.
+    assert json_path.read_bytes() == original_bytes
+    assert [p.name for p in tmp_path.iterdir()] == ["strict.json"]
+
+    # Non-colliding mixed keys and ordinary string keys write and round-trip cleanly via load_json_strict.
+    atomic_write_json(
+        json_path,
+        {2: "two", "3": "three", True: "yes", None: "none", "nested": {"k": [1, 2]}},
+        sort_keys=False,
+    )
+    assert load_json_strict(json_path, expect_object=True) == {
+        "2": "two",
+        "3": "three",
+        "true": "yes",
+        "null": "none",
+        "nested": {"k": [1, 2]},
+    }
 
 
 def test_loads_json_strict_valid_and_rejections() -> None:
