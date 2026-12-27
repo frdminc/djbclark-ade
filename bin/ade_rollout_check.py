@@ -272,9 +272,13 @@ SPLIT_AGAIN = re.compile(r"[\s;|&()<>]")
 QUOTES = "`{}'\""
 
 
+class _CommandInspectionLimit(Exception):
+    """Raised when command tokenization exceeds NUL, size, or token bounds."""
+
+
 def _command_words_bounded(command: str, depth: int, budget: list[int]) -> list[str] | None:
     if "\x00" in command or len(command) > MAX_COMMAND_CHARS:
-        return None
+        raise _CommandInspectionLimit
     lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
     lexer.whitespace_split = True
     try:
@@ -282,21 +286,20 @@ def _command_words_bounded(command: str, depth: int, budget: list[int]) -> list[
     except ValueError:
         return None
     if len(tokens) > budget[0]:
-        return None
+        raise _CommandInspectionLimit
     words: list[str] = []
     for token in tokens:
         if budget[0] <= 0:
-            return None
+            raise _CommandInspectionLimit
         if depth < 4 and SPLIT_AGAIN.search(token):
             # A quoted argument (`sh -c '...'`, `python3 -c '...'`): split it again; code that is not shell
-            # syntax falls back to a plain split on separators.
+            # syntax falls back to a plain split on separators. Inspection-limit failures propagate so the
+            # fallback cannot discard separators like `|`.
             inner = _command_words_bounded(token, depth + 1, budget)
             if inner is None:
-                if "\x00" in token or len(token) > MAX_COMMAND_CHARS:
-                    return None
                 inner = [part.strip(QUOTES) for part in SPLIT_AGAIN.split(token) if part.strip(QUOTES)]
                 if len(inner) > budget[0]:
-                    return None
+                    raise _CommandInspectionLimit
                 budget[0] -= len(inner)
             words.extend(inner)
         elif token.strip(QUOTES):
@@ -311,7 +314,10 @@ def command_words(command: str, depth: int = 0) -> list[str] | None:
     None when it does not parse or exceeds size/token bounds. Used only to refuse known-bad words; it never
     runs anything.
     """
-    return _command_words_bounded(command, depth, [MAX_COMMAND_TOKENS])
+    try:
+        return _command_words_bounded(command, depth, [MAX_COMMAND_TOKENS])
+    except _CommandInspectionLimit:
+        return None
 
 
 # A readiness wait is the service's own publication, never "something listens" or "time passed".
@@ -324,7 +330,7 @@ NOT_READY_TEXT = re.compile(
     r"\burllib\b|\bhttp\.client\b|\brequests\.(?:get|post|head|put|request|Session)\b|\bhttpx\.|"
     r"\b__import__\b|\bnet\.(?:connect|createConnection|Socket)\b|\brequire\(\s*['\"](?:net|http|https)['\"]|"
     r"\bfetch\(|\bTCPSocket\b|IO::Socket\b|Net::HTTP\b|\s-r\s*socket\b|\bread\s+-t\b|"
-    r"\btail\s+-[A-EG-Za-eg-z0-9_]*f\w*\s+/dev/(?:null|zero)")
+    r"\btail\s+-[A-Za-eg-z0-9_]*f\w*\s+/dev/(?:null|zero)")
 # A bare `<name>` in a `run` is a placeholder to a reader and a redirection to a shell: it would read stdin from a
 # file `name` and redirect to a path at the filesystem root. Write an environment variable such as "$KIT" instead.
 PLACEHOLDER = re.compile(r"<[A-Za-z][A-Za-z0-9_.-]*>")
@@ -504,12 +510,15 @@ def check_hosts(data: dict[str, Any], report: Report, console: str | None) -> li
         return []
     valid, names, orders = [], set(), set()
     for index, host in enumerate(hosts):
-        where = f"hosts[{index}]"
+        index_where = f"hosts[{index}]"
         if not isinstance(host, dict):
-            report.error(f"{where}: must be a table")
+            report.error(f"{index_where}: must be a table")
             continue
-        name = _text(host, "name", where, report)
-        where = f"host {name!r}" if name else where
+        name = _text(host, "name", index_where, report)
+        if name is not None and sanitize_diagnostic(name) != name:
+            report.error(f"{index_where}: `name` contains characters that diagnostic sanitization would alter")
+            name = None
+        where = f"host {name!r}" if name else index_where
         _known_keys(host, "hosts", where, report)
         _text(host, "platform", where, report)
         role = _choice(host, "role", ROLES, where, report)

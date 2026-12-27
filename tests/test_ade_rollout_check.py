@@ -1185,3 +1185,27 @@ def test_help_documents_exit_codes_and_limits():
         f"{rc.MAX_COMMAND_TOKENS:,}",
     ):
         assert expected in out, (expected, out)
+
+
+def test_command_words_token_limit_does_not_fall_back_and_rejects_piped_apply():
+    run = "sh -c '" + ":;" * 4100 + "demo --apply | cat'"
+    assert rc.command_words(run) is None
+    report = rc.Report()
+    rc.check_run({"run": run}, "apply", True, "check 'piped'", report)
+    assert any("does not parse as a command" in e for e in report.errors)
+
+
+def test_readiness_rejects_tail_Ff_dev_null(tmp_path):
+    assert rc.not_ready_reason("tail -Ff /dev/null") is not None
+    text = MINIMAL.replace('demo-wait --unit vps --before "$RUN/before.json"', "tail -Ff /dev/null", 1)
+    assert any("ready signal" in e for e in errors_for(tmp_path, text))
+
+
+def test_host_name_altered_by_sanitization_is_rejected_without_echo(tmp_path):
+    text = MINIMAL.replace('name = "vps"', 'name = "vps\\u200b"', 1)
+    report, order = rc.validate(rc.load(write(tmp_path, text)))
+    assert any("hosts[0]: `name` contains characters that diagnostic sanitization would alter" in e
+               for e in report.errors)
+    assert not any("host 'vps'" in e for e in report.errors)
+    assert "vps" not in order
+    assert "vps\u200b" not in order
