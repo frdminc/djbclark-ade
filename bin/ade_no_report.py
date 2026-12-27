@@ -51,13 +51,13 @@ _FALLBACK_CTRL_RE = re.compile(
     r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\ud800-\udfff]"
 )
 _FALLBACK_URL_USERINFO_RE = re.compile(r"(?i)(?<![a-z0-9+.-])([a-z][a-z0-9+.-]{0,15}://)[^/\s?#]+@")
-_FALLBACK_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_])(?:gh[pousr]_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9_-]{16,})")
+_FALLBACK_MASKED_RE = re.compile(r"(?<![A-Za-z0-9_])(?:gh[pousr]_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9_-]{16,})")
 _FALLBACK_PREFIX_RE = re.compile(
     r"""(?i)(?:Bearer[ \t]+|(?<![A-Za-z0-9_])(?:token|secret|password|api[-_]?key)(?:\\"|["'])?[ \t]*[:=][ \t]*)"""
 )
 
 
-def _scan_fallback_secret_value(text: str, pos: int, *, stop_chars: str) -> tuple[str, int]:
+def _scan_fallback_redacted_span(text: str, pos: int, *, stop_chars: str) -> tuple[str, int]:
     """Scan one Bearer/KV value in O(len) time without regex backtracking."""
     n = len(text)
     if pos >= n or text[pos] == "\n":
@@ -147,7 +147,7 @@ def _fallback_sanitize_diagnostic(
     s = _FALLBACK_CTRL_RE.sub("", s)
     if "://" in s and "@" in s:
         s = _FALLBACK_URL_USERINFO_RE.sub(r"\1[REDACTED]@", s)
-    s = _FALLBACK_TOKEN_RE.sub("[REDACTED]", s)
+    s = _FALLBACK_MASKED_RE.sub("[REDACTED]", s)
     out: list[str] = []
     pos = 0
     while True:
@@ -157,7 +157,7 @@ def _fallback_sanitize_diagnostic(
             break
         out.append(s[pos : match.end()])
         is_bearer = match.group(0).lower().startswith("bearer")
-        repl, end = _scan_fallback_secret_value(s, match.end(), stop_chars="" if is_bearer else ",;}\"'\\]")
+        repl, end = _scan_fallback_redacted_span(s, match.end(), stop_chars="" if is_bearer else ",;}\"'\\]")
         if repl:
             out.append(repl)
             pos = end
@@ -269,8 +269,8 @@ def _reject_json_constant(token: str) -> Any:
     raise ValueError(f"non-finite JSON constant: {token}")
 
 
-def _parse_finite_float(token: str) -> float:
-    value = float(token)
+def _parse_finite_float(literal: str) -> float:
+    value = float(literal)
     if not math.isfinite(value):
         raise ValueError("non-finite JSON number")
     return value
