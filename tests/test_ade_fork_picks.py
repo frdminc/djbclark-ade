@@ -109,7 +109,30 @@ AUDITED = 'audited_base = "v0.21.1"'
 def test_shipped_registry_is_valid():
     entries = fp.load_registry()
     by_id = {e["id"]: e for e in entries}
-    assert len(by_id) == 85
+    assert len(by_id) == len(entries) == 90
+    host_channel_sub_recover = by_id["paseo-host-channel-sub-recover"]
+    assert host_channel_sub_recover["component"] == "paseo"
+    assert host_channel_sub_recover["repo"] == "frdminc/paseo"
+    assert host_channel_sub_recover["pr"] == 52
+    assert host_channel_sub_recover["expected_head"] == "a2183b8b40d769dc94e1564a67f8ec8b53d2d3b8"
+    assert host_channel_sub_recover["targets"] == ["desktop-build-16", "android-build-16"]
+    assert host_channel_sub_recover["status"] == "carried"
+    assert host_channel_sub_recover["upstream"] == "https://github.com/getpaseo/paseo/issues/14689"
+    assert host_channel_sub_recover["trial_required"] is False
+    assert host_channel_sub_recover["order"] == 156
+    queue_picks = {
+        "paseo-queue-codex-turn-identification": (45, "upstreamed", ["desktop-build-16"], 157),
+        "paseo-queue-promote-admission": (46, "carried", ["desktop-build-16"], 158),
+        "paseo-queue-visible-depth": (48, "carried", ["desktop-build-16", "android-build-16"], 159),
+    }
+    for pick_id, (pr, status, targets, order) in queue_picks.items():
+        pick = by_id[pick_id]
+        assert pick["repo"] == "frdminc/paseo"
+        assert pick["pr"] == pr
+        assert pick["status"] == status
+        assert pick["targets"] == targets
+        assert pick["order"] == order
+        assert pick["trial_required"] is False
     upstream_backports = {
         "paseo-upstream-invalid-session-mode-drop": ("657e94e8ebcb6fe50040cacfe29050bfad94b9bd", 144, False),
         "paseo-upstream-durable-agent-subscriptions": ("b97d21a7dfac3c1035f13ea607c42ca8d6def5b4", 145, True),
@@ -184,11 +207,24 @@ def test_shipped_registry_is_valid():
     assert pi_goal_pace["component"] == "pi-goal"
     assert pi_goal_pace["repo"] == "frdminc/pi-goal"
     assert pi_goal_pace["branch"] == "pace-continuations"
-    assert pi_goal_pace["expected_head"] == "8bc51994b411ae1216b1f33980b3cb13317f3f1e"
+    assert pi_goal_pace["expected_head"] == "451f7382ba20e7abdd184b37e0cf15e3234ebc92"
     assert pi_goal_pace["targets"] == ["pigoal-build-1"]
     assert pi_goal_pace["status"] == "carried"
     assert pi_goal_pace["upstream"] == "https://github.com/Michaelliv/pi-goal/pull/19"
     assert pi_goal_pace["trial_required"] is False
+    pi_goal_cap = by_id["pi-goal-continuation-cap-and-quiet"]
+    assert pi_goal_cap["component"] == "pi-goal"
+    assert pi_goal_cap["repo"] == "frdminc/pi-goal"
+    assert pi_goal_cap["branch"] == "feat/continuation-cap-and-quiet"
+    assert pi_goal_cap["expected_head"] == "64193b385e97ff588aa815264f056d940d91e6d1"
+    assert pi_goal_cap["exclude"] == [
+        "8bc51994b411ae1216b1f33980b3cb13317f3f1e",
+        "451f7382ba20e7abdd184b37e0cf15e3234ebc92",
+    ]
+    assert pi_goal_cap["targets"] == ["pigoal-build-1"]
+    assert pi_goal_cap["status"] == "carried"
+    assert pi_goal_cap["order"] == 98
+    assert pi_goal_cap["trial_required"] is False
     pr_radar_gitlink = by_id["pr-radar-gitlink-casefold"]
     assert pr_radar_gitlink["component"] == "pr-radar"
     assert pr_radar_gitlink["repo"] == "frdminc/paseo-plugins-omercnet"
@@ -336,7 +372,7 @@ def test_shipped_registry_is_valid():
     assert by_id["paseo-sync-sidebar-order"]["pr"] == 9830 and by_id["paseo-sync-sidebar-order"]["trial_required"] is False
     assert by_id["paseo-sync-sidebar-order"]["targets"] == ["desktop-build-2", "android-build-2"]
     assert by_id["paseo-sync-sidebar-order"]["status"] == "carried"
-    assert by_id["paseo-sync-sidebar-order"]["expected_head"] == "69ec526b8063f476421f458878577a5bbb10901b"
+    assert by_id["paseo-sync-sidebar-order"]["expected_head"] == "07b1ddb39ea085434a70848fb609104aae12dd70"
     assert "android-build-2" in by_id["paseo-sync-sidebar-order"]["notes"]
     assert "local_path" not in by_id["paseo-about-fork-marker"]
     assert by_id["paseo-about-fork-marker"]["repo"] == "frdminc/paseo"

@@ -74,6 +74,11 @@ or `offline-window` would otherwise drop a safety field silently. `--json` print
 `auto_lift` (bool, required): when true, the hold lifts with no new "go" once every condition is recorded
 true. `[[hold.conditions]]` (at least one): `id` (unique) and `describe`.
 
+A rollout hold gates the candidate rollout. When a check fails, scope any operational hold to the
+failing component or build and keep unrelated host updates running. Apply the
+[rollout hold policy](../skills/rollout/SKILL.md#1-before-any-host-plan-hold-review) when reviewing both
+the apply and rollback paths.
+
 ### `[run]`
 
 `base` (required): the private directory every run is a **direct child** of (mode 0700). A host may override

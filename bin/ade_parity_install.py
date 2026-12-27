@@ -37,7 +37,7 @@ CLAUDE_BASELINE = {
     "upstream_review_gate.py",
 }
 SKILLS = ("steps", "self-handoff", "session-handoff")
-PI_EXTENSIONS = ("dynamic-defaults", "service-context", "context-handoff")
+PI_EXTENSIONS = ("dynamic-defaults", "service-context", "context-handoff", "wait-guard")
 REPO_TOOLS = ("git-commit-own", "ade-self-session", "ade-tell-all-local", "ref", "ref-append")
 SITE_TOOLS = ("bgrun", "hermes-ping")
 

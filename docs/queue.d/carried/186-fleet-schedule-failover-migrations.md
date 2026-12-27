@@ -1,0 +1,5 @@
+---
+id: 186
+status: open
+---
+**Post-#1955 fleet schedule failover migrations** (2026-12-26; PR #1955 `48172f94b` merged `bin/ade-fleet-schedule-run`). Migrate eligible fleet-wide scheduled jobs onto `bin/ade-fleet-schedule-run` for best-effort multi-box failover and staggered deduplication (see `docs/scheduling.md`). **Effect-safety gate:** the best-effort `ade-fleet-schedule-run` stage admits **only** jobs with demonstrated duplicate-safe / idempotent effects (e.g., read-only checks such as `harden-check` and `paseo-upstream-pending`, plus `com.djbclark.mods-reminder` once verified duplicate-safe). Because `pr-policy` mutates GitHub/Forgejo PR state (`bin/pr-policy:263–269`), `routing-recalibrate` edits `config/ade.toml`, commits, and opens a PR (`config/ade.toml:1960–1970`, `docs/scheduling.md:431–439`), and `com.djbclark.coderabbit-feeder` duplicate-effect safety is unverified, either prove strict duplicate safety first or route jobs requiring strict mutual exclusion to the fenced NATS CAS stage (`ADE_FLEET_SCHED_V1`, Epic #1954 Slice 3 in `docs/unified-fleet-authority.md`).

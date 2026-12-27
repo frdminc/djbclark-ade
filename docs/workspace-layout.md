@@ -60,7 +60,16 @@ Use `ade-worker-run --lead <id> --slice <name> --placement lead -- …` (or
 `--interactive`) to place an interactive child in its lead's workspace.
 The launcher finds that workspace from the lead's agent record and sets
 `ade.placement=main` and `ade.box=LEAD`. To standardize your own lead
-workspace's title, use `ade-worker-run rename-lead --lead <id> [--repo <repo>]`.
+workspace and tab titles, use `ade-worker-run rename-lead --lead <id> [--repo <repo>]`.
+
+A repository lead's tab starts with uppercase `LEAD` (`^LEAD(?:\s|$)`), for
+example `LEAD <repo>` or `LEAD <repo> (<topic>)`. Preserve the meaningful
+topic when adding the prefix, normalize lowercase `lead`, and use the
+prefix only once. `ade-tidy` can backfill live tabs with structured lead
+authority. Display titles remain human UI labels. Labels such as
+`ade.box`, `ade.repo` and `ade.lead` govern role and ownership. Watcher
+roles continue to use `WATCH all` naming.
+
 Use `--placement other` (or `--other`) for the OTHER box. A worker tab uses
 `worker <topic>` and an OTHER tab uses `other <topic>`. A worker writing in
 a worktree can add `[wt: <worktree basename>]`. Use 2–4 words and at most

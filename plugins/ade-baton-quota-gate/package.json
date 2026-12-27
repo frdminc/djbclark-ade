@@ -1,0 +1,9 @@
+{
+  "name": "@djbclark/paseo-plugin-ade-baton-quota-gate",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "node --test server/quota-lib.test.mjs"
+  }
+}

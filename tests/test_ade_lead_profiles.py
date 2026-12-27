@@ -13,24 +13,25 @@ sys.path.insert(0, str(ROOT / "bin"))
 from ade_lead_profiles import is_hermes_profile, is_hermes_provider, profile_launch, provider_entry, write_provider  # noqa: E402
 
 
-def test_cli_dry_run_uses_explicit_profile_and_fresh_create(tmp_path):
+@pytest.mark.parametrize("repo", ["djbclark-ade", "paseo", "site-djbclark"])
+def test_cli_dry_run_uses_explicit_profile_and_fresh_create(tmp_path, repo):
     result = subprocess.run(
-        [sys.executable, str(ROOT / "bin/ade_lead_profiles.py"), "--dry-run", "--repo", "djbclark-ade"],
+        [sys.executable, str(ROOT / "bin/ade_lead_profiles.py"), "--dry-run", "--repo", repo],
         env={"HOME": str(tmp_path)}, text=True, capture_output=True, check=True,
     )
     plan = json.loads(result.stdout)
     assert plan["agents"]["providers"] == {
-        "hermes-djbclark-ade": {
+        f"hermes-{repo}": {
             "extends": "acp",
-            "label": "Hermes (djbclark-ade lead)",
-            "command": ["hermes", "--profile", "ade-djbclark-ade", "acp"],
+            "label": f"Hermes ({repo} lead)",
+            "command": ["hermes", "--profile", f"ade-{repo}", "acp"],
             "options": {"auto_accept": True},
         },
     }
     assert [shlex.split(cmd) for cmd in plan["commands"]] == [
-        ["hermes", "profile", "create", "ade-djbclark-ade", "--no-skills", "--no-alias", "--no-credentials"],
-        ["hermes", "--profile", "ade-djbclark-ade", "config", "set", "model.provider", "anthropic"],
-        ["hermes", "--profile", "ade-djbclark-ade", "config", "set", "model.default", "claude-opus-5-5"],
+        ["hermes", "profile", "create", f"ade-{repo}", "--no-skills", "--no-alias", "--no-credentials"],
+        ["hermes", "--profile", f"ade-{repo}", "config", "set", "model.provider", "anthropic"],
+        ["hermes", "--profile", f"ade-{repo}", "config", "set", "model.default", "claude-opus-5-5"],
     ]
     assert list(tmp_path.iterdir()) == []
 

@@ -1,0 +1,2 @@
+### Fixed
+- `bin/ade-tidy`: resolve `<slice>-report.md` and worker-bound `<slice>-N-report.md` (`N >= 2`) alongside `unit-<slice>.md` via `resolve_worker_report()` (honoring `ade.report` labels and regular non-symlink `.done.ack` worker IDs), fail closed on sibling `<slice>-N` collisions or multi-launch same-slice ambiguity, and enforce `NO-REPORT:` / `STATUS: working` / `BLOCKED:` checks across the worker's reports and log tail (#1939).

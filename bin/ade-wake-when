@@ -1,0 +1,80 @@
+#!/usr/bin/env python3
+"""Run a waiting command detached and message the calling Paseo agent when it ends.
+
+    ade-wake-when [--budget SECONDS] [--label TEXT] -- CMD [ARG...]
+
+Returns at once. CMD's output goes to a log file; when CMD exits (or the budget runs
+out, rc 124) the caller gets one queued `paseo send` naming the rc and the log. So no
+agent has to hold its turn to learn that CI, a review or a build finished.
+"""
+import argparse
+import math
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+
+def run(argv, budget, log):
+    with open(log, "ab") as out:
+        try:
+            child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True)
+        except OSError as exc:
+            out.write(f"ade-wake-when: cannot start: {exc}\n".encode())
+            return 127
+        try:
+            return child.wait(timeout=budget)
+        except subprocess.TimeoutExpired:
+            os.killpg(child.pid, signal.SIGKILL)
+            child.wait()
+            return 124
+
+
+def main(args=None):
+    parser = argparse.ArgumentParser(prog="ade-wake-when", description=__doc__.split("\n", 1)[0])
+    parser.add_argument("--budget", type=float, default=7200.0, help="seconds before CMD is killed (default 7200)")
+    parser.add_argument("--label", help="words for the message (default: the command)")
+    parser.add_argument("command", nargs=argparse.REMAINDER)
+    opts = parser.parse_args(args)
+    command = opts.command[1:] if opts.command[:1] == ["--"] else opts.command
+    agent = os.environ.get("PASEO_AGENT_ID")
+    if not (math.isfinite(opts.budget) and opts.budget > 0):
+        parser.error("--budget must be a positive number of seconds")
+    if not command or not agent:
+        parser.error("need a command after -- and PASEO_AGENT_ID (run inside a Paseo agent)")
+    state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "djbclark-ade/wake-when"
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    state.chmod(0o700)
+    fd, log = tempfile.mkstemp(prefix="wait-", suffix=".log", dir=state)
+    os.close(fd)
+    if os.fork():
+        print(f"ade-wake-when: waiting in the background; log {log}. End the turn or do other work.")
+        return 0
+    os.setsid()
+    null = os.open(os.devnull, os.O_RDWR)
+    for stream in (0, 1, 2):
+        os.dup2(null, stream)
+    rc = run(command, opts.budget, log)
+    label = opts.label or " ".join(command)[:160]
+    paseo = os.environ.get("PASEO_CLI") or "paseo"
+    with open(log, "ab") as out:
+        rc_send = 1
+        for attempt in range(3):
+            try:
+                rc_send = subprocess.run([paseo, "send", agent, "--json", "--no-wait", "--behavior", "queue", "--prompt",
+                                          f"ade-wake-when: finished rc={rc}: {label} (log {log})"],
+                                         stdin=subprocess.DEVNULL, stdout=out, stderr=out, check=False,
+                                         timeout=120).returncode
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                out.write(f"ade-wake-when: send failed: {exc}\n".encode())
+            if rc_send == 0:
+                break
+            time.sleep(30 * (attempt + 1))
+    os._exit(rc_send)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -6,6 +6,7 @@ import os
 import stat
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -60,7 +61,7 @@ def _make_spec(**overrides) -> ccf.JobSpec:
 
 def _write_fake_approval_gate(tmp_path: Path, script_body: str) -> Path:
     p = tmp_path / "approval-gate"
-    p.write_text("#!/usr/bin/env python3\n" + script_body, encoding="utf-8")
+    p.write_text(f"#!{sys.executable}\n" + script_body, encoding="utf-8")
     p.chmod(0o755)
     return p
 
@@ -764,3 +765,203 @@ def test_malformed_dispatch_ledger_record_fails_closed_and_is_preserved(tmp_path
     assert store.dispatches_path.read_text(encoding="utf-8") == raw
 
 
+
+
+PRIVATE_ATTESTATIONS = (
+    "--attested-no-secrets", "--attested-no-environment",
+    "--attested-read-only", "--attested-not-fork",
+)
+
+
+def test_private_cloud_policy_loads():
+    policy = ccf.load_policy()
+    cloud = policy.private_free_cloud
+    assert cloud.fallback_order == ("groundbox", "ubicloud", "blacksmith", "self-hosted", "block")
+    assert cloud.allowed_orgs == ("frdminc",)
+    assert cloud.runner_variable == "CI_RUNNER"
+    assert cloud.owned_overflow_label == "ade-linux-x64"
+    assert cloud.no_card_policy is True
+    groundbox, ubicloud, blacksmith = cloud.providers
+    assert [p.free_minutes_per_month for p in cloud.providers] == [3000, 1250, 3000]
+    assert [p.rate_per_min_usd for p in cloud.providers] == [0.0035, 0.00125, 0.004]
+    assert groundbox.enabled and groundbox.no_card_advertised
+    assert groundbox.flex_default_label == "groundbox-flex-2vcpu"
+    assert {label for label in groundbox.labels if "-flex-" in label} == {
+        f"groundbox-flex-{size}vcpu" for size in (2, 4, 8, 16)
+    }
+    assert not any(label.endswith("-ubuntu-2204") for label in groundbox.labels)
+    assert ubicloud.enabled and not ubicloud.no_card_advertised
+    assert ubicloud.card_required and ubicloud.invoice_credit_unverified
+    assert ubicloud.billing_credit_usd_per_month == 2.50
+    assert set(ubicloud.labels) == {
+        f"ubicloud-standard-{size}{arch}-ubuntu-{version}"
+        for arch, sizes in [("", (2, 4, 8, 16, 30, 60)), ("-arm", (2, 4, 8, 16, 30))]
+        for size in sizes for version in (2204, 2404)
+    }
+    assert blacksmith.enabled
+    assert (policy.max_single_job_usd, policy.monthly_budget_usd) == (2, 10)
+
+
+def test_private_cloud_billing_and_free_limits():
+    with ccf.DEFAULT_CONFIG_PATH.open("rb") as config:
+        rows = tomllib.load(config)["private_free_cloud"]["providers"]
+    providers = {row["name"]: row for row in rows}
+    groundbox = providers["groundbox"]
+    ubicloud = providers["ubicloud"]
+    assert groundbox["min_billable_seconds"] == 1
+    assert ubicloud["min_billable_seconds"] == 60
+    assert groundbox["max_job_minutes"] == 60
+    assert groundbox["default_runner_group_required"] is True
+    assert groundbox["public_stars_for_separate_open_source_pool"] == 50
+    assert groundbox["free_trial_sandbox"] == {
+        "max_concurrent": 2, "max_vcpus": 2, "max_ram_gb": 4, "max_minutes": 60,
+    }
+    assert ubicloud["new_account_vcpu_slider_max"] == 8
+    assert ubicloud["recommended_public_vcpus"] == 0
+
+
+@pytest.mark.parametrize(("old", "new", "error"), [
+    ("free_minutes_per_month = 3000", "free_minutes_per_month = -1", "free_minutes_per_month"),
+    ("free_minutes_per_month = 3000", "free_minutes_per_month = 3.5", "free_minutes_per_month"),
+    ("free_minutes_per_month = 3000", "free_minutes_per_month = true", "free_minutes_per_month"),
+    ('name = "groundbox"', 'name = ""', "provider name"),
+    ('name = "ubicloud"', 'name = "groundbox"', "provider name"),
+    ("enabled = true", 'enabled = "true"', "enabled"),
+    ('flex_default_label = "groundbox-flex-2vcpu"',
+     'flex_default_label = "groundbox-typo"', "flex_default_label"),
+    ('default_label = "groundbox-2vcpu-ubuntu-2404"', "", "default_label"),
+    ('default_label = "groundbox-2vcpu-ubuntu-2404"', 'default_label = "groundbox-8vcpu"', "default_label"),
+    ('"groundbox", "ubicloud"', '"groundbox", "typo"', "fallback_order"),
+    ('"groundbox", "ubicloud"', '"groundbox", "groundbox"', "fallback_order"),
+    ('runner_variable = "CI_RUNNER"', 'runner_variable = "CI-RUNNER"', "runner_variable"),
+    ('runner_variable = "CI_RUNNER"', 'runner_variable = "1RUNNER"', "runner_variable"),
+    ('runner_variable = "CI_RUNNER"', 'runner_variable = "GITHUB_RUNNER"', "runner_variable"),
+    ('owned_overflow_label = "ade-linux-x64"', "", "owned_overflow_label"),
+    ('owned_overflow_label = "ade-linux-x64"', 'owned_overflow_label = ""', "owned_overflow_label"),
+    ('owned_overflow_label = "ade-linux-x64"', 'owned_overflow_label = "SELF-HOSTED"', "owned_overflow_label"),
+    ('owned_overflow_label = "ade-linux-x64"', 'owned_overflow_label = "ubuntu-latest"', "owned_overflow_label"),
+    ("no_card_policy = true", "no_card_policy = false", "no_card_policy"),
+])
+def test_private_cloud_policy_rejects_malformed_config(tmp_path, old, new, error):
+    config = tmp_path / "policy.toml"
+    original = ccf.DEFAULT_CONFIG_PATH.read_text()
+    assert old in original
+    config.write_text(original.replace(old, new, 1))
+    with pytest.raises(ValueError, match=error):
+        ccf.load_policy(config)
+
+
+def test_legacy_config_still_loads(tmp_path, capsys):
+    config = tmp_path / "policy.toml"
+    config.write_text(ccf.DEFAULT_CONFIG_PATH.read_text().split("[private_free_cloud]")[0])
+    assert ccf.load_policy(config).private_free_cloud is None
+    assert ccf.main(["--config", str(config), "private-fallback", "--repo", "frdminc/example"]) == 2
+    assert "private_free_cloud policy is missing" in capsys.readouterr().err
+
+
+@pytest.fixture
+def verified_private(monkeypatch):
+    monkeypatch.setattr(ccf, "_repo_is_private", lambda repo: True)
+
+
+@pytest.mark.parametrize(("excluded", "action", "label"), [
+    ((), "use_runner", "groundbox-2vcpu-ubuntu-2404"),
+    (("groundbox",), "use_runner", "ubicloud-standard-2-ubuntu-2404"),
+    (("groundbox", "ubicloud"), "use_runner", "blacksmith-2vcpu-ubuntu-2404"),
+    (("groundbox", "ubicloud", "blacksmith"), "use_self_hosted_overflow", "ade-linux-x64"),
+    (("groundbox", "ubicloud", "blacksmith", "self-hosted"), "block", None),
+])
+def test_private_fallback_walk(tmp_path, capsys, verified_private, excluded, action, label):
+    state = tmp_path / "no-state"
+    argv = ["--state-dir", str(state), "private-fallback", "--repo", "FRDMINC/example", "--json"]
+    skipped = []
+    for i, provider in enumerate(excluded):
+        reason = "unavailable" if i % 2 else "exhausted"
+        argv.extend(("--" + reason, provider))
+        skipped.append({"provider": provider, "reason": reason})
+    assert ccf.main([*argv, *PRIVATE_ATTESTATIONS]) == 0
+    decision = json.loads(capsys.readouterr().out)
+    assert (decision["action"], decision["runner_label"]) == (action, label)
+    assert decision["no_card_policy"] is True
+    assert decision["skipped_providers"] == skipped
+    if label:
+        assert decision["ci_runner_var"] == "CI_RUNNER"
+        assert decision["ci_runner_value"] == label
+    else:
+        assert "do not auto-bill" in decision["reason"]
+    if action == "use_runner":
+        assert decision["provider"] == label.split("-", 1)[0]
+        chain = ["ubicloud", "blacksmith", "self-hosted", "block"]
+        assert decision["remaining_chain"] == chain[len(excluded):]
+    if label == "ubicloud-standard-2-ubuntu-2404":
+        assert decision["invoice_credit_unverified"] is True
+        assert decision["card_required"] is True
+        assert decision["billing_credit_usd_per_month"] == 2.50
+    assert not state.exists()
+
+
+def test_private_fallback_skips_disabled_ubicloud(tmp_path, capsys, verified_private):
+    config = tmp_path / "policy.toml"
+    original = ccf.DEFAULT_CONFIG_PATH.read_text()
+    config.write_text(original.replace(
+        'name = "ubicloud"\nenabled = true',
+        'name = "ubicloud"\nenabled = false\ndisabled_reason = "requires_payment_method_and_repo_connect"',
+    ))
+    assert ccf.main(["--config", str(config), "private-fallback", "--repo", "frdminc/example",
+                     "--unavailable", "groundbox", "--flex", "--json", *PRIVATE_ATTESTATIONS]) == 0
+    decision = json.loads(capsys.readouterr().out)
+    assert decision["provider"] == "blacksmith"
+    assert decision["runner_label"] == "blacksmith-2vcpu-ubuntu-2404"
+    assert decision["skipped_providers"] == [
+        {"provider": "groundbox", "reason": "unavailable"},
+        {"provider": "ubicloud", "reason": "requires_payment_method_and_repo_connect"},
+    ]
+
+
+@pytest.mark.parametrize(("preferred", "expected"), [
+    ("groundbox-4vcpu-ubuntu-2404", "groundbox-4vcpu-ubuntu-2404"),
+    ("ubicloud-standard-4-ubuntu-2404", "groundbox-flex-2vcpu"),
+    ("ubuntu-latest", "groundbox-flex-2vcpu"),
+])
+def test_private_fallback_uses_compatible_label_only(capsys, verified_private, preferred, expected):
+    assert ccf.main(["private-fallback", "--repo", "frdminc/example", "--preferred-label", preferred,
+                     "--flex", "--json", *PRIVATE_ATTESTATIONS]) == 0
+    assert json.loads(capsys.readouterr().out)["runner_label"] == expected
+
+
+@pytest.mark.parametrize(("visibility", "reason"), [(None, "could not be verified"), (False, "is public")])
+def test_private_fallback_refuses_public_or_unknown_repo(capsys, monkeypatch, visibility, reason):
+    monkeypatch.setattr(ccf, "_repo_is_private", lambda repo: visibility)
+    assert ccf.main(["private-fallback", "--repo", "frdminc/example", "--json", *PRIVATE_ATTESTATIONS]) == 0
+    decision = json.loads(capsys.readouterr().out)
+    assert decision["action"] == "refuse_third_party"
+    assert decision["safe_target"] == "github-hosted"
+    assert reason in decision["reason"]
+
+
+@pytest.mark.parametrize(("index", "negative"), tuple(enumerate((
+    "--uses-secrets", "--has-environment", "--has-write-permissions", "--from-fork",
+))))
+@pytest.mark.parametrize("unattested", [True, False])
+def test_private_fallback_refuses_unsafe_job(capsys, verified_private, index, negative, unattested):
+    flags = list(PRIVATE_ATTESTATIONS)
+    if unattested:
+        flags.pop(index)
+    else:
+        flags.append(negative)
+    assert ccf.main(["private-fallback", "--repo", "frdminc/example", "--json", *flags]) == 0
+    decision = json.loads(capsys.readouterr().out)
+    assert decision["action"] == "refuse_third_party"
+    assert decision["safe_target"] == "github-hosted"
+    assert "ci_runner_value" not in decision
+    assert ("trusted_private_same_repo_target" in decision) is (index != 3)
+
+
+def test_private_fallback_rejects_unknown_org_and_bad_repo(capsys, verified_private):
+    assert ccf.main(["private-fallback", "--repo", "elsewhere/example", "--json", *PRIVATE_ATTESTATIONS]) == 0
+    assert json.loads(capsys.readouterr().out)["safe_target"] == "github-hosted"
+    assert ccf.main(["private-fallback", "--repo", "not-a-slug", "--json", *PRIVATE_ATTESTATIONS]) == 2
+    assert "invalid repository" in capsys.readouterr().err
+    assert ccf.main(["private-fallback", "--repo", "frdminc/example", "--exhausted", "typo",
+                     "--json", *PRIVATE_ATTESTATIONS]) == 2
+    assert "unknown private fallback capacity exclusions" in capsys.readouterr().err
