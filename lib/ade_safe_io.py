@@ -11,7 +11,6 @@ import re
 import secrets
 import stat
 from collections.abc import Iterator
-from pathlib import Path
 from typing import Any
 
 DEFAULT_MAX_READ_BYTES = 4 * 1024 * 1024
@@ -220,6 +219,57 @@ def _check_existing_target(
         raise NotRegularFileError(f"refusing to overwrite non-regular file: {display}")
 
 
+def _find_missing_parent_components(parent: str) -> tuple[str, list[str]]:
+    probe = parent.rstrip("/") or ("/" if parent.startswith("/") else ".")
+    missing: list[str] = []
+    while True:
+        try:
+            os.lstat(probe)
+            break
+        except FileNotFoundError:
+            head, tail = os.path.split(probe)
+            if not tail or head == probe:
+                break
+            missing.append(tail)
+            if head:
+                probe = head.rstrip("/") or ("/" if head.startswith("/") else ".")
+            else:
+                probe = "."
+        except OSError as exc:
+            raise _wrap_open_error(exc, probe, expecting_dir=True) from exc
+    missing.reverse()
+    return probe, missing
+
+
+def _create_parents_no_dir_fd(parent: str, *, mode: int, display: str) -> None:
+    probe, missing = _find_missing_parent_components(parent)
+    cur = probe
+    for part in missing:
+        if part == ".":
+            continue
+        if part == "..":
+            raise SafePathError(f"unsafe parent traversal component in {display}")
+        cur = os.path.join(cur, part)
+        created = False
+        try:
+            os.mkdir(cur, mode)
+            created = True
+        except FileExistsError:
+            pass
+        except OSError as exc:
+            detail = exc.strerror or type(exc).__name__
+            raise SafeIOOSError(f"cannot create parent directory for {display}: {detail}", errno_code=exc.errno) from exc
+        if created:
+            try:
+                os.chmod(cur, mode)
+            except OSError as exc:
+                detail = exc.strerror or type(exc).__name__
+                raise SafeIOOSError(
+                    f"cannot set permissions on parent directory for {display}: {detail}",
+                    errno_code=exc.errno,
+                ) from exc
+
+
 def _open_parent_dir_fd(
     parent: str,
     *,
@@ -228,41 +278,97 @@ def _open_parent_dir_fd(
     mode: int,
     display: str,
 ) -> int:
-    if create:
-        if nofollow:
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+    nofollow_flag = _require_nofollow_flag()
+
+    if not create:
+        flags = dir_flags | (nofollow_flag if nofollow else 0)
+        try:
+            fd = os.open(parent, flags)
+        except OSError as exc:
+            raise _wrap_open_error(exc, parent, expecting_dir=True) from exc
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISDIR(st.st_mode):
+                raise SafePathError(f"not a directory: {parent}")
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+            raise
+        return fd
+
+    base_dir, missing = _find_missing_parent_components(parent)
+    base_flags = dir_flags | (nofollow_flag if nofollow else 0)
+    try:
+        cur_fd = os.open(base_dir, base_flags)
+    except OSError as exc:
+        raise _wrap_open_error(exc, base_dir, expecting_dir=True) from exc
+
+    try:
+        st = os.fstat(cur_fd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise SafePathError(f"not a directory: {base_dir}")
+
+        step_flags = dir_flags | nofollow_flag
+        cur_display = base_dir
+        for part in missing:
+            if part == ".":
+                continue
+            if part == "..":
+                raise SafePathError(f"unsafe parent traversal component in {display}")
+            cur_display = os.path.join(cur_display, part)
+            created = False
             try:
-                st = os.lstat(parent)
-            except FileNotFoundError:
+                os.mkdir(part, mode, dir_fd=cur_fd)
+                created = True
+            except FileExistsError:
                 pass
             except OSError as exc:
-                raise _wrap_open_error(exc, parent, expecting_dir=True) from exc
-            else:
-                if stat.S_ISLNK(st.st_mode):
-                    raise SafePathError(f"symlink refused: {parent}")
-                if not stat.S_ISDIR(st.st_mode):
-                    raise SafePathError(f"not a directory: {parent}")
-        try:
-            Path(parent).mkdir(parents=True, exist_ok=True, mode=mode)
-        except OSError as exc:
-            detail = exc.strerror or type(exc).__name__
-            raise SafeIOOSError(f"cannot create parent directory for {display}: {detail}", errno_code=exc.errno) from exc
+                detail = exc.strerror or type(exc).__name__
+                raise SafeIOOSError(
+                    f"cannot create parent directory for {display}: {detail}",
+                    errno_code=exc.errno,
+                ) from exc
 
-    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
-    if nofollow:
-        flags |= _require_nofollow_flag()
-    try:
-        fd = os.open(parent, flags)
-    except OSError as exc:
-        raise _wrap_open_error(exc, parent, expecting_dir=True) from exc
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISDIR(st.st_mode):
-            raise SafePathError(f"not a directory: {parent}")
+            try:
+                next_fd = os.open(part, step_flags, dir_fd=cur_fd)
+            except OSError as exc:
+                raise _wrap_open_error(exc, cur_display, expecting_dir=True) from exc
+
+            try:
+                try:
+                    st_child = os.fstat(next_fd)
+                except OSError as exc:
+                    detail = exc.strerror or type(exc).__name__
+                    raise SafeIOOSError(
+                        f"cannot stat parent directory {cur_display}: {detail}",
+                        errno_code=exc.errno,
+                    ) from exc
+                if not stat.S_ISDIR(st_child.st_mode):
+                    raise SafePathError(f"not a directory: {cur_display}")
+                if created:
+                    try:
+                        os.fchmod(next_fd, mode)
+                    except OSError as exc:
+                        detail = exc.strerror or type(exc).__name__
+                        raise SafeIOOSError(
+                            f"cannot set permissions on parent directory {cur_display}: {detail}",
+                            errno_code=exc.errno,
+                        ) from exc
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    os.close(next_fd)
+                raise
+
+            prev_fd = cur_fd
+            cur_fd = next_fd
+            with contextlib.suppress(OSError):
+                os.close(prev_fd)
+        return cur_fd
     except BaseException:
         with contextlib.suppress(OSError):
-            os.close(fd)
+            os.close(cur_fd)
         raise
-    return fd
 
 
 @contextlib.contextmanager
@@ -466,7 +572,11 @@ def atomic_write_bytes(
     raw = _validate_path_text(path, label="path")
     nofollow_flag = _require_nofollow_flag()
 
-    dir_fd_supported = _supports_dir_fd("open", "lstat", "replace", "unlink")
+    dir_fd_supported = (
+        _supports_dir_fd("open", "lstat", "replace", "unlink", "mkdir")
+        if (create_parents and checked_dir_fd is None)
+        else _supports_dir_fd("open", "lstat", "replace", "unlink")
+    )
     owned_parent_fd: int | None = None
     active_dir_fd: int | None = None
     parent_str = ""
@@ -492,14 +602,7 @@ def atomic_write_bytes(
             if nofollow_parent:
                 raise SafeIOOSError("nofollow_parent requires dir_fd support on this platform")
             if create_parents:
-                try:
-                    Path(parent_str).mkdir(parents=True, exist_ok=True, mode=checked_parent_mode)
-                except OSError as exc:
-                    detail = exc.strerror or type(exc).__name__
-                    raise SafeIOOSError(
-                        f"cannot create parent directory for {raw}: {detail}",
-                        errno_code=exc.errno,
-                    ) from exc
+                _create_parents_no_dir_fd(parent_str, mode=checked_parent_mode, display=raw)
 
     target_name = leaf if active_dir_fd is not None else raw
     fd = -1

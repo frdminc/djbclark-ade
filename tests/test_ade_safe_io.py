@@ -400,15 +400,40 @@ def test_atomic_write_bytes_refuses_symlinks_dirs_fifos_and_missing_parent(tmp_p
     nested = tmp_path / "new_a" / "new_b" / "out.txt"
     with pytest.raises(SafeFileNotFoundError):
         atomic_write_bytes(nested, b"hello", create_parents=False)
-    atomic_write_bytes(nested, b"hello", create_parents=True)
+    old_umask = os.umask(0o022)
+    try:
+        atomic_write_bytes(nested, b"hello", create_parents=True)
+    finally:
+        os.umask(old_umask)
     assert nested.read_bytes() == b"hello"
     assert stat.S_IMODE(os.lstat(nested).st_mode) == 0o600
+    assert stat.S_IMODE(os.lstat(tmp_path / "new_a").st_mode) == 0o700
+    assert stat.S_IMODE(os.lstat(tmp_path / "new_a" / "new_b").st_mode) == 0o700
 
-    # nofollow_parent refuses symlinked parent directory.
+    # create_parents + nofollow_parent succeeds cleanly on a real directory chain.
+    nested_nf = tmp_path / "nf_a" / "nf_b" / "out.txt"
+    old_umask = os.umask(0o022)
+    try:
+        atomic_write_bytes(nested_nf, b"strict", create_parents=True, nofollow_parent=True)
+    finally:
+        os.umask(old_umask)
+    assert nested_nf.read_bytes() == b"strict"
+    assert stat.S_IMODE(os.lstat(tmp_path / "nf_a").st_mode) == 0o700
+    assert stat.S_IMODE(os.lstat(tmp_path / "nf_a" / "nf_b").st_mode) == 0o700
+
+    # nofollow_parent refuses symlinked parent directory and symlinked existing ancestors.
     link_parent = tmp_path / "link_parent"
     link_parent.symlink_to(subdir)
     with pytest.raises(SafePathError):
         atomic_write_bytes(link_parent / "file.txt", b"hello", nofollow_parent=True)
+    with pytest.raises(SafePathError):
+        atomic_write_bytes(
+            link_parent / "new_sub" / "file.txt",
+            b"hello",
+            create_parents=True,
+            nofollow_parent=True,
+        )
+    assert not (subdir / "new_sub").exists()
 
 
 def test_atomic_write_bytes_call_order_partial_writes_and_cleanup(
@@ -602,6 +627,15 @@ def test_atomic_write_bytes_short_write_collision_dir_fsync_and_no_dir_fd_fallba
     atomic_write_bytes(fallback_file, b"fallback-ok")
     assert fallback_file.read_bytes() == b"fallback-ok"
     assert stat.S_IMODE(os.lstat(fallback_file).st_mode) == 0o600
+    fallback_nested = tmp_path / "fb_a" / "fb_b" / "f.txt"
+    old_umask = os.umask(0o022)
+    try:
+        atomic_write_bytes(fallback_nested, b"fb-nested", create_parents=True)
+    finally:
+        os.umask(old_umask)
+    assert fallback_nested.read_bytes() == b"fb-nested"
+    assert stat.S_IMODE(os.lstat(tmp_path / "fb_a").st_mode) == 0o700
+    assert stat.S_IMODE(os.lstat(tmp_path / "fb_a" / "fb_b").st_mode) == 0o700
     with pytest.raises(SafeFileNotFoundError):
         atomic_write_bytes(tmp_path / "no_parent" / "f.txt", b"x")
     with pytest.raises(SafeIOOSError, match="nofollow_parent"):
