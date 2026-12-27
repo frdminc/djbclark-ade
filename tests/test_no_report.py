@@ -1231,3 +1231,47 @@ def test_sanitize_diagnostic_module_checks_and_low_entropy_fixtures(tmp_path, mo
     cfg = w.cfg()
     assert nr.scan(cfg) == {WORKER: nr.NOTIFIED}
     assert gh_tok not in w.rec()["marker_error"] and "[REDACTED]" in w.rec()["marker_error"]
+
+
+def test_json_exponent_overflow_and_oversized_int_remain_isolated(w):
+    # Exponent floats that overflow to +/-infinity are rejected while finite exponents are preserved.
+    for bad_num in ("1e999", "-1e999"):
+        with pytest.raises(ValueError, match="non-finite JSON number"):
+            nr._loads_json_strict(f'{{"created_at": {bad_num}}}', max_bytes=1024)
+    assert nr._loads_json_strict('{"a": 1.8e9, "b": 1e-3}', max_bytes=1024) == {"a": 1.8e9, "b": 1e-3}
+
+    # Oversized integer returns False from _is_finite_number and fails write_receipt cleanly.
+    huge_int = 10**400
+    assert nr._is_finite_number(huge_int) is False
+    with pytest.raises(nr.NoReportError):
+        nr.write_receipt(
+            agent_id=WORKER, lead=LEAD, cwd="/tmp",
+            report=str(w.report), done=str(w.done), stub=None,
+            state_dir=w.state, now=huge_int,
+        )
+
+    base = json.loads(w.receipt.read_text())
+
+    # Receipt with created_at=1e999 is rejected at load time so list --json still returns valid receipts.
+    inf_aid = "44444444-4444-4444-8444-444444444444"
+    inf_path = w.state / "receipts" / f"{inf_aid}.json"
+    inf_raw = json.dumps({**base, "agent_id": inf_aid, "created_at": 0}).replace('"created_at": 0', '"created_at": 1e999')
+    inf_path.write_text(inf_raw)
+    assert nr.load_receipt(inf_path) is None
+
+    # Receipt with idle_since=10**400 is rejected without OverflowError so prune/scan/list handle valid receipts.
+    huge_aid = "55555555-5555-4555-8555-555555555555"
+    huge_path = w.state / "receipts" / f"{huge_aid}.json"
+    huge_raw = json.dumps({**base, "agent_id": huge_aid, "idle_since": huge_int})
+    huge_path.write_text(huge_raw)
+    assert nr.load_receipt(huge_path) is None
+
+    r = run_cli("list", "--json", "--state-dir", str(w.state))
+    assert r.returncode == 0
+    listed = json.loads(r.stdout)
+    assert [row["agent_id"] for row in listed] == [WORKER]
+
+    cfg = w.cfg()
+    assert nr.scan(cfg) == {WORKER: "grace-started"}
+    assert any(inf_aid in msg and "malformed" in msg for msg in cfg.warnings)
+    assert any(huge_aid in msg and "malformed" in msg for msg in cfg.warnings)

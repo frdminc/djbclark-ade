@@ -125,6 +125,13 @@ def _reject_json_constant(token: str) -> Any:
     raise ValueError(f"non-finite JSON constant: {token}")
 
 
+def _parse_finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON number")
+    return value
+
+
 def _json_exceeds_depth(text: str, max_depth: int = MAX_JSON_DEPTH) -> bool:
     """Linear O(N) JSON nesting-depth guard that ignores brackets inside JSON strings."""
     depth = 0
@@ -174,7 +181,7 @@ def _loads_json_strict(raw: bytes | str, *, max_bytes: int, max_depth: int = MAX
         raise ValueError("JSON payload must be bytes or str")
     if _json_exceeds_depth(text, max_depth=max_depth):
         raise ValueError("JSON nesting depth exceeded")
-    return json.loads(text, parse_constant=_reject_json_constant)
+    return json.loads(text, parse_constant=_reject_json_constant, parse_float=_parse_finite_float)
 
 
 def _fsync_dir_fd(dir_fd: int) -> None:
@@ -421,7 +428,12 @@ def _is_valid_int_list(value: Any, *, expected_len: int | None = None) -> bool:
 
 
 def _is_finite_number(value: Any) -> bool:
-    return type(value) in (int, float) and math.isfinite(value)
+    if type(value) not in (int, float):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 def write_receipt(*, agent_id: str, lead: str, cwd: str, report: str, done: str, slice_name: str = "", workspace_id: str = "",
