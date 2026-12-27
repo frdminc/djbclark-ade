@@ -550,14 +550,19 @@ def _resolve_executable(name: str) -> str | None:
 
 
 def _reap_process(proc: subprocess.Popen[bytes], *, start_new_session: bool) -> None:
-    if proc.poll() is None:
-        try:
-            if start_new_session and hasattr(os, "killpg"):
-                os.killpg(proc.pid, signal.SIGKILL)
-            else:
-                proc.kill()
-        except (OSError, ProcessLookupError):
-            pass
+    try:
+        if (
+            start_new_session
+            and hasattr(os, "killpg")
+            and type(proc.pid) is int
+            and proc.pid > 1
+            and proc.pid != os.getpgrp()
+        ):
+            os.killpg(proc.pid, signal.SIGKILL)
+        elif proc.poll() is None:
+            proc.kill()
+    except (OSError, ProcessLookupError):
+        pass
     try:
         proc.wait(timeout=_REAP_WAIT_SECONDS)
     except subprocess.TimeoutExpired:
@@ -736,6 +741,10 @@ def _urlopen(
                 label=f"response from {sanitize_diagnostic(safe_url)}",
             )
     except urllib.error.HTTPError as e:
+        try:
+            e.close()
+        except OSError:
+            pass
         raise UserInstallError(f"HTTP {e.code} fetching {sanitize_diagnostic(safe_url)}") from e
     except (urllib.error.URLError, TimeoutError, OSError) as e:
         raise UserInstallError(
