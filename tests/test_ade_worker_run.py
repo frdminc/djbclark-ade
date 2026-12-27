@@ -96,7 +96,7 @@ elif a[0] == "ls":
     if "--label" in a:
         k, v = a[a.index("--label") + 1].split("=", 1)
         rows = [r for r in rows if r.get("labels", {}).get(k) == v]
-    print(json.dumps([{"id": r["id"], "status": r["status"]} for r in rows]))
+    print(json.dumps([{"id": r["id"], "status": r["status"], **({"name": r["name"]} if "name" in r else {})} for r in rows]))
 else:
     sys.exit(9)
 '''
@@ -1076,6 +1076,17 @@ def test_rename_main_converts_the_name(main_env, old, verb):
     assert r.returncode == 0, r.stderr
     assert rename_calls(main_env) == [["workspace", "rename", LEAD_WKS, LEAD_NAME]]
     assert json.loads(r.stdout)["renamed"] is True
+
+
+def test_rename_lead_backfills_tab_with_window_already_named(main_env):
+    main_env.data["agents"].append({"id": LEAD, "name": "Queue reliability", "status": "idle"})
+    r = main_env.run("rename-lead", "--lead", LEAD)
+    assert r.returncode == 0, r.stderr
+    assert rename_calls(main_env) == []
+    assert json.loads(r.stdout)["tabName"] == "LEAD Queue reliability"
+    assert ["agent", "update", LEAD, "--name=LEAD Queue reliability", "--force-user-title"] in [
+        call["argv"] for call in main_env.calls()
+    ]
 
 
 HOME_DIR = os.path.expanduser("~")

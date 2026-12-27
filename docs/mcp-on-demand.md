@@ -33,7 +33,7 @@ split; [bin/mcp-usage](../bin/mcp-usage) is the read-only transcript counter (se
 3. **Config drift.** [mcp-servers.md](mcp-servers.md) says graft's MCP was "removed 2026-10-18 from every TUI".
    Today `graft` is a user-scope stdio entry in `~/.claude.json` and in `~/.codex/config.toml` again (the same
    SessionStart reconcile that re-added it once before, mcp-servers.md roster row). The roster's `hermes` row (stdio, Claude
-   user scope) and `hindsight` rows are also stale (Hermes is `http://127.0.0.1:18790/mcp` in Codex on the Hermes host `bigmac` only — non-Hermes hosts omit it or connect via the site's Tailscale Funnel HTTPS route with `HERMES_MCP_TOKEN` from `sudo-secretspec`; Hindsight
+   user scope) and `hindsight` rows are also stale (Hermes is `http://127.0.0.1:18790/mcp` in Codex on the Hermes host (`vps-hub` since 2026-12-19, `bigmac` before) only — non-Hermes hosts omit it or connect via the site's Tailscale Funnel HTTPS route with `HERMES_MCP_TOKEN` from `sudo-secretspec`; Hindsight
    was retired 2026-09-30).
 4. **Secrets as literals in client files** (value lengths only were read): `~/.codex/config.toml` `bezalel`
    `http_headers.Authorization`; `~/.cursor/mcp.json` and `~/.config/opencode/opencode.json` `exa` `x-api-key` and
@@ -52,6 +52,7 @@ Transport: **stdio** = a child process per client session (`lazy` = wrapped in `
 | `basic-memory` | local `127.0.0.1:18796/mcp` (launchd:com.djbclark.basic-memory-mcp) | 619 MB, shared | none | notes, memory, knowledge-base | user | user | user | user |
 | `firecrawl` | local `127.0.0.1:18804/mcp` (launchd:com.djbclark.firecrawl-mcp) | 85 MB, shared | none locally (remote in sudo-secretspec) | web-search, scrape, crawl, map, developer-search | user | user | user |  |
 | `greptile` | local `127.0.0.1:18808/mcp` (launchd:com.djbclark.greptile-mcp) | — | none locally (remote in sudo-secretspec) | code-review, pr-reviews, greptile, knowledge-base, custom-rules, analytics | user | user | user |  |
+| `macroscope` | remote `api.macroscope.com/mcp` (remote:macroscope) | 0 | bearer `Authorization`, `MACROSCOPE_API_KEY` (sudo-secretspec) | code-review, review-stats, billing, repo-settings, macroscope | on-demand | on-demand |  | on-demand |
 | `graft` | stdio `graft mcp` (per-session) | 46 MB per session | none | code-graph, code-search | absent | absent |  |  |
 | `chrome-devtools` | stdio `npx -y chrome-devtools-mcp@latest …` (per-session) | 119 MB on call (lazy) | dialog | browser, chrome, devtools, screenshot | lazy | lazy |  |  |
 | `rfab` | stdio `ade-mcp-rfab` (per-session) | — | env `RFAB_API_KEY` (sudo-secretspec) | image-generation, video-generation, game-art, media, sprites | on-demand | on-demand |  |  |
@@ -59,7 +60,7 @@ Transport: **stdio** = a child process per client session (`lazy` = wrapped in `
 | `warpbuild` | remote `mcp.warpbuild.com/mcp` (remote:warpbuild) | 0 | oauth | ci, github-actions-runners | user | user |  |  |
 | `extrabar` | stdio `/Applications/ExtraBar.app/Contents/Helpers/extrabar-mcp` (app:ExtraBar.app) | 5 MB per session | none | macos-menubar | on-demand | on-demand | on-demand |  |
 | `bezalel` | remote `mcp.bezalel.sh/mcp` (remote:bezalel) | 0 | bearer `Authorization`, `MCP_BEZALEL_API_KEY` (sudo-secretspec) | health, finance, cards, email, imessage, chat, memory, skills, computer, sandbox, connectors, photos:app-created-only | denied | user |  | user |
-| `hermes` | local `127.0.0.1:18790/mcp` on bigmac (launchd:com.djbclark.hermes-mcp-bridge) | shared | none locally; remote bearer `Authorization`, `HERMES_MCP_TOKEN` (sudo-secretspec) | messaging, telegram, discord, approvals |  | user |  |  |
+| `hermes` | local `127.0.0.1:18790/mcp` on vps-hub (systemd:hermes-mcp-bridge.service) | shared | none locally; remote bearer `Authorization`, `HERMES_MCP_TOKEN` (sudo-secretspec) | messaging, telegram, discord, approvals |  | user |  |  |
 | `siyuan` | local `127.0.0.1:6806/mcp` (app:SiYuan) | in-app | none | notes, pkm | denied | user |  | user |
 | `crawl4ai` | local `127.0.0.1:18798/mcp` (launchd:shared_mcp) | shared | none | scrape, crawl, headless-browser |  | user | user |  |
 | `arxiv` | local `127.0.0.1:18800/mcp/` (launchd:shared_mcp) | shared | none | papers, arxiv |  | user |  | user |
@@ -78,7 +79,7 @@ Transport: **stdio** = a child process per client session (`lazy` = wrapped in `
 | `cloudflare` | remote `mcp.cloudflare.com/mcp` (remote:cloudflare) | 0 | oauth | cloudflare |  |  |  | on-demand |
 | `claude-ai-connectors` | remote `claude.ai` (remote:claude.ai) | 0 | oauth | email, gmail, library-docs, context7 |  |  |  |  |
 | `paseo` | injected (daemon:paseo) | daemon | Paseo | agents, workspaces, schedules, browser | (Paseo) | (Paseo) |  |  |
-| `superlogical` | remote `www.superlogical.com/rex/community-mcp` (remote:www.superlogical.com) | 0 | oauth | rex-docs, rex-changelog, rex-discord-threads |  |  |  |  |
+| `superlogical` | remote `www.superlogical.com/rex/community-mcp` (remote:www.superlogical.com) | 0 | oauth | rex-docs, rex-changelog, rex-discord-threads | user | user |  |  |
 <!-- mcp-registry:end -->
 
 ### 2.2 Registry schema (`config/mcp-registry.toml`, implemented 2026-11-25)
@@ -250,7 +251,7 @@ What the clients do natively (docs read 2026-11-21; section 7):
    `startup_readiness = "catalog"` (a cached catalog satisfies startup "while the server connects. Tool calls still need a
    live connection"). Every enabled server is launched at startup (inferred from the startup-catalog wording; not stated
    outright).
-3. **Pi** 1.6.0 (now `earendil-works/pi`) has built-in MCP (`~/.pi/agent/mcp.json`, `.pi/mcp.json`; since 2026-12-08 the user file keeps the on-demand `extrabar` entry with `enabled: false` — before that the entry was live, which the 2026-12-05 sweep missed — plus unsigned-in `superlogical`, hand-checked 2026-12-08; nothing in the repo re-checks it):
+3. **Pi** 1.6.0 (now `earendil-works/pi`) has built-in MCP (`~/.pi/agent/mcp.json`, `.pi/mcp.json`; since 2026-12-08 the user file keeps the on-demand `extrabar` entry with `enabled: false` — before that the entry was live, which the 2026-12-05 sweep missed — plus `superlogical` (signed in 2026-12-25 across Pi, Claude Code, and Codex; verified 2026-12-26); nothing in the repo re-checks it):
    "Pi connects every enabled server in the background when a session starts." The `pi-mcp-adapter` extension
    (MIT, v7.0.1) replaces it and is lazy: "Servers are lazy by default - they connect on first tool call", "Idle servers
    disconnect after 10 minutes (configurable)".
@@ -308,7 +309,7 @@ So the 12 GB in 1.2 is in exactly the two servers a single shared process cannot
    stdio server wants to be shared; the client count grows (Pi with MCP); or one endpoint per client is wanted for
    policy (tool filtering, one place to rotate keys).
 4. **Pi:** Pi's eager built-in MCP (`~/.pi/agent/mcp.json`) already carries two entries (`extrabar` on demand with
-   `enabled: false`, unsigned-in `superlogical`); if Pi ever needs a *shared* local HTTP server (basic-memory,
+   `enabled: false`, `superlogical` (signed in 2026-12-25)); if Pi ever needs a *shared* local HTTP server (basic-memory,
    firecrawl), install `pi-mcp-adapter` (lazy plus idle by default) instead of the eager built-in, and point it at
    the same shared local HTTP endpoints.
 5. **Claude remote servers:** once `MCP_DISCOVERY_CACHE` reaches this build by rollout, the remote servers (warpbuild,
@@ -654,7 +655,7 @@ footprint column is the one that predicts memory pressure; both are given becaus
 | graft mcp | **On demand** (2a: remove from user scope; the CLI covers it) | `graft mcp --help`: "Serve the graph over MCP (stdio)", repository root `[dir]` defaults to the nearest ancestor of the cwd with a `graft/` index, so a shared copy answers for one repo. 3 calls in 30 days against 1.9 GB footprint |
 | extrabar | **On demand** (2026-12-05: expected on demand; live entries removed from Claude user and `~` project scope, Codex and Cursor on bigmac; startable with `ade-worker-run --mcp extrabar`; 2026-12-08: also on demand in Pi — a /loose audit caught the live entry the sweep missed, so `~/.pi/agent/mcp.json` now carries `enabled: false` and a session enables it with `/mcp` (the doctor still cannot read Pi's config)) | `extrabar-mcp` is a stdio child per client session, not the app: bigmac ran 26 copies, some over a day old, about 3 load per core, for 0 calls in 30 days. Registry `expected = on-demand`; the Claude desktop extension `local.mcpb.appit-studio.extrabar` is an ExtraBar.app setting and stays the operator's |
 | ghost-os, cua-driver, cow, aws-mcp, node_repl (Codex, Cursor) | Unchanged (2d may disable the zero-call ones) | 2-6 MB each |
-| basic-memory, firecrawl, crawl4ai, arxiv, paper-search, hermes (Hermes host `bigmac` only) | Unchanged: already shared loopback daemons (`hermes` remote via Funnel + `HERMES_MCP_TOKEN` or omitted elsewhere) | One process each since 2026-09/10 (section 2.1) |
+| basic-memory, firecrawl, crawl4ai, arxiv, paper-search, hermes (Hermes host only: `vps-hub` since 2026-12-19, `bigmac` before) | Unchanged: already shared loopback daemons (`hermes` remote via Funnel + `HERMES_MCP_TOKEN` or omitted elsewhere) | One process each since 2026-09/10 (section 2.1) |
 | marksman, basedpyright, typescript-language-server + tsserver | **Not shared; guarded and capped** (12.3) | An LSP server holds one workspace's parsed files and open-buffer text per client. Two sessions in one repo (4 of the 8 marksman and 3 of the 7 basedpyright here are in `~/src/djbclark-ade`) would share files on disk but not unsaved buffers, and the protocol has no per-client isolation, so a shared server can show one session another's diagnostics |
 
 **No shared daemon is built.** Its precondition is a server that is both stateless per request and reachable over HTTP;

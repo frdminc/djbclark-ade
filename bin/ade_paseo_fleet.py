@@ -14,6 +14,10 @@ class AmbiguousAgentError(DaemonError):
     pass
 
 
+class IdentityMismatchError(DaemonError):
+    """A routed daemon or fetched agent record failed exact identity verification."""
+
+
 class Fleet:
     def __init__(self, client=None):
         self.client = client if client is not None else PaseoClient(timeout=5)
@@ -29,7 +33,7 @@ class Fleet:
             self.local_server = self.root.server_info.get("serverId")
             directory = self.root.host_directory()
             if not self.local_server or directory.get("self", {}).get("serverId") != self.local_server:
-                raise DaemonError("Paseo host-directory identity mismatch")
+                raise IdentityMismatchError("Paseo host-directory identity mismatch")
             self.self_host = dict(directory["self"]) if isinstance(directory.get("self"), dict) else {}
             self.hosts = {
                 row["serverId"]: row for row in directory["hosts"]
@@ -72,7 +76,7 @@ class Fleet:
             raise DaemonError("Paseo server is not an enabled registered host")
         with self.root.routed(server) as ws:
             if ws.server_info.get("serverId") != server:
-                raise DaemonError("registered host returned a different server identity")
+                raise IdentityMismatchError("registered host returned a different server identity")
             yield ws
 
     def get(self, agent_id, server=None):
@@ -88,11 +92,15 @@ class Fleet:
             try:
                 with self.connect(candidate) as ws:
                     row = ws.fetch_agent(agent_id)
-                    if row.get("id") != agent_id:
-                        raise DaemonError("Paseo returned a different agent identity")
+                    if not isinstance(row, dict) or row.get("id") != agent_id:
+                        raise IdentityMismatchError("Paseo returned a different agent identity")
                     found.append({**row, "serverId": candidate})
             except AgentNotFoundError:
                 continue
+            except IdentityMismatchError:
+                if server is not None:
+                    raise
+                unavailable.append(candidate)
             except (DaemonError, OSError):
                 unavailable.append(candidate)
         self.unavailable.update(unavailable)

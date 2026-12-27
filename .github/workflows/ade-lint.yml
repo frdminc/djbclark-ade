@@ -21,13 +21,13 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Check out the caller
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           path: caller
           persist-credentials: false
 
       - name: Check out the lint gate
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: djbclark/djbclark-ade
           ref: ${{ inputs.ade-ref }}

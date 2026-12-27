@@ -114,7 +114,7 @@ SEMVER_RE = re.compile(rf"{_NUM}\.{_NUM}\.{_NUM}(?:-{_PRE}(?:\.{_PRE})*)?(?:\+[0
 _X = r"(?:0|[1-9][0-9]*|[xX*])"
 _BUILD = r"[0-9A-Za-z-]+"
 _PARTIAL = rf"{_X}(?:\.{_X}(?:\.{_X}(?:-{_PRE}(?:\.{_PRE})*)?(?:\+{_BUILD}(?:\.{_BUILD})*)?)?)?"
-_COMPARATOR = rf"(?:<=|>=|<|>|=|~>|~|\^)?{_PARTIAL}"
+_COMPARATOR = rf"(?:(?:<=|>=|<|>|=|~>|~|\^) *)?{_PARTIAL}"
 _SET = rf"(?:{_COMPARATOR}(?: +{_COMPARATOR})*|{_PARTIAL} +- +{_PARTIAL})"
 # a strict ASCII semver range (comparators, hyphen ranges, `||`), the empty spec (npm reads it as `*`), or a dot-free lower-case dist-tag
 SPEC_RE = re.compile(rf"{_SET}(?: *\|\| *{_SET})*|[a-z][a-z0-9-]{{0,63}}|", re.ASCII)

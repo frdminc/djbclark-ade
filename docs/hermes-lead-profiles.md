@@ -18,7 +18,8 @@ bin/ade_lead_profiles.py --repo djbclark-ade --dry-run
 ```
 
 The preview prints the Hermes profile creation and model setup commands, plus the
-new provider object. Run the commands under the bigmac daemon account during an
+new provider object. Run the commands under the Hermes host's daemon account (`[lead_launch].hosts`: `vps-hub` since
+the 2026-12-19 migration, `bigmac` before) during an
 approved cutover. The generator uses Hermes's explicit `--profile` flag so ACP
 opens the named profile even when the parent shell has a different active
 profile. Paseo launches it as custom ACP. The bundled Hermes provider is a plugin
@@ -39,14 +40,14 @@ gateway setup out of these profiles. The lead communicates through Paseo and
 NATS.
 
 After preparing the profile and backing up the Paseo config privately, apply the
-generated entry on bigmac with `--write-provider "$HOME/.paseo/config.json"`.
+generated entry on the Hermes host with `--write-provider "$HOME/.paseo/config.json"`.
 Run this with a single config writer. It preserves other settings and refuses to
 replace a different entry under the same provider ID. Run `paseo reload` to apply the
 provider config to future launches. If the pilot provider is already registered
 and ready, continue with the plugin refresh.
 
 After merging the plugin change and running
-`/Users/djbclark/src/djbclark-ade/bin/ade-update` on bigmac, refresh
+`~/src/djbclark-ade/bin/ade-update` on the Hermes host, refresh
 the installed hook. Check that the source path reported for `ade-yolo` points
 at the updated checkout before running these commands.
 Drain launches in flight, hold new launches until the plugin is running again, and compare `paseo ls -ag --json` before disabling and after enabling to catch agents created in the window.
@@ -113,7 +114,7 @@ the Hermes provider family.
 After the pilot passes, migrate the other leads through the normal acknowledged
 handoff, one repo at a time for the first batch. For rollback, remove the repo's
 registry row, then run the ordinary acknowledged handoff from its current named
-lead on bigmac without automatic routing flags. The successor uses the bare
+lead on the Hermes host without automatic routing flags. The successor uses the bare
 `hermes` provider and the model and thinking level from `[lead_launch]`.
 The handoff verifies the successor's native mode before transferring ownership.
 Keep the profile's data for recovery and remove its Paseo provider after its

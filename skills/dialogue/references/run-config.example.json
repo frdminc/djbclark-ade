@@ -8,10 +8,10 @@
   "phases_dir": "tools/phases",
   "prompt_out": "tools/.prompts",
   "word_budget": 40000,
-  "final_word": "grok",
-  "order": ["grok", "fable", "astra"],
+  "final_word": "neon",
+  "order": ["neon", "fable", "astra"],
   "opening_line": "AGREEMENTS:",
-  "state_file": "notes/grok-phase4-verdicts.md",
+  "state_file": "notes/neon-phase4-verdicts.md",
   "artifacts": ["SPEC.md"],
   "context_docs": [],
   "protected_files": ["../../research/ai-heaven/evidence.jsonl"],
@@ -31,11 +31,11 @@
     {"name": "4-final", "final_word_only": true}
   ],
   "models": {
-    "grok": {
-      "label": "Grok 4.7",
-      "pool_label": "Cursor",
+    "neon": {
+      "label": "Gemini Neon",
+      "pool_label": "Antigravity Gemini",
       "routes": [
-        {"kind": "paseo", "agent": "cursor", "model": "grok-4.7", "set": ["reasoning_effort=high"]}
+        {"kind": "paseo", "agent": "antigravity", "model": "gemini-4-neon", "set": ["reasoning_effort=high"]}
       ]
     },
     "fable": {

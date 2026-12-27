@@ -362,7 +362,9 @@ def base_row(agent_id, title, cwd, session, source, provider="claude"):
 def describe_size(row):
     provider = row["provider"].partition("/")[0]
     row["size"] = "known" if row["tokens"] is not None else "unknown"
-    if row["status"] != "ok":
+    if row.get("pre_compaction") and row["status"] == "compacted":
+        row["reason"] = "pre-compaction:pi"
+    elif row["status"] != "ok":
         row["reason"] = f"{row['status']}:{provider}"
     elif row["ceiling"] is None:
         row["reason"] = f"unknown-ceiling:{provider}"
@@ -397,6 +399,8 @@ def paseo_rows(settings, agents, nudge_state=None, pi_only=False):
                 tokens, limit = row["tokens"], row["ceiling"]
                 if tokens is not None and limit is not None:
                     row.update(pct=round(100 * tokens / limit, 1), headroom=limit - tokens)
+                if row.get("pre_compaction"):
+                    row["reason"] = "pre-compaction:pi"
         rows.append(row)
     return rows
 
@@ -453,6 +457,14 @@ def format_row(row):
         return (f"{head} {_k(tokens)}/{_k(limit)} ({round(100 * tokens / limit)}%) "
                 f"{band} · {wall}{paseo_bit}{exc_bit}")
     if row["status"] == "compacted":
+        if row.get("pre_compaction") and row.get("tokens") is not None:
+            tokens, limit = row["tokens"], row.get("ceiling")
+            count = row.get("compaction_count")
+            repeated = f" · {count} compactions" if isinstance(count, int) and count > 1 else ""
+            if limit:
+                return (f"{head} pre-compaction {_k(tokens)}/{_k(limit)} "
+                        f"({round(100 * tokens / limit)}%) · Pi model window{repeated}")
+            return f"{head} pre-compaction {_k(tokens)} tokens · ceiling unknown{repeated}"
         return f"{head} compacted"
     if not row["provider"].startswith("claude"):
         return f"{head} ? ({_plain(row['reason'])})"
