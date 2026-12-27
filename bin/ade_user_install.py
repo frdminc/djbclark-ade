@@ -379,26 +379,16 @@ def _verify_regular_file(
     label: str = "file",
 ) -> Path:
     raw = _validate_path_str(os.fspath(path), label=label)
-    flags = (
-        os.O_RDONLY
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_NONBLOCK", 0)
-        | getattr(os, "O_CLOEXEC", 0)
-    )
     try:
-        fd = os.open(raw, flags)
+        st = os.stat(raw, follow_symlinks=False)
     except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            raise UserInstallError(f"{label} must not be a symlink") from exc
-        raise UserInstallError(f"{label} not readable: {sanitize_diagnostic(exc)}") from exc
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise UserInstallError(f"{label} must be a regular file")
-        if max_bytes is not None and st.st_size > max_bytes:
-            raise UserInstallError(f"{label} exceeds {max_bytes} bytes")
-    finally:
-        os.close(fd)
+        raise UserInstallError(f"{label} not accessible: {sanitize_diagnostic(exc)}") from exc
+    if stat.S_ISLNK(st.st_mode):
+        raise UserInstallError(f"{label} must not be a symlink")
+    if not stat.S_ISREG(st.st_mode):
+        raise UserInstallError(f"{label} must be a regular file")
+    if max_bytes is not None and st.st_size > max_bytes:
+        raise UserInstallError(f"{label} exceeds {max_bytes} bytes")
     return Path(raw)
 
 
@@ -443,7 +433,7 @@ def _atomic_write_bytes(dest: Path, data: bytes, *, mode: int = 0o600) -> None:
     )
     try:
         for _ in range(16):
-            candidate = f".{name}.tmp.{secrets.token_hex(12)}"
+            candidate = f".ade-write.{secrets.token_hex(12)}"
             try:
                 fd = os.open(candidate, open_flags, 0o600, dir_fd=dir_fd)
                 tmp_name = candidate
@@ -511,7 +501,7 @@ def _atomic_symlink(link_name: str, target: Path, parent_dir: Path) -> str:
                     f"refusing to replace directory with symlink: {sanitize_diagnostic(parent_dir / safe_name)}"
                 )
         for _ in range(16):
-            candidate = f".{safe_name}.lnk.{secrets.token_hex(12)}"
+            candidate = f".ade-link.{secrets.token_hex(12)}"
             try:
                 os.symlink(target_str, candidate, dir_fd=dir_fd)
                 tmp_name = candidate
