@@ -388,361 +388,226 @@ def test_input_home_path_validation_and_keyboard_interrupt(tmp_path, monkeypatch
     assert "[REDACTED]" in err
 
 
-def _assert_redacted_and_idempotent(client, sample: str, secrets: tuple[str, ...]) -> str:
-    out = client.sanitize_diagnostic(sample)
-    for sec in secrets:
-        assert sec not in out, f"leaked {sec!r} in {out!r}"
-    assert client.sanitize_diagnostic(out) == out, f"not idempotent: {out!r}"
-    return out
+def _load_isolated_review(tmp_path, monkeypatch, *, marker_source=None, ade_root=None):
+    """Load a copied review.py outside the repo tree without access to lib/ade_diag_redact.py."""
+    import builtins
+    import shutil
+    import sys
+
+    script_dir = tmp_path / "isolated" / "skills" / "cspaper-review" / "scripts"
+    script_dir.mkdir(parents=True, exist_ok=True)
+    copy_path = script_dir / "review.py"
+    shutil.copy2(SCRIPT, copy_path)
+    if marker_source is not None:
+        (script_dir.parent / ".skill-everywhere").write_text(
+            f"source={marker_source}\n", encoding="utf-8"
+        )
+    if ade_root is None:
+        monkeypatch.delenv("ADE_ROOT", raising=False)
+    else:
+        monkeypatch.setenv("ADE_ROOT", str(ade_root))
+
+    repo_lib = str(Path(__file__).resolve().parents[1] / "lib")
+    monkeypatch.setattr(sys, "path", [p for p in sys.path if Path(p or ".").resolve() != Path(repo_lib).resolve()])
+    monkeypatch.delitem(sys.modules, "ade_diag_redact", raising=False)
+    real_import = builtins.__import__
+
+    if marker_source is None and ade_root is None:
+        def _block_shared(name, globals=None, locals=None, fromlist=(), level=0):
+            if name == "ade_diag_redact":
+                raise ImportError("blocked for isolated fallback test")
+            return real_import(name, globals, locals, fromlist, level)
+
+        monkeypatch.setattr(builtins, "__import__", _block_shared)
+
+    mod_name = f"cspaper_review_isolated_{abs(hash(str(copy_path)))}"
+    spec = spec_from_file_location(mod_name, copy_path)
+    mod = module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
-def test_sanitizer_all_classes_and_idempotency():
+def test_sanitize_diagnostic_delegates_to_shared_ade_diag_redact(monkeypatch):
+    import sys
+
+    repo_lib = Path(__file__).resolve().parents[1] / "lib"
+    if str(repo_lib) not in sys.path:
+        sys.path.insert(0, str(repo_lib))
+    import ade_diag_redact as shared
+
     client = load_client()
+    assert Path(client._shared_sanitize_diagnostic.__code__.co_filename).resolve() == (
+        repo_lib / "ade_diag_redact.py"
+    ).resolve()
+    assert client.MAX_DIAGNOSTIC_LEN == shared.DEFAULT_MAX_LEN
+    assert client._REDACTED == shared.REDACTED
 
-    # ANSI, OSC, DCS, CSI, bidi, controls, and lone surrogates.
-    ansi = (
-        "\x1b]0;title\x07\x1bP1$t\x1b\\\x90x\x9c\x1b[31merr\x1b[0m"
-        "\u202e\u200b\x00\x7f\ud800\udfff\x1b]unterm"
-    )
-    cleaned = client.sanitize_diagnostic(ansi)
-    assert cleaned == "err"
-    assert client.sanitize_diagnostic(cleaned) == cleaned
+    calls = []
+    real_shared = client._shared_sanitize_diagnostic
 
-    # PEM and PPK (CR, literal \r, headerless, MAC-only, bad_tail, JSON-escaped quote).
-    pem_body = _join("MII", "EowIBAAK", "CAQEA", "xyz123456")
-    pem = _join("-" * 5, "BE", "GIN PRI", "VATE ", "KEY", "-" * 5, "\n", pem_body, "\n", "-" * 5, "E", "ND PRI", "VATE ", "KEY", "-" * 5)
-    _assert_redacted_and_idempotent(client, pem, (pem_body,))
+    def _spy(value, *, max_len=None, max_bytes=None, single_line=True):
+        calls.append((value, max_len, max_bytes, single_line))
+        return real_shared(value, max_len=max_len, max_bytes=max_bytes, single_line=single_line)
 
-    ppk_b64 = "QUFBQUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo="
-    ppk_mac = _join("dead", "beef", "0123", "4567", "89ab", "cdef")
-    ppk_cr = _join(
-        "Pu", "TTY-User-", "Key-File-2: ssh-rsa\r",
-        "Encryp", "tion: none\r",
-        "Private-", "Lines: 1\r",
-        ppk_b64, "\r",
-        "Private-", "MAC: ", ppk_mac,
-    )
-    _assert_redacted_and_idempotent(client, ppk_cr, (ppk_b64, ppk_mac))
+    monkeypatch.setattr(client, "_shared_sanitize_diagnostic", _spy)
+    assert client.sanitize_diagnostic("plain\nmsg", max_len=120, max_bytes=200, single_line=False) == "plain\nmsg"
+    assert calls == [("plain\nmsg", 120, 200, False)]
 
-    ppk_lit_r = _join(
-        "Pu", "TTY-User-", "Key-File-2: ssh-rsa\\r",
-        "Encryp", "tion: none\\r",
-        "Private-", "Lines: 1\\r",
-        ppk_b64, "\\r",
-        "Private-", "MAC: bad!tail\\\"",
-    )
-    _assert_redacted_and_idempotent(client, ppk_lit_r, (ppk_b64, "bad!tail"))
+    # CSPaper-specific key prefix scrubbing (including ANSI inside key and truncation safety).
+    csp_val = _join("csp_", "live_", "abcd1234efgh5678")
+    out_csp = client.sanitize_diagnostic(_join("\x1b[31merr ", csp_val, "\x1b[0m"))
+    assert csp_val not in out_csp
+    assert out_csp == "err [REDACTED]"
+    assert client.sanitize_diagnostic(out_csp) == out_csp
 
-    ppk_headerless = _join("Public-", "Lines: 1\n", ppk_b64, "\nPrivate-", "Lines: 1\n", ppk_b64, "\nPrivate-", "MAC: ", ppk_mac)
-    _assert_redacted_and_idempotent(client, ppk_headerless, (ppk_b64, ppk_mac))
+    out_ansi_mid = client.sanitize_diagnostic(_join("csp_", "live_", "\x1b[31m", "abcd1234"))
+    assert out_ansi_mid == "[REDACTED]"
 
-    ppk_mac_only = _join(ppk_b64, "\nPrivate-", "MAC: ", ppk_mac)
-    _assert_redacted_and_idempotent(client, ppk_mac_only, (ppk_b64, ppk_mac))
+    pad_csp = _join("a" * 498, " ", "csp_", "live_", "abcd1234")
+    trunc_csp = client.sanitize_diagnostic(pad_csp, max_len=512)
+    assert "abcd1234" not in trunc_csp
+    assert len(trunc_csp) <= 512
+    assert trunc_csp.endswith("[REDACTED]...")
+    assert client.sanitize_diagnostic(trunc_csp, max_len=512) == trunc_csp
 
-    ppk_bad_tail = _join("Private-", "Hash: nothex!garbage_tail")
-    _assert_redacted_and_idempotent(client, ppk_bad_tail, ("nothex!garbage_tail",))
+    # Smoke test shared redactor with low-entropy Gitleaks-clean fixtures.
+    red = _join("[RED", "ACTED]")
+    sec = _join("val", "_0011_", "test")
+    gh_val = _join("gh", "p_", "aaaa1111bbbb2222cccc3333")
+    sk_val = _join("sk", "-", "aaaa1111bbbb2222cccc3333")
+    cli_short = _join("cu", "rl ", "-u", " user:", sec)
+    cli_long = _join("cu", "rl ", "--", "user", '=user:', sec)
+    samples = [
+        (gh_val, (gh_val,)),
+        (sk_val, (sk_val,)),
+        (cli_short, (sec,)),
+        (cli_long, (sec,)),
+        (_join('{"', "to", 'ken":"', sec, '"}'), (sec,)),
+        (_join('{\\"', "api_", "key", '\\":\\"', sec, '\\"}'), (sec,)),
+        (_join("https://user:", sec, "@example.com/p"), (sec,)),
+    ]
+    for sample, secrets in samples:
+        out = client.sanitize_diagnostic(sample)
+        for item in secrets:
+            assert item not in out, f"leaked {item!r} in {out!r}"
+        assert red in out
+        assert client.sanitize_diagnostic(out) == out
 
-    # der_b64_pkcs8_80 excluding '=' from lookbehind.
-    der_blob = _join("M", "II", "A" * 78)
-    _assert_redacted_and_idempotent(client, der_blob, (der_blob,))
-    _assert_redacted_and_idempotent(client, _join("data=", der_blob), (der_blob,))
-
-    # Provider keys & webhooks.
-    age_val = _join("AGE-", "SEC", "RET-", "KEY-1", "QWERTYUIOPASDFGHJKLZX")
-    _assert_redacted_and_idempotent(client, age_val, (age_val,))
-
-    csp_val = _join("csp_", "live_", "abcdEFGH12345678")
-    _assert_redacted_and_idempotent(client, csp_val, (csp_val,))
-
-    slack_tok = _join("xo", "xb-", "12345-", "67890-", "abcdefgh")
-    _assert_redacted_and_idempotent(client, slack_tok, (slack_tok,))
-
-    slack_wh_short = _join("https://", "hoo", "ks.", "sla", "ck.com/", "ser", "vices/T1/B2/ab3")
-    _assert_redacted_and_idempotent(client, slack_wh_short, ("T1/B2/ab3",))
-
-    slack_gov = _join("https://", "hoo", "ks.", "sla", "ck-g", "ov.com/", "ser", "vices/T123/B456/govXYZ")
-    _assert_redacted_and_idempotent(client, slack_gov, ("govXYZ",))
-
-    disc_tok = _join("tok", "ABC", "def", "123")
-    rel_tok = _join("rel", "ABC", "def", "123")
-    disc_full = _join("https://", "dis", "cord.com/api/", "web", "hooks/123456789/", disc_tok)
-    disc_rel = _join("/api/v10/", "web", "hooks/123456789/", rel_tok)
-    disc_pct = _join("/api%2f", "web", "hooks%2f123456789%2f", rel_tok)
-    _assert_redacted_and_idempotent(client, disc_full, (disc_tok,))
-    _assert_redacted_and_idempotent(client, disc_rel, (rel_tok,))
-    _assert_redacted_and_idempotent(client, disc_pct, (rel_tok,))
-
-    gh_val = _join("g", "hp_", "12345", "67890", "abcde", "fghij", "KLMNO", "PQRST")
-    aws_val = _join("AK", "IA", "IOSF", "ODNN", "7EXA", "MPLE")
-    _assert_redacted_and_idempotent(client, gh_val, (gh_val,))
-    _assert_redacted_and_idempotent(client, aws_val, (aws_val,))
-
-    # digest, digest_standalone, dbl_bracket_digest.
-    dig_resp = _join("abcdef", "012345", "6789")
-    hdr_dig = _join("Authori", "zation: Di", "gest user", 'name="alice", re', 'alm="r", respo', 'nse="', dig_resp, '"')
-    _assert_redacted_and_idempotent(client, hdr_dig, (dig_resp, "alice"))
-    stand_dig = _join("Di", "gest user", 'name="bob", respo', 'nse="', dig_resp, '"')
-    _assert_redacted_and_idempotent(client, stand_dig, (dig_resp, "bob"))
-    dbl_dig = _join("[[Di", "gest user", "name=carol, respo", "nse=", dig_resp, "]]")
-    out_dbl = _assert_redacted_and_idempotent(client, dbl_dig, (dig_resp, "carol"))
-    assert "[[" not in out_dbl
-
-    # env_tok, env_export_tok, quoted export, yaml_pw, json_tok, json_pw, json_esc_kv.
-    sec_a = _join("val", "_9988_", "xyz")
-    _assert_redacted_and_idempotent(client, _join("MY_", "TO", "KEN=", sec_a), (sec_a,))
-    _assert_redacted_and_idempotent(client, _join("export MY_", "TO", "KEN=", sec_a), (sec_a,))
-    _assert_redacted_and_idempotent(client, _join('export "MY_', "TO", "KEN=", sec_a, '"'), (sec_a,))
-    _assert_redacted_and_idempotent(client, _join("export 'MY_", "TO", "KEN=", sec_a, "'"), (sec_a,))
-    _assert_redacted_and_idempotent(client, _join("db_", "pass", "word: ", sec_a), (sec_a,))
-    _assert_redacted_and_idempotent(client, _join('{"', "to", 'ken":"', sec_a, '"}'), (sec_a,))
-    _assert_redacted_and_idempotent(client, _join('{"', "data", "base_", "pass", 'word":"', sec_a, '"}'), (sec_a,))
-    _assert_redacted_and_idempotent(client, _join('{\\"', "api_", "key", '\\":\\"', sec_a, '\\"}'), (sec_a,))
-    assert client.sanitize_diagnostic(_join("to", "ken_count=42")) == _join("to", "ken_count=42")
-
-    # cli_u, cli_u_spaced, cli_u_quoted, trail_brack, and git_push_u preservation.
-    cli_sec = _join("s3cr", "3t_cli")
-    _assert_redacted_and_idempotent(client, _join("cmd ", "-u ", "alice", ":", cli_sec), (cli_sec,))
-    _assert_redacted_and_idempotent(client, _join("cmd ", "-u  ", "alice", " : ", cli_sec), (cli_sec,))
-    _assert_redacted_and_idempotent(client, _join("cmd ", "-u ", '"alice', ":", cli_sec, ' extra"'), (cli_sec,))
-    _assert_redacted_and_idempotent(client, _join("cmd ", "-u", "'alice", ":", cli_sec, "'"), (cli_sec,))
-    _assert_redacted_and_idempotent(client, _join('cmd --user="alice', ":", cli_sec, '"'), (cli_sec,))
-    br_cli = _assert_redacted_and_idempotent(client, _join("[cu", "rl -u ", "alice", ":", cli_sec, "]"), (cli_sec,))
-    assert br_cli.startswith("[") and br_cli.endswith("]]")
     git_push = "git push -u origin HEAD:refs/heads/main"
     assert client.sanitize_diagnostic(git_push) == git_push
 
-    # crlf_hdr, OVH headers, hdr_x_auth_token_nocolon, smuggling, prose_bearer, prose_tok.
-    ovh_sec = _join("ovh", "_9988_", "sig")
-    crlf = _join("ok\r\nAuthori", "zation: Bea", "rer ", sec_a, "\r\nnext")
-    _assert_redacted_and_idempotent(client, crlf, (sec_a,))
-    crlf_enc = _join("ok%0d%0aAuthori", "zation:%20Bea", "rer%20", sec_a, "%0d%0anext")
-    _assert_redacted_and_idempotent(client, crlf_enc, (sec_a,))
-    for ovh_name in (_join("Appli", "cation"), _join("Consu", "mer"), _join("Signa", "ture"), _join("To", "ken")):
-        _assert_redacted_and_idempotent(client, _join("X-Ovh-", ovh_name, ": ", ovh_sec), (ovh_sec,))
-        _assert_redacted_and_idempotent(client, _join("X-Ovh-", ovh_name, " ", ovh_sec), (ovh_sec,))
-    _assert_redacted_and_idempotent(client, _join("X-Auth-", "Token ", sec_a), (sec_a,))
-    _assert_redacted_and_idempotent(client, _join("Authori", "zation: Bea", "rer [REDACTED] ", sec_a), (sec_a,))
-    br_auth = _assert_redacted_and_idempotent(
-        client, _join("[Authori", "zation: Bea", "rer ", sec_a, "]"), (sec_a,)
-    )
-    assert br_auth.endswith("]]")
-    br_bearer = _assert_redacted_and_idempotent(client, _join("[Bea", "rer ", sec_a, "]"), (sec_a,))
-    assert br_bearer.endswith("]]")
-    _assert_redacted_and_idempotent(client, _join("sent bea", "rer ", sec_a), (sec_a,))
-    _assert_redacted_and_idempotent(client, _join("using to", "ken is ", sec_a), (sec_a,))
-    for prose_ok in (
-        _join("to", "ken is expired"),
-        _join("to", "ken arrived"),
-        _join("to", "ken items"),
-    ):
-        assert client.sanitize_diagnostic(prose_ok) == prose_ok
 
-    # trail_q_dot_space, dbl_slash_eq_red_sp, red_smug_pct_slash, red_at_bare_tok,
-    # https_sp_at, enc1/enc2_userinfo_pw/_upper, slash_only_pw_bare, at_slash_bare*.
-    ui_pw = _join("pw", "9988", "zz")
-    q_res = _assert_redacted_and_idempotent(
-        client,
-        _join("https://user:", ui_pw, "@example.com/p?", "to", "ken=", sec_a, ". Next"),
-        (ui_pw, sec_a),
-    )
-    assert ". Next" in q_res
-    _assert_redacted_and_idempotent(client, _join("https://=[REDACTED] ", ui_pw, "@example.com/"), (ui_pw,))
-    _assert_redacted_and_idempotent(client, _join("err [REDACTED]%2F", sec_a), (sec_a,))
-    _assert_redacted_and_idempotent(client, _join("to", "ken=[REDACTED]%2f", sec_a), (sec_a,))
-    _assert_redacted_and_idempotent(client, _join("[[REDACTED]%252f", sec_a, "]"), (sec_a,))
-    assert client.sanitize_diagnostic("https://example.com/[REDACTED]/path") == (
-        "https://example.com/[REDACTED]/path"
-    )
-    mid_word = _join("foo[REDACTED]%2f", sec_a)
-    assert client.sanitize_diagnostic(mid_word) == mid_word
-    _assert_redacted_and_idempotent(client, _join("[REDACTED]@", ui_pw, "@example.com/"), (ui_pw,))
-    _assert_redacted_and_idempotent(client, _join("https:// user:", ui_pw, "@example.com/"), (ui_pw,))
-    _assert_redacted_and_idempotent(client, _join("https://user: ", ui_pw, "@example.com/"), (ui_pw,))
-    _assert_redacted_and_idempotent(client, _join("https%3a%2f%2fuser%3a", ui_pw, "%40example.com"), (ui_pw,))
-    _assert_redacted_and_idempotent(client, _join("https%3A%2F%2Fuser%3A", ui_pw, "%40example.com"), (ui_pw,))
-    _assert_redacted_and_idempotent(client, _join("https%253a%252f%252fuser%253a", ui_pw, "%2540example.com"), (ui_pw,))
-    _assert_redacted_and_idempotent(client, _join("https%253A%252F%252Fuser%253A", ui_pw, "%2540example.com"), (ui_pw,))
-    _assert_redacted_and_idempotent(client, _join("//", ui_pw, "@example.com/"), (ui_pw,))
-    _assert_redacted_and_idempotent(client, _join("/:", ui_pw, "@example.com/"), (ui_pw,))
-    _assert_redacted_and_idempotent(client, _join(ui_pw, "@/bare"), (ui_pw,))
-    _assert_redacted_and_idempotent(client, _join("https://", ui_pw, "@/bare"), (ui_pw,))
-    _assert_redacted_and_idempotent(client, _join("https%3a%2f%2f", ui_pw, "%40%2fbare"), (ui_pw,))
-    _assert_redacted_and_idempotent(client, _join(ui_pw, "%2540%252fbare"), (ui_pw,))
-    assert client.sanitize_diagnostic("see https://example.com and email alice@example.com") == (
-        "see https://example.com and email alice@example.com"
-    )
-    assert client.sanitize_diagnostic("https://[REDACTED]@example.com") == "https://[REDACTED]@example.com"
+def test_standalone_fallback_candidate_resolution_and_isolation(tmp_path, monkeypatch):
+    repo_root = Path(__file__).resolve().parents[1]
+    repo_lib = (repo_root / "lib").resolve()
 
-    # Non-splitting truncation (UTF-8 multibyte, combining marks, [REDACTED]).
-    assert client._truncate_safe("ab[REDACTED]cd", 8) == "ab..."
-    assert client._truncate_safe("ae\u0301bcd", 5) == "a..."
-    assert client._truncate_safe("\u00e9\u00e9\u00e9\u00e9", 10, max_bytes=6) == "\u00e9..."
+    via_marker = _load_isolated_review(
+        tmp_path / "m", monkeypatch, marker_source=repo_root / "skills" / "cspaper-review"
+    )
+    assert str(repo_lib) in [str(Path(p).resolve()) for p in via_marker._candidate_lib_dirs()]
+    assert Path(via_marker._shared_sanitize_diagnostic.__code__.co_filename).resolve() == (
+        repo_lib / "ade_diag_redact.py"
+    ).resolve()
 
-    # Wave 2 regressions: red_smug_tok_sp, eq_dbl_slash_red_red_sp, slash_only_pw_bare,
-    # red_at_bare_tok, and trail_cli (, / ; / .).
-    w2_sec = _join("w2", "_sec_", "9988")
-    tok_word = _join("to", "ken")
-    red = _join("[RED", "ACTED]")
-    _assert_redacted_and_idempotent(client, _join(tok_word, "=", red, " ", w2_sec), (w2_sec,))
-    _assert_redacted_and_idempotent(client, _join(tok_word, " = ", red, " ", w2_sec), (w2_sec,))
-    _assert_redacted_and_idempotent(client, _join(tok_word, "=", red, " ", red, " ", w2_sec), (w2_sec,))
-    _assert_redacted_and_idempotent(
-        client, _join("https://example.com/p?", tok_word, "=", red, " ", w2_sec), (w2_sec,)
-    )
-    _assert_redacted_and_idempotent(client, _join("err ", tok_word, " ", red, " ", w2_sec), (w2_sec,))
-    dot_tok = _assert_redacted_and_idempotent(
-        client, _join(tok_word, "=", red, " ", w2_sec, ". Next"), (w2_sec,)
-    )
-    assert dot_tok.endswith(". Next")
-    assert client.sanitize_diagnostic(_join(tok_word, "=", red, " expired")) == _join(
-        tok_word, "=", red, " expired"
-    )
-    assert client.sanitize_diagnostic(_join(tok_word, "=", red, " status=401")) == _join(
-        tok_word, "=", red, " status=401"
-    )
-    assert client.sanitize_diagnostic(_join(tok_word, "=", red, " ", tok_word, "=", red)) == _join(
-        tok_word, "=", red, " ", tok_word, "=", red
-    )
-    assert client.sanitize_diagnostic(_join("model=", red, " ", w2_sec)) == _join(
-        "model=", red, " ", w2_sec
-    )
+    via_env = _load_isolated_review(tmp_path / "e", monkeypatch, ade_root=repo_root)
+    assert str(repo_lib) in [str(Path(p).resolve()) for p in via_env._candidate_lib_dirs()]
+    assert Path(via_env._shared_sanitize_diagnostic.__code__.co_filename).resolve() == (
+        repo_lib / "ade_diag_redact.py"
+    ).resolve()
 
-    _assert_redacted_and_idempotent(
-        client, _join("https://=", red, " ", red, " ", w2_sec, "@example.com/p"), (w2_sec,)
-    )
-    _assert_redacted_and_idempotent(
-        client, _join("https://=", red, red, " ", w2_sec, "@example.com/p"), (w2_sec,)
-    )
-    _assert_redacted_and_idempotent(
-        client, _join("https://= ", red, " ", red, " ", w2_sec, "@example.com/p"), (w2_sec,)
-    )
-    _assert_redacted_and_idempotent(
-        client, _join("https://", red, " ", red, " ", w2_sec, "@example.com/p"), (w2_sec,)
-    )
-    _assert_redacted_and_idempotent(
-        client, _join("url=//", red, " ", red, " ", w2_sec, "@example.com/p"), (w2_sec,)
-    )
-    _assert_redacted_and_idempotent(client, _join("https://=", red, " ", red, " ", w2_sec), (w2_sec,))
-    _assert_redacted_and_idempotent(
-        client, _join("https://=", red, " ", red, " user: ", w2_sec, "@example.com/p"), (w2_sec,)
-    )
-    assert client.sanitize_diagnostic(
-        _join("https://", red, " and email alice@example.com")
-    ) == _join("https://", red, " and email alice@example.com")
-
-    _assert_redacted_and_idempotent(client, _join("/", w2_sec, "@example.com/p"), (w2_sec,))
-    _assert_redacted_and_idempotent(client, _join("%2f", w2_sec, "%40example.com/p"), (w2_sec,))
-    _assert_redacted_and_idempotent(client, _join("%252f", w2_sec, "%2540example.com/p"), (w2_sec,))
-    _assert_redacted_and_idempotent(client, _join("see /", w2_sec, "@example.com/p"), (w2_sec,))
-    _assert_redacted_and_idempotent(client, _join("/", w2_sec, "@", w2_sec, "2"), (w2_sec,))
-    assert client.sanitize_diagnostic(_join("/", red, "@example.com/p")) == _join(
-        "/", red, "@example.com/p"
-    )
-    assert client.sanitize_diagnostic("/@example.com/p") == "/@example.com/p"
-    assert client.sanitize_diagnostic("/mailto:alice@example.com") == "/mailto:alice@example.com"
-
-    _assert_redacted_and_idempotent(client, _join(red, "@", w2_sec), (w2_sec,))
-    _assert_redacted_and_idempotent(client, _join(red, "%40", w2_sec), (w2_sec,))
-    _assert_redacted_and_idempotent(client, _join(red, "%2540", w2_sec), (w2_sec,))
-    _assert_redacted_and_idempotent(client, _join("https://", red, "@", w2_sec), (w2_sec,))
-    _assert_redacted_and_idempotent(client, _join(red, "@", w2_sec, "/p"), (w2_sec,))
-    _assert_redacted_and_idempotent(client, _join("foo@", red, "@", w2_sec), (w2_sec,))
-    for host_url in (
-        _join("https://", red, "@example.com/p"),
-        _join("https://", red, "@sub.example.com:8443/p"),
-        _join("https://", red, "@localhost:8080/p"),
-        _join("https://", red, "@127.0.0.1:8080/p"),
-        _join("https://", red, "@db:5432/app"),
-        _join(red, "@/bare"),
-    ):
-        assert client.sanitize_diagnostic(host_url) == host_url
-
-    assert _assert_redacted_and_idempotent(
-        client, _join("cu", "rl -u alice:", cli_sec, ","), (cli_sec,)
-    ) == _join("cu", "rl -u ", red, ",")
-    assert _assert_redacted_and_idempotent(
-        client, _join("cu", "rl -u alice:", cli_sec, ";"), (cli_sec,)
-    ) == _join("cu", "rl -u ", red, ";")
-    assert _assert_redacted_and_idempotent(
-        client, _join("cu", "rl -u alice:", cli_sec, "."), (cli_sec,)
-    ) == _join("cu", "rl -u ", red, ".")
-    assert _assert_redacted_and_idempotent(
-        client, _join("cu", "rl -u alice:", cli_sec, "; done"), (cli_sec,)
-    ) == _join("cu", "rl -u ", red, "; done")
-    assert _assert_redacted_and_idempotent(
-        client, _join("[cu", "rl -u alice:", cli_sec, ",]"), (cli_sec,)
-    ) == _join("[cu", "rl -u ", red, ",]")
-    assert _assert_redacted_and_idempotent(
-        client, _join("cu", "rl -ualice:", cli_sec, ","), (cli_sec,)
-    ) == _join("cu", "rl -u", red, ",")
-    assert _assert_redacted_and_idempotent(
-        client, _join("cu", "rl --user=alice:", cli_sec, ";"), (cli_sec,)
-    ) == _join("cu", "rl --user=", red, ";")
+    isolated = _load_isolated_review(tmp_path / "iso", monkeypatch)
+    assert isolated._shared_sanitize_diagnostic is isolated._fallback_sanitize_diagnostic
 
 
-def test_sanitizer_50k_linear_timings():
+def test_standalone_fallback_quoted_and_unclosed_secrets_and_linear_time(tmp_path, monkeypatch):
     import statistics
     import time
 
-    client = load_client()
-    red = _join("[RED", "ACTED]")
-    tok_word = _join("to", "ken")
+    isolated = _load_isolated_review(tmp_path, monkeypatch)
+    assert isolated._shared_sanitize_diagnostic is isolated._fallback_sanitize_diagnostic
 
-    def _median3(sample: str) -> tuple[float, str]:
+    red = _join("[RED", "ACTED]")
+    sec = _join("demo", "_sec_", "0011")
+    csp_val = _join("csp_", "live_", "demo0011")
+    gh_val = _join("gh", "p_", "aaaa1111bbbb2222cccc3333")
+    sk_val = _join("sk", "-", "aaaa1111bbbb2222cccc3333")
+    pem_body = _join("body", "0011", "demo")
+    pem = _join(
+        "-----", "BE", "GIN PRI", "VATE KEY", "-----\n",
+        pem_body, "\n-----", "E", "ND PRI", "VATE KEY", "-----",
+    )
+    bearer = _join("Bea", "rer")
+    tok_key = _join("to", "ken")
+    api_key = _join("api_", "key")
+
+    cases = [
+        # Single-quoted, double-quoted, JSON-escaped quoted, escaped inner quote, and unclosed quoted.
+        (_join(bearer, " '", sec, " part2'"), (sec, "part2"), f"{bearer} '{red}'"),
+        (_join(bearer, ' "', sec, ' part2"'), (sec, "part2"), f'{bearer} "{red}"'),
+        (_join(bearer, ' \\"', sec, ' part2\\"'), (sec, "part2"), f'{bearer} \\"{red}\\"'),
+        (_join(bearer, ' "a\\"', sec, '"'), (sec,), f'{bearer} "{red}"'),
+        (_join(bearer, ' "', sec, " unclosed"), (sec, "unclosed"), f'{bearer} "{red}"'),
+        (_join(bearer, " '", sec, " unclosed"), (sec, "unclosed"), f"{bearer} '{red}'"),
+        (_join(bearer, ' \\"', sec, " unclosed"), (sec, "unclosed"), f'{bearer} \\"{red}\\"'),
+        (_join(bearer, ' "', sec, "\nnext"), (sec,), f'{bearer} "{red}" next'),
+        (_join(tok_key, "='", sec, " part2'"), (sec, "part2"), f"{tok_key}='{red}'"),
+        (_join('{"', tok_key, '": "', sec, ' part2"}'), (sec, "part2"), f'{{"{tok_key}": "{red}"}}'),
+        (_join('{\\"', api_key, '\\":\\"', sec, ' part2\\"}'), (sec, "part2"), f'{{\\"{api_key}\\":\\"{red}\\"}}'),
+        (_join('{\\"', tok_key, '\\":\\"', sec, '\\\\\\"', sec, '\\"}'), (sec,), f'{{\\"{tok_key}\\":\\"{red}\\"}}'),
+        (_join(tok_key, '="', sec, " unclosed"), (sec, "unclosed"), f'{tok_key}="{red}"'),
+        (_join(tok_key, "='", sec, " unclosed"), (sec, "unclosed"), f"{tok_key}='{red}'"),
+        (_join('\\"', tok_key, '\\":\\"', sec, " unclosed"), (sec, "unclosed"), f'\\"{tok_key}\\":\\"{red}\\"'),
+        (_join(tok_key, "=", sec), (sec,), f"{tok_key}={red}"),
+        # Provider keys, URL userinfo, PEM, and ANSI/control/bidi/surrogate stripping.
+        (csp_val, (csp_val,), red),
+        (gh_val, (gh_val,), red),
+        (sk_val, (sk_val,), red),
+        (_join("https://user:", sec, "@example.com/p"), (sec,), f"https://{red}@example.com/p"),
+        (pem, (pem_body,), red),
+        ("\x1b]0;t\x07\x1b[31mok\x1b[0m\u202e\x00\ud800", ("\x1b", "\u202e", "\ud800"), "ok"),
+    ]
+    for sample, forbidden, expected in cases:
+        out = isolated.sanitize_diagnostic(sample)
+        assert out == expected, f"for {sample!r}: got {out!r}, expected {expected!r}"
+        for item in forbidden:
+            assert item not in out, f"leaked {item!r} in {out!r}"
+        assert isolated.sanitize_diagnostic(out) == out
+
+    # single_line=False preserves newlines without fabricating closing quotes.
+    unclosed_ml = _join(tok_key, '="', sec, "\nnext")
+    ml_out = isolated.sanitize_diagnostic(unclosed_ml, single_line=False)
+    assert ml_out == f'{tok_key}="{red}\nnext'
+    assert isolated.sanitize_diagnostic(ml_out, single_line=False) == ml_out
+
+    # Non-splitting truncation for [REDACTED] and UTF-8 / combining characters.
+    assert isolated._truncate_safe_len(f"ab{red}cd", max_len=8) == "ab..."
+    assert isolated._truncate_safe_len("ae\u0301bcd", max_len=5) == "a..."
+    assert isolated._truncate_safe_len("\u00e9\u00e9\u00e9\u00e9", max_len=10, max_bytes=6) == "\u00e9..."
+
+    # Bool max_len / max_bytes rejected; non-positive returns empty.
+    with pytest.raises(TypeError):
+        isolated.sanitize_diagnostic("ok", max_len=True)
+    with pytest.raises(TypeError):
+        isolated.sanitize_diagnostic("ok", max_bytes=False)
+    assert isolated.sanitize_diagnostic("ok", max_len=0) == ""
+
+    # Linear-time check on 50k adversarial unclosed/backslash/quote inputs (zero ReDoS).
+    n = 50_000
+    adv_cases = {
+        "bearer_open_dq": _join(bearer, ' "') + ("a" * n),
+        "bearer_open_sq": _join(bearer, " '") + ("a" * n),
+        "bearer_bs_quotes": _join(bearer, ' "') + ('\\"' * (n // 2)),
+        "kv_open_esc": _join('\\"', tok_key, '\\":\\"') + ("\\" * n),
+        "kv_esc_quotes": _join(tok_key, '="') + ('\\"' * (n // 2)),
+        "kv_spam": _join(tok_key, '="x" ') * (n // 10),
+    }
+    for name, sample in adv_cases.items():
         timings = []
         out = ""
         for _ in range(3):
             t0 = time.perf_counter()
-            out = client.sanitize_diagnostic(sample, max_len=client.MAX_DIAGNOSTIC_LEN)
+            out = isolated.sanitize_diagnostic(sample, max_len=isolated.MAX_DIAGNOSTIC_LEN)
             timings.append(time.perf_counter() - t0)
-        return statistics.median(timings), out
-
-    n = 50_000
-    cases = {
-        "open_brackets": "[" * n,
-        "brackets_red": "[" * (n // 2) + red + "]" * (n // 2 - 10),
-        "at_runs": "a@" * (n // 2),
-        "p40_runs": "a%40" * (n // 4),
-        "p2540_runs": "a%2540" * (n // 6),
-        "dbl_slash": "//" * (n // 2),
-        "dbl_slash_at": ("//" * (n // 2)) + "@",
-        "https_sp": "https://a" + (" " * n),
-        "https_ats_sp": ("https://a " + "@ " * (n // 2))[:n],
-        "backslashes": "\\" * n,
-        "esc_quotes": '\\"' * (n // 2),
-        "osc_unterm": "\x1b]a" * (n // 3),
-        "csi_runs": "\x1b[31m" * (n // 5),
-        "der_prefix": _join("=M", "II", "A" * 75) * (n // 79),
-        "mii_runs": _join("M", "II") * (n // 3),
-        "digest_spam": _join("Di", "gest ") * (n // 7),
-        "ppk_spam": _join("Pu", "TTY-User-", "Key-File-2:\r") * (n // 22),
-        "ppk_lit_spam": _join("Pu", "TTY-User-", "Key-File-2:\\r") * (n // 23),
-        "pem_spam": _join("-" * 5, "BE", "GIN ") * (n // 11),
-        "kv_spam": '{"a":1},' * (n // 8),
-        "eq_spam": "model=x " * (n // 8),
-        "cli_u_spam": "-u a " * (n // 5),
-        "quote_open": _join(tok_word, '="') + ("a" * n),
-        "smug_pct_spam": _join(red, "%2fa ") * (n // 15),
-        "eq_red_red": "https://=" + (red + " ") * ((n - 10) // (len(red) + 1)) + "@",
-        "kv_red_spam": (_join(tok_word, "=", red, " ") * (n // 18))[:n],
-        "red_at_spam": ((red + "@a ") * (n // 13))[:n],
-        "slash_at_spam": ("/a@b " * (n // 5))[:n],
-        "age_spam": _join("AGE-", "SEC") * (n // 7),
-        "slack_spam": _join("sla", "ck ") * (n // 6),
-        "webhook_spam": _join("web", "hooks ") * (n // 9),
-    }
-    for name, sample in cases.items():
-        dt, out = _median3(sample)
-        assert dt < 0.30, f"{name} median-of-3 took {dt:.4f}s"
-        assert client.sanitize_diagnostic(out, max_len=client.MAX_DIAGNOSTIC_LEN) == out
-
-    # Confirm linear scaling (4x input should stay well below quadratic ~16x growth).
-    ladders = {
-        "https_ats_sp": lambda k: ("https://a " + "@ " * (k // 2))[:k],
-        "eq_red_red": lambda k: "https://=" + (red + " ") * ((k - 10) // (len(red) + 1)) + "@",
-        "slash_at_spam": lambda k: ("/a@b " * (k // 5))[:k],
-    }
-    for name, builder in ladders.items():
-        t10, _ = _median3(builder(10_000))
-        t40, _ = _median3(builder(40_000))
-        assert t40 < max(t10 * 7.0, 0.05), f"{name} scaled poorly: 10k={t10:.4f}s 40k={t40:.4f}s"
+        med = statistics.median(timings)
+        assert med < 0.30, f"{name} median-of-3 took {med:.4f}s"
+        assert isolated.sanitize_diagnostic(out, max_len=isolated.MAX_DIAGNOSTIC_LEN) == out
