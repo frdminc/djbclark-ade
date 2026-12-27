@@ -38,6 +38,90 @@ def _candidate_lib_dirs() -> list[str]:
     return dirs
 
 
+_FALLBACK_PLACEHOLDERS = frozenset({"", "[redacted]", "<redacted>", "***", "none", "null", "true", "false"})
+_FALLBACK_KV_STOP = frozenset(" \t\r\n,;\"'}]&)")
+_FALLBACK_KV_HEAD_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])(?:token|secret|password|api[-_]?key)"
+    r"(?![A-Za-z0-9_-])(?:\\?[\"'])?\s*[:=]\s*"
+)
+
+
+def _redact_fallback_kv(text: str, *, single_line: bool) -> str:
+    """Redact quoted and unquoted sensitive key/value pairs in linear time."""
+    out: list[str] = []
+    pos = 0
+    n = len(text)
+    for match in _FALLBACK_KV_HEAD_RE.finditer(text):
+        if match.start() < pos:
+            continue
+        start = match.end()
+        if start + 1 < n and text[start] == "\\" and text[start + 1] in "\"'":
+            quote = text[start : start + 2]
+            val_start = start + 2
+            q_char = quote[1]
+            i = val_start
+            val_end = after = n
+            while i < n:
+                ch = text[i]
+                if ch == "\\":
+                    j = i
+                    while j < n and text[j] == "\\":
+                        j += 1
+                    if j < n and text[j] == q_char:
+                        if (j - i) % 4 == 1:
+                            val_end, after = j - 1, j + 1
+                            break
+                        i = j + 1
+                        continue
+                    if j < n and text[j] == "\n":
+                        val_end = after = j
+                        break
+                    i = j + (1 if ((j - i) % 2 == 1 and j < n) else 0)
+                    continue
+                if ch == "\n":
+                    val_end = after = i
+                    break
+                i += 1
+        elif start < n and text[start] in "\"'":
+            quote = text[start]
+            val_start = start + 1
+            i = val_start
+            val_end = after = n
+            while i < n:
+                ch = text[i]
+                if ch == "\\" and i + 1 < n and text[i + 1] != "\n":
+                    i += 2
+                    continue
+                if ch == quote:
+                    val_end, after = i, i + 1
+                    break
+                if ch == "\n":
+                    val_end = after = i
+                    break
+                i += 1
+        else:
+            quote = ""
+            val_start = start
+            i = val_start
+            while i < n:
+                ch = text[i]
+                if ch == "[" and text[i : i + 10].lower() == "[redacted]":
+                    i += 10
+                    continue
+                if ch in _FALLBACK_KV_STOP:
+                    break
+                i += 1
+            val_end = after = i
+        val = text[val_start:val_end]
+        if val.strip().lower() in _FALLBACK_PLACEHOLDERS:
+            continue
+        closing = quote if (single_line and quote and val_end == after) else text[val_end:after]
+        out.append(text[pos:start] + quote + "[REDACTED]" + closing)
+        pos = after
+    out.append(text[pos:])
+    return "".join(out)
+
+
 def _fallback_sanitize_diagnostic(
     text: object,
     *,
@@ -62,7 +146,7 @@ def _fallback_sanitize_diagnostic(
     s = re.sub(r"(?i)([a-z][a-z0-9+.-]*://)[^/\s@]+@", r"\1[REDACTED]@", s)
     s = re.sub(r"(?i)(Bearer\s+)[^\s\"']+", r"\1[REDACTED]", s)
     s = re.sub(r"(?<![A-Za-z0-9_])(?:gh[pousr]_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9_-]{16,})", "[REDACTED]", s)
-    s = re.sub(r"(?i)((?:token|secret|password|api[-_]?key)\s*[:=]\s*)[^\s,;\"']+", r"\1[REDACTED]", s)
+    s = _redact_fallback_kv(s, single_line=single_line)
     if single_line:
         s = re.sub(r"\s+", " ", s).strip()
     if max_len is not None and len(s) > max_len:

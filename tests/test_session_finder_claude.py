@@ -534,14 +534,29 @@ def test_copied_skill_install_runs_standalone_and_with_skill_everywhere_marker(t
             (
                 "from contextlib import closing\n"
                 "import importlib.util\n"
+                "import os\n"
                 f"sp = importlib.util.spec_from_file_location('cl_fb', {str(iso_adapter)!r})\n"
                 "m = importlib.util.module_from_spec(sp)\n"
                 "sp.loader.exec_module(m)\n"
                 "assert m._shared_sanitize_diagnostic is m._fallback_sanitize_diagnostic\n"
                 "assert 'aaaa0000' not in m.sanitize_diagnostic('https://' + 'alice:' + 'aaaa0000' + '@example.invalid')\n"
                 "assert 'bbbb0000' not in m.sanitize_diagnostic('to' + 'ken=' + 'bbbb0000')\n"
+                "assert 'cccc0000' not in m.sanitize_diagnostic('api_' + 'key=\"' + 'cccc0000' + '\"')\n"
+                "assert 'dddd0000' not in m.sanitize_diagnostic('pass' + \"word='\" + 'dddd0000' + \"'\")\n"
+                "assert 'eeee0000' not in m.sanitize_diagnostic('api_' + 'key=\\\"' + 'eeee0000' + '\\\"')\n"
+                "assert 'ffff0000' not in m.sanitize_diagnostic('{\"api_' + 'key\": \"' + 'ffff0000' + '\"}')\n"
                 "assert '\\x1b' not in m.sanitize_diagnostic('\\x1b[31mok\\x1b[0m')\n"
                 "assert m.sanitize_diagnostic(None) == '' and m.sanitize_diagnostic('x', max_len=0) == ''\n"
+                "for qval in ('api_' + 'key=\"' + 'qval0001' + '\"', 'pass' + \"word='\" + 'qval0002' + \"'\"):\n"
+                "    os.environ['CLAUDE_PROJECTS_DIR'] = '~no_such_user_ade_xyz/' + qval\n"
+                "    try:\n"
+                "        list(m.sessions())\n"
+                "    except ValueError as exc:\n"
+                "        assert 'qval0001' not in str(exc) and 'qval0002' not in str(exc)\n"
+                "        assert '[REDACTED]' in str(exc)\n"
+                "    else:\n"
+                "        raise AssertionError('expected ValueError for unknown user tilde path')\n"
+                f"os.environ['CLAUDE_PROJECTS_DIR'] = {str(projects)!r}\n"
                 "with closing(m.sessions()) as gen:\n"
                 "    row = next(gen)\n"
                 f"    assert row['sid'] == {sid!r}\n"
@@ -559,6 +574,45 @@ def test_copied_skill_install_runs_standalone_and_with_skill_everywhere_marker(t
     assert iso_probe.returncode == 0, iso_probe.stderr
     assert "ModuleNotFoundError" not in iso_probe.stderr
     assert "FALLBACK_OK" in iso_probe.stdout
+
+    # 1b. Relative .skill-everywhere marker (as written by bin/skill-everywhere) falls back safely.
+    rel_skill = tmp_path / "workflows" / "ade-session-finder-rel"
+    shutil.copytree(ADAPTER_DIR, rel_skill)
+    (rel_skill / ".skill-everywhere").write_text(
+        "source=djbclark-ade/skills/session-finder\nmanaged-by=bin/skill-everywhere (grokbot target)\n",
+        encoding="utf-8",
+    )
+    rel_adapter = rel_skill / "adapters" / "claude.py"
+    rel_probe = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            (
+                "import importlib.util, os\n"
+                f"sp = importlib.util.spec_from_file_location('cl_rel', {str(rel_adapter)!r})\n"
+                "m = importlib.util.module_from_spec(sp)\n"
+                "sp.loader.exec_module(m)\n"
+                "assert m._shared_sanitize_diagnostic is m._fallback_sanitize_diagnostic\n"
+                "os.environ['CLAUDE_PROJECTS_DIR'] = '~no_such_user_ade_xyz/' + 'api_' + 'key=\"' + 'rval0001' + '\"'\n"
+                "try:\n"
+                "    list(m.sessions())\n"
+                "except ValueError as exc:\n"
+                "    assert 'rval0001' not in str(exc) and '[REDACTED]' in str(exc)\n"
+                "else:\n"
+                "    raise AssertionError('expected ValueError')\n"
+                "print('REL_MARKER_FALLBACK_OK')\n"
+            ),
+        ],
+        cwd=tmp_path,
+        env=base_env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert rel_probe.returncode == 0, rel_probe.stderr
+    assert "REL_MARKER_FALLBACK_OK" in rel_probe.stdout
 
     # 2. Copied install with .skill-everywhere pointing to source skill dir loads shared ade_diag_redact.
     marked_skill = tmp_path / "workflows" / "ade-session-finder-marked"
@@ -617,3 +671,55 @@ def test_copied_skill_install_runs_standalone_and_with_skill_everywhere_marker(t
     )
     assert env_probe.returncode == 0, env_probe.stderr
     assert "ADE_ROOT_SHARED_OK" in env_probe.stdout
+
+
+def test_fallback_sanitize_diagnostic_quoted_secrets_parity(claude):
+    import ade_diag_redact
+
+    fb = claude._fallback_sanitize_diagnostic
+    shared = ade_diag_redact.sanitize_diagnostic
+
+    v1 = _join("val_", "0001")
+    v2 = _join("val_", "0002")
+    cases = [
+        (_join("api_", "key=", '"', v1, '"'), v1),
+        (_join("pass", "word=", "'", v1, "'"), v1),
+        (_join("to", "ken=", '"', v1, " ", v2, '"'), v1),
+        (_join("sec", "ret=", '"', v1, '\\"', v2, '"'), v2),
+        (_join("pass", "word=", "'", v1, "\\'", v2, "'"), v2),
+        (_join("api_", "key=", '"', v1, "\\\\", '" next=ok'), v1),
+        (_join("api_", "key=", '\\"', v1, '\\"'), v1),
+        (_join("api_", "key=", '\\"', v1, '\\\\\\"', v2, '\\"'), v2),
+        (_join("to", "ken=", '"', v1), v1),
+        (_join("api_", "key=", "'", v1, "\n", "tail"), v1),
+        (_join('{"api_', 'key": "', v1, '", "pass', 'word": "', v2, '"}'), v1),
+        (_join("api_", "key=", v1, ", other=ok"), v1),
+        (_join("api_", "key=", '"', v1, '" ', "pass", "word=", "'", v2, "'"), v2),
+        (_join("api_", "key=", '"', "to", "ken=", v1, '"'), v1),
+        (_join("auth_", "token=", '"', v1, '"'), v1),
+    ]
+    for inp, marker in cases:
+        out = fb(inp, max_len=None, single_line=True)
+        expected = shared(inp, max_len=None, single_line=True)
+        assert marker not in out, (inp, out)
+        assert out == expected, (inp, out, expected)
+        assert fb(out, max_len=None, single_line=True) == out
+
+    # Empty quotes and redacted placeholders remain unchanged and idempotent.
+    for safe in (
+        _join("api_", 'key=""'),
+        _join("pass", "word=''"),
+        _join("api_", 'key="[REDACTED]"'),
+        _join("token_", "count=42"),
+    ):
+        assert fb(safe, max_len=None, single_line=True) == safe
+        assert shared(safe, max_len=None, single_line=True) == safe
+
+    # Multi-line mode does not synthesize a closing quote on unterminated input.
+    unterm = _join("api_", 'key="', v1)
+    assert fb(unterm, max_len=None, single_line=False) == shared(unterm, max_len=None, single_line=False)
+
+    # Linear-time behavior on long unterminated quoted input with backslashes.
+    big = _join("api_", 'key="', "a\\" * 10_000, "z")
+    assert "z" not in fb(big, max_len=None, single_line=True)
+    assert fb(big, max_len=None, single_line=True) == _join("api_", 'key="[REDACTED]"')
