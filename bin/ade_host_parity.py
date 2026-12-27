@@ -33,7 +33,7 @@ except ImportError:  # pragma: no cover - optional when TOML parser unavailable 
 PROVIDERS = ("claude", "codex", "pi")
 # GNU sed is not a which-only name: gsed, or sed when it is GNU sed. See _gnu_sed_gap.
 TOOLS = ("git-commit-own", "bgrun", "ade-self-session", "python3", "rg")
-PI_EXTENSIONS = ("dynamic-defaults", "service-context", "context-handoff")
+PI_EXTENSIONS = ("dynamic-defaults", "service-context", "context-handoff", "wait-guard")
 SCHEMA = 1
 MAX_REPORT_AGE = 15 * 60
 MAX_PASEO_CONFIG_BYTES = 2 * 1024 * 1024

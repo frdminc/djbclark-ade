@@ -46,6 +46,7 @@ prose, and never read an exit status through a pipe: write `cmd > out.log 2>&1; 
 | Find and message a peer across registered Paseo hosts | `agent-surfaces` |
 | Which model, effort or pool; quota | `model-routing` |
 | Replace this whole session or lead | `self-handoff` |
+| Split-brain crash recovery or opaque rejection triage | [docs/incident-recovery.md](../../docs/incident-recovery.md) |
 | Tidy a repo's Paseo windows and workers | `tidy` |
 | Machine load, standing watchers | `watch` |
 | Questions or decisions for the operator | `steps` |

@@ -179,3 +179,13 @@ def test_structured_labels_override_title_and_cwd_and_human_renames_are_untouche
     for custom in ("Daniel debugging Venice", "My custom tab"):
         s = an.decide(info(repo, windowTitle=custom))
         assert s["action"] == "skip" and s["retry"] is False
+
+
+def test_tab_decision_uses_labels_independent_of_window_order(tmp_path):
+    repo = git_repo(tmp_path)
+    lead = {"title": "Queue reliability", "labels": {"ade.box": "LEAD"}}
+    payload = info(repo, tabOnly=True, firstAgent=False, windowTitle="Custom workspace", agent=lead)
+    assert an.decide(payload) == {"action": "rename-tab", "name": "LEAD Queue reliability"}
+    assert an.decide({**payload, "agent": {**lead, "parentAgentId": "parent"}})["action"] == "skip"
+    assert an.decide({**payload, "agent": {**lead, "labels": {}}})["action"] == "skip"
+    assert an.decide({**payload, "agent": {**lead, "title": "WATCH all"}})["action"] == "skip"

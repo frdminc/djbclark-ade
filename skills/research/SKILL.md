@@ -201,41 +201,24 @@ pages. On a host with the `model-routing` skill (effort folded into it 2026-11-0
    exercised: an earlier brain-loop run (2026-10-09) used Agent-tool
    sub-agents; `ai-heaven` (2026-10-09) ran all seven slices through the then
    dispatch shim (codex, zcode, agy all delivered).
-   1b. **Role-to-model map, operator ruling 2026-10-10** (research skill
-   only; the `model-routing` skill is unchanged until a run has exercised
-   this): **lead and reviewer are the latest xAI model**, reached through `cursor-agent`
-   (the newest `grok-*` model in `paseo provider models cursor --json`, which the router's `cursor-grok` service resolves and dispatches: ask `route_agent.py plan --kinds research` (with `--exclude` for the other research pools to force it) and use the `dispatch` line it prints as is; when `cursor-grok` is not eligible (its Cursor pool is empty, the login lapsed) plan names no grok slice and the lead waits or reports, never a hand-built `paseo run` that skips the pool and wave checks; `route_agent.py models` only shows the newest id, `docs/model-routing.md` B4a) — not the never-routed `grok`/`grok-bot` providers: never guess the
-   id; the standalone xAI CLI retired 2026-11-07, so there is no other route). When a Claude Code session is the one running `/research`, it still
-   plans and dispatches, but the adjudication and the final refute-mode read
-   go to a Cursor slice on that model and its verdict is applied as given. **Every worker
-   role runs on all three families at once, not in rotation**: each slice,
-   the refuter and the writer are dispatched in parallel after
-   `route_agent.py plan --kinds frontier --lead LEAD --slice N … --cwd ~/src/<repo>` (or `research`) → each family's
-   `Choice.dispatch` line **as-is** (rd-01: that emit is already an
-   `ade-worker-run … -- --provider … [--label ade.kind=…] --no-wait` line — never
-   hand-roll a raw `paseo run` that skips the planner's load/frontier/eligibility
-   checks or the worker placement). Typical families the planner returns when quota allows: Astra on
-   codex (frontier slices run as read-only advisors by default and their report
-   is the deliverable, 2026-10-18), Fable on claude (the Fable id exactly as
-   `paseo provider models claude --json` lists it, never guessed — on 2026-10-10
-   a dispatch with an unlisted Fable id failed; or an Agent-tool sub-agent),
-   and the Cursor grok model. Antigravity reaches research only
-   through two rows (`config/ade.toml`; current ranks: `route_agent.py policy --md`):
-   `antigravity-neon` (r11, promoted 2026-11-21) and `antigravity-carbon` (r15, added 2026-11-30,
-   sharing the `google:gemini` pool via `shares_pool = "antigravity-neon"`). Retired Argon,
-   Hydrogen, Flash, Orchestrator, and the separate Claude/GPT pool (`claude_gpt`) are unrouted / `never_route`. The lead merges
-   the three evidence files for a slice (dedupe by source and quote, keep
-   every family's unique rows) and the lead picks among the three
-   writer drafts or merges them into one `report.md`; the counter files
-   merge the same way. Codex may be used sparingly when its pools are tight
-   (skip it for a slice rather than wait), the other two always run. A
-   cheaper model (Sonnet or another currently eligible model selected by the router) may stand in for a
-   family on a slice where it would change research quality little, such
-   as a narrow fetch or a search log. **No weekly quota floor**: dispatch to the most capable
-   agent until `aiuse --available` drops its pool; an exhausted pool waits
-   for its reset and the same step resumes (the slice writes incrementally,
-   per `feedback_quota_wait_dont_lose_work`). A Cursor slice on the xAI model that stalls or returns
-   a rate-limit line is re-run after the next hour, not re-routed.
+   1b. **Role-to-model map (2026-12-27).** Use
+   `route_agent.py plan --kinds research --lead LEAD --slice N --cwd ~/src/<repo>`
+   for research, or `--kinds frontier` for frontier adjudication. Prefer three
+   families as quota allows: Claude Opus for research or Fable for frontier,
+   Codex Astra for frontier (the routed Codex research profile for research),
+   and Antigravity Neon or Carbon on their shared Gemini pool. Use the planner's
+   account selection or exclude already represented pools when planning a
+   different family. Use each `Choice.dispatch` as printed and honor its gates
+   and warnings. Frontier advice is read-only by default and the report is its
+   deliverable.
+
+   Choose a reviewer from a family that did not produce the work it reviews.
+   If no independent family is eligible, record the gap and wait for quota or
+   label any same-family review as non-independent. Merge the families'
+   evidence files, deduplicating by source and quote while retaining unique
+   evidence. Apply the same approach to counter-evidence and writer drafts.
+   Narrow lookups can use a cheaper eligible research profile. Resume from
+   incremental artifacts after a quota reset.
    1a. **GPT reviewers also go through `route_agent.py plan --kinds frontier --lead … --slice … --cwd …`
    → that Choice's `dispatch` field as-is** (never a hand-rolled `paseo run`).
    If the Codex pool is out

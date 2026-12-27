@@ -18,8 +18,8 @@ jobs:
       run:
         working-directory: lib/ade-coord
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: lts/*
       - name: Harden runner Node binary permissions (Ubuntu image ships /opt 0777)
@@ -56,7 +56,7 @@ jobs:
         run: |
           timeout 120 sudo apt-get update -qq
           timeout 120 sudo apt-get install -y lsof
-      - uses: astral-sh/setup-uv@v10.3.2
+      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
       - name: Legacy seam compatibility
         run: timeout 180 uv run --with pytest python -m pytest ../../tests/test_completion_notice.py ../../tests/test_ade_lead_succession.py ../../tests/test_archived_send_guard.py ../../tests/test_self_session.py ../../tests/test_ade_claims_bind_owner.py ../../tests/test_ade_claims_successor.py ../../tests/test_ade_claims_release.py -q
       - name: Resource ledger conformance
@@ -82,7 +82,7 @@ jobs:
           fi
       - name: Preserve exact dependency resolution
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: nats-protocol-dependencies
           path: lib/ade-coord/package-lock.json
@@ -91,8 +91,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: lts/*
       - name: Harden runner Node binary permissions (Ubuntu image ships /opt 0777)

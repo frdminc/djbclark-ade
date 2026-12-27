@@ -3,7 +3,7 @@
 One operator, one Mac, many coding agents run as one environment: the skills every agent loads, the few tools
 that start, steer and review them, and the docs that record what was verified. **Paseo is the only harness**
 (2026-10-31). Providers kept (pool audit 2026-11-06, rulings 2026-11-07; Pi sole-TUI 2026-11-08/09): **claude, codex,
-cursor, antigravity, pi, hermes**, each on its own paid pool, and **grok-bot** (Cursor-billed, through peer-link).
+antigravity, pi, hermes**, plus **grok-bot** through peer-link on the unified X Subscription pool.
 omp/OpenCode are retired as live TUIs (routing `retired = true`; packaging may remain until Wave 6 cleanup). Agents
 read [AGENTS.md](AGENTS.md) (`CLAUDE.md` links to it) first; this page is the map.
 
@@ -56,7 +56,7 @@ Repo tools named bare in the instructions (`git-commit-own`, `load-watch`, `agen
 `bin/ade-update`) are linked as `~/.local/bin/<name>` -> the canonical checkout's `bin/<name>` by `ade-update`; it never
 overwrites a regular file or a symlink that is not into a djbclark-ade checkout (it reports those, exit 10).
 
-Targets: `~/.claude/skills` (cursor-agent reads it too), `~/.agents/skills` (Codex + Pi),
+Targets: `~/.claude/skills`, `~/.agents/skills` (Codex + Pi),
 Hermes' external dir, a copy for Grok Bot; roots: this repo, `~/ops/site-private/skills`,
 `~/ops/site-public-djbclark/skills`. Then `/reload-skills` in running Claude sessions. Paseo's `paseo*` skills come
 from Paseo (`npx skills add getpaseo/paseo`). Details: [docs/skill-everywhere.md](docs/skill-everywhere.md).

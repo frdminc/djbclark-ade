@@ -79,7 +79,7 @@ Transport: **stdio** = a child process per client session (`lazy` = wrapped in `
 | `cloudflare` | remote `mcp.cloudflare.com/mcp` (remote:cloudflare) | 0 | oauth | cloudflare |  |  |  | on-demand |
 | `claude-ai-connectors` | remote `claude.ai` (remote:claude.ai) | 0 | oauth | email, gmail, library-docs, context7 |  |  |  |  |
 | `paseo` | injected (daemon:paseo) | daemon | Paseo | agents, workspaces, schedules, browser | (Paseo) | (Paseo) |  |  |
-| `superlogical` | remote `www.superlogical.com/rex/community-mcp` (remote:www.superlogical.com) | 0 | oauth | rex-docs, rex-changelog, rex-discord-threads |  |  |  |  |
+| `superlogical` | remote `www.superlogical.com/rex/community-mcp` (remote:www.superlogical.com) | 0 | oauth | rex-docs, rex-changelog, rex-discord-threads | user | user |  |  |
 <!-- mcp-registry:end -->
 
 ### 2.2 Registry schema (`config/mcp-registry.toml`, implemented 2026-11-25)
@@ -251,7 +251,7 @@ What the clients do natively (docs read 2026-11-21; section 7):
    `startup_readiness = "catalog"` (a cached catalog satisfies startup "while the server connects. Tool calls still need a
    live connection"). Every enabled server is launched at startup (inferred from the startup-catalog wording; not stated
    outright).
-3. **Pi** 1.6.0 (now `earendil-works/pi`) has built-in MCP (`~/.pi/agent/mcp.json`, `.pi/mcp.json`; since 2026-12-08 the user file keeps the on-demand `extrabar` entry with `enabled: false` — before that the entry was live, which the 2026-12-05 sweep missed — plus unsigned-in `superlogical`, hand-checked 2026-12-08; nothing in the repo re-checks it):
+3. **Pi** 1.6.0 (now `earendil-works/pi`) has built-in MCP (`~/.pi/agent/mcp.json`, `.pi/mcp.json`; since 2026-12-08 the user file keeps the on-demand `extrabar` entry with `enabled: false` — before that the entry was live, which the 2026-12-05 sweep missed — plus `superlogical` (signed in 2026-12-25 across Pi, Claude Code, and Codex; verified 2026-12-26); nothing in the repo re-checks it):
    "Pi connects every enabled server in the background when a session starts." The `pi-mcp-adapter` extension
    (MIT, v7.0.1) replaces it and is lazy: "Servers are lazy by default - they connect on first tool call", "Idle servers
    disconnect after 10 minutes (configurable)".
@@ -309,7 +309,7 @@ So the 12 GB in 1.2 is in exactly the two servers a single shared process cannot
    stdio server wants to be shared; the client count grows (Pi with MCP); or one endpoint per client is wanted for
    policy (tool filtering, one place to rotate keys).
 4. **Pi:** Pi's eager built-in MCP (`~/.pi/agent/mcp.json`) already carries two entries (`extrabar` on demand with
-   `enabled: false`, unsigned-in `superlogical`); if Pi ever needs a *shared* local HTTP server (basic-memory,
+   `enabled: false`, `superlogical` (signed in 2026-12-25)); if Pi ever needs a *shared* local HTTP server (basic-memory,
    firecrawl), install `pi-mcp-adapter` (lazy plus idle by default) instead of the eager built-in, and point it at
    the same shared local HTTP endpoints.
 5. **Claude remote servers:** once `MCP_DISCOVERY_CACHE` reaches this build by rollout, the remote servers (warpbuild,
