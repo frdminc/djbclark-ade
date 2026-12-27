@@ -1,9 +1,15 @@
 """Validate a project's rollout hook file (`.ade/rollout.toml`) for skills/rollout. Read-only.
 
 It parses the file, checks it against schema 1 (docs/rollout.md) and prints the host order. It never runs a
-check command, never contacts a host and never writes a file. Exit 0: valid. Exit 1: invalid (each problem
-listed). Exit 2: no hook file, unreadable, not TOML, or a usage error. The core skill refuses to guess
-project facts, so anything other than exit 0 stops a rollout.
+check command, never contacts a host and never writes a file.
+Exit 0: valid.
+Exit 1: invalid (each problem listed).
+Exit 2: no hook file, unreadable, refused path or file (symlinked hook file or `.ade` directory, non-regular
+file, invalid CLI/`HOME`/tilde path), oversized or structurally rejected TOML (>1,048,576 bytes, nesting
+depth >64, >100,000 nodes, non-finite float, non-string or NUL table key), invalid UTF-8 / not TOML, or a
+usage error.
+Exit 130: interrupted (`KeyboardInterrupt`).
+The core skill refuses to guess project facts, so anything other than exit 0 stops a rollout.
 """
 from __future__ import annotations
 
@@ -1002,7 +1008,30 @@ class _SafeArgumentParser(argparse.ArgumentParser):
 
 def main(argv: list[str] | None = None) -> int:
     try:
-        parser = _SafeArgumentParser(description=next(iter((__doc__ or "").splitlines()), None))
+        epilog = (
+            "exit codes:\n"
+            "  0    valid; host order printed\n"
+            "  1    invalid; each problem listed in errors (warnings never fail)\n"
+            "  2    no hook file, unreadable, refused path/file (symlinked hook or .ade dir,\n"
+            "       non-regular file, invalid CLI/HOME/tilde path), oversized or structurally\n"
+            f"       rejected TOML (>{MAX_TOML_BYTES:,} bytes, depth >{MAX_TOML_DEPTH}, "
+            f">{MAX_TOML_NODES:,} nodes, non-finite float,\n"
+            "       non-string/NUL key), invalid UTF-8 / not TOML, or usage error\n"
+            "  130  interrupted (KeyboardInterrupt)\n"
+            "\n"
+            "limits & guards:\n"
+            "  reads regular files only with O_NOFOLLOW (dir_fd traversal in --repo mode)\n"
+            f"  file size <= {MAX_TOML_BYTES:,} bytes, nesting depth <= {MAX_TOML_DEPTH}, "
+            f"nodes <= {MAX_TOML_NODES:,}\n"
+            f"  command checks <= {MAX_COMMAND_CHARS:,} chars, <= {MAX_COMMAND_TOKENS:,} tokens "
+            "(NUL bytes rejected)\n"
+            "  outputs are sanitized single-line diagnostics; --json uses allow_nan=False"
+        )
+        parser = _SafeArgumentParser(
+            description=next(iter((__doc__ or "").splitlines()), None),
+            epilog=epilog,
+            formatter_class=argparse.RawDescriptionHelpFormatter,
+        )
         where = parser.add_mutually_exclusive_group()
         where.add_argument("--repo", type=_cli_path, help="project repository root (reads .ade/rollout.toml)")
         where.add_argument("--file", type=_cli_path,

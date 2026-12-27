@@ -1162,3 +1162,26 @@ def test_sanitize_diagnostic_integration_redaction_coercion_and_bounds():
     assert rc.sanitize_diagnostic("abcdef", max_len=3) == "..."
     assert rc.sanitize_diagnostic("abcdef", max_len=2) == "ab"
     assert rc.sanitize_diagnostic("abcdef", max_len=0) == ""
+
+
+def test_help_documents_exit_codes_and_limits():
+    proc = subprocess.run(
+        [sys.executable, str(ROOT / "bin/ade-rollout-check"), "--help"],
+        capture_output=True, text=True, check=False, timeout=5,
+    )
+    assert proc.returncode == 0
+    out = proc.stdout
+    for expected in (
+        "0    valid",
+        "1    invalid",
+        "2    no hook file",
+        "130  interrupted",
+        "O_NOFOLLOW",
+        "symlink",
+        f"{rc.MAX_TOML_BYTES:,}",
+        str(rc.MAX_TOML_DEPTH),
+        f"{rc.MAX_TOML_NODES:,}",
+        f"{rc.MAX_COMMAND_CHARS:,}",
+        f"{rc.MAX_COMMAND_TOKENS:,}",
+    ):
+        assert expected in out, (expected, out)

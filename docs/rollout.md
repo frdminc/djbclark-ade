@@ -52,11 +52,23 @@ with an agent quiet gate, which is what this adds. The validator does not duplic
 
 Read-only: it parses the file, checks it against schema 1 below and prints the host order. It never runs a
 check command, contacts a host or writes a file. Exit `0`: valid, `order` is the rollout order. Exit `1`:
-invalid, each problem listed (`errors`); `warnings` never fail. Exit `2`: no hook file, unreadable, not TOML
-(including invalid UTF-8 or nesting too deep to parse), or a usage error. **Every table accepts only the keys
-listed below**; an unknown key is an error (with a "did you mean" hint), because a typo such as `mutate = true`
-or `offline-window` would otherwise drop a safety field silently. `--json` prints `{file, ok, errors, warnings, order}`. Tests:
-`tests/test_ade_rollout_check.py`.
+invalid, each problem listed (`errors`); `warnings` never fail. Exit `2`: no hook file, unreadable, refused
+path or file (CLI paths must be non-empty and free of control characters; named-user `~user` paths are
+refused; `~` and `~/` require an absolute, non-`/`, control-free `HOME`; symlinked hook files, symlinked
+`.ade` directories in `--repo` mode, and non-regular files such as FIFOs or directories are rejected via
+`O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` and `fstat` `S_ISREG` checks, with `dir_fd` traversal in `--repo`
+mode), not TOML or rejected input/structure (invalid UTF-8, non-table root, non-string or NUL table keys,
+non-finite floats `NaN`/`Infinity`, file larger than `1,048,576` bytes / 1 MiB, nesting depth over `64`, or
+more than `100,000` nodes), or a usage error. Exit `130`: interrupted (`KeyboardInterrupt`). When
+`validate()` is called directly, structural violations (non-table root, non-string/NUL keys, non-finite
+floats, depth > `64`, nodes > `100,000`), non-integer `schema` (booleans/floats rejected), NUL bytes in
+validated fields, and command-inspection limit failures are reported as errors (exit `1` when reached via
+validation). Command inspection caps commands at `65,536` chars and `8,192` tokens (rejecting NUL bytes).
+**Every table accepts only the keys listed below**; an unknown key is an error (with a "did you mean" hint;
+names longer than `128` chars are truncated with `...`), because a typo such as `mutate = true` or
+`offline-window` would otherwise drop a safety field silently. `--json` prints `{file, ok, errors, warnings,
+order}` serialized with `allow_nan=False`, and displayed paths, parser errors, and diagnostics are
+sanitized to single-line redacted text via `lib/ade_diag_redact.py`. Tests: `tests/test_ade_rollout_check.py`.
 
 ## C. Schema 1
 

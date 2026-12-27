@@ -24,7 +24,8 @@ offline-only steps, verification checks, rollback copies, approval dialogs, secr
 1. Find the project's hook file: `<project repo>/.ade/rollout.toml` on the revision you are rolling out.
 2. Run `~/src/djbclark-ade/bin/ade-rollout-check --repo <project repo> --json`. It is read-only: it parses
    the file, checks it against the schema and prints the host order. It never runs a check command.
-3. Exit `2` (no hook file, unreadable, not TOML) or exit `1` (invalid): **stop**. Do not reconstruct the
+3. Exit `2` (no hook file, unreadable, refused path/symlink/non-regular file, oversized or rejected TOML, or
+   usage error), exit `1` (invalid), or exit `130` (interrupted): **stop**. Do not reconstruct the
    facts from memory, an old runbook, or another project. Propose a hook file to the project's owner
    (a draft is fine; [examples/paseo.rollout.toml](examples/paseo.rollout.toml) is a model) and wait for it
    to land. A rollout with no reviewed hook file has no plan.
