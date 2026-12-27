@@ -1,11 +1,12 @@
 # Parallel development: hot files, claimed slices, a rebase worker and a ready queue (design, 2026-12-06)
 
-**Status: decided by the operator on 2026-12-06 (via `/steps`, section II). Item 1 and item 2a are built; items 2b, 3 and 4 are paper.**
+**Status: decided by the operator on 2026-12-06 (via `/steps`, section II). Items 1, 2a and 4 are built; items 2b and 3 are paper.**
 Item 1 (the docs/queue.md split: `bin/ade-queue`, `docs/queue.d/`, `build --check` in CI) shipped in the change that added
 `bin/ade_queue.py`; item 2a (`bin/ade-hotfiles`, `bin/ade_claims.py` `files`/`shared`/`manifest`/`slice` fields and `check`, and
-`bin/ade-new-worktree` pre-check and race cleanup) shipped in #1653. Items 2b (manifests, `deps:` checks, `ade-pr-open` and
-fan-out integration), 3 (rebase worker) and 4 (`bin/ade-ready`) are designed here and not built yet. This document is the
-contract those remaining builds start from. Carried queue item 148 tracks the work.
+`bin/ade-new-worktree` pre-check and race cleanup) shipped in #1653; item 4 (read-only `bin/ade-ready` and `bin/ade_ready.py`)
+shipped for #1556. Items 2b (manifests, `deps:` checks, `ade-pr-open` and fan-out integration) and 3 (rebase worker) are
+designed here and not built yet. This document is the contract those remaining builds start from. Carried queue item 148
+tracks the work.
 
 ## I. The problem and the evidence
 
@@ -70,7 +71,7 @@ ralph-orchestrator pilot (`aiuse-juk`) has 5 open sub-items.
 | 1 | **Hot-file split.** Design first, then build; start with `docs/queue.md`. | Built first. Design: section III. Built: `bin/ade-queue`, `docs/queue.d/` (2026-12-06). |
 | 2 | **Slice `files:` / `deps:` fields with overlap refusal** in fan-out, through `ade_claims`. | Design now (section IV); build after item 1. |
 | 3 | **A rebase-and-merge worker for `DIRTY` PRs.** | Design now (section V); build later, after the conflicts are measured again once item 1 has landed. |
-| 4 | **A ready queue: our own `bin/ade-ready`** over queue fragments and `ade_claims`, not beads. | Design now (section VI); build after items 1 and 2. |
+| 4 | **A ready queue: our own `bin/ade-ready`** over queue fragments and `ade_claims`, not beads. | Design: section VI. Built: `bin/ade-ready`, `bin/ade_ready.py` (#1556). |
 
 ***1.*** The order is dependency order. Item 4 reads the fragments item 1 creates and the `files:`/`deps:` item 2 adds. Item 3
 is last on purpose: item 1 removes one class of conflict at the source and item 2 removes another, so the rebase worker should
@@ -401,7 +402,7 @@ have not passed; whether `--match-head-commit` is honoured on that path is **not
 Pilot in a scratch repository in the `frdminc` organization first (AGENTS.md order 12 spirit: prove it on a disposable copy);
 until then merging stays as it is.
 
-## VI. Item 4: `bin/ade-ready` (design)
+## VI. Item 4: `bin/ade-ready` (design; built in #1556)
 
 ***1.*** The question it answers: "which queue item can an agent start now, with nothing it would collide with?". It is the
 useful half of beads' `ready`, computed from stores we already have and run by us.
@@ -516,13 +517,13 @@ answer it in its own description.
 |---|---|---|
 | 1 | **Manifest id uniqueness.** (manifest, slice) is unique by convention only; an id reused later, or in another repository, or a re-run slice leaves several entries. The manifest checker should refuse an id already present in a manifest it did not create, and the lookup should name the repository. | item 2 PR |
 | 2 | **Queue numbers reused after a deletion.** `ade-queue new` takes the maximum over the tree and the fetched default branch, so deleting the top Carried item lets its number come back and re-blocks a dependent that was satisfied. Number above the highest id ever used in the section (tree plus `git log` of `docs/queue.d/<section>/`). | item 1 PR (queue split) |
-| 3 | **A dropped item reads as landed.** A fragment deleted with a "dropped" note, or moved to `stale/` or `closed/`, satisfies its dependents although the work did not land. Either accept it as a known weakness (it is listed with VIII.2.d) or have the reader check the last `status` in history. Also reconcile "an item leaves by deletion" with the live queue, where Done 0a is Carried 82 moved and renumbered. | item 4 PR (`bin/ade-ready`) |
+| 3 | **A dropped item reads as landed.** A fragment deleted with a "dropped" note, or moved to `stale/` or `closed/`, satisfies its dependents although the work did not land. Either accept it as a known weakness (it is listed with VIII.2.d) or have the reader check the last `status` in history. Also reconcile "an item leaves by deletion" with the live queue, where Done 0a is Carried 82 moved and renumbered. | settled by item 4 (#1556: `git log` probe warns on never-existed typos; dropped-vs-landed stays a documented limitation because section numbers repeat across `done/`/`closed/`) |
 | 4 | **Origin proof order.** A claim whose stored origin equals the workspace's but whose readable on-disk origin differs is "same repository" by the branch guard and "proven different" by the proof rule. Order the tests: a stored or on-disk match is the same repository; proof of difference is needed only when neither matches. | settled by item 2a (#1653) |
 | 5 | **Cleanup reverses a documented rule.** `ade-new-worktree` keeps a worktree whose claim fails (its docstring); section IV.5.b makes it remove one after a `FilesClaimed` refusal. Name the reversal, limit it to that case (a claim timeout keeps the worktree, since `new` may have written), and give the cleaned-up refusal its own exit code (exit 2 meaning "refused, nothing left"). | settled by item 2a (#1653) |
 | 6 | **Item 148 wording.** Carried 148 placed `bin/ade-ready` after the re-measurement and the rebase worker; this document builds it after items 1 and 2. | settled here: 148 reworded in this PR |
 | 7 | **Release command syntax.** The CLI form is `release --id ID`. | settled here: section VIII.2.c |
 | 8 | **Which copy of a manifest.** A successor lead copies the manifest under its own agent id with `manifest` unchanged, so several copies share one id and a writer (`ade-new-worktree`, `ade-pr-open`) can update one and the reader find another. The reader should merge every copy with that id and repository; writers take a lock beside the file and replace it atomically (temp file plus rename). | item 2 PR |
-| 9 | **A slice started outside `ade-new-worktree`.** A Paseo `--new-workspace worktree` records no claim with `manifest` and `slice`, so `bin/ade-pr-open` cannot find the entry to write `pr` into. Either require `ade-new-worktree` (or `ade_claims.py new --manifest --slice`) for every slice of a manifest, or accept the lead writing `pr` by hand; until then `bin/ade-ready` lists the entry as `unrecorded`. The manifest's `branch` field has no reader in this design: drop it or name one (display in `bin/ade-ready`). | item 2 PR (and item 4 for the report) |
+| 9 | **A slice started outside `ade-new-worktree`.** A Paseo `--new-workspace worktree` records no claim with `manifest` and `slice`, so `bin/ade-pr-open` cannot find the entry to write `pr` into. Either require `ade-new-worktree` (or `ade_claims.py new --manifest --slice`) for every slice of a manifest, or accept the lead writing `pr` by hand; until then `bin/ade-ready` lists the entry as `unrecorded`. The manifest's `branch` field has no reader in this design: drop it or name one (display in `bin/ade-ready`). | item 2b PR (report settled by item 4 #1556: `bin/ade-ready` reports `unrecorded` and displays `branch` when present) |
 | 10 | **Test list and step 2 list.** Added in IV.7 and the VII table by the fifth round's fix; the build PR confirms each test exists. | settled for item 2a (#1653); manifest/deps tests in item 2b PR |
 | 11 | **Duplicate manifest copies and `ade-pr-open`.** After a self-handoff a lookup by (`manifest`, `slice`) finds the predecessor's copy and the successor's, so "exactly one entry" refuses every later PR. Count matches per file; write the entry in every copy with the same `manifest` id and repository when no copy holds a different `pr`; refuse only when two entries in one file match or the copies disagree. | item 2 PR |
 | 12 | **Which claim `ade-pr-open` reads.** Claims expire after 72 h and a worktree can hold a later claim without `manifest`/`slice` (a re-claim, a rebase worker's). Read the newest claim on the worktree path that carries both fields, whatever its state or expiry; none found means write nothing and say so. | item 2 PR |
@@ -533,7 +534,7 @@ answer it in its own description.
 | 17 | **Dependencies checked before a slice starts.** If A's claim expires or is released before A's PR merges, a dependent B whose files do not overlap A's can be created from a base without A's API. Slice creation and launch refuse until each `deps` entry is done (IV.5.c), not only on overlap. | item 2 PR |
 | 18 | **A `merged` claim with uncommitted work.** A worktree whose HEAD equals the merged PR head can still hold uncommitted edits. Keep the claim while the tree is dirty and say how the check is coordinated with the owner. | item 2 PR |
 | 19 | **An old merged PR on a reused branch.** A branch reused after its PR merged can make a new claim at the old head read as merged. Require that the PR merged after the claim was created. | item 2 PR |
-| 20 | **Ready predicate and `shared` paths.** Compare an item's `files` with both `files` and `shared` of every active claim, as IV.4.b does at creation. | item 4 PR |
+| 20 | **Ready predicate and `shared` paths.** Compare an item's `files` with both `files` and `shared` of every active claim, as IV.4.b does at creation. | settled by item 4 (#1556: `bin/ade-ready` checks `files` against active claims' `files` and `shared` via `ade_claims`) |
 | 21 | **An unrelated historical claim.** A reused worktree path can pick up an earlier manifest claim. `ade-pr-open` records a slice only when a claim carrying both `manifest` and `slice` is live for the current worktree; otherwise it leaves the slice unrecorded. | item 2 PR |
 
 ## X. Sources

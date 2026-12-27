@@ -7,6 +7,7 @@ predecessor provider itself.
 """
 from __future__ import annotations
 import base64
+from contextlib import closing
 import fcntl
 import hashlib
 import json
@@ -15,7 +16,7 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import time
-from ade_coord import config, call, metric, CoordinationError, _sibling
+from ade_coord import config, call, metric, CoordinationError, _safe_token, _sibling, _verify_private_regular_file
 Resources = _sibling("ade_coord_resources").Resources
 process_identity = _sibling("ade_coord_resources").process_identity
 same_process = _sibling("ade_coord_resources").same_process
@@ -214,11 +215,12 @@ def _drain_started(root, role, prior, attempt):
     )
 
 
-def local_role_claims(role):
+def local_role_claims(role, *, include_inactive=False):
     module=_sibling("ade_claims");directory=module.claims_dir()
-    if not directory.exists():return []
     try:
-        if directory.is_symlink() or not directory.is_dir():raise ValueError()
+        if directory.is_symlink():raise ValueError()
+        if not directory.exists():return []
+        if not directory.is_dir():raise ValueError()
         rows=[]
         for file in directory.iterdir():
             if file.suffix!=".json" or file.name.startswith("."):continue
@@ -228,7 +230,7 @@ def local_role_claims(role):
             if "coordination" not in claim:continue
             marker=claim["coordination"]
             if not isinstance(marker,dict) or not isinstance(marker.get("role_id"),str) or not isinstance(marker.get("generation"),str):raise ValueError()
-            if marker.get("role_id")==role and claim.get("state")=="active":rows.append(claim)
+            if marker.get("role_id")==role and (include_inactive or claim.get("state")=="active"):rows.append(claim)
         return rows
     except Exception:  # noqa: BLE001 - fails closed: any failure is the opaque LOCAL_ROLE_CLAIM_CENSUS_UNKNOWN
         raise CoordinationError("LOCAL_ROLE_CLAIM_CENSUS_UNKNOWN") from None
@@ -554,6 +556,150 @@ def transfer(request, *, cfg=None, native_call=native, inspect=process_identity,
         os.close(lock_fd)
 
 
+def voluntary_retire(request, *, cfg=None, native_call=native, protocol=call):
+    """Release the live caller's empty role without certifying provider shutdown."""
+    cfg = cfg or config()
+    role = _safe_token(request.get("role_id"))
+    if not cfg or role not in cfg["roles"]:
+        raise CoordinationError("ROLE_NOT_ENROLLED")
+    actor = os.environ.get("PASEO_AGENT_ID")
+    if not actor:
+        raise CoordinationError("CURRENT_OWNER_REQUIRED")
+    owner = {**cfg["identity"], "agent": actor}
+    root = Path(cfg["state_dir"])
+    wake = _sibling("ade_coord_wake")
+
+    def owned(snapshot):
+        if snapshot is None:
+            raise CoordinationError("ROLE_NOT_FOUND")
+        record = snapshot["record"]
+        if record["owner"] != owner or record["generation"] != cfg["generation"] or record["role_id"] != role:
+            raise CoordinationError("CURRENT_OWNER_REQUIRED")
+        return record
+
+    def empty(record):
+        if record["bindings"] != [] or any(binding["role_id"] == role for binding in cfg["claims"].values()):
+            raise CoordinationError("ROLE_RESOURCES_REMAIN")
+        if local_role_claims(role, include_inactive=True):
+            raise CoordinationError("ROLE_RESOURCES_REMAIN")
+        jobs = root / "jobs" / "resources.sqlite3"
+        if _verify_private_regular_file(jobs):
+            with closing(sqlite3.connect(f"{jobs.as_uri()}?mode=ro", uri=True, timeout=3)) as db:
+                if any(json.loads(authority)["owner"] == owner for authority, in db.execute(
+                    "SELECT authority FROM jobs WHERE state IS NULL OR state NOT IN ('QUIESCENT', 'NOT_STARTED')"
+                )):
+                    raise CoordinationError("TRACKED_JOBS_NOT_QUIESCENT")
+        if any(row["status"] not in ("ACCEPTED", "NOT_APPLIED", "REARMED_NOT_APPLIED")
+               for row in wake.status(cfg, role)):
+            raise CoordinationError("WAKE_OUTCOME_UNKNOWN")
+        operations = protocol("shared-operation list", {"role_id": role}, cfg=cfg)
+        if not isinstance(operations, list) or any(
+            row["record"]["state"] not in ("SUCCEEDED", "NOT_APPLIED") for row in operations
+        ):
+            raise CoordinationError("SHARED_OPERATION_UNKNOWN")
+        pending_path = root / "pending_assignments.json"
+        if _verify_private_regular_file(pending_path):
+            try:
+                pending_rows = json.loads(pending_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise CoordinationError("ASSIGNMENT_STATE_UNKNOWN") from exc
+            if not isinstance(pending_rows, list) or any(not isinstance(row, dict) for row in pending_rows):
+                raise CoordinationError("ASSIGNMENT_STATE_UNKNOWN")
+            if any(row.get("role_id") == role for row in pending_rows):
+                raise CoordinationError("UNRESOLVED_ASSIGNMENTS_BLOCK_RETIRE")
+        unresolved = protocol("assignment unresolved", {"role_id": role}, cfg=cfg)
+        if not isinstance(unresolved, list):
+            raise CoordinationError("ASSIGNMENT_STATE_UNKNOWN")
+        if unresolved:
+            raise CoordinationError("UNRESOLVED_ASSIGNMENTS_BLOCK_RETIRE")
+        assignments = cfg.get("assignments", {})
+        if not isinstance(assignments, dict):
+            raise CoordinationError("ASSIGNMENT_STATE_UNKNOWN")
+        for worker_id, meta in assignments.items():
+            if not isinstance(meta, dict):
+                raise CoordinationError("ASSIGNMENT_STATE_UNKNOWN")
+            if meta.get("recipient_role") != role:
+                continue
+            msg_id = meta.get("message_id")
+            if not isinstance(msg_id, str) or not msg_id:
+                raise CoordinationError("UNRESOLVED_ASSIGNMENTS_BLOCK_RETIRE")
+            receipt = protocol("receipt status", {"role_id": role, "message_id": msg_id, "stage": "processed"}, cfg=cfg)
+            rec = receipt.get("record") if isinstance(receipt, dict) else None
+            if (not isinstance(rec, dict)
+                    or rec.get("generation") != cfg["generation"]
+                    or rec.get("role_id") != role
+                    or rec.get("message_id") != msg_id
+                    or rec.get("stage") != "processed"
+                    or not rec.get("disposition")
+                    or rec.get("disposition") == "rejected"):
+                raise CoordinationError("UNRESOLVED_ASSIGNMENTS_BLOCK_RETIRE")
+            rep = protocol("report status", {"role_id": role, "message_id": msg_id}, cfg=cfg)
+            rep_rec = rep.get("record") if isinstance(rep, dict) else None
+            report_obj = rep_rec.get("report") if isinstance(rep_rec, dict) else None
+            payload = report_obj.get("payload") if isinstance(report_obj, dict) else None
+            if (not isinstance(report_obj, dict)
+                    or report_obj.get("role_id") != role
+                    or report_obj.get("message_id") != msg_id
+                    or not isinstance(payload, dict)
+                    or payload.get("sender") != worker_id):
+                raise CoordinationError("UNRESOLVED_ASSIGNMENTS_BLOCK_RETIRE")
+        outbox = protocol("outbox status", {}, cfg=cfg)
+        if not isinstance(outbox, list):
+            raise CoordinationError("OUTBOX_STATUS_UNKNOWN")
+        for row in outbox:
+            if row.get("stage") == "broker-accepted":
+                continue
+            try:
+                intent_obj = json.loads(row["intent"])
+            except (KeyError, TypeError, ValueError) as exc:
+                raise CoordinationError("OUTBOX_STATUS_UNKNOWN") from exc
+            if not isinstance(intent_obj, dict):
+                raise CoordinationError("OUTBOX_STATUS_UNKNOWN")
+            payload = intent_obj.get("payload")
+            if row["role"] == role or (isinstance(payload, dict) and payload.get("sender") == actor):
+                raise CoordinationError("OUTBOX_NOT_FLUSHED")
+
+    with admission(root):
+        current = protocol("role get", {"role_id": role}, cfg=cfg)
+        prior = owned(current)
+        if _live_daemon_status(native_call)["serverId"] != owner["server"]:
+            raise CoordinationError("CURRENT_OWNER_REQUIRED")
+        info = native_call("inspect", actor)
+        if info.get("Id") != actor or info.get("Archived") is not False or info.get("Status") not in ("running", "idle"):
+            raise CoordinationError("LIVE_OWNER_REQUIRED")
+        proof = prior.get("retirement") or {}
+        if (prior["state"] == "retired" and prior.get("voluntary_retirement") is True
+                and proof.get("kind") == "voluntary" and proof.get("prior_owner") == owner
+                and proof.get("prior_epoch") == prior["ownership_epoch"]):
+            mark_admission(root, role, prior, "retired", "voluntary-retire", role_retired=True, voluntary_retirement=True)
+            return current
+        if prior.get("controlled_pilot") is True:
+            raise CoordinationError("NON_PILOT_REQUIRED")
+        if prior["state"] == "active":
+            empty(prior)
+            current = protocol("role transition", {
+                "snapshot": current, "state": "draining", "voluntary_retirement": True, "caller_owner": owner,
+            }, cfg=cfg, _retirement_proof=True)
+        # Re-read the broker after the drain, including on retries and lost acknowledgements.
+        current = protocol("role get", {"role_id": role}, cfg=cfg)
+        record = owned(current)
+        if record["ownership_epoch"] != prior["ownership_epoch"]:
+            raise CoordinationError("HANDOFF_AUTHORITY_CHANGED")
+        if record["state"] != "draining" or record.get("voluntary_retirement") is not True:
+            raise CoordinationError("VOLUNTARY_DRAIN_REQUIRED")
+        mark_admission(root, role, record, "draining", "voluntary-retire", voluntary_retirement=True)
+        empty(record)
+        retired = protocol("role retire", {
+            "snapshot": current, "priorOwner": owner, "priorEpoch": record["ownership_epoch"], "caller_owner": owner,
+            "retirement_evidence": {
+                "kind": "voluntary", "prior_owner": owner, "prior_epoch": record["ownership_epoch"],
+                "prior_revision": current["revision"], "operations_reconciled": True,
+            },
+        }, cfg=cfg, _retirement_proof=True)
+        mark_admission(root, role, record, "retired", "voluntary-retire", role_retired=True, voluntary_retirement=True)
+        return retired
+
+
 def _owner_is_dead_or_errored(info):
     if info.get("Archived") is True:
         return True
@@ -678,7 +824,7 @@ def recover(request, *, cfg=None, native_call=native, inspect=process_identity, 
             raise CoordinationError("REMOTE_RESOURCE_ADAPTER_REQUIRED")
 
         def finish_recover(res_role, wake_list):
-            mark_admission(root, role, prior, "retired", attempt)
+            mark_admission(root, role, prior, "retired", attempt, role_retired=intent["retire"])
             if intent["retire"]:
                 out = {"status": "retired", "role": res_role, "wake_reconciled": wake_list}
             else:

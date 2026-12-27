@@ -1,0 +1,2 @@
+### Added
+- Documented the unified fleet authority and universal singleton lead architecture (`docs/unified-fleet-authority.md`, Epic #1954 Slice 4), recording the 2026-12-26 operator `/steps` rulings, Slice 0 live `ADE_FLEET_LEADS_V1` + `ADE_FLEET_LEASES_V1` provisioning and 18/18 active-lead seeding, and Slice 1–3 contracts, and added Carried queue items #185 (Epic #1954 Slices 1–3) and #186 (post-#1955 `bin/ade-fleet-schedule-run` migrations). (#1965)

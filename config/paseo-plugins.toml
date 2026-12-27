@@ -232,6 +232,27 @@ fork = false
 enabled = true
 
 [[plugin]]
+id = "paseo-continuity"
+kind = "upstream"
+source = "registry"
+url = "npm:paseo-continuity"
+ref = ""
+path = "."
+fork = false
+enabled = true
+host_scope = ["mac", "bigmac", "vps-hub"]
+
+# Operator ruling 2026-12-24: "switch model in place only". The plugin's failover
+# starts a new agent on another provider, so its own auto-failover is off on the
+# three hosts it is installed on (plugin-settings enabled=false). The plugin reads
+# its settings only at load: the off took effect only after
+# `paseo plugin reload paseo-continuity` on mac/bigmac/vps-hub (2026-12-25 ~00:55Z),
+# and any future settings write needs the same reload. Manual /continuity can still
+# start a new agent.
+[plugin.settings.config]
+enabled = false
+
+[[plugin]]
 id = "paseo-session-guard"
 kind = "upstream"
 source = "registry"
