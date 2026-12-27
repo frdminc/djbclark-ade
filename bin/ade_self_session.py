@@ -657,8 +657,12 @@ def advise_window_middle(record, repo=None, row=None):
         return None
     if identity.get('lead_tab_prefix') and text.startswith('LEAD '):
         text = text[5:]
-        if text == '-' or (repo and (text.casefold() == repo.casefold()
-                                   or text.casefold().startswith(f'{repo.casefold()} (') and text.endswith(')'))):
+        topic = text.casefold()
+        repo_key = repo.casefold() if repo else None
+        if topic == '-' or (repo_key and (
+            topic in (repo_key, f'main {repo_key}')
+            or (topic.startswith(f'{repo_key} (') and topic.endswith(')'))
+        )):
             return None
         if isinstance(role, str) and role and text.casefold() == role.casefold():
             return None
