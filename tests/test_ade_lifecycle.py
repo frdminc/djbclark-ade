@@ -1339,6 +1339,9 @@ def test_1164_probe_non_claude_context_and_unknown_reason_code():
         "Provider": "pi", "Model": "xai/grok-4.7", "LastUsage": {"InputTokens": 120_000},
     }) == (None, 256_000)
     assert alc.probe_non_claude_context({
+        "Provider": "pi", "Model": "cursor/composer-2.5", "LastUsage": {"InputTokens": 120_000},
+    }) == (None, 200_000)
+    assert alc.probe_non_claude_context({
         "Provider": "pi", "Model": "opencode-go/deepseek-v4.1-flash",
         "LastUsage": {"InputTokens": 252_048, "CachedTokens": 27_589_760},
     }) == (None, 1_000_000)

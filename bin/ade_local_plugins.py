@@ -19,6 +19,7 @@ AGENT_BIN_INPUTS = (
     "bin/ade_gh_cache.py", "bin/ade_lead_of.py", "bin/ade_paseo_client.py", "bin/ade_ws_names.py",
     "bin/ade_permit_guard.py", "bin/ade_temp_steer.py", "bin/ade_venice_guard.py",
     "bin/adversary_marker.py", "bin/claude_identity.py", "bin/paseo_identity.py",
+    "lib/ade_diag_redact.py",
     "claude/hooks/archived_send_gate.py", "claude/hooks/adversary_marker_gate.py",
 )
 COORD_INPUTS = (

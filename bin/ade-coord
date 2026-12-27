@@ -88,6 +88,8 @@ try:
     elif command == "handoff transfer":
         transfer = _coord()._sibling("ade_coord_handoff").transfer
         result = transfer(request)
+    elif command == "role voluntary-retire":
+        result = _coord()._sibling("ade_coord_handoff").voluntary_retire(request)
     elif command == "role recover":
         recover = _coord()._sibling("ade_coord_handoff").recover
         result = recover(request)

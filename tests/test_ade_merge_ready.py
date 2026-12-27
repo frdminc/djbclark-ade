@@ -2518,3 +2518,46 @@ def test_stack_rebase_temp_claim_lifetime(tmp_path, monkeypatch, failure):
         assert [a[0] for a in events] == ["fetch"]
     else:
         assert len(claims.list_claims("released")) == 1
+
+
+def test_collect_only_checks_the_bot_gate_of_the_named_prs() -> None:
+    """`--prs N` must not pay the ~6-call review-bot gate for every other merge_now tip (2026-12-24: it ran for minutes)."""
+    import subprocess as sp
+
+    mod = _load_module()
+    rollup = [{"name": "pytest-linux", "status": "COMPLETED", "conclusion": "SUCCESS"},
+              {"name": "adversary-marker", "status": "COMPLETED", "conclusion": "SUCCESS"}]
+    listing = json.dumps([
+        {"number": n, "title": "t", "headRefOid": "a" * 40, "baseRefName": "master", "mergeable": "MERGEABLE",
+         "headRefName": f"b{n}", "author": {"login": "djbclark"}, "statusCheckRollup": rollup}
+        for n in (1000, 1001, 1002)
+    ])
+    mod.run_gh = lambda gh, args, **k: sp.CompletedProcess(args, 0, listing, "")
+    seen: list[int] = []
+
+    def gate(gh, repo, n, **k):
+        seen.append(n)
+        return {"state": "clear"}
+
+    mod.review_bot_gate = gate
+    mod.collect("gh", "o/r", 0, only={1001})
+    assert seen == [1001]
+    seen.clear()
+    mod.collect("gh", "o/r", 0)
+    assert seen == [1000, 1001, 1002]
+
+
+def test_classify_prs_prints_only_the_named_rows(tmp_path: Path) -> None:
+    """Rows outside --prs skip the bot gate, so `classify --prs N` must not print them (they would read merge_now ungated)."""
+    n_a, n_b = 701, 702
+    listing = json.dumps([
+        {"number": n, "title": "t", "headRefOid": "b" * 40, "baseRefName": "master", "mergeable": "CONFLICTING",
+         "headRefName": f"x{n}", "author": {"login": "stranger"}} for n in (n_a, n_b)
+    ])
+    gh = tmp_path / "gh"
+    gh.write_text("#!/bin/sh\nif [ \"$1 $2\" = 'pr list' ]; then cat <<'EOF2'\n" + listing + "\nEOF2\nfi\nexit 0\n")
+    gh.chmod(0o755)
+    r = subprocess.run([sys.executable, str(SCRIPT), "classify", "--repo", "o/r", "--gh", str(gh), "--json", "--prs", str(n_a),
+                        "--no-marker-dispatch", "--min", "0"], capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr
+    assert [x["number"] for x in json.loads(r.stdout)] == [n_a]

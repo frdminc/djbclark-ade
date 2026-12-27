@@ -33,23 +33,41 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import errno
 import fcntl
 import json
+import math
 import os
 import re
+import secrets
+import selectors
 import shutil
+import signal
+import stat
 import subprocess
 import sys
-import tempfile
+import time
+import unicodedata
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Optional
 
-sys.path[:0] = [d for d in (os.path.dirname(os.path.realpath(__file__)),) if d not in sys.path]
+_SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
+_LIB_DIR = str(Path(_SCRIPT_DIR).parent / "lib")
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+if _LIB_DIR not in sys.path:
+    sys.path.insert(0, _LIB_DIR)
+
+from ade_diag_redact import (  # noqa: E402
+    REDACTED as _REDACTED,
+    sanitize_diagnostic as _shared_sanitize_diagnostic,
+)
 from ade_send_origin import origin_env_for_argv  # noqa: E402 - Fork 15+ system send origin (docs/uparrow-smoke.md)
 
 EXIT_OK, EXIT_FINDINGS, EXIT_ERROR, EXIT_NO_HOST = 0, 1, 2, 3
+EXIT_SIGINT = 130
 
 DEFAULT_GRACE_S = 0.0  # any held-idle item is an ALERT (2026-12-18); was 60 s before the up-arrow-zero policy
 DEFAULT_STUCK_AFTER_S = 120.0
@@ -58,6 +76,7 @@ DEFAULT_CLASS_BUDGET_S = {0: 30.0, 1: 120.0, 2: 300.0}
 DEFAULT_OTHER_BUDGET_S = 1800.0
 DEFAULT_TIMEOUT_S = 20.0
 DEFAULT_WORKERS = 4
+MAX_WORKERS = 64
 PREVIEW_CHARS = 60
 MAX_NOTIFY_LINES = 20
 LOCAL = "local"
@@ -68,6 +87,15 @@ ID_CAP = 64
 RAW_CAP = 1024  # characters ever scrubbed, counted AFTER control chars and whitespace collapse (blanks cannot push a secret past the cut)
 NAME_CAP = 48
 SENDER_CAP = 24
+MAX_STATE_BYTES = 16 * 1024 * 1024
+MAX_JSON_BYTES = 16 * 1024 * 1024
+MAX_JSON_DEPTH = 64
+MAX_JSON_INT_DIGITS = 1000
+MAX_TS_LEN = 64
+_MAX_STDOUT_BYTES = 16 * 1024 * 1024
+_MAX_STDERR_BYTES = 1 * 1024 * 1024
+_READ_CHUNK_BYTES = 65536
+_ATOMIC_WRITE_ATTEMPTS = 16
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.IGNORECASE)
 VALID_AGENT_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")  # an id passed to `paseo agent queue`
 UNSAFE_ID_CHARS_RE = re.compile(r"[^A-Za-z0-9_.:-]")
@@ -78,49 +106,203 @@ GUARD_SHIM = Path(__file__).resolve().parent.parent / "libexec" / "agent-bin" / 
 
 STATE_DEFAULT = Path("~/.local/state/djbclark-ade/queue-age/seen.json")
 
-# (rc, stdout, stderr); rc 124 = timeout, 127 = not runnable
+# (rc, stdout, stderr); rc 124 = timeout, 125 = output exceeded bound, 127 = not runnable
 RunResult = tuple[int, str, str]
 Runner = Callable[..., RunResult]  # (argv, timeout) or (argv, timeout, env=...) for the guarded watcher send only
 
 
+def _is_finite_number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _terminate_proc(proc: subprocess.Popen[bytes]) -> None:
+    pgid: Optional[int] = None
+    if (
+        hasattr(os, "killpg")
+        and hasattr(os, "getpgid")
+        and hasattr(os, "getpgrp")
+        and isinstance(proc.pid, int)
+        and proc.pid > 0
+    ):
+        try:
+            cand = os.getpgid(proc.pid)
+            if cand > 0 and cand != os.getpgrp():
+                os.killpg(cand, signal.SIGKILL)
+                pgid = cand
+        except (ProcessLookupError, PermissionError, OSError):
+            pgid = None
+    if pgid is None:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        proc.poll()
+        if pgid is None:
+            if proc.returncode is not None:
+                return
+        else:
+            try:
+                os.killpg(pgid, 0)
+            except (ProcessLookupError, PermissionError, OSError):
+                if proc.returncode is None:
+                    try:
+                        proc.wait(timeout=0.5)
+                    except (subprocess.TimeoutExpired, OSError):
+                        pass
+                return
+        time.sleep(0.02)
+    if proc.poll() is None:
+        try:
+            proc.wait(timeout=0.5)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+
+
 def real_run(argv: list[str], timeout: float, env: Optional[dict] = None) -> RunResult:
+    if (not isinstance(argv, (list, tuple)) or not argv
+            or not all(isinstance(a, str) and "\x00" not in a for a in argv)):
+        return 127, "", "invalid argv"
+    if not _is_finite_number(timeout) or timeout <= 0:
+        return 127, "", "invalid timeout"
+    clean_env: Optional[dict[str, str]] = None
+    if env is not None:
+        if not isinstance(env, dict) or not all(
+            isinstance(k, str) and isinstance(v, str) and "\x00" not in k and "\x00" not in v
+            for k, v in env.items()
+        ):
+            return 127, "", "invalid env"
+        clean_env = dict(env)
+    proc: Optional[subprocess.Popen[bytes]] = None
     try:
-        r = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
-                           check=False, stdin=subprocess.DEVNULL, env=env)
-    except subprocess.TimeoutExpired:
-        return 124, "", f"timeout after {timeout:g}s"
-    except (FileNotFoundError, PermissionError, OSError) as exc:
-        return 127, "", f"{type(exc).__name__}: {exc}"
-    return r.returncode, r.stdout, r.stderr
+        proc = subprocess.Popen(
+            list(argv),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=clean_env,
+            close_fds=True,
+            start_new_session=True,
+        )
+    except (FileNotFoundError, PermissionError, OSError, ValueError) as exc:
+        return 127, "", f"{type(exc).__name__}: {sanitize_diagnostic(str(exc), 200)}"
+
+    stdout_limit = max(0, int(_MAX_STDOUT_BYTES))
+    stderr_limit = max(0, int(_MAX_STDERR_BYTES))
+    out_buf = bytearray()
+    err_buf = bytearray()
+    deadline = time.monotonic() + float(timeout)
+    timed_out = False
+    overflow_stream: Optional[str] = None
+    try:
+        with selectors.DefaultSelector() as sel:
+            if proc.stdout is not None:
+                os.set_blocking(proc.stdout.fileno(), False)
+                sel.register(proc.stdout, selectors.EVENT_READ, data=("stdout", out_buf, stdout_limit))
+            if proc.stderr is not None:
+                os.set_blocking(proc.stderr.fileno(), False)
+                sel.register(proc.stderr, selectors.EVENT_READ, data=("stderr", err_buf, stderr_limit))
+            while sel.get_map():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out = True
+                    break
+                events = sel.select(timeout=remaining)
+                if not events:
+                    timed_out = True
+                    break
+                for key, _mask in events:
+                    name, buf, limit = key.data
+                    fd = key.fileobj.fileno()
+                    try:
+                        chunk = os.read(fd, _READ_CHUNK_BYTES)
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        sel.unregister(key.fileobj)
+                        continue
+                    if not chunk:
+                        sel.unregister(key.fileobj)
+                        continue
+                    if len(buf) + len(chunk) > limit:
+                        keep = max(0, limit - len(buf))
+                        if keep:
+                            buf.extend(chunk[:keep])
+                        overflow_stream = name
+                        break
+                    buf.extend(chunk)
+                if overflow_stream is not None:
+                    break
+        if timed_out:
+            _terminate_proc(proc)
+            return 124, "", f"timeout after {timeout:g}s"
+        if overflow_stream is not None:
+            _terminate_proc(proc)
+            limit = stdout_limit if overflow_stream == "stdout" else stderr_limit
+            return 125, "", f"{overflow_stream} exceeded {limit} bytes"
+        remaining = max(0.0, deadline - time.monotonic())
+        try:
+            rc = proc.wait(timeout=remaining)
+        except subprocess.TimeoutExpired:
+            _terminate_proc(proc)
+            return 124, "", f"timeout after {timeout:g}s"
+        return rc, out_buf.decode("utf-8", errors="replace"), err_buf.decode("utf-8", errors="replace")
+    except BaseException:
+        if proc.poll() is None:
+            _terminate_proc(proc)
+        raise
+    finally:
+        if proc.stdout is not None:
+            proc.stdout.close()
+        if proc.stderr is not None:
+            proc.stderr.close()
+        if proc.poll() is None:
+            _terminate_proc(proc)
 
 
 # ---------------------------------------------------------------- scrubbing
 
-_SCRUB = [
-    re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{8,}"),
-    re.compile(r"(?i)\b(?:token|secret|password|passwd|api[_-]?key)\s*[=:]\s*\S+"),
+_ASCII_FORBIDDEN_RE = re.compile(r"[\x00-\x1f\x7f]")
+_FORBIDDEN_UNICODE_CATS = frozenset(("Cc", "Cf", "Zl", "Zp", "Cs"))
+_LINE_SEP_RE = re.compile(r"\r\n|\r|\u2028|\u2029")
+_WS_HORIZ_RUN_RE = re.compile(r"[ \t]{2,}")
+_NL_RUN_RE = re.compile(r"\n{2,}")
+_WS_RUN_RE = re.compile(r"[ \t\r\n]+")
+
+# Extra linear-time token shapes applied only to untrusted queued-message previews via scrub()/clean();
+# ade_diag_redact intentionally preserves git SHAs and non-prefixed tokens in diagnostics.
+_PREVIEW_SCRUB_RES = (
     re.compile(r"\bey[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*"),
-    re.compile(r"\bsk-[A-Za-z0-9_-]{6,}"),
-    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{8,}"),
-    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{8,}"),
-    re.compile(r"\bxox[A-Za-z]?-?[A-Za-z0-9-]{6,}"),
-    re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{12,}"),
-    re.compile(r"\bAIza[A-Za-z0-9_-]{20,}"),                      # Google API key
-    re.compile(r"\bhf_[A-Za-z0-9]{16,}"),                          # Hugging Face token
-    re.compile(r"[A-Za-z][A-Za-z0-9+.-]{0,31}://[^\s/@:]+:[^\s/@]+@"),    # user:password@ in a URL (HTTP Basic auth)
-    re.compile(r"(?i)\bbasic\s+(?=[A-Za-z0-9+/]*[0-9=+/])[A-Za-z0-9+/]{8,}={0,2}"),  # Authorization: Basic <b64>
-    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----(?:.*?-----END [A-Z ]*PRIVATE KEY-----)?", re.DOTALL),
     re.compile(r"\b[0-9a-fA-F]{32,}\b"),
     re.compile(r"[A-Za-z0-9+/_-]{40,}={0,2}"),
-]
-CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")  # ESC, CR, LF and friends: a field must not forge a line
+)
+
+
+def _has_forbidden_unicode(text: str) -> bool:
+    if text.isascii():
+        return _ASCII_FORBIDDEN_RE.search(text) is not None
+    return any(unicodedata.category(ch) in _FORBIDDEN_UNICODE_CATS for ch in text)
+
+
+def sanitize_diagnostic(text: object, limit: Optional[int] = None) -> str:
+    """Strip terminal/control/invisible chars and redact credentials via shared `ade_diag_redact`."""
+    return _shared_sanitize_diagnostic(text, max_len=limit, single_line=True)
 
 
 def scrub(text: str) -> str:
     """Replace secret-shaped substrings with [REDACTED] (a simple shape filter, not a guarantee)."""
-    for pat in _SCRUB:
-        text = pat.sub("[REDACTED]", text)
-    return text
+    out = _shared_sanitize_diagnostic(text, max_len=None, single_line=False)
+    if "\n" in out:
+        # Flatten after multiline redaction (PEM/PPK blocks, line-scoped headers) and re-run
+        # so credentials split across normalized line breaks (LF/CRLF/CR/U+2028/U+2029) are redacted
+        # without wrapping empty quotes around bare header labels on the first pass.
+        out = _shared_sanitize_diagnostic(_WS_RUN_RE.sub(" ", out).strip(), max_len=None, single_line=True)
+    else:
+        out = _WS_RUN_RE.sub(" ", out).strip()
+    for pat in _PREVIEW_SCRUB_RES:
+        out = pat.sub(_REDACTED, out)
+    return out
 
 
 def clean(text: object, limit: Optional[int] = None) -> str:
@@ -128,9 +310,12 @@ def clean(text: object, limit: Optional[int] = None) -> str:
     (with `...`) comes after, so a token cut in half never survives."""
     if not isinstance(text, str):
         text = "" if text is None else str(text)
-    # collapse first (linear), then cut, then scrub: the cap bounds the regex work on huge text, and cutting after the collapse
-    # means leading blanks or newlines cannot truncate a secret below its pattern length (only ~60 characters reach the output)
-    one = scrub(" ".join(CONTROL_RE.sub(" ", text).split())[:RAW_CAP])
+    # Normalize line breaks and collapse blank padding before RAW_CAP so leading/repeated blanks
+    # cannot push a secret past the cut, while keeping single newlines for multi-line redaction.
+    collapsed = _LINE_SEP_RE.sub("\n", text).lstrip(" \t\n")
+    collapsed = _WS_HORIZ_RUN_RE.sub(" ", collapsed)
+    collapsed = _NL_RUN_RE.sub("\n", collapsed)
+    one = " ".join(scrub(collapsed[:RAW_CAP]).split())
     if limit is None or len(one) <= limit:
         return one
     return one[: max(0, limit - 3)] + "..."
@@ -144,6 +329,7 @@ def preview(text: object, limit: int = PREVIEW_CHARS) -> str:
 def safe_id(value: object, limit: int = ID_CAP) -> str:
     """An id for display and dedup keys: only [A-Za-z0-9_.:-], bounded. `|` (the key separator) never survives."""
     return UNSAFE_ID_CHARS_RE.sub("_", "" if value is None else str(value))[:limit] or "?"
+
 
 
 # ---------------------------------------------------------------- model
@@ -207,22 +393,105 @@ class HostReport:
     failed_agents: list = field(default_factory=list)  # safe ids of agents whose queue call failed this run
 
 
+_JSON_STRUCT_RE = re.compile(r'["\\\[\]{}]')
+
+
+def _reject_json_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _parse_finite_float(token: str) -> float:
+    val = float(token)
+    if not math.isfinite(val):
+        raise ValueError("non-finite JSON float")
+    return val
+
+
+def _parse_bounded_int(token: str) -> int:
+    digits = token[1:] if token.startswith("-") else token
+    if len(digits) > MAX_JSON_INT_DIGITS:
+        raise ValueError("JSON integer exceeds digit limit")
+    return int(token)
+
+
+def _json_depth_ok(text: str, max_depth: int = MAX_JSON_DEPTH) -> bool:
+    """Iterative O(N) check for container nesting depth before invoking json.loads."""
+    in_str = False
+    depth = 0
+    pos = 0
+    n = len(text)
+    while pos < n:
+        m = _JSON_STRUCT_RE.search(text, pos)
+        if m is None:
+            break
+        ch = m.group(0)
+        if in_str:
+            if ch == "\\":
+                pos = m.end() + 1
+                if pos > n:
+                    return False
+                continue
+            if ch == "\"":
+                in_str = False
+            pos = m.end()
+            continue
+        if ch == "\"":
+            in_str = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                return False
+        elif ch in "}]":
+            depth -= 1
+            if depth < 0:
+                return False
+        pos = m.end()
+    return depth == 0 and not in_str
+
+
 def parse_ts(value: object) -> Optional[float]:
-    if not isinstance(value, str) or not value:
+    if not isinstance(value, str) or not value or len(value) > MAX_TS_LEN:
         return None
+    if _has_forbidden_unicode(value) or value != value.strip():
+        return None
+    norm = value[:-1] + "+00:00" if value.endswith(("Z", "z")) else value
     try:
-        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        dt = datetime.fromisoformat(norm)
     except ValueError:
         return None
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
-    return dt.timestamp()
+    else:
+        try:
+            offset = dt.utcoffset()
+        except (ValueError, OverflowError):
+            return None
+        if offset is None or abs(offset.total_seconds()) >= 86400:
+            return None
+    try:
+        ts = dt.timestamp()
+    except (ValueError, OverflowError, OSError):
+        return None
+    return ts if math.isfinite(ts) else None
+
+
+def _has_surrogates(text: str) -> bool:
+    return (not text.isascii()) and any(0xD800 <= ord(ch) <= 0xDFFF for ch in text)
 
 
 def _load_json(text: str) -> object:
+    if not isinstance(text, str) or len(text) > MAX_JSON_BYTES or "\x00" in text or _has_surrogates(text):
+        return None
+    if not _json_depth_ok(text, MAX_JSON_DEPTH):
+        return None
     try:
-        return json.loads(text)
-    except (ValueError, TypeError):
+        return json.loads(
+            text,
+            parse_constant=_reject_json_constant,
+            parse_float=_parse_finite_float,
+            parse_int=_parse_bounded_int,
+        )
+    except (ValueError, TypeError, RecursionError):
         return None
 
 
@@ -282,9 +551,12 @@ def classify_item(item: dict, readiness: Optional[dict], agent_status: str, now:
         age_from = "dispatch" if started is not None else "enqueued"
     if started is None:
         started = parse_ts(item.get("enqueuedAt"))
-    if started is None:
+    if started is None or not _is_finite_number(now):
         return None, 0.0, None, age_from
-    age = max(0.0, now - started)
+    age_diff = now - started
+    if not math.isfinite(age_diff):
+        return None, 0.0, None, age_from
+    age = max(0.0, age_diff)
     cls = item.get("deliveryClass")
     cls = cls if isinstance(cls, int) and not isinstance(cls, bool) else None
     if state == "dispatching":
@@ -381,11 +653,11 @@ def collect_host(host: str, run: Runner, paseo: str, th: Thresholds, now: float,
     if not isinstance(agents, list):
         rep.status, rep.reason = "unavailable", f"agent list failed (rc={rc}): {_one_line(err or out)}"
         return rep, []
-    live = [a for a in agents if isinstance(a, dict) and a.get("id") and not a.get("archivedAt")]
-    live.sort(key=lambda a: str(a["id"]))
+    live = [a for a in agents if isinstance(a, dict) and isinstance(a.get("id"), str) and a["id"] and not a.get("archivedAt")]
+    live.sort(key=lambda a: a["id"])
 
     def one(agent: dict) -> tuple[dict, Optional[dict]]:
-        aid = str(agent["id"])
+        aid = agent["id"]
         if not VALID_AGENT_ID_RE.fullmatch(aid):  # never hand an option-shaped or odd id to the CLI
             return agent, None
         rc2, out2, _ = run([paseo, "agent", "queue", "--json", *ha, "--", aid], timeout)
@@ -393,7 +665,9 @@ def collect_host(host: str, run: Runner, paseo: str, th: Thresholds, now: float,
         return agent, payload if isinstance(payload, dict) else None
 
     findings: list[Finding] = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(int(workers), MAX_WORKERS)))
+    interrupted = False
+    try:
         for agent, payload in pool.map(one, live):
             rep.agents_checked += 1
             if payload is None:
@@ -403,6 +677,13 @@ def collect_host(host: str, run: Runner, paseo: str, th: Thresholds, now: float,
             f, n = make_findings(host, agent, payload, now, th)
             rep.queued_items += n
             findings.extend(f)
+    except KeyboardInterrupt:
+        interrupted = True
+        pool.shutdown(wait=False, cancel_futures=True)
+        raise
+    finally:
+        if not interrupted:
+            pool.shutdown(wait=True)
     if live and rep.errors == len(live):
         rep.status, rep.reason = "unavailable", "every agent queue call failed"
         return rep, []
@@ -416,22 +697,238 @@ def _one_line(text: str, limit: int = 120) -> str:
 
 # ---------------------------------------------------------------- dedup state
 
+def _validate_state_leaf(path: Path) -> str:
+    name = path.name
+    if not name or name in (".", "..") or os.sep in name or "\x00" in name:
+        raise OSError("invalid state file path")
+    if _has_forbidden_unicode(str(path)):
+        raise OSError("state file path contains forbidden control character")
+    return name
+
+
+_MACOS_OS_ALIAS_NAMES = frozenset(("var", "tmp", "etc"))
+
+
+def _open_parent_dir_fd(parent: Path, create: bool = False) -> int:
+    if ".." in parent.parts:
+        raise OSError("refusing state directory containing '..' traversal")
+    abs_p = Path(os.path.abspath(str(parent)))
+    parts = abs_p.parts[1:]
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    cur_fd = os.open("/", dir_flags)
+    try:
+        for idx, part in enumerate(parts):
+            if part in ("", ".", ".."):
+                raise OSError(f"invalid state directory component: {part!r}")
+            try:
+                nxt = os.open(part, dir_flags, dir_fd=cur_fd)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                try:
+                    os.mkdir(part, 0o700, dir_fd=cur_fd)
+                except FileExistsError:
+                    pass
+                try:
+                    nxt = os.open(part, dir_flags, dir_fd=cur_fd)
+                except OSError as exc:
+                    if exc.errno == errno.ELOOP:
+                        raise OSError(exc.errno, "refusing symlink state directory") from exc
+                    raise
+            except OSError as exc:
+                if (
+                    sys.platform == "darwin"
+                    and idx == 0
+                    and part in _MACOS_OS_ALIAS_NAMES
+                    and exc.errno == errno.ELOOP
+                ):
+                    lst = os.lstat(part, dir_fd=cur_fd)
+                    lt = os.readlink(part, dir_fd=cur_fd) if stat.S_ISLNK(lst.st_mode) else ""
+                    if stat.S_ISLNK(lst.st_mode) and lst.st_uid == 0 and lt in (f"private/{part}", f"/private/{part}"):
+                        priv_fd = os.open("private", dir_flags, dir_fd=cur_fd)
+                        try:
+                            nxt = os.open(part, dir_flags, dir_fd=priv_fd)
+                        finally:
+                            os.close(priv_fd)
+                    else:
+                        raise OSError(exc.errno, "refusing symlink state directory") from exc
+                elif exc.errno == errno.ELOOP:
+                    raise OSError(exc.errno, "refusing symlink state directory") from exc
+                else:
+                    raise
+            st = os.fstat(nxt)
+            if not stat.S_ISDIR(st.st_mode):
+                os.close(nxt)
+                raise OSError("state parent is not a directory")
+            os.close(cur_fd)
+            cur_fd = nxt
+        return cur_fd
+    except BaseException:
+        os.close(cur_fd)
+        raise
+
+
+def _read_regular_utf8_bounded(path: Path, max_bytes: int = MAX_STATE_BYTES) -> Optional[str]:
+    """Read a regular non-symlink file via dir_fd with O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC, owner and byte cap checks."""
+    name = _validate_state_leaf(path)
+    dir_fd = _open_parent_dir_fd(path.parent, create=False)
+    fd = -1
+    try:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+        fd = os.open(name, flags, dir_fd=dir_fd)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError("state file is not a regular file")
+        if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
+            raise OSError("state file is not owned by current user")
+        if st.st_size > max_bytes:
+            raise OSError("state file exceeds size limit")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(_READ_CHUNK_BYTES, max_bytes - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise OSError("state file exceeds size limit")
+            chunks.append(chunk)
+        raw_bytes = b"".join(chunks)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        os.close(dir_fd)
+    if b"\x00" in raw_bytes:
+        raise ValueError("state file contains NUL byte")
+    text = raw_bytes.decode("utf-8", errors="strict")
+    if _has_surrogates(text):
+        raise ValueError("state file contains surrogate character")
+    return text
+
+
+def _atomic_write_private(path: Path, data: bytes) -> None:
+    """Atomic 0600 write via dir_fd + O_EXCL + fchmod-before-fsync + os.replace."""
+    name = _validate_state_leaf(path)
+    dir_fd = _open_parent_dir_fd(path.parent, create=True)
+    fd = -1
+    tmp_name: Optional[str] = None
+    try:
+        try:
+            existing = os.lstat(name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            existing = None
+        if existing is not None and not stat.S_ISREG(existing.st_mode):
+            raise OSError("refusing to overwrite non-regular state file")
+        flags = (
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        for _ in range(_ATOMIC_WRITE_ATTEMPTS):
+            cand = f".{name}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
+            try:
+                fd = os.open(cand, flags, 0o600, dir_fd=dir_fd)
+                tmp_name = cand
+                break
+            except FileExistsError:
+                continue
+        if fd < 0 or tmp_name is None:
+            raise OSError("could not allocate unique temp file")
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError("temp state file is not regular")
+        os.fchmod(fd, 0o600)
+        view = memoryview(data)
+        written = 0
+        while written < len(view):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError("short write to temp state file")
+            written += n
+        os.fsync(fd)
+        os.close(fd)
+        fd = -1
+        os.replace(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        tmp_name = None
+        try:
+            os.fsync(dir_fd)
+        except OSError as exc:
+            if exc.errno not in (errno.EINVAL, errno.EBADF, errno.EPERM, errno.EROFS):
+                raise
+    except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp_name is not None:
+            try:
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+        raise
+    finally:
+        os.close(dir_fd)
+
+
+def _open_state_lock(state: Path) -> tuple[int, int]:
+    """Open the state lock file safely via dir_fd with O_NOFOLLOW|O_CLOEXEC and mode 0600."""
+    name = _validate_state_leaf(state)
+    dir_fd = _open_parent_dir_fd(state.parent, create=True)
+    lock_fd = -1
+    try:
+        flags = (
+            os.O_RDWR | os.O_CREAT
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        lock_fd = os.open(name + ".lock", flags, 0o600, dir_fd=dir_fd)
+        st = os.fstat(lock_fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError("state lock path is not a regular file")
+        if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
+            raise OSError("state lock file is not owned by current user")
+        os.fchmod(lock_fd, 0o600)
+        return dir_fd, lock_fd
+    except BaseException:
+        if lock_fd >= 0:
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
+        os.close(dir_fd)
+        raise
+
+
+def _valid_state_key(key: object) -> bool:
+    return isinstance(key, str) and bool(key) and not _has_forbidden_unicode(key)
+
+
 def load_state(path: Path) -> tuple[dict, dict, bool]:
     """Return ({dedup_key: first_seen_iso}, {item_key: cooldown entry}, ok). A missing file is fine; a corrupt one is
     ok=False and reads empty. A file without `notified` (written before the cooldown existed) reads an empty cooldown map.
     A cooldown entry is {"at", "severity"} or, from an older file, a bare ISO timestamp."""
     try:
-        raw = path.read_text()
+        raw = _read_regular_utf8_bounded(path, MAX_STATE_BYTES)
     except FileNotFoundError:
         return {}, {}, True
-    except OSError:
+    except (OSError, ValueError):
         return {}, {}, False
+    if raw is None:
+        return {}, {}, True
     data = _load_json(raw)
     if not isinstance(data, dict) or not isinstance(data.get("seen"), dict):
         return {}, {}, False
-    notified = data.get("notified")
-    notified = {str(k): v for k, v in notified.items()} if isinstance(notified, dict) else {}
-    return {str(k): v for k, v in data["seen"].items()}, notified, True
+    if not all(_valid_state_key(k) for k in data["seen"]):
+        return {}, {}, False
+    notified_raw = data.get("notified")
+    if isinstance(notified_raw, dict):
+        if not all(_valid_state_key(k) for k in notified_raw):
+            return {}, {}, False
+        notified = dict(notified_raw)
+    else:
+        notified = {}
+    return dict(data["seen"]), notified, True
 
 
 def load_seen(path: Path) -> tuple[dict, bool]:
@@ -441,28 +938,22 @@ def load_seen(path: Path) -> tuple[dict, bool]:
 
 
 def save_seen(path: Path, seen: dict, notified: Optional[dict] = None) -> None:
-    """Atomic 0600 write: temp file beside the target, fsync, os.replace."""
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
-    try:
-        with os.fdopen(fd, "w") as fh:
-            os.fchmod(fh.fileno(), 0o600)
-            json.dump({"version": 1, "seen": seen, "notified": notified or {}}, fh, indent=1, sort_keys=True)
-            fh.write("\n")
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, path)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+    """Atomic 0600 write: temp file beside the target via dir_fd + O_EXCL, fchmod, fsync, os.replace."""
+    payload = (
+        json.dumps({"version": 1, "seen": seen, "notified": notified or {}}, indent=1, sort_keys=True, allow_nan=False)
+        + "\n"
+    ).encode("utf-8", errors="strict")
+    if len(payload) > MAX_STATE_BYTES:
+        raise OSError("state payload exceeds size limit")
+    _atomic_write_private(path, payload)
 
 
 def _stale(first_seen: object, now_iso: str) -> bool:
     a, b = parse_ts(first_seen), parse_ts(now_iso)
-    return a is None or b is None or b - a > STALE_KEY_DAYS * 86400.0
+    if a is None or b is None:
+        return True
+    diff = b - a
+    return (not math.isfinite(diff)) or diff > STALE_KEY_DAYS * 86400.0
 
 
 def update_seen(seen: dict, findings: list[Finding], reports: list[HostReport], now_iso: str) -> tuple[dict, list[Finding]]:
@@ -528,8 +1019,9 @@ def apply_cooldown(new: list[Finding], nxt: dict, notified: dict, now_iso: str, 
         last_at, last_sev = _notified_parts(notified.get(f.key))
         last = parse_ts(last_at)
         escalated = last_sev is not None and _SEVERITY_RANK[f.severity] > _SEVERITY_RANK[last_sev]
-        if (not escalated and not f.self_notice and renotify_after_s > 0 and now is not None and last is not None
-                and 0 <= now - last < renotify_after_s):
+        elapsed = (now - last) if (now is not None and last is not None) else None
+        if (not escalated and not f.self_notice and _is_finite_number(renotify_after_s) and renotify_after_s > 0
+                and elapsed is not None and math.isfinite(elapsed) and 0 <= elapsed < renotify_after_s):
             held.append(f)
         else:
             to_send.append(f)
@@ -583,6 +1075,8 @@ def resolve_server_host(run: Runner, paseo: str, server_id: str, timeout: float)
     """`--host` args that reach the daemon whose serverId is `server_id`: [] for the local daemon, ["--host", URL] for a
     paired host (`paseo host ls --json` targetDescription), None when it cannot be resolved (same probes as
     bin/load-watch _resolve_paseo_host_for_server_id; any doubt is None, never a guess)."""
+    if not isinstance(server_id, str) or not server_id or _has_forbidden_unicode(server_id):
+        return None
     rc, out, _ = run([paseo, "status", "--json"], timeout)
     st = _load_json(out) if rc == 0 else None
     if isinstance(st, dict) and st.get("serverId") == server_id:
@@ -593,8 +1087,10 @@ def resolve_server_host(run: Runner, paseo: str, server_id: str, timeout: float)
         for row in rows:
             if isinstance(row, dict) and row.get("serverId") == server_id:
                 td = row.get("targetDescription")
-                if isinstance(td, str) and td.strip() and not td.strip().startswith("-"):
-                    return ["--host", td.strip()]
+                if isinstance(td, str):
+                    td_s = td.strip()
+                    if td_s and not td_s.startswith("-") and not _has_forbidden_unicode(td_s):
+                        return ["--host", td_s]
     return None
 
 
@@ -618,7 +1114,10 @@ def watcher_target(run: Runner, load_watch: str, timeout: float, paseo: str = "p
         return target, []
     if not isinstance(sid, str):
         return None
-    ha = resolve_server_host(run, paseo, sid.strip(), timeout)
+    sid_s = sid.strip()
+    if not sid_s or _has_forbidden_unicode(sid_s):
+        return None
+    ha = resolve_server_host(run, paseo, sid_s, timeout)
     return None if ha is None else (target, ha)
 
 
@@ -641,26 +1140,56 @@ def guard_python() -> Optional[str]:
     """The python the guard shim will run its helper with (ADE_PYTHON): this interpreter, else python3 on `shim_path()`;
     None when there is none."""
     exe = sys.executable
-    if exe and os.path.isfile(exe) and os.access(exe, os.X_OK):
-        return exe
-    return shutil.which("python3", path=shim_path())
+    try:
+        if exe and "\x00" not in exe and os.path.isfile(exe) and os.access(exe, os.X_OK):
+            return exe
+    except (OSError, ValueError):
+        pass
+    try:
+        return shutil.which("python3", path=shim_path())
+    except (OSError, ValueError):
+        return None
+
+
+def _resolve_guard_link(guard: str) -> Optional[Path]:
+    if not isinstance(guard, str) or not guard or "\x00" in guard:
+        return None
+    src = Path(guard)
+    seen: set[str] = set()
+    for _ in range(40):
+        try:
+            if not src.is_symlink():
+                return src
+            key = str(src)
+            if key in seen:
+                return None
+            seen.add(key)
+            t = Path(os.readlink(src))
+        except (OSError, ValueError, RuntimeError):
+            return None
+        src = t if t.is_absolute() else src.parent / t
+    return None
 
 
 def guard_helper(guard: str) -> Path:
     """The helper the shim runs (libexec/agent-bin/paseo -> bin/ade-paseo-guard), found the way the shim finds it."""
-    src = Path(guard)
-    for _ in range(40):
-        if not src.is_symlink():
-            break
-        t = Path(os.readlink(src))
-        src = t if t.is_absolute() else src.parent / t
+    src = _resolve_guard_link(guard)
+    if src is None:
+        return Path("/nonexistent/ade-paseo-guard")
     return src.parent / ".." / ".." / "bin" / "ade-paseo-guard"
 
 
 def guard_usable(guard: str) -> bool:
     """True only when the shim file exists and can really run its guard: it falls back to an UNGUARDED paseo when python3 or
     the helper is missing (and a missing shim file means a plain paseo), so the caller must not send through it when this is False (fail closed: hermes-ping instead)."""
-    return Path(guard).is_file() and guard_python() is not None and guard_helper(guard).is_file()
+    if not isinstance(guard, str) or not guard or "\x00" in guard:
+        return False
+    try:
+        if _resolve_guard_link(guard) is None:
+            return False
+        return Path(guard).is_file() and guard_python() is not None and guard_helper(guard).is_file()
+    except (OSError, ValueError, RuntimeError):
+        return False
 
 
 def send_argv_env(paseo: str, guard: Optional[str], target: str, text: str, hargs: Optional[list[str]] = None
@@ -715,14 +1244,14 @@ def send_notice(new: list[Finding], run: Runner, paseo: str, load_watch: str, he
 def render_table(reports: list[HostReport], findings: list[Finding]) -> str:
     lines = []
     for r in reports:
-        extra = f" ({r.reason})" if r.reason else ""
+        extra = f" ({clean(r.reason, 200)})" if r.reason else ""
         lines.append(f"host {clean(r.host, 200)}: {r.status}{extra}; agents={r.agents_checked} queued={r.queued_items} errors={r.errors}")
     if not findings:
         lines.append("no queue-age findings")
         return "\n".join(lines)
     cols = ["KIND", "HOST", "AGENT", "NAME", "SEQ", "POS", "AGE", "CLS", "SENDER", "HELD", "ITEM", "PREVIEW"]
     rows = [cols] + [[
-        f.kind, f.host, f.agent_id, f.agent_name[:24], "" if f.seq is None else str(f.seq), f"pos={f.position}/{f.depth}",
+        f.kind, clean(f.host, 200), f.agent_id, f.agent_name[:24], "" if f.seq is None else str(f.seq), f"pos={f.position}/{f.depth}",
         f"{f.age_s:.0f}s" + (f" age_from={f.age_from}" if f.age_from else ""),
         "-" if f.delivery_class is None else str(f.delivery_class), f.sender_kind, "yes" if f.held else "no",
         f.item_id, f.preview] for f in findings]
@@ -791,12 +1320,24 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _valid_cli_path(value: Optional[str], allow_empty: bool = False) -> bool:
+    if value is None:
+        return True
+    if not isinstance(value, str):
+        return False
+    if not value:
+        return allow_empty
+    return not _has_forbidden_unicode(value)
+
+
 def main(argv: Optional[list[str]] = None, run: Runner = real_run, now: Optional[float] = None,
          stdout=None, stderr=None) -> int:
     """Exit-code contract wrapper: an unexpected exception (malformed daemon data and so on) is a runtime error, exit 2,
     never Python's own exit 1, which a caller reads as "findings"."""
     try:
         return _main(argv, run, now, stdout, stderr)
+    except KeyboardInterrupt:
+        return EXIT_SIGINT
     except Exception as exc:  # noqa: BLE001 - the contract is exit 2 for every runtime error
         print(f"ade-queue-age: runtime error: {type(exc).__name__}: {clean(str(exc), 200)}", file=stderr or sys.stderr)
         return EXIT_ERROR
@@ -810,8 +1351,22 @@ def _main(argv: Optional[list[str]], run: Runner, now: Optional[float], stdout, 
     except SystemExit as exc:
         return EXIT_OK if exc.code in (0, None) else EXIT_ERROR
     nums = [args.grace, args.stuck_after, args.dispatching_after, args.budget_other, args.timeout, args.renotify_after, *(getattr(args, f"budget_class{c}") for c in DEFAULT_CLASS_BUDGET_S)]
-    if any(n < 0 for n in nums) or args.timeout <= 0 or args.workers < 1:
-        print("ade-queue-age: thresholds must be >= 0, --timeout > 0, --workers >= 1", file=err)
+    if (any(not _is_finite_number(n) or n < 0 for n in nums)
+            or not _is_finite_number(args.timeout) or args.timeout <= 0
+            or isinstance(args.workers, bool) or not isinstance(args.workers, int)
+            or args.workers < 1 or args.workers > MAX_WORKERS):
+        print(f"ade-queue-age: thresholds must be finite and >= 0, --timeout > 0, --workers 1..{MAX_WORKERS}", file=err)
+        return EXIT_ERROR
+    for h in args.host:
+        if not isinstance(h, str) or not h.strip() or h.strip().startswith("-") or _has_forbidden_unicode(h):
+            print("ade-queue-age: invalid --host value", file=err)
+            return EXIT_ERROR
+    if (not _valid_cli_path(args.state_file)
+            or not _valid_cli_path(args.paseo)
+            or not _valid_cli_path(args.load_watch)
+            or not _valid_cli_path(args.hermes_ping)
+            or not _valid_cli_path(args.paseo_guard, allow_empty=True)):
+        print("ade-queue-age: invalid path option", file=err)
         return EXIT_ERROR
     hosts = list(dict.fromkeys(([] if args.no_local else [LOCAL]) + args.host))
     if not hosts:
@@ -821,7 +1376,14 @@ def _main(argv: Optional[list[str]], run: Runner, now: Optional[float], stdout, 
                     dispatching_after_s=args.dispatching_after,
                     class_budget_s={c: getattr(args, f"budget_class{c}") for c in DEFAULT_CLASS_BUDGET_S})
     t_now = now if now is not None else datetime.now(timezone.utc).timestamp()
-    now_iso = datetime.fromtimestamp(t_now, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if not _is_finite_number(t_now):
+        print("ade-queue-age: invalid timestamp", file=err)
+        return EXIT_ERROR
+    try:
+        now_iso = datetime.fromtimestamp(t_now, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except (ValueError, OverflowError, OSError):
+        print("ade-queue-age: timestamp out of range", file=err)
+        return EXIT_ERROR
 
     reports: list[HostReport] = []
     findings: list[Finding] = []
@@ -834,19 +1396,19 @@ def _main(argv: Optional[list[str]], run: Runner, now: Optional[float], stdout, 
     notify_failed = False
     if args.notify:
         state = Path(args.state_file).expanduser() if args.state_file else STATE_DEFAULT.expanduser()
-        lock = None
+        dir_fd = -1
+        lock_fd = -1
         try:
             if not args.dry_run:
-                state.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-                lock = open(str(state) + ".lock", "a")
+                dir_fd, lock_fd = _open_state_lock(state)
                 try:
-                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except OSError:
                     print("ade-queue-age: another run holds the state lock", file=err)
                     return EXIT_ERROR
             seen, notified, ok = load_state(state)
             if not ok:
-                print(f"ade-queue-age: warning: {state} unreadable or corrupt, treating as empty", file=err)
+                print(f"ade-queue-age: warning: {clean(str(state), 200)} unreadable or corrupt, treating as empty", file=err)
             nxt, new = update_seen(seen, findings, reports, now_iso)
             to_send, held_back, nxt = apply_cooldown([f for f in new if not f.self_notice], nxt, notified, now_iso,
                                                      args.renotify_after)
@@ -871,11 +1433,13 @@ def _main(argv: Optional[list[str]], run: Runner, now: Optional[float], stdout, 
             if not args.dry_run and (nxt != seen or notified_nxt != notified):
                 save_seen(state, nxt, notified_nxt)
         except OSError as exc:
-            print(f"ade-queue-age: state error: {exc}", file=err)
+            print(f"ade-queue-age: state error: {clean(str(exc), 200)}", file=err)
             return EXIT_ERROR
         finally:
-            if lock is not None:
-                lock.close()
+            if lock_fd >= 0:
+                os.close(lock_fd)
+            if dir_fd >= 0:
+                os.close(dir_fd)
 
     if all(r.status != "ok" for r in reports):
         code = EXIT_NO_HOST
@@ -887,7 +1451,7 @@ def _main(argv: Optional[list[str]], run: Runner, now: Optional[float], stdout, 
         code = EXIT_OK
 
     if args.json:
-        print(json.dumps(build_json(reports, findings, th, now_iso, code, notify_info), indent=1, sort_keys=True), file=out)
+        print(json.dumps(build_json(reports, findings, th, now_iso, code, notify_info), indent=1, sort_keys=True, allow_nan=False), file=out)
     else:
         print(render_table(reports, findings), file=out)
         if notify_info:
