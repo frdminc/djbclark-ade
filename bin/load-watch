@@ -51,7 +51,7 @@ goes to the operator with its process line, even when another agent was told in 
 the sampler. For each agent above LW_MIN_CORES (1.5) cores it writes a brief,
 sends the agent one line naming it (`paseo send --no-wait --json --behavior queue`, its `.status` read, never the exit
 code: `sent` is delivered, `queued` is logged "queued, not delivered"), and sends one hermes-ping (with a ready
-`paseo run --provider cursor/default …` line for a fixer unless the line was `sent`). An agent or repo is not told again
+`route_agent.py plan --kinds code …` hint for a fixer unless the line was `sent`). An agent or repo is not told again
 for LW_COOLDOWN_H (6) hours (by agent, and by the repos its processes worked in). The brief names the
 work's own repo, not the agent's cwd (2026-10-18, `work_repos`): each top process's cwd, else its nearest
 ancestor's (brew and cargo children run in temp dirs), mapped to a git top-level, with that repo's `ci` decision,
@@ -224,6 +224,7 @@ import math
 import os
 import random
 import re
+import shlex
 import shutil
 import stat
 import struct
@@ -1292,10 +1293,8 @@ def notify(inc, g, top, path, load1, ncpu, dry, power=None):
                 f"({cmd}); {told}; brief {path}")
     if status not in (*DELIVERED, "dry"):  # the code-slice pick (route_agent.py plan; Wave 6: native paseo run)
         cwd = top or s.get("cwd") or str(HOME)
-        # paseo run: prompt is positional and required; no --prompt-file (send has that).
-        ping += (f"; to hand it to a fixer: paseo run --provider cursor/default --label ade.kind=code "
-                 f"--title load-watch-{Path(path).stem} --cwd {cwd} --no-wait "
-                 f"'Read and act on the load-watch brief at {path}'")
+        ping += (f"; to hand it to a fixer: route_agent.py plan --kinds code --cwd {shlex.quote(cwd)}; "
+                 f"give the selected worker the load-watch brief at {path}")
     if not dry:
         hermes_ping(ping)
     return status, ping

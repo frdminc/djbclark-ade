@@ -2,8 +2,8 @@
 # placeholder (dotted fields and secret calls). ${NAME} values are Hermes's own references to ~/.hermes/.env
 # and stay as they are.
 model:
-  provider: xai-oauth
-  default: grok-4.7
+  provider: cline2
+  default: cline2-pass/deepseek-v4-flash
 providers:
   sipb-llms:
     # via the local sipb-llms-proxy (launchd land.charm.sipb-llms-proxy, 127.0.0.1:8890): fixes
@@ -80,7 +80,6 @@ providers:
     name: LiteLLM Local (ClinePass proxy)
     discover_models: false
     models:
-      - grok-sub
       - clinepass-deepseek
       - clinepass-minimax-m3
       - clinepass-kimi-k3
@@ -121,10 +120,6 @@ providers:
 fallback_providers:
   - provider: litellm-local
     model: gemini-free-lite
-  - provider: xai-oauth
-    model: grok-4.7
-  # grok-sub / xai-oauth removed 2026-10-06: operator excluded the grok vendor
-  # (SuperGrok) from use; the subscription was cancelled 2026-11-07 (the grok CLI is retired, grok-bot stays).
 agent:
   verify_on_stop: false
   reasoning_effort: medium
@@ -365,9 +360,9 @@ platforms:
 terminal:
   cwd: '~'
 cron:
-  model: grok-4.7
-  model_provider: xai-oauth
-  provider: xai-oauth
+  model: cline2-pass/deepseek-v4-flash
+  model_provider: cline2
+  provider: cline2
 skills:
   external_dirs:
     - '{{ .home }}/.local/share/skill-everywhere/skills'

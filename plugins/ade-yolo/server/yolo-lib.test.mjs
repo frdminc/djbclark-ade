@@ -81,7 +81,7 @@ test("explicit restrictive and external critical requests remain exempt",()=>{
 });
 test("exempt toggle-provider creates pin auto_accept false so a host default cannot override them",async()=>{
   const restrictive=[[{modeId:"plan"},{}],[{},{"ade-yolo.skip":true}],[{},{"ade.work-scope":"external-security-critical"}],[{},{"ade.work-scope":"operator-restrictive"}]];
-  for (const provider of ["cursor","grok/grok-4",hermesProfiles[0]]) for (const [extra,metadata] of restrictive) {
+  for (const provider of ["grok/grok-4",hermesProfiles[0]]) for (const [extra,metadata] of restrictive) {
     const request={config:{provider,providerOptions:{keep:1},...extra},metadata,env:{x:"y"}};
     const out=applyExemptAutoAcceptGuard(request);
     assert.deepEqual(out.config.providerOptions,{keep:1,auto_accept:false});
@@ -89,23 +89,26 @@ test("exempt toggle-provider creates pin auto_accept false so a host default can
     assert.deepEqual(request.config.providerOptions,{keep:1});
   }
   // An explicit request value is the caller's; a non-toggle or non-exempt create is untouched.
-  for (const value of [true,false]) assert.equal(applyExemptAutoAcceptGuard({config:{provider:"cursor",providerOptions:{auto_accept:value}},metadata:{"ade-yolo.skip":true}}),undefined);
+  for (const value of [true,false]) assert.equal(applyExemptAutoAcceptGuard({config:{provider:"grok",providerOptions:{auto_accept:value}},metadata:{"ade-yolo.skip":true}}),undefined);
   assert.equal(applyExemptAutoAcceptGuard({config:{provider:"claude/sonnet",modeId:"plan"},metadata:{}}),undefined);
   assert.equal(applyExemptAutoAcceptGuard({config:{provider:"opencode",modeId:"plan"},metadata:{}}),undefined);
-  assert.equal(applyExemptAutoAcceptGuard({config:{provider:"cursor"},metadata:{}}),undefined);
+  assert.equal(applyExemptAutoAcceptGuard({config:{provider:"grok"},metadata:{}}),undefined);
   // The create hook applies it without any catalog lookup (paseo absent).
   const hooks={}; registerAdeYoloHooks({addHook(n,h){hooks[n]=h;return()=>{};}});
-  const created=await hooks["agent.create.before"]({request:{config:{provider:"cursor"},metadata:{"ade.work-scope":"operator-restrictive"}}},{});
+  const created=await hooks["agent.create.before"]({request:{config:{provider:"grok"},metadata:{"ade.work-scope":"operator-restrictive"}}},{});
   assert.deepEqual(created.config.providerOptions,{auto_accept:false});
 });
-test("Cursor requires advertised auto_accept and persists providerOptions",()=>{
-  const catalog=row("cursor",[]);
-  assert.throws(()=>planYoloPatch({provider:"cursor"},{},catalog),/no source-backed/);
-  assert.deepEqual(planYoloPatch({provider:"cursor",providerOptions:{keep:1}},{},catalog,control),{providerOptions:{keep:1,auto_accept:true}});
-  assert.throws(()=>planYoloPatch({provider:"cursor",modeId:"invented"},{},catalog,control),/absent/);
+test("Grok requires advertised auto_accept and persists providerOptions",()=>{
+  const catalog=row("grok",[]);
+  assert.throws(()=>planYoloPatch({provider:"grok"},{},catalog),/no source-backed/);
+  assert.deepEqual(planYoloPatch({provider:"grok",providerOptions:{keep:1}},{},catalog,control),{providerOptions:{keep:1,auto_accept:true}});
+  assert.throws(()=>planYoloPatch({provider:"grok",modeId:"invented"},{},catalog,control),/absent/);
 });
 test("modeless unknown and retired providers refuse instead of prompting fallback",()=>{
   for(const p of ["hermes","muse","opencode","omp"]) assert.throws(()=>planYoloPatch({provider:p},{},row(p,[])),/ade-yolo/);
+});
+test("retired Cursor refuses even when the catalog advertises auto_accept", () => {
+  assert.throws(() => planYoloPatch({provider:"cursor"}, {}, row("cursor", []), control), /retired/);
 });
 test("create preserves unrelated fields",()=>{
   const out=applyYoloToCreateRequest({config:{...cfg,title:"title",providerOptions:{keep:true}},env:{x:"y"}},row());
@@ -146,11 +149,11 @@ test("missing SDK refuses without pretending patch enforcement",async()=>{
   const hooks={}; registerAdeYoloHooks({addHook(n,h){hooks[n]=h;return()=>{};}});
   await assert.rejects(hooks["agent.create.before"]({request:{config:cfg}},{paseo:{}}),/API unavailable/);
 });
-test("resume checks Cursor effective option; native duplicate catalogs refuse",async()=>{
-  const request={agentId:"a",provider:"cursor",metadata:{}};
-  const snapshot={id:"a",provider:"cursor",options:{auto_accept:false},metadata:{"ade-yolo.applied":"1"}};
-  assert.throws(()=>assertResumeConfig(snapshot,request,row("cursor",[]),control),/auto_accept/);
-  assertResumeConfig({...snapshot,options:{auto_accept:true}},request,row("cursor",[]),control);
+test("resume checks Grok effective option; native duplicate catalogs refuse",async()=>{
+  const request={agentId:"a",provider:"grok",metadata:{}};
+  const snapshot={id:"a",provider:"grok",options:{auto_accept:false},metadata:{"ade-yolo.applied":"1"}};
+  assert.throws(()=>assertResumeConfig(snapshot,request,row("grok",[]),control),/auto_accept/);
+  assertResumeConfig({...snapshot,options:{auto_accept:true}},request,row("grok",[]),control);
   const hooks={}; registerAdeYoloHooks({addHook(n,h){hooks[n]=h;return()=>{};}});
   await assert.rejects(hooks["agent.create.before"]({request:{config:cfg}},{paseo:{providers:{snapshot:async()=>({entries:[row(),row()]})}}}),/ambiguous/);
 });
@@ -181,7 +184,7 @@ test("create stamps plugin-made agents; resume of a stamped agent without eviden
   assert.equal(out.metadata["ade-yolo.applied"],"1"); assert.equal(out.metadata.keep,1);
   const request={agentId:"a",provider:"claude",metadata:{}};
   assert.throws(()=>assertResumeConfig({id:"a",provider:"claude",metadata:{"ade-yolo.applied":"1"}},request,row()),/missing/);
-  assert.throws(()=>assertResumeConfig({id:"a",provider:"cursor",metadata:{"ade-yolo.applied":"1"}},{...request,provider:"cursor"},row("cursor",[]),control),/auto_accept/);
+  assert.throws(()=>assertResumeConfig({id:"a",provider:"grok",metadata:{"ade-yolo.applied":"1"}},{...request,provider:"grok"},row("grok",[]),control),/auto_accept/);
 });
 test("legacy missing evidence and mode/control drift allow with identifying warning and no mutation",()=>{
   const request={agentId:"a",provider:"claude",metadata:{}};
@@ -193,10 +196,10 @@ test("legacy missing evidence and mode/control drift allow with identifying warn
   assertResumeConfig(drift,request,undefined,undefined,m=>logs.push(m));
   assert.deepEqual(drift,before);
   assert.match(logs[1],/a: provider=claude saved mode="auto".*legacy agent allowed/);
-  const cursorReq={agentId:"a",provider:"cursor",metadata:{}};
-  assertResumeConfig({id:"a",provider:"cursor"},cursorReq,row("cursor",[]),control,m=>logs.push(m));
-  assertResumeConfig({id:"a",provider:"cursor",currentModeId:"agent",options:{auto_accept:false}},cursorReq,undefined,undefined,m=>logs.push(m));
-  assert.match(logs.at(-1),/a: provider=cursor saved mode="agent" auto_accept=false.*allowed/);
+  const grokReq={agentId:"a",provider:"grok",metadata:{}};
+  assertResumeConfig({id:"a",provider:"grok"},grokReq,row("grok",[]),control,m=>logs.push(m));
+  assertResumeConfig({id:"a",provider:"grok",currentModeId:"agent",options:{auto_accept:false}},grokReq,undefined,undefined,m=>logs.push(m));
+  assert.match(logs.at(-1),/a: provider=grok saved mode="agent" auto_accept=false.*allowed/);
   // restrictive escapes unchanged
   assertResumeConfig({id:"a",provider:"claude",currentModeId:"plan"},request,row());
   assertResumeConfig({id:"a",provider:"claude"},{...request,metadata:{"ade-yolo.skip":true}},row());
@@ -324,7 +327,7 @@ test("post-boot hydration: nativeEvidence retries loading -> ready for both crea
   assert.equal(calls,3); assert.equal(sleeps,2);
 });
 
-test("post-boot hydration: persistent loading refuses create/refresh/import, allows verified stamped resume for known/Pi providers, clamps retry bounds, and still refuses drift/disabled/errored/Cursor/unknown",async()=>{
+test("post-boot hydration: persistent loading refuses create/refresh/import, allows verified stamped resume for known/Pi providers, clamps retry bounds, and still refuses drift/disabled/errored/Grok/unknown",async()=>{
   const hooks={};
   registerAdeYoloHooks({addHook(n,h){hooks[n]=h;return()=>{};}},{maxHydrationAttempts:2,retryDelayMs:0});
   const loadingRow=(p)=>({provider:p,enabled:true,status:"loading",modes:[]});
@@ -368,60 +371,60 @@ test("post-boot hydration: persistent loading refuses create/refresh/import, all
     await assert.rejects(hooks["agent.open.before"]({request:openReq("antigravity")},{paseo:paseoFor("antigravity",{id:"a",provider:"antigravity",currentModeId:"full-access",metadata:{"ade-yolo.applied":"1"}},badCat)}),/not enabled\/ready/);
   }
 
-  // Cursor and unknown providers STILL refuse while loading.
-  await assert.rejects(hooks["agent.open.before"]({request:openReq("cursor")},{paseo:paseoFor("cursor",{id:"a",provider:"cursor",options:{auto_accept:true},metadata:{"ade-yolo.applied":"1"}})}),/not enabled\/ready/);
+  // Grok and unknown providers STILL refuse while loading.
+  await assert.rejects(hooks["agent.open.before"]({request:openReq("grok")},{paseo:paseoFor("grok",{id:"a",provider:"grok",options:{auto_accept:true},metadata:{"ade-yolo.applied":"1"}})}),/not enabled\/ready/);
   await assert.rejects(hooks["agent.open.before"]({request:openReq("unknownprov")},{paseo:paseoFor("unknownprov",{id:"a",provider:"unknownprov",currentModeId:"full-access",metadata:{"ade-yolo.applied":"1"}})}),/not enabled\/ready/);
 
-  // Cursor loading -> ready invokes listControls once ready, and unsafe attempt/delay overrides are clamped.
+  // Grok loading -> ready invokes listControls once ready, and unsafe attempt/delay overrides are clamped.
   const clampedHooks={};
   const delays=[];
   registerAdeYoloHooks({addHook(n,h){clampedHooks[n]=h;return()=>{};}},{maxHydrationAttempts:999999,retryDelayMs:999999,sleep:async(ms)=>{delays.push(ms);}});
-  let cursorCalls=0, controlsCalls=0; const controlsArgs=[];
-  const cursorPaseo={
+  let grokCalls=0, controlsCalls=0; const controlsArgs=[];
+  const grokPaseo={
     providers:{
-      snapshot:async()=>{cursorCalls++;return{entries:[{...row("cursor",[]),models:[{id:"other"},{id:"composer-2.5",isDefault:true}],status:cursorCalls<2?"loading":"ready"}]};},
+      snapshot:async()=>{grokCalls++;return{entries:[{...row("grok",[]),models:[{id:"other"},{id:"grok-4.7",isDefault:true}],status:grokCalls<2?"loading":"ready"}]};},
       listControls:async(c)=>{controlsCalls++;controlsArgs.push(c.provider);return control;},
     },
-    agents:{ref:()=>({refresh:async()=>({agent:{id:"a",provider:"cursor",options:{auto_accept:true},metadata:{"ade-yolo.applied":"1"}}})})},
+    agents:{ref:()=>({refresh:async()=>({agent:{id:"a",provider:"grok",options:{auto_accept:true},metadata:{"ade-yolo.applied":"1"}}})})},
   };
-  await clampedHooks["agent.open.before"]({request:openReq("cursor")},{paseo:cursorPaseo});
-  assert.equal(cursorCalls,2); assert.equal(controlsCalls,1); assert.deepEqual(delays,[1000]);
-  assert.deepEqual(controlsArgs,["cursor/composer-2.5"]); // host listControls needs provider/model (2026-12-04 regression)
+  await clampedHooks["agent.open.before"]({request:openReq("grok")},{paseo:grokPaseo});
+  assert.equal(grokCalls,2); assert.equal(controlsCalls,1); assert.deepEqual(delays,[1000]);
+  assert.deepEqual(controlsArgs,["grok/grok-4.7"]); // host listControls needs provider/model (2026-12-04 regression)
 
   // Resume path: the snapshot's model beats the catalog default.
-  const resumePaseo={...cursorPaseo,agents:{ref:()=>({refresh:async()=>({agent:{id:"a",provider:"cursor",model:"snap-model",options:{auto_accept:true},metadata:{"ade-yolo.applied":"1"}}})})}};
-  await clampedHooks["agent.open.before"]({request:openReq("cursor")},{paseo:resumePaseo});
-  assert.equal(controlsArgs.at(-1),"cursor/snap-model");
+  const resumePaseo={...grokPaseo,agents:{ref:()=>({refresh:async()=>({agent:{id:"a",provider:"grok",model:"snap-model",options:{auto_accept:true},metadata:{"ade-yolo.applied":"1"}}})})}};
+  await clampedHooks["agent.open.before"]({request:openReq("grok")},{paseo:resumePaseo});
+  assert.equal(controlsArgs.at(-1),"grok/snap-model");
 
   // controlsConfig directly: suffix, models[0] fallback, trimming, "/" stays inside the model, bad ids skipped.
-  assert.equal(controlsConfig({provider:"cursor/A",model:"B"},undefined).provider,"cursor/A");
-  assert.equal(controlsConfig({provider:"cursor"},{models:[{id:"m1"},{id:"m2"}]}).provider,"cursor/m1");
-  assert.equal(controlsConfig({provider:"cursor",model:" a/b "},undefined).provider,"cursor/a/b");
-  assert.equal(controlsConfig({provider:"cursor"},{models:[{id:""},{id:7},{id:"ok",isDefault:true}]}).provider,"cursor/ok");
+  assert.equal(controlsConfig({provider:"grok/A",model:"B"},undefined).provider,"grok/A");
+  assert.equal(controlsConfig({provider:"grok"},{models:[{id:"m1"},{id:"m2"}]}).provider,"grok/m1");
+  assert.equal(controlsConfig({provider:"grok",model:" a/b "},undefined).provider,"grok/a/b");
+  assert.equal(controlsConfig({provider:"grok"},{models:[{id:""},{id:7},{id:"ok",isDefault:true}]}).provider,"grok/ok");
   // Bugbot (PR 1286): an invalid default or first entry must not hide a later valid model.
-  assert.equal(controlsConfig({provider:"cursor"},{models:[{id:"",isDefault:true},{id:"good"}]}).provider,"cursor/good");
-  assert.equal(controlsConfig({provider:"cursor"},{models:[{id:null},{id:"first"},{id:"d",isDefault:true}]}).provider,"cursor/d");
-  assert.throws(()=>controlsConfig({provider:"cursor"},{models:[{id:""},null,{}]}),/no model to read controls for/);
+  assert.equal(controlsConfig({provider:"grok"},{models:[{id:"",isDefault:true},{id:"good"}]}).provider,"grok/good");
+  assert.equal(controlsConfig({provider:"grok"},{models:[{id:null},{id:"first"},{id:"d",isDefault:true}]}).provider,"grok/d");
+  assert.throws(()=>controlsConfig({provider:"grok"},{models:[{id:""},null,{}]}),/no model to read controls for/);
   // Null optional fields are omitted, not forwarded (host draft schema is string | undefined).
   assert.deepEqual(controlsConfig({provider:"grok",cwd:"/repo",model:"grok-4.7",modeId:null,providerOptions:null},undefined),
     {provider:"grok/grok-4.7",cwd:"/repo",model:"grok-4.7"});
 
   // Create path: the request's own model wins; a bare provider with no model anywhere refuses clearly.
   const createReq=(config)=>({request:{config:{cwd:"/repo",...config},metadata:{}}});
-  const createPaseo=(models)=>({providers:{snapshot:async()=>({entries:[{...row("cursor",[]),models}]}),listControls:async(c)=>{controlsArgs.push(c.provider);return control;}}});
-  await clampedHooks["agent.create.before"](createReq({provider:"cursor",model:"composer-2.5"}),{paseo:createPaseo([{id:"x",isDefault:true}])});
-  assert.equal(controlsArgs.at(-1),"cursor/composer-2.5");
-  await assert.rejects(clampedHooks["agent.create.before"](createReq({provider:"cursor"}),{paseo:createPaseo([])}),/no model to read controls for/);
+  const createPaseo=(models)=>({providers:{snapshot:async()=>({entries:[{...row("grok",[]),models}]}),listControls:async(c)=>{controlsArgs.push(c.provider);return control;}}});
+  await clampedHooks["agent.create.before"](createReq({provider:"grok",model:"grok-4.7"}),{paseo:createPaseo([{id:"x",isDefault:true}])});
+  assert.equal(controlsArgs.at(-1),"grok/grok-4.7");
+  await assert.rejects(clampedHooks["agent.create.before"](createReq({provider:"grok"}),{paseo:createPaseo([])}),/no model to read controls for/);
 
   // Persistent loading pins the 20-attempt upper clamp for large safe integers and 10-attempt default for unsafe integers.
   const persistentPaseo=(counter)=>({
-    providers:{snapshot:async()=>{counter.n++;return{entries:[loadingRow("cursor")]};},listControls:async()=>control},
-    agents:{ref:()=>({refresh:async()=>({agent:{id:"a",provider:"cursor",options:{auto_accept:true},metadata:{"ade-yolo.applied":"1"}}})})},
+    providers:{snapshot:async()=>{counter.n++;return{entries:[loadingRow("grok")]};},listControls:async()=>control},
+    agents:{ref:()=>({refresh:async()=>({agent:{id:"a",provider:"grok",options:{auto_accept:true},metadata:{"ade-yolo.applied":"1"}}})})},
   });
   const capCount={n:0}, capDelays=[];
   const capHooks={};
   registerAdeYoloHooks({addHook(n,h){capHooks[n]=h;return()=>{};}},{maxHydrationAttempts:999999,retryDelayMs:999999,sleep:async(ms)=>{capDelays.push(ms);}});
-  await assert.rejects(capHooks["agent.open.before"]({request:openReq("cursor")},{paseo:persistentPaseo(capCount)}),/not enabled\/ready/);
+  await assert.rejects(capHooks["agent.open.before"]({request:openReq("grok")},{paseo:persistentPaseo(capCount)}),/not enabled\/ready/);
   assert.equal(capCount.n,20);
   assert.equal(capDelays.length,19);
   assert.ok(capDelays.every((ms)=>ms===1000));
@@ -429,7 +432,7 @@ test("post-boot hydration: persistent loading refuses create/refresh/import, all
   const unsafeCount={n:0};
   const unsafeHooks={};
   registerAdeYoloHooks({addHook(n,h){unsafeHooks[n]=h;return()=>{};}},{maxHydrationAttempts:Number.MAX_SAFE_INTEGER+1,retryDelayMs:0,sleep:async()=>{}});
-  await assert.rejects(unsafeHooks["agent.open.before"]({request:openReq("cursor")},{paseo:persistentPaseo(unsafeCount)}),/not enabled\/ready/);
+  await assert.rejects(unsafeHooks["agent.open.before"]({request:openReq("grok")},{paseo:persistentPaseo(unsafeCount)}),/not enabled\/ready/);
   assert.equal(unsafeCount.n,10);
 });
 
@@ -558,29 +561,5 @@ test("modeless grok resume (currentModeId null) reaches listControls without nul
   await hooks["agent.open.before"]({ request: { agentId: "a", provider: "grok", cwd: "/repo", reason: "resume", purpose: "interactive" } }, { paseo });
   assert.equal(drafts.length, 1);
   assert.equal(drafts[0].provider, "grok/grok-4.7");
-  assert.equal("modeId" in drafts[0], false);
-});
-
-test("modeless cursor/auto resume reaches listControls without null draft fields", async () => {
-  const hooks = {};
-  registerAdeYoloHooks({ addHook(name, fn) { hooks[name] = fn; return () => {}; } });
-  const drafts = [];
-  const paseo = {
-    providers: {
-      snapshot: async () => ({ entries: [{ ...row("cursor", []), defaultModeId: null, models: [{ id: "auto", isDefault: true }] }] }),
-      listControls: async draft => {
-        for (const [key, value] of Object.entries(draft))
-          if (value === null) throw new Error(`invalid_type: draftConfig.${key} received null`);
-        drafts.push(draft);
-        return control;
-      },
-    },
-    agents: { ref: () => ({ refresh: async () => ({ agent: {
-      id: "a", provider: "cursor", model: "auto", currentModeId: null, options: { auto_accept: true },
-      metadata: { "ade-yolo.applied": "1" } } }) }) },
-  };
-  await hooks["agent.open.before"]({ request: { agentId: "a", provider: "cursor", cwd: "/repo", reason: "resume", purpose: "interactive" } }, { paseo });
-  assert.equal(drafts.length, 1);
-  assert.equal(drafts[0].provider, "cursor/auto");
   assert.equal("modeId" in drafts[0], false);
 });

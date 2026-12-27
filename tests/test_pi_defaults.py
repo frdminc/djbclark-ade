@@ -38,8 +38,8 @@ def select(quota, **kwargs):
     return defaults.choose("research", MODELS, quota=quota, age=0, **kwargs)
 
 
-def test_capacity_changes_the_choice_without_changing_profiles():
-    assert select({"cursor": reading(81), "zai": reading(19)})["model_id"] == "cursor/composer-2.5"
+def test_retired_cursor_cannot_beat_an_eligible_pi_model():
+    assert select({"cursor": reading(81), "zai": reading(19)})["model_id"] == "zai/glm-5.3-flash"
     result = select({"cursor": reading(2), "zai": reading(80)})
     assert (result["provider"], result["model"], result["thinking"]) == ("zai", "glm-5.3-flash", "high")
 
@@ -130,19 +130,17 @@ def test_pi_anthropic_pool_routes_accepted_kinds_with_native_tools_and_never_fro
 
 
 def test_confirmed_failure_latch_survives_fresh_positive_quota_until_cleared():
-    quota = {"cursor": reading(90), "zai": reading(80)}
-    defaults.update_block("cursor", "quota")
+    quota = {"zai": reading(80)}
     assert select(quota)["service"] == "zai"
-    assert "cursor-cloud" in router.operator_disabled()
     defaults.update_block("zai", "billing")
     assert select(quota)["service"] is None
-    defaults.update_block("cursor", None)
-    assert select(quota)["service"] == "cursor"
     assert router.pi_blocked_services() == {"zai"}
     p = router.pi_block_state_path()
     assert stat.S_IMODE(p.stat().st_mode) == 0o600
     data = json.loads(p.read_text())
     assert set(data["blocked"]["zai"]) == {"reason", "at"}
+    defaults.update_block("zai", None)
+    assert select(quota)["service"] == "zai"
 
 
 def test_damaged_block_state_holds_pi_and_is_not_overwritten():
@@ -175,11 +173,11 @@ def test_latched_choice_can_check_another_sessions_failure_without_quota_probe(m
     def unexpected(**kwargs):
         raise AssertionError("latch checks must not refresh quotas")
     monkeypatch.setattr(router, "load_snapshot", unexpected)
-    assert defaults.main(["--check-service", "cursor"]) == 0
+    assert defaults.main(["--check-service", "zai"]) == 0
     assert json.loads(capsys.readouterr().out)["blocked"] is False
     assert not router.pi_block_state_path().exists()
-    defaults.update_block("cursor", "quota")
-    assert defaults.main(["--check-service", "cursor"]) == 0
+    defaults.update_block("zai", "quota")
+    assert defaults.main(["--check-service", "zai"]) == 0
     assert json.loads(capsys.readouterr().out)["blocked"] is True
 
 
@@ -240,7 +238,7 @@ def test_pi_defaults_skips_a_pool_whose_model_is_antigravity_even_when_pi_lists_
 def test_excluded_namespaces_match_case_insensitively():
     assert router.pi_excluded("antigravity/gemini-4-neon")
     assert router.pi_excluded("Antigravity/x") and router.pi_excluded("ANTIGRAVITY/x --effort high")
-    assert not router.pi_excluded("cursor/composer-2.5") and not router.pi_excluded("antigravity-like/x")
+    assert router.pi_excluded("cursor/composer-2.5") and not router.pi_excluded("antigravity-like/x")
     assert router._routable_pi_models(["Antigravity/x", "zai/glm-5.3-flash"]) == ["zai/glm-5.3-flash"]
 
 
@@ -364,13 +362,13 @@ def test_snapshot_cap_expires_without_relatched_timestamp(monkeypatch, tmp_path)
     monkeypatch.setattr(defaults, "datetime", Clock)
     path = tmp_path / "blocks.json"
     monkeypatch.setenv("ADE_PI_DEFAULTS_BLOCKS", str(path))
-    snapshot = {"id": "worker", "provider": "pi", "status": "idle", "model": "cursor/example",
+    snapshot = {"id": "worker", "provider": "pi", "status": "idle", "model": "zai/example",
                 "lastError": '402 {"error":{"type":"billing_error","message":"Out of credits"}}',
                 "updatedAt": start.isoformat()}
     call = defaults.latch_from_snapshot
     assert call(snapshot, "worker", dry_run=False, allow_idle=True)["outcome"] == "latched"
     saved = path.read_text()
-    assert json.loads(saved)["blocked"]["cursor"]["until"] == (start + timedelta(seconds=37)).isoformat()
+    assert json.loads(saved)["blocked"]["zai"]["until"] == (start + timedelta(seconds=37)).isoformat()
 
     Clock.current = start + timedelta(seconds=37)
     assert call(snapshot, "worker", dry_run=False, allow_idle=True)["outcome"] == "expired_cap"
@@ -384,7 +382,7 @@ def test_snapshot_cap_expires_without_relatched_timestamp(monkeypatch, tmp_path)
 
 
 def test_idle_cap_without_timestamp_has_no_inspection_time_fallback():
-    snapshot = {"id": "worker", "provider": "pi", "status": "idle", "model": "cursor/example",
+    snapshot = {"id": "worker", "provider": "pi", "status": "idle", "model": "zai/example",
                 "lastError": '402 {"error":{"type":"billing_error","message":"Out of credits"}}'}
     assert defaults.latch_from_snapshot(snapshot, "worker", dry_run=True, allow_idle=True)["outcome"] == "no_cap"
 
@@ -393,7 +391,7 @@ def test_invalid_cap_ttl_warns_without_activating_latch(monkeypatch, caplog):
     policy = dict(router.POLICY["routing"], pi_last_error={"latch_ttl_seconds": -1})
     monkeypatch.setitem(router.POLICY, "routing", policy)
     assert defaults.agent_cap('402 {"error":{"type":"billing_error","message":"Out of credits"}}',
-                              "cursor/example", None, use_observation_time=True) == (None, None)
+                              "zai/example", None, use_observation_time=True) == (None, None)
     assert "routing.pi_last_error.latch_ttl_seconds must be an integer" in caplog.text
 
 
@@ -438,11 +436,11 @@ def test_confirmed_cap_publishes_exact_account_and_expiry_with_cas_retry(monkeyp
 
 def test_mixed_latches_preserve_good_rows_and_isolate_invalid_keys(monkeypatch):
     valid = {"reason": "quota", "at": datetime.now(timezone.utc).isoformat()}
-    initial = {"anthropic": valid | {"extra": "drop"}, "cursor": {"reason": ["invalid"]},
+    initial = {"anthropic": valid | {"extra": "drop"}, "zai": {"reason": ["invalid"]},
                "another-host-pool": valid}
     records, uncertain, unknown = defaults.parse_latches(initial)
     assert records == {"anthropic": valid}
-    assert uncertain == {"cursor"}
+    assert uncertain == {"zai"}
     assert unknown == 1
 
     def fake_coord(command, request):
@@ -462,16 +460,16 @@ def test_mixed_latches_preserve_good_rows_and_isolate_invalid_keys(monkeypatch):
 
 
 def test_missing_timestamp_is_for_current_error_only_and_cannot_cross_clear():
-    snapshot = {"id": "worker", "provider": "pi", "status": "error", "model": "cursor/example",
+    snapshot = {"id": "worker", "provider": "pi", "status": "error", "model": "zai/example",
                 "lastError": '402 {"error":{"type":"billing_error","message":"Out of credits"}}'}
     start = datetime.now(timezone.utc)
     assert defaults.latch_from_snapshot(snapshot, "worker", dry_run=False,
                                         allow_observation_time=False)["outcome"] == "no_cap"
     assert defaults.latch_from_snapshot(snapshot, "worker", dry_run=False)["outcome"] == "latched"
-    record = defaults.local_latch_records()["cursor"]
+    record = defaults.local_latch_records()["zai"]
     assert start <= defaults.latch_time(record["at"]) <= datetime.now(timezone.utc)
     assert defaults.latch_time(record["until"]) > defaults.latch_time(record["at"])
-    defaults.update_block("cursor", None)
+    defaults.update_block("zai", None)
     assert defaults.latch_from_snapshot(snapshot, "worker", dry_run=False)["outcome"] == "no_cap"
     assert defaults.local_latch_records() == {}
 
@@ -515,19 +513,19 @@ def test_inferred_observation_relatches_after_ttl_while_cutoff_remains(monkeypat
             return cls.current
 
     monkeypatch.setattr(defaults, "datetime", Clock)
-    defaults.update_block("cursor", "quota")
-    defaults.update_block("cursor", None)
+    defaults.update_block("zai", "quota")
+    defaults.update_block("zai", None)
     path = router.pi_block_state_path()
-    snapshot = {"id": "worker", "provider": "pi", "status": "error", "model": "cursor/example",
+    snapshot = {"id": "worker", "provider": "pi", "status": "error", "model": "zai/example",
                 "lastError": '402 {"error":{"type":"billing_error","message":"Out of credits"}}'}
     Clock.current = start + timedelta(seconds=60)
     assert defaults.latch_from_snapshot(snapshot, "worker", dry_run=False)["outcome"] == "no_cap"
-    assert "cursor" in json.loads(path.read_text())["cleared"]
+    assert "zai" in json.loads(path.read_text())["cleared"]
     Clock.current = start + timedelta(seconds=61)
     assert defaults.latch_from_snapshot(snapshot, "worker", dry_run=False)["outcome"] == "latched"
     saved = json.loads(path.read_text())
-    assert saved["cleared"]["cursor"] == start.isoformat()
-    assert saved["blocked"]["cursor"]["reason"] == "billing"
+    assert saved["cleared"]["zai"] == start.isoformat()
+    assert saved["blocked"]["zai"]["reason"] == "billing"
 
 
 def test_pre_clear_stated_reset_cannot_relatch_after_the_ttl(monkeypatch):
@@ -576,16 +574,16 @@ def test_cutoff_is_pruned_only_after_the_stated_reset_horizon(monkeypatch):
             return cls.current
 
     monkeypatch.setattr(defaults, "datetime", Clock)
-    defaults.update_block("cursor", None)
+    defaults.update_block("zai", None)
     path = router.pi_block_state_path()
-    snapshot = {"id": "worker", "provider": "pi", "status": "error", "model": "cursor/example",
+    snapshot = {"id": "worker", "provider": "pi", "status": "error", "model": "zai/example",
                 "lastError": '402 {"error":{"type":"billing_error","message":"Out of credits"}}'}
     Clock.current = start + defaults.STATED_RESET_HORIZON
     assert defaults.latch_from_snapshot(snapshot, "worker", dry_run=False)["outcome"] == "latched"
-    assert "cursor" in json.loads(path.read_text())["cleared"]
+    assert "zai" in json.loads(path.read_text())["cleared"]
     Clock.current = start + defaults.STATED_RESET_HORIZON + timedelta(seconds=1)
     assert defaults.latch_from_snapshot(snapshot, "worker", dry_run=False)["outcome"] == "latched"
-    assert "cursor" not in json.loads(path.read_text()).get("cleared", {})
+    assert "zai" not in json.loads(path.read_text()).get("cleared", {})
 
 
 def test_non_object_block_state_raises_value_error():
@@ -598,12 +596,12 @@ def test_non_object_block_state_raises_value_error():
 
 def test_corrupt_clear_is_not_a_missing_cutoff():
     path = router.pi_block_state_path()
-    payload = {"schema_version": 1, "blocked": {}, "cleared": {"cursor": 1}}
+    payload = {"schema_version": 1, "blocked": {}, "cleared": {"zai": 1}}
     path.write_text(json.dumps(payload) + "\n")
-    snapshot = {"id": "worker", "provider": "pi", "status": "error", "model": "cursor/example",
+    snapshot = {"id": "worker", "provider": "pi", "status": "error", "model": "zai/example",
                 "lastError": '402 {"error":{"type":"billing_error","message":"Out of credits"}}'}
     with pytest.raises(ValueError, match="invalid Pi latch state"):
         defaults.latch_from_snapshot(snapshot, "worker", dry_run=False)
     with pytest.raises(ValueError, match="invalid Pi latch state"):
-        defaults.update_block("cursor", "quota")
+        defaults.update_block("zai", "quota")
     assert path.read_text() == json.dumps(payload) + "\n"

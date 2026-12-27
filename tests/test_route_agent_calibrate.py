@@ -147,12 +147,12 @@ class TestCalibrate(unittest.TestCase):
             ))
         for i in range(6):
             _write_job(self.root, f"good{i}", "j", self._rec(
-                agent="cursor", model="default", kind="code",
+                agent="claude", model="claude-sonnet-5-5", kind="code",
                 status="done",
             ))
         for i in range(6):
             _write_job(self.root, f"mid{i}", "j", self._rec(
-                agent="cursor", model="composer-2.5", kind="code",
+                agent="codex", model="gpt-6.1-sol", kind="code",
                 status="done",
             ))
         # Under min: ignored for suggestions
@@ -165,8 +165,8 @@ class TestCalibrate(unittest.TestCase):
             report = r.calibrate_report(state_dir=self.root, now=self.now, min_n=5)
         sug = {(s["service"], s["suggest_rank_delta"]) for s in report["suggestions"]}
         self.assertIn(("anthropic", r.CALIBRATE_SUGGEST_WORSE_DELTA), sug)
-        self.assertIn(("cursor-auto", -r.CALIBRATE_SUGGEST_BETTER_DELTA), sug)
-        self.assertIn(("cursor", -r.CALIBRATE_SUGGEST_BETTER_DELTA), sug)
+        self.assertIn(("claude", -r.CALIBRATE_SUGGEST_BETTER_DELTA), sug)
+        self.assertIn(("codex", -r.CALIBRATE_SUGGEST_BETTER_DELTA), sug)
         self.assertFalse(any(s["service"] == "opencode-go" for s in report["suggestions"]))
 
         # JSON shape stable keys
@@ -197,13 +197,13 @@ class TestCalibrate(unittest.TestCase):
         # Two peers at ~50% so anthropic's filtered 100% is clearly better.
         for i in range(6):
             _write_job(self.root, f"p1{i}", "j", self._rec(
-                agent="cursor", model="default", kind="code",
+                agent="claude", model="claude-sonnet-5-5", kind="code",
                 status="done" if i < 3 else "no-report",
                 failure="NO-REPORT: exit 1",
             ))
         for i in range(6):
             _write_job(self.root, f"p2{i}", "j", self._rec(
-                agent="cursor", model="composer-2.5", kind="code",
+                agent="codex", model="gpt-6.1-sol", kind="code",
                 status="done" if i < 3 else "no-report",
                 failure="NO-REPORT: exit 1",
             ))

@@ -4457,7 +4457,7 @@ def test_non_restrictive_requested_mode_refused_uniformly_on_cross_provider_hand
 @pytest.mark.parametrize('target', ['pi/test-model', 'cursor/composer-2.5', 'hermes/hermes-4'])
 def test_modeless_and_unsupported_target_providers_refused(setup, target):
     service, native, checkpoint = _cross_setup(setup)
-    with pytest.raises(ss.SessionError, match='supported unattended'):
+    with pytest.raises(ss.SessionError, match='supported unattended|retired provider'):
         service.handoff(checkpoint, quiesced=True, requested_provider=target)
     assert native.created == 0
 

@@ -1,9 +1,6 @@
 """Native-preferred Cursor ACP routing with Pi fallback, and pi/xai-oauth exclusion (2026-12-21)."""
 from __future__ import annotations
 
-import contextlib
-import io
-import json
 import sys
 from pathlib import Path
 from unittest import mock
@@ -54,103 +51,9 @@ def isolate(monkeypatch, tmp_path):
         r.apply_policy(previous)
 
 
-def test_native_cursor_available_picks_native_without_fallback_warning(monkeypatch):
-    rows = _provider_rows(cursor_status="available", pi_status="available")
-    monkeypatch.setattr(r, "_read_provider_rows", lambda: rows)
-
-    c_composer = r.route("mechanical", quota=_drained(cursor=95.0))
-    assert c_composer is not None
-    assert c_composer.service.name == "cursor"
-    assert c_composer.effective_agent == "cursor"
-    assert c_composer.model == "composer-2.5"
-    assert "--provider cursor/composer-2.5" in c_composer.dispatch
-    assert c_composer.fallback_warning == ""
-    assert not any("falling back to pi" in w for w in c_composer.dispatch_warnings)
-
-    c_auto = r.route("code", quota=_drained(**{"cursor-auto": 95.0}))
-    assert c_auto is not None
-    assert c_auto.service.name == "cursor-auto"
-    assert c_auto.effective_agent == "cursor"
-    assert c_auto.model == "default"
-    assert "--provider cursor/default" in c_auto.dispatch
-    assert c_auto.fallback_warning == ""
-    assert not any("falling back to pi" in w for w in c_auto.dispatch_warnings)
-
-
-def test_native_cursor_in_error_falls_back_to_pi_with_dispatch_warning(monkeypatch):
-    rows = _provider_rows(cursor_status="error", pi_status="available")
-    monkeypatch.setattr(r, "_read_provider_rows", lambda: rows)
-
-    c_composer = r.route("mechanical", quota=_drained(cursor=95.0))
-    assert c_composer is not None
-    assert c_composer.service.name == "cursor"
-    assert c_composer.effective_agent == "pi"
-    assert c_composer.model == "cursor/composer-2.5"
-    assert "--provider pi/cursor/composer-2.5" in c_composer.dispatch
-    assert "native cursor provider is unavailable (status: error)" in c_composer.fallback_warning
-    assert "falling back to pi/cursor/composer-2.5" in c_composer.fallback_warning
-    assert any("falling back to pi/cursor/composer-2.5" in w for w in c_composer.dispatch_warnings)
-
-    c_auto = r.route("code", quota=_drained(**{"cursor-auto": 95.0}))
-    assert c_auto is not None
-    assert c_auto.service.name == "cursor-auto"
-    assert c_auto.effective_agent == "pi"
-    assert c_auto.model == "cursor/auto"
-    assert "--provider pi/cursor/auto" in c_auto.dispatch
-    assert "native cursor provider is unavailable (status: error)" in c_auto.fallback_warning
-    assert any("falling back to pi/cursor/auto" in w for w in c_auto.dispatch_warnings)
-
-
-def test_plan_json_reports_native_vs_pi_fallback_and_warning(monkeypatch):
-    quota = _drained(cursor=95.0)
-    lead_id = "11111111-1111-1111-1111-111111111111"
-
-    def run_plan(cursor_status: str) -> dict:
-        r._reset_paseo_cache()
-        monkeypatch.setattr(r, "_read_provider_rows", lambda: _provider_rows(cursor_status=cursor_status))
-        monkeypatch.setattr(r, "load_snapshot", lambda **_: (quota, 10.0))
-        monkeypatch.setattr(r, "operator_disabled", lambda *_: set())
-        out = io.StringIO()
-        err = io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            rc = r.main([
-                "plan", "--kinds", "mechanical", "--json",
-                "--lead", lead_id, "--slice", "s1", "--cwd", str(REPO),
-            ])
-        assert rc == 0, err.getvalue()
-        return json.loads(out.getvalue())["slices"][0]
-
-    native_slice = run_plan("available")
-    assert native_slice["service"] == "cursor"
-    assert native_slice["agent"] == "cursor"
-    assert native_slice["model"] == "composer-2.5"
-    assert "--provider cursor/composer-2.5" in native_slice["dispatch"]
-    assert not any("falling back" in w for w in native_slice["dispatch_warnings"])
-
-    fallback_slice = run_plan("error")
-    assert fallback_slice["service"] == "cursor"
-    assert fallback_slice["agent"] == "pi"
-    assert fallback_slice["model"] == "cursor/composer-2.5"
-    assert "--provider pi/cursor/composer-2.5" in fallback_slice["dispatch"]
-    assert any(
-        "native cursor provider is unavailable (status: error)" in w
-        and "falling back to pi/cursor/composer-2.5" in w
-        for w in fallback_slice["dispatch_warnings"]
-    )
-
-
-def test_cursor_not_ready_when_both_native_and_pi_unavailable(monkeypatch):
-    rows = _provider_rows(cursor_status="error", pi_status="error")
-    monkeypatch.setattr(r, "_read_provider_rows", lambda: rows)
-
-    assert not r.service_ready(r.BY_NAME["cursor"])
-    assert r.route("mechanical", quota=_drained(cursor=95.0)) is None
-
-
 def test_pi_grok_xai_oauth_is_never_picked(monkeypatch, tmp_path):
     assert r.pi_excluded("xai-oauth/grok-4.7")
     assert r.pi_excluded("XAI-OAUTH/grok-4.7 --effort high")
-    assert "xai-oauth" in r.PI_EXCLUDED_NAMESPACES
     assert "xai-oauth" in r.NEVER_ROUTE
 
     # provider_models("pi") strips xai-oauth/* models even if Paseo/Pi list them.
@@ -180,7 +83,7 @@ def test_pi_grok_xai_oauth_is_never_picked(monkeypatch, tmp_path):
     acc.write_text('[pools.pi-grok-test]\naccepted = true\n')
     monkeypatch.setenv("PI_POOL_ACCEPTANCE", str(acc))
     block = r.candidate_block(fake_pi_grok, {"pi-grok-test": _fresh(100.0)}, None, pi_unaccepted=set())
-    assert block is not None and "excluded Pi namespace" in block and "xai-oauth" in block
+    assert block is not None and "never_route model profile" in block
     with mock.patch.object(r, "discover", return_value=[fake_pi_grok]):
         assert r.route("code", quota={"pi-grok-test": _fresh(100.0)}) is None
 
@@ -195,30 +98,21 @@ def test_pi_grok_xai_oauth_is_never_picked(monkeypatch, tmp_path):
             assert not spec.strip().lower().startswith("xai-oauth/"), (svc.name, spec)
 
 
-@pytest.mark.parametrize("cursor_status", ["available", "error"])
-def test_pi_defaults_never_picks_cursor_auto(monkeypatch, cursor_status):
-    """M1: Pi ade/auto keeps only Composer 2.5 (pi_auto_fallback=True) and never selects cursor-auto."""
-    assert r.BY_NAME["cursor"].pi_auto_fallback is True
-    assert r.BY_NAME["cursor-auto"].pi_auto_fallback is False
-    rows = _provider_rows(cursor_status=cursor_status, pi_status="available")
-    monkeypatch.setattr(r, "_read_provider_rows", lambda: rows)
+def test_planner_rejects_all_unified_pool_routes_even_with_full_quota(monkeypatch):
+    held = {"grok", "grok-bot", "xai-oauth", "cursor", "cursor-auto",
+            "cursor-grok", "cursor-cloud", "cursor-new-profile", "grok-build"}
+    monkeypatch.setattr(r, "paseo_providers", lambda: held)
+    quota = _drained(**dict.fromkeys(held, 100.0))
 
-    models_with_auto = ["cursor/auto", "cursor/composer-2.5", "zai/glm-5.3-flash"]
-    # Even with cursor-auto at 95% and Composer drained, ade/auto must never select cursor-auto.
-    auto_only_quota = _drained(**{"cursor-auto": 95.0})
-    for kind in ("code", "bulk"):
-        res = defaults.choose(kind, models_with_auto, quota=auto_only_quota, age=0)
-        assert res["service"] != "cursor-auto", (cursor_status, kind, res)
-        assert res.get("model_id") != "cursor/auto", (cursor_status, kind, res)
-
-    # With both cursor-auto (rank 14) and cursor Composer (rank 20) healthy, ade/auto picks Composer, not Auto.
-    both_quota = _drained(**{"cursor-auto": 95.0, "cursor": 90.0})
-    code_res = defaults.choose("code", models_with_auto, quota=both_quota, age=0)
-    assert code_res["service"] == "cursor"
-    assert code_res["model_id"] == "cursor/composer-2.5"
-    bulk_res = defaults.choose("bulk", models_with_auto, quota=both_quota, age=0)
-    assert bulk_res["service"] == "cursor"
-    assert bulk_res["model_id"] == "cursor/composer-2.5"
+    assert held.isdisjoint(s.name for s in r.discover(quota))
+    assert r.plan(["research", "frontier", "code"], quota=quota) == [
+        ("research", None), ("frontier", None), ("code", None),
+    ]
+    assert r.classify_frontier_consumer("grok/grok-4.7", kind="frontier") == (
+        "indeterminate", None, "grok: never_route",
+    )
+    assert r.pi_excluded("cursor/composer-2.5")
+    assert r.pi_excluded("opencode-go/grok-4.7")
 
 
 def test_pi_cursor_auto_and_default_map_to_cursor_auto_pool():

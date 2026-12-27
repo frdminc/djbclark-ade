@@ -16,14 +16,13 @@ schema_version = 1
 # OTHER pools, plus codex's everyday
 # models (never astra) while its quota is plentiful (`plenty_min`, operator 2026-10-25);
 # the copilot reserve row was removed 2026-11-06 (slim-down E9: the copilot CLI retired; Paseo's
-# Copilot provider replaces it); the grok CLI's SuperGrok pool retired 2026-11-07 (subscription
-# cancelled in favour of Cursor; grok-bot is Cursor-billed and never a slice target);
+# Copilot provider replaces it). Grok is manual-only on the unified X Subscription pool.
 # 2026-11-08: Hermes is never a worker/slice target (still true: `[routing].never_route` keeps `hermes`); repo LEADs
 # are the one exception and launch on `[lead_launch]` below (operator 2026-12-13: "we want to move all LEADs to be
 # hermes agents"). Legacy omp/OpenCode transports are archived;
-# Pi uses separately accepted Z.ai, retained Cursor, and Anthropic API profiles. API credit billing
+# Pi uses separately accepted Z.ai and Anthropic API profiles. API credit billing
 # blocks are not subscription exhaustion, and never authorize an archived fallback.
-# Current automatic pools: Claude, Codex, Cursor (vendor Auto, Pi Composer and cloud),
+# Current automatic pools: Claude, Codex,
 # Z.ai and Anthropic API (Claude Max monthly credits) through Pi, and the native Antigravity Neon/Carbon pool (`google:gemini`).
 # Other named rows preserve historical policy or reserved substrate metadata.
 # `models` is the `--model [--effort L]` suggestion per kind (the model `route_agent.py plan` hands the launcher; `acp-dispatch` is gone), ids as
@@ -110,14 +109,14 @@ default_profile = { bulk = 60, mechanical = 60 }
 # discovery must not surface them as unprofiled, dispatchable services (`antigravity` here holds the
 # provider's separate `claude_gpt` pool and unrouted Gemini models: Hydrogen, Flash, Orchestrator,
 # and retired Argon; only Neon and Carbon are routed via `antigravity-neon` and `antigravity-carbon`).
-# grok-bot is the Cursor-billed Chief of
-# Staff's pool, never a slice target. `pi` stays here to keep the bare `pi` transport / OpenAI PAYG row from
-# generic discovery (curated `agent = "pi"` services such as `cursor`, `zai`, and `anthropic` route by their own
+# The unified X Subscription Grok pool and retired Cursor routes are manual-only and excluded from
+# generic discovery (curated `agent = "pi"` services such as `zai` and `anthropic` route by their own
 # service names); `omp` keeps the retired binary name out of discovery while `anthropic` claims `pool = ["omp", "claude"]`.
 # Names the dispatch gate holds for approval ([dispatch].operator_gated) are
 # never discovered either.
 never_route = ["hermes", "clinepass", "go", "antigravity", "alibaba", "devin", "copilot", "pi", "omp", "crush", "kiro",
-               "cline", "agy", "qwen", "goose", "zcode", "muse", "aider", "venicecode", "venice", "rfab", "grok", "grok-bot", "xai-oauth"]
+               "cline", "agy", "qwen", "goose", "zcode", "muse", "aider", "venicecode", "venice", "rfab", "grok", "grok-bot", "xai-oauth",
+               "cursor", "cursor-auto", "cursor-grok", "cursor-cloud"]
 # Discovery names the provider or TUI; aiuse names the account behind it. An alias folds a provider or fork name onto
 # the curated service that already covers it, so it never becomes a second entry (Paseo's `opencode` provider is the
 # Go pool). The retired TUIs have no alias: they are `never_route` above.
@@ -193,7 +192,7 @@ min_dwell_seconds = 900
 # neither holds nor releases anything.
 max_hold_seconds = 21600
 max_age_seconds = 1500
-never_target = ["omp"]
+never_target = ["omp", "cursor", "cursor-auto", "cursor-grok", "cursor-cloud", "grok", "grok-bot", "xai-oauth"]
 
 # Calibrate report thresholds (route_agent.py calibrate; monthly AI re-rank).
 # Operator /steps 1.5, 2026-10-18: outcome field + AI re-ranking, not human.
@@ -240,15 +239,14 @@ fable_gated_efforts = ["xhigh", "max"]
 # (operator 2026-10-18; route-override did not skip this; the `--kind frontier` check left with bin/acp-dispatch, 2026-11-14, so route_agent's planner is the only gate).
 # A token with `*` is a family (`gpt-*-astra` matches gpt-6-astra and gpt-6.2-astra alike, 2026-11-21).
 frontier_models = ["gpt-*-astra", "fable", "mythos"]
-# Models that MAY take a `frontier` slice without being a `frontier_models` model (operator 2026-11-21: Neon is frontier r3; 2026-11-30: Carbon r4 added on the shared Gemini pool); the cursor-grok service's newest Grok likewise.
+# Models that MAY take a `frontier` slice without being a `frontier_models` model (operator 2026-11-21: Neon is frontier r3; 2026-11-30: Carbon r4 added on the shared Gemini pool).
 # `route_agent.py adjust` accepts them under its never-downgrade rule; unlike `frontier_models` they carry no frontier
 # estimate floor, and a Neon/Carbon judgment/code/research slice is not a frontier model; the per-wave frontier cap still counts a Neon/Carbon
 # `frontier` slice, because it is keyed on the kind and the pool, not on the model. `_slice_token_matches` matches the WHOLE
-# model-id token (ignoring separated `--effort` flags, like `is_frontier_model`: `grok-*` is grok-4.7, not grok-4.7-fast or
-# grok-3-mini); both `gemini-*-neon` / `gemini-*-carbon` (separated `--effort`, Paseo `thinkingOptionIds`) and legacy `-high` shapes are
+# model-id token (ignoring separated `--effort` flags); both `gemini-*-neon` / `gemini-*-carbon` (separated `--effort`, Paseo `thinkingOptionIds`) and legacy `-high` shapes are
 # kept so either id shape matches — legacy `*-xhigh` stays excluded, while separated-effort specs match on the
 # base model id (`gemini-*-neon`, `gemini-*-carbon`).
-frontier_slice_models = ["gemini-*-neon", "gemini-*-neon-high", "gemini-*-carbon", "gemini-*-carbon-high", "grok-*"]
+frontier_slice_models = ["gemini-*-neon", "gemini-*-neon-high", "gemini-*-carbon", "gemini-*-carbon-high"]
 # Optional hard cap per service. Empty on purpose (operator 2026-10-18: the in-flight quota reservation replaced
 # `codex = 1`). Since 2026-11-14 nothing enforces this table (`route_agent.py policy` only prints it) and nothing
 # reads `ACP_DISPATCH_INFLIGHT`: the reservation and the cap went with bin/acp-dispatch (docs/slim/log.md, Lost on purpose).
@@ -499,54 +497,45 @@ note = "Go Plus shares one monthly allowance; bulk and mechanical only, never co
 agent = "opencode"
 models = { bulk = "opencode-go/minimax-m3", mechanical = "opencode-go/gpt-6-luna --effort low" }
 
-# GrokBot (the cloud Chief of Staff) runs on its own separate Cursor pool since
-# 2026-10-18 (operator, after the $60 Cursor plan). aiuse reports it as the separate provider
-# `grok-bot` ("Grok Bot Weekly", no cli_binary): it has no [[service]] here and is never a
-# routing target ([routing].never_route). The two Cursor services below
-# are Cursor Auto and third-party routing, unchanged; do not route into the GrokBot pool.
-# Cursor reports two model sublimits of one monthly total: the Auto pool
-# (Cursor's own models) and the third-party pool. They drain at very
-# different rates (2026-10-15: auto 75% left, third-party 11% left), so
-# the Auto pool is its own routing entry; the provider row keeps the rest.
+
 [[service]]
 name = "cursor-auto"
-cli = "cursor (Auto pool)"
-good_at = { code = 14, mechanical = 4, bulk = 6, research = 12 }
-billing = "subscription"
-note = "Cursor Auto/Composer pool; monthly, use-it-or-lose-it (native cursor ACP when available; falls back to pi/cursor/auto with a warning when native cursor is unavailable)"
-burn_first = true
-pool = ["cursor", "auto"]
+retired = true # 2026-12-27, #1960
+cli = "cursor-auto"
 agent = "cursor"
-fallback_agent = "pi"
-models = { code = "default", mechanical = "default", bulk = "default", research = "default" }
-fallback_models = { code = "cursor/auto", mechanical = "cursor/auto", bulk = "cursor/auto", research = "cursor/auto" }
+good_at = {}
+billing = "subscription"
+note = "Retired Cursor Auto CLI and Pi bridge."
+pool = ["cursor", "auto"]
 
 [[service]]
 name = "cursor"
-pool_family = "third_party"
-cli = "cursor (Composer 2.5; pi fallback when native cursor is unavailable)"
-ready_probe = "cursor-or-pi"
-good_at = { code = 20, mechanical = 10, bulk = 18, research = 18 }
-billing = "subscription"
-note = "Composer 2.5 via native Paseo cursor ACP when available; falls back to pi/cursor/composer-2.5 with a dispatch warning when native cursor is unavailable"
+retired = true # 2026-12-27, #1960
+cli = "cursor"
 agent = "cursor"
-fallback_agent = "pi"
-pi_auto_fallback = true
-measured_only = true
-burn_first = true
-models = { code = "composer-2.5", mechanical = "composer-2.5", bulk = "composer-2.5", research = "composer-2.5" }
-fallback_models = { code = "cursor/composer-2.5", mechanical = "cursor/composer-2.5", bulk = "cursor/composer-2.5", research = "cursor/composer-2.5" }
+good_at = {}
+billing = "subscription"
+note = "Retired Cursor CLI and Pi bridge."
+pool_family = "third_party"
 
 [[service]]
 name = "cursor-grok"
-cli = "cursor-agent via Paseo's native cursor provider (newest Grok)"
-good_at = { frontier = 6, research = 14 }
-billing = "subscription"
-judgment_tier = true
-note = "The newest xAI Grok model on Cursor's third-party model pool (operator 2026-11-21: research lead and reviewer, skills/research 1b). Not the never-routed standalone grok CLI, and never the GrokBot Chief-of-Staff pool (grok-bot stays in never_route)."
-shares_pool = "cursor"        # the Cursor third-party pool reading (the `cursor` row), as cursor-cloud does
+retired = true # 2026-12-27, #1960
+cli = "cursor-grok"
 agent = "cursor"
-models = { frontier = "grok-*", research = "grok-*" }
+good_at = {}
+billing = "subscription"
+note = "Retired Cursor-hosted Grok research and frontier route."
+shares_pool = "cursor"
+
+[[service]]
+name = "cursor-cloud"
+retired = true # 2026-12-27, #1960
+cli = "cursor-cloud"
+good_at = {}
+billing = "subscription"
+note = "Retired from routing; bills against the unified X Subscription Grok pool and shared prepaid credits."
+shares_pool = "cursor"
 
 # Pi direct-model profile, 2026-11-08. Ranks are conservative fitness priors, not benchmark scores.
 # Flash receives 3x the Coding Plan quota of GLM-5.3; use high for substantive work rather than
@@ -563,22 +552,6 @@ access = "cli-only"
 measured_only = true
 note = "Direct Pi tool loop; fresh named Z.ai quota required; no API/subscription or other-account inference"
 models = { mechanical = "zai/glm-5.3-flash --effort low", bulk = "zai/glm-5.3-flash --effort high", research = "zai/glm-5.3-flash --effort high" }
-
-# Cursor Cloud Agents (bin/cursor-cloud, 2026-10-20; `cursor-cloud launch` directly since the acp-dispatch
-# Paseo shim, 2026-11-07, which `route_agent.py` prints as the dispatch line): the slice
-# runs in Cursor's cloud and pushes a cursor/... branch; the lead reviews and opens the PR
-# (never autoCreatePR). Billed at API price against the same Cursor pool as the third-party
-# row (aiuse reports one `cursor` provider; shares_pool copies that reading). Ranked behind
-# every local Cursor row and never frontier or judgment: eligible after local agents at the
-# same cost tier, and it is no kind's default. Model ids: `bin/cursor-cloud models`.
-[[service]]
-name = "cursor-cloud"
-cli = "cursor-cloud (Cursor Cloud Agents)"
-good_at = { code = 24, bulk = 26, mechanical = 18, research = 22 }
-billing = "subscription"
-note = "Cursor Cloud Agent: leaves the Mac, pushes a branch, lead opens the PR; API price on the Cursor pool"
-shares_pool = "cursor"
-models = { code = "claude-sonnet-5-5", bulk = "claude-haiku-5-5", mechanical = "claude-haiku-5-5", research = "claude-sonnet-5-5" }
 
 [[service]]
 name = "antigravity-neon"
@@ -1025,21 +998,6 @@ platforms = ["mac", "linux"]
 notes = "Separate hard row so doctor/apply cannot treat node-without-npm as healthy. Linux system_argv matches node (apt nodejs+npm, re-land #389); system_argv_arch = Arch/Omarchy pacman (2026-12-06)."
 
 [[install.component]]
-id = "cursor-cli"
-class = "hard"
-summary = "Cursor CLI / vendor client (agent binary)"
-source = "https://cursor.com/docs/cli/installation"
-install = "ade-user-install cursor-cli (fetches lab tarball → ~/.local/share/cursor-agent + ~/.local/bin/agent)"
-install_argv = ["{bin}/ade-user-install", "cursor-cli", "--prefix", "{prefix}"]
-update = "agent update"
-update_argv = ["agent", "update"]
-probe = "agent --version"
-probe_argv = ["agent", "--version"]
-presence = "agent"
-platforms = ["mac", "linux"]
-notes = "Official binary is agent (not cursor). Version pin is read from https://cursor.com/install; tarball fetched with urllib (no curl|bash, no shell=True). Non-dry-run needs ADE_USER_INSTALL_TRUST_VENDOR=1 (TLS-to-publisher; no forever digest — order 8). Login is a separate [[login]] check."
-
-[[install.component]]
 id = "antigravity-cli"
 class = "hard"
 summary = "Antigravity CLI (agy): the binary Paseo's built-in antigravity provider launches"
@@ -1196,7 +1154,7 @@ notes = "Optional. Linux system_argv UNKNOWN. Skill publish needs order 11."
 id = "grok-bot-setup"
 class = "optional"
 chosen = false
-summary = "Cloud Grok Bot side setup (Cursor-billed; not SuperGrok)"
+summary = "Cloud Grok Bot side setup (unified X Subscription pool)"
 install = "npm install -g --ignore-scripts grok-bot-setup"
 install_argv = ["npm", "install", "-g", "--ignore-scripts", "grok-bot-setup"]
 update = "npm update -g grok-bot-setup"
@@ -1205,7 +1163,7 @@ probe = "adapters help"
 probe_argv = ["adapters", "help"]
 presence = "adapters"
 platforms = ["mac", "linux"]
-notes = "Distinct from cancelled SuperGrok / Pi xai-oauth allowance. Full Sand host patch remains curl|bash bootstrap (no install_argv for that path)."
+notes = "Full Sand host patch remains curl|bash bootstrap (no install_argv for that path)."
 
 [[install.component]]
 id = "github-advanced-security"
@@ -1619,13 +1577,6 @@ create_url = "UNKNOWN"
 verify = "UNKNOWN"
 expiry = "unknown"
 
-[keys.CURSOR_API_KEY]
-components = ["cursor-cli"]
-create_url = "UNKNOWN"
-verify = "Authenticated GET /v1/me API-key info metadata only; not inference entitlement, usage or quota"
-verify_argv = ["{bin}/ade-install", "verify-key", "cursor"]
-expiry = "unknown"
-
 [keys.EXA_API_KEY]
 components = []
 create_url = "https://dashboard.exa.ai"
@@ -1673,12 +1624,6 @@ id = "codex"
 summary = "Codex vendor login for monthly plan"
 command = "codex login"
 notes = "Monthly-plan login; distinct from OPENAI_API_KEY. Confirm subcommand if Codex CLI renames it."
-
-[[install.login]]
-id = "cursor"
-summary = "Cursor Agent CLI account login"
-command = "agent login"
-notes = "Official binary is agent; confirm subcommand if Cursor CLI renames it."
 
 [[install.login]]
 id = "antigravity"

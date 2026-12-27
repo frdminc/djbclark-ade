@@ -166,7 +166,7 @@ class TestOpencodeGoTakesNoCode(RestorableTransportPolicyCase):
 class TestWasteBurning(RestorableTransportPolicyCase):
     def test_bulk_goes_to_idle_capacity(self):
         c = r.route("bulk", quota=IDLE)
-        self.assertIn(c.service.name, {"cursor-auto", "opencode-go"})
+        self.assertEqual(c.service.name, "opencode-go")
         self.assertGreater(c.remaining, 90)
 
     def test_mechanical_prefers_the_free_tier(self):
@@ -223,7 +223,7 @@ class TestDiscovery(unittest.TestCase):
 
     def test_discovery_includes_curated_services(self):
         names = {s.name for s in r.discover(IDLE)}
-        for curated in ("claude", "codex", "cursor-auto", "anthropic"):
+        for curated in ("claude", "codex", "anthropic"):
             self.assertIn(curated, names)
         self.assertNotIn("omp", names)
 
@@ -423,19 +423,19 @@ class TestDiscoverySources(unittest.TestCase):
                 "cursor/composer-2.5",                       # live extension namespace: Paseo's list stands
                 "antigravity/gemini-3.8-flash", "antigravity/gemini-4-argon"])
 
-    def test_pi_models_never_include_antigravity(self):
+    def test_pi_models_exclude_antigravity_and_retired_cursor(self):
         """Operator 2026-11-21: Pi reaches Antigravity only through pre-paid API money; antigravity work goes through
         Paseo's native `antigravity` provider. The Pi catalog the router reads has no antigravity/* id, whoever lists it."""
         with fake_paseo(FAKE_PASEO_MODELS=self.pi_paseo_list(), FAKE_PI_LIST=self.PI_TABLE) as state:
             (state / "models-store.json").write_text(json.dumps({"antigravity": {"models": []}}))
             r._reset_paseo_cache()
-            self.assertEqual(r.provider_models("pi"), ["cursor/composer-2.5"])
+            self.assertEqual(r.provider_models("pi"), [])
         with fake_paseo(FAKE_PASEO_MODELS=self.pi_paseo_list()):
             r._reset_paseo_cache()
-            self.assertEqual(r.provider_models("pi"), ["cursor/composer-2.5"])
+            self.assertEqual(r.provider_models("pi"), [])
         with fake_paseo(FAKE_PI_LIST=self.PI_TABLE, ROUTE_AGENT_PASEO_BIN="/nonexistent/paseo"):
             r._reset_paseo_cache()
-            self.assertEqual(r.provider_models("pi"), ["cursor/composer-1"])
+            self.assertEqual(r.provider_models("pi"), [])
         # no Pi routing row names an antigravity model, and the native provider's own rows are the antigravity pools
         for svc in r.SERVICES:
             if svc.acp_agent == "pi":
@@ -546,7 +546,7 @@ class TestDispatchUnattendedModes(unittest.TestCase):
             ("codex", "gpt-6.1-sol --effort high", "full-access"),
             ("antigravity-neon", "gemini-4-neon --effort high", "full-access"),
             ("zai", "zai/glm-5.3-flash --effort high", None),
-            ("cursor-auto", "default", None),
+
         ):
             with self.subTest(service=service):
                 argv = shlex.split(r.Choice(r.BY_NAME[service], 80, 1,
@@ -719,22 +719,22 @@ class TestQuotaFamilyIsolation(unittest.TestCase):
 class TestPlanWave(unittest.TestCase):
     """`plan` spreads one wave over pools and re-plans from live headroom."""
 
-    Q: ClassVar[dict[str, Any]] = {**IDLE, "cursor-auto": {"remaining": 90.0}}
+    Q: ClassVar[dict[str, Any]] = {**IDLE, "antigravity-neon": {"remaining": 90.0}}
 
     def test_replan_follows_a_pool_that_just_drained(self):
         before = r.plan(["code"], quota=self.Q)[0][1].service.name
-        after = r.plan(["code"], quota={**self.Q, "cursor-auto": {"remaining": 4.0}})[0][1].service.name
-        self.assertEqual(before, "cursor-auto")
-        self.assertNotEqual(after, "cursor-auto")
+        after = r.plan(["code"], quota={**self.Q, "codex": {"remaining": 4.0}})[0][1].service.name
+        self.assertEqual(before, "codex")
+        self.assertEqual(after, "antigravity-neon")
 
     def test_exclude_skips_a_service_that_just_failed(self):
-        c = r.plan(["code"], quota=self.Q, exclude={"cursor-auto"})[0][1]
-        self.assertNotEqual(c.service.name, "cursor-auto")
+        c = r.plan(["code"], quota=self.Q, exclude={"antigravity-neon"})[0][1]
+        self.assertNotEqual(c.service.name, "antigravity-neon")
 
     def test_plan_applies_default_fifteen_percent_headroom(self):
-        q = {**self.Q, "cursor-auto": {"remaining": 14.0}}
+        q = {**self.Q, "antigravity-neon": {"remaining": 14.0}}
         c = r.plan(["code"], quota=q)[0][1]
-        self.assertNotEqual(c.service.name, "cursor-auto")
+        self.assertNotEqual(c.service.name, "antigravity-neon")
 
     def test_plan_skips_note_exhausted_pool(self):
         q = {**self.Q, "codex": {"remaining": 0.0}}
@@ -744,7 +744,7 @@ class TestPlanWave(unittest.TestCase):
 
     @mock.patch.dict(os.environ, {"ROUTE_AGENT_OMP_READY": "0"})   # omp-ready: TestOmpReadyRoster
     def test_no_room_comes_back_as_none_not_an_error(self):
-        drained = {k: {"remaining": 1.0} for k in {*IDLE, "cursor-auto"}}
+        drained = {k: {"remaining": 1.0} for k in {*IDLE, "antigravity-neon"}}
         rows = r.plan(["code"], quota=drained)
         self.assertIsNone(rows[0][1])
 
@@ -841,15 +841,13 @@ class TestExhaustedAndStaleReadings(unittest.TestCase):
 
     def test_old_reading_does_not_get_burn_first_bonus(self):
         """When headroom is None (unmeasured), burn_first bonus is not applied."""
-        # claude has 30% headroom, cursor-auto is unmeasured (None)
-        q = {**IDLE, "cursor-auto": {"remaining": None}, "claude": {"remaining": 30.0}}
-        # Unmeasured: rank 14 + unmeasured pressure 5 and no bonus. Measured at
-        # 90%: rank 14 + 0.25 - BURN_FIRST_BONUS. The gap must show the bonus.
-        unmeasured = r.route("code", quota=q)
-        measured = r.route("code", quota={**q, "cursor-auto": {"remaining": 90.0}})
-        self.assertEqual(measured.service.name, "cursor-auto")
-        if unmeasured.service.name == "cursor-auto":
-            self.assertGreaterEqual(unmeasured.score - measured.score, r.BURN_FIRST_BONUS)
+        neon = replace(r.BY_NAME["antigravity-neon"], pool=None, burn_first=True)
+        with mock.patch.object(r, "discover", return_value=[neon]):
+            stale = r.route("code", quota={neon.name: {"remaining": None}})
+            fresh = r.route("code", quota={neon.name: {"remaining": 90.0, "age_s": 0}})
+        self.assertEqual(stale.service.name, neon.name)
+        self.assertEqual(fresh.service.name, neon.name)
+        self.assertGreaterEqual(stale.score - fresh.score, r.BURN_FIRST_BONUS)
 
     def test_exhausted_state_on_old_reading_still_counts_as_zero(self):
         """An override on an older account reading still registers as 0.0 remaining (exhausted)."""
@@ -881,10 +879,10 @@ class TestRoutingPolicy2026_10_15(unittest.TestCase):
             c = r.route(kind, quota=q)
             self.assertNotEqual(c.service.name if c else None, "hermes")
 
-    def test_the_grok_cli_is_retired_and_grok_bot_is_never_a_target(self):
-        """2026-11-07: the SuperGrok subscription was cancelled; grok-bot (Cursor-billed) stays but takes no slices."""
+    def test_manual_grok_and_retired_cursor_are_never_targets(self):
+        """Native Grok remains visible to accounting and excluded from automatic dispatch."""
         self.assertNotIn("grok", r.BY_NAME)
-        self.assertIsNone(r.map_agent_to_provider("grok", "grok-4.7"))
+        self.assertEqual(r.map_agent_to_provider("grok", "grok-4.7"), ("grok", None))
         q = {**{name: {"remaining": 0.0} for name in IDLE}, "grok": {"remaining": 100.0}, "grok-bot": {"remaining": 100.0}}
         names = {s.name for s in r.discover(q)}
         self.assertFalse({"grok", "grok-bot"} & names)
@@ -893,7 +891,7 @@ class TestRoutingPolicy2026_10_15(unittest.TestCase):
             self.assertNotIn(c.service.name if c else None, ("grok", "grok-bot"), kind)
 
     def test_everyday_code_avoids_the_frontier_pools_when_others_have_room(self):
-        q = {**IDLE, "cursor-auto": {"remaining": 75.0}}
+        q = {**IDLE, "antigravity-neon": {"remaining": 96.0}, "codex": {"remaining": 70.0}}
         c = r.route("code", quota=q)
         self.assertNotIn(c.service.name, {"claude", "codex"})
 
@@ -1011,12 +1009,12 @@ class TestFrontierConservative2026_10_18(unittest.TestCase):
         self.assertEqual(gate["frontier1_min_left"], 15.0)
 
     def test_dispatch_line_uses_the_acp_agent_name(self):
-        svc = r.BY_NAME["cursor-auto"]            # the aiuse name is cursor-auto, the Paseo provider is cursor
-        c = r.Choice(svc, 90.0, 1.0, model="default", kind="code")
+        svc = r.BY_NAME["antigravity-neon"]  # service name differs from the native provider
+        c = r.Choice(svc, 90.0, 1.0, model="gemini-4-neon", kind="code")
         self.assertEqual(c.dispatch,
-                         "paseo run --provider cursor/default --label ade.kind=code --no-wait")
+                         "paseo run --provider antigravity/gemini-4-neon --mode full-access --label ade.kind=code --no-wait")
         argv = shlex.split(r.Choice(svc, 90.0, 1.0, model=r"vendor\model", kind="code").dispatch)
-        self.assertEqual(argv[3], r"cursor/vendor\model")
+        self.assertEqual(argv[3], r"antigravity/vendor\model")
 
     def test_plan_json_carries_model_and_dispatch(self):
         rows = r.plan(["judgment", "bulk"], quota=IDLE)
@@ -1048,7 +1046,7 @@ class TestFableSublimitAndCursorSplit(unittest.TestCase):
         self.assertEqual(q["claude"]["sublimits"], {"fable": 0.0})
         self.assertIsNone(r.route("frontier", quota={**q, "codex": {"remaining": 0.0}}))     # waits for Fable, never Opus
 
-    def test_cursor_auto_pool_is_split_from_the_tight_third_party_pool(self):
+    def test_historical_cursor_quota_parse_does_not_authorize_routing(self):
         q = self.load([{"provider": "cursor", "windows": [
             {"label": "total", "pool_family": "total", "remaining_percent": 73.9,
              "headroom_percent": 73.9, "state": "ok"},
@@ -1061,9 +1059,7 @@ class TestFableSublimitAndCursorSplit(unittest.TestCase):
         self.assertEqual(q["cursor-auto"]["remaining"], 73.9)
         self.assertEqual(q["cursor"]["remaining"], 11.2)
         c = r.route("code", quota=q)
-        self.assertEqual(c.service.name, "cursor-auto")
-        self.assertEqual(c.dispatch,
-                         "paseo run --provider cursor/default --label ade.kind=code --no-wait")
+        self.assertNotIn(c.service.name if c else None, {"cursor", "cursor-auto"})
 
 
 class TestRoutingPolicyToml(unittest.TestCase):
@@ -1548,7 +1544,7 @@ class TestQualityBand(unittest.TestCase):
         far = [s.name for s in services
                if s.eligible("code", any_headroom=True) and s.rank_for("code") - best.rank_for("code") > gap]
         self.assertTrue(far, "fixture should include pools outside the band")
-        q = dict(self.CASE, cursor={"remaining": 50.0, "age_s": 0})
+        q = {**self.CASE, "antigravity-neon": {"remaining": 50.0, "age_s": 0}}
         c = r.route("code", quota=q)
         self.assertIsNotNone(c)
         self.assertNotIn(c.service.name, far)
@@ -1607,7 +1603,7 @@ class TestLastResortKinds(unittest.TestCase):
     """`fallback_kinds`: a pool that may take a kind only when nothing else can (r5 A6).
 
     A weak rank cannot express this, because the winner is rank + headroom pressure + pace
-    penalty: claude bulk 32 lost nothing to cursor-cloud bulk 26 at 20% headroom (26 + 8 = 34).
+    penalty when a routine pool has a weaker raw score than the last resort.
     """
 
     def drained(self, **over):
@@ -1621,11 +1617,13 @@ class TestLastResortKinds(unittest.TestCase):
             self.assertNotIn(kind, claude.fallback_kinds)
 
     def test_a_penalised_but_usable_pool_still_beats_the_last_resort(self):
-        # cursor-cloud bulk 26 at 20% headroom scores 26 + 8 = 34; claude bulk 32 scores 32.
-        # Rank alone hands it to claude; the structural rule must not.
-        q = self.drained(**{"claude": {"remaining": 100.0, "age_s": 1}, "cursor-cloud": {"remaining": 20.0}})
-        self.assertNotEqual(r.route("bulk", quota=q).service.name, "claude")
-        self.assertNotEqual(r.route("mechanical", quota=q).service.name, "claude")
+        q = self.drained(claude={"remaining": 100.0}, codex={"remaining": 30.0})
+        claude = r.BY_NAME["claude"]
+        codex = replace(r.BY_NAME["codex"], good_at={kind: claude.rank_for(kind)
+                        for kind in ("bulk", "mechanical")})
+        with mock.patch.object(r, "discover", return_value=[claude, codex]):
+            for kind in ("bulk", "mechanical"):
+                self.assertEqual(r.route(kind, quota=q).service.name, "codex")
 
     def test_the_last_resort_still_takes_the_slice_when_nothing_else_can(self):
         q = self.drained(claude={"remaining": 90.0, "age_s": 1})
@@ -1734,14 +1732,12 @@ class TestCodexEverydayKinds(unittest.TestCase):
         self.assertEqual((c.service.name, c.model), ("codex", "gpt-6-luna --effort low"))
 
     def test_codex_competes_on_rank_it_is_not_forced_first(self):
-        q = {**IDLE, "codex": {"remaining": 100.0}}
-        for kind in self.SUBSCRIPTION:          # free and idle pools stay first, not the paid luna pool
-            c = r.route(kind, quota=q)
-            self.assertNotEqual(c.service.name, "codex", kind)
-        better = self.drained(codex={"remaining": 100.0}, **{"cursor-auto": {"remaining": 90.0}})
-        self.assertEqual(r.route("code", quota=better).service.name, "cursor-auto")
-        only = self.drained(codex={"remaining": 100.0}, cursor={"remaining": 90.0})
-        self.assertEqual(r.route("code", quota=only).service.name, "codex")   # r13 beats cursor r20
+        q = self.drained(codex={"remaining": 80.0}, zai={"remaining": 100.0, "age_s": 0})
+        with mock.patch.object(r, "paseo_providers", return_value={"pi", "codex"}):
+            for kind in self.SUBSCRIPTION:
+                self.assertEqual(r.route(kind, quota=q).service.name, "zai")
+        q["antigravity-neon"] = {"remaining": 100.0}
+        self.assertEqual(r.route("code", quota=q).service.name, "antigravity-neon")
 
     def test_everyday_wave_stops_at_the_subscription_floor(self):
         quota = self.drained(codex={"remaining": 39.0, "windows": {"5h": 39.0}})
@@ -3414,9 +3410,7 @@ class TestAntigravityNeonAndCarbonFrontierSlices(unittest.TestCase):
         # while per-service exclude keeps sibling/parent slots routable.
         q_with_grok = {**q, "cursor-grok": {"remaining": 60.0}}
         for excluded in ("antigravity-neon", "antigravity-carbon"):
-            picked = r.route("frontier", quota=q_with_grok, exclude_pools={excluded})
-            self.assertIsNotNone(picked)
-            self.assertEqual(picked.service.name, "cursor-grok")
+            self.assertIsNone(r.route("frontier", quota=q_with_grok, exclude_pools={excluded}))
         q_no_grok = {**q, "cursor": {"remaining": 0.0}, "cursor-grok": {"remaining": 0.0}}
         for excluded in ("antigravity-neon", "antigravity-carbon"):
             self.assertIsNone(r.route("frontier", quota=q_no_grok, exclude_pools={excluded}))
@@ -3431,7 +3425,7 @@ class TestAntigravityNeonAndCarbonFrontierSlices(unittest.TestCase):
         self.assertEqual(r.shared_pool_peers({"cursor-cloud"}), {"cursor", "cursor-cloud", "cursor-grok"})
         q_cursor = {**IDLE, "codex": {"remaining": 0.0}, "claude": {"remaining": 0.0},
                     "cursor": {"remaining": 80.0}, "cursor-grok": {"remaining": 80.0}, "cursor-cloud": {"remaining": 80.0}}
-        self.assertEqual(r.plan(["frontier"], quota=q_cursor, exclude={"cursor-cloud"})[0][1].service.name, "cursor-grok")
+        self.assertEqual(r.plan(["frontier"], quota=q_cursor, exclude={"cursor-cloud"}), [("frontier", None)])
         with fake_paseo(), \
                 mock.patch.object(r, "load_snapshot", return_value=(q_no_grok, 5.0)), \
                 mock.patch.object(r, "operator_disabled", return_value=set()):
@@ -3490,8 +3484,6 @@ class TestAntigravityNeonAndCarbonFrontierSlices(unittest.TestCase):
         def fake_rows(svc, kind, info=None):
             if svc.name == "antigravity-neon":
                 return list(neon_rows)
-            if svc.name == "cursor":
-                return [{"measured_usage_pct": 25.0}] * 3
             if svc.name == "antigravity-carbon":
                 return list(carbon_rows)
             return []
@@ -3499,10 +3491,6 @@ class TestAntigravityNeonAndCarbonFrontierSlices(unittest.TestCase):
             self.assertFalse(r.pool_fits(r.BY_NAME["antigravity-neon"], "frontier", q["antigravity-neon"]))
             self.assertFalse(r.pool_fits(r.BY_NAME["antigravity-carbon"], "frontier", q["antigravity-carbon"]))
             self.assertIsNone(r.route("frontier", quota=q))
-            # Same-adapter shares_pool peer (cursor-grok on native cursor) inherits cursor's measured history;
-            # cross-adapter shares_pool peer (cursor-cloud) does not.
-            self.assertFalse(r.pool_fits(r.BY_NAME["cursor-grok"], "research", {"remaining": 20.0}))
-            self.assertTrue(r.pool_fits(r.BY_NAME["cursor-cloud"], "research", {"remaining": 20.0}))
             carbon_rows.extend([{"measured_usage_pct": 18.0}] * 3)
             self.assertTrue(r.pool_fits(r.BY_NAME["antigravity-carbon"], "frontier", q["antigravity-carbon"]))
             carbon_rows[:] = [{"measured_usage_pct": 30.0}] * 3

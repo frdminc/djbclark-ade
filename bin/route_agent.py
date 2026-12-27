@@ -80,8 +80,7 @@ preferences, because they encode consequences a score cannot see:
 - Fable is a sublimit (at most 50%) of the SAME Claude weekly window, not a
   separate allowance: a Fable run bills the shared window too;
 - there is no reserve pool now (copilot, the one reserve with a hard floor, retired from the router
-  2026-11-06: Paseo's Copilot provider replaces the CLI; the grok CLI's SuperGrok pool, a reserve until
-  2026-10-18, retired 2026-11-07; grok-bot is Cursor-billed and never a slice target);
+  2026-11-06: Paseo's Copilot provider replaces the CLI; the unified Grok subscription is manual-only);
 - hermes is never a delegation target (gated, never discovered as a routable
   service here); omp is an ordinary tier since 2026-10-19 (operator): its Claude
   API credits are an expiring grant, first for `api-only` work (rank 1) and otherwise for `code`/`bulk` slices, so they are spent
@@ -233,12 +232,11 @@ class Service:
     # Ids as `paseo provider models <agent> --json` lists them (`route_agent.py services --check-models`).
     models: dict[str, str] = field(default_factory=dict)
     # Optional fallback Paseo provider + per-kind models used only when the primary native provider
-    # (`agent`) is not available in `paseo provider ls` and `fallback_agent` is available (2026-12-21:
-    # Cursor prefers native `cursor/*` and falls back to `pi/cursor/*` with a dispatch warning).
+    # (`agent`) is not available in `paseo provider ls` and `fallback_agent` is available.
     fallback_agent: str = ""
     fallback_models: dict[str, str] = field(default_factory=dict)
     # Explicit opt-in for Pi `ade/auto` (`bin/pi_defaults.py`) to select this service via its
-    # `fallback_agent = "pi"` path (keeps `cursor-auto` out of `ade/auto` while `cursor` Composer 2.5 stays eligible).
+    # `fallback_agent = "pi"` path.
     pi_auto_fallback: bool = False
     # A reserve pool's hard floor: never route to it with less than this much
     # of its binding window left, whatever `min_headroom` says (none now;
@@ -1150,9 +1148,19 @@ def is_hermes_lead_provider(name: str) -> bool:
     return provider == "hermes" or provider.startswith("hermes-")
 
 
+def _held_provider(name: str) -> bool:
+    """Block retired Cursor and manual Grok providers, including discovered profiles."""
+    name = name.strip().lower().partition("/")[0]
+    return name.startswith(("cursor", "grok-", "grok_", "xai-oauth-")) or name in {"grok", "xai-oauth"}
+
+
+def _held_model(model: str) -> bool:
+    return any(_held_provider(part) for part in model.partition(" ")[0].split("/"))
+
+
 def is_never_routed(name: str) -> bool:
     """Whether automatic routing excludes the service in every repository."""
-    return (is_hermes_lead_provider(name) or is_task_profile(name) or name in OPERATOR_GATED
+    return (_held_provider(name) or is_hermes_lead_provider(name) or is_task_profile(name) or name in OPERATOR_GATED
             or (name in NEVER_ROUTE and name not in REPO_SCOPED))
 
 
@@ -1173,6 +1181,8 @@ def candidate_block(svc: Service, quota: dict[str, Any] | None, scope_repo: str 
     - a Pi service the operator has not accepted in `config/pi-pool-acceptance.toml` (docs/pi-defaults.md B4).
 
     `scope_repo` is the repository of the slice's --cwd (`repo_of`), never read from a slice name."""
+    if _held_provider(svc.name) or _held_provider(svc.acp_agent):
+        return f"{svc.name}: never_route"
     if is_task_profile(svc.name) or is_task_profile(svc.acp_agent):
         return f"{svc.name}: per-task MCP provider profile"
     if is_hermes_lead_provider(svc.name) or is_hermes_lead_provider(svc.acp_agent):
@@ -1202,12 +1212,16 @@ def candidate_block(svc: Service, quota: dict[str, Any] | None, scope_repo: str 
         if reason := _named_claude_block(svc, (quota or {}).get(svc.name) or {}):
             return reason
     eff_agent, eff_models, _ = effective_transport(svc, prefer_fallback=prefer_fallback)
+    if _held_provider(eff_agent):
+        return f"{svc.name}: never_route"
+    try:
+        model_ids = {token for spec in eff_models.values() for token in shlex.split(spec)[:1]}
+    except ValueError:
+        return f"{svc.name}: malformed model profile"
+    if any(_held_model(token) for token in model_ids):
+        return f"{svc.name}: never_route model profile"
     if eff_agent == "pi":
-        try:
-            namespaces = {token.partition("/")[0].lower()
-                          for spec in eff_models.values() for token in shlex.split(spec)[:1]}
-        except ValueError:
-            return f"{svc.name}: malformed Pi model profile"
+        namespaces = {token.partition("/")[0].lower() for token in model_ids}
         if namespaces & OPERATOR_GATED:
             return f"{svc.name}: operator-gated Pi model profile (manual only)"
         excluded_ns = namespaces & set(PI_EXCLUDED_NAMESPACES)
@@ -2297,14 +2311,14 @@ def _pi_models(paseo_ids: list[str] | None) -> list[str] | None:
             + [m for m in pi_ids if m.partition("/")[0] in refreshed])
 
 
-# operator 2026-11-21: no antigravity/* model through Pi; operator 2026-12-21: no xai-oauth/* (pi Grok) through Pi; use native Paseo providers
-PI_EXCLUDED_NAMESPACES = ("antigravity", "xai-oauth")
+# Antigravity uses the native adapter. Grok and Cursor are excluded from all automatic routes.
+PI_EXCLUDED_NAMESPACES = ("antigravity",)
 
 
 def pi_excluded(model: str) -> bool:
     """Does `model` (`<namespace>/<id> ...`) sit in a namespace Pi must not route? Case-insensitive on the namespace."""
     namespace = model.partition("/")[0].lower()
-    return namespace in PI_EXCLUDED_NAMESPACES or namespace in OPERATOR_GATED
+    return _held_model(model) or namespace in PI_EXCLUDED_NAMESPACES or namespace in OPERATOR_GATED
 
 
 def _routable_pi_models(ids: list[str] | None) -> list[str] | None:
@@ -3351,8 +3365,7 @@ def omp_anthropic_ready() -> bool:
 
 
 READY_PROBES = {"omp-anthropic": omp_anthropic_ready,
-                "pi": lambda: "pi" in paseo_providers(),
-                "cursor-or-pi": lambda: bool({"cursor", "pi"} & paseo_providers())}
+                "pi": lambda: "pi" in paseo_providers()}
 
 
 def service_ready(svc: Service) -> bool:
@@ -3770,9 +3783,9 @@ def classify_frontier_consumer(
         return "frontier", stem, None
 
     svc_name: str | None = None
-    if root_prov == "cursor" and _slice_token_matches("grok-*", effective_model) and "cursor-grok" in BY_NAME:
-        svc_name = "cursor-grok"
-    elif root_prov == "antigravity" and not effective_model and is_frontier_kind and "antigravity-neon" in BY_NAME:
+    if _held_provider(root_prov):
+        return "indeterminate", None, f"{root_prov}: never_route"
+    if root_prov == "antigravity" and not effective_model and is_frontier_kind and "antigravity-neon" in BY_NAME:
         svc_name = "antigravity-neon"
     else:
         mapped = dispatch_service_name(root_prov, effective_model)
@@ -4035,7 +4048,7 @@ class Choice:
     fleet_defer: str = ""           # set by fleet placement when every host is over its load ceiling: why the launch must wait
 
     fleet_host_warning: str = ""
-    dispatch_agent: str = ""        # effective Paseo provider when falling back from service.acp_agent (e.g. cursor -> pi)
+    dispatch_agent: str = ""        # effective Paseo provider when falling back from service.acp_agent (when configured)
     fallback_warning: str = ""      # warning emitted when native provider is unavailable and fallback_agent is used
 
     @property
@@ -4551,7 +4564,7 @@ def is_frontier_slice_model(model: str | None) -> bool:
 
 
 def _frontier_slice_only(svc: Service, kind: str) -> bool:
-    """Is `svc` a pool that takes a `frontier` slice only as a slice model (`frontier_slice_models`: Neon, Carbon, cursor-grok), not as a
+    """Is `svc` a pool that takes a `frontier` slice only as a slice model (`frontier_slice_models`: Neon, Carbon), not as a
     `frontier_models` model (Astra, Fable)? Only for kind `frontier`. `route` keeps such a pool behind every frontier_models
     pool with room, whatever the pressure, burn bonus or pace penalty says (adversary PR 899 MED-1 rounds 1 and 2, 2026-11-21: the
     3-point pace penalty on a hot Astra pool, or the 4-point burn bonus, otherwise carried the hardest slice to an r3/r4/r6 pool)."""
@@ -4562,15 +4575,15 @@ def _frontier_slice_only(svc: Service, kind: str) -> bool:
 
 
 def _frontier_tail(svc: Service, kind: str) -> bool:
-    """Is `svc` in the tail of the `frontier` order: a slice-only pool (`_frontier_slice_only`: Neon, Carbon, cursor-grok) or a
+    """Is `svc` in the tail of the `frontier` order: a slice-only pool (`_frontier_slice_only`: Neon, Carbon) or a
     `fallback_after` pool? `route` sorts the tail behind every other frontier pool that has room and orders it by static rank,
-    not pressure: Neon (r3), antigravity-carbon (r4), cursor-grok (r6) (2026-11-30: Neon and Carbon only in Antigravity Gemini)."""
+    not pressure: Neon (r3), antigravity-carbon (r4) (2026-11-30: Neon and Carbon only in Antigravity Gemini)."""
     return kind == "frontier" and (_frontier_slice_only(svc, kind) or bool(svc.fallback_after))
 
 
 def _slice_token_matches(tok: str, model: str | None) -> bool:
     """Does the id in `model` (its first word; the effort flag is not part of the id) BE the whole slice-model `tok`, a literal
-    or a family? Unlike `_token_matches` it is anchored: `grok-*` is `grok-4.7`, not `grok-4.7-fast`, `grok-3-mini` or `cursor/grok-4`
+    or a family? Unlike `_token_matches` it is anchored and matches the whole model id
     (adversary PR 899 LOW-2, 2026-11-21). An unresolved family string is its own glob text and matches itself."""
     words = (model or "").lower().split()
     tok = tok.lower()
@@ -4993,9 +5006,7 @@ def route(kind: str, *, quota: dict[str, Any] | None = None,
             missing_profile = True
             skipped.append(f"{svc.name}: no model profile for {kind}")
             continue
-        ready_target = (replace(svc, ready_probe="pi")
-                        if prefer_fallback and eff_agent == "pi" and svc.ready_probe == "cursor-or-pi" else svc)
-        if kind != "api-only" and not service_ready(ready_target):
+        if kind != "api-only" and not service_ready(svc):
             continue                       # e.g. omp without a working Anthropic login
         if kind == "frontier" and frontier_floor_gates(svc, quota.get(svc.name) or {}):
             continue                       # Fable short: wait for its window, never hand a frontier slice to Opus (operator 2026-11-13)
@@ -5030,7 +5041,7 @@ def route(kind: str, *, quota: dict[str, Any] | None = None,
         if svc.name in capped:
             tags.append(f"keeper-reserve low-bid cap: {KEEPER_RESERVE.min_headroom:g}% floor, "
                         f"{svc.models[kind].split()[0]}")
-        # A frontier slice is not spent to burn idle quota on a pool outside `frontier_models` (Neon r3, Carbon r4, cursor-grok r6): the
+        # A frontier slice is not spent to burn idle quota on a pool outside `frontier_models` (Neon r3, Carbon r4): the
         # bonus (4.0) would lift it above the Astra/Fable tier the policy calls frontier (adversary PR 899 MED-1, 2026-11-21)
         burn_bonus_ok = not _frontier_slice_only(svc, kind)
         waste = expected_waste(remaining, info.get("pace_ratio"),
@@ -5090,7 +5101,7 @@ def route(kind: str, *, quota: dict[str, Any] | None = None,
     scored.sort(key=lambda t: (any(n in candidates for n in t[1].fallback_after),
                                kind in t[1].fallback_kinds,   # last-resort kinds sort last, whatever the score
                                position.get(t[1].name, len(position)),
-                               _frontier_tail(t[1], kind),   # frontier: Neon, Carbon and cursor-grok sort behind every other frontier_models pool that has room
+                               _frontier_tail(t[1], kind),   # frontier: Neon and Carbon sort behind every other frontier_models pool that has room
                                t[1].rank_for(kind) if _frontier_tail(t[1], kind) else 0.0,   # the tail is ordered by static rank, not by pressure
                                t[0], t[1].name))
     best_score, best, remaining, tags = scored[0]
@@ -5619,6 +5630,7 @@ _AGENT_PROVIDER_MAP: dict[str, tuple[str, str | None]] = {
     "codex": ("codex", None),
     "cursor": ("cursor", None),
     "cursor-cloud": ("cursor-cloud", None),
+    "grok": ("grok", None),
     "opencode": ("opencode-go", None),
     "omp": ("omp", None),
 }
@@ -7049,7 +7061,7 @@ def main(argv: list[str] | None = None) -> int:
                 scope = REPO_SCOPED[name]
                 flag += (f"  [repo-scoped: {', '.join(sorted(scope.repos))} only"
                          + (f", >= {scope.min_headroom:g}% left" if scope.min_headroom else "") + "]")
-            elif name in NEVER_ROUTE:
+            elif is_never_routed(name):
                 flag += "  [never_route]"
             rem = info.get("remaining")
             pace = info.get("pace_ratio")

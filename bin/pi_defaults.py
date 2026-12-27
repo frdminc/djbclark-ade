@@ -42,8 +42,7 @@ def choose(kind: str, models: list[str], *, native_tools: bool = False,
         model = spec[0] if spec else ""
         if svc.name in router.PI_ACCOUNT_POOLS and model:
             continue  # the router checks each account-qualified model against the catalog
-        if (model not in available or router.pi_excluded(model)
-                or (native_tools and model.startswith("cursor/"))):
+        if model not in available or router.pi_excluded(model):
             skip.add(svc.name)
     picked = router.route(kind, quota=quota, exclude=skip, repo=repo, scope_repo=scope_repo, role=role,
                           pi_models=available, prefer_fallback=True)
@@ -435,7 +434,7 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--kind", default="code", choices=router.KINDS)
     p.add_argument("--native-tools", action="store_true",
-                   help="require the direct Pi tool loop; exclude vendor-CLI bridges")
+                   help="compatibility flag; all automatic routes use direct Pi tools")
     p.add_argument("--exclude-service", action="append", default=[])
     p.add_argument("--models-json", metavar="FILE",
                    help="available physical model IDs as a JSON array; - reads stdin")
