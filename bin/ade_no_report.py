@@ -25,6 +25,7 @@ import math
 import os
 import re
 import selectors
+import signal
 import stat
 import subprocess
 import sys
@@ -40,6 +41,11 @@ from typing import Any
 _BIN_DIR = str(Path(__file__).resolve().parent)
 if _BIN_DIR not in sys.path:
     sys.path.insert(0, _BIN_DIR)
+_LIB_DIR = str(Path(__file__).resolve().parents[1] / "lib")
+if _LIB_DIR not in sys.path:
+    sys.path.insert(0, _LIB_DIR)
+
+from ade_diag_redact import sanitize_diagnostic as _shared_sanitize_diagnostic  # noqa: E402
 
 SCHEMA = 1
 MAX_RECEIPT_BYTES = 64 * 1024
@@ -77,203 +83,7 @@ _O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 _O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 _UNSAFE_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs"})
-_REDACTED = "[REDACTED]"
-_CLI_TRAIL_CHARS = frozenset(",;.)]\"'")
-
-_SECRET_KV_KEYS = (
-    r"aws_secret_access_key|aws_session_token|awsaccesskeyid|"
-    r"ovh[-_]?consumer[-_]?key|ovh[-_]?cons[-_]?key|ovh[-_]?consumer|"
-    r"ovh[-_]?application[-_]?key|ovh[-_]?app[-_]?key|"
-    r"ovh[-_]?application[-_]?secret|ovh[-_]?app[-_]?secret|"
-    r"x[-_]ovh[-_]consumer|x[-_]ovh[-_]application|x[-_]ovh[-_]signature|"
-    r"consumer[-_]?key|consumerkey|application[-_]?key|applicationkey|app[-_]?key|"
-    r"app[-_]?secret|application[-_]?secret|"
-    r"x[-_]amz[-_]signature|x[-_]amz[-_]security[-_]token|x[-_]amz[-_]credential|"
-    r"x[-_]goog[-_]signature|x[-_]goog[-_]credential|"
-    r"x[-_]api[-_]key|x[-_]auth[-_]token|x[-_]access[-_]token|"
-    r"x[-_]gitlab[-_]token|x[-_]github[-_]token|"
-    r"client[-_]?secret|webhook[-_]?secret|signing[-_]?secret|secret[-_]?key|"
-    r"private[-_]?key|private[-_]?token|job[-_]?token|bearer[-_]?token|"
-    r"access[-_]?token|refresh[-_]?token|id[-_]?token|oauth[-_]?token|"
-    r"auth[-_]?token|api[-_]?token|session[-_]?token|csrf[-_]?token|"
-    r"access[-_]?key|api[-_]?key|apikey|"
-    r"password|passphrase|passwd|pwd|secret|signature|sig|hmac|sas|token"
-)
-
-_PROSE_SKIP_WORDS = frozenset({
-    "a", "absent", "accepted", "active", "an", "and", "are", "at", "auth",
-    "authentication", "authorization", "be", "bearer", "basic", "blank",
-    "blocked", "by", "changed", "check", "cleared", "configured", "corrupt",
-    "count", "denied", "disabled", "done", "empty", "enabled", "env", "error",
-    "expired", "failed", "failure", "field", "for", "format", "found", "fresh",
-    "from", "has", "header", "hidden", "ignored", "in", "inactive", "incorrect",
-    "invalid", "is", "limit", "locked", "long", "malformed", "masked",
-    "mismatch", "missing", "none", "not", "null", "of", "ok", "omitted", "on",
-    "or", "path", "pending", "present", "received", "redacted", "refresh",
-    "rejected", "required", "reset", "reused", "revoked", "rotated", "scheme",
-    "sent", "set", "short", "skipped", "stale", "the", "timeout", "to", "token",
-    "too", "ttl", "type", "unavailable", "unknown", "unlocked", "unreadable",
-    "unset", "updated", "used", "valid", "value", "variable", "verification",
-    "was", "with", "working", "wrong", "file",
-})
-
-_PEM_LABELS = (
-    "PRIVATE KEY",
-    "PGP PRIVATE KEY BLOCK",
-    "PGP MESSAGE",
-)
-_PPK_HEADER_RE = re.compile(
-    r"(?i)((?:(?<![A-Za-z0-9_-])|(?<=\\n))(?:Private-MAC|Private-Hash|Argon2-Salt)(?::|%3A|%253A)(?:[ ]|%20|%2520)*)"
-    r"((?:(?!\\r\\n|\\n|%0[da]|%250[da])[^\s\"'\\,;])+)"
-)
-_PPK_LINES_RE = re.compile(
-    r"(?i)((?:(?<![A-Za-z0-9_-])|(?<=\\n))Private-Lines:[ ]*(\d{1,4}))(\r?\n|\\r\\n|\\n)"
-)
-_PPK_B64_LINE_RE = re.compile(r"^[A-Za-z0-9+/=]{16,}$")
-
-_JSON_ESC_VAL = r"((?:(?!\\r\\n|\\n|\\\")(?:\\\\\\\"|\\\\\\\\|\\(?!\")|[^\\]))*)"
-_JSON_ESC_AUTH_RE = re.compile(
-    r"(?i)(\\\"(?:Proxy-)?Authorization\\\"[ ]*:[ ]*\\\")"
-    r"((?:Bearer|Basic|Digest)[ ]+)?"
-    + _JSON_ESC_VAL
-)
-_JSON_ESC_HDR_RE = re.compile(
-    r"(?i)(\\\"(?:Set-Cookie2?|Cookie|X-Api-Key|X-Auth-Token|X-Access-Token|"
-    r"X-Ovh-Consumer|X-Ovh-Application|X-Ovh-Signature|Private-Token|Job-Token)\\\"[ ]*:[ ]*\\\")"
-    + _JSON_ESC_VAL
-)
-_JSON_ESC_KV_RE = re.compile(
-    r"(?i)(\\\"(?:" + _SECRET_KV_KEYS + r")\\\"[ ]*:[ ]*\\\")"
-    + _JSON_ESC_VAL
-)
-_JSON_AUTH_RE = re.compile(
-    r"(?i)(?<!\\)(\"(?:Proxy-)?Authorization\"[ ]*:[ ]*\")"
-    r"((?:Bearer|Basic|Digest)[ ]+)?"
-    r"((?:(?!\\r\\n|\\n)(?:\\.|[^\"\\\n]))*)"
-)
-_JSON_HDR_RE = re.compile(
-    r"(?i)(?<!\\)(\"(?:Set-Cookie2?|Cookie|X-Api-Key|X-Auth-Token|X-Access-Token|"
-    r"X-Ovh-Consumer|X-Ovh-Application|X-Ovh-Signature|Private-Token|Job-Token)\"[ ]*:[ ]*\")"
-    r"((?:(?!\\r\\n|\\n)(?:\\.|[^\"\\\n]))*)"
-)
-_JSON_KV_RE = re.compile(
-    r"(?i)(?<!\\)(\"(?:" + _SECRET_KV_KEYS + r")\"[ ]*:[ ]*\")"
-    r"((?:(?!\\r\\n|\\n)(?:\\.|[^\"\\\n]))*)"
-)
-
-_AUTH_HDR_INLINE_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9_-])((?:Proxy-)?Authorization(?::|%3A|%253A)(?:[ ]|%20|%2520|\+)*)"
-    r"(?:(Digest(?:[ ]|%20|%2520|\+)+)((?:(?!\\r\\n|\\n|%0[da]|%250[da])[^\n])+)|"
-    r"((?:Bearer|Basic)(?:[ ]|%20|%2520|\+)+)?((?:(?!\\r\\n|\\n|%0[da]|%250[da])[^\n\"'])+))"
-)
-_COOKIE_HDR_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9_-])((?:Set-Cookie2?|Cookie)(?::|%3A|%253A)(?:[ ]|%20|%2520|\+)*)"
-    r"((?:(?!\\r\\n|\\n|%0[da]|%250[da]|%26|%2526)[^\n\"'])+)"
-)
-_SENSITIVE_HDR_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9_-])((?:X-Api-Key|X-Auth-Token|X-Access-Token|X-Ovh-Consumer|"
-    r"X-Ovh-Application|X-Ovh-Signature|Private-Token|Job-Token)"
-    r"(?::|%3A|%253A)(?:[ ]|%20|%2520|\+)*)"
-    r"((?:(?!\\r\\n|\\n|%0[da]|%250[da]|%26|%2526)[^\s\"'&])+)"
-)
-
-_CLI_FLAG_RE = re.compile(
-    r"(?i)(?<!\S)(--(?:ovh[-_]consumer[-_]key|ovh[-_]cons[-_]key|ovh[-_]app[-_]key|"
-    r"ovh[-_]application[-_]key|ovh[-_]app[-_]secret|ovh[-_]application[-_]secret|"
-    r"consumer[-_]key|cons[-_]key|application[-_]key|app[-_]key|app[-_]secret|"
-    r"client[-_]secret|access[-_]token|refresh[-_]token|id[-_]token|auth[-_]token|"
-    r"http[-_]password|proxy[-_]user|api[-_]?key|apikey|password|passwd|pwd|"
-    r"secret|token|bearer|user)(?:=|[ ]+))"
-    r"(?:\"([^\n\"]*)\"|'([^\n']*)'|((?:(?!\\r\\n|\\n|%0[da]|%250[da])[^\s\"'])+))"
-)
-_CLI_U_SPACE_RE = re.compile(
-    r"(?<!\S)(-u[ ]+)"
-    r"(?:\"([^\n\"]*:[^\n\"]*)\"|'([^\n']*:[^\n']*)'|([^\s\"']*:[^\s\"']+))"
-)
-_CLI_U_ATTACHED_RE = re.compile(
-    r"(?<!\S)(-u)"
-    r"(?:\"([^\n\"]*:[^\n\"]*)\"|'([^\n']*:[^\n']*)'|([A-Za-z0-9._%+@\[\]-]*:[^\s\"']+))"
-)
-
-_KV_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9_-])"
-    r"((?:[\"'](?:" + _SECRET_KV_KEYS + r")[\"']|(?:" + _SECRET_KV_KEYS + r"))"
-    r"(?:=|%3D|%253D|:|%3A|%253A)(?:[ ]|%20|%2520)*)"
-    r"(?:\"((?:(?!\\r\\n|\\n)[^\n\"])*)\"|'((?:(?!\\r\\n|\\n)[^\n'])*)'|"
-    r"((?:(?!\\r\\n|\\n|%0[da]|%250[da]|%26|%2526)[^\s\"'&#])+))"
-)
-_KV_AUTH_PARAM_RE = re.compile(
-    r"(?i)([?&]|%3F|%253F|%26|%2526)(auth(?:=|%3D|%253D))"
-    r"((?:(?!\\r\\n|\\n|%0[da]|%250[da]|%26|%2526)[^\s\"'&#])+)"
-)
-
-_STANDALONE_BEARER_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9_-])(Bearer(?:[ ]|%20|%2520|\+)+)"
-    r"((?:(?!\\r\\n|\\n|%0[da]|%250[da])[^\s\"'&])+)"
-)
-_STANDALONE_BASIC_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9_])(Basic(?:[ ]|%20|%2520|\+)+)"
-    r"((?:(?!\\r\\n|\\n|%0[da]|%250[da])[^\s\"'&])+)"
-)
-_STANDALONE_DIGEST_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9_-])(Digest[ ]+)"
-    r"(?=[^\n]{0,512}(?:response|nonce|username|cnonce|opaque)[ ]*=)"
-    r"((?:(?!\\r\\n|\\n)[^\n])+)"
-)
-
-_DISCORD_WEBHOOK_RE = re.compile(
-    r"(?i)(https?://(?:(?:ptb|canary)\.)?discord(?:app)?\.com/api(?:/v\d+)?/webhooks/[0-9]{1,22}/)"
-    r"([^\s\"'?#&,;)]+)"
-)
-_SLACK_WEBHOOK_RE = re.compile(
-    r"(?i)(https?://hooks\.slack(?:-gov)?\.com/(?:services|workflows|triggers)/)"
-    r"([^\s\"'?#&,;)]+)"
-)
-_NON_SLASH_RE = re.compile(r"[^/]")
-
-_KV_FAST_TRIGGERS = ("key", "pass", "pwd", "sec", "tok", "sig", "hmac", "sas", "cons", "app", "cred", "ovh")
-_DIGEST_FAST_TRIGGERS = ("response", "nonce", "username", "cnonce", "opaque")
-_AUTH_END_RAW_RE = re.compile(r"[ \n\"'<>(),;?#{}\\/]|\\(?:[rn\"'\\])|%(?:0[dDaA]|20|3[fF]|23|26|25(?:0[dDaA]|20|3[fF]|23|26))")
-_AUTH_END_ENC1_RE = re.compile(r"[ \n\"'<>(),;?#{}\\/]|\\(?:[rn\"'\\])|%(?:0[dDaA]|20|2[fF]|3[fF]|23|26|25(?:0[dDaA]|20|3[fF]|23|26))")
-_AUTH_END_ENC2_RE = re.compile(r"[ \n\"'<>(),;?#{}\\/]|\\(?:[rn\"'\\])|%(?:0[dDaA]|20|3[fF]|23|26|25(?:0[dDaA]|20|2[fF]|3[fF]|23|26))")
-_AUTH_SUSPECT_RE = re.compile(r"(?i)@|:|%40|%2540|%3A|%253A")
-
-_TOKEN_GUARDED_RES = (
-    (("age-secret-key-1",), True, re.compile(r"(?i)(?<![A-Za-z0-9_-])AGE-SECRET-KEY-1[A-Z0-9]{20,}")),
-    (("AIza",), False, re.compile(r"(?<![A-Za-z0-9_-])AIza[A-Za-z0-9_-]{30,}")),
-    (("glpat-", "gldt-", "glptt-", "glrt-", "glft-", "gloas-", "glcbt-", "glffct-", "glsoat-", "glimt-", "glagent-"), False, re.compile(r"(?<![A-Za-z0-9_-])gl(?:pat|dt|ptt|rt|ft|oas|cbt|ffct|soat|imt|agent)-[A-Za-z0-9_.-]{16,}")),
-    (("hf_",), False, re.compile(r"(?<![A-Za-z0-9_-])hf_[A-Za-z0-9]{20,}")),
-    (("sk-",), False, re.compile(r"(?<![A-Za-z0-9_-])sk-(?:(?:proj|svcacct|admin|ant-api\d{2}|ant-[a-z0-9]+|or-v1)-)?[A-Za-z0-9_-]{20,}")),
-    (("ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"), False, re.compile(r"(?<![A-Za-z0-9_-])(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{22,})")),
-    (("xox", "xapp-"), False, re.compile(r"(?<![A-Za-z0-9_-])(?:xox[abposr]-[A-Za-z0-9-]{10,}|xapp-[A-Za-z0-9-]{10,})")),
-    (("AKIA", "ASIA", "ABIA", "ACCA"), False, re.compile(r"(?<![A-Za-z0-9_-])(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}(?![A-Za-z0-9_-])")),
-    (("sk_", "rk_"), False, re.compile(r"(?<![A-Za-z0-9_-])[sr]k_(?:live|test)_[A-Za-z0-9]{16,}")),
-    (("npm_", "pypi-"), False, re.compile(r"(?<![A-Za-z0-9_-])(?:npm_[A-Za-z0-9]{20,}|pypi-[A-Za-z0-9_-]{20,})")),
-    (("eyJ",), False, re.compile(r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")),
-    (("MC4C", "MFEC"), False, re.compile(r"(?<![A-Za-z0-9+/=_-])M(?:C4CAQAwBQYDK2V[wu]|FECAQEwBQYDK2V[wu])[A-Za-z0-9+/=_-]{20,}")),
-    (("MII", "MIJ", "MIK", "MIL"), False, re.compile(r"(?<![A-Za-z0-9+/=_-])MI[IJKL][A-Za-z0-9+/_-]{2}[AQgw]IB[A-Pa-fQ-Z][A-Za-z0-9+/=_-]{71,}")),
-    (("MIE", "MIF", "MIG", "MIH"), False, re.compile(r"(?<![A-Za-z0-9+/=_-])MI[EFGH][A-Za-z0-9+/_-]AgE[AB][A-Za-z0-9+/=_-]{72,}")),
-    (("CAQA", "CAQE"), False, re.compile(r"(?<![A-Za-z0-9+/=_-])M[C-H][A-Za-z0-9+/_-]CAQ[AE][A-Za-z0-9+/=_-]{73,}")),
-)
-
-_PROSE_AUTH_PW_RE = re.compile(
-    r"(?i)\b((?:authenticated|authorized|auth|login|logged[ ]+in|failed)[ ]+"
-    r"(?:with|using|via|for)[ ]+"
-    r"(?:password|passwd|passphrase|pwd|secret|api[- ]key|token)[ ]+"
-    r"(?:is[ ]+|was[ ]+)?|"
-    r"(?:auth(?:orization|entication)?[ ]+)?(?:password|passwd|passphrase|pwd|secret|api[- ]key|token)[ ]+"
-    r"(?:is|was)[ ]+)"
-    r"(?:\"([^\n\"]+)\"|'([^\n']+)'|([^\s\"']+))"
-)
-_URL_DELIM_RE = re.compile(r"(?i)://|%3A%2F%2F|%253A%252F%252F|%3A//|%253A//|:%2F%2F|:%252F%252F|//")
-_SCHEME_CHAR_SET = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+.-")
-_CLEAN_ASCII_RE = re.compile(r"[\x20-\x7e\n]*")
-_ENCODED_AT_RE = re.compile(r"(?i)%2540|%40|@")
-_ENCODED_COLON_RE = re.compile(r"(?i)%253A|%3A|:")
-_PORT_RE = re.compile(r"[0-9]{1,5}")
-_PURE_ALPHA_WORD_RE = re.compile(r"[A-Za-z]+")
-_CAP_ALPHA_WORD_RE = re.compile(r"[A-Z][a-z]+")
-_URL_PROTO_REL_PREFIX = frozenset({"", " ", "\n", "=", "\"", "'", "(", "[", ",", ";", "{", "<"})
+_MACOS_OS_ALIAS_NAMES = frozenset({"var", "tmp", "etc"})
 
 
 class NoReportError(Exception):
@@ -299,678 +109,16 @@ def _has_unsafe_chars(value: str, *, allow_newline: bool = False) -> bool:
     return False
 
 
-def _strip_ansi_and_controls(text: str) -> str:
-    """Single-pass O(N) stripper for CSI/OSC/DCS/SOS/PM/APC/ISO-2022 escapes and unsafe Unicode controls."""
-    if _CLEAN_ASCII_RE.fullmatch(text):
-        return text
-    n = len(text)
-    i = 0
-    out: list[str] = []
-    while i < n:
-        ch = text[i]
-        code = ord(ch)
-        if code == 0x1B:
-            if i + 1 >= n:
-                break
-            nxt = text[i + 1]
-            if nxt == "[":
-                i += 2
-                while i < n and 0x30 <= ord(text[i]) <= 0x3F:
-                    i += 1
-                while i < n and 0x20 <= ord(text[i]) <= 0x2F:
-                    i += 1
-                if i < n and 0x40 <= ord(text[i]) <= 0x7E:
-                    i += 1
-                continue
-            if nxt in "]PX^_":
-                i += 2
-                while i < n:
-                    c2 = text[i]
-                    if c2 == "\x07" or c2 == "\x9c":
-                        i += 1
-                        break
-                    if c2 == "\x1b" and i + 1 < n and text[i + 1] == "\\":
-                        i += 2
-                        break
-                    if c2 in "\r\n":
-                        break
-                    i += 1
-                continue
-            nc = ord(nxt)
-            if 0x20 <= nc <= 0x2F:
-                i += 2
-                while i < n and 0x20 <= ord(text[i]) <= 0x2F:
-                    i += 1
-                if i < n and 0x30 <= ord(text[i]) <= 0x7E:
-                    i += 1
-                continue
-            if 0x30 <= nc <= 0x7E:
-                i += 2
-                continue
-            i += 1
-            continue
-        if code == 0x9B:
-            i += 1
-            while i < n and 0x30 <= ord(text[i]) <= 0x3F:
-                i += 1
-            while i < n and 0x20 <= ord(text[i]) <= 0x2F:
-                i += 1
-            if i < n and 0x40 <= ord(text[i]) <= 0x7E:
-                i += 1
-            continue
-        if code in (0x90, 0x98, 0x9D, 0x9E, 0x9F):
-            i += 1
-            while i < n:
-                c2 = text[i]
-                if c2 == "\x07" or c2 == "\x9c":
-                    i += 1
-                    break
-                if c2 == "\x1b" and i + 1 < n and text[i + 1] == "\\":
-                    i += 2
-                    break
-                if c2 in "\r\n":
-                    break
-                i += 1
-            continue
-        if ch == "\r":
-            if i + 1 < n and text[i + 1] == "\n":
-                i += 2
-            else:
-                i += 1
-            out.append("\n")
-            continue
-        if ch == "\n":
-            out.append("\n")
-            i += 1
-            continue
-        if ch in "\t\x0b\x0c":
-            out.append(" ")
-            i += 1
-            continue
-        if code in (0x85, 0x2028, 0x2029):
-            out.append("\n")
-            i += 1
-            continue
-        if 0xD800 <= code <= 0xDFFF or code < 0x20 or (0x7F <= code <= 0x9F):
-            i += 1
-            continue
-        if code >= 0x80 and unicodedata.category(ch) in _UNSAFE_CATEGORIES:
-            i += 1
-            continue
-        out.append(ch)
-        i += 1
-    return "".join(out)
-
-
-def _trim_trailing_cli_punct(val: str) -> tuple[str, str]:
-    """Split trailing CLI/prose punctuation (,;.)]\"') off a matched value so it stays intact."""
-    end = len(val)
-    while end > 0 and val[end - 1] in _CLI_TRAIL_CHARS:
-        if val[end - 1] == "]" and val[:end].endswith(_REDACTED):
-            break
-        end -= 1
-    return val[:end], val[end:]
-
-
-def _redact_pem_pgp(text: str) -> str:
-    """Linear O(N) redaction for PEM/PGP private key and PGP message blocks (raw and JSON-escaped)."""
-    marker = "-----BEGIN "
-    pos = 0
-    n = len(text)
-    if marker not in text:
-        return text
-    out: list[str] = []
-    while pos < n:
-        idx = text.find(marker, pos)
-        if idx < 0:
-            out.append(text[pos:])
-            break
-        out.append(text[pos:idx])
-        label_start = idx + len(marker)
-        hdr_end = text.find("-----", label_start)
-        if hdr_end < 0 or hdr_end - label_start > 64:
-            out.append(text[idx:label_start])
-            pos = label_start
-            continue
-        label = text[label_start:hdr_end]
-        if not any(tag in label for tag in _PEM_LABELS):
-            out.append(text[idx:hdr_end + 5])
-            pos = hdr_end + 5
-            continue
-        end_marker = f"-----END {label}-----"
-        end_idx = text.find(end_marker, hdr_end + 5)
-        if end_idx >= 0:
-            out.append(_REDACTED)
-            pos = end_idx + len(end_marker)
-            continue
-        # Truncated PEM/PGP block without END marker: stop at blank line, unescaped quote, or non-key text.
-        cursor = hdr_end + 5
-        escaped_mode = text.startswith("\\r\\n", cursor) or text.startswith("\\n", cursor)
-        if escaped_mode:
-            while cursor < n:
-                if text.startswith("\\r\\n", cursor):
-                    cursor += 4
-                elif text.startswith("\\n", cursor):
-                    cursor += 2
-                else:
-                    break
-                nxt = cursor
-                while nxt < n and text[nxt] not in "\"' \n\\" and text[nxt] != ",":
-                    nxt += 1
-                seg = text[cursor:nxt]
-                if not seg or (":" not in seg and not all(c.isalnum() or c in "+/=-_" for c in seg)):
-                    break
-                cursor = nxt
-                if cursor < n and text[cursor] in "\"'":
-                    break
-        else:
-            nl = text.find("\n", cursor)
-            if nl < 0:
-                cursor = n
-            else:
-                cursor = nl
-                while cursor < n and text[cursor] == "\n":
-                    line_start = cursor + 1
-                    line_end = text.find("\n", line_start)
-                    if line_end < 0:
-                        line_end = n
-                    line = text[line_start:line_end].strip()
-                    if not line:
-                        break
-                    if (":" in line and len(line) < 80) or all(c.isalnum() or c in "+/=-_" for c in line):
-                        cursor = line_end
-                    else:
-                        break
-        out.append(_REDACTED)
-        pos = cursor
-    return "".join(out)
-
-
-def _redact_ppk(text: str) -> str:
-    """Redact PuTTY PPK private sections, Private-Hash, Private-MAC, and Argon2-Salt (raw and escaped)."""
-    low = text.lower()
-    if "private-" in low or "argon2-" in low:
-        out: list[str] = []
-        pos = 0
-        n = len(text)
-        for m in _PPK_LINES_RE.finditer(text):
-            if m.start() < pos:
-                continue
-            out.append(text[pos:m.end()])
-            sep = m.group(3)
-            count = min(int(m.group(2)), 200)
-            cursor = m.end()
-            redacted_any = False
-            lines_seen = 0
-            while cursor < n and lines_seen < count:
-                if sep == "\n" or sep == "\r\n":
-                    end_l = text.find("\n", cursor)
-                    if end_l < 0:
-                        end_l = n
-                    line = text[cursor:end_l]
-                    if line == _REDACTED:
-                        out.append(line)
-                        cursor = end_l
-                        lines_seen += 1
-                        if cursor < n and text[cursor] == "\n":
-                            out.append("\n")
-                            cursor += 1
-                        continue
-                    if not _PPK_B64_LINE_RE.fullmatch(line.strip()):
-                        break
-                    if not redacted_any:
-                        out.append(_REDACTED)
-                        redacted_any = True
-                    cursor = end_l
-                    lines_seen += 1
-                    if cursor < n and text[cursor] == "\n":
-                        if lines_seen == count:
-                            out.append("\n")
-                        cursor += 1
-                else:
-                    end_l = text.find(sep, cursor)
-                    if end_l < 0:
-                        end_l = n
-                    line = text[cursor:end_l]
-                    q_pos = line.find('"')
-                    if q_pos >= 0:
-                        line = line[:q_pos]
-                        end_l = cursor + q_pos
-                    if line == _REDACTED:
-                        out.append(line)
-                        cursor = end_l
-                        lines_seen += 1
-                        if text.startswith(sep, cursor):
-                            out.append(sep)
-                            cursor += len(sep)
-                        continue
-                    if not _PPK_B64_LINE_RE.fullmatch(line.strip()):
-                        break
-                    if not redacted_any:
-                        out.append(_REDACTED)
-                        redacted_any = True
-                    cursor = end_l
-                    lines_seen += 1
-                    if text.startswith(sep, cursor):
-                        if lines_seen == count:
-                            out.append(sep)
-                        cursor += len(sep)
-            if redacted_any and not out[-1].endswith(sep) and cursor < n:
-                if text.startswith(("Private-", "private-"), cursor):
-                    out.append(sep)
-            pos = cursor
-        if pos > 0:
-            out.append(text[pos:])
-            text = "".join(out)
-        text = _PPK_HEADER_RE.sub(
-            lambda m: m.group(1) + _REDACTED + _trim_trailing_cli_punct(m.group(2))[1],
-            text,
-        )
-    return text
-
-
-def _is_bare_secret_host(host: str) -> bool:
-    """True when an authority host immediately after userinfo@ looks like a bare token rather than a hostname."""
-    if not host or host == _REDACTED or host.startswith("["):
-        return False
-    host_only = host.split(":", 1)[0]
-    if host_only.lower() in ("localhost", ""):
-        return False
-    if any(ch in host_only for ch in ("_", "=", "%", "+")):
-        return True
-    if "." not in host_only and len(host_only) >= 16:
-        return True
-    return False
-
-
-def _is_valid_port(port_text: str) -> bool:
-    if not _PORT_RE.fullmatch(port_text):
-        return False
-    port = int(port_text)
-    return 1 <= port <= 65535
-
-
-def _redact_host_non_port(host: str) -> str:
-    """Redact `host:non_port` when `:` is followed by something other than a valid numeric port."""
-    if not host or host == _REDACTED:
-        return host
-    if host.startswith("["):
-        rb = host.find("]")
-        if rb < 0:
-            return host
-        rest = host[rb + 1:]
-        if not rest:
-            return host
-        cm = _ENCODED_COLON_RE.match(rest)
-        if cm:
-            after = rest[cm.end():]
-            if after and not _is_valid_port(after):
-                return _REDACTED
-        return host
-    cm = _ENCODED_COLON_RE.search(host)
-    if not cm:
-        return host
-    after = host[cm.end():]
-    if not after or _is_valid_port(after):
-        return host
-    return _REDACTED
-
-
-def _find_auth_end(text: str, start: int, slash_mode: str) -> int:
-    """Advance linearly to the end of a URL authority segment while keeping [REDACTED] and IPv6 brackets intact."""
-    end_re = _AUTH_END_ENC2_RE if slash_mode == "enc2" else (_AUTH_END_ENC1_RE if slash_mode == "enc1" else _AUTH_END_RAW_RE)
-    n = len(text)
-    pos = start
-    while pos < n:
-        m = end_re.search(text, pos)
-        if m is None:
-            return n
-        idx = m.start()
-        ch = text[idx]
-        if ch == "]":
-            if idx >= 9 and text[idx - 9:idx + 1] == _REDACTED:
-                pos = idx + 1
-                continue
-            if idx > start and text[start] == "[" and all(c in "0123456789abcdefABCDEF:." for c in text[start + 1:idx]):
-                pos = idx + 1
-                continue
-        return idx
-    return n
-
-
-def _redact_authority(auth: str, *, scheme: str) -> str:
-    """Redact userinfo (up to the LAST @/%40/%2540) and non-port :secret inside a URL authority."""
-    if not auth:
-        return auth
-    last_at: re.Match[str] | None = None
-    for m in _ENCODED_AT_RE.finditer(auth):
-        last_at = m
-    if last_at is not None:
-        userinfo = auth[:last_at.start()]
-        at_tok = last_at.group(0)
-        host = auth[last_at.end():]
-        if userinfo and not (scheme in ("ssh", "git+ssh") and userinfo == "git"):
-            userinfo = _REDACTED
-        if _is_bare_secret_host(host):
-            host = _REDACTED
-        else:
-            host = _redact_host_non_port(host)
-        return userinfo + at_tok + host
-    return _redact_host_non_port(auth)
-
-
-def _scheme_before(text: str, delim_start: int) -> str:
-    lo = max(0, delim_start - 32)
-    idx = delim_start
-    while idx > lo and text[idx - 1] in _SCHEME_CHAR_SET:
-        idx -= 1
-    if idx < delim_start and text[idx].isalpha():
-        return text[idx:delim_start].lower()
-    return ""
-
-
-def _redact_urls(text: str) -> str:
-    """Single-pass linear O(N) redactor for scheme URLs, enc1/enc2 URLs, and protocol-relative // authorities."""
-    if "://" not in text and "//" not in text and "%2F" not in text and "%2f" not in text and "%252F" not in text and "%252f" not in text:
-        return text
-    if "@" not in text and ":" not in text and "%40" not in text and "%2540" not in text and "%3a" not in text.lower() and "%253a" not in text.lower():
-        return text
-    n = len(text)
-    pos = 0
-    last_copied = 0
-    out: list[str] | None = None
-    for dm in _URL_DELIM_RE.finditer(text):
-        start = dm.start()
-        if start < pos:
-            continue
-        delim = dm.group(0)
-        end = dm.end()
-        if delim == "//":
-            prev = text[start - 1] if start > 0 else ""
-            if prev not in _URL_PROTO_REL_PREFIX:
-                pos = end
-                continue
-            scheme = ""
-            slash_mode = "raw"
-        else:
-            scheme = _scheme_before(text, start)
-            if not scheme:
-                pos = end
-                continue
-            du = delim.upper()
-            if "%252F" in du:
-                slash_mode = "enc2"
-            elif "%2F" in du:
-                slash_mode = "enc1"
-            else:
-                slash_mode = "raw"
-        cursor = end
-        if slash_mode == "raw":
-            nsm = _NON_SLASH_RE.search(text, cursor)
-            cursor = nsm.start() if nsm is not None else n
-        elif slash_mode == "enc1":
-            while cursor + 3 <= n and text[cursor:cursor + 3].upper() == "%2F":
-                cursor += 3
-        else:
-            while cursor + 5 <= n and text[cursor:cursor + 5].upper() == "%252F":
-                cursor += 5
-        auth_end = _find_auth_end(text, cursor, slash_mode)
-        if auth_end > cursor:
-            raw_auth = text[cursor:auth_end]
-            if _AUTH_SUSPECT_RE.search(raw_auth) is not None:
-                core, trail = _trim_trailing_cli_punct(raw_auth)
-                redacted = _redact_authority(core, scheme=scheme) + trail
-                if redacted != raw_auth:
-                    if out is None:
-                        out = []
-                    out.append(text[last_copied:cursor])
-                    out.append(redacted)
-                    last_copied = auth_end
-            pos = auth_end
-        else:
-            pos = cursor
-        if pos >= n:
-            break
-    if out is None:
-        return text
-    out.append(text[last_copied:])
-    return "".join(out)
-
-
-def _should_redact_bearer_value(val: str) -> bool:
-    core = _trim_trailing_cli_punct(val)[0]
-    if not core or core == _REDACTED:
-        return False
-    if core.startswith(_REDACTED):
-        return True
-    if core.startswith("//"):
-        return True
-    if core.startswith("<") and core.endswith(">"):
-        return False
-    if core.lower() in _PROSE_SKIP_WORDS:
-        return False
-    if any(ch in core for ch in "0123456789_-./+=%:@"):
-        return True
-    if len(core) >= 16:
-        return True
-    if any(ch.isupper() for ch in core[1:]):
-        return True
-    return False
-
-
-def _should_redact_basic_value(val: str) -> bool:
-    core = _trim_trailing_cli_punct(val)[0]
-    if not core or core == _REDACTED or len(core) < 8:
-        return False
-    if core.startswith(_REDACTED):
-        return True
-    if _PURE_ALPHA_WORD_RE.fullmatch(core) and core.islower():
-        return False
-    if _CAP_ALPHA_WORD_RE.fullmatch(core):
-        return False
-    return True
-
-
-def _should_redact_prose_value(val: str, *, quoted: bool) -> bool:
-    core = _trim_trailing_cli_punct(val)[0]
-    if not core or core == _REDACTED:
-        return False
-    if core.startswith(_REDACTED):
-        return True
-    if not quoted and core.lower() in _PROSE_SKIP_WORDS:
-        return False
-    return True
-
-
-def _redact_auth_match(m: re.Match[str]) -> str:
-    prefix = m.group(1)
-    if m.group(2) is not None:
-        scheme = m.group(2)
-        raw_val = m.group(3) or ""
-    else:
-        scheme = m.group(4) or ""
-        raw_val = m.group(5) or ""
-    if not raw_val:
-        return m.group(0)
-    core, trail = _trim_trailing_cli_punct(raw_val)
-    if not core:
-        return m.group(0)
-    return prefix + scheme + _REDACTED + trail
-
-
-def _redact_cli_u_match(m: re.Match[str]) -> str:
-    prefix = m.group(1)
-    if m.group(2) is not None:
-        return prefix + '"' + _REDACTED + '"'
-    if m.group(3) is not None:
-        return prefix + "'" + _REDACTED + "'"
-    raw = m.group(4) or ""
-    core, trail = _trim_trailing_cli_punct(raw)
-    if not core:
-        return m.group(0)
-    return prefix + _REDACTED + trail
-
-
-def _redact_cli_flag_match(m: re.Match[str]) -> str:
-    prefix = m.group(1)
-    if m.group(2) is not None:
-        return prefix + '"' + _REDACTED + '"'
-    if m.group(3) is not None:
-        return prefix + "'" + _REDACTED + "'"
-    raw = m.group(4) or ""
-    core, trail = _trim_trailing_cli_punct(raw)
-    if not core:
-        return m.group(0)
-    return prefix + _REDACTED + trail
-
-
-def _redact_kv_match(m: re.Match[str]) -> str:
-    prefix = m.group(1)
-    if m.group(2) is not None:
-        return prefix + '"' + _REDACTED + '"'
-    if m.group(3) is not None:
-        return prefix + "'" + _REDACTED + "'"
-    raw = m.group(4) or ""
-    core, trail = _trim_trailing_cli_punct(raw)
-    if not core:
-        return m.group(0)
-    return prefix + _REDACTED + trail
-
-
-def _redact_json_auth_match(m: re.Match[str]) -> str:
-    prefix = m.group(1)
-    scheme = m.group(2) or ""
-    val = m.group(3)
-    if not val:
-        return m.group(0)
-    return prefix + scheme + _REDACTED
-
-
-def _redact_webhook_match(m: re.Match[str]) -> str:
-    core, trail = _trim_trailing_cli_punct(m.group(2))
-    if not core:
-        return m.group(0)
-    return m.group(1) + _REDACTED + trail
-
-
 def sanitize_diagnostic(text: object, limit: int | None = None) -> str:
-    """Linear O(N) sanitizer stripping ANSI/ISO-2022/control/bidi/surrogate chars and redacting secrets."""
-    if text is None:
-        return ""
-    if isinstance(text, bytes):
-        s = text.decode("utf-8", errors="replace")
-    elif isinstance(text, str):
-        s = text
-    else:
-        s = str(text)
-    if not s:
-        return ""
-
-    s = _strip_ansi_and_controls(s)
-    s = _redact_pem_pgp(s)
-    s = _redact_ppk(s)
-
-    if '\\"' in s:
-        low_esc = s.lower()
-        if "authorization" in low_esc:
-            s = _JSON_ESC_AUTH_RE.sub(_redact_json_auth_match, s)
-        if "cookie" in low_esc or "x-" in low_esc or "private-token" in low_esc or "job-token" in low_esc:
-            s = _JSON_ESC_HDR_RE.sub(lambda m: m.group(1) + _REDACTED if m.group(2) else m.group(0), s)
-        if any(k in low_esc for k in _KV_FAST_TRIGGERS):
-            s = _JSON_ESC_KV_RE.sub(lambda m: m.group(1) + _REDACTED if m.group(2) else m.group(0), s)
-    if '"' in s:
-        low_q = s.lower()
-        if "authorization" in low_q:
-            s = _JSON_AUTH_RE.sub(_redact_json_auth_match, s)
-        if "cookie" in low_q or "x-" in low_q or "private-token" in low_q or "job-token" in low_q:
-            s = _JSON_HDR_RE.sub(lambda m: m.group(1) + _REDACTED if m.group(2) else m.group(0), s)
-        if any(k in low_q for k in _KV_FAST_TRIGGERS):
-            s = _JSON_KV_RE.sub(lambda m: m.group(1) + _REDACTED if m.group(2) else m.group(0), s)
-
-    low = s.lower()
-    if "authorization" in low:
-        s = _AUTH_HDR_INLINE_RE.sub(_redact_auth_match, s)
-    if "cookie" in low:
-        s = _COOKIE_HDR_RE.sub(
-            lambda m: m.group(1) + _REDACTED + _trim_trailing_cli_punct(m.group(2))[1]
-            if _trim_trailing_cli_punct(m.group(2))[0] else m.group(0),
-            s,
-        )
-    if "x-" in low or "private-token" in low or "job-token" in low:
-        s = _SENSITIVE_HDR_RE.sub(
-            lambda m: m.group(1) + _REDACTED + _trim_trailing_cli_punct(m.group(2))[1]
-            if _trim_trailing_cli_punct(m.group(2))[0] else m.group(0),
-            s,
-        )
-
-    if "discord" in low:
-        s = _DISCORD_WEBHOOK_RE.sub(_redact_webhook_match, s)
-    if "slack" in low:
-        s = _SLACK_WEBHOOK_RE.sub(_redact_webhook_match, s)
-    s = _redact_urls(s)
-
-    if "--" in s:
-        s = _CLI_FLAG_RE.sub(_redact_cli_flag_match, s)
-    if "-u" in s:
-        s = _CLI_U_SPACE_RE.sub(_redact_cli_u_match, s)
-        s = _CLI_U_ATTACHED_RE.sub(_redact_cli_u_match, s)
-
-    if "=" in s or ":" in s or "%" in s:
-        low = s.lower()
-        if "auth" in low:
-            s = _KV_AUTH_PARAM_RE.sub(
-                lambda m: m.group(1) + m.group(2) + _REDACTED + _trim_trailing_cli_punct(m.group(3))[1]
-                if _trim_trailing_cli_punct(m.group(3))[0] else m.group(0),
-                s,
-            )
-        if any(k in low for k in _KV_FAST_TRIGGERS):
-            s = _KV_RE.sub(_redact_kv_match, s)
-
-    low = s.lower()
-    if "digest" in low and any(k in low for k in _DIGEST_FAST_TRIGGERS):
-        s = _STANDALONE_DIGEST_RE.sub(
-            lambda m: m.group(1) + _REDACTED + _trim_trailing_cli_punct(m.group(2))[1]
-            if _trim_trailing_cli_punct(m.group(2))[0] else m.group(0),
-            s,
-        )
-    if "bearer" in low:
-        s = _STANDALONE_BEARER_RE.sub(
-            lambda m: m.group(1) + _REDACTED + _trim_trailing_cli_punct(m.group(2))[1]
-            if _should_redact_bearer_value(m.group(2)) else m.group(0),
-            s,
-        )
-    if "basic" in low:
-        s = _STANDALONE_BASIC_RE.sub(
-            lambda m: m.group(1) + _REDACTED + _trim_trailing_cli_punct(m.group(2))[1]
-            if _should_redact_basic_value(m.group(2)) else m.group(0),
-            s,
-        )
-
-    for prefixes, case_fold, tok_re in _TOKEN_GUARDED_RES:
-        hay = low if case_fold else s
-        if any(p in hay for p in prefixes):
-            s = tok_re.sub(_REDACTED, s)
-
-    def _prose_sub(m: re.Match[str]) -> str:
-        prefix = m.group(1)
-        if m.group(2) is not None:
-            return prefix + '"' + _REDACTED + '"' if _should_redact_prose_value(m.group(2), quoted=True) else m.group(0)
-        if m.group(3) is not None:
-            return prefix + "'" + _REDACTED + "'" if _should_redact_prose_value(m.group(3), quoted=True) else m.group(0)
-        raw = m.group(4) or ""
-        core, trail = _trim_trailing_cli_punct(raw)
-        if not _should_redact_prose_value(core, quoted=False):
-            return m.group(0)
-        return prefix + _REDACTED + trail
-
-    if " " in s and any(k in low for k in ("password", "passwd", "passphrase", "pwd", "secret", "key", "token")):
-        s = _PROSE_AUTH_PW_RE.sub(_prose_sub, s)
-
+    """Delegate diagnostic redaction and sanitization to shared linear-time `lib/ade_diag_redact.py`."""
     if limit is not None:
+        if isinstance(limit, bool):
+            raise TypeError("limit must be int or None, not bool")
         cap = max(0, int(limit))
-        if len(s) > cap:
-            return s[: cap - 3] + "..." if cap >= 3 else s[:cap]
-    return s
+        if cap == 0:
+            return ""
+        return _shared_sanitize_diagnostic(text, max_len=cap, single_line=True)
+    return _shared_sanitize_diagnostic(text, max_len=None, single_line=True)
 
 
 def _reject_json_constant(token: str) -> Any:
@@ -1037,18 +185,69 @@ def _fsync_dir_fd(dir_fd: int) -> None:
             raise
 
 
-def _open_dir_nofollow(path: Path | str, *, check_owner: bool = False) -> int:
-    fd = os.open(path, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC)
+def _open_dir_nofollow(path: Path | str, *, check_owner: bool = False, create: bool = False) -> int:
+    raw = os.fspath(path)
+    if not raw or _has_unsafe_chars(raw):
+        raise OSError(errno.EINVAL, "invalid directory path")
+    flags = os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC
+    is_abs = raw.startswith("/")
+    parts = [p for p in raw.split("/") if p and p != "."]
+    if any(p == ".." for p in parts):
+        raise OSError(errno.EINVAL, "directory path traversal rejected")
+    cur_fd = os.open("/" if is_abs else ".", flags)
     try:
-        st = os.fstat(fd)
+        for idx, part in enumerate(parts):
+            try:
+                nxt = os.open(part, flags, dir_fd=cur_fd)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                created = False
+                try:
+                    os.mkdir(part, 0o700, dir_fd=cur_fd)
+                    created = True
+                except FileExistsError:
+                    pass
+                _fsync_dir_fd(cur_fd)
+                nxt = os.open(part, flags, dir_fd=cur_fd)
+                if created:
+                    st_new = os.fstat(nxt)
+                    if st_new.st_mode & 0o077:
+                        os.fchmod(nxt, 0o700)       # only a directory this call made: never re-mode one the operator pointed at
+            except OSError as exc:
+                if (
+                    exc.errno == errno.ELOOP
+                    and is_abs
+                    and sys.platform == "darwin"
+                    and idx == 0
+                    and part in _MACOS_OS_ALIAS_NAMES
+                ):
+                    lst = os.lstat(part, dir_fd=cur_fd)
+                    lt = os.readlink(part, dir_fd=cur_fd) if stat.S_ISLNK(lst.st_mode) else ""
+                    if stat.S_ISLNK(lst.st_mode) and lst.st_uid == 0 and lt in (f"private/{part}", f"/private/{part}"):
+                        priv_fd = os.open("private", flags, dir_fd=cur_fd)
+                        try:
+                            priv_st = os.fstat(priv_fd)
+                            if not stat.S_ISDIR(priv_st.st_mode) or priv_st.st_uid != 0:
+                                raise OSError(errno.ELOOP, f"untrusted /private target for /{part}") from exc
+                            nxt = os.open(part, flags, dir_fd=priv_fd)
+                        finally:
+                            os.close(priv_fd)
+                    else:
+                        raise
+                else:
+                    raise
+            os.close(cur_fd)
+            cur_fd = nxt
+        st = os.fstat(cur_fd)
         if not stat.S_ISDIR(st.st_mode):
             raise NoReportError(f"{path} is not a directory")
         if check_owner and st.st_uid != os.getuid():
             raise NoReportError(f"{path} is not a directory of yours (a symlink or another user's)")
     except BaseException:
-        os.close(fd)
+        os.close(cur_fd)
         raise
-    return fd
+    return cur_fd
 
 
 def _open_read_regular_nofollow(
@@ -1167,20 +366,13 @@ def _write_atomic(path: Path, data: dict) -> None:
 
 
 def _ensure_dir(d: Path) -> None:
-    created = not os.path.lexists(d)
-    d.mkdir(parents=True, exist_ok=True, mode=0o700)
     try:
-        dir_fd = _open_dir_nofollow(d, check_owner=True)
+        dir_fd = _open_dir_nofollow(d, check_owner=True, create=True)
     except OSError as exc:
         if exc.errno in (errno.ELOOP, errno.ENOTDIR):
             raise NoReportError(f"{d} is not a directory of yours (a symlink or another user's)") from exc
         raise
-    try:
-        st = os.fstat(dir_fd)
-        if created and st.st_mode & 0o077:
-            os.fchmod(dir_fd, 0o700)              # only a directory this call made: never re-mode one the operator pointed at
-    finally:
-        os.close(dir_fd)
+    os.close(dir_fd)
 
 
 def receipts_dir(state_dir: Path) -> Path:
@@ -1363,6 +555,72 @@ def _is_real_stalls_fn(fn: Any, st_module: Any, name: str) -> bool:
     )
 
 
+def _terminate_process_group(proc: subprocess.Popen[bytes], *, grace_s: float = 2.0) -> None:
+    """Terminate and reap a child's process group, escalating to SIGKILL if any member survives SIGTERM."""
+    pid = proc.pid
+    use_pg = hasattr(os, "killpg") and pid > 0
+    if use_pg:
+        try:
+            os.killpg(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+    else:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+
+    term_deadline = time.monotonic() + max(0.0, grace_s)
+    group_alive = True
+    while True:
+        proc.poll()
+        if use_pg:
+            try:
+                os.killpg(pid, 0)
+            except ProcessLookupError:
+                group_alive = False
+                break
+            except PermissionError:
+                group_alive = True
+            except OSError:
+                group_alive = proc.poll() is None
+        elif proc.poll() is not None:
+            group_alive = False
+            break
+        remaining = term_deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(0.02, remaining))
+
+    if group_alive or proc.poll() is None:
+        if use_pg:
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+        else:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+    if proc.poll() is None:
+        try:
+            proc.wait(timeout=5.0)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+
+
 def _run_bounded(
     argv: Sequence[str],
     warnings: list[str],
@@ -1388,6 +646,7 @@ def _run_bounded(
             env=dict(env) if env is not None else None,
             shell=False,
             close_fds=True,
+            start_new_session=hasattr(os, "killpg"),
         )
         sel = selectors.DefaultSelector()
         buffers: dict[int, bytearray] = {}
@@ -1407,54 +666,45 @@ def _run_bounded(
         while sel.get_map():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                proc.kill()
-                try:
-                    proc.wait(timeout=5.0)
-                except subprocess.TimeoutExpired:
-                    pass
+                _terminate_process_group(proc)
                 warnings.append(f"{sanitize_diagnostic(validated[0], limit=120)} timed out")
                 return None
             events = sel.select(timeout=remaining)
             for key, _mask in events:
                 buf = buffers[key.fd]
                 to_read = min(65536, max_output_bytes + 1 - len(buf))
-                chunk = os.read(key.fd, to_read)
+                try:
+                    chunk = os.read(key.fd, to_read)
+                except BlockingIOError:
+                    continue
                 if not chunk:
                     sel.unregister(key.fileobj)
                     key.fileobj.close()
                     continue
                 buf.extend(chunk)
                 if len(buf) > max_output_bytes:
-                    proc.kill()
-                    try:
-                        proc.wait(timeout=5.0)
-                    except subprocess.TimeoutExpired:
-                        pass
+                    _terminate_process_group(proc)
                     warnings.append(f"{sanitize_diagnostic(validated[0], limit=120)} output exceeded limit")
                     return None
-        remaining = max(0.1, deadline - time.monotonic())
+        remaining = max(0.0, deadline - time.monotonic())
         try:
             rc = proc.wait(timeout=remaining)
         except subprocess.TimeoutExpired:
-            proc.kill()
-            try:
-                proc.wait(timeout=5.0)
-            except subprocess.TimeoutExpired:
-                pass
+            _terminate_process_group(proc)
             warnings.append(f"{sanitize_diagnostic(validated[0], limit=120)} timed out")
             return None
         stdout_text = buffers.get(out_fd, bytearray()).decode("utf-8", errors="replace")
         stderr_text = buffers.get(err_fd, bytearray()).decode("utf-8", errors="replace")
         return subprocess.CompletedProcess(validated, rc, stdout_text, stderr_text)
     except (OSError, subprocess.SubprocessError) as exc:
-        if proc is not None and proc.poll() is None:
-            try:
-                proc.kill()
-                proc.wait(timeout=5.0)
-            except (OSError, subprocess.SubprocessError):
-                pass
+        if proc is not None:
+            _terminate_process_group(proc)
         warnings.append(f"{sanitize_diagnostic(validated[0], limit=120)} failed: {sanitize_diagnostic(exc, limit=160)}")
         return None
+    except BaseException:
+        if proc is not None:
+            _terminate_process_group(proc)
+        raise
     finally:
         if sel is not None:
             sel.close()
