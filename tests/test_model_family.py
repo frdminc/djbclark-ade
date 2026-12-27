@@ -162,6 +162,30 @@ def svc(name):
     return r.BY_NAME[name]
 
 
+@pytest.mark.parametrize(("family", "old", "new"), [
+    ("claude-opus-*", ["claude-opus-4-8", "claude-opus-5", "claude-opus-5-5"], "claude-opus-5-6"),
+    ("claude-sonnet-*", ["claude-sonnet-5-5"], "claude-sonnet-5-6"),
+    ("claude-mythos-*", ["claude-mythos-5-2"], "claude-mythos-5-10"),
+    ("claude-fable-*", ["claude-fable-5-2"], "claude-fable-5-3"),
+    ("gpt-*-astra", ["gpt-6-astra", "gpt-6.2-astra"], "gpt-6.3-astra"),
+    ("gemini-*-neon", ["gemini-3.8-neon"], "gemini-4-neon"),
+    ("gemini-*-carbon", ["gemini-3.9-carbon"], "gemini-4-carbon"),
+    ("zai/glm-*-flash", ["zai/glm-5.3-flash"], "zai/glm-5.4-flash"),
+])
+def test_version_order_by_family(family, old, new):
+    assert [mid for _, mid in mf.matches(family, [new, *reversed(old)])] == [*old, new]
+
+
+def test_catalog_context_variants_and_prefixes_are_explicit():
+    ids = ["anthropic/claude-opus-4-8[1m]", "anthropic/claude-opus-5-7[1m]",
+           "anthropic/claude-opus-5-6", "anthropic/claude-opus-5-5", "anthropic/claude-opus-4-5-20251101",
+           "other/claude-opus-6", "claude-opus-6"]
+    assert mf.newest("anthropic/claude-opus-*", ids) == "anthropic/claude-opus-5-6"
+    assert mf.newest("anthropic/claude-opus-*[1m]", ids) == "anthropic/claude-opus-5-7[1m]"
+    assert mf.newest("claude-opus-*", ids) == "claude-opus-6"
+    assert mf.newest("anthropic/claude-opus-*", [ids[0]]) is None
+
+
 class TestRouteAgentResolution:
     def test_roster_families_resolve_to_the_newest_catalog_id(self, catalog):
         catalog({"codex": CODEX, **AGY})
@@ -180,8 +204,32 @@ class TestRouteAgentResolution:
 
     def test_literal_ids_pass_through(self, catalog):
         catalog({"codex": CODEX})
-        assert r.suggest_model(svc("zai"), "mechanical", {}) == "zai/glm-5.3-flash --effort low"
-        assert r.suggest_model(svc("claude"), "judgment", {}) == "opus --effort high"
+        assert r.resolve_spec("claude", "opus --effort high") == ("opus --effort high", None)
+
+    def test_claude_and_pi_each_use_their_own_catalog(self, catalog):
+        catalog({"claude": ["claude-sonnet-5-5"], "claude-mit": ["claude-sonnet-5"],
+                 "pi": ["anthropic/claude-sonnet-5-6", "zai/glm-5.4", "zai/glm-5.3-flash"]})
+        assert r.suggest_model(svc("claude"), "code", {}) == "claude-sonnet-5-5 --effort high"
+        assert r.suggest_model(svc("claude-mit"), "code", {}) == "claude-sonnet-5 --effort high"
+        assert r.suggest_model(svc("anthropic"), "code", {}) == "anthropic/claude-sonnet-5-6 --effort high"
+        assert r.suggest_model(svc("zai"), "bulk", {}) == "zai/glm-5.3-flash --effort high"
+
+    def test_unreadable_claude_profile_uses_its_own_state_then_configured_fallback(self, catalog):
+        catalog({"claude": ["claude-opus-5-6"], "claude-mit": ["claude-opus-5-5"]})
+        assert r.resolve_family("claude-mit", "claude-opus-*").source == "catalog"
+        catalog({"claude": ["claude-opus-5-6"]})
+        saved = r.resolve_family("claude-mit", "claude-opus-*")
+        assert (saved.source, saved.model) == ("state", "claude-opus-5-5")
+        fallback = r.resolve_family("claude-mit", "claude-sonnet-*")
+        assert (fallback.source, fallback.model) == ("fallback", "claude-sonnet-5-5")
+        assert mf.last_id("claude-mit", "claude-sonnet-*") is None
+        catalog({"claude-mit": []})
+        assert r.resolve_family("claude-mit", "claude-sonnet-*").source == "unresolved"
+
+    def test_claude_frontier_recognize_families(self, catalog):
+        assert r.is_frontier_model("claude-mythos-5-6")
+        assert r.is_frontier_model("claude-fable-5-6")
+        assert not r.is_frontier_model("claude-sonnet-5-6")
 
     def test_dispatch_line_carries_the_resolved_id(self, catalog):
         catalog({"codex": CODEX})
@@ -422,60 +470,26 @@ class TestNoPiToAntigravityInstruction:
         assert "antigravity/" not in rest, rest
 
 
-class TestCursorGrokRoute:
-    """Operator 2026-11-21 (skills/research 1b): the newest Grok on Cursor's native provider, as a family, never pinned."""
-
-    CURSOR = ["default", "grok-4.5", "grok-4.7", "grok-4.6", "grok-4.7-fast", "composer-2.5", "kimi-k3"]
-
-    def test_the_newest_grok_resolves_from_the_native_cursor_catalog(self, catalog):
-        catalog({"cursor": self.CURSOR})
-        for kind in ("research", "frontier"):
-            assert r.suggest_model(svc("cursor-grok"), kind, {}) == "grok-4.7", kind
-        catalog({"cursor": [*self.CURSOR, "grok-4.10", "grok-5"]})
-        assert r.suggest_model(svc("cursor-grok"), "research", {}) == "grok-5"          # no config edit for a release
-
-    def test_no_grok_listed_is_unresolved_not_invented(self, catalog):
-        catalog({"cursor": ["default", "composer-2.5"]})
-        res = r.resolve_family("cursor", "grok-*")
-        assert res.source == "unresolved" and res.model == "grok-*"
-
-    def test_the_service_is_the_cursor_third_party_pool_not_grok_bot(self, catalog):
-        s = svc("cursor-grok")
-        assert (s.acp_agent, s.pool, s.shares_pool) == ("cursor", None, "cursor")
-        assert set(s.good_at) == {"frontier", "research"}
-        assert not s.retired
-        assert r.map_agent_to_provider("cursor", "grok-4.7") == ("cursor", "third_party")
-        for name in ("grok", "grok-bot"):
-            assert name not in r.BY_NAME
-            assert name in r.POLICY["routing"]["never_route"]
-
-    def test_it_is_a_frontier_slice_model_but_not_a_frontier_model(self, catalog):
-        assert r.is_frontier_slice_model("grok-4.7")
-        assert not r.is_frontier_model("grok-4.7")           # no frontier floor/gate on it, like Neon
-        assert not r.is_frontier_slice_model("grok-code-fast-1x-mini")
+class TestFrontierSliceRouting:
 
     def test_slice_tokens_match_the_whole_model_id(self, catalog):
-        """Adversary PR 899 LOW-2: `grok-*` must not make a fast or mini Grok, or a namespaced one, a frontier-slice model."""
-        for model in ("grok-4.7", "grok-4.10", "grok-5 --effort high", "grok-*", "GROK-4.7", "Gemini-4-Neon-High"):    # the id family, the unresolved glob, any case
-            assert r.is_frontier_slice_model(model), model
         for model in ("grok-4.7-fast", "grok-3-mini", "cursor/grok-4", "xgrok-4", "grok-4-mini --effort high", "grok-bot"):
             assert not r.is_frontier_slice_model(model), model
-        for model in ("gemini-4-neon", "gemini-4-neon --effort high", "gemini-*-neon", "gemini-*-neon --effort high",
+        for model in ("Gemini-4-Neon-High", "gemini-4-neon", "gemini-4-neon --effort high", "gemini-*-neon", "gemini-*-neon --effort high",
                       "gemini-4-neon-high", "gemini-4.1-neon-high --effort high", "gemini-*-neon-high"):
             assert r.is_frontier_slice_model(model), model
         for model in ("gemini-4-neon-xhigh", "gemini-4-neon-preview", "antigravity/gemini-4-neon",
                       "antigravity/gemini-4-neon-high"):
             assert not r.is_frontier_slice_model(model), model
 
-    def test_an_underspent_cursor_pool_does_not_lift_grok_to_the_first_frontier_pick(self, catalog):
-        """Adversary PR 899 MED-1: the burn-first bonus (4.0) used to put cursor-grok (r4) ahead of Astra/Fable r1/r2 on a month of
-        unspent Cursor quota; a frontier slice is not spent to burn quota on a pool outside `frontier_models`."""
+    def test_an_underspent_gemini_pool_does_not_lift_carbon_to_the_first_frontier_pick(self, catalog):
+        """The burn-first bonus must not overtake a frontier-tier pool."""
         from datetime import UTC, datetime, timedelta
-        catalog({"cursor": self.CURSOR, "codex": CODEX})
+        catalog({"codex": CODEX, **AGY})
         resets = (datetime.now(UTC) + timedelta(days=20)).isoformat()
         month = 30 * 24 * 60
         q = {s.name: {"remaining": 70.0, "age_s": 0, "windows": {"weekly": 70.0}} for s in r.SERVICES}
-        q["cursor-grok"] = {"remaining": 85.0, "age_s": 0, "windows": {"monthly": 85.0}, "pace_ratio": 0.3,
+        q["antigravity-carbon"] = {"remaining": 85.0, "age_s": 0, "windows": {"monthly": 85.0}, "pace_ratio": 0.3,
                             "resets_at": resets, "window_minutes": month}
         assert r.expected_waste(85.0, 0.3, resets, month) >= r.BURN_FIRST_WASTE_MIN       # the bonus WOULD have applied
         got = r.route("frontier", quota=q)
@@ -483,12 +497,11 @@ class TestCursorGrokRoute:
         # still reachable by rank when the better frontier pools have no room
         for name in ("codex", "claude"):
             q[name] = {"remaining": 0.0, "age_s": 0, "windows": {"weekly": 0.0}}
-        assert r.route("frontier", quota=q).service.name == "antigravity-neon"       # tail: Neon r3, Carbon r4, cursor-grok r6
+        assert r.route("frontier", quota=q).service.name == "antigravity-neon"       # tail: Neon r3, Carbon r4
 
     def test_a_hot_astra_pool_still_beats_a_slice_only_frontier_pool(self, catalog):
-        """Adversary PR 899 r2 MED-1: the pace penalty (3.0 on frontier) must not carry a frontier slice across the tier line to
-        Neon (r3) or cursor-grok (r4) while a `frontier_models` pool has room."""
-        catalog({"cursor": self.CURSOR, "codex": CODEX, **AGY})
+        """Quota pressure cannot move a slice below frontier while Astra has room."""
+        catalog({"codex": CODEX, **AGY})
 
         def reading(pct, pace=None):
             d = {"remaining": pct, "age_s": 0, "windows": {"weekly": pct}}
@@ -496,7 +509,7 @@ class TestCursorGrokRoute:
                 d["pace_ratio"] = pace
             return d
         q = {s.name: reading(0.0) for s in r.SERVICES}
-        q.update({"codex": reading(70.0, 1.6), "cursor-grok": reading(95.0)})          # claude and Neon out
+        q.update({"codex": reading(70.0, 1.6), "antigravity-carbon": reading(95.0)})          # claude and Neon out
         got = r.route("frontier", quota=q)
         assert got is not None and got.service.name == "codex", got and got.service.name
         assert r.plan(["frontier"], quota=q)[0][1].service.name == "codex"
@@ -504,39 +517,38 @@ class TestCursorGrokRoute:
         assert r.route("frontier", quota=q).service.name in {"codex", "claude"}
         # the other way round: the slice-only pools still take frontier when no frontier_models pool has room
         q["codex"] = q["claude"] = reading(0.0)
-        assert r.route("frontier", quota=q).service.name in {"antigravity-neon", "cursor-grok"}
+        assert r.route("frontier", quota=q).service.name in {"antigravity-neon", "antigravity-carbon"}
         q["antigravity-neon"] = reading(0.0)
-        assert r.route("frontier", quota=q).service.name == "cursor-grok"
+        assert r.route("frontier", quota=q).service.name == "antigravity-carbon"
         # and the order only binds kind frontier: research keeps its ranks
-        assert r._frontier_slice_only(svc("cursor-grok"), "frontier") and not r._frontier_slice_only(svc("cursor-grok"), "research")
+        assert r._frontier_slice_only(svc("antigravity-carbon"), "frontier") and not r._frontier_slice_only(svc("antigravity-carbon"), "research")
         assert not r._frontier_slice_only(svc("codex"), "frontier") and not r._frontier_slice_only(svc("claude"), "frontier")
 
     def test_a_repo_frontier_order_overrides_the_slice_only_sort(self, catalog, monkeypatch):
         """Adversary PR 899 r3 note 1: a repo's declared `frontier_order` is an operator override and is checked before the
         slice-only tier term; without it the same quota routes codex."""
-        catalog({"cursor": self.CURSOR, "codex": CODEX})
+        catalog({"codex": CODEX, **AGY})
         q = {s.name: {"remaining": 0.0, "age_s": 0, "windows": {"weekly": 0.0}} for s in r.SERVICES}
-        q["codex"] = q["cursor-grok"] = {"remaining": 80.0, "age_s": 0, "windows": {"weekly": 80.0}}
+        q["codex"] = q["antigravity-carbon"] = {"remaining": 80.0, "age_s": 0, "windows": {"weekly": 80.0}}
         assert r.route("frontier", quota=q, repo="x").service.name == "codex"
-        monkeypatch.setattr(r, "repo_frontier_order", lambda repo: ("cursor-grok", "codex") if repo == "x" else ())
-        assert r.route("frontier", quota=q, repo="x").service.name == "cursor-grok"
+        monkeypatch.setattr(r, "repo_frontier_order", lambda repo: ("antigravity-carbon", "codex") if repo == "x" else ())
+        assert r.route("frontier", quota=q, repo="x").service.name == "antigravity-carbon"
         assert r.route("frontier", quota=q, repo="y").service.name == "codex"
 
-    def test_the_frontier_tail_is_neon_then_carbon_then_grok(self, catalog):
-        """2026-11-30: Antigravity Gemini pool routes Neon (r3) then Carbon (r4), ahead of cursor-grok (r6).
-        The tail is ordered by static rank, so pressure cannot swap it."""
-        catalog({"cursor": self.CURSOR, "codex": CODEX, **AGY})
+    def test_the_frontier_tail_is_neon_then_carbon(self, catalog):
+        """The tail is ordered by static rank, so pressure cannot swap it."""
+        catalog({"codex": CODEX, **AGY})
 
         def reading(pct):
             return {"remaining": pct, "age_s": 0, "windows": {"weekly": pct}}
         q = {s.name: reading(0.0) for s in r.SERVICES}
-        q.update({"antigravity-neon": reading(100.0), "antigravity-carbon": reading(100.0), "cursor-grok": reading(100.0)})
+        q.update({"antigravity-neon": reading(100.0), "antigravity-carbon": reading(100.0)})
         assert r.route("frontier", quota=q).service.name == "antigravity-neon"
         q["antigravity-neon"] = reading(0.0)
         assert r.route("frontier", quota=q).service.name == "antigravity-carbon"
         q["antigravity-carbon"] = reading(0.0)
-        assert r.route("frontier", quota=q).service.name == "cursor-grok"
-        # a thin Carbon and a full Grok: pressure does not reorder the tail (Carbon at the frontier floor)
+        assert r.route("frontier", quota=q) is None
+        # Pressure does not reorder the tail.
         q["antigravity-carbon"] = reading(60.0)
         assert r.route("frontier", quota=q).service.name == "antigravity-carbon"
         q["antigravity-neon"] = reading(60.0)
@@ -548,7 +560,7 @@ class TestCursorGrokRoute:
         """Adversary PR 911 LOW-1: `fallback_after` sorts ahead of the repo position, so a fallback listed first is still behind
         a codex that has room."""
         import dataclasses
-        catalog({"cursor": self.CURSOR, "codex": CODEX, **AGY})
+        catalog({"codex": CODEX, **AGY})
         fb = dataclasses.replace(svc("antigravity-carbon"), fallback_after=("codex", "claude"))
         monkeypatch.setattr(r, "SERVICES", tuple(fb if s.name == "antigravity-carbon" else s for s in r.SERVICES))
         q = {s.name: {"remaining": 0.0, "age_s": 0, "windows": {"weekly": 0.0}} for s in r.SERVICES}
@@ -558,42 +570,15 @@ class TestCursorGrokRoute:
         q["codex"] = {"remaining": 0.0, "age_s": 0, "windows": {"weekly": 0.0}}
         assert r.route("frontier", quota=q, repo="x").service.name == "antigravity-carbon"
 
-    def test_a_lapsed_login_falls_back_to_the_last_resolved_grok_from_state(self, catalog):
-        """A5: an unreadable catalog or one with no match keeps the last good id from state (docs B4a said `unresolved`)."""
-        catalog({"cursor": self.CURSOR})
-        assert r.suggest_model(svc("cursor-grok"), "research", {}) == "grok-4.7"           # records it in the state file
-        catalog({"cursor": ["default", "composer-2.5"]})
-        res = r.resolve_family("cursor", "grok-*")
-        assert res.model == "grok-4.7" and res.source != "unresolved", res
-
     def test_the_static_burn_first_flag_does_not_lift_a_non_frontier_model_either(self, catalog, monkeypatch):
-        catalog({"cursor": self.CURSOR, "codex": CODEX})
+        catalog({"codex": CODEX, **AGY})
         import dataclasses
-        grok = dataclasses.replace(svc("cursor-grok"), burn_first=True)
-        monkeypatch.setattr(r, "SERVICES", tuple(grok if s.name == "cursor-grok" else s for s in r.SERVICES))
+        carbon = dataclasses.replace(svc("antigravity-carbon"), burn_first=True)
+        monkeypatch.setattr(r, "SERVICES", tuple(carbon if s.name == "antigravity-carbon" else s for s in r.SERVICES))
         q = {s.name: {"remaining": 70.0, "age_s": 0, "windows": {"weekly": 70.0}} for s in r.SERVICES}
-        q["cursor-grok"] = {"remaining": 95.0, "age_s": 0, "windows": {"weekly": 95.0}}
+        q["antigravity-carbon"] = {"remaining": 95.0, "age_s": 0, "windows": {"weekly": 95.0}}
         got = r.route("frontier", quota=q)
-        assert got is not None and got.service.name != "cursor-grok", got.service.name
-
-    def test_adjust_does_not_refuse_it_for_frontier(self, catalog):
-        import route_adjust as ra
-        catalog({"cursor": self.CURSOR})
-        choice = r.Choice(svc("cursor-grok"), 50.0, 0.0, model="grok-4.7", kind="frontier")
-        assert ra._refusal(r, "frontier", choice, {"never_target": ["omp"]}) is None
-
-    def test_routes_for_research_and_frontier_only_when_its_pool_has_room(self, catalog):
-        catalog({"cursor": self.CURSOR})
-        reading = {"remaining": 80.0, "age_s": 0, "windows": {"weekly": 80.0}}
-        q = {s.name: {"remaining": 0.0, "age_s": 0, "windows": {"weekly": 0.0}} for s in r.SERVICES}
-        for kind in ("research", "frontier"):
-            assert r.route(kind, quota=q) is None or r.route(kind, quota=q).service.name != "cursor-grok"
-            q["cursor-grok"] = reading
-            got = r.route(kind, quota=q)
-            assert got is not None and got.service.name == "cursor-grok", kind
-            assert got.model.split()[0] == "grok-4.7"
-            q["cursor-grok"] = {"remaining": 0.0, "age_s": 0, "windows": {"weekly": 0.0}}
-
+        assert got is not None and got.service.name != "antigravity-carbon", got.service.name
 
 class TestThinkingOptionIdsCatalog:
     """Paseo separated effort out of antigravity model ids into `thinkingOptionIds` (2026-11-23)."""
@@ -710,13 +695,14 @@ class TestThinkingOptionIdsCatalog:
         assert not r.is_frontier_model("gemini-4-argon --effort high")
         assert not r.is_frontier_model("gemini-4-argon-high")
 
-    def test_models_and_show_stay_quiet_against_new_antigravity_catalog(self, catalog, capsys):
+    def test_models_and_show_stay_quiet_against_new_antigravity_catalog(self, catalog, capsys, monkeypatch):
         catalog({"codex": CODEX, "cursor": ["grok-4.7"], **AGY})
         assert r.main(["models"]) == 0
         out = capsys.readouterr().out
         assert "gemini-*-neon" in out and "gemini-4-neon" in out and "[catalog, antigravity]" in out
         assert "gemini-*-carbon" in out and "gemini-4-carbon" in out
         assert "state" not in out and "unresolved" not in out
+        monkeypatch.setattr(r, "SERVICES", [s for s in r.SERVICES if s.acp_agent == "antigravity"])
         assert r.model_family_lines(changed_only=True) == []
 
     def test_active_hold_on_legacy_suffix_family_preserves_thinking_and_state(self, catalog, monkeypatch):

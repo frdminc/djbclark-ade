@@ -1,0 +1,2 @@
+### Fixed
+- `bin/ade_fleet_doctor.py` no longer raises false `load_watch_unsuccessful` alerts during an in-progress `com.djbclark.load-watch.service` oneshot tick (`ActiveState=activating` / `SubState=start`) when the local beacon is fresh, and repairs missing/broken `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` for `systemctl --user` probes and repairs without overriding a working environment (#1866).

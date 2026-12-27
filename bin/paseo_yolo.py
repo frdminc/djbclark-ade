@@ -52,6 +52,7 @@ RETIRED_PROVIDERS = frozenset({
     "omp",
     "opencode",
     "crush",
+    "cursor",
     "agy",
 })
 
@@ -170,7 +171,7 @@ def plan_unattended_config(
                           mechanism="mode", reason="native catalog marks one unattended mode")
             return result
     control_rows = controls.get("controls") if isinstance(controls, dict) and not controls.get("error") else None
-    if (hermes_profile or pid in {"cursor", "grok"}) and isinstance(control_rows, list) and any(
+    if (hermes_profile or pid == "grok") and isinstance(control_rows, list) and any(
         isinstance(c, dict) and c.get("type") == "toggle" and c.get("key") == "auto_accept"
         for c in control_rows
     ):

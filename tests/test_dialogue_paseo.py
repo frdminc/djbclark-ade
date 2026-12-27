@@ -71,7 +71,9 @@ def test_a_non_idle_wait_or_a_missing_reply_fails_the_route(tmp_path):
 
 
 def test_dynamic_provider_does_not_silently_fall_back_to_prompting_mode(tmp_path):
-    r, calls = world(tmp_path, [{"kind":"paseo","provider":"cursor","model":"grok-4.7"}])
+    providers = [{"provider": "grok", "status": "available", "enabled": "Enabled"}]
+    r, calls = world(tmp_path, [{"kind":"paseo","provider":"grok","model":"grok-4.7"}],
+                     FAKE_PASEO_PROVIDERS=json.dumps(providers))
     assert r.returncode == 1 and "no verified unattended mode" in r.stdout
     assert not any(c[0] == "run" for c in calls)
 

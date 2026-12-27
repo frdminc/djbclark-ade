@@ -13,15 +13,15 @@ jobs:
       run:
         working-directory: experiments/temporal-small
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: lts/*
       - run: timeout 240 npm install
       - run: npm ls --all
       - name: Run local task/approval/restart/idempotency experiment
         run: timeout 240 npm test
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         if: always()
         with:
           name: temporal-experiment-dependencies

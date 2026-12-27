@@ -62,7 +62,7 @@ $D gate                               # dry run of the final-word state-file gat
 $D final --phase 4-final              # gate, then the final-word turn
 $D recover astra --phase 3-sections --from FILE   # pasted recovery, headed recovered_from
 $D costs                              # per-phase prompt/trial/reply words from costs.jsonl
-$D prompt grok --phase 3-sections [--final]       # build a prompt only, to inspect it
+$D prompt neon --phase 3-sections [--final]       # build a prompt only, to inspect it
 $D strip FILE                         # show what the noise strip would remove
 $D inventory [--root D] [--baseline REV] [--skip NAME]   # the Markdown inventory (section 5a)
 python3 -I ~/.claude/skills/dialogue/scripts/cite_transcript.py <transcript.md> <evidence.jsonl>
@@ -164,28 +164,23 @@ Each turn runs a model for many minutes: in an interactive session start `round`
    turn text. A `set` entry with an effort key (`reasoning_effort=high`) becomes `--thinking high`; other
    `set` entries are ignored. Always give a `model`. `claude` (`claude -p --model <m> --effort <e>`, prompt on
    stdin, `CLAUDECODE` unset) and `cmd` (any argv with `{prompt}`/`{cwd}`) are unchanged.
-3. Defaults: the cursor route was the unprobed second route until 2026-11-07, when it was listed as the Grok
-   seat's first route (the Cursor grok model, not the never-routed `grok`/`grok-bot` providers) — as of 2026-11-12 (#568), CLI `resolve_launch_mode` only allows catalog-mode
-   providers (`claude`, `codex`, `antigravity`, `copilot`) and raises `ModeUnavailable` for `cursor` on CLI
-   `dialogue.py` launches because Cursor requires the SDK `auto_accept` control hook
-   (the standalone xAI CLI retired 2026-11-07; grok-bot is the other possible occupant; override a `paseo`
-   seat to a catalog-mode provider or use a `cmd` route); Fable `claude -p --model claude-fable-5-2 --effort high`;
-   **Astra `codex` / `gpt-6-astra` with `reasoning_effort=xhigh`**. Astra via copilot is reserved to the
-   ai-heaven lead session (operator ruling 2026-10-10); never configure it elsewhere. The second route
-   in the example (the `claude` provider for Fable) is unprobed: run `probe` before relying on them.
+3. Defaults: Claude Fable, Codex Astra, and Antigravity Neon are the three
+   families. The example gives Neon the final word for a new run. Probe the
+   selected routes before starting. Use Grok only at the operator's explicit
+   request and observe the hold through 2026-12-29. CLI launches need a
+   catalog-backed mode. For an explicitly requested native Grok seat, use the
+   Paseo UI and the file-based turn workflow.
 4. Routing never changes authority: the final-word model's rulings stand whichever route
    carried them.
 5. **Moving a seat off a spent pool: env overrides, no config edit.** For seat `<SEAT>` (the
-   `models` key upper-cased, non-alphanumerics to `_`: `fable` -> `FABLE`, `grok-x` -> `GROK_X`):
+   `models` key upper-cased, non-alphanumerics to `_`: `fable` -> `FABLE`, `neon-x` -> `NEON_X`):
    `DIALOGUE_<SEAT>_MODEL=<m>` replaces `model` on every `paseo`/`acp`/`claude` route of that seat;
    `DIALOGUE_<SEAT>_AGENT=<a>` turns the seat's first route into the Paseo provider `<a>` (keeping the
    route's model unless `_MODEL` is set; its `set` list and `effort` are dropped);
    `DIALOGUE_<SEAT>_SET=k=v,k2=v2` replaces the first route's `set` list (empty clears);
    `DIALOGUE_<SEAT>_POOL=<label>` changes the `aiuse` pool the quota wait reads. Examples:
    `DIALOGUE_FABLE_MODEL=claude-opus-5-5` (an explicit operator choice only: 2026-10-10 it was the answer to a spent Fable cap, but since 2026-11-13 a spent Fable window means wait and `bin/fable-wait add`, never a quiet Opus seat);
-   `DIALOGUE_GROK_AGENT=codex DIALOGUE_GROK_MODEL=gpt-6.1-sol DIALOGUE_GROK_POOL="Codex 5-hour"`
-   (CLI `resolve_launch_mode` only allows catalog-mode providers while Cursor requires the SDK `auto_accept`
-   control hook; OpenCode/omp seats are retired; Pi is the sole 3rd-party TUI — do not point CLI overrides at them).
+   `DIALOGUE_NEON_MODEL=gemini-4-carbon` (an explicit switch within the same Gemini pool).
    The turn prints the override, `costs.jsonl` records it (`route`, `override`), and the
    prompt header tells the model which model holds the seat. Run `probe` with the same
    variables set before relying on the new route.

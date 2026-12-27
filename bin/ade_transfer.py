@@ -35,7 +35,7 @@ import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, FrozenSet, Iterator, List, Mapping, Optional, Sequence, Tuple, Type
+from typing import Any, Callable, Dict, FrozenSet, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple, Type
 
 try:
     import tomllib  # type: ignore[import-not-found]
@@ -60,12 +60,14 @@ STAGES: Tuple[str, ...] = (
 )
 
 STAGE_STATUS_PENDING = "pending"
+STAGE_STATUS_IN_PROGRESS = "in_progress"
 STAGE_STATUS_DONE = "done"
 STAGE_STATUS_FAILED = "failed"
 STAGE_STATUS_SKIPPED_DRY_RUN = "skipped_dry_run"
 
 VALID_STAGE_STATUSES = frozenset({
     STAGE_STATUS_PENDING,
+    STAGE_STATUS_IN_PROGRESS,
     STAGE_STATUS_DONE,
     STAGE_STATUS_FAILED,
     STAGE_STATUS_SKIPPED_DRY_RUN,
@@ -857,6 +859,25 @@ def _validate_uuid_mapping(raw: Any, label: str) -> None:
         validate_uuid(str(v), f"{label} value")
 
 
+def _validate_owned_dest_transport(raw: Any, label: str) -> str:
+    if not isinstance(raw, str) or not raw or _has_control_chars(raw):
+        raise TransferValidationError(f"{label} must be a non-empty string without control characters")
+    if raw == "local":
+        return raw
+    if raw.startswith("ssh:"):
+        target = raw[len("ssh:"):]
+        validate_host_or_server(target, f"{label} ssh target")
+        return raw
+    if raw.startswith("dest_cmd:"):
+        cmd = raw[len("dest_cmd:"):]
+        if not cmd or _has_control_chars(cmd) or cmd.strip() != cmd:
+            raise TransferValidationError(f"invalid {label} dest_cmd target: {raw!r}")
+        return raw
+    raise TransferValidationError(
+        f"{label} must be 'local', 'ssh:<target>', or 'dest_cmd:<cmd>', got {raw!r}"
+    )
+
+
 def validate_ledger(data: Mapping[str, Any]) -> Dict[str, Any]:
     if not isinstance(data, dict):
         raise TransferValidationError("ledger must be a JSON object")
@@ -896,6 +917,34 @@ def validate_ledger(data: Mapping[str, Any]) -> Dict[str, Any]:
             if "source_agent_settings" in arts and isinstance(arts["source_agent_settings"], dict):
                 for k in arts["source_agent_settings"]:
                     validate_uuid(str(k), f"{name}.source_agent_settings key")
+            if "owned_dest_transfer_id" in arts and arts["owned_dest_transfer_id"] is not None:
+                validate_transfer_id(str(arts["owned_dest_transfer_id"]))
+            if "owned_dest_sync_mode" in arts and arts["owned_dest_sync_mode"] is not None:
+                if arts["owned_dest_sync_mode"] not in ("local", "rsync"):
+                    raise TransferValidationError(
+                        f"ledger {name}.owned_dest_sync_mode must be 'local' or 'rsync', got {arts['owned_dest_sync_mode']!r}"
+                    )
+            if "owned_dest_transport" in arts and arts["owned_dest_transport"] is not None:
+                _validate_owned_dest_transport(arts["owned_dest_transport"], f"ledger {name}.owned_dest_transport")
+            if "owned_dest_cwds" in arts and arts["owned_dest_cwds"] is not None:
+                if not isinstance(arts["owned_dest_cwds"], list) or not all(
+                    isinstance(p, str) and p for p in arts["owned_dest_cwds"]
+                ):
+                    raise TransferValidationError(f"ledger {name}.owned_dest_cwds must be a list of paths")
+                for p in arts["owned_dest_cwds"]:
+                    validate_abs_path(p, f"{name}.owned_dest_cwds entry")
+            if "owned_dest_dir_ids" in arts and arts["owned_dest_dir_ids"] is not None:
+                raw_dir_ids = arts["owned_dest_dir_ids"]
+                if not isinstance(raw_dir_ids, dict):
+                    raise TransferValidationError(f"ledger {name}.owned_dest_dir_ids must be a JSON object")
+                for p, ident in raw_dir_ids.items():
+                    if not isinstance(p, str) or not p:
+                        raise TransferValidationError(f"ledger {name}.owned_dest_dir_ids key must be a path")
+                    validate_abs_path(p, f"{name}.owned_dest_dir_ids key")
+                    if _parse_dest_dir_id(ident) is None:
+                        raise TransferValidationError(
+                            f"ledger {name}.owned_dest_dir_ids[{p!r}] must contain non-negative integer st_dev and st_ino"
+                        )
     return dict(data)
 
 
@@ -1008,10 +1057,13 @@ def create_new_ledger(path: Path, ledger: Dict[str, Any], *, force: bool = False
 
 
 def _is_git_metadata_path(rel_path: str) -> bool:
-    """Return True if a relative path is `.git` or inside a `.git/` metadata directory."""
+    """Return True ONLY if a relative path is top-level `.git` or inside the top-level `.git/` directory.
+
+    Nested `sub/.git/...` directories remain subject to normal build-cache and secret-deny filtering.
+    """
     norm = SyncPolicy._norm_rel(rel_path)
     parts = [p for p in norm.split("/") if p]
-    return ".git" in parts
+    return bool(parts) and parts[0] == ".git"
 
 
 def _is_broad_substring_glob(pattern: str) -> bool:
@@ -1124,6 +1176,14 @@ class SyncPolicy:
         is_dir: bool = False,
         tracked: bool = False,
     ) -> Tuple[bool, Optional[str]]:
+        """Check whether ``rel_path`` matches secret-deny rules.
+
+        For git-tracked paths (``tracked=True``), this check is a **best-effort guardrail / early warning**,
+        not a cryptographic security barrier against leaking already-committed secrets: git-tracked blobs and
+        history already travel inside top-level ``.git/objects``, and narrower filenames such as
+        ``config/secrets.yaml``, ``k8s/secret.yaml``, or ``client_secret_*.json`` are not blocked by
+        tracked-file filename rules.
+        """
         if not rel_path.startswith("/") and _is_git_metadata_path(rel_path):
             return False, None
         # Check explicit allow exceptions (never broadening is_dir prefix allow so ~/.ssh/known_hosts never allows ~/.ssh).
@@ -1436,8 +1496,10 @@ def build_rsync_args(
             raise TransferValidationError(f"invalid ssh_bin: {ssh_bin!r}")
         argv.extend(["-e", f"{shlex.quote(ssh_bin)} -o BatchMode=yes"])
 
-    # 0. MED #3: NEVER apply build-cache or secret-deny excludes inside `.git` metadata (refs/logs/objects).
-    argv.extend(["--include", "/.git", "--include", "/.git/***", "--include", "**/.git", "--include", "**/.git/***"])
+    # 0. MED #3 + LOW #2: NEVER apply build-cache or secret-deny excludes inside top-level `.git` metadata
+    #    (refs/logs/objects). Leading `/` anchors strictly to transfer root so nested `sub/.git/...` directories
+    #    remain subject to normal build-cache and secret-deny filtering.
+    argv.extend(["--include", "/.git", "--include", "/.git/***"])
 
     # 1. Preserve git-tracked files that would otherwise match untracked-only broad deny globs (e.g. *secret* on
     #    docs/secret-deny.md, MED #4) OR build-cache patterns (e.g. pkg/build/gen.py, H2), while excluding
@@ -1505,10 +1567,12 @@ def filter_sync_tree(
 ) -> Dict[str, Any]:
     """Classify every relative path in src_root into included, excluded_cache, excluded_secret, or refused.
 
-    `.git` metadata directories are preserved intact (never filtered by cache or name-glob deny rules).
-    Git-tracked files are never dropped by build-cache exclusions or broad untracked substring globs;
-    git-tracked real secret material is refused fail-closed. Both file and directory symlinks are checked
-    for secret-denied targets (with ``~/`` home-relative expansion) and root escape.
+    Only the workspace's top-level `.git` metadata is exempt from cache and name-glob deny rules; nested
+    `*/.git/...` directories remain subject to normal filtering. Git-tracked files are never dropped by
+    build-cache exclusions or broad untracked substring globs, while tracked-file secret checks act as a
+    best-effort guardrail / early warning (not a cryptographic barrier, because already-committed blobs travel
+    inside top-level `.git/objects`). Both file and directory symlinks are checked for secret-denied targets
+    (with ``~/`` home-relative expansion) and root escape.
     """
     root = Path(validate_abs_path(str(src_root), "src_root"))
     if not root.is_dir():
@@ -1647,6 +1711,229 @@ def filter_sync_tree(
     }
 
 
+def _expand_expected_dirs(
+    expected_files: Iterable[str],
+    expected_dirs: Iterable[str],
+) -> FrozenSet[str]:
+    """Return normalized expected relative directory paths including all ancestor directories."""
+    dir_acc: set[str] = set()
+    for raw_d in expected_dirs:
+        norm_d = SyncPolicy._norm_rel(raw_d)
+        if not norm_d:
+            continue
+        parts = [p for p in norm_d.split("/") if p]
+        for idx in range(1, len(parts) + 1):
+            dir_acc.add("/".join(parts[:idx]))
+    for raw_f in expected_files:
+        norm_f = SyncPolicy._norm_rel(raw_f)
+        if not norm_f:
+            continue
+        parts = [p for p in norm_f.split("/") if p]
+        for idx in range(1, len(parts)):
+            dir_acc.add("/".join(parts[:idx]))
+    return frozenset(dir_acc)
+
+
+def _remove_dir_tree_nofollow(
+    dir_fd: int,
+    display_root: Path,
+    *,
+    exc_cls: Type[TransferError] = TransferError,
+) -> int:
+    """Recursively remove all entries inside an already-opened O_NOFOLLOW|O_DIRECTORY fd without following symlinks."""
+    st_dir = os.fstat(dir_fd)
+    if not stat.S_ISDIR(st_dir.st_mode):
+        raise exc_cls(f"refusing non-directory fd during prune: {display_root!r}")
+    if (stat.S_IMODE(st_dir.st_mode) & 0o700) != 0o700:
+        with contextlib.suppress(OSError):
+            os.fchmod(dir_fd, stat.S_IMODE(st_dir.st_mode) | 0o700)
+
+    removed = 0
+    for name in sorted(os.listdir(dir_fd)):
+        child_display = display_root / name
+        try:
+            st = os.lstat(name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            # Never follow symlinks: unlink the symlink itself so external targets remain untouched.
+            os.unlink(name, dir_fd=dir_fd)
+            removed += 1
+        elif stat.S_ISDIR(st.st_mode):
+            child_fd = _open_no_follow_dir_fd(
+                name,
+                dir_fd=dir_fd,
+                display=str(child_display),
+                exc_cls=exc_cls,
+            )
+            try:
+                removed += _remove_dir_tree_nofollow(child_fd, child_display, exc_cls=exc_cls)
+            finally:
+                os.close(child_fd)
+            os.rmdir(name, dir_fd=dir_fd)
+            removed += 1
+        else:
+            os.unlink(name, dir_fd=dir_fd)
+            removed += 1
+    return removed
+
+
+def _prune_extra_dest_entries(
+    dst_root_fd: int,
+    dst_root: Path,
+    expected_files: Iterable[str],
+    expected_dirs: Iterable[str],
+) -> int:
+    """Prune destination-only files, symlinks, and unwanted directories via O_NOFOLLOW dir-FDs."""
+    expected_file_set = frozenset(SyncPolicy._norm_rel(p) for p in expected_files if p)
+    expected_dir_set = _expand_expected_dirs(expected_file_set, expected_dirs)
+
+    def _walk(cur_fd: int, rel_prefix: str) -> int:
+        removed = 0
+        for name in sorted(os.listdir(cur_fd)):
+            rel = f"{rel_prefix}/{name}" if rel_prefix else name
+            display = dst_root / rel
+            try:
+                st = os.lstat(name, dir_fd=cur_fd)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                if rel in expected_dir_set:
+                    raise TransferError(f"refusing symlink at expected destination directory: {display!r}")
+                if rel not in expected_file_set:
+                    os.unlink(name, dir_fd=cur_fd)
+                    removed += 1
+            elif stat.S_ISDIR(st.st_mode):
+                child_fd = _open_no_follow_dir_fd(
+                    name,
+                    dir_fd=cur_fd,
+                    display=str(display),
+                    exc_cls=TransferError,
+                )
+                if rel in expected_dir_set:
+                    try:
+                        removed += _walk(child_fd, rel)
+                    finally:
+                        os.close(child_fd)
+                else:
+                    try:
+                        removed += _remove_dir_tree_nofollow(child_fd, display, exc_cls=TransferError)
+                    finally:
+                        os.close(child_fd)
+                    os.rmdir(name, dir_fd=cur_fd)
+                    removed += 1
+            else:
+                if rel in expected_dir_set or rel not in expected_file_set:
+                    os.unlink(name, dir_fd=cur_fd)
+                    removed += 1
+        return removed
+
+    return _walk(dst_root_fd, "")
+
+
+def find_unexpected_dest_entries(
+    dest_root: Path,
+    expected_files: Iterable[str],
+    *,
+    expected_dirs: Optional[Iterable[str]] = None,
+    exclude_git_metadata: bool = False,
+) -> List[str]:
+    """Return sorted relative paths in dest_root outside expected_files/expected_dirs via O_NOFOLLOW dir-FDs."""
+    dst = Path(validate_abs_path(str(dest_root), "dest_root"))
+    expected_file_set = frozenset(SyncPolicy._norm_rel(p) for p in expected_files if p)
+    expected_dir_set: Optional[FrozenSet[str]] = (
+        _expand_expected_dirs(expected_file_set, expected_dirs) if expected_dirs is not None else None
+    )
+
+    unexpected: List[str] = []
+    root_fd, _ = _open_or_create_dir_fd_from_root(
+        dst,
+        create=False,
+        label="destination root",
+        exc_cls=TransferError,
+    )
+
+    def _scan(cur_fd: int, rel_prefix: str) -> None:
+        for name in sorted(os.listdir(cur_fd)):
+            rel = f"{rel_prefix}/{name}" if rel_prefix else name
+            if exclude_git_metadata and _is_git_metadata_path(rel):
+                continue
+            try:
+                st = os.lstat(name, dir_fd=cur_fd)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                if rel not in expected_file_set:
+                    unexpected.append(rel)
+            elif stat.S_ISDIR(st.st_mode):
+                child_fd = _open_no_follow_dir_fd(
+                    name,
+                    dir_fd=cur_fd,
+                    display=str(dst / rel),
+                    exc_cls=TransferError,
+                )
+                before_count = len(unexpected)
+                try:
+                    _scan(child_fd, rel)
+                finally:
+                    os.close(child_fd)
+                if expected_dir_set is not None and rel not in expected_dir_set and len(unexpected) == before_count:
+                    unexpected.append(rel + "/")
+            else:
+                if rel not in expected_file_set:
+                    unexpected.append(rel)
+
+    try:
+        _scan(root_fd, "")
+    finally:
+        os.close(root_fd)
+    return sorted(unexpected)
+
+
+def _parse_dest_dir_id(raw: Any) -> Optional[Tuple[int, int]]:
+    """Return ``(st_dev, st_ino)`` if ``raw`` holds valid non-bool non-negative integer identity fields."""
+    if not isinstance(raw, Mapping):
+        return None
+    dev = raw.get("st_dev")
+    ino = raw.get("st_ino")
+    if isinstance(dev, bool) or not isinstance(dev, int) or dev < 0:
+        return None
+    if isinstance(ino, bool) or not isinstance(ino, int) or ino < 0:
+        return None
+    return (dev, ino)
+
+
+def _open_and_verify_owned_local_dest_fd(
+    dst: Path,
+    expected_dir_id: Tuple[int, int],
+    *,
+    label: str,
+) -> int:
+    """Open an existing local destination without following symlinks and verify its ``(st_dev, st_ino)``."""
+    fd, _ = _open_or_create_dir_fd_from_root(
+        dst,
+        create=False,
+        label=label,
+        exc_cls=TransferError,
+    )
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise TransferError(f"{label} is not a directory: {dst}")
+        actual_dir_id = (int(st.st_dev), int(st.st_ino))
+        if actual_dir_id != expected_dir_id:
+            raise TransferError(
+                f"{label} directory identity mismatch for {dst}: "
+                f"expected (st_dev={expected_dir_id[0]}, st_ino={expected_dir_id[1]}), "
+                f"got (st_dev={actual_dir_id[0]}, st_ino={actual_dir_id[1]}); "
+                "refusing to prune or overwrite a replacement directory"
+            )
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def copy_safe_tree(
     src_root: Path,
     dest_root: Path,
@@ -1654,6 +1941,9 @@ def copy_safe_tree(
     *,
     dry_run: bool = False,
     allow_nonempty_dest: bool = False,
+    prune_extra: bool = False,
+    claim_empty_dest: Optional[Callable[[Path, Tuple[int, int]], None]] = None,
+    expected_dest_dir_id: Optional[Tuple[int, int]] = None,
     git_bin: str = "git",
     allowed_abs_roots: Sequence[Path] = (),
     home: Optional[Path] = None,
@@ -1670,19 +1960,10 @@ def copy_safe_tree(
         reasons = "; ".join(f"{r['path']}: {r['reason']}" for r in classified["refused"][:5])
         raise TransferError(f"sync refused unsafe paths: {reasons}")
     if dry_run:
-        return {**classified, "copied": 0, "dry_run": True}
+        return {**classified, "copied": 0, "pruned": 0, "dry_run": True}
 
     src = Path(validate_abs_path(str(src_root), "src_root"))
     dst = Path(validate_abs_path(str(dest_root), "dest_root"))
-
-    # L7: Require destination root to be absent or an empty directory unless explicitly opted in.
-    if not allow_nonempty_dest:
-        dest_check = _inspect_local_dest_empty_or_absent(dst, label="destination root")
-        if not dest_check["empty"]:
-            raise TransferError(
-                f"destination root is non-empty ({dest_check['entry_count']} entries): {dst}; "
-                "refusing to copy over stale files (pass --allow-nonempty-dest to override)"
-            )
 
     expected_symlinks: Mapping[str, str] = classified.get("included_symlinks") or {}
     src_root_fd, _ = _open_or_create_dir_fd_from_root(
@@ -1692,14 +1973,45 @@ def copy_safe_tree(
         exc_cls=TransferError,
     )
     dst_root_fd = -1
+    pruned = 0
     try:
-        dst_root_fd, _ = _open_or_create_dir_fd_from_root(
-            dst,
-            mode=0o755,
-            create=True,
-            label="destination root",
-            exc_cls=TransferError,
-        )
+        if not allow_nonempty_dest and expected_dest_dir_id is not None:
+            dst_root_fd = _open_and_verify_owned_local_dest_fd(
+                dst,
+                expected_dest_dir_id,
+                label="destination root",
+            )
+            can_prune = prune_extra
+        else:
+            dst_root_fd, _ = _open_or_create_dir_fd_from_root(
+                dst,
+                mode=0o755,
+                create=True,
+                label="destination root",
+                exc_cls=TransferError,
+            )
+            if not allow_nonempty_dest:
+                entry_count = len(os.listdir(dst_root_fd))
+                if entry_count:
+                    raise TransferError(
+                        f"destination root is non-empty ({entry_count} entries): {dst}; "
+                        "refusing to copy over stale files (pass --allow-nonempty-dest to override)"
+                    )
+                dst_st = os.fstat(dst_root_fd)
+                if not stat.S_ISDIR(dst_st.st_mode):
+                    raise TransferError(f"destination root is not a directory: {dst}")
+                if claim_empty_dest is not None:
+                    claim_empty_dest(dst, (int(dst_st.st_dev), int(dst_st.st_ino)))
+                can_prune = False
+            else:
+                can_prune = prune_extra
+        if can_prune:
+            pruned = _prune_extra_dest_entries(
+                dst_root_fd,
+                dst,
+                classified["included"],
+                classified["included_dirs"],
+            )
         for rel_dir in classified["included_dirs"]:
             parts = Path(rel_dir).parts
             sub_fd = _ensure_safe_subdir_fd(dst_root_fd, parts, dst, exc_cls=TransferError)
@@ -1738,7 +2050,7 @@ def copy_safe_tree(
         if dst_root_fd >= 0:
             os.close(dst_root_fd)
         os.close(src_root_fd)
-    return {**classified, "copied": copied, "dry_run": False}
+    return {**classified, "copied": copied, "pruned": pruned, "dry_run": False}
 
 
 # ---------------------------------------------------------------------------
@@ -1878,6 +2190,124 @@ def _ensure_within(target: Path, boundary: Path, label: str) -> None:
         raise TransferValidationError(f"{label} escapes target root {boundary}: {target}") from exc
 
 
+def _rewrite_dot_git_pointer_bytes(
+    raw_bytes: bytes,
+    mappings: Sequence[Tuple[str, str]],
+) -> Optional[Tuple[bytes, str, str]]:
+    """Deterministically rewrite a ``.git`` ``gitdir:`` pointer file payload if matched."""
+    raw = raw_bytes.decode("utf-8")
+    lines = raw.splitlines(keepends=True)
+    if not lines or not lines[0].startswith("gitdir:"):
+        return None
+    raw_target = lines[0][len("gitdir:"):].strip()
+    if not os.path.isabs(raw_target):
+        return None
+    if ".." in Path(raw_target).parts:
+        raise TransferValidationError(f"path traversal in .git gitdir pointer: {raw_target!r}")
+    replaced = _replace_prefix_mappings(raw_target, mappings)
+    if replaced is None or replaced == raw_target:
+        return None
+    ending = "\n" if lines[0].endswith("\n") else ""
+    new_text = f"gitdir: {replaced}{ending}" + "".join(lines[1:])
+    return new_text.encode("utf-8"), raw_target, replaced
+
+
+def _rewrite_worktree_pointer_bytes(
+    raw_bytes: bytes,
+    mappings: Sequence[Tuple[str, str]],
+) -> Optional[Tuple[bytes, str, str]]:
+    """Deterministically rewrite a ``.git/worktrees/*/gitdir|commondir`` payload if matched."""
+    raw = raw_bytes.decode("utf-8")
+    stripped = raw.strip()
+    if not os.path.isabs(stripped):
+        return None
+    if ".." in Path(stripped).parts:
+        raise TransferValidationError(f"path traversal in worktree pointer: {stripped!r}")
+    replaced = _replace_prefix_mappings(stripped, mappings)
+    if replaced is None or replaced == stripped:
+        return None
+    new_text = replaced + ("\n" if raw.endswith("\n") else "")
+    return new_text.encode("utf-8"), stripped, replaced
+
+
+def _rewrite_hook_shebang_bytes(
+    raw_bytes: bytes,
+    mappings: Sequence[Tuple[str, str]],
+) -> Optional[Tuple[bytes, str, str]]:
+    """Deterministically rewrite a bash or mapped-prefix hook shebang line if matched."""
+    if b"\x00" in raw_bytes or not raw_bytes.startswith(b"#!"):
+        return None
+    newline_idx = raw_bytes.find(b"\n")
+    first_bytes = raw_bytes if newline_idx == -1 else raw_bytes[:newline_idx]
+    rest_bytes = b"" if newline_idx == -1 else raw_bytes[newline_idx:]
+    try:
+        first_line = first_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    shebang_body = first_line[2:].strip()
+    tokens = shebang_body.split(None, 1)
+    if not tokens:
+        return None
+    interp = tokens[0]
+    trailing = (" " + tokens[1]) if len(tokens) > 1 else ""
+    new_first: Optional[str] = None
+    if interp in _BASH_SHEBANG_TARGETS:
+        new_first = f"#!/usr/bin/env bash{trailing}"
+    else:
+        replaced = _replace_prefix_mappings(interp, mappings)
+        if replaced is not None and replaced != interp:
+            new_first = f"#!{replaced}{trailing}"
+    if new_first is None or new_first == first_line:
+        return None
+    return new_first.encode("utf-8") + rest_bytes, first_line, new_first
+
+
+def _expected_rewritten_extra_file_bytes(
+    src_root: Path,
+    rel: str,
+    path_mappings: Sequence[Tuple[str, str]],
+) -> Optional[bytes]:
+    """Return expected rewritten bytes ONLY for exact rewrite-eligible nested metadata files."""
+    norm = SyncPolicy._norm_rel(rel)
+    parts = Path(norm).parts
+    if not norm or not parts or any(p in ("", ".", "..") for p in parts):
+        return None
+    if parts[-1] == ".git":
+        max_bytes = 1024 * 1024
+        rewriter: Callable[[bytes, Sequence[Tuple[str, str]]], Optional[Tuple[bytes, str, str]]] = _rewrite_dot_git_pointer_bytes
+    elif len(parts) >= 4 and parts[-4] == ".git" and parts[-3] == "worktrees" and parts[-1] in ("gitdir", "commondir"):
+        max_bytes = 1024 * 1024
+        rewriter = _rewrite_worktree_pointer_bytes
+    elif len(parts) >= 3 and parts[-3] == ".git" and parts[-2] == "hooks" and not parts[-1].endswith(".sample"):
+        max_bytes = 4 * 1024 * 1024
+        rewriter = _rewrite_hook_shebang_bytes
+    else:
+        return None
+
+    safe_root = Path(validate_abs_path(str(src_root), "src_root"))
+    root_fd, _ = _open_or_create_dir_fd_from_root(safe_root, create=False, label="src_root", exc_cls=TransferError)
+    try:
+        parent_fd = _open_subdir_fd_readonly(root_fd, parts[:-1], safe_root, exc_cls=TransferError)
+        try:
+            raw_bytes, _ = _read_regular_file_in_dir_fd(
+                parent_fd,
+                parts[-1],
+                max_bytes=max_bytes,
+                display=str(safe_root / norm),
+                exc_cls=TransferError,
+            )
+        finally:
+            os.close(parent_fd)
+    finally:
+        os.close(root_fd)
+
+    try:
+        rewritten = rewriter(raw_bytes, path_mappings)
+    except (UnicodeDecodeError, TransferValidationError):
+        return None
+    return rewritten[0] if rewritten is not None else None
+
+
 def rewrite_git_pointers(
     dest_root: Path,
     old_root: str,
@@ -1923,15 +2353,14 @@ def rewrite_git_pointers(
                                     raise TransferValidationError(f"path traversal in .git gitdir pointer: {dot_git}")
                             else:
                                 _ensure_within(current_dir / raw_target, root, ".git relative gitdir")
-                            replaced = _replace_prefix_mappings(raw_target, mappings)
-                            if replaced is not None and replaced != raw_target:
-                                ending = "\n" if lines[0].endswith("\n") else ""
-                                new_text = f"gitdir: {replaced}{ending}" + "".join(lines[1:])
+                            ptr_res = _rewrite_dot_git_pointer_bytes(raw_bytes, mappings)
+                            if ptr_res is not None:
+                                new_bytes, before, after = ptr_res
                                 if not dry_run:
                                     _atomic_write_bytes_in_dir_fd(
                                         cur_fd,
                                         ".git",
-                                        new_text.encode("utf-8"),
+                                        new_bytes,
                                         mode=mode,
                                         display=str(dot_git),
                                         refuse_existing_symlink=True,
@@ -1940,8 +2369,8 @@ def rewrite_git_pointers(
                                 rewritten.append({
                                     "file": str(dot_git),
                                     "kind": "dot_git",
-                                    "before": raw_target,
-                                    "after": replaced,
+                                    "before": before,
+                                    "after": after,
                                 })
                             else:
                                 unchanged += 1
@@ -1984,27 +2413,25 @@ def rewrite_git_pointers(
                                             if os.path.isabs(stripped):
                                                 if ".." in Path(stripped).parts:
                                                     raise TransferValidationError(f"path traversal in {ptr}: {stripped!r}")
-                                                replaced = _replace_prefix_mappings(stripped, mappings)
-                                                if replaced is not None and replaced != stripped:
-                                                    new_text = replaced + ("\n" if raw.endswith("\n") else "")
-                                                    if not dry_run:
-                                                        _atomic_write_bytes_in_dir_fd(
-                                                            entry_fd,
-                                                            fname,
-                                                            new_text.encode("utf-8"),
-                                                            mode=mode,
-                                                            display=str(ptr),
-                                                            refuse_existing_symlink=True,
-                                                            exc_cls=TransferValidationError,
-                                                        )
-                                                    rewritten.append({
-                                                        "file": str(ptr),
-                                                        "kind": f"worktree_{fname}",
-                                                        "before": stripped,
-                                                        "after": replaced,
-                                                    })
-                                                else:
-                                                    unchanged += 1
+                                            wt_res = _rewrite_worktree_pointer_bytes(raw_bytes, mappings)
+                                            if wt_res is not None:
+                                                new_bytes, before, after = wt_res
+                                                if not dry_run:
+                                                    _atomic_write_bytes_in_dir_fd(
+                                                        entry_fd,
+                                                        fname,
+                                                        new_bytes,
+                                                        mode=mode,
+                                                        display=str(ptr),
+                                                        refuse_existing_symlink=True,
+                                                        exc_cls=TransferValidationError,
+                                                    )
+                                                rewritten.append({
+                                                    "file": str(ptr),
+                                                    "kind": f"worktree_{fname}",
+                                                    "before": before,
+                                                    "after": after,
+                                                })
                                             else:
                                                 unchanged += 1
                                     finally:
@@ -2067,32 +2494,14 @@ def rewrite_hook_shebangs(
                         if b"\x00" in raw_bytes or not raw_bytes.startswith(b"#!"):
                             continue
                         scanned += 1
-                        newline_idx = raw_bytes.find(b"\n")
-                        first_bytes = raw_bytes if newline_idx == -1 else raw_bytes[:newline_idx]
-                        rest_bytes = b"" if newline_idx == -1 else raw_bytes[newline_idx:]
-                        try:
-                            first_line = first_bytes.decode("utf-8")
-                        except UnicodeDecodeError:
-                            continue
-                        shebang_body = first_line[2:].strip()
-                        tokens = shebang_body.split(None, 1)
-                        if not tokens:
-                            continue
-                        interp = tokens[0]
-                        trailing = (" " + tokens[1]) if len(tokens) > 1 else ""
-                        new_first: Optional[str] = None
-                        if interp in _BASH_SHEBANG_TARGETS:
-                            new_first = f"#!/usr/bin/env bash{trailing}"
-                        else:
-                            replaced = _replace_prefix_mappings(interp, mappings)
-                            if replaced is not None and replaced != interp:
-                                new_first = f"#!{replaced}{trailing}"
-                        if new_first is not None and new_first != first_line:
+                        hook_res = _rewrite_hook_shebang_bytes(raw_bytes, mappings)
+                        if hook_res is not None:
+                            new_bytes, before, after = hook_res
                             if not dry_run:
                                 _atomic_write_bytes_in_dir_fd(
                                     hooks_fd,
                                     hook.name,
-                                    new_first.encode("utf-8") + rest_bytes,
+                                    new_bytes,
                                     mode=mode,
                                     display=str(hook),
                                     refuse_existing_symlink=True,
@@ -2100,8 +2509,8 @@ def rewrite_hook_shebangs(
                                 )
                             rewritten.append({
                                 "file": str(hook),
-                                "before": first_line,
-                                "after": new_first,
+                                "before": before,
+                                "after": after,
                             })
                 finally:
                     os.close(hooks_fd)
@@ -2297,7 +2706,7 @@ def read_git_tracked_state(repo_path: Path, *, git_bin: str = "git", timeout_s: 
     ls_sha = _sha256_bytes(b"\x00".join(tracked_entries))
 
     st_proc = subprocess.run(
-        [git_bin, "-C", path_str, "status", "--porcelain=v1", "-z", "-uno"],
+        [git_bin, "--no-optional-locks", "-C", path_str, "status", "--porcelain=v1", "-z", "-uno"],
         capture_output=True,
         check=False,
         timeout=timeout_s,
@@ -2313,7 +2722,7 @@ def read_git_tracked_state(repo_path: Path, *, git_bin: str = "git", timeout_s: 
     ][:10]
 
     diff_head_proc = subprocess.run(
-        [git_bin, "-C", path_str, "diff", "HEAD", "--binary"],
+        [git_bin, "--no-optional-locks", "-C", path_str, "diff", "HEAD", "--binary"],
         capture_output=True,
         check=False,
         timeout=timeout_s,
@@ -2323,7 +2732,7 @@ def read_git_tracked_state(repo_path: Path, *, git_bin: str = "git", timeout_s: 
         raise TransferError(f"git diff HEAD failed for {path_str}: {detail}")
 
     diff_cached_proc = subprocess.run(
-        [git_bin, "-C", path_str, "diff", "--cached", "--binary"],
+        [git_bin, "--no-optional-locks", "-C", path_str, "diff", "--cached", "--binary"],
         capture_output=True,
         check=False,
         timeout=timeout_s,
@@ -2421,7 +2830,7 @@ def compute_workspace_fingerprint(
         _refs, refs_sha = read_git_refs(safe_path, git_bin=git_bin, timeout_s=timeout_s)
         tracked_files = _git_ls_files_in_repo(safe_path, git_bin=git_bin, timeout_s=timeout_s)
         st_proc = subprocess.run(
-            [git_bin, "-C", str(safe_path), "status", "--porcelain=v1", "-z"],
+            [git_bin, "--no-optional-locks", "-C", str(safe_path), "status", "--porcelain=v1", "-z"],
             capture_output=True,
             check=False,
             timeout=timeout_s,
@@ -2430,7 +2839,7 @@ def compute_workspace_fingerprint(
             detail = _sanitize_error_snippet((st_proc.stderr or st_proc.stdout).decode("utf-8", errors="replace"))
             raise TransferError(f"git status failed for {safe_path}: {detail}")
         diff_proc = subprocess.run(
-            [git_bin, "-C", str(safe_path), "diff", "HEAD", "--binary"],
+            [git_bin, "--no-optional-locks", "-C", str(safe_path), "diff", "HEAD", "--binary"],
             capture_output=True,
             check=False,
             timeout=timeout_s,
@@ -2439,7 +2848,7 @@ def compute_workspace_fingerprint(
             detail = _sanitize_error_snippet((diff_proc.stderr or diff_proc.stdout).decode("utf-8", errors="replace"))
             raise TransferError(f"git diff HEAD failed for {safe_path}: {detail}")
         cached_proc = subprocess.run(
-            [git_bin, "-C", str(safe_path), "diff", "--cached", "--binary"],
+            [git_bin, "--no-optional-locks", "-C", str(safe_path), "diff", "--cached", "--binary"],
             capture_output=True,
             check=False,
             timeout=timeout_s,
@@ -3061,6 +3470,20 @@ class DestinationTransport:
     def is_configured(self) -> bool:
         return self.kind != "none"
 
+    @property
+    def ownership_identity(self) -> Optional[str]:
+        if self.kind == "local":
+            return "local"
+        if self.kind == "ssh":
+            if not self.dest_ssh:
+                return None
+            return f"ssh:{validate_host_or_server(self.dest_ssh, '--dest-ssh')}"
+        if self.kind == "dest_cmd":
+            if not self.dest_cmd or _has_control_chars(self.dest_cmd) or self.dest_cmd.strip() != self.dest_cmd:
+                return None
+            return f"dest_cmd:{self.dest_cmd}"
+        return None
+
     def resolve_tool(self, tool_name: str) -> str:
         ade_tools = {
             "ade-host-parity": self.tools.ade_host_parity,
@@ -3317,6 +3740,10 @@ def build_transfer_plan(cfg: TransferConfig) -> Dict[str, Any]:
             tplan_cmd.extend(["--lead", lead])
     else:
         tplan_cmd.extend(["--repo", cfg.repo])
+    if cfg.dest_parity_report is not None:
+        # Same threading the stage-2 planner call does: a pre-supplied destination
+        # parity report binds the plan to the checked destination, in both stages.
+        tplan_cmd.extend(["--dest-parity-report", str(cfg.dest_parity_report)])
     tplan_cmd.extend([
         "--dest-server", cfg.dest_server_id,
         "--dest-root", cfg.dest_root,
@@ -3996,7 +4423,7 @@ class TransferController:
             ls_sha = _sha256_bytes(b"\x00".join(tracked_entries))
 
             sproc = self.dest_transport.run(
-                [git_bin, "-C", safe_path, "status", "--porcelain=v1", "-z", "-uno"],
+                [git_bin, "--no-optional-locks", "-C", safe_path, "status", "--porcelain=v1", "-z", "-uno"],
                 operation=f"git status --porcelain ({name})",
                 env=self.cfg.env,
             )
@@ -4007,7 +4434,7 @@ class TransferController:
             porcelain_preview = [item for item in (sproc.stdout or "").split("\x00") if item][:10]
 
             dhproc = self.dest_transport.run(
-                [git_bin, "-C", safe_path, "diff", "HEAD", "--binary"],
+                [git_bin, "--no-optional-locks", "-C", safe_path, "diff", "HEAD", "--binary"],
                 operation=f"git diff HEAD ({name})",
                 env=self.cfg.env,
             )
@@ -4017,7 +4444,7 @@ class TransferController:
             diff_head_bytes = (dhproc.stdout or "").encode("utf-8", errors="surrogateescape")
 
             dcproc = self.dest_transport.run(
-                [git_bin, "-C", safe_path, "diff", "--cached", "--binary"],
+                [git_bin, "--no-optional-locks", "-C", safe_path, "diff", "--cached", "--binary"],
                 operation=f"git diff --cached ({name})",
                 env=self.cfg.env,
             )
@@ -4054,12 +4481,17 @@ class TransferController:
     def _check_dest_workspaces_empty_or_absent(
         self,
         workspace_mappings: Sequence[Mapping[str, str]],
+        *,
+        skip_paths: FrozenSet[str] = frozenset(),
     ) -> None:
-        """L7: Verify every destination_cwd is absent or empty before copying/rsyncing (unless opted in)."""
+        """L7 + LOW #3: Verify every unowned destination_cwd is absent or empty before copying/rsyncing."""
         if self.cfg.allow_nonempty_dest:
             return
+        to_check = [ws for ws in workspace_mappings if ws["destination_cwd"] not in skip_paths]
+        if not to_check:
+            return
         if self.dest_transport.kind == "local":
-            for ws in workspace_mappings:
+            for ws in to_check:
                 dst_ws = Path(ws["destination_cwd"])
                 chk = _inspect_local_dest_empty_or_absent(dst_ws, label=f"destination workspace {ws['label']}")
                 if not chk["empty"]:
@@ -4070,7 +4502,7 @@ class TransferController:
                     )
             return
 
-        payload = {"paths": [ws["destination_cwd"] for ws in workspace_mappings]}
+        payload = {"paths": [ws["destination_cwd"] for ws in to_check]}
         remote_argv = _command_argv(
             self.dest_transport.resolve_tool("ade-transfer"),
             "check-dest-empty",
@@ -4088,9 +4520,9 @@ class TransferController:
             raise TransferError(f"destination empty-directory check failed (exit {proc.returncode}): {err}")
         parsed = _parse_json_stdout(proc, "ade-transfer check-dest-empty")
         results = parsed.get("results") if isinstance(parsed, dict) else None
-        if not isinstance(results, list) or len(results) != len(workspace_mappings):
+        if not isinstance(results, list) or len(results) != len(to_check):
             raise TransferError(f"destination check-dest-empty returned invalid response: {parsed}")
-        for idx, ws in enumerate(workspace_mappings):
+        for idx, ws in enumerate(to_check):
             res = results[idx]
             if not isinstance(res, dict) or not res.get("empty"):
                 cnt = res.get("entry_count", "?") if isinstance(res, dict) else "?"
@@ -4105,7 +4537,7 @@ class TransferController:
         workspace_mappings: Sequence[Mapping[str, str]],
         classified_by_label: Mapping[str, Mapping[str, Any]],
     ) -> Dict[str, Any]:
-        """MED #2(b)/(c): Verify content parity of copied untracked & gitignored non-cache files across hosts."""
+        """Verify byte parity (accounting only for deterministic metadata rewrites) and rewritten symlinks."""
         path_mappings = _ordered_path_mappings(
             workspace_mappings,
             source_root=self.cfg.source_root,
@@ -4125,6 +4557,18 @@ class TransferController:
                 if (not is_git or (not _is_git_metadata_path(rel) and rel not in tracked))
             ]
             checked_counts[label] = len(extra_rel_paths)
+            if self.cfg.sync_mode == "local" and not self.cfg.allow_nonempty_dest:
+                unexpected_dest = find_unexpected_dest_entries(
+                    dst_ws,
+                    classified["included"],
+                    expected_dirs=classified.get("included_dirs"),
+                    exclude_git_metadata=is_git,
+                )
+                if unexpected_dest:
+                    preview = ", ".join(unexpected_dest[:10])
+                    raise TransferError(
+                        f"unexpected destination-only entries in {label} ({len(unexpected_dest)}): {preview}"
+                    )
             if not extra_rel_paths:
                 continue
             src_hashes = hash_relative_entries(src_ws, extra_rel_paths)
@@ -4157,14 +4601,21 @@ class TransferController:
                 s_item = src_hashes.get(rel) or {}
                 d_item = dst_hashes.get(rel) or {}
                 if s_item.get("kind") == "file":
+                    rewritten_bytes = _expected_rewritten_extra_file_bytes(src_ws, rel, path_mappings)
+                    if rewritten_bytes is not None:
+                        exp_size = len(rewritten_bytes)
+                        exp_sha = _sha256_bytes(rewritten_bytes)
+                    else:
+                        exp_size = s_item.get("size")
+                        exp_sha = s_item.get("sha256")
                     if (
                         d_item.get("kind") != "file"
-                        or d_item.get("size") != s_item.get("size")
-                        or d_item.get("sha256") != s_item.get("sha256")
+                        or d_item.get("size") != exp_size
+                        or d_item.get("sha256") != exp_sha
                     ):
                         raise TransferError(
                             f"copied file content parity mismatch for {label}/{rel}: "
-                            f"source={s_item.get('size')}B/{str(s_item.get('sha256'))[:12]} vs "
+                            f"expected={exp_size}B/{str(exp_sha)[:12]} vs "
                             f"dest={d_item.get('kind')}/{d_item.get('size')}B/{str(d_item.get('sha256'))[:12]}"
                         )
                 elif s_item.get("kind") == "symlink":
@@ -4245,7 +4696,19 @@ class TransferController:
                 "use --dest-ssh, --dest-cmd, or --local-dest instead"
             )
 
+        # L1: When --dest-cmd is used without --dest-ssh, refuse default plain-ssh rsync bypassing --dest-cmd.
+        if (
+            self.cfg.sync_mode == "rsync"
+            and self.dest_transport.kind == "dest_cmd"
+            and "rsync" not in self.cfg.tools.explicit_tools
+        ):
+            raise TransferError(
+                "refusing --sync-mode rsync with --dest-cmd without explicit --rsync-bin or --dest-ssh: "
+                "default rsync would use plain ssh to dest_host instead of the verified --dest-cmd transport"
+            )
+
         total_copied = 0
+        total_pruned = 0
         excluded_cache: List[str] = []
         excluded_secret: List[Dict[str, str]] = []
         workspace_exclusions: Dict[str, Dict[str, Any]] = {}
@@ -4253,9 +4716,59 @@ class TransferController:
         rsync_invocations: List[List[str]] = []
         allowed_roots = (Path(self.cfg.source_root),)
 
-        # L7: Require every destination_cwd to be absent or empty before copying/rsyncing (unless opted in).
+        # LOW #3: If resuming Stage 3 from a prior failed/in_progress --apply run of THIS transfer_id,
+        # destination_cwds already verified empty/absent and recorded as owned by this transfer_id may be
+        # resumed without requiring --allow-nonempty-dest (unrelated pre-populated dirs still fail closed).
+        stage_entry = self.ledger["stages"]["sync_repo_worktrees"]
+        prior_status = stage_entry.get("status")
+        prior_artifacts = stage_entry.get("artifacts") if isinstance(stage_entry.get("artifacts"), dict) else {}
+        requires_local_dir_id = self.cfg.sync_mode == "local" or self.dest_transport.kind == "local"
+        current_dest_transport = self.dest_transport.ownership_identity
+        prior_sync_mode = prior_artifacts.get("owned_dest_sync_mode")
+        prior_transport = prior_artifacts.get("owned_dest_transport")
+        resumable_owned_cwds: set[str] = set()
+        resumable_owned_dir_ids: Dict[str, Tuple[int, int]] = {}
+        if (
+            not dry_run
+            and prior_status in (STAGE_STATUS_FAILED, STAGE_STATUS_IN_PROGRESS)
+            and prior_artifacts.get("owned_dest_transfer_id") == self.cfg.transfer_id
+            and prior_sync_mode in ("local", "rsync")
+            and prior_sync_mode == self.cfg.sync_mode
+            and current_dest_transport is not None
+            and isinstance(prior_transport, str)
+            and prior_transport == current_dest_transport
+        ):
+            raw_owned = prior_artifacts.get("owned_dest_cwds")
+            raw_dir_ids = prior_artifacts.get("owned_dest_dir_ids")
+            if isinstance(raw_owned, list):
+                for raw_p in raw_owned:
+                    if isinstance(raw_p, str) and raw_p:
+                        norm_p = validate_abs_path(raw_p, "owned_dest_cwd")
+                        if requires_local_dir_id:
+                            if not isinstance(raw_dir_ids, dict):
+                                continue
+                            parsed_id = _parse_dest_dir_id(raw_dir_ids.get(norm_p))
+                            if parsed_id is None:
+                                continue
+                            resumable_owned_dir_ids[norm_p] = parsed_id
+                        resumable_owned_cwds.add(norm_p)
+
+        # L7: Require every unowned destination_cwd to be absent or empty before copying/rsyncing (unless opted in).
         if not dry_run:
-            self._check_dest_workspaces_empty_or_absent(workspace_mappings)
+            self._check_dest_workspaces_empty_or_absent(
+                workspace_mappings,
+                skip_paths=frozenset(resumable_owned_cwds),
+            )
+            if not self.cfg.allow_nonempty_dest and requires_local_dir_id and resumable_owned_dir_ids:
+                for ws in workspace_mappings:
+                    expected_id = resumable_owned_dir_ids.get(ws["destination_cwd"])
+                    if expected_id is not None:
+                        fd = _open_and_verify_owned_local_dest_fd(
+                            Path(ws["destination_cwd"]),
+                            expected_id,
+                            label=f"destination workspace {ws['label']}",
+                        )
+                        os.close(fd)
 
         # MED #2(a): Compute source workspace fingerprints BEFORE copying so edits during copy fail closed!
         pre_copy_fingerprints: Dict[str, Dict[str, Any]] = {}
@@ -4270,6 +4783,50 @@ class TransferController:
                         allowed_abs_roots=allowed_roots,
                     ),
                 }
+
+        # Untyped legacy receipts and mismatched sync modes or transports are never carried forward.
+        # Local destinations require per-workspace (st_dev, st_ino) claims captured after the empty check.
+        owned_keys = (
+            "owned_dest_transfer_id",
+            "owned_dest_sync_mode",
+            "owned_dest_transport",
+            "owned_dest_cwds",
+            "owned_dest_dir_ids",
+        )
+        owned_dest_cwds = set(resumable_owned_cwds)
+        owned_dest_dir_ids: Dict[str, Dict[str, int]] = {
+            p: {"st_dev": dev, "st_ino": ino}
+            for p, (dev, ino) in resumable_owned_dir_ids.items()
+        }
+        in_prog_arts = dict(prior_artifacts)
+        for k in owned_keys:
+            in_prog_arts.pop(k, None)
+
+        def _persist_dest_ownership() -> None:
+            if owned_dest_cwds and current_dest_transport is not None:
+                in_prog_arts["owned_dest_transfer_id"] = self.cfg.transfer_id
+                in_prog_arts["owned_dest_sync_mode"] = self.cfg.sync_mode
+                in_prog_arts["owned_dest_transport"] = current_dest_transport
+                in_prog_arts["owned_dest_cwds"] = sorted(owned_dest_cwds)
+                if owned_dest_dir_ids:
+                    in_prog_arts["owned_dest_dir_ids"] = dict(sorted(owned_dest_dir_ids.items()))
+                else:
+                    in_prog_arts.pop("owned_dest_dir_ids", None)
+            else:
+                for k in owned_keys:
+                    in_prog_arts.pop(k, None)
+            stage_entry["artifacts"] = in_prog_arts
+            self._persist()
+
+        def _claim_local_dest(dst: Path, dir_id: Tuple[int, int]) -> None:
+            dst_str = str(dst)
+            owned_dest_cwds.add(dst_str)
+            owned_dest_dir_ids[dst_str] = {"st_dev": int(dir_id[0]), "st_ino": int(dir_id[1])}
+            _persist_dest_ownership()
+
+        if not dry_run:
+            stage_entry["status"] = STAGE_STATUS_IN_PROGRESS
+            _persist_dest_ownership()
 
         def _record_ws_exclusions(ws: Mapping[str, str], classified: Mapping[str, Any]) -> None:
             src_ws = Path(ws["source_cwd"])
@@ -4291,12 +4848,20 @@ class TransferController:
             }
 
         if self.cfg.sync_mode == "rsync":
-            # L1: When --dest-cmd is used without --dest-ssh, refuse default plain-ssh rsync bypassing --dest-cmd.
-            if self.dest_transport.kind == "dest_cmd" and "rsync" not in self.cfg.tools.explicit_tools:
-                raise TransferError(
-                    "refusing --sync-mode rsync with --dest-cmd without explicit --rsync-bin or --dest-ssh: "
-                    "default rsync would use plain ssh to dest_host instead of the verified --dest-cmd transport"
+            classified_list: List[Tuple[Mapping[str, str], Dict[str, Any]]] = []
+            for ws in workspace_mappings:
+                src_ws = Path(ws["source_cwd"])
+                classified = filter_sync_tree(
+                    src_ws,
+                    self.policy,
+                    git_bin=self.cfg.tools.git_bin,
+                    allowed_abs_roots=allowed_roots,
                 )
+                if classified["refused"]:
+                    reasons = "; ".join(f"{r['path']}: {r['reason']}" for r in classified["refused"][:5])
+                    raise TransferError(f"sync refused unsafe paths in {ws['label']}: {reasons}")
+                classified_list.append((ws, classified))
+
             if not dry_run and self.dest_transport.kind == "ssh":
                 mkdir_argv = ["mkdir", "-p", *(ws["destination_cwd"] for ws in workspace_mappings)]
                 mproc = self.dest_transport.run(
@@ -4308,18 +4873,9 @@ class TransferController:
                     err = _sanitize_error_snippet(mproc.stderr or mproc.stdout)
                     raise TransferError(f"failed to prepare destination directories (exit {mproc.returncode}): {err}")
 
-            for ws in workspace_mappings:
+            for ws, classified in classified_list:
                 src_ws = Path(ws["source_cwd"])
                 dst_ws = Path(ws["destination_cwd"])
-                classified = filter_sync_tree(
-                    src_ws,
-                    self.policy,
-                    git_bin=self.cfg.tools.git_bin,
-                    allowed_abs_roots=allowed_roots,
-                )
-                if classified["refused"]:
-                    reasons = "; ".join(f"{r['path']}: {r['reason']}" for r in classified["refused"][:5])
-                    raise TransferError(f"sync refused unsafe paths in {ws['label']}: {reasons}")
                 classified_by_label[ws["label"]] = classified
                 _record_ws_exclusions(ws, classified)
                 excluded_cache.extend(f"{ws['label']}/{p}" for p in classified["excluded_cache"])
@@ -4329,12 +4885,47 @@ class TransferController:
                 )
                 if self.dest_transport.kind == "local":
                     if not dry_run:
-                        fd, _ = _open_or_create_dir_fd_from_root(dst_ws, mode=0o755, create=True, label="destination workspace")
-                        os.close(fd)
+                        expected_id = (
+                            resumable_owned_dir_ids.get(ws["destination_cwd"])
+                            if not self.cfg.allow_nonempty_dest
+                            else None
+                        )
+                        if self.cfg.allow_nonempty_dest:
+                            fd, _ = _open_or_create_dir_fd_from_root(dst_ws, mode=0o755, create=True, label="destination workspace")
+                            os.close(fd)
+                        elif expected_id is not None:
+                            fd = _open_and_verify_owned_local_dest_fd(
+                                dst_ws,
+                                expected_id,
+                                label=f"destination workspace {ws['label']}",
+                            )
+                            os.close(fd)
+                        else:
+                            fd, _ = _open_or_create_dir_fd_from_root(dst_ws, mode=0o755, create=True, label="destination workspace")
+                            try:
+                                entry_count = len(os.listdir(fd))
+                                if entry_count:
+                                    raise TransferError(
+                                        f"destination workspace {ws['label']!r} ({dst_ws}) is non-empty "
+                                        f"({entry_count} entries); refusing to sync over stale files "
+                                        "(pass --allow-nonempty-dest to override)"
+                                    )
+                                dst_st = os.fstat(fd)
+                                if not stat.S_ISDIR(dst_st.st_mode):
+                                    raise TransferError(f"destination workspace {ws['label']!r} is not a directory: {dst_ws}")
+                                _claim_local_dest(dst_ws, (int(dst_st.st_dev), int(dst_st.st_ino)))
+                            finally:
+                                os.close(fd)
                     dest_spec = f"{str(dst_ws).rstrip('/')}/"
                 elif self.dest_transport.kind == "ssh":
+                    if not dry_run and not self.cfg.allow_nonempty_dest:
+                        owned_dest_cwds.add(ws["destination_cwd"])
+                        _persist_dest_ownership()
                     dest_spec = f"{self.dest_transport.dest_ssh}:{str(dst_ws).rstrip('/')}/"
                 else:
+                    if not dry_run and not self.cfg.allow_nonempty_dest:
+                        owned_dest_cwds.add(ws["destination_cwd"])
+                        _persist_dest_ownership()
                     dest_spec = f"{self.cfg.dest_host}:{str(dst_ws).rstrip('/')}/"
                 rsync_argv = build_rsync_args(
                     src_ws,
@@ -4353,33 +4944,41 @@ class TransferController:
                         err = _sanitize_error_snippet(proc.stderr or proc.stdout)
                         raise TransferError(f"rsync failed for {ws['label']} (exit {proc.returncode}): {err}")
                     total_copied += len(classified["included"])
-            ptr_report, hook_report, sym_report = self._run_dest_rewrites(workspace_mappings, dry_run=dry_run)
         else:
             for ws in workspace_mappings:
                 src_ws = Path(ws["source_cwd"])
                 dst_ws = Path(ws["destination_cwd"])
+                expected_dir_id = (
+                    resumable_owned_dir_ids.get(ws["destination_cwd"])
+                    if not self.cfg.allow_nonempty_dest
+                    else None
+                )
                 res = copy_safe_tree(
                     src_ws,
                     dst_ws,
                     self.policy,
                     dry_run=dry_run,
                     allow_nonempty_dest=self.cfg.allow_nonempty_dest,
+                    prune_extra=(self.cfg.allow_nonempty_dest or expected_dir_id is not None),
+                    claim_empty_dest=_claim_local_dest,
+                    expected_dest_dir_id=expected_dir_id,
                     git_bin=self.cfg.tools.git_bin,
                     allowed_abs_roots=allowed_roots,
                 )
                 classified_by_label[ws["label"]] = res
                 _record_ws_exclusions(ws, res)
                 total_copied += int(res.get("copied", 0))
+                total_pruned += int(res.get("pruned", 0))
                 excluded_cache.extend(f"{ws['label']}/{p}" for p in res.get("excluded_cache", []))
                 excluded_secret.extend(
                     {"path": f"{ws['label']}/{item['path']}", "pattern": item["pattern"]}
                     for item in res.get("excluded_secret", [])
                 )
-            ptr_report, hook_report, sym_report = self._run_dest_rewrites(workspace_mappings, dry_run=dry_run)
 
         src_repos, dst_repos = self._collect_repo_pairs(workspace_mappings)
         head_report: Dict[str, Any] = {"ok": True, "repos": {}}
         extras_parity_report: Dict[str, Any] = {"ok": True, "checked_files_by_workspace": {}}
+        ptr_report, hook_report, sym_report = self._run_dest_rewrites(workspace_mappings, dry_run=dry_run)
         if not dry_run:
             if src_repos:
                 head_report = verify_head_parity(
@@ -4390,7 +4989,9 @@ class TransferController:
                     dest_tracked_reader=self._make_dest_tracked_reader(),
                     check_tracked=True,
                 )
-            extras_parity_report = self._verify_copied_extras_parity(workspace_mappings, classified_by_label)
+            extras_parity_report = self._verify_copied_extras_parity(
+                workspace_mappings, classified_by_label,
+            )
 
         # MED #2(a) + H3: Recompute source workspace fingerprints AFTER copy & parity, fail closed if modified during copy!
         source_workspace_fingerprints: Dict[str, Dict[str, Any]] = {}
@@ -4419,11 +5020,12 @@ class TransferController:
             f"symlinks_rewritten={len(sym_report['rewritten'])}, "
             f"heads_verified={len(head_report.get('repos', {}))}"
         )
-        artifacts = {
+        artifacts: Dict[str, Any] = {
             "sync": {
                 "mode": self.cfg.sync_mode,
                 "workspaces": workspace_mappings,
                 "copied": total_copied,
+                "pruned": total_pruned,
                 "excluded_cache_count": len(excluded_cache),
                 "excluded_secret_count": len(excluded_secret),
                 "workspace_exclusions": workspace_exclusions,
@@ -4436,6 +5038,13 @@ class TransferController:
             "extras_parity": extras_parity_report,
             "source_workspace_fingerprints": source_workspace_fingerprints,
         }
+        if owned_dest_cwds and current_dest_transport is not None:
+            artifacts["owned_dest_transfer_id"] = self.cfg.transfer_id
+            artifacts["owned_dest_sync_mode"] = self.cfg.sync_mode
+            artifacts["owned_dest_transport"] = current_dest_transport
+            artifacts["owned_dest_cwds"] = sorted(owned_dest_cwds)
+            if owned_dest_dir_ids:
+                artifacts["owned_dest_dir_ids"] = dict(sorted(owned_dest_dir_ids.items()))
         return summary, artifacts
 
     # -- Stage 4: stage_transcripts_import ---------------------------------
@@ -5114,6 +5723,24 @@ class TransferController:
 
     # -- Stage 6: verify_retire_source -------------------------------------
 
+    def _post_drift_recovery_guidance(self) -> str:
+        """LOW #4: Return accurate, safe recovery instructions without referencing nonexistent flags."""
+        stage5_done = (
+            self.ledger.get("stages", {}).get("rebind_labels_coord", {}).get("status") == STAGE_STATUS_DONE
+        )
+        if stage5_done:
+            return (
+                "Stage 5 (rebind_labels_coord) has already moved destination labels/coordination ownership; "
+                "do not blindly re-sync over the live destination — inspect and manually reconcile "
+                "source/destination commits, worktree changes, and transcripts (or roll back/archive the "
+                "destination transfer and start a fresh transfer ID) before retiring source agents"
+            )
+        return (
+            "Stage 5 has not completed yet — start a fresh transfer ID (or reset the ledger with "
+            "`ade-transfer plan --write-ledger --force` and run a fresh `--apply` into a clean destination) "
+            "to re-sync cleanly"
+        )
+
     def _reverify_source_freshness_before_retire(self, manifest: Mapping[str, Any]) -> Dict[str, Any]:
         """H3 + MED #3: Re-run source quiet, verify source workspaces & transcripts did not advance,
         and verify every source git ref still exists with identical SHA on destination before retiring source."""
@@ -5128,7 +5755,8 @@ class TransferController:
         recorded_ws = self._stage_artifact("sync_repo_worktrees", "source_workspace_fingerprints")
         if not isinstance(recorded_ws, dict) or not recorded_ws:
             raise TransferError(
-                "missing Stage 3 source_workspace_fingerprints; refusing source retirement — re-sync required"
+                f"missing Stage 3 source_workspace_fingerprints; refusing source retirement — "
+                f"{self._post_drift_recovery_guidance()}"
             )
         for label, expected in sorted(recorded_ws.items()):
             if not isinstance(expected, dict) or not isinstance(expected.get("source_cwd"), str):
@@ -5146,7 +5774,7 @@ class TransferController:
             if current != expected:
                 raise TransferError(
                     f"source workspace {label!r} changed after Stage 3 sync (worktree/HEAD drift detected); "
-                    "refusing source retirement — invalidate Stages 2-4 and re-sync"
+                    f"refusing source retirement — {self._post_drift_recovery_guidance()}"
                 )
 
         # MED #3: Verify every source git ref exists on destination with identical object hash before retiring!
@@ -5178,7 +5806,8 @@ class TransferController:
                 if cur_size != entry.get("size") or cur_sha != entry.get("sha256"):
                     raise TransferError(
                         f"source transcript {tx_path} changed after Stage 4 staging "
-                        f"(size {entry.get('size')} -> {cur_size}); refusing source retirement — re-sync required"
+                        f"(size {entry.get('size')} -> {cur_size}); refusing source retirement — "
+                        f"{self._post_drift_recovery_guidance()}"
                     )
 
         return {
@@ -5675,7 +6304,7 @@ def _add_tool_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--allow-nonempty-dest",
         action="store_true",
-        help="Explicitly allow copying/rsyncing into a pre-populated destination workspace (with rsync --delete)",
+        help="Explicitly allow copying/rsyncing into a pre-populated destination workspace (pruning destination-only entries in both local and rsync --delete modes)",
     )
     parser.add_argument(
         "--allow-archive-worktree-with-excluded",
@@ -5689,7 +6318,14 @@ def _add_tool_args(parser: argparse.ArgumentParser) -> None:
         help=f"Timeout in seconds for `ade-tell-all-local quiet` (default: {QUIET_TIMEOUT_S})",
     )
     parser.add_argument("--fleet-config", default=None, help="Path to config/fleet.toml")
-    parser.add_argument("--secret-deny-policy", default=None, help="Path to config/secret_deny_policy.json")
+    parser.add_argument(
+        "--secret-deny-policy",
+        default=None,
+        help=(
+            "Path to config/secret_deny_policy.json (tracked-file checks are a best-effort guardrail; "
+            "already-committed content travels in top-level .git/objects)"
+        ),
+    )
 
 
 def _add_target_args(parser: argparse.ArgumentParser, *, required_fresh: bool) -> None:

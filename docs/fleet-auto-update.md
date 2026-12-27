@@ -371,10 +371,17 @@ Rollback per layer:
 | `~/ops` checkouts | no (agents commit there in place) | hold and a loud ping naming the bad commit; its owner reverts it upstream (C.4 rule 3) |
 | ADE jobs | yes | after the checkout rollback and relink: `ade-sched` ledger, reconcile back to the restored checkout's inventory |
 | user tools | no (S4 contract) | one retry, then reported; the evidence file names the previous version for a manual pin |
-| Paseo daemon, vps-hub | yes, inside `paseo-maintenance.service` (C.5), when the stage 9 Paseo checks fail after the restart | before the restart the unit records the running `ExecStart` store path. On failure it picks the **newest system generation whose `paseo.service` `ExecStart` equals that recorded store path** (`nix-env --list-generations -p /nix/var/nix/profiles/system`, reading each generation's `etc/systemd/system/paseo.service`), never simply "the previous one" (deferred restarts can leave several nightly generations that all carry the new build); if none matches, it refuses and pages. It switches with `nix-env -p /nix/var/nix/profiles/system --switch-generation <gen>` and `<gen>/bin/switch-to-configuration switch` (this also rolls back anything else that changed since, which is accepted), then runs **`systemctl restart paseo.service` explicitly**, because with `restartIfChanged = false` the switch alone leaves the bad daemon running. Then it checks that the running `ExecStart` equals the recorded path, runs the Paseo checks again, writes the hold, and **stops `nixos-upgrade.timer`** (noted in the hold, as D.6 does for the broker): otherwise the next nightly switch re-points `paseo.service` at the bad build, and any later restart (a crash, a reboot) would start it. Stopping the timer also stops OS security updates on vps-hub; the hold text says so, and the 3-day stuck-hold ping repeats it. The timer comes back when the bad daemon build is reverted on `deploy-vps-hub` and a human lifts the hold. A rollback whose checks also fail pages loudly. Rehearsed before G.3 takes effect: in a NixOS VM test (the `nixos/tests/` pattern) with a deliberately broken daemon build and two deferred generations, asserting that the recorded store path is the one running afterwards; then once attended on vps-hub |
+| Paseo daemon, vps-hub | yes, inside `paseo-maintenance.service` (C.5), when the stage 9 Paseo checks fail after the restart | before the restart the unit records the running `ExecStart` store path. On failure it picks the **newest system generation whose `paseo.service` `ExecStart` equals that recorded store path** (`nix-env --list-generations -p /nix/var/nix/profiles/system`, reading each generation's `etc/systemd/system/paseo.service`), never simply "the previous one" (deferred restarts can leave several nightly generations that all carry the new build); if none matches, it refuses and pages. It switches with `nix-env -p /nix/var/nix/profiles/system --switch-generation <gen>` and `<gen>/bin/switch-to-configuration switch` (this also rolls back anything else that changed since, which is accepted), then runs **`systemctl restart paseo.service` explicitly**, because with `restartIfChanged = false` the switch alone leaves the bad daemon running. It verifies the recorded running path, reruns the Paseo checks, and holds the failed Paseo build. Revert the affected Paseo input on `deploy-vps-hub` through protected promotion so later switches keep the known-good daemon while unrelated updates continue. Apply the rollback policy below. A rollback whose checks also fail pages loudly. Rehearsed before G.3 takes effect: in a NixOS VM test (the `nixos/tests/` pattern) with a deliberately broken daemon build and two deferred generations, asserting that the recorded store path is the one running afterwards; then once attended on vps-hub |
 | Paseo daemon, after an `ade-*` plugin or checkout change | yes | checkout rollback (row 1), then one more gated restart through the same unit |
 | Paseo app, Mac | n/a (attended) | `paseo-local-upgrade --rollback --apply` |
 | privileged | section D | |
+
+**Host update holds (operator ruling, 2026-12-25, [#1935](https://github.com/frdminc/djbclark-ade/issues/1935)).**
+Scope a hold to the failing component or its candidate build so unrelated updates, including OS security
+updates, continue. Never create or re-place `/var/lib/hermes-migration/upgrade.hold` or stop
+`nixos-upgrade.timer` outside a live rollback. If a live rollback needs a temporary pause, clear it and
+restore the timer before leaving the rollback. Keep the failed component on its known-good input through
+protected promotion. Never repoint the `hermes-held-staging` GC root on ordinary deploys.
 
 Reporting:
 
@@ -552,9 +559,9 @@ Proposed "privileged lane", for both components:
    as the switch finishes (until it exists they run at the updater's 05:15 start, so a broken broker can serve agents
    for up to about 75 minutes after a 04:00 switch: a stated residual), and on failure starts a
    root-owned oneshot unit (site-public, the same shape as `paseo-maintenance.service`) that switches to the previous
-   NixOS generation, stops `nixos-upgrade.timer` (so the next night does not switch the broken broker back in; the hold
-   text says this also stops OS security updates on vps-hub, and the 3-day stuck-hold ping repeats it) and re-runs the checks; the `deploy-vps-hub` head is then reverted through its protected promotion, approved by the operator, which also
-   re-enables the timer. Helper: `sudo-ask-grant-setup.sh --rollback --live`. Re-run the health checks, write
+   NixOS generation and reruns the checks. Hold the failed broker input and revert it on `deploy-vps-hub`
+   through operator-approved protected promotion. Follow the host update hold rule in the rollback table section.
+   Helper: `sudo-ask-grant-setup.sh --rollback --live`. Re-run the health checks, write
    `update-auto.hold`, ping. A rollback that also fails is the one event that pages loudly (every agent's secret
    resolution depends on it: the 2026-11-19 outage).
 7. **Who may trigger.** Only the per-host updater (Mac) or the declared NixOS path (vps-hub, through the protected

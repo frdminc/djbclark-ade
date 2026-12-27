@@ -365,7 +365,7 @@ def no_review_line(number: int, gate: dict[str, Any] | None) -> str:
     return f"# #{number} NO REVIEW (not a passing review): {', '.join(skipped)}"
 
 
-def collect(gh: str, repo: str, min_n: int) -> list[dict[str, Any]]:
+def collect(gh: str, repo: str, min_n: int, only: set[int] | None = None) -> list[dict[str, Any]]:
     # Open count can exceed 100 (2026-11-10: 151); a hard 100 dropped stack
     # bottoms (#334–#368) from classify/stacks paste output. Cap high enough
     # for this repo; still fail closed if gh truncates silently (we cannot
@@ -439,7 +439,9 @@ def collect(gh: str, repo: str, min_n: int) -> list[dict[str, Any]]:
         # A tip that would merge must also have every listed reviewer bot triaged on its exact head. Only those rows
         # pay the extra API calls (rule 26: a batch over every open PR would not).
         bots: dict[str, Any] | None = None
-        if klass == "merge_now":
+        # `only` (from --prs): a tip outside the named set is not gate-checked, because each check costs ~6 gh calls and a
+        # repo with many merge_now tips made `--prs N` run for minutes (2026-12-24); its row is not part of the answer.
+        if klass == "merge_now" and (only is None or n in only):
             bots = review_bot_gate(gh, repo, n)
             if bots["state"] in BOT_CLASS:
                 klass = BOT_CLASS[bots["state"]]
@@ -2069,11 +2071,6 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     a = ap.parse_args(argv)
-    try:
-        rows = collect(a.gh, a.repo, a.min)
-    except (RuntimeError, subprocess.TimeoutExpired, OSError) as e:
-        return die(str(e))
-
     pr_numbers: set[int] | None = None
     if a.prs.strip():
         try:
@@ -2082,6 +2079,10 @@ def main(argv: list[str] | None = None) -> int:
             return die("--prs must be comma-separated integers")
         if not pr_numbers:
             return die("--prs is empty")
+    try:
+        rows = collect(a.gh, a.repo, a.min, only=pr_numbers if a.cmd in ("classify", "merge-now") else None)
+    except (RuntimeError, subprocess.TimeoutExpired, OSError) as e:
+        return die(str(e))
 
     # classify heals every eligible open tip. merge-now heals only with --yes and
     # only the PRs named by --prs (a dry-run or a bare invoke never fires the Action).
@@ -2334,6 +2335,9 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.write("\n")
         return 0
 
+    if a.cmd == "classify" and pr_numbers is not None:
+        # rows outside --prs were not bot-gated (collect `only`), so never print them as if they were classified
+        rows = [r for r in rows if int(r["number"]) in pr_numbers]
     if a.json:
         json.dump(rows, sys.stdout, indent=2, sort_keys=True)
         sys.stdout.write("\n")

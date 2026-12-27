@@ -1,5 +1,7 @@
 # Multi-Host ADE & Paseo Config Sync, Cross-Host Agent Transfer, and `tendcf` / `fiefd` Offload
 
+> **Superseded in part (2026-12-19):** this is a dated snapshot. Where it says Hermes or Hermes leads run on `bigmac`, that was the pre-migration architecture. The Hermes host is now the single host in `config/ade.toml [lead_launch].hosts` (`vps-hub` since the 2026-12-19 migration, #1655).
+
 **Date:** 2026-12-18  
 **Issue:** [`frdminc/djbclark-ade#1612`](https://github.com/frdminc/djbclark-ade/issues/1612)  
 **Scope:** Read-only architecture and operations research across `frdminc/djbclark-ade`, `frdminc/fiefd`, and `frdminc/tendcf` (zero code or live host mutations).  
