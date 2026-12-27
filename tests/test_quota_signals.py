@@ -206,15 +206,11 @@ def test_own_fable_sublimit_still_binds(inputs):
     assert not fable['routable'] and fable['conserve']
 
 
-def test_cursor_grok_does_not_hide_empty_included_pools(inputs):
-    cursor = json.loads((FIXTURES / 'cursor-split.json').read_text())
-    pools = qs.evaluate(cursor, [], NOW, START, inputs[2])['pools']
-    cursor_pools = {p['pool']: p for p in pools if p['pool'].startswith('cursor/')}
-    assert cursor_pools['cursor/grok_bot']['routable']
-    assert cursor_pools['cursor/grok_bot']['remaining_percent'] == 82.072928
-    for family in ('total', 'auto', 'third_party'):
-        assert not cursor_pools[f'cursor/{family}']['routable']
-        assert cursor_pools[f'cursor/{family}']['reason'] == 'missing_or_ambiguous_pool'
+def test_shipped_grok_signal_expects_one_unified_pool(inputs):
+    configured = inputs[2]['pools']
+    assert [row for row in configured if row['provider'] in ('cursor', 'grok')] == [
+        {'provider': 'grok'},
+    ]
 
 
 @pytest.mark.parametrize('unknown_parent', [False, True])

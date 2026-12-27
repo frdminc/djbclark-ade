@@ -1682,7 +1682,6 @@ def verify_key_metadata(
         "anthropic": ("ANTHROPIC_API_KEY", "https://api.anthropic.com/v1/models"),
         "gemini": ("GEMINI_API_KEY", "https://generativelanguage.googleapis.com/v1beta/models"),
         "deepseek": ("DEEPSEEK_API_KEY", "https://api.deepseek.com/models"),
-        "cursor": ("CURSOR_API_KEY", "https://api.cursor.com/v1/me"),
         "github": ("FIRECRAWL_GITHUB_PUBLIC_TOKEN", "https://api.github.com/rate_limit"),
     }
     if provider == "telegram":
@@ -1778,9 +1777,6 @@ def verify_key_metadata(
             and row["name"].startswith("models/") and len(row["name"]) > len("models/")
             for row in models
         )
-    elif provider == "cursor":
-        key_name = payload.get("apiKeyName")
-        valid = isinstance(key_name, str) and bool(key_name)
     elif provider == "telegram":
         result = payload.get("result")
         token_id = result.get("id") if isinstance(result, dict) else None
@@ -2527,7 +2523,7 @@ def observe_pi_pools(
 
     When ``config/pi-pool-acceptance.toml`` is under ``root``, report ``warn`` for
     every pool still ``accepted = false`` (or missing for a routing Pi service).
-    Accepted pools (Cursor / Z.ai on the shipped file) stay quiet: they are not
+    Accepted pools (such as Z.ai) stay quiet: they are not
     named in a warn detail. A fully-accepted file is ``ok``.
 
     Observe-only: never writes ``accepted=true`` and never mutates the file.

@@ -96,11 +96,15 @@ def admission_marker_path(directory, role):
     return Path(directory) / ("admission-" + hashlib.sha256(role.encode()).hexdigest() + ".json")
 
 
-def mark_admission(directory, role, record, state, attempt):
+def mark_admission(directory, role, record, state, attempt, *, role_retired=False, voluntary_retirement=False):
     """Durable deny marker for the waiting provider-open hook, never a grant."""
     directory=Path(directory)
     target=admission_marker_path(directory, role)
     value={"role_id":role,"generation":record["generation"],"owner":record["owner"],"ownership_epoch":record["ownership_epoch"],"state":state,"attempt_id":attempt}
+    if role_retired:
+        value["role_retired"] = True
+    if voluntary_retirement:
+        value["voluntary_retirement"] = True
     fd,temp=tempfile.mkstemp(dir=directory)
     try:
         with os.fdopen(fd,"w") as stream:

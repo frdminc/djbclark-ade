@@ -46,10 +46,19 @@ or `--non-worker` when the operator asks for that narrower sweep.
      from the coordinator, the target, and fleet coordination exclude a Pi pool.
      Without fleet coordination, the sweep needs an authenticated read of the
      target's local latches before it can send to a remote Pi session.
-   - Remote inventory, checks, and queued delivery use the registered Paseo
-     connection. A remote Pi switch verifies the direct endpoint and reads
-     the model back on that host before queuing the audit. Unavailable
-     authentication or readback holds the send.
+   - Remote inventory, checks, and queued delivery always use the local daemon's
+     authenticated registered Paseo route (no CLI `--server` flag needed;
+     requires a local `PASEO_AGENT_ID` for sender attribution). For send-guard
+     checks only, `ade_send_guard` falls back to raw `Fleet.get` inspection over
+     that registered route when the Paseo CLI lacks `--server`. A remote Pi
+     switch verifies the direct endpoint and reads the model back on that host
+     before queuing the audit. Unavailable authentication or readback holds the
+     send.
+   - Pass `--include-collected` to also sweep unarchived agents Paseo unloaded
+     after an idle hour (`status == "closed"` with a live workspace; archived
+     workspaces stay skipped), resuming them on delivery. Pass `--max-running N`
+     to cap concurrent in-flight sweep sends per box (holding remaining targets
+     until running/settling sends free a slot).
    - Native sessions with unverified readings or positive quota below their
      dispatch floor receive the audit unchanged. Depleted native sessions
      are listed with the [rung 1 or self-handoff path](../../docs/quota-recovery.md).

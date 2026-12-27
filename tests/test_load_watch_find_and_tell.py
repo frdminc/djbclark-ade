@@ -177,9 +177,9 @@ def test_a_queued_send_is_logged_not_delivered_and_offers_the_fixer(tmp_path, mo
     assert "delivery=queued, not delivered" in log
     assert "queued it, not delivered" in m.pinged()
     ping = m.pinged()
-    assert "paseo run --provider cursor/default" in ping and "acp-dispatch" not in ping
+    assert "route_agent.py plan --kinds code" in ping and "acp-dispatch" not in ping
     assert "--prompt-file" not in ping
-    assert "Read and act on the load-watch brief at" in ping
+    assert "give the selected worker the load-watch brief at" in ping
 
 
 def test_without_paseo_the_spike_reaches_the_operator_and_nothing_raises(tmp_path, monkeypatch):
@@ -293,7 +293,7 @@ def test_completed_counts_as_delivered_in_notify_too(tmp_path, monkeypatch):
     m.spike()
     r = m.incidents()[0]
     assert (r["delivery"], r["relayed"]) == ("completed", True)
-    assert "told it" in m.pinged() and "paseo run --provider cursor/default" not in m.pinged()
+    assert "told it" in m.pinged() and "route_agent.py plan --kinds code" not in m.pinged()
 
 
 def test_one_bad_cwd_row_does_not_sink_the_listing(tmp_path, monkeypatch):

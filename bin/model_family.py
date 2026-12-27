@@ -17,7 +17,8 @@ Order of resolution for a family:
   1. an active hold (`[routing.model_holds]` keyed by the family; `until` is the last day it holds), unset by default;
   2. the newest catalog match;
   3. catalog unreadable, or no id matches: the last id recorded in state, and the note says so;
-  4. nothing at all: the family string is returned unchanged and the source reads `unresolved`.
+  4. catalog unreadable with no saved id: an explicit provider fallback, if configured;
+  5. nothing at all: the family string is returned unchanged and the source reads `unresolved`.
 State (`ROUTE_AGENT_MODEL_STATE`, default `~/.local/state/djbclark-ade/route-model-resolved.json`) records, per
 provider and family, the newest catalog id, the one before it and when it changed, so `route_agent.py models`
 (and `show`) can report that a family moved to a newer id.
@@ -50,10 +51,10 @@ def is_family(model: str) -> bool:
     return any(w in model for w in WILDCARDS)
 
 
-# A `*` stands for a VERSION (1-3 digits per dotted part: 6, 6.2, 6.10), never for words or dates, so `gpt-*-astra` does not
+# A `*` stands for a VERSION (1-3 digits per part: 6, 6.2, 5-6), never for words or dates, so `gpt-*-astra` does not
 # match gpt-6-mini-astra, gemini-*-neon does not match gemini-4.5-flash-lite-neon or gpt-20261121-astra, and a
 # `-preview` or `-mini` line is never "the newest" of a family that does not name it (adversary 2026-11-21, MED-2).
-VERSION = r"[0-9]{1,3}(?:\.[0-9]{1,3})*"
+VERSION = r"[0-9]{1,3}(?:[.-][0-9]{1,3})*"
 
 
 def family_regex(glob: str) -> re.Pattern[str]:
@@ -181,7 +182,7 @@ def parse_holds(table: Any) -> dict[str, Hold]:
 class Resolution:
     family: str                 # the configured model string (glob or literal)
     model: str                  # the id to launch with (the family string itself when unresolved)
-    source: str                 # literal | catalog | hold | state | unresolved
+    source: str                 # literal | catalog | hold | state | fallback | unresolved
     newest: str | None = None   # the newest catalog match, when the catalog was readable and matched
     note: str = ""              # a sentence for plan output; empty for a plain catalog or literal resolution
     thinking: str | None = None # effort inferred from a legacy `-<effort>` suffix via catalog thinkingOptionIds
@@ -194,7 +195,8 @@ class Resolution:
 
 def resolve(family: str, ids: list[str] | None, *, holds: dict[str, Hold] | None = None, today: date | None = None,
             last: str | None = None, thinking_options: dict[str, tuple[str, ...]] | None = None,
-            effort: str | None = None, last_thinking: str | None = None) -> Resolution:
+            effort: str | None = None, last_thinking: str | None = None,
+            fallback: str | None = None) -> Resolution:
     """Resolve one model family. `ids` is the provider catalog (None = unreadable), `last` the id recorded in state."""
     if not is_family(family):
         return Resolution(family, family, "literal", note=check_effort(family, effort, thinking_options))
@@ -231,6 +233,9 @@ def resolve(family: str, ids: list[str] | None, *, holds: dict[str, Hold] | None
         return Resolution(family, last, "state", None,
                           f"{hold_note}{family}: {why}; using the last resolved id {last} from state",
                           thinking=last_thinking)
+    if ids is None and fallback:
+        return Resolution(family, fallback, "fallback", note=
+                          f"{hold_note}{family}: catalog unreadable; using configured fallback {fallback}")
     return Resolution(family, family, "unresolved", None,
                       f"{hold_note}{family}: {why} and no id recorded in state; the family string stays in the "
                       "launch line, name a model by hand")

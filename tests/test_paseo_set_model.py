@@ -31,8 +31,13 @@ const load = () => JSON.parse(fs.readFileSync(D + "/agents.json", "utf8"));
 export async function connectToDaemon(opts = {}) {
   fs.appendFileSync(D + "/connect.log", JSON.stringify(opts) + "\\n");
   if (fs.existsSync(D + "/down")) throw new Error("daemon unreachable");
+  let fetches = 0;
   return {
     async fetchAgent({ agentId }) {
+      fetches += 1;
+      if (fetches === 2 && fs.existsSync(D + "/fail-second-fetch")) {
+        throw new Error("readback socket reset");
+      }
       const hit = load().filter((a) => a.id.startsWith(agentId));
       return hit.length ? { agent: hit[0] } : null;
     },
@@ -239,6 +244,8 @@ class TestLauncher(unittest.TestCase):
         self.assertIn("PASEO_SET_MODEL_CLI_DIST", r.stdout)
         self.assertIn("PASEO_PASSWORD", r.stdout)
         self.assertIn("PASEO_HOST", r.stdout)
+        self.assertIn("8 set was attempted", r.stdout)
+        self.assertIn("unresolved", r.stdout)
 
     def test_the_helpers_exit_status_is_the_launchers(self):
         for rc in (3, 4, 1):
@@ -673,6 +680,16 @@ class TestNodeHalf(unittest.TestCase):
             self.assertEqual(r.returncode, 1, r.stderr)
             self.assertEqual(self.model_of("aaaaaaa"), "claude-opus-5-5")
 
+    def test_require_quiescent_switches_closed_and_error_agents(self):
+        for status in ("closed", "error"):
+            target = dict(AGENTS[0], status=status, pendingPermissions=[])
+            (self.daemon / "agents.json").write_text(json.dumps([target]))
+            refused = self.run_cli("set", "aaaaaaa", "claude-sonnet-5-5", "--require-idle")
+            self.assertEqual(refused.returncode, 1, refused.stderr)
+            switched = self.run_cli("set", "aaaaaaa", "claude-sonnet-5-5", "--require-quiescent")
+            self.assertEqual(switched.returncode, 0, switched.stderr)
+            self.assertEqual(self.model_of("aaaaaaa"), "claude-sonnet-5-5")
+
     def test_model_switch_requires_an_explicit_empty_pending_card_list(self):
         target = dict(AGENTS[0], status="idle")
         for value in (None, [{"id": "elicitation:test"}], []):
@@ -907,6 +924,13 @@ class TestNodeHalf(unittest.TestCase):
         r = self.run_cli("set", "aaaaaaa", "claude-sonnet-5-5")
         self.assertEqual(r.returncode, 1)
         self.assertIn("daemon unreachable", r.stderr)
+
+    def test_post_mutation_readback_failure_exits_8(self):
+        (self.daemon / "fail-second-fetch").write_text("")
+        r = self.run_cli("set", "aaaaaaa", "claude-sonnet-5-5")
+        self.assertEqual(r.returncode, 8, r.stderr)
+        self.assertIn("post-mutation readback unavailable", r.stderr)
+        self.assertEqual(self.model_of("aaaaaaa"), "claude-sonnet-5-5")
 
     def test_list_prints_every_agent_archived_ones_included(self):
         r = self.run_cli("list", "--json")

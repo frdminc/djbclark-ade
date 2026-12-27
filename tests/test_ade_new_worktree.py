@@ -1247,7 +1247,7 @@ def test_node_deps_git_spec_in_a_non_root_entry_stops_before_npm_runs(tmp_path, 
 @pytest.mark.parametrize("spec", ["x.tgz", "X.TGZ", "x.tar.gz", "x.tar", "foo.gz", "./x", "../x", "x@1", "a/b", "a:b", "a#b", "a\\b",
                                   "１.０", "1.0\n", "é",
                                   "x.tar-gz", "x.tar_gz", "1.0.0-a.tarXgz", "x.TAR gz", "1.tar+gz", "x.tar*gz", "a.tar|gz", "x.tar~gz",
-                                  "foo.tar", "1.0.0+a.tgz", "Latest", "v1.0.0", "1.0.0 ", " 1.0.0", "^ 1.0.0", "1.0.0-", "1.0.0.0", "$x"])
+                                  "foo.tar", "1.0.0+a.tgz", "Latest", "v1.0.0", "1.0.0 ", " 1.0.0", "1.0.0-", "1.0.0.0", "$x"])
 def test_node_deps_refuses_bare_tarball_and_other_non_registry_specs(tmp_path, spec):
     for field in ("dependencies", "optionalDependencies"):
         prob = check_lock(tmp_path, lock3(), manifest=pkg(**{field: {"x": spec}}))
@@ -1311,6 +1311,89 @@ def test_node_deps_loose_tarball_name_in_the_worktree_is_refused_end_to_end(tmp_
                                   "1.0.0 - 2.0.0", "1.0.0-beta.2", "^1.0.0-rc.1+b.2", "1.2.3", "latest", "next", "beta-2", "", "a"])
 def test_node_deps_accepts_strict_semver_ranges_and_dot_free_dist_tags(spec):
     assert _load_tool().registry_spec(spec), spec
+
+
+@pytest.mark.parametrize("spec", [
+    ">= 4.21.0",
+    "^ 1.0.0",
+    "<= 2.0.0",
+    "< 2.0.0",
+    "> 1.0.0",
+    "= 1.0.0",
+    "~ 1.2",
+    "~> 1.2",
+    ">= 1.0.0 < 2.0.0",
+    ">=  1.0.0 || <  2.0.0",
+    ">= 1.x < 2.0.0",
+])
+def test_node_deps_accepts_spaced_semver_comparators(spec):
+    assert _load_tool().registry_spec(spec), spec
+
+
+def test_node_deps_accepts_browserslist_spaced_peer_dep_in_lockfile(tmp_path, env):
+    entry = {
+        "version": "1.2.3",
+        "resolved": REG + "update-browserslist-db/-/update-browserslist-db-1.2.3.tgz",
+        "integrity": "sha512-AAAA",
+        "peerDependencies": {"browserslist": ">= 4.21.0"},
+    }
+    lock = lock3(**{"node_modules/update-browserslist-db": entry})
+    assert check_lock(tmp_path, lock) is None
+    co = make_node_clone(tmp_path, lock=json.dumps(lock))
+    r = run_tool(env, co, "--node-deps", "--npm-bin", str(make_fake_npm(tmp_path)), ident=npm_env())
+    assert r.returncode == 0, r.stderr
+    assert json.loads(r.stdout)["node_deps"]["action"] == "npm-ci"
+
+
+@pytest.mark.parametrize("spec", [
+    ">= ",
+    ">=",
+    "^ ",
+    "<= ",
+    "< ",
+    "> ",
+    "= ",
+    "~> ",
+    "~ ",
+    ">= 1.0.0\n",
+    " >= 1.0.0",
+    " 1.0.0",
+    ">= 1.0.0 ",
+    ">= file:foo",
+    ">= https://example.com/pkg.tgz",
+    ">= 1.0.0-a.tgz",
+    ">= 1.0.0+a.tar",
+    "git+https://example.com/repo.git",
+    ">=\u00a04.21.0",
+    ">= \t4.21.0",
+    ">=\t4.21.0",
+    ">= 4.21.0\r",
+    "~ > 1.2",
+    "> = 1.2",
+    ">= < 1.0.0",
+])
+def test_node_deps_refuses_invalid_spaced_comparator_and_non_registry_specs(spec):
+    assert not _load_tool().registry_spec(spec), spec
+
+
+@pytest.mark.parametrize("spec", [
+    ">= " * 40 + "!",
+    "1 " * 40 + "!",
+    ">= 1 " * 40 + "!",
+    ">= " + " " * 200 + "!",
+    ">= 1.0.0" + " " * 200 + "!",
+    ">= 1 || " * 30 + "!",
+    "<= " * 80 + "!",
+])
+def test_node_deps_registry_spec_no_catastrophic_backtracking(spec):
+    import time
+
+    mod = _load_tool()
+    start = time.perf_counter()
+    assert not mod.registry_spec(spec)
+    assert mod.SPEC_RE.fullmatch(spec) is None
+    elapsed = time.perf_counter() - start
+    assert elapsed < 0.2, f"SPEC_RE took {elapsed:.3f}s on pathological input len={len(spec)}"
 
 
 @pytest.mark.parametrize("pk_value", [[], "x", None, [{"resolved": "git+ssh://x/y.git"}]])

@@ -64,9 +64,10 @@ def assert_modified_runtime():
     # The judgment overlay reaches the judgment role; a short frontier pool never swaps it in (operator 2026-11-13: wait,
     # not degrade), so the frontier slice keeps its own model.
     assert router._model_tiers.resolve("claude", "judgment", "claude", router.MODEL_TIERS) == "sonnet"
-    assert router.suggest_model(
-        router.BY_NAME["claude"], "frontier", {"sublimits": {"future_cap": 0}},
-    ) == router.BY_NAME["claude"].models["frontier"]
+    claude = router.BY_NAME["claude"]
+    assert claude.models["frontier"] == "claude-mythos-* --effort high"
+    # The canned catalog omits Claude, so the family uses its configured fallback.
+    assert router.suggest_model(claude, "frontier", {"sublimits": {"future_cap": 0}}) == "claude-mythos-5-2 --effort high"
 
 
 def test_legacy_public_tiers_and_consumers_are_equivalent(tree, monkeypatch):
