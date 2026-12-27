@@ -29,7 +29,7 @@ precondition re-read right before its action. Steps (skills/tidy/SKILL.md):
      `<slice>-N-report.md` (`N >= 2`, bound via `.done.ack` naming the worker or `ade.report` label; ambiguous or
      sibling-colliding reports fail closed) ends DONE with `.done` present and the completion handled (`.done.ack` or
      --handled); a merely `closed` worker is listed, not archived (a daemon restart closes
-     is never archived. A window is archived only
+     interrupted agents); operator agents are only listed; a running agent is never archived. A window is archived only
      when empty (every unarchived agent record, no terminal), `isolation` is local, it is not LEAD and it is provably
      this lead's (or a predecessor's in its self-handoff chain), unpinned and unclaimed. Standing watchers and enrolled
      agents with unverifiable coordination state stay live. Other empty windows are listed.
@@ -564,17 +564,20 @@ def idle_paid_work_check(
     if isinstance(labels, dict) and labels.get("ade.placement") == "main" and row["id"] not in handled:
         return False, "main-placement", "main-placed worker (pass --handled to include)"
     slice_name = row.get("slice") or (labels.get("slice") if isinstance(labels, dict) else None)
-    if slice_name:
+    has_report_label = isinstance(labels, dict) and bool(str(labels.get("ade.report") or "").strip())
+    if slice_name or has_report_label:
+        row_for_resolve = row if row.get("labels") else {**row, "labels": labels}
         rep, rep_blocked, ambig = resolve_worker_report(
-            row, reports_dirs, same_slice_ids=same_slice_ids,
+            row_for_resolve, reports_dirs, same_slice_ids=same_slice_ids,
             sibling_slices=sibling_slices, records_bad=records_bad,
         )
+        target = f"slice {clean(slice_name, 40)}" if slice_name else "ade.report"
         if rep_blocked:
-            return False, "unreported-work", f"report for slice {clean(slice_name, 40)} contains STATUS: working / BLOCKED / NO-REPORT"
+            return False, "unreported-work", f"report for {target} contains STATUS: working / BLOCKED / NO-REPORT"
         if ambig:
             return False, "ambiguous-report", ambig
         if rep is None:
-            return False, "missing-report", f"slice {clean(slice_name, 40)} has no verifiable report in --reports-dir"
+            return False, "missing-report", f"{target} has no verifiable report in --reports-dir"
         ok, acked = report_done(rep, worker_id=row["id"])
         if not ok:
             if row["id"] in handled and report_handled_ok(rep):
@@ -713,6 +716,26 @@ def _slice_peer_context(slice_name: str | None, rows: list[dict] | None = None,
     return same_slice_ids, sibling_slices, records_bad
 
 
+def _resolve_ade_report_label(raw_label: str, reports_dirs: list[str]) -> Path | None:
+    """Resolve an `ade.report` label to a regular non-symlink file inside `reports_dirs`, else None."""
+    cand = os.path.expanduser(raw_label.strip())
+    for d in reports_dirs:
+        root = os.path.realpath(os.path.expanduser(d))
+        if not os.path.isdir(root):
+            continue
+        raw = os.path.normpath(cand if os.path.isabs(cand) else os.path.join(root, cand))
+        if not raw.startswith(root + os.sep):
+            continue
+        rp = os.path.realpath(raw)
+        try:
+            ok = rp == raw and rp.startswith(root + os.sep) and stat.S_ISREG(os.lstat(raw).st_mode)
+        except OSError:
+            continue
+        if ok:
+            return Path(rp)
+    return None
+
+
 def resolve_worker_report(
     row: dict,
     reports_dirs: list[str],
@@ -728,26 +751,13 @@ def resolve_worker_report(
     slice_name = row.get("slice") or labels.get("slice")
     raw_label = labels.get("ade.report")
     if isinstance(raw_label, str) and raw_label.strip():
-        cand = os.path.expanduser(raw_label.strip())
-        for d in reports_dirs:
-            root = os.path.realpath(os.path.expanduser(d))
-            if not os.path.isdir(root):
-                continue
-            raw = os.path.normpath(cand if os.path.isabs(cand) else os.path.join(root, cand))
-            if not raw.startswith(root + os.sep):
-                continue
-            rp = os.path.realpath(raw)
-            try:
-                ok = rp == raw and rp.startswith(root + os.sep) and stat.S_ISREG(os.lstat(raw).st_mode)
-            except OSError:
-                continue
-            if ok:
-                p = Path(rp)
-                owner = ack_worker_id(Path(f"{p}.done.ack"))
-                if owner is not None and owner != aid:
-                    return None, False, f"report {p.name} .done.ack belongs to another worker"
-                return p, report_scan(p)[0], None
-        return None, False, None
+        p = _resolve_ade_report_label(raw_label, reports_dirs)
+        if p is None:
+            return None, False, "ade.report label does not resolve to a regular file in --reports-dir"
+        owner = ack_worker_id(Path(f"{p}.done.ack"))
+        if owner is not None and owner != aid:
+            return None, False, f"report {p.name} .done.ack belongs to another worker"
+        return p, report_scan(p)[0], None
 
     exact = exact_reports_for_slice(slice_name, reports_dirs)
     sibs = (sibling_slices or set()) - ({slice_name} if slice_name else set())
@@ -770,7 +780,29 @@ def resolve_worker_report(
             unattributed_suffixed.append(p)
 
     if bound_mine:
-        return max(bound_mine, key=lambda p: mtime(p) or 0.0), any(report_scan(p)[0] for p in bound_mine), None
+        best = max(bound_mine, key=lambda p: mtime(p) or 0.0)
+        best_m = max(mtime(best) or 0.0, mtime(Path(f"{best}.done")) or 0.0)
+        any_bound_blocked = any(report_scan(p)[0] for p in bound_mine)
+        unattributed = unattributed_exact + unattributed_suffixed
+        if unattributed:
+            if records_bad:
+                return None, any_bound_blocked, "agent records unreadable: cannot verify whether unattributed report belongs to this worker"
+            if not (same_slice_ids and (same_slice_ids - {aid})):
+                blocked_unattr = [p for p in unattributed if report_scan(p)[0]]
+                newer_unattr = [
+                    p for p in unattributed
+                    if max(mtime(p) or 0.0, mtime(Path(f"{p}.done")) or 0.0) > best_m
+                ]
+                if blocked_unattr:
+                    return best, True, None
+                if newer_unattr:
+                    if len(newer_unattr) == 1:
+                        u = newer_unattr[0]
+                        if u in unattributed_suffixed and report_done(u, worker_id=aid)[1]:
+                            return None, any_bound_blocked, f"ambiguous newer suffixed report for slice {slice_name} without worker-bound .done.ack"
+                        return u, any_bound_blocked or report_scan(u)[0], None
+                    return None, any_bound_blocked, f"multiple newer unattributed reports for slice {slice_name}"
+        return best, any_bound_blocked, None
     if records_bad:
         return None, False, "agent records unreadable: cannot verify unique slice report ownership"
     if same_slice_ids and (same_slice_ids - {aid}):
@@ -851,12 +883,32 @@ def waits_dir() -> Path:
     return Path(env) if env else Path.home() / ".local/state/djbclark-ade/waits"
 
 
-def _apply_waiting_report(row: dict, reports_dirs: list[str]) -> bool:
+def _apply_waiting_report(row: dict, reports_dirs: list[str], *, sibling_slices: set[str] | None = None) -> bool:
     """If the worker's report carries a live `WAITING: lead` or `WAITING: operator` line on lines 1-5, populate
     row['verdict'], row['reason'] (kind, age, Delayed status, scrubbed `<what>`), and wait metadata (docs/wait-kinds.md V.2)."""
     if not reports_dirs:
         return False
-    reps = reports_for_slice(row.get("slice"), reports_dirs)
+    aid = str(row.get("id") or "").strip().lower()
+    labels = row.get("labels") if isinstance(row.get("labels"), dict) else {}
+    raw_label = labels.get("ade.report")
+    if isinstance(raw_label, str) and raw_label.strip():
+        p = _resolve_ade_report_label(raw_label, reports_dirs)
+        reps = [p] if p is not None else []
+    else:
+        slice_name = row.get("slice") or labels.get("slice")
+        exact = exact_reports_for_slice(slice_name, reports_dirs)
+        sibs = (sibling_slices or set()) - ({slice_name} if slice_name else set())
+        suffixed = [p for p in suffixed_reports_for_slice(slice_name, reports_dirs) if p.name[:-len("-report.md")] not in sibs]
+        reps = []
+        seen: set[str] = set()
+        for p in exact + suffixed:
+            owner = ack_worker_id(Path(f"{p}.done.ack"))
+            if owner is not None and aid and owner != aid:
+                continue
+            sp = str(p)
+            if sp not in seen:
+                seen.add(sp)
+                reps.append(p)
     if not reps:
         return False
     # Only the newest round's report counts: an older round's stale `WAITING:` line must not pin a re-tasked worker (2026-12-18).
@@ -903,7 +955,7 @@ def verdict(row: dict, text: str, card: bool, permit: str | None, reports_dirs: 
     own = cls == "own-worker"
     # A card, a BLOCKED line or a trailing question always wins over a `WAITING:` stub line (2026-12-18).
     asking = card or (own and re.search(r"(^|\n)\s*BLOCKED:", text) is not None) or last_line.rstrip().endswith("?")
-    if not asking and _apply_waiting_report(row, reports_dirs):
+    if not asking and _apply_waiting_report(row, reports_dirs, sibling_slices=sibling_slices):
         return
     if status == "running":
         row["verdict"], row["reason"] = "working", ""
@@ -1953,9 +2005,12 @@ def apply(p: dict, lead: str, repo: str, opts=None) -> list[dict]:
                 or last_user_message(aid) > fresh_msg.get(aid, 0.0) + 2:
             return rec("archive-agent", aid, False, "changed since the plan (status, card, new message): skipped")
         # the whole verdict again: report (BLOCKED/DONE/.done/ack/.done.r*), question, inbound/empty log, re-task in the log
-        fresh = {"id": aid, "class": "own-worker", "status": freshrow.get("status"), "slice": (stt.get("labels") or {}).get("slice")}
+        fresh = {"id": aid, "class": "own-worker", "status": freshrow.get("status"),
+                 "slice": (stt.get("labels") or {}).get("slice"), "labels": stt.get("labels") or {}}
+        same_slice_ids, sibling_slices, records_bad = _slice_peer_context(fresh.get("slice"), None, agent_state_files(refresh=True))
         verdict(fresh, text, card, None, (opts.reports_dir if opts else None) or [],
-                set(filter(None, ((opts.handled if opts else "") or "").split(","))), lstate, *scan_log(log))
+                set(filter(None, ((opts.handled if opts else "") or "").split(","))), lstate, *scan_log(log),
+                same_slice_ids=same_slice_ids, sibling_slices=sibling_slices, records_bad=records_bad)
         if not (fresh["verdict"] == "done" and fresh["verified_done"]):
             return rec("archive-agent", aid, False, "no longer verified done: " + clean(fresh.get("reason", ""), 100))
         if (reason := tidy_agent_archive_reason(aid, watcher_path)):
