@@ -1,0 +1,3 @@
+### Added
+
+- Prefix Paseo repository lead tabs with `LEAD` at launch, handoff and naming reconciliation. (#PR)

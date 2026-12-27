@@ -62,6 +62,11 @@ elif a[:2] == ["workspace", "rename"]:
         if w["workspaceId"] == a[2]:
             w["name"] = a[3]
     save()
+elif a[:2] == ["agent", "update"]:
+    for row in d["agents"]:
+        if row["id"] == a[2]:
+            row["name"] = a[3].removeprefix("--name=")
+    save()
 elif a[:2] in (["workspace", "archive"], ["agent", "archive"]):
     sys.exit(d.get("archive_rc", 0))
 else:
@@ -1955,3 +1960,14 @@ def test_waiting_line_loses_to_blocked_question_and_older_rounds(env, monkeypatc
     assert "wait_kind" not in rows["00000001"]
     assert "wait_kind" not in rows["00000002"]
     assert "wait_kind" not in rows["00000003"]
+
+
+def test_tidy_backfills_only_structured_lead_tab(env):
+    env.agent(LEAD, W_MAIN, "Queue reliability", labels={"ade.box": "LEAD"})
+    env.agent(OTHER_LEAD, W_MAIN, "Review", labels={"ade.box": "LEAD", "ade.lead": LEAD})
+    assert env.plan()["tab_renames"] == [{"agent": LEAD, "from": "Queue reliability", "to": "LEAD Queue reliability"}]
+    assert not any(call[:2] == ["agent", "update"] for call in env.calls())
+    applied = env.run(apply=True)
+    assert applied.returncode == 0, applied.stderr
+    updates = [call for call in env.calls() if call[:2] == ["agent", "update"]]
+    assert updates == [["agent", "update", LEAD, "--name=LEAD Queue reliability", "--force-user-title"]]

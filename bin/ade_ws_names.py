@@ -65,6 +65,43 @@ def is_watcher_role(role: object) -> bool:
     }
 
 
+def is_watch_tab(title: object) -> bool:
+    """Recognize the reserved WATCH all display title and its optional topic."""
+    return isinstance(title, str) and re.fullmatch(r"WATCH all(?: \([^()]+\))?", title) is not None
+
+
+def has_lead_prefix(name: object) -> bool:
+    """Check the display convention, independently of the agent's role."""
+    return isinstance(name, str) and re.match(r"^LEAD(?:\s|$)", name) is not None
+
+
+def lead_tab_name(title: str | None = None, *, repo: str | None = None) -> str:
+    """Prefix a lead's display title while retaining its topic within NAME_LIMIT."""
+    text = title if isinstance(title, str) else ""
+    if (has_lead_prefix(text) and text.isprintable() and len(text) <= NAME_LIMIT
+            and not re.match(r"^LEAD +lead(?: |$)", text, re.I)):
+        return text
+    text = " ".join("".join(c if c.isprintable() else " " for c in text).split())
+    prefix = re.match(r"^(?:lead(?: |$))+", text, re.I)
+    if prefix:
+        text = text[prefix.end():]
+    if not text or text == "-":
+        text = repo if repo and REPO_RE.fullmatch(repo) and repo.casefold() != "lead" else ""
+    return f"LEAD {text}"[:NAME_LIMIT].rstrip()
+
+
+def is_lead_tab(labels: object, *, parent: object = None) -> bool:
+    """A structured repo lead eligible for routine tab naming."""
+    return (
+        isinstance(labels, dict)
+        and labels.get("ade.box") == "LEAD"
+        and not parent
+        and not any(labels.get(key) for key in ("ade.lead", "slice", "paseo.parent-agent-id", "ade.handed_off_to", "ade.internal", "baton-writer"))
+        and str(labels.get("ade.retired", "")).lower() not in ("1", "true", "yes")
+        and not is_watcher_role(labels.get("ade.role"))
+    )
+
+
 def check_repo(repo: str) -> str:
     if not isinstance(repo, str) or not REPO_RE.fullmatch(repo):
         raise ValueError(f"repo name {repo!r} must match [A-Za-z0-9][A-Za-z0-9._-]*; pass an explicit --repo")

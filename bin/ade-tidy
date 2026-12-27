@@ -892,7 +892,9 @@ def inventory(opts, lead: str, repo: str, roots: list[str]) -> tuple[list[dict],
         row = {"id": a["id"], "name": clean(a.get("name") or "", 120), "status": clean(a.get("status"), 20),
                "cwd": a.get("cwd"), "windowId": wks, "windowName": clean(win.get("name"), 120) if win else None,
                "class": classify(a, st, lead, lead_ids, foreign_main, chain), "slice": ((st or {}).get("labels") or {}).get("slice"),
-               "labels": (st or {}).get("labels") or {}}
+               "labels": (st or {}).get("labels") or {},
+               "tabLabels": a.get("labels", (st or {}).get("labels")) or {}, "tabTitle": a.get("name"),
+               "parent": a.get("parentAgentId") or (st or {}).get("parentAgentId")}
         if row["class"] in SKIP_CLASSES:
             row.update(verdict="n/a", reason="", verified_done=False)
         else:
@@ -1373,6 +1375,18 @@ def plan(opts, lead: str, repo: str, roots: list[str]) -> dict:
     notes = p["notes"]
     p.update({k: v for k, v in win.items() if k != "notes"})
     p["notes"] = notes + win["notes"]
+    p["tab_renames"] = []
+    for r in rows:
+        if not names or r["class"] not in ("self", "lead") or r["status"] in ("closed", "error"):
+            continue
+        if not names.is_lead_tab(r["tabLabels"], parent=r["parent"]) or names.is_home(r["cwd"]):
+            continue
+        title = r["tabTitle"]
+        if names.is_watch_tab(title):
+            continue
+        target = names.lead_tab_name(title, repo=repo)
+        if title != target:
+            p["tab_renames"].append({"agent": r["id"], "from": title, "to": target})
     if not permits_ok:
         p["notes"].append("`paseo permit ls` failed: apply will send and archive nothing")
     # archive only a worker of this lead that is not running and whose DONE report is verified and handled (a `closed`
@@ -1560,7 +1574,9 @@ def render(p: dict) -> str:
         add(f" E{i}. {r['windowId']}: {clean(r['from'], 120)!r} -> {r['to']!r}")
     for n in p["notes"]:
         add(f" E-. {n}")
-    if not p["renames"] and not p["notes"]:
+    for r in p.get("tab_renames", []):
+        add(f" E-. lead tab {r['agent']}: {clean(r['from'], 120)!r} -> {r['to']!r}")
+    if not p["renames"] and not p.get("tab_renames") and not p["notes"]:
         add(" E-. names already match")
     add("")
     add("F. Misplaced tabs (Paseo cannot move an agent between windows; none is relaunched)")
@@ -1699,6 +1715,22 @@ def apply(p: dict, lead: str, repo: str, opts=None) -> list[dict]:
 
     for r in p["renames"]:
         attempt("rename", r["windowId"], lambda r=r: do_rename(r))
+
+    def do_rename_tab(r):
+        aid = r["agent"]
+        cur = next((a for a in live_agents() if a["id"] == aid), None)
+        state = state_file(aid) or {}
+        names = names_mod()
+        if (not cur or cur.get("status") in ("closed", "error") or cur.get("name") != r["from"]
+                or not in_roots(cur.get("cwd") or "", p["roots"]) or not names or names.is_home(cur["cwd"])
+                or not names.is_lead_tab(cur.get("labels", state.get("labels")) or {},
+                                         parent=cur.get("parentAgentId") or state.get("parentAgentId"))):
+            return rec("rename-tab", aid, False, "lead tab changed since the plan: skipped")
+        rc, out, err = paseo(["agent", "update", aid, f"--name={r['to']}", "--force-user-title"])
+        rec("rename-tab", aid, rc == 0, r["to"] if rc == 0 else clean(err or out, 120))
+
+    for r in p.get("tab_renames", []):
+        attempt("rename-tab", r["agent"], lambda r=r: do_rename_tab(r))
 
     watcher_path = Path(opts.watcher_file) if opts and getattr(opts, "watcher_file", None) else None
 

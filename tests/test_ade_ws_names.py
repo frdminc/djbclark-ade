@@ -228,3 +228,25 @@ def test_window_registry_rejects_malformed_authority_symlinks_and_fifos(tmp_path
     outside.write_text('{"windows": ["wks_w1"]}', encoding="utf-8")
     with pytest.raises(ValueError):
         wsn.read_window_registry(outside, anchor_dir=tmp_path)
+
+
+@pytest.mark.parametrize(("title", "expected"), [
+    (None, "LEAD repo"),
+    ("Queue reliability", "LEAD Queue reliability"),
+    ("lead Queue reliability", "LEAD Queue reliability"),
+    ("LEAD repo (queue reliability)", "LEAD repo (queue reliability)"),
+    ("LEAD lead repo", "LEAD repo"),
+    ("Leadership", "LEAD Leadership"),
+])
+def test_lead_tab_name_preserves_topic_with_one_prefix(title, expected):
+    got = wsn.lead_tab_name(title, repo="repo")
+    assert got == expected
+    assert wsn.has_lead_prefix(got)
+    assert wsn.lead_tab_name(got, repo="repo") == got
+
+
+def test_lead_tab_name_is_bounded():
+    got = wsn.lead_tab_name("x" * (wsn.NAME_LIMIT * 2))
+    assert len(got) == wsn.NAME_LIMIT and wsn.has_lead_prefix(got)
+    assert not wsn.has_lead_prefix("LEADER")
+    assert not wsn.has_lead_prefix("lead repo")

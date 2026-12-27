@@ -535,3 +535,27 @@ test("Build 9 title_locked settles the window without treating it as an error", 
   assert.equal((await handleAgentEvent(hookAgent(a), { paseo: d.paseo }, deps)).reason, "window settled");
   assert.equal(attempts, 1);
 });
+
+
+test("prefixes a structured successor tab in an already-settled workspace", async () => {
+  const first = agentRec({ id: "first", cwd: gitDir.repo, createdAt: T0 });
+  const lead = agentRec({ id: "successor", cwd: gitDir.repo, createdAt: T1,
+    title: "Queue reliability", labels: { "ade.box": "LEAD" } });
+  const d = fakeDaemon({ agents: [first, lead], windowTitle: "Custom workspace" });
+  const updates = [];
+  const ref = d.paseo.agents.ref;
+  d.paseo.agents.ref = (id) => ({
+    ...ref(id),
+    update: async ({ title }) => {
+      assert.equal(id, lead.id);
+      updates.push(title);
+      lead.title = title;
+    },
+  });
+  const deps = { pluginRoot: PLUGIN_ROOT, settled: new Set([WID]) };
+  const event = hookAgent(lead);
+  await handleAgentEvent(event, d, deps);
+  await handleAgentEvent(event, d, deps);
+  assert.deepEqual(updates, ["LEAD Queue reliability"]);
+  assert.deepEqual(d.state.calls, []);
+});

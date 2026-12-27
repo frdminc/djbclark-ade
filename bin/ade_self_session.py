@@ -657,6 +657,8 @@ def advise_window_middle(record, repo=None, row=None):
     role = labels.get('ade.role') if isinstance(labels, dict) else None
     if isinstance(role, str) and role and text.casefold() == f'lead {role}'.casefold():
         return None
+    if identity.get('lead_tab_prefix') and text.startswith('LEAD '):
+        text = text[5:].strip()
     if repo is not None:
         repo_budget = len(repo)
     else:
@@ -2297,7 +2299,7 @@ class Service:
                         raise SessionError('existing transaction has a different scope attestation; no create replayed')
                 prior = existing.get('identity') if isinstance(existing.get('identity'), dict) else None
                 if prior is not None and (
-                        (explicit_title is not None and prior.get('title') != explicit_title)
+                        (explicit_title is not None and prior.get('requested_title', prior.get('title')) != explicit_title)
                         or (explicit_role is not None and (prior['labels'] if isinstance(prior.get('labels'), dict) else {}).get('ade.role') != explicit_role)):
                     raise SessionError('existing transaction has a different requested title or role; no create replayed')
                 if explicit_worktrees is not None:
@@ -2687,7 +2689,20 @@ class Service:
                 if isinstance(inherited, str) and inherited not in NO_INHERITED_THINKING:
                     with contextlib.suppress(SessionError):
                         thinking = thinking_ident(inherited)
-            identity = self.plan_identity(source, predecessor, explicit_title, explicit_role, retry_title=retry_title)
+            names = _load_sibling('ade_ws_names')
+            tab_labels = {'ade.box': 'LEAD', **src_labels}
+            tab_lead = project_lead and names.is_lead_tab(tab_labels, parent=source.get('ParentAgentId'))
+            if not project_lead and not src_labels.get('ade.box') and names.is_lead_tab(
+                tab_labels, parent=source.get('ParentAgentId')
+            ):
+                lead_of = _load_sibling('ade_lead_of')
+                repo_hint = repo or lead_of.infer_repo_from_agent(source, allow_title_fallback=False)
+                recorded = lead_of.read_repo_lead(repo_hint, state_dir=self.state, home=self.home, env=self.env) if repo_hint else None
+                tab_lead = bool(recorded and recorded.get('lead') == predecessor)
+                if tab_lead:
+                    repo = repo_hint
+            identity = self.plan_identity(source, predecessor, explicit_title, explicit_role,
+                                          retry_title=retry_title, tab_lead=tab_lead, repo=repo)
             if project_lead:
                 identity['project_lead'] = True
             if isinstance(identity.get('labels'), dict):
@@ -3332,7 +3347,8 @@ class Service:
             pass
         return False
 
-    def plan_identity(self, source, predecessor, requested_title=None, requested_role=None, *, retry_title=None):
+    def plan_identity(self, source, predecessor, requested_title=None, requested_role=None, *,
+                      retry_title=None, tab_lead=False, repo=None):
         """Title and labels the successor takes over, with where each came from (recorded, never secret).
 
         Title: --title, else the predecessor's live name, else the failed attempt's recorded title on a
@@ -3387,8 +3403,20 @@ class Service:
             (usable_title(prior.get('title')), 'chain-record'),
             (derived, 'derived'),
         ) if t)
-        return {'title': title_ident(title), 'title_source': title_source, 'role_source': role_source,
-                'labels': labels, 'checks': {'create': 'requested'}}
+        identity = {'title': title_ident(title), 'title_source': title_source, 'role_source': role_source,
+                    'labels': labels, 'checks': {'create': 'requested'}}
+        names = _load_sibling('ade_ws_names')
+        source_labels = self._merged_labels(predecessor, source)
+        if ((tab_lead or names.is_lead_tab(source_labels, parent=source.get('ParentAgentId')))
+                and not names.is_watcher_role(source_labels.get('ade.role'))
+                and not names.is_watcher_role(labels.get('ade.role'))
+                and not names.is_watch_tab(title)):
+            original = None if title_source == 'derived' else title
+            identity['title'] = names.lead_tab_name(original, repo=repo or source_labels.get('ade.repo'))
+            identity['lead_tab_prefix'] = True
+            if requested_title is not None:
+                identity['requested_title'] = requested_title
+        return identity
 
     def reassert_identity(self, record, stage):
         """Re-apply the recorded title and labels when the successor lost them; a failure is recorded, not fatal.
