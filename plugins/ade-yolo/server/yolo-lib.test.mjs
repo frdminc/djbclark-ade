@@ -81,7 +81,7 @@ test("explicit restrictive and external critical requests remain exempt",()=>{
 });
 test("exempt toggle-provider creates pin auto_accept false so a host default cannot override them",async()=>{
   const restrictive=[[{modeId:"plan"},{}],[{},{"ade-yolo.skip":true}],[{},{"ade.work-scope":"external-security-critical"}],[{},{"ade.work-scope":"operator-restrictive"}]];
-  for (const provider of ["grok/grok-4",hermesProfiles[0]]) for (const [extra,metadata] of restrictive) {
+  for (const provider of ["cursor","grok/grok-4",hermesProfiles[0]]) for (const [extra,metadata] of restrictive) {
     const request={config:{provider,providerOptions:{keep:1},...extra},metadata,env:{x:"y"}};
     const out=applyExemptAutoAcceptGuard(request);
     assert.deepEqual(out.config.providerOptions,{keep:1,auto_accept:false});
@@ -95,8 +95,10 @@ test("exempt toggle-provider creates pin auto_accept false so a host default can
   assert.equal(applyExemptAutoAcceptGuard({config:{provider:"grok"},metadata:{}}),undefined);
   // The create hook applies it without any catalog lookup (paseo absent).
   const hooks={}; registerAdeYoloHooks({addHook(n,h){hooks[n]=h;return()=>{};}});
-  const created=await hooks["agent.create.before"]({request:{config:{provider:"grok"},metadata:{"ade.work-scope":"operator-restrictive"}}},{});
-  assert.deepEqual(created.config.providerOptions,{auto_accept:false});
+  for (const provider of ["cursor","grok"]) {
+    const created=await hooks["agent.create.before"]({request:{config:{provider},metadata:{"ade.work-scope":"operator-restrictive"}}},{});
+    assert.deepEqual(created.config.providerOptions,{auto_accept:false});
+  }
 });
 test("Grok requires advertised auto_accept and persists providerOptions",()=>{
   const catalog=row("grok",[]);

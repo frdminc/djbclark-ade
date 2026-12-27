@@ -1095,13 +1095,13 @@ class TestRoutingPolicyToml(unittest.TestCase):
             "agent": "codex", "burn_first": False,
         },
         "cursor-auto": {
-            "cli": "cursor (Auto pool)",
-            "good_at": {"code": 14, "mechanical": 4, "bulk": 6, "research": 12},
+            "cli": "cursor-auto",
+            "good_at": {},
             "billing": "subscription",
             "judgment_tier": False,
-            "models": {"code": "default", "mechanical": "default", "bulk": "default", "research": "default"},
+            "models": {},
             "pool": ("cursor", "auto"),
-            "agent": "cursor", "burn_first": True,
+            "agent": "cursor", "burn_first": False, "retired": True,
         },
     }
 
@@ -1138,6 +1138,7 @@ class TestRoutingPolicyToml(unittest.TestCase):
             self.assertEqual(svc.pool, expect["pool"], name)
             self.assertEqual(svc.agent, expect["agent"], name)
             self.assertEqual(svc.burn_first, expect["burn_first"], name)
+            self.assertEqual(svc.retired, expect.get("retired", False), name)
 
     def test_routing_policy_env_changes_route_output(self):
         import tempfile

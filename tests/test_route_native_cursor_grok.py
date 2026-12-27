@@ -115,6 +115,23 @@ def test_planner_rejects_all_unified_pool_routes_even_with_full_quota(monkeypatc
     assert r.pi_excluded("opencode-go/grok-4.7")
 
 
+@pytest.mark.parametrize("model", [
+    " xai-oauth/grok-4.7",
+    "\t\ufeffcursor/composer-2.5",
+    "grok\t--effort high",
+    "\ufeffopencode-go/grok-4.7",
+    " \tantigravity/gemini-4-neon",
+])
+def test_excluded_pi_models_accept_whitespace_and_bom(model):
+    assert r.pi_excluded(model)
+    assert not r.pi_excluded(" \t\ufeffzai/glm-5.3-flash")
+
+
+def test_held_provider_accepts_whitespace_and_bom():
+    assert r.is_never_routed(" \t\ufeffGrok")
+    assert r.is_never_routed("\ufeffcursor-new-profile")
+
+
 def test_pi_cursor_auto_and_default_map_to_cursor_auto_pool():
     """M1 accounting: pi/cursor/auto and pi/cursor/default bill the Cursor Auto pool, not third_party."""
     assert r.map_agent_to_provider("pi", "cursor/auto") == ("cursor", "auto")

@@ -121,7 +121,7 @@ C11. **Named-model consults (operator, 2026-12-24: "It should just work via Pi")
 for an opinion, second opinion or advisor request. Run it as an in-harness sub-agent, or as a one-shot through
 `ade-worker-run` (never a bare `paseo run`, section D). A Claude model goes through Pi (`pi/anthropic/*`, which spends
 API credits, not the `claude` subscription). Any other family uses Pi only where Pi has an accepted route for it, else
-its native provider (C4, C7: no `pi/xai-oauth/*`, no Gemini on Pi). `never_route`, the ClinePass ban (C8), Venice
+its native provider (C9b, C7: no `pi/xai-oauth/*`, no Gemini on Pi). `never_route`, the ClinePass ban (C8), Venice
 operator approval (C9c) and the frontier reservation (D3, D5) all still apply.
 
 ## D. Routing, the frontier allowance and quota
@@ -220,7 +220,7 @@ agy Claude/GPT and Argon pools both ran out mid-wave).
 E1b. A request-rate limit is not quota: `aiuse` cannot see it. Pi z.ai answers `429` code `1302` ("Rate limit
 reached for requests") once about 7 z.ai agents run at once, with 70% of its 5-hour window left (2026-11-12). Keep at
 most 5 z.ai agents running; on a 1302, switch that agent in place to another subscription pool Pi still reaches
-(`update_agent settings.model`, e.g. `zai/glm-5.3-flash`; never an `antigravity/*` model: Antigravity is off Pi, operator
+(`update_agent settings.model`; never an `antigravity/*` model: Antigravity is off Pi, operator
 2026-11-21, `docs/model-routing.md` A4a, and its work is a NEW `paseo run --provider antigravity/<newest gemini family id>` agent
 on Paseo's native provider, never an in-place Pi switch) or send a "continue" after the others finish, never mark the pool exhausted. **Pi's `openai/*` models are the metered OpenAI
 API, not the Codex subscription**: never a switch target (2026-11-12: one switch hit the org's enforced spend limit at

@@ -159,7 +159,9 @@ export function isExempt(config, metadata) {
  */
 export function applyExemptAutoAcceptGuard(request) {
   const config = request?.config ?? {};
-  if (!isExempt(config, request?.metadata) || !usesAutoAcceptControl(providerId(config.provider))) return undefined;
+  const provider = providerId(config.provider);
+  // Legacy Cursor configurations can still inherit the host toggle on exempt creates.
+  if (!isExempt(config, request?.metadata) || (provider !== "cursor" && !usesAutoAcceptControl(provider))) return undefined;
   const options = config.providerOptions;
   if (options && typeof options === "object" && Object.hasOwn(options, "auto_accept")) return undefined;
   return { ...request, config: { ...config, providerOptions: { ...options, auto_accept: false } } };

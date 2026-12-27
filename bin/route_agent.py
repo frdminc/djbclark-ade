@@ -1150,12 +1150,17 @@ def is_hermes_lead_provider(name: str) -> bool:
 
 def _held_provider(name: str) -> bool:
     """Block retired Cursor and manual Grok providers, including discovered profiles."""
-    name = name.strip().lower().partition("/")[0]
+    name = name.replace("\ufeff", " ").partition("/")[0].strip().lower()
     return name.startswith(("cursor", "grok-", "grok_", "xai-oauth-")) or name in {"grok", "xai-oauth"}
 
 
+def _model_token(model: str) -> str:
+    tokens = model.replace("\ufeff", " ").split(maxsplit=1)
+    return tokens[0] if tokens else ""
+
+
 def _held_model(model: str) -> bool:
-    return any(_held_provider(part) for part in model.partition(" ")[0].split("/"))
+    return any(_held_provider(part) for part in _model_token(model).split("/"))
 
 
 def is_never_routed(name: str) -> bool:
@@ -2317,7 +2322,7 @@ PI_EXCLUDED_NAMESPACES = ("antigravity",)
 
 def pi_excluded(model: str) -> bool:
     """Does `model` (`<namespace>/<id> ...`) sit in a namespace Pi must not route? Case-insensitive on the namespace."""
-    namespace = model.partition("/")[0].lower()
+    namespace = _model_token(model).partition("/")[0].lower()
     return _held_model(model) or namespace in PI_EXCLUDED_NAMESPACES or namespace in OPERATOR_GATED
 
 

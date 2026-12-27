@@ -28,8 +28,6 @@ SPECS = {
                {"models": [{"name": "models/fixture-model"}], "nextPageToken": "not-followed"}),
     "deepseek": ("DEEPSEEK_API_KEY", "https://api.deepseek.com/models",
                  {"object": "list", "data": [{"object": "model", "id": "fixture-model"}]}),
-    "cursor": ("CURSOR_API_KEY", "https://api.cursor.com/v1/me",
-               {"apiKeyName": "fixture-key", "createdAt": "2026-01-01T00:00:00.000Z"}),
     "github": ("FIRECRAWL_GITHUB_PUBLIC_TOKEN", "https://api.github.com/rate_limit",
                {"resources": {"core": {"limit": 5000, "remaining": 4999, "reset": 1765400000}},
                 "rate": {"limit": 5000}}),
@@ -74,6 +72,14 @@ def test_fixed_get_headers_response_limit_and_no_output(provider, capsys):
         return response
     assert ai.verify_key_metadata(provider, environ={name: SECRET}, opener=opener) == 0
     assert response.read_sizes == [256 * 1024 + 1]
+    assert capsys.readouterr() == ("", "")
+
+
+def test_retired_cursor_probe_is_refused_without_transport(capsys):
+    def opener(*args, **kwargs):
+        pytest.fail("the retired provider must not open a connection")
+
+    assert ai.verify_key_metadata("cursor", environ={"CURSOR_API_KEY": SECRET}, opener=opener) == 2
     assert capsys.readouterr() == ("", "")
 
 
@@ -128,7 +134,6 @@ def test_added_provider_failures_remain_silent_and_conservative(provider, status
     ("gemini", b'{"models":[{"name":"fixture"}]}'),
     ("gemini", b'{"models":[{"name":"models/"}]}'),
     ("deepseek", b'{"object":"list","data":[{"id":"fixture"}]}'),
-    ("cursor", b'{}'), ("cursor", b'{"apiKeyName":""}'), ("cursor", b'{"apiKeyName":123}'),
     ("github", b'{}'), ("github", b'{"resources":{}}'),
     ("github", b'{"resources":{"core":{"limit":60}}}'),
     ("github", b'{"resources":{"core":{"limit":true}}}'),
@@ -264,13 +269,13 @@ def test_catalog_engine_uses_secret_boundary_and_persists_only_status(tmp_path, 
     state = tmp_path / "keys.json"
     observations, rc = ai.keys_observe(catalog, runner=runner, keys_state_path=state)
     assert rc == 0
-    assert len(seen) == 9  # one bulk check and one request for each covered key
+    assert len(seen) == 8  # one bulk check and one request for each covered key
     assert rows["OPENAI_API_KEY"]["verify_argv"] == ["{bin}/ade-install", "verify-key", "openai"]
     assert rows["OPENROUTER_API_KEY"]["verify_argv"] == ["{bin}/ade-install", "verify-key", "openrouter"]
     for provider, (name, _, _) in SPECS.items():
         assert rows[name]["verify_argv"] == ["{bin}/ade-install", "verify-key", provider]
     assert rows["TELEGRAM_BOT_TOKEN"]["verify_argv"] == ["{bin}/ade-install", "verify-key", "telegram"]
-    assert sum(bool(r.get("verify_argv")) for r in catalog.keys) == 8
+    assert sum(bool(r.get("verify_argv")) for r in catalog.keys) == 7
     assert SECRET not in state.read_text() and SECRET not in repr(observations)
     saved = json.loads(state.read_text())
     assert saved["keys"]["OPENAI_API_KEY"]["status"] == "ok"
