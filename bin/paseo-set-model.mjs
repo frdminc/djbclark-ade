@@ -330,8 +330,24 @@ async function work() {
   const before = modelOf(a);
   console.log(`agent ${a.id.slice(0, 7)} provider=${a.provider} status=${a.status} model=${before}`);
   if (flags.includes("--dry-run")) return 0;
-  await client.setAgentModel(a.id, model);
-  const after = (await client.fetchAgent({ agentId: a.id })).agent;
+  try {
+    await client.setAgentModel(a.id, model);
+  } catch (e) {
+    console.error(`post-mutation/set unresolved: setAgentModel failed (${e?.message ?? e})`);
+    return 8;
+  }
+  let after;
+  try {
+    const refreshed = await client.fetchAgent({ agentId: a.id });
+    after = refreshed?.agent;
+  } catch (e) {
+    console.error(`post-mutation readback unavailable: ${e?.message ?? e}`);
+    return 8;
+  }
+  if (!after) {
+    console.error("post-mutation readback unavailable: fetchAgent returned no agent");
+    return 8;
+  }
   const now = modelOf(after);
   console.log(`set: ${before} -> ${now}`);
   return now === model ? 0 : 4;

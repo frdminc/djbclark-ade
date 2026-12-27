@@ -39,13 +39,13 @@ def test_inconclusive_catalog_refuses(patch):
     assert y.plan_unattended_config('codex',row)['status'] == 'unavailable'
 
 
-def test_cursor_requires_real_advertised_control_and_readback():
-    row=catalog('cursor', [], defaultModeId=None)
-    assert y.plan_unattended_config('cursor',row)['status']=='unavailable'
-    plan=y.plan_unattended_config('cursor',row,controls={'controls':[{'type':'toggle','key':'auto_accept'}]})
+def test_grok_requires_real_advertised_control_and_readback():
+    row=catalog('grok', [], defaultModeId=None)
+    assert y.plan_unattended_config('grok',row)['status']=='unavailable'
+    plan=y.plan_unattended_config('grok',row,controls={'controls':[{'type':'toggle','key':'auto_accept'}]})
     assert plan['status']=='ready' and plan['mode_id'] is None
-    assert not y.verify_unattended_snapshot(plan,snapshot('cursor',None))['ok']
-    assert y.verify_unattended_snapshot(plan,snapshot('cursor',None,options={'auto_accept':True}))['ok']
+    assert not y.verify_unattended_snapshot(plan,snapshot('grok',None))['ok']
+    assert y.verify_unattended_snapshot(plan,snapshot('grok',None,options={'auto_accept':True}))['ok']
 
 
 @pytest.mark.parametrize('field,value', [('Id','other'), ('Provider','codex'), ('Mode','auto'), ('Archived',True), ('Status','closed'), ('AvailableModes',[])])

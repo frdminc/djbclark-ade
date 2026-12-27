@@ -4,87 +4,19 @@ Snapshot: 2026-11-08. Pi is the general-purpose third-party TUI; vendor
 clients remain where their monthly plans require them. Hermes is unchanged.
 Codex subscription access and OpenAI API credits are separate pools.
 
-## Cursor through its vendor CLI
+## Cursor retirement and manual Grok
 
-Install the latest `npm:@netandreus/pi-cursor-provider` using `pi install`.
-The extension uses Cursor's own CLI login and executes its tool loop inside
-that child CLI. Pi tool hooks do not observe that inner tool loop. This is
-functional integration, not an additional security boundary.
+Cursor CLI and `pi-cursor-provider` retired on 2026-12-27 (issue #1960).
+The X Subscription meters Grok Bot, Grok Build, legacy Cursor, Bugbot, and
+Grok Chat against one weekly pool with shared prepaid Additional Usage
+credits for overflow. Third-party Cursor models can draw those credits
+from first use. Native Paseo `grok` is for explicit operator requests or
+manual UI selection only, and the operator hold bars Grok use through
+2026-12-29. `grok`, `grok-bot`, `xai-oauth`, and the four retired Cursor
+routes are in `[routing].never_route`.
+[The X Subscription pricing](https://docs.x.ai/x-subscription/pricing)
 
-Set `CURSOR_AGENT_PATH` in the Pi runtime environment to the absolute path of
-`bin/pi-cursor-agent`. The launcher adds Cursor's documented `--force` only
-for print-mode requests, retaining explicit denials, model selection,
-workspace, and cached CLI authentication. Catalog/login commands are unchanged.
-Do not inject `CURSOR_API_KEY` into this bridge or put `CURSOR_API_KEY` in
-Paseo's `agents.providers.pi.env`: upstream `pi-cursor-provider` forwards it
-via `--api-key` in command arguments (exposing the key in process listings) and
-`cursor-agent` persists an `apiKey` record into `~/.config/cursor/auth.json`
-that causes `cursor-agent acp` to wipe `auth.json` to `{"signedOut": true}`.
-As a defense-in-depth guard (2026-12-20, scanned against `cursor-agent`
-`2026.12.15-99da7c2`), `bin/pi-cursor-agent` strips the root/agent credential
-value flags (`--api-key`, `--api-key-file`, `--auth-token`,
-`--auth-token-file`, `--token-command`, `--local-agent-api-key`,
-`--identity-token-file`, `--session-token-file`, in both `--flag <val>` and
-`--flag=<val>` forms, before `--`) from forwarded argv and removes
-Cursor/Grok-Build credential environment variables case-insensitively by
-explicit floor and suffix class (`CURSOR_*` and `GROK_BUILD_*` ending in
-`_API_KEY*`, `_SERVICE_ACCOUNT_KEY*`, `_TOKEN*`, `_TOKEN_COMMAND`, `_SECRET*`,
-`_PASSWORD*`, `_CREDENTIAL*` — covering `credential-env.js`,
-`CURSOR_TOKEN_COMMAND`, `CURSOR_REFRESH_TOKEN`, and local/worker credential
-inputs while preserving non-credential settings like `CURSOR_CONFIG_DIR`,
-`CURSOR_API_ENDPOINT`, and `CURSOR_CLI_DPOP_KEY`) from the child environment
-before exec, printing one stderr warning naming only the stripped flag/variable
-names (never values). Setting `tokenCommand` inside `cli-config.json` in the
-Cursor config dir (`$CURSOR_CONFIG_DIR`, else `$XDG_CONFIG_HOME/cursor`, else
-`~/.cursor/cli-config.json` — distinct from `auth.json` at
-`$XDG_CONFIG_HOME/cursor/auth.json` / `~/.config/cursor/auth.json`) causes the
-same `apiKey` overwrite hazard and is outside the wrapper's reach;
-`bin/pi-cursor-agent` checks that exact path and emits a value-free stderr
-warning if `tokenCommand` is present. When a resolved versioned `cursor-agent`
-bundle moves past `SCANNED_CURSOR_AGENT_VERSION`, the wrapper prints a one-line
-stderr notice, and `tests/test_pi_cursor_agent.py` runs `scan_bundle_credentials`
-against the locally installed bundle (skipping cleanly when none is installed
-on CI) to catch newly added credential inputs mechanically. Out-of-scope inputs
-that do not write `auth.json` or belong to unrelated subcommands (`bedrock` AWS
-keys, `automations --key`, `ANTHROPIC_AUTH_TOKEN`, `GROK_BOT_*`, `-H`/`--header`,
-and `--endpoint`/`CURSOR_API_ENDPOINT`) pass through unchanged. This guard
-stops the stripped credentials from reaching `cursor-agent` or overwriting
-`~/.config/cursor/auth.json` and narrows argv exposure to the wrapper's startup
-window; the real fix is to keep `CURSOR_API_KEY` out of
-`agents.providers.pi.env` and remove `--api-key` forwarding in
-`frdminc/pi-cursor-provider`. Use the retained OAuth CLI login
-(`NO_OPEN_BROWSER=1 agent login` on headless Linux). Normal `cursor-agent` must
-be on PATH; no binary or version path is pinned (`PI_CURSOR_AGENT_BIN` is a
-test-only override that fails closed with exit 127 when invalid, not an
-operator interface).
-
-## Grok subscription through Pi and the vendor ACP client
-
-2026-11-08: both paths completed a bounded request with actual file read/write
-operations. Pi used `xai-oauth/grok-4.7-build-fast`; the official Grok Build ACP
-client used `grok-4.7-build-fast`. Pi's `pi-grok` OAuth extension explicitly
-uses Grok's subscription gateway, `cli-chat-proxy.grok.com`, rather than the
-xAI API-key endpoint. The operator restored Grok Build as a manual vendor-plan
-path on 2026-11-08 to use the remaining allowance of the cancelled SuperGrok
-subscription. Its [official announcement](https://x.ai/news/grok-build-cli)
-documents subscription access and ACP support. The `grok` entry remains in
-`never_route` ([routing policy](model-routing.md), B10); restoring access does
-not renew the cancelled plan or authorize automatic dispatch. The two clients
-consume the same subscription pool;
-they are not two allowances. An API key or separate API credits are a different
-pool. Successful requests do not measure the exact debit or qualify every model.
-
-The Pi SDK streamer-discovery repair was
-[upstream PR 13](https://github.com/stnly/pi-grok/pull/13), merged 2026-11-08 and
-released in pi-grok 0.13.1 (`dd01214`). On 2026-11-10 the Mac returned to the
-normal source `git:github.com/stnly/pi-grok` through Pi's package manager
-(`pi remove` of the temporary fork branch, then `pi update`), keeping the existing
-`xai-oauth` OAuth credential and session history. Only one copy of the extension
-is installed; the temporary fork has been archived and is no longer referenced.
-After the switch, `pi --list-models grok` lists the `xai-oauth` Grok models, and a
-non-interactive `pi -p --model xai-oauth/grok-4.7` request authenticated and
-reached xAI, which answered 402 "Grok Build usage balance exhausted"; that is a
-subscription balance state, not a login or extension failure.
+Pi excludes the Cursor and xAI OAuth namespaces from automatic selection.
 
 ## Antigravity through Pi
 
@@ -112,7 +44,7 @@ image resources disabled unless separately chosen.
 
 2026-11-21 (operator): Antigravity is off Pi. "I think we need to keep the antigravity paseo provider/agy, Pi only seems to work with agy API pre-paid money or something. For now we should remove antigravity from pi and route to the native antigravity adapter in paseo." `[pools.antigravity] accepted = false` in `config/pi-pool-acceptance.toml`, `route_agent.provider_models("pi")` drops every `antigravity/*` id (`PI_EXCLUDED_NAMESPACES`), `bin/pi_defaults.py` skips one, and no Pi `[[service]]` names one; as of 2026-11-30, all Antigravity routing is the `antigravity-neon` and `antigravity-carbon` services on Paseo's native `antigravity` provider (`docs/model-routing.md` B7, B7a; `antigravity-argon` retired 2026-11-30). The paragraph below is the 2026-11-19 evidence, kept as history.
 
-Grok remains a manual service path. Antigravity was accepted for automatic routing
+Antigravity was accepted for automatic routing
 since 2026-11-19 (`config/pi-pool-acceptance.toml`), on this evidence: a fresh
 `aiuse sample --force` antigravity reading (Gemini 5-hour 4.8 %, weekly 3.4 %), model
 identity confirmed in both `pi --list-models` and `paseo provider models pi`
@@ -121,11 +53,7 @@ and clean failure handling — a Neon turn that the backend refused ended with o
 specific `Antigravity API error … Resource has been exhausted`, not a hang or a
 silent success. Continuation on Neon specifically is **not** re-verified: Neon was
 out of quota at review time, so the older 2026-11-08 bounded native task remains the
-continuation evidence. Re-check continuation after a Neon quota reset. Grok keeps
-the stricter gate: named-pool freshness, identity, failure handling and continuation
-acceptance must precede any routing-policy change there. `bin/ade-pi-pools check`
-and `bin/pi-default` refuse automatic routing to an unaccepted pool
-([dynamic defaults](pi-defaults.md) B4).
+continuation evidence. Re-check continuation after a Neon quota reset.
 
 ## Question cards
 

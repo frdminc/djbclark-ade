@@ -145,3 +145,89 @@ fallback_jobs = ["lifecycle"]
 runner_labels = ["warp-macos-26-arm64-6x"]
 hosted_only_branches = ["main", "sudo-main"]
 local_allowed = false   # destructive: never run on the operator's Mac
+
+[private_free_cloud]
+fallback_order = ["groundbox", "ubicloud", "blacksmith", "self-hosted", "block"]
+runner_variable = "CI_RUNNER"
+owned_overflow_label = "ade-linux-x64"
+no_card_policy = true
+allowed_orgs = ["frdminc"]
+
+[[private_free_cloud.providers]]
+name = "groundbox"
+enabled = true
+free_minutes_per_month = 3000
+default_label = "groundbox-2vcpu-ubuntu-2404"
+flex_default_label = "groundbox-flex-2vcpu"
+labels = [
+    "groundbox-2vcpu", "groundbox-2vcpu-ubuntu-2404",
+    "groundbox-2vcpu-ubuntu-2604", "groundbox-4vcpu-ubuntu-2404",
+    "groundbox-8vcpu-ubuntu-2404", "groundbox-16vcpu-ubuntu-2404",
+    "groundbox-flex-2vcpu", "groundbox-flex-4vcpu", "groundbox-flex-8vcpu", "groundbox-flex-16vcpu",
+]
+# Dec 27 account limits and rates. These describe capacity, not automatic spend authorization.
+rate_per_min_usd = 0.0035
+rate_per_min_usd_by_vcpu = { "2" = 0.0035, "4" = 0.007, "8" = 0.013, "16" = 0.0245 }
+min_billable_seconds = 1
+public_stars_for_separate_open_source_pool = 50
+starter_credit_usd = 5.00
+default_runner_group_required = true
+no_card_advertised = true
+max_concurrent = 20
+max_job_minutes = 60
+cache_gb = 5
+cache_ttl_days = 30
+cache_external_upload_max_mb = 32
+cache_endpoint = "https://api.groundbox.dev/build-cache"
+free_trial_sandbox = { max_concurrent = 2, max_vcpus = 2, max_ram_gb = 4, max_minutes = 60 }
+docker_build = { vcpus = 8, ram_gb = 16, cache_gb_per_project = 50, rate_per_min_usd = 0.013, idle_timeout_minutes = 10 }
+docs_url = "https://groundbox.dev"
+
+[[private_free_cloud.providers]]
+name = "ubicloud"
+enabled = true
+# Advertised floor. The invoice credit could cover 2,000 standard-2 minutes once verified.
+free_minutes_per_month = 1250
+default_label = "ubicloud-standard-2-ubuntu-2404"
+labels = [
+    "ubicloud-standard-2-ubuntu-2204", "ubicloud-standard-2-ubuntu-2404",
+    "ubicloud-standard-4-ubuntu-2204", "ubicloud-standard-4-ubuntu-2404",
+    "ubicloud-standard-8-ubuntu-2204", "ubicloud-standard-8-ubuntu-2404",
+    "ubicloud-standard-16-ubuntu-2204", "ubicloud-standard-16-ubuntu-2404",
+    "ubicloud-standard-30-ubuntu-2204", "ubicloud-standard-30-ubuntu-2404",
+    "ubicloud-standard-60-ubuntu-2204", "ubicloud-standard-60-ubuntu-2404",
+    "ubicloud-standard-2-arm-ubuntu-2204", "ubicloud-standard-2-arm-ubuntu-2404",
+    "ubicloud-standard-4-arm-ubuntu-2204", "ubicloud-standard-4-arm-ubuntu-2404",
+    "ubicloud-standard-8-arm-ubuntu-2204", "ubicloud-standard-8-arm-ubuntu-2404",
+    "ubicloud-standard-16-arm-ubuntu-2204", "ubicloud-standard-16-arm-ubuntu-2404",
+    "ubicloud-standard-30-arm-ubuntu-2204", "ubicloud-standard-30-arm-ubuntu-2404",
+]
+rate_per_min_usd = 0.00125
+min_billable_seconds = 60
+# New-account console snapshot. Keep public quota at zero.
+new_account_vcpu_default = 2
+new_account_vcpu_slider_max = 8
+recommended_public_vcpus = 0
+recommended_private_vcpu_range = [4, 8]
+recommended_total_vcpu_range = [4, 8]
+spending_alert_usd = 1.00
+spending_cutoff_usd = 5.00
+spending_cutoff_check_minutes = 5
+card_annual_limit_usd = 5.00
+billing_credit_usd_per_month = 2.50
+invoice_credit_unverified = true
+card_required = true
+no_card_advertised = false
+transparent_cache = true
+cache_gb = 30
+docs_url = "https://www.ubicloud.com/docs"
+
+[[private_free_cloud.providers]]
+name = "blacksmith"
+enabled = true
+free_minutes_per_month = 3000
+default_label = "blacksmith-2vcpu-ubuntu-2404"
+labels = ["blacksmith-2vcpu-ubuntu-2404", "blacksmith-2vcpu-ubuntu-2604"]
+rate_per_min_usd = 0.004
+no_card_advertised = true
+docs_url = "https://www.blacksmith.sh/pricing"

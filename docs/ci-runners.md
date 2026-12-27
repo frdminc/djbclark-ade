@@ -1,6 +1,155 @@
-# CI runners: GitHub-hosted for public repos and WarpBuild for private repos
+# CI runners for public and private repositories
 
-**Update 2026-12-14.** Treat the `forgejo.mit.edu/djbclark/*` namespace as lost. The `SIPB/*` upstreams on `forgejo.mit.edu` remain public. Recovery recreates those repositories from local checkout history in private `frdminc` repositories, subject to a clean history scan and name availability. GitHub Actions CI for private organization repositories uses WarpBuild. Public repositories default to free GitHub-hosted runners. The public fallback policy below still applies. This is a runner decision for future CI changes. Review imported workflows before enabling them and track Forgejo registry and Hyades deployment recovery separately.
+**Policy as of 2026-12-27.**
+
+| Scope | Runner policy |
+|---|---|
+| Private `frdminc` Linux x64 | Use Groundbox → Ubicloud → Blacksmith → owned ephemeral overflow on `vps-hub` or eligible `bigmac` slots. Block when exhausted or unavailable. |
+| Private macOS if needed | Use an admitted on-demand Tart guest or opt in to capped WarpBuild for an eligible job. Defer a permanent macOS runner. |
+| Public `frdminc` | Keep free GitHub-hosted Linux and macOS and [fork-CI offload](fork-ci-offload.md). Use paid capacity only as an opt-in fallback when the hosted pool stalls or fails. Public fork PRs never run on self-hosted capacity. |
+| Personal private `djbclark/*` | Use repo-level self-hosted registration or transfer into `frdminc` for organization runner groups and org-only Blacksmith/WarpBuild access. |
+
+## Private Linux capacity and fallback
+
+| Order | Runner | Free 2-vCPU minutes/month | Reference rate (Dec 27 planning snapshot) |
+|---|---|---:|---:|
+| 1 | [Groundbox](https://groundbox.dev), `groundbox-2vcpu-ubuntu-2404` | 3,000, live with no card. Flex uses half the allowance per minute. | $0.0035/min, billed per second |
+| 2 | [Ubicloud](https://www.ubicloud.com/docs), `ubicloud-standard-2-ubuntu-2404` | 1,250 advertised. Live for workflow label changes, with a $2.50/month invoice credit pending verification. | $0.00125/min at standard 2 vCPU, one-minute billing floor |
+| 3 | [Blacksmith](https://www.blacksmith.sh/pricing), `blacksmith-2vcpu-ubuntu-2404` | 3,000 | $0.004/min |
+| 4 | Owned ephemeral Linux runners | Available `vps-hub` and eligible `bigmac` slots | — |
+
+Groundbox's 3,000 monthly 2-vCPU minutes reset on the account signup day
+(Jan 27 is the next reset) without rollover. The same pool covers private jobs
+and public repos below 50 stars. Public organization repos with 50+ stars
+can get a separate pool through the `groundbox-free-for-open-source` app.
+Once the team allowance runs out, CI draws from the remaining one-time $5
+credit, then stops or falls back to GitHub. Reference rates at 2/4/8/16 vCPU
+are $0.0035/$0.007/$0.013/$0.0245 per minute, billed per second. Free runners
+support Linux x86-64, 20 concurrent jobs and a hard 60-minute job cap.
+macOS and Windows are waitlisted. The Free trial permits two live sandboxes
+at up to 2 vCPU, 4 GB RAM and 60 minutes each. Keep Groundbox card-free,
+public repos on GitHub-hosted CI, and account-wide **Groundbox first**
+interception of `ubuntu-latest` off. [Groundbox open-source policy](https://groundbox.dev/open-source)
+
+Prefer per-second billing for short, frequent jobs. At about 5,000 runs per
+month, `techno-euphora` averages 7.36 billed seconds, about 613 minutes per
+month. Its estimated range is 544–683 minutes, or 18–23% of the Groundbox
+allowance. Ubicloud's one-minute floor would meter at least 5,000 minutes
+for the same jobs, $6.25 at standard 2-vCPU rates, above the $2.50 credit.
+Reserve Ubicloud for lower-frequency private workflows such as `peer-link`.
+
+Owned slots also serve trusted same-repo internal jobs that require our
+infrastructure. Skip unavailable or exhausted providers and block once the
+free chain and owned slots run out. Apply Ubicloud’s approved billing exception
+only within the controls below.
+[WarpBuild](https://www.warpbuild.com/pricing) has no recurring free allowance.
+It is an emergency or macOS opt-in only, under the existing $2/job and $10/month
+caps ($0.008/min Linux 4x and $0.08/min macOS 6x for reference).
+
+Restrict both the `groundbox-for-organizations` and `ubicloud-managed-runners`
+GitHub Apps to **Only select repositories** and select private repositories only.
+For **all** third-party runners (including Blacksmith and WarpBuild), require
+secret-free read-only jobs with no `environment:` and no fork PR execution.
+Keep secrets, environments, write permissions, release and merge gates on
+GitHub-hosted or trusted owned runners. Fork PRs stay on GitHub-hosted.
+
+For an eligible job, use this runner expression and restrict its token:
+
+```yaml
+runs-on: ${{ vars.CI_RUNNER || 'groundbox-2vcpu-ubuntu-2404' }}
+permissions:
+  contents: read
+```
+
+Use `groundbox-flex-2vcpu` as the default when the job can wait.
+Groundbox's least-privilege app has Actions, Contents and Metadata read
+access, organization runner write access and no secret access. For repos
+using this expression, keep **Variables: read/write**, **Every feature**
+and Groundbox automatic switching disabled. `CI_RUNNER` holds a full
+runner label. The Groundbox switcher writes the mode values `groundbox`
+or `github`, which would stall jobs with this expression. Its hosted
+fallback can also fail under the $0 Actions budget. Use manual or ADE
+updates and review every job that reads the variable before changing it.
+The private label lint checks literal defaults using dotted and bracket
+variable selectors. Verify the configured value and runner-group access
+separately.
+
+The Groundbox app has `organization_self_hosted_runners: write` and lacks
+`administration: write`. Its just-in-time runners join the organization's
+**Default** group. In GitHub **Settings → Actions → Runner groups → Default**,
+allow the intended repositories through **All repositories** or explicit
+selection. Keep the app itself limited to selected private repositories.
+If Groundbox says **assigned** while GitHub says **queued**, check the Default
+group's repository access. On Dec 27, selecting **All repositories** cleared
+that stall in `frdminc`.
+
+```sh
+bin/ci-capacity-fallback private-fallback --repo frdminc/techno-euphora \
+  --attested-no-secrets --attested-no-environment --attested-read-only \
+  --attested-not-fork --exhausted groundbox --json
+```
+
+The read-only router verifies repository privacy with authenticated `gh`.
+Pass `--exhausted` or `--unavailable` once per affected provider, including
+`self-hosted` when owned slots cannot take the job. The router reports why
+it skipped disabled providers. Use `--flex` for the selected provider's
+Flex default or `--preferred-label` for another label it offers. The
+`self-hosted` fallback step returns `ade-linux-x64` as the runner label.
+Register it only on owned Linux x64 overflow slots, such as a
+`vps-hub` runner with `[self-hosted, linux, x64, ade-linux-x64, vps-hub]`.
+Keep it off ARM64 `bigmac` slots. Apply `ci_runner_value` after checking
+free capacity and runner access. When the router returns `block`, hold the
+job. Clearing the variable reactivates the Groundbox default.
+
+Ubicloud requires a card and meters usage monthly. The $2.50 credit applies
+at invoicing, so the console can show `Remaining Credits $0.00` before an
+invoice offsets usage. Verify the credit line on the first invoice with usage
+before assuming it is free. At $0.00125/min, $2.50 can cover up to 2,000
+standard 2-vCPU minutes if no other service consumes the credit. Retain the
+advertised 1,250-minute allowance in the policy for conservative planning.
+VMs, Managed Postgres, Kubernetes and AI inference share the credit.
+
+The operator approved Ubicloud for Step 4 workflow labels. Its Privacy.com
+virtual card has a $5/year hard limit. Set the $1 usage alert. The $5 console cutoff checks every
+five minutes and can lag actual spend. Keep premium runners disabled and
+keep payment methods off the other providers. The Dec 27 new-account quota
+sliders default to 2 vCPU and top out at 8. Use 4–8 private and total vCPU
+and 0 public vCPU to prevent accidental public spend. Ubicloud provides 30 GB cache
+per repo, transparent cache is on, and SSH debugging is available for running
+jobs. Use Linux x86-64 `ubicloud-standard-{2,4,8,16,30,60}-ubuntu-{2204,2404}`
+or Linux ARM `ubicloud-standard-{2,4,8,16,30}-arm-ubuntu-{2204,2404}`.
+See the [staged setup and enforcement](ci-self-hosted.md) for private
+allowlists, rollout checks and lint.
+
+### Groundbox build cache and Docker builds
+
+The Free team remote [Build Cache](https://app.groundbox.dev/docs/build-caches)
+provides 5 GB of LRU storage, a 30-day TTL and a 32 MB external per-entry
+upload cap. Turborepo, Gradle, sccache, Bazel and Nx can reach
+`https://api.groundbox.dev/build-cache` from GitHub-hosted `ubuntu-latest`
+without consuming Groundbox CI minutes. Use `cache:read` for eligible PR
+jobs and reserve `cache:write` for trusted default-branch runs. Leave
+credentials out of fork PRs and never give those jobs write access to the
+shared cache.
+
+[Remote Docker Builds](https://app.groundbox.dev/builds) use BuildKit on
+8 vCPU and 16 GB with 50 GB of cache per project. Billing runs at $0.013/min
+from builder startup through its 10-minute idle timeout. A one-minute build
+with no follow-on activity bills about 11 minutes ($0.143). Skip this for
+routine CI. [Docker Builds documentation](https://app.groundbox.dev/docs/builds)
+
+### Dec 27 pilot and rollout
+
+| Repository | Status and result |
+|---|---|
+| [techno-euphora PR 129](https://github.com/frdminc/techno-euphora/pull/129) | Merged. Groundbox `groundbox-2vcpu` took 10–11 s wall time (2–4 s queue/boot, 6–9 s execution, 5.475–7.578 s billed per run). Four pilot runs used 0.4907 of 3,000 free minutes and cost $0. Blacksmith took 14–17 s wall time (7–8 s queue/boot, 6–10 s execution). |
+| [peer-link PR 11](https://github.com/frdminc/peer-link/pull/11) | Merged. Ubicloud `ubicloud-standard-2-ubuntu-2404` took 63 s workflow wall time (19 s queue/boot, 43 s execution), with warm gitleaks, pip and uv caches. The console showed $0.00. The invoice credit still needs verification. |
+| [site-private-dann PR 4](https://github.com/frdminc/site-private-dann/pull/4) and [ci-image-plektra-ghcr-staging PR 2](https://github.com/frdminc/ci-image-plektra-ghcr-staging/pull/2) | Migration PRs opened with `CI_RUNNER` fallbacks to `groundbox-2vcpu-ubuntu-2604` and `groundbox-2vcpu-ubuntu-2404`, respectively. |
+| stayturgid PR 515 | Closed. APK release signing requires the existing trusted boundary, the 180-minute workflow exceeded the Free 60-minute cap, and the public repo was under 50 stars. The ansible-core deduplication moved to stayturgid PR 516. |
+
+**Update 2026-12-14.** Treat the `forgejo.mit.edu/djbclark/*` namespace as lost. The `SIPB/*` upstreams on `forgejo.mit.edu` remain public. Recovery recreates those repositories from local checkout history in private `frdminc` repositories, subject to a clean history scan and name availability. Apply the current private-runner policy to recovered repositories. Review imported workflows before enabling them. The recovery plan tracked Forgejo registry recovery and Hyades deployment recovery as separate efforts.
+
+**Update 2026-12-26.** Hyades deployment recovery was retired. Firecrawl and SearXNG are moving to `bigmac` Kiri/Docker, `hyades-podman` was retired, and `frdminc/hyades-bench` was archived.
 
 **Update 2026-11-25 (public runner policy, operator ruling via Paseo fork build 3 lead `afd98dd (afd98ddc-8604-4b0e-ac1b-13f7b58e6c62)`):** *"Let's change the rules to only use warpbuild if github isn't available or is failing. As I recall the speedup was not that substantial?"*
 
@@ -14,7 +163,7 @@ The earlier **2026-11-13** snapshot (which promoted jobs `> 10 min` and `>= 1.5x
 
 ## A. Labels (WarpBuild's own mapping, `mcp__warpbuild__suggest_runner_labels`)
 
-Use the corresponding `warp-*` label for private organization CI and for eligible public jobs during a GitHub-hosted runner outage or capacity failure.
+Use these `warp-*` labels when selecting the WarpBuild emergency or macOS opt-in for private CI or the opt-in fallback for eligible public jobs during a hosted outage or capacity failure.
 
 | GitHub-hosted | WarpBuild |
 |---|---|
@@ -88,8 +237,8 @@ WarpBuild bills per job in whole minutes with a one-minute minimum. Before enabl
 2. Public repo: Settings -> Actions -> General -> "Approval for running fork pull request workflows from contributors" -> "Require approval
    for all external contributors". It covers fork `pull_request` runs only: never run `pull_request_target`, `workflow_run` or `issue_comment`
    jobs that check out or execute PR code, and never on WarpBuild.
-3. A fork PR reads its own workflow file, so it can pick the biggest `warp-*` label, a matrix or a long `timeout-minutes`, all billed to
-   the owner. Read the PR's `.github/` diff before approving a fork run, and set a spend and concurrency cap in the WarpBuild console.
+3. Keep fork PR runs on GitHub-hosted capacity. Review workflow changes before
+   approving an external contribution.
 4. Standard `warp-*` runners are ephemeral VMs. Public repos use no snapshot runners (`;snapshot.key=…`), and no `snapshot-save` outside a
    push to the default branch: PR runs can read a snapshot by its alias.
 
