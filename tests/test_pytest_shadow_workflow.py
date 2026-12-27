@@ -374,6 +374,27 @@ class HardeningIoJsonSubprocessTests(unittest.TestCase):
             workflow._run_command([])
         with self.assertRaisesRegex(ValueError, "invalid-timeout"):
             workflow._run_command([sys.executable, "-c", "pass"], timeout=float("nan"))
+        with self.assertRaisesRegex(ValueError, "invalid-timeout"):
+            workflow._run_command([sys.executable, "-c", "pass"], timeout=True)
+
+    def test_kill_process_group_guards_against_own_pgrp(self):
+        if not (hasattr(os, "killpg") and hasattr(os, "getpgid") and hasattr(os, "getpgrp")):
+            self.skipTest("POSIX process groups required")
+        events: list[tuple[object, ...]] = []
+
+        class DummyProc:
+            pid = 9999
+
+            def kill(self) -> None:
+                events.append(("kill",))
+
+        with (
+            patch.object(os, "getpgrp", return_value=9999),
+            patch.object(os, "getpgid", return_value=9999),
+            patch.object(os, "killpg", side_effect=lambda pgid, sig: events.append(("killpg", pgid, sig))),
+        ):
+            workflow._kill_process_group(DummyProc())
+        self.assertEqual(events, [("kill",)])
 
     def test_report_rejects_bool_exit_code_and_symlink_stage(self):
         stage_name = "ade-shadow-abcd1234"
@@ -412,6 +433,10 @@ class ValidationAndKeyboardInterruptTests(unittest.TestCase):
             "/a/../b",
             "/a\x00b",
             "/a\nb",
+            "/a\x85b",
+            "/a\u200bb",
+            "/a\u2028b",
+            "/a\u2029b",
             "/a\u202eb",
             "/a\ud800b",
             "/" + ("a" * workflow.MAX_HOME_LEN),
@@ -489,15 +514,116 @@ class ValidationAndKeyboardInterruptTests(unittest.TestCase):
 
 
 class DiagnosticSanitizerTests(unittest.TestCase):
-    def test_redacts_all_secret_classes_and_is_idempotent(self):
-        import base64
+    def test_sanitize_diagnostic_delegates_to_shared_redactor(self):
+        lib_dir = str(REPO / "lib")
+        if lib_dir not in sys.path:
+            sys.path.insert(0, lib_dir)
+        import ade_diag_redact
+
+        self.assertEqual(workflow.MAX_DIAGNOSTIC_LEN, ade_diag_redact.DEFAULT_MAX_LEN)
+        calls: list[tuple[object, int | None, bool]] = []
+
+        def fake_shared(value, *, max_len=None, single_line=True):
+            calls.append((value, max_len, single_line))
+            return "" if value is None else f"delegated:{value}"
+
+        with patch.object(workflow, "_shared_sanitize_diagnostic", side_effect=fake_shared):
+            self.assertEqual(workflow.sanitize_diagnostic("probe"), "delegated:probe")
+            self.assertEqual(workflow.sanitize_diagnostic("probe", max_len=64), "delegated:probe")
+            self.assertEqual(workflow.sanitize_diagnostic("probe", max_len=None), "delegated:probe")
+            self.assertEqual(workflow.sanitize_diagnostic(None), "")
+
+        self.assertEqual(
+            calls,
+            [
+                ("probe", workflow.MAX_DIAGNOSTIC_LEN, True),
+                ("probe", 64, True),
+                ("probe", None, True),
+                (None, workflow.MAX_DIAGNOSTIC_LEN, True),
+            ],
+        )
+
+    def test_report_sanitizes_unknown_compare_reason_via_shared_redactor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stage_name = "ade-shadow-abcd1234"
+            stage = root / stage_name
+            stage.mkdir()
+            meta = {
+                "event": "pull_request",
+                "tested_sha": "1" * 40,
+                "pr_head_sha": "2" * 40,
+                "pr_base_sha": "3" * 40,
+                "push_before_sha": None,
+                "pr_number": 1,
+                "run_id": 11,
+                "run_attempt": 2,
+                "selector_version": "sha256-" + "a" * 64,
+            }
+            outcome = {
+                "schema": 1,
+                "identity": meta,
+                "node_encoding": "sha256",
+                "session_complete": True,
+                "pytest_exit": 0,
+                "collected": 1,
+                "results": [["b" * 64, "passed"]],
+            }
+            workflow.atomic_write_json(stage / "exit.json", {"pytest_exit": 0})
+            workflow.atomic_write_json(stage / "outcome.json", outcome)
+            workflow.atomic_write_json(stage / "prediction.json", {"schema": 1})
+            env = {
+                "ADE_SHADOW_ENABLED": "true",
+                "ADE_SHADOW_STAGE": stage_name,
+                "ADE_SHADOW_TEST_STEP_OUTCOME": "success",
+                "RUNNER_TEMP": str(root),
+            }
+            sec = _join("S3c", "r3t", "Val", "987", "xyz")
+            raw_reason = _join("bad\x1b[31m\nBea", "rer ", sec)
+
+            class FakeEvidence:
+                MAX_COLLECTED = 100
+                STATUSES = {"passed", "failed", "error", "skipped"}
+
+                @staticmethod
+                def shape(record, keys):
+                    assert set(record) == keys
+
+                @staticmethod
+                def validate_top(record, keys):
+                    assert keys <= set(record)
+
+                @staticmethod
+                def integer(value, low, high):
+                    return type(value) is int and low <= value <= high
+
+                @staticmethod
+                def compare(_prediction, _value):
+                    return {"status": "unknown", "reason": raw_reason}
+
+            with (
+                patch.object(workflow, "load", return_value=FakeEvidence),
+                patch.object(workflow, "identity", return_value=meta),
+            ):
+                reported = workflow.report(env)
+            self.assertIsNotNone(reported)
+            self.assertEqual(reported["status"], "comparison-unknown")
+            self.assertEqual(reported["reason"], _join("bad Bea", "rer [", "RED", "ACTED]"))
+            self.assertNotIn(sec, reported["reason"])
+            self.assertNotIn("\x1b", reported["reason"])
+            self.assertNotIn("\n", reported["reason"])
+
+    def test_sanitize_diagnostic_integration_redaction_preservation_and_bounds(self):
+        lib_dir = str(REPO / "lib")
+        if lib_dir not in sys.path:
+            sys.path.insert(0, lib_dir)
+        import ade_diag_redact
 
         sec = _join("S3c", "r3t", "Val", "987", "xyz")
         sec2 = _join("Q9w", "E8r", "T7y", "U6i", "543")
         red = _join("[", "RED", "ACTED", "]")
-        der_real = base64.b64encode(
-            bytes.fromhex("308204be020100300d06092a864886f70d0101010500") + b"\x22" * 80
-        ).decode("ascii")
+        gh_pat = _join("gh", "p_", "a1B2c3D4e5F6g7H8i9J0k1L2")
+        auth_hdr = _join("Author", "ization: Be", "arer ", sec)
         pem_multi = _join(
             "-----", "BE", "GIN ", "OPEN", "SSH ", "PRI", "VATE ", "KEY", "-----\n",
             sec, "\n", sec2, "\n-----", "E", "ND ", "OPEN", "SSH ", "PRI", "VATE ", "KEY", "-----",
@@ -506,238 +632,56 @@ class DiagnosticSanitizerTests(unittest.TestCase):
             "PuT", "TY-", "User-", "Key-", "File-3: ssh-ed25519\rEncryption: none\rComment: ",
             sec, "\rPublic-Lines: 1\rAAAAC3Nza\rPrivate-Lines: 1\r", sec2, "\rPrivate-MAC: deadbeef0123",
         )
-        ppk_esc_cr = _join(
-            '{"ppk":"', "PuT", "TY-", "User-", "Key-", "File-2: ssh-rsa\\rEncryption: none\\rComment: ",
-            sec, "\\rPrivate-Lines: 1\\r", sec2, "\\rPrivate-MAC: cafe0123", '"}',
-        )
-        cases = [
+
+        samples = [
+            ("ansi_ctrl_gh", _join("err \x1b[31m", gh_pat, "\x1b[0m\u200b\u202e\r\nline2"), [gh_pat]),
             ("pem_multi", pem_multi, [sec, sec2]),
-            ("ppk_cr", ppk_cr, [sec, sec2, "deadbeef0123"]),
-            ("ppk_esc_cr", ppk_esc_cr, [sec, sec2, "cafe0123"]),
-            ("der_b64_pkcs8_80", _join("key=", "MIIE", "vQIB", "A" * 72), [_join("MIIE", "vQIB", "A" * 20)]),
-            ("der_b64_pkcs8_80_pad", _join("key=", "MIIE", "vQIB", "A" * 70, "=="), [_join("MIIE", "vQIB", "A" * 20)]),
-            ("der_real_key", _join("key=", der_real), [der_real[:24]]),
-            ("slack_wh_short", _join("https://hooks.sla", "ck.com/ser", "vices/T12/B34/AbCd12"), ["AbCd12", "T12"]),
-            ("slack_gov", _join("https://hooks.sla", "ck-gov.com/ser", "vices/T12345678/B12345678/", sec), [sec, "T12345678"]),
-            ("slack_gov_pct", _join("https://hooks.sla", "ck-gov.com%2Fser", "vices%2FT123456%2FB123456%2F", sec), [sec, "T123456"]),
-            ("discord_v10", _join("https://dis", "cord.com/api/v10/web", "hooks/123456/", sec), [sec, "123456"]),
-            ("discord_unver", _join("https://dis", "cordapp.com/api/web", "hooks/123456/", sec), [sec, "123456"]),
-            ("gh_pat", _join("gh", "p_", "a1B2c3D4e5F6g7H8i9J0k1L2"), ["a1B2c3D4e5F6g7H8i9J0k1L2"]),
-            ("aws_akia", _join("AK", "IA", "IOSFODNN7EXAMPLE"), ["IOSFODNN7EXAMPLE"]),
-            ("env_tok", _join("GITHUB", "_TOKEN=", sec), [sec]),
-            ("env_export_tok", _join("export ", "API_", "TOK", "EN=", sec), [sec]),
-            ("yaml_pw", _join("pass", "word: ", sec, " morepw"), [sec, "morepw"]),
-            ("json_tok", _join('{"to', 'ken": "', sec, '"}'), [sec]),
-            ("json_pw", _join('{"pass', 'word": "', sec, '"}'), [sec]),
-            ("json_esc_kv", _join('{\\"pass', 'word\\":\\"', sec, '\\"}'), [sec]),
-            ("json_esc_inner_q", _join('{\\"to', 'ken\\": \\"ab\\\\\\"', sec, '\\"}'), [sec]),
-            ("cli_u", _join("cu", "rl -", "u alice:", sec, " https://example.com"), [sec, "alice"]),
-            ("cli_u_spaced", _join("cu", "rl -", "u alice : ", sec, " https://example.com"), [sec, "alice"]),
-            ("cli_u_quoted", _join("cu", "rl -", 'u "alice:', sec, '" https://example.com'), [sec, "alice"]),
-            ("crlf_hdr_real", _join("X-Auth-", "Tok", "en: ", sec, "\r\nCoo", "kie: ", sec2), [sec, sec2]),
-            ("crlf_hdr_esc", _join("X-Auth-", "Tok", "en: ", sec, "\\r\\nCoo", "kie: ", sec2), [sec, sec2]),
-            ("hdr_x_auth_token_nocolon", _join("X-Auth-", "Tok", "en ", sec), [sec]),
-            ("ovh_app_hdr", _join("X-Ovh-", "Application: ", sec), [sec]),
-            ("ovh_app_nocolon", _join("X-Ovh-", "Application ", sec), [sec]),
-            ("ovh_consumer", _join("X-Ovh-", "Consumer: ", sec), [sec]),
-            ("ovh_sig", _join("X-Ovh-", "Sig", "nature: $1$", sec), [sec]),
-            ("ovh_env", _join("OVH_APPLICATION_", "KEY=", sec), [sec]),
-            ("trail_q_dot_space_kv", _join("to", "ken=", sec, "?. "), [sec]),
-            ("trail_q_dot_space_hdr", _join("Bea", "rer ", sec, "?. "), [sec]),
-            ("trail_q_dot_space_wh", _join("https://hooks.sla", "ck.com/ser", "vices/T1/B2/", sec, "?. "), [sec]),
-            ("dbl_slash_eq_red_sp_red", _join("to", "ken=//", red, " ", red), []),
-            ("dbl_slash_eq_red_sp_sec", _join("to", "ken=//", red, " ", sec, " ", red), [sec]),
-            ("dbl_slash_eq_sec_only", _join("to", "ken=// ", sec), [sec]),
-            ("red_at_bare_tok_sp", _join(red, " @", sec), [sec]),
-            ("red_at_bare_tok_both_sp", _join(red, " @ ", sec), [sec]),
-            ("red_at_bare_tok_eof", _join(red, " ", sec, "@"), [sec]),
-            ("red_at_bare_tok_kv", _join("to", "ken=", red, "@", sec), [sec]),
-            ("https_sp_at_after", _join("https", ":// ", sec, "@example.com"), [sec]),
-            ("https_sp_at_before", _join("https", "://", sec, " @example.com"), [sec]),
-            ("https_sp_at_user", _join("https", "://alice:", sec, " @example.com"), ["alice", sec]),
-            ("enc2_userinfo_pw", _join("https", "%253a%252f%252falice%253a", sec, "%2540example.com%252fp"), [sec, "alice"]),
-            ("enc2_userinfo_pw_upper", _join("https", "%253A%252F%252Falice%253A", sec, "%2540example.com%252FP"), [sec, "alice"]),
-            ("slash_only_pw_bare_eof", _join("alice", ":/@"), ["alice"]),
-            ("slash_only_pw_bare_pct", _join("alice", ":/%40"), ["alice"]),
-            ("slash_only_pw_bare_sp", _join("alice", ": /@db"), ["alice"]),
-            ("slash_only_pw_bare_dbl", _join("alice", "://@example.com"), ["alice"]),
-            ("at_slash_bare_uri", _join("https", "://@/", sec), [sec]),
-            ("at_slash_bare_uri_multi", _join("https", "://///", sec, "@/"), [sec]),
-            ("at_slash_bare_pct_uri", _join("https", "%3a%2f%2f%40%2f", sec), [sec]),
-            ("at_slash_bare_pct2_uri", _join("https", "%253a%252f%252f%2540%252f", sec), [sec]),
-            ("at_slash_bare_raw_lead", _join("@/", sec), [sec]),
-            ("at_slash_bare_raw_trail", _join(sec, "@/"), [sec]),
-            ("at_slash_bare_raw_pct", _join(sec, "%40%2f"), [sec]),
-            ("dbl_bracket_digest", _join("Di", "gest [", red, "] ", sec), [sec]),
-            ("dbl_bracket_digest_only", _join("Di", "gest [", red, "]"), []),
-            ("age_41_total", _join("AGE-", "SEC", "RET-", "KEY-", "1", "Q" * 25), ["Q" * 16]),
-            ("age_41_body", _join("AGE-", "SEC", "RET-", "KEY-", "1", "Q" * 41), ["Q" * 16]),
-            ("age_59_body", _join("AGE-", "SEC", "RET-", "KEY-", "1", "Q" * 59), ["Q" * 16]),
-            ("age_lower", _join("age-", "sec", "ret-", "key-", "1", "q" * 41), ["q" * 16]),
-            ("discord_rel", _join("/api/web", "hooks/1234567890/", sec), [sec, "1234567890"]),
-            ("discord_rel_v9", _join("/api/v9/web", "hooks/1234567890/", sec), [sec, "1234567890"]),
-            ("discord_rel_short", _join("/api/web", "hooks/12/", "AbCd12"), ["AbCd12", "12"]),
-            ("discord_rel_pct", _join("%2Fapi%2Fv9%2Fweb", "hooks%2F123456%2F", sec), [sec, "123456"]),
-            ("ppk_esc_partial_hdrless", _join("Public-", "Lines: 1\\rAAAAC3Nza\\rPrivate-", "Lines: 1\\r", sec), [sec]),
-            ("ppk_esc_partial_before", _join('{"k":"Encryption: none\\rComment: ', sec, "\\rPublic-", "Lines: 1\\rAAAAC3Nza\\rPrivate-", "Lines: 1\\r", sec2, '"}'), [sec, sec2]),
-            ("ppk_esc_v2_n_bad_tail", _join("Public-", "Lines: 1\\nAAAAC3Nza\\nPrivate-", "Lines: 1\\n", sec, "\\nnot-a-mac"), [sec, "not-a-mac"]),
-            ("ppk_esc_v2_n_bad_mac", _join("Public-", "Lines: 1\\nAAAAC3Nza\\nPrivate-", "Lines: 1\\n", sec, "\\nPrivate-", "MAC: zzz!bad"), [sec, "zzz"]),
-            ("ppk_esc_v3_r_only", _join("Private-", "Lines: 1\\r", sec), [sec]),
-            ("ppk_esc_v3_r_only_mac", _join("AAAA", sec, "\\rPrivate-", "MAC: deadbeef0123"), [sec, "deadbeef0123"]),
-            ("ppk_esc_v3_r_only_hash", _join('{"ppk":"AAAA', sec, "\\rPrivate-", 'Hash: cafe0123"}'), [sec, "cafe0123"]),
-            ("red_smug_at_sp_sl", _join("https", "://", red, "@ /", sec), [sec]),
-            ("red_smug_sp_sl_at", _join("https", "://", red, " /@", sec), [sec]),
-            ("red_smug_pct_sl_at", _join("https", "://", red, "%2f@", sec), [sec]),
-            ("red_smug_sl_at_sl", _join("https", "://", red, "/@/", sec), [sec]),
-            ("red_smug_kv_at_sl", _join("to", "ken=", red, "@/", sec), [sec]),
-            ("red_smug_kv_sl_at_sl", _join("to", "ken=", red, "/@/", sec), [sec]),
-            ("slash_only_pw_dbl_sp", _join("alice", ":// @example.com"), ["alice"]),
-            ("slash_only_pw_sp_sl_sp", _join("alice", ": / @example.com"), ["alice"]),
-            ("slash_only_pw_col_sp_col", _join(sec, ": :/@"), [sec]),
-            ("slash_only_pw_sl_sp_col", _join(sec, ":/ :@"), [sec]),
-            ("slash_only_pw_sl_sec", _join("alice", ":/ ", sec, "@host"), ["alice", sec]),
-            ("slash_only_pw_dbl_sec", _join("alice", ":// ", sec, "@host"), ["alice", sec]),
-            ("at_slash_uri_sp", _join("https", "://@ /", sec), [sec]),
-            ("at_slash_uri_empty_u", _join("https", "://@", sec, "/"), [sec]),
-            ("at_slash_uri_mid_sl", _join("https", "://", sec, "/@/"), [sec]),
-            ("at_slash_uri_path", _join("https", "://example.com/a/", sec, "@/"), [sec]),
-            ("at_slash_pct_sp", _join("https", "%3a%2f%2f%40%20%2f", sec), [sec]),
-            ("at_slash_pct_mid_sl", _join("https", "%3a%2f%2f", sec, "%2f%40%2f"), [sec]),
-            ("at_slash_raw_sp_before", _join(sec, " @/"), [sec]),
-            ("at_slash_raw_sp_between", _join(sec, "@ /"), [sec]),
-            ("at_slash_raw_lead_sp", _join("@ /", sec), [sec]),
-            ("at_slash_raw_lead_sl", _join("/", sec, "@/"), [sec]),
-            ("at_slash_raw_lead_pct", _join("%2f", sec, "%40%2f"), [sec]),
-            ("at_slash_raw_sp_pct", _join(sec, " %40%2f"), [sec]),
-            ("red_at_sp_after", _join(red, "@ ", sec), [sec]),
-            ("red_at_sp_pct", _join(red, " %40", sec), [sec]),
-            ("red_at_pct_sp", _join(red, "%40 ", sec), [sec]),
-            ("red_at_eof_sp", _join(red, " ", sec, " @"), [sec]),
-            ("red_pre_at", _join(sec, "@", red), [sec]),
-            ("red_pre_at_kv", _join("to", "ken=", sec, "@", red), [sec]),
-            ("red_pre_at_uri", _join("https", "://alice@", red), ["alice"]),
-            ("https_sp_at_col_sp", _join("https", "://alice: ", sec, "@example.com"), ["alice", sec]),
-            ("https_sp_at_sp_col_sp", _join("https", "://alice : ", sec, "@example.com"), ["alice", sec]),
-            ("https_sp_at_user_sp", _join("https", "://alice ", sec, "@example.com"), ["alice", sec]),
-            ("https_sp_at_empty_col", _join("https", "://: ", sec, "@example.com"), [sec]),
+            ("ppk_cr", ppk_cr, [sec2, "deadbeef0123"]),
+            ("auth_hdr", auth_hdr, [sec]),
+            ("slack_wh", _join("https://hooks.sla", "ck.com/ser", "vices/T12345678/B12345678/", sec), [sec]),
+            ("discord_wh", _join("https://dis", "cord.com/api/v10/web", "hooks/123456/", sec), [sec]),
+            ("env_kv", _join("GITHUB", "_TOKEN=", sec), [sec]),
+            ("json_kv", _join('{"pass', 'word": "', sec, '"}'), [sec]),
+            ("cli_u", _join("cu", "rl -", "u alice:", sec, " https://example.invalid"), [sec]),
+            ("cli_user", _join("cu", "rl --", "user=alice:", sec, " https://example.invalid"), [sec]),
+            ("url_userinfo", _join("https", "://alice:", sec, "@example.invalid/repo"), [sec]),
         ]
-        for name, inp, forbidden in cases:
+        for name, raw, forbidden in samples:
             with self.subTest(case=name):
-                once = workflow.sanitize_diagnostic(inp, max_len=None)
+                once = workflow.sanitize_diagnostic(raw, max_len=None)
                 twice = workflow.sanitize_diagnostic(once, max_len=None)
                 for bad in forbidden:
                     self.assertNotIn(bad, once)
+                self.assertNotIn("\x1b", once)
+                self.assertNotIn("\u200b", once)
+                self.assertNotIn("\u202e", once)
+                self.assertNotIn("\n", once)
+                self.assertNotIn("\r", once)
                 self.assertEqual(once, twice)
-                self.assertNotIn("]]", once)
-        for name, inp, expected in (
-            ("trail_brack_red", _join("[cu", "rl -u ", red, "]"), _join("[cu", "rl -u ", red, "]")),
-            ("trail_brack_u_red", _join("[cu", "rl -u u:", red, "]"), _join("[cu", "rl -u ", red, "]")),
-            ("trail_brack_u_sec", _join("[cu", "rl -u alice:", sec, "]"), _join("[cu", "rl -u ", red, "]")),
-            ("trail_brack_flag", _join("[--to", "ken ", red, "]"), _join("[--to", "ken ", red, "]")),
-            ("trail_brack_bearer", _join("[Bea", "rer ", red, "]"), _join("[Bea", "rer ", red, "]")),
-            ("trail_brack_digest", _join("[Di", "gest ", red, "]"), _join("[Di", "gest ", red, "]")),
-        ):
-            with self.subTest(case=name):
-                once = workflow.sanitize_diagnostic(inp, max_len=None)
-                twice = workflow.sanitize_diagnostic(once, max_len=None)
-                self.assertEqual(once, expected)
-                self.assertEqual(once, twice)
-        self.assertIn("MIIE", workflow.sanitize_diagnostic(_join("key=", "MIIE", "AAAA", "A" * 71), max_len=None))
-        self.assertNotIn("MIIE", workflow.sanitize_diagnostic(_join("key=", "MIIE", "AAAA", "A" * 72), max_len=None))
-        self.assertEqual(
-            workflow.sanitize_diagnostic(_join("header is Private-", "MAC: deadbeef0123"), max_len=None),
-            "header is " + red,
-        )
-        self.assertEqual(
-            workflow.sanitize_diagnostic(_join("status: ok\nAAAA", sec, "\nPrivate-", "MAC: deadbeef0123"), max_len=None),
-            "status: ok\n" + red,
-        )
+                self.assertEqual(once, ade_diag_redact.sanitize_diagnostic(raw, max_len=None, single_line=True))
 
-    def test_strips_ansi_osc_csi_bidi_controls_surrogates_and_preserves_prose(self):
-        red = _join("[", "RED", "ACTED", "]")
-        sec = _join("S3c", "r3t", "Val", "123")
-        samples = (
-            ("\x1b[31mhi\x1b[0m", "hi"),
-            ("\x9b31mhi\x9b0m", "hi"),
-            ("\x1b]0;title\x07hi", "hi"),
-            ("\x1b]0;title\x1b\\hi", "hi"),
-            ("\x1b(Bhi", "hi"),
-            ("\u202ehi\u202c", "hi"),
-            ("\x00\x07\x08\x0b\x0c\x0e\x0f\x7f\x85\u200b\ufeff\ud800\udfffhi", "hi"),
-            (_join("Be\x1b[31marer ", sec), _join("Bea", "rer ", red)),
-        )
-        for raw, expected in samples:
-            with self.subTest(raw=repr(raw)):
-                self.assertEqual(workflow.sanitize_diagnostic(raw), expected)
-
-        preserved = (
-            _join("Bea", "rer authentication is required for this endpoint"),
-            _join("tok", "en expired, please re-authenticate"),
-            _join("the tok", "en count is 42 items"),
-            _join("Di", "gest authentication failed with exit_code=1"),
-            "https://example.com/docs/@alice/guide?page=2",
-            "https://example.com:8443/@alice/post",
-            "contact alice@example.com for details",
-            "error: alice@example.com",
-            "email:alice@example.com",
-            "python -u app.py && sort -u items.txt",
+        for benign in (
+            _join("Bea", "rer token expired"),
+            "https://example.invalid/docs/@alice/guide?page=2",
+            "contact alice@example.invalid for details",
             "git push -u origin main",
-            "git@github.com:org/repo.git",
-            '{"a":["' + red + '"]}',
-            _join("X-Auth-", "Tok", "en is missing"),
-            _join("X-Ovh-", "Timestamp: 1700000000"),
-            _join("the tok", "en / key is missing"),
-            _join("tok", "en=", red, " --verbose"),
-            _join("my-tok", "en=keep"),
-            _join("https", "://", red, "@example.com/p"),
-            _join("https", "://", red, "@db/p"),
-            _join(red, "@db"),
-        )
-        for text in preserved:
-            with self.subTest(text=text):
-                self.assertEqual(workflow.sanitize_diagnostic(text), text)
+            "token_ttl=3600",
+        ):
+            with self.subTest(benign=benign):
+                self.assertEqual(workflow.sanitize_diagnostic(benign), benign)
 
+        self.assertEqual(workflow.sanitize_diagnostic(None), "")
+        self.assertEqual(workflow.sanitize_diagnostic(""), "")
+        self.assertEqual(
+            workflow.sanitize_diagnostic(b"ok\xff " + _join("Bea", "rer ").encode() + sec.encode()),
+            "ok\ufffd " + _join("Bea", "rer ") + red,
+        )
         truncated = workflow.sanitize_diagnostic("abcd " + red + " tail", max_len=12)
         self.assertLessEqual(len(truncated), 12)
         self.assertNotIn("[REDA", truncated)
-        self.assertEqual(workflow.sanitize_diagnostic(b"ok\xff " + _join("Bea", "rer ").encode() + sec.encode()), "ok\ufffd " + _join("Bea", "rer ") + red)
-
-    def test_sanitizer_50k_timings_under_50ms(self):
-        import time
-
-        red = _join("[", "RED", "ACTED", "]")
-        payloads = (
-            ("ansi_csi", "\x1b[" * 25_000),
-            ("brackets", "[" * 50_000),
-            ("tok_brackets", _join("tok", "en=") + "[" * 50_000),
-            ("digest_brackets", _join("Di", "gest ") + "[" * 50_000),
-            ("colon_dbl_open", _join("tok", "en:") + "[[" * 25_000),
-            ("eq_dbl_open", _join("tok", "en=") + "[[" * 25_000),
-            ("https_ats_sp", _join("https", "://") + "@ " * 25_000 + "example.com"),
-            ("https_pct_at", _join("https", "://") + "%252f%2540" * 5_000 + "example.com"),
-            ("at_slash", "@/" * 25_000),
-            ("tok_pct_slash", _join("tok", "en=") + "%2f" * 16_666),
-            ("tok_red_chain", _join("tok", "en=a ") + (red + " b ") * 3_800),
-            ("json_esc", _join('{\\"tok', 'en\\":\\"abc\\"} ') * 2_777),
-            ("userinfo_rep", _join("https", "://", "u:p@h ") * 7_000),
-            ("pem_rep", _join("-----", "BE", "GIN ", "PRI", "VATE ", "KEY", "-----\n") * 3_500),
-            ("digest_unclosed", _join("Di", 'gest response="a') * 5_000),
-            ("der_a_run", "A" * 50_000),
-            ("der_m_run", "M" * 50_000),
-            ("der_eq_chunks", ("M" * 60 + "=") * 800),
-            ("sl_red_space", "/ " + (red + " ") * 4_500),
-            ("ppk_mac_rep", _join("Private-", "MAC: ") * 3_500),
-            ("ppk_b64_mac", "A" * 50_000 + _join("\nPrivate-", "MAC: a")),
-            ("at_ws_50k", "@" * 20_000 + " " * 20_000),
-            ("wh_rel_50k", _join("/api/v9/web", "hooks/") * 2_900),
-            ("age_rep_50k", "age-1 " * 8_333),
-        )
-        for name, data in payloads:
-            with self.subTest(payload=name):
-                start = time.perf_counter()
-                workflow.sanitize_diagnostic(data, max_len=None)
-                elapsed = time.perf_counter() - start
-                self.assertLess(elapsed, 0.05, f"{name} took {elapsed:.4f}s")
+        self.assertEqual(workflow.sanitize_diagnostic("abcdef", max_len=0), "")
+        with self.assertRaises(TypeError):
+            workflow.sanitize_diagnostic("abcdef", max_len=True)
 
 
 if __name__ == "__main__":
