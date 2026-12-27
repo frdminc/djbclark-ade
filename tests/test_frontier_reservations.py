@@ -1704,10 +1704,10 @@ def test_paseo_agent_rows_live_census_includes_background_flag(monkeypatch):
     assert rows2 == [] and seen[-1] == ["ls", "-a", "-g"]
 
 
-def test_cursor_auto_with_frontier_kind_maps_to_cursor_auto_not_cursor_grok():
+def test_retired_cursor_models_cannot_claim_frontier_slices():
     """CodeRabbit #4816582919: ade.kind=frontier marks cursor/auto as frontier without mischarging cursor-grok."""
-    assert r.classify_frontier_consumer("cursor/auto", kind="frontier") == ("frontier", "cursor-auto", None)
-    assert r.classify_frontier_consumer("cursor/grok-4", kind="frontier") == ("frontier", "cursor-grok", None)
+    assert r.classify_frontier_consumer("cursor/auto", kind="frontier") == ("indeterminate", None, "cursor: never_route")
+    assert r.classify_frontier_consumer("cursor/grok-4", kind="frontier") == ("indeterminate", None, "cursor: never_route")
     assert r.classify_frontier_consumer("cursor/grok-4", kind="code") == ("non_frontier", None, None)
 
 

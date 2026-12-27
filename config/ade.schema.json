@@ -65,7 +65,8 @@
         "hosts": {
           "type": "array",
           "minItems": 1,
-          "description": "Short host names (lowercase) where a Hermes lead may run (operator 2026-12-13: bigmac only); non-empty, enforced by ade_lead_of.load_lead_launch.",
+          "maxItems": 1,
+          "description": "The one short host name (lowercase) where a Hermes lead may run (operator 2026-12-13: exactly one host, a hard flip, never dual-run; vps-hub since 2026-12-19); exactly one item, enforced here and again by ade_lead_of.load_lead_launch.",
           "items": {"type": "string", "minLength": 1}
         }
       },

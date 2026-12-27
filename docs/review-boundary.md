@@ -619,14 +619,14 @@ threads, so every unresolved thread is a finding (no marker is needed); its Appr
 review are not findings. Only the `Macroscope - Correctness Check` run is a pending signal: Approvability and custom Check
 Run Agents never hold a merge.
 
-**Macroscope is a scarce budget** (operator: "We have 100 credits and will not be getting more. It is charged per
+**Macroscope is a paid reviewer any agent may request at its option, gated by the live balance and a chosen mode (operator 2026-12-21; `bin/macroscope-gate`, skills/macroscope-review rules 2 and 3).** Original 2026-11-22 budget ruling (operator: "We have 100 credits and will not be getting more. It is charged per
 kilobyte. Use it wisely." then "No 100 dollars"): US$100 in total, non-renewable, billed per KB of reviewed diff (Balanced
 $0.05/KB with a 10 KB, $0.50 minimum per review: about 2,000 KB, or 200 minimum-size reviews; Budget $0.025/KB, about
 4,000 KB; Precise $0.06/KB; Ultra $0.20/KB, about 500 KB; docs.macroscope.com/pricing, 2026-11-22). Therefore: nothing in
 this repo (pr-wait, review-launch, ade-merge-ready, a hook or a script) requests a review (a test scans every tracked file
 outside a small allowlist for the mention handle with its leading at-sign and for the mode labels; it cannot see a string
 built at runtime); **no agent writes the handle with a leading at-sign anywhere on GitHub** (PR body, comment, review,
-commit message), with or without the word review, except the one deliberate, operator-approved request of
+commit message), with or without the word review, except a deliberate request made under rules 2 and 3 of
 [skills/macroscope-review](../skills/macroscope-review/SKILL.md): any mention of the handle can start a paid review,
 and the quoted operator sentence, a changelog bullet or a pasted doc line is enough. Prose writes `macroscope-app`
 without the at-sign. **Never add a `macroscope-budget`, `macroscope-balanced`, `macroscope-precise` or

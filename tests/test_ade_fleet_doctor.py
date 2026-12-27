@@ -173,6 +173,172 @@ def test_systemd_recent_success(monkeypatch):
     assert doctor.sampler_state(False, True) == ("active", False)
 
 
+@pytest.mark.parametrize("service_stdout", [
+    "ActiveState=activating\nSubState=start\nResult=success\nExecMainCode=0\nExecMainStatus=0\n"
+    "ExecMainExitTimestampMonotonic=0\n",
+    "ActiveState=activating\nSubState=start-pre\nResult=success\nExecMainCode=0\nExecMainStatus=0\n"
+    "ExecMainExitTimestampMonotonic=0\n",
+    "ActiveState=inactive\nSubState=start\nResult=success\nExecMainCode=0\nExecMainStatus=0\n"
+    "ExecMainExitTimestampMonotonic=0\n",
+])
+def test_systemd_activating_mid_run_healthy_with_fresh_beacon(monkeypatch, service_stdout):
+    monkeypatch.setattr(doctor.time, "monotonic", lambda: 100.0)
+
+    def fake_run(argv, **kwargs):
+        assert argv[:4] == ["systemctl", "--user", "show", "--all"]
+        assert isinstance(kwargs.get("env"), dict)
+        assert not kwargs.get("shell")
+        unit = argv[4]
+        if unit.endswith(".timer"):
+            return subprocess.CompletedProcess(argv, 0, "LoadState=loaded\nActiveState=active\n")
+        return subprocess.CompletedProcess(argv, 0, service_stdout)
+
+    monkeypatch.setattr(doctor.subprocess, "run", fake_run)
+    assert doctor.sampler_state(False, True) == ("active", True)
+    assert doctor.sampler_state(False, False) == ("active", False)
+
+
+@pytest.mark.parametrize("service_stdout", [
+    "ActiveState=failed\nSubState=failed\nResult=exit-code\nExecMainCode=1\nExecMainStatus=1\n"
+    "ExecMainExitTimestampMonotonic=95000000\n",
+    "ActiveState=inactive\nSubState=dead\nResult=timeout\nExecMainCode=1\nExecMainStatus=0\n"
+    "ExecMainExitTimestampMonotonic=95000000\n",
+    "ActiveState=inactive\nSubState=dead\nResult=success\nExecMainCode=1\nExecMainStatus=2\n"
+    "ExecMainExitTimestampMonotonic=95000000\n",
+    "ActiveState=failed\nSubState=failed\nResult=success\nExecMainCode=1\nExecMainStatus=0\n"
+    "ExecMainExitTimestampMonotonic=95000000\n",
+    "ActiveState=activating\nSubState=start\nResult=exit-code\nExecMainCode=1\nExecMainStatus=1\n"
+    "ExecMainExitTimestampMonotonic=0\n",
+])
+def test_systemd_real_failure_still_alerts(monkeypatch, tmp_path, service_stdout):
+    monkeypatch.setattr(doctor.time, "monotonic", lambda: 100.0)
+
+    def fake_run(argv, **kwargs):
+        unit = argv[4]
+        if unit.endswith(".timer"):
+            return subprocess.CompletedProcess(argv, 0, "LoadState=loaded\nActiveState=active\n")
+        return subprocess.CompletedProcess(argv, 0, service_stdout)
+
+    monkeypatch.setattr(doctor.subprocess, "run", fake_run)
+    assert doctor.sampler_state(False, True) == ("active", False)
+    findings, repairs = [], []
+    doctor.check_sampler(lambda *row: findings.append(row), repairs, tmp_path, False, True)
+    assert [row[0] for row in findings] == ["load_watch_unsuccessful"]
+    assert not repairs
+
+
+def test_systemd_stale_beacon_still_alerts_even_when_service_healthy(monkeypatch, tmp_path):
+    monkeypatch.setattr(doctor.time, "monotonic", lambda: 100.0)
+
+    def fake_run(argv, **kwargs):
+        unit = argv[4]
+        if unit.endswith(".timer"):
+            return subprocess.CompletedProcess(argv, 0, "LoadState=loaded\nActiveState=active\n")
+        return subprocess.CompletedProcess(
+            argv, 0,
+            "ActiveState=inactive\nSubState=dead\nResult=success\nExecMainCode=1\nExecMainStatus=0\n"
+            "ExecMainExitTimestampMonotonic=95000000\n",
+        )
+
+    monkeypatch.setattr(doctor.subprocess, "run", fake_run)
+    assert doctor.sampler_state(False, False) == ("active", False)
+    findings, repairs = [], []
+    doctor.check_sampler(lambda *row: findings.append(row), repairs, tmp_path, False, False)
+    assert [row[0] for row in findings] == ["load_watch_unsuccessful"]
+
+
+def test_systemd_user_env_repairs_only_missing_or_broken_values(monkeypatch, tmp_path):
+    run_user = tmp_path / "run_user"
+    uid = 4242
+    user_rt = run_user / str(uid)
+    user_rt.mkdir(parents=True)
+    custom_rt = tmp_path / "custom_rt"
+    custom_rt.mkdir()
+    not_a_dir = tmp_path / "regular_file"
+    not_a_dir.write_text("x")
+
+    with (
+        socket.socket(socket.AF_UNIX) as user_bus_sock,
+        socket.socket(socket.AF_UNIX) as custom_bus_sock,
+        socket.socket(socket.AF_UNIX) as agent_bus_sock,
+    ):
+        user_bus = user_rt / "bus"
+        custom_bus = custom_rt / "bus"
+        agent_bus = tmp_path / "agent-bus"
+        user_bus_sock.bind(str(user_bus))
+        custom_bus_sock.bind(str(custom_bus))
+        agent_bus_sock.bind(str(agent_bus))
+
+        # 1. Unset XDG_RUNTIME_DIR + foreign agent session bus -> repairs both to user runtime dir / bus.
+        repaired = doctor.systemd_user_env(
+            {"PATH": "/usr/bin", "DBUS_SESSION_BUS_ADDRESS": f"unix:path={agent_bus}"},
+            uid=uid, run_user_dir=run_user,
+        )
+        assert repaired["XDG_RUNTIME_DIR"] == str(user_rt)
+        assert repaired["DBUS_SESSION_BUS_ADDRESS"] == f"unix:path={user_bus}"
+
+        # 2. Non-directory XDG_RUNTIME_DIR (missing path or regular file) -> repaired.
+        for bad_xdg in (str(tmp_path / "missing"), str(not_a_dir), "relative/path"):
+            fixed = doctor.systemd_user_env({"XDG_RUNTIME_DIR": bad_xdg}, uid=uid, run_user_dir=run_user)
+            assert fixed["XDG_RUNTIME_DIR"] == str(user_rt)
+            assert fixed["DBUS_SESSION_BUS_ADDRESS"] == f"unix:path={user_bus}"
+
+        # 3. Working environment (valid dir + existing socket, with optional D-Bus params) -> never overridden.
+        working = {
+            "XDG_RUNTIME_DIR": str(custom_rt),
+            "DBUS_SESSION_BUS_ADDRESS": f"unix:path={custom_bus},guid=abc123",
+        }
+        assert doctor.systemd_user_env(working, uid=uid, run_user_dir=run_user) == working
+
+        # 4. Valid XDG_RUNTIME_DIR + missing/broken DBUS socket -> keeps XDG_RUNTIME_DIR, repairs DBUS.
+        for bad_dbus in ("", f"unix:path={tmp_path / 'gone'}", f"unix:path={not_a_dir}"):
+            partial = {"XDG_RUNTIME_DIR": str(custom_rt)}
+            if bad_dbus:
+                partial["DBUS_SESSION_BUS_ADDRESS"] = bad_dbus
+            fixed = doctor.systemd_user_env(partial, uid=uid, run_user_dir=run_user)
+            assert fixed["XDG_RUNTIME_DIR"] == str(custom_rt)
+            assert fixed["DBUS_SESSION_BUS_ADDRESS"] == f"unix:path={user_bus}"
+
+    # 5. When /run/user/<uid>/bus does not exist, XDG_RUNTIME_DIR still defaults but DBUS is not fabricated.
+    no_bus = doctor.systemd_user_env({}, uid=9999, run_user_dir=run_user)
+    assert no_bus["XDG_RUNTIME_DIR"] == str(run_user / "9999")
+    assert "DBUS_SESSION_BUS_ADDRESS" not in no_bus
+
+
+def test_systemd_properties_passes_repaired_env_dict_without_shell(monkeypatch, tmp_path):
+    seen = []
+
+    def fake_run(argv, **kwargs):
+        seen.append((argv, kwargs))
+        return subprocess.CompletedProcess(argv, 0, "LoadState=loaded\nActiveState=active\n")
+
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    monkeypatch.setattr(doctor.os, "getuid", lambda: 12345)
+    monkeypatch.setattr(doctor.subprocess, "run", fake_run)
+    props = doctor.systemd_properties(f"{doctor.LABEL}.timer", "LoadState", "ActiveState")
+    assert props == {"LoadState": "loaded", "ActiveState": "active"}
+    assert len(seen) == 1
+    argv, kwargs = seen[0]
+    assert argv[:4] == ["systemctl", "--user", "show", "--all"]
+    assert isinstance(kwargs["env"], dict)
+    assert kwargs["env"]["XDG_RUNTIME_DIR"] == "/run/user/12345"
+    assert not kwargs.get("shell")
+
+    # start_sampler also passes the repaired env dict to systemctl --user start.
+    from contextlib import nullcontext
+
+    monkeypatch.setattr(doctor.ade_sched, "writer_lock", lambda *_: nullcontext())
+    monkeypatch.setattr(doctor, "sampler_start_argv",
+                        lambda *_: ["systemctl", "--user", "--job-mode=fail", "start", f"{doctor.LABEL}.timer"])
+    assert doctor.start_sampler(tmp_path, False) is True
+    assert len(seen) == 2
+    start_argv, start_kwargs = seen[1]
+    assert start_argv[:3] == ["systemctl", "--user", "--job-mode=fail"]
+    assert isinstance(start_kwargs["env"], dict)
+    assert start_kwargs["env"]["XDG_RUNTIME_DIR"] == "/run/user/12345"
+    assert not start_kwargs.get("shell")
+
+
 def test_only_auto_repairs_run_and_notices_dedupe(monkeypatch, tmp_path, config):
     auto = doctor.Finding("fleet.checkout_behind.local", "warning", "auto", "behind", "fast-forward")
     operator = doctor.Finding("fleet.secretspec_old.local", "warning", "operator", "old", "upgrade")

@@ -37,7 +37,8 @@ reconciled authority evidence. Commands are exactly these two-token pairs:
 | role assign-worker / assignment bind | snapshot, worker_id, message_id, revoked? |
 | role bind-resources / claim bind | snapshot, claim_id, resources, revoked? |
 | alias get / alias bind | agent_id / snapshot, agent_id, revoked? |
-| assignment get / claim get | role_id+worker_id / claim_id |
+| assignment get / claim get | role_id+worker_id (message_id? for an exact round) / claim_id |
+| assignment rounds | worker_id (read-only broker lookup of initial bindings and their active rounds) |
 | report publish | report, artifacts?: [{base64,media_type}] |
 | report status | role_id, message_id |
 | broker provision-clip | confirm: "ADE_CLIP_V1" (direct CLI only) |

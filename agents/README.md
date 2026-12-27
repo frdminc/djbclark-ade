@@ -192,8 +192,10 @@ Live-only keys stay (Claude plugins/tui extras; Codex
 `[hooks.trust.*]`, `/private/tmp` `[projects.*]`, marketplace `last_revision`). When `--host` is passed to
 `agents/codex/modify_merge.py`, `--hermes-host` is required (no hidden default; pass the host from
 `config/ade.toml [lead_launch].hosts`) and `[mcp_servers.hermes]` is wired host-conditionally: loopback
-`http://127.0.0.1:18790/mcp` on `--hermes-host` (clearing any stale remote `http_headers_helper`), remote
-Funnel HTTPS + `sudo-secretspec` `HERMES_MCP_TOKEN` `http_headers_helper` when `--hermes-mcp-url` is given on
-non-Hermes hosts, or omitted (removing any stale loopback entry with a loud stderr notice naming `--host` and
+`http://127.0.0.1:18790/mcp` on `--hermes-host`, remote Funnel HTTPS + `sudo-secretspec` `HERMES_MCP_TOKEN`
+`http_headers_helper` when `--hermes-mcp-url` is given on non-Hermes hosts (in both cases the live entry keeps
+only its tool-policy keys, an allowlist in `_HERMES_POLICY_KEYS`: approval mode, enabled/enabled_tools/
+disabled_tools, required, startup/tool timeouts and similar; every transport or auth key, including `auth`,
+`oauth`, `scopes` and any key Codex adds later, is dropped), or omitted (removing any stale loopback entry with a loud stderr notice naming `--host` and
 `--hermes-host`) otherwise. `--write` refuses the real `~/.claude/settings.json` and `~/.codex/config.toml`.
 Shared algorithm: [`modify_merge_lib.py`](modify_merge_lib.py); tests in `tests/test_agents_modify_merge.py`.

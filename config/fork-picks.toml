@@ -58,9 +58,9 @@ repo = "frdminc/paseo"
 commit = "1c03220bb03e683ea2658908d075860d9fbeca04"
 intent = "About screen shows 'djbclark fork N'"
 target = "desktop-build-2"
-status = "landed:2"
+status = "dropped"
 order = 20
-notes = "public on frdminc/paseo (an ancestor of trial/pi-8326-6643-on-fork2); local branch local/main-desktop-v0171-fork2-20261122 | landed in desktop-build-2 (v0.17.3, local/main-desktop-v0173-fork2-20261122 @ 2c5cb9d7fbe13bc9c36515d706e45cae48495d57, WarpBuild run 45089265694, 2026-11-23); verified live on bigmac: About shows 'djbclark fork 2'"
+notes = "public on frdminc/paseo (an ancestor of trial/pi-8326-6643-on-fork2); local branch local/main-desktop-v0171-fork2-20261122 | landed in desktop-build-2 (v0.17.3, local/main-desktop-v0173-fork2-20261122 @ 2c5cb9d7fbe13bc9c36515d706e45cae48495d57, WarpBuild run 45089265694, 2026-11-23); verified live on bigmac: About shows 'djbclark fork 2' | 2026-12-22: superseded by paseo-fork-version-branding (order 142, carried) and fork main's fork-build util"
 
 [[pick]]
 id = "paseo-shift-drag-copy-base"
@@ -95,14 +95,14 @@ id = "paseo-sync-sidebar-order"
 component = "paseo"
 repo = "getpaseo/paseo"
 pr = 9830
-expected_head = "69ec526b8063f476421f458878577a5bbb10901b"
+expected_head = "07b1ddb39ea085434a70848fb609104aae12dd70"
 intent = "same sidebar order on macOS and Android (sync workspace, pinned and tab order across clients; open upstream, by luoph)"
 targets = ["desktop-build-2", "android-build-2"]
 status = "carried"
 upstream = "https://github.com/getpaseo/paseo/pull/9830"
 trial_required = false
 order = 30
-notes = "68 files, daemon + app; trial cherry-pick before promising; pinned to the head seen on 2026-11-22 16:12Z (pinned, NOT reviewed: review the diff before trusting it, then re-pin on any move) | desktop-build-2 landed in v0.17.3 (local/main-desktop-v0173-fork2-20261122 @ 2c5cb9d7fbe13bc9c36515d706e45cae48495d57, WarpBuild run 45089265694, 2026-11-23, verified live on bigmac: ui-order.json persisted); android-build-2 still needs this pick (schema has one status per entry, so re-queue or apply explicitly for android-build-2) | 2026-12-10 Fork 13 audit: promoted from landed:2 to carried and refreshed expected_head to 69ec526b8063f476421f458878577a5bbb10901b (hardened superset carried in Fork 12 a36f15fb6)."
+notes = "68 files, daemon + app; trial cherry-pick before promising; pinned to the head seen on 2026-11-22 16:12Z (pinned, NOT reviewed: review the diff before trusting it, then re-pin on any move) | desktop-build-2 landed in v0.17.3 (local/main-desktop-v0173-fork2-20261122 @ 2c5cb9d7fbe13bc9c36515d706e45cae48495d57, WarpBuild run 45089265694, 2026-11-23, verified live on bigmac: ui-order.json persisted); android-build-2 still needs this pick (schema has one status per entry, so re-queue or apply explicitly for android-build-2) | 2026-12-10 Fork 13 audit: promoted from landed:2 to carried and refreshed expected_head to 69ec526b8063f476421f458878577a5bbb10901b (hardened superset carried in Fork 12 a36f15fb6). | 2026-12-24 re-pin: the PR rebased onto newer upstream, so the 2026-12-10 pin sat 693 commits behind head 07b1ddb39ea085434a70848fb609104aae12dd70 and apply refused with head-moved; re-pinned after a read-only adversary review of the PR's current patch (73 files, +8390/-95; verdict APPROVE re-pinning this head, reviewer a58eb9e4-60fa-41f6-a1ad-d4c3f013229c, report /tmp/ade-lead-sends/pin9830-adversary.md; six non-blocking notes incl. unwired order toasts)."
 
 [[pick]]
 id = "paseo-android-fork-release"
@@ -111,10 +111,12 @@ repo = "frdminc/paseo"
 pr = 4
 intent = "Android fork release"
 target = "android-build-2"
-status = "landed:2"
+expected_head = "80f3fd3c788832a97979453130f4601c2a8893ba"
+status = "carried"
+landed_in = [2]
 upstream = "https://github.com/frdminc/paseo/pull/4"
 order = 5
-notes = "merged to fork main as 52e55ac8a (branch feat/android-fork-release) | published as GitHub Release https://github.com/frdminc/paseo/releases/tag/fork-android-v0.17.3-r2 (run https://github.com/frdminc/paseo/actions/runs/45388918274, tag fork-android-v0.17.3-r2 @ b6d0fc31c21f21c259831f038633133e115126d5 on frdminc/paseo:main; asset paseo-fork-v0.17.3-r2-arm64-v8a.apk sha256 7ec3c049b1510dbfcac7c5514b44209341f3d6db5dd9d637726a26fadf21fd7d matching SHA256SUMS; signer SHA-256 44:82:0A:CB:5E:A2:6E:5D:63:6F:C8:C2:B7:82:AA:49:F6:10:1D:C0:B2:80:06:61:09:AE:C2:29:1A:D9:70:ED; reported 2026-11-24 by Paseo fork build 2 lead 445d802d-20cc-4cf1-b750-ee2e3d640cf8)"
+notes = "merged to fork main as 52e55ac8a (branch feat/android-fork-release) | published as GitHub Release https://github.com/frdminc/paseo/releases/tag/fork-android-v0.17.3-r2 (run https://github.com/frdminc/paseo/actions/runs/45388918274, tag fork-android-v0.17.3-r2 @ b6d0fc31c21f21c259831f038633133e115126d5 on frdminc/paseo:main; asset paseo-fork-v0.17.3-r2-arm64-v8a.apk sha256 7ec3c049b1510dbfcac7c5514b44209341f3d6db5dd9d637726a26fadf21fd7d matching SHA256SUMS; signer SHA-256 44:82:0A:CB:5E:A2:6E:5D:63:6F:C8:C2:B7:82:AA:49:F6:10:1D:C0:B2:80:06:61:09:AE:C2:29:1A:D9:70:ED; reported 2026-11-24 by Paseo fork build 2 lead 445d802d-20cc-4cf1-b750-ee2e3d640cf8) | 2026-12-22: still wanted (android-fork-release.yml on fork main); was landed:2 without audited_base, which made apply refuse"
 
 [[pick]]
 id = "paseo-pi-permission-selected-action"
@@ -597,14 +599,28 @@ id = "pi-goal-pace-continuations"
 component = "pi-goal"
 repo = "frdminc/pi-goal"
 branch = "pace-continuations"
-expected_head = "8bc51994b411ae1216b1f33980b3cb13317f3f1e"
+expected_head = "451f7382ba20e7abdd184b37e0cf15e3234ebc92"
 intent = "pace pi-goal continuations with min interval, idle exponential backoff, and max idle self-pause (cost-driver fix)"
 target = "pigoal-build-1"
 status = "carried"
 upstream = "https://github.com/Michaelliv/pi-goal/pull/19"
 trial_required = false
 order = 97
-notes = "operator-prioritized 2026-12-01 cost-driver fix (Issue #1157, investigated & patched by Dann 11 52a19010); upstream PR https://github.com/Michaelliv/pi-goal/pull/19 (branch pace-continuations @ 8bc51994b411ae1216b1f33980b3cb13317f3f1e, 32 tests passing); live-patched in ~/.pi/agent/npm/node_modules/pi-goal/.pi/extensions/pi-goal/continuation-pacing.ts; protected by config/forks.toml + 20-pi-extensions pacing guard"
+notes = "operator-prioritized 2026-12-01 cost-driver fix (Issue #1157, investigated & patched by Dann 11 52a19010); upstream PR https://github.com/Michaelliv/pi-goal/pull/19 (branch pace-continuations @ 8bc51994b411ae1216b1f33980b3cb13317f3f1e, 32 tests passing); live-patched in ~/.pi/agent/npm/node_modules/pi-goal/.pi/extensions/pi-goal/continuation-pacing.ts; protected by config/forks.toml + 20-pi-extensions pacing guard | 2026-12-26: refreshed expected_head to 451f7382ba20e7abdd184b37e0cf15e3234ebc92 (persists idle pause before notifying Pi, Refs Michaelliv/pi-goal#20, 33 tests passing; reported by pi-goal-lead 24086bf6)."
+
+[[pick]]
+id = "pi-goal-continuation-cap-and-quiet"
+component = "pi-goal"
+repo = "frdminc/pi-goal"
+branch = "feat/continuation-cap-and-quiet"
+expected_head = "64193b385e97ff588aa815264f056d940d91e6d1"
+exclude = ["8bc51994b411ae1216b1f33980b3cb13317f3f1e", "451f7382ba20e7abdd184b37e0cf15e3234ebc92"]
+intent = "cap pi-goal total continuations (PI_GOAL_MAX_CONTINUATIONS default 60) and default to quiet continuations (PI_GOAL_VERBOSE_CONTINUATIONS)"
+target = "pigoal-build-1"
+status = "carried"
+trial_required = false
+order = 98
+notes = "2026-12-26: stacked on frdminc/pi-goal:pace-continuations @ 451f7382ba20e7abdd184b37e0cf15e3234ebc92 so upstream PR https://github.com/Michaelliv/pi-goal/pull/19 stays focused; tracks the live-only Dec 1 patches (continuationCount reset on pause/session_start, idle /goal resume ctx persistence, 37/37 tests passing, zero diff against live ~/.pi/agent/npm/node_modules/pi-goal/.pi/extensions/pi-goal/; reported by pi-goal-lead 24086bf6); separate entry so dropping pi-goal-pace-continuations after PR #19 merges does not drop these patches."
 
 [[pick]]
 id = "desktop-disable-app-updates"
@@ -1156,3 +1172,31 @@ upstream = "https://github.com/getpaseo/paseo/issues/14115"
 trial_required = false
 order = 154
 notes = "2026-12-19 Fork 15, reported by Paseo LEAD 01e043c2 (msg 3a2d9dac). Fork PR https://github.com/frdminc/paseo/pull/47 @ 6c449231ae53d948a28996e70ae887a26fc39308 (exact head passed fork CI), merged to frdminc/paseo:main as 077fb24676a967d1d7dfe4f7e5c9541648824460. ADE consumer: Carried 174 hidden queued message (frdminc/djbclark-ade#1684, #1685). Fork 15 rollout and the per-host system-origin hold (#1686) still in effect."
+
+[[pick]]
+id = "paseo-acp-close-settles-active-turn"
+component = "paseo"
+repo = "frdminc/paseo"
+pr = 51
+expected_head = "f7e33ef86478f141136a00879fa4237b84333b1a"
+intent = "emit turn_failed when an ACP session closes mid-turn so AgentManager leaves its phantom running state and provider-failure queue recovery can drain"
+targets = ["desktop-build-16", "android-build-16"]
+status = "carried"
+upstream = "https://github.com/getpaseo/paseo/pull/14538"
+trial_required = false
+order = 155
+notes = "2026-12-22, observed on Fork 13 after a router/WAN restart: 21 queued messages stranded for hours. Regression test fails unpatched with zero terminal events and passes with one turn_failed; full acp-agent.test.ts 178/178, server typecheck, and lint pass. Related issue https://github.com/getpaseo/paseo/issues/14533. Head 0a58a61a0 was BLOCKed by adversary review (a subscriber could start a turn during close); f7e33ef86 marks the session closed first and tests that case."
+
+[[pick]]
+id = "paseo-host-channel-sub-recover"
+component = "paseo"
+repo = "frdminc/paseo"
+pr = 52
+expected_head = "a2183b8b40d769dc94e1564a67f8ec8b53d2d3b8"
+intent = "restore tab subscriptions on a dropped connected-host channel instead of showing Subscription request/release failed, while excluding DAEMON_REQUEST_TIMEOUT and bounding unprogressed replay recovery"
+targets = ["desktop-build-16", "android-build-16"]
+status = "carried"
+upstream = "https://github.com/getpaseo/paseo/issues/14689"
+trial_required = false
+order = 156
+notes = "2026-12-24/26 Fork 16. Fork PR https://github.com/frdminc/paseo/pull/52 @ a2183b8b40d769dc94e1564a67f8ec8b53d2d3b8 (head 073fa0f64 had CodeRabbit Major + Cursor Bugbot Medium findings on DAEMON_REQUEST_TIMEOUT replay loops; a2183b8b4 excludes DAEMON_REQUEST_TIMEOUT, preserves reconnect backoff across unprogressed recovery, and caps unprogressed replay recovery with 4 passing tests, lint, and client typecheck). Upstream issue https://github.com/getpaseo/paseo/issues/14689 remains open; upstream PR deferred until PR #52 lands and is dogfooded."

@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
@@ -54,8 +53,6 @@ def decide(info: dict) -> dict:
         return skip("input is not an object")
     if info.get("background"):
         return skip("background window or agent")
-    if info.get("firstAgent") is not True:
-        return skip("not the window's first agent", retry=True)
     cwd = info.get("cwd")
     if not isinstance(cwd, str) or not cwd.strip():
         return skip("no cwd")
@@ -63,8 +60,14 @@ def decide(info: dict) -> dict:
     labels = agent.get("labels") if isinstance(agent.get("labels"), dict) else {}
     at_home = names.is_home(cwd)
     title = agent.get("title")
-    watch_tab = isinstance(title, str) and bool(re.fullmatch(r"WATCH all(?: \([^()]+\))?", title))
-    watch = names.is_watcher_role(labels.get("ade.role")) or watch_tab
+    watch = names.is_watcher_role(labels.get("ade.role")) or names.is_watch_tab(title)
+    if info.get("tabOnly") is True:
+        if watch or at_home or not names.is_lead_tab(labels, parent=agent.get("parentAgentId")):
+            return skip("tab is not a structured repository lead")
+        tab = names.lead_tab_name(title, repo=repo_for_agent(agent, cwd))
+        return {"action": "rename-tab", "name": tab} if tab != title else skip("lead tab already matches")
+    if info.get("firstAgent") is not True:
+        return skip("not the window's first agent", retry=True)
     if watch and not at_home:
         return skip("watcher workspace must use the home directory")
     if at_home and not watch:

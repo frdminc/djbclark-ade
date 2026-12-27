@@ -275,6 +275,29 @@ def test_pi_compaction_invalidates_earlier_usage(box):
     assert row["status"] == "compacted"
 
 
+def test_pi_compaction_reports_tokens_before_and_model_window(box):
+    box.agent(ID_A, "Pi seat", None, provider="pi/cursor/auto", state=False)
+    box.ls[-1].update(cwd="/Users/x/src/proj", createdAt="2026-12-13T14:00:00Z")
+    cache = box.home / ".pi/agent/cursor-models-cache.json"
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    cache.write_text(json.dumps({"models": [{"id": "auto", "contextWindow": 200_000}]}))
+    pi_transcript(box, SESS_A, "2026-12-13T14:00:00Z", [
+        pi_usage("old", None, 500_000),
+        {"type": "compaction", "id": "first", "parentId": "old", "tokensBefore": 463_138},
+        {"type": "compaction", "id": "second", "parentId": "first", "tokensBefore": 912_097},
+    ])
+    (row,) = json.loads(box.run("--json").stdout)
+    assert row["status"] == "compacted"
+    assert row["pre_compaction"] is True
+    assert row["tokens"] == 912_097
+    assert row["tokens_before"] == 912_097
+    assert row["ceiling"] == 200_000
+    assert row["compaction_count"] == 2
+    assert row["reason"] == "pre-compaction:pi"
+    assert "pre-compaction 912k/200k (456%)" in box.run().stdout
+    assert "2 compactions" in box.run().stdout
+
+
 def test_compact_boundary_after_the_last_usage_is_reported_as_compacted(box):
     box.settings(autoCompactWindow=300000)
     box.agent(ID_A, "x", SESS_A)

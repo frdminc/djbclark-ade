@@ -228,21 +228,6 @@ platforms = ["mac", "linux"]
 notes = "Separate hard row so doctor/apply cannot treat node-without-npm as healthy. Linux system_argv matches node (apt nodejs+npm, re-land #389); system_argv_arch = Arch/Omarchy pacman (2026-12-06)."
 
 [[component]]
-id = "cursor-cli"
-class = "hard"
-summary = "Cursor CLI / vendor client (agent binary)"
-source = "https://cursor.com/docs/cli/installation"
-install = "ade-user-install cursor-cli (fetches lab tarball → ~/.local/share/cursor-agent + ~/.local/bin/agent)"
-install_argv = ["{bin}/ade-user-install", "cursor-cli", "--prefix", "{prefix}"]
-update = "agent update"
-update_argv = ["agent", "update"]
-probe = "agent --version"
-probe_argv = ["agent", "--version"]
-presence = "agent"
-platforms = ["mac", "linux"]
-notes = "Official binary is agent (not cursor). Version pin is read from https://cursor.com/install; tarball fetched with urllib (no curl|bash, no shell=True). Non-dry-run needs ADE_USER_INSTALL_TRUST_VENDOR=1 (TLS-to-publisher; no forever digest — order 8). Login is a separate [[login]] check."
-
-[[component]]
 id = "antigravity-cli"
 class = "hard"
 summary = "Antigravity CLI (agy): the binary Paseo's built-in antigravity provider launches"
@@ -399,7 +384,7 @@ notes = "Optional. Linux system_argv UNKNOWN. Skill publish needs order 11."
 id = "grok-bot-setup"
 class = "optional"
 chosen = false
-summary = "Cloud Grok Bot side setup (Cursor-billed; not SuperGrok)"
+summary = "Cloud Grok Bot side setup (unified X Subscription pool)"
 install = "npm install -g --ignore-scripts grok-bot-setup"
 install_argv = ["npm", "install", "-g", "--ignore-scripts", "grok-bot-setup"]
 update = "npm update -g grok-bot-setup"
@@ -408,7 +393,7 @@ probe = "adapters help"
 probe_argv = ["adapters", "help"]
 presence = "adapters"
 platforms = ["mac", "linux"]
-notes = "Distinct from cancelled SuperGrok / Pi xai-oauth allowance. Full Sand host patch remains curl|bash bootstrap (no install_argv for that path)."
+notes = "Full Sand host patch remains curl|bash bootstrap (no install_argv for that path)."
 
 [[component]]
 id = "github-advanced-security"
@@ -829,14 +814,6 @@ verify = "UNKNOWN"
 expiry = "unknown"
 
 [[key]]
-name = "CURSOR_API_KEY"
-components = ["cursor-cli"]
-create_url = "UNKNOWN"
-verify = "Authenticated GET /v1/me API-key info metadata only; not inference entitlement, usage or quota"
-verify_argv = ["{bin}/ade-install", "verify-key", "cursor"]
-expiry = "unknown"
-
-[[key]]
 name = "EXA_API_KEY"
 components = []
 create_url = "https://dashboard.exa.ai"
@@ -888,12 +865,6 @@ id = "codex"
 summary = "Codex vendor login for monthly plan"
 command = "codex login"
 notes = "Monthly-plan login; distinct from OPENAI_API_KEY. Confirm subcommand if Codex CLI renames it."
-
-[[login]]
-id = "cursor"
-summary = "Cursor Agent CLI account login"
-command = "agent login"
-notes = "Official binary is agent; confirm subcommand if Cursor CLI renames it."
 
 [[login]]
 id = "antigravity"

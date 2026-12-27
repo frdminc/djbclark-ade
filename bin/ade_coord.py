@@ -459,12 +459,12 @@ def call(command, request, *, cfg=None, _retirement_proof=False):
     marker = Path(os.environ.get("ADE_COORD_ENROLLMENT_MARKER") or str(Path.home() / ".local/state/ade-coord/enrollment.json"))
     if not marker.is_file():
         raise CoordinationError("EXPLICIT_ENROLLMENT_CONFIRMATION_REQUIRED")
-    if not _retirement_proof and (command in ("role transfer", "role recover-transfer", "role retire") or (command == "role transition" and request.get("state") != "draining")):
+    if not _retirement_proof and (command in ("role transfer", "role recover-transfer", "role retire") or (command == "role transition" and (request.get("state") != "draining" or "voluntary_retirement" in request))):
         raise CoordinationError("RESOURCE_RETIREMENT_PROOF_REQUIRED")
     allowed = {
         "role get", "role create", "role transition", "role transfer", "role recover-transfer", "role retire",
         "role enroll", "role update-policy", "role assign-worker", "role bind-resources",
-        "alias get", "alias bind", "assignment get", "assignment bind", "claim get", "claim bind",
+        "alias get", "alias bind", "assignment get", "assignment bind", "assignment rounds", "assignment unresolved", "receipt status", "claim get", "claim bind",
         "report publish", "report buffer", "report flush", "report status",
         "inbox list", "inbox read", "inbox dispose", "inbox intake", "inbox pull", "inbox ack",
         "outbox status", "outbox reconcile",

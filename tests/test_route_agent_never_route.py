@@ -28,15 +28,13 @@ import route_agent as r  # noqa: E402
 from test_route_agent import IDLE  # noqa: E402
 
 ACCEPT_ALL = """
-[pools.cursor]
-accepted = true
 [pools.zai]
 accepted = true
 [pools.clinepass]
 accepted = true
 """
 ACCEPT_NO_CLINEPASS = ACCEPT_ALL.replace("[pools.clinepass]\naccepted = true", "[pools.clinepass]\naccepted = false")
-ACCEPT_NO_CURSOR = ACCEPT_ALL.replace("[pools.cursor]\naccepted = true", "[pools.cursor]\naccepted = false")
+ACCEPT_NO_ZAI = ACCEPT_ALL.replace("[pools.zai]\naccepted = true", "[pools.zai]\naccepted = false")
 
 
 def clinepass_reading(left):
@@ -217,37 +215,46 @@ def test_scope_refusal_is_in_plan_json_barred(accept, tmp_path):
 
 @pytest.fixture
 def pi_ready():
-    """The suite's fake Paseo lists no `pi`/`cursor` provider, so `service_ready` is False for the Pi pools; the acceptance is
+    """The suite's fake Paseo lists no `pi` provider, so `service_ready` is False for the Pi pools; the acceptance is
     what these tests isolate."""
     with mock.patch.object(r, "service_ready", return_value=True):
         yield
 
 
 def test_an_unaccepted_pi_pool_is_not_chosen(accept, monkeypatch):
-    quota = drained(cursor=100.0)
-    quota["cursor"].update(windows={}, age_s=10.0)         # cursor is measured_only: needs a fresh reading to be eligible
-    assert r.BY_NAME["cursor"].acp_agent == "cursor" and r.BY_NAME["cursor"].fallback_agent == "pi"
-    # When native cursor is unavailable and pi is available, cursor falls back to pi and obeys pi-pool-acceptance.toml.
+    quota = drained(zai=100.0)
+    quota["zai"]["age_s"] = 10.0
     monkeypatch.setattr(r, "paseo_providers", lambda: {"pi"})
-    with_row = chosen("mechanical", quota, "any")
-    assert with_row == "cursor"
-    accept(ACCEPT_NO_CURSOR)
+
+    assert r.BY_NAME["zai"].acp_agent == "pi"
+    assert chosen("mechanical", quota, "any") == "zai"
+    accept(ACCEPT_NO_ZAI)
     assert chosen("mechanical", quota, "any") is None
-    # When native cursor IS available, Pi acceptance does not block native cursor dispatch.
-    monkeypatch.setattr(r, "paseo_providers", lambda: {"cursor", "pi"})
-    assert chosen("mechanical", quota, "any") == "cursor"
 
 
 def test_a_missing_or_unreadable_acceptance_file_fails_closed(accept, monkeypatch):
-    quota = drained(cursor=100.0)
-    quota["cursor"].update(windows={}, age_s=10.0)
+    quota = drained(zai=100.0)
+    quota["zai"]["age_s"] = 10.0
     monkeypatch.setattr(r, "paseo_providers", lambda: {"pi"})
-    assert chosen("mechanical", quota, "any") == "cursor"      # the control: the same quota routes via pi fallback with a good file
-    for text in (None, "[pools\nbroken", '[pools.cursor]\naccepted = "yes"\n', "pools = 3\n"):
-        accept(text)                                      # None: no file at all
+    assert chosen("mechanical", quota, "any") == "zai"
+
+    for text in (None, "[pools\nbroken", '[pools.zai]\naccepted = "yes"\n',
+                 "pools = 3\n", "[pools.clinepass]\naccepted = true\n"):
+        accept(text)
         assert chosen("mechanical", quota, "any") is None, text
-    accept('[pools.zai]\naccepted = true\n')              # a file with no cursor row: missing row is unaccepted
-    assert chosen("mechanical", quota, "any") is None
+
+
+def test_retired_cursor_and_manual_grok_stay_unroutable_with_pi_available(accept, monkeypatch):
+    held = {"cursor", "cursor-auto", "cursor-grok", "cursor-cloud", "grok"}
+    monkeypatch.setattr(r, "paseo_providers", lambda: {"pi"} | held)
+    accept(ACCEPT_ALL + "".join(f"\n[pools.{name}]\naccepted = true\n" for name in sorted(held)))
+    quota = drained(**dict.fromkeys(held, 100.0))
+    for name in held:
+        quota[name]["age_s"] = 10.0
+
+    assert held.isdisjoint(service.name for service in r.discover(quota))
+    kinds = ["mechanical", "research", "frontier", "code"]
+    assert r.plan(kinds, quota=quota) == [(kind, None) for kind in kinds]
 
 
 def test_clinepass_in_scope_still_needs_the_pi_acceptance(accept):
@@ -264,7 +271,7 @@ def test_the_live_acceptance_file_keeps_clinepass_off_automatic_routing(monkeypa
     monkeypatch.delenv("PI_POOL_ACCEPTANCE", raising=False)
     assert "clinepass" in r.pi_unaccepted_services()
     assert "anthropic" not in r.pi_unaccepted_services()
-    assert "cursor" not in r.pi_unaccepted_services() and "zai" not in r.pi_unaccepted_services()
+    assert "zai" not in r.pi_unaccepted_services()
     assert chosen("bulk", drained(clinepass=100.0), "techno-euphora") is None
 
 
