@@ -149,6 +149,7 @@ local_allowed = false   # destructive: never run on the operator's Mac
 [private_free_cloud]
 fallback_order = ["groundbox", "ubicloud", "blacksmith", "self-hosted", "block"]
 runner_variable = "CI_RUNNER"
+owned_overflow_label = "ade-linux-x64"
 no_card_policy = true
 allowed_orgs = ["frdminc"]
 
@@ -157,12 +158,12 @@ name = "groundbox"
 enabled = true
 free_minutes_per_month = 3000
 default_label = "groundbox-2vcpu-ubuntu-2404"
-flex_default_label = "groundbox-2vcpu-flex-ubuntu-2404"
+flex_default_label = "groundbox-flex-2vcpu"
 labels = [
-    "groundbox-2vcpu", "groundbox-2vcpu-ubuntu-2204", "groundbox-2vcpu-ubuntu-2404",
-    "groundbox-2vcpu-ubuntu-2604", "groundbox-2vcpu-flex-ubuntu-2404",
-    "groundbox-4vcpu-ubuntu-2404", "groundbox-4vcpu-flex-ubuntu-2404",
+    "groundbox-2vcpu", "groundbox-2vcpu-ubuntu-2404",
+    "groundbox-2vcpu-ubuntu-2604", "groundbox-4vcpu-ubuntu-2404",
     "groundbox-8vcpu-ubuntu-2404", "groundbox-16vcpu-ubuntu-2404",
+    "groundbox-flex-2vcpu", "groundbox-flex-4vcpu", "groundbox-flex-8vcpu", "groundbox-flex-16vcpu",
 ]
 # Dec 27 account limits and rates. These describe capacity, not automatic spend authorization.
 rate_per_min_usd = 0.0035

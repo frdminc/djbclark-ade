@@ -171,6 +171,7 @@ class FreeCloudProvider:
 class PrivateFreeCloudPolicy:
     fallback_order: Tuple[str, ...]
     runner_variable: str
+    owned_overflow_label: str
     no_card_policy: bool
     allowed_orgs: Tuple[str, ...]
     providers: Tuple[FreeCloudProvider, ...]
@@ -279,6 +280,14 @@ def _load_private_free_cloud(raw: Any) -> PrivateFreeCloudPolicy:
     variable = raw.get("runner_variable")
     if not isinstance(variable, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", variable) or variable.upper().startswith("GITHUB_"):
         raise ValueError("invalid private_free_cloud.runner_variable")
+    overflow = raw.get("owned_overflow_label")
+    if (
+        not isinstance(overflow, str)
+        or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", overflow)
+        or overflow.lower() in {"self-hosted", "linux", "windows", "macos", "x64", "arm", "arm64"}
+        or re.match(r"(?:ubuntu|macos|windows)-", overflow, re.I)
+    ):
+        raise ValueError("private_free_cloud.owned_overflow_label must be a custom runner label")
     orgs = strings(raw, "allowed_orgs", r"[A-Za-z0-9][A-Za-z0-9-]*")
     names = r"[a-z0-9][a-z0-9-]*"
     order = strings(raw, "fallback_order", names)
@@ -333,7 +342,10 @@ def _load_private_free_cloud(raw: Any) -> PrivateFreeCloudPolicy:
         )
     if order[-2:] != ("self-hosted", "block") or set(order[:-2]) - providers.keys():
         raise ValueError("private_free_cloud.fallback_order must name configured providers followed by self-hosted and block")
-    return PrivateFreeCloudPolicy(order, variable, True, tuple(org.lower() for org in orgs), tuple(providers.values()))
+    return PrivateFreeCloudPolicy(
+        fallback_order=order, runner_variable=variable, owned_overflow_label=overflow,
+        no_card_policy=True, allowed_orgs=tuple(org.lower() for org in orgs), providers=tuple(providers.values()),
+    )
 
 
 def load_policy(path: Optional[Path] = None) -> CapacityPolicy:
@@ -2049,8 +2061,10 @@ def _private_fallback(policy: Optional[PrivateFreeCloudPolicy], args: argparse.N
         elif name in args.unavailable:
             reason = "unavailable"
         elif name == "self-hosted":
-            return {**base, "action": "use_self_hosted_overflow", "runner_label": name,
-                    "ci_runner_var": policy.runner_variable, "ci_runner_value": name}
+            return {
+                **base, "action": "use_self_hosted_overflow", "runner_label": policy.owned_overflow_label,
+                "ci_runner_var": policy.runner_variable, "ci_runner_value": policy.owned_overflow_label,
+            }
         else:
             label = provider.default_label
             if args.preferred_label in provider.labels:

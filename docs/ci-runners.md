@@ -61,14 +61,18 @@ permissions:
   contents: read
 ```
 
-Use `groundbox-2vcpu-flex-ubuntu-2404` as the default when the job can wait.
-Groundbox's current least-privilege app has Actions, Contents and Metadata
-read access and organization self-hosted runner write access. Optional
-**Variables: read/write** enables automatic switching. The app has no secret access. Manual or ADE changes to the
-repository's Actions variable `CI_RUNNER` avoid granting variable write access
-to the app. Review every job that uses the variable before changing it. The
-private label lint checks the expression's literal default. Review the
-configured variable value and runner-group access separately.
+Use `groundbox-flex-2vcpu` as the default when the job can wait.
+Groundbox's least-privilege app has Actions, Contents and Metadata read
+access, organization runner write access and no secret access. For repos
+using this expression, keep **Variables: read/write**, **Every feature**
+and Groundbox automatic switching disabled. `CI_RUNNER` holds a full
+runner label. The Groundbox switcher writes the mode values `groundbox`
+or `github`, which would stall jobs with this expression. Its hosted
+fallback can also fail under the $0 Actions budget. Use manual or ADE
+updates and review every job that reads the variable before changing it.
+The private label lint checks literal defaults using dotted and bracket
+variable selectors. Verify the configured value and runner-group access
+separately.
 
 The Groundbox app has `organization_self_hosted_runners: write` and lacks
 `administration: write`. Its just-in-time runners join the organization's
@@ -87,11 +91,15 @@ bin/ci-capacity-fallback private-fallback --repo frdminc/techno-euphora \
 
 The read-only router verifies repository privacy with authenticated `gh`.
 Pass `--exhausted` or `--unavailable` once per affected provider, including
-`self-hosted` when owned slots cannot take the job. The router reports why it skipped any disabled provider. Pass `--flex` to prefer the selected
-provider's configured Flex label or `--preferred-label` to choose another
-label offered by that provider. Apply the reported `ci_runner_value` only
-after checking free balance and runner access. When the router returns
-`block`, hold the job. Clearing the variable reactivates the Groundbox default.
+`self-hosted` when owned slots cannot take the job. The router reports why
+it skipped disabled providers. Use `--flex` for the selected provider's
+Flex default or `--preferred-label` for another label it offers. The
+`self-hosted` fallback step returns `ade-linux-x64` as the runner label.
+Register it only on owned Linux x64 overflow slots, such as a
+`vps-hub` runner with `[self-hosted, linux, x64, ade-linux-x64, vps-hub]`.
+Keep it off ARM64 `bigmac` slots. Apply `ci_runner_value` after checking
+free capacity and runner access. When the router returns `block`, hold the
+job. Clearing the variable reactivates the Groundbox default.
 
 Ubicloud requires a card and meters usage monthly. The $2.50 credit applies
 at invoicing, so the console can show `Remaining Credits $0.00` before an

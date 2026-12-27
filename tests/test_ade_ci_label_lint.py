@@ -282,7 +282,7 @@ def test_unquoted_boolean_like_job_ids(tmp_path, job_id, label, exit_code):
 
 @pytest.mark.parametrize(("expression", "violation"), [
     ("${{ vars.CI_RUNNER || 'groundbox-2vcpu-ubuntu-2404' }}", None),
-    ("${{ vars.CI_RUNNER || 'groundbox-2vcpu-flex-ubuntu-2404' }}", None),
+    ("${{ vars.CI_RUNNER || 'groundbox-flex-2vcpu' }}", None),
     ('${{ VaRs.ci_runner||"ubicloud-standard-2-ubuntu-2404"}}', None),
     ("${{ vars.CI_RUNNER || 'blacksmith-2vcpu-ubuntu-2404' }}", None),
     ("${{ vars.CI_RUNNER || 'self-hosted' }}", None),
@@ -292,6 +292,11 @@ def test_unquoted_boolean_like_job_ids(tmp_path, job_id, label, exit_code):
     ('${{ vars.CI_RUNNER || "windows-latest" }}', "windows-latest"),
     ("${{ vars.CI_RUNNER || 'ubuntu-latest' }} # ade-ci-label-lint: allow-hosted approved runner", None),
     ("${{ vars.CI_RUNNER || 'ubuntu-latest' }} # ade-ci-label-lint: allow-hosted", "ubuntu-latest"),
+    ("${{ vars['CI_RUNNER'] || 'ubuntu-latest' }}", "ubuntu-latest"),
+    ('${{ vars["CI_RUNNER"] || "macos-26" }}', "macos-26"),
+    ("${{ VaRs[ 'ci_runner' ] || 'groundbox-flex-2vcpu' }}", None),
+    ('${{ vars["CI_RUNNER"] || "ade-linux-x64" }}', None),
+    ('${{ vars["CI_RUNNER"] || "ubuntu-latest" }} # ade-ci-label-lint: allow-hosted approved runner', None),
 ])
 def test_variable_default(tmp_path, expression, violation):
     path = workflow(tmp_path, f"jobs:\n  build:\n    runs-on: {expression}\n")

@@ -29,11 +29,14 @@ permissions:
   contents: read
 ```
 
-Use `groundbox-2vcpu-flex-ubuntu-2404` for jobs that can wait. Leave
+Use `groundbox-flex-2vcpu` for jobs that can wait. Leave
 account-wide **Groundbox first** interception off. The least-privilege app
 has Actions/Contents/Metadata read and organization runner write access
-with no secret access. Optional **Variables: read/write** enables automatic
-switching. Use manual or ADE `CI_RUNNER` switching with the current permissions.
+with no secret access. Keep **Variables: read/write**, **Every feature** and
+Groundbox automatic switching disabled for these repos. `CI_RUNNER` holds a
+full label. Groundbox's `groundbox` and `github` mode values would stall
+jobs with this expression. The switcher's hosted fallback can also fail
+under the $0 Actions budget. Use manual or ADE `CI_RUNNER` updates.
 See the [capacity runbook](ci-runners.md#private-linux-capacity-and-fallback)
 for the router, credit checks and exclusions.
 
@@ -78,7 +81,7 @@ jobs:
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
     runs-on:
       group: frdminc-self-hosted
-      labels: [self-hosted, linux, x64, vps-hub]
+      labels: [self-hosted, linux, x64, ade-linux-x64, vps-hub]
     timeout-minutes: 30
     steps:
       # Replace the placeholder with the reviewed upstream checkout commit SHA.
@@ -220,7 +223,9 @@ the nftables rules alongside Podman and Tailscale.
 
 An operator-controlled registration controller generates one fresh JIT config
 per slot using the org `generate-jitconfig` endpoint with the group ID,
-unique name, labels `self-hosted,linux,x64,vps-hub`, and work folder `_work`.
+unique name, labels `self-hosted,linux,x64,ade-linux-x64,vps-hub`, and work
+folder `_work`. Register `ade-linux-x64` only on owned Linux x64 overflow
+slots. Keep it off ARM64 `bigmac` runners.
 Supply the encoded value as a newline-terminated root-only file at the
 `LoadCredential` path. Keep registration credentials on the controller.
 Remove the input file after systemd copies it. Replenish only the two named

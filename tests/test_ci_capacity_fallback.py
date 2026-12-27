@@ -779,12 +779,17 @@ def test_private_cloud_policy_loads():
     assert cloud.fallback_order == ("groundbox", "ubicloud", "blacksmith", "self-hosted", "block")
     assert cloud.allowed_orgs == ("frdminc",)
     assert cloud.runner_variable == "CI_RUNNER"
+    assert cloud.owned_overflow_label == "ade-linux-x64"
     assert cloud.no_card_policy is True
     groundbox, ubicloud, blacksmith = cloud.providers
     assert [p.free_minutes_per_month for p in cloud.providers] == [3000, 1250, 3000]
     assert [p.rate_per_min_usd for p in cloud.providers] == [0.0035, 0.00125, 0.004]
     assert groundbox.enabled and groundbox.no_card_advertised
-    assert groundbox.flex_default_label == "groundbox-2vcpu-flex-ubuntu-2404"
+    assert groundbox.flex_default_label == "groundbox-flex-2vcpu"
+    assert {label for label in groundbox.labels if "-flex-" in label} == {
+        f"groundbox-flex-{size}vcpu" for size in (2, 4, 8, 16)
+    }
+    assert not any(label.endswith("-ubuntu-2204") for label in groundbox.labels)
     assert ubicloud.enabled and not ubicloud.no_card_advertised
     assert ubicloud.card_required and ubicloud.invoice_credit_unverified
     assert ubicloud.billing_credit_usd_per_month == 2.50
@@ -822,7 +827,7 @@ def test_private_cloud_billing_and_free_limits():
     ('name = "groundbox"', 'name = ""', "provider name"),
     ('name = "ubicloud"', 'name = "groundbox"', "provider name"),
     ("enabled = true", 'enabled = "true"', "enabled"),
-    ('flex_default_label = "groundbox-2vcpu-flex-ubuntu-2404"',
+    ('flex_default_label = "groundbox-flex-2vcpu"',
      'flex_default_label = "groundbox-typo"', "flex_default_label"),
     ('default_label = "groundbox-2vcpu-ubuntu-2404"', "", "default_label"),
     ('default_label = "groundbox-2vcpu-ubuntu-2404"', 'default_label = "groundbox-8vcpu"', "default_label"),
@@ -831,6 +836,10 @@ def test_private_cloud_billing_and_free_limits():
     ('runner_variable = "CI_RUNNER"', 'runner_variable = "CI-RUNNER"', "runner_variable"),
     ('runner_variable = "CI_RUNNER"', 'runner_variable = "1RUNNER"', "runner_variable"),
     ('runner_variable = "CI_RUNNER"', 'runner_variable = "GITHUB_RUNNER"', "runner_variable"),
+    ('owned_overflow_label = "ade-linux-x64"', "", "owned_overflow_label"),
+    ('owned_overflow_label = "ade-linux-x64"', 'owned_overflow_label = ""', "owned_overflow_label"),
+    ('owned_overflow_label = "ade-linux-x64"', 'owned_overflow_label = "SELF-HOSTED"', "owned_overflow_label"),
+    ('owned_overflow_label = "ade-linux-x64"', 'owned_overflow_label = "ubuntu-latest"', "owned_overflow_label"),
     ("no_card_policy = true", "no_card_policy = false", "no_card_policy"),
 ])
 def test_private_cloud_policy_rejects_malformed_config(tmp_path, old, new, error):
@@ -859,7 +868,7 @@ def verified_private(monkeypatch):
     ((), "use_runner", "groundbox-2vcpu-ubuntu-2404"),
     (("groundbox",), "use_runner", "ubicloud-standard-2-ubuntu-2404"),
     (("groundbox", "ubicloud"), "use_runner", "blacksmith-2vcpu-ubuntu-2404"),
-    (("groundbox", "ubicloud", "blacksmith"), "use_self_hosted_overflow", "self-hosted"),
+    (("groundbox", "ubicloud", "blacksmith"), "use_self_hosted_overflow", "ade-linux-x64"),
     (("groundbox", "ubicloud", "blacksmith", "self-hosted"), "block", None),
 ])
 def test_private_fallback_walk(tmp_path, capsys, verified_private, excluded, action, label):
@@ -911,8 +920,8 @@ def test_private_fallback_skips_disabled_ubicloud(tmp_path, capsys, verified_pri
 
 @pytest.mark.parametrize(("preferred", "expected"), [
     ("groundbox-4vcpu-ubuntu-2404", "groundbox-4vcpu-ubuntu-2404"),
-    ("ubicloud-standard-4-ubuntu-2404", "groundbox-2vcpu-flex-ubuntu-2404"),
-    ("ubuntu-latest", "groundbox-2vcpu-flex-ubuntu-2404"),
+    ("ubicloud-standard-4-ubuntu-2404", "groundbox-flex-2vcpu"),
+    ("ubuntu-latest", "groundbox-flex-2vcpu"),
 ])
 def test_private_fallback_uses_compatible_label_only(capsys, verified_private, preferred, expected):
     assert ccf.main(["private-fallback", "--repo", "frdminc/example", "--preferred-label", preferred,

@@ -75,11 +75,15 @@ permissions:
   contents: read
 ```
 
-Use `groundbox-2vcpu-flex-ubuntu-2404` for jobs that can wait. Leave the
+Use `groundbox-flex-2vcpu` for jobs that can wait. Leave the
 account-wide **Groundbox first** interception off. Keep the app's
 least-privilege Actions/Contents/Metadata read and organization runner write
-permissions. Optional **Variables: read/write** enables auto-switching.
-Manual or ADE `CI_RUNNER` changes work with the current, secret-free app.
+permissions. Keep **Variables: read/write**, **Every feature** and
+Groundbox automatic switching disabled for repos using this pattern.
+`CI_RUNNER` holds a full label. Groundbox's `groundbox` and `github` mode
+values would stall jobs, and its hosted fallback can fail under the $0
+Actions budget. Set the variable manually or through ADE. For owned overflow,
+use `ade-linux-x64` on registered Linux x64 slots only.
 Groundbox JIT runners join the GitHub organization **Default** runner group.
 Ensure that group allows the repo. Groundbox **assigned** with GitHub
 **queued** is a reason to check group access. Keep the app itself limited to
