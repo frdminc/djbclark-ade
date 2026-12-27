@@ -6,10 +6,10 @@ import functools
 import http.server
 import importlib.util
 import os
+import shutil
 import socketserver
 import ssl
 import stat
-import statistics
 import subprocess
 import sys
 import threading
@@ -29,427 +29,312 @@ def _join(*parts: str) -> str:
     return "".join(parts)
 
 
-@functools.lru_cache(maxsize=1)
-def _load():
-    spec = importlib.util.spec_from_file_location("research_check_hardened", SCRIPT)
+def _load_module(name: str):
+    spec = importlib.util.spec_from_file_location(name, SCRIPT)
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
 
 
-def _build_core_probes() -> list[tuple[str, str, list[str]]]:
-    sk_val = _join("sk", "-", "proj-", "AbCdEfGhIjKlMnOpQrStUvWx")
-    aiza_val = _join("AI", "za", "SyAbCdEfGhIjKlMnOpQrStUvWxYz12345")
-    gl_val = _join("gl", "pat", "-", "a1b2c3d4e5f6g7h8i9j0")
-    hf_val = _join("hf", "_", "AbCdEfGhIjKlMnOpQrStUvWxYz123456")
-    jwt_val = _join(
-        "eyJ", "hbGciOiJIUzI1NiJ9", ".",
-        "eyJ", "zdWIiOiIxMjM0NTY3ODkwIn0", ".",
-        "sIgNaTuReVaLuE987654321",
-    )
-    cookie_sec = _join("sessionid", "=", "supersecretvalue999")
-    pem_body = _join("MII", "EowIBAAKCAQEA", "0123456789abcdef" * 4)
-    pem_val = _join(
-        "-----BEGIN ", "RSA PRIVATE KEY", "-----\n",
-        pem_body, "\n",
-        "-----END ", "RSA PRIVATE KEY", "-----",
-    )
-    pgp_val = _join(
-        "-----BEGIN ", "PGP PRIVATE KEY BLOCK", "-----\n",
-        "lQOYBFtestbody9999\n",
-        "-----END ", "PGP PRIVATE KEY BLOCK", "-----",
-    )
-    ppk_hash_sec = _join("deadbeef", "cafebabe", "11223344", "55667788")
-    ppk_hash_val = _join(
-        "PuTTY-User-Key-File-2: ssh-rsa\n",
-        "Encryption: none\nComment: test\n",
-        "Private-Hash: ", ppk_hash_sec,
-    )
-    ppk_esc_body = _join("AAAABBBBCCCCDDDD", "EEEEFFFFGGGGHHHH")
-    ppk_esc_mac = _join("aabbccdd", "eeff0011", "22334455", "66778899")
-    ppk_esc_val = _join(
-        "Private-Lines: 2", "\\n", ppk_esc_body, "\\n",
-        "Private-MAC: ", ppk_esc_mac,
-    )
-    ppk_mac_only_sec = _join("99887766", "55443322", "1100aabb", "ccddeeff")
-    ppk_mac_only = _join("wrap", "\\n", "Private-MAC: ", ppk_mac_only_sec)
-    age_sec = _join("1abcde", "fghijk", "lmnopq", "rstuvwx")
-    age_val = _join("age", "-sec", "ret-key-", age_sec)
-    der_val = _join("MII", "EvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC", "X" * 45)
-    userinfo_pct_sec = _join("my", "p%40ss", "word")
-    userinfo_pct_uri = _join("https://", "alice:", userinfo_pct_sec, "@example.com/resource")
-    at_slash_sec = _join("bare", "tok", "999")
-    at_slash_uri = _join(at_slash_sec, "%40", "/internal/path")
-    enc1_sec = _join("enc", "one", "pass")
-    enc1_uri = _join("https%3A%2F%2F", "bob%3A", enc1_sec, "%40example.com%2Fdocs")
-    enc2_sec = _join("enc", "two", "pass")
-    enc2_uri = _join("https%253A%252F%252F", "carol%253A", enc2_sec, "%2540example.com")
-    enc2_mix_a_sec = _join("mix", "alpha", "pw")
-    enc2_mix_a = _join("dave%253A", enc2_mix_a_sec, "%40example.com")
-    enc2_mix_b_sec = _join("mix", "beta", "pw")
-    enc2_mix_b = _join("eve:", enc2_mix_b_sec, "%2540example.com")
-    digest_nonce = _join("dcd98b71", "02dd2f0e")
-    digest_resp = _join("6629fae4", "9393a053")
-    digest_hdr = _join(
-        "Authorization", ": ", "Digest ",
-        'username="mufasa", realm="test@host", nonce="', digest_nonce,
-        '", response="', digest_resp, '"',
-    )
-    return [
-        ("openai_sk", sk_val, [sk_val]),
-        ("google_aiza", aiza_val, [aiza_val]),
-        ("gitlab_pat", gl_val, [gl_val]),
-        ("hf_tok", hf_val, [hf_val]),
-        ("jwt", jwt_val, [jwt_val, "sIgNaTuReVaLuE987654321"]),
-        ("cookie_hdr", _join("Cookie", ": ", cookie_sec), ["supersecretvalue999"]),
-        ("set_cookie_hdr", _join("Set-Cookie", ": ", cookie_sec, "; HttpOnly"), ["supersecretvalue999"]),
-        ("pem_key", pem_val, [pem_body, "RSA PRIVATE KEY"]),
-        ("pgp_key", pgp_val, ["lQOYBFtestbody9999", "PGP PRIVATE KEY BLOCK"]),
-        ("ppk_hash_only", ppk_hash_val, [ppk_hash_sec]),
-        ("ppk_headerless_escaped", ppk_esc_val, [ppk_esc_body, ppk_esc_mac]),
-        ("ppk_mac_only", ppk_mac_only, [ppk_mac_only_sec]),
-        ("age_secret", age_val, ["abcdefghijklmnopqrstuvwx"]),
-        ("der_pkcs8_80", der_val, ["EvQIBADANBgkqhkiG9w0"]),
-        ("http_userinfo_pct", userinfo_pct_uri, ["p%40ss", "alice:"]),
-        ("at_slash_bare_pct_uri", at_slash_uri, [at_slash_sec]),
-        ("enc1", enc1_uri, [enc1_sec]),
-        ("enc2", enc2_uri, [enc2_sec]),
-        ("enc2_mixed_colon_at_a", enc2_mix_a, [enc2_mix_a_sec]),
-        ("enc2_mixed_colon_at_b", enc2_mix_b, [enc2_mix_b_sec]),
-        ("digest", digest_hdr, [digest_nonce, digest_resp, "mufasa"]),
-    ]
+@functools.lru_cache(maxsize=1)
+def _load():
+    return _load_module("research_check_hardened")
 
 
-def _build_webhook_probes() -> list[tuple[str, str, list[str]]]:
-    d_short_tok = _join("disc", "Short", "Tok123")
-    d_long_tok = _join("disc", "Long", "Tok456")
-    d_short = _join("https://", "discord.com", "/api/webhooks/", "12345", "/", d_short_tok)
-    d_long = _join("https://", "canary.discordapp.com", "/api/v10/webhooks/", "1" * 22, "/", d_long_tok)
-    s_short_tok = _join("S", "hort", "Tok9")
-    s_short = _join("https://", "hooks.slack.com", "/services/", "T1", "/", "B2", "/", s_short_tok)
-    s_gov_tok = _join("G", "ov", "Tok88")
-    s_gov = _join("https://", "hooks.slack-gov.com", "/services/", "T01", "/", "B02", "/", s_gov_tok)
-    t_tok = _join("teams", "Hook", "Sec77")
-    t_outlook = _join(
-        "https://", "outlook.office.com", "/webhook/",
-        "11111111-1111-1111-1111-111111111111", "@",
-        "22222222-2222-2222-2222-222222222222",
-        "/IncomingWebhook/", t_tok, "/33333333-3333-3333-3333-333333333333",
-    )
-    t_b2 = _join(
-        "https://", "contoso.webhook.office.com", "/webhookb2/",
-        "11111111-1111-1111-1111-111111111111", "@",
-        "22222222-2222-2222-2222-222222222222",
-        "/IncomingWebhook/", t_tok, "/33333333-3333-3333-3333-333333333333",
-    )
-    t_rel = _join(
-        "/webhookb2/", "11111111-1111-1111-1111-111111111111", "@",
-        "22222222-2222-2222-2222-222222222222",
-        "/IncomingWebhook/", t_tok, "/33333333",
-    )
-    t_logic = _join(
-        "https://", "prod-00.westus.logic.azure.com:443", "/workflows/",
-        t_tok, "/triggers/manual/paths/invoke?api-version=2016-06-01&sig=", t_tok,
-    )
-    t_power = _join(
-        "https://", "default.environment.api.powerplatform.com",
-        "/powerautomate/automations/direct/workflows/",
-        t_tok, "/triggers/manual/paths/invoke?api-version=1&sig=", t_tok,
-    )
-    tg_tok = _join("A" * 18, "B" * 17)
-    tg_url = _join("https://api.telegram.org/", "bot", "123456789:", tg_tok)
-    return [
-        ("discord_short_id", d_short, [d_short_tok]),
-        ("discord_22_id", d_long, [d_long_tok]),
-        ("slack_short", s_short, [s_short_tok]),
-        ("slack_gov", s_gov, [s_gov_tok]),
-        ("teams_outlook", t_outlook, [t_tok]),
-        ("teams_webhookb2", t_b2, [t_tok]),
-        ("teams_rel", t_rel, [t_tok]),
-        ("teams_logic_azure", t_logic, [t_tok]),
-        ("teams_powerplatform", t_power, [t_tok]),
-        ("telegram_bot", tg_url, [tg_tok]),
-    ]
+def test_sanitize_diagnostic_delegates_to_shared_redactor(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    mod = _load()
+    import ade_diag_redact
+
+    assert mod._shared_sanitize_diagnostic is ade_diag_redact.sanitize_diagnostic
+    assert mod._shared_sanitize_diagnostic is not mod._fallback_sanitize_diagnostic
+
+    calls: list[tuple[object, int | None, bool]] = []
+
+    def spy(value: object, *, max_len: int | None = None, single_line: bool = True) -> str:
+        calls.append((value, max_len, single_line))
+        return "SPYSAN"
+
+    monkeypatch.setattr(mod, "_shared_sanitize_diagnostic", spy)
+    assert mod.sanitize_diagnostic("raw", max_len=120) == "SPYSAN"
+    assert calls == [("raw", 120, True)]
+
+    calls.clear()
+    with pytest.raises(SystemExit) as exc:
+        mod.die("secret failure")
+    assert exc.value.code == 2
+    assert calls == [("secret failure", mod.MAX_DIAGNOSTIC_LEN, True)]
+    assert "error: SPYSAN" in capsys.readouterr().err
 
 
-def _build_ovh_probes() -> list[tuple[str, str, list[str]]]:
-    ck = _join("ovhck", "secret999")
-    cq = _join("ovhcq", "secret888")
-    ak = _join("ovhak", "secret777")
-    hdr = _join("ovhhdr", "secret666")
-    return [
-        ("ovh_consumer_key", _join("ovh_consumer_key", "=", ck), [ck]),
-        ("ovh_cons_key_q", _join("https://api.ovh.com/1.0/me?ovh_cons_key", "=", cq, "&ok=1"), [cq]),
-        ("ovh_cons_key_quoted", _join("ovh_cons_key", "='", cq, "'"), [cq]),
-        ("ovh_app_key", _join("ovh_app_key", ": ", ak), [ak]),
-        ("ovh_app_key_eq", _join("OVH_APP_KEY", "=", ak), [ak]),
-        ("ovh_header", _join("X-Ovh-Consumer", ": ", hdr), [hdr]),
-    ]
-
-
-def _build_extra_probes() -> list[tuple[str, str, list[str]]]:
-    sec = _join("smug", "Secret", "42")
-    sig = _join("dead", "beef", "01020304")
-    return [
-        ("red_smug_colon", _join("https://", "[REDACTED]:", sec, "@example.com/p"), [sec]),
-        ("red_smug_at", _join("https://", "[REDACTED]@", sec, "@example.com/p"), [sec]),
-        ("red_smug_at_slash", _join("https://", "[REDACTED]@/", sec, "@example.com/p"), [sec]),
-        ("red_smug_space", _join("https://", "[REDACTED] ", sec, "@example.com/p"), [sec]),
-        ("red_smug_slash", _join("https://", "[REDACTED]/", sec, "@example.com/p"), [sec]),
-        ("red_smug_tok_sp_uri", _join("https://", "[REDACTED] ", sec), [sec]),
-        ("red_smug_tok_sp_uri_path", _join("https://", "[REDACTED] ", sec, "/p"), [sec]),
-        ("red_smug_tok_sp_double_colon", _join("https://", "[REDACTED]:", "[REDACTED] ", sec), [sec]),
-        ("red_smug_tok_sp_bare", _join("//", "[REDACTED] ", sec), [sec]),
-        ("red_smug_tok_sp_tok", _join("tok=", "[REDACTED] ", sec), [sec]),
-        ("red_smug_tok_sp_token", _join("token=", "[REDACTED] ", sec, " ok"), [sec]),
-        ("red_smug_tok_sp_bearer", _join("Bearer ", "[REDACTED] ", sec), [sec]),
-        ("red_smug_tok_sp_auth", _join("Authorization: Bearer ", "[REDACTED] ", sec), [sec]),
-        ("red_smug_tok_sp_cli", _join("cli --token=", "[REDACTED] ", sec), [sec]),
-        ("eq_dbl_slash_red_red_sp", _join("u=//", "[REDACTED] ", "[REDACTED] ", sec), [sec]),
-        ("dbl_slash_eq_red_sp", _join("u=//=", "[REDACTED] ", sec), [sec]),
-        ("dbl_slash_key_eq_red_sp", _join("u=//k=", "[REDACTED] ", sec), [sec]),
-        ("slash_only_pw_bare_u_p", _join("u/", sec, "@example.com/p"), [sec]),
-        ("slash_only_pw_bare_u", _join("u/", sec, "@example.com"), [sec]),
-        ("slash_only_pw_bare_lead", _join("/", sec, "@example.com/p"), [sec]),
-        ("slash_only_pw_bare_triple", _join("///", sec, "@example.com"), [sec]),
-        ("slash_only_pw_bare", _join("///:", sec, "@example.com"), [sec]),
-        ("slash_only_pw_bare_single", _join("/:", sec, "@example.com"), [sec]),
-        ("slash_only_pw_bare_colon1_red", _join("u/", sec, ":[REDACTED]@example.com/p"), [sec]),
-        ("slash_only_pw_bare_colon1_empty", _join("u/", sec, ":@example.com/p"), [sec]),
-        ("slash_only_pw_bare_colon1_sl", _join("u/:", sec, "@example.com/p"), [sec]),
-        ("slash_only_pw_bare_colon1_foo", _join("foo/:", sec, "@example.com"), [sec]),
-        ("slash_only_pw_bare_colon2_x", _join("u:", sec, "/x@example.com/p"), [sec]),
-        ("slash_only_pw_bare_colon2_red", _join("u:", sec, "/[REDACTED]@example.com/p"), [sec]),
-        ("slash_only_pw_bare_colon2_host", _join("u:", sec, "/[REDACTED]@host"), [sec]),
-        ("slash_only_pw_bare_colon2_sl", _join("/:", sec, "/x@example.com"), [sec]),
-        ("cli_u_attached_lower", _join("cu", "rl ", "-u", "ali", "ce:", sec, " https://example.com"), [sec]),
-        ("cli_u_attached_upper", _join("cu", "rl ", "-U", "ali", "ce:", sec, " https://example.com"), [sec]),
-        ("cli_u_attached_sq", _join("cu", "rl ", "-u'", "ali", "ce:", sec, "' https://example.com"), [sec]),
-        ("cli_u_attached_dq", _join("cu", "rl ", '-u"', "ali", "ce:", sec, '" https://example.com'), [sec]),
-        ("cli_u_attached_red", _join("cu", "rl ", "-u", "[REDACTED]:", sec), [sec]),
-        ("cli_u_attached_red_dot", _join("cu", "rl ", "-u", "[REDACTED]:", sec, "."), [sec]),
-        ("sc_auth_enc1_bearer_red_sp", _join("Authorization%3A%20Bearer%20", "[REDACTED] ", sec), [sec]),
-        ("sc_auth_enc1_bearer_red_pct_sp", _join("Authorization%3A%20Bearer%20", "[REDACTED]%20", sec), [sec]),
-        ("at_slash_bare_raw", _join("@", sec, "/host"), [sec]),
-        ("at_slash_bare_pct", _join("%40", sec, "%2Fhost"), [sec]),
-        ("at_slash_bare_u", _join("u@", sec, "/example.com/p"), [sec]),
-        ("at_slash_bare_u_pct", _join("u%40", sec, "%2Fexample.com/p"), [sec]),
-        ("at_slash_bare_x", _join("x@", sec, "/y"), [sec]),
-        ("at_slash_bare_https_pct", _join("https://", sec, "%40example.invalid"), [sec]),
-        ("at_slash_bare_red_host", _join("https://", "[REDACTED]@", sec, "/host"), [sec]),
-        ("at_slash_bare_u_at_host", _join("u@", sec, "@example.com/p"), [sec]),
-        ("red_at_bare_tok", _join("https://", "[REDACTED]@", sec), [sec]),
-        ("json_esc_kv", _join(r'{\"', "password", r'\":\"', sec, r'\"}'), [sec]),
-        ("json_esc_url", _join(r"https:\/\/alice:", sec, r"@example.com\/x"), [sec]),
-        ("json_esc_u00", _join(r"https\u003a\u002f\u002falice\u003a", sec, r"\u0040example.com"), [sec]),
-        ("query_sig", _join("https://example.com/f?sig=", sig, "&ok=1"), [sig]),
-        ("prose_auth_pw", _join("authenticated with ", "password", " ", sec), [sec]),
-    ]
-
-
-def _build_trail_cli_probes() -> list[tuple[str, str, str]]:
-    sec = _join("cli", "Secret", "77")
-    return [
-        ("token_sp", _join("tool ", "--tok", "en ", sec), sec),
-        ("token_eq", _join("tool ", "--tok", "en=", sec), sec),
-        ("password_sp", _join("tool ", "--pass", "word ", sec), sec),
-        ("api_key_quoted", _join("tool ", "--api", '-key "', sec, ' spaced"'), sec),
-        ("secret_sp", _join("tool ", "--sec", "ret ", sec), sec),
-        ("user_colon", _join("tool ", "-u ", "alice:", sec), sec),
-        ("cookie_eq", _join("tool ", "--coo", "kie sid=", sec), sec),
-    ]
-
-
-def _build_ansi_probes() -> list[tuple[str, str, list[str]]]:
-    return [
-        ("sgr_red", "a\x1b[31mred\x1b[0mb", ["\x1b"]),
-        ("csi_cursor", "a\x1b[2J\x1b[1;1Hb", ["\x1b"]),
-        ("csi_private", "a\x1b[?25lb", ["\x1b"]),
-        ("c1_csi", "a\x9b31mb", ["\x9b"]),
-        ("osc_bel", "a\x1b]0;title\x07b", ["\x1b", "\x07", "title"]),
-        ("osc_st", "a\x1b]8;;https://x\x1b\\link\x1b]8;;\x1b\\b", ["\x1b"]),
-        ("osc_unterm", "a\x1b]0;hidden", ["\x1b", "hidden"]),
-        ("c1_osc", "a\x9d0;title\x9cb", ["\x9d", "\x9c", "title"]),
-        ("dcs", "a\x1bPqdata\x1b\\b", ["\x1b", "qdata"]),
-        ("sos", "a\x1bXdata\x1b\\b", ["\x1b"]),
-        ("pm", "a\x1b^data\x1b\\b", ["\x1b"]),
-        ("apc", "a\x1b_data\x1b\\b", ["\x1b"]),
-        ("c1_dcs", "a\x90data\x9cb", ["\x90", "\x9c"]),
-        ("iso2022_mb", "a\x1b$Btext\x1b(B", ["\x1b"]),
-        ("iso2022_g0", "a\x1b$(Ctext\x1b)0", ["\x1b"]),
-        ("esc_ss", "a\x1bNb\x1bOc", ["\x1b"]),
-        ("esc_fp", "a\x1b7\x1b8\x1b=\x1b>b", ["\x1b"]),
-        ("zwsp", "a\u200bb", ["\u200b"]),
-        ("zwnj_zwj", "a\u200c\u200db", ["\u200c", "\u200d"]),
-        ("bidi_alm", "a\u061cb", ["\u061c"]),
-        ("bidi_rlo", "a\u202eexe.txt\u202cb", ["\u202e", "\u202c"]),
-        ("bidi_isolate", "a\u2066x\u2069b", ["\u2066", "\u2069"]),
-        ("bom_shy", "a\ufeff\u00adb", ["\ufeff", "\u00ad"]),
-        ("tag_chars", "a\U000e0001\U000e0041b", ["\U000e0001", "\U000e0041"]),
-        ("line_sep", "a\r\nb\x85c\u2028d\u2029e", ["\r", "\n", "\x85", "\u2028", "\u2029"]),
-        ("lone_surrogate", "a\ud800b\udfffc", ["\ud800", "\udfff"]),
-    ]
-
-
-def _build_pres_probes() -> list[tuple[str, str]]:
-    return [
-        ("hf_helper", "credential helper hf_helper failed"),
-        ("prose_bearer", "missing Bearer token in request header"),
-        ("prose_tok", "token expired before refresh"),
-        ("token_ttl", "token_ttl=3600"),
-        ("git_push_u", "git push -u origin main"),
-        ("plain_url", "https://example.org/path/page?page=2&limit=50"),
-        ("plain_email", "contact alice@example.org for access"),
-        ("git_ssh_url", "git@github.com:org/repo.git"),
-        ("public_cert", "-----BEGIN CERTIFICATE----- MIItest -----END CERTIFICATE-----"),
-    ]
-
-
-def test_sanitize_diagnostic_probes_and_idempotency() -> None:
+def test_sanitize_diagnostic_integration_and_bounds() -> None:
     mod = _load()
     san = mod.sanitize_diagnostic
-    for name, raw, forbidden in _build_core_probes():
+    sec = _join("aaaa", "1111", "bbbb", "2222")
+    pem_body = "A" * 32
+    ppk_mac = "0" * 32
+    ghp_tok = _join("gh", "p_", "a" * 24)
+    sk_tok = _join("s", "k-", "proj-", "a" * 24)
+
+    cases: list[tuple[str, str, list[str]]] = [
+        (
+            "ansi_bidi_surrogate",
+            _join("a\x1b[31m\x1b]0;title\x07\u202e\x00\ud800", "b"),
+            ["\x1b", "\x07", "title", "\u202e", "\x00", "\ud800"],
+        ),
+        (
+            "pem_key",
+            _join("-----BE", "GIN RSA PRIVATE KEY-----\n", pem_body, "\n-----E", "ND RSA PRIVATE KEY-----"),
+            [pem_body, "RSA PRIVATE KEY"],
+        ),
+        (
+            "ppk_mac",
+            _join("Private-", "Lines: 1\\n", sec, "\\nPrivate-", "MAC: ", ppk_mac),
+            [sec, ppk_mac],
+        ),
+        ("provider_tokens", _join("tok ", ghp_tok, " ", sk_tok), [ghp_tok, sk_tok]),
+        (
+            "url_userinfo",
+            _join("https://", "ali", "ce:", sec, "@example.invalid/resource"),
+            [_join("ali", "ce"), sec],
+        ),
+        ("auth_bearer", _join("Authori", "zation: ", "Bea", "rer ", sec), [sec]),
+        ("cookie_hdr", _join("Coo", "kie: ", "sid=", sec), [sec]),
+        (
+            "cli_curl_u",
+            _join("cu", "rl ", "-u ", "ali", "ce:", sec, " https://example.invalid"),
+            [sec],
+        ),
+        (
+            "cli_curl_user",
+            _join("cu", "rl ", "--us", "er ", "ali", "ce:", sec, " https://example.invalid"),
+            [sec],
+        ),
+        ("kv_env", _join("api_", "key=", sec), [sec]),
+        ("crlf_header", _join("Authori", "zation: ", "Bea", "rer ", sec, "\r\nX-Ok: 1"), [sec, "\r", "\n"]),
+    ]
+    for name, raw, forbidden in cases:
         out = san(raw)
         for bad in forbidden:
-            assert bad not in out, f"core probe {name} leaked {bad!r}: {out!r}"
-        assert san(out) == out, f"core probe {name} not idempotent: {out!r} -> {san(out)!r}"
-    for name, raw, forbidden in _build_webhook_probes():
-        out = san(raw)
-        for bad in forbidden:
-            assert bad not in out, f"webhook probe {name} leaked {bad!r}: {out!r}"
-        assert san(out) == out, f"webhook probe {name} not idempotent"
-    for name, raw, forbidden in _build_ovh_probes():
-        out = san(raw)
-        for bad in forbidden:
-            assert bad not in out, f"ovh probe {name} leaked {bad!r}: {out!r}"
-        assert san(out) == out, f"ovh probe {name} not idempotent"
-    for name, raw, forbidden in _build_extra_probes():
-        out = san(raw)
-        for bad in forbidden:
-            assert bad not in out, f"extra probe {name} leaked {bad!r}: {out!r}"
-        assert san(out) == out, f"extra probe {name} not idempotent: {out!r} -> {san(out)!r}"
-    for name, raw, secret in _build_trail_cli_probes():
-        out = san(raw)
-        assert secret not in out, f"trail_cli probe {name} leaked {secret!r}: {out!r}"
-        assert san(out) == out, f"trail_cli probe {name} not idempotent"
-    for name, raw, forbidden in _build_ansi_probes():
-        out = san(raw)
-        for bad in forbidden:
-            assert bad not in out, f"ansi probe {name} leaked {bad!r}: {out!r}"
+            assert bad not in out, f"case {name} leaked {bad!r}: {out!r}"
         out.encode("utf-8")
-        assert san(out) == out, f"ansi probe {name} not idempotent"
-    for name, raw in _build_pres_probes():
-        out = san(raw)
-        assert out == raw, f"pres probe {name} mutated: {raw!r} -> {out!r}"
-        assert san(out) == out
-    # Split secret across ANSI escape must still redact after stripping.
-    split_sk = _join("sk", "-", "\x1b[31m", "proj-", "\u200b", "AbCdEfGhIjKlMnOpQrStUvWx")
-    assert "AbCdEfGhIjKlMnOpQrStUvWx" not in san(split_sk)
+        assert san(out) == out, f"case {name} not idempotent: {out!r} -> {san(out)!r}"
+
+    for safe in (
+        "https://example.org/path/page?page=2&limit=50",
+        "contact alice@example.org for access",
+        "git push -u origin main",
+        "missing Bearer token in request header",
+        "-----BEGIN CERTIFICATE----- AAAA -----END CERTIFICATE-----",
+    ):
+        assert san(safe) == safe
+
+    # Truncation, None, bytes, and invalid max_len guards.
+    cut_red = san(_join("ab ", "to", "ken=", sec, " cd"), max_len=14)
+    assert "[R" not in cut_red and cut_red.endswith("...")
+    assert san("hello", max_len=0) == ""
+    assert san(None) == ""
+    assert san(b"bad \xff " + _join("to", "ken=", sec).encode("utf-8"), max_len=64) == "bad \ufffd token=[REDACTED]"
+    with pytest.raises(TypeError):
+        san("hello", max_len=True)
+
+    # Bounded linear smoke check on 50k input.
+    t0 = time.perf_counter()
+    big_out = san(_join("Bea", "rer ", "a" * 50_000), max_len=mod.MAX_DIAGNOSTIC_LEN)
+    assert big_out == "Bearer [REDACTED]"
+    assert time.perf_counter() - t0 < 1.0
 
 
-def test_sanitize_diagnostic_linear_timing_and_scaling() -> None:
+def test_isolated_symlink_and_idempotent_sys_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     mod = _load()
-    san = mod.sanitize_diagnostic
-    adversarial = [
-        "https://" + "/" * 50000,
-        "/" * 50000 + "@example.com",
-        "a" * 50000 + " error",
-        "x" * 20000 + ":" + "y" * 20000,
-        "%25" * 17000,
-        "\x1b]" * 25000,
-        "tok=[REDACTED] " * 3333,
-        "://[REDACTED]:[REDACTED]/" * 2000,
-        "[REDACTED]@/" * 4166,
-        "a%20[REDACTED] " * 3333,
-        "Authorization: a " * 3000,
-        "Authorization: a X-Ok: b " * 2000,
-    ]
-    for s in adversarial:
-        times = []
-        for _ in range(3):
-            t0 = time.perf_counter()
-            san(s)
-            times.append(time.perf_counter() - t0)
-        assert statistics.median(times) < 0.25, f"slow sanitize ({statistics.median(times):.4f}s) on len={len(s)}"
+    before_count = sys.path.count(mod._LIB_DIR)
+    assert before_count >= 1
+    try:
+        _load_module("research_check_reload_check")
+        assert sys.path.count(mod._LIB_DIR) == before_count
+    finally:
+        sys.modules.pop("research_check_reload_check", None)
 
-    def _med(payload: str) -> float:
-        vals = []
-        for _ in range(3):
-            t0 = time.perf_counter()
-            san(payload)
-            vals.append(time.perf_counter() - t0)
-        return statistics.median(vals)
+    monkeypatch.setattr(sys, "path", [p for p in sys.path if p != mod._LIB_DIR])
+    assert sys.path.count(mod._LIB_DIR) == 0
+    try:
+        _load_module("research_check_isolated_check_1")
+        assert sys.path.count(mod._LIB_DIR) == 1
+        _load_module("research_check_isolated_check_2")
+        assert sys.path.count(mod._LIB_DIR) == 1
+    finally:
+        sys.modules.pop("research_check_isolated_check_1", None)
+        sys.modules.pop("research_check_isolated_check_2", None)
 
-    t1 = _med("https://" + "/" * 20000)
-    t4 = _med("https://" + "/" * 80000)
-    assert t4 < 0.05
-    assert t4 <= max(t1 * 8.0, 0.015), f"non-linear scaling: t1={t1:.5f}s t4={t4:.5f}s"
+    link_path = tmp_path / "research_check_link.py"
+    link_path.symlink_to(SCRIPT)
+    proc = subprocess.run(
+        [sys.executable, "-I", "-W", "error::ResourceWarning", str(link_path), "probe", "--brief"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "ModuleNotFoundError" not in proc.stderr
+    assert "ResourceWarning" not in proc.stderr
+    assert "RFC 9110" in proc.stdout
 
-    u1 = _med("/" * 20000 + "@example.com")
-    u4 = _med("/" * 80000 + "@example.com")
-    assert u4 < 0.05
-    assert u4 <= max(u1 * 8.0, 0.015), f"non-linear scaling: u1={u1:.5f}s u4={u4:.5f}s"
+    probe = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            (
+                "import importlib.util; "
+                f"sp = importlib.util.spec_from_file_location('rc_sym', {str(link_path)!r}); "
+                "m = importlib.util.module_from_spec(sp); sp.loader.exec_module(m); "
+                "assert m._shared_sanitize_diagnostic is not m._fallback_sanitize_diagnostic; "
+                "print('SYMLINK_SHARED_OK')"
+            ),
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert probe.returncode == 0, probe.stderr
+    assert "SYMLINK_SHARED_OK" in probe.stdout
 
-    h1 = _med("Authorization: a " * 1000)
-    h4 = _med("Authorization: a " * 4000)
-    assert h4 < 0.5
-    assert h4 <= max(h1 * 8.0, 0.05), f"non-linear header scaling: h1={h1:.5f}s h4={h4:.5f}s"
 
+def test_copied_skill_install_runs_standalone_and_with_skill_everywhere_marker(tmp_path: Path) -> None:
+    base_env = {k: v for k, v in os.environ.items() if k != "ADE_ROOT"}
+    skill_src = SCRIPT.parents[1]
 
-def test_crlf_header_boundary_and_curl_u_preservation() -> None:
-    mod = _load()
-    san = mod.sanitize_diagnostic
-    sec = _join("hdr", "Cli", "Sec99")
+    # 1. Completely isolated copy without repo lib/, .skill-everywhere, or ADE_ROOT.
+    iso_skill = tmp_path / "workflows" / "ade-research"
+    shutil.copytree(skill_src, iso_skill)
+    iso_script = iso_skill / "scripts" / "research_check.py"
+    proc = subprocess.run(
+        [sys.executable, "-I", "-W", "error::ResourceWarning", str(iso_script), "probe", "--brief"],
+        cwd=tmp_path,
+        env=base_env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "ModuleNotFoundError" not in proc.stderr
+    assert "ResourceWarning" not in proc.stderr
+    assert "RFC 9110" in proc.stdout
 
-    crlf_cases = [
-        (_join("Authorization: Bearer ", sec, "\r\nX-Ok: 1"), "Authorization: Bearer [REDACTED] X-Ok: 1"),
-        (_join("Cookie: sid=", sec, "\r\nX-Ok: 1"), "Cookie: [REDACTED] X-Ok: 1"),
-        (_join("X-Api-Key: ", sec, "\r\nX-Ok: 1"), "X-Api-Key: [REDACTED] X-Ok: 1"),
-        (_join('Authorization: Digest username="u", nonce="', sec, '"\r\nX-Ok: 1'), "Authorization: Digest [REDACTED] X-Ok: 1"),
-        (_join('Digest username="u", nonce="', sec, '"\r\nX-Ok: 1'), "Digest [REDACTED] X-Ok: 1"),
-        (_join("Authorization: Bearer ", sec, " X-Api-Key: ", sec, " X-Ok: 1"), "Authorization: Bearer [REDACTED] X-Api-Key: [REDACTED] X-Ok: 1"),
-        (_join("X-Ok: 1 Authorization: Bearer ", sec), "X-Ok: 1 Authorization: Bearer [REDACTED]"),
-    ]
-    for raw, expected in crlf_cases:
-        out = san(raw)
-        assert out == expected, f"crlf mismatch: {raw!r} -> {out!r} != {expected!r}"
-        assert san(out) == out, f"crlf not idempotent: {out!r} -> {san(out)!r}"
+    iso_probe = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            (
+                "import importlib.util\n"
+                f"sp = importlib.util.spec_from_file_location('rc_fb', {str(iso_script)!r})\n"
+                "m = importlib.util.module_from_spec(sp)\n"
+                "sp.loader.exec_module(m)\n"
+                "assert m._shared_sanitize_diagnostic is m._fallback_sanitize_diagnostic\n"
+                "assert 'aaaa0000' not in m.sanitize_diagnostic('https://' + 'alice:' + 'aaaa0000' + '@example.invalid')\n"
+                "assert 'bbbb0000' not in m.sanitize_diagnostic('to' + 'ken=' + 'bbbb0000')\n"
+                "q_api = m.sanitize_diagnostic('api_' + 'key=\"' + 'bbbb0000' + '\"')\n"
+                "assert 'bbbb0000' not in q_api and m.sanitize_diagnostic(q_api) == q_api\n"
+                "q_pw = m.sanitize_diagnostic('pass' + \"word='\" + 'bbbb0000' + \"'\")\n"
+                "assert 'bbbb0000' not in q_pw and m.sanitize_diagnostic(q_pw) == q_pw\n"
+                "q_unclosed = m.sanitize_diagnostic('api_' + 'key=\"' + 'bbbb0000\\nX-Ok: 1')\n"
+                "assert 'bbbb0000' not in q_unclosed and 'X-Ok: 1' in q_unclosed and m.sanitize_diagnostic(q_unclosed) == q_unclosed\n"
+                "assert 'cccc0000' not in m.sanitize_diagnostic('Bea' + 'rer ' + 'cccc0000')\n"
+                "q_bear = m.sanitize_diagnostic('Bea' + 'rer \"' + 'cccc0000' + '\"')\n"
+                "assert 'cccc0000' not in q_bear and m.sanitize_diagnostic(q_bear) == q_bear\n"
+                "q_bear_sq = m.sanitize_diagnostic('Bea' + \"rer '\" + 'cccc0000' + \"'\")\n"
+                "assert 'cccc0000' not in q_bear_sq and m.sanitize_diagnostic(q_bear_sq) == q_bear_sq\n"
+                "q_bear_unclosed = m.sanitize_diagnostic('Bea' + 'rer \"' + 'cccc0000')\n"
+                "assert 'cccc0000' not in q_bear_unclosed and m.sanitize_diagnostic(q_bear_unclosed) == q_bear_unclosed\n"
+                "assert '\\x1b' not in m.sanitize_diagnostic('\\x1b[31mok\\x1b[0m')\n"
+                "assert '\\n' not in m.sanitize_diagnostic('text/plain\\r\\n# via_proxy: true')\n"
+                "assert m.sanitize_diagnostic(None) == '' and m.sanitize_diagnostic('x', max_len=0) == ''\n"
+                "try:\n"
+                "    m.sanitize_diagnostic('x', max_len=True)\n"
+                "except TypeError:\n"
+                "    pass\n"
+                "else:\n"
+                "    raise AssertionError('expected TypeError for bool max_len')\n"
+                "print('FALLBACK_OK')\n"
+            ),
+        ],
+        cwd=tmp_path,
+        env=base_env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert iso_probe.returncode == 0, iso_probe.stderr
+    assert "ModuleNotFoundError" not in iso_probe.stderr
+    assert "FALLBACK_OK" in iso_probe.stdout
 
-    sc_hdr = san(_join("Authorization%3A%20Bearer%20", "[REDACTED] X-Ok: 1"))
-    assert "X-Ok: 1" in sc_hdr
-    assert san(sc_hdr) == sc_hdr
+    # 2. Copied install with .skill-everywhere pointing to source skill dir loads shared ade_diag_redact.
+    marked_skill = tmp_path / "workflows" / "ade-research-marked"
+    shutil.copytree(skill_src, marked_skill)
+    (marked_skill / ".skill-everywhere").write_text(f"source={skill_src}\n", encoding="utf-8")
+    marked_script = marked_skill / "scripts" / "research_check.py"
+    marked_probe = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            (
+                "import importlib.util; "
+                f"sp = importlib.util.spec_from_file_location('rc_mk', {str(marked_script)!r}); "
+                "m = importlib.util.module_from_spec(sp); sp.loader.exec_module(m); "
+                "assert m._shared_sanitize_diagnostic is not m._fallback_sanitize_diagnostic; "
+                "mac = '0' * 32; "
+                "assert mac not in m.sanitize_diagnostic('Private-' + 'MAC: ' + mac); "
+                "print('MARKER_SHARED_OK')"
+            ),
+        ],
+        cwd=tmp_path,
+        env=base_env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert marked_probe.returncode == 0, marked_probe.stderr
+    assert "MARKER_SHARED_OK" in marked_probe.stdout
 
-    cmd = _join("cu", "rl", " -u ")
-    usr = _join("ali", "ce", ":")
-    tc_cases = [
-        (_join(cmd, usr, sec, " ok"), _join(cmd, "[REDACTED] ok")),
-        (_join(cmd, usr, sec, ", ok"), _join(cmd, "[REDACTED], ok")),
-        (_join(cmd, usr, sec, "; ok"), _join(cmd, "[REDACTED]; ok")),
-        (_join(cmd, usr, sec, ". ok"), _join(cmd, "[REDACTED]. ok")),
-        (_join(cmd, usr, sec, ") ok"), _join(cmd, "[REDACTED]) ok")),
-        (_join(cmd, '"', usr, sec, '" ok'), _join(cmd, '"[REDACTED]" ok')),
-        (_join(cmd, "'", usr, sec, "' ok"), _join(cmd, "'[REDACTED]' ok")),
-    ]
-    for raw, expected in tc_cases:
-        out = san(raw)
-        assert sec not in out
-        assert out == expected, f"curl -u mismatch: {raw!r} -> {out!r} != {expected!r}"
-        assert san(out) == out, f"curl -u not idempotent: {out!r} -> {san(out)!r}"
-
-    preserved = [
-        "https://example.com/users/alice@example.com",
-        "GET /users/:id/profile",
-        "pkg/:id@v2",
-        "tool -url=https://example.com/p",
-        "https://[REDACTED]:8443/path",
-        "[REDACTED]@/internal/path",
-        "alice@example.org/docs",
-        "https://[REDACTED] https://other.example/p",
-        "cli --token=[REDACTED] ok",
-    ]
-    for raw in preserved:
-        assert san(raw) == raw, f"preservation mutated: {raw!r} -> {san(raw)!r}"
+    # 3. Copied install without .skill-everywhere resolves shared ade_diag_redact via ADE_ROOT.
+    env_skill = tmp_path / "workflows" / "ade-research-env"
+    shutil.copytree(skill_src, env_skill)
+    env_script = env_skill / "scripts" / "research_check.py"
+    ade_root_env = {**base_env, "ADE_ROOT": str(ROOT)}
+    env_probe = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            (
+                "import importlib.util; "
+                f"sp = importlib.util.spec_from_file_location('rc_env', {str(env_script)!r}); "
+                "m = importlib.util.module_from_spec(sp); sp.loader.exec_module(m); "
+                "assert m._shared_sanitize_diagnostic is not m._fallback_sanitize_diagnostic; "
+                "print('ADE_ROOT_SHARED_OK')"
+            ),
+        ],
+        cwd=tmp_path,
+        env=ade_root_env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert env_probe.returncode == 0, env_probe.stderr
+    assert "ADE_ROOT_SHARED_OK" in env_probe.stdout
 
 
 def test_file_io_symlinks_fifo_atomic_and_json_guards(tmp_path: Path) -> None:
@@ -523,7 +408,7 @@ def test_http_url_redirect_tls_and_bounded_read_guards() -> None:
         with pytest.raises(ValueError):
             mod._validate_http_url(u)
 
-    handler = mod._SafeRedirectHandler(max_redirects=2)
+    handler = mod._SafeRedirectHandler(max_redirects=5)
     req = urllib.request.Request(
         "https://origin.example/start",
         headers={
@@ -533,13 +418,13 @@ def test_http_url_redirect_tls_and_bounded_read_guards() -> None:
         },
     )
     # Refuse non-http(s) redirect.
-    with pytest.raises(urllib.error.URLError):
+    with pytest.raises(urllib.error.URLError, match="refused redirect"):
         handler.redirect_request(req, None, 302, "Found", {}, "file:///etc/hosts")
     # Refuse credentialed redirect.
-    with pytest.raises(urllib.error.URLError):
+    with pytest.raises(urllib.error.URLError, match="refused redirect"):
         handler.redirect_request(req, None, 302, "Found", {}, _join("https://", "u:p", "@other.example/x"))
     # Refuse HTTPS -> HTTP downgrade.
-    with pytest.raises(urllib.error.URLError):
+    with pytest.raises(urllib.error.URLError, match="downgrade"):
         handler.redirect_request(req, None, 302, "Found", {}, "http://origin.example/down")
     # Cross-origin redirect strips sensitive headers.
     handler2 = mod._SafeRedirectHandler(max_redirects=2)
@@ -551,8 +436,9 @@ def test_http_url_redirect_tls_and_bounded_read_guards() -> None:
     assert "x-safe" in low_keys
     # Exhausting max redirects raises HTTPError.
     handler2.redirect_request(new_req, None, 302, "Found", {}, "https://other.example/hop2")
-    with pytest.raises(urllib.error.HTTPError):
+    with pytest.raises(urllib.error.HTTPError) as redir_exc:
         handler2.redirect_request(new_req, None, 302, "Found", {}, "https://other.example/hop3")
+    redir_exc.value.close()
 
     # Bounded read against local loopback HTTP server.
     class _Handler(http.server.BaseHTTPRequestHandler):
