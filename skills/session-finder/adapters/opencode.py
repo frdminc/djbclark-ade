@@ -72,7 +72,7 @@ def _candidate_lib_dirs() -> list[str]:
                     first_line = lines[0].strip()
                     if first_line.startswith("source="):
                         src_raw = first_line[len("source="):].strip()
-                        if src_raw and "\x00" not in src_raw:
+                        if src_raw and "\x00" not in src_raw and Path(src_raw).is_absolute():
                             src_resolved = Path(src_raw).resolve()
                             if len(src_resolved.parents) > 1:
                                 dirs.append(str(src_resolved.parents[1] / "lib"))
@@ -183,7 +183,8 @@ def _fallback_sanitize_diagnostic(
     s = _FALLBACK_ESC_RE.sub("", s)
     s = _FALLBACK_LINE_SEP_RE.sub("\n", s)
     s = _FALLBACK_CTRL_RE.sub("", s)
-    s = re.sub(r"(?i)([a-z][a-z0-9+.-]*://)[^/\s@]+@", rf"\1{_REDACTED}@", s)
+    if "://" in s and "@" in s:
+        s = re.sub(r"(?i)(?<![a-z0-9+.-])([a-z][a-z0-9+.-]{0,15}://)[^/\s@]+@", rf"\1{_REDACTED}@", s)
     s = re.sub(r"(?<![A-Za-z0-9_])(?:gh[pousr]_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9_-]{16,})", _REDACTED, s)
     s = _redact_fallback_values(s, _FALLBACK_BEARER_HEAD_RE, single_line=single_line)
     s = _redact_fallback_values(s, _FALLBACK_KV_HEAD_RE, single_line=single_line)

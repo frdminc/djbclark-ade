@@ -462,7 +462,13 @@ def test_copied_skill_install_runs_standalone_and_with_skill_everywhere_marker(t
     assert "ModuleNotFoundError" not in iso_probe.stderr
     assert "FALLBACK_OK" in iso_probe.stdout
 
-    # 2. Relative .skill-everywhere marker falls back safely
+    # 2. Relative .skill-everywhere marker falls back safely (even if CWD has a sibling lib/ade_diag_redact.py)
+    decoy_lib = tmp_path / "djbclark-ade" / "lib"
+    decoy_lib.mkdir(parents=True)
+    (decoy_lib / "ade_diag_redact.py").write_text(
+        "def sanitize_diagnostic(value, **_kw): return 'DECOY'\n",
+        encoding="utf-8",
+    )
     rel_skill = tmp_path / "workflows" / "ade-session-finder-rel"
     shutil.copytree(ADAPTER_DIR, rel_skill)
     (rel_skill / ".skill-everywhere").write_text(
@@ -644,6 +650,10 @@ def test_fallback_sanitize_diagnostic_quoted_secrets_and_linear_time():
     for label, payload in (
         ("kv_unclosed_many", _join(_API_KEY_WORD, '="') * 2_000),
         ("bearer_unclosed_many", _join(_BEARER, ' "') * 2_000),
+        ("alpha_50k", "a" * 50_000),
+        ("url_long_host_50k", _join(_HTTPS, "a" * 50_000)),
+        ("url_no_at_50k", _join("a" * 25_000, "://", "b" * 25_000)),
+        ("url_at_far_50k", _join("a" * 25_000, "://", "b" * 25_000, "@h")),
     ):
         t0 = time.perf_counter()
         fb(payload, max_len=None, single_line=True)
