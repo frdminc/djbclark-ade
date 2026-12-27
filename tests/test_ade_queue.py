@@ -169,6 +169,14 @@ def _frag(repo, sec, name, text):
     ("5-x.md", "---\nid: 5\nstatus: open\ndeps: [carried]\n---\nb\n", "must be `<section>:<id>`"),
     ("5-x.md", "---\nid: 5\nstatus: open\ndeps: [slice:queue-split]\n---\nb\n", "must be `<section>:<id>`"),
     ("5-x.md", "---\nid: 5\nstatus: open\ndeps: [open:5]\n---\nb\n", "must be `<section>:<id>`"),
+    ("5-x.md", "---\nid: 5\nstatus: open\nshared: changelog.d/*\n---\nb\n", "shared: a list is written"),
+    ("5-x.md", "---\nid: 5\nstatus: open\nshared: [/etc/passwd]\n---\nb\n", "repo-relative"),
+    ("5-x.md", "---\nid: 5\nstatus: open\nshared: [a/../b]\n---\nb\n", "repo-relative"),
+    ("5-x.md", "---\nid: 5\nstatus: open\nshared: [\"\"]\n---\nb\n", "repo-relative"),
+    ("5-x.md", "---\nid: 5\nstatus: open\nkind:\n---\nb\n", "kind ''"),
+    ("5-x.md", "---\nid: 5\nstatus: open\nkind: Docs\n---\nb\n", "kind 'Docs'"),
+    ("5-x.md", "---\nid: 5\nstatus: open\nkind: 123\n---\nb\n", "kind '123'"),
+    ("5-x.md", "---\nid: 5\nstatus: open\nkind: a/b\n---\nb\n", "kind 'a/b'"),
 ])
 def test_validate_rejects(tmp_path, name, text, needle):
     repo = make_repo(tmp_path, {"carried": [("1", "**One**")]})
@@ -183,6 +191,31 @@ def test_validate_rejects(tmp_path, name, text, needle):
 def test_validate_accepts_dep_on_existing_item_and_a_slice_dep(tmp_path):
     repo = make_repo(tmp_path, {"carried": [("1", "**One**"), ("2", "**Two**", ["deps: [carried:1, slice:lead-a/queue-split]", "files: [bin/a.py, \"docs/x/**\"]"])]})
     assert run("validate", repo=repo).returncode == 0
+
+
+def test_validate_and_build_accept_optional_shared_and_kind(tmp_path):
+    repo = make_repo(
+        tmp_path,
+        {
+            "carried": [
+                ("1", "**Plain item**"),
+                ("2", "**Docs item**", ["kind: docs", "shared: [changelog.d/*] # additive"]),
+            ]
+        },
+    )
+    assert run("validate", repo=repo).returncode == 0
+    assert run("build", repo=repo).returncode == 0
+    assert run("build", "--check", repo=repo).returncode == 0
+    _, _, items = q.load(repo)
+    by_id = {it.id: it for it in items["carried"]}
+    assert by_id["1"].shared == []
+    assert by_id["1"].kind == ""
+    assert by_id["2"].shared == ["changelog.d/*"]
+    assert by_id["2"].kind == "docs"
+    # Existing positional Item(...) callers continue working with defaults.
+    legacy = q.Item("carried", "3", "open", [], [], "**Legacy**", "docs/queue.d/carried/3-legacy.md", 0)
+    assert legacy.shared == []
+    assert legacy.kind == ""
 
 
 def test_dep_on_a_deleted_item_stays_valid(tmp_path):

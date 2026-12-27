@@ -47,6 +47,11 @@ offline-only steps, verification checks, rollback copies, approval dialogs, secr
    with no new "go", and you say so in a `hermes-ping`; when `hold.auto_lift = false`, keep the hold until
    the operator explicitly releases it. Lifting the hold never replaces the separate approval required for
    each hook-declared mutating apply or rollback step. A condition that is not met keeps the hold; never treat "probably fine" as met.
+   Scope failure holds to the affected component or build so unrelated host updates continue.
+   Under the [2026-12-25 ruling](https://github.com/frdminc/djbclark-ade/issues/1935), never stop
+   `nixos-upgrade.timer` or create or re-place `/var/lib/hermes-migration/upgrade.hold` outside a live
+   rollback. Clear any temporary hold and restore the timer before leaving the rollback. Never repoint
+   the `hermes-held-staging` GC root during ordinary deploys.
 4. **Runbook review.** Every hook file, runbook or executor revision gets an independent read-only `adversary` review
    of the exact files, bound by their SHA-256 (a kit of loose files has no git head). A repair is a new
    revision and gets a new (delta) review: fixes reintroduce bugs. Quote the verdict and the hashes in the

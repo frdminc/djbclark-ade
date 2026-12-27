@@ -270,6 +270,18 @@ def begin_lead_create(
     }
 
 
+def release_lead_create(client: Any, repo: str, reservation: dict[str, Any]) -> None:
+    """Expire this reservation via its original CAS sequence, preserving epoch and lineage."""
+    record = reservation["record"]
+    # The wire schema requires a positive deadline. One millisecond after
+    # the Unix epoch is permanently expired and permits an immediate retry.
+    expired = {**record, "candidate": {**record["candidate"], "fence_deadline_ms": 1}}
+    try:
+        client.cas_lead(repo, reservation["seq"], expired)
+    except FleetLeadConflictError:
+        pass  # The reservation has already been superseded.
+
+
 def commit_lead_create(
     client: Any,
     repo: str,

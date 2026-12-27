@@ -4,6 +4,7 @@ on:
     branches: ['feat/nats-*', 'master']
     paths:
       - 'lib/ade-coord/**'
+      - 'lib/ade_diag_redact.py'
       - 'bin/**'
       - 'config/**'
       - 'bin/ade-coord*'
@@ -35,11 +36,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: lts/*
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.x'
       - name: Resolve portable runtime dependencies in CI
@@ -78,7 +79,7 @@ jobs:
         run: |
           python3 - <<'PYCODE'
           import hashlib, json, pathlib, subprocess, datetime
-          for required in ['bin/ade-coord', 'bin/ade_coord_flock_exec.py', 'bin/ade_coord_wake_once.py', 'plugins/ade-coord', 'lib/ade-coord/cli.js', 'lib/ade-coord/daemon.js', 'lib/ade-coord/registry.js', 'bin/ade_coord_resources.py', 'docs/nats-coordination.md', 'libexec/agent-bin/paseo', 'libexec/agent-bin/gh', 'claude/hooks/archived_send_gate.py', 'claude/hooks/adversary_marker_gate.py', 'libexec/git-hooks/pre-push']:
+          for required in ['bin/ade-coord', 'bin/ade_coord_flock_exec.py', 'bin/ade_coord_wake_once.py', 'plugins/ade-coord', 'lib/ade-coord/cli.js', 'lib/ade-coord/daemon.js', 'lib/ade-coord/registry.js', 'lib/ade_diag_redact.py', 'bin/ade_coord_resources.py', 'docs/nats-coordination.md', 'libexec/agent-bin/paseo', 'libexec/agent-bin/gh', 'claude/hooks/archived_send_gate.py', 'claude/hooks/adversary_marker_gate.py', 'libexec/git-hooks/pre-push']:
               assert pathlib.Path(required).exists(), 'adapters must be integrated before distributing runtime'
           data = {'schema': 1, 'source_head': subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(),
                   'created': datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -87,7 +88,7 @@ jobs:
                   'authority': 'distribution only; never ownership or enrollment evidence'}
           pathlib.Path('ade-runtime-build.json').write_text(json.dumps(data, sort_keys=True))
           PYCODE
-          tar --exclude='__pycache__' --exclude='*.pyc' -czf "$RUNNER_TEMP/ade-coord-runtime.tar.gz" bin config lib/ade-coord libexec/agent-bin libexec/git-hooks claude/hooks/archived_send_gate.py claude/hooks/adversary_marker_gate.py plugins/ade-coord docs/nats-coordination.md vendor/natscli ade-runtime-build.json
+          tar --exclude='__pycache__' --exclude='*.pyc' -czf "$RUNNER_TEMP/ade-coord-runtime.tar.gz" bin config lib/ade-coord lib/ade_diag_redact.py libexec/agent-bin libexec/git-hooks claude/hooks/archived_send_gate.py claude/hooks/adversary_marker_gate.py plugins/ade-coord docs/nats-coordination.md vendor/natscli ade-runtime-build.json
           python3 - <<'PYCODE'
           import hashlib, os, pathlib
           root = pathlib.Path(os.environ['RUNNER_TEMP'])
@@ -109,8 +110,8 @@ jobs:
           import os, pathlib, subprocess, sys
           root = pathlib.Path(os.environ['RUNNER_TEMP']) / 'ade-runtime-extracted'
           # Same sys.path the guards set for themselves, in an interpreter that never sees the checkout.
-          probe = ("import sys; sys.path.insert(0, 'bin'); sys.path.insert(0, 'claude/hooks'); "
-                   "import archived_send_gate, ade_send_guard, adversary_marker_gate, adversary_marker")
+          probe = ("import sys; sys.path.insert(0, 'bin'); sys.path.insert(0, 'claude/hooks'); sys.path.insert(0, 'lib'); "
+                   "import archived_send_gate, ade_send_guard, adversary_marker_gate, adversary_marker, ade_diag_redact")
           subprocess.run([sys.executable, '-I', '-c', probe], cwd=root, check=True)
           # Exercise ade-paseo-guard end to end: a fake `send` through a stub real paseo; the guard must not fail open.
           stub = root.parent / 'stub-bin'
@@ -141,7 +142,7 @@ jobs:
           assert subprocess.run(bad, capture_output=True).returncode == 1
           assert (destination / 'current').readlink() == before
           PYCODE
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: ade-coord-runtime
           path: |
@@ -152,17 +153,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: djbclark/site-djbclark
           ref: master
           path: deployment-source
-      - uses: cachix/install-nix-action@master
+      - uses: cachix/install-nix-action@6318fe6cd5deb648d66c8525c509e1bf68284989 # master
         with:
           extra_nix_config: |
             experimental-features = nix-command flakes
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: lts/*
       - name: Harden runner Node binary permissions (Ubuntu image ships /opt 0777)

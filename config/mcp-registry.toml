@@ -61,6 +61,25 @@ doc = "https://greptile.com/docs/mcp"
 notes = "Shared loopback proxy (site-public-djbclark/bin/greptile-mcp-proxy) exposing 18 Greptile MCP tools (8 PR/review + 10 zero-credit Pro read tools for repos, custom rules, KB, and analytics); GREPTILE_API_KEY stays in sudo-secretspec. Registered in claude, codex, agy (gemini), and cursor."
 
 [[server]]
+id = "macroscope"
+transport = "remote-http"
+url = "https://api.macroscope.com/mcp"
+owner = "remote:macroscope"
+state = "external-app"
+auth = { kind = "bearer", keys = ["Authorization", "MACROSCOPE_API_KEY"], store = "sudo-secretspec" }
+capabilities = ["code-review", "review-stats", "billing", "repo-settings", "macroscope"]
+expected = { claude = "on-demand", codex = "on-demand", hermes = "on-demand" }
+instead = "REST API with `sudo-secretspec run -- python3` (docs/macroscope-spend.md section Setup); MCP is on demand only"
+footprint_label = "0"
+doc = "skills/macroscope-review/SKILL.md"
+notes = "Remote Macroscope MCP (workspace GITHUB_USER/131936). The server has 60 tools (~95k tokens of definitions, including purchase_billing_credits and admin writes), so it is wired on demand only (2026-12-21, operator: wire everywhere, not resource-hungry): Codex (bigmac, mac, vps-hub) `[mcp_servers.macroscope]` enabled=false with a 14-tool read-only enabled_tools allowlist; Pi and Hermes (`enabled: false`; Hermes also tools.include) on bigmac/vps-hub; Claude Code via `claude --mcp-config ~/.config/macroscope/claude-mcp.json` (not in user scope; no per-tool filter, so deny the purchase and admin tools). Auth: header helper through sudo-secretspec (Codex/Claude/Pi), `${MACROSCOPE_API_KEY}` in Hermes .env (bezalel precedent). Cursor skipped: mcp.json has no disabled flag."
+
+[server.measured]
+footprint_mb = 0
+measured_at = "2026-12-21"
+usage_30d = { claude_calls = 0, claude_sessions = 0, codex_calls = 0, codex_sessions = 0 }
+
+[[server]]
 id = "graft"
 transport = "stdio"
 command = "graft"
@@ -215,8 +234,8 @@ id = "hermes"
 transport = "local-http"
 url = "http://127.0.0.1:18790/mcp"
 # Keep in parity with config/ade.toml [lead_launch].hosts (pinned by tests/test_mcp_registry.py).
-hosts = ["bigmac"]
-owner = "launchd:com.djbclark.hermes-mcp-bridge"
+hosts = ["vps-hub"]
+owner = "systemd:hermes-mcp-bridge.service"
 state = "shared-safe"
 auth = { kind = "none", keys = [], store = "none" }
 remote_auth = { kind = "bearer", keys = ["Authorization", "HERMES_MCP_TOKEN"], store = "sudo-secretspec" }
@@ -224,7 +243,7 @@ capabilities = ["messaging", "telegram", "discord", "approvals"]
 expected = { codex = "user" }
 footprint_label = "shared"
 doc = "docs/mcp-servers.md#hermes-added-2026-08-23"
-notes = "Shared loopback bridge to Hermes messaging gateway and approval queue on the Hermes host (bigmac only); non-Hermes hosts omit it or connect over the site's Tailscale Funnel HTTPS route with HERMES_MCP_TOKEN from sudo-secretspec."
+notes = "Shared loopback bridge to Hermes messaging gateway and approval queue on the Hermes host (vps-hub since 2026-12-19, a NixOS system service running as the operator's user; bigmac before); non-Hermes hosts omit it or connect over the site's Tailscale Funnel HTTPS route (https://<vps-hub-funnel-host>:8443/hermes-mcp/mcp) with HERMES_MCP_TOKEN from sudo-secretspec."
 
 [server.measured]
 measured_at = "2026-11-21"
@@ -537,7 +556,7 @@ owner = "remote:www.superlogical.com"
 state = "shared-safe"
 auth = { kind = "oauth", keys = [], store = "client-oauth" }
 capabilities = ["rex-docs", "rex-changelog", "rex-discord-threads"]
-expected = {}
+expected = { claude = "user", codex = "user", pi = "user" }
 footprint_label = "0"
 doc = "https://www.superlogical.com/rex/docs/community/community-mcp"
-notes = "Official Superlogical read-only community MCP (Rex docs, changelog, Discord threads). Blocked until djbclark joins the Rex Discord (invite requested 2026-12-05 via the docs form). Defined in Pi's ~/.pi/agent/mcp.json since 2026-12-05 but not signed in (`pi mcp login superlogical`), so not yet usable in any client; no expected state yet (add a Pi one once sign-in works). Added 2026-12-05."
+notes = "Official Superlogical read-only community MCP (Rex docs, changelog, Discord threads). Signed in via client OAuth across Claude Code, Codex, and Pi on bigmac, mac, and vps-hub (2026-12-25; verified 2026-12-26). Not wired in Cursor or Hermes. Added 2026-12-05."

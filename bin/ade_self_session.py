@@ -649,13 +649,24 @@ def advise_window_middle(record, repo=None, row=None):
         return None
     if text.casefold() == 'lead (self-handoff successor)':
         return None
-    if LEAD_WINDOW.fullmatch(text) or LEGACY_LEAD_WINDOW.fullmatch(text) or WS_BARE_LEAD_RE.fullmatch(text):
-        return None
     if repo is not None and text.casefold() in (repo.casefold(), f'lead {repo}'.casefold(), f'main {repo}'.casefold()):
         return None
     labels = identity.get('labels')
     role = labels.get('ade.role') if isinstance(labels, dict) else None
     if isinstance(role, str) and role and text.casefold() == f'lead {role}'.casefold():
+        return None
+    if identity.get('lead_tab_prefix') and text.startswith('LEAD '):
+        text = text[5:]
+        topic = text.casefold()
+        repo_key = repo.casefold() if repo else None
+        if topic == '-' or (repo_key and (
+            topic in (repo_key, f'main {repo_key}')
+            or (topic.startswith(f'{repo_key} (') and topic.endswith(')'))
+        )):
+            return None
+        if isinstance(role, str) and role and text.casefold() == role.casefold():
+            return None
+    if LEAD_WINDOW.fullmatch(text) or LEGACY_LEAD_WINDOW.fullmatch(text) or WS_BARE_LEAD_RE.fullmatch(text):
         return None
     if repo is not None:
         repo_budget = len(repo)
@@ -1563,7 +1574,7 @@ class Service:
 
     def hermes_host_check(self, target_host=None):
         """Refuse (SessionError) a Hermes successor unless its host is in `[lead_launch].hosts` (operator ruling 2026-12-13:
-        bigmac only). `target_host` is a remote daemon's host; None uses this machine's OS hostname.
+        one host only, vps-hub since 2026-12-19). `target_host` is a remote daemon's host; None uses this machine's OS hostname.
         An undeterminable host or a missing `hosts` list is refused (fail closed)."""
         lead_of = _load_sibling('ade_lead_of')
         host = target_host
@@ -1581,7 +1592,7 @@ class Service:
         plan = self._mode_plan(source, requested, target_provider=target_provider, target_model=target_model,
                                explicit_pi_model=explicit_pi_model, hermes_rollback=hermes_rollback)
         if is_hermes_provider(source['Provider'] if target_provider is None else target_provider):
-            # Operator ruling 2026-12-13: Hermes runs on bigmac ONLY (a hermes/* agent on mac breaks bigmac Telegram), so a
+            # Operator ruling 2026-12-13: Hermes runs on ONE host only (a hermes/* agent elsewhere breaks Telegram), so a
             # Hermes successor plan is refused before any creation unless this machine is a `[lead_launch].hosts` host.
             self.hermes_host_check()
         return plan
@@ -2297,7 +2308,7 @@ class Service:
                         raise SessionError('existing transaction has a different scope attestation; no create replayed')
                 prior = existing.get('identity') if isinstance(existing.get('identity'), dict) else None
                 if prior is not None and (
-                        (explicit_title is not None and prior.get('title') != explicit_title)
+                        (explicit_title is not None and prior.get('requested_title', prior.get('title')) != explicit_title)
                         or (explicit_role is not None and (prior['labels'] if isinstance(prior.get('labels'), dict) else {}).get('ade.role') != explicit_role)):
                     raise SessionError('existing transaction has a different requested title or role; no create replayed')
                 if explicit_worktrees is not None:
@@ -2687,7 +2698,20 @@ class Service:
                 if isinstance(inherited, str) and inherited not in NO_INHERITED_THINKING:
                     with contextlib.suppress(SessionError):
                         thinking = thinking_ident(inherited)
-            identity = self.plan_identity(source, predecessor, explicit_title, explicit_role, retry_title=retry_title)
+            names = _load_sibling('ade_ws_names')
+            tab_labels = {'ade.box': 'LEAD', **src_labels}
+            tab_lead = project_lead and names.is_lead_tab(tab_labels, parent=source.get('ParentAgentId'))
+            if not project_lead and not src_labels.get('ade.box') and names.is_lead_tab(
+                tab_labels, parent=source.get('ParentAgentId')
+            ):
+                lead_of = _load_sibling('ade_lead_of')
+                repo_hint = repo or lead_of.infer_repo_from_agent(source, allow_title_fallback=False)
+                recorded = lead_of.read_repo_lead(repo_hint, state_dir=self.state, home=self.home, env=self.env) if repo_hint else None
+                tab_lead = bool(recorded and recorded.get('lead') == predecessor)
+                if tab_lead:
+                    repo = repo_hint
+            identity = self.plan_identity(source, predecessor, explicit_title, explicit_role,
+                                          retry_title=retry_title, tab_lead=tab_lead, repo=repo)
             if project_lead:
                 identity['project_lead'] = True
             if isinstance(identity.get('labels'), dict):
@@ -2748,7 +2772,7 @@ class Service:
                     )
                     hermes_refusal = None
                     if is_remote and lead_of_mod.is_hermes_provider(launch_source['Provider']):
-                        try:  # a Hermes successor moves only to a Hermes host (operator ruling 2026-12-13: bigmac only)
+                        try:  # a Hermes successor moves only to a Hermes host (operator ruling 2026-12-13: one host only)
                             self.hermes_host_check(t_host or '')
                         except SessionError as exc:
                             hermes_refusal = str(exc)
@@ -3332,7 +3356,8 @@ class Service:
             pass
         return False
 
-    def plan_identity(self, source, predecessor, requested_title=None, requested_role=None, *, retry_title=None):
+    def plan_identity(self, source, predecessor, requested_title=None, requested_role=None, *,
+                      retry_title=None, tab_lead=False, repo=None):
         """Title and labels the successor takes over, with where each came from (recorded, never secret).
 
         Title: --title, else the predecessor's live name, else the failed attempt's recorded title on a
@@ -3387,8 +3412,20 @@ class Service:
             (usable_title(prior.get('title')), 'chain-record'),
             (derived, 'derived'),
         ) if t)
-        return {'title': title_ident(title), 'title_source': title_source, 'role_source': role_source,
-                'labels': labels, 'checks': {'create': 'requested'}}
+        identity = {'title': title_ident(title), 'title_source': title_source, 'role_source': role_source,
+                    'labels': labels, 'checks': {'create': 'requested'}}
+        names = _load_sibling('ade_ws_names')
+        source_labels = self._merged_labels(predecessor, source)
+        if ((tab_lead or names.is_lead_tab(source_labels, parent=source.get('ParentAgentId')))
+                and not names.is_watcher_role(source_labels.get('ade.role'))
+                and not names.is_watcher_role(labels.get('ade.role'))
+                and not names.is_watch_tab(title)):
+            original = None if title_source == 'derived' else title
+            identity['title'] = names.lead_tab_name(original, repo=repo or source_labels.get('ade.repo'))
+            identity['lead_tab_prefix'] = True
+            if requested_title is not None:
+                identity['requested_title'] = requested_title
+        return identity
 
     def reassert_identity(self, record, stage):
         """Re-apply the recorded title and labels when the successor lost them; a failure is recorded, not fatal.
@@ -4841,15 +4878,24 @@ class Service:
         except SessionError:
             return
         predecessor, successor = record['predecessor'], record['successor']
-        new = handing_off_title(title)
         op = 'agent inspect'
         try:
             row = self.inspect(predecessor)
             if row.get('Archived') is True:
                 return
             name = usable_title(row.get('Name'))
-            if name is None or (name != title and name != new):
+            if name is None:
                 return
+            original_name = name.removeprefix(HANDING_OFF_PREFIX)
+            names = _load_sibling('ade_ws_names')
+            if name == handing_off_title(title):
+                original_name = title
+            elif original_name != title and not (
+                identity.get('lead_tab_prefix')
+                and names.lead_tab_name(original_name, repo=record.get('repo')) == title
+            ):
+                return
+            new = handing_off_title(original_name)
             op = 'agent update'
             self.native('agent', 'update', predecessor, '--name=' + new,
                         '--label', f'{HANDED_OFF_TO_LABEL}={successor}')
@@ -4860,7 +4906,7 @@ class Service:
                     'state': 'failed',
                     'reason': 'predecessor-archived',
                     'name': new,
-                    'original_name': title,
+                    'original_name': original_name,
                     'successor': successor,
                 }
             elif after.get('Name') != new:
@@ -4868,14 +4914,14 @@ class Service:
                     'state': 'failed',
                     'reason': 'name-readback-mismatch',
                     'name': new,
-                    'original_name': title,
+                    'original_name': original_name,
                     'successor': successor,
                 }
             else:
                 record['pre_archive_rename'] = {
                     'state': 'ok',
                     'name': new,
-                    'original_name': title,
+                    'original_name': original_name,
                     'successor': successor,
                 }
                 self.progress(f'predecessor {predecessor} marked {new!r} while handing off to {successor}')
@@ -6088,8 +6134,11 @@ class Service:
 
         # Pi's native probe verifies identity and counts messages after the last usage record.
         # The fleet readout can include an estimated cwd/time match or only the last recorded usage.
-        is_pi = str(current_provider or '').partition('/')[0].lower() == 'pi'
-        if context_pct is None and context_tokens is None and actor_id and not is_pi:
+        pi_provider = str(current_provider or '').partition('/')[0].lower() == 'pi'
+        pi_route = str(current_model or '').strip()
+        # Pi-hosted Cursor/Grok routes still need context-watch when native tree measurement is wrong.
+        skip_context_watch = pi_provider and not pi_route.startswith('cursor/')
+        if context_pct is None and context_tokens is None and actor_id and not skip_context_watch:
             cw_script = _resolve_sibling('context-watch')
             if Path(cw_script).exists():
                 with contextlib.suppress(OSError, subprocess.TimeoutExpired, ValueError, TypeError):
@@ -6117,6 +6166,20 @@ class Service:
             context_tokens = probed_tokens
             if context_ceiling is None:
                 context_ceiling = probed_ceiling
+
+        pi_compaction_count = 0
+        pi_tokens_before = None
+        if pi_provider and actor_id:
+            with contextlib.suppress(Exception):
+                pi_sample = ade_lifecycle.pi_context_sample(
+                    {'id': actor_id, 'provider': f"pi/{current_model or ''}", 'cwd': cwd_eff},
+                    self.home,
+                )
+                pi_compaction_count = int(pi_sample.get('compaction_count') or 0)
+                before = pi_sample.get('tokens_before')
+                pi_tokens_before = before if isinstance(before, int) else None
+                if context_ceiling is None and isinstance(pi_sample.get('ceiling'), int):
+                    context_ceiling = pi_sample['ceiling']
 
         # Active claims count (fail-closed toward blocking `finish_archive` if claims state is unreadable).
         claims_unreadable = False
@@ -6147,6 +6210,8 @@ class Service:
                 context_pct=context_pct,
                 context_tokens=context_tokens,
                 context_ceiling=context_ceiling,
+                pi_compaction_count=pi_compaction_count,
+                pi_tokens_before=pi_tokens_before,
                 headroom_tokens=headroom_tokens,
                 growth_tokens=growth_tokens,
                 fresh_successor=fresh_successor,

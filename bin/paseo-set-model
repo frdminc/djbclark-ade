@@ -33,7 +33,8 @@ Options:
   --paseo-bin PATH   Resolve `@getpaseo/cli/dist` relative to this `paseo` executable.
 
 Exit codes: 0 ok, 1 other error, 2 usage, 3 no such agent, 4 the re-fetch shows another model
-(or the feature did not take), 69 Paseo runtime helper or `@getpaseo/cli` dist unavailable (EX_UNAVAILABLE).
+(or the feature did not take), 8 set was attempted and may have mutated the agent but verification
+failed (unresolved; inspect before retrying), 69 Paseo runtime helper or `@getpaseo/cli` dist unavailable (EX_UNAVAILABLE).
 
 The work runs in Paseo's Electron node (for `.asar` bundles) or `node` (for unpacked installs)
 through bin/paseo-set-model.mjs (argv list, no shell). Venice.ai targets (`venice*`, `pi/venice*/*`)

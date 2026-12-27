@@ -5,6 +5,8 @@ on:
   pull_request:
     paths: ['bin/ade_coord*.py', 'tests/test_ade_coord*.py', '.github/workflows/nats-integration.yml']
   workflow_dispatch:
+permissions:
+  contents: read
 concurrency:
   group: nats-integration-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || (github.event_name == 'push' && github.ref || format('dispatch-{0}', github.run_id)) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref != format('refs/heads/{0}', github.event.repository.default_branch)) }}
@@ -13,8 +15,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.x'
       - run: python -m unittest discover -s tests -p 'test_ade_coord*.py' -v
