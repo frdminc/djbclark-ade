@@ -7607,3 +7607,29 @@ def test_handoff_prefixes_legacy_recorded_repo_lead(setup):
     native.rows[PRED].update(Name="lead Queue reliability", Labels={"ade.repo": "demo"})
     record = service.handoff(checkpoint, quiesced=True)
     assert record["identity"]["title"] == "LEAD Queue reliability"
+
+
+def test_prefixed_handoff_marks_legacy_title_and_restores_it_on_rollback(setup):
+    service, native, checkpoint = setup
+    native.rows[PRED].update(Name="Queue reliability", Labels={"ade.box": "LEAD", "ade.repo": "demo"})
+    record = service.handoff(checkpoint, quiesced=True)
+    assert record["identity"]["title"] == "LEAD Queue reliability"
+    assert native.rows[PRED]["Name"] == "HANDING OFF Queue reliability"
+    assert f"ade.handed_off_to={SUCC}" in native.updates[-1]
+    service.mark_predecessor_handing_off(record, Path(record["record"]))
+    assert record["pre_archive_rename"]["original_name"] == "Queue reliability"
+    service.restore_predecessor_from_handing_off(record)
+    assert native.rows[PRED]["Name"] == "Queue reliability"
+
+
+@pytest.mark.parametrize(("title", "expected"), [
+    ("LEAD Queue", "Queue"),
+    ("LEAD demo", None),
+    ("LEAD demo (topic)", None),
+    ("LEAD MAIN demo", None),
+    ("LEAD reviewer", None),
+    ("LEAD -", None),
+])
+def test_prefixed_window_advice_keeps_one_word_topics(title, expected):
+    identity = {"title": title, "lead_tab_prefix": True, "labels": {"ade.role": "reviewer"}}
+    assert ss.advise_window_middle({"identity": identity}, repo="demo") == expected

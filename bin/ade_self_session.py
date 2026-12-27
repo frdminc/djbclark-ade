@@ -649,8 +649,6 @@ def advise_window_middle(record, repo=None, row=None):
         return None
     if text.casefold() == 'lead (self-handoff successor)':
         return None
-    if LEAD_WINDOW.fullmatch(text) or LEGACY_LEAD_WINDOW.fullmatch(text) or WS_BARE_LEAD_RE.fullmatch(text):
-        return None
     if repo is not None and text.casefold() in (repo.casefold(), f'lead {repo}'.casefold(), f'main {repo}'.casefold()):
         return None
     labels = identity.get('labels')
@@ -658,7 +656,14 @@ def advise_window_middle(record, repo=None, row=None):
     if isinstance(role, str) and role and text.casefold() == f'lead {role}'.casefold():
         return None
     if identity.get('lead_tab_prefix') and text.startswith('LEAD '):
-        text = text[5:].strip()
+        text = text[5:]
+        if text == '-' or (repo and (text.casefold() == repo.casefold()
+                                   or text.casefold().startswith(f'{repo.casefold()} (') and text.endswith(')'))):
+            return None
+        if isinstance(role, str) and role and text.casefold() == role.casefold():
+            return None
+    if LEAD_WINDOW.fullmatch(text) or LEGACY_LEAD_WINDOW.fullmatch(text) or WS_BARE_LEAD_RE.fullmatch(text):
+        return None
     if repo is not None:
         repo_budget = len(repo)
     else:
@@ -4869,15 +4874,24 @@ class Service:
         except SessionError:
             return
         predecessor, successor = record['predecessor'], record['successor']
-        new = handing_off_title(title)
         op = 'agent inspect'
         try:
             row = self.inspect(predecessor)
             if row.get('Archived') is True:
                 return
             name = usable_title(row.get('Name'))
-            if name is None or (name != title and name != new):
+            if name is None:
                 return
+            original_name = name.removeprefix(HANDING_OFF_PREFIX)
+            names = _load_sibling('ade_ws_names')
+            if name == handing_off_title(title):
+                original_name = title
+            elif original_name != title and not (
+                identity.get('lead_tab_prefix')
+                and names.lead_tab_name(original_name, repo=record.get('repo')) == title
+            ):
+                return
+            new = handing_off_title(original_name)
             op = 'agent update'
             self.native('agent', 'update', predecessor, '--name=' + new,
                         '--label', f'{HANDED_OFF_TO_LABEL}={successor}')
@@ -4888,7 +4902,7 @@ class Service:
                     'state': 'failed',
                     'reason': 'predecessor-archived',
                     'name': new,
-                    'original_name': title,
+                    'original_name': original_name,
                     'successor': successor,
                 }
             elif after.get('Name') != new:
@@ -4896,14 +4910,14 @@ class Service:
                     'state': 'failed',
                     'reason': 'name-readback-mismatch',
                     'name': new,
-                    'original_name': title,
+                    'original_name': original_name,
                     'successor': successor,
                 }
             else:
                 record['pre_archive_rename'] = {
                     'state': 'ok',
                     'name': new,
-                    'original_name': title,
+                    'original_name': original_name,
                     'successor': successor,
                 }
                 self.progress(f'predecessor {predecessor} marked {new!r} while handing off to {successor}')

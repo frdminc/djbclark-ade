@@ -79,6 +79,7 @@ def lead_tab_name(title: str | None = None, *, repo: str | None = None) -> str:
     """Prefix a lead's display title while retaining its topic within NAME_LIMIT."""
     text = title if isinstance(title, str) else ""
     if (has_lead_prefix(text) and text.isprintable() and len(text) <= NAME_LIMIT
+            and text == text.strip() and "  " not in text and text != "LEAD -"
             and not re.match(r"^LEAD +lead(?: |$)", text, re.I)):
         return text
     text = " ".join("".join(c if c.isprintable() else " " for c in text).split())

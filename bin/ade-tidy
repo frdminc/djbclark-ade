@@ -1384,7 +1384,11 @@ def plan(opts, lead: str, repo: str, roots: list[str]) -> dict:
         title = r["tabTitle"]
         if names.is_watch_tab(title):
             continue
-        target = names.lead_tab_name(title, repo=repo)
+        tab_repo = r["tabLabels"].get("ade.repo")
+        tab_repo = tab_repo.strip() if isinstance(tab_repo, str) else ""
+        if not names.REPO_RE.fullmatch(tab_repo) or tab_repo.casefold() == "lead":
+            tab_repo = repo
+        target = names.lead_tab_name(title, repo=tab_repo)
         if title != target:
             p["tab_renames"].append({"agent": r["id"], "from": title, "to": target})
     if not permits_ok:
@@ -1718,6 +1722,8 @@ def apply(p: dict, lead: str, repo: str, opts=None) -> list[dict]:
 
     def do_rename_tab(r):
         aid = r["agent"]
+        if not valid_id(aid):
+            return rec("rename-tab", clean(aid, 60), False, "malformed id: skipped")
         cur = next((a for a in live_agents() if a["id"] == aid), None)
         state = state_file(aid) or {}
         names = names_mod()

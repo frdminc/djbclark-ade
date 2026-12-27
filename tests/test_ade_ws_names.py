@@ -237,6 +237,10 @@ def test_window_registry_rejects_malformed_authority_symlinks_and_fifos(tmp_path
     ("LEAD repo (queue reliability)", "LEAD repo (queue reliability)"),
     ("LEAD lead repo", "LEAD repo"),
     ("Leadership", "LEAD Leadership"),
+    ("LEAD   ", "LEAD repo"),
+    ("LEAD -", "LEAD repo"),
+    ("LEAD  Queue", "LEAD Queue"),
+    ("LEAD Queue ", "LEAD Queue"),
 ])
 def test_lead_tab_name_preserves_topic_with_one_prefix(title, expected):
     got = wsn.lead_tab_name(title, repo="repo")

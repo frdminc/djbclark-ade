@@ -1971,3 +1971,10 @@ def test_tidy_backfills_only_structured_lead_tab(env):
     assert applied.returncode == 0, applied.stderr
     updates = [call for call in env.calls() if call[:2] == ["agent", "update"]]
     assert updates == [["agent", "update", LEAD, "--name=LEAD Queue reliability", "--force-user-title"]]
+
+
+@pytest.mark.parametrize(("label", "expected"), [("tab-repo", "LEAD tab-repo"), ("lead", "LEAD myrepo"),
+                                                 ("invalid repo", "LEAD myrepo")])
+def test_tidy_prefers_tab_repo_for_placeholder(env, label, expected):
+    env.agent(LEAD, W_MAIN, "-", labels={"ade.box": "LEAD", "ade.repo": label})
+    assert env.plan()["tab_renames"] == [{"agent": LEAD, "from": "-", "to": expected}]

@@ -15,6 +15,7 @@ import {
   resolvePluginRoot,
   runDecision,
   validName,
+  validLeadTabName,
 } from "./name-lib.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -552,10 +553,83 @@ test("prefixes a structured successor tab in an already-settled workspace", asyn
       lead.title = title;
     },
   });
-  const deps = { pluginRoot: PLUGIN_ROOT, settled: new Set([WID]) };
+  const deps = baseDeps({ settled: new Set([WID]) });
   const event = hookAgent(lead);
-  await handleAgentEvent(event, d, deps);
-  await handleAgentEvent(event, d, deps);
+  assert.equal((await handleAgentEvent(event, d, deps)).outcome, "renamed-tab");
+  assert.equal((await handleAgentEvent(event, d, deps)).outcome, "skip");
   assert.deepEqual(updates, ["LEAD Queue reliability"]);
   assert.deepEqual(d.state.calls, []);
+});
+
+
+test("rejects malformed or unsafe lead titles", () => {
+  for (const bad of [null, "lead repo", "LEADER", "LEAD\nrepo", "LEAD\trepo", "LEAD repo ",
+    "LEAD \u202Erepo", "LEAD \u0000repo", "LEAD \uD800", "LEAD \uE000", "LEAD " + "x".repeat(96)]) {
+    assert.equal(validLeadTabName(bad), false);
+  }
+  assert.equal(validLeadTabName("LEAD Queue"), true);
+});
+
+test("CLI fallback uses the injected environment and verifies the daemon before updating", async () => {
+  for (const [id, serverId, expected, count] of [
+    [LEAD, "matching", "renamed-tab", 2],
+    [LEAD, "different", "tab-rename-error", 1],
+    [LEAD, undefined, "tab-rename-error", 0],
+    ["--host=elsewhere", "matching", "tab-rename-error", 0],
+    ["not-a-uuid", "matching", "tab-rename-error", 0],
+  ]) {
+    const a = agentRec({ cwd: gitDir.repo, title: "Queue", labels: { "ade.box": "LEAD" } });
+    const d = fakeDaemon({ agents: [a] });
+    const calls = [];
+    const env = { PATH: "/isolated/bin" };
+    const ref = d.paseo.agents.ref;
+    d.paseo.agents.ref = (agentId) => ({ ...ref(agentId), id, address: serverId && { serverId } });
+    const exec = async (command, args, options) => {
+      assert.equal(command, "paseo");
+      assert.equal(options.env, env);
+      calls.push(args);
+      return { stdout: JSON.stringify({ serverId: "matching" }) };
+    };
+    const deps = baseDeps({ env, exec, settled: new Set([WID]) });
+    assert.equal((await handleAgentEvent(hookAgent(a), d, deps)).outcome, expected);
+    assert.deepEqual(calls, [
+      ["status", "--json"],
+      ["agent", "update", "--name=LEAD Queue", "--force-user-title", "--", LEAD],
+    ].slice(0, count));
+  }
+});
+
+test("settled lead tabs avoid unnecessary decisions and report planned repairs", async () => {
+  const cases = [
+    [{ title: "LEAD Queue" }, "skip"],
+    [{ title: "Review", parentAgentId: "parent" }, "skip"],
+    ...["ade.lead", "slice", "paseo.parent-agent-id", "ade.handed_off_to", "ade.internal", "baton-writer",
+      "ade.retired"].map((key) => [{ title: "Review", labels: { "ade.box": "LEAD", [key]: "1" } }, "skip"]),
+    [{ title: "WATCH all", labels: { "ade.box": "LEAD", "ade.role": "watcher" } }, "skip"],
+    [{ title: "LEAD lead Queue" }, "would-rename-tab"],
+    [{ title: "LEAD -" }, "would-rename-tab"],
+  ];
+  for (const [fields, outcome] of cases) {
+    const a = agentRec({ cwd: gitDir.repo, labels: { "ade.box": "LEAD" }, ...fields });
+    const d = fakeDaemon({ agents: [a] });
+    const deps = baseDeps({
+      env: { ADE_WINDOW_NAME_DRY_RUN: "1" }, settled: new Set([WID]),
+      run: async () => {
+        assert.notEqual(outcome, "skip");
+        return { action: "rename-tab", name: "LEAD Queue" };
+      },
+    });
+    assert.equal((await handleAgentEvent(hookAgent(a), d, deps)).outcome, outcome);
+  }
+});
+
+test("invalid tab decisions do not reach the CLI", async () => {
+  const a = agentRec({ cwd: gitDir.repo, title: "Queue", labels: { "ade.box": "LEAD" } });
+  const d = fakeDaemon({ agents: [a] });
+  const deps = baseDeps({
+    settled: new Set([WID]),
+    run: async () => ({ action: "rename-tab", name: "LEAD \u202EQueue" }),
+    exec: async () => assert.fail("CLI should not run"),
+  });
+  assert.equal((await handleAgentEvent(hookAgent(a), d, deps)).outcome, "error");
 });
