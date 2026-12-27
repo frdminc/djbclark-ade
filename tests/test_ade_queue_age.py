@@ -1111,147 +1111,49 @@ def _join(*parts: str) -> str:
     return "".join(parts)
 
 
-_HARDENING_SECRET_PROBES = [
-    ("core_sk", _join("sk", "-", "abc", "def123", "456789"), _join("abc", "def123")),
-    ("core_sk_ant", _join("sk", "-ant-", "api", "03-", "XYZ123", "abcDEF456"), _join("XYZ123", "abcDEF456")),
-    ("core_ghp", _join("ghp", "_", "A1b2C3d4", "E5f6G7h8"), "A1b2C3d4"),
-    ("core_gh_pat", _join("github", "_pat_", "11AA", "BB22_cc33"), "BB22_cc33"),
-    ("core_xoxb", _join("xoxb", "-", "123456", "-", "abcdef12"), "abcdef12"),
-    ("core_xapp", _join("xapp", "-", "1-A0123-", "987654321-abcdef"), "987654321"),
-    ("core_akia", _join("AKIA", "1234", "ABCD5678", "EFGH"), "ABCD5678"),
-    ("core_aiza", _join("AIza", "SyA1b2", "C3d4E5f6G7", "h8I9j0K1"), "C3d4E5f6G7"),
-    ("core_ya29", _join("ya29", ".", "a0AfH6SM", "B1c2D3e4F5g6"), "a0AfH6SM"),
-    ("core_hf", _join("hf", "_", "AbCdEfGh", "IjKlMnOpQrSt"), "IjKlMnOpQrSt"),
-    ("core_glpat", _join("glpat", "-", "AbCdEfGh", "1234567890"), "1234567890"),
-    ("core_npm", _join("npm", "_", "12345678", "90abcdef", "12345678"), "90abcdef"),
-    ("core_pypi", _join("pypi", "-", "AgEIcHlwaS", "5vcmcC", "1234567890ab"), "AgEIcHlwaS"),
-    ("core_tskey", _join("tskey", "-", "auth-", "k12345", "CNTRL-abcDEF12"), "CNTRL-abcDEF12"),
-    ("core_sg", _join("SG", ".", "abcdefghijklmnop", ".", "1234567890abcdef"), "abcdefghijklmnop"),
-    ("core_stripe", _join("sk", "_live_", "51AbCdEf", "12345678"), "51AbCdEf"),
-    ("core_whsec", _join("whsec", "_", "AbCdEfGh", "1234567890"), "AbCdEfGh"),
-    ("core_age", _join("AGE-SECRET-KEY-", "1", "QPZRY9X8GF", "2TVDW0S3JN", "54KHCE6MUA"), "QPZRY9X8GF"),
-    ("core_jwt", _join("ey", "JhbGciOiJIUzI1NiJ9", ".", "ey", "JzdWIiOiIxMjM0NTY3ODkw", ".", "s1gN4tUr3"), "JzdWIiOiIxMjM0NTY3ODkw"),
-    ("core_pem_full", _join("-----BEGIN ", "OPENSSH PRIVATE KEY-----\n", "b3BlbnNzaC1rZXktdjEAAAA", "\n-----END ", "OPENSSH PRIVATE KEY-----"), "b3BlbnNzaC"),
-    ("core_pem_trunc", _join("-----BEGIN ", "RSA PRIVATE KEY-----\n", "MIIEpAIBAAKCAQEAxyz123\n", "next=ok"), "MIIEpAIBAAKCAQEAxyz123"),
-    ("core_hex32", _join("deadbeef", "01234567", "89abcdef", "cafebabe"), "cafebabe"),
-    ("webhook_slack", _join("https://hooks.slack.com/", "services/", "T00/B00/XX11YY22ZZ"), "XX11YY22ZZ"),
-    ("webhook_discord", _join("https://discord.com/api/webhooks/", "1234567890/", "abcDEF_123456"), "abcDEF_123456"),
-    ("webhook_office", _join("https://contoso.webhook.office.com/", "webhookb2/secret-path-123"), "secret-path-123"),
-    ("webhook_azure", _join("https://prod-01.westus.logic.azure.com/", "workflows/abc/sig=xyz123"), "xyz123"),
-    ("webhook_zapier", _join("https://hooks.zapier.com/hooks/catch/", "123/abcxyz/"), "abcxyz"),
-    ("webhook_ifttt", _join("https://maker.ifttt.com/trigger/ev/with/key/", "mySecretIftttKey12"), "mySecretIftttKey12"),
-    ("webhook_tg", _join("https://api.telegram.org/bot", "123456789:", "AAHdqTcvCH1vGWJxfSeofSAs"), "AAHdqTcvCH1vGWJxfSeofSAs"),
-    ("ovh_ak", _join("OVH_APPLICATION_KEY", "=", "Ab12Cd34Ef56Gh78"), "Ab12Cd34Ef56Gh78"),
-    ("ovh_as", _join("OVH_APPLICATION_SECRET", "=", "Zy98Xw76Vu54Ts32"), "Zy98Xw76Vu54Ts32"),
-    ("ovh_ck", _join("OVH_CONSUMER_KEY", "=", "Qm12Wn34Ep56Ro78"), "Qm12Wn34Ep56Ro78"),
-    ("ovh_hdr_sig", _join("X-Ovh-Signature: ", "$1$", "0123456789abcdef", "0123456789abcdef01234567"), "0123456789abcdef"),
-    ("ovh_bare_sig", _join("$1$", "0123456789abcdef", "0123456789abcdef01234567"), "0123456789abcdef"),
-    ("ovh_camel", _join("consumerKey", ": ", "Qm12Wn34Ep56Ro78"), "Qm12Wn34Ep56Ro78"),
-    ("https_slashes_3", _join("https:///", "alice:", "MyP4ssw0rd", "@example.com/a"), "MyP4ssw0rd"),
-    ("https_slashes_4", _join("https:////", "alice:", "MyP4ssw0rd", "@example.com/a"), "MyP4ssw0rd"),
-    ("https_slashes_bs", _join("https:\\\\", "alice:", "MyP4ssw0rd", "@example.com/a"), "MyP4ssw0rd"),
-    ("https_slashes_mix", _join("https:/\\", "alice:", "MyP4ssw0rd", "@example.com/a"), "MyP4ssw0rd"),
-    ("slash_at_1", _join("/", "alice:", "MyP4ssw0rd", "@example.com/a"), "MyP4ssw0rd"),
-    ("slash_at_2", _join("//", "alice:", "MyP4ssw0rd", "@example.com/a"), "MyP4ssw0rd"),
-    ("eq_dbl_open_paren", _join("url=((", "alice:", "MyP4ssw0rd", "@example.com))"), "MyP4ssw0rd"),
-    ("eq_dbl_open_brack", _join("url=[[", "https://alice:", "MyP4ssw0rd", "@example.com]]"), "MyP4ssw0rd"),
-    ("eq_dbl_open_kv", _join("token=((", "s3cr3tVal99", "))"), "s3cr3tVal99"),
-    ("eq_dbl_open_quote", _join("token=\"\"", "s3cr3tVal99", "\"\""), "s3cr3tVal99"),
-    ("brack_dbl_slash_up", _join("[[//", "alice:", "MyP4ssw0rd", "@example.com]]"), "MyP4ssw0rd"),
-    ("brack_dbl_slash_bare", _join("[//", "s3cr3tTok", "@example.com]"), "s3cr3tTok"),
-    ("brack_dbl_slash_paren", _join("(//", "alice:", "MyP4ssw0rd", "@example.com)"), "MyP4ssw0rd"),
-    ("https_bare_at", _join("https://", "bareSecretTok", "@example.com/path"), "bareSecretTok"),
-    ("https_bare_at_wss", _join("wss://", "bareSecretTok", "@example.com:7263"), "bareSecretTok"),
-    ("pct_mixed_url", _join("https%3a%2F%2f", "alice%3A", "MyP4ssw0rd", "%40example.com"), "MyP4ssw0rd"),
-    ("pct_mixed_url2", _join("https%253a%2F%2f", "alice%253A", "MyP4ssw0rd", "%40example.com"), "MyP4ssw0rd"),
-    ("basic_underscore_pad", _join("Basic", "_", "dXNlcjpw", "YXNzd29yZA=="), "dXNlcjpw"),
-    ("basic_underscore_nopad", _join("Basic", "_", "dXNlcjpw", "YXNz"), "dXNlcjpw"),
-    ("bearer_underscore", _join("Bearer", "_", "abc123def", "456ghi"), "abc123def"),
-    ("enc1_kv", _join("token", "%3D", "myEnc1Secret"), "myEnc1Secret"),
-    ("enc2_kv", _join("token", "%253D", "myEnc2Secret"), "myEnc2Secret"),
-    ("enc1_kv_colon", _join("api_key", "%3a%20", "myEnc1Key"), "myEnc1Key"),
-    ("enc2_kv_colon", _join("api_key", "%253A%2520", "myEnc2Key"), "myEnc2Key"),
-    ("enc1_bearer", _join("Bearer", "%20", "myEnc1BearerTok"), "myEnc1BearerTok"),
-    ("enc2_bearer", _join("Bearer", "%2520", "myEnc2BearerTok"), "myEnc2BearerTok"),
-    ("enc1_cookie", _join("Cookie", "%3A%20", "session%3D", "enc1CookieVal", "%3B%20a%3D1"), "enc1CookieVal"),
-    ("enc2_cookie", _join("Cookie", "%253A%2520", "session%253D", "enc2CookieVal"), "enc2CookieVal"),
-    ("enc1_cookie_kv", _join("cookie", "%3D", "enc1CookieKvVal"), "enc1CookieKvVal"),
-    ("enc2_cookie_kv", _join("cookie", "%253D", "enc2CookieKvVal"), "enc2CookieKvVal"),
-    ("ppk_hash_only", _join("Private-Hash: ", "dead1234", "beef5678"), "dead1234"),
-    ("ppk_mac_only", _join("Private-MAC: ", "cafe9876", "babe4321"), "cafe9876"),
-    ("ppk_lines", _join("Private-Lines: 2\n", "AAAAB3NzaC1yc2EAAA\n", "BBBBCCCCDDDDEEEE\n", "Private-MAC: ", "1122334455"), "AAAAB3Nza"),
-    ("der_b64_ed25519", _join("MC4CAQAw", "BQYDK2Vw", "BCIE", "ILx1234567890", "abcdefABCDEF12345"), "ILx1234567890"),
-    ("der_b64_ec", _join("MHcCAQEE", "I1234567890", "abcdefABCDEF12345678"), "I1234567890"),
-    ("extra_digest_hdr", _join("Authorization: Digest ", "username=\"u\", response=\"abc123\""), "abc123"),
-    ("extra_json_kv", _join('{"api_key": "', "jsonSecretVal9", '", "ok": true}'), "jsonSecretVal9"),
-    ("cf_split_sk", _join("sk-\u200b", "abc\u200cdef", "12345678"), "12345678"),
-    ("ansi_split_sk", _join("s\x1b[31mk-\x1b[0m", "abc123def", "456789"), "abc123def"),
-    ("cli_token", _join("cmd --token ", "trailTok123"), "trailTok123"),
-    ("cli_token_eq", _join("cmd --access-token=", "trailTokEq456"), "trailTokEq456"),
-    ("cli_password", _join("cmd --password '", "my pass 789", "'"), "my pass 789"),
-    ("cli_secret", _join("cmd --client-secret ", "trailSec321"), "trailSec321"),
-    ("cli_apikey", _join("cmd --api-key=", "trailKey654"), "trailKey654"),
-    ("cli_cookie", _join("curl --cookie \"", "sid=trailCk987", "\""), "trailCk987"),
-    ("cli_user", _join("curl -u ", "alice:trailPw111"), "trailPw111"),
-    ("nested_kv", _join("foo=token=", "nestedSecret99"), "nestedSecret99"),
-]
+def test_sanitize_diagnostic_delegates_to_shared_redactor(monkeypatch):
+    lib_dir = str(ROOT / "lib")
+    if lib_dir not in sys.path:
+        sys.path.insert(0, lib_dir)
+    import ade_diag_redact
 
+    seen_calls: list[tuple[object, object, bool]] = []
+    real_fn = ade_diag_redact.sanitize_diagnostic
 
-@pytest.mark.parametrize("name,inp,leaked", _HARDENING_SECRET_PROBES, ids=[p[0] for p in _HARDENING_SECRET_PROBES])
-def test_sanitize_diagnostic_redacts_and_is_idempotent(name, inp, leaked):
-    out1 = qa.sanitize_diagnostic(inp)
-    assert leaked not in out1, f"{name} leaked secret in {out1!r}"
-    assert "[REDACTED]" in out1
-    assert qa.sanitize_diagnostic(out1) == out1
-    for ctrl in ("\r", "\n", "\x1b", "\u200b", "\u2028", "\u2029", "\ud800"):
-        assert ctrl not in out1
+    def spy(value, *, max_len=ade_diag_redact.DEFAULT_MAX_LEN, max_bytes=None, single_line=True):
+        seen_calls.append((value, max_len, single_line))
+        return real_fn(value, max_len=max_len, max_bytes=max_bytes, single_line=single_line)
 
+    monkeypatch.setattr(qa, "_shared_sanitize_diagnostic", spy)
 
-@pytest.mark.parametrize("hdr", [
-    _join("Authorization: Bearer ", "crlfSecretTok", "\r\nX-Safe: ok"),
-    _join("Cookie: ", "sid=crlfCookieVal; theme=dark", "\r\nX-Safe: ok"),
-    _join("Set-Cookie: ", "sid=crlfSetVal; HttpOnly", "\r\nX-Safe: ok"),
-    _join("Authorization:\r\nBearer ", "foldSecretTok", "\r\nX-Safe: ok"),
-])
-def test_sanitize_diagnostic_crlf_headers_idempotent_and_preserve_following_header(hdr):
-    out1 = qa.sanitize_diagnostic(hdr)
-    assert "\r" not in out1 and "\n" not in out1
-    assert "X-Safe: ok" in out1
-    assert "[REDACTED]" in out1
-    assert qa.sanitize_diagnostic(out1) == out1
-
-
-def test_sanitize_diagnostic_strips_ansi_and_preserves_benign_text():
-    ansi_cases = [
-        "\x1b[0m", "\x1b[31m", "\x1b[1;31;40m", "\x1b[38;5;196m", "\x1b[38;2;255;0;128m",
-        "\x1b[38:2::255:0:128m", "\x1b[4:3m", "\x1b[2A", "\x1b[10;20H", "\x1b[2J",
-        "\x1b[?25l", "\x1b[?1049h", "\x1b[>4;2m", "\x1b[<u", "\x1b[=1;1u",
-        "\x1b[0 q", "\x9b31m", "\x1b]0;title\x07", "\x1b]2;title\x1b\\", "\x1b]8;;https://ex\x07link\x1b]8;;\x07",
-        "\x1b]52;c;c2Vj\x07", "\x9d0;title\x9c", "\x1bP1$r0m\x1b\\", "\x1b_Ga=T;AAA\x1b\\",
-        "\x1b(B", "\x1bM",
+    sec = _join("demo", "Sec", "9876", "Val")
+    sk_tok = _join("sk", "-", "0000", "1111", "2222", "3333", "4444")
+    gh_tok = _join("ghp", "_", "0000", "1111", "2222", "3333", "4444")
+    auth_hdr = _join("Authorization: ", "Bearer ", sec)
+    samples = [
+        (_join("err \x1b[31m", sk_tok, "\x1b[0m\u200b\r\nline2"), sk_tok),
+        (_join("tok=", gh_tok), gh_tok),
+        (auth_hdr, sec),
+        (_join("cu", "rl", " ", "-", "u ", "alice", ":", sec, " ht", "tps://example.invalid/ok"), sec),
+        (_join("cu", "rl", " ", "--", "user=", "alice", ":", sec, " ht", "tps://example.invalid/ok"), sec),
+        (_join("cu", "rl", " ", "-", 'H "', auth_hdr, '" ht', "tps://example.invalid/ok"), sec),
+        (_join("ht", "tps://", "alice", ":", sec, "@example.invalid/repo"), sec),
     ]
-    for seq in ansi_cases:
-        out = qa.sanitize_diagnostic(f"a{seq}b")
-        assert "\x1b" not in out and "\x9b" not in out and "\x9d" not in out
-        assert "title" not in out and "c2Vj" not in out and "1$r0m" not in out and "Ga=T" not in out
+    for raw, needle in samples:
+        once = qa.sanitize_diagnostic(raw)
+        twice = qa.sanitize_diagnostic(once)
+        assert needle not in once
+        assert "\x1b" not in once and "\u200b" not in once and "\n" not in once and "\r" not in once
+        assert once == twice
+        assert once == real_fn(raw, max_len=None, single_line=True)
 
-    pres = [
-        "connection refused on port 7263",
-        "https://example.com/api/v1/status?page=2",
-        "11111111-2222-4333-8444-555555555555",
-        "invalid token format",
-        "Basic authentication required",
-        "basic_config_2026",
-        "https://example.com:8443/@alice",
-        "commit a03e60ee45a7",
-        "alice@example.com",
-        "cloud-ade-queue-age-io-json-and-validation-guards",
-        "https://example.com/hello%20world",
-        "progress 50% complete",
-        "mailto:alice@example.com",
-    ]
-    for text in pres:
-        assert qa.sanitize_diagnostic(text) == text
+    assert len(seen_calls) == len(samples) * 2
+    assert all(max_len is None and single_line is True for _, max_len, single_line in seen_calls)
+    assert qa.sanitize_diagnostic("a" * 50, limit=10) == "aaaaaaa..."
+    assert seen_calls[-1] == ("a" * 50, 10, True)
+    assert qa.sanitize_diagnostic("Invalid bearer token provided") == "Invalid bearer token provided"
+    assert qa.sanitize_diagnostic(None) == ""
+    assert qa.sanitize_diagnostic(b"hello\x1b[31m!") == "hello!"
 
 
 def test_real_run_bounds_output_closes_stdin_and_validates_inputs(monkeypatch):
@@ -1421,11 +1323,117 @@ def test_cli_validation_keyboard_interrupt_and_guard_cycle(tmp_path, monkeypatch
     assert "\x1b" not in tbl and "\nX" not in tbl and "\nbad" not in tbl
 
 
-def test_sanitize_diagnostic_linear_timing():
-    import time
+def test_open_parent_dir_fd_macos_os_aliases_and_traversal(tmp_path, monkeypatch):
+    import errno
+    import types
 
-    for text in ("a" * 50_000, "0123456789abcdef" * 3_125, "https://" * 6_250, "x" * 50_000 + "://u:p@h"):
-        t0 = time.perf_counter()
-        qa.sanitize_diagnostic(text)
-        assert time.perf_counter() - t0 < 0.5
+    real_dir = tmp_path / "realdir"
+    (real_dir / "sub").mkdir(parents=True)
+    sym_dir = tmp_path / "symdir"
+    sym_dir.symlink_to(real_dir)
+    with pytest.raises(OSError):
+        qa._open_parent_dir_fd(sym_dir / "sub", create=False)
+    with pytest.raises(OSError):
+        qa._open_parent_dir_fd(real_dir / ".." / "realdir", create=False)
 
+    # Simulated macOS root-owned /var -> private/var alias at idx == 0 is allowed,
+    # non-root symlink or idx > 0 symlink is refused.
+    opened: list[tuple[str, int | None]] = []
+    closed: list[int] = []
+    next_fd = [100]
+    uid_val = [0]
+    link_val = ["private/var"]
+
+    def fake_open(path, flags, mode=0o777, *, dir_fd=None):
+        opened.append((path, dir_fd))
+        if path == "var" and dir_fd == 100:
+            raise OSError(errno.ELOOP, "symlink")
+        if path == "sub" and dir_fd == 102:
+            raise OSError(errno.ELOOP, "symlink")
+        fd = next_fd[0]
+        next_fd[0] += 1
+        return fd
+
+    def fake_lstat(path, *, dir_fd=None):
+        assert path == "var" and dir_fd == 100
+        return types.SimpleNamespace(st_mode=stat.S_IFLNK | 0o777, st_uid=uid_val[0])
+
+    def fake_readlink(path, *, dir_fd=None):
+        assert path == "var" and dir_fd == 100
+        return link_val[0]
+
+    def fake_fstat(fd):
+        return types.SimpleNamespace(st_mode=stat.S_IFDIR | 0o755)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(sys, "platform", "darwin")
+        mp.setattr(os, "open", fake_open)
+        mp.setattr(os, "close", lambda fd: closed.append(fd))
+        mp.setattr(os, "lstat", fake_lstat)
+        mp.setattr(os, "readlink", fake_readlink)
+        mp.setattr(os, "fstat", fake_fstat)
+
+        fd = qa._open_parent_dir_fd(Path("/var/folders/x"), create=False)
+        assert fd == 104
+        assert ("private", 100) in opened and ("var", 101) in opened and ("folders", 102) in opened
+        assert set(closed) == {100, 101, 102, 103}
+
+        next_fd[0] = 100
+        uid_val[0] = 501
+        with pytest.raises(OSError, match="symlink"):
+            qa._open_parent_dir_fd(Path("/var/folders"), create=False)
+
+        next_fd[0] = 100
+        uid_val[0] = 0
+        link_val[0] = "/evil/var"
+        with pytest.raises(OSError, match="symlink"):
+            qa._open_parent_dir_fd(Path("/var/folders"), create=False)
+
+        next_fd[0] = 100
+        link_val[0] = "private/var"
+        with pytest.raises(OSError, match="symlink"):
+            qa._open_parent_dir_fd(Path("/var/sub"), create=False)
+
+
+def test_terminate_proc_polls_killpg_and_reaps(monkeypatch):
+    import signal
+
+    events: list[tuple] = []
+
+    class DummyProc:
+        pid = 4321
+        returncode = None
+
+        def poll(self):
+            events.append(("poll",))
+            if sum(1 for e in events if e[0] == "poll") >= 2:
+                self.returncode = -signal.SIGKILL
+            return self.returncode
+
+        def kill(self):
+            events.append(("kill",))
+
+        def wait(self, timeout=None):
+            events.append(("wait", timeout))
+            self.returncode = -signal.SIGKILL
+            return self.returncode
+
+    def fake_killpg(pgid, sig):
+        events.append(("killpg", pgid, sig))
+        if sig == 0 and sum(1 for e in events if e == ("killpg", pgid, 0)) >= 2:
+            raise ProcessLookupError
+
+    monkeypatch.setattr(os, "getpgrp", lambda: 9999)
+    monkeypatch.setattr(os, "getpgid", lambda pid: 4321)
+    monkeypatch.setattr(os, "killpg", fake_killpg)
+    qa._terminate_proc(DummyProc())
+    assert ("killpg", 4321, signal.SIGKILL) in events
+    assert events.count(("killpg", 4321, 0)) == 2
+    assert sum(1 for e in events if e[0] == "poll") >= 2
+
+    # Never signal our own process group; fall back to proc.kill().
+    events.clear()
+    monkeypatch.setattr(os, "getpgid", lambda pid: 9999)
+    qa._terminate_proc(DummyProc())
+    assert not any(e[0] == "killpg" for e in events)
+    assert ("kill",) in events
