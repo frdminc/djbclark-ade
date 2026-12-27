@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-import base64
+import ast
 import importlib.util
 import io
 import json
 import math
 import os
+import shutil
 import stat
+import subprocess
 import sys
 import time
 import urllib.error
@@ -20,7 +22,13 @@ from pathlib import Path
 
 import pytest
 
-SCRIPT = Path(__file__).resolve().parent.parent / "skills" / "arxiv-search" / "scripts" / "arxiv_search.py"
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SKILL_DIR = REPO_ROOT / "skills" / "arxiv-search"
+SCRIPT = SKILL_DIR / "scripts" / "arxiv_search.py"
+if str(REPO_ROOT / "lib") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "lib"))
+import ade_diag_redact
+
 SPEC = importlib.util.spec_from_file_location("arxiv_search", SCRIPT)
 assert SPEC and SPEC.loader
 mod = importlib.util.module_from_spec(SPEC)
@@ -507,250 +515,381 @@ def test_build_query_and_cli_validation(monkeypatch, capsys):
     assert "malformed arXiv response" in capsys.readouterr().err
 
 
-def test_redacts_all_secret_classes_and_is_idempotent():
+
+
+# ---- Shared ade_diag_redact delegation and standalone fallback --------------
+
+
+def _fresh_copy_probe(skill_copy: Path, cwd: Path, env: dict[str, str], body: str) -> subprocess.CompletedProcess[str]:
+    script = skill_copy / "scripts" / "arxiv_search.py"
+    code = (
+        "import importlib.util\n"
+        f"sp = importlib.util.spec_from_file_location('arxiv_copy', {str(script)!r})\n"
+        "m = importlib.util.module_from_spec(sp)\n"
+        "sp.loader.exec_module(m)\n" + body
+    )
+    return subprocess.run(
+        [sys.executable, "-I", "-c", code],
+        cwd=cwd,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+
+
+def test_python310_syntax_and_no_suppressions():
+    src = SCRIPT.read_text(encoding="utf-8")
+    ast.parse(src, feature_version=(3, 10))
+    for marker in ("type: ignore", "noqa", "nosec", "lgtm", "codeql", "pragma: no cover"):
+        assert marker not in src.lower(), marker
+
+
+def test_sanitize_diagnostic_delegates_to_shared_redactor(monkeypatch):
+    assert mod._shared_sanitize_diagnostic is ade_diag_redact.sanitize_diagnostic
+
+    calls: list[tuple[object, int | None, bool]] = []
+
+    def _spy(value, *, max_len=None, single_line=True):
+        calls.append((value, max_len, single_line))
+        return "delegated"
+
+    monkeypatch.setattr(mod, "_shared_sanitize_diagnostic", _spy)
+    assert mod.sanitize_diagnostic("probe", max_len=64) == "delegated"
+    assert mod.sanitize_diagnostic("probe2") == "delegated"
+    assert calls == [("probe", 64, True), ("probe2", mod.MAX_DIAGNOSTIC_LEN, True)]
+
+
+def test_shared_redactor_integration_smoke():
     sec = _join("S3c", "r3t", "Val", "987", "xyz")
-    sec2 = _join("Q9w", "E8r", "T7y", "U6i", "543")
     red = _join("[", "RED", "ACTED", "]")
-    der_real = base64.b64encode(
-        bytes.fromhex("308204be020100300d06092a864886f70d0101010500") + b"\x22" * 80
-    ).decode("ascii")
-    pem_multi = _join(
-        "-----", "BE", "GIN ", "OPEN", "SSH ", "PRI", "VATE ", "KEY", "-----\n",
-        sec, "\n", sec2, "\n-----", "E", "ND ", "OPEN", "SSH ", "PRI", "VATE ", "KEY", "-----",
-    )
-    ppk_cr = _join(
-        "PuT", "TY-", "User-", "Key-", "File-3: ssh-ed25519\rEncryption: none\rComment: ",
-        sec, "\rPublic-Lines: 1\rAAAAC3Nza\rPrivate-Lines: 1\r", sec2, "\rPrivate-MAC: deadbeef0123",
-    )
-    ppk_esc_cr = _join(
-        '{"ppk":"', "PuT", "TY-", "User-", "Key-", "File-2: ssh-rsa\\rEncryption: none\\rComment: ",
-        sec, "\\rPrivate-Lines: 1\\r", sec2, "\\rPrivate-MAC: cafe0123", '"}',
-    )
-    cases = [
-        ("pem_multi", pem_multi, [sec, sec2]),
-        ("ppk_cr", ppk_cr, [sec, sec2, "deadbeef0123"]),
-        ("ppk_esc_cr", ppk_esc_cr, [sec, sec2, "cafe0123"]),
-        ("der_b64_pkcs8_80", _join("key=", "MIIE", "vQIB", "A" * 72), [_join("MIIE", "vQIB", "A" * 20)]),
-        ("der_b64_pkcs8_80_pad", _join("key=", "MIIE", "vQIB", "A" * 70, "=="), [_join("MIIE", "vQIB", "A" * 20)]),
-        ("der_real_key", _join("key=", der_real), [der_real[:24]]),
-        ("slack_wh_short", _join("https://hooks.sla", "ck.com/ser", "vices/T12/B34/AbCd12"), ["AbCd12", "T12"]),
-        ("slack_gov", _join("https://hooks.sla", "ck-gov.com/ser", "vices/T12345678/B12345678/", sec), [sec, "T12345678"]),
-        ("slack_gov_pct", _join("https://hooks.sla", "ck-gov.com%2Fser", "vices%2FT123456%2FB123456%2F", sec), [sec, "T123456"]),
-        ("discord_v10", _join("https://dis", "cord.com/api/v10/web", "hooks/123456/", sec), [sec, "123456"]),
-        ("discord_unver", _join("https://dis", "cordapp.com/api/web", "hooks/123456/", sec), [sec, "123456"]),
-        ("gh_pat", _join("gh", "p_", "a1B2c3D4e5F6g7H8i9J0k1L2"), ["a1B2c3D4e5F6g7H8i9J0k1L2"]),
-        ("aws_akia", _join("AK", "IA", "IOSFODNN7EXAMPLE"), ["IOSFODNN7EXAMPLE"]),
-        ("env_tok", _join("GITHUB", "_TOKEN=", sec), [sec]),
-        ("env_export_tok", _join("export ", "API_", "TOK", "EN=", sec), [sec]),
-        ("yaml_pw", _join("pass", "word: ", sec, " morepw"), [sec, "morepw"]),
-        ("json_tok", _join('{"to', 'ken": "', sec, '"}'), [sec]),
-        ("json_pw", _join('{"pass', 'word": "', sec, '"}'), [sec]),
-        ("json_esc_kv", _join('{\\"pass', 'word\\":\\"', sec, '\\"}'), [sec]),
-        ("json_esc_inner_q", _join('{\\"to', 'ken\\": \\"ab\\\\\\"', sec, '\\"}'), [sec]),
-        ("cli_u", _join("cu", "rl -", "u alice:", sec, " https://example.com"), [sec, "alice"]),
-        ("cli_u_spaced", _join("cu", "rl -", "u alice : ", sec, " https://example.com"), [sec, "alice"]),
-        ("cli_u_quoted", _join("cu", "rl -", 'u "alice:', sec, '" https://example.com'), [sec, "alice"]),
-        ("crlf_hdr_real", _join("X-Auth-", "Tok", "en: ", sec, "\r\nCoo", "kie: ", sec2), [sec, sec2]),
-        ("crlf_hdr_esc", _join("X-Auth-", "Tok", "en: ", sec, "\\r\\nCoo", "kie: ", sec2), [sec, sec2]),
-        ("hdr_x_auth_token_nocolon", _join("X-Auth-", "Tok", "en ", sec), [sec]),
-        ("ovh_app_hdr", _join("X-Ovh-", "Application: ", sec), [sec]),
-        ("ovh_app_nocolon", _join("X-Ovh-", "Application ", sec), [sec]),
-        ("ovh_consumer", _join("X-Ovh-", "Consumer: ", sec), [sec]),
-        ("ovh_sig", _join("X-Ovh-", "Sig", "nature: $1$", sec), [sec]),
-        ("ovh_env", _join("OVH_APPLICATION_", "KEY=", sec), [sec]),
-        ("trail_q_dot_space_kv", _join("to", "ken=", sec, "?. "), [sec]),
-        ("trail_q_dot_space_hdr", _join("Bea", "rer ", sec, "?. "), [sec]),
-        ("trail_q_dot_space_wh", _join("https://hooks.sla", "ck.com/ser", "vices/T1/B2/", sec, "?. "), [sec]),
-        ("dbl_slash_eq_red_sp_red", _join("to", "ken=//", red, " ", red), []),
-        ("dbl_slash_eq_red_sp_sec", _join("to", "ken=//", red, " ", sec, " ", red), [sec]),
-        ("dbl_slash_eq_sec_only", _join("to", "ken=// ", sec), [sec]),
-        ("red_at_bare_tok_sp", _join(red, " @", sec), [sec]),
-        ("red_at_bare_tok_both_sp", _join(red, " @ ", sec), [sec]),
-        ("red_at_bare_tok_eof", _join(red, " ", sec, "@"), [sec]),
-        ("red_at_bare_tok_kv", _join("to", "ken=", red, "@", sec), [sec]),
-        ("https_sp_at_after", _join("https", ":// ", sec, "@example.com"), [sec]),
-        ("https_sp_at_before", _join("https", "://", sec, " @example.com"), [sec]),
-        ("https_sp_at_user", _join("https", "://alice:", sec, " @example.com"), ["alice", sec]),
-        ("enc2_userinfo_pw", _join("https", "%253a%252f%252falice%253a", sec, "%2540example.com%252fp"), [sec, "alice"]),
-        ("enc2_userinfo_pw_upper", _join("https", "%253A%252F%252Falice%253A", sec, "%2540example.com%252FP"), [sec, "alice"]),
-        ("slash_only_pw_bare_eof", _join("alice", ":/@"), ["alice"]),
-        ("slash_only_pw_bare_pct", _join("alice", ":/%40"), ["alice"]),
-        ("slash_only_pw_bare_sp", _join("alice", ": /@db"), ["alice"]),
-        ("slash_only_pw_bare_dbl", _join("alice", "://@example.com"), ["alice"]),
-        ("at_slash_bare_uri", _join("https", "://@/", sec), [sec]),
-        ("at_slash_bare_uri_multi", _join("https", "://///", sec, "@/"), [sec]),
-        ("at_slash_bare_pct_uri", _join("https", "%3a%2f%2f%40%2f", sec), [sec]),
-        ("at_slash_bare_pct2_uri", _join("https", "%253a%252f%252f%2540%252f", sec), [sec]),
-        ("at_slash_bare_raw_lead", _join("@/", sec), [sec]),
-        ("at_slash_bare_raw_trail", _join(sec, "@/"), [sec]),
-        ("at_slash_bare_raw_pct", _join(sec, "%40%2f"), [sec]),
-        ("dbl_bracket_digest", _join("Di", "gest [", red, "] ", sec), [sec]),
-        ("dbl_bracket_digest_only", _join("Di", "gest [", red, "]"), []),
-        ("age_secret_41", _join("AGE-", "SEC", "RET-", "KEY-1", "Q" * 25), ["Q" * 20]),
-        ("age_secret_59", _join("AGE-", "SEC", "RET-", "KEY-1", "P" * 59), ["P" * 20]),
-        ("age_secret_lower", _join("age-", "sec", "ret-", "key-1", "z" * 41), ["z" * 20]),
-        ("discord_rel", _join("/api/web", "hooks/123456789012345678/", sec), [sec, "123456789012345678"]),
-        ("discord_rel_v9", _join("/api/v9/web", "hooks/123456789012345678/", sec), [sec, "123456789012345678"]),
-        ("discord_rel_short", _join("/api/web", "hooks/12/AbCd12"), ["AbCd12", "12"]),
-        ("discord_rel_pct", _join("%2fapi%2fv10%2fweb", "hooks%2f12345%2f", sec), [sec, "12345"]),
-        ("ppk_partial_hdrless", _join("Public-", "Lines: 1\\nAAAAC3Nza\\nPrivate-", "Lines: 1\\n", sec), [sec]),
-        ("ppk_v2_n_bad_tail_hdrless", _join("Private-", "Lines: 1\\n", sec, "\\nPrivate-", "MAC: deadbeefXYZ"), [sec, "deadbeefXYZ"]),
-        (
-            "ppk_v3_r_only_hdrless",
-            _join(
-                "Encryption: none\\rComment: ", sec,
-                "\\rPublic-", "Lines: 1\\rAAAAC3\\rPrivate-", "Lines: 1\\r", sec2,
-                "\\rPrivate-", "MAC: cafe0123",
-            ),
-            [sec, sec2, "cafe0123"],
-        ),
-        ("ppk_v3_r_only_mac", _join("AAAA", sec, "\\rPrivate-", "MAC: deadbeef0123"), [sec, "deadbeef0123"]),
-        ("ppk_v3_r_only_mac_hash", _join("AAAA", sec, "\\rPrivate-", "Hash: deadbeef0123"), [sec, "deadbeef0123"]),
-        ("red_smug_at_slash_sp", _join("https", "://", red, "@ /", sec, "@example.com/p"), [sec]),
-        ("red_smug_at_slash_pct", _join("https", "://", red, "%2f@/", sec, "@example.com/p"), [sec]),
-        ("red_smug_at_slash_pct2", _join("https", "://", red, "%252f%2540", sec), [sec]),
-        ("red_smug_at_slash_kv", _join("to", "ken=", red, "@/", sec), [sec]),
-        ("red_smug_at_slash_rev", _join(sec, " @/ ", red), [sec]),
-        ("slash_only_pw_bare_spcol", _join("alice", " :/@db"), ["alice"]),
-        ("slash_only_pw_bare_dblcol", _join("alice", ":://@example.com"), ["alice"]),
-        ("slash_only_pw_bare_sp_sl", _join("alice", ": / @db"), ["alice"]),
-        ("slash_only_pw_bare_sec", _join("alice", ":/@", sec), ["alice", sec]),
-        ("at_slash_bare_uri_noslash", _join("https", "://@", sec, "/"), [sec]),
-        ("at_slash_bare_uri_sp", _join("https", "://@ / ", sec), [sec]),
-        ("at_slash_bare_uri_path", _join("https", "://example.com/", sec, "@/"), [sec]),
-        ("at_slash_bare_pct_uri_noslash", _join("https", "%3a%2f%2f%40", sec, "%2f"), [sec]),
-        ("at_slash_bare_pct_uri_sp", _join("https", "%3a%2f%2f%40 %2f", sec), [sec]),
-        ("at_slash_bare_raw_slash", _join("/", sec, "@/"), [sec]),
-        ("at_slash_bare_raw_sp", _join(sec, " @/"), [sec]),
-        ("at_slash_bare_raw_aftsp", _join(sec, "@ /"), [sec]),
-        ("red_at_bare_tok_tight", _join(red, "@", sec), [sec]),
-        ("red_at_bare_tok_pct", _join(red, "%40", sec), [sec]),
-        ("red_at_bare_tok_trail_sp", _join(red, " ", sec, " @"), [sec]),
-        ("red_at_bare_tok_chain", _join(red, " @ ", sec, " @example.com"), [sec]),
-        ("https_sp_at_colon_sp", _join("https", "://alice: ", sec, "@example.com"), ["alice", sec]),
-        ("https_sp_at_colon_both_sp", _join("https", "://alice: ", sec, " @example.com"), ["alice", sec]),
-        ("https_sp_at_two_tok", _join("https", "://alice ", sec, "@example.com"), ["alice", sec]),
-    ]
-    for name, inp, forbidden in cases:
-        once = mod.sanitize_diagnostic(inp, max_len=None)
-        twice = mod.sanitize_diagnostic(once, max_len=None)
-        for bad in forbidden:
-            assert bad not in once, f"{name}: leaked {bad!r} in {once!r}"
-        assert once == twice, f"{name}: not idempotent: {once!r} != {twice!r}"
-        assert "]]" not in once, f"{name}: double closing bracket in {once!r}"
-
-    # Bracketed CLI/scheme forms preserve the outer closing bracket idempotently.
-    for inp, expected in (
-        (_join("[cu", "rl -", "u ", red, "]"), _join("[cu", "rl -", "u ", red, "]")),
-        (_join("[cu", "rl -", "u alice:", sec, "]"), _join("[cu", "rl -", "u ", red, "]")),
-        (_join("[cu", "rl -", "u ", sec, "]"), _join("[cu", "rl -", "u ", red, "]")),
-        (_join("[Bea", "rer ", red, "]"), _join("[Bea", "rer ", red, "]")),
-        (_join("[Author", "ization: ", "Bea", "rer ", red, "]"), _join("[Author", "ization: ", "Bea", "rer ", red, "]")),
-        (_join("cu", "rl -", "u ", red, "]"), _join("cu", "rl -", "u ", red, "]")),
+    for raw in (
+        _join("https://alice:", sec, "@export.arxiv.org/api/query"),
+        _join("Author", "ization: ", "Bea", "rer ", sec),
+        _join("tok", "en=", sec),
+        _join("cu", "rl -", "u alice:", sec, " https://example.com"),
+        _join("{\"pass", "word\": \"", sec, "\"}"),
+        _join("\x1b[31mBea", "rer ", sec, "\x1b[0m"),
     ):
-        once = mod.sanitize_diagnostic(inp, max_len=None)
-        twice = mod.sanitize_diagnostic(once, max_len=None)
-        assert once == expected, f"bracket form {inp!r} -> {once!r} != {expected!r}"
-        assert twice == expected, f"bracket form not idempotent: {once!r} != {twice!r}"
+        out = mod.sanitize_diagnostic(raw)
+        assert sec not in out, (raw, out)
+        assert "\x1b" not in out
+        assert red in out
+        assert mod.sanitize_diagnostic(out) == out
 
-    assert "MIIE" in mod.sanitize_diagnostic(_join("key=", "MIIE", "AAAA", "A" * 71), max_len=None)
-    assert "MIIE" not in mod.sanitize_diagnostic(_join("key=", "MIIE", "AAAA", "A" * 72), max_len=None)
-
-
-def test_strips_ansi_osc_csi_bidi_controls_surrogates_and_preserves_prose():
-    red = _join("[", "RED", "ACTED", "]")
-    sec = _join("S3c", "r3t", "Val", "123")
-    samples = (
-        ("\x1b[31mhi\x1b[0m", "hi"),
-        ("\x9b31mhi\x9b0m", "hi"),
-        ("\x1b]0;title\x07hi", "hi"),
-        ("\x1b]0;title\x1b\\hi", "hi"),
-        ("\x1b(Bhi", "hi"),
-        ("\u202ehi\u202c", "hi"),
-        ("\x00\x07\x08\x0b\x0c\x0e\x0f\x7f\x85\u200b\ufeff\ud800\udfffhi", "hi"),
-        (_join("Be\x1b[31marer ", sec), _join("Bea", "rer ", red)),
-    )
-    for raw, expected in samples:
-        assert mod.sanitize_diagnostic(raw) == expected
-
-    preserved = (
-        _join("Bea", "rer authentication is required for this endpoint"),
-        _join("tok", "en expired, please re-authenticate"),
-        _join("Di", "gest authentication failed with exit_code=1"),
-        "https://example.com/docs/@alice/guide?page=2",
-        "https://example.com:8443/@alice/post",
+    for text in (
+        "arXiv API returned HTTP 503",
         "contact alice@example.com for details",
-        "see https://example.com contact alice@example.com",
-        "email:alice@example.com",
-        "python -u app.py && sort -u items.txt",
-        "git push -u origin main",
-        "git@github.com:org/repo.git",
-        '{"a":["' + red + '"]}',
-        _join("X-Auth-", "Tok", "en is missing"),
-        _join("X-Ovh-", "Timestamp: 1700000000"),
-        _join("the tok", "en / key is missing"),
-        _join("the tok", "en count is 42 items"),
-        _join("tok", "en=", red, " --verbose"),
-        _join("my-tok", "en=keep"),
-        "Encryption: AES-256\\nComment: benign note",
-        "https://@example.com/path",
-    )
-    for text in preserved:
+        "https://export.arxiv.org/api/query?search_query=all:ml",
+        "python -u app.py && git push -u origin main",
+    ):
         assert mod.sanitize_diagnostic(text) == text
 
     truncated = mod.sanitize_diagnostic("abcd " + red + " tail", max_len=12)
     assert len(truncated) <= 12
     assert "[REDA" not in truncated
-    assert mod.sanitize_diagnostic(
-        b"ok\xff " + _join("Bea", "rer ").encode() + sec.encode()
-    ) == "ok\ufffd " + _join("Bea", "rer ") + red
+    assert mod.sanitize_diagnostic(b"ok\xff " + _join("Bea", "rer ").encode() + sec.encode()) == (
+        "ok\ufffd " + _join("Bea", "rer ") + red
+    )
+    assert mod.sanitize_diagnostic(None) == ""
+    assert mod.sanitize_diagnostic("x" * 5000, max_len=40).endswith("...")
 
 
-def _median_sanitize_time(data: str, trials: int = 3) -> float:
-    samples = []
-    for _ in range(trials):
-        start = time.perf_counter()
-        mod.sanitize_diagnostic(data, max_len=None)
-        samples.append(time.perf_counter() - start)
-    samples.sort()
-    return samples[len(samples) // 2]
+def test_unicode_category_checks_replace_regex_ranges():
+    for bad in (
+        "\x00", "\t", "\n", "\r", "\x1f", "\x7f", "\x85", "\x9f", "\u00ad", "\u0600", "\u061c", "\u200b",
+        "\u200f", "\u2028", "\u2029", "\u202e", "\u2060", "\u2066", "\u206f", "\ufeff", "\ufff9",
+        "\U000e0001", "\U000e0020", "\ud800", "\udfff",
+    ):
+        assert mod._has_bad_input_char(f"a{bad}b"), repr(bad)
+    for ok in ("plain ascii", "caf\u00e9", "\u65e5\u672c\u8a9e", "emoji \U0001f600", "a-b_c.d/e?f=g&h", ""):
+        assert not mod._has_bad_input_char(ok), repr(ok)
+
+    # Display cleaning keeps TAB/LF but drops controls, Cf, and surrogates (including non-BMP Cf).
+    assert mod._strip_controls_and_ansi("a\tb\nc\x00d\u200be\u202ef\ufeffg\U000e0001h\ud800i") == "a\tb\ncdefghi"
+    assert mod._strip_controls_and_ansi("\x1b]0;title\x07hi\x9b31mx\x9b0m") == "hix"
+    assert mod._strip_controls_and_ansi("a\r\nb\rc\u2028d\u2029e") == "a\nb\nc\nd\ne"
 
 
-def test_sanitizer_50k_timings_bounded():
+def test_fallback_sanitizer_redacts_and_is_idempotent():
+    fb = mod._fallback_sanitize_diagnostic
+    sec = _join("S3c", "r3t", "Val", "987", "xyz")
+    sec2 = _join("Q9w", "E8r", "T7y", "U6i", "543")
+    red = _join("[", "RED", "ACTED", "]")
+    cases = [
+        ("url_userinfo", _join("https://alice:", sec, "@export.arxiv.org/api"), [sec, "alice"]),
+        ("bearer_hdr", _join("Author", "ization: ", "Bea", "rer ", sec), [sec]),
+        ("bearer_dq_unclosed", _join("Author", "ization: ", "Bea", "rer \"", sec), [sec]),
+        ("bearer_bare", _join("Bea", "rer ", sec), [sec]),
+        ("bearer_kv_unclosed", _join("bea", "rer=\"", sec), [sec]),
+        ("cookie_hdr", _join("Coo", "kie: ", sec, "\nnext line"), [sec]),
+        ("kv", _join("tok", "en=", sec), [sec]),
+        ("kv_dq", _join("api_", "key=\"", sec, "\" tail"), [sec]),
+        ("kv_sq", _join("pass", "word='", sec, "' tail"), [sec]),
+        ("kv_dq_inner_escape", _join("sec", "ret=\"", sec, "\\\"", sec2, "\""), [sec, sec2]),
+        ("kv_json", _join("{\"api_", "key\": \"", sec, "\"}"), [sec]),
+        ("kv_json_escaped", _join("{\\\"pass", "word\\\":\\\"", sec, "\\\"}"), [sec]),
+        ("kv_unclosed_newline", _join("api_", "key=\"", sec, "\ntail"), [sec]),
+        ("cli_u", _join("cu", "rl -", "u alice:", sec, " https://example.com"), [sec]),
+        ("cli_user_eq", _join("cu", "rl --user=alice:", sec, " https://example.com"), [sec]),
+        ("cli_token", _join("cu", "rl --tok", "en ", sec), [sec]),
+        ("cli_password_eq", _join("tool --pass", "word=", sec), [sec]),
+        ("cli_header", _join("cu", "rl -H \"Author", "ization: Bea", "rer ", sec, "\" https://x.test"), [sec]),
+        ("slack", _join("https://hooks.sla", "ck.com/ser", "vices/T12/B34/AbCd12"), ["AbCd12"]),
+        ("ghp", _join("gh", "p_", "a1B2c3D4e5F6g7H8i9J0k1L2"), ["a1B2c3D4e5F6g7H8i9J0k1L2"]),
+        ("akia", _join("AK", "IA", "IOSFODNN7EXAMPLE"), ["IOSFODNN7EXAMPLE"]),
+        ("ansi_then_kv", _join("err\x1b[31m tok", "en=", sec, "\x1b[0m"), [sec]),
+    ]
+    for name, raw, forbidden in cases:
+        once = fb(raw, max_len=None, single_line=True)
+        for bad in forbidden:
+            assert bad not in once, f"{name}: leaked {bad!r} in {once!r}"
+        assert red in once, name
+        assert "\x1b" not in once, name
+        assert fb(once, max_len=None, single_line=True) == once, f"{name}: not idempotent"
+
+    for text in (
+        _join("Bea", "rer authentication is required"),
+        _join("tok", "en expired, please re-authenticate"),
+        "contact alice@example.com for details",
+        "python -u app.py && sort -u items.txt",
+        "git push -u origin main",
+        _join("tok", "en=", red, " --verbose"),
+        _join("api_", "key=\"\""),
+        _join("pass", "word=''"),
+        "https://export.arxiv.org/api/query?search_query=all:ml",
+    ):
+        assert fb(text, max_len=None, single_line=True) == text, text
+
+    assert fb(None) == ""
+    assert fb("x", max_len=0) == ""
+    assert fb(b"ok\xff") == "ok\ufffd"
+    assert fb("a\n\tb   c") == "a b c"
+    assert fb("a\nb", single_line=False) == "a\nb"
+    with pytest.raises(TypeError):
+        fb("x", max_len=True)
+    with pytest.raises(TypeError):
+        fb("x", max_len="5")
+
+
+def test_fallback_sanitizer_atomic_truncation_and_url_scheme_bound():
+    fb = mod._fallback_sanitize_diagnostic
+    red = _join("[", "RED", "ACTED", "]")
+    for limit in range(3, 30):
+        out = fb("abcd " + red + " tail", max_len=limit)
+        assert len(out) <= limit
+        assert "[" not in out.replace(red, "") and "]" not in out.replace(red, "")
+    assert fb("x" * 100, max_len=10) == "xxxxxxx..."
+    assert fb("x" * 100, max_len=2) == "xx"
+
+    # URL scheme labels are bounded to 16 chars, so a very long alphabetic run before :// stays linear.
+    long_scheme = "a" * 60_000 + "://user@host"
+    start = time.perf_counter()
+    out = fb(long_scheme, max_len=None)
+    assert time.perf_counter() - start < 1.0
+    assert out.endswith("://" + red + "@host") or "user" not in out
+
+
+def test_fallback_sanitizer_timings_linear():
+    fb = mod._fallback_sanitize_diagnostic
     red = _join("[", "RED", "ACTED", "]")
     payloads = (
         ("ansi_csi", "\x1b[" * 25_000),
         ("brackets", "[" * 50_000),
-        ("tok_brackets", _join("tok", "en=") + "[" * 50_000),
-        ("digest_brackets", _join("Di", "gest ") + "[" * 50_000),
-        ("digest_dbl_brackets", _join("Di", "gest ") + "[[" * 25_000),
-        ("colon_dbl_open", _join("tok", "en:") + "[[" * 25_000),
-        ("eq_dbl_open", _join("tok", "en=") + "[[" * 25_000),
-        ("https_ats_sp", _join("https", "://") + "@ " * 25_000 + "example.com"),
-        ("https_bare_at", _join("https", "://") + "@" * 50_000 + "example.com"),
-        ("https_pct_at", _join("https", "://") + "%252f%2540" * 5_000 + "example.com"),
-        ("at_slash", "@/" * 25_000),
-        ("tok_pct_slash", _join("tok", "en=") + "%2f" * 16_666),
-        ("tok_red_chain", _join("tok", "en=a ") + (red + " b ") * 3_800),
-        ("json_esc", _join('{\\"tok', 'en\\":\\"abc\\"} ') * 2_777),
+        ("kv_brackets", _join("tok", "en=") + "[" * 50_000),
+        ("bearer_brackets", _join("Bea", "rer ") + "[" * 50_000),
+        ("unclosed_dq", _join("api_", "key=\"") + "a\\" * 25_000),
+        ("unclosed_escaped", _join("{\\\"api_", "key\\\":\\\"") + "a\\\\" * 12_000),
         ("userinfo_rep", _join("https", "://", "u:p@h ") * 7_000),
-        ("pem_rep", _join("-----", "BE", "GIN ", "PRI", "VATE ", "KEY", "-----\n") * 3_500),
-        ("digest_unclosed", _join("Di", 'gest response="a') * 5_000),
-        ("der_a_run", "A" * 50_000),
-        ("der_m_run", "M" * 50_000),
-        ("der_eq_chunks", ("M" * 60 + "=") * 800),
-        ("sl_red_space", "/ " + (red + " ") * 4_500),
-        ("red_at_sp", red + " " + "@ " * 10_000),
-        ("https_long_ui", _join("https", "://") + "a" * 49_980 + "@example.com"),
-        ("dbl_red_rep", ("[" + red + "]") * 4_166),
-        ("ppk_priv_rep", _join("Private-", "Lines: 1\\n") * 2_500),
+        ("bare_at", _join("https", "://") + "@" * 50_000 + "example.com"),
+        ("kv_chain", _join("tok", "en=a ") + (red + " b ") * 3_800),
+        ("cli_rep", _join("cu", "rl -", "u a:b ") * 8_000),
+        ("header_rep", _join("Coo", "kie: ", "abc; ") * 8_000),
         ("webhook_rep", _join("/api/web", "hooks/") * 3_500),
+        ("newline_rep", _join("tok", "en=\"x\n") * 8_000),
     )
     for name, data in payloads:
-        elapsed = _median_sanitize_time(data)
-        assert elapsed < 0.30, f"{name} median took {elapsed:.4f}s"
+        elapsed = min(_time_call(lambda d=data: fb(d, max_len=None)) for _ in range(3))
+        assert elapsed < 0.5, f"{name} took {elapsed:.4f}s"
 
-    # Confirm O(N) scaling (5x input should stay well below quadratic 25x).
-    t_small = max(_median_sanitize_time(_join("https", "://") + "%252f%2540" * 1_000 + "example.com"), 1e-4)
-    t_large = _median_sanitize_time(_join("https", "://") + "%252f%2540" * 5_000 + "example.com")
-    assert t_large / t_small < 10.0, f"https_pct_at scaling {t_large:.4f}s / {t_small:.4f}s"
+    base = _join("Bea", "rer ") + "[" * 10_000
+    t_small = max(min(_time_call(lambda: fb(base, max_len=None)) for _ in range(3)), 1e-4)
+    t_large = min(_time_call(lambda: fb(base * 5, max_len=None)) for _ in range(3))
+    assert t_large / t_small < 15.0, f"scaling {t_large:.4f}s / {t_small:.4f}s"
+
+
+def _time_call(fn) -> float:
+    start = time.perf_counter()
+    fn()
+    return time.perf_counter() - start
+
+
+def test_copied_skill_install_standalone_and_marker_resolution(tmp_path: Path):
+    base_env = {k: v for k, v in os.environ.items() if k not in ("ADE_ROOT", "PYTHONPATH")}
+    sec = "sk" + "-" + "A1b2C3d4E5f6G7h8I9j0K1l2"
+    body = (
+        "{assert}\n"
+        f"out = m.sanitize_diagnostic('Author' + 'ization: Bea' + 'rer ' + {sec!r})\n"
+        f"assert {sec!r} not in out and '[REDACTED]' in out, out\n"
+        "print('PROBE_OK')\n"
+    )
+
+    # 1. Isolated copy without repo lib/, .skill-everywhere, or ADE_ROOT uses the standalone fallback.
+    iso = tmp_path / "workflows" / "arxiv-iso"
+    shutil.copytree(SKILL_DIR, iso)
+    probe = _fresh_copy_probe(
+        iso, tmp_path, base_env, body.replace("{assert}", "assert m._shared_sanitize_diagnostic is m._fallback_sanitize_diagnostic")
+    )
+    assert probe.returncode == 0, probe.stderr
+    assert "PROBE_OK" in probe.stdout
+
+    # 2. Relative marker (as written by bin/skill-everywhere) is ignored and falls back safely.
+    rel = tmp_path / "workflows" / "arxiv-rel"
+    shutil.copytree(SKILL_DIR, rel)
+    (rel / ".skill-everywhere").write_text("source=djbclark-ade/skills/arxiv-search\n", encoding="utf-8")
+    probe = _fresh_copy_probe(
+        rel, tmp_path, base_env, body.replace("{assert}", "assert m._shared_sanitize_diagnostic is m._fallback_sanitize_diagnostic")
+    )
+    assert probe.returncode == 0, probe.stderr
+
+    # 3. Absolute marker pointing at the source skill resolves the shared redactor.
+    marked = tmp_path / "workflows" / "arxiv-marked"
+    shutil.copytree(SKILL_DIR, marked)
+    (marked / ".skill-everywhere").write_text(f"source={SKILL_DIR}\n", encoding="utf-8")
+    probe = _fresh_copy_probe(
+        marked, tmp_path, base_env, body.replace("{assert}", "assert m._shared_sanitize_diagnostic is not m._fallback_sanitize_diagnostic")
+    )
+    assert probe.returncode == 0, probe.stderr
+
+    # 4. A symlinked marker is never followed.
+    linked = tmp_path / "workflows" / "arxiv-linked"
+    shutil.copytree(SKILL_DIR, linked)
+    real_marker = tmp_path / "real-marker"
+    real_marker.write_text(f"source={SKILL_DIR}\n", encoding="utf-8")
+    (linked / ".skill-everywhere").symlink_to(real_marker)
+    probe = _fresh_copy_probe(
+        linked, tmp_path, base_env, body.replace("{assert}", "assert m._shared_sanitize_diagnostic is m._fallback_sanitize_diagnostic")
+    )
+    assert probe.returncode == 0, probe.stderr
+
+    # 5. A marker with a control character in its source is ignored.
+    ctrl = tmp_path / "workflows" / "arxiv-ctrl"
+    shutil.copytree(SKILL_DIR, ctrl)
+    (ctrl / ".skill-everywhere").write_text(f"source={SKILL_DIR}\u202e\n", encoding="utf-8")
+    probe = _fresh_copy_probe(
+        ctrl, tmp_path, base_env, body.replace("{assert}", "assert m._shared_sanitize_diagnostic is m._fallback_sanitize_diagnostic")
+    )
+    assert probe.returncode == 0, probe.stderr
+
+    # 6. ADE_ROOT resolves the shared redactor; a relative ADE_ROOT does not.
+    env_copy = tmp_path / "workflows" / "arxiv-env"
+    shutil.copytree(SKILL_DIR, env_copy)
+    probe = _fresh_copy_probe(
+        env_copy,
+        tmp_path,
+        {**base_env, "ADE_ROOT": str(REPO_ROOT)},
+        body.replace("{assert}", "assert m._shared_sanitize_diagnostic is not m._fallback_sanitize_diagnostic"),
+    )
+    assert probe.returncode == 0, probe.stderr
+    probe = _fresh_copy_probe(
+        env_copy,
+        tmp_path,
+        {**base_env, "ADE_ROOT": "relative/root"},
+        body.replace("{assert}", "assert m._shared_sanitize_diagnostic is m._fallback_sanitize_diagnostic"),
+    )
+    assert probe.returncode == 0, probe.stderr
+
+    # 7. A repo checkout resolves the shared redactor without any marker or env.
+    probe = _fresh_copy_probe(
+        SKILL_DIR, tmp_path, base_env, body.replace("{assert}", "assert m._shared_sanitize_diagnostic is not m._fallback_sanitize_diagnostic")
+    )
+    assert probe.returncode == 0, probe.stderr
+
+
+def test_load_shared_redactor_returns_fallback_when_import_fails(monkeypatch, tmp_path):
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    (lib / "ade_diag_redact.py").write_text("raise ImportError('boom')\n", encoding="utf-8")
+    monkeypatch.setattr(mod, "_candidate_lib_dirs", lambda: [str(lib)])
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.delitem(sys.modules, "ade_diag_redact", raising=False)
+    try:
+        assert mod._load_shared_redactor() is mod._fallback_sanitize_diagnostic
+    finally:
+        sys.modules["ade_diag_redact"] = ade_diag_redact
+
+
+# ---- Socket / response closing ----------------------------------------------
+
+
+def test_http_error_body_closed_by_fetch_and_main(monkeypatch, capsys):
+    fp = io.BytesIO(b"server said no")
+
+    class _Opener:
+        def open(self, _req, timeout=0.0):
+            raise urllib.error.HTTPError(mod.API_URL, 503, "unavailable", Message(), fp)
+
+    monkeypatch.setattr(mod, "_build_safe_opener", lambda: _Opener())
+    with pytest.raises(urllib.error.HTTPError):
+        mod.fetch("all:ml", 1, "relevance")
+    assert fp.closed is True
+
+    fp2 = io.BytesIO(b"again")
+
+    class _Opener2:
+        def open(self, _req, timeout=0.0):
+            raise urllib.error.HTTPError(mod.API_URL, 429, "slow down", Message(), fp2)
+
+    monkeypatch.setattr(mod, "_build_safe_opener", lambda: _Opener2())
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", ResourceWarning)
+        assert mod.main(["tendcf"]) == 4
+    assert fp2.closed is True
+    assert not [w for w in caught if issubclass(w.category, ResourceWarning)]
+    assert "HTTP 429" in capsys.readouterr().err
+
+
+def test_rejected_redirect_closes_response_body():
+    req = urllib.request.Request(mod.API_URL + "?search_query=all:ml", headers={"User-Agent": mod.USER_AGENT})
+    for target, code in (
+        ("http://export.arxiv.org/api/query", 302),
+        ("https://evil.example/api/query", 302),
+        ("", 302),
+        ("https://export.arxiv.org/api/query?a=1", 304),
+    ):
+        fp = io.BytesIO(b"redirect body")
+        handler = mod._SafeRedirectHandler()
+        with pytest.raises(mod.ArxivSecurityError):
+            handler.redirect_request(req, fp, code, "msg", Message(), target)
+        assert fp.closed is True, (target, code)
+
+    # Too many redirects and loops also close the body; accepted redirects leave it for urllib to drain.
+    handler = mod._SafeRedirectHandler(max_redirects=1)
+    ok_fp = io.BytesIO(b"")
+    nxt = handler.redirect_request(req, ok_fp, 302, "Found", Message(), "https://export.arxiv.org/api/query?b=1")
+    assert nxt.full_url.endswith("b=1")
+    assert ok_fp.closed is False
+    over_fp = io.BytesIO(b"")
+    with pytest.raises(mod.ArxivSecurityError, match="too many"):
+        handler.redirect_request(nxt, over_fp, 302, "Found", Message(), "https://export.arxiv.org/api/query?c=1")
+    assert over_fp.closed is True
+
+    loop_handler = mod._SafeRedirectHandler()
+    first = loop_handler.redirect_request(req, io.BytesIO(b""), 307, "T", Message(), "https://export.arxiv.org/api/query?d=1")
+    loop_fp = io.BytesIO(b"")
+    with pytest.raises(mod.ArxivSecurityError, match="loop"):
+        loop_handler.redirect_request(first, loop_fp, 307, "T", Message(), req.full_url)
+    assert loop_fp.closed is True
+
+    # None / already-closed bodies never raise from the cleanup path.
+    mod._close_quietly(None)
+    closed = io.BytesIO(b"")
+    closed.close()
+    mod._close_quietly(closed)
+
+    class _Boom:
+        def close(self) -> None:
+            raise OSError("close failed")
+
+    mod._close_quietly(_Boom())
