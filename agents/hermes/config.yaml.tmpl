@@ -3,7 +3,7 @@
 # and stay as they are.
 model:
   provider: cline2
-  default: cline2-pass/deepseek-v4-flash
+  default: cline2-pass/deepseek-v4-pro
 providers:
   sipb-llms:
     # via the local sipb-llms-proxy (launchd land.charm.sipb-llms-proxy, 127.0.0.1:8890): fixes
@@ -59,14 +59,13 @@ providers:
     key_env: HERMES_CLINE_API_KEY
     transport: chat_completions
     name: Cline
-    default_model: cline-pass/deepseek-v4-flash
+    default_model: cline-pass/deepseek-v4-pro
     discover_models: false
     models:
       - cline-pass/kimi-k3
       - cline-pass/kimi-k2.7-code
       - cline-pass/kimi-k2.6
       - cline-pass/deepseek-v4-pro
-      - cline-pass/deepseek-v4-flash
       - cline-pass/glm-5.2
       - cline-pass/mimo-v2.5-pro
       - cline-pass/mimo-v2.5
@@ -83,7 +82,6 @@ providers:
       - clinepass-deepseek
       - clinepass-minimax-m3
       - clinepass-kimi-k3
-      - cline2-pass/deepseek-v4-flash
       - cline2-pass/deepseek-v4-pro
       - cline2-pass/kimi-k3
       - cline2-pass/minimax-m3
@@ -99,14 +97,13 @@ providers:
     api: https://api.cline.bot/api/v1
     transport: chat_completions
     name: Cline 2
-    default_model: cline2-pass/deepseek-v4-flash
+    default_model: cline2-pass/deepseek-v4-pro
     discover_models: false
     models:
       - cline2-pass/kimi-k3
       - cline2-pass/kimi-k2.7-code
       - cline2-pass/kimi-k2.6
       - cline2-pass/deepseek-v4-pro
-      - cline2-pass/deepseek-v4-flash
       - cline2-pass/glm-5.2
       - cline2-pass/mimo-v2.5-pro
       - cline2-pass/mimo-v2.5
@@ -141,7 +138,7 @@ compression:
 auxiliary:
   compression:
     provider: cline2
-    model: cline2-pass/deepseek-v4-flash
+    model: cline2-pass/deepseek-v4-pro
     timeout: 300
   background_review:
     enabled: true
@@ -360,7 +357,7 @@ platforms:
 terminal:
   cwd: '~'
 cron:
-  model: cline2-pass/deepseek-v4-flash
+  model: cline2-pass/deepseek-v4-pro
   model_provider: cline2
   provider: cline2
 skills:
@@ -373,7 +370,6 @@ quick_commands:
     target: btw
 litellm:
   model_list:
-    - cline2-pass/deepseek-v4-flash
     - cline2-pass/deepseek-v4-pro
     - cline2-pass/kimi-k3
     - cline2-pass/minimax-m3
