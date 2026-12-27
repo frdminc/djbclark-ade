@@ -2674,7 +2674,7 @@ def test_resume_enforces_freshness_bound_and_max_age(monkeypatch, tmp_path, caps
 
 
 ANTHROPIC = "anthropic/claude-haiku-5-5"
-CURSOR = "cursor/composer-2.5"
+ZAI = "zai/glm-5.3-flash"
 OPENAI = "openai/gpt-6-luna"
 SPEND_RESET = (datetime.now(timezone.utc) + timedelta(days=1)).replace(second=0, microsecond=0)
 SPEND_CAP = ('HTTP 400 {"error":{"type":"invalid_request_error","message":'
@@ -2690,18 +2690,18 @@ def quota_sweep(monkeypatch, tmp_path):
     monkeypatch.setattr(tell, "local_host_name", lambda: "test-host")
     monkeypatch.setattr(r, "operator_disabled", r.pi_blocked_services)
     monkeypatch.setattr(r, "discover", lambda quota: [r.BY_NAME[name] for name in
-                                                    ("anthropic", "cursor", "go", "clinepass")])
+                                                    ("anthropic", "zai", "go", "clinepass")])
     monkeypatch.setattr(r, "provider_models", lambda provider: None)
     monkeypatch.setattr(r, "service_ready", lambda svc: True)
     monkeypatch.setattr(r, "kind_rows", lambda *_: [])
     monkeypatch.setattr(r, "repo_of", lambda cwd: None)
     quota = {"pi": {"remaining": 0, "age_s": 1},
              "anthropic": {"remaining": 74.73, "age_s": 1},
-             "cursor": {"remaining": 80, "age_s": 1},
+             "zai": {"remaining": 80, "age_s": 1},
              "codex": {"remaining": 0, "age_s": 1}}
     monkeypatch.setattr(r, "load_snapshot", lambda *, bypass_memo: (quota, 1))
     client = Daemon(row(LEAD, "idle", provider="pi", model=OPENAI))
-    client.list_models = lambda provider: [{"id": name} for name in (ANTHROPIC, CURSOR, OPENAI)]
+    client.list_models = lambda provider: [{"id": name} for name in (ANTHROPIC, ZAI, OPENAI)]
     session = monitor(client, command=("idle", "--delay", "0", "$loose"))
     events = []
 
@@ -2729,7 +2729,7 @@ def test_quota_switch_plan_and_verified_send(quota_sweep):
     session, client, _, events = quota_sweep
     session.refresh()
     check = session.report("plan", 0, 0)["quota_checks"][0]
-    assert check["planned_model"] in {ANTHROPIC, CURSOR}
+    assert check["planned_model"] in {ANTHROPIC, ZAI}
     assert not events
     session.deliver()
     assert [event[0] for event in events] == ["set", "get", "send"]
@@ -2742,7 +2742,7 @@ def test_healthy_reading_cannot_override_anthropic_latch(quota_sweep):
     tell.pi_defaults.update_block("anthropic", "billing")
     session.refresh()
     session.deliver()
-    assert client.agents[LEAD]["model"] == CURSOR
+    assert client.agents[LEAD]["model"] == ZAI
     assert [event[0] for event in events] == ["set", "get", "send"]
 
 
@@ -2764,7 +2764,7 @@ def test_standing_watcher_reconciles_before_loose_send(quota_sweep):
 
     client.list_workspaces = list_workspaces
     session.refresh()
-    assert client.agents[watcher_id]["model"] in {ANTHROPIC, CURSOR}
+    assert client.agents[watcher_id]["model"] in {ANTHROPIC, ZAI}
     assert any(event[0] == "set" and event[1] == watcher_id for event in events)
     assert not any(event[0] == "send" for event in events)
     assert session.quota_checks[watcher_id]["outcome"] == "standing-watcher reconciled"
@@ -2783,7 +2783,7 @@ def test_standing_watcher_error_state_reconciles_with_quiescent_switch(quota_swe
         if include_background else []
     )
     session.refresh()
-    assert client.agents[watcher_id]["model"] in {ANTHROPIC, CURSOR}
+    assert client.agents[watcher_id]["model"] in {ANTHROPIC, ZAI}
     set_events = [event for event in events if event[0] == "set" and event[1] == watcher_id]
     assert set_events and "--require-quiescent" in set_events[0]
 
@@ -2801,7 +2801,7 @@ def test_standing_watcher_closed_tab_reconciles_without_loose_send(quota_sweep):
         if include_background else []
     )
     session.refresh()
-    assert client.agents[watcher_id]["model"] in {ANTHROPIC, CURSOR}
+    assert client.agents[watcher_id]["model"] in {ANTHROPIC, ZAI}
     assert any(event[0] == "set" and event[1] == watcher_id for event in events)
     assert not any(event[0] == "send" for event in events)
 
@@ -2824,7 +2824,7 @@ def test_standing_watcher_registered_id_reconciles_without_labels(quota_sweep, t
         if include_background else []
     )
     session.refresh()
-    assert client.agents[watcher_id]["model"] in {ANTHROPIC, CURSOR}
+    assert client.agents[watcher_id]["model"] in {ANTHROPIC, ZAI}
     assert any(event[0] == "set" and event[1] == watcher_id for event in events)
     assert not any(event[0] == "send" for event in events)
 
@@ -2850,8 +2850,8 @@ def test_native_and_closed_depleted_and_stale_fail_closed(quota_sweep):
     session, client, quota, events = quota_sweep
     client.agents[LEAD].update(provider="codex", model="gpt-6-luna")
     client.agents[SECOND] = row(SECOND, "closed", provider="pi", model=OPENAI)
-    client.agents[OLD] = row(OLD, "idle", provider="pi", model=CURSOR)
-    quota["cursor"]["age_s"] = tell.router.STALE_SOFT + 1
+    client.agents[OLD] = row(OLD, "idle", provider="pi", model=ZAI)
+    quota["zai"]["age_s"] = tell.router.STALE_SOFT + 1
     session.refresh()
     session.deliver()
     assert events == [("send", OLD)]
@@ -2866,7 +2866,7 @@ def test_techno_euphora_stays_open_weights(quota_sweep):
     quota["go"] = {"pi_account_readings": {"t-e": {"remaining": 0, "age_s": 1},
                                            "dclark": {"remaining": 85, "age_s": 1}}}
     model = "opencode-go-t-e/hy4-flash"
-    catalog = [ANTHROPIC, CURSOR, "opencode-go-dclark/hy4-flash"]
+    catalog = [ANTHROPIC, ZAI, "opencode-go-dclark/hy4-flash"]
     assert tell.choose_sweep_model(model, catalog, quota, set(), "techno-euphora",
                                    "techno-euphora-lead") == catalog[-1]
     assert tell.choose_sweep_model(model, catalog[:2], quota, set(), "techno-euphora",
@@ -2880,11 +2880,11 @@ def test_cap_after_switch_latches_and_tries_one_fallback(quota_sweep):
     session.refresh()
     session.deliver()
     assert client.agents[LEAD]["model"] == ANTHROPIC
-    catalog.append(CURSOR)
+    catalog.append(ZAI)
     fail_quota_turn(session, client, SPEND_CAP)
     session.refresh()
     session.deliver()
-    assert client.agents[LEAD]["model"] == CURSOR
+    assert client.agents[LEAD]["model"] == ZAI
     blocks = json.loads(tell.router.pi_block_state_path().read_text())["blocked"]
     assert blocks["anthropic"]["until"] == SPEND_RESET.isoformat()
     fail_quota_turn(session, client, ACCOUNT_CAP)
@@ -2944,15 +2944,15 @@ def test_idle_spend_cap_is_latched_and_original_pool_is_excluded(quota_sweep):
     client.agents[LEAD].update(model=ANTHROPIC, lastError=SPEND_CAP,
                                updatedAt=datetime.now(timezone.utc).isoformat())
     session.refresh()
-    assert session.report("plan", 0, 0)["quota_checks"][0]["planned_model"] == CURSOR
+    assert session.report("plan", 0, 0)["quota_checks"][0]["planned_model"] == ZAI
     assert not tell.router.pi_blocked_services()
     session.deliver()
-    assert client.agents[LEAD]["model"] == CURSOR
+    assert client.agents[LEAD]["model"] == ZAI
     assert "anthropic" in json.loads(tell.router.pi_block_state_path().read_text())["blocked"]
     fail_quota_turn(session, client, ACCOUNT_CAP)
     session.refresh()
     session.deliver()
-    assert client.agents[LEAD]["model"] == CURSOR
+    assert client.agents[LEAD]["model"] == ZAI
     assert [event[0] for event in events] == ["set", "get", "send"]
 
 
@@ -3042,7 +3042,7 @@ def test_aiuse_capture_checks_exact_pools(monkeypatch, tmp_path, shipped_sweep_a
 
 def test_switch_rechecks_elapsed_age_after_selecting_model(quota_sweep, monkeypatch):
     session, client, quota, events = quota_sweep
-    for pool in ("anthropic", "cursor"):
+    for pool in ("anthropic", "zai"):
         quota[pool]["age_s"] = tell.router.STALE_SOFT - 1
     original = session._final_eligibility_check
 
@@ -3142,9 +3142,9 @@ def test_password_managed_model_helper_uses_child_environment(monkeypatch):
     monkeypatch.setattr(tell, "ss_get_secret_bytes", secret)
     monkeypatch.setattr(tell, "paseo_json", verify)
     monkeypatch.setattr(tell.subprocess, "run", run)
-    mode.model_command("set", LEAD, CURSOR, "--require-idle")
+    mode.model_command("set", LEAD, ZAI, "--require-idle")
     mode.model_command("get", LEAD, "--json")
-    assert calls == [["set", LEAD, CURSOR, "--require-idle", "--host", client.endpoint],
+    assert calls == [["set", LEAD, ZAI, "--require-idle", "--host", client.endpoint],
                      ["get", LEAD, "--json", "--host", client.endpoint]]
     assert client.env["PASEO_PASSWORD"] == "fake-local-only"
 
@@ -3180,7 +3180,7 @@ def test_remote_quota_switch_uses_fleet_latch_or_authenticated_fallback(
     session.deliver()
     assert session.quota_checks[LEAD]["reason"] == expected
     if expected == "exhausted":
-        assert events == [("set", LEAD, CURSOR, "--require-idle"), ("get", LEAD, "--json"), ("send", LEAD)]
+        assert events == [("set", LEAD, ZAI, "--require-idle"), ("get", LEAD, "--json"), ("send", LEAD)]
         assert session.quota_switches[0]["readback_ok"]
     else:
         assert events == []
@@ -3269,7 +3269,7 @@ def test_remote_latch_sources_are_read_once_per_pass(quota_sweep, monkeypatch):
     session.publish_visible_caps()
     session.deliver()
     assert reads == ["target", "fleet"]
-    assert events == [("set", LEAD, CURSOR, "--require-idle"), ("get", LEAD, "--json"), ("send", LEAD)]
+    assert events == [("set", LEAD, ZAI, "--require-idle"), ("get", LEAD, "--json"), ("send", LEAD)]
     report = session.report("progress", 0, 0)
     assert report["skipped_latch_rows"] == 1
     assert report["unknown_latch_rows"] == 1
@@ -3299,7 +3299,7 @@ def test_native_only_pass_skips_latch_io_even_with_a_closed_session(quota_sweep,
 
 def test_parallel_local_latch_blocks_an_unswitched_pi_send(quota_sweep, monkeypatch):
     session, client, _, events = quota_sweep
-    client.agents[LEAD]["model"] = CURSOR
+    client.agents[LEAD]["model"] = ZAI
     session.refresh()
     original_prepare = session.quota_prepare
     original_check = session._final_eligibility_check
@@ -3314,7 +3314,7 @@ def test_parallel_local_latch_blocks_an_unswitched_pi_send(quota_sweep, monkeypa
     def latch_during_final_check(*args, **kwargs):
         nonlocal after_prepare
         if after_prepare:
-            tell.pi_defaults.update_block("cursor", "billing")
+            tell.pi_defaults.update_block("zai", "billing")
             after_prepare = False
         return original_check(*args, **kwargs)
 
@@ -4179,7 +4179,7 @@ def test_deferred_fallback_unresolved_set_readback_persists_and_recovers(
         status="error", provider="pi", model=OPENAI, updatedAt=updated,
         workspaceId=WORKSPACE, cwd=cwd, labels=dict(labels),
     )
-    client.list_models = lambda provider: [{"id": name} for name in (CURSOR, OPENAI)]
+    client.list_models = lambda provider: [{"id": name} for name in (ZAI, OPENAI)]
     fb_updated = tell.agent_updated_epoch(client.agents[LEAD])
     orig_model_cmd = session.model_command
 
@@ -4204,10 +4204,10 @@ def test_deferred_fallback_unresolved_set_readback_persists_and_recovers(
         expected_cwd=cwd, expected_labels=dict(labels),
     )
     session.deliver()
-    assert client.agents[LEAD]["model"] == CURSOR
+    assert client.agents[LEAD]["model"] == ZAI
     assert [e[0] for e in events] == ["set", "get"]
     assert LEAD in session.deferred_fallbacks
-    assert session.deferred_fallbacks[LEAD].pending_switch_model == CURSOR
+    assert session.deferred_fallbacks[LEAD].pending_switch_model == ZAI
     assert session.quota_checks[LEAD]["outcome"] == "switch outcome unresolved; readback unavailable"
 
     if resume_after:
@@ -4217,7 +4217,7 @@ def test_deferred_fallback_unresolved_set_readback_persists_and_recovers(
             resumed = monitor(client, command=("idle", "--delay", "0", "--resume", "$loose"))
             monkeypatch.setattr(resumed, "model_command", orig_model_cmd)
             resumed.seed_from_latest(dir_fd)
-            assert resumed.deferred_fallbacks[LEAD].pending_switch_model == CURSOR
+            assert resumed.deferred_fallbacks[LEAD].pending_switch_model == ZAI
             assert resumed.deferred_fallbacks[LEAD].expected_cwd == cwd
             assert resumed.deferred_fallbacks[LEAD].expected_labels == labels
             resumed.refresh()
@@ -4241,7 +4241,7 @@ def test_deferred_fallback_pending_switch_refuses_unrelated_model_or_workload(qu
     cwd = "/tmp/work-repo"
     labels = {"ade.repo": "repo"}
     client.agents[LEAD].update(
-        status="error", provider="pi", model=CURSOR, updatedAt=updated,
+        status="error", provider="pi", model=ZAI, updatedAt=updated,
         workspaceId=WORKSPACE, cwd=cwd, labels=dict(labels),
     )
     session.refresh()
@@ -4249,7 +4249,7 @@ def test_deferred_fallback_pending_switch_refuses_unrelated_model_or_workload(qu
         LEAD, {LEAD}, "codex", frozenset(), True,
         failed_model=OPENAI, failed_updated_at=tell.agent_updated_epoch(client.agents[LEAD]),
         require_live_workspace=True, workspace_id=WORKSPACE,
-        pending_switch_model=CURSOR, expected_cwd=cwd, expected_labels=dict(labels),
+        pending_switch_model=ZAI, expected_cwd=cwd, expected_labels=dict(labels),
     )
     if tamper == "unrelated_model":
         client.agents[LEAD]["model"] = ANTHROPIC
@@ -4294,12 +4294,12 @@ def test_deferred_fallback_real_guard_remote_transient_refusal_retries(
     monkeypatch.setattr(client, "verify_server", lambda: None, raising=False)
     monkeypatch.setattr(client, "local_latch_records", lambda: {}, raising=False)
     updated = "2026-12-26T12:00:00+00:00"
-    start_model = CURSOR if already_switched else OPENAI
+    start_model = ZAI if already_switched else OPENAI
     client.agents[LEAD].update(
         status="error", provider="pi", model=start_model, updatedAt=updated,
         workspaceId=WORKSPACE, serverId="remote-daemon", labels={},
     )
-    client.list_models = lambda provider: [{"id": name} for name in (CURSOR, OPENAI)]
+    client.list_models = lambda provider: [{"id": name} for name in (ZAI, OPENAI)]
     state = {"fail": True}
 
     class Fleet:
@@ -4332,7 +4332,7 @@ def test_deferred_fallback_real_guard_remote_transient_refusal_retries(
     session.deferred_fallbacks[LEAD] = tell.DeferredFallback(
         LEAD, {LEAD}, "codex", frozenset(), True,
         failed_model=OPENAI, failed_updated_at=tell.agent_updated_epoch(client.agents[LEAD]),
-        switched_model=CURSOR if already_switched else None,
+        switched_model=ZAI if already_switched else None,
     )
     session.deliver()
     assert LEAD in session.deferred_fallbacks
@@ -4663,7 +4663,7 @@ def test_quota_prepare_unresolved_set_exit_followed_by_valid_get_recovers(
         status="error", provider="pi", model=OPENAI, updatedAt=updated,
         workspaceId=WORKSPACE, cwd=cwd, labels=dict(labels),
     )
-    client.list_models = lambda provider: [{"id": name} for name in (CURSOR, OPENAI)]
+    client.list_models = lambda provider: [{"id": name} for name in (ZAI, OPENAI)]
     orig_model_cmd = session.model_command
 
     def unresolved_set(action, target, *args):
@@ -4683,9 +4683,9 @@ def test_quota_prepare_unresolved_set_exit_followed_by_valid_get_recovers(
     )
     session.deliver()
     assert LEAD in session.deferred_fallbacks
-    assert session.deferred_fallbacks[LEAD].pending_switch_model == CURSOR
+    assert session.deferred_fallbacks[LEAD].pending_switch_model == ZAI
     assert session.quota_checks[LEAD]["transient"] is True
-    assert session.quota_checks[LEAD]["pending_replacement"] == CURSOR
+    assert session.quota_checks[LEAD]["pending_replacement"] == ZAI
     assert [e[0] for e in events] == ["set", "get"]
     # Next poll verifies model/workload/workspace/latch and sends without re-calling set.
     monkeypatch.setattr(session, "model_command", orig_model_cmd)
@@ -4698,7 +4698,7 @@ def test_quota_prepare_unresolved_set_exit_followed_by_valid_get_recovers(
 @pytest.mark.parametrize("bad_view", [
     {},
     {"id": LEAD},
-    {"id": LEAD, "provider": "pi", "model": CURSOR},
+    {"id": LEAD, "provider": "pi", "model": ZAI},
 ])
 def test_quota_prepare_incomplete_get_object_is_unverifiable_and_recovers(quota_sweep, monkeypatch, bad_view):
     session, client, _, events = quota_sweep
@@ -4709,7 +4709,7 @@ def test_quota_prepare_incomplete_get_object_is_unverifiable_and_recovers(quota_
         status="error", provider="pi", model=OPENAI, updatedAt=updated,
         workspaceId=WORKSPACE, cwd=cwd, labels=dict(labels),
     )
-    client.list_models = lambda provider: [{"id": name} for name in (CURSOR, OPENAI)]
+    client.list_models = lambda provider: [{"id": name} for name in (ZAI, OPENAI)]
     orig_model_cmd = session.model_command
 
     def incomplete_get(action, target, *args):
@@ -4728,7 +4728,7 @@ def test_quota_prepare_incomplete_get_object_is_unverifiable_and_recovers(quota_
     )
     session.deliver()
     assert LEAD in session.deferred_fallbacks
-    assert session.deferred_fallbacks[LEAD].pending_switch_model == CURSOR
+    assert session.deferred_fallbacks[LEAD].pending_switch_model == ZAI
     assert session.quota_checks[LEAD]["outcome"] == "switch outcome unresolved; readback unavailable"
     assert [e[0] for e in events] == ["set", "get"]
     monkeypatch.setattr(session, "model_command", orig_model_cmd)
@@ -4749,7 +4749,7 @@ def test_quota_prepare_genuine_policy_refusal_pops_fallback(quota_sweep, monkeyp
         status="error", provider="pi", model=OPENAI, updatedAt="2026-12-26T12:00:00+00:00",
         workspaceId=WORKSPACE,
     )
-    client.list_models = lambda provider: [{"id": name} for name in (CURSOR, OPENAI)]
+    client.list_models = lambda provider: [{"id": name} for name in (ZAI, OPENAI)]
 
     def refuse_set(action, target, *args):
         events.append((action, target))
@@ -4811,7 +4811,7 @@ def test_guard_remote_real_fleet_identity_mismatch_is_final_vs_transport_transie
         status="error", provider="pi", model=OPENAI, updatedAt="2026-12-26T12:00:00+00:00",
         workspaceId=WORKSPACE, serverId="remote-daemon", labels={},
     )
-    client.list_models = lambda provider: [{"id": name} for name in (CURSOR, OPENAI)]
+    client.list_models = lambda provider: [{"id": name} for name in (ZAI, OPENAI)]
     state = {"fail": True}
 
     def fetch(agent):
@@ -4922,7 +4922,7 @@ def test_local_enrolled_owner_unverifiable_archive_state_is_transient_vs_archive
         status="error", provider="pi", model=OPENAI, updatedAt="2026-12-26T12:00:00+00:00",
         workspaceId=WORKSPACE, labels={},
     )
-    client.list_models = lambda provider: [{"id": name} for name in (CURSOR, OPENAI)]
+    client.list_models = lambda provider: [{"id": name} for name in (ZAI, OPENAI)]
 
     class FakeCoord:
         def message_owner_address(self, _target):
