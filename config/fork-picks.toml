@@ -1213,7 +1213,7 @@ status = "upstreamed"
 upstream = "https://github.com/getpaseo/paseo/issues/14112"
 trial_required = false
 order = 157
-notes = "2026-12-19/25. Fork PR https://github.com/frdminc/paseo/pull/45 @ 814a83cae2b6afb4d8131699dd005b3e6b68720a, squash-merged to frdminc/paseo:main as 05ca40a1ea1be9c126629109bd272f90665265a8 (server/cli/typecheck/build and 7/8 Playwright shards passed; only unrelated sidebar-reorder flake failed before frdminc/paseo Actions blocked retries). Upstream issue https://github.com/getpaseo/paseo/issues/14112 was closed COMPLETED on 2026-12-20 (closing upstream PR https://github.com/getpaseo/paseo/pull/14117 unmerged), so builds rebased past 2026-12-20 inherit the upstream fix."
+notes = "2026-12-19/25. Fork PR https://github.com/frdminc/paseo/pull/45 @ 814a83cae2b6afb4d8131699dd005b3e6b68720a, squash-merged to frdminc/paseo:main as 05ca40a1ea1be9c126629109bd272f90665265a8 (server/cli/typecheck/build and 7/8 Playwright shards passed; only unrelated sidebar-reorder flake failed before frdminc/paseo Actions blocked retries). Upstream issue https://github.com/getpaseo/paseo/issues/14112 was closed COMPLETED on 2026-12-20 by merged upstream PR https://github.com/getpaseo/paseo/pull/14124 (superseding unmerged https://github.com/getpaseo/paseo/pull/14117 with the same fix and tests), so builds rebased past 2026-12-20 inherit the upstream fix."
 
 [[pick]]
 id = "paseo-queue-promote-admission"
@@ -1238,7 +1238,7 @@ expected_head = "68724cfc2a14c15f58836254668fca2a8db72817"
 intent = "display the queued message count header above the 240 px scrollable queue track while keeping initial hydration out of composer layout so deep queues are not hidden below the scroll fold"
 targets = ["desktop-build-16", "android-build-16"]
 status = "carried"
-upstream = "https://github.com/getpaseo/paseo/issues/13894"
+upstream = "https://github.com/getpaseo/paseo/discussions/14113"
 trial_required = false
 order = 159
-notes = "2026-12-19/25 Fork 16. Fork PR https://github.com/frdminc/paseo/pull/48 @ 68724cfc2a14c15f58836254668fca2a8db72817, squash-merged to frdminc/paseo:main as de58e0f0dcdaff9266a256c5c32c4346cc8d2ac9 (app-tests, typecheck, quality, and 7/8 Playwright shards including composer-queue passed; only unrelated workspace-archive-undo flake in shard 7/8 before frdminc/paseo Actions blocked retries). Related to upstream https://github.com/getpaseo/paseo/issues/13894; no upstream PR yet."
+notes = "2026-12-19/25 Fork 16. Fork PR https://github.com/frdminc/paseo/pull/48 @ 68724cfc2a14c15f58836254668fca2a8db72817, squash-merged to frdminc/paseo:main as de58e0f0dcdaff9266a256c5c32c4346cc8d2ac9 (app-tests, typecheck, quality, and 7/8 Playwright shards including composer-queue passed; only unrelated workspace-archive-undo flake in shard 7/8 before frdminc/paseo Actions blocked retries). Tracks upstream discussion https://github.com/getpaseo/paseo/discussions/14113 (#13894 is a separate closed client sync/relay issue); no upstream PR yet."
