@@ -1063,6 +1063,78 @@ def test_url_userinfo_after_underscore_or_digit_is_scrubbed():
         assert "hunter2pw" not in qa.preview(text)
 
 
+@pytest.mark.parametrize("sep", ["\n", "\r\n", "\r", "\u2028", "\u2029"])
+def test_scrub_and_preview_redact_credentials_across_line_breaks(sep):
+    tok = _join("aaaa", "1111", "bbbb", "2222")
+    basic_tok = _join("cccc", "3333", "dddd", "==")
+    cases = [
+        (_join("Bearer", sep, tok), tok),
+        (_join("Basic", sep, basic_tok), basic_tok),
+        (_join("password=", sep, tok), tok),
+        (_join("password", sep, "=", tok), tok),
+        (_join("token:", sep, tok), tok),
+        (_join("api_key", sep, ":", sep, tok), tok),
+        (_join("Authorization:", sep, tok), tok),
+        (_join("Authorization: ", "Bearer", sep, tok), tok),
+        (_join("Authorization:", sep, "Bearer", sep, tok), tok),
+        (_join("X-Api-Key:", sep, tok), tok),
+        (_join("cu", "rl --token", sep, tok, " ht", "tps://example.invalid"), tok),
+        (_join("cu", "rl -u", sep, "alice:", tok, " ht", "tps://example.invalid"), tok),
+        (_join("cu", "rl -H \"Authorization: Bearer", sep, tok, "\" ht", "tps://example.invalid"), tok),
+        (_join("http.extraheader=", sep, "Authorization: Basic ", basic_tok), basic_tok),
+    ]
+    for raw, needle in cases:
+        scrubbed = qa.scrub(raw)
+        shown = qa.preview(raw, limit=200)
+        assert needle not in scrubbed, f"scrub leaked for {raw!r}: {scrubbed!r}"
+        assert needle not in shown, f"preview leaked for {raw!r}: {shown!r}"
+        assert "[REDACTED]" in scrubbed and "[REDACTED]" in shown
+        assert "\n" not in scrubbed and "\r" not in scrubbed
+        assert qa.scrub(scrubbed) == scrubbed
+
+    # Exact Codex reproduction: bare Bearer + LF + value
+    sample = _join("Bearer", sep, "abcdefgh", "12345678")
+    p = qa.preview(sample)
+    assert "abcdefgh12345678" not in p and "[REDACTED]" in p
+
+    # Multiline PEM and PPK blocks remain redacted alongside trailing newline-split Bearer tokens
+    pem = _join(
+        "-----BE", "GIN RSA PRIVATE KEY-----", sep,
+        "aaaa1111", sep,
+        "-----E", "ND RSA PRIVATE KEY-----", sep,
+        "Bearer", sep, tok,
+    )
+    pem_out = qa.preview(pem, limit=200)
+    assert "aaaa1111" not in pem_out and tok not in pem_out and "[REDACTED]" in pem_out
+
+    ppk = _join(
+        "PuTTY-User-", "Key-File-2: ssh-rsa", sep,
+        "Private-", "Lines: 2", sep,
+        "bbbb2222", sep,
+        "cccc3333", sep,
+        "Private-", "MAC: ", "dddd4444", sep,
+        "Bearer", sep, tok,
+    )
+    ppk_out = qa.preview(ppk, limit=200)
+    assert "bbbb2222" not in ppk_out and "cccc3333" not in ppk_out
+    assert "dddd4444" not in ppk_out and tok not in ppk_out
+    assert "[REDACTED]" in ppk_out
+
+
+def test_scrub_line_break_prose_and_linear_time():
+    import time
+
+    assert qa.preview("Invalid\nbearer\ntoken\nprovided") == "Invalid bearer token provided"
+    assert qa.preview("Bearer\ntoken") == "Bearer token"
+    assert qa.preview("hello\r\nworld") == "hello world"
+
+    for prefix in ("Bearer\n", "Authorization:\n", "password=\n", "token=\n"):
+        t0 = time.monotonic()
+        out = qa.scrub(prefix * 5_000)
+        assert time.monotonic() - t0 < 2.0
+        assert "\n" not in out and "\r" not in out
+
+
 REMOTE = "wss://mac.example.ts.net:7263"
 
 

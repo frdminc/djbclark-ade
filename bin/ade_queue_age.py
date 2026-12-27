@@ -268,6 +268,7 @@ _FORBIDDEN_UNICODE_CATS = frozenset(("Cc", "Cf", "Zl", "Zp", "Cs"))
 _LINE_SEP_RE = re.compile(r"\r\n|\r|\u2028|\u2029")
 _WS_HORIZ_RUN_RE = re.compile(r"[ \t]{2,}")
 _NL_RUN_RE = re.compile(r"\n{2,}")
+_WS_RUN_RE = re.compile(r"[ \t\r\n]+")
 
 # Extra linear-time token shapes applied only to untrusted queued-message previews via scrub()/clean();
 # ade_diag_redact intentionally preserves git SHAs and non-prefixed tokens in diagnostics.
@@ -291,7 +292,14 @@ def sanitize_diagnostic(text: object, limit: Optional[int] = None) -> str:
 
 def scrub(text: str) -> str:
     """Replace secret-shaped substrings with [REDACTED] (a simple shape filter, not a guarantee)."""
-    out = sanitize_diagnostic(text)
+    out = _shared_sanitize_diagnostic(text, max_len=None, single_line=False)
+    if "\n" in out:
+        # Flatten after multiline redaction (PEM/PPK blocks, line-scoped headers) and re-run
+        # so credentials split across normalized line breaks (LF/CRLF/CR/U+2028/U+2029) are redacted
+        # without wrapping empty quotes around bare header labels on the first pass.
+        out = _shared_sanitize_diagnostic(_WS_RUN_RE.sub(" ", out).strip(), max_len=None, single_line=True)
+    else:
+        out = _WS_RUN_RE.sub(" ", out).strip()
     for pat in _PREVIEW_SCRUB_RES:
         out = pat.sub(_REDACTED, out)
     return out
