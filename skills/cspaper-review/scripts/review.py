@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 import errno
 from hashlib import sha256
 from http.client import HTTPException, HTTPSConnection
@@ -58,16 +58,11 @@ DIGITS_FORMAT = re.compile(r"[0-9]+", re.ASCII)
 REVIEW_GET_PATH_FORMAT = re.compile(r"/api/platform/reviews/[A-Za-z0-9_-]{1,128}", re.ASCII)
 
 _SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
-_INPUT_BAD_CHAR_RE = re.compile(
-    "["
-    "\x00-\x1f\x7f-\x9f"
-    "\u00ad\u0600-\u0605\u061c\u06dd\u070f\u0890-\u0891\u08e2\u180e"
-    "\u200b-\u200f\u2028-\u202e\u2060-\u2064\u2066-\u206f\ufeff\ufff9-\ufffb"
-    "\ud800-\udfff"
-    "\U000110bd\U000110cd\U00013430-\U0001343f\U0001bca0-\U0001bca3"
-    "\U0001d173-\U0001d17a\U000e0001\U000e0020-\U000e007f"
-    "]"
-)
+_INPUT_BAD_CHAR_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
+
+
+def _has_input_bad_char(value: str) -> bool:
+    return any(unicodedata.category(ch) in _INPUT_BAD_CHAR_CATEGORIES for ch in value)
 
 
 # ---------- diagnostic sanitization (shared lib/ade_diag_redact.py) ----------
@@ -79,7 +74,8 @@ _FALLBACK_REDACTED = "[REDACTED]"
 _FALLBACK_PLACEHOLDERS = frozenset({"", "...", "[redacted]", "<redacted>", "***", "none", "null", "true", "false"})
 _FALLBACK_KV_STOP = frozenset(" \t\r\n,;\"'}]&)")
 _FALLBACK_BEARER_STOP = frozenset(" \t\r\n\"'\\,;})]")
-_FALLBACK_URL_STOP = frozenset(" \t\r\n\"'<>(),;[]{}|\\^`?#/")
+_FALLBACK_CLI_STOP = frozenset(" \t\r\n\"'")
+_FALLBACK_URL_STOP = frozenset(" \t\r\n\"'<>{}|\\^`?#/")
 _FALLBACK_ANSI_RE = re.compile(
     r"\x1b\[[0-?]*[ -/]*[@-~]"
     r"|\x1b\][^\x07\x9c\x1b\r\n]*(?:\x07|\x9c|\x1b\\|(?=[\r\n\x1b])|$)"
@@ -116,12 +112,26 @@ _FALLBACK_TOKEN_RE = re.compile(
     re.ASCII,
 )
 _FALLBACK_BEARER_HEAD_RE = re.compile(r"(?<![A-Za-z0-9_-])Bearer[ \t]+", re.IGNORECASE)
+_FALLBACK_CURL_SHORT = r"[sSLfkivgGNqI046]"
+_FALLBACK_CURL_USER_ATTACHED = r"[sSLfkiv046]"
+_FALLBACK_CLI_FLAG_RE = re.compile(
+    r"(?<![A-Za-z0-9-])--(?:token|api[-_]key|password|secret|auth|oauth2-bearer|bearer)"
+    r"(?P<sep>[ \t]+(?:=[ \t]*)?|=[ \t]*)",
+    re.IGNORECASE,
+)
+_FALLBACK_CLI_USER_RE = re.compile(
+    r"(?<![A-Za-z0-9-])(?:--user(?:[ \t]+(?:=[ \t]*)?|=[ \t]*|\\?[\"'],[ \t]*(?=\\?[\"']))"
+    r"|(?-i:-" + _FALLBACK_CURL_SHORT + r"*u)(?:[ \t]+|\\?[\"'],[ \t]*(?=\\?[\"'])))"
+    r"|(?:(?<![A-Za-z0-9-\"'])(?-i:-" + _FALLBACK_CURL_SHORT + r"*u)(?=\\?[\"'])"
+    r"|(?<![A-Za-z0-9-])(?-i:-" + _FALLBACK_CURL_USER_ATTACHED + r"*u)(?![ \t=\"'-])(?!\\[\"']))",
+    re.IGNORECASE,
+)
 _FALLBACK_KV_HEAD_RE = re.compile(
     r"(?<![A-Za-z0-9])(?:api[-_]?key|access[-_]?key|secret[-_]?key|client[-_]?secret|private[-_]?key"
     r"|auth[-_]?token|refresh[-_]?token|session[-_]?id|session[-_]?token|signing[-_]?key"
     r"|webhook[-_]?secret|webhook[-_]?url|consumer[-_]?key"
     r"|(?:db[-_]?)?password|passphrase|passwd|pwd|secret|token|cookie|credentials?|x-api-key)"
-    r"(?![A-Za-z0-9_-])(?:\\?[\"'])?[ \t]*[:=][ \t]*",
+    r"(?![A-Za-z0-9_-])(?:\\?[\"'])?[ \t\n]*[:=][ \t\n]*",
     re.IGNORECASE,
 )
 _FALLBACK_WS_RE = re.compile(r"\s+")
@@ -197,6 +207,7 @@ def _fallback_redact_values(
     stop_chars: frozenset[str],
     *,
     single_line: bool,
+    transform: Callable[[re.Match[str], str, str], str | None] | None = None,
 ) -> str:
     """Redact quoted, JSON-escaped quoted, unclosed-quoted, and unquoted values in O(N)."""
     out: list[str] = []
@@ -228,13 +239,34 @@ def _fallback_redact_values(
                     break
                 i += 1
             val_end = after = i
-        if text[val_start:val_end].strip().lower() in _FALLBACK_PLACEHOLDERS:
-            continue
+        val = text[val_start:val_end]
+        if transform is None:
+            if val.strip().lower() in _FALLBACK_PLACEHOLDERS:
+                continue
+            repl = _FALLBACK_REDACTED
+        else:
+            repl = transform(match, quote, val)
+            if repl is None:
+                continue
         closing = quote if (single_line and quote and val_end == after) else text[val_end:after]
-        out.append(text[pos:start] + quote + _FALLBACK_REDACTED + closing)
+        out.append(text[pos:start] + quote + repl + closing)
         pos = after
     out.append(text[pos:])
     return "".join(out)
+
+
+def _fallback_cli_flag_repl(match: re.Match[str], quote: str, val: str) -> str | None:
+    sep = match.group("sep") or ""
+    if val.strip().lower() in _FALLBACK_PLACEHOLDERS or (not quote and "=" not in sep and val.startswith("--")):
+        return None
+    return _FALLBACK_REDACTED
+
+
+def _fallback_cli_user_repl(_match: re.Match[str], _quote: str, val: str) -> str | None:
+    colon = val.find(":")
+    if colon == -1 or val[colon + 1 :].strip().lower() in _FALLBACK_PLACEHOLDERS:
+        return None
+    return val[: colon + 1] + _FALLBACK_REDACTED
 
 
 def _fallback_redact_pem(text: str) -> str:
@@ -348,6 +380,12 @@ def _fallback_sanitize_diagnostic(
     text = _fallback_redact_pem(text)
     text = _fallback_redact_url_userinfo(_FALLBACK_TOKEN_RE.sub(_FALLBACK_REDACTED, text))
     text = _fallback_redact_values(text, _FALLBACK_BEARER_HEAD_RE, _FALLBACK_BEARER_STOP, single_line=single_line)
+    text = _fallback_redact_values(
+        text, _FALLBACK_CLI_FLAG_RE, _FALLBACK_CLI_STOP, single_line=single_line, transform=_fallback_cli_flag_repl
+    )
+    text = _fallback_redact_values(
+        text, _FALLBACK_CLI_USER_RE, _FALLBACK_CLI_STOP, single_line=single_line, transform=_fallback_cli_user_repl
+    )
     text = _fallback_redact_values(text, _FALLBACK_KV_HEAD_RE, _FALLBACK_KV_STOP, single_line=single_line)
     if single_line:
         text = _FALLBACK_WS_RE.sub(" ", text).strip()
@@ -427,7 +465,7 @@ def _validate_text_input(value: object, max_len: int, label: str) -> str:
         raise ValueError(f"{label} must be a string")
     if not value:
         raise ValueError(f"{label} must not be empty")
-    if _INPUT_BAD_CHAR_RE.search(value):
+    if _has_input_bad_char(value):
         raise ValueError(f"{label} contains forbidden control or format characters")
     _check_utf8_len(value, max_len, label)
     return value
@@ -474,7 +512,7 @@ def _validate_agent(agent: object) -> str:
 
 
 def _validate_job_id(job: object) -> str:
-    if not isinstance(job, str) or not job or _INPUT_BAD_CHAR_RE.search(job):
+    if not isinstance(job, str) or not job or _has_input_bad_char(job):
         raise ValueError("CSPaper did not return a valid job ID")
     if len(job) > MAX_JOB_LEN or not JOB_FORMAT.fullmatch(job):
         raise ValueError("CSPaper did not return a valid job ID")
@@ -488,7 +526,7 @@ def _validate_digest(digest: object, label: str = "PDF SHA-256") -> str:
 
 
 def _validate_api_key(key: object) -> str:
-    if not isinstance(key, str) or len(key) > MAX_KEY_LEN or _INPUT_BAD_CHAR_RE.search(key):
+    if not isinstance(key, str) or len(key) > MAX_KEY_LEN or _has_input_bad_char(key):
         raise ValueError("enroll a csp_live_ CSPaper key and use sudo-secretspec run")
     if not KEY_FORMAT.fullmatch(key):
         raise ValueError("enroll a csp_live_ CSPaper key and use sudo-secretspec run")
@@ -513,7 +551,7 @@ def _validate_headers(headers: Mapping[str, str] | None) -> dict[str, str]:
 def _validate_request_target(method: object, path: object) -> tuple[str, str]:
     if not isinstance(method, str) or method not in ALLOWED_METHODS:
         raise ValueError("unsupported HTTP method")
-    if not isinstance(path, str) or not path or _INPUT_BAD_CHAR_RE.search(path):
+    if not isinstance(path, str) or not path or _has_input_bad_char(path):
         raise ValueError("invalid API request path")
     if path.startswith("//") or "?" in path or "#" in path or "\\" in path:
         raise ValueError("invalid API request path")
@@ -905,7 +943,7 @@ def submit(args: argparse.Namespace) -> None:
         print(f"PDF SHA-256 {digest}\nAgent {agent}\nDestination https://{HOST}{REVIEW_PATH}"
               f"\nJob receipt {state_path}")
         return
-    if not isinstance(args.confirm_upload, str) or _INPUT_BAD_CHAR_RE.search(args.confirm_upload):
+    if not isinstance(args.confirm_upload, str) or _has_input_bad_char(args.confirm_upload):
         raise ValueError("PDF SHA-256 changed since preview")
     if args.confirm_upload != digest:
         raise ValueError("PDF SHA-256 changed since preview")
@@ -925,6 +963,8 @@ def submit(args: argparse.Namespace) -> None:
     print(f"Accepted review job {job}", flush=True)
     raw_status = result.get("status", "PENDING")
     if not isinstance(raw_status, str) or len(raw_status) > MAX_STATUS_LEN or not STATUS_TEXT_FORMAT.fullmatch(raw_status):
+        record.update(job_id=job, status="STATUS_UNKNOWN")
+        save_state(state_path, record, replace=True)
         raise ValueError("CSPaper returned an invalid job status")
     record.update(job_id=job, status=raw_status)
     save_state(state_path, record, replace=True)

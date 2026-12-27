@@ -388,6 +388,40 @@ def test_input_home_path_validation_and_keyboard_interrupt(tmp_path, monkeypatch
     assert "[REDACTED]" in err
 
 
+@pytest.mark.parametrize("bad_status", [None, 123, "bad status!", "a" * 65])
+def test_submit_persists_job_id_before_rejecting_invalid_status(tmp_path, monkeypatch, bad_status):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("CSPAPER_API_KEY", _dummy_key())
+    pdf = tmp_path / "draft.pdf"
+    pdf.write_bytes(b"%PDF-1.7\nexample")
+    digest = sha256(pdf.read_bytes()).hexdigest()
+    args = SimpleNamespace(pdf=pdf, agent="example", confirm_upload=digest)
+
+    client = load_client()
+    monkeypatch.setattr(client, "request", lambda *_a, **_k: {"job_id": "review-123", "status": bad_status})
+    with pytest.raises(ValueError, match="invalid job status"):
+        client.submit(args)
+
+    receipt = client.receipt_path(digest, args.agent)
+    assert receipt.stat().st_mode & 0o777 == 0o600
+    record = json.loads(receipt.read_text(encoding="utf-8"))
+    assert record["job_id"] == "review-123"
+    assert record["status"] == "STATUS_UNKNOWN"
+
+    out = tmp_path / "review.md"
+    monkeypatch.setattr(client, "request", lambda *_a, **_k: {"status": "COMPLETED", "result": "ok"})
+    assert client.status(SimpleNamespace(state=receipt, output=out)) == 0
+    assert out.read_text(encoding="utf-8") == "ok\n"
+
+
+def test_input_bad_char_categories_and_allowed_text():
+    client = load_client()
+    for ch in ("\x00", "\x1f", "\x7f", "\u00ad", "\u2028", "\u2029", "\u202e", "\ud800", "\U00013430", "\U000e0020"):
+        assert client._has_input_bad_char(f"ok{ch}x") is True
+    for text in ("plain-id_1.0", "caf\u00e9", "/tmp/draft.pdf"):
+        assert client._has_input_bad_char(text) is False
+
+
 def _load_isolated_review(tmp_path, monkeypatch, *, marker_source=None, ade_root=None):
     """Load a copied review.py outside the repo tree without access to lib/ade_diag_redact.py."""
     import builtins
@@ -539,6 +573,13 @@ def test_standalone_fallback_quoted_and_unclosed_secrets_and_linear_time(tmp_pat
     bearer = _join("Bea", "rer")
     tok_key = _join("to", "ken")
     api_key = _join("api_", "key")
+    pwd_key = _join("pass", "word")
+    tool = _join("cu", "rl")
+    usr_flag = _join("--", "user")
+    cli_short = _join(tool, " ", "-u", " user:", sec)
+    cli_long = _join(tool, " ", usr_flag, "=user:", sec)
+    git_push = "git push -u origin HEAD:refs/heads/main"
+    usr_agent = _join(tool, " ", usr_flag, "-agent", " app:1.0")
 
     cases = [
         # Single-quoted, double-quoted, JSON-escaped quoted, escaped inner quote, and unclosed quoted.
@@ -552,19 +593,48 @@ def test_standalone_fallback_quoted_and_unclosed_secrets_and_linear_time(tmp_pat
         (_join(bearer, ' "', sec, "\nnext"), (sec,), f'{bearer} "{red}" next'),
         (_join(tok_key, "='", sec, " part2'"), (sec, "part2"), f"{tok_key}='{red}'"),
         (_join('{"', tok_key, '": "', sec, ' part2"}'), (sec, "part2"), f'{{"{tok_key}": "{red}"}}'),
+        (_join('{"', tok_key, '":\n"', sec, '"}'), (sec,), f'{{"{tok_key}": "{red}"}}'),
+        (_join('{"', tok_key, '"\n:\n"', sec, '"}'), (sec,), f'{{"{tok_key}" : "{red}"}}'),
+        (_join(tok_key, "=\n", sec), (sec,), f"{tok_key}= {red}"),
         (_join('{\\"', api_key, '\\":\\"', sec, ' part2\\"}'), (sec, "part2"), f'{{\\"{api_key}\\":\\"{red}\\"}}'),
         (_join('{\\"', tok_key, '\\":\\"', sec, '\\\\\\"', sec, '\\"}'), (sec,), f'{{\\"{tok_key}\\":\\"{red}\\"}}'),
         (_join(tok_key, '="', sec, " unclosed"), (sec, "unclosed"), f'{tok_key}="{red}"'),
         (_join(tok_key, "='", sec, " unclosed"), (sec, "unclosed"), f"{tok_key}='{red}'"),
         (_join('\\"', tok_key, '\\":\\"', sec, " unclosed"), (sec, "unclosed"), f'\\"{tok_key}\\":\\"{red}\\"'),
         (_join(tok_key, "=", sec), (sec,), f"{tok_key}={red}"),
-        # Provider keys, URL userinfo, PEM, and ANSI/control/bidi/surrogate stripping.
+        # Provider keys, URL userinfo (incl. RFC 3986 sub-delims & redacted brackets), PEM, and ANSI/control/bidi/surrogate stripping.
         (csp_val, (csp_val,), red),
         (gh_val, (gh_val,), red),
         (sk_val, (sk_val,), red),
         (_join("https://user:", sec, "@example.com/p"), (sec,), f"https://{red}@example.com/p"),
+        (_join("https://user:a,b;c(d)@example.com/p"), ("a,b;c(d)",), f"https://{red}@example.com/p"),
+        (_join("https://user:", gh_val, "_tail@example.com/p"), (gh_val, "_tail"), f"https://{red}@example.com/p"),
         (pem, (pem_body,), red),
         ("\x1b]0;t\x07\x1b[31mok\x1b[0m\u202e\x00\ud800", ("\x1b", "\u202e", "\ud800"), "ok"),
+        # CLI user and credential flags (short, long, attached, quoted, escaped, array, multi-colon, placeholders).
+        (cli_short, (sec,), _join(tool, " ", "-u", " user:", red)),
+        (cli_long, (sec,), _join(tool, " ", usr_flag, "=user:", red)),
+        (_join(tool, " ", usr_flag, " user:", sec), (sec,), _join(tool, " ", usr_flag, " user:", red)),
+        (_join(tool, " -su user:", sec), (sec,), _join(tool, " -su user:", red)),
+        (_join(tool, " -uuser:", sec), (sec,), _join(tool, " -uuser:", red)),
+        (_join(tool, ' -u "user:', sec, ' part2"'), (sec, "part2"), _join(tool, ' -u "user:', red, '"')),
+        (_join(tool, " ", usr_flag, '="user:', sec, ' part2"'), (sec, "part2"), _join(tool, " ", usr_flag, '="user:', red, '"')),
+        (_join(tool, " -u 'user:", sec, "'"), (sec,), _join(tool, " -u 'user:", red, "'")),
+        (_join(tool, ' -u \\"user:', sec, '\\"'), (sec,), _join(tool, ' -u \\"user:', red, '\\"')),
+        (_join('["', "-u", '", "user:', sec, '"]'), (sec,), _join('["', "-u", '", "user:', red, '"]')),
+        (_join(tool, " -u user:part1:", sec), ("part1", sec), _join(tool, " -u user:", red)),
+        (_join(tool, " -u user:"), (), _join(tool, " -u user:")),
+        (_join(tool, " -u user:", red), (), _join(tool, " -u user:", red)),
+        (_join(tool, " -u user:null"), (), _join(tool, " -u user:null")),
+        (git_push, (), git_push),
+        (usr_agent, (), usr_agent),
+        (_join("--", tok_key, " ", sec), (sec,), _join("--", tok_key, " ", red)),
+        (_join("--", tok_key, "=", sec), (sec,), _join("--", tok_key, "=", red)),
+        (_join("--", pwd_key, " ", sec), (sec,), _join("--", pwd_key, " ", red)),
+        (_join("--", pwd_key, "=", sec), (sec,), _join("--", pwd_key, "=", red)),
+        (_join("--", tok_key, ' "', sec, ' p2"'), (sec, "p2"), _join("--", tok_key, ' "', red, '"')),
+        (_join("--", tok_key, " ", red), (), _join("--", tok_key, " ", red)),
+        (_join("--", tok_key, " --verbose"), (), _join("--", tok_key, " --verbose")),
     ]
     for sample, forbidden, expected in cases:
         out = isolated.sanitize_diagnostic(sample)
@@ -573,11 +643,17 @@ def test_standalone_fallback_quoted_and_unclosed_secrets_and_linear_time(tmp_pat
             assert item not in out, f"leaked {item!r} in {out!r}"
         assert isolated.sanitize_diagnostic(out) == out
 
-    # single_line=False preserves newlines without fabricating closing quotes.
+    # single_line=False preserves newlines without fabricating closing quotes and still redacts newline KV.
     unclosed_ml = _join(tok_key, '="', sec, "\nnext")
     ml_out = isolated.sanitize_diagnostic(unclosed_ml, single_line=False)
     assert ml_out == f'{tok_key}="{red}\nnext'
     assert isolated.sanitize_diagnostic(ml_out, single_line=False) == ml_out
+
+    kv_nl_ml = _join('{"', tok_key, '":\n"', sec, '"}')
+    kv_nl_out = isolated.sanitize_diagnostic(kv_nl_ml, single_line=False)
+    assert kv_nl_out == f'{{"{tok_key}":\n"{red}"}}'
+    assert sec not in kv_nl_out
+    assert isolated.sanitize_diagnostic(kv_nl_out, single_line=False) == kv_nl_out
 
     # Non-splitting truncation for [REDACTED] and UTF-8 / combining characters.
     assert isolated._truncate_safe_len(f"ab{red}cd", max_len=8) == "ab..."
@@ -591,7 +667,7 @@ def test_standalone_fallback_quoted_and_unclosed_secrets_and_linear_time(tmp_pat
         isolated.sanitize_diagnostic("ok", max_bytes=False)
     assert isolated.sanitize_diagnostic("ok", max_len=0) == ""
 
-    # Linear-time check on 50k adversarial unclosed/backslash/quote inputs (zero ReDoS).
+    # Linear-time check on 50k adversarial unclosed/backslash/quote/CLI/URL inputs (zero ReDoS).
     n = 50_000
     adv_cases = {
         "bearer_open_dq": _join(bearer, ' "') + ("a" * n),
@@ -600,6 +676,11 @@ def test_standalone_fallback_quoted_and_unclosed_secrets_and_linear_time(tmp_pat
         "kv_open_esc": _join('\\"', tok_key, '\\":\\"') + ("\\" * n),
         "kv_esc_quotes": _join(tok_key, '="') + ('\\"' * (n // 2)),
         "kv_spam": _join(tok_key, '="x" ') * (n // 10),
+        "kv_nl_spam": _join(tok_key, ':\n"x"\n') * (n // 10),
+        "cli_short_flags": "-" + ("s" * n) + "u a:b",
+        "cli_user_spaces": _join(usr_flag) + (" " * n) + "a:b",
+        "cli_tok_spaces": _join("--", tok_key) + (" " * n) + "x",
+        "url_subdelims": "https://u:" + (",;" * (n // 2)) + "@example.com/",
     }
     for name, sample in adv_cases.items():
         timings = []
