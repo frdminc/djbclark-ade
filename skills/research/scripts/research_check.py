@@ -26,6 +26,7 @@ from __future__ import annotations
 import html
 import http.client
 import http.cookiejar
+import io
 import json
 import math
 import os
@@ -216,33 +217,44 @@ def _open_dir_nofollow(path: Path) -> int:
     return os.open(raw, flags)
 
 
-def _read_fd_bounded(fd: int, max_bytes: int, label: str) -> bytes:
+def _read_fd_bounded(fd: int, max_bytes: int, label: str, *, allow_truncate: bool = False) -> bytes:
     st = os.fstat(fd)
     if not stat.S_ISREG(st.st_mode):
         raise OSError(f"{label} is not a regular file")
-    if st.st_size > max_bytes:
+    if not allow_truncate and st.st_size > max_bytes:
         raise OSError(f"{label} exceeds {max_bytes} byte limit")
     chunks: list[bytes] = []
     total = 0
     while True:
-        chunk = os.read(fd, min(_HTTP_CHUNK_BYTES, max_bytes - total + 1))
+        remaining = max_bytes - total
+        if allow_truncate and remaining <= 0:
+            break
+        read_size = min(_HTTP_CHUNK_BYTES, remaining if allow_truncate else remaining + 1)
+        chunk = os.read(fd, read_size)
         if not chunk:
             break
         total += len(chunk)
-        if total > max_bytes:
+        if not allow_truncate and total > max_bytes:
             raise OSError(f"{label} exceeds {max_bytes} byte limit")
         chunks.append(chunk)
     return b"".join(chunks)
 
 
-def _read_file_bytes(path: Path, max_bytes: int, *, dir_fd: int | None = None, name: str | None = None) -> bytes:
+def _read_file_bytes(
+    path: Path,
+    max_bytes: int,
+    *,
+    dir_fd: int | None = None,
+    name: str | None = None,
+    allow_truncate: bool = False,
+) -> bytes:
     target = name if dir_fd is not None and name is not None else str(path)
     if not target or "\x00" in target:
         raise OSError("invalid file path")
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
     fd = os.open(target, flags, dir_fd=dir_fd) if dir_fd is not None else os.open(target, flags)
     try:
-        return _read_fd_bounded(fd, max_bytes, str(path))
+        return _read_fd_bounded(fd, max_bytes, str(path), allow_truncate=allow_truncate)
     finally:
         os.close(fd)
 
@@ -254,8 +266,9 @@ def _read_text_file(
     errors: str = "strict",
     dir_fd: int | None = None,
     name: str | None = None,
+    allow_truncate: bool = False,
 ) -> str:
-    data = _read_file_bytes(path, max_bytes, dir_fd=dir_fd, name=name)
+    data = _read_file_bytes(path, max_bytes, dir_fd=dir_fd, name=name, allow_truncate=allow_truncate)
     return data.decode("utf-8", errors=errors)
 
 
@@ -320,7 +333,13 @@ def _atomic_write_text(path: Path, text: str, mode: int = 0o600) -> None:
     _atomic_write_bytes(path, text.encode("utf-8"), mode=mode)
 
 
-def _read_source_text(run: Path, sid: str, max_bytes: int = MAX_SOURCE_BYTES) -> str | None:
+def _read_source_text(
+    run: Path,
+    sid: str,
+    max_bytes: int = MAX_SOURCE_BYTES,
+    *,
+    allow_truncate: bool = False,
+) -> str | None:
     if not _validate_source_id(sid):
         return None
     sources_dir = run / "sources"
@@ -329,7 +348,14 @@ def _read_source_text(run: Path, sid: str, max_bytes: int = MAX_SOURCE_BYTES) ->
     except OSError:
         return None
     try:
-        return _read_text_file(sources_dir / f"{sid}.txt", max_bytes, errors="replace", dir_fd=dir_fd, name=f"{sid}.txt")
+        return _read_text_file(
+            sources_dir / f"{sid}.txt",
+            max_bytes,
+            errors="replace",
+            dir_fd=dir_fd,
+            name=f"{sid}.txt",
+            allow_truncate=allow_truncate,
+        )
     except (OSError, UnicodeDecodeError):
         return None
     finally:
@@ -355,25 +381,26 @@ def load_evidence(run: Path) -> list[dict[str, Any]]:
     except (OSError, UnicodeDecodeError) as exc:
         die(f"cannot read {path}: {exc}")
     rows: list[dict[str, Any]] = []
-    for n, line in enumerate(raw.splitlines(), 1):
-        line = line.strip()
-        if not line:
-            continue
-        if len(line.encode("utf-8")) > MAX_EVIDENCE_LINE_BYTES:
-            die(f"{path}:{n}: line exceeds {MAX_EVIDENCE_LINE_BYTES} byte limit")
-        try:
-            row = json.loads(line, parse_constant=_reject_json_constant)
-        except (json.JSONDecodeError, ValueError, RecursionError) as exc:
-            die(f"{path}:{n}: bad JSON ({exc})")
-        if (
-            not isinstance(row, dict)
-            or not isinstance(row.get("id"), str)
-            or not row["id"].strip()
-            or any(c in row["id"] for c in ("\x00", "\r", "\n"))
-        ):
-            die(f"{path}:{n}: row is not an object with a valid string id")
-        row["_line"] = n
-        rows.append(row)
+    with io.StringIO(raw, newline=None) as stream:
+        for n, line in enumerate(stream, 1):
+            line = line.strip()
+            if not line:
+                continue
+            if len(line.encode("utf-8")) > MAX_EVIDENCE_LINE_BYTES:
+                die(f"{path}:{n}: line exceeds {MAX_EVIDENCE_LINE_BYTES} byte limit")
+            try:
+                row = json.loads(line, parse_constant=_reject_json_constant)
+            except (json.JSONDecodeError, ValueError, RecursionError) as exc:
+                die(f"{path}:{n}: bad JSON ({exc})")
+            if (
+                not isinstance(row, dict)
+                or not isinstance(row.get("id"), str)
+                or not row["id"].strip()
+                or any(c in row["id"] for c in ("\x00", "\r", "\n"))
+            ):
+                die(f"{path}:{n}: row is not an object with a valid string id")
+            row["_line"] = n
+            rows.append(row)
     return rows
 
 
@@ -1054,7 +1081,7 @@ def is_excerpt(run: Path, row: dict[str, Any], cache: dict[str, bool]) -> bool:
         return True
     sid = str(row.get("source_id", ""))
     if sid not in cache:
-        head_raw = _read_source_text(run, sid, MAX_EXCERPT_HEAD_BYTES)
+        head_raw = _read_source_text(run, sid, MAX_EXCERPT_HEAD_BYTES, allow_truncate=True)
         head = head_raw[:800] if head_raw is not None else ""
         m = re.search(r"^# content_type:(.*)$", head, re.M)
         cache[sid] = bool(m and EXCERPT_RE.search(m.group(1)))

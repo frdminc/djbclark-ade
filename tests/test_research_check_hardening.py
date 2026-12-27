@@ -553,3 +553,109 @@ def test_cli_guards_probe_validation_and_keyboard_interrupt(tmp_path: Path, monk
     assert via_lines == ["# via_proxy: false"]
     assert stat.S_IMODE((tmp_path / "sources" / "hdr1.txt").stat().st_mode) == 0o600
     assert sys.executable
+
+
+def test_is_excerpt_reads_prefix_of_large_file_and_keeps_symlink_fifo_guards(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    mod = _load()
+    run = tmp_path / "run"
+    sources = run / "sources"
+    sources.mkdir(parents=True)
+
+    # Larger than MAX_EXCERPT_HEAD_BYTES (4096), with a 3-byte UTF-8 char straddling byte 4096.
+    header = "# content_type: search-result excerpt\n"
+    pad_len = mod.MAX_EXCERPT_HEAD_BYTES - len(header.encode("utf-8")) - 1
+    big_excerpt = sources / "big_exc.txt"
+    big_excerpt.write_bytes(header.encode("utf-8") + (b"a" * pad_len) + "\u2026".encode("utf-8") + (b"b" * 4096))
+    assert big_excerpt.stat().st_size > mod.MAX_EXCERPT_HEAD_BYTES
+
+    big_plain = sources / "big_plain.txt"
+    big_plain.write_text("# content_type: text/html\n" + ("word " * 1500), encoding="utf-8")
+    assert big_plain.stat().st_size > mod.MAX_EXCERPT_HEAD_BYTES
+
+    # Default strict read still rejects oversized files; prefix read returns exact bounded bytes.
+    assert mod._read_source_text(run, "big_exc", mod.MAX_EXCERPT_HEAD_BYTES) is None
+    prefix = mod._read_source_text(run, "big_exc", mod.MAX_EXCERPT_HEAD_BYTES, allow_truncate=True)
+    assert prefix is not None and prefix.startswith(header)
+    with big_excerpt.open("rb") as fh:
+        assert mod._read_fd_bounded(fh.fileno(), 0, str(big_excerpt), allow_truncate=True) == b""
+
+    # Symlink and FIFO protections remain enforced under allow_truncate=True.
+    outside = tmp_path / "outside.txt"
+    outside.write_text(header + ("x" * 6000), encoding="utf-8")
+    sym = sources / "sym_exc.txt"
+    sym.symlink_to(outside)
+    assert mod._read_source_text(run, "sym_exc", mod.MAX_EXCERPT_HEAD_BYTES, allow_truncate=True) is None
+    assert mod.is_excerpt(run, {"id": "E0002", "source_id": "sym_exc"}, {}) is False
+
+    fifo = sources / "fifo_exc.txt"
+    os.mkfifo(str(fifo))
+    assert mod._read_source_text(run, "fifo_exc", mod.MAX_EXCERPT_HEAD_BYTES, allow_truncate=True) is None
+    assert mod.is_excerpt(run, {"id": "E0003", "source_id": "fifo_exc"}, {}) is False
+
+    # is_excerpt, cmd_gate, and cmd_claims classify the oversized excerpt as an excerpt lead.
+    assert mod.is_excerpt(run, {"id": "E0001", "source_id": "big_exc"}, {}) is True
+    assert mod.is_excerpt(run, {"id": "E0004", "source_id": "big_plain"}, {}) is False
+    mod.save_evidence(run, [{"id": "E0001", "source_id": "big_exc", "family": "web", "quote": "excerpt text"}])
+    (run / "report.md").write_text("Claim cites [E0001].\n", encoding="utf-8")
+
+    assert mod.cmd_gate(run, min_rows=1, min_families=1) == 1
+    gate_out = capsys.readouterr().out
+    assert "0 rows" in gate_out and "1 excerpt rows excluded" in gate_out
+
+    assert mod.cmd_claims(run) == 0
+    claims_out = capsys.readouterr().out
+    assert "E0001" in claims_out and "excerpt" in claims_out.lower()
+
+
+def test_load_evidence_preserves_unicode_separators_and_round_trips(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    mod = _load()
+    run = tmp_path / "run"
+    sources = run / "sources"
+    sources.mkdir(parents=True)
+    ev_path = run / "evidence.jsonl"
+
+    # Initial escaped separators load cleanly, then cmd_quotes rewrites them via ensure_ascii=False.
+    quote_ls = "alpha\u2028beta\u2029gamma\u0085delta"
+    (sources / "src1.txt").write_text(
+        f"# content_type: text/plain\n{quote_ls}\nok\u2028two\nok\u2029three\n",
+        encoding="utf-8",
+    )
+    escaped_quote = r"alpha\u2028beta\u2029gamma\u0085delta"
+    ev_path.write_text(
+        f'{{"id":"E0001","source_id":"src1","quote":"{escaped_quote}"}}\r\n'
+        '{"id":"E0002","source_id":"src1","quote":"ok\u2028two"}\r'
+        '{"id":"E0003","source_id":"src1","quote":"ok\u2029three"}\n',
+        encoding="utf-8",
+    )
+
+    loaded = mod.load_evidence(run)
+    assert [r["id"] for r in loaded] == ["E0001", "E0002", "E0003"]
+    assert [r["_line"] for r in loaded] == [1, 2, 3]
+    assert loaded[0]["quote"] == quote_ls
+    assert loaded[1]["quote"] == "ok\u2028two"
+    assert loaded[2]["quote"] == "ok\u2029three"
+
+    # cmd_quotes rewrites evidence.jsonl with ensure_ascii=False (literal U+2028/U+2029/U+0085).
+    assert mod.cmd_quotes(run, update=True) == 0
+    raw_after = ev_path.read_text(encoding="utf-8")
+    assert "\u2028" in raw_after and "\u2029" in raw_after and "\u0085" in raw_after
+
+    reloaded = mod.load_evidence(run)
+    assert [r["id"] for r in reloaded] == ["E0001", "E0002", "E0003"]
+    assert [r["_line"] for r in reloaded] == [1, 2, 3]
+    assert reloaded[0]["quote"] == quote_ls
+    assert reloaded[0]["verified_quote"] is True
+
+    # Invalid JSON on line 2 after a literal U+2028 on line 1 still reports line 2.
+    ev_path.write_text('{"id":"E0001","quote":"a\u2028b"}\n{bad}\n', encoding="utf-8")
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as exc:
+        mod.load_evidence(run)
+    assert exc.value.code == 2
+    assert ":2: bad JSON" in capsys.readouterr().err
