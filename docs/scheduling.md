@@ -944,3 +944,174 @@ already has `XDG_RUNTIME_DIR` is left alone.
 **Not covered.** A unit another writer creates between the `show` query and the exclusive create (the create re-checks
 under the writer lock and defers), and a writer outside ADE that enables a unit after the files are created.
 Tests: `tests/test_ade_sched_systemd_admission.py` (a fake `systemctl` backed by marker files).
+
+## Fleet-wide best-effort failover & staggered dedup (`bin/ade-fleet-schedule-run`, 2026-12-26)
+
+Fleet-wide idempotent scheduled checks that should normally run once per time window across the fleet instead of
+duplicating on every host (for example `context-budget`, `routing-recalibrate`, `paseo-upstream-pending`, `pr-policy`,
+and `harden-check`) can run through [`bin/ade-fleet-schedule-run`](../bin/ade-fleet-schedule-run) (standalone
+stdlib-only Python 3.11+, also installable at `~/.local/bin/ade-fleet-schedule-run`).
+
+- **Best-effort scope & Epic `#1954`:** this runner provides **best-effort multi-box failover and staggered
+  deduplication for idempotent scheduled checks** over SSH + `fleet.toml`. It does **not** implement distributed
+  Raft/CAS mutual exclusion across simultaneous multi-initiator starts targeting different hosts or across network
+  partitions; strict broker-wide NATS CAS single-winner authority belongs to Epic `#1954`.
+- **Directional SSH topology:** `vps-hub` does not hold SSH keys to `mac` or `bigmac`. In the current SSH topology,
+  `vps-hub` executes locally and commits its local state file, while `mac`/`bigmac` standby timers read `vps-hub`
+  state over working Mac->Hub SSH. If `vps-hub` fails, `vps-hub` cannot SSH to a Mac; the staggered Mac standby timer
+  provides failover coverage once `vps-hub` has no active `running`, `succeeded`, or `ambiguous` record.
+- **Host selection, identity & physical target-side zero-agent hold:** loads `~/.config/djbclark-ade/fleet.toml` via
+  anchor-to-leaf `O_DIRECTORY | O_NOFOLLOW` dirfd traversal (`O_NOFOLLOW | O_NONBLOCK`, `S_ISREG`, current UID,
+  no `0o022` write bits, `<= 512 KiB`, unique host names and unique **effective SSH destinations** across explicit
+  `ssh_alias` and implicit host names, strict boolean fields, validated absolute `exec_path`), plus optional advisory
+  beacons (`fleet_beacons.json`, `beacon.json`) read through verified parent directories. Target host identity uses
+  `socket.gethostname()` unless operator-configured `ADE_FLEET_LOCAL_HOST`, `ADE_FLEET_HOST_NAME`, or `LW_HOST_NAME`
+  service environment variables are set, matched against `fleet.toml` host names and `ssh_alias` values (case-insensitive /
+  short-name match); if the local host is not in `fleet.toml`, the runner fails closed (exit `2`) rather than treating
+  itself as a remote SSH target. In `--mode paseo-agent`, any host with `eligible_workers = false` is **hard-refused**
+  at initiator selection (`zero_agent_hold`, even with `--ignore-eligibility`) **and** revalidated **inside
+  `.exec.<window-key>.lock` immediately before spawning** on the physical execution host against its own fixed
+  `~/.config/djbclark-ade/fleet.toml` using full canonical schema validation (never caller `--fleet-overlay` and no
+  runtime target-overlay env override; fails closed with `target_host_mismatch` or `target_zero_agent_hold`). This
+  guarantee applies specifically to the runner's `--mode paseo-agent` launch path.
+- **Single publication protocol, per-attempt initiator journal & locks:** state directories are walked/created
+  component-by-component from a verified anchor using `O_DIRECTORY | O_NOFOLLOW` dirfds (`0700` for newly created dirs,
+  UID and `st_mode & 0o022 == 0` verified at every component); on every `create=True` pre-dispatch walk, **every** walked
+  user-owned component (including the first user-owned directory directly below a root-owned sticky parent like `/tmp`
+  outside `$HOME`, even when already visible from an interrupted creator) syncs its parent `dirfd` via strict
+  `os.fsync(parent_fd)` plus the final leaf `dirfd` before returning, and local admission verifies `(st_dev, st_ino)`
+  matches the write `dirfd`. Lock files verify `(S_ISREG, st_uid == euid, st_nlink == 1)` before `fchmod(0o600)`.
+  Initiator local deduplication holds `.init.<window-key>.lock` and maintains a per-`attempt_id` `unresolved` map
+  (bounded to `<= 16` entries) in `<window-key>.journal.json` written **before** workload SSH dispatch; at capacity
+  (`16` unresolved entries), further dispatch is **refused fail-closed** (`journal_capacity_full`, exit `1`) leaving
+  all 16 entries untouched (never evicting). Strict pre-dispatch `fsync` covers every walked user-owned ancestor/job
+  directory, `<window-key>.journal.json`, and initial target `running` records (both local and remote wrapper): ONLY
+  `EINVAL`/`ENOTSUP`/`EOPNOTSUPP` (filesystems that do not support directory `fsync`) are treated as
+  unsupported-filesystem non-errors, while `EIO`, `EBADF`, `EROFS`, or any other `OSError` **abort fail-closed before
+  workload SSH dispatch or child execution** (`pre_dispatch_durability_failed`, exit `1`; read-only peer discovery and
+  reconciliation may run beforehand). An anchored pre-connect failure
+  removes ONLY that attempt's entry without erasing earlier unresolved attempts, and the journal is retired inside the
+  **same `.exec.<window-key>.lock` critical section** (with `.init` already held in `.init -> .exec` order) only after
+  publishing or re-confirming strict file + directory durability of a matching-digest `succeeded` record (and
+  `prune_old_markers()` skips any window that still has a `<window-key>.journal.json` file). Pre-unlink durability
+  failures preserve BOTH the visible `succeeded` record and `.journal.json` and report
+  `local_succeeded_durability_warning` / `peer_succeeded_durability_warning` (never clearing the journal or reporting
+  clean `already_succeeded`); a post-unlink directory `fsync` failure occurs only after `succeeded` durability is
+  already confirmed and reports the same durability warning because journal unlink durability is uncertain across a
+  crash. `.exec.<window-key>.lock` is NEVER held while waiting on remote SSH work. **Every** writer to
+  `<window-key>.state.json` (including same-attempt enrichment) acquires `.exec.<window-key>.lock`, re-reads
+  `<window-key>.state.json`, and applies a monotonic conditional update: never overwriting `succeeded`, never
+  clobbering another attempt's live `running` record, surfacing digest mismatches as `config_conflict`, and never
+  regressing `ambiguous` to unclaimed. Post-rename `os.fsync(dirfd)` errors on `succeeded` commits preserve the visible
+  `succeeded` state and report `durability_warning: "dir_fsync_failed"` (`local_cache_status: "ok_durability_warning"`)
+  rather than overwriting `succeeded` with `ambiguous`.
+- **Durable ambiguity (`unresolved_attempts`), expired running, corrupt files, peer reconciliation & lock-protected pruning:**
+  `--timeout` is validated to `1..86340` seconds (exit `2` outside range so `max(timeout + 60, 120) <= 86400s`). All
+  epoch timestamps are validated with overflow-safe integer bounds (`0..4102444800`, `1970..2100`) before `float()` or
+  `fromtimestamp` calls. `"ambiguous"` records carry a flat bounded `unresolved_attempts` list (`<= 16` entries;
+  override dispatch at capacity is refused fail-closed with `target_unresolved_full`, exit `1`, without evicting).
+  `"running"` records validate clock skew (`started_epoch <= now + 60s`), carry any prior `unresolved_attempts` across
+  override launches, expire strictly by the attempt's own bounded `ttl_s`, and any **expired** unconfirmed `"running"`
+  record classifies as **`ambiguous`** preserving **both** prior `unresolved_attempts` and the expired attempt
+  (`expired_running_unconfirmed`) — never absent. If an override attempt itself becomes ambiguous, both prior and new
+  entries are preserved flat in `unresolved_attempts`; only a confirmed definitive non-ambiguous failure restores the
+  prior `unresolved_attempts` without the failed override. Any existing corrupt/unreadable `<window-key>.state.json` or
+  `<window-key>.journal.json` fails closed (`ambiguous_fail_closed`, exit `1`). `"ambiguous"` records and unresolved
+  journals have no short TTL expiry; `prune_old_markers()` acquires non-blocking `.exec.<window-key>.lock` per window
+  (skipping busy windows) and unlinks ONLY verified old `succeeded` files. When local state is `ambiguous` or an
+  unresolved journal exists, precheck queries all reachable peers first: if a peer holds a verified matching-digest
+  `succeeded` record and local publication commits cleanly and durably, local state reconciles to `succeeded`
+  (`status: "reconciled_succeeded"`, exit `0`) and clears `.journal.json`; if the local `.exec` lock is busy, it keeps
+  `.journal.json` intact and reports `status: "peer_succeeded_local_cache_busy"`; if local state is corrupt, it fails
+  closed (`status: "local_cache_corrupt"`, exit `1`); if local commit raises `dir_fsync_failed`, it reports
+  `local_cache_status: "ok_durability_warning"` without claiming a clean durable closeout.
+- **Local fast-path, unified readback, peer precedence, shared remote classifier & enforced daily-only legacy recognition:**
+  `command_digest` hashes canonical `(mode, job, cmd, provider, paseo_mode, cwd, repo, prompt, allow_exit)`. Normal
+  precheck, initiator-lock contention, and `--dry-run` all share ONE journal-aware readback classifier: `--dry-run`
+  distinguishes genuine `ENOENT` (absent) from untrusted/inaccessible local directories (`local_state_inaccessible`,
+  fail-closed exit `1`), corrupt `.journal.json` or `.state.json` ALWAYS fails closed (exit `1`) ahead of any
+  `succeeded` shortcut, and a digest-less `legacy_v1` `.done.json` never short-circuits when a corrupt or unresolved
+  journal exists (`--dry-run` surfaces `unresolved_journal` with exit `1`, contention returns `locked_busy` exit `4`).
+  A clean local `succeeded` record (with zero local journal) short-circuits immediately without SSH peer queries;
+  whenever peer scanning runs, precheck scans **all** reachable peers using strict non-masking precedence:
+  `config_conflict` > `inaccessible` / `corrupt_state` / `corrupt_journal` > digest-verified `succeeded` > `ambiguous` >
+  `running` > `legacy_v1` `succeeded` (with `legacy_v1` honored ONLY when zero unresolved local or receipt-host journal
+  exists AND no peer reported conflict, inaccessible/corrupt, ambiguous — tracked independently of
+  `--allow-overlap-on-ambiguous` and propagated monotonically as `allow_legacy=false` across local rechecks, peer
+  rescans, local target admission, remote wrapper admission for **both** cached `legacy_v1: true` `.state.json` and raw
+  daily `.done.json` while preserving corrupt fail-closed and genuine digest-matched `succeeded`, and initiator
+  acceptance — or running). Both the remote peer reader and the remote execution wrapper inspect bounded trusted
+  `<window-key>.journal.json` on the receipt's host (preserving `corrupt_journal_file` / `config_conflict` and keeping
+  digest-less `legacy_v1` suppressed — `--allow-overlap-on-ambiguous` keeps `legacy_v1` suppressed and authorizes a
+  **fresh idempotent attempt**, never reinstating legacy reuse, while only a matching-digest `succeeded` record
+  reconciles an unresolved journal), while the remote workload wrapper validates `allow_legacy` as a strict boolean
+  and fails closed (`corrupt_state` / `invalid_allow_legacy_config`) before creating directories or executing any child
+  if missing or non-boolean; the remote replica writer retains its separate `allow_legacy: true` preservation policy
+  for valid existing daily legacy receipts (`already_succeeded`) while rejecting corrupt records (`corrupt_existing`).
+  The remote peer reader distinguishes missing directories (`ENOENT` -> `absent`) from permission/untrusted-path errors
+  (`inaccessible`, which fails closed as `peer_state_inaccessible`), serializes compact UTF-8 JSON bounded to
+  `<= 2 * MAX_MARKER_BYTES + 4096` bytes, and emits a typed `corrupt_envelope` on decode/recursion/size errors;
+  `check_peer_state()` enforces the exact closed 6-key reader envelope (`status`, `state_exists`, `state`,
+  `legacy_done`, `journal_exists`, `journal` with strict boolean presence flags, no duplicate JSON object keys on the
+  wire, object-only non-null `legacy_done`, and consistent status/field combinations), reports `corrupt_journal_file`
+  for journal-only envelope contradictions, and treats any zero-exit oversized, undecodable, non-object,
+  schema-violating, or `corrupt_envelope` peer response as fail-closed peer corruption (retaining unreachable handling
+  only for genuine nonzero or timed-out SSH transport failures). Remote wrapper and remote replica writer share the
+  same state classifier: the replica writer refuses to overwrite any unknown `state`, malformed `ambiguous`, invalid
+  `running`, or corrupt record (`corrupt_existing`). State records distinguish `executor_host` from `replicated_from`
+  and require explicit integer `exit_code` (`0..255`) on `succeeded` records; third-host observers accept a peer's
+  replica whose `executor_host` is a valid non-excluded host in `fleet.toml` (SSH authenticates the peer endpoint;
+  cryptographic / broker-wide authority belongs to Epic `#1954`). Remote replication emits a typed JSON ack
+  (`__ADE_FLEET_WRITER_ACK__:<json>`) bound to exact `attempt_id` and `command_digest` under `.exec.<window-key>.lock`,
+  respects existing daily legacy `.done.json`/`.state.json`, and surfaces any peer `config_conflict` explicitly
+  (`replication_conflicts`). Legacy Round 1 `<window-key>.done.json` fallback is enforced in code for **daily**
+  (`YYYY-MM-DD`) windows only when `<window-key>.state.json` is absent (preserving `legacy_v1: true` without
+  fabricating a `command_digest`), and may ONLY short-circuit a clean window with zero unresolved local or receipt-host
+  `.journal.json` entries and zero observed peer ambiguity (checked across local precheck/recheck, contention,
+  `--dry-run`, peer discovery, local/remote target admission, AND remote wrapper `already_succeeded` returns).
+- **Outside-`$HOME` state & hourly DST keys:** passing `--state-dir` outside `$HOME` fails closed (exit `2`) unless
+  `--remote-state-dir` is explicitly provided; raw `--remote-state-dir` is validated before path normalization to
+  reject empty strings, leading `//`, `.` or `..` segments, control characters, bare `/`, and bare `__HOME__`/`__ADE__`.
+  Hourly window keys include the UTC offset (`YYYY-MM-DDTHH±HHMM`, e.g. `2026-11-01T01-0400` vs `2026-11-01T01-0500`)
+  so DST fall-back hours never collide.
+- **Modes, foreground process-group contract, compact remote framing & secret hygiene:**
+  - `--mode exec -- <argv...>` expands `__HOME__`/`__ADE__` per target host, strips empty, relative, control-char,
+    and dot-traversal entries from inherited `PATH` while preserving existing absolute ADE shim order and appending
+    validated `exec_path`, and treats `--allow-exit` (default `0`; e.g. `0,1` for findings jobs) as success. POSIX
+    signal-killed exits (`signaled: true`, normalized `128 + sig`) **never** match `--allow-exit`. Timeout reaping
+    (`SIGTERM` -> 5 s -> `SIGKILL`) supervises **attached foreground process groups** (`start_new_session=True`),
+    not self-daemonizing detached processes; foreground exec jobs must wait for their own child processes before
+    exiting. Remote SSH relies on the remote login shell finding `python3` (with validated `exec_path` appended).
+  - `--mode paseo-agent` requires `--provider`, explicit `--paseo-mode`, and `--prompt` (optional `--cwd` default
+    `__ADE__` and `--repo` for `ade.repo`), runs `paseo run --json ... --label ade.box=OTHER --label ade.repo=<repo> --
+    <prompt>`, and requires `rc in allow_exit`, `status == "completed"`, AND a valid UUID `agentId` to mark success. It
+    records `agent_id` in `<window-key>.state.json` (including on ambiguous/timeout runs whenever parsed), checks quota
+    patterns only on explicit `status == "error"`, and fails closed as ambiguous on `timeout`/`permission`/`running`/`created`,
+    unknown status, or unstructured CLI output. It verifies Paseo turn completion and records `agent_id`, but does not
+    verify semantic task correctness or auto-archive agents.
+  - Remote SSH runs through a framed stdlib Python wrapper emitting a typed sentinel
+    (`__ADE_FLEET_WRAPPER_RESULT__:<json>`): the `4 KiB` frame cap applies to `executed` and `wrapper_error` frames
+    (without embedding raw 256 KiB base64 child streams), while nested-state replies (`already_succeeded`,
+    `ambiguous_existing`, `claimed_busy`, `config_conflict`) use the `64 KiB` `MAX_MARKER_BYTES` cap. All required
+    fields, negative-outcome consistency (`terminated=false` or unresolved Paseo status requires `ambiguous=true`),
+    and nested records are strictly validated; rejected frames preserve unresolved journal entries. The initiator
+    requires outer SSH `rc == 0`, no timeout, exact `attempt_id`, and `done_written is True` before accepting success.
+    Only line-anchored OpenSSH pre-auth/pre-connect diagnostics on exit `255` with empty stdout classify as safe
+    pre-start `ssh_preconnect_255`; all other nonzero SSH exits (including `rc 127`) fail closed as
+    `ssh_transport_ambiguous`.
+  - All stored/peer records pass strict typed sanitization (`ISO_UTC_RE`, `HOST_NAME_RE`, `UUID_RE`, closed
+    `VALID_REASON_CODES`); `hermes-ping` alerts emit only validated job, window, host, and closed reason codes.
+- **Flags & exit codes:**
+  - Key flags: `--job`, `--mode`, `--period (daily|hourly|slot:<seconds>)`, `--tz`, `--window-key`, `--hosts`,
+    `--strict-order`, `--allow-exit`, `--timeout` (`1..86340`), `--ssh-timeout`, `--ignore-eligibility`,
+    `--allow-overlap-on-ambiguous`, `--state-dir`, `--remote-state-dir`, `--fleet-overlay`, `--beacons-file`,
+    `--local-beacon`, `--no-notify`, `--dry-run`, `--json`, plus `--provider`, `--paseo-mode`, `--cwd`, `--repo`,
+    `--prompt`.
+  - Exit codes: `0` (succeeded, already succeeded, `reconciled_succeeded`, `peer_succeeded_local_cache_busy`,
+    `peer_succeeded_durability_warning`, `local_succeeded_durability_warning`, or `--dry-run` with candidates), `1` (all
+    candidates failed or fail-closed `ambiguous_fail_closed`, `unresolved_journal`, `local_state_inaccessible`,
+    `local_cache_corrupt`, `journal_capacity_full`, `target_unresolved_full`, or `pre_dispatch_durability_failed`),
+    `2` (CLI, timeout range, overlay, unknown local host, raw path validation, or `config_conflict` digest mismatch
+    error), `3` (no eligible hosts), `4` (`locked_busy` or `in_progress` — active `running` state or initiator/target
+    lock contention without completion).
+- **Tests:** `tests/test_ade_fleet_schedule_run.py`.

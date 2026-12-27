@@ -1,0 +1,3 @@
+### Security
+
+- Hardened `skills/cspaper-review/scripts/setup-review.py` with validated `HOME`, executable, UUID, and `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` regular-file collector checks, bounded non-blocking subprocess execution with `DEVNULL` stdin, finite timeouts, `errors="replace"` decoding, and process-group `killpg` reaping (keeping the interactive collector attached to its terminal), strict JSON receipt parsing (size cap, digit cap, finite floats, duplicate-key and unsafe-key rejection, recursion handling, and `bool` rejection for `int`), `KeyboardInterrupt` exit 130, and diagnostic redaction delegating to `lib/ade_diag_redact.py` plus CSPaper `csp_live_` key redaction (#1903)

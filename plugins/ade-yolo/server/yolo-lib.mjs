@@ -12,7 +12,7 @@ export const YOLO_BY_PROVIDER = {
 const HERMES_PROFILES = new Set(hermesProfiles);
 
 export function usesAutoAcceptControl(provider) {
-  return provider === "cursor" || provider === "grok" || HERMES_PROFILES.has(provider);
+  return provider === "grok" || HERMES_PROFILES.has(provider);
 }
 
 /** Providers that never raise permission requests; a modeless ready catalog needs no patch. */
@@ -39,7 +39,7 @@ export const STAMP_METADATA_KEY = "ade-yolo.applied";
 export const RESTRICTIVE_MODE_IDS = new Set(["plan", "read-only", "dontAsk"]);
 export const SKIP_METADATA_KEY = "ade-yolo.skip";
 export const SCOPE_METADATA_KEY = "ade.work-scope";
-export const RETIRED_PROVIDERS = ["omp", "opencode", "crush", "agy"]; // grok un-retired 2026-12-08: the grok TUI (@xai-official/grok) is reinstalled and SuperGrok is active again (operator); see changelog grok-tui-return
+export const RETIRED_PROVIDERS = ["omp", "opencode", "crush", "agy", "cursor"];
 /** Mirror of frdminc/better-paseo server/turn-refs.ts provider -> Ref prefix map. */
 export const REF_BOT_PREFIXES = Object.freeze({
   claude: "CLAUDE",
@@ -117,7 +117,7 @@ export function assertNotRetired(provider) {
 export function providerId(provider) {
   return typeof provider === "string" ? provider.trim().split("/", 1)[0] : "";
 }
-/** `paseo.providers.listControls` (like `listFeatures`) takes `provider/model`; a hook config carries them apart or a bare provider (2026-12-04: Cursor "Composer 2.5" create failed `Expected config.provider in "provider/model" format`). Model: explicit, else the catalog default, else its first; none -> refuse clearly. Assumption: with no explicit model, the daemon launches the catalog default (else the first model); the evidence is for that model. */
+/** `paseo.providers.listControls` (like `listFeatures`) takes `provider/model`; a hook config carries them apart or a bare provider (2026-12-04: a provider control lookup failed `Expected config.provider in "provider/model" format`). Model: explicit, else the catalog default, else its first; none -> refuse clearly. Assumption: with no explicit model, the daemon launches the catalog default (else the first model); the evidence is for that model. */
 export function controlsConfig(config, catalog) {
   const provider = providerId(config?.provider);
   const suffix = typeof config?.provider === "string" ? config.provider.trim().slice(provider.length + 1) : "";
@@ -159,7 +159,9 @@ export function isExempt(config, metadata) {
  */
 export function applyExemptAutoAcceptGuard(request) {
   const config = request?.config ?? {};
-  if (!isExempt(config, request?.metadata) || !usesAutoAcceptControl(providerId(config.provider))) return undefined;
+  const provider = providerId(config.provider);
+  // Legacy Cursor configurations can still inherit the host toggle on exempt creates.
+  if (!isExempt(config, request?.metadata) || (provider !== "cursor" && !usesAutoAcceptControl(provider))) return undefined;
   const options = config.providerOptions;
   if (options && typeof options === "object" && Object.hasOwn(options, "auto_accept")) return undefined;
   return { ...request, config: { ...config, providerOptions: { ...options, auto_accept: false } } };

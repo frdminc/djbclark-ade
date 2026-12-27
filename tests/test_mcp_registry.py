@@ -37,10 +37,11 @@ def test_canonical_registry_is_valid_against_tui_roster():
     assert by_id["chrome-devtools"]["expected"] == {"claude": "user-lazy", "codex": "user-lazy"}
     assert by_id["rfab"]["expected"] == {"claude": "on-demand", "codex": "on-demand"}
     assert by_id["extrabar"]["expected"] == {"claude": "on-demand", "codex": "on-demand", "cursor-agent": "on-demand", "pi": "on-demand"}
+    assert by_id["superlogical"]["expected"] == {"claude": "user", "codex": "user", "pi": "user"}
     assert by_id["bezalel"]["expected"]["claude"] == "denied"
     assert "photos:app-created-only" in by_id["bezalel"]["capabilities"]
     assert "adb" in by_id["bezalel"].get("instead", "").lower()
-    assert by_id["hermes"]["hosts"] == ["bigmac"]
+    assert by_id["hermes"]["hosts"] == ["vps-hub"]
     assert by_id["hermes"]["remote_auth"] == {
         "kind": "bearer",
         "keys": ["Authorization", "HERMES_MCP_TOKEN"],
@@ -91,7 +92,8 @@ def test_mcp_registry_md_renders_table_with_markers():
     assert "| `bezalel` |" in cp.stdout
     assert "| lazy | lazy |" in cp.stdout
     assert "| absent | absent |" in cp.stdout
-    assert "on bigmac" in cp.stdout
+    assert "on vps-hub" in cp.stdout
+    assert "on bigmac" not in cp.stdout  # the Hermes host moved 2026-12-19
     assert "HERMES_MCP_TOKEN" in cp.stdout
 
 

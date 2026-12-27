@@ -15,8 +15,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = ROOT / ".github" / "workflows" / "nats-runtime.yml"
 GUARDS = ("bin/ade-paseo-guard", "bin/ade-gh-guard", "bin/ade-git-guard", "bin/ade_send_guard.py", "bin/ade_claims.py")
-# Places the guards put on sys.path: bin/ (their own directory) and claude/hooks.
-SEARCH_DIRS = ("bin", "claude/hooks")
+# Places the guards (and their imported bin/ modules) put on sys.path: bin/, claude/hooks/, and lib/.
+SEARCH_DIRS = ("bin", "claude/hooks", "lib")
 
 
 def tar_members() -> list[str]:
@@ -63,7 +63,7 @@ def closure() -> set[str]:
             else:
                 if name not in sys.stdlib_module_names and name != "__future__":
                     unresolved.add(f"{current}:{name}")
-    assert not unresolved, f"imports in neither the stdlib, bin/ nor claude/hooks (a new sys.path dir?): {sorted(unresolved)}"
+    assert not unresolved, f"imports in neither the stdlib, bin/, claude/hooks/ nor lib/ (a new sys.path dir?): {sorted(unresolved)}"
     return seen
 
 
@@ -86,6 +86,8 @@ class BundleGuardModules(unittest.TestCase):
         text = WORKFLOW.read_text()
         self.assertTrue(re.search(r"required in \[[^\]]*claude/hooks/archived_send_gate\.py", text))
         self.assertIn("claude/hooks/archived_send_gate.py", (ROOT / "bin" / "ade-coord-install").read_text())
+        self.assertTrue(re.search(r"required in \[[^\]]*lib/ade_diag_redact\.py", text))
+        self.assertIn("lib/ade_diag_redact.py", (ROOT / "bin" / "ade-coord-install").read_text())
 
 
 if __name__ == "__main__":
