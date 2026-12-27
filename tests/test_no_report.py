@@ -1338,3 +1338,14 @@ def test_standalone_fallback_sanitizer_quoted_secrets_and_linear_time(tmp_path):
 
     adv2 = "api_key=" + ("x" * 20000) + " ok"
     assert fb(adv2) == "api_key=[REDACTED] ok"
+
+    t0 = time.monotonic()
+    plain_50k = "a" * 50_000
+    assert fb(plain_50k) == plain_50k
+    assert time.monotonic() - t0 < 0.2
+
+    assert fb("ab[REDACTED]cd", max_len=8) == "ab..."
+    assert fb("ab[REDACTED]cd", max_bytes=8) == "ab..."
+    assert fb("ab[REDACTED]cd", max_bytes=3) == "ab"
+    assert fb("ab[REDACTED]cd", max_len=2) == "ab"
+    assert fb("ab[REDACTED]cd", max_len=3) == "..."

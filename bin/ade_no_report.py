@@ -50,7 +50,7 @@ _FALLBACK_ANSI_RE = re.compile(r"\x1b\[[0-?]{0,64}[ -/]{0,16}[@-~]")
 _FALLBACK_CTRL_RE = re.compile(
     r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\ud800-\udfff]"
 )
-_FALLBACK_URL_USERINFO_RE = re.compile(r"(?i)([a-z][a-z0-9+.-]*://)[^/\s@]+@")
+_FALLBACK_URL_USERINFO_RE = re.compile(r"(?i)(?<![a-z0-9+.-])([a-z][a-z0-9+.-]{0,15}://)[^/\s?#]+@")
 _FALLBACK_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_])(?:gh[pousr]_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9_-]{16,})")
 _FALLBACK_PREFIX_RE = re.compile(
     r"""(?i)(?:Bearer[ \t]+|(?<![A-Za-z0-9_])(?:token|secret|password|api[-_]?key)(?:\\"|["'])?[ \t]*[:=][ \t]*)"""
@@ -99,6 +99,32 @@ def _scan_fallback_secret_value(text: str, pos: int, *, stop_chars: str) -> tupl
     return "[REDACTED]", i
 
 
+def _avoid_split_redacted(text: str | bytes, cut: int) -> int:
+    if cut <= 0:
+        return 0
+    if isinstance(text, bytes):
+        marker_b = b"[REDACTED]"
+        lo = max(0, cut - len(marker_b) + 1)
+        start = text.rfind(b"[", lo, cut)
+        while start != -1:
+            if text.startswith(marker_b, start) and start + len(marker_b) > cut:
+                return start
+            if start <= lo:
+                break
+            start = text.rfind(b"[", lo, start)
+        return cut
+    marker_s = "[REDACTED]"
+    lo = max(0, cut - len(marker_s) + 1)
+    start = text.rfind("[", lo, cut)
+    while start != -1:
+        if text.startswith(marker_s, start) and start + len(marker_s) > cut:
+            return start
+        if start <= lo:
+            break
+        start = text.rfind("[", lo, start)
+    return cut
+
+
 def _fallback_sanitize_diagnostic(
     text: object,
     *,
@@ -119,7 +145,8 @@ def _fallback_sanitize_diagnostic(
     s = _FALLBACK_ANSI_RE.sub("", s)
     s = s.replace("\r\n", "\n").replace("\r", "\n")
     s = _FALLBACK_CTRL_RE.sub("", s)
-    s = _FALLBACK_URL_USERINFO_RE.sub(r"\1[REDACTED]@", s)
+    if "://" in s and "@" in s:
+        s = _FALLBACK_URL_USERINFO_RE.sub(r"\1[REDACTED]@", s)
     s = _FALLBACK_TOKEN_RE.sub("[REDACTED]", s)
     out: list[str] = []
     pos = 0
@@ -140,13 +167,22 @@ def _fallback_sanitize_diagnostic(
     if single_line:
         s = re.sub(r"\s+", " ", s).strip()
     if max_len is not None and len(s) > max_len:
-        s = s[: max(0, max_len - 3)] + "..." if max_len >= 3 else s[:max_len]
-    if max_bytes is not None and len(s.encode("utf-8")) > max_bytes:
-        raw = s.encode("utf-8")
-        if max_bytes <= 3:
-            s = raw[:max_bytes].decode("utf-8", errors="ignore")
+        if max_len >= 3:
+            s = s[: _avoid_split_redacted(s, max_len - 3)] + "..."
         else:
-            s = raw[: max_bytes - 3].decode("utf-8", errors="ignore") + "..."
+            s = s[: _avoid_split_redacted(s, max_len)]
+    if max_bytes is not None:
+        raw = s.encode("utf-8")
+        if len(raw) > max_bytes:
+            if max_bytes <= 3:
+                cut = _avoid_split_redacted(raw, max_bytes)
+                s = raw[:cut].decode("utf-8", errors="ignore")
+            else:
+                cut = max_bytes - 3
+                while cut > 0 and (raw[cut] & 0xC0) == 0x80:
+                    cut -= 1
+                cut = _avoid_split_redacted(raw, cut)
+                s = raw[:cut].decode("utf-8", errors="ignore") + "..."
     return s
 
 
