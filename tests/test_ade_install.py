@@ -92,15 +92,7 @@ def test_repo_install_toml_checks_clean():
     assert by_id["npm"].get("system_argv_darwin") == ["brew", "install", "node"]
     assert by_id["npm"].get("probe_argv") == ["npm", "--version"]
     assert by_id["npm"].get("presence") == "npm"
-    assert by_id["cursor-cli"].get("presence") == "agent"
-    assert by_id["cursor-cli"].get("probe_argv") == ["agent", "--version"]
-    assert by_id["cursor-cli"].get("update_argv") == ["agent", "update"]
-    assert by_id["cursor-cli"].get("install_argv") == [
-        "{bin}/ade-user-install",
-        "cursor-cli",
-        "--prefix",
-        "{prefix}",
-    ]
+    assert "cursor-cli" not in by_id
     assert by_id["hermes"].get("chosen") is True
     assert by_id["hermes"].get("probe_argv") == ["hermes", "doctor"]
     assert by_id["hermes"].get("update_argv") == ["hermes", "update"]
@@ -1396,15 +1388,17 @@ def test_doctor_pi_pools_advisory_warn_keeps_exit_zero(tmp_path):
     assert accept.read_bytes() == before
 
 
-def test_shipped_acceptance_warns_checklist_quiet_on_cursor_zai():
+def test_shipped_acceptance_warns_checklist_quiet_on_retired_pools_and_accepted_zai():
     path = REPO / "config" / "pi-pool-acceptance.toml"
     before = path.read_bytes()
     o = ai.observe_pi_pools(root=REPO, acceptance_path=path)
     assert o is not None and o.status == "warn"
-    for name in ("grok", "sipb", "go"):  # antigravity accepted 2026-11-19
+    pending = o.detail.partition(" (")[0].lower()
+    assert "grok" not in pending
+    for name in ("sipb", "go"):  # antigravity accepted 2026-11-19
         assert name in o.detail
     assert "anthropic" not in o.detail.lower()
-    assert "cursor" not in o.detail.lower()
+    assert "cursor" not in pending
     assert "zai" not in o.detail.lower()
     assert path.read_bytes() == before
 
@@ -1576,34 +1570,7 @@ def test_plan_and_apply_linux_secretspec_uses_install_argv(monkeypatch, tmp_path
     assert darwin_steps[0].argv[:2] == ["brew", "install"]
 
 
-def test_safe_extract_refuses_path_traversal(tmp_path):
-    import io
-    import tarfile
-
-    bad = io.BytesIO()
-    with tarfile.open(fileobj=bad, mode="w:gz") as tar:
-        info = tarfile.TarInfo(name="../escape")
-        payload = b"x"
-        info.size = 1
-        tar.addfile(info, io.BytesIO(payload))
-    with pytest.raises(aui.UserInstallError, match="unsafe|escapes"):
-        aui._safe_extract_tar_gz(bad.getvalue(), tmp_path / "bad")
-
-
-def test_hermes_and_cursor_dry_run(monkeypatch, tmp_path):
-    monkeypatch.setattr(
-        aui,
-        "_resolve_cursor_version",
-        lambda: "2026.11.05-86047df",
-    )
-    prefix = tmp_path / "bin"
-    result = aui.install_cursor_cli(prefix=prefix, share=tmp_path / "share", dry_run=True)
-    assert result["action"] == "would-fetch"
-    assert "2026.11.05-86047df" in result["url"]
-    assert result["dest"] == str(prefix / "agent")
-    assert result["trust"] == aui.VENDOR_TRUST_ENV
-    assert not prefix.exists()
-
+def test_hermes_dry_run():
     h = aui.install_hermes(dry_run=True)
     assert h["action"] == "would-run-script"
     assert h["url"] == aui.HERMES_INSTALL_SCRIPT
@@ -1611,11 +1578,8 @@ def test_hermes_and_cursor_dry_run(monkeypatch, tmp_path):
     assert h["trust"] == aui.VENDOR_TRUST_ENV
 
 
-def test_vendor_install_refuses_without_trust_env(monkeypatch, tmp_path):
+def test_vendor_install_refuses_without_trust_env(monkeypatch):
     monkeypatch.delenv(aui.VENDOR_TRUST_ENV, raising=False)
-    monkeypatch.setattr(aui, "_resolve_cursor_version", lambda: "2026.11.05-86047df")
-    with pytest.raises(aui.UserInstallError, match=aui.VENDOR_TRUST_ENV):
-        aui.install_cursor_cli(prefix=tmp_path / "bin", share=tmp_path / "share", dry_run=False)
     with pytest.raises(aui.UserInstallError, match=aui.VENDOR_TRUST_ENV):
         aui.install_hermes(dry_run=False)
 

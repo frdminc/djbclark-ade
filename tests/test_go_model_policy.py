@@ -29,7 +29,6 @@ def test_high_allowance_go_workhorses_are_routine():
 @pytest.mark.parametrize(
     "model",
     [
-        "grok-4.7",
         "kimi-k3",
         "kimi-k3.1-pro",
         "deepseek-v4-pro",
@@ -52,6 +51,12 @@ def test_unknown_go_is_not_implicitly_cheap_or_an_advisor():
                                              timeout=600, perm="read-only")
     assert policy.classification("opencode/deepseek-v4-pro") is None
     assert policy.classification("sipb/deepseek-v4-pro") is None
+
+
+def test_grok_is_outside_the_go_advisory_allowlist():
+    assert "unclassified" in policy.refusal(
+        "opencode-go/grok-4.7", advisory=True, timeout=600, perm="read-only",
+    )
 
 
 @pytest.mark.parametrize("timeout", [0, -1, 601, float("nan"), float("inf")])

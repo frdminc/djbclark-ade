@@ -62,6 +62,11 @@ elif a[:2] == ["workspace", "rename"]:
         if w["workspaceId"] == a[2]:
             w["name"] = a[3]
     save()
+elif a[:2] == ["agent", "update"]:
+    for row in d["agents"]:
+        if row["id"] == a[2]:
+            row["name"] = a[3].removeprefix("--name=")
+    save()
 elif a[:2] in (["workspace", "archive"], ["agent", "archive"]):
     sys.exit(d.get("archive_rc", 0))
 else:
@@ -1410,12 +1415,12 @@ def test_idle_hours_observe_reports_safe_own_workers_with_rss_and_revive_note(tm
     assert r_json.returncode == 0, r_json.stderr
     p = json.loads(r_json.stdout)
     by_id = {x["agent"]: x for x in p["idle_hibernate"]}
-    assert set(by_id) == {adhoc, sliced}
+    archived_ids = {x["agent"] for x in p["archive_agents"]}
+    assert set(by_id) == {adhoc}
+    assert archived_ids == {sliced}
     assert recent not in by_id
     assert by_id[adhoc]["rss_mb"] == 250.0
     assert by_id[adhoc]["revive_cmd"] == f"bin/ade-revive {adhoc}"
-    assert by_id[sliced]["rss_mb"] is None
-    assert by_id[sliced]["revive_cmd"] == f"bin/ade-revive {sliced}"
     assert e.archived_agents() == set()  # observe-only: zero mutations
 
     r_txt = e.run("--idle-hours", "4", as_json=False)
@@ -1474,7 +1479,8 @@ def test_idle_hours_excludes_all_unsafe_and_non_own_agents_and_apply_archives_on
         os.utime(q, (old_t, old_t))
 
     p = json.loads(e.run("--idle-hours", "4", as_json=True).stdout)
-    assert {x["agent"] for x in p["idle_hibernate"]} == {safe_adhoc, safe_slice, title_watcher}
+    assert {x["agent"] for x in p["idle_hibernate"]} == {safe_adhoc, title_watcher}
+    assert {x["agent"] for x in p["archive_agents"]} == {safe_slice}
     assert {x["agent"] for x in p["idle_operator_candidates"]} == {op_id, other_id}
     skipped = {x["agent"]: x["reason"] for x in p["idle_skipped"]}
     assert skipped[running_id] == "running"
@@ -1484,7 +1490,8 @@ def test_idle_hours_excludes_all_unsafe_and_non_own_agents_and_apply_archives_on
     assert title_watcher not in skipped
     assert skipped[working_stub] == "unreported-work"
     assert skipped[missing_rep] == "missing-report"
-    assert skipped[unacked_rep] == "unacked-work"
+    # With report_for() matching <slice>-report.md, verdict() now surfaces unacked completions as waiting-on-lead.
+    assert skipped[unacked_rep] == "waiting-on-lead"
 
     r_apply = e.run("--idle-hours", "4", apply=True, as_json=False)
     assert r_apply.returncode == 0, r_apply.stderr
@@ -1589,7 +1596,8 @@ def test_idle_hours_activity_long_after_ack_blocks_archive(tmp_path: Path, monke
     skipped = {x["agent"]: x["reason"] for x in p["idle_skipped"]}
     assert skipped[retasked] == "retasked-unreported"
     assert skipped[no_receipt] == "retasked-unreported"
-    assert {x["agent"] for x in p["idle_hibernate"]} == {with_receipt}
+    assert p["idle_hibernate"] == []
+    assert {x["agent"] for x in p["archive_agents"]} == {with_receipt}
 
     r_apply = e.run("--idle-hours", "4", apply=True, as_json=False)
     assert r_apply.returncode == 0, r_apply.stderr
@@ -1955,3 +1963,396 @@ def test_waiting_line_loses_to_blocked_question_and_older_rounds(env, monkeypatc
     assert "wait_kind" not in rows["00000001"]
     assert "wait_kind" not in rows["00000002"]
     assert "wait_kind" not in rows["00000003"]
+
+
+def test_tidy_backfills_only_structured_lead_tab(env):
+    env.agent(LEAD, W_MAIN, "Queue reliability", labels={"ade.box": "LEAD"})
+    env.agent(OTHER_LEAD, W_MAIN, "Review", labels={"ade.box": "LEAD", "ade.lead": LEAD})
+    assert env.plan()["tab_renames"] == [{"agent": LEAD, "from": "Queue reliability", "to": "LEAD Queue reliability"}]
+    assert not any(call[:2] == ["agent", "update"] for call in env.calls())
+    applied = env.run(apply=True)
+    assert applied.returncode == 0, applied.stderr
+    updates = [call for call in env.calls() if call[:2] == ["agent", "update"]]
+    assert updates == [["agent", "update", LEAD, "--name=LEAD Queue reliability", "--force-user-title"]]
+
+
+@pytest.mark.parametrize(("label", "expected"), [("tab-repo", "LEAD tab-repo"), ("lead", "LEAD myrepo"),
+                                                 ("invalid repo", "LEAD myrepo")])
+def test_tidy_prefers_tab_repo_for_placeholder(env, label, expected):
+    env.agent(LEAD, W_MAIN, "-", labels={"ade.box": "LEAD", "ade.repo": label})
+    assert env.plan()["tab_renames"] == [{"agent": LEAD, "from": "-", "to": expected}]
+
+
+def test_verdict_accepts_slice_report_names_and_picks_newest_round(env):
+    """Exact `<slice>-report.md` and worker-bound `<slice>-N-report.md` (JSON or plain-text `.done.ack` or `ade.report`) resolve cleanly."""
+    now = time.time()
+
+    # Single <slice>-report.md DONE + .done + .done.ack -> verified_done and queued in archive_agents
+    r1 = env.reports / "s1-report.md"
+    r1.write_text("review done\nDONE\n")
+    Path(f"{r1}.done").write_text("")
+    Path(f"{r1}.done.ack").write_text("")
+    for q in (r1, Path(f"{r1}.done"), Path(f"{r1}.done.ack")):
+        os.utime(q, (now - 10, now - 10))
+    env.worker(1, text="finished s1")
+
+    # Multi-round: stale round 1 DONE + newer round 2 DONE + .done + worker-bound JSON .done.ack -> newest wins
+    w2 = "00000002-0000-0000-0000-000000000000"
+    old_r2 = env.reports / "s2-report.md"
+    old_r2.write_text("round 1\nDONE\n")
+    new_r2 = env.reports / "s2-2-report.md"
+    new_r2.write_text("round 2\nDONE\n")
+    Path(f"{new_r2}.done").write_text("")
+    Path(f"{new_r2}.done.ack").write_text(json.dumps({"ack": w2, "msg_id": "m2"}))
+    os.utime(old_r2, (now - 3600, now - 3600))
+    for q in (new_r2, Path(f"{new_r2}.done"), Path(f"{new_r2}.done.ack")):
+        os.utime(q, (now - 10, now - 10))
+    env.worker(2, text="finished s2 round 2")
+
+    # Plain-text "ack <worker_id> <msg_id>" binding works for suffixed report
+    w3 = "00000003-0000-0000-0000-000000000000"
+    r3 = env.reports / "s3-2-report.md"
+    r3.write_text("round 2 plain\nDONE\n")
+    Path(f"{r3}.done").write_text("")
+    Path(f"{r3}.done.ack").write_text(f"ack {w3} m3\n")
+    for q in (r3, Path(f"{r3}.done"), Path(f"{r3}.done.ack")):
+        os.utime(q, (now - 10, now - 10))
+    env.worker(3, text="finished s3 round 2")
+
+    # Explicit ade.report label binds a specific suffixed report even without worker-id in .done.ack
+    r4 = env.reports / "s4-3-report.md"
+    r4.write_text("labelled report\nDONE\n")
+    Path(f"{r4}.done").write_text("")
+    Path(f"{r4}.done.ack").write_text("")
+    for q in (r4, Path(f"{r4}.done"), Path(f"{r4}.done.ack")):
+        os.utime(q, (now - 10, now - 10))
+    env.agent(
+        "00000004-0000-0000-0000-000000000000", W_WORK, f"worker s4 {LEAD}", "idle",
+        labels={"ade.lead": LEAD, "slice": "s4", "ade.report": str(r4)}, text="finished s4",
+    )
+
+    p = env.plan()
+    rows = by_id(p)
+    assert rows["00000001"]["verified_done"] is True
+    assert rows["00000001"]["report"] == str(r1)
+    assert rows["00000002"]["verified_done"] is True
+    assert rows["00000002"]["report"] == str(new_r2)
+    assert rows["00000003"]["verified_done"] is True
+    assert rows["00000003"]["report"] == str(r3)
+    assert rows["00000004"]["verified_done"] is True
+    assert rows["00000004"]["report"] == str(r4)
+    assert {a["agent"] for a in p["archive_agents"]} == {
+        "00000001-0000-0000-0000-000000000000",
+        w2,
+        w3,
+        "00000004-0000-0000-0000-000000000000",
+    }
+
+
+def test_verdict_rejects_sibling_slice_n_collision(env):
+    """Cursor Bugbot High: finished sibling `<slice>-N-report.md` must never verify unfinished `<slice>`."""
+    now = time.time() - 5 * 3600
+
+    # Sibling foo-1 finished with -1 suffix (must never match foo)
+    f1 = env.reports / "foo-1-report.md"
+    f1.write_text("sibling 1\nDONE\n")
+    Path(f"{f1}.done").write_text("")
+    Path(f"{f1}.done.ack").write_text("")
+    env.age(f1, now)
+
+    # Sibling worker foo-2 finished with bound JSON .done.ack
+    w_sib = "00000002-0000-0000-0000-000000000000"
+    f2 = env.reports / "foo-2-report.md"
+    f2.write_text("sibling 2\nDONE\n")
+    Path(f"{f2}.done").write_text("")
+    Path(f"{f2}.done.ack").write_text(json.dumps({"ack": w_sib, "msg_id": "sib2"}))
+    env.age(f2, now)
+    env.agent(w_sib, W_WORK, f"worker foo-2 {LEAD}", "idle",
+              labels={"ade.lead": LEAD, "slice": "foo-2"}, text="done foo-2")
+
+    # Unfinished foo with NO foo-report.md must NOT adopt foo-1 or foo-2
+    w_foo = "00000001-0000-0000-0000-000000000000"
+    env.agent(w_foo, W_WORK, f"worker foo {LEAD}", "idle",
+              labels={"ade.lead": LEAD, "slice": "foo"}, text="still working")
+
+    # Unfinished bar with unacked bar-report.md + unattributed finished bar-2-report.md must fail closed
+    b1 = env.reports / "bar-report.md"
+    b1.write_text("bar draft\nDONE\n")
+    Path(f"{b1}.done").write_text("")
+    env.age(b1, now)
+    b2 = env.reports / "bar-2-report.md"
+    b2.write_text("sibling bar-2\nDONE\n")
+    Path(f"{b2}.done").write_text("")
+    Path(f"{b2}.done.ack").write_text("")
+    env.age(b2, now + 10)
+    w_bar = "00000003-0000-0000-0000-000000000000"
+    env.agent(w_bar, W_WORK, f"worker bar {LEAD}", "idle",
+              labels={"ade.lead": LEAD, "slice": "bar"}, text="finished bar")
+
+    p = env.plan("--idle-hours", "4")
+    rows = by_id(p)
+    assert rows["00000002"]["verified_done"] is True
+    assert rows["00000002"]["report"] == str(f2)
+    assert rows["00000001"]["verified_done"] is False
+    assert rows["00000001"]["report"] is None
+    assert rows["00000003"]["verified_done"] is False
+    assert rows["00000003"]["verdict"] == "unknown"
+    assert {a["agent"] for a in p["archive_agents"]} == {w_sib}
+    assert p["idle_hibernate"] == []
+
+
+def test_verdict_same_slice_multi_launch_binds_owner_and_fails_closed(env):
+    """Codex P2: multiple workers sharing a slice name bind by `.done.ack` worker id or fail closed; symlinked `.done.ack` rejected."""
+    now = time.time() - 5 * 3600
+
+    # Two live workers sharing slice="dup": w1 has unacked dup-report.md; w2 has newer dup-2-report.md bound to w2
+    w1 = "00000001-0000-0000-0000-000000000000"
+    w2 = "00000002-0000-0000-0000-000000000000"
+    d1 = env.reports / "dup-report.md"
+    d1.write_text("launch 1\nDONE\n")
+    Path(f"{d1}.done").write_text("")
+    env.age(d1, now - 100)
+    d2 = env.reports / "dup-2-report.md"
+    d2.write_text("launch 2\nDONE\n")
+    Path(f"{d2}.done").write_text("")
+    Path(f"{d2}.done.ack").write_text(json.dumps({"ack": w2, "msg_id": "dup2"}))
+    env.age(d2, now)
+    env.agent(w1, W_WORK, f"worker dup {LEAD}", "idle", labels={"ade.lead": LEAD, "slice": "dup"}, text="done 1")
+    env.agent(w2, W_WORK, f"worker dup {LEAD}", "idle", labels={"ade.lead": LEAD, "slice": "dup"}, text="done 2")
+
+    # Two live workers sharing slice="dup2" with only unattributed empty .done.ack -> BOTH fail closed
+    w3 = "00000003-0000-0000-0000-000000000000"
+    w4 = "00000004-0000-0000-0000-000000000000"
+    e1 = env.reports / "dup2-report.md"
+    e1.write_text("unattributed 1\nDONE\n")
+    Path(f"{e1}.done").write_text("")
+    Path(f"{e1}.done.ack").write_text("")
+    env.age(e1, now - 50)
+    e2 = env.reports / "dup2-2-report.md"
+    e2.write_text("unattributed 2\nDONE\n")
+    Path(f"{e2}.done").write_text("")
+    Path(f"{e2}.done.ack").write_text("")
+    env.age(e2, now)
+    env.agent(w3, W_WORK, f"worker dup2 {LEAD}", "idle", labels={"ade.lead": LEAD, "slice": "dup2"}, text="done 3")
+    env.agent(w4, W_WORK, f"worker dup2 {LEAD}", "idle", labels={"ade.lead": LEAD, "slice": "dup2"}, text="done 4")
+
+    # Symlinked .done.ack is rejected
+    w5 = "00000005-0000-0000-0000-000000000000"
+    real_ack = env.tmp / "real.ack"
+    real_ack.write_text(json.dumps({"ack": w5, "msg_id": "sym"}))
+    s5 = env.reports / "sym-report.md"
+    s5.write_text("sym\nDONE\n")
+    Path(f"{s5}.done").write_text("")
+    Path(f"{s5}.done.ack").symlink_to(real_ack)
+    env.age(s5, now)
+    env.agent(w5, W_WORK, f"worker sym {LEAD}", "idle", labels={"ade.lead": LEAD, "slice": "sym"}, text="done 5")
+
+    p = env.plan("--idle-hours", "4")
+    rows = by_id(p)
+    assert rows["00000002"]["verified_done"] is True
+    assert rows["00000002"]["report"] == str(d2)
+    assert rows["00000001"]["verified_done"] is False
+    assert rows["00000003"]["verified_done"] is False
+    assert rows["00000004"]["verified_done"] is False
+    assert rows["00000005"]["verified_done"] is False
+    assert {a["agent"] for a in p["archive_agents"]} == {w2}
+    assert p["idle_hibernate"] == []
+
+
+def test_verdict_rejects_symlinked_slice_report(env):
+    outside = env.tmp / "outside-report.md"
+    outside.write_text("spoof\nDONE\n")
+    link = env.reports / "s1-report.md"
+    link.symlink_to(outside)
+    Path(f"{link}.done").write_text("")
+    Path(f"{link}.done.ack").write_text("")
+    env.worker(1, text="quiet")
+
+    p = env.plan()
+    row = by_id(p)["00000001"]
+    assert row["verified_done"] is False
+    assert row["report"] is None
+    assert p["archive_agents"] == []
+
+
+def test_verdict_blocks_no_report_and_status_working_with_done_slice_report(env):
+    now = time.time()
+    for n, sname, log_text, rep_text, extra_rep in [
+        (1, "s1", "NO-REPORT: missing creds", "prior\nDONE\n", None),
+        (2, "s2", "STATUS: working on follow-up", "prior\nDONE\n", None),
+        (3, "s3", "quiet", "prior\nDONE\n", ("s3-2-report.md", "STATUS: working\n")),
+    ]:
+        rp = env.reports / f"{sname}-report.md"
+        rp.write_text(rep_text)
+        Path(f"{rp}.done").write_text("")
+        Path(f"{rp}.done.ack").write_text("")
+        for q in (rp, Path(f"{rp}.done"), Path(f"{rp}.done.ack")):
+            os.utime(q, (now - 100, now - 100))
+        if extra_rep:
+            ep = env.reports / extra_rep[0]
+            ep.write_text(extra_rep[1])
+            os.utime(ep, (now - 200, now - 200))
+        env.worker(n, text=log_text)
+
+    p = env.plan()
+    rows = by_id(p)
+    for aid in ("00000001", "00000002", "00000003"):
+        assert rows[aid]["verified_done"] is False
+    assert p["archive_agents"] == []
+
+
+def test_verdict_stale_bound_round1_does_not_mask_active_or_unacked_round2(tmp_path: Path, monkeypatch) -> None:
+    """A sole worker's bound round-1 `.done.ack` must never mask a blocked or newer unacked round-2 report."""
+    e = NoPathIdleEnv(tmp_path, monkeypatch)
+    old_t = time.time() - 6 * 3600
+    newer_t = time.time() - 5 * 3600
+
+    # 1. Bound round-1 DONE + active round-2 STATUS: working -> rep_blocked, not verified_done, not hibernated
+    w1 = e.agent("60000001-0000-0000-0000-000000000000", W_WORK, "worker r1",
+                 labels={"ade.lead": LEAD, "slice": "r1"}, text="round 2 started", hours_ago=5.0)
+    r1_1 = e.reports / "r1-report.md"
+    r1_1.write_text("round 1\nDONE\n")
+    Path(f"{r1_1}.done").write_text("")
+    Path(f"{r1_1}.done.ack").write_text(json.dumps({"ack": w1, "msg_id": "m1"}))
+    for q in (r1_1, Path(f"{r1_1}.done"), Path(f"{r1_1}.done.ack")):
+        os.utime(q, (old_t, old_t))
+    r1_2 = e.reports / "r1-2-report.md"
+    r1_2.write_text("STATUS: working\nround 2 in progress\n")
+    os.utime(r1_2, (newer_t, newer_t))
+
+    # 2. Bound round-1 DONE + newer round-2 DONE + .done WITHOUT .done.ack -> waiting-on-lead, never verified_done
+    w2 = e.agent("60000002-0000-0000-0000-000000000000", W_WORK, "worker r2",
+                 labels={"ade.lead": LEAD, "slice": "r2"}, text="round 2 finished", hours_ago=5.0)
+    r2_1 = e.reports / "r2-report.md"
+    r2_1.write_text("round 1\nDONE\n")
+    Path(f"{r2_1}.done").write_text("")
+    Path(f"{r2_1}.done.ack").write_text(json.dumps({"ack": w2, "msg_id": "m2"}))
+    for q in (r2_1, Path(f"{r2_1}.done"), Path(f"{r2_1}.done.ack")):
+        os.utime(q, (old_t, old_t))
+    r2_2 = e.reports / "r2-2-report.md"
+    r2_2.write_text("round 2\nDONE\n")
+    Path(f"{r2_2}.done").write_text("")
+    for q in (r2_2, Path(f"{r2_2}.done")):
+        os.utime(q, (newer_t, newer_t))
+
+    # 3. Bound round-1 DONE + newer round-2 suffixed report with UNATTRIBUTED empty .done.ack -> fails closed
+    w3 = e.agent("60000003-0000-0000-0000-000000000000", W_WORK, "worker r3",
+                 labels={"ade.lead": LEAD, "slice": "r3"}, text="round 2 unattributed", hours_ago=5.0)
+    r3_1 = e.reports / "r3-report.md"
+    r3_1.write_text("round 1\nDONE\n")
+    Path(f"{r3_1}.done").write_text("")
+    Path(f"{r3_1}.done.ack").write_text(json.dumps({"ack": w3, "msg_id": "m3"}))
+    for q in (r3_1, Path(f"{r3_1}.done"), Path(f"{r3_1}.done.ack")):
+        os.utime(q, (old_t, old_t))
+    r3_2 = e.reports / "r3-2-report.md"
+    r3_2.write_text("round 2\nDONE\n")
+    Path(f"{r3_2}.done").write_text("")
+    Path(f"{r3_2}.done.ack").write_text("")
+    for q in (r3_2, Path(f"{r3_2}.done"), Path(f"{r3_2}.done.ack")):
+        os.utime(q, (newer_t, newer_t))
+
+    p = json.loads(e.run("--idle-hours", "4", as_json=True).stdout)
+    rows = by_id(p)
+    skipped = {x["agent"]: x["reason"] for x in p["idle_skipped"]}
+    assert rows["60000001"]["verified_done"] is False
+    assert rows["60000001"]["verdict"] == "unknown"
+    assert skipped[w1] == "unreported-work"
+    assert rows["60000002"]["verified_done"] is False
+    assert rows["60000002"]["verdict"] == "waiting-on-lead"
+    assert rows["60000002"]["report"] == str(r2_2)
+    assert skipped[w2] == "waiting-on-lead"
+    assert rows["60000003"]["verified_done"] is False
+    assert rows["60000003"]["verdict"] == "unknown"
+    assert skipped[w3] == "ambiguous-report"
+    assert p["archive_agents"] == []
+    assert p["idle_hibernate"] == []
+
+
+def test_verdict_and_idle_hours_fail_closed_on_ade_report_only_worker(tmp_path: Path, monkeypatch) -> None:
+    """ade.report-only workers (no slice) must fail closed when invalid/working and archive cleanly when valid."""
+    e = NoPathIdleEnv(tmp_path, monkeypatch)
+    old_t = time.time() - 6 * 3600
+
+    # 1. Missing ade.report -> fails closed in both verdict and idle_paid_work_check
+    w_missing = e.agent("61000001-0000-0000-0000-000000000000", W_WORK, "worker missing-lbl",
+                        labels={"ade.lead": LEAD, "ade.report": "no-such-report.md"}, text="done", hours_ago=6.0)
+
+    # 2. Symlinked ade.report -> fails closed
+    outside = tmp_path / "outside.md"
+    outside.write_text("spoof\nDONE\n")
+    sym = e.reports / "sym-lbl-report.md"
+    sym.symlink_to(outside)
+    Path(f"{sym}.done").write_text("")
+    Path(f"{sym}.done.ack").write_text("")
+    w_sym = e.agent("61000002-0000-0000-0000-000000000000", W_WORK, "worker sym-lbl",
+                    labels={"ade.lead": LEAD, "ade.report": str(sym)}, text="done", hours_ago=6.0)
+
+    # 3. Valid ade.report path containing STATUS: working (no slice) -> blocked in idle_paid_work_check too
+    working_rep = e.reports / "adhoc-working.md"
+    working_rep.write_text("STATUS: working\nstill running\n")
+    os.utime(working_rep, (old_t, old_t))
+    w_work = e.agent("61000003-0000-0000-0000-000000000000", W_WORK, "worker working-lbl",
+                     labels={"ade.lead": LEAD, "ade.report": str(working_rep)}, text="quiet", hours_ago=6.0)
+
+    # 4. Valid ade.report path DONE + .done + .done.ack (no slice) -> verified_done and archived by --apply
+    valid_rep = e.reports / "adhoc-valid.md"
+    valid_rep.write_text("complete\nDONE\n")
+    Path(f"{valid_rep}.done").write_text("")
+    Path(f"{valid_rep}.done.ack").write_text("")
+    for q in (valid_rep, Path(f"{valid_rep}.done"), Path(f"{valid_rep}.done.ack")):
+        os.utime(q, (old_t, old_t))
+    w_valid = e.agent("61000004-0000-0000-0000-000000000000", W_WORK, "worker valid-lbl",
+                      labels={"ade.lead": LEAD, "ade.report": str(valid_rep)}, text="finished", hours_ago=6.0)
+
+    p = json.loads(e.run("--idle-hours", "4", as_json=True).stdout)
+    rows = by_id(p)
+    skipped = {x["agent"]: x["reason"] for x in p["idle_skipped"]}
+    assert rows["61000001"]["verified_done"] is False
+    assert rows["61000001"]["verdict"] == "unknown"
+    assert "ade.report" in rows["61000001"]["reason"]
+    assert skipped[w_missing] == "ambiguous-report"
+    assert rows["61000002"]["verified_done"] is False
+    assert rows["61000002"]["verdict"] == "unknown"
+    assert skipped[w_sym] == "ambiguous-report"
+    assert rows["61000003"]["verified_done"] is False
+    assert rows["61000003"]["verdict"] == "unknown"
+    assert skipped[w_work] == "unreported-work"
+    assert rows["61000004"]["verified_done"] is True
+    assert rows["61000004"]["report"] == str(valid_rep)
+    assert {a["agent"] for a in p["archive_agents"]} == {w_valid}
+    assert p["idle_hibernate"] == []
+
+    r_apply = e.run("--idle-hours", "4", apply=True, as_json=False)
+    assert r_apply.returncode == 0, r_apply.stderr
+    assert e.archived_agents() == {w_valid}
+
+
+def test_waiting_report_ignores_sibling_slice_and_honors_ade_report(env, monkeypatch):
+    """_apply_waiting_report must exclude sibling `<slice>-N` reports and honor explicit `ade.report` labels."""
+    monkeypatch.setenv("ADE_WAITS_DIR", str(env.tmp / "waits"))
+    now = time.time()
+
+    sib_rep = env.reports / "foo-2-report.md"
+    sib_rep.write_text("STATUS: working\nWAITING: operator need approval on foo-2\n")
+    os.utime(sib_rep, (now - 10 * 60, now - 10 * 60))
+    w_foo = "00000001-0000-0000-0000-000000000000"
+    w_sib = "00000002-0000-0000-0000-000000000000"
+    env.agent(w_foo, W_WORK, f"worker foo {LEAD}", "idle", labels={"ade.lead": LEAD, "slice": "foo"}, text="quiet")
+    env.agent(w_sib, W_WORK, f"worker foo-2 {LEAD}", "idle", labels={"ade.lead": LEAD, "slice": "foo-2"}, text="quiet")
+
+    lbl_rep = env.reports / "custom-wait.md"
+    lbl_rep.write_text("STATUS: working\nWAITING: lead need custom branch ruling\n")
+    os.utime(lbl_rep, (now - 10 * 60, now - 10 * 60))
+    w_lbl = "00000003-0000-0000-0000-000000000000"
+    env.agent(w_lbl, W_WORK, f"worker custom {LEAD}", "idle",
+              labels={"ade.lead": LEAD, "ade.report": str(lbl_rep)}, text="quiet")
+
+    rows = by_id(env.plan())
+    assert "wait_kind" not in rows["00000001"]
+    assert rows["00000001"]["verdict"] != "waiting-on-operator"
+    assert rows["00000001"]["report"] is None
+    assert rows["00000002"]["verdict"] == "waiting-on-operator"
+    assert rows["00000002"]["report"] == str(sib_rep)
+    assert rows["00000003"]["verdict"] == "waiting-on-lead"
+    assert rows["00000003"]["report"] == str(lbl_rep)
+

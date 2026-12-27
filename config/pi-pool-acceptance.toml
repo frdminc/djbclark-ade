@@ -12,12 +12,6 @@
 # checklist for manual Pi paths; they stay out of auto until both accepted here
 # and added to the routing shortlist.
 
-[pools.cursor]
-accepted = true
-# 2026-11-08: live Composer 2.5 path (docs/pi-defaults.md D3–D5); 2026-12-21: routing prefers native Paseo cursor ACP
-# and uses pi/cursor/* only as a fallback with a dispatch warning while the Pi bridge remains retained
-note = "Cursor subscription CLI bridge (Pi fallback when native cursor ACP is unavailable; retained until retired)"
-
 [pools.zai]
 accepted = true
 # 2026-11-08: Flash native-tools mechanical + shortlist (docs/pi-defaults.md B1, D3)
@@ -31,12 +25,6 @@ accepted = true
 # verified debit against aiuse's Claude Max monthly API credit grant (omp/claude, anthropic:claude_api:
 # $198.78 -> $198.63, fresh 7.5s reading), and clean fail-closed 404/latch failure handling.
 note = "Claude Max monthly API credits via Pi Anthropic API (aiuse omp/claude)"
-
-[pools.grok]
-accepted = false
-# 2026-11-08: basic tool check only; 2026-12-21: pi/xai-oauth/* is excluded from routing (PI_EXCLUDED_NAMESPACES);
-# xAI subscription work uses Paseo's native grok ACP provider directly (pi-grok queued for retirement)
-note = "xAI subscription via Pi (xai-oauth); excluded from routing — use native Paseo grok provider"
 
 [pools.antigravity]
 accepted = false
