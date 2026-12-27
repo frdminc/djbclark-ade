@@ -60,6 +60,7 @@ class TestAdeCoordInstall(unittest.TestCase):
                 "lib/ade-coord/daemon.js",
                 "lib/ade-coord/registry.js",
                 "lib/ade-coord/node_modules",
+                "lib/ade_diag_redact.py",
                 "plugins/ade-coord",
                 "claude/hooks/archived_send_gate.py",
                 "claude/hooks/adversary_marker_gate.py",

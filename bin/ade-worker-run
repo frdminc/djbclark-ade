@@ -950,11 +950,25 @@ def rename_main(opts) -> int:
         row = own_window(opts.lead, "rename-main")
         check_lead_window(opts.lead, row, "rename-lead")
         new = main_target(row, opts.repo, bool(opts.repo), opts.window_middle)
-        if new is None:
-            print(json.dumps({"renamed": False, "workspaceId": row["workspaceId"], "windowName": row["name"]}))
-            return 0
-        run_ok(["workspace", "rename", row["workspaceId"], new])
-        print(json.dumps({"renamed": True, "workspaceId": row["workspaceId"], "windowName": new, "previousName": row["name"]}))
+        result = {"renamed": new is not None, "workspaceId": row["workspaceId"], "windowName": new or row["name"]}
+        if new is not None:
+            run_ok(["workspace", "rename", row["workspaceId"], new])
+            result["previousName"] = row["name"]
+        state = state_file(opts.lead) or {}
+        live = next((agent for agent in live_agents() if agent["id"] == opts.lead), None)
+        labels = (live or {}).get("labels", state.get("labels"))
+        labels = labels if isinstance(labels, dict) else {}
+        # The self-only rename command establishes authority for legacy, unlabelled leads.
+        lead_labels = {"ade.box": "LEAD", **labels}
+        if live and wsn.is_lead_tab(lead_labels, parent=live.get("parentAgentId") or state.get("parentAgentId")):
+            title = live.get("name", state.get("title"))
+            window = wsn.parse(new or row["name"])
+            repo = opts.repo or labels.get("ade.repo") or (window.repo if window else None)
+            tab = wsn.lead_tab_name(title, repo=repo)
+            if not wsn.is_watch_tab(title) and tab != title:
+                run_ok(["agent", "update", opts.lead, f"--name={tab}", "--force-user-title"])
+                result["tabName"] = tab
+        print(json.dumps(result))
         return 0
     finally:
         lock.close()

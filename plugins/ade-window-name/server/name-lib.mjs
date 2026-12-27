@@ -1,14 +1,51 @@
 import { bindSnapshot } from "./snapshot-binding.mjs";
 import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+
 import { accessSync, constants, readFileSync, realpathSync } from "node:fs";
 import { userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-// Python owns the window naming policy. The hook gathers facts and applies its decision.
+// Python owns the window and tab naming policy. The hook gathers facts and applies its decision.
 const SCRIPT_TIMEOUT_MS = 20_000;
 const SETTLED_MAX = 1000;
 const NAME_MAX = 100; // bin/ade_ws_names.py NAME_LIMIT
+
+const execFileAsync = promisify(execFile);
+
+// Older plugin agent handles lack update(). Verify the fallback CLI targets
+// the same daemon as the handle.
+async function tabRenameCommand(handle, { signal, env, exec = execFileAsync }) {
+  if (typeof handle.update === "function") return (title) => handle.update({ title });
+  const id = handle.id;
+  const serverId = handle.address?.serverId;
+  if (typeof id !== "string" || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu.test(id)) {
+    throw new Error("invalid Paseo agent id");
+  }
+  if (typeof serverId !== "string" || !serverId) throw new Error("missing Paseo server id");
+  const options = { signal, env, timeout: SCRIPT_TIMEOUT_MS };
+  const { stdout } = await exec("paseo", ["status", "--json"], options);
+  if (JSON.parse(stdout).serverId !== serverId) throw new Error("CLI and plugin target different Paseo daemons");
+  return (name) => exec("paseo", ["agent", "update", `--name=${name}`, "--force-user-title", "--", id], options);
+}
+
+export function validLeadTabName(name) {
+  return typeof name === "string" && [...name].length <= NAME_MAX && name === name.trim() &&
+    /^LEAD(?: |$)/u.test(name) && !/[\p{Cc}\p{Cf}\p{Cs}\p{Co}]/u.test(name);
+}
+
+// Keep this eligibility check aligned with ade_ws_names.is_lead_tab. The
+// decision script repeats it before proposing a write.
+function needsLeadTabName(agent, parent) {
+  const labels = agent.labels ?? {};
+  const role = String(labels["ade.role"] ?? "").trim().toLowerCase();
+  const watcher = ["watch-all", "watcher", "load-watch", "load_watch", "load-watcher", "controller", "operator"].includes(role);
+  const excluded = ["ade.lead", "slice", "paseo.parent-agent-id", "ade.handed_off_to", "ade.internal", "baton-writer"];
+  return labels["ade.box"] === "LEAD" && !parent && !agent.archivedAt && !agent.background &&
+    !excluded.some((key) => labels[key]) && !/^(?:1|true|yes)$/iu.test(String(labels["ade.retired"] ?? "")) &&
+    !watcher && (!validLeadTabName(agent.title) || / {2}|^LEAD lead(?: |$)|^LEAD -$/iu.test(agent.title));
+}
 
 const errText = (err) => String(err instanceof Error ? err.message : err);
 
@@ -175,8 +212,13 @@ export async function handleAgentEvent(agent, context, deps = {}) {
     const wid = agent?.workspaceId;
     if (!wid) return out("skip", { reason: "agent has no window" });
     if (agent.background) return out("skip", { reason: "background agent" });
-    if (settled.has(wid)) return out("skip", { reason: "window settled" });
     const { paseo } = context;
+    const tabHandle = paseo.agents.ref(agent.id);
+    const self = (await tabHandle.refresh())?.agent ?? {};
+    live();
+    const parent = self.parentAgentId ?? agent.parentAgentId ?? null;
+    const leadTab = needsLeadTabName(self, parent);
+    if (settled.has(wid) && !leadTab) return out("skip", { reason: "window settled" });
     const handle = paseo.workspaces.ref(wid);
     const ws = await handle.refresh();
     live();
@@ -185,28 +227,60 @@ export async function handleAgentEvent(agent, context, deps = {}) {
       remember(settled, wid);
       return out("skip", { reason: "background window" });
     }
-    const self = (await paseo.agents.ref(agent.id).refresh())?.agent ?? {};
-    live();
     const title = self.title ?? agent.title ?? null;
+    const script = resolveDecisionScript({ env, pluginRoot: deps.pluginRoot });
+    const run = deps.run ?? runDecision;
+    const mergedLabels = { ...agent.labels, ...self.labels };
+    const tabAgent = { title, parentAgentId: parent, labels: mergedLabels };
+    const cwd = self.cwd ?? agent.cwd;
+    let tabOutcome;
+    if (leadTab) {
+      const decision = await run({
+        python: deps.python ?? env.ADE_PYTHON ?? "python3", script,
+        info: { cwd, tabOnly: true, agent: { ...tabAgent, title: self.title, labels: self.labels } }, signal,
+      });
+      live();
+      if (decision?.action === "rename-tab") {
+        const name = decision.name;
+        if (!validLeadTabName(name)) {
+          return out("error", { error: "decision script returned an invalid lead tab title" });
+        }
+        if (isDryRun(env)) {
+          tabOutcome = out("would-rename-tab", { name });
+        } else {
+          try {
+            const rename = await tabRenameCommand(tabHandle, { signal, env, exec: deps.exec });
+            const latest = (await tabHandle.refresh())?.agent;
+            live();
+            if (latest && latest.title === self.title && latest.workspaceId === wid &&
+                !latest.archivedAt && !latest.background &&
+                (latest.parentAgentId ?? null) === (self.parentAgentId ?? null) &&
+                JSON.stringify(latest.labels ?? {}) === JSON.stringify(self.labels ?? {})) {
+              await rename(name);
+              live();
+              tabOutcome = out("renamed-tab", { name });
+            }
+          } catch (err) {
+            live();
+            tabOutcome = out("tab-rename-error", { error: errText(err) });
+          }
+        }
+      }
+    }
+    if (settled.has(wid)) return tabOutcome ?? out("skip", { reason: "window settled" });
     // First-agent check before the title check: a joiner's event must not settle a prompt-titled window its first agent has yet to name.
     const listed = await paseo.agents.list({});
     live();
     const inWindow = (listed?.entries ?? []).filter((e) => entryAgent(e)?.workspaceId === wid);
     if (!isFirstAgent({ ...self, id: agent.id }, inWindow)) return out("skip", { reason: "not the window's first agent" });
-    const mergedLabels = {
-      ...(agent.labels && typeof agent.labels === "object" ? agent.labels : {}),
-      ...(self.labels && typeof self.labels === "object" ? self.labels : {}),
-    };
     const info = {
-      cwd: self.cwd ?? agent.cwd,
+      cwd,
       windowTitle: ws.title ?? null,
       titleSource: ws.titleSource,
       firstAgent: true,
       background: false,
-      agent: { title, parentAgentId: self.parentAgentId ?? agent.parentAgentId ?? null, labels: mergedLabels },
+      agent: tabAgent,
     };
-    const script = resolveDecisionScript({ env, pluginRoot: deps.pluginRoot });
-    const run = deps.run ?? runDecision;
     const decision = await run({ python: deps.python ?? env.ADE_PYTHON ?? "python3", script, info, ...(signal ? { signal } : {}) });
     live();
     const rename = decision?.action === "rename";
