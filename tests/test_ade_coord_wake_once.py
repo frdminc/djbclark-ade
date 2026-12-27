@@ -20,6 +20,11 @@ import warnings
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPT_PATH = REPO_ROOT / "bin" / "ade_coord_wake_once.py"
+_LIB_DIR = str(REPO_ROOT / "lib")
+if _LIB_DIR not in sys.path:
+    sys.path.insert(0, _LIB_DIR)
+
+import ade_diag_redact
 
 
 def _join(*parts: str) -> str:
@@ -430,167 +435,141 @@ class WakeOnceTests(unittest.TestCase):
         self.assertNotIn("\x1b", err)
         self.assertIn("[REDACTED]", err)
 
-    def test_truncate_utf8_never_splits_codepoints(self) -> None:
-        s = "ab\U0001f680\u4e2d"
-        cut = self.mod._truncate_utf8(s, max_chars=10, max_bytes=5)
-        self.assertEqual(cut, "ab")
-        cut2 = self.mod._truncate_utf8(s, max_chars=10, max_bytes=6)
-        self.assertEqual(cut2, "ab\U0001f680")
-        self.assertNotIn("\ud800", self.mod._truncate_utf8("a\ud800b", max_chars=10, max_bytes=10))
+    def test_sanitize_diag_delegates_to_shared_ade_diag_redact(self) -> None:
+        self.assertIs(self.mod._shared_sanitize_diagnostic, ade_diag_redact.sanitize_diagnostic)
 
-    def test_sanitizer_secret_classes_and_idempotency(self) -> None:
-        s1 = _join("Sec", "Val", "123456", "Xy")
-        s2 = _join("Alt", "Val", "654321", "Wz")
+        calls: list[tuple[object, int | None, int | None, bool]] = []
+        real_shared = self.mod._shared_sanitize_diagnostic
+
+        def spy(
+            value: object,
+            *,
+            max_len: int | None = ade_diag_redact.DEFAULT_MAX_LEN,
+            max_bytes: int | None = None,
+            single_line: bool = True,
+        ) -> str:
+            calls.append((value, max_len, max_bytes, single_line))
+            return real_shared(value, max_len=max_len, max_bytes=max_bytes, single_line=single_line)
+
+        with mock.patch.object(self.mod, "_shared_sanitize_diagnostic", side_effect=spy):
+            self.assertEqual(self.mod._sanitize_diag("probe"), "probe")
+            self.assertEqual(self.mod._sanitize_diag("probe", max_len=64), "probe")
+            self.assertEqual(self.mod._sanitize_diag(None), "")
+            bad_flag = _join("--", "tok", "en=", "Sec", "Spy", "1122")
+            rc, _out, err = self._run_main([bad_flag, "--role", "lead_role"])
+
+        self.assertEqual(rc, 2)
+        self.assertNotIn("SecSpy1122", err)
+        self.assertIn("[REDACTED]", err)
+        self.assertEqual(
+            calls[:3],
+            [
+                ("probe", self.mod.MAX_DIAG_LEN, self.mod.MAX_DIAG_LEN, True),
+                ("probe", 64, 64, True),
+                (None, self.mod.MAX_DIAG_LEN, self.mod.MAX_DIAG_LEN, True),
+            ],
+        )
+        self.assertTrue(
+            any(
+                isinstance(val, str)
+                and "SecSpy1122" in val
+                and max_len == self.mod.MAX_DIAG_LEN
+                and max_bytes == self.mod.MAX_DIAG_LEN
+                and single_line is True
+                for val, max_len, max_bytes, single_line in calls[3:]
+            ),
+            calls[3:],
+        )
+
+    def test_sanitize_diag_integration_redaction_coercion_and_bounds(self) -> None:
+        sec = _join("Sec", "Val", "123456", "Xy")
         tok_gh = _join("gh", "p_", "A1b2C3d4E5f6G7h8I9j0K1")
         tok_sk = _join("sk-", "ant-", "api03-AbCdEf1234567890")
-        tok_jwt = _join("eyJ", "hbGciOiJIUzI1NiJ9", ".", "eyJ", "zdWIiOiIxMjM0NTYifQ", ".", "sig1234567890")
-        tok_age = _join("AGE-SECRET-KEY-", "1QQQQQQQQQQQQQQQQQQQQ")
-        der_80 = _join("MII", "EvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC", "7xYz9AbCdEf12345678901234567890")
-        pem = _join("-----BEGIN ", "RSA PRIVATE KEY-----\n", s1, "\n-----END ", "RSA PRIVATE KEY-----")
-        ppk_cr = _join(
-            "PuTTY-User-Key-File-",
-            "2: ssh-rsa\rEncryption: none\rPrivate-Lines: 2\r",
-            s1,
-            "\r",
-            s2,
-            "\rPrivate-MAC: deadbeef0123456789abcdef",
-        )
-        probes = [
-            ("pem", pem, [s1]),
-            ("ppk_cr", ppk_cr, [s1, s2, "deadbeef0123456789abcdef"]),
-            ("ppk_orphan_cr", _join("ok\rPrivate-Lines: 1\r", s1, "\rnextok"), [s1]),
-            ("ppk_orphan_mac", _join("x\rPrivate-MAC: deadbeef0123456789abcdef\ry"), ["deadbeef0123456789abcdef"]),
-            ("age", tok_age, ["QQQQQQQQQQQQQQQQQQQQ"]),
-            ("der_b64_pkcs8_80", der_80, ["EvQIBADANBgkqhkiG9w0"]),
-            ("slack_wh_short", _join("https://", "hooks.slack.com/", "services/", "T12345/", "B67890/", "AbCdEf123456"), ["T12345", "B67890", "AbCdEf123456"]),
-            ("slack_wh_pct", _join("https://", "hooks.slack.com%2f", "services%2f", "T12345%2f", "B67890%2f", "AbCdEf123456"), ["T12345", "B67890", "AbCdEf123456"]),
-            ("discord_v10", _join("https://", "discord.com/api/", "v10/", "webhooks/123456789012/", s1), ["123456789012", s1]),
-            ("discord_unv", _join("https://", "discordapp.com/api/", "webhooks/123456789012/", s1), ["123456789012", s1]),
-            ("discord_pct", _join("https://", "discord.com%2fapi%2f", "v9%2f", "webhooks%2f123456789012%2f", s1), ["123456789012", s1]),
-            ("gh_tok", tok_gh, ["A1b2C3d4E5f6G7h8I9j0K1"]),
-            ("sk_tok", tok_sk, ["api03-AbCdEf1234567890"]),
-            ("jwt", tok_jwt, ["hbGciOiJIUzI1NiJ9", "zdWIiOiIxMjM0NTYifQ", "sig1234567890"]),
-            ("env_tok", _join("API_", "TOKEN=", s1), [s1]),
-            ("env_export_tok", _join("export MY_", "TOKEN=", s1), [s1]),
-            ("yaml_pw", _join("db_", "pass", "word: ", s1), [s1]),
-            ("json_tok", _join('{"api_', 'token": "', s1, '"}'), [s1]),
-            ("json_pw", _join('{"pass', 'word": "', s1, '"}'), [s1]),
-            ("json_esc_kv", _join('{\\"api_', 'token\\":\\"', s1, '\\"}'), [s1]),
-            ("json_esc_kv2", _join('{\\\\"pass', 'word\\\\":\\\\"', s1, '\\\\"}'), [s1]),
-            ("cli_u", _join("tool -u alice:", s1, " https://example.com"), [s1]),
-            ("cli_u_spaced", _join("tool -u alice : ", s1, " https://example.com"), [s1]),
-            ("cli_u_spaced2", _join("tool --user alice: ", s1), [s1]),
-            ("crlf_hdr", _join("ok\r\nX-Auth-", "Token: ", s1), [s1]),
-            ("crlf_pct_hdr", _join("ok%0d%0aSet-", "Cookie: ", s1), [s1]),
-            ("hdr_x_auth_token_nocolon", _join("X-Auth-", "Token ", s1), [s1]),
-            ("ovh_app", _join("X-Ovh-", "Application: ", s1), [s1]),
-            ("ovh_cons", _join("X-Ovh-", "Consumer: ", s1), [s1]),
-            ("ovh_sig", _join("X-Ovh-", "Signature ", s1), [s1]),
-            ("ovh_env", _join("OVH_CONSUMER_", "KEY=", s1), [s1]),
-            ("prose_bearer", _join("using bear", "er ", s1), [s1]),
-            ("prose_tok", _join("the api ", "token is ", s1), [s1]),
-            ("pct_mixed_1", _join("user%3a", s1, "@host/path"), [s1]),
-            ("pct_mixed_2", _join("user:", s1, "%40/host"), [s1]),
-            ("pct_mixed_3", _join("user%253a", s1, "%2540/host"), [s1]),
-            ("bare_at_slash", _join(s1, "@/host"), [s1]),
-            ("bare_at_pct_slash", _join(s1, "%40%2fhost"), [s1]),
-            ("https_sp_at", _join("https:// ", s1, "@example.com/a"), [s1]),
-            ("red_at_bare_tok", _join("[REDACTED]@", s1), [s1]),
-            ("red_at_bare_slash", _join("[REDACTED]@/", s1), [s1]),
-            ("spaced_red_at", _join("[REDACTED] ", s1, "@example.com"), [s1]),
-            ("dbl_slash_eq_red_sp", _join("https://h//tok=[REDACTED] ", s1), [s1]),
-            ("trail_q_dot_space", _join("https://h/?tok", "en=", s1, ". ", s2), [s1, s2]),
-            ("trail_q_space", _join("tok", "en=", s1, "? ", s2), [s1, s2]),
-            ("digest", _join('Digest username="alice", response="', s1, '", nonce="', s2, '"'), ["alice", s1, s2]),
-            ("digest_hdr", _join("Authori", "zation: Di", 'gest username="a", response="', s1, '"'), [s1]),
-            ("digest_hdr_crlf", _join("ok\r\nAuthori", "zation: Di", 'gest username="a", response="', s1, '"'), [s1]),
-            ("digest_hdr_json_esc", _join('{"h": "Authori', "zation: Di", 'gest username=\\"a\\", response=\\"', s1, '\\""}'), [s1]),
-            ("digest_unquoted", _join("Authori", "zation: Di", "gest username=a, response=", s1), [s1]),
-            ("digest_unclosed", _join("Authori", "zation: Di", 'gest username="', s1), [s1]),
-            ("discord_rel", _join("/api/", "v9/", "webhooks/", "123456789012345678/", s1), ["123456789012345678", s1]),
-            ("discord_rel_unv", _join("/api/", "webhooks/", "123456789012345678/", s1), ["123456789012345678", s1]),
-            ("discord_rel_pct", _join("%2fapi%2f", "v9%2f", "webhooks%2f", "123456789012345678%2f", s1), ["123456789012345678", s1]),
-            ("red_smug_tok_sp", _join("tok", "en=[REDACTED] ", s1), [s1]),
-            ("red_smug_tok_sp_multi", _join("tok", "en=[REDACTED] ", s1, " [REDACTED] ", s2), [s1, s2]),
-            ("red_smug_tok_sp_bearer", _join("Bear", "er [REDACTED] ", s1), [s1]),
-            ("red_smug_tok_sp_uri", _join("https://h//tok", "en=[REDACTED] https://example.com/?a=", s1), [s1]),
-            ("red_smug_tok_sp_uri_path", _join("https://h/api/[REDACTED] ", s1), [s1]),
-            ("eq_dbl_slash_red_red_sp", _join("k=//[REDACTED] [REDACTED] ", s1), [s1]),
-            ("eq_dbl_slash_red_red_sp_tok", _join("tok", "en=//[REDACTED] [REDACTED] ", s1), [s1]),
-            ("eq_dbl_slash_red_red_sp_pct", _join("k=%252f%252f[REDACTED] [REDACTED] ", s1), [s1]),
-            ("cli_u_spaced_nocol", _join("tool ", "-u ", "alice ", s1, " https://example.com"), [s1]),
-            ("cli_u_spaced_empty_u", _join("tool ", "-u ", ": ", s1), [s1]),
-            ("cli_u_spaced_attached_u", _join("tool ", "-u", "alice: ", s1), [s1]),
-            ("cli_u_spaced_q_pw", _join("tool ", "-u ", 'alice: "', s1, '"'), [s1]),
-            ("cli_u_spaced_q_both", _join("tool ", "-u ", '"alice": "', s1, '"'), [s1]),
-            ("https_sp_at_trail", _join("https:// ", s1, " @example.com/a"), [s1]),
-            ("https_sp_at_user_col_sp", _join("https://user: ", s1, "@example.com/a"), [s1]),
-            ("https_sp_at_enc2", _join("https://user%253a ", s1, "%2540example.com/a"), [s1]),
-            ("https_sp_at_rep", _join("https:// ", "a @ " * 8), []),
-            ("https_bare_at_rep", "https://a@b https://a@b ", []),
-            ("ansi_osc", _join("\x1b]0;evil\x07ok\x1b[31mred\x1b[0m\u202ebidi\x00\ud800"), ["\x1b", "\u202e", "\x00", "\ud800", "evil"]),
-            ("c1_osc", _join("\x9d0;title\x9cok\x9b31m"), ["\x9d", "\x9c", "\x9b", "title"]),
-            ("brackets_collapse", _join("[[REDACTED]][REDACTED] ", s1), []),
+        auth_hdr = _join("Author", "ization: Be", "arer ", sec)
+        pem = _join("-----BEGIN ", "RSA PRIVATE KEY-----\n", sec, "\n-----END ", "RSA PRIVATE KEY-----\nafter")
+        ppk = _join("PuTTY-User-Key-File-", "3: ssh-ed25519\nPrivate-Lines: 1\n", sec, "\nPrivate-MAC: deadbeef0123")
+
+        samples = [
+            (_join("err \x1b[31m", tok_sk, "\x1b[0m\u200b\r\nline2"), tok_sk),
+            (tok_gh, "A1b2C3d4E5f6G7h8I9j0K1"),
+            (auth_hdr, sec),
+            (_join("cu", "rl ", "-u ", "alice:", sec, " https://example.invalid/ok"), sec),
+            (_join("cu", "rl ", "--user=", "alice:", sec, " https://example.invalid/ok"), sec),
+            (_join("cu", "rl ", '-H "', auth_hdr, '" https://example.invalid/ok'), sec),
+            (_join("https://", "alice:", sec, "@example.invalid/repo"), sec),
+            (_join("https://hooks.sl", "ack.com/ser", "vices/T00000001/B00000002/", sec), sec),
+            (pem, sec),
+            (ppk, sec),
+            (_join('{"api_', 'key": "', sec, '"}'), sec),
+            (_join("export API_", "KEY=", sec), sec),
+            (_join("tool --pass", "word=", sec), sec),
         ]
-        for name, inp, forbidden in probes:
-            with self.subTest(probe=name):
-                out1 = self.mod._sanitize_diag(inp)
-                out2 = self.mod._sanitize_diag(out1)
-                for bad in forbidden:
-                    self.assertNotIn(bad, out1)
-                self.assertEqual(out1, out2)
-        self.assertEqual(self.mod._sanitize_diag("[[REDACTED]][REDACTED] ok"), "[REDACTED] ok")
+        for raw, needle in samples:
+            with self.subTest(raw=raw[:32]):
+                once = self.mod._sanitize_diag(raw)
+                twice = self.mod._sanitize_diag(once)
+                self.assertNotIn(needle, once)
+                self.assertNotIn("\x1b", once)
+                self.assertNotIn("\u200b", once)
+                self.assertNotIn("\n", once)
+                self.assertNotIn("\r", once)
+                self.assertEqual(once, twice)
+                self.assertEqual(
+                    once,
+                    ade_diag_redact.sanitize_diagnostic(
+                        raw,
+                        max_len=self.mod.MAX_DIAG_LEN,
+                        max_bytes=self.mod.MAX_DIAG_LEN,
+                        single_line=True,
+                    ),
+                )
 
         for benign in (
-            "missing Authorization header",
-            "error: invalid role_id foo_bar-1",
-            "bearer of good news",
-            "the bearer token arrived safely",
-            "the bearer token was accepted safely",
-            "token is invalid",
+            "Invalid bearer token provided",
             "git push -u origin main",
             "TOKEN_TTL=3600 max_tokens=1024",
-            "mailto:user@example.com",
-            "see https://example.com or mail alice@example.com",
+            "see https://example.invalid or mail alice@example.invalid",
         ):
-            self.assertNotIn("[REDACTED]", self.mod._sanitize_diag(benign))
-        self.assertEqual(self.mod._sanitize_diag("the bearer token arrived safely"), "the bearer token arrived safely")
-        self.assertEqual(self.mod._sanitize_diag("git push -u origin main"), "git push -u origin main")
+            self.assertEqual(self.mod._sanitize_diag(benign), benign)
 
-    def test_sanitizer_linear_timing_50k(self) -> None:
-        shapes = [
-            ("brackets_50k", "[" * 50000),
-            ("brackets_at_50k", "[" * 49998 + "@/"),
-            ("at_50k", "a@b " * 12500),
-            ("pct40_50k", "a%40b " * 8333),
-            ("pct2540_50k", "a%2540b " * 6250),
-            ("pct_mixed_50k", "u%3ap%40/h " * 4545),
-            ("osc_50k", "\x1b]" * 25000),
-            ("csi_50k", "\x1b[1;" * 12500),
-            ("red_sp_50k", "[REDACTED] " * 4545),
-            ("scheme_50k", "https://" * 6250 + "@"),
-            ("ppk_cr_50k", "Private-Lines: 1\r" * 2941),
-            ("slash_50k", "//a=[REDACTED] " * 3333),
-            ("json_esc_50k", '\\"k\\":\\"' * 6250),
-            ("plain_50k", "x" * 50000),
-            ("u_colon_50k", "u:p@" * 12500),
-            ("multi_red_50k", "[[REDACTED]][REDACTED]" * 2272),
-        ]
-        for name, text in shapes:
-            with self.subTest(shape=name):
-                best = min(
-                    self._time_sanitize(text)
-                    for _ in range(3)
-                )
-                out1 = self.mod._sanitize_diag(text)
-                out2 = self.mod._sanitize_diag(out1)
-                self.assertEqual(out1, out2)
-                self.assertLess(best, 0.25, f"{name} took {best:.4f}s")
+        # Coercion, UTF-8 byte bounds, and atomic [REDACTED] truncation.
+        self.assertEqual(self.mod._sanitize_diag(None), "")
+        self.assertEqual(self.mod._sanitize_diag(123), "123")
+        self.assertEqual(self.mod._sanitize_diag(b"ok\x1b[31m!"), "ok!")
+        self.assertEqual(self.mod._sanitize_diag("a\ud800b"), "ab")
+        cut = self.mod._sanitize_diag("ab\U0001f680\u4e2d", max_len=8)
+        self.assertEqual(cut, "ab...")
+        self.assertLessEqual(len(cut.encode("utf-8")), 8)
+        cut2 = self.mod._sanitize_diag("ab\U0001f680\u4e2dX", max_len=9)
+        self.assertEqual(cut2, "ab\U0001f680...")
+        self.assertLessEqual(len(cut2.encode("utf-8")), 9)
+        self.assertEqual(self.mod._sanitize_diag("ok [REDACTED] tail", max_len=10), "ok ...")
+        self.assertEqual(self.mod._sanitize_diag("ok [REDACTED] tail", max_len=16), "ok [REDACTED]...")
 
-    def _time_sanitize(self, text: str) -> float:
-        t0 = time.perf_counter()
-        self.mod._sanitize_diag(text)
-        return time.perf_counter() - t0
+    def test_unicode_category_control_and_surrogate_guards(self) -> None:
+        for bad_cf in ("\u061c", "\u200b", "\u202e", "\u2066", "\ufeff", "\u2028", "\u2029", "\x85", "\ud800"):
+            with self.subTest(bad=repr(bad_cf)):
+                with self.assertRaises(self.mod._WakeGuardError):
+                    self.mod._validate_bounded_str(
+                        "/tmp/path" + bad_cf,
+                        max_len=128,
+                        code="BAD_PATH",
+                        require_abs=True,
+                        reject_bidi=True,
+                    )
+        # Non-path text checks (reject_bidi=False) still reject Cc/Cs/Zl/Zp.
+        for bad_txt in ("\x85", "\u2028", "\u2029", "\ud800"):
+            with self.subTest(bad_txt=repr(bad_txt)):
+                with self.assertRaises(self.mod._WakeGuardError):
+                    self.mod._validate_bounded_str(
+                        "ag_" + bad_txt,
+                        max_len=128,
+                        code="BAD_TEXT",
+                        reject_bidi=False,
+                    )
+        # Escaped surrogate inside a JSON key is rejected by _parse_strict_json.
+        with self.assertRaises(self.mod._WakeGuardError):
+            self.mod._parse_strict_json(b'{"bad\\ud800key": 1}', error_code="BAD_JSON")
 
 
 if __name__ == "__main__":
