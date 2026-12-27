@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import base64
 import importlib.util
 import io
 import json
@@ -21,6 +20,9 @@ import pytest
 
 REPO = Path(__file__).resolve().parent.parent
 TARGET = REPO / "bin" / "firecrawl_wiley_tdm.py"
+if str(REPO / "lib") not in sys.path:
+    sys.path.insert(0, str(REPO / "lib"))
+import ade_diag_redact  # noqa: E402
 
 
 def _load_target():
@@ -60,6 +62,7 @@ class _FakeHTTPResponse:
         self._headers = list(headers)
         self._hdr_map = {k.lower(): v for k, v in headers}
         self._buf = io.BytesIO(body)
+        self.closed = False
 
     def getheaders(self):
         return self._headers
@@ -69,6 +72,9 @@ class _FakeHTTPResponse:
 
     def read(self, n: int = -1) -> bytes:
         return self._buf.read(n)
+
+    def close(self) -> None:
+        self.closed = True
 
 
 class _ConnFactory:
@@ -195,6 +201,63 @@ def test_open_private_dir_fd_tightens_mode_and_refuses_symlink(tmp_path: Path):
     sym.symlink_to(target)
     assert wt._open_private_dir_fd(str(sym), create=True) is None
     assert wt._open_private_dir_fd(str(tmp_path / "bad\u200bdir"), create=True) is None
+
+    # Intermediate user-owned symlinks are also rejected.
+    parent_link = tmp_path / "parent-link"
+    parent_link.symlink_to(target)
+    assert wt._open_private_dir_fd(str(parent_link / "child"), create=True) is None
+
+
+def test_open_private_dir_fd_macos_root_alias(tmp_path: Path):
+    target = tmp_path / "state"
+    target.mkdir(mode=0o700)
+    real_open = os.open
+    private_dir = tmp_path / "private"
+    private_dir.mkdir(mode=0o700)
+
+    def _fake_open(path, flags, mode=0o777, *, dir_fd=None):
+        if dir_fd is not None and path == "var" and mode == 0o777:
+            raise OSError(40, "Too many levels of symbolic links")
+        if dir_fd is not None and path == "private":
+            return real_open(str(private_dir), flags)
+        return real_open(path, flags, mode, dir_fd=dir_fd)
+
+    # First verify non-root /var symlink is rejected even on darwin.
+    fake_nonroot = os.stat_result((stat.S_IFLNK | 0o777, 0, 0, 1, 1000, 0, 0, 0, 0, 0))
+    with (
+        mock.patch.object(sys, "platform", "darwin"),
+        mock.patch.object(os, "open", side_effect=_fake_open),
+        mock.patch.object(os, "lstat", return_value=fake_nonroot),
+        mock.patch.object(os, "readlink", return_value="private/var"),
+    ):
+        assert wt._open_private_dir_fd("/var/state", create=False) is None
+
+    # Root-owned /var -> private/var alias is traversed safely.
+    fake_root = os.stat_result((stat.S_IFLNK | 0o777, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+    priv_holder = {"fd": -1}
+
+    def _fake_open_ok(path, flags, mode=0o777, *, dir_fd=None):
+        if path == "var" and dir_fd is not None:
+            if dir_fd == priv_holder["fd"]:
+                return real_open(str(target), flags)
+            raise OSError(40, "Too many levels of symbolic links")
+        if path == "private" and dir_fd is not None:
+            fd = real_open(str(private_dir), flags)
+            priv_holder["fd"] = fd
+            return fd
+        if path == "state" and dir_fd is not None:
+            return real_open(str(target), flags)
+        return real_open(path, flags, mode, dir_fd=dir_fd)
+
+    with (
+        mock.patch.object(sys, "platform", "darwin"),
+        mock.patch.object(os, "open", side_effect=_fake_open_ok),
+        mock.patch.object(os, "lstat", return_value=fake_root),
+        mock.patch.object(os, "readlink", return_value="private/var"),
+    ):
+        fd = wt._open_private_dir_fd("/var/state", create=False)
+        assert fd is not None
+        os.close(fd)
 
 
 def test_atomic_write_dir_fd_fchmod_before_fsync_and_cleanup(tmp_path: Path):
@@ -449,13 +512,49 @@ def test_download_pdf_rejects_crlf_location_and_ambiguous_redirect(tmp_path: Pat
     assert tok not in rep.body.decode("utf-8")
 
 
+def test_socks_request_closes_response_on_invalid_headers(tmp_path: Path):
+    created: list[_FakeHTTPResponse] = []
+
+    class _TrackingFactory:
+        def __call__(self, host, port=443, **kwargs):
+            class _Conn:
+                def request(self, method, target, headers=None):
+                    pass
+
+                def getresponse(self):
+                    r = _FakeHTTPResponse(
+                        302,
+                        [("Location", "https://a.example/1"), ("Location", "https://b.example/2")],
+                        b"",
+                    )
+                    created.append(r)
+                    return r
+
+                def close(self):
+                    pass
+
+            return _Conn()
+
+    w, _ = _make_wiley(tmp_path, _TrackingFactory())
+    status, hdrs, data, err = w._socks_request(
+        "https://api.wiley.com/onlinelibrary/tdm/v1/articles/10.1002%2Fanie.1",
+        headers={"User-Agent": "test"},
+        max_bytes=1024,
+        deadline=time.monotonic() + 5.0,
+    )
+    assert (status, hdrs, data, err) == (0, {}, None, "invalid-headers")
+    assert len(created) == 1
+    assert created[0].closed is True
+
+
 def test_build_wiley_tdm_sanitizes_log_and_rejects_bad_unicode(tmp_path: Path):
     log = io.StringIO()
-    bad_mode = _join("bad\x1b[31m", "token=", "leakValue99")
+    bad_mode = _join("bad\x1b[31m ", "tok", "en=", "leakvalue99")
     assert wt.build_wiley_tdm({"FIRECRAWL_ROUTER_WILEY_TDM": bad_mode}, log=log) is None
     logged = log.getvalue()
     assert "\x1b" not in logged
-    assert "leakValue99" not in logged
+    assert "leakvalue99" not in logged.lower()
+    assert "[REDACTED]" in logged
 
     assert (
         wt.build_wiley_tdm(
@@ -475,199 +574,51 @@ def test_main_handles_help_and_keyboard_interrupt():
         assert wt.main([]) == 130
 
 
-# ---- Linear O(N) sanitize_diagnostic() probes ------------------------------
+# ---- Shared ade_diag_redact delegation & Wiley-specific checks -------------
 
 
-def test_sanitize_diagnostic_core_webhook_ovh_extra():
+def test_sanitize_diagnostic_delegates_to_shared_redactor(monkeypatch: pytest.MonkeyPatch):
+    assert wt._shared_sanitize_diagnostic is ade_diag_redact.sanitize_diagnostic
+
+    calls: list[tuple[object, int | None, bool]] = []
+
+    def _spy(value, *, max_len=None, single_line=True):
+        calls.append((value, max_len, single_line))
+        return "delegated [REDACTED]"
+
+    monkeypatch.setattr(wt, "_shared_sanitize_diagnostic", _spy)
+    assert wt.sanitize_diagnostic("probe", max_len=64) == "delegated [REDACTED]"
+    assert wt.sanitize_diagnostic("probe2") == "delegated [REDACTED]"
+    assert calls == [("probe", 64, True), ("probe2", None, True)]
+
+
+def test_sanitize_diagnostic_wiley_module_cases():
+    synthetic_uuid = _join("12345678", "-1234-", "4123-", "8123-", "123456", "789abc")
     cases = [
-        ("openai", _join("sk", "-proj-", "AbCdEfGhIjKlMnOpQrStUvWxYz123456"), "AbCdEfGhIjKlMnOpQrStUvWxYz123456"),
-        ("anthropic", _join("sk", "-ant-api03-", "AbCdEfGhIjKlMnOpQrStUvWxYz123456"), "AbCdEfGhIjKlMnOpQrStUvWxYz123456"),
-        ("ghp", _join("gh", "p_", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4"), "A1b2C3d4E5f6G7h8I9j0K1l2M3n4"),
-        ("ghpat", _join("github", "_pat_", "11ABCDEFG0_aBcDeFgHiJkLmNoPqRsTuV"), "11ABCDEFG0_aBcDeFgHiJkLmNoPqRsTuV"),
-        ("aws", _join("AK", "IA", "IOSFODNN7EXAMPLE"), "IOSFODNN7EXAMPLE"),
-        ("gcp", _join("AI", "za", "SyA1234567890abcdefGHIJKLMNOPQRSTUV"), "SyA1234567890abcdefGHIJKLMNOPQRSTUV"),
-        ("slack_tok", _join("xo", "xb-", "123456789012-abcdefghij"), "abcdefghij"),
-        ("stripe", _join("sk", "_live_", "1234567890abcdef12345678"), "1234567890abcdef12345678"),
-        ("jwt", _join("eyJ", "hbGciOiJIUzI1NiJ9", ".", "eyJ", "zdWIiOiIxMjM0NTY3ODkwIn0", ".", "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"), "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"),
-        ("slack_wh", _join("https://hooks.slack", ".com/services/", "T00000000/B00000000/XXXXXXXXXXXXXXXXXXXX"), "XXXXXXXXXXXXXXXXXXXX"),
-        ("discord_wh", _join("https://discord", ".com/api/webhooks/123456789/", "abcdefghijklmno_pqrstuvwxyz"), "abcdefghijklmno_pqrstuvwxyz"),
-        ("teams_wh", _join("https://org.webhook.office", ".com/webhookb2/", "abc123def456ghi789"), "abc123def456ghi789"),
-        ("telegram_wh", _join("https://api.telegram", ".org/bot", "123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw", "/sendMessage"), "AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw"),
-        ("zapier_wh", _join("https://hooks.zapier", ".com/hooks/catch/", "123456/abcdef12/"), "abcdef12"),
-        ("gchat_wh", _join("https://chat.googleapis", ".com/v1/spaces/", "AAAABBBBCCCC/messages?token=tok98765"), "tok98765"),
-        ("mm_wh", _join("https://chat.example", ".org/hooks/", "abcdefghijklmnopqrstuvwx"), "abcdefghijklmnopqrstuvwx"),
-        ("ovh_app", _join("X-Ov", "h-Appli", "cation", ": ", "ovhA", "ppSe", "cret", "9988"), _join("ovhA", "ppSe", "cret", "9988")),
-        ("ovh_cons", _join("X-Ov", "h-Con", "sumer", ": ", "ovhC", "onsSe", "cret", "7766"), _join("ovhC", "onsSe", "cret", "7766")),
-        ("ovh_sig", _join("X-Ov", "h-Sig", "nature", ": ", "$", "1$", "01234567", "89abcdef", "01234567", "89abcdef", "01234567"), _join("01234567", "89abcdef", "01234567", "89abcdef", "01234567")),
-        ("ovh_sig_bare", _join("$", "1$", "0123456789abcdef0123456789abcdef01234567"), "0123456789abcdef0123456789abcdef01234567"),
-        ("ovh_kv", _join("OVH_", "CONS", "UMER_", "KEY", "=", "ovhc", "k1234", "5678", "90ab"), _join("ovhc", "k1234", "5678", "90ab")),
-        ("wiley_hdr", _join("Wiley-", "TDM-", "Cli", "ent-", "Tok", "en", ": ", "12345678", "-1234-", "4123-", "8123-", "123456", "789abc"), _join("12345678", "-1234-", "4123-", "8123-", "123456", "789abc")),
-        ("wiley_kv", _join("WILEY_", "TDM_", "TOK", "EN", "=", "12345678", "-1234-", "4123-", "8123-", "123456", "789abc"), _join("12345678", "-1234-", "4123-", "8123-", "123456", "789abc")),
-        ("pem_rsa", _join("-----BEG", "IN RSA PRI", "VATE KEY-----\n", "MIIEowIBAAKCAQEAtestbody\n", "-----END RSA PRI", "VATE KEY-----"), "MIIEowIBAAKCAQEAtestbody"),
-        ("pem_trunc", _join("err: -----BEG", "IN OPENSSH PRI", "VATE KEY-----\n", "b3BlbnNzaC1rZXktdjEAAAAABG5vbmU="), "b3BlbnNzaC1rZXktdjE"),
-        ("pgp_priv", _join("-----BEG", "IN PGP PRI", "VATE KEY BLOCK-----\n", "lQOYBGtestbody\n", "-----END PGP PRI", "VATE KEY BLOCK-----"), "lQOYBGtestbody"),
-        ("ppk_full", _join("PuTTY-User-Key-", "File-3: ssh-ed25519\nEncryption: none\nPrivate-Lines: 1\nAAABBBCCC\nPrivate-MAC: ", "deadbeef1234"), "deadbeef1234"),
-        ("ppk_hash_only", _join("Private-Hash: ", "0123456789abcdef9988"), "0123456789abcdef9988"),
-        ("ppk_mac_only", _join("Private-MAC: ", "fedcba98765432101122"), "fedcba98765432101122"),
-        ("ppk_lines_only", _join("Private-Lines: 2\n", "SECRETBLOBLINE1\n", "SECRETBLOBLINE2\nComment: ok"), "SECRETBLOBLINE1"),
-    ]
-    der_raw = bytes.fromhex(_join("302e020100300506", "032b657004220420")) + bytes(range(32))
-    der_b64 = base64.b64encode(der_raw).decode("ascii")
-    cases.append(("der_b64_ed25519", der_b64, der_b64[24:40]))
-    cases.append(("der_hex_ed25519", der_raw.hex(), der_raw.hex()[32:48]))
-
-    for name, raw, secret in cases:
-        out = wt.sanitize_diagnostic(raw)
-        assert secret not in out, (name, out)
-        assert wt.sanitize_diagnostic(out) == out, (name, out)
-
-
-def test_sanitize_diagnostic_url_encoding_basic_crlf_and_trail_cli():
-    cases = [
-        ("https_slashes1", _join("https:///user", ":s3cr3tPass", "@api.example.com/x"), "s3cr3tPass"),
-        ("https_slashes2", _join("https:////user", ":s3cr3tPass", "@api.example.com/x"), "s3cr3tPass"),
-        ("https_slashes3", _join("https:\\\\user", ":s3cr3tPass", "@api.example.com/x"), "s3cr3tPass"),
-        ("slash_at1", _join("//user", ":s3cr3tPass", "@api.example.com/x"), "s3cr3tPass"),
-        ("slash_at2", _join("https:/user", ":s3cr3tPass", "@api.example.com/x"), "s3cr3tPass"),
-        ("slash_at3", _join("https:///@", "s3cr3tTok", "@api.example.com/x"), "s3cr3tTok"),
-        ("slash_at4", _join("https://host/@", "s3cr3tTok", "@evil.example.com/x"), "s3cr3tTok"),
-        ("slash_at5", _join("https://user:s3cr3t/Pass", "@api.example.com/x"), "s3cr3t"),
-        ("slash_at6", _join("https://user:s3cr3t\\", "@api.example.com/x"), "s3cr3t"),
-        ("eq_dbl_open1", _join("token=[[", "s3cr3tVal99", "]]"), "s3cr3tVal99"),
-        ("eq_dbl_open2", _join("password={{", "s3cr3tVal99", "}}"), "s3cr3tVal99"),
-        ("eq_dbl_open3", _join("api_key=((", "s3cr3tVal99", "))"), "s3cr3tVal99"),
-        ("eq_dbl_open4", _join("secret=<<", "s3cr3tVal99", ">>"), "s3cr3tVal99"),
-        ("eq_dbl_open5", _join('token=""', "s3cr3tVal99", '""'), "s3cr3tVal99"),
-        ("eq_dbl_open6", _join("url=[[https://", "u:s3cr3tPass", "@host.example]]"), "s3cr3tPass"),
-        ("eq_dbl_open7", _join("url==//", "u:s3cr3tPass", "@host.example"), "s3cr3tPass"),
-        ("brack_dbl_slash1", _join("[//", "u:s3cr3tPass", "@host.example]"), "s3cr3tPass"),
-        ("brack_dbl_slash2", _join("[[//", "u:s3cr3tPass", "@host.example]]"), "s3cr3tPass"),
-        ("brack_dbl_slash3", _join("(//", "u:s3cr3tPass", "@host.example)"), "s3cr3tPass"),
-        ("brack_dbl_slash4", _join("https://", "u:s3cr3tPass", "@[::1]:443/x"), "s3cr3tPass"),
-        ("https_bare_at1", _join("https:", "u:s3cr3tPass", "@host.example/x"), "s3cr3tPass"),
-        ("https_bare_at2", _join("https:", "s3cr3tTok", "@host.example/x"), "s3cr3tTok"),
-        ("https_bare_at3", _join("http:", "u:s3cr3tPass", "@host.example"), "s3cr3tPass"),
-        ("pct_mixed1", _join("https%3a%2F%2fu%3A", "s3cr3tPass", "%40host.example"), "s3cr3tPass"),
-        ("pct_mixed2", _join("https://u:%70", "assWord99", "%40host.example"), "assWord99"),
-        ("pct_mixed3", _join("https%253a%252F%252Fu%253A", "s3cr3tPass", "%2540host.example"), "s3cr3tPass"),
-        ("Basic_1", _join("Basic", "_", "dXNlcjpwYXNzMTIz"), "dXNlcjpwYXNzMTIz"),
-        ("Basic_2", _join("Authorization: ", "Basic", "_", "dXNlcjpwYXNzMTIz"), "dXNlcjpwYXNzMTIz"),
-        ("Basic_3", _join("Basic", "=", "dXNlcjpwYXNzMTIz"), "dXNlcjpwYXNzMTIz"),
-        ("Basic_4", _join("Basic", "%20", "dXNlcjpwYXNzMTIz"), "dXNlcjpwYXNzMTIz"),
-        ("Basic_5", _join("Basic", "%2520", "dXNlcjpwYXNzMTIz"), "dXNlcjpwYXNzMTIz"),
-        ("enc1_kv", _join("q=api_key%3D", "s3cr3tVal99", "%26ok%3D1"), "s3cr3tVal99"),
-        ("enc2_kv", _join("q=api_key%253D", "s3cr3tVal99", "%2526ok%253D1"), "s3cr3tVal99"),
-        ("enc1_bearer", _join("Authorization%3A%20", "Bearer%20", "s3cr3tTok99"), "s3cr3tTok99"),
-        ("enc2_bearer", _join("Authorization%253A%2520", "Bearer%2520", "s3cr3tTok99"), "s3cr3tTok99"),
-        ("enc2_bearer3", _join("Authorization%253A%2520", "Bearer%252520", "s3cr3tTok99"), "s3cr3tTok99"),
-        ("enc1_cookie", _join("Cookie%3A%20sid%3D", "s3cr3tSid99", "%3B%20theme%3Ddark"), "s3cr3tSid99"),
-        ("enc2_cookie", _join("Cookie%253A%2520sid%253D", "s3cr3tSid99", "%253B%2520theme%253Ddark"), "s3cr3tSid99"),
-        ("crlf_hdr1", _join("Authorization: ", "Bearer ", "s3cr3tTok99", "\r\nX-Ok: 1"), "s3cr3tTok99"),
-        ("crlf_hdr2", _join("Authorization: ", "Bearer\r\n ", "s3cr3tTok99", "\r\nX-Ok: 1"), "s3cr3tTok99"),
-        ("crlf_hdr3", _join("Cookie: sid=", "s3cr3tSid99", "\r\n b=2\r\nX-Ok: 1"), "s3cr3tSid99"),
-        ("crlf_hdr4", _join("X-Api-Key: ", "s3cr3tKey1", "\r\n\tcontinuedSec2\r\nX-Ok: 1"), "continuedSec2"),
-        ("crlf_hdr5", _join("Authorization: ", "Bearer ", "s3cr3tTok99", "\rX-Ok: 1"), "s3cr3tTok99"),
-        ("crlf_hdr_enc1", _join("Authorization%3A%20", "Bearer%20", "s3cr3tTok99", "%0D%0AX-Ok%3A%201"), "s3cr3tTok99"),
-        ("crlf_hdr_enc2", _join("Cookie%253A%2520sid%253D", "s3cr3tSid99", "%250D%250AX-Ok%253A%25201"), "s3cr3tSid99"),
-        ("trail_cli1", _join("cmd --token ", "cliSecVal1"), "cliSecVal1"),
-        ("trail_cli2", _join("cmd --token=", "cliSecVal2", ", next"), "cliSecVal2"),
-        ("trail_cli3", _join('cmd --api-key "', "cliSecVal3 spaced", '"'), "cliSecVal3"),
-        ("trail_cli4", _join("cmd --password '", "cliSecVal4 spaced", "'"), "cliSecVal4"),
-        ("trail_cli5", _join("curl -u ", "alice:cliPass5", " https://example.com"), "cliPass5"),
-        ("trail_cli6", _join("curl --proxy-user=", "bob:cliPass6", "; done"), "cliPass6"),
-        ("trail_cli7", _join("mysql -p ", "cliPass7"), "cliPass7"),
-        ("zero_width_split", _join("sk", "\u200b-proj-\u200c", "AbCdEfGhIjKlMnOpQrStUvWxYz123456"), "AbCdEfGhIjKlMnOpQrStUvWxYz123456"),
+        ("wiley_hdr", _join("Wiley-TDM-Client-", "Token: ", synthetic_uuid), synthetic_uuid),
+        ("wiley_hdr_dq", _join('Wiley-TDM-Client-', 'Token: "', synthetic_uuid, '"'), synthetic_uuid),
+        ("wiley_hdr_sq", _join("Wiley-TDM-Client-", "Token: '", synthetic_uuid, "'"), synthetic_uuid),
+        ("wiley_hdr_unclosed", _join('Wiley-TDM-Client-', 'Token: "', synthetic_uuid), synthetic_uuid),
+        ("wiley_hdr_json", _join(r'{\"Wiley-TDM-Client-', r'Token\": \"', synthetic_uuid, r'\"}'), synthetic_uuid),
+        ("wiley_kv", _join("WILEY_TDM_", "TOKEN=", synthetic_uuid), synthetic_uuid),
+        ("wiley_ansi", _join("err\x1b[31m ", "to", "ken=", "aaaa1111bbbb"), "aaaa1111bbbb"),
+        ("bearer_hdr_unclosed", _join("Authorization: ", "Bea", "rer ", '"aaaa1111bbbb'), "aaaa1111bbbb"),
+        ("bearer_kv_unclosed", _join("bea", "rer=", '"aaaa1111bbbb'), "aaaa1111bbbb"),
+        ("split_sk", _join("sk", "-", "a" * 24), "a" * 24),
+        ("split_ghp", _join("gh", "p_", "a" * 24), "a" * 24),
+        ("split_user", _join("cu", "rl ", "-", "u ", "user:aaaa1111"), "aaaa1111"),
     ]
     for name, raw, secret in cases:
         out = wt.sanitize_diagnostic(raw)
         assert secret not in out, (name, out)
+        assert "\x1b" not in out, (name, out)
         assert wt.sanitize_diagnostic(out) == out, (name, out)
 
-    crlf_out = wt.sanitize_diagnostic(_join("Authorization: ", "Bearer ", "s3cr3tTok99", "\r\nX-Ok: 1"))
-    assert "X-Ok: 1" in crlf_out
-    assert wt.sanitize_diagnostic(_join("prefix ", "sk", "-proj-", "AbCdEfGhIjKlMnOpQrStUvWxYz123456"), max_len=15) == "prefix [REDACTE"
-
-
-def test_sanitize_diagnostic_26_ansi_and_9_pres():
-    ansi_cases = [
-        "\x1b[31mred\x1b[0m",
-        "\x1b[1;38;5;196mbold\x1b[m",
-        "\x1b[38;2;255;0;128mtc\x1b[0m",
-        "\x1b[?25lhide\x1b[?25h",
-        "\x1b[?1049halt\x1b[?1049l",
-        "\x1b[2Jclear\x1b[H",
-        "\x1b[10;20fpos",
-        "\x1b[Kerase",
-        "\x1b]0;window title\x07ok",
-        "\x1b]2;title\x1b\\ok",
-        "\x1b]8;;https://evil.example\x07link\x1b]8;;\x07",
-        "\x1b]8;id=1;https://evil.example\x1b\\link\x1b]8;;\x1b\\",
-        "\x1b]52;c;c2VjcmV0\x07ok",
-        "\x1bP1$r0m\x1b\\dcs",
-        "\x1bPtmux;\x1b\x1b[31m\x1b\\tmux",
-        "\x1bXsos payload\x1b\\sos",
-        "\x1b^pm payload\x1b\\pm",
-        "\x1b_apc payload\x1b\\apc",
-        "\x1b(Bascii",
-        "\x1b)0line",
-        "\x1b#8align",
-        "\x1bOPf1",
-        "\x1bNss2",
-        "\x1b7save\x1b8rest",
-        "\x9b31mc1csi\x9b0m",
-        "\x9d0;c1osc\x9cc1ok",
-    ]
-    assert len(ansi_cases) == 26
-    for ac in ansi_cases:
-        out = wt.sanitize_diagnostic(ac)
-        for bad in ("\x1b", "\x9b", "\x9d", "\x9c", "\x07", "evil.example", "c2VjcmV0", "payload", "window title"):
-            assert bad not in out, (ac, out)
-        assert wt.sanitize_diagnostic(out) == out
-
-    pres_cases = [
-        "HTTP 403 Forbidden after 10.2s",
-        "wiley-tdm 8pp",
-        "https://onlinelibrary.wiley.com/doi/pdf/10.1002/anie.4701250",
-        "https://api.wiley.com/onlinelibrary/tdm/v1/articles/10.1002%2Fanie.4701250",
-        "Basic authentication required",
-        "Bearer token missing",
-        "mysql -h db.internal -p 3306 --token-file /etc/tok",
-        _join("ssh-ed25519 ", "AAAAC3NzaC1lZDI1NTE5AAAAIMockPublicKeyNotPrivate", " user@host"),
-        "café α² + ½β\nline2",
-    ]
-    assert len(pres_cases) == 9
-    for pc in pres_cases:
-        out = wt.sanitize_diagnostic(pc)
-        assert out == pc
-        assert wt.sanitize_diagnostic(out) == out
-
-
-def test_sanitize_diagnostic_linear_50k_100k_timings():
-    adversarial = {
-        "plain_100k": "hello world error 403 " * 4600,
-        "https_rep_80k": "https://" * 10000,
-        "https_a_80k": "https://" + "a" * 80000,
-        "https_at_80k": "https://u:p@host.example " * 3200,
-        "slashes_80k": "//a" * 27000,
-        "ansi_csi_100k": "\x1b[" + "1;" * 50000,
-        "ansi_osc_100k": "\x1b]" + "a" * 100000,
-        "pem_unterm_80k": _join("-----BEG", "IN PRI", "VATE KEY----- ") * 3000,
-        "ppk_unterm_80k": _join("PuTTY-User-Key-", "File-3: ssh-ed25519 ") * 2500,
-        "sk_80k": "sk-" + "a" * 80000,
-        "pct_90k": "%20" * 30000,
-        "pct2_100k": "%25" * 33000,
-        "unicode_cf_100k": "\u200b" * 100000,
-        "cookie_100k": "Cookie: " + "a=1; " * 20000,
-        "eq_open_80k": "token=" + "[" * 80000,
-        "bearer_80k": "Bearer " * 11500,
-        "kv_rep_80k": "api_key=abc123; " * 5000,
-    }
-    for name, payload in adversarial.items():
-        best = float("inf")
-        out = ""
-        for _ in range(3):
-            t0 = time.perf_counter()
-            out = wt.sanitize_diagnostic(payload)
-            best = min(best, time.perf_counter() - t0)
-        assert best < 0.05, f"{name} best-of-3 took {best:.4f}s"
-        assert wt.sanitize_diagnostic(out) == out, f"{name} not idempotent"
+    benign = "https://api.wiley.com/onlinelibrary/tdm/v1/articles/10.1002%2Fanie.4701250"
+    assert wt.sanitize_diagnostic(benign) == benign
+    assert wt.sanitize_diagnostic("wiley-tdm 8pp") == "wiley-tdm 8pp"
+    # Shared redactor collapses newlines to single line and avoids splitting [REDACTED].
+    assert wt.sanitize_diagnostic("line1\nline2") == "line1 line2"
+    truncated = wt.sanitize_diagnostic(_join("prefix ", "sk", "-", "a" * 24), max_len=15)
+    assert "REDACTE" not in truncated
+    assert truncated.endswith("...")
