@@ -2999,3 +2999,54 @@ def test_aui_reap_process_killpg_and_urlopen_closes_http_error(monkeypatch):
     with pytest.raises(aui.UserInstallError, match="HTTP 503"):
         aui._urlopen("https://example.invalid/x")
     assert closed == [True]
+
+
+def test_aui_subprocess_interactive_keeps_session_and_stdin_and_stays_bounded():
+    import os
+
+    code = (
+        "import os,sys; print(os.getpgrp()==%d); print(sys.stdin.read())" % os.getpgrp()
+    )
+    proc, _ = aui._run_subprocess_bounded(
+        [sys.executable, "-c", code], timeout=5.0, interactive=True
+    )
+    assert proc.returncode == 0
+    assert proc.stdout.splitlines()[0] == "True"  # same process group: no new session
+
+    detached, _ = aui._run_subprocess_bounded(
+        [sys.executable, "-c", code], timeout=5.0, interactive=False
+    )
+    assert detached.stdout.splitlines()[0] == "False"
+
+    # Still bounded, and reaping never kills our own process group.
+    with pytest.raises(subprocess.TimeoutExpired):
+        aui._run_subprocess_bounded(
+            [sys.executable, "-c", "import time; time.sleep(5)"],
+            timeout=0.3,
+            interactive=True,
+        )
+
+
+@pytest.mark.parametrize("tty", [True, False])
+def test_secretspec_run_install_interactive_follows_terminal(monkeypatch, tmp_path, tty):
+    seen = {}
+
+    def fake_bounded(argv, **kw):
+        seen.update(kw)
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr=""), False
+
+    monkeypatch.setattr(aui, "_run_subprocess_bounded", fake_bounded)
+    monkeypatch.setattr(aui, "_has_interactive_terminal", lambda: tty)
+    monkeypatch.setattr(aui, "host_triplet", lambda: ("linux", "x86_64"))
+    blob, sha_text, _ = _fake_secretspec_media_blobs("0.21.1-sudo.5")
+    decl = tmp_path / "secretspec.toml"
+    decl.write_text("[protocols]\n")
+    aui.install_sudo_secretspec(
+        prefix=tmp_path / "bin",
+        dry_run=False,
+        declarations=decl,
+        run_install=True,
+        resolve_tag=lambda _o, _r: "0.21.1-sudo.5",
+        urlopen=lambda u: sha_text if u.endswith(".sha256") else blob,
+    )
+    assert seen["interactive"] is tty

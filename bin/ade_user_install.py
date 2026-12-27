@@ -551,6 +551,14 @@ def _resolve_executable(name: str) -> str | None:
 
 def _reap_process(proc: subprocess.Popen[bytes], *, start_new_session: bool) -> None:
     try:
+        if not start_new_session and proc.poll() is None:
+            # Foreground (terminal-attached) child: we share its process group, so never
+            # killpg. Ask politely first (``sudo`` relays SIGTERM to its command), then SIGKILL.
+            proc.terminate()
+            try:
+                proc.wait(timeout=_REAP_WAIT_SECONDS)
+            except subprocess.TimeoutExpired:
+                pass
         if (
             start_new_session
             and hasattr(os, "killpg")
@@ -569,6 +577,13 @@ def _reap_process(proc: subprocess.Popen[bytes], *, start_new_session: bool) -> 
         pass
 
 
+def _has_interactive_terminal() -> bool:
+    try:
+        return sys.stdin.isatty()
+    except (AttributeError, ValueError, OSError):
+        return False
+
+
 def _run_subprocess_bounded(
     cmd: list[str],
     *,
@@ -576,17 +591,26 @@ def _run_subprocess_bounded(
     env: dict[str, str] | None = None,
     timeout: float = INSTALL_SUBPROCESS_TIMEOUT_SECONDS,
     max_output_bytes: int = MAX_SUBPROCESS_OUTPUT_BYTES,
+    interactive: bool = False,
 ) -> tuple[subprocess.CompletedProcess[str], bool]:
+    """Run ``cmd`` with bounded time and captured-output size.
+
+    By default the child is detached (new session, no controlling terminal, stdin
+    ``/dev/null``) so it cannot block on a prompt. With ``interactive=True`` the child
+    stays in our session and inherits stdin so terminal authentication (e.g. a ``sudo``
+    password prompt on ``/dev/tty``) still works; stdout/stderr remain captured, and the
+    timeout and output caps still apply.
+    """
     if not math.isfinite(timeout) or timeout <= 0:
         raise UserInstallError("subprocess timeout must be positive and finite")
     if max_output_bytes <= 0:
         raise UserInstallError("subprocess output limit must be positive")
-    start_new_session = True
+    start_new_session = not interactive
     proc = subprocess.Popen(
         cmd,
         cwd=str(cwd) if cwd is not None else None,
         env=env,
-        stdin=subprocess.DEVNULL,
+        stdin=None if interactive else subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         start_new_session=start_new_session,
@@ -1109,6 +1133,9 @@ def install_sudo_secretspec(
                     cwd=media_dir,
                     timeout=INSTALL_SUBPROCESS_TIMEOUT_SECONDS,
                     max_output_bytes=MAX_SUBPROCESS_OUTPUT_BYTES,
+                    # Privileged install: keep a terminal path so ``sudo`` can prompt for a
+                    # password when run from an interactive terminal; detached otherwise.
+                    interactive=_has_interactive_terminal(),
                 )
         except subprocess.TimeoutExpired as exc:
             raise UserInstallError(
