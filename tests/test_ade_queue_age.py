@@ -1063,6 +1063,78 @@ def test_url_userinfo_after_underscore_or_digit_is_scrubbed():
         assert "hunter2pw" not in qa.preview(text)
 
 
+@pytest.mark.parametrize("sep", ["\n", "\r\n", "\r", "\u2028", "\u2029"])
+def test_scrub_and_preview_redact_credentials_across_line_breaks(sep):
+    tok = _join("aaaa", "1111", "bbbb", "2222")
+    basic_tok = _join("cccc", "3333", "dddd", "==")
+    cases = [
+        (_join("Bearer", sep, tok), tok),
+        (_join("Basic", sep, basic_tok), basic_tok),
+        (_join("password=", sep, tok), tok),
+        (_join("password", sep, "=", tok), tok),
+        (_join("token:", sep, tok), tok),
+        (_join("api_key", sep, ":", sep, tok), tok),
+        (_join("Authorization:", sep, tok), tok),
+        (_join("Authorization: ", "Bearer", sep, tok), tok),
+        (_join("Authorization:", sep, "Bearer", sep, tok), tok),
+        (_join("X-Api-Key:", sep, tok), tok),
+        (_join("cu", "rl --token", sep, tok, " ht", "tps://example.invalid"), tok),
+        (_join("cu", "rl -u", sep, "alice:", tok, " ht", "tps://example.invalid"), tok),
+        (_join("cu", "rl -H \"Authorization: Bearer", sep, tok, "\" ht", "tps://example.invalid"), tok),
+        (_join("http.extraheader=", sep, "Authorization: Basic ", basic_tok), basic_tok),
+    ]
+    for raw, needle in cases:
+        scrubbed = qa.scrub(raw)
+        shown = qa.preview(raw, limit=200)
+        assert needle not in scrubbed, f"scrub leaked for {raw!r}: {scrubbed!r}"
+        assert needle not in shown, f"preview leaked for {raw!r}: {shown!r}"
+        assert "[REDACTED]" in scrubbed and "[REDACTED]" in shown
+        assert "\n" not in scrubbed and "\r" not in scrubbed
+        assert qa.scrub(scrubbed) == scrubbed
+
+    # Exact Codex reproduction: bare Bearer + LF + value
+    sample = _join("Bearer", sep, "abcdefgh", "12345678")
+    p = qa.preview(sample)
+    assert "abcdefgh12345678" not in p and "[REDACTED]" in p
+
+    # Multiline PEM and PPK blocks remain redacted alongside trailing newline-split Bearer tokens
+    pem = _join(
+        "-----BE", "GIN RSA PRIVATE KEY-----", sep,
+        "aaaa1111", sep,
+        "-----E", "ND RSA PRIVATE KEY-----", sep,
+        "Bearer", sep, tok,
+    )
+    pem_out = qa.preview(pem, limit=200)
+    assert "aaaa1111" not in pem_out and tok not in pem_out and "[REDACTED]" in pem_out
+
+    ppk = _join(
+        "PuTTY-User-", "Key-File-2: ssh-rsa", sep,
+        "Private-", "Lines: 2", sep,
+        "bbbb2222", sep,
+        "cccc3333", sep,
+        "Private-", "MAC: ", "dddd4444", sep,
+        "Bearer", sep, tok,
+    )
+    ppk_out = qa.preview(ppk, limit=200)
+    assert "bbbb2222" not in ppk_out and "cccc3333" not in ppk_out
+    assert "dddd4444" not in ppk_out and tok not in ppk_out
+    assert "[REDACTED]" in ppk_out
+
+
+def test_scrub_line_break_prose_and_linear_time():
+    import time
+
+    assert qa.preview("Invalid\nbearer\ntoken\nprovided") == "Invalid bearer token provided"
+    assert qa.preview("Bearer\ntoken") == "Bearer token"
+    assert qa.preview("hello\r\nworld") == "hello world"
+
+    for prefix in ("Bearer\n", "Authorization:\n", "password=\n", "token=\n"):
+        t0 = time.monotonic()
+        out = qa.scrub(prefix * 5_000)
+        assert time.monotonic() - t0 < 2.0
+        assert "\n" not in out and "\r" not in out
+
+
 REMOTE = "wss://mac.example.ts.net:7263"
 
 
@@ -1103,3 +1175,337 @@ def test_missing_shim_file_falls_back_to_hermes_not_a_plain_send(tmp_path, monke
     g = Fake({"local": stuck_world("i1")}, load_watch=WATCHER)  # an explicit empty guard is still the documented opt-out
     run_main(g, "--notify", "--paseo-guard", "", state=tmp_path / "t.json")
     assert len(g.sends()) == 1 and not g.pings()
+
+
+# ---------------------------------------------------------------- security hardening
+
+def _join(*parts: str) -> str:
+    return "".join(parts)
+
+
+def test_sanitize_diagnostic_delegates_to_shared_redactor(monkeypatch):
+    lib_dir = str(ROOT / "lib")
+    if lib_dir not in sys.path:
+        sys.path.insert(0, lib_dir)
+    import ade_diag_redact
+
+    seen_calls: list[tuple[object, object, bool]] = []
+    real_fn = ade_diag_redact.sanitize_diagnostic
+
+    def spy(value, *, max_len=ade_diag_redact.DEFAULT_MAX_LEN, max_bytes=None, single_line=True):
+        seen_calls.append((value, max_len, single_line))
+        return real_fn(value, max_len=max_len, max_bytes=max_bytes, single_line=single_line)
+
+    monkeypatch.setattr(qa, "_shared_sanitize_diagnostic", spy)
+
+    sec = _join("demo", "Sec", "9876", "Val")
+    sk_tok = _join("sk", "-", "0000", "1111", "2222", "3333", "4444")
+    gh_tok = _join("ghp", "_", "0000", "1111", "2222", "3333", "4444")
+    auth_hdr = _join("Authorization: ", "Bearer ", sec)
+    samples = [
+        (_join("err \x1b[31m", sk_tok, "\x1b[0m\u200b\r\nline2"), sk_tok),
+        (_join("tok=", gh_tok), gh_tok),
+        (auth_hdr, sec),
+        (_join("cu", "rl", " ", "-", "u ", "alice", ":", sec, " ht", "tps://example.invalid/ok"), sec),
+        (_join("cu", "rl", " ", "--", "user=", "alice", ":", sec, " ht", "tps://example.invalid/ok"), sec),
+        (_join("cu", "rl", " ", "-", 'H "', auth_hdr, '" ht', "tps://example.invalid/ok"), sec),
+        (_join("ht", "tps://", "alice", ":", sec, "@example.invalid/repo"), sec),
+    ]
+    for raw, needle in samples:
+        once = qa.sanitize_diagnostic(raw)
+        twice = qa.sanitize_diagnostic(once)
+        assert needle not in once
+        assert "\x1b" not in once and "\u200b" not in once and "\n" not in once and "\r" not in once
+        assert once == twice
+        assert once == real_fn(raw, max_len=None, single_line=True)
+
+    assert len(seen_calls) == len(samples) * 2
+    assert all(max_len is None and single_line is True for _, max_len, single_line in seen_calls)
+    assert qa.sanitize_diagnostic("a" * 50, limit=10) == "aaaaaaa..."
+    assert seen_calls[-1] == ("a" * 50, 10, True)
+    assert qa.sanitize_diagnostic("Invalid bearer token provided") == "Invalid bearer token provided"
+    assert qa.sanitize_diagnostic(None) == ""
+    assert qa.sanitize_diagnostic(b"hello\x1b[31m!") == "hello!"
+
+
+def test_real_run_bounds_output_closes_stdin_and_validates_inputs(monkeypatch):
+    rc, out, _ = qa.real_run([sys.executable, "-c", "import sys; print(len(sys.stdin.read()))"], 5)
+    assert rc == 0 and out.strip() == "0"
+
+    assert qa.real_run([], 5)[0] == 127
+    assert qa.real_run([sys.executable, "-c", "pass"], float("nan"))[0] == 127
+    assert qa.real_run([sys.executable, "-c", "pass"], 0)[0] == 127
+    assert qa.real_run([sys.executable, "-c", "pass"], 5, env={"BAD": "a\x00b"})[0] == 127
+
+    monkeypatch.setattr(qa, "_MAX_STDOUT_BYTES", 1024)
+    rc, _, err = qa.real_run([sys.executable, "-c", "import sys; sys.stdout.write('x' * 10000)"], 5)
+    assert rc == 125 and "stdout exceeded" in err
+
+    monkeypatch.setattr(qa, "_MAX_STDERR_BYTES", 1024)
+    rc, _, err = qa.real_run([sys.executable, "-c", "import sys; sys.stderr.write('e' * 10000)"], 5)
+    assert rc == 125 and "stderr exceeded" in err
+
+
+def test_state_io_rejects_symlinks_fifo_oversize_and_invalid_encoding(tmp_path, monkeypatch):
+    real = tmp_path / "real.json"
+    real.write_text(json.dumps({"version": 1, "seen": {"local|a|i|stuck-idle": "2026-12-17T16:00:00Z"}}))
+
+    # Symlink file (live and dangling)
+    link = tmp_path / "link.json"
+    link.symlink_to(real)
+    assert qa.load_state(link) == ({}, {}, False)
+    with pytest.raises(OSError):
+        qa.save_seen(link, {})
+
+    dangling = tmp_path / "dangling.json"
+    dangling.symlink_to(tmp_path / "missing.json")
+    assert qa.load_state(dangling) == ({}, {}, False)
+    with pytest.raises(OSError):
+        qa.save_seen(dangling, {})
+
+    # Symlink parent directory
+    real_dir = tmp_path / "realdir"
+    real_dir.mkdir()
+    sym_dir = tmp_path / "symdir"
+    sym_dir.symlink_to(real_dir)
+    assert qa.load_state(sym_dir / "seen.json") == ({}, {}, False)
+    with pytest.raises(OSError):
+        qa.save_seen(sym_dir / "seen.json", {})
+
+    # Symlink lock file
+    lock_dir = tmp_path / "lockdir"
+    lock_dir.mkdir()
+    (lock_dir / "seen.json.lock").symlink_to(real)
+    code, _, err = run_main(Fake({"local": stuck_world("i1")}, load_watch=WATCHER), "--notify", state=lock_dir / "seen.json")
+    assert code == 2 and "state error" in err
+
+    # FIFO file must fail immediately without blocking
+    if hasattr(os, "mkfifo"):
+        fifo = tmp_path / "fifo.json"
+        os.mkfifo(fifo)
+        assert qa.load_state(fifo) == ({}, {}, False)
+        with pytest.raises(OSError):
+            qa.save_seen(fifo, {})
+
+    # Oversize, invalid UTF-8, NUL byte, bad key
+    monkeypatch.setattr(qa, "MAX_STATE_BYTES", 64)
+    big = tmp_path / "big.json"
+    big.write_text("{" + " " * 100 + "}")
+    assert qa.load_state(big) == ({}, {}, False)
+    with pytest.raises(OSError):
+        qa.save_seen(tmp_path / "bigout.json", {"k": "v" * 100})
+    monkeypatch.setattr(qa, "MAX_STATE_BYTES", 1024 * 1024)
+
+    bad_utf8 = tmp_path / "bad_utf8.json"
+    bad_utf8.write_bytes(b'{"seen": {"\xff": "x"}}')
+    assert qa.load_state(bad_utf8) == ({}, {}, False)
+
+    nul_file = tmp_path / "nul.json"
+    nul_file.write_bytes(b'{"seen": {}}\x00')
+    assert qa.load_state(nul_file) == ({}, {}, False)
+
+    ctrl_key = tmp_path / "ctrl.json"
+    ctrl_key.write_text(json.dumps({"seen": {"a\u200bb": "2026-12-17T16:00:00Z"}}))
+    assert qa.load_state(ctrl_key) == ({}, {}, False)
+
+    # Atomic save refuses NaN and creates 0600 lock + state files
+    with pytest.raises(ValueError):
+        qa.save_seen(tmp_path / "nan.json", {"a": float("nan")})
+    st_ok = tmp_path / "okdir" / "seen.json"
+    run_main(Fake({"local": stuck_world("i1")}, load_watch=WATCHER), "--notify", state=st_ok)
+    assert stat.S_IMODE(os.stat(st_ok).st_mode) == 0o600
+    assert stat.S_IMODE(os.stat(tmp_path / "okdir" / "seen.json.lock").st_mode) == 0o600
+
+
+def test_json_depth_constants_and_timestamp_validation():
+    deep = "[" * (qa.MAX_JSON_DEPTH + 1) + "]" * (qa.MAX_JSON_DEPTH + 1)
+    assert qa._load_json(deep) is None
+    ok_depth = "[" * qa.MAX_JSON_DEPTH + "]" * qa.MAX_JSON_DEPTH
+    assert qa._load_json(ok_depth) is not None
+    for bad in ("NaN", "Infinity", "-Infinity", "1e9999", "1" * 1001, '{"a": "\x00"}', '{"a": "\ud800"}'):
+        assert qa._load_json(bad) is None
+    assert qa._load_json('{"s": "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[["}') is not None
+
+    for bad_ts in (
+        "2026-12-17T16:00:00ZZ",
+        "2026-12-17T16:00:00+25:00",
+        " 2026-12-17T16:00:00Z",
+        "2026-12-17T16:00:00Z\u200b",
+        "9" * 65,
+        True,
+        123,
+    ):
+        assert qa.parse_ts(bad_ts) is None
+    assert qa.parse_ts("2026-12-17T16:00:00z") == NOW
+    assert qa.classify_item(item(age=500), readiness(), "idle", float("nan"), qa.Thresholds())[0] is None
+
+
+def test_cli_validation_keyboard_interrupt_and_guard_cycle(tmp_path, monkeypatch):
+    for bad_args in (
+        ("--grace", "nan"),
+        ("--timeout", "inf"),
+        ("--renotify-after", "nan"),
+        ("--workers", "0"),
+        ("--workers", str(qa.MAX_WORKERS + 1)),
+        ("--host", "-evil"),
+        ("--host", "a\u200bb"),
+        ("--state-file", "a\x00b"),
+    ):
+        code, _, _ = run_main(Fake(), *bad_args)
+        assert code == 2, f"expected exit 2 for {bad_args}"
+
+    code, _, _ = run_main(Fake(), now=float("nan"))
+    assert code == 2
+    code, _, _ = run_main(Fake(), now=1e20)
+    assert code == 2
+
+    def raise_interrupt(*a, **k):
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as mp:
+        mp.setattr(qa, "collect_host", raise_interrupt)
+        assert qa.main([], run=Fake(), now=NOW, stdout=io.StringIO(), stderr=io.StringIO()) == 130
+
+    # Symlink cycle in guard shim fails closed
+    a = tmp_path / "a"
+    b = tmp_path / "b"
+    a.symlink_to(b)
+    b.symlink_to(a)
+    assert qa.guard_usable(str(a)) is False
+    assert qa.guard_usable("bad\x00path") is False
+    assert qa.resolve_server_host(Fake(), "paseo", "srv\u200b1", 5) is None
+    assert qa.watcher_target(
+        Fake(load_watch={"channel": "paseo", "target": WATCHER_ID, "server_id": "srv\u200b1"}),
+        "load-watch", 5,
+    ) is None
+
+    # Non-string agent id skipped
+    w = world([], readiness())
+    w["agents"].append({"id": True, "name": "bool-id", "status": "idle"})
+    rep, _ = qa.collect_host("local", Fake({"local": w}), "paseo", qa.Thresholds(), NOW, 5, 1)
+    assert rep.agents_checked == 1
+
+    # render_table cleans host and reason
+    fnd = qa.Finding(
+        kind="stuck-idle", host="h\x1b[31m\nX", agent_id="a1", agent_name="n", item_id="i1",
+        seq=1, age_s=10.0, delivery_class=1, sender_kind="user", held=False, preview="p",
+        advice="a", context={},
+    )
+    tbl = qa.render_table([qa.HostReport(host="h\x1b[31m", status="unavailable", reason="r\x1b[2J\nbad")], [fnd])
+    assert "\x1b" not in tbl and "\nX" not in tbl and "\nbad" not in tbl
+
+
+def test_open_parent_dir_fd_macos_os_aliases_and_traversal(tmp_path, monkeypatch):
+    import errno
+    import types
+
+    real_dir = tmp_path / "realdir"
+    (real_dir / "sub").mkdir(parents=True)
+    sym_dir = tmp_path / "symdir"
+    sym_dir.symlink_to(real_dir)
+    with pytest.raises(OSError):
+        qa._open_parent_dir_fd(sym_dir / "sub", create=False)
+    with pytest.raises(OSError):
+        qa._open_parent_dir_fd(real_dir / ".." / "realdir", create=False)
+
+    # Simulated macOS root-owned /var -> private/var alias at idx == 0 is allowed,
+    # non-root symlink or idx > 0 symlink is refused.
+    opened: list[tuple[str, int | None]] = []
+    closed: list[int] = []
+    next_fd = [100]
+    uid_val = [0]
+    link_val = ["private/var"]
+
+    def fake_open(path, flags, mode=0o777, *, dir_fd=None):
+        opened.append((path, dir_fd))
+        if path == "var" and dir_fd == 100:
+            raise OSError(errno.ELOOP, "symlink")
+        if path == "sub" and dir_fd == 102:
+            raise OSError(errno.ELOOP, "symlink")
+        fd = next_fd[0]
+        next_fd[0] += 1
+        return fd
+
+    def fake_lstat(path, *, dir_fd=None):
+        assert path == "var" and dir_fd == 100
+        return types.SimpleNamespace(st_mode=stat.S_IFLNK | 0o777, st_uid=uid_val[0])
+
+    def fake_readlink(path, *, dir_fd=None):
+        assert path == "var" and dir_fd == 100
+        return link_val[0]
+
+    def fake_fstat(fd):
+        return types.SimpleNamespace(st_mode=stat.S_IFDIR | 0o755)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(sys, "platform", "darwin")
+        mp.setattr(os, "open", fake_open)
+        mp.setattr(os, "close", lambda fd: closed.append(fd))
+        mp.setattr(os, "lstat", fake_lstat)
+        mp.setattr(os, "readlink", fake_readlink)
+        mp.setattr(os, "fstat", fake_fstat)
+
+        fd = qa._open_parent_dir_fd(Path("/var/folders/x"), create=False)
+        assert fd == 104
+        assert ("private", 100) in opened and ("var", 101) in opened and ("folders", 102) in opened
+        assert set(closed) == {100, 101, 102, 103}
+
+        next_fd[0] = 100
+        uid_val[0] = 501
+        with pytest.raises(OSError, match="symlink"):
+            qa._open_parent_dir_fd(Path("/var/folders"), create=False)
+
+        next_fd[0] = 100
+        uid_val[0] = 0
+        link_val[0] = "/evil/var"
+        with pytest.raises(OSError, match="symlink"):
+            qa._open_parent_dir_fd(Path("/var/folders"), create=False)
+
+        next_fd[0] = 100
+        link_val[0] = "private/var"
+        with pytest.raises(OSError, match="symlink"):
+            qa._open_parent_dir_fd(Path("/var/sub"), create=False)
+
+
+def test_terminate_proc_polls_killpg_and_reaps(monkeypatch):
+    import signal
+
+    events: list[tuple] = []
+
+    class DummyProc:
+        pid = 4321
+        returncode = None
+
+        def poll(self):
+            events.append(("poll",))
+            if sum(1 for e in events if e[0] == "poll") >= 2:
+                self.returncode = -signal.SIGKILL
+            return self.returncode
+
+        def kill(self):
+            events.append(("kill",))
+
+        def wait(self, timeout=None):
+            events.append(("wait", timeout))
+            self.returncode = -signal.SIGKILL
+            return self.returncode
+
+    def fake_killpg(pgid, sig):
+        events.append(("killpg", pgid, sig))
+        if sig == 0 and sum(1 for e in events if e == ("killpg", pgid, 0)) >= 2:
+            raise ProcessLookupError
+
+    monkeypatch.setattr(os, "getpgrp", lambda: 9999)
+    monkeypatch.setattr(os, "getpgid", lambda pid: 4321)
+    monkeypatch.setattr(os, "killpg", fake_killpg)
+    qa._terminate_proc(DummyProc())
+    assert ("killpg", 4321, signal.SIGKILL) in events
+    assert events.count(("killpg", 4321, 0)) == 2
+    assert sum(1 for e in events if e[0] == "poll") >= 2
+
+    # Never signal our own process group; fall back to proc.kill().
+    events.clear()
+    monkeypatch.setattr(os, "getpgid", lambda pid: 9999)
+    qa._terminate_proc(DummyProc())
+    assert not any(e[0] == "killpg" for e in events)
+    assert ("kill",) in events

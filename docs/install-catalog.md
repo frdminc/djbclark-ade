@@ -100,10 +100,10 @@ router/gate readers retain their explicit existing domain scope.
 optional `verify_argv`, expiry=unknown|…). Doctor never reads
 `sudo-secretspec` values. Login checks are separate from keys; consent is not
 key validation. Recorded login commands (2026-11-09): `claude auth login`,
-`codex login`, `agent login` — doctor does not execute them.
+and `codex login`. Doctor reports these commands.
 
-Eight fixed S3b metadata probes are implemented through `ade-install verify-key
-PROVIDER` (`openai`, `openrouter`, `anthropic`, `gemini`, `deepseek`, `cursor`,
+Seven fixed S3b metadata probes are implemented through `ade-install verify-key
+PROVIDER` (`openai`, `openrouter`, `anthropic`, `gemini`, `deepseek`,
 `github`, `telegram`), referenced by those keys' `verify_argv` entries. This
 helper is intended to run under the existing `sudo-secretspec run` boundary,
 reads only the selected key from its injected environment, and emits no stdout
@@ -121,7 +121,6 @@ query-string secret or key/URL value flags exist.
 | `ANTHROPIC_API_KEY` | `GET https://api.anthropic.com/v1/models` | `data` model rows with `type=model`/id and boolean `has_more` |
 | `GEMINI_API_KEY` | `GET https://generativelanguage.googleapis.com/v1beta/models` | Explicit `models` array with `models/…` resource names |
 | `DEEPSEEK_API_KEY` | `GET https://api.deepseek.com/models` | `object=list`, array of model objects/ids |
-| `CURSOR_API_KEY` | `GET https://api.cursor.com/v1/me` | Nonempty string `apiKeyName` |
 | `TELEGRAM_BOT_TOKEN` | `GET https://api.telegram.org/bot<token>/getMe` | `ok=true`, integer `result.id` (bool refused) and `result.is_bot=true` |
 | `FIRECRAWL_GITHUB_PUBLIC_TOKEN` | `GET https://api.github.com/rate_limit` | `resources.core.limit` integer ≥ 5000 (an accepted token's documented core rate limit; an unauthenticated 200 reports 60) |
 
@@ -136,9 +135,7 @@ documents the fixed GET and response. The query-key example is not used.
 [DeepSeek models](https://api-docs.deepseek.com/api/list-models/),
 [authentication](https://api-docs.deepseek.com/api/deepseek-api/) and
 [base URL](https://api-docs.deepseek.com/) document its model-list/Bearer contract.
-2026-11-12 contracts: [Cursor Cloud Agents API endpoints](https://cursor.com/docs/cloud-agent/api/endpoints)
-document the API Key Info metadata `GET /v1/me` and Bearer authentication for
-that API; [Telegram `getMe`](https://core.telegram.org/bots/api#getme) documents
+[Telegram `getMe`](https://core.telegram.org/bots/api#getme) documents
 the token-bearing path; [GitHub rate limit](https://docs.github.com/en/rest/rate-limit)
 documents `GET /rate_limit` (it does not count against the limit and rejects bad
 credentials with 401). GitHub's [token expiration and revocation](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/token-expiration-and-revocation)
@@ -182,11 +179,10 @@ Expiry reporting is wired where a provider's metadata itself exposes a date
 launch-time delivery route and expiry rejoin are implemented (`keys-collect`,
 2026-11-12); live validation remains unfinished. Component/key selection behavior is unchanged.
 
-The three-provider extension builds on #552's reviewed fixed transport. Its
+The Telegram and GitHub probes build on #552's reviewed fixed transport. Their
 code tests use mocked responses only; no inference, billing or pool-acceptance
 claims are made. API credits and subscription pools remain separate. The
-2026-11-12 extension (cursor, telegram, github) reuses the same transport under
-the same rules.
+Cursor CLI login and API-key verification retired on 2026-12-27 (#1960).
 
 `ade-install keys` / `just keys` (2026-11-09 presence; 2026-11-10 verify) is
 setup-plan S3b check-then-verify:
@@ -527,12 +523,10 @@ Pass `--ade` only with a durable checkout (`~/src/djbclark-ade`); never with a l
   way: check `ade-install doctor`); the shell bridge (`bin/ade-bootstrap`) still
   judges its sentinel by bare pid; the stale-holder supersede at the next lock
   acquisition writes one evidence line and no repair.
-- `ade-user-install uv|just|cursor-cli|hermes|link <name>|sudo-secretspec` fetches
+- `ade-user-install uv|just|hermes|link <name>|sudo-secretspec` fetches
   release binaries / vendor packages, symlinks a repo `bin/` tool, or stages
-  Linux sudo-secretspec media into the prefix. No `shell=True`, no root. Cursor
-  reads the version pin from `https://cursor.com/install` then downloads the lab
-  tarball; Hermes urllib-fetches `install.sh` and runs
-  `bash <temp>/install.sh --non-interactive`. Non-dry-run Cursor/Hermes installs
+  Linux sudo-secretspec media into the prefix. No `shell=True`, no root. Hermes fetches `install.sh` with urllib and runs
+  `bash <temp>/install.sh --non-interactive`. Non-dry-run Hermes installs
   require `ADE_USER_INSTALL_TRUST_VENDOR=1` (TLS to the publisher CDN; no forever
   digest pin — standing order 8).
 - `ade-user-install sudo-secretspec` (Linux x86_64): resolve
@@ -584,7 +578,6 @@ are separate operations.
 | `pi` | `npm install -g @mariozechner/pi-coding-agent` |
 | `claude-code` | `npm install -g @anthropic-ai/claude-code` (presence `claude`) |
 | `codex` | `npm install -g @openai/codex` |
-| `cursor-cli` | `ade-user-install cursor-cli` (lab tarball → `~/.local/share/cursor-agent` + `{prefix}/agent`); update `agent update` |
 | `hermes` (offered) | `ade-user-install hermes` (script fetch + `bash … --non-interactive`); update `hermes update` |
 | `ade-claim` | observe-only `paseo_plugin`; no `install_argv` (operator `paseo plugin install`) |
 | `ade-window-name` | `paseo_plugin` naming new windows `LEAD|WORKERS|OTHER <repo>` or `WATCH all`; no `install_argv` (operator `paseo plugin install`) |
@@ -654,7 +647,7 @@ The bounded S3 Just bootstrap and the explicit Python acquisition step above
 are implemented; automatic full setup remains unfinished.
 
 Ownership-aware reconcile beyond the install ledger (setup-plan S3), remaining
-owner installers (curl-free Cursor CLI fetch, Hermes offered path — basic setup
+owner installers (Hermes offered path — basic setup
 via `just hermes-setup`, Paseo desktop/daemon and skill bundle), opt-in
 privilege-boundary `sudo-secretspec install --declarations` as a managed apply
 step (Linux media staging is recorded), recorded provider `verify_argv` recipes

@@ -1,26 +1,51 @@
 """Validate a project's rollout hook file (`.ade/rollout.toml`) for skills/rollout. Read-only.
 
 It parses the file, checks it against schema 1 (docs/rollout.md) and prints the host order. It never runs a
-check command, never contacts a host and never writes a file. Exit 0: valid. Exit 1: invalid (each problem
-listed). Exit 2: no hook file, unreadable, not TOML, or a usage error. The core skill refuses to guess
-project facts, so anything other than exit 0 stops a rollout.
+check command, never contacts a host and never writes a file.
+Exit 0: valid.
+Exit 1: invalid (each problem listed).
+Exit 2: no hook file, unreadable, refused path or file (symlinked hook file or `.ade` directory, non-regular
+file, invalid CLI/`HOME`/tilde path), oversized or structurally rejected TOML (>1,048,576 bytes, nesting
+depth >64, >100,000 nodes, non-finite float, non-string or NUL table key), invalid UTF-8 / not TOML, or a
+usage error.
+Exit 130: interrupted (`KeyboardInterrupt`).
+The core skill refuses to guess project facts, so anything other than exit 0 stops a rollout.
 """
 from __future__ import annotations
 
 import argparse
 import datetime
 import difflib
+import errno
 import json
+import math
+import os
 import posixpath
 import re
 import shlex
+import stat
 import sys
 import tomllib
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
+
+_LIB_DIR = str(Path(__file__).resolve().parents[1] / "lib")
+if _LIB_DIR not in sys.path:
+    sys.path.insert(0, _LIB_DIR)
+
+from ade_diag_redact import (
+    REDACTED as REDACTED,
+    sanitize_diagnostic as _shared_sanitize_diagnostic,
+)
 
 HOOK_REL = Path(".ade/rollout.toml")
 SCHEMA = 1
+MAX_TOML_BYTES = 1_048_576
+MAX_TOML_DEPTH = 64
+MAX_TOML_NODES = 100_000
+MAX_COMMAND_CHARS = 65_536
+MAX_COMMAND_TOKENS = 8_192
+MAX_UNKNOWN_KEY_DISPLAY = 128
 PHASES = ("baseline", "drain", "preflight", "apply", "verify", "rollback", "post")
 REQUIRED_PHASES = ("baseline", "drain", "verify", "rollback")
 READ_ONLY_PHASES = ("baseline", "drain", "verify")
@@ -37,16 +62,68 @@ CONSOLE = ("all", "offline-hosts", "none")
 # Hermes peer, so nothing independent of that peer confirms it, and the channel is not accepted.
 OPERATOR_CHANNELS = ("question-card",)
 READINESS_KINDS = ("command", "log")
-KEY_NAME = re.compile(r"^[A-Z][A-Z0-9_]*$")
+KEY_NAME = re.compile(r"\A[A-Z][A-Z0-9_]*\Z")
+
 # Shapes of real credentials. A hook file names sudo-secretspec keys only; a match is refused, never printed.
 SECRET_SHAPES = (
-    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
-    re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_]{20,}"),
-    re.compile(r"\bsk-[A-Za-z0-9_-]{20,}"),
-    re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}"),
-    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
-    re.compile(r"\bops_[A-Za-z0-9]{20,}"),
+    re.compile(r"(?i)-{3,5}\s*BEGIN [A-Z0-9 ]{0,40}(?:PRIVATE KEY(?: BLOCK)?|PGP MESSAGE)\s*-{3,5}"),
+    re.compile(r"(?<![A-Za-z0-9])(?:ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_]{20,}"),
+    re.compile(r"(?<![A-Za-z0-9])sk-(?:(?:proj|ant|svcacct|admin|live|test)-[A-Za-z0-9_-]{12,}|[A-Za-z0-9_-]{20,})"),
+    re.compile(r"(?<![A-Za-z0-9])(?:xox[aboprs]|xapp)-[0-9A-Za-z-]{10,}"),
+    re.compile(r"(?<![A-Za-z0-9])(?:AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA)[0-9A-Z]{16}(?![A-Za-z0-9])"),
+    re.compile(r"(?<![A-Za-z0-9])ops_[A-Za-z0-9_-]{20,}"),
+    re.compile(r"(?<![A-Za-z0-9])AIza[0-9A-Za-z_-]{20,}"),
+    re.compile(r"(?<![A-Za-z0-9])gl(?:pat|dt|rt|oas|soat|ft|cbt|imt|ptt)-[0-9A-Za-z._-]{16,}"),
+    re.compile(r"(?<![A-Za-z0-9])hf_[A-Za-z0-9]{20,}"),
+    re.compile(r"(?i)AGE-SECRET-KEY-1[0-9A-Z]{20,}"),
+    re.compile(r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.(?:[A-Za-z0-9_-]{8,})?"),
+    re.compile(r"(?i)(?:(?<![A-Za-z0-9_])|(?<=\\[rn]))PuTTY-User-Key-File-\d+\s*:"),
+    re.compile(r"(?i)(?:(?<![A-Za-z0-9_])|(?<=\\[rn]))Private-(?:MAC|Hash)(?:\\?['\"])?\s*[:=]\s*(?:\\?['\"])?[A-Za-z0-9+/=_-]{16,}"),
+    re.compile(r"(?i)(?:(?<![A-Za-z0-9_])|(?<=\\[rn]))Private-Lines(?:\\?['\"])?\s*[:=]\s*(?:\\?['\"])?\d+(?:\\+[rn]|\s)+[A-Za-z0-9+/=_-]{4,}"),
+    re.compile(
+        r"(?<![A-Za-z0-9+/=_-])(?:"
+        r"MI(?:I[A-Za-z0-9+/]|[EFGH][A-Za-z0-9+/])(?:[A-Za-z0-9+/=_-]|\\/){76,}"
+        r"|(?:MC4|ME[A-Za-z0-9+/]|MF[A-Za-z0-9+/])CAQAw(?:[A-Za-z0-9+/=_-]|\\/){40,}"
+        r"|MHcCAQEE(?:[A-Za-z0-9+/=_-]|\\/){40,}"
+        r"|308[12][0-9A-Fa-f]{76,})"
+    ),
+    re.compile(
+        r"(?i)(?:discord(?:app)?\.com(?:/|%2[fF]|%252[fF]|\\/|\\u002[fF])api"
+        r"(?:(?:/|%2[fF]|%252[fF]|\\/|\\u002[fF])v[0-9]{1,2})?"
+        r"(?:/|%2[fF]|%252[fF]|\\/|\\u002[fF])webhooks"
+        r"(?:/|%2[fF]|%252[fF]|\\/|\\u002[fF])[0-9]{1,22}"
+        r"(?:/|%2[fF]|%252[fF]|\\/|\\u002[fF])[A-Za-z0-9._-]+)"
+    ),
+    re.compile(
+        r"(?i)hooks\.slack(?:-[a-z0-9-]+)?\.com"
+        r"(?:/|%2[fF]|%252[fF]|\\/|\\u002[fF])(?:services|triggers|workflows)"
+        r"(?:(?:/|%2[fF]|%252[fF]|\\/|\\u002[fF])[A-Za-z0-9._-]+)+"
+    ),
+    re.compile(
+        r"(?i)(?:[a-z0-9-]+\.)?(?:webhook\.office(?:365)?|outlook\.office(?:365)?)\.(?:com|us|de|cn)"
+        r"(?:/|%2[fF]|%252[fF]|\\/|\\u002[fF])webhook(?:b2)?"
+        r"(?:/|%2[fF]|%252[fF]|\\/|\\u002[fF])(?:[A-Za-z0-9._@:-]|%(?!(?:25)?2[fF])[0-9A-Fa-f]{2}|\\u0040)+"
+        r"(?:/|%2[fF]|%252[fF]|\\/|\\u002[fF])IncomingWebhook"
+        r"(?:(?:/|%2[fF]|%252[fF]|\\/|\\u002[fF])[A-Za-z0-9._-]+)+"
+    ),
+    re.compile(
+        r"(?i)(?:[a-z0-9-]+\.){1,6}(?:logic\.azure\.(?:com|us|cn)|powerplatform\.com)(?::[0-9]{1,5})?"
+        r"(?:/|%2[fF]|%252[fF]|\\/|\\u002[fF])(?:workflows|powerautomate)"
+        r"(?:(?:/|%2[fF]|%252[fF]|\\/|\\u002[fF])[A-Za-z0-9._-]+)+"
+    ),
+    re.compile(
+        r"(?i)(?:api\.telegram\.org(?:/|%2[fF]|%252[fF]|\\/|\\u002[fF])(?:file(?:/|%2[fF]|%252[fF]|\\/|\\u002[fF]))?"
+        r"bot[0-9]{6,12}(?::|%253[aA]|%3[aA]|\\u003[aA])[A-Za-z0-9_-]{12,}"
+        r"|(?<![A-Za-z0-9])bot[0-9]{6,12}(?::|%253[aA]|%3[aA]|\\u003[aA])[A-Za-z0-9_-]{12,}"
+        r"|(?<![A-Za-z0-9])[0-9]{8,12}(?::|%253[aA]|%3[aA]|\\u003[aA])AA[A-Za-z0-9_-]{14,})"
+    ),
 )
+
+
+def sanitize_diagnostic(text: object, max_len: int | None = None) -> str:
+    """Strip terminal/control/invisible chars and redact credentials via shared `ade_diag_redact`."""
+    return _shared_sanitize_diagnostic(text, max_len=max_len, single_line=True)
+
 
 # Allowed keys per table. Anything else is an error: a typo (`mutate`, `offline-window`) must never drop a
 # safety field silently.
@@ -77,27 +154,69 @@ class Report:
         self.warnings: list[str] = []
 
     def error(self, message: str) -> None:
-        self.errors.append(message)
+        self.errors.append(sanitize_diagnostic(message))
 
     def warn(self, message: str) -> None:
-        self.warnings.append(message)
+        self.warnings.append(sanitize_diagnostic(message))
+
+
+def _check_toml_structure(data: Any) -> str | None:
+    """Validate root type, string keys, finite floats, nesting depth, and node count iteratively."""
+    if not isinstance(data, dict):
+        return "root document must be a table"
+    stack: list[tuple[Any, int]] = [(data, 0)]
+    nodes = 0
+    while stack:
+        value, depth = stack.pop()
+        nodes += 1
+        if nodes > MAX_TOML_NODES:
+            return f"document exceeds {MAX_TOML_NODES} nodes"
+        if depth > MAX_TOML_DEPTH:
+            return f"document nesting exceeds depth {MAX_TOML_DEPTH}"
+        if isinstance(value, float) and not math.isfinite(value):
+            return "non-finite float (NaN/Infinity) is not allowed"
+        if isinstance(value, dict):
+            for key, sub in value.items():
+                if not isinstance(key, str):
+                    return "table keys must be strings"
+                if "\x00" in key:
+                    return "table keys must not contain NUL bytes"
+                stack.append((sub, depth + 1))
+        elif isinstance(value, list):
+            for sub in value:
+                stack.append((sub, depth + 1))
+    return None
 
 
 def _strings(value: Any) -> list[str]:
-    """Every string in a parsed TOML value, table keys included."""
-    if isinstance(value, str):
-        return [value]
-    if isinstance(value, dict):
-        return [item for key, sub in value.items() for item in (key, *_strings(sub))]
-    if isinstance(value, list):
-        return [item for sub in value for item in _strings(sub)]
-    return []
+    """Every string in a parsed TOML value (iterative, bounded), table keys included."""
+    found: list[str] = []
+    stack: list[tuple[Any, int]] = [(value, 0)]
+    nodes = 0
+    while stack:
+        current, depth = stack.pop()
+        nodes += 1
+        if nodes > MAX_TOML_NODES or depth > MAX_TOML_DEPTH:
+            break
+        if isinstance(current, str):
+            found.append(current)
+        elif isinstance(current, dict):
+            for key, sub in current.items():
+                if isinstance(key, str):
+                    found.append(key)
+                stack.append((sub, depth + 1))
+        elif isinstance(current, list):
+            for sub in current:
+                stack.append((sub, depth + 1))
+    return found
 
 
 def credential_tables(data: dict[str, Any]) -> list[str]:
     """Top-level tables holding a credential-shaped key or value; nothing below the table is named."""
     found = []
     for key, value in data.items():
+        if not isinstance(key, str):
+            continue
         if any(shape.search(text) for text in (key, *_strings(value)) for shape in SECRET_SHAPES):
             found.append(key if key in KEYS["top level"] else "an unknown top-level key")
     return found
@@ -109,7 +228,8 @@ def _known_keys(table: dict[str, Any], kind: str, where: str, report: Report) ->
         if key not in allowed:
             close = difflib.get_close_matches(key, sorted(allowed), n=1)
             hint = f" (did you mean `{close[0]}`?)" if close else ""
-            report.error(f"{where}: unknown key `{key}`{hint}; a typo must not drop a safety field")
+            shown = key if len(key) <= MAX_UNKNOWN_KEY_DISPLAY else f"{key[:MAX_UNKNOWN_KEY_DISPLAY]}..."
+            report.error(f"{where}: unknown key `{shown}`{hint}; a typo must not drop a safety field")
 
 
 def _text(table: dict[str, Any], key: str, where: str, report: Report, *, required: bool = True) -> str | None:
@@ -118,7 +238,7 @@ def _text(table: dict[str, Any], key: str, where: str, report: Report, *, requir
         if required:
             report.error(f"{where}: missing `{key}`")
         return None
-    if not isinstance(value, str) or not value.strip():
+    if not isinstance(value, str) or not value.strip() or "\x00" in value:
         report.error(f"{where}: `{key}` must be a non-empty string")
         return None
     return value
@@ -135,7 +255,7 @@ def _choice(table: dict[str, Any], key: str, choices: tuple[str, ...], where: st
 
 def _string_list(table: dict[str, Any], key: str, where: str, report: Report) -> list[str]:
     value = table.get(key, [])
-    if not isinstance(value, list) or not all(isinstance(item, str) and item for item in value):
+    if not isinstance(value, list) or not all(isinstance(item, str) and item and "\x00" not in item for item in value):
         report.error(f"{where}: `{key}` must be a list of non-empty strings")
         return []
     return value
@@ -152,42 +272,65 @@ SPLIT_AGAIN = re.compile(r"[\s;|&()<>]")
 QUOTES = "`{}'\""
 
 
-def command_words(command: str, depth: int = 0) -> list[str] | None:
-    """Shell-style tokens of `command`, quoted arguments (`sh -c '...'`, `python3 -c '...'`) split again.
+class _CommandInspectionLimit(Exception):
+    """Raised when command tokenization exceeds NUL, size, or token bounds."""
 
-    None when it does not parse. Used only to refuse known-bad words; it never runs anything.
-    """
+
+def _command_words_bounded(command: str, depth: int, budget: list[int]) -> list[str] | None:
+    if "\x00" in command or len(command) > MAX_COMMAND_CHARS:
+        raise _CommandInspectionLimit
     lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
     lexer.whitespace_split = True
     try:
         tokens = list(lexer)
     except ValueError:
         return None
+    if len(tokens) > budget[0]:
+        raise _CommandInspectionLimit
     words: list[str] = []
     for token in tokens:
+        if budget[0] <= 0:
+            raise _CommandInspectionLimit
         if depth < 4 and SPLIT_AGAIN.search(token):
             # A quoted argument (`sh -c '...'`, `python3 -c '...'`): split it again; code that is not shell
-            # syntax falls back to a plain split on separators.
-            inner = command_words(token, depth + 1)
+            # syntax falls back to a plain split on separators. Inspection-limit failures propagate so the
+            # fallback cannot discard separators like `|`.
+            inner = _command_words_bounded(token, depth + 1, budget)
             if inner is None:
                 inner = [part.strip(QUOTES) for part in SPLIT_AGAIN.split(token) if part.strip(QUOTES)]
+                if len(inner) > budget[0]:
+                    raise _CommandInspectionLimit
+                budget[0] -= len(inner)
             words.extend(inner)
         elif token.strip(QUOTES):
             words.append(token.strip(QUOTES))
+            budget[0] -= 1
     return words
+
+
+def command_words(command: str, depth: int = 0) -> list[str] | None:
+    """Shell-style tokens of `command`, quoted arguments (`sh -c '...'`, `python3 -c '...'`) split again.
+
+    None when it does not parse or exceeds size/token bounds. Used only to refuse known-bad words; it never
+    runs anything.
+    """
+    try:
+        return _command_words_bounded(command, depth, [MAX_COMMAND_TOKENS])
+    except _CommandInspectionLimit:
+        return None
 
 
 # A readiness wait is the service's own publication, never "something listens" or "time passed".
 NOT_READY_WORDS = {"sleep", "gsleep", "usleep", "socat", "ss", "lsof", "netstat", "curl", "wget", "telnet", "nmap",
                    "fuser", "ping", "ping6", "fping", "http", "https", "xh", "httpie", "wscat", "websocat"}
-NET_TOOL = re.compile(r"^(?:nc|ncat|netcat)(?:\.\w+)*$")  # nc, ncat, nc.openbsd, netcat.traditional
+NET_TOOL = re.compile(r"\A(?:nc|ncat|netcat)(?:\.\w+)*\Z")  # nc, ncat, nc.openbsd, netcat.traditional
 NOT_READY_TEXT = re.compile(
     r"/dev/(?:tcp|udp)/|\b(?:time|asyncio)\.sleep\b|\b(?:import|from)\s+(?:socket|requests|httpx|urllib|http)\b|"
     r"\bsocket\.(?:socket|create_connection|connect|getaddrinfo)\b|\bcreate_connection\b|\bsetTimeout\b|"
     r"\burllib\b|\bhttp\.client\b|\brequests\.(?:get|post|head|put|request|Session)\b|\bhttpx\.|"
     r"\b__import__\b|\bnet\.(?:connect|createConnection|Socket)\b|\brequire\(\s*['\"](?:net|http|https)['\"]|"
     r"\bfetch\(|\bTCPSocket\b|IO::Socket\b|Net::HTTP\b|\s-r\s*socket\b|\bread\s+-t\b|"
-    r"\btail\s+-\w*f\w*\s+/dev/(?:null|zero)")
+    r"\btail\s+-[A-Za-eg-z0-9_]*f\w*\s+/dev/(?:null|zero)")
 # A bare `<name>` in a `run` is a placeholder to a reader and a redirection to a shell: it would read stdin from a
 # file `name` and redirect to a path at the filesystem root. Write an environment variable such as "$KIT" instead.
 PLACEHOLDER = re.compile(r"<[A-Za-z][A-Za-z0-9_.-]*>")
@@ -247,9 +390,10 @@ def check_hold(data: dict[str, Any], report: Report) -> None:
         _known_keys(condition, "hold.conditions", where, report)
         ident = _text(condition, "id", where, report)
         _text(condition, "describe", where, report)
-        if ident in seen:
-            report.error(f"{where}: duplicate id {ident!r}")
-        seen.add(ident)
+        if ident is not None:
+            if ident in seen:
+                report.error(f"{where}: duplicate id {ident!r}")
+            seen.add(ident)
 
 
 def check_quiet(data: dict[str, Any], report: Report) -> None:
@@ -366,12 +510,15 @@ def check_hosts(data: dict[str, Any], report: Report, console: str | None) -> li
         return []
     valid, names, orders = [], set(), set()
     for index, host in enumerate(hosts):
-        where = f"hosts[{index}]"
+        index_where = f"hosts[{index}]"
         if not isinstance(host, dict):
-            report.error(f"{where}: must be a table")
+            report.error(f"{index_where}: must be a table")
             continue
-        name = _text(host, "name", where, report)
-        where = f"host {name!r}" if name else where
+        name = _text(host, "name", index_where, report)
+        if name is not None and sanitize_diagnostic(name) != name:
+            report.error(f"{index_where}: `name` contains characters that diagnostic sanitization would alter")
+            name = None
+        where = f"host {name!r}" if name else index_where
         _known_keys(host, "hosts", where, report)
         _text(host, "platform", where, report)
         role = _choice(host, "role", ROLES, where, report)
@@ -379,14 +526,16 @@ def check_hosts(data: dict[str, Any], report: Report, console: str | None) -> li
         if not isinstance(order, int) or isinstance(order, bool):
             report.error(f"{where}: `order` must be an integer")
             order = None
-        if name in names:
-            report.error(f"{where}: duplicate host name")
-        if order in orders:
-            report.error(f"{where}: duplicate order {order}")
-        names.add(name)
-        orders.add(order)
+        if name is not None:
+            if name in names:
+                report.error(f"{where}: duplicate host name")
+            names.add(name)
+        if order is not None:
+            if order in orders:
+                report.error(f"{where}: duplicate order {order}")
+            orders.add(order)
         skip = host.get("skip")
-        if skip is not None and (not isinstance(skip, str) or not skip.strip()):
+        if skip is not None and (not isinstance(skip, str) or not skip.strip() or "\x00" in skip):
             report.error(f"{where}: `skip` must be a non-empty reason")
         offline = host.get("offline_window", False)
         if not isinstance(offline, bool):
@@ -531,7 +680,9 @@ def check_order(data: dict[str, Any], hosts: list[dict[str, Any]], report: Repor
             _known_keys(table, "[order]", "[order]", report)
             exception = _text(table, "exception", "[order]", report)
             _text(table, "ruling", "[order]", report)
-            if exception and not (isinstance(table.get("ruling"), str) and table["ruling"].strip()):
+            if exception and not (
+                isinstance(table.get("ruling"), str) and table["ruling"].strip() and "\x00" not in table["ruling"]
+            ):
                 exception = None
     for before, after in zip(live[:-1], live[1:], strict=True):
         if ROLE_RANK[before["role"]] > ROLE_RANK[after["role"]]:
@@ -554,7 +705,11 @@ def _targets(check: dict[str, Any], hosts: list[dict[str, Any]], where: str, rep
         report.error(f"{where}: `hosts` or `platforms` must say which hosts it covers")
         return []
     key, wanted = ("name", names) if names is not None else ("platform", platforms)
-    if not isinstance(wanted, list) or not wanted or not all(isinstance(item, str) for item in wanted):
+    if (
+        not isinstance(wanted, list)
+        or not wanted
+        or not all(isinstance(item, str) and "\x00" not in item for item in wanted)
+    ):
         report.error(f"{where}: `{'hosts' if key == 'name' else 'platforms'}` must be a non-empty list of strings")
         return []
     targets = [h for h in hosts if h[key] in wanted]
@@ -639,15 +794,18 @@ def check_checks(data: dict[str, Any], hosts: list[dict[str, Any]], report: Repo
         ident = _text(check, "id", where, report)
         where = f"check {ident!r}" if ident else where
         _known_keys(check, "checks", where, report)
-        if ident in seen:
-            report.error(f"{where}: duplicate id")
-        seen.add(ident)
+        if ident is not None:
+            if ident in seen:
+                report.error(f"{where}: duplicate id")
+            seen.add(ident)
         phase = _choice(check, "phase", PHASES, where, report)
         _choice(check, "on_fail", ON_FAIL, where, report)
         if check.get("run") is None and check.get("describe") is None:
             report.error(f"{where}: needs `run` (a command) or `describe` (a manual step)")
         for key in ("run", "describe"):
-            if key in check and (not isinstance(check[key], str) or not check[key].strip()):
+            if key in check and (
+                not isinstance(check[key], str) or not check[key].strip() or "\x00" in check[key]
+            ):
                 report.error(f"{where}: `{key}` must be a non-empty string")
         mutates = check.get("mutates", False)
         offline_only = check.get("offline_only", False)
@@ -697,6 +855,10 @@ def check_activation_waits(hosts: list[dict[str, Any]], activated: set[str], rep
 
 def validate(data: dict[str, Any]) -> tuple[Report, list[str]]:
     report = Report()
+    struct_err = _check_toml_structure(data)
+    if struct_err is not None:
+        report.error(struct_err)
+        return report, []
     leaked = credential_tables(data)
     if leaked:
         # Report only where, never what: no names, ids or order, since any of them could be the credential.
@@ -705,7 +867,8 @@ def validate(data: dict[str, Any]) -> tuple[Report, list[str]]:
                          "keys only")
         return report, []
     _known_keys(data, "top level", "top level", report)
-    if data.get("schema") != SCHEMA:
+    schema = data.get("schema")
+    if type(schema) is not int or schema != SCHEMA:
         report.error(f"`schema` must be {SCHEMA}")
     for key in ("project", "repo", "runbook"):
         _text(data, key, "top level", report)
@@ -739,47 +902,201 @@ def validate(data: dict[str, Any]) -> tuple[Report, list[str]]:
     return report, order
 
 
+def _has_control_chars(text: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text)
+
+
+def _validated_home() -> Path:
+    home = os.environ.get("HOME")
+    if not home or not home.strip() or _has_control_chars(home):
+        raise ValueError("HOME is unset or invalid")
+    if not os.path.isabs(home):
+        raise ValueError("HOME must be an absolute path")
+    normalized = os.path.normpath(home)
+    if normalized == "/":
+        raise ValueError("HOME must not be /")
+    return Path(normalized)
+
+
+def _normalize_path_str(raw: str) -> Path:
+    if not raw or not raw.strip() or _has_control_chars(raw):
+        raise ValueError("path must be non-empty and free of control characters")
+    if raw == "~":
+        return _validated_home()
+    if raw.startswith("~/"):
+        return _validated_home() / raw[2:]
+    if raw.startswith("~"):
+        raise ValueError("named-user tilde paths are not supported")
+    return Path(raw)
+
+
+def _cli_path(raw: str) -> Path:
+    try:
+        return _normalize_path_str(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+
+
+def _read_bounded_fd(fd: int) -> bytes:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        raise OSError(errno.EINVAL, "hook path is not a regular file")
+    if st.st_size > MAX_TOML_BYTES:
+        raise ValueError(f"hook file exceeds {MAX_TOML_BYTES} bytes")
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        remaining = MAX_TOML_BYTES + 1 - total
+        if remaining <= 0:
+            raise ValueError(f"hook file exceeds {MAX_TOML_BYTES} bytes")
+        data = os.read(fd, min(65_536, remaining))
+        if not data:
+            break
+        chunks.append(data)
+        total += len(data)
+    if total > MAX_TOML_BYTES:
+        raise ValueError(f"hook file exceeds {MAX_TOML_BYTES} bytes")
+    return b"".join(chunks)
+
+
+def _parse_toml_bytes(raw: bytes) -> dict[str, Any]:
+    text = raw.decode("utf-8")
+    data = tomllib.loads(text)
+    struct_err = _check_toml_structure(data)
+    if struct_err is not None:
+        raise ValueError(struct_err)
+    return data
+
+
+def _open_file_flags() -> int:
+    return (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+
+
 def load(path: Path) -> dict[str, Any]:
-    with path.open("rb") as handle:
-        return tomllib.load(handle)
+    """Read and strictly parse a regular TOML hook file without following a symlink."""
+    target = _normalize_path_str(str(path))
+    fd = os.open(target, _open_file_flags())
+    try:
+        raw = _read_bounded_fd(fd)
+    finally:
+        os.close(fd)
+    return _parse_toml_bytes(raw)
+
+
+def _load_repo_hook(repo: Path) -> dict[str, Any]:
+    """Open `<repo>/.ade/rollout.toml` using dir_fd with O_NOFOLLOW on `.ade` and `rollout.toml`."""
+    repo_path = _normalize_path_str(str(repo))
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+    nofollow_dir_flags = dir_flags | getattr(os, "O_NOFOLLOW", 0)
+    repo_fd = os.open(repo_path, dir_flags)
+    try:
+        ade_fd = os.open(HOOK_REL.parent.name, nofollow_dir_flags, dir_fd=repo_fd)
+        try:
+            file_fd = os.open(HOOK_REL.name, _open_file_flags(), dir_fd=ade_fd)
+            try:
+                raw = _read_bounded_fd(file_fd)
+            finally:
+                os.close(file_fd)
+        finally:
+            os.close(ade_fd)
+    finally:
+        os.close(repo_fd)
+    return _parse_toml_bytes(raw)
+
+
+class _SafeArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        self.print_usage(sys.stderr)
+        self.exit(2, f"{self.prog}: error: {sanitize_diagnostic(message)}\n")
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=next(iter((__doc__ or "").splitlines()), None))
-    where = parser.add_mutually_exclusive_group()
-    where.add_argument("--repo", type=Path, help="project repository root (reads .ade/rollout.toml)")
-    where.add_argument("--file", type=Path, help="an explicit hook file, e.g. a draft under skills/rollout/examples")
-    parser.add_argument("--json", action="store_true")
     try:
-        args = parser.parse_args(argv)
-    except SystemExit as exc:
-        return 2 if exc.code else 0
-    path = args.file if args.file is not None else (args.repo or Path.cwd()) / HOOK_REL
-    errors: list[str] = []
-    warnings: list[str] = []
-    order: list[str] = []
-    try:
-        report, order = validate(load(path))
-        errors, warnings = report.errors, report.warnings
-        code = 0 if not errors else 1
-    except FileNotFoundError:
-        errors = [f"no hook file at {path}; the rollout core refuses to guess project facts"]
-        code = 2
-    except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError, RecursionError) as exc:
-        errors = [f"cannot read {path} as TOML: {exc.__class__.__name__}"]
-        code = 2
-    if args.json:
-        print(json.dumps({"file": str(path), "ok": code == 0, "errors": errors, "warnings": warnings,
-                          "order": order}, indent=2))
-    else:
-        for message in errors:
-            print(f"ERROR {message}", file=sys.stderr)
-        for message in warnings:
-            print(f"WARN {message}", file=sys.stderr)
-        if code == 0:
-            print(f"OK {path}: host order {' -> '.join(order)}")
-    return code
+        epilog = (
+            "exit codes:\n"
+            "  0    valid; host order printed\n"
+            "  1    invalid; each problem listed in errors (warnings never fail)\n"
+            "  2    no hook file, unreadable, refused path/file (symlinked hook or .ade dir,\n"
+            "       non-regular file, invalid CLI/HOME/tilde path), oversized or structurally\n"
+            f"       rejected TOML (>{MAX_TOML_BYTES:,} bytes, depth >{MAX_TOML_DEPTH}, "
+            f">{MAX_TOML_NODES:,} nodes, non-finite float,\n"
+            "       non-string/NUL key), invalid UTF-8 / not TOML, or usage error\n"
+            "  130  interrupted (KeyboardInterrupt)\n"
+            "\n"
+            "limits & guards:\n"
+            "  reads regular files only with O_NOFOLLOW (dir_fd traversal in --repo mode)\n"
+            f"  file size <= {MAX_TOML_BYTES:,} bytes, nesting depth <= {MAX_TOML_DEPTH}, "
+            f"nodes <= {MAX_TOML_NODES:,}\n"
+            f"  command checks <= {MAX_COMMAND_CHARS:,} chars, <= {MAX_COMMAND_TOKENS:,} tokens "
+            "(NUL bytes rejected)\n"
+            "  outputs are sanitized single-line diagnostics; --json uses allow_nan=False"
+        )
+        parser = _SafeArgumentParser(
+            description=next(iter((__doc__ or "").splitlines()), None),
+            epilog=epilog,
+            formatter_class=argparse.RawDescriptionHelpFormatter,
+        )
+        where = parser.add_mutually_exclusive_group()
+        where.add_argument("--repo", type=_cli_path, help="project repository root (reads .ade/rollout.toml)")
+        where.add_argument("--file", type=_cli_path,
+                           help="an explicit hook file, e.g. a draft under skills/rollout/examples")
+        parser.add_argument("--json", action="store_true")
+        try:
+            args = parser.parse_args(argv)
+        except SystemExit as exc:
+            return 2 if exc.code else 0
+        errors: list[str] = []
+        warnings: list[str] = []
+        order: list[str] = []
+        display_path = ""
+        try:
+            if args.file is not None:
+                path = args.file
+                display_path = sanitize_diagnostic(str(path))
+                data = load(path)
+            else:
+                repo = args.repo if args.repo is not None else Path.cwd()
+                path = repo / HOOK_REL
+                display_path = sanitize_diagnostic(str(path))
+                data = _load_repo_hook(repo)
+            report, order = validate(data)
+            errors, warnings = report.errors, report.warnings
+            code = 0 if not errors else 1
+        except FileNotFoundError:
+            errors = [sanitize_diagnostic(
+                f"no hook file at {display_path}; the rollout core refuses to guess project facts"
+            )]
+            code = 2
+        except (OSError, ValueError, tomllib.TOMLDecodeError, UnicodeDecodeError, RecursionError) as exc:
+            errors = [sanitize_diagnostic(f"cannot read {display_path} as TOML: {exc.__class__.__name__}")]
+            code = 2
+        if args.json:
+            print(json.dumps({
+                "file": display_path,
+                "ok": code == 0,
+                "errors": [sanitize_diagnostic(m) for m in errors],
+                "warnings": [sanitize_diagnostic(m) for m in warnings],
+                "order": [sanitize_diagnostic(h) for h in order],
+            }, indent=2, allow_nan=False))
+        else:
+            for message in errors:
+                print(f"ERROR {sanitize_diagnostic(message)}", file=sys.stderr)
+            for message in warnings:
+                print(f"WARN {sanitize_diagnostic(message)}", file=sys.stderr)
+            if code == 0:
+                print(f"OK {display_path}: host order {' -> '.join(sanitize_diagnostic(h) for h in order)}")
+        return code
+    except KeyboardInterrupt:
+        return 130
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        raise SystemExit(130) from None

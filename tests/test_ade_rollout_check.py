@@ -2,14 +2,18 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "bin"))
+sys.path.insert(0, str(ROOT / "lib"))
+import ade_diag_redact  # noqa: E402
 import ade_rollout_check as rc  # noqa: E402
 
 EXAMPLE = ROOT / "skills/rollout/examples/paseo.rollout.toml"
@@ -812,3 +816,396 @@ def test_a_run_with_a_placeholder_is_refused_and_a_variable_is_accepted(tmp_path
 def test_a_run_with_an_environment_variable_is_accepted(tmp_path):
     text = MINIMAL.replace('run = "demo verify"', 'run = "python3 -I -B \\"$KIT\\"/check.py --out \\"$RUN/x.json\\" 2>&1"')
     assert errors_for(tmp_path, text) == []
+
+
+def _join(*parts: str) -> str:
+    return "".join(parts)
+
+
+_FAKE_SEC = _join("aaaa", "1111", "bbbb", "2222")
+
+
+def test_load_rejects_symlink_hook_file(tmp_path):
+    target = tmp_path / "real.toml"
+    target.write_text(MINIMAL)
+    link = tmp_path / ".ade" / "rollout.toml"
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.symlink_to(target)
+    code_repo, result_repo = run_json("--repo", str(tmp_path))
+    assert code_repo == 2 and result_repo["ok"] is False
+    code_file, result_file = run_json("--file", str(link))
+    assert code_file == 2 and result_file["ok"] is False
+
+
+def test_repo_mode_rejects_symlinked_ade_dir(tmp_path):
+    real_dir = tmp_path / "real_ade"
+    real_dir.mkdir()
+    (real_dir / "rollout.toml").write_text(MINIMAL)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".ade").symlink_to(real_dir)
+    code, result = run_json("--repo", str(repo))
+    assert code == 2 and result["ok"] is False
+
+
+def test_load_rejects_directory_and_fifo(tmp_path):
+    ade_dir = tmp_path / ".ade"
+    ade_dir.mkdir()
+    code_dir, result_dir = run_json("--file", str(ade_dir))
+    assert code_dir == 2 and result_dir["ok"] is False
+    fifo = ade_dir / "rollout.toml"
+    os.mkfifo(fifo)
+    proc = subprocess.run(
+        [sys.executable, str(ROOT / "bin/ade-rollout-check"), "--repo", str(tmp_path), "--json"],
+        capture_output=True, text=True, check=False, timeout=5,
+    )
+    assert proc.returncode == 2
+    assert json.loads(proc.stdout)["ok"] is False
+
+
+def test_load_rejects_oversized_hook_file(tmp_path):
+    path = write(tmp_path, MINIMAL + "\n# " + "a" * (rc.MAX_TOML_BYTES + 16) + "\n")
+    code, result = run_json("--file", str(path))
+    assert code == 2 and result["ok"] is False
+
+
+def test_load_closes_fd_cleanly_on_error(tmp_path, monkeypatch):
+    bad = write(tmp_path, "schema = [\n")
+    opened: list[int] = []
+    closed: list[int] = []
+    real_open = os.open
+    real_close = os.close
+
+    def track_open(*args, **kwargs):
+        fd = real_open(*args, **kwargs)
+        opened.append(fd)
+        return fd
+
+    def track_close(fd):
+        closed.append(fd)
+        return real_close(fd)
+
+    monkeypatch.setattr(os, "open", track_open)
+    monkeypatch.setattr(os, "close", track_close)
+    with pytest.raises(rc.tomllib.TOMLDecodeError):
+        rc.load(bad)
+    assert opened and opened == closed
+
+
+@pytest.mark.parametrize("raw_val", ["nan", "+nan", "-nan", "inf", "+inf", "-inf"])
+def test_non_finite_toml_floats_rejected(tmp_path, raw_val):
+    text = MINIMAL.replace("timeout_s = 120", f"timeout_s = {raw_val}", 1)
+    code, result = run_json("--repo", str(write(tmp_path, text).parent.parent))
+    assert code == 2 and result["ok"] is False
+
+
+def test_validate_rejects_non_finite_and_bad_roots():
+    for bad in ("not-a-dict", {"x": float("nan")}, {"x": float("inf")}, {1: "a"}, {"k\x00": "v"}):
+        report, order = rc.validate(bad)
+        assert report.errors and order == []
+
+
+def test_validate_rejects_bool_and_float_schema(tmp_path):
+    assert any("`schema`" in e for e in errors_for(tmp_path, MINIMAL.replace("schema = 1", "schema = true")))
+    assert any("`schema`" in e for e in errors_for(tmp_path, MINIMAL.replace("schema = 1", "schema = 1.0")))
+
+
+def test_deep_nesting_in_validate_and_strings_does_not_recurse():
+    nested: dict = {"leaf": "ok"}
+    for _ in range(rc.MAX_TOML_DEPTH + 10):
+        nested = {"child": nested}
+    report, order = rc.validate(nested)
+    assert any("nesting exceeds" in e for e in report.errors)
+    assert order == []
+    assert isinstance(rc._strings(nested), list)
+
+
+def test_command_words_bounds_size_tokens_and_nul():
+    assert rc.command_words("echo a\x00b") is None
+    assert rc.command_words("echo " + "a" * rc.MAX_COMMAND_CHARS) is None
+    assert rc.command_words(" ".join(["a"] * (rc.MAX_COMMAND_TOKENS + 5))) is None
+
+
+def test_key_name_rejects_trailing_newline(tmp_path):
+    text = MINIMAL.replace('secrets = ["DEMO_DEPLOY_TOKEN"]', 'secrets = ["DEMO_DEPLOY_TOKEN\\n"]')
+    assert any("key names only" in e for e in errors_for(tmp_path, text))
+
+
+def test_null_bytes_rejected_in_text_fields():
+    base = rc.load(EXAMPLE)
+    base["project"] = "demo\x00name"
+    report, _ = rc.validate(base)
+    assert any("`project` must be a non-empty string" in e for e in report.errors)
+    base = rc.load(EXAMPLE)
+    base["hosts"][0]["skip"] = "reason\x00bad"
+    report, _ = rc.validate(base)
+    assert any("`skip` must be a non-empty reason" in e for e in report.errors)
+    base = rc.load(EXAMPLE)
+    base["quiet"]["listing"] = ["paseo", "ls\x00bad", "--background"]
+    report, _ = rc.validate(base)
+    assert any("`listing` must be a list of non-empty strings" in e for e in report.errors)
+
+
+def test_not_ready_tail_regex_is_linear():
+    small = "tail -" + "f" * 12500
+    large = "tail -" + "f" * 50000
+    t0 = time.perf_counter()
+    assert rc.NOT_READY_TEXT.search(small) is None
+    t_small = time.perf_counter() - t0
+    t1 = time.perf_counter()
+    assert rc.NOT_READY_TEXT.search(large) is None
+    t_large = time.perf_counter() - t1
+    assert t_large < 0.50, f"50k tail payload too slow: {t_large:.4f}s"
+    assert t_large / max(t_small, 0.005) < 8.0, f"non-linear tail regex: {t_small:.4f}s -> {t_large:.4f}s"
+
+
+def test_duplicate_none_ids_do_not_emit_spurious_duplicate_errors():
+    data = rc.load(EXAMPLE)
+    data["hold"]["conditions"] = [{"describe": "one"}, {"describe": "two"}]
+    data["hosts"] = [{"platform": "linux", "role": "remote"}, {"platform": "linux", "role": "remote"}]
+    data["checks"] = [
+        {"phase": "baseline", "on_fail": "hold", "describe": "a", "platforms": ["linux"]},
+        {"phase": "baseline", "on_fail": "hold", "describe": "b", "platforms": ["linux"]},
+    ]
+    report, _ = rc.validate(data)
+    assert not any("duplicate" in e for e in report.errors), report.errors
+
+
+@pytest.mark.parametrize("secret", [
+    _join("AI", "za", "a" * 35),
+    _join("gl", "pat-", "a" * 20),
+    _join("hf", "_", "a" * 24),
+    _join("eyJ", "a" * 12, ".", "eyJ", "b" * 12, ".", "c" * 12),
+    _join("AGE-SECRET-", "KEY-1", "q" * 25),
+    _join("-----BEGIN PGP ", "PRIVATE KEY BLOCK-----"),
+    _join("Private-", "MAC: ", "ab" * 32),
+    _join("MI", "IE", "A" * 76),
+    _join("htt", "ps://discord.com/api/webhooks/123456/", _FAKE_SEC),
+    _join("htt", "ps://hooks.slack-gov.com/services/T1/B2/", _FAKE_SEC),
+    _join("PuTTY-User-Key-File-3: ssh-ed25519\\nPublic-Lines: 1\\nAAAA\\nPrivate-Lines: 1\\n", _FAKE_SEC, "\\nPrivate-", "MAC: ", "ab" * 32),
+    _join("foo\\nPrivate-", "MAC: ", "ab" * 32),
+    _join("MC4", "CAQAw", "B" * 56),
+    _join("MHc", "CAQEE", "I", "F" * 64),
+    _join("htt", "ps://contoso.webhook.office.com/webhookb2/11111111-2222-3333-4444-555555555555@66666666-7777-8888-9999-000000000000/IncomingWebhook/", _FAKE_SEC, "/aaaaaaaa"),
+    _join("htt", "ps://api.telegram.org/bot", "1" * 9, ":AA", _FAKE_SEC, "/sendMessage"),
+    _join("bot", "1" * 9, ":AA", _FAKE_SEC),
+])
+def test_expanded_secret_shapes_refused_and_never_echoed(tmp_path, secret):
+    text = MINIMAL.replace('run = "demo verify"', f'run = "demo verify --arg {secret}"')
+    code, result = run_json("--repo", str(write(tmp_path, text).parent.parent))
+    assert code == 1
+    assert any("looks like a credential" in e for e in result["errors"])
+    assert secret not in json.dumps(result)
+
+
+@pytest.mark.parametrize("flag, bad_path", [
+    ("--file", ""),
+    ("--repo", "   "),
+    ("--file", "a\x07b"),
+    ("--file", "~otheruser/rollout.toml"),
+    ("--repo", "~otheruser"),
+])
+def test_cli_rejects_empty_control_and_named_tilde_paths(flag, bad_path):
+    proc = subprocess.run(
+        [sys.executable, str(ROOT / "bin/ade-rollout-check"), flag, bad_path],
+        capture_output=True, text=True, check=False,
+    )
+    assert proc.returncode == 2
+
+
+def test_cli_tilde_validates_home(tmp_path):
+    hook = write(tmp_path, MINIMAL)
+    assert hook.exists()
+    for bad_home in ("", "relative/dir", "/"):
+        env = dict(os.environ)
+        env["HOME"] = bad_home
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "bin/ade-rollout-check"), "--file", "~/.ade/rollout.toml", "--json"],
+            capture_output=True, text=True, check=False, env=env,
+        )
+        assert proc.returncode == 2, bad_home
+    good_env = dict(os.environ)
+    good_env["HOME"] = str(tmp_path)
+    proc = subprocess.run(
+        [sys.executable, str(ROOT / "bin/ade-rollout-check"), "--file", "~/.ade/rollout.toml", "--json"],
+        capture_output=True, text=True, check=False, env=good_env,
+    )
+    assert proc.returncode == 0
+    assert json.loads(proc.stdout)["ok"] is True
+
+
+def test_cli_parser_error_is_sanitized(capsys):
+    tok = _join("gh", "p_", "Z" * 36)
+    code = rc.main([_join("--bogus-", tok)])
+    assert code == 2
+    err = capsys.readouterr().err
+    assert tok not in err
+    assert rc.REDACTED in err
+
+
+def test_keyboard_interrupt_returns_130(tmp_path, monkeypatch):
+    def interrupt(_path):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(rc, "_load_repo_hook", interrupt)
+    assert rc.main(["--repo", str(tmp_path)]) == 130
+
+
+def test_unknown_key_display_is_truncated_and_sanitized(tmp_path):
+    data = rc.load(EXAMPLE)
+    data["a" * 300] = "v"
+    data["bad\x1b[31mkey"] = "v"
+    report, _ = rc.validate(data)
+    assert any("..." in e and "a" * 200 not in e for e in report.errors)
+    assert all("\x1b" not in e for e in report.errors)
+    assert tmp_path.exists()
+
+
+def test_json_output_sanitizes_malicious_file_path(tmp_path, capsys):
+    tok = _join("gh", "p_", "Q" * 36)
+    bad_file = tmp_path / _join("roll-", tok, ".toml")
+    code = rc.main(["--file", str(bad_file), "--json"])
+    assert code == 2
+    out = capsys.readouterr().out
+    assert tok not in out
+    assert json.loads(out)["ok"] is False
+
+
+def test_sanitize_diagnostic_delegates_to_shared_ade_diag_redact(monkeypatch, capsys):
+    assert rc.REDACTED == ade_diag_redact.REDACTED
+    calls: list[tuple[object, int | None, bool]] = []
+    real_shared = rc._shared_sanitize_diagnostic
+
+    def spy(
+        value: object,
+        *,
+        max_len: int | None = ade_diag_redact.DEFAULT_MAX_LEN,
+        max_bytes: int | None = None,
+        single_line: bool = True,
+    ) -> str:
+        calls.append((value, max_len, single_line))
+        return real_shared(value, max_len=max_len, max_bytes=max_bytes, single_line=single_line)
+
+    monkeypatch.setattr(rc, "_shared_sanitize_diagnostic", spy)
+
+    assert rc.sanitize_diagnostic("probe") == "probe"
+    assert rc.sanitize_diagnostic("probe", max_len=64) == "probe"
+    report = rc.Report()
+    report.error("bad\nline")
+    report.warn("warn\tmsg")
+    assert report.errors == ["bad line"]
+    assert report.warnings == ["warn msg"]
+    assert rc.main(["--bogus"]) == 2
+    capsys.readouterr()
+
+    assert calls[:4] == [
+        ("probe", None, True),
+        ("probe", 64, True),
+        ("bad\nline", None, True),
+        ("warn\tmsg", None, True),
+    ]
+    assert any(
+        isinstance(val, str) and "--bogus" in val and max_len is None and single_line is True
+        for val, max_len, single_line in calls[4:]
+    ), calls[4:]
+
+
+def test_sanitize_diagnostic_integration_redaction_coercion_and_bounds():
+    sec = _FAKE_SEC
+    sk_tok = _join("sk", "-", "test", "-", "aaaa1111bbbb2222")
+    mac_hex = _join("aaaa", "1111", "bbbb", "2222")
+    hook_tok = _join("aaaa1111", "bbbb2222")
+    auth_hdr = _join("Author", "ization: Be", "arer ", sec)
+    pem_sample = _join(
+        "-----BEGIN ", "PRI", "VATE KEY-----\n",
+        sec, "\n",
+        "-----END ", "PRI", "VATE KEY-----\nafter",
+    )
+
+    samples = [
+        (_join("err \x1b[31m", sk_tok, "\x1b[0m\u200b\r\nline2"), sk_tok),
+        (auth_hdr, sec),
+        (_join("cu", "rl", " ", "-", "u ", "alice", ":", sec, " ht", "tps://example.invalid/ok"), sec),
+        (_join("cu", "rl", " ", "--", "user=", "alice", ":", sec, " ht", "tps://example.invalid/ok"), sec),
+        (_join("cu", "rl", " ", "-", 'H "', auth_hdr, '" ht', "tps://example.invalid/ok"), sec),
+        (_join("ht", "tps://", "alice", ":", sec, "@example.invalid/repo"), sec),
+        (_join("ht", "tps://hooks.sl", "ack.com/ser", "vices/T00000001/B00000002/", hook_tok), hook_tok),
+        (_join("Pri", "vate-MAC: ", mac_hex), mac_hex),
+        (pem_sample, sec),
+    ]
+    for raw, needle in samples:
+        once = rc.sanitize_diagnostic(raw)
+        twice = rc.sanitize_diagnostic(once)
+        assert needle not in once, (raw, once)
+        assert "\x1b" not in once
+        assert "\u200b" not in once
+        assert "\n" not in once
+        assert "\r" not in once
+        assert once == twice
+        assert once == ade_diag_redact.sanitize_diagnostic(raw, max_len=None, single_line=True)
+
+    for benign in (
+        "Invalid bearer token provided",
+        "git push -u origin main",
+        "token_ttl=3600",
+        "6d324abab0aaeb3da090b6c8da43d12ee8541519841d9adc6441e6e5edfce617",
+    ):
+        assert rc.sanitize_diagnostic(benign) == benign
+
+    assert rc.sanitize_diagnostic(None) == ""
+    assert rc.sanitize_diagnostic("") == ""
+    assert rc.sanitize_diagnostic(123) == "123"
+    assert rc.sanitize_diagnostic(b"hello\x1b[31m!") == "hello!"
+    long_text = "x" * 700
+    assert rc.sanitize_diagnostic(long_text) == long_text
+    assert rc.sanitize_diagnostic("a" * 50, max_len=10) == "aaaaaaa..."
+    assert rc.sanitize_diagnostic("abcdef", max_len=3) == "..."
+    assert rc.sanitize_diagnostic("abcdef", max_len=2) == "ab"
+    assert rc.sanitize_diagnostic("abcdef", max_len=0) == ""
+
+
+def test_help_documents_exit_codes_and_limits():
+    proc = subprocess.run(
+        [sys.executable, str(ROOT / "bin/ade-rollout-check"), "--help"],
+        capture_output=True, text=True, check=False, timeout=5,
+    )
+    assert proc.returncode == 0
+    out = proc.stdout
+    for expected in (
+        "0    valid",
+        "1    invalid",
+        "2    no hook file",
+        "130  interrupted",
+        "O_NOFOLLOW",
+        "symlink",
+        f"{rc.MAX_TOML_BYTES:,}",
+        str(rc.MAX_TOML_DEPTH),
+        f"{rc.MAX_TOML_NODES:,}",
+        f"{rc.MAX_COMMAND_CHARS:,}",
+        f"{rc.MAX_COMMAND_TOKENS:,}",
+    ):
+        assert expected in out, (expected, out)
+
+
+def test_command_words_token_limit_does_not_fall_back_and_rejects_piped_apply():
+    run = "sh -c '" + ":;" * 4100 + "demo --apply | cat'"
+    assert rc.command_words(run) is None
+    report = rc.Report()
+    rc.check_run({"run": run}, "apply", True, "check 'piped'", report)
+    assert any("does not parse as a command" in e for e in report.errors)
+
+
+def test_readiness_rejects_tail_Ff_dev_null(tmp_path):
+    assert rc.not_ready_reason("tail -Ff /dev/null") is not None
+    text = MINIMAL.replace('demo-wait --unit vps --before "$RUN/before.json"', "tail -Ff /dev/null", 1)
+    assert any("ready signal" in e for e in errors_for(tmp_path, text))
+
+
+def test_host_name_altered_by_sanitization_is_rejected_without_echo(tmp_path):
+    text = MINIMAL.replace('name = "vps"', 'name = "vps\\u200b"', 1)
+    report, order = rc.validate(rc.load(write(tmp_path, text)))
+    assert any("hosts[0]: `name` contains characters that diagnostic sanitization would alter" in e
+               for e in report.errors)
+    assert not any("host 'vps'" in e for e in report.errors)
+    assert "vps" not in order
+    assert "vps\u200b" not in order

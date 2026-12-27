@@ -10,7 +10,7 @@ Claude `bypassPermissions`, Codex/Antigravity `full-access`, and native Copilot
 `allow-all` require membership in that catalog. The latter adds no router row and
 does not restore the retired Copilot CLI. A unique native `isUnattended` mode is
 also accepted when the host preserves that field, except for named Hermes
-profiles. Cursor, grok, and [enrolled Hermes lead profiles](server/hermes-profiles.json)
+profiles. Native Grok and [enrolled Hermes lead profiles](server/hermes-profiles.json)
 use the advertised ACP `auto_accept` toggle through `providerOptions`, preserving a
 catalogued mode when present. Ordinary `hermes-*` creates require an enrolled ID,
 a ready catalog with native mode IDs, and the toggle. An `isUnattended` mark
@@ -45,7 +45,7 @@ that stamp is *legacy*: created before the plugin was installed (Hermes included
 internal, imported, or stripped of its stamp (the SDK exposes no install time, so "no stamp" is a superset of
 "created before install"). Legacy agents are allowed with a warning naming the agent id, provider,
 saved mode and `auto_accept` value, with no catalog lookup or mode mutation. Retired providers
-(omp, opencode, crush, agy; grok un-retired 2026-12-08 with the grok TUI reinstall) are refused first for ordinary non-exempt opens, legacy or not.
+(omp, opencode, crush, agy, cursor) are refused first for ordinary non-exempt opens, legacy or not.
 If the host drops the metadata, every agent reads as legacy and receives the allow-and-log policy. This hook can check or
 refuse, not mutate saved modes. History reads do not open a runtime and remain allowed.
 A matching saved value is a **preflight**, not post-open proof. Native runtime
@@ -56,12 +56,15 @@ Explicit `plan`, `read-only`, `dontAsk`, metadata `ade-yolo.skip: true`, or meta
 operator's restrictive request. These metadata are declarations by our caller,
 not conclusions inferred from external text. Trusted internal review does not
 implicitly set them.
-For a provider with an Auto Accept toggle (Cursor, grok, enrolled Hermes
+For a provider with an Auto Accept toggle (native Grok, enrolled Hermes
 profiles), such a create also gets an explicit `providerOptions.auto_accept:
 false` unless the request set the key, so a host default `auto_accept: true`
 (docs/agent-modes.md A4) cannot override the restriction (2026-12-20).
 
-Installation is a separate live operation; this change does not install/enable:
+Cursor CLI support retired on 2026-12-27. Native Grok support is for operator-directed
+Paseo UI launches and the Grok hold runs through 2026-12-29.
+
+To install or enable the plugin:
 
 ```sh
 paseo plugin install /absolute/path/to/djbclark-ade/plugins/ade-yolo
@@ -70,31 +73,24 @@ paseo plugin ls --json  # verify enabled/running on the intended daemon
 
 When installed from the canonical `djbclark-ade` checkout, `bin/ade-update` automatically reloads `ade-yolo` (`disable` then `enable`) whenever an update touches `plugins/ade-yolo/`, and `bin/ade-install doctor` flags stale or left-disabled checkout installs (a manual `disable && enable` outside `ade-update` does not update daemon `startedAt`, so its staleness warning clears on the next `ade-update` reload or daemon restart).
 
-## Install impact (read before installing; snapshot 2026-11-12)
+## Install impact
 
-Installing no longer refuses any pre-existing agent because of its saved mode, missing evidence,
-or unavailable catalog. Agents without an `ade-yolo.applied` stamp remain in their saved mode and
-are allowed with a warning, including Claude `default`, Codex `auto`, Cursor `agent` with absent/false
-`auto_accept`, and Pi/Hermes without a saved mode. Installing invalidates plugin sessions; their next
-prompt can run a `refresh` open and emit that warning. Installation reloads live agents from their persisted
-sessions on the next open. A Cursor agent whose turns were all plan/quota rejections has no persisted
-`store.db` and cannot be reloaded; a plugin-free history load reproduces the same session-not-found failure.
-This is a Cursor persistence limitation, not an ade-yolo refusal (diagnosed 2026-11-12). Identity checks and
-the existing retired-provider policy still apply. Stamped agents continue to refuse missing evidence or drift. The hook cannot mutate
-modes; refusing a legacy agent in a more restrictive mode would only create operator work.
+Agents without an `ade-yolo.applied` stamp open in their saved mode and log
+that configuration, subject to the identity and retired-provider checks.
+Installing invalidates plugin sessions, so the next prompt can run a
+`refresh` open. Stamped agents still require matching saved evidence.
 
 ## Canary procedure (lead runs this after merge)
 
 The plugin is not installed by this repo. Never prompt an operator's own agent or Hermes: the canary resumes
-only throwaway agents it created. Providers are a closed list: claude, codex, antigravity, pi, cursor, each only
+only throwaway agents it created. Providers are a closed list: claude, codex, antigravity, pi, each only
 if enabled in `paseo provider ls --json`. Other enabled providers are not created in step 1; if probed in step 4, use `cline` (never a Hermes
-throwaway), and the create is an **expected refusal** (bare `hermes`, `cline`: unverified; omp and other retired clients: retired; grok since 2026-12-08 an allowed route again). Run in
+throwaway), and the create is an **expected refusal** (bare `hermes`, `cline`: unverified; omp and other retired clients: retired). Run in
 order; stop and roll back on a result not listed as expected.
 
 0. Audit before installing: list unarchived agents (`paseo ls -g --json`) and, per id,
    `/Users/djbclark/src/djbclark-ade/bin/ade-agent-mode check <id> --json`; a Claude/Codex/Antigravity/Copilot agent whose
-   saved Mode is neither the YOLO id nor `plan`/`read-only`/`dontAsk` (typically saved `default`/`auto`), or a Cursor
-   agent saving `auto_accept` other than true, remains allowed if unstamped and logs its saved configuration.
+   saved Mode is neither the YOLO id nor `plan`/`read-only`/`dontAsk` (typically saved `default`/`auto`), remains allowed if unstamped and logs its saved configuration.
    The CLI's `unavailable`/`drift` status does not predict a legacy hook refusal. Note whether Hermes is listed (step 5).
 1. Create throwaways **before installing** so they are legacy (no stamp). Launch each one top-level
    through Python subprocess argv lists, with both its process cwd and `--cwd` set to the scratch directory.
@@ -138,8 +134,7 @@ order; stop and roll back on a result not listed as expected.
        return agent_id
    ```
 
-   Call `create_throwaway("<provider>/<model>")` per enabled provider; for Cursor use
-   `create_throwaway("cursor/default")` (Auto), not a third-party model selected from unrelated quota headroom.
+   Call `create_throwaway("<provider>/<model>")` per enabled canary provider.
    Also make a Claude one with `create_throwaway("claude/<model>", "bypassPermissions")`.
    Record every id, including any whose placement check fails, for step 7. Inspect the **first** create before proceeding to another create or installation.
    Require its actual `Cwd` to equal scratch and `ParentAgentId` to be null; enforce the same check for later creates.
@@ -149,16 +144,11 @@ order; stop and roll back on a result not listed as expected.
    subprocess cwd, created a top-level agent but still reused the caller workspace while `PASEO_WORKSPACE_ID`
    remained inherited. Both runs stopped before installation and archived their throwaways. A third run removing
    **all three** variables as above live-proved scratch `Cwd` and null `ParentAgentId` for six legacy creates
-   (Claude default/bypass, Codex, Antigravity, Pi and Cursor). The first create reported a new scratch workspace,
-   rather than reusing the shared repository workspace. This proves placement for that launch form; the full
-   plugin canary **did not pass**: Cursor legacy resume failed after installation (see below).
+   (Claude default/bypass, Codex, Antigravity, Pi, and a historical Cursor fixture).
    **Fixture gate before installation (2026-11-12):** for every legacy throwaway, read its completed-turn
    activity (`paseo wait <id> --json`, bounded by `timeout 300`) and require a real model answer to the prompt.
    A create reported as completed/idle is insufficient: reject plan/quota banners such as
-   `Upgrade your plan to continue`. For Cursor also require the exact native ACP session store:
-   read only `persistence.sessionId` (fallback `runtimeInfo.sessionId`) from its daemon record
-   `<daemon-home>/agents/<cwd-key>/<agent-id>.json`, then verify
-   `~/.cursor/acp-sessions/<sessionId>/store.db` exists. Never substitute another session store.
+   `Upgrade your plan to continue`.
    A failed fixture may be replaced once on the same provider/model. If its replacement also fails,
    archive both, omit that provider from this run (including steps 3 and 4), and record the missing coverage.
    This fixture failure before installation is not a rollback reason. Include only gated fixtures at step 2;
@@ -173,11 +163,11 @@ order; stop and roll back on a result not listed as expected.
 3. Resume the step-1 throwaways (`paseo send --no-wait <id> "ok"`, then a bounded `paseo wait`). Expected per provider:
    All legacy throwaways open without mode mutation. Plugin stderr (`paseo plugin logs ade-yolo`) warns
    `ade-yolo: <id>: provider=<provider> saved mode=<JSON value> auto_accept=<JSON value>; legacy agent allowed without mode mutation`.
-   Expect Claude `default` or `bypassPermissions`, Codex `auto`, Antigravity `full-access`, Cursor `agent`,
+   Expect Claude `default` or `bypassPermissions`, Codex `auto`, Antigravity `full-access`,
    and Pi `null` as saved mode values; absent `auto_accept` logs `null`. No legacy catalog/control lookup is required.
 4. New creates: repeat step 1 per provider using `create_throwaway` and its placement check (now stamped). Expected `ade-agent-mode check <id> --json`
-   (absolute path): Claude `bypassPermissions`, Codex/Antigravity `full-access`: `verified`. **Cursor and Pi
-   report `unavailable` (exit 2) from that CLI by design** (it passes no controls; Pi has no mode): their
+   (absolute path): Claude `bypassPermissions`, Codex/Antigravity `full-access`: `verified`. **Pi
+   reports `unavailable` (exit 2) from that CLI** (Pi has no mode): its
    pass criterion is that the create succeeded. Also confirm bare `hermes` and `cline` creates (if attempted) refuse as
    expected, never as a surprise.
 5. Hermes: do not prompt it. If it was listed before install, `paseo ls -g --json` still lists it with the same

@@ -9,10 +9,12 @@ import stat
 import subprocess
 import sys
 import time
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
+from urllib.parse import unquote
 from urllib.request import urlopen
 
 import ade_claims
@@ -374,8 +376,59 @@ def fresh(beacon, host, config, now):
     return valid and beacon.get("host") == host
 
 
+def _dbus_address_socket_exists(address: str) -> bool:
+    for entry in address.split(";"):
+        entry = entry.strip()
+        if not entry.startswith("unix:"):
+            continue
+        for param in entry[len("unix:"):].split(","):
+            key, sep, value = param.partition("=")
+            if sep and key == "path" and value:
+                try:
+                    sock = Path(unquote(value))
+                    if sock.is_absolute() and sock.is_socket():
+                        return True
+                except (OSError, ValueError):
+                    continue
+    return False
+
+
+def systemd_user_env(
+    env: Mapping[str, str] | None = None,
+    *,
+    uid: int | None = None,
+    run_user_dir: str | Path = "/run/user",
+) -> dict[str, str]:
+    """Build an env dict for `systemctl --user`, repairing only missing or broken values."""
+    out = dict(os.environ if env is None else env)
+    uid = os.getuid() if uid is None else uid
+    rt = Path(run_user_dir) / str(uid)
+    xdg = out.get("XDG_RUNTIME_DIR", "")
+    xdg_repaired = False
+    try:
+        xdg_path = Path(xdg)
+        xdg_ok = bool(xdg) and xdg_path.is_absolute() and xdg_path.is_dir()
+    except (OSError, ValueError):
+        xdg_ok = False
+    if not xdg_ok:
+        out["XDG_RUNTIME_DIR"] = str(rt)
+        xdg_repaired = True
+    bus = rt / "bus"
+    try:
+        bus_ok = bus.is_socket()
+    except (OSError, ValueError):
+        bus_ok = False
+    dbus = out.get("DBUS_SESSION_BUS_ADDRESS", "")
+    if bus_ok and (xdg_repaired or not _dbus_address_socket_exists(dbus)):
+        out["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus}"
+    return out
+
+
 def systemd_properties(unit, *keys):
-    proc = run(["systemctl", "--user", "show", "--all", unit, *[f"--property={key}" for key in keys]])
+    proc = run(
+        ["systemctl", "--user", "show", "--all", unit, *[f"--property={key}" for key in keys]],
+        env=systemd_user_env(),
+    )
     return ade_sched.parse_systemd_show(proc.stdout) if proc.returncode == 0 else {}
 
 
@@ -389,12 +442,20 @@ def sampler_state(is_mac, local_fresh):
             return ("inactive" if domain_ok else "unknown"), False
         return "active", local_fresh and bool(re.search(r"(?m)^\s*last exit code = 0\s*$", result.stdout))
     timer = systemd_properties(f"{LABEL}.timer", "LoadState", "ActiveState")
-    service = systemd_properties(f"{LABEL}.service", "Result", "ExecMainCode", "ExecMainStatus",
-                                 "ExecMainExitTimestampMonotonic")
+    service = systemd_properties(
+        f"{LABEL}.service", "ActiveState", "SubState", "Result",
+        "ExecMainCode", "ExecMainStatus", "ExecMainExitTimestampMonotonic",
+    )
+    active = service.get("ActiveState", "")
+    sub = service.get("SubState", "")
+    result = service.get("Result", "")
+    status = service.get("ExecMainStatus", "")
+    failed = active == "failed" or result not in ("", "success") or status not in ("", "0")
+    in_progress = active == "activating" or sub == "start"
     last_exit = service.get("ExecMainExitTimestampMonotonic", "")
     recent = last_exit.isdecimal() and int(last_exit) > 0 and 0 <= time.monotonic() - int(last_exit) / 1e6 <= 90
-    success = recent and all(service.get(k) == v for k, v in
-                             (("Result", "success"), ("ExecMainCode", "1"), ("ExecMainStatus", "0")))
+    finished_ok = recent and result == "success" and service.get("ExecMainCode") == "1" and status == "0"
+    success = not failed and (in_progress or finished_ok)
     return timer.get("ActiveState", "unknown"), local_fresh and success
 
 
@@ -436,7 +497,7 @@ def start_sampler(repo, is_mac):
     try:
         with ade_sched.writer_lock(LABEL, None, None):
             argv = sampler_start_argv(repo, is_mac)
-            return bool(argv and run(argv).returncode == 0)
+            return bool(argv and run(argv, env=systemd_user_env()).returncode == 0)
     except ade_sched.SchedError:
         return False
 
