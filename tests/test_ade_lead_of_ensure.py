@@ -22,6 +22,7 @@ import ade_lead_of as lead_of  # noqa: E402
 import ade_send_guard as guard  # noqa: E402
 import archived_send_gate as gate  # noqa: E402
 from test_ade_lead_succession import A, B, C  # noqa: E402
+from test_ade_fleet_leads import _MockLeadStore  # noqa: E402
 
 FLAGS = ["--provider", "claude/opus-routed", "--thinking", "high", "--label", "ade.kind=judgment", "--no-wait"]
 
@@ -345,6 +346,122 @@ def test_launch_is_a_top_level_paseo_run_without_the_callers_agent_variables():
 def test_launch_refuses_a_failed_or_unusable_launch(out, rc):
     with pytest.raises(lead_of.EnsureError):
         lead_of.launch_top_level_lead("r", cwd="/c", flags=list(FLAGS), brief="B", predecessor=None, runner=_runner(out, rc))
+
+
+FAILED_WORKSPACE = "wks_ac20f57635f01f6e"
+OTHER_WORKSPACE = "wks_0000000000000001"
+CREATE_ERROR = {"error": {"code": "AGENT_CREATE_FAILED", "message": "Provider 'hermes' is disabled"}}
+
+
+@pytest.mark.parametrize(
+    "agents, terminals, archive_rc, expected, steps",
+    [
+        ([{"workspaceId": OTHER_WORKSPACE}], [], 0, "empty workspace archived", 4),
+        ([{"workspaceId": FAILED_WORKSPACE}], [], 0, "membership is nonempty", 2),
+        ([{"id": A}], [], 0, "membership is nonempty or unknown", 2),
+        ([], [{"id": "terminal-1"}], 0, "terminals are present", 3),
+        ([], [], 1, "archive failed (rc 1)", 4),
+    ],
+)
+def test_failed_agent_create_only_archives_its_empty_workspace(agents, terminals, archive_rc, expected, steps):
+    calls = []
+
+    def run(argv, **kwargs):
+        assert argv[:3] == ["paseo", "--host", "srv_VPS"]
+        assert "--force" not in argv and "PASEO_WORKSPACE_ID" not in kwargs["env"]
+        calls.append(argv[3:])
+        if argv[3] == "run":
+            stderr = f"Created workspace {FAILED_WORKSPACE} - repo\nTip: use --workspace\n{json.dumps(CREATE_ERROR, indent=2)}\n"
+            return subprocess.CompletedProcess(argv, 1, "", stderr)
+        if argv[3] == "ls":
+            return subprocess.CompletedProcess(argv, 0, json.dumps(agents), "")
+        if argv[3] == "terminal":
+            return subprocess.CompletedProcess(argv, 0, json.dumps(terminals), "")
+        return subprocess.CompletedProcess(argv, archive_rc, "{}", "")
+
+    with pytest.raises(lead_of.LeadAgentCreateFailed, match=re.escape(expected)):
+        lead_of.launch_top_level_lead("r", cwd="/c", flags=list(FLAGS), brief="B", predecessor=None,
+                                     runner=run, remote_host="srv_VPS", env={"PASEO_WORKSPACE_ID": OTHER_WORKSPACE})
+    assert len(calls) == steps
+    expected_cleanup = [["ls", "-ag", "--json"], ["terminal", "ls", "--workspace", FAILED_WORKSPACE, "--json"],
+                        ["workspace", "archive", FAILED_WORKSPACE, "--json"]]
+    assert calls[1:] == expected_cleanup[:steps - 1]
+
+
+@pytest.mark.parametrize("code", ["AGENT_CREATE_FAILED", "OTHER_ERROR"])
+def test_launch_failure_without_a_creation_receipt_does_not_use_an_existing_workspace(code):
+    calls = []
+
+    def run(argv, **_):
+        calls.append(argv)
+        error = {"error": {"code": code, "message": "could not launch"}}
+        return subprocess.CompletedProcess(argv, 1, json.dumps(error), f"Using workspace {OTHER_WORKSPACE}\n")
+
+    with pytest.raises(lead_of.EnsureError) as failed:
+        lead_of.launch_top_level_lead("r", cwd="/c", flags=list(FLAGS), brief="B", predecessor=None, runner=run)
+    assert isinstance(failed.value, lead_of.LeadAgentCreateFailed) == (code == "AGENT_CREATE_FAILED")
+    assert len(calls) == 1
+
+
+def _ensure_with_fleet(world, store, **kwargs):
+    px = Paseo({})
+    return lead_of.ensure_repo_lead(
+        "secretspec-all", inspect=px.inspect, list_agents=px.list_agents,
+        cwd=str(world["checkout"]), state_dir=world["state"], repo_leads_dir=world["rdir"],
+        home=world["home"], ws_state_dir=world["ws"], env=world["env"], fleet_lead_client=store,
+        fleet_inspect_owner=lambda _: "absent", fleet_host_selector=lambda *_: ("vps-hub", "srv_VPS"),
+        fleet_now_ms=lambda: 1_798_342_300_000, fleet_activate=lambda *_, **__: None, **kwargs,
+    )
+
+
+def test_disabled_builtin_hermes_blocks_fleet_ensure_before_reservation(world, monkeypatch):
+    store = _MockLeadStore()
+    calls = []
+
+    def run(argv, **_):
+        calls.append(argv)
+        rows = [{"provider": "hermes", "enabled": "Disabled", "status": "unavailable"},
+                {"provider": "hermes-paseo", "enabled": "Enabled", "status": "available"}]
+        return subprocess.CompletedProcess(argv, 0, json.dumps(rows), "")
+
+    monkeypatch.setattr(lead_of.subprocess, "run", run)
+    with pytest.raises(lead_of.EnsureError, match="provider 'hermes' is disabled or unavailable for secretspec-all"):
+        _ensure_with_fleet(world, store)
+    assert [argv[-3:] for argv in calls] == [["provider", "ls", "--json"]]
+    assert store.seq == 0
+
+
+@pytest.mark.parametrize("failure", ["create", "superseded", "uncertain"])
+def test_failed_create_releases_only_its_fleet_reservation(world, failure):
+    store = _MockLeadStore()
+    repo = "secretspec-all"
+    predecessor = {"host": "vps-hub", "server_id": "srv_VPS", "agent_id": A}
+    store.cas_lead(repo, 0, {"repo": repo, "state": "active", "epoch": 1, "owner": predecessor})
+
+    def launch(*_, **__):
+        seq, reservation, _ = store.get_lead(repo)
+        assert reservation["state"] == "creating"
+        if failure == "superseded":
+            successor = {**reservation, "epoch": 3, "candidate": {**reservation["candidate"], "attempt_id": "other"}}
+            store.cas_lead(repo, seq, successor)
+        if failure == "uncertain":
+            raise lead_of.EnsureError("paseo run did not finish")
+        raise lead_of.LeadAgentCreateFailed("AGENT_CREATE_FAILED")
+
+    with pytest.raises(lead_of.EnsureError):
+        _ensure_with_fleet(world, store, launch=launch)
+
+    _, reservation, _ = store.get_lead(repo)
+    assert reservation["predecessor"] == predecessor
+    if failure == "create":
+        assert reservation["epoch"] == 2
+        out = _ensure_with_fleet(world, store, launch=lambda *_, **__: B)
+        assert out["status"] == "opened" and out["epoch"] == 3 and out["lead"] == B
+    else:
+        assert reservation["candidate"]["fence_deadline_ms"] > 1_798_342_300_000
+        assert reservation["epoch"] == (3 if failure == "superseded" else 2)
+        out = _ensure_with_fleet(world, store, launch=lambda *_, **__: pytest.fail("launched through active fence"))
+        assert out["status"] == "in_progress"
 
 
 def test_the_launcher_itself_sends_nothing_after_the_run():
@@ -1221,9 +1338,10 @@ def test_registered_repo_uses_profile_and_model_override(tmp_path):
         lead_of.check_hermes_host("Hermes-Pilot", "mac", env=env, root=root, home=home)
 
 
-def test_shipped_pilot_inherits_lead_model(tmp_path):
-    flags = lead_of.plan_lead_launch("djbclark-ade", cwd="/c", lead_hint=A, env={"HOME": str(tmp_path)})
-    assert flags[:2] == ["--provider", "hermes-djbclark-ade/anthropic:claude-opus-5-5"]
+@pytest.mark.parametrize("repo", ["djbclark-ade", "paseo", "site-djbclark"])
+def test_shipped_profile_inherits_lead_model(tmp_path, repo):
+    flags = lead_of.plan_lead_launch(repo, cwd="/c", lead_hint=A, env={"HOME": str(tmp_path)})
+    assert flags[:2] == ["--provider", f"hermes-{repo}/anthropic:claude-opus-5-5"]
     assert "--mode" not in flags
 
 
