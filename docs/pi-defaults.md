@@ -14,10 +14,9 @@ starts with kind `code`. `/ade-task research` establishes an explicit next task;
 other kinds are `code`, `bulk`, `mechanical`, `judgment` and `frontier`. A kind
 without a qualified Pi route stops visibly instead of borrowing a weaker tier.
 
-A2. `/ade-task code --native-tools` excludes vendor-CLI bridges. Cursor runs its
-own inner tool loop, so it is unsuitable for work requiring Pi's direct tool
-hooks. The command requires an idle session with no queued messages and sends
-no model request. Ordinary follow-ups, steering messages, tool continuations
+A2. `/ade-task code --native-tools` remains accepted. All automatic Pi routes
+now use direct Pi tools. The command requires an idle session with no queued
+messages and sends no model request. Ordinary follow-ups, steering messages, tool continuations
 and retries are not task boundaries.
 
 A3. Selecting a physical model pins it: automatic defaults do not change it.
@@ -52,14 +51,11 @@ not a fixed preference for Z.ai or whichever provider has the largest percentage
 
 | Qualified Pi path | Uses | Effort |
 | --- | --- | --- |
-| Retained Cursor CLI, Composer 2.5 (Pi fallback; top-level routing prefers native `cursor` ACP) | Code, research, bulk, mechanical when its inner tools are suitable (and fallback when native `cursor` is unavailable) | Provider-managed |
 | Z.ai Coding Plan, GLM 5.3 Flash | Direct Pi research, bulk, mechanical | High for substantive work; low for mechanical |
 | Anthropic API (Claude Max monthly credits, `anthropic`) | Direct Pi `api-only` (first), judgment (Opus 5.5), code (Sonnet 5.5), bulk (Haiku 5.5); no frontier | High for api-only/judgment/code; low for bulk |
 
 B2. These are conservative fitness priors plus the recorded basic service
-checks, not a comparative runtime benchmark. Cursor describes Composer 2.5's
-improvements to sustained work and instruction following in its
-[release report](https://cursor.com/blog/composer-2-5). Z.ai documents that Flash
+checks. Z.ai documents that Flash
 receives three times GLM 5.3's Coding Plan quota and supports higher reasoning
 effort in its [model documentation](https://docs.z.ai/guides/vlm/glm-5.3-flash).
 [Artificial Analysis's measured comparison](https://artificialanalysis.ai/models/comparisons/glm-5-3-flash-vs-minimax-m3)
@@ -68,13 +64,13 @@ merely because the latter also passed a smoke. None of these sources tests this
 exact Pi/Paseo integration, and public token prices are not subscription costs.
 
 B3. Frontier keeps the stronger, separately metered vendor routes
-and existing gates (no `frontier` row on Pi pools). No judgment qualification is inferred for Cursor or Z.ai;
+and existing gates (no `frontier` row on Pi pools). No judgment qualification is inferred for Z.ai;
 `anthropic` (`agent = "pi"`, accepted 2026-12-19) carries `judgment_tier = true` (Opus 5.5 at high, rank 2,
 drawing the Claude Max monthly API credit grant reported by `aiuse` as `omp`/`claude`).
-Go awaits account scoping. Antigravity is off Pi (operator 2026-11-21): it routes only through Paseo's native `antigravity` provider, `accepted = false`, no `antigravity/*` model in any Pi pool ([pi-services.md](pi-services.md)). Pi Grok (`xai-oauth/*`) is likewise excluded from routing (`PI_EXCLUDED_NAMESPACES`, 2026-12-21): xAI subscription work goes to Paseo's native `grok` ACP provider, and `pi-grok` is queued for retirement. Cursor (`cursor`, `cursor-auto`) prefers Paseo's native `cursor` ACP provider in `route_agent.py` and falls back to `pi/cursor/*` with a dispatch warning only when native `cursor` is unavailable (the retained Pi bridge stays accepted for fallback and existing `ade/auto` sessions until retired). OpenAI API (`openai/*`, pay-as-you-go with exhausted monthly credits as of 2026-12-19, unaccepted) and Anthropic API
+Go awaits account scoping. Antigravity is off Pi (operator 2026-11-21): it routes only through Paseo's native `antigravity` provider, `accepted = false`, no `antigravity/*` model in any Pi pool ([pi-services.md](pi-services.md)). Cursor CLI and its Pi bridge are retired. Grok and `pi/xai-oauth/*` are excluded from automatic selection. See [Pi services](pi-services.md#cursor-retirement-and-manual-grok). OpenAI API (`openai/*`, pay-as-you-go with exhausted monthly credits as of 2026-12-19, unaccepted) and Anthropic API
 billing blocks remain separate from
 Codex and Claude subscriptions. SIPB is parked. Disabled/reserved pools and
-archived TUIs are never automatic fallbacks. Hermes's chain is unchanged.
+archived TUIs are never automatic fallbacks.
 
 B4. **Per-pool and per-role operator acceptance (2026-11-09; per-role grants 2026-11-30, #1102).** Automatic routing (`ade/auto`,
 `bin/pi-default`, `bin/route_agent.py route`/`plan`) refuses any Pi `[[service]]` whose row in
@@ -83,14 +79,14 @@ model pins are unchanged. The operator flips `accepted = true` (or grants a spec
 after continuation, quota freshness, identity and failure-handling acceptance
 for that pool. `config/pi-pool-acceptance.toml` also supports `[roles.<role>]` with `allowed_pools = [...]` and `open_weights_only = true` (enforced against `route_agent.OPEN_WEIGHTS_POOLS`; a role named in `accepted_for_roles` without a `[roles.<role>]` row fails closed): when `--role <role>` is supplied (or `ade.role` matches during `ade-self-session` quota-scarce rerouting), automatic routing is restricted strictly to `allowed_pools` (for example, `techno-euphora-lead` is scoped to `["go", "clinepass"]` and never auto-reroutes to closed weights without an explicit operator `--provider` / `--allow-scarce-pool` override). Under the 2026-11-30 operator ruling (`/steps 2/4`), pools listed in an active role's `allowed_pools` that carry a `judgment` profile in `config/ade.toml` (`go` r38, `clinepass` r40) may also serve `kind == "judgment"` for that role without granting global `judgment_tier` or opening `frontier`. `bin/ade-pi-pools check` exits 0 when every routing Pi service is globally
 accepted, and exits 2 with the blocking names otherwise; `ls` lists checklist
-rows and any per-role grants (`(roles: ...)`). Cursor and Z.ai are globally accepted as of the
+rows and any per-role grants (`(roles: ...)`). Z.ai is globally accepted as of the
 2026-11-08 live path (D3–D5), and Anthropic API (`anthropic`, Claude Max monthly API credits) is globally
 accepted as of 2026-12-19 (operator ruling, [pi-services.md](pi-services.md)); `go` and `clinepass` stay `accepted = false` globally (`accepted_for_roles = ["techno-euphora-lead"]` only). **`bin/route_agent.py route`, `plan` and `adjust` apply the same gate since 2026-11-22**: an unaccepted Pi service is no candidate there either, and an unreadable acceptance file leaves every Pi service unaccepted (fail closed; [model-routing.md](model-routing.md) B8b).
 
 B4a. **Doctor advisory (2026-11-10).** `ade-install doctor` / `just install-doctor`
 observes the same acceptance file: it `warn`s naming every still-UNACCEPTED
-pool and exits 0 for that check (advisory, not a hard fail). Accepted Cursor
-and Z.ai stay quiet in the warn detail. Doctor never writes `accepted=true`;
+pool and exits 0 for that advisory check. The warning omits accepted
+and retired pools. Doctor never writes `accepted=true`;
 only the operator edits the file. See `docs/install-catalog.md`.
 
 ## C. Failure and recovery
@@ -202,13 +198,12 @@ result for other providers. No additional pool or automatic route was enabled.
 
 Under the 2026-11-08 Pi-only third-party TUI ruling, everything except `claude`, `codex`, `antigravity` (Paseo's native `antigravity` provider), and `hermes` is reached through `pi`. Run `pi --list-models` for the live catalog.
 
-> **Read-only invocation trap (`--no-extensions`):** Several providers (`clinepass`, `clinepass-t-e`, `ade/auto`, `xai-oauth`, `cursor`, `opencode-go-*`) are registered by **Pi extensions**. Passing `--no-extensions` removes those providers and makes Pi answer `Unknown provider "clinepass"`, which looks like a missing credential. For read-only/headless one-shot calls use `--print --no-tools --no-session --no-mcp --no-skills` — **never** `--no-extensions` when targeting an extension-registered provider.
+> **Read-only invocation trap (`--no-extensions`):** Several providers (`clinepass`, `clinepass-t-e`, `ade/auto`, `opencode-go-*`) are registered by **Pi extensions**. Passing `--no-extensions` removes those providers and makes Pi answer `Unknown provider "clinepass"`, which looks like a missing credential. For read-only/headless one-shot calls use `--print --no-tools --no-session --no-mcp --no-skills` — **never** `--no-extensions` when targeting an extension-registered provider.
 
 | Former TUI / vendor | Under Pi as (`provider/model`) | Extensions required? | Billing | Notes |
 | --- | --- | --- | --- | --- |
-| `grok` (xAI) | Native Paseo `grok` ACP provider (NOT Pi `xai-oauth/*`, e.g. legacy `xai-oauth/grok-4.7`) | N/A (native ACP; `xai-oauth` excluded) | Subscription (SuperGrok / X Premium+) | `pi/xai-oauth/*` (`pi-grok`) is excluded from routing (`PI_EXCLUDED_NAMESPACES`, 2026-12-21) and queued for retirement; xAI subscription work uses Paseo's native `grok` ACP provider (`grok agent stdio`). |
+| `grok` (xAI) | Native Paseo `grok` ACP provider (NOT Pi `xai-oauth/*`, e.g. legacy `xai-oauth/grok-4.7`) | N/A (native ACP; `xai-oauth` excluded) | Unified X Subscription weekly pool and shared prepaid credits | `pi/xai-oauth/*` (`pi-grok`) is excluded from routing (2026-12-21). Native Paseo `grok` is manual-only with a hold through 2026-12-29. |
 | OpenCode Go | `opencode-go/deepseek-v4.1-flash`, `opencode-go-djbclark/...`, `opencode-go-dclark/...`, `opencode-go-t-e/...` | Yes (account-scoped extensions) | Subscription (Go Plus monthly pool per account) | `-djbclark` / `-dclark` / `-t-e` target the respective OpenCode Go accounts; auto-routable only for `ade.role=techno-euphora-lead` (`[pools.go] accepted_for_roles`), off for all other roles unless explicitly requested. |
-| Cursor | Native Paseo `cursor` ACP (`cursor/composer-2.5`, `cursor/default`); Pi fallback `cursor/composer-2.5` / `cursor/auto` | Fallback only (`cursor` CLI bridge extension) | Subscription (Cursor `third_party` / `auto` pools) | Top-level routing prefers native `cursor` ACP when available (2026-12-21) and falls back to `pi/cursor/*` with a dispatch warning when unavailable; retained in Pi (`accepted = true`) for fallback and `ade/auto` until retired (`--native-tools` excludes it). |
 | Cline / ClinePass | `clinepass/cline-pass/deepseek-v4.1-flash`, `clinepass-t-e/cline-pass/deepseek-v4.1-flash-1017`, `.../glm-5.3` | **Yes** (`--no-extensions` removes `clinepass`!) | Subscription (ClinePass bundle) | `clinepass` vs `clinepass-t-e` target the primary vs `techno-euphora` accounts; auto-routable only for `ade.role=techno-euphora-lead` (`[pools.clinepass] accepted_for_roles`), off for all other roles unless explicitly requested. |
 | Z.ai | `zai/glm-5.3-flash` (also `glm-5.2`, `glm-5-turbo`) | Built-in / standard Pi | Subscription (Z.ai Coding Plan) | Globally accepted for `ade/auto` (`mechanical`, `bulk`, `research`; no `code` since 2026-11-21). |
 | Anthropic API | `anthropic/claude-opus-5-5`, `anthropic/claude-sonnet-5-5`, `anthropic/claude-haiku-5-5` | Built-in / standard Pi | Expiring grant (Claude Max monthly API credits, `aiuse` `omp`/`claude`) | Globally accepted 2026-12-19 (`api-only`, `judgment`, `code`, `bulk`; no `frontier`); replaces retired `omp` row. |

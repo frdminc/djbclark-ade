@@ -259,7 +259,7 @@ def setup(tmp_path):
     cwd = tmp_path / 'work tree'
     cwd.mkdir()
     env = {'PASEO_AGENT_ID': PRED, 'PASEO_AGENT_CWD': str(cwd), 'PASEO_WORKSPACE_ID': WS,
-           'PASEO_HOME': str(tmp_path / 'daemon home')}
+           'PASEO_HOME': str(tmp_path / 'daemon home'), 'PATH': os.environ['PATH']}
     native = Native(cwd)
     def planner(provider, catalog, **kwargs):
         assert provider == 'claude'
@@ -4457,7 +4457,7 @@ def test_non_restrictive_requested_mode_refused_uniformly_on_cross_provider_hand
 @pytest.mark.parametrize('target', ['pi/test-model', 'cursor/composer-2.5', 'hermes/hermes-4'])
 def test_modeless_and_unsupported_target_providers_refused(setup, target):
     service, native, checkpoint = _cross_setup(setup)
-    with pytest.raises(ss.SessionError, match='supported unattended'):
+    with pytest.raises(ss.SessionError, match='supported unattended|retired provider'):
         service.handoff(checkpoint, quiesced=True, requested_provider=target)
     assert native.created == 0
 
@@ -7584,3 +7584,52 @@ def test_hermes_successor_options_wraps_transport_errors(setup, monkeypatch, err
     monkeypatch.setattr(client, 'PaseoClient', unavailable)
     with pytest.raises(ss.SessionError, match='^Hermes successor provider options unavailable$'):
         service.hermes_successor_options(SUCC, PILOT_PROVIDER)
+
+
+@pytest.mark.parametrize(("labels", "expected"), [
+    ({"ade.box": "LEAD", "ade.repo": "demo"}, "LEAD Queue reliability"),
+    ({"ade.box": "LEAD", "ade.lead": PRED}, "Queue reliability"),
+    ({"ade.box": "LEAD", "ade.role": "watcher"}, "Queue reliability"),
+    ({"ade.box": "OTHER"}, "Queue reliability"),
+])
+def test_handoff_tab_prefix_follows_structured_role(setup, labels, expected):
+    service, native, checkpoint = setup
+    native.rows[PRED].update(Name="Queue reliability", Labels=labels)
+    record = service.handoff(checkpoint, quiesced=True)
+    assert record["identity"]["title"] == expected
+    assert "--title=" + expected in run_call(native)
+
+
+def test_handoff_prefixes_legacy_recorded_repo_lead(setup):
+    service, native, checkpoint = setup
+    lead_of = ss._load_sibling("ade_lead_of")
+    lead_of.write_repo_lead("demo", PRED, source="manual", state_dir=service.state, home=service.home)
+    native.rows[PRED].update(Name="lead Queue reliability", Labels={"ade.repo": "demo"})
+    record = service.handoff(checkpoint, quiesced=True)
+    assert record["identity"]["title"] == "LEAD Queue reliability"
+
+
+def test_prefixed_handoff_marks_legacy_title_and_restores_it_on_rollback(setup):
+    service, native, checkpoint = setup
+    native.rows[PRED].update(Name="Queue reliability", Labels={"ade.box": "LEAD", "ade.repo": "demo"})
+    record = service.handoff(checkpoint, quiesced=True)
+    assert record["identity"]["title"] == "LEAD Queue reliability"
+    assert native.rows[PRED]["Name"] == "HANDING OFF Queue reliability"
+    assert f"ade.handed_off_to={SUCC}" in native.updates[-1]
+    service.mark_predecessor_handing_off(record, Path(record["record"]))
+    assert record["pre_archive_rename"]["original_name"] == "Queue reliability"
+    service.restore_predecessor_from_handing_off(record)
+    assert native.rows[PRED]["Name"] == "Queue reliability"
+
+
+@pytest.mark.parametrize(("title", "expected"), [
+    ("LEAD Queue", "Queue"),
+    ("LEAD demo", None),
+    ("LEAD demo (topic)", None),
+    ("LEAD MAIN demo", None),
+    ("LEAD reviewer", None),
+    ("LEAD -", None),
+])
+def test_prefixed_window_advice_keeps_one_word_topics(title, expected):
+    identity = {"title": title, "lead_tab_prefix": True, "labels": {"ade.role": "reviewer"}}
+    assert ss.advise_window_middle({"identity": identity}, repo="demo") == expected

@@ -18,8 +18,8 @@ second one; missing figures and unverified access mean "excluded from unlimited 
 | Tests | `tests/test_firecrawl_unlimited.py` | fake upstreams that must stay untouched, egress deny, counters, the MCP tool |
 
 The npm `firecrawl-mcp` is not forked and has no provider filter (checked 2026-12-04). The ADE tool is separate from it
-and coexists. Wiring it into an agent client, and any Hyades direct-gate rejection of selector-bearing requests, belong to
-the site role and are not part of this release.
+and coexists. Agent-client wiring and any direct-gate rejection of selector-bearing requests belong to the site role.
+The 2026-12-26 retirement ruling moves Firecrawl and SearXNG to `bigmac` Kiri/Docker.
 
 ## The selector
 
@@ -89,4 +89,4 @@ loopback `FIRECRAWL_API_URL` and a per-process key. The tool refuses a non-loopb
 2. The corpus is one FTS5 file named by an environment variable; the schema above is the interface. Replace it by changing
    `Corpus` only.
 3. Counters are in memory only.
-4. Not done: a Hyades gate reject rule, site-role wiring, a real corpus, `local-snapshot` lookups, a corpus indexer.
+4. Not done: a direct-gate reject rule, site-role wiring, a real corpus, `local-snapshot` lookups, a corpus indexer.

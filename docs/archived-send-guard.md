@@ -285,7 +285,11 @@ decision. The Claude Bash and MCP backstop continues to block redirects into
 old addresses. Its reason identifies the verified successor and route for an
 explicit retry.
 
-CLI: `python3 bin/ade_send_guard.py TARGET` prints the decision as JSON and exits 4 for `refuse`, 3 for `redirect` (send to the printed `target`, never to the one you asked for: `guard X && paseo send X` stops), 0 for `pass`.
+### Verified host and `serverId` reporting (#1496)
+
+Whenever `bin/ade_send_guard.py` resolves a target (or verified redirect successor) on a daemon—local, explicit `--server`, verified `--host`, cross-host fleet/transfer redirect, or registered-host lookup—`Decision` populates additive `host` (validated short lowercase host label, rejecting control characters, whitespace, and unresolved placeholders such as `local`/`localhost`) and `server_id` fields from verified daemon, fleet-directory, or fleet-config sources. Unknown or unverified targets omit both fields (fail-safe; never inferred from untrusted text). `send_registered()` (`bin/ade-send-registered`) likewise includes `host` alongside `server_id` in its JSON receipt whenever a host label is resolved, and remote-host refusals name the resolved host and `server_id` in their reason.
+
+CLI: `python3 bin/ade_send_guard.py TARGET` prints the decision as JSON (including `host` and `server_id` when verified) and exits 4 for `refuse`, 3 for `redirect` (send to the printed `target`, never to the one you asked for: `guard X && paseo send X` stops), 0 for `pass`.
 
 ## Who calls it
 
@@ -319,9 +323,9 @@ CLI: `python3 bin/ade_send_guard.py TARGET` prints the decision as JSON and exit
    and the helper parses `paseo [global opts] [agent [global opts]] send [opts] TARGET` with the hook's own parser
    (`archived_send_gate.locate_send`, imported, not copied; global options `--json`, `-o/--format X`, `-qo X`, `-q`, `--no-headers`,
    `--no-color` may stand before `agent`, after it and after `send`; `--home` is not judged, while `--host` is judged fail-closed
-   against the target daemon). Then: `pass` execs the real paseo with the argv as
+   against the target daemon). Then: `pass` prints `ade-paseo-guard: target X found on <host> (<server_id>)` (or `<host>` / `<server_id>` alone when only one is verified, and nothing when the target is unknown/unverified) on stderr—leaving stdout untouched so `paseo send --json` `queued` receipts stay valid JSON and never ambiguous—and execs the real paseo with the argv as
    given; `redirect` rewrites only the target word to the successor (the shim owns the argv, so unlike the hook it can), prints
-   `ade-paseo-guard: X was replaced by Y; sending to Y` and execs; `refuse` prints the reason and what only the operator can do (`ADE_ALLOW_ARCHIVED_SEND`, `ADE_ALLOW_REPLACED_SEND`; an own archived worker needs neither) and exits 4
+   `ade-paseo-guard: X was replaced by Y; sending to Y on <host> (<server_id>)` (including the resolved destination host/serverId when verified) and execs; `refuse` prints the reason and what only the operator can do (`ADE_ALLOW_ARCHIVED_SEND`, `ADE_ALLOW_REPLACED_SEND`; an own archived worker needs neither) and exits 4
    without sending (also a redirect that would be a send to the caller itself, `PASEO_AGENT_ID`: a successor's goodbye to its predecessor
    would queue a turn to itself). A pass-through is `os.execv`, so exit codes, signals and stdio are the real paseo's. The probe
    `paseo agent inspect` is made with the real paseo's absolute path, so it never re-enters the shim. **Fails open**: no python3,
@@ -460,7 +464,9 @@ error; `4` refused / blocked (replaced/handed-off, cyclic ledger, archived succe
 Tests: `tests/test_archived_send_guard.py` (decision table, parser, hook end to end against a fake `paseo`),
 `tests/test_ade_paseo_guard.py` (the shim and helper end to end, including a Python `subprocess.run(["paseo", "send", ...])`
 with the shim directory first on PATH, the `BASH_ENV` case (kept on purpose, with the documented result), two shim copies on one PATH,
-the re-entry cap, option placement, the recursion probe, fail-open and both overrides), and `tests/test_ade_revive.py`
+the re-entry cap, option placement, the recursion probe, fail-open and both overrides), `tests/test_ade_send_guard_host_report.py`
+(verified host/`server_id` reporting across local, `--server`, `--host`, fleet/transfer redirects, `guard_registered`/`send_registered`,
+and `ade-paseo-guard` `queued` sends), and `tests/test_ade_revive.py`
 (`bin/ade-revive` end to end with explicit `--paseo` / `ADE_REVIVE_PASEO` injection: UUID validation, idempotent `already_live`,
 replaced/handed-off/acknowledged/archived-successor/cyclic/enrolled refusals even with `--allow-any` and env overrides,
 owner-proven and operator-authorized revives, audit logging without message text, `--dry-run`, live-proof polling, timeout,

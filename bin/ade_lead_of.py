@@ -2202,6 +2202,80 @@ def standby_lead_brief(repo: str, cwd: str, attempt_id: str) -> str:
     )
 
 
+class LeadAgentCreateFailed(EnsureError):
+    """Paseo returned the explicit AGENT_CREATE_FAILED code."""
+
+    def __init__(self, message: str, *, agent_absent_verified: bool = False) -> None:
+        super().__init__(message)
+        self.agent_absent_verified = agent_absent_verified
+
+
+def _paseo_json_list(
+    argv: list[str], env: Mapping[str, str], runner: Callable[..., Any],
+) -> list[dict[str, Any]]:
+    proc = runner(argv, env=env, capture_output=True, text=True, timeout=30, check=False)
+    if proc.returncode != 0:
+        raise ValueError(f"{' '.join(argv[1:-1])} exited {proc.returncode}")
+    rows = json.loads(proc.stdout)
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise ValueError("unexpected Paseo list response")
+    return rows
+
+
+def _check_lead_provider(
+    repo: str, provider: str | None, paseo: str, env: Mapping[str, str], remote_host: str | None = None,
+) -> None:
+    if remote_host and not SERVER_ID_RE.fullmatch(remote_host):
+        raise EnsureError(f"invalid remote_host selector: {remote_host!r}")
+    if not isinstance(provider, str) or not provider:
+        raise EnsureError(f"missing Paseo provider for {repo}; no lead opened")
+    argv = [paseo, *(["--host", remote_host] if remote_host else []), "provider", "ls", "--json"]
+    try:
+        rows = _paseo_json_list(argv, _launch_env(env), runner=subprocess.run)
+    except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
+        raise EnsureError(f"cannot verify Paseo provider {provider!r} for {repo} ({exc}); no lead opened") from None
+    row = next((row for row in rows if row.get("provider") == provider), None)
+    if row is None or row.get("enabled") != "Enabled" or row.get("status") != "available":
+        why = "missing" if row is None else "disabled or unavailable"
+        raise EnsureError(
+            f"Paseo provider {provider!r} is {why} for {repo}; configure an enabled named lead profile "
+            "on the target host; no lead opened"
+        )
+
+
+def _archive_failed_lead_workspace(
+    prefix: list[str], workspace_id: str, env: Mapping[str, str], runner: Callable[..., Any],
+    creating_attempt: str | None,
+) -> tuple[bool, str]:
+    """Return whether agent absence was verified, independently of workspace archive success."""
+    try:
+        agents = _paseo_json_list([*prefix, "ls", "-ag", "--json"], env, runner)
+    except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
+        return False, f"workspace retained (agent list could not be verified: {exc})"
+    for row in agents:
+        workspace = row.get("workspaceId")
+        if not isinstance(workspace, str) or not workspace or workspace == workspace_id:
+            return False, "workspace retained (agent membership is nonempty or unknown)"
+        if creating_attempt:
+            labels = row.get("labels")
+            if not isinstance(labels, dict) or labels.get("ade.creating_attempt") == creating_attempt:
+                return False, "workspace retained (creation attempt has an agent or labels are unknown)"
+
+    try:
+        terminals = _paseo_json_list([*prefix, "terminal", "ls", "--workspace", workspace_id, "--json"], env, runner)
+        if terminals:
+            return True, "workspace retained (terminals are present)"
+        proc = runner([*prefix, "workspace", "archive", workspace_id, "--json"], env=env,
+                      capture_output=True, text=True, timeout=30, check=False)
+        if proc.returncode == 0:
+            return True, "empty workspace archived"
+        detail = (proc.stderr or proc.stdout or "").strip()[:160]
+        result = f"workspace archive failed (rc {proc.returncode})"
+        return True, f"{result}: {detail}" if detail else result
+    except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
+        return True, f"workspace cleanup could not be verified ({type(exc).__name__})"
+
+
 def launch_top_level_lead(
     repo: str,
     *,
@@ -2223,7 +2297,7 @@ def launch_top_level_lead(
             raise EnsureError(f"invalid remote_host selector: {remote_host!r}")
         host_prefix = ["--host", remote_host]
     argv = [paseo, *host_prefix, "run", "--new-workspace", "local", "--cwd", cwd, *flags,
-            "--label", f"ade.repo={repo}", "--label", "ade.box=LEAD", "--title", f"lead {repo}"]
+            "--label", f"ade.repo={repo}", "--label", "ade.box=LEAD", "--title", ws_names.lead_tab_name(repo=repo)]
     if headless:
         argv += ["--label", "ade.lead_mode=headless"]
     if creating_attempt:
@@ -2236,6 +2310,28 @@ def launch_top_level_lead(
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise EnsureError(f"paseo run did not finish ({type(exc).__name__}); check `paseo ls -g --json` before retrying") from None
     if proc.returncode != 0:
+        # JSON errors follow the workspace creation receipt on stderr. Older
+        # versions may put the JSON envelope on stdout instead.
+        for output in (proc.stderr, proc.stdout):
+            start = re.search(r"^\{", output or "", re.MULTILINE)
+            if start is None:
+                continue
+            try:
+                payload, _ = json.JSONDecoder().raw_decode(output, start.start())
+            except ValueError:
+                continue
+            error = payload.get("error") if isinstance(payload, dict) else None
+            if not isinstance(error, dict) or error.get("code") != "AGENT_CREATE_FAILED":
+                continue
+            message = f"paseo run failed (rc {proc.returncode}): AGENT_CREATE_FAILED: {str(error.get('message'))[:300]}"
+            ids = re.findall(r"^Created workspace (wks_[0-9a-f]{16}) - ", proc.stderr or "", re.MULTILINE)
+            agent_absent_verified = False
+            if len(ids) == 1:
+                agent_absent_verified, result = _archive_failed_lead_workspace(
+                    [paseo, *host_prefix], ids[0], _launch_env(env), runner, creating_attempt,
+                )
+                message += f"; {ids[0]}: {result}"
+            raise LeadAgentCreateFailed(message, agent_absent_verified=agent_absent_verified)
         raise EnsureError(f"paseo run failed (rc {proc.returncode}): {(proc.stdout or proc.stderr or '').strip()[:300]}")
     try:
         agent_id = json.loads(proc.stdout)["agentId"]
@@ -2803,6 +2899,8 @@ def ensure_repo_lead(
                     _check_hermes_target(t_host if is_remote else local_host, allowed)
                     if not is_remote:  # record the same OS hostname used to authorize the local launch
                         t_host = local_host
+                    if launch is _REAL_LAUNCH and not dry_run:
+                        _check_lead_provider(clean, provider, paseo, e, t_srv if is_remote else None)
             except EnsureError:
                 # A live predecessor still covers an expired transfer even when this caller cannot launch.
                 # When launch is allowed, begin_lead_create retains the fenced rollback to that predecessor.
@@ -2855,21 +2953,20 @@ def ensure_repo_lead(
             out: dict[str, Any] = {"repo": clean, "predecessor": dead_id, "predecessor_state": state, "cwd": where, "flags": flags}
             standby = standby_lead_brief(clean, where, attempt_id)
             remote_sel = t_srv if is_remote else None
+            launch_opts = {}
             if launch is launch_top_level_lead:
-                new_id = launch_top_level_lead(
-                    clean,
-                    cwd=where,
-                    flags=flags,
-                    brief=standby,
-                    predecessor=dead_id,
-                    paseo=paseo,
-                    env=e,
-                    remote_host=remote_sel,
-                    creating_attempt=attempt_id,
-                    headless=True,
-                )
-            else:
-                new_id = launch(clean, cwd=where, flags=flags, brief=standby, predecessor=dead_id, paseo=paseo, env=e)
+                launch_opts.update(remote_host=remote_sel, creating_attempt=attempt_id, headless=True)
+            try:
+                new_id = launch(clean, cwd=where, flags=flags, brief=standby, predecessor=dead_id, paseo=paseo, env=e,
+                                **launch_opts)
+            except LeadAgentCreateFailed as exc:
+                if not exc.agent_absent_verified:
+                    raise EnsureError(f"{exc}; fleet creation reservation kept because agent absence could not be verified") from exc
+                try:
+                    fleads.release_lead_create(fclient, clean, begin_res)
+                except fleads.FleetLeadError as release_error:
+                    raise EnsureError(f"{exc}; could not release fleet creation reservation ({release_error})") from exc
+                raise
 
             commit_res = fleads.commit_lead_create(
                 fclient,
@@ -2927,6 +3024,8 @@ def ensure_repo_lead(
         out = {"repo": clean, "predecessor": dead_id, "predecessor_state": state, "cwd": where, "flags": flags}
         if dry_run:
             return {**out, "status": "dry-run", "message": f"would open a fresh {clean} lead in {where} with: paseo run {' '.join(shlex.quote(f) for f in flags)}"}
+        if is_hermes_provider(provider) and launch is _REAL_LAUNCH:
+            _check_lead_provider(clean, provider, paseo, e)
         new_id = launch(clean, cwd=where, flags=flags, brief=brief, predecessor=dead_id, paseo=paseo, env=e)
         try:
             _write_repo_lead_unlocked(clean, new_id, source="auto-open", predecessor=dead_id if dead_id and UUID_RE.fullmatch(dead_id) else None,

@@ -222,6 +222,11 @@ any other provider id (ACP-backed such as copilot, cursor, hermes, cline, grok; 
 
 ## 5. Failure handling: kill criteria in code
 
+For divergent work or uncertain work after a remote or Antigravity session
+crash, or for an authorization denial whose action or reason is unclear, use
+[incident recovery](incident-recovery.md) before considering a retry or fallback.
+Ordinary stalls and hangs follow this section.
+
 1. **Classify the failure first**, from the exit code / JSON status and stderr, not by
    rereading the whole log at frontier effort: quota or plan → the vendor's
    sibling pool, then re-route; tooling → another vendor; the work itself →

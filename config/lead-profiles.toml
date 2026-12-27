@@ -2,3 +2,5 @@
 # model and thinking from [lead_launch] in ade.toml.
 [lead_profiles]
 djbclark-ade = {}
+paseo = {}
+site-djbclark = {}

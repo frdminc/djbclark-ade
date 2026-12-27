@@ -1,0 +1,260 @@
+#!/usr/bin/env python3
+"""Check private GitHub Actions workflows for standard GitHub-hosted runners."""
+
+import argparse
+import json
+from pathlib import Path
+import re
+import sys
+
+HOSTED = re.compile(r"(?:ubuntu|macos|windows)-[\w.-]+", re.I)
+SELECTOR = r"""\.([\w-]+)|\[\s*(?:'([^']+)'|"([^"]+)")\s*\]"""
+MATRIX = re.compile(r"\$\{\{\s*(?i:matrix)((?:" + SELECTOR + r")+?)\s*\}\}")
+VAR_DEFAULT = re.compile(
+    r"\$\{\{\s*vars(?:" + SELECTOR +
+    r""")\s*\|\|\s*(?P<quote>['"])(?P<label>[\w.-]+)(?P=quote)\s*\}\}""",
+    re.I,
+)
+WAIVER = re.compile(r"[ \t]+#\s*ade-ci-label-lint:\s*allow-hosted[ \t]+\S")
+MAX_DEPTH = 64
+MAX_NODES = 20_000
+STRING = "tag:yaml.org,2002:str"
+BOOLEAN = "tag:yaml.org,2002:bool"
+JOB_ID = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*")
+
+
+def location(mark):
+    return f"line {mark.line + 1}, column {mark.column + 1}"
+
+
+def compose(source, yaml):
+    class BoundedLoader(yaml.SafeLoader):
+        depth = 0
+        count = 0
+
+        def compose_node(self, parent, index):
+            self.depth += 1
+            self.count += 1
+            if self.depth > MAX_DEPTH or self.count > MAX_NODES:
+                raise ValueError(f"YAML structure exceeds node/depth limit at {location(self.peek_event().start_mark)}")
+            try:
+                return super().compose_node(parent, index)
+            finally:
+                self.depth -= 1
+
+    return yaml.compose(source, Loader=BoundedLoader)
+
+
+def validate_tree(root):
+    # Count visits rather than identities so repeated aliases consume the budget.
+    pending = [(root, 1)] if root is not None else []
+    count = 0
+    while pending:
+        node, depth = pending.pop()
+        count += 1
+        if depth > MAX_DEPTH or count > MAX_NODES:
+            raise ValueError(f"YAML alias expansion exceeds node/depth limit at {location(node.start_mark)}")
+        if node.id == "sequence":
+            pending.extend((child, depth + 1) for child in node.value)
+        if node.id == "mapping":
+            keys = set()
+            for key, value in node.value:
+                if key.id != "scalar" or key.tag.endswith(":merge"):
+                    raise ValueError(f"unsupported YAML mapping key at {location(key.start_mark)}")
+                if key.value in keys:
+                    raise ValueError(f"duplicate YAML mapping key at {location(key.start_mark)}")
+                keys.add(key.value)
+                pending.extend(((key, depth + 1), (value, depth + 1)))
+
+
+def entries(node):
+    return node.value if node and node.id == "mapping" else ()
+
+
+def pair(node, name):
+    return next(((key, value) for key, value in entries(node) if key.value == name), (None, None))
+
+
+def field(node, name):
+    return pair(node, name)[1]
+
+
+def items(node):
+    return node.value if node and node.id == "sequence" else ()
+
+
+def scalars(node):
+    if node is None:
+        return
+    if node.id == "sequence":
+        for child in node.value:
+            yield from scalars(child)
+    elif node.id == "scalar":
+        yield node
+
+
+def matrix_field(node, name):
+    name = name.lower()
+    return next((value for key, value in entries(node) if key.value.lower() == name), None)
+
+
+def matrix_values(node, path, budget):
+    if next(budget, None) is None:
+        raise ValueError("matrix runner lookup exceeds traversal limit")
+    if node is None:
+        return
+    if node.id == "sequence":
+        for child in items(node):
+            yield from matrix_values(child, path, budget)
+    elif path:
+        yield from matrix_values(matrix_field(node, path[0]), path[1:], budget)
+    elif node.id == "scalar":
+        yield node
+
+
+def candidates(runner, matrix, budget):
+    match = MATRIX.fullmatch(runner.value.strip())
+    if not match:
+        yield runner
+        return
+    path = tuple(next(part for part in key if part) for key in re.findall(SELECTOR, match[1]))
+    yield from matrix_values(matrix, path, budget)
+    for row in items(matrix_field(matrix, "include")):
+        yield from matrix_values(row, path, budget)
+
+
+def waived(node, lines, *, key=False):
+    if node.id == "scalar" and node.style in ("|", ">"):
+        # A block scalar can carry a comment on its header, outside its content.
+        suffix = lines[node.start_mark.line][node.start_mark.column + 1:]
+        return bool(re.match(r"[1-9+-]*" + WAIVER.pattern, suffix))
+    end = node.end_mark
+    if end.column == 0 or end.line >= len(lines):
+        return False
+    suffix = lines[end.line][end.column:]
+    if key:
+        suffix = suffix.removeprefix(":")
+    return bool(WAIVER.match(suffix))
+
+
+def lint(path, yaml):
+    source = path.read_text(encoding="utf-8")
+    lines = source.splitlines()
+    workflow = compose(source, yaml)
+    validate_tree(workflow)
+    budget = iter(range(MAX_NODES))
+    for job_key, job in entries(field(workflow, "jobs")):
+        # PyYAML resolves plain YAML 1.1 booleans such as "on" as booleans.
+        boolean_id = job_key.tag == BOOLEAN and JOB_ID.fullmatch(job_key.value)
+        if job_key.tag != STRING and not boolean_id:
+            raise ValueError(f"expected a string job key at {location(job_key.start_mark)}")
+        matrix = field(field(job, "strategy"), "matrix")
+        for key, value in entries(job):
+            if key.id != "scalar" or key.value != "runs-on" or waived(key, lines, key=True) or waived(value, lines):
+                continue
+            labels_key, labels = pair(value, "labels") if value.id == "mapping" else (None, value)
+            if labels is None or (labels_key and waived(labels_key, lines, key=True)) or waived(labels, lines):
+                continue
+            for runner in scalars(labels):
+                if waived(runner, lines):
+                    continue
+                for candidate in candidates(runner, matrix, budget):
+                    label = candidate.value.strip()
+                    var_default = VAR_DEFAULT.fullmatch(label)
+                    if var_default:
+                        label = var_default["label"]
+                    if HOSTED.fullmatch(label) and not waived(candidate, lines):
+                        yield {
+                            "path": str(path),
+                            "line": runner.start_mark.line + 1,
+                            "job": job_key.value,
+                            "label": label,
+                        }
+
+
+def reject_symlink(path):
+    if path.is_symlink():
+        raise ValueError(f"{path}: symlinks are unsupported for workflow inputs")
+
+
+def workflow_paths(paths):
+    for path in paths:
+        path = path.absolute()
+        is_yaml = path.suffix in {".yml", ".yaml"}
+        if not (is_yaml and path.is_symlink()) and path.is_dir():
+            root = path.resolve()
+            github = root / ".github"
+            workflows = github / "workflows"
+            reject_symlink(github)
+            reject_symlink(workflows)
+            if workflows.is_dir():
+                for file in sorted(workflows.iterdir()):
+                    reject_symlink(file)
+                    if file.suffix in {".yml", ".yaml"} and file.is_file():
+                        if not file.resolve().is_relative_to(root):
+                            raise ValueError(f"{file}: workflow is outside the repository")
+                        yield file
+            continue
+        # Check lexical components below .github before resolving any '..'.
+        root = None
+        for parent in reversed(path.parents):
+            if root is None and parent.name == ".github":
+                root = parent.parent.resolve()
+            if root is not None:
+                reject_symlink(parent)
+        reject_symlink(path)
+        if is_yaml and path.is_file():
+            if root is not None and not path.resolve().is_relative_to(root):
+                raise ValueError(f"{path}: workflow is outside the repository")
+            yield path
+        else:
+            raise ValueError(f"{path}: expected a repository directory or YAML workflow file")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--private", action="store_true", help="enforce the private-repository label policy")
+    parser.add_argument("--allow-hosted", action="store_true", help="override the private-repository label policy for this run")
+    parser.add_argument("--json", action="store_true", help="emit a JSON result")
+    parser.add_argument("paths", nargs="+", type=Path, help="repository roots or explicit workflow files")
+    args = parser.parse_args()
+    violations = []
+    errors = []
+    try:
+        paths = list(dict.fromkeys(path.resolve() for path in workflow_paths(args.paths)))
+    except (OSError, ValueError) as exc:
+        paths = []
+        errors.append(str(exc))
+    if args.private and not args.allow_hosted and paths:
+        try:
+            import yaml
+        except ImportError:
+            errors.append("PyYAML is required. Run with a Python environment that already provides PyYAML.")
+        else:
+            for path in paths:
+                try:
+                    violations.extend(lint(path, yaml))
+                except yaml.YAMLError as exc:
+                    mark = getattr(exc, "problem_mark", None)
+                    where = f" at {location(mark)}" if mark is not None else ""
+                    errors.append(f"{path}: invalid YAML ({type(exc).__name__}){where}")
+                except UnicodeError:
+                    errors.append(f"{path}: invalid UTF-8")
+                except RecursionError:
+                    errors.append(f"{path}: YAML nesting exceeds parser limit")
+                except (OSError, ValueError) as exc:
+                    errors.append(f"{path}: {exc}")
+    if args.json:
+        print(json.dumps({"violations": violations, "errors": errors}))
+    else:
+        for item in violations:
+            print(f"{item['path']}:{item['line']}: job {item['job']}: GitHub-hosted runner {item['label']!r}")
+        for error in errors:
+            print(error, file=sys.stderr)
+        if not violations and not errors:
+            print("No private workflow runner-label violations.")
+    return 2 if errors else int(bool(violations))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

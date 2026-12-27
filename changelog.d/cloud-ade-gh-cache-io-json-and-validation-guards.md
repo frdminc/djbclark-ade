@@ -1,0 +1,4 @@
+### Security
+
+- Hardened `bin/ade_gh_cache.py` file I/O, JSON parsing, subprocess execution, and input validation with `O_NOFOLLOW | O_NONBLOCK` directory-fd opens, owned single-link (`st_nlink == 1`) checks, bounded reads, atomic `0o600` writes with `fsync` and temp-file cleanup, bounded `flock` locking, JSON depth/surrogate/non-finite pre-parse guards, strict `gh` binary/timeout/env/host/path/header validation (keeping `gh api <endpoint> -i` endpoint-first with leading-`-` rejection in `_validate_rest_path`), explicit `shell=False` and `errors="replace"` subprocess handling, and bounded HTTP header-chain parsing (#1889)
+- Delegated `sanitize_diagnostic` for error and diagnostic output to the shared linear-time `lib/ade_diag_redact.py` scrubber (called with `max_len=None, single_line=False`; `_format_diag_detail` flattens whitespace and caps output at 300 chars) and added `lib/ade_diag_redact.py` to `AGENT_BIN_INPUTS` in `bin/ade_local_plugins.py` (#1889)
