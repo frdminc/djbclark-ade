@@ -1,16 +1,23 @@
-"""Unit, security, idempotency, and 50k timing tests for skills/session-finder/jsonl_session.py."""
+"""Unit, security, idempotency, and standalone-fallback tests for skills/session-finder/jsonl_session.py."""
 from __future__ import annotations
 
 import ast
+import builtins
 import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
+import subprocess
+import sys
 import time
 
 import pytest
 
 MODULE_PATH = Path(__file__).resolve().parents[1] / "skills/session-finder/jsonl_session.py"
+REPO_ROOT = Path(__file__).resolve().parents[1]
+REPO_LIB = (REPO_ROOT / "lib").resolve()
+
 _SPEC = importlib.util.spec_from_file_location("jsonl_session_under_test", MODULE_PATH)
 assert _SPEC is not None and _SPEC.loader is not None
 js = importlib.util.module_from_spec(_SPEC)
@@ -23,34 +30,71 @@ def _join(*parts: str) -> str:
 
 _RED = _join("[", "REDACT", "ED]")
 _HTTPS = _join("ht", "tps", "://")
-_HTTP = _join("ht", "tp", "://")
-_ENC1_SLASH = _join("ht", "tps", "%3A%2F%2F")
-_ENC2_SLASH = _join("ht", "tps", "%253A%252F%252F")
-_ENC2_SLASH_UP = _join("HT", "TPS", "%253A%252F%252F")
 _PW_WORD = _join("pass", "word")
-_DB_PW_WORD = _join("data", "base_", "pass", "word")
 _TOK_WORD = _join("tok", "en")
-_SEC_WORD = _join("sec", "ret")
 _API_KEY_WORD = _join("api", "_key")
 _AUTH_HDR = _join("Authori", "zation")
-_X_AUTH_TOK = _join("X-", "Auth-", "Tok", "en")
-_X_OVH_APP = _join("X-", "Ovh-", "Appli", "cation")
-_X_OVH_CON = _join("X-", "Ovh-", "Con", "sumer")
-_X_OVH_SIG = _join("X-", "Ovh-", "Signa", "ture")
 _BEARER = _join("Bea", "rer")
-_DIGEST = _join("Dig", "est")
 _PPK_HDR = _join("Pu", "TTY-User-", "Key-File-2:")
 _PPK_PRIV = _join("Private-", "Lines:")
 _PPK_MAC = _join("Private-", "MAC:")
 _PEM_BEG = _join("-" * 5, "BEG", "IN RSA ", "PRIV", "ATE K", "EY", "-" * 5)
 _PEM_END = _join("-" * 5, "E", "ND RSA ", "PRIV", "ATE K", "EY", "-" * 5)
+_TOOL = _join("cu", "rl")
+_FL_U = _join("-", "u")
+_FL_USER = _join("--", "us", "er")
 
 
-def _check_idem(raw: str) -> str:
-    once = js.sanitize_diagnostic(raw)
-    twice = js.sanitize_diagnostic(once)
+def _check_idem(func, raw: str) -> str:
+    once = func(raw)
+    twice = func(once)
     assert twice == once, f"non-idempotent:\n  raw={raw!r}\n  1st={once!r}\n  2nd={twice!r}"
     return once
+
+
+def _load_isolated(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    marker_source: str | Path | None = None,
+    symlink_marker: bool = False,
+    ade_root: str | Path | None = None,
+):
+    skill_dir = tmp_path / "skills" / "session-finder"
+    skill_dir.mkdir(parents=True, exist_ok=True)
+    copy_path = skill_dir / "jsonl_session.py"
+    shutil.copy2(MODULE_PATH, copy_path)
+    if marker_source is not None:
+        marker = skill_dir / ".skill-everywhere"
+        if symlink_marker:
+            real_marker = tmp_path / "real-marker"
+            real_marker.write_text(f"source={marker_source}\n", encoding="utf-8")
+            marker.symlink_to(real_marker)
+        else:
+            marker.write_text(f"source={marker_source}\n", encoding="utf-8")
+    with monkeypatch.context() as mp:
+        if ade_root is None:
+            mp.delenv("ADE_ROOT", raising=False)
+        else:
+            mp.setenv("ADE_ROOT", str(ade_root))
+
+        mp.setattr(sys, "path", [p for p in sys.path if Path(p or ".").resolve() != REPO_LIB])
+        mp.delitem(sys.modules, "ade_diag_redact", raising=False)
+        real_import = builtins.__import__
+        if marker_source is None and ade_root is None:
+            def _block_shared(name, globals=None, locals=None, fromlist=(), level=0):
+                if name == "ade_diag_redact":
+                    raise ImportError("blocked for isolated fallback test")
+                return real_import(name, globals, locals, fromlist, level)
+
+            mp.setattr(builtins, "__import__", _block_shared)
+
+        mod_name = f"jsonl_session_isolated_{abs(hash(str(copy_path)))}"
+        spec = importlib.util.spec_from_file_location(mod_name, copy_path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
 
 
 def test_python310_ast_and_public_api():
@@ -194,6 +238,54 @@ def test_records_strict_jsonl_guards(tmp_path):
         list(js.records(good, reject_duplicate_keys=1))
 
 
+def test_records_and_header_id_universal_newlines_preserve_unicode_seps(tmp_path):
+    payload = (
+        '{"type":"title","text":"a\u2028b\u2029c\u0085d"}\r'
+        '{"type":"session","id":"uni-1"}\r\n'
+        '{"type":"msg","text":"end"}\n'
+    )
+    mixed = tmp_path / "mixed.jsonl"
+    mixed.write_bytes(payload.encode("utf-8"))
+    assert list(js.records(mixed)) == [
+        {"type": "title", "text": "a\u2028b\u2029c\u0085d"},
+        {"type": "session", "id": "uni-1"},
+        {"type": "msg", "text": "end"},
+    ]
+    assert js.header_id(mixed, lines=1) == ""
+    assert js.header_id(mixed, lines=2) == "uni-1"
+
+    # CR-only records respect per-record byte limits cleanly
+    cr_only = tmp_path / "cr_only.jsonl"
+    cr_only.write_bytes(b'{"a":1}\r{"b":2}\r')
+    assert list(js.records(cr_only, max_line_bytes=10)) == [{"a": 1}, {"b": 2}]
+    with pytest.raises(ValueError, match="record exceeds byte limit"):
+        list(js.records(cr_only, max_line_bytes=7))
+
+    # CRLF straddling the 65536-byte internal read chunk keeps exact line boundaries
+    prefix = len('{"type":"title","pad":"') + len('"}')
+    straddle = tmp_path / "straddle.jsonl"
+    straddle.write_bytes(
+        (
+            '{"type":"title","pad":"' + ("a" * (65_535 - prefix)) + '"}\r\n'
+            '{"type":"session","id":"chunk-ok"}\r\n'
+        ).encode("utf-8")
+    )
+    rows = list(js.records(straddle))
+    assert len(rows) == 2 and rows[1] == {"type": "session", "id": "chunk-ok"}
+    # Line 1 is 65537 bytes (> HEADER_MAX=65536), so header_id must reject it
+    assert js.header_id(straddle, lines=2) == ""
+
+    exact_hdr = tmp_path / "exact_hdr.jsonl"
+    exact_hdr.write_bytes(
+        (
+            '{"type":"title","pad":"' + ("a" * (65_534 - prefix)) + '"}\r\n'
+            '{"type":"session","id":"exact-ok"}\r\n'
+        ).encode("utf-8")
+    )
+    assert len(list(js.records(exact_hdr))) == 2
+    assert js.header_id(exact_hdr, lines=2) == "exact-ok"
+
+
 def test_header_id_and_native_sid_guards(tmp_path):
     canonical = tmp_path / "2026-11-03T15-25-31-559Z_abc-123.jsonl"
     assert js.native_sid(canonical) == "abc-123"
@@ -305,7 +397,7 @@ def test_main_cli_and_keyboard_interrupt(tmp_path, monkeypatch, capsys):
     err = capsys.readouterr().err
     assert "header_lines" in err
 
-    tok = _join("gh", "p_", "a" * 10, "0" * 10)
+    tok = _join("gh", "p_", "aaaa1111bbbb2222cccc3333")
 
     def boom_err(*_args, **_kwargs):
         raise ValueError(f"bad {tok}")
@@ -322,439 +414,220 @@ def test_main_cli_and_keyboard_interrupt(tmp_path, monkeypatch, capsys):
     assert js.main([str(canon)]) == 130
 
 
-def test_sanitize_controls_ansi_osc_csi_bidi_surrogates():
-    tok = _join("gh", "p_", "x" * 10, "1" * 10)
-    # ANSI / zero-width split inside a token must not evade redaction.
-    evasion = _join(
-        "\x1b]0;window title\x07",
-        "\x1b]8;;url\x1b\\",
-        "\x1b[31;1m",
-        "\x9b32m",
-        "\x9dtitle\x9c",
-        "\x1bPignored\x1b\\",
-        "\x1bM",
-        "\u202e\u2066\u200f\u061c\u2028\u2029\ud800\udfff\x00\x07\x7f",
-        tok[:3], "\x1b[0m", "\u200b", tok[3:],
+def test_sanitize_diagnostic_delegates_to_shared_ade_diag_redact(monkeypatch):
+    assert Path(js._shared_sanitize_diagnostic.__code__.co_filename).resolve() == (
+        REPO_LIB / "ade_diag_redact.py"
+    ).resolve()
+
+    calls = []
+    real_shared = js._shared_sanitize_diagnostic
+
+    def _spy(value, *, max_len=None, max_bytes=None, single_line=True):
+        calls.append((value, max_len, max_bytes, single_line))
+        return real_shared(value, max_len=max_len, max_bytes=max_bytes, single_line=single_line)
+
+    monkeypatch.setattr(js, "_shared_sanitize_diagnostic", _spy)
+    assert js.sanitize_diagnostic("plain\nmsg", max_bytes=200) == "plain msg"
+    assert calls == [("plain\nmsg", None, 200, True)]
+
+    with pytest.raises(TypeError):
+        js.sanitize_diagnostic("ok", max_bytes=True)
+    with pytest.raises(ValueError):
+        js.sanitize_diagnostic("ok", max_bytes=-1)
+
+    sec = _join("demo", "_val_", "0011")
+    gh_val = _join("gh", "p_", "aaaa1111bbbb2222cccc3333")
+    sk_val = _join("sk", "-", "aaaa1111bbbb2222cccc3333")
+    pem_body = _join("body", "0011", "demo")
+    pem = _join(_PEM_BEG, "\n", pem_body, "\n", _PEM_END, "\nafter")
+    ppk = _join(_PPK_HDR, " ssh-rsa\r", _PPK_PRIV, " 1\r", "priv0011body\r", _PPK_MAC, " mac0011\r", "after")
+    samples = [
+        (_join("\x1b[31m", gh_val[:4], "\x1b[0m\u200b", gh_val[4:], "\u202e\ud800"), (gh_val, "\x1b", "\u202e", "\ud800")),
+        (pem, (pem_body, _PEM_BEG)),
+        (ppk, ("priv0011body", "mac0011")),
+        (sk_val, (sk_val,)),
+        (_join(_AUTH_HDR, ": ", _BEARER, " ", sec), (sec,)),
+        (_join(_TOOL, " ", _FL_U, " user:", sec), (sec,)),
+        (_join(_TOOL, " ", _FL_USER, "=user:", sec), (sec,)),
+        (_join('{"', _TOK_WORD, '":"', sec, '"}'), (sec,)),
+        (_join('{\\"', _API_KEY_WORD, '\\":\\"', sec, '\\"}'), (sec,)),
+        (_join(_HTTPS, "user:", sec, "@example.com/p"), (sec,)),
+    ]
+    for sample, secrets in samples:
+        out = _check_idem(js.sanitize_diagnostic, sample)
+        for item in secrets:
+            assert item not in out, f"leaked {item!r} in {out!r}"
+        assert _RED in out
+
+    # Benign prose and URLs stay intact
+    assert _check_idem(js.sanitize_diagnostic, "git push -u origin main") == "git push -u origin main"
+    assert _check_idem(js.sanitize_diagnostic, "mailto:bob@example.com") == "mailto:bob@example.com"
+    assert _check_idem(js.sanitize_diagnostic, "git@github.com:org/repo.git") == "git@github.com:org/repo.git"
+
+
+def test_standalone_fallback_candidate_resolution_and_isolation(tmp_path, monkeypatch):
+    # 1. Isolated copy runs cleanly without lib/ade_diag_redact.py
+    iso = _load_isolated(tmp_path / "iso", monkeypatch)
+    assert iso._shared_sanitize_diagnostic is iso._fallback_sanitize_diagnostic
+    iso_script = tmp_path / "iso" / "skills" / "session-finder" / "jsonl_session.py"
+    env = {k: v for k, v in os.environ.items() if k not in ("ADE_ROOT", "PYTHONPATH")}
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import importlib.util; "
+                f"s = importlib.util.spec_from_file_location('js', {str(iso_script)!r}); "
+                "m = importlib.util.module_from_spec(s); s.loader.exec_module(m); "
+                "assert m._shared_sanitize_diagnostic is m._fallback_sanitize_diagnostic; "
+                "print('FALLBACK_OK')"
+            ),
+        ],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
     )
-    out = _check_idem(evasion)
-    assert out == _RED
-    assert tok not in out
-    assert "\x1b" not in out and "\r" not in out and "\x00" not in out
-    assert "\ud800" not in out and "\u202e" not in out
+    assert "ModuleNotFoundError" not in proc.stderr
+    assert "FALLBACK_OK" in proc.stdout
 
-    # Unterminated OSC stops at newline, preserving subsequent line
-    unterm = "\x1b]0;unterminated\nclean line"
-    assert _check_idem(unterm) == "\nclean line"
-
-
-def test_sanitize_pem_and_ppk_variants():
-    pem = _join(_PEM_BEG, "\n", "MIIB", "CDEF", "\n", _PEM_END, "\nafter")
-    out = _check_idem(pem)
-    assert _PEM_BEG not in out and "MIIBCDEF" not in out and "after" in out and _RED in out
-
-    pem_trunc = _join("err: ", _PEM_BEG, "\n", "AAAA", "BBBB")
-    out = _check_idem(pem_trunc)
-    assert "AAAABBBB" not in out and out == f"err: {_RED}"
-
-    # PPK with bare \r line endings
-    ppk_cr = _join(
-        _PPK_HDR, " ssh-rsa\r",
-        "Encryption: none\r",
-        "Comment: demo\r",
-        "Public-Lines: 1\r",
-        "AAAA\r",
-        _PPK_PRIV, " 2\r",
-        "PRIVLINEONE1234\r",
-        "PRIVLINETWO5678\r",
-        _PPK_MAC, " deadbeef1234\r",
-        "trailing-info",
+    # 2. Absolute .skill-everywhere marker resolves repo lib/ade_diag_redact.py
+    via_marker = _load_isolated(
+        tmp_path / "marker_ok", monkeypatch, marker_source=REPO_ROOT / "skills" / "session-finder"
     )
-    out = _check_idem(ppk_cr)
-    assert "\r" not in out
-    assert "PRIVLINEONE1234" not in out and "PRIVLINETWO5678" not in out and "deadbeef1234" not in out
-    assert "trailing-info" in out and _RED in out
+    assert str(REPO_LIB) in [str(Path(p).resolve()) for p in via_marker._candidate_lib_dirs()]
+    assert Path(via_marker._shared_sanitize_diagnostic.__code__.co_filename).resolve() == (
+        REPO_LIB / "ade_diag_redact.py"
+    ).resolve()
 
-    # Headerless PPK with bad_tail and oversized count
-    ppk_headerless = _join(
-        _PPK_PRIV, " 9999999999999\n",
-        "PARTIALb64line\n",
-        "bad!tail$data\n",
-        "\nnormal log",
+    # 3. Relative .skill-everywhere marker is ignored even when a decoy lib/ exists under CWD
+    decoy_lib = tmp_path / "decoy-repo" / "lib"
+    decoy_lib.mkdir(parents=True)
+    (decoy_lib / "ade_diag_redact.py").write_text(
+        "def sanitize_diagnostic(value, **_kw): return 'DECOY'\n",
+        encoding="utf-8",
     )
-    out = _check_idem(ppk_headerless)
-    assert "PARTIALb64line" not in out and "bad!tail$data" not in out and "normal log" in out
+    rel_dir = tmp_path / "marker_rel" / "skills" / "session-finder"
+    rel_dir.mkdir(parents=True)
+    shutil.copy2(MODULE_PATH, rel_dir / "jsonl_session.py")
+    (rel_dir / ".skill-everywhere").write_text("source=decoy-repo/skills/session-finder\n", encoding="utf-8")
+    rel_proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import importlib.util; "
+                f"s = importlib.util.spec_from_file_location('js', {str(rel_dir / 'jsonl_session.py')!r}); "
+                "m = importlib.util.module_from_spec(s); s.loader.exec_module(m); "
+                "assert m._shared_sanitize_diagnostic is m._fallback_sanitize_diagnostic; "
+                "assert m.sanitize_diagnostic('ok') != 'DECOY'; "
+                "print('REL_SAFE')"
+            ),
+        ],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "REL_SAFE" in rel_proc.stdout
 
-    ppk_mac_only = _join(_PPK_MAC, " cafe0123")
-    out = _check_idem(ppk_mac_only)
-    assert "cafe0123" not in out and _RED in out
+    # 4. Symlink .skill-everywhere marker is ignored safely
+    via_symlink = _load_isolated(
+        tmp_path / "marker_sym",
+        monkeypatch,
+        marker_source=REPO_ROOT / "skills" / "session-finder",
+        symlink_marker=True,
+    )
+    assert via_symlink._shared_sanitize_diagnostic is via_symlink._fallback_sanitize_diagnostic
 
-    # Escaped PPK v3 \r-only MAC and headerless fragments
-    esc_mac = _join("Key-Deriv", "ation: Argon2id\\r", _PPK_MAC, " deadbeef9876")
-    out = _check_idem(esc_mac)
-    assert "deadbeef9876" not in out and _RED in out
-    esc_priv = _join("Encryption: none\\r", _PPK_PRIV, " 1\\rPRIVESCVAL99")
-    out = _check_idem(esc_priv)
-    assert "PRIVESCVAL99" not in out and _RED in out
-
-
-def test_sanitize_der_age_slack_discord_github_aws_tokens():
-    der80 = _join("MII", "E", "A" * 76)
-    der79 = _join("MII", "E", "A" * 75)
-    der63 = _join("MII", "E", "A" * 59)
-    assert len(der80) == 80 and len(der79) == 79 and len(der63) == 63
-    assert _check_idem(der80) == _RED
-    assert _check_idem(der79) == _RED
-    # "=" excluded from lookbehind so KEY=MII... matches.
-    out = _check_idem(_join("CERT=", der80))
-    assert out == f"CERT={_RED}"
-    # 63 chars and alphanumeric-prefixed blobs stay untouched.
-    assert _check_idem(der63) == der63
-    assert _check_idem(_join("x", der80)) == _join("x", der80)
-
-    age = _join("AGE", "-SEC", "RET-", "KEY-1", "Q" * 12, "9" * 12)
-    assert _check_idem(age) == _RED
-
-    slack_tok = _join("xo", "xb", "-", "1234", "56-", "ab" * 4, "-", "cd" * 4)
-    assert _check_idem(f"tok {slack_tok}") == f"tok {_RED}"
-
-    slack_wh_short = _join(_HTTPS, "ho", "oks.sl", "ack.com/serv", "ices/T12/B34/sec56")
-    slack_gov = _join(_HTTPS, "ho", "oks.sl", "ack-gov.com/serv", "ices/T123/B456/govsec")
-    slack_rel = _join("/serv", "ices/T1234/B5678/relsec99")
-    for wh in (slack_wh_short, slack_gov, slack_rel):
-        out = _check_idem(f"post {wh}")
-        assert out == f"post {_RED}"
-
-    discord_full = _join(_HTTPS, "disc", "ord.com/api/v10/web", "hooks/12345678/tok_", "ab" * 4)
-    discord_rel = _join("/api/web", "hooks/98765432/rel_", "cd" * 4)
-    discord_bare = _join("web", "hooks/98765432/bare_", "ef" * 4)
-    for dc in (discord_full, discord_rel, discord_bare):
-        out = _check_idem(f"hook {dc}")
-        assert out == f"hook {_RED}"
-
-    gh_pat = _join("gh", "p_", "a" * 12, "0" * 8)
-    gh_fg = _join("git", "hub_pat_", "11AA", "_", "b" * 10, "2" * 8)
-    aws_akia = _join("AK", "IA", "A" * 8, "0" * 8)
-    aws_asia = _join("AS", "IA", "B" * 8, "1" * 8)
-    for tok in (gh_pat, gh_fg, aws_akia, aws_asia):
-        out = _check_idem(f"bad {tok}")
-        assert out == f"bad {_RED}"
-
-    # Other common standalone token formats
-    for tok in (
-        _join("s", "k-", "proj-", "a" * 12, "b" * 12),
-        _join("AI", "za", "S", "y", "a" * 17, "0" * 16),
-        _join("gl", "pat-", "c" * 10, "3" * 8),
-        _join("ey", "J", "a" * 10, ".ey", "J", "b" * 10, ".", "c" * 10),
-    ):
-        out = _check_idem(f"v={tok}")
-        assert tok not in out and _RED in out
+    # 5. Absolute ADE_ROOT resolves shared redactor; relative ADE_ROOT is ignored
+    via_env = _load_isolated(tmp_path / "env_ok", monkeypatch, ade_root=REPO_ROOT)
+    assert Path(via_env._shared_sanitize_diagnostic.__code__.co_filename).resolve() == (
+        REPO_LIB / "ade_diag_redact.py"
+    ).resolve()
+    via_rel_env = _load_isolated(tmp_path / "env_rel", monkeypatch, ade_root="decoy-repo")
+    assert via_rel_env._shared_sanitize_diagnostic is via_rel_env._fallback_sanitize_diagnostic
 
 
-def test_sanitize_digest_headers_ovh_cli_and_prose():
-    dig_hdr = _join(_AUTH_HDR, ": ", _DIGEST, ' username="alice", response="deadbeef1234"')
-    out = _check_idem(dig_hdr)
-    assert "deadbeef1234" not in out and _RED in out
+def test_standalone_fallback_quoted_unclosed_newline_and_linear_time(tmp_path, monkeypatch):
+    iso = _load_isolated(tmp_path / "fb", monkeypatch)
+    fb = iso._fallback_sanitize_diagnostic
+    assert iso._shared_sanitize_diagnostic is fb
 
-    dig_lone = _join(_DIGEST, ' username="bob", nonce="n1", response="cafebabe"')
-    out = _check_idem(dig_lone)
-    assert "cafebabe" not in out and _RED in out
+    sec = _join("demo", "_sec_", "0011")
+    gh_val = _join("gh", "p_", "aaaa1111bbbb2222cccc3333")
+    sk_val = _join("sk", "-", "aaaa1111bbbb2222cccc3333")
 
-    dig_dbl = _join("[[", _DIGEST, ' username="bob", response="feedface"', "]]")
-    out = _check_idem(dig_dbl)
-    assert "feedface" not in out and out == _RED
+    cases = [
+        (_join(_BEARER, " '", sec, " part2'"), (sec, "part2"), f"{_BEARER} '{_RED}'"),
+        (_join(_BEARER, ' "', sec, ' part2"'), (sec, "part2"), f'{_BEARER} "{_RED}"'),
+        (_join(_BEARER, ' \\"', sec, ' part2\\"'), (sec, "part2"), f'{_BEARER} \\"{_RED}\\"'),
+        (_join(_BEARER, ' "', sec, " unclosed"), (sec, "unclosed"), f'{_BEARER} "{_RED}"'),
+        (_join(_BEARER, " '", sec, " unclosed"), (sec, "unclosed"), f"{_BEARER} '{_RED}'"),
+        (_join(_BEARER, ' "', sec, "\nnext"), (sec,), f'{_BEARER} "{_RED}" next'),
+        (_join(_BEARER, "\n", sec), (sec,), f"{_BEARER} {_RED}"),
+        (_join(_BEARER, " \n", sec), (sec,), f"{_BEARER} {_RED}"),
+        (_join(_TOK_WORD, "='", sec, " part2'"), (sec, "part2"), f"{_TOK_WORD}='{_RED}'"),
+        (_join('{"', _TOK_WORD, '": "', sec, ' part2"}'), (sec, "part2"), f'{{"{_TOK_WORD}": "{_RED}"}}'),
+        (_join('{"', _TOK_WORD, '":\n"', sec, '"}'), (sec,), f'{{"{_TOK_WORD}": "{_RED}"}}'),
+        (_join('{"', _TOK_WORD, '"\n:\n"', sec, '"}'), (sec,), f'{{"{_TOK_WORD}" : "{_RED}"}}'),
+        (_join(_TOK_WORD, "=\n", sec), (sec,), f"{_TOK_WORD}= {_RED}"),
+        (_join('{\\"', _API_KEY_WORD, '\\":\\"', sec, ' part2\\"}'), (sec, "part2"), f'{{\\"{_API_KEY_WORD}\\":\\"{_RED}\\"}}'),
+        (_join('{\\"', _TOK_WORD, '\\":\\"', sec, '\\\\\\"', sec, '\\"}'), (sec,), f'{{\\"{_TOK_WORD}\\":\\"{_RED}\\"}}'),
+        (_join(_TOK_WORD, '="', sec, " unclosed"), (sec, "unclosed"), f'{_TOK_WORD}="{_RED}"'),
+        (_join(_TOK_WORD, "='", sec, " unclosed"), (sec, "unclosed"), f"{_TOK_WORD}='{_RED}'"),
+        (_join('\\"', _TOK_WORD, '\\":\\"', sec, " unclosed"), (sec, "unclosed"), f'\\"{_TOK_WORD}\\":\\"{_RED}\\"'),
+        (_join(_TOK_WORD, "=", sec), (sec,), f"{_TOK_WORD}={_RED}"),
+        (gh_val, (gh_val,), _RED),
+        (sk_val, (sk_val,), _RED),
+        (_join(_HTTPS, "user:", sec, "@example.com/p"), (sec,), f"{_HTTPS}{_RED}@example.com/p"),
+        (_join(_HTTPS, "user:a,b;c(d)@example.com/p"), ("a,b;c(d)",), f"{_HTTPS}{_RED}@example.com/p"),
+        ("\x1b]0;t\x07\x1b[31mok\x1b[0m\u202e\x00\ud800", ("\x1b", "\u202e", "\ud800"), "ok"),
+    ]
+    for sample, secrets, expected in cases:
+        out = _check_idem(fb, sample)
+        assert out == expected, f"sample={sample!r} -> {out!r} (expected {expected!r})"
+        for item in secrets:
+            assert item not in out
 
-    # Trailing [REDACTED]] must not clip closing bracket.
-    out = _check_idem(_join(_DIGEST, " ", _RED, "]]"))
-    assert _RED in out
+    # Scheme longer than 16 chars is bounded out and not matched as URL userinfo
+    long_scheme = _join("a" * 20, "://user@", "example.com")
+    assert fb(long_scheme) == long_scheme
 
-    # crlf_hdr
-    crlf = _join("ok\r\n", _AUTH_HDR, ": ", _BEARER, " myTok999\r\n", _X_OVH_SIG, ": sig_abc\r\n")
-    out = _check_idem(crlf)
-    assert "myTok999" not in out and "sig_abc" not in out and "\r" not in out
+    # Non-splitting max_len / max_bytes truncation and invalid args
+    assert fb(f"err {_RED}", max_len=8, single_line=True) == "err ..."
+    assert fb(f"err {_RED}", max_bytes=12, single_line=True) == "err ..."
+    assert fb("ok", max_len=0) == ""
+    assert fb("ok", max_bytes=0) == ""
+    with pytest.raises(TypeError):
+        fb("ok", max_len=True)
+    with pytest.raises(TypeError):
+        fb("ok", max_bytes=False)
 
-    # OVH headers and env/JSON keys (OVH_CONSUMER_KEY=, consumerKey, OVH_APPLICATION_*)
-    for hdr in (_X_OVH_APP, _X_OVH_CON, _X_OVH_SIG):
-        out = _check_idem(f"{hdr}: ovh_val_12345")
-        assert out == f"{hdr}: {_RED}"
-    ovh_sec = _join("OvhS3c", "r3t99")
-    ovh_ck = _join("OVH_", "CON", "SUMER_KEY")
-    ovh_ak = _join("OVH_", "APPLI", "CATION_KEY")
-    ovh_as = _join("OVH_", "APPLI", "CATION_", "SEC", "RET")
-    ovh_ck_camel = _join("con", "sumerKey")
-    assert _check_idem(f"{ovh_ck}={ovh_sec}") == f"{ovh_ck}={_RED}"
-    assert _check_idem(f"export {ovh_ck}={ovh_sec}") == f"export {ovh_ck}={_RED}"
-    assert _check_idem(f"{ovh_ak}={ovh_sec}") == f"{ovh_ak}={_RED}"
-    assert _check_idem(f"{ovh_as}={ovh_sec}") == f"{ovh_as}={_RED}"
-    assert _check_idem(f'{{"{ovh_ck_camel}": "{ovh_sec}"}}') == f'{{"{ovh_ck_camel}": "{_RED}"}}'
-    assert _check_idem("consumer_id=42") == "consumer_id=42"
-
-    # hdr_x_auth_token_nocolon + benign prose preserved + [REDACTED] smuggling
-    out = _check_idem(f"{_X_AUTH_TOK} tok_abc123")
-    assert out == f"{_X_AUTH_TOK} {_RED}"
-    out = _check_idem(f"{_X_AUTH_TOK}=tok_abc123")
-    assert out == f"{_X_AUTH_TOK}={_RED}"
-    assert _check_idem(f"{_X_AUTH_TOK} header missing") == f"{_X_AUTH_TOK} header missing"
-    assert _check_idem(f"{_X_AUTH_TOK} {_RED}@{ovh_sec}") == f"{_X_AUTH_TOK} {_RED}"
-    assert _check_idem(f"{_X_AUTH_TOK} {_RED} {ovh_sec}") == f"{_X_AUTH_TOK} {_RED}"
-
-    # cli_u, cli_u_spaced, cli_u_quoted, 7/7 trailing punctuation, and preservation
-    cred = _join("alice", ":", "s3cr", "3t")
-    cu = _join("cu", "rl")
-    fl_u = _join("-", "u")
-    fl_user = _join("--", "us", "er")
-    assert _check_idem(_join(fl_u, " ", cred)) == f"{fl_u} {_RED}"
-    assert _check_idem(_join(fl_u, "   ", cred)) == f"{fl_u}   {_RED}"
-    assert _check_idem(_join(fl_u, ' "', cred, '"')) == f'{fl_u} "{_RED}"'
-    assert _check_idem(_join(fl_u, " '", cred, "'")) == f"{fl_u} '{_RED}'"
-    assert _check_idem(_join(fl_user, "=", cred)) == f"{fl_user}={_RED}"
-    assert _check_idem(_join(fl_user, " ", cred)) == f"{fl_user} {_RED}"
-    assert _check_idem(_join(cu, " ", fl_u, " baretok ", _HTTPS, "example.com")) == f"{cu} {fl_u} {_RED} {_HTTPS}example.com"
-    assert _check_idem(_join(fl_u, " alice: ", ovh_sec)) == f"{fl_u} {_RED}"
-    assert _check_idem(_join(fl_u, " alice : ", ovh_sec)) == f"{fl_u} {_RED}"
-    assert _check_idem(_join(cu, " ", fl_u, " alice : ", ovh_sec)) == f"{cu} {fl_u} {_RED}"
-    assert _check_idem(_join(fl_user, " alice : ", ovh_sec)) == f"{fl_user} {_RED}"
-    assert _check_idem(_join(fl_u, " : ", ovh_sec)) == f"{fl_u} {_RED}"
-    assert _check_idem(_join(cu, " ", fl_u, " ", _RED, "@", ovh_sec)) == f"{cu} {fl_u} {_RED}"
-    assert _check_idem(_join("python3 ", fl_u, " script.py")) == f"python3 {fl_u} script.py"
-    assert _check_idem(_join("git push ", fl_u, " origin main")) == f"git push {fl_u} origin main"
-
-    # trail_cli 7/7: ", ', ), ;, ], ,, .
-    assert _check_idem(_join('"', cu, " ", fl_u, " ", cred, '"')) == f'"{cu} {fl_u} {_RED}"'
-    assert _check_idem(_join("'", cu, " ", fl_u, " ", cred, "'")) == f"'{cu} {fl_u} {_RED}'"
-    assert _check_idem(_join("(", cu, " ", fl_u, " ", cred, ")")) == f"({cu} {fl_u} {_RED})"
-    assert _check_idem(_join(cu, " ", fl_u, " ", cred, "; echo ok")) == f"{cu} {fl_u} {_RED}; echo ok"
-    assert _check_idem(_join("[", cu, " ", fl_u, " ", cred, "]")) == f"[{cu} {fl_u} {_RED}]"
-    assert _check_idem(_join(cu, " ", fl_u, " ", cred, ", next")) == f"{cu} {fl_u} {_RED}, next"
-    assert _check_idem(_join(cu, " ", fl_u, " ", cred, ".")) == f"{cu} {fl_u} {_RED}."
-
-    # prose_bearer & prose_tok (including preservation of benign English)
-    assert _check_idem(f"failed with {_BEARER} abc123xyz") == f"failed with {_BEARER} {_RED}"
-    assert _check_idem(f"invalid {_BEARER} {_TOK_WORD}") == f"invalid {_BEARER} {_TOK_WORD}"
-    assert _check_idem(_join("bea", "rer of good news arrived")) == _join("bea", "rer of good news arrived")
-    assert _check_idem(f"using {_TOK_WORD} my_sec_99") == f"using {_TOK_WORD} {_RED}"
-    assert _check_idem(f"invalid {_TOK_WORD} format") == f"invalid {_TOK_WORD} format"
-    assert _check_idem(_join("the ", _TOK_WORD, " count is 42 items")) == _join("the ", _TOK_WORD, " count is 42 items")
-    assert _check_idem(f"{_BEARER} {_RED}@{ovh_sec}") == f"{_BEARER} {_RED}"
-    assert _check_idem(f"{_BEARER} {_RED} {ovh_sec}") == f"{_BEARER} {_RED}"
-
-    # trail_q_dot_space
-    out = _check_idem(f"{_BEARER} secret99?. ")
-    assert "secret99" not in out and _RED in out
-    out = _check_idem(f"{_TOK_WORD}=secret99?. next")
-    assert "secret99" not in out and _RED in out
-
-
-def test_sanitize_env_export_yaml_json_and_escaped_kv():
-    secret = _join("s3cr", "3tVal")
-    assert _check_idem(f"{_DB_PW_WORD}={secret}") == f"{_DB_PW_WORD}={_RED}"
-    assert _check_idem(f"export {_API_KEY_WORD}={secret}") == f"export {_API_KEY_WORD}={_RED}"
-    assert _check_idem(f'export "{_API_KEY_WORD}={secret}"') == f'export "{_API_KEY_WORD}={_RED}"'
-    assert _check_idem(f"export '{_API_KEY_WORD}={secret}'") == f"export '{_API_KEY_WORD}={_RED}'"
-    assert _check_idem(f'export "{_API_KEY_WORD}"="{secret}"') == f'export "{_API_KEY_WORD}"="{_RED}"'
-
-    # YAML inline, quoted, no-space, and block scalar
-    assert _check_idem(f"  {_PW_WORD}: {secret}") == f"  {_PW_WORD}: {_RED}"
-    assert _check_idem(f'  {_PW_WORD}: "{secret}"') == f'  {_PW_WORD}: "{_RED}"'
-    assert _check_idem(f"{_PW_WORD}:{secret}") == f"{_PW_WORD}:{_RED}"
-    yaml_block = _join(f"{_SEC_WORD}: |\n  line1\n  line2\nnext: ok")
-    assert _check_idem(yaml_block) == f"{_SEC_WORD}: {_RED}\nnext: ok"
-
-    # JSON & backslash-escaped JSON (1x and 2x)
-    assert _check_idem(f'{{"{_TOK_WORD}": "{secret}"}}') == f'{{"{_TOK_WORD}": "{_RED}"}}'
-    assert _check_idem(f'{{"{_PW_WORD}": "{secret}"}}') == f'{{"{_PW_WORD}": "{_RED}"}}'
-    esc1 = _join('{\\"', _PW_WORD, '\\":\\"', secret, '\\"}')
-    assert _check_idem(esc1) == _join('{\\"', _PW_WORD, '\\":\\"', _RED, '\\"}')
-    esc2 = _join('{\\\\"', _TOK_WORD, '\\\\":\\\\"', secret, '\\\\"}')
-    assert _check_idem(esc2) == _join('{\\\\"', _TOK_WORD, '\\\\":\\\\"', _RED, '\\\\"}')
-    nested_q = _join('{\\"', _PW_WORD, '\\":\\"a\\\\\\"b\\"}')
-    assert _check_idem(nested_q) == _join('{\\"', _PW_WORD, '\\":\\"', _RED, '\\"}')
-
-    # Benign metadata keys (including token_ttl) stay intact
-    tok_ttl = _join(_TOK_WORD, "_ttl")
-    assert _check_idem(f"{tok_ttl}=3600") == f"{tok_ttl}=3600"
-    assert _check_idem(f"{tok_ttl}: 3600") == f"{tok_ttl}: 3600"
-    assert _check_idem("max_tokens=100 PWD=/work passed=true") == "max_tokens=100 PWD=/work passed=true"
-
-
-def test_sanitize_urls_userinfo_encoding_and_brackets():
-    pw = _join("p4ss", "word9")
-    sec = _join("Sup3r", "S3cr3tTok99")
-    # Standard and spaced / malformed userinfo
-    assert _check_idem(f"{_HTTPS}alice:{pw}@example.com/x") == f"{_HTTPS}{_RED}@example.com/x"
-    assert _check_idem(f"{_HTTPS}alice:{pw} @example.com") == f"{_HTTPS}{_RED}@example.com"
-    assert _check_idem(f"{_HTTPS}alice:p1@p2@example.com") == f"{_HTTPS}{_RED}@example.com"
-    assert _check_idem(f"{_HTTPS}{_RED}@p2@example.com") == f"{_HTTPS}{_RED}@example.com"
-    assert _check_idem(f"{_RED}@p2@example.com") == f"{_RED}@example.com"
-    assert _check_idem(f"{_HTTPS}{_RED}@example.com/p") == f"{_HTTPS}{_RED}@example.com/p"
-    assert _check_idem(f"{_HTTP}alice:{sec}%2Fx@example.com/p") == f"{_HTTP}{_RED}@example.com/p"
-
-    # Smuggled [REDACTED], /, space, and double-slash variants
-    for raw in (
-        f"{_HTTPS}{_RED}@/{sec}@example.com/p",
-        f"{_HTTPS}{_RED}/@{sec}@example.com/p",
-        f"{_HTTPS}{_RED}@{sec}/@example.com/p",
-        f"{_RED}@/{sec}@example.com",
-        f"{_HTTPS}{_RED}/{sec}@example.com/p",
-        f"//{_RED}/{sec}@example.com/p",
-        f"{_RED}/{sec}@example.com",
-        f"{_HTTPS}{_RED}%2F{sec}%40example.com/p",
-        f"{_RED} {sec}@example.com",
-        f"{_RED}{sec} @example.com",
-        f"{_RED} {sec} @example.com",
-        f"{_HTTPS}{_RED} {sec}@example.com/p",
-        f"{_HTTPS}{_RED} tok {sec}@example.com/p",
-        f"{_HTTPS}{_RED} {sec}",
-        f"{_HTTPS}x={_RED} {sec}@example.com/p",
-        f"//x={_RED} {sec}@example.com/p",
-        f"x={_HTTPS}{_RED}{_RED} {sec}@example.com/p",
-        f"x={_HTTPS}{_RED} {_RED} {sec}@example.com/p",
-        f"x=//{_RED} {_RED} {sec}@example.com/p",
-        f"{_HTTPS} {sec}@example.com/p",
-        f"{_HTTPS}   {sec} @example.com/p",
-        f"{_HTTPS}alice {sec}@example.com/p",
-    ):
-        out = _check_idem(raw)
-        assert sec not in out and _RED in out
-
-    # red_at_bare_tok variants
-    for raw in (
-        f"{_RED}@{sec}",
-        f"{_HTTPS}{_RED}@{sec}",
-        f"{_RED}@{sec} @example.com",
-        f"{_RED}@{sec}/@example.com",
-        f"{_RED}@alice:{sec}",
-        f"{_HTTPS}{_RED}@alice:{sec}/p",
-        f"{sec}@{_RED}",
-    ):
-        out = _check_idem(raw)
-        assert sec not in out and _RED in out
-
-    # dbl_slash_eq_red_sp benign preservation
-    assert _check_idem(f"//={_RED} next") == f"//={_RED} next"
-    assert _check_idem(f"{_HTTPS}u:p=x @example.com") == f"{_HTTPS}{_RED}@example.com"
-    assert _check_idem(f"//u:p={_RED} bar") == f"//{_RED} bar"
-
-    # enc2_userinfo_pw / _upper and single-encoded
-    enc1 = _join(_ENC1_SLASH, "alice%3A", pw, "%40example.com")
-    assert pw not in _check_idem(enc1)
-    enc2 = _join(_ENC2_SLASH, "alice%253A", pw, "%2540example.com")
-    assert _check_idem(enc2) == f"{_ENC2_SLASH}{_RED}%2540example.com"
-    enc2_up = _join(_ENC2_SLASH_UP, "ALICE%253A", pw, "%2540EXAMPLE.COM")
-    assert _check_idem(enc2_up) == f"{_ENC2_SLASH_UP}{_RED}%2540EXAMPLE.COM"
-    bare_enc2 = _join("alice%253A", pw, "%2540example.com")
-    assert _check_idem(bare_enc2) == f"{_RED}%2540example.com"
-
-    # slash_only_pw_bare (colon1, colon2, bare) vs valid ports / IPv6 / file URLs
-    assert _check_idem(f"{_HTTPS}alice:{pw}/path") == f"{_HTTPS}{_RED}/path"
-    assert _check_idem(f"{_HTTPS}:{pw}/path") == f"{_HTTPS}{_RED}/path"
-    assert _check_idem(f"//alice:{pw}/path") == f"//{_RED}/path"
-    for raw in (
-        f"{_HTTPS}alice:/{sec}@example.com/p",
-        f"{_HTTPS}:/{sec}@example.com/p",
-        f"alice:/{sec}@example.com",
-        f"{_HTTPS}{sec}://@example.com/p",
-        f"{sec}://@example.com",
-        f"{_HTTPS}alice::/{sec}@example.com/p",
-        f"{_HTTPS}alice:p:/{sec}@example.com/p",
-        f"{_HTTPS}alice:/:{sec}@example.com/p",
-        f"alice::/{sec}@example.com",
-        f"{_HTTPS}/{sec}@example.com/p",
-        f"///{sec}@example.com/p",
-        f"{_HTTPS}/:{sec}/p",
-        f"{_HTTPS}alice:p/{sec}@example.com/p",
-        f"{sec}:///@example.com",
-        _join("ht", "tp:/", sec, "@example.com/p"),
-        _join("ht", "tp:/alice:", sec, "/p"),
-    ):
-        out = _check_idem(raw)
-        assert sec not in out and _RED in out
-    assert _check_idem(f"{_HTTPS}example.com:8080/path") == f"{_HTTPS}example.com:8080/path"
-    assert _check_idem(f"{_HTTP}[::1]:8080/path") == f"{_HTTP}[::1]:8080/path"
-    assert _check_idem("file:///etc/hosts") == "file:///etc/hosts"
-
-    # at_slash_bare* (uri, pct_uri, raw) + benign handles preserved
-    assert _check_idem(f"{_HTTPS}alice:{pw}/@example.com") == f"{_HTTPS}{_RED}/@example.com"
-    assert _check_idem(f"alice:{pw}/@example.com") == f"{_RED}/@example.com"
-    assert _check_idem(f"alice:{pw}@/path") == f"{_RED}@/path"
-    assert _check_idem(f"alice:{pw}@/") == f"{_RED}@/"
-    for raw in (
-        f"{_HTTPS}@/{sec}@example.com/p",
-        f"{_HTTPS}u@/{sec}@example.com/p",
-        f"{_HTTPS}{sec}/@example.com/p",
-        f"{_HTTPS}%40%2F{sec}%40example.com/p",
-        f"@/{sec}@example.com",
-        f"u@/{sec}@example.com",
-        f"{sec}@/path",
-        f"{sec}/@example.com",
-    ):
-        out = _check_idem(raw)
-        assert sec not in out and _RED in out
-    assert _check_idem(f"{_HTTPS}medium.com/@alice/post") == f"{_HTTPS}medium.com/@alice/post"
-    assert _check_idem("node_modules/@types/node") == "node_modules/@types/node"
-    assert _check_idem(f"{_HTTPS}example.com alice@example.com") == f"{_HTTPS}example.com alice@example.com"
-
-    # Benign email / git SCP / log labels preserved
-    assert _check_idem("mailto:bob@example.com") == "mailto:bob@example.com"
-    assert _check_idem("error:bob@example.com") == "error:bob@example.com"
-    assert _check_idem("git@github.com:org/repo.git") == "git@github.com:org/repo.git"
-
-    # Deferred bracket collapse
-    assert _check_idem(f"[[{_RED}]]") == _RED
-    assert _check_idem(f"[[[{_RED}]]]") == _RED
-    assert _check_idem(f"{_RED}{_RED}") == _RED
-    assert _check_idem(f"[[{_RED}, {_RED}]]") == f"[[{_RED}, {_RED}]]"
-
-
-@pytest.mark.parametrize(
-    "name,payload",
-    [
-        ("open_brackets", "[" * 50_000),
-        ("wrapped_redacted", "[" * 25_000 + _RED + "]" * 25_000),
-        ("url_open_brackets", _HTTPS + "[" * 50_000 + "@h"),
-        ("url_long_host", _HTTPS + "a" * 50_000),
-        ("url_spaced_at", _HTTPS + "u:p" + " " * 50_000 + "@h"),
-        ("url_many_userinfo", (_HTTPS + "u:p@h ") * 3_500),
-        ("url_many_enc2", (_ENC2_SLASH + "u%253Ap%2540h ") * 1_600),
-        ("https_ats_sp_50k", _HTTPS + "@ " * 25_000),
-        ("https_bare_at_50k", (_HTTPS + "@") * 5_555),
-        ("https_bare_user_at_50k", (_HTTPS + "a@h ") * 4_166),
+    # Strictly linear O(N) timings on 50k adversarial payloads
+    for label, payload in (
+        ("kv_unclosed_many", _join(_API_KEY_WORD, '="') * 2_000),
+        ("bearer_unclosed_many", _join(_BEARER, ' "') * 2_000),
+        ("alpha_50k", "a" * 50_000),
+        ("url_long_host_50k", _join(_HTTPS, "a" * 50_000)),
+        ("url_no_at_50k", _join("a" * 25_000, "://", "b" * 25_000)),
+        ("url_at_far_50k", _join("a" * 25_000, "://", "b" * 25_000, "@h")),
+        ("bs_json_50k", "\\" * 50_000 + _join('"', _PW_WORD, '":"x"')),
         ("json_esc_rep_50k", _join('\\"', _TOK_WORD, '\\":\\"a\\"') * 3_500),
-        ("at_pairs", "a@" * 25_000),
-        ("colon_pairs_at", "a:" * 25_000 + "@"),
-        ("dbl_slashes", "//" * 25_000),
-        ("pct40", "%40" * 16_666),
-        ("pct2540", "%2540" * 10_000),
-        ("bs_json", "\\" * 50_000 + _join('"', _PW_WORD, '":"x"')),
-        ("kv_many_benign", "foo=bar " * 6_250),
-        ("kv_many_secret", (_PW_WORD + "=abc ") * 3_800),
-        ("csi_spam", "\x1b[" * 25_000),
-        ("osc_unterm", "\x1b]" + "a" * 50_000),
-        ("der_long", "MII" + "A" * 50_000),
-        ("der_near_miss", ("MII" + "A" * 40 + "!") * 1_000),
-        ("ppk_huge_cnt", _join(_PPK_PRIV, " 99999999\n", "A" * 50_000)),
-        ("digest_pairs", _join(_DIGEST, " ", "a=b," * 12_000)),
-        ("hdr_crlf_spam", _join("\r\n", _X_AUTH_TOK, ": a") * 3_000),
-        ("export_quotes", "export " + '"' * 50_000),
-        ("cli_u_spam", "-u " * 16_666),
-        ("cli_u_many_creds", _join("-u ", "a", ":", "b ") * 7_100),
-        ("bearer_spam", (_BEARER + " ") * 7_000),
-        ("red_concat", _RED * 5_000),
-        ("red_spaced", (_RED + " ") * 4_500),
-        ("clean_ascii", "a" * 50_000),
-        ("mixed_mii_ghp", _join("MII", "gh", "p_", "a" * 10, " ") * 3_000),
-    ],
-)
-def test_sanitize_50k_timings_under_50ms(name, payload):
-    # Assert strict linear bound < 0.05s (median-of-3 retry guards against single-trial GC jitter).
-    start = time.perf_counter()
-    once = js.sanitize_diagnostic(payload)
-    elapsed = time.perf_counter() - start
-    if elapsed >= 0.05:
-        trials = [elapsed]
-        for _ in range(2):
-            t0 = time.perf_counter()
-            once = js.sanitize_diagnostic(payload)
-            trials.append(time.perf_counter() - t0)
-        elapsed = sorted(trials)[1]
-    assert elapsed < 0.05, f"{name} took {elapsed:.4f}s (>= 0.05s)"
-    assert js.sanitize_diagnostic(once) == once
+        ("newline_kv_spam", _join(_TOK_WORD, ":\n", "x ") * 5_000),
+        ("hdr_crlf_spam", _join("\r\n", _AUTH_HDR, ": a") * 2_500),
+    ):
+        t0 = time.perf_counter()
+        out = fb(payload, max_len=None, single_line=True)
+        elapsed = time.perf_counter() - t0
+        if elapsed >= 0.2:
+            trials = [elapsed]
+            for _ in range(2):
+                s0 = time.perf_counter()
+                out = fb(payload, max_len=None, single_line=True)
+                trials.append(time.perf_counter() - s0)
+            elapsed = sorted(trials)[1]
+        assert elapsed < 0.2, f"fallback {label} took {elapsed:.4f}s (>= 0.2s)"
+        assert fb(out, max_len=None, single_line=True) == out
