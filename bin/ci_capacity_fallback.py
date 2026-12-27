@@ -162,6 +162,9 @@ class FreeCloudProvider:
     docs_url: str
     flex_default_label: Optional[str] = None
     disabled_reason: str = "disabled"
+    billing_credit_usd_per_month: Optional[float] = None
+    invoice_credit_unverified: bool = False
+    card_required: bool = False
 
 
 @dataclass(frozen=True)
@@ -312,10 +315,21 @@ def _load_private_free_cloud(raw: Any) -> PrivateFreeCloudPolicy:
         url = entry.get("docs_url")
         if not isinstance(url, str) or not re.fullmatch(r"https://[^\s]+", url):
             raise ValueError(f"invalid docs_url for {name}")
+        credit = entry.get("billing_credit_usd_per_month")
+        if "billing_credit_usd_per_month" in entry and (
+            type(credit) not in (int, float) or _finite(credit) is None or credit < 0
+        ):
+            raise ValueError(f"invalid billing_credit_usd_per_month for {name}")
+        unverified = entry.get("invoice_credit_unverified", False)
+        card_required = entry.get("card_required", False)
+        if type(unverified) is not bool or type(card_required) is not bool:
+            raise ValueError(f"{name}: invoice_credit_unverified and card_required must be boolean")
         providers[name] = FreeCloudProvider(
             name=name, free_minutes_per_month=minutes, default_label=default, labels=labels,
             rate_per_min_usd=rate, no_card_advertised=no_card, enabled=enabled,
             docs_url=url, flex_default_label=flex, disabled_reason=reason,
+            billing_credit_usd_per_month=credit, invoice_credit_unverified=unverified,
+            card_required=card_required,
         )
     if order[-2:] != ("self-hosted", "block") or set(order[:-2]) - providers.keys():
         raise ValueError("private_free_cloud.fallback_order must name configured providers followed by self-hosted and block")
@@ -2043,9 +2057,18 @@ def _private_fallback(policy: Optional[PrivateFreeCloudPolicy], args: argparse.N
                 label = args.preferred_label
             elif args.flex and provider.flex_default_label:
                 label = provider.flex_default_label
-            return {**base, "action": "use_runner", "provider": name, "runner_label": label,
-                    "ci_runner_var": policy.runner_variable, "ci_runner_value": label,
-                    "remaining_chain": list(policy.fallback_order[index + 1:])}
+            decision = {
+                **base, "action": "use_runner", "provider": name, "runner_label": label,
+                "ci_runner_var": policy.runner_variable, "ci_runner_value": label,
+                "remaining_chain": list(policy.fallback_order[index + 1:]),
+            }
+            if provider.billing_credit_usd_per_month is not None:
+                decision.update(
+                    billing_credit_usd_per_month=provider.billing_credit_usd_per_month,
+                    invoice_credit_unverified=provider.invoice_credit_unverified,
+                    card_required=provider.card_required,
+                )
+            return decision
         skipped.append({"provider": name, "reason": reason})
 
     return {**base, "action": "block", "runner_label": None,
@@ -2170,6 +2193,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 print(json.dumps(decision, indent=2, sort_keys=True))
             else:
                 print(f"{decision['action']}: {decision.get('runner_label') or decision['reason']}")
+                if decision.get("invoice_credit_unverified"):
+                    print("Metered runner: verify the billing credit on the first invoice with usage.")
                 if decision["action"] == "refuse_third_party":
                     print("Safe target: github-hosted. Trusted same-repo private jobs may use owned self-hosted runners."
                           if "trusted_private_same_repo_target" in decision else "Safe target: github-hosted.")

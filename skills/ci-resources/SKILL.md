@@ -19,7 +19,7 @@ Heavy builds and full test suites run on CI first (`load-watch ci decide <dir> r
 | Need | Pick | Why & reference |
 | --- | --- | --- |
 | macOS arm64 CI (bottle, desktop) | Private org repo: on-demand Tart or capped WarpBuild opt-in. Public repo: GitHub `macos-26`, with WarpBuild fallback on outage or 3 vCPU/7 GB OOM | Use versioned labels and verify the runner started |
-| Linux x64 CI (general) | Private org repo: Groundbox → Ubicloud (parked) → Blacksmith → owned ephemeral overflow → block. Public repo: GitHub `ubuntu-latest`, with WarpBuild fallback on runner failure | Free public runner by default |
+| Linux x64 CI (general) | Private org repo: Groundbox → Ubicloud → Blacksmith → owned ephemeral overflow → block. Public repo: GitHub `ubuntu-latest`, with WarpBuild fallback on runner failure | Free public runner by default |
 | MIT / SIPB container builds | Recovered private repos follow the private Linux runner policy. Verify registry access separately. | `forgejo.mit.edu/djbclark/*` is treated as lost as of 2026-12-14. Recovery uses local history and private `frdminc` repositories. The `SIPB/*` upstreams on `forgejo.mit.edu` remain public. On 2026-12-26, Hyades `*.sipb.cloud` deployment recovery and `hyades-podman` were retired, and `frdminc/hyades-bench` was archived. |
 | Local Linux Docker, Compose, `buildx`, `Forge`, k3s, `kiri machine` | [`../kiri/SKILL.md`](../kiri/SKILL.md) (`kiri`, default `docker` context on `bigmac`) | Fast shared microVM (~2.5 ms start; keeps `8180`/`4432` off Caddy `80`/`443`) |
 | Offline root Linux gate (`~/src/cfengine-all`), per-container VM isolation | [`../apple-container/SKILL.md`](../apple-container/SKILL.md) (`container --network none`) | Hardware microVM per container; `bgrun` wraps with `bgrun-container-guard` |
@@ -34,15 +34,20 @@ capacity fallback. Public fork PRs never execute on self-hosted runners.
 Personal private repositories use repo-level registration unless transferred
 to an organization. Defer a permanent macOS runner.
 
-**2026-12-27.** Prefer live, no-card Groundbox (3,000 free Linux x64
-2-vCPU minutes/month, half-rate Flex when jobs can wait). Ubicloud's $2.50
-credit covers 1,250 minutes at $0.002/min, with 30 GB cache and SSH debug.
-VMs, Managed Postgres, Kubernetes and AI inference share the credit.
-Keep Ubicloud parked until repository connection (Step 2) and payment
-setup are resolved. Blacksmith is the live fallback (3,000 free minutes).
-Use ephemeral owned slots for overflow and trusted internal jobs, then
-block when capacity runs out. Keep automatic billing disabled. WarpBuild is
-an emergency/macOS opt-in under the existing $2/job and $10/month caps in
+**2026-12-27.** Prefer live, no-card Groundbox (3,000 Linux x64 2-vCPU
+minutes/month, half-rate Flex), then live Ubicloud standard Linux, then
+Blacksmith (3,000 free minutes). Ubicloud has 30 GB cache per repo with
+transparent cache on and SSH debugging. Its $2.50 invoice credit can cover
+2,000 standard 2-vCPU minutes at $0.00125/min, with 1,250 retained as the
+advertised planning floor. Verify the first invoice with usage. VMs,
+Managed Postgres, Kubernetes and AI inference share the credit. Keep premium
+disabled. Ubicloud's required card is the approved exception, limited to
+$5/year by the virtual card. The $5 console cutoff checks every five minutes.
+Keep payment methods off the other providers.
+
+Use ephemeral owned slots for overflow and trusted internal jobs, then block
+when capacity runs out. WarpBuild is an emergency/macOS opt-in under the
+existing $2/job and $10/month caps in
 [`config/ci-capacity.toml`](../../config/ci-capacity.toml).
 
 Restrict `groundbox-for-organizations` and `ubicloud-managed-runners` to

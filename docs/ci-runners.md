@@ -4,7 +4,7 @@
 
 | Scope | Runner policy |
 |---|---|
-| Private `frdminc` Linux x64 | Use Groundbox → Ubicloud (parked) → Blacksmith → owned ephemeral overflow on `vps-hub` or eligible `bigmac` slots. Block when exhausted or unavailable. |
+| Private `frdminc` Linux x64 | Use Groundbox → Ubicloud → Blacksmith → owned ephemeral overflow on `vps-hub` or eligible `bigmac` slots. Block when exhausted or unavailable. |
 | Private macOS if needed | Use an admitted on-demand Tart guest or opt in to capped WarpBuild for an eligible job. Defer a permanent macOS runner. |
 | Public `frdminc` | Keep free GitHub-hosted Linux and macOS and [fork-CI offload](fork-ci-offload.md). Use paid capacity only as an opt-in fallback when the hosted pool stalls or fails. Public fork PRs never run on self-hosted capacity. |
 | Personal private `djbclark/*` | Use repo-level self-hosted registration or transfer into `frdminc` for organization runner groups and org-only Blacksmith/WarpBuild access. |
@@ -14,13 +14,14 @@
 | Order | Runner | Free 2-vCPU minutes/month | Reference rate (Dec 27 planning snapshot) |
 |---|---|---:|---:|
 | 1 | [Groundbox](https://groundbox.dev), `groundbox-2vcpu-ubuntu-2404` | 3,000, live with no card. Flex uses half the allowance per minute. | $0.0035/min, billed per second |
-| 2 | [Ubicloud](https://www.ubicloud.com/docs), `ubicloud-standard-2-ubuntu-2404` | 1,250 at 2 vCPU via $2.50/month credit. Parked pending repository connection (Step 2) and payment method. | $0.002/min at 2 vCPU |
+| 2 | [Ubicloud](https://www.ubicloud.com/docs), `ubicloud-standard-2-ubuntu-2404` | 1,250 advertised. Live for workflow label changes, with a $2.50/month invoice credit pending verification. | $0.00125/min at standard 2 vCPU |
 | 3 | [Blacksmith](https://www.blacksmith.sh/pricing), `blacksmith-2vcpu-ubuntu-2404` | 3,000 | $0.004/min |
 | 4 | Owned ephemeral Linux runners | Available `vps-hub` and eligible `bigmac` slots | — |
 
 The live Groundbox and Blacksmith allowances total 6,000 free 2-vCPU
 minutes/month, or up to 9,000 when Groundbox jobs can use Flex. The
-organization's Dec 27 Groundbox dashboard shows Linux x86-64 on Free,
+organization's Dec 27 Groundbox dashboard shows a Jan 27 reset without
+rollover, Linux x86-64 on Free,
 macOS and Windows waitlisted, 20 concurrent jobs, one hour per job and
 5 GB of build cache (automatic for Gradle, Turborepo, sccache and Bazel).
 Keep Groundbox card-free and leave account-wide
@@ -30,7 +31,8 @@ its allowance runs out, use the ordered recommendation for subsequent jobs.
 
 Owned slots also serve trusted same-repo internal jobs that require our
 infrastructure. Skip unavailable or exhausted providers and block once the
-free chain and owned slots run out. Keep automatic billing disabled.
+free chain and owned slots run out. Apply Ubicloud’s approved billing exception
+only within the controls below.
 [WarpBuild](https://www.warpbuild.com/pricing) has no recurring free allowance.
 It is an emergency or macOS opt-in only, under the existing $2/job and $10/month
 caps ($0.008/min Linux 4x and $0.08/min macOS 6x for reference).
@@ -67,17 +69,27 @@ bin/ci-capacity-fallback private-fallback --repo frdminc/techno-euphora \
 
 The read-only router verifies repository privacy with authenticated `gh`.
 Pass `--exhausted` or `--unavailable` once per affected provider, including
-`self-hosted` when owned slots cannot take the job. The router skips disabled
-Ubicloud and reports the reason. Pass `--flex` to prefer the selected
+`self-hosted` when owned slots cannot take the job. The router reports why it skipped any disabled provider. Pass `--flex` to prefer the selected
 provider's configured Flex label or `--preferred-label` to choose another
 label offered by that provider. Apply the reported `ci_runner_value` only
 after checking free balance and runner access. When the router returns
 `block`, hold the job. Clearing the variable reactivates the Groundbox default.
 
-Ubicloud offers 30 GB free cache per repository and SSH debugging of running
-jobs. VMs, Managed Postgres, Kubernetes and AI inference share the $2.50
-monthly credit. Recheck the applicable SKU price before activation. Keep its entry disabled until onboarding is resolved and
-the operator approves activation with automatic billing disabled.
+Ubicloud requires a card and meters usage monthly. The $2.50 credit applies
+at invoicing, so the console can show `Remaining Credits $0.00` before an
+invoice offsets usage. Verify the credit line on the first invoice with usage
+before assuming it is free. At $0.00125/min, $2.50 can cover up to 2,000
+standard 2-vCPU minutes if no other service consumes the credit. Retain the
+advertised 1,250-minute allowance in the policy for conservative planning.
+VMs, Managed Postgres, Kubernetes and AI inference share the credit.
+
+The operator approved Ubicloud for Step 4 workflow labels. Its Privacy.com
+virtual card has a $5/year hard limit. The $5 console cutoff checks every
+five minutes and can lag actual spend. Keep premium runners disabled and
+keep payment methods off the other providers. Ubicloud provides 30 GB cache
+per repo, transparent cache is on, and SSH debugging is available for running
+jobs. Use Linux x86-64 `ubicloud-standard-{2,4,8,16,30,60}-ubuntu-{2204,2404}`
+or Linux ARM `ubicloud-standard-{2,4,8,16,30}-arm-ubuntu-{2204,2404}`.
 See the [staged setup and enforcement](ci-self-hosted.md) for private
 allowlists, rollout checks and lint.
 

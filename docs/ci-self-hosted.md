@@ -1,16 +1,20 @@
 # Staged private GitHub Actions runner setup
 
 The 2026-12-27 private Linux x64 policy starts with live, no-card Groundbox
-(3,000 free 2-vCPU minutes/month, half-rate Flex), then Ubicloud (1,250 at
-$0.002/min, parked pending repository connection and payment setup), then live
-Blacksmith (3,000). Ubicloud's 30 GB cache and SSH debugging come with the
-runner service. VMs, Managed Postgres, Kubernetes and AI inference share its
-$2.50 monthly credit.
+(3,000 free 2-vCPU minutes/month, half-rate Flex), then live Ubicloud
+(standard 2 vCPU at $0.00125/min), then live Blacksmith (3,000). Ubicloud has
+30 GB free cache per repo, transparent cache enabled and SSH debugging.
+Its $2.50 monthly credit is applied at invoicing and is shared with VMs,
+Managed Postgres, Kubernetes and AI inference. Verify the first invoice with
+usage before treating Ubicloud as free. At the standard rate the credit can
+cover 2,000 minutes, with 1,250 retained as the advertised planning floor.
 
 Reserve ephemeral `vps-hub` and eligible `bigmac` slots for overflow and
 trusted internal jobs. Block when free capacity and owned slots run out.
-Keep automatic billing disabled. WarpBuild is an emergency or macOS opt-in
-under $2/job and $10/month caps. Public repos stay on free GitHub-hosted CI
+Ubicloud's required card is the only approved payment method exception, with
+a $5/year card limit and a $5 console cutoff that checks every five minutes.
+WarpBuild is an emergency or macOS opt-in under $2/job and $10/month caps.
+Public repos stay on free GitHub-hosted CI
 with [fork-CI offload](fork-ci-offload.md) and opt-in fallback for hosted failures.
 
 Set both `groundbox-for-organizations` and `ubicloud-managed-runners` to
@@ -354,7 +358,7 @@ trusted-event and fork restrictions apply.
 
 1. **Pilot cloud capacity.** Verify app scope, eligible workflow permissions,
    runner labels and free balances. Confirm Groundbox runs on the selected
-   private repos. Keep Ubicloud disabled while onboarding is pending.
+   private repos. Use Ubicloud standard labels only and verify the invoice credit.
    Coordinate Blacksmith availability with Skydive.
 2. **Pilot owned overflow.** Verify approval and visibility settings and a
    representative workflow per host. Confirm ephemeral teardown, log

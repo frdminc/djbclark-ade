@@ -173,16 +173,29 @@ docs_url = "https://groundbox.dev"
 
 [[private_free_cloud.providers]]
 name = "ubicloud"
-enabled = false
-disabled_reason = "requires_payment_method_and_repo_connect"
+enabled = true
+# Advertised floor. The invoice credit could cover 2,000 standard-2 minutes once verified.
 free_minutes_per_month = 1250
 default_label = "ubicloud-standard-2-ubuntu-2404"
 labels = [
-    "ubicloud-standard-2-ubuntu-2404", "ubicloud-standard-4-ubuntu-2404",
-    "ubicloud-standard-8-ubuntu-2404", "ubicloud-standard-16-ubuntu-2404",
+    "ubicloud-standard-2-ubuntu-2204", "ubicloud-standard-2-ubuntu-2404",
+    "ubicloud-standard-4-ubuntu-2204", "ubicloud-standard-4-ubuntu-2404",
+    "ubicloud-standard-8-ubuntu-2204", "ubicloud-standard-8-ubuntu-2404",
+    "ubicloud-standard-16-ubuntu-2204", "ubicloud-standard-16-ubuntu-2404",
+    "ubicloud-standard-30-ubuntu-2204", "ubicloud-standard-30-ubuntu-2404",
+    "ubicloud-standard-60-ubuntu-2204", "ubicloud-standard-60-ubuntu-2404",
+    "ubicloud-standard-2-arm-ubuntu-2204", "ubicloud-standard-2-arm-ubuntu-2404",
+    "ubicloud-standard-4-arm-ubuntu-2204", "ubicloud-standard-4-arm-ubuntu-2404",
+    "ubicloud-standard-8-arm-ubuntu-2204", "ubicloud-standard-8-arm-ubuntu-2404",
+    "ubicloud-standard-16-arm-ubuntu-2204", "ubicloud-standard-16-arm-ubuntu-2404",
+    "ubicloud-standard-30-arm-ubuntu-2204", "ubicloud-standard-30-arm-ubuntu-2404",
 ]
-rate_per_min_usd = 0.002
+rate_per_min_usd = 0.00125
+billing_credit_usd_per_month = 2.50
+invoice_credit_unverified = true
+card_required = true
 no_card_advertised = false
+transparent_cache = true
 cache_gb = 30
 docs_url = "https://www.ubicloud.com/docs"
 
