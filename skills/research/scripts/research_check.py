@@ -135,7 +135,8 @@ def _fallback_sanitize_diagnostic(
             return f"{prefix}{q}[REDACTED]{q}"
         return f"{prefix}[REDACTED]"
 
-    s = re.sub(r"(?i)([a-z][a-z0-9+.-]*://)[^/\s@]+@", r"\1[REDACTED]@", s)
+    if "://" in s and "@" in s:
+        s = re.sub(r"(?i)([a-z][a-z0-9+.-]{0,15}://)[^/\s@]+@", r"\1[REDACTED]@", s)
     s = re.sub(
         r"""(?i)(Bearer[ \t]+)("(?:\\[^\r\n]|[^"\\\r\n])*\\?"?|'(?:\\[^\r\n]|[^'\\\r\n])*\\?'?|[^\s"']+)""",
         _redact_quoted_or_raw,
@@ -406,15 +407,23 @@ def load_evidence(run: Path) -> list[dict[str, Any]]:
 
 def save_evidence(run: Path, rows: list[dict[str, Any]]) -> None:
     path = run / "evidence.jsonl"
-    lines: list[str] = []
+    encoded_lines: list[bytes] = []
+    total_bytes = 0
     for row in rows:
         clean = {k: v for k, v in row.items() if not k.startswith("_")}
         try:
-            lines.append(json.dumps(clean, ensure_ascii=False, allow_nan=False) + "\n")
+            encoded_line = json.dumps(clean, ensure_ascii=False, allow_nan=False).encode("utf-8")
         except (TypeError, ValueError) as exc:
             die(f"cannot serialize {path}: {exc}")
+        if len(encoded_line) > MAX_EVIDENCE_LINE_BYTES:
+            die(f"cannot write {path}: evidence line exceeds {MAX_EVIDENCE_LINE_BYTES} byte limit")
+        line_bytes = encoded_line + b"\n"
+        total_bytes += len(line_bytes)
+        if total_bytes > MAX_EVIDENCE_BYTES:
+            die(f"cannot write {path}: evidence exceeds {MAX_EVIDENCE_BYTES} byte limit")
+        encoded_lines.append(line_bytes)
     try:
-        _atomic_write_text(path, "".join(lines), mode=0o600)
+        _atomic_write_bytes(path, b"".join(encoded_lines), mode=0o600)
     except OSError as exc:
         die(f"cannot write {path}: {exc}")
 
@@ -828,19 +837,25 @@ def cmd_fetch(source_id: str, url: str, run: Path, via_proxy: bool = False) -> i
     else:
         raw = body.decode("utf-8", "replace")
         text = html_to_text(raw) if "<" in raw[:2000] and "html" in ctype.lower() or raw.lstrip().lower().startswith(("<!doctype", "<html")) else raw
-    try:
-        if out_dir.is_symlink():
-            die(f"refusing symlinked sources directory: {out_dir}")
-        out_dir.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
-        die(f"cannot create {out_dir}: {exc}")
     safe_url = sanitize_diagnostic(url)
     safe_ctype = sanitize_diagnostic(ctype)
     safe_final = sanitize_diagnostic(final)
     header = (f"# source_id: {source_id}\n# url: {safe_url}\n# content_type: {safe_ctype}\n# http_status: {status}\n"
               f"# final_url: {safe_final}\n# via_proxy: {'true' if proxied else 'false'}\n\n")
     try:
-        _atomic_write_text(out, header + text, mode=0o600)
+        payload = (header + text).encode("utf-8")
+    except UnicodeEncodeError as exc:
+        die(f"cannot encode {out}: {exc}")
+    if len(payload) > MAX_SOURCE_BYTES:
+        die(f"source exceeds {MAX_SOURCE_BYTES} byte limit")
+    try:
+        if out_dir.is_symlink():
+            die(f"refusing symlinked sources directory: {out_dir}")
+        out_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        die(f"cannot create {out_dir}: {exc}")
+    try:
+        _atomic_write_bytes(out, payload, mode=0o600)
     except OSError as exc:
         die(f"cannot write {out}: {exc}")
     words = len(text.split())
@@ -1121,8 +1136,6 @@ def _sibling_runs(run: Path) -> list[Path]:
         return []
     out: list[Path] = []
     for child in entries:
-        if len(out) >= MAX_SIBLINGS:
-            break
         try:
             if child.is_symlink() or not child.is_dir():
                 continue
@@ -1130,6 +1143,8 @@ def _sibling_runs(run: Path) -> list[Path]:
                 continue
             ev = child / "evidence.jsonl"
             if not ev.is_symlink() and ev.is_file():
+                if len(out) >= MAX_SIBLINGS:
+                    die(f"more than {MAX_SIBLINGS} sibling runs; cannot verify the citation namespace")
                 out.append(child)
         except OSError:
             continue

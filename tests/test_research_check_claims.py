@@ -113,3 +113,35 @@ def test_numbers_accepts_sibling_quote(tmp_path: Path) -> None:
     )
     (b / "report.md").write_text("Own [E0002].\n", encoding="utf-8")
     assert mod.cmd_numbers(a) == 0
+
+
+def test_sibling_runs_fails_closed_above_max_siblings(tmp_path: Path, monkeypatch, capsys) -> None:
+    import pytest
+
+    mod = _load()
+    monkeypatch.setattr(mod, "MAX_SIBLINGS", 3)
+
+    run = tmp_path / "main"
+    _write_run(run, "E0001", "Fact [E0001].\n")
+
+    # Non-evidence directories and symlinks do not count toward MAX_SIBLINGS.
+    (tmp_path / "notes").mkdir()
+    sym = tmp_path / "sym-run"
+    sym.symlink_to(run)
+
+    for i in range(3):
+        _write_run(tmp_path / f"sib-{i}", f"E100{i}", f"Own [E100{i}].\n")
+
+    assert len(mod._sibling_runs(run)) == 3
+    assert mod.cmd_claims(run) == 0
+
+    _write_run(tmp_path / "sib-3", "E0001", "Dup [E0001].\n")
+    with pytest.raises(SystemExit) as exc:
+        mod._sibling_runs(run)
+    assert exc.value.code == 2
+    assert "more than 3 sibling runs" in capsys.readouterr().err
+
+    with pytest.raises(SystemExit) as exc:
+        mod.cmd_claims(run)
+    assert exc.value.code == 2
+    assert "more than 3 sibling runs" in capsys.readouterr().err

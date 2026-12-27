@@ -659,3 +659,143 @@ def test_load_evidence_preserves_unicode_separators_and_round_trips(
         mod.load_evidence(run)
     assert exc.value.code == 2
     assert ":2: bad JSON" in capsys.readouterr().err
+
+
+def test_fallback_sanitize_diagnostic_url_redaction_is_linear() -> None:
+    mod = _load()
+    san = mod._fallback_sanitize_diagnostic
+    cred = _join("user", ":", "pass")
+    for scheme in ("https", "ftp", "svn+ssh", "chrome-extension"):
+        raw = _join(scheme, "://", cred, "@example.org/path")
+        out = san(raw)
+        assert cred not in out
+        assert out == f"{scheme}://[REDACTED]@example.org/path"
+
+    for payload in (
+        "a" * 50_000,
+        ("a" * 50_000) + _join("://", cred, "@host/path"),
+        ("a" * 50_000) + "://" + ("b" * 50_000) + "@host/path",
+    ):
+        t0 = time.perf_counter()
+        out = san(payload)
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 0.2, f"fallback sanitizer took {elapsed:.3f}s on 50k input"
+        if cred in payload:
+            assert cred not in out
+
+
+def test_save_evidence_enforces_line_and_total_limits_preserving_original(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import json
+
+    mod = _load()
+    run = tmp_path / "run"
+    sources = run / "sources"
+    sources.mkdir(parents=True)
+    (sources / "s1.txt").write_text("# content_type: text/plain\nexact quote text\n", encoding="utf-8")
+    ev_path = run / "evidence.jsonl"
+
+    # Exact MAX_EVIDENCE_LINE_BYTES succeeds, then cmd_quotes adding verified_quote fails without clobbering.
+    base_row = {"id": "E0001", "source_id": "s1", "quote": "exact quote text"}
+    base_bytes = json.dumps(base_row, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    monkeypatch.setattr(mod, "MAX_EVIDENCE_LINE_BYTES", len(base_bytes))
+    monkeypatch.setattr(mod, "MAX_EVIDENCE_BYTES", 4096)
+
+    mod.save_evidence(run, [base_row])
+    original = ev_path.read_bytes()
+    assert original == base_bytes + b"\n"
+    assert len(mod.load_evidence(run)) == 1
+
+    with pytest.raises(SystemExit) as exc:
+        mod.cmd_quotes(run, update=True)
+    assert exc.value.code == 2
+    assert "evidence line exceeds" in capsys.readouterr().err
+    assert ev_path.read_bytes() == original
+    assert len(mod.load_evidence(run)) == 1
+
+    # Exact MAX_EVIDENCE_BYTES succeeds, then adding verified_quote pushes total over limit without clobbering.
+    row1 = {"id": "E0001", "source_id": "s1", "quote": "exact quote text"}
+    row2 = {"id": "E0002", "source_id": "s1", "quote": "exact quote text"}
+    total_payload = (
+        json.dumps(row1, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        + b"\n"
+        + json.dumps(row2, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        + b"\n"
+    )
+    monkeypatch.setattr(mod, "MAX_EVIDENCE_LINE_BYTES", 4096)
+    monkeypatch.setattr(mod, "MAX_EVIDENCE_BYTES", len(total_payload))
+
+    mod.save_evidence(run, [row1, row2])
+    original_total = ev_path.read_bytes()
+    assert original_total == total_payload
+    assert len(mod.load_evidence(run)) == 2
+
+    with pytest.raises(SystemExit) as exc:
+        mod.cmd_quotes(run, update=True)
+    assert exc.value.code == 2
+    assert "evidence exceeds" in capsys.readouterr().err
+    assert ev_path.read_bytes() == original_total
+    assert len(mod.load_evidence(run)) == 2
+
+
+def test_cmd_fetch_rejects_source_exceeding_max_source_bytes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    mod = _load()
+    url = "https://example.org/doc"
+    header = (
+        f"# source_id: src1\n# url: {url}\n# content_type: text/plain\n"
+        f"# http_status: 200\n# final_url: {url}\n# via_proxy: false\n\n"
+    )
+    header_len = len(header.encode("utf-8"))
+
+    monkeypatch.delenv("RESEARCH_EZPROXY_PREFIX", raising=False)
+    monkeypatch.delenv("RESEARCH_PROXY_URL", raising=False)
+    monkeypatch.setattr(mod, "MAX_SOURCE_BYTES", header_len + 10)
+
+    # Exact MAX_SOURCE_BYTES succeeds with mode 0o600.
+    monkeypatch.setattr(mod, "http_get", lambda *a, **k: (b"a" * 10, "text/plain", 200, url))
+    run_ok = tmp_path / "ok"
+    assert mod.cmd_fetch("src1", url, run_ok) == 0
+    saved_ok = run_ok / "sources" / "src1.txt"
+    assert len(saved_ok.read_bytes()) == mod.MAX_SOURCE_BYTES
+    assert stat.S_IMODE(saved_ok.stat().st_mode) == 0o600
+
+    # Plain-text response exceeding MAX_SOURCE_BYTES is rejected before creating sources/.
+    run_big = tmp_path / "big"
+    monkeypatch.setattr(mod, "http_get", lambda *a, **k: (b"a" * 11, "text/plain", 200, url))
+    with pytest.raises(SystemExit) as exc:
+        mod.cmd_fetch("src1", url, run_big)
+    assert exc.value.code == 2
+    assert f"source exceeds {mod.MAX_SOURCE_BYTES} byte limit" in capsys.readouterr().err
+    assert not (run_big / "sources").exists()
+
+    # Multi-byte UTF-8 text whose char len fits but UTF-8 byte len exceeds MAX_SOURCE_BYTES is rejected.
+    run_utf8 = tmp_path / "utf8"
+    monkeypatch.setattr(
+        mod,
+        "http_get",
+        lambda *a, **k: (("\u2026" * 5).encode("utf-8"), "text/plain", 200, url),
+    )
+    with pytest.raises(SystemExit) as exc:
+        mod.cmd_fetch("src1", url, run_utf8)
+    assert exc.value.code == 2
+    assert not (run_utf8 / "sources").exists()
+
+    # PDF extraction at MAX_PDF_TEXT_BYTES pushed over MAX_SOURCE_BYTES by header is rejected.
+    run_pdf = tmp_path / "pdf"
+    monkeypatch.setattr(mod, "MAX_SOURCE_BYTES", 10)
+    monkeypatch.setattr(mod, "MAX_PDF_TEXT_BYTES", 10)
+    monkeypatch.setattr(mod.shutil, "which", lambda name: "/usr/bin/pdftotext")
+    monkeypatch.setattr(mod, "_extract_pdf_text", lambda body, tool: "p" * 10)
+    monkeypatch.setattr(mod, "http_get", lambda *a, **k: (b"%PDF-1.4 sample", "application/pdf", 200, url))
+    with pytest.raises(SystemExit) as exc:
+        mod.cmd_fetch("src1", url, run_pdf)
+    assert exc.value.code == 2
+    assert f"source exceeds {mod.MAX_SOURCE_BYTES} byte limit" in capsys.readouterr().err
+    assert not (run_pdf / "sources").exists()
