@@ -1,0 +1,9 @@
+{
+  "id": "ade-baton-quota-gate",
+  "name": "ADE Baton quota gate",
+  "description": "Refuses Baton [Handoff writer] agent creation when the target provider's quota pool has no headroom above its floor, judged from a fresh `aiuse --available --json` read. Fail closed: an unreadable or missing aiuse reading also refuses. ADE_BATON_QUOTA_GATE=off disables the gate.",
+  "version": "0.1.0",
+  "requirements": {
+    "paseo": ">=0.21.0"
+  }
+}

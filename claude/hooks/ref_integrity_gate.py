@@ -93,7 +93,7 @@ DIGITS = "0123456789abcdefghijklmnopqrstuvwxyz"
 REF_LINE = re.compile(r"^Ref:")
 # The form is closed on purpose: nothing outside it is ever echoed into the block reason (a
 # Ref line can carry text from untrusted content or secrets, and the reason reads like a harness order).
-REF_FORM = re.compile(r"^Ref: ([A-Z0-9_]{1,32})-([0-9a-z]{1,13})$")
+REF_FORM = re.compile(r"^Ref: ([A-Z0-9_]{1,32})-([0-9a-z]{1,13})(?: \d{4}-\d{2}-\d{2}_\d{2}:\d{2}:\d{2})?$")
 SAFE_BOT = re.compile(r"[A-Z0-9_]{1,32}")
 SAFE_AGENT_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 HERALD_LABEL_KEY = "herald.role"
@@ -555,6 +555,22 @@ def compact_epoch_id(path: str) -> str | None:
     return "initial" if base == 0 else None
 
 
+def ref_identity(line: str) -> tuple[str, str] | None:
+    """The issued identity (BOT, id) of a Ref line, stamp or bare; None when malformed."""
+    if not line:
+        return None
+    m = REF_FORM.match(line.strip())
+    return (m[1], m[2].lower()) if m else None
+
+
+def _same_ref(a: str, b: str) -> bool:
+    """Same issued Ref across the stamped and bare spellings; raw equality fallback."""
+    ia, ib = ref_identity(a), ref_identity(b)
+    if ia and ib:
+        return ia == ib
+    return a == b
+
+
 def used_earlier(path: str, ref_line: str, message: str) -> bool:
     """True when an earlier main-thread assistant message of this transcript already ended with
     `ref_line` (evaluated on each message's complete grouped text). The current message is normally
@@ -565,7 +581,10 @@ def used_earlier(path: str, ref_line: str, message: str) -> bool:
     messages, current_turn = assistant_messages(path)
     if not messages:
         return False
-    ends = [m for m in messages if last_line(m[1]) == ref_line]
+    # One issued id is one Ref however it is spelled: compare identities, not raw
+    # last lines, so a stamped and a bare form of the same id cannot both end posts.
+    target = ref_identity(ref_line)
+    ends = [m for m in messages if target is not None and ref_identity(last_line(m[1])) == target]
     if ends:
         cur_mid, cur_text, cur_blocks, cur_turn = ends[-1]
         is_current_turn_tail = cur_turn == current_turn and ends[-1] is messages[-1]
@@ -664,7 +683,7 @@ def _reserved_ref_path(root: str, session: str) -> str:
 def _read_reserved_ref(path: str) -> str:
     try:
         with open(path, encoding="utf-8") as fh:
-            return fh.read(64).strip()
+            return fh.read(256).strip()
     except (OSError, UnicodeError):
         return ""
 
@@ -679,7 +698,7 @@ def reserve_ref(bot: str, session: str, *, exclude: str | None = None) -> str | 
         with _state_lock(root):
             ref = _read_reserved_ref(path)
             form = REF_FORM.fullmatch(ref)
-            if form and ref != exclude and issued_ref(form[2])[0] == form[1]:
+            if form and not (exclude and _same_ref(ref, exclude)) and issued_ref(form[2])[0] == form[1]:
                 return ref
             if ref := mint_ref(bot, session, exclude=exclude):
                 _atomic_write_private(path, ref + "\n")
@@ -697,7 +716,8 @@ def consume_reserved_ref(session: str, line: str) -> None:
         root = state_dir()
         path = _reserved_ref_path(root, session)
         with _state_lock(root):
-            if _read_reserved_ref(path) == line:
+            reserved = _read_reserved_ref(path)
+            if reserved and _same_ref(reserved, line):
                 os.unlink(path)
     except OSError:
         pass

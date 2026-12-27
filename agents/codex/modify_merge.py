@@ -34,6 +34,40 @@ HERMES_MCP_HEADERS_HELPER = (
     "sudo-secretspec run --reason 'hermes mcp auth header' -- "
     "/bin/sh -c 'printf \"{\\\"Authorization\\\":\\\"Bearer %s\\\"}\" \"$HERMES_MCP_TOKEN\"'"
 )
+# Keys of a Codex [mcp_servers.<name>] entry that are the operator's tool policy, not how or with what
+# credentials the client reaches the server. When ADE rewires the Hermes entry (loopback on the Hermes host,
+# Funnel HTTPS elsewhere) only these live keys survive; everything else (url, command/args/env, static or env
+# headers, bearer tokens, auth/oauth/oauth_resource/scopes, http_headers_helper_env_vars, environment_id and
+# any key Codex adds later) is dropped. Default-deny: an unknown key costs one re-set setting, never a stale
+# credential sent to a different server.
+_HERMES_POLICY_KEYS = frozenset({
+    "default_tools_approval_mode",
+    "enabled",
+    "enabled_tools",
+    "disabled_tools",
+    "required",
+    "startup_timeout_sec",
+    "startup_timeout_ms",
+    "tool_timeout_sec",
+    "supports_parallel_tool_calls",
+    "tool_input_schema_max_bytes",
+    "omit_tools_from",
+    "startup_readiness",
+    "tools",
+})
+
+
+def _keep_policy_only(live_mcp: dict[str, Any]) -> None:
+    """Reduce live_mcp["hermes"] to its policy keys in place; drop the entry if none remain."""
+    live_hermes = live_mcp.get("hermes")
+    if not isinstance(live_hermes, dict):
+        live_mcp.pop("hermes", None)
+        return
+    kept = {k: v for k, v in live_hermes.items() if k in _HERMES_POLICY_KEYS}
+    if kept:
+        live_mcp["hermes"] = kept
+    else:
+        live_mcp.pop("hermes", None)
 _HOST_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
@@ -102,11 +136,10 @@ def _apply_hermes_mcp(
     if host == hermes_host:
         desired_mcp["hermes"] = {"url": HERMES_LOCAL_URL}
         desired["mcp_servers"] = desired_mcp
-        # Drop any stale remote auth helper when switching back to the Hermes host loopback bridge.
-        live_hermes = live_mcp.get("hermes")
-        if isinstance(live_hermes, dict) and "http_headers_helper" in live_hermes:
-            cleaned = {k: v for k, v in live_hermes.items() if k != "http_headers_helper"}
-            live_mcp["hermes"] = cleaned
+        # Drop any stale remote transport or auth (helper, headers, bearer, oauth) when switching back to the
+        # Hermes host loopback bridge; keep only the operator's tool-policy keys.
+        if "hermes" in live_mcp:
+            _keep_policy_only(live_mcp)
             live["mcp_servers"] = live_mcp
         return desired, live
 
@@ -116,9 +149,11 @@ def _apply_hermes_mcp(
             "http_headers_helper": HERMES_MCP_HEADERS_HELPER,
         }
         desired["mcp_servers"] = desired_mcp
-        # Replace any prior live loopback entry cleanly rather than merging stale fields.
+        # Replace the prior live transport and auth (loopback URL, stdio command, static or env headers, oauth)
+        # cleanly so no stale field is merged into the Funnel route, but keep the operator's tool-policy keys such
+        # as default_tools_approval_mode, enabled/enabled_tools/disabled_tools and tool timeouts.
         if "hermes" in live_mcp:
-            live_mcp.pop("hermes", None)
+            _keep_policy_only(live_mcp)
             live["mcp_servers"] = live_mcp
         return desired, live
 

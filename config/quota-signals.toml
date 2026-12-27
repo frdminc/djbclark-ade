@@ -20,16 +20,8 @@ family = "gemini"
 provider = "antigravity"
 family = "claude_gpt"
 
-# Cursor included usage and Grok Bot are independent. Composer draws third_party.
+# The X Subscription has one weekly pool across Grok Bot, Grok Build, legacy
+# Cursor, Bugbot, and Grok Chat, with shared prepaid Additional Usage credits
+# for overflow. Observability only; never_route applies to automatic routing.
 [[pools]]
-provider = "cursor"
-family = "total"
-[[pools]]
-provider = "cursor"
-family = "auto"
-[[pools]]
-provider = "cursor"
-family = "third_party"
-[[pools]]
-provider = "cursor"
-family = "grok_bot"
+provider = "grok"

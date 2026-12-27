@@ -15,6 +15,7 @@ import {
   resolvePluginRoot,
   runDecision,
   validName,
+  validLeadTabName,
 } from "./name-lib.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -467,8 +468,15 @@ test("the watcher launch guard rejects repo cwd and previously occupied windows"
   const ctx = { paseo: d.paseo };
   await guard({ request }, ctx);
   await assert.rejects(guard({ request: { ...request, cwd: gitDir.repo } }, ctx), /fresh home workspace/);
-  d.state.agents.push(agentRec());
+  const other = agentRec({ id: "other-agent" });
+  d.state.agents.push(other);
   await assert.rejects(guard({ request }, ctx), /fresh home workspace/);
+  d.state.agents.length = 0;
+  d.state.agents.push(agentRec({ id: "self-agent" }));
+  await guard({ request: { ...request, agentId: "self-agent" } }, ctx);
+  d.state.windows[WID].workspaceDirectory = join(tmpdir(), "paseo-ws-not-home");
+  d.state.windows[WID].cwd = userInfo().homedir;
+  await guard({ request: { ...request, agentId: "self-agent" } }, ctx);
   await guard({ request: { ...request, reason: "resume" } }, ctx);
 });
 
@@ -527,4 +535,101 @@ test("Build 9 title_locked settles the window without treating it as an error", 
   assert.equal(locked.reason, "title_locked");
   assert.equal((await handleAgentEvent(hookAgent(a), { paseo: d.paseo }, deps)).reason, "window settled");
   assert.equal(attempts, 1);
+});
+
+
+test("prefixes a structured successor tab in an already-settled workspace", async () => {
+  const first = agentRec({ id: "first", cwd: gitDir.repo, createdAt: T0 });
+  const lead = agentRec({ id: "successor", cwd: gitDir.repo, createdAt: T1,
+    title: "Queue reliability", labels: { "ade.box": "LEAD" } });
+  const d = fakeDaemon({ agents: [first, lead], windowTitle: "Custom workspace" });
+  const updates = [];
+  const ref = d.paseo.agents.ref;
+  d.paseo.agents.ref = (id) => ({
+    ...ref(id),
+    update: async ({ title }) => {
+      assert.equal(id, lead.id);
+      updates.push(title);
+      lead.title = title;
+    },
+  });
+  const deps = baseDeps({ settled: new Set([WID]) });
+  const event = hookAgent(lead);
+  assert.equal((await handleAgentEvent(event, d, deps)).outcome, "renamed-tab");
+  assert.equal((await handleAgentEvent(event, d, deps)).outcome, "skip");
+  assert.deepEqual(updates, ["LEAD Queue reliability"]);
+  assert.deepEqual(d.state.calls, []);
+});
+
+
+test("rejects malformed or unsafe lead titles", () => {
+  for (const bad of [null, "lead repo", "LEADER", "LEAD\nrepo", "LEAD\trepo", "LEAD repo ",
+    "LEAD \u202Erepo", "LEAD \u0000repo", "LEAD \uD800", "LEAD \uE000", "LEAD " + "x".repeat(96)]) {
+    assert.equal(validLeadTabName(bad), false);
+  }
+  assert.equal(validLeadTabName("LEAD Queue"), true);
+});
+
+test("CLI fallback uses the injected environment and verifies the daemon before updating", async () => {
+  for (const [id, serverId, expected, count] of [
+    [LEAD, "matching", "renamed-tab", 2],
+    [LEAD, "different", "tab-rename-error", 1],
+    [LEAD, undefined, "tab-rename-error", 0],
+    ["--host=elsewhere", "matching", "tab-rename-error", 0],
+    ["not-a-uuid", "matching", "tab-rename-error", 0],
+  ]) {
+    const a = agentRec({ cwd: gitDir.repo, title: "Queue", labels: { "ade.box": "LEAD" } });
+    const d = fakeDaemon({ agents: [a] });
+    const calls = [];
+    const env = { PATH: "/isolated/bin" };
+    const ref = d.paseo.agents.ref;
+    d.paseo.agents.ref = (agentId) => ({ ...ref(agentId), id, address: serverId && { serverId } });
+    const exec = async (command, args, options) => {
+      assert.equal(command, "paseo");
+      assert.equal(options.env, env);
+      calls.push(args);
+      return { stdout: JSON.stringify({ serverId: "matching" }) };
+    };
+    const deps = baseDeps({ env, exec, settled: new Set([WID]) });
+    assert.equal((await handleAgentEvent(hookAgent(a), d, deps)).outcome, expected);
+    assert.deepEqual(calls, [
+      ["status", "--json"],
+      ["agent", "update", "--name=LEAD Queue", "--force-user-title", "--", LEAD],
+    ].slice(0, count));
+  }
+});
+
+test("settled lead tabs avoid unnecessary decisions and report planned repairs", async () => {
+  const cases = [
+    [{ title: "LEAD Queue" }, "skip"],
+    [{ title: "Review", parentAgentId: "parent" }, "skip"],
+    ...["ade.lead", "slice", "paseo.parent-agent-id", "ade.handed_off_to", "ade.internal", "baton-writer",
+      "ade.retired"].map((key) => [{ title: "Review", labels: { "ade.box": "LEAD", [key]: "1" } }, "skip"]),
+    [{ title: "WATCH all", labels: { "ade.box": "LEAD", "ade.role": "watcher" } }, "skip"],
+    [{ title: "LEAD lead Queue" }, "would-rename-tab"],
+    [{ title: "LEAD -" }, "would-rename-tab"],
+  ];
+  for (const [fields, outcome] of cases) {
+    const a = agentRec({ cwd: gitDir.repo, labels: { "ade.box": "LEAD" }, ...fields });
+    const d = fakeDaemon({ agents: [a] });
+    const deps = baseDeps({
+      env: { ADE_WINDOW_NAME_DRY_RUN: "1" }, settled: new Set([WID]),
+      run: async () => {
+        assert.notEqual(outcome, "skip");
+        return { action: "rename-tab", name: "LEAD Queue" };
+      },
+    });
+    assert.equal((await handleAgentEvent(hookAgent(a), d, deps)).outcome, outcome);
+  }
+});
+
+test("invalid tab decisions do not reach the CLI", async () => {
+  const a = agentRec({ cwd: gitDir.repo, title: "Queue", labels: { "ade.box": "LEAD" } });
+  const d = fakeDaemon({ agents: [a] });
+  const deps = baseDeps({
+    settled: new Set([WID]),
+    run: async () => ({ action: "rename-tab", name: "LEAD \u202EQueue" }),
+    exec: async () => assert.fail("CLI should not run"),
+  });
+  assert.equal((await handleAgentEvent(hookAgent(a), d, deps)).outcome, "error");
 });
