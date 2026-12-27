@@ -642,7 +642,7 @@ def main(argv: list[str] | None = None) -> int:
         p.set_defaults(func=func)
 
     vp = sub.add_parser("verify-key", help="fixed metadata-authentication probe; reads injected environment only; no output except the allowlisted expiring marker")
-    vp.add_argument("provider", choices=("openai", "openrouter", "anthropic", "gemini", "deepseek", "cursor", "github", "telegram"))
+    vp.add_argument("provider", choices=("openai", "openrouter", "anthropic", "gemini", "deepseek", "github", "telegram"))
     vp.set_defaults(func=cmd_verify_key)
 
     up = sub.add_parser(

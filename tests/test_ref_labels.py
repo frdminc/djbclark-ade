@@ -21,9 +21,9 @@ def test_ref_issues_sequential_ids_and_log(tmp_path):
     d = tmp_path / "refs"
     e = env_with(d)
     r1 = run(["ref", "Chief of Staff"], e)
-    assert r1.returncode == 0 and r1.stdout.strip() == "Ref: CHIEFOFSTAFF-1", r1.stdout + r1.stderr
+    assert r1.returncode == 0 and r1.stdout.strip().startswith("Ref: CHIEFOFSTAFF-1 "), r1.stdout + r1.stderr
     r2 = run(["ref", "CHIEF"], e)
-    assert r2.stdout.strip() == "Ref: CHIEF-2"
+    assert r2.stdout.strip().startswith("Ref: CHIEF-2 ")
     lines = (d / "issued.log").read_text().splitlines()
     assert lines[0].startswith("1\tCHIEFOFSTAFF\t") and lines[0].endswith("\ttest-agent")
     assert lines[1].startswith("2\tCHIEF\t")
@@ -35,7 +35,7 @@ def test_ref_append_appends_then_refuses_double(tmp_path):
     e = env_with(d)
     r = run(["ref-append", "TESTBOT"], e, stdin="hello\n")
     assert r.returncode == 0
-    assert r.stdout.rstrip().endswith("Ref: TESTBOT-1"), r.stdout
+    assert "Ref: TESTBOT-1 " in r.stdout, r.stdout
     r2 = run(["ref-append", "TESTBOT"], e, stdin=r.stdout)
     assert r2.returncode == 2 and "already ends with a Ref line" in r2.stderr
 
@@ -51,6 +51,21 @@ def test_ref_lookup_prints_bot_time_and_agent(tmp_path):
         assert out[0] == "Ref: CLAUDE-1" and out[1] == "bot: CLAUDE"
         assert out[2].startswith("issued: 20") and out[3] == "agent: test-agent"
     assert run(["ref", "lookup", "2"], e).stdout.splitlines()[1] == "bot: ADE"
+
+
+def test_ref_lookup_accepts_a_stamped_query_and_pins_the_stamp_format(tmp_path):
+    import re
+
+    d = tmp_path / "refs"
+    e = env_with(d)
+    r1 = run(["ref", "ADE"], e)
+    stamped = r1.stdout.strip()
+    assert re.fullmatch(r"Ref: ADE-[0-9a-z]+ \d{4}-\d{2}-\d{2}_\d{2}:\d{2}:\d{2}", stamped), stamped
+    r = run(["ref", "lookup", stamped], e)
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.splitlines()[0] == "Ref: ADE-1"
+    lines = (d / "issued.log").read_text().splitlines()
+    assert re.fullmatch(r"1\tADE\t\d{4}-\d{2}-\d{2}_\d{2}:\d{2}:\d{2}\ttest-agent", lines[0]), lines[0]
 
 
 def test_ref_lookup_exit_1_when_never_issued_or_wrong_bot(tmp_path):
@@ -92,13 +107,13 @@ def test_ref_skip_id_advances_counter_without_recording_excluded_id(tmp_path):
     d = tmp_path / "refs"
     e = env_with(d)
     r = run(["ref", "--skip-id", "1", "CLAUDE"], e)
-    assert r.returncode == 0 and r.stdout.strip() == "Ref: CLAUDE-2", r.stdout + r.stderr
+    assert r.returncode == 0 and r.stdout.strip().startswith("Ref: CLAUDE-2 "), r.stdout + r.stderr
     assert (d / "GLOBAL.count").read_text().strip() == "2"
     assert run(["ref", "lookup", "CLAUDE-1"], e).returncode == 1
     assert run(["ref", "lookup", "CLAUDE-2"], e).returncode == 0
     # Multiple/bot-prefixed --skip-id forms skip consecutively without issuing skipped IDs.
     r2 = run(["ref", "--skip-id", "CLAUDE-3", "--skip-id=4", "CLAUDE"], e)
-    assert r2.returncode == 0 and r2.stdout.strip() == "Ref: CLAUDE-5"
+    assert r2.returncode == 0 and r2.stdout.strip().startswith("Ref: CLAUDE-5 ")
     assert run(["ref", "lookup", "3"], e).returncode == 1
     assert run(["ref", "lookup", "4"], e).returncode == 1
     assert run(["ref", "lookup", "CLAUDE-5"], e).returncode == 0
@@ -112,7 +127,7 @@ def test_ref_optional_turn_column_and_adopted_binding_row(tmp_path):
     e = env_with(d)
     # 1. --turn writes 5th column and ref lookup prints turn:
     r1 = run(["ref", "--turn", "turn-abc-123", "CLAUDE"], e)
-    assert r1.returncode == 0 and r1.stdout.strip() == "Ref: CLAUDE-1"
+    assert r1.returncode == 0 and r1.stdout.strip().startswith("Ref: CLAUDE-1 ")
     lines = (d / "issued.log").read_text().splitlines()
     cols = lines[0].split("\t")
     assert len(cols) == 5 and cols[0] == "1" and cols[1] == "CLAUDE" and cols[3] == "test-agent" and cols[4] == "turn-abc-123"
@@ -122,13 +137,13 @@ def test_ref_optional_turn_column_and_adopted_binding_row(tmp_path):
     # 2. REF_TURN_ID env var also writes 5th column (sanitizing control chars).
     e_turn = dict(e, REF_TURN_ID="turn\twith\nws")
     r2 = run(["ref", "CODEX"], e_turn)
-    assert r2.returncode == 0 and r2.stdout.strip() == "Ref: CODEX-2"
+    assert r2.returncode == 0 and r2.stdout.strip().startswith("Ref: CODEX-2 ")
     lk2 = run(["ref", "lookup", "2"], e)
     assert lk2.returncode == 0 and "turn: turn with ws" in lk2.stdout
 
     # 3. 4-column row followed by Better Paseo adopted-ref 5-column binding row preserves ts and merges turn.
     r3 = run(["ref", "ADE"], e)
-    assert r3.returncode == 0 and r3.stdout.strip() == "Ref: ADE-3"
+    assert r3.returncode == 0 and r3.stdout.strip().startswith("Ref: ADE-3 ")
     orig_lines = (d / "issued.log").read_text().splitlines()
     assert len(orig_lines[2].split("\t")) == 4
     with (d / "issued.log").open("a") as fh:
