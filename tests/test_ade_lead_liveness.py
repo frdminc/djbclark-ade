@@ -149,7 +149,7 @@ def test_terminal_watcher_status_uses_hermes(monkeypatch, status):
     monkeypatch.setitem(scope, "real_run", run)
     monkeypatch.setitem(scope["watcher"].__globals__, "read_config",
                         lambda _: {"channel": "paseo", "target": AID, "server_id": "srv_test"})
-    monkeypatch.setitem(scope["watcher"].__globals__, "clients_compatible", lambda *_: True)
+    monkeypatch.setitem(scope["watcher"].__globals__, "local_system_queue_admitted", lambda *_: True)
     monkeypatch.setitem(scope, "PaseoClient", lambda **_: SimpleNamespace(websocket=lambda: nullcontext(watch_session)))
     assert scanner.notify([{"repo": "example", "agent_id": AID, "running_seconds": 1800}]) == "hermes-ping"
     assert [argv[0] for argv in calls] == ["hermes-ping"]
