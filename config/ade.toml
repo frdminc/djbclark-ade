@@ -1729,6 +1729,20 @@ platforms = ["mac", "linux"]
 # __STATE__ is the job log dir (run.log): kept apart from the tool's own 0700 state dir queue-age/ (seen.json).
 
 [[install.jobs]]
+name = "ade-lead-liveness"
+kind = "ade-sched"
+owner = "djbclark-ade"
+class = "optional"
+chosen = false
+label = "com.djbclark.ade-lead-liveness"
+plist = "config/launchd/com.djbclark.ade-lead-liveness.plist"
+schedule = "StartInterval 300"
+command = "bin/ade-lead-liveness --notify"
+set = ["__STATE__={home}/.local/state/djbclark-ade/lead-liveness-job"]
+platforms = ["mac", "linux"]
+notes = "Opt in per host after proving the installed daemon exposes active turns and the standing watcher receives notices."
+
+[[install.jobs]]
 name = "pr-policy"
 kind = "ade-sched"
 owner = "djbclark-ade"

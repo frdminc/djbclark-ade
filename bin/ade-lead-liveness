@@ -1,0 +1,201 @@
+#!/usr/bin/env -S python3 -I
+"""Watch for stalled turns of project leads on the local Paseo daemon."""
+import argparse
+import fcntl
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from ade_lead_of import REPO_RE, list_repo_leads  # noqa: E402
+from ade_paseo_client import DaemonError, PaseoClient  # noqa: E402
+from ade_paseo_fleet import AGENT_ID  # noqa: E402
+from ade_queue_age import (  # noqa: E402
+    GUARD_SHIM, _atomic_write_private, _open_state_lock, _read_regular_utf8_bounded,
+    guard_usable, parse_ts, real_run, send_argv_env, watcher_live, watcher_target,
+)
+
+BIN = Path(__file__).resolve().parent
+QUIET_FOR = 20 * 60
+CONFIRM_AFTER = 4 * 60
+CONFIRM_WITHIN = 15 * 60
+PROGRESS = {"assistant_message", "reasoning", "tool_call", "compaction", "todo", "error"}
+
+
+def running_turn(agent):
+    if (agent.get("archivedAt") is not None or agent.get("status") != "running"
+            or agent.get("pendingPermissions") != []):
+        return None
+    turn = agent.get("activeTurn")
+    if isinstance(turn, dict) and isinstance(turn.get("turnId"), str) and turn["turnId"]:
+        started = parse_ts(turn.get("startedAt"))
+        if started is not None:
+            return turn["turnId"], started
+    return None
+
+
+def observation(agent, page, now):
+    """Return a content-free progress fingerprint for a quiet, verifiable turn."""
+    turn = running_turn(agent)
+    current = page.get("agent")
+    if (turn is None or not isinstance(current, dict) or current.get("id") != agent["id"]
+            or running_turn(current) != turn or page.get("agentId") != agent["id"]
+            or page.get("error") or page.get("gap") or page.get("reset") or page.get("staleCursor")):
+        return None
+    epoch = page.get("epoch")
+    entries = page.get("entries")
+    if not isinstance(epoch, str) or not epoch or not isinstance(entries, list):
+        return None
+    turn_id, started = turn
+    last_progress = started
+    last_seq = -1
+    saw_prompt = False
+    for entry in entries:
+        if not isinstance(entry, dict):
+            return None
+        if entry.get("turnId") != turn_id:
+            continue
+        item = entry.get("item")
+        if not isinstance(item, dict):
+            return None
+        kind = item.get("type")
+        saw_prompt |= kind == "user_message"
+        if ((kind == "tool_call" and item.get("status") == "running")
+                or (kind == "compaction" and item.get("status") == "loading")):
+            return None
+        if kind in PROGRESS:
+            timestamp = parse_ts(entry.get("timestamp"))
+            seq = entry.get("seqEnd")
+            if timestamp is None or type(seq) is not int or seq < 0:
+                return None
+            last_progress = max(last_progress, timestamp)
+            last_seq = max(last_seq, seq)
+    # A full tail with no identifiable progress can have hidden older tool calls.
+    if last_seq == -1 and not saw_prompt and (page.get("hasOlder") is not False or entries):
+        return None
+    if now - last_progress < QUIET_FOR:
+        return None
+    return [turn_id, started, epoch, last_seq], int(now - last_progress)
+
+
+def scan(ws, records, previous, now):
+    next_state = {}
+    due = []
+    errors = 0
+    for agent in ws.fetch_agents(include_background=True):
+        aid = agent.get("id")
+        if not isinstance(aid, str) or not AGENT_ID.fullmatch(aid):
+            continue
+        labels = agent.get("labels")
+        repo = records.get(aid)
+        if isinstance(labels, dict) and labels.get("ade.box") == "LEAD":
+            repo = repo or labels.get("ade.repo")
+        if not isinstance(repo, str) or not REPO_RE.fullmatch(repo):
+            continue
+        turn = running_turn(agent)
+        if turn is None or now - turn[1] < QUIET_FOR:
+            continue
+        old = previous.get(aid)
+        try:
+            page = ws.fetch_agent_timeline(aid, limit=32, max_bytes=512 * 1024)
+        except (DaemonError, OSError):
+            errors += 1
+            if isinstance(old, dict) and old.get("notified") is True:
+                next_state[aid] = old
+            continue
+        sample = observation(agent, page, now)
+        if sample is None:
+            # Unknown or resumed activity cannot confirm a quiet interval.
+            # Keep completed notification receipts across uncertainty.
+            if isinstance(old, dict) and old.get("notified") is True:
+                next_state[aid] = old
+            continue
+        fingerprint, quiet_seconds = sample
+        row = {"fingerprint": fingerprint, "measured_at": now, "notified": False}
+        if isinstance(old, dict) and old.get("fingerprint") == fingerprint:
+            row["notified"] = old.get("notified") is True
+            measured = old.get("measured_at")
+            if isinstance(measured, (int, float)):
+                gap = now - measured
+                if 0 <= gap < CONFIRM_AFTER:
+                    row["measured_at"] = measured
+                elif gap <= CONFIRM_WITHIN and not row["notified"]:
+                    due.append({"repo": repo, "agent_id": aid, "quiet_seconds": quiet_seconds})
+        next_state[aid] = row
+    return next_state, due, errors
+
+
+def notify(due):
+    text = "ade-lead-liveness: repeated quiet running-turn observations. Recheck the same lead and probe in place.\n"
+    text += "\n".join(f"{r['repo']} agent={r['agent_id']} quiet={r['quiet_seconds']}s" for r in due)
+    watcher = watcher_target(real_run, str(BIN / "load-watch"), 10)
+    if watcher and guard_usable(str(GUARD_SHIM)):
+        target, host_args = watcher
+        if watcher_live(real_run, "paseo", target, 10, host_args):
+            argv, env = send_argv_env("paseo", str(GUARD_SHIM), target, text, host_args, origin="ade:lead-liveness")
+            rc, output, _ = real_run(argv, 10, env=env)
+            if rc in (0, 5):
+                try:
+                    receipt = json.loads(output)
+                except ValueError:
+                    receipt = None
+                if isinstance(receipt, dict) and receipt.get("status") in {"queued", "sent", "completed"}:
+                    return "watcher"
+    rc, _, _ = real_run(["hermes-ping", text], 10)
+    return "hermes-ping" if rc == 0 else None
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--notify", action="store_true", help="record observations and notify the standing watcher")
+    parser.add_argument("--state-file", type=Path, default=Path("~/.local/state/djbclark-ade/lead-liveness/seen.json"))
+    args = parser.parse_args()
+    state = args.state_file.expanduser()
+    directory = lock = -1
+    try:
+        if args.notify:
+            directory, lock = _open_state_lock(state)
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            raw = _read_regular_utf8_bounded(state)
+            previous = json.loads(raw) if raw is not None else {}
+        except (OSError, ValueError):
+            previous = {}
+        if not isinstance(previous, dict):
+            previous = {}
+        records = {r["lead"]: r["repo"] for r in list_repo_leads()}
+        with PaseoClient(timeout=5).websocket() as ws:
+            current, due, errors = scan(ws, records, previous, time.time())
+        route = None
+        if args.notify:
+            _atomic_write_private(state, json.dumps(current).encode())
+            if due:
+                route = notify(due)
+                if route:
+                    for row in due:
+                        current[row["agent_id"]]["notified"] = True
+                    _atomic_write_private(state, json.dumps(current).encode())
+                else:
+                    # Preserve the last successful observation so the next run can retry.
+                    for row in due:
+                        aid = row["agent_id"]
+                        current[aid] = previous[aid]
+                    _atomic_write_private(state, json.dumps(current).encode())
+        print(json.dumps({"quiet_turns": len(current), "confirmed": due, "read_errors": errors, "notified_via": route}))
+        return int(errors > 0 or bool(args.notify and due and route is None))
+    except (DaemonError, OSError) as exc:
+        print(f"ade-lead-liveness: scan failed ({type(exc).__name__})", file=sys.stderr)
+        return 1
+    finally:
+        if lock >= 0:
+            os.close(lock)
+        if directory >= 0:
+            os.close(directory)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
