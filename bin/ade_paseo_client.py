@@ -1184,6 +1184,20 @@ class WsClient:
             raise DaemonError("daemon did not confirm the requested agent send")
         return receipt
 
+    def send_unarchived_notice(self, agent_id: str, prompt: str) -> Dict[str, Any]:
+        """Queue a sourceless notice using the daemon's archive guard."""
+        self.connect()
+        features = self.server_info.get("features")
+        if not isinstance(features, dict) or features.get("nonAgentMessageQueueArchiveGuard") is not True:
+            raise DaemonError("daemon cannot guarantee a notice will leave archived agents archived")
+        receipt, _ = self.rpc({
+            "type": "send_agent_message_request", "agentId": agent_id, "text": prompt,
+            "activeTurnBehavior": "queue", "messageId": str(uuid.uuid4()), "unarchive": False,
+        }, expected_type="send_agent_message_response")
+        if receipt.get("agentId") != agent_id or receipt.get("accepted") is not True:
+            raise DaemonError("daemon did not confirm the requested guarded notice")
+        return receipt
+
     def routed(self, server_id: str) -> "WsClient":
         """A child session routed by the local daemon over a registered host link."""
         return WsClient(

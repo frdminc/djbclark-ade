@@ -70,18 +70,19 @@ hermes-ping), never the message text ([queue-age.md](queue-age.md)). Exit 1 mean
 
 `com.djbclark.ade-lead-liveness` (Mac and Linux, opt in per host) runs
 [`bin/ade-lead-liveness --notify`](../bin/ade-lead-liveness) every five minutes.
-It watches local agents named by repo-lead records or labeled `ade.box=LEAD`
-with `ade.repo`. Two observations four to fifteen minutes apart must agree
-on the active turn and timeline progress, with at least twenty minutes of
-quiet. The daemon must advertise the durable, non-loading history path
-introduced with provider switching. Scans skip older daemons. A permission
-card, running tool, compaction, changed turn, or a timeline window that
-cannot cover the turn interrupts confirmation. Scheduling or agent
-metadata does not establish progress. The job writes a private observation
-ledger under `lead-liveness/` and sends a content-free notice once per quiet
-episode to WATCH, with Hermes as the fallback. A crash after delivery and
-before the private ledger write can repeat the notice. Run
-`bin/ade-lead-liveness` for a read-only check.
+It watches local agents named by repo-lead records, agents labeled
+`ade.box=LEAD` with `ade.repo`, and agents carrying a structured project
+lead role with no conflicting box label. Two observations four to fifteen
+minutes apart must agree on an active turn that has been running for at least
+twenty minutes. The check reads queue readiness to exclude compaction and
+permission waits, and the snapshot to exclude recorded dependencies.
+It does not fetch history, which on some daemon paths can reopen a provider.
+A durable running turn is an advisory signal. WATCH checks actual progress
+before probing or escalating. The job writes a private observation ledger
+under `lead-liveness/` and sends a content-free notice once per episode,
+with Hermes as the fallback. A crash after delivery and before the private
+ledger write can repeat the notice. Run `bin/ade-lead-liveness` for a read-only
+check.
 
 On a notice, WATCH verifies the current repo owner and reads its turn,
 queue readiness, pending permissions and timeline on the owning daemon.

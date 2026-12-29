@@ -1121,15 +1121,12 @@ def watcher_target(run: Runner, load_watch: str, timeout: float, paseo: str = "p
     return None if ha is None else (target, ha)
 
 
-def watcher_live(run: Runner, paseo: str, target: str, timeout: float, hargs: Optional[list[str]] = None,
-                 *, require_active: bool = False) -> bool:
+def watcher_live(run: Runner, paseo: str, target: str, timeout: float, hargs: Optional[list[str]] = None) -> bool:
     """True only when `paseo agent inspect` reads `Archived: false`: a message to an archived agent would un-archive it
     (AGENTS.md order 10, docs/archived-send-guard.md). Any doubt (error, bad JSON, key missing) reads as not live."""
     rc, out, _ = run([paseo, "agent", "inspect", "--json", *(hargs or []), "--", target], timeout)
     info = _load_json(out) if rc == 0 else None
-    if not isinstance(info, dict) or info.get("Archived") is not False:
-        return False
-    return not require_active or (info.get("Id") == target and info.get("Status") in ("idle", "running"))
+    return isinstance(info, dict) and info.get("Archived") is False
 
 
 def shim_path() -> str:
@@ -1195,14 +1192,14 @@ def guard_usable(guard: str) -> bool:
         return False
 
 
-def send_argv_env(paseo: str, guard: Optional[str], target: str, text: str, hargs: Optional[list[str]] = None,
-                  *, origin: str = "ade:queue-age") -> tuple[list[str], Optional[dict]]:
+def send_argv_env(paseo: str, guard: Optional[str], target: str, text: str, hargs: Optional[list[str]] = None
+                  ) -> tuple[list[str], Optional[dict]]:
     """Through the ADE send guard shim when there is one (it redirects a handed-off agent to its successor and refuses an
     archived one), with an environment that carries neither a sender identity nor an operator override; the shim finds the
     real paseo through ADE_REAL_PASEO, never through PATH, and its python through ADE_PYTHON (an absolute path)."""
     tail = ["send", "--json", "--no-wait", "--behavior", "queue", *(hargs or []), "--", target, text]
     if not guard:
-        return [paseo, *tail], origin_env_for_argv(origin, [paseo, *tail], None)
+        return [paseo, *tail], origin_env_for_argv("ade:queue-age", [paseo, *tail], None)
     env = {k: v for k, v in os.environ.items() if k not in SENDER_OVERRIDE_ENV}
     env["PATH"] = shim_path()
     py = guard_python()
@@ -1212,7 +1209,7 @@ def send_argv_env(paseo: str, guard: Optional[str], target: str, text: str, harg
     if real:
         env["ADE_REAL_PASEO"] = real
     # Fork 15+: the notice is a system send (no sending agent), so it is never Stop-held; unchanged env on an older daemon
-    return [guard, *tail], origin_env_for_argv(origin, [guard, *tail], env, paseo=real or paseo)
+    return [guard, *tail], origin_env_for_argv("ade:queue-age", [guard, *tail], env, paseo=real or paseo)
 
 
 def send_notice(new: list[Finding], run: Runner, paseo: str, load_watch: str, hermes_ping: str, timeout: float,

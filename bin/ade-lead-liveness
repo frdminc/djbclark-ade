@@ -14,13 +14,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from ade_lead_of import REPO_RE, list_repo_leads  # noqa: E402
 from ade_paseo_client import DaemonError, PaseoClient  # noqa: E402
 from ade_paseo_fleet import AGENT_ID  # noqa: E402
+from ade_supervisor_watcher import watcher  # noqa: E402
 from ade_queue_age import (  # noqa: E402
-    GUARD_SHIM, _atomic_write_private, _open_state_lock, _read_regular_utf8_bounded,
-    guard_usable, parse_ts, real_run, send_argv_env, watcher_live, watcher_target,
+    _atomic_write_private, _open_state_lock, _read_regular_utf8_bounded, parse_ts, real_run,
 )
 
-BIN = Path(__file__).resolve().parent
-QUIET_FOR = 20 * 60
+LONG_TURN_AFTER = 20 * 60
 CONFIRM_AFTER = 4 * 60
 CONFIRM_WITHIN = 15 * 60
 PROGRESS = {"assistant_message", "reasoning", "tool_call", "compaction", "todo", "error"}
@@ -37,83 +36,52 @@ def turn_identity(agent):
 
 def running_turn(agent):
     if (agent.get("archivedAt") is not None or agent.get("status") != "running"
-            or agent.get("pendingPermissions") != []):
+            or agent.get("pendingPermissions") != [] or agent.get("waitingOn")):
         return None
     return turn_identity(agent)
 
 
-def nonloading_history(ws):
-    # Paseo #11410 adds providerSwitching in the same change that makes
-    # timeline reads use stored history without opening the provider.
-    features = ws.server_info.get("features")
-    return isinstance(features, dict) and features.get("providerSwitching") is True
-
-
-def observation(agent, page, now):
-    """Return a content-free progress fingerprint for a quiet, verifiable turn."""
-    turn = running_turn(agent)
-    current = page.get("agent")
-    if (turn is None or not isinstance(current, dict) or current.get("id") != agent["id"]
-            or running_turn(current) != turn or page.get("agentId") != agent["id"]
-            or page.get("error") or page.get("gap") or page.get("reset") or page.get("staleCursor")):
+def running_readiness(agent_id):
+    """The queue readiness endpoint reads the open turn without opening history."""
+    rc, output, _ = real_run(["paseo", "agent", "queue", "--json", "--", agent_id], 5)
+    if rc != 0:
         return None
-    epoch = page.get("epoch")
-    entries = page.get("entries")
-    if not isinstance(epoch, str) or not epoch or not isinstance(entries, list):
+    try:
+        queue = json.loads(output)
+    except ValueError:
         return None
-    turn_id, started = turn
-    last_progress = started
-    last_seq = -1
-    # A truncated tail confirms coverage only if its first row predates the
-    # active turn. Otherwise a running tool can sit before the page.
-    if page.get("hasOlder") is not False:
-        first = entries[0] if entries else None
-        timestamp = parse_ts(first.get("timestamp")) if isinstance(first, dict) else None
-        if timestamp is None or timestamp >= started or first.get("turnId") == turn_id:
-            return None
-    for entry in entries:
-        if not isinstance(entry, dict):
-            return None
-        item = entry.get("item")
-        if not isinstance(item, dict):
-            return None
-        kind = item.get("type")
-        entry_turn = entry.get("turnId")
-        if entry_turn != turn_id:
-            if not entry_turn and kind in PROGRESS:
-                timestamp = parse_ts(entry.get("timestamp"))
-                if timestamp is None or timestamp >= started:
-                    return None
-            continue
-        if ((kind == "tool_call" and item.get("status") == "running")
-                or (kind == "compaction" and item.get("status") == "loading")):
-            return None
-        if kind in PROGRESS:
-            timestamp = parse_ts(entry.get("timestamp"))
-            seq = entry.get("seqEnd")
-            if timestamp is None or type(seq) is not int or seq < 0:
-                return None
-            last_progress = max(last_progress, timestamp)
-            last_seq = max(last_seq, seq)
-    if now - last_progress < QUIET_FOR:
-        return None
-    return [turn_id, started, epoch, last_seq], int(now - last_progress)
+    if isinstance(queue, dict) and queue.get("agentId") == agent_id:
+        readiness = queue.get("readiness")
+        if isinstance(readiness, dict):
+            return readiness
+    return None
 
 
-def scan(ws, records, previous, clock=time.time):
+def scan(ws, records, previous, clock=time.time, get_readiness=running_readiness):
     next_state = {}
     due = []
     errors = 0
-    if not nonloading_history(ws):
+    if ws.server_info.get("features", {}).get("queueReadinessApi") is not True:
         return previous, due, errors
     for agent in ws.fetch_agents(include_background=True):
         aid = agent.get("id")
         if not isinstance(aid, str) or not AGENT_ID.fullmatch(aid):
             continue
         labels = agent.get("labels")
+        if isinstance(labels, dict) and labels.get("ade.retired"):
+            continue
         repo = records.get(aid)
-        if isinstance(labels, dict) and labels.get("ade.box") == "LEAD":
-            repo = repo or labels.get("ade.repo")
+        if repo is None and isinstance(labels, dict):
+            box = labels.get("ade.box")
+            if box == "LEAD":
+                repo = labels.get("ade.repo")
+            if repo is None and box in (None, "LEAD"):
+                legacy_role = labels.get("ade.role")
+                coord_role = labels.get("ade.coord.role")
+                if isinstance(legacy_role, str) and legacy_role.startswith("lead-"):
+                    repo = legacy_role.removeprefix("lead-")
+                elif isinstance(coord_role, str) and coord_role.startswith("lead_"):
+                    repo = coord_role.removeprefix("lead_")
         if not isinstance(repo, str) or not REPO_RE.fullmatch(repo):
             continue
         old = previous.get(aid)
@@ -125,18 +93,21 @@ def scan(ws, records, previous, clock=time.time):
             # confirmation sample while retaining the accepted notice receipt.
             next_state[aid] = {"accepted": accepted}
         turn = running_turn(agent)
-        if turn is None or clock() - turn[1] < QUIET_FOR:
+        if turn is None or clock() - turn[1] < LONG_TURN_AFTER:
             continue
-        try:
-            page = ws.fetch_agent_timeline(aid, limit=32, max_bytes=512 * 1024)
-        except (DaemonError, OSError):
+        readiness = get_readiness(aid)
+        if readiness is None:
             errors += 1
             continue
-        now = clock()
-        sample = observation(agent, page, now)
-        if sample is None:
+        if (readiness.get("isRunning") is not True or readiness.get("isCompacting") is not False
+                or readiness.get("pendingPermissionsCount") != 0
+                or parse_ts(readiness.get("turnStartedAt")) != turn[1]):
             continue
-        fingerprint, quiet_seconds = sample
+        now = clock()
+        duration = int(now - turn[1])
+        if duration < LONG_TURN_AFTER:
+            continue
+        fingerprint = list(turn)
         row = {"fingerprint": fingerprint, "measured_at": now}
         if accepted == fingerprint:
             row["accepted"] = accepted
@@ -147,27 +118,22 @@ def scan(ws, records, previous, clock=time.time):
                 if 0 <= gap < CONFIRM_AFTER:
                     row["measured_at"] = measured
                 elif CONFIRM_AFTER <= gap <= CONFIRM_WITHIN:
-                    due.append({"repo": repo, "agent_id": aid, "quiet_seconds": quiet_seconds})
+                    due.append({"repo": repo, "agent_id": aid, "running_seconds": duration})
         next_state[aid] = row
     return next_state, due, errors
 
 
 def notify(due):
-    text = "ade-lead-liveness: repeated quiet running-turn observations. Recheck the same lead and probe in place.\n"
-    text += "\n".join(f"{r['repo']} agent={r['agent_id']} quiet={r['quiet_seconds']}s" for r in due)
-    watcher = watcher_target(real_run, str(BIN / "load-watch"), 10)
-    if watcher and guard_usable(str(GUARD_SHIM)):
-        target, host_args = watcher
-        if watcher_live(real_run, "paseo", target, 10, host_args, require_active=True):
-            argv, env = send_argv_env("paseo", str(GUARD_SHIM), target, text, host_args, origin="ade:lead-liveness")
-            rc, output, _ = real_run(argv, 10, env=env)
-            if rc in (0, 5):
-                try:
-                    receipt = json.loads(output)
-                except ValueError:
-                    receipt = None
-                if isinstance(receipt, dict) and receipt.get("status") in {"queued", "sent", "completed"}:
-                    return "watcher"
+    text = "ade-lead-liveness: repeated observations of a long-running lead turn. Recheck the same lead and probe in place.\n"
+    text += "\n".join(f"{r['repo']} agent={r['agent_id']} turn_age={r['running_seconds']}s" for r in due)
+    try:
+        with PaseoClient(timeout=5).websocket() as ws:
+            target = watcher(ws)
+            if target:
+                ws.send_unarchived_notice(target, text)
+                return "watcher"
+    except (DaemonError, OSError, ValueError):
+        pass
     rc, _, _ = real_run(["hermes-ping", text], 10)
     return "hermes-ping" if rc == 0 else None
 
@@ -192,7 +158,7 @@ def main():
             previous = {}
         records = {r["lead"]: r["repo"] for r in list_repo_leads()}
         with PaseoClient(timeout=5).websocket() as ws:
-            supported = nonloading_history(ws)
+            supported = ws.server_info.get("features", {}).get("queueReadinessApi") is True
             current, due, errors = scan(ws, records, previous)
         route = None
         if args.notify:
@@ -207,7 +173,7 @@ def main():
                         current[aid] = previous[aid]
             if supported and current != previous:
                 _atomic_write_private(state, json.dumps(current).encode())
-        print(json.dumps({"supported": supported, "quiet_turns": sum("fingerprint" in r for r in current.values()
+        print(json.dumps({"supported": supported, "long_turns": sum("fingerprint" in r for r in current.values()
                                                                    if isinstance(r, dict)),
                           "confirmed": due, "read_errors": errors, "notified_via": route}))
         return int(errors > 0 or bool(args.notify and due and route is None))
