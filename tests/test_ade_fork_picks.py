@@ -109,7 +109,7 @@ AUDITED = 'audited_base = "v0.21.1"'
 def test_shipped_registry_is_valid():
     entries = fp.load_registry()
     by_id = {e["id"]: e for e in entries}
-    assert len(by_id) == len(entries) == 92
+    assert len(by_id) == len(entries) == 93
     host_channel_sub_recover = by_id["paseo-host-channel-sub-recover"]
     assert host_channel_sub_recover["component"] == "paseo"
     assert host_channel_sub_recover["repo"] == "frdminc/paseo"
@@ -147,6 +147,15 @@ def test_shipped_registry_is_valid():
         assert pick["status"] == "carried"
         assert pick["order"] == order
         assert pick["trial_required"] is False
+    structured_gen = by_id["paseo-plugin-structured-generation"]
+    assert structured_gen["component"] == "paseo"
+    assert structured_gen["repo"] == "frdminc/paseo"
+    assert structured_gen["pr"] == 57
+    assert structured_gen["expected_head"] == "9abe7a0ed236749165637304c15745821c106f2f"
+    assert structured_gen["targets"] == ["desktop-build-16"]
+    assert structured_gen["status"] == "carried"
+    assert structured_gen["order"] == 162
+    assert structured_gen["trial_required"] is False
     upstream_backports = {
         "paseo-upstream-invalid-session-mode-drop": ("657e94e8ebcb6fe50040cacfe29050bfad94b9bd", 144, False),
         "paseo-upstream-durable-agent-subscriptions": ("b97d21a7dfac3c1035f13ea607c42ca8d6def5b4", 145, True),

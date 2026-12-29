@@ -1268,3 +1268,17 @@ status = "carried"
 trial_required = false
 order = 161
 notes = "2026-12-29 Fork 15. Fork PR https://github.com/frdminc/paseo/pull/49 @ 8cd3877b442c84b4ae314323f43d0f954db31d12, squash-merged to frdminc/paseo:main as d16f9fc8627115ae7fbd5de29aaa669499b796d5 (independent cross-vendor Codex adversary 6b87e443 Round 4 APPROVE 0H/0M/0L; protocol 73/73, server 204/204, app 207/207, Playwright E2E 13/13, format/lint/typecheck clean; no upstream PR yet)."
+
+[[pick]]
+id = "paseo-plugin-structured-generation"
+component = "paseo"
+repo = "frdminc/paseo"
+pr = 57
+expected_head = "9abe7a0ed236749165637304c15745821c106f2f"
+intent = "expose agent.generate_structured.request/response (gated on server_info.features.structuredGeneration) so plugins invoke daemon-side structured JSON generation with metadataGeneration.providers fallback without spawning visible sub-agents"
+targets = ["desktop-build-16"]
+status = "carried"
+upstream = "https://github.com/getpaseo/paseo/discussions/7779"
+trial_required = false
+order = 162
+notes = "2026-12-29. Fork PR https://github.com/frdminc/paseo/pull/57 @ 9abe7a0ed236749165637304c15745821c106f2f, squash-merged to frdminc/paseo:main as d8d4012846f581b802f9f949181ebc1410f8ac5a (cross-vendor Codex adversary a4025fe8 Round 5 APPROVE 0 new findings; build:server, typecheck:server, lint 0/0, protocol 40/40, server 27/27, client 1/1; prior bot threads triaged, CodeRabbit no_review; upstream Discussion comment https://github.com/getpaseo/paseo/discussions/7779#discussioncomment-20871627 posted, no upstream PR yet)."
