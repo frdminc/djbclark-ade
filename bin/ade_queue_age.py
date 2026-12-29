@@ -1121,12 +1121,15 @@ def watcher_target(run: Runner, load_watch: str, timeout: float, paseo: str = "p
     return None if ha is None else (target, ha)
 
 
-def watcher_live(run: Runner, paseo: str, target: str, timeout: float, hargs: Optional[list[str]] = None) -> bool:
+def watcher_live(run: Runner, paseo: str, target: str, timeout: float, hargs: Optional[list[str]] = None,
+                 *, require_active: bool = False) -> bool:
     """True only when `paseo agent inspect` reads `Archived: false`: a message to an archived agent would un-archive it
     (AGENTS.md order 10, docs/archived-send-guard.md). Any doubt (error, bad JSON, key missing) reads as not live."""
     rc, out, _ = run([paseo, "agent", "inspect", "--json", *(hargs or []), "--", target], timeout)
     info = _load_json(out) if rc == 0 else None
-    return isinstance(info, dict) and info.get("Archived") is False
+    if not isinstance(info, dict) or info.get("Archived") is not False:
+        return False
+    return not require_active or (info.get("Id") == target and info.get("Status") in ("idle", "running"))
 
 
 def shim_path() -> str:

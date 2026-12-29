@@ -26,16 +26,27 @@ CONFIRM_WITHIN = 15 * 60
 PROGRESS = {"assistant_message", "reasoning", "tool_call", "compaction", "todo", "error"}
 
 
-def running_turn(agent):
-    if (agent.get("archivedAt") is not None or agent.get("status") != "running"
-            or agent.get("pendingPermissions") != []):
-        return None
+def turn_identity(agent):
     turn = agent.get("activeTurn")
     if isinstance(turn, dict) and isinstance(turn.get("turnId"), str) and turn["turnId"]:
         started = parse_ts(turn.get("startedAt"))
         if started is not None:
             return turn["turnId"], started
     return None
+
+
+def running_turn(agent):
+    if (agent.get("archivedAt") is not None or agent.get("status") != "running"
+            or agent.get("pendingPermissions") != []):
+        return None
+    return turn_identity(agent)
+
+
+def nonloading_history(ws):
+    # Paseo #11410 adds providerSwitching in the same change that makes
+    # timeline reads use stored history without opening the provider.
+    features = ws.server_info.get("features")
+    return isinstance(features, dict) and features.get("providerSwitching") is True
 
 
 def observation(agent, page, now):
@@ -53,17 +64,27 @@ def observation(agent, page, now):
     turn_id, started = turn
     last_progress = started
     last_seq = -1
-    saw_prompt = False
+    # A truncated tail confirms coverage only if its first row predates the
+    # active turn. Otherwise a running tool can sit before the page.
+    if page.get("hasOlder") is not False:
+        first = entries[0] if entries else None
+        timestamp = parse_ts(first.get("timestamp")) if isinstance(first, dict) else None
+        if timestamp is None or timestamp >= started or first.get("turnId") == turn_id:
+            return None
     for entry in entries:
         if not isinstance(entry, dict):
             return None
-        if entry.get("turnId") != turn_id:
-            continue
         item = entry.get("item")
         if not isinstance(item, dict):
             return None
         kind = item.get("type")
-        saw_prompt |= kind == "user_message"
+        entry_turn = entry.get("turnId")
+        if entry_turn != turn_id:
+            if not entry_turn and kind in PROGRESS:
+                timestamp = parse_ts(entry.get("timestamp"))
+                if timestamp is None or timestamp >= started:
+                    return None
+            continue
         if ((kind == "tool_call" and item.get("status") == "running")
                 or (kind == "compaction" and item.get("status") == "loading")):
             return None
@@ -74,18 +95,17 @@ def observation(agent, page, now):
                 return None
             last_progress = max(last_progress, timestamp)
             last_seq = max(last_seq, seq)
-    # A full tail with no identifiable progress can have hidden older tool calls.
-    if last_seq == -1 and not saw_prompt and (page.get("hasOlder") is not False or entries):
-        return None
     if now - last_progress < QUIET_FOR:
         return None
     return [turn_id, started, epoch, last_seq], int(now - last_progress)
 
 
-def scan(ws, records, previous, now):
+def scan(ws, records, previous, clock=time.time):
     next_state = {}
     due = []
     errors = 0
+    if not nonloading_history(ws):
+        return previous, due, errors
     for agent in ws.fetch_agents(include_background=True):
         aid = agent.get("id")
         if not isinstance(aid, str) or not AGENT_ID.fullmatch(aid):
@@ -96,34 +116,37 @@ def scan(ws, records, previous, now):
             repo = repo or labels.get("ade.repo")
         if not isinstance(repo, str) or not REPO_RE.fullmatch(repo):
             continue
-        turn = running_turn(agent)
-        if turn is None or now - turn[1] < QUIET_FOR:
-            continue
         old = previous.get(aid)
+        old = old if isinstance(old, dict) else {}
+        accepted = old.get("accepted")
+        identity = turn_identity(agent)
+        if isinstance(accepted, list) and identity and accepted[:2] == list(identity):
+            # A temporary permission card, compaction, or read error resets the
+            # confirmation sample while retaining the accepted notice receipt.
+            next_state[aid] = {"accepted": accepted}
+        turn = running_turn(agent)
+        if turn is None or clock() - turn[1] < QUIET_FOR:
+            continue
         try:
             page = ws.fetch_agent_timeline(aid, limit=32, max_bytes=512 * 1024)
         except (DaemonError, OSError):
             errors += 1
-            if isinstance(old, dict) and old.get("notified") is True:
-                next_state[aid] = old
             continue
+        now = clock()
         sample = observation(agent, page, now)
         if sample is None:
-            # Unknown or resumed activity cannot confirm a quiet interval.
-            # Keep completed notification receipts across uncertainty.
-            if isinstance(old, dict) and old.get("notified") is True:
-                next_state[aid] = old
             continue
         fingerprint, quiet_seconds = sample
-        row = {"fingerprint": fingerprint, "measured_at": now, "notified": False}
-        if isinstance(old, dict) and old.get("fingerprint") == fingerprint:
-            row["notified"] = old.get("notified") is True
+        row = {"fingerprint": fingerprint, "measured_at": now}
+        if accepted == fingerprint:
+            row["accepted"] = accepted
+        elif old.get("fingerprint") == fingerprint:
             measured = old.get("measured_at")
             if isinstance(measured, (int, float)):
                 gap = now - measured
                 if 0 <= gap < CONFIRM_AFTER:
                     row["measured_at"] = measured
-                elif gap <= CONFIRM_WITHIN and not row["notified"]:
+                elif CONFIRM_AFTER <= gap <= CONFIRM_WITHIN:
                     due.append({"repo": repo, "agent_id": aid, "quiet_seconds": quiet_seconds})
         next_state[aid] = row
     return next_state, due, errors
@@ -135,7 +158,7 @@ def notify(due):
     watcher = watcher_target(real_run, str(BIN / "load-watch"), 10)
     if watcher and guard_usable(str(GUARD_SHIM)):
         target, host_args = watcher
-        if watcher_live(real_run, "paseo", target, 10, host_args):
+        if watcher_live(real_run, "paseo", target, 10, host_args, require_active=True):
             argv, env = send_argv_env("paseo", str(GUARD_SHIM), target, text, host_args, origin="ade:lead-liveness")
             rc, output, _ = real_run(argv, 10, env=env)
             if rc in (0, 5):
@@ -169,23 +192,24 @@ def main():
             previous = {}
         records = {r["lead"]: r["repo"] for r in list_repo_leads()}
         with PaseoClient(timeout=5).websocket() as ws:
-            current, due, errors = scan(ws, records, previous, time.time())
+            supported = nonloading_history(ws)
+            current, due, errors = scan(ws, records, previous)
         route = None
         if args.notify:
-            _atomic_write_private(state, json.dumps(current).encode())
             if due:
                 route = notify(due)
-                if route:
-                    for row in due:
-                        current[row["agent_id"]]["notified"] = True
-                    _atomic_write_private(state, json.dumps(current).encode())
-                else:
-                    # Preserve the last successful observation so the next run can retry.
-                    for row in due:
-                        aid = row["agent_id"]
+                for finding in due:
+                    aid = finding["agent_id"]
+                    if route:
+                        current[aid]["accepted"] = current[aid]["fingerprint"]
+                    else:
+                        # Keep the prior confirmation sample for a retry.
                         current[aid] = previous[aid]
-                    _atomic_write_private(state, json.dumps(current).encode())
-        print(json.dumps({"quiet_turns": len(current), "confirmed": due, "read_errors": errors, "notified_via": route}))
+            if supported and current != previous:
+                _atomic_write_private(state, json.dumps(current).encode())
+        print(json.dumps({"supported": supported, "quiet_turns": sum("fingerprint" in r for r in current.values()
+                                                                   if isinstance(r, dict)),
+                          "confirmed": due, "read_errors": errors, "notified_via": route}))
         return int(errors > 0 or bool(args.notify and due and route is None))
     except (DaemonError, OSError) as exc:
         print(f"ade-lead-liveness: scan failed ({type(exc).__name__})", file=sys.stderr)
