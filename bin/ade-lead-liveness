@@ -41,23 +41,7 @@ def running_turn(agent):
     return turn_identity(agent)
 
 
-def running_readiness(agent_id):
-    """The queue readiness endpoint reads the open turn without opening history."""
-    rc, output, _ = real_run(["paseo", "agent", "queue", "--json", "--", agent_id], 5)
-    if rc != 0:
-        return None
-    try:
-        queue = json.loads(output)
-    except ValueError:
-        return None
-    if isinstance(queue, dict) and queue.get("agentId") == agent_id:
-        readiness = queue.get("readiness")
-        if isinstance(readiness, dict):
-            return readiness
-    return None
-
-
-def scan(ws, records, previous, clock=time.time, get_readiness=running_readiness):
+def scan(ws, records, previous, clock=time.time):
     next_state = {}
     due = []
     errors = 0
@@ -95,8 +79,9 @@ def scan(ws, records, previous, clock=time.time, get_readiness=running_readiness
         turn = running_turn(agent)
         if turn is None or clock() - turn[1] < LONG_TURN_AFTER:
             continue
-        readiness = get_readiness(aid)
-        if readiness is None:
+        try:
+            readiness = ws.queue_readiness(aid)
+        except (DaemonError, OSError):
             errors += 1
             continue
         if (readiness.get("isRunning") is not True or readiness.get("isCompacting") is not False
@@ -130,7 +115,7 @@ def notify(due):
         with PaseoClient(timeout=5).websocket() as ws:
             target = watcher(ws)
             if target:
-                ws.send_unarchived_notice(target, text)
+                ws.send_unarchived_notice(target, text, origin="ade:lead-liveness")
                 return "watcher"
     except (DaemonError, OSError, ValueError):
         pass

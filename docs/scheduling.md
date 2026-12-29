@@ -80,7 +80,8 @@ It does not fetch history, which on some daemon paths can reopen a provider.
 A durable running turn is an advisory signal. WATCH checks actual progress
 before probing or escalating. The job writes a private observation ledger
 under `lead-liveness/` and sends a content-free notice once per episode,
-with Hermes as the fallback. A crash after delivery and before the private
+using the archive-safe system queue on admitted hosts and Hermes elsewhere.
+A crash after delivery and before the private
 ledger write can repeat the notice. Run `bin/ade-lead-liveness` for a read-only
 check.
 

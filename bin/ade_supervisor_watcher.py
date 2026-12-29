@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import sys
 
 from ade_paseo_client import DaemonError, PaseoClient
 from ade_paseo_fleet import AGENT_ID
 from ade_queue_age import real_run
+from ade_send_origin import ADE_SEND_ORIGIN_OFF, clients_compatible
 
 BIN = Path(__file__).resolve().parent
 
@@ -41,7 +43,9 @@ def watcher(ws):
                 or Path(config["paseo_home"]).resolve() != Path(home).resolve()):
             return None
     features = ws.server_info.get("features")
-    if not isinstance(features, dict) or features.get("nonAgentMessageQueueArchiveGuard") is not True:
+    if (not isinstance(features, dict) or features.get("nonAgentMessageQueueArchiveGuard") is not True
+            or features.get("systemMessageOrigin") is not True
+            or os.environ.get(ADE_SEND_ORIGIN_OFF) or not clients_compatible((), os.environ)):
         return None
     snapshot = ws.fetch_agent(target)
     if (snapshot.get("id") != target or snapshot.get("archivedAt") is not None
@@ -67,7 +71,7 @@ def main():
                 prompt = sys.stdin.read(65537)
                 if not prompt or len(prompt.encode("utf-8")) > 65536:
                     return 1
-                receipt = ws.send_unarchived_notice(target, prompt)
+                receipt = ws.send_unarchived_notice(target, prompt, origin="ade:supervisor-scan")
                 print(json.dumps({"status": receipt.get("deliveryStatus") or "queued"}))
     except (DaemonError, OSError, ValueError):
         return 1

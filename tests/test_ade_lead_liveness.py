@@ -35,12 +35,12 @@ class Daemon:
         assert include_background
         return [self.agent]
 
-    def readiness(self, agent_id):
+    def queue_readiness(self, agent_id):
         assert agent_id == AID
         return self.queue
 
     def scan(self, prior=None, now=NOW, *, records=None, clock=None):
-        return scanner.scan(self, records or {}, prior or {}, clock or (lambda: now), self.readiness)
+        return scanner.scan(self, records or {}, prior or {}, clock or (lambda: now))
 
 
 def test_confirmed_running_turn_ignores_metadata_and_notifies_once():
@@ -84,7 +84,7 @@ def test_legacy_daemon_does_not_attempt_queue_read(monkeypatch):
         pytest.fail("the legacy daemon must not be queried")
 
     monkeypatch.setattr(daemon, "fetch_agents", unsafe)
-    monkeypatch.setattr(daemon, "readiness", unsafe)
+    monkeypatch.setattr(daemon, "queue_readiness", unsafe)
     assert daemon.scan() == ({}, [], 0)
 
 
@@ -137,7 +137,7 @@ def test_role_label_covers_legacy_and_enrolled_leads(role_labels):
 def test_terminal_watcher_status_uses_hermes(monkeypatch, status):
     scope = scanner.notify.__globals__
     watch_session = SimpleNamespace(
-        server_info={"serverId": "srv_test", "features": {"nonAgentMessageQueueArchiveGuard": True}},
+        server_info={"serverId": "srv_test", "features": {"nonAgentMessageQueueArchiveGuard": True, "systemMessageOrigin": True}},
         fetch_agent=lambda _: snapshot(status=status),
     )
     calls = []
@@ -149,6 +149,24 @@ def test_terminal_watcher_status_uses_hermes(monkeypatch, status):
     monkeypatch.setitem(scope, "real_run", run)
     monkeypatch.setitem(scope["watcher"].__globals__, "read_config",
                         lambda _: {"channel": "paseo", "target": AID, "server_id": "srv_test"})
+    monkeypatch.setitem(scope["watcher"].__globals__, "clients_compatible", lambda *_: True)
     monkeypatch.setitem(scope, "PaseoClient", lambda **_: SimpleNamespace(websocket=lambda: nullcontext(watch_session)))
     assert scanner.notify([{"repo": "example", "agent_id": AID, "running_seconds": 1800}]) == "hermes-ping"
     assert [argv[0] for argv in calls] == ["hermes-ping"]
+
+
+def test_readiness_uses_the_same_websocket_and_requests_no_subscription(monkeypatch):
+    from ade_paseo_client import WsClient
+
+    client = WsClient("ws://127.0.0.1:7263/ws")
+
+    def rpc(message, *, expected_type):
+        assert message == {"type": "agent.queue.sync.request", "args": {"agentId": AID}}
+        assert expected_type == "agent.queue.sync.response"
+        return {
+            "sync": {"mode": "snapshot"},
+            "snapshot": {"meta": {"held": False, "readiness": {"isRunning": True}}},
+        }, []
+
+    monkeypatch.setattr(client, "rpc", rpc)
+    assert client.queue_readiness(AID) == {"isRunning": True}

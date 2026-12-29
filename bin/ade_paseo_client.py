@@ -28,6 +28,7 @@ import hashlib
 import http.client
 import json
 import os
+import re
 import socket
 import stat
 import struct
@@ -1165,6 +1166,21 @@ class WsClient:
         self._seq += 1
         return f"ade-{self._seq}-{uuid.uuid4().hex[:6]}"
 
+    def queue_readiness(self, agent_id: str) -> Dict[str, Any]:
+        """Read a one-shot queue snapshot from this authenticated daemon."""
+        response, _ = self.rpc({
+            "type": "agent.queue.sync.request", "args": {"agentId": agent_id},
+        }, expected_type="agent.queue.sync.response")
+        sync = response.get("sync")
+        snapshot = response.get("snapshot")
+        if not isinstance(sync, dict) or sync.get("mode") != "snapshot" or not isinstance(snapshot, dict):
+            raise DaemonError("daemon did not return a queue snapshot")
+        meta = snapshot.get("meta")
+        readiness = meta.get("readiness") if isinstance(meta, dict) else None
+        if not isinstance(readiness, dict):
+            raise DaemonError("queue snapshot lacks readiness")
+        return readiness
+
     def host_directory(self) -> Dict[str, Any]:
         payload, _ = self.rpc({"type": "hosts.list.request"}, expected_type="hosts.list.response")
         directory = payload.get("directory")
@@ -1184,15 +1200,18 @@ class WsClient:
             raise DaemonError("daemon did not confirm the requested agent send")
         return receipt
 
-    def send_unarchived_notice(self, agent_id: str, prompt: str) -> Dict[str, Any]:
-        """Queue a sourceless notice using the daemon's archive guard."""
+    def send_unarchived_notice(self, agent_id: str, prompt: str, *, origin: str) -> Dict[str, Any]:
+        """Queue a system-origin notice that the daemon will neither unarchive nor Stop-hold."""
         self.connect()
         features = self.server_info.get("features")
-        if not isinstance(features, dict) or features.get("nonAgentMessageQueueArchiveGuard") is not True:
-            raise DaemonError("daemon cannot guarantee a notice will leave archived agents archived")
+        if (not isinstance(features, dict) or features.get("nonAgentMessageQueueArchiveGuard") is not True
+                or features.get("systemMessageOrigin") is not True):
+            raise DaemonError("daemon lacks the archive-safe system queue")
+        if not isinstance(origin, str) or not re.fullmatch(r"[a-z0-9][a-z0-9:._-]{0,47}", origin):
+            raise ValueError("invalid Paseo system origin")
         receipt, _ = self.rpc({
             "type": "send_agent_message_request", "agentId": agent_id, "text": prompt,
-            "activeTurnBehavior": "queue", "messageId": str(uuid.uuid4()), "unarchive": False,
+            "activeTurnBehavior": "queue", "messageId": str(uuid.uuid4()), "sourceOrigin": origin,
         }, expected_type="send_agent_message_response")
         if receipt.get("agentId") != agent_id or receipt.get("accepted") is not True:
             raise DaemonError("daemon did not confirm the requested guarded notice")
