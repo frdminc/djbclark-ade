@@ -20,6 +20,9 @@ Solves: Drain local work and preserve reporting relationships during cross-host 
   dispatched workers and `--local-only` to target this box. A selected
   `--lead` scopes the sweep to that lead on this box. Dann runs its own sweep.
   `--delay SECS` defaults to 10 seconds between sends on each box.
+  `--jitter SECS` adds a random `0..SECS` delay before the first send on each
+  box and on top of `--delay` between subsequent sends to avoid synchronized
+  bursts (default `0`).
   For a message starting with `/loose` or `/steps`, `--codex-plan-mode` routes
   the slash invocation to eligible non-worker Codex tabs so a supported
   daemon-side plugin can enable and own Plan Mode. Hosts without the prompt

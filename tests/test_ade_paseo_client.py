@@ -1734,3 +1734,42 @@ def test_sourceless_watcher_notice_requires_atomic_archive_guard(monkeypatch):
     assert calls[0]["sourceOrigin"] == "ade:supervisor-scan"
     assert calls[0]["activeTurnBehavior"] == "queue"
     assert "sourceAgentId" not in calls[0]
+
+
+def test_ws_and_paseo_client_list_pending_permissions_include_archived_opt_out(monkeypatch):
+    ws = pc.WsClient("ws://127.0.0.1:7263/ws")
+    seen = []
+
+    def fake_fetch_agents(*, include_background=False, include_archived=False, timeout=None):
+        seen.append((include_background, include_archived, timeout))
+        return [{"id": "a1", "status": "running", "pendingPermissions": [{"id": "p1"}]}]
+
+    ws.fetch_agents = fake_fetch_agents
+    assert ws.list_pending_permissions(timeout=7.0) == [
+        {"agentId": "a1", "status": "running", "request": {"id": "p1"}}
+    ]
+    ws.list_pending_permissions(timeout=7.0, include_archived=False)
+    assert seen == [(True, True, 7.0), (True, False, 7.0)]
+
+    ws_calls = []
+
+    class FakeWs:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            pass
+
+        def list_pending_permissions(self, **kwargs):
+            ws_calls.append(kwargs)
+            return [{"agentId": "a1", "status": "running", "request": {"id": "p1"}}]
+
+    client = pc.PaseoClient(timeout=9.0)
+    monkeypatch.setattr(client, "_mcp_or_ws", lambda _mcp_fn, ws_fn: ws_fn(FakeWs()))
+    assert client.list_pending_permissions() == [
+        {"agentId": "a1", "status": "running", "request": {"id": "p1"}}
+    ]
+    assert client.list_pending_permissions(include_archived=False) == [
+        {"agentId": "a1", "status": "running", "request": {"id": "p1"}}
+    ]
+    assert ws_calls == [{"timeout": 9.0}, {"timeout": 9.0, "include_archived": False}]

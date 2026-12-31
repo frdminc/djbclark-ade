@@ -1399,9 +1399,14 @@ class WsClient:
             raise DaemonError("invalid workspace pin response")
         return pinned_at
 
-    def list_pending_permissions(self, *, timeout: Optional[float] = None) -> List[Dict[str, Any]]:
+    def list_pending_permissions(
+        self,
+        *,
+        timeout: Optional[float] = None,
+        include_archived: bool = True,
+    ) -> List[Dict[str, Any]]:
         """Derive pending permission items from `fetch_agents` snapshots (works with localCredential auth)."""
-        agents = self.fetch_agents(include_background=True, include_archived=True, timeout=timeout)
+        agents = self.fetch_agents(include_background=True, include_archived=include_archived, timeout=timeout)
         items: List[Dict[str, Any]] = []
         for a in agents:
             for p in a.get("pendingPermissions") or []:
@@ -2158,11 +2163,21 @@ class PaseoClient:
             lambda ws: ws.fetch_agent_activity(agent_id, limit=limit, timeout=self.timeout),
         )
 
-    def list_pending_permissions(self, *, cli_rows: bool = False) -> List[Dict[str, Any]]:
-        """List all pending permissions via 1-RTT MCP (falling back to WS agents on MCP 401 + localCredential)."""
+    def list_pending_permissions(
+        self, *, cli_rows: bool = False, include_archived: bool = True
+    ) -> List[Dict[str, Any]]:
+        """List pending permissions via 1-RTT MCP (falling back to WS agents on MCP 401 + localCredential).
+
+        `include_archived=False` avoids archived-agent pagination on the `/ws` fallback for
+        callers that only inspect live unarchived agents; default `True` keeps MCP parity.
+        """
         items = self._mcp_or_ws(
             lambda: self.mcp.list_pending_permissions(),
-            lambda ws: ws.list_pending_permissions(timeout=self.timeout),
+            (
+                (lambda ws: ws.list_pending_permissions(timeout=self.timeout))
+                if include_archived
+                else (lambda ws: ws.list_pending_permissions(timeout=self.timeout, include_archived=False))
+            ),
         )
         return [mcp_permission_to_cli_row(i) for i in items] if cli_rows else items
 

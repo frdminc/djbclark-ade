@@ -14,14 +14,16 @@ or `--non-worker` when the operator asks for that narrower sweep.
 
 ## Procedure
 
-1. **Check quota and preview targets.**
-   Preview eligibility and exact-pool quota with the same merged readings as the router:
+1. **Check quota, host headroom, and preview targets.**
+   Verify local headroom (`~/src/djbclark-ade/bin/load-watch admit --json` or `ade-fleet status --json`) and preview eligibility and exact-pool quota with the same merged readings as the router:
    ```bash
-   ~/src/djbclark-ade/bin/ade-tell-all-local idle --codex-plan-mode --dry-run --json \
+   ~/src/djbclark-ade/bin/ade-tell-all-local idle --codex-plan-mode --max-running 4 --jitter 3 --dry-run --json \
      --message '/loose
    Follow ~/src/djbclark-ade/skills/loose/SKILL.md for this session.'
    ```
    Review `plan`, `quota_checks`, `closed_depleted`, `skipped`, and `unavailable_hosts`.
+   `--include-collected --dry-run` previews exact `quota_checks` and `planned_model`
+   for collected `closed` tabs in live workspaces too.
    A planned model is a preview. The live sweep checks quota and confirmed-failure
    latches again. Closed sessions with confirmed depletion are listed separately.
 
@@ -29,13 +31,15 @@ or `--non-worker` when the operator asks for that narrower sweep.
    Launch once in the background (`run_in_background: true`,
    `NotificationTimeoutSeconds: 660`):
    ```bash
-   ~/src/djbclark-ade/bin/ade-tell-all-local idle --codex-plan-mode --json \
+   ~/src/djbclark-ade/bin/ade-tell-all-local idle --codex-plan-mode --max-running 4 --jitter 3 --json \
      --message '/loose
    Follow ~/src/djbclark-ade/skills/loose/SKILL.md for this session.'
    ```
-   - Each box has its own stagger (`--delay 10` seconds by default). The sweep
-     rechecks eligibility before each send. Reports identify each box by its
-     registered server ID and show unavailable boxes.
+   - Each box has its own stagger (`--delay 10` seconds by default, plus optional
+     randomized `--jitter SECS` in `[0, SECS]` before the first send on each box
+     and on top of `--delay` between subsequent sends to avoid synchronized
+     provider bursts). The sweep rechecks eligibility before each send. Reports
+     identify each box by its registered server ID and show unavailable boxes.
    - The sweep checks the model's exact account or quota family before each
      `/loose`. A depleted Pi session can switch in place to an accepted,
      in-scope model with fresh headroom. It verifies the new model before
@@ -72,7 +76,10 @@ or `--non-worker` when the operator asks for that narrower sweep.
      idle with no pending permissions or cards.
    - Coverage uses exact timeline ACKs, including from workers that later
      self-archive. Recipients put the ACK in their final response.
-   - Always include `follow ~/src/djbclark-ade/skills/loose/SKILL.md` in
+   - On exit `2` (pending targets after Report 3/3), continue monitoring without
+     re-sending already-notified agents by passing `--max-reports 1 --resume`
+     with the same flags and `--message` (see [tell-all-local](../tell-all-local/SKILL.md)).
+   - Always include `Follow ~/src/djbclark-ade/skills/loose/SKILL.md` in
      `--message` because peer `<agent-message>` envelopes do not auto-expand
      `/loose` on every provider.
 

@@ -19,6 +19,7 @@ import json
 import math
 import os
 from pathlib import Path
+import random
 import re
 import stat
 import struct
@@ -51,6 +52,7 @@ STATE_ENV = "ADE_TELL_ALL_LOCAL_STATE"
 IDLE_DELAY_SECONDS = 10.0
 # A send takes a moment to show as running; until then it still occupies a --max-running slot.
 SEND_SETTLE_SECONDS = 60.0
+QUOTA_CACHE_TTL_SECONDS = 60.0
 QUOTA_READ_LOCK = Lock()
 DANN_HOSTS = {"dann", "techno-euphora"}
 PLAN_COMMAND = re.compile(r"^[/\$](loose|steps)(?=\s|$)", re.IGNORECASE)
@@ -292,7 +294,12 @@ class Snapshot:
 
 def permissions_by_agent(client, server):
     permissions = defaultdict(list)
-    for row in client.list_pending_permissions():
+    rows = (
+        client.list_pending_permissions(include_archived=False)
+        if isinstance(PaseoClient, type) and isinstance(client, PaseoClient)
+        else client.list_pending_permissions()
+    )
+    for row in rows:
         if not local_row(row, server):
             continue
         ident = agent_id(row.get("agentId"))
@@ -1200,7 +1207,7 @@ class RemoteIdleClient:
 
     def list_pending_permissions(self):
         with self.connect() as remote:
-            return remote.list_pending_permissions()
+            return remote.list_pending_permissions(include_archived=False)
 
     def inspect_agent(self, ident, *, cli_shape=True):
         with self.connect() as remote:
@@ -2527,7 +2534,8 @@ class QuotaDelivery:
 
 
 class Monitor:
-    def __init__(self, args, client, caller, *, clock=time.monotonic, sleep=time.sleep, server=None):
+    def __init__(self, args, client, caller, *, clock=time.monotonic, sleep=time.sleep, server=None,
+                 shared_quota=None, jitter_fn=random.uniform):
         self.args = args
         self.client = client
         self.caller = caller
@@ -2560,6 +2568,8 @@ class Monitor:
         self._fresh_status = {}
         self._host_quota = None
         self._quota_read_at = None
+        self._shared_quota = shared_quota
+        self._jitter_fn = jitter_fn
         self._last_check_transient = False
 
     def quota_enabled(self):
@@ -2568,15 +2578,24 @@ class Monitor:
                 and LOOSE_COMMAND.match(self.args.message or ""))
 
     def host_quota(self):
-        if self.remote:
+        if self._shared_quota is not None:
             with QUOTA_READ_LOCK:
-                self._quota_read_at = self.clock()
-                return router.load_snapshot(bypass_memo=True)[0]
+                if self._shared_quota["quota"] is None:
+                    self._shared_quota["read_at"] = self.clock()
+                    self._shared_quota["quota"] = router.load_snapshot(bypass_memo=True)[0]
+                self._quota_read_at = self._shared_quota["read_at"]
+                return self._shared_quota["quota"]
         if self._host_quota is None:
             with QUOTA_READ_LOCK:
                 self._quota_read_at = self.clock()
                 self._host_quota = router.load_snapshot(bypass_memo=True)[0]
         return self._host_quota
+
+    def _stagger_delay(self, delay=None):
+        base = float(getattr(self.args, "delay", 0.0) or 0.0) if delay is None else float(delay or 0.0)
+        jitter = float(getattr(self.args, "jitter", 0.0) or 0.0)
+        extra = float(self._jitter_fn(0.0, jitter)) if jitter > 0 else 0.0
+        return base + max(0.0, min(jitter, extra))
 
     def quota_elapsed(self):
         return max(0.0, self.clock() - self._quota_read_at) if self._quota_read_at is not None else 0.0
@@ -3053,6 +3072,8 @@ class Monitor:
         self.__dict__.pop("target_latch_records", None)
         self.__dict__.pop("external_latch_view", None)
         self.skipped_latch_rows = self.unknown_latch_rows = 0
+        if self._shared_quota is None and self._host_quota is not None and self.quota_elapsed() >= QUOTA_CACHE_TTL_SECONDS:
+            self._host_quota = None
         if self.remote:
             self.client.verify_server()
         self.snapshot = Snapshot.read(self.client, self.server, self.caller, clock=self.clock)
@@ -3358,8 +3379,9 @@ class Monitor:
                 continue
             if max_running and self.in_flight(refresh_settled=True) >= max_running:
                 break
-            if sent_in_pass > 0 and delay > 0:
-                self.sleep(delay)
+            stagger = self._stagger_delay(delay if sent_in_pass > 0 else 0.0)
+            if stagger > 0:
+                self.sleep(stagger)
                 if max_running and self.in_flight(refresh_settled=True) >= max_running:
                     break
             if self.remote:
@@ -3566,8 +3588,9 @@ class Monitor:
                 continue
             if max_running and self.in_flight(refresh_settled=True) >= max_running:
                 break  # the rest stay pending; a later poll sends them as slots free up
-            if sent_in_pass > 0 and delay > 0:
-                self.sleep(delay)
+            stagger = self._stagger_delay(delay if sent_in_pass > 0 else 0.0)
+            if stagger > 0:
+                self.sleep(stagger)
                 if max_running and self.in_flight(refresh_settled=True) >= max_running:
                     break
             if self.remote:
@@ -3708,9 +3731,22 @@ class Monitor:
         if self.quota_enabled():
             if kind == "plan":
                 for target in sorted(self.groups):
-                    info, _, _ = self._final_eligibility_check(target, self.args.non_worker)
+                    collected = self.collected(target)
+                    orig_wid = self.snapshot.agents.get(target, {}).get("workspaceId")
+                    expected_ws = orig_wid if collected and isinstance(orig_wid, str) else None
+                    info, _, _ = self._final_eligibility_check(
+                        target, self.args.non_worker,
+                        allow_closed=collected,
+                        require_live_workspace=collected,
+                        expected_workspace=expected_ws,
+                    )
                     if info is not None:
-                        self.quota_prepare(target, info, dry_run=True)
+                        self.quota_prepare(
+                            target, info, dry_run=True,
+                            allow_closed_state=collected,
+                            require_live_workspace=collected,
+                            expected_workspace=expected_ws,
+                        )
             payload["quota_checks"] = list(self.quota_checks.values())
             payload["quota_switches"] = self.quota_switches
             payload["skipped_latch_rows"] = self.skipped_latch_rows
@@ -3793,6 +3829,8 @@ class FleetIdleSweep:
         self.caller = local.caller
         self.clock = local.clock
         self.sleep = local.sleep
+        self._shared_quota = {"quota": None, "read_at": None}
+        local._shared_quota = self._shared_quota
         self.monitors = {local.server: (local_host_name(), local)}
         self.excluded = []
         self.unavailable = {}
@@ -3861,7 +3899,8 @@ class FleetIdleSweep:
                 self.excluded.append({"server_id": ident, "host": host, "reason": "Dann runs its own sweeps"})
                 continue
             client = RemoteIdleClient(ident, raw_endpoint, local.env, fleet_host)
-            monitor = Monitor(self.args, client, local.caller, clock=self.clock, sleep=self.sleep, server=ident)
+            monitor = Monitor(self.args, client, local.caller, clock=self.clock, sleep=self.sleep, server=ident,
+                              shared_quota=self._shared_quota, jitter_fn=local._jitter_fn)
             monitor.host = host
             self.monitors[ident] = (host, monitor)
 
@@ -3922,6 +3961,12 @@ class FleetIdleSweep:
 
     def refresh(self):
         self.failures.clear()
+        with QUOTA_READ_LOCK:
+            read_at = self._shared_quota["read_at"]
+            if (self._shared_quota["quota"] is not None and read_at is not None
+                    and max(0.0, self.clock() - read_at) >= QUOTA_CACHE_TTL_SECONDS):
+                self._shared_quota["quota"] = None
+                self._shared_quota["read_at"] = None
         self._each("refresh")
 
     def deliver(self):
@@ -3964,12 +4009,37 @@ class FleetIdleSweep:
             keys += ("diagnostics",)
         for key in keys:
             combined[key] = []
+        ready = [(server, monitor) for server, (_, monitor) in self.monitors.items() if hasattr(monitor, "groups")]
+        box_reports = {}
+        report_errors = {}
+
+        def _run_report(item):
+            server, monitor = item
+            try:
+                box = monitor.report(kind, number, start, diagnose=diagnose and not self.failures.get(server))
+                return server, box, None
+            except (DaemonError, OSError):
+                return server, None, f"{kind} report failed"
+
+        if len(ready) > 1:
+            with ThreadPoolExecutor(max_workers=min(8, len(ready))) as pool:
+                results = list(pool.map(_run_report, ready))
+        else:
+            results = [_run_report(item) for item in ready]
+        for server, box, err in results:
+            if err is not None:
+                report_errors[server] = err
+            else:
+                box_reports[server] = box
+
         for server, (host, monitor) in self.monitors.items():
             scope = {"server_id": server, "host": host}
             failure = self.failures.get(server)
             if failure:
                 combined["unavailable_hosts"].append(scope | {"reason": failure})
-            if not hasattr(monitor, "groups"):
+            elif server in report_errors:
+                combined["unavailable_hosts"].append(scope | {"reason": report_errors[server]})
+            if not hasattr(monitor, "groups") or server in report_errors:
                 ack_set = monitor.acknowledged()
                 pend_set = (
                     monitor.pending()
@@ -3992,7 +4062,7 @@ class FleetIdleSweep:
                     if ident not in combined["pending"]:
                         combined["pending"].append(ident)
                 continue
-            box = monitor.report(kind, number, start, diagnose=diagnose and not failure)
+            box = box_reports[server]
             host_report = scope | {"pending": box["pending"], "acknowledged": box["acknowledged"]}
             if "skipped_latch_rows" in box:
                 host_report["skipped_latch_rows"] = box["skipped_latch_rows"]
@@ -4147,6 +4217,8 @@ def parse_args(argv):
                                  help="offer leading /loose or /steps to Codex's Plan Mode plugin")
             command.add_argument("--delay", type=non_negative, default=IDLE_DELAY_SECONDS,
                                  help="seconds between sends on each box (default: %(default)s)")
+            command.add_argument("--jitter", type=non_negative, default=0.0,
+                                 help="random additional 0..SECS delay per send to avoid synchronized bursts (default: %(default)s)")
         else:
             mode = command.add_mutually_exclusive_group(required=name == "run")
             mode.add_argument("--quiet", action="store_true")
