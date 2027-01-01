@@ -273,6 +273,60 @@ committed copy. This first pass predates the rules above: it backed up before cl
 the restore, and checked the managed-block evidence after the restore rather than before it. Its backups were
 made 0700/0600 afterwards.
 
+#### F13 drift detection design
+
+The operator chose on 2026-12-29 to retain ADE-managed hardened Graft wiring on mac, bigmac and vps-hub.
+Recovery receipts confirm the tracked files and installed helper were restored on all three hosts.
+An ordinary version refresh can change the wiring independently of the automatic handover decision, even
+without Trail on the executable search path. A clean check immediately after an upgrade can precede
+the rewrite at the next startup.
+[Fleet recovery receipts](https://github.com/frdminc/djbclark-ade/issues/1412#issuecomment-8175024231),
+[Mac recovery receipt](https://github.com/frdminc/djbclark-ade/issues/1412#issuecomment-8181666901).
+
+On 2026-12-30 the vps-hub updater installed Graft 0.34.1 at 04:30 UTC. At 04:59–05:00 UTC
+the primary checkout and a linked review worktree each acquired 12 changes and the installed
+helper reverted to the stock shim. In this release, `reconcileWiring` refreshes a stale stamp even
+when `shouldMoveToTrail` returns false. During refresh, `wiringName` selects Trail if
+`repoWiredForTrail` sees the tracked `.trail/hook.cjs`. Setting `GRAFT_NO_TRAIL_SWITCH=1`
+alone therefore leaves this path open. A six-case disposable check of 0.34.1 used an empty search
+path, disabled handover, a simulated Claude host and a recording callback in place of the writer.
+With a missing or 0.33.1 stamp, the callback selected Trail with the inert hook present and Graft
+without it. A current stamp suppressed refresh in both cases. Test both refresh and handover when
+evaluating an upstream fix.
+
+1. Add a check after a Graft or Trail upgrade and reuse it in a scheduled host check. Enumerate the
+   canonical checkout and its registered linked worktrees. Compare the tracked wiring to each checkout's
+   own recorded revision and examine the installed helper separately against the canonical committed blob.
+   Report missing or unreadable targets explicitly. A dirty path is evidence for triage and needs
+   per-hunk attribution before any restore under C.4a.
+2. Track a separate episode for each host and target path. Each checkout and the installed helper
+   are independent targets. Persist episode state across checks. A dirty worktree cannot suppress
+   a later alert for a replaced helper. Retire only the target that a successful comparison found
+   clean. Missing, unreadable or skipped targets and failed enumeration leave open episodes intact.
+3. Preserve the first observation in a private C.4a backup with host, target, revision, affected
+   paths, expected and observed evidence, and the helper bytes when available. Keep raw diffs and
+   contents on the host. If collection fails or the source changes, mark the backup incomplete,
+   alert immediately and retry on subsequent checks in the same episode. Preserve partial evidence
+   and append the successful capture separately. Never overwrite the first capture.
+4. Notify the lead with the target, summary, backup location and completeness. Deduplicate identical
+   findings only after successful notification. Retry failed delivery. Preserve and report new drift
+   within an episode, including additional affected paths, and send one update when an incomplete
+   backup succeeds. Require manual C.4a attribution and recovery for every restore.
+5. Test disposable Linux and macOS primary and linked checkouts with ordinary edits, wiring
+   replacement, missing files and matching or replaced helpers. Keep one worktree dirty while the
+   helper drifts, then clean only the helper and replace it again. Expect independent alerts for
+   both helper incidents. Simulate a failed backup, a mid-copy change, unreadable input, failed
+   notification and a process restart. Verify retries preserve evidence, repeated observations stay
+   quiet after delivery, and only a successful clean comparison resets that target.
+
+The [upstream managed-wiring request](https://github.com/trailhq/Trail-Code/issues/711#issuecomment-8182773397)
+asks automatic upkeep to preserve ADE's files at both SessionStart and MCP startup, with missing,
+current and stale stamps. Manual graph queries and explicit setup remain available. Treat
+[upstream PR #878](https://github.com/trailhq/Trail-Code/pull/878) as progress on refresh scope until
+a release demonstrates that both startup paths preserve managed wiring. The existing handover
+opt-out alone is insufficient. Revisit migration through [Carried 179](queue.md#carried) after
+disposable verification and a rollback rehearsal.
+
 ### C.5 Paseo upgrades and the quiet gate
 
 Never mid-turn, never during the operator's work, never by interrupting anyone. The unattended path uses a
@@ -615,7 +669,7 @@ deliberate ("zero broad SSH keys on vps-hub", fleet-load-distribution IX.12) and
 | F10 | per host, no PR | bootstrap: `ade-sched reconcile --yes` on mac and bigmac (installs `context-budget` and, once chosen, `update-auto`) | G.9 |
 | F11 | `frdminc/djbclark-ade` | NATS `update.status` / `update.run-now` verbs with the Phase 2 RPC | fleet Phase 2 |
 | F12 | `frdminc/djbclark-ade` | AGENTS.md order 12 amendment text for the privileged lane as ruled (G.6, G.7, rulings block), a separate PR after this design merges; this PR does not edit AGENTS.md | this PR merged |
-| F13 | `frdminc/djbclark-ade` + upstream | graft/Trail upgrade-rewire guard (C.4a), **detect, back up and ping only**: after `ade-tool-updates` bumps graft or Trail, a stage-4 check finds a stock-shim helper or rewired committed files, writes the C.4a backup and pings the LEAD, who runs the manual loop. A scheduled check-only run also surfaces the unhardened live helper between bumps. Automating the restore would add a verb to C.4 rule 3 and needs its own operator ruling amending G.2. Even then it would cover only paths whose whole diff mechanically matches tool output, and would refuse anything else. Also comment on trailhq/Trail-Code#830 (order 8) | merge |
+| F13 | `frdminc/djbclark-ade` + upstream | graft/Trail upgrade-rewire guard (C.4a), **detect, back up and ping only**: after `ade-tool-updates` bumps graft or Trail, a stage-4 check finds a stock-shim helper or rewired committed files, writes the C.4a backup and pings the LEAD, who runs the manual loop. A scheduled check-only run also surfaces the unhardened live helper between bumps. Automating the restore would add a verb to C.4 rule 3 and needs its own operator ruling amending G.2. Even then it would cover only paths whose whole diff mechanically matches tool output, and would refuse anything else. See the [F13 drift detection design](#f13-drift-detection-design) and the [upstream managed-wiring request](https://github.com/trailhq/Trail-Code/issues/711#issuecomment-8182773397). | merge |
 
 ## G. Operator decisions needed (recommendation first)
 
