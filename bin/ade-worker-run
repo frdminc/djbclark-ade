@@ -290,6 +290,22 @@ def ack_adoption(lead: str) -> tuple[set[str], dict[str, str]]:
     return adopted, blocked
 
 
+def _blocked_adoption_reason(lead: str, owner: str) -> tuple[str, str] | None:
+    """Return `(blocked_pred, reason)` when `owner` is a blocked acknowledged predecessor of `lead` or belongs to one's
+    completed lineage, else None. Corrupt/cyclic lineages are skipped so callers still fail closed with a clean Refused."""
+    _, blocked = ack_adoption(lead)
+    if owner in blocked:
+        return owner, blocked[owner]
+    for pred, why in blocked.items():
+        try:
+            chain_ids = succ.lineage(pred)
+        except succ.SuccessionError:
+            continue
+        if owner in chain_ids:
+            return pred, why
+    return None
+
+
 def lineage(lead: str) -> set[str]:
     """`lead` plus the archived leads it replaced through completed self-handoffs (bin/ade_lead_succession.py), plus the
     predecessors of a fresh acknowledged self-handoff that have stopped acting (ack_adoption). Their window
@@ -697,8 +713,14 @@ def find_window(lead: str, repo: str | None, middle: str | None, explicit: bool 
         raise err
     wks = row_wks(row)
     if wks in others:
-        why = ack_adoption(lead)[1].get(others[wks])  # an acknowledged predecessor not adopted: say why (hf-38c)
-        note = f"; its acknowledged handoff to {lead} is not followed because {why}" if why else ""
+        hit = _blocked_adoption_reason(lead, others[wks])  # an acknowledged predecessor (or its completed chain) not adopted: say why (hf-38c)
+        if hit is None:
+            note = ""
+        elif hit[0] == others[wks]:
+            note = f"; its acknowledged handoff to {lead} is not followed because {hit[1]}"
+        else:
+            note = (f"; it belongs to predecessor {hit[0]}'s completed chain, "
+                    f"whose acknowledged handoff to {lead} is not followed because {hit[1]}")
         raise Refused(f"window {wks} ({row['name']!r}) is registered to lead {others[wks]}, not {lead}{note} "
                       "(pick a different --window-middle)")
     owned_here = new is not None or wks in members
@@ -797,7 +819,15 @@ def check_lead_window(lead: str, win: dict, what: str) -> None:
     mine = lineage(lead)
     others = other_leads_windows(mine)
     if wks in others:
-        raise Refused(f"the lead's own window {wks} is registered to another lead {others[wks]} ({what} refused)")
+        hit = _blocked_adoption_reason(lead, others[wks])
+        if hit is None:
+            note = ""
+        elif hit[0] == others[wks]:
+            note = f"; its acknowledged handoff to {lead} is not followed because {hit[1]}"
+        else:
+            note = (f"; it belongs to predecessor {hit[0]}'s completed chain, "
+                    f"whose acknowledged handoff to {lead} is not followed because {hit[1]}")
+        raise Refused(f"the lead's own window {wks} is registered to another lead {others[wks]}{note} ({what} refused)")
     foreign = foreign_agents(wks, lead)
     if foreign:
         raise Refused(f"the lead's own window {wks} ({win['name']!r}) holds another lead's agents: {', '.join(foreign)} ({what} refused)")
