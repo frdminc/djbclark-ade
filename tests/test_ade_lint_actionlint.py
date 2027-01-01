@@ -746,3 +746,116 @@ def test_composite_action_validates_workflow_mode_and_installs_selected_tools(tm
 def test_actionlint_tests_do_not_hardcode_bin_bash():
     assert '"/bin/' + 'bash"' not in Path(__file__).read_text()
 
+
+# --- workflow command sanitization -----------------------------------------------------------------
+
+def test_clean_helpers_neutralize_controls_legacy_and_leading_commands():
+    assert lang_actionlint._clean_line("::error::forged") == ":?:error::forged"
+    assert lang_actionlint._clean_line("  ::add-mask::secret") == "  :?:add-mask::secret"
+    assert lang_actionlint._clean_line("\t::error::tab") == "?::error::tab"
+    assert lang_actionlint._clean_line("##[error]forged") == "#?[error]forged"
+    assert lang_actionlint._clean_line("\x1b[31mred\x1b[0m") == "?[31mred?[0m"
+    assert lang_actionlint._clean_line("use Foo::bar") == "use Foo::bar"
+    assert lang_actionlint._clean_multiline(
+        "::error::a\r::set-env::X=1\n  ::add-mask::s\n##[error]c\nuse Foo::bar"
+    ) == ":?:error::a\n:?:set-env::X=1\n  :?:add-mask::s\n#?[error]c\nuse Foo::bar"
+
+
+@pytest.mark.parametrize(("rc", "want"), [(0, core.CLEAN), (1, core.FINDINGS), (2, core.FAILED)])
+def test_actionlint_output_neutralizes_workflow_commands(tmp_path, tools, capsys, rc, want):
+    repo = _repo(tmp_path)
+    payload = (
+        ".github/workflows/ci.yml:1:1: unexpected key \"foo\" [syntax-check]\\n"
+        "\\n"
+        "::error::forged\\n"
+        "  ::add-mask::secret\\n"
+        "##[error]boom\\n"
+        "\\033[31mred\\033[0m\\n"
+        "a\\r::set-env::FOO=bar\\n"
+        "use Foo::bar\\n"
+    )
+    _script(
+        tools.directory / "actionlint",
+        'case "$*" in *-version) exit 0;; esac\n'
+        f"printf '{payload}'\n"
+        f"printf '{payload}' >&2\n"
+        f"exit {rc}\n",
+    )
+    assert _lint(["--repo", str(repo)]) == want
+    captured = capsys.readouterr()
+    for text in (captured.out, captured.err):
+        lines = text.splitlines()
+        assert '.github/workflows/ci.yml:1:1: unexpected key "foo" [syntax-check]' in lines
+        assert "" in lines
+        assert ":?:error::forged" in lines
+        assert "  :?:add-mask::secret" in lines
+        assert "#?[error]boom" in lines
+        assert "?[31mred?[0m" in lines
+        assert "a" in lines
+        assert ":?:set-env::FOO=bar" in lines
+        assert "use Foo::bar" in lines
+        assert "\r" not in text and "\x1b" not in text and "##[" not in text
+        assert all(not line.lstrip().startswith("::") for line in lines)
+    if rc == 2:
+        assert "actionlint could not check (exit 2)" in captured.err
+
+
+def test_actionlint_version_stderr_neutralizes_workflow_commands(tmp_path, tools, capsys):
+    repo = _repo(tmp_path)
+    _script(
+        tools.directory / "actionlint",
+        'printf "::error::probe\\r::set-env::X=1\\n  ::add-mask::s\\n##[error]bad\\n\\033[31mred\\n" >&2\n'
+        "exit 1\n",
+    )
+    assert _lint(["--repo", str(repo)]) == core.NO_TOOL
+    assert tools.calls() == []
+    err = capsys.readouterr().err
+    lines = err.splitlines()
+    assert ":?:error::probe" in lines
+    assert ":?:set-env::X=1" in lines
+    assert "  :?:add-mask::s" in lines
+    assert "#?[error]bad" in lines
+    assert "?[31mred" in lines
+    assert "\r" not in err and "\x1b" not in err and "##[" not in err
+    assert all(not line.lstrip().startswith("::") for line in lines)
+
+
+def test_zizmor_finding_neutralizes_legacy_and_leading_commands(tmp_path, tools, capsys):
+    repo = _repo(tmp_path)
+    report = json.dumps([
+        _audit_finding("cmd-lead", "Medium", "Medium", "::error::lead ##[error]boom\r::set-env::X=1\x1b[31m"),
+        _audit_finding("cmd-mid", "High", "High", "##[warning]mid use Foo::bar"),
+    ])
+    _script(tools.directory / "zizmor", f"printf '%s' {shlex.quote(report)}\n")
+    assert _lint(["--repo", str(repo), "--strict-workflows"]) == core.FINDINGS
+    out = capsys.readouterr().out
+    lines = out.splitlines()
+    assert f"ade-lint: zizmor: finding: {A}:6: cmd-lead (medium severity, medium confidence): " \
+        ":?:error::lead #?[error]boom?::set-env::X=1?[31m" in lines
+    assert f"ade-lint: zizmor: finding: {A}:6: cmd-mid (high severity, high confidence): " \
+        "#?[warning]mid use Foo::bar" in lines
+    assert "\r" not in out and "\x1b" not in out and "##[" not in out
+    assert all(not line.lstrip().startswith("::") for line in lines)
+
+    bad_file = "::error::wf.yml"
+    direct_finding = _audit_finding("cmd-file", "High", "High", "##[error]bad\x1b")
+    direct_finding["locations"][0]["symbolic"]["key"]["Local"]["verbatim_path"] = bad_file
+    direct_report = json.dumps([direct_finding])
+    _script(tools.directory / "zizmor", f"printf '%s' {shlex.quote(direct_report)}\n")
+    diagnostics = lang_actionlint._audit_batch(str(tools.directory / "zizmor"), repo, tmp_path, [bad_file])
+    assert diagnostics == [
+        (":?:error::wf.yml:6: cmd-file (high severity, high confidence): #?[error]bad?", True),
+    ]
+
+
+def test_zizmor_failure_stderr_neutralizes_workflow_commands(tmp_path, tools, capsys):
+    repo = _repo(tmp_path)
+    _script(
+        tools.directory / "zizmor",
+        'printf "::error::forged\\r::set-env::X=1\\n##[error]boom\\033[31m\\n" >&2\nexit 2\n',
+    )
+    assert _lint(["--repo", str(repo)]) == core.FAILED
+    err = capsys.readouterr().err
+    assert "zizmor could not audit (exit 2): :?:error::forged?::set-env::X=1?#?[error]boom?[31m" in err
+    assert "\r" not in err and "\x1b" not in err and "##[" not in err
+    assert all(not line.lstrip().startswith("::") for line in err.splitlines())
