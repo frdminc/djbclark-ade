@@ -514,3 +514,187 @@ def test_real_oxlint_gates_extra_correctness_rules_under_the_shipped_config(tmp_
     assert "eslint(no-self-compare)" in capfd.readouterr().out
     (repo / ".oxlintrc.json").write_text('{"rules": {"no-self-compare": "off"}}')
     assert _lint(repo) == core.CLEAN
+
+
+# --- workflow command sanitization -----------------------------------------------------------------
+
+def test_clean_helpers_neutralize_controls_legacy_and_leading_commands():
+    assert lang_js._clean is lang_js._clean_line
+    assert lang_js._clean_line("::error::forged") == ":?:error::forged"
+    assert lang_js._clean_line("  ::add-mask::secret") == "  :?:add-mask::secret"
+    assert lang_js._clean_line("\t::error::tab") == "?::error::tab"
+    assert lang_js._clean_line("##[error]forged") == "#?[error]forged"
+    assert lang_js._clean_line("a\n::error::forged\r::warning::cr") == "a?::error::forged?::warning::cr"
+    assert lang_js._clean_line("use Foo::bar") == "use Foo::bar"
+    assert lang_js._clean_multiline("::error::a\r::error::b\n  ::add-mask::s\n##[error]c\nuse Foo::bar") == (
+        ":?:error::a?::error::b\n  :?:add-mask::s\n#?[error]c\nuse Foo::bar"
+    )
+
+
+@pytest.mark.parametrize(
+    ("override", "expected_line", "expected_code"),
+    [
+        (
+            {"filename": "::error::forged.js"},
+            "./::error::forged.js:3:4: error eslint(no-debugger): boom",
+            core.FINDINGS,
+        ),
+        (
+            {"filename": "  ::add-mask::secret.js"},
+            "./  ::add-mask::secret.js:3:4: error eslint(no-debugger): boom",
+            core.FINDINGS,
+        ),
+        (
+            {"filename": "\t::error::tab.js"},
+            "?::error::tab.js:3:4: error eslint(no-debugger): boom",
+            core.FINDINGS,
+        ),
+        (
+            {"filename": "dir/##[error]x.js"},
+            "dir/#?[error]x.js:3:4: error eslint(no-debugger): boom",
+            core.FINDINGS,
+        ),
+        (
+            {"filename": "a\n::error::forged.js"},
+            "a?::error::forged.js:3:4: error eslint(no-debugger): boom",
+            core.FINDINGS,
+        ),
+        (
+            {"filename": "a\r::error::forged.js"},
+            "a?::error::forged.js:3:4: error eslint(no-debugger): boom",
+            core.FINDINGS,
+        ),
+        (
+            {"filename": "::error::\n##[warn]x.js"},
+            "./::error::?#?[warn]x.js:3:4: error eslint(no-debugger): boom",
+            core.FINDINGS,
+        ),
+        (
+            {
+                "filename": "a.js",
+                "labels": [{"span": {"line": "3\n::warning::x", "column": "4\r##[z]"}}],
+                "severity": "##[Error]",
+                "code": "eslint(x)##[1]",
+                "message": "bad ##[error]\n::error::forged\r::warning::cr",
+                "help": "fix ##[warn]\n::error::h\r::set-env::X=1",
+            },
+            "a.js:3?::warning::x:4?#?[z]: #?[Error] eslint(x)#?[1]: bad #?[error]?::error::forged?::warning::cr "
+            "(help: fix #?[warn]?::error::h?::set-env::X=1)",
+            core.FINDINGS,
+        ),
+        (
+            {"message": "::error::forged", "help": "  ::set-env::FOO=bar"},
+            "a.js:3:4: error eslint(no-debugger): :?:error::forged (help:   :?:set-env::FOO=bar)",
+            core.FINDINGS,
+        ),
+        (
+            {"severity": "warning", "message": "use Foo::bar ##[warn]", "help": "keep Baz::qux"},
+            "a.js:3:4: warning eslint(no-debugger): use Foo::bar #?[warn] (help: keep Baz::qux)",
+            core.CLEAN,
+        ),
+        (
+            {"severity": "##[warning]"},
+            "a.js:3:4: #?[warning] eslint(no-debugger): boom",
+            core.FINDINGS,
+        ),
+    ],
+)
+def test_oxlint_diagnostic_workflow_commands_are_neutralized(
+    tmp_path, tools, capsys, monkeypatch, override, expected_line, expected_code,
+):
+    repo = make_repo(tmp_path / "repo", {"a.js": ""})
+    diag = {**ERROR, **override}
+    monkeypatch.setenv("FAKE_DIAGNOSTICS", json.dumps([diag]))
+    monkeypatch.setenv("FAKE_RC", "1" if expected_code == core.FINDINGS else "0")
+    assert _lint(repo) == expected_code
+    out = capsys.readouterr().out
+    lines = out.splitlines()
+    assert lines == [expected_line]
+    assert not lines[0].lstrip().startswith("::")
+    assert "##[" not in out and "\r" not in out and "\t" not in out
+
+
+def test_show_empty_filename_cannot_forge_leading_command():
+    line, is_error = lang_js._show({
+        "filename": "",
+        "labels": [{"span": {"line": ":error::x", "column": 1}}],
+        "severity": "error",
+        "message": "m",
+    })
+    assert line == ":?:error::x:1: error: m"
+    assert is_error is True
+
+
+def test_node_check_syntax_error_neutralizes_workflow_commands(tmp_path, tools, capsys):
+    repo = make_repo(tmp_path / "repo", {"a.mjs": ""})
+    _script(
+        tools.directory / "node",
+        'case "$*" in *--version*) echo v0; exit 0;; esac\n'
+        'printf "a.mjs:1\\n::error::forged\\n  ::set-env::FOO=bar\\n\\t::add-mask::secret\\n'
+        '##[error]boom\\nx\\r::error::cr\\nuse Foo::bar\\n" >&2\nexit 1\n',
+    )
+    assert _lint(repo) == core.FINDINGS
+    err = capsys.readouterr().err
+    lines = err.splitlines()
+    assert ":?:error::forged" in lines
+    assert "  :?:set-env::FOO=bar" in lines
+    assert "?::add-mask::secret" in lines
+    assert "#?[error]boom" in lines
+    assert "x?::error::cr" in lines
+    assert "use Foo::bar" in lines
+    assert "\r" not in err and "\t" not in err
+    assert all(not line.lstrip().startswith("::") and "##[" not in line for line in lines)
+
+
+def test_node_check_failure_sanitizes_control_and_newline_filename(tmp_path, tools, capsys):
+    repo = make_repo(tmp_path / "repo", {"a.mjs": ""})
+    _script(
+        tools.directory / "node",
+        'case "$*" in *--version*) echo v0; exit 0;; esac\nexit 9\n',
+    )
+    bad_rel = "a\x1b[31m\n::error::forged\r##[error].mjs"
+    assert lang_js._node_check(repo, str(tools.directory / "node"), [bad_rel]) == core.FAILED
+    err = capsys.readouterr().err
+    lines = err.splitlines()
+    assert lines == ["ade-lint: js: node could not check a?[31m?::error::forged?#?[error].mjs (exit 9)"]
+    assert "\x1b" not in err and "\r" not in err and "##[" not in err
+
+
+@pytest.mark.parametrize("tool", ["oxlint", "node"])
+def test_tool_version_stderr_neutralizes_workflow_commands(tmp_path, tools, capsys, tool):
+    repo = make_repo(tmp_path / "repo", {"a.mjs": ""})
+    _script(
+        tools.directory / tool,
+        'printf "::warning::forged\\r::error::cr\\n  ::add-mask::secret\\n##[error]probe\\n" >&2\nexit 1\n',
+    )
+    assert _lint(repo) == core.NO_TOOL
+    err = capsys.readouterr().err
+    lines = err.splitlines()
+    assert ":?:warning::forged?::error::cr" in lines
+    assert "  :?:add-mask::secret" in lines
+    assert "#?[error]probe" in lines
+    assert "\r" not in err
+    assert all(not line.lstrip().startswith("::") and "##[" not in line for line in lines)
+
+
+@pytest.mark.parametrize("source", ["stderr", "stdout"])
+def test_oxlint_failure_detail_neutralizes_workflow_commands(tmp_path, tools, capsys, monkeypatch, source):
+    repo = make_repo(tmp_path / "repo", {"a.js": ""})
+    payload = "::warning::forged\r::error::cr\n  ::add-mask::secret\n##[error]boom\n"
+    if source == "stderr":
+        _script(
+            tools.directory / "oxlint",
+            'case "$*" in *--version*) echo "Version: 0.0.0"; exit 0;; esac\n'
+            'printf "::warning::forged\\r::error::cr\\n  ::add-mask::secret\\n##[error]boom\\n" >&2\nexit 2\n',
+        )
+    else:
+        monkeypatch.setenv("FAKE_STDOUT", payload)
+        monkeypatch.setenv("FAKE_RC", "0")
+    assert _lint(repo) == core.FAILED
+    err = capsys.readouterr().err
+    lines = err.splitlines()
+    assert ":?:warning::forged?::error::cr" in lines
+    assert "  :?:add-mask::secret" in lines
+    assert "#?[error]boom" in lines
+    assert "\r" not in err
+    assert all(not line.lstrip().startswith("::") and "##[" not in line for line in lines)
