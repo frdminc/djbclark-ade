@@ -868,3 +868,46 @@ def test_hostile_yaml_long_directive_version_capped_in_pure_python_loader(tmp_pa
     assert "quoted_directive.yml" not in out
     assert "6 file(s), findings" in err
 
+
+def test_yaml_huge_hex_duplicate_keys_report_findings_not_failed(tmp_path, capsys):
+    hex_4000 = "f" * 4000
+    hex_4301 = "f" * 4301
+
+    for name, doc, want_substr in (
+        ("dup_hex.yml", f"? 0x{hex_4000}\n: 1\n? 0x{hex_4000}\n: 2\n", "found duplicate key 0x"),
+        # PyYAML's YAML 1.1 implicit int resolver only recognizes lowercase `0x` (`0X` parses as a plain str),
+        # so test case-variant equivalence with lowercase vs uppercase hex digits under `0x`.
+        ("dup_hex_case.yml", f"? 0x{hex_4000}\n: 1\n? 0x{hex_4000.upper()}\n: 2\n", "found duplicate key 0x"),
+        ("dup_hex_neg.yml", f"? -0x{hex_4000}\n: 1\n? -0x{hex_4000}\n: 2\n", "found duplicate key -0x"),
+    ):
+        repo = make_repo(tmp_path / name.removesuffix(".yml"), {name: doc})
+        assert _lint(repo) == core.FINDINGS
+        out = capsys.readouterr().out
+        lines = out.splitlines()
+        assert len(lines) == 1
+        line = lines[0]
+        assert f"{name}:3:" in line
+        assert "duplicate key" in line
+        assert want_substr in line
+        assert "Exceeds the limit" not in out
+        assert len(line) <= len(f"{name}:3:999: ") + lang_config.MAX_MESSAGE_CHARS
+
+    single_repo = make_repo(tmp_path / "single", {"single_hex.yml": f"? 0x{hex_4000}\n: 1\n"})
+    assert _lint(single_repo) == core.CLEAN
+    assert capsys.readouterr().out == ""
+
+    over_repo = make_repo(tmp_path / "over", {"over_hex.yml": f"? 0x{hex_4301}\n: 1\n"})
+    assert _lint(over_repo) == core.FAILED
+    over_out = capsys.readouterr().out
+    assert "over_hex.yml:1:3:" in over_out
+    assert "YAML integer exceeds limit" in over_out
+
+
+def test_format_yaml_key_fallback_for_non_int_value_error():
+    class BadRepr:
+        def __repr__(self) -> str:
+            raise ValueError("cannot format")
+
+    assert lang_config._format_yaml_key(BadRepr()) == "<BadRepr>"
+    assert lang_config._format_yaml_key("abc") == "'abc'"
+    assert lang_config._format_yaml_key(42) == "42"
