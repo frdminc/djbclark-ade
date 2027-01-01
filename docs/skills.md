@@ -37,6 +37,7 @@ For the migration choices, compatibility names and Linux/macOS handoffs, read
 | `steps` | Walks open items one multiple-choice prompt at a time, recommendation first; plan mode interviews the operator on 3-5 design forks (2026-11-04). | `/steps`; `/steps plan [topic\|file]`; "walk me through it". |
 | `retro` | Runs `bin/ade-retro --since DATE` (merged PRs, changelog entries, handoffs) and writes a short retrospective. Read-only. | `/retro`, "retro since 2026-10-28". |
 | `btww` | Says which native side-question command this TUI has (Claude Code `/btw`, Codex `/side`, …). | `/btww`, "btw". |
+| [`catch-up`](../skills/catch-up/SKILL.md) | Triages a stale branch, PR, or session against live `origin` and GitHub state (adapted from MIT `tstack`): own-PR-only `DROP` (one-line close, superseding handoff note, handle-only cleanup, `bin/gh-pr-wait cleanup`, `bin/ade-request-archive` last) or `CONTINUE` (`MODERNIZE` vs `REWORK` drift check, claimed-worktree rebase with `git range-diff` and `--force-with-lease`, and a four-part status brief distinct from `eli5`). | `/catch-up`; "catch up"; "catch me up". |
 
 ## Orchestration and routing
 
