@@ -10,9 +10,10 @@ No network, no secret resolution; it writes only when asked (``write_unified``) 
 """
 from __future__ import annotations
 
+import errno
 import os
 import re
-import shutil
+import stat
 import tempfile
 import tomllib
 from pathlib import Path
@@ -27,10 +28,99 @@ BANNER = (
     "# comments. `ade-config export-unified --check` reports drift from a regenerated copy.\n"
 )
 TIER_TABLES = ("meta", "rank", "vendor", "model", "former")
+MAX_CONFIG_BYTES = 16 * 1024 * 1024
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 
 
 class ExportError(ac.ConfigError):
     """The legacy files cannot be carried over exactly."""
+
+
+def _read_regular_bytes(path: Path, *, max_bytes: int = MAX_CONFIG_BYTES) -> bytes:
+    """Read a regular file safely without following symlinks, blocking on FIFOs, or unbounded growth."""
+    raw_path = os.fspath(path)
+    if (isinstance(raw_path, bytes) and b"\x00" in raw_path) or (
+        isinstance(raw_path, str) and "\x00" in raw_path
+    ):
+        raise ExportError(f"{path!r}: embedded NUL in path")
+    if max_bytes < 0:
+        raise ExportError(f"{path}: invalid byte limit {max_bytes}")
+    flags = os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC
+    try:
+        fd = os.open(raw_path, flags)
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            raise ExportError(f"{path}: symlink refused") from error
+        raise ExportError(f"{path}: cannot open regular file: {error}") from error
+    try:
+        try:
+            st = os.fstat(fd)
+        except OSError as error:
+            raise ExportError(f"{path}: cannot stat file: {error}") from error
+        if not stat.S_ISREG(st.st_mode):
+            raise ExportError(f"{path}: not a regular file")
+        if st.st_size > max_bytes:
+            raise ExportError(f"{path}: exceeds {max_bytes} byte limit")
+        limit = max_bytes + 1
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk_size = min(65536, limit - total)
+            try:
+                chunk = os.read(fd, chunk_size)
+            except OSError as error:
+                raise ExportError(f"{path}: cannot read file: {error}") from error
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ExportError(f"{path}: exceeds {max_bytes} byte limit")
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _read_regular_text(path: Path, *, max_bytes: int = MAX_CONFIG_BYTES) -> str:
+    """Read a regular UTF-8 file safely without following symlinks or blocking on FIFOs."""
+    raw = _read_regular_bytes(path, max_bytes=max_bytes)
+    try:
+        return raw.decode("utf-8", errors="strict")
+    except UnicodeError as error:
+        raise ExportError(f"{path}: invalid UTF-8: {error}") from error
+
+
+def _loads_toml(body: str, label: str) -> dict[str, Any]:
+    """Parse TOML strictly, wrapping parser errors into ExportError."""
+    try:
+        return tomllib.loads(body)
+    except (tomllib.TOMLDecodeError, ValueError, RecursionError) as error:
+        raise ExportError(f"{label}: invalid TOML: {error}") from error
+
+
+def _write_temp_copy(data: bytes, dst: Path) -> None:
+    """Create a fresh regular file copy inside an isolated temp directory."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_CLOEXEC
+    fd = os.open(dst, flags, 0o644)
+    try:
+        view = memoryview(data)
+        written = 0
+        while written < len(view):
+            written += os.write(fd, view[written:])
+    finally:
+        os.close(fd)
+
+
+def _fsync_dir(directory: Path) -> None:
+    """Fsync a non-symlink directory fd so link metadata reaches storage."""
+    dir_fd = os.open(directory, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
 
 
 def _sections(text: str) -> tuple[str, list[tuple[str, tuple[str, ...], str, str]]]:
@@ -38,7 +128,7 @@ def _sections(text: str) -> tuple[str, list[tuple[str, tuple[str, ...], str, str
     headers: list[tuple[int, int, str, tuple[str, ...]]] = []
     i, n = 0, len(text)
     while i < n:
-        while i < n and text[i] in " \t\r\n﻿":
+        while i < n and text[i] in " \t\r\n\ufeff":
             i += 1
         if i >= n:
             break
@@ -46,7 +136,13 @@ def _sections(text: str) -> tuple[str, list[tuple[str, tuple[str, ...], str, str
         if text[i] == "[":
             end = text.find("\n", i)
             end = n if end == -1 else end
-            kind, parts = edit._decode_table_header(text[i:end].strip())
+            raw_header = text[i:end].strip()
+            try:
+                kind, parts = edit._decode_table_header(raw_header)
+            except (edit.EditError, ValueError, RecursionError) as error:
+                raise ExportError(f"unreadable header {raw_header!r}: {error}") from error
+            if kind not in {"table", "aot"} or not parts:
+                raise ExportError(f"unreadable header {raw_header!r}")
             headers.append((start, end, kind, parts))
             i = end
             continue
@@ -55,9 +151,15 @@ def _sections(text: str) -> tuple[str, list[tuple[str, tuple[str, ...], str, str
                 while i < n and text[i] not in "\r\n":
                     i += 1
             elif text[i] in "\"'":
-                i = edit._scan_string_end(text, i)
+                try:
+                    i = edit._scan_string_end(text, i)
+                except edit.EditError as error:
+                    raise ExportError(f"unreadable string near offset {i}: {error}") from error
             elif text[i] in "[{":
-                i = edit._skip_brackets(text, i)
+                try:
+                    i = edit._skip_brackets(text, i)
+                except edit.EditError as error:
+                    raise ExportError(f"unreadable brackets near offset {i}: {error}") from error
             else:
                 i += 1
     preamble = text[: headers[0][0]] if headers else text
@@ -70,21 +172,45 @@ def _sections(text: str) -> tuple[str, list[tuple[str, tuple[str, ...], str, str
 
 def _trailer(header_line: str) -> str:
     """Whatever follows the closing bracket(s) of a header line (spacing and a comment)."""
+    if not header_line.startswith("["):
+        raise ExportError(f"unreadable header {header_line!r}")
     i, n = 0, len(header_line)
     depth = 0
+    opening = 2 if header_line.startswith("[[") else 1
+    header_end: int | None = None
     while i < n:
         ch = header_line[i]
         if ch in "\"'":
-            i = edit._scan_string_end(header_line, i)
+            try:
+                i = edit._scan_string_end(header_line, i)
+            except edit.EditError as error:
+                raise ExportError(f"unreadable header {header_line!r}: {error}") from error
             continue
         if ch == "[":
+            if i >= opening:
+                raise ExportError(f"unreadable header {header_line!r}")
             depth += 1
         elif ch == "]":
             depth -= 1
             if depth == 0:
-                return header_line[i + 1:].rstrip("\r")
+                header_end = i
+                break
+            if depth < 0:
+                raise ExportError(f"unreadable header {header_line!r}")
         i += 1
-    raise ExportError(f"unreadable header {header_line!r}")
+    if header_end is None:
+        raise ExportError(f"unreadable header {header_line!r}")
+    close_start = header_end - opening + 1
+    if (
+        (opening == 2 and header_line[close_start : header_end + 1] != "]]")
+        or not header_line[opening:close_start].strip()
+    ):
+        raise ExportError(f"unreadable header {header_line!r}")
+    trailer = header_line[header_end + 1 :].rstrip("\r")
+    stripped = trailer.strip()
+    if stripped and not stripped.startswith("#"):
+        raise ExportError(f"unreadable header {header_line!r}")
+    return trailer
 
 
 def _header(kind: str, parts: tuple[str, ...], trailer: str) -> str:
@@ -96,6 +222,8 @@ def _render(sections: list[tuple[str, tuple[str, ...], str, str]], rename: Any) 
     out = []
     for kind, parts, trailer, body in sections:
         new_parts, new_body = rename(kind, parts, body)
+        if kind not in {"table", "aot"} or not new_parts:
+            raise ExportError(f"invalid section header ({kind!r}, {new_parts!r})")
         out.append(_header(kind, new_parts, trailer) + new_body)
     return "".join(out)
 
@@ -146,10 +274,14 @@ def generate_unified(root: Path) -> str:
     files = {name: cfg / name for name in
              ("routing.toml", "gates.toml", "model-tiers.toml", "install.toml", "context-budget.toml")}
     for path in files.values():
-        if not path.is_file():
-            raise ExportError(f"{path}: legacy file required to generate config/ade.toml")
-    text = {name: path.read_text(encoding="utf-8") for name, path in files.items()}
-    parsed = {name: tomllib.loads(body) for name, body in text.items()}
+        try:
+            os.lstat(path)
+        except FileNotFoundError as error:
+            raise ExportError(f"{path}: legacy file required to generate config/ade.toml") from error
+        except OSError as error:
+            raise ExportError(f"{path}: cannot inspect legacy file: {error}") from error
+    text = {name: _read_regular_text(path) for name, path in files.items()}
+    parsed = {name: _loads_toml(body, str(files[name])) for name, body in text.items()}
     if "schema_version" in parsed["routing.toml"] or "schema_version" in parsed["gates.toml"]:
         raise ExportError("routing.toml/gates.toml must not carry a schema_version")
 
@@ -162,7 +294,7 @@ def generate_unified(root: Path) -> str:
             body = pre + _render(sections, _prefix("gates"))
         else:
             body = pre + _render(sections, _prefix("model_tiers"))
-        if tomllib.loads(pre):
+        if _loads_toml(pre, str(files[name])):
             raise ExportError(f"{name}: root keys cannot be carried into a section")
         parts.append(f"\n# --- from config/{name} ---\n{body}")
     parts.append(f"\n# --- from config/install.toml ---\n{_install_section(text['install.toml'], parsed['install.toml'])}")
@@ -187,14 +319,17 @@ def prove_equivalence(root: Path, generated: str) -> None:
         tmp_new, tmp_old, home = Path(tmp) / "new", Path(tmp) / "old", Path(tmp) / "home"
         for side in (tmp_new, tmp_old):
             (side / "config").mkdir(parents=True)
-            for name in ("ade.schema.json", "install.schema.json"):
-                shutil.copy2(root / "config" / name, side / "config" / name)
+        for name in ("ade.schema.json", "install.schema.json"):
+            schema_bytes = _read_regular_bytes(root / "config" / name)
+            _write_temp_copy(schema_bytes, tmp_new / "config" / name)
+            _write_temp_copy(schema_bytes, tmp_old / "config" / name)
         home.mkdir()
         # The legacy side is a private copy of the legacy files only, so a present ade.toml in
         # ``root`` can never stand in for them.
         for name in legacy_files:
-            shutil.copy2(root / "config" / name, tmp_old / "config" / name)
-        (tmp_new / "config/ade.toml").write_text(generated, encoding="utf-8")
+            legacy_bytes = _read_regular_bytes(root / "config" / name)
+            _write_temp_copy(legacy_bytes, tmp_old / "config" / name)
+        _write_temp_copy(generated.encode("utf-8"), tmp_new / "config" / "ade.toml")
         try:
             new = ac.load_effective(root=tmp_new, home=home, environ=env, include_local=False)
             old = ac.load_effective(root=tmp_old, home=home, environ=env, include_local=False)
@@ -209,15 +344,20 @@ def prove_equivalence(root: Path, generated: str) -> None:
 def check_unified(root: Path) -> tuple[int, str]:
     """(0, ok) identical, (1, drift) differs, (2, missing) no config/ade.toml."""
     root = Path(root).resolve()
-    path = root / "config/ade.toml"
-    if not path.is_file():
+    path = root / "config" / "ade.toml"
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
         return 2, f"{path}: missing"
+    except OSError as error:
+        raise ExportError(f"{path}: cannot inspect unified config: {error}") from error
+    actual = _read_regular_text(path)
     # Compare against the legacy files only while they still exist; afterwards the file is the source.
     try:
         expected = generate_unified(root)
     except ExportError as error:
         return 2, str(error)
-    if path.read_text(encoding="utf-8") != expected:
+    if actual != expected:
         return 1, f"{path}: differs from a regenerated copy"
     return 0, f"{path}: matches the legacy files"
 
@@ -225,20 +365,55 @@ def check_unified(root: Path) -> tuple[int, str]:
 def write_unified(root: Path) -> Path:
     """Write ``config/ade.toml`` atomically; never overwrites an existing file."""
     root = Path(root).resolve()
-    path = root / "config/ade.toml"
-    if os.path.lexists(path):
+    path = root / "config" / "ade.toml"
+    try:
+        parent_st = os.lstat(path.parent)
+    except OSError as error:
+        raise ExportError(f"{path.parent}: cannot inspect parent directory: {error}") from error
+    if stat.S_ISLNK(parent_st.st_mode):
+        raise ExportError(f"{path.parent}: symlink parent directory refused")
+    if not stat.S_ISDIR(parent_st.st_mode):
+        raise ExportError(f"{path.parent}: parent path is not a directory")
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        pass
+    except OSError as error:
+        raise ExportError(f"{path}: cannot inspect target: {error}") from error
+    else:
         raise ExportError(f"{path}: exists; refusing to overwrite")
     text = generate_unified(root)
-    fd, tmp = tempfile.mkstemp(prefix="ade.toml.", dir=str(path.parent), text=True)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="") as out:
-            out.write(text)
-            out.flush()
-            os.fsync(out.fileno())
-        os.chmod(tmp, 0o644)
-        os.link(tmp, path)  # fails if another writer created it first
+        fd, tmp = tempfile.mkstemp(prefix="ade.toml.", dir=str(path.parent), text=True)
+    except OSError as error:
+        raise ExportError(f"{path.parent}: cannot create temporary file: {error}") from error
+    tmp_path = Path(tmp)
+    try:
+        try:
+            os.fchmod(fd, 0o644)
+            with os.fdopen(fd, "w", encoding="utf-8", newline="", closefd=False) as out:
+                out.write(text)
+                out.flush()
+                os.fsync(out.fileno())
+        except OSError as error:
+            raise ExportError(f"{path}: cannot write temporary file: {error}") from error
+        finally:
+            os.close(fd)
+        try:
+            os.link(tmp_path, path)  # fails if another writer created it first
+        except FileExistsError as error:
+            raise ExportError(f"{path}: exists; refusing to overwrite") from error
+        except OSError as error:
+            raise ExportError(f"{path}: cannot publish unified config: {error}") from error
+        try:
+            _fsync_dir(path.parent)
+        except OSError as error:
+            raise ExportError(f"{path.parent}: cannot fsync parent directory: {error}") from error
     finally:
-        os.unlink(tmp)
+        try:
+            os.unlink(tmp_path)
+        except FileNotFoundError:
+            pass
     return path
 
 
