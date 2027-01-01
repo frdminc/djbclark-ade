@@ -618,3 +618,342 @@ def test_settle_fails_closed_on_any_ledger_error(self_session_setup, monkeypatch
     record["window_exception"].pop("ledger_error", None)
     assert service._settle_window_exception(record) is True
     assert "forged ledger line" in record["window_exception"]["ledger_error"]
+
+
+# ---- hardening guards ------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("bad_home", [
+    None, "", "   ", " /var/empty", "/var/empty ", "relative/home",
+    "/var/a\x00b", "/var/a\x1bb", "/var/a\u202eb", "/var/a\ud800b", "/var/a\u2028b", "/var/a\u2029b",
+    "~", "~/sub",
+])
+def test_safe_home_rejects_invalid_home_without_pwd_fallback(monkeypatch, bad_home):
+    if bad_home is None:
+        monkeypatch.setattr(wx.os, "environ", {})
+    else:
+        monkeypatch.setattr(wx.os, "environ", {"HOME": bad_home})
+    with pytest.raises(wx.WindowExceptionError):
+        wx._safe_home()
+    with pytest.raises(wx.WindowExceptionError):
+        wx._expand_user_path("~/wx-state")
+
+
+@pytest.mark.parametrize("bad_path", [
+    "", "   ", " /var/empty", "/var/empty ", "relative/wx",
+    "/var/a\x00b", "/var/a\x1bb", "/var/a\u200bb", "/var/a\ud800b", "/var/a\u2028b", "/var/a\u2029b",
+    "~other/wx", "~//wx", "~/\\wx",
+])
+def test_expand_user_path_and_state_dir_reject_unsafe_overrides(monkeypatch, bad_path):
+    monkeypatch.setattr(wx.os, "environ", {wx.STATE_ENV: bad_path})
+    with pytest.raises(wx.WindowExceptionError):
+        wx._expand_user_path(bad_path)
+    with pytest.raises(wx.WindowExceptionError):
+        wx.state_dir()
+
+
+def test_expand_user_path_accepts_strict_tilde_slash_when_home_is_valid(monkeypatch, tmp_path):
+    home = tmp_path / "strict-home"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv(wx.STATE_ENV, "~/wx-state")
+    assert wx._safe_home() == home
+    assert wx.state_dir() == home / "wx-state"
+
+
+def test_locked_refuses_symlinked_ancestors_and_nonregular_lock(monkeypatch, tmp_path):
+    real_dir = tmp_path / "real"
+    real_dir.mkdir()
+    link_dir = tmp_path / "link"
+    link_dir.symlink_to(real_dir)
+
+    monkeypatch.setenv(wx.STATE_ENV, str(link_dir / "child"))
+    with pytest.raises(wx.WindowExceptionError, match="symlink"):
+        with wx._locked():
+            pass
+    assert not (real_dir / "child").exists()
+
+    state = tmp_path / "wx-nonreg"
+    state.mkdir()
+    target = tmp_path / "target-lock"
+    target.write_text("")
+    (state / "ledger.lock").symlink_to(target)
+    monkeypatch.setenv(wx.STATE_ENV, str(state))
+    with pytest.raises(wx.WindowExceptionError, match="lock"):
+        with wx._locked():
+            pass
+
+    (state / "ledger.lock").unlink()
+    os.mkfifo(state / "ledger.lock")
+    with pytest.raises(wx.WindowExceptionError, match="regular file"):
+        with wx._locked():
+            pass
+
+
+def test_locked_unlocks_and_closes_fds_on_body_error(monkeypatch, tmp_path):
+    state = tmp_path / "wx-unlock"
+    monkeypatch.setenv(wx.STATE_ENV, str(state))
+    flock_ops = []
+    closed_fds = []
+    real_flock = wx.fcntl.flock
+    real_close = wx.os.close
+
+    def track_flock(fd, op):
+        flock_ops.append((fd, op))
+        return real_flock(fd, op)
+
+    def track_close(fd):
+        closed_fds.append(fd)
+        return real_close(fd)
+
+    monkeypatch.setattr(wx.fcntl, "flock", track_flock)
+    monkeypatch.setattr(wx.os, "close", track_close)
+    with pytest.raises(RuntimeError, match="boom"):
+        with wx._locked():
+            raise RuntimeError("boom")
+    assert [op for _, op in flock_ops] == [wx.fcntl.LOCK_EX, wx.fcntl.LOCK_UN]
+    assert len(closed_fds) == 2
+
+
+def test_events_refuses_symlink_and_fifo_and_handles_short_reads(monkeypatch, tmp_path):
+    state = tmp_path / "wx-io"
+    state.mkdir()
+    target = tmp_path / "target.jsonl"
+    target.write_text("")
+    (state / "ledger.jsonl").symlink_to(target)
+    monkeypatch.setenv(wx.STATE_ENV, str(state))
+    with pytest.raises(wx.WindowExceptionError, match="unreadable"):
+        wx._events()
+
+    (state / "ledger.jsonl").unlink()
+    os.mkfifo(state / "ledger.jsonl")
+    with pytest.raises(wx.WindowExceptionError, match="regular file"):
+        wx._events()
+
+    (state / "ledger.jsonl").unlink()
+    st = wx.request(PRED, 600_000, "short-read test")
+    real_read = wx.os.read
+    calls = 0
+
+    def short_read(fd, n):
+        nonlocal calls
+        calls += 1
+        return real_read(fd, min(n, 13))
+
+    monkeypatch.setattr(wx.os, "read", short_read)
+    assert wx.load()[st["id"]]["reason"] == "short-read test"
+    assert calls > 1
+
+
+def test_append_unlocked_handles_partial_writes_and_rejects_nan(monkeypatch, tmp_path):
+    state = tmp_path / "wx-append"
+    state.mkdir()
+    monkeypatch.setenv(wx.STATE_ENV, str(state))
+    real_write = wx.os.write
+    real_fsync = wx.os.fsync
+    writes = 0
+    synced = []
+
+    def partial_write(fd, data):
+        nonlocal writes
+        writes += 1
+        return real_write(fd, data[:11])
+
+    def track_fsync(fd):
+        synced.append(fd)
+        return real_fsync(fd)
+
+    monkeypatch.setattr(wx.os, "write", partial_write)
+    monkeypatch.setattr(wx.os, "fsync", track_fsync)
+    wx._append_unlocked({"id": "wx-0123456789ab", "event": "note", "msg": "partial write test"})
+    assert writes > 1 and len(synced) == 1
+    assert oct((state / "ledger.jsonl").stat().st_mode & 0o777) == "0o600"
+    assert json.loads((state / "ledger.jsonl").read_text())["msg"] == "partial write test"
+
+    with pytest.raises(wx.WindowExceptionError, match="unserializable"):
+        wx._append_unlocked({"id": "wx-0123456789ab", "bad": float("nan")})
+
+
+@pytest.mark.parametrize("raw", [
+    '{"a": NaN}',
+    '{"a": Infinity}',
+    '{"a": -Infinity}',
+    '{"a": 1e999}',
+    '{"a": 1, "a": 2}',
+    '{"a": ' * 65 + "1" + "}" * 65,
+    '{"a": "\\ud800"}',
+    '{"\\ud800": 1}',
+    '"\\ud800"',
+    "[1, 2]",
+    '"scalar"',
+])
+def test_loads_strict_json_rejects_malformed_and_dangerous_inputs(raw):
+    with pytest.raises(ValueError):
+        wx._loads_strict_json(raw)
+
+
+def test_loads_strict_json_accepts_depth_64_and_surrogate_pair():
+    nested = '{"a":' * 64 + "1" + "}" * 64
+    assert isinstance(wx._loads_strict_json(nested), dict)
+    assert wx._loads_strict_json('{"emoji": "\\ud83d\\ude00"}')["emoji"] == "😀"
+
+
+def test_events_skips_strict_json_violations(ledger):
+    st = wx.request(PRED, 600_000, "r")
+    with ledger.open("a", encoding="utf-8") as f:
+        for bad in (
+            f'{{"event":"approved","id":"{st["id"]}","digest":"{st["digest"]}","n":NaN}}',
+            f'{{"event":"approved","id":"{st["id"]}","digest":"{st["digest"]}","n":1e999}}',
+            f'{{"event":"approved","id":"{st["id"]}","digest":"{st["digest"]}","digest":"{st["digest"]}"}}',
+            f'{{"event":"approved","id":"{st["id"]}","digest":"{st["digest"]}","x":"\\ud800"}}',
+            '{"a":' * 65 + "1" + "}" * 65,
+            '"\\ud800"',
+        ):
+            f.write(bad + "\n")
+    assert wx.load()[st["id"]]["status"] == "requested"
+
+
+def test_confirm_with_operator_hardening(monkeypatch, tmp_path):
+    fake = tmp_path / "sudo-ask"
+    fake.write_text("#!/bin/sh\n")
+    fake.chmod(0o755)
+    monkeypatch.setattr(wx, "SUDO_ASK", fake)
+
+    for bad_timeout in (True, False, 0, -5, float("nan"), float("inf"), 10**400, 86400.1):
+        monkeypatch.setattr(wx, "AUTH_TIMEOUT", bad_timeout)
+        with pytest.raises(wx.WindowExceptionError, match="timeout"):
+            wx.confirm_with_operator("hello")
+
+    monkeypatch.setattr(wx, "AUTH_TIMEOUT", 30)
+    with pytest.raises(wx.WindowExceptionError, match="forbidden"):
+        wx.confirm_with_operator("bad\x00text")
+    with pytest.raises(wx.WindowExceptionError, match="forbidden"):
+        wx.confirm_with_operator("bad\x1b[31mtext")
+
+    seen = {}
+
+    def capture_run(argv, **kw):
+        seen.update(kw)
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(wx.subprocess, "run", capture_run)
+    wx.confirm_with_operator("hello")
+    assert seen["stdin"] is subprocess.DEVNULL
+    assert seen["encoding"] == "utf-8" and seen["errors"] == "replace"
+
+    for bad_rc in (False, True, None, "0", 0.0):
+        monkeypatch.setattr(wx.subprocess, "run", lambda argv, rc=bad_rc, **kw: subprocess.CompletedProcess(argv, rc))
+        with pytest.raises(wx.WindowExceptionError, match="invalid exit status"):
+            wx.confirm_with_operator("hello")
+
+    noisy_err = "\x1b]0;title\x07\x1b[31mhttps://alice:secret@example.com/api?token=abc#frag\u202e\n"
+    monkeypatch.setattr(
+        wx.subprocess,
+        "run",
+        lambda argv, **kw: subprocess.CompletedProcess(argv, 1, stderr=noisy_err),
+    )
+    with pytest.raises(wx.WindowExceptionError) as exc_info:
+        wx.confirm_with_operator("hello")
+    msg = str(exc_info.value)
+    assert "did not confirm" in msg
+    assert "https://example.com/api" in msg
+    for leaked in ("\x1b", "alice", "secret", "token=abc", "#frag", "\u202e"):
+        assert leaked not in msg
+
+    def raise_err(argv, **kw):
+        raise ValueError(noisy_err)
+
+    monkeypatch.setattr(wx.subprocess, "run", raise_err)
+    with pytest.raises(wx.WindowExceptionError) as exc_info:
+        wx.confirm_with_operator("hello")
+    msg = str(exc_info.value)
+    assert "ValueError" in msg and "https://example.com/api" in msg
+    assert "secret" not in msg and "\x1b" not in msg
+
+
+def test_numeric_and_unsafe_char_guards():
+    for bad_win in (True, False, float("nan"), float("inf"), 10**400):
+        with pytest.raises(wx.WindowExceptionError, match="window"):
+            wx.check_window(bad_win)
+    for bad_ttl in (True, False, float("nan"), float("inf"), 10**400, 59.0):
+        with pytest.raises(wx.WindowExceptionError, match="ttl"):
+            wx.request(PRED, 600_000, "r", ttl_s=bad_ttl)
+    for bad_now in (True, False, float("nan"), float("inf"), 10**400, 1e20):
+        with pytest.raises(wx.WindowExceptionError):
+            wx.request(PRED, 600_000, "r", now=bad_now)
+    for bad_reason in ("a\x00b", "a\x1bb", "a\u202eb", "a\ud800b", "a\u2028b", "a\u2029b", "a\nb"):
+        with pytest.raises(wx.WindowExceptionError, match="reason"):
+            wx.request(PRED, 600_000, bad_reason)
+
+    st = approved()
+    for bad_now in (True, float("nan"), float("inf"), 10**400):
+        with pytest.raises(wx.WindowExceptionError):
+            wx.approve(st["id"], confirm=lambda t: None, now=bad_now)
+        with pytest.raises(wx.WindowExceptionError):
+            wx.resolve_for_handoff(st["id"], PRED, now=bad_now)
+        with pytest.raises(wx.WindowExceptionError):
+            wx.reserve(st["id"], PRED, "tok", now=bad_now)
+    for bad_tok in ("t\x00k", "t\x1bk", "t\u202ek", "t\ud800k", "t\u2028k", "t\u2029k"):
+        with pytest.raises(wx.WindowExceptionError, match="token"):
+            wx.reserve(st["id"], PRED, bad_tok)
+        with pytest.raises(wx.WindowExceptionError, match="token"):
+            wx.consume(st["id"], SUCC, bad_tok)
+    for bad_id in (f"{st['id']}\x00", f"{st['id']}\u202e", f"{st['id']}\ud800"):
+        with pytest.raises(wx.WindowExceptionError):
+            wx.approve(bad_id, confirm=lambda t: None)
+        with pytest.raises(wx.WindowExceptionError):
+            wx.reserve(bad_id, PRED, "tok")
+        with pytest.raises(wx.WindowExceptionError):
+            wx.consume(bad_id, SUCC, "tok")
+    for bad_agent in (f"{PRED}\x00", f"{PRED}\u202e", f"{SUCC}\ud800"):
+        with pytest.raises(wx.WindowExceptionError):
+            wx.request(bad_agent, 600_000, "r")
+        with pytest.raises(wx.WindowExceptionError):
+            wx.reserve(st["id"], bad_agent, "tok")
+        with pytest.raises(wx.WindowExceptionError):
+            wx.consume(st["id"], bad_agent, "tok")
+
+
+def test_fold_skips_overflowing_epoch_and_unsafe_token(ledger):
+    bad_exp = 10**400
+    huge_req = {
+        "event": "requested",
+        "id": "wx-bbbbbbbbbbbb",
+        "agent": PRED,
+        "window": 600_000,
+        "reason": "r",
+        "expires_epoch": bad_exp,
+        "digest": wx._digest(PRED, 600_000, "r", bad_exp),
+    }
+    assert wx.fold([huge_req]) == {}
+    st = approved()
+    unsafe_res = {"event": "reserved", "id": st["id"], "digest": st["digest"], "token": "bad\x00tok"}
+    assert wx.fold([*wx._events(), unsafe_res])[st["id"]]["status"] == "approved"
+
+
+@pytest.mark.parametrize("ttl_hours", ["nan", "inf", "-inf", "1e300", "1e400", "0", "-1"])
+def test_cli_request_rejects_invalid_ttl_hours(monkeypatch, capsys, ttl_hours):
+    monkeypatch.setenv("PASEO_AGENT_ID", PRED)
+    assert wx.main(["request", "--window", "600000", "--reason", "r", f"--ttl-hours={ttl_hours}"]) == 1
+    assert "ttl" in capsys.readouterr().err
+
+
+def test_cli_sanitizes_show_id_and_handles_interrupt_and_overflow(monkeypatch, capsys):
+    assert wx.main(["show", "\x1b[31mwx-bad"]) == 1
+    err = capsys.readouterr().err
+    assert "\x1b" not in err and "wx-<12 hex>" in err
+
+    def stop_load():
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(wx, "load", stop_load)
+    assert wx.main(["list"]) == 130
+    assert "interrupted" in capsys.readouterr().err
+
+    def boom_overflow():
+        raise OverflowError("\x1b[31mhttps://u:p@example.com/x?a=1#b")
+
+    monkeypatch.setattr(wx, "load", boom_overflow)
+    assert wx.main(["list"]) == 1
+    err = capsys.readouterr().err
+    assert "OverflowError" in err and "https://example.com/x" in err
+    assert "\x1b" not in err and "u:p" not in err and "a=1" not in err
