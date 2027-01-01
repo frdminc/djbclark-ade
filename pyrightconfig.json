@@ -1,0 +1,76 @@
+{
+  "typeCheckingMode": "standard",
+  "pythonVersion": "3.12",
+  "include": [
+    "bin",
+    "claude/hooks",
+    "lib",
+    "skills",
+    "agents",
+    "tests"
+  ],
+  "exclude": [
+    "**/__pycache__",
+    "**/node_modules",
+    "**/.venv",
+    ".claude/worktrees",
+    "graft",
+    "tmp",
+    "vendor",
+    ".build",
+    "tests/fixtures",
+    "tests/fakes"
+  ],
+  "executionEnvironments": [
+    {
+      "root": "bin",
+      "extraPaths": [
+        "claude/hooks",
+        "lib"
+      ]
+    },
+    {
+      "root": "claude/hooks",
+      "extraPaths": [
+        "bin",
+        "lib"
+      ]
+    },
+    {
+      "root": "lib"
+    },
+    {
+      "root": "skills/dialogue/scripts",
+      "extraPaths": [
+        "bin"
+      ]
+    },
+    {
+      "root": "skills/session-finder"
+    },
+    {
+      "root": "tests",
+      "extraPaths": [
+        "bin",
+        "claude/hooks",
+        "claude/hooks/handoff-tools",
+        "lib"
+      ]
+    }
+  ],
+  "reportUnknownParameterType": "none",
+  "reportUnknownArgumentType": "none",
+  "reportUnknownLambdaType": "none",
+  "reportUnknownVariableType": "none",
+  "reportUnknownMemberType": "none",
+  "reportAny": "none",
+  "reportExplicitAny": "none",
+  "reportMissingTypeStubs": "none",
+  "reportMissingParameterType": "none",
+  "reportMissingTypeArgument": "none",
+  "reportUnannotatedClassAttribute": "none",
+  "reportUntypedFunctionDecorator": "none",
+  "reportUntypedClassDecorator": "none",
+  "reportUntypedBaseClass": "none",
+  "reportUntypedNamedTuple": "none"
+}
