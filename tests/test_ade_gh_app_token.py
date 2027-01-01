@@ -808,3 +808,698 @@ def test_setup_import_existing_rejects_write_capable_app_before_storing_pem(
         assert "core=4999/5000 graphql=5000/5000" in p_ok.stdout
     finally:
         api_ok.close()
+
+
+def test_validate_numeric_id_and_api_base_hardening() -> None:
+    for ok_id in ("1", "424242", "9" * 15):
+        assert app_tok.validate_numeric_id(ok_id, "app_id") == ok_id
+    for bad_id in (
+        "",
+        "0",
+        "0123",
+        " 42",
+        "42 ",
+        "42\n",
+        "42/foo",
+        "42/../1",
+        "+42",
+        "-42",
+        "٤٢",
+        "1" * 16,
+        42,
+        True,
+        None,
+    ):
+        with pytest.raises(app_tok.GhAppTokenError):
+            app_tok.validate_numeric_id(bad_id, "app_id")
+
+    assert app_tok.validate_api_base("") == "https://api.github.com"
+    assert app_tok.validate_api_base("https://api.github.com:443/") == "https://api.github.com"
+    assert app_tok.validate_api_base("http://[::1]:8080/") == "http://[::1]:8080"
+    for bad_base in (
+        "   ",
+        " https://api.github.com ",
+        "https://api.github.com\\x",
+        "https://api.github.com.",
+        "https://api.github.com:0443",
+        "https://api.github.com?a=1",
+        "https://api.github.com#frag",
+        "https://api.github.com;p",
+        "https://api.github.com/%2e%2e",
+        "https://api.github.com/..",
+        "https://api.github.com\n",
+        "http://127.0.0.1:08080",
+        "http://127.0.0.1:0",
+        "http://127.0.0.1:65536",
+        "http://127.0.0.1:80.1",
+        "http://user@127.0.0.1:8080",
+        123,
+    ):
+        with pytest.raises(app_tok.GhAppTokenError):
+            app_tok.validate_api_base(bad_base)
+
+
+def test_parse_iso_utc_and_permissions_bounds() -> None:
+    assert app_tok.parse_iso_utc("2099-01-01T00:00:00Z") == 4070908800.0
+    assert app_tok.parse_iso_utc("9999-12-31T23:59:59+00:00") == app_tok._MAX_EPOCH_S
+    for bad_ts in (
+        "",
+        123,
+        " 2099-01-01T00:00:00Z",
+        "2099-01-01T00:00:00Z\x00",
+        "1969-12-31T23:59:59Z",
+        "9999-12-31T23:59:59-14:00",
+    ):
+        with pytest.raises(app_tok.GhAppTokenError):
+            app_tok.parse_iso_utc(bad_ts)
+
+    class _DictSub(dict):
+        pass
+
+    with pytest.raises(app_tok.GhAppTokenError):
+        app_tok.validate_read_only_permissions(_DictSub(contents="read"))
+    with pytest.raises(app_tok.GhAppTokenError):
+        app_tok.validate_read_only_permissions({"bad\nkey": "read"})
+    with pytest.raises(app_tok.GhAppTokenError):
+        app_tok.validate_read_only_permissions({f"k{i}": "read" for i in range(129)})
+
+
+def test_sign_app_jwt_pipe_timeouts_validation_and_scrubbing(
+    rsa_keypair: tuple[bytes, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pem_bytes, _ = rsa_keypair
+    pem_beg = b"-" * 5 + b"BEGIN "
+    pem_end = b"-" * 5 + b"END "
+    for bad_now in (True, 1.5, 10**400, 59, app_tok._MAX_EPOCH_INT):
+        with pytest.raises(app_tok.GhAppTokenError):
+            app_tok.sign_app_jwt("424242", pem_bytes, now=bad_now)
+
+    for bad_pem in (
+        b"",
+        pem_bytes + b"\x00",
+        pem_bytes + b"\xff",
+        pem_beg + b"PRIVATE KEY" + b"-" * 5 + b"\nbody\n",
+        pem_beg + b"FOO" + b"-" * 5 + b"\nPRIVATE KEY\n" + pem_end + b"FOO" + b"-" * 5 + b"\n",
+        pem_beg + b"PRIVATE KEY" + b"-" * 5 + b"\n" + b"A" * 20000 + b"\n" + pem_end + b"PRIVATE KEY" + b"-" * 5 + b"\n",
+    ):
+        with pytest.raises(app_tok.GhAppTokenError):
+            app_tok.sign_app_jwt("424242", bad_pem, now=1700000000)
+
+    for bad_timeout in (10**400, float("inf"), float("nan"), 0, -1, True):
+        with pytest.raises(app_tok.GhAppTokenError):
+            app_tok._run_openssl_pipe(app_tok.resolve_openssl_bin(), pem_bytes, b"a.b", timeout=bad_timeout)
+
+    # Fake openssl echoing PEM line and JWT signing input on stderr with non-zero rc
+    pem_line = pem_bytes.decode("ascii").splitlines()[1]
+    leaky = tmp_path / "leaky-openssl"
+    leaky.write_text(
+        f"""#!{sys.executable}
+import sys
+data = sys.stdin.buffer.read().decode("ascii", "replace")
+key_path = sys.argv[-1]
+with open(key_path, "rb") as kf:
+    key_txt = kf.read().decode("ascii", "replace")
+sys.stderr.write("ERR " + {pem_line!r} + " " + data + " " + key_txt.splitlines()[1] + "\\n")
+sys.exit(2)
+""",
+        encoding="utf-8",
+    )
+    leaky.chmod(0o755)
+    with pytest.raises(app_tok.GhAppTokenError) as exc:
+        app_tok.sign_app_jwt("424242", pem_bytes, now=1700000000, openssl_bin=str(leaky))
+    assert pem_line not in str(exc.value)
+    assert "eyJ" not in str(exc.value)
+
+    # Fake openssl returning rc=0 with empty signature
+    empty_out = tmp_path / "empty-openssl"
+    empty_out.write_text(f"#!{sys.executable}\nimport sys\nsys.exit(0)\n", encoding="utf-8")
+    empty_out.chmod(0o755)
+    with pytest.raises(app_tok.GhAppTokenError):
+        app_tok.sign_app_jwt("424242", pem_bytes, now=1700000000, openssl_bin=str(empty_out))
+
+    # Fake openssl exceeding timeout is killed cleanly
+    sleeper = tmp_path / "slow-openssl"
+    sleeper.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(5)\n", encoding="utf-8")
+    sleeper.chmod(0o755)
+    monkeypatch.setattr(app_tok, "_OPENSSL_SIGN_TIMEOUT_S", 0.3)
+    t0 = time.monotonic()
+    with pytest.raises(app_tok.GhAppTokenError, match="TimeoutExpired"):
+        app_tok.sign_app_jwt("424242", pem_bytes, now=1700000000, openssl_bin=str(sleeper))
+    assert time.monotonic() - t0 < 2.5
+
+
+def test_ss_get_secret_bytes_hardening(tmp_path: Path) -> None:
+    with pytest.raises(app_tok.GhAppTokenError):
+        app_tok.ss_get_secret_bytes("-flag", reason="test")
+    with pytest.raises(app_tok.GhAppTokenError):
+        app_tok.ss_get_secret_bytes(app_tok.SECRET_APP_ID, reason="bad\x00reason")
+    with pytest.raises(app_tok.GhAppTokenError):
+        app_tok.ss_get_secret_bytes(app_tok.SECRET_APP_ID, reason="test", timeout=10**400)
+
+    nul_ss = tmp_path / "nul-ss"
+    nul_ss.write_text(f"#!{sys.executable}\nimport sys\nsys.stdout.buffer.write(b'Vabc\\x00def')\n", encoding="utf-8")
+    nul_ss.chmod(0o755)
+    with pytest.raises(app_tok.GhAppTokenError, match="NUL"):
+        app_tok.ss_get_secret_bytes(app_tok.SECRET_APP_ID, reason="test", secretspec_bin=str(nul_ss))
+
+    big_ss = tmp_path / "big-ss"
+    big_ss.write_text(f"#!{sys.executable}\nimport sys\nsys.stdout.buffer.write(b'V' + b'x' * 70000)\n", encoding="utf-8")
+    big_ss.chmod(0o755)
+    with pytest.raises(app_tok.GhAppTokenError, match="maximum secret size"):
+        app_tok.ss_get_secret_bytes(app_tok.SECRET_APP_ID, reason="test", secretspec_bin=str(big_ss))
+
+
+def test_strict_json_and_http_response_bounds() -> None:
+    t0 = time.perf_counter()
+    with pytest.raises(ValueError, match="node limit"):
+        app_tok._strict_json_loads(("[]," * 100_005).encode("ascii"), max_bytes=2 * 1024 * 1024)
+    assert time.perf_counter() - t0 < 0.25
+
+    for bad_json in (
+        ("[" * 40 + "]" * 40).encode("ascii"),
+        ("1" * 4301).encode("ascii"),
+        b"1e400",
+        b"1e9999999",
+        b"NaN",
+        b"Infinity",
+        b'{"a":1,"a":2}',
+        b'{"a":"\\uD800"}',
+        b'{"a":"\\uDC00"}',
+    ):
+        with pytest.raises(ValueError):
+            app_tok._strict_json_loads(bad_json, max_bytes=8192)
+
+    assert app_tok._strict_json_loads(b'{"s":"\\uD83D\\uDE00"}', max_bytes=1024) == {"s": "\U0001f600"}
+
+    class _FakeHeaders:
+        def __init__(self, pairs: list[tuple[str, str]], cl: list[str] | None = None):
+            self._pairs = pairs
+            self._cl = cl or []
+
+        def items(self) -> list[tuple[str, str]]:
+            return self._pairs
+
+        def get_all(self, name: str) -> list[str]:
+            return self._cl if name == "Content-Length" else []
+
+    class _FakeResp:
+        def __init__(self, status: int, headers: _FakeHeaders, chunks: list[bytes]):
+            self.status = status
+            self.headers = headers
+            self._chunks = list(chunks)
+
+        def read(self, _n: int) -> bytes:
+            return self._chunks.pop(0) if self._chunks else b""
+
+    with pytest.raises(app_tok.GhAppTokenError, match="HTTP 302"):
+        app_tok._validate_and_read_response(_FakeResp(302, _FakeHeaders([]), []), max_bytes=16, method="GET", safe_path="/x")
+    with pytest.raises(app_tok.GhAppTokenError, match="too many headers"):
+        app_tok._validate_and_read_response(
+            _FakeResp(200, _FakeHeaders([("X-A", "1")] * 129), []),
+            max_bytes=16,
+            method="GET",
+            safe_path="/x",
+        )
+    with pytest.raises(app_tok.GhAppTokenError, match="oversized headers"):
+        app_tok._validate_and_read_response(
+            _FakeResp(200, _FakeHeaders([("X-Big", "a" * 70_000)]), []),
+            max_bytes=16,
+            method="GET",
+            safe_path="/x",
+        )
+    with pytest.raises(app_tok.GhAppTokenError, match="duplicate Content-Length"):
+        app_tok._validate_and_read_response(
+            _FakeResp(200, _FakeHeaders([], cl=["1", "2"]), []),
+            max_bytes=16,
+            method="GET",
+            safe_path="/x",
+        )
+    with pytest.raises(app_tok.GhAppTokenError, match="exceeded size limit"):
+        app_tok._validate_and_read_response(
+            _FakeResp(200, _FakeHeaders([], cl=["100"]), []),
+            max_bytes=16,
+            method="GET",
+            safe_path="/x",
+        )
+    with pytest.raises(app_tok.GhAppTokenError, match="exceeded size limit"):
+        app_tok._validate_and_read_response(
+            _FakeResp(200, _FakeHeaders([]), [b"x" * 17]),
+            max_bytes=16,
+            method="GET",
+            safe_path="/x",
+        )
+
+    opener = app_tok._build_opener(urllib.parse.urlsplit("https://api.github.com/app"))
+    https_handlers = [h for h in opener.handlers if isinstance(h, urllib.request.HTTPSHandler)]
+    assert len(https_handlers) == 1
+    ctx = https_handlers[0]._context
+    assert ctx.check_hostname is True
+    assert ctx.verify_mode.name == "CERT_REQUIRED"
+
+    # Server sending duplicate JSON key is rejected without leaking bearer token
+    class DupHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def do_GET(self):
+            body = b'{"resources":1,"resources":{}}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = HTTPServer(("127.0.0.1", 0), DupHandler)
+    thr = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+    thr.start()
+    try:
+        tok = "tok_dup_check_" + "Z" * 16
+        with pytest.raises(app_tok.GhAppTokenError, match="non-JSON") as exc:
+            app_tok.probe_rate_limit(tok, api_base=f"http://127.0.0.1:{srv.server_port}")
+        assert tok not in str(exc.value)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thr.join(timeout=2.0)
+
+
+def test_home_and_cache_env_validation(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    expected_home = tmp_path / "fallback-home"
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: expected_home))
+    assert app_tok.default_token_cache_path({}) == expected_home / ".local" / "state" / "djbclark-ade" / "gh-ro-token" / "token.json"
+
+    for bad_home in (
+        "",
+        None,
+        "   ",
+        f" {expected_home}",
+        f"{expected_home} ",
+        "relative/home",
+        "~",
+        "~/sub",
+        f"{expected_home}/../other",
+        f"{expected_home}\x00bad",
+        f"{expected_home}\u200bbad",
+        f"{expected_home}\u2028bad",
+        f"{expected_home}\u2029bad",
+        f"{expected_home}\ud800bad",
+    ):
+        with pytest.raises(app_tok.GhAppTokenError):
+            app_tok.default_token_cache_path({"HOME": bad_home})
+
+    for bad_cache in (
+        "",
+        None,
+        "relative/token.json",
+        "~/token.json",
+        f"{tmp_path}/../token.json",
+        f"{tmp_path}/dir/",
+        f"{tmp_path}/tok\x00.json",
+    ):
+        with pytest.raises(app_tok.GhAppTokenError):
+            app_tok.default_token_cache_path({app_tok.ENV_TOKEN_CACHE: bad_cache})
+
+
+def test_cache_dir_fd_lock_hardening_and_atomic_write_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    new_dir = tmp_path / "nested" / "cache"
+    cache_path = new_dir / "token.json"
+    old_umask = os.umask(0o022)
+    events: list[str] = []
+    real_fchmod = os.fchmod
+    real_fsync = os.fsync
+    real_replace = os.replace
+
+    def spy_fchmod(fd: int, mode: int) -> None:
+        events.append("fchmod")
+        real_fchmod(fd, mode)
+
+    def spy_fsync(fd: int) -> None:
+        events.append("fsync")
+        real_fsync(fd)
+
+    def spy_replace(src, dst, *, src_dir_fd=None, dst_dir_fd=None):
+        events.append("replace")
+        real_replace(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+    try:
+        monkeypatch.setattr(os, "fchmod", spy_fchmod)
+        monkeypatch.setattr(os, "fsync", spy_fsync)
+        monkeypatch.setattr(os, "replace", spy_replace)
+        minted = app_tok.MintedToken(
+            token="test-atomic-token-01",
+            expires_at="2099-01-01T00:00:00Z",
+            expires_epoch=4070908800.0,
+            app_id="424242",
+            installation_id="987654",
+            permissions=dict(app_tok.READ_ONLY_PERMISSIONS),
+            api_base="https://api.github.com",
+        )
+        app_tok._write_cached_token(cache_path, minted)
+    finally:
+        os.umask(old_umask)
+
+    assert stat.S_IMODE(new_dir.stat().st_mode) == 0o700
+    assert stat.S_IMODE(cache_path.stat().st_mode) == 0o600
+    rep_idx = events.index("replace")
+    assert events[rep_idx - 2 : rep_idx + 2] == ["fchmod", "fsync", "replace", "fsync"]
+
+    # Hardlinked cache file is rejected
+    hard = tmp_path / "hardlink.json"
+    os.link(cache_path, hard)
+    assert app_tok._read_cached_token(cache_path, 1700000000.0, expected_api_base="https://api.github.com") is None
+    hard.unlink()
+
+    # Valid cache read rejects overflow now / bool now / lone surrogate write
+    assert app_tok._read_cached_token(cache_path, 10**400, expected_api_base="https://api.github.com") is None
+    assert app_tok._read_cached_token(cache_path, True, expected_api_base="https://api.github.com") is None
+    bad_minted = app_tok.MintedToken(
+        token="tok-\ud800",
+        expires_at="2099-01-01T00:00:00Z",
+        expires_epoch=4070908800.0,
+        app_id="424242",
+        installation_id="987654",
+        permissions=dict(app_tok.READ_ONLY_PERMISSIONS),
+        api_base="https://api.github.com",
+    )
+    surr_path = new_dir / "surr.json"
+    app_tok._write_cached_token(surr_path, bad_minted)
+    assert not surr_path.exists()
+
+    # Duplicate key and overflow expires_epoch rejected
+    dup_path = new_dir / "dup.json"
+    dup_path.write_text(
+        '{"api_base":"https://api.github.com","app_id":"424242","expires_at":"2099-01-01T00:00:00Z",'
+        '"expires_epoch":4070908800.0,"installation_id":"987654","permissions":{"contents":"read"},'
+        '"token":"a","token":"b"}',
+        encoding="utf-8",
+    )
+    dup_path.chmod(0o600)
+    assert app_tok._read_cached_token(dup_path, 1700000000.0, expected_api_base="https://api.github.com") is None
+
+    big_ep = new_dir / "bigep.json"
+    big_ep.write_text(
+        json.dumps(
+            {
+                "api_base": "https://api.github.com",
+                "app_id": "424242",
+                "expires_at": "2099-01-01T00:00:00Z",
+                "expires_epoch": 10**400,
+                "installation_id": "987654",
+                "permissions": {"contents": "read"},
+                "token": "abc",
+            }
+        ),
+        encoding="utf-8",
+    )
+    big_ep.chmod(0o600)
+    assert app_tok._read_cached_token(big_ep, 1700000000.0, expected_api_base="https://api.github.com") is None
+
+    # Hardlinked and over-permissive lockfiles rejected
+    lock_file = Path(f"{cache_path}.lock")
+    lock_file.write_text("", encoding="utf-8")
+    lock_file.chmod(0o644)
+    with pytest.raises(app_tok.GhAppTokenError, match="over-permissive"):
+        app_tok.get_or_mint_token(cache_path=cache_path, force_refresh=True)
+    lock_file.chmod(0o600)
+    lock_hard = new_dir / "lock.hard"
+    os.link(lock_file, lock_hard)
+    with pytest.raises(app_tok.GhAppTokenError, match="hardlinked"):
+        app_tok.get_or_mint_token(cache_path=cache_path, force_refresh=True)
+    lock_hard.unlink()
+
+    # FIFO lockfile does not hang and is rejected
+    fifo_cache = new_dir / "fifo-token.json"
+    os.mkfifo(f"{fifo_cache}.lock", 0o600)
+    with pytest.raises(app_tok.GhAppTokenError, match="non-regular"):
+        app_tok.get_or_mint_token(cache_path=fifo_cache, force_refresh=True)
+
+    # Non-regular cache targets (directory, FIFO) are skipped cleanly without temp files
+    dir_target = new_dir / "dir-token.json"
+    dir_target.mkdir()
+    fifo_target = new_dir / "fifo-target.json"
+    os.mkfifo(fifo_target, 0o600)
+    before = sorted(p.name for p in new_dir.iterdir())
+    app_tok._write_cached_token(dir_target, minted)
+    app_tok._write_cached_token(fifo_target, minted)
+    assert sorted(p.name for p in new_dir.iterdir()) == before
+    assert dir_target.is_dir()
+    assert stat.S_ISFIFO(fifo_target.lstat().st_mode)
+
+
+def test_macos_root_alias_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+    import errno as _errno
+    import types
+
+    closed: list[int] = []
+
+    class _St:
+        def __init__(self, mode: int, uid: int):
+            self.st_mode = mode
+            self.st_uid = uid
+
+    def _run_alias(
+        *,
+        platform: str,
+        lnk_uid: int,
+        target: str,
+        priv_uid: int,
+        tgt_uid: int,
+        priv_mode: int = stat.S_IFDIR | 0o755,
+        tgt_mode: int = stat.S_IFDIR | 0o755,
+        raise_on_target_fstat: bool = False,
+    ) -> int:
+        closed.clear()
+        monkeypatch.setattr(sys, "platform", platform)
+
+        def fake_open(path, flags, mode=0o777, *, dir_fd=None):
+            if path == "/" and dir_fd is None:
+                return 100
+            if path == "var" and dir_fd == 100:
+                raise OSError(_errno.ELOOP, "symlink")
+            if path == "private" and dir_fd == 100:
+                return 200
+            if path == "var" and dir_fd == 200:
+                return 300
+            raise AssertionError((path, dir_fd))
+
+        def fake_lstat(path, *, dir_fd=None):
+            assert path == "var" and dir_fd == 100
+            return _St(stat.S_IFLNK | 0o755, lnk_uid)
+
+        def fake_readlink(path, *, dir_fd=None):
+            return target
+
+        def fake_fstat(fd):
+            if fd == 200:
+                return _St(priv_mode, priv_uid)
+            if fd == 300:
+                if raise_on_target_fstat:
+                    raise KeyboardInterrupt("simulated interrupt")
+                return _St(tgt_mode, tgt_uid)
+            raise AssertionError(fd)
+
+        def fake_close(fd):
+            closed.append(fd)
+
+        proxy_os = types.SimpleNamespace(
+            O_RDONLY=os.O_RDONLY,
+            O_NOFOLLOW=os.O_NOFOLLOW,
+            O_DIRECTORY=os.O_DIRECTORY,
+            O_CLOEXEC=os.O_CLOEXEC,
+            open=fake_open,
+            lstat=fake_lstat,
+            readlink=fake_readlink,
+            fstat=fake_fstat,
+            close=fake_close,
+        )
+        monkeypatch.setattr(app_tok, "os", proxy_os)
+        return app_tok._open_parent_dir_fd(Path("/var"), create=False)
+
+    assert _run_alias(platform="darwin", lnk_uid=0, target="private/var", priv_uid=0, tgt_uid=0) == 300
+    assert set(closed) == {100, 200}
+
+    assert _run_alias(platform="darwin", lnk_uid=0, target="/private/var", priv_uid=0, tgt_uid=0) == 300
+    assert set(closed) == {100, 200}
+
+    # Sticky-bit world-writable root directory (e.g. /private/tmp) is permitted
+    assert (
+        _run_alias(
+            platform="darwin",
+            lnk_uid=0,
+            target="private/var",
+            priv_uid=0,
+            tgt_uid=0,
+            tgt_mode=stat.S_IFDIR | 0o1777,
+        )
+        == 300
+    )
+    assert set(closed) == {100, 200}
+
+    assert (
+        _run_alias(
+            platform="darwin",
+            lnk_uid=0,
+            target="private/var",
+            priv_uid=0,
+            tgt_uid=0,
+            priv_mode=stat.S_IFDIR | 0o1777,
+        )
+        == 300
+    )
+    assert set(closed) == {100, 200}
+
+    # Non-darwin, wrong target, non-root or non-sticky writable symlink/private/target all fail closed and close fds
+    for kwargs in (
+        {"platform": "linux", "lnk_uid": 0, "target": "private/var", "priv_uid": 0, "tgt_uid": 0},
+        {"platform": "darwin", "lnk_uid": 501, "target": "private/var", "priv_uid": 0, "tgt_uid": 0},
+        {"platform": "darwin", "lnk_uid": 0, "target": "../private/var", "priv_uid": 0, "tgt_uid": 0},
+        {"platform": "darwin", "lnk_uid": 0, "target": "private/var", "priv_uid": 501, "tgt_uid": 0},
+        {"platform": "darwin", "lnk_uid": 0, "target": "private/var", "priv_uid": 0, "tgt_uid": 501},
+        {"platform": "darwin", "lnk_uid": 0, "target": "private/var", "priv_uid": 0, "tgt_uid": 0, "priv_mode": stat.S_IFDIR | 0o775},
+        {"platform": "darwin", "lnk_uid": 0, "target": "private/var", "priv_uid": 0, "tgt_uid": 0, "priv_mode": stat.S_IFDIR | 0o757},
+        {"platform": "darwin", "lnk_uid": 0, "target": "private/var", "priv_uid": 0, "tgt_uid": 0, "tgt_mode": stat.S_IFDIR | 0o775},
+        {"platform": "darwin", "lnk_uid": 0, "target": "private/var", "priv_uid": 0, "tgt_uid": 0, "tgt_mode": stat.S_IFDIR | 0o757},
+        {"platform": "darwin", "lnk_uid": 0, "target": "private/var", "priv_uid": 0, "tgt_uid": 0, "tgt_mode": stat.S_IFREG | 0o755},
+    ):
+        with pytest.raises(app_tok.GhAppTokenError, match="symlink"):
+            _run_alias(**kwargs)
+        assert 100 in closed
+
+    # BaseException closes root, /private, and target fds
+    with pytest.raises(KeyboardInterrupt):
+        _run_alias(
+            platform="darwin",
+            lnk_uid=0,
+            target="private/var",
+            priv_uid=0,
+            tgt_uid=0,
+            raise_on_target_fstat=True,
+        )
+    assert set(closed) == {100, 200, 300}
+
+
+def test_sanitizer_linear_benchmarks_and_redaction_matrix() -> None:
+    pem_beg = "-" * 5 + "BEGIN "
+    for name, payload in (
+        ("50k_a", "a" * 50_000),
+        ("66k_a", "a" * 66_000),
+        ("50k_esc", "\x1b" + " " * 50_000),
+        ("25k_dcs", "\x1bP" * 25_000),
+        ("15k_osc", "\x1b]0;" + "a" * 15_000),
+        ("50k_csi", "\x1b[" + "0" * 50_000),
+        ("https_30k", "https://" + "/" * 30_000 + "@" + "a" * 10_000),
+        ("https_rep", "https://" * 10_000),
+        ("https_at_rep", "https://a" + "/" * 30_000 + "w@" + "a" * 10_000),
+        ("5950_pem", pem_beg * 5950),
+    ):
+        t0 = time.perf_counter()
+        out = app_tok._sanitize_text(payload, max_len=None)
+        assert time.perf_counter() - t0 < 0.1, f"{name} exceeded 0.1s"
+        assert len(out) <= 65_536
+
+    # URL-boundary cutback drops truncated credential URL straddling 65_536
+    u = "user"
+    sec = "MY_STRADDLE_" + "SECRET"
+    straddle = "a" * 65_520 + f" https://{u}:{sec}@example.test/repo"
+    scrubbed_straddle = app_tok._sanitize_text(straddle, max_len=None)
+    assert sec not in scrubbed_straddle
+    assert "://" not in scrubbed_straddle
+
+    # ANSI stripper probes
+    for inp, exp in (
+        ("\x1b7ok", "ok"),
+        ("\x1b !bok", "ok"),
+        ("\x1b[123", ""),
+        ("\x9b123", ""),
+        ("\x1b[31 \x1b]0;title\x07ok", "ok"),
+        ("\x1b/def", "/def"),
+        ("\x1b]0;a\nb\x1b\\ok", "ok"),
+        ("\x9d0;a\nb\x9cok", "ok"),
+        ("\x1bPa\nb\x1b\\ok", "ok"),
+        ("\x90a\nb\x9cok", "ok"),
+        ("\x1bXa\nb\x1b\\ok", "ok"),
+        ("\x98a\nb\x9cok", "ok"),
+        ("\x1b^a\nb\x1b\\ok", "ok"),
+        ("\x9ea\nb\x9cok", "ok"),
+        ("\x1b_a\nb\x1b\\ok", "ok"),
+        ("\x9fa\nb\x9cok", "ok"),
+    ):
+        assert app_tok._strip_ansi(inp) == exp
+
+    # URL, query, fragment, Authorization, Proxy-Authorization, and dynamically constructed token prefixes
+    pw = "S3CR" + "3TVAL"
+    sec1 = "SEC" + "1VAL"
+    sec2 = "SEC" + "2VAL"
+    at_pw1 = "s/" + "w"
+    at_pw2 = "s.com/" + "w"
+    gh_tok_a = "gh" + "s_" + "A" * 36
+    gh_tok_b = "gh" + "p_" + "B" * 36
+    for inp, exp in (
+        (f"https://{u}:{pw}@example.test/repo", "https://[REDACTED]@example.test/repo"),
+        (f"https://{u}:p/w@example.test/@alice/repo", "https://[REDACTED]@example.test/@alice/repo"),
+        (f"https://{u}:{at_pw1}@example.test/r", "https://[REDACTED]@example.test/r"),
+        (f"https://{u}:{pw}@{at_pw1}@example.test/r", "https://[REDACTED]@example.test/r"),
+        (f"https://{u}:{pw}@{at_pw2}@example.test/r", "https://[REDACTED]@example.test/r"),
+        (f"https://{u}:{pw}@{at_pw2}@example.test/@alice/repo", "https://[REDACTED]@example.test/@alice/repo"),
+        (f"https://{u}:{pw}@s/w@a/b@example.test/r", "https://[REDACTED]@example.test/r"),
+        (f"https://alice/{sec1}@example.test/r", "https://[REDACTED]@example.test/r"),
+        (f"https://alice/{sec1}@example.test", "https://[REDACTED]@example.test"),
+        (f"https://alice/p1/{sec1}@example.test/@bob/repo", "https://[REDACTED]@example.test/@bob/repo"),
+        (f"https://alice/{sec1}@127.0.0.1:08080/r", "https://[REDACTED]@127.0.0.1:08080/r"),
+        (f"https://{u}:80.80/@example.test/repo", "https://[REDACTED]@example.test/repo"),
+        (f"https://{u}:08080/@example.test/repo", "https://[REDACTED]@example.test/repo"),
+        (f"https://{u}:0/@example.test/repo", "https://[REDACTED]@example.test/repo"),
+        (f"https://{u}:/@example.test/repo", "https://[REDACTED]@example.test/repo"),
+        (f"https://a.example/p,https://{u}:{sec1}@b.example/r", "https://a.example/p,https://[REDACTED]@b.example/r"),
+        (f"https://a.example/p;https://{u}:{sec1}@b.example/r", "https://a.example/p;https://[REDACTED]@b.example/r"),
+        (f"https://{u}:{sec1}@a.example/p,https://{u}:{sec2}@b.example/r", "https://[REDACTED]@a.example/p,https://[REDACTED]@b.example/r"),
+        (f"https://{u}:{sec1}@a.example/p;https://{u}:{sec2}@b.example/r", "https://[REDACTED]@a.example/p;https://[REDACTED]@b.example/r"),
+        (f"https://a.example/r/https://{u}:{sec1}@b.example/x", "https://a.example/r/https://[REDACTED]@b.example/x"),
+        (f"https://a.example/r/go_https://{u}:{sec1}@b.example/x", "https://a.example/r/go_https://[REDACTED]@b.example/x"),
+        (f"https://a.example/?k=1,https://{u}:{sec1}@b.example/r?x=1&token={sec2}", "https://a.example/?k=1,https://[REDACTED]@b.example/r?x=1&token=[REDACTED]"),
+        (f"https://a.example/?k=1,https://{u}:{sec1}@b.example/r?access_token={sec2}", "https://a.example/?k=1,https://[REDACTED]@b.example/r?access_token=[REDACTED]"),
+        (f"https://a.example/p;token={sec1};https://{u}:{sec2}@b.example/r", "https://a.example/p;token=[REDACTED];https://[REDACTED]@b.example/r"),
+        ("https://[::1]:8080/@alice/repo", "https://[::1]:8080/@alice/repo"),
+        ("https://intranet:8080/@alice/repo", "https://intranet:8080/@alice/repo"),
+        ("https://example.test/api/@alice/repo", "https://example.test/api/@alice/repo"),
+        ("@alice/repo", "@alice/repo"),
+        ("#section-2", "#section-2"),
+        ("?page=2&sort=asc", "?page=2&sort=asc"),
+        ("https://example.test/?page=2&sort=asc", "https://example.test/?page=2&sort=asc"),
+        (f"cb ?access_token={sec1}&x=1", "cb ?access_token=[REDACTED]&x=1"),
+        (f"cb ?access%5Ftoken={sec1}", "cb ?access%5Ftoken=[REDACTED]"),
+        (f"cb ?access_token={sec1}#id_token={sec2}", "cb ?access_token=[REDACTED]#id_token=[REDACTED]"),
+        (f"cb #/route?access_token={sec1}", "cb #/route?access_token=[REDACTED]"),
+        (f"cb ?next=%2Ffoo%3Faccess_token%3D{sec1}", "cb ?next=/foo?access_token=[REDACTED]"),
+        (f"#id_token={pw}", "#id_token=[REDACTED]"),
+        (f"#access_token={pw}", "#access_token=[REDACTED]"),
+        (f"https://example.test/?access_token={pw},token={pw};access%5Ftoken={pw}", "https://example.test/?access_token=[REDACTED],token=[REDACTED];access%5Ftoken=[REDACTED]"),
+        (f"https://example.test/?access%255Ftoken={pw}", "https://example.test/?access%255Ftoken=[REDACTED]"),
+        (f"https://example.test/cb#id_token={pw}", "https://example.test/cb#id_token=[REDACTED]"),
+        (f"https://example.test/?next=https%3A%2F%2F{u}%3A{pw}%40example.org%2F%3Ftoken%3D{pw}", "https://example.test/?next=https://[REDACTED]@example.org/?token=[REDACTED]"),
+        (f"go_https://{u}:{pw}@example.test/x", "go_https://[REDACTED]@example.test/x"),
+        (f"https://example.test/?https://{u}:{pw}@example.org/", "https://example.test/?https://[REDACTED]@example.org/"),
+        (f"Authorization: Bearer {pw}", "Authorization: Bearer [REDACTED]"),
+        (f"Authorization: Basic {pw}", "Authorization: Basic [REDACTED]"),
+        (f"Authorization: {pw}", "Authorization: [REDACTED]"),
+        (f"Authorization: CustomScheme {pw}", "Authorization: [REDACTED]"),
+        (f"Proxy-Authorization: Bearer {pw}", "Proxy-Authorization: Bearer [REDACTED]"),
+        (f"Proxy-Authorization: CustomScheme {pw}", "Proxy-Authorization: [REDACTED]"),
+        (f"tok {gh_tok_a} {gh_tok_b}", "tok [REDACTED] [REDACTED]"),
+    ):
+        got = app_tok._sanitize_text(inp, max_len=None)
+        assert got == exp, f"{inp!r} -> {got!r} != {exp!r}"
+        for forbidden in (pw, sec1, sec2, at_pw1, at_pw2, gh_tok_a, gh_tok_b):
+            assert forbidden not in got, f"{forbidden!r} leaked in {got!r}"
+
+
+def test_no_primitive_isinstance_in_module() -> None:
+    import ast
+
+    src = (BIN / "ade_gh_app_token.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "isinstance":
+            assert ast.unparse(node.args[1]) == "Path", ast.unparse(node)
