@@ -141,3 +141,179 @@ def test_a_refused_launch_never_overwrites_the_live_config(tmp_path: Path) -> No
     with pytest.raises(m.McpError):
         apply(["--provider", "claude", "b"], ["chrome-devtools"], ready(), ok)
     assert (ok / "chrome-devtools.json").is_file()  # an absent file is created, so the printed profile points at something
+
+
+def test_registry_rejects_non_dict_servers_recursion_and_nul_bytes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    bad = tmp_path / "r.toml"
+    _ = bad.write_text('servers = ["x"]\n', encoding="utf-8")
+    with pytest.raises(m.McpError, match="`servers` must be a table"):
+        m.load_registry(bad)
+
+    _ = bad.write_text('[servers.x]\ncommand = "cmd\\u0000bad"\n', encoding="utf-8")
+    with pytest.raises(m.McpError, match="NUL byte"):
+        m.load_registry(bad)
+
+    _ = bad.write_text('[servers.x]\ncommand = "cmd"\nargs = ["ok", "a\\u0000b"]\n', encoding="utf-8")
+    with pytest.raises(m.McpError, match="NUL byte"):
+        m.load_registry(bad)
+
+    _ = bad.write_text('[servers.x]\ncommand = "cmd"\n', encoding="utf-8")
+
+    def boom(_s: str) -> Any:
+        raise RecursionError("too deep")
+
+    monkeypatch.setattr(m.tomllib, "loads", boom)
+    with pytest.raises(m.McpError, match="too deep"):
+        m.load_registry(bad)
+
+    monkeypatch.setattr(m.tomllib, "loads", lambda _s: ["not-a-dict"])
+    with pytest.raises(m.McpError, match="TOML table"):
+        m.load_registry(bad)
+
+
+def test_write_claude_config_fchmod_fsync_and_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    events: list[str] = []
+    real_fchmod = os.fchmod
+    real_fdopen = os.fdopen
+    real_fsync = os.fsync
+    real_replace = os.replace
+    real_chmod = os.chmod
+
+    def spy_fchmod(fd: int, mode: int) -> None:
+        assert mode == 0o600
+        events.append("fchmod")
+        real_fchmod(fd, mode)
+
+    def spy_fdopen(*args: Any, **kwargs: Any) -> Any:
+        events.append("fdopen")
+        return real_fdopen(*args, **kwargs)
+
+    def spy_fsync(fd: int) -> None:
+        events.append("fsync")
+        real_fsync(fd)
+
+    def spy_replace(src: Any, dst: Any) -> None:
+        events.append("replace")
+        real_replace(src, dst)
+
+    def fail_chmod(*_args: Any, **_kwargs: Any) -> None:
+        raise AssertionError("post-close os.chmod must not be called")
+
+    monkeypatch.setattr(os, "fchmod", spy_fchmod)
+    monkeypatch.setattr(os, "fdopen", spy_fdopen)
+    monkeypatch.setattr(os, "fsync", spy_fsync)
+    monkeypatch.setattr(os, "replace", spy_replace)
+    monkeypatch.setattr(os, "chmod", fail_chmod)
+
+    d = tmp_path / "mcp"
+    path = m.write_claude_config(REG, ["chrome-devtools"], d)
+    assert events == ["fchmod", "fdopen", "fsync", "replace"]
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+    monkeypatch.setattr(os, "chmod", real_chmod)
+
+    for fail_step in ("fchmod", "fdopen", "replace"):
+        monkeypatch.setattr(os, "fchmod", real_fchmod)
+        monkeypatch.setattr(os, "fdopen", real_fdopen)
+        monkeypatch.setattr(os, "fsync", real_fsync)
+        monkeypatch.setattr(os, "replace", real_replace)
+        closed_fds: list[int] = []
+        created_fds: list[int] = []
+        real_mkstemp = m.tempfile.mkstemp
+        real_close = os.close
+
+        def spy_mkstemp(*args: Any, _mk: Any = real_mkstemp, _fds: list[int] = created_fds, **kwargs: Any) -> tuple[int, str]:
+            fd, name = _mk(*args, **kwargs)
+            _fds.append(fd)
+            return fd, name
+
+        def spy_close(fd: int, _cl: Any = real_close, _closed: list[int] = closed_fds) -> None:
+            _closed.append(fd)
+            _cl(fd)
+
+        def boom(*_args: Any, _step: str = fail_step, **_kwargs: Any) -> Any:
+            raise OSError(f"{_step} failed")
+
+        monkeypatch.setattr(m.tempfile, "mkstemp", spy_mkstemp)
+        monkeypatch.setattr(os, "close", spy_close)
+        monkeypatch.setattr(os, fail_step, boom)
+
+        target_dir = tmp_path / f"fail-{fail_step}"
+        with pytest.raises(OSError, match=f"{fail_step} failed"):
+            m.write_claude_config(REG, ["chrome-devtools"], target_dir)
+        assert list(target_dir.iterdir()) == []
+        if fail_step in ("fchmod", "fdopen"):
+            assert closed_fds == created_fds
+        else:
+            assert closed_fds == []
+
+
+def test_user_scope_has_handles_malformed_recursion_and_bad_utf8(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cj, tj = tmp_path / "c.json", tmp_path / "c.toml"
+
+    _ = cj.write_text("[]", encoding="utf-8")
+    assert not m.user_scope_has("claude", "chrome-devtools", cj, tj)
+
+    _ = cj.write_text('{"mcpServers": ["chrome-devtools"]}', encoding="utf-8")
+    assert not m.user_scope_has("claude", "chrome-devtools", cj, tj)
+
+    _ = tj.write_text('mcp_servers = ["chrome-devtools"]\n', encoding="utf-8")
+    assert not m.user_scope_has("codex", "chrome-devtools", cj, tj)
+
+    _ = cj.write_bytes(b'{"mcpServers": {"chrome-devtools": {"note": "\xff"}}}')
+    assert m.user_scope_has("claude", "chrome-devtools", cj, tj)
+
+    _ = tj.write_bytes(b'[mcp_servers.chrome-devtools]\ncommand = "\xff"\n')
+    assert m.user_scope_has("codex", "chrome-devtools", cj, tj)
+
+    def boom(_s: str) -> Any:
+        raise RecursionError("nested")
+
+    monkeypatch.setattr(m.json, "loads", boom)
+    assert not m.user_scope_has("claude", "chrome-devtools", cj, tj)
+
+    monkeypatch.setattr(m.tomllib, "loads", boom)
+    assert not m.user_scope_has("codex", "chrome-devtools", cj, tj)
+
+    monkeypatch.setattr(m.tomllib, "loads", lambda _s: ["not-a-dict"])
+    assert not m.user_scope_has("codex", "chrome-devtools", cj, tj)
+
+
+def test_apply_rejects_bad_names_and_handles_unreadable_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    with pytest.raises(m.McpError, match="sequence of strings"):
+        apply(["--provider", "claude", "b"], "chrome-devtools", ready(), tmp_path)  # type: ignore[arg-type]
+    with pytest.raises(m.McpError, match="sequence of strings"):
+        apply(["--provider", "claude", "b"], "", ready(), tmp_path)  # type: ignore[arg-type]
+    with pytest.raises(m.McpError, match="sequence of strings"):
+        apply(["--provider", "claude", "b"], [123], ready(), tmp_path)  # type: ignore[list-item]
+
+    live = tmp_path / "chrome-devtools.json"
+    _ = live.write_text('{"mcpServers": {}}\n', encoding="utf-8")
+    real_read_text = Path.read_text
+
+    def spy_read_text(self: Path, *args: Any, **kwargs: Any) -> str:
+        if self == live:
+            raise PermissionError("unreadable")
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", spy_read_text)
+    with pytest.raises(m.McpError) as e:
+        apply(["--provider", "claude", "b"], ["chrome-devtools"], ready(), tmp_path)
+    assert f"NOTE: {live} exists and could not be read; `snippet NAME claude --write` replaces it." in str(e.value)
+
+
+def test_main_handles_oserror_and_keyboard_interrupt(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    monkeypatch.setattr(m, "load_registry", lambda: REG)
+
+    def fail_os(*_args: Any, **_kwargs: Any) -> Path:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(m, "write_claude_config", fail_os)
+    assert m.main(["snippet", "chrome-devtools", "claude", "--write"]) == 2
+    assert "disk full" in capsys.readouterr().err
+
+    def fail_kb(*_args: Any, **_kwargs: Any) -> Path:
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(m, "write_claude_config", fail_kb)
+    assert m.main(["snippet", "chrome-devtools", "claude", "--write"]) == 130
