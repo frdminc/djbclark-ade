@@ -15,6 +15,7 @@ import shutil
 import sys
 from collections.abc import Callable, Collection, Sequence
 from pathlib import Path
+from typing import TextIO
 
 from ade_lint import core
 
@@ -28,6 +29,23 @@ LOWEST_MINOR, HIGHEST_MINOR = 7, 40  # the 3.x that --target-version may name: r
 # ruff's verbose log; the only place it says how many files it linted (`--show-files` misses `lint.exclude`).
 CHECKED_LINE = re.compile(r"^[^\n]*\[ruff::commands::check\]\[DEBUG\] Checked (\d+) files? in", re.MULTILINE)
 NOTHING_TO_CHECK = "No Python files found under the given path(s)"
+WORKFLOW_CMD_PREFIX = re.compile(r"^(\s*)::")
+
+
+def _clean_line(text: str) -> str:
+    """Neutralize control characters, legacy `##[`, and leading `::` GitHub workflow commands on one line."""
+    return WORKFLOW_CMD_PREFIX.sub(r"\1:?:", core.diagnostic_line(text).replace("##[", "#?["))
+
+
+def _clean_multiline(text: str) -> str:
+    """Clean multi-line tool output line by line, keeping only `\\n` breaks."""
+    return "\n".join(_clean_line(line) for line in text.splitlines())
+
+
+def _emit_cleaned(data: bytes, stream: TextIO) -> None:
+    """Print tool output cleaned line by line without adding a prefix."""
+    for line in data.decode("utf-8", "replace").splitlines():
+        print(_clean_line(line), file=stream, flush=True)
 
 
 def select(root: Path, tracked: Sequence[str]) -> list[str]:
@@ -223,7 +241,7 @@ def check(root: Path, files: Sequence[str]) -> int | core.Checked:
     own, default = plan(root, files)  # first: it refuses unsafe configs before anything runs in the repo
     probe = core.read_tool([*ruff, "--version"], root)
     if probe.returncode != 0:  # `uvx` exits 1 when it cannot fetch ruff, which a check run would read as findings
-        detail = probe.stderr.decode("utf-8", "replace").strip()[-2000:]
+        detail = _clean_multiline(probe.stderr.decode("utf-8", "replace").strip()[-2000:])
         print(f"ade-lint: python: `{' '.join(ruff)} --version` failed (exit {probe.returncode}), so ruff is not "
               f"available\n{detail}", file=sys.stderr, flush=True)
         return core.NO_TOOL
@@ -240,7 +258,10 @@ def check(root: Path, files: Sequence[str]) -> int | core.Checked:
     result = core.CLEAN
     for argv, group in runs:
         for batch in core.batches(group):
-            rc = core.run_tool([*argv, "--", *batch], root)
+            proc = core.read_tool([*argv, "--", *batch], root)
+            _emit_cleaned(proc.stdout, sys.stdout)
+            _emit_cleaned(proc.stderr, sys.stderr)
+            rc = proc.returncode
             if rc == 1:
                 result = max(result, core.FINDINGS)
             elif rc != 0:
