@@ -83,6 +83,57 @@ In `--for checks`, a genuine empty `statusCheckRollup` (`[]`) waits (`checks_pen
 rather than falsely declaring success right after a push; pass `--allow-empty-checks` only
 when a PR genuinely has no checks. Malformed or missing rollups always fail closed.
 
+### Opt-In Base-Branch Drift Alerts & Persisted Baseline
+
+Both flags below are strictly **opt-in**. Default behavior is unchanged with zero extra API calls,
+keeping Event Streams SSE and the `>= 60 s` quota-safe polling fallback untouched:
+
+```bash
+# Alert when commits on the base branch touch files modified by this PR (>= 60 s cadence)
+gh-pr-wait OWNER/REPO#123 --for checks --base-drift --json
+
+# Hold a per-PR lockfile and persist an atomic 0600 baseline to replay offline missed events on restart
+gh-pr-wait OWNER/REPO#123 --for review --persist-baseline --json
+
+# Combine both flags
+gh-pr-wait OWNER/REPO#123 --for checks --base-drift --persist-baseline --json
+```
+
+- **`--base-drift`:** On re-check ticks (initial read, safety-net timer, poll tick, reconnect) or
+  base-movement hints (`merge_conflict.v1`, `head.changed.v1`, or a payload `base_sha`/`baseRefOid`),
+  enforces a `>= 60 s` minimum cadence, reads `gh pr view --json=url,baseRefName,baseRefOid,files`, and
+  when `baseRefOid` advances, compares `repos/O/R/compare/OLD_BASE...NEW_BASE` (rename-aware: includes
+  both old and new paths). If any file overlaps — or if the compare API returns `>= 300` files
+  (`truncated: true`, its documented single-page cap) — emits one `base-drift` event per new base SHA
+  on stderr (and appends it to `base_drift_events` in final `--json` stdout). If any PR file entry has
+  `changeType: "RENAMED"` without `previous_filename`, performs one best-effort
+  `repos/O/R/pulls/N/files?per_page=100` lookup. Note: upstream `gh pr view --json files` silently
+  caps at 100 entries (`cli/cli#13338`); `gh-pr-wait` logs a warning if 100 entries are returned.
+
+  Example `--base-drift --json` event line (stderr):
+  ```json
+  {"base_sha":"2222222222222222222222222222222222222222","count":1,"kind":"base-drift","overlap":["bin/gh-pr-wait"],"pr_url":"https://github.com/OWNER/REPO/pull/123","previous_base_sha":"1111111111111111111111111111111111111111","truncated":false}
+  ```
+
+- **`--persist-baseline`:** Acquires a per-PR lockfile (`pr-<hash>.lock`, guarded by short-lived
+  `flock`, refusing symlinks and non-regular files) inside `GH_PR_WAIT_STATE_DIR` (`0700` dir / `0600`
+  files) so only one waiter runs per PR (`reason: "lock_held"`, exit `1` on live contention). Stale
+  locks are replaced automatically by checking PID + process start time (never `pkill -f`). Persists
+  a versioned, body-free baseline snapshot (`pr-<hash>.baseline.json`) atomically via temp file +
+  `fsync` + `os.replace` (mode `0600`, symlink refusal). On restart, compares the first valid PR read
+  against the persisted baseline, emits a `baseline-replay` event on stderr when transitions occurred
+  while offline (and sets `replayed_from_baseline: true` and `replayed_events` in final `--json`
+  stdout), and replays missed reviews/state changes in `--for review` and `--for any`.
+
+  Example `--persist-baseline --json` event line (stderr):
+  ```json
+  {"changes":["review_submitted"],"for":"review","kind":"baseline-replay","pr_url":"https://github.com/OWNER/REPO/pull/123"}
+  ```
+
+GitHub API references:
+- Compare two commits (300-file cap, `previous_filename`): `https://docs.github.com/en/rest/commits/commits?apiVersion=2022-11-28#compare-two-commits`
+- List pull requests files (3000-file paginated max): `https://docs.github.com/en/rest/pulls/pulls?apiVersion=2022-11-28#list-pull-requests-files`
+
 ## Runner Capacity & Timeout Classification (`--for checks`)
 
 Reruns and cancels happen only in `djbclark/` and `frdminc/` repositories (`bin/gh_pr_infra.py`).
