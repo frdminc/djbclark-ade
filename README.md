@@ -129,3 +129,5 @@ branch so inventory changes cannot conflict with open PRs. To inspect a local ch
 records plugin advice, and defines the Linux/macOS cross-host handoff acceptance checks.
 
 See [Hermes repo lead profiles](docs/hermes-lead-profiles.md) for the pilot registry and provider generator.
+
+See the [read-only ADE and Atuin search prototype](skills/session-finder/SKILL.md#read-only-atuin-prototype).

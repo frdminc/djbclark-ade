@@ -57,3 +57,56 @@ does not launch, resume, restore, message or install a retired client.
 Exit codes: 0 results/check succeeded; 1 no search hits; 2 invalid input or
 unavailable database/reader. There is deliberately no destructive rebuild or
 adapter-removal pruning command.
+
+## Read-only Atuin prototype
+
+Set ADE_DB to the retained session database and ATUIN_DB to the current
+Atuin history database on the same host. Use private data only locally.
+Run from the ADE checkout. For commands and retained messages alone use
+
+```sh
+python3 skills/session-finder/recall.py --ade "$ADE_DB" --atuin "$ATUIN_DB" -- "fix"
+```
+
+With a compatible Atuin daemon already recording output, use its native search
+to supply matching output excerpts. Check both exit codes with pipefail.
+
+```sh
+set -o pipefail
+atuin output search --style ndjson --limit 10 -- "fix" |
+  python3 skills/session-finder/recall.py --ade "$ADE_DB" --atuin "$ATUIN_DB" --output-stdin -- "fix"
+```
+
+Each source returns up to ten matches by default. ADE uses a token phrase
+and file modification time. Atuin uses command substrings and execution time.
+The two histories can overlap. No shared ingestion cursor is assumed.
+Only output hits matching live history IDs and execution metadata attach.
+Null output means no matching excerpt was supplied. A recorded author
+does not identify a Paseo tab. Only ADE session mappings supply Paseo IDs.
+Exit 2 indicates incomplete results or invalid arguments. SQLite queries have
+a three-second budget per source. The upstream output producer has its own
+runtime. Input is limited to 100 lines of two million characters each and eight million total.
+Input is collected before opening Atuin history. Live SQLite readers can
+coordinate through WAL sidecars even in read-only mode. For zero filesystem
+side effects on the original, use a consistent detached backup.
+
+### Disposable compatibility test
+
+Supply a trusted CI-built Linux executable named `atuin` and an already
+available Podman image with Bash, Python 3.12+, SQLite FTS5 and compatible
+system libraries. Use the same architecture as the binary. The
+[reference CI build](https://github.com/frdminc/djbclark-ade/actions/runs/52541714058)
+used the frdminc fork with client, daemon and pty-proxy features. Run the
+following targeted test from the ADE worktree with both variables set.
+
+```sh
+export ADE_TEST_ATUIN_BIN ADE_TEST_ATUIN_IMAGE
+~/.local/bin/bgrun uv run --no-project --with pytest python -m pytest -qs tests/integration/test_atuin_container.py
+```
+
+The test mounts only the binary and two scripts read-only, with networking
+disabled and disposable storage. It starts a private daemon and two Bash PTYs.
+First-query timing includes waiting for the synthetic output to become
+searchable. Both timings include the native output search and Python recall
+process. These are small-sample compatibility checks. Production latency
+requires a representative corpus.
