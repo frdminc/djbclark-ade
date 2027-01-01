@@ -1,0 +1,11 @@
+### Fixed
+
+- Hardened `bin/ade_browser_task.py` file and path operations with an `O_NOFOLLOW` ancestor walk (allowing root-owned `st_uid == 0` `/var`, `/tmp`, and `/etc -> private/<part>` symlinks only on macOS at `idx == 0` after verifying `S_ISDIR` and `st_uid == 0` on both `/private` and target descriptors), `..` traversal checks, bounded UTF-8 reads (`O_NONBLOCK`, `S_ISREG`), symlink-safe `config/github.toml` and `ade-template-check` loading, and atomic `0600` temp writes inside `0700` directories with guarded `finally:` cleanup (#1815).
+- Hardened `bin/ade_browser_task.py` input, frontmatter, URL, and JSON validation with strict `str`/`bool`/exact-`int` checks, 4300-digit integer and `OverflowError` guards, surrogate/control-character rejection, pre-parse byte/node/depth caps in bounded JSON parsing and signed-envelope extraction, CRLF/BOM/duplicate-key/`widens_access` frontmatter enforcement, and `urlsplit` host/userinfo/port/path verification for `https://github.com/` URLs (#1815).
+- Hardened `bin/ade_browser_task.py` subprocess execution with explicit `stdin=subprocess.DEVNULL` (when no stdin payload is passed), `close_fds=True`, explicit timeouts, `encoding="utf-8"` with `errors="replace"`, `refuse_secret_argv` checks, `HOME` validation in child environments, timeout/`OSError` handling for both `peer-link` and `coding-bot`, and bounded diagnostic error text (#1815).
+- Replaced quadratic credential/key:value scanning in `bin/ade_browser_task.py` with strictly linear `O(N)` ANSI (CSI/OSC multiline/DCS/SOS/PM/APC/ESC), URL userinfo/query/fragment (`str.find("://")`), and key:value scrubbers capped at 65,536 input characters (#1815).
+
+### Added
+
+- Added `_resolve_home` fail-closed `HOME` validation in `bin/ade_browser_task.py` (falling back to validated `Path.home()` strictly when `"HOME"` is absent from `env` and rejecting empty, `None`, whitespace, relative, `~`, `..`, and `Cc`/`Cf`/`Cs`/`Zl`/`Zp` values) (#1815).
+- Added unit tests in `tests/test_ade_browser_task.py` covering `O_NOFOLLOW` and macOS root symlink handling, atomic private writes and cleanup, `HOME` fail-closed rules, bounded JSON/frontmatter/URL/argument validation, subprocess safety, and `O(N)` sanitizer benchmarks with RFC 2606 dynamic URL fixtures (#1815).
